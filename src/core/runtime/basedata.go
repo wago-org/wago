@@ -12,6 +12,8 @@ package runtime
 import (
 	"encoding/binary"
 	"fmt"
+	"os"
+	goruntime "runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -144,6 +146,9 @@ func (j *JobMemory) reset(initialBytes, maxBytes, reserveBytes int, clearMem boo
 	j.linLen = reserveBytes
 	j.reserveBase = 0
 	j.reserveLen = 0
+	if goruntime.GOOS == "linux" && goruntime.GOARCH == "arm64" && os.Getpagesize() == 4096 {
+		j.putU64(abi.PrivateZeroPageTokenOffset, abi.PrivateZeroPageToken)
+	}
 	j.putU32(offActualLinMemByteSize, uint32(initialBytes))
 	j.putU64(offActualLinMemByteSize64, uint64(initialBytes))
 	j.putU32(offLinMemWasmSize, uint32(initialBytes/65536))

@@ -13,6 +13,7 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	"os"
+	goruntime "runtime"
 
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 
@@ -2260,6 +2261,7 @@ func (f *fn) memoryFill(r *wasm.Reader) error {
 			}
 		}
 	}
+	privateZero := f.privateZeroFill(memoryIndex)
 	f.recordFilledCopy(r, memoryIndex)
 	f.materializePendingLoads()
 	f.flush()
@@ -2275,6 +2277,10 @@ func (f *fn) memoryFill(r *wasm.Reader) error {
 		f.a.MovReg32(X11, X11)
 	}
 	f.absoluteBulkAddr(memoryIndex, X9, X11)
+	var zeroDone int
+	if privateZero {
+		zeroDone = f.emitPrivateZeroFill()
+	}
 
 	// Byte-replicate the fill value once so the inline 8-byte chunk stores below
 	// broadcast the pattern; the byte loop only reads the low byte.
@@ -2303,9 +2309,93 @@ func (f *fn) memoryFill(r *wasm.Reader) error {
 	f.fillLoop(X9, X14, X11) // [X9..] = X14[7:0], X11 times
 	f.patchBranch26(skipFill, f.a.Len())
 	f.patchBranch19(fillDone, f.a.Len())
+	if privateZero {
+		f.patchBranch26(zeroDone, f.a.Len())
+	}
 
 	f.setDepth(d - 3)
 	return nil
+}
+
+const privateZeroFillThreshold = 256 << 10
+
+func (f *fn) privateZeroFill(memory uint32) bool {
+	if goruntime.GOOS != "linux" || memory != 0 || f.m == nil || f.guardMode || f.interruptible ||
+		f.threadedMemory0 || len(f.m.Memories) != 1 || f.m.ImportedMemCount() != 0 || f.m.Memories[0].Limits.Addr64 {
+		return false
+	}
+	count := f.s.back()
+	value := f.s.prev(count)
+	if value.elemKind() != ekValue || value.st.kind != stConst || byte(value.st.cval) != 0 {
+		return false
+	}
+	return count.elemKind() != ekValue || count.st.kind != stConst || uint32(count.st.cval) >= privateZeroFillThreshold
+}
+
+// A private anonymous mapping will fault back as zero after MADV_DONTNEED.
+// Check the whole Wasm span first; only page-aligned interior bytes are passed
+// to the kernel. A rejected syscall falls through to the original fill.
+func (f *fn) emitPrivateZeroFill() int {
+	const pageMask uint64 = 4095
+	const sysMadvise, madvDontNeed = 233, 4 // Linux AArch64 ABI
+	f.a.CmpImm64LSL12(X11, privateZeroFillThreshold)
+	short := f.a.Bcond(condB)
+	f.ld64(X12, linMemReg, -int32(abi.PrivateZeroPageTokenOffset))
+	f.a.MovImm64(X13, abi.PrivateZeroPageToken)
+	f.a.CmpReg64(X12, X13)
+	foreign := f.a.Bcond(condNE)
+
+	// Preserve syscall arguments/register number. These four volatile
+	// temporaries are already scratch at the preceding bulk bounds check.
+	f.a.MovReg64(X12, X0)
+	f.a.MovReg64(X13, X1)
+	f.a.MovReg64(X16, X2)
+	f.a.MovReg64(X17, X8)
+	f.a.AddImm64(X0, X9, uint32(pageMask))
+	f.a.AndImm64(X0, X0, ^pageMask)
+	f.a.Add64(X1, X9, X11)
+	f.a.AndImm64(X1, X1, ^pageMask)
+	f.a.Sub64(X1, X1, X0)
+	f.a.MovImm64(X2, madvDontNeed)
+	f.a.MovImm64(X8, sysMadvise)
+	f.a.SupervisorCall()
+	f.a.CmpImm64(X0, 0)
+	f.a.MovReg64(X0, X12)
+	f.a.MovReg64(X1, X13)
+	f.a.MovReg64(X2, X16)
+	f.a.MovReg64(X8, X17)
+	rejected := f.a.Bcond(condNE)
+
+	f.a.Add64(X13, X9, X11)
+	f.a.Sub64(X12, ZR, X9)
+	f.a.AndImm64(X12, X12, pageMask)
+	f.emitPrivateZeroEdge(X9, X12)
+	f.a.AndImm64(X9, X13, ^pageMask)
+	f.a.AndImm64(X12, X13, pageMask)
+	f.emitPrivateZeroEdge(X9, X12)
+	done := f.a.Branch()
+	f.patchBranch19(short, f.a.Len())
+	f.patchBranch19(foreign, f.a.Len())
+	f.patchBranch19(rejected, f.a.Len())
+	return done
+}
+
+func (f *fn) emitPrivateZeroEdge(dst, count Reg) {
+	words := f.a.Len()
+	f.a.CmpImm64(count, 8)
+	tail := f.a.Bcond(condB)
+	f.a.Store64(ZR, dst, 0)
+	f.a.AddImm64(dst, dst, 8)
+	f.a.SubImm64(count, count, 8)
+	f.patchBranch26(f.a.Branch(), words)
+	f.patchBranch19(tail, f.a.Len())
+	done := f.a.Cbz64(count)
+	bytes := f.a.Len()
+	f.a.Strb(ZR, dst, 0)
+	f.a.AddImm64(dst, dst, 1)
+	f.a.SubImm64(count, count, 1)
+	f.patchBranch19(f.a.Cbnz64(count), bytes)
+	f.patchBranch19(done, f.a.Len())
 }
 
 var sharedMemoryBaseEnabled = true
