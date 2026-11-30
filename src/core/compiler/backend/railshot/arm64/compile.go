@@ -819,7 +819,6 @@ type scratch struct {
 	fragmentOverflow        bool
 	hasBranchTargets        bool
 	hasPCRelative           bool
-	offsetMap               shared.OffsetMap
 	nodeScratchReserved     uint64
 	nodeScratchPeak         uint64
 	nodeScratchDiscarded    uint64
@@ -844,6 +843,8 @@ type compactionSites struct {
 	deadHoles  [maxFinalizerDeletions]int
 	branches   [maxFinalizerDeletions]int
 	singleBits [maxFinalizerDeletions]singleBitTestSite
+	deletions  [maxFinalizerDeletions]shared.DeletedRange
+	offsets    shared.OffsetMap
 }
 
 func (sc *scratch) compactionStorage() *compactionSites {
