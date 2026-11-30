@@ -318,6 +318,9 @@ func (v *moduleValidator) validateFunctionsParallel(workers int) error {
 // without mutating the frozen map so malformed modules remain race-free.
 func (v *moduleValidator) freezeCompCache() {
 	v.ensureTypeIndex()
+	if v.plainFunctionTypes {
+		return
+	}
 	typeCount := len(v.flatSubTypes)
 	for i := 0; i < typeCount; i++ {
 		_, _ = v.resolvedCompType(TypeIdx{Index: uint32(i)})
@@ -337,6 +340,11 @@ type moduleValidator struct {
 	// analysisFuncBase converts the absolute funcIndex already carried by a
 	// funcValidator into the caller-owned declared-function summary index.
 	analysisFuncBase int
+
+	// A validated table of singleton, primitive function types can be read
+	// directly from the module. No indexes or resolved copies are needed.
+	plainFunctionTypes bool
+	hasDeclarationRefs bool
 
 	// declaredFuncBits is the module validation context's declared function-
 	// reference set. The inline word keeps the common <=64-function module from
@@ -392,8 +400,12 @@ func (v *moduleValidator) validateModule() error {
 		return v.err(ErrUnsupportedFeature, "compact imports")
 	}
 	v.collectDeclaredFuncs()
+	plainFunctionTypes := true
 	for gi, rt := range v.m.Types {
+		plainFunctionTypes = plainFunctionTypes && len(rt.SubTypes) == 1
 		for si, st := range rt.SubTypes {
+			plainFunctionTypes = plainFunctionTypes && st.Comp.Kind == CompFunc && len(st.Supers) == 0 &&
+				!st.Metadata.Describes.Present() && !st.Metadata.Descriptor.Present()
 			if len(st.Supers) > 1 {
 				return v.err(ErrTypeMismatch, "multiple supertypes")
 			}
@@ -416,8 +428,11 @@ func (v *moduleValidator) validateModule() error {
 			}
 		}
 	}
-	if err := v.validateSubtypeMetadata(); err != nil {
-		return err
+	v.plainFunctionTypes = plainFunctionTypes && !v.hasDeclarationRefs
+	if !v.plainFunctionTypes {
+		if err := v.validateSubtypeMetadata(); err != nil {
+			return err
+		}
 	}
 	for _, im := range v.m.Imports {
 		if err := v.validateExternType(im.Type); err != nil {
@@ -425,7 +440,7 @@ func (v *moduleValidator) validateModule() error {
 		}
 	}
 	for _, ti := range v.m.FuncTypes {
-		if !v.validTypeIdx(ti) || v.funcTypeFromTypeIdx(ti) == nil {
+		if v.funcTypeFromTypeIdx(ti) == nil {
 			return v.err(ErrUnknownType, "function section")
 		}
 	}
@@ -752,6 +767,9 @@ func (v *moduleValidator) validateValTypeInRecGroup(t ValType, recGroup int) err
 			return nil
 		}
 	case ValRef:
+		if recGroup >= 0 {
+			v.hasDeclarationRefs = true
+		}
 		return v.validateRefTypeInRecGroup(t.Ref(), recGroup)
 	}
 	return v.err(ErrUnknownType, "value type")

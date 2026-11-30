@@ -20,6 +20,12 @@ func (v *moduleValidator) subtypeByTypeIdxWithRecGroup(idx TypeIdx) (*SubType, i
 }
 
 func (v *moduleValidator) subtypeByFlatTypeIdx(idx int) (*SubType, int, bool) {
+	if v.plainFunctionTypes {
+		if uint(idx) >= uint(len(v.m.Types)) {
+			return nil, 0, false
+		}
+		return &v.m.Types[idx].SubTypes[0], idx, true
+	}
 	v.ensureTypeIndex()
 	if idx < 0 || idx >= len(v.flatSubTypes) {
 		return nil, 0, false
@@ -427,6 +433,12 @@ func (v *moduleValidator) compTypeFromTypeIdx(idx TypeIdx) (*CompType, bool) {
 func (v *moduleValidator) resolvedCompType(idx TypeIdx) (*CompType, bool) {
 	if idx.Rec {
 		return nil, false
+	}
+	if v.plainFunctionTypes {
+		if uint64(idx.Index) >= uint64(len(v.m.Types)) {
+			return nil, false
+		}
+		return &v.m.Types[idx.Index].SubTypes[0].Comp, true
 	}
 	if e, hit := v.compCache[idx.Index]; hit {
 		return e.ct, e.ok
