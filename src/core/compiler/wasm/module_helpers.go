@@ -828,15 +828,12 @@ func (m *Module) StructuralTypeKey(typeIdx uint32) uint64 {
 // digests in the module-local type-key cache. The boolean is false for a
 // non-function type, malformed graph, or a graph exceeding the work limit.
 func (m *Module) StructuralTypeKeyChecked(typeIdx uint32) (uint64, bool) {
-	ft, ok := m.TypeFunc(typeIdx)
-	if !ok {
+	sub, group, ok := m.subtypeByTypeIdxWithRecGroup(TypeIdx{Index: typeIdx})
+	if !ok || sub.Comp.Kind != CompFunc {
 		return 0, false
 	}
-	sub, declared := m.TypeSubType(typeIdx)
-	if !declared {
-		return 0, false
-	}
-	if compTypeHasIndexedReferences(ft) || m.typeInNonSingletonRecGroup(typeIdx) || !sub.Final || len(sub.Supers) != 0 || sub.Metadata.Describes.Present() || sub.Metadata.Descriptor.Present() {
+	ft := &sub.Comp
+	if compTypeHasIndexedReferences(ft) || len(m.Types[group].SubTypes) > 1 || !sub.Final || len(sub.Supers) != 0 || sub.Metadata.Describes.Present() || sub.Metadata.Descriptor.Present() {
 		return m.structuralIndexedFuncTypeKey(typeIdx)
 	}
 	return StructuralFuncTypeKey(ft), true
