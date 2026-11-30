@@ -140,7 +140,6 @@ func (j *JobMemory) decommitGuarded() error {
 	if err := syscall.Mprotect(lin, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
 		return err
 	}
-	clear(lin)
 	// Reclaim while the range is writable. On Intel macOS madviseDontNeed
 	// deliberately clears the range because Rosetta's MADV_ZERO does not discard
 	// translated pages; doing that after PROT_NONE would fault in host code.
