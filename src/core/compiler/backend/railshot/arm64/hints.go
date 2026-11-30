@@ -1003,7 +1003,7 @@ func (s *byteBodyScanner) scanBodyBytesIntoModule(body []byte, localDeclBytes ui
 	} else {
 		cached = wasm.NewModuleInstructionClassifier(m, true)
 	}
-	*s = byteBodyScanner{r: byteScanReader{Reader: r}, exprParents: s.exprParents[:0], h: h, nLocals: nLocals, nGlobals: nGlobals, selfIdx: selfIdx, localDeclBytes: localDeclBytes, branchHints: branchHints, elig: elig, globalHints: globalHints, m: m, classifier: cached, moduleHints: moduleHints, parallelCalls: parallelCalls, importedFuncs: importedFuncs, entryPrefix: true, collectLoopIntConsts: collectLoopIntConsts, collectLoopMemoryBases: collectLoopMemoryBases}
+	*s = byteBodyScanner{r: byteScanReader{Reader: r}, exprParentOverflow: s.exprParentOverflow, h: h, nLocals: nLocals, nGlobals: nGlobals, selfIdx: selfIdx, localDeclBytes: localDeclBytes, branchHints: branchHints, elig: elig, globalHints: globalHints, m: m, classifier: cached, moduleHints: moduleHints, parallelCalls: parallelCalls, importedFuncs: importedFuncs, entryPrefix: true, collectLoopIntConsts: collectLoopIntConsts, collectLoopMemoryBases: collectLoopMemoryBases}
 	called, term, err := s.scanExpr()
 	if err != nil {
 		return s.h, err
@@ -1047,7 +1047,7 @@ func (c *loopIntConstCandidate) addScore(score uint64) {
 }
 
 type byteBodyScanner struct {
-	exprParents            []hintExprParent
+	exprParentOverflow     []hintExprParent
 	r                      byteScanReader
 	h                      funcHintView
 	nLocals                int
@@ -1254,7 +1254,17 @@ type hintExprParent struct {
 	elsePending          bool
 }
 
+const inlineHintExprDepth = 8
+
+func (s *byteBodyScanner) expressionParent(inline *[inlineHintExprDepth]hintExprParent, depth int) *hintExprParent {
+	if depth < len(inline) {
+		return &inline[depth]
+	}
+	return &s.exprParentOverflow[depth-len(inline)]
+}
+
 func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
+	var inlineParents [inlineHintExprDepth]hintExprParent
 	depth, loopDepth := 0, 0
 	useLoopMask := s.nGlobals <= 32
 	var loopGlobals uint32
@@ -1284,7 +1294,7 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 			if depth == 0 {
 				return subHasCall, op, nil
 			}
-			parent := s.exprParents[depth-1]
+			parent := *s.expressionParent(&inlineParents, depth-1)
 			if parent.op == 0x03 {
 				if useLoopMask {
 					if !subHasCall {
@@ -1304,7 +1314,6 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 				loopDepth--
 			}
 			depth--
-			s.exprParents = s.exprParents[:depth]
 			pathWeight = int64(parent.pathWeight)
 			hotnessWeight = pathWeight * loopWeight(loopDepth)
 			subHasCall = subHasCall || parent.hasCall
@@ -1314,10 +1323,13 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 		case 0x05: // else
 			s.h.flags.set(hintHasControlFlow)
 			s.entryPrefix = false
-			if depth == 0 || !s.exprParents[depth-1].elsePending {
+			if depth == 0 {
 				return true, op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
 			}
-			parent := &s.exprParents[depth-1]
+			parent := s.expressionParent(&inlineParents, depth-1)
+			if !parent.elsePending {
+				return true, op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+			}
 			parent.elsePending = false
 			parent.hasCall = parent.hasCall || subHasCall
 			pathWeight = int64(parent.elseWeightOrLoopMask)
@@ -1369,7 +1381,13 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 			if depth == 20000 {
 				return true, 0, s.r.err(wasm.ErrInstructionNestingLimitExceeded, s.r.off())
 			}
-			s.exprParents = append(s.exprParents, parent)
+			if depth < len(inlineParents) {
+				inlineParents[depth] = parent
+			} else if slot := depth - len(inlineParents); slot < len(s.exprParentOverflow) {
+				s.exprParentOverflow[slot] = parent
+			} else {
+				s.exprParentOverflow = append(s.exprParentOverflow, parent)
+			}
 			depth++
 			hotnessWeight = pathWeight * loopWeight(loopDepth)
 			subHasCall = false
