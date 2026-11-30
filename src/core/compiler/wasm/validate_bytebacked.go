@@ -260,7 +260,7 @@ func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures,
 		sub.reset(payload)
 		switch id {
 		case secCustom:
-			err = dm.decodeDirectCustomSection(&sub)
+			err = dm.decodeDirectCustomSection(&sub, deferCodeBodies)
 		case secTable:
 			err = decodeDirectTableSection(dm, &sub)
 		case secGlobal:
@@ -312,7 +312,7 @@ func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures,
 	return dm, nil
 }
 
-func (dm *directModule) decodeDirectCustomSection(r *reader) error {
+func (dm *directModule) decodeDirectCustomSection(r *reader, borrowPayload bool) error {
 	if err := r.reserve(1, 512); err != nil {
 		return err
 	}
@@ -320,8 +320,8 @@ func (dm *directModule) decodeDirectCustomSection(r *reader) error {
 	if err != nil {
 		return err
 	}
-	// Every custom payload retains one owned byte copy. Structured decoders
-	// separately reserve their exact containers through the same parent budget.
+	// Keep the same decode budget for borrowed and owned payloads. Structured
+	// decoders reserve their containers separately.
 	if err := r.reserve(uint64(r.left()), 2); err != nil {
 		return err
 	}
@@ -349,11 +349,15 @@ func (dm *directModule) decodeDirectCustomSection(r *reader) error {
 		dm.m.BranchHints = hints
 		dm.seenBranchHints = true
 	}
-	ownedPayload := append([]byte(nil), payload...)
-	if firstName {
-		dm.m.RawNameSecPayload = ownedPayload
+	if borrowPayload && len(payload) != 0 {
+		payload = payload[:len(payload):len(payload)]
+	} else {
+		payload = append([]byte(nil), payload...)
 	}
-	dm.m.Customs = append(dm.m.Customs, CustomSec{Name: name, Data: ownedPayload})
+	if firstName {
+		dm.m.RawNameSecPayload = payload
+	}
+	dm.m.Customs = append(dm.m.Customs, CustomSec{Name: name, Data: payload})
 	return nil
 }
 
@@ -1625,6 +1629,8 @@ func (v *funcValidator) stepDirectMemory(kind InstrKind, arg MemArg) error {
 // code body, leaving its instruction syntax to the mandatory subsequent
 // ValidateModule call. Unlike DecodeModule, this is not a standalone syntax
 // checker. It is the first half of the compiler's fused decode/validate path.
+// Raw bodies and custom section payloads may borrow data. Keep it immutable
+// while using the returned module.
 func DecodeModuleForValidationWithFeatures(data []byte, features ValidationFeatures) (*Module, error) {
 	return (*CompilerDecodeScratch)(nil).DecodeForValidation(data, features)
 }

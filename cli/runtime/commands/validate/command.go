@@ -72,17 +72,30 @@ func ModuleBytesWithPolicy(src []byte, policy int) error {
 		ExtendedConstGlobals: true,
 		GCConstExpr:          true,
 	}
-	m, err := wasm.DecodeModuleWithFeatures(src, features)
+	// The validator checks instruction syntax while walking raw bodies. On the
+	// success path, defer the separate syntax walk. The ordinary decoder
+	// remains authoritative for errors, including section and byte offsets.
+	m, err := wasm.DecodeModuleForValidationWithFeatures(src, features)
+	if err == nil && validateWithPolicy(m, features, policy) == nil {
+		return nil
+	}
+	m, err = wasm.DecodeModuleWithFeatures(src, features)
 	if err != nil {
 		return fmt.Errorf("decode: %w", err)
 	}
-	bodyBytes := 0
-	for i := range m.Code {
-		bodyBytes += len(m.Code[i].BodyBytes)
-	}
-	workers := functionworkers.Resolve(policy, len(m.Code), bodyBytes)
-	if err := wasm.ValidateModuleWithFeaturesAndWorkers(m, features, workers); err != nil {
+	if err := validateWithPolicy(m, features, policy); err != nil {
 		return fmt.Errorf("validate: %w", err)
 	}
 	return nil
+}
+
+func validateWithPolicy(m *wasm.Module, features wasm.ValidationFeatures, policy int) error {
+	bodyBytes := 0
+	if policy == 0 {
+		for i := range m.Code {
+			bodyBytes += len(m.Code[i].BodyBytes)
+		}
+	}
+	workers := functionworkers.Resolve(policy, len(m.Code), bodyBytes)
+	return wasm.ValidateModuleWithFeaturesAndWorkers(m, features, workers)
 }
