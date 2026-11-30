@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func TestInterruptSignalOwnership(t *testing.T) {
@@ -44,12 +45,8 @@ func TestInterruptSignalOwnership(t *testing.T) {
 	if during.flags != before[sig].flags || during.mask != before[sig].mask || during.restorer != before[sig].restorer {
 		t.Fatalf("action properties changed: before=%+v during=%+v", before[sig], during)
 	}
-	notify := func() {
+	awaitNotification := func() {
 		t.Helper()
-		_, _, errno := syscall.RawSyscall(syscall.SYS_TGKILL, uintptr(syscall.Getpid()), uintptr(syscall.Gettid()), uintptr(sig))
-		if errno != 0 {
-			t.Fatal(errno)
-		}
 		select {
 		case got := <-notifications:
 			if got != syscall.Signal(sig) {
@@ -59,6 +56,30 @@ func TestInterruptSignalOwnership(t *testing.T) {
 			t.Fatal("unowned delivery lost")
 		}
 	}
+	notify := func() {
+		t.Helper()
+		_, _, errno := syscall.RawSyscall(syscall.SYS_TGKILL, uintptr(syscall.Getpid()), uintptr(syscall.Gettid()), uintptr(sig))
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		awaitNotification()
+	}
+	if atomic.LoadUint32(&interruptCookie) != 0 {
+		t.Fatal("mapping code initialized the request cookie")
+	}
+	pid := syscall.Getpid()
+	info := interruptSiginfo{signo: int32(sig), code: -1, pid: int32(pid), uid: uint32(syscall.Getuid())}
+	_, _, errno := syscall.RawSyscall6(syscall.SYS_RT_TGSIGQUEUEINFO,
+		uintptr(pid), uintptr(syscall.Gettid()), uintptr(sig), uintptr(unsafe.Pointer(&info)), 0, 0)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	awaitNotification()
+	request := acquireInterruptRequest(16)
+	if request == nil || uint32(request.token>>32) == 0 {
+		t.Fatal("first interrupt request did not initialize its cookie")
+	}
+	releaseInterruptRequest(request, 16)
 	notify()
 	if err := Unmap(code); err != nil {
 		t.Fatal(err)

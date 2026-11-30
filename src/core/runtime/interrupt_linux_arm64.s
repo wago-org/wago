@@ -27,6 +27,7 @@ check_cookie:
 	MOVWU	28(R4), R11
 	MOVD	$·interruptCookie(SB), R12
 	LDARW	(R12), R12
+	CBZ	R12, chain_unowned
 	CMP	R11, R12
 	BEQ	check_pc
 chain_unowned:
