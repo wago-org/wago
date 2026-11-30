@@ -995,6 +995,22 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 	v.rd.reset(body.body)
 	r := &v.rd
 	facts := v.analysisFacts()
+	var scalarLocals []effectValue
+	var address ValType
+	if len(body.body) >= 32 {
+		var localStorage [128]effectValue
+		localLimit := uint64(32)
+		if len(body.body) >= 128 {
+			localLimit = uint64(len(localStorage))
+		}
+		scalarLocals = v.scalarRunLocals(localStorage[:min(localLimit, v.localCount)])
+		if properties, ok := v.memoryProperties(0); ok {
+			address = I32
+			if properties&externTypeAddr64 != 0 {
+				address = I64
+			}
+		}
+	}
 	if facts != nil {
 		for {
 			if len(v.ctrls) == 0 {
@@ -1005,6 +1021,9 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 			}
 			// Immediate-free scalar operations need neither a decoded instruction
 			// payload nor the general control/memory dispatcher.
+			if scalarLocals != nil {
+				v.stepScalarRun(r, scalarLocals, address, facts)
+			}
 			if r.pos < len(r.data) {
 				opcode := r.data[r.pos]
 				if opcode >= 0x20 && opcode <= 0x24 || opcode >= 0x41 && opcode <= 0x44 {
@@ -1082,6 +1101,9 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 				return &DecodeError{Code: ErrSectionSizeMismatch, Offset: r.off()}
 			}
 			return nil
+		}
+		if scalarLocals != nil {
+			v.stepScalarRun(r, scalarLocals, address, facts)
 		}
 		if r.pos < len(r.data) {
 			opcode := r.data[r.pos]
@@ -1559,11 +1581,18 @@ func (v *funcValidator) stepDirectScalarImmediate(r *reader, opcode byte) (Instr
 		case 0x22:
 			kind = InstrLocalTee
 		}
-		index, e := r.u32()
+		if r.pos < len(r.data) {
+			index := r.data[r.pos]
+			if index < 0x80 {
+				r.pos++
+				return kind, v.stepLocalIndex(kind, uint32(index))
+			}
+		}
+		index, e := r.leb(false, 32)
 		if e != nil {
 			return kind, e
 		}
-		return kind, v.stepLocalIndex(kind, index)
+		return kind, v.stepLocalIndex(kind, uint32(index))
 	case 0x23, 0x24:
 		kind = InstrGlobalGet
 		if opcode == 0x24 {
@@ -1574,12 +1603,20 @@ func (v *funcValidator) stepDirectScalarImmediate(r *reader, opcode byte) (Instr
 			return kind, e
 		}
 		return kind, v.step(&Instruction{Kind: kind, Index: index})
-	case 0x41:
+	case 0x41, 0x42:
 		kind, typ = InstrI32Const, I32
-		_, err = r.i32()
-	case 0x42:
-		kind, typ = InstrI64Const, I64
-		_, err = r.i64()
+		width := uint32(32)
+		if opcode == 0x42 {
+			kind, typ = InstrI64Const, I64
+			width = 64
+		}
+		// The validator needs the type, so one-byte constants need no
+		// decoded or sign-extended value.
+		if r.pos < len(r.data) && r.data[r.pos] < 0x80 {
+			r.pos++
+		} else {
+			_, err = r.leb(true, width)
+		}
 	case 0x43:
 		kind, typ = InstrF32Const, F32
 		_, err = r.le32()

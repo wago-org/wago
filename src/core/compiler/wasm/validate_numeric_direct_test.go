@@ -34,6 +34,15 @@ func TestDirectNumericStackEffectParity(t *testing.T) {
 								direct := funcValidator{ctrls: []ctrlFrame{frame}, vals: append([]val(nil), values...)}
 								want := reference.step(&Instruction{Kind: kind})
 								got := direct.stepDirectNumeric(kind)
+								run := funcValidator{ctrls: []ctrlFrame{frame}, vals: append([]val(nil), values...)}
+								cursor := reader{data: []byte{byte(opcode)}}
+								run.stepScalarRun(&cursor, nil, ValType{}, nil)
+								if cursor.pos == 1 && (want != nil || !reflect.DeepEqual(run.vals, reference.vals)) {
+									t.Fatalf("opcode %#x run gave %v, reference gave %v/%v", opcode, run.vals, reference.vals, want)
+								}
+								if cursor.pos == 0 && !reflect.DeepEqual(run.vals, values) && len(values) != 0 {
+									t.Fatalf("opcode %#x changed a rejected stack: %v -> %v", opcode, values, run.vals)
+								}
 								if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(direct.vals, reference.vals) {
 									t.Fatalf("opcode %#x unreachable=%t height=%d unknownMask=%d stack=%v: direct=%v/%v reference=%v/%v", opcode, unreachable, height, unknownMask, values, got, direct.vals, want, reference.vals)
 								}

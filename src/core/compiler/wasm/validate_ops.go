@@ -873,6 +873,7 @@ func init() {
 	setOpEffects(opEffect{cat: effStore, a: effectI64}, InstrI64Store8)
 	setOpEffects(opEffect{cat: effStore, a: effectI64, align: 1}, InstrI64Store16)
 	setOpEffects(opEffect{cat: effStore, a: effectI64, align: 2}, InstrI64Store32)
+	initScalarRunNumeric()
 }
 
 func (v *funcValidator) stepLocalIndex(kind InstrKind, index uint32) error {
