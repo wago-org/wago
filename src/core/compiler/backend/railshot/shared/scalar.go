@@ -43,7 +43,7 @@ func AdmitScalar(code []byte, ft *wasm.CompType, localTypes []wasm.ValType) Scal
 			}
 		}
 	}
-	return admitScalar(code, ft, len(localTypes), zeros)
+	return admitScalar(code, ft, len(localTypes), zeros, nil)
 }
 
 func scalarInteger(t wasm.ValType) bool {
@@ -53,6 +53,21 @@ func scalarInteger(t wasm.ValType) bool {
 // AdmitScalarFunction reads the existing run-length declarations directly.
 // Admission needs only the count and zero widths, not an expanded type array.
 func AdmitScalarFunction(c *wasm.Func, ft *wasm.CompType) ScalarSummary {
+	return planScalarFunction(c, ft, nil)
+}
+
+// PrepareScalarFunction records the instructions consumed by admission. The
+// worker owns the tape until CompilePreparedScalar or the next preparation.
+func (s *ScalarState) PrepareScalarFunction(c *wasm.Func, ft *wasm.CompType) ScalarSummary {
+	s.tape = s.tape[:0]
+	summary := planScalarFunction(c, ft, &s.tape)
+	if !summary.Eligible {
+		s.tape = s.tape[:0]
+	}
+	return summary
+}
+
+func planScalarFunction(c *wasm.Func, ft *wasm.CompType, tape *[]scalarInstruction) ScalarSummary {
 	nLocals := len(ft.Params)
 	var zeros [2]bool
 	for _, run := range c.Locals.Runs {
@@ -71,10 +86,44 @@ func AdmitScalarFunction(c *wasm.Func, ft *wasm.CompType) ScalarSummary {
 			}
 		}
 	}
-	return admitScalar(c.BodyBytes, ft, nLocals, zeros)
+	return admitScalar(c.BodyBytes, ft, nLocals, zeros, tape)
 }
 
-func admitScalar(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool) ScalarSummary {
+// Each tape index identifies one source instruction. The immediate is already
+// decoded, and pc retains the original coordinate for diagnostics.
+type scalarInstruction struct {
+	immediate int64
+	pc        uint32
+	opcode    byte
+}
+
+func readScalarInstruction(r *wasm.Reader) (scalarInstruction, error) {
+	pc := r.Offset()
+	opcode, err := r.Byte()
+	if err != nil {
+		return scalarInstruction{}, err
+	}
+	instruction := scalarInstruction{pc: uint32(pc), opcode: opcode}
+	switch opcode {
+	case 0x02, 0x04:
+		var v byte
+		v, err = r.Byte()
+		instruction.immediate = int64(v)
+	case 0x20, 0x21, 0x22:
+		var v uint32
+		v, err = r.U32()
+		instruction.immediate = int64(v)
+	case 0x41:
+		var v int32
+		v, err = r.I32()
+		instruction.immediate = int64(v)
+	case 0x42:
+		instruction.immediate, err = r.I64()
+	}
+	return instruction, err
+}
+
+func admitScalar(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool, tape *[]scalarInstruction) ScalarSummary {
 	s := ScalarSummary{Nodes: len(ft.Params) + 1}
 	// Preserve the pilot's admission budget independently of storage bounds.
 	budget := nLocals + 1
@@ -103,31 +152,22 @@ func admitScalar(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool
 	depth, stack := 1, 0
 	r := wasm.ReaderFrom(code)
 	for depth > 0 {
-		op, e := r.Byte()
-		if e != nil {
+		instruction, err := readScalarInstruction(&r)
+		if err != nil {
 			return s
 		}
+		op := instruction.opcode
 		budget++
 		if budget > scalarMaxNodes {
 			return s
 		}
 		switch op {
 		case 0x01:
-		case 0x41:
+		case 0x41, 0x42:
 			s.Nodes++
-			if _, e = r.I32(); e != nil {
-				return s
-			}
-			stack++
-		case 0x42:
-			s.Nodes++
-			if _, e = r.I64(); e != nil {
-				return s
-			}
 			stack++
 		case 0x20, 0x21, 0x22:
-			x, e := r.U32()
-			if e != nil || int(x) >= nLocals {
+			if instruction.immediate >= int64(nLocals) {
 				return s
 			}
 			if op == 0x20 {
@@ -139,8 +179,8 @@ func admitScalar(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool
 			stack--
 		case 0x02, 0x04:
 			budget += nLocals + 2*s.MaxStack
-			t, e := r.Byte()
-			if e != nil || depth == len(ctrl) {
+			t := byte(instruction.immediate)
+			if depth == len(ctrl) {
 				return s
 			}
 			result := 0
@@ -197,6 +237,9 @@ func admitScalar(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool
 		}
 		if stack > s.MaxStack {
 			s.MaxStack = stack
+		}
+		if tape != nil {
+			*tape = append(*tape, instruction)
 		}
 	}
 	if r.Offset() != len(code) {
@@ -341,10 +384,11 @@ type scalarState = struct {
 	// Scratch counters are accounting envelopes, not process-memory peaks.
 	Peak, Discarded uint64
 	Spills, Reloads int
+	tape            []scalarInstruction
 }
 
 func (s *ScalarState) Memory() uint64 {
-	return uint64(cap(s.nodes))*uint64(unsafe.Sizeof(scalarNode{})) + uint64(cap(s.stack)+cap(s.locals))*4 + uint64(cap(s.widths)) + uint64(cap(s.controls))*uint64(unsafe.Sizeof(scalarControl{})) + uint64(cap(s.freeSlots))*8
+	return uint64(cap(s.tape))*uint64(unsafe.Sizeof(scalarInstruction{})) + uint64(cap(s.nodes))*uint64(unsafe.Sizeof(scalarNode{})) + uint64(cap(s.stack)+cap(s.locals))*4 + uint64(cap(s.widths)) + uint64(cap(s.controls))*uint64(unsafe.Sizeof(scalarControl{})) + uint64(cap(s.freeSlots))*8
 }
 func (s *ScalarState) node(id scalarID) *scalarNode { return &s.nodes[id] }
 func (s *ScalarState) add(n scalarNode) scalarID {
@@ -863,10 +907,21 @@ func (s *ScalarState) condition(id scalarID) int {
 // CompileScalar consumes bytecode directly with bounded deferred expression
 // trees. It assumes the caller validated and admitted the same immutable bytes.
 func (s *ScalarState) CompileScalar(code []byte, summary ScalarSummary, localWide []bool, nParams int, target ScalarTarget) (int, error) {
-	return s.compileScalar(code, summary, localWide, nParams, target)
+	return s.compileScalar(code, nil, summary, localWide, nParams, target)
 }
 
-func (s *ScalarState) compileScalar(code []byte, summary ScalarSummary, localWide []bool, nParams int, target ScalarTarget) (int, error) {
+// CompilePreparedScalar consumes the tape for the most recent successful
+// preparation on this worker.
+func (s *ScalarState) CompilePreparedScalar(summary ScalarSummary, localWide []bool, nParams int, target ScalarTarget) (int, error) {
+	tape := s.tape
+	s.tape = s.tape[:0]
+	if len(tape) == 0 {
+		return 0, fmt.Errorf("shared scalar: missing instruction tape")
+	}
+	return s.compileScalar(nil, tape, summary, localWide, nParams, target)
+}
+
+func (s *ScalarState) compileScalar(code []byte, tape []scalarInstruction, summary ScalarSummary, localWide []bool, nParams int, target ScalarTarget) (int, error) {
 	if !summary.Eligible {
 		return 0, fmt.Errorf("shared scalar: unadmitted function")
 	}
@@ -957,31 +1012,25 @@ func (s *ScalarState) compileScalar(code []byte, summary ScalarSummary, localWid
 	}
 	r := wasm.ReaderFrom(code)
 	returned := false
-	for {
-		s.sourceInstruction(r.Offset())
-		op, err := r.Byte()
-		if err != nil {
-			return 0, err
+	for next := 0; ; next++ {
+		var instruction scalarInstruction
+		if tape != nil {
+			instruction = tape[next]
+		} else {
+			var err error
+			instruction, err = readScalarInstruction(&r)
+			if err != nil {
+				return 0, err
+			}
 		}
+		s.sourceInstruction(int(instruction.pc))
+		op := instruction.opcode
 		switch op {
 		case 0x01:
-		case 0x41:
-			v, e := r.I32()
-			if e != nil {
-				return 0, e
-			}
-			s.stack = append(s.stack, s.add(scalarNode{kind: ScalarConstant, constant: int64(v), refs: 1}))
-		case 0x42:
-			v, e := r.I64()
-			if e != nil {
-				return 0, e
-			}
-			s.stack = append(s.stack, s.add(scalarNode{kind: ScalarConstant, constant: v, wide: true, refs: 1}))
+		case 0x41, 0x42:
+			s.stack = append(s.stack, s.add(scalarNode{kind: ScalarConstant, constant: instruction.immediate, wide: op == 0x42, refs: 1}))
 		case 0x20, 0x21, 0x22:
-			x, e := r.U32()
-			if e != nil {
-				return 0, e
-			}
+			x := uint32(instruction.immediate)
 			if op == 0x20 {
 				id := s.locals[x]
 				s.retain(id)
@@ -1011,12 +1060,8 @@ func (s *ScalarState) compileScalar(code []byte, summary ScalarSummary, localWid
 		case 0x1a:
 			s.release(s.pop())
 		case 0x02, 0x04:
-			t, e := r.Byte()
-			if e != nil {
-				return 0, e
-			}
 			result := 0
-			if t != 0x40 {
+			if instruction.immediate != 0x40 {
 				result = 1
 			}
 			fr := scalarControl{result: result, isIf: op == 0x04, falseSite: -1, endSite: -1}
@@ -1111,6 +1156,7 @@ func (s *ScalarState) FinishWorker() {
 		finishSourceWorker(s)
 	}
 	s.Discarded += s.Memory()
+	s.tape = nil
 	s.nodes = nil
 	s.stack = nil
 	s.locals = nil

@@ -4501,7 +4501,7 @@ func (f *fn) finalizeStats(codeLen int) {
 func (f *fn) runBody(c *wasm.Func) error {
 	if f.scalarSummary.Eligible {
 		f.ctrl = f.sc.ctrl[:0]
-		return f.scalarBody(c)
+		return f.scalarBody()
 	}
 
 	sc := f.scratchState()

@@ -4346,7 +4346,7 @@ func (f *fn) runBody(c *wasm.Func) error {
 	f.innermostLoop = 0
 	if f.scalarSummary.Eligible {
 		f.ctrl = f.sc.ctrl[:0]
-		return f.scalarBody(c)
+		return f.scalarBody()
 	}
 
 	sc := f.scratchState()
