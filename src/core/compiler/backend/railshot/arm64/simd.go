@@ -711,24 +711,27 @@ func (f *fn) v128BinDirect(op func(dst, s1, s2 Reg), swap, invert bool) {
 
 // v128Unary lowers a single-instruction unary v128 op (op(dst, src)).
 func (f *fn) v128Unary(r *wasm.Reader, op func(dst, src Reg)) error {
+	dst, src := f.v128UnaryResult()
+	op(dst, src)
+	f.pushVReg(dst)
+	return nil
+}
+
+func (f *fn) v128UnaryResult() (dst, src Reg) {
 	a := f.popValue()
 	if !f.opt(optV128DirectResults) {
 		x := f.materializeV128(a)
-		op(x, x)
-		f.pushVReg(x)
-		return nil
+		return x, x
 	}
 	src, owned := f.operandRegV128(a)
-	dst := src
+	dst = src
 	if !owned {
 		f.stats.peep("v128-direct-result")
 		f.fpinned = f.fpinned.add(src)
 		dst = f.allocFReg(maskOf(src))
 		f.fpinned = f.fpinned.remove(src)
 	}
-	op(dst, src)
-	f.pushVReg(dst)
-	return nil
+	return dst, src
 }
 
 func (f *fn) v128NarrowI16x8ToI8x16(r *wasm.Reader, signed bool) error {
@@ -2164,6 +2167,11 @@ func (f *fn) emitFD(r *wasm.Reader) error {
 	if err != nil {
 		return err
 	}
+	if sub < uint32(len(simdRecipes)) {
+		if recipe := simdRecipes[sub]; recipe != 0 {
+			return f.emitSIMDRecipe(r, recipe)
+		}
+	}
 	switch sub {
 	case 0: // v128.load
 		return f.v128Load(r)
@@ -2204,16 +2212,6 @@ func (f *fn) emitFD(r *wasm.Reader) error {
 		return f.i8x16Shuffle(r, lanes)
 	case 14: // i8x16.swizzle
 		f.i8x16Swizzle()
-	case 256: // i8x16.relaxed_swizzle: deterministic raw TBL semantics.
-		return f.v128Bin(r, f.a.NeonTbl)
-	case 257: // i32x4.relaxed_trunc_f32x4_s: conservative saturating choice.
-		return f.v128I32x4TruncSat(r, false, true)
-	case 258: // i32x4.relaxed_trunc_f32x4_u: conservative saturating choice.
-		return f.v128I32x4TruncSat(r, false, false)
-	case 259: // i32x4.relaxed_trunc_f64x2_s_zero: conservative saturating choice.
-		return f.v128I32x4TruncSat(r, true, true)
-	case 260: // i32x4.relaxed_trunc_f64x2_u_zero: conservative saturating choice.
-		return f.v128I32x4TruncSat(r, true, false)
 	case 261: // f32x4.relaxed_madd: deterministic FMUL + FADD choice.
 		f.v128RelaxedMadd(false, false)
 	case 262: // f32x4.relaxed_nmadd: deterministic FMUL then subtract from addend.
@@ -2224,16 +2222,6 @@ func (f *fn) emitFD(r *wasm.Reader) error {
 		f.v128RelaxedMadd(true, true)
 	case 265, 266, 267, 268: // relaxed_laneselect: deterministic bitselect choice.
 		f.v128Bitselect()
-	case 269: // f32x4.relaxed_min: deterministic native FMIN choice.
-		return f.v128Bin(r, func(dst, s1, s2 Reg) { f.a.NeonFmin(dst, s1, s2, false) })
-	case 270: // f32x4.relaxed_max: deterministic native FMAX choice.
-		return f.v128Bin(r, func(dst, s1, s2 Reg) { f.a.NeonFmax(dst, s1, s2, false) })
-	case 271: // f64x2.relaxed_min: deterministic native FMIN choice.
-		return f.v128Bin(r, func(dst, s1, s2 Reg) { f.a.NeonFmin(dst, s1, s2, true) })
-	case 272: // f64x2.relaxed_max: deterministic native FMAX choice.
-		return f.v128Bin(r, func(dst, s1, s2 Reg) { f.a.NeonFmax(dst, s1, s2, true) })
-	case 273: // i16x8.relaxed_q15mulr_s: deterministic raw SQRDMULH choice.
-		return f.v128Bin(r, f.a.NeonSqrdmulhH)
 	case 274: // i16x8.relaxed_dot_i8x16_i7x16_s: deterministic signed scalar dot with i16 saturation.
 		f.i16x8RelaxedDotI8x16I7x16S()
 	case 275: // i32x4.relaxed_dot_i8x16_i7x16_add_s: deterministic signed scalar dot-add.
@@ -2252,66 +2240,6 @@ func (f *fn) emitFD(r *wasm.Reader) error {
 			return err
 		}
 		f.v128ReplaceLane(sub, lane)
-	case 35: // i8x16.eq
-		return f.v128Bin(r, f.a.NeonCmeqB)
-	case 36: // i8x16.ne
-		return f.v128BinNot(r, f.a.NeonCmeqB)
-	case 37: // i8x16.lt_s
-		return f.v128SignedCmp(r, f.a.NeonCmgtB, true, false)
-	case 38: // i8x16.lt_u
-		return f.v128UnsignedCmp(r, f.a.NeonCmhiB, true)
-	case 39: // i8x16.gt_s
-		return f.v128Bin(r, f.a.NeonCmgtB)
-	case 40: // i8x16.gt_u
-		return f.v128UnsignedCmp(r, f.a.NeonCmhiB, false)
-	case 41: // i8x16.le_s
-		return f.v128SignedCmp(r, f.a.NeonCmgeB, true, false)
-	case 42: // i8x16.le_u
-		return f.v128UnsignedCmp(r, f.a.NeonCmhsB, true)
-	case 43: // i8x16.ge_s
-		return f.v128SignedCmp(r, f.a.NeonCmgeB, false, false)
-	case 44: // i8x16.ge_u
-		return f.v128UnsignedCmp(r, f.a.NeonCmhsB, false)
-	case 45: // i16x8.eq
-		return f.v128Bin(r, f.a.NeonCmeqH)
-	case 46: // i16x8.ne
-		return f.v128BinNot(r, f.a.NeonCmeqH)
-	case 47: // i16x8.lt_s
-		return f.v128SignedCmp(r, f.a.NeonCmgtH, true, false)
-	case 48: // i16x8.lt_u
-		return f.v128UnsignedCmp(r, f.a.NeonCmhiH, true)
-	case 49: // i16x8.gt_s
-		return f.v128Bin(r, f.a.NeonCmgtH)
-	case 50: // i16x8.gt_u
-		return f.v128UnsignedCmp(r, f.a.NeonCmhiH, false)
-	case 51: // i16x8.le_s
-		return f.v128SignedCmp(r, f.a.NeonCmgeH, true, false)
-	case 52: // i16x8.le_u
-		return f.v128UnsignedCmp(r, f.a.NeonCmhsH, true)
-	case 53: // i16x8.ge_s
-		return f.v128SignedCmp(r, f.a.NeonCmgeH, false, false)
-	case 54: // i16x8.ge_u
-		return f.v128UnsignedCmp(r, f.a.NeonCmhsH, false)
-	case 55: // i32x4.eq
-		return f.v128Bin(r, f.a.NeonCmeqS)
-	case 56: // i32x4.ne
-		return f.v128BinNot(r, f.a.NeonCmeqS)
-	case 57: // i32x4.lt_s
-		return f.v128SignedCmp(r, f.a.NeonCmgtS, true, false)
-	case 58: // i32x4.lt_u
-		return f.v128UnsignedCmp(r, f.a.NeonCmhiS, true)
-	case 59: // i32x4.gt_s
-		return f.v128Bin(r, f.a.NeonCmgtS)
-	case 60: // i32x4.gt_u
-		return f.v128UnsignedCmp(r, f.a.NeonCmhiS, false)
-	case 61: // i32x4.le_s
-		return f.v128SignedCmp(r, f.a.NeonCmgeS, true, false)
-	case 62: // i32x4.le_u
-		return f.v128UnsignedCmp(r, f.a.NeonCmhsS, true)
-	case 63: // i32x4.ge_s
-		return f.v128SignedCmp(r, f.a.NeonCmgeS, false, false)
-	case 64: // i32x4.ge_u
-		return f.v128UnsignedCmp(r, f.a.NeonCmhsS, false)
 	case 65: // f32x4.eq
 		return f.v128FCmp(r, false, vfcmpEqOQ)
 	case 66: // f32x4.ne
@@ -2340,166 +2268,38 @@ func (f *fn) emitFD(r *wasm.Reader) error {
 		return f.v128NarrowI16x8ToI8x16(r, true)
 	case 102: // i8x16.narrow_i16x8_u
 		return f.v128NarrowI16x8ToI8x16(r, false)
-	case 103: // f32x4.ceil
-		return f.v128FloatRound(r, false, roundCeil)
-	case 104: // f32x4.floor
-		return f.v128FloatRound(r, false, roundFloor)
-	case 105: // f32x4.trunc
-		return f.v128FloatRound(r, false, roundTrunc)
-	case 106: // f32x4.nearest
-		return f.v128FloatRound(r, false, roundNearest)
 	case 107: // i8x16.shl
 		return f.i8x16Shift(r, f.a.NeonUshlB, f.a.NeonShlB, false)
 	case 108: // i8x16.shr_s
 		return f.i8x16Shift(r, f.a.NeonSshrvB, f.a.NeonSshrB, true)
 	case 109: // i8x16.shr_u
 		return f.i8x16Shift(r, f.a.NeonUshrvB, f.a.NeonUshrB, true)
-	case 110: // i8x16.add
-		return f.v128Bin(r, f.a.NeonAddB)
-	case 111: // i8x16.add_sat_s
-		return f.v128Bin(r, f.a.NeonSqaddB)
-	case 112: // i8x16.add_sat_u
-		return f.v128Bin(r, f.a.NeonUqaddB)
-	case 113: // i8x16.sub
-		return f.v128Bin(r, f.a.NeonSubB)
-	case 114: // i8x16.sub_sat_s
-		return f.v128Bin(r, f.a.NeonSqsubB)
-	case 115: // i8x16.sub_sat_u
-		return f.v128Bin(r, f.a.NeonUqsubB)
-	case 116: // f64x2.ceil
-		return f.v128FloatRound(r, true, roundCeil)
-	case 117: // f64x2.floor
-		return f.v128FloatRound(r, true, roundFloor)
-	case 118: // i8x16.min_s
-		return f.v128Bin(r, f.a.NeonSminB)
-	case 119: // i8x16.min_u
-		return f.v128Bin(r, f.a.NeonUminB)
-	case 120: // i8x16.max_s
-		return f.v128Bin(r, f.a.NeonSmaxB)
-	case 121: // i8x16.max_u
-		return f.v128Bin(r, f.a.NeonUmaxB)
-	case 122: // f64x2.trunc
-		return f.v128FloatRound(r, true, roundTrunc)
-	case 123: // i8x16.avgr_u
-		return f.v128Bin(r, f.a.NeonUrhaddB)
-	case 124: // i16x8.extadd_pairwise_i8x16_s
-		return f.i16x8ExtaddPairwiseI8x16(r, true)
-	case 125: // i16x8.extadd_pairwise_i8x16_u
-		return f.i16x8ExtaddPairwiseI8x16(r, false)
-	case 126: // i32x4.extadd_pairwise_i16x8_s
-		return f.i32x4ExtaddPairwiseI16x8(r, true)
-	case 127: // i32x4.extadd_pairwise_i16x8_u
-		return f.i32x4ExtaddPairwiseI16x8(r, false)
 	case 130: // i16x8.q15mulr_sat_s
 		return f.i16x8Q15mulrSatS(r)
 	case 133: // i16x8.narrow_i32x4_s
 		return f.v128NarrowI32x4ToI16x8(r, true)
 	case 134: // i16x8.narrow_i32x4_u
 		return f.v128NarrowI32x4ToI16x8(r, false)
-	case 135: // i16x8.extend_low_i8x16_s
-		return f.i16x8ExtendI8x16(r, true, false)
-	case 136: // i16x8.extend_high_i8x16_s
-		return f.i16x8ExtendI8x16(r, true, true)
-	case 137: // i16x8.extend_low_i8x16_u
-		return f.i16x8ExtendI8x16(r, false, false)
-	case 138: // i16x8.extend_high_i8x16_u
-		return f.i16x8ExtendI8x16(r, false, true)
 	case 139: // i16x8.shl
 		return f.i16x8Shift(r, f.a.NeonUshlH, f.a.NeonShlH, false)
 	case 140: // i16x8.shr_s
 		return f.i16x8Shift(r, f.a.NeonSshrvH, f.a.NeonSshrH, true)
 	case 141: // i16x8.shr_u
 		return f.i16x8Shift(r, f.a.NeonUshrvH, f.a.NeonUshrH, true)
-	case 142: // i16x8.add
-		return f.v128Bin(r, f.a.NeonAddH)
-	case 143: // i16x8.add_sat_s
-		return f.v128Bin(r, f.a.NeonSqaddH)
-	case 144: // i16x8.add_sat_u
-		return f.v128Bin(r, f.a.NeonUqaddH)
-	case 145: // i16x8.sub
-		return f.v128Bin(r, f.a.NeonSubH)
-	case 146: // i16x8.sub_sat_s
-		return f.v128Bin(r, f.a.NeonSqsubH)
-	case 147: // i16x8.sub_sat_u
-		return f.v128Bin(r, f.a.NeonUqsubH)
-	case 148: // f64x2.nearest
-		return f.v128FloatRound(r, true, roundNearest)
-	case 149: // i16x8.mul
-		return f.v128Bin(r, f.a.NeonMulH)
-	case 150: // i16x8.min_s
-		return f.v128Bin(r, f.a.NeonSminH)
-	case 151: // i16x8.min_u
-		return f.v128Bin(r, f.a.NeonUminH)
-	case 152: // i16x8.max_s
-		return f.v128Bin(r, f.a.NeonSmaxH)
-	case 153: // i16x8.max_u
-		return f.v128Bin(r, f.a.NeonUmaxH)
-	case 155: // i16x8.avgr_u
-		return f.v128Bin(r, f.a.NeonUrhaddH)
-	case 156: // i16x8.extmul_low_i8x16_s
-		return f.i16x8ExtmulI8x16(r, true, false)
-	case 157: // i16x8.extmul_high_i8x16_s
-		return f.i16x8ExtmulI8x16(r, true, true)
-	case 158: // i16x8.extmul_low_i8x16_u
-		return f.i16x8ExtmulI8x16(r, false, false)
-	case 159: // i16x8.extmul_high_i8x16_u
-		return f.i16x8ExtmulI8x16(r, false, true)
-	case 167: // i32x4.extend_low_i16x8_s
-		return f.i32x4ExtendI16x8(r, true, false)
-	case 168: // i32x4.extend_high_i16x8_s
-		return f.i32x4ExtendI16x8(r, true, true)
-	case 169: // i32x4.extend_low_i16x8_u
-		return f.i32x4ExtendI16x8(r, false, false)
-	case 170: // i32x4.extend_high_i16x8_u
-		return f.i32x4ExtendI16x8(r, false, true)
 	case 171: // i32x4.shl
 		return f.i32x4Shift(r, f.a.NeonUshlS, f.a.NeonShlS, false, false)
 	case 172: // i32x4.shr_s
 		return f.i32x4Shift(r, f.a.NeonSshrvS, f.a.NeonSshrS, true, false)
 	case 173: // i32x4.shr_u
 		return f.i32x4Shift(r, f.a.NeonUshrvS, f.a.NeonUshrS, true, true)
-	case 199: // i64x2.extend_low_i32x4_s
-		return f.i64x2ExtendI32x4(r, true, false)
-	case 200: // i64x2.extend_high_i32x4_s
-		return f.i64x2ExtendI32x4(r, true, true)
-	case 201: // i64x2.extend_low_i32x4_u
-		return f.i64x2ExtendI32x4(r, false, false)
-	case 202: // i64x2.extend_high_i32x4_u
-		return f.i64x2ExtendI32x4(r, false, true)
 	case 203: // i64x2.shl
 		return f.i64x2Shift(r, f.a.NeonUshlD, f.a.NeonShlD, false)
 	case 204: // i64x2.shr_s
 		return f.i64x2Shift(r, f.a.NeonSshrvD, f.a.NeonSshrD, true)
 	case 205: // i64x2.shr_u
 		return f.i64x2Shift(r, f.a.NeonUshrvD, f.a.NeonUshrD, true)
-	case 174: // i32x4.add
-		return f.v128Bin(r, f.a.NeonAddS)
-	case 177: // i32x4.sub
-		return f.v128Bin(r, f.a.NeonSubS)
-	case 181: // i32x4.mul
-		return f.v128Bin(r, f.a.NeonMulS)
-	case 182: // i32x4.min_s
-		return f.v128Bin(r, f.a.NeonSminS)
-	case 183: // i32x4.min_u
-		return f.v128Bin(r, f.a.NeonUminS)
-	case 184: // i32x4.max_s
-		return f.v128Bin(r, f.a.NeonSmaxS)
-	case 185: // i32x4.max_u
-		return f.v128Bin(r, f.a.NeonUmaxS)
 	case 186: // i32x4.dot_i16x8_s
 		return f.i32x4DotI16x8S(r)
-	case 188: // i32x4.extmul_low_i16x8_s
-		return f.i32x4ExtmulI16x8(r, true, false)
-	case 189: // i32x4.extmul_high_i16x8_s
-		return f.i32x4ExtmulI16x8(r, true, true)
-	case 190: // i32x4.extmul_low_i16x8_u
-		return f.i32x4ExtmulI16x8(r, false, false)
-	case 191: // i32x4.extmul_high_i16x8_u
-		return f.i32x4ExtmulI16x8(r, false, true)
-	case 206: // i64x2.add
-		return f.v128Bin(r, f.a.NeonAddD)
-	case 209: // i64x2.sub
-		return f.v128Bin(r, f.a.NeonSubD)
 	case 213: // i64x2.mul
 		return f.i64x2Mul(r)
 	case 220: // i64x2.extmul_low_i32x4_s
@@ -2510,10 +2310,6 @@ func (f *fn) emitFD(r *wasm.Reader) error {
 		f.i64x2ExtmulI32x4(false, false)
 	case 223: // i64x2.extmul_high_i32x4_u
 		f.i64x2ExtmulI32x4(false, true)
-	case 214: // i64x2.eq
-		return f.v128Bin(r, f.a.NeonCmeqD)
-	case 215: // i64x2.ne
-		return f.v128BinNot(r, f.a.NeonCmeqD)
 	case 216: // i64x2.lt_s
 		return f.i64x2SignedCmp(r, condL)
 	case 217: // i64x2.gt_s
@@ -2522,20 +2318,6 @@ func (f *fn) emitFD(r *wasm.Reader) error {
 		return f.i64x2SignedCmp(r, condLE)
 	case 219: // i64x2.ge_s
 		return f.i64x2SignedCmp(r, condGE)
-	case 224: // f32x4.abs
-		return f.v128IntegerAbs(r, func(dst, src Reg) { f.a.NeonFabs(dst, src, false) })
-	case 225: // f32x4.neg
-		return f.v128IntegerAbs(r, func(dst, src Reg) { f.a.NeonFneg(dst, src, false) })
-	case 227: // f32x4.sqrt
-		return f.v128IntegerAbs(r, func(dst, src Reg) { f.a.NeonFsqrt(dst, src, false) })
-	case 228: // f32x4.add
-		return f.v128Bin(r, func(dst, s1, s2 Reg) { f.a.NeonFadd(dst, s1, s2, false) })
-	case 229: // f32x4.sub
-		return f.v128Bin(r, func(dst, s1, s2 Reg) { f.a.NeonFsub(dst, s1, s2, false) })
-	case 230: // f32x4.mul
-		return f.v128Bin(r, func(dst, s1, s2 Reg) { f.a.NeonFmul(dst, s1, s2, false) })
-	case 231: // f32x4.div
-		return f.v128Bin(r, func(dst, s1, s2 Reg) { f.a.NeonFdiv(dst, s1, s2, false) })
 	case 232: // f32x4.min
 		return f.v128FloatMinMax(r, false, false)
 	case 233: // f32x4.max
@@ -2544,20 +2326,6 @@ func (f *fn) emitFD(r *wasm.Reader) error {
 		return f.v128FloatPMinMax(r, false, false)
 	case 235: // f32x4.pmax: deterministic pseudo-max with first operand winning equal/NaN-second lanes.
 		return f.v128FloatPMinMax(r, false, true)
-	case 236: // f64x2.abs
-		return f.v128IntegerAbs(r, func(dst, src Reg) { f.a.NeonFabs(dst, src, true) })
-	case 237: // f64x2.neg
-		return f.v128IntegerAbs(r, func(dst, src Reg) { f.a.NeonFneg(dst, src, true) })
-	case 239: // f64x2.sqrt
-		return f.v128IntegerAbs(r, func(dst, src Reg) { f.a.NeonFsqrt(dst, src, true) })
-	case 240: // f64x2.add
-		return f.v128Bin(r, func(dst, s1, s2 Reg) { f.a.NeonFadd(dst, s1, s2, true) })
-	case 241: // f64x2.sub
-		return f.v128Bin(r, func(dst, s1, s2 Reg) { f.a.NeonFsub(dst, s1, s2, true) })
-	case 242: // f64x2.mul
-		return f.v128Bin(r, func(dst, s1, s2 Reg) { f.a.NeonFmul(dst, s1, s2, true) })
-	case 243: // f64x2.div
-		return f.v128Bin(r, func(dst, s1, s2 Reg) { f.a.NeonFdiv(dst, s1, s2, true) })
 	case 244: // f64x2.min
 		return f.v128FloatMinMax(r, true, false)
 	case 245: // f64x2.max
@@ -2566,28 +2334,8 @@ func (f *fn) emitFD(r *wasm.Reader) error {
 		return f.v128FloatPMinMax(r, true, false)
 	case 247: // f64x2.pmax: deterministic pseudo-max with first operand winning equal/NaN-second lanes.
 		return f.v128FloatPMinMax(r, true, true)
-	case 248: // i32x4.trunc_sat_f32x4_s
-		return f.v128I32x4TruncSat(r, false, true)
-	case 249: // i32x4.trunc_sat_f32x4_u
-		return f.v128I32x4TruncSat(r, false, false)
-	case 250: // f32x4.convert_i32x4_s
-		return f.v128I32x4ConvertToFloat(r, false, true)
-	case 251: // f32x4.convert_i32x4_u
-		return f.v128I32x4ConvertToFloat(r, false, false)
-	case 252: // i32x4.trunc_sat_f64x2_s_zero
-		return f.v128I32x4TruncSat(r, true, true)
-	case 253: // i32x4.trunc_sat_f64x2_u_zero
-		return f.v128I32x4TruncSat(r, true, false)
-	case 254: // f64x2.convert_low_i32x4_s
-		return f.v128I32x4ConvertToFloat(r, true, true)
-	case 255: // f64x2.convert_low_i32x4_u
-		return f.v128I32x4ConvertToFloat(r, true, false)
 	case 83: // v128.any_true
 		f.v128AnyTrue()
-	case 94: // f32x4.demote_f64x2_zero
-		return f.v128DemoteF64x2Zero(r)
-	case 95: // f64x2.promote_low_f32x4
-		return f.v128PromoteLowF32x4(r)
 	case 99: // i8x16.all_true
 		f.i8x16AllTrue()
 	case 100: // i8x16.bitmask
@@ -2610,24 +2358,6 @@ func (f *fn) emitFD(r *wasm.Reader) error {
 		f.i64x2AllTrue()
 	case 196: // i64x2.bitmask
 		f.i64x2Bitmask()
-	case 96: // i8x16.abs
-		return f.v128IntegerAbs(r, f.a.NeonAbsB)
-	case 97: // i8x16.neg
-		return f.v128IntegerNeg(r, f.a.NeonNegB)
-	case 98: // i8x16.popcnt
-		return f.i8x16Popcnt(r)
-	case 128: // i16x8.abs
-		return f.v128IntegerAbs(r, f.a.NeonAbsH)
-	case 129: // i16x8.neg
-		return f.v128IntegerNeg(r, f.a.NeonNegH)
-	case 160: // i32x4.abs
-		return f.v128IntegerAbs(r, f.a.NeonAbsS)
-	case 161: // i32x4.neg
-		return f.v128IntegerNeg(r, f.a.NeonNegS)
-	case 192: // i64x2.abs
-		return f.i64x2Abs(r)
-	case 193: // i64x2.neg
-		return f.v128IntegerNeg(r, f.a.NeonNegD)
 	case 77: // v128.not
 		if f.tryV128NotAnd(r) {
 			break
@@ -2638,19 +2368,186 @@ func (f *fn) emitFD(r *wasm.Reader) error {
 			break
 		}
 		return f.v128Bin(r, f.a.NeonAnd16b)
-	case 79: // v128.andnot (a &^ b)
-		// NEON BIC Vd.16b, Vn.16b, Vm.16b computes Vn & ~Vm directly, so Wasm
-		// andnot(a,b) = a & ~b is a single BIC dst,a,b. As an op(dst,s1,s2) closure
-		// it sinks in place through v128Bin like the other binary ops.
-		return f.v128Bin(r, f.a.NeonAndn16b)
-	case 80: // v128.or
-		return f.v128Bin(r, f.a.NeonOrr16b)
-	case 81: // v128.xor
-		return f.v128Bin(r, f.a.NeonEor16b)
 	case 82: // v128.bitselect: (a & mask) | (b & ~mask)
 		f.v128Bitselect()
 	default:
 		return fmt.Errorf("arm64: unsupported 0xFD opcode %d", sub)
 	}
 	return nil
+}
+
+// SIMD recipes hold register-free machine words. The first word uses its unused
+// destination field for mode flags. A conversion can emit a second word whose
+// input is the destination of the first.
+const (
+	simdRecipeUnary   = 1
+	simdRecipeBinary  = 2
+	simdRecipeCompare = 4
+	simdRecipeSwap    = 8
+	simdRecipeInvert  = 16
+)
+
+var simdRecipes = [...]uint64{
+	35:  0x6e208c00 | simdRecipeBinary,                                        // i8x16.eq
+	36:  0x6e208c00 | simdRecipeBinary | simdRecipeCompare | simdRecipeInvert, // i8x16.ne
+	37:  0x4e203400 | simdRecipeBinary | simdRecipeCompare | simdRecipeSwap,   // i8x16.lt_s
+	38:  0x6e203400 | simdRecipeBinary | simdRecipeCompare | simdRecipeSwap,   // i8x16.lt_u
+	39:  0x4e203400 | simdRecipeBinary,                                        // i8x16.gt_s
+	40:  0x6e203400 | simdRecipeBinary | simdRecipeCompare,                    // i8x16.gt_u
+	41:  0x4e203c00 | simdRecipeBinary | simdRecipeCompare | simdRecipeSwap,   // i8x16.le_s
+	42:  0x6e203c00 | simdRecipeBinary | simdRecipeCompare | simdRecipeSwap,   // i8x16.le_u
+	43:  0x4e203c00 | simdRecipeBinary | simdRecipeCompare,                    // i8x16.ge_s
+	44:  0x6e203c00 | simdRecipeBinary | simdRecipeCompare,                    // i8x16.ge_u
+	45:  0x6e608c00 | simdRecipeBinary,                                        // i16x8.eq
+	46:  0x6e608c00 | simdRecipeBinary | simdRecipeCompare | simdRecipeInvert, // i16x8.ne
+	47:  0x4e603400 | simdRecipeBinary | simdRecipeCompare | simdRecipeSwap,   // i16x8.lt_s
+	48:  0x6e603400 | simdRecipeBinary | simdRecipeCompare | simdRecipeSwap,   // i16x8.lt_u
+	49:  0x4e603400 | simdRecipeBinary,                                        // i16x8.gt_s
+	50:  0x6e603400 | simdRecipeBinary | simdRecipeCompare,                    // i16x8.gt_u
+	51:  0x4e603c00 | simdRecipeBinary | simdRecipeCompare | simdRecipeSwap,   // i16x8.le_s
+	52:  0x6e603c00 | simdRecipeBinary | simdRecipeCompare | simdRecipeSwap,   // i16x8.le_u
+	53:  0x4e603c00 | simdRecipeBinary | simdRecipeCompare,                    // i16x8.ge_s
+	54:  0x6e603c00 | simdRecipeBinary | simdRecipeCompare,                    // i16x8.ge_u
+	55:  0x6ea08c00 | simdRecipeBinary,                                        // i32x4.eq
+	56:  0x6ea08c00 | simdRecipeBinary | simdRecipeCompare | simdRecipeInvert, // i32x4.ne
+	57:  0x4ea03400 | simdRecipeBinary | simdRecipeCompare | simdRecipeSwap,   // i32x4.lt_s
+	58:  0x6ea03400 | simdRecipeBinary | simdRecipeCompare | simdRecipeSwap,   // i32x4.lt_u
+	59:  0x4ea03400 | simdRecipeBinary,                                        // i32x4.gt_s
+	60:  0x6ea03400 | simdRecipeBinary | simdRecipeCompare,                    // i32x4.gt_u
+	61:  0x4ea03c00 | simdRecipeBinary | simdRecipeCompare | simdRecipeSwap,   // i32x4.le_s
+	62:  0x6ea03c00 | simdRecipeBinary | simdRecipeCompare | simdRecipeSwap,   // i32x4.le_u
+	63:  0x4ea03c00 | simdRecipeBinary | simdRecipeCompare,                    // i32x4.ge_s
+	64:  0x6ea03c00 | simdRecipeBinary | simdRecipeCompare,                    // i32x4.ge_u
+	79:  0x4e601c00 | simdRecipeBinary,                                        // v128.andnot (a &^ b)
+	80:  0x4ea01c00 | simdRecipeBinary,                                        // v128.or
+	81:  0x6e201c00 | simdRecipeBinary,                                        // v128.xor
+	94:  0x0e616800 | simdRecipeUnary,                                         // f32x4.demote_f64x2_zero
+	95:  0x0e617800 | simdRecipeUnary,                                         // f64x2.promote_low_f32x4
+	96:  0x4e20b800 | simdRecipeUnary,                                         // i8x16.abs
+	97:  0x6e20b800 | simdRecipeUnary,                                         // i8x16.neg
+	98:  0x4e205800 | simdRecipeUnary,                                         // i8x16.popcnt
+	103: 0x4ea18800 | simdRecipeUnary,                                         // f32x4.ceil
+	104: 0x4e219800 | simdRecipeUnary,                                         // f32x4.floor
+	105: 0x4ea19800 | simdRecipeUnary,                                         // f32x4.trunc
+	106: 0x4e218800 | simdRecipeUnary,                                         // f32x4.nearest
+	110: 0x4e208400 | simdRecipeBinary,                                        // i8x16.add
+	111: 0x4e200c00 | simdRecipeBinary,                                        // i8x16.add_sat_s
+	112: 0x6e200c00 | simdRecipeBinary,                                        // i8x16.add_sat_u
+	113: 0x6e208400 | simdRecipeBinary,                                        // i8x16.sub
+	114: 0x4e202c00 | simdRecipeBinary,                                        // i8x16.sub_sat_s
+	115: 0x6e202c00 | simdRecipeBinary,                                        // i8x16.sub_sat_u
+	116: 0x4ee18800 | simdRecipeUnary,                                         // f64x2.ceil
+	117: 0x4e619800 | simdRecipeUnary,                                         // f64x2.floor
+	118: 0x4e206c00 | simdRecipeBinary,                                        // i8x16.min_s
+	119: 0x6e206c00 | simdRecipeBinary,                                        // i8x16.min_u
+	120: 0x4e206400 | simdRecipeBinary,                                        // i8x16.max_s
+	121: 0x6e206400 | simdRecipeBinary,                                        // i8x16.max_u
+	122: 0x4ee19800 | simdRecipeUnary,                                         // f64x2.trunc
+	123: 0x6e201400 | simdRecipeBinary,                                        // i8x16.avgr_u
+	124: 0x4e202800 | simdRecipeUnary,                                         // i16x8.extadd_pairwise_i8x16_s
+	125: 0x6e202800 | simdRecipeUnary,                                         // i16x8.extadd_pairwise_i8x16_u
+	126: 0x4e602800 | simdRecipeUnary,                                         // i32x4.extadd_pairwise_i16x8_s
+	127: 0x6e602800 | simdRecipeUnary,                                         // i32x4.extadd_pairwise_i16x8_u
+	128: 0x4e60b800 | simdRecipeUnary,                                         // i16x8.abs
+	129: 0x6e60b800 | simdRecipeUnary,                                         // i16x8.neg
+	135: 0x0f08a400 | simdRecipeUnary,                                         // i16x8.extend_low_i8x16_s
+	136: 0x4f08a400 | simdRecipeUnary,                                         // i16x8.extend_high_i8x16_s
+	137: 0x2f08a400 | simdRecipeUnary,                                         // i16x8.extend_low_i8x16_u
+	138: 0x6f08a400 | simdRecipeUnary,                                         // i16x8.extend_high_i8x16_u
+	142: 0x4e608400 | simdRecipeBinary,                                        // i16x8.add
+	143: 0x4e600c00 | simdRecipeBinary,                                        // i16x8.add_sat_s
+	144: 0x6e600c00 | simdRecipeBinary,                                        // i16x8.add_sat_u
+	145: 0x6e608400 | simdRecipeBinary,                                        // i16x8.sub
+	146: 0x4e602c00 | simdRecipeBinary,                                        // i16x8.sub_sat_s
+	147: 0x6e602c00 | simdRecipeBinary,                                        // i16x8.sub_sat_u
+	148: 0x4e618800 | simdRecipeUnary,                                         // f64x2.nearest
+	149: 0x4e609c00 | simdRecipeBinary,                                        // i16x8.mul
+	150: 0x4e606c00 | simdRecipeBinary,                                        // i16x8.min_s
+	151: 0x6e606c00 | simdRecipeBinary,                                        // i16x8.min_u
+	152: 0x4e606400 | simdRecipeBinary,                                        // i16x8.max_s
+	153: 0x6e606400 | simdRecipeBinary,                                        // i16x8.max_u
+	155: 0x6e601400 | simdRecipeBinary,                                        // i16x8.avgr_u
+	156: 0x0e20c000 | simdRecipeBinary,                                        // i16x8.extmul_low_i8x16_s
+	157: 0x4e20c000 | simdRecipeBinary,                                        // i16x8.extmul_high_i8x16_s
+	158: 0x2e20c000 | simdRecipeBinary,                                        // i16x8.extmul_low_i8x16_u
+	159: 0x6e20c000 | simdRecipeBinary,                                        // i16x8.extmul_high_i8x16_u
+	160: 0x4ea0b800 | simdRecipeUnary,                                         // i32x4.abs
+	161: 0x6ea0b800 | simdRecipeUnary,                                         // i32x4.neg
+	167: 0x0f10a400 | simdRecipeUnary,                                         // i32x4.extend_low_i16x8_s
+	168: 0x4f10a400 | simdRecipeUnary,                                         // i32x4.extend_high_i16x8_s
+	169: 0x2f10a400 | simdRecipeUnary,                                         // i32x4.extend_low_i16x8_u
+	170: 0x6f10a400 | simdRecipeUnary,                                         // i32x4.extend_high_i16x8_u
+	174: 0x4ea08400 | simdRecipeBinary,                                        // i32x4.add
+	177: 0x6ea08400 | simdRecipeBinary,                                        // i32x4.sub
+	181: 0x4ea09c00 | simdRecipeBinary,                                        // i32x4.mul
+	182: 0x4ea06c00 | simdRecipeBinary,                                        // i32x4.min_s
+	183: 0x6ea06c00 | simdRecipeBinary,                                        // i32x4.min_u
+	184: 0x4ea06400 | simdRecipeBinary,                                        // i32x4.max_s
+	185: 0x6ea06400 | simdRecipeBinary,                                        // i32x4.max_u
+	188: 0x0e60c000 | simdRecipeBinary,                                        // i32x4.extmul_low_i16x8_s
+	189: 0x4e60c000 | simdRecipeBinary,                                        // i32x4.extmul_high_i16x8_s
+	190: 0x2e60c000 | simdRecipeBinary,                                        // i32x4.extmul_low_i16x8_u
+	191: 0x6e60c000 | simdRecipeBinary,                                        // i32x4.extmul_high_i16x8_u
+	192: 0x4ee0b800 | simdRecipeUnary,                                         // i64x2.abs
+	193: 0x6ee0b800 | simdRecipeUnary,                                         // i64x2.neg
+	199: 0x0f20a400 | simdRecipeUnary,                                         // i64x2.extend_low_i32x4_s
+	200: 0x4f20a400 | simdRecipeUnary,                                         // i64x2.extend_high_i32x4_s
+	201: 0x2f20a400 | simdRecipeUnary,                                         // i64x2.extend_low_i32x4_u
+	202: 0x6f20a400 | simdRecipeUnary,                                         // i64x2.extend_high_i32x4_u
+	206: 0x4ee08400 | simdRecipeBinary,                                        // i64x2.add
+	209: 0x6ee08400 | simdRecipeBinary,                                        // i64x2.sub
+	214: 0x6ee08c00 | simdRecipeBinary,                                        // i64x2.eq
+	215: 0x6ee08c00 | simdRecipeBinary | simdRecipeCompare | simdRecipeInvert, // i64x2.ne
+	224: 0x4ea0f800 | simdRecipeUnary,                                         // f32x4.abs
+	225: 0x6ea0f800 | simdRecipeUnary,                                         // f32x4.neg
+	227: 0x6ea1f800 | simdRecipeUnary,                                         // f32x4.sqrt
+	228: 0x4e20d400 | simdRecipeBinary,                                        // f32x4.add
+	229: 0x4ea0d400 | simdRecipeBinary,                                        // f32x4.sub
+	230: 0x6e20dc00 | simdRecipeBinary,                                        // f32x4.mul
+	231: 0x6e20fc00 | simdRecipeBinary,                                        // f32x4.div
+	236: 0x4ee0f800 | simdRecipeUnary,                                         // f64x2.abs
+	237: 0x6ee0f800 | simdRecipeUnary,                                         // f64x2.neg
+	239: 0x6ee1f800 | simdRecipeUnary,                                         // f64x2.sqrt
+	240: 0x4e60d400 | simdRecipeBinary,                                        // f64x2.add
+	241: 0x4ee0d400 | simdRecipeBinary,                                        // f64x2.sub
+	242: 0x6e60dc00 | simdRecipeBinary,                                        // f64x2.mul
+	243: 0x6e60fc00 | simdRecipeBinary,                                        // f64x2.div
+	248: 0x4ea1b800 | simdRecipeUnary,                                         // i32x4.trunc_sat_f32x4_s
+	249: 0x6ea1b800 | simdRecipeUnary,                                         // i32x4.trunc_sat_f32x4_u
+	250: 0x4e21d800 | simdRecipeUnary,                                         // f32x4.convert_i32x4_s
+	251: 0x6e21d800 | simdRecipeUnary,                                         // f32x4.convert_i32x4_u
+	252: 0x4ee1b800 | simdRecipeUnary | 0x0ea14800<<32,                        // i32x4.trunc_sat_f64x2_s_zero
+	253: 0x6ee1b800 | simdRecipeUnary | 0x2ea14800<<32,                        // i32x4.trunc_sat_f64x2_u_zero
+	254: 0x0f20a400 | simdRecipeUnary | 0x4e61d800<<32,                        // f64x2.convert_low_i32x4_s
+	255: 0x2f20a400 | simdRecipeUnary | 0x6e61d800<<32,                        // f64x2.convert_low_i32x4_u
+	256: 0x4e000000 | simdRecipeBinary,                                        // i8x16.relaxed_swizzle: deterministic raw TBL semantics.
+	257: 0x4ea1b800 | simdRecipeUnary,                                         // i32x4.relaxed_trunc_f32x4_s: conservative saturating choice.
+	258: 0x6ea1b800 | simdRecipeUnary,                                         // i32x4.relaxed_trunc_f32x4_u: conservative saturating choice.
+	259: 0x4ee1b800 | simdRecipeUnary | 0x0ea14800<<32,                        // i32x4.relaxed_trunc_f64x2_s_zero: conservative saturating choice.
+	260: 0x6ee1b800 | simdRecipeUnary | 0x2ea14800<<32,                        // i32x4.relaxed_trunc_f64x2_u_zero: conservative saturating choice.
+	269: 0x4ea0f400 | simdRecipeBinary,                                        // f32x4.relaxed_min: deterministic native FMIN choice.
+	270: 0x4e20f400 | simdRecipeBinary,                                        // f32x4.relaxed_max: deterministic native FMAX choice.
+	271: 0x4ee0f400 | simdRecipeBinary,                                        // f64x2.relaxed_min: deterministic native FMIN choice.
+	272: 0x4e60f400 | simdRecipeBinary,                                        // f64x2.relaxed_max: deterministic native FMAX choice.
+	273: 0x6e60b400 | simdRecipeBinary,                                        // i16x8.relaxed_q15mulr_s: deterministic raw SQRDMULH choice.
+}
+
+func (f *fn) emitSIMDRecipe(r *wasm.Reader, recipe uint64) error {
+	word := uint32(recipe) &^ 31
+	if recipe&simdRecipeUnary != 0 {
+		dst, src := f.v128UnaryResult()
+		f.a.NeonRecipe(word, dst, src, 0)
+		if follow := uint32(recipe >> 32); follow != 0 {
+			f.a.NeonRecipe(follow, dst, dst, 0)
+		}
+		f.pushVReg(dst)
+		return nil
+	}
+	emit := func(dst, lhs, rhs Reg) {
+		f.a.NeonRecipe(word, dst, lhs, rhs)
+	}
+	if recipe&simdRecipeCompare != 0 {
+		return f.v128SignedCmp(r, emit, recipe&simdRecipeSwap != 0, recipe&simdRecipeInvert != 0)
+	}
+	return f.v128Bin(r, emit)
 }
