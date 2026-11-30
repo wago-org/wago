@@ -317,24 +317,15 @@ func admitScalar(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool
 	return s
 }
 
-// ScalarOpcode maps only the admitted nontrapping semantics. Width refers to
-// operands; comparisons produce i32.
+// ScalarOpcode admits only the binary operations whose semantics and physical
+// lowering are supported by the pure scalar compiler.
 func ScalarOpcode(op byte) (IntOp, bool, bool) {
-	switch {
-	case op >= 0x6a && op <= 0x6c:
-		return []IntOp{IntAdd, IntSub, IntMul}[op-0x6a], false, true
-	case op >= 0x7c && op <= 0x7e:
-		return []IntOp{IntAdd, IntSub, IntMul}[op-0x7c], true, true
-	case op >= 0x71 && op <= 0x76:
-		return []IntOp{IntAnd, IntOr, IntXor, IntShl, IntShrS, IntShrU}[op-0x71], false, true
-	case op >= 0x83 && op <= 0x88:
-		return []IntOp{IntAnd, IntOr, IntXor, IntShl, IntShrS, IntShrU}[op-0x83], true, true
-	case op >= 0x46 && op <= 0x4f:
-		return []IntOp{IntEq, IntNe, IntLtS, IntLtU, IntGtS, IntGtU, IntLeS, IntLeU, IntGeS, IntGeU}[op-0x46], false, true
-	case op >= 0x51 && op <= 0x5a:
-		return []IntOp{IntEq, IntNe, IntLtS, IntLtU, IntGtS, IntGtU, IntLeS, IntLeU, IntGeS, IntGeU}[op-0x51], true, true
+	operation, wide := DecodeIntegerOpcode(op)
+	if operation == IntNone || operation == IntEqz || operation >= IntRotl && operation <= IntRotr ||
+		operation >= IntDivU && operation <= IntPopcnt {
+		return IntNone, false, false
 	}
-	return IntNone, false, false
+	return operation, wide, true
 }
 func scalarCompare(op IntOp) bool { return op >= IntEq && op <= IntGeU }
 

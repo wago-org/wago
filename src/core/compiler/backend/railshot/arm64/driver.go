@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -166,7 +167,7 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 			if f.unreachable {
 				err = f.classifier.SkipImmediate(r, op)
 			} else {
-				err = f.emitPlain(r, op)
+				err = f.emitPlainStep(r, op, true)
 			}
 		}
 		f.wideReciprocalActive = false
@@ -190,9 +191,51 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 	return nil
 }
 
+func (f *fn) emitIntegerValue(operation shared.IntOp, wide bool) {
+	typ := mtI32
+	if wide {
+		typ = mtI64
+	}
+	if operation == shared.IntEqz || operation >= shared.IntClz && operation <= shared.IntPopcnt {
+		f.pushUnOp(wOp(operation), typ)
+	} else {
+		f.pushBinOp(wOp(operation), typ)
+	}
+}
+
+// A run of pure, immediate-free integer instructions uses the original
+// function bytes as its tape. Only the cursor advances. Each emitted value
+// sees its distinct semantic position, and the first instruction that can
+// change control or has effects remains with the general driver.
+func (f *fn) completeIntegerRun(r *wasm.Reader) {
+	if profileEnabled || regallocCheckEnabled || f.selectGroupEnd != 0 ||
+		f.streamingReduction || f.storeFwd.valid || f.unreachable {
+		return
+	}
+	for {
+		op, ok := r.Peek()
+		if !ok {
+			return
+		}
+		operation, wide := shared.DecodeIntegerOpcode(op)
+		if operation == shared.IntNone || operation >= shared.IntDivU && operation <= shared.IntRemS {
+			return
+		}
+		f.wasmPC = f.tracePCBase + uint32(r.Offset())
+		_, _ = r.Byte()
+		// Pure integer opcodes preserve the frame-forwarding region.
+		f.wideReciprocalActive = true
+		f.emitIntegerValue(operation, wide)
+	}
+}
+
 // emitPlain lowers a single non-control opcode (leaves, arithmetic, memory,
 // conversions). Called only when reachable; dead code is skipped by the body loop.
 func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
+	return f.emitPlainStep(r, op, false)
+}
+
+func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 	switch op {
 	case 0x08: // throw
 		return f.opThrow(r)
@@ -322,136 +365,26 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 	case 0x26: // table.set
 		return f.tableSet(r)
 
-	// i32 comparisons / eqz
-	case 0x45:
-		f.pushUnOp(opEqz, mtI32)
-	case 0x46:
-		f.pushBinOp(opEq, mtI32)
-	case 0x47:
-		f.pushBinOp(opNe, mtI32)
-	case 0x48:
-		f.pushBinOp(opLtS, mtI32)
-	case 0x49:
-		f.pushBinOp(opLtU, mtI32)
-	case 0x4a:
-		f.pushBinOp(opGtS, mtI32)
-	case 0x4b:
-		f.pushBinOp(opGtU, mtI32)
-	case 0x4c:
-		f.pushBinOp(opLeS, mtI32)
-	case 0x4d:
-		f.pushBinOp(opLeU, mtI32)
-	case 0x4e:
-		f.pushBinOp(opGeS, mtI32)
-	case 0x4f:
-		f.pushBinOp(opGeU, mtI32)
-
-	// i64 comparisons / eqz
-	case 0x50:
-		f.pushUnOp(opEqz, mtI64)
-	case 0x51:
-		f.pushBinOp(opEq, mtI64)
-	case 0x52:
-		f.pushBinOp(opNe, mtI64)
-	case 0x53:
-		f.pushBinOp(opLtS, mtI64)
-	case 0x54:
-		f.pushBinOp(opLtU, mtI64)
-	case 0x55:
-		f.pushBinOp(opGtS, mtI64)
-	case 0x56:
-		f.pushBinOp(opGtU, mtI64)
-	case 0x57:
-		f.pushBinOp(opLeS, mtI64)
-	case 0x58:
-		f.pushBinOp(opLeU, mtI64)
-	case 0x59:
-		f.pushBinOp(opGeS, mtI64)
-	case 0x5a:
-		f.pushBinOp(opGeU, mtI64)
-
-	// i32 unary
-	case 0x67:
-		f.pushUnOp(opClz, mtI32)
-	case 0x68:
-		f.pushUnOp(opCtz, mtI32)
-	case 0x69:
-		f.pushUnOp(opPopcnt, mtI32)
-
-	// i32 arithmetic / logic / shift
-	case 0x6a:
-		f.pushBinOp(opAdd, mtI32)
-	case 0x6b:
-		f.pushBinOp(opSub, mtI32)
-	case 0x6c:
-		f.pushBinOp(opMul, mtI32)
-	case 0x6d:
-		if f.opt(optBoundedQuotient) && f.tryBoundedSignedQuotient(r) {
+	// Integer comparisons and arithmetic share their decoded source semantics.
+	case 0x45, 0x50, 0x67, 0x68, 0x69, 0x79, 0x7a, 0x7b:
+		operation, wide := shared.DecodeIntegerOpcode(op)
+		f.emitIntegerValue(operation, wide)
+		if allowRun {
+			f.completeIntegerRun(r)
+		}
+	case 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x51, 0x52,
+		0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x6a, 0x6b, 0x6c, 0x6d,
+		0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x7c,
+		0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88,
+		0x89, 0x8a:
+		if op == 0x6d && f.opt(optBoundedQuotient) && f.tryBoundedSignedQuotient(r) {
 			break
 		}
-		f.pushBinOp(opDivS, mtI32)
-	case 0x6e:
-		f.pushBinOp(opDivU, mtI32)
-	case 0x6f:
-		f.pushBinOp(opRemS, mtI32)
-	case 0x70:
-		f.pushBinOp(opRemU, mtI32)
-	case 0x71:
-		f.pushBinOp(opAnd, mtI32)
-	case 0x72:
-		f.pushBinOp(opOr, mtI32)
-	case 0x73:
-		f.pushBinOp(opXor, mtI32)
-	case 0x74:
-		f.pushBinOp(opShl, mtI32)
-	case 0x75:
-		f.pushBinOp(opShrS, mtI32)
-	case 0x76:
-		f.pushBinOp(opShrU, mtI32)
-	case 0x77:
-		f.pushBinOp(opRotl, mtI32)
-	case 0x78:
-		f.pushBinOp(opRotr, mtI32)
-
-	// i64 unary
-	case 0x79:
-		f.pushUnOp(opClz, mtI64)
-	case 0x7a:
-		f.pushUnOp(opCtz, mtI64)
-	case 0x7b:
-		f.pushUnOp(opPopcnt, mtI64)
-
-	// i64 arithmetic / logic / shift
-	case 0x7c:
-		f.pushBinOp(opAdd, mtI64)
-	case 0x7d:
-		f.pushBinOp(opSub, mtI64)
-	case 0x7e:
-		f.pushBinOp(opMul, mtI64)
-	case 0x7f:
-		f.pushBinOp(opDivS, mtI64)
-	case 0x80:
-		f.pushBinOp(opDivU, mtI64)
-	case 0x81:
-		f.pushBinOp(opRemS, mtI64)
-	case 0x82:
-		f.pushBinOp(opRemU, mtI64)
-	case 0x83:
-		f.pushBinOp(opAnd, mtI64)
-	case 0x84:
-		f.pushBinOp(opOr, mtI64)
-	case 0x85:
-		f.pushBinOp(opXor, mtI64)
-	case 0x86:
-		f.pushBinOp(opShl, mtI64)
-	case 0x87:
-		f.pushBinOp(opShrS, mtI64)
-	case 0x88:
-		f.pushBinOp(opShrU, mtI64)
-	case 0x89:
-		f.pushBinOp(opRotl, mtI64)
-	case 0x8a:
-		f.pushBinOp(opRotr, mtI64)
+		operation, wide := shared.DecodeIntegerOpcode(op)
+		f.emitIntegerValue(operation, wide)
+		if allowRun && (operation < shared.IntDivU || operation > shared.IntRemS) {
+			f.completeIntegerRun(r)
+		}
 
 	// linear memory: loads
 	case 0x28: // i32.load

@@ -48,6 +48,41 @@ const (
 	IntEqz
 )
 
+const integerOperandWide IntOp = 1 << 7
+
+// The binary opcode is the stable source identifier for the integer
+// comparisons and arithmetic instructions. Their selected operation and
+// operand width fit in one byte.
+var integerOpcode = [256]IntOp{
+	0x45: IntEqz, 0x46: IntEq, 0x47: IntNe,
+	0x48: IntLtS, 0x49: IntLtU, 0x4a: IntGtS,
+	0x4b: IntGtU, 0x4c: IntLeS, 0x4d: IntLeU,
+	0x4e: IntGeS, 0x4f: IntGeU, 0x50: IntEqz | integerOperandWide,
+	0x51: IntEq | integerOperandWide, 0x52: IntNe | integerOperandWide, 0x53: IntLtS | integerOperandWide,
+	0x54: IntLtU | integerOperandWide, 0x55: IntGtS | integerOperandWide, 0x56: IntGtU | integerOperandWide,
+	0x57: IntLeS | integerOperandWide, 0x58: IntLeU | integerOperandWide, 0x59: IntGeS | integerOperandWide,
+	0x5a: IntGeU | integerOperandWide, 0x67: IntClz, 0x68: IntCtz,
+	0x69: IntPopcnt, 0x6a: IntAdd, 0x6b: IntSub,
+	0x6c: IntMul, 0x6d: IntDivS, 0x6e: IntDivU,
+	0x6f: IntRemS, 0x70: IntRemU, 0x71: IntAnd,
+	0x72: IntOr, 0x73: IntXor, 0x74: IntShl,
+	0x75: IntShrS, 0x76: IntShrU, 0x77: IntRotl,
+	0x78: IntRotr, 0x79: IntClz | integerOperandWide, 0x7a: IntCtz | integerOperandWide,
+	0x7b: IntPopcnt | integerOperandWide, 0x7c: IntAdd | integerOperandWide, 0x7d: IntSub | integerOperandWide,
+	0x7e: IntMul | integerOperandWide, 0x7f: IntDivS | integerOperandWide, 0x80: IntDivU | integerOperandWide,
+	0x81: IntRemS | integerOperandWide, 0x82: IntRemU | integerOperandWide, 0x83: IntAnd | integerOperandWide,
+	0x84: IntOr | integerOperandWide, 0x85: IntXor | integerOperandWide, 0x86: IntShl | integerOperandWide,
+	0x87: IntShrS | integerOperandWide, 0x88: IntShrU | integerOperandWide, 0x89: IntRotl | integerOperandWide,
+	0x8a: IntRotr | integerOperandWide,
+}
+
+// DecodeIntegerOpcode identifies an integer comparison or arithmetic opcode.
+// IntNone indicates that the opcode is outside this group.
+func DecodeIntegerOpcode(op byte) (operation IntOp, wide bool) {
+	entry := integerOpcode[op]
+	return entry &^ integerOperandWide, entry&integerOperandWide != 0
+}
+
 func FoldBin(op IntOp, a, b int64, w bool) int64 {
 	if w {
 		return FoldI64(op, a, b)

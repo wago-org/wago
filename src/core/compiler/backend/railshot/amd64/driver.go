@@ -14,6 +14,7 @@ import (
 	"os"
 	"runtime"
 
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -223,9 +224,6 @@ func (f *fn) recycleEmptyOperandArena() {
 
 // Dense Wasm integer opcode families select the same lowering operations for
 // both widths. Small tables share the lowering call sites and handler code.
-var integerCompareOps = [...]wOp{opEq, opNe, opLtS, opLtU, opGtS, opGtU, opLeS, opLeU, opGeS, opGeU}
-var integerUnaryOps = [...]wOp{opClz, opCtz, opPopcnt}
-var integerBinaryOps = [...]wOp{opAdd, opSub, opMul, opDivS, opDivU, opRemS, opRemU, opAnd, opOr, opXor, opShl, opShrS, opShrU, opRotl, opRotr}
 
 // emitPlain lowers a single non-control opcode (leaves, arithmetic, memory,
 // conversions). Called only when reachable; dead code is skipped by the body loop.
@@ -381,40 +379,26 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 	case 0x26: // table.set
 		return f.tableSet(r)
 
-	// Integer comparisons share one handler for each operand width.
-	case 0x45, 0x50: // i32.eqz / i64.eqz
+	// Integer comparisons and arithmetic share their decoded source semantics.
+	case 0x45, 0x50, 0x67, 0x68, 0x69, 0x79, 0x7a, 0x7b:
+		operation, wide := shared.DecodeIntegerOpcode(op)
 		typ := mtI32
-		if op == 0x50 {
+		if wide {
 			typ = mtI64
 		}
-		f.pushUnOp(opEqz, typ)
-	case 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
-		0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a:
-		typ, first := mtI32, byte(0x46)
-		if op >= 0x51 {
-			typ, first = mtI64, 0x51
+		f.pushUnOp(wOp(operation), typ)
+	case 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x51, 0x52,
+		0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x6a, 0x6b, 0x6c, 0x6d,
+		0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x7c,
+		0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88,
+		0x89, 0x8a:
+		operation, wide := shared.DecodeIntegerOpcode(op)
+		typ := mtI32
+		if wide {
+			typ = mtI64
 		}
-		f.pushBinOp(integerCompareOps[op-first], typ)
-
-	// Integer clz / ctz / popcnt.
-	case 0x67, 0x68, 0x69, 0x79, 0x7a, 0x7b:
-		typ, first := mtI32, byte(0x67)
-		if op >= 0x79 {
-			typ, first = mtI64, 0x79
-		}
-		f.pushUnOp(integerUnaryOps[op-first], typ)
-
-	// Integer arithmetic / logic / shift. Only div_s and div_u try the
-	// adjacent div/rem pair; rem keeps its original standalone path.
-	case 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
-		0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a:
-		typ, first := mtI32, byte(0x6a)
-		if op >= 0x7c {
-			typ, first = mtI64, 0x7c
-		}
-		operation := integerBinaryOps[op-first]
-		if (operation != opDivS && operation != opDivU) || !f.tryDivRemPair(r, op, operation, typ) {
-			f.pushBinOp(operation, typ)
+		if (operation != shared.IntDivS && operation != shared.IntDivU) || !f.tryDivRemPair(r, op, wOp(operation), typ) {
+			f.pushBinOp(wOp(operation), typ)
 		}
 
 	// linear memory: loads

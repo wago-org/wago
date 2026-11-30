@@ -139,7 +139,8 @@ func (f *fn) tryBulkCopyAppend(r *wasm.Reader, n int) (bool, error) {
 			}
 			f.pushPlainLocalGet(x)
 		default:
-			f.pushBinOp(integerBinaryOps[op-0x6a], mtI32)
+			operation, _ := shared.DecodeIntegerOpcode(op)
+			f.pushBinOp(wOp(operation), mtI32)
 		}
 	}
 	value, owned := f.materializeRead(f.popValue())
