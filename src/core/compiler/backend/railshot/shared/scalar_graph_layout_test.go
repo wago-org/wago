@@ -24,7 +24,7 @@ type scalarStateBeforeGraph struct {
 	target                      ScalarTarget
 	Peak, Discarded             uint64
 	Spills, Reloads             int
-	tape                        []scalarInstruction
+	tape                        scalarTape
 }
 
 func TestScalarGraphOrdinaryLayout(t *testing.T) {

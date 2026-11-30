@@ -26,8 +26,8 @@ func (t *scalarTapeTarget) Constant(_ uint8, value int64, wide bool) {
 }
 
 func TestScalarTapeReusesDecodedInstructions(t *testing.T) {
-	if size := unsafe.Sizeof(scalarInstruction{}); size != 16 {
-		t.Fatalf("instruction size = %d, want 16", size)
+	if size := unsafe.Sizeof(scalarTapeEntry{}); size != 8 {
+		t.Fatalf("instruction size = %d, want 8", size)
 	}
 	ft := &wasm.CompType{Results: []wasm.ValType{wasm.I64}}
 	fn := &wasm.Func{BodyBytes: []byte{0x42, 0x80, 0x7f, 0x42, 0x01, 0x7c, 0x0b}}
@@ -39,7 +39,11 @@ func TestScalarTapeReusesDecodedInstructions(t *testing.T) {
 		{opcode: 0x7c, pc: 5},
 		{opcode: 0x0b, pc: 6},
 	}
-	if !summary.Eligible || !slices.Equal(worker.tape, want) {
+	decoded := make([]scalarInstruction, len(worker.tape.entries))
+	for i := range decoded {
+		decoded[i] = worker.tape.instruction(i)
+	}
+	if !summary.Eligible || !slices.Equal(decoded, want) {
 		t.Fatalf("preparation = %+v, %+v", summary, worker.tape)
 	}
 	target := &scalarTapeTarget{}
@@ -56,8 +60,16 @@ func TestScalarTapeReusesDecodedInstructions(t *testing.T) {
 		t.Fatal("second preparation failed")
 	}
 	fn.BodyBytes = []byte{0x42, 0x00, 0x7f, 0x0b} // i64.div_s requires a trap check.
-	if worker.PrepareScalarFunction(fn, ft).Eligible || len(worker.tape) != 0 {
+	if worker.PrepareScalarFunction(fn, ft).Eligible || len(worker.tape.entries) != 0 {
 		t.Fatal("rejected preparation retained a previous tape")
+	}
+	fn.BodyBytes = []byte{0x42, 0x80, 0x80, 0x80, 0x80, 0x80, 0x20, 0x0b}
+	summary = worker.PrepareScalarFunction(fn, ft)
+	if !summary.Eligible || worker.tape.instruction(0).immediate != 1<<40 || len(worker.tape.literals) != 1 {
+		t.Fatal("wide constant did not round-trip through the literal table")
+	}
+	if _, err := worker.CompilePreparedScalar(summary, nil, 0, target); err != nil || target.constant != 1<<40 {
+		t.Fatalf("wide literal = %d, %v", target.constant, err)
 	}
 	worker.FinishWorker()
 	if worker.Memory() != 0 {

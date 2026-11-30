@@ -21,7 +21,7 @@ func TestScalarSourcesPreserveOrdinaryWorkerLayout(t *testing.T) {
 		target                      ScalarTarget
 		Peak, Discarded             uint64
 		Spills, Reloads             int
-		tape                        []scalarInstruction
+		tape                        scalarTape
 	}
 	if unsafe.Sizeof(scalarState{}) != unsafe.Sizeof(previous{}) || unsafe.Offsetof(scalarState{}.nodes) != 0 {
 		t.Fatal("ordinary scalar worker layout grew")
