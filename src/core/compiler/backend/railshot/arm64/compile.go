@@ -3531,12 +3531,6 @@ func compileFunc(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, funcIdx i
 	}
 	if err == nil && sc.fnState.nativeImportRouter > 0 {
 		router := sc.fnState.nativeImportRouter
-		asm := &a64.Asm{B: code}
-		// The emitted self-edge keeps finalization from deleting the unresolved
-		// router. Disable it before every optional specialization failure path.
-		if !asm.PatchBranch19(router, router+4) {
-			return nil, nil, 0, fmt.Errorf("native import router range")
-		}
 		if len(relocs) == 0 {
 			fastScratch := newScratchWithStackCap(32)
 			fastScratch.nativeImportFast = true
@@ -3559,6 +3553,7 @@ func compileFunc(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, funcIdx i
 				combined = append(combined, fastCode...)
 				combinedAsm := &a64.Asm{B: combined}
 				if combinedAsm.PatchBranch19(router, oldLen+padding+fastInternal) {
+					router = -1
 					code = combined
 					sc.asm.B = combined
 					if diagnosticsEnabled && stats != nil {
@@ -3577,6 +3572,15 @@ func compileFunc(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, funcIdx i
 						stats.peep("native-import-guarded-variant")
 					}
 				}
+			}
+		}
+		if router >= 0 {
+			// The self-edge preserved the unresolved router during
+			// finalization. Fill its displacement once, either to the fast
+			// entry above or to the ordinary body immediately after it.
+			asm := &a64.Asm{B: code}
+			if !asm.PatchBranch19(router, router+4) {
+				return nil, nil, 0, fmt.Errorf("native import router range")
 			}
 		}
 	}
