@@ -1050,7 +1050,7 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 				}
 				if opcode >= 0x45 && opcode <= 0xc4 {
 					r.pos++
-					kind := simpleOpcode[opcode]
+					kind := immediateFreeOpcode(opcode)
 					if err := v.stepDirectNumeric(kind); err != nil {
 						return err
 					}
@@ -1127,7 +1127,7 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 			}
 			if opcode >= 0x45 && opcode <= 0xc4 {
 				r.pos++
-				if err := v.stepDirectNumeric(simpleOpcode[opcode]); err != nil {
+				if err := v.stepDirectNumeric(immediateFreeOpcode(opcode)); err != nil {
 					return err
 				}
 				continue
@@ -1218,9 +1218,20 @@ func (v *funcValidator) decodeDirectOp(r *reader, widths memargWidths, multiMemo
 		*out = directOp{}
 		return err
 	}
-	if k := simpleOpcode[op]; k != InstrInvalid {
-		*out = directOp{kind: directInstr, instr: Instruction{Kind: k}}
-		return nil
+	if spec := opcodeTable[op]; spec != 0 {
+		kind := spec.kind()
+		var in Instruction
+		var err error
+		switch spec.shape() {
+		case oneIndexOpcode:
+			in, err = indexInst(r, kind)
+		case twoIndexOpcode:
+			in, err = twoIndexInst(r, kind)
+		default:
+			in.Kind = kind
+		}
+		*out = directOp{kind: directInstr, instr: in}
+		return err
 	}
 	switch op {
 	case 0x02, 0x03, 0x04:
@@ -1240,21 +1251,9 @@ func (v *funcValidator) decodeDirectOp(r *reader, widths memargWidths, multiMemo
 	case 0x05:
 		*out = directOp{kind: directElse}
 		return nil
-	case 0x08:
-		in, err := indexInst(r, InstrThrow)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
 	case 0x0b:
 		*out = directOp{kind: directEnd}
 		return nil
-	case 0x0c:
-		in, err := indexInst(r, InstrBr)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x0d:
-		in, err := indexInst(r, InstrBrIf)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
 	case 0x0e:
 		labels, err := v.readDirectBranchLabels(r)
 		if err != nil {
@@ -1264,30 +1263,6 @@ func (v *funcValidator) decodeDirectOp(r *reader, widths memargWidths, multiMemo
 		def, err := r.u32()
 		v.opExt = instrExt{Indices: labels}
 		*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrBrTable, Index: def, ext: &v.opExt}}
-		return err
-	case 0x10:
-		in, err := indexInst(r, InstrCall)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x11:
-		in, err := twoIndexInst(r, InstrCallIndirect)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x12:
-		in, err := indexInst(r, InstrReturnCall)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x13:
-		in, err := twoIndexInst(r, InstrReturnCallIndirect)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x14:
-		in, err := indexInst(r, InstrCallRef)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x15:
-		in, err := indexInst(r, InstrReturnCallRef)
-		*out = directOp{kind: directInstr, instr: in}
 		return err
 	case 0x1c:
 		vts, err := decodeResultType(r)
@@ -1307,34 +1282,6 @@ func (v *funcValidator) decodeDirectOp(r *reader, widths memargWidths, multiMemo
 		}
 		*out = directOp{kind: directTryTable, blockType: bt, catches: catches}
 		return nil
-	case 0x20:
-		in, err := indexInst(r, InstrLocalGet)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x21:
-		in, err := indexInst(r, InstrLocalSet)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x22:
-		in, err := indexInst(r, InstrLocalTee)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x23:
-		in, err := indexInst(r, InstrGlobalGet)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x24:
-		in, err := indexInst(r, InstrGlobalSet)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x25:
-		in, err := indexInst(r, InstrTableGet)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x26:
-		in, err := indexInst(r, InstrTableSet)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
 	case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e:
 		ma, err := decodeMemArgWithWidths(r, widths)
 		v.opExt = instrExt{MemArg: ma}
@@ -1374,24 +1321,12 @@ func (v *funcValidator) decodeDirectOp(r *reader, widths memargWidths, multiMemo
 		v.opExt = instrExt{RefType: rt}
 		*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrRefNull, ext: &v.opExt}}
 		return err
-	case 0xd2:
-		in, err := indexInst(r, InstrRefFunc)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
 	case 0xd3:
 		*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrRefEq}}
 		return nil
 	case 0xd4:
 		*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrRefAsNonNull}}
 		return nil
-	case 0xd5:
-		in, err := indexInst(r, InstrBrOnNull)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0xd6:
-		in, err := indexInst(r, InstrBrOnNonNull)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
 	case 0xfb:
 		in, err := decodeFBInto(r, &v.opExt)
 		*out = directOp{kind: directInstr, instr: in}

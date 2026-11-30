@@ -17,7 +17,7 @@ var scalarRunNumeric [256]scalarRunEffect
 
 func initScalarRunNumeric() {
 	for opcode := 0x45; opcode <= 0xc4; opcode++ {
-		kind := simpleOpcode[opcode]
+		kind := immediateFreeOpcode(byte(opcode))
 		effect := opEffects[kind]
 		entry := scalarRunEffect{input: effect.a, output: effect.a, operands: 1}
 		switch effect.cat {

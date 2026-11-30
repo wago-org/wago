@@ -45,9 +45,22 @@ func classifyExprOpAfterOpcodeWithModuleFeatures(r *reader, op byte, imm *Instru
 
 func classifyExprOpAfterOpcodeWithWidths(r *reader, op byte, imm *InstructionImmediate, widths memargWidths, multiMemory bool) (directOpKind, error) {
 	widths.multiMemory = multiMemory
-	if k := simpleOpcode[op]; k != InstrInvalid {
-		imm.Kind = k
-		return directInstr, nil
+	if spec := opcodeTable[op]; spec != 0 {
+		kind := spec.kind()
+		var index, second uint32
+		var err error
+		switch spec.shape() {
+		case oneIndexOpcode:
+			index, err = r.u32()
+		case twoIndexOpcode:
+			index, err = r.u32()
+			if err != nil {
+				return directInstr, err
+			}
+			second, err = r.u32()
+		}
+		imm.Kind, imm.Index, imm.Index2 = kind, index, second
+		return directInstr, err
 	}
 	switch op {
 	case 0x02, 0x03, 0x04:
@@ -67,10 +80,6 @@ func classifyExprOpAfterOpcodeWithWidths(r *reader, op byte, imm *InstructionImm
 		}
 	case 0x05:
 		return directElse, nil
-	case 0x08, 0x0c, 0x0d, 0x10, 0x12, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xd2, 0xd5, 0xd6:
-		idx, err := r.u32()
-		imm.Kind, imm.Index = oneIndexImmediateKind(op), idx
-		return directInstr, err
 	case 0x0b:
 		return directEnd, nil
 	case 0x0e:
@@ -85,17 +94,6 @@ func classifyExprOpAfterOpcodeWithWidths(r *reader, op byte, imm *InstructionImm
 		}
 		idx, err := r.u32()
 		imm.Kind, imm.Index = InstrBrTable, idx
-		return directInstr, err
-	case 0x11, 0x13:
-		idx, err := r.u32()
-		if err != nil {
-			return directInstr, err
-		}
-		idx2, err := r.u32()
-		imm.Kind, imm.Index, imm.Index2 = InstrCallIndirect, idx, idx2
-		if op == 0x13 {
-			imm.Kind = InstrReturnCallIndirect
-		}
 		return directInstr, err
 	case 0x1c:
 		imm.Kind = InstrSelect
@@ -165,47 +163,6 @@ func classifyExprOpAfterOpcodeWithWidths(r *reader, op byte, imm *InstructionImm
 		return directInstr, classifyFEBytes(r, imm, widths)
 	default:
 		return directInstr, invalidInstructionError(op, r.off()-1)
-	}
-}
-
-func oneIndexImmediateKind(op byte) InstrKind {
-	switch op {
-	case 0x08:
-		return InstrThrow
-	case 0x0c:
-		return InstrBr
-	case 0x0d:
-		return InstrBrIf
-	case 0x10:
-		return InstrCall
-	case 0x12:
-		return InstrReturnCall
-	case 0x14:
-		return InstrCallRef
-	case 0x15:
-		return InstrReturnCallRef
-	case 0x20:
-		return InstrLocalGet
-	case 0x21:
-		return InstrLocalSet
-	case 0x22:
-		return InstrLocalTee
-	case 0x23:
-		return InstrGlobalGet
-	case 0x24:
-		return InstrGlobalSet
-	case 0x25:
-		return InstrTableGet
-	case 0x26:
-		return InstrTableSet
-	case 0xd2:
-		return InstrRefFunc
-	case 0xd5:
-		return InstrBrOnNull
-	case 0xd6:
-		return InstrBrOnNonNull
-	default:
-		return InstrInvalid
 	}
 }
 

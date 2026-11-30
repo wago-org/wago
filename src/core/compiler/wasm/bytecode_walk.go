@@ -33,7 +33,7 @@ type InstructionImmediate struct {
 // path to avoid constructing a reader adapter and running the full classifier
 // for the common scalar ALU, comparison, conversion, and stack instructions.
 func ImmediateFreeInstructionKind(op byte) (InstrKind, bool) {
-	kind := simpleOpcode[op]
+	kind := immediateFreeOpcode(op)
 	return kind, kind != InstrInvalid
 }
 
@@ -93,15 +93,21 @@ func (c *ModuleInstructionClassifier) SkipImmediate(r *Reader, op byte) error {
 }
 
 func skipInstructionImmediateWithWidths(r *Reader, op byte, widths *memargWidths, multiMemory bool) error {
-	if simpleOpcode[op] != InstrInvalid {
+	if spec := opcodeTable[op]; spec != 0 {
+		if shape := spec.shape(); shape != 0 {
+			if _, err := r.U32(); err != nil {
+				return err
+			}
+			if shape == twoIndexOpcode {
+				_, err := r.U32()
+				return err
+			}
+		}
 		return nil
 	}
 	switch op {
 	case 0x05, 0x0b:
 		return nil
-	case 0x08, 0x0c, 0x0d, 0x10, 0x12, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xd2, 0xd5, 0xd6:
-		_, err := r.U32()
-		return err
 	case 0x41:
 		_, err := r.I32()
 		return err
@@ -135,20 +141,27 @@ func ClassifyInstructionImmediateIntoWithModuleFeatures(r *Reader, op byte, imm 
 
 func classifyInstructionImmediateIntoWithWidths(r *Reader, op byte, imm *InstructionImmediate, widths *memargWidths, multiMemory bool) error {
 	*imm = InstructionImmediate{}
-	if kind := simpleOpcode[op]; kind != InstrInvalid {
-		imm.Kind = kind
-		return nil
+	if spec := opcodeTable[op]; spec != 0 {
+		kind := spec.kind()
+		var index, second uint32
+		var err error
+		switch spec.shape() {
+		case oneIndexOpcode:
+			index, err = r.U32()
+		case twoIndexOpcode:
+			index, err = r.U32()
+			if err != nil {
+				return err
+			}
+			second, err = r.U32()
+		}
+		imm.Kind, imm.Index, imm.Index2 = kind, index, second
+		return err
 	}
-	// Keep the common scalar immediate forms on the exported Reader. This avoids
-	// constructing the internal decoder adapter for the local/global accesses,
-	// calls, branches, and constants that dominate summary walks.
+	// Decode scalar constants without constructing an internal reader adapter.
 	switch op {
 	case 0x05, 0x0b: // else, end
 		return nil
-	case 0x08, 0x0c, 0x0d, 0x10, 0x12, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xd2, 0xd5, 0xd6:
-		idx, err := r.U32()
-		imm.Kind, imm.Index = oneIndexImmediateKind(op), idx
-		return err
 	case 0x41:
 		_, err := r.I32()
 		imm.Kind = InstrI32Const

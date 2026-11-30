@@ -13,7 +13,8 @@ func TestEncodeOpcodeTablesStayCompactAndComplete(t *testing.T) {
 	if got, want := unsafe.Sizeof(simpleKindOpcode)+unsafe.Sizeof(memKindOpcode), uintptr(numInstrKinds*2); got != want {
 		t.Fatalf("reverse opcode storage = %d bytes, want %d", got, want)
 	}
-	for op, kind := range simpleOpcode {
+	for op := range opcodeTable {
+		kind := immediateFreeOpcode(byte(op))
 		got, ok := lookupSimpleOpcode(kind)
 		wantOK := kind != InstrInvalid && kind != InstrSelect
 		if ok != wantOK || wantOK && got != byte(op) {

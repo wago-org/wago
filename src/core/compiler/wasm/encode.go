@@ -17,7 +17,8 @@ var simpleKindOpcode [numInstrKinds]byte
 var memKindOpcode [numInstrKinds]byte
 
 func init() {
-	for op, k := range simpleOpcode {
+	for op := range opcodeTable {
+		k := immediateFreeOpcode(byte(op))
 		// InstrSelect shares opcode 0x1b in the decode table but encodes as
 		// either 0x1b (untyped) or 0x1c (typed, with a result-type vector), so it
 		// must go through the appendInstr switch rather than the fast map path.

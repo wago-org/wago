@@ -8,7 +8,7 @@ import (
 func TestDirectNumericStackEffectParity(t *testing.T) {
 	types := []ValType{I32, I64, F32, F64, V128, ValType{}}
 	for opcode := 0x45; opcode <= 0xc4; opcode++ {
-		kind := simpleOpcode[opcode]
+		kind := immediateFreeOpcode(byte(opcode))
 		for _, unreachable := range []bool{false, true} {
 			for height := 0; height < 2; height++ {
 				for n := 0; n < 4; n++ {
