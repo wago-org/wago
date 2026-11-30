@@ -180,10 +180,49 @@ func TestCallPlacementHintsDistinguishColdDirectCallsArm64(t *testing.T) {
 	}
 }
 
+func TestLoopGlobalMaskMatchesLargeModuleTrackingArm64(t *testing.T) {
+	body := []byte{
+		0x03, 0x40, // outer loop has a call, inner loop remains eligible
+		0x23, 0x1e, 0x1a,
+		0x03, 0x40, 0x23, 0x03, 0x1a, 0x0b,
+		0x10, 0x01,
+		0x0b,
+		0x03, 0x40, // outer loop resumes after an inner loop and a block
+		0x03, 0x40, 0x23, 0x02, 0x1a, 0x0b,
+		0x02, 0x40, 0x23, 0x1f, 0x1a, 0x0b,
+		0x23, 0x00, 0x1a,
+		0x0b,
+		0x0b,
+	}
+	compact, err := scanBodyBytes(body, 0, 32, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	generic, err := scanBodyBytes(body, 0, 33, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(compact.sparseGlobals, generic.sparseGlobals) {
+		t.Fatalf("compact loop globals %+v differ from generic %+v", compact.sparseGlobals, generic.sparseGlobals)
+	}
+	var eligible uint32
+	for _, hint := range compact.sparseGlobals {
+		if hint.Eligible {
+			eligible |= uint32(1) << hint.Index
+		}
+	}
+	if want := uint32(1<<31 | 1<<3 | 1<<2 | 1); eligible != want {
+		t.Fatalf("eligible globals = %#x, want %#x", eligible, want)
+	}
+}
+
 func TestFuncHintsSizeArm64(t *testing.T) {
 	const want = 28
 	if got := unsafe.Sizeof(funcHints{}); got != want {
 		t.Fatalf("funcHints size = %d, want %d", got, want)
+	}
+	if got := unsafe.Sizeof(hintExprParent{}); got != 16 {
+		t.Fatalf("hintExprParent size = %d, want 16", got)
 	}
 }
 
