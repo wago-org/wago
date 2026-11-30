@@ -76,3 +76,36 @@ func TestScalarTapeReusesDecodedInstructions(t *testing.T) {
 		t.Fatal("worker finished with retained storage")
 	}
 }
+
+func TestScalarTapeResumesAtOriginalInstructionBoundary(t *testing.T) {
+	ft := &wasm.CompType{Results: []wasm.ValType{wasm.I64}}
+	wideConstant := []byte{0x42, 0x80, 0x80, 0x80, 0x80, 0x80, 0x20}
+	var body []byte
+	for i := 0; i < scalarTapeCapacity/2-1; i++ {
+		body = append(body, wideConstant...)
+		body = append(body, 0x1a) // drop
+	}
+	body = append(body, 0x01) // nop, so the wide literal is the last cached instruction.
+	body = append(body, wideConstant...)
+	body = append(body, wideConstant...)
+	body = append(body, 0x7c, 0x0b) // i64.add, end
+
+	var worker ScalarState
+	summary := worker.PrepareScalarFunction(&wasm.Func{BodyBytes: body}, ft)
+	if !summary.Eligible || len(worker.tape.entries) != scalarTapeCapacity {
+		t.Fatalf("admission = %+v, cached %d instructions", summary, len(worker.tape.entries))
+	}
+	if got := worker.tape.resumePC; got != len(body)-len(wideConstant)-2 {
+		t.Fatalf("source resume offset = %d", got)
+	}
+	target := &scalarTapeTarget{}
+	if _, err := worker.CompilePreparedScalar(summary, nil, 0, target); err != nil {
+		t.Fatal(err)
+	}
+	if target.constant != 1<<41 || !target.wide {
+		t.Fatalf("emitted constant = %d (wide=%v)", target.constant, target.wide)
+	}
+	if worker.tape.source != nil || worker.tape.resumePC != 0 {
+		t.Fatal("consumed tape retained its source")
+	}
+}

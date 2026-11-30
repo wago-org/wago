@@ -56,12 +56,15 @@ func AdmitScalarFunction(c *wasm.Func, ft *wasm.CompType) ScalarSummary {
 	return planScalarFunction(c, ft, nil)
 }
 
-// PrepareScalarFunction records the instructions consumed by admission. The
-// worker owns the tape until CompilePreparedScalar or the next preparation.
+// PrepareScalarFunction validates admission and caches a bounded decoded
+// prefix. The worker borrows the immutable body until CompilePreparedScalar
+// or the next preparation.
 func (s *ScalarState) PrepareScalarFunction(c *wasm.Func, ft *wasm.CompType) ScalarSummary {
 	s.tape.reset()
 	summary := planScalarFunction(c, ft, &s.tape)
-	if !summary.Eligible {
+	if summary.Eligible {
+		s.tape.source = c.BodyBytes
+	} else {
 		s.tape.reset()
 	}
 	return summary
@@ -106,14 +109,23 @@ type scalarTapeEntry struct {
 	wide    bool
 }
 
+// Each cached instruction can use one eight-byte entry and one eight-byte
+// literal. A worker keeps at most 4 KiB of decoded scalar tape. Large bodies
+// keep their original source as the backing for the rest of the tape.
+const scalarTapeCapacity = 256
+
 type scalarTape struct {
 	entries  []scalarTapeEntry
 	literals []int64
+	source   []byte
+	resumePC int
 }
 
 func (t *scalarTape) reset() {
 	t.entries = t.entries[:0]
 	t.literals = t.literals[:0]
+	t.source = nil
+	t.resumePC = 0
 }
 
 func (t *scalarTape) add(op scalarInstruction) {
@@ -295,8 +307,11 @@ func admitScalar(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool
 		if stack > s.MaxStack {
 			s.MaxStack = stack
 		}
-		if tape != nil {
+		if tape != nil && len(tape.entries) < scalarTapeCapacity {
 			tape.add(scalarInstruction{immediate: immediate, pc: uint32(pc), opcode: op})
+			if len(tape.entries) == scalarTapeCapacity {
+				tape.resumePC = r.Offset()
+			}
 		}
 	}
 	if r.Offset() != len(code) {
@@ -966,7 +981,7 @@ func (s *ScalarState) CompilePreparedScalar(summary ScalarSummary, localWide []b
 	if len(tape.entries) == 0 {
 		return 0, fmt.Errorf("shared scalar: missing instruction tape")
 	}
-	return s.compileScalar(nil, tape, summary, localWide, nParams, target)
+	return s.compileScalar(tape.source, tape, summary, localWide, nParams, target)
 }
 
 func (s *ScalarState) compileScalar(code []byte, tape scalarTape, summary ScalarSummary, localWide []bool, nParams int, target ScalarTarget) (int, error) {
@@ -1059,10 +1074,15 @@ func (s *ScalarState) compileScalar(code []byte, tape scalarTape, summary Scalar
 		s.locals = append(s.locals, id)
 	}
 	r := wasm.ReaderFrom(code)
+	if tape.resumePC != 0 {
+		if err := r.JumpTo(tape.resumePC); err != nil {
+			return 0, err
+		}
+	}
 	returned := false
 	for next := 0; ; next++ {
 		var instruction scalarInstruction
-		if tape.entries != nil {
+		if next < len(tape.entries) {
 			instruction = tape.instruction(next)
 		} else {
 			var err error
