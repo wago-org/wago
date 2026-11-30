@@ -43,7 +43,6 @@ func BenchmarkValidatedDynamicCallFacts(b *testing.B) {
 }
 
 func TestValidatedReferenceRequirementsIndependentOfTable(t *testing.T) {
-	initValidatedFuncFlags()
 	for _, kind := range []InstrKind{InstrRefAsNonNull, InstrBrOnNull, InstrBrOnNonNull} {
 		var facts ValidatedFuncFacts
 		facts.observe(kind)
@@ -54,20 +53,6 @@ func TestValidatedReferenceRequirementsIndependentOfTable(t *testing.T) {
 	}
 	if validatedInstructionAdmissionComplete(InstrInvalid) || validatedInstructionAdmissionComplete(numInstrKinds) {
 		t.Fatal("unknown instruction received complete admission classification")
-	}
-}
-
-func TestValidatedFuncFlagsTable(t *testing.T) {
-	initValidatedFuncFlags()
-	for kind := InstrKind(0); kind < numInstrKinds; kind++ {
-		var facts ValidatedFuncFacts
-		facts.observeSlow(kind)
-		if got, want := validatedFuncFlagsByKind[kind], facts.Flags; got != want {
-			t.Fatalf("kind %d flags = %#x, want %#x", kind, got, want)
-		}
-		if got, want := validatedFuncNeedsPayloadByKind[kind], validatedInstructionNeedsPayload(kind); got != want {
-			t.Fatalf("kind %d payload observation = %v, want %v", kind, got, want)
-		}
 	}
 }
 

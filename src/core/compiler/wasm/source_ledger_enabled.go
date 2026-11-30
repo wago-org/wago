@@ -610,10 +610,10 @@ func sourceConstant(in *Instruction) (uint64, uint64, bool) {
 }
 
 func sourceMemoryInstruction(kind InstrKind) bool {
-	if int(kind) >= len(opEffects) {
+	if kind >= numInstrKinds {
 		return false
 	}
-	if e := opEffects[kind]; e.cat == effLoad || e.cat == effStore {
+	if e := opEffectFor(kind); e.cat == effLoad || e.cat == effStore {
 		return true
 	}
 	switch simdEffects[kind].cat {
@@ -626,7 +626,7 @@ func sourceMemoryInstruction(kind InstrKind) bool {
 // signature uses the validator's authoritative primitive effects. Explicit
 // cases describe original alias/call semantics, not allocator state transitions.
 func (b *sourceLedgerBuilder) signature(in *Instruction, ft *CompType) (inputs, outputs int, alias, supported bool) {
-	if int(in.Kind) >= len(opEffects) {
+	if in.Kind >= numInstrKinds {
 		return
 	}
 	switch simdEffects[in.Kind].cat {
@@ -645,7 +645,7 @@ func (b *sourceLedgerBuilder) signature(in *Instruction, ft *CompType) (inputs, 
 	default:
 		return
 	}
-	switch opEffects[in.Kind].cat {
+	switch opEffectFor(in.Kind).cat {
 	case effUnary, effTest, effConv, effLoad:
 		return 1, 1, false, true
 	case effBinary, effCompare:

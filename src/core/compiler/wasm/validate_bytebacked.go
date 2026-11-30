@@ -1032,7 +1032,7 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 					if err != nil {
 						return err
 					}
-					facts.Flags |= validatedFuncFlagsByKind[kind]
+					facts.observe(kind)
 					continue
 				}
 				if opcode >= 0x28 && opcode <= 0x3e {
@@ -1045,7 +1045,7 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 					if err = v.stepDirectMemory(kind, arg); err != nil {
 						return err
 					}
-					facts.Flags |= validatedFuncFlagsByKind[kind]
+					facts.observe(kind)
 					continue
 				}
 				if opcode >= 0x45 && opcode <= 0xc4 {
@@ -1054,7 +1054,7 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 					if err := v.stepDirectNumeric(kind); err != nil {
 						return err
 					}
-					facts.Flags |= validatedFuncFlagsByKind[kind]
+					facts.observe(kind)
 					continue
 				}
 				if opcode == 0x05 || opcode >= 0x0b && opcode <= 0x0d {
@@ -1064,7 +1064,7 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 						return err
 					}
 					if kind != InstrInvalid {
-						facts.Flags |= validatedFuncFlagsByKind[kind]
+						facts.observe(kind)
 					}
 					continue
 				}
@@ -1074,7 +1074,7 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 					if err != nil {
 						return err
 					}
-					facts.Flags |= validatedFuncFlagsByKind[kind]
+					facts.observe(kind)
 					continue
 				}
 			}
@@ -1085,11 +1085,7 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 				return err
 			}
 			if op.kind == directInstr {
-				kind := op.instr.Kind
-				facts.Flags |= validatedFuncFlagsByKind[kind]
-				if validatedFuncNeedsPayloadByKind[kind] {
-					v.observeValidatedInstructionPayload(facts, &op.instr, segmentCounts)
-				}
+				v.observeValidatedInstruction(facts, &op.instr, segmentCounts)
 			} else {
 				facts.observeStructuredDirect(op)
 			}
@@ -1461,7 +1457,7 @@ func (v *funcValidator) directEnd() error {
 // popping and pushing the same backing slice. The ordinary path retains exact
 // error order and polymorphic-stack handling for underflow and mismatched types.
 func (v *funcValidator) stepDirectNumeric(kind InstrKind) error {
-	effect := opEffects[kind]
+	effect := opEffectFor(kind)
 	input := effect.a.valType()
 	output := input
 	operands := 1
@@ -1568,7 +1564,7 @@ func (v *funcValidator) stepDirectScalarImmediate(r *reader, opcode byte) (Instr
 // stepDirectMemory preserves the ordinary memory/type check order while
 // replacing a load's address in place or consuming a store's two operands.
 func (v *funcValidator) stepDirectMemory(kind InstrKind, arg MemArg) error {
-	effect := opEffects[kind]
+	effect := opEffectFor(kind)
 	address, err := v.checkMemArg(arg, uint32(effect.align))
 	if err != nil {
 		return err

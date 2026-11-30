@@ -7,39 +7,7 @@
 
 package wasm
 
-type scalarRunEffect struct {
-	flags         ValidatedFuncFlags
-	input, output effectValue
-	operands      uint8
-}
-
-var scalarRunNumeric [256]scalarRunEffect
-
-func initScalarRunNumeric() {
-	for opcode := 0x45; opcode <= 0xc4; opcode++ {
-		kind := immediateFreeOpcode(byte(opcode))
-		effect := opEffects[kind]
-		entry := scalarRunEffect{input: effect.a, output: effect.a, operands: 1}
-		switch effect.cat {
-		case effBinary:
-			entry.operands = 2
-		case effCompare:
-			entry.operands = 2
-			entry.output = effectI32
-		case effTest:
-			entry.output = effectI32
-		case effConv:
-			entry.output = effect.b
-		case effUnary:
-		default:
-			continue
-		}
-		var facts ValidatedFuncFacts
-		facts.observeSlow(kind)
-		entry.flags = facts.Flags
-		scalarRunNumeric[opcode] = entry
-	}
-}
+import "encoding/binary"
 
 // scalarRunLocals expands a small, already-validated local directory. Reference
 // locals are left to the general validator, which tracks their initialization.
@@ -132,7 +100,7 @@ run:
 				break run
 			}
 			kind := memOpcodeKind[opcode]
-			effect := opEffects[kind]
+			effect := opEffectFor(kind)
 			if data[position+1] > effect.align {
 				break run
 			}
@@ -154,22 +122,23 @@ run:
 				vals = vals[:n-2]
 			}
 			// Short scalar memory operands are ordinary memory accesses.
-			// Fold their flags without reading the lazily built analysis table.
+			// Fold their flags without reading the instruction table.
 			flags |= ValidatedFuncTouchesMemory | ValidatedFuncUsesNonAtomicMemory
 			position = immediateEnd
 		case opcode >= 0x45 && opcode <= 0xc4:
-			effect := scalarRunNumeric[opcode]
-			operands := int(effect.operands)
+			offset := int(opcode-0x45) * 2
+			word := binary.LittleEndian.Uint16([]byte(validatedScalarEffects)[offset : offset+2])
+			operands := int(word >> 6 & 3)
 			n := len(vals)
-			input := effect.input.valType()
+			input := effectValue(word & 7).valType()
 			if operands == 0 || n-height < operands || vals[n-1].t != input ||
 				(operands == 2 && vals[n-2].t != input) {
 				break run
 			}
 			result := n - operands
 			vals = vals[:result+1]
-			vals[result] = val{t: effect.output.valType()}
-			flags |= effect.flags
+			vals[result] = val{t: effectValue(word >> 3 & 7).valType()}
+			flags |= ValidatedFuncFlags(word>>8) * ValidatedFuncUsesSignExtension
 			position++
 		default:
 			break run

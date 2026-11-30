@@ -7,7 +7,7 @@ import (
 
 func TestDirectScalarMemoryValidationParity(t *testing.T) {
 	for opcode := byte(0x28); opcode <= 0x3e; opcode++ {
-		effect := opEffects[memOpcodeKind[opcode]]
+		effect := opEffectFor(memOpcodeKind[opcode])
 		for _, scenario := range []string{"memory32", "memory64", "unknown-memory", "overalign", "indexed-zero", "indexed-unknown", "wrong-address", "underflow", "truncated"} {
 			body := []byte{0}
 			// Reach the scalar run path with one bytecode body for both validators.
