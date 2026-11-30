@@ -162,11 +162,11 @@ func TestFinalizePeepholesRecordsBranchToNextArm64(t *testing.T) {
 	f := fn{a: sc.asm, sc: sc}
 	f.finalizePeepholes()
 	for _, pc := range []int{0, 8, 12, 16} {
-		if !slices.Contains(sc.branchNextSites[:sc.branchNextN], pc) {
+		if !slices.Contains(sc.compaction.branches[:sc.branchNextN], pc) {
 			t.Errorf("branch at %d was not recorded", pc)
 		}
 	}
-	if slices.Contains(sc.branchNextSites[:sc.branchNextN], 4) {
+	if slices.Contains(sc.compaction.branches[:sc.branchNextN], 4) {
 		t.Error("BL-to-next was incorrectly recorded")
 	}
 }
@@ -240,7 +240,7 @@ func TestFinalizerCandidateInventoryIsBoundedArm64(t *testing.T) {
 	for off := 4 * (maxFinalizerDeletions + 3); off >= 0; off -= 4 {
 		f.recordBranchNext(off)
 	}
-	got := append([]int(nil), sc.branchNextSites[:sc.branchNextN]...)
+	got := append([]int(nil), sc.compaction.branches[:sc.branchNextN]...)
 	slices.Sort(got)
 	want := make([]int, maxFinalizerDeletions)
 	for i := range want {

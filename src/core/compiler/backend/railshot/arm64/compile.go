@@ -811,9 +811,7 @@ type scratch struct {
 	finalFragments          []finalizerFragment
 	reuseData               []reuseDataRange
 	noIndexedReuse          bool
-	deadHoleSites           [maxFinalizerDeletions]int
-	branchNextSites         [maxFinalizerDeletions]int
-	singleBitTests          [maxFinalizerDeletions]singleBitTestSite
+	compaction              *compactionSites
 	deadHoleN               uint8
 	branchNextN             uint8
 	singleBitTestN          uint8
@@ -838,6 +836,21 @@ type scratch struct {
 	adapterBacklinkKnown bool
 	adapterBacklink      bool
 	transient
+}
+
+// compactionSites keeps optional size-changing rewrites out of the normal
+// compiler worker's object. Counts in scratch reset the arrays for reuse.
+type compactionSites struct {
+	deadHoles  [maxFinalizerDeletions]int
+	branches   [maxFinalizerDeletions]int
+	singleBits [maxFinalizerDeletions]singleBitTestSite
+}
+
+func (sc *scratch) compactionStorage() *compactionSites {
+	if sc.compaction == nil {
+		sc.compaction = new(compactionSites)
+	}
+	return sc.compaction
 }
 
 // moduleNeedsAdapterBacklink reports whether functions of this module carry the

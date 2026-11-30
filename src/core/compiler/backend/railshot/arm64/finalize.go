@@ -185,23 +185,24 @@ func (f *fn) recordBranchNext(off int) {
 		return
 	}
 	sc := f.scratchState()
+	storage := sc.compactionStorage()
 	for i := range int(sc.branchNextN) {
-		if sc.branchNextSites[i] == off {
+		if storage.branches[i] == off {
 			return
 		}
 	}
-	if int(sc.branchNextN) < len(sc.branchNextSites) {
-		sc.branchNextSites[sc.branchNextN] = off
+	if int(sc.branchNextN) < len(storage.branches) {
+		storage.branches[sc.branchNextN] = off
 		sc.branchNextN++
 	} else {
 		largest := 0
-		for i := 1; i < len(sc.branchNextSites); i++ {
-			if sc.branchNextSites[i] > sc.branchNextSites[largest] {
+		for i := 1; i < len(storage.branches); i++ {
+			if storage.branches[i] > storage.branches[largest] {
 				largest = i
 			}
 		}
-		if off < sc.branchNextSites[largest] {
-			sc.branchNextSites[largest] = off
+		if off < storage.branches[largest] {
+			storage.branches[largest] = off
 		}
 	}
 	if nativeFinalizerValidate {
@@ -396,7 +397,12 @@ func (f *fn) buildCompactionPlan(deletions []shared.DeletedRange) ([]shared.Dele
 	if sc.deadHoleOverflow {
 		return f.rejectCompaction("dead-hole-overflow")
 	}
-	for _, off := range sc.deadHoleSites[:sc.deadHoleN] {
+	var holes, branches []int
+	if storage := sc.compaction; storage != nil {
+		holes = storage.deadHoles[:sc.deadHoleN]
+		branches = storage.branches[:sc.branchNextN]
+	}
+	for _, off := range holes {
 		if !add(off, 4) {
 			return f.rejectCompaction("dead-hole-budget")
 		}
@@ -436,7 +442,7 @@ func (f *fn) buildCompactionPlan(deletions []shared.DeletedRange) ([]shared.Dele
 	// larger frame/hole wins. If the bound fills, deterministically retain the
 	// earliest sites instead of depending on map iteration order.
 	branchStart := len(deletions)
-	for _, off := range sc.branchNextSites[:sc.branchNextN] {
+	for _, off := range branches {
 		candidate := shared.DeletedRange{Off: uint32(off), Len: 4}
 		duplicate := false
 		for _, deletion := range deletions[:branchStart] {
