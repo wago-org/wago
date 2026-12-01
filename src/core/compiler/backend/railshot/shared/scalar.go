@@ -205,39 +205,24 @@ func admitScalar(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool
 	depth, stack := 1, 0
 	r := wasm.ReaderFrom(code)
 	for depth > 0 {
-		pc := r.Offset()
-		op, e := r.Byte()
-		if e != nil {
+		instruction, err := readScalarInstruction(&r)
+		if err != nil {
 			return s
 		}
+		op := instruction.opcode
 		budget++
 		if budget > scalarMaxNodes {
 			return s
 		}
-		var immediate int64
 		switch op {
 		case 0x01:
-		case 0x41:
+		case 0x41, 0x42:
 			s.Nodes++
-			value, err := r.I32()
-			if err != nil {
-				return s
-			}
-			immediate = int64(value)
-			stack++
-		case 0x42:
-			s.Nodes++
-			immediate, e = r.I64()
-			if e != nil {
-				return s
-			}
 			stack++
 		case 0x20, 0x21, 0x22:
-			x, e := r.U32()
-			if e != nil || int(x) >= nLocals {
+			if instruction.immediate >= int64(nLocals) {
 				return s
 			}
-			immediate = int64(x)
 			if op == 0x20 {
 				stack++
 			} else if op == 0x21 {
@@ -247,11 +232,10 @@ func admitScalar(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool
 			stack--
 		case 0x02, 0x04:
 			budget += nLocals + 2*s.MaxStack
-			t, e := r.Byte()
-			if e != nil || depth == len(ctrl) {
+			if depth == len(ctrl) {
 				return s
 			}
-			immediate = int64(t)
+			t := instruction.immediate
 			result := 0
 			if t == 0x7f || t == 0x7e {
 				result = 1
@@ -308,7 +292,7 @@ func admitScalar(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool
 			s.MaxStack = stack
 		}
 		if tape != nil && len(tape.entries) < scalarTapeCapacity {
-			tape.add(scalarInstruction{immediate: immediate, pc: uint32(pc), opcode: op})
+			tape.add(instruction)
 			if len(tape.entries) == scalarTapeCapacity {
 				tape.resumePC = r.Offset()
 			}

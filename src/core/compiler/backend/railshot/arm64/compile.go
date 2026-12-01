@@ -3953,7 +3953,11 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	if f.compactFrameHeader {
 		f.stats.peep("frame-header-elide")
 	}
-	f.scalarSummary = f.admitScalar(c)
+	// The original body scan already saw effects and loops that the scalar
+	// tape cannot represent. There is no need to decode those bodies again.
+	if !hints.flags.has(hintHasCall | hintHasLoop | hintTouchesMemory | hintHasFloatConst | hintUsesBulkMem | hintMutatesTable) {
+		f.scalarSummary = f.admitScalar(c)
+	}
 	if f.scalarSummary.Eligible {
 		pinLocals = false
 	} else {
