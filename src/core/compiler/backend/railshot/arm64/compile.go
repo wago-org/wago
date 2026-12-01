@@ -1048,7 +1048,7 @@ func releaseSerialCompileScratch(owner *compileScratchOwner) {
 }
 
 func (sc *scratch) ensureTargetStack() {
-	if len(sc.stack.chunks) != 0 {
+	if sc.stack.first != nil {
 		return
 	}
 	var arena *operandArena
@@ -1067,7 +1067,7 @@ func (sc *scratch) reserveControlFrames(capacity int) {
 	if capacity <= 0 {
 		return
 	}
-	if len(sc.stack.chunks) == 0 {
+	if sc.stack.first == nil {
 		sc.controlCap = capacity
 		return
 	}
@@ -1230,7 +1230,7 @@ func (sc *scratch) reset() {
 		clear(sc.repeatedStoreOrigins[:])
 		sc.repeatedStoreOriginsSet = false
 	}
-	if len(sc.stack.chunks) != 0 {
+	if sc.stack.first != nil {
 		sc.stack.reset()
 	}
 	sc.asm.B = sc.asm.B[:0]
@@ -1290,7 +1290,7 @@ func (sc *scratch) finishStackFunction() {
 }
 
 func (sc *scratch) cacheInitialStackChunk() {
-	if len(sc.stack.chunks) == 0 || cap(sc.stack.chunks[0]) != defaultStackArenaCap {
+	if cap(sc.stack.first) != defaultStackArenaCap {
 		return
 	}
 	sc.clearNodeReferences()
@@ -1309,7 +1309,7 @@ func (sc *scratch) finishStackWorker() {
 	sc.nodeScratchDiscarded += retained
 	clear(sc.stack.coldValues()[:cap(sc.stack.coldValues())])
 	sc.stack.cacheInitialChunk()
-	sc.stack.chunks = nil
+	sc.stack.first = nil
 	sc.stack.head = nil
 	sc.stack.cur = 0
 	sc.stack.mappedArena().close()
@@ -3607,7 +3607,7 @@ func compileFunc(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, funcIdx i
 		}
 	}
 
-	if len(sc.stack.chunks) > 1 {
+	if sc.stack.chunkCount() > 1 {
 		sc.finishStackFunction()
 	}
 	if diagnosticsEnabled && stats != nil {

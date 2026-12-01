@@ -18,10 +18,11 @@ import (
 )
 
 func (s *stack) nodeMemory() (used, reserved uint64) {
-	for i := range s.chunks {
-		reserved += uint64(cap(s.chunks[i]))
+	for i, count := 0, s.chunkCount(); i < count; i++ {
+		chunk := *s.chunk(i)
+		reserved += uint64(cap(chunk))
 		if i <= int(s.cur) {
-			used += uint64(len(s.chunks[i]))
+			used += uint64(len(chunk))
 		}
 	}
 	size := uint64(unsafe.Sizeof(elem{}))
@@ -34,9 +35,9 @@ func (s *stack) nodeMemory() (used, reserved uint64) {
 // StackElement / StackType / VariableStorage (warp/src/core/compiler/common/).
 //
 // The stack is the compiler's working state: a list of not-yet-emitted operands
-// and deferred operations ("valent blocks"). It is a doubly-linked list using
-// stable arena IDs, while deferred tree children remain pointers during the
-// staged compact-node migration. Both forms stay valid across pushes and pops.
+// and deferred operations ("valent blocks"). The schedule links and deferred
+// tree edges use stable arena IDs. Moving through the schedule leaves the
+// records in place, including when the arena grows.
 //
 // A binary op like `i32.add` pushes a deferred-action node ON TOP of its two
 // operand sub-trees; the operands stay on the stack and become the node's
@@ -44,11 +45,8 @@ func (s *stack) nodeMemory() (used, reserved uint64) {
 // postfix order with its root (the action node) on top, emitting no machine code
 // until a "sink" forces it to condense.
 //
-// This file is architecture-neutral: it holds the operand-stack data model and
-// the peephole/const-fold/strength-reduce simplifications, and emits NO machine
-// code (no a64 encoder calls). The arm64 twin therefore differs from the amd64
-// original in only one place — memRefFoldable (see §4a of the port contract) —
-// plus comment wording (RSP→SP, "fold" → "LDR").
+// The operand store and its peephole transformations do not emit machine
+// code. The emitter lowers the resulting values and deferred operations.
 
 // machineType is the lowered value type (WARP's MachineType).
 type machineType uint8
@@ -269,7 +267,7 @@ func (e *elem) isDeferred() bool { return e.elemKind() == ekDeferred }
 // At or above 256, growth fills to the next legacy cumulative boundary before
 // resuming geometric chunks, so an underestimate cannot regress legacy retention.
 type stack struct {
-	chunks           [][]elem
+	first            []elem
 	sidecar          *stackSidecar
 	head             *elem
 	freeHead         nodeID
@@ -281,10 +279,28 @@ type stack struct {
 	rewindPending    bool
 }
 
-// stackSidecar holds state needed only by mapped arenas and plugin operands.
+// stackSidecar holds overflow chunks, mapped arena ownership, and plugin values.
 type stackSidecar struct {
-	arena *operandArena
-	cold  []elemCold
+	overflow [][]elem
+	arena    *operandArena
+	cold     []elemCold
+}
+
+func (s *stack) chunkCount() int {
+	if s.first == nil {
+		return 0
+	}
+	if s.sidecar == nil {
+		return 1
+	}
+	return 1 + len(s.sidecar.overflow)
+}
+
+func (s *stack) chunk(index int) *[]elem {
+	if index == 0 {
+		return &s.first
+	}
+	return &s.sidecar.overflow[index-1]
 }
 
 func (s *stack) mappedArena() *operandArena {
@@ -342,7 +358,7 @@ func (s *stack) initWithArena(capHint int, arena *operandArena) {
 	}
 	next, geometric := stackArenaGrowthCaps(capHint)
 	*s = stack{
-		chunks:           [][]elem{first},
+		first:            first,
 		nextChunkCap:     uint16(next),
 		nextGeometricCap: uint16(geometric),
 	}
@@ -355,11 +371,11 @@ func (s *stack) initWithArena(capHint int, arena *operandArena) {
 // cacheInitialChunk ends this stack's ownership before publishing its buffer.
 // Call only after the compiler has finished and severed pending node references.
 func (s *stack) cacheInitialChunk() {
-	if s.mappedArena() != nil || len(s.chunks) == 0 || cap(s.chunks[0]) != defaultStackArenaCap {
+	if s.mappedArena() != nil || cap(s.first) != defaultStackArenaCap {
 		return
 	}
-	chunk := (*initialStackChunk)(s.chunks[0][:defaultStackArenaCap])
-	s.chunks[0] = nil
+	chunk := (*initialStackChunk)(s.first[:defaultStackArenaCap])
+	s.first = nil
 	s.head = nil
 	idleInitialStackChunk.CompareAndSwap(nil, chunk)
 }
@@ -399,9 +415,8 @@ func stackArenaGrowthCaps(firstCap int) (next, geometric int) {
 
 func (s *stack) initSentinel() {
 	s.cur = 0
-	chunk := &s.chunks[0]
-	*chunk = append((*chunk)[:0], elem{})
-	s.head = &(*chunk)[0]
+	s.first = append(s.first[:0], elem{})
+	s.head = &s.first[0]
 	s.head.prev, s.head.next = sentinelNodeID, sentinelNodeID
 	s.freeHead = nilNodeID
 	s.pendingDeferred = 0
@@ -453,34 +468,36 @@ func (s *stack) clearElemCold(e *elem) {
 func (s *stack) finishFunction() (discarded uint64) {
 	elemBytes := uint64(unsafe.Sizeof(elem{}))
 	retained, keep := uint64(0), 0
-	for i := range s.chunks {
-		chunkBytes := uint64(cap(s.chunks[i])) * elemBytes
+	count := s.chunkCount()
+	for i := 0; i < count; i++ {
+		chunkBytes := uint64(cap(*s.chunk(i))) * elemBytes
 		if i != 0 && (retained >= shared.MaxRetainedStackArenaBytes || chunkBytes > shared.MaxRetainedStackArenaBytes-retained) {
 			break
 		}
 		retained += chunkBytes
 		keep = i + 1
 	}
-	if keep == len(s.chunks) {
+	if keep == count {
 		return 0
 	}
 	for i := 0; i < keep; i++ {
-		clear(s.chunks[i][:cap(s.chunks[i])])
+		chunk := *s.chunk(i)
+		clear(chunk[:cap(chunk)])
 	}
-	for i := keep; i < len(s.chunks); i++ {
-		discarded += uint64(cap(s.chunks[i])) * elemBytes
-		s.chunks[i] = nil
+	for i := keep - 1; i < len(s.sidecar.overflow); i++ {
+		discarded += uint64(cap(s.sidecar.overflow[i])) * elemBytes
+		s.sidecar.overflow[i] = nil
 	}
-	s.chunks = s.chunks[:keep]
+	s.sidecar.overflow = s.sidecar.overflow[:keep-1]
 	s.resetGrowthCaps()
 	s.initSentinel()
 	return discarded
 }
 
 func (s *stack) resetGrowthCaps() {
-	next, geometric := stackArenaGrowthCaps(cap(s.chunks[0]))
+	next, geometric := stackArenaGrowthCaps(cap(s.first))
 	s.nextChunkCap, s.nextGeometricCap = uint16(next), uint16(geometric)
-	for range s.chunks[1:] {
+	for i, count := 1, s.chunkCount(); i < count; i++ {
 		s.nextChunkCap = s.nextGeometricCap
 		if s.nextGeometricCap < maxStackChunkCap {
 			s.nextGeometricCap *= 2
@@ -508,9 +525,14 @@ func (s *stack) node(id nodeID) *elem {
 		}
 		return s.head
 	}
-	chunkIndex := int(uint32(id) >> 16)
-	slot := int(uint16(id)) - 1
-	return &s.chunks[chunkIndex][slot]
+	if id>>16 == 0 {
+		return &s.first[int(id)-1]
+	}
+	return s.overflowNode(id)
+}
+
+func (s *stack) overflowNode(id nodeID) *elem {
+	return &s.sidecar.overflow[int(id>>16)-1][int(uint16(id))-1]
 }
 
 func (s *stack) prev(e *elem) *elem { return s.node(e.prev) }
@@ -527,29 +549,36 @@ func (s *stack) alloc() (nodeID, *elem) {
 		*e = elem{}
 		return id, e
 	}
-	chunk := &s.chunks[s.cur]
+	chunk := s.chunk(int(s.cur))
 	if len(*chunk) == cap(*chunk) {
-		if s.cur == ^uint16(0) {
-			panic("arm64: operand arena exceeds compact chunk domain")
-		}
-		s.cur++
-		if int(s.cur) == len(s.chunks) {
-			s.chunks = append(s.chunks, operandArenaChunk(s.mappedArena(), int(s.nextChunkCap)))
-			s.nextChunkCap = s.nextGeometricCap
-			if s.nextGeometricCap < maxStackChunkCap {
-				s.nextGeometricCap *= 2
-				if s.nextGeometricCap > maxStackChunkCap {
-					s.nextGeometricCap = maxStackChunkCap
-				}
-			}
-		}
-		chunk = &s.chunks[s.cur]
-		*chunk = (*chunk)[:0]
+		chunk = s.grow()
 	}
 	*chunk = append(*chunk, elem{})
 	slot := len(*chunk) - 1
 	id := nodeID(uint32(s.cur)<<16 | uint32(slot+1))
 	return id, &(*chunk)[slot]
+}
+
+// grow advances to an empty overflow chunk, retaining existing node addresses.
+func (s *stack) grow() *[]elem {
+	if s.cur == ^uint16(0) {
+		panic("arm64: operand arena exceeds compact chunk domain")
+	}
+	if s.sidecar == nil {
+		s.sidecar = &stackSidecar{}
+	}
+	index := int(s.cur)
+	if index == len(s.sidecar.overflow) {
+		s.sidecar.overflow = append(s.sidecar.overflow, operandArenaChunk(s.sidecar.arena, int(s.nextChunkCap)))
+		s.nextChunkCap = s.nextGeometricCap
+		if s.nextGeometricCap < maxStackChunkCap {
+			s.nextGeometricCap = min(s.nextGeometricCap*2, maxStackChunkCap)
+		}
+	}
+	s.cur++
+	chunk := &s.sidecar.overflow[index]
+	*chunk = (*chunk)[:0]
+	return chunk
 }
 
 // recycle makes an already-unlinked node available to the next allocation.

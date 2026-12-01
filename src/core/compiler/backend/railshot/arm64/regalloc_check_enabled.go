@@ -390,7 +390,8 @@ func (f *fn) checkZeroExtendMemAddr(reg Reg) {
 
 func (f *fn) checkDeferredGPWrites(mask uint32) {
 	var live uint32
-	for _, chunk := range f.s.chunks[:int(f.s.cur)+1] {
+	for index := 0; index <= int(f.s.cur); index++ {
+		chunk := *f.s.chunk(index)
 		for i := range chunk {
 			e := &chunk[i]
 			if e.elemKind() != ekValue || e.st.kind != stMemRef || e.st.meta&checkMemRefLive == 0 {
