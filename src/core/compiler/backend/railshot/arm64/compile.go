@@ -2113,7 +2113,11 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 					const maxInt = int(^uint(0) >> 1)
 					stagingCap += min(codeCap/4, maxInt-codeCap)
 				}
-				codeBuffer, _ = coreruntime.NewStagingCodeBuffer(stagingCap)
+				if totalBody >= 64<<10 {
+					codeBuffer, _ = coreruntime.NewReclaimableStagingCodeBuffer(stagingCap)
+				} else {
+					codeBuffer, _ = coreruntime.NewStagingCodeBuffer(stagingCap)
+				}
 			}
 			if codeBuffer == nil {
 				codeBuffer, err = coreruntime.NewHeapCodeBuffer(codeCap)
@@ -2230,6 +2234,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 					return nil, fmt.Errorf("arm64: grow code image: %w", err)
 				}
 			}
+			codeBuffer.ReclaimStagingPrefix()
 			if !pressureDone && opts.MemoryPressure != nil && len(codeBuffer.Bytes()) >= pressureAt {
 				pressureDone = true
 				opts.MemoryPressure()
@@ -2291,6 +2296,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			}
 			return &a64.CompiledModule{GCDeadInductionLayouts: gcDeadBatchLayouts, GCI31Inductions: gcI31Inductions, RequiresARM64LSE: requiresLSE, Code: code, Entry: entry, InternalEntry: internalEntry, DirectPrepared: directPrepared, DirectPreparedLight: directPreparedLight, DirectPreparedBounded: directPreparedBounded, PreparedIsolatedTables: immutableTable.local}, nil
 		}
+		codeBuffer.ReclaimStagingImage()
 		keepCodeBuffer = true
 		return &a64.CompiledModule{GCDeadInductionLayouts: gcDeadBatchLayouts, GCI31Inductions: gcI31Inductions, RequiresARM64LSE: requiresLSE, Code: code, CodeImage: codeBuffer, Entry: entry, InternalEntry: internalEntry, DirectPrepared: directPrepared, DirectPreparedLight: directPreparedLight, DirectPreparedBounded: directPreparedBounded, PreparedIsolatedTables: immutableTable.local}, nil
 	}
