@@ -348,3 +348,25 @@ func TestInitialChunkCacheConcurrentOwnership(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestRewindCanonicalOperandsReusesDetachedArena(t *testing.T) {
+	f := fn{s: newStackWithCap(16)}
+	for i := 0; i < 128; i++ {
+		f.s.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(i)})
+	}
+	f.setDepthTypesWithGCRoots([]machineType{mtV128, mtI64}, []bool{false, true})
+	if !f.s.rewindPending || f.s.cur == 0 {
+		t.Fatal("canonical frame did not leave a detached arena suffix")
+	}
+	f.rewindCanonicalOperands()
+	if f.s.rewindPending || f.s.cur != 0 {
+		t.Fatal("canonical rewind did not reuse the initial chunk")
+	}
+	first := f.s.node(f.s.head.next)
+	second := f.s.node(first.next)
+	if first.st.kind != stSlot || first.st.typ != mtV128 || first.st.slot != 0 || first.st.hasGCRoot() ||
+		second.st.kind != stSlot || second.st.typ != mtI64 || second.st.slot != 2 || !second.st.hasGCRoot() ||
+		second.next != sentinelNodeID {
+		t.Fatalf("incorrect canonical frame after rewind: first=%+v second=%+v", first.st, second.st)
+	}
+}

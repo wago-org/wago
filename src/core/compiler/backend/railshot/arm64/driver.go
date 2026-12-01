@@ -81,6 +81,9 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 	// Each recursive inline reader keeps its own position in the sorted hints.
 	remainingHints := f.branchHints
 	for len(f.ctrl) > minCtrl {
+		if minCtrl == 0 && f.s != nil && f.s.rewindPending {
+			f.rewindCanonicalOperands()
+		}
 		if f.selectGroupEnd != 0 {
 			f.wideReciprocalEnd = 0
 			f.finishSelectGroup(r.Offset())

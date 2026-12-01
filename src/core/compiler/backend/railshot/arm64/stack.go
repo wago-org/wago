@@ -278,6 +278,7 @@ type stack struct {
 	nextGeometricCap uint16
 	pendingDeferred  uint8
 	maxPending       uint8
+	rewindPending    bool
 }
 
 // stackSidecar holds state needed only by mapped arenas and plugin operands.
@@ -405,6 +406,7 @@ func (s *stack) initSentinel() {
 	s.freeHead = nilNodeID
 	s.pendingDeferred = 0
 	s.maxPending = 0
+	s.rewindPending = false
 }
 
 // reset rewinds the stack to empty for reuse by the next function in a module

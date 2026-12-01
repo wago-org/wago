@@ -1235,6 +1235,42 @@ func (f *fn) setDepthTypesWithGCRoots(types []machineType, gcRoots []bool) {
 	}
 	f.pinned = 0
 	f.fpinned = 0
+	f.s.rewindPending = f.s.cur != 0
+}
+
+// rewindCanonicalOperands runs only at top-level bytecode boundaries. The
+// previous instruction has returned, so its detached operands cannot
+// survive in callers. Reuse their arena slots once every live operand has
+// a canonical frame home and no transient register owner remains.
+func (f *fn) rewindCanonicalOperands() {
+	s := f.s
+	s.rewindPending = false
+	if f.guardedNonzeroDivisor != nil || f.pinned != 0 || f.fpinned != 0 ||
+		len(f.customInstructions) != 0 {
+		return
+	}
+	for i := range f.regUser {
+		if f.regUser[i] != nil || f.fregUser[i] != nil {
+			return
+		}
+	}
+	var frame [32]storage
+	n := 0
+	for id := s.head.next; id != sentinelNodeID; {
+		node := s.node(id)
+		if n == len(frame) || node.elemKind() != ekValue || node.st.kind != stSlot {
+			return
+		}
+		frame[n] = node.st
+		n++
+		id = node.next
+	}
+	pending, peak := s.pendingDeferred, s.maxPending
+	s.initSentinel()
+	s.pendingDeferred, s.maxPending = pending, peak
+	for _, value := range frame[:n] {
+		f.pushValue(value)
+	}
 }
 
 // moveSlots copies n canonical slots from [fromBase, fromBase+n) to
