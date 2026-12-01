@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 // Operand-stack arena sizing, ported from amd64/stack_test.go. The arena-capacity
@@ -60,13 +61,28 @@ func TestStackNodeIDsSurviveChunkGrowthArm64(t *testing.T) {
 	}
 }
 
+func TestOperandTapeMemoryReferencePayloadArm64(t *testing.T) {
+	const displacement = -1 << 31
+	const lastLocal = int(wasm.MaximumFunctionLocals) - 1
+	load := memRefStorage(X12, displacement, 4, true, true, lastLocal, lastLocal-1).withMemUXTW()
+	if load.memDisp() != displacement || load.memSize() != 4 || !load.memSigned() || !load.memUXTW() ||
+		load.memBorrow() != lastLocal || load.memAliasLocal() != lastLocal-1 {
+		t.Fatalf("packed signed load = %+v", load)
+	}
+	fload := fmemRefStorage(X13, -8, true, -1, lastLocal)
+	if fload.typ != mtF64 || fload.memDisp() != -8 || fload.memSize() != 8 ||
+		fload.memSigned() || fload.memUXTW() || fload.memBorrow() != -1 || fload.memAliasLocal() != lastLocal {
+		t.Fatalf("packed floating-point load = %+v", fload)
+	}
+}
+
 func TestStackCustomSidecarIsLazyAndClearedArm64(t *testing.T) {
 	s := newStackWithCap(minStackArenaCap)
 	_, ordinaryReserved := s.nodeMemory()
 	e := s.pushValue(storage{kind: stReg, typ: mtCustom})
 	s.setElemCold(e, nil, []Reg{1, 2})
-	if e.st.cold == 0 || len(s.coldValues()) != 1 {
-		t.Fatalf("custom sidecar index=%d len=%d, want nonzero and 1", e.st.cold, len(s.coldValues()))
+	if e.st.cval == 0 || len(s.coldValues()) != 1 {
+		t.Fatalf("custom sidecar index=%d len=%d, want nonzero and 1", e.st.cval, len(s.coldValues()))
 	}
 	if _, reserved := s.nodeMemory(); reserved <= ordinaryReserved {
 		t.Fatalf("reserved node memory = %d, want more than ordinary %d", reserved, ordinaryReserved)
@@ -283,7 +299,7 @@ func TestInitialChunkCacheOwnsNoPointers(t *testing.T) {
 		}
 	}
 	check(reflect.TypeOf(initialStackChunk{}))
-	if got := unsafe.Sizeof(initialStackChunk{}); got != 8192 {
+	if got := unsafe.Sizeof(initialStackChunk{}); got != 6<<10 {
 		t.Fatalf("cache bytes=%d", got)
 	}
 }
@@ -364,8 +380,8 @@ func TestRewindCanonicalOperandsReusesDetachedArena(t *testing.T) {
 	}
 	first := f.s.node(f.s.head.next)
 	second := f.s.node(first.next)
-	if first.st.kind != stSlot || first.st.typ != mtV128 || first.st.slot != 0 || first.st.hasGCRoot() ||
-		second.st.kind != stSlot || second.st.typ != mtI64 || second.st.slot != 2 || !second.st.hasGCRoot() ||
+	if first.st.kind != stSlot || first.st.typ != mtV128 || first.st.aux != 0 || first.st.hasGCRoot() ||
+		second.st.kind != stSlot || second.st.typ != mtI64 || second.st.aux != 2 || !second.st.hasGCRoot() ||
 		second.next != sentinelNodeID {
 		t.Fatalf("incorrect canonical frame after rewind: first=%+v second=%+v", first.st, second.st)
 	}

@@ -24,8 +24,8 @@ func requireAllocationFailure(t *testing.T, part string, action func()) {
 
 func TestRegallocCheckRejectsWrongReloadDespiteMatchingOwner(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack()}
-	a := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 3})
-	b := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 4})
+	a := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 3})
+	b := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 4})
 	f.checkBeginFlush([]*elem{a, b})
 	// Model the bug at the machine-effect seam: metadata names a, but the load
 	// reads b's slot. Matching allocator ownership must not bless that value.
@@ -38,7 +38,7 @@ func TestRegallocCheckRejectsWrongReloadDespiteMatchingOwner(t *testing.T) {
 func TestRegallocCheckRejectsCanonicalOverwrite(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack()}
 	a := f.pushReg(X8, mtI64)
-	b := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 0})
+	b := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 0})
 	f.checkBeginFlush([]*elem{a, b})
 	// The old canonicalization family wrote an earlier root over a later root's
 	// spill. Neither root's allocator metadata changes at this machine store.
@@ -116,8 +116,8 @@ func TestHostSyncHomesRejectsPersistentConstant(t *testing.T) {
 
 func TestHostSyncHomesAcceptsHomedWideOperands(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack(), usesCalls: true, locals: []localDef{{reg: X19, state: lsMem}, {reg: 9, isFloat: true, state: lsConstZero}}}
-	f.pushValue(storage{kind: stSlot, typ: mtV128, slot: 0})
-	f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 2})
+	f.pushValue(storage{kind: stSlot, typ: mtV128, aux: 0})
+	f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 2})
 	f.checkHostSyncHomes(^regMask(0), ^regMask(0))
 }
 
@@ -174,7 +174,7 @@ func TestRegallocCheckSeedsProvenFrameForwardAlias(t *testing.T) {
 		f.frameForwardEnd = uint32(f.a.Len())
 		f.frameForwardOff = offset
 		f.frameForwardReg = X9
-		e := f.pushValue(storage{kind: stLocalRef, typ: mtI64, idx: 0})
+		e := f.pushValue(storage{kind: stLocalRef, typ: mtI64, aux: 0})
 		f.checkBeginFlush(nil)
 		f.ld64(dst, SP, offset)
 		f.checkOccupy(e, dst, false)

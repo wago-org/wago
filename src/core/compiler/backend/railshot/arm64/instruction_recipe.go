@@ -121,7 +121,7 @@ func (f *fn) emitInstructionRecipe(custom railcore.CustomInstruction, ft *wasm.C
 			if n.Input < 0 || n.Input >= len(argSlots) {
 				return fmt.Errorf("custom instruction input %d out of range", n.Input)
 			}
-			f.pushValue(storage{kind: stSlot, typ: mtI32, slot: uint32(argSlots[n.Input])})
+			f.pushValue(storage{kind: stSlot, typ: mtI32, aux: uint32(argSlots[n.Input])})
 			maskTop(n.Width)
 			return nil
 		case railcore.CustomInstructionConst:

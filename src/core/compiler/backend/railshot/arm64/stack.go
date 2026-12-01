@@ -83,15 +83,15 @@ type storageKind uint8
 const (
 	stInvalid   storageKind = iota
 	stConst                 // an immediate; cval holds the value/bits
-	stFuncRef               // exact staged local ref.func provenance; idx = function index
+	stFuncRef               // exact staged local ref.func provenance; aux = function index
 	stReg                   // a physical register the value OWNS; reg holds it
-	stSlot                  // a frame stack slot; slot holds the SP-relative slot index
-	stLocalRef              // a frame-resident local read (lazy); idx = local index
-	stLocalReg              // a register-pinned local read (borrowed); reg = pinned reg, idx = local
-	stGlobalRef             // a reference to a wasm global; idx = global index
-	stGlobReg               // a value-pinned global read (borrowed); reg = pinned reg, idx = global
+	stSlot                  // a frame stack slot; aux holds the SP-relative slot index
+	stLocalRef              // a frame-resident local read (lazy); aux = local index
+	stLocalReg              // a register-pinned local read (borrowed); reg = pinned reg, aux = local
+	stGlobalRef             // a reference to a wasm global; aux = global index
+	stGlobReg               // a value-pinned global read (borrowed); reg = pinned reg, aux = global
 	stMemRef                // a bounds-checked but not-yet-loaded memory value (deferred load):
-	//	reg = effective-address register, slot = static disp, idx = size|(signed<<8)
+	//	reg = effective-address register, aux = static disp
 )
 
 // memRefStorage builds the storage for a deferred integer load: the bounds check
@@ -113,7 +113,7 @@ func memRefStorage(ea Reg, disp int32, size int, signed, wide bool, borrow, alia
 	if aliasLocal >= 0 {
 		sidx |= (aliasLocal + 1) << 10
 	}
-	return storage{kind: stMemRef, typ: typ, reg: ea, slot: uint32(disp), idx: uint32(sidx), cval: int64(borrow + 1)}
+	return storage{kind: stMemRef, typ: typ, reg: ea, aux: uint32(disp), cval: memRefPayload(borrow, uint32(sidx))}
 }
 
 func fmemRefStorage(ea Reg, disp int32, f64 bool, borrow, aliasLocal int) storage {
@@ -126,32 +126,39 @@ func fmemRefStorage(ea Reg, disp int32, f64 bool, borrow, aliasLocal int) storag
 	if aliasLocal >= 0 {
 		size |= (aliasLocal + 1) << 10
 	}
-	return storage{kind: stMemRef, typ: typ, reg: ea, slot: uint32(disp), idx: uint32(size), cval: int64(borrow + 1)}
+	return storage{kind: stMemRef, typ: typ, reg: ea, aux: uint32(disp), cval: memRefPayload(borrow, uint32(size))}
 }
 
-func (st storage) memDisp() int32     { return int32(st.slot) }
-func (st storage) slotIndex() int     { return int(st.slot) }
-func (st storage) index() int         { return int(st.idx) }
-func (st storage) memSize() int       { return int(st.idx & 0xff) }
-func (st storage) memSigned() bool    { return st.idx&0x100 != 0 }
-func (st storage) memUXTW() bool      { return st.idx&0x200 != 0 }
-func (st storage) memAliasLocal() int { return int(st.idx>>10) - 1 }
+func memRefPayload(borrow int, flags uint32) int64 {
+	return int64(uint64(flags)<<32 | uint64(uint32(borrow+1)))
+}
+
+func (st storage) memDisp() int32     { return int32(st.aux) }
+func (st storage) slotIndex() int     { return int(st.aux) }
+func (st storage) index() int         { return int(st.aux) }
+func (st storage) memFlags() uint32   { return uint32(uint64(st.cval) >> 32) }
+func (st storage) memSize() int       { return int(st.memFlags() & 0xff) }
+func (st storage) memSigned() bool    { return st.memFlags()&0x100 != 0 }
+func (st storage) memUXTW() bool      { return st.memFlags()&0x200 != 0 }
+func (st storage) memAliasLocal() int { return int(st.memFlags()>>10) - 1 }
 
 func (st storage) withMemUXTW() storage {
-	st.idx |= 0x200
+	st.cval |= 0x200 << 32
 	return st
 }
 
 // memBorrow returns the local whose pinned register serves as this deferred
 // load's address, or -1 when the address register is owned.
-func (st storage) memBorrow() int { return int(st.cval) - 1 }
+func (st storage) memBorrow() int { return int(uint32(st.cval)) - 1 }
 
-// storage records where a value lives and its machine type.
+// storage is the pointer-free payload of an operand tape record. Ordinary
+// values use cval for constant bits and aux for a local, global, function or
+// spill-slot index. Memory references use cval for address flags and borrowed
+// local ownership and aux for the displacement. Custom values use cval for a
+// one-based sidecar index while keeping aux available for the spill slot.
 type storage struct {
-	cval int64  // constant value/bits for stConst
-	slot uint32 // spill-slot index, or int32 displacement bits for stMemRef
-	cold uint32 // index+1 into the stack sidecar for custom plugin values
-	idx  uint32 // local/global/function index, or packed stMemRef metadata
+	cval int64
+	aux  uint32
 	kind storageKind
 	typ  machineType
 	reg  Reg
@@ -179,7 +186,7 @@ const (
 // control-frame marker. Deferred nodes carry their opcode and operand links.
 type elem struct {
 	// st is the variant payload. Concrete values use it as storage. Deferred
-	// nodes reuse cval for two child IDs and slot for opcode plus tree depth;
+	// nodes reuse cval for two child IDs and aux for opcode plus tree depth;
 	// those fields are otherwise dead for the variant. typ and the low metadata
 	// bits retain their ordinary value meaning in both variants.
 	st storage
@@ -198,21 +205,21 @@ func (e *elem) setElemKind(kind elemKind) {
 	e.st.meta = e.st.meta&^elemKindMask | uint8(kind)<<elemKindShift
 }
 
-func (e *elem) deferredOp() wOp { return wOp(e.st.slot) }
+func (e *elem) deferredOp() wOp { return wOp(e.st.aux) }
 func (e *elem) setDeferredOp(op wOp) {
-	e.st.slot = e.st.slot&^0xff | uint32(op)
+	e.st.aux = e.st.aux&^0xff | uint32(op)
 }
 
-func (e *elem) deferredDepth() int16 { return int16(e.st.slot >> 8) }
+func (e *elem) deferredDepth() int16 { return int16(e.st.aux >> 8) }
 func (e *elem) setDeferredDepth(depth int16) {
-	e.st.slot = uint32(e.deferredOp()) | uint32(uint16(depth))<<8
+	e.st.aux = uint32(e.deferredOp()) | uint32(uint16(depth))<<8
 }
 
 // deferredStorage initializes a freshly allocated operand node in one value.
 func deferredStorage(op wOp, typ machineType, left, right nodeID, depth int16, facts valueFacts) storage {
 	return storage{
 		cval: int64(uint64(left) | uint64(right)<<32),
-		slot: uint32(op) | uint32(uint16(depth))<<8,
+		aux:  uint32(op) | uint32(uint16(depth))<<8,
 		typ:  typ,
 		meta: uint8(ekDeferred)<<elemKindShift | uint8(facts&valueFactMask),
 	}
@@ -438,19 +445,19 @@ func (s *stack) reset() {
 }
 
 func (s *stack) elemCold(e *elem) *elemCold {
-	if e.st.cold == 0 {
+	if e.st.typ != mtCustom || e.st.cval == 0 {
 		return nil
 	}
-	return &s.sidecar.cold[e.st.cold-1]
+	return &s.sidecar.cold[e.st.cval-1]
 }
 
 func (s *stack) setElemCold(e *elem, custom *coreplugins.CustomType, vregs []Reg) {
-	if e.st.cold == 0 {
+	if e.st.cval == 0 {
 		if s.sidecar == nil {
 			s.sidecar = &stackSidecar{}
 		}
 		s.sidecar.cold = append(s.sidecar.cold, elemCold{})
-		e.st.cold = uint32(len(s.sidecar.cold))
+		e.st.cval = int64(len(s.sidecar.cold))
 	}
 	*s.elemCold(e) = elemCold{custom: custom, vregs: vregs}
 }
@@ -842,7 +849,7 @@ func (f *fn) simplifySameOperand(op wOp, typ machineType, left, right *elem) boo
 		return false
 	}
 	sameLocal := (left.st.kind == stLocalRef || left.st.kind == stLocalReg) &&
-		left.st.kind == right.st.kind && left.st.idx == right.st.idx
+		left.st.kind == right.st.kind && left.st.aux == right.st.aux
 	if !sameLocal {
 		return false
 	}

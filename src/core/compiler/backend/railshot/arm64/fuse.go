@@ -159,7 +159,7 @@ func (f *fn) flushBelow(node *elem) int {
 			x := f.materializeV128(root)
 			f.a.StrQ(SP, f.spillOff(slot), x)
 			f.releaseF(x)
-			f.replaceStorage(root, storage{kind: stSlot, typ: mtV128, slot: uint32(slot)})
+			f.replaceStorage(root, storage{kind: stSlot, typ: mtV128, aux: uint32(slot)})
 			slot += 2
 			continue
 		}
@@ -169,7 +169,7 @@ func (f *fn) flushBelow(node *elem) int {
 			} else {
 				f.st64(SP, f.spillOff(slot), root.st.reg)
 			}
-			f.replaceStorage(root, storage{kind: stSlot, typ: typ, slot: uint32(slot)})
+			f.replaceStorage(root, storage{kind: stSlot, typ: typ, aux: uint32(slot)})
 			slot++
 			continue
 		}
@@ -177,14 +177,14 @@ func (f *fn) flushBelow(node *elem) int {
 			x := f.materializeF(root)
 			f.a.StrD(SP, f.spillOff(slot), x)
 			f.releaseF(x)
-			f.replaceStorage(root, storage{kind: stSlot, typ: typ, slot: uint32(slot)})
+			f.replaceStorage(root, storage{kind: stSlot, typ: typ, aux: uint32(slot)})
 			slot++
 			continue
 		}
 		r := f.materialize(root)
 		f.st64(SP, f.spillOff(slot), r)
 		f.release(r)
-		f.replaceStorage(root, storage{kind: stSlot, typ: typ, slot: uint32(slot)})
+		f.replaceStorage(root, storage{kind: stSlot, typ: typ, aux: uint32(slot)})
 		slot++
 	}
 	if slot > f.maxSpill {

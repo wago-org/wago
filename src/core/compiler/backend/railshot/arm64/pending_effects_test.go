@@ -21,8 +21,8 @@ func TestPendingTrapsPreservePureAncestors(t *testing.T) {
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 3})
 	f.pushBinOp(opAdd, mtI32)
 	ancestor := f.s.back()
-	load := f.pushValue(storage{kind: stMemRef, typ: mtI32, reg: X12, idx: 4})
-	argument := f.pushValue(storage{kind: stSlot, typ: mtI32, slot: 0})
+	load := f.pushValue(memRefStorage(X12, 0, 4, false, false, -1, -1))
+	argument := f.pushValue(storage{kind: stSlot, typ: mtI32, aux: 0})
 	f.materializePendingTraps()
 	if !pure.isDeferred() || !ancestor.isDeferred() {
 		t.Fatal("pure expression or ancestor was eagerly materialized")
@@ -30,7 +30,7 @@ func TestPendingTrapsPreservePureAncestors(t *testing.T) {
 	if trapping.isDeferred() || trapping.st.kind != stReg {
 		t.Fatalf("nested div was not materialized: %+v", trapping.st)
 	}
-	if argument.st.kind != stSlot || argument.st.slot != 0 {
+	if argument.st.kind != stSlot || argument.st.aux != 0 {
 		t.Fatal("slot-backed argument changed")
 	}
 	if load.st.kind != stMemRef {

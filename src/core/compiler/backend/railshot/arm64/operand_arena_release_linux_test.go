@@ -38,8 +38,8 @@ func TestCanonicalRewindReleasesDeadMappedPages(t *testing.T) {
 
 	first := s.node(s.head.next)
 	second := s.node(first.next)
-	if first.st.typ != mtV128 || first.st.slot != 0 ||
-		second.st.typ != mtI64 || second.st.slot != 2 || !second.st.hasGCRoot() ||
+	if first.st.typ != mtV128 || first.st.aux != 0 ||
+		second.st.typ != mtI64 || second.st.aux != 2 || !second.st.hasGCRoot() ||
 		second.next != sentinelNodeID {
 		t.Fatalf("mapped rewind lost canonical values: first=%+v second=%+v", first.st, second.st)
 	}

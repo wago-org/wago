@@ -36,7 +36,7 @@ func TestFlushReservesCanonicalSlotsBeforeVectorSpillARM64(t *testing.T) {
 			t.Fatalf("root count / frame slots = %d / %d", len(roots), f.maxSpill)
 		}
 		for i, root := range roots {
-			if root.st.kind != stSlot || root.st.typ != mtV128 || root.st.slot != uint32(2*i) {
+			if root.st.kind != stSlot || root.st.typ != mtV128 || root.st.aux != uint32(2*i) {
 				t.Fatalf("root %d = %+v, want canonical vector", i, root.st)
 			}
 		}

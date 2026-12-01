@@ -302,7 +302,7 @@ func (f *fn) spill(e *elem) {
 		f.recordProfileCodeSite(spillStart, "gp-spill")
 	}
 	f.regUser[r] = nil
-	f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, slot: uint32(slot)})
+	f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, aux: uint32(slot)})
 }
 
 // allocSpillSlot returns the next 8-byte operand spill slot index, growing the frame.

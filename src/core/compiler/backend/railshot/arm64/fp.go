@@ -130,7 +130,7 @@ func (f *fn) spillF(e *elem) {
 			}
 			f.fregUser[reg] = nil
 		}
-		f.replaceStorage(e, storage{kind: stSlot, typ: mtCustom, slot: uint32(slot)})
+		f.replaceStorage(e, storage{kind: stSlot, typ: mtCustom, aux: uint32(slot)})
 		return
 	}
 	if e.st.typ == mtV128 {
@@ -140,7 +140,7 @@ func (f *fn) spillF(e *elem) {
 			f.recordProfileCodeSite(before, "vector-spill")
 		}
 		f.fregUser[r] = nil
-		f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, slot: uint32(slot)})
+		f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, aux: uint32(slot)})
 		return
 	}
 	slot := f.allocSpillSlot()
@@ -149,7 +149,7 @@ func (f *fn) spillF(e *elem) {
 		f.recordProfileCodeSite(before, "fp-spill")
 	}
 	f.fregUser[r] = nil
-	f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, slot: uint32(slot)})
+	f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, aux: uint32(slot)})
 }
 
 // materializeF ensures float value e lives in a V register and returns it.

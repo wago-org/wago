@@ -31,9 +31,9 @@ func TestRegallocCheckSeedsSemanticResultWidths(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(fmt.Sprintf("op%d/input%d/type%d", tc.op, tc.input, tc.typ), func(t *testing.T) {
 			f := fn{a: &encoder.Asm{}, s: newStack(), globalCellReg: regNone}
-			input := f.pushValue(storage{kind: stSlot, typ: tc.input, slot: 3})
+			input := f.pushValue(storage{kind: stSlot, typ: tc.input, aux: 3})
 			if isCompare(tc.op) || isBinALU(tc.op) {
-				f.pushValue(storage{kind: stSlot, typ: tc.input, slot: 4})
+				f.pushValue(storage{kind: stSlot, typ: tc.input, aux: 4})
 				f.pushBinOp(tc.op, tc.typ)
 			} else {
 				f.pushUnOp(tc.op, tc.typ)

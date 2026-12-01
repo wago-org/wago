@@ -13,11 +13,11 @@ import (
 
 func TestStageMixedCallSpillsARM64(t *testing.T) {
 	f := fn{a: &a64.Asm{B: make([]byte, 0, 64)}, s: newStack(), spillFloor: 4, maxSpill: 11}
-	vector := f.pushValue(storage{kind: stSlot, typ: mtV128, slot: 3})
-	high := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 10})
-	left := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 0})
+	vector := f.pushValue(storage{kind: stSlot, typ: mtV128, aux: 3})
+	high := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 10})
+	left := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 0})
 	left.st.setGCRoot(true)
-	right := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 1})
+	right := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 1})
 	f.pushBinOp(opAdd, mtI64)
 	deferred := f.s.back()
 	if !deferred.isDeferred() {
@@ -44,7 +44,7 @@ func TestStageMixedCallSpillsARM64(t *testing.T) {
 	for i, e := range values {
 		want := original[i]
 		if i < len(wantSlots) {
-			want.slot = wantSlots[i]
+			want.aux = wantSlots[i]
 		}
 		if e.st != want {
 			t.Fatalf("value %d storage = %+v, want %+v", i, e.st, want)
@@ -69,7 +69,7 @@ func TestStageMixedCallSpillsARM64(t *testing.T) {
 func TestMixedCallNoArgumentsStagesExistingSpillsARM64(t *testing.T) {
 	f := fn{a: &a64.Asm{}, s: newStack(), m: &wasm.Module{}, memSizeReg: regNone, globalCellReg: regNone}
 	f.pushValue(storage{kind: stConst, typ: mtI64, cval: 53})
-	f.pushValue(storage{kind: stSlot, typ: mtF64, slot: 0})
+	f.pushValue(storage{kind: stSlot, typ: mtF64, aux: 0})
 	f.emitMixedRegisterCall(0, &wasm.CompType{Kind: wasm.CompFunc, Results: []wasm.ValType{wasm.F64}})
 	want := fn{a: &a64.Asm{}}
 	want.ld64(X16, SP, f.spillOff(0))
@@ -82,20 +82,20 @@ func TestMixedCallNoArgumentsStagesExistingSpillsARM64(t *testing.T) {
 func TestStageMixedCallCanonicalSlotsARM64(t *testing.T) {
 	for _, alias := range []bool{false, true} {
 		f := fn{a: &a64.Asm{}, s: newStack(), spillFloor: 3, maxSpill: 3}
-		scalar := f.pushValue(storage{kind: stSlot, typ: mtF64, slot: 0})
-		vector := f.pushValue(storage{kind: stSlot, typ: mtV128, slot: 1})
+		scalar := f.pushValue(storage{kind: stSlot, typ: mtF64, aux: 0})
+		vector := f.pushValue(storage{kind: stSlot, typ: mtV128, aux: 1})
 		arg := f.pushValue(storage{kind: stConst, typ: mtF64, cval: 1})
 		if alias {
-			arg.st = storage{kind: stSlot, typ: mtF64, slot: 0}
+			arg.st = storage{kind: stSlot, typ: mtF64, aux: 0}
 		}
 		f.stageFlushSpills(3, []*elem{scalar, vector})
-		if scalar.st.slot != 0 || vector.st.slot != 1 {
+		if scalar.st.aux != 0 || vector.st.aux != 1 {
 			t.Fatal("canonical roots moved")
 		}
 		wantBytes, wantMax := 0, 3
 		if alias {
 			wantBytes, wantMax = 8, 4
-			if arg.st.slot != 3 {
+			if arg.st.aux != 3 {
 				t.Fatal("overlapping argument was not relocated")
 			}
 		}
@@ -109,8 +109,8 @@ func TestStageMixedCallConsumedDeferredSlotsARM64(t *testing.T) {
 	f := fn{a: &a64.Asm{}, s: newStack(), spillFloor: 2, maxSpill: 2}
 	left := f.pushValue(storage{kind: stConst, typ: mtI64, cval: 9})
 	right := f.pushValue(storage{kind: stConst, typ: mtI64, cval: 10})
-	f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 0})
-	f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 1})
+	f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 0})
+	f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 1})
 	f.pushBinOp(opAdd, mtI64)
 	arg := f.s.back()
 	f.materialize(arg)

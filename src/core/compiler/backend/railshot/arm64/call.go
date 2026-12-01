@@ -928,7 +928,7 @@ func (f *fn) returnCallRefType(typeIdx uint32) error {
 		return fmt.Errorf("return_call_ref: type %d exceeds bounded native identity", typeIdx)
 	}
 	refValue := f.popValue()
-	if refValue.elemKind() == ekValue && refValue.st.kind == stFuncRef && refValue.st.idx < uint32(f.importedFunctionCount()) {
+	if refValue.elemKind() == ekValue && refValue.st.kind == stFuncRef && refValue.st.aux < uint32(f.importedFunctionCount()) {
 		importIndex := refValue.st.index()
 		if f.importBindings != nil && importIndex < len(f.importBindings) {
 			binding := f.importBindings[importIndex]
@@ -2672,7 +2672,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 		for i, src := range []Reg{X0, X1, X2, X3, X4, X5, X6, X7}[:rN] {
 			if resultsInSlots {
 				f.st64(SP, f.spillOff(base+i), src)
-				value := f.pushValue(storage{kind: stSlot, typ: mtOf(ft.Results[i]), slot: uint32(base + i)})
+				value := f.pushValue(storage{kind: stSlot, typ: mtOf(ft.Results[i]), aux: uint32(base + i)})
 				value.st.setGCRoot(f.tracksGCFrameRoots() && arm64GCFrameRefType(f.m, ft.Results[i]))
 			} else {
 				quadRes[i] = f.allocReg(avoid)
@@ -2787,7 +2787,7 @@ func (f *fn) stageFlushSpills(belowSlots int, belowRoots []*elem) {
 				f.ld64(X16, SP, f.spillOff(from+i))
 				f.st64(SP, f.spillOff(nextSlot+i), X16)
 			}
-			e.st.slot = uint32(nextSlot)
+			e.st.aux = uint32(nextSlot)
 			nextSlot += width
 		}
 		if !overlaps {
@@ -2824,7 +2824,7 @@ func (f *fn) canonicalizeFlushSpills(slot int, roots []*elem) {
 			f.ld64(X16, SP, f.spillOff(from+j))
 			f.st64(SP, f.spillOff(slot+j), X16)
 		}
-		root.st.slot = uint32(slot)
+		root.st.aux = uint32(slot)
 	}
 }
 

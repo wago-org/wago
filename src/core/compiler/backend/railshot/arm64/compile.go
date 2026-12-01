@@ -1299,7 +1299,7 @@ func (sc *scratch) cacheInitialStackChunk() {
 
 // finishStackWorker releases worker-owned node chunks after emission. Module
 // finalization needs only the emitted code and metadata.
-// A process may retain one pointer-free 8 KiB initial chunk; worker-retained
+// A process may retain one pointer-free 6 KiB initial chunk; worker-retained
 // resource counters exclude that fixed cache.
 func (sc *scratch) finishStackWorker() {
 	sc.scalar.FinishWorker()

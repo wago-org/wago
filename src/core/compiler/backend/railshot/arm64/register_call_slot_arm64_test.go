@@ -21,7 +21,7 @@ func overlappingSlotCallCode(indirect bool) []byte {
 	a.MovImm64(X16, 42)
 	f.st64(SP, f.spillOff(0), X16)
 	f.pushValue(storage{kind: stConst, typ: mtI64, cval: 99})
-	f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 0})
+	f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 0})
 
 	target, callee, indirectReg := -1, -1, regNone
 	if indirect {
