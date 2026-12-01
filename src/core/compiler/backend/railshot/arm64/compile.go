@@ -1297,9 +1297,8 @@ func (sc *scratch) cacheInitialStackChunk() {
 	sc.stack.cacheInitialChunk()
 }
 
-// finishStackWorker releases each worker-owned node chunk after a parallel
-// worker's final function. The join needs only worker code arenas and scalar
-// metadata; operand nodes cannot be reused again.
+// finishStackWorker releases worker-owned node chunks after emission. Module
+// finalization needs only the emitted code and metadata.
 // A process may retain one pointer-free 8 KiB initial chunk; worker-retained
 // resource counters exclude that fixed cache.
 func (sc *scratch) finishStackWorker() {
@@ -2081,8 +2080,13 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc := owner.prepare(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints, immutableTable)
 		sc.mappedOperands = mapOperands
-		if sc.mappedOperands {
-			defer sc.finishStackWorker()
+		releaseStack := sc.mappedOperands
+		if releaseStack {
+			defer func() {
+				if releaseStack {
+					sc.finishStackWorker()
+				}
+			}()
 		} else if sc.stackCap == defaultStackArenaCap {
 			defer sc.cacheInitialStackChunk()
 		}
@@ -2233,6 +2237,11 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 				opts.MemoryPressure()
 			}
 		}
+		ms.setNodeScratchStats(sc)
+		if releaseStack {
+			releaseStack = false
+			sc.finishStackWorker()
+		}
 		moduleOther := 0
 		if adapters != nil {
 			var sharedBytes int
@@ -2273,7 +2282,6 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			return nil, err
 		}
 		directPreparedBounded = mergeGCReducedBounds(resolveBoundedPreparedEntries(m, directPreparedBounded, allHints, relocs, immutableTable), gcReducedBounded)
-		ms.setNodeScratchStats(sc)
 		ms.finalizeCompileResourceStats()
 		if diagnosticsEnabled && explainEnabled && ms != nil {
 			fmt.Fprint(os.Stderr, ms.String())
