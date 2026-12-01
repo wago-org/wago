@@ -2015,13 +2015,14 @@ func (f *fn) dataDrop(r *wasm.Reader) error {
 func (f *fn) stageBulkOperands(targets [3]Reg) int {
 	roots := f.rootsBottomToTop()
 	d := len(roots)
-	args := [3]*elem{f.s.node(roots[d-3]), f.s.node(roots[d-2]), f.s.node(roots[d-1])}
+	args := roots[d-3:]
 	belowSlots := slotsOfTypes(f.logicalTypes(roots[:d-3]))
 	var moves [3]regMove
 	var deferred [3]deferredArg
 	nMoves, nDeferred := 0, 0
 	savedPinned := f.pinned
-	for i, root := range args {
+	for i, id := range args {
+		root := f.s.node(id)
 		capture := root.isDeferred()
 		if root.elemKind() == ekValue {
 			switch root.st.kind {
@@ -2042,11 +2043,11 @@ func (f *fn) stageBulkOperands(targets [3]Reg) int {
 			moves[nMoves] = regMove{dst: targets[i], src: reg}
 			nMoves++
 		} else {
-			deferred[nDeferred] = deferredArg{target: targets[i], root: root}
+			deferred[nDeferred] = deferredArg{target: targets[i], root: id}
 			nDeferred++
 		}
 	}
-	f.flushBelow(args[0])
+	f.flushBelow(f.s.node(args[0]))
 	f.pinned = savedPinned
 	var checkMoves func()
 	if regallocCheckEnabled {
@@ -2062,13 +2063,14 @@ func (f *fn) stageBulkOperands(targets [3]Reg) int {
 		checkMoves()
 	}
 	for _, arg := range deferred[:nDeferred] {
-		switch arg.root.st.kind {
+		root := f.s.node(arg.root)
+		switch root.st.kind {
 		case stConst:
-			f.loadConst(arg.target, arg.root.st)
+			f.loadConst(arg.target, root.st)
 		case stSlot:
-			f.ld64(arg.target, SP, f.spillOff(arg.root.st.slotIndex()))
+			f.ld64(arg.target, SP, f.spillOff(root.st.slotIndex()))
 		case stLocalRef:
-			f.ld64(arg.target, SP, f.localOff(arg.root.st.index()))
+			f.ld64(arg.target, SP, f.localOff(root.st.index()))
 		default:
 			panic("arm64: unsupported bulk operand")
 		}

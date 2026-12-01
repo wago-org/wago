@@ -1252,7 +1252,7 @@ func (f *fn) setDepthTypesWithGCRoots(types []machineType, gcRoots []bool) {
 func (f *fn) rewindCanonicalOperands() {
 	s := f.s
 	s.rewindPending = false
-	if f.guardedNonzeroDivisor != nil || f.pinned != 0 || f.fpinned != 0 ||
+	if f.guardedNonzeroDivisor != nilNodeID || f.pinned != 0 || f.fpinned != 0 ||
 		len(f.customInstructions) != 0 {
 		return
 	}

@@ -2521,7 +2521,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 		root := f.s.node(argRoots[i])
 		if f.opt(optBorrowedRegisterArgs) && (ft.Params[i] == wasm.I32 || ft.Params[i] == wasm.I64) {
 			if _, _, _, ok := f.pinnedImmediateCallArgument(root); ok {
-				deferred = append(deferred, deferredArg{target: intArgRegs[i], root: root})
+				deferred = append(deferred, deferredArg{target: intArgRegs[i], root: argRoots[i]})
 				f.stats.peep("register-call-immediate-arg")
 				continue
 			}
@@ -2550,7 +2550,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 			f.pinned = f.pinned.add(reg)
 			moves = append(moves, regMove{dst: intArgRegs[i], src: reg})
 		} else {
-			deferred = append(deferred, deferredArg{target: intArgRegs[i], root: root})
+			deferred = append(deferred, deferredArg{target: intArgRegs[i], root: argRoots[i]})
 		}
 	}
 	if p > 0 {
@@ -2586,24 +2586,25 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	f.stats.peepN("machine-swap-chain", swapChains)
 	f.scratchState().tmpMoves = moves[:0]
 	for _, da := range deferred {
-		if da.root.isDeferred() {
-			source, immediate, wide, ok := f.pinnedImmediateCallArgument(da.root)
+		root := f.s.node(da.root)
+		if root.isDeferred() {
+			source, immediate, wide, ok := f.pinnedImmediateCallArgument(root)
 			if !ok || !f.addFoldImm3(da.target, source, immediate, wide) {
 				panic("arm64: deferred immediate argument proof mismatch")
 			}
 			// This path emits without materialize/occupy. Retire the tree
 			// explicitly before the canonical-stack reset abandons its nodes.
-			f.consumeBlockBelow(da.root)
-			f.erase(da.root)
+			f.consumeBlockBelow(root)
+			f.erase(root)
 			continue
 		}
-		switch da.root.st.kind {
+		switch root.st.kind {
 		case stConst:
-			f.loadConst(da.target, da.root.st)
+			f.loadConst(da.target, root.st)
 		case stSlot:
-			f.ld64(da.target, SP, f.spillOff(da.root.st.slotIndex()))
+			f.ld64(da.target, SP, f.spillOff(root.st.slotIndex()))
 		case stLocalRef:
-			f.ld64(da.target, SP, f.localOff(da.root.st.index()))
+			f.ld64(da.target, SP, f.localOff(root.st.index()))
 		}
 	}
 	f.scratchState().tmpDeferred = deferred[:0]
@@ -2864,8 +2865,8 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 	// Materializing arguments preserves these roots and does not reuse tmpRoots.
 	argRoots := allRoots[d-p:]
 	type deferredMixedArg struct {
+		root   nodeID
 		target Reg
-		root   *elem
 		float  bool
 	}
 	var gpBuf, fpBuf [8]regMove
@@ -2882,7 +2883,7 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 				available := ^uint32(f.blockedFRegs(0))
 				if available&(available-1) == 0 {
 					// spillLocalsForCall makes this borrowed local's home current.
-					deferred = append(deferred, deferredMixedArg{target: target, root: root, float: true})
+					deferred = append(deferred, deferredMixedArg{target: target, root: argRoots[i], float: true})
 					f.stats.peep("mixed-call-local-home")
 					fp++
 					continue
@@ -2894,14 +2895,14 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 				// Reload overflow arguments after the parallel register moves.
 				if uint32(f.blockedFRegs(maskOf(reg))) == ^uint32(0) {
 					f.spillF(root)
-					deferred = append(deferred, deferredMixedArg{target: target, root: root, float: true})
+					deferred = append(deferred, deferredMixedArg{target: target, root: argRoots[i], float: true})
 				} else {
 					f.fpinned = f.fpinned.add(reg)
 					fpMoves = append(fpMoves, regMove{dst: target, src: reg})
 					f.stats.peep("mixed-call-reg-arg")
 				}
 			} else {
-				deferred = append(deferred, deferredMixedArg{target: target, root: root, float: true})
+				deferred = append(deferred, deferredMixedArg{target: target, root: argRoots[i], float: true})
 			}
 			fp++
 		} else {
@@ -2912,7 +2913,7 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 				gpMoves = append(gpMoves, regMove{dst: target, src: reg})
 				f.stats.peep("mixed-call-reg-arg")
 			} else {
-				deferred = append(deferred, deferredMixedArg{target: target, root: root})
+				deferred = append(deferred, deferredMixedArg{target: target, root: argRoots[i]})
 			}
 			gp++
 		}
@@ -2975,31 +2976,32 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 	}
 	f.stats.peepN("machine-swap-chain", fpSwapChains)
 	for _, da := range deferred {
+		root := f.s.node(da.root)
 		if da.float {
-			switch da.root.st.kind {
+			switch root.st.kind {
 			case stConst:
-				if da.root.st.typ == mtF64 {
-					f.a.MovImm64(X16, uint64(da.root.st.cval))
+				if root.st.typ == mtF64 {
+					f.a.MovImm64(X16, uint64(root.st.cval))
 					f.a.FmovFromGpr(da.target, X16, true)
 				} else {
-					f.a.MovImm32(X16, int32(uint32(da.root.st.cval)))
+					f.a.MovImm32(X16, int32(uint32(root.st.cval)))
 					f.a.FmovFromGpr(da.target, X16, false)
 				}
 			case stSlot:
 				// Scalar FP operand spill slots are eight bytes, including f32.
-				f.fld(da.target, SP, f.spillOff(da.root.st.slotIndex()), true)
+				f.fld(da.target, SP, f.spillOff(root.st.slotIndex()), true)
 			case stLocalRef, stLocalReg:
-				f.fld(da.target, SP, f.localOff(da.root.st.index()), da.root.st.typ == mtF64)
+				f.fld(da.target, SP, f.localOff(root.st.index()), root.st.typ == mtF64)
 			}
 			continue
 		}
-		switch da.root.st.kind {
+		switch root.st.kind {
 		case stConst:
-			f.loadConst(da.target, da.root.st)
+			f.loadConst(da.target, root.st)
 		case stSlot:
-			f.ld64(da.target, SP, f.spillOff(da.root.st.slotIndex()))
+			f.ld64(da.target, SP, f.spillOff(root.st.slotIndex()))
 		case stLocalRef:
-			f.ld64(da.target, SP, f.localOff(da.root.st.index()))
+			f.ld64(da.target, SP, f.localOff(root.st.index()))
 		}
 	}
 	f.setDepthTypesWithGCRoots(belowTypes, belowGCRoots)

@@ -430,7 +430,7 @@ type fn struct {
 	privateLocalConstN    uint8
 	privateInitializers   [4]privateConstantInitializer
 	privateInitializerN   uint8
-	guardedNonzeroDivisor *elem // one immediately guarded div/rem operand; never survives its assignment
+	guardedNonzeroDivisor nodeID // one immediately guarded div/rem operand; never survives its assignment
 
 	// Control-flow state (Phase 3).
 	ctrl                []ctrlFrame // open block/loop/if/try frames; ctrl[0] is the function frame
@@ -649,8 +649,8 @@ func insertLocalCandidate(storage []uint16, count int, candidate uint16, scores 
 }
 
 type deferredArg struct {
+	root   nodeID
 	target Reg
-	root   *elem
 }
 
 var alignPad [32]byte
@@ -1265,16 +1265,14 @@ func (sc *scratch) reset() {
 	sc.hasPCRelative = false
 }
 
-// clearNodeReferences severs scratch-owned links into operand-arena chunks before
-// finishFunction drops over-budget chunk headers. Pointer-bearing slice backings are
-// scanned to capacity by Go, so clearing only their current length would retain
-// nodes from an earlier giant function.
-func (sc *scratch) clearNodeReferences() {
+// resetOperandScratch drops scratch-owned tape IDs before a worker rewinds or
+// releases its tape. The pointer-free buffers retain capacity for reuse.
+func (sc *scratch) resetOperandScratch() {
 	clear(sc.fnState.regUser[:])
 	clear(sc.fnState.fregUser[:])
-	sc.fnState.guardedNonzeroDivisor = nil
+	sc.fnState.guardedNonzeroDivisor = nilNodeID
 	sc.transient.tmpRoots = sc.transient.tmpRoots[:0]
-	clear(sc.transient.tmpDeferred[:cap(sc.transient.tmpDeferred)])
+	sc.transient.tmpDeferred = sc.transient.tmpDeferred[:0]
 }
 
 func (sc *scratch) finishStackFunction() {
@@ -1285,7 +1283,7 @@ func (sc *scratch) finishStackFunction() {
 	if reserved <= shared.MaxRetainedStackArenaBytes {
 		return
 	}
-	sc.clearNodeReferences()
+	sc.resetOperandScratch()
 	sc.nodeScratchDiscarded += sc.stack.finishFunction()
 }
 
@@ -1293,7 +1291,7 @@ func (sc *scratch) cacheInitialStackChunk() {
 	if cap(sc.stack.first) != defaultStackArenaCap {
 		return
 	}
-	sc.clearNodeReferences()
+	sc.resetOperandScratch()
 	sc.stack.cacheInitialChunk()
 }
 
@@ -1304,7 +1302,7 @@ func (sc *scratch) cacheInitialStackChunk() {
 func (sc *scratch) finishStackWorker() {
 	sc.scalar.FinishWorker()
 
-	sc.clearNodeReferences()
+	sc.resetOperandScratch()
 	_, retained := sc.stack.nodeMemory()
 	sc.nodeScratchDiscarded += retained
 	clear(sc.stack.coldValues()[:cap(sc.stack.coldValues())])

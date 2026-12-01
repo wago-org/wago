@@ -194,22 +194,20 @@ func TestStackFinishFunctionRetainsBoundedReusableOverflowArm64(t *testing.T) {
 	}
 }
 
-func TestScratchClearNodeReferencesArm64(t *testing.T) {
+func TestScratchResetsOperandIDsArm64(t *testing.T) {
 	sc := scratch{stack: newStack()}
-	id, e := sc.stack.alloc()
+	id, _ := sc.stack.alloc()
 	sc.fnState.regUser[0] = id
 	sc.fnState.fregUser[0] = id
 	sc.transient.tmpRoots = []nodeID{id}
-	sc.transient.tmpDeferred = make([]deferredArg, 1, 4)
-	sc.transient.tmpDeferred[:cap(sc.transient.tmpDeferred)][3].root = e
+	sc.transient.tmpDeferred = []deferredArg{{root: id}}
 
-	sc.clearNodeReferences()
+	sc.resetOperandScratch()
 	if sc.fnState.regUser[0] != nilNodeID || sc.fnState.fregUser[0] != nilNodeID {
 		t.Fatal("register-user table retained an operand node")
 	}
-	if len(sc.transient.tmpRoots) != 0 ||
-		sc.transient.tmpDeferred[:cap(sc.transient.tmpDeferred)][3].root != nil {
-		t.Fatal("pointer-bearing scratch capacity retained an operand node")
+	if len(sc.transient.tmpRoots) != 0 || len(sc.transient.tmpDeferred) != 0 {
+		t.Fatal("scratch schedules retained active operand IDs")
 	}
 }
 

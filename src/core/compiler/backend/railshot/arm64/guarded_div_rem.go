@@ -116,7 +116,7 @@ func (f *fn) emitGuardedDivRem(r *wasm.Reader, branchEnd int, ends [4]int) (bool
 		}
 	}
 	previous := f.guardedNonzeroDivisor
-	f.guardedNonzeroDivisor = f.s.back()
+	f.guardedNonzeroDivisor = f.s.head.prev
 	defer func() { f.guardedNonzeroDivisor = previous }()
 	// Keep the proof scoped to the exact divisor operand while its immediate
 	// arithmetic and assignment use the normal lowering/allocation machinery.
