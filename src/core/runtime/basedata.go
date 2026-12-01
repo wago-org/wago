@@ -219,7 +219,10 @@ func (j *JobMemory) reclaimForReuse(warmStart, warmEnd int) error {
 		used = len(j.mem)
 	}
 	if used <= jobMemoryReclaimThreshold {
-		clear(j.mem[:used])
+		mem := j.mem[:used]
+		if !reclaimSmallLinearPages(mem) {
+			clear(mem)
+		}
 		return nil
 	}
 	if warmEnd != 0 {

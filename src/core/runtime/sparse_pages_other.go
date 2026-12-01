@@ -14,4 +14,6 @@ func preferSmallStackPages([]byte)       {}
 
 func prepareReusedLinearPages([]byte, int) {}
 
+func reclaimSmallLinearPages([]byte) bool { return false }
+
 func reclaimSparseLinearPages([]byte, int) bool { return false }

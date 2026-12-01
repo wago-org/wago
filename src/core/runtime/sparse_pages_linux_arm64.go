@@ -50,6 +50,19 @@ func prepareReusedLinearPages(mem []byte, initialBytes int) {
 	}
 }
 
+// reclaimSmallLinearPages clears only committed base pages of a moderately
+// sized private mapping. This keeps the working set warm for the next
+// instance without faulting in pages the previous instance left untouched.
+func reclaimSmallLinearPages(mem []byte) bool {
+	const page = 4096
+	if len(mem) <= 128<<10 || syscall.Getpagesize() != page {
+		return false
+	}
+	var vector [jobMemoryReclaimThreshold / page]byte
+	present := vector[:len(mem)/page]
+	return linearPageResidency(mem, present) && reclaimSparsePageRuns(mem, present)
+}
+
 // reclaimSparseLinearPages retains at most 64 KiB of working pages. The
 // caller owns the entire rounded mapping and has stopped guest execution.
 func reclaimSparseLinearPages(mem []byte, logicalBytes int) bool {
@@ -59,10 +72,7 @@ func reclaimSparseLinearPages(mem []byte, logicalBytes int) bool {
 		return false
 	}
 	var present [pages]byte
-	_, _, errno := syscall.Syscall(syscall.SYS_MINCORE,
-		uintptr(unsafe.Pointer(unsafe.SliceData(mem))), uintptr(len(mem)),
-		uintptr(unsafe.Pointer(&present[0])))
-	if errno != 0 {
+	if !linearPageResidency(mem, present[:]) {
 		return false
 	}
 	count := 0
@@ -72,18 +82,30 @@ func reclaimSparseLinearPages(mem []byte, logicalBytes int) bool {
 	if count == 0 || count > maxResident {
 		return false
 	}
-	for start := 0; start < pages; {
+	return reclaimSparsePageRuns(mem, present[:])
+}
+
+func linearPageResidency(mem, present []byte) bool {
+	_, _, errno := syscall.Syscall(syscall.SYS_MINCORE,
+		uintptr(unsafe.Pointer(unsafe.SliceData(mem))), uintptr(len(mem)),
+		uintptr(unsafe.Pointer(unsafe.SliceData(present))))
+	return errno == 0
+}
+
+func reclaimSparsePageRuns(mem, present []byte) bool {
+	const page = 4096
+	for start := 0; start < len(present); {
 		resident := present[start]&1 != 0
 		end := start + 1
-		for end < pages && (present[end]&1 != 0) == resident {
+		for end < len(present) && (present[end]&1 != 0) == resident {
 			end++
 		}
 		part := mem[start*page : end*page]
 		if resident {
 			clear(part)
 		} else if err := madviseDontNeed(part); err != nil {
-			// A nonresident page can hold swapped data. Preserve zero-on-reuse
-			// via the ordinary whole-range reclaim if a gap could not be reset.
+			// Nonresident pages can hold swapped data. Fall back to a
+			// whole-range reset if any gap could not be reclaimed.
 			return false
 		}
 		start = end
