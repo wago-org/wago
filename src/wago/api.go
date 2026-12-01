@@ -5414,13 +5414,18 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 	}
 	widths = appendValTypeSlotWidths(widths, sig.Params)
 	widths = appendValTypeSlotWidths(widths, sig.Results)
+	hasRefParams := hasReferenceValType(sig.Params)
+	hasRefResults := hasReferenceValType(sig.Results)
+	hasRefs := hasRefParams || hasRefResults
 	entryMode := preparedEntryGeneral
 	directEntryMode := preparedEntryGeneral
+	directPrepared := in.c.directPreparedAt(li)
+	bounded := in.c.directPreparedBoundedAt(li)
 	var scalarWideMask uint8
-	if !hasReferenceValType(sig.Params) && !hasReferenceValType(sig.Results) {
+	if !hasRefs {
 		entryMode = in.preparedEntryMode()
 		directEntryMode = entryMode
-		if directEntryMode == preparedEntryGeneral && in.c.boundsMode == BoundsChecksSignalsBased && in.c.directPreparedAt(li) {
+		if directEntryMode == preparedEntryGeneral && in.c.boundsMode == BoundsChecksSignalsBased && directPrepared {
 			directEntryMode = in.preparedMemoryFreeEntryMode()
 		}
 		if paramSlots <= 4 {
@@ -5433,17 +5438,17 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 			}
 		}
 	}
-	directIntFast := preparedCallEnabled && invokePrivateEntryEnabled && preparedIsolatedEntryEnabled &&
-		preparedDirectIntSupported && preparedDirectIntEnabled && directEntryMode == preparedEntryIsolated &&
-		preparedDirectIntSignature(sig) && in.c.directPreparedAt(li) &&
-		(!preparedDirectWideSupported || paramSlots <= 4 && resultSlots <= 2 || in.c.directPreparedBoundedAt(li)) &&
-		(resultSlots <= 1 || preparedDirectPairSupported && in.c.directPreparedBoundedAt(li))
-	directFloatFast := preparedDirectFloatSupported && preparedCallEnabled && invokePrivateEntryEnabled && preparedIsolatedEntryEnabled &&
-		preparedDirectIntEnabled && directEntryMode == preparedEntryIsolated &&
-		preparedDirectFloatSignature(sig) && in.c.directPreparedAt(li) && in.c.directPreparedBoundedAt(li)
-	directMixedFast := preparedDirectFloatSupported && preparedCallEnabled && invokePrivateEntryEnabled && preparedIsolatedEntryEnabled &&
-		preparedDirectIntEnabled && directEntryMode == preparedEntryIsolated &&
-		preparedDirectMixedSignature(sig) && in.c.directPreparedAt(li) && in.c.directPreparedBoundedAt(li)
+	var directIntFast, directFloatFast, directMixedFast bool
+	if preparedCallEnabled && invokePrivateEntryEnabled && preparedIsolatedEntryEnabled &&
+		preparedDirectIntEnabled && directEntryMode == preparedEntryIsolated && directPrepared {
+		directIntFast = preparedDirectIntSupported && preparedDirectIntSignature(sig) &&
+			(!preparedDirectWideSupported || paramSlots <= 4 && resultSlots <= 2 || bounded) &&
+			(resultSlots <= 1 || preparedDirectPairSupported && bounded)
+		if preparedDirectFloatSupported && bounded {
+			directFloatFast = preparedDirectFloatSignature(sig)
+			directMixedFast = preparedDirectMixedSignature(sig)
+		}
+	}
 	var directMixedInfo uint8
 	if directMixedFast {
 		directMixedInfo = encodeDirectMixedInfo(sig)
@@ -5453,11 +5458,11 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 		export:            export,
 		valid:             true,
 		directIntFast:     directIntFast,
-		directI32Fast:     directIntFast && in.c.directPreparedBoundedAt(li) && paramSlots == 1 && resultSlots == 1 && scalarWideMask == 0 && !widths[paramSlots],
+		directI32Fast:     directIntFast && bounded && paramSlots == 1 && resultSlots == 1 && scalarWideMask == 0 && !widths[paramSlots],
 		directFloatFast:   directFloatFast || directMixedFast,
 		directIntLight:    directIntFast && in.c.directPreparedLightAt(li),
-		directIntBounded:  directIntFast && in.c.directPreparedBoundedAt(li),
-		boundedWrapper:    in.c.directPreparedBoundedAt(li) || in.isolatedNativeScalarLeaf(),
+		directIntBounded:  directIntFast && bounded,
+		boundedWrapper:    bounded || in.isolatedNativeScalarLeaf(),
 		scalarWideMask:    scalarWideMask,
 		scalarResultWide:  resultSlots == 1 && widths[paramSlots],
 		paramWidthClass:   classifyScalarSlotWidths(widths[:paramSlots]),
@@ -5466,9 +5471,9 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 		li:                li,
 		paramSlots:        int32(paramSlots),
 		resultSlots:       int32(resultSlots),
-		hasFuncRefParams:  hasReferenceValType(sig.Params),
-		hasFuncRefResults: hasReferenceValType(sig.Results),
-		boundedNumericHost: in.c.boundedHostSegments() && !in.c.needsFuncRefContext() && !hasReferenceValType(sig.Params) && !hasReferenceValType(sig.Results) &&
+		hasFuncRefParams:  hasRefParams,
+		hasFuncRefResults: hasRefResults,
+		boundedNumericHost: !hasRefs && in.c.boundedHostSegments() && !in.c.needsFuncRefContext() &&
 			(in.hasSingleDirectTypedScalarHost() || in.hasSingleExpandedTypedScalarHost() || in.hasSingleHostCallFixedViewPortal() || in.hasBoundedCallerHostView()),
 		slotWide:  widths,
 		entryMode: entryMode,
