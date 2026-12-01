@@ -767,9 +767,6 @@ func (f *fn) fsignInto(dst Reg, f64, neg bool) {
 
 func (f *fn) fsign(f64, neg bool) { f.fsignInto(regNone, f64, neg) }
 
-func (f *fn) fneg(f64 bool) { f.fsign(f64, true) }
-func (f *fn) fabs(f64 bool) { f.fsign(f64, false) }
-
 func (f *fn) fround(f64 bool, mode byte) {
 	src, owned := f.operandRegF(f.popValue())
 	dst := src
