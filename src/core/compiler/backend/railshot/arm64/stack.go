@@ -526,19 +526,19 @@ func stackArenaCapForBody(bodyLen, nLocals int) int {
 }
 
 func (s *stack) node(id nodeID) *elem {
-	if id <= sentinelNodeID {
-		if id == nilNodeID {
-			return nil
-		}
-		return s.head
-	}
-	if id>>16 == 0 {
-		return &s.first[int(id)-1]
+	// Coordinate zero wraps outside the first chunk, which also keeps
+	// overflow IDs off the fast path. The sentinel is the first element.
+	index := int(id - 1)
+	if index < len(s.first) {
+		return &s.first[index]
 	}
 	return s.overflowNode(id)
 }
 
 func (s *stack) overflowNode(id nodeID) *elem {
+	if id <= sentinelNodeID {
+		return nil
+	}
 	return &s.sidecar.overflow[int(id>>16)-1][int(uint16(id))-1]
 }
 
