@@ -5412,10 +5412,8 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 	if cap(widths) < paramSlots+resultSlots {
 		widths = make([]bool, 0, paramSlots+resultSlots)
 	}
-	widths = appendValTypeSlotWidths(widths, sig.Params)
-	widths = appendValTypeSlotWidths(widths, sig.Results)
-	hasRefParams := hasReferenceValType(sig.Params)
-	hasRefResults := hasReferenceValType(sig.Results)
+	widths, paramWidthClass, hasRefParams := appendInvokeSlotWidths(widths, sig.Params)
+	widths, resultWidthClass, hasRefResults := appendInvokeSlotWidths(widths, sig.Results)
 	hasRefs := hasRefParams || hasRefResults
 	entryMode := preparedEntryGeneral
 	directEntryMode := preparedEntryGeneral
@@ -5465,8 +5463,8 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 		boundedWrapper:    bounded || in.isolatedNativeScalarLeaf(),
 		scalarWideMask:    scalarWideMask,
 		scalarResultWide:  resultSlots == 1 && widths[paramSlots],
-		paramWidthClass:   classifyScalarSlotWidths(widths[:paramSlots]),
-		resultWidthClass:  classifyScalarSlotWidths(widths[paramSlots:]),
+		paramWidthClass:   paramWidthClass,
+		resultWidthClass:  resultWidthClass,
 		slotIndex:         index,
 		li:                li,
 		paramSlots:        int32(paramSlots),
@@ -5575,6 +5573,31 @@ func copyPublicScalarSlotsByClass(dst, values []uint64, wide []bool, class scala
 			dst[i] = bits
 		}
 	}
+}
+
+// appendInvokeSlotWidths emits the cache widths and summarizes the same
+// signature group for scalar copying and reference marshalling.
+func appendInvokeSlotWidths(dst []bool, types []ValType) ([]bool, scalarSlotWidthClass, bool) {
+	allWide, allNarrow := true, true
+	hasRefs := false
+	for _, typ := range types {
+		ref := isReferenceValType(typ)
+		hasRefs = hasRefs || ref
+		wide := ref || typ == ValI64 || typ == ValF64 || typ == ValV128
+		dst = append(dst, wide)
+		if typ == ValV128 {
+			dst = append(dst, true)
+		}
+		allWide = allWide && wide
+		allNarrow = allNarrow && !wide
+	}
+	class := scalarSlotMixed
+	if allWide {
+		class = scalarSlotWide
+	} else if allNarrow {
+		class = scalarSlotNarrow
+	}
+	return dst, class, hasRefs
 }
 
 func appendValTypeSlotWidths(dst []bool, types []ValType) []bool {
