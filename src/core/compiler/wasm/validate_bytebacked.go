@@ -1645,6 +1645,52 @@ func (s *CompilerDecodeScratch) DecodeForValidation(data []byte, features Valida
 	return &dm.m, nil
 }
 
+// Compiler local declarations contain no pointers. Allocate neighboring
+// functions' short run vectors from the same backing array and expose only
+// each function's own capacity. Larger vectors retain bounded growth.
+type compilerLocalRuns struct {
+	free []LocalRun
+	hint int
+}
+
+func (s *compilerLocalRuns) decode(r *reader) (Locals, error) {
+	count, err := r.u32()
+	if err != nil {
+		return Locals{}, err
+	}
+	if err = reserveDecodedSlice[LocalRun](r, count); err != nil {
+		return Locals{}, err
+	}
+	capacity := boundedVecCap(count, r.left())
+	var runs []LocalRun
+	packed := capacity != 0 && capacity <= s.hint && uint32(capacity) == count
+	if packed {
+		if capacity > len(s.free) {
+			s.free = make([]LocalRun, s.hint)
+		}
+		runs = s.free[:0:capacity]
+	} else {
+		runs = make([]LocalRun, 0, capacity)
+	}
+	var total uint64
+	for i := uint32(0); i < count; i++ {
+		run, err := decodeLocalRun(r, &total)
+		if err != nil {
+			return Locals{}, err
+		}
+		if n := len(runs); n != 0 && runs[n-1].Type == run.Type {
+			runs[n-1].Count += run.Count // The complete count was checked during decoding.
+		} else {
+			runs = append(runs, run)
+		}
+	}
+	if packed {
+		s.free = s.free[len(runs):]
+		runs = runs[:len(runs):len(runs)]
+	}
+	return Locals{Runs: runs}, nil
+}
+
 func decodePendingCodeSection(r *reader, reuse []Func) ([]Func, error) {
 	count, err := r.u32()
 	if err != nil {
@@ -1671,6 +1717,7 @@ func decodePendingCodeSection(r *reader, reuse []Func) ([]Func, error) {
 		return nil, err
 	}
 	sub := reader{budget: r.budget}
+	localRuns := compilerLocalRuns{hint: min(capacity, 32)}
 	for i := uint32(0); i < count; i++ {
 		size, err := r.u32()
 		if err != nil {
@@ -1682,12 +1729,9 @@ func decodePendingCodeSection(r *reader, reuse []Func) ([]Func, error) {
 		}
 		start := r.off() - len(body)
 		sub.reset(body)
-		locals, err := decodeLocals(&sub)
+		locals, err := localRuns.decode(&sub)
 		if err != nil {
 			return nil, rebaseDecodeError(err, start)
-		}
-		if len(locals.Runs) > 1 {
-			locals.Runs = coalesceCompilerLocalRuns(locals.Runs)
 		}
 		declarations := sub.off()
 		if !sub.has() {
@@ -1746,16 +1790,3 @@ func (v *funcValidator) stepDirectCallImmediate(r *reader, opcode byte) (InstrKi
 // coalesceCompilerLocalRuns gives the compiler a compact local declaration
 // view while LocalDeclBytes continues to identify the original wire offset.
 // Zero-count declarations remain present: their types still need validation.
-func coalesceCompilerLocalRuns(runs []LocalRun) []LocalRun {
-	at := 0
-	for _, run := range runs {
-		if at != 0 && runs[at-1].Type == run.Type {
-			runs[at-1].Count += run.Count // decodeLocals already checked the complete sum.
-		} else {
-			runs[at] = run
-			at++
-		}
-	}
-	clear(runs[at:])
-	return runs[:at]
-}

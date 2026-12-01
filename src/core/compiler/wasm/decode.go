@@ -631,22 +631,26 @@ func decodeExport(r *reader) (Export, error) {
 	idx, err := decodeExternIdx(r)
 	return Export{Name: nm, Index: idx}, err
 }
+func decodeLocalRun(r *reader, total *uint64) (LocalRun, error) {
+	count, err := r.u32()
+	if err != nil {
+		return LocalRun{}, err
+	}
+	t, err := decodeValType(r)
+	if err != nil {
+		return LocalRun{}, err
+	}
+	if uint64(count) > uint64(^uint32(0))-*total {
+		return LocalRun{}, &DecodeError{Code: ErrInvalidModule, Offset: r.off()}
+	}
+	*total += uint64(count)
+	return LocalRun{Count: count, Type: t}, nil
+}
+
 func decodeLocals(r *reader) (Locals, error) {
 	var total uint64
 	runs, err := readVec(r, func(r *reader) (LocalRun, error) {
-		c, err := r.u32()
-		if err != nil {
-			return LocalRun{}, err
-		}
-		vt, err := decodeValType(r)
-		if err != nil {
-			return LocalRun{}, err
-		}
-		if uint64(c) > uint64(^uint32(0))-total {
-			return LocalRun{}, &DecodeError{Code: ErrInvalidModule, Offset: r.off()}
-		}
-		total += uint64(c)
-		return LocalRun{Count: c, Type: vt}, nil
+		return decodeLocalRun(r, &total)
 	})
 	return Locals{Runs: runs}, err
 }

@@ -66,3 +66,35 @@ func TestCompilerLocalRunsPreserveTypesAndOffsets(t *testing.T) {
 		})
 	}
 }
+
+func TestCompilerLocalRunStorageKeepsFunctionSlicesIndependent(t *testing.T) {
+	makeBody := func(declarations ...byte) []byte {
+		body := append(declarations, 0x0b)
+		return append(wasmtest.ULEB(uint32(len(body))), body...)
+	}
+	data := wasmtest.Module(
+		wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType(nil, nil))),
+		wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0), wasmtest.ULEB(0), wasmtest.ULEB(0))),
+		wasmtest.Section(10, wasmtest.Vec(
+			makeBody(2, 1, 0x7f, 2, 0x7f),
+			makeBody(1, 5, 0x7e),
+			makeBody(1, 6, 0x7d),
+		)),
+	)
+	m, err := wasm.DecodeModuleForValidationWithFeatures(data, wasm.ValidationFeatures{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := m.Code[0].Locals.Runs
+	if len(first) != 1 || first[0].Count != 3 || first[0].Type != wasm.I32 {
+		t.Fatalf("first function local runs = %v", first)
+	}
+	first = append(first, wasm.LocalRun{Count: 4, Type: wasm.I64})
+	first[1].Count = 9
+	for i, want := range []wasm.LocalRun{{Count: 5, Type: wasm.I64}, {Count: 6, Type: wasm.F32}} {
+		runs := m.Code[i+1].Locals.Runs
+		if len(runs) != 1 || runs[0] != want {
+			t.Fatalf("function %d local runs = %v, want %v", i+1, runs, want)
+		}
+	}
+}
