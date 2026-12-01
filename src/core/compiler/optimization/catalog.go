@@ -133,6 +133,10 @@ func (b *Bindings) Option(name string) Option {
 	if !ok {
 		panic(fmt.Sprintf("unknown %s optimization %q", b.arch, name))
 	}
+	return b.optionAt(index)
+}
+
+func (b *Bindings) optionAt(index int) Option {
 	return Option{bindings: b, mask: uint64(1) << uint(index%64), word: uint8(index / 64)}
 }
 
@@ -149,48 +153,80 @@ type Bindings struct {
 }
 
 func NewBindings(arch string, specs ...BindingSpec) *Bindings {
-	for index, spec := range specs {
-		if spec.Value == nil {
-			panic(fmt.Sprintf("%s optimization binding %q has a nil value", arch, spec.Name))
-		}
-		for previous := 0; previous < index; previous++ {
-			if specs[previous].Name == spec.Name {
-				panic(fmt.Sprintf("%s optimization binding %q is duplicated", arch, spec.Name))
-			}
-		}
-		if _, ok := Lookup(arch, spec.Name); !ok {
-			panic(fmt.Sprintf("%s optimization binding %q is not registered", arch, spec.Name))
+	bindings := allocateBindings(arch)
+	for _, spec := range specs {
+		bindings.bind(spec.Name, spec.Value, spec.Inverted)
+	}
+	bindings.requireComplete()
+	return bindings
+}
+
+// OptionBindingSpec binds an optimization and optionally receives its resolved
+// option. The output belongs to the Bindings returned by NewBindingsWithOptions.
+type OptionBindingSpec struct {
+	Name     string
+	Value    *bool
+	Inverted bool
+	Resolved *Option
+}
+
+// NewBindingsWithOptions resolves backend option IDs while installing bindings.
+// Specs can be static data and may use any order.
+func NewBindingsWithOptions(arch string, specs ...OptionBindingSpec) *Bindings {
+	bindings := allocateBindings(arch)
+	for _, spec := range specs {
+		index := bindings.bind(spec.Name, spec.Value, spec.Inverted)
+		if spec.Resolved != nil {
+			*spec.Resolved = bindings.optionAt(index)
 		}
 	}
+	bindings.requireComplete()
+	return bindings
+}
+
+func allocateBindings(arch string) *Bindings {
 	definitions := ForArch(arch)
 	bindings := &Bindings{
 		arch:     arch,
-		entries:  make([]binding, 0, len(definitions)),
+		entries:  make([]binding, len(definitions)),
 		before:   make([]bool, len(definitions)),
 		changed:  make([]int, len(definitions)),
 		revision: 1,
 	}
-	for _, definition := range definitions {
-		var spec BindingSpec
-		found := false
-		for _, candidate := range specs {
-			if candidate.Name == definition.Name {
-				spec, found = candidate, true
-				break
-			}
-		}
-		if !found {
-			panic(fmt.Sprintf("%s optimization %q has no backend binding", arch, definition.Name))
-		}
-		bindings.entries = append(bindings.entries, binding{definition: definition, value: spec.Value, inverted: spec.Inverted})
+	for index, definition := range definitions {
+		bindings.entries[index].definition = definition
 	}
 	return bindings
 }
 
+func (b *Bindings) bind(name string, value *bool, inverted bool) int {
+	if value == nil {
+		panic(fmt.Sprintf("%s optimization binding %q has a nil value", b.arch, name))
+	}
+	index, ok := b.indexOf(name)
+	if !ok {
+		panic(fmt.Sprintf("%s optimization binding %q is not registered", b.arch, name))
+	}
+	entry := &b.entries[index]
+	if entry.value != nil {
+		panic(fmt.Sprintf("%s optimization binding %q is duplicated", b.arch, name))
+	}
+	entry.value, entry.inverted = value, inverted
+	return index
+}
+
+func (b *Bindings) requireComplete() {
+	for _, entry := range b.entries {
+		if entry.value == nil {
+			panic(fmt.Sprintf("%s optimization %q has no backend binding", b.arch, entry.definition.Name))
+		}
+	}
+}
+
 // indexOf resolves names against the small, fixed catalog. Bindings are created
 // once during package initialization and options are pre-resolved for hot
-// lowering, so a linear lookup avoids two startup hash maps without moving map
-// work onto generated-code paths.
+// lowering, so a linear lookup avoids startup maps without moving name
+// lookups onto generated-code paths.
 func (b *Bindings) indexOf(name string) (int, bool) {
 	for index := range b.entries {
 		if b.entries[index].definition.Name == name {

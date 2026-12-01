@@ -16,266 +16,268 @@ import (
 
 // The binding inventory is checked against the arm64 Optimization Definitions
 // during package initialization. Public sense is always "on = enabled".
-var optimizationBindings = optimization.NewBindings("arm64",
-	optimization.Bind("layout-padding-skip", &layoutPaddingSkipEnabled),
-	optimization.Bind("atomic-wait-zero-timeout", &atomicZeroWaitEnabled),
-	optimization.Bind("atomic-notify-empty", &atomicNotifyEmptyEnabled),
-	optimization.Bind("memory-min-bounds", &memoryMinimumBoundsEnabled),
-	optimization.Bind("atomic-static-bounds", &atomicStaticBoundsEnabled),
-	optimization.Bind("shared-memory-base", &sharedMemoryBaseEnabled),
-	optimization.Bind("atomic-lse", &atomicLSEEnabled),
-	optimization.Bind("bounds-facts", &boundsFactsEnabled),
-	optimization.Bind("simd-superopt", &simdSuperoptEnabled),
-	optimization.Bind("simd-load-extract", &simdLoadExtractEnabled),
-	optimization.Bind("simd-store-load-address", &simdStoreLoadAddressEnabled),
-	optimization.Bind("bulk-fill-vector", &bulkFillVectorEnabled),
-	optimization.Bind("bulk-copy-vector", &bulkCopyVectorEnabled),
-	optimization.Bind("bulk-memory-loops", &bulkMemoryLoopsEnabled),
-	optimization.Bind("bulk-fill-copy-forward", &bulkFillCopyForwardEnabled),
-	optimization.Bind("byte-reduce-loop", &byteReduceLoopEnabled),
-	optimization.Bind("straight-line-block", &straightLineBlockEnabled),
-	optimization.Bind("loop-local-params", &loopLocalParamsEnabled),
-	optimization.Bind("scalar-loop-unroll", &scalarLoopUnrollEnabled),
-	optimization.Bind("tuple-if-select", &tupleIfSelectEnabled),
-	optimization.Bind("pure-integer-if-select", &pureIntegerIfSelectEnabled),
-	optimization.Bind("guarded-div-rem", &guardedDivRemEnabled),
-	optimization.Bind("cold-tuple-loop-exit", &coldTupleLoopExitEnabled),
-	optimization.Bind("interval-region-pins", &intervalRegionPinsEnabled),
-	optimization.Bind("interval-next-use", &intervalNextUseEnabled),
-	optimization.Bind("regional-memory-read", &regionalMemoryReadEnabled),
-	optimization.Bind("interval-call-regions", &intervalCallRegionsEnabled),
-	optimization.Bind("linear-sum-loop", &linearSumLoopEnabled),
-	optimization.Bind("multi-bounds-cert", &multiBoundsCertEnabled),
-	optimization.Bind("conditional-bounds-fallthrough", &conditionalBoundsEnabled),
-	optimization.Bind("repeated-native-address", &repeatedNativeAddressEnabled),
-	optimization.Bind("repeated-store-region", &repeatedStoreRegionEnabled),
-	optimization.Bind("leaf-scratch-memsize", &leafScratchMemSizeEnabled),
-	optimization.Bind("loop-trap-cell", &loopTrapCellEnabled),
-	optimization.Bind("prepared-direct-entry", &preparedDirectEntryEnabled),
-	optimization.Bind("prepared-light-entry", &preparedLightEntryEnabled),
-	optimization.Bind("prepared-bounded-entry", &preparedBoundedEntryEnabled),
-	optimization.Bind("native-leaf-host", &nativeLeafHostEnabled),
-	optimization.Bind("direct-go-host-import", &directGoImportEnabled),
-	optimization.Bind("loop-int-const", &loopIntConstEnabled),
-	optimization.Bind("scoped-loop-int-const", &scopedLoopConstsEnabled),
-	optimization.Bind("scoped-loop-float-const", &scopedLoopFloatConstsEnabled),
-	optimization.Bind("loop-memory-base", &loopMemoryBaseEnabled),
-	optimization.Bind("indexed-base-reuse", &indexedBaseReuseEnabled),
-	optimization.Bind("linear-integer-tree", &linearIntegerTreeEnabled),
-	optimization.Bind("dominated-indexed-base", &dominatedIndexedBaseEnabled),
-	optimization.Bind("dominated-indexed-key", &dominatedIndexedKeyEnabled),
-	optimization.Bind("ordinary-shifted-immediate", &ordinaryShiftedImmediateEnabled),
-	optimization.Bind("common-exit-compare", &commonExitCompareEnabled),
-	optimization.Bind("taken-zero-branch", &takenZeroBranchEnabled),
-	optimization.Bind("cset-lineage", &csetLineageEnabled),
-	optimization.Bind("guarded-boolean-xor", &guardedBooleanXorEnabled),
-	optimization.Bind("integer-select-local-read", &integerSelectLocalReadEnabled),
-	optimization.Bind("borrowed-div-rem", &borrowedDivRemEnabled),
-	optimization.Bind("bounded-signed-quotient", &boundedSignedQuotientEnabled),
-	optimization.Bind("br-table-branch-vector", &brTableBranchVectorEnabled),
-	optimization.Bind("bounded-branch-index", &boundedBranchIndexEnabled),
-	optimization.Bind("convert-read", &convertReadEnabled),
-	optimization.Bind("cold-call-local-pins", &coldCallLocalPinsEnabled),
-	optimization.Bind("magic-div", &magicDivEnabled),
-	optimization.Bind("signed-quotient-direct", &signedQuotientDirectEnabled),
-	optimization.Bind("shared-trap-body", &sharedTrapBodyEnabled),
-	optimization.Bind("shared-adapters", &sharedAdaptersEnabled),
-	optimization.Bind("st-flags", &stFlagsEnabled),
-	optimization.Bind("reg-merge", &regMergeEnabled),
-	optimization.Bind("register-call-borrowed-args", &borrowedRegisterArgsEnabled),
-	optimization.Bind("tee-sink", &teeLocalSinkEnabled),
-	optimization.Bind("unary-sink", &unaryLocalSinkEnabled),
-	optimization.Bind("three-op-sink", &threeOperandSinkEnabled),
-	optimization.Bind("olddest-rhs-sink", &oldDestRHSSinkEnabled),
-	optimization.Bind("branch-fold", &branchFoldEnabled),
-	optimization.Bind("store-load-fwd", &storeLoadFwdEnabled),
-	optimization.Bind("byte-store-pair", &byteStorePairEnabled),
-	optimization.Bind("float-memory-borrow", &floatMemoryBorrowEnabled),
-	optimization.Bind("select-subtract", &selectSubtractEnabled),
-	optimization.Bind("affine-bounds-loop", &affineBoundsLoopEnabled),
-	optimization.Bind("native-loop-const", &nativeLoopConstEnabled),
-	optimization.Bind("arithmetic-tee-branch", &arithmeticTeeBranchEnabled),
-	optimization.Bind("memcopy-tail4", &memcopyTail4Enabled),
-	optimization.Bind("memcopy-qpairs", &memcopyQPairsEnabled),
-	optimization.Bind("uxtw-add", &uxtwAddEnabled),
-	optimization.Bind("shifted-register-alu", &shiftedRegisterALUEnabled),
-	optimization.Bind("inverted-logical", &invertedLogicalEnabled),
-	optimization.Bind("select-group-guard", &selectGroupEnabled),
-	optimization.Bind("dot-loop-vector", &dotLoopEnabled),
-	optimization.Bind("regional-condition-fusion", &regionalConditionFusionEnabled),
-	optimization.Bind("pure-reduce-vector", &pureReduceEnabled),
-	optimization.Bind("wide-reuse-pins", &wideReusePinsEnabled),
-	optimization.Bind("guarded-test-ccmp", &guardedTestCCMPEnabled),
-	optimization.Bind("crowded-products", &crowdedProductsEnabled),
-	optimization.Bind("streaming-i32-reduction", &streamReduceEnabled),
-	optimization.Bind("single-negative-move32", &singleNegativeMove32Enabled),
-	optimization.Bind("select-source-read", &selectSourceReadEnabled),
-	optimization.Bind("select-sink-pure-guard", &selectSinkPureGuardEnabled),
-	optimization.Bind("fp-immediate-const", &fpImmediateConstEnabled),
-	optimization.Bind("fp-literal-pool", &floatLiteralPoolEnabled),
-	optimization.Bind("value-facts", &valueFactsEnabled),
-	optimization.Bind("load-pair", &loadPairEnabled),
-	optimization.Bind("merge-next-use", &mergeNextUseEnabled),
-	optimization.Bind("counted-loop-latch", &countedLoopLatchEnabled),
-	optimization.Bind("counted-loop-body-align", &countedLoopBodyAlignEnabled),
-	optimization.Bind("callfree-loop-cold-exit", &callFreeLoopColdExitEnabled),
-	optimization.Bind("weighted-scalar-merge", &weightedScalarMergeEnabled),
-	optimization.Bind("entry-param-pairs", &entryParamPairsEnabled),
-	optimization.Bind("entry-zero-pairs", &entryZeroPairsEnabled),
-	optimization.Bind("entry-arg-pins", &entryArgPinsEnabled),
-	optimization.Bind("x8-pin", &callFreeX8PinEnabled),
-	optimization.Bind("ext-fp-pins", &extendedFPPinsEnabled),
-	optimization.Bind("leaf-scratch-pins", &leafScratchPinsEnabled),
-	optimization.Bind("immutable-table", &immutableLocalTableEnabled),
-	optimization.Bind("immutable-table-type", &immutableTableTypeEnabled),
-	optimization.Bind("inline-callfree", &inlineCallFreeHintsEnabled),
-	optimization.Bind("store-forward", &linearStoreForwardEnabled),
-	optimization.Bind("frame-elide-reghomed", &frameElideRegHomed),
-	optimization.Bind("small-frame", &smallFrameAdjustEnabled),
-	optimization.Bind("zero-branch", &zeroBranchEnabled),
-	optimization.Bind("mul-add-fuse", &mulAddFuseEnabled),
-	optimization.Bind("entry-init-elision", &entryInitElisionEnabled),
-	optimization.Bind("v128-direct-results", &v128DirectResultEnabled),
-	optimization.Bind("v128-const-cache", &v128ConstCacheEnabled),
-	optimization.Bind("v128-pins", &v128LocalPinsEnabled),
-	optimization.Bind("tail-self-loop", &tailSelfLoopEnabled),
-	optimization.Bind("tail-loop-inline", &tailLoopInlineEnabled),
-	optimization.Bind("reg-abi", &regABIEnabled),
-	optimization.Bind("inline", &inlineEnabled),
-	optimization.Bind("inline-integer-tuples", &inlineIntegerTuplesEnabled),
-	optimization.BindInverted("stack-fence", &noStackFence),
-	optimization.BindInverted("stack-reg", &noStackReg),
-)
+var optimizationBindings = optimization.NewBindingsWithOptions("arm64", optimizationSpecs[:]...)
+
+var optimizationSpecs = [...]optimization.OptionBindingSpec{
+	{Name: "layout-padding-skip", Value: &layoutPaddingSkipEnabled, Resolved: &optLayoutPaddingSkip},
+	{Name: "atomic-wait-zero-timeout", Value: &atomicZeroWaitEnabled, Resolved: &optAtomicZeroWait},
+	{Name: "atomic-notify-empty", Value: &atomicNotifyEmptyEnabled, Resolved: &optAtomicNotifyEmpty},
+	{Name: "memory-min-bounds", Value: &memoryMinimumBoundsEnabled, Resolved: &optMemoryMinimumBounds},
+	{Name: "atomic-static-bounds", Value: &atomicStaticBoundsEnabled, Resolved: &optAtomicStaticBounds},
+	{Name: "shared-memory-base", Value: &sharedMemoryBaseEnabled, Resolved: &optSharedMemoryBase},
+	{Name: "atomic-lse", Value: &atomicLSEEnabled, Resolved: &optAtomicLSE},
+	{Name: "bounds-facts", Value: &boundsFactsEnabled, Resolved: &optBoundsFacts},
+	{Name: "simd-superopt", Value: &simdSuperoptEnabled, Resolved: &optSIMDSuperopt},
+	{Name: "simd-load-extract", Value: &simdLoadExtractEnabled, Resolved: &optSIMDLoadExtract},
+	{Name: "simd-store-load-address", Value: &simdStoreLoadAddressEnabled, Resolved: &optSIMDStoreLoadAddress},
+	{Name: "bulk-fill-vector", Value: &bulkFillVectorEnabled, Resolved: &optBulkFillVector},
+	{Name: "bulk-copy-vector", Value: &bulkCopyVectorEnabled, Resolved: &optBulkCopyVector},
+	{Name: "bulk-memory-loops", Value: &bulkMemoryLoopsEnabled, Resolved: &optBulkMemoryLoops},
+	{Name: "bulk-fill-copy-forward", Value: &bulkFillCopyForwardEnabled, Resolved: &optBulkFillCopyForward},
+	{Name: "byte-reduce-loop", Value: &byteReduceLoopEnabled, Resolved: &optByteReduceLoop},
+	{Name: "straight-line-block", Value: &straightLineBlockEnabled, Resolved: &optStraightLineBlock},
+	{Name: "loop-local-params", Value: &loopLocalParamsEnabled, Resolved: &optLoopLocalParams},
+	{Name: "scalar-loop-unroll", Value: &scalarLoopUnrollEnabled, Resolved: &optScalarLoopUnroll},
+	{Name: "tuple-if-select", Value: &tupleIfSelectEnabled, Resolved: &optTupleIfSelect},
+	{Name: "pure-integer-if-select", Value: &pureIntegerIfSelectEnabled, Resolved: &optPureIntegerIfSelect},
+	{Name: "guarded-div-rem", Value: &guardedDivRemEnabled, Resolved: &optGuardedDivRem},
+	{Name: "cold-tuple-loop-exit", Value: &coldTupleLoopExitEnabled, Resolved: &optColdTupleLoopExit},
+	{Name: "interval-region-pins", Value: &intervalRegionPinsEnabled, Resolved: &optIntervalRegionPins},
+	{Name: "interval-next-use", Value: &intervalNextUseEnabled, Resolved: &optIntervalNextUse},
+	{Name: "regional-memory-read", Value: &regionalMemoryReadEnabled, Resolved: &optRegionalMemoryRead},
+	{Name: "interval-call-regions", Value: &intervalCallRegionsEnabled, Resolved: &optIntervalCallRegions},
+	{Name: "linear-sum-loop", Value: &linearSumLoopEnabled, Resolved: &optLinearSumLoop},
+	{Name: "multi-bounds-cert", Value: &multiBoundsCertEnabled, Resolved: &optMultiBoundsCert},
+	{Name: "conditional-bounds-fallthrough", Value: &conditionalBoundsEnabled, Resolved: &optConditionalBounds},
+	{Name: "repeated-native-address", Value: &repeatedNativeAddressEnabled, Resolved: &optRepeatedNativeAddress},
+	{Name: "repeated-store-region", Value: &repeatedStoreRegionEnabled, Resolved: &optRepeatedStoreRegion},
+	{Name: "leaf-scratch-memsize", Value: &leafScratchMemSizeEnabled, Resolved: &optLeafScratchMemSize},
+	{Name: "loop-trap-cell", Value: &loopTrapCellEnabled, Resolved: &optLoopTrapCell},
+	{Name: "prepared-direct-entry", Value: &preparedDirectEntryEnabled, Resolved: &optPreparedDirectEntry},
+	{Name: "prepared-light-entry", Value: &preparedLightEntryEnabled, Resolved: &optPreparedLightEntry},
+	{Name: "prepared-bounded-entry", Value: &preparedBoundedEntryEnabled, Resolved: &optPreparedBoundedEntry},
+	{Name: "native-leaf-host", Value: &nativeLeafHostEnabled, Resolved: &optNativeLeafHost},
+	{Name: "direct-go-host-import", Value: &directGoImportEnabled, Resolved: &optDirectGoHostImport},
+	{Name: "loop-int-const", Value: &loopIntConstEnabled, Resolved: &optLoopIntConst},
+	{Name: "scoped-loop-int-const", Value: &scopedLoopConstsEnabled, Resolved: &optScopedLoopIntConst},
+	{Name: "scoped-loop-float-const", Value: &scopedLoopFloatConstsEnabled, Resolved: &optScopedLoopFloatConst},
+	{Name: "loop-memory-base", Value: &loopMemoryBaseEnabled, Resolved: &optLoopMemoryBase},
+	{Name: "indexed-base-reuse", Value: &indexedBaseReuseEnabled, Resolved: &optIndexedBaseReuse},
+	{Name: "linear-integer-tree", Value: &linearIntegerTreeEnabled, Resolved: &optLinearIntegerTree},
+	{Name: "dominated-indexed-base", Value: &dominatedIndexedBaseEnabled, Resolved: &optDominatedIndexedBase},
+	{Name: "dominated-indexed-key", Value: &dominatedIndexedKeyEnabled, Resolved: &optDominatedIndexedKey},
+	{Name: "ordinary-shifted-immediate", Value: &ordinaryShiftedImmediateEnabled, Resolved: &optOrdinaryShiftedImm},
+	{Name: "common-exit-compare", Value: &commonExitCompareEnabled, Resolved: &optCommonExitCompare},
+	{Name: "taken-zero-branch", Value: &takenZeroBranchEnabled, Resolved: &optTakenZeroBranch},
+	{Name: "cset-lineage", Value: &csetLineageEnabled, Resolved: &optCsetLineage},
+	{Name: "guarded-boolean-xor", Value: &guardedBooleanXorEnabled, Resolved: &optGuardedBooleanXor},
+	{Name: "integer-select-local-read", Value: &integerSelectLocalReadEnabled, Resolved: &optSelectLocalRead},
+	{Name: "borrowed-div-rem", Value: &borrowedDivRemEnabled, Resolved: &optBorrowedDivRem},
+	{Name: "bounded-signed-quotient", Value: &boundedSignedQuotientEnabled, Resolved: &optBoundedQuotient},
+	{Name: "br-table-branch-vector", Value: &brTableBranchVectorEnabled, Resolved: &optBrTableBranchVector},
+	{Name: "bounded-branch-index", Value: &boundedBranchIndexEnabled, Resolved: &optBoundedBranchIndex},
+	{Name: "convert-read", Value: &convertReadEnabled, Resolved: &optConvertRead},
+	{Name: "cold-call-local-pins", Value: &coldCallLocalPinsEnabled, Resolved: &optColdCallLocalPins},
+	{Name: "magic-div", Value: &magicDivEnabled, Resolved: &optMagicDiv},
+	{Name: "signed-quotient-direct", Value: &signedQuotientDirectEnabled, Resolved: &optSignedQuotientDirect},
+	{Name: "shared-trap-body", Value: &sharedTrapBodyEnabled, Resolved: &optSharedTrapBody},
+	{Name: "shared-adapters", Value: &sharedAdaptersEnabled, Resolved: &optSharedAdapters},
+	{Name: "st-flags", Value: &stFlagsEnabled, Resolved: &optSTFlags},
+	{Name: "reg-merge", Value: &regMergeEnabled, Resolved: &optRegMerge},
+	{Name: "register-call-borrowed-args", Value: &borrowedRegisterArgsEnabled, Resolved: &optBorrowedRegisterArgs},
+	{Name: "tee-sink", Value: &teeLocalSinkEnabled, Resolved: &optTeeSink},
+	{Name: "unary-sink", Value: &unaryLocalSinkEnabled, Resolved: &optUnarySink},
+	{Name: "three-op-sink", Value: &threeOperandSinkEnabled, Resolved: &optThreeOpSink},
+	{Name: "olddest-rhs-sink", Value: &oldDestRHSSinkEnabled, Resolved: &optOldDestRHSSink},
+	{Name: "branch-fold", Value: &branchFoldEnabled, Resolved: &optBranchFold},
+	{Name: "store-load-fwd", Value: &storeLoadFwdEnabled, Resolved: &optStoreLoadFwd},
+	{Name: "byte-store-pair", Value: &byteStorePairEnabled, Resolved: &optByteStorePair},
+	{Name: "float-memory-borrow", Value: &floatMemoryBorrowEnabled, Resolved: &optFloatMemoryBorrow},
+	{Name: "select-subtract", Value: &selectSubtractEnabled, Resolved: &optSelectSubtract},
+	{Name: "affine-bounds-loop", Value: &affineBoundsLoopEnabled, Resolved: &optAffineBoundsLoop},
+	{Name: "native-loop-const", Value: &nativeLoopConstEnabled, Resolved: &optNativeLoopConst},
+	{Name: "arithmetic-tee-branch", Value: &arithmeticTeeBranchEnabled, Resolved: &optArithmeticTeeBranch},
+	{Name: "memcopy-tail4", Value: &memcopyTail4Enabled, Resolved: &optMemcopyTail4},
+	{Name: "memcopy-qpairs", Value: &memcopyQPairsEnabled, Resolved: &optMemcopyQPairs},
+	{Name: "uxtw-add", Value: &uxtwAddEnabled, Resolved: &optUXTWAdd},
+	{Name: "shifted-register-alu", Value: &shiftedRegisterALUEnabled, Resolved: &optShiftedRegisterALU},
+	{Name: "inverted-logical", Value: &invertedLogicalEnabled, Resolved: &optInvertedLogical},
+	{Name: "select-group-guard", Value: &selectGroupEnabled, Resolved: &optSelectGroupGuard},
+	{Name: "dot-loop-vector", Value: &dotLoopEnabled, Resolved: &optDotLoopVector},
+	{Name: "regional-condition-fusion", Value: &regionalConditionFusionEnabled, Resolved: &optRegionalConditionFusion},
+	{Name: "pure-reduce-vector", Value: &pureReduceEnabled, Resolved: &optPureReduceVector},
+	{Name: "wide-reuse-pins", Value: &wideReusePinsEnabled, Resolved: &optWideReusePins},
+	{Name: "guarded-test-ccmp", Value: &guardedTestCCMPEnabled, Resolved: &optGuardedTestCCMP},
+	{Name: "crowded-products", Value: &crowdedProductsEnabled, Resolved: &optCrowdedProducts},
+	{Name: "streaming-i32-reduction", Value: &streamReduceEnabled, Resolved: &optStreamReduce},
+	{Name: "single-negative-move32", Value: &singleNegativeMove32Enabled, Resolved: &optSingleNegativeMove32},
+	{Name: "select-source-read", Value: &selectSourceReadEnabled, Resolved: &optSelectSourceRead},
+	{Name: "select-sink-pure-guard", Value: &selectSinkPureGuardEnabled, Resolved: &optSelectSinkPureGuard},
+	{Name: "fp-immediate-const", Value: &fpImmediateConstEnabled, Resolved: &optFPImmediateConst},
+	{Name: "fp-literal-pool", Value: &floatLiteralPoolEnabled, Resolved: &optFPLiteralPool},
+	{Name: "value-facts", Value: &valueFactsEnabled, Resolved: &optValueFacts},
+	{Name: "load-pair", Value: &loadPairEnabled, Resolved: &optLoadPair},
+	{Name: "merge-next-use", Value: &mergeNextUseEnabled, Resolved: &optMergeNextUse},
+	{Name: "counted-loop-latch", Value: &countedLoopLatchEnabled, Resolved: &optCountedLoopLatch},
+	{Name: "counted-loop-body-align", Value: &countedLoopBodyAlignEnabled, Resolved: &optCountedLoopBodyAlign},
+	{Name: "callfree-loop-cold-exit", Value: &callFreeLoopColdExitEnabled, Resolved: &optCallFreeLoopColdExit},
+	{Name: "weighted-scalar-merge", Value: &weightedScalarMergeEnabled, Resolved: &optWeightedScalarMerge},
+	{Name: "entry-param-pairs", Value: &entryParamPairsEnabled, Resolved: &optEntryParamPairs},
+	{Name: "entry-zero-pairs", Value: &entryZeroPairsEnabled, Resolved: &optEntryZeroPairs},
+	{Name: "entry-arg-pins", Value: &entryArgPinsEnabled, Resolved: &optEntryArgPins},
+	{Name: "x8-pin", Value: &callFreeX8PinEnabled, Resolved: &optX8Pin},
+	{Name: "ext-fp-pins", Value: &extendedFPPinsEnabled, Resolved: &optExtendedFPPins},
+	{Name: "leaf-scratch-pins", Value: &leafScratchPinsEnabled, Resolved: &optLeafScratchPins},
+	{Name: "immutable-table", Value: &immutableLocalTableEnabled, Resolved: &optImmutableTable},
+	{Name: "immutable-table-type", Value: &immutableTableTypeEnabled, Resolved: &optImmutableTableType},
+	{Name: "inline-callfree", Value: &inlineCallFreeHintsEnabled, Resolved: &optInlineCallFree},
+	{Name: "store-forward", Value: &linearStoreForwardEnabled, Resolved: &optStoreForward},
+	{Name: "frame-elide-reghomed", Value: &frameElideRegHomed, Resolved: &optFrameElideRegHomed},
+	{Name: "small-frame", Value: &smallFrameAdjustEnabled, Resolved: &optSmallFrame},
+	{Name: "zero-branch", Value: &zeroBranchEnabled, Resolved: &optZeroBranch},
+	{Name: "mul-add-fuse", Value: &mulAddFuseEnabled, Resolved: &optMulAddFuse},
+	{Name: "entry-init-elision", Value: &entryInitElisionEnabled, Resolved: &optEntryInitElision},
+	{Name: "v128-direct-results", Value: &v128DirectResultEnabled, Resolved: &optV128DirectResults},
+	{Name: "v128-const-cache", Value: &v128ConstCacheEnabled, Resolved: &optV128ConstCache},
+	{Name: "v128-pins", Value: &v128LocalPinsEnabled, Resolved: &optV128Pins},
+	{Name: "tail-self-loop", Value: &tailSelfLoopEnabled, Resolved: &optTailSelfLoop},
+	{Name: "tail-loop-inline", Value: &tailLoopInlineEnabled, Resolved: &optTailLoopInline},
+	{Name: "reg-abi", Value: &regABIEnabled, Resolved: &optRegABI},
+	{Name: "inline", Value: &inlineEnabled, Resolved: &optInline},
+	{Name: "inline-integer-tuples", Value: &inlineIntegerTuplesEnabled, Resolved: &optInlineIntegerTuples},
+	{Name: "stack-fence", Value: &noStackFence, Inverted: true, Resolved: &optStackFence},
+	{Name: "stack-reg", Value: &noStackReg, Inverted: true, Resolved: &optStackReg},
+}
 
 var (
-	optMemoryMinimumBounds     = optimizationBindings.Option("memory-min-bounds")
-	optAtomicNotifyEmpty       = optimizationBindings.Option("atomic-notify-empty")
-	optAtomicStaticBounds      = optimizationBindings.Option("atomic-static-bounds")
-	optAtomicZeroWait          = optimizationBindings.Option("atomic-wait-zero-timeout")
-	optSharedMemoryBase        = optimizationBindings.Option("shared-memory-base")
-	optAtomicLSE               = optimizationBindings.Option("atomic-lse")
-	optBoundsFacts             = optimizationBindings.Option("bounds-facts")
-	optStraightLineBlock       = optimizationBindings.Option("straight-line-block")
-	optLoopLocalParams         = optimizationBindings.Option("loop-local-params")
-	optScalarLoopUnroll        = optimizationBindings.Option("scalar-loop-unroll")
-	optTupleIfSelect           = optimizationBindings.Option("tuple-if-select")
-	optPureIntegerIfSelect     = optimizationBindings.Option("pure-integer-if-select")
-	optGuardedDivRem           = optimizationBindings.Option("guarded-div-rem")
-	optColdTupleLoopExit       = optimizationBindings.Option("cold-tuple-loop-exit")
-	optBulkFillVector          = optimizationBindings.Option("bulk-fill-vector")
-	optSIMDStoreLoadAddress    = optimizationBindings.Option("simd-store-load-address")
-	optSIMDLoadExtract         = optimizationBindings.Option("simd-load-extract")
-	optSIMDSuperopt            = optimizationBindings.Option("simd-superopt")
-	optIntervalRegionPins      = optimizationBindings.Option("interval-region-pins")
-	optIntervalNextUse         = optimizationBindings.Option("interval-next-use")
-	optRegionalMemoryRead      = optimizationBindings.Option("regional-memory-read")
-	optIntervalCallRegions     = optimizationBindings.Option("interval-call-regions")
-	optLinearSumLoop           = optimizationBindings.Option("linear-sum-loop")
-	optMultiBoundsCert         = optimizationBindings.Option("multi-bounds-cert")
-	optConditionalBounds       = optimizationBindings.Option("conditional-bounds-fallthrough")
-	optRepeatedNativeAddress   = optimizationBindings.Option("repeated-native-address")
-	optRepeatedStoreRegion     = optimizationBindings.Option("repeated-store-region")
-	optLeafScratchMemSize      = optimizationBindings.Option("leaf-scratch-memsize")
-	optLoopTrapCell            = optimizationBindings.Option("loop-trap-cell")
-	optPreparedDirectEntry     = optimizationBindings.Option("prepared-direct-entry")
-	optPreparedLightEntry      = optimizationBindings.Option("prepared-light-entry")
-	optPreparedBoundedEntry    = optimizationBindings.Option("prepared-bounded-entry")
-	optNativeLeafHost          = optimizationBindings.Option("native-leaf-host")
-	optDirectGoHostImport      = optimizationBindings.Option("direct-go-host-import")
-	optLoopIntConst            = optimizationBindings.Option("loop-int-const")
-	optScopedLoopIntConst      = optimizationBindings.Option("scoped-loop-int-const")
-	optScopedLoopFloatConst    = optimizationBindings.Option("scoped-loop-float-const")
-	optLoopMemoryBase          = optimizationBindings.Option("loop-memory-base")
-	optCommonExitCompare       = optimizationBindings.Option("common-exit-compare")
-	optTakenZeroBranch         = optimizationBindings.Option("taken-zero-branch")
-	optCsetLineage             = optimizationBindings.Option("cset-lineage")
-	optGuardedBooleanXor       = optimizationBindings.Option("guarded-boolean-xor")
-	optSelectLocalRead         = optimizationBindings.Option("integer-select-local-read")
-	optBorrowedDivRem          = optimizationBindings.Option("borrowed-div-rem")
-	optBoundedQuotient         = optimizationBindings.Option("bounded-signed-quotient")
-	optBrTableBranchVector     = optimizationBindings.Option("br-table-branch-vector")
-	optBoundedBranchIndex      = optimizationBindings.Option("bounded-branch-index")
-	optDominatedIndexedBase    = optimizationBindings.Option("dominated-indexed-base")
-	optDominatedIndexedKey     = optimizationBindings.Option("dominated-indexed-key")
-	optOrdinaryShiftedImm      = optimizationBindings.Option("ordinary-shifted-immediate")
-	optIndexedBaseReuse        = optimizationBindings.Option("indexed-base-reuse")
-	optLinearIntegerTree       = optimizationBindings.Option("linear-integer-tree")
-	optConvertRead             = optimizationBindings.Option("convert-read")
-	optColdCallLocalPins       = optimizationBindings.Option("cold-call-local-pins")
-	optMagicDiv                = optimizationBindings.Option("magic-div")
-	optSignedQuotientDirect    = optimizationBindings.Option("signed-quotient-direct")
-	optSharedTrapBody          = optimizationBindings.Option("shared-trap-body")
-	optSharedAdapters          = optimizationBindings.Option("shared-adapters")
-	optSTFlags                 = optimizationBindings.Option("st-flags")
-	optRegMerge                = optimizationBindings.Option("reg-merge")
-	optBorrowedRegisterArgs    = optimizationBindings.Option("register-call-borrowed-args")
-	optTeeSink                 = optimizationBindings.Option("tee-sink")
-	optUnarySink               = optimizationBindings.Option("unary-sink")
-	optThreeOpSink             = optimizationBindings.Option("three-op-sink")
-	optOldDestRHSSink          = optimizationBindings.Option("olddest-rhs-sink")
-	optBranchFold              = optimizationBindings.Option("branch-fold")
-	optStoreLoadFwd            = optimizationBindings.Option("store-load-fwd")
-	optSelectSubtract          = optimizationBindings.Option("select-subtract")
-	optAffineBoundsLoop        = optimizationBindings.Option("affine-bounds-loop")
-	optNativeLoopConst         = optimizationBindings.Option("native-loop-const")
-	optArithmeticTeeBranch     = optimizationBindings.Option("arithmetic-tee-branch")
-	optFloatMemoryBorrow       = optimizationBindings.Option("float-memory-borrow")
-	optByteStorePair           = optimizationBindings.Option("byte-store-pair")
-	optMemcopyTail4            = optimizationBindings.Option("memcopy-tail4")
-	optMemcopyQPairs           = optimizationBindings.Option("memcopy-qpairs")
-	optUXTWAdd                 = optimizationBindings.Option("uxtw-add")
-	optSelectGroupGuard        = optimizationBindings.Option("select-group-guard")
-	optDotLoopVector           = optimizationBindings.Option("dot-loop-vector")
-	optRegionalConditionFusion = optimizationBindings.Option("regional-condition-fusion")
-	optPureReduceVector        = optimizationBindings.Option("pure-reduce-vector")
-	optWideReusePins           = optimizationBindings.Option("wide-reuse-pins")
-	optGuardedTestCCMP         = optimizationBindings.Option("guarded-test-ccmp")
-	optCrowdedProducts         = optimizationBindings.Option("crowded-products")
-	optStreamReduce            = optimizationBindings.Option("streaming-i32-reduction")
-	optSingleNegativeMove32    = optimizationBindings.Option("single-negative-move32")
-	optSelectSourceRead        = optimizationBindings.Option("select-source-read")
-	optSelectSinkPureGuard     = optimizationBindings.Option("select-sink-pure-guard")
-	optInvertedLogical         = optimizationBindings.Option("inverted-logical")
-	optShiftedRegisterALU      = optimizationBindings.Option("shifted-register-alu")
-	optFPImmediateConst        = optimizationBindings.Option("fp-immediate-const")
-	optFPLiteralPool           = optimizationBindings.Option("fp-literal-pool")
-	optValueFacts              = optimizationBindings.Option("value-facts")
-	optLoadPair                = optimizationBindings.Option("load-pair")
-	optMergeNextUse            = optimizationBindings.Option("merge-next-use")
-	optCountedLoopLatch        = optimizationBindings.Option("counted-loop-latch")
-	optCountedLoopBodyAlign    = optimizationBindings.Option("counted-loop-body-align")
-	optCallFreeLoopColdExit    = optimizationBindings.Option("callfree-loop-cold-exit")
-	optWeightedScalarMerge     = optimizationBindings.Option("weighted-scalar-merge")
-	optEntryParamPairs         = optimizationBindings.Option("entry-param-pairs")
-	optEntryZeroPairs          = optimizationBindings.Option("entry-zero-pairs")
-	optEntryArgPins            = optimizationBindings.Option("entry-arg-pins")
-	optX8Pin                   = optimizationBindings.Option("x8-pin")
-	optExtendedFPPins          = optimizationBindings.Option("ext-fp-pins")
-	optLeafScratchPins         = optimizationBindings.Option("leaf-scratch-pins")
-	optImmutableTable          = optimizationBindings.Option("immutable-table")
-	optImmutableTableType      = optimizationBindings.Option("immutable-table-type")
-	optInlineCallFree          = optimizationBindings.Option("inline-callfree")
-	optStoreForward            = optimizationBindings.Option("store-forward")
-	optFrameElideRegHomed      = optimizationBindings.Option("frame-elide-reghomed")
-	optSmallFrame              = optimizationBindings.Option("small-frame")
-	optZeroBranch              = optimizationBindings.Option("zero-branch")
-	optMulAddFuse              = optimizationBindings.Option("mul-add-fuse")
-	optEntryInitElision        = optimizationBindings.Option("entry-init-elision")
-	optV128DirectResults       = optimizationBindings.Option("v128-direct-results")
-	optV128ConstCache          = optimizationBindings.Option("v128-const-cache")
-	optV128Pins                = optimizationBindings.Option("v128-pins")
-	optTailSelfLoop            = optimizationBindings.Option("tail-self-loop")
-	optTailLoopInline          = optimizationBindings.Option("tail-loop-inline")
-	optLayoutPaddingSkip       = optimizationBindings.Option("layout-padding-skip")
-	optRegABI                  = optimizationBindings.Option("reg-abi")
-	optInline                  = optimizationBindings.Option("inline")
-	optInlineIntegerTuples     = optimizationBindings.Option("inline-integer-tuples")
-	optStackFence              = optimizationBindings.Option("stack-fence")
-	optStackReg                = optimizationBindings.Option("stack-reg")
-	optBulkCopyVector          = optimizationBindings.Option("bulk-copy-vector")
-	optBulkMemoryLoops         = optimizationBindings.Option("bulk-memory-loops")
-	optBulkFillCopyForward     = optimizationBindings.Option("bulk-fill-copy-forward")
-	optByteReduceLoop          = optimizationBindings.Option("byte-reduce-loop")
+	optMemoryMinimumBounds     optimization.Option
+	optAtomicNotifyEmpty       optimization.Option
+	optAtomicStaticBounds      optimization.Option
+	optAtomicZeroWait          optimization.Option
+	optSharedMemoryBase        optimization.Option
+	optAtomicLSE               optimization.Option
+	optBoundsFacts             optimization.Option
+	optStraightLineBlock       optimization.Option
+	optLoopLocalParams         optimization.Option
+	optScalarLoopUnroll        optimization.Option
+	optTupleIfSelect           optimization.Option
+	optPureIntegerIfSelect     optimization.Option
+	optGuardedDivRem           optimization.Option
+	optColdTupleLoopExit       optimization.Option
+	optBulkFillVector          optimization.Option
+	optSIMDStoreLoadAddress    optimization.Option
+	optSIMDLoadExtract         optimization.Option
+	optSIMDSuperopt            optimization.Option
+	optIntervalRegionPins      optimization.Option
+	optIntervalNextUse         optimization.Option
+	optRegionalMemoryRead      optimization.Option
+	optIntervalCallRegions     optimization.Option
+	optLinearSumLoop           optimization.Option
+	optMultiBoundsCert         optimization.Option
+	optConditionalBounds       optimization.Option
+	optRepeatedNativeAddress   optimization.Option
+	optRepeatedStoreRegion     optimization.Option
+	optLeafScratchMemSize      optimization.Option
+	optLoopTrapCell            optimization.Option
+	optPreparedDirectEntry     optimization.Option
+	optPreparedLightEntry      optimization.Option
+	optPreparedBoundedEntry    optimization.Option
+	optNativeLeafHost          optimization.Option
+	optDirectGoHostImport      optimization.Option
+	optLoopIntConst            optimization.Option
+	optScopedLoopIntConst      optimization.Option
+	optScopedLoopFloatConst    optimization.Option
+	optLoopMemoryBase          optimization.Option
+	optCommonExitCompare       optimization.Option
+	optTakenZeroBranch         optimization.Option
+	optCsetLineage             optimization.Option
+	optGuardedBooleanXor       optimization.Option
+	optSelectLocalRead         optimization.Option
+	optBorrowedDivRem          optimization.Option
+	optBoundedQuotient         optimization.Option
+	optBrTableBranchVector     optimization.Option
+	optBoundedBranchIndex      optimization.Option
+	optDominatedIndexedBase    optimization.Option
+	optDominatedIndexedKey     optimization.Option
+	optOrdinaryShiftedImm      optimization.Option
+	optIndexedBaseReuse        optimization.Option
+	optLinearIntegerTree       optimization.Option
+	optConvertRead             optimization.Option
+	optColdCallLocalPins       optimization.Option
+	optMagicDiv                optimization.Option
+	optSignedQuotientDirect    optimization.Option
+	optSharedTrapBody          optimization.Option
+	optSharedAdapters          optimization.Option
+	optSTFlags                 optimization.Option
+	optRegMerge                optimization.Option
+	optBorrowedRegisterArgs    optimization.Option
+	optTeeSink                 optimization.Option
+	optUnarySink               optimization.Option
+	optThreeOpSink             optimization.Option
+	optOldDestRHSSink          optimization.Option
+	optBranchFold              optimization.Option
+	optStoreLoadFwd            optimization.Option
+	optSelectSubtract          optimization.Option
+	optAffineBoundsLoop        optimization.Option
+	optNativeLoopConst         optimization.Option
+	optArithmeticTeeBranch     optimization.Option
+	optFloatMemoryBorrow       optimization.Option
+	optByteStorePair           optimization.Option
+	optMemcopyTail4            optimization.Option
+	optMemcopyQPairs           optimization.Option
+	optUXTWAdd                 optimization.Option
+	optSelectGroupGuard        optimization.Option
+	optDotLoopVector           optimization.Option
+	optRegionalConditionFusion optimization.Option
+	optPureReduceVector        optimization.Option
+	optWideReusePins           optimization.Option
+	optGuardedTestCCMP         optimization.Option
+	optCrowdedProducts         optimization.Option
+	optStreamReduce            optimization.Option
+	optSingleNegativeMove32    optimization.Option
+	optSelectSourceRead        optimization.Option
+	optSelectSinkPureGuard     optimization.Option
+	optInvertedLogical         optimization.Option
+	optShiftedRegisterALU      optimization.Option
+	optFPImmediateConst        optimization.Option
+	optFPLiteralPool           optimization.Option
+	optValueFacts              optimization.Option
+	optLoadPair                optimization.Option
+	optMergeNextUse            optimization.Option
+	optCountedLoopLatch        optimization.Option
+	optCountedLoopBodyAlign    optimization.Option
+	optCallFreeLoopColdExit    optimization.Option
+	optWeightedScalarMerge     optimization.Option
+	optEntryParamPairs         optimization.Option
+	optEntryZeroPairs          optimization.Option
+	optEntryArgPins            optimization.Option
+	optX8Pin                   optimization.Option
+	optExtendedFPPins          optimization.Option
+	optLeafScratchPins         optimization.Option
+	optImmutableTable          optimization.Option
+	optImmutableTableType      optimization.Option
+	optInlineCallFree          optimization.Option
+	optStoreForward            optimization.Option
+	optFrameElideRegHomed      optimization.Option
+	optSmallFrame              optimization.Option
+	optZeroBranch              optimization.Option
+	optMulAddFuse              optimization.Option
+	optEntryInitElision        optimization.Option
+	optV128DirectResults       optimization.Option
+	optV128ConstCache          optimization.Option
+	optV128Pins                optimization.Option
+	optTailSelfLoop            optimization.Option
+	optTailLoopInline          optimization.Option
+	optLayoutPaddingSkip       optimization.Option
+	optRegABI                  optimization.Option
+	optInline                  optimization.Option
+	optInlineIntegerTuples     optimization.Option
+	optStackFence              optimization.Option
+	optStackReg                optimization.Option
+	optBulkCopyVector          optimization.Option
+	optBulkMemoryLoops         optimization.Option
+	optBulkFillCopyForward     optimization.Option
+	optByteReduceLoop          optimization.Option
 )
 
 type KnobInfo = optimization.Info
