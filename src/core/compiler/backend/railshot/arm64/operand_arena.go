@@ -35,6 +35,25 @@ func operandArenaChunk(arena *operandArena, capacity int) []elem {
 	return make([]elem, 0, capacity)
 }
 
+// activeOperandMappingEnd returns the exclusive end of the used mapped
+// nodes, ignoring heap-backed overflow chunks and inactive retained chunks.
+func (s *stack) activeOperandMappingEnd() int {
+	arena := s.mappedArena()
+	if arena == nil {
+		return 0
+	}
+	const nodeBytes = int(unsafe.Sizeof(elem{}))
+	base := uintptr(unsafe.Pointer(unsafe.SliceData(arena.mapping)))
+	end := 0
+	for _, chunk := range s.chunks[:int(s.cur)+1] {
+		start := uintptr(unsafe.Pointer(unsafe.SliceData(chunk))) - base
+		if start < uintptr(len(arena.mapping)) {
+			end = max(end, int(start)+len(chunk)*nodeBytes)
+		}
+	}
+	return end
+}
+
 const nativeTrapSiteCapacity = shared.MaxRetainedStackArenaBytes / int(unsafe.Sizeof(trapSite{}))
 
 func (arena *operandArena) trapSiteStorage() []trapSite {

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math/bits"
 	"os"
+	"runtime"
 	"slices"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -1266,10 +1267,17 @@ func (f *fn) rewindCanonicalOperands() {
 		id = node.next
 	}
 	pending, peak := s.pendingDeferred, s.maxPending
+	previousEnd := 0
+	if runtime.GOOS == "linux" {
+		previousEnd = s.activeOperandMappingEnd()
+	}
 	s.initSentinel()
 	s.pendingDeferred, s.maxPending = pending, peak
 	for _, value := range frame[:n] {
 		f.pushValue(value)
+	}
+	if previousEnd != 0 {
+		s.releaseOperandPages(previousEnd)
 	}
 }
 
