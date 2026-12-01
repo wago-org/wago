@@ -53,7 +53,7 @@ func TestStageMixedCallSpillsARM64(t *testing.T) {
 	if f.spillFloor != 4 || f.maxSpill != 15 {
 		t.Fatalf("floor/max = %d/%d, want 4/15", f.spillFloor, f.maxSpill)
 	}
-	if f.regUser[X0] != live || f.pinned != maskOf(X0) {
+	if f.s.node(f.regUser[X0]) != live || f.pinned != maskOf(X0) {
 		t.Fatal("relocation changed register ownership")
 	}
 	if len(f.a.B) != 32 {

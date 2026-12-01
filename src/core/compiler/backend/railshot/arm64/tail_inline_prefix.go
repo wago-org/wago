@@ -74,7 +74,7 @@ func (f *fn) restoreInlineTailPrefix(t *inlineTarget, prefix []storage) {
 	if hasResult {
 		root := f.pushValue(result)
 		if result.kind == stReg {
-			f.regUser[result.reg] = root
+			f.regUser[result.reg] = f.s.id(root)
 		}
 	}
 }

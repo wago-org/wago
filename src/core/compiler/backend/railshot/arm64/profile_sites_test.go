@@ -21,7 +21,7 @@ func TestProfileCustomSpillSitesCoverEachStoredRegister(t *testing.T) {
 	e := f.pushValue(storage{kind: stReg, typ: mtCustom, reg: regs[0]})
 	f.s.setElemCold(e, &typ, regs)
 	for _, r := range regs {
-		f.fregUser[r] = e
+		f.fregUser[r] = f.s.id(e)
 	}
 	f.spillF(e)
 	sites := f.profileCodeSites()
@@ -49,10 +49,10 @@ func TestProfileOperandSitesIdentifyActualStackInstructions(t *testing.T) {
 			f.a.Nop()
 			e := f.pushValue(storage{kind: stReg, typ: typ, reg: X0})
 			if typ == mtI64 {
-				f.regUser[X0] = e
+				f.regUser[X0] = f.s.id(e)
 				f.spill(e)
 			} else {
-				f.fregUser[X0] = e
+				f.fregUser[X0] = f.s.id(e)
 				f.spillF(e)
 			}
 			f.a.Nop()

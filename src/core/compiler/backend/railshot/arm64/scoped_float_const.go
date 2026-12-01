@@ -34,7 +34,7 @@ func (f *fn) preloadScopedFloatConsts(source *wasm.Reader) {
 			available := 0
 			blocked := f.blockedFRegs(0)
 			for _, reg := range fpAllocRegs {
-				if !blocked.has(reg) && f.fregUser[reg] == nil {
+				if !blocked.has(reg) && f.fregUser[reg] == nilNodeID {
 					available++
 				}
 			}

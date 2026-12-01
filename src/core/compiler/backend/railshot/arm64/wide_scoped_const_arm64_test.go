@@ -148,12 +148,13 @@ func TestWideScopedConstPreservesLiveGP(t *testing.T) {
 	defer func() { wideScopedLoopConstsEnabled = old }()
 	f := fn{a: &a64.Asm{}, policy: currentCodegenPolicy()}
 	f.pinnedLocalMask = maskOf(X25).union(maskOf(X24)).union(maskOf(X23)).union(maskOf(X27))
-	owner := &elem{}
-	f.regUser[X14] = owner
-	f.regUser[X13] = owner
+	f.s = newStack()
+	id, owner := f.s.alloc()
+	f.regUser[X14] = id
+	f.regUser[X13] = id
 	h := funcHintView{loopIntConstCount: 1, loopIntConstTypes: 2, loopIntConst: [4]int64{-4417276706812531889}}
 	f.reserveLoopIntConsts(&h, true)
-	if f.iconstN != 0 || f.regUser[X14] != owner || f.regUser[X13] != owner {
+	if f.iconstN != 0 || f.s.node(f.regUser[X14]) != owner || f.s.node(f.regUser[X13]) != owner {
 		t.Fatal("leased an occupied register")
 	}
 }

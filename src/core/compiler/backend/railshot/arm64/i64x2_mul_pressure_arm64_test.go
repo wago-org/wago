@@ -19,7 +19,7 @@ func TestI64x2MulFiveTransientRegisters(t *testing.T) {
 	f.vconsts = []v128ConstReg{{lo: 1, reg: 31}}
 	for _, r := range []Reg{0, 1} {
 		v := f.pushValue(storage{kind: stReg, typ: mtV128, reg: r})
-		f.fregUser[r] = v
+		f.fregUser[r] = f.s.id(v)
 	}
 	if err := f.i64x2Mul(wasm.NewReader(nil)); err != nil {
 		t.Fatal(err)
@@ -31,7 +31,8 @@ func TestI64x2MulFiveTransientRegisters(t *testing.T) {
 		t.Fatalf("temporary pins remain: %x", f.fpinned)
 	}
 	result := f.s.back()
-	for r, owner := range f.fregUser {
+	for r, id := range f.fregUser {
+		owner := f.s.node(id)
 		if Reg(r) == result.st.reg {
 			if owner != result {
 				t.Fatalf("result register %d lost its owner", r)

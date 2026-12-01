@@ -78,7 +78,7 @@ func (f *fn) snapshotLocalShiftedBinary(first *elem, local int) *elem {
 	free := 0
 	blocked := f.pinned.union(f.pinnedLocalMask).union(f.reserved)
 	for _, r := range gpAlloc {
-		if f.regUser[r] == nil && !blocked.has(r) {
+		if f.regUser[r] == nilNodeID && !blocked.has(r) {
 			free++
 		}
 		if !diagnosticsEnabled && free >= needed {

@@ -75,7 +75,7 @@ func TestPartialFlushPreservesLiveSuffix(t *testing.T) {
 				t.Fatal("staging changed suffix metadata")
 			}
 			if boundary.st != beforeBoundary || right.st != beforeRight || live.st != beforeLive ||
-				f.regUser[X0] != live || f.pinned != maskOf(X0) || f.spillFloor != floor {
+				f.s.node(f.regUser[X0]) != live || f.pinned != maskOf(X0) || f.spillFloor != floor {
 				t.Fatal("partial flush changed the live suffix or caller's floor")
 			}
 			if roots := f.rootsBottomToTop(); len(roots) != 4 || roots[1] != boundary || roots[2] != vector || roots[3] != live {
@@ -119,7 +119,7 @@ func TestStageFlushCopiesToCanonicalSlotsBackwards(t *testing.T) {
 			t.Fatalf("root %d storage = %+v, want %+v", i, root.st, want)
 		}
 	}
-	if high.st.aux != 9 || f.regUser[X0] != live || f.pinned != maskOf(X0) || f.spillFloor != 5 || f.maxSpill != 10 {
+	if high.st.aux != 9 || f.s.node(f.regUser[X0]) != live || f.pinned != maskOf(X0) || f.spillFloor != 5 || f.maxSpill != 10 {
 		t.Fatal("direct copy changed live suffix, register ownership, floor, or frame extent")
 	}
 	want := fn{a: &encoder.Asm{}}

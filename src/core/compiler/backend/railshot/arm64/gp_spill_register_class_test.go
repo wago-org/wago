@@ -35,10 +35,10 @@ func TestGPSpillSkipsFloatAndVectorOwners(t *testing.T) {
 			if got := f.allocRegOrNone(0); got != X0 {
 				t.Fatalf("allocated register %d, want X0", got)
 			}
-			if !reflect.DeepEqual(fp.st, before) || f.fregUser[0] != fp {
+			if !reflect.DeepEqual(fp.st, before) || f.s.node(f.fregUser[0]) != fp {
 				t.Fatal("GP allocation changed the V0 value or its owner")
 			}
-			if gp.st.kind != stSlot || gp.st.typ != mtI64 || f.regUser[X0] != nil {
+			if gp.st.kind != stSlot || gp.st.typ != mtI64 || f.regUser[X0] != nilNodeID {
 				t.Fatal("GP allocation did not spill the X0 value")
 			}
 			if f.maxSpill != 1 {
@@ -70,7 +70,7 @@ func TestGPSpillAllRegistersBlockedPreservesBothBanks(t *testing.T) {
 				t.Fatalf("allocated blocked register %d", got)
 			}
 			if !reflect.DeepEqual(fp.st, fpBefore) || !reflect.DeepEqual(gp.st, gpBefore) ||
-				f.fregUser[0] != fp || f.regUser[X0] != gp || len(f.a.B) != 0 || f.maxSpill != 0 {
+				f.s.node(f.fregUser[0]) != fp || f.s.node(f.regUser[X0]) != gp || len(f.a.B) != 0 || f.maxSpill != 0 {
 				t.Fatal("failed GP allocation changed register owners, metadata or code")
 			}
 		})
@@ -88,17 +88,18 @@ func TestGPSpillCanReleaseDeferredFloatAddress(t *testing.T) {
 			fp := f.pushFReg(0, mtV128)
 			before := fp.st
 			load := f.pushValue(fmemRefStorage(X0, 0, wide, -1, -1))
-			f.regUser[X0] = load
+			f.regUser[X0] = f.s.id(load)
 			if got := f.allocRegOrNone(0); got != X0 {
 				t.Fatalf("allocated register %d, want released address X0", got)
 			}
-			if !reflect.DeepEqual(fp.st, before) || f.fregUser[0] != fp {
+			if !reflect.DeepEqual(fp.st, before) || f.s.node(f.fregUser[0]) != fp {
 				t.Fatal("address allocation changed the older V0 value")
 			}
-			if load.st.kind != stSlot || load.st.typ != mtOf2(wide) || f.regUser[X0] != nil {
+			if load.st.kind != stSlot || load.st.typ != mtOf2(wide) || f.regUser[X0] != nilNodeID {
 				t.Fatal("deferred float was not materialized and spilled")
 			}
-			for r, owner := range f.fregUser {
+			for r, id := range f.fregUser {
+				owner := f.s.node(id)
 				if r != 0 && owner != nil {
 					t.Fatalf("temporary FP register %d still has an owner", r)
 				}

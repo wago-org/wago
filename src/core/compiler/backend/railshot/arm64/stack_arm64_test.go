@@ -56,7 +56,7 @@ func TestStackNodeIDsSurviveChunkGrowthArm64(t *testing.T) {
 	if firstID == nilNodeID || secondID == nilNodeID || firstID == secondID {
 		t.Fatalf("node IDs = %d, %d; want distinct nonzero IDs", firstID, secondID)
 	}
-	if s.node(firstID) != first || s.node(secondID) != second {
+	if s.node(firstID) != first || s.node(secondID) != second || s.id(first) != firstID || s.id(second) != secondID {
 		t.Fatal("node ID changed identity after arena chunk growth")
 	}
 }
@@ -195,17 +195,17 @@ func TestStackFinishFunctionRetainsBoundedReusableOverflowArm64(t *testing.T) {
 }
 
 func TestScratchClearNodeReferencesArm64(t *testing.T) {
-	e := &elem{}
-	sc := scratch{}
-	sc.fnState.regUser[0] = e
-	sc.fnState.fregUser[0] = e
+	sc := scratch{stack: newStack()}
+	id, e := sc.stack.alloc()
+	sc.fnState.regUser[0] = id
+	sc.fnState.fregUser[0] = id
 	sc.transient.tmpRoots = make([]*elem, 1, 4)
 	sc.transient.tmpRoots[:cap(sc.transient.tmpRoots)][3] = e
 	sc.transient.tmpDeferred = make([]deferredArg, 1, 4)
 	sc.transient.tmpDeferred[:cap(sc.transient.tmpDeferred)][3].root = e
 
 	sc.clearNodeReferences()
-	if sc.fnState.regUser[0] != nil || sc.fnState.fregUser[0] != nil {
+	if sc.fnState.regUser[0] != nilNodeID || sc.fnState.fregUser[0] != nilNodeID {
 		t.Fatal("register-user table retained an operand node")
 	}
 	if sc.transient.tmpRoots[:cap(sc.transient.tmpRoots)][3] != nil ||
@@ -316,10 +316,10 @@ func TestInitialChunkCacheExclusiveAndCleared(t *testing.T) {
 	node.st = storage{kind: stConst, cval: 12345, typ: mtI64, meta: 31}
 	node.next = 123
 	sc := scratch{stack: a}
-	sc.fnState.regUser[0] = node
+	sc.fnState.regUser[0] = sc.stack.id(node)
 	sc.transient.tmpRoots = []*elem{node}
 	sc.cacheInitialStackChunk()
-	if sc.fnState.regUser[0] != nil || sc.transient.tmpRoots[0] != nil || a.head != nil || a.first != nil {
+	if sc.fnState.regUser[0] != nilNodeID || sc.transient.tmpRoots[0] != nil || a.head != nil || a.first != nil {
 		t.Fatal("return retained owner links")
 	}
 	b.cacheInitialChunk()

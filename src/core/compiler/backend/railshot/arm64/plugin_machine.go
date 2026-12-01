@@ -80,7 +80,7 @@ func (c *pluginARM64Context) InputCustom(index int) ([]a64.Reg, error) {
 	regs := c.f.materializePluginCustom(e)
 	out := append([]Reg(nil), regs...)
 	for _, reg := range out {
-		c.f.fregUser[reg] = nil
+		c.f.fregUser[reg] = nilNodeID
 		c.f.fpinned = c.f.fpinned.add(reg)
 		c.vector = c.vector.add(reg)
 	}
@@ -125,7 +125,7 @@ func (c *pluginARM64Context) ReserveVector(reg a64.Reg) error {
 	if c.vector.has(reg) {
 		return nil
 	}
-	if user := c.f.fregUser[reg]; user != nil {
+	if user := c.f.s.node(c.f.fregUser[reg]); user != nil {
 		c.f.spillF(user)
 	}
 	c.f.fpinned = c.f.fpinned.add(reg)
@@ -238,9 +238,10 @@ func (f *fn) materializePluginCustom(e *elem) []Reg {
 		regs[i] = reg
 		f.a.LdrQ(reg, SP, f.spillOff(e.st.slotIndex()+i*2))
 	}
+	owner := f.s.id(e)
 	for i := 0; i < count; i++ {
 		f.fpinned = f.fpinned.remove(regs[i])
-		f.fregUser[regs[i]] = e
+		f.fregUser[regs[i]] = owner
 	}
 	e.st.kind, e.st.typ, e.st.reg = stReg, mtCustom, regs[0]
 	cold.vregs = regs
@@ -397,10 +398,11 @@ func (f *fn) emitPluginARM64Custom(lowering *plugincodegen.Lowering, inputWidths
 	if customOutput != nil {
 		e := f.pushValue(storage{kind: stReg, typ: mtCustom, reg: ctx.customRegs[0]})
 		f.s.setElemCold(e, customOutput, append([]Reg(nil), ctx.customRegs...))
+		owner := f.s.head.prev
 		for _, reg := range ctx.customRegs {
 			ctx.vector = ctx.vector.remove(reg)
 			f.fpinned = f.fpinned.remove(reg)
-			f.fregUser[reg] = e
+			f.fregUser[reg] = owner
 		}
 	}
 	f.stats.call("custom-machine-code-custom")

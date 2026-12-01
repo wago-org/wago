@@ -30,7 +30,7 @@ func TestRegallocCheckRejectsWrongReloadDespiteMatchingOwner(t *testing.T) {
 	// Model the bug at the machine-effect seam: metadata names a, but the load
 	// reads b's slot. Matching allocator ownership must not bless that value.
 	f.ld64(X8, SP, f.spillOff(4))
-	f.regUser[X8] = a
+	f.regUser[X8] = f.s.id(a)
 	requireAllocationFailure(t, "materialize transfer", func() { f.occupy(a, X8) })
 	f.a.ObserveRegalloc(nil)
 }

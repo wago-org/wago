@@ -89,7 +89,7 @@ func (f *fn) operandRegV128(e *elem) (reg Reg, owned bool) {
 
 func (f *fn) pushVReg(r Reg) *elem {
 	e := f.pushValue(storage{kind: stReg, typ: mtV128, reg: r})
-	f.fregUser[r] = e
+	f.fregUser[r] = f.s.head.prev
 	return e
 }
 

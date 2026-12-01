@@ -133,7 +133,7 @@ func (f *fn) unrollScalarLatch(fr *ctrlFrame, cc Cond) bool {
 	temporary := regNone
 	blocked := used.union(f.reserved).union(f.pinned).union(f.pinnedLocalMask)
 	for _, r := range gpAlloc {
-		if !blocked.has(r) && f.regUser[r] == nil {
+		if !blocked.has(r) && f.regUser[r] == nilNodeID {
 			temporary = r
 			break
 		}

@@ -88,7 +88,7 @@ func (f *fn) emitTailIntegerRegisterArgs(ft *wasm.CompType, localHomes bool, jum
 			block := f.pinned.union(f.pinnedLocalMask).union(f.reserved).union(maskOf(reg))
 			free := 0
 			for _, r := range gpAlloc {
-				if f.regUser[r] == nil && !block.has(r) {
+				if f.regUser[r] == nilNodeID && !block.has(r) {
 					free++
 				}
 			}

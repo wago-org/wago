@@ -1274,9 +1274,9 @@ func (f *fn) memLoad(r *wasm.Reader, size int, signed, wide bool) error {
 		// forms, so its physical X-register upper half is known zero.
 		st.setValueFacts(factUpper32Zero)
 	}
-	e := f.pushValue(st)
+	f.pushValue(st)
 	if eaOwned {
-		f.regUser[ea] = e // an owned address register belongs to the deferred load
+		f.regUser[ea] = f.s.head.prev // an owned address register belongs to the deferred load
 	}
 	return nil
 }

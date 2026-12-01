@@ -347,7 +347,7 @@ func (f *fn) claimIntervalReg(x int) Reg {
 	if f.intervalActive < f.intervalRegLimit {
 		for _, reg := range intervalRegionOrder {
 			if !f.reserved.has(reg) && !f.pinned.has(reg) && !f.pinnedLocalMask.has(reg) &&
-				f.regUser[reg] == nil && f.intervalOwner[reg] < 0 {
+				f.regUser[reg] == nilNodeID && f.intervalOwner[reg] < 0 {
 				return reg
 			}
 		}

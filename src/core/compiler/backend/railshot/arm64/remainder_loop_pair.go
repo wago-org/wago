@@ -31,7 +31,7 @@ func (f *fn) unrollRemainderPair(start int, words []uint32, exit, increment int,
 		words[4] != 0xaa0003e0|uint32(r)<<16|uint32(b) ||
 		a == b || a == r || b == r || a >= 31 || b >= 31 || r >= 31 ||
 		!f.pinnedLocalMask.has(a) || !f.pinnedLocalMask.has(b) || !f.pinnedLocalMask.has(r) ||
-		q == a || q == b || q == r || f.pinnedLocalMask.has(q) || f.pinned.has(q) || f.reserved.has(q) || f.regUser[q] != nil {
+		q == a || q == b || q == r || f.pinnedLocalMask.has(q) || f.pinned.has(q) || f.reserved.has(q) || f.regUser[q] != nilNodeID {
 		return false
 	}
 	allocatable := false

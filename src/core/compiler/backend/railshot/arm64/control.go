@@ -1230,10 +1230,8 @@ func (f *fn) setDepthTypesWithGCRoots(types []machineType, gcRoots []bool) {
 	if slot > f.maxSpill {
 		f.maxSpill = slot
 	}
-	for i := range f.regUser {
-		f.regUser[i] = nil
-		f.fregUser[i] = nil
-	}
+	clear(f.regUser[:])
+	clear(f.fregUser[:])
 	f.pinned = 0
 	f.fpinned = 0
 	f.s.rewindPending = f.s.cur != 0
@@ -1251,7 +1249,7 @@ func (f *fn) rewindCanonicalOperands() {
 		return
 	}
 	for i := range f.regUser {
-		if f.regUser[i] != nil || f.fregUser[i] != nil {
+		if f.regUser[i] != nilNodeID || f.fregUser[i] != nilNodeID {
 			return
 		}
 	}

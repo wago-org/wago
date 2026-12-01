@@ -152,7 +152,7 @@ func (f *fn) emitTailSelectOnFlags(r *wasm.Reader, end int, left, right [4]tailS
 		if capture.common {
 			root := f.pushValue(capture.saved)
 			if root.st.kind == stReg {
-				f.regUser[root.st.reg] = root
+				f.regUser[root.st.reg] = f.s.id(root)
 			}
 		} else {
 			var root *elem

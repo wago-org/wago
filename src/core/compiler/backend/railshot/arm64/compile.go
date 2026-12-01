@@ -309,10 +309,10 @@ type fn struct {
 	// can then keep their hot locals live across the call.
 	preserveCallerPins bool
 
-	// Register occupancy: regUser[r] is the value elem currently resident in
-	// physical register r, or nil if r is free. Only allocatable GPRs are tracked.
+	// Register occupancy: regUser[r] is the ID of the value currently resident in
+	// physical register r, or nilNodeID if r is free. Only allocatable GPRs are tracked.
 	// AArch64 has 31 GPRs (X0-X30), so the array is sized [32] (versus amd64's [16]).
-	regUser [32]*elem
+	regUser [32]nodeID
 	// intervalRegLimit is the target/mode-specific regional lease ceiling.
 	intervalRegLimit int
 	// pinned[r] marks a register temporarily protected from spilling/allocation
@@ -320,7 +320,7 @@ type fn struct {
 	pinned regMask
 
 	// Parallel V-register occupancy for float values (Phase 5).
-	fregUser         [32]*elem
+	fregUser         [32]nodeID
 	fpinned          regMask
 	fconstBacking    [maxPreloadedFloatConsts]floatConstReg
 	fconsts          []floatConstReg

@@ -542,6 +542,31 @@ func (s *stack) overflowNode(id nodeID) *elem {
 	return &s.sidecar.overflow[int(id>>16)-1][int(uint16(id))-1]
 }
 
+// id resolves a tape node back to its coordinate even when the node has
+// been detached from the schedule. Register owners use coordinates because
+// the tape itself owns the backing storage.
+func (s *stack) id(node *elem) nodeID {
+	const nodeBytes = unsafe.Sizeof(elem{})
+	address := uintptr(unsafe.Pointer(node))
+	offset := address - uintptr(unsafe.Pointer(unsafe.SliceData(s.first)))
+	if offset < uintptr(len(s.first))*nodeBytes {
+		return nodeID(offset/nodeBytes + 1)
+	}
+	return s.overflowID(address)
+}
+
+func (s *stack) overflowID(address uintptr) nodeID {
+	const nodeBytes = unsafe.Sizeof(elem{})
+	for i := int(s.cur); i > 0; i-- {
+		chunk := s.sidecar.overflow[i-1]
+		offset := address - uintptr(unsafe.Pointer(unsafe.SliceData(chunk)))
+		if offset < uintptr(len(chunk))*nodeBytes {
+			return nodeID(i)<<16 | nodeID(offset/nodeBytes+1)
+		}
+	}
+	panic("arm64: register owner outside the operand tape")
+}
+
 func (s *stack) prev(e *elem) *elem { return s.node(e.prev) }
 func (s *stack) next(e *elem) *elem { return s.node(e.next) }
 func (s *stack) arg0(e *elem) *elem { return s.node(e.child0ID()) }

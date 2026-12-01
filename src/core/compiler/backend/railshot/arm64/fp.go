@@ -56,7 +56,7 @@ func (f *fn) occupyF(e *elem, r Reg) {
 		f.checkOccupy(e, r, true)
 	}
 
-	f.fregUser[r] = e
+	f.fregUser[r] = f.s.id(e)
 	if e.isDeferred() {
 		f.s.removePendingDeferred()
 	}
@@ -66,7 +66,7 @@ func (f *fn) occupyF(e *elem, r Reg) {
 
 func (f *fn) releaseF(r Reg) {
 	if r != regNone {
-		f.fregUser[r] = nil
+		f.fregUser[r] = nilNodeID
 	}
 }
 
@@ -100,7 +100,7 @@ func (f *fn) blockedFRegs(avoid regMask) regMask {
 func (f *fn) allocFReg(avoid regMask) Reg {
 	block := f.blockedFRegs(avoid)
 	for _, r := range fpAllocRegs {
-		if f.fregUser[r] == nil && !block.has(r) {
+		if f.fregUser[r] == nilNodeID && !block.has(r) {
 			return r
 		}
 	}
@@ -128,7 +128,7 @@ func (f *fn) spillF(e *elem) {
 			if profileEnabled {
 				f.recordProfileCodeSite(start, "custom-spill")
 			}
-			f.fregUser[reg] = nil
+			f.fregUser[reg] = nilNodeID
 		}
 		f.replaceStorage(e, storage{kind: stSlot, typ: mtCustom, aux: uint32(slot)})
 		return
@@ -139,7 +139,7 @@ func (f *fn) spillF(e *elem) {
 		if profileEnabled {
 			f.recordProfileCodeSite(before, "vector-spill")
 		}
-		f.fregUser[r] = nil
+		f.fregUser[r] = nilNodeID
 		f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, aux: uint32(slot)})
 		return
 	}
@@ -148,7 +148,7 @@ func (f *fn) spillF(e *elem) {
 	if profileEnabled {
 		f.recordProfileCodeSite(before, "fp-spill")
 	}
-	f.fregUser[r] = nil
+	f.fregUser[r] = nilNodeID
 	f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, aux: uint32(slot)})
 }
 
@@ -384,7 +384,7 @@ func (f *fn) preloadFloatConsts(code []byte) {
 			available = 0
 			blocked := f.blockedFRegs(0)
 			for _, reg := range fpAllocRegs {
-				if !blocked.has(reg) && f.fregUser[reg] == nil {
+				if !blocked.has(reg) && f.fregUser[reg] == nilNodeID {
 					available++
 				}
 			}
@@ -402,7 +402,7 @@ func (f *fn) preloadFloatConsts(code []byte) {
 // pushFReg pushes a V-resident float value of the given type.
 func (f *fn) pushFReg(r Reg, typ machineType) *elem {
 	e := f.pushValue(storage{kind: stReg, typ: typ, reg: r})
-	f.fregUser[r] = e
+	f.fregUser[r] = f.s.head.prev
 	return e
 }
 
@@ -1033,9 +1033,9 @@ func (f *fn) fload(r *wasm.Reader, f64 bool) error {
 		rangeExtent = f.loadRangeExtent(r, off, size)
 	}
 	ea, eaOwned, borrow, disp := f.memAddr(off, size, true, rangeExtent, f.guardMode)
-	e := f.pushValue(fmemRefStorage(ea, disp, f64, borrow, aliasLocal))
+	f.pushValue(fmemRefStorage(ea, disp, f64, borrow, aliasLocal))
 	if eaOwned {
-		f.regUser[ea] = e
+		f.regUser[ea] = f.s.head.prev
 	}
 	return nil
 }

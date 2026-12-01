@@ -20,7 +20,7 @@ func (f *fn) tryInlineColdReturn(r *wasm.Reader) (bool, error) {
 	}
 	frame := &f.ctrl[f.inlineRetFrame]
 	condition := f.s.back()
-	if !frame.has(ctrlRegMerge1) || frame.resultN != 1 || !f.tailSelectFlagsCondition(condition) || f.regUser[mergeReg] != nil {
+	if !frame.has(ctrlRegMerge1) || frame.resultN != 1 || !f.tailSelectFlagsCondition(condition) || f.regUser[mergeReg] != nilNodeID {
 		return false, nil
 	}
 	// Relocated result construction may read only constant/local inputs. The

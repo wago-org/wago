@@ -326,7 +326,7 @@ func TestCodegenStatsCodegenNeutralArm64(t *testing.T) {
 func TestAllocFRegUsesHighCallerSavedVRegsArm64(t *testing.T) {
 	var f fn
 	for r := Reg(0); r < 16; r++ {
-		f.fregUser[r] = &elem{}
+		f.fregUser[r] = sentinelNodeID
 	}
 	if got := f.allocFReg(0); got != 16 {
 		t.Fatalf("allocFReg with V0-V15 occupied = V%d, want V16", got)
