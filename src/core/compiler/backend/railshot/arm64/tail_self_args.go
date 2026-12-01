@@ -47,7 +47,7 @@ func (f *fn) emitTailIntegerRegisterArgs(ft *wasm.CompType, localHomes bool, jum
 	}
 	if direct {
 		if p > 0 {
-			f.flushBelow(args[0])
+			f.flushBelow(f.s.node(args[0]))
 		} else {
 			f.flush()
 		}
@@ -70,7 +70,8 @@ func (f *fn) emitTailIntegerRegisterArgs(ft *wasm.CompType, localHomes bool, jum
 	}
 	moves := f.scratchState().tmpMoves[:0]
 	deferred := f.scratchState().tmpDeferred[:0]
-	for i, root := range args {
+	for i, id := range args {
+		root := f.s.node(id)
 		capture := root.isDeferred()
 		if root.elemKind() == ekValue {
 			switch root.st.kind {
@@ -104,7 +105,7 @@ func (f *fn) emitTailIntegerRegisterArgs(ft *wasm.CompType, localHomes bool, jum
 		}
 	}
 	if p > 0 {
-		f.flushBelow(args[0])
+		f.flushBelow(f.s.node(args[0]))
 	} else {
 		f.flush()
 	}

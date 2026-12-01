@@ -999,7 +999,8 @@ func (f *fn) recordGCFrameSafepoint(paramCount int) uint32 {
 	}
 	hidden := len(roots) - paramCount
 	slot := 0
-	for i, root := range roots {
+	for i, rootID := range roots {
+		root := f.s.node(rootID)
 		if i < hidden && root.elemKind() == ekValue && root.st.hasGCRoot() {
 			off := f.spillOff(slot)
 			if off < 0 {
@@ -1094,11 +1095,7 @@ func (f *fn) callGCArrayFixedSpill(typeIndex, count uint32, resultType wasm.ValT
 	first := len(roots) - int(count)
 	firstSlot := 0
 	for i := 0; i < first; i++ {
-		typ := roots[i].st.typ
-		if roots[i].elemKind() == ekDeferred && roots[i].st.typ != mtNone {
-			typ = roots[i].st.typ
-		}
-		firstSlot += typ.stackSlots()
+		firstSlot += f.s.node(roots[i]).st.typ.stackSlots()
 	}
 	f.flush()
 	ptr := f.allocReg(0)

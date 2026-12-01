@@ -37,7 +37,8 @@ func TestPartialFlushKeepsNewVectorSpillsAboveDestinations(t *testing.T) {
 				t.Fatal("partial flush changed condition")
 			}
 			roots := f.rootsBottomToTop()
-			for i, root := range roots[:len(roots)-1] {
+			for i, id := range roots[:len(roots)-1] {
+				root := f.s.node(id)
 				if root.st.kind != stSlot || root.st.typ != mtV128 || root.st.aux != uint32(i*2) {
 					t.Fatalf("root%d is not canonical: %+v", i, root.st)
 				}
@@ -78,7 +79,7 @@ func TestPartialFlushPreservesLiveSuffix(t *testing.T) {
 				f.s.node(f.regUser[X0]) != live || f.pinned != maskOf(X0) || f.spillFloor != floor {
 				t.Fatal("partial flush changed the live suffix or caller's floor")
 			}
-			if roots := f.rootsBottomToTop(); len(roots) != 4 || roots[1] != boundary || roots[2] != vector || roots[3] != live {
+			if roots := f.rootsBottomToTop(); len(roots) != 4 || f.s.node(roots[1]) != boundary || f.s.node(roots[2]) != vector || f.s.node(roots[3]) != live {
 				t.Fatal("partial flush changed the logical suffix")
 			}
 			if f.maxSpill < int(vector.st.aux)+2 {
@@ -99,6 +100,7 @@ func TestStageFlushCopiesToCanonicalSlotsBackwards(t *testing.T) {
 	live := f.pushReg(X0, mtI64)
 	f.pinned = maskOf(X0)
 	roots := [...]*elem{prefix, scalar, vector, tail}
+	ids := [...]nodeID{f.s.id(prefix), f.s.id(scalar), f.s.id(vector), f.s.id(tail)}
 	original := [...]storage{prefix.st, scalar.st, vector.st, tail.st}
 	allocs := testing.AllocsPerRun(100, func() {
 		for i, e := range roots {
@@ -106,7 +108,7 @@ func TestStageFlushCopiesToCanonicalSlotsBackwards(t *testing.T) {
 		}
 		f.a.B = f.a.B[:0]
 		f.maxSpill = 10
-		f.stageFlushSpills(5, roots[:])
+		f.stageFlushSpills(5, ids[:])
 	})
 	if allocs != 0 {
 		t.Fatalf("direct copy allocations = %v, want zero", allocs)
@@ -138,7 +140,7 @@ func TestStageFlushKeepsPermutedSourcesDisjoint(t *testing.T) {
 	left := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 1})
 	right := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 0})
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 1})
-	f.stageFlushSpills(2, []*elem{left, right})
+	f.stageFlushSpills(2, []nodeID{f.s.id(left), f.s.id(right)})
 	if left.st.aux != 2 || right.st.aux != 2+1 || f.maxSpill != 2+2 {
 		t.Fatalf("permuted sources were not staged disjointly: %d %d max=%d", left.st.aux, right.st.aux, f.maxSpill)
 	}
@@ -151,7 +153,7 @@ func TestStageFlushDirectSkipsSafeSlots(t *testing.T) {
 	moving := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 1})
 	high := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 5})
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 1})
-	f.stageFlushSpills(4, []*elem{canonical, prefix, moving, high})
+	f.stageFlushSpills(4, []nodeID{f.s.id(canonical), f.s.id(prefix), f.s.id(moving), f.s.id(high)})
 	if canonical.st.aux != 0 || moving.st.aux != 2 || high.st.aux != 5 || f.maxSpill != 6 {
 		t.Fatal("direct copy changed a safe source or staged an unnecessary range")
 	}

@@ -128,11 +128,13 @@ func (f *fn) flushBelow(node *elem) int {
 	f.invalidateGlobalsCache() // a following call would clobber the cached cell-ptr register
 	f.invalidateBoundsCert()   // bounds facts are valid only within a straight-line region
 	base := f.s.baseOfValentBlock(node)
-	var below []*elem
+	var below []nodeID
 	belowSlots := 0
-	for cur := f.s.prev(base); cur != f.s.head; cur = f.s.prev(f.s.baseOfValentBlock(cur)) {
-		below = append(below, cur)
+	for id := base.prev; id != sentinelNodeID; {
+		cur := f.s.node(id)
+		below = append(below, id)
 		belowSlots += rootMachineType(cur).stackSlots()
+		id = f.s.baseOfValentBlock(cur).prev
 	}
 	for i, j := 0, len(below)-1; i < j; i, j = i+1, j-1 {
 		below[i], below[j] = below[j], below[i]
@@ -148,7 +150,8 @@ func (f *fn) flushBelow(node *elem) int {
 	f.stageFlushSpills(belowSlots, below)
 
 	slot := 0
-	for _, root := range below {
+	for _, id := range below {
+		root := f.s.node(id)
 		typ := rootMachineType(root)
 		f.stats.addFlushBelowRoot(root.elemKind() == ekDeferred)
 		if root.elemKind() == ekValue && root.st.kind == stSlot && root.st.slotIndex() == slot && root.st.typ == typ {

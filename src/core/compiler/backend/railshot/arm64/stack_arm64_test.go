@@ -199,8 +199,7 @@ func TestScratchClearNodeReferencesArm64(t *testing.T) {
 	id, e := sc.stack.alloc()
 	sc.fnState.regUser[0] = id
 	sc.fnState.fregUser[0] = id
-	sc.transient.tmpRoots = make([]*elem, 1, 4)
-	sc.transient.tmpRoots[:cap(sc.transient.tmpRoots)][3] = e
+	sc.transient.tmpRoots = []nodeID{id}
 	sc.transient.tmpDeferred = make([]deferredArg, 1, 4)
 	sc.transient.tmpDeferred[:cap(sc.transient.tmpDeferred)][3].root = e
 
@@ -208,7 +207,7 @@ func TestScratchClearNodeReferencesArm64(t *testing.T) {
 	if sc.fnState.regUser[0] != nilNodeID || sc.fnState.fregUser[0] != nilNodeID {
 		t.Fatal("register-user table retained an operand node")
 	}
-	if sc.transient.tmpRoots[:cap(sc.transient.tmpRoots)][3] != nil ||
+	if len(sc.transient.tmpRoots) != 0 ||
 		sc.transient.tmpDeferred[:cap(sc.transient.tmpDeferred)][3].root != nil {
 		t.Fatal("pointer-bearing scratch capacity retained an operand node")
 	}
@@ -317,9 +316,9 @@ func TestInitialChunkCacheExclusiveAndCleared(t *testing.T) {
 	node.next = 123
 	sc := scratch{stack: a}
 	sc.fnState.regUser[0] = sc.stack.id(node)
-	sc.transient.tmpRoots = []*elem{node}
+	sc.transient.tmpRoots = []nodeID{a.id(node)}
 	sc.cacheInitialStackChunk()
-	if sc.fnState.regUser[0] != nilNodeID || sc.transient.tmpRoots[0] != nil || a.head != nil || a.first != nil {
+	if sc.fnState.regUser[0] != nilNodeID || len(sc.transient.tmpRoots) != 0 || a.head != nil || a.first != nil {
 		t.Fatal("return retained owner links")
 	}
 	b.cacheInitialChunk()

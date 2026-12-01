@@ -27,7 +27,7 @@ func TestStageMixedCallSpillsARM64(t *testing.T) {
 	f.pinned = maskOf(X0)
 	values := [...]*elem{vector, high, left, right, deferred, live}
 	original := [...]storage{vector.st, high.st, left.st, right.st, deferred.st, live.st}
-	below := [...]*elem{vector, high, deferred}
+	below := [...]nodeID{f.s.id(vector), f.s.id(high), f.s.id(deferred)}
 	wantSlots := [...]uint32{11, 10, 13, 14}
 
 	allocs := testing.AllocsPerRun(100, func() {
@@ -88,7 +88,7 @@ func TestStageMixedCallCanonicalSlotsARM64(t *testing.T) {
 		if alias {
 			arg.st = storage{kind: stSlot, typ: mtF64, aux: 0}
 		}
-		f.stageFlushSpills(3, []*elem{scalar, vector})
+		f.stageFlushSpills(3, []nodeID{f.s.id(scalar), f.s.id(vector)})
 		if scalar.st.aux != 0 || vector.st.aux != 1 {
 			t.Fatal("canonical roots moved")
 		}
@@ -115,7 +115,7 @@ func TestStageMixedCallConsumedDeferredSlotsARM64(t *testing.T) {
 	arg := f.s.back()
 	f.materialize(arg)
 	before := f.a.Len()
-	f.stageFlushSpills(2, []*elem{left, right})
+	f.stageFlushSpills(2, []nodeID{f.s.id(left), f.s.id(right)})
 	if f.a.Len() != before || f.maxSpill != 2 {
 		t.Fatal("consumed deferred children were relocated")
 	}

@@ -144,11 +144,11 @@ func TestPureIntegerIfConditionMovePreservesArenaTrees(t *testing.T) {
 	}
 	f.s.moveValentBlockToTop(id)
 	roots := f.rootsBottomToTop()
-	if len(roots) != 4098 || roots[0] != prefix || roots[len(roots)-1] != condition || condition.st.cval != children || f.s.pendingDeferred != pending {
+	if len(roots) != 4098 || f.s.node(roots[0]) != prefix || f.s.node(roots[len(roots)-1]) != condition || condition.st.cval != children || f.s.pendingDeferred != pending {
 		t.Fatal("moving condition lost its tree, caller prefix or arena identity")
 	}
 	for i := range 4096 {
-		if roots[i+1].st.cval != int64(i) {
+		if f.s.node(roots[i+1]).st.cval != int64(i) {
 			t.Fatalf("arm %d was reordered", i)
 		}
 	}

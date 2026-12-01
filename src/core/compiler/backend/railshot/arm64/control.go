@@ -891,21 +891,21 @@ func (f *fn) depth() int {
 
 // rootsBottomToTop returns the logical operands in bottom-to-top order.
 // The returned scratch slice is valid only until the next helper using f.scratchState().tmpRoots.
-func (f *fn) rootsBottomToTop() []*elem {
-	rs := f.scratchState().tmpRoots[:0]
-	for cur := f.s.prev(f.s.head); cur != f.s.head; cur = f.s.prev(f.s.baseOfValentBlock(cur)) {
-		rs = append(rs, cur)
+func (f *fn) rootsBottomToTop() []nodeID {
+	roots := f.scratchState().tmpRoots[:0]
+	for id := f.s.head.prev; id != sentinelNodeID; {
+		roots = append(roots, id)
+		id = f.s.baseOfValentBlock(f.s.node(id)).prev
 	}
-	for i, j := 0, len(rs)-1; i < j; i, j = i+1, j-1 {
-		rs[i], rs[j] = rs[j], rs[i]
-	}
-	f.scratchState().tmpRoots = rs
-	return rs
+	slices.Reverse(roots)
+	f.scratchState().tmpRoots = roots
+	return roots
 }
 
-func (f *fn) logicalTypes(roots []*elem) []machineType {
+func (f *fn) logicalTypes(roots []nodeID) []machineType {
 	types := f.scratchState().tmpTypes[:0]
-	for _, root := range roots {
+	for _, id := range roots {
+		root := f.s.node(id)
 		types = append(types, rootMachineType(root))
 	}
 	f.scratchState().tmpTypes = types
@@ -921,9 +921,10 @@ func slotOfLogicalTypes(types []machineType, logical int) int {
 
 func (f *fn) currentLogicalTypes() []machineType { return f.logicalTypes(f.rootsBottomToTop()) }
 
-func gcRootFlags(roots []*elem) []bool {
+func (f *fn) gcRootFlags(roots []nodeID) []bool {
 	var flags []bool
-	for i, root := range roots {
+	for i, id := range roots {
+		root := f.s.node(id)
 		if root.elemKind() != ekValue || !root.st.hasGCRoot() {
 			continue
 		}
@@ -944,7 +945,8 @@ func (f *fn) captureGCFrameShape(fr *ctrlFrame) {
 		return
 	}
 	var flags []bool
-	for i, root := range roots[:fr.height+fr.paramN] {
+	for i, id := range roots[:fr.height+fr.paramN] {
+		root := f.s.node(id)
 		if root.elemKind() != ekValue || !root.st.hasGCRoot() {
 			continue
 		}
@@ -971,7 +973,8 @@ func (f *fn) recordGCBranchResults(fr *ctrlFrame, n int) {
 	if n > len(roots) {
 		return
 	}
-	for i, root := range roots[len(roots)-n:] {
+	for i, id := range roots[len(roots)-n:] {
+		root := f.s.node(id)
 		if root.elemKind() != ekValue || !root.st.hasGCRoot() {
 			continue
 		}
@@ -1052,7 +1055,8 @@ func (f *fn) flush() {
 	var gcRoots []bool
 	if f.tracksGCFrameRoots() {
 		gcRoots = f.scratchState().tmpGCRoots[:0]
-		for _, root := range roots {
+		for _, id := range roots {
+			root := f.s.node(id)
 			gcRoots = append(gcRoots, root.elemKind() == ekValue && root.st.hasGCRoot())
 		}
 		f.scratchState().tmpGCRoots = gcRoots
@@ -1066,7 +1070,8 @@ func (f *fn) flush() {
 	f.spillFloor = max(oldFloor, slotsOfTypes(f.scratchState().tmpFlushTypes))
 	types := f.scratchState().tmpTypes[:0]
 	slot := 0
-	for _, root := range roots {
+	for _, id := range roots {
+		root := f.s.node(id)
 		typ := rootMachineType(root)
 		if typ == mtCustom {
 			panic("custom value cannot cross a control-flow or ordinary call boundary")
@@ -1113,13 +1118,14 @@ func (f *fn) flush() {
 // flushWideStack stages wide or overlapping operand stacks in a disjoint frame
 // range before copying them to canonical slots. Existing spilled roots and
 // deferred children must survive earlier canonical stores.
-func (f *fn) flushWideStack(roots []*elem, gcRoots []bool) bool {
+func (f *fn) flushWideStack(roots []nodeID, gcRoots []bool) bool {
 	const wideFlushSlots = 64
 
 	types := f.scratchState().tmpFlushTypes[:0]
 	total := 0
 	needsStage := false
-	for _, root := range roots {
+	for _, id := range roots {
+		root := f.s.node(id)
 		typ := rootMachineType(root)
 		types = append(types, typ)
 		if root.elemKind() == ekValue && root.st.kind == stSlot && root.st.slotIndex() < total ||
@@ -1145,7 +1151,8 @@ func (f *fn) flushWideStack(roots []*elem, gcRoots []bool) bool {
 	f.spillFloor = stageEnd
 
 	slot := stageBase
-	for i, root := range roots {
+	for i, id := range roots {
+		root := f.s.node(id)
 		if diagnosticsEnabled {
 			f.stats.addFlushRoot(root.elemKind() == ekDeferred)
 		}
@@ -1200,7 +1207,8 @@ func (f *fn) setDepth(l int) {
 	if f.tracksGCFrameRoots() {
 		gcRoots = f.scratchState().tmpGCRoots[:0]
 	}
-	for _, root := range roots[:l] {
+	for _, id := range roots[:l] {
+		root := f.s.node(id)
 		types = append(types, root.st.typ)
 		if gcRoots != nil {
 			gcRoots = append(gcRoots, root.elemKind() == ekValue && root.st.hasGCRoot())

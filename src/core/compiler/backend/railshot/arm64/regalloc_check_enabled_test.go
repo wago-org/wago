@@ -26,7 +26,7 @@ func TestRegallocCheckRejectsWrongReloadDespiteMatchingOwner(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack()}
 	a := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 3})
 	b := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 4})
-	f.checkBeginFlush([]*elem{a, b})
+	f.checkBeginFlush([]nodeID{f.s.id(a), f.s.id(b)})
 	// Model the bug at the machine-effect seam: metadata names a, but the load
 	// reads b's slot. Matching allocator ownership must not bless that value.
 	f.ld64(X8, SP, f.spillOff(4))
@@ -39,7 +39,7 @@ func TestRegallocCheckRejectsCanonicalOverwrite(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack()}
 	a := f.pushReg(X8, mtI64)
 	b := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 0})
-	f.checkBeginFlush([]*elem{a, b})
+	f.checkBeginFlush([]nodeID{f.s.id(a), f.s.id(b)})
 	// The old canonicalization family wrote an earlier root over a later root's
 	// spill. Neither root's allocator metadata changes at this machine store.
 	f.st64(SP, f.spillOff(0), X8)
@@ -75,7 +75,7 @@ func TestRegallocCheckStagedCopyDoesNotReseed(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack()}
 	a := f.pushReg(X8, mtI64)
 	b := f.pushReg(X9, mtI64)
-	f.checkBeginFlush([]*elem{a, b})
+	f.checkBeginFlush([]nodeID{f.s.id(a), f.s.id(b)})
 	f.st64(SP, f.spillOff(10), X8)
 	f.st64(SP, f.spillOff(11), X8) // controlled fault: second staging slot receives a, not b
 	f.moveSlots(10, 0, 2)
@@ -87,7 +87,7 @@ func TestRegallocCheckProtectsSuffixAtWindowExit(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack()}
 	prefix := f.pushReg(X8, mtI64)
 	f.pushReg(X0, mtI64)
-	f.checkBeginFlush([]*elem{prefix})
+	f.checkBeginFlush([]nodeID{f.s.id(prefix)})
 	f.st64(SP, f.spillOff(0), X8)
 	f.ld64(X0, SP, f.spillOff(0)) // fault: scratch reuses the still-live condition register without restoring it
 	requireAllocationFailure(t, "live suffix", func() { f.checkEndFlush() })

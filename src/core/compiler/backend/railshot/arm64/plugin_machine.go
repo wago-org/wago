@@ -289,7 +289,7 @@ func (f *fn) emitPluginARM64(lowering *plugincodegen.Lowering, inputWidths []int
 	roots := f.rootsBottomToTop()
 	ctx := &pluginARM64Context{f: f, paramSlots: make([]int, paramCount), paramWidth: inputWidths, output: regNone}
 	for i := range ctx.paramSlots {
-		e := roots[base+i]
+		e := f.s.node(roots[base+i])
 		if e.elemKind() != ekValue || e.st.kind != stSlot || e.st.typ != mtI32 {
 			return fmt.Errorf("arm64 plugin input %d is not a canonical i32 slot", i)
 		}
@@ -324,14 +324,18 @@ func (f *fn) emitPluginARM64Custom(lowering *plugincodegen.Lowering, inputWidths
 	if len(customInputs) != paramCount {
 		return fmt.Errorf("arm64 plugin custom signature has %d inputs, want %d", len(customInputs), paramCount)
 	}
-	roots := append([]*elem(nil), f.rootsBottomToTop()...)
+	roots := f.rootsBottomToTop()
 	if len(roots) < paramCount {
 		return fmt.Errorf("arm64 plugin lowering has %d stack argument(s), want %d", len(roots), paramCount)
 	}
 	base := len(roots) - paramCount
+	params := make([]*elem, paramCount)
+	for i, id := range roots[base:] {
+		params[i] = f.s.node(id)
+	}
 	ctx := &pluginARM64Context{
 		f: f, paramSlots: make([]int, paramCount), paramWidth: inputWidths,
-		paramElems: roots[base:], paramCustom: customInputs, customRead: make([]bool, paramCount),
+		paramElems: params, paramCustom: customInputs, customRead: make([]bool, paramCount),
 		output: regNone, customOutput: customOutput,
 	}
 	for i, typ := range customInputs {

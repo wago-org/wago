@@ -26,7 +26,7 @@ func (f *fn) canDeferInlineTailTrap(index uint32) bool {
 	if params == 0 || len(roots) < params {
 		return false
 	}
-	start := f.s.baseOfValentBlock(roots[len(roots)-params])
+	start := f.s.baseOfValentBlock(f.s.node(roots[len(roots)-params]))
 	inside, count, argTrap := false, 0, false
 	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
 		if e == start {

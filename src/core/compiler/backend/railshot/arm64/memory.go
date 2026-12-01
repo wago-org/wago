@@ -2015,7 +2015,7 @@ func (f *fn) dataDrop(r *wasm.Reader) error {
 func (f *fn) stageBulkOperands(targets [3]Reg) int {
 	roots := f.rootsBottomToTop()
 	d := len(roots)
-	args := [3]*elem{roots[d-3], roots[d-2], roots[d-1]}
+	args := [3]*elem{f.s.node(roots[d-3]), f.s.node(roots[d-2]), f.s.node(roots[d-1])}
 	belowSlots := slotsOfTypes(f.logicalTypes(roots[:d-3]))
 	var moves [3]regMove
 	var deferred [3]deferredArg

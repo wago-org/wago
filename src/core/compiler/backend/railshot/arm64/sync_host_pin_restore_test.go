@@ -106,11 +106,12 @@ func TestSyncHostResultSpillsPreserveRootMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	roots := f.rootsBottomToTop()
-	if len(roots) != 50 || !roots[0].st.hasGCRoot() || roots[1].st.hasGCRoot() {
+	if len(roots) != 50 || !f.s.node(roots[0]).st.hasGCRoot() || f.s.node(roots[1]).st.hasGCRoot() {
 		t.Fatal("host call changed live prefix roots")
 	}
 	spilledRoots := 0
-	for i, value := range roots[2:] {
+	for i, id := range roots[2:] {
+		value := f.s.node(id)
 		want := i%3 == 0
 		if value.st.hasGCRoot() != want {
 			t.Fatalf("result %d root=%t want %t", i, value.st.hasGCRoot(), want)

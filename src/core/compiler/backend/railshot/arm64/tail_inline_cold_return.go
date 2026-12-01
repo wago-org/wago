@@ -30,7 +30,8 @@ func (f *fn) tryInlineColdReturn(r *wasm.Reader) (bool, error) {
 			return false, nil
 		}
 	}
-	for _, root := range f.rootsBottomToTop() {
+	for _, id := range f.rootsBottomToTop() {
+		root := f.s.node(id)
 		if root != condition && (root.elemKind() != ekValue || root.st.kind != stSlot) {
 			return false, nil
 		}

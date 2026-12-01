@@ -39,7 +39,7 @@ func TestRegallocCheckSeedsSemanticResultWidths(t *testing.T) {
 				f.pushUnOp(tc.op, tc.typ)
 			}
 			root := f.s.back()
-			f.checkBeginFlush([]*elem{root})
+			f.checkBeginFlush([]nodeID{f.s.id(root)})
 			defer f.a.ObserveRegalloc(nil)
 			if got := len(f.allocationCheck.values[root]); got != tc.want {
 				t.Errorf("result identity = %d bytes, want %d", got, tc.want)

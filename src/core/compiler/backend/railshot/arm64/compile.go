@@ -560,7 +560,7 @@ func (f *fn) opt(option optimization.Option) bool {
 type transient struct {
 	inlineBasePool    map[int]int
 	endsPool          [][]uint32
-	tmpRoots          []*elem
+	tmpRoots          []nodeID
 	tmpTypes          []machineType
 	tmpTypes2         []machineType
 	tmpGCRoots        []bool
@@ -1273,7 +1273,7 @@ func (sc *scratch) clearNodeReferences() {
 	clear(sc.fnState.regUser[:])
 	clear(sc.fnState.fregUser[:])
 	sc.fnState.guardedNonzeroDivisor = nil
-	clear(sc.transient.tmpRoots[:cap(sc.transient.tmpRoots)])
+	sc.transient.tmpRoots = sc.transient.tmpRoots[:0]
 	clear(sc.transient.tmpDeferred[:cap(sc.transient.tmpDeferred)])
 }
 

@@ -604,7 +604,7 @@ func (f *fn) emitTailRegisterJump(ft *wasm.CompType, emitJump func()) {
 	if len(roots) < p {
 		panic("arm64 tail call operand underflow")
 	}
-	srcSlot := tailArgumentStartSlot(roots, p)
+	srcSlot := f.tailArgumentStartSlot(roots, p)
 	f.flush()
 	f.storePinnedGlobals(false)
 	f.storeModuleGlobals(X16)
@@ -631,7 +631,7 @@ func (f *fn) emitTailWrapperToRegisterJump(ft *wasm.CompType, emitJump func()) {
 	if len(roots) < p {
 		panic("arm64 tail wrapper-to-register operand underflow")
 	}
-	srcSlot := tailArgumentStartSlot(roots, p)
+	srcSlot := f.tailArgumentStartSlot(roots, p)
 	f.flush()
 	f.storePinnedGlobals(false)
 	f.storeModuleGlobals(X16)
@@ -700,7 +700,7 @@ func (f *fn) emitTailWrapperJump(ft *wasm.CompType, emitJump func()) {
 	if len(roots) < p {
 		panic("arm64 tail wrapper operand underflow")
 	}
-	srcSlot := tailArgumentStartSlot(roots, p)
+	srcSlot := f.tailArgumentStartSlot(roots, p)
 	f.flush()
 	f.storePinnedGlobals(false)
 	f.storeModuleGlobals(X16)
@@ -776,7 +776,7 @@ func (f *fn) emitTailDynamicImportJump(ft *wasm.CompType, b ImportBinding) error
 	if len(roots) < p {
 		panic("arm64 cross-tail operand underflow")
 	}
-	srcSlot := tailArgumentStartSlot(roots, p)
+	srcSlot := f.tailArgumentStartSlot(roots, p)
 	f.flush()
 	f.storePinnedGlobals(false)
 	f.storeModuleGlobals(X16)
@@ -986,8 +986,9 @@ func (f *fn) returnCallRefType(typeIdx uint32) error {
 
 	roots := f.rootsBottomToTop()
 	types := make([]machineType, len(roots))
-	gcRoots := gcRootFlags(roots)
-	for i, root := range roots {
+	gcRoots := f.gcRootFlags(roots)
+	for i, id := range roots {
+		root := f.s.node(id)
 		types[i] = rootMachineType(root)
 	}
 	f.pinned = f.pinned.add(code).add(home).add(targetContext)
@@ -1045,7 +1046,7 @@ func (f *fn) returnCallRefType(typeIdx uint32) error {
 func (f *fn) emitTailDescriptorWrapperJump(ft *wasm.CompType) {
 	p := len(ft.Params)
 	roots := f.rootsBottomToTop()
-	srcSlot := tailArgumentStartSlot(roots, p)
+	srcSlot := f.tailArgumentStartSlot(roots, p)
 	f.flush()
 	f.storePinnedGlobals(false)
 	f.storeModuleGlobals(X16)
@@ -1410,12 +1411,13 @@ func (f *fn) syncHostLoadV128(dst, base Reg, disp int32) {
 	f.a.VMovdquLoadDisp(dst, addr, off)
 }
 
-func (f *fn) gcFramePrefixRoots(roots []*elem, n int) []bool {
+func (f *fn) gcFramePrefixRoots(roots []nodeID, n int) []bool {
 	if !f.tracksGCFrameRoots() || n <= 0 {
 		return nil
 	}
 	flags := f.scratchState().tmpGCRoots2[:0]
-	for _, root := range roots[:n] {
+	for _, id := range roots[:n] {
+		root := f.s.node(id)
 		flags = append(flags, root.elemKind() == ekValue && root.st.hasGCRoot())
 	}
 	f.scratchState().tmpGCRoots2 = flags
@@ -1488,7 +1490,8 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	types := f.scratchState().tmpTypes[:0]
 	slotOf := f.scratchState().tmpStackSlots[:0]
 	slotTop := 0
-	for _, root := range roots {
+	for _, id := range roots {
+		root := f.s.node(id)
 		typ := root.st.typ
 		if root.elemKind() == ekDeferred && root.st.typ != mtNone {
 			typ = root.st.typ
@@ -1508,21 +1511,21 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	if atomicFast {
 		offsetSlot := d - 1
 		if atomicWait && p == 5 {
-			index := roots[d-1].st
+			index := f.s.node(roots[d-1]).st
 			atomicFast = index.kind == stConst && uint64(index.cval) <= 0xffffffff
 			atomicIndex = uint32(index.cval)
 			offsetSlot--
 		}
-		offset := roots[offsetSlot].st
+		offset := f.s.node(roots[offsetSlot]).st
 		atomicOffset = uint64(offset.cval)
 		atomicFast = atomicFast && offset.kind == stConst && f.memoryShared(atomicIndex) &&
 			(atomicWait || atomicOffset <= 0xffffffff)
 	}
 	growFast := uint32(importIdx) == shared.AtomicWaitDispatchBit|shared.AtomicHelperMemoryGrow &&
-		(p == 1 || p == 2) && roots[d-p].st.kind != stConst
+		(p == 1 || p == 2) && f.s.node(roots[d-p]).st.kind != stConst
 	growIndex := uint32(0)
 	if growFast && p == 2 {
-		index := roots[d-1].st
+		index := f.s.node(roots[d-1]).st
 		growFast = index.kind == stConst
 		growIndex = uint32(index.cval)
 	}
@@ -1935,7 +1938,7 @@ func (f *fn) emitDynamicHostOrCrossInstance(b ImportBinding, ft *wasm.CompType) 
 	}
 	roots := f.rootsBottomToTop()
 	types := append([]machineType(nil), f.logicalTypes(roots)...)
-	rootFlags := gcRootFlags(roots)
+	rootFlags := f.gcRootFlags(roots)
 	if f.emitGuardedNativeImportCall(ft, roots, types) {
 		f.stats.call(callKindImportDispatch)
 		return nil
@@ -1969,7 +1972,7 @@ func (f *fn) emitDynamicHostOrCrossInstance(b ImportBinding, ft *wasm.CompType) 
 	}
 	f.flush()
 	resultTypes := append([]machineType(nil), f.logicalTypes(f.rootsBottomToTop())...)
-	resultFlags := gcRootFlags(f.rootsBottomToTop())
+	resultFlags := f.gcRootFlags(f.rootsBottomToTop())
 	fastLocals := append([]localDef(nil), f.locals...)
 	done := f.a.Branch()
 	f.patchBranch19(slow, f.a.Len())
@@ -2037,13 +2040,13 @@ func (f *fn) emitDynamicHostOrCrossInstance(b ImportBinding, ft *wasm.CompType) 
 // emitGuardedNativeImportCall is reachable only inside the entry-guarded body.
 // Its immutable native tag excludes Go/foreign dispatch for every import alias.
 // This emitter canonicalizes older values; native leaves preserve their pins.
-func (f *fn) emitGuardedNativeImportCall(ft *wasm.CompType, roots []*elem, types []machineType) bool {
+func (f *fn) emitGuardedNativeImportCall(ft *wasm.CompType, roots []nodeID, types []machineType) bool {
 	if !f.cacheNativeImportTarget || f.sc == nil || !f.sc.nativeImportFast {
 		return false
 	}
 	p := len(ft.Params)
 	argSlot := slotsOfTypes(types[:len(types)-p])
-	directArg := f.threadedMemory0 && p == 1 && f.pinned == 0 && len(f.intervalLast) == 0 && f.pinnedLocalMask&((1<<18)-1) == 0 && nativeSharedArgPrefixSafe(roots) && os.Getenv("WAGO_ARM64_SHARED_IMPORT_ARG_REG") != "0"
+	directArg := f.threadedMemory0 && p == 1 && f.pinned == 0 && len(f.intervalLast) == 0 && f.pinnedLocalMask&((1<<18)-1) == 0 && f.nativeSharedArgPrefixSafe(roots) && os.Getenv("WAGO_ARM64_SHARED_IMPORT_ARG_REG") != "0"
 	var arg Reg
 	var owned bool
 	savedPinned := f.pinned
@@ -2128,7 +2131,8 @@ func (f *fn) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) error {
 	types := f.scratchState().tmpTypes[:0]
 	slotOf := f.scratchState().tmpStackSlots[:0]
 	slotTop := 0
-	for _, root := range roots {
+	for _, id := range roots {
+		root := f.s.node(id)
 		typ := root.st.typ
 		if root.elemKind() == ekDeferred && root.st.typ != mtNone {
 			typ = root.st.typ
@@ -2461,7 +2465,8 @@ func (f *fn) prepareGCFrameCallsite(paramCount int) ([]uint32, bool) {
 	}
 	hidden := len(roots) - paramCount
 	slot := 0
-	for i, root := range roots {
+	for i, id := range roots {
+		root := f.s.node(id)
 		if i < hidden && root.elemKind() == ekValue && root.st.hasGCRoot() {
 			off := f.spillOff(slot)
 			if off < 0 {
@@ -2513,7 +2518,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	moves := f.scratchState().tmpMoves[:0]
 	deferred := f.scratchState().tmpDeferred[:0]
 	for i := 0; i < p; i++ {
-		root := argRoots[i]
+		root := f.s.node(argRoots[i])
 		if f.opt(optBorrowedRegisterArgs) && (ft.Params[i] == wasm.I32 || ft.Params[i] == wasm.I64) {
 			if _, _, _, ok := f.pinnedImmediateCallArgument(root); ok {
 				deferred = append(deferred, deferredArg{target: intArgRegs[i], root: root})
@@ -2550,7 +2555,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	}
 	if p > 0 {
 		f.stats.addCallFlush()
-		f.flushBelow(argRoots[0]) // operands below the args → canonical slots
+		f.flushBelow(f.s.node(argRoots[0])) // operands below the args → canonical slots
 	} else {
 		f.stats.addCallFlush()
 		f.flush()
@@ -2747,7 +2752,7 @@ func (f *fn) emitMixedRegisterCall(localIdx int, ft *wasm.CompType) {
 }
 
 // stageFlushSpills protects sources from the canonical stores in flushBelow.
-func (f *fn) stageFlushSpills(belowSlots int, belowRoots []*elem) {
+func (f *fn) stageFlushSpills(belowSlots int, belowRoots []nodeID) {
 	if belowSlots == 0 {
 		return
 	}
@@ -2757,10 +2762,13 @@ func (f *fn) stageFlushSpills(belowSlots int, belowRoots []*elem) {
 		rootIndex := 0
 		canonicalSlot := 0
 		overlaps := false
-		for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
+		for next := f.s.head.next; next != sentinelNodeID; {
+			id := next
+			e := f.s.node(id)
+			next = e.next
 			canonical := false
 			destination := -1
-			if rootIndex < len(belowRoots) && e == belowRoots[rootIndex] {
+			if rootIndex < len(belowRoots) && id == belowRoots[rootIndex] {
 				destination = canonicalSlot
 				canonical = e.elemKind() == ekValue && e.st.kind == stSlot && e.st.slotIndex() == canonicalSlot
 				canonicalSlot += rootMachineType(e).stackSlots()
@@ -2806,10 +2814,10 @@ func (f *fn) stageFlushSpills(belowSlots int, belowRoots []*elem) {
 // When every overlapping source is a complete prefix root at or below its own
 // destination, copy backwards directly to canonical homes. Each write then lies
 // above all earlier sources; no temporary spill range or second copy is needed.
-func (f *fn) canonicalizeFlushSpills(slot int, roots []*elem) {
+func (f *fn) canonicalizeFlushSpills(slot int, roots []nodeID) {
 	limit := slot
 	for i := len(roots) - 1; i >= 0; i-- {
-		root := roots[i]
+		root := f.s.node(roots[i])
 		width := rootMachineType(root).stackSlots()
 		slot -= width
 		if root.elemKind() != ekValue || root.st.kind != stSlot {
@@ -2867,7 +2875,7 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 	gp, fp := 0, 0
 	for i, t := range ft.Params {
 		mt := mtOf(t)
-		root := argRoots[i]
+		root := f.s.node(argRoots[i])
 		if mt.isFloat() {
 			target := fpArgRegs[fp]
 			if root.elemKind() == ekValue && root.st.kind == stLocalReg {
@@ -2911,7 +2919,7 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 	}
 	if p > 0 {
 		f.stats.addCallFlush()
-		f.flushBelow(argRoots[0])
+		f.flushBelow(f.s.node(argRoots[0]))
 	} else {
 		f.stageFlushSpills(belowSlots, allRoots[:d-p])
 		f.stats.addCallFlush()
@@ -3185,9 +3193,10 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		types := make([]machineType, len(roots))
 		var gcRoots []bool
 		if f.tracksGCFrameRoots() {
-			gcRoots = gcRootFlags(roots)
+			gcRoots = f.gcRootFlags(roots)
 		}
-		for i, root := range roots {
+		for i, id := range roots {
+			root := f.s.node(id)
 			types[i] = rootMachineType(root)
 		}
 		f.pinned = f.pinned.add(code).add(home).add(targetContext)
@@ -3346,8 +3355,9 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		// wrapper path; at run time only one branch executes.
 		roots := f.rootsBottomToTop()
 		types := make([]machineType, len(roots))
-		gcRoots := gcRootFlags(roots)
-		for i, root := range roots {
+		gcRoots := f.gcRootFlags(roots)
+		for i, id := range roots {
+			root := f.s.node(id)
 			types[i] = root.st.typ
 			if root.elemKind() == ekDeferred && root.st.typ != mtNone {
 				types[i] = root.st.typ
@@ -3431,7 +3441,8 @@ func (f *fn) emitIndirectCallHomeAware(ft *wasm.CompType, homeReg, targetContext
 	types := f.scratchState().tmpTypes[:0]
 	slotOf := f.scratchState().tmpStackSlots[:0]
 	slotTop := 0
-	for _, root := range roots {
+	for _, id := range roots {
+		root := f.s.node(id)
 		typ := root.st.typ
 		if root.elemKind() == ekDeferred && root.st.typ != mtNone {
 			typ = root.st.typ
@@ -3567,7 +3578,8 @@ func (f *fn) emitWrapperCall(ft *wasm.CompType, emitCall func()) {
 	types := f.scratchState().tmpTypes[:0]
 	slotOf := f.scratchState().tmpStackSlots[:0]
 	slotTop := 0
-	for _, root := range roots {
+	for _, id := range roots {
+		root := f.s.node(id)
 		typ := root.st.typ
 		if root.elemKind() == ekDeferred && root.st.typ != mtNone {
 			typ = root.st.typ
@@ -3870,18 +3882,20 @@ func (f *fn) preserveNativeImportLocals(nativeCandidate bool) bool {
 }
 
 // Keep source trap/load order and reject overlapping noncanonical homes.
-func nativeSharedArgPrefixSafe(roots []*elem) bool {
+func (f *fn) nativeSharedArgPrefixSafe(roots []nodeID) bool {
 	const params = 1
 	if params < 1 || params > 2 || len(roots) < params || len(roots) > len(intArgRegs) {
 		return false
 	}
-	for i, root := range roots[:len(roots)-params] {
+	for i, id := range roots[:len(roots)-params] {
+		root := f.s.node(id)
 		plain := root.st.kind == stLocalReg || root.st.kind == stConst || root.st.kind == stSlot && root.st.slotIndex() == i
 		if root.elemKind() != ekValue || !plain || root.st.typ != mtI32 && root.st.typ != mtI64 {
 			return false
 		}
 	}
-	for i, root := range roots[len(roots)-params:] {
+	for i, id := range roots[len(roots)-params:] {
+		root := f.s.node(id)
 		if root.elemKind() == ekValue && root.st.kind == stSlot && root.st.slotIndex() != len(roots)-params+i {
 			return false
 		}
@@ -3890,11 +3904,12 @@ func nativeSharedArgPrefixSafe(roots []*elem) bool {
 }
 
 // Compute the argument prefix before flush reuses the operand-root scratch.
-func tailArgumentStartSlot(roots []*elem, params int) int {
+func (f *fn) tailArgumentStartSlot(roots []nodeID, params int) int {
 	prefix := roots[:len(roots)-params]
 	// Every operand occupies one slot; v128 occupies one additional slot.
 	slot := len(prefix)
-	for _, root := range prefix {
+	for _, id := range prefix {
+		root := f.s.node(id)
 		if rootMachineType(root) == mtV128 {
 			slot++
 		}
