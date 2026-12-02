@@ -45,4 +45,10 @@ On Linux ARM64, run the zero-fill regression with WABT's `wat2wasm` on PATH. It 
 python3 check_zero_fill.py ./adapter.elf
 ```
 
+## Measurements on the 145 wasm.fyi workloads
+
+The standalone validator used Go 1.27.4 on AC-powered Linux ARM64 with one vCPU and 4 KiB pages. Against main at `5771e817f`, geometric mean decode-and-validate time fell from 47.23 to 39.87 µs. The paired per-workload estimate was −15.66% (95% interval −16.88% to −14.42%). Validation peak RSS fell from 3,120 to 2,488 KiB. Both validators ran with the public launcher's `GOMAXPROCS=1` and `GODEBUG=disablethp=1`.
+
+Across 580 fresh packed engine processes on the same corpus, peak RSS was 3,060 KiB for compilation, 3,044 KiB for instantiation, 3,048 KiB for the first invocation and 3,044 KiB for steady execution. PCRE2 produced all four peaks. All 145 workloads passed their scenario checks. RSS includes the full engine process and excludes the launcher.
+
 The Go linker patch includes portions of the Go toolchain under its BSD license in `GO-LICENSE.txt`. The wasmbench adapter carries its Apache license and attribution in `adapter/LICENSE` and `adapter/NOTICE`.
