@@ -184,6 +184,7 @@ const (
 // fn holds the per-function code-generation state — the port's equivalent of
 // WARP's Compiler/backend working set. One is created per compiled function.
 type fn struct {
+	privateZeroFillSites    []privateZeroFillSite
 	cacheImportDispatch     bool
 	sharedNativePins        bool
 	cacheNativeImportTarget bool
@@ -4311,6 +4312,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		f.collectProfileSources(0)
 	}
 	f.emitTrapStubs()
+	f.emitPrivateZeroFillStubs()
 	f.emitPhasePadding()
 	if err := f.patchFrameAdjusts(); err != nil {
 		return nil, nil, 0, err
@@ -5470,6 +5472,7 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, ha
 		f.collectProfileSources(internalOff)
 	}
 	f.emitTrapStubs()
+	f.emitPrivateZeroFillStubs()
 	f.emitPhasePadding()
 
 	f.elideRegisterOnlyFrame()

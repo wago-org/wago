@@ -2280,7 +2280,15 @@ func (f *fn) memoryFill(r *wasm.Reader) error {
 	}
 	f.absoluteBulkAddr(memoryIndex, X9, X11)
 	var zeroDone int
-	if privateZero {
+	var zeroSite privateZeroFillSite
+	outline := privateZero && !f.a.ReserveBranch19
+	if outline {
+		f.a.CmpImm64LSL12(X11, privateZeroFillThreshold)
+		short := f.a.Bcond(condB)
+		zeroSite.entry = f.a.Branch()
+		zeroSite.stores = f.a.Len()
+		f.patchBranch19(short, zeroSite.stores)
+	} else if privateZero {
 		zeroDone = f.emitPrivateZeroFill()
 	}
 
@@ -2311,7 +2319,10 @@ func (f *fn) memoryFill(r *wasm.Reader) error {
 	f.fillLoop(X9, X14, X11) // [X9..] = X14[7:0], X11 times
 	f.patchBranch26(skipFill, f.a.Len())
 	f.patchBranch19(fillDone, f.a.Len())
-	if privateZero {
+	if outline {
+		zeroSite.done = f.a.Len()
+		f.privateZeroFillSites = append(f.privateZeroFillSites, zeroSite)
+	} else if privateZero {
 		f.patchBranch26(zeroDone, f.a.Len())
 	}
 
@@ -2320,6 +2331,21 @@ func (f *fn) memoryFill(r *wasm.Reader) error {
 }
 
 const privateZeroFillThreshold = 256 << 10
+
+type privateZeroFillSite struct {
+	entry, stores, done int
+}
+
+// Keep page reclamation out of the normal fill's instruction stream.
+// A rejected reclaim returns to the byte stores with the inputs intact.
+func (f *fn) emitPrivateZeroFillStubs() {
+	for _, site := range f.privateZeroFillSites {
+		f.patchBranch26(site.entry, f.a.Len())
+		done := f.emitPrivateZeroFill()
+		f.patchBranch26(f.a.Branch(), site.stores)
+		f.patchBranch26(done, site.done)
+	}
+}
 
 func (f *fn) privateZeroFill(memory uint32) bool {
 	if goruntime.GOOS != "linux" || memory != 0 || f.m == nil || f.guardMode || f.interruptible ||
