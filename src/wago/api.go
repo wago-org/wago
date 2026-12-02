@@ -4661,14 +4661,8 @@ func (in *Instance) invokeCachedNumericEntry(export string, ic *invokeCache, arg
 	if guardedMemoryGrowEntry(in.c.InternalEntry[ic.li]) {
 		defer in.commitGuardedGrowth()
 	}
-	if len(args) != int(ic.paramSlots) {
-		return nil, fmt.Errorf("%s expects %d arg slot(s), got %d", export, ic.paramSlots, len(args))
-	}
-	if len(args) > len(in.serArgs)/8 {
-		return nil, fmt.Errorf("%s requires %d arg slot(s), instance buffer has %d", export, len(args), len(in.serArgs)/8)
-	}
-	if int(ic.resultSlots) > len(in.results)/8 {
-		return nil, fmt.Errorf("%s requires %d result slot(s), instance buffer has %d", export, ic.resultSlots, len(in.results)/8)
+	if len(args) != int(ic.paramSlots) || len(args) > len(in.serArgs)/8 || int(ic.resultSlots) > len(in.results)/8 {
+		return nil, in.cachedNumericArgumentError(export, ic, len(args))
 	}
 	copyPublicScalarSlotsByClass(nativeUint64Slots(in.serArgs), args, ic.slotWide[:ic.paramSlots], ic.paramWidthClass)
 	if len(in.hostLog) > 0 {
@@ -4677,16 +4671,7 @@ func (in *Instance) invokeCachedNumericEntry(export string, ic *invokeCache, arg
 	entry := in.base + uintptr(in.c.Entry[ic.li])
 	var err error
 	if hostScalar && (goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64") {
-		state := in.ensurePluginState()
-		if state.hostInvokeCache == nil {
-			state.hostInvokeCache = make([]*WasmFunc, in.invokeCacheSlotCount())
-		}
-		fn := state.hostInvokeCache[ic.slotIndex]
-		if fn == nil {
-			fn = &WasmFunc{in: in, export: export, entry: entry}
-			state.hostInvokeCache[ic.slotIndex] = fn
-		}
-		err = fn.callScalarHostPrepared()
+		err = in.callCachedScalarHost(export, entry, ic.slotIndex)
 	} else if in.syncMode && ic.entryMode == preparedEntryIsolated && ic.boundedWrapper {
 		err = in.callPreparedIsolated(entry, in.trap, reserved, true)
 	} else if in.syncMode {
@@ -4709,6 +4694,34 @@ func (in *Instance) invokeCachedNumericEntry(export string, ic *invokeCache, arg
 	out := in.resultVals[:ic.resultSlots]
 	copyPublicScalarSlotsByClass(out, nativeUint64Slots(in.results), ic.slotWide[ic.paramSlots:], ic.resultWidthClass)
 	return out, nil
+}
+
+//go:noinline
+func (in *Instance) cachedNumericArgumentError(export string, ic *invokeCache, argSlots int) error {
+	if argSlots != int(ic.paramSlots) {
+		return fmt.Errorf("%s expects %d arg slot(s), got %d", export, ic.paramSlots, argSlots)
+	}
+	if argSlots > len(in.serArgs)/8 {
+		return fmt.Errorf("%s requires %d arg slot(s), instance buffer has %d", export, argSlots, len(in.serArgs)/8)
+	}
+	if int(ic.resultSlots) > len(in.results)/8 {
+		return fmt.Errorf("%s requires %d result slot(s), instance buffer has %d", export, ic.resultSlots, len(in.results)/8)
+	}
+	return nil
+}
+
+//go:noinline
+func (in *Instance) callCachedScalarHost(export string, entry uintptr, slot uint8) error {
+	state := in.ensurePluginState()
+	if state.hostInvokeCache == nil {
+		state.hostInvokeCache = make([]*WasmFunc, in.invokeCacheSlotCount())
+	}
+	fn := state.hostInvokeCache[slot]
+	if fn == nil {
+		fn = &WasmFunc{in: in, export: export, entry: entry}
+		state.hostInvokeCache[slot] = fn
+	}
+	return fn.callScalarHostPrepared()
 }
 
 //go:noinline
