@@ -5377,50 +5377,33 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 		return nil, fmt.Errorf("no exported function %q", export)
 	}
 	if gfi < 0 {
-		return nil, fmt.Errorf("export %q function index %d out of range", export, gfi)
+		return nil, invokeExportIndexError(export, gfi)
 	}
 	if gfi < in.c.NumImports {
-		if gfi >= len(in.c.Imports) {
-			return nil, fmt.Errorf("export %q imported function index %d has no binding", export, gfi)
-		}
-		if ex, ok := railshotNativeFunctionAttachment(in, gfi); (!ok || ex == nil || ex.inst == nil) && (gfi >= len(in.syncHosts) || !in.syncHosts[gfi].callable()) {
-			return nil, fmt.Errorf("export %q is an imported function without a callable owner", export)
-		}
-		slot, index := in.nextInvokeCacheSlot()
-		*slot = invokeCache{export: export, valid: true, li: -1 - gfi, slotWide: slot.slotWide[:0], slotIndex: index}
-		return slot, nil
+		return in.fillImportedInvokeCache(export, gfi)
 	}
 	li := gfi - in.c.NumImports
 	if li < 0 || li >= len(in.c.Funcs) {
-		return nil, fmt.Errorf("export %q function index %d out of range", export, gfi)
+		return nil, invokeExportIndexError(export, gfi)
 	}
 	sig := in.c.Funcs[li]
-	paramSlots, err := valTypesSlots(sig.Params)
-	if err != nil {
-		return nil, fmt.Errorf("%s parameter slots: %w", export, err)
-	}
-	resultSlots, err := valTypesSlots(sig.Results)
-	if err != nil {
-		return nil, fmt.Errorf("%s result slots: %w", export, err)
-	}
-	const maxCachedSlots = int(^uint32(0) >> 1)
-	if paramSlots > maxCachedSlots || resultSlots > maxCachedSlots {
-		return nil, fmt.Errorf("%s signature has too many value slots to cache", export)
+	widths, paramSlots, paramWidthClass, resultWidthClass, hasRefParams, hasRefResults := smallInvokeSlotWidths(sig.Params, sig.Results)
+	resultSlots := len(widths) - paramSlots
+	if widths == nil {
+		var err error
+		paramSlots, resultSlots, err = invokeLargeSlotCounts(export, sig)
+		if err != nil {
+			return nil, err
+		}
 	}
 	slot, index := in.nextInvokeCacheSlot()
-	var widths []bool
-	var paramWidthClass, resultWidthClass scalarSlotWidthClass
-	var hasRefParams, hasRefResults bool
-	if cap(slot.slotWide) <= smallInvokeWidthSlots && paramSlots <= smallInvokeWidthSlots &&
-		resultSlots <= smallInvokeWidthSlots-paramSlots {
-		widths, paramWidthClass, resultWidthClass, hasRefParams, hasRefResults = smallInvokeSlotWidths(sig.Params, sig.Results)
-	} else {
-		widths = slot.slotWide[:0]
-		if cap(widths) < paramSlots+resultSlots {
-			widths = make([]bool, 0, paramSlots+resultSlots)
-		}
-		widths, paramWidthClass, hasRefParams = appendInvokeSlotWidths(widths, sig.Params)
+	if widths == nil {
+		widths, paramWidthClass, hasRefParams = appendInvokeSlotWidths(invokeWidthBacking(slot.slotWide, paramSlots+resultSlots), sig.Params)
 		widths, resultWidthClass, hasRefResults = appendInvokeSlotWidths(widths, sig.Results)
+	} else if cap(slot.slotWide) > smallInvokeWidthSlots {
+		backing := slot.slotWide[:len(widths)]
+		copy(backing, widths)
+		widths = backing
 	}
 	hasRefs := hasRefParams || hasRefResults
 	entryMode := preparedEntryGeneral
@@ -5488,6 +5471,48 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 		slot.directEntry = in.base + uintptr(internalEntryOffset(in.c.InternalEntry[slot.li]))
 	}
 	return slot, nil
+}
+
+//go:noinline
+func invokeExportIndexError(export string, index int) error {
+	return fmt.Errorf("export %q function index %d out of range", export, index)
+}
+
+//go:noinline
+func (in *Instance) fillImportedInvokeCache(export string, gfi int) (*invokeCache, error) {
+	if gfi >= len(in.c.Imports) {
+		return nil, fmt.Errorf("export %q imported function index %d has no binding", export, gfi)
+	}
+	if ex, ok := railshotNativeFunctionAttachment(in, gfi); (!ok || ex == nil || ex.inst == nil) && (gfi >= len(in.syncHosts) || !in.syncHosts[gfi].callable()) {
+		return nil, fmt.Errorf("export %q is an imported function without a callable owner", export)
+	}
+	slot, index := in.nextInvokeCacheSlot()
+	*slot = invokeCache{export: export, valid: true, li: -1 - gfi, slotWide: slot.slotWide[:0], slotIndex: index}
+	return slot, nil
+}
+
+//go:noinline
+func invokeLargeSlotCounts(export string, sig FuncSig) (int, int, error) {
+	paramSlots, err := valTypesSlots(sig.Params)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%s parameter slots: %w", export, err)
+	}
+	resultSlots, err := valTypesSlots(sig.Results)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%s result slots: %w", export, err)
+	}
+	const maxCachedSlots = int(^uint32(0) >> 1)
+	if paramSlots > maxCachedSlots || resultSlots > maxCachedSlots {
+		return 0, 0, fmt.Errorf("%s signature has too many value slots to cache", export)
+	}
+	return paramSlots, resultSlots, nil
+}
+
+func invokeWidthBacking(backing []bool, slots int) []bool {
+	if cap(backing) < slots {
+		return make([]bool, 0, slots)
+	}
+	return backing[:0]
 }
 
 // nextInvokeCacheSlot evicts the matching prepared host handle with its export.
@@ -5607,18 +5632,43 @@ var smallInvokeWidths = [1 << smallInvokeWidthSlots][smallInvokeWidthSlots]bool{
 	{true, true, true, true},
 }
 
-func smallInvokeSlotWidths(params, results []ValType) ([]bool, scalarSlotWidthClass, scalarSlotWidthClass, bool, bool) {
-	var scratch [smallInvokeWidthSlots]bool
-	widths, paramClass, paramRefs := appendInvokeSlotWidths(scratch[:0], params)
-	widths, resultClass, resultRefs := appendInvokeSlotWidths(widths, results)
-	var pattern uint
-	for i, wide := range widths {
-		if wide {
-			pattern |= 1 << uint(i)
+// smallInvokeSlotWidths computes counts and widths in one pass over the
+// signature. A nil slice signals that it needs the general backing path.
+func smallInvokeSlotWidths(params, results []ValType) ([]bool, int, scalarSlotWidthClass, scalarSlotWidthClass, bool, bool) {
+	if len(params) > smallInvokeWidthSlots || len(results) > smallInvokeWidthSlots-len(params) {
+		return nil, 0, 0, 0, false, false
+	}
+	paramBits, paramSlots, paramClass, paramRefs := invokeShortWidthGroup(params)
+	resultBits, resultSlots, resultClass, resultRefs := invokeShortWidthGroup(results)
+	n := paramSlots + resultSlots
+	if n > smallInvokeWidthSlots {
+		return nil, 0, 0, 0, false, false
+	}
+	return smallInvokeWidths[paramBits|(resultBits<<paramSlots)][:n:n], paramSlots, paramClass, resultClass, paramRefs, resultRefs
+}
+
+func invokeShortWidthGroup(types []ValType) (bits uint, slots int, class scalarSlotWidthClass, hasRefs bool) {
+	for _, typ := range types {
+		ref := isReferenceValType(typ)
+		hasRefs = hasRefs || ref
+		switch {
+		case typ == ValV128:
+			bits |= 3 << slots
+			slots += 2
+		case ref || typ == ValI64 || typ == ValF64:
+			bits |= 1 << slots
+			slots++
+		default:
+			slots++
 		}
 	}
-	n := len(widths)
-	return smallInvokeWidths[pattern][:n:n], paramClass, resultClass, paramRefs, resultRefs
+	switch {
+	case bits == (1<<slots)-1:
+		class = scalarSlotWide
+	case bits == 0:
+		class = scalarSlotNarrow
+	}
+	return
 }
 
 // appendInvokeSlotWidths emits the cache widths and summarizes the same
