@@ -5408,12 +5408,20 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 		return nil, fmt.Errorf("%s signature has too many value slots to cache", export)
 	}
 	slot, index := in.nextInvokeCacheSlot()
-	widths := slot.slotWide[:0]
-	if cap(widths) < paramSlots+resultSlots {
-		widths = make([]bool, 0, paramSlots+resultSlots)
+	var widths []bool
+	var paramWidthClass, resultWidthClass scalarSlotWidthClass
+	var hasRefParams, hasRefResults bool
+	if cap(slot.slotWide) <= smallInvokeWidthSlots && paramSlots <= smallInvokeWidthSlots &&
+		resultSlots <= smallInvokeWidthSlots-paramSlots {
+		widths, paramWidthClass, resultWidthClass, hasRefParams, hasRefResults = smallInvokeSlotWidths(sig.Params, sig.Results)
+	} else {
+		widths = slot.slotWide[:0]
+		if cap(widths) < paramSlots+resultSlots {
+			widths = make([]bool, 0, paramSlots+resultSlots)
+		}
+		widths, paramWidthClass, hasRefParams = appendInvokeSlotWidths(widths, sig.Params)
+		widths, resultWidthClass, hasRefResults = appendInvokeSlotWidths(widths, sig.Results)
 	}
-	widths, paramWidthClass, hasRefParams := appendInvokeSlotWidths(widths, sig.Params)
-	widths, resultWidthClass, hasRefResults := appendInvokeSlotWidths(widths, sig.Results)
 	hasRefs := hasRefParams || hasRefResults
 	entryMode := preparedEntryGeneral
 	directEntryMode := preparedEntryGeneral
@@ -5573,6 +5581,44 @@ func copyPublicScalarSlotsByClass(dst, values []uint64, wide []bool, class scala
 			dst[i] = bits
 		}
 	}
+}
+
+const smallInvokeWidthSlots = 4
+
+// All views of the shared table are read-only and capped at four slots.
+// A longer signature never reuses a view of this table. The cache keeps
+// reusing any larger private backing slice that a previous fill allocated.
+var smallInvokeWidths = [1 << smallInvokeWidthSlots][smallInvokeWidthSlots]bool{
+	{false, false, false, false},
+	{true, false, false, false},
+	{false, true, false, false},
+	{true, true, false, false},
+	{false, false, true, false},
+	{true, false, true, false},
+	{false, true, true, false},
+	{true, true, true, false},
+	{false, false, false, true},
+	{true, false, false, true},
+	{false, true, false, true},
+	{true, true, false, true},
+	{false, false, true, true},
+	{true, false, true, true},
+	{false, true, true, true},
+	{true, true, true, true},
+}
+
+func smallInvokeSlotWidths(params, results []ValType) ([]bool, scalarSlotWidthClass, scalarSlotWidthClass, bool, bool) {
+	var scratch [smallInvokeWidthSlots]bool
+	widths, paramClass, paramRefs := appendInvokeSlotWidths(scratch[:0], params)
+	widths, resultClass, resultRefs := appendInvokeSlotWidths(widths, results)
+	var pattern uint
+	for i, wide := range widths {
+		if wide {
+			pattern |= 1 << uint(i)
+		}
+	}
+	n := len(widths)
+	return smallInvokeWidths[pattern][:n:n], paramClass, resultClass, paramRefs, resultRefs
 }
 
 // appendInvokeSlotWidths emits the cache widths and summarizes the same
