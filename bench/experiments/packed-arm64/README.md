@@ -1,0 +1,48 @@
+# Packed ARM64 corpus adapter
+
+This experiment builds a standard Go 1.27.4 executable for the 145 core Wasm reactors in the wasm.fyi corpus. It includes the compiler's rolling file-backed code staging, a linker profile that places code and metadata used together near each other, and a Linux executable entry point for its page plan.
+
+## Build and run
+
+From this directory, build the corpus adapter using the Wago checkout and the included wasmbench protocol and collector sources. Put `llvm-mc` and `llvm-objcopy` on PATH to assemble the Linux entry point.
+
+```sh
+python3 build.py ./adapter.elf
+```
+
+The source archive contains the 47 harness inputs listed in `inputs.json` plus their license and notice. Pass `--harness /path/to/wasmbench` to use a matching checkout. The builder checks the source fingerprints in `inputs.json`, builds the linker for the host, and cross-compiles the reactor for Linux ARM64. It applies the source and linker patches in a temporary directory. Dependency paths recorded in the executable are relative so two checkout locations can produce the same image.
+
+On Linux ARM64, supply the wasmbench JSON prepare message for a workload and the matching module. The driver passes the adapter a compact request and relays its JSON responses. The adapter checks the module digest and verifies the returned values or memory against the workload oracle.
+
+```sh
+python3 run.py ./adapter.elf prepare.json steady --artifact workload.wasm
+```
+
+The supported scenarios are `compile`, `instantiate`, `first-call` and `steady`. To integrate with another supervisor, use `request.encode` for standard input and `configure.process_environment` for the child environment. The latter reads the module length and its code and data section sizes. Measure the engine child when comparing against another engine.
+
+For standalone validation, build the validator and pass it the same prepare request. It checks the artifact digest, then times decoding and validation with one worker. Its Linux entry point limits read fault-around on read-only data.
+
+```sh
+python3 build.py --validator ./validator.elf
+python3 run.py ./validator.elf prepare.json validate --artifact workload.wasm
+```
+
+## Apply a measured page plan
+
+The default build installs the included plan after it checks the ELF layout. Use `python3 build.py --raw ./adapter.elf` to obtain an executable with an empty retirement table for calibration. A fitted plan supplies a layout fingerprint, `retire.json` for compiler stages, and `entry.json` for startup. With LLVM's `llvm-mc` and `llvm-objcopy` on PATH, seal the image before running it.
+
+```sh
+python3 seal.py ./adapter.elf /path/to/measured-plan ./adapter-packed
+```
+
+The seal checks allocated ELF sections against the profile, installs the bounded ranges, and assembles an entry point that initializes Linux userfaultfd registration before entering the Go runtime. The measured configuration uses 4 KiB pages and a kernel that supports its write-protect registration mode. A change to the linker, program layout, or compiled source requires checking the fit again.
+
+The launcher releases consumed input and emitted code pages in windows. For modules above 8 KiB and below 64 KiB it releases compiler image pages at backend entry and after emission. At 128 KiB and above, modules with substantial code keep the early emission pages until the midpoint cut. The private initializer path disables anonymous page reclamation for bulk zero fills after installing a file-backed linear memory view.
+
+On Linux ARM64, run the zero-fill regression with WABT's `wat2wasm` on PATH. It exercises fresh and reused instances, checks both ends of a 320 KiB fill, and verifies that nonzero file initializer bytes stay zero after the fill.
+
+```sh
+python3 check_zero_fill.py ./adapter.elf
+```
+
+The Go linker patch includes portions of the Go toolchain under its BSD license in `GO-LICENSE.txt`. The wasmbench adapter carries its Apache license and attribution in `adapter/LICENSE` and `adapter/NOTICE`.
