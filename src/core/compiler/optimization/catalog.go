@@ -56,7 +56,7 @@ func BindInverted(name string, value *bool) BindingSpec {
 }
 
 type binding struct {
-	definition Definition
+	definition *Definition
 	value      *bool
 	inverted   bool
 }
@@ -185,16 +185,23 @@ func NewBindingsWithOptions(arch string, specs ...OptionBindingSpec) *Bindings {
 }
 
 func allocateBindings(arch string) *Bindings {
-	definitions := ForArch(arch)
+	count := 0
+	for _, definition := range catalog {
+		if supports(definition, arch) {
+			count++
+		}
+	}
 	bindings := &Bindings{
 		arch:     arch,
-		entries:  make([]binding, len(definitions)),
-		before:   make([]bool, len(definitions)),
-		changed:  make([]int, len(definitions)),
+		entries:  make([]binding, 0, count),
+		before:   make([]bool, count),
+		changed:  make([]int, count),
 		revision: 1,
 	}
-	for index, definition := range definitions {
-		bindings.entries[index].definition = definition
+	for index := range catalog {
+		if supports(catalog[index], arch) {
+			bindings.entries = append(bindings.entries, binding{definition: &catalog[index]})
+		}
 	}
 	return bindings
 }
@@ -310,7 +317,7 @@ func (b *Bindings) infosLocked() []Info {
 		if entry.inverted {
 			on = !on
 		}
-		result[index] = info(entry.definition, on)
+		result[index] = info(*entry.definition, on)
 	}
 	return result
 }
