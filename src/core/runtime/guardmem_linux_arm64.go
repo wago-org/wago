@@ -213,6 +213,8 @@ func (j *JobMemory) rearmGuarded(linBytes, maxBytes int) error {
 	j.mem = unsafe.Slice(&j.mem[0], j.linOff+linBytes)
 	j.linLen = linBytes
 	clear(j.mem[j.linOff-basedataSize : j.linOff]) // basedata: match fresh-mmap zeroing
+	// A cached secondary memory may still name the previous instance's primary.
+	j.SetGuardOwner(linBase)
 	j.putGuardedSizeCaches(linBytes, maxBytes)
 	return nil
 }
