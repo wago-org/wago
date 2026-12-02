@@ -4073,21 +4073,18 @@ func (in *Instance) Invoke(export string, args ...uint64) ([]uint64, error) {
 				if !ic.valid || !sameExportName(ic.export, export) {
 					ic = in.findInvokeCache(export)
 				}
-				privateRefStore := in.refStore == nil || in.refStore.private
-				isolatedWrapper := ic != nil && invokePrivateEntryEnabled && preparedIsolatedEntryEnabled && ic.entryMode == preparedEntryIsolated
-				if ic != nil && (ic.directIntFast || preparedDirectFloatSupported && ic.directFloatFast || isolatedWrapper) && len(args) == int(ic.paramSlots) && privateRefStore && state.guestStorageBorrow.Load() == 0 && in.preparedFastStateValid() {
+				if ic != nil && ic.numericRoute != cachedNumericUnavailable && len(args) == int(ic.paramSlots) &&
+					(in.refStore == nil || in.refStore.private) && state.guestStorageBorrow.Load() == 0 && in.preparedFastStateValid() {
 					var out []uint64
 					var err error
-					if ic.directI32Fast && len(args) == 1 {
+					switch ic.numericRoute {
+					case cachedNumericI32:
 						out, err = in.invokeCachedDirectI32ToI32(ic, args[0])
-					} else if ic.directIntFast || preparedDirectFloatSupported && ic.directFloatFast {
-						entry := ic.directEntry
-						if ic.directIntFast && len(args) == 1 && ic.resultSlots <= 1 {
-							out, err = in.invokeCachedDirectInt1(ic, entry, args[0])
-						} else {
-							out, err = in.invokeCachedDirectNumeric(ic, entry, args)
-						}
-					} else {
+					case cachedNumericInteger1:
+						out, err = in.invokeCachedDirectInt1(ic, ic.directEntry, args[0])
+					case cachedNumericRegisters:
+						out, err = in.invokeCachedDirectNumeric(ic, ic.directEntry, args)
+					default:
 						out, err = in.invokeCachedNumericEntry(export, ic, args, true, false)
 					}
 					in.endFastInvocation(state)
@@ -5460,7 +5457,6 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 		export:            export,
 		valid:             true,
 		directIntFast:     directIntFast,
-		directI32Fast:     directIntFast && bounded && paramSlots == 1 && resultSlots == 1 && scalarWideMask == 0 && !widths[paramSlots],
 		directFloatFast:   directFloatFast || directMixedFast,
 		directIntLight:    directIntFast && in.c.directPreparedLightAt(li),
 		directIntBounded:  directIntFast && bounded,
@@ -5482,6 +5478,18 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 	}
 	if slot.directIntFast || slot.directFloatFast {
 		slot.directEntry = in.base + uintptr(internalEntryOffset(in.c.InternalEntry[slot.li]))
+	}
+	// The route records only immutable entry eligibility. Invoke still checks
+	// argument arity and current resource ownership under the fast gate.
+	switch {
+	case directIntFast && bounded && paramSlots == 1 && resultSlots == 1 && scalarWideMask == 0 && !widths[paramSlots]:
+		slot.numericRoute = cachedNumericI32
+	case slot.directIntFast && paramSlots == 1 && resultSlots <= 1:
+		slot.numericRoute = cachedNumericInteger1
+	case slot.directIntFast || preparedDirectFloatSupported && slot.directFloatFast:
+		slot.numericRoute = cachedNumericRegisters
+	case invokePrivateEntryEnabled && preparedIsolatedEntryEnabled && entryMode == preparedEntryIsolated:
+		slot.numericRoute = cachedNumericWrapper
 	}
 	return slot, nil
 }
