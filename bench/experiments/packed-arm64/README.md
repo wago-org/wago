@@ -51,4 +51,15 @@ The standalone validator used Go 1.27.4 on AC-powered Linux ARM64 with one vCPU 
 
 Across 580 fresh packed engine processes on the same corpus, peak RSS was 3,060 KiB for compilation, 3,044 KiB for instantiation, 3,048 KiB for the first invocation and 3,044 KiB for steady execution. PCRE2 produced all four peaks. All 145 workloads passed their scenario checks. RSS includes the full engine process and excludes the launcher.
 
+In the separate balanced timing run, all 5,216 processes using the public preset had a lifetime RSS below 3 MiB. The maximum reported by Linux wait4 was 2,996 KiB. Per-phase latency on this run was:
+
+| Phase | Main | Packed | Change (95% interval) |
+| --- | ---: | ---: | ---: |
+| Compile | 245.25 µs | 213.99 µs | −12.75% (−13.81% to −11.65%) |
+| Instantiate | 2.329 µs | 2.103 µs | −9.68% (−12.26% to −6.99%) |
+| Actual first invocation | 54.85 µs | 54.02 µs | −1.52% (−3.77% to +0.77%) |
+| Steady execution | 33.905 µs | 33.998 µs | +0.27% (−0.79% to +1.26%) |
+
+The timing experiment gave each workload equal weight. In 24 focused launches PCRE2 compilation took 1.60% longer and its first invocation took 3.67% longer. JSON-AS SIMD's first invocation took 9.64% longer. The steady execution interval spans zero.
+
 The Go linker patch includes portions of the Go toolchain under its BSD license in `GO-LICENSE.txt`. The wasmbench adapter carries its Apache license and attribution in `adapter/LICENSE` and `adapter/NOTICE`.
