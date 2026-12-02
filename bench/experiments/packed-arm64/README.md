@@ -14,6 +14,24 @@ python3 check_zero_fill.py --bounded-memory ./wago-bounded.elf
 
 The launcher selects guard-page bounds checks for modules with no imports and one defined, unshared 32-bit memory with an explicit maximum. It selects explicit bounds checks for other modules. Both paths run in the same executable. In the guard-page path, Linux reserves about 8 GiB of virtual address space for a memory and commits physical pages on demand. Reusing a cached reservation restores its guard owner before the next instance starts.
 
+### Compact optimization catalog
+
+The compiler binds its 128 ARM64 optimization switches directly to immutable catalog entries. Construction takes four allocations, down from 133. Public catalog queries continue to return independently owned definitions.
+
+On the 145 wasm.fyi workloads, the bounded-memory build reached 3,036 KiB across 580 traced engine processes and 3,012 KiB across 5,216 separate timing processes. All workload oracles passed. The table shows geometric mean phase latency and maximum observed phase RSS. Standalone validation uses the same validator image as the preceding revision.
+
+| Phase | Main | Compact catalog | Paired change (95% interval) | Peak RSS, main → compact |
+| --- | ---: | ---: | ---: | ---: |
+| Validate | 47.229 µs | 39.865 µs | −15.66% (−16.88% to −14.42%) | 3,120 → 2,488 KiB |
+| Compile | 346.958 µs | 344.924 µs | −0.59% (−1.79% to +0.66%) | 9,468 → 3,024 KiB |
+| Instantiate | 3.171 µs | 4.104 µs | +29.43% (+23.40% to +35.64%) | 10,340 → 3,024 KiB |
+| First invocation | 62.813 µs | 60.909 µs | −3.03% (−5.36% to −0.54%) | 9,352 → 3,036 KiB |
+| Steady execution | 35.624 µs | 33.631 µs | −5.59% (−7.46% to −3.67%) | 9,368 → 3,032 KiB |
+
+The timing run compared main at `5771e817f` on the same AC-powered ARM64 vCPU. Compile timing was inconclusive across the full corpus. The 15 modules over 8 KiB compiled 4.61% slower on average (95% interval +3.21% to +6.18%).
+
+### Measurements before catalog compaction
+
 On the 145 wasm.fyi workloads, the launcher selected guard pages for 102 modules and explicit checks for 43. All 580 traced engine processes passed their workload checks and stayed below 3 MiB. The largest trace was 3,056 KiB. The maximum lifetime RSS in 5,216 additional timing processes was 3,012 KiB. RSS includes the engine child and excludes the launcher.
 
 | Phase | Main latency | Bounded-memory latency | Paired change (95% interval) | Peak RSS, main → bounded |

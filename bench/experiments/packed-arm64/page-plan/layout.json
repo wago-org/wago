@@ -1,38 +1,12 @@
 {
-  ".note.go.buildid": [
-    69556,
-    40,
-    "7274bcfd6d78bd814b7aec46e5881e8dc4e8a6331329872dfc54edb6d961aa7d"
+  ".bss": [
+    8947840,
+    164952
   ],
-  ".note.gnu.build-id": [
-    69596,
-    36,
-    "3372a9f49a34d3945a7cdfd0aaf21c0bd0b0b934ed56c9299f4a78d3b96794c9"
-  ],
-  ".text": [
-    69632,
-    3973236,
-    "96312501ccb0325c164667bf44e76ee9328369b3c769fa8bba7c1f4f013b2957"
-  ],
-  ".rodata": [
-    4063232,
-    258369,
-    "e10aea99f2ebdb83e5fd17186ff0378b243a9632eab513ed7d39a59493c79ddb"
-  ],
-  ".gopclntab": [
-    4321608,
-    3537365,
-    "ac118a501ab87482b525cc8da98867650835e21edb8fdbd1af3f7b2fee57c383"
-  ],
-  ".go.type": [
-    7858976,
-    804816,
-    "52f17ace2de2ed3def63e1183179eae3fbcc0602a0034fc4652cc52918df5f91"
-  ],
-  ".go.func": [
-    8663792,
-    2600,
-    "bf51ceb335467170d929444be01e6c9311b4a8bfd2d930b3262bbeee5144db41"
+  ".data": [
+    8884832,
+    62978,
+    "08aa03978d95408be14baaa96098a0dab06b05553734b9f7b1f5845157e70320"
   ],
   ".go.buildinfo": [
     8716288,
@@ -41,29 +15,55 @@
   ".go.fipsinfo": [
     8716896,
     120,
-    "1ab45128e5202654c325c37fb443268aceb89adaf5c9a666558f6f14569c9c45"
+    "592401625e77785c382ef9631800fc23f042f47b087b76c4a6fa0b6584124988"
+  ],
+  ".go.func": [
+    8663568,
+    2600,
+    "9418e2837e8aded16ee73097952ac32fe7b2febd0320eeb07ec94de17b6fd7dd"
   ],
   ".go.module": [
     8717024,
     568,
-    "40f5ee097f7bd3aca13665d28e75c23ea96645a573f14f7dd14c4ed928aa043d"
+    "8680ff00cb3c4b21c8d0493a956ee43c4825243cca77a0597ac3d75858338f8b"
   ],
-  ".noptrdata": [
-    8717600,
-    167201,
-    "677cec437900c17d06474b162a92b6375b1b35535a8ddb4f1488f5615d253d37"
+  ".go.type": [
+    7858752,
+    804816,
+    "7d7163418ceda1bc5d03bf681e877ba28c399ea834abaf75360805862f87e843"
   ],
-  ".data": [
-    8884832,
-    62978,
-    "2443948319e21a4a8cbc265bced2ce0daad3291144b0b5e6779c082cf7850b71"
-  ],
-  ".bss": [
-    8947840,
-    164952
+  ".gopclntab": [
+    4321576,
+    3537168,
+    "d6aaf8b8c99036116318a7add211edaff7e844e63d631612f2cac62bcc3652f7"
   ],
   ".noptrbss": [
     9112800,
     33750392
+  ],
+  ".noptrdata": [
+    8717600,
+    167201,
+    "a1479e2e0ec90135ba41ae7fcaa4a75e0c0690a26b7438417bbf0f08cc1cb4dd"
+  ],
+  ".note.gnu.build-id": [
+    69596,
+    36,
+    "3372a9f49a34d3945a7cdfd0aaf21c0bd0b0b934ed56c9299f4a78d3b96794c9"
+  ],
+  ".note.go.buildid": [
+    69556,
+    40,
+    "7274bcfd6d78bd814b7aec46e5881e8dc4e8a6331329872dfc54edb6d961aa7d"
+  ],
+  ".rodata": [
+    4063232,
+    258337,
+    "851f467eea588867e77fc4f56de64ff45eec02052cb8ef4e2df27010cd106e84"
+  ],
+  ".text": [
+    69632,
+    3972964,
+    "b1e559c4764ddd279b7c30c70b05e66730022dea440b226ec38b379b86f76ab4"
   ]
 }
