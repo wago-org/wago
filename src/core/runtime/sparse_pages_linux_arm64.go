@@ -71,21 +71,32 @@ func reclaimSmallLinearPages(mem []byte) bool {
 func reclaimSparseLinearPages(mem []byte, logicalBytes int) bool {
 	const page, maxResident = 4096, 16
 	const pages = arm64PMDPageBytes/page + 1
-	if logicalBytes != arm64PMDPageBytes || syscall.Getpagesize() != page || len(mem) != pages*page {
+	midSize := logicalBytes > jobMemoryReclaimThreshold && logicalBytes < arm64PMDPageBytes
+	if (!midSize && logicalBytes != arm64PMDPageBytes) || syscall.Getpagesize() != page ||
+		len(mem) != roundUpPage(basedataSize+logicalBytes) {
 		return false
 	}
-	var present [pages]byte
-	if !linearPageResidency(mem, present[:]) {
+	var vector [pages]byte
+	present := vector[:len(mem)/page]
+	if !linearPageResidency(mem, present) {
 		return false
 	}
 	count := 0
-	for _, status := range present {
-		count += int(status & 1)
+	// Keep the highest resident pages of a grown reservation. Reclaim
+	// the other runs so a large previous instance cannot fill the cache.
+	for index := len(present) - 1; index >= 0; index-- {
+		if present[index]&1 == 0 {
+			continue
+		}
+		count++
+		if count > maxResident {
+			if !midSize {
+				return false
+			}
+			present[index] = 0
+		}
 	}
-	if count == 0 || count > maxResident {
-		return false
-	}
-	return reclaimSparsePageRuns(mem, present[:])
+	return count != 0 && reclaimSparsePageRuns(mem, present)
 }
 
 func linearPageResidency(mem, present []byte) bool {

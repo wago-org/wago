@@ -101,3 +101,69 @@ func TestReleaseTwoPageLinearMemoryKeepsPagesWarm(t *testing.T) {
 		t.Fatalf("dirty byte after reclaim = %#x, want 0", got)
 	}
 }
+
+func TestReleaseGrownLinearMemoryRetainsOnlyBoundedTail(t *testing.T) {
+	const logical = 19 * 65536
+	const page = 4096
+	j, err := NewJobMemory(logical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	for p := range 5 {
+		j.mem[p*page+19] = 0xa7
+	}
+	const tail = 268
+	for p := tail; p < tail+14; p++ {
+		j.mem[p*page+19] = 0x59
+	}
+	if err := j.reclaimForReuse(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	used := roundUpPage(basedataSize + logical)
+	resident := make([]byte, used/page)
+	if !linearPageResidency(j.mem[:used], resident) {
+		t.Fatal("mincore failed")
+	}
+	for p, state := range resident {
+		want := (p == 3 || p == 4 || p >= tail && p < tail+14)
+		if (state&1 != 0) != want {
+			t.Fatalf("page %d resident = %t, want %t", p, state&1 != 0, want)
+		}
+	}
+	for p, b := range j.mem[:used] {
+		if b != 0 {
+			t.Fatalf("byte %d remained dirty: %#x", p, b)
+		}
+	}
+}
+
+func TestReleaseAfterSmallerReuseDropsThePreviousTail(t *testing.T) {
+	const previous = 19 * 65536
+	const next = 4 * 65536
+	j, err := NewJobMemory(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	const offset = 270*4096 + 19
+	j.mem[offset] = 0xd7
+	if err := j.reclaimForReuse(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	page := j.mem[offset&^4095 : (offset&^4095)+4096]
+	var present [1]byte
+	if !linearPageResidency(page, present[:]) || present[0]&1 == 0 {
+		t.Fatal("tail was not retained before reuse")
+	}
+	j.reset(next, previous, j.linLen, false)
+	if err := j.reclaimForReuse(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !linearPageResidency(page, present[:]) || present[0]&1 != 0 {
+		t.Fatal("tail from a larger reservation remained resident")
+	}
+	if j.mem[offset] != 0 {
+		t.Fatal("released tail was not zero")
+	}
+}

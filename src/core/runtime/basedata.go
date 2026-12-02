@@ -68,6 +68,7 @@ type JobMemory struct {
 	// the classic exactly-sized RW layout.
 	reserveBase uintptr
 	reserveLen  uintptr
+	retainedEnd int // rounded extent of pages kept warm on the last release
 }
 
 const (
@@ -218,6 +219,12 @@ func (j *JobMemory) reclaimForReuse(warmStart, warmEnd int) error {
 	if used > len(j.mem) {
 		used = len(j.mem)
 	}
+	if j.retainedEnd > used {
+		if err := madviseDontNeed(j.mem[used:j.retainedEnd]); err != nil {
+			return err
+		}
+	}
+	j.retainedEnd = 0
 	if used <= jobMemoryReclaimThreshold {
 		mem := j.mem[:used]
 		if !reclaimSmallLinearPages(mem) {
@@ -233,6 +240,7 @@ func (j *JobMemory) reclaimForReuse(warmStart, warmEnd int) error {
 		return madviseDontNeed(j.mem[warmEnd:used])
 	}
 	if reclaimSparseLinearPages(j.mem[:used], j.curBytes()) {
+		j.retainedEnd = used
 		return nil
 	}
 	return madviseDontNeed(j.mem[:used])
