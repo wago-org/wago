@@ -55,7 +55,10 @@ func prepareReusedLinearPages(mem []byte, initialBytes int) {
 // instance without faulting in pages the previous instance left untouched.
 func reclaimSmallLinearPages(mem []byte) bool {
 	const page = 4096
-	if len(mem) <= 128<<10 || syscall.Getpagesize() != page {
+	// A full clear keeps two Wasm pages warm for the next invocation.
+	// Its rounded extent includes the basedata prefix.
+	const warmBytes = (basedataSize + 2*65536 + page - 1) &^ (page - 1)
+	if len(mem) <= warmBytes || syscall.Getpagesize() != page {
 		return false
 	}
 	var vector [jobMemoryReclaimThreshold / page]byte

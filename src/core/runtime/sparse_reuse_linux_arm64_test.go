@@ -70,3 +70,34 @@ func TestReleaseSparseSmallLinearMemoryDoesNotPopulatePages(t *testing.T) {
 		t.Fatalf("dirty byte after reclaim = %#x, want 0", got)
 	}
 }
+
+func TestReleaseTwoPageLinearMemoryKeepsPagesWarm(t *testing.T) {
+	const memoryBytes = 2 * 65536
+	if syscall.Getpagesize() != pageSize {
+		t.Skip("requires 4 KiB base pages")
+	}
+	j, err := NewJobMemoryGrowable(memoryBytes, memoryBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	j.LinearMemory()[7*pageSize] = 0xa5
+
+	if err := j.reclaimForReuse(0, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	used := roundUpPage(basedataSize + memoryBytes)
+	var resident [(basedataSize + memoryBytes + pageSize - 1) / pageSize]byte
+	if !linearPageResidency(j.mem[:used], resident[:]) {
+		t.Fatal("mincore failed")
+	}
+	for page, state := range resident {
+		if state&1 == 0 {
+			t.Fatalf("mapping page %d became cold", page)
+		}
+	}
+	if got := j.LinearMemory()[7*pageSize]; got != 0 {
+		t.Fatalf("dirty byte after reclaim = %#x, want 0", got)
+	}
+}
