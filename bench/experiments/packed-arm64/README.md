@@ -26,6 +26,8 @@ On the 145 wasm.fyi workloads, the launcher selected guard pages for 102 modules
 
 Timings compare with main at `5771e817f` on AC-powered Linux ARM64, with the same Go toolchain and one vCPU. Each workload has equal weight. Standalone validation uses the separate validator build below. In the focused 24-launch samples, JSON-AS SIMD's first call took 26.1% longer and its steady execution took 9.5% less time. PCRE2 compilation took 1.4% longer.
 
+A separate two-arm run repeated the comparison with the same executables, reversed workload traversal and alternating launch order. Compile took 229.997 → 244.700 µs (+6.39%, paired 95% interval +5.14% to +7.70%). Instantiate took 2.203 → 3.051 µs (+38.47%), first invocation took 53.564 → 53.385 µs (−0.34%, interval −2.63% to +2.05%), and steady execution took 34.051 → 32.738 µs (−3.86%, interval −5.68% to −2.04%). The maximum lifetime RSS across its 5,216 candidate processes was 3,012 KiB. Both batches support the steady-execution gain and the RSS bound. The compile result changed direction between batches.
+
 ## Build and run with explicit bounds checks
 
 From this directory, build the corpus adapter using the Wago checkout and the included wasmbench protocol and collector sources. Put `llvm-mc` and `llvm-objcopy` on PATH to assemble the Linux entry point.
