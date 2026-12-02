@@ -32,7 +32,7 @@ def patched_files(label, source, work, inputs):
     overlay.write_text(json.dumps({"Replace":{str(source/n):str(patchroot/n) for n in inputs}}))
     return overlay
 
-def build(repo, harness, output, work):
+def build(repo, harness, output, work, bounded_memory=False):
     inputs = json.loads((profile/"inputs.json").read_text())
     # Documentation and tool-only commits can build the same source image.
     subprocess.run(["git","diff","--quiet",inputs["revision"],"--","src",":(top,glob)*.go","go.mod","go.sum"],cwd=repo,check=True)
@@ -79,7 +79,8 @@ def build(repo, harness, output, work):
                WAGO_LINK_TEXT_PROFILE=str(profile/"text.tsv"),WAGO_LINK_TYPE_PROFILE=str(profile/"type.tsv"),
                WAGO_LINK_PCTAB_PROFILE=str(profile/"pctab.tsv"),WAGO_LINK_FUNCTION_PROFILE=str(profile/"functions.txt"),
                WAGO_LINK_RODATA_PROFILE=str(profile/"rodata.tsv"),WAGO_LINK_RODATA_MAP=str(work/"rodata-map.tsv"))
-    subprocess.run([go,"build","-p","1","-trimpath","-mod=mod","-overlay",source_overlay,
+    tags = ["-tags=wago_guardpage"] if bounded_memory else []
+    subprocess.run([go,"build",*tags,"-p","1","-trimpath","-mod=mod","-overlay",source_overlay,
                     "-toolexec",wrapper,"-ldflags","-randlayout=1 -wago-metadata-layout=2 -buildid=wago-json-tail-source",
                     "-o",work/"adapter.elf","."],cwd=adapter,env=env,check=True)
     shutil.copy2(work/"adapter.elf",output)
@@ -91,6 +92,7 @@ if __name__ == "__main__":
     product = parser.add_mutually_exclusive_group()
     product.add_argument("--validator", action="store_true", help="build the standalone decode-and-validate executable")
     product.add_argument("--raw", action="store_true", help="leave the ELF unsealed for fitting a new plan")
+    product.add_argument("--bounded-memory", action="store_true", help="build the adapter with guard-page bounds support")
     parser.add_argument("output",type=Path)
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="wago-profile-") as workspace:
@@ -109,5 +111,6 @@ if __name__ == "__main__":
         else:
             from seal import seal
             raw = work / "linked.elf"
-            build(args.repo.resolve(), harness, raw, work)
-            seal(raw, profile / "page-plan", output)
+            build(args.repo.resolve(), harness, raw, work, bounded_memory=args.bounded_memory)
+            plan = "guarded-page-plan" if args.bounded_memory else "page-plan"
+            seal(raw, profile / plan, output)

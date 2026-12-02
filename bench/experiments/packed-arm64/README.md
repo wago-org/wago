@@ -2,7 +2,31 @@
 
 This experiment builds a standard Go 1.27.4 executable for the 145 core Wasm reactors in the wasm.fyi corpus. It includes the compiler's rolling file-backed code staging, a linker profile that places code and metadata used together near each other, and a Linux executable entry point for its page plan.
 
-## Build and run
+## Bounded-memory configuration
+
+Build the single-executable configuration with standard Go 1.27.4 and run a wasmbench prepare message on Linux ARM64. The build requires `llvm-mc` and `llvm-objcopy` on PATH. The host kernel needs 4 KiB pages and userfaultfd write-protect registration support.
+
+```sh
+python3 build.py --bounded-memory ./wago-bounded.elf
+python3 run.py --bounded-memory ./wago-bounded.elf prepare.json steady --artifact workload.wasm
+python3 check_zero_fill.py --bounded-memory ./wago-bounded.elf
+```
+
+The launcher selects guard-page bounds checks for modules with no imports and one defined, unshared 32-bit memory with an explicit maximum. It selects explicit bounds checks for other modules. Both paths run in the same executable. In the guard-page path, Linux reserves about 8 GiB of virtual address space for a memory and commits physical pages on demand. Reusing a cached reservation restores its guard owner before the next instance starts.
+
+On the 145 wasm.fyi workloads, the launcher selected guard pages for 102 modules and explicit checks for 43. All 580 traced engine processes passed their workload checks and stayed below 3 MiB. The largest trace was 3,056 KiB. The maximum lifetime RSS in 5,216 additional timing processes was 3,012 KiB. RSS includes the engine child and excludes the launcher.
+
+| Phase | Main latency | Bounded-memory latency | Paired change (95% interval) | Peak RSS, main → bounded |
+| --- | ---: | ---: | ---: | ---: |
+| Standalone validation | 47.229 µs | 39.865 µs | −15.66% (−16.88% to −14.42%) | 3,120 → 2,488 KiB |
+| Compile | 253.371 µs | 235.483 µs | −7.06% (−8.76% to −5.36%) | 9,468 → 3,052 KiB |
+| Instantiate | 2.438 µs | 3.043 µs | +24.79% (+19.76% to +30.14%) | 10,340 → 3,056 KiB |
+| Actual first invocation | 55.369 µs | 53.263 µs | −3.80% (−5.95% to −1.52%) | 9,352 → 3,052 KiB |
+| Steady execution | 34.027 µs | 32.387 µs | −4.82% (−6.66% to −2.92%) | 9,368 → 3,056 KiB |
+
+Timings compare with main at `5771e817f` on AC-powered Linux ARM64, with the same Go toolchain and one vCPU. Each workload has equal weight. Standalone validation uses the separate validator build below. In the focused 24-launch samples, JSON-AS SIMD's first call took 26.1% longer and its steady execution took 9.5% less time. PCRE2 compilation took 1.4% longer.
+
+## Build and run with explicit bounds checks
 
 From this directory, build the corpus adapter using the Wago checkout and the included wasmbench protocol and collector sources. Put `llvm-mc` and `llvm-objcopy` on PATH to assemble the Linux entry point.
 

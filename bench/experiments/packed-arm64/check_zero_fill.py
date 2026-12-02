@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 
-def check(adapter, directory, initialized):
+def check(adapter, directory, initialized, bounded_memory=False):
     # Adjacent segments qualify for a private initializer mapping on Linux ARM64.
     segments = "".join(
         f'(data (i32.const {8192 + i * 1024}) "{"A" * 1024}")\n'
@@ -36,6 +36,8 @@ def check(adapter, directory, initialized):
     request = directory / "prepare.json"
     request.write_text(json.dumps({"version": 1, "method": "prepare", "prepare": prepare}))
     command = [sys.executable, str(Path(__file__).with_name("run.py"))]
+    if bounded_memory:
+        command.append("--bounded-memory")
     result = subprocess.run([*command, adapter, request, "instantiate"], capture_output=True, text=True)
     if result.returncode:
         raise RuntimeError(result.stderr or result.stdout)
@@ -49,8 +51,9 @@ def check(adapter, directory, initialized):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bounded-memory", action="store_true")
     parser.add_argument("adapter", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         for initialized in (False, True):
-            check(args.adapter.resolve(), Path(folder), initialized)
+            check(args.adapter.resolve(), Path(folder), initialized, args.bounded_memory)

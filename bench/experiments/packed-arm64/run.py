@@ -11,6 +11,7 @@ from request import encode
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bounded-memory", action="store_true", help="select guard pages for a single bounded 32-bit memory without imports")
     parser.add_argument("adapter", type=Path)
     parser.add_argument("prepare", type=Path)
     parser.add_argument("scenario", choices=("validate", "compile", "instantiate", "first-call", "steady"))
@@ -23,7 +24,7 @@ def main():
     if args.scenario == "validate":
         env.update(GOMAXPROCS="1", GODEBUG="disablethp=1")
     else:
-        env.update(process_environment(module))
+        env.update(process_environment(module, bounded_memory=args.bounded_memory))
     child = subprocess.run(
         [args.adapter.resolve(), args.scenario],
         input=encode(message, module),
