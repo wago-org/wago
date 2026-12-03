@@ -552,6 +552,14 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 		if state.gcFrameRoots != nil {
 			functionMode.gcFrameRoots = state.gcFrameRoots.Function(i)
 		}
+		padding := (-len(image.code)) & 15
+		entry := len(image.code) + padding
+		remaining := codeLimit - len(image.hostCode) - entry
+		if state.codeStaging != nil {
+			if err := emissionScratch.borrowFunctionCode(state.codeStaging, padding, len(m.Code[i].BodyBytes), remaining, functionMode.customInstructions != nil); err != nil {
+				return nil, err
+			}
+		}
 		var code []byte
 		var info FunctionInfo
 		var relocations []directCall
@@ -569,11 +577,10 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 		if err != nil {
 			return nil, fmt.Errorf("rv64: SWAR function %d: %w", i, err)
 		}
-		padding := (-len(image.code)) & 15
-		if len(code) > codeLimit-len(image.hostCode)-len(image.code)-padding {
+		if len(code) > remaining {
 			return nil, unsupported("SWAR module image bound")
 		}
-		info.Entry, info.CodeBytes = len(image.code)+padding, len(code)
+		info.Entry, info.CodeBytes = entry, len(code)
 		if err := image.retainProfile(&info); err != nil {
 			return nil, err
 		}
@@ -582,14 +589,15 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 			relocations[j].site += info.Entry
 		}
 		calls = append(calls, relocations...)
-		image.code, err = appendModuleCode(state.codeStaging, image.code, code, padding)
-		if err != nil {
-			return nil, err
-		}
 		if state.codeStaging != nil {
-			state.codeStaging.ReclaimStagingPrefix()
+			image.code, err = emissionScratch.commitFunctionCode(state.codeStaging, image.code, code, padding)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			image.code = append(append(image.code, moduleCodePadding[:padding]...), code...)
+			emissionScratch.code = retainFunctionCodeScratch(emissionScratch.code, code)
 		}
-		emissionScratch.code = retainFunctionCodeScratch(emissionScratch.code, code)
 	}
 	// SWAR functions normally relocate only to other functions. The exact
 	// mutable-reference profiles additionally use the same parked host bridge as

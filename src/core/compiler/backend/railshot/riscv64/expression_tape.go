@@ -14,12 +14,14 @@ import (
 	enc "github.com/wago-org/wago/src/core/encoder/riscv64"
 )
 
-// functionEmissionScratch is reused by the module worker after each function
-// image has been copied. Both framed lowerers use the same expression storage.
+// functionEmissionScratch is reused after each function image is committed.
+// Both framed lowerers use the same expression storage.
 type functionEmissionScratch struct {
-	code    []byte
-	tape    expressionScratch
-	emitter integerEmitter
+	code         []byte
+	savedCode    []byte
+	borrowedCode bool
+	tape         expressionScratch
+	emitter      integerEmitter
 }
 
 type expressionScratch struct {

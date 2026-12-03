@@ -372,6 +372,16 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 		if mode.gcFrameRoots != nil && !integerLowering[i] {
 			return nil, unsupported("GC frame roots require framed integer lowering")
 		}
+		padding := 0
+		if opts.production {
+			padding = (-len(c.code)) & 15
+		}
+		entry := len(c.code) + padding
+		if opts.codeStaging != nil {
+			if err := emissionScratch.borrowFunctionCode(opts.codeStaging, padding, len(m.Code[i].BodyBytes), codeLimit-entry, mode.customInstructions != nil); err != nil {
+				return nil, err
+			}
+		}
 		if integerLowering[i] {
 			code, info, calls, err = emitIntegerFunction(&m.Code[i], ft, &state, integerPlans[0], mode, &emissionScratch)
 			integerPlans = integerPlans[1:]
@@ -394,26 +404,23 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 			code = append(code, adapter...)
 			info.directEntry, info.directBounded = direct, opts.Optimizations["prepared-bounded-entry"]
 		}
-		padding := 0
-		if opts.production {
-			padding = (-len(c.code)) & 15
-		}
-		if len(code) > codeLimit-len(c.code)-padding {
+		if len(code) > codeLimit-entry {
 			return nil, fmt.Errorf("rv64: emitted code exceeds %d bytes", codeLimit)
 		}
-		info.Entry = len(c.code) + padding
+		info.Entry = entry
 		info.CodeBytes = len(code)
 		if err := c.retainProfile(&info); err != nil {
 			return nil, err
 		}
-		c.code, err = appendModuleCode(opts.codeStaging, c.code, code, padding)
-		if err != nil {
-			return nil, err
-		}
 		if opts.codeStaging != nil {
-			opts.codeStaging.ReclaimStagingPrefix()
+			c.code, err = emissionScratch.commitFunctionCode(opts.codeStaging, c.code, code, padding)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			c.code = append(append(c.code, moduleCodePadding[:padding]...), code...)
+			emissionScratch.code = retainFunctionCodeScratch(emissionScratch.code, code)
 		}
-		emissionScratch.code = retainFunctionCodeScratch(emissionScratch.code, code)
 		c.functions[i] = info
 		for j := range calls {
 			calls[j].site += info.Entry

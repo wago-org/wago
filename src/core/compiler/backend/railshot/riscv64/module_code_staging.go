@@ -45,3 +45,48 @@ func appendModuleCode(staging *coreruntime.CodeBuffer, image, code []byte, paddi
 	}
 	return staging.Bytes(), nil
 }
+
+// borrowFunctionCode gives the encoder a writable tail at the aligned
+// function entry. Plugins may retain their encoder, so they keep independent
+// working storage. The code limit is checked again against the actual length.
+func (s *functionEmissionScratch) borrowFunctionCode(staging *coreruntime.CodeBuffer, padding, bodyBytes, remaining int, custom bool) error {
+	if custom || remaining < 0 {
+		return nil
+	}
+	if padding != 0 {
+		if err := staging.Append(moduleCodePadding[:padding]); err != nil {
+			return err
+		}
+	}
+	reserve := min(remaining, max(256, min(bodyBytes, remaining/24)*24))
+	tail, err := staging.AppendTail(reserve)
+	if err != nil {
+		return err
+	}
+	s.savedCode, s.code = s.code, tail
+	s.borrowedCode = true
+	return nil
+}
+
+func (s *functionEmissionScratch) commitFunctionCode(staging *coreruntime.CodeBuffer, image, code []byte, padding int) ([]byte, error) {
+	if s.borrowedCode {
+		s.code, s.savedCode = s.savedCode, nil
+		s.borrowedCode = false
+		if staging.CommitTail(code) {
+			staging.ReclaimStagingPrefix()
+			return staging.Bytes(), nil
+		}
+		// The encoder can outgrow its estimate. Padding was committed before
+		// emission, and the detached function bytes still need to be appended.
+		padding = 0
+	}
+	next, err := appendModuleCode(staging, image, code, padding)
+	if err != nil {
+		return nil, err
+	}
+	if staging != nil {
+		staging.ReclaimStagingPrefix()
+	}
+	s.code = retainFunctionCodeScratch(s.code, code)
+	return next, nil
+}
