@@ -218,7 +218,7 @@ func (e *elem) setDeferredDepth(depth int16) {
 // deferredStorage initializes a freshly allocated operand node in one value.
 func deferredStorage(op wOp, typ machineType, left, right nodeID, depth int16, facts valueFacts) storage {
 	return storage{
-		cval: int64(uint64(left) | uint64(right)<<32),
+		cval: shared.PackOperandPair(left, right),
 		aux:  uint32(op) | uint32(uint16(depth))<<8,
 		typ:  typ,
 		meta: uint8(ekDeferred)<<elemKindShift | uint8(facts&valueFactMask),
@@ -228,7 +228,7 @@ func deferredStorage(op wOp, typ machineType, left, right nodeID, depth int16, f
 func (e *elem) child0ID() nodeID { return nodeID(uint32(uint64(e.st.cval))) }
 func (e *elem) child1ID() nodeID { return nodeID(uint32(uint64(e.st.cval) >> 32)) }
 func (e *elem) setChildren(arg0, arg1 nodeID) {
-	e.st.cval = int64(uint64(arg0) | uint64(arg1)<<32)
+	e.st.cval = shared.PackOperandPair(arg0, arg1)
 }
 
 type nodeID = shared.OperandID

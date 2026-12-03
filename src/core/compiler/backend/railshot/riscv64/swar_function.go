@@ -401,6 +401,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 		}
 	}
 	emitter := emit
+	useExpressions := emitter != nil && !profileEnabled && !plugins.hasCustom()
 	for r.HasNext() {
 		emit = emitter
 		if !flow.live {
@@ -420,6 +421,9 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 		op, err := r.Byte()
 		if err != nil {
 			return swarSummary{}, err
+		}
+		if useExpressions && emit != nil {
+			emit.startExpressionInstruction(op, spill, true)
 		}
 		if op != 0xfd && op != 0xfc && op != 0x01 && op != 0x0b && op != 0x1a {
 			bound := 256
@@ -994,6 +998,9 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 				return swarSummary{}, unsupported("SWAR drop underflow")
 			}
 			h--
+			if useExpressions && emit != nil {
+				emit.expressions.Take(h)
+			}
 		case 0x20, 0x21, 0x22:
 			index, err := r.U32()
 			if err != nil {
@@ -1007,8 +1014,13 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 					return swarSummary{}, err
 				}
 				if emit != nil {
-					emit.swarLoad(local(int(index)), left)
-					emit.swarStore(spill(h-1), left)
+					class := localClasses[index]
+					if useExpressions && (class == swarI32 || class == swarI64) {
+						emit.pushExpression(h-1, shared.ExpressionFrame, class == swarI64, int64(local(int(index))))
+					} else {
+						emit.swarLoad(local(int(index)), left)
+						emit.swarStore(spill(h-1), left)
+					}
 				}
 			} else {
 				if err := flow.prepareDead(localClasses[index]); err != nil {
@@ -1057,6 +1069,10 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 				return swarSummary{}, err
 			}
 			if emit != nil {
+				if useExpressions && (class == swarI32 || class == swarI64) {
+					emit.pushExpression(h-1, shared.ExpressionConstant, class == swarI64, int64(bits))
+					continue
+				}
 				if class.narrow() {
 					emit.a.Constant32(left.low, uint32(bits))
 				} else {
@@ -3095,13 +3111,17 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 				usesTraps = true
 			}
 			if emit != nil {
-				emit.Load(5, spill(h-arity), wide)
-				if !unary {
-					emit.Load(6, spill(h-1), wide)
+				if useExpressions && tapeInstruction(op) {
+					emit.binaryExpression(operation, wide, resultWide, h-arity, spill, true)
+				} else {
+					emit.Load(5, spill(h-arity), wide)
+					if !unary {
+						emit.Load(6, spill(h-1), wide)
+					}
+					emit.operation(operation, wide, unary, resultWide)
+					emit.Store(spill(h-arity), 5, true)
+					emit.Store(spill(h-arity)+8, uint8(enc.Zero), true)
 				}
-				emit.operation(operation, wide, unary, resultWide)
-				emit.Store(spill(h-arity), 5, true)
-				emit.Store(spill(h-arity)+8, uint8(enc.Zero), true)
 			}
 			h -= arity - 1
 			stackClasses[h-1] = swarI32

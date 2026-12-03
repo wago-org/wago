@@ -49,6 +49,7 @@ type integerTrap struct {
 }
 type integerEmitter struct {
 	customSpillOffsets []int32
+	expressions        shared.ExpressionTape
 	target
 	traps                          []integerTrap
 	calls                          []directCall
@@ -478,6 +479,11 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 		return nil
 	}
 	r := wasm.ReaderFrom(fn.BodyBytes)
+	useExpressions := emit != nil && !profileEnabled
+	var spillHome func(int) int32
+	if useExpressions {
+		spillHome = emit.SpillOffset
+	}
 	for depth > 0 {
 		if emit != nil && emit.mode.production {
 			emit.sourcePC = uint32(fn.LocalDeclBytes) + uint32(r.Offset())
@@ -486,6 +492,9 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 		op, err := r.Byte()
 		if err != nil {
 			return integerSummary{}, err
+		}
+		if useExpressions && live {
+			emit.startExpressionInstruction(op, spillHome, false)
 		}
 		if !live && emit != nil && emit.gcFrameRoots != nil {
 			// Source masks are conservative and include syntactic dead sites.
@@ -1064,6 +1073,9 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			if _, _, err = popAny(); err != nil {
 				return integerSummary{}, err
 			}
+			if useExpressions && live {
+				emit.expressions.Take(h)
+			}
 		case 0x1b, 0x1c:
 			var typedWide, typedRef bool
 			if op == 0x1c {
@@ -1159,8 +1171,12 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			w := locals[idx]
 			if op == 0x20 {
 				if live && emit != nil {
-					emit.Load(5, emit.LocalOffset(int(idx)), w)
-					emit.Store(emit.SpillOffset(h), 5, w)
+					if useExpressions && !localRefs[idx] {
+						emit.pushExpression(h, shared.ExpressionFrame, w, int64(emit.LocalOffset(int(idx))))
+					} else {
+						emit.Load(5, emit.LocalOffset(int(idx)), w)
+						emit.Store(emit.SpillOffset(h), 5, w)
+					}
 				}
 				if err = push(w); err != nil {
 					return integerSummary{}, err
@@ -3196,8 +3212,12 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				return integerSummary{}, err
 			}
 			if live && emit != nil {
-				emit.Constant(5, v, w)
-				emit.Store(emit.SpillOffset(h), 5, w)
+				if useExpressions {
+					emit.pushExpression(h, shared.ExpressionConstant, w, v)
+				} else {
+					emit.Constant(5, v, w)
+					emit.Store(emit.SpillOffset(h), 5, w)
+				}
 			}
 			if err = push(w); err != nil {
 				return integerSummary{}, err
@@ -3229,11 +3249,12 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			if !ok {
 				return integerSummary{}, unsupported(fmt.Sprintf("integer opcode 0x%x", op))
 			}
+			expression := useExpressions && tapeInstruction(op)
 			if !unary {
 				if _, err = pop(); err != nil {
 					return integerSummary{}, err
 				}
-				if live && emit != nil {
+				if live && emit != nil && !expression {
 					emit.Load(6, emit.SpillOffset(h), w)
 				}
 			}
@@ -3241,9 +3262,13 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				return integerSummary{}, err
 			}
 			if live && emit != nil {
-				emit.Load(5, emit.SpillOffset(h), w)
-				emit.operation(operation, w, unary, resultWide)
-				emit.Store(emit.SpillOffset(h), 5, resultWide)
+				if expression {
+					emit.binaryExpression(operation, w, resultWide, h, spillHome, false)
+				} else {
+					emit.Load(5, emit.SpillOffset(h), w)
+					emit.operation(operation, w, unary, resultWide)
+					emit.Store(emit.SpillOffset(h), 5, resultWide)
+				}
 			}
 			if err = push(resultWide); err != nil {
 				return integerSummary{}, err

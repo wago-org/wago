@@ -24,3 +24,12 @@ func NewOperandID(chunk, slot int) OperandID {
 
 func (id OperandID) Chunk() int { return int(id >> 16) }
 func (id OperandID) Slot() int  { return int(uint16(id)) - 1 }
+
+// PackOperandPair shares a record's 64-bit literal slot with two operand links.
+func PackOperandPair(left, right OperandID) int64 {
+	return int64(uint64(left) | uint64(right)<<32)
+}
+
+func UnpackOperandPair(payload int64) (OperandID, OperandID) {
+	return OperandID(uint32(payload)), OperandID(uint64(payload) >> 32)
+}
