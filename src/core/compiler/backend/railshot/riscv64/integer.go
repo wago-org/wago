@@ -480,9 +480,8 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 		return nil
 	}
 	r := wasm.ReaderFrom(fn.BodyBytes)
-	useExpressions := emit != nil
 	var spillHome func(int) int32
-	if useExpressions {
+	if emit != nil {
 		spillHome = emit.SpillOffset
 	}
 	for depth > 0 {
@@ -494,7 +493,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 		if err != nil {
 			return integerSummary{}, err
 		}
-		if useExpressions && live {
+		if live && emit != nil {
 			emit.startExpressionInstruction(op, spillHome, false)
 		}
 		if !live && emit != nil && emit.gcFrameRoots != nil {
@@ -1074,7 +1073,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			if _, _, err = popAny(); err != nil {
 				return integerSummary{}, err
 			}
-			if useExpressions && live {
+			if live && emit != nil {
 				emit.expressions.Take(h)
 			}
 		case 0x1b, 0x1c:
@@ -1172,7 +1171,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			w := locals[idx]
 			if op == 0x20 {
 				if live && emit != nil {
-					if useExpressions && !localRefs[idx] {
+					if !localRefs[idx] {
 						emit.pushExpression(h, shared.ExpressionFrame, w, int64(emit.LocalOffset(int(idx))))
 					} else {
 						emit.Load(5, emit.LocalOffset(int(idx)), w)
@@ -3213,12 +3212,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				return integerSummary{}, err
 			}
 			if live && emit != nil {
-				if useExpressions {
-					emit.pushExpression(h, shared.ExpressionConstant, w, v)
-				} else {
-					emit.Constant(5, v, w)
-					emit.Store(emit.SpillOffset(h), 5, w)
-				}
+				emit.pushExpression(h, shared.ExpressionConstant, w, v)
 			}
 			if err = push(w); err != nil {
 				return integerSummary{}, err
@@ -3250,12 +3244,12 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			if !ok {
 				return integerSummary{}, unsupported(fmt.Sprintf("integer opcode 0x%x", op))
 			}
-			expression := useExpressions && tapeInstruction(op)
+			trapping := integerDivision(operation)
 			if !unary {
 				if _, err = pop(); err != nil {
 					return integerSummary{}, err
 				}
-				if live && emit != nil && !expression {
+				if live && emit != nil && trapping {
 					emit.Load(6, emit.SpillOffset(h), w)
 				}
 			}
@@ -3263,11 +3257,11 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				return integerSummary{}, err
 			}
 			if live && emit != nil {
-				if expression {
+				if !trapping {
 					emit.applyExpression(operation, w, unary, resultWide, h, spillHome, false)
 				} else {
 					emit.Load(5, emit.SpillOffset(h), w)
-					emit.operation(operation, w, unary, resultWide)
+					emit.emitDivision(operation, w)
 					emit.Store(emit.SpillOffset(h), 5, resultWide)
 				}
 			}
@@ -3315,55 +3309,49 @@ func integerConversionOpcode(op byte) (shared.IntOp, bool, bool, bool, bool) {
 func (f *integerEmitter) trap(code, site int) {
 	f.traps = append(f.traps, integerTrap{site: site, code: code, sourcePC: f.sourcePC})
 }
-func (f *integerEmitter) operation(op shared.IntOp, w, unary, resultWide bool) {
-	if unary {
-		f.unaryOperation(op, 5, w, resultWide)
-		return
+
+// emitDivision handles the trapping integer operators after the operand tape
+// has restored the frame. X5 and X6 hold the operands, and X5 holds the result.
+func (f *integerEmitter) emitDivision(op shared.IntOp, w bool) {
+	f.trap(TrapDivideByZero, f.a.BranchLong(enc.EQ, enc.X6, enc.Zero))
+	if op == shared.IntDivS {
+		min := int64(-1 << 63)
+		if !w {
+			min = -1 << 31
+		}
+		f.Constant(7, min, w)
+		skip := f.a.BranchLong(enc.NE, enc.X5, enc.X7)
+		f.Constant(7, -1, w)
+		f.trap(TrapIntegerOverflow, f.a.BranchLong(enc.EQ, enc.X6, enc.X7))
+		if e := f.Patch(skip, f.Position()); e != nil {
+			f.err = e
+		}
 	}
-	switch op {
-	case shared.IntDivS, shared.IntDivU, shared.IntRemS, shared.IntRemU:
-		f.trap(TrapDivideByZero, f.a.BranchLong(enc.EQ, enc.X6, enc.Zero))
-		if op == shared.IntDivS {
-			min := int64(-1 << 63)
-			if !w {
-				min = -1 << 31
-			}
-			f.Constant(7, min, w)
-			skip := f.a.BranchLong(enc.NE, enc.X5, enc.X7)
-			f.Constant(7, -1, w)
-			f.trap(TrapIntegerOverflow, f.a.BranchLong(enc.EQ, enc.X6, enc.X7))
-			if e := f.Patch(skip, f.Position()); e != nil {
-				f.err = e
-			}
+	if w {
+		switch op {
+		case shared.IntDivS:
+			f.a.Div(enc.X5, enc.X5, enc.X6)
+		case shared.IntDivU:
+			f.a.Divu(enc.X5, enc.X5, enc.X6)
+		case shared.IntRemS:
+			f.a.Rem(enc.X5, enc.X5, enc.X6)
+		case shared.IntRemU:
+			f.a.Remu(enc.X5, enc.X5, enc.X6)
 		}
-		if w {
-			switch op {
-			case shared.IntDivS:
-				f.a.Div(enc.X5, enc.X5, enc.X6)
-			case shared.IntDivU:
-				f.a.Divu(enc.X5, enc.X5, enc.X6)
-			case shared.IntRemS:
-				f.a.Rem(enc.X5, enc.X5, enc.X6)
-			case shared.IntRemU:
-				f.a.Remu(enc.X5, enc.X5, enc.X6)
-			}
-		} else {
-			switch op {
-			case shared.IntDivS:
-				f.a.Divw(enc.X5, enc.X5, enc.X6)
-			case shared.IntDivU:
-				f.a.Divuw(enc.X5, enc.X5, enc.X6)
-			case shared.IntRemS:
-				f.a.Remw(enc.X5, enc.X5, enc.X6)
-			case shared.IntRemU:
-				f.a.Remuw(enc.X5, enc.X5, enc.X6)
-			}
+	} else {
+		switch op {
+		case shared.IntDivS:
+			f.a.Divw(enc.X5, enc.X5, enc.X6)
+		case shared.IntDivU:
+			f.a.Divuw(enc.X5, enc.X5, enc.X6)
+		case shared.IntRemS:
+			f.a.Remw(enc.X5, enc.X5, enc.X6)
+		case shared.IntRemU:
+			f.a.Remuw(enc.X5, enc.X5, enc.X6)
 		}
-		if !resultWide {
-			f.NormalizeI32(5)
-		}
-	default:
-		f.pureBinaryOperation(op, 5, 6, w)
+	}
+	if !w {
+		f.NormalizeI32(5)
 	}
 }
 

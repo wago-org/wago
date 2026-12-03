@@ -29,11 +29,15 @@ func tapeInstruction(op byte) bool {
 	default:
 		operation, _ := shared.DecodeIntegerOpcode(op)
 		if operation != shared.IntNone {
-			return operation < shared.IntDivU || operation > shared.IntRemS
+			return !integerDivision(operation)
 		}
 		_, _, _, _, ok := integerConversionOpcode(op)
 		return ok
 	}
+}
+
+func integerDivision(op shared.IntOp) bool {
+	return op >= shared.IntDivU && op <= shared.IntRemS
 }
 
 func (f *integerEmitter) pushExpression(slot int, kind shared.ExpressionKind, wide bool, bits int64) {

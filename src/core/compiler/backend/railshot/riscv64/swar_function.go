@@ -401,9 +401,6 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 		}
 	}
 	emitter := emit
-	// Custom cells choose wider frame homes through spill. Their operations
-	// are tape barriers, while ordinary integer values use the same lowering.
-	useExpressions := emitter != nil
 	for r.HasNext() {
 		emit = emitter
 		if !flow.live {
@@ -424,7 +421,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 		if err != nil {
 			return swarSummary{}, err
 		}
-		if useExpressions && emit != nil {
+		if emit != nil {
 			emit.startExpressionInstruction(op, spill, true)
 		}
 		if op != 0xfd && op != 0xfc && op != 0x01 && op != 0x0b && op != 0x1a {
@@ -1000,7 +997,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 				return swarSummary{}, unsupported("SWAR drop underflow")
 			}
 			h--
-			if useExpressions && emit != nil {
+			if emit != nil {
 				emit.expressions.Take(h)
 			}
 		case 0x20, 0x21, 0x22:
@@ -1017,7 +1014,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 				}
 				if emit != nil {
 					class := localClasses[index]
-					if useExpressions && (class == swarI32 || class == swarI64) {
+					if class == swarI32 || class == swarI64 {
 						emit.pushExpression(h-1, shared.ExpressionFrame, class == swarI64, int64(local(int(index))))
 					} else {
 						emit.swarLoad(local(int(index)), left)
@@ -1071,7 +1068,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 				return swarSummary{}, err
 			}
 			if emit != nil {
-				if useExpressions && (class == swarI32 || class == swarI64) {
+				if class == swarI32 || class == swarI64 {
 					emit.pushExpression(h-1, shared.ExpressionConstant, class == swarI64, int64(bits))
 					continue
 				}
@@ -3108,19 +3105,15 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 					return swarSummary{}, unsupported("SWAR scalar integer carrier class")
 				}
 			}
-			switch operation {
-			case shared.IntDivS, shared.IntDivU, shared.IntRemS, shared.IntRemU:
-				usesTraps = true
-			}
+			trapping := integerDivision(operation)
+			usesTraps = usesTraps || trapping
 			if emit != nil {
-				if useExpressions && tapeInstruction(op) {
+				if !trapping {
 					emit.applyExpression(operation, wide, unary, resultWide, h-arity, spill, true)
 				} else {
 					emit.Load(5, spill(h-arity), wide)
-					if !unary {
-						emit.Load(6, spill(h-1), wide)
-					}
-					emit.operation(operation, wide, unary, resultWide)
+					emit.Load(6, spill(h-1), wide)
+					emit.emitDivision(operation, wide)
 					emit.Store(spill(h-arity), 5, true)
 					emit.Store(spill(h-arity)+8, uint8(enc.Zero), true)
 				}
