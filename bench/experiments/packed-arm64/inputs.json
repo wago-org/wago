@@ -2,7 +2,7 @@
   "bounded_wago": {
     "src/core/compiler/backend/railshot/arm64/memory.go": "c6c2eca9588b10ddbec4489b4bc73d40813c1cf10d861c2069f3b29f527c8b5e"
   },
-  "wago_source_sha256": "72d367ac8537051c031606f4dcfe3452174f2155b78f2184d6fd47fde31847bf",
+  "wago_source_sha256": "8090298d9fae6c7afbdb666142ed35025747abc9adb1a7ddeb7df50e1bffa284",
   "wago": {
     "src/core/compiler/backend/railshot/arm64/compile.go": "f78ab856116a269c69d6b2006e6b6c25f47c1d4ea4b229bc7dae81b138bee455",
     "src/core/compiler/backend/railshot/arm64/driver.go": "51bbdd3b480a0b4bcf992a1f69b57e705cbe829b987398b1566734508b8abaa2",
@@ -12,7 +12,7 @@
     "src/core/runtime/basedata.go": "afd5552b1f4b258652b0bd168393f897a52e7e5c186cfc4e6a4cdff3cdb5e292",
     "src/core/runtime/code_buffer.go": "5c174402515ab3da7cd1f4485f4706cd9d8d1a5d7a11a97caec9db9bc89f1eba",
     "src/core/runtime/mem_linux.go": "595382eed2701ad3e830757fbb8128acf065a4fa37cfb1309548e98a33262b0d",
-    "src/wago/api.go": "135a10602f4ecb247f7394c43881ed66fe614f6a3f4129093640c176e263245d",
+    "src/wago/api.go": "e763452de8af30fb3fdb58469015cc9608d6de44f98c18c5890f2f724900d5ab",
     "src/wago/compiled_data.go": "823ca2bc339bea9a3db22104c473dabfda6ede0a79de289bfe2ca07c6c39fee6",
     "src/wago/fixture_residency_linux_arm64.go": null,
     "src/wago/instantiate.go": "6926d758e9c2bb9684474610daac8cf02268cb9a074f8d57d2ef71bb2f6b89f0"

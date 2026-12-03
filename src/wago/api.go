@@ -5717,17 +5717,6 @@ func appendInvokeSlotWidths(dst []bool, types []ValType) ([]bool, scalarSlotWidt
 	return dst, class, hasRefs
 }
 
-func appendValTypeSlotWidths(dst []bool, types []ValType) []bool {
-	for _, typ := range types {
-		if typ == ValV128 {
-			dst = append(dst, true, true)
-		} else {
-			dst = append(dst, isWideValType(typ))
-		}
-	}
-	return dst
-}
-
 func hasValType(types []ValType, want ValType) bool {
 	for _, typ := range types {
 		if typ == want {
