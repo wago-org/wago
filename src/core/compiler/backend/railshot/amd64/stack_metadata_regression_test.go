@@ -63,15 +63,16 @@ func TestIncrementalStackMetadataMatchesReconstruction(t *testing.T) {
 				node := f.s.alloc()
 				node.setElemKind(ekDeferred)
 				node.setValueType(mtI64)
-				node.arg0 = f.s.id(roots[len(roots)-arity])
+				var right nodeID
 				if arity == 2 {
-					node.arg1 = f.s.id(roots[len(roots)-1])
+					right = f.s.id(roots[len(roots)-1])
 				}
+				node.setChildren(f.s.id(roots[len(roots)-arity]), right)
 				f.s.pushDeferred(node)
 				roots = append(roots[:len(roots)-arity], node)
 			} else {
 				top := roots[len(roots)-1]
-				if op == 3 && top.isDeferred() && top.arg1 == 0 {
+				if op == 3 && top.isDeferred() && top.child1ID() == 0 {
 					f.s.erase(top)
 					f.s.exposeLogicalRoot(f.s.child0(top))
 					roots[len(roots)-1] = f.s.child0(top)

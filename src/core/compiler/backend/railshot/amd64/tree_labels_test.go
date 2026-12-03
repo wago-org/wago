@@ -20,20 +20,22 @@ func TestDeferredTreeLabelsMatchSeparateUpdates(t *testing.T) {
 		if i%11 == 0 {
 			right.st.kind = stLocalRef
 		}
-		if i%13 == 0 {
+		if i%13 == 0 && left.isDeferred() {
 			left.st.slot &^= 0x00ff0000
-			left.arg0, left.arg1 = s.id(right), s.id(s.testValueElem(storage{kind: stLocalRef}))
+			left.setChildren(s.id(right), s.id(s.testValueElem(storage{kind: stLocalRef})))
 		}
-		root := elem{st: storage{kind: deferredStorageKind, slot: rng.Uint32(), meta: uint8(rng.Intn(256)), cval: rng.Int63()}, arg0: s.id(left), arg1: s.id(right)}
+		root := elem{st: storage{kind: deferredStorageKind, slot: rng.Uint32(), meta: uint8(rng.Intn(256))}}
+		leftID, rightID := s.id(left), s.id(right)
 		if i%3 == 0 {
-			root.arg1 = 0
+			rightID = 0
 		}
 		if i%17 == 0 {
-			root.arg0 = 0
+			leftID = 0
 		}
+		root.setChildren(leftID, rightID)
 		reference := root
 		reference.setDeferredDepth(1 + max16(deferDepthOf(s.child0(&reference)), deferDepthOf(s.child1(&reference))))
-		reference.setRegisterNeed(combineRegisterNeed(s.treeRegisterNeed(s.child0(&reference)), s.treeRegisterNeed(s.child1(&reference)), reference.arg1 != 0))
+		reference.setRegisterNeed(combineRegisterNeed(s.treeRegisterNeed(s.child0(&reference)), s.treeRegisterNeed(s.child1(&reference)), reference.child1ID() != 0))
 		s.labelDeferredNode(&root)
 		if root != reference {
 			t.Fatalf("case %d: combined=%+v separate=%+v", i, root, reference)

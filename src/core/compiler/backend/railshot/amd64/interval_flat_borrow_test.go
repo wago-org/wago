@@ -17,7 +17,7 @@ func TestFlatIntervalBorrowMaskMatchesPhysicalForest(t *testing.T) {
 			node.setElemKind(ekDeferred)
 			node.setDeferredOp(opAdd)
 			node.setValueType(mtI64)
-			node.arg0, node.arg1 = f.s.id(root), f.s.id(right)
+			node.setChildren(f.s.id(root), f.s.id(right))
 			f.s.pushDeferred(node)
 			root = node
 		}
@@ -102,7 +102,7 @@ func BenchmarkIntervalBorrowMask(b *testing.B) {
 					node.setElemKind(ekDeferred)
 					node.setDeferredOp(opAdd)
 					node.setValueType(mtI64)
-					node.arg0, node.arg1 = f.s.id(root), f.s.id(right)
+					node.setChildren(f.s.id(root), f.s.id(right))
 					f.s.pushDeferred(node)
 					root = node
 				}

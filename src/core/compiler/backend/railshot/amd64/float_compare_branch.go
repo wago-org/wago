@@ -62,7 +62,7 @@ func (f *fn) fcmpNext(r *wasm.Reader, kind wOp, f64 bool) {
 				if profileEnabled && f.stats != nil && f.stats.RecordSources {
 					f.rememberProfileNode(node)
 				}
-				node.arg0, node.arg1 = f.s.id(left), f.s.id(right)
+				node.setChildren(f.s.id(left), f.s.id(right))
 				f.s.labelDeferredNode(node)
 				f.s.pushDeferred(node)
 				f.stats.peep("float-branch-defer")

@@ -26,7 +26,7 @@ func rhsRelocateFixture(f *fn) (root, right *elem) {
 		e.setElemKind(ekDeferred)
 		e.setDeferredOp(opSub)
 		e.setValueType(mtI64)
-		e.arg0, e.arg1 = f.s.id(left), f.s.id(right)
+		e.setChildren(f.s.id(left), f.s.id(right))
 		return f.s.pushDeferred(e)
 	}
 
@@ -184,7 +184,7 @@ func TestLocalSinkKeepsRegionalDestination(t *testing.T) {
 			e.setElemKind(ekDeferred)
 			e.setDeferredOp(opSub)
 			e.setValueType(mtI64)
-			e.arg0, e.arg1 = f.s.id(left), f.s.id(right)
+			e.setChildren(f.s.id(left), f.s.id(right))
 			return f.s.pushDeferred(e)
 		}
 		left := sub(value(13), value(5))

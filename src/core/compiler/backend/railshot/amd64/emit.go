@@ -528,7 +528,7 @@ func (s *stack) leaOperandSafe(e *elem) bool {
 	if isBinALU(e.deferredOp()) {
 		return s.leaOperandSafe(s.child0(e)) && s.leaOperandSafe(s.child1(e))
 	}
-	if isShift(e.deferredOp()) && e.arg1 != 0 && s.child1(e).isValue() && s.child1(e).st.kind == stConst {
+	if isShift(e.deferredOp()) && e.child1ID() != 0 && s.child1(e).isValue() && s.child1(e).st.kind == stConst {
 		return s.leaOperandSafe(s.child0(e))
 	}
 	return false
@@ -551,7 +551,7 @@ func (f *fn) tryLeaScaledAdd(node, left, right *elem, dest Reg) Reg {
 	if shl == left {
 		other = right
 	}
-	if shl.arg0 == 0 {
+	if shl.child0ID() == 0 {
 		return regNone
 	}
 

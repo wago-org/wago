@@ -11,7 +11,7 @@ func testValueElem(st storage) *elem {
 
 func (s *stack) testDeferredElem(op wOp, typ machineType, arg0, arg1 *elem) *elem {
 	e := s.alloc()
-	e.arg0, e.arg1 = s.id(arg0), s.id(arg1)
+	e.setChildren(s.id(arg0), s.id(arg1))
 	e.setElemKind(ekDeferred)
 	e.setDeferredOp(op)
 	e.setValueType(typ)

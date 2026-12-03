@@ -266,7 +266,7 @@ func TestLogicalOperandDepthCounterAMD64(t *testing.T) {
 	node := f.s.alloc()
 	node.setElemKind(ekDeferred)
 	node.setValueType(mtI64)
-	node.arg0, node.arg1 = f.s.id(left), f.s.id(right)
+	node.setChildren(f.s.id(left), f.s.id(right))
 	f.s.pushDeferred(node)
 	if got := f.depth(); got != 1 {
 		t.Fatalf("binary expression depth = %d, want 1", got)

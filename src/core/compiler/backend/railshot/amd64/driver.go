@@ -920,7 +920,7 @@ func (f *fn) trySelectLocalSink(r *wasm.Reader) (bool, error) {
 	// Only coalesce when the predicate already depends on the destination.
 	// Otherwise the conditional move introduces a new dependency on its old
 	// value, which can lengthen an independent chain of conditional updates.
-	if (cond.arg0 == 0 || !isTarget(f.s.child0(cond))) && (cond.arg1 == 0 || !isTarget(f.s.child1(cond))) {
+	if (cond.child0ID() == 0 || !isTarget(f.s.child0(cond))) && (cond.child1ID() == 0 || !isTarget(f.s.child1(cond))) {
 		return false, nil
 	}
 	// An immediate still needs a temporary register for CMOV. Leave it to the

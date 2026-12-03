@@ -21,7 +21,7 @@ func (s *stack) treeRegisterNeed(e *elem) int16 {
 	}
 	left := s.treeRegisterNeed(s.child0(e))
 	right := s.treeRegisterNeed(s.child1(e))
-	return combineRegisterNeed(left, right, e.arg1 != 0)
+	return combineRegisterNeed(left, right, e.child1ID() != 0)
 }
 
 func combineRegisterNeed(left, right int16, binary bool) int16 {
@@ -50,7 +50,7 @@ func (s *stack) labelDeferredNode(e *elem) {
 		rightNeed = s.treeRegisterNeed(s.child1(e))
 	}
 	depth := uint8(1 + max16(leftDepth, rightDepth))
-	need := uint8(combineRegisterNeed(leftNeed, rightNeed, e.arg1 != 0))
+	need := uint8(combineRegisterNeed(leftNeed, rightNeed, e.child1ID() != 0))
 	e.st.slot = e.st.slot&^0x00ffff00 | uint32(depth)<<8 | uint32(need)<<16
 }
 
@@ -87,7 +87,7 @@ func (s *stack) treeReorderSafe(e *elem) bool {
 	if !(isBinALU(e.deferredOp()) || isShift(e.deferredOp()) || isCompare(e.deferredOp()) || e.deferredOp() == opEqz || isUnary(e.deferredOp()) || isConvert(e.deferredOp())) {
 		return false
 	}
-	return s.treeReorderSafe(s.child0(e)) && (e.arg1 == 0 || s.treeReorderSafe(s.child1(e)))
+	return s.treeReorderSafe(s.child0(e)) && (e.child1ID() == 0 || s.treeReorderSafe(s.child1(e)))
 }
 
 // materializeTrapsBefore preserves earlier trapping operands before a boundary

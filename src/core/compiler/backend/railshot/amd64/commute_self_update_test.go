@@ -69,14 +69,8 @@ func TestFixedSelfUpdateAccumulatorSafety(t *testing.T) {
 	s := newStack()
 	value := s.testValueElem(storage{kind: stConst, typ: mtI32, cval: 1})
 	constant := s.testValueElem(storage{kind: stConst, typ: mtI32, cval: 2})
-	add := &elem{arg0: s.id(value), arg1: s.id(constant)}
-	add.setElemKind(ekDeferred)
-	add.setDeferredOp(opAdd)
-	add.setValueType(mtI32)
-	div := &elem{arg0: s.id(value), arg1: s.id(constant)}
-	div.setElemKind(ekDeferred)
-	div.setDeferredOp(opDivU)
-	div.setValueType(mtI32)
+	add := s.testDeferredElem(opAdd, mtI32, value, constant)
+	div := s.testDeferredElem(opDivU, mtI32, value, constant)
 
 	if !s.fixedSelfUpdateAccumulatorSafe(RDX, add, true) {
 		t.Fatal("safe ALU tree rejected for fixed RDX accumulator")

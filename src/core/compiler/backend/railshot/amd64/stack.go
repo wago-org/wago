@@ -144,7 +144,7 @@ func memRefFoldable(st storage, w bool) bool {
 
 // storage records where a value lives and its machine type.
 type storage struct {
-	cval int64  // constant value/bits for stConst
+	cval int64  // constant bits, memory-borrow state, or two deferred operand IDs
 	slot uint32 // spill-slot index, bounded GC array length for local refs, or int32 displacement bits for stMemRef
 	cold uint32 // index+1 into stack.cold for custom plugin values
 	idx  uint32 // local/global/function index, bounded GC array length, or packed stMemRef metadata
@@ -177,20 +177,12 @@ const (
 // control-frame marker. Deferred nodes carry their opcode and operand links.
 type elem struct {
 	// st is the variant payload. Concrete values use it as storage. Deferred
-	// nodes reuse slot for their opcode, depth, and register-need labels; those
-	// bits are otherwise dead for the variant. typ and metadata retain their
-	// ordinary value meaning in both variants.
+	// nodes reuse slot for their opcode, depth, and register-need labels, and
+	// cval for their two operand links.
 	st storage
 
 	// Intrusive doubly-linked list (physical stack order).
 	prev, next nodeID
-
-	// Deferred-action tree (valid when kind == ekDeferred): the two operand
-	// sub-tree roots. arg0 is the left/first operand (deeper on the stack), arg1
-	// the right/second. This is the explicit-child form of WARP's implicit
-	// sibling-over-the-physical-stack layout — architecturally equivalent (still a
-	// deferred tree condensed by the same allocator), simpler for nesting.
-	arg0, arg1 nodeID
 }
 
 type nodeID = shared.OperandID
@@ -214,6 +206,26 @@ func (e *elem) setElemKind(kind elemKind) {
 }
 
 func (e *elem) isValue() bool { return e.st.kind != deferredStorageKind }
+
+func (e *elem) child0ID() nodeID {
+	if e.isValue() {
+		return 0
+	}
+	left, _ := shared.UnpackOperandPair(e.st.cval)
+	return left
+}
+
+func (e *elem) child1ID() nodeID {
+	if e.isValue() {
+		return 0
+	}
+	_, right := shared.UnpackOperandPair(e.st.cval)
+	return right
+}
+
+func (e *elem) setChildren(left, right nodeID) {
+	e.st.cval = shared.PackOperandPair(left, right)
+}
 
 func (e *elem) deferredOp() wOp { return wOp(e.st.slot) }
 func (e *elem) setDeferredOp(op wOp) {
@@ -506,8 +518,8 @@ func (s *stack) id(e *elem) nodeID {
 
 func (s *stack) prev(e *elem) *elem   { return s.node(e.prev) }
 func (s *stack) next(e *elem) *elem   { return s.node(e.next) }
-func (s *stack) child0(e *elem) *elem { return s.node(e.arg0) }
-func (s *stack) child1(e *elem) *elem { return s.node(e.arg1) }
+func (s *stack) child0(e *elem) *elem { return s.node(e.child0ID()) }
+func (s *stack) child1(e *elem) *elem { return s.node(e.child1ID()) }
 
 // push appends e as the new top of the stack and returns it.
 func (s *stack) push(e *elem) *elem {
@@ -590,10 +602,10 @@ func (s *stack) pushDeferred(e *elem) *elem {
 	}
 	s.canonicalSlots = false
 	arity := 1
-	if e.arg1 != 0 {
+	if e.child1ID() != 0 {
 		arity = 2
 	}
-	if e.arg0 == 0 || int(s.logicalDepth) < arity {
+	if e.child0ID() == 0 || int(s.logicalDepth) < arity {
 		panic("amd64: deferred node has invalid logical operands")
 	}
 	left, right := s.child0(e), s.child1(e)
@@ -736,7 +748,7 @@ func (f *fn) pushBinOp(op wOp, typ machineType) {
 	if f.opt(optValueFacts) {
 		node.st.setValueFacts(deferredResultFacts(op, typ))
 	}
-	node.arg0, node.arg1 = f.s.id(left), f.s.id(right)
+	node.setChildren(f.s.id(left), f.s.id(right))
 	f.s.labelDeferredNode(node)
 	f.s.pushDeferred(node)
 	// A repeated borrowed local keeps intermediate values live until a larger
@@ -928,7 +940,7 @@ func (f *fn) pushUnOp(op wOp, typ machineType) {
 	if f.opt(optValueFacts) {
 		node.st.setValueFacts(deferredResultFacts(op, typ))
 	}
-	node.arg0 = f.s.id(operand)
+	node.setChildren(f.s.id(operand), 0)
 	f.s.labelDeferredNode(node)
 	f.s.pushDeferred(node)
 }

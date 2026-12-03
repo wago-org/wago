@@ -78,7 +78,7 @@ func (f *fn) tryMemoryCompareToFlags(node *elem) (Cond, bool) {
 	}
 	constant, cc := int64(0), condE
 	if node.deferredOp() != opEqz {
-		if !isCompare(node.deferredOp()) || node.arg1 == 0 || !f.s.child1(node).isValue() || f.s.child1(node).st.kind != stConst {
+		if !isCompare(node.deferredOp()) || node.child1ID() == 0 || !f.s.child1(node).isValue() || f.s.child1(node).st.kind != stConst {
 			return 0, false
 		}
 		constant, cc = f.s.child1(node).st.cval, condOf(node.deferredOp())

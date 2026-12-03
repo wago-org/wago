@@ -263,13 +263,13 @@ func (s *stack) treeAccumulatorSafe(e *elem) bool {
 		return false
 	}
 	if isShift(e.deferredOp()) {
-		if e.arg1 == 0 || !s.child1(e).isValue() || s.child1(e).st.kind != stConst {
+		if e.child1ID() == 0 || !s.child1(e).isValue() || s.child1(e).st.kind != stConst {
 			return false
 		}
 	} else if !(isBinALU(e.deferredOp()) || isCompare(e.deferredOp()) || isUnary(e.deferredOp()) || isConvert(e.deferredOp())) {
 		return false
 	}
-	return s.treeAccumulatorSafe(s.child0(e)) && (e.arg1 == 0 || s.treeAccumulatorSafe(s.child1(e)))
+	return s.treeAccumulatorSafe(s.child0(e)) && (e.child1ID() == 0 || s.treeAccumulatorSafe(s.child1(e)))
 }
 
 func associativeOp(op wOp) bool {

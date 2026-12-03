@@ -28,7 +28,7 @@ func (s *stack) ifPrefixLocal(root *elem) *elem {
 	}
 	value := root
 	if root.isDeferred() {
-		if root.deferredOp() != opAdd || root.arg0 == 0 || root.arg1 == 0 {
+		if root.deferredOp() != opAdd || root.child0ID() == 0 || root.child1ID() == 0 {
 			return nil
 		}
 		value, constant := s.child0(root), s.child1(root)

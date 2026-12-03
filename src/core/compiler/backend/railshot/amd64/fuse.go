@@ -44,7 +44,7 @@ func isFusableBranchPredicate(e *elem) bool {
 // Small i32 mask conditions can use a short byte TEST for select's zero flag.
 func (s *stack) isMaskedI32Condition(node *elem) bool {
 	if !swarMaskTestEnabled || node == nil || !node.isDeferred() || node.deferredOp() != opAnd ||
-		node.valueType() != mtI32 || node.arg1 == 0 || !s.child1(node).isValue() || s.child1(node).st.kind != stConst {
+		node.valueType() != mtI32 || node.child1ID() == 0 || !s.child1(node).isValue() || s.child1(node).st.kind != stConst {
 		return false
 	}
 	mask := uint32(s.child1(node).st.cval)
@@ -67,7 +67,7 @@ func (f *fn) tryMaskedPredicateToFlags(node *elem) (Cond, bool) {
 		inner = f.s.child0(node)
 	}
 	if inner == nil || !inner.isDeferred() || inner.deferredOp() != opAnd ||
-		inner.arg1 == 0 || !f.s.child1(inner).isValue() || f.s.child1(inner).st.kind != stConst ||
+		inner.child1ID() == 0 || !f.s.child1(inner).isValue() || f.s.child1(inner).st.kind != stConst ||
 		f.s.child1(inner).st.cval == 0 {
 		return 0, false
 	}

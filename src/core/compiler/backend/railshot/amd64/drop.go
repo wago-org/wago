@@ -31,7 +31,7 @@ func (f *fn) treeDiscardable(e *elem) bool {
 	}
 	if e.isDeferred() {
 		return deferredOpDiscardable(e.deferredOp()) && f.treeDiscardable(f.s.child0(e)) &&
-			(e.arg1 == 0 || f.treeDiscardable(f.s.child1(e)))
+			(e.child1ID() == 0 || f.treeDiscardable(f.s.child1(e)))
 	}
 	if e.st.hasEHRoot() {
 		return false
@@ -50,7 +50,7 @@ func deferredOpDiscardable(op wOp) bool {
 
 func (f *fn) discardTree(e *elem) {
 	if e.isDeferred() {
-		if e.arg1 != 0 {
+		if e.child1ID() != 0 {
 			f.discardTree(f.s.child1(e))
 		}
 		f.discardTree(f.s.child0(e))

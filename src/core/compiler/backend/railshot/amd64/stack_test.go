@@ -170,7 +170,7 @@ func TestStackFinishFunctionRetainsBoundedReusableOverflow(t *testing.T) {
 			t.Fatalf("discarded chunk %d still has a slice header", i)
 		}
 	}
-	if stale := s.chunks[0][:cap(s.chunks[0])][1]; stale.prev != 0 || stale.next != 0 || stale.arg0 != 0 || stale.arg1 != 0 {
+	if stale := s.chunks[0][:cap(s.chunks[0])][1]; stale.prev != 0 || stale.next != 0 || stale.st.cval != 0 {
 		t.Fatal("retained backing still points at prior-function nodes")
 	}
 }
@@ -327,8 +327,8 @@ func TestStackArenaClearsReusedNodesAcrossChunks(t *testing.T) {
 				t.Fatalf("pass %d node %d retained prior operand state: %+v", pass, i, *e)
 			}
 			*e = elem{
-				st:   storage{cval: -1, slot: 9, cold: 2, idx: 3, kind: deferredStorageKind, typ: mtCustom, reg: RAX, meta: 0xff},
-				prev: sentinelNodeID, next: sentinelNodeID, arg0: sentinelNodeID, arg1: sentinelNodeID,
+				st:   storage{cval: shared.PackOperandPair(sentinelNodeID, sentinelNodeID), slot: 9, cold: 2, idx: 3, kind: deferredStorageKind, typ: mtCustom, reg: RAX, meta: 0xff},
+				prev: sentinelNodeID, next: sentinelNodeID,
 			}
 		}
 		s.reset()

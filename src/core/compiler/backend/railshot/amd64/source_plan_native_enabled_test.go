@@ -142,7 +142,7 @@ func TestNativeSourcePlanActualDAGControls(t *testing.T) {
 			e.setElemKind(ekDeferred)
 			e.setDeferredOp(opAdd)
 			e.setValueType(mtI32)
-			e.arg0, e.arg1 = f.s.id(left), f.s.id(right)
+			e.setChildren(f.s.id(left), f.s.id(right))
 			f.s.pushDeferred(e)
 			st := f.sourcePlan
 			switch control {
@@ -151,7 +151,7 @@ func TestNativeSourcePlanActualDAGControls(t *testing.T) {
 			case "wrong type":
 				e.setValueType(mtI64)
 			case "swapped children":
-				e.arg0, e.arg1 = f.s.id(right), f.s.id(left)
+				e.setChildren(f.s.id(right), f.s.id(left))
 			case "missing child tag":
 				delete(st.associations, left)
 			case "stale child generation":
@@ -159,7 +159,7 @@ func TestNativeSourcePlanActualDAGControls(t *testing.T) {
 				n, _ := shared.SourceSlotNode(a.ref)
 				_, _ = shared.BindSourceSlot(st.owner.Token, a.slot, n)
 			case "prefix replaced":
-				e.arg0 = f.s.id(right)
+				e.setChildren(f.s.id(right), 0)
 			}
 			end := 5
 			if control == "reader fusion" {
@@ -381,7 +381,7 @@ func TestNativeSourcePlanPreservedPrefixControl(t *testing.T) {
 		e.setElemKind(ekDeferred)
 		e.setDeferredOp(opAdd)
 		e.setValueType(mtI32)
-		e.arg0, e.arg1 = f.s.id(left), f.s.id(right)
+		e.setChildren(f.s.id(left), f.s.id(right))
 		f.s.pushDeferred(e)
 		st := f.sourcePlan
 		if replace {
