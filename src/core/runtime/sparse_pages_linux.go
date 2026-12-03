@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && arm64
+//go:build linux && (amd64 || arm64 || riscv64)
 
 package runtime
 
@@ -14,21 +14,21 @@ import (
 	"unsafe"
 )
 
-const arm64PMDPageBytes = 2 << 20
+const linuxPMDPageBytes = 2 << 20
 
 func preferSmallLinearPages(mem []byte, initialBytes int) {
 	// Keep the initially sparse prefix on base pages. A growing memory can
 	// still use huge pages beyond this window.
-	if initialBytes <= arm64PMDPageBytes && len(mem) >= arm64PMDPageBytes {
-		preferBasePages(mem[:arm64PMDPageBytes])
+	if initialBytes <= linuxPMDPageBytes && len(mem) >= linuxPMDPageBytes {
+		preferBasePages(mem[:linuxPMDPageBytes])
 	}
 }
 
 func preferSmallStackPages(mem []byte) {
 	// Native stacks grow downward. A shallow invocation should not commit a
 	// huge page at the top of a mostly untouched reservation.
-	if len(mem) >= arm64PMDPageBytes {
-		preferBasePages(mem[len(mem)-arm64PMDPageBytes:])
+	if len(mem) >= linuxPMDPageBytes {
+		preferBasePages(mem[len(mem)-linuxPMDPageBytes:])
 	}
 }
 
@@ -45,8 +45,8 @@ func preferBasePages(mem []byte) {
 // Reuse normally preserves a reservation's previous advice. At the boundary
 // size, always use the same policy as a new reservation.
 func prepareReusedLinearPages(mem []byte, initialBytes int) {
-	if initialBytes == arm64PMDPageBytes && len(mem) > arm64PMDPageBytes {
-		preferBasePages(mem[:arm64PMDPageBytes])
+	if initialBytes == linuxPMDPageBytes && len(mem) > linuxPMDPageBytes {
+		preferBasePages(mem[:linuxPMDPageBytes])
 	}
 }
 
@@ -70,9 +70,9 @@ func reclaimSmallLinearPages(mem []byte) bool {
 // caller owns the entire rounded mapping and has stopped guest execution.
 func reclaimSparseLinearPages(mem []byte, logicalBytes int) bool {
 	const page, maxResident = 4096, 16
-	const pages = arm64PMDPageBytes/page + 1
-	midSize := logicalBytes > jobMemoryReclaimThreshold && logicalBytes < arm64PMDPageBytes
-	if (!midSize && logicalBytes != arm64PMDPageBytes) || syscall.Getpagesize() != page ||
+	const pages = linuxPMDPageBytes/page + 1
+	midSize := logicalBytes > jobMemoryReclaimThreshold && logicalBytes < linuxPMDPageBytes
+	if (!midSize && logicalBytes != linuxPMDPageBytes) || syscall.Getpagesize() != page ||
 		len(mem) != roundUpPage(basedataSize+logicalBytes) {
 		return false
 	}

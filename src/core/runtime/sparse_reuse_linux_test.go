@@ -1,4 +1,4 @@
-//go:build linux && arm64
+//go:build linux && (amd64 || arm64 || riscv64)
 
 package runtime
 
@@ -13,7 +13,7 @@ func TestReclaimSparseLinearPagesPreservesZeroOnReuse(t *testing.T) {
 	if syscall.Getpagesize() != page {
 		t.Skip("requires 4 KiB base pages")
 	}
-	j, err := NewJobMemory(arm64PMDPageBytes)
+	j, err := NewJobMemory(linuxPMDPageBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -21,7 +21,7 @@ func TestReclaimSparseLinearPagesPreservesZeroOnReuse(t *testing.T) {
 	for _, i := range []int{0, page, 15*page + 19, 144 * page, len(j.mem) - 1} {
 		j.mem[i] = 0x7f
 	}
-	if !reclaimSparseLinearPages(j.mem, arm64PMDPageBytes) {
+	if !reclaimSparseLinearPages(j.mem, linuxPMDPageBytes) {
 		t.Fatal("private sparse mapping was not eligible")
 	}
 	for i, b := range j.mem {
@@ -32,7 +32,7 @@ func TestReclaimSparseLinearPagesPreservesZeroOnReuse(t *testing.T) {
 	for i := 0; i < 32*page; i += page {
 		j.mem[i] = 0x47
 	}
-	if reclaimSparseLinearPages(j.mem, arm64PMDPageBytes) || j.mem[0] != 0x47 {
+	if reclaimSparseLinearPages(j.mem, linuxPMDPageBytes) || j.mem[0] != 0x47 {
 		t.Fatal("dense mapping did not defer to the ordinary discard")
 	}
 }
@@ -103,6 +103,9 @@ func TestReleaseTwoPageLinearMemoryKeepsPagesWarm(t *testing.T) {
 }
 
 func TestReleaseGrownLinearMemoryRetainsOnlyBoundedTail(t *testing.T) {
+	if syscall.Getpagesize() != pageSize {
+		t.Skip("requires 4 KiB base pages")
+	}
 	const logical = 19 * 65536
 	const page = 4096
 	j, err := NewJobMemory(logical)
@@ -139,6 +142,9 @@ func TestReleaseGrownLinearMemoryRetainsOnlyBoundedTail(t *testing.T) {
 }
 
 func TestReleaseAfterSmallerReuseDropsThePreviousTail(t *testing.T) {
+	if syscall.Getpagesize() != pageSize {
+		t.Skip("requires 4 KiB base pages")
+	}
 	const previous = 19 * 65536
 	const next = 4 * 65536
 	j, err := NewJobMemory(previous)

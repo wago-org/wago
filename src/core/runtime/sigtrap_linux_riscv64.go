@@ -37,6 +37,8 @@ type guardRV64UContext struct {
 	registers [32]uint64
 }
 
+const rv64GuardMemoryEnabled = true
+
 const (
 	guardRV64PCOffset            = unsafe.Offsetof(guardRV64UContext{}.registers)
 	guardRV64HomeOffset          = guardRV64PCOffset + 25*8
