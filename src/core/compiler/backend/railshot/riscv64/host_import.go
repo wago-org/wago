@@ -32,7 +32,7 @@ func admitHostBindings(m *wasm.Module, opts *CompileOptions) error {
 	if count > MaxFunctionImports {
 		return unsupported("aggregate function import bound")
 	}
-	validation := opts.Codegen.Validation
+	validation := opts.Validation
 	slots := atomicHelperSlots(m, validation)
 	if len(opts.ImportBindings) != count || (count == 0 && opts.SyncHostCalls && slots == 0 && !opts.OwnedExceptionReferences && !NeedsFunctionSubtypeHelpersWithAnalysis(m, validation)) {
 		return unsupported("dynamic host binding count")

@@ -38,9 +38,8 @@ func (s *functionEmissionScratch) startFunction(nlocals int, mode emissionMode) 
 	}
 	s.tape.Reset()
 	*f = integerEmitter{
-		target:       target{nlocals: nlocals, mode: mode},
-		expressions:  &s.tape,
-		gcFrameRoots: mode.gcFrameRoots,
+		target:      target{nlocals: nlocals, mode: mode},
+		expressions: &s.tape,
 	}
 	f.a.B = s.code
 	return f

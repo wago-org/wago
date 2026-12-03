@@ -7,7 +7,10 @@
 
 package wasm
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"github.com/wago-org/wago/internal/buildfeatures"
+)
 
 // ValidatedFuncFlags are architecture-neutral facts gathered while a function
 // body is being validated. They describe only successfully validated code.
@@ -124,10 +127,9 @@ func (a *ValidatedModuleAnalysis) DataStateCount() uint32 { return a.dataStateCo
 func (v *funcValidator) observeValidatedInstruction(f *ValidatedFuncFacts, in *Instruction, segmentCounts *validationSegmentCounts) {
 	word := instructionFacts(in.Kind)
 	f.Flags |= word &^ validatedInstructionPayload
-	if word&validatedInstructionPayload == 0 {
-		return
+	if word&validatedInstructionPayload != 0 {
+		v.observeValidatedInstructionPayload(f, in, segmentCounts)
 	}
-	v.observeValidatedInstructionPayload(f, in, segmentCounts)
 }
 
 // observeValidatedInstructionPayload records the uncommon facts that depend on
@@ -221,9 +223,11 @@ func (f *ValidatedFuncFacts) observeStructuredDirect(op *directOp) {
 			f.observeValType(op.blockType.Val)
 		}
 	case directTryTable:
-		f.observe(InstrTryTable)
-		if op.blockType.Kind == BlockVal {
-			f.observeValType(op.blockType.Val)
+		if buildfeatures.ExceptionHandling != 0 {
+			f.observe(InstrTryTable)
+			if op.blockType.Kind == BlockVal {
+				f.observeValType(op.blockType.Val)
+			}
 		}
 	}
 }

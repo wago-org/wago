@@ -171,7 +171,7 @@ func planCompiledSnapshot(c *Compiled, limit uint64, plan *compiledClonePlan) (u
 			return 0, b.err
 		}
 	}
-	if ns := c.Names; ns != nil {
+	if ns := c.Names; nameSectionForImage && ns != nil {
 		b.add(1, unsafe.Sizeof(*ns))
 		if ns.ModuleName != nil {
 			b.add(1, unsafe.Sizeof(*ns.ModuleName))

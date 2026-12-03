@@ -34,7 +34,7 @@ func TestProfileFPressurePreservesAllocationAndCode(t *testing.T) {
 						}
 						f.pushFReg(r, typ)
 					}
-					oldest := s.next(f.s.head)
+					oldest := f.s.next(f.s.head)
 					if r := f.allocFReg(avoid); r != 0 || oldest.st.kind != stSlot {
 						t.Fatalf("allocation changed: r=%v st=%+v", r, oldest.st)
 					}

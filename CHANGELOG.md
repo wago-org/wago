@@ -8,6 +8,10 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Changed
 
+- Shrink standalone Wasm executables by linking only the runtime paths used
+  by each compiled image.
+- Reduce the size of the standard and minimal runtime binaries shipped with
+  Wago.
 - Reduce compilation churn with compact validation tables, reused ARM64 operand
   storage, and deferred native-code mapping. Add a reproducible Linux ARM64
   benchmark preset for measuring peak RSS through compilation and execution.
@@ -43,6 +47,7 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Fixed
 
+- Build release binaries with Go 1.27.4 to pick up upstream security fixes.
 - Generate standalone modules with their own compiled-code finalizer.
 - Run `ref.cast` and `br_on_cast` against the abstract `func`, `extern`, and
   `exn` hierarchies (including `noextern`, `nofunc`, and `noexn`) instead of
