@@ -164,7 +164,7 @@ func (flow *swarFlow) condition() error {
 	}
 	*flow.h--
 	if flow.live && flow.emit != nil {
-		flow.emit.Load(5, flow.spill(*flow.h), false)
+		flow.emit.controlExpression(*flow.h, flow.spill, true)
 	}
 	return nil
 }

@@ -54,7 +54,7 @@ func (f *integerEmitter) startExpressionInstruction(op byte, spill func(int) int
 
 func tapeInstruction(op byte) bool {
 	switch op {
-	case 0x01, 0x1a, 0x20, 0x21, 0x22, 0x41, 0x42:
+	case 0x01, 0x04, 0x0d, 0x0e, 0x1a, 0x20, 0x21, 0x22, 0x41, 0x42:
 		return true
 	default:
 		operation, _ := shared.DecodeIntegerOpcode(op)
@@ -164,6 +164,20 @@ func (f *integerEmitter) storeExpression(home int32, wide, paired bool) {
 	if paired {
 		f.Store(home+8, uint8(enc.Zero), true)
 	}
+}
+
+// Load the condition or table selector in X5, leaving branch operands in
+// their canonical frame homes for either successor.
+func (f *integerEmitter) controlExpression(slot int, spill func(int) int32, paired bool) {
+	value := f.expressions.Take(slot)
+	f.materializeExpressionRoots(spill, paired)
+	if value == 0 {
+		f.Load(5, spill(slot), false)
+	} else {
+		f.emitExpression(value, 0)
+		f.profileOpcode(f.sourcePC)
+	}
+	f.expressions.Reset()
 }
 
 // Store a deferred operand directly into a local. Older tape roots may still

@@ -58,6 +58,31 @@ func TestExpressionTapeLocalWriteSinksRV64(t *testing.T) {
 	})
 }
 
+func TestExpressionTapeControlOperandsRV64(t *testing.T) {
+	body := []byte{
+		0x41, 35, // live prefix under the control frames
+		0x02, 0x7f,
+		0x41, 9, 0x20, 0, 0x41, 1, 0x71, 0x0d, 0, // branch with 9 if odd
+		0x1a, 0x41, 6, 0x0b, 0x6a,
+		0x20, 0, 0x45, 0x04, 0x7f, // add 3 if zero, 7 otherwise
+		0x41, 3, 0x05, 0x41, 7, 0x0b, 0x6a,
+		0x02, 0x7f, 0x02, 0x7f,
+		0x41, 8, 0x20, 0, 0x41, 1, 0x71, 0x0e, 1, 0, 1, // choose the inner or outer label
+		0x0b, 0x41, 2, 0x6a, 0x0b, 0x6a,
+		0x0b,
+	}
+	checkExpressionTapeRV64(t, body, 0x7f, []uint64{0, 2, 5, 0xffffffff}, func(input uint64) uint64 {
+		switch {
+		case input == 0:
+			return 54
+		case input&1 == 0:
+			return 58
+		default:
+			return 59
+		}
+	})
+}
+
 func TestExpressionTapeUnaryAndRotateRV64(t *testing.T) {
 	t.Run("i32", func(t *testing.T) {
 		body := []byte{

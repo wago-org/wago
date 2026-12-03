@@ -603,7 +603,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					return integerSummary{}, e
 				}
 				if live && emit != nil {
-					emit.Load(5, emit.SpillOffset(h), false)
+					emit.controlExpression(h, spillHome, false)
 				}
 			}
 			if e = match(params, paramRefs, false, true); e != nil {
@@ -815,7 +815,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				}
 				skip := -1
 				if live && emit != nil {
-					emit.Load(5, emit.SpillOffset(h), false)
+					emit.controlExpression(h, spillHome, false)
 					skip = emit.BranchZero(5)
 				}
 				if e = branch(label, true); e != nil {
@@ -945,7 +945,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				dataSkip := -1
 				wideLabels := depth > 256
 				if live && emit != nil {
-					emit.Load(5, emit.SpillOffset(h), false)
+					emit.controlExpression(h, spillHome, false)
 					dataSkip, e = emit.beginBranchTable(n, wideLabels)
 					if e != nil {
 						return integerSummary{}, e
@@ -1021,7 +1021,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				return integerSummary{}, e
 			}
 			if live && emit != nil {
-				emit.Load(5, emit.SpillOffset(h), false)
+				emit.controlExpression(h, spillHome, false)
 			}
 			signatureArity := -1
 			for i := uint32(0); i <= n; i++ {
