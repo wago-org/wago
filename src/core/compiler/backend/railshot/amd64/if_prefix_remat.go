@@ -127,12 +127,12 @@ func (f *fn) restoreIfPrefix(fr *ctrlFrame) {
 	x := local.st.index()
 	// Local residency may have changed while emitting the arms. Rebind the
 	// unchanged Wasm local through its current home, never its old borrowed reg.
-	st := storage{kind: stLocalRef, typ: mtI32, idx: uint32(x)}
+	st := storage{kind: stLocalRef, typ: mtI32, aux: uint32(x)}
 	if f.localConstZero(x) {
 		st = zeroStorage(mtI32)
 	} else if pr, _, ok := f.pinReg(x); ok {
 		f.recoverLocal(x)
-		st = storage{kind: stLocalReg, typ: mtI32, reg: pr, idx: uint32(x)}
+		st = storage{kind: stLocalReg, typ: mtI32, reg: pr, aux: uint32(x)}
 	}
 	f.replaceStorage(local, st)
 	// The local was detached during replacement; restore its summary as well.

@@ -51,7 +51,7 @@ func (s *stack) labelDeferredNode(e *elem) {
 	}
 	depth := uint8(1 + max16(leftDepth, rightDepth))
 	need := uint8(combineRegisterNeed(leftNeed, rightNeed, e.child1ID() != 0))
-	e.st.slot = e.st.slot&^0x00ffff00 | uint32(depth)<<8 | uint32(need)<<16
+	e.st.aux = e.st.aux&^0x00ffff00 | uint32(depth)<<8 | uint32(need)<<16
 }
 
 // A deferred child's labels occupy adjacent bytes of the same word. Load them
@@ -61,7 +61,7 @@ func storedTreeLabels(e *elem) (depth, need int16) {
 	if e == nil || !e.isDeferred() {
 		return 0, 1
 	}
-	labels := e.st.slot
+	labels := e.st.aux
 	return int16(uint8(labels >> 8)), int16(uint8(labels >> 16))
 }
 

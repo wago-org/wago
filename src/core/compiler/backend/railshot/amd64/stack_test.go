@@ -43,8 +43,8 @@ func TestStackCustomSidecarIsLazyAndCleared(t *testing.T) {
 	_, ordinaryReserved := s.nodeMemory()
 	e := s.pushValue(storage{kind: stReg, typ: mtCustom})
 	s.setElemCold(e, nil, []Reg{1, 2})
-	if e.st.cold == 0 || len(s.cold) != 1 {
-		t.Fatalf("custom sidecar index=%d len=%d, want nonzero and 1", e.st.cold, len(s.cold))
+	if e.st.cval == 0 || len(s.cold) != 1 {
+		t.Fatalf("custom sidecar index=%d len=%d, want nonzero and 1", e.st.cval, len(s.cold))
 	}
 	if _, reserved := s.nodeMemory(); reserved <= ordinaryReserved {
 		t.Fatalf("reserved node memory = %d, want more than ordinary %d", reserved, ordinaryReserved)
@@ -327,7 +327,7 @@ func TestStackArenaClearsReusedNodesAcrossChunks(t *testing.T) {
 				t.Fatalf("pass %d node %d retained prior operand state: %+v", pass, i, *e)
 			}
 			*e = elem{
-				st:   storage{cval: shared.PackOperandPair(sentinelNodeID, sentinelNodeID), slot: 9, cold: 2, idx: 3, kind: deferredStorageKind, typ: mtCustom, reg: RAX, meta: 0xff},
+				st:   storage{cval: shared.PackOperandPair(sentinelNodeID, sentinelNodeID), aux: 9, kind: deferredStorageKind, typ: mtCustom, reg: RAX, meta: 0xff},
 				prev: sentinelNodeID, next: sentinelNodeID,
 			}
 		}
@@ -412,8 +412,8 @@ func TestAssignPinnedLocalsUsesLocalDefs(t *testing.T) {
 func TestStackValentBlock(t *testing.T) {
 	s := newStack()
 	f := &fn{s: s}
-	a := f.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: 0})
-	b := f.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: 1})
+	a := f.pushValue(storage{kind: stLocalRef, typ: mtI32, aux: 0})
+	b := f.pushValue(storage{kind: stLocalRef, typ: mtI32, aux: 1})
 	f.pushBinOp(opAdd, mtI32) // a + b
 	add := f.s.back()
 	if !add.isDeferred() || s.child0(add) != a || s.child1(add) != b {
@@ -423,7 +423,7 @@ func TestStackValentBlock(t *testing.T) {
 		t.Fatalf("s.baseOfValentBlock(add) = %p, want a=%p", base, a)
 	}
 	// nest: (a+b) + c
-	c := f.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: 2})
+	c := f.pushValue(storage{kind: stLocalRef, typ: mtI32, aux: 2})
 	f.pushBinOp(opAdd, mtI32)
 	outer := f.s.back()
 	if s.child0(outer) != add || s.child1(outer) != c {

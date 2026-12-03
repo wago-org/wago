@@ -173,8 +173,8 @@ func runPureIfWithOptions(t *testing.T, m *wasm.Module, opts CompileOptions, arg
 func TestPureIntegerIfConditionMovePreservesTreesAndBarrierCursor(t *testing.T) {
 	f := newPureSelectFn()
 	prefix := f.pushValue(storage{kind: stConst, typ: mtI64, cval: 13})
-	f.pushValue(storage{kind: stLocalReg, typ: mtI32, reg: R9, idx: 0})
-	f.pushValue(storage{kind: stLocalReg, typ: mtI32, reg: R10, idx: 1})
+	f.pushValue(storage{kind: stLocalReg, typ: mtI32, reg: R9, aux: 0})
+	f.pushValue(storage{kind: stLocalReg, typ: mtI32, reg: R10, aux: 1})
 	f.pushBinOp(opEq, mtI32)
 	condition := f.s.back()
 	left, right, depth := f.s.child0(condition), f.s.child1(condition), f.s.logicalDepth

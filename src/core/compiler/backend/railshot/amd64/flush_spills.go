@@ -52,7 +52,7 @@ func (f *fn) stageFlushSpills(belowSlots int, belowRoots []*elem) {
 				f.a.Load64(scratch, RSP, f.spillOff(from+i))
 				f.a.Store64(RSP, f.spillOff(nextSlot+i), scratch)
 			}
-			e.st.slot = uint32(nextSlot)
+			e.st.aux = uint32(nextSlot)
 			nextSlot += width
 		}
 		if !overlaps {
@@ -100,6 +100,6 @@ func (f *fn) canonicalizeFlushSpills(slot int, roots []*elem, scratch Reg) {
 			f.a.Load64(scratch, RSP, f.spillOff(from+j))
 			f.a.Store64(RSP, f.spillOff(slot+j), scratch)
 		}
-		root.st.slot = uint32(slot)
+		root.st.aux = uint32(slot)
 	}
 }

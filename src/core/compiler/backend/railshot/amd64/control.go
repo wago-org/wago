@@ -1264,7 +1264,7 @@ func (f *fn) setDepthTypesWithGCRoots(types []machineType, gcRoots []bool) {
 		if typ == mtCustom {
 			canonical = false
 		}
-		value := f.pushValue(storage{kind: stSlot, typ: typ, slot: uint32(slot)})
+		value := f.pushValue(storage{kind: stSlot, typ: typ, aux: uint32(slot)})
 		if i < len(gcRoots) {
 			f.setStackGCRoot(value, gcRoots[i])
 		}

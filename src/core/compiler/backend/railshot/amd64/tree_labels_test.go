@@ -12,8 +12,8 @@ func TestDeferredTreeLabelsMatchSeparateUpdates(t *testing.T) {
 	rng := rand.New(rand.NewSource(50))
 	for i := 0; i < 8192; i++ {
 		s.reset()
-		left := s.testValueElem(storage{kind: deferredStorageKind, slot: rng.Uint32()})
-		right := s.testValueElem(storage{kind: deferredStorageKind, slot: rng.Uint32()})
+		left := s.testValueElem(storage{kind: deferredStorageKind, aux: rng.Uint32()})
+		right := s.testValueElem(storage{kind: deferredStorageKind, aux: rng.Uint32()})
 		if i%7 == 0 {
 			left.st.kind = stConst
 		}
@@ -21,10 +21,10 @@ func TestDeferredTreeLabelsMatchSeparateUpdates(t *testing.T) {
 			right.st.kind = stLocalRef
 		}
 		if i%13 == 0 && left.isDeferred() {
-			left.st.slot &^= 0x00ff0000
+			left.st.aux &^= 0x00ff0000
 			left.setChildren(s.id(right), s.id(s.testValueElem(storage{kind: stLocalRef})))
 		}
-		root := elem{st: storage{kind: deferredStorageKind, slot: rng.Uint32(), meta: uint8(rng.Intn(256))}}
+		root := elem{st: storage{kind: deferredStorageKind, aux: rng.Uint32(), meta: uint8(rng.Intn(256))}}
 		leftID, rightID := s.id(left), s.id(right)
 		if i%3 == 0 {
 			rightID = 0

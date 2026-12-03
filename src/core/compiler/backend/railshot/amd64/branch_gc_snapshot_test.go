@@ -23,7 +23,7 @@ func TestBranchGCRootsPreserveTypedSnapshot(t *testing.T) {
 	f := fn{s: newStack()}
 	want := []machineType{mtI32, mtI64, mtF64, mtI64}
 	for i, typ := range want {
-		value := f.pushValue(storage{kind: stSlot, typ: typ, slot: uint32(i)})
+		value := f.pushValue(storage{kind: stSlot, typ: typ, aux: uint32(i)})
 		if i == 1 || i == 3 {
 			f.setStackGCRoot(value, true)
 		}

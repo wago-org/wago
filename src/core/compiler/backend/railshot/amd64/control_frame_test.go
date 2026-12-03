@@ -598,7 +598,7 @@ func TestBlockEntryFlushesDeferredOrLargePrefixesAMD64(t *testing.T) {
 			f.m = &wasm.Module{Types: []wasm.RecType{{SubTypes: []wasm.SubType{{Final: true, Comp: wasm.CompType{Kind: wasm.CompFunc, Params: []wasm.ValType{wasm.I32}}}}}}}
 			depth := 33
 			if deferred {
-				f.pushValue(storage{kind: stSlot, typ: mtI32, slot: 8})
+				f.pushValue(storage{kind: stSlot, typ: mtI32, aux: 8})
 				f.pushValue(storage{kind: stConst, typ: mtI32, cval: 5})
 				f.pushBinOp(opAdd, mtI32)
 				if !f.s.back().isDeferred() {

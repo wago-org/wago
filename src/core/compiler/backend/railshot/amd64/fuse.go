@@ -163,7 +163,7 @@ func (f *fn) flushBelow(node *elem) int {
 			f.mov128StoreDisp(RSP, f.spillOff(slot), x)
 			f.releaseF(x)
 			root.setElemKind(ekValue)
-			f.replaceStorage(root, storage{kind: stSlot, typ: mtV128, slot: uint32(slot)})
+			f.replaceStorage(root, storage{kind: stSlot, typ: mtV128, aux: uint32(slot)})
 			slot += 2
 			continue
 		}
@@ -173,7 +173,7 @@ func (f *fn) flushBelow(node *elem) int {
 			} else {
 				f.a.Store64(RSP, f.spillOff(slot), root.st.reg)
 			}
-			f.replaceStorage(root, storage{kind: stSlot, typ: typ, slot: uint32(slot)})
+			f.replaceStorage(root, storage{kind: stSlot, typ: typ, aux: uint32(slot)})
 			slot++
 			continue
 		}
@@ -182,7 +182,7 @@ func (f *fn) flushBelow(node *elem) int {
 			f.a.FStoreDisp(RSP, f.spillOff(slot), x, true)
 			f.releaseF(x)
 			root.setElemKind(ekValue)
-			f.replaceStorage(root, storage{kind: stSlot, typ: typ, slot: uint32(slot)})
+			f.replaceStorage(root, storage{kind: stSlot, typ: typ, aux: uint32(slot)})
 			slot++
 			continue
 		}
@@ -190,7 +190,7 @@ func (f *fn) flushBelow(node *elem) int {
 		f.a.Store64(RSP, f.spillOff(slot), r)
 		f.release(r)
 		root.setElemKind(ekValue)
-		f.replaceStorage(root, storage{kind: stSlot, typ: typ, slot: uint32(slot)})
+		f.replaceStorage(root, storage{kind: stSlot, typ: typ, aux: uint32(slot)})
 		slot++
 	}
 	if slot > f.maxSpill {

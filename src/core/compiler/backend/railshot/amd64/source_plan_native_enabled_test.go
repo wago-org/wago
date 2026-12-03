@@ -122,7 +122,7 @@ func nativeSourceModelGet(t *testing.T, f *fn, pc int, x uint32) *elem {
 	t.Helper()
 	checkNativeSourceBefore(f, pc, 0x20)
 	checkNativeSourceGet(f, x)
-	e := f.s.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: x})
+	e := f.s.pushValue(storage{kind: stLocalRef, typ: mtI32, aux: x})
 	checkNativeSourceAfter(f, pc+2)
 	if r := shared.SourcePlanStatus(f.sourcePlan.owner.Token); r.Reason != regalloccheck.NoFailure {
 		t.Fatal(r)
@@ -206,7 +206,7 @@ func TestNativeSourcePlanActualSelections(t *testing.T) {
 					x = 1
 					checkNativeSourceGet(f, x)
 				}
-				f.s.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: x})
+				f.s.pushValue(storage{kind: stLocalRef, typ: mtI32, aux: x})
 				checkNativeSourceAfter(f, 2)
 			case "wrong literal":
 				checkNativeSourceBefore(f, 0, 0x41)
@@ -276,7 +276,7 @@ func TestNativeSourcePlanLocalRepresentationControls(t *testing.T) {
 				value.kind = stConst
 				value.cval = 3
 			case "wrong returned index":
-				value.idx = 1
+				value.aux = 1
 			}
 			e := f.s.pushValue(value)
 			checkNativeSourceAfter(f, 2)

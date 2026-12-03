@@ -602,9 +602,9 @@ type boundsCert struct {
 func boundsSource(s storage) (kind uint8, idx uint32) {
 	switch s.kind {
 	case stLocalReg, stLocalRef:
-		return 1, uint32(s.idx)
+		return 1, uint32(s.aux)
 	case stGlobReg:
-		return 2, uint32(s.idx)
+		return 2, uint32(s.aux)
 	default:
 		return 0, 0
 	}

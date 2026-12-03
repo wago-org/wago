@@ -10,7 +10,7 @@ import (
 func TestFlatIntervalBorrowMaskMatchesPhysicalForest(t *testing.T) {
 	for depth := 1; depth <= 32; depth++ {
 		f := fn{s: newStackWithCap(128), locals: []localDef{{reg: R12}, {reg: R13}, {reg: R14}}}
-		root := f.pushValue(storage{kind: stLocalReg, typ: mtI64, reg: R12, idx: 0})
+		root := f.pushValue(storage{kind: stLocalReg, typ: mtI64, reg: R12, aux: 0})
 		for level := 0; level < depth; level++ {
 			right := f.pushValue(memRefStorage(R13, int32(level*8), 8, false, true, 1))
 			node := f.s.alloc()
@@ -22,7 +22,7 @@ func TestFlatIntervalBorrowMaskMatchesPhysicalForest(t *testing.T) {
 			root = node
 		}
 		// A frame reference is a canonical memory home, not a register borrow.
-		f.pushValue(storage{kind: stLocalRef, typ: mtI64, idx: 2})
+		f.pushValue(storage{kind: stLocalRef, typ: mtI64, aux: 2})
 		check := func() {
 			t.Helper()
 			want := maskOf(R12, R13)
@@ -44,9 +44,9 @@ func TestFlatIntervalBorrowMaskMatchesPhysicalForest(t *testing.T) {
 // register recorded in a pending operand. Inactive locals do not own registers.
 func TestFlatIntervalBorrowMaskUsesCurrentHomes(t *testing.T) {
 	f := fn{s: newStack(), locals: []localDef{{reg: R14}, {reg: regNone}}}
-	f.pushValue(storage{kind: stLocalReg, typ: mtI64, reg: R12, idx: 0})
-	f.pushValue(storage{kind: stLocalReg, typ: mtI64, reg: R13, idx: 1})
-	f.pushValue(storage{kind: stLocalRef, typ: mtI64, idx: 0})
+	f.pushValue(storage{kind: stLocalReg, typ: mtI64, reg: R12, aux: 0})
+	f.pushValue(storage{kind: stLocalReg, typ: mtI64, reg: R13, aux: 1})
+	f.pushValue(storage{kind: stLocalRef, typ: mtI64, aux: 0})
 	if got := f.intervalBorrowedRegs(); got != maskOf(R14) {
 		t.Fatalf("borrowed=%x want=%x", got, maskOf(R14))
 	}
@@ -95,7 +95,7 @@ func BenchmarkIntervalBorrowMask(b *testing.B) {
 		for _, recursive := range []bool{false, true} {
 			b.Run(fmt.Sprintf("depth=%d/recursive=%v", depth, recursive), func(b *testing.B) {
 				f := fn{s: newStackWithCap(128), locals: []localDef{{reg: R12}, {reg: R13}}}
-				root := f.pushValue(storage{kind: stLocalReg, typ: mtI64, reg: R12, idx: 0})
+				root := f.pushValue(storage{kind: stLocalReg, typ: mtI64, reg: R12, aux: 0})
 				for level := 0; level < depth; level++ {
 					right := f.pushValue(memRefStorage(R13, int32(level*8), 8, false, true, 1))
 					node := f.s.alloc()

@@ -626,7 +626,7 @@ func (f *fn) forwardV128Local(x int, immediateSIMD bool) bool {
 			// The following SIMD opcode consumes this top-of-stack read before
 			// the older tee value can be released. Model it as a borrowed local
 			// register so three-operand instructions read it in place.
-			f.pushValue(storage{kind: stLocalReg, typ: mtV128, reg: e.st.reg, idx: uint32(x), meta: uint8(facts)})
+			f.pushValue(storage{kind: stLocalReg, typ: mtV128, reg: e.st.reg, aux: uint32(x), meta: uint8(facts)})
 			f.stats.peep("simd-local-forward")
 			return true
 		}

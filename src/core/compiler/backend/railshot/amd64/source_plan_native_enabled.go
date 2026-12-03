@@ -423,7 +423,7 @@ func checkNativeSourceAfter(f *fn, endPC int) {
 				}
 				switch e.st.kind {
 				case stLocalRef, stLocalReg:
-					if e.st.idx != c.Event.Index {
+					if e.st.aux != c.Event.Index {
 						st.fail(regalloccheck.InvalidGraph)
 						return
 					}

@@ -3,6 +3,7 @@
 package arm64
 
 import (
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"testing"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
@@ -74,7 +75,7 @@ func TestRegallocDeferredLoadAddressPair(t *testing.T) {
 			if !f.opt(optLoadPair) {
 				t.Fatal("load pair is disabled")
 			}
-			first.st.cval = memRefPayload(-1, first.st.memFlags()|1<<10) // address copied from local 0
+			first.st.cval = shared.PackMemoryOperand(-1, first.st.memFlags()|1<<10) // address copied from local 0
 			first.st.aux = 0
 			if !accepted {
 				first.st.aux = uint32(64 * first.st.memSize())

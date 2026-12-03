@@ -39,9 +39,9 @@ func (f *fn) lonePredicateRegisterSafe(predicate *elem, loopBackedge bool) bool 
 	if s.kind == stReg {
 		return !f.pinnedLocalMask.has(s.reg)
 	}
-	if !borrowedPredicateEnabled || !loopBackedge || s.kind != stLocalReg || int(s.idx) >= len(f.locals) || f.pinRelinquished {
+	if !borrowedPredicateEnabled || !loopBackedge || s.kind != stLocalReg || int(s.aux) >= len(f.locals) || f.pinRelinquished {
 		return false
 	}
-	local := f.locals[s.idx]
+	local := f.locals[s.aux]
 	return local.reg == s.reg && !local.isFloat && (local.state == lsReg || local.state == lsStackReg)
 }

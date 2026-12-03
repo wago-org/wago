@@ -34,7 +34,7 @@ func (f *fn) tryDivRemPair(r *wasm.Reader, opcode byte, op wOp, typ machineType)
 			return false
 		}
 		idx, err := look.U32()
-		if err != nil || uint64(idx)+uint64(f.localBase) != uint64(e.st.idx) {
+		if err != nil || uint64(idx)+uint64(f.localBase) != uint64(e.st.aux) {
 			return false
 		}
 	}

@@ -21,7 +21,7 @@ func TestMaterializeTrapsBeforePreservesPureTreesAndSlots(t *testing.T) {
 	f.pushValue(storage{kind: stConst, typ: mtI32})
 	f.pushBinOp(opDivU, mtI32)
 	trapping := f.s.back()
-	argument := f.pushValue(storage{kind: stSlot, typ: mtI32, slot: 0})
+	argument := f.pushValue(storage{kind: stSlot, typ: mtI32, aux: 0})
 	f.materializeTrapsBefore(argument)
 	if !pure.isDeferred() || !pureEqz.isDeferred() {
 		t.Fatal("pure prefix tree was eagerly materialized")
@@ -29,7 +29,7 @@ func TestMaterializeTrapsBeforePreservesPureTreesAndSlots(t *testing.T) {
 	if !trapping.isValue() || trapping.st.kind != stReg {
 		t.Fatalf("trapping prefix was not materialized: %+v", trapping.st)
 	}
-	if argument.st.kind != stSlot || argument.st.slot != 0 {
+	if argument.st.kind != stSlot || argument.st.aux != 0 {
 		t.Fatalf("argument slot changed before capture: %+v", argument.st)
 	}
 	if !registerCallArgNeedsCapture(argument) {

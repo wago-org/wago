@@ -143,12 +143,12 @@ func TestGCSubtypeProofCacheBound(t *testing.T) {
 func TestGCFreshStructFactEncoding(t *testing.T) {
 	for _, fact := range []gcFreshStructFact{
 		{
-			value:       storage{idx: 11, kind: stLocalRef, typ: mtF64},
+			value:       storage{aux: 11, kind: stLocalRef, typ: mtF64},
 			objectLocal: -1,
 			typeIndex:   17,
 		},
 		{
-			value:       storage{idx: 0x101, kind: stLocalRef, typ: mtI64},
+			value:       storage{aux: 0x101, kind: stLocalRef, typ: mtI64},
 			objectLocal: 0x5060708,
 			typeIndex:   0x1020304,
 		},

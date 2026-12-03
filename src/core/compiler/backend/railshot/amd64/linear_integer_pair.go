@@ -43,7 +43,7 @@ func (w *linearPairTree) collect(s *stack, e *elem, scale uint32) bool {
 			return false
 		}
 		for i := 0; i < w.count; i++ {
-			if w.terms[i].index == e.st.idx {
+			if w.terms[i].index == e.st.aux {
 				w.terms[i].coefficient += scale
 				w.terms[i].reads++
 				return true
@@ -52,7 +52,7 @@ func (w *linearPairTree) collect(s *stack, e *elem, scale uint32) bool {
 		if w.count == len(w.terms) {
 			return false
 		}
-		w.terms[w.count] = linearPairTerm{source: e, coefficient: scale, index: e.st.idx, reads: 1}
+		w.terms[w.count] = linearPairTerm{source: e, coefficient: scale, index: e.st.aux, reads: 1}
 		w.count++
 		return true
 	}

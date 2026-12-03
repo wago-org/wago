@@ -102,7 +102,7 @@ func (f *fn) occupy(e *elem, r Reg) {
 	e.setElemKind(ekValue)
 	e.st.kind, e.st.reg, e.st.cval = stReg, r, 0
 	e.st.meta &^= uint8(storageCapturedBounds)
-	e.st.idx, e.st.slot = 0, 0
+	e.st.aux = 0
 	if e.st.hasGCRoot() && e.st.hasLogicalRoot() {
 		f.s.hasGCRoots = true
 	}
@@ -286,7 +286,7 @@ func (f *fn) spill(e *elem) {
 		f.recordProfileCodeSite(spillStart, "gp-spill")
 	}
 	f.regUser[r] = nil
-	f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, slot: uint32(slot)})
+	f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, aux: uint32(slot)})
 }
 
 // allocSpillSlot returns the next 8-byte operand spill slot index, growing the frame.
@@ -349,7 +349,7 @@ func (f *fn) materialize(e *elem) Reg {
 		f.a.Load64(r, RBX, -int32(offFuncRefDescPtr))
 		f.a.TestSelf(r, true)
 		f.trapIf(condE, trapIndirectOOB)
-		f.a.LeaDisp(r, r, int32((e.st.idx+1)*runtime.FuncRefDescBytes))
+		f.a.LeaDisp(r, r, int32((e.st.aux+1)*runtime.FuncRefDescBytes))
 		f.occupy(e, r)
 		return r
 	case stSlot:

@@ -599,7 +599,7 @@ func (f *fn) intervalBorrowedRegs() regMask {
 
 func (f *fn) demoteIntervalLocalRefs(x int) {
 	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
-		if e.isValue() && e.st.kind == stLocalReg && e.st.idx == uint32(x) {
+		if e.isValue() && e.st.kind == stLocalReg && e.st.aux == uint32(x) {
 			f.s.canonicalSlots = false
 			e.st.kind = stLocalRef
 			e.st.reg = regNone

@@ -76,7 +76,7 @@ func (f *fn) homeVectorLocal(i int) {
 	// after writeback, since this boundary does not change the local's value.
 	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
 		if e.isValue() && e.st.kind == stLocalReg && e.st.typ == mtV128 && e.st.index() == x {
-			f.replaceStorage(e, storage{kind: stLocalRef, typ: mtV128, idx: uint32(x)})
+			f.replaceStorage(e, storage{kind: stLocalRef, typ: mtV128, aux: uint32(x)})
 		}
 	}
 	f.fpinnedLocalMask = f.fpinnedLocalMask.remove(reg)
@@ -113,7 +113,7 @@ func (f *fn) cacheVectorLocal(e *elem, x int, tee bool) bool {
 	f.vectorRegion.locals[i] = uint16(x + 1)
 	f.vectorRegion.next = uint8((i + 1) % len(f.vectorRegion.locals))
 	if tee {
-		f.replaceStorage(e, storage{kind: stLocalReg, typ: mtV128, reg: reg, idx: uint32(x), meta: uint8(facts)})
+		f.replaceStorage(e, storage{kind: stLocalReg, typ: mtV128, reg: reg, aux: uint32(x), meta: uint8(facts)})
 	} else {
 		f.erase(e)
 	}

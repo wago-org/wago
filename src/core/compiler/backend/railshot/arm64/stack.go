@@ -113,7 +113,7 @@ func memRefStorage(ea Reg, disp int32, size int, signed, wide bool, borrow, alia
 	if aliasLocal >= 0 {
 		sidx |= (aliasLocal + 1) << 10
 	}
-	return storage{kind: stMemRef, typ: typ, reg: ea, aux: uint32(disp), cval: memRefPayload(borrow, uint32(sidx))}
+	return storage{kind: stMemRef, typ: typ, reg: ea, aux: uint32(disp), cval: shared.PackMemoryOperand(borrow, uint32(sidx))}
 }
 
 func fmemRefStorage(ea Reg, disp int32, f64 bool, borrow, aliasLocal int) storage {
@@ -126,17 +126,13 @@ func fmemRefStorage(ea Reg, disp int32, f64 bool, borrow, aliasLocal int) storag
 	if aliasLocal >= 0 {
 		size |= (aliasLocal + 1) << 10
 	}
-	return storage{kind: stMemRef, typ: typ, reg: ea, aux: uint32(disp), cval: memRefPayload(borrow, uint32(size))}
-}
-
-func memRefPayload(borrow int, flags uint32) int64 {
-	return int64(uint64(flags)<<32 | uint64(uint32(borrow+1)))
+	return storage{kind: stMemRef, typ: typ, reg: ea, aux: uint32(disp), cval: shared.PackMemoryOperand(borrow, uint32(size))}
 }
 
 func (st storage) memDisp() int32     { return int32(st.aux) }
 func (st storage) slotIndex() int     { return int(st.aux) }
 func (st storage) index() int         { return int(st.aux) }
-func (st storage) memFlags() uint32   { return uint32(uint64(st.cval) >> 32) }
+func (st storage) memFlags() uint32   { return shared.MemoryOperandFlags(st.cval) }
 func (st storage) memSize() int       { return int(st.memFlags() & 0xff) }
 func (st storage) memSigned() bool    { return st.memFlags()&0x100 != 0 }
 func (st storage) memUXTW() bool      { return st.memFlags()&0x200 != 0 }
@@ -149,7 +145,7 @@ func (st storage) withMemUXTW() storage {
 
 // memBorrow returns the local whose pinned register serves as this deferred
 // load's address, or -1 when the address register is owned.
-func (st storage) memBorrow() int { return int(uint32(st.cval)) - 1 }
+func (st storage) memBorrow() int { return shared.MemoryOperandBorrow(st.cval) }
 
 // storage is the pointer-free payload of an operand tape record. Ordinary
 // values use cval for constant bits and aux for a local, global, function or

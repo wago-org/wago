@@ -25,7 +25,7 @@ func (s *stack) treeUsesBorrowedLocal(e *elem, kind storageKind, idx uint32) boo
 		return false
 	}
 	if e.isValue() {
-		return e.st.kind == kind && e.st.idx == idx
+		return e.st.kind == kind && e.st.aux == idx
 	}
 	return e.isDeferred() && (s.treeUsesBorrowedLocal(s.child0(e), kind, idx) || s.treeUsesBorrowedLocal(s.child1(e), kind, idx))
 }
@@ -86,15 +86,15 @@ type storageKind uint8
 const (
 	stInvalid   storageKind = iota
 	stConst                 // an immediate; cval holds the value/bits
-	stFuncRef               // exact staged local ref.func provenance; idx = function index
+	stFuncRef               // exact staged local ref.func provenance; aux = function index
 	stReg                   // a physical register the value OWNS; reg holds it
-	stSlot                  // a frame stack slot; slot holds the RSP-relative slot index
-	stLocalRef              // a frame-resident local read (lazy); idx = local index
-	stLocalReg              // a register-pinned local read (borrowed); reg = pinned reg, idx = local
-	stGlobalRef             // a reference to a wasm global; idx = global index
-	stGlobReg               // a value-pinned global read (borrowed); reg = pinned reg, idx = global
+	stSlot                  // a frame stack slot; aux holds the RSP-relative slot index
+	stLocalRef              // a frame-resident local read (lazy); aux = local index
+	stLocalReg              // a register-pinned local read (borrowed); reg = pinned reg, aux = local
+	stGlobalRef             // a reference to a wasm global; aux = global index
+	stGlobReg               // a value-pinned global read (borrowed); reg = pinned reg, aux = global
 	stMemRef                // a bounds-checked but not-yet-loaded memory value (deferred load):
-	//	reg = effective-address register, slot = static disp, idx = size|(signed<<8)
+	//	reg = effective-address register, aux = static disp, cval holds flags and local ownership
 )
 
 // memRefStorage builds the storage for a deferred integer load: the bounds check
@@ -112,7 +112,7 @@ func memRefStorage(ea Reg, disp int32, size int, signed, wide bool, borrow int) 
 	if signed {
 		sidx |= 0x100
 	}
-	return storage{kind: stMemRef, typ: typ, reg: ea, slot: uint32(disp), idx: uint32(sidx), cval: int64(borrow + 1)}
+	return storage{kind: stMemRef, typ: typ, reg: ea, aux: uint32(disp), cval: shared.PackMemoryOperand(borrow, uint32(sidx))}
 }
 
 func fmemRefStorage(ea Reg, disp int32, f64 bool, borrow int) storage {
@@ -122,18 +122,18 @@ func fmemRefStorage(ea Reg, disp int32, f64 bool, borrow int) storage {
 		typ = mtF64
 		size = 8
 	}
-	return storage{kind: stMemRef, typ: typ, reg: ea, slot: uint32(disp), idx: uint32(size), cval: int64(borrow + 1)}
+	return storage{kind: stMemRef, typ: typ, reg: ea, aux: uint32(disp), cval: shared.PackMemoryOperand(borrow, uint32(size))}
 }
 
-func (st storage) memDisp() int32  { return int32(st.slot) }
-func (st storage) slotIndex() int  { return int(st.slot) }
-func (st storage) index() int      { return int(st.idx) }
-func (st storage) memSize() int    { return int(st.idx & 0xff) }
-func (st storage) memSigned() bool { return st.idx&0x100 != 0 }
+func (st storage) memDisp() int32  { return int32(st.aux) }
+func (st storage) slotIndex() int  { return int(st.aux) }
+func (st storage) index() int      { return int(st.aux) }
+func (st storage) memSize() int    { return int(shared.MemoryOperandFlags(st.cval) & 0xff) }
+func (st storage) memSigned() bool { return shared.MemoryOperandFlags(st.cval)&0x100 != 0 }
 
 // memBorrow returns the local whose pinned register serves as this deferred
 // load's address, or -1 when the address register is owned.
-func (st storage) memBorrow() int { return int(st.cval) - 1 }
+func (st storage) memBorrow() int { return shared.MemoryOperandBorrow(st.cval) }
 
 // memRefFoldable reports whether a deferred load can be folded directly as an
 // ALU/CMP r/m operand of the given width — only full-width loads (no sub-width
@@ -142,12 +142,13 @@ func memRefFoldable(st storage, w bool) bool {
 	return (w && st.memSize() == 8) || (!w && st.memSize() == 4)
 }
 
-// storage records where a value lives and its machine type.
+// storage is the pointer-free payload of a tape record. Aux holds the
+// storage index, displacement, provenance marker or deferred operation labels.
+// The second word of data lives in cval, whose interpretation follows the
+// storage kind and machine type.
 type storage struct {
-	cval int64  // constant bits, memory-borrow state, or two deferred operand IDs
-	slot uint32 // spill-slot index, bounded GC array length for local refs, or int32 displacement bits for stMemRef
-	cold uint32 // index+1 into stack.cold for custom plugin values
-	idx  uint32 // local/global/function index, bounded GC array length, or packed stMemRef metadata
+	cval int64
+	aux  uint32
 	kind storageKind
 	typ  machineType
 	reg  Reg
@@ -177,7 +178,7 @@ const (
 // control-frame marker. Deferred nodes carry their opcode and operand links.
 type elem struct {
 	// st is the variant payload. Concrete values use it as storage. Deferred
-	// nodes reuse slot for their opcode, depth, and register-need labels, and
+	// nodes reuse aux for their opcode, depth, and register-need labels, and
 	// cval for their two operand links.
 	st storage
 
@@ -227,21 +228,21 @@ func (e *elem) setChildren(left, right nodeID) {
 	e.st.cval = shared.PackOperandPair(left, right)
 }
 
-func (e *elem) deferredOp() wOp { return wOp(e.st.slot) }
+func (e *elem) deferredOp() wOp { return wOp(e.st.aux) }
 func (e *elem) setDeferredOp(op wOp) {
-	e.st.slot = e.st.slot&^0xff | uint32(op)
+	e.st.aux = e.st.aux&^0xff | uint32(op)
 }
 
 // deferredDepth is the deferred-subtree height. registerNeed is its bounded
 // Sethi-Ullman label. Both fit in a byte: depth is capped at maxDeferDepth and
 // register demand cannot exceed that height plus one.
-func (e *elem) deferredDepth() int16 { return int16(uint8(e.st.slot >> 8)) }
+func (e *elem) deferredDepth() int16 { return int16(uint8(e.st.aux >> 8)) }
 func (e *elem) setDeferredDepth(depth int16) {
-	e.st.slot = e.st.slot&^0xff00 | uint32(uint8(depth))<<8
+	e.st.aux = e.st.aux&^0xff00 | uint32(uint8(depth))<<8
 }
-func (e *elem) registerNeed() int16 { return int16(uint8(e.st.slot >> 16)) }
+func (e *elem) registerNeed() int16 { return int16(uint8(e.st.aux >> 16)) }
 func (e *elem) setRegisterNeed(need int16) {
-	e.st.slot = e.st.slot&^0xff0000 | uint32(uint8(need))<<16
+	e.st.aux = e.st.aux&^0xff0000 | uint32(uint8(need))<<16
 }
 
 func (e *elem) valueType() machineType { return e.st.typ }
@@ -367,16 +368,16 @@ func (s *stack) reset() {
 }
 
 func (s *stack) elemCold(e *elem) *elemCold {
-	if e.st.cold == 0 {
+	if e.st.typ != mtCustom || e.st.cval == 0 {
 		return nil
 	}
-	return &s.cold[e.st.cold-1]
+	return &s.cold[e.st.cval-1]
 }
 
 func (s *stack) setElemCold(e *elem, custom *coreplugins.CustomType, vregs []Reg) {
-	if e.st.cold == 0 {
+	if e.st.cval == 0 {
 		s.cold = append(s.cold, elemCold{})
-		e.st.cold = uint32(len(s.cold))
+		e.st.cval = int64(len(s.cold))
 	}
 	*s.elemCold(e) = elemCold{custom: custom, vregs: vregs}
 }
@@ -586,7 +587,7 @@ func (s *stack) pushLocalRead(kind storageKind, typ machineType, reg Reg, index 
 	e.st.kind = kind
 	e.st.typ = typ
 	e.st.reg = reg
-	e.st.idx = index
+	e.st.aux = index
 	e.st.meta = uint8(storageLogicalRoot)
 	s.pendingEffects |= pendingLocalRef
 	s.logicalDepth++
@@ -720,7 +721,7 @@ func (f *fn) pushBinOp(op wOp, typ machineType) {
 	// Only matching local leaves can simplify. Reject other storage here so
 	// deferred trees and ordinary RHS operands avoid entering the cold helper.
 	if (left.st.kind == stLocalRef || left.st.kind == stLocalReg) &&
-		left.st.kind == right.st.kind && left.st.idx == right.st.idx &&
+		left.st.kind == right.st.kind && left.st.aux == right.st.aux &&
 		f.simplifySameOperand(op, typ, left, right) {
 		f.stats.peep("same-operand")
 		return
@@ -757,7 +758,7 @@ func (f *fn) pushBinOp(op wOp, typ machineType) {
 	// Materialize earlier trapping roots first to preserve source trap order.
 	if repeatedLocalEarly && (op == opAdd || op == opSub || op == opMul) && f.s.logicalDepth >= 2 && left.isDeferred() && right.isValue() &&
 		(right.st.kind == stLocalReg || right.st.kind == stLocalRef) &&
-		f.hasNearbyDeferredRoot(node) && f.s.treeUsesBorrowedLocal(left, right.st.kind, right.st.idx) && f.s.treeReorderSafe(node) {
+		f.hasNearbyDeferredRoot(node) && f.s.treeUsesBorrowedLocal(left, right.st.kind, right.st.aux) && f.s.treeReorderSafe(node) {
 		f.materializeTrapsBefore(node)
 		f.materialize(node)
 		f.stats.peep("repeated-local-early")
@@ -852,7 +853,7 @@ func (f *fn) simplifySameOperand(op wOp, typ machineType, left, right *elem) boo
 		return false
 	}
 	sameLocal := (left.st.kind == stLocalRef || left.st.kind == stLocalReg) &&
-		left.st.kind == right.st.kind && left.st.idx == right.st.idx
+		left.st.kind == right.st.kind && left.st.aux == right.st.aux
 	if !sameLocal {
 		return false
 	}

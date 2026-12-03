@@ -93,7 +93,7 @@ func (f *fn) globalGetIndex(x uint32) error {
 		if wasm.EqualValType(gtv, wasm.I64) {
 			typ = mtI64
 		}
-		f.pushValue(storage{kind: stGlobReg, typ: typ, reg: reg, idx: x})
+		f.pushValue(storage{kind: stGlobReg, typ: typ, reg: reg, aux: x})
 		return nil
 	}
 	cell := f.globalCellPtr(x) // cached, pinned — read the value into a separate reg
@@ -136,7 +136,7 @@ func (f *fn) realizeGlobalRefs(x uint32, skipFrom *elem) {
 		}
 		next := f.s.next(e)
 		switch {
-		case e.isValue() && e.st.kind == stGlobReg && e.st.idx == x:
+		case e.isValue() && e.st.kind == stGlobReg && e.st.aux == x:
 			f.materialize(e)
 		case e.isDeferred() && f.s.subtreeRefsGlobal(e, x):
 			f.condense(e, regNone)
@@ -152,7 +152,7 @@ func (s *stack) subtreeRefsGlobal(e *elem, x uint32) bool {
 		return false
 	}
 	if e.isValue() {
-		return e.st.kind == stGlobReg && e.st.idx == x
+		return e.st.kind == stGlobReg && e.st.aux == x
 	}
 	if e.isDeferred() {
 		return s.subtreeRefsGlobal(s.child0(e), x) || s.subtreeRefsGlobal(s.child1(e), x)

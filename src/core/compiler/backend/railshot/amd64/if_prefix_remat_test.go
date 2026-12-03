@@ -104,7 +104,7 @@ func TestIfPrefixRematProof(t *testing.T) {
 	if f.ifPrefixUnchanged(wasm.NewReader(long), 0) {
 		t.Fatal("unbounded scan")
 	}
-	local := &elem{st: storage{kind: stLocalRef, typ: mtI32, idx: 1}}
+	local := &elem{st: storage{kind: stLocalRef, typ: mtI32, aux: 1}}
 	for _, kind := range []storageKind{stReg, stSlot, stMemRef, stGlobalRef} {
 		bad := &elem{st: storage{kind: kind, typ: mtI32}}
 		if f.s.ifPrefixLocal(bad) != nil {

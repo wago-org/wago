@@ -1337,10 +1337,10 @@ func (f *fn) forwardTinyReferenceParam(t *inlineTarget) bool {
 	argument := f.s.back()
 	if argument == nil || !argument.isValue() ||
 		(argument.st.kind != stLocalRef && argument.st.kind != stLocalReg) ||
-		int(argument.st.idx) >= f.nLocals || argument.st.typ != mtI64 {
+		int(argument.st.aux) >= f.nLocals || argument.st.typ != mtI64 {
 		return false
 	}
-	f.inlineForward[0] = argument.st.idx
+	f.inlineForward[0] = argument.st.aux
 	f.inlineForwardN = 1
 	f.erase(argument)
 	f.stats.peep("inline-reference-param-forward")
@@ -1362,10 +1362,10 @@ func (f *fn) forwardIntegerParams(t *inlineTarget) bool {
 	e := f.s.back()
 	for i := params - 1; i >= 0; i-- {
 		if e == nil || e == f.s.head || !e.isValue() || (e.st.kind != stLocalRef && e.st.kind != stLocalReg) ||
-			int(e.st.idx) >= f.nLocals || e.st.typ != localTypes[i] || f.localType[e.st.idx] != localTypes[i] {
+			int(e.st.aux) >= f.nLocals || e.st.typ != localTypes[i] || f.localType[e.st.aux] != localTypes[i] {
 			return false
 		}
-		sources[i] = e.st.idx
+		sources[i] = e.st.aux
 		e = f.s.prev(e)
 	}
 	for range params {

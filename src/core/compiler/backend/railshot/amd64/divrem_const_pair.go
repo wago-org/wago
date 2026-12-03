@@ -40,7 +40,7 @@ func (f *fn) tryDivRemConstPair(node *elem, dest Reg) (Reg, bool) {
 		if otherLocal == nil || otherLocal == f.s.head || !otherLocal.isValue() {
 			return regNone, false
 		}
-		if otherLocal.valueType() == mtI32 && otherLocal.st.kind == local.st.kind && otherLocal.st.idx == local.st.idx {
+		if otherLocal.valueType() == mtI32 && otherLocal.st.kind == local.st.kind && otherLocal.st.aux == local.st.aux {
 			break
 		}
 		if otherLocal.valueType() != mtI32 && otherLocal.valueType() != mtI64 {
@@ -54,7 +54,7 @@ func (f *fn) tryDivRemConstPair(node *elem, dest Reg) (Reg, bool) {
 		otherLocal = f.s.next(otherLocal)
 	}
 	if otherLocal == nil || !otherLocal.isValue() || otherLocal.valueType() != mtI32 ||
-		otherLocal.st.kind != local.st.kind || otherLocal.st.idx != local.st.idx {
+		otherLocal.st.kind != local.st.kind || otherLocal.st.aux != local.st.aux {
 		return regNone, false
 	}
 	otherConstant := f.s.next(otherLocal)

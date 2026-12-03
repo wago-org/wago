@@ -50,7 +50,7 @@ func (f *fn) replaceStorage(e *elem, st storage) {
 		f.s.hasGCRoots = true
 	}
 	if st.typ == mtCustom {
-		st.cold = e.st.cold
+		st.cval = e.st.cval
 	}
 	e.st = st
 	if regallocCheckEnabled {

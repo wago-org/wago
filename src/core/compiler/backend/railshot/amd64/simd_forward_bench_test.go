@@ -40,7 +40,7 @@ func TestVectorForwardIgnoresDetachedOwner(t *testing.T) {
 		t.Fatal("missed live alias")
 	}
 	got := f.s.back().st
-	if got.kind != stLocalReg || got.reg != 4 || got.idx != 0 {
+	if got.kind != stLocalReg || got.reg != 4 || got.aux != 0 {
 		t.Fatalf("wrong forwarded value: %#v", got)
 	}
 }

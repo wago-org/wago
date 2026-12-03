@@ -870,7 +870,7 @@ func (f *fn) tryFscalarLocalSet(r *wasm.Reader, f64 bool, arity int, emit func(R
 	f.markLocalDirty(x)
 	f.stats.peep(stat)
 	if op == 0x22 {
-		f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: pr, idx: uint32(x)})
+		f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: uint32(x)})
 	}
 	return true, nil
 }
@@ -912,7 +912,7 @@ func (f *fn) trySelectLocalSink(r *wasm.Reader) (bool, error) {
 		return false, nil
 	}
 	isTarget := func(e *elem) bool {
-		return e.isValue() && e.st.kind == stLocalReg && e.st.idx == uint32(x) && e.st.reg == pr
+		return e.isValue() && e.st.kind == stLocalReg && e.st.aux == uint32(x) && e.st.reg == pr
 	}
 	if isTarget(a) == isTarget(b) {
 		return false, nil
@@ -941,7 +941,7 @@ func (f *fn) trySelectLocalSink(r *wasm.Reader) (bool, error) {
 		}
 		switch x.st.kind {
 		case stLocalReg, stLocalRef:
-			return (y.st.kind == stLocalReg || y.st.kind == stLocalRef) && x.st.idx == y.st.idx
+			return (y.st.kind == stLocalReg || y.st.kind == stLocalRef) && x.st.aux == y.st.aux
 		case stReg:
 			return y.st.kind == stReg && x.st.reg == y.st.reg
 		}
@@ -1244,7 +1244,7 @@ func (f *fn) realizeLocalRefs(x int, skipFrom *elem) {
 		}
 		next := f.s.next(e)
 		switch {
-		case e.isValue() && (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.idx == uint32(x):
+		case e.isValue() && (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.aux == uint32(x):
 			// Capturing an i32 local emits a 32-bit load or move. Its owned
 			// copy has a zero upper half even if the original local is later
 			// overwritten, so retain that fact with the captured value.
@@ -1258,7 +1258,7 @@ func (f *fn) realizeLocalRefs(x int, skipFrom *elem) {
 			// continuing alias of the local. Do not let a later GC access reuse a
 			// raw-address certificate for the local's newly assigned value.
 			if e.isValue() && e.st.kind == stReg {
-				e.st.slot = 0
+				e.st.aux = 0
 			}
 			if extent > 0 && e.st.kind == stReg {
 				e.st.cval = int64(extent)
@@ -1284,7 +1284,7 @@ func (s *stack) subtreeRefsLocal(e *elem, x int) bool {
 		return false
 	}
 	if e.isValue() {
-		return (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.idx == uint32(x)
+		return (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.aux == uint32(x)
 	}
 	if e.isDeferred() {
 		return s.subtreeRefsLocal(s.child0(e), x) || s.subtreeRefsLocal(s.child1(e), x)
@@ -1430,7 +1430,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 				f.replaceStorage(e, originalSlot)
 				f.stats.peep("tee-slot-predicate")
 			} else {
-				f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, idx: uint32(x)}) // borrowed ref stays
+				f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: uint32(x)}) // borrowed ref stays
 			}
 		} else {
 			f.erase(e)
@@ -1461,7 +1461,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 		}
 		f.markLocalDirty(x)
 		if tee {
-			f.replaceStorage(e, storage{kind: stLocalReg, typ: mtV128, reg: pr, idx: uint32(x), meta: uint8(facts)})
+			f.replaceStorage(e, storage{kind: stLocalReg, typ: mtV128, reg: pr, aux: uint32(x), meta: uint8(facts)})
 		} else {
 			f.erase(e)
 		}
@@ -1502,7 +1502,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 		}
 		f.markLocalDirty(x)
 		if tee {
-			f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, idx: uint32(x)})
+			f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: uint32(x)})
 		} else {
 			f.erase(e)
 		}

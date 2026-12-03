@@ -33,3 +33,13 @@ func PackOperandPair(left, right OperandID) int64 {
 func UnpackOperandPair(payload int64) (OperandID, OperandID) {
 	return OperandID(uint32(payload)), OperandID(uint64(payload) >> 32)
 }
+
+// PackMemoryOperand stores load flags and one-based borrowed local ownership
+// in the literal word of a memory operand. A borrow of -1 means the tape
+// record owns its address register.
+func PackMemoryOperand(borrow int, flags uint32) int64 {
+	return int64(uint64(flags)<<32 | uint64(uint32(borrow+1)))
+}
+
+func MemoryOperandFlags(payload int64) uint32 { return uint32(uint64(payload) >> 32) }
+func MemoryOperandBorrow(payload int64) int   { return int(uint32(payload)) - 1 }

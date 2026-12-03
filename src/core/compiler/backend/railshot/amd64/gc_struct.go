@@ -347,7 +347,7 @@ func (f *fn) getGCFreshStructFact() (gcFreshStructFact, bool) {
 		f.invalidateGCFreshStructFact()
 		return gcFreshStructFact{}, false
 	}
-	value := storage{kind: stLocalRef, typ: f.localType[sourceLocal], idx: sourceLocal}
+	value := storage{kind: stLocalRef, typ: f.localType[sourceLocal], aux: sourceLocal}
 	return gcFreshStructFact{value: value, objectLocal: objectLocal, typeIndex: indices[0]}, true
 }
 
@@ -565,7 +565,7 @@ func (f *fn) emitGCI31Test(sub uint32, r *wasm.Reader) error {
 			f.pushValue(storage{kind: stConst, typ: mtI32, cval: matched})
 			return nil
 		}
-		if _, targetIsFunc := f.m.TypeFunc(uint32(heap)); targetIsFunc && top != nil && top.isValue() && top.st.kind == stFuncRef && top.st.idx >= uint32(f.m.ImportedFuncCount()) && top.st.idx < uint32(len(f.m.FuncTypes)) {
+		if _, targetIsFunc := f.m.TypeFunc(uint32(heap)); targetIsFunc && top != nil && top.isValue() && top.st.kind == stFuncRef && top.st.aux >= uint32(f.m.ImportedFuncCount()) && top.st.aux < uint32(len(f.m.FuncTypes)) {
 			f.popValue()
 			actual := wasm.Ref(false, wasm.IndexedHeap(f.m.FuncTypes[top.st.index()]), false)
 			required := wasm.Ref(nullable, wasm.IndexedHeap(wasm.TypeIdx{Index: uint32(heap)}), false)
@@ -1432,7 +1432,7 @@ func stagedStructField(m *wasm.Module, typeIndex, fieldIndex uint32) (wasm.Field
 // pins or spill them through a helper. Recover from the current local state.
 func (f *fn) pushGCForwardedValue(value storage) {
 	if value.kind == stLocalRef {
-		x := int(value.idx)
+		x := int(value.aux)
 		if reg, _, pinned := f.pinReg(x); pinned {
 			f.recoverLocal(x)
 			value.kind, value.reg = stLocalReg, reg

@@ -47,7 +47,7 @@ func (f *fn) tryForwardGCConstructorIf(reader *wasm.Reader, sourceType uint32, s
 		if err != nil || local == objectLocal {
 			return fail()
 		}
-		values[2] = storage{kind: stLocalRef, typ: mtI32, idx: local}
+		values[2] = storage{kind: stLocalRef, typ: mtI32, aux: local}
 	case 0x41:
 		v, err := r.I32()
 		if err != nil {
@@ -94,7 +94,7 @@ func (f *fn) tryForwardGCConstructorIf(reader *wasm.Reader, sourceType uint32, s
 		switch v.kind {
 		case stConst:
 		case stLocalRef, stLocalReg:
-			if v.idx == objectLocal {
+			if v.aux == objectLocal {
 				return fail()
 			}
 			v.kind, v.reg = stLocalRef, regNone

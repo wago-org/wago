@@ -22,7 +22,7 @@ var modularLoadGroupEnabled = os.Getenv("WAGO_AMD64_MODULAR_LOAD_GROUP") != "0"
 // widened memory immediate. The bounded group currently covers word loads.
 func (s *stack) modularLoadAddress(e *elem) (local uint32, displacement uint8, ok bool) {
 	if e != nil && e.isValue() && (e.st.kind == stLocalReg || e.st.kind == stLocalRef) && e.st.typ == mtI32 {
-		return e.st.idx, 0, true
+		return e.st.aux, 0, true
 	}
 	if e == nil || !e.isDeferred() || e.deferredOp() != opAdd || e.valueType() != mtI32 {
 		return
@@ -39,7 +39,7 @@ func (s *stack) modularLoadAddress(e *elem) (local uint32, displacement uint8, o
 	if v >= 256 || v&3 != 0 {
 		return
 	}
-	return a.st.idx, uint8(v), true
+	return a.st.aux, uint8(v), true
 }
 
 type modularLoadGroup struct {
