@@ -68,6 +68,18 @@ func TestProductionEnvelopeOwnershipAndConservativeEntries(t *testing.T) {
 	}
 }
 
+func TestDeferredProductionImageRetainsEmittedBacking(t *testing.T) {
+	code := []byte{0x13, 0, 0, 0}
+	image, err := stageProductionImage(&Compiled{code: code}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer image.CodeImage.Close()
+	if len(image.Code) != len(code) || &image.Code[0] != &code[0] {
+		t.Fatal("deferred publication copied the emitted code")
+	}
+}
+
 func TestProductionEnvelopeRejectsUnsupportedBeforeImage(t *testing.T) {
 	base := binaryModule(fixtureFunc{result: 0x7f, body: []byte{0x41, 42, 0x0b}})
 	for _, id := range []byte{2, 4, 9, 13} {

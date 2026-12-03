@@ -67,18 +67,25 @@ func stageProductionImage(c *Compiled, deferMapping bool) (*enc.CompiledModule, 
 	var err error
 	var image *coreruntime.CodeBuffer
 	if deferMapping {
-		image, err = coreruntime.NewHeapCodeBuffer(len(c.code))
+		// The lowering already built a complete heap image. Transfer its
+		// backing storage to the deferred owner without duplicating the code.
+		image, err = coreruntime.NewHeapCodeBuffer(0)
+		if err == nil {
+			image.AdoptHeapImage(c.code)
+		}
 	} else {
 		image, err = coreruntime.NewCodeBuffer(len(c.code))
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := image.Append(c.code); err != nil {
-		if cleanup := image.Close(); cleanup != nil {
-			return &enc.CompiledModule{CodeImage: image}, errors.Join(err, cleanup)
+	if !deferMapping {
+		if err := image.Append(c.code); err != nil {
+			if cleanup := image.Close(); cleanup != nil {
+				return &enc.CompiledModule{CodeImage: image}, errors.Join(err, cleanup)
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	entries, internal := shared.ModuleEntries(len(c.functions))
 	var direct, bounded []uint64

@@ -2098,31 +2098,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		var codeBuffer *coreruntime.CodeBuffer
 		var err error
 		if opts.DeferCodeMapping {
-			// Ordinary mappings avoid TinyGo heap growth for medium images and
-			// for output reservations large enough to dominate the working set.
-			stagingMin := 256 << 10
-			if n >= 16 {
-				// More function bodies amortize the mapping cost, even when
-				// their combined code estimate is modest.
-				stagingMin = 64 << 10
-			}
-			if opts.MapDeferredCode && ((codeCap >= stagingMin && codeCap <= 8<<20) || codeCap >= 64<<20) {
-				stagingCap := codeCap
-				if codeCap >= 64<<20 {
-					// Anonymous pages are committed on write. Leave virtual space
-					// for a large underestimate and avoid copying the whole image.
-					const maxInt = int(^uint(0) >> 1)
-					stagingCap += min(codeCap/4, maxInt-codeCap)
-				}
-				if totalBody >= 64<<10 {
-					codeBuffer, _ = coreruntime.NewReclaimableStagingCodeBuffer(stagingCap)
-				} else {
-					codeBuffer, _ = coreruntime.NewStagingCodeBuffer(stagingCap)
-				}
-			}
-			if codeBuffer == nil {
-				codeBuffer, err = coreruntime.NewHeapCodeBuffer(codeCap)
-			}
+			codeBuffer, err = coreruntime.NewDeferredCompilerCodeBuffer(codeCap, totalBody, n, opts.MapDeferredCode)
 		} else {
 			codeBuffer, err = coreruntime.NewCodeBuffer(codeCap)
 		}

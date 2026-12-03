@@ -1700,10 +1700,10 @@ type CompileOptions struct {
 	// Values <= 1 retain the exact serial fast path. Values > 1 are capped by
 	// runtime.GOMAXPROCS(0) and the module's local-function count.
 	Workers int
-	// DeferCodeMapping defers code mapping and registration until the
-	// first instance. Deferred serial compilation uses heap staging, including
-	// compile-only Darwin callers that must not require MAP_JIT.
+	// DeferCodeMapping defers executable code mapping until the first instance.
 	DeferCodeMapping bool
+	// MapDeferredCode permits non-executable staging with an owning runtime.
+	MapDeferredCode bool
 
 	// ElideBoundsChecks omits inline linear-memory bounds checks, relying on
 	// a guard-page mapping + SIGSEGV handler (see runtime/sigtrap_linux_amd64.go).
@@ -2093,7 +2093,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		var codeBuffer *coreruntime.CodeBuffer
 		var err error
 		if opts.DeferCodeMapping {
-			codeBuffer, err = coreruntime.NewHeapCodeBuffer(codeCap)
+			codeBuffer, err = coreruntime.NewDeferredCompilerCodeBuffer(codeCap, totalBody, n, opts.MapDeferredCode)
 		} else {
 			codeBuffer, err = coreruntime.NewCodeBuffer(codeCap)
 		}
@@ -2217,6 +2217,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 					return nil, fmt.Errorf("amd64: grow code image: %w", err)
 				}
 			}
+			codeBuffer.ReclaimStagingPrefix()
 			if !pressureDone && opts.MemoryPressure != nil && len(codeBuffer.Bytes()) >= pressureAt {
 				pressureDone = true
 				opts.MemoryPressure()
@@ -2292,7 +2293,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 			fmt.Fprint(os.Stderr, ms.String())
 		}
 		compiled := &amd64.CompiledModule{GCDeadInductionLayouts: gcDeadBatchLayouts, GCI31Inductions: gcI31Inductions, Code: code, Entry: entry, InternalEntry: internalEntry, DirectPrepared: directPrepared, DirectPreparedBounded: directPreparedBounded, PreparedIsolatedTables: allTablesPreparedIsolated(immutableTables), RequiredAMD64Features: combinedAMD64Requirements(usedAMD64Features, requiresBMI2, requiresBitCount), RequiresBMI2: requiresBMI2, RequiresBitCount: requiresBitCount, RequiresAVX2: usedAMD64Features.Has(shared.AMD64AVX2), RequiresAVX512: usedAMD64Features.Has(shared.AMD64AVX512)}
-		if !opts.DeferCodeMapping {
+		if !opts.DeferCodeMapping || codeBuffer.IsStaging() {
 			keepCodeBuffer = true
 			compiled.CodeImage = codeBuffer
 		}

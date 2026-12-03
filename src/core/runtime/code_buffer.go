@@ -82,6 +82,35 @@ func NewHeapCodeBuffer(capacity int) (*CodeBuffer, error) {
 	return &CodeBuffer{mem: make([]byte, capacity), heap: true}, nil
 }
 
+// NewDeferredCompilerCodeBuffer picks storage for a serial compiler image.
+// Small images stay on the heap. File-backed staging allows large sources to
+// retire emitted pages while retaining their bytes for relocations.
+func NewDeferredCompilerCodeBuffer(capacity, bodyBytes, functions int, mapped bool) (*CodeBuffer, error) {
+	minMapped := 256 << 10
+	if functions >= 16 {
+		minMapped = 64 << 10
+	}
+	if mapped && ((capacity >= minMapped && capacity <= 8<<20) || capacity >= 64<<20) {
+		stagingCapacity := capacity
+		if capacity >= 64<<20 {
+			// Committing on write makes room for an underestimated large image
+			// without copying output that has already been emitted.
+			const maxInt = int(^uint(0) >> 1)
+			stagingCapacity += min(capacity/4, maxInt-capacity)
+		}
+		var image *CodeBuffer
+		if bodyBytes >= 64<<10 {
+			image, _ = NewReclaimableStagingCodeBuffer(stagingCapacity)
+		} else {
+			image, _ = NewStagingCodeBuffer(stagingCapacity)
+		}
+		if image != nil {
+			return image, nil
+		}
+	}
+	return NewHeapCodeBuffer(capacity)
+}
+
 // NewStagingCodeBuffer reserves non-executable working storage for a deferred
 // code image. The caller must copy the completed bytes into executable storage.
 func NewStagingCodeBuffer(capacity int) (*CodeBuffer, error) {
