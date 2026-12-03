@@ -6,3 +6,6 @@ tests/corpus/regressions/** -text -whitespace
 tests/fuzz/engine/starshine-ffi.wasm -text -whitespace
 corpus/workloads/**/*.wasm -diff -text -whitespace
 corpus/workloads/applications/**/inputs/** -diff -text -whitespace
+
+# Unified patch context preserves leading spaces and tabs.
+bench/experiments/packed-arm64/*.patch -whitespace

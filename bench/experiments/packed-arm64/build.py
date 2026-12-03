@@ -32,10 +32,21 @@ def patched_files(label, source, work, inputs):
     overlay.write_text(json.dumps({"Replace":{str(source/n):str(patchroot/n) for n in inputs}}))
     return overlay
 
+def source_fingerprint(repo):
+    paths = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+         "--", "src", ":(top,glob)*.go", "go.mod", "go.sum"], cwd=repo
+    )
+    digest = hashlib.sha256()
+    for name in sorted(set(paths.split(b"\0")) - {b""}):
+        digest.update(name + b"\0")
+        digest.update(hashlib.sha256((repo / os.fsdecode(name)).read_bytes()).digest())
+    return digest.hexdigest()
+
 def build(repo, harness, output, work, bounded_memory=False):
     inputs = json.loads((profile/"inputs.json").read_text())
-    # Documentation and tool-only commits can build the same source image.
-    subprocess.run(["git","diff","--quiet",inputs["revision"],"--","src",":(top,glob)*.go","go.mod","go.sum"],cwd=repo,check=True)
+    if source_fingerprint(repo) != inputs["wago_source_sha256"]:
+        raise ValueError("Wago source mismatch. Refit the page plan for the changed source.")
     if harness is None:
         harness = work / "harness-source"
         with ZipFile(profile / "wasmbench-sources.zip") as archive:

@@ -8,6 +8,10 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Changed
 
+- Reduce compilation churn with compact validation tables, reused ARM64 operand
+  storage, and deferred native-code mapping. Add a reproducible Linux ARM64
+  benchmark preset for measuring peak RSS through compilation and execution.
+
 - Speed up eligible ARM64 search loops with guard-page bounds checks by
   unrolling conditional backedges.
 
