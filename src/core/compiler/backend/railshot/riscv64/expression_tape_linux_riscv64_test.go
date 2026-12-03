@@ -12,6 +12,7 @@ package riscv64
 import (
 	"context"
 	"encoding/binary"
+	"math/bits"
 	"testing"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
@@ -38,7 +39,46 @@ func TestExpressionTapeAcrossFrameBarriersRV64(t *testing.T) {
 		body = append(body, 0x1a)
 	}
 	body = append(body, 0x41, 0, 0x45, 0x6a, 0x0b)
-	data := binaryModule(fixtureFunc{params: []byte{0x7f}, result: 0x7f, body: body})
+	checkExpressionTapeRV64(t, body, 0x7f, []uint64{0, 5, 100, 0xffffffff}, func(input uint64) uint64 {
+		return uint64(uint32(input) + 11)
+	})
+}
+
+func TestExpressionTapeUnaryAndRotateRV64(t *testing.T) {
+	t.Run("i32", func(t *testing.T) {
+		body := []byte{
+			0x20, 0, // input
+			0x20, 0, 0x69, 0x41, 3, 0x77, 0x6a, // add rotl(popcnt(input), 3)
+			0x20, 0, 0xad, 0x79, 0xa7, 0x6a, // add wrap(clz64(extend_u(input)))
+			0x20, 0, 0xc0, 0x68, 0x6a, // add ctz(extend8_s(input))
+			0x0b,
+		}
+		checkExpressionTapeRV64(t, body, 0x7f, []uint64{0, 8, 128, 0x80000000, 0xffffffff}, func(input uint64) uint64 {
+			value := uint32(input)
+			count := uint32(bits.RotateLeft32(uint32(bits.OnesCount32(value)), 3) +
+				uint32(bits.LeadingZeros64(input)+bits.TrailingZeros32(uint32(int32(int8(value))))))
+			return uint64(value + count)
+		})
+	})
+	t.Run("i64", func(t *testing.T) {
+		body := []byte{
+			0x20, 0, // input
+			0x20, 0, 0x42, 3, 0x8a, 0x7c, // add rotr(input, 3)
+			0x20, 0, 0x50, 0xac, 0x7c, // add extend_s(eqz64(input))
+			0x0b,
+		}
+		checkExpressionTapeRV64(t, body, 0x7e, []uint64{0, 1, 0x8000000000000000, ^uint64(0)}, func(input uint64) uint64 {
+			if input == 0 {
+				return 1
+			}
+			return input + bits.RotateLeft64(input, -3)
+		})
+	})
+}
+
+func checkExpressionTapeRV64(t *testing.T, body []byte, valueType byte, inputs []uint64, expected func(uint64) uint64) {
+	t.Helper()
+	data := binaryModule(fixtureFunc{params: []byte{valueType}, result: valueType, body: body})
 	c, err := CompileWithOptions(data, CompileOptions{ForceFallback: true})
 	if err != nil {
 		t.Fatal(err)
@@ -60,12 +100,12 @@ func TestExpressionTapeAcrossFrameBarriersRV64(t *testing.T) {
 	}
 	e, j, args, results, trap, _ := thunkFixtureRV64(t, 1)
 	entry := thunkImageRV64(t, code)
-	for _, input := range []uint32{0, 5, 100, ^uint32(0)} {
-		want := uint64(input + 11)
-		if got, err := i.Invoke(context.Background(), "a", uint64(input)); err != nil || got != want {
+	for _, input := range inputs {
+		want := expected(input)
+		if got, err := i.Invoke(context.Background(), "a", input); err != nil || got != want {
 			t.Fatalf("integer(%d) = %d, %v, want %d", input, got, err, want)
 		}
-		binary.LittleEndian.PutUint64(args, uint64(input))
+		binary.LittleEndian.PutUint64(args, input)
 		if err := e.CallPrepared(entry, args, j.LinMemBase(), trap, results); err != nil {
 			t.Fatal(err)
 		}

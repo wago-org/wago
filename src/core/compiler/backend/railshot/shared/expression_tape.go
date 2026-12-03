@@ -22,11 +22,12 @@ type ExpressionRoot struct {
 }
 
 type Expression struct {
-	Kind    ExpressionKind
-	Wide    bool
-	Op      IntOp
-	Depth   uint8
-	Payload int64
+	Kind      ExpressionKind
+	Wide      bool
+	InputWide bool
+	Op        IntOp
+	Depth     uint8
+	Payload   int64
 }
 
 type ExpressionKind uint8
@@ -34,7 +35,7 @@ type ExpressionKind uint8
 const (
 	ExpressionFrame ExpressionKind = iota
 	ExpressionConstant
-	ExpressionBinary
+	ExpressionOperation
 )
 
 // StartInstruction clears unreachable records when the tape has no live roots.
@@ -53,11 +54,17 @@ func (t *ExpressionTape) Add(v Expression) OperandID {
 	return id
 }
 
-// Join appends a pure binary expression over already deferred operands.
-func (t *ExpressionTape) Join(op IntOp, wide bool, left, right OperandID) (OperandID, uint8) {
-	depth := 1 + max(t.Value(left).Depth, t.Value(right).Depth)
-	payload := PackOperandPair(left, right)
-	return t.Add(Expression{Kind: ExpressionBinary, Wide: wide, Op: op, Depth: depth, Payload: payload}), depth
+// Apply appends a pure operation over already deferred operands. A unary
+// operation has no right operand and does not increase register depth.
+func (t *ExpressionTape) Apply(op IntOp, inputWide, resultWide bool, left, right OperandID) (OperandID, uint8) {
+	depth := t.Value(left).Depth
+	if right != 0 {
+		depth = 1 + max(depth, t.Value(right).Depth)
+	}
+	return t.Add(Expression{
+		Kind: ExpressionOperation, Wide: resultWide, InputWide: inputWide,
+		Op: op, Depth: depth, Payload: PackOperandPair(left, right),
+	}), depth
 }
 
 func (t *ExpressionTape) Push(slot int, id OperandID) {

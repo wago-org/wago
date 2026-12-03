@@ -3263,7 +3263,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			}
 			if live && emit != nil {
 				if expression {
-					emit.binaryExpression(operation, w, resultWide, h, spillHome, false)
+					emit.applyExpression(operation, w, unary, resultWide, h, spillHome, false)
 				} else {
 					emit.Load(5, emit.SpillOffset(h), w)
 					emit.operation(operation, w, unary, resultWide)
@@ -3282,26 +3282,21 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 }
 
 func integerOpcode(op byte) (shared.IntOp, bool, bool, bool, bool) {
-	if o, w, ok := shared.ScalarOpcode(op); ok {
-		return o, w, false, w && !(o >= shared.IntEq && o <= shared.IntGeU), true
+	operation, wide := shared.DecodeIntegerOpcode(op)
+	switch operation {
+	case shared.IntNone:
+		return integerConversionOpcode(op)
+	case shared.IntEqz:
+		return operation, wide, true, false, true
+	case shared.IntClz, shared.IntCtz, shared.IntPopcnt:
+		return operation, wide, true, wide, true
+	default:
+		return operation, wide, false, wide && !(operation >= shared.IntEq && operation <= shared.IntGeU), true
 	}
+}
+
+func integerConversionOpcode(op byte) (shared.IntOp, bool, bool, bool, bool) {
 	switch op {
-	case 0x45:
-		return shared.IntEqz, false, true, false, true
-	case 0x50:
-		return shared.IntEqz, true, true, false, true
-	case 0x67, 0x68, 0x69:
-		return []shared.IntOp{shared.IntClz, shared.IntCtz, shared.IntPopcnt}[op-0x67], false, true, false, true
-	case 0x79, 0x7a, 0x7b:
-		return []shared.IntOp{shared.IntClz, shared.IntCtz, shared.IntPopcnt}[op-0x79], true, true, true, true
-	case 0x6d, 0x6e, 0x6f, 0x70:
-		return []shared.IntOp{shared.IntDivS, shared.IntDivU, shared.IntRemS, shared.IntRemU}[op-0x6d], false, false, false, true
-	case 0x7f, 0x80, 0x81, 0x82:
-		return []shared.IntOp{shared.IntDivS, shared.IntDivU, shared.IntRemS, shared.IntRemU}[op-0x7f], true, false, true, true
-	case 0x77, 0x78:
-		return []shared.IntOp{shared.IntRotl, shared.IntRotr}[op-0x77], false, false, false, true
-	case 0x89, 0x8a:
-		return []shared.IntOp{shared.IntRotl, shared.IntRotr}[op-0x89], true, false, true, true
 	case 0xa7:
 		return shared.IntWrap, true, true, false, true
 	case 0xac:
@@ -3320,139 +3315,157 @@ func (f *integerEmitter) trap(code, site int) {
 	f.traps = append(f.traps, integerTrap{site: site, code: code, sourcePC: f.sourcePC})
 }
 func (f *integerEmitter) operation(op shared.IntOp, w, unary, resultWide bool) {
-	if !unary {
-		switch op {
-		case shared.IntDivS, shared.IntDivU, shared.IntRemS, shared.IntRemU:
-			f.trap(TrapDivideByZero, f.a.BranchLong(enc.EQ, enc.X6, enc.Zero))
-			if op == shared.IntDivS {
-				min := int64(-1 << 63)
-				if !w {
-					min = -1 << 31
-				}
-				f.Constant(7, min, w)
-				skip := f.a.BranchLong(enc.NE, enc.X5, enc.X7)
-				f.Constant(7, -1, w)
-				f.trap(TrapIntegerOverflow, f.a.BranchLong(enc.EQ, enc.X6, enc.X7))
-				if e := f.Patch(skip, f.Position()); e != nil {
-					f.err = e
-				}
+	if unary {
+		f.unaryOperation(op, 5, w, resultWide)
+		return
+	}
+	switch op {
+	case shared.IntDivS, shared.IntDivU, shared.IntRemS, shared.IntRemU:
+		f.trap(TrapDivideByZero, f.a.BranchLong(enc.EQ, enc.X6, enc.Zero))
+		if op == shared.IntDivS {
+			min := int64(-1 << 63)
+			if !w {
+				min = -1 << 31
 			}
-			if w {
-				switch op {
-				case shared.IntDivS:
-					f.a.Div(enc.X5, enc.X5, enc.X6)
-				case shared.IntDivU:
-					f.a.Divu(enc.X5, enc.X5, enc.X6)
-				case shared.IntRemS:
-					f.a.Rem(enc.X5, enc.X5, enc.X6)
-				case shared.IntRemU:
-					f.a.Remu(enc.X5, enc.X5, enc.X6)
-				}
-			} else {
-				switch op {
-				case shared.IntDivS:
-					f.a.Divw(enc.X5, enc.X5, enc.X6)
-				case shared.IntDivU:
-					f.a.Divuw(enc.X5, enc.X5, enc.X6)
-				case shared.IntRemS:
-					f.a.Remw(enc.X5, enc.X5, enc.X6)
-				case shared.IntRemU:
-					f.a.Remuw(enc.X5, enc.X5, enc.X6)
-				}
-			}
-		case shared.IntRotl, shared.IntRotr:
-			f.a.Sub(enc.X28, enc.Zero, enc.X6)
-			if w {
-				if op == shared.IntRotl {
-					f.a.Sll(enc.X7, enc.X5, enc.X6)
-					f.a.Srl(enc.X28, enc.X5, enc.X28)
-				} else {
-					f.a.Srl(enc.X7, enc.X5, enc.X6)
-					f.a.Sll(enc.X28, enc.X5, enc.X28)
-				}
-			} else {
-				if op == shared.IntRotl {
-					f.a.Sllw(enc.X7, enc.X5, enc.X6)
-					f.a.Srlw(enc.X28, enc.X5, enc.X28)
-				} else {
-					f.a.Srlw(enc.X7, enc.X5, enc.X6)
-					f.a.Sllw(enc.X28, enc.X5, enc.X28)
-				}
-			}
-			f.a.Or(enc.X5, enc.X7, enc.X28)
-		default:
-			f.Binary(op, w, 5, 5, shared.ScalarOperand{Kind: shared.ScalarRegister, Reg: 6})
-		}
-	} else {
-		switch op {
-		case shared.IntEqz:
-			f.a.Sltiu(enc.X5, enc.X5, 1)
-		case shared.IntWrap, shared.IntZExt32:
-			f.NormalizeI32(5)
-		case shared.IntSExt8:
-			f.a.Slli(enc.X5, enc.X5, 56)
-			f.a.Srai(enc.X5, enc.X5, 56)
-		case shared.IntSExt16:
-			f.a.Slli(enc.X5, enc.X5, 48)
-			f.a.Srai(enc.X5, enc.X5, 48)
-		case shared.IntSExt32:
-			f.a.Addiw(enc.X5, enc.X5, 0)
-		case shared.IntClz, shared.IntCtz, shared.IntPopcnt:
-			width := 32
-			if w {
-				width = 64
-			}
-			initial := width
-			if op == shared.IntPopcnt {
-				initial = 0
-			}
-			f.Constant(7, int64(initial), true)
-			done := f.a.BranchLong(enc.EQ, enc.X5, enc.Zero)
-			f.Constant(7, 0, true)
-			start := f.Position()
-			if op == shared.IntPopcnt {
-				f.a.Addi(enc.X6, enc.X5, -1)
-				f.a.And(enc.X5, enc.X5, enc.X6)
-				f.a.Addi(enc.X7, enc.X7, 1)
-				again := f.a.BranchLong(enc.NE, enc.X5, enc.Zero)
-				if e := f.Patch(again, start); e != nil {
-					f.err = e
-				}
-			} else {
-				if op == shared.IntClz {
-					f.a.Srli(enc.X6, enc.X5, uint8(width-1))
-				} else {
-					f.a.Addi(enc.X28, enc.Zero, 1)
-					f.a.And(enc.X6, enc.X5, enc.X28)
-				}
-				stop := f.a.BranchLong(enc.NE, enc.X6, enc.Zero)
-				if op == shared.IntClz {
-					f.a.Slli(enc.X5, enc.X5, 1)
-					if !w {
-						f.NormalizeI32(5)
-					}
-				} else {
-					f.a.Srli(enc.X5, enc.X5, 1)
-				}
-				f.a.Addi(enc.X7, enc.X7, 1)
-				back := f.Jump()
-				if e := f.Patch(back, start); e != nil {
-					f.err = e
-				}
-				if e := f.Patch(stop, f.Position()); e != nil {
-					f.err = e
-				}
-			}
-			if e := f.Patch(done, f.Position()); e != nil {
+			f.Constant(7, min, w)
+			skip := f.a.BranchLong(enc.NE, enc.X5, enc.X7)
+			f.Constant(7, -1, w)
+			f.trap(TrapIntegerOverflow, f.a.BranchLong(enc.EQ, enc.X6, enc.X7))
+			if e := f.Patch(skip, f.Position()); e != nil {
 				f.err = e
 			}
-			f.Move(5, 7, true)
-		default:
-			f.err = fmt.Errorf("rv64: unsupported integer unary %d", op)
 		}
+		if w {
+			switch op {
+			case shared.IntDivS:
+				f.a.Div(enc.X5, enc.X5, enc.X6)
+			case shared.IntDivU:
+				f.a.Divu(enc.X5, enc.X5, enc.X6)
+			case shared.IntRemS:
+				f.a.Rem(enc.X5, enc.X5, enc.X6)
+			case shared.IntRemU:
+				f.a.Remu(enc.X5, enc.X5, enc.X6)
+			}
+		} else {
+			switch op {
+			case shared.IntDivS:
+				f.a.Divw(enc.X5, enc.X5, enc.X6)
+			case shared.IntDivU:
+				f.a.Divuw(enc.X5, enc.X5, enc.X6)
+			case shared.IntRemS:
+				f.a.Remw(enc.X5, enc.X5, enc.X6)
+			case shared.IntRemU:
+				f.a.Remuw(enc.X5, enc.X5, enc.X6)
+			}
+		}
+		if !resultWide {
+			f.NormalizeI32(5)
+		}
+	default:
+		f.pureBinaryOperation(op, 5, 6, w)
+	}
+}
+
+func (f *integerEmitter) pureBinaryOperation(op shared.IntOp, left, right uint8, wide bool) {
+	if op != shared.IntRotl && op != shared.IntRotr {
+		f.Binary(op, wide, left, left, shared.ScalarOperand{Kind: shared.ScalarRegister, Reg: right})
+		return
+	}
+	value, shift := enc.Reg(left), enc.Reg(right)
+	inverse, part := enc.Scratch0, enc.Scratch1
+	f.a.Sub(inverse, enc.Zero, shift)
+	switch {
+	case wide && op == shared.IntRotl:
+		f.a.Srl(part, value, inverse)
+		f.a.Sll(value, value, shift)
+	case wide:
+		f.a.Sll(part, value, inverse)
+		f.a.Srl(value, value, shift)
+	case op == shared.IntRotl:
+		f.a.Srlw(part, value, inverse)
+		f.a.Sllw(value, value, shift)
+	default:
+		f.a.Sllw(part, value, inverse)
+		f.a.Srlw(value, value, shift)
+	}
+	f.a.Or(value, value, part)
+	if !wide {
+		f.NormalizeI32(left)
+	}
+}
+
+func (f *integerEmitter) unaryOperation(op shared.IntOp, reg uint8, w, resultWide bool) {
+	value := enc.Reg(reg)
+	// Long branches use Scratch1. The loop counter and bit test must survive
+	// those branches and leave any earlier expression operands intact.
+	const count, temporary = enc.X28, enc.X29
+	switch op {
+	case shared.IntEqz:
+		f.a.Sltiu(value, value, 1)
+	case shared.IntWrap, shared.IntZExt32:
+		f.NormalizeI32(reg)
+	case shared.IntSExt8:
+		f.a.Slli(value, value, 56)
+		f.a.Srai(value, value, 56)
+	case shared.IntSExt16:
+		f.a.Slli(value, value, 48)
+		f.a.Srai(value, value, 48)
+	case shared.IntSExt32:
+		f.a.Addiw(value, value, 0)
+	case shared.IntClz, shared.IntCtz, shared.IntPopcnt:
+		width := 32
+		if w {
+			width = 64
+		}
+		initial := width
+		if op == shared.IntPopcnt {
+			initial = 0
+		}
+		f.Constant(uint8(count), int64(initial), true)
+		done := f.a.BranchLong(enc.EQ, value, enc.Zero)
+		f.Constant(uint8(count), 0, true)
+		start := f.Position()
+		if op == shared.IntPopcnt {
+			f.a.Addi(temporary, value, -1)
+			f.a.And(value, value, temporary)
+			f.a.Addi(count, count, 1)
+			again := f.a.BranchLong(enc.NE, value, enc.Zero)
+			if e := f.Patch(again, start); e != nil {
+				f.err = e
+			}
+		} else {
+			if op == shared.IntClz {
+				f.a.Srli(temporary, value, uint8(width-1))
+			} else {
+				f.a.Andi(temporary, value, 1)
+			}
+			stop := f.a.BranchLong(enc.NE, temporary, enc.Zero)
+			if op == shared.IntClz {
+				f.a.Slli(value, value, 1)
+				if !w {
+					f.NormalizeI32(reg)
+				}
+			} else {
+				f.a.Srli(value, value, 1)
+			}
+			f.a.Addi(count, count, 1)
+			back := f.Jump()
+			if e := f.Patch(back, start); e != nil {
+				f.err = e
+			}
+			if e := f.Patch(stop, f.Position()); e != nil {
+				f.err = e
+			}
+		}
+		if e := f.Patch(done, f.Position()); e != nil {
+			f.err = e
+		}
+		f.Move(reg, uint8(count), true)
+	default:
+		f.err = fmt.Errorf("rv64: unsupported integer unary %d", op)
 	}
 	if !resultWide {
-		f.NormalizeI32(5)
+		f.NormalizeI32(reg)
 	}
 }
 

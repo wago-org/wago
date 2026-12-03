@@ -3112,7 +3112,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 			}
 			if emit != nil {
 				if useExpressions && tapeInstruction(op) {
-					emit.binaryExpression(operation, wide, resultWide, h-arity, spill, true)
+					emit.applyExpression(operation, wide, unary, resultWide, h-arity, spill, true)
 				} else {
 					emit.Load(5, spill(h-arity), wide)
 					if !unary {
