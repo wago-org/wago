@@ -14,6 +14,22 @@ python3 check_zero_fill.py --bounded-memory ./wago-bounded.elf
 
 The launcher selects guard-page bounds checks for modules with no imports and one defined, unshared 32-bit memory with an explicit maximum. It selects explicit bounds checks for other modules. Both paths run in the same executable. In the guard-page path, Linux reserves about 8 GiB of virtual address space for a memory and commits physical pages on demand. Reusing a cached reservation restores its guard owner before the next instance starts.
 
+### Validation of structured control in scalar runs
+
+The validator continues scanning through empty blocks, loops, and conditionals, including branches to labels with no operands. The general validator handles control instructions that require other stack signatures.
+
+With this change the bounded engine averaged 2,880 KiB peak RSS across 580 fresh Linux ARM64 processes. The maximum was 3,060 KiB. The separate validator peaked at 2,476 KiB. Each of the 145 workloads passed its result checks. The table compares this build with main at `5771e817f`. Latency changes give each workload equal weight. Engine timings combine two balanced runs with opposite initial launch orders.
+
+| Phase | Latency change | 95% interval |
+| --- | ---: | ---: |
+| Decode and validate | −17.36% | −18.79% to −15.97% |
+| Compile | −3.09% | −4.04% to −2.10% |
+| Instantiate | +30.11% | +24.79% to +35.44% |
+| First invocation | −4.43% | −6.40% to −2.28% |
+| Steady execution | −5.97% | −7.71% to −4.20% |
+
+The 15 modules over 8 KiB took 2.50% longer to compile (95% interval +1.18% to +4.08%). First invocation on that subset changed by −0.29% (−2.88% to +2.76%).
+
 ### Compiler worker storage
 
 The bounded build gives each compiler worker space for the first 16 trap-site records, shared in groups of four among trap kinds. The serial hint scanner keeps short global-score arrays in its workspace and allocates a local-event tape only when at least one function needs interval data.
