@@ -14,6 +14,14 @@ python3 check_zero_fill.py --bounded-memory ./wago-bounded.elf
 
 The launcher selects guard-page bounds checks for modules with no imports and one defined, unshared 32-bit memory with an explicit maximum. It selects explicit bounds checks for other modules. Both paths run in the same executable. In the guard-page path, Linux reserves about 8 GiB of virtual address space for a memory and commits physical pages on demand. Reusing a cached reservation restores its guard owner before the next instance starts.
 
+### Compiler worker storage
+
+The bounded build gives each compiler worker space for the first 16 trap-site records, shared in groups of four among trap kinds. The serial hint scanner keeps short global-score arrays in its workspace and allocates a local-event tape only when at least one function needs interval data.
+
+In a standard Go ARM64 allocation profile covering one compilation of each of the 145 modules, this reduced allocations from 14,941 to 14,099 and allocated bytes from 4,496,720 to 4,481,416. All 145 native-code outputs matched the preceding compiler byte for byte.
+
+For modules over 8 KiB and up to 32 KiB, the launcher retires pages at compiler entry and when emission finishes. For modules over 32 KiB and below 64 KiB, it retires pages at backend entry and when emission finishes. A combined test of these settings reached 3,028 KiB across 580 Linux ARM64 process lifetimes. In a separate 10,432-launch comparison against main, compilation improved 2.19%, first invocation improved 2.69%, and steady execution improved 5.34%. Instantiation took 34.82% longer, and the 15 modules over 8 KiB took 3.64% longer to compile.
+
 ### Low-memory reactor startup
 
 The bounded adapter links the Go heap counter separately from the optional binary-format and CPU profile collectors. It initializes the LLVM IR output normalizer on the first request that uses it. The core reactor verifies each artifact with SHA-256 and writes the prepare response directly to stdout.

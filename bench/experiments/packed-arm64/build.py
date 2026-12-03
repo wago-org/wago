@@ -61,7 +61,12 @@ def build(repo, harness, output, work, bounded_memory=False):
     wrapper=work/"toolexec"
     wrapper.write_text('#!/bin/sh\ncase "$1" in */link) shift; exec "$(dirname "$0")/link" "$@";; esac\nexec "$@"\n')
     wrapper.chmod(0o755)
-    source_overlay=patched_files("wago",repo,work,inputs["wago"])
+    wago_sources = dict(inputs["wago"])
+    if bounded_memory:
+        wago_sources.update(inputs["bounded_wago"])
+    source_overlay = patched_files("wago", repo, work, wago_sources)
+    if bounded_memory:
+        subprocess.run(["git", "apply", profile / "bounded-compiler.patch"], cwd=work / "wago", check=True)
     adapter=work/"adapter"
     shutil.copytree(profile/"adapter",adapter)
     # Resolve dependencies through a stable relative replace path, including
@@ -73,7 +78,7 @@ def build(repo, harness, output, work, bounded_memory=False):
     # go maps overlays by their lexical source names when a local replace
     # resolves through a symlink. Accept both names for the same source.
     ol=json.loads(source_overlay.read_text())
-    ol["Replace"].update({str(work/"dep-wago"/name):str(work/"wago"/name) for name in inputs["wago"]})
+    ol["Replace"].update({str(work/"dep-wago"/name):str(work/"wago"/name) for name in wago_sources})
     if bounded_memory:
         # Stage the allocator collector alone so unrelated profiling packages
         # do not run their initializers in every core reactor process.

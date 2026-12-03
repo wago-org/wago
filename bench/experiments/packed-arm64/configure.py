@@ -60,6 +60,9 @@ def process_environment(path: Path, *, bounded_memory=False):
         paging, plan, phases = "1", "3", "03"
     elif size < 64*kib:
         paging, plan, phases = "2", "0", "023"
+        if bounded_memory:
+            # Medium modules need one purge before code emission completes.
+            phases = "03" if size <= 32*kib else "23"
     elif size < 128*kib:
         paging, plan, phases = "2", "2", "012347a"
     else:

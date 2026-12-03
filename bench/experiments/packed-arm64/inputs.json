@@ -1,4 +1,7 @@
 {
+  "bounded_wago": {
+    "src/core/compiler/backend/railshot/arm64/memory.go": "c6c2eca9588b10ddbec4489b4bc73d40813c1cf10d861c2069f3b29f527c8b5e"
+  },
   "revision": "7f70ac19c0949fcd4fea84e62e32ba54956a2363",
   "wago": {
     "src/core/compiler/backend/railshot/arm64/compile.go": "f78ab856116a269c69d6b2006e6b6c25f47c1d4ea4b229bc7dae81b138bee455",
