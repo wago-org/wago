@@ -3,6 +3,8 @@
 package amd64
 
 import (
+	"runtime"
+	"syscall"
 	"testing"
 	"unsafe"
 
@@ -30,7 +32,7 @@ func TestRecycleEmptyOperandArenaPreservesLiveOwners(t *testing.T) {
 			case "float-register":
 				f.fregUser[0] = node
 			}
-			f.recycleEmptyOperandArena()
+			f.rewindOperandArena()
 			if len(f.s.chunks[0]) != 2 {
 				t.Fatal("rewound arena with a live owner")
 			}
@@ -54,13 +56,68 @@ func TestRecycleEmptyOperandArenaClearsTransientHandles(t *testing.T) {
 	f.tmpBelow = append(f.tmpBelow, node)
 	f.tmpDeferred = append(f.tmpDeferred, deferredArg{root: node})
 	f.tmpRootsWritten, f.tmpBelowWritten, f.tmpDeferredWritten = 2, 2, 2
-	f.recycleEmptyOperandArena()
+	f.rewindOperandArena()
 	if len(f.s.chunks[0]) != 1 || f.s.next(f.s.head) != f.s.head || f.s.prev(f.s.head) != f.s.head {
 		t.Fatal("did not restore empty sentinel")
 	}
 	for i := range f.tmpRoots {
 		if f.tmpRoots[i] != nil || f.tmpBelow[i] != nil || f.tmpDeferred[i].root != nil {
 			t.Fatal("retained current function node handles after backing growth")
+		}
+	}
+}
+
+func TestRewindCanonicalOperandArenaReclaimsMappedPages(t *testing.T) {
+	sc := newCompileScratch(defaultStackArenaCap)
+	sc.mappedOperands = true
+	sc.ensureTargetStack()
+	s := sc.stack
+	if s.arena == nil {
+		t.Skip("mapped operand arena unavailable")
+	}
+	defer closeOperandArena(s.arena)
+	f := &sc.fnState
+	f.sc, f.s = sc, s
+	f.ctrl = []ctrlFrame{{kind: cfFunc}, {kind: cfBlock, height: 1, flags: ctrlBaseTypesSet}}
+	f.nonzeroCtrlHeights = 1
+	for i := range 4096 {
+		s.alloc().st.cval = int64(i + 1)
+	}
+	f.setDepthTypesWithGCRoots([]machineType{mtI64, mtV128}, []bool{true, false})
+	if !s.rewindPending {
+		t.Fatal("canonical frame did not schedule a rewind")
+	}
+	mapping := s.arena.Mapping()
+	page := syscall.Getpagesize()
+	pages := s.activeOperandMappingEnd() / page
+	if pages < 5 {
+		t.Fatalf("not enough mapped pages for reclamation: %d", pages)
+	}
+	resident := func() []byte {
+		flags := make([]byte, pages)
+		_, _, errno := syscall.Syscall(syscall.SYS_MINCORE, uintptr(unsafe.Pointer(unsafe.SliceData(mapping))),
+			uintptr(pages*page), uintptr(unsafe.Pointer(unsafe.SliceData(flags))))
+		runtime.KeepAlive(mapping)
+		if errno != 0 {
+			t.Fatalf("mincore: %v", errno)
+		}
+		return flags
+	}
+	for i, flag := range resident() {
+		if flag&1 == 0 {
+			t.Fatalf("tape page %d was never populated", i)
+		}
+	}
+	f.rewindOperandArena()
+	base, top := s.next(s.head), s.back()
+	if s.rewindPending || s.cur != 0 || !s.canonicalSlots || s.logicalDepth != 2 || !s.hasGCRoots ||
+		base.st.typ != mtI64 || base.st.slotIndex() != 0 || !base.st.hasGCRoot() ||
+		top.st.typ != mtV128 || top.st.slotIndex() != 1 || top.st.hasGCRoot() {
+		t.Fatalf("rewind lost the canonical live stack: base=%+v top=%+v", base, top)
+	}
+	for i, flag := range resident() {
+		if got, want := flag&1 != 0, i == 0; got != want {
+			t.Fatalf("tape page %d residency = %v, want %v", i, got, want)
 		}
 	}
 }
@@ -115,6 +172,41 @@ func TestRecycledArenaNestedBranchExecution(t *testing.T) {
 	}
 }
 
+func TestCanonicalArenaReusedAcrossNonemptyJoins(t *testing.T) {
+	// The first parameter stays live below every arm and is returned
+	// unchanged. The joins provide canonical homes without emptying the tape.
+	body := []byte{0, 0x20, 0}
+	for range 12 {
+		body = append(body, 0x20, 1, 0x04, 0x40)
+		body = recycleStatements(body)
+		body = append(body, 0x05)
+		body = recycleStatements(body)
+		body = append(body, 0x0b)
+	}
+	body = append(body, 0x0b)
+	m := mod1(t, []wasm.ValType{wasm.I32, wasm.I32}, []wasm.ValType{wasm.I32}, body)
+	for _, branch := range []uint64{0, 1} {
+		if got := runAmd64u(t, m, 42, branch); got != 42 {
+			t.Fatalf("branch %d returned %d, want 42", branch, got)
+		}
+	}
+	if !diagnosticsEnabled || profileEnabled {
+		return
+	}
+	var stats ModuleStats
+	cm, err := CompileModuleWith(m, CompileOptions{Workers: 1, Stats: &stats})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cm.CodeImage != nil {
+		defer cm.CodeImage.Close()
+	}
+	assertArenaRecycled(t, &stats)
+	if stats.Compile.NodeScratchPeak > 96<<10 {
+		t.Fatalf("canonical joins retained %d tape bytes", stats.Compile.NodeScratchPeak)
+	}
+}
+
 func TestRecycledArenaBlockParametersAndResults(t *testing.T) {
 	// Type0 is (i32)->i32, also the block signature. Consume its parameter
 	// into a local, reclaim while its height is zero, then return that local.
@@ -165,7 +257,7 @@ func TestRecycleArenaClearsWrittenPrefixOnce(t *testing.T) {
 	f.tmpBelow[:4096][4095] = node
 	f.tmpDeferred[:4096][4095].root = node
 	f.tmpRootsWritten, f.tmpBelowWritten, f.tmpDeferredWritten = 4096, 4096, 4096
-	f.recycleEmptyOperandArena()
+	f.rewindOperandArena()
 	if f.tmpRoots[:4096][4095] != nil || f.tmpBelow[:4096][4095] != nil || f.tmpDeferred[:4096][4095].root != nil {
 		t.Fatal("retained stale handles beyond current length")
 	}
@@ -177,7 +269,7 @@ func TestRecycleArenaClearsWrittenPrefixOnce(t *testing.T) {
 	f.tmpRoots[0], f.tmpBelow[0] = node, node
 	f.tmpDeferred[:1][0].root = node
 	f.tmpRootsWritten, f.tmpBelowWritten, f.tmpDeferredWritten = 1, 1, 1
-	f.recycleEmptyOperandArena()
+	f.rewindOperandArena()
 	if f.tmpRoots[0] != nil || f.tmpBelow[0] != nil || f.tmpDeferred[:1][0].root != nil {
 		t.Fatal("retained shallow-use handles")
 	}

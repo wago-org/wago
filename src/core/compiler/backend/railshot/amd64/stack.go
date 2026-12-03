@@ -294,6 +294,7 @@ type stack struct {
 	spillExtentValid   bool
 	pendingEffects     uint8
 	pendingPrefixLoads bool
+	rewindPending      bool
 	spillExtent        uint32
 	spilledPrefix      *elem
 	// Last node of a prefix checked by a full pending-effect barrier.
@@ -353,6 +354,7 @@ func (s *stack) initSentinel() {
 	s.pendingEffects = 0
 	s.pendingPrefix, s.pendingPrefixLoads = nil, false
 	s.spillExtent, s.spillExtentValid, s.spilledPrefix = 0, true, nil
+	s.rewindPending = false
 }
 
 // reset rewinds the stack to empty for reuse by the next function in a module

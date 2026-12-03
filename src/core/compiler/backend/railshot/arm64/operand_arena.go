@@ -42,15 +42,9 @@ func (s *stack) activeOperandMappingEnd() int {
 	if arena == nil {
 		return 0
 	}
-	const nodeBytes = int(unsafe.Sizeof(elem{}))
-	base := uintptr(unsafe.Pointer(unsafe.SliceData(arena.mapping)))
 	end := 0
 	for i := 0; i <= int(s.cur); i++ {
-		chunk := *s.chunk(i)
-		start := uintptr(unsafe.Pointer(unsafe.SliceData(chunk))) - base
-		if start < uintptr(len(arena.mapping)) {
-			end = max(end, int(start)+len(chunk)*nodeBytes)
-		}
+		end = max(end, shared.OperandChunkMappingEnd(arena.mapping, *s.chunk(i)))
 	}
 	return end
 }

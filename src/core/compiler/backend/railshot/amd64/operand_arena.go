@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"unsafe"
 
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+
 	coreruntime "github.com/wago-org/wago/src/core/runtime"
 )
 
@@ -48,4 +50,17 @@ func operandArenaChunk(a *operandArena, capacity int) []elem {
 		}
 	}
 	return make([]elem, 0, capacity)
+}
+
+// activeOperandMappingEnd ignores heap-backed overflow and unused chunk tails.
+func (s *stack) activeOperandMappingEnd() int {
+	if s.arena == nil {
+		return 0
+	}
+	mapping := s.arena.Mapping()
+	end := 0
+	for _, chunk := range s.chunks[:s.cur+1] {
+		end = max(end, shared.OperandChunkMappingEnd(mapping, chunk))
+	}
+	return end
 }

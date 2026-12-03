@@ -9,16 +9,8 @@
 
 package arm64
 
-import "syscall"
+import "github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 
-// releaseOperandPages discards only whole pages that were used before the
-// rewind and contain no live nodes now. Failed advice leaves the reusable
-// mapping intact.
 func (s *stack) releaseOperandPages(previousEnd int) {
-	page := syscall.Getpagesize()
-	start := (s.activeOperandMappingEnd() + page - 1) & -page
-	end := previousEnd & -page
-	if end-start >= 16<<10 {
-		_ = syscall.Madvise(s.mappedArena().mapping[start:end], syscall.MADV_DONTNEED)
-	}
+	shared.ReleaseUnusedOperandPages(s.mappedArena().mapping, s.activeOperandMappingEnd(), previousEnd)
 }

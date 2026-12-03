@@ -1285,6 +1285,7 @@ func (f *fn) setDepthTypesWithGCRoots(types []machineType, gcRoots []bool) {
 		f.pinned = f.pinned.add(f.gcResolved.reg)
 	}
 	f.fpinned = 0
+	f.s.rewindPending = canonical && f.s.cur != 0
 }
 
 // moveSlots copies n canonical slots from [fromBase, fromBase+n) to

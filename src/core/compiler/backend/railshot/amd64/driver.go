@@ -74,9 +74,9 @@ func (f *fn) representationError() error {
 // and returns control to the caller's body.
 func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 	for len(f.ctrl) > minCtrl {
-		if !profileEnabled && minCtrl == 0 && !f.unreachable && f.s.logicalDepth == 0 &&
-			(f.s.cur != 0 || len(f.s.chunks[0]) >= defaultStackArenaCap) {
-			f.recycleEmptyOperandArena()
+		if !profileEnabled && minCtrl == 0 && !f.unreachable &&
+			(f.s.rewindPending || f.s.logicalDepth == 0 && (f.s.cur != 0 || len(f.s.chunks[0]) >= defaultStackArenaCap)) {
+			f.rewindOperandArena()
 		}
 		f.wasmPC = f.tracePCBase + uint32(r.Offset())
 		op, err := r.Byte()
@@ -190,14 +190,26 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 	return nil
 }
 
-// At a top-level reader instruction boundary, an empty operand stack and
-// zero-height control frames have no live expression nodes or control prefixes.
-// Nested blocks and loops are safe, but recursively spliced inline readers are
-// excluded: their caller can still own temporary node handles. Profiling keeps
-// stable node identities for its source-origin map and does not take this path.
-func (f *fn) recycleEmptyOperandArena() {
-	if f.nonzeroCtrlHeights != 0 {
-		return
+// Rewind only between top-level bytecode instructions. Live operands must
+// already have canonical frame homes, and control frames that retain a tape
+// pointer must keep their original record addresses.
+func (f *fn) rewindOperandArena() {
+	s := f.s
+	pending := s.rewindPending
+	s.rewindPending = false
+	if s.logicalDepth == 0 {
+		if f.nonzeroCtrlHeights != 0 {
+			return
+		}
+	} else {
+		if !pending || !s.canonicalSlots || len(s.cold) != 0 || s.logicalDepth > 32 {
+			return
+		}
+		for i := range f.ctrl {
+			if f.ctrl[i].has(ctrlColdBaseTypes | ctrlIfDeferredPrefix) {
+				return
+			}
+		}
 	}
 	for _, user := range f.regUser {
 		if user != nil {
@@ -209,17 +221,34 @@ func (f *fn) recycleEmptyOperandArena() {
 			return
 		}
 	}
-	if _, reserved := f.s.nodeMemory(); reserved > f.sc.nodeScratchPeak {
+	var frame [32]storage
+	count := 0
+	for node := s.next(s.head); node != s.head; node = s.next(node) {
+		if count == len(frame) || !node.isValue() || node.st.kind != stSlot {
+			return
+		}
+		frame[count] = node.st
+		count++
+	}
+	if _, reserved := s.nodeMemory(); reserved > f.sc.nodeScratchPeak {
 		f.sc.nodeScratchPeak = reserved
 	}
-	// Slots beyond these high-water marks have already been cleared. Capacity
-	// retained from a wider function therefore costs nothing at later checkpoints.
+	// Slots beyond these high-water marks have already been cleared.
 	clear(f.tmpRoots[:f.tmpRootsWritten])
 	clear(f.tmpBelow[:f.tmpBelowWritten])
 	clear(f.tmpDeferred[:f.tmpDeferredWritten])
 	f.tmpRootsWritten, f.tmpBelowWritten, f.tmpDeferredWritten = 0, 0, 0
 	f.stats.peep("operand-arena-recycle")
-	f.s.reset()
+
+	previousEnd := s.activeOperandMappingEnd()
+	s.reset()
+	for _, value := range frame[:count] {
+		f.pushValue(value)
+	}
+	s.canonicalSlots = true
+	if previousEnd != 0 {
+		shared.ReleaseUnusedOperandPages(s.arena.Mapping(), s.activeOperandMappingEnd(), previousEnd)
+	}
 }
 
 // Dense Wasm integer opcode families select the same lowering operations for
