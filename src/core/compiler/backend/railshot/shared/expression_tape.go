@@ -7,11 +7,14 @@
 
 package shared
 
+// ExpressionRecordLimit is the maximum number of records pending in one tape.
+const ExpressionRecordLimit = 64
+
 // ExpressionTape holds pending values of an operand stack. Roots
 // stay in stack order and reference records in a bounded, pointer-free slab.
 // Storage outside the tape remains in the caller's canonical operand homes.
 type ExpressionTape struct {
-	values                [64]Expression
+	values                [ExpressionRecordLimit]Expression
 	roots                 [32]ExpressionRoot
 	valuesUsed, rootsUsed int
 }

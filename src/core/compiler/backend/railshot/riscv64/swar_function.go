@@ -401,7 +401,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 		}
 	}
 	emitter := emit
-	useExpressions := emitter != nil && !profileEnabled && !plugins.hasCustom()
+	useExpressions := emitter != nil && !plugins.hasCustom()
 	for r.HasNext() {
 		emit = emitter
 		if !flow.live {

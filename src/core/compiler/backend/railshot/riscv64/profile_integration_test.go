@@ -165,6 +165,28 @@ func TestProductionProfileFinalizedCodeAndSources(t *testing.T) {
 	}
 }
 
+func TestProductionProfileTapeOrigins(t *testing.T) {
+	function := fixtureFunc{params: []byte{0x7f}, result: 0x7f, body: []byte{
+		0x20, 0, 0x41, 3, 0x77, 0x41, 1, 0x6a, 0x0b,
+	}}
+	m := statsModule(t, binaryModule(function))
+	var stats ModuleStats
+	opts := CompileOptions{Profile: true, SourceMaps: true, Stats: &stats, DeferCodeMapping: true, ForceFallback: true}
+	if _, err := CompileModuleWith(m, opts); err != nil {
+		t.Fatal(err)
+	}
+	base := uint32(m.Code[0].LocalDeclBytes)
+	seen := map[uint32]bool{}
+	for _, source := range stats.SourceRanges {
+		seen[source.WasmOffset] = true
+	}
+	for _, offset := range []uint32{0, 2, 4, 5, 7} {
+		if !seen[base+offset] {
+			t.Fatalf("tape lost the source origin at body offset %d: %v", offset, seen)
+		}
+	}
+}
+
 func TestProductionProfileFoldedAndColdOrigins(t *testing.T) {
 	folded := fixtureFunc{result: 0x7f, body: []byte{0x41, 10, 0x41, 20, 0x6a, 0x0b}}
 	m := statsModule(t, binaryModule(folded))

@@ -37,7 +37,9 @@ func tapeInstruction(op byte) bool {
 }
 
 func (f *integerEmitter) pushExpression(slot int, kind shared.ExpressionKind, wide bool, bits int64) {
-	f.expressions.Push(slot, f.expressions.Add(shared.Expression{Kind: kind, Wide: wide, Payload: bits}))
+	id := f.expressions.Add(shared.Expression{Kind: kind, Wide: wide, Payload: bits})
+	f.recordExpressionOrigin(id)
+	f.expressions.Push(slot, id)
 }
 
 func (f *integerEmitter) applyExpression(op shared.IntOp, wide, unary, resultWide bool, slot int, spill func(int) int32, paired bool) {
@@ -54,20 +56,25 @@ func (f *integerEmitter) applyExpression(op shared.IntOp, wide, unary, resultWid
 		} else {
 			f.Load(5, spill(slot), wide)
 		}
-		if unary {
-			f.unaryOperation(op, 5, wide, resultWide)
-		} else {
+		if !unary {
 			if right != 0 {
 				f.emitExpressionRight(right, 1)
 			} else {
+				f.profileOpcode(f.sourcePC)
 				f.Load(6, spill(slot+1), wide)
 			}
+		}
+		f.profileOpcode(f.sourcePC)
+		if unary {
+			f.unaryOperation(op, 5, wide, resultWide)
+		} else {
 			f.pureBinaryOperation(op, 5, 6, wide)
 		}
 		f.storeExpression(spill(slot), resultWide, paired)
 		return
 	}
 	id, depth := f.expressions.Apply(op, wide, resultWide, left, right)
+	f.recordExpressionOrigin(id)
 	// Leave one register available when a deferred tree is the right operand.
 	if int(depth) >= len(expressionRegisters)-1 {
 		f.writeExpression(spill(slot), id, resultWide, paired)
@@ -93,17 +100,21 @@ func (f *integerEmitter) emitExpression(id shared.OperandID, index int) {
 	reg := expressionRegisters[index]
 	switch v.Kind {
 	case shared.ExpressionFrame:
+		f.emitExpressionOrigin(id)
 		f.Load(reg, int32(v.Payload), v.Wide)
 	case shared.ExpressionConstant:
+		f.emitExpressionOrigin(id)
 		f.Constant(reg, v.Payload, v.Wide)
 	case shared.ExpressionOperation:
 		left, right := shared.UnpackOperandPair(v.Payload)
 		f.emitExpression(left, index)
 		if right == 0 {
+			f.emitExpressionOrigin(id)
 			f.unaryOperation(v.Op, reg, v.InputWide, v.Wide)
 			return
 		}
 		f.emitExpressionRight(right, index+1)
+		f.emitExpressionOrigin(id)
 		f.pureBinaryOperation(v.Op, reg, expressionRegisters[index+1], v.InputWide)
 	}
 }
@@ -111,6 +122,7 @@ func (f *integerEmitter) emitExpression(id shared.OperandID, index int) {
 func (f *integerEmitter) writeExpression(home int32, id shared.OperandID, wide, paired bool) {
 	f.emitExpression(id, 0)
 	f.storeExpression(home, wide, paired)
+	f.profileOpcode(f.sourcePC)
 }
 
 func (f *integerEmitter) storeExpression(home int32, wide, paired bool) {

@@ -50,6 +50,7 @@ type integerTrap struct {
 type integerEmitter struct {
 	customSpillOffsets []int32
 	expressions        shared.ExpressionTape
+	expressionSources  expressionSourceMap
 	target
 	traps                          []integerTrap
 	calls                          []directCall
@@ -479,7 +480,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 		return nil
 	}
 	r := wasm.ReaderFrom(fn.BodyBytes)
-	useExpressions := emit != nil && !profileEnabled
+	useExpressions := emit != nil
 	var spillHome func(int) int32
 	if useExpressions {
 		spillHome = emit.SpillOffset
