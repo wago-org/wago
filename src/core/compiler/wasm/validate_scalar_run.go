@@ -39,8 +39,8 @@ func scalarLocalEffect(typ ValType) effectValue {
 	return effectNone
 }
 
-// stepScalarRun consumes straight-line instructions whose immediates and
-// operand types it can prove directly. Leave the first other instruction
+// stepScalarRun consumes scalar instructions and simple control transfers whose
+// immediates and types it can prove directly. Leave the first other instruction
 // unconsumed so the general validator handles polymorphism and errors.
 func (v *funcValidator) stepScalarRun(r *reader, locals []effectValue, address ValType, facts *ValidatedFuncFacts) {
 	data := r.data
@@ -76,6 +76,61 @@ run:
 				if opcode == 0x21 {
 					vals = vals[:n-1]
 				}
+			}
+			position += 2
+		case opcode >= 0x02 && opcode <= 0x04:
+			if len(data)-position < 2 || data[position+1] != 0x40 || len(v.ctrls) >= maxInstructionNestingDepth {
+				break run
+			}
+			kind, instruction := ctrlBlock, InstrBlock
+			if opcode == 0x03 {
+				kind, instruction = ctrlLoop, InstrLoop
+			} else if opcode == 0x04 {
+				if len(vals) <= height || vals[len(vals)-1].t != I32 {
+					break run
+				}
+				vals = vals[:len(vals)-1]
+				kind, instruction = ctrlIf, InstrIf
+			}
+			v.vals = vals
+			v.pushCtrl(kind, nil, nil) // An empty signature has no inputs to pop.
+			height = len(vals)
+			if facts != nil {
+				facts.observe(instruction)
+			}
+			position += 2
+		case opcode == 0x0b:
+			// Leave the function end and result-producing frames to directEnd.
+			top := v.top()
+			if len(v.ctrls) <= 1 || (top.kind != ctrlBlock && top.kind != ctrlLoop) || len(top.out) != 0 || len(vals) != height {
+				break run
+			}
+			v.restoreLocalInitialization(top.initHeight)
+			v.ctrls = v.ctrls[:len(v.ctrls)-1]
+			height = v.top().height
+			position++
+		case opcode == 0x0c || opcode == 0x0d:
+			if len(data)-position < 2 || data[position+1] >= 128 || int(data[position+1]) >= len(v.ctrls) {
+				break run
+			}
+			label, _ := v.label(uint32(data[position+1]))
+			if len(label) != 0 {
+				break run
+			}
+			instruction := InstrBr
+			if opcode == 0x0d {
+				if len(vals) <= height || vals[len(vals)-1].t != I32 {
+					break run
+				}
+				vals = vals[:len(vals)-1]
+				instruction = InstrBrIf
+			} else {
+				v.vals = vals
+				v.unreachable()
+				vals = v.vals
+			}
+			if facts != nil {
+				facts.observe(instruction)
 			}
 			position += 2
 		case opcode == 0x1a:
