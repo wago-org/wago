@@ -849,13 +849,23 @@ func compileFunctionMode(worker *shared.ScalarState, fn *wasm.Func, ft *wasm.Com
 		return nil, FunctionInfo{}, err
 	}
 	info := FunctionInfo{Params: len(ft.Params), Results: 1, SpillSlots: slots, Spills: worker.Spills, Reloads: worker.Reloads, Result64: wasm.EqualValType(ft.Results[0], wasm.I64), mode: mode}
-	return frameFunction(f.a.B, widths[:nlocals], len(ft.Params), slots, false, -1, info)
+	return frameOwnedFunction(f.a.B, widths[:nlocals], len(ft.Params), slots, false, -1, info, nil)
 }
 
 func frameFunction(body []byte, widths []bool, nparams, slots int, initialize bool, contextOffset int, info FunctionInfo) ([]byte, FunctionInfo, error) {
 	return frameFunctionCalls(body, widths, nparams, slots, initialize, contextOffset, info, nil)
 }
 func frameFunctionCalls(body []byte, widths []bool, nparams, slots int, initialize bool, contextOffset int, info FunctionInfo, calls []directCall) ([]byte, FunctionInfo, error) {
+	return frameFunctionImage(body, widths, nparams, slots, initialize, contextOffset, info, calls, false)
+}
+
+// frameOwnedFunction takes the emitter's buffer and can use its unused
+// capacity for the function's machine-code frame.
+func frameOwnedFunction(body []byte, widths []bool, nparams, slots int, initialize bool, contextOffset int, info FunctionInfo, calls []directCall) ([]byte, FunctionInfo, error) {
+	return frameFunctionImage(body, widths, nparams, slots, initialize, contextOffset, info, calls, true)
+}
+
+func frameFunctionImage(body []byte, widths []bool, nparams, slots int, initialize bool, contextOffset int, info FunctionInfo, calls []directCall, ownsBody bool) ([]byte, FunctionInfo, error) {
 	if info.mode.invocationContext && (!info.mode.production || !info.mode.interruptible) {
 		return nil, FunctionInfo{}, unsupported("invocation views require cooperative production ABI")
 	}
@@ -949,16 +959,15 @@ func frameFunctionCalls(body []byte, widths []bool, nparams, slots int, initiali
 			return nil, FunctionInfo{}, unsupported("invalid GC frame-root callsite")
 		}
 	}
-	entry.a.B = append(entry.a.B, body...)
 	entry.a.Ld(enc.RA, enc.SP, 0)
 	entry.a.Constant64(enc.Scratch0, int64(frame))
 	entry.a.Add(enc.SP, enc.SP, enc.Scratch0)
 	entry.a.Ret()
-	epilogueBytes := entry.Position() - prefixBytes - len(body)
-	if err := entry.a.PatchLong(bad, int64(entry.a.Len())); err != nil {
+	epilogueBytes := entry.Position() - prefixBytes
+	if err := entry.a.PatchLong(bad, int64(entry.a.Len())+int64(len(body))); err != nil {
 		return nil, FunctionInfo{}, err
 	}
-	if err := entry.a.PatchLong(reversed, int64(entry.a.Len())); err != nil {
+	if err := entry.a.PatchLong(reversed, int64(entry.a.Len())+int64(len(body))); err != nil {
 		return nil, FunctionInfo{}, err
 	}
 	// The failure edge occurs before body allocation; original a2 and RA/SP
@@ -973,7 +982,7 @@ func frameFunctionCalls(body []byte, widths []bool, nparams, slots int, initiali
 	}
 	if len(viewGuards) != 0 {
 		for _, site := range viewGuards {
-			if err := entry.a.PatchLong(site, int64(entry.a.Len())); err != nil {
+			if err := entry.a.PatchLong(site, int64(entry.a.Len())+int64(len(body))); err != nil {
 				return nil, FunctionInfo{}, err
 			}
 		}
@@ -985,11 +994,22 @@ func frameFunctionCalls(body []byte, widths []bool, nparams, slots int, initiali
 	if entry.a.Err() != nil {
 		return nil, FunctionInfo{}, entry.a.Err()
 	}
-	if err := info.mode.finishProfileFrame(prefixBytes, len(body), epilogueBytes, entry.Position()); err != nil {
+	framing := entry.a.B
+	imageBytes := len(framing) + len(body)
+	if err := info.mode.finishProfileFrame(prefixBytes, len(body), epilogueBytes, imageBytes); err != nil {
 		return nil, FunctionInfo{}, err
 	}
+	var image []byte
+	if ownsBody && imageBytes <= cap(body) {
+		image = body[:imageBytes]
+	} else {
+		image = make([]byte, imageBytes)
+	}
+	copy(image[prefixBytes:], body)
+	copy(image[:prefixBytes], framing[:prefixBytes])
+	copy(image[prefixBytes+len(body):], framing[prefixBytes:])
 	info.FrameBytes = frame
-	return entry.a.B, info, nil
+	return image, info, nil
 }
 
 // Instance owns all executable and call resources. It accepts noncancelable

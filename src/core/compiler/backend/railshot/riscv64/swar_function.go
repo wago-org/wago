@@ -3329,7 +3329,7 @@ func emitSWARPairs(fn *wasm.Func, ft *wasm.CompType, memories []wasm.MemType, in
 	}
 	params, results := swarSignatureSlots(ft.Params), swarSignatureSlots(ft.Results)
 	info := FunctionInfo{Params: params, Results: results, SpillSlots: summary.spillSlots(), FrameHeaderBytes: f.frameHeader(), DirectCalls: len(f.calls), Fallback: true, mode: mode}
-	code, info, err := frameFunctionCalls(f.a.B, widths, params, summary.spillSlots()+ehSlots, true, -1, info, f.calls)
+	code, info, err := frameOwnedFunction(f.a.B, widths, params, summary.spillSlots()+ehSlots, true, -1, info, f.calls)
 	if err != nil {
 		return nil, FunctionInfo{}, nil, err
 	}

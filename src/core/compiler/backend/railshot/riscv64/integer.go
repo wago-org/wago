@@ -3620,7 +3620,7 @@ func compileIntegerMode(fn *wasm.Func, ft *wasm.CompType, state *moduleState, su
 	if summary.context {
 		contextOffset = -8
 	}
-	code, info, err := frameFunctionCalls(f.a.B, widths[:n], len(ft.Params), reservedSlots, true, contextOffset, info, f.calls)
+	code, info, err := frameOwnedFunction(f.a.B, widths[:n], len(ft.Params), reservedSlots, true, contextOffset, info, f.calls)
 	if err == nil && info.FrameBytes != f.frameBytes {
 		return nil, FunctionInfo{}, nil, fmt.Errorf("rv64: tail frame layout changed")
 	}
