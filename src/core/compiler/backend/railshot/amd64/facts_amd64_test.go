@@ -13,7 +13,7 @@ func TestValueFactsAndRootsFitCompactStorageAMD64(t *testing.T) {
 	if got, want := unsafe.Sizeof(storage{}), uintptr(24); got != want {
 		t.Fatalf("storage size = %d, want %d", got, want)
 	}
-	if got, want := unsafe.Sizeof(elem{}), uintptr(56); got != want {
+	if got, want := unsafe.Sizeof(elem{}), uintptr(40); got != want {
 		t.Fatalf("elem size = %d, want %d", got, want)
 	}
 	// The pending-effect prefix and its load-mode flag add 16 bytes per

@@ -15,7 +15,7 @@ package amd64
 func (f *fn) detachControlIntervalAddresses() regMask {
 	var borrowed *elem
 	loads := 0
-	for e := f.s.head.next; e != f.s.head; e = e.next {
+	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
 		if !e.isValue() || e.st.kind != stMemRef {
 			continue
 		}

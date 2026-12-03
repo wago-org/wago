@@ -231,16 +231,11 @@ func (e *elem) setChildren(arg0, arg1 nodeID) {
 	e.st.cval = int64(uint64(arg0) | uint64(arg1)<<32)
 }
 
-// nodeID is a stable arena coordinate. The high 16 bits select a chunk and the
-// low 16 bits hold the slot plus one, leaving zero as nil. Stack chunks are
-// capped far below 2^16 elements; exhausting the chunk field would require more
-// compiler memory than a process can practically address and is rejected at the
-// allocation boundary.
-type nodeID uint32
+type nodeID = shared.OperandID
 
 const (
 	nilNodeID      nodeID = 0
-	sentinelNodeID nodeID = 1 // chunk 0, slot 0
+	sentinelNodeID        = shared.FirstOperandID
 )
 
 // deferDepthOf is the subtree height contributed by an operand: its deferDepth
@@ -351,9 +346,7 @@ func (s *stack) initWithCap(capHint int) {
 }
 
 func (s *stack) initWithArena(capHint int, arena *operandArena) {
-	if capHint < minStackArenaCap {
-		capHint = minStackArenaCap
-	}
+	capHint = min(max(capHint, minStackArenaCap), shared.MaxOperandSlots)
 	var first []elem
 	if capHint == defaultStackArenaCap && arena == nil {
 		if cached := idleInitialStackChunk.Swap(nil); cached != nil {
@@ -539,7 +532,7 @@ func (s *stack) overflowNode(id nodeID) *elem {
 	if id <= sentinelNodeID {
 		return nil
 	}
-	return &s.sidecar.overflow[int(id>>16)-1][int(uint16(id))-1]
+	return &s.sidecar.overflow[id.Chunk()-1][id.Slot()]
 }
 
 // id resolves a tape node back to its coordinate even when the node has
@@ -561,7 +554,7 @@ func (s *stack) overflowID(address uintptr) nodeID {
 		chunk := s.sidecar.overflow[i-1]
 		offset := address - uintptr(unsafe.Pointer(unsafe.SliceData(chunk)))
 		if offset < uintptr(len(chunk))*nodeBytes {
-			return nodeID(i)<<16 | nodeID(offset/nodeBytes+1)
+			return shared.NewOperandID(i, int(offset/nodeBytes))
 		}
 	}
 	panic("arm64: register owner outside the operand tape")
@@ -587,13 +580,13 @@ func (s *stack) alloc() (nodeID, *elem) {
 	}
 	*chunk = append(*chunk, elem{})
 	slot := len(*chunk) - 1
-	id := nodeID(uint32(s.cur)<<16 | uint32(slot+1))
+	id := shared.NewOperandID(int(s.cur), slot)
 	return id, &(*chunk)[slot]
 }
 
 // grow advances to an empty overflow chunk, retaining existing node addresses.
 func (s *stack) grow() *[]elem {
-	if s.cur == ^uint16(0) {
+	if s.cur == shared.MaxOperandChunk {
 		panic("arm64: operand arena exceeds compact chunk domain")
 	}
 	if s.sidecar == nil {

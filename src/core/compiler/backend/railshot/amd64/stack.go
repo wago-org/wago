@@ -20,21 +20,21 @@ import (
 // Disable for paired code-generation and performance comparisons.
 var repeatedLocalEarly = os.Getenv("WAGO_AMD64_NO_REPEATED_LOCAL_EARLY") != "1"
 
-func treeUsesBorrowedLocal(e *elem, kind storageKind, idx uint32) bool {
+func (s *stack) treeUsesBorrowedLocal(e *elem, kind storageKind, idx uint32) bool {
 	if e == nil {
 		return false
 	}
 	if e.isValue() {
 		return e.st.kind == kind && e.st.idx == idx
 	}
-	return e.isDeferred() && (treeUsesBorrowedLocal(e.arg0, kind, idx) || treeUsesBorrowedLocal(e.arg1, kind, idx))
+	return e.isDeferred() && (s.treeUsesBorrowedLocal(s.child0(e), kind, idx) || s.treeUsesBorrowedLocal(s.child1(e), kind, idx))
 }
 
 // Look only at a short portion of the pending stack. Another deferred root can
 // compete with this tree for registers; constants and already-placed values do
 // not justify materializing this expression early on their own.
 func (f *fn) hasNearbyDeferredRoot(node *elem) bool {
-	for e, n := baseOfValentBlock(node).prev, 0; e != f.s.head && n < 16; e, n = e.prev, n+1 {
+	for e, n := f.s.prev(f.s.baseOfValentBlock(node)), 0; e != f.s.head && n < 16; e, n = f.s.prev(e), n+1 {
 		if e.st.hasLogicalRoot() && e.isDeferred() {
 			return true
 		}
@@ -54,21 +54,6 @@ func (s *stack) nodeMemory() (used, reserved uint64) {
 	return used*size + uint64(len(s.cold))*coldSize,
 		reserved*size + uint64(cap(s.cold))*coldSize
 }
-
-// The operand stack and its element model — ported from WARP's Stack /
-// StackElement / StackType / VariableStorage (warp/src/core/compiler/common/).
-//
-// The stack is the compiler's working state: a list of not-yet-emitted operands
-// and deferred operations ("valent blocks"). It is a doubly-linked list of *elem
-// (Go's pointer-stable equivalent of WARP's intrusive list + iterators), so the
-// parent/sibling links that overlay a deferred-action tree onto the physical
-// stack stay valid across pushes and pops.
-//
-// A binary op like `i32.add` pushes a deferred-action node ON TOP of its two
-// operand sub-trees; the operands stay on the stack and become the node's
-// children (wired via parent/sibling). So a whole expression sits on the stack in
-// postfix order with its root (the action node) on top, emitting no machine code
-// until a "sink" forces it to condense.
 
 // machineType is the lowered value type (WARP's MachineType).
 type machineType uint8
@@ -184,6 +169,10 @@ const (
 	ekDeferred                 // an un-emitted operation with operand children
 )
 
+// The operand stack stores live values and deferred operations in stable chunks.
+// Tape coordinates link each operand into the physical stack. Deferred trees
+// occupy contiguous ranges in postfix order until they emit machine code.
+//
 // elem is one node on the operand stack: a value, a deferred operation, or a
 // control-frame marker. Deferred nodes carry their opcode and operand links.
 type elem struct {
@@ -194,15 +183,19 @@ type elem struct {
 	st storage
 
 	// Intrusive doubly-linked list (physical stack order).
-	prev, next *elem
+	prev, next nodeID
 
 	// Deferred-action tree (valid when kind == ekDeferred): the two operand
 	// sub-tree roots. arg0 is the left/first operand (deeper on the stack), arg1
 	// the right/second. This is the explicit-child form of WARP's implicit
 	// sibling-over-the-physical-stack layout — architecturally equivalent (still a
 	// deferred tree condensed by the same allocator), simpler for nesting.
-	arg0, arg1 *elem
+	arg0, arg1 nodeID
 }
+
+type nodeID = shared.OperandID
+
+const sentinelNodeID = shared.FirstOperandID
 
 const deferredStorageKind storageKind = 1 << 6
 
@@ -311,9 +304,7 @@ func newStackWithCap(capHint int) *stack {
 // initWithCap initializes an empty stack without replacing its address. The
 // function compiler may already hold an alias when fallback first needs it.
 func (s *stack) initWithCap(capHint int) {
-	if capHint < minStackArenaCap {
-		capHint = minStackArenaCap
-	}
+	capHint = min(max(capHint, minStackArenaCap), shared.MaxOperandSlots)
 	next, geometric := stackArenaGrowthCaps(capHint)
 	arena := s.arena
 	*s = stack{
@@ -342,7 +333,7 @@ func (s *stack) initSentinel() {
 	s.activeChunk = chunk
 	*chunk = append((*chunk)[:0], elem{})
 	s.head = &(*chunk)[0]
-	s.head.prev, s.head.next = s.head, s.head
+	s.head.prev, s.head.next = sentinelNodeID, sentinelNodeID
 	s.logicalDepth = 0
 	s.canonicalSlots = true
 	s.hasGCRoots = false
@@ -469,6 +460,9 @@ func (s *stack) tryAlloc() *elem {
 //
 //go:noinline
 func (s *stack) allocNextChunk() *elem {
+	if s.cur == shared.MaxOperandChunk {
+		panic("amd64: operand tape capacity exceeded")
+	}
 	s.cur++
 	if int(s.cur) == len(s.chunks) {
 		s.chunks = append(s.chunks, operandArenaChunk(s.arena, int(s.nextChunkCap)))
@@ -488,11 +482,47 @@ func (s *stack) allocNextChunk() *elem {
 	return &(*chunk)[0]
 }
 
+func (s *stack) node(id nodeID) *elem {
+	if id == 0 {
+		return nil
+	}
+	return &s.chunks[id.Chunk()][id.Slot()]
+}
+
+func (s *stack) id(e *elem) nodeID {
+	if e == nil {
+		return 0
+	}
+	const nodeBytes = unsafe.Sizeof(elem{})
+	address := uintptr(unsafe.Pointer(e))
+	for i, chunk := range s.chunks[:s.cur+1] {
+		offset := address - uintptr(unsafe.Pointer(unsafe.SliceData(chunk)))
+		if offset < uintptr(len(chunk))*nodeBytes {
+			return shared.NewOperandID(i, int(offset/nodeBytes))
+		}
+	}
+	panic("amd64: node outside operand tape")
+}
+
+func (s *stack) prev(e *elem) *elem   { return s.node(e.prev) }
+func (s *stack) next(e *elem) *elem   { return s.node(e.next) }
+func (s *stack) child0(e *elem) *elem { return s.node(e.arg0) }
+func (s *stack) child1(e *elem) *elem { return s.node(e.arg1) }
+
 // push appends e as the new top of the stack and returns it.
 func (s *stack) push(e *elem) *elem {
-	last := s.head.prev
-	e.prev, e.next = last, s.head
-	last.next, s.head.prev = e, e
+	return s.link(e, s.id(e))
+}
+
+// pushAllocated appends the most recently allocated tape record.
+func (s *stack) pushAllocated(e *elem) *elem {
+	return s.link(e, shared.NewOperandID(int(s.cur), len(*s.activeChunk)-1))
+}
+
+func (s *stack) link(e *elem, id nodeID) *elem {
+	last := s.prev(s.head)
+	e.prev, e.next = s.head.prev, sentinelNodeID
+	last.next, s.head.prev = id, id
 	return e
 }
 
@@ -512,7 +542,7 @@ func (s *stack) pushValue(st storage) *elem {
 	s.noteSpill(st)
 	s.recordStorageEffects(st)
 	s.logicalDepth++
-	return s.push(e)
+	return s.pushAllocated(e)
 }
 
 // pushIntegerConstant initializes a scalar literal in its zeroed arena node.
@@ -529,7 +559,7 @@ func (s *stack) pushIntegerConstant(typ machineType, value int64) *elem {
 	e.st.cval = value
 	e.st.meta = uint8(storageLogicalRoot)
 	s.logicalDepth++
-	return s.push(e)
+	return s.pushAllocated(e)
 }
 
 // pushLocalRead initializes a local.get directly in its zeroed arena node.
@@ -548,7 +578,7 @@ func (s *stack) pushLocalRead(kind storageKind, typ machineType, reg Reg, index 
 	e.st.meta = uint8(storageLogicalRoot)
 	s.pendingEffects |= pendingLocalRef
 	s.logicalDepth++
-	return s.push(e)
+	return s.pushAllocated(e)
 }
 
 // pushDeferred replaces one or two logical operands with their deferred
@@ -560,18 +590,19 @@ func (s *stack) pushDeferred(e *elem) *elem {
 	}
 	s.canonicalSlots = false
 	arity := 1
-	if e.arg1 != nil {
+	if e.arg1 != 0 {
 		arity = 2
 	}
-	if e.arg0 == nil || int(s.logicalDepth) < arity {
+	if e.arg0 == 0 || int(s.logicalDepth) < arity {
 		panic("amd64: deferred node has invalid logical operands")
 	}
-	if !e.arg0.st.hasLogicalRoot() || (arity == 2 && !e.arg1.st.hasLogicalRoot()) {
+	left, right := s.child0(e), s.child1(e)
+	if !left.st.hasLogicalRoot() || (right != nil && !right.st.hasLogicalRoot()) {
 		panic("amd64: deferred node operands are not stack roots")
 	}
-	e.arg0.st.setLogicalRoot(false)
-	if arity == 2 {
-		e.arg1.st.setLogicalRoot(false)
+	left.st.setLogicalRoot(false)
+	if right != nil {
+		right.st.setLogicalRoot(false)
 	}
 	e.st.setLogicalRoot(true)
 	if arity == 2 {
@@ -582,17 +613,17 @@ func (s *stack) pushDeferred(e *elem) *elem {
 
 // back returns the top element, or nil when empty.
 func (s *stack) back() *elem {
-	if s.head.prev == s.head {
+	if s.head.prev == sentinelNodeID {
 		return nil
 	}
-	return s.head.prev
+	return s.prev(s.head)
 }
 
 // erase unlinks e from the physical list (used when a node is condensed away or
 // consumed). It does not touch parent/sibling links.
 func (s *stack) erase(e *elem) {
 	if s.pendingPrefix == e {
-		s.pendingPrefix = e.prev
+		s.pendingPrefix = s.prev(e)
 	}
 	s.forgetSpill(e)
 	s.canonicalSlots = false
@@ -603,9 +634,9 @@ func (s *stack) erase(e *elem) {
 		}
 		s.logicalDepth--
 	}
-	e.prev.next, e.next.prev = e.next, e.prev
-	e.prev, e.next = nil, nil
-	if s.head.next == s.head {
+	s.prev(e).next, s.next(e).prev = e.next, e.prev
+	e.prev, e.next = 0, 0
+	if s.head.next == sentinelNodeID {
 		s.pendingEffects &^= pendingLocalRef
 	}
 }
@@ -626,10 +657,10 @@ func (s *stack) exposeLogicalRoot(e *elem) {
 // baseOfValentBlock walks the left spine of the valent block rooted at `root`
 // down to its deepest leaf — the physical bottom of the block. Mirrors WARP's
 // findBaseOfValentBlock.
-func baseOfValentBlock(root *elem) *elem {
+func (s *stack) baseOfValentBlock(root *elem) *elem {
 	top := root
 	for top.isDeferred() {
-		top = top.arg0
+		top = s.child0(top)
 	}
 	return top
 }
@@ -639,7 +670,7 @@ func baseOfValentBlock(root *elem) *elem {
 // Guard-mode div/rem resolves pending traps now; other ops wait for a sink.
 func (f *fn) pushBinOp(op wOp, typ machineType) {
 	right := f.s.back()
-	left := baseOfValentBlock(right).prev
+	left := f.s.prev(f.s.baseOfValentBlock(right))
 	// Constant-fold when both operands are constants (WARP tryConstantPropagation).
 	if right.isValue() && right.st.kind == stConst &&
 		left.isValue() && left.st.kind == stConst {
@@ -705,8 +736,8 @@ func (f *fn) pushBinOp(op wOp, typ machineType) {
 	if f.opt(optValueFacts) {
 		node.st.setValueFacts(deferredResultFacts(op, typ))
 	}
-	node.arg0, node.arg1 = left, right
-	labelDeferredNode(node)
+	node.arg0, node.arg1 = f.s.id(left), f.s.id(right)
+	f.s.labelDeferredNode(node)
 	f.s.pushDeferred(node)
 	// A repeated borrowed local keeps intermediate values live until a larger
 	// pending expression is eventually consumed. Under stack pressure, finish
@@ -714,7 +745,7 @@ func (f *fn) pushBinOp(op wOp, typ machineType) {
 	// Materialize earlier trapping roots first to preserve source trap order.
 	if repeatedLocalEarly && (op == opAdd || op == opSub || op == opMul) && f.s.logicalDepth >= 2 && left.isDeferred() && right.isValue() &&
 		(right.st.kind == stLocalReg || right.st.kind == stLocalRef) &&
-		f.hasNearbyDeferredRoot(node) && treeUsesBorrowedLocal(left, right.st.kind, right.st.idx) && treeReorderSafe(node) {
+		f.hasNearbyDeferredRoot(node) && f.s.treeUsesBorrowedLocal(left, right.st.kind, right.st.idx) && f.s.treeReorderSafe(node) {
 		f.materializeTrapsBefore(node)
 		f.materialize(node)
 		f.stats.peep("repeated-local-early")
@@ -897,8 +928,8 @@ func (f *fn) pushUnOp(op wOp, typ machineType) {
 	if f.opt(optValueFacts) {
 		node.st.setValueFacts(deferredResultFacts(op, typ))
 	}
-	node.arg0 = operand
-	labelDeferredNode(node)
+	node.arg0 = f.s.id(operand)
+	f.s.labelDeferredNode(node)
 	f.s.pushDeferred(node)
 }
 
@@ -917,7 +948,7 @@ func (s *stack) noteSpill(st storage) {
 }
 
 func (s *stack) forgetSpill(e *elem) {
-	if e.prev == nil || e.next == nil || !e.isValue() || e.st.kind != stSlot {
+	if e.prev == 0 || e.next == 0 || !e.isValue() || e.st.kind != stSlot {
 		return
 	}
 	if e.st.slotIndex()+e.st.typ.stackSlots() == int(s.spillExtent) {
@@ -933,9 +964,9 @@ func (s *stack) firstUnspilled() *elem {
 	if last == nil {
 		last = s.head
 	}
-	e := last.next
+	e := s.next(last)
 	for e != s.head && e.isValue() && e.st.kind == stSlot {
-		last, e = e, e.next
+		last, e = e, s.next(e)
 	}
 	s.spilledPrefix = last
 	return e

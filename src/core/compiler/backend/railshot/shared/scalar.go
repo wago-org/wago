@@ -293,9 +293,7 @@ func admitScalar(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool
 		}
 		if tape != nil && len(tape.entries) < scalarTapeCapacity {
 			tape.add(instruction)
-			if len(tape.entries) == scalarTapeCapacity {
-				tape.resumePC = r.Offset()
-			}
+			tape.resumePC = r.Offset()
 		}
 	}
 	if r.Offset() != len(code) {
@@ -951,10 +949,10 @@ func (s *ScalarState) condition(id scalarID) int {
 	return site
 }
 
-// CompileScalar consumes bytecode directly with bounded deferred expression
-// trees. It assumes the caller validated and admitted the same immutable bytes.
+// CompileScalar lowers a source-backed tape after module-wide admission.
 func (s *ScalarState) CompileScalar(code []byte, summary ScalarSummary, localWide []bool, nParams int, target ScalarTarget) (int, error) {
-	return s.compileScalar(code, scalarTape{}, summary, localWide, nParams, target)
+	s.tape.reset()
+	return s.compileScalar(scalarTape{source: code}, summary, localWide, nParams, target)
 }
 
 // CompilePreparedScalar consumes the tape for the most recent successful
@@ -965,10 +963,25 @@ func (s *ScalarState) CompilePreparedScalar(summary ScalarSummary, localWide []b
 	if len(tape.entries) == 0 {
 		return 0, fmt.Errorf("shared scalar: missing instruction tape")
 	}
-	return s.compileScalar(tape.source, tape, summary, localWide, nParams, target)
+	return s.compileScalar(tape, summary, localWide, nParams, target)
 }
 
-func (s *ScalarState) compileScalar(code []byte, tape scalarTape, summary ScalarSummary, localWide []bool, nParams int, target ScalarTarget) (int, error) {
+type scalarTapeCursor struct {
+	tape   scalarTape
+	rest   wasm.Reader
+	cached int
+}
+
+func (c *scalarTapeCursor) next() (scalarInstruction, error) {
+	if c.cached < len(c.tape.entries) {
+		instruction := c.tape.instruction(c.cached)
+		c.cached++
+		return instruction, nil
+	}
+	return readScalarInstruction(&c.rest)
+}
+
+func (s *ScalarState) compileScalar(tape scalarTape, summary ScalarSummary, localWide []bool, nParams int, target ScalarTarget) (int, error) {
 	if !summary.Eligible {
 		return 0, fmt.Errorf("shared scalar: unadmitted function")
 	}
@@ -1057,23 +1070,15 @@ func (s *ScalarState) compileScalar(code []byte, tape scalarTape, summary Scalar
 		}
 		s.locals = append(s.locals, id)
 	}
-	r := wasm.ReaderFrom(code)
-	if tape.resumePC != 0 {
-		if err := r.JumpTo(tape.resumePC); err != nil {
-			return 0, err
-		}
+	cursor := scalarTapeCursor{tape: tape, rest: wasm.ReaderFrom(tape.source)}
+	if err := cursor.rest.JumpTo(tape.resumePC); err != nil {
+		return 0, err
 	}
 	returned := false
-	for next := 0; ; next++ {
-		var instruction scalarInstruction
-		if next < len(tape.entries) {
-			instruction = tape.instruction(next)
-		} else {
-			var err error
-			instruction, err = readScalarInstruction(&r)
-			if err != nil {
-				return 0, err
-			}
+	for {
+		instruction, err := cursor.next()
+		if err != nil {
+			return 0, err
 		}
 		s.sourceInstruction(int(instruction.pc))
 		op := instruction.opcode

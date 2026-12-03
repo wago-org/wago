@@ -862,7 +862,7 @@ func (f *fn) tryFscalarLocalSet(r *wasm.Reader, f64 bool, arity int, emit func(R
 	}
 	left := right
 	if arity == 2 {
-		left = baseOfValentBlock(right).prev
+		left = f.s.prev(f.s.baseOfValentBlock(right))
 	}
 	f.realizeLocalRefs(x, left)
 	f.evictRelinquishedFReg(pr)
@@ -903,11 +903,11 @@ func (f *fn) trySelectLocalSink(r *wasm.Reader) (bool, error) {
 	if !isFusableCompare(cond) || cond.valueType().isFloat() {
 		return false, nil
 	}
-	b := baseOfValentBlock(cond).prev
+	b := f.s.prev(f.s.baseOfValentBlock(cond))
 	if b == f.s.head {
 		return false, nil
 	}
-	a := baseOfValentBlock(b).prev
+	a := f.s.prev(f.s.baseOfValentBlock(b))
 	if a == f.s.head || rootMachineType(a) != mtI32 || rootMachineType(b) != mtI32 || a.st.hasGCRoot() || b.st.hasGCRoot() {
 		return false, nil
 	}
@@ -920,7 +920,7 @@ func (f *fn) trySelectLocalSink(r *wasm.Reader) (bool, error) {
 	// Only coalesce when the predicate already depends on the destination.
 	// Otherwise the conditional move introduces a new dependency on its old
 	// value, which can lengthen an independent chain of conditional updates.
-	if (cond.arg0 == nil || !isTarget(cond.arg0)) && (cond.arg1 == nil || !isTarget(cond.arg1)) {
+	if (cond.arg0 == 0 || !isTarget(f.s.child0(cond))) && (cond.arg1 == 0 || !isTarget(f.s.child1(cond))) {
 		return false, nil
 	}
 	// An immediate still needs a temporary register for CMOV. Leave it to the
@@ -947,13 +947,13 @@ func (f *fn) trySelectLocalSink(r *wasm.Reader) (bool, error) {
 		}
 		return false
 	}
-	if !sameValue(other, cond.arg0) && !sameValue(other, cond.arg1) {
+	if !sameValue(other, f.s.child0(cond)) && !sameValue(other, f.s.child1(cond)) {
 		return false, nil
 	}
 	// Select already has to resolve earlier traps before lowering its condition.
 	// Preserve any older borrowed references to x before overwriting its home.
 	f.materializeTrapsBefore(cond)
-	f.realizeLocalRefs(x, baseOfValentBlock(a))
+	f.realizeLocalRefs(x, f.s.baseOfValentBlock(a))
 	savedReserved, savedPinned := f.reserved, f.pinned
 	f.reserved = f.reserved.add(pr)
 	f.pinned = f.pinned.add(pr)
@@ -996,7 +996,7 @@ func (f *fn) emitSelect() {
 	}
 	// Comparisons and constant masks can feed CMOV directly. Emit their CMP
 	// or TEST after both alternatives, keeping its flags live for the select.
-	if top := f.s.back(); (isFusableCompare(top) && !top.valueType().isFloat() || isMaskedI32Condition(top)) && f.trySelectOnFlags(top) {
+	if top := f.s.back(); (isFusableCompare(top) && !top.valueType().isFloat() || f.s.isMaskedI32Condition(top)) && f.trySelectOnFlags(top) {
 		return
 	}
 	// Keep all operands linked until their deferred work is complete. Div/rem
@@ -1005,8 +1005,8 @@ func (f *fn) emitSelect() {
 	// then stale. Linking also keeps that slot visible to curSpillSlot, so later
 	// spills cannot overwrite it before the operand is reloaded.
 	cond := f.s.back()
-	b := baseOfValentBlock(cond).prev
-	a := baseOfValentBlock(b).prev
+	b := f.s.prev(f.s.baseOfValentBlock(cond))
+	a := f.s.prev(f.s.baseOfValentBlock(b))
 	at, bt := rootMachineType(a), rootMachineType(b)
 	gcRoot := a.st.hasGCRoot() || b.st.hasGCRoot()
 	// A read-only condition in a stable local register can be tested directly.
@@ -1139,11 +1139,11 @@ func mtI32OrWide(wide bool) machineType {
 // branches are not both integer (floats/v128 have no CMOV) or the block shape is
 // unexpected, so the caller falls back to the materialized-boolean path.
 func (f *fn) trySelectOnFlags(cond *elem) bool {
-	bRoot := baseOfValentBlock(cond).prev
+	bRoot := f.s.prev(f.s.baseOfValentBlock(cond))
 	if bRoot == f.s.head {
 		return false
 	}
-	aRoot := baseOfValentBlock(bRoot).prev
+	aRoot := f.s.prev(f.s.baseOfValentBlock(bRoot))
 	if aRoot == f.s.head {
 		return false
 	}
@@ -1166,7 +1166,7 @@ func (f *fn) trySelectOnFlags(cond *elem) bool {
 		f.reserved = f.reserved.add(bReg)
 	}
 	f.pinned = f.pinned.add(bReg)
-	masked := isMaskedI32Condition(cond)
+	masked := f.s.isMaskedI32Condition(cond)
 	cc := f.condenseToFlags(cond) // emits CMP/TEST last and consumes the condition
 	if masked {
 		f.stats.peep("select-mask-flags")
@@ -1238,11 +1238,11 @@ func (f *fn) realizeLocalRefs(x int, skipFrom *elem) {
 	// inside that block are consumed directly into x's register by condenseInto, so
 	// realizing them here would force the wasteful copy-out + copy-back. Refs BELOW
 	// it still need x's pre-set value and are realized.
-	for e := f.s.head.next; e != f.s.head; {
+	for e := f.s.next(f.s.head); e != f.s.head; {
 		if e == skipFrom {
 			break
 		}
-		next := e.next
+		next := f.s.next(e)
 		switch {
 		case e.isValue() && (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.idx == uint32(x):
 			// Capturing an i32 local emits a 32-bit load or move. Its owned
@@ -1271,7 +1271,7 @@ func (f *fn) realizeLocalRefs(x int, skipFrom *elem) {
 			// A deferred load addressing through x's pinned register: emit it
 			// before x is overwritten.
 			f.materializeByType(e)
-		case e.isDeferred() && subtreeRefsLocal(e, x):
+		case e.isDeferred() && f.s.subtreeRefsLocal(e, x):
 			f.condense(e, regNone)
 		}
 		e = next
@@ -1279,7 +1279,7 @@ func (f *fn) realizeLocalRefs(x int, skipFrom *elem) {
 }
 
 // subtreeRefsLocal reports whether the valent block rooted at e reads local x.
-func subtreeRefsLocal(e *elem, x int) bool {
+func (s *stack) subtreeRefsLocal(e *elem, x int) bool {
 	if e == nil {
 		return false
 	}
@@ -1287,7 +1287,7 @@ func subtreeRefsLocal(e *elem, x int) bool {
 		return (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.idx == uint32(x)
 	}
 	if e.isDeferred() {
-		return subtreeRefsLocal(e.arg0, x) || subtreeRefsLocal(e.arg1, x)
+		return s.subtreeRefsLocal(s.child0(e), x) || s.subtreeRefsLocal(s.child1(e), x)
 	}
 	return false
 }
@@ -1377,7 +1377,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 	// another child directly into x first would destroy that address. Materialize
 	// the complete value into ordinary allocator storage before considering the
 	// in-place local sink.
-	if e != nil && e.isDeferred() && subtreeBorrowsLocalAddress(e, x) {
+	if e != nil && e.isDeferred() && f.s.subtreeBorrowsLocalAddress(e, x) {
 		f.condense(e, regNone)
 	}
 	// In-place self-update `local.set $x (op (local.get $x) …)`: let condenseInto
@@ -1390,7 +1390,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 		binarySink := (isBinALU(e.deferredOp()) || isShift(e.deferredOp())) && (!tee || f.opt(optTeeSink))
 		unarySink := (isUnary(e.deferredOp()) || isConvert(e.deferredOp())) && f.opt(optUnarySink) && (!tee || f.opt(optTeeSink))
 		if binarySink || unarySink {
-			skipFrom = baseOfValentBlock(e)
+			skipFrom = f.s.baseOfValentBlock(e)
 		}
 	}
 	f.realizeLocalRefs(x, skipFrom)

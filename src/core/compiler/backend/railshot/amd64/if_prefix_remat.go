@@ -22,16 +22,16 @@ var ifPrefixRematEnabled = os.Getenv("WAGO_AMD64_IF_PREFIX_REMAT") != "0"
 // ifPrefixLocal admits one non-trapping local read, optionally plus an i32
 // constant. Every leaf is reconstructible; no owned register, frame operand,
 // guest load, or observable operation may be detached from the operand stack.
-func ifPrefixLocal(root *elem) *elem {
+func (s *stack) ifPrefixLocal(root *elem) *elem {
 	if root == nil || rootMachineType(root) != mtI32 || root.st.hasGCRoot() {
 		return nil
 	}
 	value := root
 	if root.isDeferred() {
-		if root.deferredOp() != opAdd || root.arg0 == nil || root.arg1 == nil {
+		if root.deferredOp() != opAdd || root.arg0 == 0 || root.arg1 == 0 {
 			return nil
 		}
-		value, constant := root.arg0, root.arg1
+		value, constant := s.child0(root), s.child1(root)
 		if value.isValue() && value.st.kind == stConst {
 			value, constant = constant, value
 		}
@@ -91,11 +91,11 @@ func (f *fn) deferIfPrefix(reader *wasm.Reader, fr *ctrlFrame) {
 		f.depth() != 2 || f.moduleEH || f.gcFrameRoots != nil || f.interruptible || len(f.customInstructions) != 0 {
 		return
 	}
-	root := baseOfValentBlock(f.s.back()).prev
+	root := f.s.prev(f.s.baseOfValentBlock(f.s.back()))
 	if root == f.s.head {
 		return
 	}
-	local := ifPrefixLocal(root)
+	local := f.s.ifPrefixLocal(root)
 	if local == nil || !f.ifPrefixUnchanged(reader, local.st.index()) {
 		return
 	}
@@ -120,7 +120,7 @@ func (f *fn) restoreIfPrefix(fr *ctrlFrame) {
 		panic("amd64: invalid deferred if prefix contract")
 	}
 	root := f.ctrlMerge(fr).baseTypeTop
-	local := ifPrefixLocal(root)
+	local := f.s.ifPrefixLocal(root)
 	if local == nil {
 		panic("amd64: lost deferred if prefix recipe")
 	}
@@ -140,9 +140,9 @@ func (f *fn) restoreIfPrefix(fr *ctrlFrame) {
 	result := f.s.back()
 	first := root
 	if root.isDeferred() {
-		first = root.arg0
-		f.s.push(root.arg0)
-		f.s.push(root.arg1)
+		first = f.s.child0(root)
+		f.s.push(f.s.child0(root))
+		f.s.push(f.s.child1(root))
 	}
 	f.s.push(root)
 	f.s.exposeLogicalRoot(root)
@@ -150,9 +150,10 @@ func (f *fn) restoreIfPrefix(fr *ctrlFrame) {
 	f.s.spilledPrefix = nil
 	// Rotate the reconstructed prefix below the existing result without moving
 	// the result's storage or changing its allocator ownership.
-	head := f.s.head
-	head.next, first.prev = first, head
-	root.next, result.prev = result, root
-	result.next, head.prev = head, result
+	s := f.s
+	head := s.head
+	head.next, first.prev = s.id(first), sentinelNodeID
+	root.next, result.prev = s.id(result), s.id(root)
+	result.next, head.prev = sentinelNodeID, s.id(result)
 	f.s.pendingPrefix = nil
 }

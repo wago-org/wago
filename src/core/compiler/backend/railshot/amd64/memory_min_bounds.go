@@ -21,14 +21,14 @@ func (f *fn) minimumMemoryAccess(memoryIndex uint32, offset uint64, size int) bo
 	if !ok || !shared.ProvenMinimumAccess(mt, 0, offset, size) {
 		return false
 	}
-	maximum, _ := unsignedAddressMaximum(f.s.back(), mt.Limits.Addr64, 32)
+	maximum, _ := f.s.unsignedAddressMaximum(f.s.back(), mt.Limits.Addr64, 32)
 	return shared.ProvenMinimumAccess(mt, maximum, offset, size)
 }
 
 // The transient expression tree needs no new facts or per-local storage. A
 // fixed node budget bounds recursive work; unknown expressions use the full
 // unsigned domain. Address lowering still evaluates every source operation.
-func unsignedAddressMaximum(e *elem, wide bool, budget int) (uint64, int) {
+func (s *stack) unsignedAddressMaximum(e *elem, wide bool, budget int) (uint64, int) {
 	limit := uint64(^uint32(0))
 	typ := mtI32
 	if wide {
@@ -58,9 +58,9 @@ func unsignedAddressMaximum(e *elem, wide bool, budget int) (uint64, int) {
 	default:
 		return limit, budget
 	}
-	left, right := e.arg0, e.arg1
-	a, budget := unsignedAddressMaximum(left, wide, budget)
-	b, budget := unsignedAddressMaximum(right, wide, budget)
+	left, right := s.child0(e), s.child1(e)
+	a, budget := s.unsignedAddressMaximum(left, wide, budget)
+	b, budget := s.unsignedAddressMaximum(right, wide, budget)
 	constant := uint64(0)
 	known := right != nil && right.elemKind() == ekValue && right.st.kind == stConst && right.st.typ == typ
 	if known {

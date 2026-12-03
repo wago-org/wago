@@ -17,7 +17,7 @@ func TestFlatIntervalBorrowMaskMatchesPhysicalForest(t *testing.T) {
 			node.setElemKind(ekDeferred)
 			node.setDeferredOp(opAdd)
 			node.setValueType(mtI64)
-			node.arg0, node.arg1 = root, right
+			node.arg0, node.arg1 = f.s.id(root), f.s.id(right)
 			f.s.pushDeferred(node)
 			root = node
 		}
@@ -64,8 +64,8 @@ func (f *fn) intervalBorrowedRegsRecursive() regMask {
 			return
 		}
 		if e.isDeferred() {
-			visit(e.arg0)
-			visit(e.arg1)
+			visit(f.s.child0(e))
+			visit(f.s.child1(e))
 			return
 		}
 		if !e.isValue() {
@@ -84,7 +84,7 @@ func (f *fn) intervalBorrowedRegsRecursive() regMask {
 			}
 		}
 	}
-	for e := f.s.head.next; e != f.s.head; e = e.next {
+	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
 		visit(e)
 	}
 	return borrowed
@@ -102,7 +102,7 @@ func BenchmarkIntervalBorrowMask(b *testing.B) {
 					node.setElemKind(ekDeferred)
 					node.setDeferredOp(opAdd)
 					node.setValueType(mtI64)
-					node.arg0, node.arg1 = root, right
+					node.arg0, node.arg1 = f.s.id(root), f.s.id(right)
 					f.s.pushDeferred(node)
 					root = node
 				}

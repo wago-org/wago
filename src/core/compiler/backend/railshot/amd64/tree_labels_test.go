@@ -8,10 +8,12 @@ import (
 )
 
 func TestDeferredTreeLabelsMatchSeparateUpdates(t *testing.T) {
+	s := newStack()
 	rng := rand.New(rand.NewSource(50))
 	for i := 0; i < 8192; i++ {
-		left := elem{st: storage{kind: deferredStorageKind, slot: rng.Uint32()}}
-		right := elem{st: storage{kind: deferredStorageKind, slot: rng.Uint32()}}
+		s.reset()
+		left := s.testValueElem(storage{kind: deferredStorageKind, slot: rng.Uint32()})
+		right := s.testValueElem(storage{kind: deferredStorageKind, slot: rng.Uint32()})
 		if i%7 == 0 {
 			left.st.kind = stConst
 		}
@@ -20,19 +22,19 @@ func TestDeferredTreeLabelsMatchSeparateUpdates(t *testing.T) {
 		}
 		if i%13 == 0 {
 			left.st.slot &^= 0x00ff0000
-			left.arg0, left.arg1 = &right, &elem{st: storage{kind: stLocalRef}}
+			left.arg0, left.arg1 = s.id(right), s.id(s.testValueElem(storage{kind: stLocalRef}))
 		}
-		root := elem{st: storage{kind: deferredStorageKind, slot: rng.Uint32(), meta: uint8(rng.Intn(256)), cval: rng.Int63()}, arg0: &left, arg1: &right}
+		root := elem{st: storage{kind: deferredStorageKind, slot: rng.Uint32(), meta: uint8(rng.Intn(256)), cval: rng.Int63()}, arg0: s.id(left), arg1: s.id(right)}
 		if i%3 == 0 {
-			root.arg1 = nil
+			root.arg1 = 0
 		}
 		if i%17 == 0 {
-			root.arg0 = nil
+			root.arg0 = 0
 		}
 		reference := root
-		reference.setDeferredDepth(1 + max16(deferDepthOf(reference.arg0), deferDepthOf(reference.arg1)))
-		reference.setRegisterNeed(combineRegisterNeed(treeRegisterNeed(reference.arg0), treeRegisterNeed(reference.arg1), reference.arg1 != nil))
-		labelDeferredNode(&root)
+		reference.setDeferredDepth(1 + max16(deferDepthOf(s.child0(&reference)), deferDepthOf(s.child1(&reference))))
+		reference.setRegisterNeed(combineRegisterNeed(s.treeRegisterNeed(s.child0(&reference)), s.treeRegisterNeed(s.child1(&reference)), reference.arg1 != 0))
+		s.labelDeferredNode(&root)
 		if root != reference {
 			t.Fatalf("case %d: combined=%+v separate=%+v", i, root, reference)
 		}

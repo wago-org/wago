@@ -17,12 +17,12 @@ import (
 )
 
 // operandArena owns stable RW storage for operand nodes. Nodes contain only
-// scalar storage and links to other nodes in the same worker-owned arena;
+// scalar storage and coordinates into the worker-owned operand tape;
 // plugin-owned Go values remain in stack.cold, which is scanned normally.
 type operandArena = coreruntime.CodeBuffer
 
 func shouldMapOperands(bodyBytes int) bool {
-	// Mapping keeps the pointer-bearing node chunks out of the Go heap.
+	// Large bodies can grow their tape outside the Go heap.
 	return bodyBytes >= 8<<10
 }
 
@@ -39,7 +39,7 @@ func finalizeOperandArena(arena *operandArena) { _ = arena.Close() }
 func operandArenaChunk(a *operandArena, capacity int) []elem {
 	if a != nil {
 		bytes := capacity * int(unsafe.Sizeof(elem{}))
-		// Never grow this mapping: live expression links require stable addresses.
+		// Keep allocated chunks in place for the life of the worker.
 		if bytes <= len(a.Mapping())-len(a.Bytes()) {
 			storage, err := a.AppendSpace(bytes)
 			if err == nil {

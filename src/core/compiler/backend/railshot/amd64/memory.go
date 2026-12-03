@@ -27,13 +27,13 @@ var fallthroughBoundsEnabled = os.Getenv("WAGO_AMD64_NO_FALLTHROUGH_BOUNDS") != 
 // storeValueLastFoldableLoad returns the last deferred load in a pure integer
 // value tree. Earlier loads are forced in source order before condensation, so
 // only the final load may move among nontrapping operations.
-func storeValueLastFoldableLoad(top *elem) *elem {
+func (f *fn) storeValueLastFoldableLoad(top *elem) *elem {
 	if top == nil || !top.isDeferred() {
 		return nil
 	}
-	base := baseOfValentBlock(top)
+	base := f.s.baseOfValentBlock(top)
 	var last *elem
-	for e := base; ; e = e.next {
+	for e := base; ; e = f.s.next(e) {
 		if e.isValue() && e.st.kind == stMemRef {
 			last = e
 		}
@@ -1079,7 +1079,7 @@ func (f *fn) memLoad(r *wasm.Reader, size int, signed, wide bool) error {
 	// release the register.
 	var group modularLoadGroup
 	if modularLoadGroupEnabled && f.boundsFacts && !f.guardMode && f.memSizeReg != regNone && size == 4 && off32 == 0 {
-		if local, displacement, ok := modularLoadAddress(f.s.back()); ok {
+		if local, displacement, ok := f.s.modularLoadAddress(f.s.back()); ok {
 			if f.modularLoadGroupCovers(local, displacement) {
 				group = modularLoadGroup{local: local, first: displacement, valid: true, covered: true}
 			} else if displacement != 0 && f.inLoop() {
@@ -1144,7 +1144,7 @@ func (f *fn) memStore(r *wasm.Reader, size int) error {
 	lastLoad := (*elem)(nil)
 	if storeValueLoadFoldEnabled &&
 		!(size == 1 && f.opt(optStore8Flags) && isFusableCompare(top) && !top.valueType().isFloat()) {
-		lastLoad = storeValueLastFoldableLoad(top)
+		lastLoad = f.storeValueLastFoldableLoad(top)
 	}
 	if lastLoad != nil {
 		f.materializePendingLoadsBelow(lastLoad)

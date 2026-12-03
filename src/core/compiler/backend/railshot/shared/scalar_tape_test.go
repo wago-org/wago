@@ -108,4 +108,15 @@ func TestScalarTapeResumesAtOriginalInstructionBoundary(t *testing.T) {
 	if worker.tape.source != nil || worker.tape.resumePC != 0 {
 		t.Fatal("consumed tape retained its source")
 	}
+	var sourceWorker ScalarState
+	sourceTarget := &scalarTapeTarget{}
+	if _, err := sourceWorker.CompileScalar(body, summary, nil, 0, sourceTarget); err != nil {
+		t.Fatal(err)
+	}
+	if sourceTarget.constant != target.constant || sourceTarget.wide != target.wide {
+		t.Fatalf("source-backed tape emitted %d (wide=%v)", sourceTarget.constant, sourceTarget.wide)
+	}
+	if sourceWorker.tape.source != nil || cap(sourceWorker.tape.entries) != 0 || cap(sourceWorker.tape.literals) != 0 {
+		t.Fatal("source-backed tape retained source or decoded backing")
+	}
 }

@@ -493,7 +493,7 @@ func (f *fn) tryForwardGCConstructorGet(r *wasm.Reader, sourceType uint32, sourc
 	}
 	value := f.s.back()
 	for i := fieldN - 1; i > int(fieldIndex); i-- {
-		value = baseOfValentBlock(value).prev
+		value = f.s.prev(f.s.baseOfValentBlock(value))
 	}
 	if !value.isValue() {
 		return storage{}, wasm.Reader{}, false

@@ -107,11 +107,11 @@ func TestIfPrefixRematProof(t *testing.T) {
 	local := &elem{st: storage{kind: stLocalRef, typ: mtI32, idx: 1}}
 	for _, kind := range []storageKind{stReg, stSlot, stMemRef, stGlobalRef} {
 		bad := &elem{st: storage{kind: kind, typ: mtI32}}
-		if ifPrefixLocal(bad) != nil {
+		if f.s.ifPrefixLocal(bad) != nil {
 			t.Fatal("non-rematerializable value", kind)
 		}
 	}
-	if ifPrefixLocal(local) != local {
+	if f.s.ifPrefixLocal(local) != local {
 		t.Fatal("local rejected")
 	}
 }

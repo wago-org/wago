@@ -74,7 +74,7 @@ func (f *fn) homeVectorLocal(i int) {
 	f.storeFrameVector(f.localAddr(x), reg)
 	// All vector operations are eager. Pending reads can become lazy frame reads
 	// after writeback, since this boundary does not change the local's value.
-	for e := f.s.head.next; e != f.s.head; e = e.next {
+	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
 		if e.isValue() && e.st.kind == stLocalReg && e.st.typ == mtV128 && e.st.index() == x {
 			f.replaceStorage(e, storage{kind: stLocalRef, typ: mtV128, idx: uint32(x)})
 		}

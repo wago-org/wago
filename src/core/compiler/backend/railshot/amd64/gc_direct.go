@@ -1465,7 +1465,7 @@ func (f *fn) emitNativeBarrierSafeStructRefSet(typeIndex, fieldIndex, fieldOffse
 	}
 	f.flush()
 	value := f.s.back()
-	object := value.prev
+	object := f.s.prev(value)
 	if value == f.s.head || object == f.s.head || !value.isValue() || !object.isValue() || value.st.kind != stSlot || object.st.kind != stSlot {
 		return fmt.Errorf("amd64: native nursery struct reference store lost canonical operands")
 	}
@@ -1512,8 +1512,8 @@ func (f *fn) emitNativeCardSafeArrayRefSet(typeIndex uint32, valueType wasm.ValT
 	}
 	f.flush()
 	value := f.s.back()
-	index := value.prev
-	object := index.prev
+	index := f.s.prev(value)
+	object := f.s.prev(index)
 	if value == f.s.head || index == f.s.head || object == f.s.head || !value.isValue() || !index.isValue() || !object.isValue() || value.st.kind != stSlot || index.st.kind != stSlot || object.st.kind != stSlot {
 		return fmt.Errorf("amd64: native nursery array reference store lost canonical operands")
 	}
@@ -3674,7 +3674,7 @@ func (f *fn) emitDirectGCStructSet(typeIndex, fieldIndex uint32) bool {
 		return false
 	}
 	valueRoot := f.s.back()
-	local, hasLocal := gcLocalProvenance(baseOfValentBlock(valueRoot).prev)
+	local, hasLocal := gcLocalProvenance(f.s.prev(f.s.baseOfValentBlock(valueRoot)))
 	f.flush()
 	oldFloor := f.spillFloor
 	f.spillFloor = f.curSpillSlot()
@@ -3732,7 +3732,7 @@ func (f *fn) emitDirectGCArrayGet(typeIndex uint32, helper uint32, knownIndex, k
 		return false
 	}
 	indexRoot := f.s.back()
-	local, hasLocal := gcLocalProvenance(baseOfValentBlock(indexRoot).prev)
+	local, hasLocal := gcLocalProvenance(f.s.prev(f.s.baseOfValentBlock(indexRoot)))
 	f.flush()
 	oldFloor := f.spillFloor
 	f.spillFloor = f.curSpillSlot()
@@ -3842,8 +3842,8 @@ func (f *fn) emitDirectGCArraySet(typeIndex, knownIndex, knownLength uint32, log
 		return false
 	}
 	valueRoot := f.s.back()
-	indexRoot := baseOfValentBlock(valueRoot).prev
-	local, hasLocal := gcLocalProvenance(baseOfValentBlock(indexRoot).prev)
+	indexRoot := f.s.prev(f.s.baseOfValentBlock(valueRoot))
+	local, hasLocal := gcLocalProvenance(f.s.prev(f.s.baseOfValentBlock(indexRoot)))
 	f.flush()
 	oldFloor := f.spillFloor
 	f.spillFloor = f.curSpillSlot()

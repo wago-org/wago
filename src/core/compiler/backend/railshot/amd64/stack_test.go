@@ -32,7 +32,7 @@ func TestNewStackWithCapSizesFirstChunk(t *testing.T) {
 		if cap(s.chunks[0]) != tc.want {
 			t.Fatalf("newStackWithCap(%d) first chunk cap = %d, want %d", tc.hint, cap(s.chunks[0]), tc.want)
 		}
-		if s.head == nil || s.head.next != s.head || s.head.prev != s.head {
+		if s.head == nil || s.next(s.head) != s.head || s.prev(s.head) != s.head {
 			t.Fatalf("newStackWithCap(%d) did not initialize sentinel links", tc.hint)
 		}
 	}
@@ -170,7 +170,7 @@ func TestStackFinishFunctionRetainsBoundedReusableOverflow(t *testing.T) {
 			t.Fatalf("discarded chunk %d still has a slice header", i)
 		}
 	}
-	if stale := s.chunks[0][:cap(s.chunks[0])][1]; stale.prev != nil || stale.next != nil || stale.arg0 != nil || stale.arg1 != nil {
+	if stale := s.chunks[0][:cap(s.chunks[0])][1]; stale.prev != 0 || stale.next != 0 || stale.arg0 != 0 || stale.arg1 != 0 {
 		t.Fatal("retained backing still points at prior-function nodes")
 	}
 }
@@ -285,7 +285,7 @@ func TestStackArenaPointerStabilityAcrossChunks(t *testing.T) {
 	}
 	// Walk the whole physical list and confirm contiguous values 1..total.
 	want := int64(1)
-	for e := s.head.next; e != s.head; e = e.next {
+	for e := s.next(s.head); e != s.head; e = s.next(e) {
 		if e.st.cval != want {
 			t.Fatalf("list value at position %d = %d, want %d", want, e.st.cval, want)
 		}
@@ -307,7 +307,7 @@ func TestStackArenaReusesChunksAcrossReset(t *testing.T) {
 	}
 	s.reset()
 	// After reset the sentinel is back and every chunk is retained for reuse.
-	if s.cur != 0 || len(s.chunks[0]) != 1 || s.head.next != s.head {
+	if s.cur != 0 || len(s.chunks[0]) != 1 || s.next(s.head) != s.head {
 		t.Fatalf("reset did not rewind: cur=%d len0=%d", s.cur, len(s.chunks[0]))
 	}
 	for i := 0; i < 4*minStackArenaCap; i++ {
@@ -328,7 +328,7 @@ func TestStackArenaClearsReusedNodesAcrossChunks(t *testing.T) {
 			}
 			*e = elem{
 				st:   storage{cval: -1, slot: 9, cold: 2, idx: 3, kind: deferredStorageKind, typ: mtCustom, reg: RAX, meta: 0xff},
-				prev: s.head, next: s.head, arg0: s.head, arg1: s.head,
+				prev: sentinelNodeID, next: sentinelNodeID, arg0: sentinelNodeID, arg1: sentinelNodeID,
 			}
 		}
 		s.reset()
@@ -415,20 +415,20 @@ func TestStackValentBlock(t *testing.T) {
 	b := f.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: 1})
 	f.pushBinOp(opAdd, mtI32) // a + b
 	add := f.s.back()
-	if !add.isDeferred() || add.arg0 != a || add.arg1 != b {
-		t.Fatalf("add node operands wrong: arg0=%p arg1=%p (want a=%p b=%p)", add.arg0, add.arg1, a, b)
+	if !add.isDeferred() || s.child0(add) != a || s.child1(add) != b {
+		t.Fatalf("add node operands wrong: arg0=%p arg1=%p (want a=%p b=%p)", s.child0(add), s.child1(add), a, b)
 	}
-	if base := baseOfValentBlock(add); base != a {
-		t.Fatalf("baseOfValentBlock(add) = %p, want a=%p", base, a)
+	if base := s.baseOfValentBlock(add); base != a {
+		t.Fatalf("s.baseOfValentBlock(add) = %p, want a=%p", base, a)
 	}
 	// nest: (a+b) + c
 	c := f.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: 2})
 	f.pushBinOp(opAdd, mtI32)
 	outer := f.s.back()
-	if outer.arg0 != add || outer.arg1 != c {
-		t.Fatalf("outer operands wrong: arg0=%p arg1=%p (want add=%p c=%p)", outer.arg0, outer.arg1, add, c)
+	if s.child0(outer) != add || s.child1(outer) != c {
+		t.Fatalf("outer operands wrong: arg0=%p arg1=%p (want add=%p c=%p)", s.child0(outer), s.child1(outer), add, c)
 	}
-	if base := baseOfValentBlock(outer); base != a {
-		t.Fatalf("baseOfValentBlock(outer) = %p, want a=%p (deepest-left leaf)", base, a)
+	if base := s.baseOfValentBlock(outer); base != a {
+		t.Fatalf("s.baseOfValentBlock(outer) = %p, want a=%p (deepest-left leaf)", base, a)
 	}
 }
