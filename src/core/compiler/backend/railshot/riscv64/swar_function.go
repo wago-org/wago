@@ -401,7 +401,9 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 		}
 	}
 	emitter := emit
-	useExpressions := emitter != nil && !plugins.hasCustom()
+	// Custom cells choose wider frame homes through spill. Their operations
+	// are tape barriers, while ordinary integer values use the same lowering.
+	useExpressions := emitter != nil
 	for r.HasNext() {
 		emit = emitter
 		if !flow.live {
