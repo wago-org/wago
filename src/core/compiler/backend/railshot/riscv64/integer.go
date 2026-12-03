@@ -1186,8 +1186,11 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					return integerSummary{}, err
 				}
 				if live && emit != nil {
-					emit.Load(5, emit.SpillOffset(h), w)
-					emit.Store(emit.LocalOffset(int(idx)), 5, w)
+					home := emit.LocalOffset(int(idx))
+					if !emit.storeLocalExpression(home, h, w, false, op == 0x22, spillHome) {
+						emit.Load(5, emit.SpillOffset(h), w)
+						emit.Store(home, 5, w)
+					}
 				}
 				if op == 0x22 {
 					if err = push(w); err != nil {

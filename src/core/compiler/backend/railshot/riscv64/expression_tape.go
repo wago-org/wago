@@ -54,7 +54,7 @@ func (f *integerEmitter) startExpressionInstruction(op byte, spill func(int) int
 
 func tapeInstruction(op byte) bool {
 	switch op {
-	case 0x01, 0x1a, 0x20, 0x41, 0x42:
+	case 0x01, 0x1a, 0x20, 0x21, 0x22, 0x41, 0x42:
 		return true
 	default:
 		operation, _ := shared.DecodeIntegerOpcode(op)
@@ -166,9 +166,32 @@ func (f *integerEmitter) storeExpression(home int32, wide, paired bool) {
 	}
 }
 
-func (f *integerEmitter) flushExpressions(spill func(int) int32, paired bool) {
+// Store a deferred operand directly into a local. Older tape roots may still
+// read that local's previous value, so materialize them before the store.
+func (f *integerEmitter) storeLocalExpression(home int32, slot int, wide, paired, tee bool, spill func(int) int32) bool {
+	value := f.expressions.Take(slot)
+	f.materializeExpressionRoots(spill, paired)
+	if value == 0 {
+		f.expressions.Reset()
+		return false
+	}
+	f.emitExpression(value, 0)
+	f.profileOpcode(f.sourcePC)
+	f.storeExpression(home, wide, paired)
+	f.expressions.Reset()
+	if tee {
+		f.pushExpression(slot, shared.ExpressionFrame, wide, int64(home))
+	}
+	return true
+}
+
+func (f *integerEmitter) materializeExpressionRoots(spill func(int) int32, paired bool) {
 	for _, root := range f.expressions.Roots() {
 		f.writeExpression(spill(root.Slot), root.Value, f.expressions.Value(root.Value).Wide, paired)
 	}
+}
+
+func (f *integerEmitter) flushExpressions(spill func(int) int32, paired bool) {
+	f.materializeExpressionRoots(spill, paired)
 	f.expressions.Reset()
 }

@@ -662,7 +662,7 @@ func TestMutableFuncrefLocalCallReferenceVectorBranchTransferProduction(t *testi
 
 				wantTail = &enc.NativeTailModule{Plans: []enc.NativeTailPlan{{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 43, FrameBytes: 304, SourceBase: 208, SourceStride: 16, ReferenceBase: 288}}}
 			}
-			wantEntry := []int{0, 1072, 2448, 3168, 3888, 4528}
+			wantEntry := []int{0, 1056, 2400, 3120, 3840, 4480}
 			requireMutableFuncrefCallFrames(t, image)
 			if len(image.Code) > wantCode || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || !image.NativeReferenceFunctions || !image.NativeReferenceCalls || !image.NativeReferenceControl || !reflect.DeepEqual(image.NativeTail, wantTail) {
 				t.Fatalf("reference-vector branch-transfer compilation drifted: tail=%t code=%d digest=%x entries=%v/%v refs=%t/%t/%t tail-plan=%+v", tail, len(image.Code), sha256.Sum256(image.Code), image.Entry, image.InternalEntry, image.NativeReferenceFunctions, image.NativeReferenceCalls, image.NativeReferenceControl, image.NativeTail)
@@ -697,7 +697,7 @@ func TestMutableFuncrefLocalCallReferenceVectorLocalTransferProduction(t *testin
 
 				wantTail = &enc.NativeTailModule{Plans: []enc.NativeTailPlan{{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 43, FrameBytes: 304, SourceBase: 208, SourceStride: 16, ReferenceBase: 288}}}
 			}
-			wantEntry := []int{0, 1072, 2256, 2976, 3696, 4336}
+			wantEntry := []int{0, 1056, 2224, 2944, 3664, 4304}
 			requireMutableFuncrefCallFrames(t, image)
 			if len(image.Code) > wantCode || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || !image.NativeReferenceFunctions || !image.NativeReferenceCalls || !image.NativeReferenceControl || !reflect.DeepEqual(image.NativeTail, wantTail) {
 				t.Fatalf("reference-vector local-transfer compilation drifted: tail=%t code=%d digest=%x entries=%v/%v refs=%t/%t/%t tail-plan=%+v", tail, len(image.Code), sha256.Sum256(image.Code), image.Entry, image.InternalEntry, image.NativeReferenceFunctions, image.NativeReferenceCalls, image.NativeReferenceControl, image.NativeTail)

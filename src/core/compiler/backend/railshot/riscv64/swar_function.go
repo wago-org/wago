@@ -1029,8 +1029,18 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 					return swarSummary{}, unsupported("SWAR local write carrier class/underflow")
 				}
 				if emit != nil {
-					emit.swarLoad(spill(h-1), left)
-					emit.swarStore(local(int(index)), left)
+					home := local(int(index))
+					class := localClasses[index]
+					stored := false
+					if class == swarI32 || class == swarI64 {
+						stored = emit.storeLocalExpression(home, h-1, class == swarI64, true, op == 0x22, spill)
+					} else {
+						emit.flushExpressions(spill, true)
+					}
+					if !stored {
+						emit.swarLoad(spill(h-1), left)
+						emit.swarStore(home, left)
+					}
 				}
 				if op == 0x21 {
 					h--

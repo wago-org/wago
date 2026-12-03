@@ -44,6 +44,20 @@ func TestExpressionTapeAcrossFrameBarriersRV64(t *testing.T) {
 	})
 }
 
+func TestExpressionTapeLocalWriteSinksRV64(t *testing.T) {
+	body := []byte{
+		0x20, 0, // old input
+		0x20, 0, 0x41, 5, 0x6a, 0x22, 0, // local.tee(input + 5)
+		0x20, 0, 0x41, 2, 0x6a, 0x21, 0, // local.set(input + 7)
+		0x6b,          // old input minus tee result
+		0x20, 0, 0x6a, // add new local
+		0x0b,
+	}
+	checkExpressionTapeRV64(t, body, 0x7f, []uint64{0, 5, 100, 0xffffffff}, func(input uint64) uint64 {
+		return uint64(uint32(input) + 2)
+	})
+}
+
 func TestExpressionTapeUnaryAndRotateRV64(t *testing.T) {
 	t.Run("i32", func(t *testing.T) {
 		body := []byte{
