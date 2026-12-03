@@ -14,7 +14,13 @@ python3 check_zero_fill.py --bounded-memory ./wago-bounded.elf
 
 The launcher selects guard-page bounds checks for modules with no imports and one defined, unshared 32-bit memory with an explicit maximum. It selects explicit bounds checks for other modules. Both paths run in the same executable. In the guard-page path, Linux reserves about 8 GiB of virtual address space for a memory and commits physical pages on demand. Reusing a cached reservation restores its guard owner before the next instance starts.
 
-### Practical RSS and latency
+### File-backed code emission
+
+In bounded-memory mode, modules with code sections up to 256 KiB keep file-backed staging pages resident through emission when their generated code qualifies for a mapped buffer. Larger code sections retain rolling reclamation. The largest code section tested in the corpus was 178,055 bytes.
+
+Seven of the 145 modules meet the backend’s function-body and staging-capacity thresholds. In an AC-powered Linux ARM64 comparison with rolling reclamation, keeping the staging pages resident reduced first-invocation latency by 2.89% on those seven modules (95% interval 1.39–4.14% faster). Compilation took 0.33% less time (0.84% faster to 0.24% slower). The full-corpus physical peak was 3,700 KiB with either policy. PCRE2’s peak rose from 3,048 to 3,072 KiB.
+
+### Practical RSS and latency with rolling reclamation
 
 The bounded-memory launcher keeps compiler entry pages resident longer for modules up to 8 KiB. Against main at `5771e817f`, a battery-powered Linux ARM64 comparison across 145 workloads measured compile **2.11% faster** (paired 95% interval 0.93–3.32% faster) and steady execution **4.95% faster** (2.99–6.82% faster). Instantiation took **35.96% longer**, and the 15 modules larger than 8 KiB took **5.90% longer to compile**. The first invocation in a fresh process took **0.51% longer** across the full corpus (1.73% faster to 2.83% slower) and **7.09% longer** on the 15 larger workloads (3.04–11.93% slower). The median of three first-call scenario samples per process was 0.61% faster across the full corpus (2.94% faster to 2.17% slower). Across 580 separate phase traces, the highest physical RSS was 3,700 KiB. The highest wait4 RSS was 3,624 KiB across 5,216 candidate launches, down from 10,228 KiB on main. All workload checks passed.
 

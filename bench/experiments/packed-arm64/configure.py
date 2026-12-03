@@ -68,7 +68,7 @@ def process_environment(path: Path, *, bounded_memory=False):
         "WAGO_UFFD_PLAN":paging, "WAGO_RESIDENCY_PLAN":plan,
         "GOMAXPROCS":"1", "GODEBUG":"disablethp=1", "WAGO_REACTOR_MAP_INPUT":"1",
         "WAGO_FIXTURE_RESIDENCY":phases, "WAGO_RESIDENCY_VECTOR":"1",
-        "WAGO_FILE_CODE":"rolling", "WAGO_OPERAND_TAPE":"", "WAGO_SOURCE_WINDOW":"prefix",
+        "WAGO_FILE_CODE":"file" if bounded_memory and code <= 256*kib else "rolling", "WAGO_OPERAND_TAPE":"", "WAGO_SOURCE_WINDOW":"prefix",
         "WAGO_COW_ACTIVE_DATA":"cow",
         "WAGO_INITIALIZER_COPY":"park" if copied else "edges-touch" if data >= 64*kib else "edges",
         "WAGO_RECYCLE_INITIALIZER":"1","WAGO_SMALL_RESIDENCY":"1","WAGO_RELAX_INITIALIZER_SPAN":"1",
