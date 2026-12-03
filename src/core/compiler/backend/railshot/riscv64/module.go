@@ -185,6 +185,9 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 	if err != nil {
 		return nil, err
 	}
+	if opts.production && opts.publicStarts {
+		state.integerSourceLimit = min(publicModuleByteLimit(opts), MaxModuleBytes)
+	}
 	state.localTailCalls = opts.localTailCalls
 	state.foreignTableCalls = opts.ForeignTableCalls
 	state.importTailCalls = opts.importTailCalls
@@ -279,27 +282,38 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 			primitiveTailTypes = &directory
 		}
 	}
-	summaries := make([]shared.ScalarSummary, len(m.Code))
+	// Admission and emission visit the same function order. Keep a compact
+	// lowering choice and store only the summary each function selected.
+	var scalarPlans []shared.ScalarSummary
+	var integerPlans []integerSummary
+	integerLowering := make([]bool, len(m.Code))
+	forceInteger := opts.ForceFallback || opts.gcRootedScalar || opts.referenceFunctions || opts.gcTypeSubtypingRecursiveFunctions || opts.gcTypeSubtypingRefFuncGlobals || opts.gcTypeSubtypingRuntimeCallCast || opts.gcTypeSubtypingRefTestSingle || opts.gcTypeSubtypingDuplicateRecursive != 0 || opts.gcTypeSubtypingExtendedRecursive != 0 || opts.i31Core || opts.gcRefEq || opts.gcRefTestTable || opts.gcRefTestConcrete || opts.gcRefTestAbstract || opts.gcStructGet || opts.gcStructMutation || opts.gcStructNull || opts.gcStructPacked || opts.gcStructBasic || opts.gcArrayLocal || opts.gcArrayUniform || opts.gcArrayFixedLocal || opts.gcArrayFixedOfficial || opts.gcArrayPackedData || opts.gcArrayReference || opts.gcArrayInitElem || opts.gcArrayInitData || opts.gcArrayFill || opts.gcArrayCopy
+	if forceInteger {
+		integerPlans = make([]integerSummary, 0, len(m.Code))
+	}
 	importTailCount := 0
-	integerSummaries := make([]integerSummary, len(m.Code))
-	fallback := make([]bool, len(m.Code))
 	for i := range m.Code {
 		ft, _ := m.LocalFuncType(i)
 		if state.sourceFunctions != nil {
 			ft = state.functions[state.importedFunctions+i].signature
 		}
-		summaries[i] = shared.AdmitScalarFunction(&m.Code[i], ft)
-		fallback[i] = opts.ForceFallback || opts.gcRootedScalar || opts.referenceFunctions || opts.gcTypeSubtypingRecursiveFunctions || opts.gcTypeSubtypingRefFuncGlobals || opts.gcTypeSubtypingRuntimeCallCast || opts.gcTypeSubtypingRefTestSingle || opts.gcTypeSubtypingDuplicateRecursive != 0 || opts.gcTypeSubtypingExtendedRecursive != 0 || opts.i31Core || opts.gcRefEq || opts.gcRefTestTable || opts.gcRefTestConcrete || opts.gcRefTestAbstract || opts.gcStructGet || opts.gcStructMutation || opts.gcStructNull || opts.gcStructPacked || opts.gcStructBasic || opts.gcArrayLocal || opts.gcArrayUniform || opts.gcArrayFixedLocal || opts.gcArrayFixedOfficial || opts.gcArrayPackedData || opts.gcArrayReference || opts.gcArrayInitElem || opts.gcArrayInitData || opts.gcArrayFill || opts.gcArrayCopy || !summaries[i].Eligible
-		if fallback[i] {
-			integerSummaries[i], err = walkInteger(&m.Code[i], ft, &state, nil)
-			if err != nil {
-				return nil, fmt.Errorf("rv64: function %d: %w", i, err)
+		if !forceInteger {
+			summary := shared.AdmitScalarFunction(&m.Code[i], ft)
+			if summary.Eligible {
+				scalarPlans = append(scalarPlans, summary)
+				continue
 			}
-			state.referenceDirectoryAdmitted = true
-			importTailCount += integerSummaries[i].importTails
-			if opts.importTailCalls && importTailCount > tailRAMaxSites-int(opts.tailSiteBase) {
-				return nil, unsupported("private imported-tail module site bound")
-			}
+		}
+		summary, err := walkInteger(&m.Code[i], ft, &state, nil)
+		if err != nil {
+			return nil, fmt.Errorf("rv64: function %d: %w", i, err)
+		}
+		integerLowering[i] = true
+		integerPlans = append(integerPlans, summary)
+		state.referenceDirectoryAdmitted = true
+		importTailCount += summary.importTails
+		if opts.importTailCalls && importTailCount > tailRAMaxSites-int(opts.tailSiteBase) {
+			return nil, unsupported("private imported-tail module site bound")
 		}
 	}
 	c := &Compiled{profileModuleState: newProfileModule(opts.production && opts.Profile, opts.SourceMaps, len(m.Code)), state: state, functions: make([]FunctionInfo, len(m.Code)), exports: make(map[string]int, len(m.Exports))}
@@ -348,13 +362,15 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 		if opts.GCFrameRoots != nil {
 			mode.gcFrameRoots = opts.GCFrameRoots.Function(i)
 		}
-		if mode.gcFrameRoots != nil && !fallback[i] {
+		if mode.gcFrameRoots != nil && !integerLowering[i] {
 			return nil, unsupported("GC frame roots require framed integer lowering")
 		}
-		if fallback[i] {
-			code, info, calls, err = compileIntegerMode(&m.Code[i], ft, &state, integerSummaries[i], mode)
+		if integerLowering[i] {
+			code, info, calls, err = compileIntegerMode(&m.Code[i], ft, &state, integerPlans[0], mode)
+			integerPlans = integerPlans[1:]
 		} else {
-			code, info, err = compileFunctionMode(&worker, &m.Code[i], ft, summaries[i], regs, mode)
+			code, info, err = compileFunctionMode(&worker, &m.Code[i], ft, scalarPlans[0], regs, mode)
+			scalarPlans = scalarPlans[1:]
 		}
 		if err != nil {
 			return nil, fmt.Errorf("rv64: function %d: %w", i, err)

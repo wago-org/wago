@@ -35,7 +35,8 @@ type target struct {
 
 type emissionMode struct {
 	profileMode
-	swarDirectoriesAdmitted  bool         // module-scoped validation of immutable SWAR directories
+	swarDirectoriesAdmitted  bool // module-scoped validation of immutable SWAR directories
+	swarPublicData           bool
 	tableModuleSource        *wasm.Module // borrowed validated public table types
 	customInstructions       *pluginInstructionDirectory
 	customMemory             bool

@@ -56,6 +56,7 @@ func compileSWARProductionModule(m *wasm.Module, opts CompileOptions) (*enc.Comp
 				state.exceptionModule = m
 				restoreExceptionStateTypes(m, &state)
 			}
+			state.integerSourceLimit = min(publicModuleByteLimit(opts), MaxModuleBytes)
 			state.localTailCalls = opts.localTailCalls
 			state.foreignTableCalls = opts.ForeignTableCalls
 			state.importTailCalls = opts.importTailCalls

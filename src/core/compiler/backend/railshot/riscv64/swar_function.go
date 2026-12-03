@@ -23,12 +23,15 @@ const MaxVectorFunctionValues = 256
 const maxSWARLocals = MaxVectorFunctionValues
 const maxSWAROperands = MaxVectorFunctionValues + 1 // full indirect arguments plus table index
 
-type swarSummary struct {
+type swarPlan struct {
 	locals, peak, codeBound, calls int
-	spillOffsets                   [maxSWAROperands + 1]int32
 	allocations, importTails       int
-	usesFP, usesTraps              bool
-	usesLoops                      bool
+	usesFP, usesTraps, usesLoops   bool
+}
+
+type swarSummary struct {
+	swarPlan
+	spillOffsets [maxSWAROperands + 1]int32
 }
 
 func (s *swarSummary) spillSlots() int {
@@ -145,10 +148,10 @@ func walkSWARPairsWithTableModule(fn *wasm.Func, ft *wasm.CompType, profile memo
 }
 
 func walkSWARPairsWithOwnedExceptions(fn *wasm.Func, ft *wasm.CompType, profile memoryProfile, types, functions []*wasm.CompType, globals []wasm.GlobalType, dataCount int, table *wasm.TableType, typeKeys []uint64, elementCount, importedFunctions int, foreignTableCalls, borrowedTable, localTailCalls, localMutableReferences, importTailCalls, dynamicTailCalls, referenceCalls, referenceFunctions, parkedMutableReferenceGlobals, gcRootedScalar bool, rootedDirectory internalReferenceTypeDirectory, exceptionModule *wasm.Module, plugins *pluginInstructionDirectory, tableModule *wasm.Module, ownedExceptions bool, emit *integerEmitter, primitiveTypes ...*sourceFunctionTypeDirectory) (swarSummary, error) {
-	return walkSWARPairsWithAdmittedDirectories(fn, ft, profile, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, foreignTableCalls, borrowedTable, localTailCalls, localMutableReferences, importTailCalls, dynamicTailCalls, referenceCalls, referenceFunctions, parkedMutableReferenceGlobals, gcRootedScalar, rootedDirectory, exceptionModule, plugins, tableModule, ownedExceptions, emit, false, primitiveTypes...)
+	return walkSWARPairsWithAdmittedDirectories(fn, ft, profile, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, foreignTableCalls, borrowedTable, localTailCalls, localMutableReferences, importTailCalls, dynamicTailCalls, referenceCalls, referenceFunctions, parkedMutableReferenceGlobals, gcRootedScalar, rootedDirectory, exceptionModule, plugins, tableModule, ownedExceptions, emit, false, false, primitiveTypes...)
 }
 
-func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, profile memoryProfile, types, functions []*wasm.CompType, globals []wasm.GlobalType, dataCount int, table *wasm.TableType, typeKeys []uint64, elementCount, importedFunctions int, foreignTableCalls, borrowedTable, localTailCalls, localMutableReferences, importTailCalls, dynamicTailCalls, referenceCalls, referenceFunctions, parkedMutableReferenceGlobals, gcRootedScalar bool, rootedDirectory internalReferenceTypeDirectory, exceptionModule *wasm.Module, plugins *pluginInstructionDirectory, tableModule *wasm.Module, ownedExceptions bool, emit *integerEmitter, directoriesAdmitted bool, primitiveTypes ...*sourceFunctionTypeDirectory) (swarSummary, error) {
+func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, profile memoryProfile, types, functions []*wasm.CompType, globals []wasm.GlobalType, dataCount int, table *wasm.TableType, typeKeys []uint64, elementCount, importedFunctions int, foreignTableCalls, borrowedTable, localTailCalls, localMutableReferences, importTailCalls, dynamicTailCalls, referenceCalls, referenceFunctions, parkedMutableReferenceGlobals, gcRootedScalar bool, rootedDirectory internalReferenceTypeDirectory, exceptionModule *wasm.Module, plugins *pluginInstructionDirectory, tableModule *wasm.Module, ownedExceptions bool, emit *integerEmitter, directoriesAdmitted, publicData bool, primitiveTypes ...*sourceFunctionTypeDirectory) (swarSummary, error) {
 	primitive := len(primitiveTypes) != 0 && primitiveTypes[0] != nil
 	mutationModule := tableModule
 	if mutationModule == nil {
@@ -210,7 +213,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 	}
 
 	descriptorRefs := privateRefs
-	if dataCount < 0 || dataCount > 256 {
+	if dataCount < 0 || dataCount > 256 && !publicData {
 		return swarSummary{}, unsupported("SWAR passive data directory bound")
 	}
 	if len(globals) > productionGlobalLimit(tableModule != nil && foreignTableCalls) {
@@ -490,7 +493,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 					}
 				}
 			}
-			summary := swarSummary{locals: nlocals, peak: peak, codeBound: codeBound, calls: calls, allocations: allocations, importTails: importTails, usesFP: usesFP, usesTraps: usesTraps, usesLoops: flow.usesLoops}
+			summary := swarSummary{swarPlan: swarPlan{locals: nlocals, peak: peak, codeBound: codeBound, calls: calls, allocations: allocations, importTails: importTails, usesFP: usesFP, usesTraps: usesTraps, usesLoops: flow.usesLoops}}
 			if plugins.hasCustom() {
 				for i := 0; i < peak; i++ {
 					width := max(int32(16), homeWidths[i])
@@ -3176,6 +3179,10 @@ func compileSWARPairsWithImports(fn *wasm.Func, ft *wasm.CompType, memory *wasm.
 	return compileSWARPairsWithMemories(fn, ft, memories, false, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode)
 }
 func compileSWARPairsWithMemories(fn *wasm.Func, ft *wasm.CompType, memories []wasm.MemType, indexedMemories bool, types, functions []*wasm.CompType, globals []wasm.GlobalType, dataCount int, table *wasm.TableType, typeKeys []uint64, elementCount, importedFunctions int, mode emissionMode) ([]byte, FunctionInfo, []directCall, error) {
+	return emitSWARPairs(fn, ft, memories, indexedMemories, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode, nil)
+}
+
+func emitSWARPairs(fn *wasm.Func, ft *wasm.CompType, memories []wasm.MemType, indexedMemories bool, types, functions []*wasm.CompType, globals []wasm.GlobalType, dataCount int, table *wasm.TableType, typeKeys []uint64, elementCount, importedFunctions int, mode emissionMode, admitted *swarPlan) ([]byte, FunctionInfo, []directCall, error) {
 	if mode.referenceFunctions && !mode.production {
 		return nil, FunctionInfo{}, nil, unsupported("private reference functions require production frame ABI")
 	}
@@ -3214,9 +3221,15 @@ func compileSWARPairsWithMemories(fn *wasm.Func, ft *wasm.CompType, memories []w
 	if mode.gcRootedDirectory != nil {
 		rootedDirectory = *mode.gcRootedDirectory
 	}
-	summary, err := walkSWARPairsWithAdmittedDirectories(fn, ft, profile, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode.foreignTableCalls, mode.borrowedTable, mode.localTailCalls, mode.localMutableReferences, mode.importTailCalls, mode.dynamicTailCalls, mode.referenceCalls, mode.referenceFunctions, mode.parkedMutableReferenceGlobals, mode.gcRootedScalar, rootedDirectory, mode.exceptionModule, mode.customInstructions, mode.tableModuleSource, mode.ownedExceptionReferences, nil, mode.swarDirectoriesAdmitted, mode.primitiveTailTypes)
-	if err != nil {
-		return nil, FunctionInfo{}, nil, err
+	var summary swarSummary
+	var err error
+	if admitted != nil && !mode.customInstructions.hasCustom() {
+		summary.swarPlan = *admitted
+	} else {
+		summary, err = walkSWARPairsWithAdmittedDirectories(fn, ft, profile, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode.foreignTableCalls, mode.borrowedTable, mode.localTailCalls, mode.localMutableReferences, mode.importTailCalls, mode.dynamicTailCalls, mode.referenceCalls, mode.referenceFunctions, mode.parkedMutableReferenceGlobals, mode.gcRootedScalar, rootedDirectory, mode.exceptionModule, mode.customInstructions, mode.tableModuleSource, mode.ownedExceptionReferences, nil, mode.swarDirectoriesAdmitted, mode.swarPublicData, mode.primitiveTailTypes)
+		if err != nil {
+			return nil, FunctionInfo{}, nil, err
+		}
 	}
 	if summary.usesFP && !mode.production {
 		// The isolated integer bridge does not preserve accrued FP flags/FCSR.
@@ -3277,7 +3290,7 @@ func compileSWARPairsWithMemories(fn *wasm.Func, ft *wasm.CompType, memories []w
 		}
 	}
 	f.initializeExceptionRoots()
-	actual, err := walkSWARPairsWithAdmittedDirectories(fn, ft, profile, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode.foreignTableCalls, mode.borrowedTable, mode.localTailCalls, mode.localMutableReferences, mode.importTailCalls, mode.dynamicTailCalls, mode.referenceCalls, mode.referenceFunctions, mode.parkedMutableReferenceGlobals, mode.gcRootedScalar, rootedDirectory, mode.exceptionModule, mode.customInstructions, mode.tableModuleSource, mode.ownedExceptionReferences, &f, mode.swarDirectoriesAdmitted, mode.primitiveTailTypes)
+	actual, err := walkSWARPairsWithAdmittedDirectories(fn, ft, profile, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode.foreignTableCalls, mode.borrowedTable, mode.localTailCalls, mode.localMutableReferences, mode.importTailCalls, mode.dynamicTailCalls, mode.referenceCalls, mode.referenceFunctions, mode.parkedMutableReferenceGlobals, mode.gcRootedScalar, rootedDirectory, mode.exceptionModule, mode.customInstructions, mode.tableModuleSource, mode.ownedExceptionReferences, &f, mode.swarDirectoriesAdmitted, mode.swarPublicData, mode.primitiveTailTypes)
 	if err != nil {
 		return nil, FunctionInfo{}, nil, err
 	}

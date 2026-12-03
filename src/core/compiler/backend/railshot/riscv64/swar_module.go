@@ -469,8 +469,20 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 			mode.moduleResultSlots = max(mode.moduleResultSlots, uint16(swarSignatureSlots(signature.Results)))
 		}
 	}
-	summaries := make([]swarSummary, len(m.Code))
-	integerSummaries := make([]integerSummary, len(m.Code))
+	integerCount := 0
+	for _, selected := range state.integerFunctions {
+		if selected {
+			integerCount++
+		}
+	}
+	integerPlans := make([]integerSummary, 0, integerCount)
+	var vectorPlans []swarPlan
+	// Plugin functions retain variable-width spill offsets in worker scratch.
+	// Ordinary functions need only their compact admission summary.
+	if !mode.customInstructions.hasCustom() {
+		vectorPlans = make([]swarPlan, 0, len(m.Code)-integerCount)
+	}
+	mode.swarPublicData = state.publicStarts && state.publicInitializers
 	bound := 0
 	importTailCount := 0
 	for i := range m.Code {
@@ -478,29 +490,33 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 			if state.integerState == nil {
 				return nil, unsupported("hybrid integer module state")
 			}
-			integerSummaries[i], err = walkInteger(&m.Code[i], functions[imported+i], state.integerState, nil)
+			summary, err := walkInteger(&m.Code[i], functions[imported+i], state.integerState, nil)
 			if err != nil {
 				return nil, fmt.Errorf("rv64: hybrid integer function %d: %w", i, err)
 			}
+			integerPlans = append(integerPlans, summary)
 			state.integerState.referenceDirectoryAdmitted = true
 			continue
 		}
-		summaries[i], err = walkSWARPairsWithAdmittedDirectories(&m.Code[i], functions[imported+i], memoryProfile, types, functions, globalTypes, len(m.Data), table, typeKeys, len(m.Elements), imported, mode.foreignTableCalls, mode.borrowedTable, mode.localTailCalls, mode.localMutableReferences, mode.importTailCalls, mode.dynamicTailCalls, mode.referenceCalls, mode.referenceFunctions, mode.parkedMutableReferenceGlobals, mode.gcRootedScalar, rootedDirectory, mode.exceptionModule, mode.customInstructions, mode.tableModuleSource, mode.ownedExceptionReferences, nil, mode.swarDirectoriesAdmitted, mode.primitiveTailTypes)
+		summary, err := walkSWARPairsWithAdmittedDirectories(&m.Code[i], functions[imported+i], memoryProfile, types, functions, globalTypes, len(m.Data), table, typeKeys, len(m.Elements), imported, mode.foreignTableCalls, mode.borrowedTable, mode.localTailCalls, mode.localMutableReferences, mode.importTailCalls, mode.dynamicTailCalls, mode.referenceCalls, mode.referenceFunctions, mode.parkedMutableReferenceGlobals, mode.gcRootedScalar, rootedDirectory, mode.exceptionModule, mode.customInstructions, mode.tableModuleSource, mode.ownedExceptionReferences, nil, mode.swarDirectoriesAdmitted, mode.swarPublicData, mode.primitiveTailTypes)
 		if err != nil {
 			return nil, fmt.Errorf("rv64: SWAR function %d: %w", i, err)
 		}
 		mode.swarDirectoriesAdmitted = true
-		importTailCount += summaries[i].importTails
+		if vectorPlans != nil {
+			vectorPlans = append(vectorPlans, summary.swarPlan)
+		}
+		importTailCount += summary.importTails
 		if mode.importTailCalls && importTailCount > tailRAMaxSites-int(mode.tailSiteBase) {
 			return nil, unsupported("private SWAR imported-tail module site bound")
 		}
-		if summaries[i].usesLoops && !mode.interruptible {
+		if summary.usesLoops && !mode.interruptible {
 			return nil, unsupported("SWAR module loops require interruption bridge")
 		}
-		if summaries[i].codeBound > codeLimit-bound-15 {
+		if summary.codeBound > codeLimit-bound-15 {
 			return nil, unsupported("SWAR module aggregate code bound")
 		}
-		bound += summaries[i].codeBound + 15
+		bound += summary.codeBound + 15
 	}
 	// Host signatures remain bounded independently of the public module size.
 	// Keep the private thunk generator's budget and apply the final module
@@ -532,9 +548,15 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 		var info FunctionInfo
 		var relocations []directCall
 		if len(state.integerFunctions) != 0 && state.integerFunctions[i] {
-			code, info, relocations, err = compileIntegerMode(&m.Code[i], functions[imported+i], state.integerState, integerSummaries[i], functionMode)
+			code, info, relocations, err = compileIntegerMode(&m.Code[i], functions[imported+i], state.integerState, integerPlans[0], functionMode)
+			integerPlans = integerPlans[1:]
 		} else {
-			code, info, relocations, err = compileSWARPairsWithMemories(&m.Code[i], functions[imported+i], memories, state.indexedMemories, types, functions, globalTypes, len(m.Data), table, typeKeys, len(m.Elements), imported, functionMode)
+			var plan *swarPlan
+			if len(vectorPlans) != 0 {
+				plan = &vectorPlans[0]
+				vectorPlans = vectorPlans[1:]
+			}
+			code, info, relocations, err = emitSWARPairs(&m.Code[i], functions[imported+i], memories, state.indexedMemories, types, functions, globalTypes, len(m.Data), table, typeKeys, len(m.Elements), imported, functionMode, plan)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("rv64: SWAR function %d: %w", i, err)
@@ -762,7 +784,7 @@ func admitSWARDecodedBudgetReferencesLimit(m *wasm.Module, publicStarts, referen
 		}
 	}
 	for _, fn := range m.Code {
-		if fn.BodyBytes == nil || len(fn.Body.Instrs) != 0 || len(fn.Body.BodyBytes) != 0 || len(fn.BodyBytes) > 64<<10 || len(fn.Locals.Runs) > maxSWARLocals || fn.LocalDeclBytes > MaxModuleBytes || !consume(len(fn.BodyBytes)) || !consume(int(fn.LocalDeclBytes)) {
+		if fn.BodyBytes == nil || len(fn.Body.Instrs) != 0 || len(fn.Body.BodyBytes) != 0 || len(fn.BodyBytes) > 64<<10 && !publicStarts || len(fn.Locals.Runs) > maxSWARLocals || fn.LocalDeclBytes > MaxModuleBytes || !consume(len(fn.BodyBytes)) || !consume(int(fn.LocalDeclBytes)) {
 			return unsupported("SWAR decoded byte-backed function bound")
 		}
 	}
@@ -785,6 +807,9 @@ func admitSWARDecodedBudgetReferencesLimit(m *wasm.Module, publicStarts, referen
 		if global.Init.BodyBytes == nil || len(global.Init.Instrs) != 0 || !consume(len(global.Init.BodyBytes)) {
 			return unsupported("SWAR decoded global initializer byte bound")
 		}
+	}
+	if publicStarts && !consumeDirectoryBytes(len(m.Data), 16, &remaining) {
+		return unsupported("SWAR decoded data directory bound")
 	}
 	for _, data := range m.Data {
 		if len(data.Mode.Offset.Instrs) != 0 || !consume(len(data.Mode.Offset.BodyBytes)) || !consume(len(data.Init)) {

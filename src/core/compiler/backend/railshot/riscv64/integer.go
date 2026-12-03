@@ -293,8 +293,20 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			nlocals++
 		}
 	}
-	if len(fn.BodyBytes) == 0 || len(fn.BodyBytes) > 64<<10 {
+	const privateBodyLimit = 64 << 10
+	bodyLimit := privateBodyLimit
+	if state != nil && state.integerSourceLimit != 0 {
+		bodyLimit = state.integerSourceLimit
+	}
+	bodyBytes := len(fn.BodyBytes)
+	if bodyBytes == 0 || bodyBytes > bodyLimit {
 		return integerSummary{}, unsupported("integer body bound")
+	}
+	workLimit := integerBudget
+	if bodyBytes > privateBodyLimit {
+		// Bound weighted work in proportion to the admitted source. Branch
+		// labels and transfers can cost more than their encoded bytes.
+		workLimit = 4 * bodyBytes
 	}
 	var stack [512]bool
 	var stackRefs [512]bool
@@ -432,7 +444,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			return err
 		}
 		budget += len(values)
-		if budget > integerBudget {
+		if budget > workLimit {
 			return unsupported("integer branch transfer budget")
 		}
 		if !live {
@@ -509,8 +521,11 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				emit.gcDeadAllocations++
 			}
 		}
+		if bodyBytes > privateBodyLimit && emit != nil && emit.Position() >= MaxCodeBytes {
+			return integerSummary{}, unsupported("integer function image bound")
+		}
 		budget++
-		if budget > integerBudget {
+		if budget > workLimit {
 			return integerSummary{}, unsupported("integer instruction/label budget")
 		}
 		switch op {
@@ -555,7 +570,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				if bt < 0 || state == nil || bt >= int64(len(state.types)) {
 					return integerSummary{}, unsupported("noninteger block signature")
 				}
-				params, results, paramRefs, resultRefs, e = integerControlSignature(state.types[bt], referenceTypes, privateRefs, privateRefs && state.referenceCalls, floating, &budget)
+				params, results, paramRefs, resultRefs, e = integerControlSignature(state.types[bt], referenceTypes, privateRefs, privateRefs && state.referenceCalls, floating, &budget, workLimit)
 				if e != nil {
 					return integerSummary{}, e
 				}
@@ -563,7 +578,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			if bt < 0 {
 				budget += len(params) + len(results)
 			}
-			if budget > integerBudget {
+			if budget > workLimit {
 				return integerSummary{}, unsupported("integer control signature budget")
 			}
 			if depth == len(ctrl) {
@@ -990,7 +1005,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				h = ctrl[depth-1].base
 				break
 			}
-			if int(n) > integerBudget-budget {
+			if int(n) > workLimit-budget {
 				return integerSummary{}, unsupported("branch table bound")
 			}
 			budget += int(n)
@@ -1354,7 +1369,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			}
 			var paramRefs, resultRefs []bool
 			if functionRefs || i31Refs {
-				sig.params, sig.results, paramRefs, resultRefs, err = integerControlSignature(sig, referenceTypes, true, state.referenceCalls, floating, &budget)
+				sig.params, sig.results, paramRefs, resultRefs, err = integerControlSignature(sig, referenceTypes, true, state.referenceCalls, floating, &budget, workLimit)
 				if err != nil {
 					return integerSummary{}, err
 				}
@@ -1367,7 +1382,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					return integerSummary{}, err
 				}
 				budget += len(sig.params) + len(sig.results)
-				if budget > integerBudget {
+				if budget > workLimit {
 					return integerSummary{}, unsupported("direct call count/slot budget")
 				}
 				for range sig.params {
@@ -1409,7 +1424,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					return integerSummary{}, err
 				}
 				var paramRefs []bool
-				sig.params, sig.results, paramRefs, _, err = integerControlSignature(sig, referenceTypes, true, state.referenceCalls, floating, &budget)
+				sig.params, sig.results, paramRefs, _, err = integerControlSignature(sig, referenceTypes, true, state.referenceCalls, floating, &budget, workLimit)
 				if err != nil {
 					return integerSummary{}, err
 				}
@@ -1425,7 +1440,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					return integerSummary{}, err
 				}
 				budget += len(sig.params) + len(sig.results)
-				if budget > integerBudget {
+				if budget > workLimit {
 					return integerSummary{}, unsupported("local tail count/slot budget")
 				}
 				for j := len(sig.params) - 1; j >= 0; j-- {
@@ -1464,7 +1479,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				if !rootedReferenceCall && !state.publicReferences && (!state.publicReferenceCarrierType(typeIndex) || sig.signature == nil || !publicReferenceCarrierTarget(sig.signature)) {
 					return integerSummary{}, err
 				}
-				callParams, callResults, callParamRefs, callResultRefs, err = integerControlSignature(sig, referenceTypes, true, true, floating, &budget)
+				callParams, callResults, callParamRefs, callResultRefs, err = integerControlSignature(sig, referenceTypes, true, true, floating, &budget, workLimit)
 				if err != nil {
 					return integerSummary{}, err
 				}
@@ -1476,7 +1491,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			}
 			budget++ // callable reference
 			tableBridgeBytes += nativeTableCallCodeBound(len(sig.params), len(sig.results))
-			if callCount > maxFunctionCallSites || budget > integerBudget {
+			if callCount > maxFunctionCallSites || budget > workLimit {
 				return integerSummary{}, unsupported("call_ref count/slot budget")
 			}
 			if functionRefs || i31Refs {
@@ -1531,7 +1546,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				if !publicCarrier && (!state.publicReferenceCarrierType(typeIndex) || sig.signature == nil || !publicReferenceCarrierTarget(sig.signature)) {
 					return integerSummary{}, err
 				}
-				callParams, _, callParamRefs, _, err = integerControlSignature(sig, referenceTypes, true, true, floating, &budget)
+				callParams, _, callParamRefs, _, err = integerControlSignature(sig, referenceTypes, true, true, floating, &budget, workLimit)
 				if err != nil {
 					return integerSummary{}, err
 				}
@@ -1551,7 +1566,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				budget += len(sig.params) + len(sig.results)
 			}
 			budget++
-			if callCount > maxFunctionCallSites || budget > integerBudget {
+			if callCount > maxFunctionCallSites || budget > workLimit {
 				return integerSummary{}, unsupported("typed reference tail count/slot budget")
 			}
 			if functionRefs || i31Refs {
@@ -1602,7 +1617,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			var paramRefs, resultRefs []bool
 			subtypeCall := state.gcRootedScalar || state.gcTypeSubtypingRuntimeCallCast && typeIndex < 3 || state.publicReferences && primitiveReferenceTargetWithTypes(sig.signature, referenceTypes, false)
 			if subtypeCall {
-				sig.params, sig.results, paramRefs, resultRefs, err = integerControlSignature(sig, referenceTypes, true, true, floating, &budget)
+				sig.params, sig.results, paramRefs, resultRefs, err = integerControlSignature(sig, referenceTypes, true, true, floating, &budget, workLimit)
 			} else {
 				err = integerCallable(sig, floating)
 			}
@@ -1637,7 +1652,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			if !subtypeCall {
 				budget += len(sig.params) + len(sig.results)
 			}
-			if callCount > maxFunctionCallSites || budget > integerBudget {
+			if callCount > maxFunctionCallSites || budget > workLimit {
 				return integerSummary{}, unsupported("indirect call count/slot budget")
 			}
 			if functionRefs || i31Refs {

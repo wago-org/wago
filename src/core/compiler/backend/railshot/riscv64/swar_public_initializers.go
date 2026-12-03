@@ -18,7 +18,7 @@ func admitSWARPublicInitializersWithMemories(m *wasm.Module, memories []wasm.Mem
 		return unsupported("SWAR initializer memory count")
 	}
 
-	if m.ImportedGlobalCount()+len(m.Globals) > MaxPublicGlobals || len(m.Data) > 256 {
+	if m.ImportedGlobalCount()+len(m.Globals) > MaxPublicGlobals {
 		return unsupported("SWAR initializer count bound")
 	}
 	localMutableReferences, err := admitLocalMutableFunctionGlobals(m)
