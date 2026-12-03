@@ -14,7 +14,11 @@ python3 check_zero_fill.py --bounded-memory ./wago-bounded.elf
 
 The launcher selects guard-page bounds checks for modules with no imports and one defined, unshared 32-bit memory with an explicit maximum. It selects explicit bounds checks for other modules. Both paths run in the same executable. In the guard-page path, Linux reserves about 8 GiB of virtual address space for a memory and commits physical pages on demand. Reusing a cached reservation restores its guard owner before the next instance starts.
 
-### Compact optimization catalog
+### Practical RSS and latency
+
+The bounded-memory launcher keeps compiler entry pages resident longer for modules up to 8 KiB. Against main at `5771e817f`, a battery-powered Linux ARM64 comparison across 145 workloads measured compile **2.11% faster** (paired 95% interval 0.93–3.32% faster), first call **0.61% faster** (2.94% faster to 2.17% slower), and steady execution **4.95% faster** (2.99–6.82% faster). Instantiation took **35.96% longer**, and the 15 modules larger than 8 KiB took **5.90% longer to compile**. Across 580 separate phase traces, the highest physical RSS was 3,700 KiB. The highest wait4 RSS was 3,624 KiB across 5,216 candidate launches, down from 10,228 KiB on main. All workload checks passed.
+
+### Compact optimization catalog with early page retirement
 
 The compiler binds its 128 ARM64 optimization switches directly to immutable catalog entries. Construction takes four allocations, down from 133. Public catalog queries continue to return independently owned definitions.
 
@@ -29,6 +33,8 @@ On the 145 wasm.fyi workloads, the bounded-memory build reached 3,036 KiB across
 | Steady execution | 35.624 µs | 33.631 µs | −5.59% (−7.46% to −3.67%) | 9,368 → 3,032 KiB |
 
 The timing run compared main at `5771e817f` on the same AC-powered ARM64 vCPU. Compile timing was inconclusive across the full corpus. The 15 modules over 8 KiB compiled 4.61% slower on average (95% interval +3.21% to +6.18%).
+
+An independent 10,432-launch repeat on battery power with the public compact catalog build measured compile +4.62% versus main (paired 95% interval +3.53% to +5.74%), instantiate +33.87%, first invocation −1.29% (−3.94% to +1.79%), and steady execution −4.41% (−6.26% to −2.47%). The 15 modules over 8 KiB compiled 7.37% slower. All 5,216 candidate processes passed with a maximum wait4 RSS of 2,988 KiB. The compile latency goal remains open.
 
 ### Measurements before catalog compaction
 

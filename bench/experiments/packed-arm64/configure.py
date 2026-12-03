@@ -55,9 +55,9 @@ def process_environment(path: Path, *, bounded_memory=False):
     kib = 1024
     copied = 0 < code <= 32*kib and data >= 256*kib
     if size <= 768:
-        paging, plan, phases = "1", "1", "04"
+        paging, plan, phases = "1", "1", "4" if bounded_memory else "04"
     elif size <= 8*kib:
-        paging, plan, phases = "1", "3", "03"
+        paging, plan, phases = "1", "3", "3" if bounded_memory else "03"
     elif size < 64*kib:
         paging, plan, phases = "2", "0", "023"
     elif size < 128*kib:
