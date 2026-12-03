@@ -74,6 +74,19 @@ def build(repo, harness, output, work, bounded_memory=False):
     # resolves through a symlink. Accept both names for the same source.
     ol=json.loads(source_overlay.read_text())
     ol["Replace"].update({str(work/"dep-wago"/name):str(work/"wago"/name) for name in inputs["wago"]})
+    if bounded_memory:
+        # Stage the allocator collector alone so unrelated profiling packages
+        # do not run their initializers in every core reactor process.
+        collector = adapter / "heapwindow"
+        collector.mkdir()
+        shutil.copyfile(harness / "collectors/go_memory.go", collector / "go_memory.go")
+        command = Path("protocol/command.go")
+        staged = work / command
+        staged.parent.mkdir()
+        shutil.copyfile(harness / command, staged)
+        subprocess.run(["git", "apply", profile / "bounded-startup.patch"], cwd=work, check=True)
+        for root in (harness, work / "dep-wasmbench"):
+            ol["Replace"][str(root / command)] = str(staged)
     source_overlay.write_text(json.dumps(ol))
     env.update(GOOS="linux",GOARCH="arm64",GOARM64="v8.0",
                WAGO_LINK_TEXT_PROFILE=str(profile/"text.tsv"),WAGO_LINK_TYPE_PROFILE=str(profile/"type.tsv"),

@@ -55,9 +55,9 @@ def process_environment(path: Path, *, bounded_memory=False):
     kib = 1024
     copied = 0 < code <= 32*kib and data >= 256*kib
     if size <= 768:
-        paging, plan, phases = "1", "1", "4" if bounded_memory else "04"
+        paging, plan, phases = "1", "1", "04"
     elif size <= 8*kib:
-        paging, plan, phases = "1", "3", "3" if bounded_memory else "03"
+        paging, plan, phases = "1", "3", "03"
     elif size < 64*kib:
         paging, plan, phases = "2", "0", "023"
     elif size < 128*kib:
@@ -68,7 +68,7 @@ def process_environment(path: Path, *, bounded_memory=False):
         "WAGO_UFFD_PLAN":paging, "WAGO_RESIDENCY_PLAN":plan,
         "GOMAXPROCS":"1", "GODEBUG":"disablethp=1", "WAGO_REACTOR_MAP_INPUT":"1",
         "WAGO_FIXTURE_RESIDENCY":phases, "WAGO_RESIDENCY_VECTOR":"1",
-        "WAGO_FILE_CODE":"file" if bounded_memory and code <= 256*kib else "rolling", "WAGO_OPERAND_TAPE":"", "WAGO_SOURCE_WINDOW":"prefix",
+        "WAGO_FILE_CODE":"file" if bounded_memory and code <= 64*kib else "rolling", "WAGO_OPERAND_TAPE":"", "WAGO_SOURCE_WINDOW":"prefix",
         "WAGO_COW_ACTIVE_DATA":"cow",
         "WAGO_INITIALIZER_COPY":"park" if copied else "edges-touch" if data >= 64*kib else "edges",
         "WAGO_RECYCLE_INITIALIZER":"1","WAGO_SMALL_RESIDENCY":"1","WAGO_RELAX_INITIALIZER_SPAN":"1",
