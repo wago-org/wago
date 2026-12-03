@@ -3179,10 +3179,10 @@ func compileSWARPairsWithImports(fn *wasm.Func, ft *wasm.CompType, memory *wasm.
 	return compileSWARPairsWithMemories(fn, ft, memories, false, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode)
 }
 func compileSWARPairsWithMemories(fn *wasm.Func, ft *wasm.CompType, memories []wasm.MemType, indexedMemories bool, types, functions []*wasm.CompType, globals []wasm.GlobalType, dataCount int, table *wasm.TableType, typeKeys []uint64, elementCount, importedFunctions int, mode emissionMode) ([]byte, FunctionInfo, []directCall, error) {
-	return emitSWARPairs(fn, ft, memories, indexedMemories, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode, nil)
+	return emitSWARPairs(fn, ft, memories, indexedMemories, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode, nil, nil)
 }
 
-func emitSWARPairs(fn *wasm.Func, ft *wasm.CompType, memories []wasm.MemType, indexedMemories bool, types, functions []*wasm.CompType, globals []wasm.GlobalType, dataCount int, table *wasm.TableType, typeKeys []uint64, elementCount, importedFunctions int, mode emissionMode, admitted *swarPlan) ([]byte, FunctionInfo, []directCall, error) {
+func emitSWARPairs(fn *wasm.Func, ft *wasm.CompType, memories []wasm.MemType, indexedMemories bool, types, functions []*wasm.CompType, globals []wasm.GlobalType, dataCount int, table *wasm.TableType, typeKeys []uint64, elementCount, importedFunctions int, mode emissionMode, admitted *swarPlan, codeScratch []byte) ([]byte, FunctionInfo, []directCall, error) {
 	if mode.referenceFunctions && !mode.production {
 		return nil, FunctionInfo{}, nil, unsupported("private reference functions require production frame ABI")
 	}
@@ -3242,6 +3242,7 @@ func emitSWARPairs(fn *wasm.Func, ft *wasm.CompType, memories []wasm.MemType, in
 		return nil, FunctionInfo{}, nil, unsupported("SWAR traps require production trap bridge")
 	}
 	f := integerEmitter{target: target{nlocals: summary.locals * 2, mode: mode}, gcFrameRoots: mode.gcFrameRoots}
+	f.a.B = codeScratch
 	if mode.customInstructions.hasCustom() {
 		f.customSpillOffsets = append([]int32(nil), summary.spillOffsets[:summary.peak+1]...)
 	}

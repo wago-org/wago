@@ -335,6 +335,7 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 	}
 	var worker shared.ScalarState
 	var relocations []directCall
+	var codeScratch []byte
 	defer worker.FinishWorker()
 	for i := range m.Code {
 		ft, _ := m.LocalFuncType(i)
@@ -366,10 +367,10 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 			return nil, unsupported("GC frame roots require framed integer lowering")
 		}
 		if integerLowering[i] {
-			code, info, calls, err = compileIntegerMode(&m.Code[i], ft, &state, integerPlans[0], mode)
+			code, info, calls, err = emitIntegerFunction(&m.Code[i], ft, &state, integerPlans[0], mode, codeScratch)
 			integerPlans = integerPlans[1:]
 		} else {
-			code, info, err = compileFunctionMode(&worker, &m.Code[i], ft, scalarPlans[0], regs, mode)
+			code, info, err = compileFunctionMode(&worker, &m.Code[i], ft, scalarPlans[0], regs, mode, codeScratch)
 			scalarPlans = scalarPlans[1:]
 		}
 		if err != nil {
@@ -403,6 +404,7 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 			return nil, err
 		}
 		c.code = append(c.code, code...)
+		codeScratch = retainFunctionCodeScratch(codeScratch, code)
 		c.functions[i] = info
 		for j := range calls {
 			calls[j].site += info.Entry
@@ -808,10 +810,10 @@ func admitShapeProfileFunctions(m *wasm.Module, floating, publicStarts, referenc
 }
 
 func compileFunction(worker *shared.ScalarState, fn *wasm.Func, ft *wasm.CompType, summary shared.ScalarSummary, regs []uint8) ([]byte, FunctionInfo, error) {
-	return compileFunctionMode(worker, fn, ft, summary, regs, emissionMode{})
+	return compileFunctionMode(worker, fn, ft, summary, regs, emissionMode{}, nil)
 }
 
-func compileFunctionMode(worker *shared.ScalarState, fn *wasm.Func, ft *wasm.CompType, summary shared.ScalarSummary, regs []uint8, mode emissionMode) ([]byte, FunctionInfo, error) {
+func compileFunctionMode(worker *shared.ScalarState, fn *wasm.Func, ft *wasm.CompType, summary shared.ScalarSummary, regs []uint8, mode emissionMode, codeScratch []byte) ([]byte, FunctionInfo, error) {
 	var widths [256]bool
 	nlocals := len(ft.Params)
 	for i, t := range ft.Params {
@@ -824,6 +826,7 @@ func compileFunctionMode(worker *shared.ScalarState, fn *wasm.Func, ft *wasm.Com
 		}
 	}
 	f := target{regs: regs, nlocals: nlocals, mode: mode}
+	f.a.B = codeScratch
 	if regallocCheckEnabled {
 		defer f.checkEndLifetimes()
 	}
@@ -852,6 +855,16 @@ func compileFunctionMode(worker *shared.ScalarState, fn *wasm.Func, ft *wasm.Com
 	return frameOwnedFunction(f.a.B, widths[:nlocals], len(ft.Params), slots, false, -1, info, nil)
 }
 
+// The module image owns a copy once the worker advances to the next function.
+// Retain a bounded working buffer and let unusually large functions go.
+func retainFunctionCodeScratch(previous, image []byte) []byte {
+	const maxRetainedCodeBytes = 64 << 10
+	if cap(image) <= maxRetainedCodeBytes {
+		return image[:0]
+	}
+	return previous
+}
+
 func frameFunction(body []byte, widths []bool, nparams, slots int, initialize bool, contextOffset int, info FunctionInfo) ([]byte, FunctionInfo, error) {
 	return frameFunctionCalls(body, widths, nparams, slots, initialize, contextOffset, info, nil)
 }
@@ -877,7 +890,9 @@ func frameFunctionImage(body []byte, widths []bool, nparams, slots int, initiali
 	if err != nil {
 		return nil, FunctionInfo{}, err
 	}
+	var frameScratch [256]byte
 	entry := target{header: info.FrameHeaderBytes, mode: info.mode}
+	entry.a.B = frameScratch[:0]
 	fence := enc.X13
 	if info.mode.production {
 		entry.a.Ld(enc.X29, enc.X25, -abi.StackFenceOffset)

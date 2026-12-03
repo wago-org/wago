@@ -3432,6 +3432,10 @@ func (f *integerEmitter) operation(op shared.IntOp, w, unary, resultWide bool) {
 }
 
 func compileIntegerMode(fn *wasm.Func, ft *wasm.CompType, state *moduleState, summary integerSummary, mode emissionMode) ([]byte, FunctionInfo, []directCall, error) {
+	return emitIntegerFunction(fn, ft, state, summary, mode, nil)
+}
+
+func emitIntegerFunction(fn *wasm.Func, ft *wasm.CompType, state *moduleState, summary integerSummary, mode emissionMode, codeScratch []byte) ([]byte, FunctionInfo, []directCall, error) {
 	functionRefs := state != nil && state.referenceFunctions
 	if functionRefs != mode.referenceFunctions || functionRefs && (!mode.production || state.localTailCalls != mode.localTailCalls) {
 		return nil, FunctionInfo{}, nil, unsupported("reference function admission/emission mode mismatch")
@@ -3499,6 +3503,7 @@ func compileIntegerMode(fn *wasm.Func, ft *wasm.CompType, state *moduleState, su
 		}
 	}
 	f := integerEmitter{target: target{nlocals: n, mode: mode}, gcFrameRoots: mode.gcFrameRoots}
+	f.a.B = codeScratch
 	if regallocCheckEnabled {
 		defer f.checkEndLifetimes()
 	}
