@@ -20,6 +20,17 @@ The bounded adapter links the Go heap counter separately from the optional binar
 
 For modules up to 8 KiB, the launcher retires compiler entry pages while keeping the first selected type-metadata range resident. It retains file-backed output during emission for code sections up to 64 KiB and uses rolling reclamation for larger code sections.
 
+On AC-powered Linux ARM64, the bounded executable built from `eebd2501f` averaged 2,849 KiB peak RSS across 580 fresh processes (145 workloads × four phases). Its maximum was 3,044 KiB. Each of two separate timing runs compared the executable with main at `5771e817f` across 10,432 verified launches. Both recorded a maximum of 2,952 KiB for the candidate using Linux `wait4`.
+
+| Latency change from main | First run | Opposite launch order |
+| --- | ---: | ---: |
+| Compile | +1.71% | +1.62% |
+| Instantiate | +35.18% | +37.73% |
+| First invocation | −0.14% | +0.48% |
+| Steady execution | −4.76% | −3.80% |
+
+Both compile estimates indicate a slowdown. The 15 modules over 8 KiB took 6.10% and 5.74% longer to compile in the two runs. The 95% intervals for first invocation include zero in both orders. The separately measured standalone validator was byte-identical to the earlier bounded build and took 15.66% less time than main.
+
 ### Earlier file-backed code emission measurements
 
 The previous bounded-memory preset let modules with code sections up to 256 KiB keep file-backed staging pages resident through emission when their generated code qualifies for a mapped buffer. Larger code sections retain rolling reclamation. The largest code section tested in the corpus was 178,055 bytes.
