@@ -48,6 +48,9 @@ const (
 	ValidatedFuncNeedsDetailedAdmission
 	// Type-indexed block encodings require multi-value even with zero results.
 	ValidatedFuncUsesMultiValue
+	// The atomic wait family includes notify. This flag identifies waits
+	// that need an additional timeout slot in a native helper.
+	ValidatedFuncUsesAtomicWaitTimeout
 )
 
 // ValidatedFuncFacts is the fixed, always-present summary produced for one

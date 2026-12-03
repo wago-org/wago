@@ -15,11 +15,24 @@ import (
 	enc "github.com/wago-org/wago/src/core/encoder/riscv64"
 )
 
-func atomicHelperSlots(m *wasm.Module) int {
+func atomicHelperSlots(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis) int {
 	if m == nil || m.MemCount() == 0 {
 		return 0
 	}
 	threaded := moduleThreadedMemory(m)
+	if analysis.ValidFor(m) {
+		flags := analysis.Flags()
+		switch {
+		case flags&wasm.ValidatedFuncUsesAtomicWaitTimeout != 0:
+			return 4
+		case flags&wasm.ValidatedFuncUsesAtomicWait != 0:
+			return 3
+		case threaded && flags&wasm.ValidatedFuncUsesMemoryGrow != 0:
+			return 1
+		default:
+			return 0
+		}
+	}
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	slots := 0
 	for i := range m.Code {

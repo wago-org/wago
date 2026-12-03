@@ -247,8 +247,10 @@ func (f *ValidatedFuncFacts) observeSlow(kind InstrKind, effect opEffect) {
 		f.Flags |= ValidatedFuncUsesMemoryGrow
 	case InstrTableGrow:
 		f.Flags |= ValidatedFuncUsesTableGrow
-	case InstrMemoryAtomicNotify, InstrMemoryAtomicWait32, InstrMemoryAtomicWait64:
+	case InstrMemoryAtomicNotify:
 		f.Flags |= ValidatedFuncUsesAtomicWait
+	case InstrMemoryAtomicWait32, InstrMemoryAtomicWait64:
+		f.Flags |= ValidatedFuncUsesAtomicWait | ValidatedFuncUsesAtomicWaitTimeout
 	}
 	if kind == InstrRefFunc {
 		f.Flags |= ValidatedFuncUsesRefFunc

@@ -264,10 +264,11 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 	case opts.gcRefEq:
 		helperSlots = 2
 	}
-	if NeedsFunctionSubtypeHelpers(m) {
+	analysis := opts.Codegen.Validation
+	if NeedsFunctionSubtypeHelpersWithAnalysis(m, analysis) {
 		helperSlots = max(helperSlots, 3)
 	}
-	state.capacity = max(state.capacity, helperSlots, atomicHelperSlots(m))
+	state.capacity = max(state.capacity, helperSlots, atomicHelperSlots(m, analysis))
 	state.core3RefIsNullExecution = opts.referenceFunctions && isCore3RefIsNullExecution(m)
 	state.declarationExternRefs = opts.referenceFunctions && (admitCore3RefDeclarations(m) || admitCore3BrOnNullDeclarations(m) || admitCore3BrOnNonNullDeclarations(m))
 	state.declarationNonnullRefs = opts.referenceFunctions && (admitCore3RefDeclarations(m) || admitCore3RefAsNonNullDeclarations(m) || admitCore3RefIsNullDeclarations(m))
@@ -291,7 +292,6 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 	if forceInteger {
 		integerPlans = make([]integerSummary, 0, len(m.Code))
 	}
-	analysis := opts.Codegen.Validation
 	hasAnalysis := analysis.ValidFor(m)
 	const scalarEffects = wasm.ValidatedFuncHasLoop | wasm.ValidatedFuncHasDirectCall |
 		wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasCallRef |

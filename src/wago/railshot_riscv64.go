@@ -569,6 +569,6 @@ func railshotConfigureGCArrayCopy(exactSource bool, opts *railshotCompileOptions
 	opts.GCArrayCopySource = exactSource
 }
 
-func railshotFunctionSubtypeHelpers(m *wasm.Module) bool {
-	return railshot.NeedsFunctionSubtypeHelpers(m)
+func railshotFunctionSubtypeHelpers(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis) bool {
+	return railshot.NeedsFunctionSubtypeHelpersWithAnalysis(m, analysis)
 }
