@@ -68,6 +68,8 @@ type ValidatedModuleAnalysis struct {
 	elemStateCount uint32
 	dataStateCount uint32
 	module         *Module
+	features       ValidationFeatures
+	limits         ValidationLimits
 	valid          bool
 }
 
@@ -93,6 +95,12 @@ func (a *ValidatedModuleAnalysis) finish() {
 // match; fixed summaries are proof artifacts, not caller assertions.
 func (a *ValidatedModuleAnalysis) ValidFor(m *Module) bool {
 	return a != nil && a.valid && a.module == m && len(a.funcs) == len(m.Code)
+}
+
+// ValidatedWithConfig reports whether validation used the same module, feature
+// grammar and resource limits. Borrowed facts require immutable source storage.
+func (a *ValidatedModuleAnalysis) ValidatedWithConfig(m *Module, features ValidationFeatures, limits ValidationLimits) bool {
+	return a.ValidFor(m) && a.features == features && a.limits == normalizedValidationLimits(limits)
 }
 
 // FuncCount returns the number of local function summaries.

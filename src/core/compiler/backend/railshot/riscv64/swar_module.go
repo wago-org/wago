@@ -94,6 +94,7 @@ func compileSWARDecodedModule(m *wasm.Module, mode emissionMode, policy swarModu
 }
 
 type swarStateProfile struct {
+	validation           *wasm.ValidatedModuleAnalysis
 	moduleByteLimit      int
 	maxFunctionLocals    uint32
 	publicInitializers   bool
@@ -178,8 +179,12 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 			}
 		}
 	}
-	if err := wasm.ValidateModuleWithConfig(m, wasm.ValidationFeatures{CompactImports: state.publicStarts, ExtendedConstGlobals: state.publicInitializers, MultiMemory: state.indexedMemories, GCConstExpr: mode.gcRootedScalar}, 1, wasm.ValidationLimits{MaxFunctionLocals: localLimit}); err != nil {
-		return nil, err
+	validationFeatures := wasm.ValidationFeatures{CompactImports: state.publicStarts, ExtendedConstGlobals: state.publicInitializers, MultiMemory: state.indexedMemories, GCConstExpr: mode.gcRootedScalar}
+	validationLimits := wasm.ValidationLimits{MaxFunctionLocals: localLimit}
+	if !state.validation.ValidatedWithConfig(m, validationFeatures, validationLimits) {
+		if err := wasm.ValidateModuleWithConfig(m, validationFeatures, 1, validationLimits); err != nil {
+			return nil, err
+		}
 	}
 	tableLimit := 1
 	if state.publicStarts && state.exports {

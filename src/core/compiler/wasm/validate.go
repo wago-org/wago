@@ -49,6 +49,16 @@ const MaximumFunctionLocals uint32 = 1<<16 - 1
 // MaximumMemoriesPerModule is the largest configurable validation ceiling.
 const MaximumMemoriesPerModule uint32 = 4096
 
+func normalizedValidationLimits(l ValidationLimits) ValidationLimits {
+	if l.MaxFunctionLocals == 0 {
+		l.MaxFunctionLocals = DefaultMaxFunctionLocals
+	}
+	if l.MaxMemoriesPerModule == 0 {
+		l.MaxMemoriesPerModule = DefaultMaxMemoriesPerModule
+	}
+	return l
+}
+
 var defaultValidationLimits = ValidationLimits{
 	MaxFunctionLocals:    DefaultMaxFunctionLocals,
 	MaxMemoriesPerModule: DefaultMaxMemoriesPerModule,
@@ -122,12 +132,7 @@ func validateModuleWithWorkersFeaturesAndLimitsAnalysis(m *Module, direct *direc
 			}
 		}()
 	}
-	if limits.MaxFunctionLocals == 0 {
-		limits.MaxFunctionLocals = DefaultMaxFunctionLocals
-	}
-	if limits.MaxMemoriesPerModule == 0 {
-		limits.MaxMemoriesPerModule = DefaultMaxMemoriesPerModule
-	}
+	limits = normalizedValidationLimits(limits)
 	if limits.MaxFunctionLocals > MaximumFunctionLocals {
 		return &ValidationError{Code: ErrInvalidLimitRange, Func: -1, Detail: "configured function local limit exceeds 65535"}
 	}
@@ -157,6 +162,7 @@ func validateModuleWithWorkersFeaturesAndLimitsAnalysis(m *Module, direct *direc
 	}
 	err = v.validateFunctions(workers)
 	if err == nil && analysis != nil {
+		analysis.features, analysis.limits = features, limits
 		analysis.finish()
 	}
 	// TinyGo's conservative collector needs the metadata owners to remain live
