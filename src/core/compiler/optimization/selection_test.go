@@ -67,9 +67,9 @@ func TestResolvedOptionUsesOwnedBitWithoutNameLookup(t *testing.T) {
 	a, b := true, false
 	selectionTestBindings(t, &a, &b)
 	var optionA, optionB Option
-	bindings := NewBindingsWithOptions("test",
-		OptionBindingSpec{Name: "b", Value: &b, Resolved: &optionB},
-		OptionBindingSpec{Name: "a", Value: &a, Resolved: &optionA},
+	bindings := NewBindings("test",
+		BindOption("b", &b, &optionB),
+		BindOption("a", &a, &optionA),
 	)
 	selection, err := bindings.ResolveSnapshot(map[string]bool{"a": false, "b": true}, Snapshot{}, nil)
 	if err != nil {

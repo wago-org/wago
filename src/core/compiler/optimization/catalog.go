@@ -174,29 +174,6 @@ func NewBindings(arch string, specs ...BindingSpec) *Bindings {
 	return bindings
 }
 
-// OptionBindingSpec binds an optimization and optionally receives its resolved
-// option. The output belongs to the Bindings returned by NewBindingsWithOptions.
-type OptionBindingSpec struct {
-	Name     string
-	Value    *bool
-	Inverted bool
-	Resolved *Option
-}
-
-// NewBindingsWithOptions resolves backend option IDs while installing bindings.
-// Specs can be static data and may use any order.
-func NewBindingsWithOptions(arch string, specs ...OptionBindingSpec) *Bindings {
-	bindings := allocateBindings(arch)
-	for _, spec := range specs {
-		index := bindings.bind(spec.Name, spec.Value, spec.Inverted)
-		if index >= 0 && spec.Resolved != nil {
-			*spec.Resolved = bindings.optionAt(index)
-		}
-	}
-	bindings.requireComplete()
-	return bindings
-}
-
 func allocateBindings(arch string) *Bindings {
 	catalog := definitions()
 	count := 0

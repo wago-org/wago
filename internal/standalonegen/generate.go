@@ -110,10 +110,6 @@ func omit(t reflect.Type, field string) bool {
 		switch t.Name() {
 		case "Compiled":
 			return field == "customInstructions" || field == "gcCodeTelemetry" || field == "hasGCCodeTelemetry"
-		case "compactActiveData":
-			// The generated factory owns a fresh copy of bytes and records.
-			// The original arena and its accounting belong to compilation.
-			return field == "arena" || field == "nativePayloadSize"
 		case "compilerCodeStage":
 			// Compiled.code already contains the logical image. The original
 			// mapping would become a heap slice that cannot be unmapped.
