@@ -1249,7 +1249,8 @@ jobs:
       - name: Smoke-run optimized TinyGo release settings
         if: matrix.cli
         run: |
-          tinygo build -scheduler=tasks -no-debug -opt=z -gc=conservative \
+          collector=$(bash scripts/tinygo-collector.sh "$(go env GOOS)" "$(go env GOARCH)")
+          tinygo build -scheduler=tasks -stack-size=256KB -no-debug -opt=z "-gc=$collector" \
             -tags wago_runtime,wago_lean,wago_minimal -o wago-tinygo-release ./cli/wago
           for _ in 1 2 3 4 5 6 7 8 9 10; do
             ./wago-tinygo-release --version

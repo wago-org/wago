@@ -36,10 +36,8 @@ tinygo_build() {
   local tags="$1"
   local output="$2"
   local package="$3"
-  local collector=conservative
-  if [[ "$release_target" == linux-amd64 ]]; then
-    collector=precise
-  fi
+  local collector
+  collector=$(bash "$(dirname "${BASH_SOURCE[0]}")/tinygo-collector.sh" "$GOOS" "$GOARCH")
   local -a args=(
     build -scheduler="${TINYGO_SCHEDULER:-tasks}" -stack-size="${TINYGO_STACK_SIZE:-256KB}"
     -no-debug -opt=z "-gc=$collector"

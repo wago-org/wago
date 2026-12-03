@@ -70,7 +70,9 @@ build_profile() {
     return
   fi
   command -v tinygo >/dev/null 2>&1 || return 2
-  args=(build -scheduler=tasks -no-debug -opt=z -gc=conservative -ldflags '-X main.version=0.0.0')
+  local collector
+  collector=$(bash "$(dirname "${BASH_SOURCE[0]}")/tinygo-collector.sh" "$target_os" "$target_arch")
+  args=(build -scheduler=tasks -stack-size=256KB -no-debug -opt=z "-gc=$collector" -ldflags '-X main.version=0.0.0')
   if [[ -n "$tags" ]]; then
     args+=(-tags "$tags")
   fi
