@@ -3156,15 +3156,12 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					if err = popWidth(w); err != nil {
 						return integerSummary{}, err
 					}
-					if live && emit != nil {
-						emit.Load(6, emit.SpillOffset(h), w)
-					}
 				}
 				if err = popWidth(address64); err != nil {
 					return integerSummary{}, err
 				}
 				if live && emit != nil {
-					emit.Load(5, emit.SpillOffset(h), address64)
+					emit.memoryExpressions(h, address64, w, store, false, spillHome)
 					emit.memoryAccessTypedAt(memoryIndex, imm.MemOffset, size, w, signed, store, address64)
 					if !store {
 						emit.Store(emit.SpillOffset(h), 5, w)

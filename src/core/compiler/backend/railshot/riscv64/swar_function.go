@@ -973,10 +973,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 			}
 			usesTraps = true
 			if emit != nil {
-				if store {
-					emit.Load(6, spill(base+1), wide)
-				}
-				emit.Load(5, spill(base), address64)
+				emit.memoryExpressions(base, address64, wide, store, true, spill)
 				emit.memoryAccessTypedAt(memoryIndex, imm.MemOffset, size, wide, signed, store, address64)
 				if !store {
 					emit.Store(spill(base), 5, true)

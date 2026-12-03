@@ -83,6 +83,47 @@ func TestExpressionTapeControlOperandsRV64(t *testing.T) {
 	})
 }
 
+func TestExpressionTapeScalarMemoryOperandsRV64(t *testing.T) {
+	fn := fixtureFunc{params: []byte{0x7f}, result: 0x7f, body: []byte{
+		0x41, 19, // live across the bounds-checked store
+		0x20, 0, 0x41, 1, 0x6a,
+		0x20, 0, 0x41, 0xac, 2, 0x6a, // store input + 300
+		0x3b, 0, 1,
+		0x20, 0, 0x41, 1, 0x6a,
+		0x2f, 0, 1,
+		0x6a, 0x0b,
+	}}
+	compiled, err := CompileWithOptions(stateModule([]fixtureFunc{fn}, false, 1, 1, true, nil, nil), CompileOptions{ForceFallback: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, err := compiled.Instantiate(native.MinNativeStackBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+	body, ft, memory := swarValidatedMemoryFunction(t, fn)
+	code, _, err := compileSWARPairsWithMemory(body, ft, memory, emissionMode{production: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, job, args, results, trap := swarScalarMemoryExecutionFixture(t)
+	entry := thunkImageRV64(t, code)
+	for _, input := range []uint64{0, 7, 65532} {
+		want := uint64(uint16(input+300)) + 19
+		if got, err := instance.Invoke(context.Background(), "a", input); err != nil || got != want {
+			t.Fatalf("integer(%d) = %d, %v, want %d", input, got, err, want)
+		}
+		binary.LittleEndian.PutUint64(args, input)
+		if err := engine.CallPrepared(entry, args, job.LinMemBase(), trap, results); err != nil {
+			t.Fatal(err)
+		}
+		if got := binary.LittleEndian.Uint64(results); got != want {
+			t.Fatalf("SWAR(%d) = %d, want %d", input, got, want)
+		}
+	}
+}
+
 func TestExpressionTapeUnaryAndRotateRV64(t *testing.T) {
 	t.Run("i32", func(t *testing.T) {
 		body := []byte{

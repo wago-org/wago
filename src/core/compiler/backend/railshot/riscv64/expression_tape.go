@@ -46,8 +46,8 @@ func (s *functionEmissionScratch) startFunction(nlocals int, mode emissionMode) 
 	return f
 }
 
-// Tape expressions execute only between barriers. Local writes, frame exits,
-// effects, traps and control transfers first restore the canonical stack homes.
+// Tape expressions execute only between barriers. At effects and control
+// transfers, values that survive the instruction return to frame homes.
 func (f *integerEmitter) startExpressionInstruction(op byte, spill func(int) int32, paired bool) {
 	if !f.expressions.StartInstruction() || len(f.expressions.Roots()) != 0 && !tapeInstruction(op) {
 		f.flushExpressions(spill, paired)
@@ -57,6 +57,10 @@ func (f *integerEmitter) startExpressionInstruction(op byte, spill func(int) int
 func tapeInstruction(op byte) bool {
 	switch op {
 	case 0x01, 0x04, 0x0d, 0x0e, 0x1a, 0x20, 0x21, 0x22, 0x41, 0x42:
+		return true
+	case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
+		0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+		0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e:
 		return true
 	default:
 		operation, _ := shared.DecodeIntegerOpcode(op)
@@ -179,6 +183,38 @@ func (f *integerEmitter) controlExpression(slot int, spill func(int) int32, pair
 		f.emitExpression(value, 0)
 		f.profileOpcode(f.sourcePC)
 	}
+	f.expressions.Reset()
+}
+
+// memoryExpressions supplies X5 and, for stores, X6 at the bounds-check
+// boundary. Values surviving the access are materialized before it can trap.
+func (f *integerEmitter) memoryExpressions(slot int, address64, wide, store, paired bool, spill func(int) int32) {
+	if len(f.expressions.Roots()) == 0 {
+		if store {
+			f.Load(6, spill(slot+1), wide)
+		}
+		f.Load(5, spill(slot), address64)
+		return
+	}
+	var value shared.OperandID
+	if store {
+		value = f.expressions.Take(slot + 1)
+	}
+	address := f.expressions.Take(slot)
+	f.materializeExpressionRoots(spill, paired)
+	if address == 0 {
+		f.Load(5, spill(slot), address64)
+	} else {
+		f.emitExpression(address, 0)
+	}
+	if store {
+		if value == 0 {
+			f.Load(6, spill(slot+1), wide)
+		} else {
+			f.emitExpressionRight(value, 1)
+		}
+	}
+	f.profileOpcode(f.sourcePC)
 	f.expressions.Reset()
 }
 
