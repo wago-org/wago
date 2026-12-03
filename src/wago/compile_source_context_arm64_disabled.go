@@ -17,5 +17,6 @@ import (
 // Call the same backend directly to avoid two nested forwarding wrappers
 // exceeding the ordinary Go inlining budget.
 func railshotCompileValidatedModuleWith(m *wasm.Module, options railshotCompileOptions, _ *wasm.ValidatedModuleAnalysis, _ wasm.ValidationFeatures) (*railshotCompiledModule, error) {
+	options.MapDeferredCode = compilerCodeStaging
 	return railshot.CompileModuleWith(m, options)
 }
