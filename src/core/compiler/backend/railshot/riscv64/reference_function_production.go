@@ -110,7 +110,7 @@ func stageClosedReferenceProductionModule(c *Compiled, opts CompileOptions, m *w
 	if opts.NativeTailCalls && opts.tailModule != m || !opts.NativeTailCalls && opts.tailModule != nil {
 		return nil, unsupported("closed reference staged source identity")
 	}
-	tails, indirect, calls, control, err := admitProductionDynamicTails(m, opts.NativeReferenceCalls, opts.dynamicTailCalls, vector, true)
+	tails, indirect, calls, control, err := admitProductionDynamicTails(m, opts.Codegen.Validation, opts.NativeReferenceCalls, opts.dynamicTailCalls, vector, true)
 	if err != nil {
 		return nil, err
 	}

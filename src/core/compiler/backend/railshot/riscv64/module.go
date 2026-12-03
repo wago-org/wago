@@ -291,13 +291,19 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 	if forceInteger {
 		integerPlans = make([]integerSummary, 0, len(m.Code))
 	}
+	analysis := opts.Codegen.Validation
+	hasAnalysis := analysis.ValidFor(m)
+	const scalarEffects = wasm.ValidatedFuncHasLoop | wasm.ValidatedFuncHasDirectCall |
+		wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasCallRef |
+		wasm.ValidatedFuncTouchesMemory | wasm.ValidatedFuncTouchesTable |
+		wasm.ValidatedFuncTouchesGlobal | wasm.ValidatedFuncUsesSIMD
 	importTailCount := 0
 	for i := range m.Code {
 		ft, _ := m.LocalFuncType(i)
 		if state.sourceFunctions != nil {
 			ft = state.functions[state.importedFunctions+i].signature
 		}
-		if !forceInteger {
+		if !forceInteger && (!hasAnalysis || analysis.Func(i).Flags&scalarEffects == 0) {
 			summary := shared.AdmitScalarFunction(&m.Code[i], ft)
 			if summary.Eligible {
 				scalarPlans = append(scalarPlans, summary)

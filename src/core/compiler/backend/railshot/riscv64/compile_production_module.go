@@ -411,7 +411,7 @@ func CompileModuleWith(m *wasm.Module, opts CompileOptions) (*enc.CompiledModule
 	}
 	var referenceTails, indirectTails, referenceCalls, referenceControl bool
 	if !opts.gcTypeSubtypingDeclarations && !opts.gcTypeSubtypingRecursiveFunctions && !opts.gcTypeSubtypingRefFuncGlobals && !opts.gcTypeSubtypingRuntimeCallCast && !opts.gcTypeSubtypingRefTestSingle && opts.gcTypeSubtypingFinalityLink == 0 && opts.gcTypeSubtypingStructLink == 0 && opts.gcTypeSubtypingStructProjection == 0 && opts.gcTypeSubtypingStructMismatch == 0 && opts.gcTypeSubtypingIndependentStruct == 0 && opts.gcTypeSubtypingExtendedProjection == 0 && opts.gcTypeSubtypingDuplicateRecursive == 0 && opts.gcTypeSubtypingExtendedRecursive == 0 && opts.gcTypeSubtypingCrossGroupMismatch == 0 && opts.gcTypeSubtypingTransitiveMismatch == 0 && !opts.gcTypeSubtypingNonFlatExport && !opts.i31Core && !opts.gcRefEq && !opts.gcRefTestTable && !opts.gcRefTestConcrete && !opts.gcRefTestAbstract && !opts.gcStructGet && !opts.gcStructMutation && !opts.gcStructNull && !opts.gcStructPacked && !opts.gcStructBasic && !opts.gcStructGlobals && !opts.gcArrayLocal && !opts.gcArrayUniform && !opts.gcArrayFixedLocal && !opts.gcArrayFixedOfficial && !opts.gcArrayPackedData && !opts.gcArrayReference && !opts.gcArrayInitElem && !opts.gcArrayInitData && !opts.gcArrayFill && !opts.gcArrayCopy {
-		referenceTails, indirectTails, referenceCalls, referenceControl, err = admitProductionDynamicTails(pluginBudgetModule(m, opts.pluginDirectory), opts.NativeReferenceCalls || opts.gcRootedScalar, opts.dynamicTailCalls, usesSWAR, opts.referenceFunctions || opts.gcRootedScalar)
+		referenceTails, indirectTails, referenceCalls, referenceControl, err = admitProductionDynamicTails(pluginBudgetModule(m, opts.pluginDirectory), opts.Codegen.Validation, opts.NativeReferenceCalls || opts.gcRootedScalar, opts.dynamicTailCalls, usesSWAR, opts.referenceFunctions || opts.gcRootedScalar)
 		if err != nil {
 			return nil, err
 		}
@@ -1202,7 +1202,7 @@ func stageAdmittedProductionModule(c *Compiled, opts CompileOptions) (*enc.Compi
 // Ordinary references require their distinct retained normal-return protocol.
 // Reference control retains carriers without requiring declared-call transport.
 // Instruction bytes were bounded before this pass.
-func admitProductionDynamicTails(m *wasm.Module, referenceCalls, dynamicTails, vector, referenceFunctions bool) (bool, bool, bool, bool, error) {
+func admitProductionDynamicTails(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis, referenceCalls, dynamicTails, vector, referenceFunctions bool) (bool, bool, bool, bool, error) {
 	referenceTails, indirectTails, hasReferenceCall, hasReferenceControl := false, false, false, false
 	if admitPublicTypeDeclarations(m) {
 		return false, false, false, false, nil
@@ -1284,8 +1284,10 @@ func admitProductionDynamicTails(m *wasm.Module, referenceCalls, dynamicTails, v
 			return false, false, false, false, err
 		}
 	}
-	classifier := wasm.NewModuleInstructionClassifier(m, true)
-	for _, fn := range m.Code {
+	hasAnalysis := analysis.ValidFor(m)
+	var classifier wasm.ModuleInstructionClassifier
+	classifierReady := false
+	for i, fn := range m.Code {
 		for _, run := range fn.Locals.Runs {
 			if run.Type.Kind() == wasm.ValRef {
 				if !internalFunctionReferenceWithTypes(run.Type, referenceCalls, types) {
@@ -1293,6 +1295,17 @@ func admitProductionDynamicTails(m *wasm.Module, referenceCalls, dynamicTails, v
 				}
 				hasReferenceControl = hasReferenceControl || !run.Type.Ref().Nullable() || run.Type.Ref().Heap().Kind() == wasm.HeapTypeIndex
 			}
+		}
+		// Declaration checks still run above. Ordinary validated bodies have
+		// no tail or reference instruction requiring these contextual checks.
+		const needsBodyScan = wasm.ValidatedFuncNeedsDetailedAdmission | wasm.ValidatedFuncUsesReferenceTypes |
+			wasm.ValidatedFuncHasCallRef | wasm.ValidatedFuncHasTailCall
+		if hasAnalysis && analysis.Func(i).Flags&needsBodyScan == 0 {
+			continue
+		}
+		if !classifierReady {
+			classifier = wasm.NewModuleInstructionClassifier(m, true)
+			classifierReady = true
 		}
 		r := wasm.ReaderFrom(fn.BodyBytes)
 		for r.HasNext() {
@@ -1364,8 +1377,7 @@ func admitProductionDynamicTails(m *wasm.Module, referenceCalls, dynamicTails, v
 			}
 			indirectTails = indirectTails || op == 0x13
 			hasReferenceCall = hasReferenceCall || rootedScalar && op == 0x13
-			var imm wasm.InstructionImmediate
-			if err := classifier.ClassifyInto(&r, op, &imm); err != nil {
+			if err := classifier.SkipImmediate(&r, op); err != nil {
 				return false, false, false, false, err
 			}
 		}
