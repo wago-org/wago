@@ -18,7 +18,7 @@ The launcher selects guard-page bounds checks for modules with no imports and on
 
 The validator continues scanning through empty blocks, loops, and conditionals, including branches to labels with no operands. The general validator handles control instructions that require other stack signatures.
 
-With this change the bounded engine averaged 2,880 KiB peak RSS across 580 fresh Linux ARM64 processes. The maximum was 3,060 KiB. The separate validator peaked at 2,476 KiB. Each of the 145 workloads passed its result checks. The table compares this build with main at `5771e817f`. Latency changes give each workload equal weight. Engine timings combine two balanced runs with opposite initial launch orders.
+In the first 580 fresh Linux ARM64 processes, the bounded engine averaged 2,880 KiB peak RSS and reached 3,060 KiB. In a repeat with the same executable and launcher settings, PCRE2 instantiation reached 3,076 KiB and Cholesky steady execution reached 3,072 KiB. Both reached or exceeded the strict 3 MiB cap. The host recorded battery power during these measurements and the paired timing runs. The separate validator peaked at 2,476 KiB. Each of the 145 workloads passed its result checks. The table compares this build with main at `5771e817f`. Latency changes give each workload equal weight. Engine timings combine two balanced runs with opposite initial launch orders.
 
 | Phase | Latency change | 95% interval |
 | --- | ---: | ---: |
