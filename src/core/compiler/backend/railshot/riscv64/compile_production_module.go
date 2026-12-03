@@ -383,7 +383,7 @@ func CompileModuleWith(m *wasm.Module, opts CompileOptions) (*enc.CompiledModule
 	var usesSWAR bool
 	var err error
 	if !opts.gcTypeSubtypingDeclarations && !opts.gcTypeSubtypingRecursiveFunctions && !opts.gcTypeSubtypingRefFuncGlobals && !opts.gcTypeSubtypingRuntimeCallCast && !opts.gcTypeSubtypingFinalityCallCast && !opts.gcTypeSubtypingRefTestSingle && opts.gcTypeSubtypingLink == 0 && opts.gcTypeSubtypingFinalityLink == 0 && opts.gcTypeSubtypingStructLink == 0 && opts.gcTypeSubtypingStructProjection == 0 && opts.gcTypeSubtypingStructMismatch == 0 && opts.gcTypeSubtypingIndependentStruct == 0 && opts.gcTypeSubtypingExtendedProjection == 0 && opts.gcTypeSubtypingDuplicateRecursive == 0 && opts.gcTypeSubtypingExtendedRecursive == 0 && opts.gcTypeSubtypingCrossGroupMismatch == 0 && opts.gcTypeSubtypingTransitiveMismatch == 0 && !opts.gcTypeSubtypingNonFlatExport {
-		usesSWAR, err = moduleUsesSWAR(m)
+		usesSWAR, err = moduleUsesSWARWithAnalysis(m, opts.Codegen.Validation)
 		if err != nil {
 			return nil, err
 		}

@@ -24,7 +24,9 @@ type Options struct {
 	Runtime RuntimeABI
 	Heap    HeapABI
 	Module  ModuleInfo
-	source  *SourceContext
+	// Validation is borrowed for the duration of backend selection and lowering.
+	Validation *wasm.ValidatedModuleAnalysis
+	source     *SourceContext
 }
 
 // SourceContext borrows immutable validation facts for one compilation. Workers
