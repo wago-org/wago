@@ -54,11 +54,11 @@ func stageProduction(c *Compiled, deferMapping bool) (*enc.CompiledModule, error
 	if err := admitProductionFunctionABI(c); err != nil {
 		return nil, err
 	}
-	return stageProductionImage(c, deferMapping)
+	return stageProductionImage(c, deferMapping, nil)
 }
 
 // Callers must admit the complete function ABI before allocating an image.
-func stageProductionImage(c *Compiled, deferMapping bool) (*enc.CompiledModule, error) {
+func stageProductionImage(c *Compiled, deferMapping bool, staging *coreruntime.CodeBuffer) (*enc.CompiledModule, error) {
 	if len(c.code) == 0 && len(c.functions) == 0 && c.state.importedFunctions == 0 {
 		// State-only modules have nothing to publish. In particular, do not
 		// create the page-rounded empty code mapping used by imported bridges.
@@ -66,7 +66,9 @@ func stageProductionImage(c *Compiled, deferMapping bool) (*enc.CompiledModule, 
 	}
 	var err error
 	var image *coreruntime.CodeBuffer
-	if deferMapping {
+	if staging != nil {
+		image = staging
+	} else if deferMapping {
 		// The lowering already built a complete heap image. Transfer its
 		// backing storage to the deferred owner without duplicating the code.
 		image, err = coreruntime.NewHeapCodeBuffer(0)

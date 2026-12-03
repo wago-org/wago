@@ -70,7 +70,7 @@ func TestProductionEnvelopeOwnershipAndConservativeEntries(t *testing.T) {
 
 func TestDeferredProductionImageRetainsEmittedBacking(t *testing.T) {
 	code := []byte{0x13, 0, 0, 0}
-	image, err := stageProductionImage(&Compiled{code: code}, true)
+	image, err := stageProductionImage(&Compiled{code: code}, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

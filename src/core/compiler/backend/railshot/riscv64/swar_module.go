@@ -16,6 +16,7 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	enc "github.com/wago-org/wago/src/core/encoder/riscv64"
+	coreruntime "github.com/wago-org/wago/src/core/runtime"
 )
 
 type swarModuleImage struct {
@@ -95,6 +96,7 @@ func compileSWARDecodedModule(m *wasm.Module, mode emissionMode, policy swarModu
 
 type swarStateProfile struct {
 	validation           *wasm.ValidatedModuleAnalysis
+	codeStaging          *coreruntime.CodeBuffer
 	moduleByteLimit      int
 	maxFunctionLocals    uint32
 	publicInitializers   bool
@@ -571,10 +573,7 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 		if len(code) > codeLimit-len(image.hostCode)-len(image.code)-padding {
 			return nil, unsupported("SWAR module image bound")
 		}
-		for ; padding > 0; padding -= 4 {
-			image.code = append(image.code, 0x13, 0, 0, 0)
-		}
-		info.Entry, info.CodeBytes = len(image.code), len(code)
+		info.Entry, info.CodeBytes = len(image.code)+padding, len(code)
 		if err := image.retainProfile(&info); err != nil {
 			return nil, err
 		}
@@ -583,7 +582,13 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 			relocations[j].site += info.Entry
 		}
 		calls = append(calls, relocations...)
-		image.code = append(image.code, code...)
+		image.code, err = appendModuleCode(state.codeStaging, image.code, code, padding)
+		if err != nil {
+			return nil, err
+		}
+		if state.codeStaging != nil {
+			state.codeStaging.ReclaimStagingPrefix()
+		}
 		emissionScratch.code = retainFunctionCodeScratch(emissionScratch.code, code)
 	}
 	// SWAR functions normally relocate only to other functions. The exact
@@ -640,17 +645,17 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 		if len(stub) == 0 || padding > codeLimit-len(image.hostCode)-len(image.code) || len(stub) > codeLimit-len(image.hostCode)-len(image.code)-padding {
 			return nil, unsupported("SWAR mutable funcref helper image bound")
 		}
-		for ; padding > 0; padding -= 4 {
-			image.code = append(image.code, 0x13, 0, 0, 0)
-		}
 		key := helper
 		if key.helper != gcArrayAllocFixed && key.helper != gcStructAllocOne {
 			key.slots = 0
 		}
-		helperEntries[key] = len(image.code)
-		image.code = append(image.code, stub...)
+		helperEntries[key] = len(image.code) + padding
+		image.code, err = appendModuleCode(state.codeStaging, image.code, stub, padding)
+		if err != nil {
+			return nil, err
+		}
 	}
-	image.code, err = appendAtomicHelpers(image.code, calls)
+	image.code, err = appendAtomicHelpers(state.codeStaging, image.code, calls)
 	if err != nil {
 		return nil, err
 	}

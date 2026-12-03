@@ -16,6 +16,7 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/codegen"
 	"github.com/wago-org/wago/src/core/compiler/optimization"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
+	coreruntime "github.com/wago-org/wago/src/core/runtime"
 )
 
 type ImportBinding = shared.ImportBinding
@@ -73,6 +74,10 @@ type CompileOptions struct {
 	// source admission.
 	GCFrameRootsSource bool
 	Codegen            codegen.Options
+	// MapDeferredCode permits file-backed staging when the caller owns the
+	// returned writable image until first activation or close.
+	MapDeferredCode bool
+	codeStaging     *coreruntime.CodeBuffer
 	// Stats collects CompileModuleWith's finalized local-function sizes with
 	// wago_codegenstats or wago_profile. Success replaces the sink; failure
 	// leaves it unchanged. The isolated private pilot does not collect stats.

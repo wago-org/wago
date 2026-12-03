@@ -60,6 +60,7 @@ func railshotCompileModuleWith(m *wasm.Module, opts railshotCompileOptions) (*ra
 	opts.Interruptible = true
 	opts.ForeignTableCalls = true
 	opts.InvocationContext = true
+	opts.MapDeferredCode = compilerCodeStaging
 	opts.ExceptionHandlingSource = railshot.AdmitExceptionHandlingModule(m)
 	opts.OwnedExceptionReferences = opts.ExceptionHandlingSource && railshot.ManagedExceptionReferences(m)
 	return railshot.CompileModuleWith(m, opts)

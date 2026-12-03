@@ -48,7 +48,7 @@ func AdmitProductionSource(data []byte) error {
 // CompileModuleWith compiles decoded modules for the production wrapper ABI.
 // The public integration also calls AdmitProductionSource. Current bounded
 // admission is deliberately retained until the complete port is qualified.
-func CompileModuleWith(m *wasm.Module, opts CompileOptions) (*enc.CompiledModule, error) {
+func CompileModuleWith(m *wasm.Module, opts CompileOptions) (result *enc.CompiledModule, compileErr error) {
 	if opts.referenceFunctions {
 		return nil, unsupported("private reference function modules cannot be staged")
 	}
@@ -375,6 +375,7 @@ func CompileModuleWith(m *wasm.Module, opts CompileOptions) (*enc.CompiledModule
 			return nil, unsupported("decoded instruction/data size bound")
 		}
 	}
+	bodyBytes := publicModuleByteLimit(opts) - remaining
 	for _, data := range m.Data {
 		if !consume(len(data.Init)) {
 			return nil, unsupported("decoded instruction/data size bound")
@@ -429,6 +430,16 @@ func CompileModuleWith(m *wasm.Module, opts CompileOptions) (*enc.CompiledModule
 		opts.dynamicTailCalls = referenceTails || indirectTails
 		if err := admitClosedReferenceProductionOptions(opts); err != nil {
 			return nil, err
+		}
+	}
+	if opts.DeferCodeMapping && opts.MapDeferredCode {
+		opts.codeStaging = newModuleCodeStaging(bodyBytes, publicCodeByteLimit(opts))
+		if staging := opts.codeStaging; staging != nil {
+			defer func() {
+				if result == nil || result.CodeImage != staging {
+					_ = staging.Close()
+				}
+			}()
 		}
 	}
 	if usesSWAR {
@@ -1174,14 +1185,18 @@ func stageAdmittedProductionModule(c *Compiled, opts CompileOptions) (*enc.Compi
 	if opts.MemoryPressure != nil && (opts.MemoryPressureAt == 0 || len(c.code) >= opts.MemoryPressureAt) {
 		opts.MemoryPressure()
 	}
-	image, err := stageProductionImage(c, opts.DeferCodeMapping)
+	staging := opts.codeStaging
+	if staging != nil {
+		staging.ReclaimStagingImage()
+	}
+	image, err := stageProductionImage(c, opts.DeferCodeMapping, staging)
 	if err != nil {
 		return image, err
 	}
 	// The shared compiler contract represents deferred heap ownership as Code
 	// with no CodeImage. A nonnil CodeImage promises Take can transfer an RW
 	// mapping to the public cache; heap staging cannot fulfill that promise.
-	if opts.DeferCodeMapping && image.CodeImage != nil {
+	if opts.DeferCodeMapping && image.CodeImage != nil && staging == nil {
 		image.Code, err = image.CodeImage.(*coreruntime.CodeBuffer).TakeHeap()
 		if err != nil {
 			return nil, err

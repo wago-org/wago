@@ -401,15 +401,18 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 		if len(code) > codeLimit-len(c.code)-padding {
 			return nil, fmt.Errorf("rv64: emitted code exceeds %d bytes", codeLimit)
 		}
-		for ; padding > 0; padding -= 4 {
-			c.code = append(c.code, 0x13, 0, 0, 0) // fixed-width RV64 NOP
-		}
-		info.Entry = len(c.code)
+		info.Entry = len(c.code) + padding
 		info.CodeBytes = len(code)
 		if err := c.retainProfile(&info); err != nil {
 			return nil, err
 		}
-		c.code = append(c.code, code...)
+		c.code, err = appendModuleCode(opts.codeStaging, c.code, code, padding)
+		if err != nil {
+			return nil, err
+		}
+		if opts.codeStaging != nil {
+			opts.codeStaging.ReclaimStagingPrefix()
+		}
 		emissionScratch.code = retainFunctionCodeScratch(emissionScratch.code, code)
 		c.functions[i] = info
 		for j := range calls {
@@ -462,9 +465,6 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 			continue
 		}
 		padding := (-len(c.code)) & 15
-		for ; padding > 0; padding -= 4 {
-			c.code = append(c.code, 0x13, 0, 0, 0)
-		}
 		paramSlots, resultSlots := bridge.slots, 1
 		if bridge.helper == gcExternGlobalSet || bridge.helper == gcStructSet || bridge.helper == gcStructTableSet || bridge.helper == gcArraySet || bridge.helper == gcArrayDropElem || bridge.helper == gcArrayFill || bridge.helper == gcArrayCopy || bridge.helper == gcArrayInitData || bridge.helper == gcArrayInitElem || bridge.helper == gcTableFill || bridge.helper == gcTableCopy || bridge.helper == gcTableInit || bridge.helper == gcTableElemDrop {
 			resultSlots = 0
@@ -480,19 +480,22 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 			resultSlots = 0
 		}
 		stub := HostIndirectOwnedSyncThunk(dispatch, paramSlots, resultSlots)
-		if len(stub) == 0 || len(stub) > codeLimit-len(c.code) {
+		if len(stub) == 0 || len(stub) > codeLimit-len(c.code)-padding {
 			return nil, unsupported("internal helper bridge image bound")
 		}
 		key := bridge
 		if key.helper != gcArrayAllocFixed && key.helper != gcStructAllocOne {
 			key.slots = 0
 		}
-		helperEntries[key] = len(c.code)
-		c.code = append(c.code, stub...)
+		helperEntries[key] = len(c.code) + padding
+		c.code, err = appendModuleCode(opts.codeStaging, c.code, stub, padding)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// All framed entries are now known. These remain image-relative transfers;
 	// no executable addresses or alternate-backend code are retained.
-	c.code, err = appendAtomicHelpers(c.code, relocations)
+	c.code, err = appendAtomicHelpers(opts.codeStaging, c.code, relocations)
 	if err != nil {
 		return nil, err
 	}
