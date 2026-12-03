@@ -207,7 +207,7 @@ func Build(request Request) (Result, error) {
 		return Result{}, err
 	}
 	if request.TinyGo {
-		args := []string{"build", "-scheduler=tasks", "-opt=z", "-gc=conservative", "-tags=wago_standalone"}
+		args := []string{"build", "-scheduler=tasks", "-opt=z", "-tags=wago_standalone"}
 		args = append(args, wagopaths.TinyGoTargetFlags(request.Target.OS, request.Target.Arch)...)
 		if !request.KeepSymbols {
 			args = append(args, "-no-debug")
