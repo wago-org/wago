@@ -280,16 +280,17 @@ func TestTreeAccumulatorSafety(t *testing.T) {
 }
 
 func TestTreeRegReplaceable(t *testing.T) {
+	s := newStack()
 	borrowed := testValueElem(storage{kind: stLocalReg, reg: RAX})
 	owned := testValueElem(storage{kind: stReg, reg: RAX})
 	other := testValueElem(storage{kind: stReg, reg: RCX})
-	if !f.s.treeRegReplaceable(borrowed, RAX) {
+	if !s.treeRegReplaceable(borrowed, RAX) {
 		t.Fatal("borrowed local register should be replaceable")
 	}
-	if f.s.treeRegReplaceable(owned, RAX) {
+	if s.treeRegReplaceable(owned, RAX) {
 		t.Fatal("owned register must preserve allocator ownership")
 	}
-	if !f.s.treeRegReplaceable(other, RAX) {
+	if !s.treeRegReplaceable(other, RAX) {
 		t.Fatal("unrelated owned register should not block replacement")
 	}
 }
@@ -307,7 +308,7 @@ func TestAssociativeSumPressureAdmission(t *testing.T) {
 	if got := s.treeRegisterNeed(root); got != 3 {
 		t.Fatalf("register need=%d, want 3", got)
 	}
-	f := &fn{policy: currentCodegenPolicy()}
+	f := &fn{s: s, policy: currentCodegenPolicy()}
 	if got := f.tryAssociativeTree(root, regNone); got != regNone {
 		t.Fatalf("low-pressure sum was flattened into register %v", got)
 	}

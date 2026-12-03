@@ -410,7 +410,8 @@ func TestAssignPinnedLocalsUsesLocalDefs(t *testing.T) {
 // `(a+b)+c`, checking the deferred-tree navigation: the add's operands, and the
 // block base = the deepest-left leaf.
 func TestStackValentBlock(t *testing.T) {
-	f := &fn{s: newStack()}
+	s := newStack()
+	f := &fn{s: s}
 	a := f.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: 0})
 	b := f.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: 1})
 	f.pushBinOp(opAdd, mtI32) // a + b
