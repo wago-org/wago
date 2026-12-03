@@ -30,7 +30,9 @@ func (profileModuleState) newFunctionProfile(*wasm.Func, uint32) profileMode { r
 func (profileMode) newFunctionProfile(*wasm.Func, uint32) profileMode        { return profileMode{} }
 func (*target) profileOpcode(uint32)                                         {}
 
-type expressionSourceMap struct{}
+type expressionScratch struct {
+	shared.ExpressionTape
+}
 
 func (*integerEmitter) recordExpressionOrigin(shared.OperandID) {}
 func (*integerEmitter) emitExpressionOrigin(shared.OperandID)   {}

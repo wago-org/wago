@@ -117,7 +117,10 @@ func (f *target) profileOrigin(kind profileBodyKind, pc uint32, valid bool) {
 }
 func (f *target) profileOpcode(pc uint32) { f.profileOrigin(profileGuestBody, pc, true) }
 
-type expressionSourceMap [shared.ExpressionRecordLimit]uint32
+type expressionScratch struct {
+	shared.ExpressionTape
+	sources [shared.ExpressionRecordLimit]uint32
+}
 
 func (f *integerEmitter) recordExpressionOrigin(id shared.OperandID) {
 	p := f.mode.function

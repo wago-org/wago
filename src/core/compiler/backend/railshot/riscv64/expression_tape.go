@@ -24,11 +24,6 @@ type functionEmissionScratch struct {
 	emitter      integerEmitter
 }
 
-type expressionScratch struct {
-	shared.ExpressionTape
-	sources expressionSourceMap
-}
-
 func (s *functionEmissionScratch) startFunction(nlocals int, mode emissionMode) *integerEmitter {
 	f := &s.emitter
 	if mode.customInstructions != nil {
