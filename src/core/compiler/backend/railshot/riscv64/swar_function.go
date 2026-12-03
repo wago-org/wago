@@ -3194,10 +3194,11 @@ func compileSWARPairsWithImports(fn *wasm.Func, ft *wasm.CompType, memory *wasm.
 	return compileSWARPairsWithMemories(fn, ft, memories, false, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode)
 }
 func compileSWARPairsWithMemories(fn *wasm.Func, ft *wasm.CompType, memories []wasm.MemType, indexedMemories bool, types, functions []*wasm.CompType, globals []wasm.GlobalType, dataCount int, table *wasm.TableType, typeKeys []uint64, elementCount, importedFunctions int, mode emissionMode) ([]byte, FunctionInfo, []directCall, error) {
-	return emitSWARPairs(fn, ft, memories, indexedMemories, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode, nil, nil)
+	var scratch functionEmissionScratch
+	return emitSWARPairs(fn, ft, memories, indexedMemories, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode, nil, &scratch)
 }
 
-func emitSWARPairs(fn *wasm.Func, ft *wasm.CompType, memories []wasm.MemType, indexedMemories bool, types, functions []*wasm.CompType, globals []wasm.GlobalType, dataCount int, table *wasm.TableType, typeKeys []uint64, elementCount, importedFunctions int, mode emissionMode, admitted *swarPlan, codeScratch []byte) ([]byte, FunctionInfo, []directCall, error) {
+func emitSWARPairs(fn *wasm.Func, ft *wasm.CompType, memories []wasm.MemType, indexedMemories bool, types, functions []*wasm.CompType, globals []wasm.GlobalType, dataCount int, table *wasm.TableType, typeKeys []uint64, elementCount, importedFunctions int, mode emissionMode, admitted *swarPlan, scratch *functionEmissionScratch) ([]byte, FunctionInfo, []directCall, error) {
 	if mode.referenceFunctions && !mode.production {
 		return nil, FunctionInfo{}, nil, unsupported("private reference functions require production frame ABI")
 	}
@@ -3256,8 +3257,7 @@ func emitSWARPairs(fn *wasm.Func, ft *wasm.CompType, memories []wasm.MemType, in
 	if summary.usesTraps && !mode.production {
 		return nil, FunctionInfo{}, nil, unsupported("SWAR traps require production trap bridge")
 	}
-	f := integerEmitter{target: target{nlocals: summary.locals * 2, mode: mode}, gcFrameRoots: mode.gcFrameRoots}
-	f.a.B = codeScratch
+	f := scratch.startFunction(summary.locals*2, mode)
 	if mode.customInstructions.hasCustom() {
 		f.customSpillOffsets = append([]int32(nil), summary.spillOffsets[:summary.peak+1]...)
 	}
@@ -3306,7 +3306,7 @@ func emitSWARPairs(fn *wasm.Func, ft *wasm.CompType, memories []wasm.MemType, in
 		}
 	}
 	f.initializeExceptionRoots()
-	actual, err := walkSWARPairsWithAdmittedDirectories(fn, ft, profile, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode.foreignTableCalls, mode.borrowedTable, mode.localTailCalls, mode.localMutableReferences, mode.importTailCalls, mode.dynamicTailCalls, mode.referenceCalls, mode.referenceFunctions, mode.parkedMutableReferenceGlobals, mode.gcRootedScalar, rootedDirectory, mode.exceptionModule, mode.customInstructions, mode.tableModuleSource, mode.ownedExceptionReferences, &f, mode.swarDirectoriesAdmitted, mode.swarPublicData, mode.primitiveTailTypes)
+	actual, err := walkSWARPairsWithAdmittedDirectories(fn, ft, profile, types, functions, globals, dataCount, table, typeKeys, elementCount, importedFunctions, mode.foreignTableCalls, mode.borrowedTable, mode.localTailCalls, mode.localMutableReferences, mode.importTailCalls, mode.dynamicTailCalls, mode.referenceCalls, mode.referenceFunctions, mode.parkedMutableReferenceGlobals, mode.gcRootedScalar, rootedDirectory, mode.exceptionModule, mode.customInstructions, mode.tableModuleSource, mode.ownedExceptionReferences, f, mode.swarDirectoriesAdmitted, mode.swarPublicData, mode.primitiveTailTypes)
 	if err != nil {
 		return nil, FunctionInfo{}, nil, err
 	}

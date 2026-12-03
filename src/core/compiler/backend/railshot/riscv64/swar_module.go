@@ -541,7 +541,7 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 		image.publicTables = mode.foreignTableCalls
 	}
 	var calls []directCall
-	var codeScratch []byte
+	var emissionScratch functionEmissionScratch
 	for i := range m.Code {
 		functionMode := mode
 		functionMode.profileMode = mode.newFunctionProfile(&m.Code[i], uint32(imported+i))
@@ -554,7 +554,7 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 		var info FunctionInfo
 		var relocations []directCall
 		if len(state.integerFunctions) != 0 && state.integerFunctions[i] {
-			code, info, relocations, err = emitIntegerFunction(&m.Code[i], functions[imported+i], state.integerState, integerPlans[0], functionMode, codeScratch)
+			code, info, relocations, err = emitIntegerFunction(&m.Code[i], functions[imported+i], state.integerState, integerPlans[0], functionMode, &emissionScratch)
 			integerPlans = integerPlans[1:]
 		} else {
 			var plan *swarPlan
@@ -562,7 +562,7 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 				plan = &vectorPlans[0]
 				vectorPlans = vectorPlans[1:]
 			}
-			code, info, relocations, err = emitSWARPairs(&m.Code[i], functions[imported+i], memories, state.indexedMemories, types, functions, globalTypes, len(m.Data), table, typeKeys, len(m.Elements), imported, functionMode, plan, codeScratch)
+			code, info, relocations, err = emitSWARPairs(&m.Code[i], functions[imported+i], memories, state.indexedMemories, types, functions, globalTypes, len(m.Data), table, typeKeys, len(m.Elements), imported, functionMode, plan, &emissionScratch)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("rv64: SWAR function %d: %w", i, err)
@@ -584,7 +584,7 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 		}
 		calls = append(calls, relocations...)
 		image.code = append(image.code, code...)
-		codeScratch = retainFunctionCodeScratch(codeScratch, code)
+		emissionScratch.code = retainFunctionCodeScratch(emissionScratch.code, code)
 	}
 	// SWAR functions normally relocate only to other functions. The exact
 	// mutable-reference profiles additionally use the same parked host bridge as

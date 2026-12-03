@@ -122,14 +122,14 @@ type expressionSourceMap [shared.ExpressionRecordLimit]uint32
 func (f *integerEmitter) recordExpressionOrigin(id shared.OperandID) {
 	p := f.mode.function
 	if p != nil && p.module.wantSources {
-		f.expressionSources[id.Slot()] = f.sourcePC
+		f.expressions.sources[id.Slot()] = f.sourcePC
 	}
 }
 
 func (f *integerEmitter) emitExpressionOrigin(id shared.OperandID) {
 	p := f.mode.function
 	if p != nil && p.module.wantSources {
-		f.profileOpcode(f.expressionSources[id.Slot()])
+		f.profileOpcode(f.expressions.sources[id.Slot()])
 	}
 }
 

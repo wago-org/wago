@@ -335,7 +335,7 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 	}
 	var worker shared.ScalarState
 	var relocations []directCall
-	var codeScratch []byte
+	var emissionScratch functionEmissionScratch
 	defer worker.FinishWorker()
 	for i := range m.Code {
 		ft, _ := m.LocalFuncType(i)
@@ -367,10 +367,10 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 			return nil, unsupported("GC frame roots require framed integer lowering")
 		}
 		if integerLowering[i] {
-			code, info, calls, err = emitIntegerFunction(&m.Code[i], ft, &state, integerPlans[0], mode, codeScratch)
+			code, info, calls, err = emitIntegerFunction(&m.Code[i], ft, &state, integerPlans[0], mode, &emissionScratch)
 			integerPlans = integerPlans[1:]
 		} else {
-			code, info, err = compileFunctionMode(&worker, &m.Code[i], ft, scalarPlans[0], regs, mode, codeScratch)
+			code, info, err = compileFunctionMode(&worker, &m.Code[i], ft, scalarPlans[0], regs, mode, emissionScratch.code)
 			scalarPlans = scalarPlans[1:]
 		}
 		if err != nil {
@@ -404,7 +404,7 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 			return nil, err
 		}
 		c.code = append(c.code, code...)
-		codeScratch = retainFunctionCodeScratch(codeScratch, code)
+		emissionScratch.code = retainFunctionCodeScratch(emissionScratch.code, code)
 		c.functions[i] = info
 		for j := range calls {
 			calls[j].site += info.Entry

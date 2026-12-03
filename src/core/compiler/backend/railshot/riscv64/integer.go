@@ -49,8 +49,7 @@ type integerTrap struct {
 }
 type integerEmitter struct {
 	customSpillOffsets []int32
-	expressions        shared.ExpressionTape
-	expressionSources  expressionSourceMap
+	expressions        *expressionScratch
 	target
 	traps                          []integerTrap
 	calls                          []directCall
@@ -3459,10 +3458,11 @@ func (f *integerEmitter) unaryOperation(op shared.IntOp, reg uint8, w, resultWid
 }
 
 func compileIntegerMode(fn *wasm.Func, ft *wasm.CompType, state *moduleState, summary integerSummary, mode emissionMode) ([]byte, FunctionInfo, []directCall, error) {
-	return emitIntegerFunction(fn, ft, state, summary, mode, nil)
+	var scratch functionEmissionScratch
+	return emitIntegerFunction(fn, ft, state, summary, mode, &scratch)
 }
 
-func emitIntegerFunction(fn *wasm.Func, ft *wasm.CompType, state *moduleState, summary integerSummary, mode emissionMode, codeScratch []byte) ([]byte, FunctionInfo, []directCall, error) {
+func emitIntegerFunction(fn *wasm.Func, ft *wasm.CompType, state *moduleState, summary integerSummary, mode emissionMode, scratch *functionEmissionScratch) ([]byte, FunctionInfo, []directCall, error) {
 	functionRefs := state != nil && state.referenceFunctions
 	if functionRefs != mode.referenceFunctions || functionRefs && (!mode.production || state.localTailCalls != mode.localTailCalls) {
 		return nil, FunctionInfo{}, nil, unsupported("reference function admission/emission mode mismatch")
@@ -3529,8 +3529,7 @@ func emitIntegerFunction(fn *wasm.Func, ft *wasm.CompType, state *moduleState, s
 			n++
 		}
 	}
-	f := integerEmitter{target: target{nlocals: n, mode: mode}, gcFrameRoots: mode.gcFrameRoots}
-	f.a.B = codeScratch
+	f := scratch.startFunction(n, mode)
 	if regallocCheckEnabled {
 		defer f.checkEndLifetimes()
 	}
@@ -3580,7 +3579,7 @@ func emitIntegerFunction(fn *wasm.Func, ft *wasm.CompType, state *moduleState, s
 		}
 	}
 	f.initializeExceptionRoots()
-	actual, err := walkInteger(fn, ft, state, &f)
+	actual, err := walkInteger(fn, ft, state, f)
 	if err != nil {
 		return nil, FunctionInfo{}, nil, err
 	}

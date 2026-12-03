@@ -14,6 +14,36 @@ import (
 	enc "github.com/wago-org/wago/src/core/encoder/riscv64"
 )
 
+// functionEmissionScratch is reused by the module worker after each function
+// image has been copied. Both framed lowerers use the same expression storage.
+type functionEmissionScratch struct {
+	code    []byte
+	tape    expressionScratch
+	emitter integerEmitter
+}
+
+type expressionScratch struct {
+	shared.ExpressionTape
+	sources expressionSourceMap
+}
+
+func (s *functionEmissionScratch) startFunction(nlocals int, mode emissionMode) *integerEmitter {
+	f := &s.emitter
+	if mode.customInstructions != nil {
+		// A full-access plugin can retain the raw encoder. Keep that encoder
+		// scoped to its function while sharing the internal operand tape.
+		f = new(integerEmitter)
+	}
+	s.tape.Reset()
+	*f = integerEmitter{
+		target:       target{nlocals: nlocals, mode: mode},
+		expressions:  &s.tape,
+		gcFrameRoots: mode.gcFrameRoots,
+	}
+	f.a.B = s.code
+	return f
+}
+
 // Tape expressions execute only between barriers. Local writes, frame exits,
 // effects, traps and control transfers first restore the canonical stack homes.
 func (f *integerEmitter) startExpressionInstruction(op byte, spill func(int) int32, paired bool) {
