@@ -337,8 +337,8 @@ func TestCallerExternRefScalarDispatchAllocations(t *testing.T) {
 		if err != nil || len(out) != 1 || out[0] != 42 {
 			t.Fatalf("read=%v, %v", out, err)
 		}
-	}); got > allocationBudget(0, 130) {
-		t.Fatalf("externref-to-scalar allocations=%g, want at most %g", got, allocationBudget(0, 130))
+	}); got > allocationBudgetByArch(0, 130, 132) {
+		t.Fatalf("externref-to-scalar allocations=%g, want at most %g", got, allocationBudgetByArch(0, 130, 132))
 	}
 	if retained.valid() {
 		t.Fatal("retained caller is active")

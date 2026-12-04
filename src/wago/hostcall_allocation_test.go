@@ -43,7 +43,7 @@ func TestTypedScalarSyncHostCallAllocatesNothing(t *testing.T) {
 			panic(err)
 		}
 	})
-	if allocs > allocationBudget(0, 8) {
-		t.Fatalf("typed scalar synchronous host-call allocations = %.1f, want at most %g", allocs, allocationBudget(0, 8))
+	if allocs > allocationBudgetByArch(0, 8, 4) {
+		t.Fatalf("typed scalar synchronous host-call allocations = %.1f, want at most %g", allocs, allocationBudgetByArch(0, 8, 4))
 	}
 }

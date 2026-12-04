@@ -17,3 +17,10 @@ func allocationBudget(goLimit, tinyGoLimit float64) float64 {
 	}
 	return goLimit
 }
+
+func allocationBudgetByArch(goLimit, tinyGoARM64, tinyGoAMD64 float64) float64 {
+	if runtime.GOARCH == "amd64" {
+		return allocationBudget(goLimit, tinyGoAMD64)
+	}
+	return allocationBudget(goLimit, tinyGoARM64)
+}

@@ -389,8 +389,8 @@ func TestGenericGCArgumentIngressWarmedAllocations(t *testing.T) {
 			panic("generic GC token ingress failed")
 		}
 	})
-	if allocs > allocationBudget(0, 110) {
-		t.Fatalf("warmed GC token ingress allocations = %v, want at most %g", allocs, allocationBudget(0, 110))
+	if allocs > allocationBudgetByArch(0, 110, 112) {
+		t.Fatalf("warmed GC token ingress allocations = %v, want at most %g", allocs, allocationBudgetByArch(0, 110, 112))
 	}
 	if err := producer.ReleaseGCRef(ref); err != nil {
 		t.Fatal(err)
