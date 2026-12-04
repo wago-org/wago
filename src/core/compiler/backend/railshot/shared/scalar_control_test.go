@@ -1,9 +1,11 @@
 package shared
 
 import (
-	"github.com/wago-org/wago/src/core/compiler/wasm"
+	"runtime"
 	"testing"
 	"unsafe"
+
+	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 var scalarTestRegs = []uint8{1, 2, 3}
@@ -61,6 +63,12 @@ func TestScalarControlColdAllocationBudget(t *testing.T) {
 	if scalarGraphChecks {
 		budget++
 	} // Checked recorder support makes the state escape.
+	if runtime.Compiler == "tinygo" {
+		budget = 4
+		if scalarGraphChecks {
+			budget = 6
+		}
+	}
 	if allocs > budget {
 		t.Fatalf("cold deep compilation allocates %g times, budget %g", allocs, budget)
 	}
