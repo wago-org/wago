@@ -1315,7 +1315,7 @@ type hostActivationSnapshot struct {
 	results          []byte
 	trap             []byte
 	resultVals       []uint64
-	invokeCache      [4]invokeCache
+	invokeCache      inlineInvokeCache
 	invokeCacheNext  uint8
 	hostInvokeCache  []*WasmFunc
 	invokeCacheExtra *invokeCacheOverflow
@@ -1376,7 +1376,7 @@ func (in *Instance) prepareHostRelayScratch() func() {
 	in.trap = make([]byte, len(trap))
 	in.resultVals = make([]uint64, len(resultVals), cap(resultVals))
 	in.instructionState = instructionState{}
-	in.ic = [4]invokeCache{}
+	in.ic = inlineInvokeCache{}
 	in.icNext = 0
 	pluginState.hostInvokeCache = nil
 	if invokeCacheExtra != nil {

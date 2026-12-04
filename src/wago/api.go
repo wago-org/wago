@@ -3862,7 +3862,7 @@ func (in *Instance) invokeWithTokenAdmittedBody(export string, args []uint64, co
 		}
 		defer restore()
 	}
-	if contexts.relayScratch {
+	if syncHostControlForImage && contexts.relayScratch {
 		restoreActivation, err := in.prepareHostReentryState()
 		if err != nil {
 			return nil, err
