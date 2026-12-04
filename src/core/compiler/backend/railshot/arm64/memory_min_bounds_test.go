@@ -3,8 +3,10 @@
 package arm64
 
 import (
-	"github.com/wago-org/wago/src/core/compiler/wasm"
+	"encoding/binary"
 	"testing"
+
+	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 func TestMemoryMinimumBoundsExpressionProof(t *testing.T) {
@@ -47,6 +49,97 @@ func TestMemoryMinimumBoundsExpressionProof(t *testing.T) {
 				t.Fatal("zero-minimum access received proof")
 			}
 		}
+	}
+}
+
+func TestAtomicWidthExtensionAndAlignmentProof(t *testing.T) {
+	requireCompilerDiagnostics(t)
+	for _, wide := range []bool{false, true} {
+		for _, parameters := range []struct {
+			shift, offset byte
+			alignment     int
+		}{{2, 0, 1}, {2, 1, 0}, {32, 0, 0}} {
+			// (address & 8191) << shift, optionally widened before i32.atomic.load.
+			body := []byte{0, 0x20, 0, 0x41, 0xff, 0x3f, 0x71, 0x41, parameters.shift, 0x74}
+			if wide {
+				body = append(body, 0xad)
+			}
+			body = append(body, 0xfe, 0x10, 2, parameters.offset, 0x0b)
+			m := modMem(t, 1, []wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32}, body)
+			mt := &m.Memories[0]
+			mt.Shared, mt.Limits.HasMax, mt.Limits.Addr64, mt.Limits.Max = true, true, wide, 2
+			var stats ModuleStats
+			cm, err := CompileModuleWith(m, CompileOptions{Stats: &stats})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cm.CodeImage.Close()
+			hits := stats.Funcs[0].Peephole
+			if hits["memory-min-bounds"] != 1 || hits["atomic-static-alignment"] != parameters.alignment {
+				t.Fatalf("memory64=%t shift=%d offset=%d: proofs = %v", wide, parameters.shift, parameters.offset, hits)
+			}
+		}
+	}
+}
+
+func TestAtomicStoreLoadReusesAddressAndRetainsBothAccesses(t *testing.T) {
+	requireCompilerDiagnostics(t)
+	for _, tc := range []struct {
+		name                   string
+		loadLocal, offset      byte
+		narrow, enabled, reuse bool
+	}{
+		{name: "identical", enabled: true, reuse: true},
+		{name: "disabled"},
+		{name: "different local", loadLocal: 1, enabled: true},
+		{name: "different offset", offset: 4, enabled: true},
+		{name: "different width", narrow: true, enabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loadSub, align := byte(0x10), byte(2)
+			loadOpcode := uint32(0x88dffc00) // LDAR Wt, [Xn]
+			if tc.narrow {
+				loadSub, align = 0x12, 0
+				loadOpcode = 0x08dffc00 // LDARB Wt, [Xn]
+			}
+			body := []byte{
+				0, 0x20, 0, 0x41, 1, 0xfe, 0x17, 2, 0,
+				0x20, tc.loadLocal, 0xfe, loadSub, align, tc.offset, 0x0b,
+			}
+			m := modMem(t, 1, []wasm.ValType{wasm.I32, wasm.I32}, []wasm.ValType{wasm.I32}, body)
+			m.Memories[0].Shared = true
+			m.Memories[0].Limits.HasMax = true
+			m.Memories[0].Limits.Max = 2
+			var stats ModuleStats
+			c, err := CompileModuleWith(m, CompileOptions{
+				Stats: &stats, Profile: profileEnabled, SourceMaps: profileEnabled,
+				Optimizations: map[string]bool{"atomic-static-bounds": tc.enabled},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.CodeImage.Close()
+			hit := stats.Funcs[0].Peephole["atomic-store-load-address"]
+			if hit > 1 || (hit == 1) != tc.reuse {
+				t.Fatalf("address reuse count = %d, want reuse %t", hit, tc.reuse)
+			}
+			stores, loads := 0, 0
+			var storeAddress, loadAddress uint32
+			for i := 0; i+4 <= len(c.Code); i += 4 {
+				word := binary.LittleEndian.Uint32(c.Code[i:])
+				switch word & 0xfffffc00 {
+				case 0x889ffc00: // STLR Wt, [Xn]
+					stores++
+					storeAddress = word >> 5 & 31
+				case loadOpcode:
+					loads++
+					loadAddress = word >> 5 & 31
+				}
+			}
+			if stores != 1 || loads != 1 || tc.reuse && storeAddress != loadAddress {
+				t.Fatalf("stores=%d loads=%d address registers=%d/%d", stores, loads, storeAddress, loadAddress)
+			}
+		})
 	}
 }
 

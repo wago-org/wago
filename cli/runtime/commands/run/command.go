@@ -9,6 +9,7 @@
 package run
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/wago-org/wago/cli/internal/settings"
 	"github.com/wago-org/wago/cli/internal/ui"
 	"github.com/wago-org/wago/cli/internal/wasmcall"
+	"github.com/wago-org/wago/cli/runtime/internal/modulefile"
 )
 
 // Environment supplies only profile-specific flags, optimization knobs, and
@@ -63,6 +65,10 @@ func Command(environment Environment) *command.Cmd {
 			"Advanced compiler controls are listed in `wago run --help-optimizations`.",
 		Run: implementation.Run,
 	}
+}
+
+type componentEnvironment interface {
+	RunComponent(context.Context, *wago.RuntimeConfig, []string, []byte) (uint32, error)
 }
 
 type implementation struct {
@@ -110,8 +116,29 @@ func (cmd implementation) Run(ctx *command.Ctx) {
 			ui.Usage("run: --native-stack: %v", err)
 		}
 	}
+	source, err := modulefile.Read(positionals[0])
+	if err != nil {
+		ui.Fatal("%v", err)
+	}
+	if bytes.HasPrefix(source, []byte("\x00asm\x0d\x00\x01\x00")) {
+		if len(ctx.Strings("invoke")) != 0 || configuredGC {
+			ui.Usage("run: Component Model commands do not accept --invoke or core GC flags")
+		}
+		runner, ok := cmd.environment.(componentEnvironment)
+		if !ok {
+			ui.Fatal("run: component command support is unavailable")
+		}
+		code, err := runner.RunComponent(context.Background(), config, positionals, source)
+		if err != nil {
+			ui.Fatal("run: %v", err)
+		}
+		if code != 0 {
+			os.Exit(int(code))
+		}
+		return
+	}
 	runtime := cmd.environment.LoadRuntime(config, positionals)
-	module, err := loadModule(positionals[0], runtime)
+	module, err := runtime.Compile(source)
 	if err != nil {
 		_ = runtime.CloseContext(context.Background())
 		ui.Fatal("%v", err)

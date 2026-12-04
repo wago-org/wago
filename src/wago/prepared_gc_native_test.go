@@ -102,7 +102,7 @@ func TestPreparedGCFrameRestoresInheritedBinding(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	restore := bindHostInvocationParent(in, parent)
-	defer restore()
+	defer restore.restore()
 	original, count := activeHostInvocationContext(in), activeHostInvocationBindings.Load()
 	for _, n := range []uint64{7, 0, 9, 0, 11} {
 		got, err := fn.Invoke(n)

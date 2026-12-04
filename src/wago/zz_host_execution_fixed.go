@@ -7,7 +7,12 @@
 
 package wago
 
-import "unsafe"
+import (
+	"unsafe"
+
+	"github.com/wago-org/wago/internal/runtimebridge"
+	"github.com/wago-org/wago/src/core/runtime"
+)
 
 func (a *hostLoopActivation) dispatchSingleHostCallFixedView(args, results []uint64) {
 	if railshotNativeContextTrapABI() {
@@ -99,6 +104,43 @@ func dispatchSingleTypedI32FixedResumeContext(pointer unsafe.Pointer, a0, a1 uin
 func (a *hostLoopActivation) resumeFixedHostCallback(version uint64) {
 	lease := parkedIndependentHostLease{mu: a.entryNativeMu, version: version, ctrl: a.ctrl}
 	lease.resume(a)
+}
+
+// TinyGo installs a panic frame for each function with a defer. The native
+// continuation returns to Go between callbacks, so one frame on its owner
+// can restore a parked lease if any of those callbacks unwinds.
+type fixedI32CallbackLease struct {
+	activation *hostLoopActivation
+	version    uint64
+	parked     bool
+}
+
+func callPreparedFixedI32Context(prepared *runtime.PreparedHostScalarCall, activation *hostLoopActivation, fallback runtime.FixedScalarHostCall) error {
+	lease := fixedI32CallbackLease{activation: activation}
+	defer lease.restore()
+	return prepared.CallFixedIntegerContext(runtimebridge.GrantHostScalarCall(), unsafe.Pointer(&lease), dispatchFixedI32WithOwnerCleanup, fallback)
+}
+
+func (l *fixedI32CallbackLease) restore() {
+	if l.parked {
+		l.parked = false
+		l.activation.resumeFixedHostCallback(l.version)
+	}
+}
+
+func dispatchFixedI32WithOwnerCleanup(pointer unsafe.Pointer, a0, a1 uint64) uint64 {
+	lease := (*fixedI32CallbackLease)(pointer)
+	a := lease.activation
+	mu := a.localNativeMu()
+	if mu == nil {
+		return a.dispatchSingleTypedScalarFixedPortal(a0, a1)
+	}
+	lease.version = a.state.nativeContextVersion.Load()
+	mu.Unlock()
+	lease.parked = true
+	result := I32(a.root.syncHosts[0].typedI32(AsI32(a0)))
+	lease.restore()
+	return result
 }
 
 func (a *hostLoopActivation) dispatchSingleTypedI32x2FixedPortal(a0, a1 uint64) uint64 {

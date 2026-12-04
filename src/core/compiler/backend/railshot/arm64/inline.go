@@ -1400,6 +1400,14 @@ func tailLoopInlineCandidate(m *wasm.Module, h []funcHints, index int, policy Co
 	if !ok || !h[index].hasTailTransfer() || policy.CompactNative || !policy.EnabledOption(optTailLoopInline) || !policy.EnabledOption(optTailSelfLoop) || len(ft.Results) > 1 || len(m.Code[index].BodyBytes) > 128 || h[index].localCount > 5 || h[index].globalCount != 0 || h[index].flags.has(hintTouchesMemory|hintUsesBulkMem|hintHasLoop|hintModuleEH) {
 		return false
 	}
+	if policy.EnabledOption(optLinearIntegerTree) && affineTailSignature(ft) {
+		self := uint32(index + m.ImportedFuncCount())
+		if _, ok := inspectAffineTailSum(m.Code[index].BodyBytes, self); ok {
+			// The standalone body uses the closed form. Inlining a tail loop
+			// here would reintroduce a native iteration for every guest call.
+			return false
+		}
+	}
 	for _, run := range m.Code[index].Locals.Runs {
 		if !wasm.EqualValType(run.Type, wasm.I32) && !wasm.EqualValType(run.Type, wasm.I64) {
 			return false

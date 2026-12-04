@@ -49,13 +49,41 @@ func TestHostInvocationBindingCountTracksNestedScopes(t *testing.T) {
 	if got := activeHostInvocationBindings.Load(); got != base+2 {
 		t.Fatalf("nested binding count = %d, want %d", got, base+2)
 	}
-	restoreSecond()
+	restoreSecond.restore()
+	restoreSecond.restore() // A cleared binding cannot restore the frame twice.
+	if got := activeHostInvocationBindings.Load(); got != base+1 {
+		t.Fatalf("binding count after repeated restore = %d, want %d", got, base+1)
+	}
 	if got := currentHostInvocationContext(ctrl, nil); got != first {
 		t.Fatalf("restored context = %+v, want %+v", got, first)
 	}
-	restoreFirst()
+	restoreFirst.restore()
 	if got := activeHostInvocationBindings.Load(); got != base {
 		t.Fatalf("binding count after restore = %d, want %d", got, base)
+	}
+}
+
+func TestHostInvocationContextRegistryReleasesIdleSurge(t *testing.T) {
+	var registry hostInvocationContextRegistry
+	const count = maxRetainedHostInvocationContexts + 1
+	// These addresses occupy one shard to force that shard above its limit.
+	for i := 1; i <= count; i++ {
+		registry.swap(uintptr(i)<<23, hostInvocationContext{id: invocationID(i)})
+	}
+	shard := registry.shard(1 << 23)
+	if !shard.resetWhenIdle {
+		t.Fatal("over-budget shard kept its old retention policy")
+	}
+	for i := 1; i < count; i++ {
+		registry.Delete(uintptr(i) << 23)
+	}
+	last := uintptr(count) << 23
+	if got, ok := registry.Load(last); !ok || got.id != count {
+		t.Fatalf("remaining binding = %+v, present = %v", got, ok)
+	}
+	registry.Delete(last)
+	if shard.entries != nil || shard.resetWhenIdle {
+		t.Fatal("empty shard retained storage after the surge")
 	}
 }
 
@@ -69,9 +97,9 @@ func TestHostLoopActivationContextNesting(t *testing.T) {
 	defer cancel()
 	inner := hostInvocationContext{id: 72, reservation: &pluginOperationReservation{}, parent: innerParent}
 	restoreOuter := bindHostInvocationContext(offHeapSlicePtr(outerFrame), outer)
-	defer restoreOuter()
+	defer restoreOuter.restore()
 	restoreInner := bindHostInvocationContext(offHeapSlicePtr(innerFrame), inner)
-	defer restoreInner()
+	defer restoreInner.restore()
 	a := hostLoopActivation{root: root, ctrl: offHeapSlicePtr(outerFrame)}
 	if got := a.context(root); got != outer {
 		t.Fatalf("outer context = %+v, want %+v", got, outer)
@@ -91,7 +119,7 @@ func TestHostLoopActivationContextNesting(t *testing.T) {
 	// A later public call can reuse the frame, but never the old Go-loop cache.
 	next := hostInvocationContext{id: 73, parent: innerParent}
 	restoreNext := bindHostInvocationContext(offHeapSlicePtr(outerFrame), next)
-	defer restoreNext()
+	defer restoreNext.restore()
 	c := hostLoopActivation{root: root, ctrl: offHeapSlicePtr(outerFrame)}
 	if got := c.context(root); got != next || a.invocation != outer {
 		t.Fatal("later invocation reused the previous loop's snapshot")
@@ -103,14 +131,14 @@ func TestHostLoopActivationDoesNotCacheCalleeAsRoot(t *testing.T) {
 	callee := &Instance{ctrl: make([]byte, 8)}
 	child := hostInvocationContext{id: 81}
 	restoreChild := bindHostInvocationContext(offHeapSlicePtr(callee.ctrl), child)
-	defer restoreChild()
+	defer restoreChild.restore()
 	a := hostLoopActivation{root: root, ctrl: offHeapSlicePtr(root.ctrl)}
 	if got := a.context(callee); got != child || !a.invocation.empty() {
 		t.Fatal("callee fallback became cached root authority")
 	}
 	parent := hostInvocationContext{id: 82, reservation: &pluginOperationReservation{}}
 	restoreParent := bindHostInvocationContext(offHeapSlicePtr(root.ctrl), parent)
-	defer restoreParent()
+	defer restoreParent.restore()
 	if got := a.context(callee); got != parent || a.invocation != parent {
 		t.Fatal("runtime root identity did not replace uncached fallback")
 	}

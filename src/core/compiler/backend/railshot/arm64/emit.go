@@ -77,6 +77,28 @@ func (f *fn) condense(node *elem, dest Reg) Reg {
 // source register can be reused when there is no target hint.
 func (f *fn) condenseConvert(node *elem, dest Reg) Reg {
 	arg0 := f.s.arg0(node)
+	// wrap_i64(shr_s(extend32_s(extend_i32_{s,u}(x)), 32)) is the
+	// sign bit of x expanded across an i32. Select that directly with one
+	// 32-bit ASR instead of emitting two extensions, a 64-bit shift and a wrap.
+	if source := f.signMaskWrapSource(node); source != nil {
+		src, owned := f.materializeRead(source)
+		result := dest
+		if result == regNone {
+			if owned {
+				result = src
+			} else {
+				result = f.allocReg(maskOf(src))
+			}
+		}
+		f.shiftImmFrom(shASR, result, src, 31, false)
+		if owned && result != src {
+			f.release(src)
+		}
+		f.stats.peep("sign-mask-wrap")
+		f.consumeBlockBelow(node)
+		f.occupy(node, result)
+		return result
+	}
 	// i32.wrap_i64(i64.extend_i32_{s,u}(x)) is exactly x's low 32 bits. Keep the
 	// i32 carrier canonical with a W-register move, but skip the otherwise useless
 	// sign/zero extension. This occurs frequently in code that widens only for an
@@ -97,6 +119,20 @@ func (f *fn) condenseConvert(node *elem, dest Reg) Reg {
 		f.consumeBlockBelow(node)
 		f.occupy(node, result)
 		return result
+	}
+
+	// A narrow sign extension reads only the low byte or halfword. Use a
+	// W-register instruction for a wrapped result and skip any preceding
+	// i32-to-i64 extension, which cannot change those input bits.
+	op := node.deferredOp()
+	if op == opWrap && arg0.isDeferred() && (arg0.deferredOp() == opSExt8 || arg0.deferredOp() == opSExt16) {
+		op, arg0 = arg0.deferredOp(), f.s.arg0(arg0)
+		f.stats.peep("narrow-extend-wrap")
+	}
+	if (op == opSExt8 || op == opSExt16) && arg0.isDeferred() &&
+		(arg0.deferredOp() == opZExt32 || arg0.deferredOp() == opSExt32) {
+		arg0 = f.s.arg0(arg0)
+		f.stats.peep("narrow-extend-source")
 	}
 
 	// Redundant zero-extend elimination: i64.extend_i32_u of a value already in
@@ -120,7 +156,7 @@ func (f *fn) condenseConvert(node *elem, dest Reg) Reg {
 	if !srcOwned {
 		f.stats.peep("convert-read")
 	}
-	switch node.deferredOp() {
+	switch op {
 	case opZExt32:
 		if cleanZExt && result == src {
 			f.stats.peep("ext-elim") // upper 32 already zero; the mov would be a no-op
@@ -146,6 +182,33 @@ func (f *fn) condenseConvert(node *elem, dest Reg) Reg {
 	return result
 }
 
+func (f *fn) signMaskWrapSource(node *elem) *elem {
+	if node.deferredOp() != opWrap || node.st.typ != mtI32 {
+		return nil
+	}
+	shift := f.s.arg0(node)
+	if !shift.isDeferred() || shift.deferredOp() != opShrS || shift.st.typ != mtI64 {
+		return nil
+	}
+	count := f.s.arg1(shift)
+	if count.elemKind() != ekValue || count.st.kind != stConst || uint64(count.st.cval)&63 != 32 {
+		return nil
+	}
+	extended := f.s.arg0(shift)
+	if !extended.isDeferred() || extended.deferredOp() != opSExt32 || extended.st.typ != mtI64 {
+		return nil
+	}
+	source := f.s.arg0(extended)
+	if source.st.typ == mtI64 && source.isDeferred() &&
+		(source.deferredOp() == opSExt32 || source.deferredOp() == opZExt32) {
+		source = f.s.arg0(source)
+	}
+	if source.st.typ != mtI32 {
+		return nil
+	}
+	return source
+}
+
 // condenseBinary handles the straight two-operand ALU ops (add/sub/and/or/xor)
 // and mul: compute the left operand into dest, then fold the right operand in
 // place (const→imm, memory→register load, reg→reg). AArch64 is three-operand, so
@@ -167,6 +230,14 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	w := node.st.typ.is64()
 	left := f.s.arg0(node)
 	right := f.s.arg1(node)
+	if node.deferredOp() == opAdd {
+		if r := f.tryIncrementIfZero(node, left, right, dest); r != regNone {
+			return r
+		}
+		if r := f.tryUnsignedDivRemSum(node, left, right, dest); r != regNone {
+			return r
+		}
+	}
 
 	// Commutative reassociation (selectInstr): if the left operand is a constant
 	// but the right is not, swap so the constant folds as an immediate rather than
@@ -195,6 +266,9 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	// local sink. Both accept a borrowed destination source, but UXTW folds the
 	// conversion too and therefore emits one instruction instead of two.
 	if node.deferredOp() == opAdd {
+		if r := f.trySignedExtendAdd(node, left, right, dest); r != regNone {
+			return r
+		}
 		if r := f.tryUxtwAdd(node, left, right, dest); r != regNone {
 			return r
 		}
@@ -464,10 +538,17 @@ func (f *fn) tryThreeOperandLocalSink(node *elem, dest Reg, left, right *elem, w
 			return false
 		}
 		// A 32-bit consumer needs only the low half of
-		// wrap(extend_i32_{s,u}(x)); when x is a borrowed pin, feed it directly
-		// to the W-form ALU. That W write canonicalizes the result for free.
+		// wrap(x). Feed a concrete x directly to the W-form ALU; its W write
+		// canonicalizes the result for free. This also covers an owned i64 result
+		// such as trunc_sat before it is released below.
 		rightArg := f.s.arg0(right)
-		if !w && right.deferredOp() == opWrap && rightArg != nil && rightArg.isDeferred() &&
+		if !w && right.deferredOp() == opWrap && rightArg != nil && rightArg.elemKind() == ekValue &&
+			(rightArg.st.kind == stReg || rightArg.st.kind == stLocalReg || rightArg.st.kind == stGlobReg) &&
+			rightArg.st.reg != dest {
+			rhs = rightArg.st.reg
+			ownedRHS = rightArg.st.kind == stReg
+			f.stats.peep("wrapped-binary-read")
+		} else if !w && right.deferredOp() == opWrap && rightArg != nil && rightArg.isDeferred() &&
 			(rightArg.deferredOp() == opZExt32 || rightArg.deferredOp() == opSExt32) {
 			inner := f.s.arg0(rightArg)
 			if inner != nil && inner.elemKind() == ekValue &&
@@ -817,6 +898,75 @@ func (f *fn) tryUxtwAdd(node, left, right *elem, dest Reg) Reg {
 	if other.elemKind() != ekValue || extArg == nil || extArg.elemKind() != ekValue {
 		return regNone
 	}
+	return f.emitExtendedAdd(node, other, extArg, dest, 0)
+}
+
+func (f *fn) trySignedExtendAdd(node, left, right *elem, dest Reg) Reg {
+	other := left
+	arg, bits := f.signedAddOperand(right)
+	if arg == nil {
+		other = right
+		arg, bits = f.signedAddOperand(left)
+	}
+	if arg == nil || !readOnlyIntegerOperand(other) || bits == 32 && !node.st.typ.is64() {
+		return regNone
+	}
+	return f.emitExtendedAdd(node, other, arg, dest, bits)
+}
+
+func (f *fn) signedAddOperand(value *elem) (*elem, uint8) {
+	if !value.isDeferred() {
+		return nil, 0
+	}
+	if value.deferredOp() == opWrap {
+		value = f.s.arg0(value)
+		if value == nil || !value.isDeferred() {
+			return nil, 0
+		}
+	}
+	var bits uint8
+	switch value.deferredOp() {
+	case opSExt8:
+		bits = 8
+	case opSExt16:
+		bits = 16
+	case opSExt32:
+		bits = 32
+	default:
+		return nil, 0
+	}
+	arg := f.s.arg0(value)
+	if arg == nil {
+		return nil, 0
+	}
+	if bits < 32 && arg.isDeferred() && (arg.deferredOp() == opZExt32 || arg.deferredOp() == opSExt32) {
+		arg = f.s.arg0(arg)
+	}
+	if readOnlyIntegerOperand(arg) {
+		return arg, bits
+	}
+	// A multiplication of concrete register or frame operands has no side
+	// effects, so it can be lowered before reading the addend.
+	if arg != nil && arg.isDeferred() && arg.deferredOp() == opMul &&
+		readOnlyIntegerOperand(f.s.arg0(arg)) && readOnlyIntegerOperand(f.s.arg1(arg)) {
+		return arg, bits
+	}
+	return nil, 0
+}
+
+func readOnlyIntegerOperand(value *elem) bool {
+	if value == nil || value.elemKind() != ekValue {
+		return false
+	}
+	switch value.st.kind {
+	case stConst, stReg, stSlot, stLocalReg, stLocalRef, stGlobReg:
+		return true
+	default:
+		return false
+	}
+}
+
+func (f *fn) emitExtendedAdd(node, other, extArg *elem, dest Reg, signedBits uint8) Reg {
 	// Read the extend source's low 32 bits in place when it's a pinned local; the
 	// extended-register add never writes its sources. Pin it across the other
 	// operand's materialization.
@@ -834,8 +984,13 @@ func (f *fn) tryUxtwAdd(node, left, right *elem, dest Reg) Reg {
 			dest = f.allocReg(0)
 		}
 	}
-	f.stats.peep("uxtw-add")
-	f.a.AddExtUXTW(dest, x, y)
+	if signedBits == 0 {
+		f.stats.peep("uxtw-add")
+		f.a.AddExtUXTW(dest, x, y)
+	} else {
+		f.stats.peep("signed-extend-add")
+		f.a.AddExtSigned(dest, x, y, signedBits, node.st.typ.is64())
+	}
 	if yOwned && y != dest {
 		f.release(y)
 	}
@@ -1166,6 +1321,31 @@ func (f *fn) rorv(d, n, m Reg, w bool) {
 	}
 }
 
+// tryIncrementIfZero folds i32.add(local, eqz(x)) into CMP and CINC. Reading
+// the accumulator from a pinned local avoids materializing it before the test.
+func (f *fn) tryIncrementIfZero(node, left, right *elem, dest Reg) Reg {
+	if node.st.typ != mtI32 || left.elemKind() != ekValue || left.st.kind != stLocalReg ||
+		!right.isDeferred() || right.deferredOp() != opEqz {
+		return regNone
+	}
+	savedPinned := f.pinned
+	accumulator := left.st.reg
+	f.pinned = f.pinned.add(accumulator)
+	tested, owned := f.materializeRead(f.s.arg0(right))
+	if dest == regNone {
+		dest = f.allocReg(maskOf(tested, accumulator))
+	}
+	f.cmpImm(tested, 0, right.st.typ.is64())
+	f.a.Csinc32(dest, accumulator, accumulator, condNE)
+	if owned && dest != tested {
+		f.release(tested)
+	}
+	f.pinned = savedPinned
+	f.consumeBlockBelow(node)
+	f.occupy(node, dest)
+	return dest
+}
+
 // condenseCompare lowers the relational ops and eqz to a CMP (or CMN for a
 // negative immediate) + Cset, producing a 0/1 i32 result. (Fusing compares
 // directly into branches is a later optimization; Phase 1 materializes the
@@ -1297,6 +1477,16 @@ func (f *fn) condenseUnary(node *elem, dest Reg) Reg {
 	// clz/ctz/popcnt read their source read-only, so a register-resident source
 	// (a pinned local or owned temp) can feed the op directly — no copy.
 	arg := f.s.arg0(node)
+	if node.deferredOp() == opPopcnt && arg.isDeferred() &&
+		(arg.deferredOp() == opRotl || arg.deferredOp() == opRotr) {
+		if source, _, _, ok := constShiftOperand(f.s, arg, node.st.typ); ok {
+			// Rotation only permutes bits, so it cannot change population count.
+			// The constant count is pure; consume the whole original tree below
+			// after reading the unrotated value normally.
+			arg = source
+			f.stats.peep("popcount-rotate-elide")
+		}
+	}
 	var src Reg
 	srcOwned := true
 	if arg.elemKind() == ekValue && (arg.st.kind == stLocalReg || arg.st.kind == stGlobReg) {

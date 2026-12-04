@@ -581,8 +581,9 @@ func (c *RuntimeConfig) WithDeferBoundsChecks(enabled bool) *RuntimeConfig {
 
 // WithFunctionWorkers sets the per-module function validation/codegen policy.
 // Zero selects the measured adaptive policy, one forces the serial fast path,
-// and N > 1 forces at most N workers (still capped by GOMAXPROCS and local-
-// function count). Negative values are rejected by Validate.
+// and N > 1 forces at most N workers, capped by the local-function count
+// and GOMAXPROCS. ARM64 TinyGo builds with -scheduler=threads use the
+// available CPU count in place of GOMAXPROCS. Validate rejects negative values.
 func (c *RuntimeConfig) WithFunctionWorkers(workers int) *RuntimeConfig {
 	n := *c
 	n.functionWorkers = workers

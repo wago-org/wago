@@ -21,13 +21,13 @@ func TestScopedLoopConstLeaseRestoresOuterCache(t *testing.T) {
 		t.Fatal("function-wide cache admitted across calls")
 	}
 	outer := ctrlFrame{kind: cfLoop, flags: ctrlLoopCallFree | 1<<12}
-	f.preloadScopedLoopConsts(&outer)
+	f.preloadScopedLoopConsts(&outer, false)
 	if !outer.has(ctrlLoopConstScope) || f.iconstN != 1 {
 		t.Fatal("missing outer lease")
 	}
 	outerReg := f.iconsts[0].reg
 	inner := ctrlFrame{kind: cfLoop, flags: ctrlLoopCallFree | 2<<12}
-	f.preloadScopedLoopConsts(&inner)
+	f.preloadScopedLoopConsts(&inner, false)
 	if !inner.has(ctrlLoopConstScope) || f.iconstN != 2 {
 		t.Fatal("missing nested lease")
 	}
@@ -53,9 +53,24 @@ func TestScopedLoopConstRequiresCallFreeProof(t *testing.T) {
 	h := funcHintView{loopIntConstCount: 1, loopIntConstTypes: 1, loopIntConst: [4]int64{0x1234567}}
 	f := fn{a: &a64.Asm{}, scopedConstHints: scopedConstHintsFrom(&h), policy: currentCodegenPolicy()}
 	fr := ctrlFrame{kind: cfLoop, flags: 1 << 12}
-	f.preloadScopedLoopConsts(&fr)
+	f.preloadScopedLoopConsts(&fr, false)
 	if f.iconstN != 0 || fr.flags>>12 != 0 {
 		t.Fatal("cache admitted without call-free proof")
+	}
+}
+
+func TestScopedLoopCallSafeConstRegisterSet(t *testing.T) {
+	h := funcHintView{loopIntConstCount: 1, loopIntConstTypes: 2, loopIntConst: [4]int64{0x123456789abcdef}}
+	f := fn{a: &a64.Asm{}, policy: currentCodegenPolicy()}
+	f.reserved = maskOf(X25, X24, X23, X27)
+	f.reserveLoopIntConsts(&h, true, true)
+	if f.iconstN != 0 {
+		t.Fatalf("call-safe lease fell through to caller-clobbered register %d", f.iconsts[0].reg)
+	}
+	f.reserved = f.reserved.remove(X23)
+	f.reserveLoopIntConsts(&h, true, true)
+	if f.iconstN != 1 || f.iconsts[0].reg != X23 {
+		t.Fatalf("call-safe lease register = %d, want X23", f.iconsts[0].reg)
 	}
 }
 func TestScopedLoopConstConsumerDoesNotAdvanceReader(t *testing.T) {

@@ -21,6 +21,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/wago-org/wago/internal/functionworkers"
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/codegen"
@@ -297,12 +298,15 @@ type fn struct {
 	// denominator, where an extra code-memory dependency is slower than overlapped
 	// integer-pipeline materialization on Apple silicon.
 	suppressFloatLiteral bool
-	// immutableLocalTable proves every non-null table-0 entry targets this module,
-	// so call_indirect can enter it directly through the internal register ABI.
-	immutableLocalTable bool
-	immutableTableType  uint64
-	immutableTableTyped bool
-	monomorphicTarget   int
+	// immutableLocalTable proves table 0 is module-owned and immutable.
+	// immutablePreparedTable additionally proves every initialized non-null entry
+	// is a local ref.func that can use the prepared internal register ABI.
+	immutableLocalTable      bool
+	immutablePreparedTable   bool
+	immutablePreparedTargets []uint64
+	immutableTableType       uint64
+	immutableTableTyped      bool
+	monomorphicTarget        int
 
 	// preserveCallerPins marks a simple register-ABI leaf whose internal entry
 	// promises not to clobber the caller's pinned-local registers.  Direct callers
@@ -496,6 +500,9 @@ type fn struct {
 	nativeDeadArrayBytes      uint32
 	nativeArrayHelper         uint32
 	nativeArrayType           uint32
+	nativeStructType          uint32
+	nativeStructAllocation    uint32
+	nativeStructField         uint32
 	nativeDeadStructType      uint32
 	nativeDeadStructBatchType uint32
 	nativeDeadArrayBatchBytes uint32
@@ -1318,6 +1325,7 @@ type workerState struct {
 	scratch            *scratch
 	scratchStats       shared.WorkerScratchStats
 	arena              []byte
+	staging            *coreruntime.CodeBuffer
 	relocs             []callReloc
 }
 
@@ -1486,7 +1494,7 @@ func immutablePreparedTableTargets(m *wasm.Module, table immutableTableHint) ([]
 	targets := make([]uint64, (len(m.Code)+63)/64)
 	addExpr := func(expr wasm.Expr) bool {
 		e, err := wasm.ParseElementExpr(expr)
-		if err != nil {
+		if err != nil || e.HasGlobal {
 			return false
 		}
 		if e.Null {
@@ -1530,6 +1538,48 @@ func immutablePreparedTableTargets(m *wasm.Module, table immutableTableHint) ([]
 		}
 	}
 	return targets, true
+}
+
+// immutablePreparedTableTypePreservesPins proves that every possible non-null
+// target accepted by one call_indirect signature uses the caller-pin-preserving
+// internal ABI. Targets of other table signatures cannot pass the ordinary
+// dynamic type check and therefore do not constrain this call site.
+func immutablePreparedTableTypePreservesPins(m *wasm.Module, targets []uint64, hints []funcHints, typeIdx uint32) bool {
+	if targets == nil {
+		return false
+	}
+	key, ok := m.StructuralTypeKeyChecked(typeIdx)
+	if !ok {
+		return false
+	}
+	accepted := []uint64{key}
+	if target, subtype := m.TypeSubType(typeIdx); subtype && !target.Final {
+		subtypes, _ := m.FunctionSubtypeTypeIndexes(typeIdx)
+		for _, subtypeIdx := range subtypes {
+			if candidate, valid := m.StructuralTypeKeyChecked(subtypeIdx); valid && candidate != key {
+				accepted = append(accepted, candidate)
+			}
+		}
+	}
+	for target := range hints {
+		if !directPreparedMarked(targets, target) {
+			continue
+		}
+		declared, valid := m.FuncTypeIndex(uint32(m.ImportedFuncCount() + target))
+		if !valid {
+			return false
+		}
+		candidate, valid := m.StructuralTypeKeyChecked(declared.Index)
+		if !valid {
+			return false
+		}
+		for _, acceptedKey := range accepted {
+			if candidate == acceptedKey && !hints[target].flags.has(hintPreservesCallerPins) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func countHostAdapters(adapters []bool) int {
@@ -1758,7 +1808,7 @@ type CompileOptions struct {
 
 	// Workers forces the maximum number of per-function compiler workers.
 	// Values <= 1 retain the exact serial fast path. Values > 1 are capped by
-	// runtime.GOMAXPROCS(0) and the module's local-function count.
+	// the scheduler's available parallelism and the module's local-function count.
 	Workers int
 	// DeferCodeMapping retains native bytes on the Go heap until the first
 	// instance needs executable code. Public compilation uses this to avoid an
@@ -1936,7 +1986,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	// P6.1 elision is on unless disabled per-compile (opts) or globally (env).
 	boundsFacts := policy.EnabledOption(optBoundsFacts) && !opts.NoBoundsFacts
 	n := len(m.Code)
-	workers := shared.ResolveWorkers(opts.Workers, n, runtime.GOMAXPROCS(0))
+	workers := shared.ResolveWorkers(opts.Workers, n, functionworkers.Limit())
 	entry, internalEntry := shared.ModuleEntries(n)
 	importedFuncs := m.ImportedFuncCount()
 	nGlobals := m.GlobalCount()
@@ -2319,7 +2369,7 @@ func (f *fn) loopInterruptible() bool {
 // Keep the full proof workspace out of the ordinary module compiler's stack.
 // Only prospective self-tail physical leaves need this state.
 func proveSelfTailCallerPins(m *wasm.Module, ft *wasm.CompType, i int, opts *CompileOptions, h funcHints, policy CodegenPolicy, classifier wasm.ModuleInstructionClassifier, immutableTable immutableTableHint) bool {
-	proof := fn{m: m, ft: ft, traceFuncIdx: uint32(i + m.ImportedFuncCount()), policy: policy, classifier: classifier, interruptible: opts.Interruptible, moduleEH: h.flags.has(hintModuleEH), gcFrameRoots: opts.GCFrameRoots.Function(i), customInstructions: opts.CustomInstructions, immutableLocalTable: immutableTable.local, immutableTableTyped: immutableTable.typed, immutableTableType: immutableTable.typeKey, monomorphicTarget: immutableTable.monomorphicTarget}
+	proof := fn{m: m, ft: ft, traceFuncIdx: uint32(i + m.ImportedFuncCount()), policy: policy, classifier: classifier, interruptible: opts.Interruptible, moduleEH: h.flags.has(hintModuleEH), gcFrameRoots: opts.GCFrameRoots.Function(i), customInstructions: opts.CustomInstructions, immutableLocalTable: immutableTable.local, immutablePreparedTable: immutableTable.preparedLocal, immutableTableTyped: immutableTable.typed, immutableTableType: immutableTable.typeKey, monomorphicTarget: immutableTable.monomorphicTarget}
 	return proof.onlySelfTailTransfers(m.Code[i].BodyBytes)
 }
 
@@ -2354,6 +2404,18 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	}
 	states := make([]workerState, workers)
 	arenaCap := (codeCap + workers - 1) / workers
+	// TinyGo's conservative collector scans native bytes held on the heap.
+	// Worker mappings contain only temporary, non-executable code.
+	mapWorkerCode := runtime.Compiler == "tinygo" && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") && arenaCap >= 64<<10
+	if mapWorkerCode {
+		defer func() {
+			for i := range states {
+				if staging := states[i].staging; staging != nil {
+					_ = staging.Close()
+				}
+			}
+		}()
+	}
 	expandedLowering := expandedStackLowering(opts)
 	stackCap := workerStackArenaCap(m, allHints, inlineTargets, expandedLowering)
 	ctrlCap := workerControlFrameCap(m, allHints)
@@ -2364,7 +2426,13 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	var pressureOnce sync.Once
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints, immutableTable)
 	for i := range states {
-		states[i] = workerState{scratch: newCompileScratch(stackCap), arena: make([]byte, 0, arenaCap)}
+		states[i].scratch = newCompileScratch(stackCap)
+		if mapWorkerCode {
+			states[i].staging, _ = coreruntime.NewStagingCodeBuffer(arenaCap)
+		}
+		if states[i].staging == nil {
+			states[i].arena = make([]byte, 0, arenaCap)
+		}
 		states[i].scratch.mappedOperands = mappedOperands
 		if regallocCheckEnabled {
 			shared.PrepareSourceWorker(&states[i].scratch.scalar, i, workers)
@@ -2413,6 +2481,14 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 				continue
 			}
 			layoutFlags := boolFlag(hostAdapters[i], layoutHostAdapter) | boolFlag(allHints[i].flags.has(hintHasLoop), layoutHasLoop) | boolFlag(allHints[i].flags.has(hintHasCall), layoutHasCall) | boolFlag(allHints[i].flags.has(hintCallsSelf), layoutCallsSelf)
+			if mapWorkerCode && ws.staging != nil {
+				tail, err := ws.staging.AppendTail(asmCapForBody(len(m.Code[i].BodyBytes)))
+				if err != nil {
+					work.failures.Record(i, err)
+					return
+				}
+				ws.scratch.asm.B = tail
+			}
 			hints := hintSidecar.viewAt(allHints[i], i)
 			fnCode, rl, internalOff, err := compileFunc(m, opts.Codegen.Module.GCTypeLayouts, i, hostAdapters[i], guardMode, boundsFacts, opts.Interruptible, modGlobals, &hints, immutableTable, opts.ImportBindings, opts.SyncHostCalls, opts.SyncHostSlots, opts.GCTypeSubtypingRefTest, opts.GCStructHelpers, opts.GCArrayHelpers, opts.GCFrameRoots.Function(i), opts.CustomInstructions, st, inlineTargets, allHints, policy, ws.scratch)
 			if err != nil {
@@ -2441,7 +2517,17 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 			layoutFlags |= boolFlag(ws.scratch.directPrepared, layoutDirectPrepared)
 			layoutFlags |= boolFlag(ws.scratch.directPreparedLight, layoutDirectPreparedLight)
 			layoutFlags |= boolFlag(ws.scratch.directPreparedBounded, layoutDirectPreparedBounded)
-			ws.arena = append(ws.arena, fnCode...)
+			if !mapWorkerCode || ws.staging == nil {
+				ws.arena = append(ws.arena, fnCode...)
+			} else {
+				if !ws.staging.CommitTail(fnCode) {
+					if err := ws.staging.Append(fnCode); err != nil {
+						work.failures.Record(i, err)
+						return
+					}
+				}
+				ws.arena = ws.staging.Bytes()
+			}
 			if ws.scratch.fnState.gcI31Induction {
 				if ws.gcI31Inductions == nil {
 					ws.gcI31Inductions = make(map[int]bool)
@@ -3280,12 +3366,17 @@ func computeImmutableTableHint(m *wasm.Module, allHints []funcHints, policy Code
 	}
 	if immutableLocalTable {
 		tableType, tableTyped := immutableLocalTableTypeWithPolicy(m, policy)
-		return immutableTableHint{
+		hint := immutableTableHint{
 			local:             true,
 			typeKey:           tableType,
 			typed:             tableTyped,
-			monomorphicTarget: immutableLocalTableTarget(m),
+			monomorphicTarget: -1,
 		}
+		hint.preparedTargets, hint.preparedLocal = immutablePreparedTableTargets(m, hint)
+		if hint.preparedLocal {
+			hint.monomorphicTarget = immutableLocalTableTarget(m)
+		}
+		return hint
 	}
 	return immutableTableHint{monomorphicTarget: -1}
 }
@@ -3302,7 +3393,7 @@ func immutableLocalTableTarget(m *wasm.Module) int {
 	// initializer we cannot prove disqualifies the direct-call specialization.
 	if len(m.Tables) == 1 && m.Tables[0].Init != nil {
 		ee, err := wasm.ParseElementExpr(*m.Tables[0].Init)
-		if err != nil {
+		if err != nil || ee.HasGlobal {
 			return -1
 		}
 		if !ee.Null {
@@ -3684,7 +3775,8 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.moduleEH = hints.flags.has(hintModuleEH)
 	f.regMerge = policy.EnabledOption(optRegMerge)
 	f.globalCellReg, f.memSizeReg, f.memLimitReg, f.trapCellReg = regNone, regNone, regNone, regNone
-	f.immutableLocalTable, f.immutableTableType, f.immutableTableTyped = immutableTable.local, immutableTable.typeKey, immutableTable.typed
+	f.immutableLocalTable, f.immutablePreparedTable, f.immutableTableType, f.immutableTableTyped = immutableTable.local, immutableTable.preparedLocal, immutableTable.typeKey, immutableTable.typed
+	f.immutablePreparedTargets = immutableTable.preparedTargets
 	f.monomorphicTarget = immutableTable.monomorphicTarget
 	f.importBindings = importBindings
 	f.stagedTailDescriptors = true
@@ -4022,9 +4114,17 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	}
 	// Cache immutable instance dispatch metadata in an otherwise
 	// unused callee-saved register. Admit only import-only scalar call graphs.
-	if f.opt(optNativeLeafHost) && syncHostCalls && hints.flags.has(hintCallsImport) && hints.flags.has(hintHasLoopCall) && !hints.flags.has(hintHasNonDirectCall|hintModuleEH) && len(modGlobals) == 0 && m.GlobalCount() == 0 && len(customInstructions) == 0 && len(gcTypeLayouts) == 0 && len(inlinedCallees) == 0 {
+	fixedShared := !guardMode && len(m.Memories) == 1 && mt0.Shared && !mt0.Limits.Addr64 && mt0.Limits.HasMax && mt0.Limits.Min == mt0.Limits.Max
+	nativeLeaf := f.opt(optNativeLeafHost)
+	fixedSharedGo := false
+	if fixedShared && m.ImportedFuncCount() == 1 && f.opt(optDirectGoHostImport) && os.Getenv("WAGO_ARM64_FIXED_SHARED_GOCALL") != "0" {
+		if sig, ok := m.ImportFuncType(0); ok {
+			fixedSharedGo = len(sig.Params) == 1 && sig.Params[0] == wasm.I32 && len(sig.Results) == 1 && sig.Results[0] == wasm.I32
+		}
+	}
+	if (nativeLeaf || fixedSharedGo) && syncHostCalls && hints.flags.has(hintCallsImport) && hints.flags.has(hintHasLoopCall) && !hints.flags.has(hintHasNonDirectCall|hintModuleEH) && len(modGlobals) == 0 && m.GlobalCount() == 0 && len(customInstructions) == 0 && len(gcTypeLayouts) == 0 && len(inlinedCallees) == 0 {
 		proof := shared.BoundedHostSegments(c.BodyBytes, uint32(m.ImportedFuncCount()))
-		if !proof && !guardMode && len(m.Memories) == 1 && mt0.Shared && !mt0.Limits.Addr64 && mt0.Limits.HasMax && mt0.Limits.Min == mt0.Limits.Max {
+		if !proof && fixedShared {
 			proof, _ = shared.BoundedFixedSharedHostSegments(c.BodyBytes, uint32(m.ImportedFuncCount()), 0)
 		}
 		used := 0
@@ -4052,7 +4152,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 			gpPool = withoutReg(gpPool, X25)
 			f.reserved = f.reserved.add(X25)
 			f.stats.peep("import-dispatch-cache")
-			if used < remainingPins && !f.reserved.has(X24) && (len(m.Memories) == 0 || f.threadedMemory0 && os.Getenv("WAGO_ARM64_SHARED_IMPORT_VARIANT") != "0") && regABI && os.Getenv("WAGO_ARM64_NATIVE_IMPORT_VARIANT") != "0" && os.Getenv("WAGO_ARM64_NATIVE_IMPORT_TARGET_CACHE") != "0" && nativeI32ImportAliases(m) && f.nativeImportVariantEligible(c.BodyBytes) {
+			if nativeLeaf && used < remainingPins && !f.reserved.has(X24) && (len(m.Memories) == 0 || f.threadedMemory0 && os.Getenv("WAGO_ARM64_SHARED_IMPORT_VARIANT") != "0") && regABI && os.Getenv("WAGO_ARM64_NATIVE_IMPORT_VARIANT") != "0" && os.Getenv("WAGO_ARM64_NATIVE_IMPORT_TARGET_CACHE") != "0" && nativeI32ImportAliases(m) && f.nativeImportVariantEligible(c.BodyBytes) {
 				f.cacheNativeImportTarget = true
 				gpPool = withoutReg(gpPool, X24)
 				f.reserved = f.reserved.add(X24)
@@ -4317,6 +4417,13 @@ func preservesCallerPins(ft *wasm.CompType, nLocals int, h funcHints) bool {
 		return false
 	}
 	return true
+}
+
+// callerPinPreservedReg matches the register reservation installed for a
+// preservesCallerPins callee. Keep admission and regalloc checking on this one
+// definition so a future ABI change cannot silently widen a cross-call lease.
+func callerPinPreservedReg(reg Reg) bool {
+	return reg >= X19 && reg <= X25 || reg == X27 || reg >= X8 && reg <= X11 || reg == mergeReg
 }
 
 // finalizeStats fills the per-function size counters from final compiler state

@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	goruntime "runtime"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	coreruntime "github.com/wago-org/wago/src/core/runtime"
@@ -294,7 +295,13 @@ func (in *Instance) syncGenericGCGlobalRootsLocked(public *gcPublicState) error 
 }
 
 func (in *Instance) collectGenericGCAtBoundary() error {
-	if in == nil || in.gc == nil || in.c == nil || !in.c.genericGCBoundaryCollectionSafe() {
+	if in == nil || in.gc == nil || in.c == nil {
+		return nil
+	}
+	if goruntime.GOARCH == "arm64" {
+		in.gc.BeginNativeAllocationSequence()
+	}
+	if !in.c.genericGCBoundaryCollectionSafe() {
 		return nil
 	}
 	// Exact native roots permit allocation-pressure and stress collections.

@@ -54,6 +54,7 @@ func detachedNumericDispatchCaller(context unsafe.Pointer, args, results []uint6
 	generation, parent := scope.beginGeneration(invocation.parent)
 	caller := instanceHostModule{in: a.root, scope: scope, generation: generation, parentGeneration: parent,
 		invocationID: invocation.id, reservation: invocation.reservation, exact: binding.exact}
+	scope.bindReentryOwner(generation, invocation.parent, invocation.reentryOwner)
 	defer scope.end(generation, parent)
 	binding.fn.(CallerHostCallFunc)(Caller{instanceHostModule: caller}, HostCall{
 		params: compactHostSlots(args), results: compactHostSlots(results), sig: binding.sig, exact: binding.exact,

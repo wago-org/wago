@@ -76,7 +76,7 @@ func (in *Instance) callCachedBoundedMultiHost(entry uintptr, layout *boundedMul
 	defer recoverNativeSyncPanic(&err)
 	if activeHostInvocationBindings.Load() != 0 {
 		restore := bindHostInvocationParent(in, nil)
-		defer restore()
+		defer restore.restore()
 	}
 	state := in.ensurePluginState()
 	if !reuse {
@@ -124,6 +124,7 @@ func (a *hostLoopActivation) dispatchBoundedMultiHostView(args, results []uint64
 		scope := &a.state.hostScope
 		generation, parent := scope.beginGeneration(invocation.parent)
 		caller := instanceHostModule{in: a.root, scope: scope, generation: generation, parentGeneration: parent, invocationID: invocation.id, reservation: invocation.reservation, exact: binding.exact}
+		scope.bindReentryOwner(generation, invocation.parent, invocation.reentryOwner)
 		defer scope.end(generation, parent)
 		fn(Caller{instanceHostModule: caller}, HostCall{params: compactHostSlots(args), results: compactHostSlots(results), sig: binding.sig, exact: binding.exact})
 		return

@@ -455,13 +455,15 @@ func (in *Instance) finishTerminalClose(state *instanceCloseState) {
 			}); err != nil {
 				errs = append(errs, err)
 			}
+		} else {
+			// A managed waiter can release its import owners immediately after
+			// terminal close. Run the eligible physical cleanup before waking it.
+			if err := callShutdownSafely("finalize managed instance", in.referenceLifetime().finalize); err != nil {
+				errs = append(errs, err)
+			}
 		}
 		state.terminalResult = errors.Join(errs...)
 		managed.completeTerminalClose(detached, state)
-		if terminalOwnsCollection {
-			return
-		}
-		in.referenceLifetime().finalize()
 		return
 	}
 	in.lifeMu.Unlock()

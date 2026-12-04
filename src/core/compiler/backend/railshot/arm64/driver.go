@@ -23,8 +23,23 @@ import (
 // local/ALU subset needed to prove the pipeline end-to-end.
 func (f *fn) body(code []byte) error {
 	// Check necessary shape/helper conditions before entering cold recognizers.
-	if len(code) >= 2 && code[0] == 0x03 && code[1] == 0x40 && f.gcI31Reduction(code) {
-		return f.emitGCI31Reduction()
+	if len(code) >= 2 && code[0] == 0x03 && code[1] == 0x40 {
+		if plan, ok := f.planAffineSum(code[2:]); ok {
+			return f.emitAffineSum(plan, false)
+		}
+		if f.gcArrayHelpers {
+			if plan, ok := f.planGCArraySum(code[2:]); ok {
+				f.emitGCArraySum(plan)
+			}
+		}
+		if f.gcI31Reduction(code) {
+			return f.emitGCI31Reduction()
+		}
+	}
+	if len(code) >= 2 && code[0] == 0x20 && code[1] == 0 {
+		if plan, ok := f.planAffineTailSum(code); ok {
+			return f.emitAffineSum(plan, true)
+		}
 	}
 	if f.gcStructHelpers {
 		if typeIndex, ok := f.gcStructReduction(code); ok {
@@ -623,13 +638,21 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 		}
 		f.fneg(false)
 	case 0x8d:
-		f.fround(false, roundCeil)
+		if !f.tryRoundedF32ToU32(r, roundCeil) {
+			f.fround(false, roundCeil)
+		}
 	case 0x8e:
-		f.fround(false, roundFloor)
+		if !f.tryRoundedF32ToU32(r, roundFloor) {
+			f.fround(false, roundFloor)
+		}
 	case 0x8f:
-		f.fround(false, roundTrunc)
+		if !f.tryRoundedF32ToU32(r, roundTrunc) {
+			f.fround(false, roundTrunc)
+		}
 	case 0x90:
-		f.fround(false, roundNearest)
+		if !f.tryRoundedF32ToU32(r, roundNearest) {
+			f.fround(false, roundNearest)
+		}
 	case 0x91:
 		f.fsqrt(false)
 	case 0x92:
@@ -742,21 +765,23 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 	case 0xb2:
 		f.i2f(false, false) // f32.convert_i32_s
 	case 0xb3:
-		f.i2fU(false, false) // f32.convert_i32_u
+		f.i2fU(r, false, false) // f32.convert_i32_u
 	case 0xb4:
 		f.i2f(false, true) // f32.convert_i64_s
 	case 0xb5:
-		f.i2fU(false, true) // f32.convert_i64_u
+		f.i2fU(r, false, true) // f32.convert_i64_u
 	case 0xb6:
 		f.fdemote() // f32.demote_f64
 	case 0xb7:
 		f.i2f(true, false) // f64.convert_i32_s
 	case 0xb8:
-		f.i2fU(true, false) // f64.convert_i32_u
+		if !f.tryFoldUnsignedSqrtSquare(r) && !f.tryExactUnsignedScale(r) {
+			f.i2fU(r, true, false) // f64.convert_i32_u
+		}
 	case 0xb9:
 		f.i2f(true, true) // f64.convert_i64_s
 	case 0xba:
-		f.i2fU(true, true) // f64.convert_i64_u
+		f.i2fU(r, true, true) // f64.convert_i64_u
 	case 0xbb:
 		f.fpromote() // f64.promote_f32
 
@@ -773,7 +798,7 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 	case 0xd0: // ref.null
 		return f.refNull(r)
 	case 0xd1: // ref.is_null
-		f.refIsNull()
+		f.pushUnOp(opEqz, mtI64)
 	case 0xd2: // ref.func
 		return f.refFunc(r)
 	case 0xd3: // ref.eq

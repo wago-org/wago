@@ -103,7 +103,7 @@ func TestScalarCounterProofRejectsReadsAndAmbiguity(t *testing.T) {
 		if words[0] == 0x6b0100bf {
 			exit = 1
 		}
-		if f.unrollScalarCounter(0, words, exit, nil) {
+		if f.unrollScalarCounter(0, 0, words, exit, nil) {
 			t.Fatalf("unsafe counter admitted: %x", words)
 		}
 		if len(f.a.B) != 0 {

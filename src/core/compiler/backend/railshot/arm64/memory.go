@@ -147,6 +147,10 @@ func (f *fn) emitTrapUnwind() {
 	f.a.Ret()
 }
 
+// A loop poll contains the trap cell load, a CBNZ, and either a pointer
+// load or padding. Scalar loop rewrites leave these instructions in place.
+const loopInterruptCheckBytes = 12
+
 // emitInterruptCheck polls the invocation trap cell at bounded native safe
 // points. A context watcher writes TrapInterrupted there; the ordinary cold trap
 // path then unwinds the complete wasm call tree.
@@ -154,6 +158,7 @@ func (f *fn) emitInterruptCheck(preserveLayout bool) {
 	if !f.interruptible {
 		return
 	}
+	start := f.a.Len()
 	cell := X16
 	if f.trapCellReg != regNone {
 		cell = f.trapCellReg
@@ -167,6 +172,9 @@ func (f *fn) emitInterruptCheck(preserveLayout bool) {
 		// Replacing the dependent pointer load with a NOP isolates the latency win
 		// from fetch-block phase changes in unrelated functions.
 		f.a.Nop()
+	}
+	if preserveLayout && !f.a.ReserveBranch19 && f.a.Len()-start != loopInterruptCheckBytes {
+		panic("arm64: unexpected loop interrupt check size")
 	}
 }
 
@@ -789,12 +797,16 @@ func (f *fn) memAddrAt(memoryIndex uint32, off uint64, size int) (base, ea Reg, 
 		ea, eaOwned, borrow, disp = f.memAddr(off, size, true, 0, f.guardMode)
 		return linMemReg, ea, false, eaOwned, borrow, disp
 	}
-	base, ea, disp = f.indexedMemAddr(memoryIndex, off, size)
-	return base, ea, true, true, -1, disp
+	base, ea, disp = f.indexedMemAddr(memoryIndex, off, size, true)
+	return base, ea, base != f.cachedSharedMemoryBase(), true, -1, disp
 }
 
-func (f *fn) indexedMemAddr(memoryIndex uint32, off uint64, size int) (base, ea Reg, disp int32) {
+// Indexed memory zero can borrow its permanently reserved shared backing
+// register. Other bases are allocator-owned. Releasing a reserved base is a
+// no-op because it never has a stack owner.
+func (f *fn) indexedMemAddr(memoryIndex uint32, off uint64, size int, borrowSharedBase bool) (base, ea Reg, disp int32) {
 	minimumAccess := f.minimumMemoryAccess(memoryIndex, off, size)
+	address64 := f.memoryAddr64(memoryIndex)
 	f.materializePendingTraps()
 	addressScope := f.shiftedALUAddress
 	f.shiftedALUAddress = true
@@ -802,20 +814,25 @@ func (f *fn) indexedMemAddr(memoryIndex uint32, off uint64, size int) (base, ea 
 	f.shiftedALUAddress = addressScope
 	loadDefinedLocal := f.loadDefinedAddressLocal(e)
 	ea = f.materialize(e)
-	if !f.memoryAddr64(memoryIndex) && (!e.st.valueFacts().has(factUpper32Zero) || loadDefinedLocal) {
+	if !address64 && (!e.st.valueFacts().has(factUpper32Zero) || loadDefinedLocal) {
 		f.a.MovReg32(ea, ea)
 		if loadDefinedLocal && e.st.valueFacts().has(factUpper32Zero) {
 			f.stats.peep("memory-address-load-rename")
 		}
-	} else if !f.memoryAddr64(memoryIndex) {
+	} else if !address64 {
 		f.stats.peep("memory-address-zext-elim")
 		f.phasePadWords++
 	}
 	disp = 0
-	if off != 0 {
+	// A memory32 operand and offset cannot overflow a 64-bit effective
+	// address. Preserve the carry checks for memory64 and wide offsets.
+	checkCarry := address64 || off > uint64(^uint32(0))
+	if off != 0 && !checkCarry && off <= 0xfff {
+		f.a.AddImm64(ea, ea, uint32(off))
+	} else if off != 0 {
 		t := f.allocReg(maskOf(ea))
 		f.a.MovImm64(t, off)
-		if minimumAccess {
+		if minimumAccess || !checkCarry {
 			f.a.Add64(ea, ea, t)
 		} else {
 			f.a.Adds64(ea, ea, t)
@@ -823,11 +840,18 @@ func (f *fn) indexedMemAddr(memoryIndex uint32, off uint64, size int) (base, ea 
 		}
 		f.release(t)
 	}
-	if minimumAccess {
+	base = regNone
+	if memoryIndex == 0 {
+		base = f.cachedSharedMemoryBase()
+	}
+	if base != regNone && !borrowSharedBase {
+		cached := base
 		base = f.allocReg(maskOf(ea))
-		if memoryIndex == 0 && f.cachedSharedMemoryBase() != regNone {
-			f.a.MovReg64(base, f.cachedSharedMemoryBase())
-		} else {
+		f.a.MovReg64(base, cached)
+	}
+	if minimumAccess {
+		if base == regNone {
+			base = f.allocReg(maskOf(ea))
 			f.ld64(base, linMemReg, -int32(offMemoryDirPtr))
 			entry := f.memoryDirectoryEntry(base, memoryIndex)
 			f.ld64(base, base, entry+abi.MemoryDirBaseOffset)
@@ -838,9 +862,7 @@ func (f *fn) indexedMemAddr(memoryIndex uint32, off uint64, size int) (base, ea 
 	f.pinned = f.pinned.add(ea)
 	dir := regNone
 	mb := regNone
-	if memoryIndex == 0 && f.cachedSharedMemoryBase() != regNone {
-		base = f.allocReg(maskOf(ea))
-		f.a.MovReg64(base, f.cachedSharedMemoryBase())
+	if base != regNone {
 		mb = f.allocReg(maskOf(ea, base))
 		f.loadSharedMemoryBytes(mb, base)
 	} else {
@@ -857,9 +879,13 @@ func (f *fn) indexedMemAddr(memoryIndex uint32, off uint64, size int) (base, ea 
 		}
 	}
 	end := f.allocReg(maskOf(ea, dir, mb, base))
-	f.a.MovImm64(end, uint64(size))
-	f.a.Adds64(end, ea, end)
-	f.trapIf(condAE, trapMemOOB)
+	if checkCarry {
+		f.a.MovImm64(end, uint64(size))
+		f.a.Adds64(end, ea, end)
+		f.trapIf(condAE, trapMemOOB)
+	} else {
+		f.a.AddImm64(end, ea, uint32(size))
+	}
 	f.cmpRR(end, mb, true)
 	f.trapIf(condA, trapMemOOB)
 	f.release(end)
@@ -1148,7 +1174,7 @@ func (f *fn) memLoad(r *wasm.Reader, size int, signed, wide bool) error {
 	}
 	if memoryIndex != 0 || f.threadedMemory0 {
 		f.invalidateStoreForward()
-		base, ea, disp := f.indexedMemAddr(memoryIndex, off, size)
+		base, ea, disp := f.indexedMemAddr(memoryIndex, off, size, true)
 		out := f.allocReg(maskOf(base, ea))
 		f.a.LoadIdx(out, base, ea, disp, size, signed, wide)
 		f.release(base)
@@ -1291,10 +1317,10 @@ func (f *fn) memStore(r *wasm.Reader, size int) error {
 		f.invalidateStoreForward()
 		stored := f.popValue()
 		typ := stored.st.typ
-		value := f.materialize(stored)
+		value, owned := f.materializeRead(stored)
 		f.pinned = f.pinned.add(value)
-		loadEnd, forward := f.inspectFixedSharedStoredLoad(r, memoryIndex, off, size, typ)
-		base, ea, disp := f.indexedMemAddr(memoryIndex, off, size)
+		loadEnd, forward := f.inspectIndexedStoredLoad(r, memoryIndex, off, size, typ)
+		base, ea, disp := f.indexedMemAddr(memoryIndex, off, size, true)
 		f.a.StoreIdx(base, ea, value, disp, size)
 		f.release(base)
 		f.release(ea)
@@ -1303,10 +1329,24 @@ func (f *fn) memStore(r *wasm.Reader, size int) error {
 			if err := r.JumpTo(loadEnd); err != nil {
 				return err
 			}
-			f.a.MovReg32(value, value)
-			f.pushReg(value, typ)
-			f.stats.peep("fixed-shared-store-load-fwd")
-		} else {
+			if owned {
+				if !stored.st.valueFacts().has(factUpper32Zero) {
+					f.a.MovReg32(value, value)
+				}
+				result := f.pushReg(value, typ)
+				result.st.setValueFacts(factUpper32Zero)
+			} else {
+				// The stack borrow snapshots the value if the local or global
+				// changes before its next use.
+				f.pushValue(stored.st)
+				f.stats.peep("indexed-store-load-borrow")
+			}
+			if memoryIndex == 0 {
+				f.stats.peep("fixed-shared-store-load-fwd")
+			} else {
+				f.stats.peep("indexed-store-load-fwd")
+			}
+		} else if owned {
 			f.release(value)
 		}
 		return nil
@@ -1372,13 +1412,42 @@ func (f *fn) memStore(r *wasm.Reader, size int) error {
 	// Both the value and the address are immediate read-only uses here, so a
 	// pinned local feeds the store in place — no copy (nothing between the reads
 	// and the StoreIdx can write a local).
-	value := f.popValue()
+	top := f.s.back()
+	vtyp := top.st.typ
+	address64 := f.memoryAddr64(0)
+	var loadEnd int
+	var forwardedLoad byte
+	// An immediately repeated pure address cannot observe or change memory. The
+	// successful store proves the identical load span in bounds, including in
+	// guard mode, so forward the stored i32 value instead of evaluating the
+	// address twice and reading it back. Unlike the longer-lived local-address
+	// window below, this does not retain state across an instruction.
+	if size <= 4 &&
+		vtyp == mtI32 &&
+		f.opt(optStoreForward) &&
+		len(f.customInstructions) == 0 &&
+		!(profileEnabled && f.stats != nil && f.stats.RecordSources) {
+		address := f.s.prev(f.s.baseOfValentBlock(top))
+		_, local := localAddressKey(address)
+		if size < 4 || address64 || !local {
+			loadEnd, forwardedLoad = f.inspectRepeatedStoredLoad(r, address, 0, off, size)
+		}
+	}
+	removeExtension := forwardedLoad != 0 && size < 4 && f.narrowStoredValueFits(top, size, forwardedLoad == 0x2c || forwardedLoad == 0x2e)
+	var value *elem
+	vreg, original := regNone, regNone
+	if removeExtension {
+		vreg, original, loadEnd = f.forwardUnbiasedStore(r, top, loadEnd)
+	}
+	vOwned := true
 	// A single unaligned ARM64 store can still partially write before faulting
-	// across a page boundary. Prove the entire guarded constant access is valid
-	// before materializing its store, independently of the CPU's store behavior.
-	guard := f.guardMode && !(size == 8 && value.st.kind == stConst)
-	vtyp := value.st.typ
-	vreg, vOwned := f.materializeRead(value)
+	// across a page boundary. Prove the entire guarded constant access valid.
+	guard := f.guardMode
+	if vreg == regNone {
+		value = f.popValue()
+		guard = guard && !(size == 8 && value.st.kind == stConst)
+		vreg, vOwned = f.materializeRead(value)
+	}
 	f.pinned = f.pinned.add(vreg)
 	var read regallocReadMask
 	if regallocCheckEnabled {
@@ -1397,7 +1466,68 @@ func (f *fn) memStore(r *wasm.Reader, size int) error {
 	if eaOwned {
 		f.release(ea)
 	}
-	if !f.memoryAddr64(0) && f.storeForwardOK && vOwned && addrOK &&
+	if forwardedLoad != 0 {
+		if err := r.JumpTo(loadEnd); err != nil {
+			return err
+		}
+		if removeExtension {
+			f.stats.peep("narrow-store-load-extend-elide")
+		}
+		if original != regNone {
+			f.pinned = f.pinned.remove(original)
+			f.release(vreg)
+			f.pushReg(original, mtI32)
+			f.stats.peep("narrow-store-load-fwd")
+			f.stats.peep("narrow-store-load-bias-elide")
+			return nil
+		}
+		if forwardedLoad == 0x28 && !vOwned && (value.st.kind == stLocalReg || value.st.kind == stGlobReg) {
+			// A full-width load observes exactly the stored i32. Keep a borrowed
+			// stack reference instead of copying its pinned source register now;
+			// local/global writes already snapshot pending references before
+			// changing the register, preserving the value at store time.
+			f.pushValue(value.st)
+			f.stats.peep("repeated-store-load-borrow")
+			if address64 {
+				f.stats.peep("memory64-store-load-fwd")
+			} else {
+				f.stats.peep("repeated-store-load-fwd")
+			}
+			return nil
+		}
+		dst := vreg
+		if !vOwned {
+			dst = f.allocReg(maskOf(vreg))
+		}
+		if removeExtension {
+			if dst != vreg {
+				f.a.MovReg32(dst, vreg)
+			}
+		} else {
+			switch forwardedLoad {
+			case 0x2c: // i32.load8_s
+				f.a.Sxtb(dst, vreg, true)
+			case 0x2d: // i32.load8_u
+				f.a.AndImm32(dst, vreg, 0xff)
+			case 0x2e: // i32.load16_s
+				f.a.Sxth(dst, vreg, true)
+			case 0x2f: // i32.load16_u
+				f.a.AndImm32(dst, vreg, 0xffff)
+			default:
+				f.a.MovReg32(dst, vreg)
+			}
+		}
+		f.pushReg(dst, mtI32)
+		if size == 4 && address64 {
+			f.stats.peep("memory64-store-load-fwd")
+		} else if size == 4 {
+			f.stats.peep("repeated-store-load-fwd")
+		} else {
+			f.stats.peep("narrow-store-load-fwd")
+		}
+		return nil
+	}
+	if !address64 && f.storeForwardOK && vOwned && addrOK &&
 		((size == 8 && vtyp == mtI64) || (size == 4 && vtyp == mtI32)) &&
 		f.nextLoadMatchesStore(r, addrLocal, off, size, vtyp) {
 		f.storeFwd = storeForward{valid: true, reg: vreg, typ: vtyp, local: addrLocal, offset: off, size: size}

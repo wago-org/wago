@@ -40,6 +40,7 @@ type hostInvocationContext struct {
 	parent        context.Context
 	callbackScope *hostCallScope
 	scope         *hostCallScope
+	reentryOwner  *Instance
 	gcActivation  gcHostActivationToken
 }
 
@@ -48,10 +49,62 @@ type hostInvocationContext struct {
 type resolvedHostCall func(uintptr, uint32, []uint64, []uint64, hostInvocationContext)
 
 func (c hostInvocationContext) empty() bool {
-	return c.id == 0 && c.reservation == nil && c.parent == nil && c.callbackScope == nil && c.scope == nil && c.profileSession() == nil
+	return c.id == 0 && c.reservation == nil && c.parent == nil && c.callbackScope == nil && c.scope == nil && c.reentryOwner == nil && c.profileSession() == nil
 }
 
-var hostInvocationContexts sync.Map // map[uintptr]hostInvocationContext
+// Sharding by control frame keeps unrelated host invocations independent.
+// Typed entries retain invocation roots without boxing a value on every bind.
+const hostInvocationContextShardCount = 16
+const maxRetainedHostInvocationContexts = 64
+
+type hostInvocationContextShard struct {
+	mu            sync.RWMutex
+	entries       map[uintptr]hostInvocationContext
+	resetWhenIdle bool
+}
+
+type hostInvocationContextRegistry [hostInvocationContextShardCount]hostInvocationContextShard
+
+var hostInvocationContexts hostInvocationContextRegistry
+
+func (r *hostInvocationContextRegistry) shard(ctrl uintptr) *hostInvocationContextShard {
+	// Control frames are arena allocations, with little entropy in low bits.
+	return &r[(ctrl>>12^ctrl>>19)&(hostInvocationContextShardCount-1)]
+}
+
+func (r *hostInvocationContextRegistry) Load(ctrl uintptr) (hostInvocationContext, bool) {
+	shard := r.shard(ctrl)
+	shard.mu.RLock()
+	value, ok := shard.entries[ctrl]
+	shard.mu.RUnlock()
+	return value, ok
+}
+
+func (r *hostInvocationContextRegistry) swap(ctrl uintptr, next hostInvocationContext) (hostInvocationContext, bool) {
+	shard := r.shard(ctrl)
+	shard.mu.Lock()
+	if shard.entries == nil {
+		shard.entries = make(map[uintptr]hostInvocationContext)
+	}
+	previous, loaded := shard.entries[ctrl]
+	shard.entries[ctrl] = next
+	if len(shard.entries) > maxRetainedHostInvocationContexts {
+		shard.resetWhenIdle = true
+	}
+	shard.mu.Unlock()
+	return previous, loaded
+}
+
+func (r *hostInvocationContextRegistry) Delete(ctrl uintptr) {
+	shard := r.shard(ctrl)
+	shard.mu.Lock()
+	delete(shard.entries, ctrl)
+	if shard.resetWhenIdle && len(shard.entries) == 0 {
+		shard.entries = nil
+		shard.resetWhenIdle = false
+	}
+	shard.mu.Unlock()
+}
 
 // An empty count proves the map has no active bindings. Increment before
 // publishing and decrement after restoring so readers may conservatively take
@@ -108,6 +161,7 @@ func (a *hostLoopActivation) dispatchBoundedHostView(args, results []uint64) {
 		in: active, scope: scope, generation: generation, parentGeneration: parent,
 		invocationID: invocation.id, reservation: invocation.reservation, exact: binding.exact,
 	}
+	scope.bindReentryOwner(generation, invocation.parent, invocation.reentryOwner)
 	defer scope.end(generation, parent)
 	binding.fn.(CallerHostCallFunc)(Caller{instanceHostModule: caller}, HostCall{
 		params: compactHostSlots(args), results: compactHostSlots(results), sig: binding.sig, exact: binding.exact,
@@ -136,7 +190,7 @@ func (a *hostLoopActivation) resolveContext(active *Instance) hostInvocationCont
 func currentHostInvocationContext(ctrl uintptr, in *Instance) hostInvocationContext {
 	if activeHostInvocationBindings.Load() != 0 {
 		if value, ok := hostInvocationContexts.Load(ctrl); ok {
-			return value.(hostInvocationContext)
+			return value
 		}
 	}
 	if in != nil {
@@ -154,26 +208,39 @@ func activeHostInvocationContext(in *Instance) hostInvocationContext {
 	return currentHostInvocationContext(offHeapSlicePtr(in.ctrl), in)
 }
 
-func bindHostInvocationContext(ctrl uintptr, next hostInvocationContext) func() {
-	if ctrl == 0 || next.empty() {
-		return func() {}
-	}
-	previous, loaded := hostInvocationContexts.Load(ctrl)
-	activeHostInvocationBindings.Add(1)
-	hostInvocationContexts.Store(ctrl, next)
-	return func() {
-		if loaded {
-			hostInvocationContexts.Store(ctrl, previous)
-		} else {
-			hostInvocationContexts.Delete(ctrl)
-		}
-		activeHostInvocationBindings.Add(-1)
-	}
+// A binding belongs to one active scope. Restoring it clears any retained
+// context and makes a second restore of the same binding a no-op.
+type hostInvocationBinding struct {
+	ctrl     uintptr
+	previous hostInvocationContext
+	loaded   bool
 }
 
-func bindHostInvocationParent(in *Instance, parent context.Context) func() {
+func bindHostInvocationContext(ctrl uintptr, next hostInvocationContext) hostInvocationBinding {
+	if ctrl == 0 || next.empty() {
+		return hostInvocationBinding{}
+	}
+	activeHostInvocationBindings.Add(1)
+	previous, loaded := hostInvocationContexts.swap(ctrl, next)
+	return hostInvocationBinding{ctrl: ctrl, previous: previous, loaded: loaded}
+}
+
+func (b *hostInvocationBinding) restore() {
+	if b.ctrl == 0 {
+		return
+	}
+	if b.loaded {
+		hostInvocationContexts.swap(b.ctrl, b.previous)
+	} else {
+		hostInvocationContexts.Delete(b.ctrl)
+	}
+	activeHostInvocationBindings.Add(-1)
+	*b = hostInvocationBinding{}
+}
+
+func bindHostInvocationParent(in *Instance, parent context.Context) hostInvocationBinding {
 	if in == nil {
-		return func() {}
+		return hostInvocationBinding{}
 	}
 	ctrl := offHeapSlicePtr(in.ctrl)
 	inherited := false
@@ -181,7 +248,7 @@ func bindHostInvocationParent(in *Instance, parent context.Context) func() {
 		_, inherited = hostInvocationContexts.Load(ctrl)
 	}
 	if parent == nil && !inherited {
-		return func() {}
+		return hostInvocationBinding{}
 	}
 	invocation := currentHostInvocationContext(ctrl, in)
 	invocation.parent = parent
@@ -199,6 +266,12 @@ func registerHostControl(in *Instance) error {
 	if _, loaded := hostControlInstances.LoadOrStore(ptr, in); loaded {
 		return fmt.Errorf("duplicate synchronous host control frame %x", ptr)
 	}
+	// Arena addresses are intentionally recycled after an instance closes. A
+	// completed binding must never let the next owner at that address inherit
+	// its invocation identity, even if an earlier unwind missed its normal
+	// delete. The live-control check above makes this safe: a duplicate owner
+	// returns without touching the active instance's context.
+	hostInvocationContexts.Delete(ptr)
 	if err := coreruntime.RegisterHostCtrlFrame(in.ctrl); err != nil {
 		hostControlInstances.Delete(ptr)
 		return fmt.Errorf("register runtime synchronous host control frame: %w", err)
@@ -252,6 +325,7 @@ func unregisterHostControl(in *Instance) {
 	ptr := offHeapSlicePtr(in.ctrl)
 	if current, ok := hostControlInstances.Load(ptr); ok && current == in {
 		hostControlInstances.Delete(ptr)
+		hostInvocationContexts.Delete(ptr)
 	}
 	coreruntime.UnregisterHostCtrlFrame(in.ctrl)
 }
@@ -320,6 +394,22 @@ func (a *hostLoopActivation) dispatch(ctrl uintptr, importIdx uint32, args, resu
 	a.dispatchActive(active, ctrl, importIdx, args, results)
 }
 
+func copyHostControl(dst, src []byte) {
+	if goruntime.GOARCH == "amd64" {
+		copyHostControlAMD64(dst, src)
+		return
+	}
+	copy(dst, src)
+}
+
+// Keep the native-frame copy out of the caller to avoid a Go 1.26 AMD64
+// compiler fault during memmove lowering.
+//
+//go:noinline
+func copyHostControlAMD64(dst, src []byte) {
+	copy(dst, src)
+}
+
 // Foreign callables can park multiple roots on the same producer control frame.
 // Save its resumable register prefix while the execution lease is held and
 // restore it after dispatch has reacquired that lease. Root-only calls avoid
@@ -331,8 +421,8 @@ func (a *hostLoopActivation) dispatchForeignControl(active *Instance, ctrl uintp
 		size = len(saved)
 	}
 	control := unsafe.Slice((*byte)(offHeapPtr(ctrl)), size)
-	copy(saved[:size], control)
-	defer func() { copy(control, saved[:size]) }()
+	copyHostControl(saved[:size], control)
+	defer func() { copyHostControl(control, saved[:size]) }()
 	a.dispatchActive(active, ctrl, importIdx, args, results)
 }
 
@@ -464,12 +554,17 @@ func (a *hostLoopActivation) dispatchActive(active *Instance, ctrl uintptr, impo
 	// between host result validation and the caller's resumed native frame.
 	defer active.popGCHostActivation(activation)
 	defer func() {
-		primary := recover()
+		var primary any
 		var cleanup resourceCleanup
 		// Fallback for a failure between acquisition and the callback-scoped drain
 		// below. The normal path has already claimed and cleared this pointer while
 		// callback authority was still published.
 		if guestDescriptorOwner != nil {
+			// Only a descriptor release needs to preserve a primary panic
+			// against a secondary cleanup panic. Otherwise let the original
+			// panic unwind through this defer. TinyGo can run a recovering
+			// defer again if it panics, reacquiring an already-held mutex.
+			primary = recover()
 			owner := guestDescriptorOwner
 			guestDescriptorOwner = nil
 			cleanup.run(owner.releaseResourceRoot)
@@ -552,7 +647,7 @@ func (a *hostLoopActivation) dispatchActive(active *Instance, ctrl uintptr, impo
 	}
 	if railshotNativeContextTrapABI() && active != root {
 		restoreInvocationContext := bindHostInvocationContext(ctrl, invocation)
-		defer restoreInvocationContext()
+		defer restoreInvocationContext.restore()
 	}
 	if guestDescriptorOwner != nil {
 		// Release while native execution is parked and the active/root callback
@@ -588,7 +683,7 @@ func (a *hostLoopActivation) dispatchSharedAtomicWait(active *Instance, ctrl uin
 		size = len(saved)
 	}
 	control := unsafe.Slice((*byte)(offHeapPtr(ctrl)), size)
-	copy(saved[:size], control)
+	copyHostControl(saved[:size], control)
 	ctx := a.context(active).parent
 	if state, ok := atomicWaitInvocationContexts.Load(a.root); ok {
 		ctx = state.(*atomicWaitInvocationContext).ctx
@@ -619,7 +714,7 @@ func (a *hostLoopActivation) dispatchSharedAtomicWait(active *Instance, ctrl uin
 			panic(invalidHostReference{err: err})
 		}
 		active.jm.SetCustomCtx(ctrl)
-		copy(control, saved[:size])
+		copyHostControl(control, saved[:size])
 	}()
 	active.dispatchAtomicWaitHelperContext(helper, args, results, ctx)
 }
@@ -1197,6 +1292,227 @@ func (in *Instance) hasExpandedTypedScalarHost() bool {
 	return false
 }
 
+type hostActivationSnapshot struct {
+	eng              *coreruntime.Engine
+	ctrl             []byte
+	serArgs          []byte
+	results          []byte
+	trap             []byte
+	resultVals       []uint64
+	invokeCache      [4]invokeCache
+	invokeCacheNext  uint8
+	hostInvokeCache  []*WasmFunc
+	invokeCacheExtra *invokeCacheOverflow
+	instructionState instructionState
+	nativeInvocation uintptr
+	nativeCustomCtx  uint64
+}
+
+func captureHostActivation(in *Instance, pluginState *instancePluginState) hostActivationSnapshot {
+	nativeCtx := unsafe.Slice((*byte)(offHeapPtr(in.nativeContext)), coreruntime.InstanceContextBytes)
+	return hostActivationSnapshot{
+		eng:              in.eng,
+		ctrl:             in.ctrl,
+		serArgs:          in.serArgs,
+		results:          in.results,
+		trap:             in.trap,
+		resultVals:       in.resultVals,
+		invokeCache:      in.ic,
+		invokeCacheNext:  in.icNext,
+		hostInvokeCache:  pluginState.hostInvokeCache,
+		invokeCacheExtra: pluginState.invokeCacheExtra,
+		instructionState: in.instructionState,
+		nativeInvocation: railshotSaveNativeInvocation(in),
+		nativeCustomCtx:  binary.LittleEndian.Uint64(nativeCtx),
+	}
+}
+
+func installHostActivation(in *Instance, pluginState *instancePluginState, state hostActivationSnapshot) {
+	nativeCtx := unsafe.Slice((*byte)(offHeapPtr(in.nativeContext)), coreruntime.InstanceContextBytes)
+	binary.LittleEndian.PutUint64(nativeCtx, state.nativeCustomCtx)
+	railshotRestoreSavedNativeInvocation(in, state.nativeInvocation)
+	in.eng, in.ctrl = state.eng, state.ctrl
+	if in.jm != nil && len(state.ctrl) != 0 {
+		in.jm.SetCustomCtx(offHeapSlicePtr(state.ctrl))
+	}
+	in.serArgs, in.results, in.trap = state.serArgs, state.results, state.trap
+	in.resultVals = state.resultVals
+	in.ic, in.icNext = state.invokeCache, state.invokeCacheNext
+	pluginState.hostInvokeCache = state.hostInvokeCache
+	pluginState.invokeCacheExtra = state.invokeCacheExtra
+	in.instructionState = state.instructionState
+}
+
+// prepareHostRelayScratch protects a parked activation whose public gate is
+// resumed under a later Component invocation. The logical/native control frame
+// must remain installed so the Component continuation can run, but its call
+// arguments, results, trap cell, and instruction scratch must not be reused by
+// the nested relay entry.
+func (in *Instance) prepareHostRelayScratch() func() {
+	in.lifeMu.Lock()
+	pluginState := in.ensurePluginState()
+	serArgs, results, trap := in.serArgs, in.results, in.trap
+	resultVals, instruction := in.resultVals, in.instructionState
+	invokeCaches, invokeCacheNext := in.ic, in.icNext
+	hostInvokeCache, invokeCacheExtra := pluginState.hostInvokeCache, pluginState.invokeCacheExtra
+	in.serArgs = make([]byte, len(serArgs))
+	in.results = make([]byte, len(results))
+	in.trap = make([]byte, len(trap))
+	in.resultVals = make([]uint64, len(resultVals), cap(resultVals))
+	in.instructionState = instructionState{}
+	in.ic = [4]invokeCache{}
+	in.icNext = 0
+	pluginState.hostInvokeCache = nil
+	if invokeCacheExtra != nil {
+		pluginState.invokeCacheExtra = &invokeCacheOverflow{
+			entries: make([]invokeCache, len(invokeCacheExtra.entries)),
+		}
+	}
+	in.lifeMu.Unlock()
+	return func() {
+		in.lifeMu.Lock()
+		in.serArgs, in.results, in.trap = serArgs, results, trap
+		in.resultVals, in.instructionState = resultVals, instruction
+		in.ic, in.icNext = invokeCaches, invokeCacheNext
+		pluginState.hostInvokeCache, pluginState.invokeCacheExtra = hostInvokeCache, invokeCacheExtra
+		in.lifeMu.Unlock()
+	}
+}
+
+// prepareHostRelayEngine gives a cross-invocation relay a private native stack
+// while keeping the installed control-frame address. Native import bindings use
+// that stable address and the nested call needs the current frame contents, but
+// any mutations must be rolled back before the parked continuation resumes.
+func (in *Instance) prepareHostRelayEngine(activeTrap, outerTrap []byte) (func(), error) {
+	in.invalidateNativeContext()
+	in.lifeMu.Lock()
+	outerEngine := in.eng
+	outerFence := in.jm.StackFence()
+	ctrlSnapshot := append([]byte(nil), in.ctrl...)
+	stackBytes := coreruntime.DefaultNativeStackBytes
+	if outerEngine != nil && outerEngine.StackBytes() != 0 {
+		stackBytes = outerEngine.StackBytes()
+	}
+	eng, err := coreruntime.AcquireEngineWithStackBytes(stackBytes)
+	if err != nil {
+		in.lifeMu.Unlock()
+		return nil, fmt.Errorf("acquire host relay engine: %w", err)
+	}
+	in.eng = eng
+	in.jm.SetStackFence(eng.StackLimit())
+	if err := in.jm.RebindTrapCell(activeTrap); err != nil {
+		in.eng = outerEngine
+		in.jm.SetStackFence(outerFence)
+		_ = coreruntime.ReleaseEngine(eng)
+		in.lifeMu.Unlock()
+		return nil, fmt.Errorf("bind host relay trap cell: %w", err)
+	}
+	in.lifeMu.Unlock()
+	return func() {
+		in.lifeMu.Lock()
+		copy(in.ctrl, ctrlSnapshot)
+		in.eng = outerEngine
+		in.jm.SetStackFence(outerFence)
+		if err := in.jm.RebindTrapCell(outerTrap); err != nil {
+			in.lifeMu.Unlock()
+			panic(invalidHostReference{err: fmt.Errorf("restore host relay trap cell: %w", err)})
+		}
+		releaseErr := coreruntime.ReleaseEngine(eng)
+		in.lifeMu.Unlock()
+		if releaseErr != nil {
+			panic(invalidHostReference{err: fmt.Errorf("release host relay engine: %w", releaseErr)})
+		}
+	}, nil
+}
+
+type hostReentryState struct {
+	pluginState       *instancePluginState
+	parent            *hostReentryState
+	outer             hostActivationSnapshot
+	nested            hostActivationSnapshot
+	allocatedEngine   *coreruntime.Engine
+	allocatedArena    *coreruntime.Arena
+	invocationBinding hostInvocationBinding
+	active            bool
+}
+
+// HostReentrySuspension represents one temporarily suspended re-entry
+// activation. Resume must be called exactly once before its callback continues
+// or unwinds.
+type HostReentrySuspension struct {
+	mu     sync.Mutex
+	resume func()
+}
+
+func (s *HostReentrySuspension) Resume() {
+	if s == nil {
+		panic(invalidHostReference{err: fmt.Errorf("wago: invalid host re-entry suspension")})
+	}
+	s.mu.Lock()
+	resume := s.resume
+	s.resume = nil
+	s.mu.Unlock()
+	if resume == nil {
+		panic(invalidHostReference{err: fmt.Errorf("wago: invalid host re-entry suspension")})
+	}
+	resume()
+}
+
+// SuspendHostReentry temporarily reinstalls the activation parked beneath the
+// callback represented by caller.
+func SuspendHostReentry(caller HostModule) (*HostReentrySuspension, error) {
+	h, ok := resolveHostCaller(caller)
+	if !ok || !h.valid() {
+		return nil, fmt.Errorf("wago: suspending re-entry requires the active host caller: %w", ErrPermissionDenied)
+	}
+	in := h.in
+	if owner := h.reentryTarget(); owner != nil {
+		in = owner
+	}
+	return in.suspendHostReentry(true)
+}
+
+// SuspendHostActivation isolates the active nested invocation of the table
+// function's owner. The active callback may originate in a linked shim.
+// A top-level activation has no outer state to restore.
+func (f *TableFunctionReference) SuspendHostActivation(caller HostModule) (*HostReentrySuspension, error) {
+	if !f.HasParkedCaller(caller) {
+		return nil, fmt.Errorf("wago: suspending table activation requires its active host caller: %w", ErrPermissionDenied)
+	}
+	return f.owner.suspendHostReentry(false)
+}
+
+func (in *Instance) suspendHostReentry(requireNested bool) (*HostReentrySuspension, error) {
+	in.lifeMu.Lock()
+	pluginState := in.ensurePluginState()
+	state := pluginState.hostReentryState
+	if state == nil || !state.active {
+		in.lifeMu.Unlock()
+		if !requireNested {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("wago: active host call is not a re-entry activation: %w", ErrPermissionDenied)
+	}
+	state.nested = captureHostActivation(in, state.pluginState)
+	installHostActivation(in, state.pluginState, state.outer)
+	pluginState.hostReentryState = state.parent
+	state.active = false
+	in.lifeMu.Unlock()
+
+	return &HostReentrySuspension{resume: func() {
+		in.lifeMu.Lock()
+		if state.active || pluginState.hostReentryState != state.parent {
+			in.lifeMu.Unlock()
+			panic(invalidHostReference{err: fmt.Errorf("wago: invalid host re-entry resume")})
+		}
+		state.outer = captureHostActivation(in, state.pluginState)
+		installHostActivation(in, state.pluginState, state.nested)
+		pluginState.hostReentryState = state
+		state.active = true
+		in.lifeMu.Unlock()
+	}}, nil
+}
+
 // prepareHostReentryState gives arbitrary host code an isolated native stack,
 // control frame, trap cell, and call scratch. A host function may synchronously
 // call this same Instance through a component cycle while the outer activation
@@ -1206,6 +1522,8 @@ func (in *Instance) prepareHostReentryState() (func(), error) {
 	in.invalidateNativeContext()
 	in.lifeMu.Lock()
 	invocation := activeHostInvocationContext(in)
+	pluginState := in.ensurePluginState()
+	outer := captureHostActivation(in, pluginState)
 	stackBytes := coreruntime.DefaultNativeStackBytes
 	if in.eng != nil && in.eng.StackBytes() != 0 {
 		stackBytes = in.eng.StackBytes()
@@ -1215,83 +1533,84 @@ func (in *Instance) prepareHostReentryState() (func(), error) {
 		in.lifeMu.Unlock()
 		return nil, fmt.Errorf("acquire host re-entry engine: %w", err)
 	}
-	ctrl := make([]byte, len(in.ctrl))
+	scratchBytes := len(outer.ctrl) + len(outer.serArgs) + len(outer.results) + len(outer.trap) + 4*7
+	arena, err := coreruntime.AcquireArena(scratchBytes)
+	if err != nil {
+		_ = coreruntime.ReleaseEngine(eng)
+		in.lifeMu.Unlock()
+		return nil, fmt.Errorf("acquire host re-entry arena: %w", err)
+	}
+	ctrl := arena.Alloc(len(outer.ctrl))
 	if err := coreruntime.InitHostCtrlFrame(ctrl); err != nil {
+		_ = coreruntime.ReleaseArena(arena)
 		_ = coreruntime.ReleaseEngine(eng)
 		in.lifeMu.Unlock()
 		return nil, err
 	}
 
-	outerInvocation := railshotSaveNativeInvocation(in)
-	outerEngine, outerCtrl := in.eng, in.ctrl
-	outerArgs, outerResults, outerTrap := in.serArgs, in.results, in.trap
-	outerResultVals := in.resultVals
-	outerInvokeCache, outerInvokeCacheNext := in.ic, in.icNext
-	pluginState := in.ensurePluginState()
-	outerHostInvokeCache := pluginState.hostInvokeCache
-	outerInvokeCacheExtra := pluginState.invokeCacheExtra
-	outerInstructionState := in.instructionState
 	in.eng = eng
 	in.ctrl = ctrl
-	in.serArgs = make([]byte, len(outerArgs))
-	in.results = make([]byte, len(outerResults))
-	in.trap = make([]byte, len(outerTrap))
-	in.resultVals = make([]uint64, len(outerResultVals), cap(outerResultVals))
+	in.serArgs = arena.Alloc(len(outer.serArgs))
+	in.results = arena.Alloc(len(outer.results))
+	in.trap = arena.Alloc(len(outer.trap))
+	in.resultVals = make([]uint64, len(outer.resultVals), cap(outer.resultVals))
 	in.ic = [4]invokeCache{}
 	in.icNext = 0
 	pluginState.hostInvokeCache = nil
-	if outerInvokeCacheExtra != nil {
+	if outer.invokeCacheExtra != nil {
 		pluginState.invokeCacheExtra = &invokeCacheOverflow{
-			entries: make([]invokeCache, len(outerInvokeCacheExtra.entries)),
+			entries: make([]invokeCache, len(outer.invokeCacheExtra.entries)),
 		}
 	}
 	in.instructionState = instructionState{}
 	if err := registerHostControl(in); err != nil {
-		in.eng, in.ctrl = outerEngine, outerCtrl
-		in.serArgs, in.results, in.trap = outerArgs, outerResults, outerTrap
-		in.resultVals = outerResultVals
-		in.ic, in.icNext = outerInvokeCache, outerInvokeCacheNext
-		pluginState.hostInvokeCache = outerHostInvokeCache
-		pluginState.invokeCacheExtra = outerInvokeCacheExtra
-		in.instructionState = outerInstructionState
+		installHostActivation(in, pluginState, outer)
+		_ = coreruntime.ReleaseArena(arena)
 		_ = coreruntime.ReleaseEngine(eng)
 		in.lifeMu.Unlock()
 		return nil, err
 	}
-	restoreInvocationContext := bindHostInvocationContext(offHeapSlicePtr(ctrl), invocation)
+	binding := bindHostInvocationContext(offHeapSlicePtr(ctrl), invocation)
 	// Cross-instance and imported-host dispatch descriptors restore their target
 	// from this stable context image. Publish the activation's private control
 	// frame there as well as in basedata, otherwise a nested import switches back
 	// to the instance's original frame and overwrites the parked outer activation.
 	nativeCtx := unsafe.Slice((*byte)(offHeapPtr(in.nativeContext)), coreruntime.InstanceContextBytes)
-	outerCustomCtx := binary.LittleEndian.Uint64(nativeCtx)
 	binary.LittleEndian.PutUint64(nativeCtx, uint64(offHeapSlicePtr(ctrl)))
+	state := &hostReentryState{
+		pluginState: pluginState, parent: pluginState.hostReentryState, outer: outer,
+		allocatedEngine: eng, allocatedArena: arena,
+		invocationBinding: binding, active: true,
+	}
+	pluginState.hostReentryState = state
 	in.lifeMu.Unlock()
 
 	return func() {
 		in.lifeMu.Lock()
+		if !state.active || pluginState.hostReentryState != state {
+			in.lifeMu.Unlock()
+			panic(invalidHostReference{err: fmt.Errorf("wago: restoring inactive host re-entry")})
+		}
 		// Close may race after the nested trap cell is installed. The nested
 		// activation can consume that interrupt while unwinding; carry the close
 		// request back to the parked outer activation before it resumes.
 		propagateCloseInterrupt := in.isLogicallyClosed()
-		binary.LittleEndian.PutUint64(nativeCtx, outerCustomCtx)
-		railshotRestoreSavedNativeInvocation(in, outerInvocation)
-		restoreInvocationContext()
+		state.invocationBinding.restore()
 		unregisterHostControl(in)
-		in.eng, in.ctrl = outerEngine, outerCtrl
-		in.serArgs, in.results, in.trap = outerArgs, outerResults, outerTrap
-		in.resultVals = outerResultVals
-		in.ic, in.icNext = outerInvokeCache, outerInvokeCacheNext
-		pluginState.hostInvokeCache = outerHostInvokeCache
-		pluginState.invokeCacheExtra = outerInvokeCacheExtra
-		in.instructionState = outerInstructionState
-		if err := coreruntime.ReleaseEngine(eng); err != nil {
+		installHostActivation(in, pluginState, state.outer)
+		pluginState.hostReentryState = state.parent
+		state.active = false
+		if err := coreruntime.ReleaseEngine(state.allocatedEngine); err != nil {
 			in.lifeMu.Unlock()
 			panic(invalidHostReference{err: fmt.Errorf("release host re-entry engine: %w", err)})
 		}
+		if err := coreruntime.ReleaseArena(state.allocatedArena); err != nil {
+			in.lifeMu.Unlock()
+			panic(invalidHostReference{err: fmt.Errorf("release host re-entry arena: %w", err)})
+		}
 		in.lifeMu.Unlock()
 		if propagateCloseInterrupt {
-			coreruntime.RequestInterrupt(outerTrap)
+			coreruntime.RequestInterrupt(state.outer.trap)
 		}
 	}, nil
 }

@@ -44,6 +44,33 @@ func (f *fn) arrayAllocationShortcut(helper, typeIndex uint32, argSlot int) int 
 	f.a.LslImm(X3, X2, shift, true)
 	f.a.AddImm32(X3, X3, gc.PayloadOffset+7)
 	f.a.AndImm32(X3, X3, ^uint32(7))
+	done := f.emitNurseryAllocation(typeIndex, fallback, func() {
+		f.st32(X16, 8, X2)
+		headerFlags := uint32(gc.FlagPointerFree | gc.FlagTypeFastValid | gc.FlagTypeArray | gc.FlagTypeFinal)
+		f.a.MovImm32(X17, int32(headerFlags))
+		f.st32(X16, 12, X17)
+		f.a.AddImm64(X16, X16, gc.PayloadOffset)
+		if helper == gcArrayAllocUniform {
+			if elemSize == 4 {
+				f.ld32(X17, SP, f.spillOff(argSlot))
+			} else {
+				f.ld64(X17, SP, f.spillOff(argSlot))
+			}
+		} else {
+			f.a.MovImm32(X17, 0)
+		}
+		f.emitGCScalarFill(X16, X2, X17, elemSize)
+	})
+	f.stats.peep("gc-array-allocation-native")
+	return done
+}
+
+// emitNurseryAllocation consumes one reserved nursery identity. X3 holds the
+// object size. initObject receives the header address in X16 and may use X17
+// and X2. The size, identity, and bump remain live in X3–X7, X9, and X10
+// until publication.
+func (f *fn) emitNurseryAllocation(typeIndex uint32, fallback []int, initObject func()) int {
+	cold := func(site int) { fallback = append(fallback, site) }
 	f.ld64(X9, linMemReg, -int32(abi.GCNativeViewPtrOffset))
 	cold(f.a.Cbz64(X9))
 	f.ld64(X9, X9, gc.NativeInstanceViewCollectorOffset)
@@ -81,21 +108,7 @@ func (f *fn) arrayAllocationShortcut(helper, typeIndex uint32, argSlot int) int 
 	f.ld32(X17, X17, int32(typeIndex*4))
 	f.st32(X16, 0, X17)
 	f.st32(X16, 4, X3)
-	f.st32(X16, 8, X2)
-	headerFlags := uint32(gc.FlagPointerFree | gc.FlagTypeFastValid | gc.FlagTypeArray | gc.FlagTypeFinal)
-	f.a.MovImm32(X17, int32(headerFlags))
-	f.st32(X16, 12, X17)
-	f.a.AddImm64(X16, X16, gc.PayloadOffset)
-	if helper == gcArrayAllocUniform {
-		if elemSize == 4 {
-			f.ld32(X17, SP, f.spillOff(argSlot))
-		} else {
-			f.ld64(X17, SP, f.spillOff(argSlot))
-		}
-	} else {
-		f.a.MovImm32(X17, 0)
-	}
-	f.emitGCScalarFill(X16, X2, X17, elemSize)
+	initObject()
 	f.ld64(X16, X9, gc.NativeViewHandlesOffset)
 	f.a.AddShifted(X16, X16, X5, 4, false)
 	f.st32(X16, gc.NativeHandleOffsetOffset, X7)
@@ -117,6 +130,5 @@ func (f *fn) arrayAllocationShortcut(helper, typeIndex uint32, argSlot int) int 
 	for _, site := range fallback {
 		f.patchBranch19(site, f.a.Len())
 	}
-	f.stats.peep("gc-array-allocation-native")
 	return done
 }

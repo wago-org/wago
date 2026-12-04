@@ -32,6 +32,11 @@ func TestTailLoopInlineCapabilityGates(t *testing.T) {
 			if tc.opts.Profile && !profileEnabled {
 				t.Skip("source and unwind maps require a profiling build")
 			}
+			// Exercise the inlining gates after the affine summary is disabled.
+			if tc.opts.Optimizations == nil {
+				tc.opts.Optimizations = make(map[string]bool)
+			}
+			tc.opts.Optimizations["linear-integer-tree"] = false
 			var stats ModuleStats
 			tc.opts.Stats = &stats
 			compiled, err := CompileModuleWith(m, tc.opts)

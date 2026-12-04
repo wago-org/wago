@@ -1665,7 +1665,13 @@ func scanLoopSetLocals(source *wasm.Reader, classifier wasm.ModuleInstructionCla
 			}
 			continue
 		case 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x40:
-			if err := classifier.SkipImmediate(r, op); err != nil {
+			if uses != nil && uses.callProof != nil {
+				preserves, err := uses.callProof.consumeScopedLoopCall(op, r)
+				if err != nil {
+					return nil, true
+				}
+				uses.callsPreservePins = uses.callsPreservePins && preserves
+			} else if err := classifier.SkipImmediate(r, op); err != nil {
 				return nil, true
 			}
 			hasCall = true
@@ -1686,6 +1692,9 @@ func scanLoopSetLocals(source *wasm.Reader, classifier wasm.ModuleInstructionCla
 		}
 		if loopInstructionMayCall(imm.Kind) {
 			hasCall = true
+			if uses != nil {
+				uses.callsPreservePins = false
+			}
 		}
 		switch op {
 		case 0x02, 0x03, 0x04, 0x1f:
@@ -1828,6 +1837,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 
 	wideConstContext := wideScopedLoopConstsEnabled && f.nLocals > 64 && f.pinnedLocalMask == 0 && f.fpinnedLocalMask == 0
 	wideConstProbe := kind == cfLoop && wideConstContext && f.hasWideScopedConstPrefix(r)
+	loopConstCallsPreservePins := false
 	if kind == cfLoop && !f.unreachable && ((diagnosticsEnabled && f.stats != nil) || f.usesCalls && (f.pinnedLocalMask != 0 || f.fpinnedLocalMask != 0 || wideConstProbe)) {
 		base := len(f.scratchState().loopSetLocals)
 		uses, collectConsts := f.scopedLoopConstUses()
@@ -1852,8 +1862,10 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				setLocals[i] = uint16(absolute)
 			}
 		}
-		if collectConsts && !hasCall {
+		pinPreservingCalls := hasCall && collect != nil && collect.callsPreservePins
+		if collectConsts && (!hasCall || pinPreservingCalls) {
 			fr.flags |= ctrlFlags(uses.mask) << 12
+			loopConstCallsPreservePins = pinPreservingCalls
 		}
 		if setLocals != nil {
 			f.scratchState().loopSetLocals = setLocals
@@ -1940,6 +1952,9 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				}
 				f.alignLoopHeader()
 				fr.controlSite = f.a.Len()
+				if f.loopInterruptible() {
+					f.emitInterruptCheck(true)
+				}
 				fr.set(ctrlLoopCallFree, true)
 				f.pushCtrl(&fr)
 				homes.depth = uint32(len(f.ctrl))
@@ -1967,6 +1982,9 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 					f.pushCtrl(&fr)
 					return nil
 				}
+				if f.gcArrayHelpers {
+					f.emitGCArrayCopyPrefix(r)
+				}
 				f.emitPureReduce(r)
 				if f.loopMemory {
 					f.emitMaxSumLoop(r)
@@ -1980,7 +1998,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				}
 			}
 			f.beginLoopLocalLease(r, &fr)
-			f.preloadScopedLoopConsts(&fr)
+			f.preloadScopedLoopConsts(&fr, loopConstCallsPreservePins)
 			f.preloadScopedFloatConsts(r)
 			if !f.alignCountedLoopBody(r, &fr) {
 				f.alignLoopHeader()

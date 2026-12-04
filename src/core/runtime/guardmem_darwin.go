@@ -26,7 +26,16 @@ const (
 	wasmPageBytes    = 1 << 16
 )
 
-var guardReserveBytes = uintptr(roundUpPage(int(uintptr(basedataSize) + wasmPageBytes - 1 + maxLinMemBytes + offsetGuardBytes)))
+var guardReserveBytes = func() uintptr {
+	bytes := uintptr(basedataSize) + wasmPageBytes - 1 + maxLinMemBytes + offsetGuardBytes
+	if goruntime.GOARCH == "arm64" {
+		// An unmapped trailing page changes the spacing of adjacent guarded
+		// memories. On Apple Silicon the original stride can stall repeated
+		// accesses to matching offsets in two memories by a large factor.
+		bytes += wasmPageBytes
+	}
+	return uintptr(roundUpPage(int(bytes)))
+}()
 
 func guardedLinOff(base uintptr) int {
 	linMem := (base + uintptr(basedataSize) + wasmPageBytes - 1) &^ uintptr(wasmPageBytes-1)
@@ -114,6 +123,12 @@ func AcquireJobMemoryGuarded(linBytes, maxBytes int) (*JobMemory, error) {
 
 func releaseGuardedJobMemory(j *JobMemory) bool {
 	if j == nil || j.reserveBase == 0 {
+		return false
+	}
+	jobMemoryGuardedCache.Lock()
+	full := jobMemoryGuardedCache.j != nil
+	jobMemoryGuardedCache.Unlock()
+	if full {
 		return false
 	}
 	if err := j.decommitGuarded(); err != nil {

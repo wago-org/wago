@@ -9,9 +9,56 @@
 
 package arm64
 
-import "github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+import (
+	"math/bits"
+
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+)
 
 var atomicStaticBoundsEnabled = true
+
+// The bounds check still evaluates the address and traps before the access.
+// Removing a redundant alignment test never changes the atomic instruction.
+func (f *fn) provesAtomicAlignment(offset uint64, size int) bool {
+	address := f.s.back()
+	mask := uint64(size - 1)
+	if value, ok := atomicAddressConst(address); ok {
+		return (value+offset)&mask == 0
+	}
+	if offset&mask != 0 || address == nil || !address.isDeferred() {
+		return false
+	}
+	if op := address.deferredOp(); op == opZExt32 || op == opSExt32 {
+		address = f.s.arg0(address)
+	}
+	if address == nil || !address.isDeferred() {
+		return false
+	}
+	switch address.deferredOp() {
+	case opShl:
+		value, known := atomicAddressConst(f.s.arg1(address))
+		widthMask := uint64(31)
+		if address.st.typ == mtI64 {
+			widthMask = 63
+		}
+		return known && value&widthMask >= uint64(bits.TrailingZeros64(uint64(size)))
+	case opAnd, opMul:
+		value, known := atomicAddressConst(f.s.arg1(address))
+		if !known {
+			value, known = atomicAddressConst(f.s.arg0(address))
+		}
+		return known && value&mask == 0
+	default:
+		return false
+	}
+}
+
+func atomicAddressConst(e *elem) (uint64, bool) {
+	if e == nil || e.elemKind() != ekValue || e.st.kind != stConst {
+		return 0, false
+	}
+	return uint64(e.st.cval), true
+}
 
 func (f *fn) staticAtomicAddr(memoryIndex uint32, offset uint64, size int) (Reg, bool) {
 	if memoryIndex != 0 || !f.opt(optAtomicStaticBounds) {

@@ -47,7 +47,7 @@ func (s *PreparedSession) tryPrivateFixed2(a0, a1 uint64) (out []uint64, err err
 	}()
 	if activeHostInvocationBindings.Load() != 0 {
 		restore := bindHostInvocationParent(in, nil)
-		defer restore()
+		defer restore.restore()
 	}
 	args := nativeUint64Slots(in.serArgs)[:2]
 	if !fn.paramWide[0] {

@@ -2282,7 +2282,7 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 				id := newInvocationID()
 				reservation := in.constructionReservationSnapshot()
 				restore := bindHostInvocationContext(offHeapSlicePtr(in.ctrl), hostInvocationContext{id: id, parent: opts.startContext, reservation: reservation})
-				defer restore()
+				defer restore.restore()
 				caller := in.beginHostCallScopeReservedWithID(id, reservation)
 				if err := callImportedStart(fn, caller); err != nil {
 					return err

@@ -110,6 +110,7 @@ type (
 	HostFuncRef                     = impl.HostFuncRef
 	HostImportRegistrar             = impl.HostImportRegistrar
 	HostModule                      = impl.HostModule
+	HostReentrySuspension           = impl.HostReentrySuspension
 	HostTrap                        = impl.HostTrap
 	I31Ref                          = impl.I31Ref
 	I32HostEvent                    = impl.I32HostEvent
@@ -194,9 +195,11 @@ type (
 	RuntimeConfig                   = impl.RuntimeConfig
 	RuntimeOption                   = impl.RuntimeOption
 	RuntimeResourceStats            = impl.RuntimeResourceStats
+	SameInvocationReentryScope      = impl.SameInvocationReentryScope
 	Stability                       = impl.Stability
 	StorageTypeDescriptor           = impl.StorageTypeDescriptor
 	Table                           = impl.Table
+	TableFunctionReference          = impl.TableFunctionReference
 	TableMetadata                   = impl.TableMetadata
 	Tag                             = impl.Tag
 	TagMetadata                     = impl.TagMetadata
@@ -493,6 +496,10 @@ func NewRuntime(opts ...RuntimeOption) *Runtime { return impl.NewRuntime(opts...
 
 func NewRuntimeConfig() *RuntimeConfig { return impl.NewRuntimeConfig() }
 
+func NewSameInvocationReentryScope() *SameInvocationReentryScope {
+	return impl.NewSameInvocationReentryScope()
+}
+
 func NewSharedMemory(minPages uint32, maxPages uint32) (*Memory, error) {
 	return impl.NewSharedMemory(minPages, maxPages)
 }
@@ -533,6 +540,10 @@ func SetOptKnob(name string, on bool) bool { return impl.SetOptKnob(name, on) }
 
 func SupportedFeatures() CoreFeatures { return impl.SupportedFeatures() }
 
+func SuspendHostReentry(caller HostModule) (*HostReentrySuspension, error) {
+	return impl.SuspendHostReentry(caller)
+}
+
 func ValidatePluginSet(set PluginSet) error { return impl.ValidatePluginSet(set) }
 
 func ValueExnRef(v ExnRef) Value { return impl.ValueExnRef(v) }
@@ -554,6 +565,8 @@ func ValueI32(v int32) Value { return impl.ValueI32(v) }
 func ValueI64(v int64) Value { return impl.ValueI64(v) }
 
 func ValueOf(t ValType, bits uint64) Value { return impl.ValueOf(t, bits) }
+
+func WithFunctionWorkers(workers int) RuntimeOption { return impl.WithFunctionWorkers(workers) }
 
 func WithGC(gc GCConfig) InstantiateOption { return impl.WithGC(gc) }
 

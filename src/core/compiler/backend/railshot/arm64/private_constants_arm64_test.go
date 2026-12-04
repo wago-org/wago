@@ -203,6 +203,57 @@ func TestPrivateConstantProofSkipsMemoryAndCallImmediates(t *testing.T) {
 	}
 }
 
+func TestImmutableLocalIntegerGlobalsFoldWithoutFoldingImportedOrMutableCells(t *testing.T) {
+	old := privateConstantsEnabled
+	t.Cleanup(func() { privateConstantsEnabled = old })
+	for _, wide := range []bool{false, true} {
+		vt := wasm.I32
+		literal := int64(17)
+		if wide {
+			vt = wasm.I64
+			literal = 0x123456789abcdef
+		}
+		for _, mode := range []string{"local-immutable", "local-mutable", "imported-immutable"} {
+			m := modMem(t, 1, nil, []wasm.ValType{vt}, []byte{0, 0x23, 0, 0x0b})
+			m.Globals = []wasm.Global{{Type: wasm.GlobalType{Type: vt, Mutable: mode == "local-mutable"}, Init: wasm.Expr{Instrs: []wasm.Instruction{{Kind: wasm.InstrI32Const, I32: int32(literal)}}}}}
+			if wide {
+				m.Globals[0].Init.Instrs[0] = wasm.Instruction{Kind: wasm.InstrI64Const, I64: literal}
+			}
+			if mode == "imported-immutable" {
+				m.Imports = []wasm.Import{{Type: wasm.NewGlobalExternType(wasm.GlobalType{Type: vt})}}
+				m.Globals = nil
+			}
+			cell := uint64(0xfeedface)
+			if wide {
+				cell = 0xfeedfacecafebeef
+			}
+			for _, enabled := range []bool{false, true} {
+				privateConstantsEnabled = enabled
+				var stats ModuleStats
+				opts := CompileOptions{}
+				if diagnosticsEnabled {
+					opts.Stats = &stats
+				}
+				got, err := runPrivateGlobalCells(t, m, opts, 0, cell)
+				want := cell
+				folded := enabled && mode == "local-immutable"
+				if folded {
+					want = uint64(literal)
+					if !wide {
+						want = uint64(uint32(literal))
+					}
+				}
+				if err != nil || got != want {
+					t.Fatalf("wide=%v mode=%s enabled=%v got=%x want=%x err=%v", wide, mode, enabled, got, want, err)
+				}
+				if diagnosticsEnabled && (stats.Funcs[0].Peephole["immutable-global-constant"] > 0) != folded {
+					t.Fatalf("wide=%v mode=%s enabled=%v stats=%v", wide, mode, enabled, stats.Funcs[0].Peephole)
+				}
+			}
+		}
+	}
+}
+
 func TestPrivateConstantGlobalHintsSurviveWrapperABI(t *testing.T) {
 	old := privateConstantsEnabled
 	privateConstantsEnabled = true

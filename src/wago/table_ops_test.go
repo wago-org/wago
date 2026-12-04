@@ -3,6 +3,7 @@
 package wago
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -224,6 +225,20 @@ func TestTableFunctionIndexReportsStableRelations(t *testing.T) {
 		if err != nil || !nonNull || got != want {
 			t.Fatalf("TableFunctionIndex(%d) = %d, %v, %v; want %d, true, nil", entry+1, got, nonNull, err, want)
 		}
+	}
+	if ref, nonNull, err := in.ResolveTableFunction("table", 0); err != nil || nonNull || ref != nil {
+		t.Fatalf("ResolveTableFunction(null) = %v, %v, %v; want nil, false, nil", ref, nonNull, err)
+	}
+	ref, nonNull, err := in.ResolveTableFunction("table", 2)
+	if err != nil || !nonNull {
+		t.Fatalf("ResolveTableFunction(2) = %v, %v, %v", ref, nonNull, err)
+	}
+	if len(ref.ParamTypes()) != 0 || len(ref.ResultTypes()) != 1 || ref.ResultTypes()[0] != ValI32 {
+		t.Fatalf("resolved signature = %v -> %v, want () -> i32", ref.ParamTypes(), ref.ResultTypes())
+	}
+	results, err := ref.InvokeContext(context.Background())
+	if err != nil || len(results) != 1 || AsI32(results[0]) != 42 {
+		t.Fatalf("resolved call = %v, %v; want [42], nil", results, err)
 	}
 	if _, _, err := in.TableFunctionIndex("table", 3); err == nil {
 		t.Fatal("TableFunctionIndex(out of bounds) succeeded")

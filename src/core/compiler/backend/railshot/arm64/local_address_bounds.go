@@ -14,7 +14,7 @@ import "github.com/wago-org/wago/src/core/compiler/wasm"
 // prepareLocalAddressBounds proves invariants over every assignment, rather
 // than carrying assignment-version facts across control edges. Declared locals
 // start at zero; parameters remain unknown. Only immediately adjacent constant,
-// constant-mask, and masked-left-shift producers are admitted. Unknown writes
+// constant-mask, remainder, multiplication, and left-shift producers are admitted. Unknown writes
 // invalidate a local for the entire function, including reads before the write.
 // The independent bytecode/local limits bound the extra compilation work.
 func (f *fn) prepareLocalAddressBounds(body []byte) {
@@ -71,6 +71,10 @@ func (f *fn) prepareLocalAddressBounds(body []byte) {
 				current.bound, current.known = previous.bound, true
 				current.aligned8 = previous.bound&7 == 0 || beforePrevious.aligned8
 			}
+		case 0x70: // i32.rem_u with a nonzero constant divisor.
+			if previous.op == 0x41 && previous.bound != 0 {
+				current.bound, current.known = previous.bound-1, true
+			}
 		case 0x74: // i32.shl: do not infer a wrapped upper bound.
 			if previous.op == 0x41 {
 				current.aligned8 = previous.bound&31 >= 3 || beforePrevious.aligned8
@@ -83,6 +87,12 @@ func (f *fn) prepareLocalAddressBounds(body []byte) {
 			}
 		case 0x6c: // multiplying by a multiple of eight clears the low three bits
 			current.aligned8 = previous.op == 0x41 && (previous.aligned8 || beforePrevious.aligned8)
+			if previous.op == 0x41 && beforePrevious.known {
+				maximum := uint64(beforePrevious.bound) * uint64(previous.bound)
+				if maximum <= uint64(^uint32(0)) {
+					current.bound, current.known = uint32(maximum), true
+				}
+			}
 		case 0x6a, 0x6b, 0x72, 0x73: // a known aligned producer and an aligned constant
 			current.aligned8 = previous.op == 0x41 && previous.aligned8 && beforePrevious.aligned8
 		case 0x21, 0x22: // local.set, local.tee

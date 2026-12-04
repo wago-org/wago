@@ -4,11 +4,73 @@ package arm64
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
 	"testing"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
+	rt "github.com/wago-org/wago/src/core/runtime"
 )
+
+func TestFloatCopysignFromUnsignedConversion(t *testing.T) {
+	for _, wide := range []bool{false, true} {
+		constOp, abs, neg, copySign, reinterpret := byte(0x43), byte(0x8b), byte(0x8c), byte(0x98), byte(0xbc)
+		convertU32, convertU64 := byte(0xb3), byte(0xb5)
+		resultType := wasm.I32
+		magnitude, sign := uint64(0x7f812345), uint64(fSignMask32)
+		if wide {
+			constOp, abs, neg, copySign, reinterpret = 0x44, 0x99, 0x9a, 0xa6, 0xbd
+			convertU32, convertU64 = 0xb8, 0xba
+			resultType = wasm.I64
+			magnitude, sign = 0x7ff0000000012345, fSignMask64
+		}
+		for _, input := range []struct {
+			typ     wasm.ValType
+			convert byte
+		}{{wasm.I32, convertU32}, {wasm.I64, convertU64}} {
+			for _, tc := range []struct {
+				unary []byte
+				bits  uint64
+			}{{nil, magnitude}, {[]byte{neg}, magnitude | sign}, {[]byte{neg, abs}, magnitude}} {
+				body := []byte{0, constOp}
+				if wide {
+					body = binary.LittleEndian.AppendUint64(body, magnitude|sign)
+				} else {
+					body = binary.LittleEndian.AppendUint32(body, uint32(magnitude|sign))
+				}
+				body = append(body, 0x20, 0, input.convert)
+				body = append(body, tc.unary...)
+				body = append(body, copySign, reinterpret, 0x0b)
+				m := mod1(t, []wasm.ValType{input.typ}, []wasm.ValType{resultType}, body)
+				for _, value := range []uint64{0, 1, ^uint64(0)} {
+					var stats ModuleStats
+					var opts CompileOptions
+					if diagnosticsEnabled {
+						opts.Stats = &stats
+					}
+					got, err := runArm64WrapperWithOptions(t, m, opts, value)
+					if got != tc.bits || err != nil {
+						t.Fatalf("wide=%v convert=0x%x unary=%x input=%x got=%x want=%x err=%v", wide, input.convert, tc.unary, value, got, tc.bits, err)
+					}
+					if diagnosticsEnabled && stats.Funcs[0].Peephole["unsigned-float-copysign"] != 1 {
+						t.Fatalf("unsigned conversion was emitted for width=%v opcode=0x%x unary=%x", wide, input.convert, tc.unary)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestFloatCopysignFromUnsignedConversionPreservesTrap(t *testing.T) {
+	body := []byte{0, 0x43, 0, 0, 0, 0, 0x20, 0, 0x20, 1, 0x6e, 0xb3, 0x8c, 0x98, 0xbc, 0x0b}
+	m := mod1(t, []wasm.ValType{wasm.I32, wasm.I32}, []wasm.ValType{wasm.I32}, body)
+	_, err := runArm64Wrapper(t, m, 1, 0)
+	var trap *rt.TrapError
+	if !errors.As(err, &trap) || trap.Code != rt.TrapDivZero {
+		t.Fatalf("division by zero = %v", err)
+	}
+}
 
 func TestFloatCopysignPreservesBits(t *testing.T) {
 	for _, wide := range []bool{false, true} {

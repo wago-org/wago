@@ -288,6 +288,8 @@ func (s funcHintSidecar) viewAt(h funcHints, function int) funcHintView {
 // compilation. It must not be copied into the retained per-function summaries.
 type immutableTableHint struct {
 	local             bool
+	preparedLocal     bool
+	preparedTargets   []uint64
 	typeKey           uint64
 	typed             bool
 	monomorphicTarget int

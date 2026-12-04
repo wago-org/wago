@@ -486,7 +486,7 @@ var catalog = []Definition{
 	both("atomic-wait-zero-timeout", "Immediate atomic waits", "resolve literal zero-timeout shared-memory waits in native code"),
 	both("shared-memory-base", "Shared memory backing cache", "reuse stable shared backing addresses while reading live extents"),
 	arm64("atomic-lse", "LSE atomics", "use native acquire/release atomic RMW and compare-exchange on LSE hosts"),
-	both("atomic-static-bounds", "Constant atomic bounds", "prove aligned constant atomic addresses against the declared memory minimum"),
+	both("atomic-static-bounds", "Atomic address proofs", "omit redundant atomic bounds or alignment checks using proven address facts"),
 	both("counted-loop-latch", "Counted loop latch", "fold exact top-tested i32 countdown loops into an architecture-safe latch"),
 	both("straight-line-block", "Straight-line blocks", "retain operand residency through bounded fallthrough blocks and fully spliced private callees"),
 	both("loop-local-params", "Loop parameter locals", "transfer bounded integer loop parameters directly into pinned local homes"),

@@ -411,5 +411,20 @@ func (in *Instance) callVoidNative(entry uintptr) error {
 // same callback identity and RV64 ownership proof before entering native code.
 func (state *instancePluginState) setInvocationIdentity(id invocationID) {
 	state.invocationID = id
+	state.gateInvocation.Store(uint64(id))
 	railshotSetInvocationGateOwner(state, id)
+}
+
+// invocationGateOwnedBy reports whether id already owns this instance's
+// public gate. Host-authorized calls can legitimately return to a relay while
+// its native work is delegated to an imported instance, so native-activation
+// identity alone is insufficient to recognize that same invocation chain.
+func invocationGateOwnedBy(in *Instance, id invocationID) bool {
+	if in == nil || id == 0 {
+		return false
+	}
+	state := in.pluginState.Load()
+	return state != nil &&
+		state.invokeMu.state.Load()&invocationGateHeld != 0 &&
+		invocationID(state.gateInvocation.Load()) == id
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -79,6 +80,46 @@ func TestDecodeModuleByteBackedKeepsRawFunctionBytes(t *testing.T) {
 	}
 	if len(ast.Code[0].Body.Instrs) == 0 || len(ast.Code[0].BodyBytes) != 0 {
 		t.Fatalf("AST oracle did not materialize only instructions: instrs=%d bytes=%x", len(ast.Code[0].Body.Instrs), ast.Code[0].BodyBytes)
+	}
+}
+
+func TestCompilerDecodeKeepsLargeCodeSectionBodies(t *testing.T) {
+	const functions = 68
+	functionTypes := u32(functions)
+	code := u32(functions)
+	bodies := make([][]byte, functions)
+	for i := range bodies {
+		nops := 1027
+		if i == functions/2 {
+			nops = 17 << 10 // larger than a body chunk
+		}
+		// Vary the contents to catch a slice into the wrong body.
+		body := append(bytes.Repeat([]byte{0x01}, nops), 0x41, byte(i&0x3f), 0x1a, 0x0b)
+		functionTypes = append(functionTypes, 0)
+		code = append(code, benchmarkCode(body)...)
+		bodies[i] = body
+	}
+	source := module(
+		section(secType, 1, 0x60, 0, 0),
+		section(secFunction, functionTypes...),
+		section(secCode, code...),
+	)
+	var scratch CompilerDecodeScratch
+	decoded, err := scratch.DecodeForValidation(source, ValidationFeatures{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	if got := len(decoded.Code); got != len(bodies) {
+		t.Fatalf("decoded %d bodies, want %d", got, len(bodies))
+	}
+	for i, body := range bodies {
+		if !bytes.Equal(decoded.Code[i].BodyBytes, body) {
+			t.Fatalf("body %d changed during decode", i)
+		}
+	}
+	if err := ValidateModule(decoded); err != nil {
+		t.Fatal(err)
 	}
 }
 

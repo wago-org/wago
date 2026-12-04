@@ -101,6 +101,29 @@ func (a *Asm) AddExtUXTW(rd, rn, rm Reg) {
 	}
 }
 
+// AddExtSigned adds a sign-extended byte, halfword or word.
+func (a *Asm) AddExtSigned(rd, rn, rm Reg, bits uint8, wide bool) {
+	var option uint32
+	switch bits {
+	case 8:
+		option = 4 // SXTB
+	case 16:
+		option = 5 // SXTH
+	case 32:
+		option = 6 // SXTW
+	default:
+		panic("arm64: invalid signed add extension")
+	}
+	op := uint32(0x0B200000)
+	if wide {
+		op |= 1 << 31
+	}
+	a.word(op | r(rm)<<16 | option<<13 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, true))
+	}
+}
+
 // AddExtUXTWShift adds a zero-extended W operand shifted by 0..4 bits.
 func (a *Asm) AddExtUXTWShift(rd, rn, rm Reg, shift uint8) bool {
 	if shift > 4 {
@@ -438,6 +461,12 @@ func (a *Asm) FmovToGpr(rd, rn Reg, f64 bool) {
 // Fcmp sets NZCV from Rn ? Rm.
 func (a *Asm) Fcmp(rn, rm Reg, f64 bool) {
 	a.word(fbase(f64, 0x1E202000, 0x1E602000) | r(rm)<<16 | r(rn)<<5)
+}
+
+// FcmpZero sets NZCV from Rn ? 0.0 using the dedicated floating-point zero
+// encoding. It avoids materializing a zero in another V register.
+func (a *Asm) FcmpZero(rn Reg, f64 bool) {
+	a.word(fbase(f64, 0x1E202008, 0x1E602008) | r(rn)<<5)
 }
 
 // Frint rounds to integral: mode 'n' (nearest), 'm' (floor), 'p' (ceil), 'z' (trunc).

@@ -3,9 +3,11 @@
 package arm64
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
+	rt "github.com/wago-org/wago/src/core/runtime"
 )
 
 func TestByteReduceLoopSelection(t *testing.T) {
@@ -68,9 +70,49 @@ func TestByteReduceLoopAdmission(t *testing.T) {
 			}
 			cm.CodeImage.Close()
 			want := 0
+			if tc.interrupt {
+				want = 1
+			}
 			if got := stats.Funcs[0].Peephole["byte-reduce-loop"]; got != want {
 				t.Fatalf("selected=%d want=%d", got, want)
 			}
 		})
+	}
+}
+
+func TestInterruptibleByteReducePreservesWeightedSum(t *testing.T) {
+	const first = 7
+	body := []byte{1, 2, 0x7f, 0x41, first, 0x21, 1,
+		0x02, 0x40, 0x03, 0x40, 0x20, 1, 0x20, 0, 0x4f, 0x0d, 1,
+		0x20, 2, 0x20, 1, 0x2d, 0, 0, 0x20, 1, 0x41, 0x6f, 0x6a, 0x6c, 0x6a, 0x21, 2,
+		0x20, 1, 0x41, 1, 0x6a, 0x21, 1, 0x0c, 0, 0x0b, 0x0b, 0x20, 2, 0x0b}
+	module := modMem(t, 1, []wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32}, body)
+	pattern := func(i uint32) byte { return byte(i*17 + 9) }
+	for _, bound := range []uint32{0, first, 8, 10, 15, 22, 69, 71, 72, 103, 65536, 65537} {
+		var want uint32
+		for i := uint32(first); i < bound && i < 65536; i++ {
+			want += uint32(pattern(i)) * (i - 17)
+		}
+		var stats ModuleStats
+		opts := CompileOptions{Interruptible: true}
+		if diagnosticsEnabled {
+			opts.Stats = &stats
+		}
+		got, err := runArm64WrapperMemWithOptions(t, module, opts, bound, func(mem []byte) {
+			for i := range mem {
+				mem[i] = pattern(uint32(i))
+			}
+		})
+		var trap *rt.TrapError
+		if bound > 65536 {
+			if !errors.As(err, &trap) || trap.Code != rt.TrapLinMemOutOfBounds {
+				t.Fatalf("bound %d: got %v, want out-of-bounds trap", bound, err)
+			}
+		} else if err != nil || got != want {
+			t.Fatalf("bound %d: got %#x, %v; want %#x", bound, got, err, want)
+		}
+		if diagnosticsEnabled && stats.Funcs[0].Peephole["byte-reduce-loop"] != 1 {
+			t.Fatalf("bound %d: weighted vector reduction was not emitted", bound)
+		}
 	}
 }

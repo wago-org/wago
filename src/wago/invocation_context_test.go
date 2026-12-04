@@ -11,6 +11,89 @@ import (
 	"github.com/wago-org/wago/tests/support/wasmtest"
 )
 
+type delayedCallbackCancellation struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c delayedCallbackCancellation) Done() <-chan struct{} { return c.done }
+
+func (c delayedCallbackCancellation) Err() error {
+	select {
+	case <-c.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+// Delay the notification until after the callback can observe the parent.
+func (delayedCallbackCancellation) AfterFunc(func()) func() bool {
+	return func() bool { return true }
+}
+
+func TestCallbackInvocationContextObservesParentBeforeNotification(t *testing.T) {
+	parent := delayedCallbackCancellation{Context: context.Background(), done: make(chan struct{})}
+	callback := newCallbackInvocationContext(1, parent)
+	defer callback.finish(context.Canceled)
+	notified := make(chan error, 1)
+	stop := context.AfterFunc(callback, func() { notified <- callback.Err() })
+	defer stop()
+	close(parent.done)
+
+	if err := callback.Err(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("callback Err() after parent cancellation = %v", err)
+	}
+	select {
+	case <-callback.Done():
+	default:
+		t.Fatal("callback reported cancellation without closing Done")
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-notified:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("callback notification error = %v", err)
+		}
+	case <-timer.C:
+		t.Fatal("AfterFunc did not run when the callback was canceled")
+	}
+}
+
+func TestCallbackInvocationContextDirectRegistration(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	outer := newCallbackInvocationContext(1, parent)
+	defer outer.finish(context.Canceled)
+	inner := newCallbackInvocationContext(2, hostReentryContext{Context: outer})
+	defer inner.finish(context.Canceled)
+
+	stopped := make(chan struct{}, 1)
+	stop := afterInvocationCancel(inner, func() { stopped <- struct{}{} })
+	if !stop() || stop() {
+		t.Fatal("a pending registration must stop exactly once")
+	}
+	notified := make(chan struct{})
+	stop = afterInvocationCancel(inner, func() { close(notified) })
+	defer stop()
+
+	cancel()
+	select {
+	case <-notified:
+	case <-time.After(time.Second):
+		t.Fatal("nested registration did not observe parent cancellation")
+	}
+	if stop() || inner.Err() != context.Canceled {
+		t.Fatal("completed registration must report the parent's cancellation")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("stopped registration ran after cancellation")
+	default:
+	}
+}
+
 type invocationContextTestState struct {
 	concrete bool
 	resolver *CallerResolver
@@ -923,7 +1006,7 @@ func TestCallerResolverInvocationMayCancelReentrySnapshot(t *testing.T) {
 				outerParent, innerParent = cancellable, context.Background()
 			}
 			restoreParent := bindHostInvocationParent(in, outerParent)
-			defer restoreParent()
+			defer restoreParent.restore()
 			scope := &in.ensurePluginState().hostScope
 			outer := scope.beginReservedWithID(in, newInvocationID(), nil, outerParent)
 			defer scope.end(outer.generation, outer.parentGeneration)
@@ -942,7 +1025,7 @@ func TestCallerResolverInvocationMayCancelReentrySnapshot(t *testing.T) {
 				}
 				defer restore()
 				restoreInnerParent := bindHostInvocationParent(in, innerParent)
-				defer restoreInnerParent()
+				defer restoreInnerParent.restore()
 				ready <- nil
 				<-release
 			}()

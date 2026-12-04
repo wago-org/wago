@@ -74,7 +74,8 @@ type HostCall func(ctrl uintptr, importIdx uint32, args, results []uint64)
 // code via `call [ctrl+hcTrampoline]` (rbx = linMem, rsp -> the wasm resume
 // address). It saves the wasm callee-saved registers + RSP into the control
 // frame at [rbx-offCustomCtx], publishes that exact frame pointer at trap+8,
-// writes hostCallPending into the trap cell at [rbx-TrapCellPtrOffset], then
+// publishes hostCallPending if the trap cell at [rbx-TrapCellPtrOffset] is
+// still empty, then
 // unwinds to Go via the trap re-entry SP at
 // [rbx-offTrapStackReentry] exactly like the trap path. Assembled from
 // hoststub.s (`as` + objdump); the disassembly offsets are -0x28 (offCustomCtx
@@ -90,7 +91,9 @@ var hostCallStub = []byte{
 	0x4d, 0x89, 0x79, 0x30, // mov  %r15,0x30(%r9)
 	0x4c, 0x8b, 0x43, 0x98, // mov  -0x68(%rbx),%r8      ; r8 = trap cell ptr
 	0x4d, 0x89, 0x48, 0x08, // mov  %r9,0x8(%r8)         ; publish active ctrl
-	0x41, 0xc7, 0x00, 0x00, 0x00, 0x01, 0x00, // movl $0x10000,(%r8)  ; hostCallPending
+	0x31, 0xc0, //             xor  %eax,%eax         ; expect an empty trap cell
+	0x41, 0xba, 0x00, 0x00, 0x01, 0x00, // mov $0x10000,%r10d   ; hostCallPending
+	0xf0, 0x45, 0x0f, 0xb1, 0x10, // lock cmpxchg %r10d,(%r8)  ; preserve a pending trap
 	0x48, 0x8b, 0x63, 0xe8, // mov  -0x18(%rbx),%rsp     ; trap re-entry SP
 	0xc3, //                   ret                       ; -> shared enterNative epilogue
 }

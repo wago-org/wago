@@ -62,6 +62,7 @@ type Runtime struct {
 	hooks                    *hookRegistry
 	publishedHooks           atomic.Pointer[hookRegistry]
 	refStore                 *referenceStore
+	hostStack                runtimeHostStack
 	guestArguments           []string
 
 	plugins       []PluginDefinition
@@ -176,6 +177,13 @@ type RuntimeOption func(*Runtime)
 // bounds-check mode). Defaults to NewRuntimeConfig.
 func WithRuntimeConfig(cfg *RuntimeConfig) RuntimeOption {
 	return func(rt *Runtime) { rt.cfg = cfg.clone() }
+}
+
+// WithFunctionWorkers sets the runtime's per-module compilation worker policy.
+// Zero adapts to module size, one selects serial compilation, and a larger
+// value caps the number of workers.
+func WithFunctionWorkers(workers int) RuntimeOption {
+	return func(rt *Runtime) { rt.cfg = rt.cfg.WithFunctionWorkers(workers) }
 }
 
 // WithImportOverridePolicy sets how import collisions are resolved.
@@ -1548,6 +1556,7 @@ func (rt *Runtime) finishClose(ctx context.Context, state *runtimeCloseState, ho
 	if err := callShutdownSafely("reference store close", store.closeRuntime); err != nil {
 		errs = append(errs, err)
 	}
+	rt.hostStack.close()
 	result := errors.Join(errs...)
 	rt.mu.Lock()
 	rt.state = runtimeClosed

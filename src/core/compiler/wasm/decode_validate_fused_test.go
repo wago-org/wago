@@ -17,6 +17,10 @@ func TestFusedDecodeValidateParity(t *testing.T) {
 				for _, arg := range []uint32{0, 5, 17, 23, 222} {
 					data := mutateDifferentialModule(generatedDifferentialModule(kind, funcs), mutation, arg)
 					want := byteBackedDecodeThenValidateWithFeatures(data, features)
+					_, linkErr := DecodeModuleForLinkValidation(data, features)
+					if (want == nil) != (linkErr == nil) {
+						t.Fatalf("kind=%d funcs=%d mutation=%d arg=%d: separate=%v link=%v", kind, funcs, mutation, arg, want, linkErr)
+					}
 					got := fusedDecodeValidateForTest(data, features)
 					if (want == nil) != (got == nil) {
 						t.Fatalf("kind=%d funcs=%d mutation=%d arg=%d: separate=%v fused=%v", kind, funcs, mutation, arg, want, got)
@@ -26,6 +30,38 @@ func TestFusedDecodeValidateParity(t *testing.T) {
 		}
 	}
 }
+func TestDecodeModuleForLinkValidationDiscardsRawCustomPayload(t *testing.T) {
+	data := []byte{'\x00', 'a', 's', 'm', 1, 0, 0, 0, 0, 5, 1, 'x', 0x10, 0x20, 0x30}
+	module, err := DecodeModuleForLinkValidation(data, ValidationFeatures{})
+	if err != nil || len(module.Customs) != 0 {
+		t.Fatalf("link validation retained the custom section or failed: %v", err)
+	}
+	full, err := DecodeModule(data)
+	if err != nil || len(full.Customs) != 1 || len(full.Customs[0].Data) != 3 {
+		t.Fatalf("ordinary decoding did not retain the custom section: %v", err)
+	}
+}
+
+func TestCompilerDecodeBorrowsCustomPayload(t *testing.T) {
+	source := module(section(secCustom, 1, 'x', 0x10, 0x20))
+	var scratch CompilerDecodeScratch
+	compiler, err := scratch.DecodeForValidation(source, ValidationFeatures{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned, err := DecodeModuleForValidationWithFeatures(source, ValidationFeatures{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := compiler.Customs[0].Data
+	if len(got) != 2 || cap(got) != 2 || &got[0] != &source[len(source)-2] {
+		t.Fatalf("compiler custom payload is not the bounded source view: %x", got)
+	}
+	if &owned.Customs[0].Data[0] == &got[0] || owned.Customs[0].Data[1] != 0x20 {
+		t.Fatal("standalone validation decoder did not preserve owned custom data")
+	}
+}
+
 func FuzzFusedDecodeValidate(f *testing.F) {
 	for kind := uint8(0); kind < 7; kind++ {
 		f.Add(generatedDifferentialModule(kind, 1))

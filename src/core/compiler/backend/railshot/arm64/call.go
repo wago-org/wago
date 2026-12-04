@@ -1444,6 +1444,8 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	f.nativeDeadArrayBatchBytes = 0
 	nativeDeadStructBatchType := f.nativeDeadStructBatchType
 	f.nativeDeadStructBatchType = 0
+	nativeStructAllocation := f.nativeStructAllocation
+	f.nativeStructAllocation = 0
 	nativeArrayHelper, nativeArrayType := f.nativeArrayHelper, f.nativeArrayType
 	f.nativeArrayHelper = 0
 	nativeDeadArrayBytes := f.nativeDeadArrayBytes
@@ -1548,9 +1550,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 		len(ft.Params) == 1 && ft.Params[0] == wasm.I32 &&
 		len(ft.Results) == 1 && ft.Results[0] == wasm.I32
 	if preserveHostGPPins {
-		for r := X19; r <= X27; r++ {
-			hostGPClobbers = hostGPClobbers.remove(r)
-		}
+		hostGPClobbers &^= hostCallPreservedGP
 	}
 	f.spillLocalsForClobbers(hostGPClobbers, hostFPClobbers)
 	if regallocCheckEnabled {
@@ -1592,11 +1592,24 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	if nativeArrayHelper != 0 && !wide {
 		if nativeDeadArrayBytes != 0 {
 			gcDone = f.deadObjectShortcut(nativeDeadArrayBytes, 8)
+		} else if nativeArrayHelper == gcArrayCopy {
+			gcDone = f.arrayScalarCopyShortcut(nativeArrayType, int(slotOf[d-p]))
 		} else if nativeArrayHelper == gcArrayAllocUniform || nativeArrayHelper == gcArrayAllocDefault {
 			gcDone = f.arrayAllocationShortcut(nativeArrayHelper, nativeArrayType, int(slotOf[d-p]))
 		} else {
 			gcDone = f.arrayScalarShortcut(nativeArrayHelper, nativeArrayType, int(slotOf[d-p]))
+			if gcDone < 0 && nativeArrayHelper == gcArraySet {
+				gcDone = f.arrayReferenceStoreShortcut(nativeArrayType, int(slotOf[d-p]))
+			}
 		}
+	}
+
+	if nativeStructAllocation != 0 && !wide {
+		gcDone = f.structAllocationShortcut(nativeStructAllocation-1, int(slotOf[d-p]))
+	}
+
+	if uint32(importIdx) == gcStructDispatchBit|gcStructGet && !wide {
+		gcDone = f.structScalarShortcut(f.nativeStructType, f.nativeStructField, int(slotOf[d-p]))
 	}
 
 	if uint32(importIdx) == gcStructDispatchBit|gcArrayLen {
@@ -2308,7 +2321,10 @@ func (f *fn) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) error {
 		goDone := -1
 		if goDirect >= 0 {
 			f.patchBranch19(goDirect, f.a.Len())
-			if preserveNativeLocals {
+			// The host bridge already saves these integer pins. FP pins and
+			// registers outside its saved bank use the normal local homes.
+			homePins := preserveNativeLocals && (f.pinnedLocalMask&^hostCallPreservedGP != 0 || f.fpinnedLocalMask != 0)
+			if homePins {
 				f.spillLocalsForCall()
 			}
 			// The fixed shared import-only proof excludes helper/foreign guest
@@ -2317,10 +2333,10 @@ func (f *fn) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) error {
 			f.ld64(X11, linMemReg, -int32(offCustomCtx))
 			f.ld32(X9, SP, argOff)
 			f.syncHostStore64(X11, hcArgs, X9)
-			f.a.MovImm64(X16, uint64(b.ImportIndex))
-			f.st32(X11, hcImportIdx, X16)
-			f.a.MovImm64(X16, 0x10001)
-			f.st32(X11, hcNArgs, X16)
+			// The bridge validates the index and both slot counts as one word.
+			const slots = 1 | 1<<16
+			f.a.MovImm64(X16, uint64(b.ImportIndex)|uint64(slots)<<32)
+			f.st64(X11, hcImportIdx, X16)
 			f.ld64(X16, X11, hcTrampoline)
 			if regallocCheckEnabled {
 				f.checkCallClobber()
@@ -2329,8 +2345,12 @@ func (f *fn) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) error {
 			f.ld64(X11, linMemReg, -int32(offCustomCtx))
 			f.syncHostLoad64(X9, X11, hcResults)
 			f.st64(SP, f.spillOff(resultSlot), X9)
-			f.refreshCachedMemoryBoundAfterExternalCall()
-			if preserveNativeLocals {
+			// The bridge preserves X27. A fixed shared memory retains its
+			// backing and size even if the Go callback re-enters the guest.
+			if memory, ok := f.m.MemoryType(0); !ok || !memory.Limits.HasMax || memory.Limits.Min != memory.Limits.Max {
+				f.refreshCachedMemoryBoundAfterExternalCall()
+			}
+			if homePins {
 				f.restoreNativeLeafPreservedLocals(nativeLocals)
 			}
 			f.stats.peep("fixed-shared-direct-go")
@@ -2611,14 +2631,22 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	var returnOffset uint32
 	if localIdx >= 0 {
 		if regallocCheckEnabled {
-			f.checkCallClobber()
+			if preservesPins {
+				f.checkCallClobberPreservingPins()
+			} else {
+				f.checkCallClobber()
+			}
 		}
 		site := f.a.Bl()
 		f.relocs = append(f.relocs, f.newCallReloc(site, localIdx, true))
 		returnOffset = uint32(site + 4)
 	} else {
 		if regallocCheckEnabled {
-			f.checkCallClobber()
+			if preservesPins {
+				f.checkCallClobberPreservingPins()
+			} else {
+				f.checkCallClobber()
+			}
 		}
 		f.a.Blr(indirect)
 		returnOffset = uint32(f.a.Len())
@@ -3148,6 +3176,78 @@ func (f *fn) checkCallType(entry Reg, offset int32, key uint64, typeIdx uint32, 
 	}
 }
 
+// immutableTableTypeKeyBits returns the shortest little-endian key prefix that
+// distinguishes this final call type from every other initialized type in the
+// private immutable table. The runtime compares the same structural keys; a
+// full-key match remains accepted, while any shorter-prefix collision makes the
+// proof fall back to a wider load or the ordinary 64-bit check.
+func (f *fn) immutableTableTypeKeyBits(typeIdx uint32, key uint64) int {
+	if !f.opt(optImmutableTableType) || !f.immutablePreparedTable || f.m.ImportedFuncCount() != 0 {
+		return 64
+	}
+	target, ok := f.m.TypeSubType(typeIdx)
+	if !ok || !target.Final {
+		return 64
+	}
+	bits := 8
+	for local := range f.calleeHints {
+		if !directPreparedMarked(f.immutablePreparedTargets, local) {
+			continue
+		}
+		declared, valid := f.m.FuncTypeIndex(uint32(f.m.ImportedFuncCount() + local))
+		if !valid {
+			return 64
+		}
+		candidate, valid := f.m.StructuralTypeKeyChecked(declared.Index)
+		if !valid {
+			return 64
+		}
+		if candidate == key {
+			continue
+		}
+		if candidate&0xff == key&0xff {
+			bits = max(bits, 16)
+		}
+		if candidate&0xffff == key&0xffff {
+			bits = max(bits, 32)
+		}
+		if candidate&0xffffffff == key&0xffffffff {
+			return 64
+		}
+	}
+	return bits
+}
+
+func (f *fn) checkImmutableTableCallType(entry Reg, offset int32, key uint64, typeIdx uint32, avoid regMask) bool {
+	bits := f.immutableTableTypeKeyBits(typeIdx, key)
+	if bits == 64 {
+		return false
+	}
+	got := f.allocReg(avoid)
+	switch bits {
+	case 8:
+		f.a.Ldrb(got, entry, uint32(offset))
+	case 16:
+		f.a.Ldrh(got, entry, uint32(offset))
+	case 32:
+		f.ld32(got, entry, offset)
+	}
+	mask := uint64(1)<<bits - 1
+	want := uint32(key & mask)
+	if bits == 8 {
+		f.cmpImm(got, want, false)
+	} else {
+		constant := f.allocReg(avoid.add(got))
+		f.a.MovImm32(constant, int32(want))
+		f.cmpRR(got, constant, false)
+		f.release(constant)
+	}
+	f.release(got)
+	f.trapIf(condNE, trapIndirectSig)
+	f.stats.peep(fmt.Sprintf("immutable-table-type-key-%d", bits))
+	return true
+}
+
 func (f *fn) callRef(r *wasm.Reader) error {
 	f.stats.call("ref")
 	typeIdx, err := r.U32()
@@ -3297,7 +3397,9 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	} else if tableIdx == 0 && f.immutableTableTyped && f.immutableTableType == canon {
 		f.stats.peep("immutable-table-type-check-elide")
 	} else {
-		f.checkCallType(idxReg, 8+runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(idxReg, code))
+		if tableIdx != 0 || !f.checkImmutableTableCallType(idxReg, 8+runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(idxReg, code)) {
+			f.checkCallType(idxReg, 8+runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(idxReg, code))
+		}
 	}
 
 	// With one private local immutable table and no function imports, every non-null
@@ -3305,7 +3407,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	// testing the internal-entry tag, emitting the wrapper/cross-instance path, and
 	// reconciling two compiler states. The ordinary OOB/null/type checks above are
 	// still required and deliberately remain on this hot path.
-	if tableIdx == 0 && f.opt(optRegABI) && f.immutableLocalTable && f.monomorphicTarget >= 0 && sigFitsRegABI(ft) && sigIsIntOnly(ft) {
+	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.monomorphicTarget >= 0 && sigFitsRegABI(ft) && sigIsIntOnly(ft) {
 		f.pinned = f.pinned.remove(idxReg)
 		f.release(idxReg)
 		f.pinned = f.pinned.remove(code)
@@ -3323,6 +3425,43 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 				f.gcFrameRoots.RecordCallsite(uint32(f.relocs[relocBase].at+4), 0, rootOffsets)
 			}
 		}
+		return nil
+	}
+	// A private immutable table with no function imports can only contain this
+	// module's internal entries. The signature check above still protects mixed-
+	// type tables; after it succeeds, validate the prepared descriptor invariant
+	// once on the cold-failure branches and call the selected internal entry
+	// directly through the register ABI. This is the polymorphic counterpart of
+	// the monomorphic direct-call specialization above.
+	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.m.ImportedFuncCount() == 0 && len(ft.Results) <= 2 && sigFitsRegABI(ft) && sigIsIntOnly(ft) {
+		home := f.allocReg(maskOf(idxReg, code))
+		f.ld64(home, idxReg, 24)
+		expected := f.allocReg(maskOf(idxReg, code, home))
+		if !f.a.OrrImm64(expected, linMemReg, abi.FuncRefInternalHomeTag) {
+			f.a.MovImm64(expected, abi.FuncRefInternalHomeTag)
+			f.a.Orr64(expected, linMemReg, expected)
+		}
+		f.cmpRR(home, expected, true)
+		f.trapIf(condNE, trapTailUnsupported)
+		f.stats.peep("immutable-local-descriptor-word-check")
+		f.release(expected)
+		f.release(home)
+		f.pinned = f.pinned.remove(idxReg)
+		f.release(idxReg)
+		f.pinned = f.pinned.add(code)
+		f.stats.peep("internal-call-indirect-context-elide")
+		f.stats.peep("immutable-local-indirect-descriptor-elide")
+		f.stats.peep("immutable-local-call-indirect")
+		preservesPins := f.ehTryDepth == 0 && f.fpinnedLocalMask == 0 && immutablePreparedTableTypePreservesPins(f.m, f.immutablePreparedTargets, f.calleeHints, typeIdx)
+		if preservesPins {
+			f.stats.peep("immutable-local-call-preserve-pins")
+		}
+		returnOffset := f.emitRegisterCallVia(ft, -1, preservesPins, -1, code)
+		if recordRoots {
+			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
+		}
+		f.pinned = f.pinned.remove(code)
+		f.release(code)
 		return nil
 	}
 	home := f.allocReg(maskOf(idxReg, code))
@@ -3863,8 +4002,11 @@ func nativeImportIntegerBody(f *fn, body []byte) bool {
 	return true
 }
 
+// The ordinary and integer host park/resume bridges both save X19–X27.
+const hostCallPreservedGP regMask = (1 << (X27 + 1)) - (1 << X19)
+
 // Snapshot the choice once at function setup so all dynamic import alternatives
-// agree on their local-state join. Go and foreign paths still home every pin.
+// agree on their local-state join. A clobbering branch homes live pins.
 func (f *fn) preserveNativeImportLocals(nativeCandidate bool) bool {
 	return nativeCandidate && f.usesCalls && len(f.locals) <= len(localStateSnapshot{}) && (f.m.ImportedFuncCount() > 1 || f.sharedNativePins)
 }

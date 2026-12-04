@@ -60,6 +60,7 @@ func (a *boundedViewHostActivation) dispatchCallerView(args, results []uint64) {
 		in: a.root, scope: scope, generation: generation, parentGeneration: parent,
 		invocationID: invocation.id, reservation: invocation.reservation, exact: binding.exact,
 	}
+	scope.bindReentryOwner(generation, invocation.parent, invocation.reentryOwner)
 	defer scope.end(generation, parent)
 	binding.fn.(CallerHostCallFunc)(Caller{instanceHostModule: caller}, HostCall{
 		params: compactHostSlots(args), results: compactHostSlots(results), sig: binding.sig, exact: binding.exact,
@@ -97,6 +98,7 @@ func boundedHostDispatchCallerView(context unsafe.Pointer, args, results []uint6
 		in: a.root, scope: scope, generation: generation, parentGeneration: parent,
 		invocationID: invocation.id, reservation: invocation.reservation, exact: binding.exact,
 	}
+	scope.bindReentryOwner(generation, invocation.parent, invocation.reentryOwner)
 	defer scope.end(generation, parent)
 	binding.fn.(CallerHostCallFunc)(Caller{instanceHostModule: caller}, HostCall{
 		params: compactHostSlots(args), results: compactHostSlots(results), sig: binding.sig, exact: binding.exact,

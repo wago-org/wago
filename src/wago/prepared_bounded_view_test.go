@@ -74,11 +74,11 @@ func TestPreparedBoundedViewContextAndPanicCleanup(t *testing.T) {
 				ctrl := offHeapSlicePtr(in.ctrl)
 				outer := hostInvocationContext{id: newInvocationID(), parent: context.Background()}
 				restore := bindHostInvocationContext(ctrl, outer)
-				defer restore()
+				defer restore.restore()
 				checkContext := func() {
 					t.Helper()
 					value, ok := hostInvocationContexts.Load(ctrl)
-					if !ok || value.(hostInvocationContext).id != outer.id || value.(hostInvocationContext).parent != outer.parent {
+					if !ok || value.id != outer.id || value.parent != outer.parent {
 						t.Fatal("outer host context changed")
 					}
 				}

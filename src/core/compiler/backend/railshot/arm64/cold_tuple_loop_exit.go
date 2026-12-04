@@ -32,7 +32,7 @@ func (f *fn) tryColdTupleLoopExit(r *wasm.Reader, signature wasm.Reader, types [
 		return false, nil
 	}
 	// Active loopLocalParams already excludes calls, GC/EH, profiling, custom
-	// instructions, interruptibility, compact mode and regional register leases.
+	// instructions, compact mode and regional register leases.
 	index, err := signature.I64()
 	if err != nil || index < 0 || uint64(index) > uint64(^uint32(0)) {
 		return false, nil

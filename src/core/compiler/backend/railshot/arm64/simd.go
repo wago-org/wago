@@ -1784,9 +1784,17 @@ func (f *fn) v128Splat(kind uint32) {
 	s := f.popValue()
 	switch kind {
 	case 15: // i8x16.splat
-		r := f.materialize(s)
+		if s.st.kind == stConst {
+			x := f.allocFReg(0)
+			f.a.NeonMoviB(x, uint8(s.st.cval))
+			f.pushVReg(x)
+			return
+		}
+		r, owned := f.materializeRead(s)
 		x := f.v128SplatScalar(r, 1)
-		f.release(r)
+		if owned {
+			f.release(r)
+		}
 		f.pushVReg(x)
 	case 16: // i16x8.splat
 		r := f.materialize(s)
@@ -2239,6 +2247,9 @@ func (f *fn) emitFD(r *wasm.Reader) error {
 	case 275: // i32x4.relaxed_dot_i8x16_i7x16_add_s: deterministic signed scalar dot-add.
 		f.i32x4RelaxedDotI8x16I7x16AddS()
 	case 15, 16, 17, 18, 19, 20: // splat
+		if reduced, err := f.tryReduceSplatLanes(r, sub); reduced || err != nil {
+			return err
+		}
 		f.v128Splat(sub)
 	case 21, 22, 24, 25, 27, 29, 31, 33: // extract_lane
 		lane, err := r.Byte()

@@ -54,8 +54,9 @@ func TestThreadsStaticBoundsMatchCheckedPath(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer slow.Close()
-			if bytes.Equal(fast.code, slow.code) == tc.proven {
-				t.Fatal("constant bounds proof did not select exactly the admitted cases")
+			aligned := (uint64(tc.address)+uint64(tc.offset))&7 == 0
+			if bytes.Equal(fast.code, slow.code) == (tc.proven || aligned) {
+				t.Fatal("constant bounds or alignment proof did not select exactly the admitted cases")
 			}
 
 			var reference []uint64

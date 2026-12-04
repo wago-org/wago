@@ -159,7 +159,7 @@ func TestScalarLoopUnrollChecksEveryIteration(t *testing.T) {
 								if err != nil || fold(got) != want {
 									t.Fatalf("wide=%t variant=%s enabled=%t workers=%d count=%d initial=%x value=%x got=%x err=%v want=%x", wide, variant, enabled, workers, count, initial, value, got, err, want)
 								}
-								positive := variant == "ordinary" || variant == "signed" || variant == "index-read" || variant == "post-index-read" || variant == "multiply-index" || variant == "select-index"
+								positive := variant == "ordinary" || variant == "signed" || variant == "interruptible" || variant == "index-read" || variant == "post-index-read" || variant == "multiply-index" || variant == "select-index"
 								if diagnosticsEnabled && (stats.Funcs[0].Peephole["scalar-loop-unroll"] != 0) != (enabled && positive && !profileEnabled) {
 									t.Fatalf("unroll path mismatch: wide=%t variant=%s enabled=%t", wide, variant, enabled)
 								}

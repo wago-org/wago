@@ -88,6 +88,9 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) {
 		len(f.customInstructions) == 0 && (f.stats == nil || !f.stats.RecordSources)
 	var condNegSites [16]int
 	condNegN := 0
+	var multiplyCompareSites [16]int
+	multiplyCompareN := 0
+	multiplyCompareEligible := f.hasLoop && !f.opaqueFragments && !f.moduleEH && len(f.customInstructions) == 0
 	branchPairCandidate, storeLoadCandidate := false, false
 	exitCompareCandidate, testCompareCandidate := false, false
 	branchFold := f.opt(optBranchFold)
@@ -97,6 +100,12 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) {
 	b = b[:n:n]
 	for pc := 0; pc <= len(b)-4; pc += 4 {
 		w := rdWord(b, pc)
+		if multiplyCompareEligible && multiplyCompareN < len(multiplyCompareSites) && pc+12 <= n &&
+			w&0x7fe0fc00 == 0x1b007c00 && multiplyCompareWords(w, rdWord(b, pc+4)) &&
+			rdWord(b, pc+8)&0xff000010 == 0x54000000 {
+			multiplyCompareSites[multiplyCompareN] = pc
+			multiplyCompareN++
+		}
 		if condNegEligible && condNegN < len(condNegSites) && pc+12 <= n &&
 			(w&0xffffffe0 == 0xd2800000 && rdWord(b, pc+4)&0xffe0fc00 == 0x4b000000 ||
 				w&0xfffffc00 == 0x131f7c00) {
@@ -190,6 +199,17 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) {
 	}
 	if threadCandidate {
 		f.threadTakenZeroBranches(b, n, targets)
+	}
+	for _, first := range multiplyCompareSites[:multiplyCompareN] {
+		if second, ok := repeatedMultiplyCompare(b, first, targets, entryOffsets); ok {
+			wrWord(b, second, nopWord)
+			f.recordDeadHole(second)
+			f.stats.peep("repeated-multiply-compare")
+			if foldConditionalAccumulatorIncrement(b, second+4, targets, entryOffsets) {
+				f.recordDeadHole(second + 12)
+				f.stats.peep("conditional-accumulator-increment")
+			}
+		}
 	}
 	if storeLoadCandidate {
 		f.forwardStoreLoads(b, n, targets)

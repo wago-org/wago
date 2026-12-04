@@ -12,11 +12,34 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	wruntime "github.com/wago-org/wago/src/core/runtime"
 	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 )
+
+const functionIndexInvokePrefix = "\xffwago:function-index:"
+
+func functionIndexInvokeName(index uint32) string {
+	return functionIndexInvokePrefix + strconv.FormatUint(uint64(index), 10)
+}
+
+func parseFunctionIndexInvokeName(name string) (uint32, bool) {
+	if !strings.HasPrefix(name, functionIndexInvokePrefix) {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(name[len(functionIndexInvokePrefix):], 10, 32)
+	return uint32(n), err == nil
+}
+
+// InvokeFunctionIndexContext invokes a function by its Wasm function index.
+// It is the indexed counterpart of InvokeContext and is primarily useful after
+// resolving a funcref table entry with TableFunctionIndex.
+func (in *Instance) InvokeFunctionIndexContext(ctx context.Context, index uint32, args ...uint64) ([]uint64, error) {
+	return in.InvokeContext(ctx, functionIndexInvokeName(index), args...)
+}
 
 // InvokeValues is the high-level, context-aware, typed invocation: arguments and results
 // are typed Values checked against the export's signature. It wraps the low-level
@@ -344,6 +367,127 @@ func (in *Instance) TableFunctionIndex(name string, entry uint64) (index uint32,
 		}
 	}
 	return 0, false, fmt.Errorf("table %q index %d contains a function outside this instance", name, entry)
+}
+
+// TableFunctionReference is a callable function resolved from a funcref table.
+// It retains the owning instance identity internally, including when the table
+// is imported from another instance.
+type TableFunctionReference struct {
+	owner   *Instance
+	index   uint32
+	params  []ValType
+	results []ValType
+}
+
+func (f *TableFunctionReference) ParamTypes() []ValType  { return append([]ValType(nil), f.params...) }
+func (f *TableFunctionReference) ResultTypes() []ValType { return append([]ValType(nil), f.results...) }
+
+// HasParkedCaller reports whether caller identifies a live native activation
+// of the function's owning instance. It does not keep the callback alive.
+func (f *TableFunctionReference) HasParkedCaller(caller HostModule) bool {
+	return f != nil && f.owner.HasParkedCaller(caller)
+}
+
+// HasParkedCaller reports whether caller's live invocation owns a native
+// activation of this instance, including through a linked shim.
+func (in *Instance) HasParkedCaller(caller HostModule) bool {
+	h, ok := resolveHostCaller(caller)
+	return in != nil && ok && h.valid() && isNativeActive(in, h.invocationID) &&
+		railshotCanReenter(in, h.invocationID)
+}
+
+func (f *TableFunctionReference) InvokeContext(ctx context.Context, args ...uint64) ([]uint64, error) {
+	if f == nil || f.owner == nil {
+		return nil, fmt.Errorf("wago: nil table function reference")
+	}
+	return f.owner.InvokeFunctionIndexContext(ctx, f.index, args...)
+}
+func (f *TableFunctionReference) InvokeFromHost(ctx context.Context, caller HostModule, args ...uint64) ([]uint64, error) {
+	if f == nil || f.owner == nil {
+		return nil, fmt.Errorf("wago: nil table function reference")
+	}
+	return f.owner.InvokeFunctionIndexFromHost(ctx, caller, f.index, args...)
+}
+
+// InvokeFromParkedHost is the indexed counterpart of Instance.InvokeFromParkedHost.
+func (f *TableFunctionReference) InvokeFromParkedHost(ctx context.Context, caller HostModule, args ...uint64) ([]uint64, error) {
+	if f == nil || f.owner == nil {
+		return nil, fmt.Errorf("wago: nil table function reference")
+	}
+	return f.owner.InvokeFromParkedHost(ctx, caller, functionIndexInvokeName(f.index), args...)
+}
+
+// ResolveTableFunction resolves an exported funcref table entry to a callable
+// reference. A null entry returns nonNull=false. Unlike TableFunctionIndex, it
+// follows cross-instance table entries to their actual owning instance.
+func (in *Instance) ResolveTableFunction(name string, entry uint64) (ref *TableFunctionReference, nonNull bool, err error) {
+	if err := in.beginInvocation(); err != nil {
+		return nil, false, fmt.Errorf("table %q: %w", name, err)
+	}
+	defer in.endInvocation()
+	unlockNative := in.lockInstanceNativeStateForHostAccess()
+	defer unlockNative()
+	if in.c == nil {
+		return nil, false, fmt.Errorf("instance has no compiled module")
+	}
+	tableIndex, ok := in.c.tableExports[name]
+	if !ok {
+		return nil, false, fmt.Errorf("no exported table %q", name)
+	}
+	if in.c.tableElementType(tableIndex) != ValFuncRef {
+		return nil, false, fmt.Errorf("exported table %q is not a funcref table", name)
+	}
+	desc := in.tableDescriptor(tableIndex)
+	if len(desc) < 8 {
+		return nil, false, fmt.Errorf("exported table %q descriptor is invalid", name)
+	}
+	size := uint64(binary.LittleEndian.Uint32(desc))
+	if entry >= size {
+		return nil, false, fmt.Errorf("table %q index %d out of bounds (size %d)", name, entry, size)
+	}
+	stride := in.c.tableEntryBytes(tableIndex)
+	if entry > uint64((maxInt()-8-wruntime.TableEntryRefSlotOffset)/stride) {
+		return nil, false, fmt.Errorf("table %q index %d overflows host addressing", name, entry)
+	}
+	offset := 8 + int(entry)*stride + wruntime.TableEntryRefSlotOffset
+	if offset < 8 || offset+8 > len(desc) {
+		return nil, false, fmt.Errorf("exported table %q descriptor is truncated", name)
+	}
+	identity := binary.LittleEndian.Uint64(desc[offset:])
+	if identity == 0 {
+		return nil, false, nil
+	}
+	owner, canonical := in, identity
+	if _, local := in.funcrefDescriptorIndex(identity); !local {
+		if in.refStore == nil {
+			return nil, false, fmt.Errorf("table %q index %d has no reference store", name, entry)
+		}
+		in.refStore.mu.Lock()
+		var valid bool
+		owner, canonical, valid = in.refStore.canonicalFuncrefOwnerLocked(in, identity)
+		in.refStore.mu.Unlock()
+		if !valid || owner == nil {
+			return nil, false, fmt.Errorf("table %q index %d contains an invalid function reference", name, entry)
+		}
+	}
+	functionIndex, ok := owner.funcrefDescriptorIndex(canonical)
+	if !ok {
+		return nil, false, fmt.Errorf("table %q index %d contains an invalid function descriptor", name, entry)
+	}
+	var params, results []ValType
+	if functionIndex < owner.c.NumImports {
+		if functionIndex >= len(owner.c.importFuncSigs) {
+			return nil, false, fmt.Errorf("table %q index %d function signature is unavailable", name, entry)
+		}
+		params, results = owner.c.importFuncSigs[functionIndex].Params, owner.c.importFuncSigs[functionIndex].Results
+	} else {
+		local := functionIndex - owner.c.NumImports
+		if local < 0 || local >= len(owner.c.Funcs) {
+			return nil, false, fmt.Errorf("table %q index %d function is out of range", name, entry)
+		}
+		params, results = owner.c.Funcs[local].Params, owner.c.Funcs[local].Results
+	}
+	return &TableFunctionReference{owner: owner, index: uint32(functionIndex), params: append([]ValType(nil), params...), results: append([]ValType(nil), results...)}, true, nil
 }
 
 // SetGlobalValue writes a mutable exported global, checking the value's type

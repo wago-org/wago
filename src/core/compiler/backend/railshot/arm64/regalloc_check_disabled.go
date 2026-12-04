@@ -27,6 +27,7 @@ func (*fn) checkOccupy(*elem, Reg, bool)         {}
 func (*fn) checkBeginSlots(int, int, int) func() { return nil }
 func (*fn) checkImmutable(Reg, bool, int)        {}
 func (*fn) checkCallClobber()                    {}
+func (*fn) checkCallClobberPreservingPins()      {}
 func checkSize(machineType) int                  { return 0 }
 
 func (*fn) checkBeginRegMoves([]regMove, bool) func() { return nil }

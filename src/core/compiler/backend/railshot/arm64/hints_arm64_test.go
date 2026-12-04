@@ -694,7 +694,6 @@ func TestImmutableLocalTableCallIndirectSpecialization(t *testing.T) {
 	if got := stats.Funcs[1].Peephole["immutable-table-type-check-elide"]; got != 1 {
 		t.Fatalf("type-check elision count = %d, want 1", got)
 	}
-
 	m.Exports = append(m.Exports, wasm.Export{Name: "table", Index: wasm.ExternIdx{Kind: wasm.ExternTable, Index: 0}})
 	hints, _, _, err := computeModuleHints(m, m.GlobalCount(), m.ImportedFuncCount())
 	if err != nil {
@@ -705,7 +704,40 @@ func TestImmutableLocalTableCallIndirectSpecialization(t *testing.T) {
 	}
 }
 
+func TestImmutableLocalTableRequiresEveryTargetToPreservePins(t *testing.T) {
+	requireCompilerDiagnostics(t)
+	i32 := []wasm.ValType{wasm.I32}
+	elem := []byte{0x00, 0x41, 0x00, 0x0b, 0x02, 0x00, 0x01}
+	withLocalBody := []byte{0x01, 0x01, 0x7f, 0x20, 0x00, 0x0b}
+	withLocal := append(wasmtest.ULEB(uint32(len(withLocalBody))), withLocalBody...)
+	mod := wasmtest.Module(
+		wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType(i32, i32))),
+		wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0), wasmtest.ULEB(0), wasmtest.ULEB(0))),
+		wasmtest.Section(4, wasmtest.Vec([]byte{0x70, 0x00, 0x02})),
+		wasmtest.Section(9, wasmtest.Vec(elem)),
+		wasmtest.Section(10, wasmtest.Vec(
+			wasmtest.Code([]byte{0x20, 0x00, 0x0b}),
+			withLocal,
+			wasmtest.Code([]byte{0x20, 0x00, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b}),
+		)),
+	)
+	m, err := wasm.DecodeModule(mod)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	var stats ModuleStats
+	compiled, err := CompileModuleWith(m, CompileOptions{Stats: &stats, Optimizations: map[string]bool{"inline": false}})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	compiled.CodeImage.Close()
+	if got := stats.Funcs[2].Peephole["immutable-local-call-preserve-pins"]; got != 0 {
+		t.Fatalf("mixed target set preserved caller pins %d times", got)
+	}
+}
+
 func TestImmutableLocalTableMixedTypesKeepDynamicCheck(t *testing.T) {
+	requireCompilerDiagnostics(t)
 	i32 := []wasm.ValType{wasm.I32}
 	elem := []byte{0x00, 0x41, 0x00, 0x0b, 0x02, 0x00, 0x01}
 	mod := wasmtest.Module(
@@ -713,12 +745,13 @@ func TestImmutableLocalTableMixedTypesKeepDynamicCheck(t *testing.T) {
 			wasmtest.FuncType(i32, i32),
 			wasmtest.FuncType(nil, i32),
 		)),
-		wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0), wasmtest.ULEB(1))),
+		wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0), wasmtest.ULEB(1), wasmtest.ULEB(0))),
 		wasmtest.Section(4, wasmtest.Vec([]byte{0x70, 0x00, 0x02})),
 		wasmtest.Section(9, wasmtest.Vec(elem)),
 		wasmtest.Section(10, wasmtest.Vec(
 			wasmtest.Code([]byte{0x20, 0x00, 0x0b}),
 			wasmtest.Code([]byte{0x41, 0x07, 0x0b}),
+			wasmtest.Code([]byte{0x20, 0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b}),
 		)),
 	)
 	m, err := wasm.DecodeModule(mod)
@@ -727,6 +760,22 @@ func TestImmutableLocalTableMixedTypesKeepDynamicCheck(t *testing.T) {
 	}
 	if _, ok := immutableLocalTableType(m); ok {
 		t.Fatal("mixed-signature table was classified as uniform")
+	}
+	for _, enabled := range []bool{true, false} {
+		var stats ModuleStats
+		compiled, err := CompileModuleWith(m, CompileOptions{Stats: &stats, Optimizations: map[string]bool{"inline": false, "immutable-table-type": enabled}})
+		if err != nil {
+			t.Fatalf("compile enabled=%t: %v", enabled, err)
+		}
+		compiled.CodeImage.Close()
+		narrow := stats.Funcs[2].Peephole["immutable-table-type-key-8"] + stats.Funcs[2].Peephole["immutable-table-type-key-16"] + stats.Funcs[2].Peephole["immutable-table-type-key-32"]
+		want := 0
+		if enabled {
+			want = 1
+		}
+		if narrow != want {
+			t.Fatalf("narrow type checks enabled=%t: got %d, want %d", enabled, narrow, want)
+		}
 	}
 }
 
