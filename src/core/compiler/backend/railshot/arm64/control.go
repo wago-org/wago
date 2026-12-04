@@ -1920,7 +1920,9 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				setLocals[i] = uint16(absolute)
 			}
 		}
-		pinPreservingCalls := hasCall && collect != nil && collect.callsPreservePins
+		// An exhausted scan can leave a partial constant mask and no contrary
+		// call evidence. A nil set means the loop boundary was never proved.
+		pinPreservingCalls := setLocals != nil && hasCall && collect != nil && collect.callsPreservePins
 		if collectConsts && (!hasCall || pinPreservingCalls) {
 			fr.flags |= ctrlFlags(uses.mask) << 12
 			loopConstCallsPreservePins = pinPreservingCalls
