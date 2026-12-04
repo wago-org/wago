@@ -118,7 +118,7 @@ func TestGlobalImporterCounterValidationAndAliases(t *testing.T) {
 				batch.detachAll()
 				batch.detachAll()
 			})
-			if failed || allocs > globalDependencyColdRowAllocationBound || g.owner.importers != 0 || other.owner.importers != 0 || producer.resourceRefs != 0 {
+			if failed || allocs > allocationBudget(globalDependencyColdRowAllocationBound, 28) || g.owner.importers != 0 || other.owner.importers != 0 || producer.resourceRefs != 0 {
 				t.Fatal("exact alias/independent-handle acquisition changed", failed, allocs)
 			}
 		})

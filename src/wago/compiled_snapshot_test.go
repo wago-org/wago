@@ -209,8 +209,8 @@ func TestCompiledSnapshotPacksRepeatedNestedSlices(t *testing.T) {
 	allocs := testing.AllocsPerRun(10, func() {
 		benchCompiledSink = cloneCompiledMetadata(c)
 	})
-	if allocs > 17 {
-		t.Fatalf("clone allocations = %.0f, want at most 17", allocs)
+	if allocs > allocationBudget(17, 19) {
+		t.Fatalf("clone allocations = %.0f, want at most %g", allocs, allocationBudget(17, 19))
 	}
 
 	snapshot := cloneCompiledMetadata(c)

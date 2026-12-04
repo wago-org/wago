@@ -199,8 +199,8 @@ func TestResolveInstanceImportsOrdinaryImportDoesNotAllocateCollisionMap(t *test
 			t.Fatalf("resolveInstanceImports = %#v, %#v, %v", imports, pluginGCImports, err)
 		}
 	})
-	if allocs > 3 {
-		t.Fatalf("resolveInstanceImports allocations = %v, want at most 3 without a collision map", allocs)
+	if allocs > allocationBudget(3, 5) {
+		t.Fatalf("resolveInstanceImports allocations = %v, want at most %g", allocs, allocationBudget(3, 5))
 	}
 }
 

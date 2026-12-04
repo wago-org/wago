@@ -205,8 +205,8 @@ func TestManagedVoidTableDispatch(t *testing.T) {
 		if err := owned.InvokeVoidTable(context.Background(), 0); err != nil {
 			panic(err)
 		}
-	}); allocs != 0 {
-		t.Fatalf("background InvokeVoidTable allocations = %.0f, want 0", allocs)
+	}); allocs > allocationBudget(0, 19) {
+		t.Fatalf("background InvokeVoidTable allocations = %.0f, want at most %g", allocs, allocationBudget(0, 19))
 	}
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()

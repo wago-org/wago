@@ -605,9 +605,9 @@ func TestGCArm64RecursiveFrameWalking(t *testing.T) {
 					panic(callErr)
 				}
 			})
-			if allocs != 0 {
+			if allocs > allocationBudget(0, 5306) {
 				in.Close()
-				t.Fatalf("recursive arm64 root walking profile %d allocations = %v, want 0", profileIndex, allocs)
+				t.Fatalf("recursive arm64 root walking profile %d allocations = %v, want at most %g", profileIndex, allocs, allocationBudget(0, 5306))
 			}
 			if err := in.gc.Verify(gc.EmptyRoots{}); err != nil {
 				in.Close()

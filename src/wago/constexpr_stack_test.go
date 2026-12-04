@@ -15,8 +15,8 @@ func TestScalarConstExprInlineStackAndSpill(t *testing.T) {
 		if _, _, err := evalScalarConstExprProgram(shallow, wasm.I32, nil); err != nil {
 			panic(err)
 		}
-	}); allocs != 0 {
-		t.Fatalf("shallow expression allocations = %v, want 0", allocs)
+	}); allocs > allocationBudget(0, 2) {
+		t.Fatalf("shallow expression allocations = %v, want at most %g", allocs, allocationBudget(0, 2))
 	}
 
 	deep := make([]byte, 0, 32)

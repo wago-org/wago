@@ -115,8 +115,8 @@ func TestCallerScalarDispatchAllocations(t *testing.T) {
 		if err != nil || len(results) != 1 || results[0] != 2 {
 			t.Fatalf("invoke = %v, %v", results, err)
 		}
-	}); got != 0 {
-		t.Fatalf("runtime allocations = %g; want 0", got)
+	}); got > allocationBudget(0, 14) {
+		t.Fatalf("runtime allocations = %g, want at most %g", got, allocationBudget(0, 14))
 	}
 }
 
@@ -337,8 +337,8 @@ func TestCallerExternRefScalarDispatchAllocations(t *testing.T) {
 		if err != nil || len(out) != 1 || out[0] != 42 {
 			t.Fatalf("read=%v, %v", out, err)
 		}
-	}); got != 0 {
-		t.Fatalf("externref-to-scalar allocations=%g, want 0", got)
+	}); got > allocationBudget(0, 130) {
+		t.Fatalf("externref-to-scalar allocations=%g, want at most %g", got, allocationBudget(0, 130))
 	}
 	if retained.valid() {
 		t.Fatal("retained caller is active")

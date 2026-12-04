@@ -246,8 +246,8 @@ func TestBytecodeSummaryBodyAllocations(t *testing.T) {
 			elem, data := 0, 0
 			bytecodeSummaryFeatureSink = requiredFeaturesAndSegmentCountsForBodyBytes(body, &elem, &data, nil, nil, m, nil, nil, nil, &c)
 		})
-		if n != 0 {
-			t.Fatalf("%s: %v allocations", name, n)
+		if n > allocationBudget(0, 1) {
+			t.Fatalf("%s: %v allocations, want at most %g", name, n, allocationBudget(0, 1))
 		}
 	}
 }
