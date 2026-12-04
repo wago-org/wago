@@ -37,6 +37,7 @@ type referenceStore struct {
 	runtimeClosed    bool
 	liveInstances    uint32
 	liveObjects      uint32
+	hostDispatchFree uint32
 	instances        map[*Instance]*referenceStoreInstance
 	typeKeys         map[uint64]structuralTypeRegistration
 	instanceTypes    map[*Instance][]uint64
@@ -47,7 +48,6 @@ type referenceStore struct {
 	externSeed       uint32
 	externFree       uint32
 	externrefs       []externrefSlot
-	hostDispatchFree []uint32
 	gcDomains        *gcDomainTopology
 }
 
@@ -1226,6 +1226,8 @@ func (s *gcPublicState) appendArgumentRootSlot(slot uint32) {
 type externrefSlot struct {
 	value      any
 	generation uint32
+	// The generation field holds the next host dispatch slot while an
+	// internal slot is idle. Host dispatch never issues public tokens.
 	// nextFree is a pin count for a live public slot, a free-list link for a
 	// released public slot, or externrefInternalSlot for an internal owner.
 	nextFree uint32
@@ -2379,10 +2381,11 @@ func (s *referenceStore) allocateHostDispatchLocked(value any) (uint32, error) {
 	if s.runtimeClosed {
 		return 0, fmt.Errorf("wago: reference store is closed")
 	}
-	if n := len(s.hostDispatchFree); n != 0 {
-		index := s.hostDispatchFree[n-1]
-		s.hostDispatchFree = s.hostDispatchFree[:n-1]
-		s.externrefs[index-1].value = value
+	if index := s.hostDispatchFree; index != 0 {
+		slot := &s.externrefs[index-1]
+		s.hostDispatchFree = slot.generation
+		slot.generation = 1
+		slot.value = value
 		return index, nil
 	}
 	if len(s.externrefs) >= int(hostFuncRefDispatchBit-1) {
@@ -2403,8 +2406,8 @@ func (s *referenceStore) releaseHostDispatchLocked(index uint32, value any) {
 		return
 	}
 	slot.value = nil
-	slot.generation = nextExternrefGeneration(slot.generation)
-	s.hostDispatchFree = append(s.hostDispatchFree, index)
+	slot.generation = s.hostDispatchFree
+	s.hostDispatchFree = index
 }
 
 func (s *referenceStore) hostFuncRefDispatch(dispatch uint32) (*HostFuncRef, *hostFuncRefDispatchBinding) {
@@ -3470,7 +3473,7 @@ func (s *referenceStore) resolveExternref(token uint64) (any, bool) {
 		return nil, false
 	}
 	slot := &s.externrefs[index-1]
-	if slot.generation != generation {
+	if slot.generation != generation || slot.nextFree == externrefInternalSlot || slot.value == releasedExternrefValue {
 		return nil, false
 	}
 	if value, ok := slot.value.(interface{ externrefPublicValue() any }); ok {
@@ -3537,7 +3540,7 @@ func (s *referenceStore) releaseEntriesLocked() referenceTokenEntries {
 	}
 	clear(s.externrefs)
 	s.externrefs = nil
-	s.hostDispatchFree = nil
+	s.hostDispatchFree = 0
 	s.externKey = 0
 	s.externSeed = 0
 	s.externFree = 0
