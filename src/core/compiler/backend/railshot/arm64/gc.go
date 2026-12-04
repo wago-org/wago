@@ -290,6 +290,9 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		params = append(params, wasm.I32)
 		result := wasm.RefVal(wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
+		if helper == gcStructAllocOne {
+			f.nativeStructAllocation = typeIndex + 1
+		}
 		if err := f.callGCStructHelper(helper, params, []wasm.ValType{result}); err != nil {
 			return err
 		}
@@ -340,6 +343,9 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(fieldIndex)})
+		if helper == gcStructGet {
+			f.nativeStructType, f.nativeStructField = typeIndex, fieldIndex
+		}
 		object := wasm.RefVal(wasm.Ref(true, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
 		return f.callGCStructHelper(helper, []wasm.ValType{object, wasm.I32, wasm.I32}, []wasm.ValType{resultType})
 	case 5:
@@ -961,7 +967,8 @@ func (f *fn) callGCStructHelper(helper uint32, params, results []wasm.ValType) e
 		}
 		payload = dispatchHelper
 	}
-	if helper == gcArrayGet || helper == gcArrayFill || helper == gcArrayAllocUniform || helper == gcArrayAllocDefault {
+	if helper == gcArrayGet || helper == gcArraySet || helper == gcArrayFill || helper == gcArrayAllocUniform || helper == gcArrayAllocDefault ||
+		helper == gcArrayCopy && params[0] == params[2] {
 		top := f.s.back()
 		if top != nil && top.elemKind() == ekValue && top.st.kind == stConst {
 			f.nativeArrayHelper, f.nativeArrayType = helper, uint32(top.st.cval)

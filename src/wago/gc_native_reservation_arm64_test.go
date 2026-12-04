@@ -4,10 +4,8 @@ package wago
 
 import (
 	"github.com/wago-org/wago/src/core/compiler/wasm"
-	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 	"github.com/wago-org/wago/tests/support/wasmtest"
 	"testing"
-	"unsafe"
 )
 
 func TestGCARM64LiveStructDoesNotPrepareUnusedHandles(t *testing.T) {
@@ -33,9 +31,8 @@ func TestGCARM64LiveStructDoesNotPrepareUnusedHandles(t *testing.T) {
 		if err != nil || len(got) != 1 || got[0] != i {
 			t.Fatalf("run=%v,%v", got, err)
 		}
-		view := in.gc.NativeView()
-		state := (*[gc.NativeStructAllocStateSize]byte)(unsafe.Pointer(view.StructAllocState))
-		if n := *(*uint32)(unsafe.Pointer(&state[gc.NativeStructAllocCountOffset])); n != 0 {
+		structCount, _ := in.gc.NativeAllocationReservationCounts()
+		if n := structCount; n != 0 {
 			t.Fatalf("live struct prepared %d unused handles after %d calls", n, i+1)
 		}
 	}
@@ -69,9 +66,8 @@ func TestGCARM64WideArrayDoesNotPrepareUnconsumableState(t *testing.T) {
 			t.Fatalf("run=%v,%v", got, err)
 		}
 	}
-	view := in.gc.NativeView()
-	state := (*[gc.NativeLargeArrayAllocStateSize]byte)(unsafe.Pointer(view.LargeArrayAllocState))
-	if n := *(*uint32)(unsafe.Pointer(&state[gc.NativeStructAllocCountOffset])); n != 0 {
+	_, largeArrayCount := in.gc.NativeAllocationReservationCounts()
+	if n := largeArrayCount; n != 0 {
 		t.Fatalf("prepared %d large-array reservations without ARM64 consumer", n)
 	}
 	if got := in.gc.Stats().Allocations; got != 2000 {

@@ -100,7 +100,7 @@ func TestScalarBranchLoopPreservesDispatchAndEveryExit(t *testing.T) {
 							if err != nil || got != fold(sum+index+state) {
 								t.Fatalf("wide=%t variant=%s enabled=%t workers=%d bounds=%x seed=%x got=%x err=%v want=%x", wide, variant, enabled, workers, pair, seed, got, err, fold(sum+index+state))
 							}
-							positive := variant == "ordinary" || variant == "two-exits" || variant == "outer-exit"
+							positive := variant == "ordinary" || variant == "two-exits" || variant == "outer-exit" || variant == "interruptible"
 							if diagnosticsEnabled && (stats.Funcs[0].Peephole["scalar-loop-unroll-branches"] != 0) != (enabled && positive && !profileEnabled) {
 								t.Fatalf("branch unroll admission wide=%t variant=%s enabled=%t stats=%v", wide, variant, enabled, stats.Funcs[0].Peephole)
 							}

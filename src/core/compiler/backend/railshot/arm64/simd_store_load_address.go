@@ -102,6 +102,14 @@ func (f *fn) matchRepeatedAddress(r *wasm.Reader, e *elem, wide bool, budget *in
 	if e.elemKind() != ekDeferred {
 		return false
 	}
+	if wide && (e.deferredOp() == opZExt32 || e.deferredOp() == opSExt32) {
+		if !f.matchRepeatedAddress(r, f.s.arg0(e), false, budget) {
+			return false
+		}
+		op, err := r.Byte()
+		return err == nil && (op == 0xad && e.deferredOp() == opZExt32 ||
+			op == 0xac && e.deferredOp() == opSExt32)
+	}
 	switch e.deferredOp() {
 	case opAdd, opSub, opMul, opAnd, opOr, opXor, opShl, opShrU, opShrS:
 	default:

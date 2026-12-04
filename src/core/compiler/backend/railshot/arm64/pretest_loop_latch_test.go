@@ -206,3 +206,62 @@ func TestPretestLoopLatchLoadedPointerExecution(t *testing.T) {
 		}
 	}
 }
+
+// This rotate loop uses a register-resident pretest and only the scalar tail
+// latch can remove its extra branch. Keep both interrupt polls in the image.
+func TestPretestLoopLatchInterruptible(t *testing.T) {
+	body := []byte{1, 1, 0x7f, 0x02, 0x40, 0x03, 0x40, 0x20, 2, 0x20, 0, 0x4f, 0x0d, 1,
+		0x20, 1, 0x41, 5, 0x77, 0x41, 29, 0x6c, 0x20, 2, 0x6a, 0x21, 1,
+		0x20, 2, 0x41, 1, 0x6a, 0x21, 2, 0x0c, 0, 0x0b, 0x0b, 0x20, 1, 0x0b}
+	m := mod1(t, []wasm.ValType{wasm.I32, wasm.I32}, []wasm.ValType{wasm.I32}, body)
+	for _, count := range []uint64{0, 1, 2, 19} {
+		var stats ModuleStats
+		opts := CompileOptions{Interruptible: true, Optimizations: map[string]bool{"scalar-loop-unroll": true}}
+		if diagnosticsEnabled {
+			opts.Stats = &stats
+		}
+		got, err := runArm64WrapperWithOptions(t, m, opts, count, 42)
+		want := uint32(42)
+		for i := uint32(0); i < uint32(count); i++ {
+			want = bits.RotateLeft32(want, 5)*29 + i
+		}
+		if err != nil || uint32(got) != want {
+			t.Fatalf("interruptible count %d: got %d, %v; want %d", count, got, err, want)
+		}
+		if diagnosticsEnabled && !profileEnabled && stats.Funcs[0].Peephole["pretest-loop-latch"] == 0 {
+			t.Fatal("interruptible pretest latch was not emitted")
+		}
+	}
+}
+
+func TestPretestLoopLatchPollBeforeRepeatedGuard(t *testing.T) {
+	if profileEnabled {
+		t.Skip("profiling needs the original loop instruction sites")
+	}
+	f := gpClassEmitter()
+	f.policy = currentCodegenPolicy()
+	f.interruptible = true
+	f.trapCellReg = regNone
+	f.nLocals = 2
+	f.locals = []localDef{{reg: X0}, {reg: X1}}
+	f.localType = []machineType{mtI32, mtI32}
+	f.ctrl = []ctrlFrame{{kind: cfBlock}, {kind: cfLoop}}
+	f.emitInterruptCheck(true)
+	f.a.B = binary.LittleEndian.AppendUint32(f.a.B, 0x6b01001f) // CMP W0,W1
+	f.appendFrameEnd(&f.ctrl[0], f.a.Len(), true)
+	f.a.B = binary.LittleEndian.AppendUint32(f.a.B, 0x54000002) // B.HS done
+	f.a.B = binary.LittleEndian.AppendUint32(f.a.B, 0xb9000000) // STR W0,[X0]
+	original := append([]byte(nil), f.a.B...)
+	if !f.tryPretestLoopLatch(&f.ctrl[1]) {
+		t.Fatal("interruptible latch was not emitted")
+	}
+	latchPoll := len(original)
+	if !bytes.Equal(f.a.B[:latchPoll], original) ||
+		!bytes.Equal(f.a.B[latchPoll:latchPoll+loopInterruptCheckBytes], original[:loopInterruptCheckBytes]) {
+		t.Fatal("latch did not repeat the entry poll before the guard")
+	}
+	sites := f.sc.trapSites[trapInterrupted]
+	if len(sites) != 2 || int(sites[1].branch)-int(sites[0].branch) != latchPoll {
+		t.Fatalf("interruption trap sites = %v, want one branch for each poll", sites)
+	}
+}

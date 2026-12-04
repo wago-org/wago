@@ -99,3 +99,73 @@ func (pair coldLoopPair) coldRestore(code []byte) []byte {
 	move(pair.b, pair.temporary)
 	return append(result, code...)
 }
+
+// Four iterations of a pure pair transfer can share a single decrement and
+// guard when the unsigned countdown has at least four remaining iterations.
+// A separate tail preserves the per-iteration zero test and odd exit payloads.
+func (f *fn) unrollColdCountdownPair(header, start int, words []uint32, pair coldLoopPair, owner *ctrlFrame, coldCode []byte) bool {
+	if len(words) != 5 {
+		return false
+	}
+	check := words[0]
+	width := check & 0x80000000
+	counter := Reg(check & 31)
+	if check != width|0x34000000|uint32(counter) || counter == 31 ||
+		counter == pair.a || counter == pair.b || counter == pair.temporary {
+		return false
+	}
+	var decrement uint32
+	for i := 1; i < len(words); i++ {
+		if i != pair.save && i != pair.sum && i != pair.assign {
+			decrement = words[i]
+		}
+	}
+	if decrement != width|0x51000400|uint32(counter)<<5|uint32(counter) {
+		return false
+	}
+	f.truncateNativeCode(start)
+	emit := func(word uint32) { f.a.B = binary.LittleEndian.AppendUint32(f.a.B, word) }
+	step := func(phase int) {
+		a, b := pair.a, pair.b
+		if phase&1 != 0 {
+			a, b = b, a
+		}
+		word := pair.rewriteReads(words[pair.sum], a, b)
+		emit(word&^31 | uint32(a))
+	}
+
+	// Keep the original cold edge at its registered native offset. LSR and
+	// CBZ leave NZCV intact and test the full unsigned countdown width.
+	emit(check)
+	var tail int
+	if width == 0 {
+		f.a.LsrImm32(pair.temporary, counter, 2)
+		tail = f.a.Cbz32(pair.temporary)
+	} else {
+		f.a.LsrImm(pair.temporary, counter, 2, false)
+		tail = f.a.Cbz64(pair.temporary)
+	}
+	for phase := 0; phase < 4; phase++ {
+		step(phase)
+	}
+	emit(decrement&^uint32(0xfff<<10) | 4<<10)
+	f.patchBranch26(f.a.Branch(), header)
+
+	f.patchBranch19(tail, f.a.Len())
+	for phase := 0; phase < 3; phase++ {
+		step(phase)
+		emit(decrement)
+		code := coldCode
+		if phase&1 == 0 {
+			code = pair.coldRestore(code)
+		}
+		f.appendFrameColdEdge(owner, coldEdge{site: f.a.Len(), code: code})
+		emit(check)
+	}
+	f.patchBranch26(f.a.Branch(), header)
+	f.stats.peep("scalar-loop-unroll-pretest")
+	f.stats.peep("scalar-loop-unroll-cold")
+	f.stats.peep("scalar-loop-unroll-pair")
+	f.stats.peep("scalar-loop-unroll-pair-countdown")
+	return true
+}

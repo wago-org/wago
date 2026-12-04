@@ -15,8 +15,19 @@ import (
 	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 )
 
-// Only AMD64 currently publishes live structs from a reserved native batch.
-const nativeLiveStructAllocSupported = false
+func (in *Instance) prepareNativeLiveStructAllocation(t DefinedTypeDescriptor, d gc.TypeDesc, size uint32) {
+	if !t.Final || !d.PointerFree() || len(d.Fields) > 8 || d.Align > 8 {
+		return
+	}
+	for _, field := range d.Fields {
+		switch field.Kind {
+		case gc.StorageI32, gc.StorageI64, gc.StorageF32, gc.StorageF64:
+		default:
+			return
+		}
+	}
+	in.gc.PrepareNativeArrayAllocation(size)
+}
 
 var nativeStructAllocEnabled bool
 

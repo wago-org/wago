@@ -52,11 +52,24 @@ func TestIndirectCallLazyContextSelection(t *testing.T) {
 								t.Fatalf("selected %d, want %d", got, want)
 							}
 							want = 0
-							if !imported && !exported && immutable && typed {
+							if !imported && !exported && immutable && (typed || regABI) {
 								want = 1
 							}
 							if got := stats.Funcs[0].Peephole["immutable-local-indirect-descriptor-elide"]; got != want {
 								t.Fatalf("descriptor elision %d, want %d", got, want)
+							}
+							want = 0
+							if !imported && !exported && regABI && immutable {
+								want = 1
+							}
+							if got := stats.Funcs[0].Peephole["immutable-local-call-indirect"]; got != want {
+								t.Fatalf("polymorphic local call %d, want %d", got, want)
+							}
+							if got := stats.Funcs[0].Peephole["immutable-local-descriptor-word-check"]; got != want {
+								t.Fatalf("descriptor word check %d, want %d", got, want)
+							}
+							if got := stats.Funcs[0].Peephole["immutable-local-call-preserve-pins"]; got != want {
+								t.Fatalf("pin-preserving polymorphic local call %d, want %d", got, want)
 							}
 						})
 					}

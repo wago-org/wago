@@ -180,7 +180,7 @@ func TestColdTupleLoopExitEffectsAndFallbacks(t *testing.T) {
 							} else if err != nil || got&mask != want {
 								t.Fatalf("variant=%s wide=%t enabled=%t inline=%t workers=%d count=%d got=%x err=%v want=%x", variant, wide, enabled, inline, workers, count, got, err, want)
 							}
-							eligible := variant == "trapping-else" || variant == "prefix" || variant == "lazy-zero" || variant == "unroll-off" || variant == "zero-branch-off" || variant == "counter-result" || variant == "post-locals"
+							eligible := variant == "trapping-else" || variant == "prefix" || variant == "lazy-zero" || variant == "interruptible" || variant == "unroll-off" || variant == "zero-branch-off" || variant == "counter-result" || variant == "post-locals"
 							if diagnosticsEnabled {
 								hit := false
 								for _, s := range stats.Funcs {
@@ -188,6 +188,18 @@ func TestColdTupleLoopExitEffectsAndFallbacks(t *testing.T) {
 								}
 								if hit != (enabled && eligible && !profileEnabled) {
 									t.Fatalf("fallback mismatch variant=%s enabled=%t stats=%v", variant, enabled, stats.Funcs)
+								}
+							}
+							if variant == "interruptible" && enabled && !inline && workers == 1 && count == 13 && !profileEnabled {
+								compiled, err := CompileModuleWith(m, opts)
+								if err != nil {
+									t.Fatal(err)
+								}
+								if diagnosticsEnabled && stats.Funcs[1].Peephole["scalar-loop-unroll-pair-countdown"] == 0 {
+									t.Fatalf("interruptible tuple loop did not batch counter updates: %v", stats.Funcs[1].Peephole)
+								}
+								if !hasInterruptPollBackedge(compiled.Code) {
+									t.Fatal("unrolled tuple loop bypasses its cancellation poll")
 								}
 							}
 						}

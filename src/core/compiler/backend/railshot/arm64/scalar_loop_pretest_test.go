@@ -119,7 +119,7 @@ func TestScalarPretestUnrollPreservesExits(t *testing.T) {
 								if err != nil || fold(got) != want {
 									t.Fatalf("wide=%t variant=%s enabled=%t workers=%d bound=%d initial=%x value=%x got=%x err=%v want=%x", wide, variant, enabled, workers, bound, initial, value, got, err, want)
 								}
-								positive := variant == "ordinary" || variant == "outer-exit"
+								positive := variant == "ordinary" || variant == "outer-exit" || variant == "interruptible"
 								if diagnosticsEnabled && (stats.Funcs[0].Peephole["scalar-loop-unroll-pretest"] != 0) != (enabled && positive && !profileEnabled) {
 									t.Fatalf("path mismatch wide=%t variant=%s enabled=%t stats=%v", wide, variant, enabled, stats.Funcs[0].Peephole)
 								}

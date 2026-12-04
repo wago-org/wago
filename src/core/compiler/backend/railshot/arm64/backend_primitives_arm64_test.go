@@ -286,11 +286,16 @@ func TestReferenceAndTableSizeLoweringHelpers(t *testing.T) {
 		}
 	})
 	t.Run("ref.is_null", func(t *testing.T) {
-		f := &fn{a: &a64.Asm{}, s: newStack()}
-		f.pushValue(storage{kind: stConst, typ: mtI64, cval: 0})
-		f.refIsNull()
-		if f.depth() != 1 || f.s.back().st.typ != mtI32 || len(f.a.B) == 0 {
-			t.Fatalf("ref.is_null stack/code = %#v / %d bytes", f.s.back().st, len(f.a.B))
+		for ref, want := range map[int64]int64{0: 1, 1 << 32: 0} {
+			f := &fn{a: &a64.Asm{}, s: newStack()}
+			f.pushValue(storage{kind: stConst, typ: mtI64, cval: ref})
+			if err := f.emitPlain(wasm.NewReader(nil), 0xd1); err != nil {
+				t.Fatal(err)
+			}
+			result := f.s.back().st
+			if f.depth() != 1 || result.kind != stConst || result.typ != mtI32 || result.cval != want || len(f.a.B) != 0 {
+				t.Fatalf("ref.is_null(%#x) stack/code = %#v / %d bytes, want constant %d", ref, result, len(f.a.B), want)
+			}
 		}
 	})
 	t.Run("ref.eq", func(t *testing.T) {

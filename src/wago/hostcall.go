@@ -32,27 +32,162 @@ type HostModule interface {
 	Memory() []byte
 }
 
+type sameInvocationReentryKey struct{}
+
+func sameInvocationReentryAllowed(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	scope, _ := ctx.Value(sameInvocationReentryKey{}).(*SameInvocationReentryScope)
+	return scope != nil && !scope.closed.Load()
+}
+
+// SameInvocationReentryScope grants same-invocation relay reentry until Close.
+// It is intended for schedulers that may replace callback tokens while one
+// synchronous component call remains active.
+type SameInvocationReentryScope struct {
+	closed atomic.Bool
+	mu     sync.Mutex
+	ids    map[invocationID]struct{}
+}
+
+var (
+	sameInvocationReentriesMu sync.Mutex
+	sameInvocationReentries   sync.Map // map[invocationID]*SameInvocationReentryScope
+)
+
+func NewSameInvocationReentryScope() *SameInvocationReentryScope {
+	return &SameInvocationReentryScope{}
+}
+
+func (s *SameInvocationReentryScope) Context(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, sameInvocationReentryKey{}, s)
+}
+
+func (s *SameInvocationReentryScope) enable(id invocationID) {
+	if s == nil || id == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return
+	}
+	if s.ids == nil {
+		s.ids = make(map[invocationID]struct{})
+	}
+	s.ids[id] = struct{}{}
+	sameInvocationReentriesMu.Lock()
+	sameInvocationReentries.Store(id, s)
+	sameInvocationReentriesMu.Unlock()
+}
+
+func (s *SameInvocationReentryScope) Close() {
+	if s == nil || s.closed.Swap(true) {
+		return
+	}
+	s.mu.Lock()
+	for id := range s.ids {
+		sameInvocationReentriesMu.Lock()
+		if current, ok := sameInvocationReentries.Load(id); ok && current == s {
+			sameInvocationReentries.Delete(id)
+		}
+		sameInvocationReentriesMu.Unlock()
+	}
+	s.ids = nil
+	s.mu.Unlock()
+}
+
+func (s *SameInvocationReentryScope) hasOther(id invocationID) bool {
+	if s == nil || s.closed.Load() {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for existing := range s.ids {
+		if existing != id {
+			return true
+		}
+	}
+	return false
+}
+
+func sameInvocationReentryScope(id invocationID) *SameInvocationReentryScope {
+	value, ok := sameInvocationReentries.Load(id)
+	if !ok {
+		return nil
+	}
+	scope := value.(*SameInvocationReentryScope)
+	if scope.closed.Load() {
+		return nil
+	}
+	return scope
+}
+
 // InvokeFromHost invokes an export while caller is an active synchronous host
 // callback. The HostModule carries an unforgeable, callback-scoped invocation
 // identity. If that call chain re-enters a parked Instance, Wago supplies an
 // isolated native stack and call buffers for the nested activation. One
-// invocation may have at most 32 active InvokeFromHost calls under standard Go
-// or three under TinyGo. Exceeding that limit returns an error wrapping
-// ErrPermissionDenied. Retained or unrelated HostModule values fail closed.
+// invocation may have up to 32 active InvokeFromHost calls under Go, seven
+// under TinyGo's threads scheduler, or three under other TinyGo schedulers.
+// With TinyGo's threads scheduler, deeper calls run on a fresh thread while
+// the original host callback waits.
+// Exceeding the limit returns an error wrapping ErrPermissionDenied.
+// Retained or unrelated HostModule values fail closed.
 func (in *Instance) InvokeFromHost(ctx context.Context, caller HostModule, export string, args ...uint64) (results []uint64, err error) {
-	var active *Instance
-	var id invocationID
-	var reservation pluginReservation
-	if h, ok := resolveHostCaller(caller); ok {
-		if h.valid() {
-			active = h.in
-			id = h.invocationID
-			reservation = h.reservation
-		}
+	return in.invokeFromHost(ctx, caller, export, 0, args)
+}
+
+// InvokeFromParkedHost enters a separate continuation using the parked
+// caller's invocation authority. The continuation has its own recursion
+// budget and starts on a fresh Go stack when the host has fixed thread stacks.
+// The scheduler must keep the caller parked throughout the handoff.
+func (in *Instance) InvokeFromParkedHost(ctx context.Context, caller HostModule, export string, args ...uint64) ([]uint64, error) {
+	if !in.HasParkedCaller(caller) {
+		return nil, fmt.Errorf("wago: entering a continuation requires a parked host caller: %w", ErrPermissionDenied)
 	}
-	if active == nil || id == 0 {
+	branch := newInvocationID()
+	if hostReentryFixedThreadStacks {
+		return in.invokeOnHostStack(func() ([]uint64, error) {
+			return in.invokeFromHost(ctx, caller, export, branch, args)
+		})
+	}
+	return in.invokeFromHost(ctx, caller, export, branch, args)
+}
+
+type hostReentryContext struct {
+	context.Context
+	depthID invocationID
+}
+
+func (c hostReentryContext) AfterFunc(fn func()) func() bool {
+	return afterInvocationCancel(c.Context, fn)
+}
+
+// Invocation contexts can register directly when they already implement
+// context.AfterFunc's scheduling and stop contract themselves.
+func afterInvocationCancel(ctx context.Context, fn func()) func() bool {
+	switch ctx := ctx.(type) {
+	case *callbackInvocationContext:
+		return ctx.AfterFunc(fn)
+	case hostReentryContext:
+		return ctx.AfterFunc(fn)
+	case interface{ AfterInvocationCancel(func()) func() bool }:
+		return ctx.AfterInvocationCancel(fn)
+	default:
+		return context.AfterFunc(ctx, fn)
+	}
+}
+
+func (in *Instance) invokeFromHost(ctx context.Context, caller HostModule, export string, branch invocationID, args []uint64) (results []uint64, err error) {
+	h, ok := resolveHostCaller(caller)
+	if !ok || !h.valid() || h.invocationID == 0 {
 		return nil, fmt.Errorf("wago: re-entry requires the active host caller: %w", ErrPermissionDenied)
 	}
+	active, id, reservation := h.in, h.invocationID, h.reservation
 	if in == nil {
 		return nil, fmt.Errorf("wago: re-entry target instance is nil")
 	}
@@ -64,6 +199,9 @@ func (in *Instance) InvokeFromHost(ctx context.Context, caller HostModule, expor
 			return nil, err
 		}
 	}
+	if sameInvocationReentryAllowed(ctx) {
+		ctx.Value(sameInvocationReentryKey{}).(*SameInvocationReentryScope).enable(id)
+	}
 	profileCompleted := true
 	if codeProfileEnabled && activeHostInvocationContext(active).profileSession() != nil {
 		var span profileSpanToken
@@ -71,19 +209,84 @@ func (in *Instance) InvokeFromHost(ctx context.Context, caller HostModule, expor
 		profileCompleted = false
 		defer finishProfileBoundary(span, &err, &profileCompleted)
 	}
+	owner, scope, depthID := h.scope.reentry(h.generation)
+	if branch == 0 {
+		branch = depthID
+	}
+	if branch != 0 {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		ctx = hostReentryContext{Context: ctx, depthID: branch}
+	}
 	contexts := invocationContextSetFor(ctx)
-	if codeProfileEnabled && activeHostInvocationContext(active).profileSession() != nil {
+	if owner == nil {
+		owner = active
+	}
+	contexts.reentryOwner, contexts.reentryScope = owner, scope
+	if branch != 0 || codeProfileEnabled && activeHostInvocationContext(active).profileSession() != nil {
 		contexts.callback = ctx
 	}
-	depth, ok := acquireHostReentryDepth(id)
+	depthID = id
+	if branch != 0 {
+		depthID = branch
+	}
+	depth, ok := acquireHostReentryDepth(depthID)
 	if !ok {
 		profileCompleted = true
 		return nil, fmt.Errorf("wago: host re-entry depth %d exceeds limit %d: %w", depth+1, maxHostReentryDepth, ErrPermissionDenied)
 	}
-	defer releaseHostReentryDepth(id)
-	results, err = in.invokeWithToken(export, args, contexts, id, false, false, reservation)
+	defer releaseHostReentryDepth(depthID)
+	freshHostStack := depth%2 == 0
+	if goruntime.GOOS == "linux" {
+		// TinyGo gives each Linux task 64 KiB rather than Darwin's 96 KiB.
+		// Start the first nested activation on an empty task stack while still
+		// fitting two component boundaries in each fresh segment.
+		freshHostStack = depth%2 == 1
+	}
+	if hostReentryFixedThreadStacks && freshHostStack {
+		results, err = in.invokeOnHostStack(func() ([]uint64, error) {
+			return in.invokeWithToken(export, args, contexts, id, false, false, reservation)
+		})
+	} else {
+		results, err = in.invokeWithToken(export, args, contexts, id, false, false, reservation)
+	}
 	err = contextInterruptError(ctx, err)
 	profileCompleted = true
+	return results, err
+}
+
+// InvokeFunctionIndexFromHost is the indexed counterpart of InvokeFromHost.
+// The caller must be the active callback-scoped HostModule, exactly as for
+// InvokeFromHost.
+func (in *Instance) InvokeFunctionIndexFromHost(ctx context.Context, caller HostModule, index uint32, args ...uint64) ([]uint64, error) {
+	return in.InvokeFromHost(ctx, caller, functionIndexInvokeName(index), args...)
+}
+
+// TinyGo's threads scheduler uses a fixed size stack for each goroutine.
+// The caller stays parked with the same invocation and callback scope active
+// until the nested call finishes. On Linux, the first re-entry moves off the
+// caller's already-used 64 KiB task stack; other platforms keep shallow calls
+// on the existing thread.
+func invokeOnFreshHostStack(call func() ([]uint64, error)) (results []uint64, err error) {
+	done := make(chan struct{})
+	var panicValue any
+	returned := false
+	go func() {
+		defer func() {
+			panicValue = recover()
+			close(done)
+		}()
+		results, err = call()
+		returned = true
+	}()
+	<-done
+	if !returned {
+		if panicValue != nil {
+			panic(panicValue)
+		}
+		goruntime.Goexit()
+	}
 	return results, err
 }
 
@@ -559,19 +762,25 @@ type hostCallState struct {
 }
 
 type callbackInvocationContext struct {
-	generation  uint64
-	next        *callbackInvocationContext
-	done        chan struct{}
-	deadline    time.Time
-	hasDeadline bool
+	generation            uint64
+	next                  *callbackInvocationContext
+	signal                context.Context
+	cancelSignal          context.CancelFunc
+	deadline              time.Time
+	hasDeadline           bool
+	reentryOwner          unsafe.Pointer // GC-visible *Instance, as in hostInvocationContext
+	sameInvocationReentry *SameInvocationReentryScope
+	reentryDepthID        invocationID
 
 	mu         sync.Mutex
 	err        error
+	parent     context.Context
 	stopParent func() bool
 }
 
 func newCallbackInvocationContext(generation uint64, parent context.Context) *callbackInvocationContext {
-	c := &callbackInvocationContext{generation: generation, done: make(chan struct{})}
+	signal, cancelSignal := context.WithCancel(context.Background())
+	c := &callbackInvocationContext{generation: generation, signal: signal, cancelSignal: cancelSignal}
 	if parent == nil {
 		return c
 	}
@@ -583,7 +792,8 @@ func newCallbackInvocationContext(generation uint64, parent context.Context) *ca
 	if parent.Done() == nil {
 		return c
 	}
-	stop := context.AfterFunc(parent, func() { c.finish(parent.Err()) })
+	c.parent = parent
+	stop := afterInvocationCancel(parent, func() { c.finish(parent.Err()) })
 	c.mu.Lock()
 	if c.err == nil {
 		c.stopParent = stop
@@ -599,12 +809,28 @@ func (c *callbackInvocationContext) Deadline() (time.Time, bool) {
 	return c.deadline, c.hasDeadline
 }
 
-func (c *callbackInvocationContext) Done() <-chan struct{} { return c.done }
+func (c *callbackInvocationContext) Done() <-chan struct{} { return c.signal.Done() }
+
+// AfterFunc registers on the callback's private signal. It keeps parent
+// values private and avoids a goroutine watching Done for each registration.
+func (c *callbackInvocationContext) AfterFunc(fn func()) func() bool {
+	return context.AfterFunc(c.signal, fn)
+}
 
 func (c *callbackInvocationContext) Err() error {
 	c.mu.Lock()
-	err := c.err
+	err, parent := c.err, c.parent
 	c.mu.Unlock()
+	// The AfterFunc notification may still be queued when a host function
+	// cancels its parent and immediately checks the callback context.
+	if err == nil && parent != nil {
+		if canceled := parent.Err(); canceled != nil {
+			c.finish(canceled)
+			c.mu.Lock()
+			err = c.err
+			c.mu.Unlock()
+		}
+	}
 	return err
 }
 
@@ -621,8 +847,9 @@ func (c *callbackInvocationContext) finish(err error) {
 	}
 	c.err = err
 	stop := c.stopParent
+	c.parent = nil
 	c.stopParent = nil
-	close(c.done)
+	c.cancelSignal()
 	c.mu.Unlock()
 	if stop != nil {
 		stop()
@@ -660,6 +887,68 @@ func (s *hostCallScope) invocationContext(generation uint64, parent context.Cont
 	return current, true
 }
 
+func (s *hostCallScope) bindReentryOwner(generation uint64, parent context.Context, owner unsafe.Pointer) {
+	var reentry *SameInvocationReentryScope
+	if parent != nil {
+		reentry, _ = parent.Value(sameInvocationReentryKey{}).(*SameInvocationReentryScope)
+		if reentry != nil && reentry.closed.Load() {
+			reentry = nil
+		}
+	}
+	continuation, _ := parent.(hostReentryContext)
+	if owner == nil && reentry == nil && continuation.depthID == 0 {
+		return
+	}
+	state := s.ensureState()
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if generation == 0 || s.active.Load() != generation {
+		return
+	}
+	for current := state.head; current != nil; current = current.next {
+		if current.generation == generation {
+			if owner != nil {
+				current.reentryOwner = owner
+			}
+			if reentry != nil {
+				current.sameInvocationReentry = reentry
+			}
+			if continuation.depthID != 0 {
+				current.reentryDepthID = continuation.depthID
+			}
+			return
+		}
+	}
+	current := newCallbackInvocationContext(generation, parent)
+	current.reentryOwner = owner
+	current.sameInvocationReentry = reentry
+	current.reentryDepthID = continuation.depthID
+	current.next = state.head
+	state.head = current
+}
+
+func (s *hostCallScope) reentry(generation uint64) (*Instance, *SameInvocationReentryScope, invocationID) {
+	if s == nil || generation == 0 || s.active.Load() != generation {
+		return nil, nil, 0
+	}
+	state := s.state.Load()
+	if state == nil {
+		return nil, nil, 0
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	for current := state.head; current != nil; current = current.next {
+		if current.generation == generation {
+			scope := current.sameInvocationReentry
+			if scope != nil && scope.closed.Load() {
+				scope = nil
+			}
+			return (*Instance)(current.reentryOwner), scope, current.reentryDepthID
+		}
+	}
+	return nil, nil, 0
+}
+
 func (s *hostCallScope) expireInvocationContext(state *hostCallState, generation uint64) {
 	state.mu.Lock()
 	var expired *callbackInvocationContext
@@ -692,6 +981,7 @@ type instancePluginState struct {
 	invokeCacheExtra     *invokeCacheOverflow
 	invokeCacheSlots     uint8 // zero uses the four-slot default
 	invocationID         invocationID
+	gateInvocation       atomic.Uint64
 	gcConfig             *GCConfig
 	origin               InstantiateOrigin
 	guestStorageBorrow   atomic.Uint32
@@ -702,6 +992,7 @@ type instancePluginState struct {
 	boundedViewVersion uint64                  // native lease protected; valid only for this observed context epoch
 	boundedViewMemBase uintptr                 // changed backing invalidates cached view entry too
 	multiHost          *boundedMultiHostLayout // immutable admitted import shapes, allocated only for multi-import modules
+	hostReentryState   *hostReentryState
 }
 
 type instanceCloseState struct {
@@ -739,7 +1030,12 @@ func (s *hostCallScope) beginReserved(in *Instance, reservation pluginReservatio
 
 func (s *hostCallScope) beginReservedWithID(in *Instance, id invocationID, reservation pluginReservation, parentContext context.Context) instanceHostModule {
 	generation, parent := s.beginGeneration(parentContext)
-	return instanceHostModule{in: in, scope: s, generation: generation, parentGeneration: parent, invocationID: id, reservation: reservation}
+	caller := instanceHostModule{
+		in: in, scope: s, generation: generation, parentGeneration: parent,
+		invocationID: id, reservation: reservation,
+	}
+	s.bindReentryOwner(generation, parentContext, activeHostInvocationContext(in).reentryOwner)
+	return caller
 }
 
 // beginGeneration keeps scope activation separate from the immutable capability
@@ -996,6 +1292,7 @@ func (h *HostFuncRef) Close() error {
 	h.closed = true
 	if !h.tokenLive {
 		h.fn = nil
+		store.releaseHostDispatchLocked(h.dispatchIndex, h)
 	}
 	if store.liveObjects > 0 {
 		store.liveObjects--
@@ -1176,7 +1473,7 @@ func (h *HostFuncRef) acquireDispatchBinding(store *referenceStore, c *Compiled,
 	binding := &hostFuncRefDispatchBinding{
 		owner: h, sig: sig, params: params, results: results, types: c.Types, refs: 1,
 	}
-	dispatchIndex, err := store.registerHostFuncRefBindingLocked(binding)
+	dispatchIndex, err := store.allocateHostDispatchLocked(binding)
 	if err != nil {
 		return 0, false, err
 	}
@@ -1225,14 +1522,14 @@ func (h *HostFuncRef) releaseDispatchBinding(c *Compiled, importIndex int) {
 			} else {
 				h.binding.inlineDispatchKey = hostFuncRefBindingKey{}
 				h.binding.inlineDispatchBinding = nil
-				store.unregisterHostFuncRefBindingLocked(binding)
+				store.releaseHostDispatchLocked(binding.dispatchIndex, binding)
 			}
 		} else if binding := h.binding.dispatchBindings[key]; binding != nil {
 			if binding.refs > 1 {
 				binding.refs--
 			} else {
 				delete(h.binding.dispatchBindings, key)
-				store.unregisterHostFuncRefBindingLocked(binding)
+				store.releaseHostDispatchLocked(binding.dispatchIndex, binding)
 			}
 		}
 	}
@@ -1347,6 +1644,13 @@ func (h instanceHostModule) exactSignature() (params, results []ValueTypeDescrip
 
 func (h instanceHostModule) valid() bool {
 	return h.in != nil && (h.scope == nil || h.generation != 0 && h.scope.active.Load() == h.generation)
+}
+
+func (h instanceHostModule) reentryTarget() *Instance {
+	if owner, _, _ := h.scope.reentry(h.generation); owner != nil {
+		return owner
+	}
+	return h.in
 }
 
 func (h instanceHostModule) registerWait(waiter *hostCallWaiter) bool {
@@ -2584,10 +2888,14 @@ func (in *Instance) callPreparedHostSync(prepared *runtime.PreparedHostScalarCal
 	}
 	if preparedHostFixedEnabled && fixed != nil && in.boundedFixedSharedHostPortal() && in.syncHosts[0].scalarKind == syncHostTypedI32 {
 		portal := dispatchSingleTypedI32FixedPortalContext
-		if os.Getenv("WAGO_FIXED_HOST_RESUME_PAYLOAD") != "0" {
+		resumePayload := os.Getenv("WAGO_FIXED_HOST_RESUME_PAYLOAD") != "0"
+		if resumePayload {
 			portal = dispatchSingleTypedI32FixedResumeContext
 		}
 		if in.c.fixedSharedHostInteger && integerNumericHostEnabled && (goruntime.GOARCH == "amd64" || armIntegerNumericEnabled) && os.Getenv("WAGO_FIXED_SHARED_INTEGER_CONTEXT") != "0" {
+			if goruntime.Compiler == "tinygo" && goruntime.GOARCH == "arm64" && resumePayload {
+				return callPreparedFixedI32Context(prepared, activation, fixed)
+			}
 			return prepared.CallFixedIntegerContext(runtimebridge.GrantHostScalarCall(), unsafe.Pointer(activation), portal, fixed)
 		}
 		return prepared.CallFixedContext(runtimebridge.GrantHostScalarCall(), unsafe.Pointer(activation), portal, fixed)
@@ -2614,7 +2922,7 @@ func (in *Instance) callCachedBoundedHostView(entry uintptr) (err error) {
 	defer in.recoverBoundedNativeSyncPanic(&err)
 	if hasHostInvocationBindings() {
 		restore := bindHostInvocationParent(in, nil)
-		defer restore()
+		defer restore.restore()
 	}
 	state := in.ensurePluginState()
 	if !reuse {
@@ -2675,7 +2983,7 @@ func (in *Instance) callCachedBoundedTypedHostContext(entry uintptr, waitParent 
 	defer in.recoverBoundedNativeSyncPanic(&err)
 	if hostInvocationBindingsForImage && (waitParent != nil || hasHostInvocationBindings()) {
 		restore := bindHostInvocationParent(in, waitParent)
-		defer restore()
+		defer restore.restore()
 	}
 	state := in.ensurePluginState()
 	if !reuse {
@@ -2733,7 +3041,7 @@ func (in *Instance) callNativeSyncUnpreparedAdmitted(entry uintptr, activeTrap [
 	// favor its original unconditional setup.
 	if hostInvocationBindingsForImage && (goruntime.GOARCH != "arm64" || waitParent != nil || hasHostInvocationBindings()) {
 		restoreInvocationContext := bindHostInvocationParent(in, waitParent)
-		defer restoreInvocationContext()
+		defer restoreInvocationContext.restore()
 	}
 	if atomicBlockingWaitRuntimeBuilt && (goruntime.GOARCH != "arm64" || in.needsAtomicWaitContext()) {
 		stopWaitContext := in.publishAtomicWaitContext(waitParent)

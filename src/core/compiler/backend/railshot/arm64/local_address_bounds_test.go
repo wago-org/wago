@@ -3,9 +3,10 @@
 package arm64
 
 import (
+	"testing"
+
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	"github.com/wago-org/wago/tests/support/wasmtest"
-	"testing"
 )
 
 func TestLocalAddressBoundsAssignmentsArm64(t *testing.T) {
@@ -13,6 +14,11 @@ func TestLocalAddressBoundsAssignmentsArm64(t *testing.T) {
 		b := []byte{0x20, 0, 0x41}
 		b = append(b, wasmtest.SLEB32(v)...)
 		return append(b, 0x71)
+	}
+	rem := func(v int32) []byte {
+		b := []byte{0x20, 0, 0x41}
+		b = append(b, wasmtest.SLEB32(v)...)
+		return append(b, 0x70)
 	}
 	set := func(b []byte) []byte { return append(b, 0x21, 1) }
 	for _, tc := range []struct {
@@ -25,6 +31,9 @@ func TestLocalAddressBoundsAssignmentsArm64(t *testing.T) {
 		{"zero initializer", nil, 1, true, false},
 		{"masked", set(mask(63)), 1, true, false},
 		{"masked shifted", set(append(mask(63), 0x41, 3, 0x74)), 1, true, false},
+		{"constant remainder", set(rem(31)), 1, true, false},
+		{"scaled remainder", set(append(rem(31), 0x41, 7, 0x6c)), 1, true, false},
+		{"overflowing product", set(append(mask(-1), 0x41, 2, 0x6c)), 1, false, true},
 		{"unknown later write", append(set(mask(63)), 0x20, 0, 0x21, 1), 1, false, true},
 		{"unknown earlier write", append([]byte{0x20, 0, 0x21, 1}, set(mask(63))...), 1, false, false},
 		{"unknown conditional write", append(set(mask(63)), 0x20, 0, 0x04, 0x40, 0x20, 0, 0x21, 1, 0x0b), 1, false, true},

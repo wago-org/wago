@@ -54,6 +54,10 @@ func (f *fn) unsignedAddressBound(e *elem, remaining int) (uint64, int, bool) {
 			return bound, remaining, true
 		}
 		return f.unsignedAddressBound(b, remaining)
+	case opRemU:
+		if divisor, ok := constant(b); ok && divisor != 0 {
+			return uint64(divisor - 1), remaining, true
+		}
 	case opShrU:
 		shift, ok := constant(b)
 		if !ok {

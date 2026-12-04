@@ -202,10 +202,18 @@ func decodeDirectModuleLimited(data []byte, features ValidationFeatures, limits 
 }
 
 func decodeDirectModuleInnerLimits(data []byte, features ValidationFeatures, limits DecodeLimits) (*directModule, error) {
-	return decodeDirectModuleInnerLimitsMode(data, features, limits, false, nil)
+	return decodeDirectModuleInnerLimitsMode(data, features, limits, false, nil, copyCustomPayloads)
 }
 
-func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures, limits DecodeLimits, deferCodeBodies bool, storage *CompilerDecodeScratch) (*directModule, error) {
+type customPayloadMode uint8
+
+const (
+	copyCustomPayloads customPayloadMode = iota
+	borrowCustomPayloads
+	omitCustomPayloads
+)
+
+func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures, limits DecodeLimits, deferCodeBodies bool, storage *CompilerDecodeScratch, customPayloads customPayloadMode) (*directModule, error) {
 	// Keep the top-level cursor in this frame. TinyGo's conservative collector
 	// can otherwise lose the heap-allocated reader while its backing slice is
 	// still being consumed across allocation-heavy section decoding.
@@ -262,7 +270,7 @@ func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures,
 		sub.reset(payload)
 		switch id {
 		case secCustom:
-			err = dm.decodeDirectCustomSection(&sub, deferCodeBodies)
+			err = dm.decodeDirectCustomSection(&sub, customPayloads)
 		case secTable:
 			err = decodeDirectTableSection(dm, &sub)
 		case secGlobal:
@@ -314,7 +322,7 @@ func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures,
 	return dm, nil
 }
 
-func (dm *directModule) decodeDirectCustomSection(r *reader, borrowPayload bool) error {
+func (dm *directModule) decodeDirectCustomSection(r *reader, mode customPayloadMode) error {
 	if err := r.reserve(1, 512); err != nil {
 		return err
 	}
@@ -322,8 +330,8 @@ func (dm *directModule) decodeDirectCustomSection(r *reader, borrowPayload bool)
 	if err != nil {
 		return err
 	}
-	// Keep the same decode budget for borrowed and owned payloads. Structured
-	// decoders reserve their containers separately.
+	// Enforce the same payload budget even when the caller only needs to
+	// validate. Structured decoders also reserve their exact containers.
 	if err := r.reserve(uint64(r.left()), 2); err != nil {
 		return err
 	}
@@ -351,10 +359,13 @@ func (dm *directModule) decodeDirectCustomSection(r *reader, borrowPayload bool)
 		dm.m.BranchHints = hints
 		dm.seenBranchHints = true
 	}
-	if borrowPayload && len(payload) != 0 {
-		payload = payload[:len(payload):len(payload)]
-	} else {
+	if mode == omitCustomPayloads {
+		return nil
+	}
+	if mode == copyCustomPayloads {
 		payload = append([]byte(nil), payload...)
+	} else {
+		payload = payload[:len(payload):len(payload)]
 	}
 	if firstName {
 		dm.m.RawNameSecPayload = payload
@@ -1609,7 +1620,21 @@ func (v *funcValidator) stepDirectMemory(kind InstrKind, arg MemArg) error {
 // Raw bodies and custom section payloads may borrow data. Keep it immutable
 // while using the returned module.
 func DecodeModuleForValidationWithFeatures(data []byte, features ValidationFeatures) (*Module, error) {
-	return (*CompilerDecodeScratch)(nil).DecodeForValidation(data, features)
+	return (*CompilerDecodeScratch)(nil).decodeForValidation(data, features, borrowCustomPayloads)
+}
+
+// DecodeModuleForLinkValidation validates a core module and returns the
+// declarations needed to check its links. It validates recognized custom
+// sections without retaining copies of raw custom payloads.
+func DecodeModuleForLinkValidation(data []byte, features ValidationFeatures) (*Module, error) {
+	m, err := (*CompilerDecodeScratch)(nil).decodeForValidation(data, features, omitCustomPayloads)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateModuleWithFeatures(m, features); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 // CompilerDecodeScratch owns the descriptor arrays borrowed by one compiler
@@ -1638,11 +1663,16 @@ func retainDecodeDescriptors[T Func | Data](values []T, remaining *int) []T {
 	return values[:0]
 }
 
-// DecodeForValidation borrows storage, with the same syntax and validation
-// contract as DecodeModuleForValidationWithFeatures. A nil receiver uses
-// ordinary owned allocations.
+// DecodeForValidation may borrow both scratch descriptors and custom payloads
+// from data. The input must remain immutable and live until compilation ends.
+// The result has the same syntax and validation requirements as
+// DecodeModuleForValidationWithFeatures.
 func (s *CompilerDecodeScratch) DecodeForValidation(data []byte, features ValidationFeatures) (*Module, error) {
-	dm, err := decodeDirectModuleInnerLimitsMode(data, features, DecodeLimits{}, true, s)
+	return s.decodeForValidation(data, features, borrowCustomPayloads)
+}
+
+func (s *CompilerDecodeScratch) decodeForValidation(data []byte, features ValidationFeatures, customPayloads customPayloadMode) (*Module, error) {
+	dm, err := decodeDirectModuleInnerLimitsMode(data, features, DecodeLimits{}, true, s, customPayloads)
 	runtime.KeepAlive(data)
 	if err != nil {
 		return nil, err
@@ -1725,6 +1755,12 @@ func decodePendingCodeSection(r *reader, reuse []Func) ([]Func, error) {
 	if err = r.reserve(uint64(min(r.left(), maxInstructionNestingDepth)), 32); err != nil {
 		return nil, err
 	}
+	// TinyGo's collector walks back to the head of the allocation for each
+	// interior pointer. Pack small bodies into bounded allocations to avoid
+	// these walks through an entire module with many functions.
+	const bodyChunkSize = 16 << 10
+	packBodies := runtime.Compiler == "tinygo" && count >= 64 && r.left() >= 4*bodyChunkSize
+	var bodyChunk []byte
 	sub := reader{budget: r.budget}
 	localRuns := compilerLocalRuns{hint: min(capacity, 32)}
 	for i := uint32(0); i < count; i++ {
@@ -1749,6 +1785,15 @@ func decodePendingCodeSection(r *reader, reuse []Func) ([]Func, error) {
 		expression, err := sub.bytes(sub.left())
 		if err != nil {
 			return nil, err
+		}
+		if packBodies && len(expression) <= bodyChunkSize {
+			if len(bodyChunk) < len(expression) {
+				bodyChunk = make([]byte, min(bodyChunkSize, len(expression)+r.left()))
+			}
+			packed := bodyChunk[:len(expression):len(expression)]
+			copy(packed, expression)
+			bodyChunk = bodyChunk[len(expression):]
+			expression = packed
 		}
 		out = append(out, Func{Locals: locals, LocalDeclBytes: uint32(declarations), BodyBytes: expression})
 	}

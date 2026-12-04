@@ -10,6 +10,61 @@ import (
 	rt "github.com/wago-org/wago/src/core/runtime"
 )
 
+func TestLoopLocalParametersPollOnBackedge(t *testing.T) {
+	if profileEnabled {
+		t.Skip("control profiling uses canonical loop transfers")
+	}
+	params := []wasm.ValType{wasm.I32, wasm.I32}
+	results := []wasm.ValType{wasm.I32}
+	body := []byte{0, 0x20, 0, 0x20, 1, 0x03, 0, 0x21, 1, 0x21, 0,
+		0x20, 0, 0x45, 0x04, 0x7f, 0x20, 1, 0x05,
+		0x20, 0, 0x41, 1, 0x6b, 0x20, 1, 0x41, 2, 0x6a, 0x0c, 1,
+		0x0b, 0x0b, 0x0b}
+	m := modFuncs(t, funcDef{params, results, body})
+	for _, interruptible := range []bool{false, true} {
+		var stats ModuleStats
+		opts := CompileOptions{Workers: 1, Interruptible: interruptible,
+			Optimizations: map[string]bool{"loop-local-params": true, "scalar-loop-unroll": false}}
+		if diagnosticsEnabled {
+			opts.Stats = &stats
+		}
+		got, err := runArm64WrapperWithOptions(t, m, opts, 17, 5)
+		if err != nil || got != 39 {
+			t.Fatalf("interruptible=%t got=%d err=%v", interruptible, got, err)
+		}
+		if diagnosticsEnabled && stats.Funcs[0].Peephole["loop-local-params-edge"] == 0 {
+			t.Fatalf("interruptible=%t did not exercise optimized backedge", interruptible)
+		}
+		compiled, err := CompileModuleWith(m, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pollOnBackedge := hasInterruptPollBackedge(compiled.Code)
+		if pollOnBackedge != interruptible {
+			t.Fatalf("interruptible=%t backedge polls=%t", interruptible, pollOnBackedge)
+		}
+	}
+}
+
+func hasInterruptPollBackedge(code []byte) bool {
+	for site := 0; site+4 <= len(code); site += 4 {
+		word := rdWord(code, site)
+		if word>>26 != 0b000101 { // B imm26
+			continue
+		}
+		target, ok := branchTarget(site, word)
+		if !ok || target < 0 || target+12 > site {
+			continue
+		}
+		for _, offset := range []int{4, 8} {
+			if rdWord(code, target+offset)&0xff00001f == 0x35000011 { // CBNZ W17, trap stub
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func TestLoopLocalParametersPreserveInitialTrapOrder(t *testing.T) {
 	for _, wide := range []bool{false, true} {
 		typ, bt, k, divS, divU, eqz, sub := wasm.I32, byte(0x7f), byte(0x41), byte(0x6d), byte(0x6e), byte(0x45), byte(0x6b)

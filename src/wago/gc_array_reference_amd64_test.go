@@ -247,12 +247,13 @@ func TestStagedGCArrayReferenceFootprint(t *testing.T) {
 		// ordinary-call cache pointers and optional overflow slots live here,
 		// not on every Instance. Bounded view caches, the multi-host pointer and
 		// the atomic bounded invocation ID add 32 bytes to this sidecar.
+		// The public gate identity and reentry chain head add another 16 bytes.
 		// Profiling adds an instance ID; the ordinary profileState is empty.
 		want := map[string]uintptr{
 			"gcArrayElementInit":      40,
 			"gcArrayElementState":     112,
 			"compiledMemoryDirectory": 40 + unsafe.Sizeof(compiledExceptionTagMetadata{}) + unsafe.Sizeof(compiledGCInitializers{}),
-			"instancePluginState": 240 + unsafe.Sizeof(profileInstanceState{}) + unsafe.Sizeof(pluginPublicGCState{}) +
+			"instancePluginState": 256 + unsafe.Sizeof(profileInstanceState{}) + unsafe.Sizeof(pluginPublicGCState{}) +
 				unsafe.Sizeof(instanceExceptionTagState{}) + unsafe.Sizeof(stagedGCGlobalRootState{}) + unsafe.Sizeof(stagedGCObjectState{}),
 		}[name]
 		if got != want {

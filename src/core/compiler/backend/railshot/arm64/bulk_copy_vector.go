@@ -20,7 +20,12 @@ func (f *fn) emitBulkCopyVector(n int, srcBase, src, dstBase, dst Reg) bool {
 	if n < 16 || !(buildfeatures.BulkMemoryOperations != 0 && f.opt(optBulkCopyVector)) {
 		return false
 	}
+	tail := n & 15
+	exactTail := tail == 1 || tail == 2 || tail == 4 || tail == 8
 	count := (n + 15) / 16
+	if exactTail {
+		count = n / 16
+	}
 	avoid := f.blockedFRegs(0)
 	free := 0
 	for _, r := range fpAllocRegs {
@@ -35,7 +40,7 @@ func (f *fn) emitBulkCopyVector(n int, srcBase, src, dstBase, dst Reg) bool {
 	var offsets [4]int32
 	for i := 0; i < count; i++ {
 		off := i * 16
-		if i == count-1 {
+		if !exactTail && i == count-1 {
 			off = n - 16
 		}
 		offsets[i] = int32(off)
@@ -43,9 +48,19 @@ func (f *fn) emitBulkCopyVector(n int, srcBase, src, dstBase, dst Reg) bool {
 		avoid = avoid.add(regs[i])
 		f.a.LdrQIdx(regs[i], srcBase, src, offsets[i])
 	}
+	tailReg := regNone
+	if exactTail {
+		tailReg = f.allocReg(maskOf(srcBase, src, dstBase, dst))
+		f.a.LoadIdx(tailReg, srcBase, src, int32(count*16), tail, false, tail == 8)
+	}
 	for i := 0; i < count; i++ {
 		f.a.StrQIdx(dstBase, dst, regs[i], offsets[i])
 		f.releaseF(regs[i])
+	}
+	if tailReg != regNone {
+		f.a.StoreIdx(dstBase, dst, tailReg, int32(count*16), tail)
+		f.release(tailReg)
+		f.stats.peep("memcopy-vector-exact-tail")
 	}
 	f.stats.peep("memcopy-vector")
 	return true

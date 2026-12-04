@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/bits"
 	"os"
 
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
@@ -777,11 +778,57 @@ func (f *fn) fround(f64 bool, mode byte) {
 	f.pushFReg(dst, mtOf2(f64))
 }
 
+// tryRoundedF32ToU32 fuses an f32 integral-rounding operation followed by
+// i32.trunc_f32_u. Once rounded, every finite input is integral. No valid f32
+// result converts to UINT32_MAX: the greatest representable f32 below 2^32 is
+// 2^32-256. FCVTZU therefore leaves UINT32_MAX as an unambiguous upper-overflow
+// sentinel, while FCMP #0 rejects negative values and unordered NaNs. This is
+// deliberately limited to f32 and the immediately adjacent unsigned i32
+// conversion; general truncation also accepts fractional values in (-1, 0).
+func (f *fn) tryRoundedF32ToU32(r *wasm.Reader, mode byte) bool {
+	next, ok := r.Peek()
+	if !ok || next != 0xa9 || profileEnabled && f.stats != nil && f.stats.RecordSources {
+		return false
+	}
+	_, _ = r.Byte() // consume i32.trunc_f32_u
+
+	f.materializePendingTraps()
+	src, owned := f.operandRegF(f.popValue())
+	dst := src
+	if !owned {
+		dst = f.allocFReg(maskOf(src))
+	}
+	f.a.Frint(dst, src, false, mode)
+	f.a.FcmpZero(dst, false)
+	f.trapIf(a64.CondLT, trapTruncOverflow) // negative or unordered (NaN)
+
+	result := f.allocReg(0)
+	f.a.Fcvtzu(result, dst, false, false)
+	f.a.CmnImm32(result, 1)
+	f.trapIf(a64.CondEQ, trapTruncOverflow) // rounded value >= 2^32 or +Inf
+	if owned {
+		f.releaseF(src)
+	} else {
+		f.releaseF(dst)
+	}
+	f.pushReg(result, mtI32)
+	f.stats.peep("rounded-f32-u32-trunc")
+	return true
+}
+
 // fcopysign selects the sign bit from b and all other bits from a. BSL is
 // bitwise, so even signaling NaN payloads are preserved without FP arithmetic.
 func (f *fn) fcopysign(f64 bool) {
 	b := f.popValue()
 	a := f.popValue()
+	if a.st.kind == stConst && b.st.kind == stConst {
+		sign := uint64(fSignMask32)
+		if f64 {
+			sign = fSignMask64
+		}
+		f.fconst(uint64(a.st.cval)&^sign|uint64(b.st.cval)&sign, mtOf2(f64))
+		return
+	}
 	saved := f.fpinned
 	xa, ownA := f.operandRegF(a)
 	f.fpinned = saved.add(xa)
@@ -874,7 +921,10 @@ func (f *fn) i2f(f64, srcWide bool) {
 // i2fU converts an unsigned integer directly with AArch64 UCVTF. Besides being
 // shorter than the old branch-and-bias sequence, the native instruction handles
 // the full u64 range and IEEE rounding without relying on width-flag conventions.
-func (f *fn) i2fU(f64, srcWide bool) {
+func (f *fn) i2fU(r *wasm.Reader, f64, srcWide bool) {
+	if f.tryUnsignedCopySign(r, f64) {
+		return
+	}
 	gpr, owned := f.materializeRead(f.popValue())
 	xmm := f.allocFReg(0)
 	f.a.Ucvtf(xmm, gpr, f64, srcWide)
@@ -884,6 +934,185 @@ func (f *fn) i2fU(f64, srcWide bool) {
 		f.stats.peep("int-float-read")
 	}
 	f.pushFReg(xmm, mtOf2(f64))
+}
+
+// An unsigned conversion always produces a positive sign, including for zero.
+// Abs and neg only set or flip that bit, so a subsequent copysign can use an
+// equivalent signed zero as its sign operand.
+func (f *fn) tryUnsignedCopySign(r *wasm.Reader, f64 bool) bool {
+	if profileEnabled && f.stats != nil && f.stats.RecordSources {
+		return false
+	}
+	abs, neg, copysign := byte(0x8b), byte(0x8c), byte(0x98)
+	sign := uint64(fSignMask32)
+	if f64 {
+		abs, neg, copysign, sign = 0x99, 0x9a, 0xa6, fSignMask64
+	}
+	probe := *r
+	var bits uint64
+	for {
+		op, ok := probe.Peek()
+		if !ok {
+			return false
+		}
+		switch op {
+		case abs:
+			bits = 0
+		case neg:
+			bits ^= sign
+		case copysign:
+			_, _ = probe.Byte()
+			*r = probe
+			f.dropValue() // preserve any traps from evaluating the integer
+			f.fconst(bits, mtOf2(f64))
+			f.fcopysign(f64)
+			f.stats.peep("unsigned-float-copysign")
+			return true
+		default:
+			return false
+		}
+		_, _ = probe.Byte()
+	}
+}
+
+// Fold u32-to-f64, multiplication by an exact binary fraction, and
+// truncation to i64. A numerator of at most 21 bits times a u32 is exact
+// in f64, and division by a small power of two cannot round or saturate.
+// tryFoldUnsignedSqrtSquare replaces trunc_u(sqrt(float(x) * float(x)))
+// with the unchanged u32 x when both conversions read the same local.
+// Binary64 represents every u32 exactly. For x in binade k, half an ulp
+// of x² is 2^(2k-53) or 2^(2k-52), depending on its binade. Both are smaller
+// than the distance from x² to the squares of the midpoints around x.
+// The rounded product therefore
+// still has correctly rounded sqrt x. Powers of two and zero square exactly.
+func (f *fn) tryFoldUnsignedSqrtSquare(r *wasm.Reader) bool {
+	if next, ok := r.Peek(); !ok || next != 0x20 || len(f.intervalLast) != 0 ||
+		profileEnabled && f.stats != nil && f.stats.RecordSources {
+		return false
+	}
+	value := f.s.back()
+	if value == nil || value.elemKind() != ekValue || value.st.typ != mtI32 ||
+		value.st.kind != stLocalReg && value.st.kind != stLocalRef {
+		return false
+	}
+	probe := *r
+	_, _ = probe.Byte() // local.get
+	idx, err := probe.U32()
+	if err != nil {
+		return false
+	}
+	local := uint32(int(idx) + f.localBase)
+	if idx < f.inlineForwardN {
+		local = f.inlineForward[idx]
+	}
+	if value.st.aux != local {
+		return false
+	}
+	for _, want := range [...]byte{0xb8, 0xa2, 0x9f, 0xab} { // convert_u, mul, sqrt, trunc_u
+		if op, err := probe.Byte(); err != nil || op != want {
+			return false
+		}
+	}
+	*r = probe
+	// The removed truncation would have written a W register. Match it even
+	// when a serialized parameter already carries nonzero high bits.
+	facts := value.st.valueFacts()
+	if !facts.has(factUpper32Zero) {
+		src, owned := f.materializeRead(f.popValue())
+		dst := src
+		if !owned {
+			dst = f.allocReg(maskOf(src))
+		}
+		f.a.MovReg32(dst, src)
+		f.pushReg(dst, mtI32).st.setValueFacts(facts | factUpper32Zero)
+	}
+	f.stats.peep("u32-f64-sqrt-square")
+	return true
+}
+
+func (f *fn) tryExactUnsignedScale(r *wasm.Reader) bool {
+	if next, ok := r.Peek(); !ok || next != 0x44 ||
+		profileEnabled && f.stats != nil && f.stats.RecordSources {
+		return false
+	}
+	probe := *r
+	_, _ = probe.Byte() // f64.const
+	value, err := probe.LEU64()
+	if err != nil || value>>63 != 0 {
+		return false
+	}
+	exp := int((value >> 52) & 0x7ff)
+	if exp == 0 || exp == 0x7ff {
+		return false
+	}
+	mantissa := value&(1<<52-1) | 1<<52
+	zeros := bits.TrailingZeros64(mantissa)
+	numerator := mantissa >> zeros
+	shift := 1023 + 52 - exp - zeros
+	if shift < 0 || shift > 32 || numerator >= 1<<21 {
+		return false
+	}
+	mul, _ := probe.Byte()
+	prefix, _ := probe.Byte()
+	sat, err := probe.U32()
+	if mul != 0xa2 || prefix != 0xfc || err != nil || sat != 6 && sat != 7 {
+		return false
+	}
+	*r = probe
+
+	operand := f.popValue()
+	upper32Zero := operand.st.valueFacts().has(factUpper32Zero)
+	x, owned := f.materializeRead(operand)
+	dst := f.allocReg(maskOf(x))
+	if upper32Zero && f.exactUnsignedScaleShiftAdd(dst, x, numerator, shift) {
+		f.stats.peep("exact-u32-f64-scale-shift-add")
+	} else {
+		f.a.MovImm32(dst, int32(numerator))
+		f.a.Umull(dst, x, dst)
+		if shift != 0 {
+			f.a.LsrImm(dst, dst, uint8(shift), false)
+		}
+	}
+	if owned {
+		f.release(x)
+	}
+	f.pushReg(dst, mtI64)
+	f.stats.peep("exact-u32-f64-scale")
+	return true
+}
+
+// exactUnsignedScaleShiftAdd selects short addition chains for exact
+// numerator/2^shift scales. Splitting numerator=q*2^shift+r gives
+// floor(numerator*x/2^shift) = q*x + floor(r*x/2^shift). When r is a power of
+// two and q has a one-instruction shifted form, this avoids integer multiply.
+func (f *fn) exactUnsignedScaleShiftAdd(dst, x Reg, numerator uint64, shift int) bool {
+	if shift <= 0 || shift >= 64 {
+		return false
+	}
+	mask := uint64(1)<<shift - 1
+	remainder := numerator & mask
+	if remainder == 0 || remainder&(remainder-1) != 0 {
+		return false
+	}
+	rightShift := uint8(shift - bits.TrailingZeros64(remainder))
+	quotient := numerator >> shift
+	switch {
+	case quotient == 0:
+		f.a.LsrImm(dst, x, rightShift, false)
+	case quotient == 1:
+		f.a.AddShiftedReg(dst, x, x, a64.RegShiftLSR, rightShift, false)
+	case quotient&(quotient-1) == 0:
+		leftShift := uint8(bits.TrailingZeros64(quotient))
+		f.a.LslImm(dst, x, leftShift, false)
+		f.a.AddShiftedReg(dst, dst, x, a64.RegShiftLSR, rightShift, false)
+	case (quotient-1)&(quotient-2) == 0:
+		leftShift := uint8(bits.TrailingZeros64(quotient - 1))
+		f.a.AddShifted(dst, x, x, leftShift, false)
+		f.a.AddShiftedReg(dst, dst, x, a64.RegShiftLSR, rightShift, false)
+	default:
+		return false
+	}
+	return true
 }
 
 // truncLimitBits returns the exclusive source-width float bounds outside which a
@@ -989,7 +1218,16 @@ func (f *fn) reinterpretIntToFloat(wide bool) {
 	f.pushFReg(xmm, mtOf2(wide))
 }
 func (f *fn) reinterpretFloatToInt(wide bool) {
-	xmm, owned := f.operandRegF(f.popValue())
+	value := f.popValue()
+	if value.st.kind == stConst {
+		bits := value.st.cval
+		if !wide {
+			bits = int64(int32(bits))
+		}
+		f.pushValue(storage{kind: stConst, typ: mtOfInt(wide), cval: bits})
+		return
+	}
+	xmm, owned := f.operandRegF(value)
 	gpr := f.allocReg(0)
 	f.a.FmovToGpr(gpr, xmm, wide)
 	if owned {
@@ -1012,7 +1250,7 @@ func (f *fn) fload(r *wasm.Reader, f64 bool) error {
 	}
 	if f.usesIndexedMemory(memoryIndex) {
 		f.materializePendingLoads()
-		base, ea, disp := f.indexedMemAddr(memoryIndex, off, size)
+		base, ea, disp := f.indexedMemAddr(memoryIndex, off, size, true)
 		x := f.allocFReg(0)
 		f.a.LdrFIdx(x, base, ea, disp, f64)
 		f.release(base)
@@ -1065,7 +1303,7 @@ func (f *fn) fstore(r *wasm.Reader, f64 bool) error {
 	f.fpinned = f.fpinned.add(xmm)
 	if f.usesIndexedMemory(memoryIndex) {
 		f.materializePendingLoads()
-		base, ea, disp := f.indexedMemAddr(memoryIndex, off, size)
+		base, ea, disp := f.indexedMemAddr(memoryIndex, off, size, true)
 		f.a.StrFIdx(base, ea, xmm, disp, f64)
 		f.release(base)
 		f.release(ea)

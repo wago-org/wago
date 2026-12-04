@@ -10,6 +10,7 @@ package wago
 import (
 	"errors"
 	"fmt"
+	goruntime "runtime"
 	"sync"
 
 	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
@@ -106,7 +107,13 @@ func (in *Instance) prepareGCCollectionRootsLocked(public *gcPublicState) error 
 
 // collectGenericGCAtBoundary runs the fallback collection between native entries.
 func (in *Instance) collectGenericGCAtBoundary() error {
-	if !wasmGCBuilt || in == nil || in.gc == nil || in.c == nil || !in.c.genericGCBoundaryCollectionSafe() {
+	if !wasmGCBuilt || in == nil || in.gc == nil || in.c == nil {
+		return nil
+	}
+	if goruntime.GOARCH == "arm64" {
+		in.gc.BeginNativeAllocationSequence()
+	}
+	if !in.c.genericGCBoundaryCollectionSafe() {
 		return nil
 	}
 	// Exact native roots permit allocation-pressure and stress collections.

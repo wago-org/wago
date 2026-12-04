@@ -5,10 +5,11 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build tinygo
+//go:build tinygo && !scheduler.threads
 
 package wago
 
 // TinyGo's fixed task stack needs a smaller bound. Reject the fourth nested
 // reentry before saved callers and native boundary frames reach the canary.
 const maxHostReentryDepth = 3
+const hostReentryFixedThreadStacks = false

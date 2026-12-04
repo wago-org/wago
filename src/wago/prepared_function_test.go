@@ -31,13 +31,13 @@ func TestWasmFuncPreparedHostRestoresInheritedContext(t *testing.T) {
 	ctrl := offHeapSlicePtr(in.ctrl)
 	outer := hostInvocationContext{id: newInvocationID(), parent: context.Background()}
 	restore := bindHostInvocationContext(ctrl, outer)
-	defer restore()
+	defer restore.restore()
 	got, err := fn.Invoke(I32(41))
 	if err != nil || len(got) != 1 || AsI32(got[0]) != 42 {
 		t.Fatalf("host invoke = %v, %v", got, err)
 	}
 	value, ok := hostInvocationContexts.Load(ctrl)
-	if !ok || value.(hostInvocationContext).id != outer.id || value.(hostInvocationContext).parent != outer.parent {
+	if !ok || value.id != outer.id || value.parent != outer.parent {
 		t.Fatalf("outer host invocation context changed: %v, %v", value, ok)
 	}
 }

@@ -4,6 +4,7 @@ package runtime
 
 import (
 	"encoding/binary"
+	"errors"
 	"testing"
 )
 
@@ -115,6 +116,30 @@ func TestHostCallRoundtrip(t *testing.T) {
 	}
 	if got := binary.LittleEndian.Uint32(results); got != 151 {
 		t.Fatalf("round-trip result = %d, want 151 (double(20)+111 sentinel)", got)
+	}
+}
+
+func TestHostParkPreservesInterrupt(t *testing.T) {
+	eng, jm, ar := fixture(t)
+	code, err := mmapExec([]byte{
+		0x48, 0x89, 0xf3, // mov %rsi,%rbx
+		0xc7, 0x02, byte(TrapInterrupted), 0, 0, 0, // movl $TrapInterrupted,(%rdx)
+		0x4c, 0x8b, 0x4b, 0xd8, // mov -0x28(%rbx),%r9
+		0x41, 0xff, 0x51, 0x38, // call *0x38(%r9)
+		0xc3, // ret
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer munmap(code)
+	args, results, trap, ctrl := hostCallFixture(t, jm, ar)
+	calls := 0
+	err = eng.CallWithHost(slicePtr(code), args, jm.LinearMemory(), trap, results, ctrl, func(_ uintptr, _ uint32, _, _ []uint64) {
+		calls++
+	})
+	var interrupted *TrapError
+	if !errors.As(err, &interrupted) || interrupted.Code != TrapInterrupted || calls != 0 {
+		t.Fatalf("park returned %v and ran %d host callbacks, want interruption without a callback", err, calls)
 	}
 }
 

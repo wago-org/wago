@@ -89,11 +89,7 @@ func hostCallStubPtr() (uintptr, error) {
 	return hostStubPtr, hostStubErr
 }
 
-func hostCallStub() []byte {
-	var a a64.Asm
-	a.AddImm64(a64.X10, a64.SP, 0)
-	a.SubImm64(a64.X9, a64.X26, offCustomCtx)
-	mustEncode(a.Load64(a64.X9, a64.X9, 0))
+func emitARM64HostParkRegisters(a *a64.Asm, saveFP bool) {
 	// Pair adjacent saves without changing the parked-frame layout. These are
 	// guest registers, independent of Go's caller-clobbered register rules.
 	a.StpOffset(a64.X10, a64.X19, a64.X9, hcSavedSP)
@@ -103,25 +99,36 @@ func hostCallStub() []byte {
 	a.StpOffset(a64.X26, a64.X27, a64.X9, hcSavedX26)
 	a.StpOffset(a64.X26, a64.FP, a64.X9, hcSavedLinMem)
 	mustEncode(a.Store64(a64.LR, a64.X9, hcSavedLR))
-	a.StrF(a64.X9, hcSavedV8, a64.Reg(8), true)
-	a.StrF(a64.X9, hcSavedV9, a64.Reg(9), true)
-	a.StrF(a64.X9, hcSavedV10, a64.Reg(10), true)
-	a.StrF(a64.X9, hcSavedV11, a64.Reg(11), true)
-	a.StrF(a64.X9, hcSavedV12, a64.Reg(12), true)
-	a.StrF(a64.X9, hcSavedV13, a64.Reg(13), true)
-	a.StrF(a64.X9, hcSavedV14, a64.Reg(14), true)
-	a.StrF(a64.X9, hcSavedV15, a64.Reg(15), true)
-	a.SubImm64(a64.X10, a64.X26, abi.TrapCellPtrOffset)
-	mustEncode(a.Load64(a64.X10, a64.X10, 0))
+	if saveFP {
+		for reg, off := a64.Reg(8), int32(hcSavedV8); reg < 15; reg, off = reg+2, off+16 {
+			a.FStpOffset64(reg, reg+1, a64.X9, off)
+		}
+	}
+}
+
+func hostCallStub() []byte {
+	var a a64.Asm
+	a.AddImm64(a64.X10, a64.SP, 0)
+	a.Ldur64(a64.X9, a64.X26, -offCustomCtx)
+	emitARM64HostParkRegisters(&a, true)
+	a.Ldur64(a64.X10, a64.X26, -abi.TrapCellPtrOffset)
 	mustEncode(a.Store64(a64.X9, a64.X10, 8)) // publish the exact active control frame at trap+8
 	a.MovImm64(a64.X11, hostCallPending)
-	mustEncode(a.Store32(a64.X11, a64.X10, 0))
-	a.SubImm64(a64.X10, a64.X26, offTrapStackReentry)
-	mustEncode(a.Load64(a64.X10, a64.X10, 0))
-	a.SubImm64(a64.LR, a64.X26, arm64TrapHandlerPtrOffset)
-	mustEncode(a.Load64(a64.LR, a64.LR, 0))
+	// Publish only from an empty cell. Cancellation may arrive between the
+	// guest's last safepoint and this park.
+	retry := a.Len()
+	a.Ldaxr32(a64.X12, a64.X10)
+	alreadyTrapped := a.Cbnz32(a64.X12)
+	a.Stlxr32(a64.X12, a64.X11, a64.X10)
+	mustEncode(a.PatchBranch19(a.Cbnz32(a64.X12), retry))
+	// The trap landing PC is immediately below the re-entry stack pointer.
+	landing := a.Len()
+	a.LdpOffset(a64.LR, a64.X10, a64.X26, -arm64TrapHandlerPtrOffset)
 	a.AddImm64(a64.SP, a64.X10, 0)
 	a.Ret()
+	mustEncode(a.PatchBranch19(alreadyTrapped, a.Len()))
+	a.Clrex()
+	mustEncode(a.PatchBranch26(a.Branch(), landing))
 	return a.B
 }
 

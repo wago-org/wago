@@ -8,6 +8,8 @@
 package runtime
 
 import (
+	"context"
+
 	"github.com/wago-org/wago"
 	"github.com/wago-org/wago/cli/internal/command"
 	runtimeplugin "github.com/wago-org/wago/cli/runtime/internal/plugin"
@@ -27,4 +29,8 @@ func (commandEnvironment) LoadRuntime(config *wago.RuntimeConfig, guestArgs []st
 
 func (commandEnvironment) ScopeLabel() string {
 	return runtimeplugin.ScopeLabel()
+}
+
+func (commandEnvironment) RunComponent(ctx context.Context, config *wago.RuntimeConfig, args []string, wasm []byte) (uint32, error) {
+	return runtimeplugin.RunComponent(ctx, config, args, wasm)
 }

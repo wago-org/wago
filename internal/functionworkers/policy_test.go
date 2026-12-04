@@ -25,12 +25,13 @@ func TestResolve(t *testing.T) {
 		{name: "serial", policy: 1, funcs: 100, bytes: 1 << 20, want: 1},
 		{name: "forced", policy: 3, funcs: 10, want: 3},
 		{name: "function cap", policy: 8, funcs: 3, want: 3},
-		{name: "gomaxprocs cap", policy: 32, funcs: 100, want: 8},
+		{name: "scheduler limit", policy: 32, funcs: 100, want: 32},
 		{name: "invalid defensive", policy: -1, funcs: 100, want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := Resolve(tc.policy, tc.funcs, tc.bytes); got != tc.want {
-				t.Fatalf("Resolve(%d, %d, %d) = %d, want %d", tc.policy, tc.funcs, tc.bytes, got, tc.want)
+			want := max(1, min(tc.want, Limit()))
+			if got := Resolve(tc.policy, tc.funcs, tc.bytes); got != want {
+				t.Fatalf("Resolve(%d, %d, %d) = %d, want %d", tc.policy, tc.funcs, tc.bytes, got, want)
 			}
 		})
 	}

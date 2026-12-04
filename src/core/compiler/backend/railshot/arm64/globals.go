@@ -71,6 +71,23 @@ func (f *fn) pinnedGlobalValueReg(x uint32) (Reg, bool) {
 	return regNone, false
 }
 
+// immutableGlobalValue uses only literal initializers of locally defined,
+// immutable globals. A link-time import or a mutable cell is never a constant.
+func (f *fn) immutableGlobalValue(index uint32) (storage, bool) {
+	if !privateConstantsEnabled || !f.opt(optValueFacts) {
+		return storage{}, false
+	}
+	local := int64(index) - int64(f.m.ImportedGlobalCount())
+	if local < 0 || local >= int64(len(f.m.Globals)) {
+		return storage{}, false
+	}
+	global := f.m.Globals[local]
+	if global.Type.Mutable {
+		return storage{}, false
+	}
+	return privateGlobalLiteral(global)
+}
+
 func (f *fn) globalGet(r *wasm.Reader) error {
 	x, err := r.U32()
 	if err != nil {
@@ -85,6 +102,11 @@ func (f *fn) globalGetIndex(x uint32) error {
 		return fmt.Errorf("arm64: unknown global %d", x)
 	}
 	gtv := wasm.GlobalValueType(gt)
+	if value, literal := f.immutableGlobalValue(x); literal {
+		f.pushValue(value)
+		f.stats.peep("immutable-global-constant")
+		return nil
+	}
 	// Value-pinned scalar global: the current value already lives in a register.
 	// Push a borrowed reference (WARP liftToRegInPlace) — no copy, no memory access
 	// at all — kept sound by realize-on-set (realizeGlobalRefs) and by flush/

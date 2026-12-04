@@ -1645,6 +1645,15 @@ func MustCompile(wasmBytes []byte) *Compiled {
 // ExportedFunctions returns the names of the module's exported functions, sorted.
 func (c *Compiled) ExportedFunctions() []string { return sortedKeys(c.executionView().Exports) }
 
+// RequiredFeatures returns the Core specification features used by this
+// compiled module.
+func (c *Compiled) RequiredFeatures() CoreFeatures {
+	if c == nil {
+		return 0
+	}
+	return c.executionView().requiredFeatures
+}
+
 // ExportedGlobals returns the names of the module's exported globals, sorted.
 func (c *Compiled) ExportedGlobals() []string { return sortedKeys(c.executionView().GlobalExports) }
 
@@ -3294,7 +3303,7 @@ func (in *Instance) tryInvokeCachedBoundedNumericLive(export string, args []uint
 	nativeOwned = true
 	if hasHostInvocationBindings() {
 		restore := bindHostInvocationParent(in, nil)
-		defer restore()
+		defer restore.restore()
 	}
 	if !reuse {
 		in.jm.SetStackFence(in.eng.StackLimit())
@@ -3430,8 +3439,11 @@ func (in *Instance) tryInvokeCachedBoundedNumericGeneral(export string, args []u
 // native interruption. Targets without native cancellation still propagate the
 // public invocation's cancellation and deadline to synchronous host callbacks.
 type invocationContextSet struct {
-	interrupt context.Context
-	callback  context.Context
+	interrupt    context.Context
+	callback     context.Context
+	reentryOwner *Instance
+	reentryScope *SameInvocationReentryScope
+	relayScratch bool
 }
 
 func (contexts invocationContextSet) admissionContext() context.Context {
@@ -3442,11 +3454,15 @@ func (contexts invocationContextSet) admissionContext() context.Context {
 }
 
 func invocationContextSetFor(ctx context.Context) (contexts invocationContextSet) {
-	if ctx == nil || ctx.Done() == nil {
+	if ctx == nil {
 		return contexts
 	}
 	contexts.callback = ctx
-	contexts.interrupt = ctx
+	if ctx.Done() != nil {
+		contexts.interrupt = ctx
+	} else {
+		contexts.callback = nil
+	}
 	return contexts
 }
 
@@ -3566,7 +3582,7 @@ func (in *Instance) invokeEntryLockedBody(export string, args []uint64, contexts
 		ic := in.findInvokeCache(export)
 		if ic == nil {
 			var err error
-			ic, err = in.fillInvokeCache(export)
+			ic, err = in.resolveInvokeCache(export)
 			if err != nil {
 				return nil, err
 			}
@@ -3713,8 +3729,24 @@ func (in *Instance) invokeWithToken(export string, args []uint64, contexts invoc
 	var cleanup resourceCleanup
 	cleanup.run(func() {
 		ctx := contexts.admissionContext()
-		reentry := hostFunctionImportsBuilt && !gateHeld && isNativeActive(in, id) && railshotCanReenter(in, id)
-		if !reentry && !gateHeld {
+		var reentry, sameChain bool
+		// An imported-function relay owns its public gate while native execution
+		// lives entirely on the provider. A callback from that provider may
+		// synchronously return to the relay under the same unforgeable invocation
+		// ID. There is no relay activation to isolate in this case. If a target
+		// activation IS live, the architecture-specific reentry proof above
+		// remains mandatory.
+		if hostFunctionImportsBuilt {
+			nativeActive := !gateHeld && isNativeActive(in, id)
+			reentry = nativeActive && railshotCanReenter(in, id)
+			if foreignHostControlForImage && syncHostControlForImage {
+				sameChain, contexts.relayScratch = sameInvocationRelayReentry(in, id, gateHeld, nativeActive, contexts.reentryScope)
+			}
+		}
+		if !sameChain {
+			contexts.reentryOwner = nil
+		}
+		if !reentry && !sameChain && !gateHeld {
 			// Acquire the target instance gate before the shared collector lease. A
 			// parked same-domain callback must be able to reacquire the collector and
 			// finish releasing this gate while a second callback waits to enter.
@@ -3763,6 +3795,25 @@ func (in *Instance) invokeWithToken(export string, args []uint64, contexts invoc
 	return result, resultErr
 }
 
+// sameInvocationRelayReentry admits the inactive relay at the edge where it
+// would otherwise wait on its own public invocation gate. Merely carrying the
+// scheduler scope is not enough: a live native activation still requires the
+// architecture-specific reentry proof, and an unrelated gate owner must wait.
+func sameInvocationRelayReentry(in *Instance, id invocationID, gateHeld, nativeActive bool, retained *SameInvocationReentryScope) (admit, isolate bool) {
+	if nativeActive || gateHeld || !invocationGateOwnedBy(in, id) {
+		return false, false
+	}
+	scope := sameInvocationReentryScope(id)
+	if scope == nil && retained != nil {
+		retained.enable(id)
+		scope = sameInvocationReentryScope(id)
+	}
+	if scope == nil {
+		return false, false
+	}
+	return true, scope.hasOther(id)
+}
+
 // invokeWithTokenLeased owns the collector lease through every body defer and
 // reference reconciliation. Each consumed unit remains independently releasable
 // after an earlier body or cleanup panic.
@@ -3802,12 +3853,25 @@ func (in *Instance) invokeWithTokenAdmitted(export string, args []uint64, contex
 }
 
 func (in *Instance) invokeWithTokenAdmittedBody(export string, args []uint64, contexts invocationContextSet, id invocationID, gateHeld bool, reservation pluginReservation, reentry bool, restoreNativeImports *func(), reconcileAttached **Instance, argumentOwners *railshotPublicFuncrefArguments) ([]uint64, error) {
+	if hostFunctionImportsBuilt && foreignHostControlForImage && syncHostControlForImage && contexts.reentryOwner != nil {
+		invocation := activeHostInvocationContext(in)
+		invocation.reentryOwner = unsafe.Pointer(contexts.reentryOwner)
+		restore := bindHostInvocationContext(offHeapSlicePtr(in.ctrl), invocation)
+		defer restore.restore()
+	}
 	if hostFunctionImportsBuilt && syncHostControlForImage && reentry {
 		restore, err := in.prepareHostReentryState()
 		if err != nil {
 			return nil, err
 		}
 		defer restore()
+	}
+	if hostFunctionImportsBuilt && foreignHostControlForImage && syncHostControlForImage && contexts.relayScratch {
+		restoreActivation, err := in.prepareHostReentryState()
+		if err != nil {
+			return nil, err
+		}
+		defer restoreActivation()
 	}
 	if hostFunctionImportsBuilt && !gateHeld {
 		// Only a host-authorized entry shares an already active invocation ID.
@@ -3832,7 +3896,7 @@ func (in *Instance) invokeWithTokenAdmittedBody(export string, args []uint64, co
 	ic := in.findInvokeCache(export)
 	if ic == nil {
 		var err error
-		ic, err = in.fillInvokeCache(export)
+		ic, err = in.resolveInvokeCache(export)
 		if err != nil {
 			return nil, err
 		}
@@ -4170,7 +4234,7 @@ func (in *Instance) startCancellationWatch(cancel context.Context, activeTrap []
 			return nil, err
 		}
 	}
-	stopCallback := context.AfterFunc(cancel, func() {
+	stopCallback := afterInvocationCancel(cancel, func() {
 		defer watchState.Add(watchFinished)
 		// One asynchronous owner keeps the authenticated request token valid
 		// across queued deliveries. Stop it before the trap buffer is released.
@@ -4351,7 +4415,7 @@ func (in *Instance) invokeReexportedHost(export string, importIdx int, args []ui
 		defer gcSuspension.resume()
 	}
 	restoreInvocationContext := bindHostInvocationParent(in, parent)
-	defer restoreInvocationContext()
+	defer restoreInvocationContext.restore()
 	if codeProfileEnabled && activeHostInvocationContext(in).profileSession() != nil {
 		span, restore := in.beginProfileHostCallback(importIdx)
 		defer restore()
@@ -4373,6 +4437,13 @@ func (in *Instance) invokeReexportedHost(export string, importIdx int, args []ui
 	return results, nil
 }
 
+func (in *Instance) resolveInvokeCache(export string) (*invokeCache, error) {
+	if index, ok := parseFunctionIndexInvokeName(export); ok {
+		return in.fillInvokeCacheIndex(export, int(index))
+	}
+	return in.fillInvokeCache(export)
+}
+
 // fillInvokeCache resolves export and memoizes it so subsequent Invokes skip the
 // exports map probe. Local functions store their local index; an imported
 // InstanceExport stores -1-importIndex and forwards through its original owner.
@@ -4390,15 +4461,19 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 			return nil, fmt.Errorf("no exported function %q", export)
 		}
 	}
+	return in.fillInvokeCacheIndex(export, gfi)
+}
+
+func (in *Instance) fillInvokeCacheIndex(subject string, gfi int) (*invokeCache, error) {
 	if gfi < 0 {
-		return nil, invokeExportIndexError(export, gfi)
+		return nil, invokeExportIndexError(subject, gfi)
 	}
 	if functionReexportsForImage && gfi < in.c.NumImports {
-		return in.fillImportedInvokeCache(export, gfi)
+		return in.fillImportedInvokeCache(subject, gfi)
 	}
 	li := gfi - in.c.NumImports
 	if li < 0 || li >= len(in.c.Funcs) {
-		return nil, invokeExportIndexError(export, gfi)
+		return nil, invokeExportIndexError(subject, gfi)
 	}
 	sig := in.c.Funcs[li]
 	paramSlots, resultSlots := len(sig.Params), len(sig.Results)
@@ -4410,14 +4485,14 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 		resultSlots = len(widths) - paramSlots
 		if widths == nil {
 			var err error
-			paramSlots, resultSlots, err = invokeLargeSlotCounts(export, sig)
+			paramSlots, resultSlots, err = invokeLargeSlotCounts(subject, sig)
 			if err != nil {
 				return nil, err
 			}
 		}
 	}
 	if standaloneBareImage && (paramSlots > buildfeatures.StandaloneMaxParamSlots || resultSlots > buildfeatures.StandaloneMaxResultSlots) {
-		return nil, fmt.Errorf("%s signature exceeds the standalone invocation slot profile", export)
+		return nil, fmt.Errorf("%s signature exceeds the standalone invocation slot profile", subject)
 	}
 	slot, index := in.nextInvokeCacheSlot()
 	if !wideInvocationSlotsForImage {
@@ -4475,7 +4550,7 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 		scalarWideMask = directMixedInfo
 	}
 	*slot = invokeCache{
-		export:            export,
+		export:            subject,
 		valid:             true,
 		directIntFast:     directIntFast,
 		directFloatFast:   directFloatFast || directMixedFast,
