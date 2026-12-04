@@ -803,19 +803,21 @@ func (f *fn) simplifyConstRHS(op wOp, typ machineType, left, right *elem) (wOp, 
 		ones = uint64(^uint32(0))
 		shiftMask = 31
 	}
-	dropRight := func() (wOp, bool) { f.erase(right); return op, true }
 	switch op {
 	case opAdd, opSub, opOr, opXor:
 		if cu == 0 {
-			return dropRight() // x±0, x|0, x^0 → x
+			f.erase(right)
+			return op, true // x±0, x|0, x^0 → x
 		}
 	case opShl, opShrU, opShrS, opRotl, opRotr:
 		if c&shiftMask == 0 {
-			return dropRight() // shift/rotate by 0 (mod width) → x
+			f.erase(right)
+			return op, true // shift/rotate by 0 (mod width) → x
 		}
 	case opAnd:
 		if cu == ones {
-			return dropRight() // x & ~0 → x
+			f.erase(right)
+			return op, true // x & ~0 → x
 		}
 		if cu == 0 && f.discardSimple(left) {
 			f.erase(right)
@@ -825,7 +827,8 @@ func (f *fn) simplifyConstRHS(op wOp, typ machineType, left, right *elem) (wOp, 
 	case opMul:
 		switch {
 		case cu == 1:
-			return dropRight() // x*1 → x
+			f.erase(right)
+			return op, true // x*1 → x
 		case cu == 0 && f.discardSimple(left):
 			f.erase(right)
 			f.pushValue(storage{kind: stConst, typ: typ})
@@ -837,7 +840,8 @@ func (f *fn) simplifyConstRHS(op wOp, typ machineType, left, right *elem) (wOp, 
 	case opDivU:
 		switch {
 		case cu == 1:
-			return dropRight() // x/1 → x
+			f.erase(right)
+			return op, true // x/1 → x
 		case cu != 0 && cu&(cu-1) == 0: // x /ᵤ 2ⁿ → x >>ᵤ n
 			right.st.cval = int64(log2u(cu))
 			return opShrU, false

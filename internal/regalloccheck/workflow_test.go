@@ -35,7 +35,7 @@ func TestLocalCorrectnessWorkflowsEnableChecker(t *testing.T) {
 
 func TestTinyGoWorkflowsRunCheckerSuites(t *testing.T) {
 	for _, tc := range []struct{ path, command string }{
-		{"../../.just/test.just", "{{ compiler }} test -tags=wago_regalloccheck -v -scheduler='{{ scheduler }}' ./internal/regalloccheck ./src/core/encoder/amd64 ./src/core/encoder/arm64"},
+		{"../../.just/test.just", "scripts/tinygo.sh \"{{ compiler }}\" test -tags=wago_regalloccheck -v -scheduler='{{ scheduler }}' ./internal/regalloccheck ./src/core/encoder/amd64 ./src/core/encoder/arm64"},
 		{"../../.github/workflows/ci.yml", "tinygo test -tags=wago_regalloccheck ./internal/regalloccheck ./src/core/encoder/amd64 ./src/core/encoder/arm64"},
 	} {
 		data, err := os.ReadFile(tc.path)

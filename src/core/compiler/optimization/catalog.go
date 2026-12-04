@@ -66,10 +66,14 @@ func BindInverted(name string, value *bool) BindingSpec {
 }
 
 type binding struct {
-	definition *Definition
-	value      *bool
-	inverted   bool
+	value        *bool
+	catalogIndex uint16
+	inverted     bool
 }
+
+func (b binding) name() string { return catalogEntries[b.catalogIndex].name }
+
+func (b binding) enabled() bool { return *b.value != b.inverted }
 
 // Snapshot identifies one process-default selection from one Bindings. Its
 // fields are deliberately private: only the owning Bindings can mint a token
@@ -175,10 +179,9 @@ func NewBindings(arch string, specs ...BindingSpec) *Bindings {
 }
 
 func allocateBindings(arch string) *Bindings {
-	catalog := definitions()
 	count := 0
-	for _, definition := range catalog {
-		if supports(definition, arch) && definition.availableInBuild(arch) {
+	for _, entry := range catalogEntries {
+		if entry.supports(arch) && entry.availableInBuild(arch) {
 			count++
 		}
 	}
@@ -189,9 +192,9 @@ func allocateBindings(arch string) *Bindings {
 		changed:  make([]int, count),
 		revision: 1,
 	}
-	for index := range catalog {
-		if supports(catalog[index], arch) && catalog[index].availableInBuild(arch) {
-			bindings.entries = append(bindings.entries, binding{definition: &catalog[index]})
+	for index, entry := range catalogEntries {
+		if entry.supports(arch) && entry.availableInBuild(arch) {
+			bindings.entries = append(bindings.entries, binding{catalogIndex: uint16(index)})
 		}
 	}
 	return bindings
@@ -219,7 +222,7 @@ func (b *Bindings) bind(name string, value *bool, inverted bool) int {
 func (b *Bindings) requireComplete() {
 	for _, entry := range b.entries {
 		if entry.value == nil {
-			panic(fmt.Sprintf("%s optimization %q has no backend binding", b.arch, entry.definition.Name))
+			panic(fmt.Sprintf("%s optimization %q has no backend binding", b.arch, entry.name()))
 		}
 	}
 }
@@ -230,7 +233,7 @@ func (b *Bindings) requireComplete() {
 // lookups onto generated-code paths.
 func (b *Bindings) indexOf(name string) (int, bool) {
 	for index := range b.entries {
-		if b.entries[index].definition.Name == name {
+		if b.entries[index].name() == name {
 			return index, true
 		}
 	}
@@ -250,6 +253,18 @@ func (b *Bindings) Snapshot() ([]Info, Snapshot) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.infosLocked(), b.snapshotLocked()
+}
+
+// ValueSnapshot captures the current choices and their revision without
+// constructing the catalog descriptions used by interactive callers.
+func (b *Bindings) ValueSnapshot() (map[string]bool, Snapshot) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	values := make(map[string]bool, len(b.entries))
+	for _, entry := range b.entries {
+		values[entry.name()] = entry.enabled()
+	}
+	return values, b.snapshotLocked()
 }
 
 // CurrentSnapshot returns an allocation-free token for the current process-
@@ -275,11 +290,8 @@ func (b *Bindings) ResolveSnapshot(overrides map[string]bool, _ Snapshot, _ map[
 	var bits [2]uint64
 	matched := 0
 	for index, entry := range b.entries {
-		on := *entry.value
-		if entry.inverted {
-			on = !on
-		}
-		if override, ok := overrides[entry.definition.Name]; ok {
+		on := entry.enabled()
+		if override, ok := overrides[entry.name()]; ok {
 			on = override
 			matched++
 		}
@@ -306,12 +318,9 @@ func (b *Bindings) snapshotLocked() Snapshot {
 
 func (b *Bindings) infosLocked() []Info {
 	result := make([]Info, len(b.entries))
+	catalog := definitions()
 	for index, entry := range b.entries {
-		on := *entry.value
-		if entry.inverted {
-			on = !on
-		}
-		result[index] = info(*entry.definition, on)
+		result[index] = info(catalog[entry.catalogIndex], entry.enabled())
 	}
 	return result
 }
@@ -390,7 +399,7 @@ func (b *Bindings) ApplySnapshot(overrides map[string]bool, snapshot Snapshot, d
 		}
 		for _, index := range b.changed[:changed] {
 			entry := b.entries[index]
-			on := deltas[entry.definition.Name]
+			on := deltas[entry.name()]
 			if entry.inverted {
 				on = !on
 			}
@@ -473,11 +482,24 @@ type catalogEntry struct {
 	experimental, defaultOff bool
 }
 
+func (c catalogEntry) supports(arch string) bool {
+	for _, candidate := range catalogArchitectures[c.architectures] {
+		if candidate == arch {
+			return true
+		}
+	}
+	return false
+}
+
+func (c catalogEntry) availableInBuild(arch string) bool {
+	return c.featureArch != "" && c.featureArch != arch || c.features&^buildfeatures.Enabled == 0
+}
+
 // Store constant records as data instead of building each Definition with
 // separate initialization code. Keeping the table free of package initialization
 // lets standalone launchers discard it when they only import the compiler types.
 // Declaration order defines the public order.
-var catalogEntries = [...]catalogEntry{
+var catalogEntries = []catalogEntry{
 	{name: "bounds-facts", label: "Bounds facts", description: "straight-line bounds-check elision", architectures: nativePair},
 	{name: "simd-superopt", label: "simd-superopt", architectures: nativePair, features: buildfeatures.SIMDBit},
 	{name: "simd-reduction-borrow", label: "simd-reduction-borrow", architectures: nativeAMD64, features: buildfeatures.SIMDBit},
@@ -676,9 +698,9 @@ func omitted(arch, name string) bool {
 	if !buildfeatures.Custom {
 		return false
 	}
-	for _, definition := range definitions() {
-		if definition.Name == name && supports(definition, arch) {
-			return !definition.availableInBuild(arch)
+	for _, entry := range catalogEntries {
+		if entry.name == name && entry.supports(arch) {
+			return !entry.availableInBuild(arch)
 		}
 	}
 	return false
@@ -743,8 +765,8 @@ func Lookup(arch, name string) (Definition, bool) {
 // Exists reports whether name is registered for arch without copying the
 // public Definition's mutable architecture slice.
 func Exists(arch, name string) bool {
-	for _, definition := range definitions() {
-		if definition.Name == name && supports(definition, arch) {
+	for _, entry := range catalogEntries {
+		if entry.name == name && entry.supports(arch) {
 			return true
 		}
 	}

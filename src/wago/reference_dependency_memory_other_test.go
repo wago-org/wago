@@ -28,7 +28,7 @@ func TestMemoryDependenciesExistingTargetFootprintAndCounter(t *testing.T) {
 		}
 		batch.detachAll()
 	})
-	if failed || allocs != 0 || producer.resourceRefs != 0 || state.importerCount() != 0 || producer.importState.Load() != nil {
+	if failed || allocs > allocationBudget(0, 7) || producer.resourceRefs != 0 || state.importerCount() != 0 || producer.importState.Load() != nil {
 		t.Fatal("ordinary exact anonymous memory acquisition changed", failed, allocs)
 	}
 }

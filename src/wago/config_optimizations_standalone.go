@@ -13,8 +13,13 @@ import "github.com/wago-org/wago/src/core/compiler/optimization"
 
 type railshotOptimizationSnapshot = optimization.Snapshot
 
-func railshotOptKnobSnapshot() ([]railshotKnobInfo, railshotOptimizationSnapshot) {
-	return railshotOptKnobs(), railshotOptimizationSnapshot{}
+func railshotOptKnobValues() (map[string]bool, railshotOptimizationSnapshot) {
+	infos := railshotOptKnobs()
+	values := make(map[string]bool, len(infos))
+	for _, info := range infos {
+		values[info.Name] = info.On
+	}
+	return values, railshotOptimizationSnapshot{}
 }
 
 func railshotCurrentOptKnobSnapshot() railshotOptimizationSnapshot {

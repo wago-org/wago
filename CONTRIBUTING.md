@@ -57,6 +57,25 @@ go test ./...
 go test -bench .
 ```
 
+### Build with TinyGo on ARM64
+
+On macOS and Linux ARM64, Wago uses TinyGo 0.43.0 and Git to prepare a
+patched SDK in its build cache. The SDK reserves 128 KiB per task and commits
+stack pages on demand. The collector scans the live part of the running
+task's stack and continues to scan suspended stacks normally.
+
+```bash
+just build runtime standard tinygo
+```
+
+Release builds, source installs, and standalone builds use the same SDK
+preparation. For an embedding application, use the Wago launcher with your
+existing TinyGo build arguments.
+
+```bash
+scripts/tinygo.sh tinygo build -scheduler=tasks -gc=conservative -o adapter ./path/to/adapter
+```
+
 ## Use Repository Worktrees
 
 You can create additional Git worktrees under `.worktrees/`

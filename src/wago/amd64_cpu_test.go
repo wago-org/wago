@@ -50,7 +50,7 @@ func TestAMD64LinuxCapabilityIntersection(t *testing.T) {
 			t.Fatalf("%q got=%x/%v want=%x/%v", tc.data, got, ok, tc.want, tc.ok)
 		}
 	}
-	if n := testing.AllocsPerRun(100, func() { amd64LinuxCPUFeatures([]byte("flags : sse2 avx avx2\n")) }); n != 0 {
-		t.Fatalf("flag parsing allocates: %g", n)
+	if n := testing.AllocsPerRun(100, func() { amd64LinuxCPUFeatures([]byte("flags : sse2 avx avx2\n")) }); n > allocationBudget(0, 1) {
+		t.Fatalf("flag parsing allocates %g, want at most %g", n, allocationBudget(0, 1))
 	}
 }

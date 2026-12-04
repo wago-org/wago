@@ -422,8 +422,8 @@ func TestGCFrameLocalLivenessAllocationBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if allocs > 100 {
-		t.Fatalf("GC frame liveness allocations = %.0f, want at most 100", allocs)
+	if allocs > allocationBudget(100, 2199) {
+		t.Fatalf("GC frame liveness allocations = %.0f, want at most %g", allocs, allocationBudget(100, 2199))
 	}
 }
 

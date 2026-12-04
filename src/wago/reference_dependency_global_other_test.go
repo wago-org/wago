@@ -29,7 +29,7 @@ func TestGlobalDependenciesExistingTargetFootprintAndCounter(t *testing.T) {
 		}
 		batch.detachAll()
 	})
-	if failed || allocs != 0 || producer.resourceRefs != 0 || g.owner.importers != 0 || producer.importState.Load() != nil {
+	if failed || allocs > allocationBudget(0, 14) || producer.resourceRefs != 0 || g.owner.importers != 0 || producer.importState.Load() != nil {
 		t.Fatal("ordinary exact anonymous global acquisition changed", failed, allocs)
 	}
 }

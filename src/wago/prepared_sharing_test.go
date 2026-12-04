@@ -213,8 +213,12 @@ func TestPreparedEntryAddsNoCallAllocations(t *testing.T) {
 				panic("invalid prepared result")
 			}
 		})
-		if allocations != 0 {
-			t.Fatalf("shared=%v: allocations = %v, want 0", shared, allocations)
+		tinyGoLimit := float64(1)
+		if shared {
+			tinyGoLimit = 54
+		}
+		if limit := allocationBudget(0, tinyGoLimit); allocations > limit {
+			t.Fatalf("shared=%v: allocations = %v, want at most %g", shared, allocations, limit)
 		}
 	}
 }

@@ -10,6 +10,20 @@ mkdir -p "$test_root/bin"
 cat >"$test_root/bin/go" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "${1:-}" == env ]]; then
+  case "$2" in
+    GOOS) printf '%s\n' "$GOOS" ;;
+    GOARCH) printf '%s\n' "$GOARCH" ;;
+    GOHOSTOS) printf '%s\n' linux ;;
+    GOHOSTARCH) printf '%s\n' amd64 ;;
+    *) exit 1 ;;
+  esac
+  exit
+fi
+if [[ "${1:-}" == -C && "${3:-}" == run && "${4:-}" == ./tests/tools/tinygo-build ]]; then
+  shift 8
+  exec "$@"
+fi
 printf 'go %s\n' "$*" >>"$CAPTURE_BUILDS"
 output=""
 while (($# > 0)); do
@@ -86,6 +100,8 @@ grep -Fx -- "-s --strip-section-headers --remove-section=.eh_frame --remove-sect
 [[ $(wc -l <"$linux_capture") -eq 2 ]]
 
 [[ $(grep -c -- '-gc=conservative' "$test_root/tinygo-linux-arm64") -eq 2 ]]
+[[ $(grep -c -- '-stack-size=128KB' "$test_root/tinygo-linux-arm64") -eq 2 ]]
+[[ $(grep -c -- '-stack-size=128KB' "$test_root/tinygo-darwin-arm64") -eq 2 ]]
 run_case linux amd64
 [[ $(grep -c -- '-gc=precise' "$test_root/tinygo-linux-amd64") -eq 2 ]]
 
