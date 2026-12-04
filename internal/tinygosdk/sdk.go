@@ -46,7 +46,7 @@ func Prepare(ctx context.Context, compiler, dir string, env []string, goos, goar
 		return nil, fmt.Errorf("check TinyGo version: %w", err)
 	}
 	if !strings.HasPrefix(string(version), "tinygo version "+Version+" ") {
-		return nil, fmt.Errorf("Wago ARM64 builds require TinyGo %s (got %q)", Version, bytes.TrimSpace(version))
+		return nil, fmt.Errorf("building Wago for ARM64 requires TinyGo %s (got %q)", Version, bytes.TrimSpace(version))
 	}
 	root, err := command("env", "TINYGOROOT")
 	if err != nil {
