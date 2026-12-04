@@ -504,6 +504,13 @@ jobs:
             ./src/core/nativeabi \
             ./src/core/compiler/backend/railshot/shared
 
+      - name: Prepare benchmark Go dependencies
+        if: matrix.runtime && runner.os != 'Windows'
+        shell: bash
+        timeout-minutes: 3
+        working-directory: bench
+        run: sh ../scripts/ci-download-go-modules.sh
+
       - name: Build & test
         if: matrix.runtime && runner.os != 'Windows'
         env:
