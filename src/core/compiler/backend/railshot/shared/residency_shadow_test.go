@@ -1,8 +1,8 @@
 package shared
 
 import (
+	"math/rand"
 	"testing"
-	"testing/quick"
 )
 
 func TestPlanResidencyShadowVersionsAndBoundaries(t *testing.T) {
@@ -65,16 +65,19 @@ func TestFindResidencyShadow(t *testing.T) {
 }
 
 func TestPlanResidencyShadowNeverPanics(t *testing.T) {
-	f := func(raw []byte) bool {
-		events := make([]LocalEvent, len(raw)/3)
-		for i := range events {
-			events[i] = LocalEvent{Local: uint16(raw[i*3]), Depth: raw[i*3+1], Kind: LocalEventKind(raw[i*3+2])}
+	random := rand.New(rand.NewSource(1))
+	for size := 0; size < 50; size++ {
+		for sample := 0; sample < 2; sample++ {
+			events := make([]LocalEvent, size)
+			for i := range events {
+				events[i] = LocalEvent{
+					Local: uint16(random.Intn(256)),
+					Depth: uint8(random.Intn(256)),
+					Kind:  LocalEventKind(random.Intn(256)),
+				}
+			}
+			_ = PlanResidencyShadow(events, ResidencyShadowMaxLocals, 18, false)
+			_ = PlanResidencyTransitionShadow(events, ResidencyShadowMaxLocals, 18, false)
 		}
-		_ = PlanResidencyShadow(events, ResidencyShadowMaxLocals, 18, false)
-		_ = PlanResidencyTransitionShadow(events, ResidencyShadowMaxLocals, 18, false)
-		return true
-	}
-	if err := quick.Check(f, nil); err != nil {
-		t.Fatal(err)
 	}
 }
