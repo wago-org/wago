@@ -3245,7 +3245,7 @@ func (f *fn) immutableTableTypeKeyBits(typeIdx uint32, key uint64) int {
 	return bits
 }
 
-func (f *fn) checkImmutableTableCallType(entry Reg, offset int32, key uint64, typeIdx uint32, avoid regMask) bool {
+func (f *fn) emitImmutableTableTypeCheck(entry Reg, offset int32, key uint64, typeIdx uint32, avoid regMask) bool {
 	bits := f.immutableTableTypeKeyBits(typeIdx, key)
 	if bits == 64 {
 		return false
@@ -3433,7 +3433,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	} else if tableIdx == 0 && f.immutableTableTyped && f.immutableTableType == canon {
 		f.stats.peep("immutable-table-type-check-elide")
 	} else {
-		if tableIdx != 0 || !f.checkImmutableTableCallType(idxReg, 8+runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(idxReg, code)) {
+		if tableIdx != 0 || !f.emitImmutableTableTypeCheck(idxReg, 8+runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(idxReg, code)) {
 			f.checkCallType(idxReg, 8+runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(idxReg, code))
 		}
 	}
