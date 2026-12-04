@@ -32,6 +32,8 @@ const (
 	// complete resumable register prefix ends immediately before hcTrampoline.
 	ARM64SyncHostCallSavedLROffset = 96
 	ARM64SyncHostCallSavedBytes    = 176
+	// AMD64 saves its stack pointer and callee-saved GPRs before hcTrampoline.
+	AMD64SyncHostCallSavedBytes = 56
 	// RV64SyncHostCallSavedBytes is the complete guest park prefix through the
 	// bridge SP. Host arguments and results follow this prefix and must not be
 	// restored when a parked GC activation is removed.
@@ -60,9 +62,13 @@ const (
 	// requiring notify to acquire the queue mutex.
 	SharedNotifyPendingOffset = 64
 	MemoryDirPtrOffset        = 64
-	StackFenceOffset          = 72
-	MemoryDirEntryBytes       = 24
-	MemoryDirBaseOffset       = 0
+	// PrivateZeroPageTokenOffset reuses an unpopulated legacy basedata word.
+	// A different host or an older runtime leaves it zero.
+	PrivateZeroPageTokenOffset = 56
+	PrivateZeroPageToken       = 0x7761676f7a65726f // "wagozero"
+	StackFenceOffset           = 72
+	MemoryDirEntryBytes        = 24
+	MemoryDirBaseOffset        = 0
 	// Directory sizes are entry/selected-grow snapshots. Native indexed size
 	// and bounds reads use the authoritative fields below MemoryDirBaseOffset's
 	// backing pointer so aliases stay coherent across native calls.

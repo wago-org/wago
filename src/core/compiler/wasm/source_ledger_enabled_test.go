@@ -117,11 +117,11 @@ func TestSourceLedgerOriginalCoordinates(t *testing.T) {
 }
 
 func TestSourceLedgerPrimitiveSignatures(t *testing.T) {
-	for kind, effect := range opEffects {
+	for kind := InstrKind(0); kind < numInstrKinds; kind++ {
+		effect := opEffectFor(kind)
 		if effect.cat == effNone {
 			continue
 		}
-		kind := InstrKind(kind)
 		t.Run(kind.String(), func(t *testing.T) {
 			a, b := effect.a.valType(), effect.b.valType()
 			var instrs []Instruction

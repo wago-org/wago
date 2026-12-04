@@ -101,6 +101,29 @@ func TestValidateModuleWithAnalysisReducesSegmentCounts(t *testing.T) {
 	}
 }
 
+func TestValidateModuleWithAnalysisRecordsConfig(t *testing.T) {
+	m := validationAnalysisSegmentModule(t)
+	features := wasm.ValidationFeatures{ExtendedConstGlobals: true}
+	var analysis wasm.ValidatedModuleAnalysis
+	if err := wasm.ValidateModuleWithAnalysis(m, features, 1, wasm.ValidationLimits{}, &analysis); err != nil {
+		t.Fatal(err)
+	}
+	limits := wasm.ValidationLimits{MaxFunctionLocals: wasm.DefaultMaxFunctionLocals, MaxMemoriesPerModule: wasm.DefaultMaxMemoriesPerModule}
+	if !analysis.ValidatedWithConfig(m, features, limits) {
+		t.Fatal("normalized validation settings did not match")
+	}
+	if analysis.ValidatedWithConfig(m, wasm.ValidationFeatures{}, limits) {
+		t.Fatal("different validation features matched")
+	}
+	limits.MaxFunctionLocals--
+	if analysis.ValidatedWithConfig(m, features, limits) {
+		t.Fatal("different validation limits matched")
+	}
+	if analysis.ValidatedWithConfig(validationAnalysisSegmentModule(t), features, wasm.ValidationLimits{}) {
+		t.Fatal("a different module matched")
+	}
+}
+
 func TestValidateModuleWithAnalysisSerialParallelParity(t *testing.T) {
 	m := validationAnalysisModule(t)
 	var serial, parallel wasm.ValidatedModuleAnalysis

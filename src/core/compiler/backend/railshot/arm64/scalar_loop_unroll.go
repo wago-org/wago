@@ -272,7 +272,7 @@ func (f *fn) unrollScalarLatch(fr *ctrlFrame, cc Cond) bool {
 	temporary := regNone
 	blocked := used.union(f.reserved).union(f.pinned).union(f.pinnedLocalMask)
 	for _, r := range gpAlloc {
-		if !blocked.has(r) && f.regUser[r] == nil {
+		if !blocked.has(r) && f.regUser[r] == nilNodeID {
 			temporary = r
 			break
 		}
@@ -283,7 +283,7 @@ func (f *fn) unrollScalarLatch(fr *ctrlFrame, cc Cond) bool {
 	if fenced || vector && f.loopInterruptible() {
 		blocked = blocked.add(temporary)
 		for _, limit := range gpAlloc {
-			if !blocked.has(limit) && f.regUser[limit] == nil {
+			if !blocked.has(limit) && f.regUser[limit] == nilNodeID {
 				if f.unrollGuardedScalarLatch(start, words[:n], increment, counter, temporary, cc, limit) {
 					f.stats.peep("scalar-loop-unroll")
 					return true

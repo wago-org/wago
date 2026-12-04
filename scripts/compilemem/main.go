@@ -8,9 +8,9 @@
 //go:build linux
 
 // compilemem measures one cold public compilation in a fresh Linux process.
-// Run an identical binary/command per revision. MaxRSS is the kernel's exact
-// process high-water mark (including startup and input); allocation traffic and
-// post-GC retained heap are separate metrics, never substitutes for peak RSS.
+// Run an identical binary and command per revision. MaxRSS is the kernel's
+// reported high-water mark, including startup and input. On Linux its batched
+// RSS counters can lag the process's physical peak.
 package main
 
 import (

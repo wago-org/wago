@@ -230,15 +230,6 @@ func installInterruptHandler() error {
 		return nil
 	}
 	interruptTrapPC = addrNativeInterruptTrap()
-	interruptRequestMu.Lock()
-	var cookieErr error
-	if atomic.LoadUint32(&interruptCookie) == 0 {
-		cookieErr = renewInterruptCookie()
-	}
-	interruptRequestMu.Unlock()
-	if cookieErr != nil {
-		return cookieErr
-	}
 	// Recheck the previously compatible OS action. This avoids rescanning every
 	// real-time signal on sequential compile/close workloads without assuming that
 	// another library left signal ownership unchanged while no mapping was live.
@@ -448,6 +439,12 @@ func acquireInterruptRequest(trapPtr uintptr) *interruptRequest {
 						return nil
 					}
 					interruptSequence = 0
+				} else if atomic.LoadUint32(&interruptCookie) == 0 {
+					// Mapping code does not create any authenticated requests.
+					// Draw the cookie before publishing the first token.
+					if err := renewInterruptCookie(); err != nil {
+						return nil
+					}
 				}
 				interruptSequence++
 				atomic.StoreUint64(&request.token, uint64(atomic.LoadUint32(&interruptCookie))<<32|uint64(interruptSequence))

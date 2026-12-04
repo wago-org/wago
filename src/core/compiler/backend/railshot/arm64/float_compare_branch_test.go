@@ -216,7 +216,7 @@ func TestFloatCompareBranchMaterializationOwnership(t *testing.T) {
 		if got := f.condenseFloatCompare(node, 8); got != 8 {
 			t.Fatalf("op=%v result=%v", op, got)
 		}
-		if node.st.kind != stReg || node.st.typ != mtI32 || f.regUser[8] != node || f.fregUser[0] != nil || f.fregUser[1] != nil || f.reserved != maskOf(9) {
+		if node.st.kind != stReg || node.st.typ != mtI32 || f.s.node(f.regUser[8]) != node || f.fregUser[0] != nilNodeID || f.fregUser[1] != nilNodeID || f.reserved != maskOf(9) {
 			t.Fatalf("op=%v: materialization ownership or reservations changed", op)
 		}
 		var want a64.Asm

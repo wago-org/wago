@@ -93,6 +93,32 @@ func TestGCTypeIndexFlattensGroupsOnce(t *testing.T) {
 	}
 }
 
+func TestValidatorBorrowsPrimitiveFunctionTypes(t *testing.T) {
+	plain := &Module{Types: []RecType{ft([]ValType{I32}, []ValType{V128})}}
+	v := moduleValidator{m: plain, limits: defaultValidationLimits}
+	if err := v.validateModule(); err != nil {
+		t.Fatal(err)
+	}
+	if got := v.funcTypeFromTypeIdx(TypeIdx{}); got != &plain.Types[0].SubTypes[0].Comp || v.typeIndexReady || v.compCache != nil {
+		t.Fatal("validator indexed or copied a primitive signature")
+	}
+	if v.funcTypeFromTypeIdx(TypeIdx{Rec: true}) != nil || v.funcTypeFromTypeIdx(TypeIdx{Index: 1}) != nil {
+		t.Fatal("direct function lookup accepted an invalid index")
+	}
+
+	recursive := RefVal(Ref(true, IndexedHeap(TypeIdx{Rec: true}), false))
+	m := &Module{Types: []RecType{ft(nil, nil), ft([]ValType{recursive}, nil)}}
+	v = moduleValidator{m: m, limits: defaultValidationLimits}
+	if err := v.validateModule(); err != nil {
+		t.Fatal(err)
+	}
+	got := v.funcTypeFromTypeIdx(TypeIdx{Index: 1})
+	want := RefVal(Ref(true, IndexedHeap(TypeIdx{Index: 1}), false))
+	if got == nil || got.Params[0] != want || m.Types[1].SubTypes[0].Comp.Params[0] != recursive {
+		t.Fatal("recursive signature was not resolved without altering its declaration")
+	}
+}
+
 func BenchmarkGCFlatTypeLookupManyGroups(b *testing.B) {
 	m := &Module{Types: make([]RecType, 4096)}
 	for i := range m.Types {

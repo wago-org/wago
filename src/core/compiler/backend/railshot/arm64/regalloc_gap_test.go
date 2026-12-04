@@ -14,11 +14,11 @@ func TestRegallocCheckDeferredCorruptInputs(t *testing.T) {
 		for _, op := range []wOp{opAdd, opMul, opEq} {
 			t.Run(fmt.Sprintf("%s/op%d", side, op), func(t *testing.T) {
 				f := fn{a: &encoder.Asm{}, s: newStack(), globalCellReg: regNone}
-				left := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 3})
-				right := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 4})
+				left := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 3})
+				right := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 4})
 				f.pushBinOp(op, mtI64)
 				root := f.s.back()
-				f.checkBeginFlush([]*elem{root})
+				f.checkBeginFlush([]nodeID{f.s.id(root)})
 				defer f.a.ObserveRegalloc(nil)
 				source, target := right, left
 				if side == "right" {
@@ -34,9 +34,9 @@ func TestRegallocCheckDeferredCorruptInputs(t *testing.T) {
 
 func TestRegallocCheckTargetHintChecksTransfer(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack()}
-	leaf := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 3})
-	other := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 4})
-	f.checkBeginFlush([]*elem{leaf, other})
+	leaf := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 3})
+	other := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 4})
+	f.checkBeginFlush([]nodeID{f.s.id(leaf), f.s.id(other)})
 	defer f.a.ObserveRegalloc(nil)
 	// Deliberately redirect the emitted reload while leaving leaf metadata intact.
 	observed := f.allocationCheck.state.Apply
@@ -138,11 +138,11 @@ func TestRegallocCheckDeferredInputClobberDuringMaterialization(t *testing.T) {
 	for _, op := range []wOp{opAdd, opMul, opEq} {
 		t.Run(fmt.Sprint(op), func(t *testing.T) {
 			f := fn{a: &encoder.Asm{}, s: newStack(), globalCellReg: regNone}
-			f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 3})
-			f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 4})
+			f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 3})
+			f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 4})
 			f.pushBinOp(op, mtI64)
 			root := f.s.back()
-			f.checkBeginFlush([]*elem{root})
+			f.checkBeginFlush([]nodeID{f.s.id(root)})
 			defer f.a.ObserveRegalloc(nil)
 			observed := f.allocationCheck.state.Apply
 			f.a.ObserveRegalloc(func(effect regalloccheck.Effect) {
@@ -159,8 +159,8 @@ func TestRegallocCheckDeferredInputClobberDuringMaterialization(t *testing.T) {
 func TestRegallocCheckAcceptsDeferredFlushInputs(t *testing.T) {
 	for _, op := range []wOp{opAdd, opMul, opEq} {
 		f := fn{a: &encoder.Asm{}, s: newStack(), globalCellReg: regNone}
-		f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 3})
-		f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 4})
+		f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 3})
+		f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 4})
 		f.pushBinOp(op, mtI64)
 		f.flush()
 	}

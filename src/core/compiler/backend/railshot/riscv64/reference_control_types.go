@@ -11,6 +11,8 @@ package riscv64
 
 import (
 	"fmt"
+
+	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -40,8 +42,8 @@ func integerCallable(sig functionSpec, floating bool) error {
 	return nil
 }
 
-func chargeControlTypes(budget *int, count int) error {
-	if count < 0 || *budget < 0 || *budget > integerBudget-count {
+func chargeControlTypes(budget *int, count, limit int) error {
+	if count < 0 || *budget < 0 || *budget > limit-count {
 		return unsupported("control signature budget")
 	}
 	*budget += count
@@ -51,14 +53,14 @@ func chargeControlTypes(budget *int, count int) error {
 // Reference-bearing control signatures have their own bounded representation.
 // Numeric callable widths and the borrowed signature directory remain unchanged.
 // Charge every occurrence, including dead code, before allocating derived flags.
-func integerControlSignature(sig functionSpec, types internalReferenceTypes, referencesAllowed, typed, floating bool, budget *int) (params, results, paramRefs, resultRefs []bool, err error) {
+func integerControlSignature(sig functionSpec, types internalReferenceTypes, referencesAllowed, typed, floating bool, budget *int, limit int) (params, results, paramRefs, resultRefs []bool, err error) {
 	params, results = sig.params, sig.results
 	if sig.signature == nil {
 		if len(params) > 256 || len(results) > 256 {
 			err = unsupported("integer control arity")
 			return
 		}
-		err = chargeControlTypes(budget, len(params)+len(results))
+		err = chargeControlTypes(budget, len(params)+len(results), limit)
 		return
 	}
 	ft := sig.signature
@@ -66,7 +68,7 @@ func integerControlSignature(sig functionSpec, types internalReferenceTypes, ref
 		err = unsupported("integer control shape/bound")
 		return
 	}
-	if err = chargeControlTypes(budget, len(ft.Params)+len(ft.Results)); err != nil {
+	if err = chargeControlTypes(budget, len(ft.Params)+len(ft.Results), limit); err != nil {
 		return
 	}
 	references := false
@@ -75,7 +77,7 @@ func integerControlSignature(sig functionSpec, types internalReferenceTypes, ref
 			if scalarType(typ, floating) {
 				continue
 			}
-			if !referencesAllowed || !internalFunctionReferenceWithTypes(typ, typed, types) {
+			if !buildfeatures.ReferenceSignatures || !referencesAllowed || !internalFunctionReferenceWithTypes(typ, typed, types) {
 				err = unsupported("integer control carrier")
 				return
 			}
@@ -119,7 +121,7 @@ func swarControlClass(typ wasm.ValType, types internalReferenceTypes, references
 	if class := swarClassOf(typ); class != swarInvalid {
 		return class
 	}
-	if referencesAllowed && internalFunctionReferenceWithTypes(typ, typed, types) {
+	if buildfeatures.ReferenceSignatures && referencesAllowed && internalFunctionReferenceWithTypes(typ, typed, types) {
 		return swarFuncRef
 	}
 	if referencesAllowed && len(custom) != 0 && custom[0].hasCustom() {
@@ -150,7 +152,7 @@ func swarControlSignature(sig *wasm.CompType, types internalReferenceTypes, refe
 	if err := admitSWARControlSignature(sig, types, referencesAllowed, typed, custom...); err != nil {
 		return nil, nil, err
 	}
-	if err := chargeControlTypes(budget, len(sig.Params)+len(sig.Results)); err != nil {
+	if err := chargeControlTypes(budget, len(sig.Params)+len(sig.Results), integerBudget); err != nil {
 		return nil, nil, err
 	}
 	backing := make([]swarClass, len(sig.Params)+len(sig.Results))
@@ -182,7 +184,7 @@ func admitDeclaredControlSignature(sig *wasm.CompType, types internalReferenceTy
 			if !vector && scalarType(typ, true) || vector && swarCarrierType(typ) {
 				continue
 			}
-			if !referencesAllowed || !internalFunctionReferenceWithTypes(typ, typed, types) {
+			if !buildfeatures.ReferenceSignatures || !referencesAllowed || !internalFunctionReferenceWithTypes(typ, typed, types) {
 				return false, false, unsupported(fmt.Sprintf("declared internal reference carrier %v (typed=%t rooted=%t)", typ, typed, types.gcRootedScalar))
 			}
 			reference = true

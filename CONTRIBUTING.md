@@ -147,7 +147,8 @@ provenance.
 
 For TinyGo startup changes, test optimized release settings as well as the
 default debug build. The release settings are
-`-scheduler=tasks -stack-size=256KB -no-debug -opt=z -gc=conservative`.
+`-scheduler=tasks -stack-size=256KB -no-debug -opt=z`. Linux AMD64 uses
+`-gc=precise`, and the other TinyGo release targets use `-gc=conservative`.
 The task stack accommodates recursive compiler scans of nested Wasm control
 flow. Use `TINYGO_OPT=2 just build runtime standard tinygo` to try a
 speed-optimized local build. Darwin ARM64 runtime, release, and standalone

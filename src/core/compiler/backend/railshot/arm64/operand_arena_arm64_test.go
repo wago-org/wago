@@ -23,7 +23,7 @@ func TestMappedOperandScratchWorkerRelease(t *testing.T) {
 	for range defaultStackArenaCap * 2 {
 		sc.stack.alloc()
 	}
-	if len(sc.stack.chunks) < 2 {
+	if sc.stack.chunkCount() < 2 {
 		t.Fatal("operand scratch did not grow")
 	}
 	sc.finishStackWorker()

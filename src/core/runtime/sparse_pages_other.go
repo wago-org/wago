@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build !linux || !arm64
+//go:build !linux || (!amd64 && !arm64 && !riscv64)
 
 package runtime
 
@@ -13,5 +13,7 @@ func preferSmallLinearPages([]byte, int) {}
 func preferSmallStackPages([]byte)       {}
 
 func prepareReusedLinearPages([]byte, int) {}
+
+func reclaimSmallLinearPages([]byte) bool { return false }
 
 func reclaimSparseLinearPages([]byte, int) bool { return false }

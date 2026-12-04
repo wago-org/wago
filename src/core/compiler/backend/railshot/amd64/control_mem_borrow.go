@@ -15,7 +15,7 @@ package amd64
 func (f *fn) detachControlIntervalAddresses() regMask {
 	var borrowed *elem
 	loads := 0
-	for e := f.s.head.next; e != f.s.head; e = e.next {
+	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
 		if !e.isValue() || e.st.kind != stMemRef {
 			continue
 		}
@@ -45,7 +45,7 @@ func (f *fn) detachControlIntervalAddresses() regMask {
 	}
 	f.moveInt(dst, src, mtI64)
 	borrowed.st.reg = dst
-	borrowed.st.cval = 0 // memBorrow() == -1: the load now owns its carrier.
+	borrowed.st.cval &= ^int64(0xffffffff) // Clear the borrow and keep the load flags.
 	if regallocCheckEnabled {
 		f.checkTrackMemRef(borrowed)
 	}

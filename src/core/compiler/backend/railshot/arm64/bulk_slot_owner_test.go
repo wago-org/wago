@@ -40,9 +40,9 @@ func TestBulkPhysicalArgumentSlots(t *testing.T) {
 				middleType = mtI64
 			}
 			for _, st := range []storage{
-				{kind: stSlot, typ: mtV128, slot: 0}, {kind: stSlot, typ: mtV128, slot: 2},
-				{kind: stSlot, typ: mtI32, slot: 4}, {kind: stSlot, typ: mtI32, slot: 5},
-				{kind: stSlot, typ: middleType, slot: 6}, {kind: stSlot, typ: mtI32, slot: 7},
+				{kind: stSlot, typ: mtV128, aux: 0}, {kind: stSlot, typ: mtV128, aux: 2},
+				{kind: stSlot, typ: mtI32, aux: 4}, {kind: stSlot, typ: mtI32, aux: 5},
+				{kind: stSlot, typ: middleType, aux: 6}, {kind: stSlot, typ: mtI32, aux: 7},
 			} {
 				f.s.pushValue(st)
 			}

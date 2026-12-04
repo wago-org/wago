@@ -13,7 +13,7 @@ func deferredAddressFunction(t *testing.T, wide bool, borrow int) (*fn, *elem) {
 	f := &fn{a: &enc.Asm{}, s: newStack(), sc: &scratch{}, traceFuncIdx: 7, wasmPC: 19}
 	e := f.pushValue(memRefStorage(R12, 8, 4, false, wide, borrow))
 	if wide {
-		e.st.idx = 8
+		e.st.aux = 8
 	}
 	if borrow < 0 {
 		f.regUser[R12] = e

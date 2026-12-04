@@ -277,10 +277,11 @@ func (f *fn) recordSingleBitTest(off int, reg Reg, bit uint8) {
 		return
 	}
 	sc := f.scratchState()
-	if int(sc.singleBitTestN) == len(sc.singleBitTests) {
+	if int(sc.singleBitTestN) == maxFinalizerDeletions {
 		return
 	}
-	sc.singleBitTests[sc.singleBitTestN] = singleBitTestSite{off: off, reg: reg, bit: bit}
+	storage := sc.compactionStorage()
+	storage.singleBits[sc.singleBitTestN] = singleBitTestSite{off: off, reg: reg, bit: bit}
 	sc.singleBitTestN++
 }
 
@@ -305,9 +306,12 @@ func branchTargeted(targets []uint64, off int) bool {
 
 func (f *fn) foldSingleBitBranches(b []byte, n int, targets []uint64) {
 	sc := f.scratchState()
-	for _, site := range sc.singleBitTests[:sc.singleBitTestN] {
+	if sc.singleBitTestN == 0 {
+		return
+	}
+	for _, site := range sc.compaction.singleBits[:sc.singleBitTestN] {
 		test, branch := site.off, site.off+4
-		if test < 0 || branch+4 > n || branchTargeted(targets, branch) || int(sc.deadHoleN) == len(sc.deadHoleSites) {
+		if test < 0 || branch+4 > n || branchTargeted(targets, branch) || int(sc.deadHoleN) == maxFinalizerDeletions {
 			continue
 		}
 		w := rdWord(b, branch)
@@ -468,11 +472,12 @@ func (f *fn) recordDeadHole(off int) {
 		return
 	}
 	sc := f.scratchState()
-	if int(sc.deadHoleN) == len(sc.deadHoleSites) {
+	if int(sc.deadHoleN) == maxFinalizerDeletions {
 		sc.deadHoleOverflow = true
 		return
 	}
-	sc.deadHoleSites[sc.deadHoleN] = off
+	storage := sc.compactionStorage()
+	storage.deadHoles[sc.deadHoleN] = off
 	sc.deadHoleN++
 	if nativeFinalizerValidate {
 		f.recordFinalizerMarker(off, markerDeadHole)

@@ -9,34 +9,35 @@ import (
 )
 
 func TestTreeRegisterNeed(t *testing.T) {
+	s := newStack()
 	leaf := func(kind storageKind) *elem {
-		return testValueElem(storage{kind: kind, typ: mtI32})
+		return s.testValueElem(storage{kind: kind, typ: mtI32})
 	}
 	node := func(left, right *elem) *elem {
-		e := testDeferredElem(opAdd, mtI32, left, right)
-		labelDeferredNode(e)
+		e := s.testDeferredElem(opAdd, mtI32, left, right)
+		s.labelDeferredNode(e)
 		return e
 	}
 
 	balanced := node(node(leaf(stConst), leaf(stConst)), node(leaf(stConst), leaf(stConst)))
-	if got := treeRegisterNeed(balanced); got != 3 {
+	if got := s.treeRegisterNeed(balanced); got != 3 {
 		t.Fatalf("balanced register need = %d, want 3", got)
 	}
 	if balanced.registerNeed() != 3 {
 		t.Fatalf("balanced stored register need = %d, want 3", balanced.registerNeed())
 	}
 	unbalanced := node(balanced, leaf(stConst))
-	if got := treeRegisterNeed(unbalanced); got != 3 {
+	if got := s.treeRegisterNeed(unbalanced); got != 3 {
 		t.Fatalf("unbalanced register need = %d, want 3", got)
 	}
-	if !treeReorderSafe(unbalanced) {
+	if !s.treeReorderSafe(unbalanced) {
 		t.Fatal("pure integer tree should be reorder-safe")
 	}
-	if treeReorderSafe(node(balanced, leaf(stMemRef))) {
+	if s.treeReorderSafe(node(balanced, leaf(stMemRef))) {
 		t.Fatal("tree containing a deferred load must preserve trap order")
 	}
-	trapping := testDeferredElem(opDivS, mtI32, leaf(stReg), leaf(stReg))
-	if treeReorderSafe(trapping) {
+	trapping := s.testDeferredElem(opDivS, mtI32, leaf(stReg), leaf(stReg))
+	if s.treeReorderSafe(trapping) {
 		t.Fatal("tree containing division must preserve trap order")
 	}
 }

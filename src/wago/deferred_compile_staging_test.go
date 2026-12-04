@@ -1,4 +1,4 @@
-//go:build amd64 || arm64
+//go:build amd64 || arm64 || (linux && riscv64 && !tinygo && !wago_target_tinygo && !wago_standalone)
 
 package wago
 
@@ -13,6 +13,14 @@ import (
 )
 
 func TestDeferredCompilerStagingLifecycle(t *testing.T) {
+	t.Run("scalar", func(t *testing.T) { testDeferredCompilerStagingLifecycle(t, false) })
+	if runtime.GOARCH == "riscv64" {
+		t.Run("swar", func(t *testing.T) { testDeferredCompilerStagingLifecycle(t, true) })
+	}
+}
+
+func testDeferredCompilerStagingLifecycle(t *testing.T, vector bool) {
+	t.Helper()
 	body := []byte{0x20, 0}
 	for i := 0; i < 512; i++ {
 		body = append(body, 0x41, 1, 0x6a)
@@ -24,8 +32,12 @@ func TestDeferredCompilerStagingLifecycle(t *testing.T) {
 		funcs[i] = wasmtest.ULEB(0)
 		codes[i] = wasmtest.Code(body)
 	}
+	types := [][]byte{wasmtest.FuncType([]wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32})}
+	if vector {
+		types = append(types, wasmtest.FuncType([]wasm.ValType{wasm.V128}, nil))
+	}
 	module := wasmtest.Module(
-		wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType([]wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32}))),
+		wasmtest.Section(1, wasmtest.Vec(types...)),
 		wasmtest.Section(3, wasmtest.Vec(funcs...)),
 		wasmtest.Section(7, wasmtest.Vec(wasmtest.ExportEntry("run", 0, 0))),
 		wasmtest.Section(10, wasmtest.Vec(codes...)),
@@ -40,7 +52,7 @@ func TestDeferredCompilerStagingLifecycle(t *testing.T) {
 		}
 		snapshot := c.executionView()
 		if len(c.code) == 0 || unsafe.SliceData(c.code) != unsafe.SliceData(snapshot.code) {
-			t.Fatal("published views do not share heap staging")
+			t.Fatal("published views do not share staging")
 		}
 		var stagedBase *byte
 		if compilerCodeStaging {

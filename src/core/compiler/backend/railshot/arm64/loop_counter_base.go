@@ -86,7 +86,7 @@ func (f *fn) prepareLoopCounterBase(fr *ctrlFrame, words []uint32, owners []*ctr
 	blocked := f.reserved.union(f.pinned).union(f.pinnedLocalMask)
 	var free regMask
 	for _, r := range [...]Reg{X11, X12, X13, X14, X15} {
-		if !blocked.has(r) && f.regUser[r] == nil && r != f.globalCellReg && r != f.memSizeReg && r != f.memLimitReg && r != f.trapCellReg {
+		if !blocked.has(r) && f.regUser[r] == nilNodeID && r != f.globalCellReg && r != f.memSizeReg && r != f.memLimitReg && r != f.trapCellReg {
 			free = free.add(r)
 		}
 	}

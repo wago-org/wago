@@ -12,6 +12,7 @@ package arm64
 import (
 	"math/bits"
 
+	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 )
 
@@ -61,7 +62,7 @@ func atomicAddressConst(e *elem) (uint64, bool) {
 }
 
 func (f *fn) staticAtomicAddr(memoryIndex uint32, offset uint64, size int) (Reg, bool) {
-	if memoryIndex != 0 || !f.opt(optAtomicStaticBounds) {
+	if memoryIndex != 0 || !(buildfeatures.Threads != 0 && f.opt(optAtomicStaticBounds)) {
 		return regNone, false
 	}
 	e := f.s.back()

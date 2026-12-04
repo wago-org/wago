@@ -26,8 +26,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VERSION: "1.27.1"
-  CURRENT_GO_VERSION: "1.27.1"
+  GO_VERSION: "1.27.4"
+  CURRENT_GO_VERSION: "1.27.4"
   TINYGO_VERSION: "0.42.0"
   JUST_VERSION: "1.58.0"
 
@@ -142,7 +142,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .tools/staticcheck
-          key: staticcheck-${{ runner.os }}-${{ runner.arch }}-${{ steps.staticcheck-go.outputs.version }}-2026.2.1-${{ hashFiles('scripts/bootstrap-staticcheck.sh') }}
+          key: staticcheck-${{ runner.os }}-${{ runner.arch }}-${{ steps.staticcheck-go.outputs.version }}-2026.2.2-${{ hashFiles('scripts/bootstrap-staticcheck.sh') }}
 
       - name: Install staticcheck
         run: |
@@ -506,6 +506,10 @@ jobs:
 
       - name: Build & test
         if: matrix.runtime && runner.os != 'Windows'
+        env:
+          # Standalone integration tests compile many executables. The Intel
+          # macOS runner needs extra time to finish the same package tests.
+          GOFLAGS: ${{ matrix.goos == 'darwin' && (matrix.goarch == 'amd64' && '-timeout=40m' || '-timeout=20m') || '' }}
         run: just test unit
 
       # Preserve per-case PASS/SKIP evidence for the publication regressions;
@@ -1249,8 +1253,9 @@ jobs:
       - name: Smoke-run optimized TinyGo release settings
         if: matrix.cli
         run: |
-          tinygo build -scheduler=tasks -no-debug -opt=z -gc=conservative \
-            -tags wago_runtime,wago_lean,wago_minimal -o wago-tinygo-release ./cli/wago
+          collector=$(bash scripts/tinygo-collector.sh "$(go env GOOS)" "$(go env GOARCH)")
+          tinygo build -scheduler=tasks -stack-size=256KB -no-debug -opt=z "-gc=$collector" \
+            -tags wago_runtime,wago_runtime_no_plugins,wago_lean,wago_minimal -o wago-tinygo-release ./cli/wago
           for _ in 1 2 3 4 5 6 7 8 9 10; do
             ./wago-tinygo-release --version
             out="$(./wago-tinygo-release run --invoke fib tests/fixtures/wasm/fib.wasm 20)"

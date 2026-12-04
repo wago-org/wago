@@ -25,18 +25,18 @@ func TestSelectXMMReloadsPressureSpilledBranches(t *testing.T) {
 			// while reloading them requires spilling two of the XMM prefix values.
 			a := f.pushFReg(14, typ)
 			f.spillF(a)
-			aSlot := a.st.slot
+			aSlot := a.st.aux
 			b := f.pushFReg(15, typ)
 			f.spillF(b)
-			bSlot := b.st.slot
+			bSlot := b.st.aux
 			branchEnd := int(bSlot) + typ.stackSlots()
 			if a.st.kind != stSlot || b.st.kind != stSlot || aSlot+uint32(typ.stackSlots()) > bSlot {
 				t.Fatalf("branches were not displaced into distinct slots: a=%+v b=%+v", a.st, b.st)
 			}
 			// Model two pinned XMM locals: all remaining registers are occupied.
 			f.fpinnedLocalMask = maskOf(14, 15)
-			f.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: 0})
-			divisor := f.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: 1})
+			f.pushValue(storage{kind: stLocalRef, typ: mtI32, aux: 0})
+			divisor := f.pushValue(storage{kind: stLocalRef, typ: mtI32, aux: 1})
 			f.pushBinOp(opDivU, mtI32)
 			f.emitSelect()
 

@@ -185,23 +185,24 @@ func (f *fn) recordBranchNext(off int) {
 		return
 	}
 	sc := f.scratchState()
+	storage := sc.compactionStorage()
 	for i := range int(sc.branchNextN) {
-		if sc.branchNextSites[i] == off {
+		if storage.branches[i] == off {
 			return
 		}
 	}
-	if int(sc.branchNextN) < len(sc.branchNextSites) {
-		sc.branchNextSites[sc.branchNextN] = off
+	if int(sc.branchNextN) < len(storage.branches) {
+		storage.branches[sc.branchNextN] = off
 		sc.branchNextN++
 	} else {
 		largest := 0
-		for i := 1; i < len(sc.branchNextSites); i++ {
-			if sc.branchNextSites[i] > sc.branchNextSites[largest] {
+		for i := 1; i < len(storage.branches); i++ {
+			if storage.branches[i] > storage.branches[largest] {
 				largest = i
 			}
 		}
-		if off < sc.branchNextSites[largest] {
-			sc.branchNextSites[largest] = off
+		if off < storage.branches[largest] {
+			storage.branches[largest] = off
 		}
 	}
 	if nativeFinalizerValidate {
@@ -232,6 +233,42 @@ func loopCompactionLimitArm64(policy CodegenPolicy) int {
 	return min(arm64LoopCompactionLimit, limit)
 }
 
+// finalNativeOffsets maps the emitted function's coordinates after
+// finalization. A nil compaction map is a checked identity mapping.
+type finalNativeOffsets struct {
+	length  int
+	compact *shared.OffsetMap
+}
+
+func (o finalNativeOffsets) MapRange(start, end int) (int, int, bool) {
+	if o.compact != nil {
+		return o.compact.MapRange(start, end)
+	}
+	if start < 0 || end < start || end > o.length {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
+// compactFinalNativeCode keeps the bounded planning data out of the
+// size-preserving path and reuses it for the next compacted function.
+func (f *fn) compactFinalNativeCode() (*shared.OffsetMap, int, error) {
+	work := f.scratchState().compactionStorage()
+	deletions, frameDeleted, ok := f.buildCompactionPlan(work.deletions[:0:f.finalizerDeletionLimit()])
+	if !ok {
+		return nil, 0, nil
+	}
+	if err := work.offsets.Reset(len(f.a.B), deletions); err != nil {
+		return nil, 0, fmt.Errorf("arm64 finalizer: %w", err)
+	}
+	code, err := f.compactNativeCode(&work.offsets, deletions)
+	if err != nil {
+		return nil, 0, err
+	}
+	f.a.B = code
+	return &work.offsets, frameDeleted, nil
+}
+
 func (f *fn) finalizeNativeCode(internalOff int) (int, error) {
 	// Mandatory branch patches also occur after body lowering, in return, trap,
 	// and adapter code. Reject failures before any optional finalization path.
@@ -250,33 +287,19 @@ func (f *fn) finalizeNativeCode(internalOff int) (int, error) {
 		}
 	}
 	oldLen := len(f.a.B)
-	code := f.a.B
-	offsets := &f.scratchState().offsetMap
+	if uint64(oldLen) > uint64(^uint32(0)) {
+		return 0, fmt.Errorf("arm64 finalizer: finalizer: invalid %d-byte function length", oldLen)
+	}
+	offsets := finalNativeOffsets{length: oldLen}
 	frameDeleted := 0
 	if f.compactNative() {
-		var storage [maxFinalizerDeletions]shared.DeletedRange
-		deletions, deletedFrames, ok := f.buildCompactionPlan(storage[:0:f.finalizerDeletionLimit()])
-		if ok {
-			if err := offsets.Reset(oldLen, deletions); err != nil {
-				return 0, fmt.Errorf("arm64 finalizer: %w", err)
-			}
-			var err error
-			code, err = f.compactNativeCode(offsets, deletions)
-			if err != nil {
-				return 0, err
-			}
-			frameDeleted = deletedFrames
-		} else {
-			if err := offsets.Reset(oldLen, nil); err != nil {
-				return 0, fmt.Errorf("arm64 finalizer: %w", err)
-			}
-		}
-	} else {
-		if err := offsets.Reset(oldLen, nil); err != nil {
-			return 0, fmt.Errorf("arm64 finalizer: %w", err)
+		var err error
+		offsets.compact, frameDeleted, err = f.compactFinalNativeCode()
+		if err != nil {
+			return 0, err
 		}
 	}
-	f.a.B = code
+	codeLen := len(f.a.B)
 	if profileEnabled && f.stats != nil && f.stats.RecordSources {
 		sites, err := shared.RemapNativeCodeSites(f.stats.CodeSites, offsets)
 		if err != nil {
@@ -295,20 +318,20 @@ func (f *fn) finalizeNativeCode(internalOff int) (int, error) {
 		f.stats.SourceInternalOffset = start
 	}
 
-	mappedInternal, err := mapFinalOffset(offsets, internalOff, len(code), "internal entry")
+	mappedInternal, err := mapFinalOffset(offsets, internalOff, codeLen, "internal entry")
 	if err != nil {
 		return 0, err
 	}
 	internalOff = mappedInternal
 	if f.nativeImportRouter > 0 {
-		mapped, err := mapFinalOffset(offsets, f.nativeImportRouter, len(code), "native import router")
+		mapped, err := mapFinalOffset(offsets, f.nativeImportRouter, codeLen, "native import router")
 		if err != nil {
 			return 0, err
 		}
 		f.nativeImportRouter = mapped
 	}
 	for i := range f.relocs {
-		mapped, err := mapFinalOffset(offsets, int(f.relocs[i].at), len(code), "call relocation")
+		mapped, err := mapFinalOffset(offsets, int(f.relocs[i].at), codeLen, "call relocation")
 		if err != nil {
 			return 0, err
 		}
@@ -318,18 +341,18 @@ func (f *fn) finalizeNativeCode(internalOff int) (int, error) {
 		f.relocs[i].at = uint32(mapped)
 	}
 	if f.adapterReturnOff != 0 {
-		mapped, err := mapFinalOffset(offsets, f.adapterReturnOff, len(code), "adapter return")
+		mapped, err := mapFinalOffset(offsets, f.adapterReturnOff, codeLen, "adapter return")
 		if err != nil {
 			return 0, err
 		}
 		f.adapterReturnOff = mapped
 	}
 	if f.trapBodyEnd > f.trapBodyOff {
-		mappedOff, err := mapFinalOffset(offsets, f.trapBodyOff, len(code), "trap body start")
+		mappedOff, err := mapFinalOffset(offsets, f.trapBodyOff, codeLen, "trap body start")
 		if err != nil {
 			return 0, err
 		}
-		mappedEnd, err := mapFinalOffset(offsets, f.trapBodyEnd, len(code), "trap body end")
+		mappedEnd, err := mapFinalOffset(offsets, f.trapBodyEnd, codeLen, "trap body end")
 		if err != nil {
 			return 0, err
 		}
@@ -337,7 +360,7 @@ func (f *fn) finalizeNativeCode(internalOff int) (int, error) {
 	}
 	if plan := f.gcFrameRoots; plan != nil {
 		if plan.AdapterReturnOffset != 0 {
-			mapped, err := mapFinalOffset(offsets, int(plan.AdapterReturnOffset), len(code), "GC adapter return")
+			mapped, err := mapFinalOffset(offsets, int(plan.AdapterReturnOffset), codeLen, "GC adapter return")
 			if err != nil {
 				return 0, err
 			}
@@ -346,7 +369,7 @@ func (f *fn) finalizeNativeCode(internalOff int) (int, error) {
 		var callsiteErr error
 		if !plan.VisitCallsites(func(_ int, callsite shared.GCFrameCallsite) bool {
 			var mapped int
-			mapped, callsiteErr = mapFinalOffset(offsets, int(callsite.ReturnOffset()), len(code), "GC call return")
+			mapped, callsiteErr = mapFinalOffset(offsets, int(callsite.ReturnOffset()), codeLen, "GC call return")
 			if callsiteErr != nil {
 				return false
 			}
@@ -359,8 +382,8 @@ func (f *fn) finalizeNativeCode(internalOff int) (int, error) {
 			return 0, fmt.Errorf("arm64: malformed GC callsite stream")
 		}
 	}
-	if len(code) != oldLen {
-		f.remapNativeSizeStats(offsets, internalOff, frameDeleted)
+	if codeLen != oldLen {
+		f.remapNativeSizeStats(offsets.compact, internalOff, frameDeleted)
 	}
 	return internalOff, nil
 }
@@ -396,7 +419,12 @@ func (f *fn) buildCompactionPlan(deletions []shared.DeletedRange) ([]shared.Dele
 	if sc.deadHoleOverflow {
 		return f.rejectCompaction("dead-hole-overflow")
 	}
-	for _, off := range sc.deadHoleSites[:sc.deadHoleN] {
+	var holes, branches []int
+	if storage := sc.compaction; storage != nil {
+		holes = storage.deadHoles[:sc.deadHoleN]
+		branches = storage.branches[:sc.branchNextN]
+	}
+	for _, off := range holes {
 		if !add(off, 4) {
 			return f.rejectCompaction("dead-hole-budget")
 		}
@@ -436,7 +464,7 @@ func (f *fn) buildCompactionPlan(deletions []shared.DeletedRange) ([]shared.Dele
 	// larger frame/hole wins. If the bound fills, deterministically retain the
 	// earliest sites instead of depending on map iteration order.
 	branchStart := len(deletions)
-	for _, off := range sc.branchNextSites[:sc.branchNextN] {
+	for _, off := range branches {
 		candidate := shared.DeletedRange{Off: uint32(off), Len: 4}
 		duplicate := false
 		for _, deletion := range deletions[:branchStart] {
@@ -770,10 +798,13 @@ func adrTarget(pc int, word uint32) (int, bool) {
 	return pc + imm, true
 }
 
-func mapFinalOffset(offsets *shared.OffsetMap, off, codeLen int, what string) (int, error) {
-	mapped, ok := offsets.Map(off)
-	if !ok {
-		return 0, fmt.Errorf("arm64 identity finalizer: %s offset %d is outside %d-byte function", what, off, codeLen)
+func mapFinalOffset(offsets finalNativeOffsets, off, codeLen int, what string) (int, error) {
+	if offsets.compact == nil {
+		if uint(off) <= uint(offsets.length) {
+			return off, nil
+		}
+	} else if mapped, ok := offsets.compact.Map(off); ok {
+		return mapped, nil
 	}
-	return mapped, nil
+	return 0, fmt.Errorf("arm64 identity finalizer: %s offset %d is outside %d-byte function", what, off, codeLen)
 }

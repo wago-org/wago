@@ -9,7 +9,10 @@
 
 package amd64
 
-import "github.com/wago-org/wago/src/core/compiler/wasm"
+import (
+	"github.com/wago-org/wago/internal/buildfeatures"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
+)
 
 var bulkFillCopyForwardEnabled = true
 
@@ -26,7 +29,7 @@ func bulkOperandKey(e *elem) (bulkValueKey, bool) {
 	case stConst:
 		return bulkValueKey{value: uint32(e.st.cval)}, true
 	case stLocalReg, stLocalRef:
-		return bulkValueKey{value: e.st.idx, local: true}, true
+		return bulkValueKey{value: e.st.aux, local: true}, true
 	}
 	return bulkValueKey{}, false
 }
@@ -36,13 +39,13 @@ func bulkOperandKey(e *elem) (bulkValueKey, bool) {
 // filled-source proof. A shared source could be changed by another thread.
 func (f *fn) recordFilledCopy(r *wasm.Reader, memory uint32) {
 	f.filledCopyEnd = 0
-	if !f.opt(optBulkFillCopyForward) || len(f.customInstructions) != 0 ||
+	if !(buildfeatures.BulkMemoryOperations != 0 && f.opt(optBulkFillCopyForward)) || len(f.customInstructions) != 0 ||
 		f.memoryAddr64(memory) || f.memoryShared(memory) {
 		return
 	}
 	count := f.s.back()
-	value := baseOfValentBlock(count).prev
-	dst := baseOfValentBlock(value).prev
+	value := f.s.prev(f.s.baseOfValentBlock(count))
+	dst := f.s.prev(f.s.baseOfValentBlock(value))
 	countKey, countOK := bulkOperandKey(count)
 	dstKey, dstOK := bulkOperandKey(dst)
 	if !countOK || !dstOK || value == nil || !value.isValue() || value.st.kind != stConst {

@@ -31,7 +31,7 @@ func (f *fn) findColdLoopPair(words []uint32, exit int) (coldLoopPair, bool) {
 			continue
 		}
 		a, source, ok := coldLoopMove64(words[save+2])
-		if !ok || source != temporary || a == b || a == temporary || b == temporary || !f.pinnedLocalMask.has(a) || !f.pinnedLocalMask.has(b) || f.pinnedLocalMask.has(temporary) || f.reserved.has(temporary) || f.pinned.has(temporary) || f.regUser[temporary] != nil {
+		if !ok || source != temporary || a == b || a == temporary || b == temporary || !f.pinnedLocalMask.has(a) || !f.pinnedLocalMask.has(b) || f.pinnedLocalMask.has(temporary) || f.reserved.has(temporary) || f.pinned.has(temporary) || f.regUser[temporary] != nilNodeID {
 			continue
 		}
 		allocatable := false

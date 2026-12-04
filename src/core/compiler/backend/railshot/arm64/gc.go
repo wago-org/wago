@@ -77,7 +77,7 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		nullable := sub == 21
 		if heap >= 0 {
 			top := f.s.back()
-			if _, targetIsFunc := f.m.TypeFunc(uint32(heap)); targetIsFunc && top != nil && top.elemKind() == ekValue && top.st.kind == stFuncRef && top.st.idx >= uint32(f.m.ImportedFuncCount()) && top.st.idx < uint32(len(f.m.FuncTypes)) {
+			if _, targetIsFunc := f.m.TypeFunc(uint32(heap)); targetIsFunc && top != nil && top.elemKind() == ekValue && top.st.kind == stFuncRef && top.st.aux >= uint32(f.m.ImportedFuncCount()) && top.st.aux < uint32(len(f.m.FuncTypes)) {
 				f.popValue()
 				actual := wasm.Ref(false, wasm.IndexedHeap(f.m.FuncTypes[top.st.index()]), false)
 				required := wasm.Ref(nullable, wasm.IndexedHeap(wasm.TypeIdx{Index: uint32(heap)}), false)
@@ -975,7 +975,11 @@ func (f *fn) callGCStructHelper(helper uint32, params, results []wasm.ValType) e
 		}
 	}
 	ft := &wasm.CompType{Kind: wasm.CompFunc, Params: params, Results: results}
-	return f.callHostSync(int(gcStructDispatchBit|payload), ft)
+	if err := f.callHostSync(int(gcStructDispatchBit|payload), ft); err != nil {
+		return err
+	}
+	f.gcHelperUses |= shared.GCHelperUseBit(dispatchHelper)
+	return nil
 }
 
 func (f *fn) recordGCFrameSafepoint(paramCount int) uint32 {
@@ -1006,7 +1010,8 @@ func (f *fn) recordGCFrameSafepoint(paramCount int) uint32 {
 	}
 	hidden := len(roots) - paramCount
 	slot := 0
-	for i, root := range roots {
+	for i, rootID := range roots {
+		root := f.s.node(rootID)
 		if i < hidden && root.elemKind() == ekValue && root.st.hasGCRoot() {
 			off := f.spillOff(slot)
 			if off < 0 {
@@ -1101,11 +1106,7 @@ func (f *fn) callGCArrayFixedSpill(typeIndex, count uint32, resultType wasm.ValT
 	first := len(roots) - int(count)
 	firstSlot := 0
 	for i := 0; i < first; i++ {
-		typ := roots[i].st.typ
-		if roots[i].elemKind() == ekDeferred && roots[i].st.typ != mtNone {
-			typ = roots[i].st.typ
-		}
-		firstSlot += typ.stackSlots()
+		firstSlot += f.s.node(roots[i]).st.typ.stackSlots()
 	}
 	f.flush()
 	ptr := f.allocReg(0)

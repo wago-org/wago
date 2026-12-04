@@ -12,6 +12,9 @@ package wago
 import (
 	"fmt"
 
+	"github.com/wago-org/wago/src/core/compiler/codegen"
+
+	"github.com/wago-org/wago/internal/buildfeatures"
 	railshot "github.com/wago-org/wago/src/core/compiler/backend/railshot/riscv64"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	encoder "github.com/wago-org/wago/src/core/encoder/riscv64"
@@ -33,6 +36,15 @@ func railshotCurrentOptKnobSnapshot() railshotOptimizationSnapshot {
 }
 func railshotSetOptKnob(name string, on bool) bool { return railshot.SetOptKnob(name, on) }
 
+func railshotCompileValidatedModuleWith(m *wasm.Module, options railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, features wasm.ValidationFeatures) (*railshotCompiledModule, error) {
+	options.Validation = analysis
+	if codegen.SourceChecks {
+		options.Codegen = codegen.SourceOptions(options.Codegen, m, analysis, features)
+		defer codegen.CloseSourceContext(options.Codegen, m)
+	}
+	return railshotCompileModuleWith(m, options)
+}
+
 func railshotCompileModuleWith(m *wasm.Module, opts railshotCompileOptions) (*railshotCompiledModule, error) {
 	if m == nil {
 		return railshot.CompileModuleWith(m, opts)
@@ -43,7 +55,7 @@ func railshotCompileModuleWith(m *wasm.Module, opts railshotCompileOptions) (*ra
 	opts.GCFrameRootsSource = opts.GCFrameRoots != nil
 	maxImportArity := railshot.MaxVectorFunctionValues
 	if opts.GCTypeSubtypingDeclarationsSource == 0 && opts.GCTypeSubtypingRecursiveFunctionsSource == 0 && opts.GCTypeSubtypingRefFuncGlobalsSource == 0 && !opts.GCTypeSubtypingRuntimeCallCastSource && !opts.GCTypeSubtypingRuntimeFinalityCallCastSource && !opts.GCTypeSubtypingRuntimeTypedTableCallSource && opts.GCTypeSubtypingRefTestSingleSource == 0 && opts.GCTypeSubtypingLinkSource == 0 && opts.GCTypeSubtypingFinalityLinkSource == 0 && opts.GCTypeSubtypingStructLinkSource == 0 && opts.GCTypeSubtypingStructProjectionSource == 0 && opts.GCTypeSubtypingStructMismatchSource == 0 && opts.GCTypeSubtypingIndependentStructSource == 0 && opts.GCTypeSubtypingExtendedProjectionSource == 0 && opts.GCTypeSubtypingDuplicateRecursiveSource == 0 && opts.GCTypeSubtypingExtendedRecursiveSource == 0 && opts.GCTypeSubtypingCrossGroupMismatchSource == 0 && opts.GCTypeSubtypingTransitiveMismatchSource == 0 && !opts.GCTypeSubtypingNonFlatExportSource {
-		if _, err := railshot.UsesSWAR(m); err != nil {
+		if _, err := railshot.UsesSWARWithAnalysis(m, opts.Validation); err != nil {
 			return nil, err
 		}
 	}
@@ -60,7 +72,8 @@ func railshotCompileModuleWith(m *wasm.Module, opts railshotCompileOptions) (*ra
 	opts.Interruptible = true
 	opts.ForeignTableCalls = true
 	opts.InvocationContext = true
-	opts.ExceptionHandlingSource = railshot.AdmitExceptionHandlingModule(m)
+	opts.MapDeferredCode = compilerCodeStaging
+	opts.ExceptionHandlingSource = buildfeatures.ExceptionHandling != 0 && railshot.AdmitExceptionHandlingModule(m)
 	opts.OwnedExceptionReferences = opts.ExceptionHandlingSource && railshot.ManagedExceptionReferences(m)
 	return railshot.CompileModuleWith(m, opts)
 }
@@ -90,7 +103,7 @@ func railshotAdmitSource(data []byte, m *wasm.Module) error {
 	if err := railshot.AdmitProductionSource(data); err != nil {
 		return err
 	}
-	if railshot.AdmitExceptionHandlingModule(m) {
+	if buildfeatures.ExceptionHandling != 0 && railshot.AdmitExceptionHandlingModule(m) {
 		return railshot.AdmitExceptionHandlingInitializers(m)
 	}
 	return railshot.AdmitPublicInitializers(m)
@@ -569,6 +582,6 @@ func railshotConfigureGCArrayCopy(exactSource bool, opts *railshotCompileOptions
 	opts.GCArrayCopySource = exactSource
 }
 
-func railshotFunctionSubtypeHelpers(m *wasm.Module) bool {
-	return railshot.NeedsFunctionSubtypeHelpers(m)
+func railshotFunctionSubtypeHelpers(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis) bool {
+	return railshot.NeedsFunctionSubtypeHelpersWithAnalysis(m, analysis)
 }

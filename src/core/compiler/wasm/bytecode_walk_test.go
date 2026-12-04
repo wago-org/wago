@@ -3,7 +3,8 @@ package wasm
 import "testing"
 
 func TestImmediateFreeInstructionKindMatchesDecodeTable(t *testing.T) {
-	for op, want := range simpleOpcode {
+	for op := range opcodeTable {
+		want := immediateFreeOpcode(byte(op))
 		got, ok := ImmediateFreeInstructionKind(byte(op))
 		if ok != (want != InstrInvalid) || got != want {
 			t.Fatalf("opcode %#x: kind = %v, %v; want %v, %v", op, got, ok, want, want != InstrInvalid)
@@ -219,6 +220,42 @@ func TestShortScalarMemargClassificationMatchesDecoder(t *testing.T) {
 						}
 					}
 				}
+			}
+		}
+	}
+}
+
+func TestIndexedOpcodeDescriptorParity(t *testing.T) {
+	for _, tt := range []struct {
+		op      byte
+		kind    InstrKind
+		indexed int
+	}{
+		{0x0d, InstrBrIf, 1}, {0x20, InstrLocalGet, 1}, {0xd6, InstrBrOnNonNull, 1},
+		{0x11, InstrCallIndirect, 2}, {0x13, InstrReturnCallIndirect, 2},
+	} {
+		encoded := []byte{tt.op, 0xac, 0x02}
+		if tt.indexed == 2 {
+			encoded = append(encoded, 0x7f)
+		}
+		for size := 1; size <= len(encoded); size++ {
+			data := encoded[:size]
+			wantOK := size == len(encoded)
+			full := reader{data: data}
+			ins, decodeErr := decodeInstructionWithMemargWidths(&full, 0, fixedMemargWidths(false))
+			var v funcValidator
+			fast := reader{data: data}
+			var op directOp
+			directErr := v.decodeDirectOp(&fast, fixedMemargWidths(false), false, &op)
+			walk := ReaderFrom(data[1:])
+			imm, walkErr := ClassifyInstructionImmediate(&walk, tt.op)
+			skip := ReaderFrom(data[1:])
+			skipErr := SkipInstructionImmediate(&skip, tt.op)
+			if (decodeErr == nil) != wantOK || (directErr == nil) != wantOK || (walkErr == nil) != wantOK || (skipErr == nil) != wantOK || full.pos != fast.pos || full.pos-1 != walk.pos || walk.pos != skip.pos {
+				t.Fatalf("opcode %x len %d: decode=%v direct=%v walk=%v skip=%v", tt.op, size, decodeErr, directErr, walkErr, skipErr)
+			}
+			if wantOK && (ins.Kind != tt.kind || op.instr.Kind != ins.Kind || imm.Kind != ins.Kind || ins.Index != 300 || op.instr.Index != ins.Index || imm.Index != ins.Index || op.instr.Index2 != ins.Index2 || imm.Index2 != ins.Index2) {
+				t.Fatalf("opcode %x decoded as %+v, %+v, %+v", tt.op, ins, op.instr, imm)
 			}
 		}
 	}

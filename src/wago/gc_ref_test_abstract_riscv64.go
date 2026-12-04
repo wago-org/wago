@@ -20,8 +20,20 @@ import (
 
 var rv64GCRefTestAbstractCodeDigest = [sha256.Size]byte{0x46, 0x80, 0x00, 0x62, 0x2e, 0x09, 0xec, 0x52, 0xd3, 0xde, 0xaa, 0x35, 0xee, 0xff, 0xae, 0x93, 0xb8, 0x4e, 0x68, 0x15, 0x94, 0x3c, 0x51, 0x9d, 0xdc, 0x0d, 0x6c, 0x06, 0x22, 0x3d, 0xe3, 0x60}
 
+var rv64GCRefTestAbstractTapeCodeDigest = [sha256.Size]byte{0x00, 0x09, 0x5e, 0x07, 0x1f, 0xc8, 0x3f, 0x8c, 0x11, 0xa9, 0x2f, 0x8c, 0xfd, 0x7b, 0xd4, 0x38, 0x34, 0x75, 0x43, 0x1c, 0xda, 0x08, 0x37, 0xd1, 0x13, 0xd2, 0x39, 0xfd, 0x54, 0x2f, 0xc0, 0xfd}
+
 func rv64GCRefTestAbstractExecutionCode(c *Compiled) bool {
-	return c != nil && len(c.code) == 18172 && sha256.Sum256(c.code) == rv64GCRefTestAbstractCodeDigest
+	if c == nil {
+		return false
+	}
+	switch len(c.code) {
+	case 18172:
+		return sha256.Sum256(c.code) == rv64GCRefTestAbstractCodeDigest
+	case 18012:
+		return sha256.Sum256(c.code) == rv64GCRefTestAbstractTapeCodeDigest
+	default:
+		return false
+	}
 }
 
 // rv64GCRefTestAbstract pins the complete retained semantic directory because
@@ -50,7 +62,7 @@ func rv64GCRefTestAbstract(c *Compiled) bool {
 		return false
 	}
 	if d := c.memoryDir; d == nil || len(d.defs) != 0 || len(d.exports) != 0 || !d.exactExports || d.staged || d.stagedMemory64 ||
-		len(d.gcStructGlobals) != 0 || len(d.gcArrayGlobals) != 0 || d.gcArrayElement != nil || d.gcI31TableInit != nil || len(d.ehTags) != 0 || len(d.ehTagExports) != 0 {
+		d.hasGCInitializers() || d.hasExceptionTagMetadata() {
 		return false
 	}
 	wantExports := map[string]int{
@@ -123,6 +135,10 @@ func rv64GCRefTestAbstract(c *Compiled) bool {
 	product, arrayProduct := c.stagedGCStructProduct(), c.stagedGCArrayProduct()
 	productWitness := product == stagedGCStructRefTestAbstract && arrayProduct == 0 || product == stagedGCStructGeneric && arrayProduct == stagedGCArrayProductGeneric
 	wantEntry := []int{0, 576, 4976, 6048, 7184, 8320, 9456, 10592, 11728, 12960, 14192, 15424}
+	// The exact image check above distinguishes the two entry directories.
+	if len(c.code) == 18012 {
+		wantEntry = []int{0, 576, 4976, 6032, 7152, 8272, 9392, 10512, 11632, 12848, 14064, 15280}
+	}
 	return productWitness && c.stagedFeatures() == CoreFeatureTypedFunctionReferences|CoreFeatureGC &&
 		c.usesGCStructHelpers() && c.usesGCArrayHelpers() && c.genericGCFrameRoots() == nil && c.requiredFeatures == CoreFeatureBulkMemoryOperations|CoreFeatureReferenceTypes|CoreFeatureGC && c.requiredAMD64Features == 0 &&
 		slices.Equal(c.Entry, wantEntry) && slices.Equal(c.InternalEntry, wantEntry)

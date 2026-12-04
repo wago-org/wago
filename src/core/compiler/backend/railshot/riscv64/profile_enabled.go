@@ -116,8 +116,28 @@ func (f *target) profileOrigin(kind profileBodyKind, pc uint32, valid bool) {
 	}
 }
 func (f *target) profileOpcode(pc uint32) { f.profileOrigin(profileGuestBody, pc, true) }
-func (f *target) profileCold(pc uint32)   { f.profileOrigin(profileColdTrap, pc, true) }
-func (f *target) profileUnknown()         { f.profileOrigin(profileRuntimeHelper, 0, false) }
+
+type expressionScratch struct {
+	shared.ExpressionTape
+	sources [shared.ExpressionRecordLimit]uint32
+}
+
+func (f *integerEmitter) recordExpressionOrigin(id shared.OperandID) {
+	p := f.mode.function
+	if p != nil && p.module.wantSources {
+		f.expressions.sources[id.Slot()] = f.sourcePC
+	}
+}
+
+func (f *integerEmitter) emitExpressionOrigin(id shared.OperandID) {
+	p := f.mode.function
+	if p != nil && p.module.wantSources {
+		f.profileOpcode(f.expressions.sources[id.Slot()])
+	}
+}
+
+func (f *target) profileCold(pc uint32) { f.profileOrigin(profileColdTrap, pc, true) }
+func (f *target) profileUnknown()       { f.profileOrigin(profileRuntimeHelper, 0, false) }
 
 func (f *target) compileProfileScalar(worker *shared.ScalarState, fn *wasm.Func, summary shared.ScalarSummary, widths []bool, params int) (int, error) {
 	p := f.mode.function

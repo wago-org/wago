@@ -70,12 +70,16 @@ func (b Build) ValidatePlatform(goos, goarch string) error {
 	return nil
 }
 
-// TinyGoTargetFlags selects instructions guaranteed by the deployment target.
+// TinyGoTargetFlags selects the collector and instruction features for the target.
 func TinyGoTargetFlags(goos, goarch string) []string {
-	if goos == "darwin" && goarch == "arm64" {
-		return []string{"-llvm-features=+lse"}
+	switch {
+	case goos == "linux" && goarch == "amd64":
+		return []string{"-gc=precise"}
+	case goos == "darwin" && goarch == "arm64":
+		return []string{"-gc=conservative", "-llvm-features=+lse"}
+	default:
+		return []string{"-gc=conservative"}
 	}
-	return nil
 }
 
 func (b Build) Description() string {

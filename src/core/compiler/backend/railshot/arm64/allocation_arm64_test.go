@@ -23,7 +23,7 @@ func TestModuleScratchUsesBoundedStackArenaHintArm64(t *testing.T) {
 		t.Fatalf("module stack arena cap = %d, want %d", gotCap, wantCap)
 	}
 	sc := newScratchWithStackCap(gotCap)
-	if got := cap(sc.stack.chunks[0]); got != wantCap {
+	if got := cap(sc.stack.first); got != wantCap {
 		t.Fatalf("scratch first chunk cap = %d, want %d", got, wantCap)
 	}
 
@@ -460,7 +460,7 @@ func TestStackArenaOverflowKeepsExistingPointersStableArm64(t *testing.T) {
 	if s.node(s.head.next) != first {
 		t.Fatal("first elem is no longer linked after arena overflow")
 	}
-	if len(s.chunks) < 2 {
-		t.Fatalf("arena did not grow past its first chunk: %d", len(s.chunks))
+	if s.chunkCount() < 2 {
+		t.Fatalf("arena did not grow past its first chunk: %d", s.chunkCount())
 	}
 }

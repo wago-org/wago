@@ -18,11 +18,11 @@ func TestRegallocCheckFoldedI64ComparisonResult(t *testing.T) {
 		for _, kind := range []string{"correct", "wrong-slot", "missing-read"} {
 			t.Run(fmt.Sprintf("op%d/%s", op, kind), func(t *testing.T) {
 				f := fn{a: &encoder.Asm{}, s: newStack(), globalCellReg: regNone}
-				f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 3})
+				f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 3})
 				if op == opEqz {
 					f.pushUnOp(op, mtI64)
 				} else {
-					f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 4})
+					f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 4})
 					f.pushBinOp(op, mtI64)
 				}
 				root := f.s.back()
@@ -68,7 +68,7 @@ func TestRegallocCheckFoldedI64ComparisonResult(t *testing.T) {
 
 func TestRegallocCheckRejectsShortFoldedI64Value(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack()}
-	leaf := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 3})
+	leaf := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 3})
 	f.checkBeginFlush([]*elem{leaf})
 	defer f.a.ObserveRegalloc(nil)
 	f.checkFoldedUse(leaf)
@@ -88,8 +88,8 @@ func TestRegallocCheckLateFrameCarrierWidth(t *testing.T) {
 			t.Run(fmt.Sprintf("enabled%v/type%d", enabled, typ), func(t *testing.T) {
 				lateFrameCommuteEnabled = enabled
 				f := fn{a: &encoder.Asm{}, s: newStack(), globalCellReg: regNone}
-				f.pushValue(storage{kind: stSlot, typ: typ, slot: 3})
-				f.pushValue(storage{kind: stSlot, typ: mtI32, slot: 4})
+				f.pushValue(storage{kind: stSlot, typ: typ, aux: 3})
+				f.pushValue(storage{kind: stSlot, typ: mtI32, aux: 4})
 				f.pushValue(storage{kind: stConst, typ: mtI32, cval: 7})
 				f.pushBinOp(opAdd, mtI32)
 				f.pushBinOp(opXor, mtI32)
@@ -112,11 +112,11 @@ func TestRegallocCheckShiftedI64ComparisonResult(t *testing.T) {
 			}
 			t.Run(fmt.Sprintf("op%d/corrupt%d", op, corrupt), func(t *testing.T) {
 				f := fn{a: &encoder.Asm{}, s: newStack(), globalCellReg: regNone}
-				f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 3})
+				f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 3})
 				if op == opEqz {
 					f.pushUnOp(op, mtI64)
 				} else {
-					f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 4})
+					f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 4})
 					f.pushBinOp(op, mtI64)
 				}
 				f.pushValue(storage{kind: stConst, typ: mtI32, cval: 2})
@@ -178,9 +178,9 @@ func TestRegallocCheckSeedsSemanticResultWidths(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(fmt.Sprintf("op%d/input%d/type%d", tc.op, tc.input, tc.typ), func(t *testing.T) {
 			f := fn{a: &encoder.Asm{}, s: newStack(), globalCellReg: regNone}
-			input := f.pushValue(storage{kind: stSlot, typ: tc.input, slot: 3})
+			input := f.pushValue(storage{kind: stSlot, typ: tc.input, aux: 3})
 			if isCompare(tc.op) || isBinALU(tc.op) {
-				f.pushValue(storage{kind: stSlot, typ: tc.input, slot: 4})
+				f.pushValue(storage{kind: stSlot, typ: tc.input, aux: 4})
 				f.pushBinOp(tc.op, tc.typ)
 			} else {
 				f.pushUnOp(tc.op, tc.typ)

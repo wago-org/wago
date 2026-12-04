@@ -35,7 +35,8 @@ type target struct {
 
 type emissionMode struct {
 	profileMode
-	swarDirectoriesAdmitted  bool         // module-scoped validation of immutable SWAR directories
+	swarDirectoriesAdmitted  bool // module-scoped validation of immutable SWAR directories
+	swarPublicData           bool
 	tableModuleSource        *wasm.Module // borrowed validated public table types
 	customInstructions       *pluginInstructionDirectory
 	customMemory             bool
@@ -43,7 +44,6 @@ type emissionMode struct {
 	threadedMemory           bool
 	elideBounds              bool
 	exceptionModule          *wasm.Module
-	exceptionOperands        *[]*wasm.CollectorOperandRoots
 	ownedExceptionReferences bool
 	gcFunctionEnvironments   bool
 	interruptible            bool
@@ -72,9 +72,7 @@ type emissionMode struct {
 	parkedMutableReferenceGlobals bool
 	functionIndex                 uint32
 	entryPC                       uint32
-	gcFrameRoots                  *shared.GCFrameRootPlan
-	// Compile-only immutable lookup for mixed SWAR/rooted-reference functions.
-	gcRootedDirectory *internalReferenceTypeDirectory
+	gcFrameEmissionMode
 	// Whole-module primitive-reference admission, shared by all emitted tails.
 	primitiveTailTypes *sourceFunctionTypeDirectory
 }

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
@@ -569,7 +570,9 @@ func (t *inlineTarget) localDeclByteCount() uint32 {
 
 var tailLoopInlineEnabled = true
 
-func (t *inlineTarget) tailLoop() bool      { return t.params&inlineTailLoopFlag != 0 }
+func (t *inlineTarget) tailLoop() bool {
+	return buildfeatures.TailCall != 0 && t.params&inlineTailLoopFlag != 0
+}
 func (t *inlineTarget) tailZeroMask() uint8 { return uint8(t.params >> inlineTailZeroShift) }
 
 func (t *inlineTarget) isI32AddConst() bool    { return t.params&inlineI32AddConstFlag != 0 }
@@ -635,7 +638,7 @@ func (ts inlineTargetTable) omitStandaloneBody(localIdx int, hostAdapter bool) b
 // proofs. Retain the decisions in the directory slots so sizing and
 // construction share one admission analysis.
 func buildInlineTargets(m *wasm.Module, allHints []funcHints, policy CodegenPolicy, tailLoops ...bool) inlineTargetTable {
-	allowTail := len(tailLoops) > 0 && tailLoops[0]
+	allowTail := buildfeatures.TailCall != 0 && len(tailLoops) > 0 && tailLoops[0]
 	if !policy.EnabledOption(optInline) {
 		return inlineTargetTable{}
 	}
@@ -743,7 +746,7 @@ func buildInlineTargets(m *wasm.Module, allHints []funcHints, policy CodegenPoli
 			paramCount <= 4 && integerTupleSelectTarget(m, m.Code[i], ft) {
 			params |= inlineTupleSelectFlag
 		}
-		if flags&tailLoop != 0 {
+		if buildfeatures.TailCall != 0 && flags&tailLoop != 0 {
 			params |= inlineTailLoopFlag
 			params |= uint32(tailInlineZeroMask(m.Code[i].BodyBytes, paramCount, int(h.localCount), targets.classifier)) << inlineTailZeroShift
 		}
@@ -898,7 +901,7 @@ func inlineTargetFacts(m *wasm.Module, allHints []funcHints, i int, policy Codeg
 		facts.calleeCount = 1
 	}
 	facts.boundedTupleLoop = boundedIntegerTupleLoopBody(m.Code[i], facts, classifier)
-	return ft, facts, inlineOK(facts, policy) || recursiveInlineCandidate(m, allHints, i, facts, policy) || allowTail && tailLoopInlineCandidate(m, allHints, i, policy)
+	return ft, facts, inlineOK(facts, policy) || recursiveInlineCandidate(m, allHints, i, facts, policy) || buildfeatures.TailCall != 0 && allowTail && tailLoopInlineCandidate(m, allHints, i, policy)
 }
 
 func recursiveInlineCandidate(m *wasm.Module, allHints []funcHints, i int, facts inlineFacts, policy CodegenPolicy) bool {
@@ -1216,9 +1219,9 @@ func (f *fn) inlineCall(t *inlineTarget, caller *wasm.Reader) error {
 	start := f.a.Len()
 	if t.isI32AddParams() {
 		right := f.s.back()
-		left := baseOfValentBlock(right).prev
+		left := f.s.prev(f.s.baseOfValentBlock(right))
 		if right.isValue() && right.st.kind == stConst || left.isValue() && left.st.kind == stConst {
-			if !treeReorderSafe(left) || !treeReorderSafe(right) {
+			if !f.s.treeReorderSafe(left) || !f.s.treeReorderSafe(right) {
 				f.materializeTrapsBefore(f.s.head)
 			}
 			if profileEnabled && f.stats != nil && f.stats.RecordSources {
@@ -1232,7 +1235,7 @@ func (f *fn) inlineCall(t *inlineTarget, caller *wasm.Reader) error {
 		}
 	}
 	if t.isI32AddConst() {
-		if !treeReorderSafe(f.s.back()) {
+		if !f.s.treeReorderSafe(f.s.back()) {
 			f.materializeTrapsBefore(f.s.head)
 		}
 		if profileEnabled && f.stats != nil && f.stats.RecordSources {
@@ -1249,13 +1252,19 @@ func (f *fn) inlineCall(t *inlineTarget, caller *wasm.Reader) error {
 	// fast path above only needs the walk when its argument can trap.
 	f.materializeTrapsBefore(f.s.head)
 	base := f.inlineBase[t.globalIdx]
-	constants := f.captureInlineTailConstants(t, base)
+	var constants *inlineTailConstants
+	if buildfeatures.TailCall != 0 {
+		constants = f.captureInlineTailConstants(t, base)
+	}
 	previousForward, previousForwardN := f.inlineForward, f.inlineForwardN
 	if !f.forwardInlineParams(t) {
 		f.bindInlineParams(t, base)
 	}
 	var prefix [8]storage
-	prefixCount := f.detachInlineTailPrefix(t, base, &prefix)
+	prefixCount := 0
+	if buildfeatures.TailCall != 0 {
+		prefixCount = f.detachInlineTailPrefix(t, base, &prefix)
+	}
 
 	old := f.localBase
 	oldTraceFunc, oldTraceBase, oldPC := f.traceFuncIdx, f.tracePCBase, f.wasmPC
@@ -1298,7 +1307,7 @@ func (f *fn) inlineCall(t *inlineTarget, caller *wasm.Reader) error {
 	// flow path already merged results into canonical slots, so this is a no-op there.)
 	nLocals := int(t.localTypeEnd - t.typeStart)
 	f.realizeInlineRange(base, base+nLocals)
-	if prefixCount != 0 {
+	if buildfeatures.TailCall != 0 && prefixCount != 0 {
 		f.restoreInlineTailPrefix(t, prefix[:prefixCount])
 	}
 	if storesConsumed {
@@ -1337,10 +1346,10 @@ func (f *fn) forwardTinyReferenceParam(t *inlineTarget) bool {
 	argument := f.s.back()
 	if argument == nil || !argument.isValue() ||
 		(argument.st.kind != stLocalRef && argument.st.kind != stLocalReg) ||
-		int(argument.st.idx) >= f.nLocals || argument.st.typ != mtI64 {
+		int(argument.st.aux) >= f.nLocals || argument.st.typ != mtI64 {
 		return false
 	}
-	f.inlineForward[0] = argument.st.idx
+	f.inlineForward[0] = argument.st.aux
 	f.inlineForwardN = 1
 	f.erase(argument)
 	f.stats.peep("inline-reference-param-forward")
@@ -1362,11 +1371,11 @@ func (f *fn) forwardIntegerParams(t *inlineTarget) bool {
 	e := f.s.back()
 	for i := params - 1; i >= 0; i-- {
 		if e == nil || e == f.s.head || !e.isValue() || (e.st.kind != stLocalRef && e.st.kind != stLocalReg) ||
-			int(e.st.idx) >= f.nLocals || e.st.typ != localTypes[i] || f.localType[e.st.idx] != localTypes[i] {
+			int(e.st.aux) >= f.nLocals || e.st.typ != localTypes[i] || f.localType[e.st.aux] != localTypes[i] {
 			return false
 		}
-		sources[i] = e.st.idx
-		e = e.prev
+		sources[i] = e.st.aux
+		e = f.s.prev(e)
 	}
 	for range params {
 		f.erase(f.s.back())
@@ -1641,14 +1650,14 @@ func (f *fn) realizeInlineRange(lo, hi int) {
 		return
 	}
 	inRange := func(idx int) bool { return idx >= lo && idx < hi }
-	for e := f.s.head.next; e != f.s.head; {
-		next := e.next
+	for e := f.s.next(f.s.head); e != f.s.head; {
+		next := f.s.next(e)
 		switch {
 		case e.isValue() && (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && inRange(e.st.index()):
 			f.materializeByType(e)
 		case e.isValue() && e.st.kind == stMemRef && inRange(e.st.memBorrow()):
 			f.materializeByType(e)
-		case e.isDeferred() && subtreeRefsLocalRange(e, lo, hi):
+		case e.isDeferred() && f.s.subtreeRefsLocalRange(e, lo, hi):
 			f.condense(e, regNone)
 		}
 		e = next
@@ -1657,7 +1666,7 @@ func (f *fn) realizeInlineRange(lo, hi int) {
 
 // subtreeRefsLocalRange reports whether the valent block rooted at e reads any
 // local in [lo, hi).
-func subtreeRefsLocalRange(e *elem, lo, hi int) bool {
+func (s *stack) subtreeRefsLocalRange(e *elem, lo, hi int) bool {
 	if e == nil {
 		return false
 	}
@@ -1665,7 +1674,7 @@ func subtreeRefsLocalRange(e *elem, lo, hi int) bool {
 		return (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.index() >= lo && e.st.index() < hi
 	}
 	if e.isDeferred() {
-		return subtreeRefsLocalRange(e.arg0, lo, hi) || subtreeRefsLocalRange(e.arg1, lo, hi)
+		return s.subtreeRefsLocalRange(s.child0(e), lo, hi) || s.subtreeRefsLocalRange(s.child1(e), lo, hi)
 	}
 	return false
 }

@@ -141,7 +141,7 @@ func (f *fn) tryTailArgumentSelect(r *wasm.Reader) (bool, error) {
 	free := 0
 	blocked := f.pinned.union(f.pinnedLocalMask).union(f.reserved)
 	for _, reg := range gpAlloc {
-		if f.regUser[reg] == nil && !blocked.has(reg) {
+		if f.regUser[reg] == nilNodeID && !blocked.has(reg) {
 			free++
 		}
 	}

@@ -101,5 +101,5 @@ func (f *fn) unrollRemainderPair(header, start int, words []uint32, exit, increm
 
 func (f *fn) remainderPairScratch(reg Reg) bool {
 	return gpAllocPos(reg) >= 0 && !f.pinnedLocalMask.has(reg) &&
-		!f.pinned.has(reg) && !f.reserved.has(reg) && f.regUser[reg] == nil
+		!f.pinned.has(reg) && !f.reserved.has(reg) && f.regUser[reg] == nilNodeID
 }

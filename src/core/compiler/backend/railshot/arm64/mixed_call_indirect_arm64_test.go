@@ -47,7 +47,7 @@ func TestMixedCallIndirectPressureARM64(t *testing.T) {
 					a.MovImm64(X16, v)
 					f.st64(SP, f.spillOff(i), X16)
 				}
-				f.pushValue(storage{kind: stSlot, typ: mtV128, slot: 0})
+				f.pushValue(storage{kind: stSlot, typ: mtV128, aux: 0})
 				params := make([]wasm.ValType, 0, 10)
 				// The first three arguments form an FP swap chain; the fifth consumes the
 				// last free register and must use the mixed-call pressure spill fallback.
@@ -58,7 +58,7 @@ func TestMixedCallIndirectPressureARM64(t *testing.T) {
 					} else {
 						a.MovImm64(X16, floatBits(2*float64(i+1), f64))
 						f.st64(SP, f.spillOff(i-3), X16)
-						f.pushValue(storage{kind: stSlot, typ: typ, slot: uint32(i - 3)})
+						f.pushValue(storage{kind: stSlot, typ: typ, aux: uint32(i - 3)})
 					}
 					params = append(params, vt)
 				}

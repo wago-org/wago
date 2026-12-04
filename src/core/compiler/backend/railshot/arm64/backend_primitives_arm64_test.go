@@ -100,7 +100,8 @@ func TestCrossInstanceAndMixedRegisterCallLowering(t *testing.T) {
 	registerArgs := &fn{a: &a64.Asm{}, s: newStack(), m: &wasm.Module{}, memSizeReg: regNone}
 	floatArg := registerArgs.pushValue(storage{kind: stReg, typ: mtF32, reg: 3})
 	intArg := registerArgs.pushValue(storage{kind: stReg, typ: mtI64, reg: X4})
-	registerArgs.fregUser[3], registerArgs.regUser[X4] = floatArg, intArg
+	registerArgs.fregUser[3] = registerArgs.s.id(floatArg)
+	registerArgs.regUser[X4] = registerArgs.s.id(intArg)
 	twoIntResults := &wasm.CompType{Kind: wasm.CompFunc, Params: []wasm.ValType{wasm.F32, wasm.I64}, Results: []wasm.ValType{wasm.I64, wasm.I32}}
 	registerArgs.emitMixedRegisterCall(5, twoIntResults)
 	if registerArgs.depth() != 2 || len(registerArgs.relocs) != 1 || len(registerArgs.a.B) == 0 {
@@ -365,8 +366,8 @@ func TestDiscardSimpleStorageForms(t *testing.T) {
 	}
 	f := &fn{s: newStack()}
 	e := f.pushValue(storage{kind: stReg, typ: mtI32, reg: X0})
-	f.regUser[X0] = e
-	if !f.discardSimple(e) || f.regUser[X0] != nil {
+	f.regUser[X0] = f.s.id(e)
+	if !f.discardSimple(e) || f.regUser[X0] != nilNodeID {
 		t.Fatal("discardSimple did not release a register value")
 	}
 	if (&fn{s: newStack()}).discardSimple(testElem(ekDeferred)) {
@@ -377,9 +378,9 @@ func TestDiscardSimpleStorageForms(t *testing.T) {
 func TestSpillIfUsedRegisterValue(t *testing.T) {
 	f := &fn{a: &a64.Asm{}, s: newStack()}
 	e := f.pushValue(storage{kind: stReg, typ: mtI32, reg: X0})
-	f.regUser[X0] = e
+	f.regUser[X0] = f.s.id(e)
 	f.spillIfUsed(X0)
-	if f.regUser[X0] != nil || e.st.kind != stSlot || e.st.typ != mtI32 || len(f.a.B) == 0 {
+	if f.regUser[X0] != nilNodeID || e.st.kind != stSlot || e.st.typ != mtI32 || len(f.a.B) == 0 {
 		t.Fatalf("spill state = %#v, code=%d", e.st, len(f.a.B))
 	}
 	f.spillIfUsed(X0)
@@ -391,7 +392,7 @@ func TestOwnedMemRefDestinationAliasUsesThreeRegisters(t *testing.T) {
 	f := &fn{a: &a64.Asm{}, s: newStack(), stats: stats}
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 7})
 	right := f.pushValue(memRefStorage(X0, 0, 4, false, false, -1, -1))
-	f.regUser[X0] = right
+	f.regUser[X0] = f.s.id(right)
 	f.pushBinOp(opSub, mtI32)
 
 	if got := f.condense(f.s.back(), X0); got != X0 {
@@ -413,9 +414,9 @@ func TestSpillFRegisterValues(t *testing.T) {
 	for _, typ := range []machineType{mtF32, mtV128} {
 		f := &fn{a: &a64.Asm{}, s: newStack()}
 		e := f.pushValue(storage{kind: stReg, typ: typ, reg: X0})
-		f.fregUser[X0] = e
+		f.fregUser[X0] = f.s.id(e)
 		f.spillF(e)
-		if f.fregUser[X0] != nil || e.st.kind != stSlot || e.st.typ != typ || len(f.a.B) == 0 {
+		if f.fregUser[X0] != nilNodeID || e.st.kind != stSlot || e.st.typ != typ || len(f.a.B) == 0 {
 			t.Fatalf("spillF(%v) state = %#v, code=%d", typ, e.st, len(f.a.B))
 		}
 	}
@@ -516,7 +517,7 @@ func TestSIMDLaneMemoryLowering(t *testing.T) {
 		f := &fn{a: &a64.Asm{}, s: newStack(), guardMode: true}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: 0}) // address, below the vector operand
 		v := f.pushValue(storage{kind: stReg, typ: mtV128, reg: X0})
-		f.fregUser[X0] = v
+		f.fregUser[X0] = f.s.id(v)
 		return f
 	}
 	for _, tc := range []struct {
@@ -585,7 +586,7 @@ func TestSIMDPlainLoadAndStoreLowering(t *testing.T) {
 		f := &fn{a: &a64.Asm{}, s: newStack(), guardMode: true}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: 0})
 		v := f.pushValue(storage{kind: stReg, typ: mtV128, reg: X0})
-		f.fregUser[X0] = v
+		f.fregUser[X0] = f.s.id(v)
 		return f
 	}
 	f = newStoreFn()
@@ -615,7 +616,7 @@ func TestSIMDAllTrueLowering(t *testing.T) {
 	newVectorFn := func() *fn {
 		f := &fn{a: &a64.Asm{}, s: newStack()}
 		v := f.pushValue(storage{kind: stReg, typ: mtV128, reg: X0})
-		f.fregUser[X0] = v
+		f.fregUser[X0] = f.s.id(v)
 		return f
 	}
 	for _, lower := range []func(*fn){
@@ -638,7 +639,7 @@ func TestSIMDBitmaskAndSplatLowering(t *testing.T) {
 	newVectorFn := func() *fn {
 		f := &fn{a: &a64.Asm{}, s: newStack()}
 		v := f.pushValue(storage{kind: stReg, typ: mtV128, reg: X0})
-		f.fregUser[X0] = v
+		f.fregUser[X0] = f.s.id(v)
 		return f
 	}
 	for _, lower := range []func(*fn){
@@ -687,7 +688,7 @@ func TestSIMDLaneExtractAndReplaceLowering(t *testing.T) {
 	newVectorFn := func() *fn {
 		f := &fn{a: &a64.Asm{}, s: newStack()}
 		v := f.pushValue(storage{kind: stReg, typ: mtV128, reg: X0})
-		f.fregUser[X0] = v
+		f.fregUser[X0] = f.s.id(v)
 		return f
 	}
 	for _, tc := range []struct {
@@ -725,7 +726,7 @@ func TestSIMDBitselectAndRelaxedMaddLowering(t *testing.T) {
 		for i := 0; i < n; i++ {
 			r := Reg(i)
 			v := f.pushValue(storage{kind: stReg, typ: mtV128, reg: r})
-			f.fregUser[r] = v
+			f.fregUser[r] = f.s.id(v)
 		}
 		return f
 	}
@@ -747,7 +748,7 @@ func TestSIMDConversionLowering(t *testing.T) {
 	newVectorFn := func() *fn {
 		f := &fn{a: &a64.Asm{}, s: newStack()}
 		v := f.pushValue(storage{kind: stReg, typ: mtV128, reg: X0})
-		f.fregUser[X0] = v
+		f.fregUser[X0] = f.s.id(v)
 		return f
 	}
 	for _, tc := range []struct {
@@ -781,7 +782,7 @@ func TestI64x2MulLowering(t *testing.T) {
 	f := &fn{a: &a64.Asm{}, s: newStack()}
 	for _, r := range []Reg{X0, X1} {
 		v := f.pushValue(storage{kind: stReg, typ: mtV128, reg: r})
-		f.fregUser[r] = v
+		f.fregUser[r] = f.s.id(v)
 	}
 	if err := f.i64x2Mul(wasm.NewReader(nil)); err != nil {
 		t.Fatal(err)
@@ -797,7 +798,7 @@ func TestSIMDWideningLowering(t *testing.T) {
 		for i := 0; i < n; i++ {
 			r := Reg(i)
 			v := f.pushValue(storage{kind: stReg, typ: mtV128, reg: r})
-			f.fregUser[r] = v
+			f.fregUser[r] = f.s.id(v)
 		}
 		return f
 	}
@@ -865,7 +866,7 @@ func TestSIMDDotProductLowering(t *testing.T) {
 		for i := 0; i < n; i++ {
 			r := Reg(i)
 			v := f.pushValue(storage{kind: stReg, typ: mtV128, reg: r})
-			f.fregUser[r] = v
+			f.fregUser[r] = f.s.id(v)
 		}
 		return f
 	}
@@ -895,7 +896,7 @@ func TestSIMDShiftLowering(t *testing.T) {
 	newShiftFn := func() *fn {
 		f := &fn{a: &a64.Asm{}, s: newStack()}
 		v := f.pushValue(storage{kind: stReg, typ: mtV128, reg: X0})
-		f.fregUser[X0] = v
+		f.fregUser[X0] = f.s.id(v)
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: 65})
 		return f
 	}
@@ -993,7 +994,7 @@ func TestMemoryCopyLowering(t *testing.T) {
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 0}) // dst
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 0}) // src
 	n := f.pushValue(storage{kind: stReg, typ: mtI32, reg: X0})
-	f.regUser[X0] = n
+	f.regUser[X0] = f.s.id(n)
 	if err := f.memoryCopy(wasm.NewReader([]byte{0, 0})); err != nil {
 		t.Fatal(err)
 	}
@@ -1012,7 +1013,7 @@ func TestMemoryFillLowering(t *testing.T) {
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 0})    // dst
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 0x5a}) // fill byte
 	n := f.pushValue(storage{kind: stReg, typ: mtI32, reg: X0})
-	f.regUser[X0] = n
+	f.regUser[X0] = f.s.id(n)
 	if err := f.memoryFill(wasm.NewReader([]byte{0})); err != nil {
 		t.Fatal(err)
 	}

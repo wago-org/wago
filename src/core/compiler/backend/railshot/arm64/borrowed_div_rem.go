@@ -38,7 +38,7 @@ func (f *fn) condenseBorrowedDivRem(node *elem, dest Reg) Reg {
 	dividend, dividendOwned := f.readDivRemOperand(left, dest)
 	f.pinned = f.pinned.add(dividend)
 
-	if right == f.guardedNonzeroDivisor {
+	if right == f.s.node(f.guardedNonzeroDivisor) {
 		f.stats.peep("guarded-div-rem")
 	} else if f.inlineTailLoopFrame != 0 && right.st.valueFacts().has(factNonZero) {
 		f.stats.peep("inline-divisor-known-nonzero")

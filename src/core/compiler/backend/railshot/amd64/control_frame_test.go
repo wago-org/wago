@@ -266,7 +266,7 @@ func TestLogicalOperandDepthCounterAMD64(t *testing.T) {
 	node := f.s.alloc()
 	node.setElemKind(ekDeferred)
 	node.setValueType(mtI64)
-	node.arg0, node.arg1 = left, right
+	node.setChildren(f.s.id(left), f.s.id(right))
 	f.s.pushDeferred(node)
 	if got := f.depth(); got != 1 {
 		t.Fatalf("binary expression depth = %d, want 1", got)
@@ -465,7 +465,8 @@ func TestPushCtrlReusesMergeSlotAtDepth(t *testing.T) {
 }
 
 func TestGCRootFlagsAvoidsAllFalseBacking(t *testing.T) {
-	roots := []*elem{testValueElem(storage{}), testDeferredElem(opNone, mtNone, nil, nil), testValueElem(storage{})}
+	s := newStack()
+	roots := []*elem{s.testValueElem(storage{}), s.testDeferredElem(opNone, mtNone, nil, nil), s.testValueElem(storage{})}
 	if got := gcRootFlags(roots); got != nil {
 		t.Fatalf("all-false roots = %v, want nil", got)
 	}
@@ -597,7 +598,7 @@ func TestBlockEntryFlushesDeferredOrLargePrefixesAMD64(t *testing.T) {
 			f.m = &wasm.Module{Types: []wasm.RecType{{SubTypes: []wasm.SubType{{Final: true, Comp: wasm.CompType{Kind: wasm.CompFunc, Params: []wasm.ValType{wasm.I32}}}}}}}
 			depth := 33
 			if deferred {
-				f.pushValue(storage{kind: stSlot, typ: mtI32, slot: 8})
+				f.pushValue(storage{kind: stSlot, typ: mtI32, aux: 8})
 				f.pushValue(storage{kind: stConst, typ: mtI32, cval: 5})
 				f.pushBinOp(opAdd, mtI32)
 				if !f.s.back().isDeferred() {

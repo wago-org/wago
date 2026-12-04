@@ -265,47 +265,50 @@ func TestAssociativeTreeCoverRestoresRepeatedDestinationPin(t *testing.T) {
 }
 
 func TestTreeAccumulatorSafety(t *testing.T) {
+	s := newStack()
 	leaf := func(kind storageKind) *elem {
-		return testValueElem(storage{kind: kind, typ: mtI32})
+		return s.testValueElem(storage{kind: kind, typ: mtI32})
 	}
-	constantShift := testDeferredElem(opShl, mtI32, leaf(stReg), leaf(stConst))
-	if !treeAccumulatorSafe(constantShift) {
+	constantShift := s.testDeferredElem(opShl, mtI32, leaf(stReg), leaf(stConst))
+	if !s.treeAccumulatorSafe(constantShift) {
 		t.Fatal("constant shift should honor a live accumulator")
 	}
-	variableShift := testDeferredElem(opShl, mtI32, leaf(stReg), leaf(stReg))
-	if treeAccumulatorSafe(variableShift) {
+	variableShift := s.testDeferredElem(opShl, mtI32, leaf(stReg), leaf(stReg))
+	if s.treeAccumulatorSafe(variableShift) {
 		t.Fatal("variable shift can evict an RCX accumulator")
 	}
 }
 
 func TestTreeRegReplaceable(t *testing.T) {
+	s := newStack()
 	borrowed := testValueElem(storage{kind: stLocalReg, reg: RAX})
 	owned := testValueElem(storage{kind: stReg, reg: RAX})
 	other := testValueElem(storage{kind: stReg, reg: RCX})
-	if !treeRegReplaceable(borrowed, RAX) {
+	if !s.treeRegReplaceable(borrowed, RAX) {
 		t.Fatal("borrowed local register should be replaceable")
 	}
-	if treeRegReplaceable(owned, RAX) {
+	if s.treeRegReplaceable(owned, RAX) {
 		t.Fatal("owned register must preserve allocator ownership")
 	}
-	if !treeRegReplaceable(other, RAX) {
+	if !s.treeRegReplaceable(other, RAX) {
 		t.Fatal("unrelated owned register should not block replacement")
 	}
 }
 
 func TestAssociativeSumPressureAdmission(t *testing.T) {
+	s := newStack()
 	enableAssociativeAddTree(t)
-	leaf := func(r Reg) *elem { return testValueElem(storage{kind: stReg, typ: mtI32, reg: r}) }
+	leaf := func(r Reg) *elem { return s.testValueElem(storage{kind: stReg, typ: mtI32, reg: r}) }
 	node := func(a, b *elem) *elem {
-		e := testDeferredElem(opAdd, mtI32, a, b)
-		labelDeferredNode(e)
+		e := s.testDeferredElem(opAdd, mtI32, a, b)
+		s.labelDeferredNode(e)
 		return e
 	}
 	root := node(node(leaf(R8), leaf(R9)), node(leaf(R10), leaf(R11)))
-	if got := treeRegisterNeed(root); got != 3 {
+	if got := s.treeRegisterNeed(root); got != 3 {
 		t.Fatalf("register need=%d, want 3", got)
 	}
-	f := &fn{policy: currentCodegenPolicy()}
+	f := &fn{s: s, policy: currentCodegenPolicy()}
 	if got := f.tryAssociativeTree(root, regNone); got != regNone {
 		t.Fatalf("low-pressure sum was flattened into register %v", got)
 	}

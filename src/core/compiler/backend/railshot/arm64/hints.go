@@ -10,9 +10,11 @@
 package arm64
 
 import (
+	"math/bits"
 	"os"
 	"unsafe"
 
+	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
@@ -501,10 +503,11 @@ func markGlobalEligible(accum *shared.GlobalHintAccumulator, idx uint32) {
 }
 
 type globalEligibilityTracker struct {
-	marks   []uint32
-	epoch   uint32
-	globals []uint32
-	frames  []globalEligibilityFrame
+	marks    []uint32
+	nGlobals int
+	epoch    uint32
+	globals  []uint32
+	frames   []globalEligibilityFrame
 }
 
 type globalEligibilityFrame struct {
@@ -513,7 +516,7 @@ type globalEligibilityFrame struct {
 }
 
 func newGlobalEligibilityTracker(nGlobals int) globalEligibilityTracker {
-	return globalEligibilityTracker{marks: make([]uint32, nGlobals)}
+	return globalEligibilityTracker{nGlobals: nGlobals}
 }
 
 func (t *globalEligibilityTracker) reset() {
@@ -522,6 +525,9 @@ func (t *globalEligibilityTracker) reset() {
 }
 
 func (t *globalEligibilityTracker) push() int {
+	if len(t.marks) == 0 && t.nGlobals != 0 {
+		t.marks = make([]uint32, t.nGlobals)
+	}
 	t.epoch++
 	if t.epoch == 0 {
 		for i := range t.marks {
@@ -1000,7 +1006,7 @@ func (s *byteBodyScanner) scanBodyBytesIntoModule(body []byte, localDeclBytes ui
 	} else {
 		cached = wasm.NewModuleInstructionClassifier(m, true)
 	}
-	*s = byteBodyScanner{r: byteScanReader{Reader: r}, exprParents: s.exprParents[:0], h: h, nLocals: nLocals, nGlobals: nGlobals, selfIdx: selfIdx, localDeclBytes: localDeclBytes, branchHints: branchHints, elig: elig, globalHints: globalHints, m: m, classifier: cached, moduleHints: moduleHints, parallelCalls: parallelCalls, importedFuncs: importedFuncs, entryPrefix: true, collectLoopIntConsts: collectLoopIntConsts, collectLoopMemoryBases: collectLoopMemoryBases}
+	*s = byteBodyScanner{r: byteScanReader{Reader: r}, exprParentOverflow: s.exprParentOverflow, h: h, nLocals: nLocals, nGlobals: nGlobals, selfIdx: selfIdx, localDeclBytes: localDeclBytes, branchHints: branchHints, elig: elig, globalHints: globalHints, m: m, classifier: cached, moduleHints: moduleHints, parallelCalls: parallelCalls, importedFuncs: importedFuncs, entryPrefix: true, collectLoopIntConsts: collectLoopIntConsts, collectLoopMemoryBases: collectLoopMemoryBases}
 	called, term, err := s.scanExpr()
 	if err != nil {
 		return s.h, err
@@ -1044,7 +1050,7 @@ func (c *loopIntConstCandidate) addScore(score uint64) {
 }
 
 type byteBodyScanner struct {
-	exprParents            []hintExprParent
+	exprParentOverflow     []hintExprParent
 	r                      byteScanReader
 	h                      funcHintView
 	nLocals                int
@@ -1227,7 +1233,7 @@ func (s *byteBodyScanner) notePhysicalEvent(op byte, depth int) {
 		kind = shared.LocalEventEnd
 	case 0x08, 0x09, 0x0a, 0x0c, 0x0d, 0x0e, 0x0f:
 		kind = shared.LocalEventBranch
-	case 0x10, 0x11, 0x12, 0x13, 0x14, 0x15:
+	case 0x10, 0x11, 0x12, 0x13:
 		kind = shared.LocalEventCall
 	case 0x24, 0x26, 0x40:
 		kind = shared.LocalEventInvalidate
@@ -1242,17 +1248,29 @@ func (s *byteBodyScanner) notePhysicalEvent(op byte, depth int) {
 // hintExprParent holds the state needed to resume an expression after a nested
 // block, loop or conditional. Deep Wasm nesting must not grow the host stack.
 type hintExprParent struct {
-	pathWeight  uint32 // weightedBranchPath caps path weights at 1 << 20
-	elseWeight  uint32
-	prevIndex   uint32
-	prevOp      byte
-	op          byte
-	hasCall     bool
-	elsePending bool
+	pathWeight           uint32 // weightedBranchPath caps path weights at 1 << 20
+	elseWeightOrLoopMask uint32 // else weight or saved enclosing-loop globals
+	prevIndex            uint32
+	prevOp               byte
+	op                   byte
+	hasCall              bool
+	elsePending          bool
+}
+
+const inlineHintExprDepth = 8
+
+func (s *byteBodyScanner) expressionParent(inline *[inlineHintExprDepth]hintExprParent, depth int) *hintExprParent {
+	if depth < len(inline) {
+		return &inline[depth]
+	}
+	return &s.exprParentOverflow[depth-len(inline)]
 }
 
 func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
+	var inlineParents [inlineHintExprDepth]hintExprParent
 	depth, loopDepth := 0, 0
+	useLoopMask := s.nGlobals <= 32
+	var loopGlobals uint32
 	pathWeight, hotnessWeight := int64(1), loopWeight(0)
 	subHasCall := false
 	var prevOp, prevPrevOp byte
@@ -1279,18 +1297,26 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 			if depth == 0 {
 				return subHasCall, op, nil
 			}
-			parent := s.exprParents[depth-1]
+			parent := *s.expressionParent(&inlineParents, depth-1)
 			if parent.op == 0x03 {
-				if !subHasCall {
-					for _, g := range s.elig.globalsIn(loopDepth - 1) {
-						markGlobalEligible(s.globalHints, g)
+				if useLoopMask {
+					if !subHasCall {
+						for mask := loopGlobals; mask != 0; mask &= mask - 1 {
+							markGlobalEligible(s.globalHints, uint32(bits.TrailingZeros32(mask)))
+						}
 					}
+					loopGlobals = parent.elseWeightOrLoopMask
+				} else {
+					if !subHasCall {
+						for _, g := range s.elig.globalsIn(loopDepth - 1) {
+							markGlobalEligible(s.globalHints, g)
+						}
+					}
+					s.elig.pop(loopDepth - 1)
 				}
-				s.elig.pop(loopDepth - 1)
 				loopDepth--
 			}
 			depth--
-			s.exprParents = s.exprParents[:depth]
 			pathWeight = int64(parent.pathWeight)
 			hotnessWeight = pathWeight * loopWeight(loopDepth)
 			subHasCall = subHasCall || parent.hasCall
@@ -1300,13 +1326,16 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 		case 0x05: // else
 			s.h.flags.set(hintHasControlFlow)
 			s.entryPrefix = false
-			if depth == 0 || !s.exprParents[depth-1].elsePending {
+			if depth == 0 {
 				return true, op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
 			}
-			parent := &s.exprParents[depth-1]
+			parent := s.expressionParent(&inlineParents, depth-1)
+			if !parent.elsePending {
+				return true, op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+			}
 			parent.elsePending = false
 			parent.hasCall = parent.hasCall || subHasCall
-			pathWeight = int64(parent.elseWeight)
+			pathWeight = int64(parent.elseWeightOrLoopMask)
 			hotnessWeight = pathWeight * loopWeight(loopDepth)
 			subHasCall = false
 			prevOp, prevPrevOp, prevIndex, prevPrevIndex = 0, 0, 0, 0
@@ -1334,25 +1363,34 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 			switch op {
 			case 0x03:
 				s.h.flags.set(hintHasLoop)
-				// Eligibility frames and byte-scanner loop depth grow
-				// and shrink together, so the active frame is depth-1.
-				s.elig.push()
+				if useLoopMask {
+					parent.elseWeightOrLoopMask = loopGlobals
+					loopGlobals = 0
+				} else {
+					s.elig.push()
+				}
 				loopDepth++
 			case 0x04:
 				parent.elsePending = true
-				parent.elseWeight = uint32(pathWeight)
+				parent.elseWeightOrLoopMask = uint32(pathWeight)
 				if likely, ok := s.branchHintAt(opOffset); ok {
 					if likely {
 						pathWeight = weightedBranchPath(pathWeight)
 					} else {
-						parent.elseWeight = uint32(weightedBranchPath(pathWeight))
+						parent.elseWeightOrLoopMask = uint32(weightedBranchPath(pathWeight))
 					}
 				}
 			}
 			if depth == 20000 {
 				return true, 0, s.r.err(wasm.ErrInstructionNestingLimitExceeded, s.r.off())
 			}
-			s.exprParents = append(s.exprParents, parent)
+			if depth < len(inlineParents) {
+				inlineParents[depth] = parent
+			} else if slot := depth - len(inlineParents); slot < len(s.exprParentOverflow) {
+				s.exprParentOverflow[slot] = parent
+			} else {
+				s.exprParentOverflow = append(s.exprParentOverflow, parent)
+			}
 			depth++
 			hotnessWeight = pathWeight * loopWeight(loopDepth)
 			subHasCall = false
@@ -1392,14 +1430,16 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 			}
 			subHasCall = true
 		case 0x14, 0x15: // call_ref, return_call_ref
+			if buildfeatures.TypedFunctionReferences == 0 || buildfeatures.TailCall == 0 && op == 0x15 {
+				return true, 0, wasm.SkipInstructionImmediate(&s.r.Reader, op)
+			}
+			s.h.noteBoundaryEvent(shared.LocalEventCall, depth)
 			if _, err := s.r.U32(); err != nil {
 				return true, 0, err
 			}
 			s.h.flags.set(hintHasCall)
 			s.h.flags.set(hintHasNonDirectCall)
-			if op == 0x14 || op == 0x15 {
-				s.h.markUnsupportedDynamicCall()
-			}
+			s.h.markUnsupportedDynamicCall()
 			if loopDepth != 0 {
 				s.h.flags.set(hintHasLoopCall)
 			}
@@ -1453,7 +1493,13 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 				} else {
 					addGlobalHotness(s.globalHints, idx, hotnessWeight)
 				}
-				s.elig.add(loopDepth-1, idx)
+				if useLoopMask {
+					if loopDepth != 0 {
+						loopGlobals |= uint32(1) << idx
+					}
+				} else {
+					s.elig.add(loopDepth-1, idx)
+				}
 			}
 		case 0x41, 0x42: // i32.const, i64.const
 			var bits int64

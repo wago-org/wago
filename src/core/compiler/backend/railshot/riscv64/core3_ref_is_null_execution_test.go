@@ -171,9 +171,9 @@ func TestCore3RefIsNullExecutionBackendCheckpoint(t *testing.T) {
 		t.Fatalf("exact backend checkpoint witness: functions=%t calls=%t control=%t entries=%d", image.NativeReferenceFunctions, image.NativeReferenceCalls, image.NativeReferenceControl, len(image.Entry))
 	}
 	wantEntries := []int{0, 576, 1200, 1824, 2448, 3120, 4000, 6128, 6960, 7920}
-	wantCodeSHA := [32]byte{0xb7, 0x0c, 0x68, 0x57, 0x59, 0xc1, 0xfe, 0x72, 0x23, 0xd8, 0x07, 0x16, 0x7d, 0x4b, 0xe8, 0xc8, 0x33, 0xf8, 0x8d, 0x2b, 0x1a, 0x5a, 0xb8, 0x29, 0xfc, 0xbf, 0xff, 0x35, 0x08, 0x09, 0x58, 0x01}
+	wantCodeSHA := [32]byte{0xaf, 0x0f, 0x17, 0x67, 0x92, 0x66, 0xe0, 0xc5, 0x2f, 0x5e, 0xee, 0xd5, 0x3f, 0x84, 0x64, 0x38, 0xcf, 0x9e, 0x7e, 0x7a, 0xd4, 0x5b, 0xb5, 0x72, 0x3a, 0xc9, 0x21, 0x33, 0xe5, 0x8b, 0xc6, 0x13}
 	if len(image.Code) != 8872 || sha256.Sum256(image.Code) != wantCodeSHA || !slices.Equal(image.Entry, wantEntries) || !slices.Equal(image.InternalEntry, wantEntries) {
-		t.Fatal("exact backend code image changed")
+		t.Fatalf("ref.is_null code=%d digest=%x entries=%v/%v", len(image.Code), sha256.Sum256(image.Code), image.Entry, image.InternalEntry)
 	}
 	if err := AdmitProductionSource(core3RefIsNullExecutionSource()); err != nil {
 		t.Fatal("exact qualified source rejected", err)

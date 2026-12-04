@@ -21,8 +21,8 @@ func TestPendingTrapsPreservePureAncestors(t *testing.T) {
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 3})
 	f.pushBinOp(opAdd, mtI32)
 	ancestor := f.s.back()
-	load := f.pushValue(storage{kind: stMemRef, typ: mtI32, reg: R12, idx: 4})
-	argument := f.pushValue(storage{kind: stSlot, typ: mtI32, slot: 0})
+	load := f.pushValue(memRefStorage(R12, 0, 4, false, false, -1))
+	argument := f.pushValue(storage{kind: stSlot, typ: mtI32, aux: 0})
 	f.materializePendingTraps()
 	if !pure.isDeferred() || !ancestor.isDeferred() {
 		t.Fatal("pure expression or ancestor was eagerly materialized")
@@ -30,7 +30,7 @@ func TestPendingTrapsPreservePureAncestors(t *testing.T) {
 	if trapping.isDeferred() || trapping.st.kind != stReg {
 		t.Fatalf("nested div was not materialized: %+v", trapping.st)
 	}
-	if argument.st.kind != stSlot || argument.st.slot != 0 {
+	if argument.st.kind != stSlot || argument.st.aux != 0 {
 		t.Fatal("slot-backed argument changed")
 	}
 	if load.st.kind != stMemRef {
@@ -66,7 +66,7 @@ func TestPartialBarrierRetainsPendingTrap(t *testing.T) {
 func TestPendingEffectPrefixLifecycle(t *testing.T) {
 	f := &fn{a: &encoder.Asm{}, s: newStack(), sc: newScratch()}
 	first := f.pushValue(storage{kind: stConst, typ: mtI32, cval: 1})
-	load := f.pushValue(storage{kind: stMemRef, typ: mtI32, reg: R12, idx: 4})
+	load := f.pushValue(memRefStorage(R12, 0, 4, false, false, -1))
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 7})
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 3})
 	f.pushBinOp(opDivU, mtI32)
@@ -98,14 +98,14 @@ func TestPendingEffectPrefixLifecycle(t *testing.T) {
 	if !f.s.pendingPrefixLoads {
 		t.Fatal("trap-only barrier lost a load-free prefix proof")
 	}
-	prev := last.prev
+	prev := f.s.prev(last)
 	f.erase(last)
 	if f.s.pendingPrefix != prev {
 		t.Fatal("erasing the prefix cursor did not rewind it")
 	}
 	// An in-place replacement can add an effect before the old cursor.
 	f.guardMode = true
-	f.replaceStorage(first, storage{kind: stMemRef, typ: mtI32, reg: R13, idx: 4})
+	f.replaceStorage(first, memRefStorage(R13, 0, 4, false, false, -1))
 	if f.s.pendingPrefix != nil {
 		t.Fatal("load replacement did not invalidate the prefix")
 	}

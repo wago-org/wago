@@ -21,12 +21,15 @@ func TestControlIntervalAddressAvoidsFixedRegisters(t *testing.T) {
 		}
 	}
 	reserved := f.reserved
-	load := f.pushValue(memRefStorage(R12, 7, 4, false, false, 0))
+	load := f.pushValue(memRefStorage(R12, -7, 2, true, false, 0))
 	if got := f.detachControlIntervalAddresses(); got != maskOf(R8) {
 		t.Fatalf("carrier mask = %#x, want R8", got)
 	}
 	if load.st.kind != stMemRef || load.st.reg != R8 || load.st.memBorrow() != -1 || f.regUser[R8] != load {
 		t.Fatalf("address ownership was not transferred: %+v", load.st)
+	}
+	if load.st.memDisp() != -7 || load.st.memSize() != 2 || !load.st.memSigned() {
+		t.Fatalf("transferred address lost load metadata: %+v", load.st)
 	}
 	if f.reserved != reserved {
 		t.Fatal("address detachment changed caller reservations")

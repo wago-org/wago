@@ -38,21 +38,11 @@ type OwnedBodySource struct {
 	consumed bool
 }
 
-func normalizedBodyLimits(l ValidationLimits) ValidationLimits {
-	if l.MaxFunctionLocals == 0 {
-		l.MaxFunctionLocals = DefaultMaxFunctionLocals
-	}
-	if l.MaxMemoriesPerModule == 0 {
-		l.MaxMemoriesPerModule = DefaultMaxMemoriesPerModule
-	}
-	return l
-}
-
 func NewOwnedBodySource(m *Module, features ValidationFeatures, workers int, limits ValidationLimits) (*OwnedBodySource, error) {
 	if m == nil {
 		return nil, &ValidationError{Code: ErrTypeMismatch, Func: -1, Detail: "nil module"}
 	}
-	s := &OwnedBodySource{source: cloneBodyEditModule(m), features: features, limits: normalizedBodyLimits(limits)}
+	s := &OwnedBodySource{source: cloneBodyEditModule(m), features: features, limits: normalizedValidationLimits(limits)}
 	if err := ValidateModuleWithAnalysis(s.source, features, workers, limits, &s.analysis); err != nil {
 		return nil, err
 	}
@@ -124,7 +114,7 @@ func ApplyValidatedBodyEdits(source *Module, analysis *ValidatedModuleAnalysis, 
 	if source == nil || analysis == nil || !analysis.ValidFor(source) {
 		return nil, ValidatedModuleAnalysis{}, ErrInvalidBodyEdit
 	}
-	return applyValidatedBodyEdits(source, *analysis, features, normalizedBodyLimits(limits), edits, features, workers, limits, false)
+	return applyValidatedBodyEdits(source, *analysis, features, normalizedValidationLimits(limits), edits, features, workers, limits, false)
 }
 
 func applyValidatedBodyEdits(source *Module, sourceAnalysis ValidatedModuleAnalysis, sourceFeatures ValidationFeatures, sourceLimits ValidationLimits, edits []BodyEdit, features ValidationFeatures, workers int, limits ValidationLimits, cloneEditedStorage bool) (*Module, ValidatedModuleAnalysis, error) {
@@ -195,7 +185,7 @@ func applyValidatedBodyEdits(source *Module, sourceAnalysis ValidatedModuleAnaly
 		}
 		return &m, a, nil
 	}
-	if len(order) == 0 || !sourceAnalysis.ValidFor(source) || features != sourceFeatures || normalizedBodyLimits(limits) != sourceLimits {
+	if len(order) == 0 || !sourceAnalysis.ValidFor(source) || features != sourceFeatures || normalizedValidationLimits(limits) != sourceLimits {
 		return full()
 	}
 	a := ValidatedModuleAnalysis{module: &m, funcs: cloneBodySlice(sourceAnalysis.funcs)}
@@ -223,6 +213,9 @@ func applyValidatedBodyEdits(source *Module, sourceAnalysis ValidatedModuleAnaly
 	}
 	a.elemStateCount = sourceAnalysis.elemStateCount
 	a.dataStateCount = sourceAnalysis.dataStateCount
+	if sourceAnalysis.ValidatedWithConfig(source, sourceFeatures, sourceLimits) {
+		a.features, a.limits = sourceFeatures, sourceLimits
+	}
 	a.finish()
 	if err := encodeDecls(); err != nil {
 		return nil, ValidatedModuleAnalysis{}, err

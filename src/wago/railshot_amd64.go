@@ -34,6 +34,7 @@ func railshotCurrentOptKnobSnapshot() railshotOptimizationSnapshot {
 func railshotSetOptKnob(name string, on bool) bool { return railshot.SetOptKnob(name, on) }
 
 func railshotCompileModuleWith(m *wasm.Module, opts railshotCompileOptions) (*railshotCompiledModule, error) {
+	opts.MapDeferredCode = compilerCodeStaging
 	features, ok := cachedAMD64CPUFeatures()
 	if !ok {
 		return nil, fmt.Errorf("amd64: CPU capability detection failed")

@@ -48,7 +48,7 @@ func (s *ScalarState) CompileScalarWithSources(code []byte, summary ScalarSummar
 		s.sources = nil
 		s.target, s.regs = nil, nil
 	}()
-	return s.compileScalar(code, summary, localWide, nParams, target)
+	return s.CompileScalar(code, summary, localWide, nParams, target)
 }
 
 func (s *ScalarState) sourceAdd(id scalarID, kind ScalarLocation) {

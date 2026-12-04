@@ -20,6 +20,12 @@ func (v *moduleValidator) subtypeByTypeIdxWithRecGroup(idx TypeIdx) (*SubType, i
 }
 
 func (v *moduleValidator) subtypeByFlatTypeIdx(idx int) (*SubType, int, bool) {
+	if v.plainFunctionTypes {
+		if uint(idx) >= uint(len(v.m.Types)) {
+			return nil, 0, false
+		}
+		return &v.m.Types[idx].SubTypes[0], idx, true
+	}
 	v.ensureTypeIndex()
 	if idx < 0 || idx >= len(v.flatSubTypes) {
 		return nil, 0, false
@@ -114,6 +120,27 @@ func (v *moduleValidator) flatTypeIdxInRecGroup(idx TypeIdx, recGroup int) (int,
 	}
 	v.ensureTypeIndex()
 	return v.typeGroupBases[recGroup] + int(idx.Index), true
+}
+
+func (v *moduleValidator) validateDeclaredSubtype(st *SubType, gi, si int) error {
+	if len(st.Supers) > 1 {
+		return v.err(ErrTypeMismatch, "multiple supertypes")
+	}
+	for _, sup := range st.Supers {
+		if !v.validTypeIdxInRecGroup(sup, gi) {
+			return v.err(ErrUnknownType, "supertype")
+		}
+		if sup.Rec && sup.Index >= uint32(si) {
+			return v.err(ErrTypeMismatch, "supertype must precede subtype")
+		}
+	}
+	if describes, present := st.Metadata.Describes.Get(); present && !v.validTypeIdxInRecGroup(describes, gi) {
+		return v.err(ErrUnknownType, "describes")
+	}
+	if descriptor, present := st.Metadata.Descriptor.Get(); present && !v.validTypeIdxInRecGroup(descriptor, gi) {
+		return v.err(ErrUnknownType, "descriptor")
+	}
+	return nil
 }
 
 func (v *moduleValidator) validateSubtypeMetadata() error {
@@ -427,6 +454,12 @@ func (v *moduleValidator) compTypeFromTypeIdx(idx TypeIdx) (*CompType, bool) {
 func (v *moduleValidator) resolvedCompType(idx TypeIdx) (*CompType, bool) {
 	if idx.Rec {
 		return nil, false
+	}
+	if v.plainFunctionTypes {
+		if uint64(idx.Index) >= uint64(len(v.m.Types)) {
+			return nil, false
+		}
+		return &v.m.Types[idx.Index].SubTypes[0].Comp, true
 	}
 	if e, hit := v.compCache[idx.Index]; hit {
 		return e.ct, e.ok

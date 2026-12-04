@@ -11,11 +11,11 @@ import (
 
 func TestStageFlushSpills(t *testing.T) {
 	f := fn{a: &encoder.Asm{B: make([]byte, 0, 128)}, s: newStack(), spillFloor: 4, maxSpill: 11}
-	vector := f.pushValue(storage{kind: stSlot, typ: mtV128, slot: 3})
-	high := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 10})
-	left := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 0})
+	vector := f.pushValue(storage{kind: stSlot, typ: mtV128, aux: 3})
+	high := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 10})
+	left := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 0})
 	f.setStackGCRoot(left, true)
-	right := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 1})
+	right := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 1})
 	f.pushBinOp(opAdd, mtI64)
 	deferred := f.s.back()
 	live := f.pushReg(RAX, mtI64)
@@ -39,7 +39,7 @@ func TestStageFlushSpills(t *testing.T) {
 	for i, e := range values {
 		want := original[i]
 		if i < len(wantSlots) {
-			want.slot = wantSlots[i]
+			want.aux = wantSlots[i]
 		}
 		if e.st != want {
 			t.Fatalf("value %d storage = %+v, want %+v", i, e.st, want)
@@ -60,16 +60,16 @@ func TestStageFlushSpills(t *testing.T) {
 
 func TestStageFlushCanonicalSlots(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack(), spillFloor: 3, maxSpill: 3}
-	scalar := f.pushValue(storage{kind: stSlot, typ: mtF64, slot: 0})
-	vector := f.pushValue(storage{kind: stSlot, typ: mtV128, slot: 1})
+	scalar := f.pushValue(storage{kind: stSlot, typ: mtF64, aux: 0})
+	vector := f.pushValue(storage{kind: stSlot, typ: mtV128, aux: 1})
 	arg := f.pushValue(storage{kind: stConst, typ: mtI64, cval: 1})
 	f.stageFlushSpills(3, []*elem{scalar, vector})
-	if len(f.a.B) != 0 || f.maxSpill != 3 || scalar.st.slot != 0 || vector.st.slot != 1 {
+	if len(f.a.B) != 0 || f.maxSpill != 3 || scalar.st.aux != 0 || vector.st.aux != 1 {
 		t.Fatal("canonical roots were staged")
 	}
-	arg.st = storage{kind: stSlot, typ: mtI64, slot: 0}
+	arg.st = storage{kind: stSlot, typ: mtI64, aux: 0}
 	f.stageFlushSpills(3, []*elem{scalar, vector})
-	if arg.st.slot != 3 || f.maxSpill != 4 || scalar.st.slot != 0 || vector.st.slot != 1 {
+	if arg.st.aux != 3 || f.maxSpill != 4 || scalar.st.aux != 0 || vector.st.aux != 1 {
 		t.Fatal("overlapping argument was not staged independently")
 	}
 }

@@ -54,31 +54,40 @@ func stageProduction(c *Compiled, deferMapping bool) (*enc.CompiledModule, error
 	if err := admitProductionFunctionABI(c); err != nil {
 		return nil, err
 	}
-	return stageProductionImage(c, deferMapping)
+	return stageProductionImage(c, deferMapping, nil)
 }
 
 // Callers must admit the complete function ABI before allocating an image.
-func stageProductionImage(c *Compiled, deferMapping bool) (*enc.CompiledModule, error) {
+func stageProductionImage(c *Compiled, deferMapping bool, staging *coreruntime.CodeBuffer) (*enc.CompiledModule, error) {
 	if len(c.code) == 0 && len(c.functions) == 0 && c.state.importedFunctions == 0 {
 		// State-only modules have nothing to publish. In particular, do not
 		// create the page-rounded empty code mapping used by imported bridges.
-		return &enc.CompiledModule{}, nil
+		return &enc.CompiledModule{GCHelperUses: c.gcHelperUses, AtomicHelperUses: c.atomicHelperUses}, nil
 	}
 	var err error
 	var image *coreruntime.CodeBuffer
-	if deferMapping {
-		image, err = coreruntime.NewHeapCodeBuffer(len(c.code))
+	if staging != nil {
+		image = staging
+	} else if deferMapping {
+		// The lowering already built a complete heap image. Transfer its
+		// backing storage to the deferred owner without duplicating the code.
+		image, err = coreruntime.NewHeapCodeBuffer(0)
+		if err == nil {
+			image.AdoptHeapImage(c.code)
+		}
 	} else {
 		image, err = coreruntime.NewCodeBuffer(len(c.code))
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := image.Append(c.code); err != nil {
-		if cleanup := image.Close(); cleanup != nil {
-			return &enc.CompiledModule{CodeImage: image}, errors.Join(err, cleanup)
+	if !deferMapping {
+		if err := image.Append(c.code); err != nil {
+			if cleanup := image.Close(); cleanup != nil {
+				return &enc.CompiledModule{CodeImage: image}, errors.Join(err, cleanup)
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	entries, internal := shared.ModuleEntries(len(c.functions))
 	var direct, bounded []uint64
@@ -96,5 +105,5 @@ func stageProductionImage(c *Compiled, deferMapping bool) (*enc.CompiledModule, 
 			}
 		}
 	}
-	return &enc.CompiledModule{Code: image.Bytes(), CodeImage: image, Entry: entries, InternalEntry: internal, DirectPrepared: direct, DirectPreparedBounded: bounded}, nil
+	return &enc.CompiledModule{GCHelperUses: c.gcHelperUses, AtomicHelperUses: c.atomicHelperUses, Code: image.Bytes(), CodeImage: image, Entry: entries, InternalEntry: internal, DirectPrepared: direct, DirectPreparedBounded: bounded}, nil
 }

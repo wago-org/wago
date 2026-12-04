@@ -182,6 +182,13 @@ func TestSWARProductionSelectionUsesInstructionGrammar(t *testing.T) {
 		if err != nil || selected {
 			t.Fatal("SIMD prefix inside scalar immediate selected SWAR", err)
 		}
+		var analysis wasm.ValidatedModuleAnalysis
+		if err := wasm.ValidateModuleWithAnalysis(m, wasm.ValidationFeatures{}, 1, wasm.ValidationLimits{}, &analysis); err != nil {
+			t.Fatal(err)
+		}
+		if selected, err := UsesSWARWithAnalysis(m, &analysis); err != nil || selected {
+			t.Fatal("validated scalar body selected SWAR", err)
+		}
 		image, err := CompileModuleWith(m, CompileOptions{DeferCodeMapping: true, Interruptible: true})
 		if err != nil || image == nil {
 			t.Fatal("scalar129locals lost admission", err)
@@ -220,12 +227,16 @@ func TestSWARProductionSelectionIncludesInlineVectorTypes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := wasm.ValidateModule(m); err != nil {
+		var analysis wasm.ValidatedModuleAnalysis
+		if err := wasm.ValidateModuleWithAnalysis(m, wasm.ValidationFeatures{}, 1, wasm.ValidationLimits{}, &analysis); err != nil {
 			t.Fatal("normally valid inline vector type", err)
 		}
 		selected, err := moduleUsesSWAR(m)
 		if err != nil || !selected {
 			t.Fatal("inline vector type not selected", body, err)
+		}
+		if selected, err := UsesSWARWithAnalysis(m, &analysis); err != nil || !selected {
+			t.Fatal("validated inline vector type not selected", body, err)
 		}
 		image, err := CompileModuleWith(m, CompileOptions{DeferCodeMapping: true, Interruptible: true})
 		if err != nil || image == nil {

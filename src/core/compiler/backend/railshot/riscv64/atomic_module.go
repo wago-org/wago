@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_no_threads
 
 package riscv64
 
@@ -13,13 +13,27 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	enc "github.com/wago-org/wago/src/core/encoder/riscv64"
+	coreruntime "github.com/wago-org/wago/src/core/runtime"
 )
 
-func atomicHelperSlots(m *wasm.Module) int {
+func atomicHelperSlots(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis) int {
 	if m == nil || m.MemCount() == 0 {
 		return 0
 	}
 	threaded := moduleThreadedMemory(m)
+	if analysis.ValidFor(m) {
+		flags := analysis.Flags()
+		switch {
+		case flags&wasm.ValidatedFuncUsesAtomicWaitTimeout != 0:
+			return 4
+		case flags&wasm.ValidatedFuncUsesAtomicWait != 0:
+			return 3
+		case threaded && flags&wasm.ValidatedFuncUsesMemoryGrow != 0:
+			return 1
+		default:
+			return 0
+		}
+	}
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	slots := 0
 	for i := range m.Code {
@@ -50,7 +64,8 @@ func atomicHelperSlots(m *wasm.Module) int {
 
 // Preserve existing images when no atomic helpers are present. Each of the
 // returning helpers has one checked synchronous bridge per image.
-func appendAtomicHelpers(code []byte, calls []directCall) ([]byte, error) {
+func appendAtomicHelpers(staging *coreruntime.CodeBuffer, code []byte, calls []directCall) ([]byte, uint8, error) {
+	var uses uint8
 	var entries [4]int
 	for i := range entries {
 		entries[i] = -1
@@ -61,7 +76,7 @@ func appendAtomicHelpers(code []byte, calls []directCall) ([]byte, error) {
 		}
 		helper := call.atomicHelper &^ shared.AtomicWaitDispatchBit
 		if call.atomicHelper&shared.AtomicWaitDispatchBit == 0 || helper >= uint32(len(entries)) {
-			return nil, unsupported("atomic helper dispatch identity")
+			return nil, 0, unsupported("atomic helper dispatch identity")
 		}
 		if entries[helper] >= 0 {
 			continue
@@ -75,13 +90,15 @@ func appendAtomicHelpers(code []byte, calls []directCall) ([]byte, error) {
 		padding := (-len(code)) & 15
 		stub := HostIndirectOwnedSyncThunk(call.atomicHelper, slots, 1)
 		if len(stub) == 0 || len(stub)+padding > MaxCodeBytes-len(code) {
-			return nil, unsupported("atomic helper image bound")
+			return nil, 0, unsupported("atomic helper image bound")
 		}
-		for ; padding > 0; padding -= 4 {
-			code = append(code, 0x13, 0, 0, 0)
+		entries[helper] = len(code) + padding
+		var err error
+		code, err = appendModuleCode(staging, code, stub, padding)
+		if err != nil {
+			return nil, 0, err
 		}
-		entries[helper] = len(code)
-		code = append(code, stub...)
+		uses |= 1 << helper
 	}
 	image := enc.Asm{B: code}
 	for _, call := range calls {
@@ -90,10 +107,10 @@ func appendAtomicHelpers(code []byte, calls []directCall) ([]byte, error) {
 		}
 		target := entries[call.atomicHelper&^shared.AtomicWaitDispatchBit]
 		if err := image.PatchLong(call.site, int64(target)); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
-	return code, nil
+	return code, uses, nil
 }
 
 func moduleThreadedMemory(m *wasm.Module) bool {

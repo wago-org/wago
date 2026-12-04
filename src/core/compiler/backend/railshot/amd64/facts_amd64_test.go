@@ -10,10 +10,10 @@ import (
 )
 
 func TestValueFactsAndRootsFitCompactStorageAMD64(t *testing.T) {
-	if got, want := unsafe.Sizeof(storage{}), uintptr(24); got != want {
+	if got, want := unsafe.Sizeof(storage{}), uintptr(16); got != want {
 		t.Fatalf("storage size = %d, want %d", got, want)
 	}
-	if got, want := unsafe.Sizeof(elem{}), uintptr(56); got != want {
+	if got, want := unsafe.Sizeof(elem{}), uintptr(24); got != want {
 		t.Fatalf("elem size = %d, want %d", got, want)
 	}
 	// The pending-effect prefix and its load-mode flag add 16 bytes per
@@ -159,8 +159,8 @@ func TestSignedI32LoadCarriesUpperZeroFactAMD64(t *testing.T) {
 
 func TestCompareCarriesBooleanFactAMD64(t *testing.T) {
 	f := fn{s: newStack(), policy: currentCodegenPolicy()}
-	f.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: 0})
-	f.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: 1})
+	f.pushValue(storage{kind: stLocalRef, typ: mtI32, aux: 0})
+	f.pushValue(storage{kind: stLocalRef, typ: mtI32, aux: 1})
 	f.pushBinOp(opLtU, mtI32)
 	if got := f.s.back().st.valueFacts(); !got.has(factUpper32Zero | factBoolean) {
 		t.Fatalf("compare facts = %#x, want upper-zero and boolean", got)

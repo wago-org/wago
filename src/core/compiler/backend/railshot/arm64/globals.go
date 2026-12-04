@@ -120,7 +120,7 @@ func (f *fn) globalGetIndex(x uint32) error {
 		} else if wasm.EqualValType(gtv, wasm.F64) {
 			typ = mtF64
 		}
-		f.pushValue(storage{kind: stGlobReg, typ: typ, reg: reg, idx: x})
+		f.pushValue(storage{kind: stGlobReg, typ: typ, reg: reg, aux: x})
 		return nil
 	}
 	cell := f.globalCellPtr(x) // cached, pinned — read the value into a separate reg
@@ -151,7 +151,7 @@ func (f *fn) globalGetIndex(x uint32) error {
 		f.a.LdrQ(xmm, cell, 0)
 		f.pushVReg(xmm)
 	default:
-		return fmt.Errorf("arm64: global.get type %s not yet supported (global %d)", gtv, x)
+		return fmt.Errorf("arm64: global.get type %s not yet supported (global %d)", gtv.String(), x)
 	}
 	return nil
 }
@@ -170,7 +170,7 @@ func (f *fn) realizeGlobalRefs(x uint32, skipFrom *elem) {
 		}
 		next := f.s.next(e)
 		switch {
-		case e.elemKind() == ekValue && e.st.kind == stGlobReg && e.st.idx == x:
+		case e.elemKind() == ekValue && e.st.kind == stGlobReg && e.st.aux == x:
 			f.materializeByType(e)
 		case e.elemKind() == ekDeferred && subtreeRefsGlobal(f.s, e, x):
 			f.condense(e, regNone)
@@ -186,7 +186,7 @@ func subtreeRefsGlobal(s *stack, e *elem, x uint32) bool {
 		return false
 	}
 	if e.elemKind() == ekValue {
-		return e.st.kind == stGlobReg && e.st.idx == x
+		return e.st.kind == stGlobReg && e.st.aux == x
 	}
 	if e.elemKind() == ekDeferred {
 		return subtreeRefsGlobal(s, s.arg0(e), x) || subtreeRefsGlobal(s, s.arg1(e), x)
@@ -281,7 +281,7 @@ func (f *fn) globalSetIndex(x uint32) error {
 	default:
 		f.pinned = f.pinned.remove(rg)
 		f.release(rg)
-		return fmt.Errorf("arm64: global.set type %s not yet supported (global %d)", gtv, x)
+		return fmt.Errorf("arm64: global.set type %s not yet supported (global %d)", gtv.String(), x)
 	}
 	f.pinned = f.pinned.remove(rg)
 	f.release(rg)

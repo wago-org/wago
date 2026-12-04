@@ -18,7 +18,7 @@ import (
 // Reuse one prepared continuation for the whole call. Callbacks still run on
 // the Go stack between native segments, with their ordinary panic and GC paths.
 func (e *Engine) tryInlinePreparedHostContext(p *PreparedHostScalarCall, context unsafe.Pointer, fixed FixedScalarHostContextCall, integer bool) (bool, error) {
-	if !integer {
+	if !tinygoPreparedIntForImage || !integer {
 		return false, nil
 	}
 	// The integer certificate excludes guest FP/SIMD register use, so the

@@ -79,7 +79,7 @@ func (f *fn) reserveLoopIntConsts(h *funcHintView, scoped, callSafe bool) {
 			if callSafe && !callerPinPreservedReg(candidate) {
 				continue
 			}
-			if wideScopedLoopConstsEnabled && f.regUser[candidate] != nil {
+			if wideScopedLoopConstsEnabled && f.regUser[candidate] != nilNodeID {
 				continue
 			}
 			if candidate == X14 || candidate == X13 {
@@ -93,7 +93,7 @@ func (f *fn) reserveLoopIntConsts(h *funcHintView, scoped, callSafe bool) {
 				}
 				free := 0
 				for _, r := range gpAlloc {
-					if !f.reserved.has(r) && !f.pinnedLocalMask.has(r) && f.regUser[r] == nil {
+					if !f.reserved.has(r) && !f.pinnedLocalMask.has(r) && f.regUser[r] == nilNodeID {
 						free++
 					}
 				}
@@ -169,7 +169,7 @@ func (f *fn) occupy(e *elem, r Reg) {
 		f.checkOccupy(e, r, false)
 	}
 
-	f.regUser[r] = e
+	f.regUser[r] = f.s.id(e)
 	if e.isDeferred() {
 		f.s.removePendingDeferred()
 	}
@@ -181,14 +181,14 @@ func (f *fn) occupy(e *elem, r Reg) {
 // stack and records the register's new owner.
 func (f *fn) pushReg(r Reg, typ machineType) *elem {
 	e := f.pushValue(storage{kind: stReg, typ: typ, reg: r})
-	f.regUser[r] = e
+	f.regUser[r] = f.s.head.prev
 	return e
 }
 
 // release marks register r free (its value has been consumed or moved out).
 func (f *fn) release(r Reg) {
 	if r != regNone {
-		f.regUser[r] = nil
+		f.regUser[r] = nilNodeID
 	}
 }
 
@@ -212,7 +212,7 @@ func (f *fn) allocReg(avoid regMask) Reg {
 func (f *fn) allocRegOrNone(avoid regMask) Reg {
 	block := avoid.union(f.pinned).union(f.pinnedLocalMask).union(f.reserved)
 	for _, r := range gpAlloc {
-		if f.regUser[r] == nil && !block.has(r) {
+		if f.regUser[r] == nilNodeID && !block.has(r) {
 			return r
 		}
 	}
@@ -257,7 +257,7 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 // shift are all orthogonal), so this is needed far less than on x86; it survives
 // only to free the X0 result register when it must hold a specific value.
 func (f *fn) spillIfUsed(r Reg) {
-	if u := f.regUser[r]; u != nil {
+	if u := f.s.node(f.regUser[r]); u != nil {
 		f.spill(u)
 	}
 }
@@ -304,8 +304,8 @@ func (f *fn) spill(e *elem) {
 	if profileEnabled {
 		f.recordProfileCodeSite(spillStart, "gp-spill")
 	}
-	f.regUser[r] = nil
-	f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, slot: uint32(slot)})
+	f.regUser[r] = nilNodeID
+	f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, aux: uint32(slot)})
 }
 
 // allocSpillSlot returns the next 8-byte operand spill slot index, growing the frame.

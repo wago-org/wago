@@ -2,6 +2,26 @@ package wasm
 
 import "testing"
 
+func TestFusedDecodeBorrowsCustomSectionPayload(t *testing.T) {
+	data := []byte("\x00asm\x01\x00\x00\x00\x00\x05\x01xabc")
+	borrowed, err := DecodeModuleForValidationWithFeatures(data, ValidationFeatures{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned, err := DecodeModule(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := borrowed.Customs[0].Data
+	ownedPayload := owned.Customs[0].Data
+	if string(view) != "abc" || cap(view) != len(view) || &view[0] != &data[len(data)-3] {
+		t.Fatalf("compiler payload = %q (capacity %d)", view, cap(view))
+	}
+	if string(ownedPayload) != "abc" || &ownedPayload[0] == &view[0] {
+		t.Fatalf("standalone decoder did not own its payload: %q", ownedPayload)
+	}
+}
+
 func fusedDecodeValidateForTest(data []byte, features ValidationFeatures) error {
 	m, err := DecodeModuleForValidationWithFeatures(data, features)
 	if err != nil {
@@ -49,7 +69,7 @@ func TestCompilerDecodeBorrowsCustomPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owned, err := DecodeModuleForValidationWithFeatures(source, ValidationFeatures{})
+	owned, err := DecodeModuleByteBackedWithFeatures(source, ValidationFeatures{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,8 +77,8 @@ func TestCompilerDecodeBorrowsCustomPayload(t *testing.T) {
 	if len(got) != 2 || cap(got) != 2 || &got[0] != &source[len(source)-2] {
 		t.Fatalf("compiler custom payload is not the bounded source view: %x", got)
 	}
-	if &owned.Customs[0].Data[0] == &got[0] || owned.Customs[0].Data[1] != 0x20 {
-		t.Fatal("standalone validation decoder did not preserve owned custom data")
+	if &owned.Module.Customs[0].Data[0] == &got[0] || owned.Module.Customs[0].Data[1] != 0x20 {
+		t.Fatal("standalone byte-backed decoder did not preserve owned custom data")
 	}
 }
 

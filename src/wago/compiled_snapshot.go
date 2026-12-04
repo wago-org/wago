@@ -18,8 +18,8 @@ import (
 )
 
 // freezeExecution captures metadata before compiler/loader publication, or on
-// the first use of a hand-built Compiled. Instances never read the public view.
-// Code ownership and validation are shared; public containers are deeply copied.
+// the first use of a hand-built Compiled. Code ownership and validation are
+// shared. Mutable public metadata is deeply copied.
 func (c *Compiled) freezeExecution(limit uint64) (*Compiled, error) {
 	return c.freezeExecutionWithNativeData(limit, false)
 }
@@ -43,17 +43,39 @@ func (c *Compiled) freezeExecutionWithNativeData(limit uint64, nativeData bool) 
 		limit = memo.snapshotLimit
 	}
 	limit = normalizeSnapshotLimit(limit)
-	if snapshot := memo.executionView(); snapshot != nil {
-		if memo.snapshotBytes > limit {
-			return nil, snapshotLimitError(limit)
-		}
+	size := memo.snapshotBytes
+	snapshot := memo.executionView()
+	if (standaloneBareImage || snapshot != nil) && size > limit {
+		return nil, snapshotLimitError(limit)
+	}
+	if snapshot != nil {
 		return snapshot, nil
 	}
-	size, err := snapshotMetadataBytes(c, limit)
-	if err != nil {
-		return nil, err
+	if !nameSectionForImage && c.Names != nil {
+		return nil, fmt.Errorf("compiled metadata invalid: name section exceeds the standalone runtime profile")
 	}
-	snapshot := cloneCompiledMetadataWithDataPolicy(c, true, nativeData)
+	if standaloneBareImage {
+		// The compiler sizes the snapshot for this image before emitting it.
+		// A generated image without that size cannot satisfy the quota.
+		if size == 0 {
+			return nil, fmt.Errorf("compiled metadata invalid: standalone snapshot size is missing")
+		}
+		if err := c.validateCompactData(); err != nil {
+			return nil, err
+		}
+		// The generated launcher privately owns the image and its metadata.
+		// Keep the execution header separate from the finalizable code owner.
+		snapshot = new(Compiled)
+		*snapshot = *c
+	} else {
+		var plan compiledClonePlan
+		var err error
+		size, err = planCompiledSnapshot(c, limit, &plan)
+		if err != nil {
+			return nil, err
+		}
+		snapshot = cloneCompiledMetadataFromPlan(c, plan, nativeData)
+	}
 	if err := railshotInitializeExecutionSnapshot(snapshot); err != nil {
 		return nil, joinPrimary(err, snapshot.closeNativeActiveData())
 	}
@@ -84,48 +106,59 @@ func cloneCompiledExecutionMetadata(c *Compiled) *Compiled {
 	return cloneCompiledMetadataWithDataPolicy(c, true, false)
 }
 
+type compiledClonePlan struct {
+	activeData                compactActiveDataPlan
+	valTypes, refInits, bytes int
+	compactData               bool
+}
+
 func cloneCompiledMetadataWithDataPolicy(c *Compiled, compactExecution, nativeData bool) *Compiled {
-	activeDataPlan, compactData := planCompactActiveData(c)
-	compactData = compactData && compactExecution
-	var valTypeCount, refInitCount, byteCount int
+	var plan compiledClonePlan
+	if compactExecution {
+		plan.activeData, plan.compactData = planCompactActiveData(c)
+	}
 	for i := range c.Funcs {
-		valTypeCount += len(c.Funcs[i].Params) + len(c.Funcs[i].Results)
+		plan.valTypes += len(c.Funcs[i].Params) + len(c.Funcs[i].Results)
 	}
 	for i := range c.importFuncSigs {
-		valTypeCount += len(c.importFuncSigs[i].Params) + len(c.importFuncSigs[i].Results)
+		plan.valTypes += len(c.importFuncSigs[i].Params) + len(c.importFuncSigs[i].Results)
 	}
 	countElems := func(elems []ElemInit) {
 		for i := range elems {
-			byteCount += len(elems[i].Offset.Expr)
-			refInitCount += len(elems[i].Values)
+			plan.bytes += len(elems[i].Offset.Expr)
+			plan.refInits += len(elems[i].Values)
 			for j := range elems[i].Values {
-				byteCount += len(elems[i].Values[j].Expr)
+				plan.bytes += len(elems[i].Values[j].Expr)
 			}
 		}
 	}
 	for i := range c.Globals {
-		byteCount += len(c.Globals[i].InitExpr)
+		plan.bytes += len(c.Globals[i].InitExpr)
 	}
 	countElems(c.Elems)
 	countElems(c.passiveElems)
-	if !compactData {
+	if !plan.compactData {
 		for i := 0; i < c.activeDataCount(); i++ {
-			d := c.activeDataAt(i)
-			byteCount += len(d.Bytes) + len(d.Offset.Expr)
+			d, payloadBytes := c.activeDataInfoAt(i)
+			plan.bytes += payloadBytes + len(d.Offset.Expr)
 		}
 	}
 	for i := range c.PassiveData {
-		byteCount += len(c.PassiveData[i].Bytes)
+		plan.bytes += len(c.PassiveData[i].Bytes)
 	}
+	return cloneCompiledMetadataFromPlan(c, plan, nativeData)
+}
+
+func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeData bool) *Compiled {
 	entries := packedCloneStorage[int]{values: make([]int, len(c.Entry)+len(c.InternalEntry))}
 	funcSigs := packedCloneStorage[FuncSig]{values: make([]FuncSig, len(c.Funcs)+len(c.importFuncSigs))}
-	valTypes := packedCloneStorage[ValType]{values: make([]ValType, valTypeCount)}
+	valTypes := packedCloneStorage[ValType]{values: make([]ValType, plan.valTypes)}
 	elems := packedCloneStorage[ElemInit]{values: make([]ElemInit, len(c.Elems)+len(c.passiveElems))}
-	refInits := packedCloneStorage[RefInit]{values: make([]RefInit, refInitCount)}
-	bytes := packedCloneStorage[byte]{values: make([]byte, byteCount)}
+	refInits := packedCloneStorage[RefInit]{values: make([]RefInit, plan.refInits)}
+	bytes := packedCloneStorage[byte]{values: make([]byte, plan.bytes)}
 
 	var out *Compiled
-	if compactData {
+	if plan.compactData {
 		owner := &struct {
 			compiled Compiled
 			data     compactActiveData
@@ -143,7 +176,11 @@ func cloneCompiledMetadataWithDataPolicy(c *Compiled, compactExecution, nativeDa
 	out.Types, out.ValueTypes = cloneDefinedTypeDescriptorsAndValues(c.Types, c.ValueTypes)
 	out.Imports = slices.Clone(c.Imports)
 	out.Exports = cloneExportMap(c.Exports)
-	out.Names = cloneCompiledNames(c.Names)
+	if nameSectionForImage {
+		out.Names = cloneCompiledNames(c.Names)
+	} else {
+		out.Names = nil
+	}
 	out.GlobalImports = slices.Clone(c.GlobalImports)
 	out.Globals = slices.Clone(c.Globals)
 	for i := range out.Globals {
@@ -153,9 +190,9 @@ func cloneCompiledMetadataWithDataPolicy(c *Compiled, compactExecution, nativeDa
 	out.FuncTypeID = slices.Clone(c.FuncTypeID)
 	out.Elems = cloneCompiledElems(c.Elems, &elems, &refInits, &bytes)
 	out.passiveElems = cloneCompiledElems(c.passiveElems, &elems, &refInits, &bytes)
-	if compactData {
+	if plan.compactData {
 		out.Data = nil
-		cloneCompactActiveData(out.compactData, c, activeDataPlan, nativeData)
+		cloneCompactActiveData(out.compactData, c, plan.activeData, nativeData)
 	} else {
 		out.compactData = nil
 		if c.compactData != nil {

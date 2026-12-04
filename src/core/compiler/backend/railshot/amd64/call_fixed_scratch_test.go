@@ -36,7 +36,7 @@ func TestRegisterCallPreservesArgumentsAcrossFixedScratch(t *testing.T) {
 					f.a.Store32(RSP, f.localAddr(0), RDI)
 					expression := func() {
 						f.pushValue(storage{kind: stConst, typ: mtI32, cval: 8})
-						f.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: 0})
+						f.pushValue(storage{kind: stLocalRef, typ: mtI32, aux: 0})
 						f.pushBinOp(tc.op, mtI32)
 					}
 					if prefix {
@@ -96,7 +96,7 @@ func TestRegisterCallPreservesArgumentsAcrossFixedScratch(t *testing.T) {
 
 func TestCallExpressionsKeepDeferredLoadOrder(t *testing.T) {
 	f := &fn{a: &encoder.Asm{}, s: newStack(), sc: newScratch(), localSlot: []uint32{0}}
-	load := f.pushValue(storage{kind: stMemRef, typ: mtI32, reg: R12, idx: 4})
+	load := f.pushValue(memRefStorage(R12, 0, 4, false, false, -1))
 	f.regUser[R12] = load
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 8})
 	f.pushValue(storage{kind: stLocalRef, typ: mtI32})

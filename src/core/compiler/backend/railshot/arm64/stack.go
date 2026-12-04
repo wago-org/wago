@@ -18,10 +18,11 @@ import (
 )
 
 func (s *stack) nodeMemory() (used, reserved uint64) {
-	for i := range s.chunks {
-		reserved += uint64(cap(s.chunks[i]))
+	for i, count := 0, s.chunkCount(); i < count; i++ {
+		chunk := *s.chunk(i)
+		reserved += uint64(cap(chunk))
 		if i <= int(s.cur) {
-			used += uint64(len(s.chunks[i]))
+			used += uint64(len(chunk))
 		}
 	}
 	size := uint64(unsafe.Sizeof(elem{}))
@@ -34,9 +35,9 @@ func (s *stack) nodeMemory() (used, reserved uint64) {
 // StackElement / StackType / VariableStorage (warp/src/core/compiler/common/).
 //
 // The stack is the compiler's working state: a list of not-yet-emitted operands
-// and deferred operations ("valent blocks"). It is a doubly-linked list using
-// stable arena IDs, while deferred tree children remain pointers during the
-// staged compact-node migration. Both forms stay valid across pushes and pops.
+// and deferred operations ("valent blocks"). The schedule links and deferred
+// tree edges use stable arena IDs. Moving through the schedule leaves the
+// records in place, including when the arena grows.
 //
 // A binary op like `i32.add` pushes a deferred-action node ON TOP of its two
 // operand sub-trees; the operands stay on the stack and become the node's
@@ -44,11 +45,8 @@ func (s *stack) nodeMemory() (used, reserved uint64) {
 // postfix order with its root (the action node) on top, emitting no machine code
 // until a "sink" forces it to condense.
 //
-// This file is architecture-neutral: it holds the operand-stack data model and
-// the peephole/const-fold/strength-reduce simplifications, and emits NO machine
-// code (no a64 encoder calls). The arm64 twin therefore differs from the amd64
-// original in only one place — memRefFoldable (see §4a of the port contract) —
-// plus comment wording (RSP→SP, "fold" → "LDR").
+// The operand store and its peephole transformations do not emit machine
+// code. The emitter lowers the resulting values and deferred operations.
 
 // machineType is the lowered value type (WARP's MachineType).
 type machineType uint8
@@ -85,15 +83,15 @@ type storageKind uint8
 const (
 	stInvalid   storageKind = iota
 	stConst                 // an immediate; cval holds the value/bits
-	stFuncRef               // exact staged local ref.func provenance; idx = function index
+	stFuncRef               // exact staged local ref.func provenance; aux = function index
 	stReg                   // a physical register the value OWNS; reg holds it
-	stSlot                  // a frame stack slot; slot holds the SP-relative slot index
-	stLocalRef              // a frame-resident local read (lazy); idx = local index
-	stLocalReg              // a register-pinned local read (borrowed); reg = pinned reg, idx = local
-	stGlobalRef             // a reference to a wasm global; idx = global index
-	stGlobReg               // a value-pinned global read (borrowed); reg = pinned reg, idx = global
+	stSlot                  // a frame stack slot; aux holds the SP-relative slot index
+	stLocalRef              // a frame-resident local read (lazy); aux = local index
+	stLocalReg              // a register-pinned local read (borrowed); reg = pinned reg, aux = local
+	stGlobalRef             // a reference to a wasm global; aux = global index
+	stGlobReg               // a value-pinned global read (borrowed); reg = pinned reg, aux = global
 	stMemRef                // a bounds-checked but not-yet-loaded memory value (deferred load):
-	//	reg = effective-address register, slot = static disp, idx = size|(signed<<8)
+	//	reg = effective-address register, aux = static disp
 )
 
 // memRefStorage builds the storage for a deferred integer load: the bounds check
@@ -115,7 +113,7 @@ func memRefStorage(ea Reg, disp int32, size int, signed, wide bool, borrow, alia
 	if aliasLocal >= 0 {
 		sidx |= (aliasLocal + 1) << 10
 	}
-	return storage{kind: stMemRef, typ: typ, reg: ea, slot: uint32(disp), idx: uint32(sidx), cval: int64(borrow + 1)}
+	return storage{kind: stMemRef, typ: typ, reg: ea, aux: uint32(disp), cval: shared.PackMemoryOperand(borrow, uint32(sidx))}
 }
 
 func fmemRefStorage(ea Reg, disp int32, f64 bool, borrow, aliasLocal int) storage {
@@ -128,32 +126,35 @@ func fmemRefStorage(ea Reg, disp int32, f64 bool, borrow, aliasLocal int) storag
 	if aliasLocal >= 0 {
 		size |= (aliasLocal + 1) << 10
 	}
-	return storage{kind: stMemRef, typ: typ, reg: ea, slot: uint32(disp), idx: uint32(size), cval: int64(borrow + 1)}
+	return storage{kind: stMemRef, typ: typ, reg: ea, aux: uint32(disp), cval: shared.PackMemoryOperand(borrow, uint32(size))}
 }
 
-func (st storage) memDisp() int32     { return int32(st.slot) }
-func (st storage) slotIndex() int     { return int(st.slot) }
-func (st storage) index() int         { return int(st.idx) }
-func (st storage) memSize() int       { return int(st.idx & 0xff) }
-func (st storage) memSigned() bool    { return st.idx&0x100 != 0 }
-func (st storage) memUXTW() bool      { return st.idx&0x200 != 0 }
-func (st storage) memAliasLocal() int { return int(st.idx>>10) - 1 }
+func (st storage) memDisp() int32     { return int32(st.aux) }
+func (st storage) slotIndex() int     { return int(st.aux) }
+func (st storage) index() int         { return int(st.aux) }
+func (st storage) memFlags() uint32   { return shared.MemoryOperandFlags(st.cval) }
+func (st storage) memSize() int       { return int(st.memFlags() & 0xff) }
+func (st storage) memSigned() bool    { return st.memFlags()&0x100 != 0 }
+func (st storage) memUXTW() bool      { return st.memFlags()&0x200 != 0 }
+func (st storage) memAliasLocal() int { return int(st.memFlags()>>10) - 1 }
 
 func (st storage) withMemUXTW() storage {
-	st.idx |= 0x200
+	st.cval |= 0x200 << 32
 	return st
 }
 
 // memBorrow returns the local whose pinned register serves as this deferred
 // load's address, or -1 when the address register is owned.
-func (st storage) memBorrow() int { return int(st.cval) - 1 }
+func (st storage) memBorrow() int { return shared.MemoryOperandBorrow(st.cval) }
 
-// storage records where a value lives and its machine type.
+// storage is the pointer-free payload of an operand tape record. Ordinary
+// values use cval for constant bits and aux for a local, global, function or
+// spill-slot index. Memory references use cval for address flags and borrowed
+// local ownership and aux for the displacement. Custom values use cval for a
+// one-based sidecar index while keeping aux available for the spill slot.
 type storage struct {
-	cval int64  // constant value/bits for stConst
-	slot uint32 // spill-slot index, or int32 displacement bits for stMemRef
-	cold uint32 // index+1 into the stack sidecar for custom plugin values
-	idx  uint32 // local/global/function index, or packed stMemRef metadata
+	cval int64
+	aux  uint32
 	kind storageKind
 	typ  machineType
 	reg  Reg
@@ -181,7 +182,7 @@ const (
 // control-frame marker. Deferred nodes carry their opcode and operand links.
 type elem struct {
 	// st is the variant payload. Concrete values use it as storage. Deferred
-	// nodes reuse cval for two child IDs and slot for opcode plus tree depth;
+	// nodes reuse cval for two child IDs and aux for opcode plus tree depth;
 	// those fields are otherwise dead for the variant. typ and the low metadata
 	// bits retain their ordinary value meaning in both variants.
 	st storage
@@ -200,21 +201,21 @@ func (e *elem) setElemKind(kind elemKind) {
 	e.st.meta = e.st.meta&^elemKindMask | uint8(kind)<<elemKindShift
 }
 
-func (e *elem) deferredOp() wOp { return wOp(e.st.slot) }
+func (e *elem) deferredOp() wOp { return wOp(e.st.aux) }
 func (e *elem) setDeferredOp(op wOp) {
-	e.st.slot = e.st.slot&^0xff | uint32(op)
+	e.st.aux = e.st.aux&^0xff | uint32(op)
 }
 
-func (e *elem) deferredDepth() int16 { return int16(e.st.slot >> 8) }
+func (e *elem) deferredDepth() int16 { return int16(e.st.aux >> 8) }
 func (e *elem) setDeferredDepth(depth int16) {
-	e.st.slot = uint32(e.deferredOp()) | uint32(uint16(depth))<<8
+	e.st.aux = uint32(e.deferredOp()) | uint32(uint16(depth))<<8
 }
 
 // deferredStorage initializes a freshly allocated operand node in one value.
 func deferredStorage(op wOp, typ machineType, left, right nodeID, depth int16, facts valueFacts) storage {
 	return storage{
-		cval: int64(uint64(left) | uint64(right)<<32),
-		slot: uint32(op) | uint32(uint16(depth))<<8,
+		cval: shared.PackOperandPair(left, right),
+		aux:  uint32(op) | uint32(uint16(depth))<<8,
 		typ:  typ,
 		meta: uint8(ekDeferred)<<elemKindShift | uint8(facts&valueFactMask),
 	}
@@ -223,19 +224,14 @@ func deferredStorage(op wOp, typ machineType, left, right nodeID, depth int16, f
 func (e *elem) child0ID() nodeID { return nodeID(uint32(uint64(e.st.cval))) }
 func (e *elem) child1ID() nodeID { return nodeID(uint32(uint64(e.st.cval) >> 32)) }
 func (e *elem) setChildren(arg0, arg1 nodeID) {
-	e.st.cval = int64(uint64(arg0) | uint64(arg1)<<32)
+	e.st.cval = shared.PackOperandPair(arg0, arg1)
 }
 
-// nodeID is a stable arena coordinate. The high 16 bits select a chunk and the
-// low 16 bits hold the slot plus one, leaving zero as nil. Stack chunks are
-// capped far below 2^16 elements; exhausting the chunk field would require more
-// compiler memory than a process can practically address and is rejected at the
-// allocation boundary.
-type nodeID uint32
+type nodeID = shared.OperandID
 
 const (
 	nilNodeID      nodeID = 0
-	sentinelNodeID nodeID = 1 // chunk 0, slot 0
+	sentinelNodeID        = shared.FirstOperandID
 )
 
 // deferDepthOf is the subtree height contributed by an operand: its deferDepth
@@ -269,7 +265,7 @@ func (e *elem) isDeferred() bool { return e.elemKind() == ekDeferred }
 // At or above 256, growth fills to the next legacy cumulative boundary before
 // resuming geometric chunks, so an underestimate cannot regress legacy retention.
 type stack struct {
-	chunks           [][]elem
+	first            []elem
 	sidecar          *stackSidecar
 	head             *elem
 	freeHead         nodeID
@@ -278,12 +274,31 @@ type stack struct {
 	nextGeometricCap uint16
 	pendingDeferred  uint8
 	maxPending       uint8
+	rewindPending    bool
 }
 
-// stackSidecar holds state needed only by mapped arenas and plugin operands.
+// stackSidecar holds overflow chunks, mapped arena ownership, and plugin values.
 type stackSidecar struct {
-	arena *operandArena
-	cold  []elemCold
+	overflow [][]elem
+	arena    *operandArena
+	cold     []elemCold
+}
+
+func (s *stack) chunkCount() int {
+	if s.first == nil {
+		return 0
+	}
+	if s.sidecar == nil {
+		return 1
+	}
+	return 1 + len(s.sidecar.overflow)
+}
+
+func (s *stack) chunk(index int) *[]elem {
+	if index == 0 {
+		return &s.first
+	}
+	return &s.sidecar.overflow[index-1]
 }
 
 func (s *stack) mappedArena() *operandArena {
@@ -327,9 +342,7 @@ func (s *stack) initWithCap(capHint int) {
 }
 
 func (s *stack) initWithArena(capHint int, arena *operandArena) {
-	if capHint < minStackArenaCap {
-		capHint = minStackArenaCap
-	}
+	capHint = min(max(capHint, minStackArenaCap), shared.MaxOperandSlots)
 	var first []elem
 	if capHint == defaultStackArenaCap && arena == nil {
 		if cached := idleInitialStackChunk.Swap(nil); cached != nil {
@@ -341,7 +354,7 @@ func (s *stack) initWithArena(capHint int, arena *operandArena) {
 	}
 	next, geometric := stackArenaGrowthCaps(capHint)
 	*s = stack{
-		chunks:           [][]elem{first},
+		first:            first,
 		nextChunkCap:     uint16(next),
 		nextGeometricCap: uint16(geometric),
 	}
@@ -354,11 +367,11 @@ func (s *stack) initWithArena(capHint int, arena *operandArena) {
 // cacheInitialChunk ends this stack's ownership before publishing its buffer.
 // Call only after the compiler has finished and severed pending node references.
 func (s *stack) cacheInitialChunk() {
-	if s.mappedArena() != nil || len(s.chunks) == 0 || cap(s.chunks[0]) != defaultStackArenaCap {
+	if s.mappedArena() != nil || cap(s.first) != defaultStackArenaCap {
 		return
 	}
-	chunk := (*initialStackChunk)(s.chunks[0][:defaultStackArenaCap])
-	s.chunks[0] = nil
+	chunk := (*initialStackChunk)(s.first[:defaultStackArenaCap])
+	s.first = nil
 	s.head = nil
 	idleInitialStackChunk.CompareAndSwap(nil, chunk)
 }
@@ -398,13 +411,13 @@ func stackArenaGrowthCaps(firstCap int) (next, geometric int) {
 
 func (s *stack) initSentinel() {
 	s.cur = 0
-	chunk := &s.chunks[0]
-	*chunk = append((*chunk)[:0], elem{})
-	s.head = &(*chunk)[0]
+	s.first = append(s.first[:0], elem{})
+	s.head = &s.first[0]
 	s.head.prev, s.head.next = sentinelNodeID, sentinelNodeID
 	s.freeHead = nilNodeID
 	s.pendingDeferred = 0
 	s.maxPending = 0
+	s.rewindPending = false
 }
 
 // reset rewinds the stack to empty for reuse by the next function in a module
@@ -421,19 +434,19 @@ func (s *stack) reset() {
 }
 
 func (s *stack) elemCold(e *elem) *elemCold {
-	if e.st.cold == 0 {
+	if e.st.typ != mtCustom || e.st.cval == 0 {
 		return nil
 	}
-	return &s.sidecar.cold[e.st.cold-1]
+	return &s.sidecar.cold[e.st.cval-1]
 }
 
 func (s *stack) setElemCold(e *elem, custom *coreplugins.CustomType, vregs []Reg) {
-	if e.st.cold == 0 {
+	if e.st.cval == 0 {
 		if s.sidecar == nil {
 			s.sidecar = &stackSidecar{}
 		}
 		s.sidecar.cold = append(s.sidecar.cold, elemCold{})
-		e.st.cold = uint32(len(s.sidecar.cold))
+		e.st.cval = int64(len(s.sidecar.cold))
 	}
 	*s.elemCold(e) = elemCold{custom: custom, vregs: vregs}
 }
@@ -451,34 +464,36 @@ func (s *stack) clearElemCold(e *elem) {
 func (s *stack) finishFunction() (discarded uint64) {
 	elemBytes := uint64(unsafe.Sizeof(elem{}))
 	retained, keep := uint64(0), 0
-	for i := range s.chunks {
-		chunkBytes := uint64(cap(s.chunks[i])) * elemBytes
+	count := s.chunkCount()
+	for i := 0; i < count; i++ {
+		chunkBytes := uint64(cap(*s.chunk(i))) * elemBytes
 		if i != 0 && (retained >= shared.MaxRetainedStackArenaBytes || chunkBytes > shared.MaxRetainedStackArenaBytes-retained) {
 			break
 		}
 		retained += chunkBytes
 		keep = i + 1
 	}
-	if keep == len(s.chunks) {
+	if keep == count {
 		return 0
 	}
 	for i := 0; i < keep; i++ {
-		clear(s.chunks[i][:cap(s.chunks[i])])
+		chunk := *s.chunk(i)
+		clear(chunk[:cap(chunk)])
 	}
-	for i := keep; i < len(s.chunks); i++ {
-		discarded += uint64(cap(s.chunks[i])) * elemBytes
-		s.chunks[i] = nil
+	for i := keep - 1; i < len(s.sidecar.overflow); i++ {
+		discarded += uint64(cap(s.sidecar.overflow[i])) * elemBytes
+		s.sidecar.overflow[i] = nil
 	}
-	s.chunks = s.chunks[:keep]
+	s.sidecar.overflow = s.sidecar.overflow[:keep-1]
 	s.resetGrowthCaps()
 	s.initSentinel()
 	return discarded
 }
 
 func (s *stack) resetGrowthCaps() {
-	next, geometric := stackArenaGrowthCaps(cap(s.chunks[0]))
+	next, geometric := stackArenaGrowthCaps(cap(s.first))
 	s.nextChunkCap, s.nextGeometricCap = uint16(next), uint16(geometric)
-	for range s.chunks[1:] {
+	for i, count := 1, s.chunkCount(); i < count; i++ {
 		s.nextChunkCap = s.nextGeometricCap
 		if s.nextGeometricCap < maxStackChunkCap {
 			s.nextGeometricCap *= 2
@@ -500,15 +515,45 @@ func stackArenaCapForBody(bodyLen, nLocals int) int {
 }
 
 func (s *stack) node(id nodeID) *elem {
-	if id <= sentinelNodeID {
-		if id == nilNodeID {
-			return nil
-		}
-		return s.head
+	// Coordinate zero wraps outside the first chunk, which also keeps
+	// overflow IDs off the fast path. The sentinel is the first element.
+	index := int(id - 1)
+	if index < len(s.first) {
+		return &s.first[index]
 	}
-	chunkIndex := int(uint32(id) >> 16)
-	slot := int(uint16(id)) - 1
-	return &s.chunks[chunkIndex][slot]
+	return s.overflowNode(id)
+}
+
+func (s *stack) overflowNode(id nodeID) *elem {
+	if id <= sentinelNodeID {
+		return nil
+	}
+	return &s.sidecar.overflow[id.Chunk()-1][id.Slot()]
+}
+
+// id resolves a tape node back to its coordinate even when the node has
+// been detached from the schedule. Register owners use coordinates because
+// the tape itself owns the backing storage.
+func (s *stack) id(node *elem) nodeID {
+	const nodeBytes = unsafe.Sizeof(elem{})
+	address := uintptr(unsafe.Pointer(node))
+	offset := address - uintptr(unsafe.Pointer(unsafe.SliceData(s.first)))
+	if offset < uintptr(len(s.first))*nodeBytes {
+		return nodeID(offset/nodeBytes + 1)
+	}
+	return s.overflowID(address)
+}
+
+func (s *stack) overflowID(address uintptr) nodeID {
+	const nodeBytes = unsafe.Sizeof(elem{})
+	for i := int(s.cur); i > 0; i-- {
+		chunk := s.sidecar.overflow[i-1]
+		offset := address - uintptr(unsafe.Pointer(unsafe.SliceData(chunk)))
+		if offset < uintptr(len(chunk))*nodeBytes {
+			return shared.NewOperandID(i, int(offset/nodeBytes))
+		}
+	}
+	panic("arm64: register owner outside the operand tape")
 }
 
 func (s *stack) prev(e *elem) *elem { return s.node(e.prev) }
@@ -525,29 +570,36 @@ func (s *stack) alloc() (nodeID, *elem) {
 		*e = elem{}
 		return id, e
 	}
-	chunk := &s.chunks[s.cur]
+	chunk := s.chunk(int(s.cur))
 	if len(*chunk) == cap(*chunk) {
-		if s.cur == ^uint16(0) {
-			panic("arm64: operand arena exceeds compact chunk domain")
-		}
-		s.cur++
-		if int(s.cur) == len(s.chunks) {
-			s.chunks = append(s.chunks, operandArenaChunk(s.mappedArena(), int(s.nextChunkCap)))
-			s.nextChunkCap = s.nextGeometricCap
-			if s.nextGeometricCap < maxStackChunkCap {
-				s.nextGeometricCap *= 2
-				if s.nextGeometricCap > maxStackChunkCap {
-					s.nextGeometricCap = maxStackChunkCap
-				}
-			}
-		}
-		chunk = &s.chunks[s.cur]
-		*chunk = (*chunk)[:0]
+		chunk = s.grow()
 	}
 	*chunk = append(*chunk, elem{})
 	slot := len(*chunk) - 1
-	id := nodeID(uint32(s.cur)<<16 | uint32(slot+1))
+	id := shared.NewOperandID(int(s.cur), slot)
 	return id, &(*chunk)[slot]
+}
+
+// grow advances to an empty overflow chunk, retaining existing node addresses.
+func (s *stack) grow() *[]elem {
+	if s.cur == shared.MaxOperandChunk {
+		panic("arm64: operand arena exceeds compact chunk domain")
+	}
+	if s.sidecar == nil {
+		s.sidecar = &stackSidecar{}
+	}
+	index := int(s.cur)
+	if index == len(s.sidecar.overflow) {
+		s.sidecar.overflow = append(s.sidecar.overflow, operandArenaChunk(s.sidecar.arena, int(s.nextChunkCap)))
+		s.nextChunkCap = s.nextGeometricCap
+		if s.nextGeometricCap < maxStackChunkCap {
+			s.nextGeometricCap = min(s.nextGeometricCap*2, maxStackChunkCap)
+		}
+	}
+	s.cur++
+	chunk := &s.sidecar.overflow[index]
+	*chunk = (*chunk)[:0]
+	return chunk
 }
 
 // recycle makes an already-unlinked node available to the next allocation.
@@ -811,7 +863,7 @@ func (f *fn) simplifySameOperand(op wOp, typ machineType, left, right *elem) boo
 		return false
 	}
 	sameLocal := (left.st.kind == stLocalRef || left.st.kind == stLocalReg) &&
-		left.st.kind == right.st.kind && left.st.idx == right.st.idx
+		left.st.kind == right.st.kind && left.st.aux == right.st.aux
 	if !sameLocal {
 		return false
 	}

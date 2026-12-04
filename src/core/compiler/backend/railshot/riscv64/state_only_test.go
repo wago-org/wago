@@ -288,10 +288,10 @@ func TestMutableFuncrefLocalTailCallI32Production(t *testing.T) {
 	if err != nil || image == nil {
 		t.Fatal("i32 local-tail-call compilation", err)
 	}
-	wantDigest := [sha256.Size]byte{0xe4, 0x24, 0x8a, 0xa0, 0xc2, 0xc6, 0xab, 0x35, 0x98, 0xc5, 0xb9, 0xd9, 0x1c, 0x16, 0x63, 0x39, 0xb5, 0xe3, 0x2f, 0xea, 0x21, 0x78, 0x1f, 0xc2, 0x8e, 0x45, 0xbc, 0xde, 0xc7, 0x0c, 0xa2, 0x87}
-	wantEntry := []int{0, 608, 1264, 1984, 2704, 3360}
+	wantDigest := [sha256.Size]byte{0x49, 0x89, 0x54, 0x55, 0x18, 0xa4, 0x32, 0x6b, 0x67, 0xa5, 0xb9, 0xab, 0x80, 0xc8, 0x73, 0xdf, 0xc6, 0x7f, 0xa0, 0xfe, 0xe8, 0x60, 0x8c, 0xda, 0x2a, 0xcb, 0x47, 0xdc, 0x27, 0x21, 0x3d, 0x15}
+	wantEntry := []int{0, 608, 1232, 1952, 2672, 3328}
 	wantPlan := enc.NativeTailPlan{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 5, FrameBytes: 80, SourceBase: 56, SourceStride: 8, ReferenceBase: 64}
-	if len(image.Code) != 4764 || sha256.Sum256(image.Code) != wantDigest || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || image.NativeTail == nil || !slices.Equal(image.NativeTail.Plans, []enc.NativeTailPlan{wantPlan}) || !image.NativeReferenceFunctions || image.NativeReferenceCalls || !image.NativeReferenceControl {
+	if len(image.Code) != 4732 || sha256.Sum256(image.Code) != wantDigest || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || image.NativeTail == nil || !slices.Equal(image.NativeTail.Plans, []enc.NativeTailPlan{wantPlan}) || !image.NativeReferenceFunctions || image.NativeReferenceCalls || !image.NativeReferenceControl {
 		t.Fatalf("i32 local-tail-call compilation drifted: code=%d digest=%x entries=%v/%v ref=%t/%t/%t tail=%+v", len(image.Code), sha256.Sum256(image.Code), image.Entry, image.InternalEntry, image.NativeReferenceFunctions, image.NativeReferenceCalls, image.NativeReferenceControl, image.NativeTail)
 	}
 }
@@ -371,9 +371,9 @@ func TestMutableFuncrefLocalTailCallRemainingProduction(t *testing.T) {
 			[]int{0, 608, 1216, 1936, 2656, 3312}, enc.NativeTailPlan{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 3, FrameBytes: 64, SourceBase: 48, SourceStride: 8, ReferenceBase: 48},
 		},
 		"i64": {
-			mutableFuncrefLocalTailCallSource(mutableFuncrefLocalCallI64Source()), 4748,
-			[sha256.Size]byte{0x2e, 0x48, 0x94, 0x36, 0x66, 0xa9, 0xc3, 0x67, 0x67, 0x64, 0xed, 0x6b, 0xfb, 0xe3, 0x9f, 0x2a, 0xc3, 0xcd, 0x17, 0x3f, 0xbf, 0x00, 0x2a, 0xec, 0xf1, 0xe9, 0x1e, 0x7e, 0xbd, 0x20, 0x59, 0x7f},
-			[]int{0, 608, 1248, 1968, 2688, 3344}, enc.NativeTailPlan{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 5, FrameBytes: 80, SourceBase: 56, SourceStride: 8, ReferenceBase: 64},
+			mutableFuncrefLocalTailCallSource(mutableFuncrefLocalCallI64Source()), 4732,
+			[sha256.Size]byte{0xd8, 0xf7, 0xef, 0x7b, 0x3d, 0x46, 0x49, 0xa9, 0x18, 0x22, 0x65, 0x32, 0x10, 0x64, 0x7c, 0x30, 0xba, 0x9d, 0x77, 0x10, 0xe8, 0x63, 0xf1, 0x2a, 0x40, 0x7e, 0x22, 0xbf, 0x17, 0xdc, 0x56, 0x63},
+			[]int{0, 608, 1232, 1952, 2672, 3328}, enc.NativeTailPlan{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 5, FrameBytes: 80, SourceBase: 56, SourceStride: 8, ReferenceBase: 64},
 		},
 		"f32": {
 			mutableFuncrefLocalTailCallSource(mutableFuncrefLocalCallF32Source()), 4764,
@@ -386,14 +386,14 @@ func TestMutableFuncrefLocalTailCallRemainingProduction(t *testing.T) {
 			[]int{0, 608, 1264, 1984, 2704, 3360}, enc.NativeTailPlan{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 5, FrameBytes: 80, SourceBase: 56, SourceStride: 8, ReferenceBase: 64},
 		},
 		"mixed": {
-			mutableFuncrefLocalTailCallSource(mutableFuncrefLocalCallMixedSource()), 5068,
-			[sha256.Size]byte{0x69, 0xc3, 0xe7, 0x92, 0x30, 0x07, 0x14, 0xbe, 0x21, 0x46, 0xc3, 0x6f, 0xf0, 0x39, 0x18, 0x33, 0xe9, 0x3c, 0x77, 0x47, 0x7f, 0xac, 0xea, 0x9d, 0x70, 0x87, 0x2e, 0xba, 0xf9, 0xc5, 0xc8, 0x2b},
-			[]int{0, 672, 1504, 2224, 2944, 3600}, enc.NativeTailPlan{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 11, FrameBytes: 128, SourceBase: 80, SourceStride: 8, ReferenceBase: 112},
+			mutableFuncrefLocalTailCallSource(mutableFuncrefLocalCallMixedSource()), 5036,
+			[sha256.Size]byte{0x5a, 0x30, 0x6d, 0xc5, 0x79, 0x86, 0x15, 0xea, 0x40, 0xe2, 0x8d, 0x30, 0x49, 0xd5, 0x78, 0x2b, 0x59, 0x08, 0x18, 0x67, 0x1d, 0xaa, 0xc0, 0xe3, 0x1a, 0xa4, 0xd9, 0x92, 0x27, 0x5f, 0x2f, 0x10},
+			[]int{0, 672, 1472, 2192, 2912, 3568}, enc.NativeTailPlan{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 11, FrameBytes: 128, SourceBase: 80, SourceStride: 8, ReferenceBase: 112},
 		},
 		"wide-i32": {
-			mutableFuncrefLocalTailCallSource(mutableFuncrefLocalCallWideI32Source()), 5644,
-			[sha256.Size]byte{0x76, 0xd8, 0xe9, 0xcd, 0x0e, 0x05, 0x1e, 0x33, 0x6a, 0xb4, 0xd3, 0xa5, 0xd2, 0xe8, 0x8f, 0xc3, 0x8b, 0xf4, 0xb0, 0x98, 0x1c, 0x2d, 0x41, 0xe9, 0x61, 0x16, 0xf1, 0x00, 0x91, 0xa3, 0x84, 0x1d},
-			[]int{0, 800, 1952, 2672, 3392, 4048}, enc.NativeTailPlan{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 21, FrameBytes: 208, SourceBase: 120, SourceStride: 8, ReferenceBase: 192},
+			mutableFuncrefLocalTailCallSource(mutableFuncrefLocalCallWideI32Source()), 5436,
+			[sha256.Size]byte{0x17, 0x7e, 0xc9, 0x85, 0x5e, 0x54, 0x06, 0x4e, 0xcb, 0x8a, 0x80, 0xf9, 0x0a, 0x27, 0xf2, 0x24, 0x45, 0xf5, 0x2c, 0x5b, 0x69, 0x28, 0x25, 0xb2, 0x39, 0x18, 0xc6, 0x40, 0xa3, 0x3c, 0x38, 0x89},
+			[]int{0, 800, 1744, 2464, 3184, 3840}, enc.NativeTailPlan{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 21, FrameBytes: 208, SourceBase: 120, SourceStride: 8, ReferenceBase: 192},
 		},
 	}
 	for name, test := range tests {
@@ -662,7 +662,7 @@ func TestMutableFuncrefLocalCallReferenceVectorBranchTransferProduction(t *testi
 
 				wantTail = &enc.NativeTailModule{Plans: []enc.NativeTailPlan{{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 43, FrameBytes: 304, SourceBase: 208, SourceStride: 16, ReferenceBase: 288}}}
 			}
-			wantEntry := []int{0, 1072, 2496, 3216, 3936, 4576}
+			wantEntry := []int{0, 1056, 2384, 3104, 3824, 4464}
 			requireMutableFuncrefCallFrames(t, image)
 			if len(image.Code) > wantCode || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || !image.NativeReferenceFunctions || !image.NativeReferenceCalls || !image.NativeReferenceControl || !reflect.DeepEqual(image.NativeTail, wantTail) {
 				t.Fatalf("reference-vector branch-transfer compilation drifted: tail=%t code=%d digest=%x entries=%v/%v refs=%t/%t/%t tail-plan=%+v", tail, len(image.Code), sha256.Sum256(image.Code), image.Entry, image.InternalEntry, image.NativeReferenceFunctions, image.NativeReferenceCalls, image.NativeReferenceControl, image.NativeTail)
@@ -697,7 +697,7 @@ func TestMutableFuncrefLocalCallReferenceVectorLocalTransferProduction(t *testin
 
 				wantTail = &enc.NativeTailModule{Plans: []enc.NativeTailPlan{{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 43, FrameBytes: 304, SourceBase: 208, SourceStride: 16, ReferenceBase: 288}}}
 			}
-			wantEntry := []int{0, 1072, 2288, 3008, 3728, 4368}
+			wantEntry := []int{0, 1056, 2224, 2944, 3664, 4304}
 			requireMutableFuncrefCallFrames(t, image)
 			if len(image.Code) > wantCode || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || !image.NativeReferenceFunctions || !image.NativeReferenceCalls || !image.NativeReferenceControl || !reflect.DeepEqual(image.NativeTail, wantTail) {
 				t.Fatalf("reference-vector local-transfer compilation drifted: tail=%t code=%d digest=%x entries=%v/%v refs=%t/%t/%t tail-plan=%+v", tail, len(image.Code), sha256.Sum256(image.Code), image.Entry, image.InternalEntry, image.NativeReferenceFunctions, image.NativeReferenceCalls, image.NativeReferenceControl, image.NativeTail)
@@ -732,7 +732,7 @@ func TestMutableFuncrefLocalCallReferenceVectorCarrierProduction(t *testing.T) {
 
 				wantTail = &enc.NativeTailModule{Plans: []enc.NativeTailPlan{{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 13, FrameBytes: 224, SourceBase: 128, SourceStride: 16, ReferenceBase: 208}}}
 			}
-			wantEntry := []int{0, 880, 1904, 2624, 3344, 3984}
+			wantEntry := []int{0, 880, 1856, 2576, 3296, 3936}
 			requireMutableFuncrefCallFrames(t, image)
 			if len(image.Code) > wantCode || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || !image.NativeReferenceFunctions || !image.NativeReferenceCalls || !image.NativeReferenceControl || !reflect.DeepEqual(image.NativeTail, wantTail) {
 				t.Fatalf("reference-vector-carrier compilation drifted: tail=%t code=%d digest=%x entries=%v/%v refs=%t/%t/%t tail-plan=%+v", tail, len(image.Code), sha256.Sum256(image.Code), image.Entry, image.InternalEntry, image.NativeReferenceFunctions, image.NativeReferenceCalls, image.NativeReferenceControl, image.NativeTail)
@@ -755,7 +755,7 @@ func TestMutableFuncrefLocalCallHostReferenceCarrierProduction(t *testing.T) {
 		t.Fatal("host-reference-carrier local-call compilation", err)
 	}
 
-	wantEntry := []int{0, 720, 1600, 2320, 3040, 3696}
+	wantEntry := []int{0, 720, 1568, 2288, 3008, 3664}
 	requireMutableFuncrefCallFrames(t, image)
 	if len(image.Code) > 7548 || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || !image.NativeReferenceFunctions || !image.NativeReferenceCalls || !image.NativeReferenceControl || image.NativeTail != nil {
 		t.Fatalf("host-reference-carrier local-call compilation drifted: code=%d digest=%x entries=%v/%v refs=%t/%t/%t tail=%+v", len(image.Code), sha256.Sum256(image.Code), image.Entry, image.InternalEntry, image.NativeReferenceFunctions, image.NativeReferenceCalls, image.NativeReferenceControl, image.NativeTail)
@@ -776,7 +776,7 @@ func TestMutableFuncrefLocalTailCallHostReferenceCarrierProduction(t *testing.T)
 		t.Fatal("host-reference-carrier local-tail-call compilation", err)
 	}
 
-	wantEntry := []int{0, 720, 1600, 2320, 3040, 3696}
+	wantEntry := []int{0, 720, 1568, 2288, 3008, 3664}
 	wantPlan := enc.NativeTailPlan{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 15, FrameBytes: 160, SourceBase: 96, SourceStride: 8, ReferenceBase: 144}
 	requireMutableFuncrefCallFrames(t, image)
 	if len(image.Code) > 5212 || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || image.NativeTail == nil || !slices.Equal(image.NativeTail.Plans, []enc.NativeTailPlan{wantPlan}) || !image.NativeReferenceFunctions || !image.NativeReferenceCalls || !image.NativeReferenceControl {
@@ -798,7 +798,7 @@ func TestMutableFuncrefLocalCallReferenceCarrierProduction(t *testing.T) {
 		t.Fatal("reference-carrier local-call compilation", err)
 	}
 
-	wantEntry := []int{0, 672, 1408, 2128, 2848, 3504}
+	wantEntry := []int{0, 672, 1376, 2096, 2816, 3472}
 	requireMutableFuncrefCallFrames(t, image)
 	if len(image.Code) > 7244 || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || !image.NativeReferenceFunctions || !image.NativeReferenceCalls || !image.NativeReferenceControl || image.NativeTail != nil {
 		t.Fatalf("reference-carrier local-call compilation drifted: code=%d digest=%x entries=%v/%v refs=%t/%t/%t tail=%+v", len(image.Code), sha256.Sum256(image.Code), image.Entry, image.InternalEntry, image.NativeReferenceFunctions, image.NativeReferenceCalls, image.NativeReferenceControl, image.NativeTail)
@@ -819,7 +819,7 @@ func TestMutableFuncrefLocalTailCallReferenceCarrierProduction(t *testing.T) {
 		t.Fatal("reference-carrier local-tail-call compilation", err)
 	}
 
-	wantEntry := []int{0, 672, 1408, 2128, 2848, 3504}
+	wantEntry := []int{0, 672, 1376, 2096, 2816, 3472}
 	wantPlan := enc.NativeTailPlan{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 11, FrameBytes: 128, SourceBase: 80, SourceStride: 8, ReferenceBase: 112}
 	requireMutableFuncrefCallFrames(t, image)
 	if len(image.Code) > 4972 || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || image.NativeTail == nil || !slices.Equal(image.NativeTail.Plans, []enc.NativeTailPlan{wantPlan}) || !image.NativeReferenceFunctions || !image.NativeReferenceCalls || !image.NativeReferenceControl {
@@ -862,7 +862,7 @@ func TestMutableFuncrefLocalTailCallMixedVectorProduction(t *testing.T) {
 		t.Fatal("mixed vector local-tail-call compilation", err)
 	}
 
-	wantEntry := []int{0, 768, 1680, 2400, 3120, 3760}
+	wantEntry := []int{0, 768, 1632, 2352, 3072, 3712}
 	wantPlan := enc.NativeTailPlan{Kind: enc.NativeTailReference, TypeIndex: 0, FunctionIndex: 5, SourcePC: 9, FrameBytes: 160, SourceBase: 96, SourceStride: 16, ReferenceBase: 144}
 	requireMutableFuncrefCallFrames(t, image)
 	if len(image.Code) > 5308 || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || image.NativeTail == nil || !slices.Equal(image.NativeTail.Plans, []enc.NativeTailPlan{wantPlan}) || !image.NativeReferenceFunctions || image.NativeReferenceCalls || !image.NativeReferenceControl {
@@ -884,7 +884,7 @@ func TestMutableFuncrefLocalCallMixedVectorProduction(t *testing.T) {
 		t.Fatal("mixed vector local-call compilation", err)
 	}
 
-	wantEntry := []int{0, 768, 1680, 2400, 3120, 3760}
+	wantEntry := []int{0, 768, 1632, 2352, 3072, 3712}
 	requireMutableFuncrefCallFrames(t, image)
 	if len(image.Code) > 7596 || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || !image.NativeReferenceFunctions || !image.NativeReferenceCalls || !image.NativeReferenceControl {
 		t.Fatalf("mixed vector local-call compilation drifted: code=%d digest=%x entries=%v/%v ref=%t/%t/%t", len(image.Code), sha256.Sum256(image.Code), image.Entry, image.InternalEntry, image.NativeReferenceFunctions, image.NativeReferenceCalls, image.NativeReferenceControl)
@@ -926,7 +926,7 @@ func TestMutableFuncrefLocalCallWideI32Production(t *testing.T) {
 		t.Fatal("wide i32 local-call compilation", err)
 	}
 
-	wantEntry := []int{0, 800, 1952, 2672, 3392, 4048}
+	wantEntry := []int{0, 800, 1744, 2464, 3184, 3840}
 	requireMutableFuncrefCallFrames(t, image)
 	if len(image.Code) > 8060 || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || !image.NativeReferenceFunctions || !image.NativeReferenceCalls || !image.NativeReferenceControl {
 		t.Fatalf("wide i32 local-call compilation drifted: code=%d digest=%x entries=%v/%v ref=%t/%t/%t", len(image.Code), sha256.Sum256(image.Code), image.Entry, image.InternalEntry, image.NativeReferenceFunctions, image.NativeReferenceCalls, image.NativeReferenceControl)
@@ -947,7 +947,7 @@ func TestMutableFuncrefLocalCallMixedProduction(t *testing.T) {
 		t.Fatal("mixed local-call compilation", err)
 	}
 
-	wantEntry := []int{0, 672, 1504, 2224, 2944, 3600}
+	wantEntry := []int{0, 672, 1472, 2192, 2912, 3568}
 	requireMutableFuncrefCallFrames(t, image)
 	if len(image.Code) > 7340 || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || !image.NativeReferenceFunctions || !image.NativeReferenceCalls || !image.NativeReferenceControl {
 		t.Fatalf("mixed local-call compilation drifted: code=%d digest=%x entries=%v/%v ref=%t/%t/%t", len(image.Code), sha256.Sum256(image.Code), image.Entry, image.InternalEntry, image.NativeReferenceFunctions, image.NativeReferenceCalls, image.NativeReferenceControl)
@@ -971,7 +971,7 @@ func TestMutableFuncrefLocalCallI32Production(t *testing.T) {
 		t.Fatal("mutable funcref i32 local-call compilation", err)
 	}
 
-	wantEntry := []int{0, 608, 1264, 1984, 2704, 3360}
+	wantEntry := []int{0, 608, 1232, 1952, 2672, 3328}
 	requireMutableFuncrefCallFrames(t, image)
 	if len(image.Code) > 6940 || !slices.Equal(image.Entry, wantEntry) || !slices.Equal(image.InternalEntry, wantEntry) || !image.NativeReferenceFunctions || !image.NativeReferenceCalls || !image.NativeReferenceControl {
 		t.Fatalf("mutable funcref i32 local-call compilation drifted: code=%d digest=%x entries=%v/%v ref=%t/%t/%t", len(image.Code), sha256.Sum256(image.Code), image.Entry, image.InternalEntry, image.NativeReferenceFunctions, image.NativeReferenceCalls, image.NativeReferenceControl)
@@ -984,7 +984,7 @@ func TestMutableFuncrefLocalCallScalarProduction(t *testing.T) {
 		bytes  int
 		entry  []int
 	}{
-		"i64": {mutableFuncrefLocalCallI64Source, 6908, []int{0, 608, 1248, 1968, 2688, 3344}},
+		"i64": {mutableFuncrefLocalCallI64Source, 6908, []int{0, 608, 1232, 1952, 2672, 3328}},
 		"f32": {mutableFuncrefLocalCallF32Source, 6940, []int{0, 608, 1264, 1984, 2704, 3360}},
 		"f64": {mutableFuncrefLocalCallF64Source, 6924, []int{0, 608, 1264, 1984, 2704, 3360}},
 	}

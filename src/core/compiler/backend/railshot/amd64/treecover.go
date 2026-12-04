@@ -26,7 +26,7 @@ func (f *fn) tryAssociativeTree(node *elem, dest Reg) Reg {
 		}
 	}
 	requestedDest := dest != regNone
-	need := treeRegisterNeed(node)
+	need := f.s.treeRegisterNeed(node)
 	if !associativeOp(node.deferredOp()) || need < 3 {
 		return regNone
 	}
@@ -36,7 +36,7 @@ func (f *fn) tryAssociativeTree(node *elem, dest Reg) Reg {
 	if need < minAssociativeNeed && (requestedDest || node.deferredOp() == opAdd) {
 		return regNone
 	}
-	n, first, _, ok := inspectAssociativeTree(node, node.deferredOp(), node.valueType())
+	n, first, _, ok := f.s.inspectAssociativeTree(node, node.deferredOp(), node.valueType())
 	if !ok || n < 3 {
 		return regNone
 	}
@@ -48,7 +48,7 @@ func (f *fn) tryAssociativeTree(node *elem, dest Reg) Reg {
 		// value once and retarget the remaining reads to that pinned copy. Owned
 		// register aliases stay on the ordinary path: changing those would also
 		// require transferring allocator ownership.
-		alias, count, replaceable := associativeDestLeaves(node, node.deferredOp(), node.valueType(), dest)
+		alias, count, replaceable := f.s.associativeDestLeaves(node, node.deferredOp(), node.valueType(), dest)
 		if count > 1 && !replaceable {
 			return regNone
 		}
@@ -66,7 +66,7 @@ func (f *fn) tryAssociativeTree(node *elem, dest Reg) Reg {
 		aliasCopy = f.allocReg(maskOf(dest))
 		f.moveInt(aliasCopy, dest, node.valueType())
 		f.pinned = f.pinned.add(aliasCopy)
-		replaceAssociativeAliasLeaves(node, node.deferredOp(), node.valueType(), first, dest, aliasCopy)
+		f.s.replaceAssociativeAliasLeaves(node, node.deferredOp(), node.valueType(), first, dest, aliasCopy)
 	}
 
 	// Start with the most expensive leaf; every remaining leaf is then consumed
@@ -106,7 +106,7 @@ func (f *fn) tryAffineAddTree(node *elem, dest Reg) Reg {
 	if !f.opt(optAssocTree) || node.valueType() != mtI32 && node.valueType() != mtI64 {
 		return regNone
 	}
-	reg, count, constant, ok := inspectAffineAddTree(node, node.valueType(), regNone, 0, 0)
+	reg, count, constant, ok := f.s.inspectAffineAddTree(node, node.valueType(), regNone, 0, 0)
 	if !ok || count < 2 {
 		return regNone
 	}
@@ -140,13 +140,13 @@ func (f *fn) tryAffineAddTree(node *elem, dest Reg) Reg {
 	return dest
 }
 
-func inspectAffineAddTree(e *elem, typ machineType, reg Reg, count int, constant int64) (Reg, int, int64, bool) {
+func (s *stack) inspectAffineAddTree(e *elem, typ machineType, reg Reg, count int, constant int64) (Reg, int, int64, bool) {
 	if e.isDeferred() && e.deferredOp() == opAdd && e.valueType() == typ {
-		reg, count, constant, ok := inspectAffineAddTree(e.arg0, typ, reg, count, constant)
+		reg, count, constant, ok := s.inspectAffineAddTree(s.child0(e), typ, reg, count, constant)
 		if !ok {
 			return regNone, 0, 0, false
 		}
-		return inspectAffineAddTree(e.arg1, typ, reg, count, constant)
+		return s.inspectAffineAddTree(s.child1(e), typ, reg, count, constant)
 	}
 	if !e.isValue() || e.st.typ != typ {
 		return regNone, 0, 0, false
@@ -168,22 +168,22 @@ func inspectAffineAddTree(e *elem, typ machineType, reg Reg, count int, constant
 // reports whether all matching reads are borrowed pinned locals/globals. One
 // aliasing leaf can safely seed an in-place accumulator. Several replaceable
 // reads can share one saved copy without changing allocator ownership.
-func associativeDestLeaves(e *elem, op wOp, typ machineType, dest Reg) (leaf *elem, count int, replaceable bool) {
+func (s *stack) associativeDestLeaves(e *elem, op wOp, typ machineType, dest Reg) (leaf *elem, count int, replaceable bool) {
 	if e.isDeferred() && e.deferredOp() == op && e.valueType() == typ {
-		left, ln, ld := associativeDestLeaves(e.arg0, op, typ, dest)
-		right, rn, rd := associativeDestLeaves(e.arg1, op, typ, dest)
+		left, ln, ld := s.associativeDestLeaves(s.child0(e), op, typ, dest)
+		right, rn, rd := s.associativeDestLeaves(s.child1(e), op, typ, dest)
 		if ln != 0 {
 			return left, ln + rn, ld && rd
 		}
 		return right, rn, rd
 	}
-	if treeUsesReg(e, dest) {
-		return e, 1, treeRegReplaceable(e, dest)
+	if s.treeUsesReg(e, dest) {
+		return e, 1, s.treeRegReplaceable(e, dest)
 	}
 	return nil, 0, true
 }
 
-func treeRegReplaceable(e *elem, reg Reg) bool {
+func (s *stack) treeRegReplaceable(e *elem, reg Reg) bool {
 	if e == nil {
 		return true
 	}
@@ -198,22 +198,22 @@ func treeRegReplaceable(e *elem, reg Reg) bool {
 		}
 	}
 	return e.isDeferred() &&
-		treeRegReplaceable(e.arg0, reg) && treeRegReplaceable(e.arg1, reg)
+		s.treeRegReplaceable(s.child0(e), reg) && s.treeRegReplaceable(s.child1(e), reg)
 }
 
-func replaceAssociativeAliasLeaves(e *elem, op wOp, typ machineType, first *elem, from, to Reg) {
+func (s *stack) replaceAssociativeAliasLeaves(e *elem, op wOp, typ machineType, first *elem, from, to Reg) {
 	if e.isDeferred() && e.deferredOp() == op && e.valueType() == typ {
-		replaceAssociativeAliasLeaves(e.arg0, op, typ, first, from, to)
-		replaceAssociativeAliasLeaves(e.arg1, op, typ, first, from, to)
+		s.replaceAssociativeAliasLeaves(s.child0(e), op, typ, first, from, to)
+		s.replaceAssociativeAliasLeaves(s.child1(e), op, typ, first, from, to)
 		return
 	}
 	if e == first {
 		return
 	}
-	replaceBorrowedTreeReg(e, from, to)
+	s.replaceBorrowedTreeReg(e, from, to)
 }
 
-func replaceBorrowedTreeReg(e *elem, from, to Reg) {
+func (s *stack) replaceBorrowedTreeReg(e *elem, from, to Reg) {
 	if e == nil {
 		return
 	}
@@ -224,12 +224,12 @@ func replaceBorrowedTreeReg(e *elem, from, to Reg) {
 		return
 	}
 	if e.isDeferred() {
-		replaceBorrowedTreeReg(e.arg0, from, to)
-		replaceBorrowedTreeReg(e.arg1, from, to)
+		s.replaceBorrowedTreeReg(s.child0(e), from, to)
+		s.replaceBorrowedTreeReg(s.child1(e), from, to)
 	}
 }
 
-func treeUsesReg(e *elem, reg Reg) bool {
+func (s *stack) treeUsesReg(e *elem, reg Reg) bool {
 	if e == nil {
 		return false
 	}
@@ -241,13 +241,13 @@ func treeUsesReg(e *elem, reg Reg) bool {
 		return false
 	}
 	return e.isDeferred() &&
-		(treeUsesReg(e.arg0, reg) || treeUsesReg(e.arg1, reg))
+		(s.treeUsesReg(s.child0(e), reg) || s.treeUsesReg(s.child1(e), reg))
 }
 
 // treeAccumulatorSafe is stricter than reorder safety: every covered leaf may
 // be condensed while the accumulator is live. Variable shifts are excluded
 // because their fixed RCX role can evict an accumulator that landed in RCX.
-func treeAccumulatorSafe(e *elem) bool {
+func (s *stack) treeAccumulatorSafe(e *elem) bool {
 	if e == nil {
 		return false
 	}
@@ -263,13 +263,13 @@ func treeAccumulatorSafe(e *elem) bool {
 		return false
 	}
 	if isShift(e.deferredOp()) {
-		if e.arg1 == nil || !e.arg1.isValue() || e.arg1.st.kind != stConst {
+		if e.child1ID() == 0 || !s.child1(e).isValue() || s.child1(e).st.kind != stConst {
 			return false
 		}
 	} else if !(isBinALU(e.deferredOp()) || isCompare(e.deferredOp()) || isUnary(e.deferredOp()) || isConvert(e.deferredOp())) {
 		return false
 	}
-	return treeAccumulatorSafe(e.arg0) && (e.arg1 == nil || treeAccumulatorSafe(e.arg1))
+	return s.treeAccumulatorSafe(s.child0(e)) && (e.child1ID() == 0 || s.treeAccumulatorSafe(s.child1(e)))
 }
 
 func associativeOp(op wOp) bool {
@@ -282,10 +282,10 @@ func associativeOp(op wOp) bool {
 
 // inspectAssociativeTree validates accumulator safety and returns the leaf with
 // the greatest stored register need. Work is bounded by maxDeferDepth.
-func inspectAssociativeTree(e *elem, op wOp, typ machineType) (n int, first *elem, need int16, ok bool) {
+func (s *stack) inspectAssociativeTree(e *elem, op wOp, typ machineType) (n int, first *elem, need int16, ok bool) {
 	if e.isDeferred() && e.deferredOp() == op && e.valueType() == typ {
-		ln, lf, lneed, lok := inspectAssociativeTree(e.arg0, op, typ)
-		rn, rf, rneed, rok := inspectAssociativeTree(e.arg1, op, typ)
+		ln, lf, lneed, lok := s.inspectAssociativeTree(s.child0(e), op, typ)
+		rn, rf, rneed, rok := s.inspectAssociativeTree(s.child1(e), op, typ)
 		if !lok || !rok {
 			return 0, nil, 0, false
 		}
@@ -294,16 +294,16 @@ func inspectAssociativeTree(e *elem, op wOp, typ machineType) (n int, first *ele
 		}
 		return ln + rn, lf, lneed, true
 	}
-	if !treeAccumulatorSafe(e) {
+	if !s.treeAccumulatorSafe(e) {
 		return 0, nil, 0, false
 	}
-	return 1, e, treeRegisterNeed(e), true
+	return 1, e, s.treeRegisterNeed(e), true
 }
 
 func (f *fn) applyAssociativeLeaves(e *elem, op wOp, typ machineType, first *elem, dest Reg) {
 	if e.isDeferred() && e.deferredOp() == op && e.valueType() == typ {
-		f.applyAssociativeLeaves(e.arg0, op, typ, first, dest)
-		f.applyAssociativeLeaves(e.arg1, op, typ, first, dest)
+		f.applyAssociativeLeaves(f.s.child0(e), op, typ, first, dest)
+		f.applyAssociativeLeaves(f.s.child1(e), op, typ, first, dest)
 		return
 	}
 	if e == first {

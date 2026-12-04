@@ -58,7 +58,7 @@ func testRemainderPairCopies(t *testing.T, words []uint32) {
 func TestRemainderPairRejectsLiveScratch(t *testing.T) {
 	f := gpClassEmitter()
 	f.pinnedLocalMask = maskOf(X1, X2, X3, X5)
-	f.regUser[X10] = &elem{}
+	f.regUser[X10], _ = f.s.alloc()
 	words := remainderPairWords(false)
 	body := append([]uint32(nil), words[:3]...)
 	body[2] = body[2]&^31 | uint32(X10)
@@ -83,7 +83,7 @@ func TestRemainderPairRejectsUnsafeShapes(t *testing.T) {
 		func(f *fn, w []uint32) { f.pinnedLocalMask = f.pinnedLocalMask.add(X9) },
 		func(f *fn, w []uint32) { f.pinned = f.pinned.add(X9) },
 		func(f *fn, w []uint32) { f.reserved = f.reserved.add(X9) },
-		func(f *fn, w []uint32) { f.regUser[X9] = &elem{} },
+		func(f *fn, w []uint32) { f.regUser[X9] = sentinelNodeID },
 	} {
 		f := gpClassEmitter()
 		f.pinnedLocalMask = maskOf(X1, X2, X3, X5)

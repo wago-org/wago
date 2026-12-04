@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 // Operand-stack arena sizing, ported from amd64/stack_test.go. The arena-capacity
@@ -20,8 +21,8 @@ import (
 
 func TestNewStackArenaDefaultCapacityArm64(t *testing.T) {
 	s := newStack()
-	if cap(s.chunks[0]) != defaultStackArenaCap {
-		t.Fatalf("stack arena cap = %d, want %d", cap(s.chunks[0]), defaultStackArenaCap)
+	if cap(s.first) != defaultStackArenaCap {
+		t.Fatalf("stack arena cap = %d, want %d", cap(s.first), defaultStackArenaCap)
 	}
 }
 
@@ -36,8 +37,8 @@ func TestNewStackWithCapSizesFirstChunkArm64(t *testing.T) {
 		{defaultStackArenaCap + 1, defaultStackArenaCap + 1},
 	} {
 		s := newStackWithCap(tc.hint)
-		if cap(s.chunks[0]) != tc.want {
-			t.Fatalf("newStackWithCap(%d) cap = %d, want %d", tc.hint, cap(s.chunks[0]), tc.want)
+		if cap(s.first) != tc.want {
+			t.Fatalf("newStackWithCap(%d) cap = %d, want %d", tc.hint, cap(s.first), tc.want)
 		}
 		if s.head == nil || s.head.next != sentinelNodeID || s.head.prev != sentinelNodeID {
 			t.Fatalf("newStackWithCap(%d) did not initialize sentinel links", tc.hint)
@@ -48,15 +49,30 @@ func TestNewStackWithCapSizesFirstChunkArm64(t *testing.T) {
 func TestStackNodeIDsSurviveChunkGrowthArm64(t *testing.T) {
 	s := newStackWithCap(minStackArenaCap)
 	firstID, first := s.alloc()
-	for len(s.chunks) == 1 {
+	for s.chunkCount() == 1 {
 		s.alloc()
 	}
 	secondID, second := s.alloc()
 	if firstID == nilNodeID || secondID == nilNodeID || firstID == secondID {
 		t.Fatalf("node IDs = %d, %d; want distinct nonzero IDs", firstID, secondID)
 	}
-	if s.node(firstID) != first || s.node(secondID) != second {
+	if s.node(firstID) != first || s.node(secondID) != second || s.id(first) != firstID || s.id(second) != secondID {
 		t.Fatal("node ID changed identity after arena chunk growth")
+	}
+}
+
+func TestOperandTapeMemoryReferencePayloadArm64(t *testing.T) {
+	const displacement = -1 << 31
+	const lastLocal = int(wasm.MaximumFunctionLocals) - 1
+	load := memRefStorage(X12, displacement, 4, true, true, lastLocal, lastLocal-1).withMemUXTW()
+	if load.memDisp() != displacement || load.memSize() != 4 || !load.memSigned() || !load.memUXTW() ||
+		load.memBorrow() != lastLocal || load.memAliasLocal() != lastLocal-1 {
+		t.Fatalf("packed signed load = %+v", load)
+	}
+	fload := fmemRefStorage(X13, -8, true, -1, lastLocal)
+	if fload.typ != mtF64 || fload.memDisp() != -8 || fload.memSize() != 8 ||
+		fload.memSigned() || fload.memUXTW() || fload.memBorrow() != -1 || fload.memAliasLocal() != lastLocal {
+		t.Fatalf("packed floating-point load = %+v", fload)
 	}
 }
 
@@ -65,8 +81,8 @@ func TestStackCustomSidecarIsLazyAndClearedArm64(t *testing.T) {
 	_, ordinaryReserved := s.nodeMemory()
 	e := s.pushValue(storage{kind: stReg, typ: mtCustom})
 	s.setElemCold(e, nil, []Reg{1, 2})
-	if e.st.cold == 0 || len(s.coldValues()) != 1 {
-		t.Fatalf("custom sidecar index=%d len=%d, want nonzero and 1", e.st.cold, len(s.coldValues()))
+	if e.st.cval == 0 || len(s.coldValues()) != 1 {
+		t.Fatalf("custom sidecar index=%d len=%d, want nonzero and 1", e.st.cval, len(s.coldValues()))
 	}
 	if _, reserved := s.nodeMemory(); reserved <= ordinaryReserved {
 		t.Fatalf("reserved node memory = %d, want more than ordinary %d", reserved, ordinaryReserved)
@@ -90,7 +106,7 @@ func TestHintedStackGrowthMatchesLegacyRetentionArm64(t *testing.T) {
 		hinted.alloc()
 		legacy.alloc()
 	}
-	if len(hinted.chunks) < 2 || cap(hinted.chunks[1]) != 768-firstCap {
+	if hinted.chunkCount() < 2 || cap(*hinted.chunk(1)) != 768-firstCap {
 		t.Fatalf("hinted fallback chunks = %v, want second cap %d", stackChunkCapsArm64(hinted), 768-firstCap)
 	}
 	if got, want := retainedStackArenaCapacityArm64(hinted), retainedStackArenaCapacityArm64(legacy); got != want {
@@ -123,7 +139,7 @@ func TestStackFinishFunctionRetainsBoundedReusableOverflowArm64(t *testing.T) {
 	if got := s.finishFunction(); got != 0 {
 		t.Fatalf("ordinary function discarded %d bytes, want 0", got)
 	}
-	overflow := &s.chunks[1][0]
+	overflow := &(*s.chunk(1))[0]
 
 	s.reset()
 	for i := 1; i < 4; i++ {
@@ -137,7 +153,7 @@ func TestStackFinishFunctionRetainsBoundedReusableOverflowArm64(t *testing.T) {
 	for i := 1; i < nodes; i++ {
 		s.alloc()
 	}
-	if got := &s.chunks[1][0]; got != overflow {
+	if got := &(*s.chunk(1))[0]; got != overflow {
 		t.Fatal("recurring ordinary demand did not reuse overflow backing")
 	}
 	if got := s.finishFunction(); got != 0 {
@@ -149,52 +165,49 @@ func TestStackFinishFunctionRetainsBoundedReusableOverflowArm64(t *testing.T) {
 	for i := 1; i < giantNodes; i++ {
 		s.alloc()
 	}
-	oldChunks := s.chunks
+	oldOverflow := s.sidecar.overflow
 	oldCapacity := retainedStackArenaCapacityArm64(s)
 	keepCapacity := 0
 	keep := 0
-	for i := range s.chunks {
-		chunkBytes := uint64(cap(s.chunks[i])) * uint64(unsafe.Sizeof(elem{}))
+	for i, count := 0, s.chunkCount(); i < count; i++ {
+		chunkBytes := uint64(cap(*s.chunk(i))) * uint64(unsafe.Sizeof(elem{}))
 		if i != 0 && uint64(keepCapacity)*uint64(unsafe.Sizeof(elem{}))+chunkBytes > shared.MaxRetainedStackArenaBytes {
 			break
 		}
-		keepCapacity += cap(s.chunks[i])
+		keepCapacity += cap(*s.chunk(i))
 		keep = i + 1
 	}
 	wantDiscarded := uint64(oldCapacity-keepCapacity) * uint64(unsafe.Sizeof(elem{}))
 	if got := s.finishFunction(); got != wantDiscarded {
 		t.Fatalf("giant overflow discarded %d bytes, want %d", got, wantDiscarded)
 	}
-	if len(s.chunks) != keep {
-		t.Fatalf("retained chunks = %d, want %d", len(s.chunks), keep)
+	if s.chunkCount() != keep {
+		t.Fatalf("retained chunks = %d, want %d", s.chunkCount(), keep)
 	}
-	for i := keep; i < len(oldChunks); i++ {
-		if oldChunks[i] != nil {
+	for i := keep; i <= len(oldOverflow); i++ {
+		if oldOverflow[i-1] != nil {
 			t.Fatalf("discarded chunk %d still has a slice header", i)
 		}
 	}
-	if stale := s.chunks[0][:cap(s.chunks[0])][1]; stale.prev != nilNodeID || stale.next != nilNodeID || stale.child0ID() != nilNodeID || stale.child1ID() != nilNodeID {
+	if stale := s.first[:cap(s.first)][1]; stale.prev != nilNodeID || stale.next != nilNodeID || stale.child0ID() != nilNodeID || stale.child1ID() != nilNodeID {
 		t.Fatal("retained backing still points at prior-function nodes")
 	}
 }
 
-func TestScratchClearNodeReferencesArm64(t *testing.T) {
-	e := &elem{}
-	sc := scratch{}
-	sc.fnState.regUser[0] = e
-	sc.fnState.fregUser[0] = e
-	sc.transient.tmpRoots = make([]*elem, 1, 4)
-	sc.transient.tmpRoots[:cap(sc.transient.tmpRoots)][3] = e
-	sc.transient.tmpDeferred = make([]deferredArg, 1, 4)
-	sc.transient.tmpDeferred[:cap(sc.transient.tmpDeferred)][3].root = e
+func TestScratchResetsOperandIDsArm64(t *testing.T) {
+	sc := scratch{stack: newStack()}
+	id, _ := sc.stack.alloc()
+	sc.fnState.regUser[0] = id
+	sc.fnState.fregUser[0] = id
+	sc.transient.tmpRoots = []nodeID{id}
+	sc.transient.tmpDeferred = []deferredArg{{root: id}}
 
-	sc.clearNodeReferences()
-	if sc.fnState.regUser[0] != nil || sc.fnState.fregUser[0] != nil {
+	sc.resetOperandScratch()
+	if sc.fnState.regUser[0] != nilNodeID || sc.fnState.fregUser[0] != nilNodeID {
 		t.Fatal("register-user table retained an operand node")
 	}
-	if sc.transient.tmpRoots[:cap(sc.transient.tmpRoots)][3] != nil ||
-		sc.transient.tmpDeferred[:cap(sc.transient.tmpDeferred)][3].root != nil {
-		t.Fatal("pointer-bearing scratch capacity retained an operand node")
+	if len(sc.transient.tmpRoots) != 0 || len(sc.transient.tmpDeferred) != 0 {
+		t.Fatal("scratch schedules retained active operand IDs")
 	}
 }
 
@@ -228,24 +241,24 @@ func TestScratchNodeResourceStatsArm64(t *testing.T) {
 
 func retainedStackArenaCapacityArm64(s *stack) int {
 	total := 0
-	for i := range s.chunks {
-		total += cap(s.chunks[i])
+	for i, count := 0, s.chunkCount(); i < count; i++ {
+		total += cap(*s.chunk(i))
 	}
 	return total
 }
 
 func stackChunkCapsArm64(s *stack) []int {
-	caps := make([]int, len(s.chunks))
-	for i := range s.chunks {
-		caps[i] = cap(s.chunks[i])
+	caps := make([]int, s.chunkCount())
+	for i, count := 0, s.chunkCount(); i < count; i++ {
+		caps[i] = cap(*s.chunk(i))
 	}
 	return caps
 }
 
 func TestStackArenaCapForBodyTinyFunctionArm64(t *testing.T) {
 	s := newStackWithCap(stackArenaCapForBody(0, 0))
-	if cap(s.chunks[0]) != minStackArenaCap {
-		t.Fatalf("tiny stack arena cap = %d, want %d", cap(s.chunks[0]), minStackArenaCap)
+	if cap(s.first) != minStackArenaCap {
+		t.Fatalf("tiny stack arena cap = %d, want %d", cap(s.first), minStackArenaCap)
 	}
 }
 
@@ -254,16 +267,16 @@ func TestStackArenaCapForBodyMediumFunctionArm64(t *testing.T) {
 	const locals = 12
 	want := bodyLen/2 + locals/4 + 1
 	s := newStackWithCap(stackArenaCapForBody(bodyLen, locals))
-	if cap(s.chunks[0]) != want {
-		t.Fatalf("medium stack arena cap = %d, want %d", cap(s.chunks[0]), want)
+	if cap(s.first) != want {
+		t.Fatalf("medium stack arena cap = %d, want %d", cap(s.first), want)
 	}
 }
 
 func TestStackArenaCapForBodyLargeFunctionArm64(t *testing.T) {
 	s := newStackWithCap(stackArenaCapForBody(1024, 128))
 	want := stackArenaCapForBody(1024, 128)
-	if cap(s.chunks[0]) != want {
-		t.Fatalf("large stack arena cap = %d, want %d", cap(s.chunks[0]), want)
+	if cap(s.first) != want {
+		t.Fatalf("large stack arena cap = %d, want %d", cap(s.first), want)
 	}
 }
 
@@ -283,7 +296,7 @@ func TestInitialChunkCacheOwnsNoPointers(t *testing.T) {
 		}
 	}
 	check(reflect.TypeOf(initialStackChunk{}))
-	if got := unsafe.Sizeof(initialStackChunk{}); got != 8192 {
+	if got := unsafe.Sizeof(initialStackChunk{}); got != 6<<10 {
 		t.Fatalf("cache bytes=%d", got)
 	}
 }
@@ -300,10 +313,10 @@ func TestInitialChunkCacheExclusiveAndCleared(t *testing.T) {
 	node.st = storage{kind: stConst, cval: 12345, typ: mtI64, meta: 31}
 	node.next = 123
 	sc := scratch{stack: a}
-	sc.fnState.regUser[0] = node
-	sc.transient.tmpRoots = []*elem{node}
+	sc.fnState.regUser[0] = sc.stack.id(node)
+	sc.transient.tmpRoots = []nodeID{a.id(node)}
 	sc.cacheInitialStackChunk()
-	if sc.fnState.regUser[0] != nil || sc.transient.tmpRoots[0] != nil || a.head != nil || a.chunks[0] != nil {
+	if sc.fnState.regUser[0] != nilNodeID || len(sc.transient.tmpRoots) != 0 || a.head != nil || a.first != nil {
 		t.Fatal("return retained owner links")
 	}
 	b.cacheInitialChunk()
@@ -347,4 +360,26 @@ func TestInitialChunkCacheConcurrentOwnership(t *testing.T) {
 		}(worker)
 	}
 	wg.Wait()
+}
+
+func TestRewindCanonicalOperandsReusesDetachedArena(t *testing.T) {
+	f := fn{s: newStackWithCap(16)}
+	for i := 0; i < 128; i++ {
+		f.s.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(i)})
+	}
+	f.setDepthTypesWithGCRoots([]machineType{mtV128, mtI64}, []bool{false, true})
+	if !f.s.rewindPending || f.s.cur == 0 {
+		t.Fatal("canonical frame did not leave a detached arena suffix")
+	}
+	f.rewindCanonicalOperands()
+	if f.s.rewindPending || f.s.cur != 0 {
+		t.Fatal("canonical rewind did not reuse the initial chunk")
+	}
+	first := f.s.node(f.s.head.next)
+	second := f.s.node(first.next)
+	if first.st.kind != stSlot || first.st.typ != mtV128 || first.st.aux != 0 || first.st.hasGCRoot() ||
+		second.st.kind != stSlot || second.st.typ != mtI64 || second.st.aux != 2 || !second.st.hasGCRoot() ||
+		second.next != sentinelNodeID {
+		t.Fatalf("incorrect canonical frame after rewind: first=%+v second=%+v", first.st, second.st)
+	}
 }

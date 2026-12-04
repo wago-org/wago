@@ -15,9 +15,13 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/wago-org/wago/internal/buildfeatures"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 	"github.com/wago-org/wago/src/core/runtime/abi"
 )
+
+const tinygoPreparedIntForImage = buildfeatures.StandaloneDirectIntFixed
+const tinygoPreparedLightIntForImage = tinygoPreparedIntForImage && buildfeatures.StandaloneDirectIntBoundedLight
 
 // TinyGo cannot assemble the Plan9 arm64 trampolines. Its indirect func calls
 // use AAPCS64: X0-X3 carry the wrapper arguments, X4 carries the foreign stack
@@ -177,10 +181,15 @@ func initTinyGoARM64Entries() error {
 		return nil
 	}
 	wrapper := tinygoARM64EntryCode(true)
-	integerWrapper := tinygoARM64EntryCode(false)
-	lightInt := tinygoARM64IntEntryCode(true)
-	fullInt := tinygoARM64IntEntryCode(false)
-	integerPark := tinygoARM64PreparedHostPark()
+	var integerWrapper, lightInt, fullInt, integerPark []byte
+	if tinygoPreparedIntForImage {
+		integerWrapper = tinygoARM64EntryCode(false)
+		fullInt = tinygoARM64IntEntryCode(false)
+		integerPark = tinygoARM64PreparedHostPark()
+	}
+	if tinygoPreparedLightIntForImage {
+		lightInt = tinygoARM64IntEntryCode(true)
+	}
 	code := make([]byte, 0, len(wrapper)+len(integerWrapper)+len(lightInt)+len(fullInt)+len(integerPark))
 	code = append(code, wrapper...)
 	code = append(code, integerWrapper...)
@@ -193,15 +202,17 @@ func initTinyGoARM64Entries() error {
 	}
 	// This one executable image stays mapped for the process lifetime.
 	base := uintptr(unsafe.Pointer(&mem[0]))
-	integerEntry := base + uintptr(len(wrapper))
-	lightEntry := integerEntry + uintptr(len(integerWrapper))
-	tinygoARM64Entries.Store(&tinygoARM64EntryPoints{
-		wrapper:        base,
-		integerWrapper: integerEntry,
-		integerPark:    lightEntry + uintptr(len(lightInt)+len(fullInt)),
-		lightInt:       lightEntry,
-		fullInt:        lightEntry + uintptr(len(lightInt)),
-	})
+	entries := &tinygoARM64EntryPoints{wrapper: base}
+	if tinygoPreparedIntForImage {
+		entries.integerWrapper = base + uintptr(len(wrapper))
+		lightEntry := entries.integerWrapper + uintptr(len(integerWrapper))
+		entries.fullInt = lightEntry + uintptr(len(lightInt))
+		entries.integerPark = entries.fullInt + uintptr(len(fullInt))
+		if tinygoPreparedLightIntForImage {
+			entries.lightInt = lightEntry
+		}
+	}
+	tinygoARM64Entries.Store(entries)
 	return nil
 }
 

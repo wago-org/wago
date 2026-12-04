@@ -121,7 +121,14 @@ func TestCompiledSnapshotOwnsNestedPublicMetadata(t *testing.T) {
 		Data:  []DataInit{{Offset: OffsetInit{Expr: []byte{1}}, Bytes: []byte{1}}}, PassiveData: []PassiveDataInit{{Bytes: []byte{1}}},
 		GCTypeDescs: []gc.TypeDesc{{Fields: []gc.FieldDesc{{}}}},
 	}
-	snapshot, want := cloneCompiledMetadata(c), cloneCompiledMetadata(c)
+	var plan compiledClonePlan
+	if _, err := planCompiledSnapshot(c, 0, &plan); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, want := cloneCompiledMetadataFromPlan(c, plan, false), cloneCompiledMetadata(c)
+	if !reflect.DeepEqual(snapshot, want) {
+		t.Fatal("planned clone changed nested metadata")
+	}
 	var change func(reflect.Value)
 	change = func(v reflect.Value) {
 		switch v.Kind() {

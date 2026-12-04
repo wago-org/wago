@@ -20,8 +20,14 @@ import (
 
 var rv64GCRefCastAbstractCodeDigest = [sha256.Size]byte{0x69, 0x58, 0x40, 0x94, 0xc9, 0xbf, 0xbd, 0x3c, 0xcf, 0x8c, 0x6e, 0x66, 0x6d, 0xe3, 0xa0, 0xe2, 0x78, 0x2c, 0xf6, 0x91, 0xf4, 0x31, 0x86, 0x25, 0x3e, 0x63, 0x52, 0xb4, 0x83, 0x30, 0xfb, 0x18}
 
+var rv64GCRefCastAbstractTapeCodeDigest = [sha256.Size]byte{0xc5, 0xc6, 0x9e, 0x69, 0xf1, 0x79, 0x10, 0x5b, 0x39, 0xbe, 0x74, 0x96, 0x08, 0x2e, 0x28, 0xc1, 0x6a, 0xa8, 0xb7, 0xac, 0xc0, 0xea, 0x77, 0xeb, 0xf7, 0xb8, 0xf1, 0x76, 0x00, 0xaa, 0x9a, 0xf1}
+
 func rv64GCRefCastAbstractExecutionCode(c *Compiled) bool {
-	return c != nil && len(c.code) == 9484 && sha256.Sum256(c.code) == rv64GCRefCastAbstractCodeDigest
+	if c == nil || len(c.code) != 9484 {
+		return false
+	}
+	digest := sha256.Sum256(c.code)
+	return digest == rv64GCRefCastAbstractCodeDigest || digest == rv64GCRefCastAbstractTapeCodeDigest
 }
 
 func rv64GCRefCastAbstract(c *Compiled) bool {
@@ -42,8 +48,8 @@ func rv64GCRefCastAbstract(c *Compiled) bool {
 		return false
 	}
 	d := c.memoryDir
-	if d == nil || len(d.defs) != 0 || len(d.exports) != 0 || !d.exactExports || d.staged || d.stagedMemory64 || len(d.gcStructGlobals) != 0 || len(d.gcArrayGlobals) != 0 ||
-		d.gcArrayElement != nil || d.gcI31TableInit != nil || len(d.ehTags) != 0 || len(d.ehTagExports) != 0 {
+	if d == nil || len(d.defs) != 0 || len(d.exports) != 0 || !d.exactExports || d.staged || d.stagedMemory64 || len(d.gcStructGlobals()) != 0 || len(d.gcArrayGlobals()) != 0 ||
+		d.gcArrayElement() != nil || d.hasExceptionTagMetadata() {
 		return false
 	}
 	wantExports := map[string]int{"init": 1, "ref_cast_non_null": 2, "ref_cast_null": 3, "ref_cast_i31": 4, "ref_cast_struct": 5, "ref_cast_array": 6}

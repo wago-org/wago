@@ -20,8 +20,14 @@ import (
 
 var rv64GCExternCodeDigest = [sha256.Size]byte{0xb4, 0x64, 0x11, 0xb1, 0x4b, 0xaf, 0x1a, 0xe9, 0xc6, 0xd6, 0x5a, 0xb5, 0x76, 0x88, 0x57, 0x17, 0x6c, 0x8e, 0x73, 0x06, 0x13, 0xfe, 0x24, 0xd6, 0x35, 0x52, 0xf9, 0xca, 0x09, 0x4b, 0xe6, 0x30}
 
+var rv64GCExternTapeCodeDigest = [sha256.Size]byte{0xbf, 0xff, 0x23, 0xbe, 0x9e, 0x1d, 0xdb, 0xd4, 0x62, 0xde, 0x67, 0x2a, 0x9e, 0xa6, 0x3d, 0xef, 0x7a, 0xb2, 0x5b, 0x40, 0x10, 0x8c, 0x9a, 0x05, 0xa4, 0x2a, 0xdd, 0xeb, 0xf4, 0xa6, 0x58, 0x8c}
+
 func rv64GCExternExecutionCode(c *Compiled) bool {
-	return c != nil && len(c.code) == 6076 && sha256.Sum256(c.code) == rv64GCExternCodeDigest
+	if c == nil || len(c.code) != 6076 {
+		return false
+	}
+	digest := sha256.Sum256(c.code)
+	return digest == rv64GCExternCodeDigest || digest == rv64GCExternTapeCodeDigest
 }
 
 // rv64GCExtern pins the complete retained semantic directory because trusted
@@ -44,8 +50,8 @@ func rv64GCExtern(c *Compiled) bool {
 		return false
 	}
 	d := c.memoryDir
-	if d == nil || len(d.defs) != 0 || len(d.exports) != 0 || !d.exactExports || d.staged || d.stagedMemory64 || len(d.gcStructGlobals) != 0 || len(d.gcArrayGlobals) != 0 ||
-		d.gcArrayElement != nil || d.gcI31TableInit != nil || len(d.ehTags) != 0 || len(d.ehTagExports) != 0 {
+	if d == nil || len(d.defs) != 0 || len(d.exports) != 0 || !d.exactExports || d.staged || d.stagedMemory64 || len(d.gcStructGlobals()) != 0 || len(d.gcArrayGlobals()) != 0 ||
+		d.gcArrayElement() != nil || d.hasExceptionTagMetadata() {
 		return false
 	}
 	wantExports := map[string]int{"init": 1, "internalize": 2, "externalize": 3, "externalize-i": 4, "externalize-ii": 5}

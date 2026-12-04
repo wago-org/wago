@@ -12,6 +12,8 @@ package runtime
 import (
 	"encoding/binary"
 	"fmt"
+	"os"
+	goruntime "runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -66,6 +68,7 @@ type JobMemory struct {
 	// the classic exactly-sized RW layout.
 	reserveBase uintptr
 	reserveLen  uintptr
+	retainedEnd int // rounded extent of pages kept warm on the last release
 }
 
 const (
@@ -77,6 +80,23 @@ var jobMemoryCache struct {
 	sync.Mutex
 	j                  *JobMemory
 	warmStart, warmEnd int // byte offsets in the parked reservation
+}
+
+// NewInstanceControlMemory maps the native control fields for an instance
+// without a linear memory. The native-facing view has one addressable byte
+// so slice-based entry can still obtain the base. Guest-visible sizes stay zero.
+func NewInstanceControlMemory() (*JobMemory, error) {
+	const anchorBytes = 1
+	mem, err := mmapRW(basedataSize + anchorBytes)
+	if err != nil {
+		return nil, err
+	}
+	j := &JobMemory{mem: mem, linOff: basedataSize, linLen: anchorBytes}
+	if err := j.registerInterruptLinearMemory(); err != nil {
+		_ = j.Close()
+		return nil, err
+	}
+	return j, nil
 }
 
 // NewJobMemory lays out basedata immediately before a fixed-size (non-growable)
@@ -144,6 +164,9 @@ func (j *JobMemory) reset(initialBytes, maxBytes, reserveBytes int, clearMem boo
 	j.linLen = reserveBytes
 	j.reserveBase = 0
 	j.reserveLen = 0
+	if goruntime.GOOS == "linux" && goruntime.GOARCH == "arm64" && os.Getpagesize() == 4096 {
+		j.putU64(abi.PrivateZeroPageTokenOffset, abi.PrivateZeroPageToken)
+	}
 	j.putU32(offActualLinMemByteSize, uint32(initialBytes))
 	j.putU64(offActualLinMemByteSize64, uint64(initialBytes))
 	j.putU32(offLinMemWasmSize, uint32(initialBytes/65536))
@@ -213,8 +236,17 @@ func (j *JobMemory) reclaimForReuse(warmStart, warmEnd int) error {
 	if used > len(j.mem) {
 		used = len(j.mem)
 	}
+	if j.retainedEnd > used {
+		if err := madviseDontNeed(j.mem[used:j.retainedEnd]); err != nil {
+			return err
+		}
+	}
+	j.retainedEnd = 0
 	if used <= jobMemoryReclaimThreshold {
-		clear(j.mem[:used])
+		mem := j.mem[:used]
+		if !reclaimSmallLinearPages(mem) {
+			clear(mem)
+		}
 		return nil
 	}
 	if warmEnd != 0 {
@@ -225,6 +257,7 @@ func (j *JobMemory) reclaimForReuse(warmStart, warmEnd int) error {
 		return madviseDontNeed(j.mem[warmEnd:used])
 	}
 	if reclaimSparseLinearPages(j.mem[:used], j.curBytes()) {
+		j.retainedEnd = used
 		return nil
 	}
 	return madviseDontNeed(j.mem[:used])
@@ -483,6 +516,9 @@ func (j *JobMemory) ClearEHHandler() { j.putU64(abi.EHHandlerPtrOffset, 0) }
 // SetCustomCtx writes the V2 host-import context pointer ([linMem - 40]).
 func (j *JobMemory) SetCustomCtx(v uintptr) { j.putU64(offCustomCtx, uint64(v)) }
 
+// CustomCtx returns the active host control pointer.
+func (j *JobMemory) CustomCtx() uintptr { return uintptr(j.getU64(offCustomCtx)) }
+
 // SetTablePtr writes the indirect-call table descriptor pointer ([linMem - 80]).
 func (j *JobMemory) SetTablePtr(v uintptr) { j.putU64(offTablePtr, uint64(v)) }
 
@@ -516,6 +552,9 @@ func (j *JobMemory) SetTableDirPtr(v uintptr) { j.putU64(offTableDirPtr, uint64(
 
 // SetImportDispatchPtr writes the imported-function target array pointer.
 func (j *JobMemory) SetImportDispatchPtr(v uintptr) { j.putU64(offImportDispatchPtr, uint64(v)) }
+
+// ImportDispatchPtr returns the active instance's import dispatch directory.
+func (j *JobMemory) ImportDispatchPtr() uintptr { return uintptr(j.getU64(offImportDispatchPtr)) }
 
 // TableDirPtr returns the runtime-owned indexed table descriptor directory.
 func (j *JobMemory) TableDirPtr() uintptr { return uintptr(j.getU64(offTableDirPtr)) }

@@ -88,7 +88,7 @@ func buildRunnerFromSourceContext(ctx context.Context, ref string, profile wagop
 			return fmt.Errorf("build tiny runtime from source: TinyGo is not installed")
 		}
 		args := []string{
-			"build", "-scheduler=tasks", "-no-debug", "-opt=z", "-gc=conservative",
+			"build", "-scheduler=tasks", "-stack-size=256KB", "-no-debug", "-opt=z",
 			"-ldflags", "-X main.version=" + stamp,
 		}
 		args = append(args, wagopaths.TinyGoTargetFlags(runtime.GOOS, runtime.GOARCH)...)

@@ -79,7 +79,7 @@ func TestPreloadFloatConstsRequiresNineUsesAndRegisterReserve(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := fn{a: &a64.Asm{}, s: newStack()}
 			for i := 0; i < tc.occupied; i++ {
-				f.fregUser[fpAllocRegs[i]] = &elem{}
+				f.fregUser[fpAllocRegs[i]] = sentinelNodeID
 			}
 			f.preloadFloatConsts(code(tc.repeated))
 			if len(f.fconsts) != tc.want {

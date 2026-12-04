@@ -21,6 +21,30 @@ func nativeFramePacketForTest(t *testing.T, frame int) []byte {
 	return b
 }
 
+func TestNativeFrameReusesOwnedBody(t *testing.T) {
+	body := bytes.Repeat([]byte{0x13, 0, 0, 0}, 16<<10)
+	info := FunctionInfo{FrameHeaderBytes: callFrameHeader, mode: emissionMode{production: true, interruptible: true, invocationContext: true}}
+	want, expected, err := frameFunction(body, nil, 0, 0, false, -1, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned := make([]byte, len(body), len(want))
+	copy(owned, body)
+	image, got, err := frameOwnedFunction(owned, nil, 0, 0, false, -1, info, nil)
+	if err != nil || got.FrameBytes != expected.FrameBytes || !bytes.Equal(image, want) {
+		t.Fatal("owned body changed the frame", err)
+	}
+	if &image[0] != &owned[0] {
+		t.Fatal("frame allocated despite enough room in the owned body")
+	}
+	if frame, err := NativeFrameBytes(image, 0); err != nil || frame != got.FrameBytes {
+		t.Fatal("frame guards do not address the complete image", frame, err)
+	}
+	if &want[0] == &body[0] || !bytes.Equal(body, bytes.Repeat([]byte{0x13, 0, 0, 0}, 16<<10)) {
+		t.Fatal("framing mutated the borrowed body")
+	}
+}
+
 func TestNativeFrameBytesCanonicalProductionPackets(t *testing.T) {
 	for _, frame := range []int{48, 64, 2032, 2048, 2064, 4080, 4096, 4112, MaxFrameBytes} {
 		b := nativeFramePacketForTest(t, frame)
@@ -28,6 +52,13 @@ func TestNativeFrameBytesCanonicalProductionPackets(t *testing.T) {
 		got, err := NativeFrameBytes(image, 16)
 		if err != nil || got != frame {
 			t.Fatal("canonical frame read", frame, got, err)
+		}
+		upper := int64(int32(binary.LittleEndian.Uint32(b[8:]) & 0xfffff000))
+		lower := int64(int32(binary.LittleEndian.Uint32(b[12:])) >> 20)
+		wantEnd := 16 + 8 + int(upper+lower)
+		size, end, err := NativeFrameLayout(image, 16)
+		if err != nil || size != frame || end != wantEnd {
+			t.Fatalf("frame layout = %d, %d, %v; want %d, %d", size, end, err, frame, wantEnd)
 		}
 		if a := testing.AllocsPerRun(4, func() {
 			if got, err := NativeFrameBytes(image, 16); err != nil || got != frame {

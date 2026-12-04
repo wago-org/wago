@@ -274,7 +274,7 @@ func (f *fn) readAffineSumLatch(r *wasm.Reader, accumulator uint32) (uint32, boo
 }
 
 func (f *fn) affineSumInput(index uint32) Reg {
-	input := storage{kind: stLocalRef, typ: mtI32, idx: index}
+	input := storage{kind: stLocalRef, typ: mtI32, aux: index}
 	if reg, _, ok := f.pinReg(int(index)); ok {
 		f.recoverLocal(int(index))
 		input.kind, input.reg = stLocalReg, reg

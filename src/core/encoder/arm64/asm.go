@@ -359,6 +359,13 @@ func (a *Asm) Stlr(src, addr Reg, size int) {
 func (a *Asm) DmbIsh() { a.word(0xD5033BBF) }
 func (a *Asm) Clrex()  { a.word(0xD5033F5F) }
 
+func (a *Asm) SupervisorCall() {
+	a.word(0xD4000001) // SVC #0
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(X0, false))
+	}
+}
+
 // movWide encodes MOVZ/MOVK/MOVN with a 16-bit immediate at halfword hw (0..3).
 func (a *Asm) movWide(base uint32, rd Reg, imm16 uint16, hw uint32) {
 	a.word(base | (hw&3)<<21 | uint32(imm16)<<5 | r(rd))

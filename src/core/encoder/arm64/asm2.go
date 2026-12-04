@@ -2614,3 +2614,12 @@ func (a *Asm) MovImm32(rd Reg, val int32) {
 		}
 	}
 }
+
+// NeonRecipe inserts registers into a vector recipe. For two-register forms
+// the third register is zero, leaving that instruction's fixed bits intact.
+func (a *Asm) NeonRecipe(word uint32, dst, n, m Reg) {
+	a.word(word | r(dst) | r(n)<<5 | r(m)<<16)
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}

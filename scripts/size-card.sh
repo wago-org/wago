@@ -49,9 +49,9 @@ budget_for() {
 profile_specs() {
   printf '%s|%s|%s|%s\n' \
     manager '' ./cli/wago go \
-    runtime-standard wago_runtime ./cli/wago go \
-    runtime-minimal wago_runtime,wago_minimal ./cli/wago go \
-    runtime-minimal-tiny wago_runtime,wago_lean,wago_minimal ./cli/wago tinygo
+    runtime-standard wago_runtime,wago_runtime_no_plugins ./cli/wago go \
+    runtime-minimal wago_runtime,wago_runtime_no_plugins,wago_minimal ./cli/wago go \
+    runtime-minimal-tiny wago_runtime,wago_runtime_no_plugins,wago_lean,wago_minimal ./cli/wago tinygo
 }
 
 build_profile() {
@@ -70,7 +70,9 @@ build_profile() {
     return
   fi
   command -v tinygo >/dev/null 2>&1 || return 2
-  args=(build -scheduler=tasks -no-debug -opt=z -gc=conservative -ldflags '-X main.version=0.0.0')
+  local collector
+  collector=$(bash "$(dirname "${BASH_SOURCE[0]}")/tinygo-collector.sh" "$target_os" "$target_arch")
+  args=(build -scheduler=tasks -stack-size=256KB -no-debug -opt=z "-gc=$collector" -ldflags '-X main.version=0.0.0')
   if [[ -n "$tags" ]]; then
     args+=(-tags "$tags")
   fi

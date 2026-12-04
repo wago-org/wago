@@ -29,9 +29,9 @@ func (f *fn) emitDirectGCArrayFill(typeIndex uint32) bool {
 	if !directGCArrayFillCount(count, scalar.size) {
 		return false
 	}
-	valueRoot := baseOfValentBlock(countRoot).prev
-	indexRoot := baseOfValentBlock(valueRoot).prev
-	local, hasLocal := gcLocalProvenance(baseOfValentBlock(indexRoot).prev)
+	valueRoot := f.s.prev(f.s.baseOfValentBlock(countRoot))
+	indexRoot := f.s.prev(f.s.baseOfValentBlock(valueRoot))
+	local, hasLocal := gcLocalProvenance(f.s.prev(f.s.baseOfValentBlock(indexRoot)))
 	f.flush()
 	oldFloor := f.spillFloor
 	f.spillFloor = f.curSpillSlot()

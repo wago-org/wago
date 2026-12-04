@@ -10,9 +10,12 @@
 package arm64
 
 import (
+	"errors"
+	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	"os"
+	goruntime "runtime"
 
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 
@@ -566,9 +569,9 @@ func (f *fn) memAddrMode(off uint64, size int, aliasPinned bool, rangeExtent int
 	bcKind, bcIdx, bcBias := affineKind, affineIdx, affineBias
 	switch e.st.kind {
 	case stLocalReg, stLocalRef:
-		bcKind, bcIdx = 1, uint32(e.st.idx)
+		bcKind, bcIdx = 1, uint32(e.st.aux)
 	case stGlobReg:
-		bcKind, bcIdx = 2, uint32(e.st.idx)
+		bcKind, bcIdx = 2, uint32(e.st.aux)
 	case stReg:
 		if local, ok := f.teeAddressLocal(e); ok {
 			bcKind, bcIdx = 1, local
@@ -771,12 +774,21 @@ func (f *fn) memAddr64(off uint64, size int) (ea Reg, eaOwned bool, borrow int, 
 	return ea, eaOwned, borrow, disp
 }
 
+// A secondary memory or a shared primary memory uses a directory base.
+func (f *fn) usesIndexedMemory(index uint32) bool {
+	return buildfeatures.MultiMemory != 0 && index != 0 ||
+		buildfeatures.Threads != 0 && f.threadedMemory0
+}
+
 func (f *fn) readMemArg(r *wasm.Reader) (memoryIndex uint32, off uint64, err error) {
 	align, err := r.U32()
 	if err != nil {
 		return 0, 0, err
 	}
 	if align >= 64 && align < 128 {
+		if buildfeatures.MultiMemory == 0 {
+			return 0, 0, errors.New("multi-memory is disabled in this build")
+		}
 		memoryIndex, err = r.U32()
 		if err != nil {
 			return 0, 0, err
@@ -793,7 +805,7 @@ func (f *fn) readMemArg(r *wasm.Reader) (memoryIndex uint32, off uint64, err err
 }
 
 func (f *fn) memAddrAt(memoryIndex uint32, off uint64, size int) (base, ea Reg, releaseBase, eaOwned bool, borrow int, disp int32) {
-	if memoryIndex == 0 && !f.threadedMemory0 {
+	if !f.usesIndexedMemory(memoryIndex) {
 		ea, eaOwned, borrow, disp = f.memAddr(off, size, true, 0, f.guardMode)
 		return linMemReg, ea, false, eaOwned, borrow, disp
 	}
@@ -872,7 +884,7 @@ func (f *fn) indexedMemAddr(memoryIndex uint32, off uint64, size int, borrowShar
 		mb = f.allocReg(maskOf(ea, dir))
 		base = f.allocReg(maskOf(ea, dir, mb))
 		f.ld64(base, dir, entry+abi.MemoryDirBaseOffset)
-		if f.memoryShared(memoryIndex) {
+		if buildfeatures.Threads != 0 && f.memoryShared(memoryIndex) {
 			f.loadSharedMemoryBytes(mb, base)
 		} else {
 			f.ld64(mb, base, -int32(bdCurBytes))
@@ -899,7 +911,7 @@ func (f *fn) indexedMemAddr(memoryIndex uint32, off uint64, size int, borrowShar
 
 func (f *fn) loadDefinedAddressLocal(e *elem) bool {
 	return e.elemKind() == ekValue && (e.st.kind == stLocalReg || e.st.kind == stLocalRef) &&
-		e.st.idx < 64 && f.loadDefinedLocals&(uint64(1)<<e.st.idx) != 0
+		e.st.aux < 64 && f.loadDefinedLocals&(uint64(1)<<e.st.aux) != 0
 }
 
 type boundsCert struct {
@@ -911,9 +923,9 @@ type boundsCert struct {
 func boundsSource(s storage) (kind uint8, idx uint32) {
 	switch s.kind {
 	case stLocalReg, stLocalRef:
-		return 1, uint32(s.idx)
+		return 1, s.aux
 	case stGlobReg:
-		return 2, uint32(s.idx)
+		return 2, s.aux
 	default:
 		return 0, 0
 	}
@@ -1172,7 +1184,7 @@ func (f *fn) memLoad(r *wasm.Reader, size int, signed, wide bool) error {
 	if err != nil {
 		return err
 	}
-	if memoryIndex != 0 || f.threadedMemory0 {
+	if f.usesIndexedMemory(memoryIndex) {
 		f.invalidateStoreForward()
 		base, ea, disp := f.indexedMemAddr(memoryIndex, off, size, true)
 		out := f.allocReg(maskOf(base, ea))
@@ -1299,9 +1311,9 @@ func (f *fn) memLoad(r *wasm.Reader, size int, signed, wide bool) error {
 		// forms, so its physical X-register upper half is known zero.
 		st.setValueFacts(factUpper32Zero)
 	}
-	e := f.pushValue(st)
+	f.pushValue(st)
 	if eaOwned {
-		f.regUser[ea] = e // an owned address register belongs to the deferred load
+		f.regUser[ea] = f.s.head.prev // an owned address register belongs to the deferred load
 	}
 	return nil
 }
@@ -1312,7 +1324,7 @@ func (f *fn) memStore(r *wasm.Reader, size int) error {
 	if err != nil {
 		return err
 	}
-	if memoryIndex != 0 || f.threadedMemory0 {
+	if f.usesIndexedMemory(memoryIndex) {
 		f.materializePendingLoads()
 		f.invalidateStoreForward()
 		stored := f.popValue()
@@ -1772,7 +1784,7 @@ func (f *fn) copyBackLoop(dst, src, n Reg) {
 	// Align backward vector stores without rereading an already-written source
 	// byte when the ranges overlap by less than one vector. Small copies retain
 	// their existing path; the byte prologue is paid once for larger spans.
-	if f.opt(optBulkMemoryLoops) {
+	if buildfeatures.BulkMemoryOperations != 0 && f.opt(optBulkMemoryLoops) {
 		f.cmpImm(n, 128, true)
 		small := f.a.Bcond(condB)
 		alignment := f.allocReg(maskOf(dst, src, n))
@@ -1819,7 +1831,7 @@ func (f *fn) copyBackLoop(dst, src, n Reg) {
 			store(vecs[2], vecs[3], offset+32)
 		}
 	}
-	if f.opt(optBulkMemoryLoops) {
+	if buildfeatures.BulkMemoryOperations != 0 && f.opt(optBulkMemoryLoops) {
 		f.cmpImm(n, 256, true)
 		skip256 := f.a.Bcond(condB)
 		loop256 := f.a.Len()
@@ -1895,7 +1907,7 @@ func (f *fn) fillLoop(dst, pat, n Reg) {
 	skip := f.a.Cbz64(n)
 	f.a.FmovFromGpr(vec, pat, true)
 	f.a.NeonInsD(vec, pat, 1)
-	if f.opt(optBulkMemoryLoops) {
+	if buildfeatures.BulkMemoryOperations != 0 && f.opt(optBulkMemoryLoops) {
 		// DC ZVA is optional at EL0. Admit only allowed 64/128-byte blocks,
 		// and zero a complete in-range prefix before aligning the cursor.
 		nonzero := f.a.Cbnz64(pat)
@@ -1928,7 +1940,7 @@ func (f *fn) fillLoop(dst, pat, n Reg) {
 		f.patchBranch19(short, f.a.Len())
 		f.patchBranch19(unsupported, f.a.Len())
 	}
-	if f.opt(optBulkMemoryLoops) {
+	if buildfeatures.BulkMemoryOperations != 0 && f.opt(optBulkMemoryLoops) {
 		f.cmpImm(n, 256, true)
 		small := f.a.Bcond(condB)
 		f.a.AndImm64(X16, dst, 31)
@@ -1943,7 +1955,7 @@ func (f *fn) fillLoop(dst, pat, n Reg) {
 		f.patchBranch19(aligned, f.a.Len())
 		f.patchBranch19(small, f.a.Len())
 	}
-	if f.opt(optBulkMemoryLoops) {
+	if buildfeatures.BulkMemoryOperations != 0 && f.opt(optBulkMemoryLoops) {
 		f.cmpImm(n, 1024, true)
 		skip1024 := f.a.Bcond(condB)
 		loop1024 := f.a.Len()
@@ -2144,13 +2156,14 @@ func (f *fn) dataDrop(r *wasm.Reader) error {
 func (f *fn) stageBulkOperands(targets [3]Reg) int {
 	roots := f.rootsBottomToTop()
 	d := len(roots)
-	args := [3]*elem{roots[d-3], roots[d-2], roots[d-1]}
+	args := roots[d-3:]
 	belowSlots := slotsOfTypes(f.logicalTypes(roots[:d-3]))
 	var moves [3]regMove
 	var deferred [3]deferredArg
 	nMoves, nDeferred := 0, 0
 	savedPinned := f.pinned
-	for i, root := range args {
+	for i, id := range args {
+		root := f.s.node(id)
 		capture := root.isDeferred()
 		if root.elemKind() == ekValue {
 			switch root.st.kind {
@@ -2171,11 +2184,11 @@ func (f *fn) stageBulkOperands(targets [3]Reg) int {
 			moves[nMoves] = regMove{dst: targets[i], src: reg}
 			nMoves++
 		} else {
-			deferred[nDeferred] = deferredArg{target: targets[i], root: root}
+			deferred[nDeferred] = deferredArg{target: targets[i], root: id}
 			nDeferred++
 		}
 	}
-	f.flushBelow(args[0])
+	f.flushBelow(f.s.node(args[0]))
 	f.pinned = savedPinned
 	var checkMoves func()
 	if regallocCheckEnabled {
@@ -2191,13 +2204,14 @@ func (f *fn) stageBulkOperands(targets [3]Reg) int {
 		checkMoves()
 	}
 	for _, arg := range deferred[:nDeferred] {
-		switch arg.root.st.kind {
+		root := f.s.node(arg.root)
+		switch root.st.kind {
 		case stConst:
-			f.loadConst(arg.target, arg.root.st)
+			f.loadConst(arg.target, root.st)
 		case stSlot:
-			f.ld64(arg.target, SP, f.spillOff(arg.root.st.slotIndex()))
+			f.ld64(arg.target, SP, f.spillOff(root.st.slotIndex()))
 		case stLocalRef:
-			f.ld64(arg.target, SP, f.localOff(arg.root.st.index()))
+			f.ld64(arg.target, SP, f.localOff(root.st.index()))
 		default:
 			panic("arm64: unsupported bulk operand")
 		}
@@ -2390,6 +2404,7 @@ func (f *fn) memoryFill(r *wasm.Reader) error {
 			}
 		}
 	}
+	privateZero := f.privateZeroFill(memoryIndex)
 	f.recordFilledCopy(r, memoryIndex)
 	f.materializePendingLoads()
 	f.flush()
@@ -2405,6 +2420,18 @@ func (f *fn) memoryFill(r *wasm.Reader) error {
 		f.a.MovReg32(X11, X11)
 	}
 	f.absoluteBulkAddr(memoryIndex, X9, X11)
+	var zeroDone int
+	var zeroSite privateZeroFillSite
+	outline := privateZero && !f.a.ReserveBranch19
+	if outline {
+		f.a.CmpImm64LSL12(X11, privateZeroFillThreshold)
+		short := f.a.Bcond(condB)
+		zeroSite.entry = f.a.Branch()
+		zeroSite.stores = f.a.Len()
+		f.patchBranch19(short, zeroSite.stores)
+	} else if privateZero {
+		zeroDone = f.emitPrivateZeroFill()
+	}
 
 	// Byte-replicate the fill value once so the inline 8-byte chunk stores below
 	// broadcast the pattern; the byte loop only reads the low byte.
@@ -2433,9 +2460,111 @@ func (f *fn) memoryFill(r *wasm.Reader) error {
 	f.fillLoop(X9, X14, X11) // [X9..] = X14[7:0], X11 times
 	f.patchBranch26(skipFill, f.a.Len())
 	f.patchBranch19(fillDone, f.a.Len())
+	if outline {
+		zeroSite.done = f.a.Len()
+		f.privateZeroFillSites = append(f.privateZeroFillSites, zeroSite)
+	} else if privateZero {
+		f.patchBranch26(zeroDone, f.a.Len())
+	}
 
 	f.setDepth(d - 3)
 	return nil
+}
+
+const privateZeroFillThreshold = 256 << 10
+
+type privateZeroFillSite struct {
+	entry, stores, done int
+}
+
+// Keep page reclamation out of the normal fill's instruction stream.
+// A rejected reclaim returns to the byte stores with the inputs intact.
+func (f *fn) emitPrivateZeroFillStubs() {
+	for _, site := range f.privateZeroFillSites {
+		f.patchBranch26(site.entry, f.a.Len())
+		done := f.emitPrivateZeroFill()
+		f.patchBranch26(f.a.Branch(), site.stores)
+		f.patchBranch26(done, site.done)
+	}
+}
+
+func (f *fn) privateZeroFill(memory uint32) bool {
+	if goruntime.GOOS != "linux" || memory != 0 || f.m == nil || f.guardMode || f.interruptible ||
+		f.threadedMemory0 || len(f.m.Memories) != 1 || f.m.ImportedMemCount() != 0 || f.m.Memories[0].Limits.Addr64 {
+		return false
+	}
+	count := f.s.back()
+	value := f.s.prev(count)
+	if value.elemKind() != ekValue || value.st.kind != stConst || byte(value.st.cval) != 0 {
+		return false
+	}
+	return count.elemKind() != ekValue || count.st.kind != stConst || uint32(count.st.cval) >= privateZeroFillThreshold
+}
+
+// A private anonymous mapping will fault back as zero after MADV_DONTNEED.
+// Check the whole Wasm span first; only page-aligned interior bytes are passed
+// to the kernel. A rejected syscall falls through to the original fill.
+func (f *fn) emitPrivateZeroFill() int {
+	const pageMask uint64 = 4095
+	const sysMadvise, madvDontNeed = 233, 4 // Linux AArch64 ABI
+	f.a.CmpImm64LSL12(X11, privateZeroFillThreshold)
+	short := f.a.Bcond(condB)
+	f.ld64(X12, linMemReg, -int32(abi.PrivateZeroPageTokenOffset))
+	f.a.MovImm64(X13, abi.PrivateZeroPageToken)
+	f.a.CmpReg64(X12, X13)
+	foreign := f.a.Bcond(condNE)
+
+	// Preserve syscall arguments/register number. These four volatile
+	// temporaries are already scratch at the preceding bulk bounds check.
+	f.a.MovReg64(X12, X0)
+	f.a.MovReg64(X13, X1)
+	f.a.MovReg64(X16, X2)
+	f.a.MovReg64(X17, X8)
+	f.a.AddImm64(X0, X9, uint32(pageMask))
+	f.a.AndImm64(X0, X0, ^pageMask)
+	f.a.Add64(X1, X9, X11)
+	f.a.AndImm64(X1, X1, ^pageMask)
+	f.a.Sub64(X1, X1, X0)
+	f.a.MovImm64(X2, madvDontNeed)
+	f.a.MovImm64(X8, sysMadvise)
+	f.a.SupervisorCall()
+	f.a.CmpImm64(X0, 0)
+	f.a.MovReg64(X0, X12)
+	f.a.MovReg64(X1, X13)
+	f.a.MovReg64(X2, X16)
+	f.a.MovReg64(X8, X17)
+	rejected := f.a.Bcond(condNE)
+
+	f.a.Add64(X13, X9, X11)
+	f.a.Sub64(X12, ZR, X9)
+	f.a.AndImm64(X12, X12, pageMask)
+	f.emitPrivateZeroEdge(X9, X12)
+	f.a.AndImm64(X9, X13, ^pageMask)
+	f.a.AndImm64(X12, X13, pageMask)
+	f.emitPrivateZeroEdge(X9, X12)
+	done := f.a.Branch()
+	f.patchBranch19(short, f.a.Len())
+	f.patchBranch19(foreign, f.a.Len())
+	f.patchBranch19(rejected, f.a.Len())
+	return done
+}
+
+func (f *fn) emitPrivateZeroEdge(dst, count Reg) {
+	words := f.a.Len()
+	f.a.CmpImm64(count, 8)
+	tail := f.a.Bcond(condB)
+	f.a.Store64(ZR, dst, 0)
+	f.a.AddImm64(dst, dst, 8)
+	f.a.SubImm64(count, count, 8)
+	f.patchBranch26(f.a.Branch(), words)
+	f.patchBranch19(tail, f.a.Len())
+	done := f.a.Cbz64(count)
+	bytes := f.a.Len()
+	f.a.Strb(ZR, dst, 0)
+	f.a.AddImm64(dst, dst, 1)
+	f.a.SubImm64(count, count, 1)
+	f.patchBranch19(f.a.Cbnz64(count), bytes)
+	f.patchBranch19(done, f.a.Len())
 }
 
 var sharedMemoryBaseEnabled = true
@@ -2444,7 +2573,7 @@ var sharedMemoryBaseEnabled = true
 // Growth cannot relocate the reservation; helper/cross-context continuations
 // reestablish it from the restored instance's private directory.
 func (f *fn) cachedSharedMemoryBase() Reg {
-	if f.threadedMemory0 && f.memSizeReg == X27 && f.opt(optSharedMemoryBase) {
+	if f.threadedMemory0 && f.memSizeReg == X27 && buildfeatures.Threads != 0 && f.opt(optSharedMemoryBase) {
 		return f.memSizeReg
 	}
 	return regNone
@@ -2574,12 +2703,12 @@ func (f *fn) memorySize(r *wasm.Reader) error {
 	if err != nil {
 		return err
 	}
-	if f.memoryShared(memoryIndex) {
+	if buildfeatures.Threads != 0 && f.memoryShared(memoryIndex) {
 		f.sharedMemorySize(memoryIndex)
 		return nil
 	}
 	out := f.allocReg(0)
-	if memoryIndex == 0 && !f.threadedMemory0 {
+	if !f.usesIndexedMemory(memoryIndex) {
 		f.ld32(out, linMemReg, -int32(bdCurPages))
 	} else {
 		dir := f.allocReg(maskOf(out))
@@ -2605,7 +2734,7 @@ func (f *fn) memoryGrow(r *wasm.Reader) error {
 	if err != nil {
 		return err
 	}
-	if f.memoryShared(memoryIndex) {
+	if buildfeatures.Threads != 0 && f.memoryShared(memoryIndex) {
 		return f.sharedMemoryGrow(memoryIndex)
 	}
 	f.materializePendingTraps()
@@ -2753,26 +2882,13 @@ func bulkChunks(n int, buf *[8][2]int) [][2]int {
 	}
 }
 
-func (f *fn) memoryAddr64(memoryIndex uint32) bool {
-	if memoryIndex == 0 {
-		if !f.memory0TypeKnown {
-			mt, ok := f.memoryType(0)
-			f.memory0Is64 = ok && mt.Limits.Addr64
-			f.memory0TypeKnown = true
-		}
-		return f.memory0Is64
-	}
-	mt, ok := f.memoryType(memoryIndex)
-	return ok && mt.Limits.Addr64
-}
-
 // bulkBoundsCheck emits `trap unless base+n <= memBytes` for an unrolled bulk
 // op. Constant paths always check, including signals-based mode: a zero-length
 // operation has no later load/store to fault and must still reject base > size.
 func (f *fn) absoluteBulkAddr(memoryIndex uint32, offset, n Reg) {
 	f.a.Adds64(X12, offset, n)
 	f.trapIf(condAE, trapMemOOB)
-	if memoryIndex == 0 && !f.threadedMemory0 {
+	if !f.usesIndexedMemory(memoryIndex) {
 		mb := f.memSizeReg
 		if mb == regNone {
 			mb = X13
@@ -2792,7 +2908,7 @@ func (f *fn) absoluteBulkAddr(memoryIndex uint32, offset, n Reg) {
 	}
 	f.ld64(X13, linMemReg, -int32(offMemoryDirPtr))
 	entry := f.memoryDirectoryEntry(X13, memoryIndex)
-	if f.memoryShared(memoryIndex) {
+	if buildfeatures.Threads != 0 && f.memoryShared(memoryIndex) {
 		f.ld64(X16, X13, entry+abi.MemoryDirBaseOffset)
 		f.loadSharedMemoryBytes(X16, X16)
 	} else {
@@ -2829,7 +2945,7 @@ func (f *fn) bulkBoundsCheck(base Reg, n int, memoryIndex uint32) {
 	} else {
 		f.leaDisp(t, base, int32(n), true)
 	}
-	if memoryIndex == 0 && !f.threadedMemory0 && f.memSizeReg != regNone {
+	if !f.usesIndexedMemory(memoryIndex) && f.memSizeReg != regNone {
 		f.cmpRR(t, f.memSizeReg, true)
 	} else if memoryIndex == 0 && f.cachedSharedMemoryBase() != regNone {
 		mb := f.allocReg(maskOf(t))
@@ -2838,11 +2954,11 @@ func (f *fn) bulkBoundsCheck(base Reg, n int, memoryIndex uint32) {
 		f.release(mb)
 	} else {
 		mb := f.allocReg(maskOf(t))
-		if memoryIndex == 0 && !f.threadedMemory0 {
+		if !f.usesIndexedMemory(memoryIndex) {
 			f.ld64(mb, linMemReg, -int32(bdCurBytes))
 		} else {
 			f.ld64(mb, linMemReg, -int32(offMemoryDirPtr))
-			if f.memoryShared(memoryIndex) {
+			if buildfeatures.Threads != 0 && f.memoryShared(memoryIndex) {
 				entry := f.memoryDirectoryEntry(mb, memoryIndex)
 				f.ld64(mb, mb, entry+abi.MemoryDirBaseOffset)
 				f.loadSharedMemoryBytes(mb, mb)
@@ -2863,7 +2979,7 @@ func (f *fn) bulkBoundsCheck(base Reg, n int, memoryIndex uint32) {
 }
 
 func (f *fn) indexedMemoryBase(memoryIndex uint32, avoid regMask) (Reg, bool) {
-	if memoryIndex == 0 && !f.threadedMemory0 {
+	if !f.usesIndexedMemory(memoryIndex) {
 		return linMemReg, false
 	}
 	if memoryIndex == 0 && f.cachedSharedMemoryBase() != regNone {
@@ -2881,7 +2997,7 @@ func (f *fn) indexedMemoryBase(memoryIndex uint32, avoid regMask) (Reg, bool) {
 // memoryFillConst lowers memory.fill with a small constant length as unrolled
 // stores of a byte-replicated pattern — no flush, no fill-loop startup.
 func (f *fn) memoryFillConst(n int, memoryIndex uint32) {
-	if n >= 16 && f.opt(optBulkFillVector) {
+	if n >= 16 && buildfeatures.BulkMemoryOperations != 0 && f.opt(optBulkFillVector) {
 		f.memoryFillVector(n, memoryIndex)
 		return
 	}

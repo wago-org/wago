@@ -347,13 +347,19 @@ func TestPushCtrlReusesMergeSlotAtDepth(t *testing.T) {
 }
 
 func TestGCRootFlagsAvoidsAllFalseBacking(t *testing.T) {
-	roots := []*elem{testElem(ekValue), testElem(ekDeferred), testElem(ekValue)}
-	if got := gcRootFlags(roots); got != nil {
+	f := fn{s: newStack()}
+	roots := make([]nodeID, 3)
+	for i := range roots {
+		roots[i], _ = f.s.alloc()
+	}
+	middle := f.s.node(roots[1])
+	middle.setElemKind(ekDeferred)
+	if got := f.gcRootFlags(roots); got != nil {
 		t.Fatalf("all-false roots = %v, want nil", got)
 	}
-	roots[1].setElemKind(ekValue)
-	roots[1].st.setGCRoot(true)
-	got := gcRootFlags(roots)
+	middle.setElemKind(ekValue)
+	middle.st.setGCRoot(true)
+	got := f.gcRootFlags(roots)
 	if len(got) != len(roots) || got[0] || !got[1] || got[2] {
 		t.Fatalf("roots = %v, want [false true false]", got)
 	}
