@@ -16,6 +16,7 @@ import (
 	"github.com/wago-org/wago"
 	"github.com/wago-org/wago/cli/internal/command"
 	"github.com/wago-org/wago/cli/internal/settings"
+	"github.com/wago-org/wago/cli/runtime/internal/modulefile"
 	"github.com/wago-org/wago/internal/buildfeatures"
 )
 
@@ -315,7 +316,11 @@ func TestLoadModuleAndResolveExport(t *testing.T) {
 	}
 	rt := wago.NewRuntime()
 	defer rt.Close()
-	mod, err := loadModule(path, rt)
+	source, err := modulefile.Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := rt.Compile(source)
 	if err != nil {
 		t.Fatal(err)
 	}

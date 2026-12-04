@@ -502,14 +502,27 @@ func (f *fn) tableGet(r *wasm.Reader) error {
 		return err
 	}
 	f.materializePendingTraps()
+	if f.tableIsExternref(tableIdx) {
+		index, owned := f.materializeRead(f.popValue())
+		wide := f.tableAddr64(tableIdx)
+		table := f.checkedTableIndex(index, tableIdx, wide)
+		if wide {
+			f.a.AddShifted(table, table, index, 3, false)
+		} else {
+			f.a.AddExtUXTWShift(table, table, index, 3)
+		}
+		// The entries start after the eight-byte descriptor header.
+		f.ld64(table, table, 8)
+		if owned {
+			f.release(index)
+		}
+		f.pushReg(table, mtI64).st.setGCRoot(f.tracksGCFrameRoots() && f.tableIsGCFrameRef(tableIdx))
+		return nil
+	}
 	entry, tbl := f.checkedTableEntryAddr(f.materialize(f.popValue()), tableIdx)
 	f.pinned = f.pinned.add(entry)
 	slot := f.allocReg(0)
-	if f.tableIsExternref(tableIdx) {
-		f.ld64(slot, entry, 0)
-	} else {
-		f.ld64(slot, entry, runtime.TableEntryRefSlotOffset)
-	}
+	f.ld64(slot, entry, runtime.TableEntryRefSlotOffset)
 	f.pinned = f.pinned.remove(entry)
 	f.release(entry)
 	f.release(tbl)
@@ -580,13 +593,6 @@ func (f *fn) refFunc(r *wasm.Reader) error {
 	f.leaDisp(ref, ref, int32((idx+1)*runtime.FuncRefDescBytes), true)
 	f.pushReg(ref, mtI64)
 	return nil
-}
-
-func (f *fn) refIsNull() {
-	ref := f.materialize(f.popValue())
-	f.cmpImm(ref, 0, true) // was TestSelf
-	f.a.Cset32(ref, condE) // ref = (ref == 0) ? 1 : 0 (was SetccReg)
-	f.pushReg(ref, mtI32)
 }
 
 func (f *fn) refAsNonNull() {
@@ -666,19 +672,24 @@ func (f *fn) copyFuncrefToEntry(ref, entry Reg) {
 
 func (f *fn) checkedTableEntryAddr(idxReg Reg, tableIdx uint32) (entry Reg, table Reg) {
 	f.canonicalizeTableOperand(idxReg, tableIdx)
+	tbl := f.checkedTableIndex(idxReg, tableIdx, f.tableAddr64(tableIdx))
+	f.typedTableEntryAddr(idxReg, tbl, tableIdx)
+	return idxReg, tbl
+}
+
+func (f *fn) checkedTableIndex(idxReg Reg, tableIdx uint32, wide bool) Reg {
+	savedPinned := f.pinned
 	f.pinned = f.pinned.add(idxReg)
 	tbl := f.allocReg(0)
 	f.loadTableDescriptor(tbl, tableIdx)
 	f.pinned = f.pinned.add(tbl)
 	ln := f.allocReg(0)
 	f.ld32(ln, tbl, 0)
-	f.cmpRR(idxReg, ln, f.tableAddr64(tableIdx))
+	f.cmpRR(idxReg, ln, wide)
 	f.release(ln)
 	f.trapIf(condAE, trapTableOOB)
-	f.typedTableEntryAddr(idxReg, tbl, tableIdx)
-	f.pinned = f.pinned.remove(tbl)
-	f.pinned = f.pinned.remove(idxReg)
-	return idxReg, tbl
+	f.pinned = savedPinned
+	return tbl
 }
 
 func readRefHeapTypeImmediate(r *wasm.Reader) (heap int64, exact bool, err error) {

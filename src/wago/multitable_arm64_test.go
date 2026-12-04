@@ -4,6 +4,7 @@ package wago
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,5 +109,43 @@ func TestARM64IndexedTableOperations(t *testing.T) {
 	got, err = in.InvokeValues(context.Background(), "fun-null")
 	if err != nil || got[0].I32() != 1 {
 		t.Fatalf("fun-null = %v, %v; want 1", got, err)
+	}
+}
+
+func TestARM64CompactTableGetIgnoresUpperI32Bits(t *testing.T) {
+	if !requireExternalWAT(t) {
+		return
+	}
+	wasm := arm64TableWasm(t, `(module
+		(import "env" "index" (func $index (result i32)))
+		(table 1 externref)
+		(func (export "is-null") (result i32)
+			call $index
+			table.get 0
+			ref.is_null))`)
+	compiled, err := Compile(nil, wasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compiled.Close()
+	index := uint64(1) << 32
+	instance, err := Instantiate(compiled, InstantiateOptions{Imports: testImports("env.index", HostCallFunc(func(call HostCall) {
+		call.ResultSlots()[0] = index
+	}))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+
+	result, err := instance.Invoke("is-null")
+	if err != nil || len(result) != 1 || AsI32(result[0]) != 1 {
+		t.Fatalf("table.get at i32 index zero = %v, %v; want null", result, err)
+	}
+	for _, low := range []uint64{1, 0xffffffff} {
+		index = 1<<32 | low
+		var trap *TrapError
+		if _, err := instance.Invoke("is-null"); !errors.As(err, &trap) || trap.Code != TrapTableOutOfBounds {
+			t.Fatalf("table.get at i32 index %#x = %v; want table out of bounds", low, err)
+		}
 	}
 }

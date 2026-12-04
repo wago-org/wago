@@ -195,6 +195,8 @@ func TestPortFPEncodings(t *testing.T) {
 		{"fmov x0,d1", func(a *Asm) { a.FmovToGpr(X0, X1, true) }, 0x9e660020},
 		{"fcmp s0,s1", func(a *Asm) { a.Fcmp(X0, X1, false) }, 0x1e212000},
 		{"fcmp d0,d1", func(a *Asm) { a.Fcmp(X0, X1, true) }, 0x1e612000},
+		{"fcmp s3,#0.0", func(a *Asm) { a.FcmpZero(X3, false) }, 0x1e202068},
+		{"fcmp d5,#0.0", func(a *Asm) { a.FcmpZero(X5, true) }, 0x1e6020a8},
 		{"frintn s0,s1", func(a *Asm) { a.Frint(X0, X1, false, 'n') }, 0x1e244020},
 		{"frintm s0,s1", func(a *Asm) { a.Frint(X0, X1, false, 'm') }, 0x1e254020},
 		{"frintp s0,s1", func(a *Asm) { a.Frint(X0, X1, false, 'p') }, 0x1e24c020},

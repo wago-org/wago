@@ -1010,7 +1010,12 @@ func (s *ScalarState) compileScalar(tape scalarTape, summary ScalarSummary, loca
 	}
 	s.stack = s.stack[:0]
 	s.locals = s.locals[:0]
-	s.widths = append(s.widths[:0], localWide...)
+	if cap(s.widths) < len(localWide) {
+		s.widths = make([]bool, len(localWide))
+	} else {
+		s.widths = s.widths[:len(localWide)]
+	}
+	copy(s.widths, localWide)
 	if needed := int(summary.MaxControlDepth); cap(s.controls) < needed {
 		capacity := max(needed, 2*cap(s.controls))
 		capacity = min(capacity, 32)

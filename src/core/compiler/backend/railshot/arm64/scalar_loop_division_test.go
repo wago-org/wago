@@ -59,7 +59,7 @@ func TestScalarBranchLoopRetainsDivisionTrapsInEveryCopy(t *testing.T) {
 									d = fold(d - 1)
 								}
 								var stats ModuleStats
-								opts := CompileOptions{Workers: workers, Optimizations: map[string]bool{"scalar-loop-unroll": enabled, "borrowed-div-rem": borrowed, "value-facts": false}}
+								opts := CompileOptions{Workers: workers, Interruptible: true, Optimizations: map[string]bool{"scalar-loop-unroll": enabled, "borrowed-div-rem": borrowed, "value-facts": false}}
 								if diagnosticsEnabled {
 									opts.Stats = &stats
 								}

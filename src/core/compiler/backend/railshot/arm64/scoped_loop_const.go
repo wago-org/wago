@@ -14,8 +14,9 @@ import (
 	"os"
 )
 
-// Immutable leases exist only inside proven call-free loops. The process
-// default is opt-in; the per-compilation policy owns each selected state.
+// Immutable leases exist inside proven call-free loops or across the narrower
+// immutable-table call path whose targets reserve every call-safe lease register.
+// The process default is opt-in; the per-compilation policy owns each selected state.
 var wideScopedLoopConstsEnabled = os.Getenv("WAGO_ARM64_NO_WIDE_SCOPED_CONST") != "1"
 
 var scopedLoopConstsEnabled = os.Getenv("WAGO_ARM64_EXPERIMENT_SCOPED_LOOP_CONST") != "0"
@@ -35,10 +36,12 @@ func scopedConstHintsFrom(h *funcHintView) scopedLoopConstHints {
 }
 
 type scopedLoopConstUses struct {
-	hints   *scopedLoopConstHints
-	mask    uint8
-	blocked bool
-	work    *uint16
+	hints             *scopedLoopConstHints
+	mask              uint8
+	blocked           bool
+	work              *uint16
+	callProof         *fn
+	callsPreservePins bool
 }
 
 func (f *fn) scopedLoopConstUses() (scopedLoopConstUses, bool) {
@@ -46,7 +49,36 @@ func (f *fn) scopedLoopConstUses() (scopedLoopConstUses, bool) {
 	if h.loopIntConstCount == 0 || !f.opt(optLoopIntConst) || f.loopInterruptible() || f.moduleEH || len(f.customInstructions) != 0 || h.flags.has(hintMutatesTable) || !wideScopedLoopConstsEnabled && f.m != nil && len(f.m.Tables) != 0 {
 		return scopedLoopConstUses{}, false
 	}
-	return scopedLoopConstUses{hints: h}, true
+	return scopedLoopConstUses{hints: h, callProof: f, callsPreservePins: true}, true
+}
+
+// consumeScopedLoopCall consumes one call-like immediate and proves whether the
+// emitted physical call uses the same caller-pin-preserving path as callIndirect.
+// All other call forms fail closed while retaining the scanner's reader sync.
+func (f *fn) consumeScopedLoopCall(op byte, r *wasm.Reader) (bool, error) {
+	if op != 0x11 { // call_indirect
+		return false, f.classifier.SkipImmediate(r, op)
+	}
+	typeIdx, err := r.U32()
+	if err != nil {
+		return false, err
+	}
+	tableIdx, err := r.U32()
+	if err != nil {
+		return false, err
+	}
+	ft, ok := f.m.TypeFunc(typeIdx)
+	if !ok || tableIdx != 0 || !f.opt(optRegABI) || !f.immutablePreparedTable ||
+		f.m.ImportedFuncCount() != 0 || len(ft.Results) > 2 || !sigFitsRegABI(ft) ||
+		!sigIsIntOnly(ft) || f.ehTryDepth != 0 || f.fpinnedLocalMask != 0 {
+		return false, nil
+	}
+	return immutablePreparedTableTypePreservesPins(
+		f.m,
+		f.immutablePreparedTargets,
+		f.calleeHints,
+		typeIdx,
+	), nil
 }
 func (u *scopedLoopConstUses) note(op byte, source *wasm.Reader) {
 	immediate := *source
@@ -106,10 +138,10 @@ func (u *scopedLoopConstUses) consume(op byte, immediate *wasm.Reader) (wasm.Ins
 	u.mask |= matches
 	return kind, nil
 }
-func (f *fn) preloadScopedLoopConsts(fr *ctrlFrame) {
+func (f *fn) preloadScopedLoopConsts(fr *ctrlFrame, callsPreservePins bool) {
 	uses := uint8(fr.flags >> 12)
 	fr.flags &^= ctrlFlags(15 << 12)
-	if uses == 0 || !fr.has(ctrlLoopCallFree) || f.scopedConstHints.loopIntConstCount == 0 {
+	if uses == 0 || (!fr.has(ctrlLoopCallFree) && !callsPreservePins) || f.scopedConstHints.loopIntConstCount == 0 {
 		return
 	}
 	h := funcHintView{}
@@ -124,7 +156,7 @@ func (f *fn) preloadScopedLoopConsts(fr *ctrlFrame) {
 		}
 	}
 	base := f.iconstN
-	f.reserveLoopIntConsts(&h, true)
+	f.reserveLoopIntConsts(&h, true, callsPreservePins)
 	if f.iconstN != base {
 		fr.flags |= ctrlLoopConstScope | ctrlFlags(base)<<12
 		f.stats.peep("scoped-loop-int-const")

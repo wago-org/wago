@@ -24,8 +24,9 @@ func (p *PreparedHostScalarCall) CallFixedContext(access runtimebridge.HostScala
 	return p.callFixedContext(access, context, fixed, fallback, false)
 }
 
-// CallFixedIntegerContext additionally requires a compiler proof that all guest
-// functions use integer registers only. Resources and rooted Go dispatch remain live.
+// CallFixedIntegerContext admits one i32 parameter and one i32 result. It
+// additionally requires a compiler proof that all guest functions use integer
+// registers only. Resources and rooted Go dispatch remain live.
 func (p *PreparedHostScalarCall) CallFixedIntegerContext(access runtimebridge.HostScalarCallAccess, context unsafe.Pointer, fixed FixedScalarHostContextCall, fallback FixedScalarHostCall) error {
 	if p == nil || p.fixedSlots != 0x10001 {
 		return fmt.Errorf("jit: invalid integer host shape")

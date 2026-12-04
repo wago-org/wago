@@ -38,7 +38,7 @@ func (f *fn) preloadLoopIntConsts(h *funcHintView) {
 		return
 	}
 	if h.loopIntConstCount != 0 {
-		f.reserveLoopIntConsts(h, false)
+		f.reserveLoopIntConsts(h, false, false)
 	}
 	if hints := h.loopIntOneHints(); hints != 0 {
 		inline := funcHintView{funcHints: h.funcHints}
@@ -52,11 +52,11 @@ func (f *fn) preloadLoopIntConsts(h *funcHintView) {
 			inline.loopIntConstTypes |= 2 << (2 * inline.loopIntConstCount)
 			inline.loopIntConstCount++
 		}
-		f.reserveLoopIntConsts(&inline, false)
+		f.reserveLoopIntConsts(&inline, false, false)
 	}
 }
 
-func (f *fn) reserveLoopIntConsts(h *funcHintView, scoped bool) {
+func (f *fn) reserveLoopIntConsts(h *funcHintView, scoped, callSafe bool) {
 	for i := 0; i < int(h.loopIntConstCount) && int(f.iconstN) < len(f.iconsts); i++ {
 		if h.loopIntConstTypes>>(2*i)&3 != 3 {
 			typ := mtI32
@@ -76,6 +76,9 @@ func (f *fn) reserveLoopIntConsts(h *funcHintView, scoped bool) {
 		reg := regNone
 		candidates := [...]Reg{X25, X24, X23, X27, X14, X13}
 		for _, candidate := range candidates {
+			if callSafe && !callerPinPreservedReg(candidate) {
+				continue
+			}
 			if wideScopedLoopConstsEnabled && f.regUser[candidate] != nilNodeID {
 				continue
 			}

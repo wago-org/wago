@@ -216,6 +216,10 @@ func (c *Collector) PrepareNativeAllocation(minObjectBytes uint32) bool {
 	return true
 }
 
+// BeginNativeAllocationSequence resets refill admission at an invocation
+// boundary, including when exact stack roots let the caller defer collection.
+func (c *Collector) BeginNativeAllocationSequence() { c.arraySlow = 0 }
+
 // PrepareNativeArrayAllocation retains only arrays that fit in the measured
 // fixed chunk. Larger constructors stay on the rooted helper path; alternating a
 // helper and one oversized native reservation regresses sustained throughput.
@@ -223,9 +227,9 @@ func (c *Collector) PrepareNativeArrayAllocation(objectBytes uint32) bool {
 	if objectBytes > NativeArrayAllocMaxBytes {
 		return c.prepareNativeLargeArrayAllocation(objectBytes)
 	}
-	// Generic public calls collect at the next boundary. Measurements put the
-	// refill break-even above eight constructors, so short calls stay helper-only
-	// and a ninth slow allocation reserves for the remaining sequence.
+	// Measurements put the refill break-even above eight constructors.
+	// Short sequences stay helper-only and the ninth slow allocation
+	// reserves space for the remaining sequence.
 	if c.arraySlow < nativeArrayGenericRefillThreshold-1 {
 		c.arraySlow++
 		return false
@@ -350,6 +354,11 @@ func (c *Collector) discardNativeLargeArrayAllocation() {
 // runtime integration should pass the known minimum object size to
 // PrepareNativeAllocation.
 func (c *Collector) PrepareNativeStructHandles() bool { return c.PrepareNativeStructAllocation(16) }
+
+// NativeAllocationReservationCounts returns the sizes of the current native allocation reservations.
+func (c *Collector) NativeAllocationReservationCounts() (structs, largeArrays uint32) {
+	return c.nativeStructAlloc.Count, c.nativeLargeArrayAlloc.Count
+}
 
 // CancelNativeAllocationBatch invalidates unpublished native identities and
 // returns an unused top chunk before a Go allocation slow path.

@@ -112,6 +112,10 @@ func equalWorkerModuleStatsARM64(a, b *ModuleStats) bool {
 	bCopy.Funcs = append([]*CodegenStats(nil), b.Funcs...)
 	aCopy.NativeSize.CompilerCodeArenaBytes = 0
 	bCopy.NativeSize.CompilerCodeArenaBytes = 0
+	// Serial compilation can retain scratch that parallel workers release.
+	aCopy.Compile.ScalarScratchPeak, bCopy.Compile.ScalarScratchPeak = 0, 0
+	aCopy.Compile.ScalarScratchRetained, bCopy.Compile.ScalarScratchRetained = 0, 0
+	aCopy.Compile.ScalarScratchDiscarded, bCopy.Compile.ScalarScratchDiscarded = 0, 0
 	aCopy.Compile.StageNanos = [shared.CompileStageCount]uint64{}
 	bCopy.Compile.StageNanos = [shared.CompileStageCount]uint64{}
 	aCopy.Compile.NodeScratchReserved, bCopy.Compile.NodeScratchReserved = 0, 0
@@ -128,6 +132,7 @@ func equalWorkerModuleStatsARM64(a, b *ModuleStats) bool {
 		}
 		aFunc, bFunc := *aCopy.Funcs[i], *bCopy.Funcs[i]
 		aFunc.CompileNanos, bFunc.CompileNanos = 0, 0
+		aFunc.ScalarAdmissionNanos, bFunc.ScalarAdmissionNanos = 0, 0
 		aCopy.Funcs[i], bCopy.Funcs[i] = &aFunc, &bFunc
 	}
 	return reflect.DeepEqual(&aCopy, &bCopy)

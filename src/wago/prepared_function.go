@@ -944,7 +944,7 @@ func (fn *WasmFunc) callScalarHostPrepared() error {
 	}
 	if hasHostInvocationBindings() {
 		restoreInvocationContext := bindHostInvocationParent(in, nil)
-		defer restoreInvocationContext()
+		defer restoreInvocationContext.restore()
 	}
 	if atomicBlockingWaitRuntimeBuilt && in.c.usesAtomicWaitHelpers() {
 		//lint:ignore SA1012 nil selects the helper's background context only when atomic waits are present.
@@ -1222,7 +1222,7 @@ func (fn *WasmFunc) tryInvokeBoundedNumeric(args []uint64) (out []uint64, err er
 	nativeOwned = true
 	if hasHostInvocationBindings() {
 		restore := bindHostInvocationParent(in, nil)
-		defer restore()
+		defer restore.restore()
 	}
 	if !reuse {
 		in.jm.SetStackFence(in.eng.StackLimit())
@@ -1340,7 +1340,7 @@ func (fn *WasmFunc) invokeBoundedNumericAdmitted(args []uint64) (out []uint64, e
 	state := in.ensurePluginState()
 	if hasHostInvocationBindings() {
 		restore := bindHostInvocationParent(in, nil)
-		defer restore()
+		defer restore.restore()
 	}
 	if !reuse {
 		in.jm.SetStackFence(in.eng.StackLimit())

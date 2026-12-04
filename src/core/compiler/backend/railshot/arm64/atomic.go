@@ -35,7 +35,7 @@ func (f *fn) emitFE(r *wasm.Reader) error {
 	case d.Class == railshared.AtomicLoad:
 		return f.atomicLoad(d)
 	case d.Class == railshared.AtomicStore:
-		return f.atomicStore(d)
+		return f.atomicStore(r, d)
 	case d.Class == railshared.AtomicRMW:
 		return f.atomicRMW(d)
 	case d.Class == railshared.AtomicCmpxchg:
@@ -152,26 +152,30 @@ func (f *fn) atomicAddr(memoryIndex uint32, off uint64, size int) Reg {
 	if addr, ok := f.staticAtomicAddr(memoryIndex, off, size); ok {
 		return addr
 	}
+	provenAlignment := memoryIndex == 0 && size > 1 && f.opt(optAtomicStaticBounds) && f.provesAtomicAlignment(off, size)
 	var base, ea Reg
 	var disp int32
 	if !f.usesIndexedMemory(memoryIndex) {
 		ea, _, _, disp = f.memAddr(off, size, false, 0, false)
 		base = linMemReg
 	} else {
-		base, ea, disp = f.indexedMemAddr(memoryIndex, off, size)
+		// Keep the atomic address register sequence. Borrowing the shared
+		// base here regresses the adjacent acquire/release loop on ARM64.
+		base, ea, disp = f.indexedMemAddr(memoryIndex, off, size, false)
 	}
 	addr := f.allocReg(maskOf(base, ea))
-	f.a.Add64(addr, base, ea)
-	f.addDisp(addr, addr, disp, true)
+	f.leaScaled(addr, base, ea, 0, disp, true)
 	if base != linMemReg {
 		f.release(base)
 	}
 	f.release(ea)
-	if size > 1 {
+	if size > 1 && !provenAlignment {
 		if !f.a.TstImm64(addr, uint64(size-1)) {
 			panic("arm64: atomic alignment mask is not encodable")
 		}
 		f.trapIf(condNE, trapAtomicUnaligned)
+	} else if provenAlignment {
+		f.stats.peep("atomic-static-alignment")
 	}
 	return addr
 }
@@ -180,29 +184,77 @@ func (f *fn) atomicLoad(d railshared.Atomic) error {
 	f.materializePendingLoads()
 	f.invalidateStoreForward()
 	addr := f.atomicAddr(d.MemoryIndex, d.Offset, int(d.Size))
+	f.emitAtomicLoad(addr, d)
+	f.release(addr)
+	return nil
+}
+
+func (f *fn) emitAtomicLoad(addr Reg, d railshared.Atomic) {
 	out := f.allocReg(maskOf(addr))
 	f.a.Ldar(out, addr, int(d.Size))
-	f.release(addr)
 	if d.ResultSize == 8 {
 		f.pushReg(out, mtI64)
 	} else {
 		f.pushReg(out, mtI32)
 	}
-	return nil
 }
 
-func (f *fn) atomicStore(d railshared.Atomic) error {
+func (f *fn) atomicStore(r *wasm.Reader, d railshared.Atomic) error {
 	f.materializePendingLoads()
 	f.invalidateStoreForward()
 	value, owned := f.materializeRead(f.popValue())
 	f.pinned = f.pinned.add(value)
+	load, loadPC, end, reuseAddress := f.inspectAtomicStoreLoadAddress(r, d)
 	addr := f.atomicAddr(d.MemoryIndex, d.Offset, int(d.Size))
 	f.a.Stlr(value, addr, int(d.Size))
-	f.release(addr)
 	f.pinned = f.pinned.remove(value)
 	if owned {
 		f.release(value)
 	}
+	var err error
+	if reuseAddress {
+		err = f.emitAtomicStoreLoadAddress(r, addr, load, loadPC, end)
+	}
+	f.release(addr)
+	return err
+}
+
+func (f *fn) inspectAtomicStoreLoadAddress(source *wasm.Reader, store railshared.Atomic) (load railshared.Atomic, pc, end int, ok bool) {
+	if !f.opt(optAtomicStaticBounds) || len(f.customInstructions) != 0 {
+		return railshared.Atomic{}, 0, 0, false
+	}
+	r := *source
+	budget := 32
+	if !f.matchRepeatedAddress(&r, f.s.back(), f.memoryAddr64(store.MemoryIndex), &budget) {
+		return railshared.Atomic{}, 0, 0, false
+	}
+	pc = r.Offset()
+	op, err := r.Byte()
+	if err != nil || op != 0xfe {
+		return railshared.Atomic{}, 0, 0, false
+	}
+	load, err = railshared.DecodeAtomicForModule(&r, f.m)
+	ok = err == nil && load.Class == railshared.AtomicLoad && load.MemoryIndex == store.MemoryIndex &&
+		load.Offset == store.Offset && load.Size == store.Size
+	return load, pc, r.Offset(), ok
+}
+
+// The store checks this same access width and alignment. Linear memory cannot
+// shrink, and the intervening expression is pure. Keep both atomic operations,
+// including the acquire load that can observe a concurrent store.
+func (f *fn) emitAtomicStoreLoadAddress(r *wasm.Reader, addr Reg, load railshared.Atomic, pc, end int) error {
+	if err := r.JumpTo(end); err != nil {
+		return err
+	}
+	oldPC := f.wasmPC
+	f.wasmPC = f.tracePCBase + uint32(pc)
+	defer func() { f.wasmPC = oldPC }()
+	if profileEnabled && f.stats != nil && f.stats.RecordSources {
+		previous := f.enterProfileInstruction()
+		defer f.switchProfileOrigin(previous)
+	}
+	f.emitAtomicLoad(addr, load)
+	f.stats.peep("atomic-store-load-address")
 	return nil
 }
 

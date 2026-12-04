@@ -22,22 +22,23 @@ const regallocCheckEnabled = true
 // Immutable GP and low-128 FP reservations observe typed encoder writes.
 // Neither state is whole-function dataflow; raw emission is outside this channel.
 type regallocFnState struct {
-	sourceLeaf         *shared.SourceLeaf
-	sourceBranch       *shared.SourceBranch
-	sourceRestore      func()
-	allocationCheck    *allocationRegion
-	immutableCheck     regalloccheck.State
-	immutableValues    []allocationGoal
-	immutableGPMask    uint32
-	immutableFPMask    uint32
-	deferredGPMask     uint32
-	readCheck          regallocReadMask
-	globalCellCheck    bool
-	terminalWrites     bool
-	fpObserverActive   bool
-	fpObserverPrevious func(uint32)
-	gpObserverActive   bool
-	gpObserverPrevious func(uint32)
+	sourceLeaf          *shared.SourceLeaf
+	sourceBranch        *shared.SourceBranch
+	sourceRestore       func()
+	allocationCheck     *allocationRegion
+	immutableCheck      regalloccheck.State
+	immutableValues     []allocationGoal
+	immutableGPMask     uint32
+	immutableFPMask     uint32
+	callPreservedGPMask uint32
+	deferredGPMask      uint32
+	readCheck           regallocReadMask
+	globalCellCheck     bool
+	terminalWrites      bool
+	fpObserverActive    bool
+	fpObserverPrevious  func(uint32)
+	gpObserverActive    bool
+	gpObserverPrevious  func(uint32)
 }
 type allocationGoal struct {
 	loc   regalloccheck.Location
@@ -337,8 +338,10 @@ func (f *fn) checkObserveGPWrites() {
 	}
 	f.gpObserverActive = true
 	f.gpObserverPrevious = f.a.ObserveGPWrites(func(mask uint32) {
-		if mask&f.immutableGPMask != 0 {
-			panic(fmt.Sprintf("regalloccheck: function %d pc %d: immutable GP reservation overwritten (mask %#x)", f.traceFuncIdx, f.wasmPC, mask&f.immutableGPMask))
+		immutableWrites := mask & f.immutableGPMask &^ f.callPreservedGPMask
+		f.callPreservedGPMask = 0
+		if immutableWrites != 0 {
+			panic(fmt.Sprintf("regalloccheck: function %d pc %d: immutable GP reservation overwritten (mask %#x)", f.traceFuncIdx, f.wasmPC, immutableWrites))
 		}
 		if hit := mask & (f.readCheck.gp | f.readCheck.gp32); hit != 0 {
 			panic(fmt.Sprintf("regalloccheck: function %d pc %d: read-only GP input overwritten (mask %#x)", f.traceFuncIdx, f.wasmPC, hit))
@@ -416,6 +419,19 @@ func (f *fn) checkCallClobber() {
 	f.immutableCheck.Apply(regalloccheck.Effect{Kind: regalloccheck.Call})
 	for _, goal := range f.immutableValues {
 		f.immutableCheck.Expect(fmt.Sprintf("function %d pc %d: immutable cache across physical call", f.traceFuncIdx, f.wasmPC), goal.loc, goal.value)
+	}
+}
+
+func (f *fn) checkCallClobberPreservingPins() {
+	f.immutableCheck.Apply(regalloccheck.Effect{Kind: regalloccheck.Call})
+	for _, goal := range f.immutableValues {
+		if goal.loc.Bank == regalloccheck.GP && callerPinPreservedReg(Reg(goal.loc.Index)) {
+			f.immutableCheck.Put(goal.loc, goal.value)
+			f.callPreservedGPMask |= uint32(1) << uint8(goal.loc.Index)
+		}
+	}
+	for _, goal := range f.immutableValues {
+		f.immutableCheck.Expect(fmt.Sprintf("function %d pc %d: immutable cache across pin-preserving physical call", f.traceFuncIdx, f.wasmPC), goal.loc, goal.value)
 	}
 }
 

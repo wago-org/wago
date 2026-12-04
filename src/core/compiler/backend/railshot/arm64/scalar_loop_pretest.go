@@ -19,7 +19,7 @@ import (
 // Every copied edge is registered with that same owner before its end is
 // resolved; no already-patched or unknown PC-relative instruction is copied.
 func (f *fn) unrollScalarPretest(fr *ctrlFrame, after ...*wasm.Reader) bool {
-	if !f.opt(optScalarLoopUnroll) || !f.hasLoop || profileEnabled || f.loopInterruptible() || f.moduleEH || f.gcFrameRoots != nil || len(f.customInstructions) != 0 || f.policy.CompactNative || f.a.ReserveBranch19 || f.stats != nil && f.stats.RecordSources {
+	if !f.opt(optScalarLoopUnroll) || !f.hasLoop || profileEnabled || f.moduleEH || f.gcFrameRoots != nil || len(f.customInstructions) != 0 || f.policy.CompactNative || f.a.ReserveBranch19 || f.stats != nil && f.stats.RecordSources {
 		return false
 	}
 	budget := f.newScalarLoopMetadataBudget()
@@ -38,6 +38,11 @@ func (f *fn) unrollScalarPretest(fr *ctrlFrame, after ...*wasm.Reader) bool {
 		return false
 	}
 	start, end := fr.controlSite, f.a.Len()
+	if f.loopInterruptible() {
+		// Keep the poll at the header. The cloned register-only body executes
+		// at most four iterations before its backedge reaches the same poll.
+		start += loopInterruptCheckBytes
+	}
 	if start < 0 || end-start < 8 || end-start > 32 || (end-start)&3 != 0 {
 		return false
 	}
@@ -113,12 +118,17 @@ func (f *fn) unrollScalarPretest(fr *ctrlFrame, after ...*wasm.Reader) bool {
 	if owner == nil {
 		return false
 	}
-	if !coldExit && f.unrollScalarCounter(start, words[:n], exit, owner, after...) {
+	if !coldExit && f.unrollScalarCounter(fr.controlSite, start, words[:n], exit, owner, after...) {
 		return true
 	}
 	pair, rotate := coldLoopPair{}, false
 	if coldExit {
 		pair, rotate = f.findColdLoopPair(words[:n], exit)
+	}
+	// A polled loop already branches through the interrupt check every four
+	// steps. Batch the counter work there and retain the fused unpolled latch.
+	if rotate && exit == 0 && start != fr.controlSite && f.unrollColdCountdownPair(fr.controlSite, start, words[:n], pair, owner, coldCode) {
+		return true
 	}
 	// Retain the original body and its original pending edge. New copies use the
 	// same register homes and preserve an exit check in every iteration.
@@ -170,10 +180,10 @@ func (f *fn) unrollScalarPretest(fr *ctrlFrame, after ...*wasm.Reader) bool {
 			f.a.B = binary.LittleEndian.AppendUint32(f.a.B, word)
 		}
 	}
-	if rotate {
+	if rotate && start == fr.controlSite {
 		f.emitScalarPretestLatch(start, words[:n], exit, owner, coldCode)
 	} else {
-		f.patchBranch26(f.a.Branch(), start)
+		f.patchBranch26(f.a.Branch(), fr.controlSite)
 	}
 	f.stats.peep("scalar-loop-unroll-pretest")
 	if coldExit {
@@ -214,7 +224,7 @@ func (f *fn) emitScalarPretestLatch(start int, words []uint32, exit int, owner *
 // unrollScalarCounter batches a unit increment whose local is neither read nor
 // written elsewhere in the loop. An exit after k complete iterations restores
 // base+k in a cold stub. The original phase-zero exit remains at its old site.
-func (f *fn) unrollScalarCounter(start int, words []uint32, exit int, owner *ctrlFrame, after ...*wasm.Reader) bool {
+func (f *fn) unrollScalarCounter(header, start int, words []uint32, exit int, owner *ctrlFrame, after ...*wasm.Reader) bool {
 	increment := -1
 	for i, word := range words {
 		rd := Reg(word & 31)
@@ -254,7 +264,7 @@ func (f *fn) unrollScalarCounter(start int, words []uint32, exit int, owner *ctr
 	if increment < 0 {
 		return false
 	}
-	if f.unrollRemainderPair(start, words, exit, increment, owner, after...) {
+	if f.unrollRemainderPair(header, start, words, exit, increment, owner, after...) {
 		return true
 	}
 	update := words[increment]
@@ -273,7 +283,7 @@ func (f *fn) unrollScalarCounter(start int, words []uint32, exit int, owner *ctr
 	}
 	// Integer ADD retains the original operand width, including modular wrapping.
 	f.a.B = binary.LittleEndian.AppendUint32(f.a.B, update&^uint32(0xfff<<10)|4<<10)
-	f.patchBranch26(f.a.Branch(), start)
+	f.patchBranch26(f.a.Branch(), header)
 	for phase, site := range exits {
 		f.patchBranch19(site, f.a.Len())
 		f.a.B = binary.LittleEndian.AppendUint32(f.a.B, update&^uint32(0xfff<<10)|uint32(phase+1)<<10)

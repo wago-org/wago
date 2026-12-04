@@ -59,6 +59,7 @@ func compareAndModule(t *testing.T) *wasm.Module {
 }
 
 func TestCompareAndChainExecution(t *testing.T) {
+	useRailshotEmitter(t)
 	m := compareAndModule(t)
 	inputs := [][4]uint64{
 		{1, 2, 1, 0},          // all true

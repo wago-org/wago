@@ -18,29 +18,54 @@ func remainderPairWords(wide bool) []uint32 {
 
 func TestRemainderPairCopiesStayOffHotPath(t *testing.T) {
 	for _, wide := range []bool{false, true} {
-		f := gpClassEmitter()
-		f.pinnedLocalMask = maskOf(X1, X2, X3, X5)
-		f.ctrl = []ctrlFrame{{kind: cfBlock}}
 		words := remainderPairWords(wide)
-		for _, word := range words {
-			f.a.B = binary.LittleEndian.AppendUint32(f.a.B, word)
+		scratch := append([]uint32(nil), words[:3]...)
+		scratch[2] = scratch[2]&^31 | uint32(X10)
+		scratch = append(scratch, 0xaa0a03e3)
+		scratch = append(scratch, words[3:]...)
+		for _, body := range [][]uint32{words, scratch} {
+			testRemainderPairCopies(t, body)
 		}
-		if !f.unrollScalarCounter(0, words, 0, &f.ctrl[0]) {
-			t.Fatal("fixture rejected")
+	}
+}
+
+func testRemainderPairCopies(t *testing.T, words []uint32) {
+	t.Helper()
+	f := gpClassEmitter()
+	f.pinnedLocalMask = maskOf(X1, X2, X3, X5)
+	f.ctrl = []ctrlFrame{{kind: cfBlock}}
+	for _, word := range words {
+		f.a.B = binary.LittleEndian.AppendUint32(f.a.B, word)
+	}
+	if !f.unrollScalarCounter(0, 0, words, 0, &f.ctrl[0]) {
+		t.Fatal("fixture rejected")
+	}
+	moves := 0
+	for pc := 0; pc < len(f.a.B); pc += 4 {
+		word := rdWord(f.a.B, pc)
+		if word&0xfc000000 == 0x14000000 {
+			break
 		}
-		moves := 0
-		for pc := 0; pc < len(f.a.B); pc += 4 {
-			word := rdWord(f.a.B, pc)
-			if word&0xfc000000 == 0x14000000 {
-				break
-			}
-			if _, _, ok := coldLoopMove64(word); ok {
-				moves++
-			}
+		if _, _, ok := coldLoopMove64(word); ok {
+			moves++
 		}
-		if moves != 1 {
-			t.Fatalf("wide=%t: hot transfer copies=%d want one group-end restore", wide, moves)
-		}
+	}
+	if moves != 1 {
+		t.Fatalf("body %x: hot transfer copies=%d want one group-end restore", words, moves)
+	}
+}
+
+func TestRemainderPairRejectsLiveScratch(t *testing.T) {
+	f := gpClassEmitter()
+	f.pinnedLocalMask = maskOf(X1, X2, X3, X5)
+	f.regUser[X10], _ = f.s.alloc()
+	words := remainderPairWords(false)
+	body := append([]uint32(nil), words[:3]...)
+	body[2] = body[2]&^31 | uint32(X10)
+	body = append(body, 0xaa0a03e3)
+	body = append(body, words[3:]...)
+	if f.unrollRemainderPair(0, 0, body, 0, len(body)-1, &ctrlFrame{kind: cfBlock}) {
+		t.Fatal("live destination scratch discarded")
 	}
 }
 
@@ -65,7 +90,7 @@ func TestRemainderPairRejectsUnsafeShapes(t *testing.T) {
 		words := remainderPairWords(false)
 		change(f, words)
 		f.a.B = binary.LittleEndian.AppendUint32(f.a.B, nopWord)
-		if f.unrollRemainderPair(0, words, 0, 5, &ctrlFrame{kind: cfBlock}) {
+		if f.unrollRemainderPair(0, 0, words, 0, 5, &ctrlFrame{kind: cfBlock}) {
 			t.Fatalf("unsafe shape accepted: %x", words)
 		}
 		if len(f.a.B) != 4 || rdWord(f.a.B, 0) != nopWord {

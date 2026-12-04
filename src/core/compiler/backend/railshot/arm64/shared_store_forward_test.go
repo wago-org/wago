@@ -4,8 +4,10 @@ package arm64
 
 import (
 	"encoding/binary"
-	"github.com/wago-org/wago/src/core/compiler/wasm"
 	"testing"
+
+	"github.com/wago-org/wago/src/core/compiler/wasm"
+	"github.com/wago-org/wago/tests/support/wasmtest"
 )
 
 func TestFixedSharedStoreForwardBoundaries(t *testing.T) {
@@ -81,5 +83,79 @@ func TestFixedSharedStoreForwardBoundaries(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPrivateIndexedStoreForwardRequiresSameMemory(t *testing.T) {
+	requireCompilerDiagnostics(t)
+	for _, test := range []struct {
+		memory byte
+		shared bool
+		want   int
+	}{{0, false, 0}, {1, false, 1}, {1, true, 0}} {
+		body := []byte{0,
+			0x20, 0, 0x41, 12, 0x6a, 0x20, 1, 0x36, 0x42, 1, 8,
+			0x20, 0, 0x41, 12, 0x6a, 0x28, 0x42, test.memory, 8,
+			0x0b}
+		data := wasmtest.Module(
+			wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType([]wasm.ValType{wasm.I32, wasm.I32}, []wasm.ValType{wasm.I32}))),
+			wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0))),
+			wasmtest.Section(5, wasmtest.Vec([]byte{0, 1}, []byte{0, 1})),
+			wasmtest.Section(10, wasmtest.Vec(append(wasmtest.ULEB(uint32(len(body))), body...))),
+		)
+		mod, err := wasm.DecodeModule(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if test.shared {
+			mod.Memories[0].Shared = true
+			mod.Memories[0].Limits.HasMax = true
+			mod.Memories[0].Limits.Max = 1
+		}
+		var stats ModuleStats
+		compiled, err := CompileModuleWith(mod, CompileOptions{Stats: &stats, Optimizations: map[string]bool{"store-forward": true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		compiled.CodeImage.Close()
+		if got := stats.Funcs[0].Peephole["indexed-store-load-fwd"]; got != test.want {
+			t.Fatalf("memory %d, shared primary=%t: indexed store forwarding count = %d, want %d", test.memory, test.shared, got, test.want)
+		}
+	}
+}
+
+func TestPrivateMemory64StoreForward(t *testing.T) {
+	requireCompilerDiagnostics(t)
+	for _, extension := range []byte{0xad, 0xac} {
+		body := []byte{0,
+			0x20, 0, 0xad, 0x20, 1, 0x36, 2, 0,
+			0x20, 0, extension, 0x28, 2, 0,
+			0x0b}
+		wasmBytes := wasmtest.Module(
+			wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType([]wasm.ValType{wasm.I32, wasm.I32}, []wasm.ValType{wasm.I32}))),
+			wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0))),
+			wasmtest.Section(5, wasmtest.Vec([]byte{4, 1})),
+			wasmtest.Section(10, wasmtest.Vec(append(wasmtest.ULEB(uint32(len(body))), body...))),
+		)
+		mod, err := wasm.DecodeModule(wasmBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stats ModuleStats
+		opts := CompileOptions{Stats: &stats, Optimizations: map[string]bool{"store-forward": true}}
+		got, err := runArm64WrapperWithOptions(t, mod, opts, 32, 0xdeadbeef)
+		if err != nil || got != 0xdeadbeef {
+			t.Fatalf("extend %#x: got %#x, %v, want %#x", extension, got, err, uint64(0xdeadbeef))
+		}
+		wantHits := 0
+		if extension == 0xad {
+			wantHits = 1
+		}
+		if hits := stats.Funcs[0].Peephole["memory64-store-load-fwd"]; hits != wantHits {
+			t.Fatalf("extend %#x: forwarding count = %d, want %d", extension, hits, wantHits)
+		}
+		if _, err := runArm64WrapperWithOptions(t, mod, opts, 65534, 0xdeadbeef); err == nil {
+			t.Fatal("out-of-bounds store did not trap")
+		}
 	}
 }

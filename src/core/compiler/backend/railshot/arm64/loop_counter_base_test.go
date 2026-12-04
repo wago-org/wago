@@ -3,6 +3,7 @@
 package arm64
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -11,23 +12,32 @@ import (
 	rt "github.com/wago-org/wago/src/core/runtime"
 )
 
-func counterBaseFixture(wide bool) *fn {
+func counterBaseFixture(wide, interruptible bool) *fn {
 	f := gpClassEmitter()
 	f.policy, f.hasLoop = currentCodegenPolicy(), true
 	f.loopSeedSite = 4
 	f.pinnedLocalMask = regMask(0).add(X1).add(X2).add(X3)
 	f.ctrl = []ctrlFrame{{kind: cfBlock}, {kind: cfLoop, controlSite: 4}}
+	f.interruptible = interruptible
+	f.a.B = binary.LittleEndian.AppendUint32(f.a.B, nopWord)
+	pollBytes := 0
+	if interruptible {
+		for _, word := range []uint32{0xb9400371, 0x35000091, nopWord} { // LDR W17,[X27]; CBNZ W17; NOP
+			f.a.B = binary.LittleEndian.AppendUint32(f.a.B, word)
+		}
+		pollBytes = loopInterruptCheckBytes
+	}
 	sf := uint32(0)
 	if wide {
 		sf = 1 << 31
 	}
-	for _, word := range []uint32{nopWord, sf | 0x1b017c29, sf | 0x6b02013f, 0x54000008, 0x34000001,
+	for _, word := range []uint32{sf | 0x1b017c29, sf | 0x6b02013f, 0x54000008, 0x34000001,
 		sf | 0x1ac1084a, sf | 0x1b018949, 0x350000c9, sf | 0x1b017c2a, sf | 0x6b02015f,
 		0x1a9f07e9, sf | 0x11000529, sf | 0x0b090063, sf | 0x11000421} {
 		f.a.B = binary.LittleEndian.AppendUint32(f.a.B, word)
 	}
-	f.appendFrameEnd(&f.ctrl[0], 12, true)
-	f.sc.trapSites[trapDivZero] = []trapSite{{branch: 16, function: 7, pc: 113}}
+	f.appendFrameEnd(&f.ctrl[0], 12+pollBytes, true)
+	f.sc.trapSites[trapDivZero] = []trapSite{{branch: uint32(16 + pollBytes), function: 7, pc: 113}}
 	return f
 }
 
@@ -36,7 +46,7 @@ func TestScalarBranchLoopCounterBase(t *testing.T) {
 		t.Skip("source profiling disables copying")
 	}
 	for _, wide := range []bool{false, true} {
-		f := counterBaseFixture(wide)
+		f := counterBaseFixture(wide, false)
 		if !f.unrollScalarBranches(&f.ctrl[1]) {
 			t.Fatal("loop rejected")
 		}
@@ -67,6 +77,22 @@ func TestScalarBranchLoopCounterBase(t *testing.T) {
 	}
 }
 
+func TestScalarBranchLoopCounterBaseWithPoll(t *testing.T) {
+	if profileEnabled {
+		t.Skip("source profiling disables copying")
+	}
+	f := counterBaseFixture(false, true)
+	endPoll := 4 + loopInterruptCheckBytes
+	poll := bytes.Clone(f.a.B[4:endPoll])
+	if !f.unrollScalarBranches(&f.ctrl[1]) || rdWord(f.a.B, 0) != 0x2a0103eb {
+		t.Fatal("interruptible loop did not snapshot its counter")
+	}
+	last := f.a.Len() - 4
+	if target, ok := branchTarget(last, rdWord(f.a.B, last)); !ok || target != 0 || !bytes.Equal(f.a.B[4:endPoll], poll) {
+		t.Fatalf("backedge=%d ok=%v poll=%x, want backedge to seed followed by %x", target, ok, f.a.B[4:endPoll], poll)
+	}
+}
+
 func TestLoopCounterBaseRejectsUnsafeShapes(t *testing.T) {
 	if profileEnabled {
 		t.Skip("source profiling disables copying")
@@ -88,7 +114,7 @@ func TestLoopCounterBaseRejectsUnsafeShapes(t *testing.T) {
 			}
 		},
 	} {
-		f := counterBaseFixture(false)
+		f := counterBaseFixture(false, false)
 		mutate(f)
 		before := append([]byte{}, f.a.B...)
 		f.unrollScalarBranches(&f.ctrl[1])
@@ -123,7 +149,8 @@ func TestLoopCounterBaseRetainsWrapAndTraps(t *testing.T) {
 			0x20, 0, k, 1, add, 0x21, 0, 0x0c, 0, 0x0b, 0x0b,
 			0x20, 4, 0x20, 0, xor, 0x20, 3, xor, 0x0b)
 		m := modFuncs(t, funcDef{[]wasm.ValType{typ, typ, typ}, []wasm.ValType{typ}, body})
-		for _, enabled := range []bool{false, true} {
+		for _, mode := range []struct{ enabled, interruptible bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+			enabled := mode.enabled
 			for _, workers := range []int{1, 4} {
 				for _, input := range [][2]uint64{{1, 64}, {3, 18}, {0, 1}, {^uint64(0), ^uint64(0)}, {0xfffffff0, ^uint64(0)}, {0x80000000, 0}} {
 					for count := uint64(0); count < 18; count++ {
@@ -153,7 +180,7 @@ func TestLoopCounterBaseRetainsWrapAndTraps(t *testing.T) {
 							b |= 0xcafebabe00000000
 						}
 						var stats ModuleStats
-						opts := CompileOptions{Workers: workers, Optimizations: map[string]bool{"scalar-loop-unroll": enabled, "value-facts": false}}
+						opts := CompileOptions{Workers: workers, Interruptible: mode.interruptible, Optimizations: map[string]bool{"scalar-loop-unroll": enabled, "value-facts": false}}
 						if diagnosticsEnabled {
 							opts.Stats = &stats
 						}

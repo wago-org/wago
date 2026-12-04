@@ -9,8 +9,6 @@
 // policy for validation and native code generation.
 package functionworkers
 
-import "runtime"
-
 const (
 	perFunctionWeight = 64
 	parallelThreshold = 16 << 10
@@ -19,7 +17,7 @@ const (
 
 // Resolve converts a configured policy into an effective worker count. Zero is
 // adaptive, one is serial, and values above one are forced maxima. The result is
-// always between one and the local-function count, capped by GOMAXPROCS.
+// always between one and the local-function count, capped by Limit.
 func Resolve(policy, functions, bodyBytes int) int {
 	if functions <= 1 {
 		return 1
@@ -43,7 +41,7 @@ func Resolve(policy, functions, bodyBytes int) int {
 	if workers < 1 {
 		return 1
 	}
-	if max := runtime.GOMAXPROCS(0); workers > max {
+	if max := Limit(); workers > max {
 		workers = max
 	}
 	if workers > functions {

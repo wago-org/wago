@@ -10,6 +10,7 @@ package wago
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -427,6 +428,12 @@ func (m *Module) Compiled() *Compiled {
 // Exports returns the module's exported function names, sorted.
 func (m *Module) Exports() []string { return m.c.ExportedFunctions() }
 
+// HasFunctionExport reports whether the module exports a function with name.
+func (m *Module) HasFunctionExport(name string) bool {
+	_, ok := m.c.executionView().Exports[name]
+	return ok
+}
+
 // Imports returns caller-owned snapshots of the module's declared imports with
 // plugin-derived metadata. Mutating the result does not affect the Module.
 func (m *Module) Imports() []ImportSpec { return cloneImportSpecs(m.imports) }
@@ -443,27 +450,11 @@ func (m *Module) Metadata() ModuleMetadata {
 		return ModuleMetadata{}
 	}
 	c := m.c
-	funcModuleEnds, tableModuleEnds, memoryModuleEnds, tagModuleEnds, _ := c.importModuleEndSections()
+	funcModuleEnds, tableModuleEnds, memoryModuleEnds, _, _ := c.importModuleEndSections()
 	functionExports := exportsByIndex(c.Exports, c.NumImports+len(c.Funcs))
 	functions := make([]FunctionMetadata, c.NumImports+len(c.Funcs))
 	for i := range functions {
-		functions[i].Index = i
-		functions[i].Exports = functionExports[i]
-		if i < c.NumImports {
-			if i < len(c.importFuncSigs) {
-				functions[i].Params = append([]ValType(nil), c.importFuncSigs[i].Params...)
-				functions[i].Results = append([]ValType(nil), c.importFuncSigs[i].Results...)
-				functions[i].ParamTypes, functions[i].ResultTypes, _ = exactFuncSignature(c.importFuncSigs[i], c.Types)
-			}
-			if i < len(c.Imports) {
-				functions[i].ImportModule, functions[i].ImportName = splitImportKeyAt(c.Imports[i], importModuleEndAt(funcModuleEnds, i))
-			}
-			continue
-		}
-		sig := c.Funcs[i-c.NumImports]
-		functions[i].Params = append([]ValType(nil), sig.Params...)
-		functions[i].Results = append([]ValType(nil), sig.Results...)
-		functions[i].ParamTypes, functions[i].ResultTypes, _ = exactFuncSignature(sig, c.Types)
+		functions[i] = c.functionMetadata(i, functionExports[i], funcModuleEnds)
 	}
 
 	globalExports := exportsByIndex(c.GlobalExports, len(c.Globals))
@@ -505,21 +496,6 @@ func (m *Module) Metadata() ModuleMetadata {
 		}
 	}
 
-	var tags []TagMetadata
-	if c.memoryDir != nil && len(c.memoryDir.exceptionTags()) != 0 {
-		tagExports := exportsByIndex(c.memoryDir.exceptionTagExports(), len(c.memoryDir.exceptionTags()))
-		tags = make([]TagMetadata, len(c.memoryDir.exceptionTags()))
-		for i, tag := range c.memoryDir.exceptionTags() {
-			tags[i] = TagMetadata{Index: i, TypeIndex: tag.TypeIndex, Exports: tagExports[i]}
-			if tag.ImportKey != "" {
-				tags[i].ImportModule, tags[i].ImportName = splitImportKeyAt(tag.ImportKey, importModuleEndAt(tagModuleEnds, i))
-			}
-			if int(tag.TypeIndex) < len(c.Types) && c.Types[tag.TypeIndex].Kind == CompositeTypeFunction {
-				tags[i].Params, _ = valTypesFromDescriptors(c.Types[tag.TypeIndex].Params, c.Types)
-			}
-		}
-	}
-
 	return ModuleMetadata{
 		ExportedFuncs:        c.ExportedFunctions(),
 		Types:                cloneDefinedTypeDescriptors(c.Types),
@@ -533,8 +509,91 @@ func (m *Module) Metadata() ModuleMetadata {
 		Globals:              globals,
 		Tables:               tables,
 		Memories:             memories,
-		Tags:                 tags,
+		Tags:                 c.tagMetadata(false),
 	}
+}
+
+// FunctionExports returns metadata for exported functions in function-index
+// order. Export names are sorted within each function.
+func (m *Module) FunctionExports() []FunctionMetadata {
+	if m == nil || m.c == nil || len(m.c.Exports) == 0 {
+		return nil
+	}
+	c := m.c
+	ends, _, _, _, _ := c.importModuleEndSections()
+	exports := make(map[int][]string, len(c.Exports))
+	for _, name := range sortedKeys(c.Exports) {
+		index := c.Exports[name]
+		if index >= 0 && index < c.NumImports+len(c.Funcs) {
+			exports[index] = append(exports[index], name)
+		}
+	}
+	indices := make([]int, 0, len(exports))
+	for index := range exports {
+		indices = append(indices, index)
+	}
+	slices.Sort(indices)
+	functions := make([]FunctionMetadata, 0, len(indices))
+	for _, index := range indices {
+		functions = append(functions, c.functionMetadata(index, exports[index], ends))
+	}
+	return functions
+}
+
+func (c *Compiled) functionMetadata(index int, exports []string, importEnds []uint64) FunctionMetadata {
+	f := FunctionMetadata{Index: index, Exports: exports}
+	var sig FuncSig
+	if index < c.NumImports {
+		if index < len(c.Imports) {
+			f.ImportModule, f.ImportName = splitImportKeyAt(c.Imports[index], importModuleEndAt(importEnds, index))
+		}
+		if index >= len(c.importFuncSigs) {
+			return f
+		}
+		sig = c.importFuncSigs[index]
+	} else {
+		sig = c.Funcs[index-c.NumImports]
+	}
+	f.Params = append([]ValType(nil), sig.Params...)
+	f.Results = append([]ValType(nil), sig.Results...)
+	f.ParamTypes, f.ResultTypes, _ = exactFuncSignature(sig, c.Types)
+	return f
+}
+
+// TagExports returns metadata for exported exception tags in tag-index order.
+// Export names are sorted within each tag.
+func (m *Module) TagExports() []TagMetadata {
+	if m == nil || m.c == nil {
+		return nil
+	}
+	return m.c.tagMetadata(true)
+}
+
+func (c *Compiled) tagMetadata(exportedOnly bool) []TagMetadata {
+	if c.memoryDir == nil || len(c.memoryDir.exceptionTags()) == 0 || exportedOnly && len(c.memoryDir.exceptionTagExports()) == 0 {
+		return nil
+	}
+	_, _, _, ends, _ := c.importModuleEndSections()
+	exports := exportsByIndex(c.memoryDir.exceptionTagExports(), len(c.memoryDir.exceptionTags()))
+	count := len(c.memoryDir.exceptionTags())
+	if exportedOnly && len(c.memoryDir.exceptionTagExports()) < count {
+		count = len(c.memoryDir.exceptionTagExports())
+	}
+	tags := make([]TagMetadata, 0, count)
+	for i, tag := range c.memoryDir.exceptionTags() {
+		if exportedOnly && len(exports[i]) == 0 {
+			continue
+		}
+		md := TagMetadata{Index: i, TypeIndex: tag.TypeIndex, Exports: exports[i]}
+		if tag.ImportKey != "" {
+			md.ImportModule, md.ImportName = splitImportKeyAt(tag.ImportKey, importModuleEndAt(ends, i))
+		}
+		if int(tag.TypeIndex) < len(c.Types) && c.Types[tag.TypeIndex].Kind == CompositeTypeFunction {
+			md.Params, _ = valTypesFromDescriptors(c.Types[tag.TypeIndex].Params, c.Types)
+		}
+		tags = append(tags, md)
+	}
+	return tags
 }
 
 func exportsByIndex(exports map[string]int, count int) [][]string {

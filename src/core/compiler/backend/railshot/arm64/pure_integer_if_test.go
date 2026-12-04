@@ -11,6 +11,7 @@ import (
 )
 
 func TestPureIntegerIfSelectPreservesConditionsAndCallerTrees(t *testing.T) {
+	useRailshotEmitter(t)
 	for _, wide := range []bool{false, true} {
 		typ, bt, k, add, mul := wasm.I32, byte(0x7f), byte(0x41), byte(0x6a), byte(0x6c)
 		fold := func(x uint64) uint64 { return uint64(uint32(x)) }

@@ -79,11 +79,54 @@ func TestGuardedScalarUnrollRejectsUnprovedBoundsAndFlags(t *testing.T) {
 		{[]uint32{0x110004a5, 0xeb0100bf}, 0, condB},                         // counter/comparison widths differ
 	} {
 		f := gpClassEmitter()
-		if f.unrollGuardedScalarLatch(0, tc.words, tc.inc, X5, X9, tc.cc) {
+		if f.unrollGuardedScalarLatch(0, tc.words, tc.inc, X5, X9, tc.cc, regNone) {
 			t.Fatalf("unsafe guarded loop admitted: %x", tc.words)
 		}
 		if len(f.a.B) != 0 {
 			t.Fatal("rejected proof emitted instructions")
+		}
+	}
+}
+
+func TestGuardedFenceUnrollPreservesTails(t *testing.T) {
+	// Accumulate the index in a do-while with one full fence per iteration.
+	// Return the sum plus the final index to expose a skipped tail.
+	body := []byte{1, 1, 0x7f, 0x03, 0x40,
+		0xfe, 0x03, 0, 0x20, 2, 0x20, 1, 0x6a, 0x21, 2,
+		0x20, 1, 0x41, 1, 0x6a, 0x21, 1,
+		0x20, 1, 0x20, 0, 0x49, 0x0d, 0, 0x0b,
+		0x20, 2, 0x20, 1, 0x6a, 0x0b}
+	m := modFuncs(t, funcDef{[]wasm.ValType{wasm.I32, wasm.I32}, []wasm.ValType{wasm.I32}, body})
+	for _, polled := range []bool{false, true} {
+		for _, enabled := range []bool{false, true} {
+			max := ^uint32(0)
+			pairs := [][2]uint32{{0, max}, {3, max}, {max, max - 4}, {max, max - 7}}
+			for n := uint32(0); n < 18; n++ {
+				pairs = append(pairs, [2]uint32{n, 0})
+			}
+			for _, pair := range pairs {
+				bound, index := pair[0], pair[1]
+				var sum uint32
+				for {
+					sum += index
+					index++
+					if index >= bound {
+						break
+					}
+				}
+				var stats ModuleStats
+				opts := CompileOptions{Workers: 1, Interruptible: polled, Optimizations: map[string]bool{"scalar-loop-unroll": enabled}}
+				if diagnosticsEnabled {
+					opts.Stats = &stats
+				}
+				got, err := runArm64WrapperWithOptions(t, m, opts, uint64(bound), uint64(pair[1]))
+				if err != nil || uint32(got) != sum+index {
+					t.Fatalf("polled=%t enabled=%t bound=%x index=%x got=%x err=%v want=%x", polled, enabled, bound, pair[1], got, err, sum+index)
+				}
+				if diagnosticsEnabled && (stats.Funcs[0].Peephole["scalar-loop-unroll-guarded-fence"] != 0) != (enabled && !profileEnabled) {
+					t.Fatalf("atomic group selection: polled=%t enabled=%t stats=%v", polled, enabled, stats.Funcs[0].Peephole)
+				}
+			}
 		}
 	}
 }

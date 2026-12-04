@@ -15,11 +15,17 @@ import "encoding/binary"
 // guard still protects zero iterations; continuation jumps to its guarded body.
 // Unlike unrolling, this neither copies nor moves any body instruction, so
 // already-patched inner control and memory operations keep their exact sites.
+// Interruptible loops poll before both the original and the repeated guard.
 func (f *fn) tryPretestLoopLatch(fr *ctrlFrame) bool {
-	if !f.opt(optScalarLoopUnroll) || fr.kind != cfLoop || fr.paramN != 0 || fr.resultN != 0 || fr.height != 0 || f.depth() != 0 || f.makesCalls || f.usesCalls || f.lazyZero || f.unreachable || profileEnabled || f.loopInterruptible() || f.moduleEH || f.gcFrameRoots != nil || len(f.customInstructions) != 0 || len(f.intervalLast) != 0 || f.intervalControl || f.selectGroupEnd != 0 || f.streamingReduction || f.policy.CompactNative || f.a.ReserveBranch19 || f.stats != nil && f.stats.RecordSources {
+	if !f.opt(optScalarLoopUnroll) || fr.kind != cfLoop || fr.paramN != 0 || fr.resultN != 0 || fr.height != 0 || f.depth() != 0 || f.makesCalls || f.usesCalls || f.lazyZero || f.unreachable || profileEnabled || f.moduleEH || f.gcFrameRoots != nil || len(f.customInstructions) != 0 || len(f.intervalLast) != 0 || f.intervalControl || f.selectGroupEnd != 0 || f.streamingReduction || f.policy.CompactNative || f.a.ReserveBranch19 || f.stats != nil && f.stats.RecordSources {
 		return false
 	}
 	start := fr.controlSite
+	pollBytes := 0
+	if f.loopInterruptible() {
+		pollBytes = loopInterruptCheckBytes
+		start += pollBytes
+	}
 	if start < 0 || start&3 != 0 || start+4 > f.a.Len() {
 		return false
 	}
@@ -109,7 +115,7 @@ func (f *fn) tryPretestLoopLatch(fr *ctrlFrame) bool {
 		}
 	}
 	target := start + 4*(exit+1)
-	latch := f.a.Len() + 4*exit
+	latch := f.a.Len() + pollBytes + 4*exit
 	delta := target - latch
 	// Keep this alternative to unrolling bounded to a small native body.
 	if owner == nil || f.a.Len()-target+4*(exit+1) > 64 || delta < -(1<<20) || delta >= 1<<20 {
@@ -132,6 +138,9 @@ func (f *fn) tryPretestLoopLatch(fr *ctrlFrame) bool {
 				return false
 			}
 		}
+	}
+	if pollBytes != 0 {
+		f.emitInterruptCheck(true)
 	}
 	if exit != 0 {
 		f.a.B = binary.LittleEndian.AppendUint32(f.a.B, words[0])

@@ -55,7 +55,7 @@ func TestBoundedCallerCancellationSignal(t *testing.T) {
 					defer session.Close()
 				}
 				restore := bindHostInvocationParent(in, ctx)
-				defer restore()
+				defer restore.restore()
 				for i := 0; i < 2; i++ {
 					var got []uint64
 					switch mode {

@@ -95,34 +95,6 @@ func sharedAtomicLoadStoreFenceModule() []byte {
 	)
 }
 
-func sharedAtomicRMWModule(sub, align byte, typ wasm.ValType) []byte {
-	memoryImport := append(wasmtest.Name("env"), wasmtest.Name("memory")...)
-	memoryImport = append(memoryImport, 0x02, 0x03, 0x01, 0x01)
-	return wasmtest.Module(
-		wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType([]wasm.ValType{typ}, []wasm.ValType{typ}))),
-		wasmtest.Section(2, wasmtest.Vec(memoryImport)),
-		wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0))),
-		wasmtest.Section(7, wasmtest.Vec(wasmtest.ExportEntry("rmw", 0, 0))),
-		wasmtest.Section(10, wasmtest.Vec(wasmtest.Code([]byte{
-			0x41, 0x00, 0x20, 0x00, 0xfe, sub, align, 0x00, 0x0b,
-		}))),
-	)
-}
-
-func sharedAtomicCmpxchgModule(sub, align byte, typ wasm.ValType) []byte {
-	memoryImport := append(wasmtest.Name("env"), wasmtest.Name("memory")...)
-	memoryImport = append(memoryImport, 0x02, 0x03, 0x01, 0x01)
-	return wasmtest.Module(
-		wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType([]wasm.ValType{typ, typ}, []wasm.ValType{typ}))),
-		wasmtest.Section(2, wasmtest.Vec(memoryImport)),
-		wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0))),
-		wasmtest.Section(7, wasmtest.Vec(wasmtest.ExportEntry("cmpxchg", 0, 0))),
-		wasmtest.Section(10, wasmtest.Vec(wasmtest.Code([]byte{
-			0x41, 0x00, 0x20, 0x00, 0x20, 0x01, 0xfe, sub, align, 0x00, 0x0b,
-		}))),
-	)
-}
-
 func sharedAtomicWriteAtModule(sub, align byte, typ wasm.ValType, operands int) []byte {
 	return atomicWriteAtModule(sub, align, typ, operands, true)
 }
@@ -170,16 +142,22 @@ func sharedAtomicLoadStoreWidthModule(loadSub, storeSub, align byte, typ wasm.Va
 		wasmtest.Section(1, wasmtest.Vec(
 			wasmtest.FuncType([]wasm.ValType{typ}, nil),
 			wasmtest.FuncType(nil, []wasm.ValType{typ}),
+			wasmtest.FuncType([]wasm.ValType{wasm.I32, typ}, []wasm.ValType{typ}),
 		)),
 		wasmtest.Section(2, wasmtest.Vec(memoryImport)),
-		wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0), wasmtest.ULEB(1))),
+		wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0), wasmtest.ULEB(1), wasmtest.ULEB(2))),
 		wasmtest.Section(7, wasmtest.Vec(
 			wasmtest.ExportEntry("store", 0, 0),
 			wasmtest.ExportEntry("load", 0, 1),
+			wasmtest.ExportEntry("store_then_load", 0, 2),
 		)),
 		wasmtest.Section(10, wasmtest.Vec(
 			wasmtest.Code([]byte{0x41, 0x00, 0x20, 0x00, 0xfe, storeSub, align, 0x00, 0x0b}),
 			wasmtest.Code([]byte{0x41, 0x00, 0xfe, loadSub, align, 0x00, 0x0b}),
+			wasmtest.Code([]byte{
+				0x20, 0, 0x20, 1, 0xfe, storeSub, align, 0,
+				0x20, 0, 0xfe, loadSub, align, 0, 0x0b,
+			}),
 		)),
 	)
 }
@@ -619,6 +597,22 @@ func TestThreadsAtomicLoadStoreWidthAndExtensionMatrix(t *testing.T) {
 			result, err := instance.Invoke("load")
 			if err != nil || result[0] != value&tc.mask {
 				t.Fatalf("load = %v, %v; want %#x", result, err, value&tc.mask)
+			}
+			lastAddress := uint64(len(memory.UnsafeBytes())) - (1 << tc.align)
+			result, err = instance.Invoke("store_then_load", lastAddress, value)
+			if err != nil || len(result) != 1 || result[0] != value&tc.mask {
+				t.Fatalf("store_then_load at %d = %v, %v; want %#x", lastAddress, result, err, value&tc.mask)
+			}
+			traps := map[uint64]TrapCode{uint64(len(memory.UnsafeBytes())): TrapLinMemOutOfBounds}
+			if tc.align != 0 {
+				traps[1] = TrapAtomicUnaligned
+			}
+			for address, want := range traps {
+				_, err := instance.Invoke("store_then_load", address, value)
+				var trap *TrapError
+				if !errors.As(err, &trap) || trap.Code != want {
+					t.Fatalf("store_then_load at %d: %v; want trap %v", address, err, want)
+				}
 			}
 		})
 	}

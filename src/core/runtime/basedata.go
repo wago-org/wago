@@ -651,6 +651,15 @@ func ReleaseJobMemoryWithInitializedRange(j *JobMemory, low, high int) error {
 		}
 		return j.Close()
 	}
+	// Skip zeroing an instance that cannot enter the reuse cache. Keep
+	// reclamation outside the lock so an acquire or a competing release
+	// can continue while the pages are being cleared.
+	jobMemoryCache.Lock()
+	full := jobMemoryCache.j != nil
+	jobMemoryCache.Unlock()
+	if full {
+		return j.Close()
+	}
 	// Restore the zero-on-reuse contract for the region this instance could have
 	// dirtied, then park the reservation in the one-slot cache.
 	// Any size fits the slot now. A successfully decommitted reservation costs

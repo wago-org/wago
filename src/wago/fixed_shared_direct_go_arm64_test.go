@@ -12,7 +12,7 @@ import (
 func TestFixedSharedDirectGoImport(t *testing.T) {
 	for _, mode := range []string{"0", "1"} {
 		t.Setenv("WAGO_ARM64_FIXED_SHARED_GOCALL", mode)
-		cfg := NewRuntimeConfig().WithFeature(CoreFeatureThreads, true).WithBoundsChecks(BoundsChecksExplicit)
+		cfg := NewRuntimeConfig().WithFeature(CoreFeatureThreads, true).WithBoundsChecks(BoundsChecksExplicit).WithOptimization("native-leaf-host", false)
 		c, err := cfg.Compile(fixedSharedHostLoopModule(false))
 		if err != nil {
 			t.Fatal(err)

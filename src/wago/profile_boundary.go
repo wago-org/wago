@@ -134,7 +134,8 @@ func (a *hostLoopActivation) beginProfileActivation() (jitprofile.SpanToken, fun
 	invocation.traceSession = session
 	invocation.traceParent = span.ID()
 	a.invocation = invocation
-	return span, bindHostInvocationContext(a.ctrl, invocation)
+	binding := bindHostInvocationContext(a.ctrl, invocation)
+	return span, binding.restore
 }
 
 func (a *hostLoopActivation) callProfiledHost(active *Instance, ctrl uintptr, importIdx uint32, args, results []uint64, invocation hostInvocationContext, guestDescriptorOwner *Instance) {
@@ -148,10 +149,10 @@ func (a *hostLoopActivation) callProfiledHost(active *Instance, ctrl uintptr, im
 	invocation.traceSession = session
 	invocation.traceParent = span.ID()
 	restore := bindHostInvocationContext(ctrl, invocation)
-	defer restore()
+	defer restore.restore()
 	if a.root != nil && a.root != active {
 		restoreRoot := bindHostInvocationContext(a.ctrl, invocation)
-		defer restoreRoot()
+		defer restoreRoot.restore()
 	}
 	active.callHostDispatch(ctrl, importIdx, args, results, invocation, guestDescriptorOwner)
 	completed = true
@@ -209,14 +210,16 @@ func (in *Instance) beginProfileInvocation(export string) (profileSpanToken, fun
 	span := in.beginProfileBoundary(session, invocation, "guest-invocation", function)
 	invocation.traceSession = session
 	invocation.traceParent = span.ID()
-	return span, bindHostInvocationContext(offHeapSlicePtr(in.ctrl), invocation)
+	binding := bindHostInvocationContext(offHeapSlicePtr(in.ctrl), invocation)
+	return span, binding.restore
 }
 
 func (in *Instance) beginProfileHostCallback(function int) (profileSpanToken, func()) {
 	invocation := activeHostInvocationContext(in)
 	span := in.beginProfileBoundary(invocation.traceSession, invocation, "host-callback", function)
 	invocation.traceParent = span.ID()
-	return span, bindHostInvocationContext(offHeapSlicePtr(in.ctrl), invocation)
+	binding := bindHostInvocationContext(offHeapSlicePtr(in.ctrl), invocation)
+	return span, binding.restore
 }
 
 type profileBuilderState struct {

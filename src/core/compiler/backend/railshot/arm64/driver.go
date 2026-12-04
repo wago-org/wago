@@ -25,8 +25,23 @@ import (
 // local/ALU subset needed to prove the pipeline end-to-end.
 func (f *fn) body(code []byte) error {
 	// Check necessary shape/helper conditions before entering cold recognizers.
-	if buildfeatures.GC != 0 && len(code) >= 2 && code[0] == 0x03 && code[1] == 0x40 && f.gcI31Reduction(code) {
-		return f.emitGCI31Reduction()
+	if len(code) >= 2 && code[0] == 0x03 && code[1] == 0x40 {
+		if plan, ok := f.planAffineSum(code[2:]); ok {
+			return f.emitAffineSum(plan, false)
+		}
+		if buildfeatures.GC != 0 && f.gcArrayHelpers {
+			if plan, ok := f.planGCArraySum(code[2:]); ok {
+				f.emitGCArraySum(plan)
+			}
+		}
+		if buildfeatures.GC != 0 && f.gcI31Reduction(code) {
+			return f.emitGCI31Reduction()
+		}
+	}
+	if len(code) >= 2 && code[0] == 0x20 && code[1] == 0 {
+		if plan, ok := f.planAffineTailSum(code); ok {
+			return f.emitAffineSum(plan, true)
+		}
 	}
 	if buildfeatures.GC != 0 && f.gcStructHelpers {
 		if typeIndex, ok := f.gcStructReduction(code); ok {
@@ -508,7 +523,9 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 		if kind&1 == 0 {
 			f.i2f(dstWide, kind&2 != 0)
 		} else {
-			f.i2fU(dstWide, kind&2 != 0)
+			if !dstWide || kind&2 != 0 || !f.tryFoldUnsignedSqrtSquare(r) && !f.tryExactUnsignedScale(r) {
+				f.i2fU(r, dstWide, kind&2 != 0)
+			}
 		}
 	case 0xb6:
 		f.fdemote()
@@ -528,7 +545,7 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 		if buildfeatures.ReferenceTypes == 0 {
 			return fmt.Errorf("arm64: opcode 0x%02x is disabled in this build", op)
 		}
-		f.refIsNull()
+		f.pushUnOp(opEqz, mtI64)
 	case 0xd2: // ref.func
 		if buildfeatures.ReferenceTypes == 0 {
 			return fmt.Errorf("arm64: opcode 0x%02x is disabled in this build", op)
@@ -650,13 +667,21 @@ func (f *fn) emitFloatArithmetic(r *wasm.Reader, op byte) error {
 		}
 		f.fsign(f64, neg)
 	case 0x8d:
-		f.fround(f64, roundCeil)
+		if f64 || !f.tryRoundedF32ToU32(r, roundCeil) {
+			f.fround(f64, roundCeil)
+		}
 	case 0x8e:
-		f.fround(f64, roundFloor)
+		if f64 || !f.tryRoundedF32ToU32(r, roundFloor) {
+			f.fround(f64, roundFloor)
+		}
 	case 0x8f:
-		f.fround(f64, roundTrunc)
+		if f64 || !f.tryRoundedF32ToU32(r, roundTrunc) {
+			f.fround(f64, roundTrunc)
+		}
 	case 0x90:
-		f.fround(f64, roundNearest)
+		if f64 || !f.tryRoundedF32ToU32(r, roundNearest) {
+			f.fround(f64, roundNearest)
+		}
 	case 0x91:
 		f.fsqrt(f64)
 	case 0x92, 0x93, 0x94, 0x95:

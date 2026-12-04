@@ -55,7 +55,7 @@ func (in *Instance) tryInvokePrivateTypedI32(export string, args []uint64) (out 
 	nativeOwned = true
 	if hasHostInvocationBindings() {
 		restore := bindHostInvocationParent(in, nil)
-		defer restore()
+		defer restore.restore()
 	}
 	entry := in.base + uintptr(in.c.Entry[ic.li])
 	err = p.CallIntegerI32(entry, 1, (func(int32) int32)(in.syncHosts[0].typedI32))

@@ -495,11 +495,13 @@ func (in *Instance) finishManagedTerminalClose(state *instanceCloseState, errs [
 				errs = append(errs, err)
 			}
 		}
+		if !terminalOwnsCollection {
+			if err := callShutdownSafely("finalize managed instance", in.referenceLifetime().finalize); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		state.terminalResult = errors.Join(errs...)
 		managed.completeTerminalClose(detached, state)
-		if !terminalOwnsCollection {
-			in.referenceLifetime().finalize()
-		}
 		return true
 	}
 	in.lifeMu.Unlock()

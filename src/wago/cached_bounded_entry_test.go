@@ -51,7 +51,7 @@ func TestCachedBoundedHostFailureRecovery(t *testing.T) {
 			ctrl := offHeapSlicePtr(in.ctrl)
 			outer := hostInvocationContext{id: newInvocationID(), parent: context.Background()}
 			restore := bindHostInvocationContext(ctrl, outer)
-			defer restore()
+			defer restore.restore()
 			for _, outcome := range []any{HostTrap{Err: sentinel}, HostExit{Code: 7}, sentinel} {
 				if _, err := in.Invoke("run", 1, 0); err != nil {
 					t.Fatal(err)
@@ -81,7 +81,7 @@ func TestCachedBoundedHostFailureRecovery(t *testing.T) {
 				if state.invocationID != 0 || in.invocationState.Load() != 0 || state.activations.boundedID.Load() != 0 {
 					t.Fatal("failure retained invocation authority")
 				}
-				if value, ok := hostInvocationContexts.Load(ctrl); !ok || value.(hostInvocationContext).id != outer.id || value.(hostInvocationContext).parent != outer.parent {
+				if value, ok := hostInvocationContexts.Load(ctrl); !ok || value.id != outer.id || value.parent != outer.parent {
 					t.Fatal("failure changed outer host invocation context")
 				}
 				failure = nil

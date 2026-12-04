@@ -15,7 +15,7 @@ func commitPage(t *testing.T, j *JobMemory, off uintptr) {
 	t.Helper()
 	addr := j.reserveBase + uintptr(j.linOff) + off
 	page := addr &^ uintptr(pageSize-1)
-	mem := unsafe.Slice((*byte)(unsafe.Pointer(page)), pageSize)
+	mem := unsafe.Slice((*byte)(offHeapPointer(page)), pageSize)
 	if err := syscall.Mprotect(mem, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
 		t.Fatalf("mprotect commit: %v", err)
 	}
@@ -25,11 +25,11 @@ func commitPage(t *testing.T, j *JobMemory, off uintptr) {
 func pokeByte(t *testing.T, j *JobMemory, off uintptr, v byte) {
 	t.Helper()
 	commitPage(t, j, off)
-	*(*byte)(unsafe.Pointer(j.reserveBase + uintptr(j.linOff) + off)) = v
+	*(*byte)(offHeapPointer(j.reserveBase + uintptr(j.linOff) + off)) = v
 }
 
 func peekByte(j *JobMemory, off uintptr) byte {
-	return *(*byte)(unsafe.Pointer(j.reserveBase + uintptr(j.linOff) + off))
+	return *(*byte)(offHeapPointer(j.reserveBase + uintptr(j.linOff) + off))
 }
 
 func TestGuardedHostBytesTracksLogicalGrowth(t *testing.T) {

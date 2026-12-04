@@ -62,7 +62,7 @@ func (fn *WasmFunc) callGCPrepared() (err error) {
 	defer in.recoverBoundedNativeSyncPanic(&err)
 	if hasHostInvocationBindings() {
 		restore := bindHostInvocationParent(in, nil)
-		defer restore()
+		defer restore.restore()
 	}
 	base := in.jm.LinMemBase()
 	if fn.hostPrepared == nil || fn.hostMemBase != base {
@@ -293,7 +293,7 @@ func (fn *WasmFunc) invokePrivateGCScalarSlow(arg uint64, state *instancePluginS
 	state.invocationID = newInvocationID()
 	if hasHostInvocationBindings() {
 		restore := bindHostInvocationParent(in, nil)
-		defer restore()
+		defer restore.restore()
 	}
 
 	binary.LittleEndian.PutUint64(in.serArgs, uint64(uint32(arg)))

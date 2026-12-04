@@ -31,15 +31,16 @@ import (
 type referenceStore struct {
 	mu sync.Mutex
 
-	private       bool
-	runtimeClosed bool
-	liveInstances uint32
-	liveObjects   uint32
-	instances     map[*Instance]*referenceStoreInstance
-	typeKeys      map[uint64]structuralTypeRegistration
-	instanceTypes map[*Instance][]uint64
-	byIdentity    map[funcrefIdentity]*funcrefTokenEntry
-	byToken       map[uint64]*funcrefTokenEntry
+	private          bool
+	runtimeClosed    bool
+	liveInstances    uint32
+	liveObjects      uint32
+	hostDispatchFree uint32
+	instances        map[*Instance]*referenceStoreInstance
+	typeKeys         map[uint64]structuralTypeRegistration
+	instanceTypes    map[*Instance][]uint64
+	byIdentity       map[funcrefIdentity]*funcrefTokenEntry
+	byToken          map[uint64]*funcrefTokenEntry
 	gcObjectTokenIndex
 	gcDomainStoreState
 	externKey  uint64
@@ -723,6 +724,8 @@ type gcSuspendedRootOwner struct {
 type externrefSlot struct {
 	value      any
 	generation uint32
+	// The generation field holds the next host dispatch slot while an
+	// internal slot is idle. Host dispatch never issues public tokens.
 	// nextFree is a pin count for a live public slot, a free-list link for a
 	// released public slot, or externrefInternalSlot for an internal owner.
 	nextFree uint32
@@ -1541,15 +1544,15 @@ const hostFuncRefDispatchBit = uint32(1 << 31)
 func (s *referenceStore) registerHostFuncRef(owner *HostFuncRef) (uint32, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.runtimeClosed {
-		return 0, fmt.Errorf("wago: reference store is closed")
-	}
-	if s.liveObjects == ^uint32(0) || len(s.externrefs) >= int(hostFuncRefDispatchBit-1) {
+	if s.liveObjects == ^uint32(0) {
 		return 0, fmt.Errorf("wago: reference store has too many live objects")
 	}
+	index, err := s.allocateHostDispatchLocked(owner)
+	if err != nil {
+		return 0, err
+	}
 	s.liveObjects++
-	s.externrefs = append(s.externrefs, externrefSlot{value: owner, nextFree: externrefInternalSlot})
-	return uint32(len(s.externrefs)), nil
+	return index, nil
 }
 
 func nextExternrefGeneration(generation uint32) uint32 {
@@ -1560,36 +1563,40 @@ func nextExternrefGeneration(generation uint32) uint32 {
 	return generation
 }
 
-var retiredHostFuncRefDispatchBinding = &hostFuncRefDispatchBinding{}
-
-func (s *referenceStore) registerHostFuncRefBindingLocked(binding *hostFuncRefDispatchBinding) (uint32, error) {
+// Host dispatch slots share the index space with externrefs, but only host
+// dispatch may reuse them. Keeping nextFree set to externrefInternalSlot also
+// excludes idle dispatch slots from public externref lookup.
+func (s *referenceStore) allocateHostDispatchLocked(value any) (uint32, error) {
 	if s.runtimeClosed {
 		return 0, fmt.Errorf("wago: reference store is closed")
 	}
-	for i := range s.externrefs {
-		if s.externrefs[i].value == retiredHostFuncRefDispatchBinding {
-			s.externrefs[i].generation = nextExternrefGeneration(s.externrefs[i].generation)
-			s.externrefs[i].value = binding
-			return uint32(i + 1), nil
-		}
+	if index := s.hostDispatchFree; index != 0 {
+		slot := &s.externrefs[index-1]
+		s.hostDispatchFree = slot.generation
+		slot.generation = 1
+		slot.value = value
+		return index, nil
 	}
 	if len(s.externrefs) >= int(hostFuncRefDispatchBit-1) {
 		return 0, fmt.Errorf("wago: reference store has too many host dispatch bindings")
 	}
-	s.externrefs = append(s.externrefs, externrefSlot{value: binding, generation: 1, nextFree: externrefInternalSlot})
+	s.externrefs = append(s.externrefs, externrefSlot{value: value, generation: 1, nextFree: externrefInternalSlot})
 	return uint32(len(s.externrefs)), nil
 }
 
-func (s *referenceStore) unregisterHostFuncRefBindingLocked(binding *hostFuncRefDispatchBinding) {
-	if binding == nil || binding.dispatchIndex == 0 || uint64(binding.dispatchIndex) > uint64(len(s.externrefs)) {
+// Recycle only after the last physical importer or token that could use this
+// dispatch index is gone. Match the exact owner or binding before retiring it.
+func (s *referenceStore) releaseHostDispatchLocked(index uint32, value any) {
+	if index == 0 || uint64(index) > uint64(len(s.externrefs)) {
 		return
 	}
-	slot := &s.externrefs[binding.dispatchIndex-1]
-	if slot.value != binding {
+	slot := &s.externrefs[index-1]
+	if slot.value != value || slot.nextFree != externrefInternalSlot {
 		return
 	}
-	slot.value = retiredHostFuncRefDispatchBinding
-	slot.generation = nextExternrefGeneration(slot.generation)
+	slot.value = nil
+	slot.generation = s.hostDispatchFree
+	s.hostDispatchFree = index
 }
 
 func (s *referenceStore) hostFuncRefDispatch(dispatch uint32) (*HostFuncRef, *hostFuncRefDispatchBinding) {
@@ -2086,7 +2093,7 @@ func (s *referenceStore) resolveExternref(token uint64) (any, bool) {
 		return nil, false
 	}
 	slot := &s.externrefs[index-1]
-	if slot.generation != generation {
+	if slot.generation != generation || slot.nextFree == externrefInternalSlot || slot.value == releasedExternrefValue {
 		return nil, false
 	}
 	return publicExternrefValue(slot.value), true
@@ -2137,6 +2144,7 @@ func (s *referenceStore) releaseEntriesLocked() referenceTokenEntries {
 	entries.claimCompactExternRoots(s.externrefs)
 	clear(s.externrefs)
 	s.externrefs = nil
+	s.hostDispatchFree = 0
 	s.externKey = 0
 	s.externSeed = 0
 	s.externFree = 0

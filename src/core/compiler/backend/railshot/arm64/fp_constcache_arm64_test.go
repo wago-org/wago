@@ -116,21 +116,24 @@ func TestFloatLiteralPoolExecArm64(t *testing.T) {
 	})
 
 	values := []float64{1.1, 2.2, 3.3}
-	body := []byte{0x00}
+	// Keep a runtime operand so constant reinterpretation cannot remove the
+	// literal pool load that this fixture exercises.
+	body := []byte{0x00, 0x20, 0x00} // local.get 0
 	for i, value := range values {
 		body = appendF64ConstForCacheTest(body, value)
 		if i+1 < len(values) {
 			body = append(body, 0x1a) // drop
 		}
 	}
-	body = append(body, 0xbd, 0x0b) // i64.reinterpret_f64; end
-	m := mod1(t, nil, []wasm.ValType{wasm.I64}, body)
+	body = append(body, 0xa0, 0xbd, 0x0b) // f64.add; i64.reinterpret_f64; end
+	m := mod1(t, []wasm.ValType{wasm.F64}, []wasm.ValType{wasm.I64}, body)
 	stats := &ModuleStats{}
-	got, err := runArm64WrapperWithOptions(t, m, CompileOptions{Stats: stats, CompactNative: true})
+	const input = 0.5
+	got, err := runArm64WrapperWithOptions(t, m, CompileOptions{Stats: stats, CompactNative: true}, math.Float64bits(input))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := math.Float64bits(values[len(values)-1]); got != want {
+	if want := math.Float64bits(input + values[len(values)-1]); got != want {
 		t.Fatalf("result bits = %#x, want %#x", got, want)
 	}
 	if hits := stats.Funcs[0].Peephole["fp-literal-const"]; hits != 1 {

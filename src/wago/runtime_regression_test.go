@@ -370,21 +370,37 @@ func TestRecursiveHostReentryDepthIsBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer compiled.Close()
-	var in *Instance
-	host := slotHostFunc(func(caller HostModule, _, _ []uint64) {
-		if _, err := in.InvokeFromHost(context.Background(), caller, "recurse"); err != nil {
-			panic(HostTrap{Err: err})
-		}
-	})
-	in, err = Instantiate(compiled, InstantiateOptions{Imports: testImports("env.reenter", host)})
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name   string
+		parked bool
+	}{{"ordinary", false}, {"continuation", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var in *Instance
+			callbacks := 0
+			host := slotHostFunc(func(caller HostModule, _, _ []uint64) {
+				callbacks++
+				invoke := in.InvokeFromHost
+				if tc.parked && callbacks == 1 {
+					invoke = in.InvokeFromParkedHost
+				}
+				if _, err := invoke(context.Background(), caller, "recurse"); err != nil {
+					panic(HostTrap{Err: err})
+				}
+			})
+			in, err = Instantiate(compiled, InstantiateOptions{Imports: testImports("env.reenter", host)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer in.Close()
+			if _, err := in.Invoke("recurse"); err == nil || !errors.Is(err, ErrPermissionDenied) || !strings.Contains(err.Error(), "host re-entry depth") {
+				t.Fatalf("recursive re-entry error = %v, want bounded-depth rejection", err)
+			}
+			if callbacks != maxHostReentryDepth+1 {
+				t.Fatalf("recursive callbacks = %d, want %d", callbacks, maxHostReentryDepth+1)
+			}
+			assertHostReentryDepthsEmpty(t)
+		})
 	}
-	defer in.Close()
-	if _, err := in.Invoke("recurse"); err == nil || !errors.Is(err, ErrPermissionDenied) || !strings.Contains(err.Error(), "host re-entry depth") {
-		t.Fatalf("recursive re-entry error = %v, want bounded-depth rejection", err)
-	}
-	assertHostReentryDepthsEmpty(t)
 }
 
 func TestRecursiveHostReentryDepthCrossesInstanceExport(t *testing.T) {

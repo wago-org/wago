@@ -55,6 +55,22 @@ func TestRegallocCheckRejectsCallClobberedPreload(t *testing.T) {
 	requireAllocationFailure(t, "immutable cache across physical call", func() { f.emitRegisterCallVia(&wasm.CompType{}, -1, false, 0, regNone) })
 }
 
+func TestRegallocCheckModelsPinPreservingCall(t *testing.T) {
+	t.Run("safe lease survives only the call", func(t *testing.T) {
+		f := fn{a: &encoder.Asm{}, s: newStack()}
+		f.checkImmutable(X25, false, 8)
+		f.emitRegisterCallVia(&wasm.CompType{}, -1, true, 0, regNone)
+		requireAllocationFailure(t, "immutable GP reservation overwritten", func() { f.a.MovImm64(X25, 0) })
+	})
+	t.Run("unsafe lease is rejected", func(t *testing.T) {
+		f := fn{a: &encoder.Asm{}, s: newStack()}
+		f.checkImmutable(X13, false, 8)
+		requireAllocationFailure(t, "pin-preserving physical call", func() {
+			f.emitRegisterCallVia(&wasm.CompType{}, -1, true, 0, regNone)
+		})
+	})
+}
+
 func TestRegallocCheckAcceptsFlushAndEdgeMoves(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack()}
 	for i := 0; i < 12; i++ {

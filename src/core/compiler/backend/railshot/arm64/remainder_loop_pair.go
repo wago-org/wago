@@ -11,34 +11,41 @@ package arm64
 
 import (
 	"encoding/binary"
+
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 // For A,B = B,A%B, alternate the physical A/B roles and compute each
 // remainder in the old A. Four copies restore the original roles. Restore the
 // remainder local unless a bounded forward suffix proves it unread.
-func (f *fn) unrollRemainderPair(start int, words []uint32, exit, increment int, owner *ctrlFrame, after ...*wasm.Reader) bool {
-	if len(words) != 6 || exit != 0 || increment != 5 || owner == nil {
+func (f *fn) unrollRemainderPair(header, start int, words []uint32, exit, increment int, owner *ctrlFrame, after ...*wasm.Reader) bool {
+	if (len(words) != 6 && len(words) != 7) || exit != 0 || increment != len(words)-1 || owner == nil {
 		return false
 	}
 	sf := words[1] & 0x80000000
 	q, a, b := Reg(words[1]&31), Reg(words[1]>>5&31), Reg(words[1]>>16&31)
-	r := Reg(words[2] & 31)
+	remainder := Reg(words[2] & 31)
+	r := remainder
+	transfer := 3
+	if len(words) == 7 {
+		// Allocation may compute the remainder in a scratch register and
+		// then copy it to the pinned local before updating A and B.
+		var ok bool
+		var source Reg
+		r, source, ok = coldLoopMove64(words[transfer])
+		if !ok || source != remainder || !f.remainderPairScratch(remainder) {
+			return false
+		}
+		transfer++
+	}
 	if words[0] != sf|0x34000000|uint32(b) ||
 		words[1] != sf|0x1ac00800|uint32(b)<<16|uint32(a)<<5|uint32(q) ||
-		words[2] != sf|0x1b008000|uint32(b)<<16|uint32(a)<<10|uint32(q)<<5|uint32(r) ||
-		words[3] != 0xaa0003e0|uint32(b)<<16|uint32(a) ||
-		words[4] != 0xaa0003e0|uint32(r)<<16|uint32(b) ||
+		words[2] != sf|0x1b008000|uint32(b)<<16|uint32(a)<<10|uint32(q)<<5|uint32(remainder) ||
+		words[transfer] != 0xaa0003e0|uint32(b)<<16|uint32(a) ||
+		words[transfer+1] != 0xaa0003e0|uint32(r)<<16|uint32(b) ||
 		a == b || a == r || b == r || a >= 31 || b >= 31 || r >= 31 ||
 		!f.pinnedLocalMask.has(a) || !f.pinnedLocalMask.has(b) || !f.pinnedLocalMask.has(r) ||
-		q == a || q == b || q == r || f.pinnedLocalMask.has(q) || f.pinned.has(q) || f.reserved.has(q) || f.regUser[q] != nilNodeID {
-		return false
-	}
-	allocatable := false
-	for _, reg := range gpAlloc {
-		allocatable = allocatable || q == reg
-	}
-	if !allocatable {
+		!f.remainderPairScratch(q) {
 		return false
 	}
 	deadRemainder := f.remainderLocalUnread(r, after...)
@@ -64,7 +71,7 @@ func (f *fn) unrollRemainderPair(start int, words []uint32, exit, increment int,
 		move(r, b)
 	}
 	appendWord(update&^uint32(0xfff<<10) | 4<<10)
-	f.patchBranch26(f.a.Branch(), start)
+	f.patchBranch26(f.a.Branch(), header)
 	for phase, site := range exits {
 		f.patchBranch19(site, f.a.Len())
 		if phase&1 == 0 { // after one or three bodies, roles are exchanged
@@ -90,4 +97,9 @@ func (f *fn) unrollRemainderPair(start int, words []uint32, exit, increment int,
 		f.stats.peep("scalar-loop-remainder-dead-local")
 	}
 	return true
+}
+
+func (f *fn) remainderPairScratch(reg Reg) bool {
+	return gpAllocPos(reg) >= 0 && !f.pinnedLocalMask.has(reg) &&
+		!f.pinned.has(reg) && !f.reserved.has(reg) && f.regUser[reg] == nilNodeID
 }

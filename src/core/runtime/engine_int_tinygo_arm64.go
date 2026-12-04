@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build (linux || darwin) && arm64 && tinygo
+//go:build (linux || darwin || windows) && arm64 && tinygo
 
 package runtime
 
@@ -32,7 +32,7 @@ func tinygoARM64IntEntryCode(light bool) []byte {
 		}
 	} else {
 		a.MovReg64(a64.X10, a64.X5)
-		tinygoARM64SaveGoContext(&a, a64.X10)
+		tinygoARM64SaveGoContext(&a, a64.X10, true)
 	}
 	a.MovReg64(a64.X26, a64.X4)
 	a.AddImm64(a64.SP, a64.X10, 0)
@@ -57,7 +57,7 @@ func tinygoARM64IntEntryCode(light bool) []byte {
 		a.AddImm64(a64.SP, a64.X11, 0)
 		a.Ret()
 	} else {
-		tinygoARM64RestoreGoContext(&a)
+		tinygoARM64RestoreGoContext(&a, true)
 	}
 	return a.B
 }

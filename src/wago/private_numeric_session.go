@@ -74,7 +74,7 @@ func (h *privateNumericSession) invokeOwned(fn *WasmFunc, args []uint64) (out []
 	}()
 	if hasHostInvocationBindings() {
 		restore := bindHostInvocationParent(in, nil)
-		defer restore()
+		defer restore.restore()
 	}
 	copyPublicScalarSlotsByClass(nativeUint64Slots(in.serArgs), args, fn.paramWide, fn.paramWidthClass)
 	if h.directI32 != nil {

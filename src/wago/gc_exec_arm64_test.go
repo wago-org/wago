@@ -691,37 +691,53 @@ func TestGCArm64IndirectFrameRoots(t *testing.T) {
 }
 
 func TestGCArm64PolymorphicIndirectFrameRoots(t *testing.T) {
-	compiled, err := Compile(NewRuntimeConfig().WithCoreFeatures(CoreFeaturesV2|CoreFeatureTypedFunctionReferences|CoreFeatureGC), arm64GCPolymorphicIndirectModule())
+	features := CoreFeaturesV2 | CoreFeatureTypedFunctionReferences | CoreFeatureGC
+	module := arm64GCPolymorphicIndirectModule()
+	compiled, err := Compile(NewRuntimeConfig().WithCoreFeatures(features), module)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer compiled.Close()
-	plan := compiled.genericGCFrameRoots()
-	if plan == nil || len(plan.callsites) != 3 {
-		t.Fatalf("polymorphic indirect arm64 root map = %+v", plan)
+	fallback, err := Compile(NewRuntimeConfig().WithCoreFeatures(features).WithOptimization("immutable-table", false), module)
+	if err != nil {
+		t.Fatal(err)
 	}
-	adjusted := 0
-	for _, site := range plan.callsites {
-		if len(site.offsets) != 1 {
-			t.Fatalf("polymorphic indirect roots = %+v", plan.callsites)
-		}
-		if site.stackAdjust == 64 {
-			adjusted++
-		} else if site.stackAdjust != 0 {
-			t.Fatalf("polymorphic indirect stack adjustment = %d", site.stackAdjust)
-		}
-	}
-	if adjusted != 1 {
-		t.Fatalf("polymorphic indirect adjusted sites = %d, want 1", adjusted)
+	defer fallback.Close()
+	for _, tc := range []struct {
+		name     string
+		compiled *Compiled
+		sites    int
+		adjusted int
+	}{
+		{name: "private-immutable", compiled: compiled, sites: 1},
+		{name: "generic", compiled: fallback, sites: 3, adjusted: 1},
+	} {
+		t.Run(tc.name+"-roots", func(t *testing.T) {
+			plan := tc.compiled.genericGCFrameRoots()
+			if plan == nil || len(plan.callsites) != tc.sites {
+				t.Fatalf("polymorphic indirect arm64 root map = %+v", plan)
+			}
+			adjusted := 0
+			for _, site := range plan.callsites {
+				if len(site.offsets) != 1 {
+					t.Fatalf("polymorphic indirect roots = %+v", plan.callsites)
+				}
+				if site.stackAdjust == 64 {
+					adjusted++
+				} else if site.stackAdjust != 0 {
+					t.Fatalf("polymorphic indirect stack adjustment = %d", site.stackAdjust)
+				}
+			}
+			if adjusted != tc.adjusted {
+				t.Fatalf("polymorphic indirect adjusted sites = %d, want %d", adjusted, tc.adjusted)
+			}
+		})
 	}
 	profiles := []GCConfig{
 		{Profile: GCProfileThroughput, StressNurseryBytes: 64, CollectEveryAlloc: true, ForceMajorEveryMinor: true, VerifyAfterCollect: true, ThroughputHeapBytes: 4096, ThroughputPageBytes: 4096},
 		{Profile: GCProfileTiny, TinyHeapBytes: 128, TinyBlockBytes: 32, TinyCollectEveryAlloc: true, TinyStepEveryAlloc: true, VerifyAfterCollect: true},
 	}
-	for _, candidate := range []*Compiled{compiled} {
-		if candidate != compiled {
-			defer candidate.Close()
-		}
+	for _, candidate := range []*Compiled{compiled, fallback} {
 		for profileIndex, profile := range profiles {
 			in, err := Instantiate(candidate, InstantiateOptions{GC: profile})
 			if err != nil {
