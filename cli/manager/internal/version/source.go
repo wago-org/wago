@@ -27,6 +27,7 @@ import (
 	"github.com/wago-org/wago/internal/atomicfile"
 	"github.com/wago-org/wago/internal/httpclient"
 	"github.com/wago-org/wago/internal/sourcearchive"
+	"github.com/wago-org/wago/internal/tinygosdk"
 	"github.com/wago-org/wago/internal/wagopaths"
 )
 
@@ -87,8 +88,19 @@ func buildRunnerFromSourceContext(ctx context.Context, ref string, profile wagop
 		if _, err := exec.LookPath("tinygo"); err != nil {
 			return fmt.Errorf("build tiny runtime from source: TinyGo is not installed")
 		}
+		env := os.Environ()
+		stackSize := "256KB"
+		// A historical source release owns its own toolchain requirements.
+		if _, err := os.Stat(filepath.Join(source, "internal", "tinygosdk", "arm64.patch")); err == nil &&
+			tinygosdk.UsesARM64Runtime(runtime.GOOS, runtime.GOARCH) {
+			sdkEnv, err := tinygosdk.Prepare(ctx, "tinygo", source, env, runtime.GOOS, runtime.GOARCH)
+			if err != nil {
+				return err
+			}
+			env, stackSize = sdkEnv, "128KB"
+		}
 		args := []string{
-			"build", "-scheduler=tasks", "-stack-size=256KB", "-no-debug", "-opt=z",
+			"build", "-scheduler=tasks", "-stack-size=" + stackSize, "-no-debug", "-opt=z",
 			"-ldflags", "-X main.version=" + stamp,
 		}
 		args = append(args, wagopaths.TinyGoTargetFlags(runtime.GOOS, runtime.GOARCH)...)
@@ -96,7 +108,7 @@ func buildRunnerFromSourceContext(ctx context.Context, ref string, profile wagop
 			args = append(args, "-tags", tags)
 		}
 		args = append(args, "-o", tempRunner, "./cli/wago")
-		output, buildErr := runSourceCommand(ctx, source, nil, "tinygo", args...)
+		output, buildErr := runSourceCommand(ctx, source, env, "tinygo", args...)
 		if buildErr != nil && ctx.Err() == nil {
 			// Read the ceiling from TinyGo so newer releases work without Wago changes.
 			if match := tinyGoVersionRange.FindSubmatch(output); match != nil && goversion.Compare(string(match[2]), "go"+string(match[1])) > 0 {
@@ -104,8 +116,7 @@ func buildRunnerFromSourceContext(ctx context.Context, ref string, profile wagop
 				if progress != nil {
 					progress.Begin("retrying TinyGo build with " + toolchain)
 				}
-				env := append(os.Environ(), "GOTOOLCHAIN="+toolchain)
-				output, buildErr = runSourceCommand(ctx, source, env, "tinygo", args...)
+				output, buildErr = runSourceCommand(ctx, source, append(env, "GOTOOLCHAIN="+toolchain), "tinygo", args...)
 				if buildErr != nil {
 					buildErr = fmt.Errorf("retry with %s: %w", toolchain, buildErr)
 				}

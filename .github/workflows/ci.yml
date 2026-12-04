@@ -28,7 +28,7 @@ concurrency:
 env:
   GO_VERSION: "1.27.4"
   CURRENT_GO_VERSION: "1.27.4"
-  TINYGO_VERSION: "0.42.0"
+  TINYGO_VERSION: "0.43.0"
   JUST_VERSION: "1.58.0"
 
 jobs:
@@ -1203,9 +1203,6 @@ jobs:
           # Native builds do not use Binaryen, whose pinned release has no
           # Linux/arm64 artifact and otherwise makes setup fail with a 404.
           install-binaryen: false
-      - name: Apply upstream TinyGo task scheduler fix
-        shell: bash
-        run: scripts/patch-tinygo-042.sh
       - name: Record TinyGo tree provenance
         env:
           TINYGO_GO_VERSION: ${{ steps.tinygo-go.outputs.version }}
@@ -1248,13 +1245,23 @@ jobs:
           echo "$out"
           test "$out" = "6765"
 
+      - name: Exercise active and suspended ARM64 task roots
+        if: runner.arch == 'ARM64'
+        shell: bash
+        run: |
+          for collector in conservative precise; do
+            scripts/tinygo.sh tinygo build -scheduler=tasks -stack-size=128KB "-gc=$collector" -opt=s -o "$RUNNER_TEMP/task-stacks" ./tests/tools/tinygo-arm64-task-stacks
+            "$RUNNER_TEMP/task-stacks"
+          done
+
       # Debug builds alone did not expose an intermittent failure in optimized
       # startup. Exercise the shipped optimizer/GC settings in fresh processes.
       - name: Smoke-run optimized TinyGo release settings
         if: matrix.cli
         run: |
           collector=$(bash scripts/tinygo-collector.sh "$(go env GOOS)" "$(go env GOARCH)")
-          tinygo build -scheduler=tasks -stack-size=256KB -no-debug -opt=z "-gc=$collector" \
+          stack_size=$(scripts/tinygo-stack-size.sh "$(go env GOOS)" "$(go env GOARCH)")
+          scripts/tinygo.sh tinygo build -scheduler=tasks "-stack-size=$stack_size" -no-debug -opt=z "-gc=$collector" \
             -tags wago_runtime,wago_runtime_no_plugins,wago_lean,wago_minimal -o wago-tinygo-release ./cli/wago
           for _ in 1 2 3 4 5 6 7 8 9 10; do
             ./wago-tinygo-release --version
@@ -1301,9 +1308,6 @@ jobs:
         with:
           tinygo-version: ${{ env.TINYGO_VERSION }}
           install-binaryen: false
-      - name: Apply upstream TinyGo task scheduler fix
-        shell: bash
-        run: scripts/patch-tinygo-042.sh
       - name: Record TinyGo tree provenance
         env:
           TINYGO_GO_VERSION: ${{ steps.tinygo-go.outputs.version }}

@@ -38,10 +38,11 @@ tinygo_build() {
   local tags="$1"
   local output="$2"
   local package="$3"
-  local collector
+  local collector stack_size
   collector=$(bash "$(dirname "${BASH_SOURCE[0]}")/tinygo-collector.sh" "$GOOS" "$GOARCH")
+  stack_size=$(scripts/tinygo-stack-size.sh "$GOOS" "$GOARCH")
   local -a args=(
-    build -scheduler="${TINYGO_SCHEDULER:-tasks}" -stack-size="${TINYGO_STACK_SIZE:-256KB}"
+    build -scheduler="${TINYGO_SCHEDULER:-tasks}" -stack-size="$stack_size"
     -no-debug -opt=z "-gc=$collector"
     -ldflags "-X main.version=${WAGO_VERSION}"
   )
@@ -51,13 +52,17 @@ tinygo_build() {
   if [[ "$GOOS/$GOARCH" == darwin/arm64 ]]; then
     args+=(-llvm-features=+lse)
   fi
-  GOOS="$GOOS" GOARCH="$GOARCH" tinygo "${args[@]}" -o "$output" "$package"
+  GOOS="$GOOS" GOARCH="$GOARCH" scripts/tinygo.sh tinygo "${args[@]}" -o "$output" "$package"
 }
 
 try_tinygo_build() {
   local tags="$1"
   local output="$2"
   local package="$3"
+  if [[ "$GOOS/$GOARCH" == darwin/arm64 || "$GOOS/$GOARCH" == linux/arm64 ]]; then
+    tinygo_build "$tags" "$output" "$package"
+    return
+  fi
   if tinygo_build "$tags" "$output" "$package"; then
     return 0
   fi

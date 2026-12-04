@@ -618,11 +618,11 @@ printf '%s\n' 'linux/riscv64 SIMD without reference signatures or tail calls pas
 # TinyGo uses the selected host toolchain. Run this check with a Go version
 # supported by the installed TinyGo release.
 if [[ ${1:-} == --tinygo ]]; then
-  tinygo_command=(tinygo)
+  tinygo_command=(scripts/tinygo.sh tinygo)
   if [[ -n ${WAGO_TINYGO_GOROOT:-} ]]; then
-    tinygo_command=(env "GOROOT=$WAGO_TINYGO_GOROOT" GOTOOLCHAIN=local "PATH=$WAGO_TINYGO_GOROOT/bin:$PATH" tinygo)
+    tinygo_command=(env "GOROOT=$WAGO_TINYGO_GOROOT" GOTOOLCHAIN=local "PATH=$WAGO_TINYGO_GOROOT/bin:$PATH" scripts/tinygo.sh tinygo)
   fi
-  tinygo_flags=(-scheduler=tasks -stack-size=256KB -no-debug -opt=z -gc=conservative)
+  tinygo_flags=(-scheduler=tasks "-stack-size=$(scripts/tinygo-stack-size.sh "$(go env GOOS)" "$(go env GOARCH)")" -no-debug -opt=z -gc=conservative)
   tinygo_tags=wago_lean,wago_minimal
   tinygo_symbols() {
     local tags=$1 package=$2

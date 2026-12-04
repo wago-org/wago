@@ -2,7 +2,6 @@ set working-directory := '..'
 
 tinygo := env('TINYGO', 'tinygo')
 tinygo_opt := env('TINYGO_OPT', 'z')
-tinygo_stack_size := env('TINYGO_STACK_SIZE', '256KB')
 
 # Build the runtime-independent manager with Go.
 [default]
@@ -22,14 +21,13 @@ runtime profile='standard' compiler='go' version=env('WAGO_VERSION', '0.0.0') sc
         ;;
       tinygo)
         build_args=(build)
-        [[ -z "${TINYGO_EXTRA_TAGS:-}" ]] || tags="$tags,$TINYGO_EXTRA_TAGS"
         target_os=$(go env GOOS)
         target_arch=$(go env GOARCH)
         collector=$(bash scripts/tinygo-collector.sh "$target_os" "$target_arch")
         if [[ "$target_os/$target_arch" == darwin/arm64 ]]; then
           build_args+=(-llvm-features=+lse)
         fi
-        {{ tinygo }} "${build_args[@]}" -scheduler='{{ scheduler }}' -stack-size='{{ tinygo_stack_size }}' -no-debug -opt='{{ tinygo_opt }}' "-gc=$collector" -tags "$tags" -ldflags '-X main.version={{ version }}' -o 'wago-runtime-{{ profile }}-tiny' ./cli/wago
+        scripts/tinygo.sh "{{ tinygo }}" "${build_args[@]}" -scheduler='{{ scheduler }}' "-stack-size=$(scripts/tinygo-stack-size.sh "$(go env GOOS)" "$(go env GOARCH)")" -no-debug -opt='{{ tinygo_opt }}' "-gc=$collector" -tags "$tags" -ldflags '-X main.version={{ version }}' -o 'wago-runtime-{{ profile }}-tiny' ./cli/wago
         ;;
       *) echo 'compiler must be go or tinygo' >&2; exit 2 ;;
     esac
@@ -49,7 +47,7 @@ engine version=env('WAGO_VERSION', '0.0.0') scheduler=env('TINYGO_SCHEDULER', 't
     if [[ "$target_os/$target_arch" == darwin/arm64 ]]; then
       build_args+=(-llvm-features=+lse)
     fi
-    {{ tinygo }} "${build_args[@]}" -scheduler='{{ scheduler }}' -stack-size='{{ tinygo_stack_size }}' -no-debug -opt=z "-gc=$collector" -tags wago_runtime,wago_runtime_no_plugins,wago_lean,wago_minimal -ldflags '-X main.version={{ version }}' -o wago-engine ./cli/wago
+    scripts/tinygo.sh "{{ tinygo }}" "${build_args[@]}" -scheduler='{{ scheduler }}' "-stack-size=$(scripts/tinygo-stack-size.sh "$(go env GOOS)" "$(go env GOARCH)")" -no-debug -opt=z "-gc=$collector" -tags wago_runtime,wago_runtime_no_plugins,wago_lean,wago_minimal -ldflags '-X main.version={{ version }}' -o wago-engine ./cli/wago
     if [[ "$(go env GOOS)" == linux ]]; then
       strip -s --strip-section-headers --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.comment wago-engine
     fi
@@ -57,4 +55,4 @@ engine version=env('WAGO_VERSION', '0.0.0') scheduler=env('TINYGO_SCHEDULER', 't
 
 # Build the debug Minimal/TinyGo runtime used by CI.
 tinygo compiler=env('TINYGO', 'tinygo') scheduler=env('TINYGO_SCHEDULER', 'tasks'):
-    {{ compiler }} build -scheduler='{{ scheduler }}' -stack-size='{{ tinygo_stack_size }}' -gc="$(bash scripts/tinygo-collector.sh "$(go env GOOS)" "$(go env GOARCH)")" -tags wago_runtime,wago_runtime_no_plugins,wago_lean,wago_minimal -o wago-tinygo ./cli/wago
+    scripts/tinygo.sh "{{ compiler }}" build -scheduler='{{ scheduler }}' "-stack-size=$(scripts/tinygo-stack-size.sh "$(go env GOOS)" "$(go env GOARCH)")" -gc="$(bash scripts/tinygo-collector.sh "$(go env GOOS)" "$(go env GOARCH)")" -tags wago_runtime,wago_runtime_no_plugins,wago_lean,wago_minimal -o wago-tinygo ./cli/wago

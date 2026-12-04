@@ -9,8 +9,8 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 ### Changed
 
 - Reduce compiler startup allocations by binding optimization defaults directly
-  and reusing ARM64 lowering scratch. Add a TinyGo 0.43.0 ARM64 build option
-  that commits task stack pages on demand.
+  and reusing ARM64 lowering scratch. Use demand-backed task stacks by default
+  in TinyGo builds on macOS and Linux ARM64.
 - Shrink standalone Wasm executables by linking only the runtime paths used
   by each compiled image.
 - Reduce the size of the standard and minimal runtime binaries shipped with

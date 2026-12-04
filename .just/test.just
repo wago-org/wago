@@ -90,8 +90,8 @@ fuzz duration=env('FUZZTIME', '5s'):
 
 # Run the checker, encoder, runtime and public API suites under TinyGo.
 tinygo compiler=env('TINYGO', 'tinygo') scheduler=env('TINYGO_SCHEDULER', 'tasks'):
-    {{ compiler }} test -tags=wago_regalloccheck -v -scheduler='{{ scheduler }}' ./internal/regalloccheck ./src/core/encoder/amd64 ./src/core/encoder/arm64
-    {{ compiler }} test -tags=wago_regalloccheck -v -scheduler='{{ scheduler }}' ./src/core/runtime/ ./src/wago/
+    scripts/tinygo.sh "{{ compiler }}" test -tags=wago_regalloccheck -v -scheduler='{{ scheduler }}' ./internal/regalloccheck ./src/core/encoder/amd64 ./src/core/encoder/arm64
+    scripts/tinygo.sh "{{ compiler }}" test -tags=wago_regalloccheck -v -scheduler='{{ scheduler }}' ./src/core/runtime/ ./src/wago/
 
 # Focused checked operand controls and native AMD64 source capture checks.
 native-compare:

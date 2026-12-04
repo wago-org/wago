@@ -10,6 +10,7 @@ package standalone
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"github.com/wago-org/wago"
 	"github.com/wago-org/wago/cli/internal/automation"
 	managerplugin "github.com/wago-org/wago/cli/manager/internal/plugin"
+	"github.com/wago-org/wago/internal/tinygosdk"
 	"github.com/wago-org/wago/internal/wagopaths"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
@@ -190,6 +192,14 @@ func Build(request Request) (Result, error) {
 	runtimeTags := "-tags=" + strings.Join(append(tagsForRuntime, request.BuildTags...), ",")
 	if request.TinyGo {
 		args := []string{"build", "-scheduler=tasks", "-opt=z", "-gc=conservative", runtimeTags}
+		if tinygosdk.UsesARM64Runtime(request.Target.OS, request.Target.Arch) {
+			args = append(args, "-stack-size=128KB")
+			patchedEnv, err := tinygosdk.Prepare(context.Background(), "tinygo", buildDir, environment, request.Target.OS, request.Target.Arch)
+			if err != nil {
+				return Result{}, err
+			}
+			environment = patchedEnv
+		}
 		args = append(args, wagopaths.TinyGoTargetFlags(request.Target.OS, request.Target.Arch)...)
 		if !request.KeepSymbols {
 			args = append(args, "-no-debug")

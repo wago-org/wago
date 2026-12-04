@@ -26,7 +26,7 @@ concurrency:
 
 env:
   GO_VERSION: "1.27.4"
-  TINYGO_VERSION: "0.42.0"
+  TINYGO_VERSION: "0.43.0"
 
 jobs:
   prepare:
@@ -259,10 +259,6 @@ jobs:
         with:
           tinygo-version: ${{ env.TINYGO_VERSION }}
           install-binaryen: false
-      - name: Apply upstream TinyGo task scheduler fix
-        if: matrix.target != 'windows-arm64' && matrix.goarch != 'riscv64'
-        shell: bash
-        run: scripts/patch-tinygo-042.sh
       - name: Record TinyGo tree provenance
         if: matrix.target != 'windows-arm64' && matrix.goarch != 'riscv64'
         env:

@@ -70,13 +70,19 @@ build_profile() {
     return
   fi
   command -v tinygo >/dev/null 2>&1 || return 2
-  local collector
+  local collector stack_size=256KB
+  local -a tinygo_command=(tinygo)
   collector=$(bash "$(dirname "${BASH_SOURCE[0]}")/tinygo-collector.sh" "$target_os" "$target_arch")
-  args=(build -scheduler=tasks -stack-size=256KB -no-debug -opt=z "-gc=$collector" -ldflags '-X main.version=0.0.0')
+  # Each checked-out revision owns its TinyGo build configuration.
+  if [[ -x "$dir/scripts/tinygo.sh" ]]; then
+    tinygo_command=(scripts/tinygo.sh tinygo)
+    stack_size=$("$dir/scripts/tinygo-stack-size.sh" "$target_os" "$target_arch")
+  fi
+  args=(build -scheduler=tasks "-stack-size=$stack_size" -no-debug -opt=z "-gc=$collector" -ldflags '-X main.version=0.0.0')
   if [[ -n "$tags" ]]; then
     args+=(-tags "$tags")
   fi
-  (cd "$dir" && GOOS="$target_os" GOARCH="$target_arch" tinygo "${args[@]}" -o "$output" "$package")
+  (cd "$dir" && GOOS="$target_os" GOARCH="$target_arch" "${tinygo_command[@]}" "${args[@]}" -o "$output" "$package")
   if [[ "$target_os" == linux ]]; then
     # A GNU-compatible override supports reproducible cross-host qualification.
     # LLVM's fallback preserves ELF segment gaps even after removing .eh_frame,

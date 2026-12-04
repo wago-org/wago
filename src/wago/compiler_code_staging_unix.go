@@ -5,15 +5,14 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build ((arm64 && darwin) || (linux && (amd64 || arm64 || riscv64))) && (!tinygo || (wago_tinygo_finalizers && (gc.conservative || gc.precise)))
+//go:build ((arm64 && darwin) || (linux && (amd64 || arm64 || riscv64))) && (!tinygo || (arm64 && (gc.conservative || gc.precise)))
 
 package wago
 
 import coreruntime "github.com/wago-org/wago/src/core/runtime"
 
-// wago_tinygo_finalizers is for TinyGo SDKs that implement SetFinalizer for
-// the block-based collectors. Compiled.Close is optional, so deferred native
-// storage needs the same finalizer ownership as executable mappings.
+// Deferred code storage and executable mappings share automatic ownership.
+// Wago's hosted ARM64 TinyGo builds use the block-based collectors.
 const compilerCodeStaging = true
 
 type compilerCodeStage struct {
