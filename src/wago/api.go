@@ -3729,16 +3729,20 @@ func (in *Instance) invokeWithToken(export string, args []uint64, contexts invoc
 	var cleanup resourceCleanup
 	cleanup.run(func() {
 		ctx := contexts.admissionContext()
-		nativeActive := !gateHeld && isNativeActive(in, id)
-		reentry := hostFunctionImportsBuilt && nativeActive && railshotCanReenter(in, id)
+		var reentry, sameChain bool
 		// An imported-function relay owns its public gate while native execution
 		// lives entirely on the provider. A callback from that provider may
 		// synchronously return to the relay under the same unforgeable invocation
 		// ID. There is no relay activation to isolate in this case. If a target
 		// activation IS live, the architecture-specific reentry proof above
 		// remains mandatory.
-		sameChain, isolateRelay := sameInvocationRelayReentry(in, id, gateHeld, nativeActive, contexts.reentryScope)
-		contexts.relayScratch = isolateRelay
+		if hostFunctionImportsBuilt {
+			nativeActive := !gateHeld && isNativeActive(in, id)
+			reentry = nativeActive && railshotCanReenter(in, id)
+			if foreignHostControlForImage && syncHostControlForImage {
+				sameChain, contexts.relayScratch = sameInvocationRelayReentry(in, id, gateHeld, nativeActive, contexts.reentryScope)
+			}
+		}
 		if !sameChain {
 			contexts.reentryOwner = nil
 		}
@@ -3849,9 +3853,9 @@ func (in *Instance) invokeWithTokenAdmitted(export string, args []uint64, contex
 }
 
 func (in *Instance) invokeWithTokenAdmittedBody(export string, args []uint64, contexts invocationContextSet, id invocationID, gateHeld bool, reservation pluginReservation, reentry bool, restoreNativeImports *func(), reconcileAttached **Instance, argumentOwners *railshotPublicFuncrefArguments) ([]uint64, error) {
-	if contexts.reentryOwner != nil {
+	if hostFunctionImportsBuilt && foreignHostControlForImage && syncHostControlForImage && contexts.reentryOwner != nil {
 		invocation := activeHostInvocationContext(in)
-		invocation.reentryOwner = contexts.reentryOwner
+		invocation.reentryOwner = unsafe.Pointer(contexts.reentryOwner)
 		restore := bindHostInvocationContext(offHeapSlicePtr(in.ctrl), invocation)
 		defer restore.restore()
 	}

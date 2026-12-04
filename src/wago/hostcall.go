@@ -768,7 +768,7 @@ type callbackInvocationContext struct {
 	cancelSignal          context.CancelFunc
 	deadline              time.Time
 	hasDeadline           bool
-	reentryOwner          *Instance
+	reentryOwner          unsafe.Pointer // GC-visible *Instance, as in hostInvocationContext
 	sameInvocationReentry *SameInvocationReentryScope
 	reentryDepthID        invocationID
 
@@ -887,7 +887,7 @@ func (s *hostCallScope) invocationContext(generation uint64, parent context.Cont
 	return current, true
 }
 
-func (s *hostCallScope) bindReentryOwner(generation uint64, parent context.Context, owner *Instance) {
+func (s *hostCallScope) bindReentryOwner(generation uint64, parent context.Context, owner unsafe.Pointer) {
 	var reentry *SameInvocationReentryScope
 	if parent != nil {
 		reentry, _ = parent.Value(sameInvocationReentryKey{}).(*SameInvocationReentryScope)
@@ -943,7 +943,7 @@ func (s *hostCallScope) reentry(generation uint64) (*Instance, *SameInvocationRe
 			if scope != nil && scope.closed.Load() {
 				scope = nil
 			}
-			return current.reentryOwner, scope, current.reentryDepthID
+			return (*Instance)(current.reentryOwner), scope, current.reentryDepthID
 		}
 	}
 	return nil, nil, 0

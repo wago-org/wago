@@ -197,7 +197,7 @@ func TestCrossInvocationRelayPreservesI64HostResult(t *testing.T) {
 		stateMu.Unlock()
 		current.scope.enable(caller.instanceHostModule.invocationID)
 		caller.instanceHostModule.scope.bindReentryOwner(
-			caller.instanceHostModule.generation, current.scope.Context(context.Background()), callee,
+			caller.instanceHostModule.generation, current.scope.Context(context.Background()), unsafe.Pointer(callee),
 		)
 		relayCaller := caller.instanceHostModule
 		relayCaller.invocationID = current.outerID

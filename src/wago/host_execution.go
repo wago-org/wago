@@ -43,7 +43,9 @@ type hostInvocationContext struct {
 	parent        context.Context
 	callbackScope *hostCallScope
 	scope         *hostCallScope
-	reentryOwner  *Instance
+	// Keep the Instance rooted while avoiding its reflection graph in TinyGo
+	// images that share the callback metadata types.
+	reentryOwner unsafe.Pointer
 }
 
 // resolvedHostCall accepts identity derived by the runtime while its native
