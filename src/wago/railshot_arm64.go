@@ -23,8 +23,8 @@ type railshotOptimizationSnapshot = railshot.OptimizationSnapshot
 type railshotModuleStats = railshot.ModuleStats
 
 func railshotOptKnobs() []railshotKnobInfo { return railshot.OptKnobs() }
-func railshotOptKnobSnapshot() ([]railshotKnobInfo, railshotOptimizationSnapshot) {
-	return railshot.OptKnobSnapshot()
+func railshotOptKnobValues() (map[string]bool, railshotOptimizationSnapshot) {
+	return railshot.OptKnobValues()
 }
 func railshotCurrentOptKnobSnapshot() railshotOptimizationSnapshot {
 	return railshot.CurrentOptKnobSnapshot()

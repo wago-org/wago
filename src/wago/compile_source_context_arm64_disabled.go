@@ -18,5 +18,6 @@ import (
 // exceeding the ordinary Go inlining budget.
 func railshotCompileValidatedModuleWith(m *wasm.Module, options railshotCompileOptions, _ *wasm.ValidatedModuleAnalysis, _ wasm.ValidationFeatures) (*railshotCompiledModule, error) {
 	options.MapDeferredCode = compilerCodeStaging
+	options.MapOperandScratch = compilerCodeStaging
 	return railshot.CompileModuleWith(m, options)
 }

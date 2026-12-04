@@ -11,28 +11,28 @@ package arm64
 
 // unsignedAddressBound inspects at most sixteen deferred nodes. It does not
 // materialize operands or discard their effects; unknown producers fail closed.
-func (f *fn) unsignedAddressBound(e *elem, remaining *int) (uint64, bool) {
-	if e == nil || e.st.typ != mtI32 || *remaining <= 0 {
-		return 0, false
+func (f *fn) unsignedAddressBound(e *elem, remaining int) (uint64, int, bool) {
+	if e == nil || e.st.typ != mtI32 || remaining <= 0 {
+		return 0, remaining, false
 	}
-	(*remaining)--
+	remaining--
 	if e.elemKind() != ekValue && e.elemKind() != ekDeferred {
-		return 0, false
+		return 0, remaining, false
 	}
 	if e.st.valueFacts().has(factBoolean) {
-		return 1, true
+		return 1, remaining, true
 	}
 	if e.elemKind() == ekValue {
 		if e.st.kind == stConst {
-			return uint64(uint32(e.st.cval)), true
+			return uint64(uint32(e.st.cval)), remaining, true
 		}
 		if e.st.kind == stMemRef && !e.st.memSigned() && e.st.memSize() > 0 && e.st.memSize() < 4 {
-			return (uint64(1) << uint(8*e.st.memSize())) - 1, true
+			return (uint64(1) << uint(8*e.st.memSize())) - 1, remaining, true
 		}
-		return 0, false
+		return 0, remaining, false
 	}
 	if e.elemKind() != ekDeferred {
-		return 0, false
+		return 0, remaining, false
 	}
 	a, b := f.s.arg0(e), f.s.arg1(e)
 	constant := func(x *elem) (uint32, bool) {
@@ -44,47 +44,49 @@ func (f *fn) unsignedAddressBound(e *elem, remaining *int) (uint64, bool) {
 	switch e.deferredOp() {
 	case opAnd:
 		if mask, ok := constant(b); ok {
-			return uint64(mask), true
+			return uint64(mask), remaining, true
 		}
 		if mask, ok := constant(a); ok {
-			return uint64(mask), true
+			return uint64(mask), remaining, true
 		}
-		if bound, ok := f.unsignedAddressBound(a, remaining); ok {
-			return bound, true
+		bound, remaining, ok := f.unsignedAddressBound(a, remaining)
+		if ok {
+			return bound, remaining, true
 		}
 		return f.unsignedAddressBound(b, remaining)
 	case opShrU:
 		shift, ok := constant(b)
 		if !ok {
-			return 0, false
+			return 0, remaining, false
 		}
 		bound := uint64(^uint32(0))
-		if known, ok := f.unsignedAddressBound(a, remaining); ok {
+		known, remaining, ok := f.unsignedAddressBound(a, remaining)
+		if ok {
 			bound = known
 		}
-		return bound >> (shift & 31), true
+		return bound >> (shift & 31), remaining, true
 	case opShl:
 		shift, ok := constant(b)
 		if !ok {
-			return 0, false
+			return 0, remaining, false
 		}
-		bound, ok := f.unsignedAddressBound(a, remaining)
+		bound, remaining, ok := f.unsignedAddressBound(a, remaining)
 		if !ok {
-			return 0, false
+			return 0, remaining, false
 		}
 		bound <<= shift & 31
 		if bound > 0xffffffff {
-			return 0, false
+			return 0, remaining, false
 		}
-		return bound, true
+		return bound, remaining, true
 	case opAdd, opMul:
-		x, ok := f.unsignedAddressBound(a, remaining)
+		x, remaining, ok := f.unsignedAddressBound(a, remaining)
 		if !ok {
-			return 0, false
+			return 0, remaining, false
 		}
-		y, ok := f.unsignedAddressBound(b, remaining)
+		y, remaining, ok := f.unsignedAddressBound(b, remaining)
 		if !ok {
-			return 0, false
+			return 0, remaining, false
 		}
 		if e.deferredOp() == opAdd {
 			x += y
@@ -92,19 +94,18 @@ func (f *fn) unsignedAddressBound(e *elem, remaining *int) (uint64, bool) {
 			x *= y
 		}
 		if x > 0xffffffff {
-			return 0, false
+			return 0, remaining, false
 		}
-		return x, true
+		return x, remaining, true
 	}
-	return 0, false
+	return 0, remaining, false
 }
 
 func (f *fn) staticallyInBounds(off uint64, size int) bool {
 	if f.m == nil || f.s == nil || off > 0xffffffff || size <= 0 {
 		return false
 	}
-	remaining := 16
-	bound, ok := f.unsignedAddressBound(f.s.back(), &remaining)
+	bound, _, ok := f.unsignedAddressBound(f.s.back(), 16)
 	if !ok {
 		return false
 	}

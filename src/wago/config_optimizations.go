@@ -56,21 +56,16 @@ func defaultOptimizationSnapshot(forceBMI2 bool) (values map[string]bool, snapsh
 
 	snapshot = railshotCurrentOptKnobSnapshot()
 	if defaultOptimizationCache.values == nil || defaultOptimizationCache.snapshot != snapshot {
-		infos, capturedSnapshot := railshotOptKnobSnapshot()
-		values = make(map[string]bool, len(infos))
-		for _, info := range infos {
-			values[info.Name] = info.On
-		}
-		defaultOptimizationCache.snapshot = capturedSnapshot
+		values, snapshot = railshotOptKnobValues()
+		defaultOptimizationCache.snapshot = snapshot
 		defaultOptimizationCache.values = values
 		// ARM64 consumes a packed copy of the complete immutable map.
 		// Resolve only when the process defaults are first captured or change.
 		if runtime.GOARCH == "arm64" {
-			defaultOptimizationCache.selection, _ = capturedSnapshot.ResolveSelection(values)
+			defaultOptimizationCache.selection, _ = snapshot.ResolveSelection(values)
 		}
 		defaultOptimizationCache.bmi2Values = nil
 		defaultOptimizationCache.bmi2Delta = nil
-		snapshot = capturedSnapshot
 	}
 	values = defaultOptimizationCache.values
 	snapshot = defaultOptimizationCache.snapshot

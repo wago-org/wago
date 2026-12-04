@@ -3,6 +3,7 @@ set working-directory := '..'
 tinygo := env('TINYGO', 'tinygo')
 tinygo_opt := env('TINYGO_OPT', 'z')
 tinygo_stack_size := env('TINYGO_STACK_SIZE', '256KB')
+tinygo_extra_tags := env('TINYGO_EXTRA_TAGS', '')
 
 # Build the runtime-independent manager with Go.
 [default]
@@ -22,6 +23,8 @@ runtime profile='standard' compiler='go' version=env('WAGO_VERSION', '0.0.0') sc
         ;;
       tinygo)
         build_args=(build)
+        extra_tinygo_tags='{{ tinygo_extra_tags }}'
+        [[ -z "$extra_tinygo_tags" ]] || tags="$tags,$extra_tinygo_tags"
         target_os=$(go env GOOS)
         target_arch=$(go env GOARCH)
         collector=$(bash scripts/tinygo-collector.sh "$target_os" "$target_arch")

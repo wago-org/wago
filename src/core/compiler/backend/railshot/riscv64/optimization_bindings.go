@@ -41,5 +41,9 @@ func OptKnobSnapshot() ([]KnobInfo, OptimizationSnapshot) {
 	return optimizationBindings().Snapshot()
 }
 
+func OptKnobValues() (map[string]bool, OptimizationSnapshot) {
+	return optimizationBindings().ValueSnapshot()
+}
+
 func CurrentOptKnobSnapshot() OptimizationSnapshot { return optimizationBindings().CurrentSnapshot() }
 func SetOptKnob(name string, on bool) bool         { return optimizationBindings().Set(name, on) }

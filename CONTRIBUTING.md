@@ -57,6 +57,26 @@ go test ./...
 go test -bench .
 ```
 
+### Build a lower-RSS TinyGo runtime on ARM64
+
+Use a writable TinyGo 0.43.0 SDK for this build. The runtime patch makes
+interior task stack pages resident on demand. The collector scans the active
+task from the saved stack pointer and continues to scan suspended tasks normally.
+The patch supports the cooperative scheduler on macOS and Linux ARM64.
+
+```bash
+scripts/patch-tinygo-043-arm64.sh
+TINYGO_STACK_SIZE=128KB TINYGO_OPT=s \
+  TINYGO_EXTRA_TAGS=wago_lazy_task_stack,wago_active_task_scan,wago_tinygo_finalizers \
+  just build runtime standard tinygo
+```
+
+On Linux ARM64, omit `wago_tinygo_finalizers` to use heap-backed native-code
+staging, as in the Linux task-stack comparison. For an embedding application,
+pass the matching build tags directly to TinyGo with `-scheduler=tasks` and
+`-stack-size=128KB`. The regular release and CI builds use their existing SDK
+and settings.
+
 ## Use Repository Worktrees
 
 You can create additional Git worktrees under `.worktrees/`

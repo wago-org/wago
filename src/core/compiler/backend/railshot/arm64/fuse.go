@@ -128,6 +128,9 @@ func (f *fn) flushBelow(node *elem) int {
 	f.invalidateGlobalsCache() // a following call would clobber the cached cell-ptr register
 	f.invalidateBoundsCert()   // bounds facts are valid only within a straight-line region
 	base := f.s.baseOfValentBlock(node)
+	if !regallocCheckEnabled && base.prev == sentinelNodeID {
+		return 0
+	}
 	// Most flushes have only a few live operands. Keep those IDs on this
 	// call's stack so nested materialization can use its own scratch.
 	var inlineBelow [8]nodeID

@@ -8,12 +8,10 @@ import (
 )
 
 func TestProposalBindingAvailability(t *testing.T) {
-	old := definitions()
-	catalog = []Definition{
-		{Name: "scalar", Architectures: []string{"test"}},
-		{Name: "vector", Architectures: []string{"test"}, requiredFeatures: buildfeatures.SIMDBit},
-	}
-	t.Cleanup(func() { catalog = old })
+	installSelectionTestCatalog(t, []catalogEntry{
+		{name: "scalar", architectures: nativeARM64},
+		{name: "vector", architectures: nativeARM64, features: buildfeatures.SIMDBit},
+	})
 
 	scalar, vector := true, true
 	var option Option
@@ -23,6 +21,16 @@ func TestProposalBindingAvailability(t *testing.T) {
 		specs = append(specs, BindOption("vector", &vector, &option))
 	}
 	bindings := NewBindings("test", specs...)
+	values, snapshot := bindings.ValueSnapshot()
+	infos, infoSnapshot := bindings.Snapshot()
+	if snapshot != infoSnapshot || len(values) != len(infos) {
+		t.Fatal("value snapshot differs from descriptive snapshot")
+	}
+	for _, info := range infos {
+		if enabled, ok := values[info.Name]; !ok || enabled != info.On {
+			t.Fatalf("value snapshot disagrees for %s", info.Name)
+		}
+	}
 	overrides := map[string]bool{"vector": true}
 	selection, err := bindings.ResolveSnapshot(overrides, Snapshot{}, nil)
 	if err != nil {
@@ -129,11 +137,22 @@ func TestResolvedSelectionsAreIndependentAcrossConcurrentReaders(t *testing.T) {
 
 func selectionTestBindings(t *testing.T, a, b *bool) *Bindings {
 	t.Helper()
-	old := catalog
-	catalog = []Definition{
-		{Name: "a", Default: true, Architectures: []string{"test"}},
-		{Name: "b", Default: false, Architectures: []string{"test"}},
-	}
-	t.Cleanup(func() { catalog = old })
+	installSelectionTestCatalog(t, []catalogEntry{
+		{name: "a", architectures: nativeARM64},
+		{name: "b", architectures: nativeARM64, defaultOff: true},
+	})
 	return NewBindings("test", Bind("a", a), Bind("b", b))
+}
+
+func installSelectionTestCatalog(t *testing.T, entries []catalogEntry) {
+	t.Helper()
+	oldDefinitions := definitions()
+	oldEntries, oldArchitectures := catalogEntries, catalogArchitectures[nativeARM64]
+	catalogEntries = entries
+	catalogArchitectures[nativeARM64] = []string{"test"}
+	catalog = newCatalog()
+	t.Cleanup(func() {
+		catalog, catalogEntries = oldDefinitions, oldEntries
+		catalogArchitectures[nativeARM64] = oldArchitectures
+	})
 }

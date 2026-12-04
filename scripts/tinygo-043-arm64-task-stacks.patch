@@ -1,0 +1,172 @@
+--- a/src/internal/task/task_stack.go
++++ b/src/internal/task/task_stack.go
+@@ -39,7 +39,7 @@
+ // initialize the state and prepare to call the specified function with the specified argument bundle.
+ func (s *state) initialize(fn uintptr, args unsafe.Pointer, stackSize uintptr) {
+ 	// Create a stack.
+-	stack := runtime_alloc(stackSize, gclayout.Conservative.AsPtr())
++	stack := allocateTaskStack(stackSize, gclayout.Conservative.AsPtr())
+ 
+ 	// Set up the stack canary, a random number that should be checked when
+ 	// switching from the task back to the scheduler. The stack canary pointer
+--- /dev/null
++++ b/src/internal/task/task_stack_alloc_default.go
+@@ -0,0 +1,9 @@
++//go:build (scheduler.tasks || scheduler.cores) && !((darwin || linux) && arm64 && scheduler.tasks && (gc.conservative || gc.precise) && wago_lazy_task_stack)
++
++package task
++
++import "unsafe"
++
++func allocateTaskStack(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
++	return runtime_alloc(size, layout)
++}
+--- /dev/null
++++ b/src/internal/task/task_stack_alloc_lazy.go
+@@ -0,0 +1,8 @@
++//go:build (darwin || linux) && arm64 && scheduler.tasks && (gc.conservative || gc.precise) && wago_lazy_task_stack
++
++package task
++
++import "unsafe"
++
++//go:linkname allocateTaskStack runtime.allocateLazyTaskStack
++func allocateTaskStack(size uintptr, layout unsafe.Pointer) unsafe.Pointer
+--- /dev/null
++++ b/src/runtime/gc_active_task_unix_arm64.go
+@@ -0,0 +1,9 @@
++//go:build (darwin || linux) && arm64 && scheduler.tasks && (gc.conservative || gc.precise) && wago_active_task_scan
++
++package runtime
++
++const scanActiveTaskStack = true
++
++// The collector sets this for the current cycle under gcLock. A zero value
++// means that collection started on the system stack.
++var activeTaskStackPointer uintptr
+--- /dev/null
++++ b/src/runtime/gc_active_task_default.go
+@@ -0,0 +1,7 @@
++//go:build (gc.conservative || gc.precise) && !((darwin || linux) && arm64 && scheduler.tasks && (gc.conservative || gc.precise) && wago_active_task_scan)
++
++package runtime
++
++const scanActiveTaskStack = false
++
++var activeTaskStackPointer uintptr
+--- a/src/runtime/gc_blocks.go
++++ b/src/runtime/gc_blocks.go
+@@ -412,6 +412,10 @@
+ //
+ //go:noinline
+ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
++	return allocObject(size, layout, false)
++}
++
++func allocObject(size uintptr, layout unsafe.Pointer, stack bool) unsafe.Pointer {
+ 	if size == 0 {
+ 		return alloc_zero(size, layout)
+ 	}
+@@ -502,8 +506,11 @@
+ 		wakeFinalizer()
+ 	}
+ 
+-	// Clear the allocation body.
+-	memzero(pointer, size)
++	// Clear the allocation body. Hosted task stacks may take their full
++	// interior pages from a fresh anonymous mapping.
++	if !stack || !clearLazyTaskStack(pointer, size) {
++		memzero(pointer, size)
++	}
+ 
+ 	// Return a pointer to this allocation.
+ 	return pointer
+@@ -603,6 +610,10 @@
+ func runGC() (freeBytes uintptr) {
+ 	if gcDebug {
+ 		println("running collection cycle...")
++	}
++
++	if scanActiveTaskStack {
++		activeTaskStackPointer = 0
+ 	}
+ 
+ 	// Mark phase: mark all reachable objects, recursively.
+@@ -699,8 +710,9 @@
+ }
+ 
+ func markCurrentGoroutineStack(sp uintptr) {
+-	// This could be optimized by only marking the stack area that's currently
+-	// in use.
++	if scanActiveTaskStack {
++		activeTaskStackPointer = sp
++	}
+ 	markRoot(0, sp)
+ }
+ 
+@@ -735,8 +747,16 @@
+ 		// Compute the size of the allocation.
+ 		bodySize := uintptr(lastBlock-firstBlock)*bytesPerBlock + (bytesPerBlock - unsafe.Sizeof(objHeader{}))
+ 
+-		// Scan the object.
+-		obj.layout.scan(firstBlock.address(), bodySize)
++		// The native root scanner spills registers before reporting the
++		// active stack pointer. This is the lowest live address in the current
++		// cooperative task. Suspended tasks keep the ordinary full scan.
++		start := firstBlock.address()
++		end := start + bodySize
++		if scanActiveTaskStack && start <= activeTaskStackPointer && activeTaskStackPointer < end {
++			scanConservative(activeTaskStackPointer, end-activeTaskStackPointer)
++		} else {
++			obj.layout.scan(start, bodySize)
++		}
+ 	}
+ }
+ 
+--- /dev/null
++++ b/src/runtime/gc_task_stack_unix_arm64.go
+@@ -0,0 +1,34 @@
++//go:build (darwin || linux) && arm64 && scheduler.tasks && (gc.conservative || gc.precise) && wago_lazy_task_stack
++
++package runtime
++
++import "unsafe"
++
++func allocateLazyTaskStack(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
++	return allocObject(size, layout, true)
++}
++
++func clearLazyTaskStack(pointer unsafe.Pointer, size uintptr) bool {
++	page := uintptr(libc_getpagesize())
++	begin := uintptr(pointer)
++	end := begin + size
++	first := (begin + page - 1) &^ (page - 1)
++	last := end &^ (page - 1)
++	if last <= first || last-first < 2*page {
++		return false
++	}
++
++	// The block allocator already owns this range. The first and last partial
++	// pages can share storage with other objects or with this object's header.
++	// Replace only the complete pages inside the stack body with zero pages.
++	// The collector still scans the same contiguous stack address range.
++	const mapFixed = 0x10 // MAP_FIXED on Linux and Darwin ARM64
++	restored := mmap(unsafe.Pointer(first), last-first, flag_PROT_READ|flag_PROT_WRITE,
++		flag_MAP_PRIVATE|flag_MAP_ANONYMOUS|mapFixed, -1, 0)
++	if uintptr(restored) != first {
++		return false
++	}
++	memzero(pointer, first-begin)
++	memzero(unsafe.Pointer(last), end-last)
++	return true
++}
+--- /dev/null
++++ b/src/runtime/gc_task_stack_default.go
+@@ -0,0 +1,7 @@
++//go:build (gc.conservative || gc.precise) && !((darwin || linux) && arm64 && scheduler.tasks && (gc.conservative || gc.precise) && wago_lazy_task_stack)
++
++package runtime
++
++import "unsafe"
++
++func clearLazyTaskStack(unsafe.Pointer, uintptr) bool { return false }
