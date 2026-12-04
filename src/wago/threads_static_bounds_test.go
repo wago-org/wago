@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -55,7 +56,9 @@ func TestThreadsStaticBoundsMatchCheckedPath(t *testing.T) {
 			}
 			defer slow.Close()
 			aligned := (uint64(tc.address)+uint64(tc.offset))&7 == 0
-			if bytes.Equal(fast.code, slow.code) == (tc.proven || aligned) {
+			// ARM64 can elide the alignment check independently of bounds.
+			changed := tc.proven || runtime.GOARCH == "arm64" && aligned
+			if bytes.Equal(fast.code, slow.code) == changed {
 				t.Fatal("constant bounds or alignment proof did not select exactly the admitted cases")
 			}
 
