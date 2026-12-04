@@ -35,6 +35,9 @@ func fixedSharedHostLoopModule(trap bool) []byte {
 }
 
 func TestFixedSharedHostSegmentsTrapAfterCallback(t *testing.T) {
+	if !SupportedFeatures().IsEnabled(CoreFeatureThreads) {
+		t.Skip("requires WebAssembly threads")
+	}
 	cfg := NewRuntimeConfig().WithFeature(CoreFeatureThreads, true).WithBoundsChecks(BoundsChecksExplicit)
 	c, err := Compile(cfg, fixedSharedHostLoopModule(true))
 	if err != nil {

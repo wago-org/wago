@@ -355,6 +355,11 @@ func (c *Collector) discardNativeLargeArrayAllocation() {
 // PrepareNativeAllocation.
 func (c *Collector) PrepareNativeStructHandles() bool { return c.PrepareNativeStructAllocation(16) }
 
+// NativeAllocationReservationCounts returns the sizes of the current native allocation reservations.
+func (c *Collector) NativeAllocationReservationCounts() (structs, largeArrays uint32) {
+	return c.nativeStructAlloc.Count, c.nativeLargeArrayAlloc.Count
+}
+
 // CancelNativeAllocationBatch invalidates unpublished native identities and
 // returns an unused top chunk before a Go allocation slow path.
 func (c *Collector) CancelNativeAllocationBatch() {
