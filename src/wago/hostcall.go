@@ -127,10 +127,6 @@ func sameInvocationReentryScope(id invocationID) *SameInvocationReentryScope {
 	return scope
 }
 
-func sameInvocationReentryActive(id invocationID) bool {
-	return sameInvocationReentryScope(id) != nil
-}
-
 // InvokeFromHost invokes an export while caller is an active synchronous host
 // callback. The HostModule carries an unforgeable, callback-scoped invocation
 // identity. If that call chain re-enters a parked Instance, Wago supplies an
