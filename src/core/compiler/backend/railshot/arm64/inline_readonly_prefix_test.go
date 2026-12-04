@@ -6,6 +6,7 @@ import (
 	"errors"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	rt "github.com/wago-org/wago/src/core/runtime"
+	"slices"
 	"testing"
 )
 
@@ -85,10 +86,10 @@ func TestInlineReadonlyPrefixKeepsArenaNodesAndOrder(t *testing.T) {
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: 13})
 	}
 	f.setDepthTypes([]machineType{mtI32, mtI64})
-	results := append([]*elem(nil), f.rootsBottomToTop()...)
+	results := slices.Clone(f.rootsBottomToTop())
 	f.restoreInlineReadonlyPrefix(prefix)
 	roots := f.rootsBottomToTop()
-	if len(roots) != 4 || roots[0] != first || roots[1] != second || roots[2] != results[0] || roots[3] != results[1] {
+	if len(roots) != 4 || f.s.node(roots[0]) != first || f.s.node(roots[1]) != second || roots[2] != results[0] || roots[3] != results[1] {
 		t.Fatal("restoration lost caller nodes or reordered results")
 	}
 	if first.st.kind != stLocalReg || first.st.reg != X19 || second.st.cval != 7 {

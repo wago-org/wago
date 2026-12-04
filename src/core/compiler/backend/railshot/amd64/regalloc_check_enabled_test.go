@@ -24,8 +24,8 @@ func requireAllocationFailure(t *testing.T, part string, action func()) {
 
 func TestRegallocCheckRejectsWrongReloadDespiteMatchingOwner(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack()}
-	a := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 3})
-	b := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 4})
+	a := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 3})
+	b := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 4})
 	f.checkBeginFlush([]*elem{a, b})
 	// Model the bug at the machine-effect seam: metadata names a, but the load
 	// reads b's slot. Matching allocator ownership must not bless that value.
@@ -38,7 +38,7 @@ func TestRegallocCheckRejectsWrongReloadDespiteMatchingOwner(t *testing.T) {
 func TestRegallocCheckRejectsCanonicalOverwrite(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack()}
 	a := f.pushReg(R8, mtI64)
-	b := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 0})
+	b := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 0})
 	f.checkBeginFlush([]*elem{a, b})
 	// The old canonicalization family wrote an earlier root over a later root's
 	// spill. Neither root's allocator metadata changes at this machine store.

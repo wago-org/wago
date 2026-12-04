@@ -38,9 +38,11 @@ tinygo_build() {
   local tags="$1"
   local output="$2"
   local package="$3"
+  local collector
+  collector=$(bash "$(dirname "${BASH_SOURCE[0]}")/tinygo-collector.sh" "$GOOS" "$GOARCH")
   local -a args=(
     build -scheduler="${TINYGO_SCHEDULER:-tasks}" -stack-size="${TINYGO_STACK_SIZE:-256KB}"
-    -no-debug -opt=z -gc=conservative
+    -no-debug -opt=z "-gc=$collector"
     -ldflags "-X main.version=${WAGO_VERSION}"
   )
   if [[ -n "$tags" ]]; then

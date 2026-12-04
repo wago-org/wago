@@ -262,7 +262,7 @@ func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures,
 		sub.reset(payload)
 		switch id {
 		case secCustom:
-			err = dm.decodeDirectCustomSection(&sub)
+			err = dm.decodeDirectCustomSection(&sub, deferCodeBodies)
 		case secTable:
 			err = decodeDirectTableSection(dm, &sub)
 		case secGlobal:
@@ -314,7 +314,7 @@ func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures,
 	return dm, nil
 }
 
-func (dm *directModule) decodeDirectCustomSection(r *reader) error {
+func (dm *directModule) decodeDirectCustomSection(r *reader, borrowPayload bool) error {
 	if err := r.reserve(1, 512); err != nil {
 		return err
 	}
@@ -322,8 +322,8 @@ func (dm *directModule) decodeDirectCustomSection(r *reader) error {
 	if err != nil {
 		return err
 	}
-	// Every custom payload retains one owned byte copy. Structured decoders
-	// separately reserve their exact containers through the same parent budget.
+	// Keep the same decode budget for borrowed and owned payloads. Structured
+	// decoders reserve their containers separately.
 	if err := r.reserve(uint64(r.left()), 2); err != nil {
 		return err
 	}
@@ -351,11 +351,15 @@ func (dm *directModule) decodeDirectCustomSection(r *reader) error {
 		dm.m.BranchHints = hints
 		dm.seenBranchHints = true
 	}
-	ownedPayload := append([]byte(nil), payload...)
-	if firstName {
-		dm.m.RawNameSecPayload = ownedPayload
+	if borrowPayload && len(payload) != 0 {
+		payload = payload[:len(payload):len(payload)]
+	} else {
+		payload = append([]byte(nil), payload...)
 	}
-	dm.m.Customs = append(dm.m.Customs, CustomSec{Name: name, Data: ownedPayload})
+	if firstName {
+		dm.m.RawNameSecPayload = payload
+	}
+	dm.m.Customs = append(dm.m.Customs, CustomSec{Name: name, Data: payload})
 	return nil
 }
 
@@ -981,6 +985,22 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 	v.rd.reset(body.body)
 	r := &v.rd
 	facts := v.analysisFacts()
+	var scalarLocals []effectValue
+	var address ValType
+	if len(body.body) >= 32 {
+		var localStorage [128]effectValue
+		localLimit := uint64(32)
+		if len(body.body) >= 128 {
+			localLimit = uint64(len(localStorage))
+		}
+		scalarLocals = v.scalarRunLocals(localStorage[:min(localLimit, v.localCount)])
+		if properties, ok := v.memoryProperties(0); ok {
+			address = I32
+			if properties&externTypeAddr64 != 0 {
+				address = I64
+			}
+		}
+	}
 	if facts != nil {
 		for {
 			if len(v.ctrls) == 0 {
@@ -991,6 +1011,9 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 			}
 			// Immediate-free scalar operations need neither a decoded instruction
 			// payload nor the general control/memory dispatcher.
+			if scalarLocals != nil {
+				v.stepScalarRun(r, scalarLocals, address, facts)
+			}
 			if r.pos < len(r.data) {
 				opcode := r.data[r.pos]
 				if opcode >= 0x20 && opcode <= 0x24 || opcode >= 0x41 && opcode <= 0x44 {
@@ -1013,18 +1036,16 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 					if err = v.stepDirectMemory(kind, arg); err != nil {
 						return err
 					}
-					facts.Flags |= validatedNonAtomicMemory
+					facts.observe(kind)
 					continue
 				}
 				if opcode >= 0x45 && opcode <= lastDirectNumericOpcode {
 					r.pos++
-					kind := simpleOpcode[opcode]
+					kind := immediateFreeOpcode(opcode)
 					if err := v.stepDirectNumeric(kind); err != nil {
 						return err
 					}
-					if buildfeatures.SignExtensionOps != 0 && isSignExtensionOpcode(opcode) {
-						facts.Flags |= ValidatedFuncUsesSignExtension
-					}
+					facts.observe(kind)
 					continue
 				}
 				if opcode == 0x05 || opcode >= 0x0b && opcode <= 0x0d {
@@ -1034,7 +1055,7 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 						return err
 					}
 					if kind != InstrInvalid {
-						facts.Flags |= ValidatedFuncHasControl
+						facts.observe(kind)
 					}
 					continue
 				}
@@ -1044,11 +1065,7 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 					if err != nil {
 						return err
 					}
-					if kind == InstrCall {
-						facts.Flags |= ValidatedFuncHasDirectCall | ValidatedFuncMayCollect
-					} else {
-						facts.observe(kind)
-					}
+					facts.observe(kind)
 					continue
 				}
 			}
@@ -1072,6 +1089,9 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 			}
 			return nil
 		}
+		if scalarLocals != nil {
+			v.stepScalarRun(r, scalarLocals, address, facts)
+		}
 		if r.pos < len(r.data) {
 			opcode := r.data[r.pos]
 			if opcode >= 0x20 && opcode <= 0x24 || opcode >= 0x41 && opcode <= 0x44 {
@@ -1094,7 +1114,7 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 			}
 			if opcode >= 0x45 && opcode <= lastDirectNumericOpcode {
 				r.pos++
-				if err := v.stepDirectNumeric(simpleOpcode[opcode]); err != nil {
+				if err := v.stepDirectNumeric(immediateFreeOpcode(opcode)); err != nil {
 					return err
 				}
 				continue
@@ -1185,21 +1205,24 @@ func (v *funcValidator) decodeDirectOp(r *reader, widths memargWidths, multiMemo
 		*out = directOp{}
 		return err
 	}
-	if buildfeatures.SignExtensionOps == 0 && isSignExtensionOpcode(op) {
+	if feature := disabledOpcodeFeature(op); feature != "" {
 		*out = directOp{}
-		return disabledInstruction("sign-extension-ops", r.off()-1)
+		return disabledInstruction(feature, r.off()-1)
 	}
-	if buildfeatures.ExceptionHandling == 0 && op == 0x0a {
-		*out = directOp{}
-		return disabledInstruction("exception-handling", r.off()-1)
-	}
-	if !buildfeatures.ReferenceSignatures && op == 0xd1 {
-		*out = directOp{}
-		return disabledInstruction("reference-types", r.off()-1)
-	}
-	if k := simpleOpcode[op]; k != InstrInvalid {
-		*out = directOp{kind: directInstr, instr: Instruction{Kind: k}}
-		return nil
+	if spec := opcodeTable[op]; spec != 0 {
+		kind := spec.kind()
+		var in Instruction
+		var err error
+		switch spec.shape() {
+		case oneIndexOpcode:
+			in, err = indexInst(r, kind)
+		case twoIndexOpcode:
+			in, err = twoIndexInst(r, kind)
+		default:
+			in.Kind = kind
+		}
+		*out = directOp{kind: directInstr, instr: in}
+		return err
 	}
 	switch op {
 	case 0x02, 0x03, 0x04:
@@ -1219,25 +1242,9 @@ func (v *funcValidator) decodeDirectOp(r *reader, widths memargWidths, multiMemo
 	case 0x05:
 		*out = directOp{kind: directElse}
 		return nil
-	case 0x08:
-		if buildfeatures.ExceptionHandling == 0 {
-			*out = directOp{}
-			return disabledInstruction("exception-handling", r.off()-1)
-		}
-		in, err := indexInst(r, InstrThrow)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
 	case 0x0b:
 		*out = directOp{kind: directEnd}
 		return nil
-	case 0x0c:
-		in, err := indexInst(r, InstrBr)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x0d:
-		in, err := indexInst(r, InstrBrIf)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
 	case 0x0e:
 		labels, err := v.readDirectBranchLabels(r)
 		if err != nil {
@@ -1247,10 +1254,6 @@ func (v *funcValidator) decodeDirectOp(r *reader, widths memargWidths, multiMemo
 		def, err := r.u32()
 		v.opExt = instrExt{Indices: labels}
 		*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrBrTable, Index: def, ext: &v.opExt}}
-		return err
-	case 0x10, 0x11, 0x12, 0x13, 0x14, 0x15:
-		in, err := decodeCallInstruction(r, op)
-		*out = directOp{kind: directInstr, instr: in}
 		return err
 	case 0x1c:
 		vts, err := decodeResultType(r)
@@ -1269,42 +1272,6 @@ func (v *funcValidator) decodeDirectOp(r *reader, widths memargWidths, multiMemo
 		}
 		*out = directOp{kind: directTryTable, blockType: bt, catches: catches}
 		return nil
-	case 0x20:
-		in, err := indexInst(r, InstrLocalGet)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x21:
-		in, err := indexInst(r, InstrLocalSet)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x22:
-		in, err := indexInst(r, InstrLocalTee)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x23:
-		in, err := indexInst(r, InstrGlobalGet)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x24:
-		in, err := indexInst(r, InstrGlobalSet)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x25:
-		if !buildfeatures.ReferenceSignatures {
-			*out = directOp{}
-			return disabledInstruction("reference-types", r.off()-1)
-		}
-		in, err := indexInst(r, InstrTableGet)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0x26:
-		if !buildfeatures.ReferenceSignatures {
-			*out = directOp{}
-			return disabledInstruction("reference-types", r.off()-1)
-		}
-		in, err := indexInst(r, InstrTableSet)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
 	case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e:
 		ma, err := decodeMemArgWithWidths(r, widths)
 		v.opExt = instrExt{MemArg: ma}
@@ -1339,14 +1306,6 @@ func (v *funcValidator) decodeDirectOp(r *reader, widths memargWidths, multiMemo
 		v.opExt = instrExt{RefType: rt}
 		*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrRefNull, ext: &v.opExt}}
 		return err
-	case 0xd2:
-		if !buildfeatures.ReferenceSignatures {
-			*out = directOp{}
-			return disabledInstruction("reference-types", r.off()-1)
-		}
-		in, err := indexInst(r, InstrRefFunc)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
 	case 0xd3:
 		if buildfeatures.GC == 0 {
 			*out = directOp{}
@@ -1361,22 +1320,6 @@ func (v *funcValidator) decodeDirectOp(r *reader, widths memargWidths, multiMemo
 		}
 		*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrRefAsNonNull}}
 		return nil
-	case 0xd5:
-		if buildfeatures.TypedFunctionReferences == 0 {
-			*out = directOp{}
-			return disabledInstruction("typed-function-references", r.off()-1)
-		}
-		in, err := indexInst(r, InstrBrOnNull)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
-	case 0xd6:
-		if buildfeatures.TypedFunctionReferences == 0 {
-			*out = directOp{}
-			return disabledInstruction("typed-function-references", r.off()-1)
-		}
-		in, err := indexInst(r, InstrBrOnNonNull)
-		*out = directOp{kind: directInstr, instr: in}
-		return err
 	case 0xfb:
 		if buildfeatures.GC == 0 {
 			return disabledInstruction("gc", r.off()-1)
@@ -1523,7 +1466,7 @@ func (v *funcValidator) directEnd() error {
 // popping and pushing the same backing slice. The ordinary path retains exact
 // error order and polymorphic-stack handling for underflow and mismatched types.
 func (v *funcValidator) stepDirectNumeric(kind InstrKind) error {
-	effect := opEffects[kind]
+	effect := opEffectFor(kind)
 	input := effect.a.valType()
 	output := input
 	operands := 1
@@ -1578,11 +1521,18 @@ func (v *funcValidator) stepDirectScalarImmediate(r *reader, opcode byte) (Instr
 		case 0x22:
 			kind = InstrLocalTee
 		}
-		index, e := r.u32()
+		if r.pos < len(r.data) {
+			index := r.data[r.pos]
+			if index < 0x80 {
+				r.pos++
+				return kind, v.stepLocalIndex(kind, uint32(index))
+			}
+		}
+		index, e := r.leb(false, 32)
 		if e != nil {
 			return kind, e
 		}
-		return kind, v.stepLocalIndex(kind, index)
+		return kind, v.stepLocalIndex(kind, uint32(index))
 	case 0x23, 0x24:
 		kind = InstrGlobalGet
 		if opcode == 0x24 {
@@ -1593,12 +1543,20 @@ func (v *funcValidator) stepDirectScalarImmediate(r *reader, opcode byte) (Instr
 			return kind, e
 		}
 		return kind, v.step(&Instruction{Kind: kind, Index: index})
-	case 0x41:
+	case 0x41, 0x42:
 		kind, typ = InstrI32Const, I32
-		_, err = r.i32()
-	case 0x42:
-		kind, typ = InstrI64Const, I64
-		_, err = r.i64()
+		width := uint32(32)
+		if opcode == 0x42 {
+			kind, typ = InstrI64Const, I64
+			width = 64
+		}
+		// The validator needs the type, so one-byte constants need no
+		// decoded or sign-extended value.
+		if r.pos < len(r.data) && r.data[r.pos] < 0x80 {
+			r.pos++
+		} else {
+			_, err = r.leb(true, width)
+		}
 	case 0x43:
 		kind, typ = InstrF32Const, F32
 		_, err = r.le32()
@@ -1615,7 +1573,7 @@ func (v *funcValidator) stepDirectScalarImmediate(r *reader, opcode byte) (Instr
 // stepDirectMemory preserves the ordinary memory/type check order while
 // replacing a load's address in place or consuming a store's two operands.
 func (v *funcValidator) stepDirectMemory(kind InstrKind, arg MemArg) error {
-	effect := opEffects[kind]
+	effect := opEffectFor(kind)
 	address, err := v.checkMemArg(arg, uint32(effect.align))
 	if err != nil {
 		return err
@@ -1648,6 +1606,8 @@ func (v *funcValidator) stepDirectMemory(kind InstrKind, arg MemArg) error {
 // code body, leaving its instruction syntax to the mandatory subsequent
 // ValidateModule call. Unlike DecodeModule, this is not a standalone syntax
 // checker. It is the first half of the compiler's fused decode/validate path.
+// Raw bodies and custom section payloads may borrow data. Keep it immutable
+// while using the returned module.
 func DecodeModuleForValidationWithFeatures(data []byte, features ValidationFeatures) (*Module, error) {
 	return (*CompilerDecodeScratch)(nil).DecodeForValidation(data, features)
 }
@@ -1694,6 +1654,52 @@ func (s *CompilerDecodeScratch) DecodeForValidation(data []byte, features Valida
 	return &dm.m, nil
 }
 
+// Compiler local declarations contain no pointers. Allocate neighboring
+// functions' short run vectors from the same backing array and expose only
+// each function's own capacity. Larger vectors retain bounded growth.
+type compilerLocalRuns struct {
+	free []LocalRun
+	hint int
+}
+
+func (s *compilerLocalRuns) decode(r *reader) (Locals, error) {
+	count, err := r.u32()
+	if err != nil {
+		return Locals{}, err
+	}
+	if err = reserveDecodedSlice[LocalRun](r, count); err != nil {
+		return Locals{}, err
+	}
+	capacity := boundedVecCap(count, r.left())
+	var runs []LocalRun
+	packed := capacity != 0 && capacity <= s.hint && uint32(capacity) == count
+	if packed {
+		if capacity > len(s.free) {
+			s.free = make([]LocalRun, s.hint)
+		}
+		runs = s.free[:0:capacity]
+	} else {
+		runs = make([]LocalRun, 0, capacity)
+	}
+	var total uint64
+	for i := uint32(0); i < count; i++ {
+		run, err := decodeLocalRun(r, &total)
+		if err != nil {
+			return Locals{}, err
+		}
+		if n := len(runs); n != 0 && runs[n-1].Type == run.Type {
+			runs[n-1].Count += run.Count // The complete count was checked during decoding.
+		} else {
+			runs = append(runs, run)
+		}
+	}
+	if packed {
+		s.free = s.free[len(runs):]
+		runs = runs[:len(runs):len(runs)]
+	}
+	return Locals{Runs: runs}, nil
+}
+
 func decodePendingCodeSection(r *reader, reuse []Func) ([]Func, error) {
 	count, err := r.u32()
 	if err != nil {
@@ -1720,6 +1726,7 @@ func decodePendingCodeSection(r *reader, reuse []Func) ([]Func, error) {
 		return nil, err
 	}
 	sub := reader{budget: r.budget}
+	localRuns := compilerLocalRuns{hint: min(capacity, 32)}
 	for i := uint32(0); i < count; i++ {
 		size, err := r.u32()
 		if err != nil {
@@ -1731,12 +1738,9 @@ func decodePendingCodeSection(r *reader, reuse []Func) ([]Func, error) {
 		}
 		start := r.off() - len(body)
 		sub.reset(body)
-		locals, err := decodeLocals(&sub)
+		locals, err := localRuns.decode(&sub)
 		if err != nil {
 			return nil, rebaseDecodeError(err, start)
-		}
-		if len(locals.Runs) > 1 {
-			locals.Runs = coalesceCompilerLocalRuns(locals.Runs)
 		}
 		declarations := sub.off()
 		if !sub.has() {
@@ -1795,16 +1799,3 @@ func (v *funcValidator) stepDirectCallImmediate(r *reader, opcode byte) (InstrKi
 // coalesceCompilerLocalRuns gives the compiler a compact local declaration
 // view while LocalDeclBytes continues to identify the original wire offset.
 // Zero-count declarations remain present: their types still need validation.
-func coalesceCompilerLocalRuns(runs []LocalRun) []LocalRun {
-	at := 0
-	for _, run := range runs {
-		if at != 0 && runs[at-1].Type == run.Type {
-			runs[at-1].Count += run.Count // decodeLocals already checked the complete sum.
-		} else {
-			runs[at] = run
-			at++
-		}
-	}
-	clear(runs[at:])
-	return runs[:at]
-}

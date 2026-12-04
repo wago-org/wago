@@ -12,6 +12,14 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
   by each compiled image.
 - Reduce the size of the standard and minimal runtime binaries shipped with
   Wago.
+- Reduce compilation churn with compact validation tables, reused ARM64 operand
+  storage, and deferred native-code mapping. Add a reproducible Linux ARM64
+  benchmark preset for measuring peak RSS through compilation and execution.
+
+- Extend compact operand storage and compiler scratch reuse to AMD64 and
+  RISC-V. On Linux RISC-V, emit large native-code images into file-backed
+  mappings and reuse those mappings at first execution.
+- Use precise garbage collection for managed TinyGo builds on Linux AMD64.
 
 - Speed up eligible ARM64 search loops with guard-page bounds checks by
   unrolling conditional backedges.

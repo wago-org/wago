@@ -81,7 +81,10 @@ func (f *fn) emitInstructionRecipe(custom railcore.CustomInstruction, ft *wasm.C
 		// Snapshotting an argument can trap before an earlier deferred stack
 		// value. Resolve pending traps in bytecode order before visiting arguments.
 		f.materializePendingTraps()
-		args = append([]*elem(nil), roots[len(roots)-len(ft.Params):]...)
+		args = make([]*elem, len(ft.Params))
+		for i, id := range roots[len(roots)-len(ft.Params):] {
+			args[i] = f.s.node(id)
+		}
 		argSlots = make([]int, len(args))
 		for i, arg := range args {
 			f.materialize(arg)
@@ -121,7 +124,7 @@ func (f *fn) emitInstructionRecipe(custom railcore.CustomInstruction, ft *wasm.C
 			if n.Input < 0 || n.Input >= len(argSlots) {
 				return fmt.Errorf("custom instruction input %d out of range", n.Input)
 			}
-			f.pushValue(storage{kind: stSlot, typ: mtI32, slot: uint32(argSlots[n.Input])})
+			f.pushValue(storage{kind: stSlot, typ: mtI32, aux: uint32(argSlots[n.Input])})
 			maskTop(n.Width)
 			return nil
 		case railcore.CustomInstructionConst:

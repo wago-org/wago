@@ -81,15 +81,16 @@ var tailSlotSinkARM64 int
 func BenchmarkTailArgumentSlotPlanningARM64(b *testing.B) {
 	for _, prefix := range []int{0, 32, 8192} {
 		b.Run(fmt.Sprintf("prefix=%d", prefix), func(b *testing.B) {
-			nodes := make([]elem, prefix+16)
-			roots := make([]*elem, len(nodes))
-			for i := range nodes {
+			f := fn{s: newStackWithCap(prefix + 17)}
+			roots := make([]nodeID, prefix+16)
+			for i := range roots {
 				typ := mtI64
 				if i < prefix && i%3 == 0 {
 					typ = mtV128
 				}
-				nodes[i].st = storage{kind: stConst, typ: typ}
-				roots[i] = &nodes[i]
+				id, node := f.s.alloc()
+				node.st = storage{kind: stConst, typ: typ}
+				roots[i] = id
 			}
 			b.ReportAllocs()
 			for _, legacy := range []bool{true, false} {
@@ -100,13 +101,13 @@ func BenchmarkTailArgumentSlotPlanningARM64(b *testing.B) {
 						if legacy {
 							types := make([]machineType, len(roots))
 							for i, root := range roots {
-								types[i] = rootMachineType(root)
+								types[i] = rootMachineType(f.s.node(root))
 							}
 							for i := 0; i < 16; i++ {
 								sum += slotOfLogicalTypes(types, prefix+i)
 							}
 						} else {
-							slot := tailArgumentStartSlot(roots, 16)
+							slot := f.tailArgumentStartSlot(roots, 16)
 							for i := 0; i < 16; i++ {
 								sum += slot
 								slot += mtI64.stackSlots()
@@ -122,19 +123,20 @@ func BenchmarkTailArgumentSlotPlanningARM64(b *testing.B) {
 
 func TestTailArgumentStartSlotMixedWidthsARM64(t *testing.T) {
 	types := []machineType{mtV128, mtI32, mtF64, mtV128, mtF32, mtI64}
-	nodes := make([]elem, len(types))
-	roots := make([]*elem, len(types))
+	f := fn{s: newStack()}
+	roots := make([]nodeID, len(types))
 	for i, typ := range types {
-		nodes[i].st = storage{kind: stConst, typ: typ}
-		roots[i] = &nodes[i]
+		id, node := f.s.alloc()
+		node.st = storage{kind: stConst, typ: typ}
+		roots[i] = id
 	}
 	for params := 0; params <= len(types); params++ {
 		want := slotOfLogicalTypes(types, len(types)-params)
-		if got := tailArgumentStartSlot(roots, params); got != want {
+		if got := f.tailArgumentStartSlot(roots, params); got != want {
 			t.Fatalf("params=%d: start=%d, want %d", params, got, want)
 		}
 	}
-	if got := tailArgumentStartSlot(nil, 0); got != 0 {
+	if got := f.tailArgumentStartSlot(nil, 0); got != 0 {
 		t.Fatalf("empty start=%d", got)
 	}
 }

@@ -82,3 +82,22 @@ func TestSWARPublicImportedInitializers(t *testing.T) {
 		})
 	}
 }
+
+func TestSWARPublicDataDirectoryUsesBudget(t *testing.T) {
+	m := swarImportedInitializerModule(t)
+	for len(m.Data) < 274 {
+		m.Data = append(m.Data, wasm.Data{Mode: wasm.DataMode{Kind: wasm.DataPassive}})
+	}
+	count := uint32(len(m.Data))
+	m.DataCount = &count
+	image, err := compileSWARDecodedModuleProfile(m, emissionMode{production: true, interruptible: true}, swarModuleHosts, swarStateProfile{publicInitializers: true, publicStarts: true, exports: true, importedGlobals: true, importedMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !image.publicInitializers || len(image.data) != 0 || len(image.activeData) != 0 {
+		t.Fatal("public SWAR image retained the runtime-owned initializers")
+	}
+	if err = admitSWARDecodedBudgetReferencesLimit(m, true, true, false, false, 16*len(m.Data)-1); err == nil {
+		t.Fatal("public data directory exceeded its budget")
+	}
+}

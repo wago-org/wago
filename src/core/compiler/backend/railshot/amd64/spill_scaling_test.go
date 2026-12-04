@@ -31,8 +31,8 @@ func TestLiveSpillExtentReclaimsSlots(t *testing.T) {
 		t.Fatal("unexpected scratch size")
 	}
 	f := fn{s: newStackWithCap(16)}
-	a := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 2})
-	v := f.pushValue(storage{kind: stSlot, typ: mtV128, slot: 8})
+	a := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 2})
+	v := f.pushValue(storage{kind: stSlot, typ: mtV128, aux: 8})
 	if got := f.curSpillSlot(); got != 10 {
 		t.Fatalf("vector extent=%d", got)
 	}
@@ -56,7 +56,7 @@ func TestLiveSpillExtentReclaimsSlots(t *testing.T) {
 	if got := f.curSpillSlot(); got != 0 {
 		t.Fatalf("removed slot extent=%d", got)
 	}
-	f.replaceStorage(a, storage{kind: stSlot, typ: mtI64, slot: 4})
+	f.replaceStorage(a, storage{kind: stSlot, typ: mtI64, aux: 4})
 	if got := f.curSpillSlot(); got != 5 {
 		t.Fatalf("replacement extent=%d", got)
 	}
@@ -68,7 +68,7 @@ func TestLiveSpillExtentReclaimsSlots(t *testing.T) {
 
 func TestLiveSpillCacheStackRebuild(t *testing.T) {
 	f := fn{s: newStackWithCap(16)}
-	f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 9})
+	f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 9})
 	old := f.pushReg(R8, mtI64)
 	if f.s.firstUnspilled() != old {
 		t.Fatal("missing original victim")

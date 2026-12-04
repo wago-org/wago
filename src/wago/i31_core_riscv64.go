@@ -38,6 +38,7 @@ var rv64I31OfficialGlobalInitializerCodeDigest = [sha256.Size]byte{0xaa, 0x0b, 0
 var rv64I31OfficialAnyGlobalCodeDigest = [sha256.Size]byte{0xe1, 0xcc, 0x81, 0x73, 0x72, 0x8a, 0xfe, 0xa4, 0xb3, 0x52, 0x20, 0x6c, 0xa0, 0x67, 0x3c, 0xf2, 0xa8, 0xca, 0xc3, 0x70, 0x7f, 0x57, 0x52, 0x6b, 0x87, 0xad, 0x22, 0xb3, 0x06, 0xc6, 0xfc, 0x2d}
 var rv64I31OfficialAnyTableCodeDigest = [sha256.Size]byte{0x55, 0xb9, 0xc0, 0x28, 0x2a, 0x13, 0xbf, 0xc3, 0x59, 0xf9, 0xdf, 0x20, 0xf9, 0x6a, 0x2c, 0xb3, 0x77, 0x1d, 0x7a, 0xba, 0xb0, 0x65, 0xdd, 0x47, 0x47, 0x32, 0x36, 0x1a, 0x17, 0xad, 0xa6, 0x81}
 var rv64I31OfficialRefTestCodeDigest = [sha256.Size]byte{0x26, 0xe0, 0x8e, 0xf3, 0x90, 0xe5, 0x32, 0x53, 0x68, 0x07, 0xef, 0x9e, 0x58, 0xa2, 0xd8, 0x07, 0xc5, 0xd2, 0x30, 0x88, 0x21, 0xc0, 0x47, 0x5a, 0x10, 0x09, 0xd6, 0x8d, 0x80, 0x56, 0xc5, 0x24}
+var rv64I31OfficialRefTestTapeCodeDigest = [sha256.Size]byte{0x72, 0x5b, 0xe7, 0x99, 0x40, 0xd7, 0x4e, 0xe2, 0xc2, 0xce, 0xeb, 0xce, 0x85, 0x0c, 0x32, 0xf0, 0xf6, 0x31, 0x63, 0x6d, 0x0d, 0xf6, 0xd3, 0x62, 0x12, 0xb5, 0x09, 0x98, 0xa6, 0xc7, 0xe4, 0x48}
 var rv64I31RefEqPilotCodeDigest = [sha256.Size]byte{0x35, 0xa6, 0xd7, 0xcf, 0x47, 0xfe, 0xec, 0xb8, 0x28, 0x37, 0xbd, 0xfd, 0x50, 0x1c, 0xbd, 0x67, 0xa8, 0x73, 0xe2, 0xab, 0xb3, 0xc6, 0xd0, 0x10, 0xa9, 0xa1, 0xb0, 0xda, 0x3e, 0x33, 0xe9, 0x23}
 
 // rv64I31Core is the retained-artifact counterpart of the nine exact source
@@ -95,9 +96,11 @@ func rv64I31ExecutionProduct(c *Compiled) uint16 {
 		if rv64LegacyI31ProductMaskForImage&rv64LegacyI31OfficialAnyTable != 0 && sha256.Sum256(c.code) == rv64I31OfficialAnyTableCodeDigest {
 			return rv64LegacyI31OfficialAnyTable
 		}
-	case 5024:
-		if rv64LegacyI31ProductMaskForImage&rv64LegacyI31OfficialRefTest != 0 && sha256.Sum256(c.code) == rv64I31OfficialRefTestCodeDigest {
-			return rv64LegacyI31OfficialRefTest
+	case 4984, 5024:
+		if rv64LegacyI31ProductMaskForImage&rv64LegacyI31OfficialRefTest != 0 {
+			if _, ok := rv64I31OfficialRefTestImage(c.code); ok {
+				return rv64LegacyI31OfficialRefTest
+			}
 		}
 	case 2436:
 		if rv64LegacyI31ProductMaskForImage&rv64LegacyI31RefEqPilot != 0 && sha256.Sum256(c.code) == rv64I31RefEqPilotCodeDigest {
@@ -260,9 +263,21 @@ func rv64I31OfficialRefTest(c *Compiled) bool {
 	}
 	product, staged := c.stagedGCI31Product(), c.stagedFeatures()
 	productWitness := product == stagedGCI31ProductRefTest && staged == CoreFeatureTypedFunctionReferences|CoreFeatureGC || product == stagedGCI31ProductCore && staged == CoreFeatureGC
-	wantEntry := []int{0, 688, 1376, 2112, 2848, 3584, 4304}
-	return c.requiredFeatures == CoreFeatureReferenceTypes|CoreFeatureGC && c.requiredAMD64Features == 0 && productWitness &&
-		slices.Equal(c.Entry, wantEntry) && slices.Equal(c.InternalEntry, wantEntry) && len(c.code) == 5024 && sha256.Sum256(c.code) == rv64I31OfficialRefTestCodeDigest
+	wantEntry, exactImage := rv64I31OfficialRefTestImage(c.code)
+	return c.requiredFeatures == CoreFeatureReferenceTypes|CoreFeatureGC && c.requiredAMD64Features == 0 && productWitness && exactImage &&
+		slices.Equal(c.Entry, wantEntry[:]) && slices.Equal(c.InternalEntry, wantEntry[:])
+}
+
+// The entry directory must match the exact retained code variant.
+func rv64I31OfficialRefTestImage(code []byte) ([7]int, bool) {
+	switch len(code) {
+	case 4984:
+		return [7]int{0, 672, 1344, 2080, 2816, 3552, 4272}, sha256.Sum256(code) == rv64I31OfficialRefTestTapeCodeDigest
+	case 5024:
+		return [7]int{0, 688, 1376, 2112, 2848, 3584, 4304}, sha256.Sum256(code) == rv64I31OfficialRefTestCodeDigest
+	default:
+		return [7]int{}, false
+	}
 }
 
 func rv64I31OfficialAnyGlobal(c *Compiled) bool {

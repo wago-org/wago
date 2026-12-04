@@ -30,6 +30,7 @@ type CodeBuffer struct {
 	// A failed growth retirement can leave both mappings owned. The buffer
 	// rejects further use and Close retries their release independently.
 	retired []byte
+	file    *codeStagingFile
 	ops     *codeBufferOps
 }
 
@@ -44,6 +45,9 @@ type codeBufferOps struct {
 func (b *CodeBuffer) mapRW(n int) ([]byte, error) {
 	if b.ops != nil && b.ops.mapRW != nil {
 		return b.ops.mapRW(n)
+	}
+	if b.file != nil {
+		return b.file.mapCode(n)
 	}
 	if b.staging {
 		return mmapRW(n)
@@ -78,6 +82,35 @@ func NewHeapCodeBuffer(capacity int) (*CodeBuffer, error) {
 	return &CodeBuffer{mem: make([]byte, capacity), heap: true}, nil
 }
 
+// NewDeferredCompilerCodeBuffer picks storage for a serial compiler image.
+// Small images stay on the heap. File-backed staging allows large sources to
+// retire emitted pages while retaining their bytes for relocations.
+func NewDeferredCompilerCodeBuffer(capacity, bodyBytes, functions int, mapped bool) (*CodeBuffer, error) {
+	minMapped := 256 << 10
+	if functions >= 16 {
+		minMapped = 64 << 10
+	}
+	if mapped && ((capacity >= minMapped && capacity <= 8<<20) || capacity >= 64<<20) {
+		stagingCapacity := capacity
+		if capacity >= 64<<20 {
+			// Committing on write makes room for an underestimated large image
+			// without copying output that has already been emitted.
+			const maxInt = int(^uint(0) >> 1)
+			stagingCapacity += min(capacity/4, maxInt-capacity)
+		}
+		var image *CodeBuffer
+		if bodyBytes >= 64<<10 {
+			image, _ = NewReclaimableStagingCodeBuffer(stagingCapacity)
+		} else {
+			image, _ = NewStagingCodeBuffer(stagingCapacity)
+		}
+		if image != nil {
+			return image, nil
+		}
+	}
+	return NewHeapCodeBuffer(capacity)
+}
+
 // NewStagingCodeBuffer reserves non-executable working storage for a deferred
 // code image. The caller must copy the completed bytes into executable storage.
 func NewStagingCodeBuffer(capacity int) (*CodeBuffer, error) {
@@ -89,6 +122,35 @@ func NewStagingCodeBuffer(capacity int) (*CodeBuffer, error) {
 		return nil, err
 	}
 	return &CodeBuffer{mem: mem, staging: true}, nil
+}
+
+// NewReclaimableStagingCodeBuffer stages large images in an owned file when
+// the platform can later seal that mapping executable. Ordinary staging is
+// the fallback when file-backed executable mappings are unavailable.
+func NewReclaimableStagingCodeBuffer(capacity int) (*CodeBuffer, error) {
+	if capacity < 0 {
+		return NewStagingCodeBuffer(capacity)
+	}
+	if file, mem := newCodeStagingFile(capacity); file != nil {
+		return &CodeBuffer{mem: mem, staging: true, file: file}, nil
+	}
+	return NewStagingCodeBuffer(capacity)
+}
+
+// ReclaimStagingPrefix retires old, committed staging pages while keeping a
+// window for adjacent function finalization. The file preserves all bytes
+// for relocation, diagnostics, and executable mapping.
+func (b *CodeBuffer) ReclaimStagingPrefix() {
+	if codeStagingFileSupported && b.file != nil {
+		b.file.reclaimPrefix(b.mem, b.n)
+	}
+}
+
+// ReclaimStagingImage also retires pages repopulated by final relocation.
+func (b *CodeBuffer) ReclaimStagingImage() {
+	if codeStagingFileSupported && b.file != nil {
+		b.file.reclaimImage(b.mem, b.n)
+	}
 }
 
 // IsStaging reports whether the mapping owns deferred, non-executable code.
@@ -296,6 +358,7 @@ func (b *CodeBuffer) Take() ([]byte, uintptr, error) {
 		return nil, 0, fmt.Errorf("jit: heap code buffer has no mapping")
 	}
 	mem, base := b.mem, b.Base()
+	b.closeStagingFile()
 	b.mem = nil
 	b.n = 0
 	b.closed = true
@@ -332,6 +395,7 @@ func (b *CodeBuffer) Close() error {
 	}
 	b.n = 0
 	b.closed = true
+	b.closeStagingFile()
 	if b.heap {
 		b.mem = nil
 		return nil
@@ -345,6 +409,13 @@ func (b *CodeBuffer) Close() error {
 		b.retired = nil
 	}
 	return errors.Join(currentErr, retiredErr)
+}
+
+func (b *CodeBuffer) closeStagingFile() {
+	if b.file != nil {
+		b.file.close()
+		b.file = nil
+	}
 }
 
 func (b *CodeBuffer) grow(extra int) error {
@@ -382,8 +453,10 @@ func (b *CodeBuffer) growPreserving(extra, preserveEnd int) error {
 			return err
 		}
 	}
-	// An append source can include writable mapping bytes beyond the image.
-	copy(mem, b.mem[:max(b.n, preserveEnd)])
+	if b.file == nil {
+		// An append source can include writable bytes beyond the image.
+		copy(mem, b.mem[:max(b.n, preserveEnd)])
+	}
 	old := b.mem
 	b.mem = mem
 	if b.heap {

@@ -43,7 +43,7 @@ func TestFixedArraySpillResultRoot(t *testing.T) {
 				t.Fatal(err)
 			}
 			roots := f.rootsBottomToTop()
-			if len(roots) != 2 || roots[0].st.hasGCRoot() || !roots[1].st.hasGCRoot() {
+			if len(roots) != 2 || f.s.node(roots[0]).st.hasGCRoot() || !f.s.node(roots[1]).st.hasGCRoot() {
 				t.Fatal("fixed-array lowering lost its result root")
 			}
 			f.pushValue(storage{kind: stConst, typ: mtI32})

@@ -38,7 +38,7 @@ func TestColdLoopPairProofAndSourcePermutation(t *testing.T) {
 		words := append([]uint32{}, base...)
 		f.reserved, f.pinned = 0, 0
 		f.pinnedLocalMask = maskOf(X0, X1, X3)
-		f.regUser[X4] = nil
+		f.regUser[X4] = nilNodeID
 		switch variant {
 		case "word-save":
 			words[1] &= 0x7fffffff
@@ -67,7 +67,7 @@ func TestColdLoopPairProofAndSourcePermutation(t *testing.T) {
 		case "pinned-temp":
 			f.pinnedLocalMask = f.pinnedLocalMask.add(X4)
 		case "owned-temp":
-			f.regUser[X4] = &elem{}
+			f.regUser[X4] = sentinelNodeID
 		case "unpinned-a":
 			f.pinnedLocalMask = f.pinnedLocalMask.remove(X0)
 		case "fixed-scratch":

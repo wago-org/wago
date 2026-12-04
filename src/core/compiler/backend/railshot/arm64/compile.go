@@ -185,6 +185,7 @@ const (
 // fn holds the per-function code-generation state — the port's equivalent of
 // WARP's Compiler/backend working set. One is created per compiled function.
 type fn struct {
+	privateZeroFillSites    []privateZeroFillSite
 	gcHelperUses            uint64
 	atomicHelperUses        uint8
 	cacheImportDispatch     bool
@@ -312,10 +313,10 @@ type fn struct {
 	// can then keep their hot locals live across the call.
 	preserveCallerPins bool
 
-	// Register occupancy: regUser[r] is the value elem currently resident in
-	// physical register r, or nil if r is free. Only allocatable GPRs are tracked.
+	// Register occupancy: regUser[r] is the ID of the value currently resident in
+	// physical register r, or nilNodeID if r is free. Only allocatable GPRs are tracked.
 	// AArch64 has 31 GPRs (X0-X30), so the array is sized [32] (versus amd64's [16]).
-	regUser [32]*elem
+	regUser [32]nodeID
 	// intervalRegLimit is the target/mode-specific regional lease ceiling.
 	intervalRegLimit int
 	// pinned[r] marks a register temporarily protected from spilling/allocation
@@ -323,7 +324,7 @@ type fn struct {
 	pinned regMask
 
 	// Parallel V-register occupancy for float values (Phase 5).
-	fregUser         [32]*elem
+	fregUser         [32]nodeID
 	fpinned          regMask
 	fconstBacking    [maxPreloadedFloatConsts]floatConstReg
 	fconsts          []floatConstReg
@@ -433,7 +434,7 @@ type fn struct {
 	privateLocalConstN    uint8
 	privateInitializers   [4]privateConstantInitializer
 	privateInitializerN   uint8
-	guardedNonzeroDivisor *elem // one immediately guarded div/rem operand; never survives its assignment
+	guardedNonzeroDivisor nodeID // one immediately guarded div/rem operand; never survives its assignment
 
 	// Control-flow state (Phase 3).
 	ctrl                []ctrlFrame // open block/loop/if/try frames; ctrl[0] is the function frame
@@ -561,7 +562,7 @@ func (f *fn) opt(option optimization.Option) bool {
 type transient struct {
 	inlineBasePool    map[int]int
 	endsPool          [][]uint32
-	tmpRoots          []*elem
+	tmpRoots          []nodeID
 	tmpTypes          []machineType
 	tmpTypes2         []machineType
 	tmpGCRoots        []bool
@@ -650,8 +651,8 @@ func insertLocalCandidate(storage []uint16, count int, candidate uint16, scores 
 }
 
 type deferredArg struct {
+	root   nodeID
 	target Reg
-	root   *elem
 }
 
 var alignPad [32]byte
@@ -812,9 +813,7 @@ type scratch struct {
 	finalFragments          []finalizerFragment
 	reuseData               []reuseDataRange
 	noIndexedReuse          bool
-	deadHoleSites           [maxFinalizerDeletions]int
-	branchNextSites         [maxFinalizerDeletions]int
-	singleBitTests          [maxFinalizerDeletions]singleBitTestSite
+	compaction              *compactionSites
 	deadHoleN               uint8
 	branchNextN             uint8
 	singleBitTestN          uint8
@@ -822,7 +821,6 @@ type scratch struct {
 	fragmentOverflow        bool
 	hasBranchTargets        bool
 	hasPCRelative           bool
-	offsetMap               shared.OffsetMap
 	nodeScratchReserved     uint64
 	nodeScratchPeak         uint64
 	nodeScratchDiscarded    uint64
@@ -839,6 +837,23 @@ type scratch struct {
 	adapterBacklinkKnown bool
 	adapterBacklink      bool
 	transient
+}
+
+// compactionSites keeps optional size-changing rewrites out of the normal
+// compiler worker's object. Counts in scratch reset the arrays for reuse.
+type compactionSites struct {
+	deadHoles  [maxFinalizerDeletions]int
+	branches   [maxFinalizerDeletions]int
+	singleBits [maxFinalizerDeletions]singleBitTestSite
+	deletions  [maxFinalizerDeletions]shared.DeletedRange
+	offsets    shared.OffsetMap
+}
+
+func (sc *scratch) compactionStorage() *compactionSites {
+	if sc.compaction == nil {
+		sc.compaction = new(compactionSites)
+	}
+	return sc.compaction
 }
 
 // moduleNeedsAdapterBacklink reports whether functions of this module carry the
@@ -1035,7 +1050,7 @@ func releaseSerialCompileScratch(owner *compileScratchOwner) {
 }
 
 func (sc *scratch) ensureTargetStack() {
-	if len(sc.stack.chunks) != 0 {
+	if sc.stack.first != nil {
 		return
 	}
 	var arena *operandArena
@@ -1054,7 +1069,7 @@ func (sc *scratch) reserveControlFrames(capacity int) {
 	if capacity <= 0 {
 		return
 	}
-	if len(sc.stack.chunks) == 0 {
+	if sc.stack.first == nil {
 		sc.controlCap = capacity
 		return
 	}
@@ -1217,7 +1232,7 @@ func (sc *scratch) reset() {
 		clear(sc.repeatedStoreOrigins[:])
 		sc.repeatedStoreOriginsSet = false
 	}
-	if len(sc.stack.chunks) != 0 {
+	if sc.stack.first != nil {
 		sc.stack.reset()
 	}
 	sc.asm.B = sc.asm.B[:0]
@@ -1252,16 +1267,14 @@ func (sc *scratch) reset() {
 	sc.hasPCRelative = false
 }
 
-// clearNodeReferences severs scratch-owned links into operand-arena chunks before
-// finishFunction drops over-budget chunk headers. Pointer-bearing slice backings are
-// scanned to capacity by Go, so clearing only their current length would retain
-// nodes from an earlier giant function.
-func (sc *scratch) clearNodeReferences() {
+// resetOperandScratch drops scratch-owned tape IDs before a worker rewinds or
+// releases its tape. The pointer-free buffers retain capacity for reuse.
+func (sc *scratch) resetOperandScratch() {
 	clear(sc.fnState.regUser[:])
 	clear(sc.fnState.fregUser[:])
-	sc.fnState.guardedNonzeroDivisor = nil
-	clear(sc.transient.tmpRoots[:cap(sc.transient.tmpRoots)])
-	clear(sc.transient.tmpDeferred[:cap(sc.transient.tmpDeferred)])
+	sc.fnState.guardedNonzeroDivisor = nilNodeID
+	sc.transient.tmpRoots = sc.transient.tmpRoots[:0]
+	sc.transient.tmpDeferred = sc.transient.tmpDeferred[:0]
 }
 
 func (sc *scratch) finishStackFunction() {
@@ -1272,32 +1285,31 @@ func (sc *scratch) finishStackFunction() {
 	if reserved <= shared.MaxRetainedStackArenaBytes {
 		return
 	}
-	sc.clearNodeReferences()
+	sc.resetOperandScratch()
 	sc.nodeScratchDiscarded += sc.stack.finishFunction()
 }
 
 func (sc *scratch) cacheInitialStackChunk() {
-	if len(sc.stack.chunks) == 0 || cap(sc.stack.chunks[0]) != defaultStackArenaCap {
+	if cap(sc.stack.first) != defaultStackArenaCap {
 		return
 	}
-	sc.clearNodeReferences()
+	sc.resetOperandScratch()
 	sc.stack.cacheInitialChunk()
 }
 
-// finishStackWorker releases each worker-owned node chunk after a parallel
-// worker's final function. The join needs only worker code arenas and scalar
-// metadata; operand nodes cannot be reused again.
-// A process may retain one pointer-free 8 KiB initial chunk; worker-retained
+// finishStackWorker releases worker-owned node chunks after emission. Module
+// finalization needs only the emitted code and metadata.
+// A process may retain one pointer-free 6 KiB initial chunk; worker-retained
 // resource counters exclude that fixed cache.
 func (sc *scratch) finishStackWorker() {
 	sc.scalar.FinishWorker()
 
-	sc.clearNodeReferences()
+	sc.resetOperandScratch()
 	_, retained := sc.stack.nodeMemory()
 	sc.nodeScratchDiscarded += retained
 	clear(sc.stack.coldValues()[:cap(sc.stack.coldValues())])
 	sc.stack.cacheInitialChunk()
-	sc.stack.chunks = nil
+	sc.stack.first = nil
 	sc.stack.head = nil
 	sc.stack.cur = 0
 	sc.stack.mappedArena().close()
@@ -2070,8 +2082,13 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc := owner.prepare(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints, immutableTable)
 		sc.mappedOperands = mapOperands
-		if sc.mappedOperands {
-			defer sc.finishStackWorker()
+		releaseStack := sc.mappedOperands
+		if releaseStack {
+			defer func() {
+				if releaseStack {
+					sc.finishStackWorker()
+				}
+			}()
 		} else if sc.stackCap == defaultStackArenaCap {
 			defer sc.cacheInitialStackChunk()
 		}
@@ -2084,27 +2101,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		var codeBuffer *coreruntime.CodeBuffer
 		var err error
 		if opts.DeferCodeMapping {
-			// Ordinary mappings avoid TinyGo heap growth for medium images and
-			// for output reservations large enough to dominate the working set.
-			stagingMin := 256 << 10
-			if n >= 16 {
-				// More function bodies amortize the mapping cost, even when
-				// their combined code estimate is modest.
-				stagingMin = 64 << 10
-			}
-			if opts.MapDeferredCode && ((codeCap >= stagingMin && codeCap <= 8<<20) || codeCap >= 64<<20) {
-				stagingCap := codeCap
-				if codeCap >= 64<<20 {
-					// Anonymous pages are committed on write. Leave virtual space
-					// for a large underestimate and avoid copying the whole image.
-					const maxInt = int(^uint(0) >> 1)
-					stagingCap += min(codeCap/4, maxInt-codeCap)
-				}
-				codeBuffer, _ = coreruntime.NewStagingCodeBuffer(stagingCap)
-			}
-			if codeBuffer == nil {
-				codeBuffer, err = coreruntime.NewHeapCodeBuffer(codeCap)
-			}
+			codeBuffer, err = coreruntime.NewDeferredCompilerCodeBuffer(codeCap, totalBody, n, opts.MapDeferredCode)
 		} else {
 			codeBuffer, err = coreruntime.NewCodeBuffer(codeCap)
 		}
@@ -2221,10 +2218,16 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 					return nil, fmt.Errorf("arm64: grow code image: %w", err)
 				}
 			}
+			codeBuffer.ReclaimStagingPrefix()
 			if !pressureDone && opts.MemoryPressure != nil && len(codeBuffer.Bytes()) >= pressureAt {
 				pressureDone = true
 				opts.MemoryPressure()
 			}
+		}
+		ms.setNodeScratchStats(sc)
+		if releaseStack {
+			releaseStack = false
+			sc.finishStackWorker()
 		}
 		moduleOther := 0
 		if adapters != nil {
@@ -2266,7 +2269,6 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			return nil, err
 		}
 		directPreparedBounded = mergeGCReducedBounds(resolveBoundedPreparedEntries(m, directPreparedBounded, allHints, relocs, immutableTable), gcReducedBounded)
-		ms.setNodeScratchStats(sc)
 		ms.finalizeCompileResourceStats()
 		if diagnosticsEnabled && explainEnabled && ms != nil {
 			fmt.Fprint(os.Stderr, ms.String())
@@ -2278,6 +2280,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			}
 			return &a64.CompiledModule{GCHelperUses: gcHelperUses, AtomicHelperUses: atomicHelperUses, GCDeadInductionLayouts: gcDeadBatchLayouts, GCI31Inductions: gcI31Inductions, RequiresARM64LSE: requiresLSE, Code: code, Entry: entry, InternalEntry: internalEntry, DirectPrepared: directPrepared, DirectPreparedLight: directPreparedLight, DirectPreparedBounded: directPreparedBounded, PreparedIsolatedTables: immutableTable.local}, nil
 		}
+		// Keep the pages touched by relocation resident for the first call.
 		keepCodeBuffer = true
 		return &a64.CompiledModule{GCHelperUses: gcHelperUses, AtomicHelperUses: atomicHelperUses, GCDeadInductionLayouts: gcDeadBatchLayouts, GCI31Inductions: gcI31Inductions, RequiresARM64LSE: requiresLSE, Code: code, CodeImage: codeBuffer, Entry: entry, InternalEntry: internalEntry, DirectPrepared: directPrepared, DirectPreparedLight: directPreparedLight, DirectPreparedBounded: directPreparedBounded, PreparedIsolatedTables: immutableTable.local}, nil
 	}
@@ -3546,12 +3549,6 @@ func compileFunc(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, funcIdx i
 	}
 	if err == nil && sc.fnState.nativeImportRouter > 0 {
 		router := sc.fnState.nativeImportRouter
-		asm := &a64.Asm{B: code}
-		// The emitted self-edge keeps finalization from deleting the unresolved
-		// router. Disable it before every optional specialization failure path.
-		if !asm.PatchBranch19(router, router+4) {
-			return nil, nil, 0, fmt.Errorf("native import router range")
-		}
 		if len(relocs) == 0 {
 			fastScratch := newScratchWithStackCap(32)
 			fastScratch.nativeImportFast = true
@@ -3574,6 +3571,7 @@ func compileFunc(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, funcIdx i
 				combined = append(combined, fastCode...)
 				combinedAsm := &a64.Asm{B: combined}
 				if combinedAsm.PatchBranch19(router, oldLen+padding+fastInternal) {
+					router = -1
 					code = combined
 					sc.asm.B = combined
 					if diagnosticsEnabled && stats != nil {
@@ -3594,9 +3592,18 @@ func compileFunc(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, funcIdx i
 				}
 			}
 		}
+		if router >= 0 {
+			// The self-edge preserved the unresolved router during
+			// finalization. Fill its displacement once, either to the fast
+			// entry above or to the ordinary body immediately after it.
+			asm := &a64.Asm{B: code}
+			if !asm.PatchBranch19(router, router+4) {
+				return nil, nil, 0, fmt.Errorf("native import router range")
+			}
+		}
 	}
 
-	if len(sc.stack.chunks) > 1 {
+	if sc.stack.chunkCount() > 1 {
 		sc.finishStackFunction()
 	}
 	if diagnosticsEnabled && stats != nil {
@@ -3942,7 +3949,11 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	if f.compactFrameHeader {
 		f.stats.peep("frame-header-elide")
 	}
-	f.scalarSummary = f.admitScalar(c)
+	// The original body scan already saw effects and loops that the scalar
+	// tape cannot represent. There is no need to decode those bodies again.
+	if !hints.flags.has(hintHasCall | hintHasLoop | hintTouchesMemory | hintHasFloatConst | hintUsesBulkMem | hintMutatesTable) {
+		f.scalarSummary = f.admitScalar(c)
+	}
 	if f.scalarSummary.Eligible {
 		pinLocals = false
 	} else {
@@ -4294,6 +4305,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		f.collectProfileSources(0)
 	}
 	f.emitTrapStubs()
+	f.emitPrivateZeroFillStubs()
 	f.emitPhasePadding()
 	if err := f.patchFrameAdjusts(); err != nil {
 		return nil, nil, 0, err
@@ -4363,7 +4375,7 @@ func (f *fn) runBody(c *wasm.Func) error {
 	f.innermostLoop = 0
 	if f.scalarSummary.Eligible {
 		f.ctrl = f.sc.ctrl[:0]
-		return f.scalarBody(c)
+		return f.scalarBody()
 	}
 
 	sc := f.scratchState()
@@ -5457,6 +5469,7 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, ha
 		f.collectProfileSources(internalOff)
 	}
 	f.emitTrapStubs()
+	f.emitPrivateZeroFillStubs()
 	f.emitPhasePadding()
 
 	f.elideRegisterOnlyFrame()

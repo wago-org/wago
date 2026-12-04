@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -20,6 +21,21 @@ func TestWindowsUsesWagoHome(t *testing.T) {
 	t.Setenv("HOME", "")
 	if userHome, err := os.UserHomeDir(); err == nil && userHome != "" && homeDir() != userHome {
 		t.Fatalf("homeDir fallback = %q, want %q", homeDir(), userHome)
+	}
+}
+
+func TestTinyGoTargetFlags(t *testing.T) {
+	for _, tc := range []struct {
+		goos, arch string
+		flags      []string
+	}{
+		{"linux", "amd64", []string{"-gc=precise"}},
+		{"linux", "arm64", []string{"-gc=conservative"}},
+		{"darwin", "arm64", []string{"-gc=conservative", "-llvm-features=+lse"}},
+	} {
+		if got := TinyGoTargetFlags(tc.goos, tc.arch); !slices.Equal(got, tc.flags) {
+			t.Errorf("%s/%s flags = %v, want %v", tc.goos, tc.arch, got, tc.flags)
+		}
 	}
 }
 

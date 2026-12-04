@@ -1,6 +1,7 @@
 package validate
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -8,6 +9,8 @@ import (
 
 	"github.com/wago-org/wago/cli/internal/automation"
 	"github.com/wago-org/wago/cli/internal/command"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
+	"github.com/wago-org/wago/tests/support/wasmtest"
 )
 
 func TestModuleBytes(t *testing.T) {
@@ -17,6 +20,27 @@ func TestModuleBytes(t *testing.T) {
 	}
 	if err := ModuleBytes([]byte("not wasm")); err == nil || !strings.Contains(err.Error(), "decode:") {
 		t.Fatalf("malformed module error = %v", err)
+	}
+}
+
+func TestModuleBytesReportsLaterDecodeErrorBeforeEarlierTypeError(t *testing.T) {
+	module := wasmtest.Module(
+		wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType(nil, nil))),
+		wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0), wasmtest.ULEB(0))),
+		wasmtest.Section(10, wasmtest.Vec(
+			wasmtest.Code([]byte{0x1a, 0x0b}), // drop with an empty operand stack
+			wasmtest.Code([]byte{0xff, 0x0b}), // unknown opcode
+		)),
+	)
+	_, syntaxErr := wasm.DecodeModule(module)
+	if syntaxErr == nil {
+		t.Fatal("fixture must fail decoding")
+	}
+	for _, workers := range []int{1, 4} {
+		want := fmt.Sprintf("decode: %v", syntaxErr)
+		if got := ModuleBytesWithPolicy(module, workers); got == nil || got.Error() != want {
+			t.Fatalf("workers %d: got %v, want %q", workers, got, want)
+		}
 	}
 }
 

@@ -68,6 +68,49 @@ func TestProductionEnvelopeOwnershipAndConservativeEntries(t *testing.T) {
 	}
 }
 
+func TestDeferredProductionImageRetainsEmittedBacking(t *testing.T) {
+	code := []byte{0x13, 0, 0, 0}
+	image, err := stageProductionImage(&Compiled{code: code}, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer image.CodeImage.Close()
+	if len(image.Code) != len(code) || &image.Code[0] != &code[0] {
+		t.Fatal("deferred publication copied the emitted code")
+	}
+}
+
+func TestStagedFunctionCommitsBorrowedAndDetachedCode(t *testing.T) {
+	staging, err := coreruntime.NewReclaimableStagingCodeBuffer(4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staging.Close()
+	var scratch functionEmissionScratch
+	if err := scratch.borrowFunctionCode(staging, 0, 16, 512, false); err != nil {
+		t.Fatal(err)
+	}
+	first := append(scratch.code, 0x01, 0x02, 0x03, 0x04)
+	image, err := scratch.commitFunctionCode(staging, nil, first, 0)
+	if err != nil || len(image) != 4 || unsafe.SliceData(image) != unsafe.SliceData(first) {
+		t.Fatalf("borrowed function was not committed in place: %v", err)
+	}
+	if err := scratch.borrowFunctionCode(staging, 12, 16, 512, false); err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte{0x8f}, cap(scratch.code)+1)
+	detached := append(scratch.code, body...)
+	image, err = scratch.commitFunctionCode(staging, image, detached, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append([]byte{0x01, 0x02, 0x03, 0x04}, moduleCodePadding[:]...)
+	want = append(want, body...)
+	if !bytes.Equal(image, want) || unsafe.SliceData(image) != unsafe.SliceData(staging.Mapping()) {
+		t.Fatal("detached function did not preserve its aligned image")
+	}
+}
+
 func TestProductionEnvelopeRejectsUnsupportedBeforeImage(t *testing.T) {
 	base := binaryModule(fixtureFunc{result: 0x7f, body: []byte{0x41, 42, 0x0b}})
 	for _, id := range []byte{2, 4, 9, 13} {

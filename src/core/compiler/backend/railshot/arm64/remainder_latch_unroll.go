@@ -64,8 +64,8 @@ func (f *fn) unrollRemainderLatch(fr *ctrlFrame, condition Reg) bool {
 		return false
 	}
 	blocked := f.pinnedLocalMask.union(f.pinned).union(f.reserved)
-	if blocked.has(temporary) || blocked.has(q) || f.regUser[temporary] != nil || f.regUser[q] != nil ||
-		words == 6 && (blocked.has(r) || f.regUser[r] != nil) || gpAllocPos(q) < 0 {
+	if blocked.has(temporary) || blocked.has(q) || f.regUser[temporary] != nilNodeID || f.regUser[q] != nilNodeID ||
+		words == 6 && (blocked.has(r) || f.regUser[r] != nilNodeID) || gpAllocPos(q) < 0 {
 		return false
 	}
 

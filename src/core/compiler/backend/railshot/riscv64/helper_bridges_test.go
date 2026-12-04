@@ -83,7 +83,7 @@ func TestRV64HelperBridgesFollowBuildFeatures(t *testing.T) {
 	for _, tc := range cases {
 		calls = append(calls, directCall{helper: tc.helper})
 	}
-	code, entries, err := appendInternalHelperBridges(nil, calls, MaxModuleBytes, true)
+	code, entries, err := appendInternalHelperBridges(nil, nil, calls, MaxModuleBytes, true)
 	if err != nil {
 		t.Fatal(err)
 	}

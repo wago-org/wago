@@ -113,7 +113,7 @@ func (f *fn) checkSeed(e *elem) {
 // checkBeginFlush trusts the incoming value locations, then checks the whole
 // canonicalization without reseeding after spills, reloads or slot overwrites.
 // Arithmetic definitions are trusted; transfer effects come from the encoders.
-func (f *fn) checkBeginFlush(roots []*elem) bool {
+func (f *fn) checkBeginFlush(roots []nodeID) bool {
 	if f.allocationCheck != nil {
 		panic("regalloccheck: nested canonicalization")
 	}
@@ -127,15 +127,16 @@ func (f *fn) checkBeginFlush(roots []*elem) bool {
 		value := c.state.Seed(regalloccheck.Slot(f.frameForwardOff), 8)
 		c.state.Put(checkReg(source, false), value)
 	}
-	for _, e := range roots {
-		f.checkSeed(e)
+	for _, id := range roots {
+		f.checkSeed(f.s.node(id))
 	}
 	// Values above a flushed prefix can be evicted while its roots materialize.
 	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
 		f.checkSeed(e)
 	}
 	slot := 0
-	for _, e := range roots {
+	for _, id := range roots {
+		e := f.s.node(id)
 		c.goals = append(c.goals, allocationGoal{regalloccheck.Slot(f.spillOff(slot)), c.values[e]})
 		slot += e.st.typ.stackSlots()
 	}
@@ -143,7 +144,7 @@ func (f *fn) checkBeginFlush(roots []*elem) bool {
 	c.protected = make(map[*elem]bool)
 	first := f.s.next(f.s.head)
 	if len(roots) != 0 {
-		first = f.s.next(roots[len(roots)-1])
+		first = f.s.next(f.s.node(roots[len(roots)-1]))
 	}
 	for e := first; e != f.s.head; e = f.s.next(e) {
 		c.protected[e] = true
@@ -390,7 +391,8 @@ func (f *fn) checkZeroExtendMemAddr(reg Reg) {
 
 func (f *fn) checkDeferredGPWrites(mask uint32) {
 	var live uint32
-	for _, chunk := range f.s.chunks[:int(f.s.cur)+1] {
+	for index := 0; index <= int(f.s.cur); index++ {
+		chunk := *f.s.chunk(index)
 		for i := range chunk {
 			e := &chunk[i]
 			if e.elemKind() != ekValue || e.st.kind != stMemRef || e.st.meta&checkMemRefLive == 0 {
@@ -458,7 +460,8 @@ func (f *fn) checkBeginRegMoves(moves []regMove, fp bool) func() {
 // registers or the bridge's preservation contract itself.
 func (f *fn) checkHostSyncHomes(gpClobbers, fpClobbers regMask) {
 	slot := 0
-	for _, root := range f.rootsBottomToTop() {
+	for _, id := range f.rootsBottomToTop() {
+		root := f.s.node(id)
 		if root.elemKind() != ekValue || root.st.kind != stSlot || root.st.slotIndex() != slot {
 			panic(fmt.Sprintf("regalloccheck: host sync operand lacks canonical home at slot %d", slot))
 		}

@@ -15,8 +15,8 @@ func TestLocalReadStackMatchesGenericConstruction(t *testing.T) {
 			typ := machineType(1 + i%int(mtV128))
 			index := uint32(i * 65537)
 			a := direct.pushLocalRead(kind, typ, reg, index)
-			b := generic.pushValue(storage{kind: kind, typ: typ, reg: reg, idx: index})
-			if a.st != b.st || a.arg0 != nil || a.arg1 != nil {
+			b := generic.pushValue(storage{kind: kind, typ: typ, reg: reg, aux: index})
+			if a.st != b.st {
 				t.Fatalf("pass=%d node=%d: direct=%+v generic=%+v", pass, i, a.st, b.st)
 			}
 			if direct.logicalDepth != generic.logicalDepth || direct.pendingEffects != generic.pendingEffects ||

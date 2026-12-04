@@ -62,7 +62,7 @@ func (f *fn) tryGuardedDivRem(r *wasm.Reader) (bool, error) {
 	if indices[1] < f.inlineForwardN {
 		divisor = uint64(f.inlineForward[indices[1]])
 	}
-	if divisor != uint64(input.st.idx) || divisor >= uint64(len(f.localType)) || f.localType[divisor] != input.st.typ {
+	if divisor != uint64(input.st.aux) || divisor >= uint64(len(f.localType)) || f.localType[divisor] != input.st.typ {
 		return false, nil
 	}
 	_, floating, pinned := f.pinReg(int(divisor))
@@ -116,7 +116,7 @@ func (f *fn) emitGuardedDivRem(r *wasm.Reader, branchEnd int, ends [4]int) (bool
 		}
 	}
 	previous := f.guardedNonzeroDivisor
-	f.guardedNonzeroDivisor = f.s.back()
+	f.guardedNonzeroDivisor = f.s.head.prev
 	defer func() { f.guardedNonzeroDivisor = previous }()
 	// Keep the proof scoped to the exact divisor operand while its immediate
 	// arithmetic and assignment use the normal lowering/allocation machinery.

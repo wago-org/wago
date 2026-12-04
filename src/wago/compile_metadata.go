@@ -37,6 +37,24 @@ func (c *compiledFuncTypeKeyCache) key(m *wasm.Module, typeIndex uint32) (uint64
 	return key, ok
 }
 
+// Numeric descriptors already carry the ABI category. Indexed reference
+// descriptors use the flattened graph to select their ABI category.
+func compiledSignatureABI(out []ValType, values []ValueTypeDescriptor, types []DefinedTypeDescriptor) error {
+	numeric := [...]ValType{ValueTypeI32: ValI32, ValueTypeI64: ValI64, ValueTypeF32: ValF32, ValueTypeF64: ValF64, ValueTypeV128: ValV128}
+	for i, value := range values {
+		if value.Kind < ValueTypeKind(len(numeric)) {
+			out[i] = numeric[value.Kind]
+			continue
+		}
+		abi, ok := value.ABIType(types)
+		if !ok {
+			return fmt.Errorf("value %d: structural type is outside the current public ABI", i)
+		}
+		out[i] = abi
+	}
+	return nil
+}
+
 // Keep metadata construction separate from native compilation so its temporary
 // descriptors and validation paths do not inflate the native compile function.
 //
@@ -178,33 +196,33 @@ func compileModuleMetadata(c *Compiled, constExprCtx *constExprCompileContext, f
 			}
 		}
 	}
+	// The flattened descriptors already resolve recursive-local references.
+	// Give each public signature its own values without rereading the source
+	// type graph or allocating a resolved signature for each function.
 	funcABIValueCount := 0
-	for li := range m.FuncTypes {
-		ft, ok := m.LocalFuncType(li)
-		if !ok {
+	for li, typeIndex := range m.FuncTypes {
+		if typeIndex.Rec || uint64(typeIndex.Index) >= uint64(len(c.Types)) || c.Types[typeIndex.Index].Kind != CompositeTypeFunction {
 			return fmt.Errorf("function %d: unknown type", li)
 		}
-		funcABIValueCount += len(ft.Params) + len(ft.Results)
+		signature := &c.Types[typeIndex.Index]
+		funcABIValueCount += len(signature.Params) + len(signature.Results)
 	}
 	c.Funcs = make([]FuncSig, len(m.FuncTypes))
 	funcABIValues := make([]ValType, funcABIValueCount)
 	funcABIValueAt := 0
-	for li := range m.FuncTypes {
-		var ft wasm.CompType
-		if !m.ResolveLocalFuncType(li, &ft) {
-			return fmt.Errorf("function %d: unknown type", li)
-		}
-		paramsEnd := funcABIValueAt + len(ft.Params)
+	for li, typeIndex := range m.FuncTypes {
+		signature := &c.Types[typeIndex.Index]
+		paramsEnd := funcABIValueAt + len(signature.Params)
 		params := funcABIValues[funcABIValueAt:paramsEnd:paramsEnd]
-		if err := typeConverter.abiTypesInto(params, ft.Params, c.Types); err != nil {
+		if err := compiledSignatureABI(params, signature.Params, c.Types); err != nil {
 			return fmt.Errorf("function %d params: %w", li, err)
 		}
-		resultsEnd := paramsEnd + len(ft.Results)
+		resultsEnd := paramsEnd + len(signature.Results)
 		results := funcABIValues[paramsEnd:resultsEnd:resultsEnd]
-		if err := typeConverter.abiTypesInto(results, ft.Results, c.Types); err != nil {
+		if err := compiledSignatureABI(results, signature.Results, c.Types); err != nil {
 			return fmt.Errorf("function %d results: %w", li, err)
 		}
-		c.Funcs[li] = FuncSig{Params: params, Results: results, TypeIndex: m.FuncTypes[li].Index, HasTypeIndex: true}
+		c.Funcs[li] = FuncSig{Params: params, Results: results, TypeIndex: typeIndex.Index, HasTypeIndex: true}
 		funcABIValueAt = resultsEnd
 	}
 	for i := range m.Globals {

@@ -136,7 +136,7 @@ func TestIntervalNextUseUsesFunctionRelativeCoordinates(t *testing.T) {
 func TestIntervalNextUseRejectsPendingLocalBorrow(t *testing.T) {
 	f := fn{s: newStack(), locals: make([]localDef, 4)}
 	f.locals[3].reg = R12
-	f.pushValue(storage{kind: stLocalReg, typ: mtI32, reg: R12, idx: 3})
+	f.pushValue(storage{kind: stLocalReg, typ: mtI32, reg: R12, aux: 3})
 	if !f.intervalLocalBorrowed(3) {
 		t.Fatal("pending local reference was not treated as an eviction blocker")
 	}

@@ -68,12 +68,13 @@ func (c *Compiled) freezeExecutionWithNativeData(limit uint64, nativeData bool) 
 		snapshot = new(Compiled)
 		*snapshot = *c
 	} else {
+		var plan compiledClonePlan
 		var err error
-		size, err = snapshotMetadataBytes(c, limit)
+		size, err = planCompiledSnapshot(c, limit, &plan)
 		if err != nil {
 			return nil, err
 		}
-		snapshot = cloneCompiledMetadataWithDataPolicy(c, true, nativeData)
+		snapshot = cloneCompiledMetadataFromPlan(c, plan, nativeData)
 	}
 	if err := railshotInitializeExecutionSnapshot(snapshot); err != nil {
 		return nil, joinPrimary(err, snapshot.closeNativeActiveData())
@@ -105,48 +106,59 @@ func cloneCompiledExecutionMetadata(c *Compiled) *Compiled {
 	return cloneCompiledMetadataWithDataPolicy(c, true, false)
 }
 
+type compiledClonePlan struct {
+	activeData                compactActiveDataPlan
+	valTypes, refInits, bytes int
+	compactData               bool
+}
+
 func cloneCompiledMetadataWithDataPolicy(c *Compiled, compactExecution, nativeData bool) *Compiled {
-	activeDataPlan, compactData := planCompactActiveData(c)
-	compactData = compactData && compactExecution
-	var valTypeCount, refInitCount, byteCount int
+	var plan compiledClonePlan
+	if compactExecution {
+		plan.activeData, plan.compactData = planCompactActiveData(c)
+	}
 	for i := range c.Funcs {
-		valTypeCount += len(c.Funcs[i].Params) + len(c.Funcs[i].Results)
+		plan.valTypes += len(c.Funcs[i].Params) + len(c.Funcs[i].Results)
 	}
 	for i := range c.importFuncSigs {
-		valTypeCount += len(c.importFuncSigs[i].Params) + len(c.importFuncSigs[i].Results)
+		plan.valTypes += len(c.importFuncSigs[i].Params) + len(c.importFuncSigs[i].Results)
 	}
 	countElems := func(elems []ElemInit) {
 		for i := range elems {
-			byteCount += len(elems[i].Offset.Expr)
-			refInitCount += len(elems[i].Values)
+			plan.bytes += len(elems[i].Offset.Expr)
+			plan.refInits += len(elems[i].Values)
 			for j := range elems[i].Values {
-				byteCount += len(elems[i].Values[j].Expr)
+				plan.bytes += len(elems[i].Values[j].Expr)
 			}
 		}
 	}
 	for i := range c.Globals {
-		byteCount += len(c.Globals[i].InitExpr)
+		plan.bytes += len(c.Globals[i].InitExpr)
 	}
 	countElems(c.Elems)
 	countElems(c.passiveElems)
-	if !compactData {
+	if !plan.compactData {
 		for i := 0; i < c.activeDataCount(); i++ {
-			d := c.activeDataAt(i)
-			byteCount += len(d.Bytes) + len(d.Offset.Expr)
+			d, payloadBytes := c.activeDataInfoAt(i)
+			plan.bytes += payloadBytes + len(d.Offset.Expr)
 		}
 	}
 	for i := range c.PassiveData {
-		byteCount += len(c.PassiveData[i].Bytes)
+		plan.bytes += len(c.PassiveData[i].Bytes)
 	}
+	return cloneCompiledMetadataFromPlan(c, plan, nativeData)
+}
+
+func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeData bool) *Compiled {
 	entries := packedCloneStorage[int]{values: make([]int, len(c.Entry)+len(c.InternalEntry))}
 	funcSigs := packedCloneStorage[FuncSig]{values: make([]FuncSig, len(c.Funcs)+len(c.importFuncSigs))}
-	valTypes := packedCloneStorage[ValType]{values: make([]ValType, valTypeCount)}
+	valTypes := packedCloneStorage[ValType]{values: make([]ValType, plan.valTypes)}
 	elems := packedCloneStorage[ElemInit]{values: make([]ElemInit, len(c.Elems)+len(c.passiveElems))}
-	refInits := packedCloneStorage[RefInit]{values: make([]RefInit, refInitCount)}
-	bytes := packedCloneStorage[byte]{values: make([]byte, byteCount)}
+	refInits := packedCloneStorage[RefInit]{values: make([]RefInit, plan.refInits)}
+	bytes := packedCloneStorage[byte]{values: make([]byte, plan.bytes)}
 
 	var out *Compiled
-	if compactData {
+	if plan.compactData {
 		owner := &struct {
 			compiled Compiled
 			data     compactActiveData
@@ -178,9 +190,9 @@ func cloneCompiledMetadataWithDataPolicy(c *Compiled, compactExecution, nativeDa
 	out.FuncTypeID = slices.Clone(c.FuncTypeID)
 	out.Elems = cloneCompiledElems(c.Elems, &elems, &refInits, &bytes)
 	out.passiveElems = cloneCompiledElems(c.passiveElems, &elems, &refInits, &bytes)
-	if compactData {
+	if plan.compactData {
 		out.Data = nil
-		cloneCompactActiveData(out.compactData, c, activeDataPlan, nativeData)
+		cloneCompactActiveData(out.compactData, c, plan.activeData, nativeData)
 	} else {
 		out.compactData = nil
 		if c.compactData != nil {

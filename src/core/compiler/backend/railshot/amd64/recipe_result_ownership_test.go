@@ -35,7 +35,7 @@ func TestRecipeResultSurvivesFixedRegisterShift(t *testing.T) {
 		t.Fatalf("recipe result storage = %+v, want RCX", result.st)
 	}
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 10})
-	f.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: 0})
+	f.pushValue(storage{kind: stLocalRef, typ: mtI32, aux: 0})
 	f.pushBinOp(opShl, mtI32)
 	f.materialize(f.s.back())
 	f.pushBinOp(opAdd, mtI32)

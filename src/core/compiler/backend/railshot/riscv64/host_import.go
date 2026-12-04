@@ -32,7 +32,9 @@ func admitHostBindings(m *wasm.Module, opts *CompileOptions) error {
 	if count > MaxFunctionImports {
 		return unsupported("aggregate function import bound")
 	}
-	if len(opts.ImportBindings) != count || (count == 0 && opts.SyncHostCalls && atomicHelperSlots(m) == 0 && !opts.OwnedExceptionReferences && !NeedsFunctionSubtypeHelpers(m)) {
+	validation := opts.Validation
+	slots := atomicHelperSlots(m, validation)
+	if len(opts.ImportBindings) != count || (count == 0 && opts.SyncHostCalls && slots == 0 && !opts.OwnedExceptionReferences && !NeedsFunctionSubtypeHelpersWithAnalysis(m, validation)) {
 		return unsupported("dynamic host binding count")
 	}
 	for i, binding := range opts.ImportBindings {
@@ -43,7 +45,7 @@ func admitHostBindings(m *wasm.Module, opts *CompileOptions) error {
 	if count != 0 && (len(m.Tables)+m.ImportedTableCount() != 0 || len(m.Elements) != 0) && (!opts.Interruptible || !opts.ForeignTableCalls) {
 		return unsupported("function imports with tables require the retained public table ABI")
 	}
-	if slots := atomicHelperSlots(m); slots != 0 && (!opts.SyncHostCalls || opts.SyncHostSlots < slots || !opts.Interruptible || !opts.InvocationContext || !opts.ForeignTableCalls) {
+	if slots != 0 && (!opts.SyncHostCalls || opts.SyncHostSlots < slots || !opts.Interruptible || !opts.InvocationContext || !opts.ForeignTableCalls) {
 		return unsupported("atomic wait helper requires cooperative synchronous host slots")
 	}
 	opts.hostImports = count != 0

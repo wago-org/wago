@@ -1,0 +1,70 @@
+--- a/adapter/main.go
++++ b/adapter/main.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"crypto/sha256"
+ 	"encoding/binary"
++	"encoding/hex"
+ 	"fmt"
+ 	apiwago "github.com/wago-org/wago/src/wago"
+ 	"io"
+@@ -157,11 +158,14 @@
+ 	if err != nil {
+ 		return err
+ 	}
+-	if fmt.Sprintf("%x", sha256.Sum256(a.wasm)) != prep.ArtifactSHA256 {
++	sum := sha256.Sum256(a.wasm)
++	if hex.EncodeToString(sum[:]) != prep.ArtifactSHA256 {
+ 		return fmt.Errorf("artifact digest mismatch")
+ 	}
+ 	a.compileConfig = historicalConfig()
+-	fmt.Println(`{"version":1,"id":1,"status":"ok"}`)
++	if _, err = os.Stdout.WriteString(`{"version":1,"id":1,"status":"ok"}` + "\n"); err != nil {
++		return err
++	}
+ 	if len(os.Args) != 2 {
+ 		return fmt.Errorf("need one lifecycle scenario")
+ 	}
+--- a/adapter/vectors.go
++++ b/adapter/vectors.go
+@@ -2,7 +2,7 @@
+ 
+ import (
+ 	"fmt"
+-	"github.com/wasmbench/wasmbench/collectors"
++	"github.com/wasmbench/wasmbench/adapters/wago/heapwindow"
+ 	"github.com/wasmbench/wasmbench/protocol"
+ 	"time"
+ )
+--- a/protocol/command.go
++++ b/protocol/command.go
+@@ -10,6 +10,7 @@
+ 	"path/filepath"
+ 	"regexp"
+ 	"strings"
++	"sync"
+ )
+ 
+ const EmscriptenStdioProfile = "emscripten-stdio-v1"
+@@ -49,7 +50,10 @@
+ 
+ func CommandDigest(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+ 
+-var llvmIRPredPadding = regexp.MustCompile(` +; preds =`)
++var (
++	llvmIRPredPaddingOnce sync.Once
++	llvmIRPredPadding     *regexp.Regexp
++)
+ 
+ // CommandStdoutNormalizerSupported is an allowlist: unknown corpus normalizers
+ // remain visible as unsupported instead of being treated as raw-output checks.
+@@ -64,6 +68,9 @@
+ 	case "":
+ 		return data, nil
+ 	case "llvm-ir-preds":
++		llvmIRPredPaddingOnce.Do(func() {
++			llvmIRPredPadding = regexp.MustCompile(` +; preds =`)
++		})
+ 		return llvmIRPredPadding.ReplaceAll(data, []byte(" ; preds =")), nil
+ 	default:
+ 		return nil, fmt.Errorf("unsupported stdout normalization %q", name)

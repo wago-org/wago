@@ -14,6 +14,7 @@ import (
 	"fmt"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -81,6 +82,9 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 	// Each recursive inline reader keeps its own position in the sorted hints.
 	remainingHints := f.branchHints
 	for len(f.ctrl) > minCtrl {
+		if minCtrl == 0 && f.s != nil && f.s.rewindPending {
+			f.rewindCanonicalOperands()
+		}
 		if f.selectGroupEnd != 0 {
 			f.wideReciprocalEnd = 0
 			f.finishSelectGroup(r.Offset())
@@ -171,7 +175,7 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 			if f.unreachable {
 				err = f.classifier.SkipImmediate(r, op)
 			} else {
-				err = f.emitPlain(r, op)
+				err = f.emitPlainStep(r, op, true)
 			}
 		}
 		f.wideReciprocalActive = false
@@ -195,9 +199,51 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 	return nil
 }
 
+func (f *fn) emitIntegerValue(operation shared.IntOp, wide bool) {
+	typ := mtI32
+	if wide {
+		typ = mtI64
+	}
+	if operation == shared.IntEqz || operation >= shared.IntClz && operation <= shared.IntPopcnt {
+		f.pushUnOp(wOp(operation), typ)
+	} else {
+		f.pushBinOp(wOp(operation), typ)
+	}
+}
+
+// A run of pure, immediate-free integer instructions uses the original
+// function bytes as its tape. Only the cursor advances. Each emitted value
+// sees its distinct semantic position, and the first instruction that can
+// change control or has effects remains with the general driver.
+func (f *fn) completeIntegerRun(r *wasm.Reader) {
+	if profileEnabled || regallocCheckEnabled || f.selectGroupEnd != 0 ||
+		f.streamingReduction || f.storeFwd.valid || f.unreachable {
+		return
+	}
+	for {
+		op, ok := r.Peek()
+		if !ok {
+			return
+		}
+		operation, wide := shared.DecodeIntegerOpcode(op)
+		if operation == shared.IntNone || operation >= shared.IntDivU && operation <= shared.IntRemS {
+			return
+		}
+		f.wasmPC = f.tracePCBase + uint32(r.Offset())
+		_, _ = r.Byte()
+		// Pure integer opcodes preserve the frame-forwarding region.
+		f.wideReciprocalActive = true
+		f.emitIntegerValue(operation, wide)
+	}
+}
+
 // emitPlain lowers a single non-control opcode (leaves, arithmetic, memory,
 // conversions). Called only when reachable; dead code is skipped by the body loop.
 func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
+	return f.emitPlainStep(r, op, false)
+}
+
+func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 	switch op {
 	case 0x08: // throw
 		if buildfeatures.ExceptionHandling == 0 {
@@ -304,15 +350,15 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 		if f.localConstZero(int(x)) {
 			if pr, _, ok := f.pinReg(int(x)); ok {
 				f.recoverLocal(int(x)) // materialize the lazy zero into the pinned register
-				value = f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: pr, idx: x})
+				value = f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: x})
 			} else {
 				value = f.pushValue(zeroStorage(f.localType[x]))
 			}
 		} else if pr, _, ok := f.pinReg(int(x)); ok {
 			f.recoverLocal(int(x)) // reload lazily if it was spilled around a call
-			value = f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: pr, idx: x})
+			value = f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: x})
 		} else {
-			value = f.pushValue(storage{kind: stLocalRef, typ: f.localType[x], idx: x})
+			value = f.pushValue(storage{kind: stLocalRef, typ: f.localType[x], aux: x})
 		}
 		value.st.setGCRoot(f.gcFrameLocal(int(x)))
 		f.applyFactsForLocal(value, int(x))
@@ -354,216 +400,30 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 		}
 		return f.tableSet(r)
 
-	// i32 comparisons / eqz
-	case 0x45:
-		f.pushUnOp(opEqz, mtI32)
-	case 0x46:
-		f.pushBinOp(opEq, mtI32)
-	case 0x47:
-		f.pushBinOp(opNe, mtI32)
-	case 0x48:
-		f.pushBinOp(opLtS, mtI32)
-	case 0x49:
-		f.pushBinOp(opLtU, mtI32)
-	case 0x4a:
-		f.pushBinOp(opGtS, mtI32)
-	case 0x4b:
-		f.pushBinOp(opGtU, mtI32)
-	case 0x4c:
-		f.pushBinOp(opLeS, mtI32)
-	case 0x4d:
-		f.pushBinOp(opLeU, mtI32)
-	case 0x4e:
-		f.pushBinOp(opGeS, mtI32)
-	case 0x4f:
-		f.pushBinOp(opGeU, mtI32)
-
-	// i64 comparisons / eqz
-	case 0x50:
-		f.pushUnOp(opEqz, mtI64)
-	case 0x51:
-		f.pushBinOp(opEq, mtI64)
-	case 0x52:
-		f.pushBinOp(opNe, mtI64)
-	case 0x53:
-		f.pushBinOp(opLtS, mtI64)
-	case 0x54:
-		f.pushBinOp(opLtU, mtI64)
-	case 0x55:
-		f.pushBinOp(opGtS, mtI64)
-	case 0x56:
-		f.pushBinOp(opGtU, mtI64)
-	case 0x57:
-		f.pushBinOp(opLeS, mtI64)
-	case 0x58:
-		f.pushBinOp(opLeU, mtI64)
-	case 0x59:
-		f.pushBinOp(opGeS, mtI64)
-	case 0x5a:
-		f.pushBinOp(opGeU, mtI64)
-
-	// i32 unary
-	case 0x67:
-		f.pushUnOp(opClz, mtI32)
-	case 0x68:
-		f.pushUnOp(opCtz, mtI32)
-	case 0x69:
-		f.pushUnOp(opPopcnt, mtI32)
-
-	// i32 arithmetic / logic / shift
-	case 0x6a:
-		f.pushBinOp(opAdd, mtI32)
-	case 0x6b:
-		f.pushBinOp(opSub, mtI32)
-	case 0x6c:
-		f.pushBinOp(opMul, mtI32)
-	case 0x6d:
-		if f.opt(optBoundedQuotient) && f.tryBoundedSignedQuotient(r) {
+	// Integer comparisons and arithmetic share their decoded source semantics.
+	case 0x45, 0x50, 0x67, 0x68, 0x69, 0x79, 0x7a, 0x7b:
+		operation, wide := shared.DecodeIntegerOpcode(op)
+		f.emitIntegerValue(operation, wide)
+		if allowRun {
+			f.completeIntegerRun(r)
+		}
+	case 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x51, 0x52,
+		0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x6a, 0x6b, 0x6c, 0x6d,
+		0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x7c,
+		0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88,
+		0x89, 0x8a:
+		if op == 0x6d && f.opt(optBoundedQuotient) && f.tryBoundedSignedQuotient(r) {
 			break
 		}
-		f.pushBinOp(opDivS, mtI32)
-	case 0x6e:
-		f.pushBinOp(opDivU, mtI32)
-	case 0x6f:
-		f.pushBinOp(opRemS, mtI32)
-	case 0x70:
-		f.pushBinOp(opRemU, mtI32)
-	case 0x71:
-		f.pushBinOp(opAnd, mtI32)
-	case 0x72:
-		f.pushBinOp(opOr, mtI32)
-	case 0x73:
-		f.pushBinOp(opXor, mtI32)
-	case 0x74:
-		f.pushBinOp(opShl, mtI32)
-	case 0x75:
-		f.pushBinOp(opShrS, mtI32)
-	case 0x76:
-		f.pushBinOp(opShrU, mtI32)
-	case 0x77:
-		f.pushBinOp(opRotl, mtI32)
-	case 0x78:
-		f.pushBinOp(opRotr, mtI32)
-
-	// i64 unary
-	case 0x79:
-		f.pushUnOp(opClz, mtI64)
-	case 0x7a:
-		f.pushUnOp(opCtz, mtI64)
-	case 0x7b:
-		f.pushUnOp(opPopcnt, mtI64)
-
-	// i64 arithmetic / logic / shift
-	case 0x7c:
-		f.pushBinOp(opAdd, mtI64)
-	case 0x7d:
-		f.pushBinOp(opSub, mtI64)
-	case 0x7e:
-		f.pushBinOp(opMul, mtI64)
-	case 0x7f:
-		f.pushBinOp(opDivS, mtI64)
-	case 0x80:
-		f.pushBinOp(opDivU, mtI64)
-	case 0x81:
-		f.pushBinOp(opRemS, mtI64)
-	case 0x82:
-		f.pushBinOp(opRemU, mtI64)
-	case 0x83:
-		f.pushBinOp(opAnd, mtI64)
-	case 0x84:
-		f.pushBinOp(opOr, mtI64)
-	case 0x85:
-		f.pushBinOp(opXor, mtI64)
-	case 0x86:
-		f.pushBinOp(opShl, mtI64)
-	case 0x87:
-		f.pushBinOp(opShrS, mtI64)
-	case 0x88:
-		f.pushBinOp(opShrU, mtI64)
-	case 0x89:
-		f.pushBinOp(opRotl, mtI64)
-	case 0x8a:
-		f.pushBinOp(opRotr, mtI64)
-
-	// linear memory: loads
-	case 0x28: // i32.load
-		if err := f.memLoad(r, 4, false, false); err != nil {
-			return err
-		}
-	case 0x29: // i64.load
-		if err := f.memLoad(r, 8, false, true); err != nil {
-			return err
-		}
-	case 0x2c: // i32.load8_s
-		if err := f.memLoad(r, 1, true, false); err != nil {
-			return err
-		}
-	case 0x2d: // i32.load8_u
-		if err := f.memLoad(r, 1, false, false); err != nil {
-			return err
-		}
-	case 0x2e: // i32.load16_s
-		if err := f.memLoad(r, 2, true, false); err != nil {
-			return err
-		}
-	case 0x2f: // i32.load16_u
-		if err := f.memLoad(r, 2, false, false); err != nil {
-			return err
-		}
-	case 0x30: // i64.load8_s
-		if err := f.memLoad(r, 1, true, true); err != nil {
-			return err
-		}
-	case 0x31: // i64.load8_u
-		if err := f.memLoad(r, 1, false, true); err != nil {
-			return err
-		}
-	case 0x32: // i64.load16_s
-		if err := f.memLoad(r, 2, true, true); err != nil {
-			return err
-		}
-	case 0x33: // i64.load16_u
-		if err := f.memLoad(r, 2, false, true); err != nil {
-			return err
-		}
-	case 0x34: // i64.load32_s
-		if err := f.memLoad(r, 4, true, true); err != nil {
-			return err
-		}
-	case 0x35: // i64.load32_u
-		if err := f.memLoad(r, 4, false, true); err != nil {
-			return err
+		operation, wide := shared.DecodeIntegerOpcode(op)
+		f.emitIntegerValue(operation, wide)
+		if allowRun && (operation < shared.IntDivU || operation > shared.IntRemS) {
+			f.completeIntegerRun(r)
 		}
 
-	// linear memory: stores
-	case 0x36: // i32.store
-		if err := f.memStore(r, 4); err != nil {
-			return err
-		}
-	case 0x37: // i64.store
-		if err := f.memStore(r, 8); err != nil {
-			return err
-		}
-	case 0x3a: // i32.store8
-		if err := f.memStore(r, 1); err != nil {
-			return err
-		}
-	case 0x3b: // i32.store16
-		if err := f.memStore(r, 2); err != nil {
-			return err
-		}
-	case 0x3c: // i64.store8
-		if err := f.memStore(r, 1); err != nil {
-			return err
-		}
-	case 0x3d: // i64.store16
-		if err := f.memStore(r, 2); err != nil {
-			return err
-		}
-	case 0x3e: // i64.store32
-		if err := f.memStore(r, 4); err != nil {
-			return err
-		}
+	case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33,
+		0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e:
+		return f.emitScalarMemory(r, op)
 
 	// linear memory: size / grow
 	case 0x3f:
@@ -622,200 +482,42 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 		}
 		f.fconst(bits, mtF64)
 
-	case 0x2a: // f32.load
-		return f.fload(r, false)
-	case 0x2b: // f64.load
-		return f.fload(r, true)
-	case 0x38: // f32.store
-		return f.fstore(r, false)
-	case 0x39: // f64.store
-		return f.fstore(r, true)
+	case 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66:
+		f64 := op >= 0x61
+		if f64 {
+			op -= 6
+		}
+		f.fcmpNext(r, floatCompareOps[op-0x5b], f64)
+	case 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
+		0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6:
+		return f.emitFloatArithmetic(r, op)
 
-	// f32 comparisons
-	case 0x5b:
-		f.fcmpNext(r, opEq, false)
-	case 0x5c:
-		f.fcmpNext(r, opNe, false)
-	case 0x5d:
-		f.fcmpNext(r, opLtS, false)
-	case 0x5e:
-		f.fcmpNext(r, opGtS, false)
-	case 0x5f:
-		f.fcmpNext(r, opLeS, false)
-	case 0x60:
-		f.fcmpNext(r, opGeS, false)
-	// f64 comparisons
-	case 0x61:
-		f.fcmpNext(r, opEq, true)
-	case 0x62:
-		f.fcmpNext(r, opNe, true)
-	case 0x63:
-		f.fcmpNext(r, opLtS, true)
-	case 0x64:
-		f.fcmpNext(r, opGtS, true)
-	case 0x65:
-		f.fcmpNext(r, opLeS, true)
-	case 0x66:
-		f.fcmpNext(r, opGeS, true)
-
-	// f32 unary/binary
-	case 0x8b:
-		if done, err := f.tryFsignLocalSet(r, false, false); done || err != nil {
-			return err
+	case 0xa8, 0xa9, 0xaa, 0xab, 0xae, 0xaf, 0xb0, 0xb1:
+		dstWide := op >= 0xae
+		if dstWide {
+			op -= 6
 		}
-		f.fabs(false)
-	case 0x8c:
-		if done, err := f.tryFsignLocalSet(r, false, true); done || err != nil {
-			return err
+		kind := op - 0xa8
+		f.f2iTrunc(dstWide, kind&2 != 0, kind&1 == 0)
+	case 0xb2, 0xb3, 0xb4, 0xb5, 0xb7, 0xb8, 0xb9, 0xba:
+		dstWide := op >= 0xb7
+		if dstWide {
+			op -= 5
 		}
-		f.fneg(false)
-	case 0x8d:
-		f.fround(false, roundCeil)
-	case 0x8e:
-		f.fround(false, roundFloor)
-	case 0x8f:
-		f.fround(false, roundTrunc)
-	case 0x90:
-		f.fround(false, roundNearest)
-	case 0x91:
-		f.fsqrt(false)
-	case 0x92:
-		// arm64: no memory-operand fold (§4a) — the amd64 SSE mem-op byte is dropped;
-		// the vop lowers to a NEON scalar FADD (S/D view of the V registers).
-		if done, err := f.tryFbinLocalSet(r, f.a.Fadd, false); done || err != nil {
-			return err
+		kind := op - 0xb2
+		if kind&1 == 0 {
+			f.i2f(dstWide, kind&2 != 0)
+		} else {
+			f.i2fU(dstWide, kind&2 != 0)
 		}
-		f.fbin(f.a.Fadd, 0, false, true)
-	case 0x93:
-		if done, err := f.tryFbinLocalSet(r, f.a.Fsub, false); done || err != nil {
-			return err
-		}
-		f.fbin(f.a.Fsub, 0, false, true)
-	case 0x94:
-		if done, err := f.tryFbinLocalSet(r, f.a.Fmul, false); done || err != nil {
-			return err
-		}
-		f.fbin(f.a.Fmul, 0, false, true)
-	case 0x95:
-		if done, err := f.tryFbinLocalSet(r, f.a.Fdiv, false); done || err != nil {
-			return err
-		}
-		f.fbin(f.a.Fdiv, 0, false, false)
-	case 0x96:
-		if done, err := f.tryFminmaxLocalSet(r, false, false); done || err != nil {
-			return err
-		}
-		f.fminmax(false, false)
-	case 0x97:
-		if done, err := f.tryFminmaxLocalSet(r, false, true); done || err != nil {
-			return err
-		}
-		f.fminmax(false, true)
-	case 0x98:
-		f.fcopysign(false)
-	// f64 unary/binary
-	case 0x99:
-		if done, err := f.tryFsignLocalSet(r, true, false); done || err != nil {
-			return err
-		}
-		f.fabs(true)
-	case 0x9a:
-		if done, err := f.tryFsignLocalSet(r, true, true); done || err != nil {
-			return err
-		}
-		f.fneg(true)
-	case 0x9b:
-		f.fround(true, roundCeil)
-	case 0x9c:
-		f.fround(true, roundFloor)
-	case 0x9d:
-		f.fround(true, roundTrunc)
-	case 0x9e:
-		f.fround(true, roundNearest)
-	case 0x9f:
-		f.fsqrt(true)
-	case 0xa0:
-		if done, err := f.tryFbinLocalSet(r, f.a.Fadd, true); done || err != nil {
-			return err
-		}
-		f.fbin(f.a.Fadd, 0, true, true)
-	case 0xa1:
-		if done, err := f.tryFbinLocalSet(r, f.a.Fsub, true); done || err != nil {
-			return err
-		}
-		f.fbin(f.a.Fsub, 0, true, true)
-	case 0xa2:
-		if done, err := f.tryFbinLocalSet(r, f.a.Fmul, true); done || err != nil {
-			return err
-		}
-		f.fbin(f.a.Fmul, 0, true, true)
-	case 0xa3:
-		if done, err := f.tryFbinLocalSet(r, f.a.Fdiv, true); done || err != nil {
-			return err
-		}
-		f.fbin(f.a.Fdiv, 0, true, false)
-	case 0xa4:
-		if done, err := f.tryFminmaxLocalSet(r, true, false); done || err != nil {
-			return err
-		}
-		f.fminmax(true, false)
-	case 0xa5:
-		if done, err := f.tryFminmaxLocalSet(r, true, true); done || err != nil {
-			return err
-		}
-		f.fminmax(true, true)
-	case 0xa6:
-		f.fcopysign(true)
-
-	// float→int truncation (trapping)
-	case 0xa8:
-		f.f2iTrunc(false, false, true) // i32.trunc_f32_s
-	case 0xa9:
-		f.f2iTrunc(false, false, false) // i32.trunc_f32_u
-	case 0xaa:
-		f.f2iTrunc(false, true, true) // i32.trunc_f64_s
-	case 0xab:
-		f.f2iTrunc(false, true, false) // i32.trunc_f64_u
-	case 0xae:
-		f.f2iTrunc(true, false, true) // i64.trunc_f32_s
-	case 0xaf:
-		f.f2iTrunc(true, false, false) // i64.trunc_f32_u
-	case 0xb0:
-		f.f2iTrunc(true, true, true) // i64.trunc_f64_s
-	case 0xb1:
-		f.f2iTrunc(true, true, false) // i64.trunc_f64_u
-
-	// int→float conversion
-	case 0xb2:
-		f.i2f(false, false) // f32.convert_i32_s
-	case 0xb3:
-		f.i2fU(false, false) // f32.convert_i32_u
-	case 0xb4:
-		f.i2f(false, true) // f32.convert_i64_s
-	case 0xb5:
-		f.i2fU(false, true) // f32.convert_i64_u
 	case 0xb6:
-		f.fdemote() // f32.demote_f64
-	case 0xb7:
-		f.i2f(true, false) // f64.convert_i32_s
-	case 0xb8:
-		f.i2fU(true, false) // f64.convert_i32_u
-	case 0xb9:
-		f.i2f(true, true) // f64.convert_i64_s
-	case 0xba:
-		f.i2fU(true, true) // f64.convert_i64_u
+		f.fdemote()
 	case 0xbb:
-		f.fpromote() // f64.promote_f32
-
-	// reinterpret
-	case 0xbc:
-		f.reinterpretFloatToInt(false) // i32.reinterpret_f32
-	case 0xbd:
-		f.reinterpretFloatToInt(true) // i64.reinterpret_f64
-	case 0xbe:
-		f.reinterpretIntToFloat(false) // f32.reinterpret_i32
-	case 0xbf:
-		f.reinterpretIntToFloat(true) // f64.reinterpret_i64
+		f.fpromote()
+	case 0xbc, 0xbd:
+		f.reinterpretFloatToInt(op == 0xbd)
+	case 0xbe, 0xbf:
+		f.reinterpretIntToFloat(op == 0xbf)
 
 	case 0xd0: // ref.null
 		if buildfeatures.ReferenceTypes == 0 {
@@ -875,6 +577,112 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 
 	default:
 		return fmt.Errorf("arm64: unsupported opcode 0x%02x", op)
+	}
+	return nil
+}
+
+const (
+	scalarMemSize   = 15
+	scalarMemSigned = 1 << 4
+	scalarMemWide   = 1 << 5
+	scalarMemFloat  = 1 << 6
+)
+
+// Scalar loads and stores form one dense Wasm opcode range. Keep the
+// per-opcode operand encoding in a byte and share the native dispatch.
+var scalarMemoryOps = [...]byte{
+	4,                                   // i32.load
+	8 | scalarMemWide,                   // i64.load
+	4 | scalarMemFloat,                  // f32.load
+	8 | scalarMemFloat | scalarMemWide,  // f64.load
+	1 | scalarMemSigned,                 // i32.load8_s
+	1,                                   // i32.load8_u
+	2 | scalarMemSigned,                 // i32.load16_s
+	2,                                   // i32.load16_u
+	1 | scalarMemSigned | scalarMemWide, // i64.load8_s
+	1 | scalarMemWide,                   // i64.load8_u
+	2 | scalarMemSigned | scalarMemWide, // i64.load16_s
+	2 | scalarMemWide,                   // i64.load16_u
+	4 | scalarMemSigned | scalarMemWide, // i64.load32_s
+	4 | scalarMemWide,                   // i64.load32_u
+	4,                                   // i32.store
+	8,                                   // i64.store
+	4 | scalarMemFloat,                  // f32.store
+	8 | scalarMemFloat | scalarMemWide,  // f64.store
+	1,                                   // i32.store8
+	2,                                   // i32.store16
+	1,                                   // i64.store8
+	2,                                   // i64.store16
+	4,                                   // i64.store32
+}
+
+func (f *fn) emitScalarMemory(r *wasm.Reader, op byte) error {
+	encoding := scalarMemoryOps[op-0x28]
+	wide := encoding&scalarMemWide != 0
+	store := op >= 0x36
+	if encoding&scalarMemFloat != 0 {
+		if store {
+			return f.fstore(r, wide)
+		}
+		return f.fload(r, wide)
+	}
+	size := int(encoding & scalarMemSize)
+	if store {
+		return f.memStore(r, size)
+	}
+	return f.memLoad(r, size, encoding&scalarMemSigned != 0, wide)
+}
+
+var floatCompareOps = [...]wOp{opEq, opNe, opLtS, opGtS, opLeS, opGeS}
+
+// f32 and f64 encode the same ordered arithmetic families. Dispatch once
+// with the operand width so both use the same fusion and plain lowering.
+func (f *fn) emitFloatArithmetic(r *wasm.Reader, op byte) error {
+	f64 := op >= 0x99
+	if f64 {
+		op -= 0x99 - 0x8b
+	}
+	switch op {
+	case 0x8b, 0x8c: // abs, neg
+		neg := op == 0x8c
+		if done, err := f.tryFsignLocalSet(r, f64, neg); done || err != nil {
+			return err
+		}
+		f.fsign(f64, neg)
+	case 0x8d:
+		f.fround(f64, roundCeil)
+	case 0x8e:
+		f.fround(f64, roundFloor)
+	case 0x8f:
+		f.fround(f64, roundTrunc)
+	case 0x90:
+		f.fround(f64, roundNearest)
+	case 0x91:
+		f.fsqrt(f64)
+	case 0x92, 0x93, 0x94, 0x95:
+		var emit func(Reg, Reg, Reg, bool)
+		switch op {
+		case 0x92:
+			emit = f.a.Fadd
+		case 0x93:
+			emit = f.a.Fsub
+		case 0x94:
+			emit = f.a.Fmul
+		case 0x95:
+			emit = f.a.Fdiv
+		}
+		if done, err := f.tryFbinLocalSet(r, emit, f64); done || err != nil {
+			return err
+		}
+		f.fbin(emit, 0, f64, op != 0x95)
+	case 0x96, 0x97: // min, max
+		max := op == 0x97
+		if done, err := f.tryFminmaxLocalSet(r, f64, max); done || err != nil {
+			return err
+		}
+		f.fminmax(f64, max)
+	case 0x98:
+		f.fcopysign(f64)
 	}
 	return nil
 }
@@ -991,7 +799,7 @@ func (f *fn) trySelectLocalSet(r *wasm.Reader) (bool, error) {
 	}
 	f.markLocalDirty(x)
 	if tee {
-		result := f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: dest, idx: uint32(x)})
+		result := f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: dest, aux: uint32(x)})
 		result.st.setGCRoot(f.gcFrameLocal(x))
 		f.stats.peep("select-local-tee-sink")
 	}
@@ -1226,7 +1034,7 @@ func (f *fn) tryFbinLocalSet(r *wasm.Reader, vop func(dst, s1, s2 Reg, f64 bool)
 	f.markLocalDirty(x)
 	f.stats.peep("float-local-sink")
 	if op == 0x22 {
-		f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: pr, idx: uint32(x)})
+		f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: uint32(x)})
 	}
 	return true, nil
 }
@@ -1285,7 +1093,7 @@ func (f *fn) tryFscalarLocalSet(r *wasm.Reader, f64 bool, arity int, emit func(R
 	f.markLocalDirty(x)
 	result := f.s.back()
 	if op == 0x22 {
-		f.replaceStorage(result, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, idx: uint32(x)})
+		f.replaceStorage(result, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: uint32(x)})
 	} else {
 		f.erase(result)
 	}
@@ -1486,7 +1294,7 @@ func (f *fn) realizeLocalRefs(x int, skipFrom *elem) {
 			continue
 		}
 		switch {
-		case e.elemKind() == ekValue && (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.idx == uint32(x):
+		case e.elemKind() == ekValue && (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.aux == uint32(x):
 			f.materializeByType(e)
 		case e.elemKind() == ekValue && e.st.kind == stMemRef && (e.st.memBorrow() == x || e.st.memAliasLocal() == x):
 			// A deferred load derived from x must execute before x is overwritten.
@@ -1506,7 +1314,7 @@ func subtreeRefsLocal(s *stack, e *elem, x int) bool {
 		return false
 	}
 	if e.elemKind() == ekValue {
-		return (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.idx == uint32(x)
+		return (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.aux == uint32(x)
 	}
 	if e.elemKind() == ekDeferred {
 		return subtreeRefsLocal(s, s.arg0(e), x) || subtreeRefsLocal(s, s.arg1(e), x)
@@ -1570,7 +1378,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 		f.release(pr)
 		f.markLocalDirty(x) // value now lives (only) in the register
 		if tee {
-			f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, idx: uint32(x)}) // borrowed ref stays
+			f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: uint32(x)}) // borrowed ref stays
 		} else {
 			f.erase(e)
 		}
@@ -1594,7 +1402,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 		}
 		f.markLocalDirty(x)
 		if tee {
-			f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, idx: uint32(x)})
+			f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: uint32(x)})
 		} else {
 			f.erase(e)
 		}
@@ -1624,7 +1432,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 		}
 		f.markLocalDirty(x)
 		if tee {
-			f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, idx: uint32(x)})
+			f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: uint32(x)})
 		} else {
 			f.erase(e)
 		}

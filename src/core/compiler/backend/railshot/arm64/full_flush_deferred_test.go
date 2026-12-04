@@ -17,7 +17,7 @@ func TestFullFlushStagesOverlappingDeferredInputs(t *testing.T) {
 				if nested {
 					f.pushValue(storage{kind: stConst, typ: mtI32, cval: 1})
 				}
-				f.pushValue(storage{kind: stSlot, typ: mtI32, slot: uint32(source)})
+				f.pushValue(storage{kind: stSlot, typ: mtI32, aux: uint32(source)})
 				if nested {
 					f.pushBinOp(opAdd, mtI32)
 				}
@@ -48,7 +48,7 @@ func TestFullFlushStagesOverlappingRootSpills(t *testing.T) {
 			t.Run(fmt.Sprintf("type%d/source%d", typ, source), func(t *testing.T) {
 				f := fn{a: &encoder.Asm{}, s: newStack(), globalCellReg: regNone}
 				f.pushValue(storage{kind: stConst, typ: mtI64, cval: 53})
-				f.pushValue(storage{kind: stSlot, typ: typ, slot: uint32(source)})
+				f.pushValue(storage{kind: stSlot, typ: typ, aux: uint32(source)})
 				staged := f.flushWideStack(f.rootsBottomToTop(), nil)
 				if want := source == 0; staged != want {
 					t.Fatalf("staged=%v want%v", staged, want)
@@ -63,7 +63,7 @@ func TestFullFlushStagesOverlappingRootSpills(t *testing.T) {
 
 func TestFullFlushSpillInspectionAtDepthLimit(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack(), globalCellReg: regNone}
-	leaf := f.pushValue(storage{kind: stSlot, typ: mtI32, slot: 4})
+	leaf := f.pushValue(storage{kind: stSlot, typ: mtI32, aux: 4})
 	for i := 0; i < maxDeferDepth; i++ {
 		f.pushUnOp(opClz, mtI32)
 	}
@@ -74,7 +74,7 @@ func TestFullFlushSpillInspectionAtDepthLimit(t *testing.T) {
 	if f.flushSpillBefore(root, 1) {
 		t.Fatal("non-overlapping deepest leaf was marked hazardous")
 	}
-	leaf.st.slot = 0
+	leaf.st.aux = 0
 	if !f.flushSpillBefore(root, 1) {
 		t.Fatal("overlapping deepest leaf was missed")
 	}

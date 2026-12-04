@@ -72,7 +72,7 @@ func TestFloatCopysignOwnership(t *testing.T) {
 				if !bytes.Equal(f.a.B, want.B) {
 					t.Fatalf("wide=%v owned=%v,%v got=%x want=%x", wide, ownA, ownB, f.a.B, want.B)
 				}
-				if f.fpinned != maskOf(0, 1, 9) || f.fregUser[2] == nil || f.fregUser[0] != nil || f.fregUser[1] != nil {
+				if f.fpinned != maskOf(0, 1, 9) || f.fregUser[2] == nilNodeID || f.fregUser[0] != nilNodeID || f.fregUser[1] != nilNodeID {
 					t.Fatal("operand ownership or pin state lost")
 				}
 			}
@@ -132,7 +132,7 @@ func TestFloatNativeSignOwnership(t *testing.T) {
 				} else {
 					want.NeonFabs(dst, 0, wide)
 				}
-				if !bytes.Equal(f.a.B, want.B) || f.fpinned != maskOf(9) || f.fregUser[dst] == nil {
+				if !bytes.Equal(f.a.B, want.B) || f.fpinned != maskOf(9) || f.fregUser[dst] == nilNodeID {
 					t.Fatalf("wide=%v neg=%v owned=%v got=%x want=%x", wide, neg, owned, f.a.B, want.B)
 				}
 			}

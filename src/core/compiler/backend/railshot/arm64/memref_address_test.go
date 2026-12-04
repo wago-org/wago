@@ -17,7 +17,7 @@ func deferredAddressFunction(t *testing.T, wide bool, borrow int) (*fn, *elem) {
 	}
 	e := f.pushValue(memRefStorage(X12, 8, size, false, wide, borrow, borrow))
 	if borrow < 0 {
-		f.regUser[X12] = e
+		f.regUser[X12] = f.s.id(e)
 	} else {
 		f.pinnedLocalMask = maskOf(X12)
 	}

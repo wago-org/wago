@@ -27,7 +27,7 @@ cat >"$test_root/bin/tinygo" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'tinygo %s\n' "$*" >>"$CAPTURE_BUILDS"
-printf "called\n" >> "$CAPTURE_TINYGO"
+printf "%s\n" "$*" >> "$CAPTURE_TINYGO"
 output=""
 while (($# > 0)); do
   if [[ "$1" == "-o" ]]; then
@@ -84,6 +84,10 @@ linux_capture="$test_root/strip-linux-arm64"
 grep -Fx -- "-s --strip-section-headers --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.comment $test_root/out-linux-arm64/wago-runtime-standard-tiny-linux-arm64" "$linux_capture" >/dev/null
 grep -Fx -- "-s --strip-section-headers --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.comment $test_root/out-linux-arm64/wago-runtime-minimal-tiny-linux-arm64" "$linux_capture" >/dev/null
 [[ $(wc -l <"$linux_capture") -eq 2 ]]
+
+[[ $(grep -c -- '-gc=conservative' "$test_root/tinygo-linux-arm64") -eq 2 ]]
+run_case linux amd64
+[[ $(grep -c -- '-gc=precise' "$test_root/tinygo-linux-amd64") -eq 2 ]]
 
 run_case linux riscv64
 [[ ! -e "$test_root/tinygo-linux-riscv64" ]]

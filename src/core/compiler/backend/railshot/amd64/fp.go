@@ -47,7 +47,7 @@ func (f *fn) occupyF(e *elem, r Reg) {
 		e.st.typ = e.valueType()
 	}
 	e.setElemKind(ekValue)
-	e.st.kind, e.st.reg, e.st.cval = stReg, r, 0
+	e.st.kind, e.st.reg, e.st.cval, e.st.aux = stReg, r, 0, 0
 	if e.st.hasGCRoot() && e.st.hasLogicalRoot() {
 		f.s.hasGCRoots = true
 	}
@@ -92,7 +92,7 @@ func (f *fn) allocFReg(avoid regMask) Reg {
 		return r
 	}
 	block := avoid.union(f.fpinned).union(f.fpinnedLocalMask).union(f.fconstMask()).union(f.v128ConstMask())
-	for e := f.s.firstUnspilled(); e != f.s.head; e = e.next {
+	for e := f.s.firstUnspilled(); e != f.s.head; e = f.s.next(e) {
 		if e.isValue() && e.st.kind == stReg && e.st.typ.isXMM() && !block.has(e.st.reg) {
 			r := e.st.reg
 			if profileEnabled {
@@ -125,8 +125,8 @@ func (f *fn) relinquishPinnedFLocal(avoid regMask) Reg {
 			continue
 		}
 		borrowed := false
-		for e := f.s.head.next; e != f.s.head; e = e.next {
-			if subtreeRefsLocal(e, x) {
+		for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
+			if f.s.subtreeRefsLocal(e, x) {
 				borrowed = true
 				break
 			}
@@ -165,7 +165,7 @@ func (f *fn) spillF(e *elem) {
 			}
 			f.fregUser[reg] = nil
 		}
-		f.replaceStorage(e, storage{kind: stSlot, typ: mtCustom, slot: uint32(slot)})
+		f.replaceStorage(e, storage{kind: stSlot, typ: mtCustom, aux: uint32(slot)})
 		return
 	}
 	if e.st.typ == mtV128 {
@@ -175,7 +175,7 @@ func (f *fn) spillF(e *elem) {
 			f.recordProfileCodeSite(before, "vector-spill")
 		}
 		f.fregUser[r] = nil
-		f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, slot: uint32(slot)})
+		f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, aux: uint32(slot)})
 		return
 	}
 	slot := f.allocSpillSlot()
@@ -184,7 +184,7 @@ func (f *fn) spillF(e *elem) {
 		f.recordProfileCodeSite(before, "fp-spill")
 	}
 	f.fregUser[r] = nil
-	f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, slot: uint32(slot)})
+	f.replaceStorage(e, storage{kind: stSlot, typ: e.st.typ, aux: uint32(slot)})
 }
 
 // materializeF ensures float value e lives in an XMM register and returns it.

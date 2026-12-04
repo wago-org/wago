@@ -7,7 +7,10 @@
 
 package wasm
 
-import "github.com/wago-org/wago/internal/buildfeatures"
+import (
+	"encoding/binary"
+	"github.com/wago-org/wago/internal/buildfeatures"
+)
 
 // ValidatedFuncFlags are architecture-neutral facts gathered while a function
 // body is being validated. They describe only successfully validated code.
@@ -48,6 +51,9 @@ const (
 	ValidatedFuncNeedsDetailedAdmission
 	// Type-indexed block encodings require multi-value even with zero results.
 	ValidatedFuncUsesMultiValue
+	// The atomic wait family includes notify. This flag identifies waits
+	// that need an additional timeout slot in a native helper.
+	ValidatedFuncUsesAtomicWaitTimeout
 )
 
 // ValidatedFuncFacts is the fixed, always-present summary produced for one
@@ -68,6 +74,8 @@ type ValidatedModuleAnalysis struct {
 	elemStateCount uint32
 	dataStateCount uint32
 	module         *Module
+	features       ValidationFeatures
+	limits         ValidationLimits
 	valid          bool
 }
 
@@ -95,6 +103,12 @@ func (a *ValidatedModuleAnalysis) ValidFor(m *Module) bool {
 	return a != nil && a.valid && a.module == m && len(a.funcs) == len(m.Code)
 }
 
+// ValidatedWithConfig reports whether validation used the same module, feature
+// grammar and resource limits. Borrowed facts require immutable source storage.
+func (a *ValidatedModuleAnalysis) ValidatedWithConfig(m *Module, features ValidationFeatures, limits ValidationLimits) bool {
+	return a.ValidFor(m) && a.features == features && a.limits == normalizedValidationLimits(limits)
+}
+
 // FuncCount returns the number of local function summaries.
 func (a *ValidatedModuleAnalysis) FuncCount() int { return len(a.funcs) }
 
@@ -111,16 +125,16 @@ func (a *ValidatedModuleAnalysis) ElemStateCount() uint32 { return a.elemStateCo
 func (a *ValidatedModuleAnalysis) DataStateCount() uint32 { return a.dataStateCount }
 
 func (v *funcValidator) observeValidatedInstruction(f *ValidatedFuncFacts, in *Instruction, segmentCounts *validationSegmentCounts) {
-	f.observe(in.Kind)
-	// All instructions with relevant immediates precede the SIMD range.
-	if in.Kind <= InstrElemDrop && validatedInstructionNeedsPayload(in.Kind) {
+	word := instructionFacts(in.Kind)
+	f.Flags |= word &^ validatedInstructionPayload
+	if word&validatedInstructionPayload != 0 {
 		v.observeValidatedInstructionPayload(f, in, segmentCounts)
 	}
 }
 
 // observeValidatedInstructionPayload records the uncommon facts that depend on
 // an instruction immediate rather than only its kind. The byte-backed validator
-// calls this only for instructions with relevant payloads.
+// calls this only for kinds whose instruction facts mark the payload.
 func (v *funcValidator) observeValidatedInstructionPayload(f *ValidatedFuncFacts, in *Instruction, segmentCounts *validationSegmentCounts) {
 	for _, typ := range in.ValTypes() {
 		f.observeValType(typ)
@@ -165,153 +179,18 @@ func (v *funcValidator) observeValidatedDynamicCall(f *ValidatedFuncFacts, typeI
 	}
 }
 
-func validatedInstructionNeedsPayload(kind InstrKind) bool {
-	switch kind {
-	case InstrSelect,
-		InstrMemoryInit, InstrDataDrop, InstrTableInit, InstrElemDrop,
-		InstrCallIndirect, InstrReturnCallIndirect, InstrCallRef, InstrReturnCallRef,
-		InstrRefNull, InstrRefTest, InstrRefCast, InstrBrOnCast, InstrBrOnCastFail:
-		return true
-	default:
-		return false
-	}
+const validatedInstructionPayload ValidatedFuncFlags = 1 << 31
+
+//go:generate go test -run ^TestValidatedInstructionTables$ -args -update-validated-instructions
+
+// The table holds the kind's fixed flags and its need for immediate inspection.
+func instructionFacts(kind InstrKind) ValidatedFuncFlags {
+	offset := int(kind) * 4
+	return ValidatedFuncFlags(binary.LittleEndian.Uint32([]byte(validatedInstructionWords)[offset : offset+4]))
 }
 
-const validatedNonAtomicMemory = ValidatedFuncTouchesMemory | ValidatedFuncUsesNonAtomicMemory
-
-// observe records the fixed facts for a successfully validated instruction.
 func (f *ValidatedFuncFacts) observe(kind InstrKind) {
-	if buildfeatures.SIMD != 0 && kind >= InstrV128Load && kind < InstrI8x16RelaxedSwizzle {
-		f.Flags |= ValidatedFuncUsesSIMD
-		if kind <= InstrV128Store || kind >= InstrV128Load8Lane && kind <= InstrV128Load64Zero {
-			f.Flags |= validatedNonAtomicMemory
-		}
-		return
-	}
-	if buildfeatures.SIMD != 0 && buildfeatures.RelaxedSIMD != 0 &&
-		kind >= InstrI8x16RelaxedSwizzle && kind <= InstrI32x4RelaxedDotI8x16I7x16AddS {
-		f.Flags |= ValidatedFuncUsesSIMD | ValidatedFuncNeedsDetailedAdmission | ValidatedFuncNeedsDetailedRequirements
-		return
-	}
-	// Only these classes have complete admission rules in the fixed summary.
-	// New instruction kinds retain exact admission and requirement scanning.
-	if !validatedInstructionAdmissionComplete(kind) {
-		f.Flags |= ValidatedFuncNeedsDetailedAdmission | ValidatedFuncNeedsDetailedRequirements
-	}
-	switch kind {
-	case InstrBlock, InstrIf, InstrBr, InstrBrIf, InstrBrTable,
-		InstrBrOnNull, InstrBrOnNonNull, InstrBrOnCast, InstrBrOnCastFail,
-		InstrReturn, InstrUnreachable:
-		f.Flags |= ValidatedFuncHasControl
-	case InstrLoop:
-		f.Flags |= ValidatedFuncHasControl | ValidatedFuncHasLoop
-	case InstrCall:
-		f.Flags |= ValidatedFuncHasDirectCall | ValidatedFuncMayCollect
-	case InstrReturnCall:
-		if buildfeatures.TailCall != 0 {
-			f.Flags |= ValidatedFuncHasDirectCall | ValidatedFuncHasTailCall | ValidatedFuncHasControl | ValidatedFuncMayCollect
-		}
-	case InstrCallIndirect:
-		f.Flags |= ValidatedFuncHasIndirectCall | ValidatedFuncTouchesTable | ValidatedFuncMayCollect
-	case InstrReturnCallIndirect:
-		if buildfeatures.TailCall != 0 {
-			f.Flags |= ValidatedFuncHasIndirectCall | ValidatedFuncHasTailCall | ValidatedFuncHasControl | ValidatedFuncMayCollect
-		}
-	case InstrCallRef:
-		f.Flags |= ValidatedFuncHasCallRef | ValidatedFuncUsesReferenceTypes | ValidatedFuncUsesTypedFunctionReferences | ValidatedFuncNeedsDetailedAdmission | ValidatedFuncMayCollect
-	case InstrReturnCallRef:
-		if buildfeatures.TailCall != 0 {
-			f.Flags |= ValidatedFuncHasCallRef | ValidatedFuncHasTailCall | ValidatedFuncHasControl | ValidatedFuncUsesReferenceTypes | ValidatedFuncUsesTypedFunctionReferences | ValidatedFuncNeedsDetailedAdmission | ValidatedFuncMayCollect
-		}
-	case InstrGlobalGet, InstrGlobalSet:
-		f.Flags |= ValidatedFuncTouchesGlobal
-	case InstrTableGet, InstrTableSet, InstrTableSize, InstrTableGrow,
-		InstrTableFill, InstrTableCopy, InstrTableInit, InstrElemDrop:
-		f.Flags |= ValidatedFuncTouchesTable | ValidatedFuncUsesReferenceTypes
-	}
-	switch kind {
-	case InstrReturnCall, InstrReturnCallIndirect, InstrReturnCallRef:
-		if buildfeatures.TailCall != 0 {
-			f.Flags |= ValidatedFuncNeedsDetailedAdmission
-		}
-	case InstrMemoryInit, InstrDataDrop, InstrMemoryCopy, InstrMemoryFill,
-		InstrTableInit, InstrElemDrop, InstrTableCopy:
-		f.Flags |= ValidatedFuncUsesBulkMemory
-	case InstrI32TruncSatF32S, InstrI32TruncSatF32U, InstrI32TruncSatF64S, InstrI32TruncSatF64U,
-		InstrI64TruncSatF32S, InstrI64TruncSatF32U, InstrI64TruncSatF64S, InstrI64TruncSatF64U:
-		f.Flags |= ValidatedFuncUsesSaturatingTrunc
-	case InstrRefNull, InstrRefIsNull, InstrRefFunc, InstrRefEq:
-		f.Flags |= ValidatedFuncUsesReferenceTypes
-	case InstrRefAsNonNull, InstrBrOnNull, InstrBrOnNonNull:
-		f.Flags |= ValidatedFuncUsesReferenceTypes | ValidatedFuncUsesTypedFunctionReferences | ValidatedFuncNeedsDetailedAdmission
-	case InstrRefI31, InstrI31GetS, InstrI31GetU, InstrRefTest, InstrRefCast,
-		InstrBrOnCast, InstrBrOnCastFail, InstrAnyConvertExtern, InstrExternConvertAny:
-		f.Flags |= ValidatedFuncUsesReferenceTypes | ValidatedFuncUsesGC | ValidatedFuncNeedsDetailedAdmission
-	case InstrTryTable:
-		if buildfeatures.ExceptionHandling != 0 {
-			f.Flags |= ValidatedFuncHasControl | ValidatedFuncUsesExceptionHandling | ValidatedFuncNeedsDetailedAdmission
-		}
-	case InstrThrow, InstrThrowRef:
-		if buildfeatures.ExceptionHandling != 0 {
-			f.Flags |= ValidatedFuncUsesExceptionHandling | ValidatedFuncNeedsDetailedAdmission
-		}
-	case InstrMemoryGrow:
-		f.Flags |= ValidatedFuncUsesMemoryGrow
-	case InstrTableGrow:
-		f.Flags |= ValidatedFuncUsesTableGrow
-	}
-	if buildfeatures.SignExtensionOps != 0 && kind >= InstrI32Extend8S && kind <= InstrI64Extend32S {
-		f.Flags |= ValidatedFuncUsesSignExtension
-	}
-	if kind == InstrRefFunc {
-		f.Flags |= ValidatedFuncUsesRefFunc
-	}
-	if kind >= InstrStringConst && kind <= InstrStringEncodeWtf8Array {
-		f.Flags |= ValidatedFuncNeedsDetailedRequirements | ValidatedFuncNeedsDetailedAdmission
-	}
-	if kind >= InstrStructNew && kind <= InstrArrayInitElem {
-		f.Flags |= ValidatedFuncUsesReferenceTypes | ValidatedFuncUsesGC | ValidatedFuncNeedsDetailedAdmission
-	}
-	if kind >= InstrRefGetDesc && kind <= InstrExternConvertAny {
-		f.Flags |= ValidatedFuncUsesReferenceTypes | ValidatedFuncUsesGC | ValidatedFuncNeedsDetailedAdmission
-	}
-	if buildfeatures.Threads != 0 && IsCoreAtomicInstructionKind(kind) {
-		f.Flags |= ValidatedFuncUsesThreads | ValidatedFuncTouchesMemory
-		if kind >= InstrMemoryAtomicNotify && kind <= InstrMemoryAtomicWait64 {
-			f.Flags |= ValidatedFuncUsesAtomicWait
-		}
-	} else if kind >= InstrI32Load && kind <= InstrMemoryGrow ||
-		kind == InstrMemoryInit || kind == InstrMemoryCopy || kind == InstrMemoryFill {
-		f.Flags |= validatedNonAtomicMemory
-	}
-	switch kind {
-	case InstrStructNew, InstrStructNewDefault,
-		InstrArrayNew, InstrArrayNewDefault, InstrArrayNewFixed, InstrArrayNewData, InstrArrayNewElem:
-		f.Flags |= ValidatedFuncMayAllocate | ValidatedFuncMayCollect
-	}
-}
-
-// Keep the proposal classes explicit. Numeric ranges are closed at their last
-// named member; appending a new proposal does not grant it summary admission.
-func validatedInstructionAdmissionComplete(kind InstrKind) bool {
-	if kind >= InstrI32Const && kind <= InstrI64Extend32S ||
-		kind >= InstrI32Load && kind <= InstrMemoryGrow ||
-		kind >= InstrI32TruncSatF32S && kind <= InstrI64TruncSatF64U ||
-		kind >= InstrV128Load && kind <= InstrF64x2ConvertLowI32x4U {
-		return true
-	}
-	switch kind {
-	case InstrUnreachable, InstrNop, InstrBlock, InstrLoop, InstrIf,
-		InstrBr, InstrBrIf, InstrBrTable, InstrReturn, InstrCall, InstrCallIndirect,
-		InstrDrop, InstrSelect, InstrLocalGet, InstrLocalSet, InstrLocalTee,
-		InstrGlobalGet, InstrGlobalSet, InstrTableGet, InstrTableSet,
-		InstrMemoryInit, InstrDataDrop, InstrMemoryCopy, InstrMemoryFill,
-		InstrTableInit, InstrElemDrop, InstrTableCopy, InstrTableGrow, InstrTableSize, InstrTableFill,
-		InstrRefIsNull, InstrRefFunc, InstrRefEq:
-		return true
-	default:
-		return false
-	}
+	f.Flags |= instructionFacts(kind) &^ validatedInstructionPayload
 }
 
 func (f *ValidatedFuncFacts) observeValType(typ ValType) {

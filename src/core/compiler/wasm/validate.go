@@ -51,6 +51,16 @@ const MaximumFunctionLocals uint32 = 1<<16 - 1
 // MaximumMemoriesPerModule is the largest configurable validation ceiling.
 const MaximumMemoriesPerModule uint32 = 4096
 
+func normalizedValidationLimits(l ValidationLimits) ValidationLimits {
+	if l.MaxFunctionLocals == 0 {
+		l.MaxFunctionLocals = DefaultMaxFunctionLocals
+	}
+	if l.MaxMemoriesPerModule == 0 {
+		l.MaxMemoriesPerModule = DefaultMaxMemoriesPerModule
+	}
+	return l
+}
+
 var defaultValidationLimits = ValidationLimits{
 	MaxFunctionLocals:    DefaultMaxFunctionLocals,
 	MaxMemoriesPerModule: DefaultMaxMemoriesPerModule,
@@ -124,12 +134,7 @@ func validateModuleWithWorkersFeaturesAndLimitsAnalysis(m *Module, direct *direc
 			}
 		}()
 	}
-	if limits.MaxFunctionLocals == 0 {
-		limits.MaxFunctionLocals = DefaultMaxFunctionLocals
-	}
-	if limits.MaxMemoriesPerModule == 0 {
-		limits.MaxMemoriesPerModule = DefaultMaxMemoriesPerModule
-	}
+	limits = normalizedValidationLimits(limits)
 	if limits.MaxFunctionLocals > MaximumFunctionLocals {
 		return &ValidationError{Code: ErrInvalidLimitRange, Func: -1, Detail: "configured function local limit exceeds 65535"}
 	}
@@ -159,6 +164,7 @@ func validateModuleWithWorkersFeaturesAndLimitsAnalysis(m *Module, direct *direc
 	}
 	err = v.validateFunctions(workers)
 	if err == nil && analysis != nil {
+		analysis.features, analysis.limits = features, limits
 		analysis.finish()
 	}
 	// TinyGo's conservative collector needs the metadata owners to remain live
@@ -320,6 +326,9 @@ func (v *moduleValidator) validateFunctionsParallel(workers int) error {
 // without mutating the frozen map so malformed modules remain race-free.
 func (v *moduleValidator) freezeCompCache() {
 	v.ensureTypeIndex()
+	if v.plainFunctionTypes {
+		return
+	}
 	typeCount := len(v.flatSubTypes)
 	for i := 0; i < typeCount; i++ {
 		_, _ = v.resolvedCompType(TypeIdx{Index: uint32(i)})
@@ -339,6 +348,11 @@ type moduleValidator struct {
 	// analysisFuncBase converts the absolute funcIndex already carried by a
 	// funcValidator into the caller-owned declared-function summary index.
 	analysisFuncBase int
+
+	// A validated table of singleton, primitive function types can be read
+	// directly from the module. No indexes or resolved copies are needed.
+	plainFunctionTypes bool
+	hasDeclarationRefs bool
 
 	// declaredFuncBits is the module validation context's declared function-
 	// reference set. The inline word keeps the common <=64-function module from
@@ -388,7 +402,6 @@ func (v *moduleValidator) err(c ValidationErrorCode, d string) error {
 
 // Initialize the instruction effects before validating bodies or starting workers.
 func ensureValidationEffects() {
-	scalarEffectsOnce.Do(fillScalarEffects)
 	ensureSIMDEffects()
 }
 
@@ -412,7 +425,7 @@ func (v *moduleValidator) validateModule() error {
 		}
 	}
 	for _, ti := range v.m.FuncTypes {
-		if !v.validTypeIdx(ti) || v.funcTypeFromTypeIdx(ti) == nil {
+		if v.funcTypeFromTypeIdx(ti) == nil {
 			return v.err(ErrUnknownType, "function section")
 		}
 	}
@@ -745,6 +758,9 @@ func (v *moduleValidator) validateValTypeInRecGroup(t ValType, recGroup int) err
 			return nil
 		}
 	case ValRef:
+		if recGroup >= 0 {
+			v.hasDeclarationRefs = true
+		}
 		if !buildfeatures.ReferenceSignatures {
 			return v.err(ErrUnsupportedFeature, "reference-types is disabled in this build")
 		}

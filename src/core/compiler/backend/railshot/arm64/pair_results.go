@@ -35,12 +35,13 @@ func (f *fn) placeDirectIntegerPair() {
 	var regs [2]Reg
 	// Realize both results before overwriting either incoming argument register.
 	for i := range regs {
-		reg := f.materialize(roots[i])
+		root := f.s.node(roots[i])
+		reg := f.materialize(root)
 		if reg == X0 || reg == X1 {
 			safe := f.allocReg(maskOf(X0, X1))
 			f.a.MovReg64(safe, reg)
 			f.release(reg)
-			f.occupy(roots[i], safe)
+			f.occupy(root, safe)
 			reg = safe
 		}
 		regs[i] = reg
@@ -59,7 +60,7 @@ func (f *fn) placeDirectIntegerPair() {
 	}
 	for i, reg := range regs {
 		f.release(reg)
-		f.erase(roots[i])
+		f.erase(f.s.node(roots[i]))
 	}
 	if regallocCheckEnabled {
 		f.checkRestoreWrites(writes)

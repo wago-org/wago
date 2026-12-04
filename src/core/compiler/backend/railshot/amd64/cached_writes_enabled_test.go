@@ -79,7 +79,7 @@ func TestRegallocReadInputGP64Normalization(t *testing.T) {
 	f := cachedWriteFunction(t)
 	f.pinnedLocalMask = maskOf(R13)
 	f.pushValue(storage{kind: stLocalReg, typ: mtI32, reg: R13})
-	f.pushValue(storage{kind: stLocalReg, typ: mtI64, reg: R13, idx: 1})
+	f.pushValue(storage{kind: stLocalReg, typ: mtI64, reg: R13, aux: 1})
 	r := wasm.ReaderFrom([]byte{0, 0})
 	requireAllocationFailure(t, "read-only GP input", func() {
 		if err := f.memStore(&r, 8); err != nil {

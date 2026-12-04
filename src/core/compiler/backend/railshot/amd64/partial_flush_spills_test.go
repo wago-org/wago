@@ -38,7 +38,7 @@ func TestPartialFlushKeepsNewVectorSpillsAboveDestinations(t *testing.T) {
 			}
 			roots := f.rootsBottomToTop()
 			for i, root := range roots[:len(roots)-1] {
-				if root.st.kind != stSlot || root.st.typ != mtV128 || root.st.slot != uint32(i*2) {
+				if root.st.kind != stSlot || root.st.typ != mtV128 || root.st.aux != uint32(i*2) {
 					t.Fatalf("root%d is not canonical: %+v", i, root.st)
 				}
 			}
@@ -53,11 +53,11 @@ func TestPartialFlushPreservesLiveSuffix(t *testing.T) {
 		t.Run(fmt.Sprint(floor), func(t *testing.T) {
 			f := fn{a: &encoder.Asm{}, s: newStack(), spillFloor: floor, globalCellReg: regNone}
 			prefix := f.pushValue(storage{kind: stConst, typ: mtI64, cval: 53})
-			left := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 0})
-			right := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 1})
+			left := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 0})
+			right := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 1})
 			f.pushBinOp(opAdd, mtI64)
 			boundary := f.s.back()
-			vector := f.pushValue(storage{kind: stSlot, typ: mtV128, slot: 0})
+			vector := f.pushValue(storage{kind: stSlot, typ: mtV128, aux: 0})
 			live := f.pushReg(RAX, mtI64)
 			f.pinned = maskOf(RAX)
 			f.setStackGCRoot(left, true)
@@ -65,11 +65,11 @@ func TestPartialFlushPreservesLiveSuffix(t *testing.T) {
 			if got := f.flushBelow(boundary); got != 1 {
 				t.Fatalf("flushed %d roots, want 1", got)
 			}
-			if prefix.st.kind != stSlot || prefix.st.slot != 0 {
+			if prefix.st.kind != stSlot || prefix.st.aux != 0 {
 				t.Fatal("prefix was not canonicalized")
 			}
-			if left.st.slot < uint32(max(floor, 2)) || vector.st.slot <= left.st.slot {
-				t.Fatalf("suffix sources not staged: scalar=%d vector=%d", left.st.slot, vector.st.slot)
+			if left.st.aux < uint32(max(floor, 2)) || vector.st.aux <= left.st.aux {
+				t.Fatalf("suffix sources not staged: scalar=%d vector=%d", left.st.aux, vector.st.aux)
 			}
 			if !left.st.hasGCRoot() || vector.st.typ != mtV128 || vector.st.kind != stSlot {
 				t.Fatal("staging changed suffix metadata")
@@ -81,7 +81,7 @@ func TestPartialFlushPreservesLiveSuffix(t *testing.T) {
 			if roots := f.rootsBottomToTop(); len(roots) != 4 || roots[1] != boundary || roots[2] != vector || roots[3] != live {
 				t.Fatal("partial flush changed the logical suffix")
 			}
-			if f.maxSpill < int(vector.st.slot)+2 {
+			if f.maxSpill < int(vector.st.aux)+2 {
 				t.Fatal("frame does not cover the staged vector")
 			}
 		})
@@ -93,11 +93,11 @@ func TestPartialFlushLaterSpillPreservesStagedSuffix(t *testing.T) {
 		t.Run(fmt.Sprint(typ), func(t *testing.T) {
 			f := fn{a: &encoder.Asm{}, s: newStack(), globalCellReg: regNone}
 			prefix := f.pushValue(storage{kind: stConst, typ: mtI64, cval: 53})
-			suffix := f.pushValue(storage{kind: stSlot, typ: typ, slot: 0})
+			suffix := f.pushValue(storage{kind: stSlot, typ: typ, aux: 0})
 			if got := f.flushBelow(suffix); got != 1 {
 				t.Fatalf("flushed %d roots, want 1", got)
 			}
-			if suffix.st.slot == 0 {
+			if suffix.st.aux == 0 {
 				t.Fatal("suffix was not staged away from the canonical prefix")
 			}
 			f.erase(prefix)
@@ -105,7 +105,7 @@ func TestPartialFlushLaterSpillPreservesStagedSuffix(t *testing.T) {
 			f.spill(later)
 			end := suffix.st.slotIndex() + typ.stackSlots()
 			if later.st.slotIndex() < end {
-				t.Fatalf("later spill at slot %d overlaps live staged suffix [%d,%d)", later.st.slot, suffix.st.slot, end)
+				t.Fatalf("later spill at slot %d overlaps live staged suffix [%d,%d)", later.st.aux, suffix.st.aux, end)
 			}
 		})
 	}
@@ -114,11 +114,11 @@ func TestPartialFlushLaterSpillPreservesStagedSuffix(t *testing.T) {
 func TestStageFlushCopiesToCanonicalSlotsBackwards(t *testing.T) {
 	f := fn{a: &encoder.Asm{B: make([]byte, 0, 128)}, s: newStack(), spillFloor: 5, maxSpill: 10}
 	prefix := f.pushValue(storage{kind: stConst, typ: mtI64, cval: 53})
-	scalar := f.pushValue(storage{kind: stSlot, typ: mtF64, slot: 0})
-	vector := f.pushValue(storage{kind: stSlot, typ: mtV128, slot: 1})
-	tail := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 3})
+	scalar := f.pushValue(storage{kind: stSlot, typ: mtF64, aux: 0})
+	vector := f.pushValue(storage{kind: stSlot, typ: mtV128, aux: 1})
+	tail := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 3})
 	tail.st.setGCRoot(true)
-	high := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 9})
+	high := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 9})
 	live := f.pushReg(RAX, mtI64)
 	f.pinned = maskOf(RAX)
 	roots := [...]*elem{prefix, scalar, vector, tail}
@@ -137,12 +137,12 @@ func TestStageFlushCopiesToCanonicalSlotsBackwards(t *testing.T) {
 	wantSlots := [...]uint32{0, 1, 2, 4}
 	for i, root := range roots {
 		want := original[i]
-		want.slot = wantSlots[i]
+		want.aux = wantSlots[i]
 		if root.st != want {
 			t.Fatalf("root %d storage = %+v, want %+v", i, root.st, want)
 		}
 	}
-	if high.st.slot != 9 || f.regUser[RAX] != live || f.pinned != maskOf(RAX) || f.spillFloor != 5 || f.maxSpill != 10 {
+	if high.st.aux != 9 || f.regUser[RAX] != live || f.pinned != maskOf(RAX) || f.spillFloor != 5 || f.maxSpill != 10 {
 		t.Fatal("direct copy changed live suffix, register ownership, floor, or frame extent")
 	}
 	want := fn{a: &encoder.Asm{}}
@@ -158,24 +158,24 @@ func TestStageFlushCopiesToCanonicalSlotsBackwards(t *testing.T) {
 
 func TestStageFlushKeepsPermutedSourcesDisjoint(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack(), spillFloor: 2}
-	left := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 1})
-	right := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 0})
+	left := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 1})
+	right := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 0})
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 1})
 	f.stageFlushSpills(2, []*elem{left, right})
-	if left.st.slot != 2 || right.st.slot != 2+1 || f.maxSpill != 2+2 {
-		t.Fatalf("permuted sources were not staged disjointly: %d %d max=%d", left.st.slot, right.st.slot, f.maxSpill)
+	if left.st.aux != 2 || right.st.aux != 2+1 || f.maxSpill != 2+2 {
+		t.Fatalf("permuted sources were not staged disjointly: %d %d max=%d", left.st.aux, right.st.aux, f.maxSpill)
 	}
 }
 
 func TestStageFlushDirectSkipsSafeSlots(t *testing.T) {
 	f := fn{a: &encoder.Asm{}, s: newStack(), spillFloor: 4, maxSpill: 6}
-	canonical := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 0})
+	canonical := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 0})
 	prefix := f.pushValue(storage{kind: stConst, typ: mtI64, cval: 53})
-	moving := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 1})
-	high := f.pushValue(storage{kind: stSlot, typ: mtI64, slot: 5})
+	moving := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 1})
+	high := f.pushValue(storage{kind: stSlot, typ: mtI64, aux: 5})
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 1})
 	f.stageFlushSpills(4, []*elem{canonical, prefix, moving, high})
-	if canonical.st.slot != 0 || moving.st.slot != 2 || high.st.slot != 5 || f.maxSpill != 6 {
+	if canonical.st.aux != 0 || moving.st.aux != 2 || high.st.aux != 5 || f.maxSpill != 6 {
 		t.Fatal("direct copy changed a safe source or staged an unnecessary range")
 	}
 	want := fn{a: &encoder.Asm{}}

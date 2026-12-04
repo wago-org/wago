@@ -351,7 +351,7 @@ func (f *fn) planPureVectors(p *pureReducePlan) (v pureVectorLayout, ok bool) {
 	inuse := f.blockedFRegs(0)
 	alloc := func() Reg {
 		for _, r := range fpAllocRegs {
-			if !inuse.has(r) && f.fregUser[r] == nil {
+			if !inuse.has(r) && f.fregUser[r] == nilNodeID {
 				inuse = inuse.add(r)
 				v.mask = v.mask.add(r)
 				return r

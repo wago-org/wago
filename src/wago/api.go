@@ -3093,38 +3093,34 @@ func (in *Instance) Invoke(export string, args ...uint64) ([]uint64, error) {
 				return out, err
 			}
 		}
-		if in.executionFlags.Load()&executionFlagNativeScalarLeaf == 0 || !in.c.boundedNativeScalarLeaf() {
-			return in.invokeEntry(export, args, invocationContextSet{})
-		}
 	}
-	state := in.pluginState.Load()
-	if state != nil && state.invokeMu.state.shared == &in.invocationState.word && in.invocationState.word.CompareAndSwap(0, instanceFastAdmission) {
-		// The common single-export hit avoids the cache-search call.
-		ic := &in.ic[0]
-		if !ic.valid || !sameExportName(ic.export, export) {
-			ic = in.findInvokeCache(export)
-		}
-		privateRefStore := in.refStore == nil || in.refStore.private
-		isolatedWrapper := ic != nil && invokePrivateEntryEnabled && preparedIsolatedEntryEnabled && ic.entryMode == preparedEntryIsolated
-		if ic != nil && (directIntegerForImage && ic.directIntFast || directFloatOrMixedForImage && ic.directFloatFast || isolatedWrapper) && len(args) == int(ic.paramSlots) && privateRefStore && state.guestStorageBorrow.Load() == 0 && in.preparedFastStateValid() {
-			var out []uint64
-			var err error
-			if cachedBoundedI32OneArgForImage && ic.directI32Fast && len(args) == 1 {
-				out, err = in.invokeCachedDirectI32ToI32(ic, args[0])
-			} else if directIntegerForImage && ic.directIntFast || directFloatOrMixedForImage && ic.directFloatFast {
-				entry := ic.directEntry
-				if cachedIntOneArgForImage && ic.directIntFast && len(args) == 1 && ic.resultSlots <= 1 {
-					out, err = in.invokeCachedDirectInt1(ic, entry, args[0])
-				} else {
-					out, err = in.invokeCachedDirectNumeric(ic, entry, args)
+	if in != nil && (!in.syncMode || in.executionFlags.Load()&executionFlagNativeScalarLeaf != 0 && in.c.boundedNativeScalarLeaf()) {
+		state := in.pluginState.Load()
+		if state != nil && state.invokeMu.state.shared == &in.invocationState.word && in.invocationState.word.CompareAndSwap(0, instanceFastAdmission) {
+			// The common single-export hit avoids the cache-search call.
+			ic := &in.ic[0]
+			if !ic.valid || !sameExportName(ic.export, export) {
+				ic = in.findInvokeCache(export)
+			}
+			if ic != nil && ic.numericRoute != cachedNumericUnavailable && len(args) == int(ic.paramSlots) &&
+				(in.refStore == nil || in.refStore.private) && state.guestStorageBorrow.Load() == 0 && in.preparedFastStateValid() {
+				var out []uint64
+				var err error
+				switch ic.numericRoute {
+				case cachedNumericI32:
+					out, err = in.invokeCachedDirectI32ToI32(ic, args[0])
+				case cachedNumericInteger1:
+					out, err = in.invokeCachedDirectInt1(ic, ic.directEntry, args[0])
+				case cachedNumericRegisters:
+					out, err = in.invokeCachedDirectNumeric(ic, ic.directEntry, args)
+				default:
+					out, err = in.invokeCachedNumericEntry(export, ic, args, true, false)
 				}
-			} else {
-				out, err = in.invokeCachedNumericEntry(export, ic, args, true, false)
+				in.endFastInvocation(state)
+				return out, err
 			}
 			in.endFastInvocation(state)
-			return out, err
 		}
-		in.endFastInvocation(state)
 	}
 	return in.invokeEntry(export, args, invocationContextSet{})
 }
@@ -3642,14 +3638,8 @@ func (in *Instance) invokeCachedNumericEntry(export string, ic *invokeCache, arg
 	if guardedGrowthForImage && guardedMemoryGrowEntry(in.c.InternalEntry[ic.li]) {
 		defer in.commitGuardedGrowth()
 	}
-	if len(args) != int(ic.paramSlots) {
-		return nil, fmt.Errorf("%s expects %d arg slot(s), got %d", export, ic.paramSlots, len(args))
-	}
-	if len(args) > len(in.serArgs)/8 {
-		return nil, fmt.Errorf("%s requires %d arg slot(s), instance buffer has %d", export, len(args), len(in.serArgs)/8)
-	}
-	if int(ic.resultSlots) > len(in.results)/8 {
-		return nil, fmt.Errorf("%s requires %d result slot(s), instance buffer has %d", export, ic.resultSlots, len(in.results)/8)
+	if len(args) != int(ic.paramSlots) || len(args) > len(in.serArgs)/8 || int(ic.resultSlots) > len(in.results)/8 {
+		return nil, in.cachedNumericArgumentError(export, ic, len(args))
 	}
 	copyPublicScalarSlotsByClass(nativeUint64Slots(in.serArgs), args, ic.slotWide[:ic.paramSlots], ic.paramWidthClass)
 	if len(in.hostLog) > 0 {
@@ -3658,16 +3648,7 @@ func (in *Instance) invokeCachedNumericEntry(export string, ic *invokeCache, arg
 	entry := in.base + uintptr(in.c.Entry[ic.li])
 	var err error
 	if hostFunctionImportsBuilt && hostScalar && (goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64") {
-		state := in.ensurePluginState()
-		if state.hostInvokeCache == nil {
-			state.hostInvokeCache = make([]*WasmFunc, in.invokeCacheSlotCount())
-		}
-		fn := state.hostInvokeCache[ic.slotIndex]
-		if fn == nil {
-			fn = &WasmFunc{in: in, export: export, entry: entry}
-			state.hostInvokeCache[ic.slotIndex] = fn
-		}
-		err = fn.callScalarHostPrepared()
+		err = in.callCachedScalarHost(export, entry, ic.slotIndex)
 	} else if syncHostControlForImage && in.syncMode && ic.entryMode == preparedEntryIsolated && ic.boundedWrapper {
 		err = in.callPreparedIsolated(entry, in.trap, reserved, true)
 	} else if syncHostControlForImage && in.syncMode {
@@ -3690,6 +3671,34 @@ func (in *Instance) invokeCachedNumericEntry(export string, ic *invokeCache, arg
 	out := in.resultVals[:ic.resultSlots]
 	copyPublicScalarSlotsByClass(out, nativeUint64Slots(in.results), ic.slotWide[ic.paramSlots:], ic.resultWidthClass)
 	return out, nil
+}
+
+//go:noinline
+func (in *Instance) cachedNumericArgumentError(export string, ic *invokeCache, argSlots int) error {
+	if argSlots != int(ic.paramSlots) {
+		return fmt.Errorf("%s expects %d arg slot(s), got %d", export, ic.paramSlots, argSlots)
+	}
+	if argSlots > len(in.serArgs)/8 {
+		return fmt.Errorf("%s requires %d arg slot(s), instance buffer has %d", export, argSlots, len(in.serArgs)/8)
+	}
+	if int(ic.resultSlots) > len(in.results)/8 {
+		return fmt.Errorf("%s requires %d result slot(s), instance buffer has %d", export, ic.resultSlots, len(in.results)/8)
+	}
+	return nil
+}
+
+//go:noinline
+func (in *Instance) callCachedScalarHost(export string, entry uintptr, slot uint8) error {
+	state := in.ensurePluginState()
+	if state.hostInvokeCache == nil {
+		state.hostInvokeCache = make([]*WasmFunc, in.invokeCacheSlotCount())
+	}
+	fn := state.hostInvokeCache[slot]
+	if fn == nil {
+		fn = &WasmFunc{in: in, export: export, entry: entry}
+		state.hostInvokeCache[slot] = fn
+	}
+	return fn.callScalarHostPrepared()
 }
 
 //go:noinline
@@ -4382,65 +4391,60 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 		}
 	}
 	if gfi < 0 {
-		return nil, fmt.Errorf("export %q function index %d out of range", export, gfi)
+		return nil, invokeExportIndexError(export, gfi)
 	}
 	if functionReexportsForImage && gfi < in.c.NumImports {
-		if gfi >= len(in.c.Imports) {
-			return nil, fmt.Errorf("export %q imported function index %d has no binding", export, gfi)
-		}
-		if ex, ok := railshotNativeFunctionAttachment(in, gfi); (!ok || ex == nil || ex.inst == nil) && (gfi >= len(in.syncHosts) || !in.syncHosts[gfi].callable()) {
-			return nil, fmt.Errorf("export %q is an imported function without a callable owner", export)
-		}
-		slot, index := in.nextInvokeCacheSlot()
-		*slot = invokeCache{export: export, valid: true, li: -1 - gfi, slotWide: slot.slotWide[:0], slotIndex: index}
-		return slot, nil
+		return in.fillImportedInvokeCache(export, gfi)
 	}
 	li := gfi - in.c.NumImports
 	if li < 0 || li >= len(in.c.Funcs) {
-		return nil, fmt.Errorf("export %q function index %d out of range", export, gfi)
+		return nil, invokeExportIndexError(export, gfi)
 	}
 	sig := in.c.Funcs[li]
 	paramSlots, resultSlots := len(sig.Params), len(sig.Results)
-	if vectorInvocationForImage {
-		var err error
-		paramSlots, err = valTypesSlots(sig.Params)
-		if err != nil {
-			return nil, fmt.Errorf("%s parameter slots: %w", export, err)
+	var widths []bool
+	var paramWidthClass, resultWidthClass scalarSlotWidthClass
+	var hasRefParams, hasRefResults bool
+	if wideInvocationSlotsForImage {
+		widths, paramSlots, paramWidthClass, resultWidthClass, hasRefParams, hasRefResults = smallInvokeSlotWidths(sig.Params, sig.Results)
+		resultSlots = len(widths) - paramSlots
+		if widths == nil {
+			var err error
+			paramSlots, resultSlots, err = invokeLargeSlotCounts(export, sig)
+			if err != nil {
+				return nil, err
+			}
 		}
-		resultSlots, err = valTypesSlots(sig.Results)
-		if err != nil {
-			return nil, fmt.Errorf("%s result slots: %w", export, err)
-		}
-	}
-	hasReferenceParams := referenceSignatureTypesForImage && hasReferenceValType(sig.Params)
-	hasReferenceResults := referenceSignatureTypesForImage && hasReferenceValType(sig.Results)
-	const maxCachedSlots = int(^uint32(0) >> 1)
-	if paramSlots > maxCachedSlots || resultSlots > maxCachedSlots {
-		return nil, fmt.Errorf("%s signature has too many value slots to cache", export)
 	}
 	if standaloneBareImage && (paramSlots > buildfeatures.StandaloneMaxParamSlots || resultSlots > buildfeatures.StandaloneMaxResultSlots) {
 		return nil, fmt.Errorf("%s signature exceeds the standalone invocation slot profile", export)
 	}
 	slot, index := in.nextInvokeCacheSlot()
-	slotCount := paramSlots + resultSlots
-	var widths []bool
-	if wideInvocationSlotsForImage {
-		widths = slot.slotWide[:0]
-		if cap(widths) < slotCount {
-			widths = make([]bool, 0, slotCount)
-		}
-		widths = appendValTypeSlotWidths(widths, sig.Params)
-		widths = appendValTypeSlotWidths(widths, sig.Results)
-	} else {
-		widths = standaloneNarrowSlotWidths[:slotCount:slotCount]
+	if !wideInvocationSlotsForImage {
+		slots := paramSlots + resultSlots
+		widths = standaloneNarrowSlotWidths[:slots:slots]
+		paramWidthClass = classifyScalarSlotWidths(widths[:paramSlots])
+		resultWidthClass = classifyScalarSlotWidths(widths[paramSlots:])
+	} else if widths == nil {
+		widths, paramWidthClass, hasRefParams = appendInvokeSlotWidths(invokeWidthBacking(slot.slotWide, paramSlots+resultSlots), sig.Params)
+		widths, resultWidthClass, hasRefResults = appendInvokeSlotWidths(widths, sig.Results)
+	} else if cap(slot.slotWide) > smallInvokeWidthSlots {
+		backing := slot.slotWide[:len(widths)]
+		copy(backing, widths)
+		widths = backing
 	}
+	hasRefParams = referenceSignatureTypesForImage && hasRefParams
+	hasRefResults = referenceSignatureTypesForImage && hasRefResults
+	hasRefs := hasRefParams || hasRefResults
 	entryMode := preparedEntryGeneral
 	directEntryMode := preparedEntryGeneral
+	directPrepared := in.c.directPreparedAt(li)
+	bounded := in.c.directPreparedBoundedAt(li)
 	var scalarWideMask uint8
-	if !hasReferenceParams && !hasReferenceResults {
+	if !hasRefs {
 		entryMode = in.preparedEntryMode()
 		directEntryMode = entryMode
-		if directEntryMode == preparedEntryGeneral && in.c.boundsMode == BoundsChecksSignalsBased && in.c.directPreparedAt(li) {
+		if directEntryMode == preparedEntryGeneral && in.c.boundsMode == BoundsChecksSignalsBased && directPrepared {
 			directEntryMode = in.preparedMemoryFreeEntryMode()
 		}
 		if wideInvocationSlotsForImage && paramSlots <= 4 {
@@ -4453,18 +4457,18 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 			}
 		}
 	}
-	directIntFast := directIntegerForImage && preparedCallEnabled && invokePrivateEntryEnabled && preparedIsolatedEntryEnabled &&
-		preparedDirectIntSupported && preparedDirectIntEnabled && directEntryMode == preparedEntryIsolated &&
-		preparedDirectIntSignature(sig) && in.c.directPreparedAt(li) &&
-		preparedDirectIntegerArityForImage(paramSlots, resultSlots) &&
-		(!preparedDirectWideSupported || paramSlots <= 4 && resultSlots <= 2 || in.c.directPreparedBoundedAt(li)) &&
-		(resultSlots <= 1 || preparedDirectPairSupported && in.c.directPreparedBoundedAt(li))
-	directFloatFast := directFloatForImage && preparedCallEnabled && invokePrivateEntryEnabled && preparedIsolatedEntryEnabled &&
-		preparedDirectIntEnabled && directEntryMode == preparedEntryIsolated &&
-		preparedDirectFloatSignatureForImage(sig) && in.c.directPreparedAt(li) && in.c.directPreparedBoundedAt(li)
-	directMixedFast := directMixedForImage && preparedCallEnabled && invokePrivateEntryEnabled && preparedIsolatedEntryEnabled &&
-		preparedDirectIntEnabled && directEntryMode == preparedEntryIsolated &&
-		preparedDirectMixedSignature(sig) && in.c.directPreparedAt(li) && in.c.directPreparedBoundedAt(li)
+	var directIntFast, directFloatFast, directMixedFast bool
+	if preparedCallEnabled && invokePrivateEntryEnabled && preparedIsolatedEntryEnabled &&
+		preparedDirectIntEnabled && directEntryMode == preparedEntryIsolated && directPrepared {
+		directIntFast = directIntegerForImage && preparedDirectIntSupported && preparedDirectIntSignature(sig) &&
+			preparedDirectIntegerArityForImage(paramSlots, resultSlots) &&
+			(!preparedDirectWideSupported || paramSlots <= 4 && resultSlots <= 2 || bounded) &&
+			(resultSlots <= 1 || preparedDirectPairSupported && bounded)
+		if preparedDirectFloatSupported && bounded {
+			directFloatFast = directFloatForImage && preparedDirectFloatSignatureForImage(sig)
+			directMixedFast = directMixedForImage && preparedDirectMixedSignature(sig)
+		}
+	}
 	var directMixedInfo uint8
 	if directMixedFast {
 		directMixedInfo = encodeDirectMixedInfo(sig)
@@ -4474,23 +4478,21 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 		export:            export,
 		valid:             true,
 		directIntFast:     directIntFast,
-		directI32Fast:     cachedBoundedI32OneArgForImage && directIntFast && in.c.directPreparedBoundedAt(li) && paramSlots == 1 && resultSlots == 1 && scalarWideMask == 0 && !widths[paramSlots],
 		directFloatFast:   directFloatFast || directMixedFast,
 		directIntLight:    directIntFast && in.c.directPreparedLightAt(li),
-		directIntBounded:  directIntFast && in.c.directPreparedBoundedAt(li),
-		boundedWrapper:    in.c.directPreparedBoundedAt(li) || in.isolatedNativeScalarLeaf(),
+		directIntBounded:  directIntFast && bounded,
+		boundedWrapper:    bounded || in.isolatedNativeScalarLeaf(),
 		scalarWideMask:    scalarWideMask,
 		scalarResultWide:  resultSlots == 1 && widths[paramSlots],
-		paramWidthClass:   classifyScalarSlotWidths(widths[:paramSlots]),
-		resultWidthClass:  classifyScalarSlotWidths(widths[paramSlots:]),
+		paramWidthClass:   paramWidthClass,
+		resultWidthClass:  resultWidthClass,
 		slotIndex:         index,
 		li:                li,
 		paramSlots:        int32(paramSlots),
 		resultSlots:       int32(resultSlots),
-		hasFuncRefParams:  hasReferenceParams,
-		hasFuncRefResults: hasReferenceResults,
-		boundedNumericHost: hostFunctionImportsBuilt && in.c.boundedHostSegments() && !in.c.needsFuncRefContext() &&
-			!hasReferenceParams && !hasReferenceResults &&
+		hasFuncRefParams:  hasRefParams,
+		hasFuncRefResults: hasRefResults,
+		boundedNumericHost: hostFunctionImportsBuilt && !hasRefs && in.c.boundedHostSegments() && !in.c.needsFuncRefContext() &&
 			(in.hasSingleDirectTypedScalarHost() || in.hasSingleExpandedTypedScalarHost() || in.hasSingleHostCallFixedViewPortal() || in.hasBoundedCallerHostView()),
 		slotWide:  widths,
 		entryMode: entryMode,
@@ -4498,7 +4500,61 @@ func (in *Instance) fillInvokeCache(export string) (*invokeCache, error) {
 	if slot.directIntFast || slot.directFloatFast {
 		slot.directEntry = in.base + uintptr(internalEntryOffset(in.c.InternalEntry[slot.li]))
 	}
+	// The route records only immutable entry eligibility. Invoke still checks
+	// argument arity and current resource ownership under the fast gate.
+	switch {
+	case cachedBoundedI32OneArgForImage && directIntFast && bounded && paramSlots == 1 && resultSlots == 1 && scalarWideMask == 0 && !widths[paramSlots]:
+		slot.numericRoute = cachedNumericI32
+	case cachedIntOneArgForImage && slot.directIntFast && paramSlots == 1 && resultSlots <= 1:
+		slot.numericRoute = cachedNumericInteger1
+	case directIntegerForImage && slot.directIntFast || directFloatOrMixedForImage && slot.directFloatFast:
+		slot.numericRoute = cachedNumericRegisters
+	case invokePrivateEntryEnabled && preparedIsolatedEntryEnabled && entryMode == preparedEntryIsolated:
+		slot.numericRoute = cachedNumericWrapper
+	}
 	return slot, nil
+}
+
+//go:noinline
+func invokeExportIndexError(export string, index int) error {
+	return fmt.Errorf("export %q function index %d out of range", export, index)
+}
+
+//go:noinline
+func (in *Instance) fillImportedInvokeCache(export string, gfi int) (*invokeCache, error) {
+	if gfi >= len(in.c.Imports) {
+		return nil, fmt.Errorf("export %q imported function index %d has no binding", export, gfi)
+	}
+	if ex, ok := railshotNativeFunctionAttachment(in, gfi); (!ok || ex == nil || ex.inst == nil) && (gfi >= len(in.syncHosts) || !in.syncHosts[gfi].callable()) {
+		return nil, fmt.Errorf("export %q is an imported function without a callable owner", export)
+	}
+	slot, index := in.nextInvokeCacheSlot()
+	*slot = invokeCache{export: export, valid: true, li: -1 - gfi, slotWide: slot.slotWide[:0], slotIndex: index}
+	return slot, nil
+}
+
+//go:noinline
+func invokeLargeSlotCounts(export string, sig FuncSig) (int, int, error) {
+	paramSlots, err := valTypesSlots(sig.Params)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%s parameter slots: %w", export, err)
+	}
+	resultSlots, err := valTypesSlots(sig.Results)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%s result slots: %w", export, err)
+	}
+	const maxCachedSlots = int(^uint32(0) >> 1)
+	if paramSlots > maxCachedSlots || resultSlots > maxCachedSlots {
+		return 0, 0, fmt.Errorf("%s signature has too many value slots to cache", export)
+	}
+	return paramSlots, resultSlots, nil
+}
+
+func invokeWidthBacking(backing []bool, slots int) []bool {
+	if cap(backing) < slots {
+		return make([]bool, 0, slots)
+	}
+	return backing[:0]
 }
 
 // nextInvokeCacheSlot evicts the matching prepared host handle with its export.
@@ -4604,15 +4660,92 @@ func copyPublicScalarSlotsByClass(dst, values []uint64, wide []bool, class scala
 	}
 }
 
-func appendValTypeSlotWidths(dst []bool, types []ValType) []bool {
+const smallInvokeWidthSlots = 4
+
+// All views of the shared table are read-only and capped at four slots.
+// A longer signature never reuses a view of this table. The cache keeps
+// reusing any larger private backing slice that a previous fill allocated.
+var smallInvokeWidths = [1 << smallInvokeWidthSlots][smallInvokeWidthSlots]bool{
+	{false, false, false, false},
+	{true, false, false, false},
+	{false, true, false, false},
+	{true, true, false, false},
+	{false, false, true, false},
+	{true, false, true, false},
+	{false, true, true, false},
+	{true, true, true, false},
+	{false, false, false, true},
+	{true, false, false, true},
+	{false, true, false, true},
+	{true, true, false, true},
+	{false, false, true, true},
+	{true, false, true, true},
+	{false, true, true, true},
+	{true, true, true, true},
+}
+
+// smallInvokeSlotWidths computes counts and widths in one pass over the
+// signature. A nil slice signals that it needs the general backing path.
+func smallInvokeSlotWidths(params, results []ValType) ([]bool, int, scalarSlotWidthClass, scalarSlotWidthClass, bool, bool) {
+	if len(params) > smallInvokeWidthSlots || len(results) > smallInvokeWidthSlots-len(params) {
+		return nil, 0, 0, 0, false, false
+	}
+	paramBits, paramSlots, paramClass, paramRefs := invokeShortWidthGroup(params)
+	resultBits, resultSlots, resultClass, resultRefs := invokeShortWidthGroup(results)
+	n := paramSlots + resultSlots
+	if n > smallInvokeWidthSlots {
+		return nil, 0, 0, 0, false, false
+	}
+	return smallInvokeWidths[paramBits|(resultBits<<paramSlots)][:n:n], paramSlots, paramClass, resultClass, paramRefs, resultRefs
+}
+
+func invokeShortWidthGroup(types []ValType) (bits uint, slots int, class scalarSlotWidthClass, hasRefs bool) {
 	for _, typ := range types {
-		if vectorInvocationForImage && typ == ValV128 {
-			dst = append(dst, true, true)
-		} else {
-			dst = append(dst, isWideValType(typ))
+		ref := isReferenceValType(typ)
+		hasRefs = hasRefs || ref
+		switch {
+		case typ == ValV128:
+			bits |= 3 << slots
+			slots += 2
+		case ref || typ == ValI64 || typ == ValF64:
+			bits |= 1 << slots
+			slots++
+		default:
+			slots++
 		}
 	}
-	return dst
+	switch {
+	case bits == (1<<slots)-1:
+		class = scalarSlotWide
+	case bits == 0:
+		class = scalarSlotNarrow
+	}
+	return
+}
+
+// appendInvokeSlotWidths emits the cache widths and summarizes the same
+// signature group for scalar copying and reference marshalling.
+func appendInvokeSlotWidths(dst []bool, types []ValType) ([]bool, scalarSlotWidthClass, bool) {
+	allWide, allNarrow := true, true
+	hasRefs := false
+	for _, typ := range types {
+		ref := isReferenceValType(typ)
+		hasRefs = hasRefs || ref
+		wide := ref || typ == ValI64 || typ == ValF64 || typ == ValV128
+		dst = append(dst, wide)
+		if typ == ValV128 {
+			dst = append(dst, true)
+		}
+		allWide = allWide && wide
+		allNarrow = allNarrow && !wide
+	}
+	class := scalarSlotMixed
+	if allWide {
+		class = scalarSlotWide
+	} else if allNarrow {
+		class = scalarSlotNarrow
+	}
+	return dst, class, hasRefs
 }
 
 func hasValType(types []ValType, want ValType) bool {

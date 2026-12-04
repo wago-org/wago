@@ -132,12 +132,12 @@ func TestValidatorCoverageCoreOpcodeFamilies(t *testing.T) {
 	ensureValidationEffects()
 	const wantEffects = 151
 	count := 0
-	for rawKind, effect := range opEffects {
+	for kind := InstrKind(0); kind < numInstrKinds; kind++ {
+		effect := opEffectFor(kind)
 		if effect.cat == effNone {
 			continue
 		}
 		count++
-		kind := InstrKind(rawKind)
 		a, b := effect.a.valType(), effect.b.valType()
 		t.Run(kind.String(), func(t *testing.T) {
 			var module *Module

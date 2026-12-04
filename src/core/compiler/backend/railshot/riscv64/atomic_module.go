@@ -13,13 +13,27 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	enc "github.com/wago-org/wago/src/core/encoder/riscv64"
+	coreruntime "github.com/wago-org/wago/src/core/runtime"
 )
 
-func atomicHelperSlots(m *wasm.Module) int {
+func atomicHelperSlots(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis) int {
 	if m == nil || m.MemCount() == 0 {
 		return 0
 	}
 	threaded := moduleThreadedMemory(m)
+	if analysis.ValidFor(m) {
+		flags := analysis.Flags()
+		switch {
+		case flags&wasm.ValidatedFuncUsesAtomicWaitTimeout != 0:
+			return 4
+		case flags&wasm.ValidatedFuncUsesAtomicWait != 0:
+			return 3
+		case threaded && flags&wasm.ValidatedFuncUsesMemoryGrow != 0:
+			return 1
+		default:
+			return 0
+		}
+	}
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	slots := 0
 	for i := range m.Code {
@@ -50,7 +64,7 @@ func atomicHelperSlots(m *wasm.Module) int {
 
 // Preserve existing images when no atomic helpers are present. Each of the
 // returning helpers has one checked synchronous bridge per image.
-func appendAtomicHelpers(code []byte, calls []directCall) ([]byte, uint8, error) {
+func appendAtomicHelpers(staging *coreruntime.CodeBuffer, code []byte, calls []directCall) ([]byte, uint8, error) {
 	var uses uint8
 	var entries [4]int
 	for i := range entries {
@@ -78,12 +92,13 @@ func appendAtomicHelpers(code []byte, calls []directCall) ([]byte, uint8, error)
 		if len(stub) == 0 || len(stub)+padding > MaxCodeBytes-len(code) {
 			return nil, 0, unsupported("atomic helper image bound")
 		}
-		for ; padding > 0; padding -= 4 {
-			code = append(code, 0x13, 0, 0, 0)
+		entries[helper] = len(code) + padding
+		var err error
+		code, err = appendModuleCode(staging, code, stub, padding)
+		if err != nil {
+			return nil, 0, err
 		}
 		uses |= 1 << helper
-		entries[helper] = len(code)
-		code = append(code, stub...)
 	}
 	image := enc.Asm{B: code}
 	for _, call := range calls {

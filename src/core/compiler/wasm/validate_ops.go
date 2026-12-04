@@ -8,8 +8,7 @@
 package wasm
 
 import (
-	"sync"
-
+	"encoding/binary"
 	"github.com/wago-org/wago/internal/buildfeatures"
 )
 
@@ -58,7 +57,7 @@ func (v *funcValidator) step(in *Instruction) error {
 			return err
 		}
 	}
-	if e := scalarOpEffect(in.Kind); e.cat == effLoad {
+	if e := opEffectFor(in.Kind); e.cat == effLoad {
 		addr, err := v.checkMemArg(in.MemArg(), uint32(e.align))
 		if err != nil {
 			return err
@@ -367,7 +366,7 @@ func sameValTypes(a, b []ValType) bool {
 
 func (v *funcValidator) stackEffect(in *Instruction) error {
 	k := in.Kind
-	if e := scalarOpEffect(k); e.cat != effNone {
+	if e := opEffectFor(k); e.cat != effNone {
 		a := e.a.valType()
 		switch e.cat {
 		case effUnary:
@@ -579,83 +578,16 @@ type opEffect struct {
 	align uint8
 }
 
-// Sign extension is the last scalar instruction family in kind order.
-var opEffects [int(InstrI32Extend8S) + signExtensionBuilt*int(InstrI64Extend32S-InstrI32Extend8S+1)]opEffect
-var scalarEffectsOnce sync.Once
-
-func scalarOpEffect(kind InstrKind) opEffect {
-	if kind < InstrKind(len(opEffects)) {
-		return opEffects[kind]
+// The effect table packs category, operands and alignment into three bits each.
+func opEffectFor(kind InstrKind) opEffect {
+	offset := int(kind) * 2
+	word := binary.LittleEndian.Uint16([]byte(validatedOperationEffects)[offset : offset+2])
+	return opEffect{
+		cat:   opEffectCat(word & 7),
+		a:     effectValue(word >> 3 & 7),
+		b:     effectValue(word >> 6 & 7),
+		align: uint8(word >> 9),
 	}
-	return opEffect{}
-}
-
-func setOpEffectRange(first, last InstrKind, effect opEffect) {
-	for kind := first; kind <= last; kind++ {
-		opEffects[kind] = effect
-	}
-}
-
-func setOpEffects(effect opEffect, kinds ...InstrKind) {
-	for _, kind := range kinds {
-		opEffects[kind] = effect
-	}
-}
-
-func fillScalarEffects() {
-	setOpEffects(opEffect{cat: effTest, a: effectI32}, InstrI32Eqz)
-	setOpEffects(opEffect{cat: effTest, a: effectI64}, InstrI64Eqz)
-	setOpEffectRange(InstrI32Eq, InstrI32GeU, opEffect{cat: effCompare, a: effectI32})
-	setOpEffectRange(InstrI64Eq, InstrI64GeU, opEffect{cat: effCompare, a: effectI64})
-	setOpEffectRange(InstrF32Eq, InstrF32Ge, opEffect{cat: effCompare, a: effectF32})
-	setOpEffectRange(InstrF64Eq, InstrF64Ge, opEffect{cat: effCompare, a: effectF64})
-
-	setOpEffectRange(InstrI32Clz, InstrI32Popcnt, opEffect{cat: effUnary, a: effectI32})
-	setOpEffectRange(InstrI64Clz, InstrI64Popcnt, opEffect{cat: effUnary, a: effectI64})
-	setOpEffectRange(InstrF32Abs, InstrF32Sqrt, opEffect{cat: effUnary, a: effectF32})
-	setOpEffectRange(InstrF64Abs, InstrF64Sqrt, opEffect{cat: effUnary, a: effectF64})
-	if buildfeatures.SignExtensionOps != 0 {
-		setOpEffectRange(InstrI32Extend8S, InstrI32Extend16S, opEffect{cat: effUnary, a: effectI32})
-		setOpEffectRange(InstrI64Extend8S, InstrI64Extend32S, opEffect{cat: effUnary, a: effectI64})
-	}
-
-	setOpEffectRange(InstrI32Add, InstrI32Rotr, opEffect{cat: effBinary, a: effectI32})
-	setOpEffectRange(InstrI64Add, InstrI64Rotr, opEffect{cat: effBinary, a: effectI64})
-	setOpEffectRange(InstrF32Add, InstrF32Copysign, opEffect{cat: effBinary, a: effectF32})
-	setOpEffectRange(InstrF64Add, InstrF64Copysign, opEffect{cat: effBinary, a: effectF64})
-
-	setOpEffects(opEffect{cat: effConv, a: effectI64, b: effectI32}, InstrI32WrapI64)
-	setOpEffects(opEffect{cat: effConv, a: effectF32, b: effectI32}, InstrI32TruncF32S, InstrI32TruncF32U, InstrI32ReinterpretF32)
-	setOpEffects(opEffect{cat: effConv, a: effectF64, b: effectI32}, InstrI32TruncF64S, InstrI32TruncF64U)
-	setOpEffects(opEffect{cat: effConv, a: effectI32, b: effectI64}, InstrI64ExtendI32S, InstrI64ExtendI32U)
-	setOpEffects(opEffect{cat: effConv, a: effectF32, b: effectI64}, InstrI64TruncF32S, InstrI64TruncF32U)
-	setOpEffects(opEffect{cat: effConv, a: effectF64, b: effectI64}, InstrI64TruncF64S, InstrI64TruncF64U, InstrI64ReinterpretF64)
-	setOpEffects(opEffect{cat: effConv, a: effectI32, b: effectF32}, InstrF32ConvertI32S, InstrF32ConvertI32U, InstrF32ReinterpretI32)
-	setOpEffects(opEffect{cat: effConv, a: effectI64, b: effectF32}, InstrF32ConvertI64S, InstrF32ConvertI64U)
-	setOpEffects(opEffect{cat: effConv, a: effectF64, b: effectF32}, InstrF32DemoteF64)
-	setOpEffects(opEffect{cat: effConv, a: effectI32, b: effectF64}, InstrF64ConvertI32S, InstrF64ConvertI32U)
-	setOpEffects(opEffect{cat: effConv, a: effectI64, b: effectF64}, InstrF64ConvertI64S, InstrF64ConvertI64U, InstrF64ReinterpretI64)
-	setOpEffects(opEffect{cat: effConv, a: effectF32, b: effectF64}, InstrF64PromoteF32)
-
-	setOpEffects(opEffect{cat: effLoad, a: effectI32, align: 2}, InstrI32Load)
-	setOpEffects(opEffect{cat: effLoad, a: effectI64, align: 3}, InstrI64Load)
-	setOpEffects(opEffect{cat: effLoad, a: effectF32, align: 2}, InstrF32Load)
-	setOpEffects(opEffect{cat: effLoad, a: effectF64, align: 3}, InstrF64Load)
-	setOpEffects(opEffect{cat: effLoad, a: effectI32}, InstrI32Load8S, InstrI32Load8U)
-	setOpEffects(opEffect{cat: effLoad, a: effectI32, align: 1}, InstrI32Load16S, InstrI32Load16U)
-	setOpEffects(opEffect{cat: effLoad, a: effectI64}, InstrI64Load8S, InstrI64Load8U)
-	setOpEffects(opEffect{cat: effLoad, a: effectI64, align: 1}, InstrI64Load16S, InstrI64Load16U)
-	setOpEffects(opEffect{cat: effLoad, a: effectI64, align: 2}, InstrI64Load32S, InstrI64Load32U)
-
-	setOpEffects(opEffect{cat: effStore, a: effectI32, align: 2}, InstrI32Store)
-	setOpEffects(opEffect{cat: effStore, a: effectI64, align: 3}, InstrI64Store)
-	setOpEffects(opEffect{cat: effStore, a: effectF32, align: 2}, InstrF32Store)
-	setOpEffects(opEffect{cat: effStore, a: effectF64, align: 3}, InstrF64Store)
-	setOpEffects(opEffect{cat: effStore, a: effectI32}, InstrI32Store8)
-	setOpEffects(opEffect{cat: effStore, a: effectI32, align: 1}, InstrI32Store16)
-	setOpEffects(opEffect{cat: effStore, a: effectI64}, InstrI64Store8)
-	setOpEffects(opEffect{cat: effStore, a: effectI64, align: 1}, InstrI64Store16)
-	setOpEffects(opEffect{cat: effStore, a: effectI64, align: 2}, InstrI64Store32)
 }
 
 func (v *funcValidator) stepLocalIndex(kind InstrKind, index uint32) error {

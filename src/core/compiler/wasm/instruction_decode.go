@@ -99,17 +99,19 @@ func decodeInstructionWithMemargWidths(r *reader, depth int, widths memargWidths
 	if err != nil {
 		return Instruction{}, err
 	}
-	if buildfeatures.SignExtensionOps == 0 && isSignExtensionOpcode(op) {
-		return Instruction{}, disabledInstruction("sign-extension-ops", r.off()-1)
+	if feature := disabledOpcodeFeature(op); feature != "" {
+		return Instruction{}, disabledInstruction(feature, r.off()-1)
 	}
-	if buildfeatures.ExceptionHandling == 0 && op == 0x0a {
-		return Instruction{}, disabledInstruction("exception-handling", r.off()-1)
-	}
-	if !buildfeatures.ReferenceSignatures && op == 0xd1 {
-		return Instruction{}, disabledInstruction("reference-types", r.off()-1)
-	}
-	if k := simpleOpcode[op]; k != InstrInvalid {
-		return Instruction{Kind: k}, nil
+	if spec := opcodeTable[op]; spec != 0 {
+		kind := spec.kind()
+		switch spec.shape() {
+		case oneIndexOpcode:
+			return indexInst(r, kind)
+		case twoIndexOpcode:
+			return twoIndexInst(r, kind)
+		default:
+			return Instruction{Kind: kind}, nil
+		}
 	}
 	switch op {
 	case 0x02, 0x03, 0x04:
@@ -129,15 +131,6 @@ func decodeInstructionWithMemargWidths(r *reader, depth int, widths memargWidths
 			return Instruction{Kind: InstrBlock, ext: &instrExt{BlockType: bt, Body: body}}, nil
 		}
 		return Instruction{Kind: InstrLoop, ext: &instrExt{BlockType: bt, Body: body}}, nil
-	case 0x08:
-		if buildfeatures.ExceptionHandling == 0 {
-			return Instruction{}, disabledInstruction("exception-handling", r.off()-1)
-		}
-		return indexInst(r, InstrThrow)
-	case 0x0c:
-		return indexInst(r, InstrBr)
-	case 0x0d:
-		return indexInst(r, InstrBrIf)
 	case 0x0e:
 		labels, err := readVec(r, func(r *reader) (uint32, error) { return r.u32() })
 		if err != nil {
@@ -148,8 +141,6 @@ func decodeInstructionWithMemargWidths(r *reader, depth int, widths memargWidths
 			return Instruction{}, err
 		}
 		return Instruction{Kind: InstrBrTable, Index: def, ext: &instrExt{Indices: labels}}, nil
-	case 0x10, 0x11, 0x12, 0x13, 0x14, 0x15:
-		return decodeCallInstruction(r, op)
 	case 0x1c:
 		vts, err := decodeResultType(r)
 		return Instruction{Kind: InstrSelect, ext: &instrExt{ValTypes: vts}}, err
@@ -163,26 +154,6 @@ func decodeInstructionWithMemargWidths(r *reader, depth int, widths memargWidths
 		}
 		body, err := decodeExprWithMemargWidths(r, depth+1, widths)
 		return Instruction{Kind: InstrTryTable, ext: &instrExt{BlockType: bt, Catches: catches, Body: body}}, err
-	case 0x20:
-		return indexInst(r, InstrLocalGet)
-	case 0x21:
-		return indexInst(r, InstrLocalSet)
-	case 0x22:
-		return indexInst(r, InstrLocalTee)
-	case 0x23:
-		return indexInst(r, InstrGlobalGet)
-	case 0x24:
-		return indexInst(r, InstrGlobalSet)
-	case 0x25:
-		if !buildfeatures.ReferenceSignatures {
-			return Instruction{}, disabledInstruction("reference-types", r.off()-1)
-		}
-		return indexInst(r, InstrTableGet)
-	case 0x26:
-		if !buildfeatures.ReferenceSignatures {
-			return Instruction{}, disabledInstruction("reference-types", r.off()-1)
-		}
-		return indexInst(r, InstrTableSet)
 	case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e:
 		ma, err := decodeMemArgWithWidths(r, widths)
 		return Instruction{Kind: memOpcodeKind[op], ext: &instrExt{MemArg: ma}}, err
@@ -206,11 +177,6 @@ func decodeInstructionWithMemargWidths(r *reader, depth int, widths memargWidths
 		}
 		rt, err := decodeRefTypeForNull(r)
 		return Instruction{Kind: InstrRefNull, ext: &instrExt{RefType: rt}}, err
-	case 0xd2:
-		if !buildfeatures.ReferenceSignatures {
-			return Instruction{}, disabledInstruction("reference-types", r.off()-1)
-		}
-		return indexInst(r, InstrRefFunc)
 	case 0xd3:
 		if buildfeatures.GC == 0 {
 			return Instruction{}, disabledInstruction("gc", r.off()-1)
@@ -221,16 +187,6 @@ func decodeInstructionWithMemargWidths(r *reader, depth int, widths memargWidths
 			return Instruction{}, disabledInstruction("typed-function-references", r.off()-1)
 		}
 		return Instruction{Kind: InstrRefAsNonNull}, nil
-	case 0xd5:
-		if buildfeatures.TypedFunctionReferences == 0 {
-			return Instruction{}, disabledInstruction("typed-function-references", r.off()-1)
-		}
-		return indexInst(r, InstrBrOnNull)
-	case 0xd6:
-		if buildfeatures.TypedFunctionReferences == 0 {
-			return Instruction{}, disabledInstruction("typed-function-references", r.off()-1)
-		}
-		return indexInst(r, InstrBrOnNonNull)
 	case 0xfb:
 		if buildfeatures.GC == 0 {
 			return Instruction{}, disabledInstruction("gc", r.off()-1)
@@ -253,38 +209,21 @@ func decodeInstructionWithMemargWidths(r *reader, depth int, widths memargWidths
 	}
 }
 
-// decodeCallInstruction is shared by the tree and byte-backed readers. Call
-// feature checks precede immediate decoding, so disabled variants need no
-// immediate payload or validation dispatch.
-func decodeCallInstruction(r *reader, op byte) (Instruction, error) {
-	if feature := disabledCallFeature(op); feature != "" {
-		return Instruction{}, disabledInstruction(feature, r.off()-1)
+// disabledOpcodeFeature checks fixed opcode forms before consuming immediates.
+func disabledOpcodeFeature(op byte) string {
+	if buildfeatures.SignExtensionOps == 0 && isSignExtensionOpcode(op) {
+		return "sign-extension-ops"
 	}
-	switch op {
-	case 0x10:
-		return indexInst(r, InstrCall)
-	case 0x11:
-		return twoIndexInst(r, InstrCallIndirect)
-	case 0x12, 0x13:
-		if op == 0x12 {
-			return indexInst(r, InstrReturnCall)
-		}
-		return twoIndexInst(r, InstrReturnCallIndirect)
-	case 0x14, 0x15:
-		if op == 0x14 {
-			return indexInst(r, InstrCallRef)
-		}
-		return indexInst(r, InstrReturnCallRef)
-	default:
-		return Instruction{}, invalidInstructionError(op, r.off()-1)
+	if buildfeatures.ExceptionHandling == 0 && (op == 0x08 || op == 0x0a || op == 0x1f) {
+		return "exception-handling"
 	}
-}
-
-func disabledCallFeature(op byte) string {
+	if !buildfeatures.ReferenceSignatures && (op == 0x25 || op == 0x26 || op >= 0xd0 && op <= 0xd2) {
+		return "reference-types"
+	}
 	if buildfeatures.TailCall == 0 && (op == 0x12 || op == 0x13 || op == 0x15) {
 		return "tail-call"
 	}
-	if buildfeatures.TypedFunctionReferences == 0 && (op == 0x14 || op == 0x15) {
+	if buildfeatures.TypedFunctionReferences == 0 && (op == 0x14 || op == 0x15 || op >= 0xd4 && op <= 0xd6) {
 		return "typed-function-references"
 	}
 	return ""
@@ -446,20 +385,60 @@ func decodeRefTypeForNull(r *reader) (RefType, error) {
 	return Ref(true, ht, exact), nil
 }
 
-// simpleOpcode and memOpcodeKind are dense [256]InstrKind tables indexed by the
-// raw opcode byte. A zero entry (InstrInvalid) means "not in this table". Arrays
-// avoid the map hashing that otherwise dominates the decode hot loop.
-var simpleOpcode = [256]InstrKind{
-	0x00: InstrUnreachable, 0x01: InstrNop, 0x0a: InstrThrowRef, 0x0f: InstrReturn, 0x1a: InstrDrop, 0x1b: InstrSelect, 0xd1: InstrRefIsNull,
-	0x45: InstrI32Eqz, 0x46: InstrI32Eq, 0x47: InstrI32Ne, 0x48: InstrI32LtS, 0x49: InstrI32LtU, 0x4a: InstrI32GtS, 0x4b: InstrI32GtU, 0x4c: InstrI32LeS, 0x4d: InstrI32LeU, 0x4e: InstrI32GeS, 0x4f: InstrI32GeU,
-	0x50: InstrI64Eqz, 0x51: InstrI64Eq, 0x52: InstrI64Ne, 0x53: InstrI64LtS, 0x54: InstrI64LtU, 0x55: InstrI64GtS, 0x56: InstrI64GtU, 0x57: InstrI64LeS, 0x58: InstrI64LeU, 0x59: InstrI64GeS, 0x5a: InstrI64GeU,
-	0x5b: InstrF32Eq, 0x5c: InstrF32Ne, 0x5d: InstrF32Lt, 0x5e: InstrF32Gt, 0x5f: InstrF32Le, 0x60: InstrF32Ge, 0x61: InstrF64Eq, 0x62: InstrF64Ne, 0x63: InstrF64Lt, 0x64: InstrF64Gt, 0x65: InstrF64Le, 0x66: InstrF64Ge,
-	0x67: InstrI32Clz, 0x68: InstrI32Ctz, 0x69: InstrI32Popcnt, 0x6a: InstrI32Add, 0x6b: InstrI32Sub, 0x6c: InstrI32Mul, 0x6d: InstrI32DivS, 0x6e: InstrI32DivU, 0x6f: InstrI32RemS, 0x70: InstrI32RemU, 0x71: InstrI32And, 0x72: InstrI32Or, 0x73: InstrI32Xor, 0x74: InstrI32Shl, 0x75: InstrI32ShrS, 0x76: InstrI32ShrU, 0x77: InstrI32Rotl, 0x78: InstrI32Rotr,
-	0x79: InstrI64Clz, 0x7a: InstrI64Ctz, 0x7b: InstrI64Popcnt, 0x7c: InstrI64Add, 0x7d: InstrI64Sub, 0x7e: InstrI64Mul, 0x7f: InstrI64DivS, 0x80: InstrI64DivU, 0x81: InstrI64RemS, 0x82: InstrI64RemU, 0x83: InstrI64And, 0x84: InstrI64Or, 0x85: InstrI64Xor, 0x86: InstrI64Shl, 0x87: InstrI64ShrS, 0x88: InstrI64ShrU, 0x89: InstrI64Rotl, 0x8a: InstrI64Rotr,
-	0x8b: InstrF32Abs, 0x8c: InstrF32Neg, 0x8d: InstrF32Ceil, 0x8e: InstrF32Floor, 0x8f: InstrF32Trunc, 0x90: InstrF32Nearest, 0x91: InstrF32Sqrt, 0x92: InstrF32Add, 0x93: InstrF32Sub, 0x94: InstrF32Mul, 0x95: InstrF32Div, 0x96: InstrF32Min, 0x97: InstrF32Max, 0x98: InstrF32Copysign,
-	0x99: InstrF64Abs, 0x9a: InstrF64Neg, 0x9b: InstrF64Ceil, 0x9c: InstrF64Floor, 0x9d: InstrF64Trunc, 0x9e: InstrF64Nearest, 0x9f: InstrF64Sqrt, 0xa0: InstrF64Add, 0xa1: InstrF64Sub, 0xa2: InstrF64Mul, 0xa3: InstrF64Div, 0xa4: InstrF64Min, 0xa5: InstrF64Max, 0xa6: InstrF64Copysign,
-	0xa7: InstrI32WrapI64, 0xa8: InstrI32TruncF32S, 0xa9: InstrI32TruncF32U, 0xaa: InstrI32TruncF64S, 0xab: InstrI32TruncF64U, 0xac: InstrI64ExtendI32S, 0xad: InstrI64ExtendI32U, 0xae: InstrI64TruncF32S, 0xaf: InstrI64TruncF32U, 0xb0: InstrI64TruncF64S, 0xb1: InstrI64TruncF64U, 0xb2: InstrF32ConvertI32S, 0xb3: InstrF32ConvertI32U, 0xb4: InstrF32ConvertI64S, 0xb5: InstrF32ConvertI64U, 0xb6: InstrF32DemoteF64, 0xb7: InstrF64ConvertI32S, 0xb8: InstrF64ConvertI32U, 0xb9: InstrF64ConvertI64S, 0xba: InstrF64ConvertI64U, 0xbb: InstrF64PromoteF32, 0xbc: InstrI32ReinterpretF32, 0xbd: InstrI64ReinterpretF64, 0xbe: InstrF32ReinterpretI32, 0xbf: InstrF64ReinterpretI64,
-	0xc0: InstrI32Extend8S, 0xc1: InstrI32Extend16S, 0xc2: InstrI64Extend8S, 0xc3: InstrI64Extend16S, 0xc4: InstrI64Extend32S,
+// opcodeDescription combines an instruction kind and its immediate shape.
+// Unlisted opcodes have specialized decoders or are unrecognized.
+type opcodeDescription uint16
+
+const (
+	oneIndexOpcode  opcodeDescription = 1 << 14
+	twoIndexOpcode  opcodeDescription = 1 << 15
+	opcodeShapeMask                   = oneIndexOpcode | twoIndexOpcode
+)
+
+// Instruction kinds must fit below the immediate-shape bits.
+var _ [int(oneIndexOpcode) - int(numInstrKinds)]struct{}
+
+func (d opcodeDescription) kind() InstrKind          { return InstrKind(d &^ opcodeShapeMask) }
+func (d opcodeDescription) shape() opcodeDescription { return d & opcodeShapeMask }
+
+func immediateFreeOpcode(op byte) InstrKind {
+	d := opcodeTable[op]
+	if d.shape() == 0 {
+		return InstrKind(d)
+	}
+	return InstrInvalid
+}
+
+var opcodeTable = [256]opcodeDescription{
+	0x00: opcodeDescription(InstrUnreachable), 0x01: opcodeDescription(InstrNop), 0x0a: opcodeDescription(InstrThrowRef), 0x0f: opcodeDescription(InstrReturn), 0x1a: opcodeDescription(InstrDrop), 0x1b: opcodeDescription(InstrSelect), 0xd1: opcodeDescription(InstrRefIsNull),
+	0x45: opcodeDescription(InstrI32Eqz), 0x46: opcodeDescription(InstrI32Eq), 0x47: opcodeDescription(InstrI32Ne), 0x48: opcodeDescription(InstrI32LtS), 0x49: opcodeDescription(InstrI32LtU), 0x4a: opcodeDescription(InstrI32GtS), 0x4b: opcodeDescription(InstrI32GtU), 0x4c: opcodeDescription(InstrI32LeS), 0x4d: opcodeDescription(InstrI32LeU), 0x4e: opcodeDescription(InstrI32GeS), 0x4f: opcodeDescription(InstrI32GeU),
+	0x50: opcodeDescription(InstrI64Eqz), 0x51: opcodeDescription(InstrI64Eq), 0x52: opcodeDescription(InstrI64Ne), 0x53: opcodeDescription(InstrI64LtS), 0x54: opcodeDescription(InstrI64LtU), 0x55: opcodeDescription(InstrI64GtS), 0x56: opcodeDescription(InstrI64GtU), 0x57: opcodeDescription(InstrI64LeS), 0x58: opcodeDescription(InstrI64LeU), 0x59: opcodeDescription(InstrI64GeS), 0x5a: opcodeDescription(InstrI64GeU),
+	0x5b: opcodeDescription(InstrF32Eq), 0x5c: opcodeDescription(InstrF32Ne), 0x5d: opcodeDescription(InstrF32Lt), 0x5e: opcodeDescription(InstrF32Gt), 0x5f: opcodeDescription(InstrF32Le), 0x60: opcodeDescription(InstrF32Ge), 0x61: opcodeDescription(InstrF64Eq), 0x62: opcodeDescription(InstrF64Ne), 0x63: opcodeDescription(InstrF64Lt), 0x64: opcodeDescription(InstrF64Gt), 0x65: opcodeDescription(InstrF64Le), 0x66: opcodeDescription(InstrF64Ge),
+	0x67: opcodeDescription(InstrI32Clz), 0x68: opcodeDescription(InstrI32Ctz), 0x69: opcodeDescription(InstrI32Popcnt), 0x6a: opcodeDescription(InstrI32Add), 0x6b: opcodeDescription(InstrI32Sub), 0x6c: opcodeDescription(InstrI32Mul), 0x6d: opcodeDescription(InstrI32DivS), 0x6e: opcodeDescription(InstrI32DivU), 0x6f: opcodeDescription(InstrI32RemS), 0x70: opcodeDescription(InstrI32RemU), 0x71: opcodeDescription(InstrI32And), 0x72: opcodeDescription(InstrI32Or), 0x73: opcodeDescription(InstrI32Xor), 0x74: opcodeDescription(InstrI32Shl), 0x75: opcodeDescription(InstrI32ShrS), 0x76: opcodeDescription(InstrI32ShrU), 0x77: opcodeDescription(InstrI32Rotl), 0x78: opcodeDescription(InstrI32Rotr),
+	0x79: opcodeDescription(InstrI64Clz), 0x7a: opcodeDescription(InstrI64Ctz), 0x7b: opcodeDescription(InstrI64Popcnt), 0x7c: opcodeDescription(InstrI64Add), 0x7d: opcodeDescription(InstrI64Sub), 0x7e: opcodeDescription(InstrI64Mul), 0x7f: opcodeDescription(InstrI64DivS), 0x80: opcodeDescription(InstrI64DivU), 0x81: opcodeDescription(InstrI64RemS), 0x82: opcodeDescription(InstrI64RemU), 0x83: opcodeDescription(InstrI64And), 0x84: opcodeDescription(InstrI64Or), 0x85: opcodeDescription(InstrI64Xor), 0x86: opcodeDescription(InstrI64Shl), 0x87: opcodeDescription(InstrI64ShrS), 0x88: opcodeDescription(InstrI64ShrU), 0x89: opcodeDescription(InstrI64Rotl), 0x8a: opcodeDescription(InstrI64Rotr),
+	0x8b: opcodeDescription(InstrF32Abs), 0x8c: opcodeDescription(InstrF32Neg), 0x8d: opcodeDescription(InstrF32Ceil), 0x8e: opcodeDescription(InstrF32Floor), 0x8f: opcodeDescription(InstrF32Trunc), 0x90: opcodeDescription(InstrF32Nearest), 0x91: opcodeDescription(InstrF32Sqrt), 0x92: opcodeDescription(InstrF32Add), 0x93: opcodeDescription(InstrF32Sub), 0x94: opcodeDescription(InstrF32Mul), 0x95: opcodeDescription(InstrF32Div), 0x96: opcodeDescription(InstrF32Min), 0x97: opcodeDescription(InstrF32Max), 0x98: opcodeDescription(InstrF32Copysign),
+	0x99: opcodeDescription(InstrF64Abs), 0x9a: opcodeDescription(InstrF64Neg), 0x9b: opcodeDescription(InstrF64Ceil), 0x9c: opcodeDescription(InstrF64Floor), 0x9d: opcodeDescription(InstrF64Trunc), 0x9e: opcodeDescription(InstrF64Nearest), 0x9f: opcodeDescription(InstrF64Sqrt), 0xa0: opcodeDescription(InstrF64Add), 0xa1: opcodeDescription(InstrF64Sub), 0xa2: opcodeDescription(InstrF64Mul), 0xa3: opcodeDescription(InstrF64Div), 0xa4: opcodeDescription(InstrF64Min), 0xa5: opcodeDescription(InstrF64Max), 0xa6: opcodeDescription(InstrF64Copysign),
+	0xa7: opcodeDescription(InstrI32WrapI64), 0xa8: opcodeDescription(InstrI32TruncF32S), 0xa9: opcodeDescription(InstrI32TruncF32U), 0xaa: opcodeDescription(InstrI32TruncF64S), 0xab: opcodeDescription(InstrI32TruncF64U), 0xac: opcodeDescription(InstrI64ExtendI32S), 0xad: opcodeDescription(InstrI64ExtendI32U), 0xae: opcodeDescription(InstrI64TruncF32S), 0xaf: opcodeDescription(InstrI64TruncF32U), 0xb0: opcodeDescription(InstrI64TruncF64S), 0xb1: opcodeDescription(InstrI64TruncF64U), 0xb2: opcodeDescription(InstrF32ConvertI32S), 0xb3: opcodeDescription(InstrF32ConvertI32U), 0xb4: opcodeDescription(InstrF32ConvertI64S), 0xb5: opcodeDescription(InstrF32ConvertI64U), 0xb6: opcodeDescription(InstrF32DemoteF64), 0xb7: opcodeDescription(InstrF64ConvertI32S), 0xb8: opcodeDescription(InstrF64ConvertI32U), 0xb9: opcodeDescription(InstrF64ConvertI64S), 0xba: opcodeDescription(InstrF64ConvertI64U), 0xbb: opcodeDescription(InstrF64PromoteF32), 0xbc: opcodeDescription(InstrI32ReinterpretF32), 0xbd: opcodeDescription(InstrI64ReinterpretF64), 0xbe: opcodeDescription(InstrF32ReinterpretI32), 0xbf: opcodeDescription(InstrF64ReinterpretI64),
+	0xc0: opcodeDescription(InstrI32Extend8S), 0xc1: opcodeDescription(InstrI32Extend16S), 0xc2: opcodeDescription(InstrI64Extend8S), 0xc3: opcodeDescription(InstrI64Extend16S), 0xc4: opcodeDescription(InstrI64Extend32S),
+	0x08: opcodeDescription(InstrThrow) | oneIndexOpcode,
+	0x0c: opcodeDescription(InstrBr) | oneIndexOpcode,
+	0x0d: opcodeDescription(InstrBrIf) | oneIndexOpcode,
+	0x10: opcodeDescription(InstrCall) | oneIndexOpcode,
+	0x12: opcodeDescription(InstrReturnCall) | oneIndexOpcode,
+	0x14: opcodeDescription(InstrCallRef) | oneIndexOpcode,
+	0x15: opcodeDescription(InstrReturnCallRef) | oneIndexOpcode,
+	0x20: opcodeDescription(InstrLocalGet) | oneIndexOpcode,
+	0x21: opcodeDescription(InstrLocalSet) | oneIndexOpcode,
+	0x22: opcodeDescription(InstrLocalTee) | oneIndexOpcode,
+	0x23: opcodeDescription(InstrGlobalGet) | oneIndexOpcode,
+	0x24: opcodeDescription(InstrGlobalSet) | oneIndexOpcode,
+	0x25: opcodeDescription(InstrTableGet) | oneIndexOpcode,
+	0x26: opcodeDescription(InstrTableSet) | oneIndexOpcode,
+	0xd2: opcodeDescription(InstrRefFunc) | oneIndexOpcode,
+	0xd5: opcodeDescription(InstrBrOnNull) | oneIndexOpcode,
+	0xd6: opcodeDescription(InstrBrOnNonNull) | oneIndexOpcode,
+	0x11: opcodeDescription(InstrCallIndirect) | twoIndexOpcode,
+	0x13: opcodeDescription(InstrReturnCallIndirect) | twoIndexOpcode,
 }
 
 var memOpcodeKind = [256]InstrKind{0x28: InstrI32Load, 0x29: InstrI64Load, 0x2a: InstrF32Load, 0x2b: InstrF64Load, 0x2c: InstrI32Load8S, 0x2d: InstrI32Load8U, 0x2e: InstrI32Load16S, 0x2f: InstrI32Load16U, 0x30: InstrI64Load8S, 0x31: InstrI64Load8U, 0x32: InstrI64Load16S, 0x33: InstrI64Load16U, 0x34: InstrI64Load32S, 0x35: InstrI64Load32U, 0x36: InstrI32Store, 0x37: InstrI64Store, 0x38: InstrF32Store, 0x39: InstrF64Store, 0x3a: InstrI32Store8, 0x3b: InstrI32Store16, 0x3c: InstrI64Store8, 0x3d: InstrI64Store16, 0x3e: InstrI64Store32}

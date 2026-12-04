@@ -99,6 +99,30 @@ func TestPublicLargeLocalsConfiguredAndPhysicalBounds(t *testing.T) {
 	}
 }
 
+func TestPublicIntegerBodiesUseSourceBudget(t *testing.T) {
+	body := append(makeNops(70<<10), 0x41, 42, 0x0b)
+	m, err := wasm.DecodeModule(binaryModule(fixtureFunc{result: 0x7f, body: body}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ft, _ := m.LocalFuncType(0)
+	if _, err := walkInteger(&m.Code[0], ft, nil, nil); !errors.Is(err, ErrUnsupported) {
+		t.Fatal("private function crossed its source bound", err)
+	}
+	opts := CompileOptions{DeferCodeMapping: true, ForceFallback: true, Interruptible: true, ForeignTableCalls: true, InvocationContext: true, MaxModuleBytes: uint64(len(body) - 1)}
+	if image, err := CompileModuleWith(m, opts); image != nil || err == nil {
+		t.Fatal("public function crossed the configured source budget", err)
+	}
+	opts.MaxModuleBytes = uint64(len(body) + 128)
+	image, err := CompileModuleWith(m, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(image.Code) == 0 || image.CodeImage != nil {
+		t.Fatal("public function did not publish deferred native bytes")
+	}
+}
+
 func TestPublicLocalAdmissionAllocationCosts(t *testing.T) {
 	for _, count := range []uint32{1, 1056} {
 		m := publicLargeLocalsModule(t, count)

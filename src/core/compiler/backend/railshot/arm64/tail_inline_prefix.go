@@ -22,7 +22,8 @@ func (f *fn) detachInlineTailPrefix(t *inlineTarget, base int, saved *[8]storage
 	if len(roots) == 0 || len(roots) > len(saved) {
 		return 0
 	}
-	for i, root := range roots {
+	for i, id := range roots {
+		root := f.s.node(id)
 		st := root.st
 		if root.elemKind() != ekValue || st.typ != mtI32 && st.typ != mtI64 {
 			return 0
@@ -42,7 +43,8 @@ func (f *fn) detachInlineTailPrefix(t *inlineTarget, base int, saved *[8]storage
 		}
 		saved[i] = st
 	}
-	for _, root := range roots {
+	for _, id := range roots {
+		root := f.s.node(id)
 		f.erase(root)
 	}
 	f.stats.peep("inline-prefix-retained")
@@ -74,7 +76,7 @@ func (f *fn) restoreInlineTailPrefix(t *inlineTarget, prefix []storage) {
 	if hasResult {
 		root := f.pushValue(result)
 		if result.kind == stReg {
-			f.regUser[result.reg] = root
+			f.regUser[result.reg] = f.s.id(root)
 		}
 	}
 }

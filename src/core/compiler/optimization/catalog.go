@@ -66,7 +66,7 @@ func BindInverted(name string, value *bool) BindingSpec {
 }
 
 type binding struct {
-	definition Definition
+	definition *Definition
 	value      *bool
 	inverted   bool
 }
@@ -143,6 +143,10 @@ func (b *Bindings) Option(name string) Option {
 	if !ok {
 		panic(fmt.Sprintf("unknown %s optimization %q", b.arch, name))
 	}
+	return b.optionAt(index)
+}
+
+func (b *Bindings) optionAt(index int) Option {
 	return Option{bindings: b, mask: uint64(1) << uint(index%64), word: uint8(index / 64)}
 }
 
@@ -159,55 +163,71 @@ type Bindings struct {
 }
 
 func NewBindings(arch string, specs ...BindingSpec) *Bindings {
-	for index, spec := range specs {
-		if spec.Value == nil {
-			panic(fmt.Sprintf("%s optimization binding %q has a nil value", arch, spec.Name))
-		}
-		for previous := 0; previous < index; previous++ {
-			if specs[previous].Name == spec.Name {
-				panic(fmt.Sprintf("%s optimization binding %q is duplicated", arch, spec.Name))
-			}
-		}
-		if _, ok := Lookup(arch, spec.Name); !ok {
-			panic(fmt.Sprintf("%s optimization binding %q is not registered", arch, spec.Name))
+	bindings := allocateBindings(arch)
+	for _, spec := range specs {
+		index := bindings.bind(spec.Name, spec.Value, spec.Inverted)
+		if index >= 0 && spec.option != nil {
+			*spec.option = bindings.optionAt(index)
 		}
 	}
-	definitions := ForArch(arch)
+	bindings.requireComplete()
+	return bindings
+}
+
+func allocateBindings(arch string) *Bindings {
+	catalog := definitions()
+	count := 0
+	for _, definition := range catalog {
+		if supports(definition, arch) && definition.availableInBuild(arch) {
+			count++
+		}
+	}
 	bindings := &Bindings{
 		arch:     arch,
-		entries:  make([]binding, 0, len(specs)),
-		before:   make([]bool, len(specs)),
-		changed:  make([]int, len(specs)),
+		entries:  make([]binding, 0, count),
+		before:   make([]bool, count),
+		changed:  make([]int, count),
 		revision: 1,
 	}
-	for _, definition := range definitions {
-		if !definition.availableInBuild(arch) {
-			continue
+	for index := range catalog {
+		if supports(catalog[index], arch) && catalog[index].availableInBuild(arch) {
+			bindings.entries = append(bindings.entries, binding{definition: &catalog[index]})
 		}
-		var spec BindingSpec
-		found := false
-		for _, candidate := range specs {
-			if candidate.Name == definition.Name {
-				spec, found = candidate, true
-				break
-			}
-		}
-		if !found {
-			panic(fmt.Sprintf("%s optimization %q has no backend binding", arch, definition.Name))
-		}
-		if spec.option != nil {
-			index := len(bindings.entries)
-			*spec.option = Option{bindings: bindings, mask: uint64(1) << uint(index%64), word: uint8(index / 64)}
-		}
-		bindings.entries = append(bindings.entries, binding{definition: definition, value: spec.Value, inverted: spec.Inverted})
 	}
 	return bindings
 }
 
+func (b *Bindings) bind(name string, value *bool, inverted bool) int {
+	if value == nil {
+		panic(fmt.Sprintf("%s optimization binding %q has a nil value", b.arch, name))
+	}
+	index, ok := b.indexOf(name)
+	if !ok {
+		if omitted(b.arch, name) {
+			return -1
+		}
+		panic(fmt.Sprintf("%s optimization binding %q is not registered", b.arch, name))
+	}
+	entry := &b.entries[index]
+	if entry.value != nil {
+		panic(fmt.Sprintf("%s optimization binding %q is duplicated", b.arch, name))
+	}
+	entry.value, entry.inverted = value, inverted
+	return index
+}
+
+func (b *Bindings) requireComplete() {
+	for _, entry := range b.entries {
+		if entry.value == nil {
+			panic(fmt.Sprintf("%s optimization %q has no backend binding", b.arch, entry.definition.Name))
+		}
+	}
+}
+
 // indexOf resolves names against the small, fixed catalog. Bindings are created
 // once during package initialization and options are pre-resolved for hot
-// lowering, so a linear lookup avoids two startup hash maps without moving map
-// work onto generated-code paths.
+// lowering, so a linear lookup avoids startup maps without moving name
+// lookups onto generated-code paths.
 func (b *Bindings) indexOf(name string) (int, bool) {
 	for index := range b.entries {
 		if b.entries[index].definition.Name == name {
@@ -291,7 +311,7 @@ func (b *Bindings) infosLocked() []Info {
 		if entry.inverted {
 			on = !on
 		}
-		result[index] = info(entry.definition, on)
+		result[index] = info(*entry.definition, on)
 	}
 	return result
 }

@@ -29,7 +29,7 @@ func bulkOperandKey(e *elem) (bulkValueKey, bool) {
 	case stConst:
 		return bulkValueKey{value: uint32(e.st.cval)}, true
 	case stLocalReg, stLocalRef:
-		return bulkValueKey{value: e.st.idx, local: true}, true
+		return bulkValueKey{value: e.st.aux, local: true}, true
 	}
 	return bulkValueKey{}, false
 }
@@ -44,8 +44,8 @@ func (f *fn) recordFilledCopy(r *wasm.Reader, memory uint32) {
 		return
 	}
 	count := f.s.back()
-	value := baseOfValentBlock(count).prev
-	dst := baseOfValentBlock(value).prev
+	value := f.s.prev(f.s.baseOfValentBlock(count))
+	dst := f.s.prev(f.s.baseOfValentBlock(value))
 	countKey, countOK := bulkOperandKey(count)
 	dstKey, dstOK := bulkOperandKey(dst)
 	if !countOK || !dstOK || value == nil || !value.isValue() || value.st.kind != stConst {

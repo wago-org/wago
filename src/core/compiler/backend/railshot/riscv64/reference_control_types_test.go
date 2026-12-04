@@ -130,7 +130,7 @@ func TestReferenceIndexedControlTypesAndBudget(t *testing.T) {
 		dir := internalReferenceTypes{scalar: []functionSpec{{signature: &wasm.CompType{Kind: wasm.CompFunc}}, spec}}
 		for _, limit := range []int{integerBudget - 4, integerBudget - 3} {
 			budget := limit
-			p, r, pr, rr, err := integerControlSignature(spec, dir, true, true, true, &budget)
+			p, r, pr, rr, err := integerControlSignature(spec, dir, true, true, true, &budget, integerBudget)
 			if limit == integerBudget-4 {
 				if err != nil || budget != integerBudget || len(p) != 2 || p[0] || !p[1] || !r[0] || !r[1] || pr[0] || !pr[1] || !rr[0] || rr[1] {
 					t.Fatal("reference control flags/budget", err, p, r, pr, rr, budget)
@@ -157,7 +157,7 @@ func TestReferenceIndexedControlTypesAndBudget(t *testing.T) {
 					t.Fatal("SWAR arity", count, err)
 				}
 			} else {
-				_, _, _, _, err := integerControlSignature(functionSpec{signature: ft}, internalReferenceTypes{scalar: []functionSpec{{signature: ft}}}, true, true, true, &budget)
+				_, _, _, _, err := integerControlSignature(functionSpec{signature: ft}, internalReferenceTypes{scalar: []functionSpec{{signature: ft}}}, true, true, true, &budget, integerBudget)
 				if (err == nil) != (count == limit) {
 					t.Fatal("scalar arity", count, err)
 				}

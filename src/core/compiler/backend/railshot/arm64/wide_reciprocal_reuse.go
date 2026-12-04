@@ -41,7 +41,7 @@ func (f *fn) reuseWideReciprocal(value uint64, avoid regMask) (Reg, bool) {
 		return regNone, false
 	}
 	reg := f.wideReciprocalReg
-	if reg >= 31 || avoid.has(reg) || f.pinned.has(reg) || f.reserved.has(reg) || f.pinnedLocalMask.has(reg) || f.regUser[reg] != nil {
+	if reg >= 31 || avoid.has(reg) || f.pinned.has(reg) || f.reserved.has(reg) || f.pinnedLocalMask.has(reg) || f.regUser[reg] != nilNodeID {
 		return regNone, false
 	}
 	start, end := int(f.wideReciprocalEnd), f.a.Len()

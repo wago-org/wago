@@ -206,6 +206,16 @@ type instanceMemoryDirectory struct {
 	sharedEntriesStable bool
 }
 
+type cachedNumericRoute uint8
+
+const (
+	cachedNumericUnavailable cachedNumericRoute = iota
+	cachedNumericI32
+	cachedNumericInteger1
+	cachedNumericRegisters
+	cachedNumericWrapper
+)
+
 // invokeCache memoizes per-export work so hot Invoke loops skip the exports map
 // probe and the fat ValType width comparisons on every call. Instance keeps a
 // few fixed slots because real AS loops commonly interleave the business export
@@ -220,7 +230,7 @@ type invokeCache struct {
 	valid              bool
 	entryMode          preparedEntryMode
 	directIntFast      bool
-	directI32Fast      bool // bounded i32-to-i32 entry; invocation ownership is checked separately
+	numericRoute       cachedNumericRoute
 	directFloatFast    bool
 	directIntLight     bool
 	directIntBounded   bool

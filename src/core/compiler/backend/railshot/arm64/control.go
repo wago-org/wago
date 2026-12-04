@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math/bits"
 	"os"
+	"runtime"
 	"slices"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
@@ -891,21 +892,21 @@ func (f *fn) depth() int {
 
 // rootsBottomToTop returns the logical operands in bottom-to-top order.
 // The returned scratch slice is valid only until the next helper using f.scratchState().tmpRoots.
-func (f *fn) rootsBottomToTop() []*elem {
-	rs := f.scratchState().tmpRoots[:0]
-	for cur := f.s.prev(f.s.head); cur != f.s.head; cur = f.s.prev(f.s.baseOfValentBlock(cur)) {
-		rs = append(rs, cur)
+func (f *fn) rootsBottomToTop() []nodeID {
+	roots := f.scratchState().tmpRoots[:0]
+	for id := f.s.head.prev; id != sentinelNodeID; {
+		roots = append(roots, id)
+		id = f.s.baseOfValentBlock(f.s.node(id)).prev
 	}
-	for i, j := 0, len(rs)-1; i < j; i, j = i+1, j-1 {
-		rs[i], rs[j] = rs[j], rs[i]
-	}
-	f.scratchState().tmpRoots = rs
-	return rs
+	slices.Reverse(roots)
+	f.scratchState().tmpRoots = roots
+	return roots
 }
 
-func (f *fn) logicalTypes(roots []*elem) []machineType {
+func (f *fn) logicalTypes(roots []nodeID) []machineType {
 	types := f.scratchState().tmpTypes[:0]
-	for _, root := range roots {
+	for _, id := range roots {
+		root := f.s.node(id)
 		types = append(types, rootMachineType(root))
 	}
 	f.scratchState().tmpTypes = types
@@ -921,9 +922,10 @@ func slotOfLogicalTypes(types []machineType, logical int) int {
 
 func (f *fn) currentLogicalTypes() []machineType { return f.logicalTypes(f.rootsBottomToTop()) }
 
-func gcRootFlags(roots []*elem) []bool {
+func (f *fn) gcRootFlags(roots []nodeID) []bool {
 	var flags []bool
-	for i, root := range roots {
+	for i, id := range roots {
+		root := f.s.node(id)
 		if root.elemKind() != ekValue || !root.st.hasGCRoot() {
 			continue
 		}
@@ -944,7 +946,8 @@ func (f *fn) captureGCFrameShape(fr *ctrlFrame) {
 		return
 	}
 	var flags []bool
-	for i, root := range roots[:fr.height+fr.paramN] {
+	for i, id := range roots[:fr.height+fr.paramN] {
+		root := f.s.node(id)
 		if root.elemKind() != ekValue || !root.st.hasGCRoot() {
 			continue
 		}
@@ -971,7 +974,8 @@ func (f *fn) recordGCBranchResults(fr *ctrlFrame, n int) {
 	if n > len(roots) {
 		return
 	}
-	for i, root := range roots[len(roots)-n:] {
+	for i, id := range roots[len(roots)-n:] {
+		root := f.s.node(id)
 		if root.elemKind() != ekValue || !root.st.hasGCRoot() {
 			continue
 		}
@@ -1052,7 +1056,8 @@ func (f *fn) flush() {
 	var gcRoots []bool
 	if f.tracksGCFrameRoots() {
 		gcRoots = f.scratchState().tmpGCRoots[:0]
-		for _, root := range roots {
+		for _, id := range roots {
+			root := f.s.node(id)
 			gcRoots = append(gcRoots, root.elemKind() == ekValue && root.st.hasGCRoot())
 		}
 		f.scratchState().tmpGCRoots = gcRoots
@@ -1066,7 +1071,8 @@ func (f *fn) flush() {
 	f.spillFloor = max(oldFloor, slotsOfTypes(f.scratchState().tmpFlushTypes))
 	types := f.scratchState().tmpTypes[:0]
 	slot := 0
-	for _, root := range roots {
+	for _, id := range roots {
+		root := f.s.node(id)
 		typ := rootMachineType(root)
 		if typ == mtCustom {
 			panic("custom value cannot cross a control-flow or ordinary call boundary")
@@ -1113,13 +1119,14 @@ func (f *fn) flush() {
 // flushWideStack stages wide or overlapping operand stacks in a disjoint frame
 // range before copying them to canonical slots. Existing spilled roots and
 // deferred children must survive earlier canonical stores.
-func (f *fn) flushWideStack(roots []*elem, gcRoots []bool) bool {
+func (f *fn) flushWideStack(roots []nodeID, gcRoots []bool) bool {
 	const wideFlushSlots = 64
 
 	types := f.scratchState().tmpFlushTypes[:0]
 	total := 0
 	needsStage := false
-	for _, root := range roots {
+	for _, id := range roots {
+		root := f.s.node(id)
 		typ := rootMachineType(root)
 		types = append(types, typ)
 		if root.elemKind() == ekValue && root.st.kind == stSlot && root.st.slotIndex() < total ||
@@ -1145,7 +1152,8 @@ func (f *fn) flushWideStack(roots []*elem, gcRoots []bool) bool {
 	f.spillFloor = stageEnd
 
 	slot := stageBase
-	for i, root := range roots {
+	for i, id := range roots {
+		root := f.s.node(id)
 		if diagnosticsEnabled {
 			f.stats.addFlushRoot(root.elemKind() == ekDeferred)
 		}
@@ -1200,7 +1208,8 @@ func (f *fn) setDepth(l int) {
 	if f.tracksGCFrameRoots() {
 		gcRoots = f.scratchState().tmpGCRoots[:0]
 	}
-	for _, root := range roots[:l] {
+	for _, id := range roots[:l] {
+		root := f.s.node(id)
 		types = append(types, root.st.typ)
 		if gcRoots != nil {
 			gcRoots = append(gcRoots, root.elemKind() == ekValue && root.st.hasGCRoot())
@@ -1221,7 +1230,7 @@ func (f *fn) setDepthTypesWithGCRoots(types []machineType, gcRoots []bool) {
 	f.s.head.prev, f.s.head.next = sentinelNodeID, sentinelNodeID
 	slot := 0
 	for i, typ := range types {
-		value := f.pushValue(storage{kind: stSlot, typ: typ, slot: uint32(slot)})
+		value := f.pushValue(storage{kind: stSlot, typ: typ, aux: uint32(slot)})
 		if i < len(gcRoots) {
 			value.st.setGCRoot(gcRoots[i])
 		}
@@ -1230,12 +1239,53 @@ func (f *fn) setDepthTypesWithGCRoots(types []machineType, gcRoots []bool) {
 	if slot > f.maxSpill {
 		f.maxSpill = slot
 	}
-	for i := range f.regUser {
-		f.regUser[i] = nil
-		f.fregUser[i] = nil
-	}
+	clear(f.regUser[:])
+	clear(f.fregUser[:])
 	f.pinned = 0
 	f.fpinned = 0
+	f.s.rewindPending = f.s.cur != 0
+}
+
+// rewindCanonicalOperands runs only at top-level bytecode boundaries. The
+// previous instruction has returned, so its detached operands cannot
+// survive in callers. Reuse their arena slots once every live operand has
+// a canonical frame home and no transient register owner remains.
+func (f *fn) rewindCanonicalOperands() {
+	s := f.s
+	s.rewindPending = false
+	if f.guardedNonzeroDivisor != nilNodeID || f.pinned != 0 || f.fpinned != 0 ||
+		len(f.customInstructions) != 0 {
+		return
+	}
+	for i := range f.regUser {
+		if f.regUser[i] != nilNodeID || f.fregUser[i] != nilNodeID {
+			return
+		}
+	}
+	var frame [32]storage
+	n := 0
+	for id := s.head.next; id != sentinelNodeID; {
+		node := s.node(id)
+		if n == len(frame) || node.elemKind() != ekValue || node.st.kind != stSlot {
+			return
+		}
+		frame[n] = node.st
+		n++
+		id = node.next
+	}
+	pending, peak := s.pendingDeferred, s.maxPending
+	previousEnd := 0
+	if runtime.GOOS == "linux" {
+		previousEnd = s.activeOperandMappingEnd()
+	}
+	s.initSentinel()
+	s.pendingDeferred, s.maxPending = pending, peak
+	for _, value := range frame[:n] {
+		f.pushValue(value)
+	}
+	if previousEnd != 0 {
+		s.releaseOperandPages(previousEnd)
+	}
 }
 
 // moveSlots copies n canonical slots from [fromBase, fromBase+n) to
@@ -2093,7 +2143,7 @@ func (f *fn) tryAffineIfSelect(r *wasm.Reader) (bool, error) {
 			a, b := f.s.arg0(sum), f.s.arg1(sum)
 			matches := func(localElem, constElem *elem) bool {
 				return localElem != nil && localElem.elemKind() == ekValue &&
-					(localElem.st.kind == stLocalReg || localElem.st.kind == stLocalRef) && localElem.st.idx == uint32(x) &&
+					(localElem.st.kind == stLocalReg || localElem.st.kind == stLocalRef) && localElem.st.aux == uint32(x) &&
 					constElem != nil && constElem.elemKind() == ekValue && constElem.st.kind == stConst && constElem.st.cval == int64(add-1)
 			}
 			if matches(a, b) || matches(b, a) {

@@ -80,7 +80,7 @@ func (c *pluginARM64Context) InputCustom(index int) ([]a64.Reg, error) {
 	regs := c.f.materializePluginCustom(e)
 	out := append([]Reg(nil), regs...)
 	for _, reg := range out {
-		c.f.fregUser[reg] = nil
+		c.f.fregUser[reg] = nilNodeID
 		c.f.fpinned = c.f.fpinned.add(reg)
 		c.vector = c.vector.add(reg)
 	}
@@ -125,7 +125,7 @@ func (c *pluginARM64Context) ReserveVector(reg a64.Reg) error {
 	if c.vector.has(reg) {
 		return nil
 	}
-	if user := c.f.fregUser[reg]; user != nil {
+	if user := c.f.s.node(c.f.fregUser[reg]); user != nil {
 		c.f.spillF(user)
 	}
 	c.f.fpinned = c.f.fpinned.add(reg)
@@ -172,7 +172,7 @@ func (c *pluginARM64Context) CheckedMemory(input int, offset uint32, size int) (
 	if size <= 0 {
 		return 0, 0, 0, fmt.Errorf("arm64 plugin memory access has invalid size %d", size)
 	}
-	c.f.pushValue(storage{kind: stSlot, typ: mtI32, slot: uint32(slot)})
+	c.f.pushValue(storage{kind: stSlot, typ: mtI32, aux: uint32(slot)})
 	ea, owned, _, disp := c.f.memAddr(uint64(offset), size, true, 0, c.f.guardMode)
 	if owned {
 		c.f.pinned = c.f.pinned.add(ea)
@@ -238,9 +238,10 @@ func (f *fn) materializePluginCustom(e *elem) []Reg {
 		regs[i] = reg
 		f.a.LdrQ(reg, SP, f.spillOff(e.st.slotIndex()+i*2))
 	}
+	owner := f.s.id(e)
 	for i := 0; i < count; i++ {
 		f.fpinned = f.fpinned.remove(regs[i])
-		f.fregUser[regs[i]] = e
+		f.fregUser[regs[i]] = owner
 	}
 	e.st.kind, e.st.typ, e.st.reg = stReg, mtCustom, regs[0]
 	cold.vregs = regs
@@ -288,7 +289,7 @@ func (f *fn) emitPluginARM64(lowering *plugincodegen.Lowering, inputWidths []int
 	roots := f.rootsBottomToTop()
 	ctx := &pluginARM64Context{f: f, paramSlots: make([]int, paramCount), paramWidth: inputWidths, output: regNone}
 	for i := range ctx.paramSlots {
-		e := roots[base+i]
+		e := f.s.node(roots[base+i])
 		if e.elemKind() != ekValue || e.st.kind != stSlot || e.st.typ != mtI32 {
 			return fmt.Errorf("arm64 plugin input %d is not a canonical i32 slot", i)
 		}
@@ -323,14 +324,18 @@ func (f *fn) emitPluginARM64Custom(lowering *plugincodegen.Lowering, inputWidths
 	if len(customInputs) != paramCount {
 		return fmt.Errorf("arm64 plugin custom signature has %d inputs, want %d", len(customInputs), paramCount)
 	}
-	roots := append([]*elem(nil), f.rootsBottomToTop()...)
+	roots := f.rootsBottomToTop()
 	if len(roots) < paramCount {
 		return fmt.Errorf("arm64 plugin lowering has %d stack argument(s), want %d", len(roots), paramCount)
 	}
 	base := len(roots) - paramCount
+	params := make([]*elem, paramCount)
+	for i, id := range roots[base:] {
+		params[i] = f.s.node(id)
+	}
 	ctx := &pluginARM64Context{
 		f: f, paramSlots: make([]int, paramCount), paramWidth: inputWidths,
-		paramElems: roots[base:], paramCustom: customInputs, customRead: make([]bool, paramCount),
+		paramElems: params, paramCustom: customInputs, customRead: make([]bool, paramCount),
 		output: regNone, customOutput: customOutput,
 	}
 	for i, typ := range customInputs {
@@ -397,10 +402,11 @@ func (f *fn) emitPluginARM64Custom(lowering *plugincodegen.Lowering, inputWidths
 	if customOutput != nil {
 		e := f.pushValue(storage{kind: stReg, typ: mtCustom, reg: ctx.customRegs[0]})
 		f.s.setElemCold(e, customOutput, append([]Reg(nil), ctx.customRegs...))
+		owner := f.s.head.prev
 		for _, reg := range ctx.customRegs {
 			ctx.vector = ctx.vector.remove(reg)
 			f.fpinned = f.fpinned.remove(reg)
-			f.fregUser[reg] = e
+			f.fregUser[reg] = owner
 		}
 	}
 	f.stats.call("custom-machine-code-custom")

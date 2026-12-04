@@ -48,7 +48,7 @@ func (f *fn) emitTailIntegerRegisterArgs(ft *wasm.CompType, localHomes bool, jum
 	}
 	if direct {
 		if p > 0 {
-			f.flushBelow(args[0])
+			f.flushBelow(f.s.node(args[0]))
 		} else {
 			f.flush()
 		}
@@ -71,7 +71,8 @@ func (f *fn) emitTailIntegerRegisterArgs(ft *wasm.CompType, localHomes bool, jum
 	}
 	moves := f.scratchState().tmpMoves[:0]
 	deferred := f.scratchState().tmpDeferred[:0]
-	for i, root := range args {
+	for i, id := range args {
+		root := f.s.node(id)
 		capture := root.isDeferred()
 		if root.elemKind() == ekValue {
 			switch root.st.kind {
@@ -89,23 +90,23 @@ func (f *fn) emitTailIntegerRegisterArgs(ft *wasm.CompType, localHomes bool, jum
 			block := f.pinned.union(f.pinnedLocalMask).union(f.reserved).union(maskOf(reg))
 			free := 0
 			for _, r := range gpAlloc {
-				if f.regUser[r] == nil && !block.has(r) {
+				if f.regUser[r] == nilNodeID && !block.has(r) {
 					free++
 				}
 			}
 			if owned && free < 3 {
 				f.spill(root)
-				deferred = append(deferred, deferredArg{target: intArgRegs[i], root: root})
+				deferred = append(deferred, deferredArg{target: intArgRegs[i], root: id})
 			} else {
 				f.pinned = f.pinned.add(reg)
 				moves = append(moves, regMove{dst: intArgRegs[i], src: reg})
 			}
 		} else {
-			deferred = append(deferred, deferredArg{target: intArgRegs[i], root: root})
+			deferred = append(deferred, deferredArg{target: intArgRegs[i], root: id})
 		}
 	}
 	if p > 0 {
-		f.flushBelow(args[0])
+		f.flushBelow(f.s.node(args[0]))
 	} else {
 		f.flush()
 	}
@@ -126,13 +127,14 @@ func (f *fn) emitTailIntegerRegisterArgs(ft *wasm.CompType, localHomes bool, jum
 	f.stats.peepN("machine-swap-chain", swaps)
 	f.scratchState().tmpMoves = moves[:0]
 	for _, a := range deferred {
-		switch a.root.st.kind {
+		root := f.s.node(a.root)
+		switch root.st.kind {
 		case stConst:
-			f.loadConst(a.target, a.root.st)
+			f.loadConst(a.target, root.st)
 		case stSlot:
-			f.ld64(a.target, SP, f.spillOff(a.root.st.slotIndex()))
+			f.ld64(a.target, SP, f.spillOff(root.st.slotIndex()))
 		case stLocalRef:
-			f.ld64(a.target, SP, f.localOff(a.root.st.index()))
+			f.ld64(a.target, SP, f.localOff(root.st.index()))
 		}
 	}
 	f.scratchState().tmpDeferred = deferred[:0]

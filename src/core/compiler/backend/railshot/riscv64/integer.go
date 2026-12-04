@@ -49,6 +49,7 @@ type integerTrap struct {
 }
 type integerEmitter struct {
 	customSpillOffsets []int32
+	expressions        *expressionScratch
 	target
 	traps      []integerTrap
 	calls      []directCall
@@ -177,8 +178,20 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			nlocals++
 		}
 	}
-	if len(fn.BodyBytes) == 0 || len(fn.BodyBytes) > 64<<10 {
+	const privateBodyLimit = 64 << 10
+	bodyLimit := privateBodyLimit
+	if state != nil && state.integerSourceLimit != 0 {
+		bodyLimit = state.integerSourceLimit
+	}
+	bodyBytes := len(fn.BodyBytes)
+	if bodyBytes == 0 || bodyBytes > bodyLimit {
 		return integerSummary{}, unsupported("integer body bound")
+	}
+	workLimit := integerBudget
+	if bodyBytes > privateBodyLimit {
+		// Bound weighted work in proportion to the admitted source. Branch
+		// labels and transfers can cost more than their encoded bytes.
+		workLimit = 4 * bodyBytes
 	}
 	var stack [512]bool
 	var stackRefs [512]bool
@@ -316,7 +329,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			return err
 		}
 		budget += len(values)
-		if budget > integerBudget {
+		if budget > workLimit {
 			return unsupported("integer branch transfer budget")
 		}
 		if !live {
@@ -352,6 +365,10 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 		return nil
 	}
 	r := wasm.ReaderFrom(fn.BodyBytes)
+	var spillHome func(int) int32
+	if emit != nil {
+		spillHome = emit.SpillOffset
+	}
 	for depth > 0 {
 		if emit != nil && emit.mode.production {
 			emit.sourcePC = uint32(fn.LocalDeclBytes) + uint32(r.Offset())
@@ -361,13 +378,19 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 		if err != nil {
 			return integerSummary{}, err
 		}
+		if live && emit != nil {
+			emit.startExpressionInstruction(op, spillHome, false)
+		}
 		if !live && emit != nil && emit.mode.gcFramePlan() != nil {
 			if err := emit.recordDeadGCFrameSites(&profile.classifier, r, op); err != nil {
 				return integerSummary{}, err
 			}
 		}
+		if bodyBytes > privateBodyLimit && emit != nil && emit.Position() >= MaxCodeBytes {
+			return integerSummary{}, unsupported("integer function image bound")
+		}
 		budget++
-		if budget > integerBudget {
+		if budget > workLimit {
 			return integerSummary{}, unsupported("integer instruction/label budget")
 		}
 		switch op {
@@ -415,7 +438,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				if bt < 0 || state == nil || bt >= int64(len(state.types)) {
 					return integerSummary{}, unsupported("noninteger block signature")
 				}
-				params, results, paramRefs, resultRefs, e = integerControlSignature(state.types[bt], referenceTypes, privateRefs, privateRefs && state.referenceCalls, floating, &budget)
+				params, results, paramRefs, resultRefs, e = integerControlSignature(state.types[bt], referenceTypes, privateRefs, privateRefs && state.referenceCalls, floating, &budget, workLimit)
 				if e != nil {
 					return integerSummary{}, e
 				}
@@ -423,7 +446,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			if bt < 0 {
 				budget += len(params) + len(results)
 			}
-			if budget > integerBudget {
+			if budget > workLimit {
 				return integerSummary{}, unsupported("integer control signature budget")
 			}
 			if depth == len(ctrl) {
@@ -440,7 +463,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					return integerSummary{}, e
 				}
 				if live && emit != nil {
-					emit.Load(5, emit.SpillOffset(h), false)
+					emit.controlExpression(h, spillHome, false)
 				}
 			}
 			if e = match(params, paramRefs, false, true); e != nil {
@@ -655,7 +678,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				}
 				skip := -1
 				if live && emit != nil {
-					emit.Load(5, emit.SpillOffset(h), false)
+					emit.controlExpression(h, spillHome, false)
 					skip = emit.BranchZero(5)
 				}
 				if e = branch(label, true); e != nil {
@@ -788,7 +811,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				dataSkip := -1
 				wideLabels := depth > 256
 				if live && emit != nil {
-					emit.Load(5, emit.SpillOffset(h), false)
+					emit.controlExpression(h, spillHome, false)
 					dataSkip, e = emit.beginBranchTable(n, wideLabels)
 					if e != nil {
 						return integerSummary{}, e
@@ -856,7 +879,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				h = ctrl[depth-1].base
 				break
 			}
-			if int(n) > integerBudget-budget {
+			if int(n) > workLimit-budget {
 				return integerSummary{}, unsupported("branch table bound")
 			}
 			budget += int(n)
@@ -864,7 +887,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				return integerSummary{}, e
 			}
 			if live && emit != nil {
-				emit.Load(5, emit.SpillOffset(h), false)
+				emit.controlExpression(h, spillHome, false)
 			}
 			signatureArity := -1
 			for i := uint32(0); i <= n; i++ {
@@ -914,6 +937,9 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 		case 0x1a:
 			if _, _, err = popAny(); err != nil {
 				return integerSummary{}, err
+			}
+			if live && emit != nil {
+				emit.expressions.Take(h)
 			}
 		case 0x1b, 0x1c:
 			var typedWide, typedRef bool
@@ -1010,8 +1036,12 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			w := locals[idx]
 			if op == 0x20 {
 				if live && emit != nil {
-					emit.Load(5, emit.LocalOffset(int(idx)), w)
-					emit.Store(emit.SpillOffset(h), 5, w)
+					if !localRefs[idx] {
+						emit.pushExpression(h, shared.ExpressionFrame, w, int64(emit.LocalOffset(int(idx))))
+					} else {
+						emit.Load(5, emit.LocalOffset(int(idx)), w)
+						emit.Store(emit.SpillOffset(h), 5, w)
+					}
 				}
 				if err = push(w); err != nil {
 					return integerSummary{}, err
@@ -1022,8 +1052,11 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					return integerSummary{}, err
 				}
 				if live && emit != nil {
-					emit.Load(5, emit.SpillOffset(h), w)
-					emit.Store(emit.LocalOffset(int(idx)), 5, w)
+					home := emit.LocalOffset(int(idx))
+					if !emit.storeLocalExpression(home, h, w, false, op == 0x22, spillHome) {
+						emit.Load(5, emit.SpillOffset(h), w)
+						emit.Store(home, 5, w)
+					}
 				}
 				if op == 0x22 {
 					if err = push(w); err != nil {
@@ -1223,7 +1256,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			}
 			var paramRefs, resultRefs []bool
 			if functionRefs || i31Refs {
-				sig.params, sig.results, paramRefs, resultRefs, err = integerControlSignature(sig, referenceTypes, true, state.referenceCalls, floating, &budget)
+				sig.params, sig.results, paramRefs, resultRefs, err = integerControlSignature(sig, referenceTypes, true, state.referenceCalls, floating, &budget, workLimit)
 				if err != nil {
 					return integerSummary{}, err
 				}
@@ -1236,7 +1269,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					return integerSummary{}, err
 				}
 				budget += len(sig.params) + len(sig.results)
-				if budget > integerBudget {
+				if budget > workLimit {
 					return integerSummary{}, unsupported("direct call count/slot budget")
 				}
 				for range sig.params {
@@ -1281,7 +1314,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					return integerSummary{}, err
 				}
 				var paramRefs []bool
-				sig.params, sig.results, paramRefs, _, err = integerControlSignature(sig, referenceTypes, true, state.referenceCalls, floating, &budget)
+				sig.params, sig.results, paramRefs, _, err = integerControlSignature(sig, referenceTypes, true, state.referenceCalls, floating, &budget, workLimit)
 				if err != nil {
 					return integerSummary{}, err
 				}
@@ -1297,7 +1330,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					return integerSummary{}, err
 				}
 				budget += len(sig.params) + len(sig.results)
-				if budget > integerBudget {
+				if budget > workLimit {
 					return integerSummary{}, unsupported("local tail count/slot budget")
 				}
 				for j := len(sig.params) - 1; j >= 0; j-- {
@@ -1341,7 +1374,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				if !rootedReferenceCall && !state.publicReferences && (!state.publicReferenceCarrierType(typeIndex) || sig.signature == nil || !publicReferenceCarrierTarget(sig.signature)) {
 					return integerSummary{}, err
 				}
-				callParams, callResults, callParamRefs, callResultRefs, err = integerControlSignature(sig, referenceTypes, true, true, floating, &budget)
+				callParams, callResults, callParamRefs, callResultRefs, err = integerControlSignature(sig, referenceTypes, true, true, floating, &budget, workLimit)
 				if err != nil {
 					return integerSummary{}, err
 				}
@@ -1353,7 +1386,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			}
 			budget++ // callable reference
 			tableBridgeBytes += nativeTableCallCodeBound(len(sig.params), len(sig.results))
-			if callCount > maxFunctionCallSites || budget > integerBudget {
+			if callCount > maxFunctionCallSites || budget > workLimit {
 				return integerSummary{}, unsupported("call_ref count/slot budget")
 			}
 			if functionRefs || i31Refs {
@@ -1414,7 +1447,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				if !publicCarrier && (!state.publicReferenceCarrierType(typeIndex) || sig.signature == nil || !publicReferenceCarrierTarget(sig.signature)) {
 					return integerSummary{}, err
 				}
-				callParams, _, callParamRefs, _, err = integerControlSignature(sig, referenceTypes, true, true, floating, &budget)
+				callParams, _, callParamRefs, _, err = integerControlSignature(sig, referenceTypes, true, true, floating, &budget, workLimit)
 				if err != nil {
 					return integerSummary{}, err
 				}
@@ -1434,7 +1467,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				budget += len(sig.params) + len(sig.results)
 			}
 			budget++
-			if callCount > maxFunctionCallSites || budget > integerBudget {
+			if callCount > maxFunctionCallSites || budget > workLimit {
 				return integerSummary{}, unsupported("typed reference tail count/slot budget")
 			}
 			if functionRefs || i31Refs {
@@ -1490,7 +1523,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			var paramRefs, resultRefs []bool
 			subtypeCall := buildfeatures.ReferenceSignatures && (state.gcRootedScalar || state.gcTypeSubtypingRuntimeCallCast && typeIndex < 3 || state.publicReferences && primitiveReferenceTargetWithTypes(sig.signature, referenceTypes, false))
 			if subtypeCall {
-				sig.params, sig.results, paramRefs, resultRefs, err = integerControlSignature(sig, referenceTypes, true, true, floating, &budget)
+				sig.params, sig.results, paramRefs, resultRefs, err = integerControlSignature(sig, referenceTypes, true, true, floating, &budget, workLimit)
 			} else {
 				err = integerCallable(sig, floating)
 			}
@@ -1525,7 +1558,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			if !subtypeCall {
 				budget += len(sig.params) + len(sig.results)
 			}
-			if callCount > maxFunctionCallSites || budget > integerBudget {
+			if callCount > maxFunctionCallSites || budget > workLimit {
 				return integerSummary{}, unsupported("indirect call count/slot budget")
 			}
 			if functionRefs || i31Refs {
@@ -3028,15 +3061,12 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					if err = popWidth(w); err != nil {
 						return integerSummary{}, err
 					}
-					if live && emit != nil {
-						emit.Load(6, emit.SpillOffset(h), w)
-					}
 				}
 				if err = popWidth(address64); err != nil {
 					return integerSummary{}, err
 				}
 				if live && emit != nil {
-					emit.Load(5, emit.SpillOffset(h), address64)
+					emit.memoryExpressions(h, address64, w, store, false, spillHome)
 					emit.memoryAccessTypedAt(memoryIndex, imm.MemOffset, size, w, signed, store, address64)
 					if !store {
 						emit.Store(emit.SpillOffset(h), 5, w)
@@ -3086,8 +3116,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				return integerSummary{}, err
 			}
 			if live && emit != nil {
-				emit.Constant(5, v, w)
-				emit.Store(emit.SpillOffset(h), 5, w)
+				emit.pushExpression(h, shared.ExpressionConstant, w, v)
 			}
 			if err = push(w); err != nil {
 				return integerSummary{}, err
@@ -3119,11 +3148,12 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 			if !ok {
 				return integerSummary{}, unsupported(fmt.Sprintf("integer opcode 0x%x", op))
 			}
+			trapping := integerDivision(operation)
 			if !unary {
 				if _, err = pop(); err != nil {
 					return integerSummary{}, err
 				}
-				if live && emit != nil {
+				if live && emit != nil && trapping {
 					emit.Load(6, emit.SpillOffset(h), w)
 				}
 			}
@@ -3131,9 +3161,13 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				return integerSummary{}, err
 			}
 			if live && emit != nil {
-				emit.Load(5, emit.SpillOffset(h), w)
-				emit.operation(operation, w, unary, resultWide)
-				emit.Store(emit.SpillOffset(h), 5, resultWide)
+				if !trapping {
+					emit.applyExpression(operation, w, unary, resultWide, h, spillHome, false)
+				} else {
+					emit.Load(5, emit.SpillOffset(h), w)
+					emit.emitDivision(operation, w)
+					emit.Store(emit.SpillOffset(h), 5, resultWide)
+				}
 			}
 			if err = push(resultWide); err != nil {
 				return integerSummary{}, err
@@ -3147,26 +3181,21 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 }
 
 func integerOpcode(op byte) (shared.IntOp, bool, bool, bool, bool) {
-	if o, w, ok := shared.ScalarOpcode(op); ok {
-		return o, w, false, w && !(o >= shared.IntEq && o <= shared.IntGeU), true
+	operation, wide := shared.DecodeIntegerOpcode(op)
+	switch operation {
+	case shared.IntNone:
+		return integerConversionOpcode(op)
+	case shared.IntEqz:
+		return operation, wide, true, false, true
+	case shared.IntClz, shared.IntCtz, shared.IntPopcnt:
+		return operation, wide, true, wide, true
+	default:
+		return operation, wide, false, wide && !(operation >= shared.IntEq && operation <= shared.IntGeU), true
 	}
+}
+
+func integerConversionOpcode(op byte) (shared.IntOp, bool, bool, bool, bool) {
 	switch op {
-	case 0x45:
-		return shared.IntEqz, false, true, false, true
-	case 0x50:
-		return shared.IntEqz, true, true, false, true
-	case 0x67, 0x68, 0x69:
-		return []shared.IntOp{shared.IntClz, shared.IntCtz, shared.IntPopcnt}[op-0x67], false, true, false, true
-	case 0x79, 0x7a, 0x7b:
-		return []shared.IntOp{shared.IntClz, shared.IntCtz, shared.IntPopcnt}[op-0x79], true, true, true, true
-	case 0x6d, 0x6e, 0x6f, 0x70:
-		return []shared.IntOp{shared.IntDivS, shared.IntDivU, shared.IntRemS, shared.IntRemU}[op-0x6d], false, false, false, true
-	case 0x7f, 0x80, 0x81, 0x82:
-		return []shared.IntOp{shared.IntDivS, shared.IntDivU, shared.IntRemS, shared.IntRemU}[op-0x7f], true, false, true, true
-	case 0x77, 0x78:
-		return []shared.IntOp{shared.IntRotl, shared.IntRotr}[op-0x77], false, false, false, true
-	case 0x89, 0x8a:
-		return []shared.IntOp{shared.IntRotl, shared.IntRotr}[op-0x89], true, false, true, true
 	case 0xa7:
 		return shared.IntWrap, true, true, false, true
 	case 0xac:
@@ -3190,148 +3219,165 @@ func integerOpcode(op byte) (shared.IntOp, bool, bool, bool, bool) {
 func (f *integerEmitter) trap(code, site int) {
 	f.traps = append(f.traps, integerTrap{site: site, code: code, sourcePC: f.sourcePC})
 }
-func (f *integerEmitter) operation(op shared.IntOp, w, unary, resultWide bool) {
-	if !unary {
+
+// emitDivision handles the trapping integer operators after the operand tape
+// has restored the frame. X5 and X6 hold the operands, and X5 holds the result.
+func (f *integerEmitter) emitDivision(op shared.IntOp, w bool) {
+	f.trap(TrapDivideByZero, f.a.BranchLong(enc.EQ, enc.X6, enc.Zero))
+	if op == shared.IntDivS {
+		min := int64(-1 << 63)
+		if !w {
+			min = -1 << 31
+		}
+		f.Constant(7, min, w)
+		skip := f.a.BranchLong(enc.NE, enc.X5, enc.X7)
+		f.Constant(7, -1, w)
+		f.trap(TrapIntegerOverflow, f.a.BranchLong(enc.EQ, enc.X6, enc.X7))
+		if e := f.Patch(skip, f.Position()); e != nil {
+			f.err = e
+		}
+	}
+	if w {
 		switch op {
-		case shared.IntDivS, shared.IntDivU, shared.IntRemS, shared.IntRemU:
-			f.trap(TrapDivideByZero, f.a.BranchLong(enc.EQ, enc.X6, enc.Zero))
-			if op == shared.IntDivS {
-				min := int64(-1 << 63)
-				if !w {
-					min = -1 << 31
-				}
-				f.Constant(7, min, w)
-				skip := f.a.BranchLong(enc.NE, enc.X5, enc.X7)
-				f.Constant(7, -1, w)
-				f.trap(TrapIntegerOverflow, f.a.BranchLong(enc.EQ, enc.X6, enc.X7))
-				if e := f.Patch(skip, f.Position()); e != nil {
-					f.err = e
-				}
-			}
-			if w {
-				switch op {
-				case shared.IntDivS:
-					f.a.Div(enc.X5, enc.X5, enc.X6)
-				case shared.IntDivU:
-					f.a.Divu(enc.X5, enc.X5, enc.X6)
-				case shared.IntRemS:
-					f.a.Rem(enc.X5, enc.X5, enc.X6)
-				case shared.IntRemU:
-					f.a.Remu(enc.X5, enc.X5, enc.X6)
-				}
-			} else {
-				switch op {
-				case shared.IntDivS:
-					f.a.Divw(enc.X5, enc.X5, enc.X6)
-				case shared.IntDivU:
-					f.a.Divuw(enc.X5, enc.X5, enc.X6)
-				case shared.IntRemS:
-					f.a.Remw(enc.X5, enc.X5, enc.X6)
-				case shared.IntRemU:
-					f.a.Remuw(enc.X5, enc.X5, enc.X6)
-				}
-			}
-		case shared.IntRotl, shared.IntRotr:
-			f.a.Sub(enc.X28, enc.Zero, enc.X6)
-			if w {
-				if op == shared.IntRotl {
-					f.a.Sll(enc.X7, enc.X5, enc.X6)
-					f.a.Srl(enc.X28, enc.X5, enc.X28)
-				} else {
-					f.a.Srl(enc.X7, enc.X5, enc.X6)
-					f.a.Sll(enc.X28, enc.X5, enc.X28)
-				}
-			} else {
-				if op == shared.IntRotl {
-					f.a.Sllw(enc.X7, enc.X5, enc.X6)
-					f.a.Srlw(enc.X28, enc.X5, enc.X28)
-				} else {
-					f.a.Srlw(enc.X7, enc.X5, enc.X6)
-					f.a.Sllw(enc.X28, enc.X5, enc.X28)
-				}
-			}
-			f.a.Or(enc.X5, enc.X7, enc.X28)
-		default:
-			f.Binary(op, w, 5, 5, shared.ScalarOperand{Kind: shared.ScalarRegister, Reg: 6})
+		case shared.IntDivS:
+			f.a.Div(enc.X5, enc.X5, enc.X6)
+		case shared.IntDivU:
+			f.a.Divu(enc.X5, enc.X5, enc.X6)
+		case shared.IntRemS:
+			f.a.Rem(enc.X5, enc.X5, enc.X6)
+		case shared.IntRemU:
+			f.a.Remu(enc.X5, enc.X5, enc.X6)
 		}
 	} else {
 		switch op {
-		case shared.IntEqz:
-			f.a.Sltiu(enc.X5, enc.X5, 1)
-		case shared.IntWrap, shared.IntZExt32:
-			f.NormalizeI32(5)
-		case shared.IntSExt8:
-			if buildfeatures.SignExtensionOps != 0 {
-				f.a.Slli(enc.X5, enc.X5, 56)
-				f.a.Srai(enc.X5, enc.X5, 56)
-			}
-		case shared.IntSExt16:
-			if buildfeatures.SignExtensionOps != 0 {
-				f.a.Slli(enc.X5, enc.X5, 48)
-				f.a.Srai(enc.X5, enc.X5, 48)
-			}
-		case shared.IntSExt32:
-			f.a.Addiw(enc.X5, enc.X5, 0)
-		case shared.IntClz, shared.IntCtz, shared.IntPopcnt:
-			width := 32
-			if w {
-				width = 64
-			}
-			initial := width
-			if op == shared.IntPopcnt {
-				initial = 0
-			}
-			f.Constant(7, int64(initial), true)
-			done := f.a.BranchLong(enc.EQ, enc.X5, enc.Zero)
-			f.Constant(7, 0, true)
-			start := f.Position()
-			if op == shared.IntPopcnt {
-				f.a.Addi(enc.X6, enc.X5, -1)
-				f.a.And(enc.X5, enc.X5, enc.X6)
-				f.a.Addi(enc.X7, enc.X7, 1)
-				again := f.a.BranchLong(enc.NE, enc.X5, enc.Zero)
-				if e := f.Patch(again, start); e != nil {
-					f.err = e
-				}
-			} else {
-				if op == shared.IntClz {
-					f.a.Srli(enc.X6, enc.X5, uint8(width-1))
-				} else {
-					f.a.Addi(enc.X28, enc.Zero, 1)
-					f.a.And(enc.X6, enc.X5, enc.X28)
-				}
-				stop := f.a.BranchLong(enc.NE, enc.X6, enc.Zero)
-				if op == shared.IntClz {
-					f.a.Slli(enc.X5, enc.X5, 1)
-					if !w {
-						f.NormalizeI32(5)
-					}
-				} else {
-					f.a.Srli(enc.X5, enc.X5, 1)
-				}
-				f.a.Addi(enc.X7, enc.X7, 1)
-				back := f.Jump()
-				if e := f.Patch(back, start); e != nil {
-					f.err = e
-				}
-				if e := f.Patch(stop, f.Position()); e != nil {
-					f.err = e
-				}
-			}
-			if e := f.Patch(done, f.Position()); e != nil {
-				f.err = e
-			}
-			f.Move(5, 7, true)
-		default:
-			f.err = fmt.Errorf("rv64: unsupported integer unary %d", op)
+		case shared.IntDivS:
+			f.a.Divw(enc.X5, enc.X5, enc.X6)
+		case shared.IntDivU:
+			f.a.Divuw(enc.X5, enc.X5, enc.X6)
+		case shared.IntRemS:
+			f.a.Remw(enc.X5, enc.X5, enc.X6)
+		case shared.IntRemU:
+			f.a.Remuw(enc.X5, enc.X5, enc.X6)
 		}
 	}
-	if !resultWide {
+	if !w {
 		f.NormalizeI32(5)
 	}
 }
 
+func (f *integerEmitter) pureBinaryOperation(op shared.IntOp, left, right uint8, wide bool) {
+	if op != shared.IntRotl && op != shared.IntRotr {
+		f.Binary(op, wide, left, left, shared.ScalarOperand{Kind: shared.ScalarRegister, Reg: right})
+		return
+	}
+	value, shift := enc.Reg(left), enc.Reg(right)
+	inverse, part := enc.Scratch0, enc.Scratch1
+	f.a.Sub(inverse, enc.Zero, shift)
+	switch {
+	case wide && op == shared.IntRotl:
+		f.a.Srl(part, value, inverse)
+		f.a.Sll(value, value, shift)
+	case wide:
+		f.a.Sll(part, value, inverse)
+		f.a.Srl(value, value, shift)
+	case op == shared.IntRotl:
+		f.a.Srlw(part, value, inverse)
+		f.a.Sllw(value, value, shift)
+	default:
+		f.a.Sllw(part, value, inverse)
+		f.a.Srlw(value, value, shift)
+	}
+	f.a.Or(value, value, part)
+	if !wide {
+		f.NormalizeI32(left)
+	}
+}
+
+func (f *integerEmitter) unaryOperation(op shared.IntOp, reg uint8, w, resultWide bool) {
+	value := enc.Reg(reg)
+	// Long branches use Scratch1. The loop counter and bit test must survive
+	// those branches and leave any earlier expression operands intact.
+	const count, temporary = enc.X28, enc.X29
+	switch op {
+	case shared.IntEqz:
+		f.a.Sltiu(value, value, 1)
+	case shared.IntWrap, shared.IntZExt32:
+		f.NormalizeI32(reg)
+	case shared.IntSExt8:
+		if buildfeatures.SignExtensionOps != 0 {
+			f.a.Slli(value, value, 56)
+			f.a.Srai(value, value, 56)
+		}
+	case shared.IntSExt16:
+		if buildfeatures.SignExtensionOps != 0 {
+			f.a.Slli(value, value, 48)
+			f.a.Srai(value, value, 48)
+		}
+	case shared.IntSExt32:
+		f.a.Addiw(value, value, 0)
+	case shared.IntClz, shared.IntCtz, shared.IntPopcnt:
+		width := 32
+		if w {
+			width = 64
+		}
+		initial := width
+		if op == shared.IntPopcnt {
+			initial = 0
+		}
+		f.Constant(uint8(count), int64(initial), true)
+		done := f.a.BranchLong(enc.EQ, value, enc.Zero)
+		f.Constant(uint8(count), 0, true)
+		start := f.Position()
+		if op == shared.IntPopcnt {
+			f.a.Addi(temporary, value, -1)
+			f.a.And(value, value, temporary)
+			f.a.Addi(count, count, 1)
+			again := f.a.BranchLong(enc.NE, value, enc.Zero)
+			if e := f.Patch(again, start); e != nil {
+				f.err = e
+			}
+		} else {
+			if op == shared.IntClz {
+				f.a.Srli(temporary, value, uint8(width-1))
+			} else {
+				f.a.Andi(temporary, value, 1)
+			}
+			stop := f.a.BranchLong(enc.NE, temporary, enc.Zero)
+			if op == shared.IntClz {
+				f.a.Slli(value, value, 1)
+				if !w {
+					f.NormalizeI32(reg)
+				}
+			} else {
+				f.a.Srli(value, value, 1)
+			}
+			f.a.Addi(count, count, 1)
+			back := f.Jump()
+			if e := f.Patch(back, start); e != nil {
+				f.err = e
+			}
+			if e := f.Patch(stop, f.Position()); e != nil {
+				f.err = e
+			}
+		}
+		if e := f.Patch(done, f.Position()); e != nil {
+			f.err = e
+		}
+		f.Move(reg, uint8(count), true)
+	default:
+		f.err = fmt.Errorf("rv64: unsupported integer unary %d", op)
+	}
+	if !resultWide {
+		f.NormalizeI32(reg)
+	}
+}
+
 func compileIntegerMode(fn *wasm.Func, ft *wasm.CompType, state *moduleState, summary integerSummary, mode emissionMode) ([]byte, FunctionInfo, []directCall, error) {
+	var scratch functionEmissionScratch
+	return emitIntegerFunction(fn, ft, state, summary, mode, &scratch)
+}
+
+func emitIntegerFunction(fn *wasm.Func, ft *wasm.CompType, state *moduleState, summary integerSummary, mode emissionMode, scratch *functionEmissionScratch) ([]byte, FunctionInfo, []directCall, error) {
 	functionRefs := state != nil && state.referenceFunctions
 	if functionRefs != mode.referenceFunctions || functionRefs && (!mode.production || state.localTailCalls != mode.localTailCalls) {
 		return nil, FunctionInfo{}, nil, unsupported("reference function admission/emission mode mismatch")
@@ -3398,7 +3444,7 @@ func compileIntegerMode(fn *wasm.Func, ft *wasm.CompType, state *moduleState, su
 			n++
 		}
 	}
-	f := integerEmitter{target: target{nlocals: n, mode: mode}}
+	f := scratch.startFunction(n, mode)
 	if regallocCheckEnabled {
 		defer f.checkEndLifetimes()
 	}
@@ -3433,7 +3479,7 @@ func compileIntegerMode(fn *wasm.Func, ft *wasm.CompType, state *moduleState, su
 	if buildfeatures.ExceptionHandling != 0 {
 		f.initializeExceptionRoots()
 	}
-	actual, err := walkInteger(fn, ft, state, &f)
+	actual, err := walkInteger(fn, ft, state, f)
 	if err != nil {
 		return nil, FunctionInfo{}, nil, err
 	}
@@ -3502,7 +3548,7 @@ func compileIntegerMode(fn *wasm.Func, ft *wasm.CompType, state *moduleState, su
 	if summary.context {
 		contextOffset = -8
 	}
-	code, info, err := frameFunctionCalls(f.a.B, widths[:n], len(ft.Params), reservedSlots, true, contextOffset, info, f.calls)
+	code, info, err := frameOwnedFunction(f.a.B, widths[:n], len(ft.Params), reservedSlots, true, contextOffset, info, f.calls)
 	if err == nil && info.FrameBytes != f.frameBytes {
 		return nil, FunctionInfo{}, nil, fmt.Errorf("rv64: tail frame layout changed")
 	}

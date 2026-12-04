@@ -122,7 +122,7 @@ func nativeSourceModelGet(t *testing.T, f *fn, pc int, x uint32) *elem {
 	t.Helper()
 	checkNativeSourceBefore(f, pc, 0x20)
 	checkNativeSourceGet(f, x)
-	e := f.s.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: x})
+	e := f.s.pushValue(storage{kind: stLocalRef, typ: mtI32, aux: x})
 	checkNativeSourceAfter(f, pc+2)
 	if r := shared.SourcePlanStatus(f.sourcePlan.owner.Token); r.Reason != regalloccheck.NoFailure {
 		t.Fatal(r)
@@ -142,7 +142,7 @@ func TestNativeSourcePlanActualDAGControls(t *testing.T) {
 			e.setElemKind(ekDeferred)
 			e.setDeferredOp(opAdd)
 			e.setValueType(mtI32)
-			e.arg0, e.arg1 = left, right
+			e.setChildren(f.s.id(left), f.s.id(right))
 			f.s.pushDeferred(e)
 			st := f.sourcePlan
 			switch control {
@@ -151,7 +151,7 @@ func TestNativeSourcePlanActualDAGControls(t *testing.T) {
 			case "wrong type":
 				e.setValueType(mtI64)
 			case "swapped children":
-				e.arg0, e.arg1 = right, left
+				e.setChildren(f.s.id(right), f.s.id(left))
 			case "missing child tag":
 				delete(st.associations, left)
 			case "stale child generation":
@@ -159,7 +159,7 @@ func TestNativeSourcePlanActualDAGControls(t *testing.T) {
 				n, _ := shared.SourceSlotNode(a.ref)
 				_, _ = shared.BindSourceSlot(st.owner.Token, a.slot, n)
 			case "prefix replaced":
-				e.arg0 = right
+				e.setChildren(f.s.id(right), 0)
 			}
 			end := 5
 			if control == "reader fusion" {
@@ -206,7 +206,7 @@ func TestNativeSourcePlanActualSelections(t *testing.T) {
 					x = 1
 					checkNativeSourceGet(f, x)
 				}
-				f.s.pushValue(storage{kind: stLocalRef, typ: mtI32, idx: x})
+				f.s.pushValue(storage{kind: stLocalRef, typ: mtI32, aux: x})
 				checkNativeSourceAfter(f, 2)
 			case "wrong literal":
 				checkNativeSourceBefore(f, 0, 0x41)
@@ -276,7 +276,7 @@ func TestNativeSourcePlanLocalRepresentationControls(t *testing.T) {
 				value.kind = stConst
 				value.cval = 3
 			case "wrong returned index":
-				value.idx = 1
+				value.aux = 1
 			}
 			e := f.s.pushValue(value)
 			checkNativeSourceAfter(f, 2)
@@ -303,11 +303,11 @@ func TestNativeSourcePlanTraversalBoundsAndUnwind(t *testing.T) {
 			nativeSourceModelGet(t, f, 0, 0)
 			switch control {
 			case "bad link":
-				f.s.head.next.prev = nil
+				f.s.next(f.s.head).prev = 0
 			case "depth mismatch":
 				f.s.logicalDepth++
 			case "cycle":
-				f.s.head.next.next = f.s.head.next
+				f.s.next(f.s.head).next = f.s.head.next
 			case "quota":
 				shared.ChargeSourcePlanAdapter(owner.Token, 1<<30, 0)
 			case "slot bound":
@@ -381,15 +381,15 @@ func TestNativeSourcePlanPreservedPrefixControl(t *testing.T) {
 		e.setElemKind(ekDeferred)
 		e.setDeferredOp(opAdd)
 		e.setValueType(mtI32)
-		e.arg0, e.arg1 = left, right
+		e.setChildren(f.s.id(left), f.s.id(right))
 		f.s.pushDeferred(e)
 		st := f.sourcePlan
 		if replace {
 			fresh := f.s.alloc()
 			fresh.st = prefix.st
 			fresh.prev, fresh.next = prefix.prev, prefix.next
-			fresh.prev.next, fresh.next.prev = fresh, fresh
-			prefix.prev, prefix.next = nil, nil
+			f.s.prev(fresh).next, f.s.next(fresh).prev = f.s.id(fresh), f.s.id(fresh)
+			prefix.prev, prefix.next = 0, 0
 			// Even matching desired provenance cannot legitimize an unobserved rewrite
 			// of a lower live stack root during this source event.
 			if !st.bind(fresh, st.nodes[0]) {

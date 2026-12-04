@@ -563,7 +563,7 @@ func (f *fn) emitCustomInstruction(custom CustomInstruction, ft *wasm.CompType) 
 			if n.Input < 0 || n.Input >= len(argSlots) {
 				return fmt.Errorf("custom instruction input %d out of range", n.Input)
 			}
-			f.pushValue(storage{kind: stSlot, typ: mtI32, slot: uint32(argSlots[n.Input])})
+			f.pushValue(storage{kind: stSlot, typ: mtI32, aux: uint32(argSlots[n.Input])})
 			maskTop(n.Width)
 			return nil
 		case CustomInstructionConst:
@@ -1180,7 +1180,7 @@ func (f *fn) emitTailRegisterJump(ft *wasm.CompType, emitJump func()) {
 	for i := p - 1; i >= 0; i-- {
 		roots[i] = cur
 		if i > 0 {
-			cur = baseOfValentBlock(cur).prev
+			cur = f.s.prev(f.s.baseOfValentBlock(cur))
 		}
 	}
 
@@ -1306,7 +1306,7 @@ func (f *fn) callHost(importIdx int, ft *wasm.CompType) error {
 	if p > 0 {
 		first := f.s.back()
 		for i := 1; i < p; i++ {
-			first = first.prev
+			first = f.s.prev(first)
 		}
 		f.a.Load32(RAX, RSP, f.spillOff(first.st.slotIndex()))
 	} else {
@@ -2577,7 +2577,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, localIdx int, i
 	for i := p - 1; i >= 0; i-- {
 		argRoots[i] = cur
 		if i > 0 {
-			cur = baseOfValentBlock(cur).prev
+			cur = f.s.prev(f.s.baseOfValentBlock(cur))
 		}
 	}
 
@@ -2694,7 +2694,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, localIdx int, i
 		base := f.allocSpillSlots(rN)
 		for i, src := range []Reg{RAX, RDX, RCX, R8, R9, R10, R11, RDI} {
 			f.a.Store64(RSP, f.spillOff(base+i), src)
-			value := f.pushValue(storage{kind: stSlot, typ: mtOf(ft.Results[i]), slot: uint32(base + i)})
+			value := f.pushValue(storage{kind: stSlot, typ: mtOf(ft.Results[i]), aux: uint32(base + i)})
 			f.setStackGCRoot(value, gcFrameRefType(f.m, ft.Results[i]))
 		}
 	} else if registerQuadResultsSupported && rN > 2 {
@@ -2746,7 +2746,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, localIdx int, i
 		for i, reg := range quadRes[:rN] {
 			var value *elem
 			if reg == regNone {
-				value = f.pushValue(storage{kind: stSlot, typ: mtOf(ft.Results[i]), slot: uint32(quadSlot[i])})
+				value = f.pushValue(storage{kind: stSlot, typ: mtOf(ft.Results[i]), aux: uint32(quadSlot[i])})
 			} else {
 				f.pinned = f.pinned.remove(reg)
 				value = f.pushReg(reg, mtOf(ft.Results[i]))
@@ -2812,7 +2812,7 @@ func (f *fn) emitMixedRegisterCall(localIdx int, ft *wasm.CompType) {
 	for i := p - 1; i >= 0; i-- {
 		argRoots[i] = cur
 		if i > 0 {
-			cur = baseOfValentBlock(cur).prev
+			cur = f.s.prev(f.s.baseOfValentBlock(cur))
 		}
 	}
 

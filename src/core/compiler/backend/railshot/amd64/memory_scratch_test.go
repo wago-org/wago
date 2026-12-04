@@ -15,7 +15,7 @@ func TestMemoryCopyPatchScratchDoesNotAllocate(t *testing.T) {
 	emit := func() {
 		sc.reset()
 		for i := uint32(0); i < 3; i++ {
-			f.s.pushValue(storage{kind: stSlot, typ: mtI32, slot: i})
+			f.s.pushValue(storage{kind: stSlot, typ: mtI32, aux: i})
 		}
 		r := wasm.ReaderFrom([]byte{0, 0})
 		if err := f.memoryCopy(&r); err != nil {

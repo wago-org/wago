@@ -21,6 +21,8 @@ TEXT ·interruptSigHandler(SB), NOSPLIT|NOFRAME, $0-0
 	JNE	chain_unowned
 check_cookie:
 	MOVL	·interruptCookie(SB), AX
+	TESTL	AX, AX
+	JZ	chain_unowned
 	CMPL	28(SI), AX
 	JE	check_pc
 chain_unowned:

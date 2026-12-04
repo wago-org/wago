@@ -15,6 +15,7 @@ import (
 	"runtime"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -74,9 +75,9 @@ func (f *fn) representationError() error {
 // and returns control to the caller's body.
 func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 	for len(f.ctrl) > minCtrl {
-		if !profileEnabled && minCtrl == 0 && !f.unreachable && f.s.logicalDepth == 0 &&
-			(f.s.cur != 0 || len(f.s.chunks[0]) >= defaultStackArenaCap) {
-			f.recycleEmptyOperandArena()
+		if !profileEnabled && minCtrl == 0 && !f.unreachable &&
+			(f.s.rewindPending || f.s.logicalDepth == 0 && (f.s.cur != 0 || len(f.s.chunks[0]) >= defaultStackArenaCap)) {
+			f.rewindOperandArena()
 		}
 		f.wasmPC = f.tracePCBase + uint32(r.Offset())
 		op, err := r.Byte()
@@ -194,14 +195,26 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 	return nil
 }
 
-// At a top-level reader instruction boundary, an empty operand stack and
-// zero-height control frames have no live expression nodes or control prefixes.
-// Nested blocks and loops are safe, but recursively spliced inline readers are
-// excluded: their caller can still own temporary node handles. Profiling keeps
-// stable node identities for its source-origin map and does not take this path.
-func (f *fn) recycleEmptyOperandArena() {
-	if f.nonzeroCtrlHeights != 0 {
-		return
+// Rewind only between top-level bytecode instructions. Live operands must
+// already have canonical frame homes, and control frames that retain a tape
+// pointer must keep their original record addresses.
+func (f *fn) rewindOperandArena() {
+	s := f.s
+	pending := s.rewindPending
+	s.rewindPending = false
+	if s.logicalDepth == 0 {
+		if f.nonzeroCtrlHeights != 0 {
+			return
+		}
+	} else {
+		if !pending || !s.canonicalSlots || len(s.cold) != 0 || s.logicalDepth > 32 {
+			return
+		}
+		for i := range f.ctrl {
+			if f.ctrl[i].has(ctrlColdBaseTypes | ctrlIfDeferredPrefix) {
+				return
+			}
+		}
 	}
 	for _, user := range f.regUser {
 		if user != nil {
@@ -213,24 +226,38 @@ func (f *fn) recycleEmptyOperandArena() {
 			return
 		}
 	}
-	if _, reserved := f.s.nodeMemory(); reserved > f.sc.nodeScratchPeak {
+	var frame [32]storage
+	count := 0
+	for node := s.next(s.head); node != s.head; node = s.next(node) {
+		if count == len(frame) || !node.isValue() || node.st.kind != stSlot {
+			return
+		}
+		frame[count] = node.st
+		count++
+	}
+	if _, reserved := s.nodeMemory(); reserved > f.sc.nodeScratchPeak {
 		f.sc.nodeScratchPeak = reserved
 	}
-	// Slots beyond these high-water marks have already been cleared. Capacity
-	// retained from a wider function therefore costs nothing at later checkpoints.
+	// Slots beyond these high-water marks have already been cleared.
 	clear(f.tmpRoots[:f.tmpRootsWritten])
 	clear(f.tmpBelow[:f.tmpBelowWritten])
 	clear(f.tmpDeferred[:f.tmpDeferredWritten])
 	f.tmpRootsWritten, f.tmpBelowWritten, f.tmpDeferredWritten = 0, 0, 0
 	f.stats.peep("operand-arena-recycle")
-	f.s.reset()
+
+	previousEnd := s.activeOperandMappingEnd()
+	s.reset()
+	for _, value := range frame[:count] {
+		f.pushValue(value)
+	}
+	s.canonicalSlots = true
+	if previousEnd != 0 {
+		shared.ReleaseUnusedOperandPages(s.arena.Mapping(), s.activeOperandMappingEnd(), previousEnd)
+	}
 }
 
 // Dense Wasm integer opcode families select the same lowering operations for
 // both widths. Small tables share the lowering call sites and handler code.
-var integerCompareOps = [...]wOp{opEq, opNe, opLtS, opLtU, opGtS, opGtU, opLeS, opLeU, opGeS, opGeU}
-var integerUnaryOps = [...]wOp{opClz, opCtz, opPopcnt}
-var integerBinaryOps = [...]wOp{opAdd, opSub, opMul, opDivS, opDivU, opRemS, opRemU, opAnd, opOr, opXor, opShl, opShrS, opShrU, opRotl, opRotr}
 
 // emitPlain lowers a single non-control opcode (leaves, arithmetic, memory,
 // conversions). Called only when reachable; dead code is skipped by the body loop.
@@ -413,40 +440,26 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 		}
 		return f.tableSet(r)
 
-	// Integer comparisons share one handler for each operand width.
-	case 0x45, 0x50: // i32.eqz / i64.eqz
+	// Integer comparisons and arithmetic share their decoded source semantics.
+	case 0x45, 0x50, 0x67, 0x68, 0x69, 0x79, 0x7a, 0x7b:
+		operation, wide := shared.DecodeIntegerOpcode(op)
 		typ := mtI32
-		if op == 0x50 {
+		if wide {
 			typ = mtI64
 		}
-		f.pushUnOp(opEqz, typ)
-	case 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
-		0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a:
-		typ, first := mtI32, byte(0x46)
-		if op >= 0x51 {
-			typ, first = mtI64, 0x51
+		f.pushUnOp(wOp(operation), typ)
+	case 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x51, 0x52,
+		0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x6a, 0x6b, 0x6c, 0x6d,
+		0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x7c,
+		0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88,
+		0x89, 0x8a:
+		operation, wide := shared.DecodeIntegerOpcode(op)
+		typ := mtI32
+		if wide {
+			typ = mtI64
 		}
-		f.pushBinOp(integerCompareOps[op-first], typ)
-
-	// Integer clz / ctz / popcnt.
-	case 0x67, 0x68, 0x69, 0x79, 0x7a, 0x7b:
-		typ, first := mtI32, byte(0x67)
-		if op >= 0x79 {
-			typ, first = mtI64, 0x79
-		}
-		f.pushUnOp(integerUnaryOps[op-first], typ)
-
-	// Integer arithmetic / logic / shift. Only div_s and div_u try the
-	// adjacent div/rem pair; rem keeps its original standalone path.
-	case 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
-		0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a:
-		typ, first := mtI32, byte(0x6a)
-		if op >= 0x7c {
-			typ, first = mtI64, 0x7c
-		}
-		operation := integerBinaryOps[op-first]
-		if (operation != opDivS && operation != opDivU) || !f.tryDivRemPair(r, op, operation, typ) {
-			f.pushBinOp(operation, typ)
+		if (operation != shared.IntDivS && operation != shared.IntDivU) || !f.tryDivRemPair(r, op, wOp(operation), typ) {
+			f.pushBinOp(wOp(operation), typ)
 		}
 
 	// linear memory: loads
@@ -1015,7 +1028,7 @@ func (f *fn) tryFscalarLocalSet(r *wasm.Reader, f64 bool, arity int, emit func(R
 	}
 	left := right
 	if arity == 2 {
-		left = baseOfValentBlock(right).prev
+		left = f.s.prev(f.s.baseOfValentBlock(right))
 	}
 	f.realizeLocalRefs(x, left)
 	f.evictRelinquishedFReg(pr)
@@ -1023,7 +1036,7 @@ func (f *fn) tryFscalarLocalSet(r *wasm.Reader, f64 bool, arity int, emit func(R
 	f.markLocalDirty(x)
 	f.stats.peep(stat)
 	if op == 0x22 {
-		f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: pr, idx: uint32(x)})
+		f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: uint32(x)})
 	}
 	return true, nil
 }
@@ -1056,16 +1069,16 @@ func (f *fn) trySelectLocalSink(r *wasm.Reader) (bool, error) {
 	if !isFusableCompare(cond) || cond.valueType().isFloat() {
 		return false, nil
 	}
-	b := baseOfValentBlock(cond).prev
+	b := f.s.prev(f.s.baseOfValentBlock(cond))
 	if b == f.s.head {
 		return false, nil
 	}
-	a := baseOfValentBlock(b).prev
+	a := f.s.prev(f.s.baseOfValentBlock(b))
 	if a == f.s.head || rootMachineType(a) != mtI32 || rootMachineType(b) != mtI32 || a.st.hasGCRoot() || b.st.hasGCRoot() {
 		return false, nil
 	}
 	isTarget := func(e *elem) bool {
-		return e.isValue() && e.st.kind == stLocalReg && e.st.idx == uint32(x) && e.st.reg == pr
+		return e.isValue() && e.st.kind == stLocalReg && e.st.aux == uint32(x) && e.st.reg == pr
 	}
 	if isTarget(a) == isTarget(b) {
 		return false, nil
@@ -1073,7 +1086,7 @@ func (f *fn) trySelectLocalSink(r *wasm.Reader) (bool, error) {
 	// Only coalesce when the predicate already depends on the destination.
 	// Otherwise the conditional move introduces a new dependency on its old
 	// value, which can lengthen an independent chain of conditional updates.
-	if (cond.arg0 == nil || !isTarget(cond.arg0)) && (cond.arg1 == nil || !isTarget(cond.arg1)) {
+	if (cond.child0ID() == 0 || !isTarget(f.s.child0(cond))) && (cond.child1ID() == 0 || !isTarget(f.s.child1(cond))) {
 		return false, nil
 	}
 	// An immediate still needs a temporary register for CMOV. Leave it to the
@@ -1094,19 +1107,19 @@ func (f *fn) trySelectLocalSink(r *wasm.Reader) (bool, error) {
 		}
 		switch x.st.kind {
 		case stLocalReg, stLocalRef:
-			return (y.st.kind == stLocalReg || y.st.kind == stLocalRef) && x.st.idx == y.st.idx
+			return (y.st.kind == stLocalReg || y.st.kind == stLocalRef) && x.st.aux == y.st.aux
 		case stReg:
 			return y.st.kind == stReg && x.st.reg == y.st.reg
 		}
 		return false
 	}
-	if !sameValue(other, cond.arg0) && !sameValue(other, cond.arg1) {
+	if !sameValue(other, f.s.child0(cond)) && !sameValue(other, f.s.child1(cond)) {
 		return false, nil
 	}
 	// Select already has to resolve earlier traps before lowering its condition.
 	// Preserve any older borrowed references to x before overwriting its home.
 	f.materializeTrapsBefore(cond)
-	f.realizeLocalRefs(x, baseOfValentBlock(a))
+	f.realizeLocalRefs(x, f.s.baseOfValentBlock(a))
 	savedReserved, savedPinned := f.reserved, f.pinned
 	f.reserved = f.reserved.add(pr)
 	f.pinned = f.pinned.add(pr)
@@ -1149,7 +1162,7 @@ func (f *fn) emitSelect() {
 	}
 	// Comparisons and constant masks can feed CMOV directly. Emit their CMP
 	// or TEST after both alternatives, keeping its flags live for the select.
-	if top := f.s.back(); (isFusableCompare(top) && !top.valueType().isFloat() || isMaskedI32Condition(top)) && f.trySelectOnFlags(top) {
+	if top := f.s.back(); (isFusableCompare(top) && !top.valueType().isFloat() || f.s.isMaskedI32Condition(top)) && f.trySelectOnFlags(top) {
 		return
 	}
 	// Keep all operands linked until their deferred work is complete. Div/rem
@@ -1158,8 +1171,8 @@ func (f *fn) emitSelect() {
 	// then stale. Linking also keeps that slot visible to curSpillSlot, so later
 	// spills cannot overwrite it before the operand is reloaded.
 	cond := f.s.back()
-	b := baseOfValentBlock(cond).prev
-	a := baseOfValentBlock(b).prev
+	b := f.s.prev(f.s.baseOfValentBlock(cond))
+	a := f.s.prev(f.s.baseOfValentBlock(b))
 	at, bt := rootMachineType(a), rootMachineType(b)
 	gcRoot := a.st.hasGCRoot() || b.st.hasGCRoot()
 	// A read-only condition in a stable local register can be tested directly.
@@ -1292,11 +1305,11 @@ func mtI32OrWide(wide bool) machineType {
 // branches are not both integer (floats/v128 have no CMOV) or the block shape is
 // unexpected, so the caller falls back to the materialized-boolean path.
 func (f *fn) trySelectOnFlags(cond *elem) bool {
-	bRoot := baseOfValentBlock(cond).prev
+	bRoot := f.s.prev(f.s.baseOfValentBlock(cond))
 	if bRoot == f.s.head {
 		return false
 	}
-	aRoot := baseOfValentBlock(bRoot).prev
+	aRoot := f.s.prev(f.s.baseOfValentBlock(bRoot))
 	if aRoot == f.s.head {
 		return false
 	}
@@ -1319,7 +1332,7 @@ func (f *fn) trySelectOnFlags(cond *elem) bool {
 		f.reserved = f.reserved.add(bReg)
 	}
 	f.pinned = f.pinned.add(bReg)
-	masked := isMaskedI32Condition(cond)
+	masked := f.s.isMaskedI32Condition(cond)
 	cc := f.condenseToFlags(cond) // emits CMP/TEST last and consumes the condition
 	if masked {
 		f.stats.peep("select-mask-flags")
@@ -1391,13 +1404,13 @@ func (f *fn) realizeLocalRefs(x int, skipFrom *elem) {
 	// inside that block are consumed directly into x's register by condenseInto, so
 	// realizing them here would force the wasteful copy-out + copy-back. Refs BELOW
 	// it still need x's pre-set value and are realized.
-	for e := f.s.head.next; e != f.s.head; {
+	for e := f.s.next(f.s.head); e != f.s.head; {
 		if e == skipFrom {
 			break
 		}
-		next := e.next
+		next := f.s.next(e)
 		switch {
-		case e.isValue() && (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.idx == uint32(x):
+		case e.isValue() && (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.aux == uint32(x):
 			// Capturing an i32 local emits a 32-bit load or move. Its owned
 			// copy has a zero upper half even if the original local is later
 			// overwritten, so retain that fact with the captured value.
@@ -1411,7 +1424,7 @@ func (f *fn) realizeLocalRefs(x int, skipFrom *elem) {
 			// continuing alias of the local. Do not let a later GC access reuse a
 			// raw-address certificate for the local's newly assigned value.
 			if e.isValue() && e.st.kind == stReg {
-				e.st.slot = 0
+				e.st.aux = 0
 			}
 			if extent > 0 && e.st.kind == stReg {
 				e.st.cval = int64(extent)
@@ -1424,7 +1437,7 @@ func (f *fn) realizeLocalRefs(x int, skipFrom *elem) {
 			// A deferred load addressing through x's pinned register: emit it
 			// before x is overwritten.
 			f.materializeByType(e)
-		case e.isDeferred() && subtreeRefsLocal(e, x):
+		case e.isDeferred() && f.s.subtreeRefsLocal(e, x):
 			f.condense(e, regNone)
 		}
 		e = next
@@ -1432,15 +1445,15 @@ func (f *fn) realizeLocalRefs(x int, skipFrom *elem) {
 }
 
 // subtreeRefsLocal reports whether the valent block rooted at e reads local x.
-func subtreeRefsLocal(e *elem, x int) bool {
+func (s *stack) subtreeRefsLocal(e *elem, x int) bool {
 	if e == nil {
 		return false
 	}
 	if e.isValue() {
-		return (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.idx == uint32(x)
+		return (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.aux == uint32(x)
 	}
 	if e.isDeferred() {
-		return subtreeRefsLocal(e.arg0, x) || subtreeRefsLocal(e.arg1, x)
+		return s.subtreeRefsLocal(s.child0(e), x) || s.subtreeRefsLocal(s.child1(e), x)
 	}
 	return false
 }
@@ -1532,7 +1545,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 	// another child directly into x first would destroy that address. Materialize
 	// the complete value into ordinary allocator storage before considering the
 	// in-place local sink.
-	if e != nil && e.isDeferred() && subtreeBorrowsLocalAddress(e, x) {
+	if e != nil && e.isDeferred() && f.s.subtreeBorrowsLocalAddress(e, x) {
 		f.condense(e, regNone)
 	}
 	// In-place self-update `local.set $x (op (local.get $x) …)`: let condenseInto
@@ -1545,7 +1558,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 		binarySink := (isBinALU(e.deferredOp()) || isShift(e.deferredOp())) && (!tee || f.opt(optTeeSink))
 		unarySink := (isUnary(e.deferredOp()) || isConvert(e.deferredOp())) && f.opt(optUnarySink) && (!tee || f.opt(optTeeSink))
 		if binarySink || unarySink {
-			skipFrom = baseOfValentBlock(e)
+			skipFrom = f.s.baseOfValentBlock(e)
 		}
 	}
 	f.realizeLocalRefs(x, skipFrom)
@@ -1585,7 +1598,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 				f.replaceStorage(e, originalSlot)
 				f.stats.peep("tee-slot-predicate")
 			} else {
-				f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, idx: uint32(x)}) // borrowed ref stays
+				f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: uint32(x)}) // borrowed ref stays
 			}
 		} else {
 			f.erase(e)
@@ -1616,7 +1629,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 		}
 		f.markLocalDirty(x)
 		if tee {
-			f.replaceStorage(e, storage{kind: stLocalReg, typ: mtV128, reg: pr, idx: uint32(x), meta: uint8(facts)})
+			f.replaceStorage(e, storage{kind: stLocalReg, typ: mtV128, reg: pr, aux: uint32(x), meta: uint8(facts)})
 		} else {
 			f.erase(e)
 		}
@@ -1657,7 +1670,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 		}
 		f.markLocalDirty(x)
 		if tee {
-			f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, idx: uint32(x)})
+			f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: uint32(x)})
 		} else {
 			f.erase(e)
 		}

@@ -38,7 +38,7 @@ func (f *fn) admitScalar(c *wasm.Func) shared.ScalarSummary {
 	if diagnosticsEnabled && f.stats != nil {
 		begin = time.Now()
 	}
-	summary := shared.AdmitScalarFunction(c, f.ft)
+	summary := f.sc.scalar.PrepareScalarFunction(c, f.ft)
 	if diagnosticsEnabled && f.stats != nil {
 		f.stats.ScalarAdmissionNanos = uint64(time.Since(begin))
 		f.stats.ScalarBodyBytes = len(c.BodyBytes)
@@ -46,12 +46,12 @@ func (f *fn) admitScalar(c *wasm.Func) shared.ScalarSummary {
 	}
 	return summary
 }
-func (f *fn) scalarBody(c *wasm.Func) error {
+func (f *fn) scalarBody() error {
 	var widths [256]bool
 	for i, t := range f.localType {
 		widths[i] = t == mtI64
 	}
-	slots, err := f.sc.scalar.CompileScalar(c.BodyBytes, f.scalarSummary, widths[:f.nLocals], f.nParams, f)
+	slots, err := f.sc.scalar.CompilePreparedScalar(f.scalarSummary, widths[:f.nLocals], f.nParams, f)
 	if slots > f.maxSpill {
 		f.maxSpill = slots
 	}

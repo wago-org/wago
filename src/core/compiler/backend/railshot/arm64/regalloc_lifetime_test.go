@@ -38,7 +38,7 @@ func TestRegallocImmutableGPRejectsWriteBeforeRestore(t *testing.T) {
 func TestRegallocImmutableGPVisibleInsideTransferWindow(t *testing.T) {
 	f := cachedLifetimeFunction(t)
 	root := f.pushReg(X0, mtI64)
-	f.checkBeginFlush([]*elem{root})
+	f.checkBeginFlush([]nodeID{f.s.id(root)})
 	defer f.a.ObserveRegalloc(nil)
 	requireAllocationFailure(t, "immutable GP", func() { f.a.MovImm64(f.iconsts[0].reg, 0) })
 }

@@ -57,6 +57,14 @@ func snapshotSlice[T any](b *snapshotBudget, values []T) {
 // quota also bounds all later packed int counts before those sums are made.
 // Strings and private immutable sidecars are shared, not cloned here.
 func snapshotMetadataBytes(c *Compiled, limit uint64) (uint64, error) {
+	var plan compiledClonePlan
+	return planCompiledSnapshot(c, limit, &plan)
+}
+
+// Build the packed clone layout while charging the existing metadata quota.
+// Use the layout only after the quota passes, so each cumulative int count
+// is bounded by the accepted byte budget.
+func planCompiledSnapshot(c *Compiled, limit uint64, plan *compiledClonePlan) (uint64, error) {
 	if err := c.validateCompactData(); err != nil {
 		return 0, err
 	}
@@ -77,8 +85,8 @@ func snapshotMetadataBytes(c *Compiled, limit uint64) (uint64, error) {
 	snapshotSlice(&b, c.FuncTypeID)
 	snapshotSlice(&b, c.Elems)
 	snapshotSlice(&b, c.passiveElems)
-	activeDataPlan, compact := planCompactActiveData(c)
-	if compact {
+	plan.activeData, plan.compactData = planCompactActiveData(c)
+	if plan.compactData {
 		b.add(1, unsafe.Sizeof(compactActiveData{}))
 		b.add(c.activeDataCount(), unsafe.Sizeof(compactDataRecord{}))
 	} else {
@@ -98,6 +106,7 @@ func snapshotMetadataBytes(c *Compiled, limit uint64) (uint64, error) {
 			if b.err != nil {
 				return 0, b.err
 			}
+			plan.valTypes += len(sig.Params) + len(sig.Results)
 		}
 	}
 	for _, typ := range c.Types {
@@ -114,6 +123,7 @@ func snapshotMetadataBytes(c *Compiled, limit uint64) (uint64, error) {
 		if b.err != nil {
 			return 0, b.err
 		}
+		plan.bytes += len(global.InitExpr)
 	}
 	for _, elems := range [][]ElemInit{c.Elems, c.passiveElems} {
 		for _, elem := range elems {
@@ -122,16 +132,19 @@ func snapshotMetadataBytes(c *Compiled, limit uint64) (uint64, error) {
 			if b.err != nil {
 				return 0, b.err
 			}
+			plan.bytes += len(elem.Offset.Expr)
+			plan.refInits += len(elem.Values)
 			for _, ref := range elem.Values {
 				snapshotSlice(&b, ref.Expr)
 				if b.err != nil {
 					return 0, b.err
 				}
+				plan.bytes += len(ref.Expr)
 			}
 		}
 	}
-	if activeDataPlan.dense {
-		b.add(activeDataPlan.size, 1)
+	if plan.activeData.dense {
+		b.add(plan.activeData.size, 1)
 	} else {
 		for i := 0; i < c.activeDataCount(); i++ {
 			data, payloadBytes := c.activeDataInfoAt(i)
@@ -140,6 +153,9 @@ func snapshotMetadataBytes(c *Compiled, limit uint64) (uint64, error) {
 			if b.err != nil {
 				return 0, b.err
 			}
+			if !plan.compactData {
+				plan.bytes += payloadBytes + len(data.Offset.Expr)
+			}
 		}
 	}
 	for _, data := range c.PassiveData {
@@ -147,6 +163,7 @@ func snapshotMetadataBytes(c *Compiled, limit uint64) (uint64, error) {
 		if b.err != nil {
 			return 0, b.err
 		}
+		plan.bytes += len(data.Bytes)
 	}
 	for _, typ := range c.GCTypeDescs {
 		snapshotSlice(&b, typ.Fields)

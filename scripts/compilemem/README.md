@@ -7,8 +7,8 @@ alternating before/after pairs at least three times without concurrent workloads
 
 The command reports distinct quantities:
 
-- `compile_peak_rss_bytes`: kernel process RSS high-water mark through compilation,
-  including input and startup; this is physical process peak, not allocation traffic
+- `compile_peak_rss_bytes`: kernel-reported RSS high-water mark through compilation,
+  including input and startup
 - `startup_peak_rss_bytes`: corresponding high-water mark after loading input
 - `allocated_bytes`: cumulative Go allocations during compilation
 - `heap_after_compile_bytes`: current heap occupancy before a diagnostic collection
@@ -52,3 +52,17 @@ Three calibration runs on this host matched direct shell invocation exactly:
 launches instead reported an inherited 8,912,896-byte floor. Recheck this against
 a direct invocation on a different host, and never subtract unrelated high-water
 values to manufacture an incremental peak.
+
+For a strict physical-RSS limit on Linux, pin the fresh process and its threads
+to one CPU and collect a trace with `sched:sched_process_exec` and
+`kmem:rss_stat` enabled. Start the trace before exec and stop after the process
+exits. Go heap measurements and `getrusage` or
+`wait4` high-water marks can miss transient resident pages.
+
+```
+python3 scripts/compilemem/rss_trace.py trace.txt --pid 117 --executable /compilemem
+```
+
+The reader verifies the trace buffer, matches the exec and replays all RSS
+updates for its address space. It sums anonymous, shared-memory and file RSS.
+Run latency measurements in separate, untraced processes.

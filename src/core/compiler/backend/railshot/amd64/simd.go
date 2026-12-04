@@ -616,7 +616,7 @@ func v128LocalAlias(e *elem) (int, bool) {
 func (f *fn) forwardV128Local(x int, immediateSIMD bool) bool {
 	for _, e := range f.fregUser {
 		// Only linked register owners can supply a still-live stack alias.
-		if e == nil || e.prev == nil || e.next == nil {
+		if e == nil || e.prev == 0 || e.next == 0 {
 			continue
 		}
 		if !e.isValue() || e.st.kind != stReg || e.st.typ != mtV128 || e.st.cval != int64(x+1) {
@@ -627,7 +627,7 @@ func (f *fn) forwardV128Local(x int, immediateSIMD bool) bool {
 			// The following SIMD opcode consumes this top-of-stack read before
 			// the older tee value can be released. Model it as a borrowed local
 			// register so three-operand instructions read it in place.
-			f.pushValue(storage{kind: stLocalReg, typ: mtV128, reg: e.st.reg, idx: uint32(x), meta: uint8(facts)})
+			f.pushValue(storage{kind: stLocalReg, typ: mtV128, reg: e.st.reg, aux: uint32(x), meta: uint8(facts)})
 			f.stats.peep("simd-local-forward")
 			return true
 		}
@@ -653,7 +653,7 @@ func (f *fn) clearV128LocalAliases(x int) {
 	if vectorAliasTypeFilterEnabled && f.localType[x] != mtV128 {
 		return
 	}
-	for e := f.s.back(); e != nil && e != f.s.head; e = e.prev {
+	for e := f.s.back(); e != nil && e != f.s.head; e = f.s.prev(e) {
 		if e.isValue() && e.st.kind == stReg && e.st.typ == mtV128 && e.st.cval == int64(x+1) {
 			e.st.cval = 0
 		}
@@ -844,7 +844,7 @@ func (f *fn) v128BinMem(r *wasm.Reader, op simdBinaryOp) {
 		return
 	}
 	right := f.s.back()
-	left := baseOfValentBlock(right).prev
+	left := f.s.prev(f.s.baseOfValentBlock(right))
 	memElem, regElem := right, left
 	disp, ok := f.v128StackMem(memElem)
 	if !ok {
@@ -2109,11 +2109,11 @@ func (f *fn) topThreeV128Values() bool {
 	if top == nil || top == f.s.head || !top.isValue() || top.st.typ != mtV128 {
 		return false
 	}
-	middle := baseOfValentBlock(top).prev
+	middle := f.s.prev(f.s.baseOfValentBlock(top))
 	if middle == f.s.head || !middle.isValue() || middle.st.typ != mtV128 {
 		return false
 	}
-	bottom := baseOfValentBlock(middle).prev
+	bottom := f.s.prev(f.s.baseOfValentBlock(middle))
 	return bottom != f.s.head && bottom.isValue() && bottom.st.typ == mtV128
 }
 

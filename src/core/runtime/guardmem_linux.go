@@ -5,12 +5,13 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && riscv64 && wago_guardpage && !tinygo && !wago_target_tinygo
+//go:build linux && wago_guardpage && (amd64 || arm64 || (riscv64 && !tinygo && !wago_target_tinygo))
 
 package runtime
 
 import (
 	"fmt"
+	goruntime "runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -22,21 +23,29 @@ import (
 // linMem + addr(≤4 GiB-1) + offset(≤4 GiB-1) + size, so the reservation covers
 // the full 8 GiB an in-range *or* out-of-range wasm32 access can name; an
 // out-of-range address lands on a PROT_NONE page and faults. The SIGSEGV/SIGBUS
-// handler (sigtrap_linux_riscv64.go) turns that fault into a wasm trap, so the
-// JIT can omit the inline check entirely (amd64.ElideBoundsChecks).
+// handler turns that fault into a wasm trap so the JIT can omit the inline check.
 const (
-	rv64GuardMemoryEnabled = true
-	maxLinMemBytes         = uintptr(1) << 32               // 4 GiB: max wasm32 linear memory
-	offsetGuardBytes       = (uintptr(1) << 32) + (1 << 16) // 4 GiB + 64 KiB: max memarg offset reach
+	maxLinMemBytes   = uintptr(1) << 32               // 4 GiB: max wasm32 linear memory
+	offsetGuardBytes = (uintptr(1) << 32) + (1 << 16) // 4 GiB + 64 KiB: max memarg offset reach
 )
 
 // guardReserveBytes is the total virtual reservation per guarded memory.
-var guardReserveBytes = uintptr(roundUpPage(int(uintptr(basedataSize) + wasmPageBytes - 1 + maxLinMemBytes + offsetGuardBytes)))
+var guardReserveBytes = func() uintptr {
+	prefix := basedataSize
+	if goruntime.GOARCH != "amd64" {
+		prefix += wasmPageBytes - 1
+	}
+	return uintptr(roundUpPage(prefix + int(maxLinMemBytes+offsetGuardBytes)))
+}()
 
 // wasmPageBytes is the wasm linear-memory page size (64 KiB).
 const wasmPageBytes = 1 << 16
 
 func guardedLinOff(base uintptr) int {
+	// AMD64 commits host pages. ARM64 and RV64 commit Wasm pages.
+	if goruntime.GOARCH == "amd64" {
+		return roundUpPage(basedataSize)
+	}
 	linMem := (base + uintptr(basedataSize) + wasmPageBytes - 1) &^ uintptr(wasmPageBytes-1)
 	return int(linMem - base)
 }
@@ -47,16 +56,11 @@ func guardedLinOff(base uintptr) int {
 // lazily commits pages within the (grown) logical size and traps only on a
 // genuinely out-of-range address. memory.grow may raise the logical size up to
 // maxBytes without any remap. Pair with InstallGuardTrapHandler and code
-// compiled in signals-based bounds mode (the riscv64 backend's guard mode, which
-// elides the inline bounds checks and relies on the guard-page fault instead).
+// compiled in signals-based bounds mode.
 func NewJobMemoryGuarded(linBytes, maxBytes int) (*JobMemory, error) {
 	if err := validateGuardedJobMemorySizes(linBytes, maxBytes); err != nil {
 		return nil, err
 	}
-	// Place linMem on a 64 KiB wasm-page boundary. The signal handler commits one
-	// whole wasm page at a time, so host-page alignment alone is insufficient:
-	// mmap may return a base whose 64 KiB phase would make that commit straddle the
-	// logical page. The reservation includes one page of alignment slack.
 	base, _, errno := syscall.Syscall6(syscall.SYS_MMAP, 0, guardReserveBytes,
 		syscall.PROT_NONE, syscall.MAP_ANON|syscall.MAP_PRIVATE|syscall.MAP_NORESERVE,
 		^uintptr(0), 0)
@@ -124,8 +128,8 @@ func init() { guardReleaseHook = releaseGuardedJobMemory }
 
 // AcquireJobMemoryGuarded returns a guard-page linear memory of the requested
 // size, reusing the cached reservation when one is parked. Every guarded
-// reservation shares the same fixed geometry (guardReserveBytes, linOff), so any
-// cached reservation can back any request — only the committed initial region and
+// reservation has enough address space for the maximum Wasm memory32 size, so
+// any cached reservation can back any request. The committed initial region and
 // the basedata size caches differ, which rearmGuarded installs.
 func AcquireJobMemoryGuarded(linBytes, maxBytes int) (*JobMemory, error) {
 	if err := validateGuardedJobMemorySizes(linBytes, maxBytes); err != nil {
@@ -214,6 +218,8 @@ func (j *JobMemory) rearmGuarded(linBytes, maxBytes int) error {
 	j.mem = unsafe.Slice(&j.mem[0], j.linOff+linBytes)
 	j.linLen = linBytes
 	clear(j.mem[j.linOff-basedataSize : j.linOff]) // basedata: match fresh-mmap zeroing
+	// A cached secondary memory may still name the previous instance's primary.
+	j.SetGuardOwner(linBase)
 	j.putGuardedSizeCaches(linBytes, maxBytes)
 	return nil
 }

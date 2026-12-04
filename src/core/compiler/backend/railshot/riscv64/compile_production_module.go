@@ -55,7 +55,7 @@ func AdmitProductionSource(data []byte) error {
 // CompileModuleWith compiles decoded modules for the production wrapper ABI.
 // The public integration also calls AdmitProductionSource. Current bounded
 // admission is deliberately retained until the complete port is qualified.
-func CompileModuleWith(m *wasm.Module, opts CompileOptions) (*enc.CompiledModule, error) {
+func CompileModuleWith(m *wasm.Module, opts CompileOptions) (result *enc.CompiledModule, compileErr error) {
 	if !buildfeatures.RISCV64CollectorFrameRoots && (opts.GCFrameRoots != nil || opts.GCFrameRootsSource) {
 		return nil, unsupported("GC frame-root source plan")
 	}
@@ -393,6 +393,7 @@ func CompileModuleWith(m *wasm.Module, opts CompileOptions) (*enc.CompiledModule
 			return nil, unsupported("decoded instruction/data size bound")
 		}
 	}
+	bodyBytes := publicModuleByteLimit(opts) - remaining
 	for _, data := range m.Data {
 		if !consume(len(data.Init)) {
 			return nil, unsupported("decoded instruction/data size bound")
@@ -401,7 +402,7 @@ func CompileModuleWith(m *wasm.Module, opts CompileOptions) (*enc.CompiledModule
 	var usesSWAR bool
 	var err error
 	if !opts.gcTypeSubtypingDeclarations && !opts.gcTypeSubtypingRecursiveFunctions && !opts.gcTypeSubtypingRefFuncGlobals && !opts.gcTypeSubtypingRuntimeCallCast && !opts.gcTypeSubtypingFinalityCallCast && !opts.gcTypeSubtypingRefTestSingle && opts.gcTypeSubtypingLink == 0 && opts.gcTypeSubtypingFinalityLink == 0 && opts.gcTypeSubtypingStructLink == 0 && opts.gcTypeSubtypingStructProjection == 0 && opts.gcTypeSubtypingStructMismatch == 0 && opts.gcTypeSubtypingIndependentStruct == 0 && opts.gcTypeSubtypingExtendedProjection == 0 && opts.gcTypeSubtypingDuplicateRecursive == 0 && opts.gcTypeSubtypingExtendedRecursive == 0 && opts.gcTypeSubtypingCrossGroupMismatch == 0 && opts.gcTypeSubtypingTransitiveMismatch == 0 && !opts.gcTypeSubtypingNonFlatExport {
-		usesSWAR, err = moduleUsesSWAR(m)
+		usesSWAR, err = moduleUsesSWARWithAnalysis(m, opts.Validation)
 		if err != nil {
 			return nil, err
 		}
@@ -429,7 +430,7 @@ func CompileModuleWith(m *wasm.Module, opts CompileOptions) (*enc.CompiledModule
 	}
 	var referenceTails, indirectTails, referenceCalls, referenceControl bool
 	if !opts.gcTypeSubtypingDeclarations && !opts.gcTypeSubtypingRecursiveFunctions && !opts.gcTypeSubtypingRefFuncGlobals && !opts.gcTypeSubtypingRuntimeCallCast && !opts.gcTypeSubtypingRefTestSingle && opts.gcTypeSubtypingFinalityLink == 0 && opts.gcTypeSubtypingStructLink == 0 && opts.gcTypeSubtypingStructProjection == 0 && opts.gcTypeSubtypingStructMismatch == 0 && opts.gcTypeSubtypingIndependentStruct == 0 && opts.gcTypeSubtypingExtendedProjection == 0 && opts.gcTypeSubtypingDuplicateRecursive == 0 && opts.gcTypeSubtypingExtendedRecursive == 0 && opts.gcTypeSubtypingCrossGroupMismatch == 0 && opts.gcTypeSubtypingTransitiveMismatch == 0 && !opts.gcTypeSubtypingNonFlatExport && !opts.i31Core && !opts.gcRefEq && !opts.gcRefTestTable && !opts.gcRefTestConcrete && !opts.gcRefTestAbstract && !opts.gcStructGet && !opts.gcStructMutation && !opts.gcStructNull && !opts.gcStructPacked && !opts.gcStructBasic && !opts.gcStructGlobals && !opts.gcArrayLocal && !opts.gcArrayUniform && !opts.gcArrayFixedLocal && !opts.gcArrayFixedOfficial && !opts.gcArrayPackedData && !opts.gcArrayReference && !opts.gcArrayInitElem && !opts.gcArrayInitData && !opts.gcArrayFill && !opts.gcArrayCopy {
-		referenceTails, indirectTails, referenceCalls, referenceControl, err = admitProductionControlTransfers(pluginBudgetModule(m, opts.pluginDirectory), opts.NativeReferenceCalls || opts.gcRootedScalar, opts.dynamicTailCalls, usesSWAR, opts.referenceFunctions || opts.gcRootedScalar)
+		referenceTails, indirectTails, referenceCalls, referenceControl, err = admitProductionDynamicTails(pluginBudgetModule(m, opts.pluginDirectory), opts.Validation, opts.NativeReferenceCalls || opts.gcRootedScalar, opts.dynamicTailCalls, usesSWAR, opts.referenceFunctions || opts.gcRootedScalar)
 		if err != nil {
 			return nil, err
 		}
@@ -447,6 +448,16 @@ func CompileModuleWith(m *wasm.Module, opts CompileOptions) (*enc.CompiledModule
 		opts.dynamicTailCalls = referenceTails || indirectTails
 		if err := admitClosedReferenceProductionOptions(opts); err != nil {
 			return nil, err
+		}
+	}
+	if opts.DeferCodeMapping && opts.MapDeferredCode {
+		opts.codeStaging = newModuleCodeStaging(bodyBytes, publicCodeByteLimit(opts))
+		if staging := opts.codeStaging; staging != nil {
+			defer func() {
+				if result == nil || result.CodeImage != staging {
+					_ = staging.Close()
+				}
+			}()
 		}
 	}
 	if usesSWAR {
@@ -469,8 +480,12 @@ func CompileModuleWith(m *wasm.Module, opts CompileOptions) (*enc.CompiledModule
 	if err := admitProductionOptions(m, &opts, false); err != nil {
 		return nil, err
 	}
-	if err := wasm.ValidateModuleWithConfig(m, wasm.ValidationFeatures{CompactImports: true, ExtendedConstGlobals: true, MultiMemory: true, GCConstExpr: opts.gcRootedScalar || opts.i31Core || opts.gcRefEq || opts.gcRefTestTable || opts.gcRefTestConcrete || opts.gcRefTestAbstract || opts.gcStructGet || opts.gcStructMutation || opts.gcStructNull || opts.gcStructPacked || opts.gcStructBasic || opts.gcStructGlobals || opts.gcArrayLocal || opts.gcArrayUniform || opts.gcArrayFixedLocal || opts.gcArrayFixedOfficial || opts.gcArrayPackedData || opts.gcArrayReference || opts.gcArrayInitElem || opts.gcArrayInitData || opts.gcArrayFill || opts.gcArrayCopy}, 1, wasm.ValidationLimits{MaxFunctionLocals: publicFunctionLocalLimit(opts)}); err != nil {
-		return nil, err
+	validationFeatures := wasm.ValidationFeatures{CompactImports: true, ExtendedConstGlobals: true, MultiMemory: true, GCConstExpr: opts.gcRootedScalar || opts.i31Core || opts.gcRefEq || opts.gcRefTestTable || opts.gcRefTestConcrete || opts.gcRefTestAbstract || opts.gcStructGet || opts.gcStructMutation || opts.gcStructNull || opts.gcStructPacked || opts.gcStructBasic || opts.gcStructGlobals || opts.gcArrayLocal || opts.gcArrayUniform || opts.gcArrayFixedLocal || opts.gcArrayFixedOfficial || opts.gcArrayPackedData || opts.gcArrayReference || opts.gcArrayInitElem || opts.gcArrayInitData || opts.gcArrayFill || opts.gcArrayCopy}
+	validationLimits := wasm.ValidationLimits{MaxFunctionLocals: publicFunctionLocalLimit(opts)}
+	if !opts.Validation.ValidatedWithConfig(m, validationFeatures, validationLimits) {
+		if err := wasm.ValidateModuleWithConfig(m, validationFeatures, 1, validationLimits); err != nil {
+			return nil, err
+		}
 	}
 	opts.production = true
 	opts.publicStarts = true
@@ -1161,14 +1176,18 @@ func stageAdmittedProductionModule(c *Compiled, opts CompileOptions) (*enc.Compi
 	if opts.MemoryPressure != nil && (opts.MemoryPressureAt == 0 || len(c.code) >= opts.MemoryPressureAt) {
 		opts.MemoryPressure()
 	}
-	image, err := stageProductionImage(c, opts.DeferCodeMapping)
+	staging := opts.codeStaging
+	if staging != nil {
+		staging.ReclaimStagingImage()
+	}
+	image, err := stageProductionImage(c, opts.DeferCodeMapping, staging)
 	if err != nil {
 		return image, err
 	}
 	// The shared compiler contract represents deferred heap ownership as Code
 	// with no CodeImage. A nonnil CodeImage promises Take can transfer an RW
 	// mapping to the public cache; heap staging cannot fulfill that promise.
-	if opts.DeferCodeMapping && image.CodeImage != nil {
+	if opts.DeferCodeMapping && image.CodeImage != nil && staging == nil {
 		image.Code, err = image.CodeImage.(*coreruntime.CodeBuffer).TakeHeap()
 		if err != nil {
 			return nil, err
@@ -1189,7 +1208,7 @@ func stageAdmittedProductionModule(c *Compiled, opts CompileOptions) (*enc.Compi
 // Ordinary references require their distinct retained normal-return protocol.
 // Reference control retains carriers without requiring declared-call transport.
 // Instruction bytes were bounded before this pass.
-func admitProductionControlTransfers(m *wasm.Module, referenceCalls, dynamicTails, vector, referenceFunctions bool) (bool, bool, bool, bool, error) {
+func admitProductionDynamicTails(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis, referenceCalls, dynamicTails, vector, referenceFunctions bool) (bool, bool, bool, bool, error) {
 	referenceTails, indirectTails, hasReferenceCall, hasReferenceControl := false, false, false, false
 	if admitPublicTypeDeclarations(m) {
 		return false, false, false, false, nil
@@ -1271,8 +1290,10 @@ func admitProductionControlTransfers(m *wasm.Module, referenceCalls, dynamicTail
 			return false, false, false, false, err
 		}
 	}
-	classifier := wasm.NewModuleInstructionClassifier(m, true)
-	for _, fn := range m.Code {
+	hasAnalysis := analysis.ValidFor(m)
+	var classifier wasm.ModuleInstructionClassifier
+	classifierReady := false
+	for i, fn := range m.Code {
 		for _, run := range fn.Locals.Runs {
 			if run.Type.Kind() == wasm.ValRef {
 				if !buildfeatures.ReferenceSignatures || !internalFunctionReferenceWithTypes(run.Type, referenceCalls, types) {
@@ -1280,6 +1301,17 @@ func admitProductionControlTransfers(m *wasm.Module, referenceCalls, dynamicTail
 				}
 				hasReferenceControl = hasReferenceControl || !run.Type.Ref().Nullable() || run.Type.Ref().Heap().Kind() == wasm.HeapTypeIndex
 			}
+		}
+		// Declaration checks still run above. Ordinary validated bodies have
+		// no tail or reference instruction requiring these contextual checks.
+		const needsBodyScan = wasm.ValidatedFuncNeedsDetailedAdmission | wasm.ValidatedFuncUsesReferenceTypes |
+			wasm.ValidatedFuncHasCallRef | wasm.ValidatedFuncHasTailCall
+		if hasAnalysis && analysis.Func(i).Flags&needsBodyScan == 0 {
+			continue
+		}
+		if !classifierReady {
+			classifier = wasm.NewModuleInstructionClassifier(m, true)
+			classifierReady = true
 		}
 		r := wasm.ReaderFrom(fn.BodyBytes)
 		for r.HasNext() {
@@ -1362,8 +1394,7 @@ func admitProductionControlTransfers(m *wasm.Module, referenceCalls, dynamicTail
 				indirectTails = true
 				hasReferenceCall = hasReferenceCall || rootedScalar
 			}
-			var imm wasm.InstructionImmediate
-			if err := classifier.ClassifyInto(&r, op, &imm); err != nil {
+			if err := classifier.SkipImmediate(&r, op); err != nil {
 				return false, false, false, false, err
 			}
 		}

@@ -158,4 +158,4 @@ func railshotValidateReferenceCalls(c *Compiled) error {
 	return nil
 }
 
-func railshotFunctionSubtypeHelpers(*wasm.Module) bool { return false }
+func railshotFunctionSubtypeHelpers(*wasm.Module, *wasm.ValidatedModuleAnalysis) bool { return false }

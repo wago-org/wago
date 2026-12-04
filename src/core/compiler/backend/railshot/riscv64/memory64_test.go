@@ -15,6 +15,52 @@ import (
 	"github.com/wago-org/wago/tests/support/wasmtest"
 )
 
+func TestAtomicHelperSlotsUseValidatedInstructions(t *testing.T) {
+	tests := []struct {
+		name   string
+		shared bool
+		body   []byte
+		slots  int
+	}{
+		{"ordinary-grow", false, []byte{0x41, 0, 0x40, 0, 0x1a, 0x0b}, 0},
+		{"shared-grow", true, []byte{0x41, 0, 0x40, 0, 0x1a, 0x0b}, 1},
+		{"notify", true, []byte{0x41, 0, 0x41, 0, 0xfe, 0, 2, 0, 0x1a, 0x0b}, 3},
+		{"wait32", true, []byte{0x41, 0, 0x41, 0, 0x42, 0, 0xfe, 1, 2, 0, 0x1a, 0x0b}, 4},
+		{"wait64", true, []byte{0x41, 0, 0x42, 0, 0x42, 0, 0xfe, 2, 3, 0, 0x1a, 0x0b}, 4},
+	}
+	var unrelated wasm.ValidatedModuleAnalysis
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			limits := byte(1)
+			if tc.shared {
+				limits = 3
+			}
+			source := wasmtest.Module(
+				wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType(nil, nil))),
+				wasmtest.Section(3, []byte{1, 0}),
+				wasmtest.Section(5, []byte{1, limits, 1, 1}),
+				wasmtest.Section(10, wasmtest.Vec(wasmtest.Code(tc.body))),
+			)
+			m, err := wasm.DecodeModule(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var analysis wasm.ValidatedModuleAnalysis
+			if err = wasm.ValidateModuleWithAnalysis(m, wasm.ValidationFeatures{}, 1, wasm.ValidationLimits{}, &analysis); err != nil || !analysis.ValidFor(m) {
+				t.Fatalf("expected validated instruction facts: %v", err)
+			}
+			for _, proof := range []*wasm.ValidatedModuleAnalysis{&analysis, &unrelated, nil} {
+				if got := atomicHelperSlots(m, proof); got != tc.slots {
+					t.Fatalf("helper slots = %d, want %d (matching proof: %t)", got, tc.slots, proof.ValidFor(m))
+				}
+			}
+			if unrelated.FuncCount() == 0 {
+				unrelated = analysis
+			}
+		})
+	}
+}
+
 func TestMemory64ProfileWidths(t *testing.T) {
 	memories := make([]wasm.MemType, MaxProductionMemories)
 	last := uint32(len(memories) - 1)

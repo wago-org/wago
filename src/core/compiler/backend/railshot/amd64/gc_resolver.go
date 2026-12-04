@@ -143,10 +143,10 @@ func gcLocalProvenance(e *elem) (int, bool) {
 		return e.st.index(), true
 	case stReg:
 		// Materializing a local or a proved identity cast keeps the exact value
-		// but turns its storage into an owned register. slot=local+1 is the
-		// explicit provenance marker; ordinary computed registers keep slot zero.
-		if e.st.slot != 0 {
-			return int(e.st.slot - 1), true
+		// but turns its storage into an owned register. aux=local+1 is the
+		// explicit provenance marker; ordinary computed registers keep aux zero.
+		if e.st.aux != 0 {
+			return int(e.st.aux - 1), true
 		}
 	}
 	return 0, false
@@ -154,7 +154,7 @@ func gcLocalProvenance(e *elem) (int, bool) {
 
 func markGCLocalProvenance(e *elem, local int) {
 	if e != nil && e.isValue() && e.st.kind == stReg && local >= 0 {
-		e.st.slot = uint32(local + 1)
+		e.st.aux = uint32(local + 1)
 	}
 }
 
@@ -175,8 +175,8 @@ func (f *fn) invalidateGCLoadFactsForLocal(local int) {
 	// a pending borrowed local read. The register-owner table has fixed size.
 	marker := uint32(local + 1)
 	for _, e := range f.regUser[:] {
-		if e != nil && e.st.kind == stReg && e.st.slot == marker {
-			e.st.slot = 0
+		if e != nil && e.st.kind == stReg && e.st.aux == marker {
+			e.st.aux = 0
 		}
 	}
 }

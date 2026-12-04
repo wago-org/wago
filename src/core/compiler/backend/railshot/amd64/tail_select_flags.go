@@ -27,14 +27,14 @@ func (f *fn) tailSelectFlagsCondition(node *elem) bool {
 	if !isFusableCompare(node) || isFloatCompare(node.deferredOp()) {
 		return false
 	}
-	left := node.arg0
+	left := f.s.child0(node)
 	if left == nil || left.elemKind() != ekValue {
 		return false
 	}
 	if node.deferredOp() == opEqz {
 		return true
 	}
-	right := node.arg1
+	right := f.s.child1(node)
 	return right != nil && right.elemKind() == ekValue
 }
 
@@ -166,7 +166,7 @@ func (f *fn) emitTailSelectOnFlags(r *wasm.Reader, end int, left, right [4]tailS
 			if capture.direct {
 				local := f.localBase + i
 				f.markLocalDirty(local)
-				root = f.pushValue(storage{kind: stLocalReg, typ: capture.typ, reg: capture.result, idx: uint32(local)})
+				root = f.pushValue(storage{kind: stLocalReg, typ: capture.typ, reg: capture.result, aux: uint32(local)})
 				f.stats.peep("tail-select-parameter-home")
 			} else {
 				root = f.pushReg(capture.result, capture.typ)

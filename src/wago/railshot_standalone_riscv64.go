@@ -161,4 +161,4 @@ func railshotHostIndirectOwnedSyncThunk(index uint32, params, results int) []byt
 	return railshot.HostIndirectOwnedSyncThunk(index, params, results)
 }
 
-func railshotFunctionSubtypeHelpers(*wasm.Module) bool { return false }
+func railshotFunctionSubtypeHelpers(*wasm.Module, *wasm.ValidatedModuleAnalysis) bool { return false }

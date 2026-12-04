@@ -202,7 +202,7 @@ func TestRegallocImmutableGPSharedAndFallbackAdmissionControls(t *testing.T) {
 	fn = &wasm.Func{BodyBytes: fixture.body}
 	ft = &wasm.CompType{Kind: wasm.CompFunc, Results: []wasm.ValType{wasm.I32}}
 	for _, reg := range []enc.Reg{enc.X9, enc.X5} {
-		f := integerEmitter{}
+		f := integerEmitter{expressions: &expressionScratch{}}
 		f.a.Constant64(reg, 42)
 		f.checkImmutable(reg)
 		compile := func() {

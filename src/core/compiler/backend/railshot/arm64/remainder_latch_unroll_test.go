@@ -94,7 +94,7 @@ func TestRemainderLatchRejectsUnsafeShapes(t *testing.T) {
 		func(f *fn, fr *ctrlFrame, c *Reg) { f.pinnedLocalMask = f.pinnedLocalMask.add(X11) },
 		func(f *fn, fr *ctrlFrame, c *Reg) { f.pinned = f.pinned.add(X11) },
 		func(f *fn, fr *ctrlFrame, c *Reg) { f.reserved = f.reserved.add(X11) },
-		func(f *fn, fr *ctrlFrame, c *Reg) { f.regUser[X11] = &elem{} },
+		func(f *fn, fr *ctrlFrame, c *Reg) { f.regUser[X11] = sentinelNodeID },
 		func(f *fn, fr *ctrlFrame, c *Reg) { f.sc.trapSites[trapDivZero] = nil },
 		func(f *fn, fr *ctrlFrame, c *Reg) { f.sc.trapSites[trapMemOOB] = []trapSite{{branch: 4}} },
 		func(f *fn, fr *ctrlFrame, c *Reg) { fr.paramN = 1 },

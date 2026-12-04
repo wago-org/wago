@@ -502,7 +502,7 @@ func (f *fn) emitIntegerWordMapPlan(p *integerWordMapPlan) {
 	available := 0
 	blocked := f.blockedFRegs(0)
 	for _, r := range fpAllocRegs {
-		if !blocked.has(r) && f.fregUser[r] == nil {
+		if !blocked.has(r) && f.fregUser[r] == nilNodeID {
 			available++
 		}
 	}

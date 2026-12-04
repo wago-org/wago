@@ -65,12 +65,20 @@ func TestResolveSnapshotIsImmutableAndDoesNotInstallOverrides(t *testing.T) {
 
 func TestResolvedOptionUsesOwnedBitWithoutNameLookup(t *testing.T) {
 	a, b := true, false
-	bindings := selectionTestBindings(t, &a, &b)
+	selectionTestBindings(t, &a, &b)
+	var optionA, optionB Option
+	bindings := NewBindings("test",
+		BindOption("b", &b, &optionB),
+		BindOption("a", &a, &optionA),
+	)
 	selection, err := bindings.ResolveSnapshot(map[string]bool{"a": false, "b": true}, Snapshot{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if selection.EnabledOption(bindings.Option("a")) || !selection.EnabledOption(bindings.Option("b")) {
+	if optionA != bindings.Option("a") || optionB != bindings.Option("b") {
+		t.Fatal("binding options disagree with catalog order")
+	}
+	if selection.EnabledOption(optionA) || !selection.EnabledOption(optionB) {
 		t.Fatal("pre-resolved option disagrees with selection")
 	}
 

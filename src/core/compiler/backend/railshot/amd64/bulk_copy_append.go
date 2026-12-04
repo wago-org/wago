@@ -31,8 +31,8 @@ func (f *fn) tryBulkCopyAppend(r *wasm.Reader, n int) (bool, error) {
 	if count == nil || !count.isValue() {
 		return false, nil
 	}
-	src := count.prev
-	dst := src.prev
+	src := f.s.prev(count)
+	dst := f.s.prev(src)
 	if !src.isValue() || !dst.isValue() || src.st.kind != stConst || dst.st.kind != stConst ||
 		src.st.typ != mtI32 || dst.st.typ != mtI32 {
 		return false, nil
@@ -140,7 +140,8 @@ func (f *fn) tryBulkCopyAppend(r *wasm.Reader, n int) (bool, error) {
 			}
 			f.pushPlainLocalGet(x)
 		default:
-			f.pushBinOp(integerBinaryOps[op-0x6a], mtI32)
+			operation, _ := shared.DecodeIntegerOpcode(op)
+			f.pushBinOp(wOp(operation), mtI32)
 		}
 	}
 	value, owned := f.materializeRead(f.popValue())

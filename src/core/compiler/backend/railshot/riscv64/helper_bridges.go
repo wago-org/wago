@@ -12,6 +12,8 @@ package riscv64
 import (
 	"slices"
 
+	coreruntime "github.com/wago-org/wago/src/core/runtime"
+
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 )
@@ -114,7 +116,7 @@ func (b helperBridge) makeThunk() []byte {
 
 // appendInternalHelperBridges appends only the image-relative bridges referenced
 // by this module. Safepointed calls retain their exact helper and root plan.
-func appendInternalHelperBridges(code []byte, calls []directCall, codeLimit int, ownedExceptions bool) ([]byte, map[helperBridge]int, error) {
+func appendInternalHelperBridges(staging *coreruntime.CodeBuffer, code []byte, calls []directCall, codeLimit int, ownedExceptions bool) ([]byte, map[helperBridge]int, error) {
 	var canonical [maxCanonicalHelperBridges]helperBridge
 	bridges := appendCanonicalHelperBridges(canonical[:0], ownedExceptions)
 	for _, call := range calls {
@@ -148,14 +150,15 @@ func appendInternalHelperBridges(code []byte, calls []directCall, codeLimit int,
 		if len(thunk) == 0 || padding > codeLimit-len(code) || len(thunk) > codeLimit-len(code)-padding {
 			return nil, nil, unsupported("internal helper bridge image bound")
 		}
-		for ; padding > 0; padding -= 4 {
-			code = append(code, 0x13, 0, 0, 0)
-		}
 		if entries == nil {
 			entries = make(map[helperBridge]int, 12)
 		}
-		entries[key] = len(code)
-		code = append(code, thunk...)
+		entries[key] = len(code) + padding
+		var err error
+		code, err = appendModuleCode(staging, code, thunk, padding)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	return code, entries, nil
 }

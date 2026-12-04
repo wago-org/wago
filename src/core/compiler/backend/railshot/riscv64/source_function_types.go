@@ -159,15 +159,25 @@ func (d sourceFunctionTypeDirectory) subtypeKeys(index uint32) ([]uint64, bool) 
 // NeedsFunctionSubtypeHelpers selects exact owner-backed checks only where a
 // nonfinal declared function type can accept subtypes absent from this image.
 func NeedsFunctionSubtypeHelpers(m *wasm.Module) bool {
-	return buildfeatures.ReferenceSignatures && needsFunctionSubtypeHelpers(m)
+	return NeedsFunctionSubtypeHelpersWithAnalysis(m, nil)
 }
 
-func needsFunctionSubtypeHelpers(m *wasm.Module) bool {
-	if m == nil || !sourceMayReceiveForeignFunctions(m) {
+// NeedsFunctionSubtypeHelpersWithAnalysis uses validation to narrow the exact
+// type-index scan to bodies that can call or inspect a function reference.
+func NeedsFunctionSubtypeHelpersWithAnalysis(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis) bool {
+	if !buildfeatures.ReferenceSignatures || m == nil || !sourceHasExtensibleFunctionType(m) || !sourceMayReceiveForeignFunctions(m) {
+		return false
+	}
+	const candidate = wasm.ValidatedFuncHasCallRef | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncUsesGC
+	hasAnalysis := analysis.ValidFor(m)
+	if hasAnalysis && analysis.Flags()&candidate == 0 {
 		return false
 	}
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
-	for _, fn := range m.Code {
+	for i, fn := range m.Code {
+		if hasAnalysis && analysis.Func(i).Flags&candidate == 0 {
+			continue
+		}
 		r := wasm.NewReader(fn.BodyBytes)
 		for r.HasNext() {
 			op, err := r.Byte()
@@ -192,6 +202,17 @@ func needsFunctionSubtypeHelpers(m *wasm.Module) bool {
 				if ok && sub.Comp.Kind == wasm.CompFunc && !sub.Final {
 					return true
 				}
+			}
+		}
+	}
+	return false
+}
+
+func sourceHasExtensibleFunctionType(m *wasm.Module) bool {
+	for _, group := range m.Types {
+		for _, sub := range group.SubTypes {
+			if sub.Comp.Kind == wasm.CompFunc && !sub.Final {
+				return true
 			}
 		}
 	}

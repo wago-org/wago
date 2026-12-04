@@ -128,11 +128,16 @@ func (f *fn) flushBelow(node *elem) int {
 	f.invalidateGlobalsCache() // a following call would clobber the cached cell-ptr register
 	f.invalidateBoundsCert()   // bounds facts are valid only within a straight-line region
 	base := f.s.baseOfValentBlock(node)
-	var below []*elem
+	// Most flushes have only a few live operands. Keep those IDs on this
+	// call's stack so nested materialization can use its own scratch.
+	var inlineBelow [8]nodeID
+	below := inlineBelow[:0]
 	belowSlots := 0
-	for cur := f.s.prev(base); cur != f.s.head; cur = f.s.prev(f.s.baseOfValentBlock(cur)) {
-		below = append(below, cur)
+	for id := base.prev; id != sentinelNodeID; {
+		cur := f.s.node(id)
+		below = append(below, id)
 		belowSlots += rootMachineType(cur).stackSlots()
+		id = f.s.baseOfValentBlock(cur).prev
 	}
 	for i, j := 0, len(below)-1; i < j; i, j = i+1, j-1 {
 		below[i], below[j] = below[j], below[i]
@@ -148,7 +153,8 @@ func (f *fn) flushBelow(node *elem) int {
 	f.stageFlushSpills(belowSlots, below)
 
 	slot := 0
-	for _, root := range below {
+	for _, id := range below {
+		root := f.s.node(id)
 		typ := rootMachineType(root)
 		f.stats.addFlushBelowRoot(root.elemKind() == ekDeferred)
 		if root.elemKind() == ekValue && root.st.kind == stSlot && root.st.slotIndex() == slot && root.st.typ == typ {
@@ -159,7 +165,7 @@ func (f *fn) flushBelow(node *elem) int {
 			x := f.materializeV128(root)
 			f.a.StrQ(SP, f.spillOff(slot), x)
 			f.releaseF(x)
-			f.replaceStorage(root, storage{kind: stSlot, typ: mtV128, slot: uint32(slot)})
+			f.replaceStorage(root, storage{kind: stSlot, typ: mtV128, aux: uint32(slot)})
 			slot += 2
 			continue
 		}
@@ -169,7 +175,7 @@ func (f *fn) flushBelow(node *elem) int {
 			} else {
 				f.st64(SP, f.spillOff(slot), root.st.reg)
 			}
-			f.replaceStorage(root, storage{kind: stSlot, typ: typ, slot: uint32(slot)})
+			f.replaceStorage(root, storage{kind: stSlot, typ: typ, aux: uint32(slot)})
 			slot++
 			continue
 		}
@@ -177,14 +183,14 @@ func (f *fn) flushBelow(node *elem) int {
 			x := f.materializeF(root)
 			f.a.StrD(SP, f.spillOff(slot), x)
 			f.releaseF(x)
-			f.replaceStorage(root, storage{kind: stSlot, typ: typ, slot: uint32(slot)})
+			f.replaceStorage(root, storage{kind: stSlot, typ: typ, aux: uint32(slot)})
 			slot++
 			continue
 		}
 		r := f.materialize(root)
 		f.st64(SP, f.spillOff(slot), r)
 		f.release(r)
-		f.replaceStorage(root, storage{kind: stSlot, typ: typ, slot: uint32(slot)})
+		f.replaceStorage(root, storage{kind: stSlot, typ: typ, aux: uint32(slot)})
 		slot++
 	}
 	if slot > f.maxSpill {

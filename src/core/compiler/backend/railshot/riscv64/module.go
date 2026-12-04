@@ -200,6 +200,9 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 	if err != nil {
 		return nil, err
 	}
+	if opts.production && opts.publicStarts {
+		state.integerSourceLimit = min(publicModuleByteLimit(opts), MaxModuleBytes)
+	}
 	state.localTailCalls = opts.localTailCalls
 	state.foreignTableCalls = opts.ForeignTableCalls
 	state.importTailCalls = opts.importTailCalls
@@ -229,10 +232,11 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 	if rootedScalar {
 		helperSlots = rootedScalarHelperSlots(m)
 	}
-	if NeedsFunctionSubtypeHelpers(m) {
+	analysis := opts.Validation
+	if NeedsFunctionSubtypeHelpersWithAnalysis(m, analysis) {
 		helperSlots = max(helperSlots, 3)
 	}
-	state.capacity = max(state.capacity, helperSlots, atomicHelperSlots(m))
+	state.capacity = max(state.capacity, helperSlots, atomicHelperSlots(m, analysis))
 	state.core3RefIsNullExecution = opts.referenceFunctions && isCore3RefIsNullExecution(m)
 	state.declarationExternRefs = opts.referenceFunctions && (admitCore3RefDeclarations(m) || admitCore3BrOnNullDeclarations(m) || admitCore3BrOnNonNullDeclarations(m))
 	state.declarationNonnullRefs = opts.referenceFunctions && (admitCore3RefDeclarations(m) || admitCore3RefAsNonNullDeclarations(m) || admitCore3RefIsNullDeclarations(m))
@@ -247,27 +251,43 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 			primitiveTailTypes = &directory
 		}
 	}
-	summaries := make([]shared.ScalarSummary, len(m.Code))
+	// Admission and emission visit the same function order. Keep a compact
+	// lowering choice and store only the summary each function selected.
+	var scalarPlans []shared.ScalarSummary
+	var integerPlans []integerSummary
+	integerLowering := make([]bool, len(m.Code))
+	forceInteger := opts.ForceFallback || opts.gcRootedScalar || opts.referenceFunctions || opts.gcTypeSubtypingRecursiveFunctions || opts.gcTypeSubtypingRefFuncGlobals || opts.gcTypeSubtypingRuntimeCallCast || opts.gcTypeSubtypingRefTestSingle || opts.gcTypeSubtypingDuplicateRecursive != 0 || opts.gcTypeSubtypingExtendedRecursive != 0 || opts.i31Core || opts.gcRefEq || opts.gcRefTestTable || opts.gcRefTestConcrete || opts.gcRefTestAbstract || opts.gcStructGet || opts.gcStructMutation || opts.gcStructNull || opts.gcStructPacked || opts.gcStructBasic || opts.gcArrayLocal || opts.gcArrayUniform || opts.gcArrayFixedLocal || opts.gcArrayFixedOfficial || opts.gcArrayPackedData || opts.gcArrayReference || opts.gcArrayInitElem || opts.gcArrayInitData || opts.gcArrayFill || opts.gcArrayCopy
+	if forceInteger {
+		integerPlans = make([]integerSummary, 0, len(m.Code))
+	}
+	hasAnalysis := analysis.ValidFor(m)
+	const scalarEffects = wasm.ValidatedFuncHasLoop | wasm.ValidatedFuncHasDirectCall |
+		wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasCallRef |
+		wasm.ValidatedFuncTouchesMemory | wasm.ValidatedFuncTouchesTable |
+		wasm.ValidatedFuncTouchesGlobal | wasm.ValidatedFuncUsesSIMD
 	importTailCount := 0
-	integerSummaries := make([]integerSummary, len(m.Code))
-	fallback := make([]bool, len(m.Code))
 	for i := range m.Code {
 		ft, _ := m.LocalFuncType(i)
 		if state.sourceFunctions != nil {
 			ft = state.functions[state.importedFunctions+i].signature
 		}
-		summaries[i] = shared.AdmitScalarFunction(&m.Code[i], ft)
-		fallback[i] = opts.ForceFallback || rootedScalar || referenceFunctions || legacyGC.i31 || !summaries[i].Eligible
-		if fallback[i] {
-			integerSummaries[i], err = walkInteger(&m.Code[i], ft, &state, nil)
-			if err != nil {
-				return nil, fmt.Errorf("rv64: function %d: %w", i, err)
+		if !forceInteger && (!hasAnalysis || analysis.Func(i).Flags&scalarEffects == 0) {
+			summary := shared.AdmitScalarFunction(&m.Code[i], ft)
+			if summary.Eligible {
+				scalarPlans = append(scalarPlans, summary)
+				continue
 			}
-			state.referenceDirectoryAdmitted = true
-			importTailCount += integerSummaries[i].importTails
-			if opts.importTailCalls && importTailCount > tailRAMaxSites-int(opts.tailSiteBase) {
-				return nil, unsupported("private imported-tail module site bound")
-			}
+		}
+		summary, err := walkInteger(&m.Code[i], ft, &state, nil)
+		if err != nil {
+			return nil, fmt.Errorf("rv64: function %d: %w", i, err)
+		}
+		integerLowering[i] = true
+		integerPlans = append(integerPlans, summary)
+		state.referenceDirectoryAdmitted = true
+		importTailCount += summary.importTails
+		if opts.importTailCalls && importTailCount > tailRAMaxSites-int(opts.tailSiteBase) {
+			return nil, unsupported("private imported-tail module site bound")
 		}
 	}
 	c := &Compiled{profileModuleState: newProfileModule(opts.production && opts.Profile, opts.SourceMaps, len(m.Code)), state: state, functions: make([]FunctionInfo, len(m.Code)), exports: make(map[string]int, len(m.Exports))}
@@ -289,6 +309,7 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 	}
 	var worker shared.ScalarState
 	var relocations []directCall
+	var emissionScratch functionEmissionScratch
 	frameState := newGCFrameModuleState(&opts)
 	defer worker.FinishWorker()
 	for i := range m.Code {
@@ -314,13 +335,25 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 			mode.entryPC = uint32(m.Code[i].LocalDeclBytes)
 		}
 		frameState.bindFunction(&mode, i)
-		if mode.gcFramePlan() != nil && !fallback[i] {
+		if mode.gcFramePlan() != nil && !integerLowering[i] {
 			return nil, unsupported("GC frame roots require framed integer lowering")
 		}
-		if fallback[i] {
-			code, info, calls, err = compileIntegerMode(&m.Code[i], ft, &state, integerSummaries[i], mode)
+		padding := 0
+		if opts.production {
+			padding = (-len(c.code)) & 15
+		}
+		entry := len(c.code) + padding
+		if opts.codeStaging != nil {
+			if err := emissionScratch.borrowFunctionCode(opts.codeStaging, padding, len(m.Code[i].BodyBytes), codeLimit-entry, mode.customInstructions != nil); err != nil {
+				return nil, err
+			}
+		}
+		if integerLowering[i] {
+			code, info, calls, err = emitIntegerFunction(&m.Code[i], ft, &state, integerPlans[0], mode, &emissionScratch)
+			integerPlans = integerPlans[1:]
 		} else {
-			code, info, err = compileFunctionMode(&worker, &m.Code[i], ft, summaries[i], regs, mode)
+			code, info, err = compileFunctionMode(&worker, &m.Code[i], ft, scalarPlans[0], regs, mode, emissionScratch.code)
+			scalarPlans = scalarPlans[1:]
 		}
 		if err != nil {
 			return nil, fmt.Errorf("rv64: function %d: %w", i, err)
@@ -337,22 +370,23 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 			code = append(code, adapter...)
 			info.directEntry, info.directBounded = direct, opts.Optimizations["prepared-bounded-entry"]
 		}
-		padding := 0
-		if opts.production {
-			padding = (-len(c.code)) & 15
-		}
-		if len(code) > codeLimit-len(c.code)-padding {
+		if len(code) > codeLimit-entry {
 			return nil, fmt.Errorf("rv64: emitted code exceeds %d bytes", codeLimit)
 		}
-		for ; padding > 0; padding -= 4 {
-			c.code = append(c.code, 0x13, 0, 0, 0) // fixed-width RV64 NOP
-		}
-		info.Entry = len(c.code)
+		info.Entry = entry
 		info.CodeBytes = len(code)
 		if err := c.retainProfile(&info); err != nil {
 			return nil, err
 		}
-		c.code = append(c.code, code...)
+		if opts.codeStaging != nil {
+			c.code, err = emissionScratch.commitFunctionCode(opts.codeStaging, c.code, code, padding)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			c.code = append(append(c.code, moduleCodePadding[:padding]...), code...)
+			emissionScratch.code = retainFunctionCodeScratch(emissionScratch.code, code)
+		}
 		c.functions[i] = info
 		for j := range calls {
 			calls[j].site += info.Entry
@@ -360,14 +394,14 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 		relocations = append(relocations, calls...)
 	}
 	var helperEntries map[helperBridge]int
-	c.code, helperEntries, err = appendInternalHelperBridges(c.code, relocations, codeLimit, opts.OwnedExceptionReferences)
+	c.code, helperEntries, err = appendInternalHelperBridges(opts.codeStaging, c.code, relocations, codeLimit, opts.OwnedExceptionReferences)
 	if err != nil {
 		return nil, err
 	}
 	c.gcHelperUses = emittedGCHelperUses(helperEntries)
 	// All framed entries are now known. These remain image-relative transfers;
 	// no executable addresses or alternate-backend code are retained.
-	c.code, c.atomicHelperUses, err = appendAtomicHelpers(c.code, relocations)
+	c.code, c.atomicHelperUses, err = appendAtomicHelpers(opts.codeStaging, c.code, relocations)
 	if err != nil {
 		return nil, err
 	}
@@ -684,10 +718,10 @@ func admitShapeProfileFunctions(m *wasm.Module, floating, publicStarts, referenc
 }
 
 func compileFunction(worker *shared.ScalarState, fn *wasm.Func, ft *wasm.CompType, summary shared.ScalarSummary, regs []uint8) ([]byte, FunctionInfo, error) {
-	return compileFunctionMode(worker, fn, ft, summary, regs, emissionMode{})
+	return compileFunctionMode(worker, fn, ft, summary, regs, emissionMode{}, nil)
 }
 
-func compileFunctionMode(worker *shared.ScalarState, fn *wasm.Func, ft *wasm.CompType, summary shared.ScalarSummary, regs []uint8, mode emissionMode) ([]byte, FunctionInfo, error) {
+func compileFunctionMode(worker *shared.ScalarState, fn *wasm.Func, ft *wasm.CompType, summary shared.ScalarSummary, regs []uint8, mode emissionMode, codeScratch []byte) ([]byte, FunctionInfo, error) {
 	var widths [256]bool
 	nlocals := len(ft.Params)
 	for i, t := range ft.Params {
@@ -700,6 +734,7 @@ func compileFunctionMode(worker *shared.ScalarState, fn *wasm.Func, ft *wasm.Com
 		}
 	}
 	f := target{regs: regs, nlocals: nlocals, mode: mode}
+	f.a.B = codeScratch
 	if regallocCheckEnabled {
 		defer f.checkEndLifetimes()
 	}
@@ -725,13 +760,33 @@ func compileFunctionMode(worker *shared.ScalarState, fn *wasm.Func, ft *wasm.Com
 		return nil, FunctionInfo{}, err
 	}
 	info := FunctionInfo{Params: len(ft.Params), Results: 1, SpillSlots: slots, Spills: worker.Spills, Reloads: worker.Reloads, Result64: wasm.EqualValType(ft.Results[0], wasm.I64), mode: mode}
-	return frameFunction(f.a.B, widths[:nlocals], len(ft.Params), slots, false, -1, info)
+	return frameOwnedFunction(f.a.B, widths[:nlocals], len(ft.Params), slots, false, -1, info, nil)
+}
+
+// The module image owns a copy once the worker advances to the next function.
+// Retain a bounded working buffer and let unusually large functions go.
+func retainFunctionCodeScratch(previous, image []byte) []byte {
+	const maxRetainedCodeBytes = 64 << 10
+	if cap(image) <= maxRetainedCodeBytes {
+		return image[:0]
+	}
+	return previous
 }
 
 func frameFunction(body []byte, widths []bool, nparams, slots int, initialize bool, contextOffset int, info FunctionInfo) ([]byte, FunctionInfo, error) {
 	return frameFunctionCalls(body, widths, nparams, slots, initialize, contextOffset, info, nil)
 }
 func frameFunctionCalls(body []byte, widths []bool, nparams, slots int, initialize bool, contextOffset int, info FunctionInfo, calls []directCall) ([]byte, FunctionInfo, error) {
+	return frameFunctionImage(body, widths, nparams, slots, initialize, contextOffset, info, calls, false)
+}
+
+// frameOwnedFunction takes the emitter's buffer and can use its unused
+// capacity for the function's machine-code frame.
+func frameOwnedFunction(body []byte, widths []bool, nparams, slots int, initialize bool, contextOffset int, info FunctionInfo, calls []directCall) ([]byte, FunctionInfo, error) {
+	return frameFunctionImage(body, widths, nparams, slots, initialize, contextOffset, info, calls, true)
+}
+
+func frameFunctionImage(body []byte, widths []bool, nparams, slots int, initialize bool, contextOffset int, info FunctionInfo, calls []directCall, ownsBody bool) ([]byte, FunctionInfo, error) {
 	if info.mode.invocationContext && (!info.mode.production || !info.mode.interruptible) {
 		return nil, FunctionInfo{}, unsupported("invocation views require cooperative production ABI")
 	}
@@ -743,7 +798,9 @@ func frameFunctionCalls(body []byte, widths []bool, nparams, slots int, initiali
 	if err != nil {
 		return nil, FunctionInfo{}, err
 	}
+	var frameScratch [256]byte
 	entry := target{header: info.FrameHeaderBytes, mode: info.mode}
+	entry.a.B = frameScratch[:0]
 	fence := enc.X13
 	if info.mode.production {
 		entry.a.Ld(enc.X29, enc.X25, -abi.StackFenceOffset)
@@ -815,16 +872,15 @@ func frameFunctionCalls(body []byte, widths []bool, nparams, slots int, initiali
 	if err := info.mode.relocateGCFrameCallsites(prefixBytes); err != nil {
 		return nil, FunctionInfo{}, err
 	}
-	entry.a.B = append(entry.a.B, body...)
 	entry.a.Ld(enc.RA, enc.SP, 0)
 	entry.a.Constant64(enc.Scratch0, int64(frame))
 	entry.a.Add(enc.SP, enc.SP, enc.Scratch0)
 	entry.a.Ret()
-	epilogueBytes := entry.Position() - prefixBytes - len(body)
-	if err := entry.a.PatchLong(bad, int64(entry.a.Len())); err != nil {
+	epilogueBytes := entry.Position() - prefixBytes
+	if err := entry.a.PatchLong(bad, int64(entry.a.Len())+int64(len(body))); err != nil {
 		return nil, FunctionInfo{}, err
 	}
-	if err := entry.a.PatchLong(reversed, int64(entry.a.Len())); err != nil {
+	if err := entry.a.PatchLong(reversed, int64(entry.a.Len())+int64(len(body))); err != nil {
 		return nil, FunctionInfo{}, err
 	}
 	// The failure edge occurs before body allocation; original a2 and RA/SP
@@ -839,7 +895,7 @@ func frameFunctionCalls(body []byte, widths []bool, nparams, slots int, initiali
 	}
 	if len(viewGuards) != 0 {
 		for _, site := range viewGuards {
-			if err := entry.a.PatchLong(site, int64(entry.a.Len())); err != nil {
+			if err := entry.a.PatchLong(site, int64(entry.a.Len())+int64(len(body))); err != nil {
 				return nil, FunctionInfo{}, err
 			}
 		}
@@ -851,11 +907,22 @@ func frameFunctionCalls(body []byte, widths []bool, nparams, slots int, initiali
 	if entry.a.Err() != nil {
 		return nil, FunctionInfo{}, entry.a.Err()
 	}
-	if err := info.mode.finishProfileFrame(prefixBytes, len(body), epilogueBytes, entry.Position()); err != nil {
+	framing := entry.a.B
+	imageBytes := len(framing) + len(body)
+	if err := info.mode.finishProfileFrame(prefixBytes, len(body), epilogueBytes, imageBytes); err != nil {
 		return nil, FunctionInfo{}, err
 	}
+	var image []byte
+	if ownsBody && imageBytes <= cap(body) {
+		image = body[:imageBytes]
+	} else {
+		image = make([]byte, imageBytes)
+	}
+	copy(image[prefixBytes:], body)
+	copy(image[:prefixBytes], framing[:prefixBytes])
+	copy(image[prefixBytes+len(body):], framing[prefixBytes:])
 	info.FrameBytes = frame
-	return entry.a.B, info, nil
+	return image, info, nil
 }
 
 // Instance owns all executable and call resources. It accepts noncancelable

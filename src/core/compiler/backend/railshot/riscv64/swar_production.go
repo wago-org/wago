@@ -57,6 +57,7 @@ func compileSWARProductionModule(m *wasm.Module, opts CompileOptions) (*enc.Comp
 				state.exceptionModule = m
 				restoreExceptionStateTypes(m, &state)
 			}
+			state.integerSourceLimit = min(publicModuleByteLimit(opts), MaxModuleBytes)
 			state.localTailCalls = opts.localTailCalls
 			state.foreignTableCalls = opts.ForeignTableCalls
 			state.importTailCalls = opts.importTailCalls
@@ -85,7 +86,7 @@ func compileSWARProductionModule(m *wasm.Module, opts CompileOptions) (*enc.Comp
 	if buildfeatures.ExceptionHandling != 0 && opts.ExceptionHandlingSource {
 		exceptionModule = m
 	}
-	image, err := compileSWARDecodedModuleProfile(m, emissionMode{tableModuleSource: m, exceptionModule: exceptionModule, ownedExceptionReferences: opts.OwnedExceptionReferences, gcFunctionEnvironments: opts.gcFunctionEnvironments, profileMode: newProfileModule(opts.Profile, opts.SourceMaps, len(m.Code)).baseProfileMode(), production: true, threadedMemory: moduleThreadedMemory(m), elideBounds: opts.ElideBoundsChecks, interruptible: opts.Interruptible, foreignTableCalls: opts.ForeignTableCalls, invocationContext: opts.InvocationContext, localTailCalls: opts.localTailCalls, importTailCalls: opts.importTailCalls, dynamicTailCalls: opts.dynamicTailCalls, referenceCalls: opts.NativeReferenceCalls || opts.gcRootedScalar, gcRootedScalar: opts.gcRootedScalar, referenceFunctions: opts.referenceFunctions, tailPlans: opts.tailPlans, tailSiteBase: opts.tailSiteBase, customInstructions: opts.pluginDirectory, customMemory: m.ImportedMemCount()+len(m.Memories) > 0}, policy, swarStateProfile{moduleByteLimit: publicModuleByteLimit(opts), maxFunctionLocals: publicFunctionLocalLimit(opts), publicInitializers: true, publicStarts: true, exports: true, importedMemory: true, indexedMemories: true, importedGlobals: true, importedTable: opts.Interruptible && opts.ForeignTableCalls, functionTableImports: opts.Interruptible && opts.ForeignTableCalls, gcFrameModuleState: newGCFrameModuleState(&opts), integerState: integerState, integerFunctions: integerFunctions})
+	image, err := compileSWARDecodedModuleProfile(m, emissionMode{tableModuleSource: m, exceptionModule: exceptionModule, ownedExceptionReferences: opts.OwnedExceptionReferences, gcFunctionEnvironments: opts.gcFunctionEnvironments, profileMode: newProfileModule(opts.Profile, opts.SourceMaps, len(m.Code)).baseProfileMode(), production: true, threadedMemory: moduleThreadedMemory(m), elideBounds: opts.ElideBoundsChecks, interruptible: opts.Interruptible, foreignTableCalls: opts.ForeignTableCalls, invocationContext: opts.InvocationContext, localTailCalls: opts.localTailCalls, importTailCalls: opts.importTailCalls, dynamicTailCalls: opts.dynamicTailCalls, referenceCalls: opts.NativeReferenceCalls || opts.gcRootedScalar, gcRootedScalar: opts.gcRootedScalar, referenceFunctions: opts.referenceFunctions, tailPlans: opts.tailPlans, tailSiteBase: opts.tailSiteBase, customInstructions: opts.pluginDirectory, customMemory: m.ImportedMemCount()+len(m.Memories) > 0}, policy, swarStateProfile{validation: opts.Validation, codeStaging: opts.codeStaging, moduleByteLimit: publicModuleByteLimit(opts), maxFunctionLocals: publicFunctionLocalLimit(opts), publicInitializers: true, publicStarts: true, exports: true, importedMemory: true, indexedMemories: true, importedGlobals: true, importedTable: opts.Interruptible && opts.ForeignTableCalls, functionTableImports: opts.Interruptible && opts.ForeignTableCalls, gcFrameModuleState: newGCFrameModuleState(&opts), integerState: integerState, integerFunctions: integerFunctions})
 	if err != nil {
 		return nil, err
 	}
@@ -103,10 +104,18 @@ func compileSWARProductionModule(m *wasm.Module, opts CompileOptions) (*enc.Comp
 // Existing production count/byte budgets precede this walk, and per-type/run
 // limits prevent hand-built decoded callers from hiding unbounded metadata.
 func moduleUsesSWAR(m *wasm.Module) (bool, error) {
+	return moduleUsesSWARWithAnalysis(m, nil)
+}
+
+func moduleUsesSWARWithAnalysis(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis) (bool, error) {
 	if m == nil || len(m.Imports) > MaxPublicImports || len(m.Memories) > MaxProductionMemories || m.MemCount() > MaxProductionMemories {
 		return false, unsupported("SWAR selector memory/import count bound")
 	}
-	classifier := wasm.NewModuleInstructionClassifier(m, true)
+	hasAnalysis := analysis.ValidFor(m)
+	var classifier wasm.ModuleInstructionClassifier
+	if !hasAnalysis {
+		classifier = wasm.NewModuleInstructionClassifier(m, true)
+	}
 	flatTypes := 0
 	for _, group := range m.Types {
 		flatTypes += len(group.SubTypes)
@@ -137,7 +146,7 @@ func moduleUsesSWAR(m *wasm.Module) (bool, error) {
 			return true, nil
 		}
 	}
-	for _, fn := range m.Code {
+	for i, fn := range m.Code {
 		if len(fn.Locals.Runs) > 256 {
 			return false, unsupported("decoded local declaration bound")
 		}
@@ -145,6 +154,12 @@ func moduleUsesSWAR(m *wasm.Module) (bool, error) {
 			if wasm.EqualValType(run.Type, wasm.V128) {
 				return true, nil
 			}
+		}
+		if hasAnalysis {
+			if analysis.Func(i).Flags&wasm.ValidatedFuncUsesSIMD != 0 {
+				return true, nil
+			}
+			continue
 		}
 		reader := wasm.ReaderFrom(fn.BodyBytes)
 		for reader.HasNext() {
@@ -323,6 +338,12 @@ func FunctionUsesSWAR(m *wasm.Module, function int) (bool, error) {
 // The shared frontend does not populate Codegen.Features with Wasm SIMD
 // requirements, so that field cannot select the public vector import profile.
 func UsesSWAR(m *wasm.Module) (bool, error) {
+	return UsesSWARWithAnalysis(m, nil)
+}
+
+// UsesSWARWithAnalysis selects the lowering from a validated instruction
+// summary when it belongs to the exact module being compiled.
+func UsesSWARWithAnalysis(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis) (bool, error) {
 	if m == nil || len(m.Imports) > MaxPublicImports || len(m.Globals) > MaxPublicGlobals {
 		return false, unsupported("SWAR selector decoded count bound")
 	}
@@ -339,5 +360,5 @@ func UsesSWAR(m *wasm.Module) (bool, error) {
 		}
 		remaining -= len(data.Init)
 	}
-	return moduleUsesSWAR(m)
+	return moduleUsesSWARWithAnalysis(m, analysis)
 }

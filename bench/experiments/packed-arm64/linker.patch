@@ -1,0 +1,523 @@
+--- a/src/cmd/link/internal/ld/data.go
++++ b/src/cmd/link/internal/ld/data.go
+@@ -40,6 +40,7 @@
+ 	"cmd/link/internal/loadpe"
+ 	"cmd/link/internal/sym"
+ 	"compress/zlib"
++	"crypto/sha256"
+ 	"debug/elf"
+ 	"encoding/binary"
+ 	"fmt"
+@@ -2451,6 +2452,25 @@
+ 		// We define type:* for some links.
+ 		typeStar := ldr.Lookup("type:*", 0)
+ 
++		var typeRanks map[string]int
++		if path := os.Getenv("WAGO_LINK_TYPE_PROFILE"); path != "" {
++			profile, err := os.ReadFile(path)
++			if err != nil {
++				Exitf("read type layout profile: %v", err)
++			}
++			typeRanks = make(map[string]int)
++			for _, line := range strings.Split(string(profile), "\n") {
++				if line == "" {
++					continue
++				}
++				field, name, ok := strings.Cut(line, "\t")
++				rank, err := strconv.Atoi(field)
++				if !ok || err != nil || rank < 1 {
++					Exitf("malformed type layout record: %q", line)
++				}
++				typeRanks[name] = rank
++			}
++		}
+ 		// Pre-compute per-symbol sort keys into sl so the comparison
+ 		// function does only field reads instead of map lookups and
+ 		// loader dispatches on every call.
+@@ -2531,6 +2551,26 @@
+ 			typeLinkSize += sl[i].sz
+ 		}
+ 
++		if typeRanks != nil {
++			last := len(sl)
++			if tail != 0 && last != 0 && sl[last-1].sym == tail {
++				last--
++			}
++			firstItab := i
++			for firstItab < last && !sl[firstItab].isItab {
++				firstItab++
++			}
++			rank := func(group []symNameSize) {
++				sort.SliceStable(group, func(a, b int) bool {
++					left := typeRanks[ldr.SymName(group[a].sym)]
++					right := typeRanks[ldr.SymName(group[b].sym)]
++					return left != right && (right == 0 || left != 0 && left < right)
++				})
++			}
++			rank(sl[i:firstItab])
++			rank(sl[firstItab:last])
++		}
++
+ 		// Store the length of the typelink descriptors
+ 		// in the typedesclen field of moduledata.
+ 		if ctxt.moduledataTypeDescOffset == 0 {
+@@ -2576,6 +2616,13 @@
+ 
+ 	default:
+ 		sort.Slice(sl, sortFn)
++	}
++
++	switch symn {
++	case sym.SSTRING, sym.SGOSTRING, sym.SGCBITS, sym.SRODATA:
++		if order := os.Getenv("WAGO_LINK_RODATA_PROFILE"); order != "" && len(sl) > 1 {
++			rankReadOnlyData(ldr, sl, head, tail, order)
++		}
+ 	}
+ 
+ 	// Set alignment, construct result
+@@ -2695,9 +2742,37 @@
+ 			i++
+ 		}
+ 		textp = textp[i:]
+-		r.Shuffle(len(textp), func(i, j int) {
+-			textp[i], textp[j] = textp[j], textp[i]
+-		})
++		if path := os.Getenv("WAGO_LINK_TEXT_PROFILE"); path != "" {
++			profile, err := os.ReadFile(path)
++			if err != nil {
++				Exitf("read text residency profile: %v", err)
++			}
++			ranks := make(map[string]int)
++			for _, line := range strings.Split(string(profile), "\n") {
++				if line == "" {
++					continue
++				}
++				field, name, ok := strings.Cut(line, "	")
++				value, err := strconv.Atoi(field)
++				if !ok || err != nil || value < 1 {
++					Exitf("malformed text residency record: %q", line)
++				}
++				ranks[name] = value
++			}
++			rank := func(symbol loader.Sym) int {
++				if rank := ranks[ldr.SymName(symbol)]; rank != 0 {
++					return rank
++				}
++				return len(ranks) + 1
++			}
++			sort.SliceStable(textp, func(i, j int) bool {
++				return rank(textp[i]) < rank(textp[j])
++			})
++		} else {
++			r.Shuffle(len(textp), func(i, j int) {
++				textp[i], textp[j] = textp[j], textp[i]
++			})
++		}
+ 	}
+ 
+ 	// Sort the text symbols by type, so that FIPS symbols are
+@@ -3459,3 +3534,96 @@
+ 	}
+ 	return nil
+ }
++
++func dumpWagoTypeMap(ctxt *Link) {
++	path := os.Getenv("WAGO_LINK_TYPE_MAP")
++	if path == "" {
++		return
++	}
++	out, err := os.Create(path)
++	if err != nil {
++		Exitf("create type map: %v", err)
++	}
++	ldr := ctxt.loader
++	for s := loader.Sym(1); s < loader.Sym(ldr.NSym()); s++ {
++		section := ldr.SymSect(s)
++		if section == nil || section.Name != ".go.type" || !ldr.AttrReachable(s) ||
++			!ldr.TopLevelSym(s) || ldr.SymSize(s) == 0 {
++			continue
++		}
++		if _, err := fmt.Fprintf(out, "%x\t%d\t%t\t%t\t%s\n", ldr.SymValue(s), ldr.SymSize(s),
++			ldr.IsTypelink(s), ldr.IsItab(s), ldr.SymName(s)); err != nil {
++			Exitf("write type map: %v", err)
++		}
++	}
++	if err := out.Close(); err != nil {
++		Exitf("close type map: %v", err)
++	}
++}
++
++func rodataKey(name string) string {
++	return fmt.Sprintf("%x", sha256.Sum256([]byte(name)))
++}
++
++func rankReadOnlyData(ldr *loader.Loader, entries []symNameSize, head, tail loader.Sym, path string) {
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		Exitf("read rodata profile: %v", err)
++	}
++	ranks := make(map[string]int)
++	for _, line := range strings.Split(string(raw), "\n") {
++		if line == "" {
++			continue
++		}
++		field, key, ok := strings.Cut(line, "\t")
++		rank, err := strconv.Atoi(field)
++		if !ok || err != nil || rank < 1 {
++			Exitf("malformed rodata layout record: %q", line)
++		}
++		ranks[key] = rank
++	}
++	scores := make(map[loader.Sym]int)
++	for _, entry := range entries {
++		if entry.sym != head && entry.sym != tail && entry.sz != 0 {
++			scores[entry.sym] = ranks[rodataKey(ldr.SymName(entry.sym))]
++		}
++	}
++	begin, end := 0, len(entries)
++	for begin < end && (entries[begin].sym == head || entries[begin].sz == 0) {
++		begin++
++	}
++	if begin < end && entries[end-1].sym == tail {
++		end--
++	}
++	entries = entries[begin:end]
++	sort.SliceStable(entries, func(i, j int) bool {
++		a, b := scores[entries[i].sym], scores[entries[j].sym]
++		return a != b && (b == 0 || a != 0 && a < b)
++	})
++}
++
++func dumpWagoRODataMap(ctxt *Link) {
++	path := os.Getenv("WAGO_LINK_RODATA_MAP")
++	if path == "" {
++		return
++	}
++	out, err := os.Create(path)
++	if err != nil {
++		Exitf("create rodata map: %v", err)
++	}
++	ldr := ctxt.loader
++	for s := loader.Sym(1); s < loader.Sym(ldr.NSym()); s++ {
++		section := ldr.SymSect(s)
++		if section == nil || section.Name != ".rodata" || !ldr.AttrReachable(s) ||
++			!ldr.TopLevelSym(s) || ldr.SymSize(s) == 0 {
++			continue
++		}
++		name := ldr.SymName(s)
++		if _, err := fmt.Fprintf(out, "%x\t%d\t%s\t%q\n", ldr.SymValue(s), ldr.SymSize(s), rodataKey(name), name); err != nil {
++			Exitf("write rodata map: %v", err)
++		}
++	}
++	if err := out.Close(); err != nil {
++		Exitf("close rodata map: %v", err)
++	}
++}
+--- a/src/cmd/link/internal/ld/main.go
++++ b/src/cmd/link/internal/ld/main.go
+@@ -443,6 +443,8 @@
+ 	dwarfcompress(ctxt)
+ 	bench.Start("layout")
+ 	filesize := ctxt.layout(order)
++	dumpWagoTypeMap(ctxt)
++	dumpWagoRODataMap(ctxt)
+ 
+ 	// Write out the output file.
+ 	// It is split into two parts (Asmb and Asmb2). The first
+--- a/src/cmd/link/internal/ld/pcln.go
++++ b/src/cmd/link/internal/ld/pcln.go
+@@ -11,13 +11,21 @@
+ 	"cmd/link/internal/loader"
+ 	"cmd/link/internal/sym"
+ 	"cmp"
++	"crypto/sha256"
++	"flag"
+ 	"fmt"
+ 	"internal/abi"
+ 	"internal/buildcfg"
++	"os"
+ 	"path/filepath"
+ 	"slices"
++	"strconv"
+ 	"strings"
+ )
++
++// Zero keeps the stock layout. One groups PC-value streams by use. Two
++// also packs garbage collector function data ahead of traceback-only data.
++var flagWagoMetadataLayout = flag.Int("wago-metadata-layout", 0, "order runtime PC metadata by use (0, 1, or 2)")
+ 
+ const funcSize = 11 * 4 // funcSize is the size of the _func object in runtime/runtime2.go
+ 
+@@ -477,21 +485,21 @@
+ 	size := int64(1)
+ 
+ 	// Walk the functions, finding offset to store each pcdata.
+-	seen := make(map[loader.Sym]struct{})
+-	saveOffset := func(pcSym loader.Sym) {
+-		if _, ok := seen[pcSym]; !ok {
+-			datSize := ldr.SymSize(pcSym)
+-			if datSize != 0 {
+-				ldr.SetSymValue(pcSym, size)
+-			} else {
+-				// Invalid PC data, record as zero.
+-				ldr.SetSymValue(pcSym, 0)
+-			}
+-			size += datSize
+-			seen[pcSym] = struct{}{}
+-		}
+-	}
+-	var pcsp, pcline, pcfile, pcinline loader.Sym
++	priorities := make(map[loader.Sym]int)
++	var order []loader.Sym
++	save := func(s loader.Sym, priority int) {
++		if previous, ok := priorities[s]; ok {
++			// A deduplicated stream belongs to its hottest use.
++			priorities[s] = min(priority, previous)
++			return
++		}
++		if ldr.SymSize(s) == 0 {
++			ldr.SetSymValue(s, 0)
++			return
++		}
++		priorities[s] = priority
++		order = append(order, s)
++	}
+ 	var pcdata []loader.Sym
+ 	for _, s := range funcs {
+ 		fi := ldr.FuncInfo(s)
+@@ -499,17 +507,85 @@
+ 			continue
+ 		}
+ 		fi.Preload()
+-		pcsp, pcfile, pcline, pcinline, pcdata = ldr.PcdataAuxs(s, pcdata)
+-
+-		pcSyms := []loader.Sym{pcsp, pcfile, pcline}
+-		for _, pcSym := range pcSyms {
+-			saveOffset(pcSym)
+-		}
+-		for _, pcSym := range pcdata {
+-			saveOffset(pcSym)
++		pcsp, pcfile, pcline, pcinline, data := ldr.PcdataAuxs(s, pcdata)
++		pcdata = data
++		save(pcsp, 0)
++		save(pcfile, 3)
++		save(pcline, 3)
++		for i, table := range pcdata {
++			priority := 2
++			if i == abi.PCDATA_UnsafePoint || i == abi.PCDATA_StackMapIndex {
++				priority = 0
++			}
++			save(table, priority)
+ 		}
+ 		if fi.NumInlTree() > 0 {
+-			saveOffset(pcinline)
++			save(pcinline, 1)
++		}
++	}
++	orderPath := os.Getenv("WAGO_LINK_PCTAB_PROFILE")
++	mapPath := os.Getenv("WAGO_LINK_PCTAB_MAP")
++	var keys map[loader.Sym]string
++	if orderPath != "" || mapPath != "" {
++		keys = make(map[loader.Sym]string, len(order))
++		for _, s := range order {
++			keys[s] = fmt.Sprintf("%x", sha256.Sum256(ldr.Data(s)))
++		}
++	}
++	ranks := make(map[string]int)
++	if orderPath != "" {
++		profile, err := os.ReadFile(orderPath)
++		if err != nil {
++			Exitf("read PC-data profile: %v", err)
++		}
++		for _, line := range strings.Split(string(profile), "\n") {
++			if line == "" {
++				continue
++			}
++			field, key, ok := strings.Cut(line, "\t")
++			rank, err := strconv.Atoi(field)
++			if !ok || err != nil || rank < 1 {
++				Exitf("malformed PC-data layout record: %q", line)
++			}
++			ranks[key] = rank
++		}
++	}
++	if *flagWagoMetadataLayout >= 1 {
++		slices.SortStableFunc(order, func(a, b loader.Sym) int {
++			if byKind := cmp.Compare(priorities[a], priorities[b]); byKind != 0 {
++				return byKind
++			}
++			left, right := ranks[keys[a]], ranks[keys[b]]
++			if left == right {
++				return 0
++			}
++			if right == 0 || left != 0 && left < right {
++				return -1
++			}
++			return 1
++		})
++	}
++	var table *os.File
++	if mapPath != "" {
++		var err error
++		table, err = os.Create(mapPath)
++		if err != nil {
++			Exitf("create PC-data map: %v", err)
++		}
++	}
++	for _, s := range order {
++		ldr.SetSymValue(s, size)
++		count := ldr.SymSize(s)
++		if table != nil {
++			if _, err := fmt.Fprintf(table, "%d\t%d\t%d\t%s\n", size, count, priorities[s], keys[s]); err != nil {
++				Exitf("write PC-data map: %v", err)
++			}
++		}
++		size += count
++	}
++	if table != nil {
++		if err := table.Close(); err != nil {
++			Exitf("close PC-data map: %v", err)
+ 		}
+ 	}
+ 
+@@ -520,7 +596,7 @@
+ 	writePctab := func(ctxt *Link, s loader.Sym) {
+ 		ldr := ctxt.loader
+ 		sb := ldr.MakeSymbolUpdater(s)
+-		for sym := range seen {
++		for _, sym := range order {
+ 			sb.SetBytesAt(ldr.SymValue(sym), ldr.Data(sym))
+ 		}
+ 	}
+@@ -533,7 +609,7 @@
+ 	ldr := ctxt.loader
+ 
+ 	// Walk the functions and collect the funcdata.
+-	seen := make(map[loader.Sym]struct{}, len(funcs))
++	priorities := make(map[loader.Sym]int, len(funcs))
+ 	fdSyms := make([]loader.Sym, 0, len(funcs))
+ 	fd := []loader.Sym{}
+ 	for _, s := range funcs {
+@@ -548,13 +624,21 @@
+ 				continue
+ 			}
+ 
+-			if _, ok := seen[fdSym]; !ok {
++			priority := 2
++			switch j {
++			case abi.FUNCDATA_ArgsPointerMaps, abi.FUNCDATA_LocalsPointerMaps, abi.FUNCDATA_StackObjects:
++				priority = 0
++			case abi.FUNCDATA_OpenCodedDeferInfo:
++				priority = 1
++			}
++			if previous, ok := priorities[fdSym]; ok {
++				priorities[fdSym] = min(priority, previous)
++			} else {
+ 				fdSyms = append(fdSyms, fdSym)
+-				seen[fdSym] = struct{}{}
+-			}
+-		}
+-	}
+-	seen = nil
++				priorities[fdSym] = priority
++			}
++		}
++	}
+ 
+ 	// Sort the funcdata in reverse order by alignment
+ 	// to minimize alignment gaps. Use a stable sort
+@@ -567,7 +651,10 @@
+ 		// Remember maximum alignment.
+ 		maxAlign = max(maxAlign, aAlign, bAlign)
+ 
+-		// Negate to sort by decreasing alignment.
++		if *flagWagoMetadataLayout >= 2 && priorities[a] != priorities[b] {
++			return cmp.Compare(priorities[a], priorities[b])
++		}
++		// Negate to sort by decreasing alignment within each group.
+ 		return -cmp.Compare(aAlign, bAlign)
+ 	})
+ 
+@@ -745,11 +832,16 @@
+ 	// value that marks the end of the last function in the binary.
+ 	size := int64(int(state.nfunc)*2*4 + 4)
+ 
+-	// Now find the space for the func objects. We do this in a running manner,
+-	// so that we can find individual starting locations.
+-	for i, s := range funcs {
++	// The PC index remains in text order. Pack the records it points to independently.
++	order := functionRecordOrder(ctxt, funcs)
++	for i := range funcs {
++		slot := i
++		if order != nil {
++			slot = order[i]
++		}
++		s := funcs[slot]
+ 		size = Rnd(size, int64(ctxt.Arch.PtrSize))
+-		startLocations[i] = uint32(size)
++		startLocations[slot] = uint32(size)
+ 		fi := ldr.FuncInfo(s)
+ 		size += funcSize
+ 		if fi.Valid() {
+@@ -766,6 +858,61 @@
+ 	}
+ 
+ 	return size, startLocations
++}
++
++func functionRecordOrder(ctxt *Link, funcs []loader.Sym) []int {
++	path := os.Getenv("WAGO_LINK_FUNCTION_PROFILE")
++	if path == "" || len(funcs) < 2 {
++		return nil
++	}
++	if !ctxt.IsLinux() || ctxt.IsExternal() || ctxt.Arch.Family != sys.ARM64 {
++		Exitf("-wago-function-record-order requires internal Linux ARM64 linking")
++	}
++	content, err := os.ReadFile(path)
++	if err != nil {
++		Exitf("read function record order: %v", err)
++	}
++	ranks := make(map[string]int)
++	for _, line := range strings.Split(string(content), "\n") {
++		name := strings.TrimSpace(line)
++		if name == "" {
++			continue
++		}
++		if ranks[name] != 0 {
++			Exitf("duplicate name %q in function record order", name)
++		}
++		ranks[name] = len(ranks) + 1
++	}
++	if len(ranks) == 0 {
++		Exitf("function record order is empty")
++	}
++	// Keep the last record fixed. This preserves the final record padding and
++	// the size of the entire table when only aligned interior rows move.
++	order := make([]int, len(funcs))
++	weights := make([]int, len(funcs)-1)
++	ldr := ctxt.loader
++	matches := 0
++	for i := range order {
++		order[i] = i
++		if i == len(funcs)-1 {
++			break
++		}
++		s := funcs[i]
++		name := mangleABIName(ctxt, ldr, s, ldr.SymName(s))
++		if rank := ranks[name]; rank != 0 {
++			weights[i] = rank
++			matches++
++		} else {
++			weights[i] = len(ranks) + 1
++		}
++	}
++	if matches == 0 {
++		Exitf("function record order matches no linked functions")
++	}
++	slices.SortStableFunc(order[:len(order)-1], func(a, b int) int {
++		return cmp.Compare(weights[a], weights[b])
++	})
++	return order
+ }
+ 
+ // textOff computes the offset of a text symbol, relative to textStart,

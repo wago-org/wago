@@ -46,7 +46,7 @@ func (f *fn) planScalarGroupSum(words []uint32, counter, temporary Reg) scalarGr
 	}
 	scratch := regNone
 	for _, r := range gpAlloc {
-		if !used.has(r) && f.regUser[r] == nil {
+		if !used.has(r) && f.regUser[r] == nilNodeID {
 			scratch = r
 			break
 		}

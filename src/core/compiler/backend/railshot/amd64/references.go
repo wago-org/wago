@@ -50,13 +50,13 @@ func (f *fn) replaceStorage(e *elem, st storage) {
 		f.s.hasGCRoots = true
 	}
 	if st.typ == mtCustom {
-		st.cold = e.st.cold
+		st.cval = e.st.cval
 	}
 	e.st = st
 	if regallocCheckEnabled {
 		f.checkTrackMemRef(e)
 	}
-	if e.prev != nil && e.next != nil {
+	if e.prev != 0 && e.next != 0 {
 		if st.kind == stMemRef {
 			// A replacement can introduce a guard-backed load inside the
 			// previously checked prefix. Appended values need no reset.

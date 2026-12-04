@@ -110,6 +110,10 @@ func omit(t reflect.Type, field string) bool {
 		switch t.Name() {
 		case "Compiled":
 			return field == "customInstructions" || field == "gcCodeTelemetry" || field == "hasGCCodeTelemetry"
+		case "compilerCodeStage":
+			// Compiled.code already contains the logical image. The original
+			// mapping would become a heap slice that cannot be unmapped.
+			return field == "codeStaging"
 		case "compiledCodeCache":
 			return field == "profileCacheState" || field == "standaloneCodeProfile" ||
 				field == "mu" || field == "mem" || field == "base" || field == "refs" || field == "closed" || field == "sealed"

@@ -9,10 +9,15 @@
 
 package riscv64
 
-import "github.com/wago-org/wago/src/core/compiler/wasm"
+import (
+	"github.com/wago-org/wago/src/core/compiler/wasm"
+	coreruntime "github.com/wago-org/wago/src/core/runtime"
+)
 
-func atomicHelperSlots(*wasm.Module) int { return 0 }
+func atomicHelperSlots(*wasm.Module, *wasm.ValidatedModuleAnalysis) int { return 0 }
 
-func appendAtomicHelpers(code []byte, _ []directCall) ([]byte, uint8, error) { return code, 0, nil }
+func appendAtomicHelpers(_ *coreruntime.CodeBuffer, code []byte, _ []directCall) ([]byte, uint8, error) {
+	return code, 0, nil
+}
 
 func moduleThreadedMemory(*wasm.Module) bool { return false }

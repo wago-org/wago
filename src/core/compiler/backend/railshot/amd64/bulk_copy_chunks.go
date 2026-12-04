@@ -93,8 +93,8 @@ func (f *fn) emitFixedBulkCopy(n int, dstMemory, srcMemory uint32) bool {
 	if count == nil || !count.isValue() {
 		return false
 	}
-	src := count.prev
-	dst := src.prev
+	src := f.s.prev(count)
+	dst := f.s.prev(src)
 	if !src.isValue() || !dst.isValue() || src.st.kind != stConst || dst.st.kind != stConst {
 		return false
 	}

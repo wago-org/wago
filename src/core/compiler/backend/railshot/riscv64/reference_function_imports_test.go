@@ -21,6 +21,48 @@ func referenceImportsDecode(t *testing.T, vector, tails, wide bool) *wasm.Module
 	return m
 }
 
+func TestProductionDynamicAdmissionConsumesMatchingValidation(t *testing.T) {
+	decode := func(body []byte) *wasm.Module {
+		t.Helper()
+		module := wasmtest.Module(
+			wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType(nil, nil))),
+			wasmtest.Section(3, []byte{1, 0}),
+			wasmtest.Section(10, wasmtest.Vec(wasmtest.Code(body))),
+		)
+		m, err := wasm.DecodeModule(module)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	validate := func(m *wasm.Module) *wasm.ValidatedModuleAnalysis {
+		t.Helper()
+		var analysis wasm.ValidatedModuleAnalysis
+		if err := wasm.ValidateModuleWithAnalysis(m, wasm.ValidationFeatures{}, 1, wasm.ValidationLimits{}, &analysis); err != nil {
+			t.Fatal(err)
+		}
+		if !analysis.ValidFor(m) {
+			t.Fatal("expected byte-backed validation facts")
+		}
+		return &analysis
+	}
+	numeric := decode([]byte{0x41, 0x15, 0x1a, 0x0b})
+	numericProof := validate(numeric)
+	if tails, indirect, calls, control, err := admitProductionDynamicTails(numeric, numericProof, false, false, false, false); err != nil || tails || indirect || calls || control {
+		t.Fatalf("numeric body reported dynamic control: %t %t %t %t %v", tails, indirect, calls, control, err)
+	}
+	reference := decode([]byte{0xd0, 0x70, 0xd4, 0x1a, 0x0b})
+	referenceProof := validate(reference)
+	for _, proof := range []*wasm.ValidatedModuleAnalysis{nil, numericProof, referenceProof} {
+		if _, _, _, _, err := admitProductionDynamicTails(reference, proof, false, false, false, false); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("reference control bypassed admission: %v", err)
+		}
+	}
+	if _, _, _, control, err := admitProductionDynamicTails(reference, referenceProof, true, false, false, false); err != nil || !control {
+		t.Fatalf("reference control lost its witness: %t %v", control, err)
+	}
+}
+
 func TestReferenceFunctionImportsSource(t *testing.T) {
 	for _, vector := range []bool{false, true} {
 		for _, tails := range []bool{false, true} {
@@ -166,7 +208,7 @@ func TestReferenceFunctionImportsStagingRechecks(t *testing.T) {
 			if err != nil {
 				t.Fatal("real imported private compilation", err)
 			}
-			_, _, _, control, err := admitProductionControlTransfers(m, true, false, false, true)
+			_, _, _, control, err := admitProductionDynamicTails(m, nil, true, false, false, true)
 			if err != nil {
 				t.Fatal(err)
 			}

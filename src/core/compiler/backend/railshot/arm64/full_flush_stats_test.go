@@ -25,7 +25,7 @@ func TestFullFlushRootStatsAcrossStagingPaths(t *testing.T) {
 			stats := &CodegenStats{}
 			f := fn{a: &encoder.Asm{}, s: newStack(), stats: stats, globalCellReg: regNone}
 			f.pushValue(storage{kind: stConst, typ: mtI64, cval: 53})
-			f.pushValue(storage{kind: stSlot, typ: mtI32, slot: uint32(tc.source)})
+			f.pushValue(storage{kind: stSlot, typ: mtI32, aux: uint32(tc.source)})
 			if tc.deferred {
 				f.pushUnOp(opClz, mtI32)
 			}

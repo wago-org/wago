@@ -616,7 +616,7 @@ func sourceMemoryInstruction(kind InstrKind) bool {
 	if kind >= numInstrKinds {
 		return false
 	}
-	if e := scalarOpEffect(kind); e.cat == effLoad || e.cat == effStore {
+	if e := opEffectFor(kind); e.cat == effLoad || e.cat == effStore {
 		return true
 	}
 	if buildfeatures.SIMD != 0 {
@@ -652,7 +652,7 @@ func (b *sourceLedgerBuilder) signature(in *Instruction, ft *CompType) (inputs, 
 			return
 		}
 	}
-	switch scalarOpEffect(in.Kind).cat {
+	switch opEffectFor(in.Kind).cat {
 	case effUnary, effTest, effConv, effLoad:
 		return 1, 1, false, true
 	case effBinary, effCompare:

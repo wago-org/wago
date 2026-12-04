@@ -1219,9 +1219,9 @@ func (f *fn) inlineCall(t *inlineTarget, caller *wasm.Reader) error {
 	start := f.a.Len()
 	if t.isI32AddParams() {
 		right := f.s.back()
-		left := baseOfValentBlock(right).prev
+		left := f.s.prev(f.s.baseOfValentBlock(right))
 		if right.isValue() && right.st.kind == stConst || left.isValue() && left.st.kind == stConst {
-			if !treeReorderSafe(left) || !treeReorderSafe(right) {
+			if !f.s.treeReorderSafe(left) || !f.s.treeReorderSafe(right) {
 				f.materializeTrapsBefore(f.s.head)
 			}
 			if profileEnabled && f.stats != nil && f.stats.RecordSources {
@@ -1235,7 +1235,7 @@ func (f *fn) inlineCall(t *inlineTarget, caller *wasm.Reader) error {
 		}
 	}
 	if t.isI32AddConst() {
-		if !treeReorderSafe(f.s.back()) {
+		if !f.s.treeReorderSafe(f.s.back()) {
 			f.materializeTrapsBefore(f.s.head)
 		}
 		if profileEnabled && f.stats != nil && f.stats.RecordSources {
@@ -1346,10 +1346,10 @@ func (f *fn) forwardTinyReferenceParam(t *inlineTarget) bool {
 	argument := f.s.back()
 	if argument == nil || !argument.isValue() ||
 		(argument.st.kind != stLocalRef && argument.st.kind != stLocalReg) ||
-		int(argument.st.idx) >= f.nLocals || argument.st.typ != mtI64 {
+		int(argument.st.aux) >= f.nLocals || argument.st.typ != mtI64 {
 		return false
 	}
-	f.inlineForward[0] = argument.st.idx
+	f.inlineForward[0] = argument.st.aux
 	f.inlineForwardN = 1
 	f.erase(argument)
 	f.stats.peep("inline-reference-param-forward")
@@ -1371,11 +1371,11 @@ func (f *fn) forwardIntegerParams(t *inlineTarget) bool {
 	e := f.s.back()
 	for i := params - 1; i >= 0; i-- {
 		if e == nil || e == f.s.head || !e.isValue() || (e.st.kind != stLocalRef && e.st.kind != stLocalReg) ||
-			int(e.st.idx) >= f.nLocals || e.st.typ != localTypes[i] || f.localType[e.st.idx] != localTypes[i] {
+			int(e.st.aux) >= f.nLocals || e.st.typ != localTypes[i] || f.localType[e.st.aux] != localTypes[i] {
 			return false
 		}
-		sources[i] = e.st.idx
-		e = e.prev
+		sources[i] = e.st.aux
+		e = f.s.prev(e)
 	}
 	for range params {
 		f.erase(f.s.back())
@@ -1650,14 +1650,14 @@ func (f *fn) realizeInlineRange(lo, hi int) {
 		return
 	}
 	inRange := func(idx int) bool { return idx >= lo && idx < hi }
-	for e := f.s.head.next; e != f.s.head; {
-		next := e.next
+	for e := f.s.next(f.s.head); e != f.s.head; {
+		next := f.s.next(e)
 		switch {
 		case e.isValue() && (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && inRange(e.st.index()):
 			f.materializeByType(e)
 		case e.isValue() && e.st.kind == stMemRef && inRange(e.st.memBorrow()):
 			f.materializeByType(e)
-		case e.isDeferred() && subtreeRefsLocalRange(e, lo, hi):
+		case e.isDeferred() && f.s.subtreeRefsLocalRange(e, lo, hi):
 			f.condense(e, regNone)
 		}
 		e = next
@@ -1666,7 +1666,7 @@ func (f *fn) realizeInlineRange(lo, hi int) {
 
 // subtreeRefsLocalRange reports whether the valent block rooted at e reads any
 // local in [lo, hi).
-func subtreeRefsLocalRange(e *elem, lo, hi int) bool {
+func (s *stack) subtreeRefsLocalRange(e *elem, lo, hi int) bool {
 	if e == nil {
 		return false
 	}
@@ -1674,7 +1674,7 @@ func subtreeRefsLocalRange(e *elem, lo, hi int) bool {
 		return (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.index() >= lo && e.st.index() < hi
 	}
 	if e.isDeferred() {
-		return subtreeRefsLocalRange(e.arg0, lo, hi) || subtreeRefsLocalRange(e.arg1, lo, hi)
+		return s.subtreeRefsLocalRange(s.child0(e), lo, hi) || s.subtreeRefsLocalRange(s.child1(e), lo, hi)
 	}
 	return false
 }

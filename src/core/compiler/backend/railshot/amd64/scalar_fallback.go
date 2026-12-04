@@ -22,6 +22,6 @@ import (
 var sharedScalarEnabled = false
 
 func (f *fn) admitScalar(*wasm.Func) shared.ScalarSummary { return shared.ScalarSummary{} }
-func (f *fn) scalarBody(*wasm.Func) error {
+func (f *fn) scalarBody() error {
 	return fmt.Errorf("amd64: shared scalar pilot is unavailable in TinyGo or profiling builds")
 }

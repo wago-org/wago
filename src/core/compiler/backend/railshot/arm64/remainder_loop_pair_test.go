@@ -58,7 +58,7 @@ func TestRemainderPairRejectsUnsafeShapes(t *testing.T) {
 		func(f *fn, w []uint32) { f.pinnedLocalMask = f.pinnedLocalMask.add(X9) },
 		func(f *fn, w []uint32) { f.pinned = f.pinned.add(X9) },
 		func(f *fn, w []uint32) { f.reserved = f.reserved.add(X9) },
-		func(f *fn, w []uint32) { f.regUser[X9] = &elem{} },
+		func(f *fn, w []uint32) { f.regUser[X9] = sentinelNodeID },
 	} {
 		f := gpClassEmitter()
 		f.pinnedLocalMask = maskOf(X1, X2, X3, X5)

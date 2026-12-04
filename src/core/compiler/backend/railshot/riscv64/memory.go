@@ -42,6 +42,7 @@ type moduleState struct {
 	referenceDirectoryAdmitted bool // immutable module directory checked by the first integer fallback
 	sourceFunctions            *sourceFunctionTypeDirectory
 	production                 bool
+	integerSourceLimit         int
 	publicReferences           bool
 	publicReferenceStores      bool
 	exceptionModule            *wasm.Module
