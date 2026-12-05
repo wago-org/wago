@@ -25,7 +25,11 @@ func callNative(c *Compiled, eng *wruntime.Engine, jm *wruntime.JobMemory, refre
 		return err
 	}
 	if c.boundsMode != BoundsChecksSignalsBased && preparedCallEnabled {
-		return eng.CallPrepared(entry, serArgs, jm.LinMemBase(), trap, results)
+		err := eng.CallPrepared(entry, serArgs, jm.LinMemBase(), trap, results)
+		if exceptionHandlingForImage && err != nil {
+			jm.ClearEHHandler()
+		}
+		return err
 	}
 	if guardedMemoryForImage && c.boundsMode == BoundsChecksSignalsBased {
 		return eng.CallGuarded(entry, serArgs, jm.LinMemBase(), trap, results, jm)
