@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && amd64 && wago_guardpage
+//go:build linux && amd64 && (wago_guardpage || (!tinygo && !wago_target_tinygo && !wago_no_guardpage))
 
 package runtime
 
@@ -67,11 +67,14 @@ type guardRegion struct {
 const maxGuardRegions = 256
 
 var (
-	guardRegions               [maxGuardRegions]guardRegion // scanned locklessly by the handler
-	guardRegionMu              sync.Mutex                   // serialises registry mutation only
-	guardTrapExitHandlerJumpPC uintptr                      // entry of nativeTrapExitHandlerJump
-	guardOldSEGVHandler        uintptr                      // previous SIGSEGV handler
-	guardOldBUSHandler         uintptr                      // previous SIGBUS handler
+	guardRegions  [maxGuardRegions]guardRegion // scanned locklessly by the handler
+	guardRegionMu sync.Mutex                   // serialises registry mutation only
+	//lint:ignore U1000 Read by the signal-handler assembly.
+	guardTrapExitHandlerJumpPC uintptr // entry of nativeTrapExitHandlerJump
+	//lint:ignore U1000 Read by the signal-handler assembly.
+	guardOldSEGVHandler uintptr // previous SIGSEGV handler
+	//lint:ignore U1000 Read by the signal-handler assembly.
+	guardOldBUSHandler uintptr // previous SIGBUS handler
 
 	guardMu        sync.Mutex
 	guardInstalled bool
@@ -127,6 +130,8 @@ func init() {
 }
 
 // nativeTrapExitHandlerJump is a signal-rewrite landing pad. Never called from Go.
+//
+//lint:ignore U1000 Its address is taken by assembly.
 func nativeTrapExitHandlerJump()
 
 // asm symbol-address getters (raw ABI0 entry points for the kernel/sigaction).
@@ -136,7 +141,11 @@ func addrNativeTrapExitHandlerJump() uintptr
 
 // guardSigHandler / guardSigRestorer are implemented in sigtrap_amd64.s and are
 // only ever invoked by the kernel as a signal handler / restorer.
+//
+//lint:ignore U1000 Its address is taken by assembly.
 func guardSigHandler()
+
+//lint:ignore U1000 Its address is taken by assembly.
 func guardSigRestorer()
 
 // kernelSigaction is the raw struct sigaction the kernel's rt_sigaction expects

@@ -548,6 +548,7 @@ func TestAdditionalSIMDEncodings(t *testing.T) {
 		{"subsd", func(a *Asm) { a.FSub(0, 1, true) }, []byte{0xf2, 0x0f, 0x5c, 0xc1}},
 		{"movss", func(a *Asm) { a.FMov(0, 1, false) }, []byte{0xf3, 0x0f, 0x10, 0xc1}},
 		{"vdivsd", func(a *Asm) { a.VFDiv(0, 1, 2, true) }, []byte{0xc4, 0xe1, 0x73, 0x5e, 0xc2}},
+		{"vfmadd231sd", func(a *Asm) { a.VFMAdd231SD(0, 1, 3) }, []byte{0xc4, 0xe2, 0xf1, 0xb9, 0xc3}},
 		{"vsqrtsd", func(a *Asm) { a.VFSqrt(0, 1, 2, true) }, []byte{0xc4, 0xe1, 0x73, 0x51, 0xc2}},
 		{"vcvtdq2ps", func(a *Asm) { a.Vcvtdq2ps(0, 1) }, []byte{0xc4, 0xe1, 0x78, 0x5b, 0xc1}},
 		{"vcvtdq2pd", func(a *Asm) { a.Vcvtdq2pd(0, 1) }, []byte{0xc4, 0xe1, 0x7a, 0xe6, 0xc1}},

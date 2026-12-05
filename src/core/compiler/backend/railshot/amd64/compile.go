@@ -467,6 +467,11 @@ type fn struct {
 	canonicalI32Uses        uint8  // saturated eligible uses; first two retain conservative code
 	hasJumpTableData        bool   // typed embedded data is remapped, but branches retain fixed widths
 
+	// A bounded tee value stays valid until its local changes or control merges.
+	// The one-based local index makes zero the empty state.
+	minBoundLocal   uint32
+	minBoundMaximum uint32
+
 	// memSizeReg caches the ordinary linear-memory size in bytes, or the stable
 	// backing base for shared memory when shared-memory-base is enabled, in a
 	// dedicated register for the whole module (WARP's REGS::memSize, which reserves
@@ -898,10 +903,11 @@ type scratch struct {
 
 	amd64Features         shared.AMD64Features
 	usedAMD64Features     shared.AMD64Features
-	stack                 *stack     // the valent-block operand stack
-	stackCap              int        // deferred initial reservation for function-level fallback
-	mappedOperands        bool       // amortize mapping setup across a nontrivial module
-	taskDirectCalls       bool       // local direct calls cannot yield to a TinyGo task
+	stack                 *stack // the valent-block operand stack
+	stackCap              int    // deferred initial reservation for function-level fallback
+	mappedOperands        bool   // amortize mapping setup across a nontrivial module
+	taskDirectCalls       bool   // local direct calls cannot yield to a TinyGo task
+	guardVectorCache      bool
 	controlCap            int        // target control frames, reserved with the first fallback
 	asm                   *amd64.Asm // the x86-64 encoder byte buffer
 	directPrepared        bool
@@ -1155,7 +1161,8 @@ const (
 // the same one-pass bytecode hints. Parallel workers grow independently so one
 // deeply nested function does not multiply its pointer-rich backing by every
 // worker. Zero preserves lazy allocation for straight-line, incomplete,
-// AST-only, or unusually deep modules; append remains the correctness fallback.
+// or AST-only modules; deeply nested modules use a bounded initial capacity.
+// Append remains the correctness fallback.
 func moduleControlFrameCap(m *wasm.Module, hints []funcHints) int {
 	if len(hints) != len(m.Code) {
 		return 0
@@ -1166,10 +1173,10 @@ func moduleControlFrameCap(m *wasm.Module, hints []funcHints) int {
 			maxDepth = depth
 		}
 	}
-	if maxDepth == 0 || maxDepth >= maxHintedControlFrames {
+	if maxDepth == 0 {
 		return 0
 	}
-	return maxDepth + 1 // implicit function frame
+	return min(maxDepth+1, maxHintedControlFrames) // includes the implicit function frame
 }
 
 func workerControlFrameCap(m *wasm.Module, hints []funcHints) int {
@@ -2079,6 +2086,10 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 	codeCap := moduleCodeCapacityAMD64(totalBody, n, policy)
 	moduleTypes := buildModuleTypeCache(m, totalBody)
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
+	guardVectorCache := false
+	if guardMode && guardVectorCacheEnabled && !profileEnabled && !opts.Interruptible && opts.GCFrameRoots == nil && len(opts.Codegen.Module.GCTypeLayouts) == 0 && len(opts.CustomInstructions) == 0 {
+		guardVectorCache = moduleNeedsGuardVectorCache(m, allHints, classifier, opts.AMD64Features)
+	}
 	// Serial compilation writes directly into a demand-paged RW image. Only
 	// emitted pages become resident; the public owner seals the same image at
 	// first activation. Parallel compilation retains its worker arenas and join.
@@ -2091,6 +2102,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.mappedOperands = shouldMapOperands(totalBody)
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints)
 		sc.amd64Features = opts.AMD64Features
+		sc.guardVectorCache = guardVectorCache
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
 		sc.policy = policy
 		sc.classifier = classifier
@@ -2317,7 +2329,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		return compiled, nil
 	}
 
-	return compileModuleParallel(m, opts, workers, codeCap, totalBody, entry, internalEntry, relocs, literalOffsets, allHints, hintSidecar, immutableTables, modGlobals, hostAdapters, referenceWrapperTargets, inlineTargets, moduleTypes, policy, ms, guardMode, boundsFacts, moduleHasSIMD, importedFuncs)
+	return compileModuleParallel(m, opts, workers, codeCap, totalBody, entry, internalEntry, relocs, literalOffsets, allHints, hintSidecar, immutableTables, modGlobals, hostAdapters, referenceWrapperTargets, inlineTargets, moduleTypes, policy, ms, guardMode, boundsFacts, moduleHasSIMD, guardVectorCache, importedFuncs)
 }
 
 // Parallel workers reserve only the small common local range. A rare large
@@ -2341,7 +2353,7 @@ func serialLocalScratchCapacity(allHints []funcHints, inlineTargets inlineTarget
 
 // compileModuleParallel is split from CompileModuleWith so the goroutine closure
 // and its captured state cannot escape into or add allocations to the serial path.
-func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap, totalBody int, entry, internalEntry []int, relocs [][]callReloc, literalOffsets []uint32, allHints []funcHints, hintSidecar funcHintSidecar, immutableTables []immutableTableHint, modGlobals []moduleGlobalPin, hostAdapters, referenceWrapperTargets []bool, inlineTargets inlineTargetTable, moduleTypes moduleTypeCache, policy CodegenPolicy, ms *ModuleStats, guardMode, boundsFacts, moduleHasSIMD bool, importedFuncs int) (*amd64.CompiledModule, error) {
+func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap, totalBody int, entry, internalEntry []int, relocs [][]callReloc, literalOffsets []uint32, allHints []funcHints, hintSidecar funcHintSidecar, immutableTables []immutableTableHint, modGlobals []moduleGlobalPin, hostAdapters, referenceWrapperTargets []bool, inlineTargets inlineTargetTable, moduleTypes moduleTypeCache, policy CodegenPolicy, ms *ModuleStats, guardMode, boundsFacts, moduleHasSIMD, guardVectorCache bool, importedFuncs int) (*amd64.CompiledModule, error) {
 	n := len(m.Code)
 	// Parallel codegen starts only after every module-wide decision is complete.
 	// Each function has a deterministic stats destination, and each worker owns all
@@ -2373,6 +2385,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 			shared.PrepareSourceWorker(&states[i].scratch.scalar, i, workers)
 		}
 		states[i].scratch.amd64Features = opts.AMD64Features
+		states[i].scratch.guardVectorCache = guardVectorCache
 		states[i].scratch.asm.BitCountState = opts.BitCountFeatures & 0x07
 		states[i].scratch.policy = policy
 		states[i].scratch.classifier = classifier
@@ -3889,7 +3902,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.gcTypeSubtypingRefTest = gcTypeSubtypingRefTest
 	f.gcStructHelpers = gcStructHelpers
 	f.gcArrayHelpers = gcArrayHelpers
-	if f.threadedMemory0 && buildfeatures.Threads != 0 && f.opt(optSharedMemoryBase) || !guardMode && len(m.Memories) > 0 {
+	if f.threadedMemory0 && buildfeatures.Threads != 0 && f.opt(optSharedMemoryBase) || (!guardMode || sc.guardVectorCache) && len(m.Memories) > 0 {
 		f.memSizeReg = R15 // explicit bounds: R15 = memBytes for the whole module
 	}
 	if cap(f.localType) < nLocals {

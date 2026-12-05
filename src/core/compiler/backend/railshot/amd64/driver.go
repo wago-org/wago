@@ -1514,6 +1514,21 @@ func (f *fn) v128TeeOverwritten(r *wasm.Reader, x int) bool {
 }
 
 func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
+	// Capture the bound before materialization destroys a masked index tree.
+	var bound uint64 = ^uint64(0)
+	if teeMinimumRangeEnabled && tee && reader != nil && f.localType[x] == mtI32 && !f.guardMode &&
+		!f.moduleEH && f.localBase == 0 && f.gcFrameRoots == nil && len(f.customInstructions) == 0 {
+		if op, ok := reader.Peek(); ok && op == 0x28 {
+			bound, _ = f.s.unsignedAddressMaximum(f.s.back(), false, 32)
+		}
+	}
+	f.setLocalValue(reader, x, tee)
+	if bound <= 65535 {
+		f.minBoundLocal, f.minBoundMaximum = uint32(x)+1, uint32(bound)
+	}
+}
+
+func (f *fn) setLocalValue(reader *wasm.Reader, x int, tee bool) {
 	f.invalidateGCLocalTypeFact(x)
 	if buildfeatures.TailCall != 0 {
 		f.inlineTailConstantSet(x)

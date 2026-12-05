@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build (darwin && arm64 && !tinygo && !wago_target_tinygo) || (wago_guardpage && (((linux || darwin || windows) && (amd64 || arm64)) || (linux && riscv64 && !tinygo && !wago_target_tinygo)))
+//go:build (darwin && arm64 && !tinygo && !wago_target_tinygo) || (linux && amd64 && !tinygo && !wago_target_tinygo && !wago_no_guardpage) || (wago_guardpage && (((linux || darwin || windows) && (amd64 || arm64)) || (linux && riscv64 && !tinygo && !wago_target_tinygo)))
 
 package wago
 
@@ -25,7 +25,11 @@ func callNative(c *Compiled, eng *wruntime.Engine, jm *wruntime.JobMemory, refre
 		return err
 	}
 	if c.boundsMode != BoundsChecksSignalsBased && preparedCallEnabled {
-		return eng.CallPrepared(entry, serArgs, jm.LinMemBase(), trap, results)
+		err := eng.CallPrepared(entry, serArgs, jm.LinMemBase(), trap, results)
+		if exceptionHandlingForImage && err != nil {
+			jm.ClearEHHandler()
+		}
+		return err
 	}
 	if guardedMemoryForImage && c.boundsMode == BoundsChecksSignalsBased {
 		return eng.CallGuarded(entry, serArgs, jm.LinMemBase(), trap, results, jm)

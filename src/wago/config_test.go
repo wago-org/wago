@@ -987,3 +987,25 @@ func TestConfigWithFeatures(t *testing.T) {
 		t.Fatal("WithFeatures should replace, not add to, the set")
 	}
 }
+
+func TestThreadsSelectDefaultBoundsChecks(t *testing.T) {
+	t.Setenv("WAGO_BOUNDS", "")
+	base := NewRuntimeConfig()
+	threads := base.WithFeature(CoreFeatureThreads, true)
+	if threads.BoundsChecks() != BoundsChecksExplicit {
+		t.Fatalf("threads default bounds = %v, want explicit", threads.BoundsChecks())
+	}
+	if got := threads.WithFeature(CoreFeatureThreads, false).BoundsChecks(); got != base.BoundsChecks() {
+		t.Fatalf("bounds after disabling threads = %v, want %v", got, base.BoundsChecks())
+	}
+	if got := base.WithCoreFeatures(base.CoreFeatures() | CoreFeatureThreads).BoundsChecks(); got != BoundsChecksExplicit {
+		t.Fatalf("threads via feature set bounds = %v, want explicit", got)
+	}
+	if got := base.WithBoundsChecks(BoundsChecksSignalsBased).WithFeature(CoreFeatureThreads, true).BoundsChecks(); got != BoundsChecksSignalsBased {
+		t.Fatalf("explicit signals choice changed to %v", got)
+	}
+	t.Setenv("WAGO_BOUNDS", "signals")
+	if got := NewRuntimeConfig().WithFeature(CoreFeatureThreads, true).BoundsChecks(); got != BoundsChecksSignalsBased {
+		t.Fatalf("environment signals choice changed to %v", got)
+	}
+}

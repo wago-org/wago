@@ -211,15 +211,15 @@ func FeatureInfoByName(name string) (FeatureInfo, bool) {
 type BoundsCheckMode int
 
 const (
-	// BoundsChecksExplicit emits an inline bounds check on every access. The
-	// default; needs no signal handler.
+	// BoundsChecksExplicit emits an inline bounds check on every access and needs
+	// no signal handler.
 	BoundsChecksExplicit BoundsCheckMode = iota
 	// BoundsChecksSignalsBased elides eligible memory-0 memory32 checks and relies
 	// on a guard-page mapping plus a SIGSEGV/SIGBUS handler. Indexed nonzero
 	// memories and memory64 retain
 	// explicit checks. The mode is faster on memory-heavy code, but installs
-	// process-wide signal handlers. Support is built in on Darwin ARM64 (except TinyGo) and is
-	// otherwise enabled with the `wago_guardpage` build tag.
+	// process-wide signal handlers. Support is built in on Darwin ARM64 and Linux
+	// AMD64 (except TinyGo), and otherwise enabled with the `wago_guardpage` tag.
 	BoundsChecksSignalsBased
 )
 
@@ -253,6 +253,7 @@ type RuntimeConfig struct {
 	maxModuleBytes           uint64
 	maxNativeCodeBytes       uint64
 	boundsChecks             BoundsCheckMode
+	boundsChecksSet          bool
 	noDeferBounds            bool   // disable skipping of provably-redundant bounds checks (default: enabled)
 	functionWorkers          int    // function validation/codegen: 0 adaptive; 1 serial; >1 forced maximum
 	nativeStackBytes         uint64 // per-Engine foreign execution stack capacity
@@ -293,19 +294,24 @@ const (
 // NewRuntimeConfig returns the default configuration: wago's selected feature
 // set for this build, serial function validation/codegen, independent-instance execution, and
 // the fastest available bounds-check mode — signals-based (guard-page) on
-// Darwin ARM64 (except TinyGo) or when built with -tags wago_guardpage,
-// explicit otherwise.
+// Darwin ARM64 and Linux AMD64 (except TinyGo), or when built with
+// -tags wago_guardpage, explicit otherwise. The wago_no_guardpage build tag
+// disables the built-in Linux AMD64 guard-page runtime.
+// Enabling threads selects explicit checks unless a mode was chosen explicitly.
 // WAGO_BOUNDS overrides either way ("explicit" / "signals").
 func NewRuntimeConfig() *RuntimeConfig {
 	bounds := BoundsChecksExplicit
 	if guardPageBuilt {
 		bounds = BoundsChecksSignalsBased
 	}
+	boundsSet := false
 	switch strings.ToLower(os.Getenv("WAGO_BOUNDS")) {
 	case "signals", "signal", "guard", "guardpage", "guard-page":
 		bounds = BoundsChecksSignalsBased
+		boundsSet = true
 	case "explicit", "inline":
 		bounds = BoundsChecksExplicit
+		boundsSet = true
 	}
 	config := &RuntimeConfig{
 		features:             defaultCoreFeatures(),
@@ -315,6 +321,7 @@ func NewRuntimeConfig() *RuntimeConfig {
 		maxFunctionLocals:    DefaultMaxFunctionLocals,
 		maxMemoriesPerModule: DefaultMaxMemoriesPerModule,
 		boundsChecks:         bounds,
+		boundsChecksSet:      boundsSet,
 		functionWorkers:      1,
 		nativeStackBytes:     DefaultNativeStackBytes,
 		independentInstances: true,
@@ -327,6 +334,7 @@ func NewRuntimeConfig() *RuntimeConfig {
 func (c *RuntimeConfig) WithCoreFeatures(features CoreFeatures) *RuntimeConfig {
 	n := *c
 	n.features = features
+	n.selectDefaultBoundsChecks()
 	return &n
 }
 
@@ -386,7 +394,20 @@ func (c *RuntimeConfig) WithFeature(feature CoreFeatures, enabled bool) *Runtime
 	if !enabled && feature.IsEnabled(CoreFeatureExtendedConst) {
 		n.features &^= CoreFeatureExtendedConstExpressions
 	}
+	n.selectDefaultBoundsChecks()
 	return &n
+}
+
+// selectDefaultBoundsChecks keeps shared-memory configurations usable without
+// overriding an explicit choice made through the API or environment.
+func (c *RuntimeConfig) selectDefaultBoundsChecks() {
+	if c.boundsChecksSet {
+		return
+	}
+	c.boundsChecks = BoundsChecksExplicit
+	if guardPageBuilt && !c.features.IsEnabled(CoreFeatureThreads) {
+		c.boundsChecks = BoundsChecksSignalsBased
+	}
 }
 
 // WithGCCodeTelemetry enables code-neutral WasmGC native-byte attribution on
@@ -502,11 +523,12 @@ func (c *RuntimeConfig) WithMaxMemoriesPerModule(memories uint32) *RuntimeConfig
 }
 
 // WithBoundsChecks selects the linear-memory bounds-check strategy (wago
-// extension). BoundsChecksSignalsBased is built in on Darwin ARM64 (except TinyGo) and requires
-// the wago_guardpage build tag on other supported targets.
+// extension). BoundsChecksSignalsBased is built in on Darwin ARM64 and Linux
+// AMD64 (except TinyGo) and requires wago_guardpage on other supported targets.
 func (c *RuntimeConfig) WithBoundsChecks(mode BoundsCheckMode) *RuntimeConfig {
 	n := *c
 	n.boundsChecks = mode
+	n.boundsChecksSet = true
 	return &n
 }
 
@@ -741,8 +763,8 @@ func SupportedFeatures() CoreFeatures {
 var errNativeCPUFeatures = errors.New("wago: native CPU capability detection failed")
 
 // GuardPageSupported reports whether this binary supports guard-page
-// (signals-based) bounds checks. Support is built in on Darwin ARM64 (except TinyGo) and is
-// enabled by -tags wago_guardpage on other supported targets. Use it to pick a
+// (signals-based) bounds checks. Support is built in on Darwin ARM64 and Linux
+// AMD64 (except TinyGo), and enabled by wago_guardpage on other targets. Use it to pick a
 // bounds-check mode at runtime without a hard failure.
 func GuardPageSupported() bool { return guardPageBuilt }
 
@@ -752,7 +774,7 @@ func GuardPageSupported() bool { return guardPageBuilt }
 type GuardPageUnavailableError struct{}
 
 func (*GuardPageUnavailableError) Error() string {
-	return "wago: signals-based bounds checks require Darwin ARM64 (non-TinyGo) or a binary built with -tags wago_guardpage"
+	return "wago: signals-based bounds checks require supported built-in guard pages or a binary built with -tags wago_guardpage"
 }
 
 // IsGuardPageUnavailable reports whether err is a *GuardPageUnavailableError —

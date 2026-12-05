@@ -490,6 +490,16 @@ func (f *fn) fbin(memOp byte, f64 bool) {
 func (f *fn) fbinInto(dst Reg, memOp byte, f64 bool) {
 	b := f.popValue()
 	a := f.popValue()
+	if hi, lo, ok := f.constantFloatDivision(memOp, f64, b); ok {
+		src, owned := f.operandRegF(a)
+		f.fpinned = f.fpinned.add(src)
+		f.emitConstantFloatDivision(dst, src, uint64(b.st.cval), hi, lo)
+		f.fpinned = f.fpinned.remove(src)
+		if owned && dst != src {
+			f.releaseF(src)
+		}
+		return
+	}
 	if commuteFMemEnabled && fMemCommutable(memOp) && f.foldFloatMem(a, f64) && !f.foldFloatMem(b, f64) {
 		a, b = b, a
 		f.stats.peep("fcommute_mem")

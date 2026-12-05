@@ -278,7 +278,16 @@ func (j *JobMemory) currentBytesCell() *uint64 {
 // CurrentPages and MaxPages expose the native size caches for exact import
 // matching and indexed-memory directory construction.
 func (j *JobMemory) CurrentPages() uint32 { return uint32(j.curBytes() >> 16) }
-func (j *JobMemory) MaxPages() uint32     { return j.getU32(offMaxLinMemPages) }
+
+func (j *JobMemory) MaxPages() uint32 {
+	if j.reserveBase != 0 {
+		// Guarded host views can grow by replacing j.mem's slice header. The
+		// reservation and its basedata address stay stable across shared growth.
+		cell := offHeapPointer(j.reserveBase + uintptr(j.linOff) - uintptr(offMaxLinMemPages))
+		return binary.LittleEndian.Uint32(unsafe.Slice((*byte)(cell), 4))
+	}
+	return j.getU32(offMaxLinMemPages)
+}
 
 // GrowShared grows a shared memory while its owner holds the memory mutex.
 // Commit guarded pages before publishing their extent; a failed commit leaves
