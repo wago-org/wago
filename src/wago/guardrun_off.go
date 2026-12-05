@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build !(darwin && arm64 && !tinygo && !wago_target_tinygo) && (!wago_guardpage || !(((linux || darwin || windows) && (amd64 || arm64)) || (linux && riscv64 && !tinygo && !wago_target_tinygo)))
+//go:build !(darwin && arm64 && !tinygo && !wago_target_tinygo) && !(linux && amd64 && !tinygo && !wago_target_tinygo && !wago_no_guardpage) && (!wago_guardpage || !(((linux || darwin || windows) && (amd64 || arm64)) || (linux && riscv64 && !tinygo && !wago_target_tinygo)))
 
 package wago
 
@@ -18,7 +18,7 @@ import (
 // newGuardedJobMemory is unavailable when this target lacks built-in or tagged
 // guard-page support; the config layer normally rejects this path first.
 func newGuardedJobMemory(int, int) (*wruntime.JobMemory, error) {
-	return nil, fmt.Errorf("signals-based bounds checks require Darwin ARM64 or a binary built with -tags wago_guardpage")
+	return nil, fmt.Errorf("signals-based bounds checks require built-in guard pages or -tags wago_guardpage")
 }
 
 func callNative(_ *Compiled, eng *wruntime.Engine, jm *wruntime.JobMemory, refreshControl bool, entry uintptr, serArgs, trap, results []byte) error {

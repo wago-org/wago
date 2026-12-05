@@ -1960,6 +1960,7 @@ func (f *fn) opBlockPlain(r *wasm.Reader, op byte) error {
 			}
 			if pN == 0 && rN == 0 {
 				f.emitByteReduceLoop(r)
+				f.emitAbsReduceLoop(r)
 			}
 			if f.compactLoopAlign32 {
 				f.a.AlignLoop32()
@@ -2421,6 +2422,7 @@ func (f *fn) markEHReferenceResults(fr *ctrlFrame) {
 }
 
 func (f *fn) opElse() error {
+	f.minBoundLocal = 0
 	f.inlineTailCompare.reuseResume = -1
 	fr := &f.ctrl[len(f.ctrl)-1]
 	if fr.has(ctrlEntryUnreachable) {
@@ -2467,6 +2469,7 @@ func (f *fn) opElse() error {
 }
 
 func (f *fn) opEnd() error {
+	f.minBoundLocal = 0
 	f.inlineTailCompare.reuseResume = -1
 	last := len(f.ctrl) - 1
 	if f.ctrl[last].has(ctrlInlineFallthrough) && !f.unreachable {

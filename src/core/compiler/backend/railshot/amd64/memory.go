@@ -823,6 +823,7 @@ func (f *fn) boundsCertUpdate(kind uint8, idx uint32, extent int32) {
 
 // invalidateBoundsCert drops every straight-line bounds certificate.
 func (f *fn) invalidateBoundsCert() {
+	f.minBoundLocal = 0
 	if f.boundsCertSources == 0 {
 		return
 	}
@@ -835,6 +836,9 @@ func (f *fn) invalidateBoundsCert() {
 
 // invalidateBoundsCertFor drops the proof for one source whose value changed.
 func (f *fn) invalidateBoundsCertFor(kind uint8, idx uint32) {
+	if kind == 1 && f.minBoundLocal == idx+1 {
+		f.minBoundLocal = 0
+	}
 	sources := boundsCertSourceBit(kind, idx)
 	if kind == 1 {
 		sources |= boundsCertSourceBit(3, idx)

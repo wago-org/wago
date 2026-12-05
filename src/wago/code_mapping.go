@@ -585,7 +585,7 @@ func publishCompilerCompiled(c *Compiled) (*Compiled, error) {
 		indexes.pendingFinalizer = published
 	}
 	*c = Compiled{}
-	snapshot, err := published.freezeExecutionWithNativeData(0, goruntime.GOARCH == "arm64")
+	snapshot, err := published.freezeExecutionWithNativeData(0, goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64" && goruntime.GOOS == "linux")
 	if err != nil {
 		return nil, joinPrimary(err, published.Close())
 	}

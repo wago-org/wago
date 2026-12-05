@@ -8,6 +8,12 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Changed
 
+- Improve AMD64 execution with vectorized integer reductions, faster constant
+  floating-point division, and bounds-check reuse. Linux AMD64 Go builds now
+  default to signal-based bounds checks; use `WAGO_BOUNDS=explicit`,
+  `WithBoundsChecks(BoundsChecksExplicit)`, or the `wago_no_guardpage` build
+  tag to select explicit checks.
+
 - Shrink standalone Wasm executables by linking only the runtime paths used
   by each compiled image.
 - Reduce the size of the standard and minimal runtime binaries shipped with

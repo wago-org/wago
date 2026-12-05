@@ -9,9 +9,14 @@
 
 package amd64
 
-import "github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+import (
+	"os"
+
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+)
 
 var memoryMinimumBoundsEnabled = true
+var teeMinimumRangeEnabled = os.Getenv("WAGO_AMD64_NO_TEE_MIN_RANGE") != "1"
 
 func (f *fn) minimumMemoryAccess(memoryIndex uint32, offset uint64, size int) bool {
 	if !f.opt(optMemoryMinimumBounds) {
@@ -21,7 +26,13 @@ func (f *fn) minimumMemoryAccess(memoryIndex uint32, offset uint64, size int) bo
 	if !ok || !shared.ProvenMinimumAccess(mt, 0, offset, size) {
 		return false
 	}
-	maximum, _ := f.s.unsignedAddressMaximum(f.s.back(), mt.Limits.Addr64, 32)
+	e := f.s.back()
+	maximum, _ := f.s.unsignedAddressMaximum(e, mt.Limits.Addr64, 32)
+	if !mt.Limits.Addr64 && f.minBoundLocal != 0 && e != nil {
+		if e.isValue() && (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.aux+1 == f.minBoundLocal {
+			maximum = uint64(f.minBoundMaximum)
+		}
+	}
 	return shared.ProvenMinimumAccess(mt, maximum, offset, size)
 }
 

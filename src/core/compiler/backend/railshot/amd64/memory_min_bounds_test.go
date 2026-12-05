@@ -50,6 +50,48 @@ func TestMemoryMinimumBoundsExpressionProof(t *testing.T) {
 	}
 }
 
+func TestMemoryMinimumBoundsTeeRange(t *testing.T) {
+	requireCompilerDiagnostics(t)
+	old := teeMinimumRangeEnabled
+	defer func() { teeMinimumRangeEnabled = old }()
+	body := []byte{1, 1, 0x7f, // one i32 local
+		0x20, 0, 0x41, 15, 0x71, 0x41, 2, 0x74, 0x22, 1,
+		0x28, 2, 0, 0x1a, // load and drop
+		0x20, 1, 0x28, 2, 4, 0x0b}
+	m := modMem(t, 1, []wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32}, body)
+	var proofs [2]uint64
+	for i, enabled := range []bool{false, true} {
+		teeMinimumRangeEnabled = enabled
+		var stats ModuleStats
+		cm, err := CompileModuleWith(m, CompileOptions{Stats: &stats})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cm.CodeImage.Close()
+		proofs[i] = uint64(stats.Funcs[0].Peephole["memory-min-bounds"])
+	}
+	if proofs[1] <= proofs[0] {
+		t.Fatalf("tee range did not prove additional access: %v", proofs)
+	}
+}
+
+func TestMemoryMinimumBoundsTeeRangeInvalidation(t *testing.T) {
+	f := fn{minBoundLocal: 4, minBoundMaximum: 63}
+	f.invalidateBoundsCertFor(1, 2)
+	if f.minBoundLocal != 4 {
+		t.Fatal("unrelated local invalidated range")
+	}
+	f.invalidateBoundsCertFor(1, 3)
+	if f.minBoundLocal != 0 {
+		t.Fatal("local write retained range")
+	}
+	f.minBoundLocal = 4
+	f.invalidateBoundsCert()
+	if f.minBoundLocal != 0 {
+		t.Fatal("control boundary retained range")
+	}
+}
+
 func TestMemoryMinimumBoundsConstantFill(t *testing.T) {
 	requireCompilerDiagnostics(t)
 	for _, shared := range []bool{false, true} {

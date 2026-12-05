@@ -1109,7 +1109,10 @@ func TestStagedMemory64AdmissionGatesAndMemory32CodeStability(t *testing.T) {
 	shared := append([]byte{0x07}, uleb64(1)...)
 	shared = append(shared, uleb64(2)...)
 	sharedModule := wasmtest.Module(wasmtest.Section(5, wasmtest.Vec(shared)))
-	if _, err := compileStagedMemory64(sharedModule); err == nil || !strings.Contains(err.Error(), "shared") {
+	sharedCfg := NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit)
+	sharedFeatures := sharedCfg.frontendFeatures()
+	sharedFeatures.Memory64 = true
+	if _, err := compileWithFrontendFeatures(sharedCfg, sharedModule, sharedFeatures); err == nil || !strings.Contains(err.Error(), "shared") {
 		t.Fatalf("shared memory64 error = %v", err)
 	}
 

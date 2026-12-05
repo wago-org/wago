@@ -284,6 +284,14 @@ func (a *Asm) VFSub(dst, s1, s2 Reg, f64 bool) { a.vex3RRR(vexPP(f64), 0x5C, dst
 func (a *Asm) VFMul(dst, s1, s2 Reg, f64 bool) { a.vex3RRR(vexPP(f64), 0x59, dst, s1, s2) }
 func (a *Asm) VFDiv(dst, s1, s2 Reg, f64 bool) { a.vex3RRR(vexPP(f64), 0x5E, dst, s1, s2) }
 
+// VFMAdd231SD computes dst = s1*s2 + dst with one rounding.
+func (a *Asm) VFMAdd231SD(dst, s1, s2 Reg) {
+	a.vexRR(vexFormat(vexMap0F38, 1, 0, true), 0xb9, dst, s1, s2)
+	if regallocCheckEnabled {
+		a.regallocKillFP(dst)
+	}
+}
+
 // VFMemIdx emits scalar AVX arithmetic with a folded indexed memory operand:
 // dst = src1 <op> [base+index+disp].
 func (a *Asm) VFMemIdx(op byte, dst, src1, base, index Reg, disp int32, f64 bool) {

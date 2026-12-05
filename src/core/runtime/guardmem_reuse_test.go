@@ -1,4 +1,4 @@
-//go:build (wago_guardpage || (darwin && arm64 && !tinygo && !wago_target_tinygo)) && (linux || darwin) && (amd64 || arm64)
+//go:build (wago_guardpage || (darwin && arm64 && !tinygo && !wago_target_tinygo) || (linux && amd64 && !tinygo && !wago_target_tinygo && !wago_no_guardpage)) && (linux || darwin) && (amd64 || arm64)
 
 package runtime
 
@@ -77,7 +77,7 @@ func TestGuardedJobMemoryReuse(t *testing.T) {
 	j1.putU64(offActualLinMemByteSize64, uint64(3*page))
 	pokeByte(t, j1, 2*page+123, 0xCD)
 
-	// Release -> parked in the cache (decommitted + re-armed + zero-reclaimed).
+	// Release parks a zeroed reservation; grown pages are re-guarded.
 	if err := ReleaseJobMemory(j1); err != nil {
 		t.Fatalf("release: %v", err)
 	}

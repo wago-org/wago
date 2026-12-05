@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && wago_guardpage && (amd64 || arm64 || (riscv64 && !tinygo && !wago_target_tinygo))
+//go:build linux && ((wago_guardpage && (amd64 || arm64 || (riscv64 && !tinygo && !wago_target_tinygo))) || (amd64 && !tinygo && !wago_target_tinygo && !wago_no_guardpage))
 
 package runtime
 
@@ -114,11 +114,9 @@ func (j *JobMemory) putGuardedSizeCaches(linBytes, maxBytes int) {
 }
 
 // jobMemoryGuardedCache parks at most one released guarded reservation, kept
-// mapped and still registered with the trap handler, so the next
-// AcquireJobMemoryGuarded skips the ~8 GiB reserve mmap + registry churn that
-// otherwise dominates guard-page instantiate. A reused reservation is fully
-// re-armed to PROT_NONE and zero-reclaimed first, so a fresh instance still sees
-// zeroed linear memory and out-of-range accesses still fault.
+// mapped and registered with the trap handler to avoid reservation and registry
+// churn. Cached contents are cleared or reclaimed; the next acquisition guards
+// any pages outside its requested initial size.
 var jobMemoryGuardedCache struct {
 	sync.Mutex
 	j *JobMemory
@@ -177,19 +175,36 @@ func releaseGuardedJobMemory(j *JobMemory) bool {
 	return false
 }
 
-// decommitGuarded re-arms every page the instance could have committed — the
-// initial region plus any pages a memory.grow access faulted in, all within the
-// current logical size — back to PROT_NONE, then drops them with MADV_DONTNEED so
-// they zero-refill on next commit. This restores the same state a fresh
-// reserve+PROT_NONE mmap would have (basedata aside, reset in rearmGuarded), so a
-// reused reservation cannot leak a previous instance's memory and out-of-range
-// accesses fault again. Runs before the reservation is parked, off the cache lock.
+// decommitGuarded clears or reclaims every page the instance could have dirtied.
+// On AMD64, initial pages can remain writable while parked; growth pages are
+// re-guarded, and rearmGuarded adjusts protections when the next size differs.
+// Other architectures re-guard the entire range. Runs off the cache lock.
 func (j *JobMemory) decommitGuarded() error {
 	used := uintptr(roundUpPage(j.curBytes()))
 	if used == 0 {
 		return nil
 	}
 	linBase := j.reserveBase + uintptr(j.linOff)
+	if goruntime.GOARCH == "amd64" {
+		// Keep the initial region writable when the reservation is parked.
+		// A subsequent same-sized instance can reuse it without mprotect.
+		// Pages committed after memory.grow must still be re-guarded.
+		initial := uintptr(j.linLen)
+		if used > initial {
+			if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase+initial, used-initial, syscall.PROT_NONE); errno != 0 {
+				return errno
+			}
+			if _, _, errno := syscall.Syscall(syscall.SYS_MADVISE, linBase+initial, used-initial, syscall.MADV_DONTNEED); errno != 0 {
+				return errno
+			}
+		}
+		if initial <= jobMemoryReclaimThreshold {
+			clear(j.mem[j.linOff : j.linOff+int(initial)])
+		} else if _, _, errno := syscall.Syscall(syscall.SYS_MADVISE, linBase, initial, syscall.MADV_DONTNEED); errno != 0 {
+			return errno
+		}
+		return nil
+	}
 	if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase, used, syscall.PROT_NONE); errno != 0 {
 		return errno
 	}
@@ -199,14 +214,24 @@ func (j *JobMemory) decommitGuarded() error {
 	return nil
 }
 
-// rearmGuarded prepares a decommitted, parked reservation for a new instance:
-// commit [0,linBytes) of linear memory RW (zero-filled, since decommitGuarded
-// dropped it), re-slice the basedata+initial view, clear basedata to fresh-mmap
-// zero, and install the size caches. The reservation and its registry entry are
-// unchanged, so no re-registration is needed. Runs off the cache lock.
+// rearmGuarded prepares a parked reservation for a new instance: adjust page
+// protections, re-slice the basedata+initial view, clear basedata, and install
+// the size caches. decommitGuarded has already zeroed the old linear memory.
+// The reservation and its registry entry remain unchanged. Runs off the lock.
 func (j *JobMemory) rearmGuarded(linBytes, maxBytes int) error {
 	linBase := j.reserveBase + uintptr(j.linOff)
-	if linBytes > 0 {
+	if goruntime.GOARCH == "amd64" {
+		old := j.linLen
+		if linBytes > old {
+			if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase+uintptr(old), uintptr(linBytes-old), syscall.PROT_READ|syscall.PROT_WRITE); errno != 0 {
+				return errno
+			}
+		} else if linBytes < old {
+			if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase+uintptr(linBytes), uintptr(old-linBytes), syscall.PROT_NONE); errno != 0 {
+				return errno
+			}
+		}
+	} else if linBytes > 0 {
 		if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase, uintptr(linBytes),
 			syscall.PROT_READ|syscall.PROT_WRITE); errno != 0 {
 			return errno

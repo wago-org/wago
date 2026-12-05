@@ -174,3 +174,13 @@ func TestRegallocScalarFPReportsEncodedDestination(t *testing.T) {
 		}
 	}
 }
+
+func TestRegallocFMAKillsDestination(t *testing.T) {
+	var a Asm
+	var effects []regalloccheck.Effect
+	a.ObserveRegalloc(func(e regalloccheck.Effect) { effects = append(effects, e) })
+	a.VFMAdd231SD(8, 9, 10)
+	if len(effects) != 1 || effects[0].Kind != regalloccheck.Kill || effects[0].Dst.Bank != regalloccheck.FP || effects[0].Dst.Index != 8 {
+		t.Fatalf("FMA effects = %+v", effects)
+	}
+}

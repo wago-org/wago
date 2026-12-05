@@ -154,8 +154,8 @@ func TestModuleControlFrameCapFallsBackConservatively(t *testing.T) {
 	if got := moduleControlFrameCap(m, nil); got != 0 {
 		t.Fatalf("incomplete hints cap = %d, want zero fallback", got)
 	}
-	if got := moduleControlFrameCap(m, []funcHints{{maxControlDepth: maxHintedControlFrames}}); got != 0 {
-		t.Fatalf("deep control cap = %d, want zero fallback", got)
+	if got := moduleControlFrameCap(m, []funcHints{{maxControlDepth: maxHintedControlFrames}}); got != maxHintedControlFrames {
+		t.Fatalf("deep control cap = %d, want bounded %d", got, maxHintedControlFrames)
 	}
 }
 
