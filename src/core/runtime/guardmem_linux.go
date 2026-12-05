@@ -74,7 +74,7 @@ func NewJobMemoryGuarded(linBytes, maxBytes int) (*JobMemory, error) {
 		_, _, _ = syscall.Syscall(syscall.SYS_MUNMAP, base, guardReserveBytes, 0)
 		return nil, fmt.Errorf("guard mprotect commit: %w", errno)
 	}
-	mem := unsafe.Slice((*byte)(unsafe.Pointer(base)), commit)
+	mem := unsafe.Slice((*byte)(offHeapPointer(base)), commit)
 	j := &JobMemory{
 		mem:         mem,
 		linOff:      linOff,
