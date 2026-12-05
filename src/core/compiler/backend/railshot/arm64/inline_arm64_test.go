@@ -140,6 +140,33 @@ func TestInlineTargetPlanWithoutCandidatesDoesNotAllocateArm64(t *testing.T) {
 	}
 }
 
+func TestInlineTargetPlanKeepsTupleProofAndSparseIndicesArm64(t *testing.T) {
+	params := []wasm.ValType{wasm.I32, wasm.I32, wasm.I32}
+	caller := []byte{0, 0x20, 0, 0x20, 1, 0x20, 2, 0x10, 1, 0x1a, 0x1a, 0x20, 0, 0x10, 3, 0x0b}
+	tuple := []byte{0, 0x03, 0x40, 0x0b, 0x20, 0, 0x20, 1, 0x0b}
+	leaf := []byte{0, 0x20, 0, 0x41, 1, 0x6a, 0x0b}
+	m := modFuncs(t,
+		funcDef{params, []wasm.ValType{wasm.I32}, caller},
+		funcDef{params, []wasm.ValType{wasm.I32, wasm.I32}, tuple},
+		funcDef{body: []byte{0, 0x10, 2, 0x0b}}, // not an inline candidate
+		funcDef{[]wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32}, leaf},
+	)
+	hints, _, _, err := computeModuleHints(m, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := buildInlineTargets(m, hints, currentCodegenPolicy())
+	if tupleTarget := targets.target(1); tupleTarget == nil || !tupleTarget.tupleControl {
+		t.Fatalf("tuple target = %#v", tupleTarget)
+	}
+	if target := targets.target(2); target != nil {
+		t.Fatalf("recursive target unexpectedly admitted: %#v", target)
+	}
+	if target := targets.target(3); target == nil || target.globalIdx != 3 || !target.scalarLeaf {
+		t.Fatalf("later scalar target = %#v", target)
+	}
+}
+
 func TestAnalyzeInlineCandidatesMixedMemory64MemargArm64(t *testing.T) {
 	body := []byte{
 		0x00,       // no locals

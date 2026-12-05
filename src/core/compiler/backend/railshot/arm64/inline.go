@@ -589,10 +589,20 @@ func buildInlineTargets(m *wasm.Module, allHints []funcHints, policy CodegenPoli
 	}
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	candidateCount, typeCount := 0, 0
+	var slots []uint32
 	for i := range m.Code {
-		ft, _, ok := inlineTargetFacts(m, allHints, i, policy, classifier, allowTail)
+		ft, facts, ok := inlineTargetFacts(m, allHints, i, policy, classifier, allowTail)
 		if !ok {
 			continue
+		}
+		if slots == nil {
+			slots = make([]uint32, len(m.Code))
+		}
+		// Reuse the final index as temporary candidate metadata. Zero still
+		// means absent; distinguish the tuple proof until the target is built.
+		slots[i] = 1
+		if facts.boundedTuple {
+			slots[i] = 2
 		}
 		candidateCount++
 		add := int(allHints[i].localCount) + len(ft.Results)
@@ -607,16 +617,18 @@ func buildInlineTargets(m *wasm.Module, allHints []funcHints, policy CodegenPoli
 		return inlineTargetTable{}
 	}
 	data := &inlineTargetData{
-		slots:   make([]uint32, len(m.Code)),
+		slots:   slots,
 		targets: make([]inlineTarget, 0, candidateCount),
 		types:   make([]machineType, 0, typeCount),
 	}
 	targets := inlineTargetTable{first: importedFuncs, data: data, classifier: classifier}
 	for i := range m.Code {
-		ft, facts, ok := inlineTargetFacts(m, allHints, i, policy, classifier, allowTail)
-		if !ok {
+		candidate := slots[i]
+		if candidate == 0 {
 			continue
 		}
+		ft, facts, _ := inlineTargetBaseFacts(m, allHints, i)
+		facts.boundedTuple = candidate == 2
 		h := allHints[i]
 		localStart := len(data.types)
 		for _, p := range ft.Params {
@@ -679,6 +691,15 @@ func buildInlineTargets(m *wasm.Module, allHints []funcHints, policy CodegenPoli
 }
 
 func inlineTargetFacts(m *wasm.Module, allHints []funcHints, i int, policy CodegenPolicy, classifier wasm.ModuleInstructionClassifier, tailLoops ...bool) (*wasm.CompType, inlineFacts, bool) {
+	ft, facts, ok := inlineTargetBaseFacts(m, allHints, i)
+	if !ok {
+		return nil, inlineFacts{}, false
+	}
+	facts.boundedTuple = boundedIntegerTupleBody(m.Code[i], facts, classifier)
+	return ft, facts, inlineOK(facts, policy) || recursiveInlineCandidate(m, allHints, i, facts, policy) || buildfeatures.TailCall != 0 && len(tailLoops) > 0 && tailLoops[0] && tailLoopInlineCandidate(m, allHints, i, policy)
+}
+
+func inlineTargetBaseFacts(m *wasm.Module, allHints []funcHints, i int) (*wasm.CompType, inlineFacts, bool) {
 	body := m.Code[i].BodyBytes
 	if len(body) == 0 {
 		return nil, inlineFacts{}, false
@@ -706,8 +727,7 @@ func inlineTargetFacts(m *wasm.Module, allHints []funcHints, i int, policy Codeg
 	if h.flags.has(hintHasCall) {
 		facts.calleeCount = 1
 	}
-	facts.boundedTuple = boundedIntegerTupleBody(m.Code[i], facts, classifier)
-	return ft, facts, inlineOK(facts, policy) || recursiveInlineCandidate(m, allHints, i, facts, policy) || buildfeatures.TailCall != 0 && len(tailLoops) > 0 && tailLoops[0] && tailLoopInlineCandidate(m, allHints, i, policy)
+	return ft, facts, true
 }
 
 func recursiveInlineCandidate(m *wasm.Module, allHints []funcHints, i int, facts inlineFacts, policy CodegenPolicy) bool {
