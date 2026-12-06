@@ -101,3 +101,26 @@ isolated from unrelated activity; local hashes do not prove historical artifact
 identity. The shared host lock covered capture. Raw data and summary are
 `/tmp/wago-gogc-switch-173.jsonl` and
 `/tmp/wago-gogc-switch-173-summary.json`.
+
+## Process startup stages
+
+`startup-stages.go.txt` and `startup-stages.py` use the same executable in
+fresh processes to stop after package initialization, input read, runtime
+configuration, or public compilation. Copy the Go source to a `.go` path,
+build it and run the driver under the shared host lock. The rotating phase
+order and per-artifact SHA checks are part of the measurement.
+
+Nine fresh samples per phase for each of the 173 reconstructed local IDs on
+Darwin ARM64, standard Go 1.27.1 and one worker gave mean workload-median peak
+RSS of 5.173 MiB after package initialization, 5.204 MiB after input read,
+5.258 MiB after configuration and 6.473 MiB after compilation. These are
+separate fresh processes using a diagnostic caller; they are not an additive
+allocation breakdown or directly interchangeable with the other caller's
+main-versus-branch numbers. However, its initialization phase alone exceeds
+31% below the same-caller main mean of approximately 6.96 MiB (4.80 MiB).
+A separate `GODEBUG=inittrace=1` run recorded only about 32 KiB allocated by
+the ARM64 backend's package initializer; heap allocation is not RSS or mapped
+text residency. This points to fixed process/runtime and linked-code residency
+as well as startup data. The host was not isolated from unrelated activity.
+Raw samples and trace are `/tmp/wago-startup-stages-173.jsonl` and
+`/tmp/wago-inittrace.txt`.

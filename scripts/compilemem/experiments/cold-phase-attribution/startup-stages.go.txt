@@ -1,0 +1,17 @@
+package main
+import (
+ "fmt"
+ "os"
+ "runtime"
+ wago "github.com/wago-org/wago"
+)
+func main() {
+ phase:=os.Getenv("WAGO_STARTUP_PHASE")
+ if phase=="init" { fmt.Println(0,0); return }
+ data,err:=os.ReadFile(os.Args[1]);if err!=nil{panic(err)}
+ if phase=="input" { fmt.Println(0,0);runtime.KeepAlive(data);return }
+ cfg:=wago.NewRuntimeConfig().WithFunctionWorkers(1)
+ if phase=="config" { fmt.Println(0,0);runtime.KeepAlive(cfg);runtime.KeepAlive(data);return }
+ c,err:=wago.Compile(cfg,data);if err!=nil{panic(err)}
+ fmt.Println(0,c.CodeSize());runtime.KeepAlive(c);if err=c.Close();err!=nil{panic(err)}
+}
