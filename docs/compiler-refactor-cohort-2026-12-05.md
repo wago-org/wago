@@ -690,3 +690,19 @@ and native code sizes matched in both captures. The inconsistent small change
 did not justify retaining the extra path, which was discarded before full
 byte-level parity or correctness qualification. Captures are
 `wago-first-alloc{,-repeat}-148.jsonl`.
+
+A fresh-process Darwin ARM64 attribution probe timed the complete
+`computeModuleHintsWithGrowCalls` call, including its sidecars and module
+summaries, on the candidate branch. For each of the 148 hash-verified local
+artifacts, nine alternating pairs compared an instrumented build to the same
+uninstrumented source. The per-workload median hint time divided by the
+uninstrumented median public compile time averaged 6.4% arithmetically and
+6.3% geometrically (median 6.3%, maximum 11.1%). Tiny add was 5.0%, yyjson
+8.1%, and PCRE2 11.1%. Instrumented/uninstrumented total compile time had a
+1.034 geometric ratio: timer calls, per-compile printing, and changed binary
+layout perturb this diagnostic, especially on tiny bodies. These fractions
+are directional, not a strict optimization ceiling or a candidate/main delta.
+They indicate that eliminating the hint pass alone would leave substantial
+work to reach the 30% goal. Raw data and driver are
+`wago-hint-attribution-148.jsonl` and `wago-hint-attribution.py`; the temporary
+instrumentation was removed.
