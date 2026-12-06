@@ -1698,3 +1698,17 @@ giant fixture matched the preceding branch. The small compile movement did not
 justify coupling two recognizers' opcode grammars without further invariant
 and mutation-specific tests, so the overlay was discarded. Overlay and samples:
 `/tmp/wago-loop-grammar.json` and `/tmp/wago-loop-grammar{,-repeat}-148.jsonl`.
+
+### Direct default optimization capture (rejected)
+
+A prototype captured the existing ARM64 default optimization map and packed
+selection in one lock-held pass, avoiding the intermediate full `[]Info`
+descriptor slice and subsequent map traversal. Non-ARM64 and unavailable
+snapshot paths retained the original implementation. Fifteen paired
+fresh-process Darwin ARM64 samples across 148 artifacts, Go 1.27.1 with
+`GOMAXPROCS=1` and one worker, gave candidate/current geometric ratios of
+1.0060 for compile and 1.0062 for peak RSS. Native sizes matched; byte-image,
+concurrent configuration mutation and broader correctness were not qualified.
+The allocation-oriented change did not improve the target measurements and was
+discarded. Overlay and samples: `/tmp/wago-direct-opt.json` and
+`/tmp/wago-direct-opt-148.jsonl`.
