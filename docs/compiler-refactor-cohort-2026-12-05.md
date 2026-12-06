@@ -2084,3 +2084,18 @@ worker, gave candidate/control geometric ratios of 1.0203 for compile time and
 lifetime, execution and TinyGo were not separately qualified. The prototype
 was discarded because it worsened both cohort metrics. The shared host lock
 covered build, tests and capture. Raw samples: `/tmp/wago-private-workspace-148.jsonl`.
+
+### Small scalar signature keys (discarded)
+
+A static census of local function type indices in the 148 recorded artifacts
+found the canonical `i32 -> i32` signature in 123 workloads. A prototype
+precomputed the existing SHA-derived key for every canonical zero-or-one-input,
+zero-or-one-result numeric/vector signature, preserving the original hash path
+for other shapes. Wasm, ARM64 backend and runtime suites passed. Fifteen paired
+Darwin ARM64 fresh-process samples over the hash-verified cohort, Go 1.27.1,
+`GOMAXPROCS=1` and one worker, gave candidate/control geometric ratios of
+0.9976 for compile time and 1.0029 for peak RSS. Native sizes matched; a full
+key-table equivalence test, native hashes and execution were not separately
+qualified. The prototype was discarded because it did not improve the combined
+targets. The shared host lock covered builds, census, tests and capture. Census
+and samples: `/tmp/wago-signature-census.txt` and `/tmp/wago-scalar-keys-148.jsonl`.
