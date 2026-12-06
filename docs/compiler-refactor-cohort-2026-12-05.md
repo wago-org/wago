@@ -98,3 +98,36 @@ paired fresh processes, its median RSS was 6,152,192 bytes for tiny versus
 This is not a universal lower bound: it includes the particular probe, Go
 runtime, input, and host. It does show why compiler scratch alone cannot account
 for a 31% reduction on every small workload under this measurement method.
+
+## Function-buffered Darwin staging
+
+A subsequent implementation buffers one function's native emission and batches
+writes to an unlinked private staging file. It retires completed fixup pages in
+bounded groups and reads the file directly into a JIT mapping at activation.
+File-creation and write failures fall back to the normal heap image. The
+reported emission scratch includes the reusable function and write buffers;
+function buffers above 2 MiB are not retained for the next function.
+
+On the same ARM64 host and exact main baseline, 12 paired fresh-process samples
+for esbuild measured 692.8 ms to 644.8 ms compile time (-6.9%) and 107.7 MB to
+66.0 MB peak compile-process RSS (-38.7%). SQLite measured -6.5% compile and
+-2.7% RSS. The 148-contract cohort, measured with five pairs per contract,
+showed a 1.5% geometric-mean compile improvement and a 0.6% RSS increase; most
+of those artifacts do not select the large-image path. These samples are not an
+idle-host qualification and do not meet the full-cohort targets.
+
+The esbuild WASI command passed its exact stdout and exit oracles. Its separate
+instantiation samples increased from a mean of 5.8 ms on main to 12.0 ms (five
+paired launches); the file read moves work to activation. First-call and steady
+command execution were within a few percent of main in three-pair samples, too
+few to resolve small differences. Native images matched main for esbuild and
+all 148 recorded cohort artifacts. The extra instantiation latency is a known
+tradeoff, not part of the compile-only RSS measurement.
+
+The file path is an unlinked temporary file with bounded in-memory buffers and
+an owned descriptor; native code is not published executable until activation.
+Tests exercise streamed image integrity, fixup visibility through the retained
+file, write-failure fallback, pending trap-body lookback, activation and
+cleanup. Raw captures are `darwin-staging-final-v-main-{large,cohort}.jsonl`,
+`darwin-stage-final-{instantiate,first,steady}/`, and
+`darwin-staging-final-native-parity.json` in the evidence directory above.
