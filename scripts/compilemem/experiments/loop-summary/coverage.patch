@@ -1,0 +1,30 @@
+--- a/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_hints.go
++++ b/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_hints.go
+@@ -14,0 +15 @@
++ loopsummary "github.com/wago-org/wago/scripts/compilemem/experiments/loop-summary"
+@@ -485,0 +487,2 @@
++ var probe loopsummary.Builder
++ defer func() { for _, v := range probe.Summaries() { loopSummaryProbeTotal++; if v.Complete {loopSummaryProbeComplete++}; loopSummaryProbeConstants += int(v.ConstantCount); loopSummaryProbeCalls += int(v.CallCount) } }()
+@@ -498,0 +502,2 @@
++        if op == 0x03 { probe.Begin(uint32(s.r.off()-1)) }
++        if loopDepth != 0 || op == 0x03 { probeLoopInstruction(&probe, op, s.r.Reader) }
+@@ -516,0 +522 @@
++            if parent.op == 0x03 { probe.End() }
+@@ -994,0 +1001,17 @@
++
++var loopSummaryProbeTotal, loopSummaryProbeComplete, loopSummaryProbeConstants, loopSummaryProbeCalls int
++func LoopSummaryProbe() (int,int,int,int) { return loopSummaryProbeTotal,loopSummaryProbeComplete,loopSummaryProbeConstants,loopSummaryProbeCalls }
++func probeLoopInstruction(b *loopsummary.Builder, op byte, r wasm.Reader) {
++ switch {
++ case op==0x21||op==0x22:
++  n,e:=r.U32();if e!=nil {b.Unsupported()} else {b.WriteLocal(n)}
++ case op==0x41||op==0x42:
++  typ:=uint8(1);var value int64;var e error;if op==0x41 {var x int32;x,e=r.I32();value=int64(x)} else {typ=2;value,e=r.I64()};if e!=nil {b.Unsupported();return};consumer,ok:=r.Peek();if !ok{return};value,typ,ok=loopIntConstRegisterValue(consumer,value,typ);if !ok{return};if consumer==0x6c||consumer==0x7e {v:=uint64(value);if typ==1 {v=uint64(uint32(value))};if v!=0&&v&(v-1)==0{return}};b.AddConstant(loopsummary.Constant{Value:value,Type:typ,Consumer:consumer})
++ case op==0x10||op==0x12:
++  _,e:=r.U32();if e!=nil {b.Unsupported()} else {b.AddCall(loopsummary.Call{Opcode:op})}
++ case op==0x11||op==0x13:
++  typ,e:=r.U32();if e!=nil {b.Unsupported();return};table,e:=r.U32();if e!=nil {b.Unsupported();return};b.AddCall(loopsummary.Call{Opcode:op,TypeIndex:typ,TableIndex:table})
++ case op>=0x45&&op<=0xc4,op>=0x28&&op<=0x3e,op>=0x02&&op<=0x05,op>=0x0b&&op<=0x0f,op>=0x1a&&op<=0x1c,op>=0x20&&op<=0x24,op==0x00,op==0x01,op==0x43,op==0x44:
++ default: b.Unsupported()
++ }
++}
