@@ -2597,3 +2597,19 @@ benefit from the smaller function, so the prototype was discarded. The shared
 host lock covered tests, builds and capture. Raw samples and patch are
 `/tmp/wago-metadata-segments-148.jsonl` and
 `/tmp/wago-metadata-segments-prototype.patch`.
+
+### ARM64 memory effect regression
+
+A public ARM64 regression checks a load between two stores to the same byte,
+followed by a potentially out-of-bounds load and another store. Normal calls
+must return the first loaded value and observe the final store; trapping calls
+must preserve the earlier store and not perform the later one. The test covers
+explicit and, where available, signal-based bounds checks with bounds
+optimizations both enabled and disabled. On this Darwin ARM64 host, a
+`wago_codegenstats` diagnostic reported `static-bounds-elide=4` for the
+explicit-bounds optimized case; the regression therefore exercises a proof
+that removes checks while preserving memory order. The focused public and
+backend loop/trap tests passed, as did the public regression with race
+instrumentation. The shared host lock covered these checks. This is a
+correctness gate, not a performance improvement. Diagnostic output is
+`/tmp/wago-memory-effect-diagnostics.txt`.
