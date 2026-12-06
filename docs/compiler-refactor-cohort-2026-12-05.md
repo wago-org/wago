@@ -3167,3 +3167,19 @@ alone cannot explain a large cohort-wide gain. Instrumentation was removed;
 the shared host lock covered build and capture. Per-workload output is
 `/tmp/wago-prepared-census.jsonl`.
 
+### Multiply-add operand reuse probe (discarded)
+
+An ARM64 prototype passed the original operand pointers already obtained by
+binary condensation into the multiply-add selector, avoiding its duplicate
+arena lookups while keeping subtraction operand order. ARM64 backend and public
+runtime tests passed. Fifteen paired fresh-process samples across the 148
+hash-verified artifacts, Go 1.27.1 on Darwin ARM64 with one worker and
+`GOMAXPROCS=1`, measured candidate/control geometric ratios of 1.0100 compile
+and 0.9952 peak RSS; native image sizes matched. Exact images and execution
+were not separately qualified. The host was on AC power, but the VM and other
+processes were heavily active, so these small mixed differences are uncertain.
+The prototype was discarded without claiming a causal regression or gain. The
+shared host lock covered build, tests and capture. Patch, samples and audit:
+`/tmp/wago-muladd-operands.patch`, `/tmp/wago-muladd-operands-148.jsonl`,
+and `/tmp/wago-muladd-operands-audit.txt`.
+
