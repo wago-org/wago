@@ -3205,3 +3205,25 @@ samples and audit are `/tmp/wago-no-integer-div.patch`,
 `/tmp/wago-no-integer-div-test.go`, `/tmp/wago-no-integer-div-148.jsonl`, and
 `/tmp/wago-no-integer-div-audit.txt`.
 
+### Incremental scalar-admission state
+
+The existing bounded scalar admission walk now keeps its control, operand
+height, node-count and work-budget state in one function-local object, with
+the same source reader and selection policy. A rejected state cannot resume.
+This is preparation for handing decoded instructions from the existing hint
+walk into the same admission checks; that handoff is not implemented yet, and
+the separate admission walk remains in use.
+
+Shared compiler, ARM64 backend and public runtime tests passed. Native image
+hashes matched the preceding branch for all 148 artifacts and two giant-body
+fixtures. Fifteen paired fresh-process Darwin ARM64 samples using Go 1.27.1,
+one worker and `GOMAXPROCS=1` measured candidate/control geometric ratios of
+1.0033 compile and 1.0003 peak RSS. These small differences are uncertain;
+execution was not independently measured. The refactor alone does not meet
+either performance target. The shared host lock covered builds, tests and
+captures; raw samples, summary, image hashes and interference audit are
+`/tmp/wago-scalar-admission-state-148.jsonl`,
+`/tmp/wago-scalar-admission-state-summary.json`,
+`/tmp/wago-scalar-admission-state-parity.jsonl`, and
+`/tmp/wago-scalar-admission-state-audit.txt`.
+
