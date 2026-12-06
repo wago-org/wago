@@ -1646,3 +1646,17 @@ not completed. The small compile movement and higher RSS did not justify the
 extra scan path, so the overlay was discarded. Generator, overlay and samples:
 `/tmp/wago-hint-numeric-run-gen.py`, `/tmp/wago-hint-numeric-run.json`, and
 `/tmp/wago-hint-numeric-run-148.jsonl`.
+
+### Broad hot-code layout diagnostic (rejected)
+
+A Go build overlay grouped 125 ARM64 backend functions selected from existing
+repeated tiny and esbuild CPU profiles into one source file, moving declarations
+from 23 files. Import aliases were reconciled in the temporary generated file;
+no lowering algorithm was intentionally changed. Fifteen paired Darwin ARM64
+fresh-process samples over the 148 artifacts, Go 1.27.1, `GOMAXPROCS=1` and
+one worker, gave candidate/current geometric ratios of 0.9972 for compile and
+1.0059 for peak RSS. Native sizes matched, but native hashes and correctness
+were not qualified. This broader layout did not reduce RSS and was discarded.
+The profile-driven generator, manually reconciled overlay, and raw samples are
+`/tmp/wago-hot-large-gen.go`, `/tmp/wago-hot-large.json`, and
+`/tmp/wago-hot-large-148.jsonl`.
