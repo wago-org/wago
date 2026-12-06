@@ -681,3 +681,12 @@ mean and 0.03% higher peak-RSS geometric mean; native code sizes matched.
 These small differences do not establish a benefit, and matching sizes do not
 prove matching bytes. The probe was discarded before broader qualification.
 Raw samples are `wago-nested-proof-148.jsonl`.
+
+An ARM64 operand-arena probe bypassed generic chunk lookup when allocating in
+the first chunk. Existing ARM64 backend tests passed. Nine paired Darwin
+samples across the 148 artifacts gave a 0.9% lower compile geometric mean;
+a 15-pair repeat narrowed that to 0.2%. RSS was unchanged to within 0.05%
+and native code sizes matched in both captures. The inconsistent small change
+did not justify retaining the extra path, which was discarded before full
+byte-level parity or correctness qualification. Captures are
+`wago-first-alloc{,-repeat}-148.jsonl`.
