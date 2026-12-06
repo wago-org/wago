@@ -827,3 +827,14 @@ emitted reserved-register clobber warnings. These small measurements do not
 establish the overall target. Raw captures include
 `wago-merge-{extra,reuse}{,-repeat}-148.jsonl`, allocation profiles,
 `wago-merge-reuse-parity.json`, and `wago-merge-reuse-{tests,portability}.log`.
+
+A follow-up prototype retained cleared control-merge sidecars across functions
+within the same worker. Its PCRE2 `MemProfileRate=1` census fell from 665.69
+to 659.70 KiB including the 304 KiB input read; this is allocation accounting,
+not RSS. ARM64 backend and public API tests passed, including a reset-lifetime
+test. Two 15-pair Darwin cohort captures showed 0.86% and 0.26% lower compile
+geometric means with essentially unchanged peak RSS; PCRE2 compilation was
+0.55% and 0.87% slower. The inconsistent gain and per-function clearing cost
+did not justify retaining extra objects across functions, so the prototype was
+removed before byte-image qualification. Raw captures are
+`wago-cross-merge{,-repeat}-148.jsonl` and `wago-cross-merge.pprof`.
