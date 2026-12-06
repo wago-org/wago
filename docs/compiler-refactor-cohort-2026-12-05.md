@@ -1348,3 +1348,24 @@ harness establishes the requested 30% compile or 31% RSS improvement. Probe,
 driver, and raw samples: `/tmp/wago-darwin-lean-probe.go`,
 `/tmp/wago-darwin-lean-compare.py`, and
 `/tmp/wago-darwin-lean-v-main{,-repeat}-148.jsonl`.
+
+### Bounded inline-call handoff census
+
+A bytecode census decoded and validated the 148 recorded cohort artifacts, then
+counted ordinary direct-call sites and distinct targets in each function. Of
+833 functions containing 715,319 body bytes, 251 functions contained at
+least one ordinary direct call and accounted for 529,797 body bytes. Of those,
+209 functions with 243,555 bytes used at most four distinct ordinary-call
+targets; limiting instead to four call sites covered 145 functions and 103,160
+bytes. CoreMark had 3/3 call-containing functions within the four-distinct
+bound; yyjson had 8/9 and PCRE2 had 27/30.
+
+The existing hint scan sees direct calls and their loop depth; later inline
+planning walks caller bytecode again. These counts motivate testing a bounded,
+source-ordered distinct-target handoff with an overflow fallback. The census
+does not establish how many calls actually qualify for inline planning, how
+much time a handoff saves, or whether its bookkeeping outweighs the saved walk.
+It includes distinct imported and local targets, and makes no execution or RSS
+claim. Drivers and output: `/tmp/wago-inline-{site,unique}-census.go` and
+`/tmp/wago-inline-{site,unique}-census.txt`. The shared host lock covered both
+builds and censuses.
