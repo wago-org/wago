@@ -721,3 +721,21 @@ two representative TinyGo standalone test families passed when rerun with Go
 and logs are `wago-pin-lookup{,-repeat}-148.jsonl`,
 `wago-pin-lookup-parity.json`, `wago-pin-lookup-tests.log`, and
 `wago-pin-tinygo-tests.log`.
+
+A 15-pair fresh-process Darwin ARM64 comparison after the pin-lookup change
+used exact main `266b67c7b947b363c04802c3500a10646dd22984` and the same 148
+hash-verified artifacts. Candidate/main per-workload median ratios were 0.9903
+geometric and 0.9908 arithmetic for compile time, and 1.0024 for peak RSS by
+either mean. The arithmetic mean of workload median compile times was 0.420 ms
+for main and 0.406 ms for candidate; mean peak RSS was 8.677 and 8.698 MiB.
+The Go 1.27.1 probe reported GOMAXPROCS=16 and requested one function worker.
+Native code sizes matched; the earlier execution and byte-image comparisons do
+not include a fresh execution capture for this final commit, though its images
+matched its preceding branch. The host lock's historical power-saving notice
+applies unless independently superseded. These results do not meet either
+requested reduction. Raw samples are `wago-pin-v-main-148.jsonl`.
+
+The complete `cli/manager/internal/standalone` package subsequently passed with
+Go 1.25.8 and TinyGo 0.41.1 (`wago-pin-tinygo-full.log`), resolving the package
+failure caused by selecting Go 1.27 for the previous full-suite run. This was a
+package rerun, not a complete repository-wide rerun under Go 1.25.8.
