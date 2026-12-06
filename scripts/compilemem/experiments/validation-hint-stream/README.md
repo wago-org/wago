@@ -42,6 +42,14 @@ Raw samples: `/tmp/wago-fused-shortmem-switch-148.jsonl`. This result is not a
 reason to ship the switch. Previous phase-only screens excluded emission and
 are not public compile measurements.
 
+A follow-up cached the previous two opcodes and indices in local variables within
+the validator scalar run, synchronizing them at observer callbacks. Packed hints
+still matched on all 148 artifacts, but a separate same-binary 15-pair screen
+measured a 1.0149 geometric compile ratio and a 1.0058 geometric RSS ratio,
+with matching native byte counts. Those separate batches do not isolate a
+small effect of caching, but neither demonstrates a public-path gain. The
+variant was discarded; raw samples are `/tmp/wago-fused-cached-switch-148.jsonl`.
+
 Recreate the overlay without modifying a checkout:
 
 ```sh
