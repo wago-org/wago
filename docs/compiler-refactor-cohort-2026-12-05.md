@@ -2251,3 +2251,17 @@ sizes matched; this capture did not repeat the execution-oracle comparison.
 The shared host lock covered both batches. Raw samples:
 `/tmp/wago-stream-giant-v-main.jsonl` and
 `/tmp/wago-stream-mapped-v-main-148.jsonl`.
+
+### Memory-width handoff (discarded)
+
+An ARM64 prototype computed memory-zero's address width once for each scalar
+integer or floating load and passed it through existing bounds-range and
+address-mode lowering, replacing repeated cached-width lookups. ARM64 backend
+and public runtime suites passed. Fifteen paired Darwin ARM64 fresh-process
+samples across 148 hash-verified artifacts, Go 1.27.1, one worker and
+`GOMAXPROCS=1`, gave candidate/control geometric ratios of 0.9993 for compile
+time and 1.0006 for peak RSS. Native sizes matched; exact hashes, all feature
+profiles and execution were not separately qualified. The prototype was
+discarded because the measurement did not support a meaningful gain. The
+shared host lock covered build, tests and capture. Raw samples:
+`/tmp/wago-memory-width-148.jsonl`.
