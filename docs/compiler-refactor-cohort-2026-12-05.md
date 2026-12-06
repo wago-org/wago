@@ -1239,3 +1239,16 @@ other accounting differences may explain the discrepancy, but were not proven.
 These cgo diagnostic programs are not part of Wago or the production design.
 They are `/tmp/wago-text-pages{,-mach,-flags}.go`, with corresponding `.out`
 files; the shared lock covered each build and capture.
+
+### Decoder-pool control
+
+A build overlay disabled ARM64 compiler decoder-scratch retention while keeping
+the same decoder and validation path. In 15 paired Darwin ARM64 fresh-process
+samples across 148 artifacts, Go 1.27.1 with `GOMAXPROCS=1` and one worker,
+candidate/current geometric ratios were 0.9917 for compile and 1.0051 for RSS;
+arithmetic mean workload-median compile was 392.2 versus 390.5 microseconds.
+Native sizes matched. Disabling the pool also removes reuse for repeated
+compiles, which this fresh-process measurement does not assess. The mixed
+result does not justify changing the pooling policy; the overlay was not
+correctness-qualified. Raw samples and overlay are
+`/tmp/wago-no-decode-pool-148.jsonl` and `/tmp/wago-no-decode-pool.json`.
