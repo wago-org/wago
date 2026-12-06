@@ -270,3 +270,13 @@ synthetic many-inline-target case was 0.5% slower in 30 pairs. The extra
 per-opcode check may offset the removed short scan, and the results do not
 justify retaining this prototype. It was not correctness-qualified. Raw
 captures are `inline-summary-{cohort,repeat,many}.jsonl`.
+
+A bounded finalizer overlay recorded up to 64 conditional-branch-pair sites in
+the existing branch-target scan and reused them instead of scanning the entire
+native body again. Overflow retained the original full scan. All 148 native image
+hashes matched the existing compiler. Nine paired cohort samples showed 0.6%
+slower compilation and 0.1% lower RSS; eight-pair large samples were flat for
+SQLite and 1.5–1.7% faster for esbuild and the synthetic giant body. These
+mixed, small differences do not establish a general gain, and the prototype was
+not retained or otherwise correctness-qualified. Raw captures are
+`branch-sites-{cohort,large}.jsonl`.
