@@ -660,6 +660,15 @@ type Data struct {
 	Init []byte
 }
 
+// compactDataRecord is a compiler-only view into an immutable data section.
+// Byte offsets are relative to Module.compactDataBytes.
+type compactDataRecord struct {
+	offsetStart, offsetEnd uint32
+	initStart, initEnd     uint32
+	memory                 uint32
+	kind                   DataModeKind
+}
+
 type Func struct {
 	Locals Locals
 	Body   Expr
@@ -735,6 +744,8 @@ type Module struct {
 	DataCount         *uint32
 	Code              []Func
 	Data              []Data
+	compactData       []compactDataRecord
+	compactDataBytes  []byte
 
 	UsesCompactImports bool
 
@@ -749,6 +760,29 @@ type Module struct {
 	structuralTypeCache  *structuralTypeKeyCache
 	typeIndexDirectory   *moduleTypeIndexDirectory
 	importIndexDirectory *moduleImportIndexDirectory
+}
+
+// NumDataSegments returns the number of decoded data segments, including
+// compiler-private byte-backed views.
+func (m *Module) NumDataSegments() int {
+	if m.compactData != nil {
+		return len(m.compactData)
+	}
+	return len(m.Data)
+}
+
+// DataSegment returns a value view of one data segment. Its byte slices borrow
+// the same immutable input storage as ordinary byte-backed decoded modules.
+func (m *Module) DataSegment(index int) Data {
+	if m.compactData == nil {
+		return m.Data[index]
+	}
+	r := m.compactData[index]
+	d := Data{Mode: DataMode{Kind: r.kind, Mem: MemIdx(r.memory)}, Init: m.compactDataBytes[r.initStart:r.initEnd]}
+	if r.kind == DataActive {
+		d.Mode.Offset.BodyBytes = m.compactDataBytes[r.offsetStart:r.offsetEnd]
+	}
+	return d
 }
 
 func (m *Module) ImportedFuncCount() int { return m.importCount(ExternFunc) }

@@ -592,7 +592,7 @@ func stagedExceptionHandlingShape(m *wasm.Module, exceptionReferences, tailCalls
 		return err
 	}
 	exactTailTable := tailCalls && m.TableCount() == 1 && m.ImportedTableCount() == 0 && len(m.Elements) == 1
-	if m.MemCount() != 0 || m.GlobalCount() != 0 || len(m.Data) != 0 || (m.TableCount() != 0 && !exactTailTable) || (len(m.Elements) != 0 && !exactTailTable && !hasFuncrefPayload) {
+	if m.MemCount() != 0 || m.GlobalCount() != 0 || m.NumDataSegments() != 0 || (m.TableCount() != 0 && !exactTailTable) || (len(m.Elements) != 0 && !exactTailTable && !hasFuncrefPayload) {
 		return errors.New("bounded exception handling requires functions without memory/global/data state and only the exact immutable local tail table")
 	}
 	for _, ex := range m.Exports {
@@ -781,7 +781,7 @@ const (
 )
 
 func stagedNullReferenceProductShape(m *wasm.Module) (stagedNullReferenceProduct, error) {
-	if m == nil || len(m.Imports) != 0 || m.Start != nil || m.TagCount() != 0 || m.MemCount() != 0 || m.TableCount() != 0 || len(m.Elements) != 0 || len(m.Data) != 0 {
+	if m == nil || len(m.Imports) != 0 || m.Start != nil || m.TagCount() != 0 || m.MemCount() != 0 || m.TableCount() != 0 || len(m.Elements) != 0 || m.NumDataSegments() != 0 {
 		return 0, errors.New("null-reference product requires only local functions and immutable local globals")
 	}
 	if len(m.Types) == 10 && m.FuncCount() == 9 && len(m.Code) == 9 && len(m.Globals) == 18 && len(m.Exports) == 9 {
@@ -1558,12 +1558,12 @@ func moduleSegmentStateCounts(m *wasm.Module) (elemCount, dataCount int) {
 			elemCount = i + 1
 		}
 	}
-	for i := range m.Data {
-		if m.Data[i].Mode.Kind == wasm.DataPassive {
+	for i := 0; i < m.NumDataSegments(); i++ {
+		if m.DataSegment(i).Mode.Kind == wasm.DataPassive {
 			dataCount = i + 1
 		}
 	}
-	if elemCount == len(m.Elements) && dataCount == len(m.Data) {
+	if elemCount == len(m.Elements) && dataCount == m.NumDataSegments() {
 		// Every declared index already has a passive descriptor slot (including
 		// the common zero-segment case), so no instruction walk is needed.
 		return elemCount, dataCount
@@ -1576,7 +1576,7 @@ func moduleSegmentStateCounts(m *wasm.Module) (elemCount, dataCount int) {
 				// nevertheless disagrees, reserve every declared slot rather than emit
 				// code that can index beyond the runtime descriptor arrays.
 				elemCount = len(m.Elements)
-				dataCount = len(m.Data)
+				dataCount = m.NumDataSegments()
 			}
 		} else {
 			instrsSegmentStateCounts(fn.Body.Instrs, &elemCount, &dataCount)

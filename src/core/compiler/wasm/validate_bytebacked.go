@@ -202,7 +202,7 @@ func decodeDirectModuleLimited(data []byte, features ValidationFeatures, limits 
 }
 
 func decodeDirectModuleInnerLimits(data []byte, features ValidationFeatures, limits DecodeLimits) (*directModule, error) {
-	return decodeDirectModuleInnerLimitsMode(data, features, limits, false, nil, copyCustomPayloads)
+	return decodeDirectModuleInnerLimitsMode(data, features, limits, false, nil, copyCustomPayloads, false)
 }
 
 type customPayloadMode uint8
@@ -213,7 +213,7 @@ const (
 	omitCustomPayloads
 )
 
-func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures, limits DecodeLimits, deferCodeBodies bool, storage *CompilerDecodeScratch, customPayloads customPayloadMode) (*directModule, error) {
+func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures, limits DecodeLimits, deferCodeBodies bool, storage *CompilerDecodeScratch, customPayloads customPayloadMode, compactData bool) (*directModule, error) {
 	// Keep the top-level cursor in this frame. TinyGo's conservative collector
 	// can otherwise lose the heap-allocated reader while its backing slice is
 	// still being consumed across allocation-heavy section decoding.
@@ -292,7 +292,7 @@ func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures,
 			}
 			dm.seenCode = true
 		case secData:
-			err = decodeDirectDataSectionInto(dm, &sub, storage)
+			err = decodeDirectDataSectionInto(dm, &sub, storage, compactData)
 		default:
 			err = decodeSection(&dm.m, &sub, id)
 		}
@@ -313,7 +313,7 @@ func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures,
 	if len(dm.m.FuncTypes) != len(dm.m.Code) {
 		return nil, &DecodeError{Code: ErrInvalidModule, Offset: len(data)}
 	}
-	if dm.m.DataCount != nil && uint64(*dm.m.DataCount) != uint64(len(dm.m.Data)) {
+	if dm.m.DataCount != nil && uint64(*dm.m.DataCount) != uint64(dm.m.NumDataSegments()) {
 		return nil, &DecodeError{Code: ErrInvalidModule, Offset: len(data)}
 	}
 	if dm.m.DataCount == nil && dm.usesDataCountInstr {
@@ -460,10 +460,10 @@ func decodeDirectGlobalSection(dm *directModule, r *reader) error {
 }
 
 func decodeDirectDataSection(dm *directModule, r *reader) error {
-	return decodeDirectDataSectionInto(dm, r, nil)
+	return decodeDirectDataSectionInto(dm, r, nil, false)
 }
 
-func decodeDirectDataSectionInto(dm *directModule, r *reader, storage *CompilerDecodeScratch) error {
+func decodeDirectDataSectionInto(dm *directModule, r *reader, storage *CompilerDecodeScratch, compactData bool) error {
 	n, err := r.u32()
 	if err != nil {
 		return err
@@ -478,6 +478,25 @@ func decodeDirectDataSectionInto(dm *directModule, r *reader, storage *CompilerD
 	if uint64(n) > uint64(r.left()/2) {
 		return &DecodeError{Code: ErrIndexOutOfBounds, Offset: r.off()}
 	}
+	if compactData && storage != nil && n >= 4096 && uint64(len(r.data)) <= uint64(^uint32(0)) {
+		if uint64(cap(storage.compactData)) >= uint64(n) {
+			dm.m.compactData = storage.compactData[:n]
+		} else {
+			dm.m.compactData = make([]compactDataRecord, n)
+		}
+		storage.compactData = dm.m.compactData
+		dm.m.compactDataBytes = r.data
+		for i := range dm.m.compactData {
+			var rec compactDataRecord
+			d, _, err := decodeDirectData(r, &rec)
+			if err != nil {
+				return err
+			}
+			rec.kind, rec.memory = d.Mode.Kind, uint32(d.Mode.Mem)
+			dm.m.compactData[i] = rec
+		}
+		return nil
+	}
 	if storage != nil && storage.data != nil && uint64(cap(storage.data)) >= uint64(n) {
 		dm.m.Data = storage.data[:n]
 	} else {
@@ -487,7 +506,7 @@ func decodeDirectDataSectionInto(dm *directModule, r *reader, storage *CompilerD
 		storage.data = dm.m.Data
 	}
 	for i := range dm.m.Data {
-		d, off, err := decodeDirectData(r)
+		d, off, err := decodeDirectData(r, nil)
 		if err != nil {
 			return err
 		}
@@ -499,7 +518,7 @@ func decodeDirectDataSectionInto(dm *directModule, r *reader, storage *CompilerD
 	return nil
 }
 
-func decodeDirectData(r *reader) (Data, directConstExpr, error) {
+func decodeDirectData(r *reader, rec *compactDataRecord) (Data, directConstExpr, error) {
 	flags, err := r.u32()
 	if err != nil {
 		return Data{}, directConstExpr{}, err
@@ -508,11 +527,17 @@ func decodeDirectData(r *reader) (Data, directConstExpr, error) {
 	var off directConstExpr
 	switch flags {
 	case 0:
+		if rec != nil {
+			rec.offsetStart = uint32(r.off())
+		}
 		e, err := readDirectConstExprBytes(r)
 		if err != nil {
 			return d, off, err
 		}
 		off = e
+		if rec != nil {
+			rec.offsetEnd = uint32(r.off())
+		}
 		d.Mode = DataMode{Kind: DataActive}
 	case 1:
 		d.Mode = DataMode{Kind: DataPassive}
@@ -521,11 +546,17 @@ func decodeDirectData(r *reader) (Data, directConstExpr, error) {
 		if err != nil {
 			return d, off, err
 		}
+		if rec != nil {
+			rec.offsetStart = uint32(r.off())
+		}
 		e, err := readDirectConstExprBytes(r)
 		if err != nil {
 			return d, off, err
 		}
 		off = e
+		if rec != nil {
+			rec.offsetEnd = uint32(r.off())
+		}
 		d.Mode = DataMode{Kind: DataActive, Mem: MemIdx(mi)}
 	default:
 		return d, off, &DecodeError{Code: ErrInvalidSection, Offset: r.off()}
@@ -534,9 +565,15 @@ func decodeDirectData(r *reader) (Data, directConstExpr, error) {
 	if err != nil {
 		return d, off, err
 	}
+	if rec != nil {
+		rec.initStart = uint32(r.off())
+	}
 	d.Init, err = r.bytes(int(n))
 	if err != nil {
 		return d, off, err
+	}
+	if rec != nil {
+		rec.initEnd = uint32(r.off())
 	}
 	return d, off, nil
 }
@@ -1641,8 +1678,9 @@ func DecodeModuleForLinkValidation(data []byte, features ValidationFeatures) (*M
 // decode. The returned module may use them until Reset. Callers must finish
 // every use of the module before releasing or reusing this scratch.
 type CompilerDecodeScratch struct {
-	code []Func
-	data []Data
+	code        []Func
+	data        []Data
+	compactData []compactDataRecord
 }
 
 // Reset severs references to the previous input and drops unusual capacities.
@@ -1650,6 +1688,11 @@ func (s *CompilerDecodeScratch) Reset() {
 	remaining := 64 << 10
 	s.code = retainDecodeDescriptors(s.code, &remaining)
 	s.data = retainDecodeDescriptors(s.data, &remaining)
+	if cap(s.compactData) > remaining/int(unsafe.Sizeof(compactDataRecord{})) {
+		s.compactData = nil
+	} else {
+		s.compactData = s.compactData[:0]
+	}
 }
 
 func retainDecodeDescriptors[T Func | Data](values []T, remaining *int) []T {
@@ -1671,8 +1714,18 @@ func (s *CompilerDecodeScratch) DecodeForValidation(data []byte, features Valida
 	return s.decodeForValidation(data, features, borrowCustomPayloads)
 }
 
+// DecodeForCompilation is the private compiler path. Large data sections use
+// compact byte-backed records until the frontend publishes owned metadata.
+func (s *CompilerDecodeScratch) DecodeForCompilation(data []byte, features ValidationFeatures) (*Module, error) {
+	return s.decodeForValidationMode(data, features, borrowCustomPayloads, true)
+}
+
 func (s *CompilerDecodeScratch) decodeForValidation(data []byte, features ValidationFeatures, customPayloads customPayloadMode) (*Module, error) {
-	dm, err := decodeDirectModuleInnerLimitsMode(data, features, DecodeLimits{}, true, s, customPayloads)
+	return s.decodeForValidationMode(data, features, customPayloads, false)
+}
+
+func (s *CompilerDecodeScratch) decodeForValidationMode(data []byte, features ValidationFeatures, customPayloads customPayloadMode, compactData bool) (*Module, error) {
+	dm, err := decodeDirectModuleInnerLimitsMode(data, features, DecodeLimits{}, true, s, customPayloads, compactData)
 	runtime.KeepAlive(data)
 	if err != nil {
 		return nil, err

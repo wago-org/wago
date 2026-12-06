@@ -310,7 +310,16 @@ func cloneBodyEditModule(m *Module) *Module {
 			e.Kind.Exprs[j] = cloneBodyEditExpr(e.Kind.Exprs[j])
 		}
 	}
-	out.Data = cloneBodySlice(m.Data)
+	if m.compactData == nil {
+		out.Data = cloneBodySlice(m.Data)
+	} else {
+		out.Data = make([]Data, m.NumDataSegments())
+		for i := range out.Data {
+			out.Data[i] = m.DataSegment(i)
+		}
+	}
+	out.compactData = nil
+	out.compactDataBytes = nil
 	for i := range out.Data {
 		out.Data[i].Mode.Offset = cloneBodyEditExpr(out.Data[i].Mode.Offset)
 		out.Data[i].Init = bytes.Clone(out.Data[i].Init)

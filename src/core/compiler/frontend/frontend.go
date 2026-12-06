@@ -960,7 +960,8 @@ func elemKindName(k wasm.ElemKindKind) string {
 }
 
 func (p supportPass) data() error {
-	for i, d := range p.m.Data {
+	for i := 0; i < p.m.NumDataSegments(); i++ {
+		d := p.m.DataSegment(i)
 		switch d.Mode.Kind {
 		case wasm.DataActive:
 			if d.Mode.Mem != 0 && !p.feat.MultiMemory {
@@ -1079,8 +1080,8 @@ func needsPublicFuncrefHostReentry(m *wasm.Module, tables []TableRuntimeShape) b
 
 func passiveDataDescriptorCount(m *wasm.Module) int {
 	maxIdx := -1
-	for i := range m.Data {
-		if m.Data[i].Mode.Kind == wasm.DataPassive {
+	for i := 0; i < m.NumDataSegments(); i++ {
+		if m.DataSegment(i).Mode.Kind == wasm.DataPassive {
 			maxIdx = i
 		}
 	}
@@ -2475,8 +2476,8 @@ func ModuleNonCodeRequiresSIMD(m *wasm.Module) bool {
 			}
 		}
 	}
-	for i := range m.Data {
-		if exprRequiresSIMD(m.Data[i].Mode.Offset) {
+	for i := 0; i < m.NumDataSegments(); i++ {
+		if exprRequiresSIMD(m.DataSegment(i).Mode.Offset) {
 			return true
 		}
 	}

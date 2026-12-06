@@ -526,7 +526,8 @@ func (v *moduleValidator) validateModule() error {
 		}
 	}
 	activeData := 0
-	for _, d := range v.m.Data {
+	for i := 0; i < v.m.NumDataSegments(); i++ {
+		d := v.m.DataSegment(i)
 		if d.Mode.Kind == DataActive {
 			activeData++
 			flags, ok := v.memoryProperties(uint32(d.Mode.Mem))
@@ -549,7 +550,7 @@ func (v *moduleValidator) validateModule() error {
 			}
 		}
 	}
-	if v.m.DataCount != nil && int(*v.m.DataCount) != len(v.m.Data) {
+	if v.m.DataCount != nil && int(*v.m.DataCount) != v.m.NumDataSegments() {
 		return v.err(ErrInvalidDataCount, "")
 	}
 	_ = activeData
