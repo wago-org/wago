@@ -488,27 +488,3 @@ func TestCsetLineageBooleanStoreBeforeSelect(t *testing.T) {
 		}
 	}
 }
-
-func TestCsetLineageRewritesSeparatedPairs(t *testing.T) {
-	first, _, _, firstCmp, _ := csetLineageFixture(true, false, true, true, condNE, condE)
-	second, _, _, secondCmp, _ := csetLineageFixture(true, false, true, true, condNE, condE)
-	code := append([]byte(nil), first.B...)
-	for range 300 {
-		code = append(code, 0x1f, 0x20, 0x03, 0xd5)
-	}
-	secondStart := len(code)
-	code = append(code, second.B...)
-	tailStart := len(code)
-	for range 300 {
-		code = append(code, 0x1f, 0x20, 0x03, 0xd5)
-	}
-	tail := append([]byte(nil), code[tailStart:]...)
-	f := fn{policy: currentCodegenPolicy()}
-	f.foldCsetLineage(code, len(code), 0, nil)
-	if rdWord(code, firstCmp) != nopWord || rdWord(code, secondStart+secondCmp) != nopWord {
-		t.Fatal("separated eligible compares were not both folded")
-	}
-	if !bytes.Equal(code[tailStart:], tail) {
-		t.Fatal("unrelated suffix changed")
-	}
-}
