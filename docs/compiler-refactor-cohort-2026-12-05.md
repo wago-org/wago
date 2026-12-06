@@ -228,3 +228,13 @@ showed effectively no change. Artifact size is only an upper-bound proxy for
 body size, but this control indicates layout or measurement noise rather than
 a demonstrated arena improvement. Neither policy was retained. Raw samples
 are `arena-{heap-cohort,late-cohort,late-repeat}.jsonl`.
+
+An overlay reset only the active lengths of the reusable control-merge and
+root sidecars instead of clearing their full capacities. The nine-pair cohort
+capture showed 0.4% lower compile time and 0.2% lower RSS. In eight paired
+large-input samples SQLite was 2.1% faster, esbuild unchanged, and the
+synthetic giant body 1.3% faster; in a 12-pair repeat SQLite and esbuild were
+unchanged and the giant body was 2.2% faster. Since the giant is a single body,
+a between-function reset is not an established explanation for that movement.
+The probe was discarded pending a causal demonstration. Captures are
+`ctrl-active-{cohort,large,large-repeat}.jsonl`.
