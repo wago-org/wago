@@ -2875,3 +2875,20 @@ rich-caller compile gain, and the split was discarded. The shared host lock
 covered builds, tests and capture. Patch, samples and audit:
 `/tmp/wago-outline-lean.patch`, `/tmp/wago-outline-lean-148.jsonl`, and
 `/tmp/wago-outline-lean-audit.txt`.
+
+### Depth-triggered validator control reservation (discarded)
+
+A prototype reserved 128 validator control frames when a body of at least
+4 KiB reached eight nested frames, preserving the ordinary growth path for
+shallow or smaller bodies. Validator, ARM64 backend and public runtime suites
+passed. Fifteen paired fresh-process Darwin ARM64 samples across 148 hash-
+verified artifacts, Go 1.27.1, `GOMAXPROCS=1` and one worker, gave
+candidate/control geometric ratios of 0.9942 for compile and 1.0071 for peak
+RSS; PCRE2 compile measured 1.0043 and yyjson 1.0232 in this run. Native sizes
+matched; exact hashes, execution and a separate allocation census were not
+checked. A busy virtual machine was present, and the sub-percent cohort timing
+movement is noisy. The extra reservation did not improve measured RSS and was
+discarded. The shared host lock covered builds, tests and capture. Patch,
+samples and audit: `/tmp/wago-validator-reserve.patch`,
+`/tmp/wago-validator-reserve-148.jsonl`, and
+`/tmp/wago-validator-reserve-audit.txt`.
