@@ -57,6 +57,24 @@ is incomplete and must not be used in production. It also needs correct
 scratch accounting, bounded sidecar growth, malformed-input and overflow tests,
 call-preservation support and full metadata and execution qualification.
 
+A validation-gated variant passes the already validated function facts to the
+backend and collects summaries only for functions with loops and possible
+calls or relevant helpers. It kept the same 948 observed substitutions in 35
+artifacts. ARM64 backend and public runtime suites passed, including the
+serial/parallel sidecar tests; all 148 native image hashes and lengths matched.
+A 15-pair public-compile screen measured geometric candidate/control ratios
+of 1.0004 compile and 0.9960 peak RSS. Within that same capture, the 35
+workloads with recorded substitutions measured 1.0066 compile and 1.0007 RSS;
+the other 113 measured 0.9985 and 0.9946. The activation census was collected
+with a separate instrumented build. Those small differences are noisy and
+are not evidence of the requested gain. The overlay remains experimental: its
+sidecar capacity is not charged to scratch statistics, calls and unsupported
+cases fall back, source identity and option coverage need more tests, and
+metadata, first-call, steady execution and TinyGo are unqualified. The saved
+patch is `gated-consumer.patch`; raw samples, hashes and activation census are
+`/tmp/wago-summary-gated-148.jsonl`, `/tmp/wago-summary-gated-hash-148.json`,
+and `/tmp/wago-summary-gated-census-148.json`.
+
 Before this can replace any scan, broaden comparison with
 `scanLoopSetLocals` to include barriers, all call forms,
 inline local bases, nested scopes, work limits, wide locals and incomplete or
