@@ -2613,3 +2613,17 @@ backend loop/trap tests passed, as did the public regression with race
 instrumentation. The shared host lock covered these checks. This is a
 correctness gate, not a performance improvement. Diagnostic output is
 `/tmp/wago-memory-effect-diagnostics.txt`.
+
+### Initialized operand allocation (discarded)
+
+An ARM64 prototype allocated concrete and deferred operand records with their
+already-known payload in one operation, while keeping the zero-initialized
+allocation interface for other callers. ARM64 backend, public runtime and
+register-check suites passed. Fifteen paired Darwin ARM64 fresh-process
+samples over 148 hash-verified artifacts, Go 1.27.1, `GOMAXPROCS=1` and one
+worker, gave candidate/control geometric ratios of 1.0114 compile and 1.0049
+peak RSS. Native sizes matched; image hashes and execution were not separately
+qualified. The prototype was discarded before further qualification because
+it did not improve the measured path. The shared host lock covered builds,
+tests and capture. Raw samples and patch are `/tmp/wago-operand-init-148.jsonl`
+and `/tmp/wago-operand-init-prototype.patch`.
