@@ -1083,3 +1083,21 @@ for peak RSS. Arithmetic mean workload-median compile was 389.8 versus 390.2
 microseconds; native sizes matched. These results do not justify retaining the
 sidecar. Raw samples and patch: `/tmp/wago-loop-sparse-148.jsonl` and
 `/tmp/wago-loop-handoff-sparse.patch`.
+
+### Darwin live mapping attribution for tiny compile
+
+A diagnostic built one Go 1.27.1 public-compile probe that could pause either
+immediately before or immediately after compiling the same tiny-add artifact.
+Separate fresh processes used the same binary, `GOMAXPROCS=1`, one function
+worker, and the shared lock. One `vmmap -wide -noCoalesce` snapshot per phase
+reported the executable's resident `__TEXT` at 2,064 KiB before and 3,632 KiB
+after compile. Total resident untagged regions were 1,056 and 1,168 KiB;
+Darwin physical footprint was 3,361 and 3,473 KiB. These are single snapshots,
+not a matched peak measurement or a complete causal attribution. `vmmap`
+physical footprint, process RSS and its sum of shared mapping residency are
+different accounting measures: the 3.4 MiB footprint must not be substituted
+for the benchmark's approximately 8 MiB peak RSS. The result suggests that
+faulted executable pages are a meaningful part of the fresh-process RSS for
+small bodies, alongside writable compiler and runtime state. Raw snapshots and
+temporary driver are `/tmp/wago-vmmap-{before,after}.txt` and
+`/tmp/wago-rss-matched.go`.
