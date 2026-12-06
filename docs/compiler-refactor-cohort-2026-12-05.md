@@ -216,18 +216,13 @@ did not justify the extra path, so neither variant was retained. Raw captures
 are `const-run-cohort.jsonl`, `const-run-start-cohort.jsonl`, and
 `const-run-start-repeat.jsonl`.
 
-The ARM64 operand tape currently uses pointer-free 24-byte nodes with bounded
-chunk reuse; custom pointer-bearing data lives in a sidecar. Two overlay builds
-tested mapping its scratch later (128 KiB of module bodies instead of 8 KiB on
-Darwin), and never mapping it. Heap-only measured flat compilation and 0.2%
-higher RSS across nine pairs. Delayed mapping measured 0.7% and 0.6% lower
-compile geometric means in nine- and 15-pair captures, with unchanged RSS.
-However, the repeat's 133 artifacts smaller than 8 KiB showed a 0.6% gain even
-though their policy was unchanged; the 13 artifacts between 8 and 128 KiB
-showed effectively no change. Artifact size is only an upper-bound proxy for
-body size, but this control indicates layout or measurement noise rather than
-a demonstrated arena improvement. Neither policy was retained. Raw samples
-are `arena-{heap-cohort,late-cohort,late-repeat}.jsonl`.
+The ARM64 operand tape uses pointer-free 24-byte nodes with bounded chunk
+reuse; custom pointer-bearing data lives in a sidecar. **Correction:** the
+previous overlay builds intended to compare mapping thresholds did not change
+the public compile path: its direct ARM64 handoff left mapped operand scratch
+disabled. Their small differences were binary-layout or measurement noise and
+do not compare arena policies. Raw controls remain
+`arena-{heap-cohort,late-cohort,late-repeat}.jsonl`.
 
 An overlay reset only the active lengths of the reusable control-merge and
 root sidecars instead of clearing their full capacities. The nine-pair cohort
@@ -314,3 +309,29 @@ and do not meet the requested compile and RSS targets.
 Raw evidence: `verified-main-current-15.jsonl`,
 `verified-main-current-large.jsonl`, `verified-main-current-exec/`, and
 `verified-main-current-outliers/` under the evidence directory above.
+
+## Mapped operand handoff
+
+The ordinary ARM64 public compile handoff now passes the existing mapped
+operand-scratch option, matching the wrapper it bypasses. The arena is bounded,
+contains pointer-free nodes, and is released after the worker finishes. The
+heap path remains the fallback where staging or mappings are unavailable.
+
+Against the immediately preceding branch, nine- and 15-pair cohort samples
+measured compile geometric means +0.1% and -0.5%, and RSS -0.25% and -0.26%.
+Twelve pairs on SQLite and esbuild were within 0.6% for both metrics. The
+synthetic giant body measured 8.0% lower RSS in the first 12 pairs and 7.8%
+lower in a 40-pair repeat; compile time was 1.2% slower in the repeat. This
+is an isolated giant-body gain, not the requested cohort-wide target. Native
+images matched for all 148 cohort artifacts and the giant body. ARM64 backend
+and public API tests passed, as did race-tested mapped-arena lifecycle tests;
+a TinyGo build ran the tiny addition fixture. Captures are
+`map-operand-handoff-{cohort,repeat,large}.jsonl` and
+`map-operand-giant-repeat.jsonl`.
+
+A paused-process `vmmap` probe of the same executable and tiny input reported
+2,112 KiB resident in its own `__TEXT` mapping before compilation and 3,472 KiB
+after compilation. This is a single snapshot, not peak RSS or a breakdown of
+the timing probe's RSS, and macOS physical footprint is a different metric.
+The detailed and summary captures are `vmmap-tiny-{floor,compiled}*.txt` and
+`vmmap-pcre-{floor,compiled}.txt`.
