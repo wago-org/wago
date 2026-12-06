@@ -62,3 +62,28 @@ subphases are not additive exact shares, and the per-function timer overhead
 increased the instrumented compile geometric mean by 5.31%. Raw samples and
 summary: `/tmp/wago-function-phase-173.jsonl` and
 `/tmp/wago-function-phase-173-summary.json`.
+
+## Darwin weighted CPU profile
+
+`weighted-plan.py` derives inverse-cold-time iteration weights from a paired
+capture, verifies each artifact's hash, and writes a tab-separated plan.
+`weighted-profile.go.txt` compiles the plan repeatedly with one Go worker;
+copy it to a `.go` path before building. Use the shared host lock for build
+and capture. The default 40 rounds are repeated warm compiles, so this profile
+must not be interpreted as fresh-process latency or RSS.
+
+A 173-ID Darwin ARM64 capture on this branch sampled 21.56 seconds over 24.45
+seconds. The largest reported stacks were `runtime.kevent` under Go GC
+world-restart (31.2%), `syscall.rawsyscalln` (16.4%), `runtime.madvise`
+(12.8%) and native word stores attributed to `encoding/binary.PutUint32`
+(11.0%). These samples include runtime and operating-system activity; on this
+host `kevent` stacks can include time spent in the runtime poller, while
+stores to mapped output can include page faults. They are not a cold-path
+cost breakdown and cannot be treated as independent CPU savings. A virtual
+machine, browser and other activity were present. The corresponding earlier
+Linux warm profile had a substantially different distribution, making the
+separate Darwin capture useful as a caution against directly transferring its
+hotspot shares. Raw profile, plan, top and host audit are
+`/tmp/wago-darwin-weighted-173.cpu`, `/tmp/wago-darwin-weighted-173.tsv`,
+`/tmp/wago-darwin-weighted-173-top.txt`, and
+`/tmp/wago-darwin-weighted-173-audit.txt`.
