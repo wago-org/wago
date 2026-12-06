@@ -2682,3 +2682,29 @@ host lock covered builds, tests and captures. Raw samples and the final patch
 are `/tmp/wago-operand-run{,-direct}-148.jsonl`,
 `/tmp/wago-operand-run-image-148.jsonl`, and
 `/tmp/wago-operand-run-direct-prototype.patch`.
+
+### Finalizer follow-up scan bounds (discarded)
+
+An instrumented ARM64 census counted selected finalizer invocations across the
+148 artifacts: 299 store-forward scans for functions totaling 692,912 native
+bytes, 193 common-exit comparison scans totaling 562,292 bytes, 29 branch-pair
+scans totaling 162,108 bytes, 49 lineage calls totaling 99,532 bytes, four
+guarded-test calls totaling 7,724 bytes and three zero-branch thread calls
+totaling 7,856 bytes. Counts are per compilation, and the byte totals are
+function sizes at entry, not exact bytes read or CPU cost. A separate census
+found only four repeated-store indirect-branch scans, totaling 16,328 bytes.
+Instrumentation changes the build.
+
+A prototype used the existing first native-word scan to bound the later
+common-exit comparison search to its first and last possible roots, retaining
+the full function for flag-liveness checks. Backend, public runtime and
+register-check suites passed, including a full-versus-bounded search test.
+Fifteen paired Darwin ARM64 fresh-process samples on 148 hash-verified
+artifacts, Go 1.27.1 with `GOMAXPROCS=1` and one worker, measured
+candidate/control geometric ratios of 0.9991 compile and 1.0039 peak RSS.
+Native sizes matched; image hashes and execution were not separately qualified.
+The small mixed result did not justify the extra preflight state, so the
+prototype was discarded. The shared host lock covered builds, tests and
+captures. Raw outputs and patch are `/tmp/wago-finalscan-census.txt`,
+`/tmp/wago-repeated-indirect-census.txt`, `/tmp/wago-exit-range-148.jsonl`
+and `/tmp/wago-exit-range-prototype.patch`.
