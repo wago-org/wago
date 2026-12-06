@@ -644,3 +644,13 @@ grid probes were also inconclusive: six 20-pair intervals all included parity.
 No optimization was disabled in production. Raw data are
 `wago-policy-{ceiling,combined}-148.jsonl`, `wago-policy-single-4.jsonl`, and
 `policy-{planning,finalizer}-{exec,outliers}/` and `policy-grid-*/`.
+
+An ARM64 finalizer probe recorded up to 64 store/load candidates during the
+existing native-word scan and retained the full forwarding scan on overflow.
+Focused tests passed, and native images matched for the 148-artifact cohort
+plus SQLite, esbuild and the giant fixture. Nine paired Darwin samples were
+flat for compile geometric mean and 0.4% higher for RSS; nine paired Linux
+samples were 0.1% slower for compile and 1.3% higher for synchronized RSS,
+although PCRE2 alone was 2.5% faster on Linux. The prototype did not show a
+general gain and was discarded before full correctness qualification.
+Captures are `wago-store-sites{,-linux}-148.jsonl`.
