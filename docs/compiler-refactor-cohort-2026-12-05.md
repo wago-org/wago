@@ -941,3 +941,12 @@ ceiling: it indicates that fusing this particular scan cannot by itself move
 the cohort close to the 30% goal. Temporary instrumentation was removed. Raw
 samples and driver are `wago-interval-attribution-148.jsonl` and
 `wago-interval-attribution.py`.
+
+An ARM64 operand-arena probe tracked a conservative per-function union of local
+references, allowing local-overwrite handling to skip a stack walk when a local
+was absent. The mask included local-backed deferred memory and remained
+conservative through operand rewinds. Existing ARM64 backend and public API
+tests passed. Fifteen paired Darwin cohort samples measured 0.29% higher
+compile and 0.31% higher peak-RSS geometric means; native sizes matched. The
+prototype was removed before byte-image, exhaustive mutation-path and broader
+correctness qualification. Raw samples are `wago-local-union-148.jsonl`.
