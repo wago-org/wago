@@ -95,7 +95,10 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 	var multiplyCompareSites [16]int
 	multiplyCompareN := 0
 	multiplyCompareEligible := f.hasLoop && !f.opaqueFragments && !f.moduleEH && len(f.customInstructions) == 0
-	branchPairCandidate, storeLoadCandidate := false, false
+	branchPairCandidate := false
+	var storeLoadSites [64]uint32
+	storeLoadN := 0
+	storeLoadOverflow := false
 	exitCompareCandidate, testCompareCandidate := false, false
 	branchFold := f.opt(optBranchFold)
 	storeLoad := f.opt(optStoreLoadFwd)
@@ -122,10 +125,15 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 			swapHeadSites[swapHeadN] = pc
 			swapHeadN++
 		}
-		// Earlier branch folds never introduce frame loads/stores. An absent
-		// adjacent pair therefore needs no separate forwarding walk later.
-		if storeLoad && !storeLoadCandidate && w&0xbfc003e0 == 0xb90003e0 && pc+8 <= n {
-			storeLoadCandidate = rdWord(b, pc+4)&^uint32(31) == (w|1<<22)&^uint32(31)
+		// Earlier rewrites cannot introduce frame loads/stores. Record bounded
+		// candidates now; overflow falls back to the original whole-function walk.
+		if storeLoad && !storeLoadOverflow && w&0xbfc003e0 == 0xb90003e0 && pc+8 <= n && rdWord(b, pc+4)&^uint32(31) == (w|1<<22)&^uint32(31) {
+			if storeLoadN == len(storeLoadSites) || uint64(pc) > uint64(^uint32(0)) {
+				storeLoadOverflow = true
+			} else {
+				storeLoadSites[storeLoadN] = uint32(pc)
+				storeLoadN++
+			}
 		}
 		if scratchReloadEligible && w&0x7f80001f == 0x52800011 {
 			if scratchReloadN < len(scratchReloadSites) && w == lastScratchMove && pc-lastScratchMoveAt <= maxScratchConstantReloadDistance {
@@ -240,8 +248,12 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 			}
 		}
 	}
-	if storeLoadCandidate {
+	if storeLoadOverflow {
 		f.forwardStoreLoads(b, n, targets)
+	} else {
+		for _, site := range storeLoadSites[:storeLoadN] {
+			f.forwardStoreLoadAt(b, n, int(site), targets, true)
+		}
 	}
 	if exitCompareCandidate {
 		f.foldCommonExitCompares(b, n, targets, entryOffsets...)

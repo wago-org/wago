@@ -3799,3 +3799,46 @@ Overlay, generator, capture, summary and audit are
 `/tmp/wago-wordmap-proof.json`, `/tmp/wago-wordmap-proof-gen.py`,
 `/tmp/wago-wordmap-proof-148.jsonl`, `/tmp/wago-wordmap-proof-summary.json`,
 and `/tmp/wago-wordmap-proof-audit.txt`.
+
+### Bounded finalizer store/load sites
+
+The ARM64 native finalizer now records up to 64 adjacent stack store/load
+candidate offsets during its existing branch-target scan, then applies the
+same forwarding recipe at those offsets. Earlier passes do not introduce frame
+loads or stores. If the site list or 32-bit offset cannot represent a candidate,
+the finalizer falls back to its original whole-function forwarding walk. The
+fixed list costs 256 bytes of local scratch; it is not a measurement of process
+RSS. A differential test checks the old full walk against the bounded path
+with 32- and 64-bit accesses, branch-targeted loads, and 0, 1, 63, 64, 65 and
+130 candidate sites, including overflow.
+
+Two overlay captures against the preceding branch, each with 15 fresh-process
+pairs per artifact, measured candidate/control geometric compile ratios 0.9942
+and 0.9952 and peak-RSS ratios 1.0000 and 1.0001. The source build compared
+with exact main `266b67c7b947b363c04802c3500a10646dd22984` at 0.9036
+compile and 0.9482 peak RSS; mean RSS was 6.57 versus 6.93 MiB. All 148 native
+image hashes and lengths matched the preceding branch, as did both giant-body
+images. A separate 15-pair two-giant-function capture measured 122.2 ms and
+14.97 MiB versus main's 140.3 ms and 46.17 MiB; it is not a cohort result.
+
+All 148 steady and process-cold first-call oracles passed against main. The
+initial steady screen averaged 1.0052 geometric and 1.0068 arithmetic; all
+selected slower outliers and controls included parity in a 30-by-30 repeat.
+Thirty first-call pairs per workload averaged 1.0034 geometric and 1.0037
+arithmetic. A 100-pair repeat of flagged first-call cases included parity
+except JSON serialization, which measured 1.0118 [1.0044, 1.0262]. These
+intervals are exploratory and do not correct for multiple comparisons. VM and
+other host activity limit precision.
+
+ARM64 backend and public runtime tests passed, including the focused full-scan
+comparison; ARM64 register-check tests and Linux ARM64 and AMD64 builds passed.
+TinyGo 0.41.1 with Go 1.25.8 built the public compiler probe and compiled
+tiny-add. The shared lock covered builds, tests and captures. Raw captures,
+summaries and audits are `/tmp/wago-finalizer-sites{,-repeat}-148.jsonl`,
+`/tmp/wago-finalizer-source-v-main-148.jsonl`,
+`/tmp/wago-finalizer-source-v-main-first-call/`,
+`/tmp/wago-finalizer-source-v-main-first-outliers/`,
+`/tmp/wago-finalizer-source-v-main-steady/`,
+`/tmp/wago-finalizer-source-v-main-steady-outliers/`, and
+`/tmp/wago-finalizer-source-v-main-giant.jsonl`. Candidate revision labels on
+captures identify the parent commit because the source was uncommitted then.
