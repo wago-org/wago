@@ -335,3 +335,11 @@ after compilation. This is a single snapshot, not peak RSS or a breakdown of
 the timing probe's RSS, and macOS physical footprint is a different metric.
 The detailed and summary captures are `vmmap-tiny-{floor,compiled}*.txt` and
 `vmmap-pcre-{floor,compiled}.txt`.
+
+With the public mapped-operand handoff enabled, a new overlay raised the Darwin
+mapping threshold from 8 KiB to 128 KiB of module bodies. Fifteen paired
+cohort samples measured 0.25% lower compile-time geometric mean and 0.21%
+higher RSS. The 13 artifacts whose total files were 8–128 KiB measured 0.48%
+lower compile time and 0.41% higher RSS; file size is only an upper bound for
+body size. The differences are small, so the existing threshold remains. Raw
+samples are `active-arena-threshold-cohort.jsonl`.
