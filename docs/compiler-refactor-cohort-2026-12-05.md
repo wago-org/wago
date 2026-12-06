@@ -4755,3 +4755,23 @@ requalified. The shared lock covered the builds and captures; the host was not
 isolated. Raw samples are `/tmp/wago-end-frame-current{,-repeat}-173.jsonl`
 and `/tmp/wago-end-frame-linux{,-repeat}-173.jsonl`; the overlay is
 `/tmp/wago-end-frame-lazy.json`.
+
+### Short scalar memory hint cursor (discarded)
+
+A temporary overlay added a checked reader operation that consumes the common
+two-byte, implicit-memory scalar memarg in one operation. Failure leaves the
+cursor untouched so the existing module-aware classifier handles longer,
+indexed and malformed cases. The ARM64 hint scanner used it in place of two
+reads on a copied cursor followed by a separate advance. This prototype was
+not correctness-qualified beyond the capture, nor was it checked across
+memory64, multi-memory, malformed inputs, native images or execution.
+
+Fifteen alternating fresh-process pairs for the 173 reconstructed IDs on
+Go 1.27.1 Darwin ARM64, one worker and `GOMAXPROCS=1`, produced
+candidate/control geometric ratios of 1.0003 for compile and 0.9973 for peak
+RSS; native sizes matched. These small movements are sensitive to binary
+layout and host activity and do not demonstrate a compile gain, so the
+overlay was not retained. The shared lock covered build and capture. Raw
+samples and summary are `/tmp/wago-short-memarg-173.jsonl` and
+`/tmp/wago-short-memarg-173-summary.json`; the generator and overlay are
+`/tmp/wago-short-memarg-gen.py` and `/tmp/wago-short-memarg-overlay.json`.
