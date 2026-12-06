@@ -4355,3 +4355,21 @@ tests and captures. The generator and raw samples are
 `/tmp/wago-fast-body-generate.py`, `/tmp/wago-fast-body-173.jsonl`,
 `/tmp/wago-fast-body-repeat-173.jsonl`, and
 `/tmp/wago-fast-body-switch-173.jsonl`.
+
+### Batched operand-block unlink (discarded)
+
+An ARM64 prototype detached the contiguous operand subtrees of a completed
+valent block with one schedule-list unlink, then walked them to clear plugin
+sidecars, update deferred counts and recycle IDs. It retained the debug
+register-consumption checks. ARM64 backend, public runtime and
+`wago_regalloccheck` backend suites passed. In 15 alternating fresh-process
+pairs per workload across 173 reconstructed local IDs, with the identical
+public compile caller and Go 1.27.1 on Darwin ARM64, candidate/control
+geometric ratios were 1.0016 for compile and 1.0005 for peak RSS. Native
+image sizes matched; exact bytes, execution, custom plugin cases and other
+build profiles were not separately qualified. The host was not isolated from
+unrelated activity. Verified local artifact hashes do not establish historical
+artifact identity. The flat result did not justify changing operand-list
+invariants, so the prototype was discarded. The shared host lock covered build,
+tests and capture. Samples and summary are `/tmp/wago-bulk-retire-173.jsonl`
+and `/tmp/wago-bulk-retire-173-summary.json`.
