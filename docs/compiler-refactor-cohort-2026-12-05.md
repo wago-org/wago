@@ -1660,3 +1660,18 @@ were not qualified. This broader layout did not reduce RSS and was discarded.
 The profile-driven generator, manually reconciled overlay, and raw samples are
 `/tmp/wago-hot-large-gen.go`, `/tmp/wago-hot-large.json`, and
 `/tmp/wago-hot-large-148.jsonl`.
+
+### Committed Darwin harness main comparison
+
+The committed `scripts/compilemem/darwin` probe was built with Go 1.27.1 from
+the same source file against exact main `266b67c7b947b363c04802c3500a10646dd22984`
+and branch `fefed06789d761d14e9c3b0f1ab41283317cbed9`. Fifteen paired
+fresh-process runs across the 148 hash-verified artifacts used the committed
+runner, one function worker, `GOMAXPROCS=1`, AC power and the shared lock.
+The candidate/main geometric ratios were 0.9982 for compile and 1.0008 for
+peak RSS. Arithmetic means of workload-median compile times were 392.8 and
+381.2 microseconds; mean peak RSS was 6.913 and 6.919 MiB respectively. Native
+sizes matched, which does not independently establish byte or execution parity.
+The samples include revision labels and manifest and binary hashes:
+`/tmp/wago-committed-probe-v-main-148.jsonl`. This lean caller's results should
+not be mixed with the earlier JSON probe or interpreted as meeting the targets.
