@@ -92,6 +92,18 @@ driver verifies artifact hashes before launching, alternates binary order, sets
 `GOMAXPROCS=1`, and records `/usr/bin/time -l` peak RSS and compile time for
 each fresh process. Each record includes binary and manifest hashes and the
 user-supplied revision label; the label is not verified against the binary.
+Summarize the complete capture with:
+
+```
+python3 scripts/compilemem/summarize-darwin.py /tmp/wago-cold.jsonl \
+  --manifest /path/to/manifest.json
+```
+
+The summary rejects a different manifest, missing workloads or paired samples,
+inconsistent binaries, and varying native sizes within one variant. It reports
+absolute means and medians, arithmetic and geometric means of per-workload
+median ratios, the ten highest ratios, and native-size mismatches. Ratios are
+candidate divided by baseline; they do not establish statistical significance.
 Keep build commands, Go version, machine and power state alongside the capture.
 Use an independent native-byte and oracle-checked execution comparison: equal
 native sizes do not imply equal bytes or runtime behavior. Peak RSS includes
