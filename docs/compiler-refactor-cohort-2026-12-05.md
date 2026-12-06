@@ -1924,3 +1924,20 @@ execution and feature-profile correctness were not qualified. Since these two
 recognizers cover only part of the option's work and the result was mixed, the
 prototype was discarded. Raw samples: `/tmp/wago-recipe-hints-148.jsonl`.
 The shared host lock covered builds, test and both measurement batches.
+
+### Shared integer map prefix (discarded)
+
+An ARM64 prototype recorded at most 24 decoded opcode classes during the
+integer-load map screen and reused that bounded result for the immediately
+following integer-word map screen. Each recognizer retained its own work limit;
+incomplete shared screens fell back to the original word-map scan. The ARM64
+backend suite passed. Two 15-pair Darwin ARM64 fresh-process comparisons across
+148 hash-verified artifacts, Go 1.27.1, `GOMAXPROCS=1` and one function worker,
+measured candidate/control compile geometric ratios of 0.9994 and 1.0005 and
+RSS ratios of 1.0004 and 1.0003. CoreMark changed from 0.921 in the first
+capture to 0.995 in the repeat; yyjson changed from 0.984 to 1.008. Native
+sizes matched; hashes, execution, malformed-prefix and budget-boundary parity
+were not separately qualified. The prototype was discarded because the cost
+and complexity were not supported by a repeatable cohort gain. The shared host
+lock covered builds, tests and both captures. Raw samples:
+`/tmp/wago-shared-map-prefix{,-repeat}-148.jsonl`.
