@@ -899,11 +899,43 @@ func readDirectFuncExprBytes(r *reader, stack []exprSkipFrame, widths memargWidt
 	}
 }
 
+// simpleNumericConstExpr recognizes complete, valid scalar constant programs.
+// Anything else follows the authoritative general validator, including all
+// malformed encodings and expressions with additional instructions.
+func simpleNumericConstExpr(body []byte) (ValType, bool) {
+	if len(body) < 3 {
+		return ValType{}, false
+	}
+	r := reader{data: body, pos: 1}
+	var typ ValType
+	var err error
+	switch body[0] {
+	case 0x41:
+		typ = I32
+		_, err = r.i32()
+	case 0x42:
+		typ = I64
+		_, err = r.i64()
+	case 0x43:
+		typ = F32
+		_, err = r.bytes(4)
+	case 0x44:
+		typ = F64
+		_, err = r.bytes(8)
+	default:
+		return ValType{}, false
+	}
+	return typ, err == nil && r.left() == 1 && body[r.pos] == 0x0b
+}
+
 func (v *moduleValidator) validateConstExprDirect(e directConstExpr, want ValType) error {
 	return v.validateConstExprDirectWithGlobalLimit(e, want, len(v.importsOfKind(ExternGlobal))+len(v.m.Globals))
 }
 
 func (v *moduleValidator) validateConstExprDirectWithGlobalLimit(e directConstExpr, want ValType, globalLimit int) error {
+	if typ, ok := simpleNumericConstExpr(e.body); ok && typ == want {
+		return nil
+	}
 	fv := v.constFV
 	if fv == nil {
 		fv = &funcValidator{moduleValidator: v, funcIndex: -1, constOnly: true}

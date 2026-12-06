@@ -595,6 +595,9 @@ func (v *moduleValidator) collectDeclaredFuncsInExpr(expr Expr) {
 		return
 	}
 
+	if _, ok := simpleNumericConstExpr(expr.BodyBytes); ok {
+		return
+	}
 	fv := v.constFV
 	if fv == nil {
 		fv = &funcValidator{moduleValidator: v, funcIndex: -1, constOnly: true}
