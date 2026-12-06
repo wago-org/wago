@@ -18,8 +18,20 @@ are not proof that summaries reproduce the backend's decisions. Instrumented
 results and temporary overlay are `/tmp/wago-loop-summary-census-148.json` and
 `/tmp/wago-loop-summary-overlay.json`.
 
-Before this can replace any scan, compare every summary against
-`scanLoopSetLocals` including scoped constant masks, barriers, all call forms,
+A follow-up `parity.patch` records loop-body offsets and compares each complete
+summary with `scanLoopSetLocals`. Across the same 148 artifacts, all 1,914
+complete summaries matched the original local-write mask and call presence;
+1,451 with selected function constants also matched the original scoped
+constant mask. This check uses a copy of the scanner to finish constant
+selection and does not resolve actual call-preservation decisions. It does not
+cover incomplete summaries, malformed modules, native images, metadata, or
+execution. The diagnostic explicitly performs the original scans and therefore
+cannot measure a speedup. Raw output and overlay are
+`/tmp/wago-loop-summary-const-compare-148.json` and
+`/tmp/wago-loop-summary-compare-overlay.json`.
+
+Before this can replace any scan, broaden comparison with
+`scanLoopSetLocals` to include barriers, all call forms,
 inline local bases, nested scopes, work limits, wide locals and incomplete or
 invalid input. Then measure full scratch including capacity, native bytes and
 metadata, compile time, fresh-process peak RSS and execution. Collection may
