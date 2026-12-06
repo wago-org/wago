@@ -3358,3 +3358,46 @@ captures. Raw captures and summaries are `/tmp/wago-hot-coverage{,-repeat}-148.j
 `/tmp/wago-hot-pcre{,-repeat}-148.jsonl`, `/tmp/wago-hot-pcre-wasm-148.jsonl`,
 `/tmp/wago-hot-all{,-repeat}-148.jsonl`, and
 `/tmp/wago-whole-file-layout-148.jsonl`, with adjacent summary JSON files.
+
+#### Per-source-file split
+
+A further overlay kept each covered function associated with its original
+source file instead of concatenating hundreds of functions. It split the
+covered declarations into early-sorting companion files, left all `init`
+functions in their original files, and retained the original files' build
+constraints in the companion files. This still changes roughly 210 source
+files and creates as many companion files; it is a diagnostic, not yet an
+accepted source layout. Functions were selected from PCRE2 coverage, not from
+a proof that they are hot across all applications.
+
+Against branch build `3af5ea030`, nine and then fifteen paired fresh-process
+samples of the same 148 artifacts measured compile geometric ratios 0.9167 and
+0.9190 and peak RSS geometric ratios 0.9336 and 0.9339. The host was on AC power
+but a VM and other processes were active. Before restoring the companion-file
+build constraints, the native image SHA-256 and size matched the unmodified
+branch on all 148 artifacts; those ARM64 constraints do not select different
+files on this host, but the tested and constraint-restored overlays are not
+the identical source text. ARM64 backend, Wasm validator and public runtime
+package tests passed with the constraint-restored overlay. These comparisons
+are not direct comparisons against main and do not establish execution parity
+or behavior across other build configurations. Raw captures, audits, summaries
+and exact-image results are `/tmp/wago-split-hot{,-repeat}-148.jsonl`,
+`/tmp/wago-split-hot{,-repeat}-audit.txt`, adjacent summaries, and
+`/tmp/wago-split-hash-148.json`.
+The repository-wide Go 1.27 run passed every reported package except
+`cli/manager/internal/standalone`, whose TinyGo subprocesses reported that
+Go 1.27 is unsupported. Its full log is `/tmp/wago-split-hot-test.log`; a
+separate supported-toolchain rerun was started with the overlay propagated
+through `GOFLAGS`.
+The standalone package subsequently passed under Go 1.25.8 with the overlay
+propagated through `GOFLAGS`; the log is `/tmp/wago-split-hot-tinygo-test.log`.
+Cross-builds also passed for Linux ARM64, Linux AMD64 and the Darwin ARM64
+`wago_no_gc` profile. A new build from the constraint-preserving overlay was
+compared directly against main `266b67c7b947b363c04802c3500a10646dd22984`
+(the current remote main), with 15 pairs per workload. Its compile geometric
+ratio was 0.9069 and peak RSS ratio was 0.9417; absolute mean RSS was 6.53 MiB
+versus main's 6.93 MiB. All image sizes matched. A VM used nearly 300% CPU at
+the start and other system processes were active, so timing is contaminated;
+this is not a clean timing qualification. The capture and audit are
+`/tmp/wago-split-hot-v-main-148.jsonl` and
+`/tmp/wago-split-hot-v-main-audit.txt`. Execution-oracle comparison is separate.
