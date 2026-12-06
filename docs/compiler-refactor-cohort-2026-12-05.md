@@ -3638,3 +3638,20 @@ per-instruction validator bookkeeping as a general solution; a broader fused
 consumer remains untested. The shared host lock covered build and capture.
 Overlay, driver, and raw output are `/tmp/wago-hint-simple-census.json`,
 `/tmp/wago-hint-simple-census.py`, and `/tmp/wago-hint-simple-census-148.json`.
+
+### Selector admission probe (discarded)
+
+A temporary ARM64 overlay checked the existing loop, type, depth and opcode
+prerequisites before entering the linear-integer-tree recipe, and checked the
+existing opcode prerequisites before the inverted-logical and shifted-register
+recipes. It did not intentionally alter their order or accepted cases. Fifteen
+paired fresh-process samples for 148 hash-verified artifacts, one worker and
+`GOMAXPROCS=1`, measured candidate/control geometric ratios of 0.9971 compile
+and 1.0007 peak RSS. Native sizes matched. Exact image bytes, correctness and
+execution were not qualified; an active VM and other host work limit precision.
+The small mixed result did not justify retaining duplicate admission checks.
+The shared host lock covered build and capture. Overlay, capture, summary and
+audit are `/tmp/wago-selector-admission.json`,
+`/tmp/wago-selector-admission-148.jsonl`,
+`/tmp/wago-selector-admission-summary.json`, and
+`/tmp/wago-selector-admission-audit.txt`.
