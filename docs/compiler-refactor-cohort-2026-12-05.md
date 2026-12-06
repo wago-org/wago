@@ -2231,3 +2231,23 @@ correctness, and cohort execution were not separately qualified. Because this
 small sample showed no improvement, the added lifetime complexity was
 discarded. Go 1.27.1, one worker and `GOMAXPROCS=1` were used under the shared
 host lock. Raw samples: `/tmp/wago-stream-mapped-reuse-giant.jsonl`.
+
+### Mapped scratch versus exact main
+
+The final mapped-scratch build was compared directly with main
+`266b67c7b947b363c04802c3500a10646dd22984`, using the same Go 1.27.1 Darwin
+ARM64 public-compile harness, one worker and `GOMAXPROCS=1`. On the synthetic
+two-giant-function module, 20 paired fresh processes gave median compile
+times of 134.26 and 119.48 ms and peak RSS of 48,349,184 and 15,818,752 bytes
+(main then branch). Ratios were 0.8899 compile and 0.3272 peak RSS. The
+5,600,224-byte native image hash matched exactly. This is a synthetic
+large-body result and does not establish the cohort-wide target.
+
+In 15 paired fresh processes for each of 148 hash-verified artifacts, the
+branch/main geometric ratios were 1.0020 compile and 1.0034 peak RSS;
+arithmetic means of workload ratios were 1.0027 and 1.0034. Mean workload-
+median peak RSS was 6.912 MiB on main and 6.936 MiB on the branch. Native
+sizes matched; this capture did not repeat the execution-oracle comparison.
+The shared host lock covered both batches. Raw samples:
+`/tmp/wago-stream-giant-v-main.jsonl` and
+`/tmp/wago-stream-mapped-v-main-148.jsonl`.
