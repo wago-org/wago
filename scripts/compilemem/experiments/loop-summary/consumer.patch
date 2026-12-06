@@ -1,0 +1,90 @@
+--- a/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_compile.go
++++ b/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_compile.go
+@@ -1452,0 +1453 @@
++ var loopSummaries []loopSummaryEntry
+@@ -1525,0 +1527 @@
++            if len(m.Code[i].BodyBytes) != 0 && h.flags.has(hintHasCall) {loopSummaries = appendLoopSummaryEntries(loopSummaries,uint32(i),h,scanner.loopSummary.Summaries())}
+@@ -1582,0 +1585 @@
++  loopSummaries: loopSummaries,
+@@ -1881,0 +1885 @@
++ f.loopSummaries = hints.loopSummaries
+--- a/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_control.go
++++ b/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_control.go
+@@ -1000 +1000,2 @@
+-		setLocals, hasCall := scanLoopSetLocals(r, f.classifier, f.scratchState().loopSetLocals, collect)
++        setLocals, hasCall, found := f.useLoopSummary(r, collect, f.scratchState().loopSetLocals)
++        if !found {setLocals, hasCall = scanLoopSetLocals(r, f.classifier, f.scratchState().loopSetLocals, collect)}
+--- a/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_hints.go
++++ b/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_hints.go
+@@ -14,0 +15 @@
++ loopsummary "github.com/wago-org/wago/scripts/compilemem/experiments/loop-summary"
+@@ -127,0 +129 @@
++	view.loopSummaries = loopSummariesFor(s.loopSummaries, function)
+@@ -303 +305 @@
+-	*s = byteBodyScanner{r: byteScanReader{Reader: r}, exprParentOverflow: s.exprParentOverflow, h: h, nLocals: nLocals, nGlobals: nGlobals, selfIdx: selfIdx, localDeclBytes: localDeclBytes, branchHints: branchHints, elig: elig, globalHints: globalHints, m: m, classifier: cached, moduleHints: moduleHints, parallelCalls: parallelCalls, importedFuncs: importedFuncs, entryPrefix: true, collectLoopIntConsts: collectLoopIntConsts, collectLoopMemoryBases: collectLoopMemoryBases, growCalls: s.growCalls}
++	*s = byteBodyScanner{r: byteScanReader{Reader: r}, exprParentOverflow: s.exprParentOverflow, loopSummary: s.loopSummary, h: h, nLocals: nLocals, nGlobals: nGlobals, selfIdx: selfIdx, localDeclBytes: localDeclBytes, branchHints: branchHints, elig: elig, globalHints: globalHints, m: m, classifier: cached, moduleHints: moduleHints, parallelCalls: parallelCalls, importedFuncs: importedFuncs, entryPrefix: true, collectLoopIntConsts: collectLoopIntConsts, collectLoopMemoryBases: collectLoopMemoryBases, growCalls: s.growCalls}
+@@ -485,0 +488,2 @@
++ probe := &s.loopSummary
++ probe.Reset()
+@@ -498,0 +503 @@
++        if loopDepth != 0 { probeLoopInstruction(probe, op, s.r.Reader) }
+@@ -516,0 +522 @@
++            if parent.op == 0x03 { probe.End() }
+@@ -574,0 +581 @@
++            if op == 0x03 { probe.Begin(uint32(s.r.off())) }
+@@ -993,0 +1001,17 @@
++}
++
++var loopSummaryProbeTotal, loopSummaryProbeComplete, loopSummaryProbeConstants, loopSummaryProbeCalls int
++func LoopSummaryProbe() (int,int,int,int) { return loopSummaryProbeTotal,loopSummaryProbeComplete,loopSummaryProbeConstants,loopSummaryProbeCalls }
++func probeLoopInstruction(b *loopsummary.Builder, op byte, r wasm.Reader) {
++ switch {
++ case op==0x21||op==0x22:
++  n,e:=r.U32();if e!=nil {b.Unsupported()} else {b.WriteLocal(n)}
++ case op==0x41||op==0x42:
++  typ:=uint8(1);var value int64;var e error;if op==0x41 {var x int32;x,e=r.I32();value=int64(x)} else {typ=2;value,e=r.I64()};if e!=nil {b.Unsupported();return};consumer,ok:=r.Peek();if !ok{return};value,typ,ok=loopIntConstRegisterValue(consumer,value,typ);if !ok{return};if consumer==0x6c||consumer==0x7e {v:=uint64(value);if typ==1 {v=uint64(uint32(value))};if v!=0&&v&(v-1)==0{return}};b.AddConstant(loopsummary.Constant{Value:value,Type:typ,Consumer:consumer})
++ case op==0x10||op==0x12:
++  _,e:=r.U32();if e!=nil {b.Unsupported()} else {b.AddCall(loopsummary.Call{Opcode:op})}
++ case op==0x11||op==0x13:
++  typ,e:=r.U32();if e!=nil {b.Unsupported();return};table,e:=r.U32();if e!=nil {b.Unsupported();return};b.AddCall(loopsummary.Call{Opcode:op,TypeIndex:typ,TableIndex:table})
++ case op>=0x45&&op<=0xc4,op>=0x28&&op<=0x3e,op>=0x02&&op<=0x05,op>=0x0b&&op<=0x0f,op>=0x1a&&op<=0x1c,op>=0x20&&op<=0x24,op==0x00,op==0x01,op==0x43,op==0x44:
++ default: b.Unsupported()
++ }
+--- a/src/core/compiler/backend/railshot/arm64/compile.go
++++ b/src/core/compiler/backend/railshot/arm64/compile.go
+@@ -182,0 +183 @@
++ loopSummaries []loopSummaryEntry
+--- a/src/core/compiler/backend/railshot/arm64/hints.go
++++ b/src/core/compiler/backend/railshot/arm64/hints.go
+@@ -14,0 +15 @@
++ loopsummary "github.com/wago-org/wago/scripts/compilemem/experiments/loop-summary"
+@@ -119,0 +121 @@
++ loopSummaries []loopSummaryEntry
+@@ -143,0 +146 @@
++ loopSummaries []loopSummaryEntry
+@@ -674,0 +678 @@
++ loopSummary loopsummary.Builder
+--- /dev/null
++++ b/src/core/compiler/backend/railshot/arm64/zz_loop_summary_use_experiment.go
+@@ -0,0 +1,21 @@
++//go:build arm64
++package arm64
++import (
++ "math/bits"
++ loopsummary "github.com/wago-org/wago/scripts/compilemem/experiments/loop-summary"
++ "github.com/wago-org/wago/src/core/compiler/wasm"
++)
++type loopSummaryEntry struct {function,offset uint32; locals uint64; constMask uint8}
++func appendLoopSummaryEntries(dst []loopSummaryEntry, function uint32, h funcHintView, summaries []loopsummary.Summary) []loopSummaryEntry {
++ for _,s:=range summaries {if !s.Complete || s.CallCount!=0 || s.Barrier || len(dst)>=4096 {continue};var mask uint8
++  for _,c:=range s.Constants[:s.ConstantCount] {for i:=0;i<int(h.loopIntConstCount);i++ {if h.loopIntConstTypes>>(2*i)&3==c.Type && h.loopIntConst[i]==c.Value {mask|=1<<i}}}
++  dst=append(dst,loopSummaryEntry{function:function,offset:s.Offset,locals:s.Locals,constMask:mask})
++ };return dst
++}
++func loopSummariesFor(s []loopSummaryEntry, fn int) []loopSummaryEntry {
++ if fn<0{return nil};lo,hi:=0,len(s);for lo<hi {mid:=(lo+hi)/2;if int(s[mid].function)<fn {lo=mid+1}else{hi=mid}};start:=lo;for lo<len(s)&&int(s[lo].function)==fn {lo++};return s[start:lo]
++}
++func (f *fn) useLoopSummary(r *wasm.Reader, uses *scopedLoopConstUses, dst []uint16) ([]uint16,bool,bool) {
++ if f.inlineDepth!=0 || f.localBase!=0 || uses!=nil && uses.work!=nil {return nil,false,false}
++ for _,s:=range f.loopSummaries {if int(s.offset)!=r.Offset(){continue};for mask:=s.locals;mask!=0;mask&=mask-1 {dst=append(dst,uint16(bits.TrailingZeros64(mask)))};if uses!=nil {uses.mask=s.constMask};if dst==nil {dst=[]uint16{}};return dst,false,true};return nil,false,false
++}

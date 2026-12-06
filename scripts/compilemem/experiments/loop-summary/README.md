@@ -39,6 +39,24 @@ work rather than the net effect of replacing those scans. The RSS movement
 and small timing changes are subject to binary layout and host activity. The
 raw samples are `/tmp/wago-loop-summary-collect-148.jsonl`.
 
+`consumer.patch` is a subsequent end-to-end experiment. It compacts complete,
+call-free summaries into a bounded module sidecar and substitutes them at loop
+entry, falling back for calls, wide probes, incomplete summaries and inlining.
+A diagnostic census recorded 948 substitutions in 35 artifacts. All 148 native
+image hashes and lengths matched the original compiler. A 15-pair public-path
+screen measured candidate/control geometric ratios of 1.0153 for compile and
+1.0000 for RSS, so this version does not demonstrate a gain. Raw results are
+`/tmp/wago-summary-use-{148.jsonl,hash-148.json,census-148.json}`. The measured
+version preceded a guard added for tree-backed functions; it is not a
+measurement of the exact final patch.
+
+With that guard, public runtime tests passed, but two ARM64 backend tests failed:
+the serial hint path populates the new sidecar while the parallel hint path does
+not, so the tests correctly detect differing sidecars. This experimental patch
+is incomplete and must not be used in production. It also needs correct
+scratch accounting, bounded sidecar growth, malformed-input and overflow tests,
+call-preservation support and full metadata and execution qualification.
+
 Before this can replace any scan, broaden comparison with
 `scanLoopSetLocals` to include barriers, all call forms,
 inline local bases, nested scopes, work limits, wide locals and incomplete or
