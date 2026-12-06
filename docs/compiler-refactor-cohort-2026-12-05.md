@@ -1121,3 +1121,18 @@ and emission as well as hinting; they do not establish an optimization ceiling
 or a main-versus-branch change. The overlays, driver and captures are
 `/tmp/wago-stage-rss*`, `/tmp/wago-stage-*.vmmap`, and
 `/tmp/wago-bstage-*.vmmap`.
+
+### Outlined import-specific function setup (rejected)
+
+An ARM64 probe moved the guarded host-import dispatch-cache setup out of the
+common function compiler into a non-inlined helper, without changing its
+admission checks. ARM64 backend and public API tests passed. The common Go
+function's machine code shrank from 24,576 to 22,864 bytes, and the helper was
+1,360 bytes. In 15 paired Darwin ARM64 fresh-process samples across the 148
+artifacts, Go 1.27.1 with `GOMAXPROCS=1` and one worker, candidate/current
+geometric ratios were 1.0027 for compile and 1.0058 for RSS. Arithmetic mean
+workload-median compile was 385.2 versus 384.4 microseconds; native sizes
+matched. The result does not establish a benefit from outlining and the change
+was discarded before native byte-image and broader correctness qualification.
+Raw samples and patch: `/tmp/wago-outline-import-148.jsonl`,
+`/tmp/wago-outline-import.patch`.
