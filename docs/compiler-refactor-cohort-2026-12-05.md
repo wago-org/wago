@@ -4411,3 +4411,23 @@ could move activation work but this screen did not measure it; the compile and
 RSS results do not support adoption. The shared host lock covered the build
 and capture. Patch, samples and summary are `/tmp/wago-direct-jit-prototype.patch`,
 `/tmp/wago-direct-jit-173.jsonl`, and `/tmp/wago-direct-jit-173-summary.json`.
+
+### Host-code file-order screens (discarded)
+
+Four temporary Darwin ARM64 overlays reordered 88 existing hot backend files
+containing no package-level `var` declaration or `init` function. They did not
+intentionally alter lowering. Seven alternating fresh-process pairs over 173
+reconstructed local workload IDs, with the identical public compile caller and
+Go 1.27.1, measured candidate/control geometric compile ratios 0.9880, 1.0000,
+0.9937 and 0.9993, and peak-RSS ratios 0.9947, 0.9900, 0.9952 and 0.9978.
+Native sizes matched. Thirty-pair repeats of the first two gave compile ratios
+1.0032 and 1.0053, and RSS ratios 0.9950 and 0.9909. The compilation movement
+was not consistently beneficial, and the small RSS change does not justify
+reordering 88 files. Exact native bytes, execution, build tags and complete
+initialization behavior were not separately qualified, so no layout was
+retained. The host was not isolated from unrelated work; local artifact hashes
+do not establish historical artifact identity. The shared host lock covered
+build and separate captures. Generator, overlays, and samples are
+`/tmp/wago-order-screen-gen.py`, `/tmp/wago-order-screen-{0,1,2,3}.json`,
+`/tmp/wago-order-screen-{0,1,2,3}-173.jsonl`, and
+`/tmp/wago-order-screen-{0,1}-repeat-173.jsonl`.
