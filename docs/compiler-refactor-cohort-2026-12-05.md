@@ -131,3 +131,24 @@ file, write-failure fallback, pending trap-body lookback, activation and
 cleanup. Raw captures are `darwin-staging-final-v-main-{large,cohort}.jsonl`,
 `darwin-stage-final-{instantiate,first,steady}/`, and
 `darwin-staging-final-native-parity.json` in the evidence directory above.
+
+## Follow-up scratch and configuration probes
+
+On the same 148 artifacts, increasing the validator's inline operand and
+control stacks did not produce a repeatable material improvement. Moving the
+Darwin staging buffers out of the common code-buffer structure also did not
+improve the cohort. Neither change was retained.
+
+A packed configuration experiment replaced the eagerly constructed optimization
+map with an immutable selection and materialized the map only for overrides or
+inspection. Its final seven-pair cohort repeat measured 1.4% slower compilation
+and 0.4% lower RSS; a 40-pair sample of tiny, CoreMark, yyjson and PCRE2 was
+0.5–2.3% slower per workload. A narrower version retained a small map for the
+settings read on the public compile path. Its seven-pair cohort result was
+0.1% slower compilation and 0.2% lower RSS. These changes were discarded: the
+small RSS reductions did not justify the additional configuration machinery or
+the observed compile-time cost. These comparisons use the committed staging
+implementation as their baseline, not main. Raw captures are
+`validator-v{8c1,8c4,4c2}.jsonl`, `staging-owner-cohort.jsonl`,
+`packed-final-{repeat,small-repeat}.jsonl`, and `sparse-config-cohort.jsonl`
+in the evidence directory.
