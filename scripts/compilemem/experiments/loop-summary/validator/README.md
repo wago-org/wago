@@ -64,3 +64,39 @@ shared host lock covered builds, tests, censuses and captures. Raw files are
 and `/tmp/wago-validator-loop-{collect,handoff,counts}-173.jsonl`. The local
 inputs are reconstructions and are not proven identical to the historical
 report's artifacts.
+
+## Scoped-constant fingerprint extension
+
+`generate-bloom.py`, run after the generators above, adds a 31-bit fingerprint
+of integer constants seen while validating a proved loop. The consumer can
+reuse the local-write proof when none of the selected scoped constants might
+match. Fingerprint collisions retain the original lookahead. Unsigned i32
+division and remainder force a fallback because their selected register value
+can be a transformed reciprocal; wide work-budgeted scans also fall back.
+This version grows each sparse proof from 16 to 24 bytes. It does not change the
+8-byte always-present function record.
+
+```sh
+python3 scripts/compilemem/experiments/loop-summary/validator/generate-bloom.py
+go test -overlay /tmp/wago-validator-loop-bloom-overlay.json \
+  ./src/core/compiler/wasm ./src/core/compiler/backend/railshot/arm64 ./src/wago
+cp scripts/compilemem/experiments/loop-summary/validator/check-bloom.go.txt /tmp/wago-validator-loop-check-bloom.go
+go run -overlay /tmp/wago-validator-loop-bloom-overlay.json /tmp/wago-validator-loop-check-bloom.go
+```
+
+The suites and targeted check passed. The check covers positive, negative and
+multi-byte signed constants, the division fallback, serial/parallel proof
+agreement, a post-loop-only write, and late invalid-body rejection. A separate
+instrumented run compared each accepted proof with the old scanner: 58 scans
+in 17 of 173 reconstructed workloads matched, up from 32 in 11 workloads
+without the fingerprint. This does not qualify all encodings, races, malformed
+inputs, memory accounting, exact native images or execution performance.
+
+Fifteen alternating fresh-process pairs per reconstructed workload on
+standard Go 1.27.1 Darwin ARM64, one worker and `GOMAXPROCS=1`, produced a
+candidate/control compile geometric ratio of 1.0246 and RSS ratio of 1.0035;
+native byte counts matched. The host was not isolated and executable layout
+can affect the result, but the extension did not repay its added cost and is
+not retained in production. The shared host lock covered builds, tests,
+census and capture. Raw files are `/tmp/wago-validator-loop-bloom-173.jsonl`,
+its adjacent summary, and `/tmp/wago-validator-loop-bloom-census-173.json`.
