@@ -17,3 +17,5 @@ import (
 func railshotHostSegmentProofs(*wasm.Module, *railshotCompileOptions) *shared.HostSegmentProofs {
 	return nil
 }
+
+func railshotGrowCallCapacity(*railshotCompileOptions, *int) {}

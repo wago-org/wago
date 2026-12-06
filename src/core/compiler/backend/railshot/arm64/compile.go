@@ -1804,8 +1804,11 @@ type CompileOptions struct {
 	// HostSegmentProofs is an optional compile-scoped cache shared with the
 	// frontend after compilation. The module must remain immutable.
 	HostSegmentProofs *shared.HostSegmentProofs
-	SourceMaps        bool
-	UnwindMaps        bool
+	// GrowCallCapacity receives a bounded estimate for the frontend's
+	// conditional memory-grow call analysis, collected by the existing scan.
+	GrowCallCapacity *int
+	SourceMaps       bool
+	UnwindMaps       bool
 	// Profile records finalized code regions without changing emitted bytes. Requires Stats.
 	Profile          bool
 	BitCountFeatures uint8 // unused on arm64; keeps the public compile contract uniform
@@ -2020,6 +2023,11 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	relocCap := 0
 	for i := range allHints {
 		relocCap += int(allHints[i].callRelocSiteCount())
+	}
+	if opts.GrowCallCapacity != nil {
+		// The count saturates per function; the consumer can still grow on an
+		// underestimate. Bound transient storage for very large modules.
+		*opts.GrowCallCapacity = min(relocCap, 1<<20)
 	}
 	if relocCap < minPreallocatedCallRelocs {
 		relocCap = 0

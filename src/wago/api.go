@@ -1067,7 +1067,7 @@ func narrowFrontendFeatures(features *frontend.Features, requiredByModule CoreFe
 	}
 }
 
-func guardedMemoryGrowFunctions(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis) []bool {
+func guardedMemoryGrowFunctions(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis, callCapacity int) []bool {
 	if !analysis.ValidFor(m) || analysis.Flags()&wasm.ValidatedFuncUsesMemoryGrow == 0 {
 		return nil
 	}
@@ -1078,6 +1078,9 @@ func guardedMemoryGrowFunctions(m *wasm.Module, analysis *wasm.ValidatedModuleAn
 		next   uint32
 	}
 	var callEdges []callEdge
+	if callCapacity > 0 {
+		callEdges = make([]callEdge, 0, callCapacity)
+	}
 	queue := make([]uint32, 0, len(m.Code))
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	imported := uint32(m.ImportedFuncCount())

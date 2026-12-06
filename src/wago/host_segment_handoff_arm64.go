@@ -24,3 +24,7 @@ func railshotHostSegmentProofs(m *wasm.Module, options *railshotCompileOptions) 
 	options.HostSegmentProofs = proofs
 	return proofs
 }
+
+func railshotGrowCallCapacity(options *railshotCompileOptions, capacity *int) {
+	options.GrowCallCapacity = capacity
+}

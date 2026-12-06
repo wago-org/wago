@@ -526,6 +526,10 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	if cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && importedFuncs > 0 && importedFuncs <= 64 && len(m.Code) != 0 {
 		hostSegmentProofs = railshotHostSegmentProofs(m, &compileOptions)
 	}
+	var growCallCapacity int
+	if goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && validationAnalysis.ValidFor(m) && validationAnalysis.Flags()&wasm.ValidatedFuncUsesMemoryGrow != 0 {
+		railshotGrowCallCapacity(&compileOptions, &growCallCapacity)
+	}
 	var cm *railshotCompiledModule
 	cm, err = railshotCompileValidatedModuleWith(m, compileOptions, &validationAnalysis, validationFeatures)
 	if err != nil {
@@ -588,7 +592,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	}
 	if goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && validationAnalysis.ValidFor(m) {
 		if _, multipleMemories := m.MemoryType(1); !multipleMemories {
-			for i, growsMemory := range guardedMemoryGrowFunctions(m, &validationAnalysis) {
+			for i, growsMemory := range guardedMemoryGrowFunctions(m, &validationAnalysis, growCallCapacity) {
 				if growsMemory {
 					internalEntry[i] = markGuardedMemoryGrowEntry(internalEntry[i])
 				}
