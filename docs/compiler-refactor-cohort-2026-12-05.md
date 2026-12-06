@@ -2964,3 +2964,34 @@ image hashes, execution receipts and audits are
 `/tmp/wago-memory-effect-proof-parity.jsonl`,
 `/tmp/wago-memory-effect-proof-exec-{run,repeat}/`, and corresponding audit
 files. Overall compile and RSS targets remain unmet.
+
+### Pending operand-effect summary (discarded)
+
+An ARM64 prototype maintained conservative memory-read and integer-trap bits
+for the current operand schedule, clearing them only when the schedule became
+empty. It skipped pending-effect and alias scans when the relevant bit was
+absent, retained the existing bytecode-order materialization otherwise, and
+preserved the bits across arena rewind. The initial version updated the bits in
+the generic node push; a follow-up moved bookkeeping to load and division
+producers and added a register-check invariant scan. The initial version passed
+ARM64 backend, public runtime, register-check and focused alias suites and
+matched 148 native images and two giant fixtures. The sparse follow-up passed
+backend, public runtime and register-check suites; its native hashes, execution,
+additional producer-specific test and TinyGo behavior were not qualified.
+
+Fifteen paired Darwin ARM64 fresh-process samples across 148 hash-verified
+artifacts, Go 1.27.1, `GOMAXPROCS=1` and one worker, measured initial
+candidate/control geometric ratios of 1.0205 compile and 1.0019 peak RSS; the
+sparse follow-up measured 1.0056 compile and 1.0048 RSS. These results do not
+establish a gain. An instrumented single-compilation census counted 53,705
+pending-effect calls, of which 33,625 were skipped, and 14,057 pending-load
+before-store calls, of which 12,066 were skipped. Those 45,691 skipped walks
+would have visited 71,526 nodes in total; instrumentation changes code and the
+counts do not attribute time. CoreMark had 442 skipped walks and 698 skipped
+nodes; PCRE2 had 12,007 and 17,417. The avoided walks were generally short, so
+the extra bookkeeping was discarded. An active virtual machine was present;
+the shared lock covered builds, tests, timing and census. Evidence:
+`/tmp/wago-pending-effects{,-sparse}-148.jsonl`,
+`/tmp/wago-pending-effects-parity.jsonl`,
+`/tmp/wago-pending-effects-census2.jsonl`, and
+`/tmp/wago-pending-effects-{sparse,census}.patch`.
