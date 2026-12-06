@@ -1169,3 +1169,17 @@ the extra indirection and lifetime handling; the probe was discarded before
 native byte-image or broader qualification. Raw captures and patch are
 `/tmp/wago-reuse-workspace{,-repeat}-148.jsonl` and
 `/tmp/wago-reuse-workspace.patch`.
+
+### Packed small-module hint allocation (rejected)
+
+An ARM64 prototype grouped pointer-free hint headers and their numeric score,
+last-get and event side arrays into one allocation for modules of one to eight
+functions, using a temporary header array during sizing. ARM64 backend and public
+API tests passed. In 15 paired Darwin ARM64 fresh-process samples across the
+148 artifacts, Go 1.27.1 with `GOMAXPROCS=1` and one worker, candidate/current
+geometric ratios were 1.0008 for compile and 1.0041 for RSS. Arithmetic mean
+workload-median compile was 399.4 versus 397.6 microseconds; native sizes
+matched. The small mixed result does not justify the added unsafe representation
+or its invariant burden, so the prototype was discarded before byte-image,
+allocation-count and broader correctness qualification. Raw samples and patch:
+`/tmp/wago-packed-hints-148.jsonl`, `/tmp/wago-packed-hints.patch`.
