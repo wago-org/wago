@@ -4119,3 +4119,23 @@ Wasm and public runtime suites and 148 native image hashes passed under the
 overlay. It was not retained while focus shifted to pipeline integration; it
 was not qualified for execution or all feature profiles. Raw captures are
 `/tmp/wago-end-frame-lazy{,-repeat}-148.jsonl`.
+
+### Loop lookahead census
+
+A temporary, instrumented ARM64 public-compile probe counted invocations and
+source bytes visited by `scanLoopSetLocals` on the 148 hash-verified artifacts,
+with one worker and `GOMAXPROCS=1`. The scan ran in 37 workloads: 1,524 calls
+visited 471,096 source bytes in total. Of these, 395 calls and 61,697 bytes
+had no scoped-constant collector. yyjson accounted for 228,975 scanned bytes,
+PCRE2 44,053, and nanosvg 35,199. Bytes are visits, not distinct bytes, and
+include nested loops revisited by enclosing scans. This is an instrumented
+census, not timing or a measurement of savings.
+
+The existing Linux ARM64 warm profile attributed 2.03% of its samples
+cumulatively to this scanner. That is a different environment and workload
+mix, but together the results make a local-set-only cache a weak route to the
+full-cohort target. A useful integration must also carry scoped-constant and
+call-preservation facts, preserve conservative handling of incomplete scans,
+and be measured for sidecar cost. The shared host lock covered the build and
+census. Raw output and temporary overlay are `/tmp/wago-loopscan-census-148.json`
+and `/tmp/wago-loopscan-census-overlay.json`.
