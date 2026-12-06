@@ -20,10 +20,10 @@ var localShiftSnapshotEnabled = os.Getenv("WAGO_ARM64_NO_LOCAL_SHIFT_SNAPSHOT") 
 // overwritten. The initial five records are pure integer operations on the same old
 // local; no load, trap, or other pending source effect moves with this cover.
 // The existing shifted-register selector chooses and emits the native form.
+// The caller checks the local, type and function eligibility shared with the
+// square recognizer.
 func (f *fn) snapshotLocalShiftedBinary(first *elem, local int) *elem {
-	if !localShiftSnapshotEnabled || f.makesCalls || f.moduleEH || len(f.customInstructions) != 0 ||
-		first == f.s.head || first.elemKind() != ekValue || first.st.kind != stLocalReg || first.st.aux != uint32(local) ||
-		(first.st.typ != mtI32 && first.st.typ != mtI64) {
+	if !localShiftSnapshotEnabled {
 		return nil
 	}
 	second := f.s.next(first)

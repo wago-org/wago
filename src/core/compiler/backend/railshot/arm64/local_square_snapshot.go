@@ -16,10 +16,10 @@ var localSquareSnapshotEnabled = os.Getenv("WAGO_ARM64_NO_LOCAL_SQUARE_SNAPSHOT"
 // Capture a pure pending square before its borrowed local is overwritten. This
 // replaces two independent old-local snapshots with one owned multiplication
 // result; the result remains an ordinary spillable operand-stack node.
+// The caller checks the local, type and function eligibility shared with the
+// shifted-binary recognizer.
 func (f *fn) snapshotLocalSquare(first *elem, local int) *elem {
-	if !localSquareSnapshotEnabled || f.makesCalls || f.moduleEH || len(f.customInstructions) != 0 ||
-		first == f.s.head || first.elemKind() != ekValue || first.st.kind != stLocalReg || first.st.aux != uint32(local) ||
-		(first.st.typ != mtI32 && first.st.typ != mtI64) {
+	if !localSquareSnapshotEnabled {
 		return nil
 	}
 	second := f.s.next(first)

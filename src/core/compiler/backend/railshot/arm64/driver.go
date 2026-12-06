@@ -1305,18 +1305,21 @@ func (f *fn) realizeLocalRefs(x int, skipFrom *elem) {
 	// inside that block are consumed directly into x's register by condenseInto, so
 	// realizing them here would force the wasteful copy-out + copy-back. Refs BELOW
 	// it still need x's pre-set value and are realized.
+	canSnapshot := !f.makesCalls && !f.moduleEH && len(f.customInstructions) == 0
 	for e := f.s.next(f.s.head); e != f.s.head; {
 		if e == skipFrom {
 			break
 		}
 		next := f.s.next(e)
-		if square := f.snapshotLocalSquare(e, x); square != nil {
-			e = f.s.next(square)
-			continue
-		}
-		if captured := f.snapshotLocalShiftedBinary(e, x); captured != nil {
-			e = f.s.next(captured)
-			continue
+		if canSnapshot && e.elemKind() == ekValue && e.st.kind == stLocalReg && e.st.aux == uint32(x) && (e.st.typ == mtI32 || e.st.typ == mtI64) {
+			if square := f.snapshotLocalSquare(e, x); square != nil {
+				e = f.s.next(square)
+				continue
+			}
+			if captured := f.snapshotLocalShiftedBinary(e, x); captured != nil {
+				e = f.s.next(captured)
+				continue
+			}
 		}
 		switch {
 		case e.elemKind() == ekValue && (e.st.kind == stLocalRef || e.st.kind == stLocalReg) && e.st.aux == uint32(x):
