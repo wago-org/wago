@@ -30,6 +30,15 @@ cannot measure a speedup. Raw output and overlay are
 `/tmp/wago-loop-summary-const-compare-148.json` and
 `/tmp/wago-loop-summary-compare-overlay.json`.
 
+A separate 15-pair fresh-process public-compile screen compared the coverage
+collector (without the parity rescans) with production on the same 148
+artifacts. Candidate/control geometric ratios were 1.0124 for compile time
+and 0.9976 for peak RSS; native byte counts matched. The collector is not
+consumed and all original lookahead scans still run, so this measures added
+work rather than the net effect of replacing those scans. The RSS movement
+and small timing changes are subject to binary layout and host activity. The
+raw samples are `/tmp/wago-loop-summary-collect-148.jsonl`.
+
 Before this can replace any scan, broaden comparison with
 `scanLoopSetLocals` to include barriers, all call forms,
 inline local bases, nested scopes, work limits, wide locals and incomplete or
