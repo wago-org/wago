@@ -440,3 +440,17 @@ reuse validation accounted for 2.6% cumulatively. Native word stores accounted
 for only 1.6% flat here, unlike the Darwin profile. Repeated compiles in one
 process are a hotspot guide, not a cold-latency measurement. The profile is
 `linux-pcre-compile.cpu` in the evidence directory.
+
+An experimental finalizer combined indexed-base reuse validation for opaque
+data ranges with the existing native-word scan, retaining explicit jump-table
+target checks. Focused tests compared it with the standalone validator for
+opaque branch-shaped data, indirect-branch suffixes, and invalid table and
+branch targets. Five paired samples across the 148-artifact cohort showed a
+0.3% higher compile-time geometric mean and 0.5% higher peak-RSS geometric
+mean on Darwin. The same five-pair Linux ARM64 comparison was flat for compile
+time (+0.01% geometric, +0.8% arithmetic), while synchronized post-compile
+RSS increased 3.1% geometric and 4.2% arithmetic; PCRE2 compilation alone was
+2.3% faster. These small samples are noisy, and the Linux RSS result is subject
+to the transparent-huge-page and measurement qualifications above. The
+prototype was discarded because the cohort did not show a general gain.
+Captures are `fused-opaque-finalizer-{darwin,linux}-148.jsonl`.
