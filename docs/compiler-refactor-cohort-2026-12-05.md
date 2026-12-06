@@ -1430,3 +1430,23 @@ at the full sweep start and 2.67/3.68/3.62 at its end, so it was not an idle
 host. Full receipts, audits and per-launch samples are
 `/tmp/wago-current-v-main-exec-20261206/` and
 `/tmp/wago-current-v-main-exec-outliers-20261206/`.
+
+### Outlined opcode-dispatch probes (rejected)
+
+Two ARM64 overlays moved existing opcode cases out of `emitPlainStep` into a
+non-inlined dispatcher without intentionally changing lowering. The broader
+split moved floating-point and reference/extended cases; two 15-pair Darwin
+ARM64 fresh-process runs over the 148 artifacts, Go 1.27.1, `GOMAXPROCS=1`,
+one worker, gave candidate/current geometric compile ratios of 0.9864 and
+0.9922 and peak-RSS ratios of 1.0019 and 1.0021. PCRE2 compile medians were
+1.013 and 1.016 times baseline. The narrower split moved only reference and
+extended cases; its two runs gave compile ratios of 0.9948 and 0.9925 and RSS
+ratios of 0.9996 and 1.0001. Tiny-add compile medians were 1.035 and 1.015
+times baseline in those runs. Native sizes matched; native-byte parity and
+correctness tests were not run.
+
+The gains are small and susceptible to host-code layout, the broader split
+increased RSS, and the narrower split regressed tiny add in both samples. The
+extra dispatcher was not retained. Raw samples and overlays:
+`/tmp/wago-outline-{extended,ref}{,-repeat}-148.jsonl` and
+`/tmp/wago-outline-{extended,ref}.json`.
