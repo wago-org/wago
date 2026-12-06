@@ -161,3 +161,19 @@ mapped staging to heap staging. Seven paired fresh-process samples across the
 148 artifacts showed 0.1% lower compile-time geometric mean and essentially
 unchanged RSS; PCRE2 and yyjson RSS rose 1.3% and 2.0%, respectively. The
 trial was discarded. Its raw capture is `heap-medium-cohort.jsonl`.
+
+Two ARM64 encoder experiments were built with Go overlays. Replacing the
+word writer with a four-byte append increased seven-pair cohort compilation
+and RSS geometric means by 1.8% and 1.5%; making the existing writer non-inlined
+changed compilation by -0.3% and RSS by effectively zero. Neither was
+retained. Raw samples are `asm-{append,noinline}-cohort.jsonl`.
+
+A single PCRE2 compile with `runtime.MemProfileRate=1` attributed about 382 KiB
+of Go allocation outside the 304 KiB input read. The largest individual
+compiler allocation sites were control-merge sidecars (62 KiB), validator
+control stacks (48 KiB), and backend control stacks (42 KiB). This is an
+allocation census, not a physical-RSS breakdown: it excludes mapped/off-heap
+memory and profiling changes allocation costs. It suggests these Go heap sites
+alone cannot explain most of the fresh-process RSS. The raw profile is
+`current-pcre-allocs.pb.gz`; `current-pcre-compile.cpu` is the repeated-compile
+CPU profile described above.
