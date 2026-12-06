@@ -1266,3 +1266,20 @@ versus 392.6 microseconds; native sizes matched. The inventory overhead was not
 justified, so the prototype was discarded before byte-image, overflow-specific
 and broader correctness qualification. Raw samples and patch:
 `/tmp/wago-combined-pairs-148.jsonl`, `/tmp/wago-combined-pairs.patch`.
+
+### Shared module function-compilation context (rejected)
+
+An ARM64 prototype assembled an immutable module context once and passed it
+to each function compilation and retry, replacing the long list of repeated
+module-level arguments. Worker-owned register and emission state remained
+separate. ARM64 backend and public API tests passed. Two 15-pair Darwin ARM64
+fresh-process comparisons across 148 artifacts, Go 1.27.1 with `GOMAXPROCS=1`
+and one worker, measured candidate/current compile geometric ratios of 0.9956
+in both runs and RSS ratios of 1.0046 in both. Native sizes matched. Go escape
+analysis kept the serial context off the heap; the parallel context escaped to
+the worker closure. The source of the RSS difference was not established. The
+added internal API and repeatable memory increase did not justify this small
+compile change, so the prototype was discarded before byte-image and broader
+qualification. Captures, patch and escape output:
+`/tmp/wago-function-context{,-repeat}-148.jsonl`,
+`/tmp/wago-function-context.patch`, `/tmp/wago-function-context-escape.log`.
