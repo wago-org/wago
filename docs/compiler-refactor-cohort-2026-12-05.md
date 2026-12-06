@@ -411,3 +411,18 @@ measured 6.86 MiB candidate mean using the synchronized probe. This is a
 runtime-configuration diagnostic, not a default-build result or a completed
 solution. Raw files are `linux-arm64-{selfrss,rollup,rollup-nothp,adapter-sync}-148.jsonl`
 and `wago-smaps-{,nothp}*` in the evidence directory.
+
+With huge pages disabled, a tiny-module Linux ARM64 page-map probe found 427
+additional resident executable pages after compilation (about 1.67 MiB).
+The page ranges overlap backend, public API, and validator code; overlap does
+not prove that every function in a resident page executed because the kernel
+may fault in adjacent pages. The capture is `linux-tiny-pagemap.json`.
+
+To test the cost of that fault-ahead, a diagnostic executable applied
+`MADV_RANDOM` to its own executable mapping before compiling. Five paired
+samples per artifact, with `GODEBUG=disablethp=1` and `GOMAXPROCS=1`, reduced
+the synchronized mean from 6.87 to 6.10 MiB but increased the compilation
+geometric mean by 441%. The timing excludes the advice setup itself. This
+intrusive process-wide intervention is not a viable compiler optimization and
+was not shipped; it also does not reach the RSS target. Raw samples are
+`linux-arm64-random-exec-148.jsonl`.
