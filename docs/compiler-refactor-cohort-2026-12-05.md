@@ -2282,3 +2282,20 @@ backend and public runtime suites passed, along with focused register-check
 tests. TinyGo 0.41.1 using Go 1.25.8 built and compiled the tiny fixture. The
 shared host lock covered builds, tests and captures. Raw samples:
 `/tmp/wago-fallthrough-numeric{,-repeat}-148.jsonl`.
+
+### Scalar fallthrough immediate decoding (discarded)
+
+A follow-up prototype decoded local/global indices, scalar memory arguments,
+and numeric constants directly in the bounded fallthrough scan. Its parity
+test compared the existing classifier across valid and malformed immediate
+samples, memory32, memory64 and mixed-memory modules. Shared scanner, ARM64
+backend and public runtime suites passed. Two 15-pair Darwin ARM64 cohort
+captures of an initial variant measured candidate/control geometric compile
+ratios of 0.9938 and 0.9875, with peak-RSS ratios of 0.9999 and 1.0006. After
+rewriting the same prototype's dispatch into a simpler conditional switch,
+two 15-pair captures measured compile ratios of 0.9975 and 1.0009 and RSS
+ratios of 0.9979 in both. Native sizes matched; byte-image and execution
+parity were not separately checked. The final version was discarded because
+its small compile changes were inconsistent. These runs used Go 1.27.1,
+`GOMAXPROCS=1`, one worker and the shared host lock. Raw samples:
+`/tmp/wago-fallthrough-scalar{,-repeat,-final,-final-repeat}-148.jsonl`.
