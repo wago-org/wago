@@ -2518,3 +2518,23 @@ the prototype was discarded before further qualification. The shared host
 lock covered builds, tests and captures. Raw samples and patch are
 `/tmp/wago-scalar-global{,-reordered}-148.jsonl` and
 `/tmp/wago-scalar-global-prototype.patch`.
+
+### Vector recipe scan census
+
+An instrumented ARM64 build counted scanner invocations and consumed source
+bytes for selected vector recognizers across the 148 hash-verified artifacts.
+It observed 2,254 float-prefix scans reading 16,426 bytes, followed by 439
+float inspections reading 14,050 bytes; 2,055 max-sum prefix scans reading
+17,287 bytes; 497 dot inspections reading 6,157 bytes; 973 min-plus
+inspections reading 11,606 bytes; and 276 integer-word inspections reading
+8,843 bytes. At least one of these scans ran in 114 workloads. Counts are
+summed across compilations, not unique functions, and bytes can be revisited by
+multiple recognizers. The diagnostic does not cover every recognizer, measure
+CPU time, identify successful plans, or attribute the earlier cost of the
+`dot-loop-vector` option. Instrumentation and code layout perturb behavior.
+
+The short mean prefix scans suggest that eliminating byte decoding alone may
+not explain the option's observed compile cost; per-attempt setup and the
+remaining recognition and emission paths also need investigation. The shared
+host lock covered the build and corpus run. Raw output and overlay are
+`/tmp/wago-recipe-census-148.txt` and `/tmp/wago-recipe-census-overlay.json`.
