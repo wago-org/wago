@@ -2114,3 +2114,24 @@ measured 1.0038 and 1.0034. Native hashes, all diagnostic-text variants and
 execution were not separately qualified. Both prototypes were discarded. The
 shared host lock covered builds, tests and captures. Raw samples:
 `/tmp/wago-lazy-{type-context,contexts}-148.jsonl`.
+
+### Vector planning hash census and i32-load handoff
+
+With `dot-loop-vector` enabled and disabled through the same public config path,
+exact native-image hashes matched for 117 of the 148 hash-verified artifacts;
+the other 31 differed. In the previous 15-pair compile capture, disabling the
+option gave geometric compile ratios of 0.9727 among the 117 matching images
+and 0.9284 among the 31 differing images. These are grouped observational
+results, not proof that all of the difference is failed recognition or that
+metadata is equal. Hash results: `/tmp/wago-vector-policy-hashes-148.json`.
+
+A follow-up ARM64 prototype recorded `i32.load` during the existing byte/AST
+hint walk and skipped five vector recipe recognizers when the entire function
+had no such load, with inlined bodies retaining the original checks. The ARM64
+backend and public runtime suites passed. Fifteen paired Darwin ARM64 fresh-
+process samples across the 148 artifacts, Go 1.27.1, `GOMAXPROCS=1` and one
+worker, measured candidate/control geometric ratios of 1.0001 for compile and
+1.0041 for peak RSS. Native sizes matched; exact hashes, inlining corner cases,
+feature-profile and execution parity were not separately qualified. The
+prototype was discarded. The shared host lock covered builds, tests and
+captures. Raw samples: `/tmp/wago-vector-load-fact-148.jsonl`.
