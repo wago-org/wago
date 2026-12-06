@@ -1881,3 +1881,19 @@ ratios of 1.0014 for compile and 1.0023 for peak RSS. Native sizes matched,
 but image hashes, metadata parity and execution were not checked. The result did
 not justify the extra boundary and was discarded. The host lock covered build,
 tests and capture. Raw samples: `/tmp/wago-metadata-outline-148.jsonl`.
+
+### Constant-fold operand-slot reuse (discarded)
+
+An ARM64 prototype reused the first operand slot for a binary constant fold,
+keeping the existing allocation path in profiling and register-check builds.
+The ARM64 backend suite passed. Fifteen paired Darwin ARM64 fresh-process
+samples across 148 hash-verified artifacts, Go 1.27.1, `GOMAXPROCS=1` and one
+worker, measured candidate/control geometric ratios of 1.0037 for compile time
+and 1.0046 for peak RSS. Native sizes matched, but native hashes, execution,
+source-origin metadata, and giant-body behavior were not qualified. The
+prototype was discarded because it did not improve the cohort targets. The
+host lock covered build, test and capture. Raw samples:
+`/tmp/wago-const-reuse-148.jsonl`.
+
+The remote main reference was rechecked as
+`266b67c7b947b363c04802c3500a10646dd22984` after this probe.
