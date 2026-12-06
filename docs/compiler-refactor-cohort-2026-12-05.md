@@ -632,7 +632,7 @@ do not isolate individual optimization costs, and are not a mathematical
 limit on what a structural refactor can save.
 
 All 148 result oracles passed for each separate policy in five paired steady
-execution launches of 15 samples. Planning-disabled candidate/main execution
+execution launches of 15 samples. Planning-disabled variant/default execution
 ratios averaged 1.0042 arithmetically and 1.0031 geometrically; the
 finalizer-disabled ratios were 1.0050 and 1.0044. A longer 30-pair,
 30-sample repeat for six planning-policy outliers measured grid pathfinding at
