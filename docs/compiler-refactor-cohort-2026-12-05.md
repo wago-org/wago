@@ -1553,3 +1553,20 @@ and disables some speed-oriented recipes; execution and native-byte parity
 were not tested. Smaller native images did not reduce compile-process peak RSS
 here, and the policy was not retained. Overlay and samples:
 `/tmp/wago-compact-native-all.json` and `/tmp/wago-compact-native-all-148.jsonl`.
+
+### Reference-token random dependency diagnostic
+
+A non-production ARM64 overlay replaced `randomNonzeroUint64` with a constant,
+removing its `crypto/rand` import. This deliberately breaks reference-token
+uniqueness and is not a candidate. The purpose was only to test whether that
+compile-unrelated dependency explained fixed process RSS. The linked diagnostic
+binary was 256 bytes smaller than the matched lean probe.
+
+Nine paired fresh-process Darwin ARM64 samples across the 148 hash-verified
+artifacts, Go 1.27.1, `GOMAXPROCS=1`, one configured worker and the shared
+lock, measured pre-compile peak RSS geometric ratio 1.0001 and post-compile
+ratio 1.0000 versus the normal build. Compile-time ratio was 0.9971; native
+sizes matched. Code layout and startup can differ between builds, and the
+broken diagnostic was not correctness-qualified. No production change was
+made. Overlay and raw samples: `/tmp/wago-random-stub.json` and
+`/tmp/wago-random-stub-148.jsonl`.
