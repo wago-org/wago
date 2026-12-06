@@ -879,3 +879,13 @@ means, with peak RSS 0.15% and 0.21% higher; native code sizes matched. The
 small effect did not justify the additional representation path under the RSS
 goal, so the prototype was removed before native-image and full correctness
 qualification. Raw samples are `wago-indexed-scalar{,-repeat}-148.jsonl`.
+
+A bounded worker-local cache prototype reused translated indexed block
+signatures across functions, with eight direct-mapped entries and a 64-type
+limit per signature. Eviction left signatures borrowed by open frames intact,
+and module identity was checked. ARM64 backend and public API tests passed,
+including eviction and module-isolation checks. Fifteen paired Darwin cohort
+samples measured 0.68% higher compile and 0.41% higher peak-RSS geometric
+means; native sizes matched. The cache was removed before native-image and
+broader correctness qualification. Raw samples are
+`wago-block-cache-148.jsonl`.
