@@ -66,3 +66,35 @@ python3 scripts/compilemem/rss_trace.py trace.txt --pid 117 --executable /compil
 The reader verifies the trace buffer, matches the exec and replays all RSS
 updates for its address space. It sums anonymous, shared-memory and file RSS.
 Run latency measurements in separate, untraced processes.
+
+## Darwin ARM64 compile-only comparison
+
+Build the same probe source against each pinned Wago revision, using the same
+Go toolchain and build settings. For example, from each checkout run
+`go build -o /tmp/wago-compilemem-REV /path/to/current/scripts/compilemem/darwin/main.go`.
+The probe reads one Wasm artifact and times the public compile with one function
+worker. It prints elapsed nanoseconds and native-code size; it does not
+instantiate or execute guest code.
+
+On Darwin, run the paired driver under the host's benchmark lock:
+
+```
+python3 ~/benchmark-lock.py --wait --owner 'wago: cold compile comparison' -- \
+  python3 scripts/compilemem/compare-darwin.py \
+    --baseline /tmp/wago-compilemem-main --candidate /tmp/wago-compilemem-branch \
+    --baseline-revision FULL_MAIN_COMMIT --candidate-revision FULL_BRANCH_COMMIT \
+    --manifest /path/to/manifest.json --output /tmp/wago-cold.jsonl --pairs 15
+```
+
+The manifest is an array, or a `corpus` array, of records with `id`, `sha256`,
+and either `artifact` or `path`; relative paths resolve against `--root`. The
+driver verifies artifact hashes before launching, alternates binary order, sets
+`GOMAXPROCS=1`, and records `/usr/bin/time -l` peak RSS and compile time for
+each fresh process. Each record includes binary and manifest hashes and the
+user-supplied revision label; the label is not verified against the binary.
+Keep build commands, Go version, machine and power state alongside the capture.
+Use an independent native-byte and oracle-checked execution comparison: equal
+native sizes do not imply equal bytes or runtime behavior. Peak RSS includes
+startup and the input read, not only compiler scratch. The linked caller also
+changes process footprint, so compare like-for-like harnesses and do not mix
+these results with the Linux diagnostic above or guest/instantiation RSS.
