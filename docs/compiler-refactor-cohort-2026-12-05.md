@@ -1018,3 +1018,19 @@ ratios of 1.0039 for compile time and 1.0074 for peak RSS. Arithmetic mean
 workload-median compile times were 403.3 versus 402.2 microseconds. The
 candidate was discarded before native-image and execution qualification.
 Raw samples: `/tmp/wago-import-count-148.jsonl`.
+
+### Validation-handoff shape census
+
+A source-shape census decoded and validated all 148 hash-verified local
+artifacts, then used the existing validation flags to exclude control flow,
+calls, memory, tables, globals, exceptions, GC and threads. Of 833 local
+functions (715,319 body bytes), 323 functions met that straight-line condition,
+but they contained only 2,543 bytes (0.36% of body bytes). Twelve functions
+(54 bytes) also had no local access; one was an empty expression. This is a
+static byte census, not a timing profile, and the predicate alone does not
+prove that existing backend hints can be reconstructed: SIMD, reference and
+other operations still need their exact handling. It shows that a narrow
+straight-line handoff has little byte-scan coverage. A useful larger handoff
+must cover control flow, local writes and effects, while preserving the
+existing loop and allocation decisions. Raw counts and temporary driver are
+`/tmp/wago-shape-census.txt` and `/tmp/wago-shape-census.go`.
