@@ -1570,3 +1570,17 @@ sizes matched. Code layout and startup can differ between builds, and the
 broken diagnostic was not correctness-qualified. No production change was
 made. Overlay and raw samples: `/tmp/wago-random-stub.json` and
 `/tmp/wago-random-stub-148.jsonl`.
+
+### Function type-key cache collision census
+
+A static census decoded the 148 recorded artifacts and replayed their imported
+and local function type indices through direct-mapped caches of 32, 64, 128,
+and 256 entries. Each size produced 298 misses across the cohort; the modeled
+32-entry cache therefore had no replacement misses that larger sizes removed.
+CoreMark had one miss for seven functions, yyjson 11 for 19, and PCRE2 15 for
+61. This model ignores the real cache's zero-key sentinel and does not time
+hashing, validation, or cross-phase reuse. It does not rule out benefit on
+other modules, but enlarging this cache cannot explain the named cohort's
+performance gap. The driver and output are `/tmp/wago-type-cache-census.go`
+and `/tmp/wago-type-cache-census.txt`; the shared host lock covered the build
+and census.
