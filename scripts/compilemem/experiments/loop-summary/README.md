@@ -104,3 +104,29 @@ go test ./scripts/compilemem/experiments/loop-summary
 The patch is relative to the source at commit `2b508226a`. Apply it only to an
 isolated copy or build overlay, never directly to production. Coordinate builds
 and timing-sensitive measurements with the shared host lock.
+
+## Reuse decoded immediates
+
+`decoded-collector.patch` is relative to the gated plus reduced-collector
+prototype above. It passes the already decoded local index and integer constant
+from the hint scanner to the summary builder instead of reading those
+immediates a second time. The same conservative call and unsupported-opcode
+fallbacks remain; this is still an experimental sidecar, not production code.
+The temporary overlay also contains the earlier prototype's unqualified
+capacity and configuration limitations.
+
+ARM64 backend and public runtime tests passed with the overlay. Fifteen
+alternating fresh-process pairs for each of the 173 reconstructed workload IDs,
+Go 1.27.1 on Darwin ARM64, one worker and `GOMAXPROCS=1`, gave candidate/current
+geometric ratios of **1.0123 compile** and **1.0000 peak RSS**. Native byte
+counts matched; exact bytes, metadata, execution, TinyGo and arbitrary inputs
+were not qualified. The host was not isolated from unrelated work, so the
+small measured difference is noisy. Eliminating the repeated immediate decode
+by itself does not establish that this handoff saves compile time. The local
+artifacts are hash-verified but are not proven identical to the historical
+Slipstream report. Build, tests and capture used the shared host lock.
+
+Generator, overlay, samples and summary are `/tmp/wago-loop-handoff-decoded.py`,
+`/tmp/wago-loop-handoff-decoded-overlay.json`,
+`/tmp/wago-loop-handoff-decoded-173.jsonl` and
+`/tmp/wago-loop-handoff-decoded-173-summary.json`.
