@@ -110,6 +110,29 @@ configuration, or public compilation. Copy the Go source to a `.go` path,
 build it and run the driver under the shared host lock. The rotating phase
 order and per-artifact SHA checks are part of the measurement.
 
+For Linux ARM64, build the same Go source for Linux and build the small
+`linux-tinygo-rss/launcher.c.txt` launcher for the target host. Run
+`startup-stages-linux.py` with the manifest, binary, launcher, output path and
+pair count. Each sample uses the launcher's `wait4` high-water mark, rotating
+phase order and verifying each input hash. This diagnostic does not collect
+the additional in-process `VmHWM` observations used in the Linux comparison
+driver, and is not interchangeable with that driver's peak measurement.
+
+On standard Go 1.25.8 Linux ARM64 in Docker, branch `e1b5b48ba`, nine fresh
+processes per phase per reconstructed workload gave mean workload-median
+RSS of 4.883 MiB at initialization, 4.882 MiB after reading the artifact,
+4.885 MiB after configuring the runtime, and 6.024 MiB after compile and
+close. All 6,228 samples completed and all 173 artifact hashes matched. The
+initialization figure is from a diagnostic binary linked with the compile API;
+its layout and `wait4`-only measurement differ from the main comparison
+caller. The phases run in separate processes, so differences are not additive
+allocation measurements. They show that fixed process residency warrants
+investigation alongside backend scratch; they do not identify its cause or
+prove a lower bound for other toolchains. The host was on AC with a busy VM,
+browser and other activity. Build and capture used the shared host lock.
+Raw samples: `/tmp/wago-linux-startup-stages-173-v2.jsonl`; binary SHA-256
+`53ebddf0f5555a7d7ec5071f47984f41a09d69bee5f68be5f0aee81064dfce27`.
+
 Nine fresh samples per phase for each of the 173 reconstructed local IDs on
 Darwin ARM64, standard Go 1.27.1 and one worker gave mean workload-median peak
 RSS of 5.173 MiB after package initialization, 5.204 MiB after input read,
