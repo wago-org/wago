@@ -2538,3 +2538,26 @@ not explain the option's observed compile cost; per-attempt setup and the
 remaining recognition and emission paths also need investigation. The shared
 host lock covered the build and corpus run. Raw output and overlay are
 `/tmp/wago-recipe-census-148.txt` and `/tmp/wago-recipe-census-overlay.json`.
+
+### Individual vector recipe ablations
+
+Seven diagnostic ARM64 builds bypassed one vector recipe emitter each while
+leaving the other option checks in place. Seven alternating fresh-process
+pairs per artifact compared each build with the preceding branch on all 148
+hash-verified artifacts using Go 1.27.1, `GOMAXPROCS=1` and one worker.
+Candidate/control geometric compile ratios were 1.0032 for max-sum, 0.9986
+for dot, 0.9971 for min-plus, 1.0121 for float-map, 0.9911 for integer-word
+map, 1.0039 for integer-load map and 1.0064 for absolute reduction. Peak-RSS
+ratios ranged from 0.9983 to 1.0066. Native sizes changed for 1, 1, 1, 7,
+19, 4 and 1 artifacts, respectively.
+
+For the integer-word ablation, the compile geometric ratio was 0.9962 for the
+129 artifacts with matching native sizes and 0.9576 for the 19 with changed
+sizes. This partition is observational: matching sizes do not prove matching
+bytes, and the emitter also contains planning and successful emission. The
+builds changed linked host-code layout and may change later recipe admission;
+seven pairs are a noisy screen, not an additive cost attribution or a safe
+optimization policy. No emitter was disabled in production. Each capture
+held and released the shared host lock separately. Raw samples and overlays
+are `/tmp/wago-recipe-disabled-<name>-148.jsonl` and
+`/tmp/wago-recipe-disable-<name>.json` for the seven names above.
