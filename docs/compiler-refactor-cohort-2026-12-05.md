@@ -3547,3 +3547,56 @@ Captures are `/tmp/wago-split-source-v-main-process-first-call/`,
 `/tmp/wago-branch-v-main-process-first-call/`. The verification and median-log
 analysis script is `/tmp/wago-process-first-summarize.py` with matching summary
 JSON files under `/tmp/wago-process-first*-summary.json`.
+
+### Cold invocation locality
+
+A lineage screen compared selected pre-split checkpoints. A full 148-artifact
+follow-up compared adjacent revisions `5d3aafd71` and `6f762f0be` with one
+first call per fresh process and 30 pairs per workload. The median paired
+workload ratios averaged 1.0182 geometrically and 1.0187 arithmetically for
+`5d3aafd71` over `6f762f0be`. Every result oracle passed. All 148 native-image
+SHA-256s and lengths matched. An instrumented code-capacity census at
+`5d3aafd71` observed a maximum initial capacity of 712,048 bytes; no workload
+qualified for the new 8 MiB Darwin file-backed streaming path. This narrows
+the regression to host or common-path effects; it does not identify a single
+cause. Coverage and timing builds differ, and machine activity remained.
+Captures and census are `/tmp/wago-firstcall-5d-v-6f-full/`,
+`/tmp/wago-firstcall-image-adjacent-148.json`, and
+`/tmp/wago-code-cap-census-148.json`.
+
+A coverage probe reset counters immediately before tiny-add's first invocation
+and found 17 reached functions in the core runtime and public runtime package.
+Coverage instrumentation changes code and is only a locality guide. The
+source refactor moves those functions to early-sorting, per-source companion
+files, keeping their original build constraints and leaving `init` functions
+in place. Keep companion constraints aligned with their originals when editing.
+The functions and call semantics do not change.
+
+On the resulting on-disk source, 15 paired fresh-process compile samples per
+artifact versus exact main `266b67c7b947b363c04802c3500a10646dd22984` gave
+compile geometric ratio 0.9186 and peak RSS ratio 0.9532; mean RSS was 6.61
+versus 6.93 MiB. Thirty fresh-process first-call pairs per artifact measured
+1.0042 geometric and 1.0044 arithmetic mean workload ratios versus main; all
+oracles passed. Four first-call outliers whose exploratory intervals excluded
+parity were repeated with 100 pairs; all included parity or favored the
+candidate. The full steady screen passed all 148 oracles, at geometric and
+arithmetic mean ratios of 1.0052 and 1.0060. Longer repeats narrowed its
+outliers; the remaining Durbin and temporal-denoise cases included parity in a
+60-launch, 60-sample repeat. These intervals do not establish parity for every
+workload or correct for multiple comparisons. The VM and other processes were
+active, so timing is not isolated.
+
+All 148 native-image hashes and lengths matched the preceding branch. Runtime,
+public API and ARM64 backend tests passed, as did Linux ARM64 and AMD64 builds
+and a `wago_no_gc` build. The broad overlay's 15-pair compile capture versus
+the preceding branch was 1.0029 compile and 0.9978 RSS; first-call improved
+from the preceding branch on the full cohort (0.9821 geometric ratio). The
+full steady screen of the overlay had 1.0164 geometric and 1.0202 arithmetic
+ratios; its longer repeated outliers included parity. Raw source captures are
+`/tmp/wago-invoke-source-v-main-compile-148.jsonl`,
+`/tmp/wago-invoke-source-v-main-first-call/`,
+`/tmp/wago-invoke-source-v-main-first-call-focus/`,
+`/tmp/wago-invoke-source-v-main-steady/`,
+`/tmp/wago-invoke-source-v-main-steady-outliers/`, and
+`/tmp/wago-invoke-source-v-main-durbin/`. Capture labels reference the parent
+commit because the measured source changes were uncommitted at capture time.

@@ -673,10 +673,6 @@ func (in *Instance) preparedIsolatedEligible() bool {
 // Resource sharing revokes direct gate admission before setting the shared bit.
 const preparedFastBlocked = executionFlagNativeControlShared | executionFlagImportedGCDomain | executionFlagDynamicGCDomain | executionFlagStoreOwnedGCCollector
 
-func (in *Instance) preparedFastStateValid() bool {
-	return in.executionFlags.Load()&preparedFastBlocked == 0
-}
-
 // Reservation and ownership revocation use the same atomic word. Thus a
 // revoker either prevents entry or waits for its reservation to finish. The
 // invocation gate permits only one fast activation per instance. Private paths

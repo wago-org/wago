@@ -295,17 +295,6 @@ func clearTrapUnlessInterrupted(trap []byte) {
 	}
 }
 
-// PreparePreparedIntTrap gives direct prepared entries the same stale-trap
-// reset as the ordinary wrapper entry. The zero fast path avoids rewriting the
-// cold source payload on successful calls; a concurrent interruption remains
-// visible to the generated entry poll.
-func PreparePreparedIntTrap(trap []byte) {
-	if len(trap) < 4 || atomic.LoadUint32((*uint32)(unsafe.Pointer(&trap[0]))) == 0 {
-		return
-	}
-	clearTrapUnlessInterrupted(trap)
-}
-
 func (e *Engine) Close() error {
 	e.preparedScalarHost = nil
 	preparedErr := e.preparedInt.close()
