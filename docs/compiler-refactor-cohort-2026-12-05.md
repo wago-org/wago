@@ -2995,3 +2995,35 @@ the shared lock covered builds, tests, timing and census. Evidence:
 `/tmp/wago-pending-effects-parity.jsonl`,
 `/tmp/wago-pending-effects-census2.jsonl`, and
 `/tmp/wago-pending-effects-{sparse,census}.patch`.
+
+### Plain function-type metadata handoff (discarded)
+
+A frontend prototype built plain function descriptors directly rather than
+allocating the general flattened GC-type index. A follow-up carried the
+validator's existing stricter singleton-function-type proof to the builder,
+with the original builder for absent or unrelated analysis. A third version
+avoided the direct path for single-type modules, which already have a fast
+path. The direct builder's focused tests compared descriptors and fallback
+errors with general GC lowering; the handoff tests covered successful, missing,
+mismatched and late-failed validation. Frontend, Wasm, ARM64 backend, public
+runtime and register-check suites passed for the first handoff; the narrower
+version passed Wasm, frontend and public runtime suites. Native sizes matched;
+image hashes, full execution, all feature profiles and TinyGo were not checked.
+
+A structural census found function-only types without supers in all 148
+artifacts; 40 had more than one type, totaling 193 types, and 108 had one.
+This census does not establish whether every artifact also met the validator's
+stricter no-reference proof. The general intermediate record is 24 bytes, so
+removing all 193 multi-type records would save only about 31 allocated bytes
+per workload on average, before allocator rounding and other work.
+
+Fifteen paired Darwin ARM64 fresh-process samples per artifact, Go 1.27.1,
+`GOMAXPROCS=1` and one worker, gave candidate/control geometric compile and
+RSS ratios of 1.0085/1.0050 for direct construction, 1.0173/1.0049 for the
+first validation handoff, and 1.0044/1.0049 for the narrower handoff. An active
+virtual machine was present, especially during the first handoff; these small
+timing movements are noisy. None demonstrated a benefit, so all three were
+discarded. The shared lock covered builds, tests and captures. Raw data and
+patches: `/tmp/wago-{plain-gc-metadata,validated-plain-metadata,validated-plain-metadata-v2}-148.jsonl`,
+`/tmp/wago-plain-gc-metadata-census.tsv`, and
+`/tmp/wago-{plain-gc-metadata,validated-plain-metadata-v1,validated-plain-metadata-v2}.patch`.
