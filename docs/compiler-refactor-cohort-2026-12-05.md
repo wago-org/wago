@@ -841,7 +841,8 @@ removed before byte-image qualification. Raw captures are
 
 After the compact-merge commit, fresh-process comparisons against exact main
 `266b67c7b947b363c04802c3500a10646dd22984` used the same 148 local artifacts.
-On Darwin ARM64, 15 paired samples gave candidate/main compile ratios of 0.9790
+On Darwin ARM64 with `GOMAXPROCS=16` and one function worker, 15 paired
+samples gave candidate/main compile ratios of 0.9790
 geometrically and 0.9795 arithmetically; peak-RSS ratios were 0.9977 by both
 means. Arithmetic means of workload median compile times were 0.420 ms for
 main and 0.401 ms for candidate, and mean peak RSS was 8.680 and 8.660 MiB.
@@ -989,4 +990,5 @@ geometric mean compile ratio was 0.9947 and RSS ratio was 1.0012; arithmetic
 mean compile was 401.4 vs 400.8 microseconds and RSS was 8.669 vs 8.658 MiB.
 All native image hashes matched. These small mixed differences do not establish a
 worthwhile improvement, so the added plumbing was discarded. Raw measurements:
-`/tmp/wago-type-count-148.jsonl`; Go 1.27.1, AC power.
+`/tmp/wago-type-count-148.jsonl`; Go 1.27.1, `GOMAXPROCS=16`, one
+function worker, AC power.
