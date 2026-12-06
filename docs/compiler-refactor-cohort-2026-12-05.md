@@ -2164,3 +2164,26 @@ The repeat did not support a meaningful gain, so the prototype was discarded.
 The shared host lock covered build, tests and captures. A virtual machine was
 using CPU after the repeat, and the host reported AC power. Raw samples:
 `/tmp/wago-mask-first{,-repeat}-148.jsonl`.
+
+### Oversized streamed function scratch lifetime
+
+The serial streaming path capped its reusable function buffer at 2 MiB, but
+the assembler still held a slice referencing an oversized buffer after the
+buffer was streamed. It now drops that reference at the same boundary. A
+synthetic module with two consecutive functions generated a 5,600,224-byte
+native image. With a diagnostic forced GC at the first function's streaming
+checkpoint, live Go heap was 9,020,864 bytes before and 6,055,680 after the
+change. This is a single instrumented live-heap comparison, not peak RSS.
+
+Twenty paired Darwin ARM64 fresh processes for that fixture measured median
+compile times of 123.65 and 122.30 ms and peak RSS of 30,924,800 and
+30,965,760 bytes before and after. The small timing and RSS differences do not
+establish an improvement; the code image hashes matched. Fifteen paired
+fresh-process samples over the 148 hash-verified artifacts gave
+candidate/control geometric ratios of 0.9924 compile and 1.0044 peak RSS;
+native image hashes matched for all 148. These runs used Go 1.27.1,
+`GOMAXPROCS=1`, one worker, and the shared host lock. ARM64 backend and public
+runtime suites passed, as did the focused scratch-retention check with and
+without register-allocation checks. Raw captures and diagnostic:
+`/tmp/wago-stream-two-giant-compare.jsonl`,
+`/tmp/wago-stream-release-148.jsonl`, and `/tmp/wago-stream-scratch-live.go`.

@@ -2311,11 +2311,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 					ms.Compile.EmissionScratchPeak = max(ms.Compile.EmissionScratchPeak, peak)
 				}
 				streamingImage = codeBuffer.StreamingStaging()
-				if cap(fnCode) <= 2<<20 {
-					functionScratch = fnCode[:0]
-				} else {
-					functionScratch = nil
-				}
+				functionScratch = retainStreamedFunctionScratch(sc.asm, fnCode)
 			} else {
 				if !codeBuffer.CommitTail(fnCode) && !codeBuffer.AdoptHeapImage(fnCode) {
 					if err := codeBuffer.Append(fnCode); err != nil {
@@ -2400,6 +2396,17 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	}
 
 	return compileModuleParallel(m, opts, workers, codeCap, entry, internalEntry, allHints, hintSidecar, immutableTable, modGlobals, hostAdapters, inlineTargets, moduleTypes, policy, ms, guardMode, boundsFacts, importedFuncs, mapOperands)
+}
+
+// retainStreamedFunctionScratch bounds the buffer held between streamed
+// functions. The assembler also aliases the output and must release an
+// oversized backing before the next function allocates its buffer.
+func retainStreamedFunctionScratch(asm *a64.Asm, code []byte) []byte {
+	if cap(code) <= 2<<20 {
+		return code[:0]
+	}
+	asm.B = nil
+	return nil
 }
 
 // taskDirectCallModule proves that the task scheduler cannot run another Go
