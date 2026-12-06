@@ -3446,3 +3446,23 @@ and 15.03 MiB on the source candidate versus 141.1 ms and 46.13 MiB on main.
 This is one synthetic case and must not be substituted for the corpus mean.
 Capture and audit are `/tmp/wago-split-source-v-main-giant.jsonl` and
 `/tmp/wago-split-source-v-main-giant-audit.txt`.
+
+First-call was measured separately using the same adapter's `first-call`
+scenario, which instantiates a fresh instance before each measured call.
+All 148 artifact oracles passed in the five-launch, nine-sample screen;
+candidate/main timing ratios were 1.0287 geometric and 1.0573 arithmetic.
+Thirteen slower screen outliers and tiny-add were repeated with 30 launches
+and 30 samples. A further 60-by-60 repeat against main measured integer square
+root at 1.0168 [1.0099, 1.0237], fastfloat at 1.0217 [0.9990, 1.0455],
+and Fibonacci at 1.5161 [1.0180, 2.2333]. The Fibonacci calls averaged only
+about 200 ns and their paired ratios were highly variable. A separate
+60-by-60 comparison against the preceding branch measured integer square root
+at 1.0051 [0.9994, 1.0109], fastfloat at 1.0176 [0.9899, 1.0517], and
+Fibonacci at 1.5213 [0.9889, 2.2014]. These observations leave first-call
+parity unresolved. They are not fresh compile-process RSS and do not alter the
+steady-execution result. Captures are `/tmp/wago-split-source-v-main-first-call/`,
+`/tmp/wago-split-source-v-main-first-call-outliers/`,
+`/tmp/wago-split-source-v-main-first-call-focus/`, and
+`/tmp/wago-split-source-v-branch-first-call-focus/`. The runner was adapted
+from the steady cohort driver solely to request the adapter's first-call
+scenario and is `/tmp/wago-first-call-runner.py`.
