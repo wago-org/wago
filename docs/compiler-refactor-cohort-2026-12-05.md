@@ -3183,3 +3183,25 @@ shared host lock covered build, tests and capture. Patch, samples and audit:
 `/tmp/wago-muladd-operands.patch`, `/tmp/wago-muladd-operands-148.jsonl`,
 and `/tmp/wago-muladd-operands-audit.txt`.
 
+### Function-wide integer-trap summary (discarded)
+
+An ARM64 prototype recorded an absence-of-integer-division/remainder proof
+while the existing byte-backed hint scan decoded instructions. Explicit-bounds
+lowering could then skip pending-integer-trap walks for proven functions. It
+failed closed for custom instructions and any inlined callee without the proof;
+guard-page lowering retained the existing walk. AST-backed hints did not claim
+the proof. Backend, public runtime and register-check suites passed, including
+a focused check that opcode-looking immediate bytes did not spoil the proof.
+
+Fifteen paired fresh-process samples across 148 hash-verified artifacts,
+Go 1.27.1 on Darwin ARM64 with one worker and `GOMAXPROCS=1`, gave
+candidate/control geometric ratios of 1.0199 compile and 0.9993 peak RSS.
+Native sizes matched. A VM and other processes were active, so small timing
+differences are uncertain. Exact image hashes, all inlining/feature profiles,
+and execution were not separately qualified. This prototype showed no useful
+gain and was discarded; it does not measure a fused validation-and-hint scan.
+The shared host lock covered builds, tests and capture. Patch, focused test,
+samples and audit are `/tmp/wago-no-integer-div.patch`,
+`/tmp/wago-no-integer-div-test.go`, `/tmp/wago-no-integer-div-148.jsonl`, and
+`/tmp/wago-no-integer-div-audit.txt`.
+
