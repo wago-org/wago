@@ -4097,14 +4097,14 @@ signal. In that cohort it reused decoded indexes or integer constants for
 sidecars or all Wasm effects, and it still reread memory and structured
 immediates. It is not a production compiler integration.
 
-Fresh-process phase-only screens compared validation plus that restricted hint
-work. A general-decoder stream measured 1.4806 times the baseline geometrically;
-retaining the scalar validator fast path measured 1.1521, adding direct fast
-cases measured 1.1349, and a bounded batch variant measured 1.3644. The last
-direct-consumption variant measured 1.1184 geometric and 1.1197 arithmetic.
-Each used 15 alternating pairs per artifact. These screens are not public
-compile latency or RSS, and their incomplete hint work, setup and host activity
-limit interpretation. They show that this implementation is not yet a viable
+A fresh-process phase-only screen compared validation plus that restricted hint
+work. The current compact event and numeric-run prototype measured 1.0906
+times the baseline geometrically and 1.0917 arithmetically in 15 alternating
+pairs per artifact. Earlier screens allocated unused reference arrays in the
+streamed mode, so their ratios do not isolate the handoff cost and should not
+be used as a fair comparison. Even the balanced screen is not public compile
+latency or RSS; incomplete hint work, prototype setup, callbacks and host
+activity limit interpretation. This implementation is not yet a viable
 performance replacement. Existing production paths remain unchanged.
 
 A reproducible patch, overlay builder, test and phase probe are in

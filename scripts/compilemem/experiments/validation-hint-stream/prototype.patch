@@ -684,7 +684,7 @@
 +
 --- /dev/null
 +++ b/src/core/compiler/backend/railshot/arm64/zz_stream_hints_experiment.go
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,104 @@
 +//go:build arm64
 +package arm64
 +
@@ -726,35 +726,39 @@
 + o.scanner=byteBodyScanner{r:byteScanReader{Reader:wasm.ReaderFrom(body.BodyBytes)},h:h,nLocals:n,nGlobals:o.m.GlobalCount(),selfIdx:uint32(o.imported+i),localDeclBytes:body.LocalDeclBytes,branchHints:o.m.BranchHintsForFunc(uint32(o.imported+i)),elig:&o.elig,globalHints:&o.global,m:o.m,classifier:o.classifier,moduleHints:o.module,importedFuncs:o.imported,entryPrefix:true,collectLoopIntConsts:true,collectLoopMemoryBases:true}
 + o.state=hintScanState{useLoopMask:o.m.GlobalCount()<=32,pathWeight:1,hotnessWeight:loopWeight(0)};o.done=false
 +}
-+func (o *prototypeStreamHints) Instructions(i int, events []wasm.PackedValidationEvent) {
-+ var instr wasm.Instruction
-+ for _, event := range events {
-+  value := int64(event.Payload) >> 8
-+  instr.Index, instr.I32, instr.I64 = uint32(value), int32(value), value
-+  o.Instruction(i, wasm.ValidationInstructionEvent{Start:int(event.Start), End:int(event.End), Opcode:byte(event.Payload), Instruction:&instr})
++func (o *prototypeStreamHints) NumericRun(i, start, end int) {
++ if o.failure != nil { return }
++ if o.check && (o.done || o.scanner.r.off()!=start || end<start || end>len(o.m.Code[i].BodyBytes)) { o.failure=fmt.Errorf("function %d numeric run bounds",i); return }
++ for _, opcode := range o.m.Code[i].BodyBytes[start:end] {
++  if o.check && (opcode < 0x45 || opcode > 0xc4) { o.failure=fmt.Errorf("function %d numeric run opcode %x",i,opcode);return }
++  if opcode == 0x6a && o.state.prevOp == 0x6a && o.state.prevPrevOp == 0x6a { o.scanner.h.immediateFreeOps |= streamingReductionHintMask }
++  if o.scanner.h.immediateFreeOpCount() < defaultStackArenaCap { o.scanner.h.immediateFreeOps++ }
++  o.state.prevPrevOp, o.state.prevPrevIndex = o.state.prevOp, o.state.prevIndex
++  o.state.prevOp, o.state.prevIndex = opcode, ^uint32(0)
 + }
++ o.events += end-start
++ o.scanner.r.Reader.SetValidatedOffset(end)
 +}
-+func (o *prototypeStreamHints) Instruction(i int,e wasm.ValidationInstructionEvent) {
++func (o *prototypeStreamHints) Instruction(i, start, end int, opcode byte, payload uint64) {
 + if o.failure != nil{return}
-+ if o.check && (o.done || o.scanner.r.off()!=e.Start) {o.failure=fmt.Errorf("function %d event start %d scanner %d",i,e.Start,o.scanner.r.off());return}
-+ opcode := e.Opcode
-+ o.scanner.r.Reader.SetValidatedOffset(e.Start+1)
++ if o.check && (o.done || o.scanner.r.off()!=start) {o.failure=fmt.Errorf("function %d event start %d scanner %d",i,start,o.scanner.r.off());return}
++ o.scanner.r.Reader.SetValidatedOffset(start+1)
 + o.events++
 + switch opcode {
 + case 0x08, 0x0c, 0x0d, 0x10, 0x12, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xd2, 0xd5, 0xd6:
 +  o.reused++
-+  o.scanner.r.decodedIndex=e.Instruction.Index
-+  o.scanner.r.decodedEnd=e.End
++  o.scanner.r.decodedIndex=uint32(payload)
++  o.scanner.r.decodedEnd=end
 +  o.scanner.r.decodedIndexValid=true
 + case 0x41:
-+  o.reused++; o.scanner.r.decodedI32=e.Instruction.I32; o.scanner.r.decodedEnd=e.End; o.scanner.r.decodedI32Valid=true
++  o.reused++; o.scanner.r.decodedI32=int32(payload); o.scanner.r.decodedEnd=end; o.scanner.r.decodedI32Valid=true
 + case 0x42:
-+  o.reused++; o.scanner.r.decodedI64=e.Instruction.I64; o.scanner.r.decodedEnd=e.End; o.scanner.r.decodedI64Valid=true
++  o.reused++; o.scanner.r.decodedI64=int64(payload); o.scanner.r.decodedEnd=end; o.scanner.r.decodedI64Valid=true
 + }
 + done,called,term,err:=o.scanner.scanExprStep(&o.state,opcode)
 + if o.check && (o.scanner.r.decodedIndexValid || o.scanner.r.decodedI32Valid || o.scanner.r.decodedI64Valid) {o.failure=fmt.Errorf("function %d unused decoded index for %x",i,opcode);return}
 + if err!=nil {o.failure=fmt.Errorf("function %d hint step: %w",i,err);return}
-+ if o.check && o.scanner.r.off()!=e.End {o.failure=fmt.Errorf("function %d opcode %x end %d scanner %d",i,opcode,e.End,o.scanner.r.off());return}
++ if o.check && o.scanner.r.off()!=end {o.failure=fmt.Errorf("function %d opcode %x end %d scanner %d",i,opcode,end,o.scanner.r.off());return}
 + if done {if term!=0x0b || !called && term==0 {o.failure=fmt.Errorf("function %d terminator",i);return};if called{o.scanner.h.flags.set(hintHasCall)};o.done=true}
 +}
 +func (o *prototypeStreamHints) EndFunction(i int) {
@@ -767,8 +771,10 @@
 +// PrototypeCheckStreamHints compares a validated event consumer with the
 +// existing scanner; it is deliberately not part of the production path.
 +func PrototypeCheckStreamHints(m *wasm.Module, mode string) error {
-+ n:=len(m.Code); ng,imp:=m.GlobalCount(),m.ImportedFuncCount();expected:=make([]funcHintView,n);globals:=make([][]shared.GlobalHint,n);module:=make([]funcHints,n);classifier:=wasm.NewModuleInstructionClassifier(m,true);elig:=newGlobalEligibilityTracker(ng);var ga shared.GlobalHintAccumulator;var scanner byteBodyScanner
++ n:=len(m.Code); ng,imp:=m.GlobalCount(),m.ImportedFuncCount();classifier:=wasm.NewModuleInstructionClassifier(m,true)
++ var expected []funcHintView;var globals [][]shared.GlobalHint;var module []funcHints;var elig globalEligibilityTracker;var ga shared.GlobalHintAccumulator;var scanner byteBodyScanner
 + if mode != "stream" {
++  expected=make([]funcHintView,n);globals=make([][]shared.GlobalHint,n);module=make([]funcHints,n);elig=newGlobalEligibilityTracker(ng)
 +  if mode == "baseline" { var a wasm.ValidatedModuleAnalysis; if err:=wasm.ValidateModuleWithAnalysis(m,wasm.ValidationFeatures{},1,wasm.ValidationLimits{},&a);err!=nil{return err} }
 + for i:=range m.Code {
 +  ft,ok:=m.LocalFuncType(i);if !ok{return fmt.Errorf("function %d type",i)};nloc,err:=countLocals(ft.Params,m.Code[i].Locals);if err!=nil{return err};h:=funcHintsWithStorage(make([]uint32,min(nloc,64)));h.nLocals=nloc;h.localCount=uint16(nloc);h.inlineCallSites=module[i].inlineCallSites;h.directCallRefs=module[i].directCallRefs;h.flags.assign(hintHasInlineLoopCall,module[i].flags.has(hintHasInlineLoopCall));ga.Reset(ng)
@@ -819,7 +825,7 @@
 +	streamObserver ValidationInstructionObserver
 --- /dev/null
 +++ b/src/core/compiler/wasm/zz_pipeline_observer_experiment.go
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,400 @@
 +package wasm
 +
 +import ("encoding/binary"; "github.com/wago-org/wago/internal/buildfeatures")
@@ -838,8 +844,9 @@
 +type PackedValidationEvent struct { Start, End uint32; Payload uint64 }
 +
 +type ValidationInstructionObserver interface {
++ NumericRun(localIndex, start, end int)
 + BeginFunction(localIndex int, byteBacked bool)
-+ Instruction(localIndex int, event ValidationInstructionEvent)
++ Instruction(localIndex, start, end int, opcode byte, payload uint64)
 + EndFunction(localIndex int)
 + EndModule(valid bool)
 +}
@@ -892,23 +899,23 @@
 +    _, err := v.stepDirectScalarObserved(r, opcode, &op.instr)
 +    if err != nil { return err }
 +    if facts != nil && (opcode == 0x23 || opcode == 0x24) { facts.Flags |= ValidatedFuncTouchesGlobal }
-+    v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:r.pos, Opcode:opcode, Instruction:&op.instr}); continue
++    v.streamObserver.Instruction(localIndex, start, r.pos, opcode, observedPayload(opcode, &op.instr)); continue
 +   }
 +   if opcode >= 0x28 && opcode <= 0x3e {
 +    r.pos++; kind:=memOpcodeKind[opcode]; arg,err:=decodeMemArgWithWidths(r,widths); if err != nil {return err}; if err=v.stepDirectMemory(kind,arg);err!=nil{return err};if facts!=nil{facts.observe(kind)}
-+    v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:r.pos, Opcode:opcode, Instruction:&op.instr}); continue
++    v.streamObserver.Instruction(localIndex, start, r.pos, opcode, observedPayload(opcode, &op.instr)); continue
 +   }
 +   if opcode >= 0x45 && opcode <= lastDirectNumericOpcode {
 +    r.pos++;kind:=immediateFreeOpcode(opcode);if err:=v.stepDirectNumeric(kind);err!=nil{return err};if facts!=nil{facts.observe(kind)}
-+    v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:r.pos, Opcode:opcode, Instruction:&op.instr}); continue
++    v.streamObserver.Instruction(localIndex, start, r.pos, opcode, observedPayload(opcode, &op.instr)); continue
 +   }
 +   if opcode == 0x05 || opcode >= 0x0b && opcode <= 0x0d {
 +    r.pos++;kind,err:=v.stepDirectControlObserved(r,opcode,&op.instr);if err!=nil{return err};if facts!=nil&&kind!=InstrInvalid{facts.observe(kind)}
-+    v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:r.pos, Opcode:opcode, Instruction:&op.instr}); continue
++    v.streamObserver.Instruction(localIndex, start, r.pos, opcode, observedPayload(opcode, &op.instr)); continue
 +   }
 +   if opcode == 0x10 || buildfeatures.TailCall != 0 && opcode == 0x12 {
 +    r.pos++;kind,err:=v.stepDirectCallObserved(r,opcode,&op.instr);if err!=nil{return err};if facts!=nil{facts.observe(kind)}
-+    v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:r.pos, Opcode:opcode, Instruction:&op.instr}); continue
++    v.streamObserver.Instruction(localIndex, start, r.pos, opcode, observedPayload(opcode, &op.instr)); continue
 +   }
 +  }
 +  if err := v.decodeDirectOp(r, widths, multiMemory, op); err != nil { return err }
@@ -916,7 +923,7 @@
 +  if facts != nil {
 +   if op.kind == directInstr { v.observeValidatedInstruction(facts, &op.instr, counts) } else { facts.observeStructuredDirect(op) }
 +  }
-+  v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:r.pos, Opcode:body.body[start], Structured:uint8(op.kind), Instruction:&op.instr, BlockType:op.blockType, Catches:op.catches})
++  v.streamObserver.Instruction(localIndex, start, r.pos, body.body[start], observedPayload(body.body[start], &op.instr))
 + }
 +}
 +
@@ -934,6 +941,7 @@
 +	vals := v.vals
 +	height := v.top().height
 +	var flags ValidatedFuncFlags
++ numericStart := -1
 +run:
 +	for position < len(data) {
 +		start := position
@@ -1085,11 +1093,17 @@
 +		default:
 +			break run
 +		}
++  if opcode >= 0x45 && opcode <= 0xc4 {
++   if numericStart < 0 { numericStart = start }
++   continue
++  }
++  if numericStart >= 0 { v.streamObserver.NumericRun(localIndex, numericStart, start); numericStart = -1 }
 +  if opcode >= 0x20 && opcode <= 0x22 || opcode == 0x0c || opcode == 0x0d { op.instr.Index = uint32(data[start+1]) }
 +  if opcode == 0x41 { op.instr.I32 = int32(observedShortSigned(data[start+1:position])) }
 +  if opcode == 0x42 { op.instr.I64 = observedShortSigned(data[start+1:position]) }
-+  v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:position, Opcode:opcode, Instruction:&op.instr})
++  v.streamObserver.Instruction(localIndex, start, position, opcode, observedPayload(opcode, &op.instr))
 +	}
++ if numericStart >= 0 { v.streamObserver.NumericRun(localIndex, numericStart, position) }
 +	r.pos = position
 +	v.vals = vals
 +	if facts != nil {
@@ -1208,6 +1222,10 @@
 +	v.pushAll(ft.Results)
 +	return InstrCall, nil
 +}
++
++func observedPayload(opcode byte, in *Instruction) uint64 {
++ switch opcode { case 0x41: return uint64(int64(in.I32)); case 0x42: return uint64(in.I64); default: return uint64(in.Index) }
++}
 --- /dev/null
 +++ b/src/core/compiler/wasm/zz_pipeline_observer_experiment_test.go
 @@ -0,0 +1,23 @@
@@ -1217,8 +1235,8 @@
 +
 +type streamTestObserver struct { begins, ends int; ops []byte; committed bool; ended bool }
 +func (o *streamTestObserver) BeginFunction(_ int, _ bool) { o.begins++ }
-+func (o *streamTestObserver) Instructions(_ int, events []PackedValidationEvent) { for _, e := range events { o.ops=append(o.ops,byte(e.Payload)) } }
-+func (o *streamTestObserver) Instruction(_ int, e ValidationInstructionEvent) { o.ops = append(o.ops, e.Opcode) }
++func (o *streamTestObserver) NumericRun(_, _, _ int) { }
++func (o *streamTestObserver) Instruction(_, _, _ int, opcode byte, _ uint64) { o.ops = append(o.ops, opcode) }
 +func (o *streamTestObserver) EndFunction(_ int) { o.ends++ }
 +func (o *streamTestObserver) EndModule(valid bool) { o.committed, o.ended = valid, true }
 +

@@ -28,15 +28,16 @@ workers, and giant-body behavior still require qualification.
 
 A same-binary, fresh-process phase screen (15 alternating pairs per artifact,
 Go 1.27.1, Darwin ARM64, `GOMAXPROCS=1`) compared ordinary validation followed
-by the same restricted hint collector with the streamed version. The final
-prototype was 1.1184 times as slow geometrically and 1.1197 arithmetically.
-The general-decoder version was 1.4806, the scalar-fast version 1.1521, and a
-batched callback version 1.3644 geometrically in separate screens. These are
-phase-only diagnostics, not public compile latency or RSS; prototype setup,
-callback costs, incomplete hints and host activity affect them. The remaining
-per-instruction handoff is a likely target to investigate, not a proven causal
-attribution. Raw phase samples are `/tmp/wago-stream-hint-phase-148.json`
-and preceding variants are alongside it; the shared host lock covered builds,
+by the same restricted hint collector with the streamed version. The current
+prototype, with a compact opcode/offset/value handoff and numeric-run handling,
+was 1.0906 times as slow geometrically and 1.0917 arithmetically. Earlier
+screens allocated unused reference arrays in streamed mode, so their reported
+ratios are not clean comparisons and should not be used as evidence of the
+handoff cost. The balanced screen still includes prototype setup, incomplete
+hint work, callback costs and host activity. It is a phase-only diagnostic,
+not public compile latency or RSS. The remaining handoff and hint processing
+are targets to investigate, not proven causal attributions. Raw samples are
+`/tmp/wago-stream-hint-phase-148.json`; the shared host lock covered builds,
 tests and captures.
 
 To recreate the overlay without changing a checkout, from the repository root:

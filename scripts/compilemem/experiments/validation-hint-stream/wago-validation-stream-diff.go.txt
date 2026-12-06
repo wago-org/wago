@@ -6,8 +6,8 @@ import (
 )
 type observer struct { ends []int; open int; committed bool; invalid string }
 func (o *observer) BeginFunction(i int, byteBacked bool) { if i != len(o.ends) { o.invalid="function order" }; o.ends=append(o.ends,0); o.open=i }
-func (o *observer) Instructions(i int, events []wasm.PackedValidationEvent) { for _, e := range events { o.Instruction(i, wasm.ValidationInstructionEvent{Start:int(e.Start),End:int(e.End)}) } }
-func (o *observer) Instruction(i int, e wasm.ValidationInstructionEvent) { if i!=o.open || e.Start!=o.ends[i] || e.End<=e.Start { o.invalid="instruction order" }; o.ends[i]=e.End }
+func (o *observer) NumericRun(i, start, end int) { if i!=o.open || start!=o.ends[i] || end<=start { o.invalid="numeric order" }; o.ends[i]=end }
+func (o *observer) Instruction(i, start, end int, opcode byte, payload uint64) { if i!=o.open || start!=o.ends[i] || end<=start { o.invalid="instruction order" }; o.ends[i]=end }
 func (o *observer) EndFunction(i int) { if i!=o.open { o.invalid="end order" } }
 func (o *observer) EndModule(ok bool) { o.committed=ok }
 func main() {
