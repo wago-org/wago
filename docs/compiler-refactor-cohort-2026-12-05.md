@@ -1983,3 +1983,15 @@ is a build-flag comparison on one revision, not a source improvement or a
 candidate-versus-main result. It does not indicate that reducing debug/symbol
 file bytes meaningfully reduces this caller's RSS. The shared host lock covered
 the build and capture. Raw samples: `/tmp/wago-stripped-go-148.jsonl`.
+
+### Standard map clone for execution snapshots (discarded)
+
+A snapshot probe replaced the existing independent export-map copy loop with
+standard Go `maps.Clone`, preserving nil behavior and separate ownership. The
+public runtime and ARM64 backend suites passed. Fifteen paired Darwin ARM64
+fresh-process comparisons across 148 hash-verified artifacts, Go 1.27.1,
+`GOMAXPROCS=1` and one function worker, measured candidate/control geometric
+ratios of 1.0152 for compile time and 1.0067 for peak RSS. Native sizes matched;
+image hashes, full execution oracles and TinyGo were not checked. The prototype
+was discarded because it worsened both cohort metrics. The shared host lock
+covered build, tests and capture. Raw samples: `/tmp/wago-maps-clone-148.jsonl`.
