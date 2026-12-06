@@ -1,61 +1,45 @@
-//go:build arm64
+//go:build (linux || darwin || windows) && arm64
 
 package arm64
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-func TestLoopLocalLiveThroughBackedge(t *testing.T) {
+// A local written in a loop but read only after it still needs its incoming
+// value on the zero-trip edge and its updated value on every exit edge.
+func TestLocalLiveThroughLoop(t *testing.T) {
 	for _, overwrite := range []bool{false, true} {
-		for _, padded := range []bool{false, true} {
-			// x starts at 7. The loop writes x but reads it only after leaving
-			// the loop; the counter parameter controls whether the loop runs.
-			locals := byte(1)
-			if padded {
-				// Cross the interval planner's body and local-count thresholds.
-				locals = 32
-			}
-			body := []byte{1, locals, 0x7f}
-			if padded {
-				for i := 0; i < 128; i++ {
-					body = append(body, 0x01) // nop
+		body := []byte{
+			1, 1, 0x7f, // one i32 local, index 1
+			0x41, 7, 0x21, 1, // local 1 = 7
+			0x02, 0x40, // block
+			0x20, 0, 0x45, 0x0d, 0, // skip loop when count is zero
+			0x03, 0x40, // loop
+			0x41, 42, 0x21, 1, // local 1 = 42
+			0x20, 0, 0x41, 1, 0x6b, 0x22, 0, 0x0d, 0, // decrement and repeat
+			0x0b, 0x0b,
+		}
+		if overwrite {
+			body = append(body, 0x41, 13, 0x21, 1)
+		}
+		body = append(body, 0x20, 1, 0x0b)
+		m := modFuncs(t, funcDef{[]wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32}, body})
+		for _, enabled := range []bool{false, true} {
+			opts := CompileOptions{Workers: 1, Optimizations: map[string]bool{"loop-local-params": enabled}}
+			for _, count := range []uint64{0, 1, 2, 17} {
+				want := uint64(42)
+				if count == 0 {
+					want = 7
 				}
-				body = append(body, 0x20, 2, 0x1a, 0x20, 2, 0x1a)
-			}
-			body = append(body, []byte{
-				0x41, 7, 0x21, 1, // x = 7
-				0x02, 0x40, // block
-				0x03, 0x40, // loop
-				0x20, 0, 0x45, 0x0d, 1, // if n == 0, exit block
-				0x41, 42, 0x21, 1, // x = 42
-				0x20, 0, 0x41, 1, 0x6b, 0x21, 0, // n--
-				0x0c, 0, 0x0b, 0x0b, // continue loop; end loop and block
-			}...)
-			if overwrite {
-				body = append(body, 0x41, 13, 0x21, 1) // x = 13 after the loop
-			}
-			body = append(body, 0x20, 1, 0x0b)
-			m := mod1(t, []wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32}, body)
-			for _, intervals := range []bool{false, true} {
-				for _, n := range []uint64{0, 1, 2, 17} {
-					t.Run(fmt.Sprintf("overwrite=%t/padded=%t/intervals=%t/n=%d", overwrite, padded, intervals, n), func(t *testing.T) {
-						want := uint64(42)
-						if n == 0 {
-							want = 7
-						}
-						if overwrite {
-							want = 13
-						}
-						opts := CompileOptions{Optimizations: map[string]bool{"interval-region-pins": intervals}}
-						got, err := runArm64WrapperWithOptions(t, m, opts, n)
-						if err != nil || uint64(uint32(got)) != want {
-							t.Fatalf("got %d, want %d: %v", got, want, err)
-						}
-					})
+				if overwrite {
+					want = 13
+				}
+				got, err := runArm64WrapperWithOptions(t, m, opts, count)
+				if err != nil || got != want {
+					t.Fatalf("overwrite=%t enabled=%t count=%d got=%d err=%v want=%d", overwrite, enabled, count, got, err, want)
 				}
 			}
 		}
