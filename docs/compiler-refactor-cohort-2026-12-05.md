@@ -2478,3 +2478,24 @@ tests and measurements used the shared host lock. Raw data are
 `/tmp/wago-address-handoff-image-148.jsonl`; the exploratory changes are
 `/tmp/wago-address-handoff-prototype.patch` and
 `/tmp/wago-address-handoff-prototype.go`.
+
+### Validator control-stack growth (discarded)
+
+A validator prototype doubled control-stack capacity instead of relying on
+Go's slice growth, with initial capacities of eight and then two frames in
+separate builds. The validator, ARM64 backend and public runtime suites passed
+with the eight-frame version. In 15 paired Darwin ARM64 fresh-process samples
+across the 148 hash-verified workloads, the eight-frame version measured
+candidate/control geometric ratios of 1.0023 compile and 1.0074 peak RSS; the
+two-frame version measured 1.0029 and 1.0046. These small differences are noisy,
+but neither indicates the intended improvement.
+
+A perturbed `MemProfileRate=1` PCRE2 allocation census for the two-frame
+version attributed 42.28 KiB to validator control growth, versus 47.53 KiB in
+an earlier branch binary's same-driver census. Total allocation including the
+304 KiB input was 645.94 versus 651.19 KiB. Those are allocation diagnostics,
+not RSS, and the earlier binary differs in unrelated backend details. The
+prototype was discarded before native-image and execution qualification. The
+shared host lock covered builds, tests, measurements and census. Raw captures
+are `/tmp/wago-validator-geom{,-small}-148.jsonl` and
+`/tmp/wago-validator-geom-{small,prior}-alloc.pb.gz`.
