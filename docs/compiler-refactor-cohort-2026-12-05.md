@@ -1477,3 +1477,23 @@ matched, but byte-image and correctness tests were not run. The added live
 scratch and copy did not pay off, so the overlay was discarded. Overlay and
 samples: `/tmp/wago-medium-func-buffer.json` and
 `/tmp/wago-medium-func-buffer-148.jsonl`.
+
+### Lean caller pre-compile RSS floor
+
+The lean Darwin caller was rebuilt with a runtime switch that exits immediately
+before `Compile`, after reading the same input and creating the same runtime
+configuration. Fifteen alternating fresh-process pairs for each of the 148
+hash-verified artifacts used the identical binary, Go 1.27.1, `GOMAXPROCS=1`,
+one configured function worker and `/usr/bin/time -l`; the shared lock covered
+the run. Mean workload-median peak RSS was 5.225 MiB before compile and
+6.895 MiB after compile. Tiny add measured 5.203 versus 6.469 MiB; PCRE2
+measured 5.531 versus 8.375 MiB.
+
+For comparison, 31% below the lean exact-main mean of approximately 6.925 MiB
+would be 4.778 MiB. The before-compile number already exceeds that value for
+this linked caller, so reducing compiler scratch alone cannot meet that target
+without also changing its fixed pre-compile footprint or the measurement's
+caller. This is not a universal Go-process floor or an assertion about another
+caller, operating system, or binary layout. Probe, driver and samples:
+`/tmp/wago-darwin-lean-floor.go`, `/tmp/wago-darwin-lean-floor.py`, and
+`/tmp/wago-darwin-lean-floor-148.jsonl`.
