@@ -22,19 +22,6 @@ type operandArena struct {
 	used    int
 }
 
-func operandArenaChunk(arena *operandArena, capacity int) []elem {
-	if arena != nil {
-		const nodeBytes = int(unsafe.Sizeof(elem{}))
-		if capacity <= (len(arena.mapping)-arena.used)/nodeBytes {
-			start := arena.used
-			arena.used += capacity * nodeBytes
-			nodes := unsafe.Slice((*elem)(unsafe.Pointer(&arena.mapping[start])), capacity)
-			return nodes[:0:capacity]
-		}
-	}
-	return make([]elem, 0, capacity)
-}
-
 // activeOperandMappingEnd returns the exclusive end of the used mapped
 // nodes, ignoring heap-backed overflow chunks and inactive retained chunks.
 func (s *stack) activeOperandMappingEnd() int {

@@ -29,29 +29,6 @@ func (f *fn) addressOffsetCannotWrap(delta uint32) bool {
 		m.Limits.Max*65536+uint64(delta) <= 1<<32
 }
 
-// Only an already-proved current base may lend its certificate to base+delta.
-// Without that proof an out-of-bounds base can wrap into valid memory, so the
-// ordinary effective-address check and unkeyed result must remain intact.
-func (f *fn) affineMemoryBoundsSource(e *elem) (kind uint8, idx, bias uint32) {
-	if !floatLoadSpanEnabled || !f.boundsFacts || f.guardMode || f.threadedMemory0 || e == nil || !e.isDeferred() || e.st.typ != mtI32 || e.deferredOp() != opAdd {
-		return
-	}
-	a, b := f.s.arg0(e), f.s.arg1(e)
-	if a.elemKind() == ekValue && a.st.kind == stConst {
-		a, b = b, a
-	}
-	if b.elemKind() != ekValue || b.st.kind != stConst || b.st.cval <= 0 || b.st.cval > 1<<20 || a.elemKind() != ekValue {
-		return
-	}
-	k, x := boundsSource(a.st)
-	d := uint32(b.st.cval)
-	if k == 0 || !f.addressOffsetCannotWrap(d) || !f.boundsCertCovers(k, x, 1) {
-		return
-	}
-	f.stats.peep("affine-memory-bounds-source")
-	return k, x, d
-}
-
 // Consume only the optional const/add part of a copied-reader load address.
 // The caller charges both skipped operations and leaves the load to its normal
 // decoder. Rejection never changes the reader.

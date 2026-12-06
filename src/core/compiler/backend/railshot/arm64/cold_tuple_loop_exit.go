@@ -15,10 +15,6 @@ var coldTupleLoopExitEnabled = true
 
 const coldTupleLoopExitSite = -3
 
-func (fr *ctrlFrame) isColdTupleLoopExit() bool {
-	return fr.kind == cfBlock && fr.controlSite == coldTupleLoopExitSite
-}
-
 // tryColdTupleLoopExit makes the continuation fall through when an integer-pair
 // if ends an optimized parameter loop. Its true arm only reads two dedicated
 // local homes; its false arm computes arguments and branches back to that loop.

@@ -3401,3 +3401,48 @@ the start and other system processes were active, so timing is contaminated;
 this is not a clean timing qualification. The capture and audit are
 `/tmp/wago-split-hot-v-main-148.jsonl` and
 `/tmp/wago-split-hot-v-main-audit.txt`. Execution-oracle comparison is separate.
+
+#### Compiler-only source layout
+
+The retained experiment applies the per-source split to the ARM64 backend and
+Wasm validator, leaving the public runtime frontend in its existing layout.
+Companion files named `aaa_hot_<original>.go` contain selected commonly reached
+compiler functions from the corresponding original file. Their early file
+ordering groups host compiler code; this depends on the current Go toolchain's
+layout behavior and must be remeasured as the toolchain evolves. Keep each
+companion's build constraints synchronized with its original file, keep `init`
+functions in their original files, and preserve function behavior when moving
+or editing code. This source organization is not a new intermediate
+representation or a claim about particular Wasm programs.
+
+Fifteen fresh-process pairs per artifact compared the on-disk source with
+exact main `266b67c7b947b363c04802c3500a10646dd22984`: compile geometric
+ratio 0.9218 and peak RSS ratio 0.9553, with mean RSS 6.62 versus 6.93 MiB.
+Native image SHA-256 and length matched the previous branch for all 148
+artifacts. The VM and other processes remained active, so timing is not an
+isolated measurement. Source ARM64 backend, validator, and public runtime
+package tests passed, as did Linux ARM64 and AMD64 cross-builds and the
+`wago_no_gc` build. Earlier, the broader constraint-preserving overlay passed
+all Go 1.27 packages except standalone, where TinyGo rejected Go 1.27; the
+standalone package passed under Go 1.25.8 with overlay in `GOFLAGS`. That
+broader-overlay result is not a separate full-suite result for these files.
+
+The source execution screen ran all 148 exact artifact oracles against main,
+with five paired launches and nine samples each: all passed, with candidate/
+main geometric and arithmetic mean timing ratios of 1.0109 and 1.0139. Thirteen
+slower outliers plus tiny and host-call controls were repeated with 30 launches
+and 30 samples; only QOI's interval excluded parity in that repeat. A further
+60-by-60 QOI repeat measured 0.9943 with interval [0.9822, 1.0065]. These
+repeats narrow observed outliers but do not establish parity for every possible
+workload or eliminate the effect of machine activity. Raw compile capture,
+audit, execution screen, outlier repeat and QOI repeat are respectively
+`/tmp/wago-split-source-v-main-148.jsonl`,
+`/tmp/wago-split-source-v-main-audit.txt`,
+`/tmp/wago-split-source-v-main-exec/`,
+`/tmp/wago-split-source-v-main-exec-outliers/`, and
+`/tmp/wago-split-source-v-main-qoi/`.
+The separate synthetic two-giant-function capture (15 pairs) measured 126.7 ms
+and 15.03 MiB on the source candidate versus 141.1 ms and 46.13 MiB on main.
+This is one synthetic case and must not be substituted for the corpus mean.
+Capture and audit are `/tmp/wago-split-source-v-main-giant.jsonl` and
+`/tmp/wago-split-source-v-main-giant-audit.txt`.

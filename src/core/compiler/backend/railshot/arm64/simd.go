@@ -108,14 +108,6 @@ const (
 	v128ConstTransientRegReserve = 7
 )
 
-func (f *fn) v128ConstMask() regMask {
-	var m regMask
-	for _, c := range f.vconsts {
-		m = m.add(c.reg)
-	}
-	return m
-}
-
 func (f *fn) v128ConstCached(lo, hi uint64) (Reg, bool) {
 	for _, c := range f.vconsts {
 		if c.lo == lo && c.hi == hi {

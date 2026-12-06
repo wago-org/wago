@@ -18,16 +18,3 @@ type scalarLoopMetadataBudget struct {
 	remaining int
 	stats     *CodegenStats
 }
-
-func (f *fn) newScalarLoopMetadataBudget() scalarLoopMetadataBudget {
-	return scalarLoopMetadataBudget{remaining: scalarLoopMetadataLimit, stats: f.stats}
-}
-
-func (b *scalarLoopMetadataBudget) take(n int) bool {
-	if n > b.remaining {
-		b.stats.peep("scalar-loop-metadata-limit")
-		return false
-	}
-	b.remaining -= n
-	return true
-}
