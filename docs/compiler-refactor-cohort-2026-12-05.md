@@ -2740,3 +2740,16 @@ execution were not separately qualified. The mixed-to-negative measurement did
 not justify the extra state and coupling, so the prototype was discarded. The
 shared host lock covered builds, tests and capture. Raw samples and patch are
 `/tmp/wago-dot-min-shared-148.jsonl` and `/tmp/wago-dot-min-shared.patch`.
+
+### Checked U32 reader inlining diagnostics
+
+Two source-only probes moved the checked `Reader.U32` slow path into a
+non-inlined helper while retaining the existing malformed-LEB handling. The
+ordinary Go 1.27.1 build still rejected the fast path for inlining: the
+variant with two explicit fallback calls cost 166 against the budget of 80;
+a single-fallback variant cost 98. The first passed the Wasm validator and
+ARM64 backend suites. Neither was timed or fully qualified, and both were
+removed. These results do not rule out a different reader design or a gain
+from profile-guided builds. Compiler diagnostics are
+`/tmp/wago-reader-inline{,2}.log`; the shared host lock covered the builds and
+tests.
