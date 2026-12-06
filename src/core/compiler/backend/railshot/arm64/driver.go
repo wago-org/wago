@@ -1390,7 +1390,8 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 	if reader != nil {
 		f.activateIntervalLocal(x, reader.Offset(), false)
 	}
-	if pr, isFloat, ok := f.pinReg(x); ok && !isFloat {
+	pr, isFloat, pinned := f.pinReg(x)
+	if pinned && !isFloat {
 		// Register-pinned local: compute/load directly into the local's register.
 		// condenseInto may temporarily mark pr as an owned result for deferred
 		// expressions; clear that ownership because pinned-local registers are not
@@ -1409,7 +1410,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 		}
 		return
 	}
-	if pr, _, ok := f.pinReg(x); ok && f.localType[x] == mtV128 {
+	if pinned && f.localType[x] == mtV128 {
 		// Register-pinned v128 local: move the value into its V register (full 128
 		// bits). A pinned-local source is moved directly; anything else is
 		// materialized first (materializeV128 never returns the pin, so the move is
@@ -1433,7 +1434,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 		}
 		return
 	}
-	if pr, isFloat, ok := f.pinReg(x); ok && isFloat {
+	if pinned && isFloat {
 		// Register-pinned float local: move the value into its V register.
 		f64 := f.localType[x] == mtF64
 		if e.elemKind() == ekValue && e.st.kind == stLocalReg {
