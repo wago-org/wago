@@ -71,7 +71,8 @@ func hasNativeLoopConstCandidate(b []byte) bool {
 	var seen, long uint64
 	for at := 0; at+8 <= len(b); at += 4 {
 		w := rdWord(b, at)
-		if w&0x1f800000 != 0x12800000 || w>>29&3 != 0 && w>>29&3 != 2 {
+		if w&0x1f800000 != 0x12800000 || w>>29&3 != 0 && w>>29&3 != 2 ||
+			rdWord(b, at+4)&0xff80001f != (w&0x8000001f)|0x72800000 {
 			continue
 		}
 		c, ok := nativeLoopConstAt(b, at, len(b))
@@ -136,20 +137,30 @@ func matchNativeLoopConst(b []byte, back int, targets []uint64, entries []int, r
 		}
 		used |= x.reads | x.writes
 	}
-	best := 0
+	// The loop is at most 128 words, and each valid constant occupies at
+	// least two. Inventory once, preserving source order and the same tie rules.
+	var constants [64]nativeLoopConstant
+	count := 0
 	for at := start; at < back; at += 4 {
 		c, valid := nativeLoopConstAt(b, at, back)
-		if !valid || c.words < 3 {
+		if !valid {
+			continue
+		}
+		constants[count] = c
+		count++
+		at += (c.words - 1) * 4
+	}
+	best := 0
+	for _, c := range constants[:count] {
+		if c.words < 3 {
 			continue
 		}
 		var uses []nativeLoopConstant
 		saving := 0
-		for site := start; site < back; site += 4 {
-			x, valid := nativeLoopConstAt(b, site, back)
-			if valid && x.value == c.value && x.wide == c.wide {
+		for _, x := range constants[:count] {
+			if x.value == c.value && x.wide == c.wide {
 				uses = append(uses, x)
 				saving += x.words - 1
-				site += (x.words - 1) * 4
 			}
 		}
 		if len(uses) >= 2 && saving > best {
@@ -157,7 +168,6 @@ func matchNativeLoopConst(b []byte, back int, targets []uint64, entries []int, r
 			p.constant = c
 			p.uses = uses
 		}
-		at += (c.words - 1) * 4
 	}
 	if best < 4 {
 		return p, false

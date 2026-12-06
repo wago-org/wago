@@ -4042,3 +4042,32 @@ Darwin ARM64, including `cli/manager/internal/standalone` and its TinyGo
 builds. The shared host lock covered the full test batch. The complete log is
 `/tmp/wago-common-75-full-tests.log`. This verifies the suite under that
 specific toolchain, not every build configuration.
+
+### Bounded native loop constant inventory
+
+The ARM64 native loop-constant matcher now inventories decoded multiword
+constants once for each already-bounded loop, then compares the inventory in
+source order using the existing savings and tie rules. Its fixed 64-entry array
+is sufficient because the admitted loop is at most 128 native words and each
+inventoried constant occupies at least two. The earlier candidate screen also
+checks for a matching second MOVK before decoding a multiword materialization.
+A long-loop regression exercises the inventory with many unrelated constants.
+
+Two 15-pair fresh-process screens against the preceding source measured
+candidate/control geometric compile ratios 0.9880 and 0.9925, with peak RSS
+ratios 1.0001 and 1.0002. The 148 hash-verified artifacts produced identical
+native image hashes and lengths under the overlay. ARM64 backend, public
+runtime and register-check tests passed. Against exact main, the source build
+measured geometric compile and peak-RSS ratios 0.8861 and 0.9399 in 15 pairs;
+mean workload-median peak RSS was 6.52 versus 6.93 MiB. Thirty first-call pairs
+per workload averaged 0.9971 geometric and 0.9972 arithmetic; all result
+oracles passed. The execution adapter was verified to link this worktree.
+These measurements do not establish parity for all individual workloads or
+steady execution. VM and other host activity limit precision.
+
+The shared host lock covered builds, tests and captures. Raw samples are
+`/tmp/wago-native-const-inventory{,-repeat}-148.jsonl`,
+`/tmp/wago-native-const-source-main-148.jsonl`, and
+`/tmp/wago-native-const-source-first-main/`. The source was uncommitted when
+captured, so its recorded label identifies its parent rather than an exact
+committed tree.

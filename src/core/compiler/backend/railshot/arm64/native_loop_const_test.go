@@ -154,6 +154,25 @@ func TestNativeLoopConstantProof(t *testing.T) {
 	}
 }
 
+func TestNativeLoopConstantLongLoopInventory(t *testing.T) {
+	a, start, back := nativeConstantFixture(true)
+	var extra enc.Asm
+	for i := 0; i < 42; i++ {
+		extra.MovImm32(X12, int32(0x12340000+i))
+	}
+	code := append([]byte{}, a.B[:back]...)
+	code = append(code, extra.B...)
+	code = append(code, a.B[back:]...)
+	a.B = code
+	back += len(extra.B)
+	wrWord(a.B, back, rdWord(a.B, back)&^uint32(0x7ffff<<5))
+	a.PatchBranch19(back, start)
+	plan, ok := matchNativeLoopConst(a.B, back, nativeConstantTargets(a.B), nil, nil)
+	if !ok || plan.start != start || len(plan.uses) != 4 || plan.constant.value != 0x123456789abcdef1 {
+		t.Fatalf("plan=%+v ok=%v", plan, ok)
+	}
+}
+
 func TestNativeLoopConstantNativeExecution(t *testing.T) {
 	eng, e := rt.NewEngine()
 	if e != nil {
