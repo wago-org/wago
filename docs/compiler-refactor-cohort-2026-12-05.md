@@ -4251,3 +4251,24 @@ oracles, with geometric ratios 1.0007 and 1.0047, respectively. Follow-up
 outlier repeats, limitations and artifact/contract fingerprints are in
 `scripts/compilemem/experiments/reconstructed-173/`. VM and Docker activity
 limit timing precision. The compile and RSS goals remain unmet.
+
+### Grouped pointer-bearing function state (discarded)
+
+The ARM64 per-function state has 214 fields, 37 of which contain Go pointers.
+A reflect-based census found that the last pointer-bearing field ended around
+2.6 KiB into the 2,720-byte state. An experimental field reorder grouped all
+pointer-bearing fields into its first 768 bytes, leaving the overall size
+unchanged. This reduces the pointer-bearing span traversed by the Go write
+barrier when `compileFuncAttempt` resets the state, without bypassing the
+barrier. Targeted ARM64 state/reset tests passed.
+
+In 15 alternating fresh-process pairs on all 173 reconstructed workload IDs,
+with the identical public compile caller and Go 1.27.1 on Darwin ARM64, the
+candidate/control geometric ratios were 1.0019 for compilation and 0.9979 for
+peak RSS. Native sizes matched; image hashes and execution were not checked.
+These small differences do not establish a useful improvement, so the field
+reorder was discarded. The shared host lock covered the build, test and capture;
+the capture and summary are `/tmp/wago-fn-reordered-173.jsonl` and
+`/tmp/wago-fn-reordered-173-summary.json`. This reconstructed set has verified
+local artifact hashes but cannot establish the original report's artifact
+identity. The host was not isolated from unrelated processes.
