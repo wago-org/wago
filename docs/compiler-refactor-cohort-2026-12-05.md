@@ -4735,3 +4735,23 @@ execution or compare image hashes; it does not independently prove the earlier
 relative-to-previous change or meet the requested targets. Raw samples and
 summary are `/tmp/wago-finalizer-source-v-main-173.jsonl` and
 `/tmp/wago-finalizer-source-v-main-173-summary.json`.
+
+### Deferred control-end state on current source (discarded)
+
+The earlier `opEnd` overlay was screened again on the current ARM64 source.
+It moves branch-state and GC-root reads past the straight-line and function-end
+early returns, leaving the established merge logic in place. Two Darwin Go
+1.27.1 screens over the 173 reconstructed IDs, with 15 and 30 fresh-process
+pairs respectively, gave candidate/control geometric ratios of 0.9966 and
+0.9943 for compile and 1.0002 and 1.0000 for peak RSS. Two Linux ARM64 Go
+1.25.8 screens of 15 pairs, the second with reverse launch order, gave compile
+ratios 1.0072 and 1.0019, and RSS ratios 1.0000 and 1.0036. Native sizes
+matched throughout. These small mixed differences are affected by host load
+and executable layout and do not establish a cross-platform improvement, so
+the overlay was not retained. The previous version passed the ARM64 backend,
+Wasm and public runtime suites and matched 148 native hashes, but the current
+overlay's exact images, execution, feature combinations and TinyGo were not
+requalified. The shared lock covered the builds and captures; the host was not
+isolated. Raw samples are `/tmp/wago-end-frame-current{,-repeat}-173.jsonl`
+and `/tmp/wago-end-frame-linux{,-repeat}-173.jsonl`; the overlay is
+`/tmp/wago-end-frame-lazy.json`.
