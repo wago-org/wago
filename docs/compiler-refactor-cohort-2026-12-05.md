@@ -1450,3 +1450,15 @@ increased RSS, and the narrower split regressed tiny add in both samples. The
 extra dispatcher was not retained. Raw samples and overlays:
 `/tmp/wago-outline-{extended,ref}{,-repeat}-148.jsonl` and
 `/tmp/wago-outline-{extended,ref}.json`.
+
+### Zero-local-call inline planner gate (rejected)
+
+An ARM64 overlay used the existing local direct-call relocation count to skip
+inline-callee planning for byte-backed functions with no local direct calls,
+while preserving the old path for AST-backed bodies. On 15 paired fresh-process
+Darwin ARM64 samples across the 148 artifacts with Go 1.27.1, `GOMAXPROCS=1`
+and one worker, candidate/current geometric ratios were 0.9991 for compile and
+0.9998 for peak RSS. Native sizes matched. The gate did not show a meaningful
+cohort benefit and was discarded before native-byte, AST fallback and
+correctness qualification. Raw samples and overlay:
+`/tmp/wago-inline-zero-call-148.jsonl` and `/tmp/wago-inline-zero-call.json`.
