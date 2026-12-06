@@ -2708,3 +2708,20 @@ prototype was discarded. The shared host lock covered builds, tests and
 captures. Raw outputs and patch are `/tmp/wago-finalscan-census.txt`,
 `/tmp/wago-repeated-indirect-census.txt`, `/tmp/wago-exit-range-148.jsonl`
 and `/tmp/wago-exit-range-prototype.patch`.
+
+### Validation-to-inline-planning handoff (discarded)
+
+A prototype passed the already-produced validation analysis into the ARM64
+backend and skipped inline-target construction when that analysis belonged to
+the same immutable module and proved there were no direct calls. Missing or
+unrelated analysis kept the original planner. ARM64 backend and public runtime
+suites passed. Fifteen paired Darwin ARM64 fresh-process samples across 148
+hash-verified artifacts, Go 1.27.1 with `GOMAXPROCS=1` and one worker, gave
+candidate/control geometric ratios of 1.0115 compile and 1.0029 peak RSS.
+Native sizes matched; image hashes, stale-analysis mutation cases and execution
+were not separately qualified. This single consumer did not justify its
+handoff overhead, so the prototype was discarded. It does not establish the
+cost or benefit of collecting richer hints directly during validation. The
+shared host lock covered builds, tests and capture. Raw samples and patch are
+`/tmp/wago-validation-inline-148.jsonl` and
+`/tmp/wago-validation-inline-prototype.patch`.
