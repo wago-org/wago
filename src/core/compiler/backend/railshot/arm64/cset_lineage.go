@@ -128,7 +128,18 @@ func (f *fn) foldCsetLineage(b []byte, n, firstSet int, targets []uint64, entrie
 	// Earlier producers cannot pass the 128-byte distance bound at any
 	// consumer after the first CSET. Start with unknown facts at that bound.
 	start := max(0, firstSet-128)
-	for pc := start; pc+4 <= n; pc += 4 {
+	// Only a compare/select pair can trigger a rewrite. Search after earlier
+	// finalizer passes so changes made by those passes remain visible. Facts
+	// after the last pair cannot affect an earlier rewrite.
+	lastPair := -1
+	for pc := n - 8; pc >= start; pc -= 4 {
+		w := rdWord(b, pc)
+		if w & ^uint32(31<<5) == 0x7100001f && csetLineagePair(w, rdWord(b, pc+4)) {
+			lastPair = pc
+			break
+		}
+	}
+	for pc := start; pc <= lastPair; pc += 4 {
 		if branchTargeted(boundaries[:], pc) {
 			epoch++
 			producer = -1
