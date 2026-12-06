@@ -4085,3 +4085,37 @@ build and capture. Raw samples and overlay are
 `/tmp/wago-native-const-defer-uses-148.jsonl` and
 `/tmp/wago-native-const-defer-uses.json`; the candidate is an overlay, not a
 committed tree.
+
+### Function-scoped validation-to-hint prototype
+
+A temporary prototype streamed provisional, decoded validation events to the
+existing ARM64 hint logic one function at a time. It matched the prototype's
+restricted hint fields, call summaries, validation facts and source offsets on
+all 148 hash-verified artifacts; a late-invalid-body test received the abort
+signal. In that cohort it reused decoded indexes or integer constants for
+208,967 of 356,065 events. It did not yet implement interval and last-get
+sidecars or all Wasm effects, and it still reread memory and structured
+immediates. It is not a production compiler integration.
+
+Fresh-process phase-only screens compared validation plus that restricted hint
+work. A general-decoder stream measured 1.4806 times the baseline geometrically;
+retaining the scalar validator fast path measured 1.1521, adding direct fast
+cases measured 1.1349, and a bounded batch variant measured 1.3644. The last
+direct-consumption variant measured 1.1184 geometric and 1.1197 arithmetic.
+Each used 15 alternating pairs per artifact. These screens are not public
+compile latency or RSS, and their incomplete hint work, setup and host activity
+limit interpretation. They show that this implementation is not yet a viable
+performance replacement. Existing production paths remain unchanged.
+
+A reproducible patch, overlay builder, test and phase probe are in
+`scripts/compilemem/experiments/validation-hint-stream/`. The shared host lock
+covered builds, tests and captures. The experiment README records the missing
+semantics, commands and raw sample locations.
+
+A separate overlay deferred loading control merge/root state until nontrivial
+block exits. Two 15-pair screens measured candidate/control compile ratios
+0.9923 and 0.9918 and peak-RSS ratios 0.9974 and 0.9979; the ARM64 backend,
+Wasm and public runtime suites and 148 native image hashes passed under the
+overlay. It was not retained while focus shifted to pipeline integration; it
+was not qualified for execution or all feature profiles. Raw captures are
+`/tmp/wago-end-frame-lazy{,-repeat}-148.jsonl`.

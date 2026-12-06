@@ -1,0 +1,22 @@
+package main
+import (
+ "fmt"
+ "os"
+ "github.com/wago-org/wago/src/core/compiler/wasm"
+)
+type observer struct { ends []int; open int; committed bool; invalid string }
+func (o *observer) BeginFunction(i int, byteBacked bool) { if i != len(o.ends) { o.invalid="function order" }; o.ends=append(o.ends,0); o.open=i }
+func (o *observer) Instructions(i int, events []wasm.PackedValidationEvent) { for _, e := range events { o.Instruction(i, wasm.ValidationInstructionEvent{Start:int(e.Start),End:int(e.End)}) } }
+func (o *observer) Instruction(i int, e wasm.ValidationInstructionEvent) { if i!=o.open || e.Start!=o.ends[i] || e.End<=e.Start { o.invalid="instruction order" }; o.ends[i]=e.End }
+func (o *observer) EndFunction(i int) { if i!=o.open { o.invalid="end order" } }
+func (o *observer) EndModule(ok bool) { o.committed=ok }
+func main() {
+ b,e:=os.ReadFile(os.Args[1]);if e!=nil {panic(e)}
+ m,e:=wasm.DecodeModuleForValidationWithFeatures(b,wasm.ValidationFeatures{});if e!=nil {fmt.Println("decode",e);return}
+ var a,c wasm.ValidatedModuleAnalysis
+ x:=wasm.ValidateModuleWithAnalysis(m,wasm.ValidationFeatures{},1,wasm.ValidationLimits{},&a)
+ o:=new(observer); y:=wasm.ValidateModuleWithInstructionObserver(m,wasm.ValidationFeatures{},wasm.ValidationLimits{},&c,o)
+ if fmt.Sprint(x)!=fmt.Sprint(y) || o.committed!=(y==nil) || o.invalid!="" {panic(fmt.Sprintf("validation mismatch old=%v new=%v commit=%v invalid=%s",x,y,o.committed,o.invalid))}
+ if y==nil { if a.FuncCount()!=c.FuncCount(){panic("count mismatch")}; for i:=0;i<a.FuncCount();i++ {if a.Func(i)!=c.Func(i) {panic(fmt.Sprintf("facts mismatch %d: %+v %+v",i,a.Func(i),c.Func(i)))};if len(m.Code[i].BodyBytes)!=0 && o.ends[i]!=len(m.Code[i].BodyBytes){panic("body not consumed")}} }
+ fmt.Println("ok")
+}

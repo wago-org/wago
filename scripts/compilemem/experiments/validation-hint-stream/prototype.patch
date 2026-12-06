@@ -1,0 +1,1236 @@
+--- a/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_hints.go
++++ b/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_hints.go
+@@ -484,0 +485,11 @@
++type hintScanState struct {
++ inlineParents [inlineHintExprDepth]hintExprParent
++ depth, loopDepth int
++ useLoopMask bool
++ loopGlobals uint32
++ pathWeight, hotnessWeight int64
++ subHasCall bool
++ prevOp, prevPrevOp byte
++ prevIndex, prevPrevIndex uint32
++}
++
+@@ -486,17 +497,26 @@
+-	var inlineParents [inlineHintExprDepth]hintExprParent
+-	depth, loopDepth := 0, 0
+-	useLoopMask := s.nGlobals <= 32
+-	var loopGlobals uint32
+-	pathWeight, hotnessWeight := int64(1), loopWeight(0)
+-	subHasCall := false
+-	var prevOp, prevPrevOp byte
+-	var prevIndex, prevPrevIndex uint32
+-	for {
+-		op, err := s.r.byte()
+-		if err != nil {
+-			return true, 0, err
+-		}
+-		// Three consecutive decoded additions are necessary for the bounded
+-		// product-sum recognizer. Immediate bytes never participate in this hint.
+-		if op == 0x6a && prevOp == 0x6a && prevPrevOp == 0x6a {
+-			s.h.immediateFreeOps |= streamingReductionHintMask
++ st := hintScanState{useLoopMask: s.nGlobals <= 32, pathWeight: 1, hotnessWeight: loopWeight(0)}
++ for {
++  op, err := s.r.byte()
++  if err != nil { return true, 0, err }
++  done, called, term, err := s.scanExprStep(&st, op)
++  if done { return called, term, err }
++ }
++}
++
++func (s *byteBodyScanner) scanExprStep(st *hintScanState, op byte) (bool, bool, byte, error) {
++	// Three consecutive decoded additions are necessary for the bounded
++	// product-sum recognizer. Immediate bytes never participate in this hint.
++	if op == 0x6a && st.prevOp == 0x6a && st.prevPrevOp == 0x6a {
++		s.h.immediateFreeOps |= streamingReductionHintMask
++	}
++	curIndex := ^uint32(0)
++	if s.h.localEvents != nil {
++		s.notePhysicalEvent(op, st.depth)
++	}
++	switch op {
++	case 0x00: // unreachable
++		s.h.flags.set(hintHasControlFlow)
++		s.entryPrefix = false
++	case 0x0b: // end
++		if st.depth == 0 {
++			return true, st.subHasCall, op, nil
+@@ -504,3 +524,31 @@
+-		curIndex := ^uint32(0)
+-		if s.h.localEvents != nil {
+-			s.notePhysicalEvent(op, depth)
++		parent := *s.expressionParent(&st.inlineParents, st.depth-1)
++		if parent.op == 0x03 {
++			if st.useLoopMask {
++				if !st.subHasCall {
++					for mask := st.loopGlobals; mask != 0; mask &= mask - 1 {
++						markGlobalEligible(s.globalHints, uint32(bits.TrailingZeros32(mask)))
++					}
++				}
++				st.loopGlobals = parent.elseWeightOrLoopMask
++			} else {
++				if !st.subHasCall {
++					for _, g := range s.elig.globalsIn(st.loopDepth - 1) {
++						markGlobalEligible(s.globalHints, g)
++					}
++				}
++				s.elig.pop(st.loopDepth - 1)
++			}
++			st.loopDepth--
++		}
++		st.depth--
++		st.pathWeight = int64(parent.pathWeight)
++		st.hotnessWeight = st.pathWeight * loopWeight(st.loopDepth)
++		st.subHasCall = st.subHasCall || parent.hasCall
++		st.prevPrevOp, st.prevPrevIndex = parent.prevOp, parent.prevIndex
++		st.prevOp, st.prevIndex = parent.op, ^uint32(0)
++		return false, false, 0, nil
++	case 0x05: // else
++		s.h.flags.set(hintHasControlFlow)
++		s.entryPrefix = false
++		if st.depth == 0 {
++			return true, true, op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+@@ -508,3 +556,15 @@
+-		switch op {
+-		case 0x00: // unreachable
+-			s.h.flags.set(hintHasControlFlow)
++		parent := s.expressionParent(&st.inlineParents, st.depth-1)
++		if !parent.elsePending {
++			return true, true, op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
++		}
++		parent.elsePending = false
++		parent.hasCall = parent.hasCall || st.subHasCall
++		st.pathWeight = int64(parent.elseWeightOrLoopMask)
++		st.hotnessWeight = st.pathWeight * loopWeight(st.loopDepth)
++		st.subHasCall = false
++		st.prevOp, st.prevPrevOp, st.prevIndex, st.prevPrevIndex = 0, 0, 0, 0
++		return false, false, 0, nil
++	case 0x02, 0x03, 0x04, 0x1f: // block, loop, if, try_table
++		s.h.flags.set(hintHasControlFlow)
++		// An unconditional block may preserve the entry initialization prefix.
++		if op != 0x02 || !blockEntryInitEnabled {
+@@ -512,3 +572,23 @@
+-		case 0x0b: // end
+-			if depth == 0 {
+-				return subHasCall, op, nil
++		}
++		opOffset := s.localDeclBytes + uint32(s.r.off()-1)
++		s.h.noteControlDepth(st.depth + 1)
++		if op == 0x1f {
++			s.h.flags.set(hintModuleEH)
++		} else if st.loopDepth != 0 && op != 0x03 && encodedScalarMergeBlockType(s.r.Reader, s.m) {
++			s.h.addScalarMergeWeight(st.pathWeight * loopWeight(st.loopDepth))
++		}
++		if err := wasm.SkipInstructionImmediate(&s.r.Reader, op); err != nil {
++			return true, true, 0, err
++		}
++		parent := hintExprParent{
++			pathWeight: uint32(st.pathWeight),
++			prevOp:     st.prevOp, prevIndex: st.prevIndex, op: op, hasCall: st.subHasCall,
++		}
++		switch op {
++		case 0x03:
++			s.h.flags.set(hintHasLoop)
++			if st.useLoopMask {
++				parent.elseWeightOrLoopMask = st.loopGlobals
++				st.loopGlobals = 0
++			} else {
++				s.elig.push()
+@@ -516,35 +596,10 @@
+-			parent := *s.expressionParent(&inlineParents, depth-1)
+-			if parent.op == 0x03 {
+-				if useLoopMask {
+-					if !subHasCall {
+-						for mask := loopGlobals; mask != 0; mask &= mask - 1 {
+-							markGlobalEligible(s.globalHints, uint32(bits.TrailingZeros32(mask)))
+-						}
+-					}
+-					loopGlobals = parent.elseWeightOrLoopMask
+-				} else {
+-					if !subHasCall {
+-						for _, g := range s.elig.globalsIn(loopDepth - 1) {
+-							markGlobalEligible(s.globalHints, g)
+-						}
+-					}
+-					s.elig.pop(loopDepth - 1)
+-				}
+-				loopDepth--
+-			}
+-			depth--
+-			pathWeight = int64(parent.pathWeight)
+-			hotnessWeight = pathWeight * loopWeight(loopDepth)
+-			subHasCall = subHasCall || parent.hasCall
+-			prevPrevOp, prevPrevIndex = parent.prevOp, parent.prevIndex
+-			prevOp, prevIndex = parent.op, ^uint32(0)
+-			continue
+-		case 0x05: // else
+-			s.h.flags.set(hintHasControlFlow)
+-			s.entryPrefix = false
+-			if depth == 0 {
+-				return true, op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+-			}
+-			parent := s.expressionParent(&inlineParents, depth-1)
+-			if !parent.elsePending {
+-				return true, op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
++			st.loopDepth++
++		case 0x04:
++			parent.elsePending = true
++			parent.elseWeightOrLoopMask = uint32(st.pathWeight)
++			if likely, ok := s.branchHintAt(opOffset); ok {
++				if likely {
++					st.pathWeight = weightedBranchPath(st.pathWeight)
++				} else {
++					parent.elseWeightOrLoopMask = uint32(weightedBranchPath(st.pathWeight))
++				}
+@@ -552,12 +607,78 @@
+-			parent.elsePending = false
+-			parent.hasCall = parent.hasCall || subHasCall
+-			pathWeight = int64(parent.elseWeightOrLoopMask)
+-			hotnessWeight = pathWeight * loopWeight(loopDepth)
+-			subHasCall = false
+-			prevOp, prevPrevOp, prevIndex, prevPrevIndex = 0, 0, 0, 0
+-			continue
+-		case 0x02, 0x03, 0x04, 0x1f: // block, loop, if, try_table
+-			s.h.flags.set(hintHasControlFlow)
+-			// An unconditional block may preserve the entry initialization prefix.
+-			if op != 0x02 || !blockEntryInitEnabled {
+-				s.entryPrefix = false
++		}
++		if st.depth == 20000 {
++			return true, true, 0, s.r.err(wasm.ErrInstructionNestingLimitExceeded, s.r.off())
++		}
++		if st.depth < len(st.inlineParents) {
++			st.inlineParents[st.depth] = parent
++		} else if slot := st.depth - len(st.inlineParents); slot < len(s.exprParentOverflow) {
++			s.exprParentOverflow[slot] = parent
++		} else {
++			s.exprParentOverflow = append(s.exprParentOverflow, parent)
++		}
++		st.depth++
++		st.hotnessWeight = st.pathWeight * loopWeight(st.loopDepth)
++		st.subHasCall = false
++		st.prevOp, st.prevPrevOp, st.prevIndex, st.prevPrevIndex = 0, 0, 0, 0
++		return false, false, 0, nil
++	case 0x10, 0x12: // call, return_call
++		if op == 0x12 {
++			s.h.immediateFreeOps |= tailTransferHintMask
++		}
++		idx, err := s.r.U32()
++		if err != nil {
++			return true, true, 0, err
++		}
++		s.h.flags.set(hintHasCall)
++		if int(idx) < s.importedFuncs {
++			s.h.flags.set(hintCallsImport)
++		}
++		if st.loopDepth != 0 {
++			s.h.flags.set(hintHasLoopCall)
++		}
++		st.subHasCall = true
++		if op == 0x10 && idx == s.selfIdx {
++			s.h.flags.set(hintCallsSelf)
++		}
++		s.noteDirectCallRef(idx, op == 0x10, st.loopDepth != 0)
++	case 0x11, 0x13: // indirect calls
++		if op == 0x13 {
++			s.h.immediateFreeOps |= tailTransferHintMask
++		}
++		if err := s.skipHintImmediate(op); err != nil {
++			return true, true, 0, err
++		}
++		s.h.flags.set(hintHasCall)
++		s.h.flags.set(hintHasNonDirectCall)
++		if st.loopDepth != 0 {
++			s.h.flags.set(hintHasLoopCall)
++		}
++		st.subHasCall = true
++	case 0x14, 0x15: // call_ref, return_call_ref
++		if buildfeatures.TypedFunctionReferences == 0 || buildfeatures.TailCall == 0 && op == 0x15 {
++			return true, true, 0, wasm.SkipInstructionImmediate(&s.r.Reader, op)
++		}
++		s.h.noteBoundaryEvent(shared.LocalEventCall, st.depth)
++		if _, err := s.r.U32(); err != nil {
++			return true, true, 0, err
++		}
++		s.h.flags.set(hintHasCall)
++		s.h.flags.set(hintHasNonDirectCall)
++		s.h.markUnsupportedDynamicCall()
++		if st.loopDepth != 0 {
++			s.h.flags.set(hintHasLoopCall)
++		}
++		st.subHasCall = true
++	case 0x20, 0x21, 0x22: // local.get/set/tee
++		idx, err := s.r.U32()
++		if err != nil {
++			return true, true, 0, err
++		}
++		curIndex = idx
++		if int(idx) < s.nLocals {
++			// Recognize a true dependent pointer recurrence:
++			// local.get x; scalar load; local.set/tee x. Broader
++			// "assigned by any load" marking retains dependency-breaking
++			// renames in unrelated codec temporaries and loses their gain.
++			if st.prevOp == 0x28 && op != 0x20 &&
++				st.prevPrevOp == 0x20 && st.prevPrevIndex == idx {
++				s.h.markLoadDefined(idx)
+@@ -565,6 +686,3 @@
+-			opOffset := s.localDeclBytes + uint32(s.r.off()-1)
+-			s.h.noteControlDepth(depth + 1)
+-			if op == 0x1f {
+-				s.h.flags.set(hintModuleEH)
+-			} else if loopDepth != 0 && op != 0x03 && encodedScalarMergeBlockType(s.r.Reader, s.m) {
+-				s.h.addScalarMergeWeight(pathWeight * loopWeight(loopDepth))
++			kind := shared.LocalEventDefine
++			if op == 0x20 {
++				kind = shared.LocalEventRead
+@@ -572,2 +690,9 @@
+-			if err := wasm.SkipInstructionImmediate(&s.r.Reader, op); err != nil {
+-				return true, 0, err
++			s.h.noteLocalEvent(kind, idx, st.depth)
++			if s.entryPrefix && idx < 64 {
++				bit := uint64(1) << idx
++				if s.entrySeen&bit == 0 {
++					s.entrySeen |= bit
++					if op != 0x20 && (st.depth == 0 || s.blockEntryLocalEligible(idx)) {
++						s.h.markEntryInitialized(idx)
++					}
++				}
+@@ -575,3 +700,7 @@
+-			parent := hintExprParent{
+-				pathWeight: uint32(pathWeight),
+-				prevOp:     prevOp, prevIndex: prevIndex, op: op, hasCall: subHasCall,
++			if op == 0x20 {
++				addHotness(s.h.localScore, idx, st.hotnessWeight)
++				if int(idx) < len(s.h.localLastGet) {
++					s.h.localLastGet[idx] = uint32(s.r.off())
++				}
++			} else {
++				addHotness(s.h.localScore, idx, 2*st.hotnessWeight)
+@@ -579,41 +708,25 @@
+-			switch op {
+-			case 0x03:
+-				s.h.flags.set(hintHasLoop)
+-				if useLoopMask {
+-					parent.elseWeightOrLoopMask = loopGlobals
+-					loopGlobals = 0
+-				} else {
+-					s.elig.push()
+-				}
+-				loopDepth++
+-			case 0x04:
+-				parent.elsePending = true
+-				parent.elseWeightOrLoopMask = uint32(pathWeight)
+-				if likely, ok := s.branchHintAt(opOffset); ok {
+-					if likely {
+-						pathWeight = weightedBranchPath(pathWeight)
+-					} else {
+-						parent.elseWeightOrLoopMask = uint32(weightedBranchPath(pathWeight))
+-					}
+-				}
+-			}
+-			if depth == 20000 {
+-				return true, 0, s.r.err(wasm.ErrInstructionNestingLimitExceeded, s.r.off())
+-			}
+-			if depth < len(inlineParents) {
+-				inlineParents[depth] = parent
+-			} else if slot := depth - len(inlineParents); slot < len(s.exprParentOverflow) {
+-				s.exprParentOverflow[slot] = parent
+-			} else {
+-				s.exprParentOverflow = append(s.exprParentOverflow, parent)
+-			}
+-			depth++
+-			hotnessWeight = pathWeight * loopWeight(loopDepth)
+-			subHasCall = false
+-			prevOp, prevPrevOp, prevIndex, prevPrevIndex = 0, 0, 0, 0
+-			continue
+-		case 0x10, 0x12: // call, return_call
+-			if op == 0x12 {
+-				s.h.immediateFreeOps |= tailTransferHintMask
+-			}
+-			idx, err := s.r.U32()
++		}
++	case 0x23, 0x24: // global.get/set
++		idx, err := s.r.U32()
++		if err != nil {
++			return true, true, 0, err
++		}
++		if int(idx) < s.nGlobals {
++			if op == 0x24 {
++				addGlobalHotness(s.globalHints, idx, 2*st.hotnessWeight)
++			} else {
++				addGlobalHotness(s.globalHints, idx, st.hotnessWeight)
++			}
++			if st.useLoopMask {
++				if st.loopDepth != 0 {
++					st.loopGlobals |= uint32(1) << idx
++				}
++			} else {
++				s.elig.add(st.loopDepth-1, idx)
++			}
++		}
++	case 0x41, 0x42: // i32.const, i64.const
++		var bits int64
++		var typ uint8
++		if op == 0x41 {
++			v, err := s.r.I32()
+@@ -621 +734 @@
+-				return true, 0, err
++				return true, true, 0, err
+@@ -623,42 +736,3 @@
+-			s.h.flags.set(hintHasCall)
+-			if int(idx) < s.importedFuncs {
+-				s.h.flags.set(hintCallsImport)
+-			}
+-			if loopDepth != 0 {
+-				s.h.flags.set(hintHasLoopCall)
+-			}
+-			subHasCall = true
+-			if op == 0x10 && idx == s.selfIdx {
+-				s.h.flags.set(hintCallsSelf)
+-			}
+-			s.noteDirectCallRef(idx, op == 0x10, loopDepth != 0)
+-		case 0x11, 0x13: // indirect calls
+-			if op == 0x13 {
+-				s.h.immediateFreeOps |= tailTransferHintMask
+-			}
+-			if err := s.skipHintImmediate(op); err != nil {
+-				return true, 0, err
+-			}
+-			s.h.flags.set(hintHasCall)
+-			s.h.flags.set(hintHasNonDirectCall)
+-			if loopDepth != 0 {
+-				s.h.flags.set(hintHasLoopCall)
+-			}
+-			subHasCall = true
+-		case 0x14, 0x15: // call_ref, return_call_ref
+-			if buildfeatures.TypedFunctionReferences == 0 || buildfeatures.TailCall == 0 && op == 0x15 {
+-				return true, 0, wasm.SkipInstructionImmediate(&s.r.Reader, op)
+-			}
+-			s.h.noteBoundaryEvent(shared.LocalEventCall, depth)
+-			if _, err := s.r.U32(); err != nil {
+-				return true, 0, err
+-			}
+-			s.h.flags.set(hintHasCall)
+-			s.h.flags.set(hintHasNonDirectCall)
+-			s.h.markUnsupportedDynamicCall()
+-			if loopDepth != 0 {
+-				s.h.flags.set(hintHasLoopCall)
+-			}
+-			subHasCall = true
+-		case 0x20, 0x21, 0x22: // local.get/set/tee
+-			idx, err := s.r.U32()
++			bits, typ = int64(v), 1
++		} else {
++			v, err := s.r.I64()
+@@ -666 +740 @@
+-				return true, 0, err
++				return true, true, 0, err
+@@ -668,9 +742,8 @@
+-			curIndex = idx
+-			if int(idx) < s.nLocals {
+-				// Recognize a true dependent pointer recurrence:
+-				// local.get x; scalar load; local.set/tee x. Broader
+-				// "assigned by any load" marking retains dependency-breaking
+-				// renames in unrelated codec temporaries and loses their gain.
+-				if prevOp == 0x28 && op != 0x20 &&
+-					prevPrevOp == 0x20 && prevPrevIndex == idx {
+-					s.h.markLoadDefined(idx)
++			bits, typ = v, 2
++		}
++		if s.collectLoopIntConsts && st.loopDepth != 0 {
++			if next, ok := s.r.Reader.Peek(); ok {
++				value, valueType, needed := loopIntConstRegisterValue(next, bits, typ)
++				selectedRegister := loopIntConstNeedsMulAddRegister(st.prevOp, next, typ)
++				if needed || selectedRegister {
++					s.noteLoopIntConst(value, valueType, st.loopDepth, st.pathWeight, next, selectedRegister)
+@@ -678,22 +750,0 @@
+-				kind := shared.LocalEventDefine
+-				if op == 0x20 {
+-					kind = shared.LocalEventRead
+-				}
+-				s.h.noteLocalEvent(kind, idx, depth)
+-				if s.entryPrefix && idx < 64 {
+-					bit := uint64(1) << idx
+-					if s.entrySeen&bit == 0 {
+-						s.entrySeen |= bit
+-						if op != 0x20 && (depth == 0 || s.blockEntryLocalEligible(idx)) {
+-							s.h.markEntryInitialized(idx)
+-						}
+-					}
+-				}
+-				if op == 0x20 {
+-					addHotness(s.h.localScore, idx, hotnessWeight)
+-					if int(idx) < len(s.h.localLastGet) {
+-						s.h.localLastGet[idx] = uint32(s.r.off())
+-					}
+-				} else {
+-					addHotness(s.h.localScore, idx, 2*hotnessWeight)
+-				}
+@@ -701,17 +752,32 @@
+-		case 0x23, 0x24: // global.get/set
+-			idx, err := s.r.U32()
+-			if err != nil {
+-				return true, 0, err
+-			}
+-			if int(idx) < s.nGlobals {
+-				if op == 0x24 {
+-					addGlobalHotness(s.globalHints, idx, 2*hotnessWeight)
+-				} else {
+-					addGlobalHotness(s.globalHints, idx, hotnessWeight)
+-				}
+-				if useLoopMask {
+-					if loopDepth != 0 {
+-						loopGlobals |= uint32(1) << idx
+-					}
+-				} else {
+-					s.elig.add(loopDepth-1, idx)
++		}
++	case 0x43: // f32.const
++		s.h.flags.set(hintHasFloatConst)
++		if _, err := s.r.Bytes(4); err != nil {
++			return true, true, 0, err
++		}
++	case 0x44: // f64.const
++		s.h.flags.set(hintHasFloatConst)
++		if _, err := s.r.Bytes(8); err != nil {
++			return true, true, 0, err
++		}
++	case 0x0c, 0x0d: // br, br_if
++		s.h.flags.set(hintHasControlFlow)
++		s.entryPrefix = false
++		if _, err := s.r.U32(); err != nil {
++			return true, true, 0, err
++		}
++	case 0x0f: // return
++		s.h.flags.set(hintHasControlFlow)
++		s.entryPrefix = false
++	case 0x25, 0x26: // table.get/set
++		index, err := s.r.U32()
++		if err != nil {
++			return true, true, 0, err
++		}
++		if op == 0x26 {
++			s.h.flags.set(hintMutatesTable)
++			if tableSetMayCall(s.m, index) {
++				s.h.flags.set(hintHasCall | hintHasNonDirectCall)
++				s.h.markUnsupportedDynamicCall()
++				if st.loopDepth != 0 {
++					s.h.flags.set(hintHasLoopCall)
+@@ -718,0 +785 @@
++				st.subHasCall = true
+@@ -720,36 +787,6 @@
+-		case 0x41, 0x42: // i32.const, i64.const
+-			var bits int64
+-			var typ uint8
+-			if op == 0x41 {
+-				v, err := s.r.I32()
+-				if err != nil {
+-					return true, 0, err
+-				}
+-				bits, typ = int64(v), 1
+-			} else {
+-				v, err := s.r.I64()
+-				if err != nil {
+-					return true, 0, err
+-				}
+-				bits, typ = v, 2
+-			}
+-			if s.collectLoopIntConsts && loopDepth != 0 {
+-				if next, ok := s.r.Reader.Peek(); ok {
+-					value, valueType, needed := loopIntConstRegisterValue(next, bits, typ)
+-					selectedRegister := loopIntConstNeedsMulAddRegister(prevOp, next, typ)
+-					if needed || selectedRegister {
+-						s.noteLoopIntConst(value, valueType, loopDepth, pathWeight, next, selectedRegister)
+-					}
+-				}
+-			}
+-		case 0x43: // f32.const
+-			s.h.flags.set(hintHasFloatConst)
+-			if _, err := s.r.Bytes(4); err != nil {
+-				return true, 0, err
+-			}
+-		case 0x44: // f64.const
+-			s.h.flags.set(hintHasFloatConst)
+-			if _, err := s.r.Bytes(8); err != nil {
+-				return true, 0, err
+-			}
+-		case 0x0c, 0x0d: // br, br_if
++		}
++	case 0xd2, 0xd5, 0xd6: // ref.func, br_on_null, br_on_non_null
++		if _, err := s.r.U32(); err != nil {
++			return true, true, 0, err
++		}
++		if op != 0xd2 {
+@@ -758,21 +795,21 @@
+-			if _, err := s.r.U32(); err != nil {
+-				return true, 0, err
+-			}
+-		case 0x0f: // return
+-			s.h.flags.set(hintHasControlFlow)
+-			s.entryPrefix = false
+-		case 0x25, 0x26: // table.get/set
+-			index, err := s.r.U32()
+-			if err != nil {
+-				return true, 0, err
+-			}
+-			if op == 0x26 {
+-				s.h.flags.set(hintMutatesTable)
+-				if tableSetMayCall(s.m, index) {
+-					s.h.flags.set(hintHasCall | hintHasNonDirectCall)
+-					s.h.markUnsupportedDynamicCall()
+-					if loopDepth != 0 {
+-						s.h.flags.set(hintHasLoopCall)
+-					}
+-					subHasCall = true
+-				}
++		}
++	case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0xfc, 0xfd, 0xfe, 0xfb:
++		if op <= 0x3e && s.consumeShortMemoryHints(op, st.prevOp, st.prevIndex, st.loopDepth) {
++			break
++		}
++		calls, err := s.noteMemoryInstructionHints(op, st.prevOp, st.prevIndex, st.loopDepth, st.depth, st.pathWeight)
++		if err != nil {
++			return true, true, 0, err
++		}
++		st.subHasCall = st.subHasCall || calls
++	case 0x08: // throw
++		s.h.flags.set(hintModuleEH)
++		if _, err := s.r.U32(); err != nil {
++			return true, true, 0, err
++		}
++	case 0x0a: // throw_ref
++		s.h.flags.set(hintModuleEH)
++	default:
++		if _, ok := wasm.ImmediateFreeInstructionKind(op); ok {
++			if s.h.immediateFreeOpCount() < defaultStackArenaCap {
++				s.h.immediateFreeOps++
+@@ -780,34 +817 @@
+-		case 0xd2, 0xd5, 0xd6: // ref.func, br_on_null, br_on_non_null
+-			if _, err := s.r.U32(); err != nil {
+-				return true, 0, err
+-			}
+-			if op != 0xd2 {
+-				s.h.flags.set(hintHasControlFlow)
+-				s.entryPrefix = false
+-			}
+-		case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0xfc, 0xfd, 0xfe, 0xfb:
+-			if op <= 0x3e && s.consumeShortMemoryHints(op, prevOp, prevIndex, loopDepth) {
+-				break
+-			}
+-			calls, err := s.noteMemoryInstructionHints(op, prevOp, prevIndex, loopDepth, depth, pathWeight)
+-			if err != nil {
+-				return true, 0, err
+-			}
+-			subHasCall = subHasCall || calls
+-		case 0x08: // throw
+-			s.h.flags.set(hintModuleEH)
+-			if _, err := s.r.U32(); err != nil {
+-				return true, 0, err
+-			}
+-		case 0x0a: // throw_ref
+-			s.h.flags.set(hintModuleEH)
+-		default:
+-			if _, ok := wasm.ImmediateFreeInstructionKind(op); ok {
+-				if s.h.immediateFreeOpCount() < defaultStackArenaCap {
+-					s.h.immediateFreeOps++
+-				}
+-				break
+-			}
+-			if err := s.noteOtherInstructionHints(op); err != nil {
+-				return true, 0, err
+-			}
++			break
+@@ -815,2 +819,3 @@
+-		prevPrevOp, prevPrevIndex = prevOp, prevIndex
+-		prevOp, prevIndex = op, curIndex
++		if err := s.noteOtherInstructionHints(op); err != nil {
++			return true, true, 0, err
++		}
+@@ -817,0 +823,3 @@
++	st.prevPrevOp, st.prevPrevIndex = st.prevOp, st.prevIndex
++	st.prevOp, st.prevIndex = op, curIndex
++ return false, false, 0, nil
+--- a/src/core/compiler/backend/railshot/arm64/hints.go
++++ b/src/core/compiler/backend/railshot/arm64/hints.go
+@@ -718 +718,17 @@
+-type byteScanReader struct{ wasm.Reader }
++type byteScanReader struct {
++ wasm.Reader
++ decodedIndex uint32
++ decodedEnd int
++ decodedIndexValid bool
++ decodedI32 int32
++ decodedI64 int64
++ decodedI32Valid, decodedI64Valid bool
++}
++func (r *byteScanReader) U32() (uint32, error) {
++ if r.decodedIndexValid {
++  r.decodedIndexValid = false
++  r.Reader.SetValidatedOffset(r.decodedEnd)
++  return r.decodedIndex, nil
++ }
++ return r.Reader.U32()
++}
+@@ -719,0 +736,9 @@
++func (r *byteScanReader) I32() (int32, error) {
++ if r.decodedI32Valid { r.decodedI32Valid = false; r.Reader.SetValidatedOffset(r.decodedEnd); return r.decodedI32, nil }
++ return r.Reader.I32()
++}
++func (r *byteScanReader) I64() (int64, error) {
++ if r.decodedI64Valid { r.decodedI64Valid = false; r.Reader.SetValidatedOffset(r.decodedEnd); return r.decodedI64, nil }
++ return r.Reader.I64()
++}
++
+--- /dev/null
++++ b/src/core/compiler/backend/railshot/arm64/zz_stream_hints_experiment.go
+@@ -0,0 +1,98 @@
++//go:build arm64
++package arm64
++
++import (
++ "fmt"
++ "reflect"
++ "github.com/wago-org/wago/src/core/compiler/wasm"
++ "github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
++)
++
++type prototypeStreamHints struct {
++ m *wasm.Module
++ expected []funcHintView
++ expectedGlobals [][]shared.GlobalHint
++ expectedModule []funcHints
++ actual []funcHintView
++ actualGlobals [][]shared.GlobalHint
++ module []funcHints
++ classifier wasm.ModuleInstructionClassifier
++ scanner byteBodyScanner
++ state hintScanState
++ elig globalEligibilityTracker
++ global shared.GlobalHintAccumulator
++ imported int
++ done bool
++ failure error
++ events, reused int
++ check bool
++}
++func (o *prototypeStreamHints) BeginFunction(i int, byteBacked bool) {
++ if o.failure != nil { return }
++ if !byteBacked { o.failure=fmt.Errorf("function %d uses tree body",i); return }
++ ft,ok:=o.m.LocalFuncType(i);if !ok {o.failure=fmt.Errorf("function %d type",i);return}
++ n,err:=countLocals(ft.Params,o.m.Code[i].Locals);if err!=nil{o.failure=err;return}
++ h:=funcHintsWithStorage(make([]uint32,min(n,64)));h.nLocals=n;h.localCount=uint16(n)
++ h.inlineCallSites=o.module[i].inlineCallSites;h.directCallRefs=o.module[i].directCallRefs
++ h.flags.assign(hintHasInlineLoopCall,o.module[i].flags.has(hintHasInlineLoopCall))
++ o.elig.reset();o.global.Reset(o.m.GlobalCount());body:=o.m.Code[i]
++ o.scanner=byteBodyScanner{r:byteScanReader{Reader:wasm.ReaderFrom(body.BodyBytes)},h:h,nLocals:n,nGlobals:o.m.GlobalCount(),selfIdx:uint32(o.imported+i),localDeclBytes:body.LocalDeclBytes,branchHints:o.m.BranchHintsForFunc(uint32(o.imported+i)),elig:&o.elig,globalHints:&o.global,m:o.m,classifier:o.classifier,moduleHints:o.module,importedFuncs:o.imported,entryPrefix:true,collectLoopIntConsts:true,collectLoopMemoryBases:true}
++ o.state=hintScanState{useLoopMask:o.m.GlobalCount()<=32,pathWeight:1,hotnessWeight:loopWeight(0)};o.done=false
++}
++func (o *prototypeStreamHints) Instructions(i int, events []wasm.PackedValidationEvent) {
++ var instr wasm.Instruction
++ for _, event := range events {
++  value := int64(event.Payload) >> 8
++  instr.Index, instr.I32, instr.I64 = uint32(value), int32(value), value
++  o.Instruction(i, wasm.ValidationInstructionEvent{Start:int(event.Start), End:int(event.End), Opcode:byte(event.Payload), Instruction:&instr})
++ }
++}
++func (o *prototypeStreamHints) Instruction(i int,e wasm.ValidationInstructionEvent) {
++ if o.failure != nil{return}
++ if o.check && (o.done || o.scanner.r.off()!=e.Start) {o.failure=fmt.Errorf("function %d event start %d scanner %d",i,e.Start,o.scanner.r.off());return}
++ opcode := e.Opcode
++ o.scanner.r.Reader.SetValidatedOffset(e.Start+1)
++ o.events++
++ switch opcode {
++ case 0x08, 0x0c, 0x0d, 0x10, 0x12, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xd2, 0xd5, 0xd6:
++  o.reused++
++  o.scanner.r.decodedIndex=e.Instruction.Index
++  o.scanner.r.decodedEnd=e.End
++  o.scanner.r.decodedIndexValid=true
++ case 0x41:
++  o.reused++; o.scanner.r.decodedI32=e.Instruction.I32; o.scanner.r.decodedEnd=e.End; o.scanner.r.decodedI32Valid=true
++ case 0x42:
++  o.reused++; o.scanner.r.decodedI64=e.Instruction.I64; o.scanner.r.decodedEnd=e.End; o.scanner.r.decodedI64Valid=true
++ }
++ done,called,term,err:=o.scanner.scanExprStep(&o.state,opcode)
++ if o.check && (o.scanner.r.decodedIndexValid || o.scanner.r.decodedI32Valid || o.scanner.r.decodedI64Valid) {o.failure=fmt.Errorf("function %d unused decoded index for %x",i,opcode);return}
++ if err!=nil {o.failure=fmt.Errorf("function %d hint step: %w",i,err);return}
++ if o.check && o.scanner.r.off()!=e.End {o.failure=fmt.Errorf("function %d opcode %x end %d scanner %d",i,opcode,e.End,o.scanner.r.off());return}
++ if done {if term!=0x0b || !called && term==0 {o.failure=fmt.Errorf("function %d terminator",i);return};if called{o.scanner.h.flags.set(hintHasCall)};o.done=true}
++}
++func (o *prototypeStreamHints) EndFunction(i int) {
++ if o.failure!=nil{return};if !o.done{o.failure=fmt.Errorf("function %d incomplete",i);return}
++ if o.scanner.loopIntConstN!=0||o.scanner.loopMemoryBaseN!=0{o.scanner.finishLoopIntConsts()}
++ h:=o.scanner.h;h.inlineCallSites=o.module[i].inlineCallSites;h.directCallRefs=o.module[i].directCallRefs;h.flags.assign(hintHasInlineLoopCall,o.module[i].flags.has(hintHasInlineLoopCall));o.module[i]=h.funcHints;o.actual[i]=h;o.actualGlobals[i]=o.global.AppendTo(nil)
++}
++func (o *prototypeStreamHints) EndModule(valid bool) {if !valid && o.failure==nil{o.failure=fmt.Errorf("module validation failed")}}
++
++// PrototypeCheckStreamHints compares a validated event consumer with the
++// existing scanner; it is deliberately not part of the production path.
++func PrototypeCheckStreamHints(m *wasm.Module, mode string) error {
++ n:=len(m.Code); ng,imp:=m.GlobalCount(),m.ImportedFuncCount();expected:=make([]funcHintView,n);globals:=make([][]shared.GlobalHint,n);module:=make([]funcHints,n);classifier:=wasm.NewModuleInstructionClassifier(m,true);elig:=newGlobalEligibilityTracker(ng);var ga shared.GlobalHintAccumulator;var scanner byteBodyScanner
++ if mode != "stream" {
++  if mode == "baseline" { var a wasm.ValidatedModuleAnalysis; if err:=wasm.ValidateModuleWithAnalysis(m,wasm.ValidationFeatures{},1,wasm.ValidationLimits{},&a);err!=nil{return err} }
++ for i:=range m.Code {
++  ft,ok:=m.LocalFuncType(i);if !ok{return fmt.Errorf("function %d type",i)};nloc,err:=countLocals(ft.Params,m.Code[i].Locals);if err!=nil{return err};h:=funcHintsWithStorage(make([]uint32,min(nloc,64)));h.nLocals=nloc;h.localCount=uint16(nloc);h.inlineCallSites=module[i].inlineCallSites;h.directCallRefs=module[i].directCallRefs;h.flags.assign(hintHasInlineLoopCall,module[i].flags.has(hintHasInlineLoopCall));ga.Reset(ng)
++  h,err=scanner.scanFuncBodyIntoModule(m.Code[i],nloc,ng,uint32(imp+i),m.BranchHintsForFunc(uint32(imp+i)),h,&elig,m,&classifier,module,imp,&ga,true,true);if err!=nil{return err}
++  h.inlineCallSites=module[i].inlineCallSites;h.directCallRefs=module[i].directCallRefs;h.flags.assign(hintHasInlineLoopCall,module[i].flags.has(hintHasInlineLoopCall));module[i]=h.funcHints;expected[i]=h;globals[i]=ga.AppendTo(nil)
++ }
++ }
++ if mode == "baseline" {return nil}
++ o:=&prototypeStreamHints{m:m,expected:expected,expectedGlobals:globals,expectedModule:module,actual:make([]funcHintView,n),actualGlobals:make([][]shared.GlobalHint,n),module:make([]funcHints,n),classifier:classifier,elig:newGlobalEligibilityTracker(ng),imported:imp,check:mode=="check"}
++ var facts wasm.ValidatedModuleAnalysis
++ if err:=wasm.ValidateModuleWithInstructionObserver(m,wasm.ValidationFeatures{},wasm.ValidationLimits{},&facts,o);err!=nil{return err};if o.failure!=nil{return o.failure}
++ if mode == "check" { for i:=range expected {if !reflect.DeepEqual(expected[i],o.actual[i])||!reflect.DeepEqual(globals[i],o.actualGlobals[i]){return fmt.Errorf("function %d hints differ: expected %+v actual %+v globals %v %v",i,expected[i],o.actual[i],globals[i],o.actualGlobals[i])}}
++ if !reflect.DeepEqual(module,o.module){return fmt.Errorf("module call summaries differ")} };return nil
++}
+--- a/src/core/compiler/wasm/aaa_00_aaa_hot_reader_export.go
++++ b/src/core/compiler/wasm/aaa_00_aaa_hot_reader_export.go
+@@ -17,0 +18,2 @@
++func (r *Reader) SetValidatedOffset(pos int) { r.pos = pos }
++
+--- a/src/core/compiler/wasm/aaa_00_aaa_hot_validate.go
++++ b/src/core/compiler/wasm/aaa_00_aaa_hot_validate.go
+@@ -38,0 +39,4 @@
++ return validateModuleWithInstructionObserver(m, direct, workers, features, limits, analysis, nil)
++}
++
++func validateModuleWithInstructionObserver(m *Module, direct *directValidationEnv, workers int, features ValidationFeatures, limits ValidationLimits, analysis *ValidatedModuleAnalysis, observer ValidationInstructionObserver) (err error) {
+@@ -73,0 +78 @@
++		streamObserver: observer,
+@@ -152,0 +158,3 @@
++	if v.streamObserver != nil {
++		v.streamObserver.BeginFunction(localIndex, len(fn.BodyBytes) != 0)
++	}
+@@ -154 +162,6 @@
+-		err = fv.validateFuncDirect(directCodeBody{locals: fn.Locals, body: fn.BodyBytes}, ft, widths, v.features.MultiMemory, &counts, op)
++		body := directCodeBody{locals: fn.Locals, body: fn.BodyBytes}
++		if v.streamObserver != nil {
++			err = fv.validateFuncDirectObserved(body, ft, widths, v.features.MultiMemory, &counts, op, localIndex)
++		} else {
++			err = fv.validateFuncDirect(body, ft, widths, v.features.MultiMemory, &counts, op)
++		}
+@@ -157,0 +171,3 @@
++	if err == nil && v.streamObserver != nil {
++		v.streamObserver.EndFunction(localIndex)
++	}
+--- a/src/core/compiler/wasm/validate.go
++++ b/src/core/compiler/wasm/validate.go
+@@ -189,0 +190 @@
++	streamObserver ValidationInstructionObserver
+--- /dev/null
++++ b/src/core/compiler/wasm/zz_pipeline_observer_experiment.go
+@@ -0,0 +1,388 @@
++package wasm
++
++import ("encoding/binary"; "github.com/wago-org/wago/internal/buildfeatures")
++
++// ValidationInstructionEvent borrows instruction and catch storage until the
++// next callback. Events and summaries remain provisional until EndModule(true).
++type ValidationInstructionEvent struct {
++ Start, End int
++ Opcode byte
++ Structured uint8
++ Instruction *Instruction
++ BlockType BlockType
++ Catches []Catch
++}
++
++type PackedValidationEvent struct { Start, End uint32; Payload uint64 }
++
++type ValidationInstructionObserver interface {
++ BeginFunction(localIndex int, byteBacked bool)
++ Instruction(localIndex int, event ValidationInstructionEvent)
++ EndFunction(localIndex int)
++ EndModule(valid bool)
++}
++
++// ValidateModuleWithInstructionObserver streams one function at a time. The
++// observer must discard all provisional data if EndModule receives false.
++// Structured tree bodies are validated normally with byteBacked=false.
++func ValidateModuleWithInstructionObserver(m *Module, features ValidationFeatures, limits ValidationLimits, analysis *ValidatedModuleAnalysis, observer ValidationInstructionObserver) (err error) {
++ if observer == nil { return ValidateModuleWithAnalysis(m, features, 1, limits, analysis) }
++ defer func() { observer.EndModule(err == nil) }()
++ return validateModuleWithInstructionObserver(m, nil, 1, features, limits, analysis, observer)
++}
++
++func (v *funcValidator) validateFuncDirectObserved(body directCodeBody, ft *CompType, widths memargWidths, multiMemory bool, counts *validationSegmentCounts, op *directOp, localIndex int) error {
++ widths.multiMemory = multiMemory
++ v.localParams = ft.Params
++ v.localRuns = body.locals.Runs
++ var overflow bool
++ v.localCount, overflow = LocalCount(ft.Params, body.locals.Runs)
++ if overflow { return v.verr(ErrInvalidLimitRange, "local count overflow") }
++ if v.localCount > uint64(v.limits.MaxFunctionLocals) { return v.verr(ErrInvalidLimitRange, "parameter and local count exceeds configured limit") }
++ v.prepareLocalLookup()
++ for _, run := range body.locals.Runs { if err := v.validateValType(run.Type); err != nil { return err } }
++ v.resetLocalInitialization()
++ v.pushCtrl(ctrlFunc, nil, ft.Results)
++ v.rd.reset(body.body)
++ r := &v.rd
++ facts := v.analysisFacts()
++ var scalarLocals []effectValue
++ var address ValType
++ if len(body.body) >= 32 {
++  var localStorage [128]effectValue
++  localLimit := uint64(32)
++  if len(body.body) >= 128 { localLimit = uint64(len(localStorage)) }
++  scalarLocals = v.scalarRunLocals(localStorage[:min(localLimit, v.localCount)])
++  if properties, ok := v.memoryProperties(0); ok { address = I32; if properties&externTypeAddr64 != 0 { address = I64 } }
++ }
++ for {
++  if len(v.ctrls) == 0 {
++   if r.has() { return &DecodeError{Code: ErrSectionSizeMismatch, Offset: r.off()} }
++   return nil
++  }
++  if scalarLocals != nil { v.stepScalarRunObserved(r, scalarLocals, address, facts, op, localIndex) }
++  start := r.pos
++  if r.pos < len(r.data) {
++   opcode := r.data[r.pos]
++   op.instr = Instruction{}
++   if opcode >= 0x20 && opcode <= 0x24 || opcode >= 0x41 && opcode <= 0x44 {
++    r.pos++
++    _, err := v.stepDirectScalarObserved(r, opcode, &op.instr)
++    if err != nil { return err }
++    if facts != nil && (opcode == 0x23 || opcode == 0x24) { facts.Flags |= ValidatedFuncTouchesGlobal }
++    v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:r.pos, Opcode:opcode, Instruction:&op.instr}); continue
++   }
++   if opcode >= 0x28 && opcode <= 0x3e {
++    r.pos++; kind:=memOpcodeKind[opcode]; arg,err:=decodeMemArgWithWidths(r,widths); if err != nil {return err}; if err=v.stepDirectMemory(kind,arg);err!=nil{return err};if facts!=nil{facts.observe(kind)}
++    v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:r.pos, Opcode:opcode, Instruction:&op.instr}); continue
++   }
++   if opcode >= 0x45 && opcode <= lastDirectNumericOpcode {
++    r.pos++;kind:=immediateFreeOpcode(opcode);if err:=v.stepDirectNumeric(kind);err!=nil{return err};if facts!=nil{facts.observe(kind)}
++    v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:r.pos, Opcode:opcode, Instruction:&op.instr}); continue
++   }
++   if opcode == 0x05 || opcode >= 0x0b && opcode <= 0x0d {
++    r.pos++;kind,err:=v.stepDirectControlObserved(r,opcode,&op.instr);if err!=nil{return err};if facts!=nil&&kind!=InstrInvalid{facts.observe(kind)}
++    v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:r.pos, Opcode:opcode, Instruction:&op.instr}); continue
++   }
++   if opcode == 0x10 || buildfeatures.TailCall != 0 && opcode == 0x12 {
++    r.pos++;kind,err:=v.stepDirectCallObserved(r,opcode,&op.instr);if err!=nil{return err};if facts!=nil{facts.observe(kind)}
++    v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:r.pos, Opcode:opcode, Instruction:&op.instr}); continue
++   }
++  }
++  if err := v.decodeDirectOp(r, widths, multiMemory, op); err != nil { return err }
++  if err := v.stepDirectOp(op); err != nil { return err }
++  if facts != nil {
++   if op.kind == directInstr { v.observeValidatedInstruction(facts, &op.instr, counts) } else { facts.observeStructuredDirect(op) }
++  }
++  v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:r.pos, Opcode:body.body[start], Structured:uint8(op.kind), Instruction:&op.instr, BlockType:op.blockType, Catches:op.catches})
++ }
++}
++
++func observedShortSigned(data []byte) int64 {
++ var v uint64
++ for i,b := range data { v |= uint64(b & 0x7f) << uint(7*i) }
++ bits := uint(len(data)*7)
++ if data[len(data)-1]&0x40 != 0 { v |= ^uint64(0) << bits }
++ return int64(v)
++}
++
++func (v *funcValidator) stepScalarRunObserved(r *reader, locals []effectValue, address ValType, facts *ValidatedFuncFacts, op *directOp, localIndex int) {
++	data := r.data
++	position := r.pos
++	vals := v.vals
++	height := v.top().height
++	var flags ValidatedFuncFlags
++run:
++	for position < len(data) {
++		start := position
++		opcode := data[position]
++		switch {
++		case opcode >= 0x20 && opcode <= 0x22:
++			if position+1 >= len(data) {
++				break run
++			}
++			idx := int(data[position+1])
++			if idx >= len(locals) {
++				break run
++			}
++			effect := locals[idx]
++			if effect == effectNone {
++				break run
++			}
++			typ := effect.valType()
++			switch opcode {
++			case 0x20:
++				vals = append(vals, val{t: typ})
++			case 0x21, 0x22:
++				n := len(vals)
++				if n <= height || vals[n-1].t != typ {
++					break run
++				}
++				if opcode == 0x21 {
++					vals = vals[:n-1]
++				}
++			}
++			position += 2
++		case opcode >= 0x02 && opcode <= 0x04:
++			if len(data)-position < 2 || data[position+1] != 0x40 || len(v.ctrls) >= maxInstructionNestingDepth {
++				break run
++			}
++			kind, instruction := ctrlBlock, InstrBlock
++			if opcode == 0x03 {
++				kind, instruction = ctrlLoop, InstrLoop
++			} else if opcode == 0x04 {
++				if len(vals) <= height || vals[len(vals)-1].t != I32 {
++					break run
++				}
++				vals = vals[:len(vals)-1]
++				kind, instruction = ctrlIf, InstrIf
++			}
++			v.vals = vals
++			v.pushCtrl(kind, nil, nil) // An empty signature has no inputs to pop.
++			height = len(vals)
++			if facts != nil {
++				facts.observe(instruction)
++			}
++			position += 2
++		case opcode == 0x0b:
++			// Leave the function end and result-producing frames to directEnd.
++			top := v.top()
++			if len(v.ctrls) <= 1 || (top.kind != ctrlBlock && top.kind != ctrlLoop) || len(top.out) != 0 || len(vals) != height {
++				break run
++			}
++			v.restoreLocalInitialization(top.initHeight)
++			v.ctrls = v.ctrls[:len(v.ctrls)-1]
++			height = v.top().height
++			position++
++		case opcode == 0x0c || opcode == 0x0d:
++			if len(data)-position < 2 || data[position+1] >= 128 || int(data[position+1]) >= len(v.ctrls) {
++				break run
++			}
++			label, _ := v.label(uint32(data[position+1]))
++			if len(label) != 0 {
++				break run
++			}
++			instruction := InstrBr
++			if opcode == 0x0d {
++				if len(vals) <= height || vals[len(vals)-1].t != I32 {
++					break run
++				}
++				vals = vals[:len(vals)-1]
++				instruction = InstrBrIf
++			} else {
++				v.vals = vals
++				v.unreachable()
++				vals = v.vals
++			}
++			if facts != nil {
++				facts.observe(instruction)
++			}
++			position += 2
++		case opcode == 0x1a:
++			if len(vals) <= height {
++				break run
++			}
++			vals = vals[:len(vals)-1]
++			position++
++		case opcode == 0x41 || opcode == 0x42:
++			immediateEnd := shortScalarLEB(data, position+1)
++			if immediateEnd == 0 {
++				break run
++			}
++			typ := I32
++			if opcode == 0x42 {
++				typ = I64
++			}
++			vals = append(vals, val{t: typ})
++			position = immediateEnd
++		case opcode >= 0x28 && opcode <= 0x3e:
++			if address == (ValType{}) || position+2 >= len(data) {
++				break run
++			}
++			kind := memOpcodeKind[opcode]
++			effect := opEffectFor(kind)
++			if data[position+1] > effect.align {
++				break run
++			}
++			immediateEnd := shortScalarLEB(data, position+2)
++			if immediateEnd == 0 {
++				break run
++			}
++			n := len(vals)
++			typ := effect.a.valType()
++			if effect.cat == effLoad {
++				if n <= height || vals[n-1].t != address {
++					break run
++				}
++				vals[n-1] = val{t: typ}
++			} else {
++				if n-height < 2 || vals[n-1].t != typ || vals[n-2].t != address {
++					break run
++				}
++				vals = vals[:n-2]
++			}
++			// Short scalar memory operands are ordinary memory accesses.
++			// Fold their flags without reading the instruction table.
++			flags |= ValidatedFuncTouchesMemory | ValidatedFuncUsesNonAtomicMemory
++			position = immediateEnd
++		case opcode >= 0x45 && opcode <= 0xc4:
++			offset := int(opcode-0x45) * 2
++			word := binary.LittleEndian.Uint16([]byte(validatedScalarEffects)[offset : offset+2])
++			operands := int(word >> 6 & 3)
++			n := len(vals)
++			input := effectValue(word & 7).valType()
++			if operands == 0 || n-height < operands || vals[n-1].t != input ||
++				(operands == 2 && vals[n-2].t != input) {
++				break run
++			}
++			result := n - operands
++			vals = vals[:result+1]
++			vals[result] = val{t: effectValue(word >> 3 & 7).valType()}
++			flags |= ValidatedFuncFlags(word>>8) * ValidatedFuncUsesSignExtension
++			position++
++		default:
++			break run
++		}
++  if opcode >= 0x20 && opcode <= 0x22 || opcode == 0x0c || opcode == 0x0d { op.instr.Index = uint32(data[start+1]) }
++  if opcode == 0x41 { op.instr.I32 = int32(observedShortSigned(data[start+1:position])) }
++  if opcode == 0x42 { op.instr.I64 = observedShortSigned(data[start+1:position]) }
++  v.streamObserver.Instruction(localIndex, ValidationInstructionEvent{Start:start, End:position, Opcode:opcode, Instruction:&op.instr})
++	}
++	r.pos = position
++	v.vals = vals
++	if facts != nil {
++		facts.Flags |= flags
++	}
++}
++
++
++func (v *funcValidator) stepDirectScalarObserved(r *reader, opcode byte, out *Instruction) (InstrKind, error) {
++	var kind InstrKind
++	var typ ValType
++	var err error
++	switch opcode {
++	case 0x20, 0x21, 0x22:
++		switch opcode {
++		case 0x20:
++			kind = InstrLocalGet
++		case 0x21:
++			kind = InstrLocalSet
++		case 0x22:
++			kind = InstrLocalTee
++		}
++		if r.pos < len(r.data) {
++			index := r.data[r.pos]
++			if index < 0x80 {
++				r.pos++
++                out.Index = uint32(index)
++				return kind, v.stepLocalIndex(kind, uint32(index))
++			}
++		}
++		index, e := r.leb(false, 32)
++		if e != nil {
++			return kind, e
++		}
++		out.Index = uint32(index)
++        return kind, v.stepLocalIndex(kind, uint32(index))
++	case 0x23, 0x24:
++		kind = InstrGlobalGet
++		if opcode == 0x24 {
++			kind = InstrGlobalSet
++		}
++		index, e := r.u32()
++		if e != nil {
++			return kind, e
++		}
++		out.Index = index
++        return kind, v.step(&Instruction{Kind: kind, Index: index})
++	case 0x41, 0x42:
++		kind, typ = InstrI32Const, I32
++		width := uint32(32)
++		if opcode == 0x42 {
++			kind, typ = InstrI64Const, I64
++			width = 64
++		}
++		// The validator needs the type, so one-byte constants need no
++		// decoded or sign-extended value.
++		var value uint64
++		if r.pos < len(r.data) && r.data[r.pos] < 0x80 {
++            value = uint64(int64(int8(r.data[r.pos]<<1)) >> 1)
++			r.pos++
++		} else {
++			value, err = r.leb(true, width)
++		}
++        out.I32 = int32(value); out.I64 = int64(value)
++	case 0x43:
++		kind, typ = InstrF32Const, F32
++		_, err = r.le32()
++	case 0x44:
++		kind, typ = InstrF64Const, F64
++		_, err = r.le64()
++	}
++	if err == nil {
++		v.push(typ)
++	}
++	return kind, err
++}
++
++func (v *funcValidator) stepDirectControlObserved(r *reader, opcode byte, out *Instruction) (InstrKind, error) {
++	switch opcode {
++	case 0x05:
++		return InstrInvalid, v.directElse()
++	case 0x0b:
++		return InstrInvalid, v.directEnd()
++	}
++	index, err := r.u32()
++	if err != nil {
++		return InstrInvalid, err
++	}
++	out.Index = index
++	kind := InstrBr
++	if opcode == 0x0d {
++		kind = InstrBrIf
++	}
++	return kind, v.stepBranch(kind, index)
++}
++func (v *funcValidator) stepDirectCallObserved(r *reader, opcode byte, out *Instruction) (InstrKind, error) {
++	index, err := r.u32()
++	if err != nil {
++		return InstrInvalid, err
++	}
++	out.Index = index
++	ft, ok := v.funcType(index)
++	if !ok {
++		return InstrInvalid, v.verr(ErrUnknownFunc, "")
++	}
++	if err := v.popAll(ft.Params); err != nil {
++		return InstrInvalid, err
++	}
++	if buildfeatures.TailCall != 0 && opcode == 0x12 {
++		if !v.matchValTypes(ft.Results, v.ctrls[0].out) {
++			return InstrInvalid, v.verr(ErrTypeMismatch, "return_call")
++		}
++		v.unreachable()
++		return InstrReturnCall, nil
++	}
++	v.pushAll(ft.Results)
++	return InstrCall, nil
++}
+--- /dev/null
++++ b/src/core/compiler/wasm/zz_pipeline_observer_experiment_test.go
+@@ -0,0 +1,23 @@
++package wasm
++
++import "testing"
++
++type streamTestObserver struct { begins, ends int; ops []byte; committed bool; ended bool }
++func (o *streamTestObserver) BeginFunction(_ int, _ bool) { o.begins++ }
++func (o *streamTestObserver) Instructions(_ int, events []PackedValidationEvent) { for _, e := range events { o.ops=append(o.ops,byte(e.Payload)) } }
++func (o *streamTestObserver) Instruction(_ int, e ValidationInstructionEvent) { o.ops = append(o.ops, e.Opcode) }
++func (o *streamTestObserver) EndFunction(_ int) { o.ends++ }
++func (o *streamTestObserver) EndModule(valid bool) { o.committed, o.ended = valid, true }
++
++func TestValidationInstructionObserverLateFailure(t *testing.T) {
++ // Two [] -> [] functions; the second underflows on i32.add.
++ binary := []byte{0,97,115,109,1,0,0,0,1,4,1,0x60,0,0,3,3,2,0,0,10,8,2,2,0,0x0b,3,0,0x6a,0x0b}
++ m, err := DecodeModuleForValidationWithFeatures(binary, ValidationFeatures{})
++ if err != nil { t.Fatal(err) }
++ o := new(streamTestObserver)
++ var facts ValidatedModuleAnalysis
++ err = ValidateModuleWithInstructionObserver(m, ValidationFeatures{}, ValidationLimits{}, &facts, o)
++ if err == nil || !o.ended || o.committed || o.begins != 2 || o.ends != 1 || len(o.ops) != 1 || o.ops[0] != 0x0b || facts.ValidFor(m) {
++  t.Fatalf("err=%v observer=%+v factsValid=%v", err, o, facts.ValidFor(m))
++ }
++}

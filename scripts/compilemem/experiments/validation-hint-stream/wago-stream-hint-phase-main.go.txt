@@ -1,0 +1,3 @@
+package main
+import("fmt";"os";"time";"github.com/wago-org/wago/src/core/compiler/wasm"; arm64 "github.com/wago-org/wago/src/core/compiler/backend/railshot/arm64")
+func main(){b,e:=os.ReadFile(os.Args[2]);if e!=nil{panic(e)};m,e:=wasm.DecodeModuleForValidationWithFeatures(b,wasm.ValidationFeatures{});if e!=nil{panic(e)};t:=time.Now();if e=arm64.PrototypeCheckStreamHints(m,os.Args[1]);e!=nil{panic(e)};fmt.Println(time.Since(t).Nanoseconds())}
