@@ -1610,3 +1610,11 @@ broader correctness were not qualified. The small compile result came with a
 repeatable memory increase and extra per-function state, so the prototype was
 not retained. Overlay and samples: `/tmp/wago-loop-i32-cache.json` and
 `/tmp/wago-loop-i32-cache{,-repeat}-148.jsonl`.
+
+A follow-up packed the shared loop local-type proof and its length sentinel into
+one uint16, falling back to rescanning for lengths outside that representation.
+Fifteen paired Darwin ARM64 cohort samples measured candidate/current geometric
+ratios of 1.0106 for compile and 1.0016 for peak RSS; native sizes matched.
+The packed form was discarded before correctness or byte-image qualification.
+Raw samples and overlay: `/tmp/wago-loop-i32-packed-148.jsonl` and
+`/tmp/wago-loop-i32-packed.json`.
