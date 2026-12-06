@@ -177,3 +177,12 @@ memory and profiling changes allocation costs. It suggests these Go heap sites
 alone cannot explain most of the fresh-process RSS. The raw profile is
 `current-pcre-allocs.pb.gz`; `current-pcre-compile.cpu` is the repeated-compile
 CPU profile described above.
+
+An in-place slice extension in the ARM64 word writer removes a Go write-barrier
+check on the hot path without changing emitted bytes. Against the committed
+staging implementation, nine and fifteen paired samples across the 148
+artifacts measured compilation geometric means 1.0% and 0.7% lower respectively,
+with RSS within 0.1%. These sub-percent timing results are sensitive to host
+noise. The ARM64 encoder, backend and public API test suites passed; all 148
+native images matched main, and a TinyGo build ran the tiny addition fixture.
+The raw captures are `asm-inplace-{cohort,repeat}.jsonl`.
