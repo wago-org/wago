@@ -3685,3 +3685,49 @@ profile, top report and audit are `/tmp/wago-weighted-profile-plan.tsv`,
 `/tmp/wago-weighted-profile-long.go`, `/tmp/wago-weighted-layout-profile`,
 `/tmp/wago-weighted-layout.cpu`, `/tmp/wago-weighted-layout-top.txt`, and
 `/tmp/wago-weighted-layout-audit.txt`.
+
+### Broader coverage-guided compiler locality
+
+A coverage-instrumented public compile probe ran once on each of the 148
+hash-verified artifacts. It reported 1,528 reached ARM64 backend and Wasm
+validator functions; 350 were outside the existing early compiler files.
+Fifteen of those were reached by at least 25 artifacts, and 119 by at least 10.
+Coverage instrumentation changes the executable, and function reach is not a
+measurement of compile time or RSS. Two temporary per-source overlays moved
+13 eligible functions at the first threshold and 114 at the second, retaining
+source build constraints and leaving `init` functions in place. Nine-pair
+screens against the preceding branch measured compile/RSS geometric ratios of
+0.9699/0.9944 and 0.9790/0.9929 respectively. A 15-pair repeat of the smaller
+overlay measured 0.9757/0.9946. The larger overlay was not retained.
+
+The selected on-disk source moves those 13 functions into seven
+`aaa_common_<original>.go` companions that sort before the existing hot group.
+Keep their build constraints aligned with the original files. Fifteen paired
+fresh-process compiles per artifact against exact main
+`266b67c7b947b363c04802c3500a10646dd22984` measured compile and peak-RSS
+geometric ratios of 0.9061 and 0.9485; mean RSS was 6.57 versus 6.93 MiB.
+The source-build first-call capture used one measured call per process and 30
+pairs per artifact: median paired workload ratios averaged 1.0075 geometric
+and 1.0078 arithmetic versus main. All oracles passed. Eleven slower cases
+were repeated with 100 pairs; two 200-pair follow-ups for JSON serialization
+and FFT remained about 1% slower, while the CRC follow-up included parity.
+This is near, but not exact, first-call parity.
+
+The five-launch, nine-sample steady screen passed all 148 oracles and measured
+1.0043 geometric and 1.0048 arithmetic candidate/main ratios. All selected
+slower outliers and controls had intervals including parity in a 30-launch,
+30-sample repeat. These exploratory intervals do not correct for multiple
+comparisons. VM and other host activity limit timing precision. All 148 native
+image SHA-256s and lengths matched the earlier branch. ARM64 backend, Wasm
+validator and public API tests passed, as did Linux ARM64 and AMD64 builds and
+`wago_no_gc`. TinyGo 0.41.1 with Go 1.25.8 built the public compiler probe
+and compiled tiny-add. A separate two-giant-function case measured 119.6 ms
+and 14.98 MiB versus main's 135.6 ms and 45.83 MiB in 15 pairs; it is not a
+substitute for cohort results. The shared lock covered builds and captures.
+
+Coverage, overlays, captures, summaries and audits are under
+`/tmp/wago-corpus-coverage/`, `/tmp/wago-union-{10,25}*`, and
+`/tmp/wago-union-source-v-main-*`. The measured candidate was uncommitted at
+capture time, so the recorded candidate revision label names its parent. The
+first-call summarizer was validated against these captures; it checks recorded
+adapter results and cohort identities but does not rerun the oracles.

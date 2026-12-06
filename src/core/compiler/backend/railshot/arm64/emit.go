@@ -110,15 +110,6 @@ func (f *fn) sdiv(d, n, m Reg, w bool) {
 	}
 }
 
-// msub emits `d = ra - n*m` (MSUB), the remainder computation dividend - quot*divisor.
-func (f *fn) msub(d, n, m, ra Reg, w bool) {
-	if w {
-		f.a.Msub64(d, n, m, ra)
-	} else {
-		f.a.Msub32(d, n, m, ra)
-	}
-}
-
 // cmpIntMin compares the dividend against the type's most-negative value
 // (INT_MIN), for the div_s overflow check. AArch64 has no large compare immediate,
 // so INT_MIN is materialized in the backend scratch X16 (all value registers are

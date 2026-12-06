@@ -595,28 +595,6 @@ type gpCand struct {
 	global bool
 }
 
-func insertLocalCandidate(storage []uint16, count int, candidate uint16, scores []uint32) int {
-	top := storage[:count]
-	position := len(top)
-	candidateScore := localHotness(scores[candidate])
-	for i, local := range top {
-		score := localHotness(scores[local])
-		if candidateScore > score || candidateScore == score && candidate < local {
-			position = i
-			break
-		}
-	}
-	if position == len(storage) {
-		return count
-	}
-	if count < len(storage) {
-		count++
-	}
-	copy(storage[position+1:count], storage[position:count-1])
-	storage[position] = candidate
-	return count
-}
-
 type deferredArg struct {
 	root   nodeID
 	target Reg
@@ -861,14 +839,6 @@ func workerControlFrameCap(m *wasm.Module, hints []funcHints) int {
 		return maxWorkerInitialControlFrames
 	}
 	return capHint
-}
-
-func (sc *scratch) cacheInitialStackChunk() {
-	if cap(sc.stack.first) != defaultStackArenaCap {
-		return
-	}
-	sc.resetOperandScratch()
-	sc.stack.cacheInitialChunk()
 }
 
 // workerState owns every mutable buffer used by one parallel compiler worker.
@@ -1928,10 +1898,6 @@ const (
 	globalRegDirty Reg = 1 << 7
 	globalRegFloat Reg = 1 << 6
 )
-
-func globalRegIsDirty(state Reg) bool {
-	return state != regNone && state&globalRegDirty != 0
-}
 
 type pendingWrapperParamHome struct {
 	argOff   int32

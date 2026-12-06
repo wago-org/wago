@@ -50,25 +50,6 @@ func floatBits(v float64, f64 bool) uint64 {
 
 // --- V (NEON) allocator ---
 
-func (f *fn) occupyF(e *elem, r Reg) {
-	if regallocCheckEnabled {
-		f.checkOccupy(e, r, true)
-	}
-
-	f.fregUser[r] = f.s.id(e)
-	if e.isDeferred() {
-		f.s.removePendingDeferred()
-	}
-	e.st.kind, e.st.reg = stReg, r
-	e.setElemKind(ekValue)
-}
-
-func (f *fn) releaseF(r Reg) {
-	if r != regNone {
-		f.fregUser[r] = nilNodeID
-	}
-}
-
 type floatConstReg struct {
 	typ       machineType
 	bits      int64
