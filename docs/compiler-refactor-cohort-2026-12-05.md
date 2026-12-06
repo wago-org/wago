@@ -3667,3 +3667,21 @@ Consequently it neither establishes that those visits can be skipped nor
 measures a speedup. The shared lock covered both builds and captures; raw
 outputs are `/tmp/wago-hint-broad-census-148.json` and
 `/tmp/wago-hint-control-census-148.json`, with matching temporary overlays.
+
+### Current Darwin weighted profile diagnostic
+
+A Go 1.27.1 Darwin ARM64 diagnostic repeatedly compiled the recorded 148
+artifacts using the existing inverse-cold-latency weighted plan, 40 rounds,
+`GOMAXPROCS=1` and one worker. The profile reported 15.80 seconds of samples
+in 17.96 seconds elapsed, including 39.75% flat in `runtime.kevent`, 15.57%
+in `syscall.rawsyscalln`, 11.96% in `runtime.madvise`, and 11.20% in inlined
+`encoding/binary.PutUint32`. This is repeated warm compilation with profiling,
+not fresh-process cold latency or independent phase attribution; the large
+runtime/syscall shares make it unsuitable for ranking source changes by their
+reported percentage. A VM was heavily active and Docker and other processes
+were active, so the capture is not an isolated timing measurement. The shared
+lock covered build and profiling separately. The plan, source, executable,
+profile, top report and audit are `/tmp/wago-weighted-profile-plan.tsv`,
+`/tmp/wago-weighted-profile-long.go`, `/tmp/wago-weighted-layout-profile`,
+`/tmp/wago-weighted-layout.cpu`, `/tmp/wago-weighted-layout-top.txt`, and
+`/tmp/wago-weighted-layout-audit.txt`.
