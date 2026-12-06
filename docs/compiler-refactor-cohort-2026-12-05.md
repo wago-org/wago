@@ -1030,7 +1030,11 @@ but they contained only 2,543 bytes (0.36% of body bytes). Twelve functions
 static byte census, not a timing profile, and the predicate alone does not
 prove that existing backend hints can be reconstructed: SIMD, reference and
 other operations still need their exact handling. It shows that a narrow
-straight-line handoff has little byte-scan coverage. A useful larger handoff
-must cover control flow, local writes and effects, while preserving the
-existing loop and allocation decisions. Raw counts and temporary driver are
+straight-line handoff has little byte-scan coverage. Looking at workloads
+individually, 137 of 148 have no such functions, and the arithmetic mean of
+per-workload straight-line byte shares is 2.51% (median zero). Function and
+byte shares are not timing ceilings: fixed per-function cost and actual
+workload compile times differ. A useful larger handoff must cover control flow,
+local writes and effects, while preserving existing loop and allocation
+decisions. Raw counts and temporary driver are
 `/tmp/wago-shape-census.txt` and `/tmp/wago-shape-census.go`.
