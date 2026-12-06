@@ -1,3 +1,16 @@
+--- a/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_compile.go
++++ b/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_compile.go
+@@ -780 +780,9 @@
+-	allHints, hintSidecar, globalScores, err := computeModuleHintsWithGrowCalls(m, nGlobals, importedFuncs, workers, policy, diagnosticsEnabled && (opts.Stats != nil || explainEnabled), opts.GrowCalls)
++	var allHints []funcHints
++	var hintSidecar funcHintSidecar
++	var globalScores []int64
++	var err error
++	if h:=opts.PrototypeValidatedHints; h!=nil && h.module==m && h.policy==policy && workers==1 && (opts.GrowCalls==nil || opts.GrowCalls==h.grow) && !(diagnosticsEnabled && (opts.Stats!=nil || explainEnabled)) {
++		allHints,hintSidecar,globalScores=h.hints,h.sidecar,h.globals
++	} else {
++		allHints,hintSidecar,globalScores,err=computeModuleHintsWithGrowCalls(m, nGlobals, importedFuncs, workers, policy, diagnosticsEnabled && (opts.Stats != nil || explainEnabled), opts.GrowCalls)
++	}
 --- a/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_hints.go
 +++ b/src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_hints.go
 @@ -484,0 +485,11 @@
@@ -651,6 +664,10 @@
 +	st.prevPrevOp, st.prevPrevIndex = st.prevOp, st.prevIndex
 +	st.prevOp, st.prevIndex = op, curIndex
 + return false, false, 0, nil
+--- a/src/core/compiler/backend/railshot/arm64/compile.go
++++ b/src/core/compiler/backend/railshot/arm64/compile.go
+@@ -961,0 +962 @@
++ PrototypeValidatedHints *PrototypeValidatedHints
 --- a/src/core/compiler/backend/railshot/arm64/hints.go
 +++ b/src/core/compiler/backend/railshot/arm64/hints.go
 @@ -718 +718,17 @@
@@ -684,7 +701,7 @@
 +
 --- /dev/null
 +++ b/src/core/compiler/backend/railshot/arm64/zz_stream_hints_experiment.go
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,137 @@
 +//go:build arm64
 +package arm64
 +
@@ -713,34 +730,51 @@
 + failure error
 + events, reused int
 + check bool
++ numeric wasm.InlineNumericHintState
++ eventTape shared.LocalEventTape
++ interval bool
++ growWanted, growOverflow bool
++ growTarget **shared.GrowCallSummary
++ completeGrowTarget *bool
++ pendingCalls [64]uint64
++ pendingCallCount int
++ memorySeen bool
 +}
 +func (o *prototypeStreamHints) BeginFunction(i int, byteBacked bool) {
 + if o.failure != nil { return }
 + if !byteBacked { o.failure=fmt.Errorf("function %d uses tree body",i); return }
 + ft,ok:=o.m.LocalFuncType(i);if !ok {o.failure=fmt.Errorf("function %d type",i);return}
 + n,err:=countLocals(ft.Params,o.m.Code[i].Locals);if err!=nil{o.failure=err;return}
-+ h:=funcHintsWithStorage(make([]uint32,min(n,64)));h.nLocals=n;h.localCount=uint16(n)
++ o.interval=intervalRegionHintStorageEligible(currentCodegenPolicy().EnabledOption(optIntervalRegionPins),len(o.m.Code[i].BodyBytes),n,o.m.TagCount()!=0)
++ scoreCount:=n;if n>64 && !o.interval {scoreCount=64}
++ h:=funcHintsWithStorage(make([]uint32,scoreCount));h.nLocals=n;h.localCount=uint16(n)
++ if o.interval {h.localLastGet=make([]uint32,n);o.eventTape.ResetCountOnly(shared.LocalEventLimit);h.localEvents=&o.eventTape}
++ o.beginPrepared(i,n,h)
++}
++func (o *prototypeStreamHints) beginPrepared(i, n int, h funcHintView) {
 + h.inlineCallSites=o.module[i].inlineCallSites;h.directCallRefs=o.module[i].directCallRefs
 + h.flags.assign(hintHasInlineLoopCall,o.module[i].flags.has(hintHasInlineLoopCall))
 + o.elig.reset();o.global.Reset(o.m.GlobalCount());body:=o.m.Code[i]
 + o.scanner=byteBodyScanner{r:byteScanReader{Reader:wasm.ReaderFrom(body.BodyBytes)},h:h,nLocals:n,nGlobals:o.m.GlobalCount(),selfIdx:uint32(o.imported+i),localDeclBytes:body.LocalDeclBytes,branchHints:o.m.BranchHintsForFunc(uint32(o.imported+i)),elig:&o.elig,globalHints:&o.global,m:o.m,classifier:o.classifier,moduleHints:o.module,importedFuncs:o.imported,entryPrefix:true,collectLoopIntConsts:true,collectLoopMemoryBases:true}
-+ o.state=hintScanState{useLoopMask:o.m.GlobalCount()<=32,pathWeight:1,hotnessWeight:loopWeight(0)};o.done=false
++ o.state=hintScanState{useLoopMask:o.m.GlobalCount()<=32,pathWeight:1,hotnessWeight:loopWeight(0)};o.done=false;o.memorySeen=false
++ var eventCount *int;var eventLimit int;var eventOverflow *bool;eventOK:=true
++ if o.scanner.h.localEvents!=nil {eventCount,eventLimit,eventOverflow,eventOK=o.scanner.h.localEvents.ExperimentalCountOnlyTarget()}
++ o.numeric=wasm.InlineNumericHintState{PrevOp:&o.state.prevOp,PrevPrevOp:&o.state.prevPrevOp,PrevIndex:&o.state.prevIndex,PrevPrevIndex:&o.state.prevPrevIndex,ImmediateFreeOps:&o.scanner.h.immediateFreeOps,CountMask:immediateFreeOpCountMask,CountLimit:defaultStackArenaCap,ReductionMask:streamingReductionHintMask,EnableLocal:eventOK,LocalScores:o.scanner.h.localScore,LocalLastGet:o.scanner.h.localLastGet,NLocals:o.scanner.nLocals,Depth:&o.state.depth,HotnessWeight:&o.state.hotnessWeight,EntrySeen:&o.scanner.entrySeen,EntryInitialized:&o.scanner.h.entryInitialized,EntryPrefix:&o.scanner.entryPrefix,LoadDefinedFlag:localScoreLoadDefined,EntryInitializedFlag:localScoreEntryInitialized,HotnessMask:localScoreHotnessMask,LocalEventCount:eventCount,LocalEventLimit:eventLimit,LocalEventOverflow:eventOverflow,LoopDepth:&o.state.loopDepth,CollectLoopConsts:&o.scanner.collectLoopIntConsts,EnableMemory:true,MemorySeen:&o.memorySeen,MemoryOps:&o.scanner.h.memOps,MemoryCountMask:memOpCountMask,Bounds4Mask:bounds4OpMask,LoopMemoryMask:loopMemoryMask,MemoryCountBits:memOpCountBits,ParamAddressSeen:&o.scanner.h.paramAddressSeen,ParamAddressReuseFlag:localScoreParamAddressReuse}
++}
++func (o *prototypeStreamHints) NumericState(int) *wasm.InlineNumericHintState {
++ if o.numeric.PrevOp==nil {o.numeric=wasm.InlineNumericHintState{PrevOp:&o.state.prevOp,PrevPrevOp:&o.state.prevPrevOp,PrevIndex:&o.state.prevIndex,PrevPrevIndex:&o.state.prevPrevIndex,ImmediateFreeOps:&o.scanner.h.immediateFreeOps,CountMask:immediateFreeOpCountMask,CountLimit:defaultStackArenaCap,ReductionMask:streamingReductionHintMask,LoopDepth:&o.state.loopDepth,CollectLoopConsts:&o.scanner.collectLoopIntConsts}}
++ return &o.numeric
 +}
 +func (o *prototypeStreamHints) NumericRun(i, start, end int) {
 + if o.failure != nil { return }
 + if o.check && (o.done || o.scanner.r.off()!=start || end<start || end>len(o.m.Code[i].BodyBytes)) { o.failure=fmt.Errorf("function %d numeric run bounds",i); return }
-+ for _, opcode := range o.m.Code[i].BodyBytes[start:end] {
-+  if o.check && (opcode < 0x45 || opcode > 0xc4) { o.failure=fmt.Errorf("function %d numeric run opcode %x",i,opcode);return }
-+  if opcode == 0x6a && o.state.prevOp == 0x6a && o.state.prevPrevOp == 0x6a { o.scanner.h.immediateFreeOps |= streamingReductionHintMask }
-+  if o.scanner.h.immediateFreeOpCount() < defaultStackArenaCap { o.scanner.h.immediateFreeOps++ }
-+  o.state.prevPrevOp, o.state.prevPrevIndex = o.state.prevOp, o.state.prevIndex
-+  o.state.prevOp, o.state.prevIndex = opcode, ^uint32(0)
-+ }
 + o.events += end-start
++ if o.memorySeen {o.scanner.h.flags.set(hintTouchesMemory)}
 + o.scanner.r.Reader.SetValidatedOffset(end)
 +}
 +func (o *prototypeStreamHints) Instruction(i, start, end int, opcode byte, payload uint64) {
 + if o.failure != nil{return}
++ if o.growWanted && (opcode==0x10 || opcode==0x12 || opcode==0x40) {o.recordGrowEvent(i,opcode,payload)}
 + if o.check && (o.done || o.scanner.r.off()!=start) {o.failure=fmt.Errorf("function %d event start %d scanner %d",i,start,o.scanner.r.off());return}
 + o.scanner.r.Reader.SetValidatedOffset(start+1)
 + o.events++
@@ -761,10 +795,26 @@
 + if o.check && o.scanner.r.off()!=end {o.failure=fmt.Errorf("function %d opcode %x end %d scanner %d",i,opcode,end,o.scanner.r.off());return}
 + if done {if term!=0x0b || !called && term==0 {o.failure=fmt.Errorf("function %d terminator",i);return};if called{o.scanner.h.flags.set(hintHasCall)};o.done=true}
 +}
++func (o *prototypeStreamHints) recordGrowEvent(i int, opcode byte, payload uint64) {
++ if o.growOverflow {return}
++ if opcode==0x40 && *o.growTarget==nil {
++  *o.growTarget=shared.NewGrowCallSummary(o.m)
++  if *o.growTarget==nil {o.growOverflow=true;*o.completeGrowTarget=false} else {
++   for _,edge:=range o.pendingCalls[:o.pendingCallCount] {(*o.growTarget).Record(uint32(edge>>32),uint32(edge))}
++   o.pendingCallCount=0;o.scanner.growCalls=*o.growTarget
++  }
++ }
++ if (opcode==0x10||opcode==0x12) && *o.growTarget==nil {
++  callee:=int64(uint32(payload))-int64(o.imported)
++  if callee>=0 && callee<int64(len(o.module)) {
++   if o.pendingCallCount==len(o.pendingCalls){o.growOverflow=true;*o.completeGrowTarget=false} else {o.pendingCalls[o.pendingCallCount]=uint64(uint32(i))<<32|uint64(uint32(callee));o.pendingCallCount++}
++  }
++ }
++}
 +func (o *prototypeStreamHints) EndFunction(i int) {
 + if o.failure!=nil{return};if !o.done{o.failure=fmt.Errorf("function %d incomplete",i);return}
 + if o.scanner.loopIntConstN!=0||o.scanner.loopMemoryBaseN!=0{o.scanner.finishLoopIntConsts()}
-+ h:=o.scanner.h;h.inlineCallSites=o.module[i].inlineCallSites;h.directCallRefs=o.module[i].directCallRefs;h.flags.assign(hintHasInlineLoopCall,o.module[i].flags.has(hintHasInlineLoopCall));o.module[i]=h.funcHints;o.actual[i]=h;o.actualGlobals[i]=o.global.AppendTo(nil)
++ h:=o.scanner.h;if o.interval {h.setLocalEventSummary(o.eventTape.Count(),o.eventTape.Overflow)};h.localEvents=nil;h.flags.assign(hintIntervalRegionStorage,o.interval);h.inlineCallSites=o.module[i].inlineCallSites;h.directCallRefs=o.module[i].directCallRefs;h.flags.assign(hintHasInlineLoopCall,o.module[i].flags.has(hintHasInlineLoopCall));o.module[i]=h.funcHints;o.actual[i]=h;o.actualGlobals[i]=o.global.AppendTo(nil)
 +}
 +func (o *prototypeStreamHints) EndModule(valid bool) {if !valid && o.failure==nil{o.failure=fmt.Errorf("module validation failed")}}
 +
@@ -772,14 +822,14 @@
 +// existing scanner; it is deliberately not part of the production path.
 +func PrototypeCheckStreamHints(m *wasm.Module, mode string) error {
 + n:=len(m.Code); ng,imp:=m.GlobalCount(),m.ImportedFuncCount();classifier:=wasm.NewModuleInstructionClassifier(m,true)
-+ var expected []funcHintView;var globals [][]shared.GlobalHint;var module []funcHints;var elig globalEligibilityTracker;var ga shared.GlobalHintAccumulator;var scanner byteBodyScanner
++ var expected []funcHintView;var globals [][]shared.GlobalHint;var module []funcHints;var elig globalEligibilityTracker;var ga shared.GlobalHintAccumulator;var scanner byteBodyScanner;var localEvents shared.LocalEventTape
 + if mode != "stream" {
 +  expected=make([]funcHintView,n);globals=make([][]shared.GlobalHint,n);module=make([]funcHints,n);elig=newGlobalEligibilityTracker(ng)
 +  if mode == "baseline" { var a wasm.ValidatedModuleAnalysis; if err:=wasm.ValidateModuleWithAnalysis(m,wasm.ValidationFeatures{},1,wasm.ValidationLimits{},&a);err!=nil{return err} }
 + for i:=range m.Code {
-+  ft,ok:=m.LocalFuncType(i);if !ok{return fmt.Errorf("function %d type",i)};nloc,err:=countLocals(ft.Params,m.Code[i].Locals);if err!=nil{return err};h:=funcHintsWithStorage(make([]uint32,min(nloc,64)));h.nLocals=nloc;h.localCount=uint16(nloc);h.inlineCallSites=module[i].inlineCallSites;h.directCallRefs=module[i].directCallRefs;h.flags.assign(hintHasInlineLoopCall,module[i].flags.has(hintHasInlineLoopCall));ga.Reset(ng)
++  ft,ok:=m.LocalFuncType(i);if !ok{return fmt.Errorf("function %d type",i)};nloc,err:=countLocals(ft.Params,m.Code[i].Locals);if err!=nil{return err};interval:=intervalRegionHintStorageEligible(currentCodegenPolicy().EnabledOption(optIntervalRegionPins),len(m.Code[i].BodyBytes),nloc,m.TagCount()!=0);scoreCount:=nloc;if nloc>64 && !interval {scoreCount=64};h:=funcHintsWithStorage(make([]uint32,scoreCount));h.nLocals=nloc;h.localCount=uint16(nloc);if interval {h.localLastGet=make([]uint32,nloc);localEvents.ResetCountOnly(shared.LocalEventLimit);h.localEvents=&localEvents};h.inlineCallSites=module[i].inlineCallSites;h.directCallRefs=module[i].directCallRefs;h.flags.assign(hintHasInlineLoopCall,module[i].flags.has(hintHasInlineLoopCall));ga.Reset(ng)
 +  h,err=scanner.scanFuncBodyIntoModule(m.Code[i],nloc,ng,uint32(imp+i),m.BranchHintsForFunc(uint32(imp+i)),h,&elig,m,&classifier,module,imp,&ga,true,true);if err!=nil{return err}
-+  h.inlineCallSites=module[i].inlineCallSites;h.directCallRefs=module[i].directCallRefs;h.flags.assign(hintHasInlineLoopCall,module[i].flags.has(hintHasInlineLoopCall));module[i]=h.funcHints;expected[i]=h;globals[i]=ga.AppendTo(nil)
++  if interval {h.setLocalEventSummary(localEvents.Count(),localEvents.Overflow)};h.localEvents=nil;h.flags.assign(hintIntervalRegionStorage,interval);h.inlineCallSites=module[i].inlineCallSites;h.directCallRefs=module[i].directCallRefs;h.flags.assign(hintHasInlineLoopCall,module[i].flags.has(hintHasInlineLoopCall));module[i]=h.funcHints;expected[i]=h;globals[i]=ga.AppendTo(nil)
 + }
 + }
 + if mode == "baseline" {return nil}
@@ -788,6 +838,147 @@
 + if err:=wasm.ValidateModuleWithInstructionObserver(m,wasm.ValidationFeatures{},wasm.ValidationLimits{},&facts,o);err!=nil{return err};if o.failure!=nil{return o.failure}
 + if mode == "check" { for i:=range expected {if !reflect.DeepEqual(expected[i],o.actual[i])||!reflect.DeepEqual(globals[i],o.actualGlobals[i]){return fmt.Errorf("function %d hints differ: expected %+v actual %+v globals %v %v",i,expected[i],o.actual[i],globals[i],o.actualGlobals[i])}}
 + if !reflect.DeepEqual(module,o.module){return fmt.Errorf("module call summaries differ")} };return nil
++}
+--- /dev/null
++++ b/src/core/compiler/backend/railshot/arm64/zz_stream_production_experiment.go
+@@ -0,0 +1,127 @@
++//go:build arm64
++package arm64
++
++import (
++ "fmt"
++ "reflect"
++ "github.com/wago-org/wago/internal/buildfeatures"
++ "github.com/wago-org/wago/src/core/compiler/wasm"
++ "github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
++)
++
++type prototypePackedHints struct {
++ prototypeStreamHints
++ policy CodegenPolicy
++ localScores, lastGets, eventMeta []uint32
++ sparseGlobals []shared.GlobalHint
++ loopConsts []loopIntConstHintEntry
++ agg []int64
++ compact bool
++ intervalFunctions, intervalRangeAt, intervalAt, eventAt, scoreAt int
++ moduleEH, storageModuleEH bool
++ grow *shared.GrowCallSummary
++ completeGrow bool
++}
++func newPrototypePackedHints(m *wasm.Module, policy CodegenPolicy, collectGrow bool) (*prototypePackedHints,error) {
++ n,ng:=len(m.Code),m.GlobalCount()
++ p:=&prototypePackedHints{policy:policy,moduleEH:m.TagCount()!=0,storageModuleEH:m.TagCount()!=0,completeGrow:true}
++ p.m=m;p.imported=m.ImportedFuncCount();p.module=make([]funcHints,n);p.classifier=wasm.NewModuleInstructionClassifier(m,true);p.elig=newGlobalEligibilityTracker(ng)
++ total,intervalLocals:=0,0
++ for i:=range m.Code {
++  ft,ok:=m.LocalFuncType(i);if !ok{return nil,fmt.Errorf("function %d hints: unknown function type",i)}
++  count,err:=countLocals(ft.Params,m.Code[i].Locals);if err!=nil{return nil,err}
++  interval:=intervalRegionHintStorageEligible(policy.EnabledOption(optIntervalRegionPins),len(m.Code[i].BodyBytes),count,p.storageModuleEH)
++  scores:=count;if count>64 && !interval{scores=64};if scores>int(^uint(0)>>1)-total{return nil,fmt.Errorf("function hint locals overflow")};total+=scores
++  p.module[i].localCount=uint16(count);p.module[i].flags.assign(hintIntervalRegionStorage,interval)
++  if interval{if count>int(^uint(0)>>1)-intervalLocals{return nil,fmt.Errorf("function hint interval locals overflow")};intervalLocals+=count;p.intervalFunctions++}
++ }
++ if uint64(total)>uint64(^uint32(0)) || uint64(intervalLocals)>uint64(^uint32(0)){return nil,fmt.Errorf("function hint sidecar exceeds 32-bit index capacity")}
++ p.localScores=make([]uint32,total);p.compact=uint64(intervalLocals)*4+uint64(p.intervalFunctions)*8<uint64(total)*4
++ lastCount:=total;if p.compact{lastCount=intervalLocals+p.intervalFunctions*2};p.lastGets=make([]uint32,lastCount);p.eventMeta=make([]uint32,p.intervalFunctions*2);p.intervalAt=p.intervalFunctions*2
++ if ng>0 && n>0{p.agg=make([]int64,ng)}
++ p.growWanted=collectGrow;p.growTarget=&p.grow;p.completeGrowTarget=&p.completeGrow
++ p.completeGrow=collectGrow
++ return p,nil
++}
++func (p *prototypePackedHints) BeginFunction(i int, byteBacked bool) {
++ if p.failure!=nil{return};if !byteBacked{p.completeGrow=false;p.failure=fmt.Errorf("tree body fallback");return}
++ n:=int(p.module[i].localCount);p.interval=p.module[i].flags.has(hintIntervalRegionStorage);scoreCount:=retainedLocalScoreCount(p.module[i]);h:=funcHintsWithStorage(p.localScores[p.scoreAt:p.scoreAt+scoreCount])
++ if p.compact {
++  if p.interval{h.localLastGet=p.lastGets[p.intervalAt:p.intervalAt+n];p.lastGets[p.intervalRangeAt]=uint32(p.scoreAt);p.lastGets[p.intervalRangeAt+1]=uint32(p.intervalAt);p.intervalRangeAt+=2;p.intervalAt+=n}
++ } else if p.interval {h.localLastGet=p.lastGets[p.scoreAt:p.scoreAt+n]}
++ h.nLocals=n;h.localCount=uint16(n);h.localStart=uint32(p.scoreAt)
++ if p.interval{p.eventTape.ResetCountOnly(shared.LocalEventLimit);h.localEvents=&p.eventTape}
++ p.beginPrepared(i,n,h);p.scanner.growCalls=p.grow;p.scanner.collectLoopIntConsts=p.policy.EnabledOption(optLoopIntConst);p.scanner.collectLoopMemoryBases=p.policy.EnabledOption(optLoopMemoryBase)
++}
++func (p *prototypePackedHints) EndFunction(i int) {
++ if p.failure!=nil{return};if !p.done{p.failure=fmt.Errorf("function %d incomplete",i);return}
++ if p.scanner.loopIntConstN!=0||p.scanner.loopMemoryBaseN!=0{p.scanner.finishLoopIntConsts()}
++ h:=p.scanner.h;h.inlineCallSites=p.module[i].inlineCallSites;h.directCallRefs=p.module[i].directCallRefs;h.flags.assign(hintHasInlineLoopCall,p.module[i].flags.has(hintHasInlineLoopCall))
++ if p.interval{h.setLocalEventSummary(p.eventTape.Count(),p.eventTape.Overflow);p.eventMeta[p.eventAt*2]=h.localStart;p.eventMeta[p.eventAt*2+1]=h.localEventMeta;p.eventAt++}
++ h.flags.assign(hintIntervalRegionStorage,p.interval)
++ if h.loopIntConstCount!=0{p.loopConsts=append(p.loopConsts,loopIntConstHintEntry{function:uint32(i),bits:h.loopIntConst,types:h.loopIntConstTypes,count:h.loopIntConstCount})}
++ p.scoreAt+=retainedLocalScoreCount(p.module[i]);p.moduleEH=p.moduleEH||h.flags.has(hintModuleEH);p.module[i]=h.funcHints
++ start:=len(p.sparseGlobals);p.sparseGlobals=p.global.AppendTo(p.sparseGlobals);if uint64(len(p.sparseGlobals))>uint64(^uint32(0)){p.failure=fmt.Errorf("function hint global sidecar exceeds 32-bit index capacity");return}
++ p.module[i].globalStart=uint32(start);p.module[i].globalCount=uint32(len(p.sparseGlobals)-start)
++ for _,gh:=range p.sparseGlobals[start:]{p.agg[gh.Index]+=int64(gh.Score)}
++}
++func (p *prototypePackedHints) finish() ([]funcHints,funcHintSidecar,[]int64,error) {
++ if p.failure!=nil{return nil,funcHintSidecar{},nil,p.failure}
++ if p.completeGrow {p.grow.Finish(p.m)}
++ simd:=false;for i:=range p.module{simd=simd||p.module[i].flags.has(hintModuleSIMD)}
++ if p.moduleEH||simd{for i:=range p.module{p.module[i].flags.assign(hintModuleEH,p.moduleEH);p.module[i].flags.assign(hintModuleSIMD,simd)}}
++ if buildfeatures.ExceptionHandling!=0 && p.moduleEH && !p.storageModuleEH {p.localScores=compactEHLocalScores(p.module,p.localScores);p.lastGets=nil;p.eventMeta=nil;p.intervalRangeAt=0}
++ return p.module,funcHintSidecar{localScore:p.localScores,localLastGet:p.lastGets,localEventMeta:p.eventMeta,loopIntConsts:p.loopConsts,sparseGlobals:p.sparseGlobals,localLastGetRangeCount:uint32(p.intervalRangeAt/2)},p.agg,nil
++}
++func PrototypeCheckPackedHints(m *wasm.Module, mode string) error {
++ policy:=currentCodegenPolicy();var want []funcHints;var wantSide funcHintSidecar;var wantGlobals []int64;var wantGrow *shared.GrowCallSummary;var facts wasm.ValidatedModuleAnalysis
++ if mode!="stream" {
++  if err:=wasm.ValidateModuleWithAnalysis(m,wasm.ValidationFeatures{},1,wasm.ValidationLimits{},&facts);err!=nil{return err}
++  wantGrow=shared.NewGrowCallSummary(m);var err error;want,wantSide,wantGlobals,err=computeModuleHintsWithGrowCalls(m,m.GlobalCount(),m.ImportedFuncCount(),1,policy,false,wantGrow);if err!=nil{return err}
++ }
++ if mode=="baseline" {return nil}
++ p,err:=newPrototypePackedHints(m,policy,true);if err!=nil{return err};p.check=mode=="check"
++ var observedFacts wasm.ValidatedModuleAnalysis
++ if err=wasm.ValidateModuleWithInstructionObserver(m,wasm.ValidationFeatures{},wasm.ValidationLimits{},&observedFacts,p);err!=nil{return err}
++ got,side,globals,err:=p.finish();if err!=nil{return err}
++ if mode=="check" {
++  if !reflect.DeepEqual(want,got){for i:=range want{if !reflect.DeepEqual(want[i],got[i]){return fmt.Errorf("function %d header differs: expected %+v got %+v",i,want[i],got[i])}};return fmt.Errorf("headers differ")}
++  if !reflect.DeepEqual(wantSide,side){return fmt.Errorf("packed sidecars differ: expected %+v got %+v",wantSide,side)}
++  if !reflect.DeepEqual(wantGlobals,globals){return fmt.Errorf("global scores differ")}
++  if observedFacts.Flags()&wasm.ValidatedFuncUsesMemoryGrow!=0 && p.grow!=nil {wg,wok:=wantGrow.GrowingFunctions(m,&facts);gg,gok:=p.grow.GrowingFunctions(m,&observedFacts);if wok!=gok || !reflect.DeepEqual(wg,gg){return fmt.Errorf("grow-call summaries differ")}}
++ }
++ return nil
++}
++
++// PrototypeValidatedHints is private to one immutable module and policy.
++type PrototypeValidatedHints struct {
++ module *wasm.Module
++ policy CodegenPolicy
++ hints []funcHints
++ sidecar funcHintSidecar
++ globals []int64
++ grow *shared.GrowCallSummary
++}
++
++// PrototypeValidateAndCollectHints keeps provisional hints private and falls
++// back to ordinary validation when preparation or hint collection is declined.
++func PrototypeValidateAndCollectHints(m *wasm.Module, features wasm.ValidationFeatures, limits wasm.ValidationLimits, analysis *wasm.ValidatedModuleAnalysis, opts CompileOptions, collectGrow bool) (*PrototypeValidatedHints,error) {
++ if m==nil {return nil,wasm.ValidateModuleWithAnalysis(m,features,1,limits,analysis)}
++ selection:=opts.Selection
++ if !optimizationBindings.Owns(selection) {
++  var err error
++  selection,err=optimizationBindings.ResolveSnapshot(opts.Optimizations,opts.OptimizationSnapshot,opts.OptimizationDeltas)
++  if err!=nil{return nil,wasm.ValidateModuleWithAnalysis(m,features,1,limits,analysis)}
++ }
++ policy:=shared.DefaultCodegenPolicy(selection)
++ if !nativeCompactionDisabled && opts.CompactNative {policy=shared.CompactCodegenPolicy(selection)}
++ policy.FunctionAlignLog2=max(policy.FunctionAlignLog2,2);policy.InternalAlignLog2=max(policy.InternalAlignLog2,2);policy.LoopAlignLog2=max(policy.LoopAlignLog2,2)
++ p,err:=newPrototypePackedHints(m,policy,collectGrow)
++ if err!=nil{return nil,wasm.ValidateModuleWithAnalysis(m,features,1,limits,analysis)}
++ if err=wasm.ValidateModuleWithInstructionObserver(m,features,limits,analysis,p);err!=nil{return nil,err}
++ if p.failure!=nil || analysis==nil || !analysis.ValidFor(m) {return nil,nil}
++ hints,side,globals,err:=p.finish();if err!=nil{return nil,nil}
++ return &PrototypeValidatedHints{module:m,policy:policy,hints:hints,sidecar:side,globals:globals,grow:p.grow},nil
++}
++
++func (h *PrototypeValidatedHints) GrowCallSummary(m *wasm.Module) *shared.GrowCallSummary { if h==nil || h.module!=m{return nil};return h.grow }
+--- /dev/null
++++ b/src/core/compiler/backend/railshot/shared/zz_event_counter_experiment.go
+@@ -0,0 +1,8 @@
++package shared
++
++// ExperimentalCountOnlyTarget is temporary prototype plumbing; do not expose
++// mutable counters as a production interface.
++func (t *LocalEventTape) ExperimentalCountOnlyTarget() (*int, int, *bool, bool) {
++ if t == nil || !t.countOnly { return nil, 0, nil, false }
++ return &t.count, t.Limit, &t.Overflow, true
 +}
 --- a/src/core/compiler/wasm/aaa_00_aaa_hot_reader_export.go
 +++ b/src/core/compiler/wasm/aaa_00_aaa_hot_reader_export.go
@@ -825,7 +1016,7 @@
 +	streamObserver ValidationInstructionObserver
 --- /dev/null
 +++ b/src/core/compiler/wasm/zz_pipeline_observer_experiment.go
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,503 @@
 +package wasm
 +
 +import ("encoding/binary"; "github.com/wago-org/wago/internal/buildfeatures")
@@ -843,7 +1034,35 @@
 +
 +type PackedValidationEvent struct { Start, End uint32; Payload uint64 }
 +
++type InlineNumericHintState struct {
++ PrevOp, PrevPrevOp *byte
++ PrevIndex, PrevPrevIndex *uint32
++ ImmediateFreeOps *uint16
++ CountMask, CountLimit, ReductionMask uint16
++ EnableLocal bool
++ LocalScores, LocalLastGet []uint32
++ NLocals int
++ Depth *int
++ HotnessWeight *int64
++ EntrySeen, EntryInitialized *uint64
++ EntryPrefix *bool
++ LoadDefinedFlag, EntryInitializedFlag, HotnessMask uint32
++ LocalEventCount *int
++ LocalEventLimit int
++ LocalEventOverflow *bool
++ LoopDepth *int
++ CollectLoopConsts *bool
++ EnableMemory bool
++ MemorySeen *bool
++ MemoryOps *uint32
++ MemoryCountMask, Bounds4Mask, LoopMemoryMask uint32
++ MemoryCountBits uint8
++ ParamAddressSeen *uint64
++ ParamAddressReuseFlag uint32
++}
++
 +type ValidationInstructionObserver interface {
++ NumericState(localIndex int) *InlineNumericHintState
 + NumericRun(localIndex, start, end int)
 + BeginFunction(localIndex int, byteBacked bool)
 + Instruction(localIndex, start, end int, opcode byte, payload uint64)
@@ -942,6 +1161,7 @@
 +	height := v.top().height
 +	var flags ValidatedFuncFlags
 + numericStart := -1
++ numeric := v.streamObserver.NumericState(localIndex)
 +run:
 +	for position < len(data) {
 +		start := position
@@ -1095,6 +1315,67 @@
 +		}
 +  if opcode >= 0x45 && opcode <= 0xc4 {
 +   if numericStart < 0 { numericStart = start }
++   if opcode == 0x6a && *numeric.PrevOp == 0x6a && *numeric.PrevPrevOp == 0x6a { *numeric.ImmediateFreeOps |= numeric.ReductionMask }
++   if *numeric.ImmediateFreeOps & numeric.CountMask < numeric.CountLimit { *numeric.ImmediateFreeOps++ }
++   *numeric.PrevPrevOp, *numeric.PrevPrevIndex = *numeric.PrevOp, *numeric.PrevIndex
++   *numeric.PrevOp, *numeric.PrevIndex = opcode, ^uint32(0)
++   continue
++  }
++  if opcode == 0x41 || opcode == 0x42 {
++   needsHint := *numeric.CollectLoopConsts && *numeric.LoopDepth != 0 && position < len(data) && observedConstConsumer(data[position])
++   if !needsHint {
++    if numericStart < 0 { numericStart = start }
++    *numeric.PrevPrevOp, *numeric.PrevPrevIndex = *numeric.PrevOp, *numeric.PrevIndex
++    *numeric.PrevOp, *numeric.PrevIndex = opcode, ^uint32(0)
++    continue
++   }
++  }
++  if opcode >= 0x28 && opcode <= 0x3e && numeric.EnableMemory && position-start == 3 && data[start+2] < 128 {
++   if numericStart < 0 { numericStart = start }
++   *numeric.MemorySeen = true
++   if *numeric.MemoryOps & numeric.MemoryCountMask != numeric.MemoryCountMask { *numeric.MemoryOps++ }
++   if *numeric.LoopDepth != 0 { *numeric.MemoryOps |= numeric.LoopMemoryMask }
++   if observedBounds4Opcode(opcode) && data[start+2] == 0 && (*numeric.MemoryOps >> numeric.MemoryCountBits & numeric.Bounds4Mask) != numeric.Bounds4Mask { *numeric.MemoryOps += 1 << numeric.MemoryCountBits }
++   if opcode <= 0x35 && *numeric.PrevOp == 0x20 {
++    local := *numeric.PrevIndex
++    if local < 64 && int(local) < len(numeric.LocalScores) {
++     bit := uint64(1) << local
++     if *numeric.ParamAddressSeen & bit != 0 { numeric.LocalScores[local] |= numeric.ParamAddressReuseFlag } else { *numeric.ParamAddressSeen |= bit }
++    }
++   }
++   *numeric.PrevPrevOp, *numeric.PrevPrevIndex = *numeric.PrevOp, *numeric.PrevIndex
++   *numeric.PrevOp, *numeric.PrevIndex = opcode, ^uint32(0)
++   continue
++  }
++  index := uint32(0)
++  fastLocal := false
++  if opcode >= 0x20 && opcode <= 0x22 && numeric.EnableLocal {
++   index = uint32(data[start+1])
++   fastLocal = *numeric.Depth == 0 || !*numeric.EntryPrefix || opcode == 0x20 || index >= 64 || *numeric.EntrySeen & (uint64(1) << index) != 0
++  }
++  if fastLocal {
++   if numericStart < 0 { numericStart = start }
++   if int(index) < numeric.NLocals {
++    if numeric.LocalEventCount != nil {
++     if numeric.LocalEventLimit <= 0 || *numeric.LocalEventCount >= numeric.LocalEventLimit { *numeric.LocalEventOverflow = true } else { *numeric.LocalEventCount++ }
++    }
++    if *numeric.PrevOp == 0x28 && opcode != 0x20 && *numeric.PrevPrevOp == 0x20 && *numeric.PrevPrevIndex == index && int(index) < len(numeric.LocalScores) { numeric.LocalScores[index] |= numeric.LoadDefinedFlag }
++    if *numeric.EntryPrefix && index < 64 {
++     bit := uint64(1) << index
++     if *numeric.EntrySeen & bit == 0 {
++      *numeric.EntrySeen |= bit
++      if opcode != 0x20 && int(index) < len(numeric.LocalScores) { *numeric.EntryInitialized |= bit; numeric.LocalScores[index] |= numeric.EntryInitializedFlag }
++     }
++    }
++    if int(index) < len(numeric.LocalScores) && *numeric.HotnessWeight > 0 {
++     delta := *numeric.HotnessWeight; if opcode != 0x20 { delta *= 2 }
++     score := numeric.LocalScores[index]; flags := score & ^numeric.HotnessMask; value := score & numeric.HotnessMask
++     if uint64(value)+uint64(delta) >= uint64(numeric.HotnessMask) { numeric.LocalScores[index] = flags | numeric.HotnessMask } else { numeric.LocalScores[index] = flags | (value+uint32(delta)) }
++    }
++    if opcode == 0x20 && int(index) < len(numeric.LocalLastGet) { numeric.LocalLastGet[index] = uint32(position) }
++   }
++   *numeric.PrevPrevOp, *numeric.PrevPrevIndex = *numeric.PrevOp, *numeric.PrevIndex
++   *numeric.PrevOp, *numeric.PrevIndex = opcode, index
 +   continue
 +  }
 +  if numericStart >= 0 { v.streamObserver.NumericRun(localIndex, numericStart, start); numericStart = -1 }
@@ -1226,15 +1507,29 @@
 +func observedPayload(opcode byte, in *Instruction) uint64 {
 + switch opcode { case 0x41: return uint64(int64(in.I32)); case 0x42: return uint64(in.I64); default: return uint64(in.Index) }
 +}
++
++func observedConstConsumer(op byte) bool {
++ switch op {
++ case 0x6a, 0x6b, 0x6c, 0x6e, 0x70, 0x71, 0x72, 0x73, 0x7c, 0x7d, 0x7e, 0x83, 0x84, 0x85:
++  return true
++ default:
++  return false
++ }
++}
++
++func observedBounds4Opcode(op byte) bool {
++ switch op {case 0x28, 0x2a, 0x34, 0x35, 0x36, 0x38, 0x3e: return true}; return false
++}
 --- /dev/null
 +++ b/src/core/compiler/wasm/zz_pipeline_observer_experiment_test.go
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,24 @@
 +package wasm
 +
 +import "testing"
 +
-+type streamTestObserver struct { begins, ends int; ops []byte; committed bool; ended bool }
++type streamTestObserver struct { begins, ends int; ops []byte; committed bool; ended bool; prev, prevprev byte; index, previndex uint32; count uint16; depth int; collect bool; numeric InlineNumericHintState }
 +func (o *streamTestObserver) BeginFunction(_ int, _ bool) { o.begins++ }
++func (o *streamTestObserver) NumericState(int) *InlineNumericHintState { o.numeric=InlineNumericHintState{PrevOp:&o.prev,PrevPrevOp:&o.prevprev,PrevIndex:&o.index,PrevPrevIndex:&o.previndex,ImmediateFreeOps:&o.count,CountMask:511,CountLimit:256,ReductionMask:32768,LoopDepth:&o.depth,CollectLoopConsts:&o.collect}; return &o.numeric }
 +func (o *streamTestObserver) NumericRun(_, _, _ int) { }
 +func (o *streamTestObserver) Instruction(_, _, _ int, opcode byte, _ uint64) { o.ops = append(o.ops, opcode) }
 +func (o *streamTestObserver) EndFunction(_ int) { o.ends++ }
@@ -1252,3 +1547,52 @@
 +  t.Fatalf("err=%v observer=%+v factsValid=%v", err, o, facts.ValidFor(m))
 + }
 +}
+--- a/src/wago/source_compilation_enabled.go
++++ b/src/wago/source_compilation_enabled.go
+@@ -82 +82,7 @@
+-	initialValidationErr := wasm.ValidateModuleWithAnalysis(m, validationFeatures, workers, validationLimits, &validationAnalysis)
++	var streamHints *railshotPrototypeValidatedHints
++	var initialValidationErr error
++	if os.Getenv("WAGO_EXPERIMENT_FUSED_HINTS") == "1" && workers <= 1 && cfg.codeProfile == nil && !cfg.gcCodeTelemetry && !codegen.SourceChecks && !hasPluginInstructions(instructions) {
++		streamHints, initialValidationErr = railshotPrototypeValidateHints(m, validationFeatures, validationLimits, &validationAnalysis, cfg)
++	} else {
++		initialValidationErr = wasm.ValidateModuleWithAnalysis(m, validationFeatures, workers, validationLimits, &validationAnalysis)
++	}
+@@ -465,0 +472 @@
++	railshotPrototypeAttachHints(&compileOptions, streamHints)
+@@ -534 +541 @@
+-			growCalls = railshotGrowCallSummary(m, &compileOptions)
++			growCalls = railshotPrototypeGrowCallSummary(m, &compileOptions, streamHints)
+--- /dev/null
++++ b/src/wago/zz_stream_wago_experiment_arm64.go
+@@ -0,0 +1,19 @@
++//go:build arm64 && !wago_standalone
++package wago
++import (
++ railshot "github.com/wago-org/wago/src/core/compiler/backend/railshot/arm64"
++ "github.com/wago-org/wago/src/core/compiler/wasm"
++ "github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
++)
++type railshotPrototypeValidatedHints = railshot.PrototypeValidatedHints
++func railshotPrototypeValidateHints(m *wasm.Module, f wasm.ValidationFeatures, l wasm.ValidationLimits, a *wasm.ValidatedModuleAnalysis, cfg *RuntimeConfig) (*railshotPrototypeValidatedHints,error) {
++ opts:=railshotCompileOptions{Optimizations:cfg.optimizations,OptimizationSnapshot:cfg.optimizationSnapshot,OptimizationDeltas:cfg.optimizationDeltas}
++ setCapturedOptimizationSelection(&opts,cfg)
++ _,hasMemory:=m.MemoryType(0)
++ collectGrow:=cfg.boundsChecks==BoundsChecksSignalsBased && hasMemory
++ if _,multiple:=m.MemoryType(1);multiple {collectGrow=false}
++ return railshot.PrototypeValidateAndCollectHints(m,f,l,a,opts,collectGrow)
++}
++func railshotPrototypeAttachHints(opts *railshotCompileOptions,h *railshotPrototypeValidatedHints) {opts.PrototypeValidatedHints=h}
++
++func railshotPrototypeGrowCallSummary(m *wasm.Module,opts *railshotCompileOptions,h *railshotPrototypeValidatedHints) *shared.GrowCallSummary {if g:=h.GrowCallSummary(m);g!=nil{opts.GrowCalls=g;return g};return railshotGrowCallSummary(m,opts)}
+--- /dev/null
++++ b/src/wago/zz_stream_wago_experiment_other.go
+@@ -0,0 +1,8 @@
++//go:build !arm64 && !wago_standalone
++package wago
++import ("github.com/wago-org/wago/src/core/compiler/wasm"; "github.com/wago-org/wago/src/core/compiler/backend/railshot/shared")
++type railshotPrototypeValidatedHints struct{}
++func railshotPrototypeValidateHints(m *wasm.Module,f wasm.ValidationFeatures,l wasm.ValidationLimits,a *wasm.ValidatedModuleAnalysis,cfg *RuntimeConfig)(*railshotPrototypeValidatedHints,error){return nil,wasm.ValidateModuleWithAnalysis(m,f,1,l,a)}
++func railshotPrototypeAttachHints(*railshotCompileOptions,*railshotPrototypeValidatedHints){}
++
++func railshotPrototypeGrowCallSummary(m *wasm.Module,opts *railshotCompileOptions,h *railshotPrototypeValidatedHints) *shared.GrowCallSummary {return railshotGrowCallSummary(m,opts)}
