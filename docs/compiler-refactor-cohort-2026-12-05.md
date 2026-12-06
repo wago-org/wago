@@ -3780,3 +3780,22 @@ profiling; the corrected run completed under the shared lock. Raw profile,
 report and audit are `/tmp/wago-current-layout-linux.cpu`,
 `/tmp/wago-current-layout-linux-top.txt`, and
 `/tmp/wago-current-layout-linux-profile-audit2.txt`.
+
+### Function-wide word-map hint probe (discarded)
+
+An ARM64 overlay used two spare hint bits to record whether the byte-backed
+hint walk saw any opcode required by the integer-word-map prefix. The loop
+emitter skipped that recipe only when the scan was known complete and the
+function was not being inlined; unknown paths retained the old scan. This is
+a function-level rejection hint, not a per-loop proof. The prototype was not
+fully correctness-qualified: AST and inline cases, malformed input, exact native
+images and execution were not separately checked. Fifteen paired fresh-process
+samples over 148 hash-verified artifacts, one worker and `GOMAXPROCS=1`,
+measured candidate/control geometric ratios of 1.0026 compile and 1.0029 peak
+RSS; native sizes matched. An active VM and other processes limit precision.
+The mixed result did not justify adding a check to every scanned instruction,
+so the overlay was discarded. The shared lock covered build and capture.
+Overlay, generator, capture, summary and audit are
+`/tmp/wago-wordmap-proof.json`, `/tmp/wago-wordmap-proof-gen.py`,
+`/tmp/wago-wordmap-proof-148.jsonl`, `/tmp/wago-wordmap-proof-summary.json`,
+and `/tmp/wago-wordmap-proof-audit.txt`.
