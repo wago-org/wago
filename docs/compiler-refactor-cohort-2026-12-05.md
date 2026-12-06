@@ -2389,3 +2389,18 @@ was discarded because process-level metrics worsened. Go 1.27.1,
 `GOMAXPROCS=1`, one worker and the shared host lock were used. Raw samples:
 `/tmp/wago-indexed-frame-types{,-repeat}-148.jsonl`; allocation profile:
 `/tmp/wago-indexed-frame-alloc.pb.gz`.
+
+### Shared finalizer branch inventory (discarded)
+
+An ARM64 prototype reused branch targets from the finalizer's existing first
+scan for keyed indexed-base reuse, adding backward-target bits and a branch
+count. It fell back to the original encoder scan when preceding peepholes
+could have changed branches, for indirect branches, or outside the bounded
+function size. Encoder, ARM64 backend and public runtime suites passed. Fifteen
+paired Darwin ARM64 fresh-process samples over 148 hash-verified artifacts,
+Go 1.27.1, `GOMAXPROCS=1` and one worker, gave candidate/control geometric
+ratios of 1.0019 compile and 1.0067 peak RSS. Native sizes matched; image
+hashes, all rewrite combinations and execution were not separately qualified.
+The prototype was discarded because the bookkeeping did not pay for itself.
+The shared host lock covered build, tests and capture. Raw samples:
+`/tmp/wago-finalizer-shared-branches-148.jsonl`.
