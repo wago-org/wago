@@ -1324,3 +1324,27 @@ of 0.9992 for compile and 1.0035 for peak RSS. This did not show a useful gain,
 so the overlay was discarded before native-image and correctness qualification.
 Raw samples and overlay: `/tmp/wago-hosttype-gate-148.jsonl` and
 `/tmp/wago-hosttype-gate.json`.
+
+### Lean Darwin caller versus exact main
+
+A smaller public-API caller reads each artifact and times `Compile`, then prints
+only compile nanoseconds and native size. Unlike the original probe, it does
+not link JSON or SHA-256; the driver verifies each artifact's recorded hash
+before launching either binary. Both binaries were rebuilt with Go 1.27.1:
+main from `266b67c7b947b363c04802c3500a10646dd22984` and the branch at
+`9de94573c`. With `GOMAXPROCS=1`, one function worker, AC power and the shared
+host lock, two runs of 15 alternating fresh-process pairs over all 148
+artifacts gave candidate/main geometric ratios of 1.0058 and 1.0036 for
+compile time, and 0.9961 and 0.9956 for `/usr/bin/time -l` peak RSS. Mean
+workload-median RSS was 6.925 and 6.924 MiB for main versus 6.899 and 6.894
+MiB for the branch; arithmetic mean compile times were 389 and 398 microseconds
+for main versus 380 and 389 microseconds for the branch. Native sizes matched.
+
+The lean caller has different linked code and layout from the original probe;
+their measurements are not interchangeable or a causal isolation of hashing.
+The lean result remains above the 4–5 MiB target, and its geometric compile
+ratio differs in direction from the JSON caller's earlier result. Neither
+harness establishes the requested 30% compile or 31% RSS improvement. Probe,
+driver, and raw samples: `/tmp/wago-darwin-lean-probe.go`,
+`/tmp/wago-darwin-lean-compare.py`, and
+`/tmp/wago-darwin-lean-v-main{,-repeat}-148.jsonl`.
