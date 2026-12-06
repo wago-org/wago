@@ -1,6 +1,10 @@
 package shared
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/wago-org/wago/src/core/compiler/wasm"
+)
 
 func TestPureIntegerDecodeMatchesSourceOrderGuard(t *testing.T) {
 	if IntEqz >= integerMayTrap {
@@ -201,7 +205,7 @@ func TestPrefixedSourceEffects(t *testing.T) {
 		{0xfe, 0x1d, SourceMemoryWrite | SourceMayTrap | SourceSynchronize},
 		{0xfe, 0x1e, SourceMemoryRead | SourceMemoryWrite | SourceMayTrap | SourceSynchronize},
 		{0xfe, 0x4e, SourceMemoryRead | SourceMemoryWrite | SourceMayTrap | SourceSynchronize},
-		{0xfe, 0x4f, SourceUnknown}, {0xfd, 0, SourceUnknown}, {0xfb, 0, SourceUnknown},
+		{0xfe, 0x4f, SourceUnknown}, {0xfd, 0xffff, SourceUnknown}, {0xfb, 0, SourceUnknown},
 	}
 	for _, tc := range tests {
 		if got := PrefixedOpcodeEffects(tc.prefix, tc.sub); got != tc.want {
@@ -210,5 +214,27 @@ func TestPrefixedSourceEffects(t *testing.T) {
 	}
 	if SourceUnknown&(SourceSegmentRead|SourceSegmentWrite) != SourceSegmentRead|SourceSegmentWrite {
 		t.Fatal("unknown instructions must retain segment effects")
+	}
+}
+
+func TestSIMDSourceEffects(t *testing.T) {
+	for sub := uint32(0); sub < 512; sub++ {
+		class := wasm.SIMDSubopcodeSourceClass(sub)
+		want := SourceUnknown
+		switch class {
+		case wasm.SIMDSourcePure:
+			want = 0
+		case wasm.SIMDSourceLoad:
+			want = SourceMemoryRead | SourceMayTrap
+		case wasm.SIMDSourceStore:
+			want = SourceMemoryWrite | SourceMayTrap
+		}
+		if got := PrefixedOpcodeEffects(0xfd, sub); got != want {
+			t.Fatalf("SIMD subopcode %#x: got %#x, want %#x", sub, got, want)
+		}
+	}
+	load := SourceMemoryAccess{Effects: PrefixedOpcodeEffects(0xfd, 0), Traps: SourceBoundsTrap}
+	if load.Effects != SourceUnknown && load.WithProvenBounds().Effects != SourceMemoryRead {
+		t.Fatal("bounds proof must preserve the SIMD load dependency")
 	}
 }

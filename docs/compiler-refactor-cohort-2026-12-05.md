@@ -4554,3 +4554,34 @@ capture and summary are `/tmp/wago-word-first-gen.py`,
 `/tmp/wago-word-first-overlay.json`, `/tmp/wago-word-first-173.jsonl` and
 `/tmp/wago-word-first-173-summary.json`. The local reconstructed artifacts are
 hash-verified but cannot be proven identical to the historical report.
+
+### SIMD source-effect classification
+
+The shared source-effect descriptor now classifies decoded SIMD subopcodes via
+the Wasm decoder's own opcode tables. Valid pure SIMD instructions have no
+Wasm memory effect; vector and lane loads retain memory-read and trap effects,
+and stores retain memory-write and trap effects. Reserved subopcodes and
+SIMD or relaxed-SIMD families disabled by the build remain conservative.
+An access still needs its decoded memory index, range and independent trap
+proof before any motion. Native clobbers and safepoints are separate. This
+extends the descriptor; it does not yet attach per-instruction effects to a
+production scheduler or replace a compiler pass.
+
+The default Wasm validator, shared compiler, ARM64 backend and public runtime
+suites passed. The classification tests passed with `wago_no_simd` and with
+`wago_no_relaxed_simd`; TinyGo 0.41.1 using Go 1.25.8 built the public probe
+and compiled tiny-add. A full `wago_no_simd` suite run failed tests that assume
+SIMD is enabled. The representative `TestBytecodeSummaryImmediateMatrix`
+failure was reproduced on exact main `266b67c7b947b363c04802c3500a10646dd22984`.
+
+All 173 reconstructed workload native images and selected published metadata
+matched the preceding branch for both default and explicit bounds modes (346
+comparisons). In 15 alternating fresh-process pairs per workload, standard Go
+1.27.1 Darwin ARM64, one worker and `GOMAXPROCS=1`, candidate/control geometric
+ratios were 0.9989 compile and 1.0001 peak RSS. The small movements are noisy
+and do not establish a performance gain. The local artifact hashes are verified
+but do not establish identity to the historical Slipstream report; the host was
+not isolated. The shared lock covered builds, tests and captures. Raw output,
+summary and image comparison are `/tmp/wago-simd-effects-173.jsonl`,
+`/tmp/wago-simd-effects-173-summary.json` and
+`/tmp/wago-simd-image-parity-173.json`.

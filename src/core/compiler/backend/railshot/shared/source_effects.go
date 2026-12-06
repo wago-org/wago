@@ -7,6 +7,8 @@
 
 package shared
 
+import "github.com/wago-org/wago/src/core/compiler/wasm"
+
 // SourceEffects describes observable WebAssembly behavior, not native
 // register clobbers or safepoints. Unknown instructions conservatively carry
 // every effect until their complete opcode and immediates are classified.
@@ -108,6 +110,15 @@ func PrefixedOpcodeEffects(prefix byte, subopcode uint32) SourceEffects {
 			return SourceTableRead
 		case 17: // table.fill
 			return SourceTableWrite | SourceMayTrap
+		}
+	case 0xfd:
+		switch wasm.SIMDSubopcodeSourceClass(subopcode) {
+		case wasm.SIMDSourcePure:
+			return 0
+		case wasm.SIMDSourceLoad:
+			return SourceMemoryRead | SourceMayTrap
+		case wasm.SIMDSourceStore:
+			return SourceMemoryWrite | SourceMayTrap
 		}
 	case 0xfe:
 		switch {
