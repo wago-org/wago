@@ -3255,3 +3255,35 @@ capture. Patch, differential census, samples, summary and audit are
 `/tmp/wago-scalar-hint-fused-summary.json`, and
 `/tmp/wago-scalar-hint-fused-audit.txt`.
 
+### Validator-to-hint call summaries (discarded)
+
+An ARM64 serial prototype gathered bounded, saturating direct-call counts and
+loop-call flags per callee during authoritative validation, then passed those
+facts to the existing hint scanner. The scanner retained its caller-local
+relocation count and optional grow-call collection; parallel or unavailable
+validation summaries used the original scanner. This moved bookkeeping but
+did not remove the module hint walk or build a call graph.
+
+The first prototype failed the native-size comparison for json-as SIMD: the
+validator's reconstructed `else` frame had lost its enclosing-loop flag. A
+corrected prototype preserved that flag, added loop/else and invalid-late-body
+regressions, and matched the scanner's three call facts for all 148 artifacts in
+an instrumented differential run. Wasm, ARM64 backend and public runtime tests
+passed; the earlier prototype also passed register-check tests.
+
+In 15 paired fresh-process samples over 148 hash-verified artifacts, Go 1.27.1
+on Darwin ARM64 with `GOMAXPROCS=1` and one worker, the corrected eager
+prototype measured candidate/control geometric ratios of 1.0034 compile and
+1.0005 RSS. A version that lazily allocated the four-byte-per-function target
+array on the first local call measured 1.0058 and 1.0008. Native sizes matched
+in both corrected captures; exact image hashes, execution, parallel summaries,
+and all feature configurations were not separately qualified. A VM and other
+processes were active, so the small differences are uncertain. Neither variant
+showed a useful gain, and the prototype was discarded. This does not evaluate
+a truly fused validation, hint and emission pipeline. The shared host lock
+covered builds, tests and captures. Patch, focused backend test, census,
+samples and audits are `/tmp/wago-validator-callsummary-prototype.patch`,
+`/tmp/wago-validated-calls-arm64-test.go`,
+`/tmp/wago-validator-callsummary-census.jsonl`,
+`/tmp/wago-validator-callsummary-{fixed,lazy}-148.jsonl`, and matching audits.
+
