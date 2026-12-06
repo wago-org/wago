@@ -2753,3 +2753,19 @@ removed. These results do not rule out a different reader design or a gain
 from profile-guided builds. Compiler diagnostics are
 `/tmp/wago-reader-inline{,2}.log`; the shared host lock covered the builds and
 tests.
+
+### Native load preflight shortcut (discarded)
+
+A prototype skipped the native finalizer's per-word candidate checks for
+unsigned-offset integer load words. Neighbor-dependent checks still inspected
+the complete native stream. ARM64 backend and public runtime suites passed.
+Fifteen paired fresh-process measurements across 148 hash-verified artifacts
+on Darwin ARM64, Go 1.27.1, `GOMAXPROCS=1` and one worker gave
+candidate/control geometric ratios of 1.0032 for compile and 0.9998 for peak
+RSS. Native sizes matched; native hashes, individual feature configurations,
+and execution were not separately checked. An active virtual machine consumed
+CPU during the batch, so the small timing difference is noisy. The extra
+shortcut was discarded without claiming a reliable regression. The shared host
+lock covered builds, tests and capture. Patch, samples and interference audit:
+`/tmp/wago-finalizer-load.patch`, `/tmp/wago-finalizer-load-148.jsonl`, and
+`/tmp/wago-finalizer-load-audit.txt`.
