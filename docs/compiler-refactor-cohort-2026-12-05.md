@@ -3947,3 +3947,10 @@ qualified. The shared host lock covered build, tests and capture. Raw samples
 and overlay are `/tmp/wago-local-hint-seam-148.jsonl` and
 `/tmp/wago-local-hint-seam.json`; the candidate label describes a parent and
 an overlay rather than an exact committed tree.
+
+The local-hint extraction was subsequently checked for exact native-code hash
+and size parity against the immediately preceding source on all 148 verified
+artifacts; no differences were found. Both probes used the same public compile
+caller, Go toolchain, one worker and `GOMAXPROCS=1`. The shared host lock covered
+the probe builds and image comparison. This check does not measure runtime
+execution or establish performance parity.
