@@ -77,6 +77,15 @@ func TestSourceMemoryAccessBoundsAndDisjointness(t *testing.T) {
 	if unknown.WithProvenBounds().Effects&SourceMayTrap == 0 {
 		t.Fatal("bounds proof removed an unclassified trap")
 	}
+	unknown.Effects, unknown.Traps = SourceUnknown, SourceBoundsTrap
+	if got := unknown.WithProvenBounds(); got.Effects != SourceUnknown || got.Traps != 0 {
+		t.Fatalf("bounds proof changed unknown effects: %+v", got)
+	}
+	call := load
+	call.Effects |= SourceCall
+	if call.WithProvenBounds().Effects&SourceMayTrap == 0 {
+		t.Fatal("bounds proof removed a possible call trap")
+	}
 	store := SourceMemoryAccess{MemoryIndex: 0, RelativeOffset: -4, Width: 4, Effects: SourceMemoryWrite | SourceMayTrap}
 	if !DisjointSourceMemoryAccesses(load, store, true) || DisjointSourceMemoryAccesses(load, store, false) {
 		t.Fatal("base or adjacent range proof incorrect")

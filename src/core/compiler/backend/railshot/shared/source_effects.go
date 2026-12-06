@@ -86,7 +86,11 @@ type SourceMemoryAccess struct {
 func (a SourceMemoryAccess) WithProvenBounds() SourceMemoryAccess {
 	if a.Traps&SourceBoundsTrap != 0 {
 		a.Traps &^= SourceBoundsTrap
-		if a.Traps == 0 {
+		// A scalar memory access can only discard its trap dependency when
+		// its other effects have also been classified. A combined or unknown
+		// descriptor may include calls or other independently trapping work.
+		const scalarEffects = SourceMemoryRead | SourceMemoryWrite | SourceMayTrap
+		if a.Traps == 0 && a.Effects & ^scalarEffects == 0 {
 			a.Effects &^= SourceMayTrap
 		}
 	}
