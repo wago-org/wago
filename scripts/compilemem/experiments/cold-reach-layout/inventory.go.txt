@@ -1,0 +1,3 @@
+package main
+import("fmt";"go/ast";"go/parser";"go/token";"os";"os/exec";"path/filepath";"strings")
+func main(){for _,d:=range []string{"src/core/compiler/backend/railshot/arm64","src/core/compiler/wasm"}{cmd:=exec.Command("go","list","-f","{{join .GoFiles \"\\n\"}}",".");cmd.Dir=d;out,e:=cmd.Output();if e!=nil{panic(e)};for _,name:=range strings.Fields(string(out)){p:=filepath.Join(d,name);src,e:=os.ReadFile(p);if e!=nil{panic(e)};fs:=token.NewFileSet();f,e:=parser.ParseFile(fs,p,src,parser.ParseComments);if e!=nil{panic(e)};for _,decl:=range f.Decls{fn,ok:=decl.(*ast.FuncDecl);if !ok||fn.Name.Name=="init"{continue};fmt.Printf("%s\t%s\t%d\t%s\n",d,name,fs.Position(fn.Pos()).Line,fn.Name.Name)}}}}
