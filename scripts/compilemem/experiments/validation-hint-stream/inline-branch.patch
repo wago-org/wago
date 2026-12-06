@@ -1,0 +1,30 @@
+--- a/zz_pipeline_observer_experiment.go
++++ b/zz_pipeline_observer_experiment.go
+@@ -35,0 +36,2 @@
++ EnableControl bool
++ ControlSeen *bool
+@@ -296,0 +299,11 @@
++  if (opcode == 0x0c || opcode == 0x0d) && numeric.EnableControl {
++   if numericStart < 0 { numericStart = start }
++   *numeric.ControlSeen = true
++   *numeric.EntryPrefix = false
++   if numeric.LocalEventCount != nil {
++    if numeric.LocalEventLimit <= 0 || *numeric.LocalEventCount >= numeric.LocalEventLimit { *numeric.LocalEventOverflow = true } else { *numeric.LocalEventCount++ }
++   }
++   *numeric.PrevPrevOp, *numeric.PrevPrevIndex = *numeric.PrevOp, *numeric.PrevIndex
++   *numeric.PrevOp, *numeric.PrevIndex = opcode, ^uint32(0)
++   continue
++  }
+--- a/zz_stream_hints_experiment.go
++++ b/zz_stream_hints_experiment.go
+@@ -37 +37 @@
+- memorySeen bool
++ memorySeen, controlSeen bool
+@@ -55 +55 @@
+- o.state=hintScanState{useLoopMask:o.m.GlobalCount()<=32,pathWeight:1,hotnessWeight:loopWeight(0)};o.done=false;o.memorySeen=false
++ o.state=hintScanState{useLoopMask:o.m.GlobalCount()<=32,pathWeight:1,hotnessWeight:loopWeight(0)};o.done=false;o.memorySeen=false;o.controlSeen=false
+@@ -58 +58 @@
+- o.numeric=wasm.InlineNumericHintState{PrevOp:&o.state.prevOp,PrevPrevOp:&o.state.prevPrevOp,PrevIndex:&o.state.prevIndex,PrevPrevIndex:&o.state.prevPrevIndex,ImmediateFreeOps:&o.scanner.h.immediateFreeOps,CountMask:immediateFreeOpCountMask,CountLimit:defaultStackArenaCap,ReductionMask:streamingReductionHintMask,EnableLocal:eventOK,LocalScores:o.scanner.h.localScore,LocalLastGet:o.scanner.h.localLastGet,NLocals:o.scanner.nLocals,Depth:&o.state.depth,HotnessWeight:&o.state.hotnessWeight,EntrySeen:&o.scanner.entrySeen,EntryInitialized:&o.scanner.h.entryInitialized,EntryPrefix:&o.scanner.entryPrefix,LoadDefinedFlag:localScoreLoadDefined,EntryInitializedFlag:localScoreEntryInitialized,HotnessMask:localScoreHotnessMask,LocalEventCount:eventCount,LocalEventLimit:eventLimit,LocalEventOverflow:eventOverflow,LoopDepth:&o.state.loopDepth,CollectLoopConsts:&o.scanner.collectLoopIntConsts,EnableMemory:true,MemorySeen:&o.memorySeen,MemoryOps:&o.scanner.h.memOps,MemoryCountMask:memOpCountMask,Bounds4Mask:bounds4OpMask,LoopMemoryMask:loopMemoryMask,MemoryCountBits:memOpCountBits,ParamAddressSeen:&o.scanner.h.paramAddressSeen,ParamAddressReuseFlag:localScoreParamAddressReuse}
++ o.numeric=wasm.InlineNumericHintState{PrevOp:&o.state.prevOp,PrevPrevOp:&o.state.prevPrevOp,PrevIndex:&o.state.prevIndex,PrevPrevIndex:&o.state.prevPrevIndex,ImmediateFreeOps:&o.scanner.h.immediateFreeOps,CountMask:immediateFreeOpCountMask,CountLimit:defaultStackArenaCap,ReductionMask:streamingReductionHintMask,EnableLocal:eventOK,LocalScores:o.scanner.h.localScore,LocalLastGet:o.scanner.h.localLastGet,NLocals:o.scanner.nLocals,Depth:&o.state.depth,HotnessWeight:&o.state.hotnessWeight,EntrySeen:&o.scanner.entrySeen,EntryInitialized:&o.scanner.h.entryInitialized,EntryPrefix:&o.scanner.entryPrefix,LoadDefinedFlag:localScoreLoadDefined,EntryInitializedFlag:localScoreEntryInitialized,HotnessMask:localScoreHotnessMask,LocalEventCount:eventCount,LocalEventLimit:eventLimit,LocalEventOverflow:eventOverflow,LoopDepth:&o.state.loopDepth,CollectLoopConsts:&o.scanner.collectLoopIntConsts,EnableControl:eventOK,ControlSeen:&o.controlSeen,EnableMemory:true,MemorySeen:&o.memorySeen,MemoryOps:&o.scanner.h.memOps,MemoryCountMask:memOpCountMask,Bounds4Mask:bounds4OpMask,LoopMemoryMask:loopMemoryMask,MemoryCountBits:memOpCountBits,ParamAddressSeen:&o.scanner.h.paramAddressSeen,ParamAddressReuseFlag:localScoreParamAddressReuse}
+@@ -67,0 +68 @@
++ if o.controlSeen {o.scanner.h.flags.set(hintHasControlFlow)}

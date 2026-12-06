@@ -83,6 +83,19 @@ incremental prototype remains unqualified for arbitrary modules, images,
 metadata and execution. Patch and samples are `branch-fast-path.patch` and
 `/tmp/wago-fused-branch-148.jsonl`.
 
+An additional variant updates `br` and `br_if` hints inside the validator's
+scalar run, including count-only local boundary events, and delays the control
+flag update until the next run boundary. Packed hints matched across all 148
+artifacts. A same-binary 15-pair public screen measured enabled/disabled
+geometric ratios of 1.0093 compile and 1.0054 peak RSS. A separate direct
+comparison against the preceding fused binary measured 1.0044 compile and
+0.9953 RSS, so the separate screens do not establish an improvement. Native
+byte counts matched, but images, effects at traps, detailed event mode and
+execution were not qualified. This experimental change depends on the earlier
+constant and branch patches. Its incremental patch and raw samples are
+`inline-branch.patch`, `/tmp/wago-fused-inline-branch-148.jsonl`, and
+`/tmp/wago-fused-inline-vs-branch-148.jsonl`.
+
 Recreate the overlay without modifying a checkout:
 
 ```sh
