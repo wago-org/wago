@@ -426,3 +426,17 @@ geometric mean by 441%. The timing excludes the advice setup itself. This
 intrusive process-wide intervention is not a viable compiler optimization and
 was not shipped; it also does not reach the RSS target. Raw samples are
 `linux-arm64-random-exec-148.jsonl`.
+
+### Linux CPU profile
+
+The Darwin PCRE2 profile above is not representative of the Linux hot path.
+A separate Linux ARM64 Go 1.27.1 CPU profile of 1,000 public-path compiles of
+the recorded PCRE2 artifact, with one worker and `GOMAXPROCS=1`, attributed
+10.9% of samples to function-hint scanning, 5.8% to function validation, and
+81.7% cumulatively to function compilation. The latter includes 72.2% in the
+body loop and 5.8% in peephole finalization. The former totals overlap their
+children; these are sample proportions, not additive stage timings. Indexed
+reuse validation accounted for 2.6% cumulatively. Native word stores accounted
+for only 1.6% flat here, unlike the Darwin profile. Repeated compiles in one
+process are a hotspot guide, not a cold-latency measurement. The profile is
+`linux-pcre-compile.cpu` in the evidence directory.
