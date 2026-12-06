@@ -3466,3 +3466,10 @@ steady-execution result. Captures are `/tmp/wago-split-source-v-main-first-call/
 `/tmp/wago-split-source-v-branch-first-call-focus/`. The runner was adapted
 from the steady cohort driver solely to request the adapter's first-call
 scenario and is `/tmp/wago-first-call-runner.py`.
+A same-binary first-call control then ran the identical main executable in
+both roles, with 60 launches and 60 samples. It reported a Fibonacci ratio of
+1.9151 [1.1724, 2.8786] despite identical binaries. The harness averages
+per-launch ratios, and this nanosecond-scale result is too unstable to support
+the apparent Fibonacci regression above. The same-binary integer-square-root
+control was 0.9997 [0.9923, 1.0069]; it does not explain the separate 1.0168
+candidate/main observation. Raw control: `/tmp/wago-first-call-self-control/`.
