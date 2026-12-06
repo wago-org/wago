@@ -557,3 +557,14 @@ particular outliers, not every possible workload regression. Host load was
 immediate later power check reported AC. The capture is not an idle-host
 qualification. Raw evidence is `register-vs-main-148.jsonl`,
 `register-rewind-exec/`, and `register-rewind-outliers/`.
+
+An ARM64 loop-lookahead experiment reused a compact local-write summary from a
+call-free wrapper scan when lowering its immediately nested loop. Loops needing
+scoped-constant or richer call proofs retained the original scan. Focused
+control and live-through-local tests passed, and code-generation diagnostics
+showed three reused scans in PCRE2. Nine paired Darwin cohort samples were
+0.2% slower in compile geometric mean and 0.4% higher in peak-RSS geometric
+mean. The extra function state and bookkeeping were not justified by this
+coverage, so the prototype was discarded without full correctness or native
+image qualification. Captures are `shared-loop-scan-148.jsonl` and
+`wago-shared-loop-pcre.{out,err}`.
