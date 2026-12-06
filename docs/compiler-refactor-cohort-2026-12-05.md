@@ -1584,3 +1584,16 @@ other modules, but enlarging this cache cannot explain the named cohort's
 performance gap. The driver and output are `/tmp/wago-type-cache-census.go`
 and `/tmp/wago-type-cache-census.txt`; the shared host lock covered the build
 and census.
+
+### Current PCRE2 allocation refresh
+
+A fresh Go 1.27.1 Darwin ARM64 `MemProfileRate=1` capture of one public PCRE2
+compile on branch `966c8f96c`, `GOMAXPROCS=1` and one worker, reported 659.56
+KiB total profiled allocation including the 304 KiB input read. The largest
+compiler sites were validator control frames (47.53 KiB), backend control
+frames (42.05 KiB), backend merge records (37.62 KiB), and merge overflow
+sidecars (20.31 KiB). This matches the prior order of magnitude after the merge
+scratch changes. Allocation profiling perturbs execution, omits mapped memory,
+and does not measure peak RSS; it cannot explain the multi-MiB process gap.
+The shared lock covered the build and capture. Raw profile:
+`/tmp/wago-current-pcre-alloc.pprof`.
