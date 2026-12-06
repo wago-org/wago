@@ -3898,3 +3898,20 @@ churn or materially advanced the targets. The shared lock covered builds and
 captures. Coverage, overlays, samples, summaries and audits are under
 `/tmp/wago-common-coverage/`, `/tmp/wago-common-{148,140}.json`, and
 `/tmp/wago-common-{148,140}-screen*`.
+
+### Repeated-store indirect scan reuse (discarded)
+
+A temporary ARM64 overlay omitted the repeated-store pass's indirect-branch
+scan when native compaction was disabled, relying on the finalizer's earlier
+scan, which returns upon finding an indirect branch. Compaction retained the
+original scan. This was a performance screen, not a completed proof that every
+intervening rewrite preserves the absence of indirect branches. Fifteen paired
+fresh-process samples across the 148 hash-verified artifacts measured a 0.9974
+candidate/control geometric compile ratio and a 1.0023 peak-RSS ratio; native
+image sizes matched. Exact native bytes and execution were not qualified. The
+machine was on AC power, with a VM and other processes active. Given the small,
+mixed result, the overlay was discarded without correctness qualification. The
+shared host lock covered build and capture. Raw samples and overlay are
+`/tmp/wago-finalizer-reuse-indirect-148.jsonl` and
+`/tmp/wago-finalizer-reuse-indirect.json`; the candidate revision label names
+its parent plus an overlay, not an exact committed tree.
