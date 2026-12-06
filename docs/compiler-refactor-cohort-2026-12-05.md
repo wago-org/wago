@@ -2150,3 +2150,17 @@ during preparation, so the timing result may include interference. The
 prototype was discarded because it did not materially improve the combined
 targets. The shared host lock covered the build, tests and capture; the host
 reported AC power. Raw samples: `/tmp/wago-common-vector-148.jsonl`.
+
+### Native preflight predicate ordering (discarded)
+
+An ARM64 prototype moved native instruction mask checks ahead of function-level
+eligibility checks for five existing finalizer candidate screens, without
+changing their recipes. ARM64 backend and public runtime suites passed. Two
+15-pair fresh-process comparisons over the 148 hash-verified artifacts, Go
+1.27.1, one worker and `GOMAXPROCS=1`, measured candidate/control geometric
+compile ratios of 0.9969 and 0.9995, and peak-RSS ratios of 1.0005 and 0.9999.
+Native sizes matched; byte hashes and execution were not separately checked.
+The repeat did not support a meaningful gain, so the prototype was discarded.
+The shared host lock covered build, tests and captures. A virtual machine was
+using CPU after the repeat, and the host reported AC power. Raw samples:
+`/tmp/wago-mask-first{,-repeat}-148.jsonl`.
