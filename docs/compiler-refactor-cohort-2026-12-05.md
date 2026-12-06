@@ -2404,3 +2404,33 @@ hashes, all rewrite combinations and execution were not separately qualified.
 The prototype was discarded because the bookkeeping did not pay for itself.
 The shared host lock covered build, tests and capture. Raw samples:
 `/tmp/wago-finalizer-shared-branches-148.jsonl`.
+
+### Bounded boolean-lineage scan
+
+The ARM64 finalizer records the last possible boolean-lineage consumer during
+its existing instruction scan. It limits the subsequent lineage scan when
+earlier rewrites cannot have created or moved a consumer, and otherwise keeps
+the full scan. Deadness checks still see the entire function. An instrumented
+diagnostic found this path in 15 of 148 workloads, skipping 2,800 native words
+across 22 functions; instrumentation is not a performance measurement.
+
+Two 15-pair fresh-process comparisons against the preceding branch produced
+geometric candidate/control compile ratios of 0.9961 and 0.9897, and RSS ratios
+of 0.9994 and 0.9992. These small differences are noisy. In a separate 15-pair
+comparison against exact main `266b67c7b947b363c04802c3500a10646dd22984`,
+compile and peak-RSS ratios were 0.9889 and 1.0020; mean workload-median RSS
+was 6.91 MiB for main and 6.93 MiB for this candidate. The overall goals remain
+unmet. All 148 native image hashes plus two giant-body cases matched the
+preceding branch; the direct main comparison also matched native sizes.
+
+All 148 execution oracles passed in five paired launches of nine samples;
+candidate/control time ratios were 1.0040 geometrically and 1.0063
+arithmetically. Twelve initially slow or noisy workloads were repeated for 30
+launches of 30 samples, and each confidence interval included parity. ARM64
+backend, public runtime, register-check and focused lineage tests passed.
+TinyGo 0.41.1 with Go 1.25.8 built and compiled the tiny fixture. Tests and
+captures used the shared host lock. Compile captures are
+`/tmp/wago-lineage-shared-tail{,-repeat}-148.jsonl` and
+`/tmp/wago-lineage-tail-v-main-final-148.jsonl`; execution captures are
+`/tmp/wago-lineage-shared-tail-exec-run/` and
+`/tmp/wago-lineage-shared-tail-exec-repeat/`.

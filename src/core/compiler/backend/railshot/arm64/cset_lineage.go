@@ -109,6 +109,10 @@ func csetLineageSetDead(b []byte, set, cmp, sel, n int, reg uint32) bool {
 // only exact W/X MOV copies propagate them. The pass adds no function metadata
 // and caps both function size and producer-to-consumer distance.
 func (f *fn) foldCsetLineage(b []byte, n, firstSet int, targets []uint64, entries ...int) {
+	f.foldCsetLineageUntil(b, n, firstSet, n-4, targets, entries...)
+}
+
+func (f *fn) foldCsetLineageUntil(b []byte, n, firstSet, lastCandidate int, targets []uint64, entries ...int) {
 	if !f.opt(optCsetLineage) || n > csetLineageFunctionLimit || f.opaqueFragments || f.moduleEH || len(f.customInstructions) != 0 {
 		return
 	}
@@ -128,7 +132,7 @@ func (f *fn) foldCsetLineage(b []byte, n, firstSet int, targets []uint64, entrie
 	// Earlier producers cannot pass the 128-byte distance bound at any
 	// consumer after the first CSET. Start with unknown facts at that bound.
 	start := max(0, firstSet-128)
-	for pc := start; pc+4 <= n; pc += 4 {
+	for pc := start; pc <= lastCandidate && pc+4 <= n; pc += 4 {
 		if branchTargeted(boundaries[:], pc) {
 			epoch++
 			producer = -1

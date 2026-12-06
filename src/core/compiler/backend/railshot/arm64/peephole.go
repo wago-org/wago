@@ -90,6 +90,7 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 	lineageEligible := f.opt(optCsetLineage) && n <= csetLineageFunctionLimit && !f.opaqueFragments && !f.moduleEH && len(f.customInstructions) == 0
 	lineageCandidate := false
 	firstLineageSet := -1
+	lastLineageCandidate := -1
 	scratchReloadEligible := f.opt(optRepeatedStoreRegion) && f.hasLoop && !f.threadedMemory0 && !f.moduleEH && !f.loopInterruptible() && !f.opaqueFragments && !profileEnabled && len(f.customInstructions) == 0
 	var scratchReloadSites [64]uint32
 	scratchReloadN := 0
@@ -154,15 +155,15 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 			addressEligible = false
 		}
 		if lineageEligible {
-			// No boolean lineage can precede its first CSET. Stop all
-			// preflight work once a subsequent consumer pair is present.
+			// No boolean lineage can precede its first CSET. Record the last
+			// possible consumer while the native stream is already being read.
 			if firstLineageSet < 0 {
 				if w&0x7fff0fe0 == 0x1a9f07e0 {
 					firstLineageSet = pc
 				}
-			} else if pc+8 <= n && csetLineagePair(w, rdWord(b, pc+4)) {
+			} else if w & ^uint32(31<<5) == 0x7100001f && pc+8 <= n && csetLineagePair(w, rdWord(b, pc+4)) {
 				lineageCandidate = true
-				lineageEligible = false
+				lastLineageCandidate = pc
 			}
 		}
 		if !compact && isIndirectBranch(w) {
@@ -265,7 +266,14 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 		f.foldGuardedBooleanXors(b, n, targets, entryOffsets...)
 	}
 	if lineageCandidate && firstLineageSet >= 0 {
-		f.foldCsetLineage(b, n, firstLineageSet, targets, entryOffsets...)
+		last := n - 4
+		// Earlier rewrites can introduce or move candidate words. Preserve
+		// the full scan whenever any such rewrite might have occurred.
+		if !branchPairCandidate && !threadCandidate && sc.singleBitTestN == 0 && multiplyCompareN == 0 &&
+			!exitCompareCandidate && !testCompareCandidate && !guardedCandidate {
+			last = lastLineageCandidate
+		}
+		f.foldCsetLineageUntil(b, n, firstLineageSet, last, targets, entryOffsets...)
 	}
 	// Reuse proofs must see scratch-register writes introduced by every earlier
 	// fold, including guarded tests that materialize their result in X16.
