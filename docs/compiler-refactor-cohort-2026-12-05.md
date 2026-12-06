@@ -2769,3 +2769,32 @@ shortcut was discarded without claiming a reliable regression. The shared host
 lock covered builds, tests and capture. Patch, samples and interference audit:
 `/tmp/wago-finalizer-load.patch`, `/tmp/wago-finalizer-load-148.jsonl`, and
 `/tmp/wago-finalizer-load-audit.txt`.
+
+### Interleaved validation and ARM64 hint collection (discarded)
+
+A serial prototype invoked the existing hint scanner immediately after each
+function validated, retaining the module-wide call, global, and local
+summaries needed before native emission. The summaries were private until all
+functions validated; parallel validation, profiling, changed policy and
+memory-grow call collection used the existing fallback. This changed the
+scheduling of two existing body walks; it did not fuse their instruction
+decoding or eliminate either walk. Validator, ARM64 backend and public runtime
+suites passed, and interleaved summaries matched ordinary serial summaries for
+the CoreMark and json-as SIMD fixtures. Late-invalid-body handling was tested
+at the validation observer boundary.
+
+The collector refactor alone measured candidate/control geometric ratios of
+1.0169 compile and 1.0124 peak RSS in 15 paired fresh-process samples across
+148 hash-verified artifacts. The integrated prototype measured 1.0184 compile
+and 1.0005 RSS in a separate 15-pair run. Native sizes matched in both; exact
+image hashes, full execution, arbitrary invalid modules, all policy fallbacks,
+and cross-architecture builds were not separately qualified. A virtual machine
+was active during both captures, so small timing differences are uncertain.
+The approach showed no benefit and was discarded; a useful next design needs
+to share decoded instruction work rather than simply interleave two scans.
+The shared host lock covered builds, tests and captures. Samples, audits,
+tracked-file patch and prototype wrapper files are
+`/tmp/wago-hint-{walk,interleaved}-148.jsonl`,
+`/tmp/wago-hint-{walk,interleaved}-audit.txt`,
+`/tmp/wago-hint-interleaved.patch`, and
+`/tmp/wago-validation-hints-{arm64,other}.go`.
