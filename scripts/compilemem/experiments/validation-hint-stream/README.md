@@ -96,6 +96,17 @@ constant and branch patches. Its incremental patch and raw samples are
 `inline-branch.patch`, `/tmp/wago-fused-inline-branch-148.jsonl`, and
 `/tmp/wago-fused-inline-vs-branch-148.jsonl`.
 
+An experimental follow-up moved ordinary void block entry and matching block
+end updates into the validator scalar run, sharing bounded parent state and
+falling back beyond that bound. All 148 packed-hint comparisons matched. A
+15-pair same-binary public screen gave enabled/disabled geometric ratios of
+1.0173 compile and 1.0081 peak RSS, with matching native byte counts. The
+variant increases coupling between validator and backend state and is not a
+production candidate on this evidence; arbitrary nesting, malformed inputs,
+metadata, native hashes and execution were not qualified. The incremental
+patch and samples are `inline-block.patch` and
+`/tmp/wago-fused-inline-block-148.jsonl`.
+
 Recreate the overlay without modifying a checkout:
 
 ```sh
