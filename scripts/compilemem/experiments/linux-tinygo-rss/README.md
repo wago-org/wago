@@ -1,7 +1,7 @@
-# Linux ARM64 TinyGo RSS comparison
+# Linux ARM64 compile RSS comparison
 
-This is a compile-only diagnostic for TinyGo binaries. It is separate from the
-standard-Go Darwin baseline and from instantiate, guest and steady-execution
+This is a compile-only diagnostic for standard Go and TinyGo binaries. It is
+separate from the standard-Go Darwin baseline and from instantiate, guest and steady-execution
 measurements. The C launcher is measurement tooling only; Wago and its
 compiler remain Go. A compiled caller reads one artifact, times public `Compile`
 with one function worker, records its Linux `VmHWM` before and after closing
@@ -27,9 +27,10 @@ that `getrusage` can include a launcher's pre-exec peak. The historical sealed
 bundle and collector trace were not available here, so this does **not** prove
 why that report was constant or reconstruct its true RSS.
 
-To reproduce, build both binaries from the same caller with identical TinyGo,
-Go and target settings, one against the exact main source and one against the
-candidate source. For example, on the host used for this capture, with each
+To reproduce, build both binaries from the same caller with identical toolchain
+and target settings, one against the exact main source and one against the
+candidate source. Use `caller.go.txt` for TinyGo and `caller-stdgo.go.txt`
+for standard Go; the latter writes its report explicitly to stdout. For example, on the host used for this capture, with each
 checkout as the working directory:
 
 ```sh
@@ -43,6 +44,7 @@ python3 scripts/compilemem/experiments/linux-tinygo-rss/compare.py \
   --baseline-revision MAIN_SHA --candidate-revision CANDIDATE_SHA \
   --launcher /tmp/rss-launcher --manifest /path/to/manifest.json \
   --root / --output /tmp/paired.jsonl --pairs 15
+# Add --reverse-order for an independent repeat with the opposite launch order.
 python3 scripts/compilemem/summarize-darwin.py \
   --manifest /path/to/manifest.json --pairs 15 /tmp/paired.jsonl
 ```
@@ -94,3 +96,41 @@ Raw and normalized samples, checked summary, and outlier repeat are
 `/tmp/wago-tinygo-main-after-close-normalized-173.jsonl`,
 `/tmp/wago-tinygo-main-after-close-173-summary.json`, and
 `/tmp/wago-tinygo-large-repeat-v2.jsonl`.
+
+## Standard Go Linux ARM64 comparison
+
+On the same reconstructed 173 IDs, two batches of 15 alternating fresh-process
+pairs used standard Go 1.25.8, Linux ARM64 in Docker, `GOMAXPROCS=1` and one
+function worker. The second batch reversed initial launch order. Main was
+`266b67c7b947b363c04802c3500a10646dd22984` and candidate production source was
+`c5aa49b0f`. The same public compile caller and post-close RSS method were used
+for both binaries. It writes its report to stdout so the launcher also works
+with standard Go; this caller differs from the TinyGo capture above.
+
+| Batch | Compile candidate/main | RSS candidate/main | Mean main / candidate RSS |
+| --- | ---: | ---: | ---: |
+| First | 0.8405 geometric; 0.8486 arithmetic mean ratio | 0.9346 geometric; 0.9354 arithmetic mean ratio | 6.43 / 6.01 MiB |
+| Reversed order | 0.8526 geometric; 0.8595 arithmetic mean ratio | 0.9337 geometric; 0.9338 arithmetic mean ratio | 6.65 / 6.21 MiB |
+
+Absolute times and RSS shifted across batches; the host was not isolated from
+a VM and other activity. Across the two batches, candidate/main compile ratios
+were 0.781/0.712 for tiny-add, 0.982/0.943 for CoreMark, 0.981/0.951 for
+yyjson, and 0.937/0.966 for PCRE2. Native sizes matched on all 173 workloads.
+Separately built Linux ARM64 Go 1.25.8 image probes produced identical native
+bytes and selected published metadata for all 173 workloads in both default
+and explicit bounds modes (346 comparisons). This does not establish full
+execution or result-oracle parity for that toolchain; the existing 173-contract
+oracle screens were on Darwin standard Go. Local artifact hashes do not prove
+identity with the historical report.
+
+The measured caller SHA-256 was
+`82004890b015615d1fbabe3916424f08fbf5eca8f524ee5058ce0edcae2d39d4`.
+Main and candidate probe hashes were
+`708ccf013845845e8a0a3b3603f45d20d02695323bb581abf03a230c0c03ff1f` and
+`f89d0ea6bb244cce795e3a98a4632b53569a09e7b913eb316c38b571c2a3647c`.
+The launcher records the maximum of pre-close `VmHWM`, post-close `VmHWM`, and
+its own `wait4` result; no full guarantee is made about allocations after the
+last status read. The host lock covered builds and captures. Raw samples and
+summaries are `/tmp/wago-go125-linux-main{,-repeat}-173.jsonl` and adjacent
+`-summary.json` files; image comparison is
+`/tmp/wago-go125-linux-image-candidate-parity-173.json`.

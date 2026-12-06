@@ -1,0 +1,60 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+package main
+
+import (
+	wago "github.com/wago-org/wago"
+	"os"
+	"runtime"
+	"strconv"
+	"time"
+)
+
+func number(path, key string) int64 {
+	b, e := os.ReadFile(path)
+	if e != nil {
+		panic(e)
+	}
+	for i := 0; i+len(key) < len(b); i++ {
+		if (i == 0 || b[i-1] == '\n') && string(b[i:i+len(key)]) == key {
+			i += len(key)
+			for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
+				i++
+			}
+			var n int64
+			for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+				n = n*10 + int64(b[i]-'0')
+				i++
+			}
+			return n
+		}
+	}
+	panic("metric missing")
+}
+func main() {
+	b, e := os.ReadFile(os.Args[1])
+	if e != nil {
+		panic(e)
+	}
+	cfg := wago.NewRuntimeConfig().WithFunctionWorkers(1)
+	t := time.Now()
+	c, e := wago.Compile(cfg, b)
+	elapsed := time.Since(t).Nanoseconds()
+	if e != nil {
+		panic(e)
+	}
+	rss := number("/proc/self/smaps_rollup", "Rss:")
+	peak := number("/proc/self/status", "VmHWM:")
+	size := c.CodeSize()
+	runtime.KeepAlive(c)
+	if e = c.Close(); e != nil {
+		panic(e)
+	}
+	finalPeak := number("/proc/self/status", "VmHWM:")
+	_, _ = os.Stdout.WriteString(strconv.FormatInt(elapsed, 10) + " " + strconv.FormatInt(rss, 10) + " " + strconv.FormatInt(peak, 10) + " " + strconv.FormatInt(finalPeak, 10) + " " + strconv.Itoa(size) + "\n")
+}

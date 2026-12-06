@@ -22,6 +22,7 @@ p.add_argument('--manifest', required=True, type=Path)
 p.add_argument('--root', type=Path, default=Path.cwd())
 p.add_argument('--output', required=True, type=Path)
 p.add_argument('--pairs', type=int, default=15)
+p.add_argument('--reverse-order', action='store_true', help='reverse the initial variant order for a repeat')
 a = p.parse_args()
 if a.pairs < 1:
     p.error('pairs must be positive')
@@ -39,7 +40,7 @@ with a.output.open('x') as output:
         if sha(path) != work['sha256']:
             raise ValueError('artifact hash mismatch: ' + work['id'])
         for pair in range(a.pairs):
-            order = ('baseline', 'candidate') if (index + pair) % 2 == 0 else ('candidate', 'baseline')
+            order = ('baseline', 'candidate') if ((index + pair) % 2 == 0) != a.reverse_order else ('candidate', 'baseline')
             for variant in order:
                 result = subprocess.run([str(launcher), str(binaries[variant]), str(path)],
                                         env=env, capture_output=True, text=True, check=True, timeout=120)

@@ -4631,3 +4631,25 @@ trace were unavailable. See `scripts/compilemem/experiments/linux-tinygo-rss`
 for the reproducible tooling, limitations, selected workload repeats and data
 paths. The host was not isolated; the local hashes do not prove historical
 artifact identity. Shared host locking covered builds and measurement.
+
+### Standard Go Linux ARM64 exact-main comparison
+
+Using the small Linux RSS launcher described in
+`scripts/compilemem/experiments/linux-tinygo-rss`, two batches of 15 paired
+fresh-process public compiles per reconstructed workload compared exact main
+`266b67c7b947b363c04802c3500a10646dd22984` with branch production source
+`c5aa49b0f`. Both used standard Go 1.25.8, Linux ARM64 in Docker,
+`GOMAXPROCS=1`, one worker and identical caller source. The second batch
+reversed launch order. Candidate/main compile geometric ratios were 0.8405
+and 0.8526; RSS geometric ratios were 0.9346 and 0.9337. Mean workload-median
+RSS was 6.43 versus 6.01 MiB in the first batch and 6.65 versus 6.21 MiB in
+the repeat. These still miss the requested 30% compile and 31% RSS reductions.
+
+Native byte counts matched in both batches. Separate Linux ARM64 Go 1.25.8
+probes matched exact native images and selected published metadata for all 173
+workloads under both default and explicit bounds (346 comparisons). This does
+not establish full Linux execution or result-oracle parity. The local artifact
+hashes are verified but do not establish identity to the historical report;
+the host was not isolated, and absolute measurements shifted between batches.
+The host lock covered builds and captures. Method, outliers and raw paths are
+in the experiment README.
