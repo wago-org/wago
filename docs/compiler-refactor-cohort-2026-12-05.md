@@ -3485,3 +3485,37 @@ Go floor. It shows that meeting 31% below the measured main mean of about
 scratch for this caller. The VM and other processes remained active. Raw data,
 probe and audit are `/tmp/wago-split-source-floor-148.jsonl`,
 `/tmp/wago-split-source-floor`, and `/tmp/wago-split-source-floor-audit.txt`.
+
+### Startup coverage and heap attribution diagnostics
+
+A temporary Go coverage build of the pre-compile probe reached 46 Wago
+functions for tiny-add before calling `Compile`, including 21 in the
+optimization catalog, 13 in the public runtime package, and six in the ARM64
+backend. Coverage instrumentation changes the executable and neither function
+counts nor reachability measure RSS. An overlay moved 21 reached optimization
+functions and 11 non-`init` runtime functions into per-source early companion
+files, retaining build constraints. Fifteen paired fresh-process samples of the
+148 artifacts against the current source measured compile and RSS geometric
+ratios of 1.0090 and 1.0006. Separate nine-pair screenings gave 1.0037 and
+0.9975 for optimization alone, and 1.0132 and 0.9993 for runtime alone. Native
+image sizes matched; exact bytes and execution were not qualified. The small
+mixed differences, possible interference, and source churn do not support
+retaining these layouts. Coverage output, overlays, captures and audits are
+`/tmp/wago-floor-cov-func.txt`, `/tmp/wago-floor-{layout,optimization,runtime}.json`,
+`/tmp/wago-floor-{layout,optimization,runtime}-148.jsonl` and corresponding
+audit files.
+
+A separate instrumented tiny-add startup probe used Go 1.27.1 with
+`GODEBUG=memprofilerate=1` and profiled before compiling, after reading the
+artifact and constructing its runtime config. Before a forced GC it reported
+110,336 bytes `HeapAlloc`, 598,016 `HeapInuse`, 196,608 `StackInuse`, and
+337 allocations. Its post-GC profile attributed 83,704 live bytes in total,
+including 18,432 flat bytes to catalog construction and 6,616 flat bytes to
+the default optimization snapshot. Profiling, the extra imports and forced GC
+change process behavior and layout; heap bytes, reserved heap, resident pages,
+and peak RSS are different metrics. This single diagnostic does not establish
+the savings of removing any code, but it indicates that live application heap
+alone is much smaller than the observed multi-MiB process footprint. The
+shared lock covered the build and diagnostic run. Sources and output are
+`/tmp/wago-startup-heap.go`, `/tmp/wago-startup-memstats.json`,
+`/tmp/wago-startup-heap.pprof`, and `/tmp/wago-startup-{heap,alloc}-top.txt`.
