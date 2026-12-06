@@ -568,3 +568,17 @@ mean. The extra function state and bookkeeping were not justified by this
 coverage, so the prototype was discarded without full correctness or native
 image qualification. Captures are `shared-loop-scan-148.jsonl` and
 `wago-shared-loop-pcre.{out,err}`.
+
+An ARM64 hint experiment removed ordinary-build count-only local-event
+collection: the count only reserved space for the later interval-event scan,
+while detailed diagnostics retained the full event tape. A bounded body-size
+estimate reserved that later scratch instead. Focused hint and interval tests
+passed, and all 148 native images matched. Nine paired Darwin cohort samples
+without the estimate showed 1.0% lower compile geometric mean but 0.2% higher
+RSS. With the estimate, a 15-pair Darwin repeat showed 0.3% lower compile and
+unchanged RSS; nine paired Linux samples showed flat compile and a 0.6% lower
+synchronized RSS geometric mean. Forty- and 60-pair Darwin repeats showed
+tiny addition 2.5% and 2.3% slower, with PCRE2 0.4% and 0.8% faster. The
+prototype was discarded: the small, mixed changes do not justify the additional
+scratch-sizing policy. This was not fully correctness-qualified. Raw captures
+are `event-count{,-v2,-linux}-148.jsonl` and `wago-event-key-repeat{,-2}.jsonl`.
