@@ -522,3 +522,14 @@ tests, and targeted register-check tests passed. A TinyGo 0.41.1 build using
 Go 1.25.8 compiled the tiny fixture. Raw captures are
 `wago-register-rewind-{giant,148}.jsonl`, `wago-register-native-parity.json`,
 and `wago-register-ledger-{before,after}.*`.
+
+An experiment extended the existing bounded integer run to route `local.get`
+and integer constants through their ordinary lowering without returning to the
+outer driver for each opcode. It stopped for instrumentation, active interval
+control, effects, control flow, and pending arena rewind. Focused backend tests
+passed, but seven paired Darwin samples showed a flat compile geometric mean
+(-0.1%) and a 0.6% higher RSS geometric mean. Five paired Linux ARM64 samples
+showed a 0.4% higher compile geometric mean and a 1.3% lower synchronized RSS
+geometric mean. With no demonstrated compile gain, the prototype was discarded
+before native-image and full correctness qualification. Captures are
+`plainrun-{darwin,linux}-148.jsonl`.
