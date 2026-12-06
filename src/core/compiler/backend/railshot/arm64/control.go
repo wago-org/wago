@@ -128,13 +128,24 @@ func (fr *ctrlFrame) set(flag ctrlFlags, enabled bool) {
 // merge pinned locals, track GC roots, patch branches, hoist/pin loops, or defer cold edges.
 // Keeping it in compact scratch removes pointer-rich fields from ordinary frames.
 type ctrlFrameMerge struct {
-	ends         []uint32 // overflow after two inline packed forward-end sites
 	branchState  packedLocStates
 	entryState   packedLocStates
 	loopSetStart uint32 // loop: modified-local range; other frames: first packed end site
 	loopSetMeta  uint32 // loop: count/known/counted-counter; other frames: second packed end site
-	coldEdges    []coldEdge
-	eh           *ctrlFrameEH
+	extra        *ctrlFrameMergeExtra
+}
+
+type ctrlFrameMergeExtra struct {
+	ends      []uint32 // overflow after two inline packed forward-end sites
+	coldEdges []coldEdge
+	eh        *ctrlFrameEH
+}
+
+func (m *ctrlFrameMerge) ensureExtra() *ctrlFrameMergeExtra {
+	if m.extra == nil {
+		m.extra = new(ctrlFrameMergeExtra)
+	}
+	return m.extra
 }
 
 // ctrlFrameRoots is allocated as a depth-parallel sidecar only when exact GC
@@ -473,14 +484,14 @@ type ctrlFrameEH struct {
 }
 
 func (f *fn) frameEH(fr *ctrlFrame) *ctrlFrameEH {
-	if cold := f.ctrlMerge(fr); cold != nil {
-		return cold.eh
+	if cold := f.ctrlMerge(fr); cold != nil && cold.extra != nil {
+		return cold.extra.eh
 	}
 	return nil
 }
 
 func (f *fn) ensureFrameEH(fr *ctrlFrame) *ctrlFrameEH {
-	cold := f.ensureCtrlMerge(fr)
+	cold := f.ensureCtrlMerge(fr).ensureExtra()
 	if cold.eh == nil {
 		cold.eh = new(ctrlFrameEH)
 	}
@@ -532,7 +543,12 @@ func (f *fn) releaseCtrlMerge(fr *ctrlFrame) {
 	}
 	sc := f.scratchState()
 	merge := &sc.ctrlMerges[fr.mergeIndex-1]
+	extra := merge.extra
+	if extra != nil {
+		*extra = ctrlFrameMergeExtra{}
+	}
 	*merge = ctrlFrameMerge{}
+	merge.extra = extra
 	if int(fr.mergeIndex) <= len(sc.ctrlRoots) {
 		sc.ctrlRoots[fr.mergeIndex-1] = ctrlFrameRoots{}
 	}
@@ -696,13 +712,16 @@ func (f *fn) appendFrameEnd(fr *ctrlFrame, site int, conditional bool) {
 		cold.loopSetMeta = packed
 		return
 	}
-	f.appendEndSite(&cold.ends, packed)
+	f.appendEndSite(&cold.ensureExtra().ends, packed)
 }
 
 func (f *fn) frameEndSites(fr *ctrlFrame) (uint32, uint32, []uint32) {
 	if fr.kind != cfLoop {
 		if cold := f.ctrlMerge(fr); cold != nil {
-			return cold.loopSetStart, cold.loopSetMeta, cold.ends
+			if cold.extra != nil {
+				return cold.loopSetStart, cold.loopSetMeta, cold.extra.ends
+			}
+			return cold.loopSetStart, cold.loopSetMeta, nil
 		}
 	}
 	return 0, 0, nil
@@ -785,14 +804,14 @@ func loopSetsLocal(locals []uint16, index uint32) bool {
 }
 
 func (f *fn) frameColdEdges(fr *ctrlFrame) []coldEdge {
-	if cold := f.ctrlMerge(fr); cold != nil {
-		return cold.coldEdges
+	if cold := f.ctrlMerge(fr); cold != nil && cold.extra != nil {
+		return cold.extra.coldEdges
 	}
 	return nil
 }
 
 func (f *fn) appendFrameColdEdge(fr *ctrlFrame, edge coldEdge) {
-	cold := f.ensureCtrlMerge(fr)
+	cold := f.ensureCtrlMerge(fr).ensureExtra()
 	cold.coldEdges = append(cold.coldEdges, edge)
 }
 

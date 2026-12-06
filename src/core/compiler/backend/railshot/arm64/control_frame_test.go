@@ -15,7 +15,7 @@ func TestCtrlFrameSize(t *testing.T) {
 	if got, want := unsafe.Sizeof(ctrlFrame{}), uintptr(72); got != want {
 		t.Fatalf("ctrlFrame size = %d, want %d", got, want)
 	}
-	if got, want := unsafe.Sizeof(ctrlFrameMerge{}), uintptr(112); got != want {
+	if got, want := unsafe.Sizeof(ctrlFrameMerge{}), uintptr(64); got != want {
 		t.Fatalf("ctrlFrameMerge size = %d, want %d", got, want)
 	}
 	if got, want := unsafe.Sizeof(ctrlFrameRoots{}), uintptr(24); got != want {
@@ -183,7 +183,13 @@ func TestFrameEndSitesInlinePairArm64(t *testing.T) {
 	fr := ctrlFrame{kind: cfIf, controlSite: 99}
 	f.appendFrameEnd(&fr, 4, false)
 	f.appendFrameEnd(&fr, 12, true)
+	if f.ctrlMerge(&fr).extra != nil {
+		t.Fatal("inline end sites allocated overflow storage")
+	}
 	f.appendFrameEnd(&fr, 20, false)
+	if f.ctrlMerge(&fr).extra == nil {
+		t.Fatal("overflow end site did not allocate extra storage")
+	}
 	first, second, overflow := f.frameEndSites(&fr)
 	if first != 5 {
 		t.Fatalf("first packed end site = %#x, want %#x", first, uint32(5))
@@ -196,6 +202,11 @@ func TestFrameEndSitesInlinePairArm64(t *testing.T) {
 	}
 	if fr.controlSite != 99 {
 		t.Fatalf("if false-edge site = %d, want 99", fr.controlSite)
+	}
+	extra := f.ctrlMerge(&fr).extra
+	f.releaseCtrlMerge(&fr)
+	if got := f.ctrlMerge(&fr).extra; got != extra || got.ends != nil || got.coldEdges != nil || got.eh != nil {
+		t.Fatal("released merge did not clear and reuse its extra storage")
 	}
 }
 
