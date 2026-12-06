@@ -4293,3 +4293,22 @@ useful improvement and was discarded. The shared host lock covered the build,
 tests and capture; raw samples and summary are
 `/tmp/wago-descriptor-pointer-173.jsonl` and
 `/tmp/wago-descriptor-pointer-173-summary.json`.
+
+### Shared binary operand-shape gate (discarded)
+
+An ARM64 prototype checked once whether either operand of a deferred binary
+node was itself deferred, skipping several existing tree recognizers when
+both operands were concrete. Their ordering and the normal fallback lowering
+were retained. ARM64 backend and public runtime suites passed. In 15 and 30
+alternating fresh-process pairs over the 173 reconstructed workload IDs,
+using the identical public compile caller and Go 1.27.1 on Darwin ARM64,
+candidate/control geometric ratios were 0.9977 and 0.9964 for compile time,
+and 0.9983 and 0.9980 for peak RSS, respectively. Native image sizes matched;
+exact image bytes, execution and non-default build profiles were not separately
+qualified. The reconstructed IDs have verified local artifacts but do not
+establish historical artifact identity. Unrelated activity on the host limits
+precision. The small observed differences did not justify another hot-path
+condition, so the prototype was discarded. The shared host lock covered build,
+tests and both captures. Samples and summaries are
+`/tmp/wago-binary-shape{,-repeat}-173.jsonl` and
+`/tmp/wago-binary-shape{,-repeat}-173-summary.json`.
