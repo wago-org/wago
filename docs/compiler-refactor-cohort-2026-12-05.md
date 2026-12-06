@@ -2798,3 +2798,42 @@ tracked-file patch and prototype wrapper files are
 `/tmp/wago-hint-{walk,interleaved}-audit.txt`,
 `/tmp/wago-hint-interleaved.patch`, and
 `/tmp/wago-validation-hints-{arm64,other}.go`.
+
+### Function-local validation tape storage diagnostic
+
+A temporary serial validator probe recorded each successfully decoded public-
+path instruction into a reusable function-local, pointer-free tape. Its
+16-byte record contained source start/end, opcode and up to four raw immediate
+bytes. A second probe used an 8-byte start/raw-immediate record. Neither was a
+Valent, contained value identities, decoded all wide immediates, carried effects,
+or replaced hint or native-emission scans. Both capped recording at 16,384
+instructions per function and stopped recording beyond that limit. These are
+storage-and-recording diagnostics, not candidate compiler architectures.
+
+On 148 hash-verified artifacts the 16-byte tape retained mean and median
+capacities of 19,837 and 8,192 bytes per module; the 8-byte tape retained 9,918
+and 4,096 bytes. yyjson and PCRE2 each overflowed one function, and the
+synthetic two-giant-function module overflowed both functions, with a maximum
+of 1,400,002 observed instructions in one. Peak retained tape capacity was
+262,144 and 131,072 bytes respectively. The probe counted the public analysis-
+enabled byte validator path; these figures exclude any additional side arrays,
+SSA operands, allocator state and all workers beyond the single serial worker.
+
+Fifteen paired Darwin ARM64 fresh-process samples per artifact, Go 1.27.1,
+`GOMAXPROCS=1` and one worker, measured 16-byte candidate/control geometric
+ratios of 1.0381 compile and 1.0168 peak RSS; 8-byte ratios were 1.0338 and
+1.0164. Native sizes matched; byte hashes, execution and full opcode-level tape
+coverage were not checked. An active virtual machine was present in both runs.
+The overhead would need to be recovered by consumers before such a design could
+improve the whole path; these probes do not measure a fused consumer or set a
+fundamental lower bound. The initial diagnostic failed the validator's fixed-
+size and allocation tests; after gating recording to analysis-enabled validation,
+the targeted allocation tests, ARM64 backend and public runtime suites passed,
+but the fixed-size assertion remained intentionally incompatible. The probe was
+removed. The shared host lock covered builds, tests, captures and censuses.
+Raw samples, audits, census, patch and record variants are
+`/tmp/wago-validation-tape{,-8}-148.jsonl`,
+`/tmp/wago-validation-tape{,-8}-audit.txt`,
+`/tmp/wago-validation-tape{,-8}-census.jsonl`,
+`/tmp/wago-validation-tape.patch`, and
+`/tmp/wago-validation-tape-{16,8}.go`.
