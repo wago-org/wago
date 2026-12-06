@@ -215,3 +215,16 @@ All 148 native images matched the existing encoder, but the inconsistent timing
 did not justify the extra path, so neither variant was retained. Raw captures
 are `const-run-cohort.jsonl`, `const-run-start-cohort.jsonl`, and
 `const-run-start-repeat.jsonl`.
+
+The ARM64 operand tape currently uses pointer-free 24-byte nodes with bounded
+chunk reuse; custom pointer-bearing data lives in a sidecar. Two overlay builds
+tested mapping its scratch later (128 KiB of module bodies instead of 8 KiB on
+Darwin), and never mapping it. Heap-only measured flat compilation and 0.2%
+higher RSS across nine pairs. Delayed mapping measured 0.7% and 0.6% lower
+compile geometric means in nine- and 15-pair captures, with unchanged RSS.
+However, the repeat's 133 artifacts smaller than 8 KiB showed a 0.6% gain even
+though their policy was unchanged; the 13 artifacts between 8 and 128 KiB
+showed effectively no change. Artifact size is only an upper-bound proxy for
+body size, but this control indicates layout or measurement noise rather than
+a demonstrated arena improvement. Neither policy was retained. Raw samples
+are `arena-{heap-cohort,late-cohort,late-repeat}.jsonl`.
