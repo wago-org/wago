@@ -1684,3 +1684,17 @@ candidate/current geometric ratios of 1.0020 for compile and 1.0005 for RSS;
 native sizes matched. The overlay was discarded before native-byte and
 malformed-input qualification. Generator and samples:
 `/tmp/wago-hint-slice-run-gen.py` and `/tmp/wago-hint-slice-run-148.jsonl`.
+
+### Shared loop grammar rejection (rejected)
+
+A serial ARM64 overlay allowed the dot-loop recognizer to report when an
+unsupported opcode also proved the immediately following min-plus recognizer
+would reject the body. Other dot rejections retained the min-plus scan. Two
+15-pair fresh-process Darwin ARM64 runs across 148 artifacts, Go 1.27.1 with
+`GOMAXPROCS=1` and one worker, measured candidate/current geometric compile
+ratios of 0.9949 and 0.9972 and peak-RSS ratios of 1.0001 and 0.9998. ARM64
+backend and public API tests passed, and all 148 native-image hashes plus the
+giant fixture matched the preceding branch. The small compile movement did not
+justify coupling two recognizers' opcode grammars without further invariant
+and mutation-specific tests, so the overlay was discarded. Overlay and samples:
+`/tmp/wago-loop-grammar.json` and `/tmp/wago-loop-grammar{,-repeat}-148.jsonl`.
