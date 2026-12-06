@@ -2457,3 +2457,24 @@ earlier Linux weighted profile attributed 3.6% of samples cumulatively to it.
 The shared host lock covered build and census. The instrumentation and output
 are `/tmp/wago-address-proof-census.go` and
 `/tmp/wago-address-proof-conservative-census.txt`.
+
+### Hint-to-backend local-address handoff (discarded)
+
+A prototype computed the existing whole-function bound and alignment facts
+during the serial ARM64 hint scan and retained bounded summaries for later
+explicit-bounds lowering. It retained the existing scan as a fallback for
+parallel hinting, AST-backed bodies and functions outside the proof's limits.
+ARM64 backend and public runtime suites passed, and the native image hashes
+matched the preceding branch for all 148 explicit-bounds artifacts.
+
+Two 15-pair explicit-bounds fresh-process captures gave candidate/control
+geometric compile ratios of 0.9998 and 0.9984, with peak-RSS ratios of 0.9988
+and 0.9983. A separate 15-pair default Darwin bounds-mode capture measured
+1.0059 compile and 1.0033 RSS. These small figures are noisy, but show no
+compelling return for the added scan bookkeeping and summary storage. The
+prototype was discarded without further correctness qualification. All builds,
+tests and measurements used the shared host lock. Raw data are
+`/tmp/wago-address-handoff-{explicit,explicit-repeat,default}-148.jsonl` and
+`/tmp/wago-address-handoff-image-148.jsonl`; the exploratory changes are
+`/tmp/wago-address-handoff-prototype.patch` and
+`/tmp/wago-address-handoff-prototype.go`.
