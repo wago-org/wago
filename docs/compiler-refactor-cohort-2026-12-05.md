@@ -3205,7 +3205,7 @@ samples and audit are `/tmp/wago-no-integer-div.patch`,
 `/tmp/wago-no-integer-div-test.go`, `/tmp/wago-no-integer-div-148.jsonl`, and
 `/tmp/wago-no-integer-div-audit.txt`.
 
-### Incremental scalar-admission state
+### Incremental scalar-admission state (later reverted)
 
 The existing bounded scalar admission walk now keeps its control, operand
 height, node-count and work-budget state in one function-local object, with
@@ -3226,4 +3226,32 @@ captures; raw samples, summary, image hashes and interference audit are
 `/tmp/wago-scalar-admission-state-summary.json`,
 `/tmp/wago-scalar-admission-state-parity.jsonl`, and
 `/tmp/wago-scalar-admission-state-audit.txt`.
+
+### Hint-to-scalar admission handoff (discarded)
+
+A follow-up prototype fed the incremental admission checks from the existing
+serial ARM64 hint scanner and retained only an eligible function summary. The
+scalar lowerer then decoded the original body directly; unsupported functions,
+parallel hint scans, TinyGo and profiling builds retained the existing path.
+This fused hint scanning with scalar admission, not validation or native
+emission. Its retained summary sidecar was included in hint storage accounting.
+
+An instrumented differential census found 312 eligible functions across eight
+of the 148 artifacts; each summary matched standalone scalar admission. Backend,
+public runtime and register-check suites passed. Fifteen paired fresh-process
+samples on the 148 hash-verified artifacts, Go 1.27.1 on Darwin ARM64 with one
+worker and `GOMAXPROCS=1`, gave candidate/control geometric ratios of 1.0143
+for compile and 1.0035 for RSS. `many_funcs`, containing 300 of the eligible
+functions, measured a 1.0669 compile ratio. Native sizes matched; byte images,
+execution, sidecar lifetime and all feature profiles were not separately
+qualified. A VM and other applications were active, so small differences are
+uncertain. This particular handoff showed no useful improvement and was
+discarded. The preceding admission-state refactor was also reverted rather than
+retain an unused seam. These results do not test an integrated function-local
+validator, planner and emitter. The shared host lock covered builds, tests and
+capture. Patch, differential census, samples, summary and audit are
+`/tmp/wago-scalar-hint-fused.patch`, `/tmp/wago-scalar-hint-census.jsonl`,
+`/tmp/wago-scalar-hint-fused-148.jsonl`,
+`/tmp/wago-scalar-hint-fused-summary.json`, and
+`/tmp/wago-scalar-hint-fused-audit.txt`.
 

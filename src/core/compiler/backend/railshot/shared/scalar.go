@@ -176,178 +176,142 @@ func readScalarInstruction(r *wasm.Reader) (scalarInstruction, error) {
 	return instruction, err
 }
 
-// scalarAdmission maintains the bounded scalar admission proof while a caller
-// decodes a function. Its input remains private until authoritative validation
-// and the entire function have succeeded.
-type scalarAdmission struct {
-	summary              ScalarSummary
-	code                 []byte
-	ctrl                 [33]scalarAdmissionFrame
-	nLocals, nParams     int
-	budget, depth, stack int
-	valid                bool
-}
-
-type scalarAdmissionFrame struct {
-	base, result  int
-	isIf, hasElse bool
-}
-
-func newScalarAdmission(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool) scalarAdmission {
-	a := scalarAdmission{code: code, nLocals: nLocals, nParams: len(ft.Params), budget: nLocals + 1, depth: 1}
-	a.summary.Nodes = len(ft.Params) + 1
+func admitScalar(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool, tape *scalarTape) ScalarSummary {
+	s := ScalarSummary{Nodes: len(ft.Params) + 1}
+	// Preserve the pilot's admission budget independently of storage bounds.
+	budget := nLocals + 1
 	if len(code) == 0 || len(code) > 64<<10 || nLocals > 256 || len(ft.Results) != 1 {
-		return a
+		return s
 	}
 	for _, t := range ft.Params {
 		if !scalarInteger(t) {
-			return a
+			return s
 		}
 	}
 	if !scalarInteger(ft.Results[0]) {
-		return a
+		return s
 	}
 	for _, present := range zeroWidths {
 		if present {
-			a.summary.Nodes++
+			s.Nodes++
 		}
 	}
-	a.ctrl[0].result = 1
-	a.valid = true
-	return a
-}
-
-// step consumes one instruction whose complete immediate was already decoded.
-// nextPC is the byte offset immediately following it in the original body.
-func (a *scalarAdmission) step(instruction scalarInstruction, nextPC int) bool {
-	if !a.valid || a.depth == 0 {
-		return false
+	type frame struct {
+		base, result  int
+		isIf, hasElse bool
 	}
-	op := instruction.opcode
-	budget, depth, stack := a.budget+1, a.depth, a.stack
-	ctrl := &a.ctrl
-	if budget > scalarMaxNodes {
-		a.valid = false
-		return false
-	}
-	switch op {
-	case 0x01:
-	case 0x41, 0x42:
-		a.summary.Nodes++
-		stack++
-	case 0x20, 0x21, 0x22:
-		if instruction.immediate >= int64(a.nLocals) {
-			a.valid = false
-			return false
-		}
-		if op == 0x20 {
-			stack++
-		} else if op == 0x21 {
-			stack--
-		}
-	case 0x1a:
-		stack--
-	case 0x02, 0x04:
-		budget += a.nLocals + 2*a.summary.MaxStack
-		if depth == len(ctrl) {
-			a.valid = false
-			return false
-		}
-		t := instruction.immediate
-		result := 0
-		if t == 0x7f || t == 0x7e {
-			result = 1
-		} else if t != 0x40 {
-			a.valid = false
-			return false
-		}
-		if op == 0x04 {
-			a.summary.HasIf = true
-			stack--
-			a.summary.Nodes += a.nLocals + stack
-		}
-		ctrl[depth] = scalarAdmissionFrame{base: stack, result: result, isIf: op == 0x04}
-		// Exclude the function frame: CompileScalar stores only explicit
-		// block/if controls. This fits the existing 32-control bound.
-		if depth > int(a.summary.MaxControlDepth) {
-			a.summary.MaxControlDepth = uint8(depth)
-		}
-		depth++
-	case 0x05:
-		budget += 2 * (a.nLocals + a.summary.MaxStack)
-		f := &ctrl[depth-1]
-		if !f.isIf || f.hasElse || stack != f.base+f.result {
-			a.valid = false
-			return false
-		}
-		a.summary.Nodes += 2*a.nLocals + stack + f.base
-		f.hasElse = true
-		stack = f.base
-	case 0x0b:
-		budget += a.nLocals + a.summary.MaxStack
-		f := ctrl[depth-1]
-		if stack != f.base+f.result || f.isIf && f.result != 0 && !f.hasElse {
-			a.valid = false
-			return false
-		}
-		if f.isIf {
-			a.summary.Nodes += a.nLocals + stack
-		}
-		depth--
-	case 0x0f:
-		// Tail return only: no unreachable polymorphic suffix or inline state.
-		if depth != 1 || nextPC != len(a.code)-1 || a.code[nextPC] != 0x0b || stack != 1 {
-			a.valid = false
-			return false
-		}
-	default:
-		if _, _, ok := ScalarOpcode(op); !ok {
-			a.valid = false
-			return false
-		}
-		a.summary.Nodes++
-		stack--
-	}
-	if stack < 0 || stack > 512 {
-		a.valid = false
-		return false
-	}
-	if stack > a.summary.MaxStack {
-		a.summary.MaxStack = stack
-	}
-	a.budget, a.depth, a.stack = budget, depth, stack
-	return true
-}
-
-func (a *scalarAdmission) finish(nextPC int) ScalarSummary {
-	s := a.summary
-	if !a.valid || a.depth != 0 || nextPC != len(a.code) {
-		return s
-	}
-	if a.budget > scalarMaxNodes {
-		return ScalarSummary{}
-	}
-	if a.nParams > 1 && a.nLocals == a.nParams && s.MaxControlDepth == 0 && s.Nodes <= a.nParams+2 {
-		return s
-	}
-	s.Eligible = true
-	return s
-}
-
-func admitScalar(code []byte, ft *wasm.CompType, nLocals int, zeroWidths [2]bool, tape *scalarTape) ScalarSummary {
-	a := newScalarAdmission(code, ft, nLocals, zeroWidths)
+	var ctrl [33]frame
+	ctrl[0].result = 1
+	depth, stack := 1, 0
 	r := wasm.ReaderFrom(code)
-	for a.valid && a.depth > 0 {
+	for depth > 0 {
 		instruction, err := readScalarInstruction(&r)
-		if err != nil || !a.step(instruction, r.Offset()) {
-			return a.summary
+		if err != nil {
+			return s
+		}
+		op := instruction.opcode
+		budget++
+		if budget > scalarMaxNodes {
+			return s
+		}
+		switch op {
+		case 0x01:
+		case 0x41, 0x42:
+			s.Nodes++
+			stack++
+		case 0x20, 0x21, 0x22:
+			if instruction.immediate >= int64(nLocals) {
+				return s
+			}
+			if op == 0x20 {
+				stack++
+			} else if op == 0x21 {
+				stack--
+			}
+		case 0x1a:
+			stack--
+		case 0x02, 0x04:
+			budget += nLocals + 2*s.MaxStack
+			if depth == len(ctrl) {
+				return s
+			}
+			t := instruction.immediate
+			result := 0
+			if t == 0x7f || t == 0x7e {
+				result = 1
+			} else if t != 0x40 {
+				return s
+			}
+			if op == 0x04 {
+				s.HasIf = true
+				stack--
+				s.Nodes += nLocals + stack
+			}
+			ctrl[depth] = frame{base: stack, result: result, isIf: op == 0x04}
+			// Exclude the function frame: CompileScalar stores only explicit
+			// block/if controls. This fits the existing 32-control bound.
+			if depth > int(s.MaxControlDepth) {
+				s.MaxControlDepth = uint8(depth)
+			}
+			depth++
+		case 0x05:
+			budget += 2 * (nLocals + s.MaxStack)
+			f := &ctrl[depth-1]
+			if !f.isIf || f.hasElse || stack != f.base+f.result {
+				return s
+			}
+			s.Nodes += 2*nLocals + stack + f.base
+			f.hasElse = true
+			stack = f.base
+		case 0x0b:
+			budget += nLocals + s.MaxStack
+			f := ctrl[depth-1]
+			if stack != f.base+f.result || f.isIf && f.result != 0 && !f.hasElse {
+				return s
+			}
+			if f.isIf {
+				s.Nodes += nLocals + stack
+			}
+			depth--
+		case 0x0f:
+			// Tail return only: no unreachable polymorphic suffix or inline state.
+			if depth != 1 || r.Offset() != len(code)-1 || code[r.Offset()] != 0x0b || stack != 1 {
+				return s
+			}
+		default:
+			if _, _, ok := ScalarOpcode(op); !ok {
+				return s
+			}
+			s.Nodes++
+			stack--
+		}
+		if stack < 0 || stack > 512 {
+			return s
+		}
+		if stack > s.MaxStack {
+			s.MaxStack = stack
 		}
 		if tape != nil && len(tape.entries) < scalarTapeCapacity {
 			tape.add(instruction)
 			tape.resumePC = r.Offset()
 		}
 	}
-	return a.finish(r.Offset())
+	if r.Offset() != len(code) {
+		return s
+	}
+	if budget > scalarMaxNodes {
+		return ScalarSummary{}
+	}
+	// The established compiler keeps simple multi-argument leaves in their
+	// incoming registers. This pilot currently starts parameters at frame homes;
+	// prefer that established lowering when there is no declared local, control,
+	// or more than one newly created value to amortize the entry cost. Use the
+	// semantic summary rather than byte length, so nop padding cannot bypass it.
+	if len(ft.Params) > 1 && nLocals == len(ft.Params) && s.MaxControlDepth == 0 && s.Nodes <= len(ft.Params)+2 {
+		return s
+	}
+	s.Eligible = true
+	return s
 }
 
 // ScalarOpcode admits only the binary operations whose semantics and physical
