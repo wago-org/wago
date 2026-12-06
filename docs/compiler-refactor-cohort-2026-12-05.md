@@ -1868,3 +1868,16 @@ fixtures were not changed or requalified. Both variants were discarded due to
 the repeatable RSS increase and PCRE2 regression. The host lock covered the
 builds, the attempted test suite and captures. Raw samples:
 `/tmp/wago-valuefacts-{cache,cache-repeat,narrow}-148.jsonl`.
+
+### Outlined import metadata (discarded)
+
+A probe moved function, memory, table, global and tag import metadata handling
+into an out-of-line helper called only when the module has imports. The common
+`compileModuleMetadata` host symbol shrank from 18,528 to 12,880 bytes; the new
+helper was 5,952 bytes. Runtime and ARM64 backend suites passed. Fifteen paired
+Darwin ARM64 fresh-process samples across the 148 hash-verified artifacts, Go
+1.27.1, `GOMAXPROCS=1`, and one worker, measured candidate/control geometric
+ratios of 1.0014 for compile and 1.0023 for peak RSS. Native sizes matched,
+but image hashes, metadata parity and execution were not checked. The result did
+not justify the extra boundary and was discarded. The host lock covered build,
+tests and capture. Raw samples: `/tmp/wago-metadata-outline-148.jsonl`.
