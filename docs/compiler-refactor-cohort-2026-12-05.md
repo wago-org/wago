@@ -1155,3 +1155,17 @@ ARM64 backend and public API tests, ARM64 `wago_regalloccheck` tests, and the
 this does not establish full TinyGo execution parity. Raw captures are
 `/tmp/wago-local-homes-fused{,-repeat}-148.jsonl`; parity driver is
 `/tmp/wago-local-homes-parity.py`.
+
+### Reusable interval and float-constant workspace (rejected)
+
+An ARM64 probe moved the 256-byte interval-owner array and 120-byte float
+constant backing from the per-function reset object into the reusable worker
+scratch, initializing each on use. ARM64 backend and public API tests passed.
+Two 15-pair Darwin ARM64 fresh-process comparisons against the fused-local-home
+branch, Go 1.27.1 with `GOMAXPROCS=1` and one worker, gave candidate/current
+compile geometric ratios of 0.9957 and 1.0000; RSS ratios were 0.9999 and
+0.9996. Native sizes matched. The small, inconsistent result did not justify
+the extra indirection and lifetime handling; the probe was discarded before
+native byte-image or broader qualification. Raw captures and patch are
+`/tmp/wago-reuse-workspace{,-repeat}-148.jsonl` and
+`/tmp/wago-reuse-workspace.patch`.
