@@ -4403,10 +4403,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 				f.gcFrameRoots.Exact = false
 			}
 		}
-		if err := f.validateIndexedReuse(internalOff); err != nil {
+		if err := f.finalizePeepholes(internalOff); err != nil {
 			return nil, nil, 0, err
 		}
-		f.finalizePeepholes(internalOff)
 		f.finalizeNativeLoopConsts(internalOff)
 		f.finalizeAffineBoundsLoops(internalOff)
 		f.finalizeScalarLoopUnroll(internalOff)
@@ -4457,10 +4456,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 			f.gcFrameRoots.Exact = false
 		}
 	}
-	if err := f.validateIndexedReuse(); err != nil {
+	if err := f.finalizePeepholes(); err != nil {
 		return nil, nil, 0, err
 	}
-	f.finalizePeepholes()
 	f.finalizeNativeLoopConsts()
 	f.finalizeAffineBoundsLoops()
 	f.finalizeScalarLoopUnroll()

@@ -32,10 +32,10 @@ const (
 // data words would be misread and its case stubs are reached through computed
 // targets), and each rewrite must not disturb a word another branch targets. So
 // the branch-target set is collected once here and threaded into both passes.
-func (f *fn) finalizePeepholes(entryOffsets ...int) {
+func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 	compact := nativeFinalizerEnabled && f.compactNative()
 	if !f.opt(optRepeatedNativeAddress) && !f.opt(optRepeatedStoreRegion) && !f.opt(optBranchFold) && !f.opt(optStoreLoadFwd) && !f.opt(optGuardedTestCCMP) && !f.opt(optDominatedIndexedBase) && !f.opt(optCommonExitCompare) && !f.opt(optGuardedBooleanXor) && !f.opt(optTakenZeroBranch) && !f.opt(optCsetLineage) && !compact {
-		return
+		return f.validateIndexedReuse(entryOffsets...)
 	}
 	// The established size-stable peephole abandons a function when it reaches
 	// an indirect branch because jump-table data follows in the instruction
@@ -44,14 +44,30 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) {
 	// repatch PC-relative words without retaining every branch target in a large
 	// map merely to prove local peepholes safe.
 	if compact && f.opaqueFragments {
-		return
+		return f.validateIndexedReuse(entryOffsets...)
 	}
 	b := f.a.B
 	n := len(b) &^ 3 // whole words only
 	if n < 8 {
-		return
+		return f.validateIndexedReuse(entryOffsets...)
 	}
 	sc := f.scratchState()
+	validateReuse := f.a.IndexedReuseCount() != 0
+	if validateReuse && len(sc.reuseData) != 0 {
+		// Jump tables and opaque data need their explicit range inventory.
+		if err := f.validateIndexedReuse(entryOffsets...); err != nil {
+			return err
+		}
+		validateReuse = false
+	}
+	if validateReuse {
+		f.stats.peep("indexed-reuse-fused-scan")
+		for _, entry := range entryOffsets {
+			if !f.a.IndexedReuseAcceptsTarget(entry) {
+				return errIndexedReuseTarget
+			}
+		}
+	}
 	instructions := n / 4
 	words := (instructions + 63) / 64
 	var targets []uint64
@@ -150,9 +166,28 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) {
 			}
 		}
 		if !compact && isIndirectBranch(w) {
-			return
+			if validateReuse {
+				// Peepholes stop at an indirect branch, but validation must also
+				// inspect its remaining suffix. The prefix was already checked.
+				for at := pc + 4; at <= n-4; at += 4 {
+					word := rdWord(b, at)
+					if target, ok := branchTarget(at, word); ok && !f.a.IndexedReuseAcceptsTarget(target) {
+						return errIndexedReuseTarget
+					}
+					if word&0x9f000000 == 0x10000000 {
+						imm := int32((word>>5&0x7ffff)<<2|word>>29&3) << 11 >> 11
+						if !f.a.IndexedReuseAcceptsTarget(at + int(imm)) {
+							return errIndexedReuseTarget
+						}
+					}
+				}
+			}
+			return nil
 		}
 		if t, ok := branchTarget(pc, w); ok {
+			if validateReuse && !f.a.IndexedReuseAcceptsTarget(t) {
+				return errIndexedReuseTarget
+			}
 			sc.hasBranchTargets = true
 			branchTargetAdd(targets, t, n)
 			if w&0xff000010 == 0x54000000 {
@@ -181,6 +216,12 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) {
 			// conditional skip into the eventual guarded region branch.
 			if guardedEligible && !guardedCandidate && w&0xfc000000 != 0x94000000 && t >= pc+20 && t <= pc+68 && t <= n {
 				guardedCandidate = rdWord(b, t-8)&0x7fff0fe0 == 0x1a9f07e0 && rdWord(b, t-4)&0x7fe0fc00 == 0x4a000000
+			}
+		}
+		if validateReuse && w&0x9f000000 == 0x10000000 { // ADR
+			imm := int32((w>>5&0x7ffff)<<2|w>>29&3) << 11 >> 11
+			if !f.a.IndexedReuseAcceptsTarget(pc + int(imm)) {
+				return errIndexedReuseTarget
 			}
 		}
 	}
@@ -264,6 +305,7 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) {
 			f.stats.peep("scratch-constant-reload")
 		}
 	}
+	return nil
 }
 
 type singleBitTestSite struct {
