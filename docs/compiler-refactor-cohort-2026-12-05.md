@@ -1540,3 +1540,16 @@ an inlined or batched representation rather than assuming an out-of-line call
 per instruction is free. Raw samples and overlay:
 `/tmp/wago-validation-probe{,-repeat}-148.jsonl` and
 `/tmp/wago-validation-probe.json`.
+
+### Forced compact-native policy diagnostic
+
+An ARM64 overlay forced the existing compact-native policy for all modules; no
+new optimizer was added. In 15 paired fresh-process Darwin ARM64 samples over
+148 hash-verified artifacts, Go 1.27.1 with `GOMAXPROCS=1` and one worker,
+candidate/current geometric ratios were 1.0113 for compile time, 1.0053 for
+peak RSS, and 0.9008 for native byte size. PCRE2 compiled 4.2% slower while
+its native image was 4.7% smaller in this sample. This policy changes lowering
+and disables some speed-oriented recipes; execution and native-byte parity
+were not tested. Smaller native images did not reduce compile-process peak RSS
+here, and the policy was not retained. Overlay and samples:
+`/tmp/wago-compact-native-all.json` and `/tmp/wago-compact-native-all-148.jsonl`.
