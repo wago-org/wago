@@ -26,9 +26,11 @@ const (
 	SourceGlobalWrite
 	SourceTableRead
 	SourceTableWrite
+	SourceSegmentRead
+	SourceSegmentWrite
 )
 
-const SourceUnknown = SourceMemoryRead | SourceMemoryWrite | SourceMayTrap | SourceCall | SourceSynchronize | SourceGC | SourceControl | SourceLocalRead | SourceLocalWrite | SourceGlobalRead | SourceGlobalWrite | SourceTableRead | SourceTableWrite
+const SourceUnknown = SourceMemoryRead | SourceMemoryWrite | SourceMayTrap | SourceCall | SourceSynchronize | SourceGC | SourceControl | SourceLocalRead | SourceLocalWrite | SourceGlobalRead | SourceGlobalWrite | SourceTableRead | SourceTableWrite | SourceSegmentRead | SourceSegmentWrite
 
 // OpcodeEffects classifies common scalar instructions. Prefixes and other
 // instructions stay conservative until their full operands can be inspected.
@@ -45,10 +47,23 @@ func OpcodeEffects(op byte) SourceEffects {
 		return SourceMemoryRead | SourceMayTrap
 	case op >= 0x36 && op <= 0x3e:
 		return SourceMemoryWrite | SourceMayTrap
+	case op >= 0x5b && op <= 0x66, op >= 0x8b && op <= 0xa7,
+		op == 0xac, op == 0xad, op >= 0xb2 && op <= 0xc4:
+		return 0
+	case op >= 0xa8 && op <= 0xab, op >= 0xae && op <= 0xb1:
+		return SourceMayTrap
 	}
 	switch op {
+	case 0x00:
+		return SourceControl | SourceMayTrap
 	case 0x01, 0x41, 0x42, 0x43, 0x44:
 		return 0
+	case 0x02, 0x03, 0x04, 0x05, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f:
+		return SourceControl
+	case 0x3f:
+		return SourceMemoryRead | SourceSynchronize
+	case 0x40:
+		return SourceMemoryRead | SourceMemoryWrite | SourceSynchronize | SourceMayTrap
 	case 0x20:
 		return SourceLocalRead
 	case 0x21, 0x22:
@@ -64,6 +79,51 @@ func OpcodeEffects(op byte) SourceEffects {
 	default:
 		return SourceUnknown
 	}
+}
+
+// PrefixedOpcodeEffects classifies a fully decoded prefixed instruction.
+// Index and range information are still required before an access can move.
+// Unrecognized prefixes or subopcodes retain every possible source effect.
+func PrefixedOpcodeEffects(prefix byte, subopcode uint32) SourceEffects {
+	switch prefix {
+	case 0xfc:
+		switch subopcode {
+		case 0, 1, 2, 3, 4, 5, 6, 7: // saturating float-to-integer conversions
+			return 0
+		case 8: // memory.init
+			return SourceSegmentRead | SourceMemoryWrite | SourceMayTrap
+		case 9, 13: // data.drop, elem.drop
+			return SourceSegmentWrite
+		case 10: // memory.copy
+			return SourceMemoryRead | SourceMemoryWrite | SourceMayTrap
+		case 11: // memory.fill
+			return SourceMemoryWrite | SourceMayTrap
+		case 12: // table.init
+			return SourceSegmentRead | SourceTableWrite | SourceMayTrap
+		case 14: // table.copy
+			return SourceTableRead | SourceTableWrite | SourceMayTrap
+		case 15: // table.grow
+			return SourceTableRead | SourceTableWrite | SourceGC | SourceMayTrap
+		case 16: // table.size
+			return SourceTableRead
+		case 17: // table.fill
+			return SourceTableWrite | SourceMayTrap
+		}
+	case 0xfe:
+		switch {
+		case subopcode <= 2: // notify and wait
+			return SourceMemoryRead | SourceMayTrap | SourceSynchronize
+		case subopcode == 3: // atomic.fence
+			return SourceSynchronize
+		case subopcode >= 0x10 && subopcode <= 0x16:
+			return SourceMemoryRead | SourceMayTrap | SourceSynchronize
+		case subopcode >= 0x17 && subopcode <= 0x1d:
+			return SourceMemoryWrite | SourceMayTrap | SourceSynchronize
+		case subopcode >= 0x1e && subopcode <= 0x4e:
+			return SourceMemoryRead | SourceMemoryWrite | SourceMayTrap | SourceSynchronize
+		}
+	}
+	return SourceUnknown
 }
 
 // SourceMemoryTrap records independently removable causes of a memory trap.

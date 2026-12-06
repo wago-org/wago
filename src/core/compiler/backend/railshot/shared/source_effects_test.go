@@ -142,3 +142,73 @@ func TestSourceMemoryDisjointMatchesBoundedRelativeRanges(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceEffectsForNumericControlAndMemorySize(t *testing.T) {
+	for _, op := range []byte{0x5b, 0x66, 0x8b, 0xa7, 0xac, 0xad, 0xb2, 0xbf, 0xc4} {
+		if got := OpcodeEffects(op); got != 0 {
+			t.Fatalf("opcode %#x: unexpected effects %#x", op, got)
+		}
+	}
+	for _, op := range []byte{0xa8, 0xa9, 0xaa, 0xab, 0xae, 0xaf, 0xb0, 0xb1} {
+		if got := OpcodeEffects(op); got != SourceMayTrap {
+			t.Fatalf("opcode %#x: effects %#x", op, got)
+		}
+	}
+	for _, op := range []byte{0x02, 0x03, 0x04, 0x05, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f} {
+		if got := OpcodeEffects(op); got != SourceControl {
+			t.Fatalf("opcode %#x: effects %#x", op, got)
+		}
+	}
+	if OpcodeEffects(0x00) != SourceControl|SourceMayTrap {
+		t.Fatal("unreachable lost its trap or control effect")
+	}
+	if OpcodeEffects(0x3f) != SourceMemoryRead|SourceSynchronize {
+		t.Fatal("memory.size lost memory or synchronization dependency")
+	}
+	if OpcodeEffects(0x40)&(SourceMemoryRead|SourceMemoryWrite|SourceSynchronize) != SourceMemoryRead|SourceMemoryWrite|SourceSynchronize {
+		t.Fatal("memory.grow lost memory or synchronization dependency")
+	}
+	for _, op := range []byte{0x06, 0x07, 0x08, 0x10, 0x1a, 0x1b, 0xd0, 0xff} {
+		if OpcodeEffects(op) != SourceUnknown {
+			t.Fatalf("opcode %#x must stay conservative", op)
+		}
+	}
+}
+
+func TestPrefixedSourceEffects(t *testing.T) {
+	tests := []struct {
+		prefix byte
+		sub    uint32
+		want   SourceEffects
+	}{
+		{0xfc, 0, 0}, {0xfc, 7, 0},
+		{0xfc, 8, SourceSegmentRead | SourceMemoryWrite | SourceMayTrap},
+		{0xfc, 9, SourceSegmentWrite},
+		{0xfc, 10, SourceMemoryRead | SourceMemoryWrite | SourceMayTrap},
+		{0xfc, 11, SourceMemoryWrite | SourceMayTrap},
+		{0xfc, 12, SourceSegmentRead | SourceTableWrite | SourceMayTrap},
+		{0xfc, 13, SourceSegmentWrite},
+		{0xfc, 14, SourceTableRead | SourceTableWrite | SourceMayTrap},
+		{0xfc, 15, SourceTableRead | SourceTableWrite | SourceGC | SourceMayTrap},
+		{0xfc, 16, SourceTableRead}, {0xfc, 17, SourceTableWrite | SourceMayTrap},
+		{0xfc, 18, SourceUnknown},
+		{0xfe, 0, SourceMemoryRead | SourceMayTrap | SourceSynchronize},
+		{0xfe, 2, SourceMemoryRead | SourceMayTrap | SourceSynchronize},
+		{0xfe, 3, SourceSynchronize}, {0xfe, 4, SourceUnknown}, {0xfe, 15, SourceUnknown},
+		{0xfe, 0x10, SourceMemoryRead | SourceMayTrap | SourceSynchronize},
+		{0xfe, 0x16, SourceMemoryRead | SourceMayTrap | SourceSynchronize},
+		{0xfe, 0x17, SourceMemoryWrite | SourceMayTrap | SourceSynchronize},
+		{0xfe, 0x1d, SourceMemoryWrite | SourceMayTrap | SourceSynchronize},
+		{0xfe, 0x1e, SourceMemoryRead | SourceMemoryWrite | SourceMayTrap | SourceSynchronize},
+		{0xfe, 0x4e, SourceMemoryRead | SourceMemoryWrite | SourceMayTrap | SourceSynchronize},
+		{0xfe, 0x4f, SourceUnknown}, {0xfd, 0, SourceUnknown}, {0xfb, 0, SourceUnknown},
+	}
+	for _, tc := range tests {
+		if got := PrefixedOpcodeEffects(tc.prefix, tc.sub); got != tc.want {
+			t.Fatalf("%#x:%#x effects %#x, want %#x", tc.prefix, tc.sub, got, tc.want)
+		}
+	}
+	if SourceUnknown&(SourceSegmentRead|SourceSegmentWrite) != SourceSegmentRead|SourceSegmentWrite {
+		t.Fatal("unknown instructions must retain segment effects")
+	}
+}

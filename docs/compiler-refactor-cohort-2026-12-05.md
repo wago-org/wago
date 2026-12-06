@@ -4454,3 +4454,25 @@ property. The shared host lock covered builds, tests and captures. Samples,
 summary and parity receipts are `/tmp/wago-effects-specialized{,-repeat}-173.jsonl`,
 `/tmp/wago-effects-specialized{,-repeat}-173-summary.json`, and
 `/tmp/wago-effects-image-specialized-parity-173.json`.
+
+### Expanded source effect descriptors
+
+The shared source-effect classifier now identifies numeric conversions and
+control, memory size/grow, the core bulk-memory/table prefix and the core
+atomic prefix. It separately tracks segment reads and writes, including them
+in unknown effects. Unknown prefixes and subopcodes stay conservative. These
+descriptors do not encode native clobbers or prove address disjointness, and
+they are not yet a validator-to-backend instruction stream.
+
+Shared compiler, ARM64 backend and public runtime tests passed. Linux ARM64 Go
+and TinyGo 0.41.1 with Go 1.25.8 builds succeeded, with a TinyGo tiny-add
+compile smoke. In 15 paired Darwin ARM64 fresh-process samples per each of 173
+reconstructed local IDs, Go 1.27.1 with one worker, candidate/control geometric
+ratios were 0.9981 compile and 1.0002 peak RSS. Native hashes and selected
+metadata matched in both default and explicit bounds modes for all workloads.
+These small differences do not establish a gain; execution and all feature
+profiles were not separately qualified. The shared host lock covered builds,
+tests and captures. Raw data and parity receipts are
+`/tmp/wago-expanded-effects-173.jsonl`,
+`/tmp/wago-expanded-effects-173-summary.json` and
+`/tmp/wago-expanded-effects-parity-173.json`.
