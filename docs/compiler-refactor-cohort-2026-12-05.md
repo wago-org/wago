@@ -4036,3 +4036,9 @@ Raw captures and summaries are `/tmp/wago-common-75-source-main-148.jsonl`,
 `/tmp/wago-common-75-source-first-outliers/`, and
 `/tmp/wago-common-75-source-steady-main/`. The source was uncommitted when
 measured; the capture label identifies its parent, not an exact source tree.
+
+The committed source layout also passed `go test ./...` with Go 1.25.8 on
+Darwin ARM64, including `cli/manager/internal/standalone` and its TinyGo
+builds. The shared host lock covered the full test batch. The complete log is
+`/tmp/wago-common-75-full-tests.log`. This verifies the suite under that
+specific toolchain, not every build configuration.
