@@ -3153,3 +3153,17 @@ lock covered build, tests and capture. Patch, samples and audit are
 `/tmp/wago-host-type-gate.patch`, `/tmp/wago-host-type-gate-148.jsonl` and
 `/tmp/wago-host-type-gate-audit.txt`.
 
+### Bounded prepared-entry finalization census
+
+An instrumented Darwin ARM64 Go 1.27.1 compile-only probe counted rounds and
+function visits in the existing bounded prepared-entry fixed-point walk. One
+fresh process compiled each of the 148 artifacts with one worker and
+`GOMAXPROCS=1`; all compiles succeeded. The walk ran in nine workloads, each
+for two rounds, and made 686 function visits in total. The `many_funcs` case
+accounted for 602 of those visits; the other eight accounted for 84. This is
+an instrumented count, not a timing or RSS measurement, and does not bound
+the walk's cost on other modules. It shows that replacing this existing walk
+alone cannot explain a large cohort-wide gain. Instrumentation was removed;
+the shared host lock covered build and capture. Per-workload output is
+`/tmp/wago-prepared-census.jsonl`.
+
