@@ -74,3 +74,19 @@ existing timing runner failed while summarizing three zero-duration samples;
 samples as timings. The same verifier checked all five paired launches of the
 173-workload steady capture. Raw receipts are
 `/tmp/wago-reconstructed-materialized-oracles/`.
+
+A separate same-caller comparison used standard Go 1.25.8 on Darwin ARM64,
+`GOMAXPROCS=1` and one function worker. The baseline was built from exact main
+`266b67c7b947b363c04802c3500a10646dd22984`; all 5,567 tracked Go files and
+module files in its source archive were rechecked against Git blob hashes, and
+there were no extra Go files. The branch source was `5c5caff12`, with no
+production code changes since the Go 1.27 comparison. Thirty alternating
+fresh-process pairs for each of the 173 verified local contracts gave
+branch/main geometric and arithmetic workload-median compile ratios of 0.8871
+and 0.8880. Mean workload-median peak RSS was 6.772 MiB on main and 6.267 MiB
+on branch (geometric ratio 0.9252). Native image sizes matched, but this
+capture did not compare native bytes or execute the workloads. The artifact
+identities remain a reconstruction, and unrelated host activity limits
+precision. Both builds and the capture used the shared host lock. Raw samples
+and summary are `/tmp/wago-go125-main-v-branch-173.jsonl` and
+`/tmp/wago-go125-main-v-branch-173-summary.json`.
