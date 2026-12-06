@@ -1312,3 +1312,15 @@ native image matched for all 148 recorded cohort artifacts and the giant-body
 fixture. The shared host lock covered the builds and comparison. This confirms
 byte-image parity for these cases; it does not compare all metadata, exercise
 result oracles, or prove execution-time parity across the full cohort.
+
+### Guarded dynamic-host type scan (rejected)
+
+An ARM64 overlay skipped the parameter, result and local-type eligibility scans
+for the dynamic host-call fast path once its other checks had ruled that path
+out. It also stopped those scans at the first ineligible type. Fifteen paired
+fresh-process samples on all 148 recorded artifacts, Darwin ARM64 Go 1.27.1,
+`GOMAXPROCS=1` and one function worker, gave candidate/current geometric ratios
+of 0.9992 for compile and 1.0035 for peak RSS. This did not show a useful gain,
+so the overlay was discarded before native-image and correctness qualification.
+Raw samples and overlay: `/tmp/wago-hosttype-gate-148.jsonl` and
+`/tmp/wago-hosttype-gate.json`.
