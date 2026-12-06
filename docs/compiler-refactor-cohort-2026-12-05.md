@@ -916,3 +916,14 @@ paired Darwin cohort samples measured 0.42% higher compile and 0.31% higher
 peak-RSS geometric means; native code sizes matched. The prototype was removed
 before native-image and broader feature qualification. Raw evidence is
 `wago-validator-inptr-148.jsonl` and `wago-validator-inptr.pprof`.
+
+A second validator-frame prototype represented borrowed block parameter types
+as a typed pointer plus length, avoiding both a full slice header and a separate
+allocation. Validator, ARM64 backend and public API tests passed. A PCRE2
+`MemProfileRate=1` census measured 658.12 KiB total allocation versus 665.69
+KiB for the preceding branch, including the same 304 KiB input read; allocation
+censuses perturb execution and are not RSS measurements. Fifteen paired Darwin
+cohort samples measured 0.36% higher compile and 0.33% higher peak-RSS geometric
+means, with matching native code sizes. The additional unsafe representation
+was discarded before native-image and broader portability qualification. Raw
+evidence is `wago-validator-view-148.jsonl` and `wago-validator-view.pprof`.
