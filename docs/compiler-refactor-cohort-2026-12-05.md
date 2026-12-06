@@ -4071,3 +4071,17 @@ The shared host lock covered builds, tests and captures. Raw samples are
 `/tmp/wago-native-const-source-first-main/`. The source was uncommitted when
 captured, so its recorded label identifies its parent rather than an exact
 committed tree.
+
+### Deferred loop-constant match allocation (discarded)
+
+An overlay counted matches for each native loop-constant candidate and built
+only the winning use list, avoiding temporary lists for losing candidates.
+Fifteen paired fresh processes per workload over 148 verified artifacts gave
+candidate/control geometric ratios 0.9996 compile and 1.0005 peak RSS; native
+sizes matched. A VM and other host work were active. Exact native bytes,
+correctness and execution were not qualified, and the overlay was discarded
+because the screen did not demonstrate a benefit. The shared host lock covered
+build and capture. Raw samples and overlay are
+`/tmp/wago-native-const-defer-uses-148.jsonl` and
+`/tmp/wago-native-const-defer-uses.json`; the candidate is an overlay, not a
+committed tree.
