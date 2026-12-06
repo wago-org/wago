@@ -134,3 +134,39 @@ last status read. The host lock covered builds and captures. Raw samples and
 summaries are `/tmp/wago-go125-linux-main{,-repeat}-173.jsonl` and adjacent
 `-summary.json` files; image comparison is
 `/tmp/wago-go125-linux-image-candidate-parity-173.json`.
+
+## Transparent huge page diagnostic
+
+In separate Linux ARM64 Docker snapshots of a Go 1.25.8 diagnostic process,
+`/proc/self/smaps` showed a 2,048 KiB resident anonymous huge page in the Go
+heap at initialization, before reading or compiling tiny-add. The same
+instrumented program run with `GODEBUG=disablethp=1` showed no anonymous huge
+page; its compile-phase snapshot was 4,456 KiB RSS versus 6,028 KiB with the
+default. These single snapshots include the measurement code and are neither
+process peaks nor an attribution of every resident byte. The snapshots are
+`/tmp/wago-linux-smaps-{init,config,compile}*.txt`; `-nothp` files are the
+disabled-huge-page runs. Go's setting affects the entire process's heap and is
+Linux-specific; it is not a per-Wago configuration.
+
+To test the effect on the measured workload, the **same** Go 1.25.8 public
+compile binary built from production source `c5aa49b0f` was run with an empty
+`GODEBUG` and with `GODEBUG=disablethp=1`, using the small launcher and the
+maximum of `wait4` and the two child `VmHWM` reads described above. Two
+separate 15-pair captures per each of the 173 reconstructed IDs reversed the
+initial order. The disabled/default geometric compile ratios were 1.0579 and
+1.0610; RSS ratios were 0.7609 in both. Mean workload-median RSS was 6.207
+versus 4.729 MiB in both. All native byte counts matched. This is an
+environment-only comparison, not a branch-versus-main improvement; exact
+image bytes, guest execution, steady-state performance and other kernel or Go
+versions were not qualified. The host was on AC, with a busy VM and other
+activity. The shared host lock covered captures. The source artifact hashes
+remain a reconstruction of the historical IDs.
+
+The driver accepts `--baseline-godebug` and `--candidate-godebug` to reproduce
+this test with one binary passed as both variants. Pass an empty string for an
+explicitly empty baseline, and `disablethp=1` for the candidate; use
+`--reverse-order` for the second batch. The actual environment value is
+recorded in each sample. Raw outputs and summaries are
+`/tmp/wago-linux-disablethp{,-repeat}-173.jsonl` and the adjacent
+`-summary.json` files. This result does not justify Wago changing a caller's
+global Go runtime settings, and it does not apply to Darwin.
