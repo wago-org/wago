@@ -2369,3 +2369,23 @@ used Go 1.27.1, `GOMAXPROCS=1`, one worker, and the shared lock. Raw samples:
 `/tmp/wago-pointerfree-frame{,-repeat,-indirect}-148.jsonl`; allocation
 profiles: `/tmp/wago-frame-alloc-{before,after}.pb.gz` and
 `/tmp/wago-frame-indirect-alloc.pb.gz`.
+
+### Indexed control-frame type headers (discarded)
+
+A further ARM64 prototype stored variable frame type-slice headers in a
+function-local, stack-disciplined scratch arena and kept a 32-bit index in
+each frame. The common frame became pointer-free and 56 bytes, without
+enlarging the existing merge-extra records. ARM64 backend and public runtime
+suites passed. Two 15-pair Darwin ARM64 fresh-process comparisons over 148
+hash-verified artifacts gave candidate/control geometric compile ratios of
+1.0055 and 1.0074, and peak-RSS ratios of 1.0032 and 1.0037. Native sizes
+matched; image hashes, execution, sidecar capacity limits and full lifetime
+corner cases were not separately qualified.
+
+A `MemProfileRate=1` PCRE2 allocation census measured 648.34 KiB including
+the 304 KiB input, versus 655.41 KiB in the preceding branch's same-driver
+census. This is a perturbed allocation diagnostic, not RSS. The prototype
+was discarded because process-level metrics worsened. Go 1.27.1,
+`GOMAXPROCS=1`, one worker and the shared host lock were used. Raw samples:
+`/tmp/wago-indexed-frame-types{,-repeat}-148.jsonl`; allocation profile:
+`/tmp/wago-indexed-frame-alloc.pb.gz`.
