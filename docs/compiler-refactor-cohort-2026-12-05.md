@@ -706,3 +706,18 @@ They indicate that eliminating the hint pass alone would leave substantial
 work to reach the 30% goal. Raw data and driver are
 `wago-hint-attribution-148.jsonl` and `wago-hint-attribution.py`; the temporary
 instrumentation was removed.
+
+The ARM64 local-assignment path now looks up a local's register pin once before
+choosing integer, vector or floating-point handling, rather than repeating the
+same lookup. On the 148-artifact Darwin cohort, nine paired samples gave a
+0.6% lower compile geometric mean and 15 paired samples gave a 0.5% reduction;
+peak RSS differed by less than 0.04%. These small measurements are not proof of
+a broad performance gain. All 148 native-image hashes and the giant fixture
+matched the preceding branch. ARM64 backend tests and the public API package
+passed. The repository-wide `go test ./...` failed only in TinyGo standalone
+subtests because the active Go 1.27 toolchain is unsupported by TinyGo 0.41.1;
+two representative TinyGo standalone test families passed when rerun with Go
+1.25.8. The entire failing group was not rerun under that toolchain. Raw data
+and logs are `wago-pin-lookup{,-repeat}-148.jsonl`,
+`wago-pin-lookup-parity.json`, `wago-pin-lookup-tests.log`, and
+`wago-pin-tinygo-tests.log`.
