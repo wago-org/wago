@@ -4497,3 +4497,22 @@ was discarded. The shared host lock covered builds, tests and capture. Patch,
 raw samples and summary are `/tmp/wago-guard-no-trap-prototype.patch`,
 `/tmp/wago-guard-no-trap-173.jsonl`, and
 `/tmp/wago-guard-no-trap-173-summary.json`.
+
+### Shared table-effect hint handoff (discarded)
+
+A prototype derived core bulk-prefix table-mutation hints from the shared
+source-effect descriptor after the existing immediate classifier decoded each
+instruction. Other cases retained the existing kind-based classifier. A
+focused equivalence test plus shared compiler, ARM64 backend and public
+runtime suites passed. In 15- and 30-pair fresh-process Darwin ARM64 screens
+on 173 reconstructed local IDs, candidate/control geometric compile ratios
+were 0.9986 and 1.0083; RSS ratios were 1.0029 and 1.0027. Native sizes
+matched, but exact image bytes, execution, other feature profiles and all
+malformed encodings were not separately qualified. Host activity limits
+precision; local artifact hashes do not establish historical artifact identity.
+Because the scanner already has the decoded instruction kind, the added
+classification did not show a benefit and was discarded. The shared host lock
+covered builds, tests and captures. Patch and samples are
+`/tmp/wago-effects-table-handoff.patch`,
+`/tmp/wago-effects-table-handoff-173.jsonl`, and
+`/tmp/wago-effects-table-handoff-repeat-173.jsonl`.
