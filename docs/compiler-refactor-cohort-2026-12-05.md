@@ -774,3 +774,11 @@ cohort samples measured a 0.22% higher compile geometric mean and 0.02% higher
 peak-RSS geometric mean; native code sizes matched. The prototype was discarded
 before byte-image and broader correctness qualification. Raw samples are
 `wago-shift-guard-148.jsonl`.
+
+A linear-expression planner probe rejected a depth-two tree with a direct
+leaf before collecting coefficients: that shape cannot satisfy either
+existing profitable-plan threshold. ARM64 backend tests passed. Fifteen paired
+Darwin cohort samples measured a 0.4% lower compile geometric mean and 0.14%
+higher peak-RSS geometric mean, with matching native code sizes. This small
+single-run change does not establish a benefit, and the prototype was removed
+before broader qualification. Raw samples are `wago-linear-depth-148.jsonl`.
