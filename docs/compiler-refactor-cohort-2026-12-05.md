@@ -1632,3 +1632,17 @@ sizes matched; byte parity and correctness were not qualified. The mixed
 compile result and repeatable RSS increase did not justify the change. Overlay
 and captures: `/tmp/wago-loop-i32-local.json` and
 `/tmp/wago-loop-i32-local{,-repeat}-148.jsonl`.
+
+### Batched numeric hint scanning (rejected)
+
+An ARM64 overlay consumed runs of immediate-free numeric opcodes inside the
+existing hint scanner while preserving its immediate-free count, previous-op
+state, and consecutive-addition hint. ARM64 backend and public API tests
+passed. Fifteen paired fresh-process Darwin ARM64 samples across 148 artifacts,
+Go 1.27.1 with `GOMAXPROCS=1` and one worker, gave candidate/current geometric
+ratios of 0.9944 for compile and 1.0018 for peak RSS. Native sizes matched;
+byte-image, malformed-instruction and broader correctness qualification were
+not completed. The small compile movement and higher RSS did not justify the
+extra scan path, so the overlay was discarded. Generator, overlay and samples:
+`/tmp/wago-hint-numeric-run-gen.py`, `/tmp/wago-hint-numeric-run.json`, and
+`/tmp/wago-hint-numeric-run-148.jsonl`.
