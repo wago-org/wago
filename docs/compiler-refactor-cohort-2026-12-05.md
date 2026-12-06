@@ -889,3 +889,19 @@ samples measured 0.68% higher compile and 0.41% higher peak-RSS geometric
 means; native sizes matched. The cache was removed before native-image and
 broader correctness qualification. Raw samples are
 `wago-block-cache-148.jsonl`.
+
+A Linux ARM64 toolchain diagnostic built the same current source and lean
+compile-only caller with standard Go 1.27.1 and Go 1.25.8, then ran nine
+alternating pairs per artifact twice with `GOMAXPROCS=1`. With the VM's default
+transparent-huge-page policy, workload-median peak RSS averaged 7.74/6.64 MiB
+(Go 1.27/1.25) in the first capture and 7.77/6.64 MiB in the repeat. With
+`GODEBUG=disablethp=1`, both captures averaged 5.36/5.15 MiB. The Go 1.25/1.27
+compile-time geometric ratio was 0.937 then 0.909 with default settings and
+0.936 then 0.912 with huge pages disabled. Native code sizes matched for all
+148 artifacts, but these are different linked programs and sizes do not prove
+identical native bytes or execution. The synchronized RSS reading is taken
+after compilation; these captures do not replace a full adapter peak or a
+same-toolchain main comparison. Toolchain choice materially affects this
+particular caller's footprint, but neither default result reaches 4–5 MiB.
+Raw captures and driver are `wago-go-runtime{,-repeat}-148.jsonl` and
+`wago-go-runtime-compare.py`.
