@@ -582,3 +582,13 @@ tiny addition 2.5% and 2.3% slower, with PCRE2 0.4% and 0.8% faster. The
 prototype was discarded: the small, mixed changes do not justify the additional
 scratch-sizing policy. This was not fully correctness-qualified. Raw captures
 are `event-count{,-v2,-linux}-148.jsonl` and `wago-event-key-repeat{,-2}.jsonl`.
+
+On Linux ARM64, a small-image staging probe used anonymous mapped storage for
+deferred native images below 64 KiB instead of the ordinary Go heap buffer.
+Nine paired cohort samples showed a 0.8% higher compile geometric mean and
+1.1% higher synchronized RSS geometric mean; a 15-pair repeat showed 1.8%
+higher compile and 0.2% lower RSS. The tiny fixture's RSS moved in opposite
+directions across the two runs. With `GODEBUG=disablethp=1`, nine paired
+samples showed 0.3% higher compile and 0.1% higher RSS. The intervention did
+not establish an improvement, was not correctness-qualified, and was
+discarded. Captures are `wago-tiny-stage-linux{-148,-repeat-148,-nothp-148}.jsonl`.
