@@ -857,3 +857,16 @@ baseline Linux binary was built in the Linux environment and the candidate was
 cross-built on Darwin. Neither platform comparison meets the requested targets.
 Raw data are `wago-merge-v-main-148.jsonl` and
 `wago-merge-linux-v-main-148.jsonl`.
+
+A control-frame prototype moved variable signature/base-type slices into the
+existing rare merge sidecar, shrinking the common frame from 72 to 48 bytes.
+The ARM64 backend and public API tests passed. Two 15-pair Darwin cohort
+captures showed compile geometric means 0.27% lower and 0.04% higher, while
+peak RSS rose 0.68% and 0.75%; native code sizes matched. A `MemProfileRate=1`
+PCRE2 census showed control-frame growth allocation falling from 42.05 to
+23.91 KiB, but sidecar allocation rose from 20.31 to 50.16 KiB, and total
+profiled allocation rose from 665.69 to 676.30 KiB including the 304 KiB input
+read. These are allocation diagnostics rather than RSS attribution. The
+prototype was discarded before native-image and broader qualification. Raw
+captures are `wago-frame-types{,-repeat}-148.jsonl` and
+`wago-frame-types.pprof`.
