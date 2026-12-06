@@ -87,3 +87,17 @@ hotspot shares. Raw profile, plan, top and host audit are
 `/tmp/wago-darwin-weighted-173.cpu`, `/tmp/wago-darwin-weighted-173.tsv`,
 `/tmp/wago-darwin-weighted-173-top.txt`, and
 `/tmp/wago-darwin-weighted-173-audit.txt`.
+
+A follow-up cold-path diagnostic compared the *same* standard-Go public caller
+with `GOGC=100` and `GOGC=off` set in separate fresh processes. In 15 pairs
+per reconstructed local ID, Go 1.27.1 on Darwin ARM64, GC-off/default
+geometric ratios were 0.9983 for compile and 1.0003 for peak RSS; native image
+sizes matched. The result does not establish small differences and does not
+qualify exact native bytes, execution or giant inputs. It indicates that the
+warm profile's large GC-related poller stacks are not evidence of a large
+cold-cohort opportunity from changing GC policy. This was an environment-only
+diagnostic, not a proposal to mutate a caller's GC settings. The host was not
+isolated from unrelated activity; local hashes do not prove historical artifact
+identity. The shared host lock covered capture. Raw data and summary are
+`/tmp/wago-gogc-switch-173.jsonl` and
+`/tmp/wago-gogc-switch-173-summary.json`.
