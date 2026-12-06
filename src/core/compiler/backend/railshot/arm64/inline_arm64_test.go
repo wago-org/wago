@@ -77,6 +77,9 @@ func TestAllCallsWillInlineDeepControlArm64(t *testing.T) {
 	if !allCallsWillInline(&wasm.Func{BodyBytes: body}, targets, policy) {
 		t.Fatal("deep block-nested direct call was not recognized as fully inlineable")
 	}
+	if _, ok := planInlinedCallees(&wasm.Func{BodyBytes: body}, targets, true); !ok {
+		t.Fatal("combined plan missed the deep block-nested call")
+	}
 
 	// A loop in the deep fallback must still activate the loop regression guard.
 	body = []byte{0x00}
@@ -89,6 +92,39 @@ func TestAllCallsWillInlineDeepControlArm64(t *testing.T) {
 	}
 	if allCallsWillInline(&wasm.Func{BodyBytes: body}, targets, policy) {
 		t.Fatal("regressive call in a deeply nested loop was classified as fully inlineable")
+	}
+	if _, ok := planInlinedCallees(&wasm.Func{BodyBytes: body}, targets, true); ok {
+		t.Fatal("combined plan admitted a regressive call in a deep loop")
+	}
+}
+
+func TestCombinedInlinePlanMatchesCallProofArm64(t *testing.T) {
+	for _, name := range []string{"semantic/coremark/coremark.wasm", "semantic/yyjson/yyjson.wasm", "semantic/pcre2/pcre2.wasm"} {
+		t.Run(name, func(t *testing.T) {
+			m := readParallelTestModuleArm64(t, "../../../../../../corpus/workloads/"+name)
+			policy := currentCodegenPolicy()
+			hints, _, _, err := computeModuleHints(m, m.GlobalCount(), m.ImportedFuncCount())
+			if err != nil {
+				t.Fatal(err)
+			}
+			targets := buildInlineTargets(m, hints, policy)
+			for i := range m.Code {
+				_, got := planInlinedCallees(&m.Code[i], targets, true)
+				if want := allCallsWillInline(&m.Code[i], targets, policy); got != want {
+					t.Fatalf("function %d: combined proof = %v, old proof = %v", i, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCombinedInlinePlanKeepsTargetsAfterRejectedCallArm64(t *testing.T) {
+	data := &inlineTargetData{slots: []uint32{1}, targets: []inlineTarget{{globalIdx: 0}}}
+	targets := inlineTargetTable{data: data, classifier: wasm.NewModuleInstructionClassifier(&wasm.Module{}, true)}
+	body := []byte{0x10, 1, 0x10, 0, 0x0b} // Missing target first; valid target second.
+	callees, all := planInlinedCallees(&wasm.Func{BodyBytes: body}, targets, true)
+	if all || len(callees) != 1 || callees[0].globalIdx != 0 {
+		t.Fatalf("combined plan = %v, all=%v", callees, all)
 	}
 }
 

@@ -920,9 +920,11 @@ func (f *fn) reserveInlineLocals(callees []*inlineTarget, targets inlineTargetTa
 // inline targets it calls, in first-call order. Computed before frame setup so
 // the caller's guard-page pin exclusion can be re-derived from the callees
 // (whether any touches memory), and reused by reserveInlineLocals.
-func collectInlinedCallees(caller *wasm.Func, targets inlineTargetTable) []*inlineTarget {
+// planInlinedCallees gathers the targets and, when requested, proves that all
+// calls can be spliced. Both consumers use the same decoded function walk.
+func planInlinedCallees(caller *wasm.Func, targets inlineTargetTable, proveAll bool) ([]*inlineTarget, bool) {
 	if targets.empty() || len(caller.BodyBytes) == 0 {
-		return nil
+		return nil, false
 	}
 	var out []*inlineTarget
 	var smallSeen [inlineLinearSeenTargets]int
@@ -930,10 +932,50 @@ func collectInlinedCallees(caller *wasm.Func, targets inlineTargetTable) []*inli
 	var largeSeen map[int]struct{}
 	r := wasm.NewReader(caller.BodyBytes)
 	var imm wasm.InstructionImmediate
+	var controlLoops uint64
+	controlDepth, loopDepth := 0, 0
+	var deepControls []bool
+	sawCall, allInline := false, true
 	for r.HasNext() {
 		op, err := r.Byte()
 		if err != nil {
-			return out
+			return out, false
+		}
+		if proveAll && allInline {
+			switch op {
+			case 0x02, 0x04:
+				if controlDepth < 64 {
+					controlLoops &^= uint64(1) << controlDepth
+				} else {
+					deepControls = append(deepControls, false)
+				}
+				controlDepth++
+			case 0x03:
+				if controlDepth < 64 {
+					controlLoops |= uint64(1) << controlDepth
+				} else {
+					deepControls = append(deepControls, true)
+				}
+				controlDepth++
+				loopDepth++
+			case 0x0b:
+				if controlDepth != 0 {
+					controlDepth--
+					var wasLoop bool
+					if controlDepth < 64 {
+						bit := uint64(1) << controlDepth
+						wasLoop = controlLoops&bit != 0
+						controlLoops &^= bit
+					} else {
+						i := controlDepth - 64
+						wasLoop = deepControls[i]
+						deepControls = deepControls[:i]
+					}
+					if wasLoop {
+						loopDepth--
+					}
+				}
+			}
 		}
 		if _, ok := wasm.ImmediateFreeInstructionKind(op); ok {
 			continue
@@ -942,47 +984,62 @@ func collectInlinedCallees(caller *wasm.Func, targets inlineTargetTable) []*inli
 		if op == 0x10 { // call
 			idx, err := r.U32()
 			if err != nil {
-				return out
+				return out, false
 			}
+			sawCall = true
 			t = targets.target(int(idx))
+			if proveAll && (t == nil || t.recursive() || loopDepth != 0 && t.inlineInLoopIsRegressive()) {
+				allInline = false
+			}
 		} else {
 			switch op {
 			case 0x05, 0x0b: // else, end
 				continue
 			case 0x08, 0x0c, 0x0d, 0x12, 0x14, 0x15,
 				0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xd2, 0xd5, 0xd6:
+				if op == 0x12 || op == 0x14 || op == 0x15 {
+					allInline = false
+				}
 				if _, err := r.U32(); err != nil {
-					return out
+					return out, false
 				}
 				continue
 			case 0x41:
 				if _, err := r.I32(); err != nil {
-					return out
+					return out, false
 				}
 				continue
 			case 0x42:
 				if _, err := r.I64(); err != nil {
-					return out
+					return out, false
 				}
 				continue
 			case 0x43:
 				if _, err := r.Bytes(4); err != nil {
-					return out
+					return out, false
 				}
 				continue
 			case 0x44:
 				if _, err := r.Bytes(8); err != nil {
-					return out
+					return out, false
 				}
 				continue
 			}
 			if err := targets.classifier.ClassifyInto(r, op, &imm); err != nil {
-				return out
+				return out, false
+			}
+			switch imm.Kind {
+			case wasm.InstrReturnCall, wasm.InstrCallIndirect, wasm.InstrReturnCallIndirect, wasm.InstrCallRef, wasm.InstrReturnCallRef:
+				allInline = false
 			}
 			if imm.Kind != wasm.InstrCall {
 				continue
 			}
 			t = targets.target(int(imm.Index))
+			sawCall = true
+			if proveAll && (t == nil || t.recursive() || loopDepth != 0 && t.inlineInLoopIsRegressive()) {
+				allInline = false
+			}
 		}
 		if t == nil {
 			continue
@@ -1015,78 +1072,7 @@ func collectInlinedCallees(caller *wasm.Func, targets inlineTargetTable) []*inli
 		}
 		out = append(out, t)
 	}
-	return out
-}
-
-// allCallsWillInline reports whether every call in caller is a direct call that
-// the current inline plan will splice. This lets frame/register planning treat
-// such a caller as truly call-free: no BL remains to clobber LR or local pins.
-// Calls in loops honor the same regression guard as callOp.
-func allCallsWillInline(caller *wasm.Func, targets inlineTargetTable, policy CodegenPolicy) bool {
-	if targets.empty() || len(caller.BodyBytes) == 0 {
-		return false
-	}
-	r := wasm.NewReader(caller.BodyBytes)
-	var imm wasm.InstructionImmediate
-	var controlLoops uint64 // one bit per ordinary control frame
-	controlDepth := 0
-	var deepControls []bool // pathological depth beyond the fixed 64-bit stack
-	loopDepth := 0
-	sawCall := false
-	for r.HasNext() {
-		op, err := r.Byte()
-		if err != nil {
-			return false
-		}
-		if err := targets.classifier.ClassifyInto(r, op, &imm); err != nil {
-			return false
-		}
-		switch op {
-		case 0x02, 0x04: // block, if
-			if controlDepth < 64 {
-				controlLoops &^= uint64(1) << controlDepth
-			} else {
-				deepControls = append(deepControls, false)
-			}
-			controlDepth++
-		case 0x03: // loop
-			if controlDepth < 64 {
-				controlLoops |= uint64(1) << controlDepth
-			} else {
-				deepControls = append(deepControls, true)
-			}
-			controlDepth++
-			loopDepth++
-		case 0x0b: // end (the final function end has no matching entry here)
-			if controlDepth != 0 {
-				controlDepth--
-				wasLoop := false
-				if controlDepth < 64 {
-					bit := uint64(1) << controlDepth
-					wasLoop = controlLoops&bit != 0
-					controlLoops &^= bit
-				} else {
-					i := controlDepth - 64
-					wasLoop = deepControls[i]
-					deepControls = deepControls[:i]
-				}
-				if wasLoop {
-					loopDepth--
-				}
-			}
-		}
-		switch imm.Kind {
-		case wasm.InstrCall:
-			sawCall = true
-			t := targets.target(int(imm.Index))
-			if t == nil || t.recursive() || (loopDepth != 0 && t.inlineInLoopIsRegressive()) {
-				return false
-			}
-		case wasm.InstrReturnCall, wasm.InstrCallIndirect, wasm.InstrReturnCallIndirect, wasm.InstrCallRef, wasm.InstrReturnCallRef:
-			return false
-		}
-	}
-	return sawCall
+	return out, proveAll && sawCall && allInline
 }
 
 // inlinePlanTouchesMemory reports whether any spliced callee touches linear
