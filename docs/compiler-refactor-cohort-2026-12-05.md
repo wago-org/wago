@@ -1006,3 +1006,15 @@ inside Wago would affect unrelated application goroutines. It also remains
 above the target. The public probe included input and caller overhead, used Go
 1.27.1 on Darwin ARM64 with AC power, and held the shared lock. Raw samples:
 `/tmp/wago-procs-148.jsonl`.
+
+### Empty-import count fast path (rejected)
+
+A probe let `ImportedFuncCount` return zero inline for a module with no
+imports, avoiding the general import-count call visible in the repeated tiny
+compile profile. Wasm validator, ARM64 backend and public API tests passed.
+Fifteen alternating fresh-process pairs on the 148 artifacts, with Go 1.27.1,
+`GOMAXPROCS=1` and one function worker, measured candidate/current geometric
+ratios of 1.0039 for compile time and 1.0074 for peak RSS. Arithmetic mean
+workload-median compile times were 403.3 versus 402.2 microseconds. The
+candidate was discarded before native-image and execution qualification.
+Raw samples: `/tmp/wago-import-count-148.jsonl`.
