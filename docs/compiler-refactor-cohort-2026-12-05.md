@@ -838,3 +838,22 @@ geometric means with essentially unchanged peak RSS; PCRE2 compilation was
 did not justify retaining extra objects across functions, so the prototype was
 removed before byte-image qualification. Raw captures are
 `wago-cross-merge{,-repeat}-148.jsonl` and `wago-cross-merge.pprof`.
+
+After the compact-merge commit, fresh-process comparisons against exact main
+`266b67c7b947b363c04802c3500a10646dd22984` used the same 148 local artifacts.
+On Darwin ARM64, 15 paired samples gave candidate/main compile ratios of 0.9790
+geometrically and 0.9795 arithmetically; peak-RSS ratios were 0.9977 by both
+means. Arithmetic means of workload median compile times were 0.420 ms for
+main and 0.401 ms for candidate, and mean peak RSS was 8.680 and 8.660 MiB.
+
+A separate nine-pair Linux ARM64 Docker capture with `GOMAXPROCS=1` and the
+synchronized `smaps_rollup`/`VmHWM` probe gave compile ratios 1.0039 geometric
+and 1.0085 arithmetic, with average workload medians 1.247 and 1.255 ms.
+Peak-RSS ratios were 0.9950 geometric and 1.0073 arithmetic, with average
+workload medians 9.277 and 9.234 MiB. This diagnostic samples after compilation,
+not an independently observed instantaneous peak; transparent huge pages and
+VM accounting can change it. Both probes used standard Go 1.27.1, though the
+baseline Linux binary was built in the Linux environment and the candidate was
+cross-built on Darwin. Neither platform comparison meets the requested targets.
+Raw data are `wago-merge-v-main-148.jsonl` and
+`wago-merge-linux-v-main-148.jsonl`.
