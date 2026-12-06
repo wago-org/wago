@@ -3473,3 +3473,15 @@ per-launch ratios, and this nanosecond-scale result is too unstable to support
 the apparent Fibonacci regression above. The same-binary integer-square-root
 control was 0.9997 [0.9923, 1.0069]; it does not explain the separate 1.0168
 candidate/main observation. Raw control: `/tmp/wago-first-call-self-control/`.
+
+A fresh-process pre-compile check rebuilt the same lean caller after the
+compiler-only source split. Across the 148 hash-verified artifacts, fifteen
+paired before/after samples per workload at `GOMAXPROCS=1` measured mean
+workload-median peak RSS of 5.286 MiB immediately before `Compile` and
+6.613 MiB after it. The switch, input reading and configuration are the same
+within this binary; this is a caller-specific measurement, not a universal
+Go floor. It shows that meeting 31% below the measured main mean of about
+6.93 MiB requires reducing fixed process footprint as well as compile-time
+scratch for this caller. The VM and other processes remained active. Raw data,
+probe and audit are `/tmp/wago-split-source-floor-148.jsonl`,
+`/tmp/wago-split-source-floor`, and `/tmp/wago-split-source-floor-audit.txt`.
