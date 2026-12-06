@@ -464,3 +464,15 @@ but a nine-pair Linux repeat narrowed that to 0.3%, and a nine-pair run with
 between the default runs and was unchanged with huge pages disabled. The
 changes are too small and inconsistent to establish an improvement, and the
 prototype was discarded. Captures are `hint-numeric-{darwin,linux,linux-repeat,linux-nothp}-148.jsonl`.
+
+An allocation experiment reserved control-merge sidecars from the existing
+maximum nesting hint, but only once a merge was needed. The initial variant did
+not change PCRE2 allocations: that module saturates the depth threshold, which
+previously selected lazy growth. Reserving a bounded 64-frame prefix for deep
+modules reduced a `MemProfileRate=1` PCRE2 compile's total profiled allocation
+from 667.84 to 652.34 KiB (including the 304 KiB input read). In nine paired
+Darwin samples across the cohort, however, compile geometric mean increased
+0.6% and PCRE2 increased 1.6%, while peak RSS geometric mean fell 0.1%.
+The experiment was discarded. Allocation profiles perturb execution and are
+diagnostics, not RSS. Captures are `control-capacity{,-deep}-148.jsonl` and
+`wago-control-{alloc-baseline,alloc-candidate,deep-alloc}.pprof`.
