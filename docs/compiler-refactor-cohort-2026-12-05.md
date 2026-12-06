@@ -1597,3 +1597,16 @@ scratch changes. Allocation profiling perturbs execution, omits mapped memory,
 and does not measure peak RSS; it cannot explain the multi-MiB process gap.
 The shared lock covered the build and capture. Raw profile:
 `/tmp/wago-current-pcre-alloc.pprof`.
+
+### Shared loop local-type proof (rejected)
+
+An ARM64 overlay cached the all-i32 local-type check shared by the dot,
+min-plus and absolute-reduction loop recognizers, recomputing if inline-local
+storage changed length. Two 15-pair Darwin ARM64 fresh-process runs over the
+148 artifacts, Go 1.27.1, `GOMAXPROCS=1` and one worker, gave candidate/current
+geometric compile ratios of 0.9920 and 0.9915, and peak-RSS ratios of 1.0019
+and 1.0023. Native sizes matched, but byte parity, mutation-specific tests and
+broader correctness were not qualified. The small compile result came with a
+repeatable memory increase and extra per-function state, so the prototype was
+not retained. Overlay and samples: `/tmp/wago-loop-i32-cache.json` and
+`/tmp/wago-loop-i32-cache{,-repeat}-148.jsonl`.
