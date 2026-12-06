@@ -9,7 +9,6 @@ package arm64
 
 import (
 	"encoding/binary"
-	"runtime"
 )
 
 // indexedReuseWindow records one omitted X16 address computation. The proof
@@ -99,7 +98,7 @@ func (a *Asm) ValidateIndexedReuse(extraTargets []int, opaque func(pc int) bool)
 	}
 	b := a.B
 	for pc := 0; pc+4 <= len(b); pc += 4 {
-		if runtime.Compiler == "tinygo" && !indexedReuseTargetOpcode[b[pc+3]] {
+		if !indexedReuseTargetOpcode[b[pc+3]] {
 			continue
 		}
 		if opaque != nil && opaque(pc) {
