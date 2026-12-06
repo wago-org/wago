@@ -1283,3 +1283,21 @@ compile change, so the prototype was discarded before byte-image and broader
 qualification. Captures, patch and escape output:
 `/tmp/wago-function-context{,-repeat}-148.jsonl`,
 `/tmp/wago-function-context.patch`, `/tmp/wago-function-context-escape.log`.
+
+### Hot backend function layout probe (not retained)
+
+An overlay grouped 15 existing backend pipeline functions into one Go source
+file without changing their bodies. Native image hashes and sizes matched the
+prior build for 148 cohort artifacts and the giant-body fixture. Two 15-pair
+Darwin ARM64 fresh-process runs over the 148 artifacts with Go 1.27.1,
+`GOMAXPROCS=1`, and one worker measured candidate/current geometric compile
+ratios of 0.9868 and 0.9901, and peak RSS ratios of 1.0006 and 1.0006.
+Two Linux ARM64 nine-pair runs measured compile ratios of 0.9849 and 0.9755;
+synchronized post-compile high-water RSS ratios were 0.9665 and 0.9958. The
+Linux RSS readings are diagnostic, not independently sampled instantaneous
+peaks, and are sensitive to host huge-page accounting. The source reshuffle
+was not retained: it mixes backend responsibilities, its memory result is
+platform-dependent, and it does not address the requested magnitude of savings.
+The experimental overlay and raw captures are `/tmp/wago-backend-pipeline.json`,
+`/tmp/wago-backend-pipeline{,-repeat}-148.jsonl`, and
+`/tmp/wago-grouped-linux{,-repeat}-148.jsonl`.
