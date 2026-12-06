@@ -1,0 +1,14 @@
+--- a/zz_pipeline_observer_experiment.go
++++ b/zz_pipeline_observer_experiment.go
+@@ -306,0 +307,11 @@
++   if needsHint {
++    next:=data[position]
++    if next==0x6a || next==0x6b || next==0x7c || next==0x7d {
++     value:=observedShortSigned(data[start+1:position])
++     mulAdd := opcode==0x41 && *numeric.PrevOp==0x6c && next==0x6a || opcode==0x42 && *numeric.PrevOp==0x7e && next==0x7c
++     if value >= -0xfff && value <= 0xfff && !mulAdd {needsHint=false}
++    } else if opcode==0x41 && (next==0x6e || next==0x70) {
++     value:=uint32(int32(observedShortSigned(data[start+1:position])))
++     if value<=1 || value&(value-1)==0 {needsHint=false}
++    } else if opcode==0x42 && (next==0x6e || next==0x70) {needsHint=false}
++   }

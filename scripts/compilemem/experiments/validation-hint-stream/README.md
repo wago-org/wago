@@ -58,6 +58,21 @@ counts matched. It does not establish a gain or isolate the cost of the
 counters from layout and host noise. The variant was discarded; raw samples
 are `/tmp/wago-fused-lean-switch-148.jsonl`.
 
+An instrumented public-path census of the lean variant counted 87,205
+instruction callbacks across the 148 artifacts: 20,627 were i32 constants,
+16,374 ends and 11,001 conditional branches. Counts reflect this prototype's
+activation and are not timing attribution. A temporary constant filter skipped
+callbacks for short add/sub immediates and selected unsigned divisors that
+cannot contribute a register constant, while preserving the multiply-add
+case. Packed hints matched across all 148 artifacts. A 15-pair same-binary
+public screen measured 1.0133 compile and 1.0058 RSS geometric ratios, with
+matching native byte counts. This is still slower with fusion enabled. The
+filter duplicates backend-specific admission logic in the validator and is not
+production-ready; arbitrary immediates, options, images and execution remain
+unqualified. The incremental patch is `constant-filter.patch`; raw census and
+samples are `/tmp/wago-stream-opcensus-148.json` and
+`/tmp/wago-fused-const-filter-148.jsonl`.
+
 Recreate the overlay without modifying a checkout:
 
 ```sh
