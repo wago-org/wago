@@ -186,3 +186,21 @@ with RSS within 0.1%. These sub-percent timing results are sensitive to host
 noise. The ARM64 encoder, backend and public API test suites passed; all 148
 native images matched main, and a TinyGo build ran the tiny addition fixture.
 The raw captures are `asm-inplace-{cohort,repeat}.jsonl`.
+
+A variant that kept a local copy of the newly extended encoder slice removed
+additional host instructions but measured 0.4% slower on a 15-pair cohort
+comparison, with unchanged RSS; it was discarded. A separate diagnostic built
+the current compiler with Go PGO using the repeated PCRE2 compile profile.
+Across nine paired cohort samples it measured 1.1% lower compile-time geometric
+mean and unchanged RSS, with both gains and regressions across individual
+workloads. This profile-specific build is not a general solution and was not
+committed. Captures are `asm-inplace-local-cohort.jsonl` and
+`pcre-pgo-cohort.jsonl`.
+
+The earlier instrumented public-path capture (`/tmp/wago-pipeline-phases-v2.jsonl`)
+measured median backend times of 0.644/0.770 ms for CoreMark,
+5.668/6.335 ms for yyjson, and 7.649/8.866 ms for PCRE2 (backend/total,
+12 fresh samples each). Validation medians were 0.042, 0.297 and 0.570 ms.
+Instrumentation adds overhead, and these are not current-main comparisons;
+they bound the value of optimizing validation alone and direct further work
+toward backend emission and its memory footprint.
