@@ -3973,35 +3973,35 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	} else {
 		f.localType = f.localType[:nLocals]
 	}
-	i := 0
-	for _, p := range ft.Params {
-		f.localType[i] = mtOf(p)
-		i++
-	}
-	for _, run := range c.Locals.Runs {
-		for k := 0; k < int(run.Count); k++ {
-			f.localType[i] = mtOf(run.Type)
-			i++
-		}
-	}
-	// Guard mode relies on the protected linear-memory mapping instead of
-	// explicit minimum-memory checks, so the local-address proof has no
-	// consumer. Avoid a redundant full-body walk on the ordinary Darwin path.
-	if !guardMode && hints.flags.has(hintTouchesMemory) {
-		f.prepareLocalAddressBounds(c.BodyBytes)
-	}
 	if cap(f.localSlot) < nLocals {
 		f.localSlot = make([]uint32, nLocals)
 	} else {
 		f.localSlot = f.localSlot[:nLocals]
 	}
-	for i, mt := range f.localType {
-		// Validation caps a function at 65,535 locals, so even an all-v128
-		// local area fits exactly in uint32 slots. Inlined scratch is checked
-		// against the much smaller native-frame limit below before any home is
-		// consumed.
-		f.localSlot[i] = uint32(f.nLocalSlots)
-		f.nLocalSlots += mt.stackSlots()
+	// Validation caps a function at 65,535 locals, so even an all-v128
+	// local area fits exactly in uint32 slots. Construct the type and home
+	// tables together, converting each declared-local run only once.
+	i, slots := 0, 0
+	for _, param := range ft.Params {
+		typ := mtOf(param)
+		f.localType[i], f.localSlot[i] = typ, uint32(slots)
+		slots += typ.stackSlots()
+		i++
+	}
+	for _, run := range c.Locals.Runs {
+		typ := mtOf(run.Type)
+		for k := uint32(0); k < run.Count; k++ {
+			f.localType[i], f.localSlot[i] = typ, uint32(slots)
+			slots += typ.stackSlots()
+			i++
+		}
+	}
+	f.nLocalSlots = slots
+	// Guard mode relies on the protected linear-memory mapping instead of
+	// explicit minimum-memory checks, so the local-address proof has no
+	// consumer. Avoid a redundant full-body walk on the ordinary Darwin path.
+	if !guardMode && hints.flags.has(hintTouchesMemory) {
+		f.prepareLocalAddressBounds(c.BodyBytes)
 	}
 	// Integer pointer loops with calls keep canonical loaded addresses in their
 	// producer registers. Floating-point functions retain the load rename policy;
