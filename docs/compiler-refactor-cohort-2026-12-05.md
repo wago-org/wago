@@ -3750,3 +3750,33 @@ covered build and captures. Overlay, captures and audits are
 `/tmp/wago-small-image-reserve.json`,
 `/tmp/wago-small-image-reserve-148.jsonl`,
 `/tmp/wago-small-image-reserve-focus.jsonl`, and matching audit files.
+
+### Shared integer-map prefix probe (discarded)
+
+An ARM64 overlay combined the bounded source-prefix screens for the integer
+load-map and integer word-map loop recipes. It kept separate work counters,
+stored the word-screen result until after load-map emission, and retained the
+original second eligibility check and fallback if its work budget changed.
+The prototype was not fully correctness-qualified: exact malformed-input,
+feature-policy, work-budget and native-image parity tests were not run.
+Fifteen paired fresh-process samples over 148 hash-verified artifacts, one
+worker and `GOMAXPROCS=1`, measured candidate/control geometric ratios of
+1.0010 compile and 0.9982 peak RSS; native sizes matched. The active VM and
+other host activity limit precision. This small mixed result did not justify
+retaining the extra planning code. The shared lock covered the build and
+capture. Overlay, source, capture, summary and audit are
+`/tmp/wago-shared-map.json`, `/tmp/wago-shared-map-helper.go`,
+`/tmp/wago-shared-map-148.jsonl`, `/tmp/wago-shared-map-summary.json`, and
+`/tmp/wago-shared-map-audit.txt`.
+
+The current branch was also profiled on Linux ARM64 using the existing
+inverse-cold-latency weighted plan, 40 repeated rounds and one worker. Of
+21.19 seconds of samples, `bodyLoop` accounted for 53.85% cumulatively,
+`opBlock` 11.51%, `finalizePeepholes` 9.96%, and `scanExpr` 5.47%; these
+stacks overlap. Repeated warm compilation in a container with profiling is not
+fresh-process Darwin latency, peak RSS, or a direct estimate of savings.
+The first attempt lacked the read-only artifact-cache mount and failed before
+profiling; the corrected run completed under the shared lock. Raw profile,
+report and audit are `/tmp/wago-current-layout-linux.cpu`,
+`/tmp/wago-current-layout-linux-top.txt`, and
+`/tmp/wago-current-layout-linux-profile-audit2.txt`.
