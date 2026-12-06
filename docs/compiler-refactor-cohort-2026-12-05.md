@@ -1101,3 +1101,23 @@ faulted executable pages are a meaningful part of the fresh-process RSS for
 small bodies, alongside writable compiler and runtime state. Raw snapshots and
 temporary driver are `/tmp/wago-vmmap-{before,after}.txt` and
 `/tmp/wago-rss-matched.go`.
+
+### Staged tiny-compile resident text attribution
+
+A temporary overlay paused the same public compile probe at named boundaries,
+then `vmmap` sampled separate fresh processes compiling tiny-add. Go 1.27.1,
+`GOMAXPROCS=1`, one function worker; each capture used the shared lock. In the
+first instrumented binary, resident executable `__TEXT` was 2,080 KiB before
+compile, 2,208 after decode, 2,320 after validation, 3,360 after the ARM64
+backend, 3,504 after metadata construction, and 3,520 after publication. A
+second instrumented binary reported 2,064 KiB before compile, 2,672 after
+backend hints, 2,752 before compiling its first function, 3,088 just after that
+function, and 3,344 after the backend. Tiny-add contains two local functions.
+
+These are one live snapshot per phase from separate processes, not peak RSS,
+timing, or an additive accounting of allocator costs. Instrumentation can
+change code layout and page residency. They direct attention to function setup
+and emission as well as hinting; they do not establish an optimization ceiling
+or a main-versus-branch change. The overlays, driver and captures are
+`/tmp/wago-stage-rss*`, `/tmp/wago-stage-*.vmmap`, and
+`/tmp/wago-bstage-*.vmmap`.
