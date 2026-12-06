@@ -616,3 +616,31 @@ those figures. These are capacity diagnostics, not RSS or a performance
 projection, and instrumentation changes the build. They show that record
 compression alone cannot account for the multi-megabyte cohort RSS gap in
 this configuration. The capture is `operand-record-census.jsonl`.
+
+### Planning cost and execution tradeoff probe
+
+Using one Go 1.27.1 Darwin ARM64 probe binary and the same public API, a
+diagnostic policy disabled 17 inline, loop, interval and local planning
+options. A separate policy disabled ten native finalizer options. Both the
+baseline and variants used `WithOptimizations`; the variant overrides were
+resolved during compilation. In seven paired samples over the 148 artifacts,
+the planning-disabled variant had an 8.5% lower compile geometric mean and
+0.7% lower peak RSS; the finalizer-disabled variant had a 5.3% lower compile
+geometric mean and 0.2% lower RSS. Disabling both groups together measured
+11.7% lower compile and 0.9% lower RSS. These experiments change native code,
+do not isolate individual optimization costs, and are not a mathematical
+limit on what a structural refactor can save.
+
+All 148 result oracles passed for each separate policy in five paired steady
+execution launches of 15 samples. Planning-disabled candidate/main execution
+ratios averaged 1.0042 arithmetically and 1.0031 geometrically; the
+finalizer-disabled ratios were 1.0050 and 1.0044. A longer 30-pair,
+30-sample repeat for six planning-policy outliers measured grid pathfinding at
+1.070 with bootstrap interval [1.020, 1.118]; the other five intervals
+included parity. Four repeated finalizer-policy outliers had intervals
+including parity. These are noisy host-local observations, not proof that the
+remaining workloads or combined policy preserve execution. Individual-option
+grid probes were also inconclusive: six 20-pair intervals all included parity.
+No optimization was disabled in production. Raw data are
+`wago-policy-{ceiling,combined}-148.jsonl`, `wago-policy-single-4.jsonl`, and
+`policy-{planning,finalizer}-{exec,outliers}/` and `policy-grid-*/`.
