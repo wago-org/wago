@@ -1183,3 +1183,17 @@ matched. The small mixed result does not justify the added unsafe representation
 or its invariant burden, so the prototype was discarded before byte-image,
 allocation-count and broader correctness qualification. Raw samples and patch:
 `/tmp/wago-packed-hints-148.jsonl`, `/tmp/wago-packed-hints.patch`.
+
+### Exact-main refresh after fused local setup
+
+Remote main was rechecked as `266b67c7b947b363c04802c3500a10646dd22984`.
+Fifteen paired fresh-process samples across the 148 hash-verified local
+artifacts compared that main probe with the branch including fused local setup,
+both Go 1.27.1 on Darwin ARM64, `GOMAXPROCS=1`, one function worker and AC
+power under the shared host lock. Candidate/main per-workload median ratios
+were 0.9822 geometric and 0.9828 arithmetic for cold compile, and 0.9988 by
+both means for peak RSS. Arithmetic means of workload-median compile times
+were 394.2 versus 412.9 microseconds; mean peak RSS was 8.081 versus 8.091
+MiB. Native sizes matched, but this measurement did not compare bytes or run
+execution oracles. The targets remain unmet. Raw capture:
+`/tmp/wago-current-v-main-procs1-148.jsonl`.
