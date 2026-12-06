@@ -1038,3 +1038,16 @@ workload compile times differ. A useful larger handoff must cover control flow,
 local writes and effects, while preserving existing loop and allocation
 decisions. Raw counts and temporary driver are
 `/tmp/wago-shape-census.txt` and `/tmp/wago-shape-census.go`.
+
+### Single-memory-operation bounds handoff (rejected)
+
+A conservative ARM64 probe reused the existing function memory-operation count
+to skip bounds-range lookahead for call-free functions with exactly one memory
+operation and no custom instructions. The ordinary current-access bounds check
+remained in place. ARM64 backend and public API tests passed. Fifteen paired
+fresh-process samples across the 148 artifacts, with Go 1.27.1, `GOMAXPROCS=1`
+and one worker, gave candidate/current geometric ratios 0.9982 for compile and
+1.0000 for RSS. Arithmetic workload-median compile means were 397.1 versus
+396.8 microseconds. The extra function state was discarded; byte-image and
+broader correctness qualification were not attempted. Raw samples:
+`/tmp/wago-single-memory-148.jsonl`.
