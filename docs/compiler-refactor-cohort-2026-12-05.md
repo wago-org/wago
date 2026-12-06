@@ -3138,3 +3138,18 @@ RSS measurement, and does not include other scratch storage. The temporary
 instrumentation was removed. The shared host lock covered build and capture;
 raw per-workload counts are `/tmp/wago-decode-clear-census.jsonl`.
 
+### Host-call type-check setup gate (discarded)
+
+An ARM64 probe skipped the parameter, result and local type checks for the
+direct host-call fast path when its earlier admission checks had already
+rejected the function. ARM64 backend and public runtime suites passed. In 15
+paired fresh-process samples across the 148 hash-verified artifacts, Go 1.27.1
+on Darwin ARM64 with one worker and `GOMAXPROCS=1`, candidate/control
+geometric ratios were 1.0111 for compile time and 1.0016 for peak RSS. Native
+sizes matched; image hashes and execution were not separately checked. An
+active virtual machine and other processes make the small timing difference
+uncertain. The probe showed no useful gain and was discarded. The shared host
+lock covered build, tests and capture. Patch, samples and audit are
+`/tmp/wago-host-type-gate.patch`, `/tmp/wago-host-type-gate-148.jsonl` and
+`/tmp/wago-host-type-gate-audit.txt`.
+
