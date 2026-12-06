@@ -2265,3 +2265,20 @@ profiles and execution were not separately qualified. The prototype was
 discarded because the measurement did not support a meaningful gain. The
 shared host lock covered build, tests and capture. Raw samples:
 `/tmp/wago-memory-width-148.jsonl`.
+
+### Core numeric fallthrough scan
+
+The bounded fallthrough-block proof now directly advances over core numeric
+opcodes with no immediates, retaining the existing classifier for proposal-
+gated instructions. An exhaustive test checks the shortcut's opcode range
+against that classifier. Two 15-pair Darwin ARM64 fresh-process comparisons
+across 148 hash-verified artifacts, Go 1.27.1, one worker and `GOMAXPROCS=1`,
+measured candidate/control geometric compile ratios of 0.9953 and 0.9927,
+with peak-RSS ratios of 1.0001 and 1.0002. These sub-percent timing results
+are sensitive to noise and do not meet the overall target. Native-image hashes
+matched for all 148 artifacts and two giant synthetic modules, though this is
+not a metadata or full execution-oracle comparison. Shared scanner, ARM64
+backend and public runtime suites passed, along with focused register-check
+tests. TinyGo 0.41.1 using Go 1.25.8 built and compiled the tiny fixture. The
+shared host lock covered builds, tests and captures. Raw samples:
+`/tmp/wago-fallthrough-numeric{,-repeat}-148.jsonl`.
