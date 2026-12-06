@@ -2021,3 +2021,25 @@ compile time and 1.0023 for peak RSS. Native hashes, full execution oracles and
 all snapshot consumers were not separately qualified. The prototype was
 removed because it did not improve the targets. The host lock covered build,
 tests and capture. Raw samples: `/tmp/wago-empty-snapshot-map-148.jsonl`.
+
+### Startup configuration footprint controls
+
+Two Go 1.27.1 Darwin ARM64 programs read the same hash-verified artifacts with
+`GOMAXPROCS=1`, then exited without compiling. One linked Wago and constructed
+the ordinary one-worker config; the other did not link Wago. Fifteen paired
+fresh processes per artifact measured mean workload-median peak RSS of 4.641
+MiB with Wago versus 3.828 MiB without it. These are different executables;
+link layout, initialization and imported dependencies all differ, so their
+0.813 MiB difference is not a causal breakdown or a source-change saving.
+Raw samples: `/tmp/wago-config-v-stub-148.jsonl`.
+
+A second probe used one identical Wago-linked binary and switched only config
+construction after input reading. Fifteen paired processes per artifact gave
+mean workload-median peaks of 4.584 MiB with config versus 4.565 MiB without,
+a 1.0041 geometric ratio. The small difference is sensitive to process layout
+and high-water accounting. Both are before compilation and are not directly
+interchangeable with the earlier lean probe's 5.225 MiB floor: caller and
+binary layout changed. This suggests config construction alone is not a
+multi-MiB target in this caller. The shared host lock covered all builds and
+captures. Sources and data: `/tmp/wago-{config-floor,no-library-floor,config-toggle}.go`
+and `/tmp/wago-config-toggle-148.jsonl`.
