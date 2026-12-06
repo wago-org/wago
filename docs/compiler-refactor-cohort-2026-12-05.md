@@ -1826,3 +1826,15 @@ small workloads; they do not meet the overall objective. Native hash equality
 is not a metadata or execution-oracle check. The shared host lock covered both
 captures and the test/build batches. Raw samples:
 `/tmp/wago-interval-admission{,-repeat}-148.jsonl`.
+
+### Pinned-local recovery guard (discarded)
+
+An ARM64 lowering probe avoided calling the existing pinned-local recovery
+helper when a nonzero local was already resident in its register. The ARM64
+backend suite passed. Fifteen paired Darwin fresh-process samples across all
+148 hash-verified artifacts, using Go 1.27.1, `GOMAXPROCS=1` and one worker,
+measured candidate/control geometric ratios of 1.0027 for compile time and
+1.0021 for peak RSS. Native code sizes matched, but hashes and execution were
+not checked. The extra condition did not demonstrate a benefit and was
+removed. The shared host lock covered build, tests and capture. Raw samples:
+`/tmp/wago-pin-recovery-148.jsonl`.
