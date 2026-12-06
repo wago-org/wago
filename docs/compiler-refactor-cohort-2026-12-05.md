@@ -1807,3 +1807,22 @@ and PCRE2 compile medians were approximately 1% faster, but that does not
 establish a broad benefit or byte/execution parity. The additional decoder path
 was discarded. The shared host lock covered build, tests and capture. Raw
 samples: `/tmp/wago-inline-reader-148.jsonl`.
+
+### Absent interval-plan admission
+
+Local reads previously entered both interval activation and final-transfer
+helpers even when no interval plan existed; local writes similarly entered the
+activation helper. ARM64 lowering now checks for an existing interval plan
+before those calls. The helpers and register decisions are unchanged when the
+plan exists. The ARM64 backend, public runtime and `wago_regalloccheck` backend
+suites passed. Native image hashes matched the preceding implementation for
+all 148 recorded artifacts and the giant live-prefix fixture.
+
+Two 15-pair Darwin ARM64 fresh-process comparisons against the preceding branch,
+Go 1.27.1, one function worker and `GOMAXPROCS=1`, measured compile geometric
+ratios of 0.99775 and 0.99683 and peak-RSS ratios of 0.99795 and 0.99803.
+These sub-percent results are sensitive to host noise, especially for individual
+small workloads; they do not meet the overall objective. Native hash equality
+is not a metadata or execution-oracle check. The shared host lock covered both
+captures and the test/build batches. Raw samples:
+`/tmp/wago-interval-admission{,-repeat}-148.jsonl`.
