@@ -4332,3 +4332,26 @@ state and generated dispatch, so the prototype was discarded. The shared host
 lock covered build, tests and capture. Generator, raw samples and summary are
 `/tmp/wago-fast-options-generate.py`, `/tmp/wago-fast-options-173.jsonl` and
 `/tmp/wago-fast-options-173-summary.json`.
+
+### Specialized call-making body loop (discarded)
+
+An ARM64 prototype selected a separate source-order body loop for call-making
+functions when interval control, streaming reduction, store forwarding and
+select groups could not activate. The ordinary loop remained the fallback.
+ARM64 backend and public runtime suites passed. Native image sizes matched,
+but exact image bytes, execution, malformed-input coverage and other feature
+profiles were not separately qualified.
+
+Fifteen and 30 paired fresh-process samples on 173 reconstructed local IDs,
+with the identical public compile caller and Go 1.27.1 on Darwin ARM64,
+measured candidate/control geometric ratios of 0.9955 and 0.9978 for compile,
+and 0.9945 and 0.9948 for peak RSS. A subsequent 15-pair same-binary on/off
+comparison measured 1.0001 for both compile and RSS. The comparisons are
+noisy and do not isolate the earlier layout difference, but they do not show
+that the duplicate loop itself helps. It was discarded. The host was not
+isolated from unrelated activity, and verified local artifact hashes do not
+establish historical artifact identity. The shared host lock covered builds,
+tests and captures. The generator and raw samples are
+`/tmp/wago-fast-body-generate.py`, `/tmp/wago-fast-body-173.jsonl`,
+`/tmp/wago-fast-body-repeat-173.jsonl`, and
+`/tmp/wago-fast-body-switch-173.jsonl`.
