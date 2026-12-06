@@ -4516,3 +4516,25 @@ covered builds, tests and captures. Patch and samples are
 `/tmp/wago-effects-table-handoff.patch`,
 `/tmp/wago-effects-table-handoff-173.jsonl`, and
 `/tmp/wago-effects-table-handoff-repeat-173.jsonl`.
+
+### Float-map producer hint handoff (discarded)
+
+A temporary ARM64 overlay added a function-level float-load bit to the existing
+hint scan. Together with the existing float-constant hint and local types, it
+let the float-map loop recognizer skip its prefix scan when no floating producer
+could exist in the current function. Inlined bodies retained the original path;
+the AST hint path also recorded float loads. The producer check was a rejection
+proof, not a change to the vectorization recipe. This prototype was not fully
+qualified for malformed inputs, exact native bytes, metadata or execution.
+
+Fifteen alternating fresh-process pairs per reconstructed workload, standard Go
+1.27.1 on Darwin ARM64, one worker and `GOMAXPROCS=1`, gave candidate/control
+geometric ratios of 1.0047 for compile time and 1.0004 for peak RSS. All 173
+native byte counts matched. The host was not isolated, and these small changes
+are noisy. The overlay did not demonstrate a benefit and was not retained. It
+was compared against branch production binary `4f682a2b5`, not main; the local
+workloads and hashes do not prove identity to the historical Slipstream report.
+The shared host lock covered build and capture. Generator, overlay, raw samples
+and summary are `/tmp/wago-float-map-handoff.py`,
+`/tmp/wago-float-map-handoff.json`, `/tmp/wago-float-map-handoff-173.jsonl`
+and `/tmp/wago-float-map-handoff-173-summary.json`.
