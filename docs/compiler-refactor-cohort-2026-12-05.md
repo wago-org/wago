@@ -870,3 +870,12 @@ read. These are allocation diagnostics rather than RSS attribution. The
 prototype was discarded before native-image and broader qualification. Raw
 captures are `wago-frame-types{,-repeat}-148.jsonl` and
 `wago-frame-types.pprof`.
+
+An indexed block-signature probe used the existing inline scalar frame type for
+zero-parameter signatures with at most one result, avoiding their per-occurrence
+machine-type slice allocation. ARM64 backend and public API tests passed. Two
+15-pair Darwin cohort captures measured 0.55% and 0.44% lower compile geometric
+means, with peak RSS 0.15% and 0.21% higher; native code sizes matched. The
+small effect did not justify the additional representation path under the RSS
+goal, so the prototype was removed before native-image and full correctness
+qualification. Raw samples are `wago-indexed-scalar{,-repeat}-148.jsonl`.
