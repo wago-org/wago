@@ -992,3 +992,17 @@ All native image hashes matched. These small mixed differences do not establish 
 worthwhile improvement, so the added plumbing was discarded. Raw measurements:
 `/tmp/wago-type-count-148.jsonl`; Go 1.27.1, `GOMAXPROCS=16`, one
 function worker, AC power.
+
+### Go scheduler footprint on the same binary
+
+Fifteen alternating fresh-process pairs on the 148 hash-verified artifacts used
+identical candidate binaries and one function worker, changing only
+`GOMAXPROCS` from 16 to 1. Per-workload median compile-time ratios had a
+geometric mean of 0.9983; peak-RSS ratios had a geometric mean of 0.9340.
+Arithmetic mean workload-median RSS was 8.652 MiB at 16 and 8.081 MiB at 1.
+This is a process-configuration diagnostic, not a main-versus-branch improvement
+or a solution for library callers: changing a process-global runtime setting
+inside Wago would affect unrelated application goroutines. It also remains
+above the target. The public probe included input and caller overhead, used Go
+1.27.1 on Darwin ARM64 with AC power, and held the shared lock. Raw samples:
+`/tmp/wago-procs-148.jsonl`.
