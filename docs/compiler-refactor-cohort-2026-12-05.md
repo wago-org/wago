@@ -2135,3 +2135,18 @@ worker, measured candidate/control geometric ratios of 1.0001 for compile and
 feature-profile and execution parity were not separately qualified. The
 prototype was discarded. The shared host lock covered builds, tests and
 captures. Raw samples: `/tmp/wago-vector-load-fact-148.jsonl`.
+
+### Shared vector recipe eligibility (discarded)
+
+An ARM64 prototype evaluated the common policy, interruptibility, exception,
+inlining, custom-instruction, memory-width and shared-memory checks once per
+eligible loop, leaving each vector recipe's remaining checks and call order in
+place. ARM64 backend and public runtime suites passed. On 148 hash-verified
+artifacts, 15 alternating fresh-process pairs with Go 1.27.1, one worker and
+`GOMAXPROCS=1` gave candidate/control geometric ratios of 0.9965 for compile
+time and 1.0066 for peak RSS; native sizes matched. Exact image hashes and
+execution were not separately qualified. A virtual machine was consuming CPU
+during preparation, so the timing result may include interference. The
+prototype was discarded because it did not materially improve the combined
+targets. The shared host lock covered the build, tests and capture; the host
+reported AC power. Raw samples: `/tmp/wago-common-vector-148.jsonl`.
