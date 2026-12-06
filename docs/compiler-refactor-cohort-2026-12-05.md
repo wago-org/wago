@@ -4180,3 +4180,18 @@ qualified. Neither screen supports retaining these changes. The shared host
 lock covered generation, builds and measurements. Raw overlays and captures are
 `/tmp/wago-profile-layout{.json,-148.jsonl}` and
 `/tmp/wago-profile-30{.json,-148.jsonl}`.
+
+A further temporary layout placed 97 ARM64 backend and ten validator
+functions into individual earlier-sorting files ordered by the same warm Linux
+profile's symbol rank. The generator retained source build tags in these
+companions, but name-based matching can include same-named declarations and
+this overlay was not qualified across all build profiles. Fifteen paired
+fresh-process Darwin ARM64 samples per artifact measured candidate/control
+geometric ratios of 1.0090 compile and 1.0031 peak RSS; native sizes matched.
+The sample did not check exact images or execution. Host activity and the
+cross-platform, warm profile limit interpretation; the result does not
+support retaining this layout. The shared lock covered generation, build and
+capture. Overlay, generator and samples are `/tmp/wago-ranked-layout.json`,
+`/tmp/wago-ranked-layout-gen.go`, and `/tmp/wago-ranked-layout-148.jsonl`.
+The remote main reference was rechecked and remained
+`266b67c7b947b363c04802c3500a10646dd22984`.
