@@ -2660,3 +2660,25 @@ The shared host lock covered build and capture. Raw samples and overlay are
 `/tmp/wago-env-helper-148.jsonl` and `/tmp/wago-env-helper-overlay.json`.
 The remote `main` reference was rechecked at
 `266b67c7b947b363c04802c3500a10646dd22984`.
+
+### Bounded operand emission run (discarded)
+
+An ARM64 prototype extended the existing pure-integer emission run to include
+local reads and integer constants. It left effects, trapping integer
+operations, control transfers and pending operand-arena rewinds with the
+ordinary driver. The initial version reused the normal instruction dispatcher;
+a follow-up extracted the local-read lowering and handled constants directly.
+The ARM64 backend and public runtime suites passed for both; the initial
+version also passed register-check tests and matched all 148 native image
+hashes against the preceding branch.
+
+Fifteen paired Darwin ARM64 fresh-process samples on 148 hash-verified
+artifacts, Go 1.27.1 with `GOMAXPROCS=1` and one worker, gave initial
+candidate/control geometric ratios of 1.0042 compile and 1.0067 peak RSS; the
+direct version measured 1.0107 and 1.0049. Native sizes matched. The direct
+version's hashes and execution were not separately qualified. Both versions
+were discarded because they failed to improve the measured path. The shared
+host lock covered builds, tests and captures. Raw samples and the final patch
+are `/tmp/wago-operand-run{,-direct}-148.jsonl`,
+`/tmp/wago-operand-run-image-148.jsonl`, and
+`/tmp/wago-operand-run-direct-prototype.patch`.
