@@ -1969,3 +1969,17 @@ particular removable scan. These repeated-process profiles are not fresh-process
 latency or RSS measurements. Earlier profiles without matched configuration
 (`wago-dot-{enabled,disabled}{,-50k}.cpu`) are not used for attribution. The
 host lock covered builds, tests, timing and profiling.
+
+### Stripped standard-Go executable diagnostic
+
+The lean public-compile probe was rebuilt from the same branch source with Go
+1.27.1 linker flags `-s -w`. The executable shrank from approximately 9.3 MiB
+to 6.1 MiB on disk. Fifteen paired Darwin ARM64 fresh-process samples over the
+148 hash-verified artifacts, with `GOMAXPROCS=1` and one worker, measured
+stripped/unstripped geometric ratios of 1.0020 for compile and 1.0022 for peak
+RSS. Mean workload-median peak RSS was 7,237,521 versus 7,253,020 bytes.
+Native code sizes matched; native hashes and execution were not checked. This
+is a build-flag comparison on one revision, not a source improvement or a
+candidate-versus-main result. It does not indicate that reducing debug/symbol
+file bytes meaningfully reduces this caller's RSS. The shared host lock covered
+the build and capture. Raw samples: `/tmp/wago-stripped-go-148.jsonl`.
