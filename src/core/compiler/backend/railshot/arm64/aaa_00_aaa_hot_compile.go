@@ -7,10 +7,10 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1430,7 +1430,13 @@ func computeModuleHintsWithGrowCalls(m *wasm.Module, nGlobals, importedFuncs, wo
 	if uint64(totalScores) > uint64(^uint32(0)) || uint64(intervalLocals) > uint64(^uint32(0)) {
 		return nil, funcHintSidecar{}, nil, fmt.Errorf("function hint local sidecar exceeds 32-bit index capacity")
 	}
-	localScores := make([]uint32, totalScores)
+	var sharedScoreCount, savedScoreSlots int
+	if n >= minSharedZeroScoreFunctions && totalScores >= minSharedZeroScoreSlots && intervalFunctions == 0 {
+		sharedScoreCount, savedScoreSlots = sharedZeroLocalScoreCount(m, allHints, totalScores, intervalFunctions)
+	}
+	shareZeroScores := savedScoreSlots != 0
+	scoreStorage := totalScores - savedScoreSlots
+	localScores := make([]uint32, scoreStorage)
 	// Dense storage needs no per-function index. Use sparse ranges only when
 	// their index plus eligible-local payload is strictly smaller, so this
 	// representation cannot increase retained last-get bytes on modules where
@@ -1460,7 +1466,7 @@ func computeModuleHintsWithGrowCalls(m *wasm.Module, nGlobals, importedFuncs, wo
 	if parallelHintScanEligible(m, nGlobals, workers) {
 		var parallelEH bool
 		var err error
-		sparseGlobals, loopIntConsts, intervalRangeAt, parallelEH, err = scanModuleHintsParallel(m, nGlobals, importedFuncs, workers, allHints, localScores, localLastGets, compactLastGets, intervalFunctions, localEventMeta, residencyShadow, eventReserve, detailedResidency, collectLoopIntConsts, collectLoopMemoryBases)
+		sparseGlobals, loopIntConsts, intervalRangeAt, parallelEH, err = scanModuleHintsParallel(m, nGlobals, importedFuncs, workers, allHints, localScores, localLastGets, compactLastGets, intervalFunctions, localEventMeta, residencyShadow, eventReserve, detailedResidency, collectLoopIntConsts, collectLoopMemoryBases, sharedScoreCount)
 		if err != nil {
 			return nil, funcHintSidecar{}, nil, err
 		}
@@ -1471,7 +1477,7 @@ func computeModuleHintsWithGrowCalls(m *wasm.Module, nGlobals, importedFuncs, wo
 	} else {
 		var sparseAccum shared.GlobalHintAccumulator
 		eligibilityTracker := newGlobalEligibilityTracker(nGlobals)
-		scoreAt := 0
+		scoreAt := sharedScoreCount
 		intervalAt := intervalFunctions * 2
 		classifier := wasm.NewModuleInstructionClassifier(m, true)
 		var localEvents shared.LocalEventTape
@@ -1489,8 +1495,13 @@ func computeModuleHintsWithGrowCalls(m *wasm.Module, nGlobals, importedFuncs, wo
 			nLocals := int(allHints[i].localCount)
 			intervalStorage := allHints[i].flags.has(hintIntervalRegionStorage)
 			scoreCount := retainedLocalScoreCount(allHints[i])
+			sharedScores := shareZeroScores && allHints[i].immediateFreeOps&transientSharedZeroScoreMask != 0
+			scoreStart := scoreAt
+			if sharedScores {
+				scoreStart = 0
+			}
 			sparseAccum.Reset(nGlobals)
-			h := funcHintsWithStorage(localScores[scoreAt : scoreAt+scoreCount])
+			h := funcHintsWithStorage(localScores[scoreStart : scoreStart+scoreCount])
 			if compactLastGets {
 				if intervalStorage {
 					h.localLastGet = localLastGets[intervalAt : intervalAt+nLocals]
@@ -1506,7 +1517,7 @@ func computeModuleHintsWithGrowCalls(m *wasm.Module, nGlobals, importedFuncs, wo
 			}
 			h.nLocals = nLocals
 			h.localCount = uint16(nLocals)
-			h.localStart = uint32(scoreAt)
+			h.localStart = uint32(scoreStart)
 			if intervalStorage {
 				if detailedResidency {
 					localEvents.Reset(shared.LocalEventLimit)
@@ -1539,7 +1550,9 @@ func computeModuleHintsWithGrowCalls(m *wasm.Module, nGlobals, importedFuncs, wo
 			if h.loopIntConstCount != 0 {
 				loopIntConsts = append(loopIntConsts, loopIntConstHintEntry{function: uint32(i), bits: h.loopIntConst, types: h.loopIntConstTypes, count: h.loopIntConstCount})
 			}
-			scoreAt += scoreCount
+			if !sharedScores {
+				scoreAt += scoreCount
+			}
 			moduleEH = moduleEH || h.flags.has(hintModuleEH)
 			allHints[i] = h.funcHints
 			start := len(sparseGlobals)
@@ -1583,6 +1596,56 @@ func computeModuleHintsWithGrowCalls(m *wasm.Module, nGlobals, importedFuncs, wo
 		sparseGlobals:          sparseGlobals,
 		localLastGetRangeCount: uint32(intervalRangeAt / 2),
 	}, agg, nil
+}
+
+const (
+	minSharedZeroScoreFunctions = 512
+	minSharedZeroScoreSlots     = 8192
+	maxSharedZeroScoreBodyBytes = 64 << 10
+	minSavedZeroScoreSlots      = 4096
+	// Used only while assigning hint storage, then replaced by the scan result.
+	transientSharedZeroScoreMask = uint16(1 << 10)
+)
+
+// sharedZeroLocalScoreCount identifies byte-backed functions that cannot
+// touch Wasm locals. Their scores share one immutable zero vector; the other
+// functions keep separate dense vectors. Raw immediates resembling local
+// opcodes only cause conservative rejection. The byte budget bounds this
+// additional proof; unchecked functions keep their ordinary storage.
+// Interval regions keep their own score and event ranges and never share.
+func sharedZeroLocalScoreCount(m *wasm.Module, hints []funcHints, totalScores, intervalFunctions int) (sharedCount, savedSlots int) {
+	if len(m.Code) < minSharedZeroScoreFunctions || totalScores < minSharedZeroScoreSlots || intervalFunctions != 0 {
+		return 0, 0
+	}
+	remaining, sharedSlots := maxSharedZeroScoreBodyBytes, 0
+	for i := range m.Code {
+		body := m.Code[i].BodyBytes
+		if len(body) == 0 {
+			continue
+		}
+		if len(body) > remaining {
+			break
+		}
+		remaining -= len(body)
+		if bytes.IndexAny(body, "\x20\x21\x22") >= 0 {
+			continue
+		}
+		count := retainedLocalScoreCount(hints[i])
+		if count == 0 {
+			continue
+		}
+		hints[i].immediateFreeOps |= transientSharedZeroScoreMask
+		sharedCount = max(sharedCount, count)
+		sharedSlots += count
+	}
+	savedSlots = sharedSlots - sharedCount
+	if savedSlots < minSavedZeroScoreSlots {
+		for i := range hints {
+			hints[i].immediateFreeOps &^= transientSharedZeroScoreMask
+		}
+		return 0, 0
+	}
+	return sharedCount, savedSlots
 }
 
 // parallelHintScanEligible bounds the extra dense global scratch retained by

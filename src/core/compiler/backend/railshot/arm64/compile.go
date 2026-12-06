@@ -1576,14 +1576,18 @@ func newParallelHintWorkers(m *wasm.Module, nGlobals, workers int) []parallelHin
 	return states
 }
 
-func scanModuleHintsParallel(m *wasm.Module, nGlobals, importedFuncs, workers int, allHints []funcHints, localScores, localLastGets []uint32, compactLastGets bool, intervalFunctions int, localEventMeta []uint32, residencyShadow []shared.ResidencyShadowEntry, eventReserve int, detailedResidency, collectLoopIntConsts, collectLoopMemoryBases bool) (sparseGlobals []shared.GlobalHint, loopIntConsts []loopIntConstHintEntry, intervalRangeAt int, moduleEH bool, err error) {
+func scanModuleHintsParallel(m *wasm.Module, nGlobals, importedFuncs, workers int, allHints []funcHints, localScores, localLastGets []uint32, compactLastGets bool, intervalFunctions int, localEventMeta []uint32, residencyShadow []shared.ResidencyShadowEntry, eventReserve int, detailedResidency, collectLoopIntConsts, collectLoopMemoryBases bool, sharedScoreCount int) (sparseGlobals []shared.GlobalHint, loopIntConsts []loopIntConstHintEntry, intervalRangeAt int, moduleEH bool, err error) {
 	// Assign every worker-owned local range before starting goroutines. globalStart
 	// temporarily carries the last-get start and is replaced during flattening.
-	scoreAt, intervalAt := 0, intervalFunctions*2
+	scoreAt, intervalAt := sharedScoreCount, intervalFunctions*2
 	for i := range allHints {
 		h := &allHints[i]
 		nLocals := int(h.localCount)
+		sharedScores := sharedScoreCount != 0 && h.immediateFreeOps&transientSharedZeroScoreMask != 0
 		h.localStart = uint32(scoreAt)
+		if sharedScores {
+			h.localStart = 0
+		}
 		if h.flags.has(hintIntervalRegionStorage) {
 			lastGetAt := scoreAt
 			if compactLastGets {
@@ -1595,7 +1599,9 @@ func scanModuleHintsParallel(m *wasm.Module, nGlobals, importedFuncs, workers in
 			}
 			h.globalStart = uint32(lastGetAt)
 		}
-		scoreAt += retainedLocalScoreCount(*h)
+		if !sharedScores {
+			scoreAt += retainedLocalScoreCount(*h)
+		}
 	}
 
 	states := newParallelHintWorkers(m, nGlobals, workers)

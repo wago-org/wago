@@ -141,7 +141,7 @@ type loopIntConstHintEntry struct {
 }
 
 type funcHintSidecar struct {
-	localScore             []uint32
+	localScore             []uint32 // immutable after scanning; zero-score views may share backing
 	localLastGet           []uint32
 	sparseGlobals          []shared.GlobalHint
 	localEventMeta         []uint32 // ordered localStart, packed event summary pairs

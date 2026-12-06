@@ -4653,3 +4653,36 @@ hashes are verified but do not establish identity to the historical report;
 the host was not isolated, and absolute measurements shifted between batches.
 The host lock covered builds and captures. Method, outliers and raw paths are
 in the experiment README.
+
+### Sharing proven-zero ARM64 local scores
+
+The reconstructed 173-ID cohort retains a mean of about 530 bytes per module
+for ARM64 function hint headers and local-score and last-get sidecars; its
+largest module has 301 functions. A many-function synthetic case exposes a
+different worst case: 5,000 functions with 64 unused locals previously retained
+1,280,000 bytes of zero scores. The new path shares a zero vector for
+individual functions whose raw bodies contain no local instruction byte.
+Immediate bytes can conservatively prevent sharing. The proof examines at
+most 64 KiB and requires at least 512 functions, 8,192 score slots and 4,096
+saved slots; functions with interval-region storage remain dense. If exception
+handling is discovered late, the scores are materialized into dense storage.
+
+Two 30-pair Darwin ARM64 standard-Go fresh-process comparisons against the
+immediately preceding branch reduced peak RSS by 12.4–12.5% on the all-unused
+case and 6.3–6.4% with half the functions reading a local. Compile timings
+were noisy, especially on the all-unused case. These are synthetic cases, not
+an overall improvement: no 173-ID cohort module selects this path. A 15-pair
+cohort screen produced candidate/previous geometric ratios of 0.9986 for
+compile time and 0.9960 for RSS, consistent with noise. The host was not
+isolated. The generator under `scripts/compilemem/experiments/shared-zero-scores`
+reproduces both Wasm input hashes. Raw samples are in
+`/tmp/wago-mixed-score-stress{,-repeat}.jsonl` and
+`/tmp/wago-mixed-score-173.jsonl`.
+
+Native images and selected metadata matched the previous branch for all 173
+IDs and both stress modules under default and explicit bounds (350
+comparisons). Serial and parallel hint tests cover mixed functions, calls,
+the proof budget and late exception handling; targeted race tests, public
+execution and full ARM64 register-allocation-check package tests passed.
+Linux ARM64 standard-Go cross-build and Darwin TinyGo smoke compile passed.
+These checks do not prove full-corpus execution performance parity.
