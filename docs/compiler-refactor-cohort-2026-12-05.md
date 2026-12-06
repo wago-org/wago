@@ -502,3 +502,23 @@ difference. Program layout, initialization and other caller behavior remain
 confounded. These timings are not a compiler improvement or an exact-main
 comparison. Captures are `linux-lean-harness-148.jsonl` and
 `linux-hash-toggle-148.jsonl`.
+
+### Register-owned operand rewind
+
+The operand arena can now compact a live schedule whose values own registers:
+it remaps both register-owner arrays along with the nodes and deferred edges.
+An owner outside the live schedule still rejects the rewind before mutation.
+Pinned registers, inlining and other prior conservative boundaries remain.
+On the giant live-prefix fixture, the diagnostic peak scratch envelope fell
+from 583,680 to 18,432 bytes. Thirty paired Darwin samples against the preceding
+branch showed 0.6% lower compile time and 0.6% lower RSS; seven paired samples
+on the 148-artifact cohort showed 0.3% lower compile geometric mean and 0.2%
+lower peak-RSS geometric mean. These small timing and RSS changes are not proof
+of a general improvement and do not meet the overall goal.
+
+All 149 native-image hashes matched the preceding branch. Full ARM64 backend
+and public API suites, targeted Linux ARM64 tests, the public concurrency race
+tests, and targeted register-check tests passed. A TinyGo 0.41.1 build using
+Go 1.25.8 compiled the tiny fixture. Raw captures are
+`wago-register-rewind-{giant,148}.jsonl`, `wago-register-native-parity.json`,
+and `wago-register-ledger-{before,after}.*`.
