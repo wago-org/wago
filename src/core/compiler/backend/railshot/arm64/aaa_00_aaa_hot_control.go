@@ -1,0 +1,1647 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build arm64
+
+
+package arm64
+
+import (
+	"fmt"
+	"slices"
+
+	"github.com/wago-org/wago/internal/buildfeatures"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
+)
+
+func (fr *ctrlFrame) branchArity() int { return int(fr.branchN) }
+
+func (fr *ctrlFrame) baseTypeStart() int { return int(uint8(fr.baseTypes)) }
+
+func (fr *ctrlFrame) baseTypeCount() int {
+	if fr.has(ctrlColdBaseTypes) {
+		return len(fr.types) - fr.paramN - fr.resultN
+	}
+	return int(uint8(fr.baseTypes >> 8))
+}
+
+func (fr *ctrlFrame) setBaseTypeRange(start, count int) {
+	if uint(start) > 255 || uint(count) > 255 {
+		panic("arm64: control base-type range exceeds packed storage")
+	}
+	fr.baseTypes = uint16(uint8(start)) | uint16(uint8(count))<<8
+}
+
+func (fr *ctrlFrame) has(flag ctrlFlags) bool { return fr.flags&flag != 0 }
+
+func (fr *ctrlFrame) set(flag ctrlFlags, enabled bool) {
+	if enabled {
+		fr.flags |= flag
+	} else {
+		fr.flags &^= flag
+	}
+}
+
+func (m *ctrlFrameMerge) countedLoop() (counter int, ok bool) {
+	if m == nil {
+		return 0, false
+	}
+	encoded := (m.loopSetMeta & countedLoopCounterMask) >> countedLoopShift
+	if encoded == 0 {
+		return 0, false
+	}
+	return int(encoded - 1), true
+}
+
+// tryCountedLoopLatch recognizes the exact tail of a top-tested i32 countdown
+// and branches from the decrement flags directly to the loop body. Interruptible
+// loops retain their header poll and are deliberately excluded.
+func (f *fn) tryCountedLoopLatch(r *wasm.Reader, x int) (bool, error) {
+	// The fused latch consumes the branch before the main reader sees it.
+	// Retain ordinary backedge reconciliation while regional homes are live.
+	if f.intervalControl && f.intervalActive != 0 {
+		return false, nil
+	}
+	if !f.opt(optCountedLoopLatch) || f.loopInterruptible() || f.usesCalls && !f.inCallFreeLoop() || len(f.ctrl) < 2 || f.s.back() != nil {
+		return false, nil
+	}
+	loop := &f.ctrl[len(f.ctrl)-1]
+	outer := &f.ctrl[len(f.ctrl)-2]
+	if loop.kind != cfLoop || loop.paramN != 0 || loop.resultN != 0 || outer.kind != cfBlock || outer.branchArity() != 0 {
+		return false, nil
+	}
+	counter, ok := f.ctrlMerge(loop).countedLoop()
+	if !ok || counter != x || x < 0 || x >= len(f.localType) || f.localType[x] != mtI32 {
+		return false, nil
+	}
+	reg, isFloat, pinned := f.pinReg(x)
+	if !pinned || isFloat {
+		return false, nil
+	}
+	latchEnd, ok := inspectCountedLoopLatchTail(r, x)
+	if !ok {
+		return false, nil
+	}
+	// The replacement branch will be emitted one instruction after the current
+	// position. Reject oversized functions before changing reader or local state;
+	// the ordinary backedge has the wider imm26 range and remains valid.
+	delta := loop.controlSite + 4 - (f.a.Len() + 4)
+	if delta&3 != 0 || delta < -(1<<20) || delta >= 1<<20 {
+		return false, nil
+	}
+	if err := r.JumpTo(latchEnd); err != nil {
+		return false, err
+	}
+	f.convergeBranchLocals(loop)
+	f.invalidateLocalWriteFacts(x)
+	f.setFactsForLocal(x, 0)
+	if f.tryUnrolledLinearSumLatch(x) {
+		f.stats.peep("counted-loop-latch")
+		return true, nil
+	}
+	f.a.SubsImm32(reg, reg, 1)
+	f.markLocalDirty(x)
+	site := f.a.Bcond(condNE)
+	if !f.a.PatchBranch19(site, loop.controlSite+4) {
+		return false, fmt.Errorf("arm64: counted loop body branch out of range")
+	}
+	f.stats.peep("counted-loop-latch")
+	return true, nil
+}
+
+func (f *fn) frameEH(fr *ctrlFrame) *ctrlFrameEH {
+	if extra := f.ctrlExtra(fr); extra != nil {
+		return extra.eh
+	}
+	return nil
+}
+
+func (f *fn) ctrlMerge(fr *ctrlFrame) *ctrlFrameMerge {
+	if fr.mergeIndex == 0 {
+		return nil
+	}
+	return &f.scratchState().ctrlMerges[fr.mergeIndex-1]
+}
+
+func (f *fn) ensureCtrlMerge(fr *ctrlFrame) *ctrlFrameMerge {
+	if merge := f.ctrlMerge(fr); merge != nil {
+		return merge
+	}
+	sc := f.scratchState()
+	if sc.ctrlMerges == nil {
+		sc.ctrlMerges = make([]ctrlFrameMerge, 0, initialCtrlMergeCapacity)
+	}
+	sc.ctrlMerges = append(sc.ctrlMerges, ctrlFrameMerge{})
+	fr.mergeIndex = uint32(len(sc.ctrlMerges))
+	return &sc.ctrlMerges[fr.mergeIndex-1]
+}
+
+func (f *fn) ctrlExtra(fr *ctrlFrame) *ctrlFrameMergeExtra {
+	merge := f.ctrlMerge(fr)
+	if merge == nil || merge.extraIndex == 0 {
+		return nil
+	}
+	return &f.scratchState().ctrlExtras[merge.extraIndex-1]
+}
+
+func (f *fn) releaseCtrlMerge(fr *ctrlFrame) {
+	if fr.mergeIndex == 0 {
+		return
+	}
+	sc := f.scratchState()
+	merge := &sc.ctrlMerges[fr.mergeIndex-1]
+	extraIndex := merge.extraIndex
+	if extraIndex != 0 {
+		sc.ctrlExtras[extraIndex-1] = ctrlFrameMergeExtra{}
+	}
+	*merge = ctrlFrameMerge{extraIndex: extraIndex}
+	if int(fr.mergeIndex) <= len(sc.ctrlRoots) {
+		sc.ctrlRoots[fr.mergeIndex-1] = ctrlFrameRoots{}
+	}
+}
+
+// pushCtrl reuses a cold-merge slot previously assigned to this nesting depth.
+// Control frames are stack-disciplined, so depth is a stable bounded owner and
+// the sidecar arena grows with maximum depth rather than total blocks compiled.
+func (f *fn) pushCtrl(fr *ctrlFrame) {
+	depth := len(f.ctrl)
+	if depth < cap(f.ctrl) {
+		stale := f.ctrl[:cap(f.ctrl)][depth].mergeIndex
+		switch {
+		case fr.mergeIndex == 0:
+			fr.mergeIndex = stale
+		case stale != 0 && stale != fr.mergeIndex:
+			sc := f.scratchState()
+			fresh := fr.mergeIndex
+			if extra := sc.ctrlMerges[stale-1].extraIndex; extra != 0 {
+				sc.ctrlExtras[extra-1] = ctrlFrameMergeExtra{nextFree: sc.ctrlExtraFree}
+				sc.ctrlExtraFree = extra
+			}
+			sc.ctrlMerges[stale-1] = sc.ctrlMerges[fresh-1]
+			sc.ctrlMerges[fresh-1] = ctrlFrameMerge{}
+			if int(fresh) <= len(sc.ctrlRoots) {
+				for len(sc.ctrlRoots) < int(stale) {
+					sc.ctrlRoots = append(sc.ctrlRoots, ctrlFrameRoots{})
+				}
+				sc.ctrlRoots[stale-1] = sc.ctrlRoots[fresh-1]
+				sc.ctrlRoots[fresh-1] = ctrlFrameRoots{}
+			} else if int(stale) <= len(sc.ctrlRoots) {
+				sc.ctrlRoots[stale-1] = ctrlFrameRoots{}
+			}
+			if int(fresh) == len(sc.ctrlMerges) {
+				sc.ctrlMerges = sc.ctrlMerges[:len(sc.ctrlMerges)-1]
+			}
+			fr.mergeIndex = stale
+		}
+	}
+	fr.ehDepth = uint16(f.ehTryDepth)
+	f.ctrl = append(f.ctrl, *fr)
+	if fr.kind == cfLoop {
+		f.innermostLoop = uint32(depth + 1)
+	}
+}
+
+func (f *fn) frameBranchState(fr *ctrlFrame) packedLocStates {
+	if merge := f.ctrlMerge(fr); merge != nil {
+		return merge.branchState
+	}
+	return packedLocStates{}
+}
+
+func (f *fn) frameEntryState(fr *ctrlFrame) packedLocStates {
+	if merge := f.ctrlMerge(fr); merge != nil {
+		return merge.entryState
+	}
+	return packedLocStates{}
+}
+
+func (f *fn) setFrameBranchState(fr *ctrlFrame, state packedLocStates) {
+	if !state.empty() {
+		f.ensureCtrlMerge(fr).branchState = state
+	}
+}
+
+func (f *fn) frameBaseGCRoots(fr *ctrlFrame) []bool {
+	if !fr.has(ctrlHasBaseGCRoots) {
+		return nil
+	}
+	if roots := f.ctrlRoots(fr); roots != nil && len(roots.flags) >= fr.height {
+		return roots.flags[:fr.height]
+	}
+	return nil
+}
+
+func (fr *ctrlFrame) appendResultTypes(dst []machineType) []machineType {
+	if fr.resultN == 1 && fr.types == nil && !fr.has(ctrlColdBaseTypes) {
+		return append(dst, fr.res0)
+	}
+	start := fr.paramN
+	if fr.has(ctrlColdBaseTypes) {
+		start += fr.baseTypeCount()
+	}
+	return append(dst, fr.types[start:start+fr.resultN]...)
+}
+
+func (f *fn) setFrameBaseTypes(fr *ctrlFrame, types []machineType) {
+	fr.set(ctrlBaseTypesSet, true)
+	start := int(f.controlBaseTypeN)
+	storage := f.scratchState().functionResultTypeArena[:]
+	if start+len(types) <= len(storage) {
+		copy(storage[start:], types)
+		fr.setBaseTypeRange(start, len(types))
+		f.controlBaseTypeN += uint8(len(types))
+		return
+	}
+
+	// Unusually wide/deep control uses the frame's existing cold type backing.
+	// This preserves exact semantics without growing persistent worker state.
+	all := make([]machineType, len(types)+fr.paramN+fr.resultN)
+	copy(all, types)
+	sig := all[len(types):]
+	copy(sig, fr.types[:fr.paramN])
+	if fr.resultN == 1 && fr.types == nil {
+		sig[fr.paramN] = fr.res0
+	} else {
+		copy(sig[fr.paramN:], fr.types[fr.paramN:fr.paramN+fr.resultN])
+	}
+	fr.types = all
+	fr.set(ctrlColdBaseTypes, true)
+}
+
+func (f *fn) frameBaseTypes(fr *ctrlFrame) []machineType {
+	if fr.has(ctrlColdBaseTypes) {
+		return fr.types[:fr.baseTypeCount()]
+	}
+	start := fr.baseTypeStart()
+	return f.scratchState().functionResultTypeArena[start : start+fr.baseTypeCount()]
+}
+
+func (f *fn) releaseFrameBaseTypes(fr *ctrlFrame) {
+	if !fr.has(ctrlBaseTypesSet) {
+		return
+	}
+	if fr.has(ctrlColdBaseTypes) {
+		return
+	}
+	start := fr.baseTypeStart()
+	end := start + fr.baseTypeCount()
+	if end != int(f.controlBaseTypeN) {
+		panic(fmt.Sprintf("arm64: control base-type arena released out of order: range [%d,%d), top %d", start, end, f.controlBaseTypeN))
+	}
+	f.controlBaseTypeN = uint8(start)
+}
+
+func (f *fn) appendFrameEnd(fr *ctrlFrame, site int, conditional bool) {
+	if fr.kind == cfLoop {
+		panic("arm64: forward end site on loop frame")
+	}
+	cold := f.ensureCtrlMerge(fr)
+	packed := f.packFrameEndSite(site, conditional)
+	if packed == 0 {
+		return
+	}
+	if cold.loopSetStart == 0 {
+		cold.loopSetStart = packed
+		return
+	}
+	if cold.loopSetMeta == 0 {
+		cold.loopSetMeta = packed
+		return
+	}
+	f.appendEndSite(&f.ensureCtrlExtra(fr).ends, packed)
+}
+
+func (f *fn) frameEndSites(fr *ctrlFrame) (uint32, uint32, []uint32) {
+	if fr.kind != cfLoop {
+		if cold := f.ctrlMerge(fr); cold != nil {
+			if extra := f.ctrlExtra(fr); extra != nil {
+				return cold.loopSetStart, cold.loopSetMeta, extra.ends
+			}
+			return cold.loopSetStart, cold.loopSetMeta, nil
+		}
+	}
+	return 0, 0, nil
+}
+
+func (f *fn) patchFrameEndSites(first, second uint32, overflow []uint32) {
+	if first != 0 {
+		f.patchFrameEndSite(first)
+	}
+	if second != 0 {
+		f.patchFrameEndSite(second)
+	}
+	for _, packed := range overflow {
+		f.patchFrameEndSite(packed)
+	}
+}
+
+func (f *fn) patchFrameEndSite(packed uint32) {
+	conditional := packed&frameEndConditional != 0
+	site := int(packed&^frameEndConditional) - 1
+	if conditional {
+		f.patchBranch19(site, f.a.Len())
+	} else {
+		f.patchBranch26(site, f.a.Len())
+	}
+}
+
+func (f *fn) frameParamGCRoots(fr *ctrlFrame) []bool {
+	if !fr.has(ctrlHasParamGCRoots) {
+		return nil
+	}
+	if roots := f.ctrlRoots(fr); roots != nil && len(roots.flags) >= fr.height+fr.paramN {
+		return roots.flags[fr.height : fr.height+fr.paramN]
+	}
+	return nil
+}
+
+func (f *fn) frameResultGCRoots(fr *ctrlFrame) []bool {
+	if !fr.has(ctrlHasResultGCRoots) {
+		return nil
+	}
+	if roots := f.ctrlRoots(fr); roots != nil && len(roots.flags) >= fr.height+fr.paramN+fr.resultN {
+		start := fr.height + fr.paramN
+		return roots.flags[start : start+fr.resultN]
+	}
+	return nil
+}
+
+func (f *fn) frameColdEdges(fr *ctrlFrame) []coldEdge {
+	if extra := f.ctrlExtra(fr); extra != nil {
+		return extra.coldEdges
+	}
+	return nil
+}
+
+// A register-only join inside a loop can move a rare arm's spills onto every
+// backedge by forgetting clean slot guarantees. Keep canonical loop-contained
+// targets; acyclic targets can retain registers without that repeated cost.
+func (f *fn) registerOnlyMergeFor(fr *ctrlFrame) bool {
+	return registerOnlyMergeEnabled && !f.moduleEH && (!registerMergeLoopLimitEnabled || fr.kind != cfLoop && fr.has(ctrlAcyclicLocalMerge))
+}
+
+func (f *fn) convergeFrameBranchState(fr *ctrlFrame) {
+	state := f.frameBranchState(fr)
+	f.convergeEdgeToWithDead(&state, 0, 0, f.registerOnlyMergeFor(fr), nil)
+	f.setFrameBranchState(fr, state)
+}
+
+func (f *fn) convergeFrameBranchStateWithDead(fr *ctrlFrame, deadGP, deadFP regMask, preferredEntry *packedLocStates) {
+	state := f.frameBranchState(fr)
+	f.convergeEdgeToWithDead(&state, deadGP, deadFP, f.registerOnlyMergeFor(fr), preferredEntry)
+	f.setFrameBranchState(fr, state)
+}
+
+func rootMachineType(root *elem) machineType {
+	typ := root.st.typ
+	if root.elemKind() == ekDeferred && root.st.typ != mtNone {
+		typ = root.st.typ
+	}
+	return typ
+}
+
+func slotsOfTypes(types []machineType) int {
+	n := 0
+	for _, typ := range types {
+		n += typ.stackSlots()
+	}
+	return n
+}
+
+// depth returns the number of logical operands (valent-block roots) on the stack.
+func (f *fn) depth() int {
+	n := 0
+	for cur := f.s.prev(f.s.head); cur != f.s.head; cur = f.s.prev(f.s.baseOfValentBlock(cur)) {
+		n++
+	}
+	return n
+}
+
+// rootsBottomToTop returns the logical operands in bottom-to-top order.
+// The returned scratch slice is valid only until the next helper using f.scratchState().tmpRoots.
+func (f *fn) rootsBottomToTop() []nodeID {
+	roots := f.scratchState().tmpRoots[:0]
+	for id := f.s.head.prev; id != sentinelNodeID; {
+		roots = append(roots, id)
+		id = f.s.baseOfValentBlock(f.s.node(id)).prev
+	}
+	slices.Reverse(roots)
+	f.scratchState().tmpRoots = roots
+	return roots
+}
+
+func (f *fn) logicalTypes(roots []nodeID) []machineType {
+	types := f.scratchState().tmpTypes[:0]
+	for _, id := range roots {
+		root := f.s.node(id)
+		types = append(types, rootMachineType(root))
+	}
+	f.scratchState().tmpTypes = types
+	return types
+}
+
+func (f *fn) currentLogicalTypes() []machineType { return f.logicalTypes(f.rootsBottomToTop()) }
+
+func (f *fn) captureGCFrameShape(fr *ctrlFrame) {
+	if !f.tracksGCFrameRoots() {
+		return
+	}
+	roots := f.rootsBottomToTop()
+	if fr.height < 0 || fr.height+fr.paramN > len(roots) {
+		return
+	}
+	var flags []bool
+	for i, id := range roots[:fr.height+fr.paramN] {
+		root := f.s.node(id)
+		if root.elemKind() != ekValue || !root.st.hasGCRoot() {
+			continue
+		}
+		if flags == nil {
+			flags = make([]bool, fr.height+fr.paramN+fr.resultN)
+		}
+		flags[i] = true
+		if i < fr.height {
+			fr.set(ctrlHasBaseGCRoots, true)
+		} else {
+			fr.set(ctrlHasParamGCRoots, true)
+		}
+	}
+	if flags != nil {
+		f.ensureCtrlRoots(fr).flags = flags
+	}
+}
+
+func (f *fn) recordGCBranchResults(fr *ctrlFrame, n int) {
+	if !f.tracksGCFrameRoots() || n == 0 {
+		return
+	}
+	roots := f.rootsBottomToTop()
+	if n > len(roots) {
+		return
+	}
+	for i, id := range roots[len(roots)-n:] {
+		root := f.s.node(id)
+		if root.elemKind() != ekValue || !root.st.hasGCRoot() {
+			continue
+		}
+		f.setFrameResultGCRoot(fr, i)
+	}
+}
+
+func frameGCRootFlags(base, suffix []bool) []bool {
+	if len(base)+len(suffix) == 0 {
+		return nil
+	}
+	flags := make([]bool, 0, len(base)+len(suffix))
+	flags = append(flags, base...)
+	flags = append(flags, suffix...)
+	return flags
+}
+
+func (f *fn) moveBranchValues(fr *ctrlFrame, d, a int) {
+	// An empty edge has no values or result roots to reconcile.
+	if a == 0 && !regallocCheckEnabled {
+		return
+	}
+	if fr.kind != cfLoop {
+		f.recordGCBranchResults(fr, a)
+	}
+	types := f.currentLogicalTypes()
+	fromSlot := slotOfLogicalTypes(types, d-a)
+	toSlot := slotsOfTypes(f.frameBaseTypes(fr))
+	nSlots := slotOfLogicalTypes(types, d) - fromSlot
+	f.moveSlots(fromSlot, toSlot, nSlots)
+}
+
+func (f *fn) frameDepthTypesForFrame(fr *ctrlFrame, parameters bool) []machineType {
+	out := f.scratchState().tmpTypes[:0]
+	out = append(out, f.frameBaseTypes(fr)...)
+	if parameters {
+		out = fr.appendParameterTypes(out)
+	} else {
+		out = fr.appendResultTypes(out)
+	}
+	f.scratchState().tmpTypes = out
+	return out
+}
+
+// flush materializes every operand into canonical frame slots, condensing
+// deferred nodes, then rebuilds the stack model as canonical slot entries with
+// all registers freed. v128 values occupy two adjacent 8-byte slots.
+func (f *fn) flush() {
+	f.stats.addFlush()
+	f.invalidateGlobalsCache() // the cached cell ptr must not span a call/control boundary
+	f.invalidateBoundsCert()   // bounds facts are valid only within a straight-line region
+	roots := f.rootsBottomToTop()
+	if regallocCheckEnabled {
+		f.checkBeginFlush(roots)
+		defer f.checkEndFlush()
+	}
+	var gcRoots []bool
+	if f.tracksGCFrameRoots() {
+		gcRoots = f.scratchState().tmpGCRoots[:0]
+		for _, id := range roots {
+			root := f.s.node(id)
+			gcRoots = append(gcRoots, root.elemKind() == ekValue && root.st.hasGCRoot())
+		}
+		f.scratchState().tmpGCRoots = gcRoots
+	}
+	if f.flushWideStack(roots, gcRoots) {
+		return
+	}
+	// New allocation spills must stay above the canonical destinations that
+	// this pass is still writing, including both halves of every v128.
+	oldFloor := f.spillFloor
+	f.spillFloor = max(oldFloor, slotsOfTypes(f.scratchState().tmpFlushTypes))
+	types := f.scratchState().tmpTypes[:0]
+	slot := 0
+	for _, id := range roots {
+		root := f.s.node(id)
+		typ := rootMachineType(root)
+		if typ == mtCustom {
+			panic("custom value cannot cross a control-flow or ordinary call boundary")
+		}
+		f.stats.addFlushRoot(root.elemKind() == ekDeferred)
+		types = append(types, typ)
+		if root.elemKind() == ekValue && root.st.kind == stSlot && root.st.slotIndex() == slot && root.st.typ == typ {
+			slot += typ.stackSlots()
+			continue // already canonical
+		}
+		if typ == mtV128 {
+			x := f.materializeV128(root)
+			f.a.StrQ(SP, f.spillOff(slot), x)
+			f.releaseF(x)
+			slot += 2
+			continue
+		}
+		if root.elemKind() == ekValue && (root.st.kind == stLocalReg || root.st.kind == stGlobReg) {
+			if root.st.typ.isFloat() {
+				f.fst(SP, f.spillOff(slot), root.st.reg, true)
+			} else {
+				f.st64(SP, f.spillOff(slot), root.st.reg) // copy pinned local/global's value; never release
+			}
+			slot++
+			continue
+		}
+		if root.elemKind() == ekValue && root.st.typ.isFloat() {
+			x := f.materializeF(root)
+			f.fst(SP, f.spillOff(slot), x, true) // 8B store
+			f.releaseF(x)
+			slot++
+			continue
+		}
+		r := f.materialize(root)
+		f.st64(SP, f.spillOff(slot), r)
+		f.release(r)
+		slot++
+	}
+	f.spillFloor = oldFloor
+	f.scratchState().tmpTypes = types
+	f.setDepthTypesWithGCRoots(types, gcRoots)
+}
+
+// flushWideStack stages wide or overlapping operand stacks in a disjoint frame
+// range before copying them to canonical slots. Existing spilled roots and
+// deferred children must survive earlier canonical stores.
+func (f *fn) flushWideStack(roots []nodeID, gcRoots []bool) bool {
+	const wideFlushSlots = 64
+
+	types := f.scratchState().tmpFlushTypes[:0]
+	total := 0
+	needsStage := false
+	for _, id := range roots {
+		root := f.s.node(id)
+		typ := rootMachineType(root)
+		types = append(types, typ)
+		if root.elemKind() == ekValue && root.st.kind == stSlot && root.st.slotIndex() < total ||
+			root.isDeferred() && f.flushSpillBefore(root, total) {
+			needsStage = true
+		}
+		total += typ.stackSlots()
+	}
+	f.scratchState().tmpFlushTypes = types
+	if total <= wideFlushSlots && !needsStage {
+		return false
+	}
+
+	stageBase := f.curSpillSlot()
+	if stageBase < total {
+		stageBase = total
+	}
+	stageEnd := stageBase + total
+	if stageEnd > f.maxSpill {
+		f.maxSpill = stageEnd
+	}
+	oldFloor := f.spillFloor
+	f.spillFloor = stageEnd
+
+	slot := stageBase
+	for i, id := range roots {
+		root := f.s.node(id)
+		if diagnosticsEnabled {
+			f.stats.addFlushRoot(root.elemKind() == ekDeferred)
+		}
+		typ := types[i]
+		switch {
+		case typ == mtV128:
+			x := f.materializeV128(root)
+			f.a.StrQ(SP, f.spillOff(slot), x)
+			f.releaseF(x)
+		case typ.isFloat():
+			x := f.materializeF(root)
+			f.fst(SP, f.spillOff(slot), x, true)
+			f.releaseF(x)
+		default:
+			r := f.materialize(root)
+			f.st64(SP, f.spillOff(slot), r)
+			f.release(r)
+		}
+		slot += typ.stackSlots()
+	}
+	f.spillFloor = oldFloor
+
+	f.moveSlots(stageBase, 0, total)
+	f.setDepthTypesWithGCRoots(types, gcRoots)
+	return true
+}
+
+func (f *fn) setDepthTypesWithGCRoots(types []machineType, gcRoots []bool) {
+	f.s.head.prev, f.s.head.next = sentinelNodeID, sentinelNodeID
+	slot := 0
+	for i, typ := range types {
+		value := f.pushValue(storage{kind: stSlot, typ: typ, aux: uint32(slot)})
+		if i < len(gcRoots) {
+			value.st.setGCRoot(gcRoots[i])
+		}
+		slot += typ.stackSlots()
+	}
+	if slot > f.maxSpill {
+		f.maxSpill = slot
+	}
+	clear(f.regUser[:])
+	clear(f.fregUser[:])
+	f.pinned = 0
+	f.fpinned = 0
+	f.s.rewindPending = f.s.cur != 0
+}
+
+// blockType decodes a block's parameter and result types, plus the first
+// result's machine type (res0; mtNone when resultN == 0).
+func (f *fn) blockType(r *wasm.Reader) (params, results, frameTypes []machineType, res0 machineType, err error) {
+	b, ok := r.Peek()
+	if !ok {
+		return nil, nil, nil, mtNone, fmt.Errorf("eof in blocktype")
+	}
+	if b == 0x40 { // empty
+		_, _ = r.Byte()
+		return nil, nil, nil, mtNone, nil
+	}
+	if isValByte(b) {
+		_, _ = r.Byte()
+		mt := valByteMT(b)
+		return nil, nil, nil, mt, nil
+	}
+	if b == 0x63 || b == 0x64 { // ref null <heaptype> / ref <heaptype>
+		_, _ = r.Byte()
+		if next, ok := r.Peek(); ok && next == 0x62 { // exact indexed heap prefix
+			_, _ = r.Byte()
+		}
+		if _, e := r.S33(); e != nil {
+			return nil, nil, nil, mtNone, e
+		}
+		return nil, nil, nil, mtI64, nil
+	}
+	if buildfeatures.MultiValue == 0 {
+		return nil, nil, nil, mtNone, fmt.Errorf("multi-value is disabled in this build")
+	}
+	return f.indexedBlockType(r)
+}
+
+// convergeBranchLocals converges pinned-local state for a br/br_if/br_table
+// edge into fr's branch target. Function-frame targets (returns) need nothing —
+// the locals die — so nothing is emitted, keeping conditional returns free.
+func (f *fn) convergeBranchLocals(fr *ctrlFrame) {
+	f.publishTemporaryLoopExit(fr)
+	if fr.kind == cfFunc || f.frameLocalsDie(fr) {
+		return
+	}
+	if callFreeLoopRegionEnabled && (fr.has(ctrlLoopCallFree) || fr.has(ctrlCallFreeRegion)) {
+		return
+	}
+	f.convergeFrameBranchState(fr)
+}
+
+// Blocks inherit the nearest loop. Only leaving a loop requires searching for
+// its parent, rather than searching the entire control stack at every block.
+func (f *fn) inCallFreeLoop() bool {
+	return f.innermostLoop != 0 && f.ctrl[f.innermostLoop-1].has(ctrlLoopCallFree)
+}
+
+func (f *fn) popCtrl() {
+	last := len(f.ctrl) - 1
+	if f.loopLocalParams.depth == uint32(last+1) {
+		f.loopLocalParams = loopLocalParamHomes{}
+	}
+	fr := f.ctrl[last]
+	f.ctrl[last] = ctrlFrame{mergeIndex: fr.mergeIndex}
+	f.ctrl = f.ctrl[:last]
+	if uint32(last+1) != f.innermostLoop {
+		return
+	}
+	f.innermostLoop = 0
+	for i := last - 1; i >= 0; i-- {
+		if f.ctrl[i].kind == cfLoop {
+			f.innermostLoop = uint32(i + 1)
+			return
+		}
+	}
+}
+
+// callFreeLoopExit reports whether a branch to frame fi exits a surrounding
+// loop whose body contains no operation that can enter native or Go code. Such
+// an edge may defer local reconciliation to its taken path: no call on the hot
+// fall-through can observe the canonical slots before the loop is exited.
+func (f *fn) callFreeLoopExit(fi int) bool {
+	if !f.opt(optCallFreeLoopColdExit) {
+		return false
+	}
+	for i := len(f.ctrl) - 1; i > fi; i-- {
+		if f.ctrl[i].kind == cfLoop && f.ctrl[i].has(ctrlLoopCallFree) {
+			return true
+		}
+	}
+	return false
+}
+
+// branchJump emits the jump for a branch that targets frame fr.
+// Only explicit unconditional source branches supply the following Wasm reader.
+func (f *fn) branchJump(fr *ctrlFrame, after ...*wasm.Reader) {
+	switch fr.kind {
+	case cfLoop:
+		if f.unrollScalarPretest(fr, after...) || f.unrollScalarBranches(fr) || f.tryPretestLoopLatch(fr) {
+			return
+		}
+		// Backward unconditional branch to the loop top (imm26, ±128 MiB): emit a B
+		// placeholder and patch it immediately since the target is already known.
+		f.patchBranch26(f.a.Branch(), fr.controlSite)
+	case cfFunc:
+		// Result slots are canonical; this taken edge leaves the function.
+		var writes regallocWriteMask
+		if regallocCheckEnabled {
+			writes = f.checkTerminalWrites()
+		}
+		// The caller already converged the result to slot 0 (fr.height == 0); with
+		// the register-return hint the epilogue no longer reloads it, so load it
+		// into the return register here so every exit agrees on X0/V0 = result.
+		if f.singleRegResult {
+			if f.resultFloat {
+				f.fld(0, SP, f.spillOff(0), f.resultF64)
+			} else {
+				f.ld64(X0, SP, f.spillOff(0))
+			}
+		}
+		f.appendReturnSite(f.a.Branch())
+		if regallocCheckEnabled {
+			f.checkRestoreWrites(writes)
+		}
+	default:
+		f.appendFrameEnd(fr, f.a.Branch(), false)
+		fr.set(ctrlEndReachable, true)
+	}
+}
+
+// condBranchJump emits a single conditional branch (taken when cc holds) to
+// frame fr's target — the empty-edge fast path for br_if. It replaces the
+// `B.cond(skip) ; B target` double-branch with one instruction and no padding
+// NOP, which matters in tight loops where the fall-through NOP would otherwise
+// execute every iteration. Returns false (emitting nothing) when it cannot lower
+// the edge — a function-frame target (conditional return; the branch carries the
+// result load) or a backward loop target out of the conditional branch's imm19
+// (±1 MiB) range — so the caller falls back to the guarded double-branch form.
+func (f *fn) condBranchJump(fr *ctrlFrame, cc Cond) bool {
+	switch fr.kind {
+	case cfLoop:
+		if f.unrollScalarLatch(fr, cc) || f.unrollScalarLoopGraph(fr, cc) {
+			return true
+		}
+		site := f.a.Bcond(cc)
+		if !f.a.PatchBranch19(site, fr.controlSite) {
+			if profileEnabled && f.stats != nil && f.stats.RecordSources {
+				f.rewindProfileEmission(site)
+			}
+			f.truncateNativeCode(site) // out of imm19 range: undo and let the caller fall back
+			return false
+		}
+		return true
+	case cfBlock, cfIf:
+		f.appendFrameEnd(fr, f.a.Bcond(cc), true) // patched to the block end (imm19)
+		fr.set(ctrlEndReachable, true)
+		return true
+	}
+	return false // cfFunc: the guarded form carries the singleRegResult load
+}
+
+// alignLoopHeader uses the policy's loop alignment without padding for a
+// cooperative poll that poll-free loops no longer execute. Scoped float loops
+// retain their complete fetch boundary when cached constants shorten the body.
+func (f *fn) alignLoopHeader() {
+	// Materialize any phase debt before choosing this hot loop's address. This
+	// preserves the exact alignment decision the unoptimized stream would have
+	// made while keeping the deleted instructions off every backedge.
+	f.emitPhasePadding()
+	loopAlign := f.policy.LoopAlignLog2
+	if loopAlign == 0 {
+		loopAlign = 4
+	}
+	scopedFloat := f.nLocals <= pollFreeLoopPhaseMaxLocals && len(f.fconsts) != 0 &&
+		f.fconsts[0].loopDepth != 0
+	if scopedFloat && loopAlign < 5 {
+		// A cached FP constant removes one instruction from the loop body.
+		// Put the shortened body on a full fetch boundary instead of preserving
+		// the phase chosen for the uncached four-instruction poll.
+		loopAlign = 5
+	}
+	// Check sharing can shorten an earlier initialization loop without changing
+	// the instructions of a later hot loop. Give those later headers a full
+	// fetch boundary instead of inheriting an arbitrary half-boundary phase.
+	if f.affineBoundsLayout && loopAlign < 5 {
+		loopAlign = 5
+	}
+	f.loopSeedSite = 0
+	if f.alignCode(loopAlign) >= 4 {
+		f.loopSeedSite = f.a.Len()
+	}
+}
+
+func (f *fn) opBlock(r *wasm.Reader, op byte) error {
+	signature := *r
+	paramTypes, resultTypes, frameTypes, res0, err := f.blockType(r)
+	if err != nil {
+		return err
+	}
+	pN, rN := len(paramTypes), len(resultTypes)
+	if frameTypes == nil && res0 != mtNone {
+		rN = 1
+	}
+	kind := cfBlock
+	if op == 0x03 {
+		kind = cfLoop
+	} else if op == 0x04 {
+		kind = cfIf
+	}
+	predicate := uint32(0)
+	if kind == cfIf && !f.unreachable && pN == 0 {
+		predicate = f.inlineNonzeroPredicate(f.s.back())
+	}
+	if kind == cfIf && !f.unreachable {
+		// Caller operands precede the condition in Wasm evaluation order.
+		// Resolve their traps before lowering a possibly trapping condition.
+		f.materializePendingTraps()
+	}
+	if kind == cfIf && !f.unreachable && pN == 0 && rN == 2 {
+		if done, err := f.tryColdTupleLoopExit(r, signature, resultTypes); done || err != nil {
+			return err
+		}
+	}
+	if buildfeatures.TailCall != 0 && kind == cfIf && !f.unreachable && pN == 0 && rN == 0 {
+		if done, err := f.tryInlineColdReturn(r); done || err != nil {
+			return err
+		}
+	}
+	if buildfeatures.TailCall != 0 && kind == cfIf && !f.unreachable && pN == 0 {
+		if done, err := f.tryTailArgumentSelect(r); done || err != nil {
+			return err
+		}
+	}
+	if kind == cfIf && !f.unreachable && pN == 0 && rN == 1 && res0 == mtI32 {
+		if done, err := f.tryAffineIfSelect(r); done || err != nil {
+			return err
+		}
+		if done, err := f.trySimpleIfLocalSet(r); done || err != nil {
+			return err
+		}
+	}
+	if kind == cfIf && !f.unreachable && pN == 0 && rN == 1 && (res0 == mtI32 || res0 == mtI64) {
+		if done, err := f.tryPureIntegerIfSelect(r, res0); done || err != nil {
+			return err
+		}
+	}
+	fr := ctrlFrame{kind: kind, paramN: pN, resultN: rN, controlSite: -1, res0: res0, types: frameTypes}
+	f.setInlineNonzeroPredicate(predicate)
+	if kind == cfLoop && len(f.ctrl) == 1 {
+		f.rootLoopRangeLocal, f.rootLoopRangeMinimum, f.rootLoopRangeMaximum = 0, 0, 0
+		if !f.unreachable {
+			f.prepareRootLoopRange(r)
+		}
+	}
+	if kind == cfLoop {
+		// A loop header is also reached by backedges whose assignment versions
+		// are not represented by the current preheader state.
+		f.clearLocalValueFacts()
+	}
+
+	fr.set(ctrlEntryUnreachable, f.unreachable)
+	if kind == cfIf && !f.unreachable && f.terminalScalarIf(r, pN, rN) {
+		fr.set(ctrlIfLocalsDie, true)
+		f.stats.peep("terminal-if-local-stores-elide")
+	}
+
+	if f.straightLineBlock(r, kind, pN, rN, res0, signature) {
+		fr.controlSite = straightLineBlockSite
+	}
+	if kind == cfLoop {
+		fr.branchN = uint32(pN)
+	} else {
+		fr.branchN = uint32(rN)
+	}
+	// Phase 2/3: a block or if producing exactly one result (int → mergeReg, float
+	// → mergeFReg) carries that value in a register across all its edges (fall-
+	// through, else, br/br_if/br_table, and an if's cond-false passthrough) instead
+	// of a frame slot. Excludes loops (params, back-edge) and multi-value.
+	fr.set(ctrlRegMerge1, f.regMerge && (kind == cfBlock || kind == cfIf) && rN == 1 && res0 != mtNone && res0 != mtV128)
+	fr.set(ctrlCallFreeRegion, callFreeLoopRegionEnabled && kind != cfLoop && f.inCallFreeLoop())
+	fr.set(ctrlAcyclicLocalMerge, kind != cfLoop && f.innermostLoop == 0)
+	// A bounded block wrapping a call-free loop can retain the same register
+	// invariant through its exit. Establish every pin before the region so a
+	// preceding call cannot leave a stale register marked live at the merge.
+	if callFreeLoopRegionEnabled && kind == cfBlock && !f.unreachable && pN == 0 && rN == 0 &&
+		f.usesCalls && !f.moduleEH && len(f.customInstructions) == 0 && f.nLocals <= 64 && r.BytesLeft() <= 4096 {
+		if next, ok := r.Peek(); ok && next == 0x03 {
+			var modified [64]uint16
+			sets, hasCall := scanLoopSetLocals(r, f.classifier, modified[:0], nil)
+			if sets != nil && !hasCall {
+				f.prepareCallFreeLoopEntry()
+				fr.set(ctrlCallFreeRegion, true)
+				f.stats.peep("callfree-loop-wrapper")
+			}
+		}
+	}
+
+	wideConstContext := wideScopedLoopConstsEnabled && f.nLocals > 64 && f.pinnedLocalMask == 0 && f.fpinnedLocalMask == 0
+	wideConstProbe := kind == cfLoop && wideConstContext && f.hasWideScopedConstPrefix(r)
+	loopConstCallsPreservePins := false
+	if kind == cfLoop && !f.unreachable && ((diagnosticsEnabled && f.stats != nil) || f.usesCalls && (f.pinnedLocalMask != 0 || f.fpinnedLocalMask != 0 || wideConstProbe)) {
+		base := len(f.scratchState().loopSetLocals)
+		uses, collectConsts := f.scopedLoopConstUses()
+		if wideConstContext && !wideConstProbe {
+			collectConsts = false
+		}
+		var collect *scopedLoopConstUses
+		if collectConsts {
+			if wideConstProbe && f.pinnedLocalMask == 0 && f.fpinnedLocalMask == 0 {
+				uses.work = &f.scopedConstWork
+			}
+			collect = &uses
+		}
+		setLocals, hasCall := scanLoopSetLocals(r, f.classifier, f.scratchState().loopSetLocals, collect)
+		if f.localBase != 0 && setLocals != nil {
+			for i := base; i < len(setLocals); i++ {
+				absolute := uint64(setLocals[i]) + uint64(f.localBase)
+				if absolute > uint64(^uint16(0)) {
+					setLocals, hasCall = nil, true
+					break
+				}
+				setLocals[i] = uint16(absolute)
+			}
+		}
+		// An exhausted scan can leave a partial constant mask and no contrary
+		// call evidence. A nil set means the loop boundary was never proved.
+		pinPreservingCalls := setLocals != nil && hasCall && collect != nil && collect.callsPreservePins
+		if collectConsts && (!hasCall || pinPreservingCalls) {
+			fr.flags |= ctrlFlags(uses.mask) << 12
+			loopConstCallsPreservePins = pinPreservingCalls
+		}
+		if setLocals != nil {
+			f.scratchState().loopSetLocals = setLocals
+			cold := f.ensureCtrlMerge(&fr)
+			cold.setLoopSet(uint32(base), uint16(len(setLocals)-base))
+			callFree := !hasCall && !f.moduleEH && len(f.customInstructions) == 0
+			fr.set(ctrlLoopCallFree, callFree)
+			if callFree {
+				f.stats.peep("callfree-loop")
+			}
+		}
+	}
+	if f.unreachable {
+		f.pushCtrl(&fr)
+		f.releaseCtrlMerge(&fr)
+		return nil
+	}
+	if fr.isStraightLineBlock() {
+		fr.set(ctrlRegMerge1, false)
+		fr.height = f.depth() - pN
+		f.pushCtrl(&fr)
+		f.stats.peep("straight-line-block")
+		return nil
+	}
+	if kind == cfIf {
+		if !fr.has(ctrlCallFreeRegion) {
+			f.convergeFrameEntryState(&fr) // header snapshot: else entry / cond-false edge state
+		}
+		if isFusableCondition(f.s.back()) {
+			cond := f.s.back()
+			f.flushBelow(cond)
+			if f.opt(optZeroBranch) {
+				if creg, cOwned, wide, ok := f.condenseSimpleEqzOperand(cond); ok {
+					fr.height = f.depth() - pN
+					f.setFrameBaseTypes(&fr, f.currentLogicalTypes()[:fr.height])
+					f.captureGCFrameShape(&fr)
+					if wide {
+						fr.controlSite = f.a.Cbnz64(creg)
+					} else {
+						fr.controlSite = f.a.Cbnz32(creg)
+					}
+					if cOwned {
+						f.release(creg)
+					}
+					f.stats.peep("zero-branch")
+					f.pushCtrl(&fr)
+					return nil
+				}
+			}
+			cc := f.condenseToFlags(cond)
+			fr.height = f.depth() - pN
+			f.setFrameBaseTypes(&fr, f.currentLogicalTypes()[:fr.height])
+			f.captureGCFrameShape(&fr)
+			fr.controlSite = f.a.Bcond(invertCond(cc)) // to else/end when false
+			f.pushCtrl(&fr)
+			return nil
+		}
+		creg, cOwned := f.materializeRead(f.popValue()) // the test only reads: a pinned local needs no copy
+		fr.height = f.depth() - pN
+		f.setFrameBaseTypes(&fr, f.currentLogicalTypes()[:fr.height])
+		f.captureGCFrameShape(&fr)
+		f.flush()
+		if f.opt(optZeroBranch) {
+			fr.controlSite = f.a.Cbz32(creg) // false edge; flags are dead at this control edge
+			f.stats.peep("zero-branch")
+		} else {
+			f.a.CmpImm32(creg, 0) // CMP creg, #0 — sets NZCV (no x86 test/flag side effect)
+			fr.controlSite = f.a.Bcond(condE)
+		}
+		if cOwned {
+			f.release(creg)
+		}
+	} else {
+		fr.height = f.depth() - pN
+		f.setFrameBaseTypes(&fr, f.currentLogicalTypes()[:fr.height])
+		f.captureGCFrameShape(&fr)
+		if kind == cfLoop {
+			if homes, afterBindings, ok := f.planLoopLocalParams(r, &fr, signature); ok {
+				f.materializePendingTraps()
+				f.bindLoopLocalParams(homes, pN)
+				f.flush()
+				if err := r.JumpTo(afterBindings); err != nil {
+					return err
+				}
+				f.alignLoopHeader()
+				fr.controlSite = f.a.Len()
+				if f.loopInterruptible() {
+					f.emitInterruptCheck(true)
+				}
+				fr.set(ctrlLoopCallFree, true)
+				f.pushCtrl(&fr)
+				homes.depth = uint32(len(f.ctrl))
+				f.loopLocalParams = homes
+				f.stats.peep("loop-local-params")
+				return nil
+			}
+			if fr.has(ctrlLoopCallFree) && callFreeLoopEntryEnabled {
+				// Keep live pins in registers and reload only memory-resident ones.
+				// With no call in the body, every backedge preserves that state.
+				f.prepareCallFreeLoopEntry()
+			} else {
+				// Calling loops converge eagerly (all lsStackReg), hoisting any
+				// post-call reload out of the body.
+				f.reconcileLocals()
+				f.convergeFrameBranchState(&fr) // records the all-lsStackReg target
+			}
+		}
+		f.flush()
+		if kind == cfLoop {
+			f.settleByteBoundsPhase()
+			if pN == 0 && rN == 0 {
+				if f.emitPopcountLoopSummary(r) {
+					fr.controlSite = f.a.Len()
+					f.pushCtrl(&fr)
+					return nil
+				}
+				if f.gcArrayHelpers {
+					f.emitGCArrayCopyPrefix(r)
+				}
+				f.emitPureReduce(r)
+				if f.loopMemory {
+					f.emitMaxSumLoop(r)
+					f.emitByteReduceLoop(r)
+					f.emitDotLoop(r)
+					f.emitMinPlusLoop(r)
+					f.emitFloatMapLoop(r)
+					f.emitIntegerLoadMap(r)
+					f.emitIntegerWordMap(r)
+					f.emitAbsReduceLoop(r)
+				}
+			}
+			f.beginLoopLocalLease(r, &fr)
+			f.preloadScopedLoopConsts(&fr, loopConstCallsPreservePins)
+			f.preloadScopedFloatConsts(r)
+			if !f.alignCountedLoopBody(r, &fr) {
+				f.alignLoopHeader()
+			}
+			fr.controlSite = f.a.Len()
+			if f.loopInterruptible() {
+				f.emitInterruptCheck(true)
+			}
+		}
+	}
+	f.pushCtrl(&fr)
+	return nil
+}
+
+func (f *fn) markEHReferenceResults(fr *ctrlFrame) {
+	eh := f.frameEH(fr)
+	if eh == nil {
+		return
+	}
+	e := f.s.back()
+	for i := fr.resultN - 1; i >= 0; i-- {
+		if i < ehMaxPayloadWords+1 && eh.refResults&(1<<i) != 0 {
+			e.st.setEHRoot(true)
+		}
+		e = f.s.prev(e)
+	}
+}
+
+func (f *fn) opEnd(r *wasm.Reader) error {
+	last := len(f.ctrl) - 1
+	fr := f.ctrl[last]
+	if fr.kind != cfFunc {
+		defer f.clearLocalValueFacts()
+	}
+	if fr.kind == cfLoop {
+		defer f.releaseScopedFloatConsts(last + 1)
+	}
+	if fr.has(ctrlLoopConstScope) {
+		defer f.releaseScopedLoopConsts(uint8(fr.flags >> 12))
+	}
+	if fr.kind == cfLoop && f.linearSumLoopDepth == uint16(last+1) {
+		f.linearSumLoop = 0
+		f.linearSumLoopDepth = 0
+	}
+	branchState := f.frameBranchState(&fr)
+	entryState := f.frameEntryState(&fr)
+	baseGCRoots := f.frameBaseGCRoots(&fr)
+	paramGCRoots := f.frameParamGCRoots(&fr)
+	resultGCRoots := f.frameResultGCRoots(&fr)
+	firstEnd, secondEnd, ends := f.frameEndSites(&fr)
+	coldEdges := f.frameColdEdges(&fr)
+	// ctrl backing is reused across functions. Clear the popped slot so its
+	// variable-sized type and loop-analysis slices do not stay live in scratch.
+	f.popCtrl()
+
+	if fr.isInlineTupleFallthrough() {
+		f.releaseCtrlMerge(&fr)
+		f.releaseFrameBaseTypes(&fr)
+		if firstEnd != 0 || secondEnd != 0 || len(ends) != 0 || len(coldEdges) != 0 || !f.unreachable && f.depth() != fr.height+fr.resultN {
+			return fmt.Errorf("arm64: inline tuple fallthrough boundary mismatch")
+		}
+		return nil
+	}
+
+	if fr.isStraightLineBlock() {
+		f.releaseCtrlMerge(&fr)
+		// A private inlined callee can trap or diverge without reaching this
+		// block's end. Its isolated controls supply no caller fallthrough edge.
+		if f.unreachable {
+			return nil
+		}
+		if f.depth() != fr.height+fr.resultN {
+			return fmt.Errorf("straight-line block stack height mismatch")
+		}
+		return nil
+	}
+
+	if fr.kind == cfFunc {
+		if !f.unreachable {
+			if f.singleRegResult {
+				f.placeSingleResult() // fall-through return: result straight to X0/V0
+			} else if f.directPairResult {
+				f.placeDirectIntegerPair()
+			} else {
+				f.flush() // results land in slots [0, resultN)
+			}
+		}
+		if len(coldEdges) != 0 {
+			skip := -1
+			if !f.unreachable {
+				skip = f.a.Branch()
+			}
+			for i := range coldEdges {
+				f.patchBranch19(coldEdges[i].site, f.a.Len())
+				f.a.B = append(f.a.B, coldEdges[i].code...)
+				f.branchJump(&fr) // branch from the cold edge to the shared epilogue
+			}
+			if skip != -1 {
+				f.patchBranch26(skip, f.a.Len())
+			}
+		}
+		return nil
+	}
+
+	if fr.isColdTupleLoopExit() && !f.unreachable {
+		return fmt.Errorf("arm64: cold tuple loop continuation unexpectedly falls through")
+	}
+	fallthroughReachable := !f.unreachable
+	if fallthroughReachable {
+		f.recordGCBranchResults(&fr, fr.resultN)
+		resultGCRoots = f.frameResultGCRoots(&fr)
+		if fr.kind != cfLoop && !fr.has(ctrlCallFreeRegion) && !f.frameLocalsDie(&fr) {
+			// Merge edge: converge to the end's recorded state (or fix it).
+			// A loop end is NOT a merge — br edges target the loop TOP — so the
+			// fall-through's state simply flows out.
+			deadGP, deadFP := f.planForwardMergeDeadLocals(r, branchState, packedLocStates{})
+			var preferredEntry *packedLocStates
+			if fr.kind == cfIf && !fr.has(ctrlHasElse|ctrlEntryUnreachable) {
+				preferredEntry = &entryState
+			}
+			f.convergeFrameBranchStateWithDead(&fr, deadGP, deadFP, preferredEntry)
+			branchState = f.frameBranchState(&fr)
+		}
+		if fr.has(ctrlRegMerge1) {
+			f.reconcileMerge1(&fr) // result → mergeReg, operands below → slots
+		} else {
+			f.flush() // results at [height, height+resultN)
+		}
+	}
+	// An if without else: the cond-false path reaches end with params == results.
+	if fr.kind == cfIf && !fr.has(ctrlHasElse) && !fr.has(ctrlEntryUnreachable) {
+		for i := 0; i < len(paramGCRoots) && i < fr.resultN; i++ {
+			if paramGCRoots[i] {
+				f.setFrameResultGCRoot(&fr, i)
+			}
+		}
+		resultGCRoots = f.frameResultGCRoots(&fr)
+		// The cond-false edge arrives in the header-snapshot state; if then-side
+		// edges fixed a stronger end state (or a regMerge1 passthrough needs its
+		// value in mergeReg), a stub on this edge converges it. The then
+		// fall-through jumps over the stub.
+		deadGP, deadFP := f.planForwardMergeDeadLocals(r, branchState, entryState)
+		needLocals := false
+		if f.usesCalls && !branchState.empty() && !entryState.empty() {
+			for x := 0; x < f.nLocals; x++ {
+				reg, isFloat, ok := f.pinReg(x)
+				if !ok {
+					continue
+				}
+				target, source := branchState.get(x), entryState.get(x)
+				if source == lsReg && target != lsReg {
+					needLocals = true
+					break
+				}
+				if (target != lsStackReg && target != lsReg) || source != lsMem {
+					continue
+				}
+				dead := deadGP.has(reg)
+				if isFloat {
+					dead = deadFP.has(reg)
+				}
+				if !dead {
+					needLocals = true
+					break
+				}
+			}
+		}
+		skip := -1
+		if (fr.has(ctrlRegMerge1) || needLocals) && fallthroughReachable {
+			skip = f.a.Branch()
+		}
+		f.patchBranch19(fr.controlSite, f.a.Len()) // the false edge is a B.cond (imm19)
+		if fr.has(ctrlRegMerge1) {
+			slot := slotsOfTypes(f.frameBaseTypes(&fr))
+			if fr.res0.isFloat() {
+				f.fld(mergeFReg, SP, f.spillOff(slot), fr.res0 == mtF64) // passthrough → mergeFReg
+			} else {
+				f.ld64(mergeReg, SP, f.spillOff(slot)) // passthrough value → mergeReg
+			}
+		}
+		// Converge the cond-false edge from the header snapshot into the end state
+		// (records it when this is the only end edge).
+		if fr.has(ctrlCallFreeRegion) {
+			f.markPinnedLocalsDirty()
+		} else {
+			f.setLocalsState(entryState)
+			f.convergeFrameBranchStateWithDead(&fr, deadGP, deadFP, nil)
+			branchState = f.frameBranchState(&fr)
+		}
+		if skip != -1 {
+			f.patchBranch26(skip, f.a.Len()) // the skip is an unconditional B (imm26)
+		}
+		fr.set(ctrlEndReachable, true)
+	}
+	if fr.kind == cfLoop && len(coldEdges) != 0 {
+		skip := -1
+		if fallthroughReachable {
+			skip = f.a.Branch()
+		}
+		for i := range coldEdges {
+			f.patchBranch19(coldEdges[i].site, f.a.Len())
+			f.a.B = append(f.a.B, coldEdges[i].code...)
+			f.patchBranch26(f.a.Branch(), fr.controlSite)
+		}
+		if skip != -1 {
+			f.patchBranch26(skip, f.a.Len())
+		}
+	}
+	// Emit deferred cold br_if edges immediately before this frame's target. A
+	// hinted false path therefore falls through at its source; only the unlikely
+	// true edge reaches these fragments. Each fragment branches to the target
+	// below along with ordinary forward edges.
+	if fr.kind != cfLoop && len(coldEdges) != 0 {
+		// A normal fall-through must not execute a cold reconciliation fragment.
+		// Its skip and every cold-edge jump converge at the target below.
+		skip := -1
+		if fallthroughReachable {
+			skip = f.a.Branch()
+		}
+		for i := range coldEdges {
+			f.patchBranch19(coldEdges[i].site, f.a.Len())
+			f.a.B = append(f.a.B, coldEdges[i].code...)
+			f.appendFrameEnd(&fr, f.a.Branch(), false)
+			firstEnd, secondEnd, ends = f.frameEndSites(&fr)
+			fr.set(ctrlEndReachable, true)
+		}
+		if skip != -1 {
+			f.patchBranch26(skip, f.a.Len())
+		}
+	}
+	f.patchFrameEndSites(firstEnd, secondEnd, ends)
+	endReachable := fallthroughReachable || fr.has(ctrlEndReachable)
+	f.unreachable = !endReachable
+	if endReachable {
+		if fr.kind != cfLoop {
+			if fr.isColdTupleLoopExit() {
+				for x := range f.locals {
+					f.locals[x].state = entryState.get(x)
+				}
+			} else if fr.has(ctrlCallFreeRegion) {
+				f.markPinnedLocalsDirty()
+			} else {
+				f.setLocalsState(branchState) // merge: what every edge guaranteed
+			}
+		}
+		if fr.has(ctrlRegMerge1) {
+			// Every reaching edge left the result in the merge register (int→mergeReg,
+			// float→mergeFReg) and the operands below in canonical slots [0, height).
+			f.setDepthTypesWithGCRoots(f.frameBaseTypes(&fr), baseGCRoots)
+			var result *elem
+			if fr.res0.isFloat() {
+				result = f.pushFReg(mergeFReg, fr.res0)
+			} else {
+				result = f.pushReg(mergeReg, fr.res0)
+			}
+			if len(resultGCRoots) != 0 {
+				result.st.setGCRoot(resultGCRoots[0])
+			}
+		} else {
+			f.setDepthTypesWithGCRoots(f.frameDepthTypesForFrame(&fr, false), frameGCRootFlags(baseGCRoots, resultGCRoots))
+		}
+		if buildfeatures.ExceptionHandling != 0 {
+			f.markEHReferenceResults(&fr)
+		}
+	}
+	if buildfeatures.ExceptionHandling != 0 && fr.kind == cfTry && !fr.has(ctrlEntryUnreachable) {
+		recordOff := f.ehRecordOff(int(f.ensureFrameEH(&fr).recordIndex))
+		if endReachable {
+			f.restorePreviousEHHandler(recordOff)
+		}
+		skip := -1
+		if endReachable {
+			skip = f.a.Branch()
+		}
+		f.emitEHHandler(&fr)
+		if skip != -1 {
+			f.patchBranch26(skip, f.a.Len())
+		}
+		f.ehTryDepth--
+	}
+	f.finishDotLoop(last + 1)
+	f.finishByteReduceLoop(last + 1)
+	f.finishPureReduce(last + 1)
+	f.finishLoopLocalLease(last + 1)
+	f.releaseCtrlMerge(&fr)
+	f.freeEndsBuf(ends)
+	f.releaseFrameBaseTypes(&fr)
+	return nil
+}
+
+// branchHandlerRecord identifies the outermost installed try exited by an edge.
+// Handler records form a dense depth-indexed prefix. A target retains the prefix
+// it had at entry (including itself for a try target, whose end pops it). The
+// packed depth avoids rescanning arbitrarily deep non-try control nests. The top
+// frame also excludes the already-popped record while emitting a catch route.
+func (f *fn) branchHandlerRecord(fi int) int {
+	if f.ehTryDepth != 0 && f.ctrl[fi].ehDepth < f.ctrl[len(f.ctrl)-1].ehDepth {
+		return int(f.ctrl[fi].ehDepth)
+	}
+	return -1
+}
+
+// Emit only on the taken edge, alongside its value/local reconciliation.
+func (f *fn) restoreBranchHandlers(fi int) {
+	if buildfeatures.ExceptionHandling == 0 {
+		return
+	}
+	if record := f.branchHandlerRecord(fi); record >= 0 {
+		f.restorePreviousEHHandler(f.ehRecordOff(record))
+	}
+}
+
+// branchToFrame emits an unconditional branch edge to control frame fi: converge
+// pinned locals, flush operands, move the branched values into the frame's
+// canonical slots (or merge register), and jump. Shared by opBr's unconditional
+// path and opReturn's inlined-callee routing. The caller sets f.unreachable.
+func (f *fn) branchToFrame(fi int, after ...*wasm.Reader) {
+	fr := &f.ctrl[fi]
+	if f.loopLocalParams.depth == uint32(fi+1) {
+		f.materializePendingTraps()
+		f.bindLoopLocalParams(f.loopLocalParams, fr.paramN)
+		f.flush()
+		f.branchJump(fr, after...)
+		f.stats.peep("loop-local-params-edge")
+		return
+	}
+	f.convergeBranchLocals(fr)
+	a, d := fr.branchArity(), f.depth()
+	f.flush()
+	if fr.has(ctrlRegMerge1) {
+		f.branchEdgeToMerge1(fr, d)
+	} else {
+		f.moveBranchValues(fr, d, a)
+	}
+	f.restoreBranchHandlers(fi)
+	f.branchJump(fr, after...)
+}
+
+func (f *fn) opBr(r *wasm.Reader, conditional bool) error {
+	return f.opBrWithArithmeticFlags(r, conditional, -1)
+}
+
+func (f *fn) opBrWithArithmeticFlags(r *wasm.Reader, conditional bool, arithmeticAt int) error {
+	if f.unreachable {
+		if conditional {
+			// still need to consume nothing extra; label follows
+		}
+		_, err := r.U32() // label
+		return err
+	}
+	// Fuse `<compare> br_if L` into CMP + conditional jump. (Local convergence is
+	// per-target and happens after the label frame is resolved.)
+	if conditional && isFusableCondition(f.s.back()) {
+		top := f.s.back()
+		idx, err := r.U32()
+		if err != nil {
+			return err
+		}
+		if done, err := f.brIfSimpleEqz(r, top, idx); done || err != nil {
+			return err
+		}
+		return f.brIfFused(top, idx)
+	}
+	var creg Reg
+	cOwned := false
+	if conditional {
+		creg, cOwned = f.materializeRead(f.popValue()) // the test only reads
+	}
+	idx, err := r.U32()
+	if err != nil {
+		return err
+	}
+	fi := f.sourceLabelFrame(idx)
+	if fi < 0 {
+		return errBadLabel
+	}
+	if !conditional {
+		f.branchToFrame(fi, r)
+		f.unreachable = true
+		return nil
+	}
+	fr := &f.ctrl[fi]
+	reconcileMark := f.a.Len()
+	canDefer := f.callFreeLoopExit(fi)
+	var saved localStateSnapshot
+	if canDefer {
+		saved, canDefer = f.snapshotLocalStates()
+	}
+	f.convergeBranchLocals(fr)
+	var coldEdgeCode []byte
+	if canDefer && f.a.Len() != reconcileMark {
+		coldEdgeCode = append(coldEdgeCode, f.a.B[reconcileMark:]...)
+		if profileEnabled && f.stats != nil && f.stats.RecordSources {
+			f.rewindProfileEmission(reconcileMark)
+		}
+		f.truncateNativeCode(reconcileMark)
+		f.restoreLocalStates(saved)
+	}
+	if f.conditionalBoundsEligible() {
+		defer f.restoreConditionalBounds(f.conditionalBoundsSnapshot(-1))
+	}
+	a, d := fr.branchArity(), f.depth()
+	f.flush()
+	testAt := f.a.Len()
+	if !f.reuseArithmeticZeroFlags(arithmeticAt, creg) {
+		f.a.CmpImm32(creg, 0) // retained when the arithmetic flags cannot be reused
+	}
+	if cOwned {
+		f.release(creg)
+	}
+	// Emit the value-move edge first and measure it. The edge
+	// helpers emit only straight-line, position-independent LDR/STR/MOV — no
+	// branches or PC-relative ops — so the bytes can be relocated freely below.
+	mark := f.a.Len()
+	if fr.has(ctrlRegMerge1) {
+		f.branchEdgeToMerge1(fr, d)
+	} else {
+		f.moveBranchValues(fr, d, a)
+	}
+	f.restoreBranchHandlers(fi)
+	if len(coldEdgeCode) != 0 {
+		coldEdgeCode = append(coldEdgeCode, f.a.B[mark:]...)
+		if profileEnabled && f.stats != nil && f.stats.RecordSources {
+			f.rewindProfileEmission(mark)
+		}
+		f.truncateNativeCode(mark)
+		site := f.a.Bcond(condNE)
+		f.appendFrameColdEdge(fr, coldEdge{site: site, code: coldEdgeCode})
+		fr.set(ctrlEndReachable, true)
+		f.stats.peep("callfree-loop-exit-cold")
+		return nil
+	}
+	if f.a.Len() == mark {
+		// Preserve the normal-mode unroller's first choice. Only a remaining
+		// explicit CMP can be removed; an arithmetic-flags consumer keeps its
+		// established path and needs no extra branch instruction.
+		normalZero := normalZeroBranchEnabled && !f.policy.CompactNative && mark-testAt == 4 && fr.kind == cfLoop
+		if f.opt(optZeroBranch) && (f.policy.CompactNative || normalZero) {
+			if normalZero && f.opt(optBranchFold) && fr.kind == cfLoop && f.unrollScalarLatch(fr, condNE) {
+				return nil
+			}
+			if normalZero {
+				// Keep following function entry phases unchanged. This replaces
+				// the removed hot CMP with one word in the unreachable tail.
+				f.phasePadWords++
+				f.stats.peep("normal-zero-branch")
+			}
+			if profileEnabled && f.stats != nil && f.stats.RecordSources {
+				f.rewindProfileEmission(testAt)
+			}
+			f.truncateNativeCode(testAt)
+			if f.opt(optBranchFold) && f.zeroBranchJump(fr, creg) {
+				f.stats.peep("zero-branch")
+				return nil
+			}
+			over := f.a.Cbz32(creg)
+			f.branchJump(fr)
+			f.patchBranch19(over, f.a.Len())
+			f.stats.peep("zero-branch")
+			return nil
+		}
+		// Empty edge: one conditional branch straight to the target (taken when the
+		// condition holds, != 0), with no skip branch and no padding NOP.
+		if f.opt(optBranchFold) && f.condBranchJump(fr, condNE) {
+			return nil
+		}
+		// Fold disabled / unsupported target / out of range: guarded form (edge empty).
+		over := f.a.Bcond(condE)
+		f.branchJump(fr)
+		f.patchBranch19(over, f.a.Len())
+		return nil
+	}
+	if f.branchHintUnlikely {
+		// Emit the edge into a temporary assembler. It contains only the
+		// position-independent local/value reconciliation bytes; its final jump
+		// is emitted when the target frame closes.
+		edge := append([]byte(nil), f.a.B[mark:]...)
+		if profileEnabled && f.stats != nil && f.stats.RecordSources {
+			f.rewindProfileEmission(mark)
+		}
+		f.truncateNativeCode(mark)
+		site := f.a.Bcond(condNE)
+		f.appendFrameColdEdge(fr, coldEdge{site: site, code: edge})
+		return nil
+	}
+	// Non-empty edge: the edge is already emitted at [mark:]; insert the skip guard
+	// before it by relocating the (position-independent) edge bytes up one word.
+	f.scratchState().edgeScratch = append(f.scratchState().edgeScratch[:0], f.a.B[mark:]...)
+	if profileEnabled && f.stats != nil && f.stats.RecordSources {
+		f.rewindProfileEmission(mark)
+	}
+	f.truncateNativeCode(mark)
+	over := f.a.Bcond(condE) // skip the edge when the condition is false (== 0)
+	f.a.B = append(f.a.B, f.scratchState().edgeScratch...)
+	f.branchJump(fr)
+	f.patchBranch19(over, f.a.Len()) // `over` is a B.cond (imm19)
+	return nil
+}

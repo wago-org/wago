@@ -8,18 +8,3 @@
 //go:build arm64
 
 package arm64
-
-func needsGCObjectStub(relocs *callRelocTable) bool {
-	for i := 0; i < relocs.functions(); i++ {
-		function := relocs.serialFunction(i)
-		if relocs.results != nil {
-			function = relocs.parallelFunction(i)
-		}
-		for _, rl := range function {
-			if rl.gcObject {
-				return true
-			}
-		}
-	}
-	return false
-}

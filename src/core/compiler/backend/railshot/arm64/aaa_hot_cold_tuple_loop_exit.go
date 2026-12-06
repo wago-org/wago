@@ -8,7 +8,3 @@
 //go:build arm64
 
 package arm64
-
-func (fr *ctrlFrame) isColdTupleLoopExit() bool {
-	return fr.kind == cfBlock && fr.controlSite == coldTupleLoopExitSite
-}

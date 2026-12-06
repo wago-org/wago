@@ -108,31 +108,6 @@ func (u *scopedLoopConstUses) consume(op byte, immediate *wasm.Reader) (wasm.Ins
 	return kind, nil
 }
 
-func (f *fn) preloadScopedLoopConsts(fr *ctrlFrame, callsPreservePins bool) {
-	uses := uint8(fr.flags >> 12)
-	fr.flags &^= ctrlFlags(15 << 12)
-	if uses == 0 || (!fr.has(ctrlLoopCallFree) && !callsPreservePins) || f.scopedConstHints.loopIntConstCount == 0 {
-		return
-	}
-	h := funcHintView{}
-	// The loop scan rejects every fixed-scratch helper within this lease.
-	h.flags = f.scopedConstHints.flags &^ hintUsesBulkMem
-	for i := 0; i < int(f.scopedConstHints.loopIntConstCount); i++ {
-		if uses&(1<<i) != 0 {
-			j := h.loopIntConstCount
-			h.loopIntConst[j] = f.scopedConstHints.loopIntConst[i]
-			h.loopIntConstTypes |= (f.scopedConstHints.loopIntConstTypes >> (2 * i) & 3) << (2 * j)
-			h.loopIntConstCount++
-		}
-	}
-	base := f.iconstN
-	f.reserveLoopIntConsts(&h, true, callsPreservePins)
-	if f.iconstN != base {
-		fr.flags |= ctrlLoopConstScope | ctrlFlags(base)<<12
-		f.stats.peep("scoped-loop-int-const")
-	}
-}
-
 func (f *fn) releaseScopedLoopConsts(base uint8) {
 	for i := base; i < f.iconstN; i++ {
 		c := f.iconsts[i]

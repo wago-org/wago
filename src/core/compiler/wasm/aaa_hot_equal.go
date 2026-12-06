@@ -7,19 +7,6 @@
 
 package wasm
 
-// EqualValType reports whether two value types are structurally identical.
-func EqualValType(a, b ValType) bool { return equalValType(a, b) }
-
-func equalValType(a, b ValType) bool {
-	if a.Kind() != b.Kind() || a.Num() != b.Num() {
-		return false
-	}
-	if a.Kind() == ValRef {
-		return equalRefType(a.Ref(), b.Ref())
-	}
-	return true
-}
-
 func equalRefType(a, b RefType) bool {
 	// Bare records whether the binary used a one-byte shorthand such as
 	// funcref. It is encoding metadata, not part of WebAssembly type identity.

@@ -43,16 +43,3 @@ func nativeLoopConstExitWord(w uint32) (guardedIntegerEffects, bool) {
 	}
 	return linearSpanExitWord(w)
 }
-
-// Lease an otherwise unused native register for exactly one loop. No memory
-// operation, arithmetic result, NZCV producer/consumer or side exit is removed.
-func (f *fn) finalizeNativeLoopConsts(entries ...int) {
-	if !f.opt(optNativeLoopConst) || !f.hasLoop || f.makesCalls || f.moduleEH || f.loopInterruptible() || f.guardMode || f.threadedMemory0 || f.memoryAddr64(0) || f.opaqueFragments || f.preserveCallerPins || len(f.customInstructions) != 0 || f.tracksGCFrameRoots() {
-		return
-	}
-	n := len(f.a.B) &^ 3
-	if n > 64<<10 || !hasNativeLoopConstCandidate(f.a.B[:n]) {
-		return
-	}
-	f.emitNativeLoopConsts(n, entries)
-}

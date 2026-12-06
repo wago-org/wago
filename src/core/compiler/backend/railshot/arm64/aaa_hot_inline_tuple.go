@@ -13,10 +13,6 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-func (fr *ctrlFrame) isInlineTupleFallthrough() bool {
-	return fr.kind == cfBlock && fr.controlSite == inlineTupleFallthroughSite
-}
-
 func boundedIntegerTupleBody(code wasm.Func, facts inlineFacts, classifier wasm.ModuleInstructionClassifier) bool {
 	if !facts.regABIIntOnly || facts.results != 2 || facts.params > 4 || facts.declaredLocals > 4 ||
 		facts.params+facts.declaredLocals > 8 || facts.moduleEH || facts.hasControlCall || facts.calleeCount != 0 ||

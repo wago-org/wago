@@ -18,16 +18,3 @@ func (f *fn) privateLocalConstant(x uint32) (storage, bool) {
 	}
 	return storage{}, false
 }
-
-// The proof excludes every local written inside a loop. Outside loops, any
-// definition ends the fact for later source reads, including definitions in
-// another control arm. Entry-level constant assignments can establish it anew.
-func (f *fn) invalidatePrivateLocalConstant(local int) {
-	for i := 0; i < int(f.privateLocalConstN); i++ {
-		if f.privateLocalConsts[i].local == uint32(local) {
-			f.privateLocalConstN--
-			f.privateLocalConsts[i] = f.privateLocalConsts[f.privateLocalConstN]
-			return
-		}
-	}
-}

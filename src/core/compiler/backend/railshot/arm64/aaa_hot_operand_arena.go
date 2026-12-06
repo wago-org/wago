@@ -8,20 +8,3 @@
 //go:build arm64
 
 package arm64
-
-import (
-	"unsafe"
-)
-
-func operandArenaChunk(arena *operandArena, capacity int) []elem {
-	if arena != nil {
-		const nodeBytes = int(unsafe.Sizeof(elem{}))
-		if capacity <= (len(arena.mapping)-arena.used)/nodeBytes {
-			start := arena.used
-			arena.used += capacity * nodeBytes
-			nodes := unsafe.Slice((*elem)(unsafe.Pointer(&arena.mapping[start])), capacity)
-			return nodes[:0:capacity]
-		}
-	}
-	return make([]elem, 0, capacity)
-}

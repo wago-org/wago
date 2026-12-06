@@ -1,0 +1,323 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build arm64
+
+
+package arm64
+
+import (
+	"github.com/wago-org/wago/src/core/compiler/wasm"
+)
+
+func (f *fn) resetSymbolicLoop() *symbolicLoopScratch {
+	sc := f.scratchState()
+	if sc.symbolicLoop == nil {
+		sc.symbolicLoop = new(symbolicLoopScratch)
+	}
+	work := sc.symbolicLoop
+	work.n, work.depth = f.nLocals, 0
+	clear(work.written[:])
+	clear(work.initialRead[:])
+	for i := 0; i < work.n; i++ {
+		work.nodes[i] = dotNode{op: 0x20, a: i}
+		work.values[i] = i
+	}
+	return work
+}
+
+func (w *symbolicLoopScratch) push(node int) bool {
+	if w.depth == len(w.stack) {
+		return false
+	}
+	w.stack[w.depth] = node
+	w.depth++
+	return true
+}
+
+func (w *symbolicLoopScratch) node(value dotNode) int {
+	i := w.n
+	if i == len(w.nodes) {
+		return -1
+	}
+	w.nodes[i] = value
+	w.n++
+	return i
+}
+
+func (f *fn) inspectDotLoop(r *wasm.Reader) (plan dotLoopPlan, ok bool) {
+	if f.nLocals > 32 {
+		return
+	}
+	for _, typ := range f.localType {
+		if typ != mtI32 {
+			return
+		}
+	}
+	scan := *r
+	start := scan.Offset()
+	work := f.resetSymbolicLoop()
+	nodes, stack, values, written := &work.nodes, &work.stack, &work.values, &work.written
+	for scan.Offset()-start < 384 {
+		op, err := scan.Byte()
+		if err != nil {
+			return plan, false
+		}
+		switch op {
+		case 0x20, 0x21, 0x22:
+			x, err := scan.U32()
+			if err != nil || x >= uint32(f.nLocals) {
+				return plan, false
+			}
+			if op == 0x20 {
+				if !work.push(values[x]) {
+					return plan, false
+				}
+				continue
+			}
+			if work.depth == 0 {
+				return plan, false
+			}
+			values[x] = stack[work.depth-1]
+			written[x] = true
+			if op == 0x21 {
+				work.depth--
+			}
+		case 0x41:
+			v, err := scan.I32()
+			if err != nil {
+				return plan, false
+			}
+			x := work.node(dotNode{op: op, v: uint32(v)})
+			if x < 0 || !work.push(x) {
+				return plan, false
+			}
+		case 0x6a, 0x6b, 0x6c, 0x47:
+			if work.depth < 2 {
+				return plan, false
+			}
+			work.depth -= 2
+			x := work.node(dotNode{op: op, a: stack[work.depth], b: stack[work.depth+1]})
+			if x < 0 || !work.push(x) {
+				return plan, false
+			}
+		case 0x28:
+			mem, off, err := f.readMemArg(&scan)
+			if err != nil || mem != 0 || off > 1<<20 || work.depth == 0 {
+				return plan, false
+			}
+			x := work.node(dotNode{op: op, a: stack[work.depth-1], v: uint32(off)})
+			if x < 0 {
+				return plan, false
+			}
+			stack[work.depth-1] = x
+		case 0x0d:
+			label, err := scan.U32()
+			if err != nil || label != 0 || work.depth != 1 {
+				return plan, false
+			}
+			end, err := scan.Byte()
+			if err != nil || end != 0x0b {
+				return plan, false
+			}
+			condition := nodes[stack[0]]
+			if condition.op != 0x47 {
+				return plan, false
+			}
+			limit, increment := condition.b, condition.a
+			if nodes[limit].op != 0x41 {
+				limit, increment = increment, limit
+			}
+			if nodes[limit].op != 0x41 || nodes[increment].op != 0x6a {
+				return plan, false
+			}
+			inc := nodes[increment]
+			local, stride := inc.a, inc.b
+			if nodes[local].op != 0x20 {
+				local, stride = stride, local
+			}
+			if nodes[local].op != 0x20 || nodes[stride].op != 0x41 {
+				return plan, false
+			}
+			plan.counter, plan.step, plan.limit = nodes[local].a, nodes[stride].v, nodes[limit].v
+			if !written[plan.counter] || values[plan.counter] != increment || (plan.step != 4 && plan.step != 8 && plan.step != 16) {
+				return plan, false
+			}
+			return proveDotLoop(nodes[:work.n], values[:f.nLocals], written[:f.nLocals], plan)
+		default:
+			return plan, false
+		}
+	}
+	return plan, false
+}
+
+// emitDotLoop precedes the scalar loop's backedge target. Failed range/trip
+// guards fall into the original body without changing source locals or memory;
+// successful vector execution skips that body and joins after its void end.
+// Pinned values are written only to their registers, preserving frame elision.
+// Other final locals use canonical slots. Both paths therefore satisfy the
+// scalar lowering's final local-storage state, with value/range facts cleared.
+func (f *fn) emitDotLoop(r *wasm.Reader) {
+	if !f.opt(optDotLoopVector) || f.dotLoop != nil || f.usesCalls || f.loopInterruptible() || f.moduleEH ||
+		f.localBase != 0 || len(f.customInstructions) != 0 || len(f.intervalLast) != 0 ||
+		f.depth() != 0 || f.memoryAddr64(0) || f.threadedMemory0 {
+		return
+	}
+	plan, ok := f.inspectDotLoop(r)
+	if !ok {
+		return
+	}
+	oldPinned, oldFPinned := f.pinned, f.fpinned
+	alloc := func() Reg {
+		x := f.allocRegOrNone(0)
+		if x != regNone {
+			f.pinned = f.pinned.add(x)
+		}
+		return x
+	}
+	a, b, counter, accumulator := alloc(), alloc(), alloc(), alloc()
+	if a == regNone || b == regNone || counter == regNone || accumulator == regNone {
+		f.pinned = oldPinned
+		for _, x := range []Reg{a, b, counter, accumulator} {
+			if x != regNone {
+				f.release(x)
+			}
+		}
+		return
+	}
+	compareLimit := func() {
+		limit := int64(int32(plan.limit))
+		if f.fitsAddSubImmediate(limit) {
+			f.cmpImmS(counter, limit, false)
+		} else {
+			f.a.MovImm64(X16, uint64(plan.limit))
+			f.cmpRR(counter, X16, false)
+		}
+	}
+	read := func(local int, dst Reg) {
+		if reg, _, pinned := f.pinReg(local); pinned {
+			f.recoverLocal(local)
+			f.a.MovReg32(dst, reg)
+		} else if f.locals[local].state == lsConstZero {
+			f.a.MovImm64(dst, 0)
+		} else {
+			f.ld32(dst, SP, f.localOff(local))
+		}
+	}
+	read(plan.baseA, a)
+	read(plan.baseB, b)
+	read(plan.counter, counter)
+	read(plan.acc, accumulator)
+	var fallback [6]int
+	nFallback := 0
+	guard := func(cc Cond) { fallback[nFallback] = f.a.Bcond(cc); nFallback++ }
+	compareLimit()
+	guard(condAE)
+	f.a.MovImm64(X16, uint64(plan.limit))
+	f.a.Sub32(X16, X16, counter)
+	f.a.TstImm32(X16, 15)
+	guard(condNE)
+	mb := f.memSizeReg
+	if mb == regNone {
+		mb = X17
+		f.ld64(mb, linMemReg, -int32(bdCurBytes))
+	}
+	for _, base := range []Reg{a, b} {
+		f.a.MovImm64(X16, uint64(plan.limit))
+		f.a.Add64(X16, base, X16)
+		f.cmpRR(X16, mb, true)
+		guard(condA)
+		// The memory can be 4 GiB; end==4 GiB remains a valid nonwrapping range.
+		f.a.MovImm64(X17, 1<<32)
+		f.cmpRR(X16, X17, true)
+		guard(condA)
+		if mb == X17 {
+			f.ld64(mb, linMemReg, -int32(bdCurBytes))
+		}
+	}
+	vec := func() Reg { x := f.allocFReg(0); f.fpinned = f.fpinned.add(x); return x }
+	sum, va, vb, biasA, biasB := vec(), vec(), vec(), vec(), vec()
+	f.a.NeonEor16b(sum, sum, sum)
+	if plan.biasA != 0 {
+		f.a.MovImm64(X16, uint64(plan.biasA))
+		f.a.NeonDupGprS(biasA, X16)
+	}
+	if plan.biasB != 0 {
+		f.a.MovImm64(X16, uint64(plan.biasB))
+		f.a.NeonDupGprS(biasB, X16)
+	}
+	f.a.Add64(a, a, counter)
+	f.a.Add64(a, a, linMemReg)
+	f.a.Add64(b, b, counter)
+	f.a.Add64(b, b, linMemReg)
+	loop := f.a.Len()
+	f.a.LdrQ(va, a, 0)
+	f.a.LdrQ(vb, b, 0)
+	if plan.biasA != 0 {
+		f.a.NeonAddS(va, va, biasA)
+	}
+	if plan.biasB != 0 {
+		f.a.NeonAddS(vb, vb, biasB)
+	}
+	f.a.NeonMulS(va, va, vb)
+	f.a.NeonAddS(sum, sum, va)
+	f.a.AddImm64(a, a, 16)
+	f.a.AddImm64(b, b, 16)
+	f.a.AddImm32(counter, counter, 16)
+	compareLimit()
+	f.patchBranch19(f.a.Bcond(condNE), loop)
+	f.a.NeonAddvS(sum, sum)
+	f.a.NeonUmovS(X16, sum, 0)
+	f.a.Add32(accumulator, accumulator, X16)
+	write := func(local int, src Reg) {
+		if reg, _, pinned := f.pinReg(local); pinned {
+			f.a.MovReg32(reg, src)
+		} else {
+			f.st64(SP, f.localOff(local), src)
+		}
+	}
+	write(plan.counter, counter)
+	write(plan.acc, accumulator)
+	for i := 0; i < plan.nAliases; i++ {
+		alias := plan.aliases[i]
+		base := a
+		if alias.base == plan.baseB {
+			base = b
+		}
+		f.a.Sub64(X16, base, linMemReg)
+		f.a.SubImm32(X16, X16, plan.step-alias.offset)
+		write(alias.local, X16)
+	}
+	f.dotLoop = &dotLoopState{plan: plan, depth: len(f.ctrl) + 1, endSite: f.a.Branch()}
+	for i := 0; i < nFallback; i++ {
+		f.patchBranch19(fallback[i], f.a.Len())
+	}
+	f.pinned, f.fpinned = oldPinned, oldFPinned
+	for _, x := range []Reg{a, b, counter, accumulator} {
+		f.release(x)
+	}
+	for _, x := range []Reg{sum, va, vb, biasA, biasB} {
+		f.releaseF(x)
+	}
+	f.stats.peep("dot-loop-vector")
+}
+
+func (f *fn) finishDotLoop(depth int) {
+	state := f.dotLoop
+	if state == nil || state.depth != depth {
+		return
+	}
+	f.patchBranch26(state.endSite, f.a.Len())
+	f.setFactsForLocal(state.plan.counter, 0)
+	f.setFactsForLocal(state.plan.acc, 0)
+	for i := 0; i < state.plan.nAliases; i++ {
+		f.setFactsForLocal(state.plan.aliases[i].local, 0)
+	}
+	f.invalidateBoundsCert()
+	f.invalidateStoreForward()
+	f.dotLoop = nil
+}

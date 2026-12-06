@@ -9,10 +9,6 @@
 
 package arm64
 
-func frameForwardOpcode(op byte) bool {
-	return frameForwardOpcodes[op>>6]>>(op&63)&1 != 0
-}
-
 func (f *fn) rememberFrameStore(local int, reg Reg) {
 	f.frameForwardEnd = 0
 	f.frameForwardLocalLive = false

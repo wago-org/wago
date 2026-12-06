@@ -21,22 +21,6 @@ func compareAndOperand(e *elem) bool {
 	}
 }
 
-func (p *compareAndPlan) collect(s *stack, e *elem) bool {
-	if e == nil || p.n == len(p.leaves) {
-		return false
-	}
-	if e.isDeferred() && e.deferredOp() == opAnd && e.st.typ == mtI32 {
-		return p.collect(s, s.arg0(e)) && p.collect(s, s.arg1(e))
-	}
-	if !e.isDeferred() || !isCompare(e.deferredOp()) ||
-		!compareAndOperand(s.arg0(e)) || !compareAndOperand(s.arg1(e)) {
-		return false
-	}
-	p.leaves[p.n] = e
-	p.n++
-	return true
-}
-
 // falseNZCV returns flags for which c is false. A conditional compare installs
 // these flags when the preceding comparison failed, making the final condition
 // represent the conjunction accumulated so far.
@@ -113,30 +97,6 @@ func (f *fn) emitCompareAndLeaf(node *elem, gate Cond, conditional bool) Cond {
 		f.release(r)
 	}
 	return cc
-}
-
-// tryCompareAndChain lowers a bounded tree of boolean comparison conjunctions
-// to CMP; CCMP...; CSET. Every admitted operand is already a concrete,
-// nontrapping integer value, so the cover changes neither evaluation effects nor
-// trap order. The fixed plan keeps compilation work and memory bounded.
-func (f *fn) tryCompareAndChain(node *elem, dest Reg) Reg {
-	if !compareAndChainEnabled || !f.opt(optGuardedTestCCMP) || node.st.typ != mtI32 || node.deferredDepth() < 2 {
-		return regNone
-	}
-	sc := f.scratchState()
-	if sc.compareAndPlan == nil {
-		sc.compareAndPlan = new(compareAndPlan)
-	}
-	p := sc.compareAndPlan
-	if p.n != 0 {
-		p = new(compareAndPlan)
-	}
-	result := regNone
-	if p.collect(f.s, node) && p.n >= 2 {
-		result = f.emitCompareAndPlan(node, dest, p)
-	}
-	*p = compareAndPlan{}
-	return result
 }
 
 func (f *fn) emitCompareAndPlan(node *elem, dest Reg, p *compareAndPlan) Reg {

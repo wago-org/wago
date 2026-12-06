@@ -43,18 +43,6 @@ func (w *machineWindow) flush() {
 	w.n = 0
 }
 
-// Emit the common empty and single-move cases before constructing callbacks.
-// The resolver can keep its full window for cycles and longer sequences.
-func (f *fn) emitGPParallelMoves(moves []regMove) int {
-	if len(moves) <= 1 {
-		if len(moves) == 1 && moves[0].dst != moves[0].src {
-			f.a.MovReg64(moves[0].dst, moves[0].src)
-		}
-		return 0
-	}
-	return f.emitGPParallelMoveWindow(moves)
-}
-
 func (f *fn) emitGPParallelMoveWindow(moves []regMove) int {
 	return resolveRegMovesWindow(moves,
 		func(dst, src Reg) { f.a.MovReg64(dst, src) },

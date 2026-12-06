@@ -15,18 +15,6 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-// invalidateGlobalsCache drops the cached global cell pointer (unpins its
-// register). Called from flush, so the cache never spans a call/control boundary.
-func (f *fn) invalidateGlobalsCache() {
-	if f.globalCellReg != regNone {
-		f.pinned = f.pinned.remove(f.globalCellReg)
-		f.globalCellReg = regNone
-		if regallocCheckEnabled {
-			checkGlobalCell(f)
-		}
-	}
-}
-
 // pinnedGlobalValueReg returns the register holding global x's live value, when x
 // is value-pinned (a hot mutable scalar global). See
 // assignPinnedLocals / loadPinnedGlobals / storePinnedGlobals.

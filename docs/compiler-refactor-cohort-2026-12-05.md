@@ -4006,3 +4006,33 @@ and first-call summary are `/tmp/wago-common-75.json`,
 the parent plus an overlay, not an exact committed tree. Preserving build
 constraints and testing all affected build configurations remain necessary
 before adopting a source layout.
+
+### Source version of 75-workload layout
+
+The prototype was materialized in per-original-file companions, preserving the
+original build constraints and leaving initialization declarations in place.
+This moves 794 functions; it does not intentionally change compiler decisions.
+The source build passed the Wasm, ARM64 backend, public runtime and ARM64
+`wago_regalloccheck` suites, Linux ARM64 and AMD64 builds, and a TinyGo 0.41.1
+with Go 1.25.8 tiny-add compile smoke test. All 148 native code hashes and
+lengths matched the preceding compiler. This TinyGo smoke is not a full suite.
+
+On the 148 hash-verified artifacts, 15 fresh-process compile pairs per workload
+against main `266b67c7b947b363c04802c3500a10646dd22984` gave geometric ratios
+0.8900 for compile and 0.9377 for peak RSS; mean workload-median RSS was 6.50
+versus 6.93 MiB. Thirty fresh-process first-call pairs gave geometric and
+arithmetic ratios 1.0036 and 1.0039. All oracles passed. A five-launch,
+nine-sample steady screen gave geometric and arithmetic ratios 1.0014 and
+1.0022. Five slowest first-call cases were repeated with 100 pairs each; all
+bootstrap intervals included parity. These exploratory checks do not establish
+parity for every workload and do not correct for multiple comparisons. VM and
+other host activity limit precision. Source versus overlay compile and RSS
+ratios were 0.9988 and 0.9931. The shared host lock covered builds, tests and
+captures; the first-call adapter's Wago module replacement was checked.
+
+Raw captures and summaries are `/tmp/wago-common-75-source-main-148.jsonl`,
+`/tmp/wago-common-75-source-main-summary.json`,
+`/tmp/wago-common-75-source-first-main/`,
+`/tmp/wago-common-75-source-first-outliers/`, and
+`/tmp/wago-common-75-source-steady-main/`. The source was uncommitted when
+measured; the capture label identifies its parent, not an exact source tree.

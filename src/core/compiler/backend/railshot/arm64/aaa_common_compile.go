@@ -30,15 +30,3 @@ func insertLocalCandidate(storage []uint16, count int, candidate uint16, scores 
 	storage[position] = candidate
 	return count
 }
-
-func (sc *scratch) cacheInitialStackChunk() {
-	if cap(sc.stack.first) != defaultStackArenaCap {
-		return
-	}
-	sc.resetOperandScratch()
-	sc.stack.cacheInitialChunk()
-}
-
-func globalRegIsDirty(state Reg) bool {
-	return state != regNone && state&globalRegDirty != 0
-}

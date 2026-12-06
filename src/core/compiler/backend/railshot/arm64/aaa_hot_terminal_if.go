@@ -68,10 +68,6 @@ func (f *fn) terminalScalarIf(r *wasm.Reader, params, results int) bool {
 	return false
 }
 
-func (f *fn) frameLocalsDie(fr *ctrlFrame) bool {
-	return fr.kind == cfIf && fr.has(ctrlIfLocalsDie)
-}
-
 // The all-dirty snapshot is zero, which ordinary merge snapshots use as their
 // absent sentinel. A terminal if has an explicit entry snapshot even then.
 func (f *fn) restoreTerminalIfEntry(fr *ctrlFrame) {

@@ -6,17 +6,3 @@
 // Copyright (c) 2026 Wago authors and contributors
 
 package wasm
-
-func compTypeHasIndexedReferences(ft *CompType) bool {
-	if ft == nil {
-		return false
-	}
-	for _, values := range [][]ValType{ft.Params, ft.Results} {
-		for _, value := range values {
-			if value.Kind() == ValRef && value.Ref().Heap().Kind() != HeapAbs {
-				return true
-			}
-		}
-	}
-	return false
-}
