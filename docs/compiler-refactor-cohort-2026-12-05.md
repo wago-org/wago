@@ -4585,3 +4585,24 @@ not isolated. The shared lock covered builds, tests and captures. Raw output,
 summary and image comparison are `/tmp/wago-simd-effects-173.jsonl`,
 `/tmp/wago-simd-effects-173-summary.json` and
 `/tmp/wago-simd-image-parity-173.json`.
+
+### GC flag initializer locality (discarded)
+
+A temporary Darwin ARM64 overlay converted the `nativeStructAllocEnabled` and
+`gcProductRequiredGateEnabled` environment-flag initializers into equivalent
+package variable initializers. The resulting lean executable no longer had the
+two separate Wago `init.0` and `init.1` symbols; its combined package
+initializer grew by 112 bytes. That symbol movement alone does not establish
+physical page savings or prove initialization-order behavior in every build.
+
+In 15 alternating fresh-process pairs per reconstructed workload, standard Go
+1.27.1 on Darwin ARM64, one worker and `GOMAXPROCS=1`, candidate/current
+geometric ratios were 1.0155 for compile and 1.0001 for peak RSS. Native byte
+counts matched. The host was not isolated, and exact native images, nondefault
+environments, other build profiles and execution were not qualified. This
+overlay did not advance the goal and was discarded. The local artifact hashes
+are verified but do not establish historical Slipstream artifact identity.
+Build and capture used the shared host lock. Generator, overlay, samples and
+summary are `/tmp/wago-init-gc-locality-gen.py`,
+`/tmp/wago-init-gc-locality.json`, `/tmp/wago-init-gc-locality-173.jsonl` and
+`/tmp/wago-init-gc-locality-173-summary.json`.
