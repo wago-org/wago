@@ -1519,3 +1519,24 @@ causal measurement of JSON alone. Even the deliberately broken diagnostic
 does not expose a reduction near the requested RSS target. Its source copy,
 driver, and samples are `/tmp/wago-jsonstub-src/`,
 `/tmp/wago-jsonstub-compare.py`, and `/tmp/wago-jsonstub-148.jsonl`.
+
+### Validation instruction-observer cost diagnostic
+
+An ARM64 build overlay added a non-inlined no-op call on the byte-backed
+validator's analysis-enabled instruction path and inside its scalar-run loop.
+Disassembly confirmed the call remained in the scalar loop. The probe does not
+collect or hand off facts: run-boundary instructions may invoke it more than
+once, invalid instructions can invoke it before rejection, and other validator
+paths were not instrumented. It is therefore a rough dispatch-cost diagnostic,
+not a correct observer API or a lower bound for every fused design.
+
+Two 15-pair Darwin ARM64 fresh-process runs across the 148 artifacts, Go
+1.27.1, `GOMAXPROCS=1` and one worker, measured candidate/current geometric
+compile ratios of 1.0225 and 1.0188 and peak-RSS ratios of 1.0091 and 1.0093.
+Native sizes matched; native hashes and correctness were not qualified. The
+empty out-of-line call and changed binary layout have measurable cost before
+any hint work is added. A validation-to-hint integration should therefore test
+an inlined or batched representation rather than assuming an out-of-line call
+per instruction is free. Raw samples and overlay:
+`/tmp/wago-validation-probe{,-repeat}-148.jsonl` and
+`/tmp/wago-validation-probe.json`.
