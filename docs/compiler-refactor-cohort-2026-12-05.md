@@ -152,3 +152,12 @@ implementation as their baseline, not main. Raw captures are
 `validator-v{8c1,8c4,4c2}.jsonl`, `staging-owner-cohort.jsonl`,
 `packed-final-{repeat,small-repeat}.jsonl`, and `sparse-config-cohort.jsonl`
 in the evidence directory.
+
+A current repeated PCRE2 compile profile attributed most sampled CPU time to
+native-code stores and mapping-related system calls; this profile includes
+repeated compiles in one process and is a hotspot guide, not a fresh-process
+latency measurement. A trial moved Darwin medium-sized images from anonymous
+mapped staging to heap staging. Seven paired fresh-process samples across the
+148 artifacts showed 0.1% lower compile-time geometric mean and essentially
+unchanged RSS; PCRE2 and yyjson RSS rose 1.3% and 2.0%, respectively. The
+trial was discarded. Its raw capture is `heap-medium-cohort.jsonl`.
