@@ -50,6 +50,14 @@ with matching native byte counts. Those separate batches do not isolate a
 small effect of caching, but neither demonstrates a public-path gain. The
 variant was discarded; raw samples are `/tmp/wago-fused-cached-switch-148.jsonl`.
 
+A later variant removed diagnostic event and decoded-immediate counters from
+the streamed consumer's hot path. All 148 packed-hint comparisons still
+matched. A 15-pair same-binary public-compile screen gave geometric ratios of
+1.0147 compile and 1.0059 peak RSS with the handoff enabled; native byte
+counts matched. It does not establish a gain or isolate the cost of the
+counters from layout and host noise. The variant was discarded; raw samples
+are `/tmp/wago-fused-lean-switch-148.jsonl`.
+
 Recreate the overlay without modifying a checkout:
 
 ```sh
