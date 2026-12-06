@@ -46,3 +46,19 @@ verified hashes but cannot be proven identical to the historical report's
 artifacts. Raw samples and summaries: `/tmp/wago-full-phase-173.jsonl`,
 `/tmp/wago-full-phase-173-summary.json`, `/tmp/wago-backend-phase-173.jsonl`
 and `/tmp/wago-backend-phase-173-summary.json`.
+
+For a finer but more intrusive function-level diagnostic, run
+`function-overlay.py` after the two generators above, then build with
+`/tmp/wago-full-phase-overlay/overlay-function.json` and use the generated
+`compare-function.py`. This diagnostic uses package-global counters and is
+only valid for a single compile with one function worker per process; it is
+not suitable for concurrent compilation. On the same 173 local IDs and 15
+fresh-process pairs, the arithmetic means of workload-median function-attempt,
+body-lowering and peephole times divided by uninstrumented compile time were
+60.88%, 45.71% and 5.61%. The difference between the first and the latter two
+was 9.56%, including setup and other finalization. There were six function
+attempts per workload on average, with median one. These independently timed
+subphases are not additive exact shares, and the per-function timer overhead
+increased the instrumented compile geometric mean by 5.31%. Raw samples and
+summary: `/tmp/wago-function-phase-173.jsonl` and
+`/tmp/wago-function-phase-173-summary.json`.
