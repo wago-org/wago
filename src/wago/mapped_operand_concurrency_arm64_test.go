@@ -4,6 +4,7 @@ package wago
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -60,5 +61,45 @@ func TestConcurrentLargeOperandScratch(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Error(err)
+	}
+}
+
+func TestLargeLiveOperandPreservesTrapEffects(t *testing.T) {
+	body := []byte{0x41, 0, 0x41, 7, 0x36, 2, 0, 0x41, 42}
+	for i := 0; i < 40000; i++ {
+		body = append(body, 0x41, 1, 0x1a)
+	}
+	// Leave the result live across the long run, then optionally trap.
+	body = append(body, 0x20, 0, 0x04, 0x40, 0x00, 0x0b, 0x0b)
+	module := wasmtest.Module(
+		wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType([]wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32}))),
+		wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0))),
+		wasmtest.Section(5, wasmtest.Vec([]byte{0, 1})),
+		wasmtest.Section(7, wasmtest.Vec(wasmtest.ExportEntry("run", 0, 0), wasmtest.ExportEntry("memory", 2, 0))),
+		wasmtest.Section(10, wasmtest.Vec(wasmtest.Code(body))),
+	)
+	compiled, err := Compile(NewRuntimeConfig().WithFunctionWorkers(1), module)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compiled.Close()
+	instance, err := Instantiate(compiled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+	memory, err := instance.ExportedMemory("memory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := instance.Invoke("run", 0)
+	if err != nil || len(got) != 1 || AsI32(got[0]) != 42 || memory.UnsafeBytes()[0] != 7 {
+		t.Fatalf("normal result = %v, %v; memory[0] = %d", got, err, memory.UnsafeBytes()[0])
+	}
+	memory.UnsafeBytes()[0] = 0
+	_, err = instance.Invoke("run", 1)
+	var trap *TrapError
+	if !errors.As(err, &trap) || trap.Code != TrapUnreachable || memory.UnsafeBytes()[0] != 7 {
+		t.Fatalf("trap = %v; memory[0] = %d", err, memory.UnsafeBytes()[0])
 	}
 }

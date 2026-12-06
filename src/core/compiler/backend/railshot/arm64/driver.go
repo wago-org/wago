@@ -98,7 +98,7 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 	remainingHints := f.branchHints
 	for len(f.ctrl) > minCtrl {
 		if minCtrl == 0 && f.s != nil && f.s.rewindPending {
-			f.rewindCanonicalOperands()
+			f.rewindOperandsAtBoundary()
 		}
 		if f.selectGroupEnd != 0 {
 			f.wideReciprocalEnd = 0

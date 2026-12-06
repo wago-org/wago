@@ -597,6 +597,10 @@ func (s *stack) grow() *[]elem {
 		}
 	}
 	s.cur++
+	// The driver attempts reclamation after the current instruction returns.
+	if !profileEnabled && !regallocCheckEnabled {
+		s.rewindPending = true
+	}
 	chunk := &s.sidecar.overflow[index]
 	*chunk = (*chunk)[:0]
 	return chunk

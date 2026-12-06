@@ -371,7 +371,7 @@ func TestRewindCanonicalOperandsReusesDetachedArena(t *testing.T) {
 	if !f.s.rewindPending || f.s.cur == 0 {
 		t.Fatal("canonical frame did not leave a detached arena suffix")
 	}
-	f.rewindCanonicalOperands()
+	f.rewindOperandsAtBoundary()
 	if f.s.rewindPending || f.s.cur != 0 {
 		t.Fatal("canonical rewind did not reuse the initial chunk")
 	}
@@ -399,12 +399,53 @@ func TestEmptyOperandStackRequestsSafeRewind(t *testing.T) {
 	if !s.rewindPending || s.cur == 0 {
 		t.Fatal("empty overflowed stack did not request a rewind")
 	}
-	f.rewindCanonicalOperands()
+	f.rewindOperandsAtBoundary()
 	if s.rewindPending || s.cur != 0 || s.head.next != sentinelNodeID || s.head.prev != sentinelNodeID {
 		t.Fatal("empty-stack rewind did not restore the initial arena")
 	}
 	value := s.pushValue(storage{kind: stConst, typ: mtI32, cval: 42})
 	if s.back() != value || value.st.cval != 42 {
 		t.Fatal("reused arena lost its new value")
+	}
+}
+
+func TestRewindLiveOperandTree(t *testing.T) {
+	if profileEnabled || regallocCheckEnabled {
+		t.Skip("live-tree rewinds are disabled in instrumented builds")
+	}
+	s := newStackWithCap(16)
+	f := fn{s: s}
+	for i := 0; i < 128; i++ {
+		s.alloc()
+	}
+	left := s.pushValue(storage{kind: stConst, typ: mtI32, cval: 7})
+	right := s.pushValue(storage{kind: stConst, typ: mtI32, cval: 42})
+	id, root := s.alloc()
+	root.st = deferredStorage(opAdd, mtI32, s.id(left), s.id(right), 1, 0)
+	s.push(id, root)
+	if !s.rewindPending {
+		t.Fatal("overflow did not request a rewind")
+	}
+	f.rewindOperandsAtBoundary()
+	if s.cur != 0 || s.pendingDeferred != 1 {
+		t.Fatal("live tree did not move to the initial arena")
+	}
+	root = s.back()
+	if !root.isDeferred() || root.deferredOp() != opAdd || s.arg0(root).st.cval != 7 || s.arg1(root).st.cval != 42 {
+		t.Fatalf("rewind changed deferred tree: %+v", root)
+	}
+}
+
+func TestRewindPreservesOwnedRegisters(t *testing.T) {
+	s := newStackWithCap(16)
+	f := fn{s: s}
+	for i := 0; i < 128; i++ {
+		s.alloc()
+	}
+	f.regUser[0] = s.id(s.pushValue(storage{kind: stConst, typ: mtI32, cval: 9}))
+	before := f.regUser[0]
+	f.rewindOperandsAtBoundary()
+	if s.cur == 0 || f.regUser[0] != before || s.node(before).st.cval != 9 {
+		t.Fatal("rewind moved a register-owned value")
 	}
 }

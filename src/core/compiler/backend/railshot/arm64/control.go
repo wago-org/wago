@@ -1246,15 +1246,15 @@ func (f *fn) setDepthTypesWithGCRoots(types []machineType, gcRoots []bool) {
 	f.s.rewindPending = f.s.cur != 0
 }
 
-// rewindCanonicalOperands runs only at top-level bytecode boundaries. The
-// previous instruction has returned, so its detached operands cannot
-// survive in callers. Reuse their arena slots once every live operand has
-// a canonical frame home and no transient register owner remains.
-func (f *fn) rewindCanonicalOperands() {
+// rewindOperandsAtBoundary runs only at top-level bytecode boundaries. The
+// previous instruction has returned, so detached operands cannot survive in
+// callers. Reuse arena slots only when the remaining live schedule and its
+// child links fit in the initial chunk and no register owner remains.
+func (f *fn) rewindOperandsAtBoundary() {
 	s := f.s
 	s.rewindPending = false
 	if f.guardedNonzeroDivisor != nilNodeID || f.pinned != 0 || f.fpinned != 0 ||
-		len(f.customInstructions) != 0 {
+		f.inlineDepth != 0 || len(f.customInstructions) != 0 {
 		return
 	}
 	for i := range f.regUser {
@@ -1262,16 +1262,54 @@ func (f *fn) rewindCanonicalOperands() {
 			return
 		}
 	}
-	var frame [32]storage
+	// Copy only the live physical schedule. Deferred children must belong to
+	// that schedule, and the first chunk must hold the entire compacted set.
+	var live [32]elem
+	var oldIDs [32]nodeID
 	n := 0
 	for id := s.head.next; id != sentinelNodeID; {
-		node := s.node(id)
-		if n == len(frame) || node.elemKind() != ekValue || node.st.kind != stSlot {
+		if n == len(live) || n+1 >= cap(s.first) {
 			return
 		}
-		frame[n] = node.st
+		node := s.node(id)
+		if node.elemKind() != ekValue && node.elemKind() != ekDeferred || node.st.typ == mtCustom {
+			return
+		}
+		if (profileEnabled || regallocCheckEnabled) && (node.elemKind() != ekValue || node.st.kind != stSlot) {
+			return
+		}
+		live[n], oldIDs[n] = *node, id
 		n++
 		id = node.next
+	}
+	remap := func(id nodeID) (nodeID, bool) {
+		if id == nilNodeID {
+			return nilNodeID, true
+		}
+		for i := 0; i < n; i++ {
+			if oldIDs[i] == id {
+				return nodeID(i + 2), true
+			}
+		}
+		return nilNodeID, false
+	}
+	for i := 0; i < n; i++ {
+		if live[i].isDeferred() {
+			left, ok := remap(live[i].child0ID())
+			if !ok {
+				return
+			}
+			right, ok := remap(live[i].child1ID())
+			if !ok {
+				return
+			}
+			live[i].setChildren(left, right)
+		}
+		live[i].prev = nodeID(i + 1)
+		live[i].next = nodeID(i + 3)
+	}
+	if n != 0 {
+		live[n-1].next = sentinelNodeID
 	}
 	pending, peak := s.pendingDeferred, s.maxPending
 	previousEnd := 0
@@ -1280,8 +1318,10 @@ func (f *fn) rewindCanonicalOperands() {
 	}
 	s.initSentinel()
 	s.pendingDeferred, s.maxPending = pending, peak
-	for _, value := range frame[:n] {
-		f.pushValue(value)
+	if n != 0 {
+		s.first = append(s.first, live[:n]...)
+		s.head = &s.first[0]
+		s.head.next, s.head.prev = 2, nodeID(n+1)
 	}
 	if previousEnd != 0 {
 		s.releaseOperandPages(previousEnd)
