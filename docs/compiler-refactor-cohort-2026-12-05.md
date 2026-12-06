@@ -1301,3 +1301,14 @@ platform-dependent, and it does not address the requested magnitude of savings.
 The experimental overlay and raw captures are `/tmp/wago-backend-pipeline.json`,
 `/tmp/wago-backend-pipeline{,-repeat}-148.jsonl`, and
 `/tmp/wago-grouped-linux{,-repeat}-148.jsonl`.
+
+### Current branch versus rebuilt exact-main native images
+
+The public compile probe was rebuilt from an archive of exact main commit
+`266b67c7b947b363c04802c3500a10646dd22984` and independently from branch
+commit `e0d25491d96c3a36eacaee86066bba50178acbdb`, both with Go 1.27.1 on
+Darwin ARM64 and one function worker. SHA-256 and length of each generated
+native image matched for all 148 recorded cohort artifacts and the giant-body
+fixture. The shared host lock covered the builds and comparison. This confirms
+byte-image parity for these cases; it does not compare all metadata, exercise
+result oracles, or prove execution-time parity across the full cohort.
