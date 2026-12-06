@@ -654,3 +654,21 @@ samples were 0.1% slower for compile and 1.3% higher for synchronized RSS,
 although PCRE2 alone was 2.5% faster on Linux. The prototype did not show a
 general gain and was discarded before full correctness qualification.
 Captures are `wago-store-sites{,-linux}-148.jsonl`.
+
+A separate Linux ARM64 diagnostic compared the same lean, compile-only caller
+built with standard Go 1.27.1 and TinyGo 0.41.1 (using Go 1.25.8). It ran
+nine alternating pairs per artifact under Docker with `GOMAXPROCS=1`, checked
+artifact hashes externally, and sampled Linux `VmHWM` before closing the
+compiled image. Across the 148 per-workload median peaks, mean RSS was 7.78
+MiB for Go and 1.98 MiB for TinyGo; the medians were 6.87 and 1.92 MiB.
+The TinyGo/Go compile-time geometric ratio was 0.874. This is a toolchain and
+caller comparison on the candidate, not a candidate-versus-main result or an
+RSS measurement of the full benchmark adapter. The two builds emitted
+different native code sizes for all 148 artifacts, and the build produced
+repeated warnings about reserved registers in asm clobber lists.
+
+A TinyGo-built public-API invocation probe compiled and instantiated the tiny
+`add` artifact, then returned 12 for arguments 7 and 5 on the first call and
+100 further calls. No broader TinyGo execution or performance parity follows
+from that smoke test. Raw compile samples and build warnings are
+`wago-tinygo-go-lean-148.jsonl` and `wago-tinygo-invoke-build.log`.
