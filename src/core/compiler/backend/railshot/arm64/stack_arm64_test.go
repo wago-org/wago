@@ -383,3 +383,28 @@ func TestRewindCanonicalOperandsReusesDetachedArena(t *testing.T) {
 		t.Fatalf("incorrect canonical frame after rewind: first=%+v second=%+v", first.st, second.st)
 	}
 }
+
+func TestEmptyOperandStackRequestsSafeRewind(t *testing.T) {
+	if profileEnabled || regallocCheckEnabled {
+		t.Skip("empty-stack rewinds are disabled in instrumented builds")
+	}
+	s := newStackWithCap(16)
+	f := fn{s: s}
+	for i := 0; i < 128; i++ {
+		s.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(i)})
+	}
+	for s.back() != nil {
+		s.erase(s.back())
+	}
+	if !s.rewindPending || s.cur == 0 {
+		t.Fatal("empty overflowed stack did not request a rewind")
+	}
+	f.rewindCanonicalOperands()
+	if s.rewindPending || s.cur != 0 || s.head.next != sentinelNodeID || s.head.prev != sentinelNodeID {
+		t.Fatal("empty-stack rewind did not restore the initial arena")
+	}
+	value := s.pushValue(storage{kind: stConst, typ: mtI32, cval: 42})
+	if s.back() != value || value.st.cval != 42 {
+		t.Fatal("reused arena lost its new value")
+	}
+}

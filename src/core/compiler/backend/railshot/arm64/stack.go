@@ -657,6 +657,11 @@ func (s *stack) erase(e *elem) {
 	}
 	s.prev(e).next, s.next(e).prev = e.next, e.prev
 	e.prev, e.next = nilNodeID, nilNodeID
+	// The current instruction can still hold detached nodes. Request a rewind
+	// only after it returns to the top-level driver and checks ownership.
+	if !profileEnabled && !regallocCheckEnabled && s.cur != 0 && s.head.next == sentinelNodeID {
+		s.rewindPending = true
+	}
 }
 
 func (s *stack) removePendingDeferred() {
