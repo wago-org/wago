@@ -3321,3 +3321,40 @@ and capture. Patch, tests, census, samples, summary and audit are
 `/tmp/wago-interval-handoff-summary.json`, and
 `/tmp/wago-interval-handoff-audit.txt`.
 
+### Coverage-guided host code locality (diagnostic only)
+
+Go coverage for compiling tiny-add and PCRE2 reached 285 and 887 ARM64
+backend functions respectively. Coverage also includes startup and shutdown,
+changes the binary, and does not itself measure RSS. Temporary Go overlays
+moved covered declarations to the start of their packages to test whether
+linked host code locality is material. These overlays are not proposed source
+changes: the broad backend overlay alone combines 883 functions into a
+28,074-line file. It does not change the intended Wasm lowering.
+
+On 148 hash-verified artifacts, Go 1.27.1 on Darwin ARM64 with one worker and
+`GOMAXPROCS=1`, fresh-process paired captures against branch build `3af5ea030`
+showed the following candidate/control geometric ratios. These are against
+the branch, not exact main. The VM and other processes were active.
+
+| Temporary layout | Pairs | Compile | Peak RSS |
+| --- | ---: | ---: | ---: |
+| 278 tiny-add-covered backend functions | 15, then 15 | 0.9864, 0.9904 | 0.9801, 0.9802 |
+| 883 PCRE2-covered backend functions | 9, then 15 | 0.9500, 0.9460 | 0.9630, 0.9630 |
+| Backend plus covered validator functions | 9 | 0.9242 | 0.9434 |
+| Backend, validator and frontend covered functions | 9, then 15 | 0.9088, 0.9133 | 0.9321, 0.9318 |
+| Covered whole files reordered by coverage count | 9 | 0.9749 | 0.9814 |
+
+All compared native image sizes matched. This is not exact-image or execution
+parity, and build overlays can also change Go initialization order; no broad
+correctness or feature-profile claim is made. The first combined capture
+incorrectly labels its baseline revision as main; the baseline binary hash
+matches the `3af5ea030` branch binary, as does the correctly labeled repeat.
+Candidate revision labels identify the source commit before temporary overlays,
+not an exact committed candidate tree. The whole-file version reordered 213
+files without merging them, but retained much less of the apparent benefit.
+This suggests useful host code locality while leaving the practical mechanism
+and its correctness unresolved. The shared host lock covered builds and
+captures. Raw captures and summaries are `/tmp/wago-hot-coverage{,-repeat}-148.jsonl`,
+`/tmp/wago-hot-pcre{,-repeat}-148.jsonl`, `/tmp/wago-hot-pcre-wasm-148.jsonl`,
+`/tmp/wago-hot-all{,-repeat}-148.jsonl`, and
+`/tmp/wago-whole-file-layout-148.jsonl`, with adjacent summary JSON files.
