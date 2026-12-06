@@ -2643,3 +2643,20 @@ qualification because it did not improve the measured path. The shared host
 lock covered builds, tests and capture. Raw samples and patch are
 `/tmp/wago-decode-owner-148.jsonl` and
 `/tmp/wago-decode-owner-prototype.patch`.
+
+### ARM64 startup flag helper (discarded)
+
+A diagnostic overlay replaced 191 simple ARM64 environment comparisons with
+calls to shared non-inlined comparison helpers, preserving each read in its
+original initializer position. The package initializer shrank from 18,384 to
+14,944 host-code bytes; the two helpers added 96 bytes. Fifteen paired Darwin
+ARM64 fresh-process samples on 148 hash-verified artifacts, Go 1.27.1 with
+`GOMAXPROCS=1` and one worker, measured candidate/control geometric ratios of
+0.9968 compile and 1.0013 peak RSS. Compile timing starts after process
+startup, so it does not measure initialization latency. Native sizes matched;
+nondefault environment behavior, byte images and execution were not separately
+qualified. The overlay was discarded because it did not reduce measured RSS.
+The shared host lock covered build and capture. Raw samples and overlay are
+`/tmp/wago-env-helper-148.jsonl` and `/tmp/wago-env-helper-overlay.json`.
+The remote `main` reference was rechecked at
+`266b67c7b947b363c04802c3500a10646dd22984`.
