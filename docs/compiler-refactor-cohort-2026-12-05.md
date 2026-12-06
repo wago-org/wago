@@ -3062,3 +3062,26 @@ lock covered build, tests and capture. Patch, test, samples and audit:
 `/tmp/wago-inline-local-u32.patch`, `/tmp/wago-inline-local-u32-test.go`,
 `/tmp/wago-inline-local-u32-148.jsonl`, and
 `/tmp/wago-inline-local-u32-audit.txt`.
+
+### Current source versus exact main refresh
+
+The source at `3af5ea030726c0d6e390ca6edf04a92347bddee6`, including the
+integer-effect and memory-alias handoffs, was compared directly with current
+main `266b67c7b947b363c04802c3500a10646dd22984`. Main was confirmed with
+`git ls-remote`. Both compile-only probes used Go 1.27.1 on Darwin ARM64,
+`GOMAXPROCS=1` and one function worker. The 148 artifact hashes were checked;
+each workload had 15 alternating fresh-process pairs. Candidate/main geometric
+and arithmetic ratios of workload-median compile time were 0.9894 and 0.9900.
+Mean workload-median compile time was 393.4 versus 405.9 microseconds. Mean
+workload-median peak process RSS was 6.97 versus 6.91 MiB, with a geometric
+ratio of 1.0083. Native image sizes matched for all 148 workloads; this capture
+did not compare their bytes or measure execution.
+
+The machine was on AC power, but an active virtual machine consumed about 65%
+CPU at the beginning and 115% at the end, with Docker processes also active at
+the end. The small timing difference is therefore uncertain. The capture confirms
+neither the 30% compile improvement nor the 31% RSS reduction. The host lock
+covered build and measurement separately. The 4,440 raw samples and host audit
+are `/tmp/wago-direct-main-3af5-148.jsonl` and
+`/tmp/wago-direct-main-3af5-audit.txt`.
+
