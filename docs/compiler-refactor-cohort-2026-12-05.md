@@ -2627,3 +2627,19 @@ qualified. The prototype was discarded before further qualification because
 it did not improve the measured path. The shared host lock covered builds,
 tests and capture. Raw samples and patch are `/tmp/wago-operand-init-148.jsonl`
 and `/tmp/wago-operand-init-prototype.patch`.
+
+### Decoder module-header owner (discarded)
+
+A prototype stored the decoded module header alongside the compiler's reusable
+descriptor scratch rather than allocating it separately. Reset cleared the
+header on both successful and failed decoding; a focused test covered reuse
+and a malformed late section. Wasm validator, ARM64 backend and public runtime
+suites passed. In 15 paired Darwin ARM64 fresh-process samples on the 148
+hash-verified artifacts, Go 1.27.1 with `GOMAXPROCS=1` and one worker, the
+candidate/control geometric ratios were 1.0149 compile and 1.0081 peak RSS.
+Native sizes matched, but image hashes, execution and TinyGo lifetime behavior
+were not separately qualified. The prototype was discarded before further
+qualification because it did not improve the measured path. The shared host
+lock covered builds, tests and capture. Raw samples and patch are
+`/tmp/wago-decode-owner-148.jsonl` and
+`/tmp/wago-decode-owner-prototype.patch`.
