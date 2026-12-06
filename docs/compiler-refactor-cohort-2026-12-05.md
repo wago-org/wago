@@ -2099,3 +2099,18 @@ key-table equivalence test, native hashes and execution were not separately
 qualified. The prototype was discarded because it did not improve the combined
 targets. The shared host lock covered builds, census, tests and capture. Census
 and samples: `/tmp/wago-signature-census.txt` and `/tmp/wago-scalar-keys-148.jsonl`.
+
+### Lazy frontend error contexts (discarded)
+
+A frontend probe deferred formatting function-type error contexts until an
+unsupported or complex type actually needed them. A second variant also
+avoided formatting ordinary memory contexts before successful admission,
+reusing the same check and constructing its context only on rejection. The
+frontend, ARM64 backend and public runtime suites passed for both. In 15 paired
+Darwin ARM64 fresh-process samples across 148 hash-verified artifacts, Go
+1.27.1, `GOMAXPROCS=1` and one worker, the type-only candidate/control
+geometric ratios were 0.9976 compile and 1.0048 peak RSS. The combined version
+measured 1.0038 and 1.0034. Native hashes, all diagnostic-text variants and
+execution were not separately qualified. Both prototypes were discarded. The
+shared host lock covered builds, tests and captures. Raw samples:
+`/tmp/wago-lazy-{type-context,contexts}-148.jsonl`.
