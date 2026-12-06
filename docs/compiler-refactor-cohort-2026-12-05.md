@@ -2499,3 +2499,22 @@ prototype was discarded before native-image and execution qualification. The
 shared host lock covered builds, tests, measurements and census. Raw captures
 are `/tmp/wago-validator-geom{,-small}-148.jsonl` and
 `/tmp/wago-validator-geom-{small,prior}-alloc.pb.gz`.
+
+### Expanded scalar validation run (discarded)
+
+A validator prototype kept one-byte scalar global accesses and complete f32/f64
+constants in the existing batched scalar run. Invalid, immutable, reference,
+multi-byte and truncated cases fell back to the existing validator. Focused
+fallback tests and the validator, ARM64 backend and public runtime suites
+passed for the initial ordering. A second version placed the new cases after
+the existing common cases.
+
+Fifteen paired Darwin ARM64 fresh-process samples across the 148 hash-verified
+artifacts gave initial candidate/control geometric ratios of 1.0061 compile
+and 1.0076 peak RSS; the reordered version measured 1.0064 and 1.0078. These
+small process-level differences are noisy and do not isolate dispatch from
+binary layout. Native-image hashes and execution were not separately checked;
+the prototype was discarded before further qualification. The shared host
+lock covered builds, tests and captures. Raw samples and patch are
+`/tmp/wago-scalar-global{,-reordered}-148.jsonl` and
+`/tmp/wago-scalar-global-prototype.patch`.
