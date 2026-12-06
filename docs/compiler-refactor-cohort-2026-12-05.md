@@ -4159,3 +4159,24 @@ loop that the current scanner would visit, and inline bodies need independent
 source identity and local-base handling. This is a proposed experiment, not an
 implemented or measured optimization; the extra nested bookkeeping and
 sidecars may cost more than the scan they replace.
+
+### Profile-guided host-code layout screens
+
+Two temporary overlays moved existing ARM64 backend and Wasm validator
+functions selected by the earlier Linux ARM64 warm-compilation CPU profile to
+earlier-sorting companion files. The larger overlay moved 105 ARM64 and 19
+validator declarations; the smaller moved 27 and six. Selection used profile
+symbol names and could include same-named declarations, so these are host-code
+layout probes rather than exact profile-order layouts. The overlays did not
+preserve every source build constraint and are not candidates for production.
+
+Fifteen paired fresh-process Darwin ARM64 public-compile samples per artifact,
+Go 1.27.1 and one worker, gave geometric candidate/control ratios of 1.0024
+compile and 0.9975 peak RSS for the larger layout, and 1.0092 and 0.9974 for
+the smaller. All 148 native byte counts matched. The warm Linux profile is not
+a Darwin cold profile, host activity and Go's code layout limit interpretation,
+and exact native hashes, execution and other build configurations were not
+qualified. Neither screen supports retaining these changes. The shared host
+lock covered generation, builds and measurements. Raw overlays and captures are
+`/tmp/wago-profile-layout{.json,-148.jsonl}` and
+`/tmp/wago-profile-30{.json,-148.jsonl}`.
