@@ -1407,3 +1407,26 @@ matched, but byte hashes, serial/parallel parity, and execution correctness were
 not qualified. The result does not justify the extra sidecar and scan-time
 bookkeeping, so the overlay was discarded. Generator and raw samples:
 `/tmp/wago-inline-sparse-overlay.py` and `/tmp/wago-inline-sparse-148.jsonl`.
+
+### Current execution versus rebuilt exact main
+
+The same wasm.fyi Wago adapter source was rebuilt with Go 1.27.1 against an
+archive of main `266b67c7b947b363c04802c3500a10646dd22984` and branch
+`a1934f589`. A paired Darwin ARM64 run used 148 hash-verified contracts,
+`GOMAXPROCS=1`, five fresh launches per variant, three warmups and nine timed
+samples per launch. Every result oracle passed on both variants. The
+candidate/main steady-time ratio was 1.0004 geometrically and 1.0013
+arithmetically across per-workload ratios. The five-launch confidence intervals
+are imprecise, especially for very short workloads.
+
+Eight outliers were repeated with 30 paired launches and 30 timed samples per
+launch. Candidate/main ratios were tiny add 1.037, modular arithmetic 1.006,
+PCRE2 1.005, image resize 1.007, vision dilation 1.001, linear regression
+1.000, AES 0.994, and Wasm-to-host call 1.010; all bootstrap intervals
+included parity and all result oracles passed. This narrows those outliers,
+not every possible workload or configuration. The shared host lock covered
+builds and runs; the Mac was on AC power, and load averages were 2.93/3.78/3.65
+at the full sweep start and 2.67/3.68/3.62 at its end, so it was not an idle
+host. Full receipts, audits and per-launch samples are
+`/tmp/wago-current-v-main-exec-20261206/` and
+`/tmp/wago-current-v-main-exec-outliers-20261206/`.
