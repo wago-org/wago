@@ -57,9 +57,9 @@ def summarize(capture, manifest_path, expected_pairs):
         responses = record["responses"]
         if len(responses) != 3 or any(response.get("status") != "ok" for response in responses):
             raise ValueError(f"{path}: failed adapter response")
-        samples = [sample for sample in responses[1]["samples"] if not sample["warmup"]]
-        if len(samples) != 1 or samples[0].get("verified") is not True:
-            raise ValueError(f"{path}: missing or unverified sample")
+        samples = responses[1]["samples"]
+        if len(samples) != 1 or samples[0].get("warmup") is not False or samples[0].get("verified") is not True:
+            raise ValueError(f"{path}: missing, warmed up, or unverified sample")
         sample = samples[0]
         elapsed = sample["elapsed_ns"]
         if sample["operations"] != 1 or not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed) or elapsed <= 0:

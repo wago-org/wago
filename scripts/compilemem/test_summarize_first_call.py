@@ -63,6 +63,15 @@ class FirstCallSummaryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unverified"):
             module.summarize(self.root, self.manifest, 2)
 
+    def test_rejects_hidden_warmup(self):
+        path = self.root / "trial-0-baseline.json"
+        record = json.loads(path.read_text())
+        warmup = dict(record["responses"][1]["samples"][0], warmup=True)
+        record["responses"][1]["samples"].insert(0, warmup)
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "warmed up"):
+            module.summarize(self.root, self.manifest, 2)
+
     def test_rejects_mismatched_cohort_and_mixed_call_modes(self):
         self.manifest.write_text(json.dumps([{"id": "test/a", "sha256": "d" * 64}]))
         with self.assertRaisesRegex(ValueError, "exact manifest"):
