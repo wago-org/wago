@@ -3731,3 +3731,22 @@ Coverage, overlays, captures, summaries and audits are under
 capture time, so the recorded candidate revision label names its parent. The
 first-call summarizer was validated against these captures; it checks recorded
 adapter results and cohort identities but does not rerun the oracles.
+
+### Small native-image reservation probe (discarded)
+
+A temporary ARM64 overlay rounded positive native-image capacity estimates below
+1,024 bytes up to 1,024. A preceding instrumented census and native-size
+capture showed that five cohort images exceeded their initial estimates, while
+131 estimates were below 16 KiB; the compared captures had different binary
+layouts and this is a sizing diagnostic, not allocation or RSS attribution.
+Fifteen paired fresh-process samples across 148 artifacts measured
+candidate/control geometric ratios of 0.9995 compile and 1.0024 peak RSS.
+A 100-pair repeat of the five initially undersized cases measured a 0.9973
+compile geometric ratio and unchanged RSS, with mixed per-workload results.
+Native image sizes matched; exact bytes, correctness and execution were not
+qualified. The VM and other processes were active. This did not establish a
+useful cohort-wide gain or RSS reduction, so it was discarded. The shared lock
+covered build and captures. Overlay, captures and audits are
+`/tmp/wago-small-image-reserve.json`,
+`/tmp/wago-small-image-reserve-148.jsonl`,
+`/tmp/wago-small-image-reserve-focus.jsonl`, and matching audit files.
