@@ -3857,3 +3857,24 @@ precision. The small mixed result did not justify retaining the extra state.
 The shared lock covered build and capture. Overlay, capture, summary and audit
 are `/tmp/wago-exit-sites.json`, `/tmp/wago-exit-sites-148.jsonl`,
 `/tmp/wago-exit-sites-summary.json`, and `/tmp/wago-exit-sites-audit.txt`.
+
+### Common-path regrouping (discarded)
+
+A refreshed per-artifact coverage census ran the public compile probe once on
+each of the 148 hash-verified artifacts. Two temporary overlays moved reached
+ARM64 backend and Wasm validator functions ahead of the existing early group,
+keeping source build constraints and leaving `init` functions in place. The
+first selected functions reached by all 148 workloads (302 functions moved);
+the second selected functions reached by at least 140 (577 moved). Coverage
+instrumentation changes the binary, and per-workload reach is not CPU time or
+RSS.
+
+Nine paired fresh-process samples per workload against the preceding source
+measured compile/RSS geometric ratios of 0.9976/0.9959 and 0.9987/1.0033,
+respectively. Native sizes matched; exact image hashes, execution and broad
+correctness were not qualified. The VM and other processes were active, so
+these small differences are uncertain. Neither variant justified the source
+churn or materially advanced the targets. The shared lock covered builds and
+captures. Coverage, overlays, samples, summaries and audits are under
+`/tmp/wago-common-coverage/`, `/tmp/wago-common-{148,140}.json`, and
+`/tmp/wago-common-{148,140}-screen*`.
