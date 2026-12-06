@@ -2043,3 +2043,31 @@ binary layout changed. This suggests config construction alone is not a
 multi-MiB target in this caller. The shared host lock covered all builds and
 captures. Sources and data: `/tmp/wago-{config-floor,no-library-floor,config-toggle}.go`
 and `/tmp/wago-config-toggle-148.jsonl`.
+
+### Exact-main refresh after interval admission
+
+A fresh paired comparison used main `266b67c7b947b363c04802c3500a10646dd22984`
+and the branch including `d24144a30`, Go 1.27.1 on Darwin ARM64, one function
+worker and `GOMAXPROCS=1`. Fifteen fresh-process pairs for each of the 148
+hash-verified artifacts measured candidate/main geometric ratios of 0.9985
+for compile time and 0.9985 for peak RSS; arithmetic means of per-workload
+ratios were 0.9990 and 0.9985. Mean workload-median compile was 396.4 versus
+383.1 microseconds, and mean workload-median peak RSS was 6.914 versus 6.904
+MiB (main then branch). Native sizes matched. These comparisons remain far
+short of the requested 30% compile and 31% RSS reductions. Raw samples:
+`/tmp/wago-interval-v-main-148.jsonl`.
+
+A separate current-source adapter and the same-toolchain main adapter passed
+all 148 exact steady-execution oracles in five paired launches of nine timed
+samples after warmups. Candidate/main time ratios were 1.0085 geometric and
+1.0152 arithmetic; the initial tiny-add ratio was 2.970 with interval
+[0.867, 7.055], illustrating timer noise. A 30-launch, 30-sample repeat of
+four initial outliers measured tiny add 1.029 [0.966, 1.097], QOI encode 1.006
+[0.989, 1.024], Welford 0.992 [0.974, 1.008], and Wasm-to-host call 1.009
+[0.929, 1.094]; all passed oracles and all intervals included parity. This
+repeat qualifies those four samples, not every workload or all possible
+regressions. The 149 native-image hashes previously matched the prior branch,
+which had matched main, but this does not compare all metadata. Captures are
+`/tmp/wago-interval-v-main-exec/` and
+`/tmp/wago-interval-v-main-exec-outliers/`. The shared host lock covered builds
+and all captures; AC power was confirmed after the run.
