@@ -1,0 +1,36 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+package main
+
+import (
+	"os"
+	"runtime"
+	"strconv"
+	"time"
+
+	wago "github.com/wago-org/wago"
+)
+
+func main() {
+	input, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		panic(err)
+	}
+	cfg := wago.NewRuntimeConfig().WithFunctionWorkers(1)
+	start := time.Now()
+	compiled, err := wago.Compile(cfg, input)
+	elapsed := time.Since(start).Nanoseconds()
+	if err != nil {
+		panic(err)
+	}
+	_, _ = os.Stdout.WriteString(strconv.FormatInt(elapsed, 10) + " " + strconv.Itoa(compiled.CodeSize()) + "\n")
+	runtime.KeepAlive(compiled)
+	if err = compiled.Close(); err != nil {
+		panic(err)
+	}
+}

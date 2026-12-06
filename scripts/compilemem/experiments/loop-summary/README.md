@@ -161,3 +161,47 @@ Builds, tests and capture used the shared host lock. Raw output, summary and
 experimental overlay are `/tmp/wago-loop-compact-173.jsonl`,
 `/tmp/wago-loop-compact-173-summary.json` and
 `/tmp/wago-loop-compact-overlay.json`.
+
+## Function-wide local-write shortcuts
+
+On the current ARM64 branch, an instrumented compile-only census visited
+1,937 completed loop-local lookaheads across the 173 reconstructed workload
+IDs. None had an empty local-write set, so a function-level proof that no
+locals are written would not remove any of these scans. This counts the loop
+entry lookahead and excludes failed scans and the separate wrapper scan.
+
+A second diagnostic joined the hint scanner's function-wide loop count and
+local-write facts to the backend lookaheads. Only 64 scans in 19 workloads
+were in non-inlined functions with exactly one loop and no local index above
+63; 26 of those scans were call-free, and 20 in nine workloads were both
+call-free and did not request scoped-constant collection. Requiring every
+function write to occur within that one loop reduced the latter to one scan.
+For the exact-subset cases checked, the function-wide write mask matched the
+loop scanner's mask. The join uses instrumentation and these counts do not
+establish safe replacement, code-size parity or a performance gain. In
+particular, a function-level mask alone cannot prove that writes outside the
+loop are irrelevant. The numbers argue against adding a special one-loop
+sidecar solely to replace this restricted subset.
+
+To reproduce the joined census from the repository root:
+
+```sh
+python3 scripts/compilemem/experiments/loop-summary/single-loop-census-gen.py
+cp scripts/compilemem/experiments/loop-summary/single-loop-caller.go.txt /tmp/wago-single-loop-caller.go
+go build -overlay /tmp/wago-single-loop-census-overlay.json \
+  -o /tmp/wago-single-loop-census /tmp/wago-single-loop-caller.go
+python3 scripts/compilemem/experiments/loop-summary/single-loop-census.py \
+  /path/to/manifest.json /tmp/wago-single-loop-census /tmp/loop-census.json
+```
+
+The probe caller invokes the public compile path with one function worker;
+the caller used in the original capture was `/tmp/wago-darwin-lean-probe.go`.
+The provided caller has the same census behavior but a different source hash.
+The generator is based on current source and uses asserted text substitutions.
+
+The shared host lock covered the instrumented build and censuses. Raw output
+is `/tmp/wago-loop-empty-census-173.json` and
+`/tmp/wago-single-loop-full-census-173.json`; the corresponding overlays and
+drivers use the matching `/tmp/wago-{loop-empty,single-loop}-*` prefixes. The inputs
+are hash-verified local reconstructions, not proven identical to the historical
+report's artifacts. Neither diagnostic is a timing or RSS measurement.
