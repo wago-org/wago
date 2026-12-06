@@ -3620,3 +3620,21 @@ covered build and capture. Overlay, capture, summary, and audit are
 The committed invocation source also passed the focused standalone TinyGo
 machine-code and integer-entry profile tests under Go 1.25.8; this is not a
 full TinyGo suite. Log: `/tmp/wago-invoke-source-tinygo-tests.log`.
+
+### Simple scalar hint-scan census
+
+An instrumented ARM64 hint scanner counted visits whose opcodes were limited
+to local get/set/tee, integer constants, numeric instructions `0x45..0xc4`,
+and the final end opcode. This is a deliberately narrow candidate class for
+reconstructing hints from validator facts, not an implemented or correctness-
+qualified handoff. One fresh process compiled each of the 148 hash-verified
+artifacts, with `GOMAXPROCS=1` and one worker. The census reported 318 such
+visits among 833 scanner visits; 300 were in `wago/many_funcs/run`. The simple
+visits covered 2,123 reader bytes out of 715,319 across all reported visits,
+and all had at most two locals. These are scanner visit and reader-byte counts,
+not instruction counts, compile times, RSS, or a count of unique functions.
+Instrumentation changes the binary. The narrow class does not justify adding
+per-instruction validator bookkeeping as a general solution; a broader fused
+consumer remains untested. The shared host lock covered build and capture.
+Overlay, driver, and raw output are `/tmp/wago-hint-simple-census.json`,
+`/tmp/wago-hint-simple-census.py`, and `/tmp/wago-hint-simple-census-148.json`.
