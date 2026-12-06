@@ -38,6 +38,12 @@ func TestSourceEffectsPreserveMemoryDependencyAfterBoundsProof(t *testing.T) {
 	if OpcodeEffects(0x20) != SourceLocalRead || OpcodeEffects(0x21) != SourceLocalWrite {
 		t.Fatal("mutable locals must retain their read/write dependencies")
 	}
+	if OpcodeEffects(0x25) != SourceTableRead|SourceMayTrap || OpcodeEffects(0x26) != SourceTableWrite|SourceMayTrap {
+		t.Fatal("table reads and writes must retain their table and trap dependencies")
+	}
+	if SourceUnknown&(SourceTableRead|SourceTableWrite) != SourceTableRead|SourceTableWrite {
+		t.Fatal("unknown instructions must conservatively include table effects")
+	}
 	for _, op := range []byte{0xfb, 0xfc, 0xfd, 0xfe, 0xff} {
 		if OpcodeEffects(op) != SourceUnknown {
 			t.Fatalf("unclassified opcode %#x is not conservative", op)
@@ -90,6 +96,18 @@ func TestSourceMemoryAccessBoundsAndDisjointness(t *testing.T) {
 	if !DisjointSourceMemoryAccesses(load, store, true) || DisjointSourceMemoryAccesses(load, store, false) {
 		t.Fatal("base or adjacent range proof incorrect")
 	}
+	unclassified := store
+	unclassified.Effects = 0
+	if DisjointSourceMemoryAccesses(load, unclassified, true) || DisjointSourceMemoryAccesses(unclassified, load, true) {
+		t.Fatal("an unclassified access must remain conservative")
+	}
+	for _, extra := range []SourceEffects{SourceCall, SourceSynchronize, SourceGC, SourceTableRead, SourceTableWrite, SourceUnknown} {
+		other := store
+		other.Effects |= extra
+		if DisjointSourceMemoryAccesses(load, other, true) || DisjointSourceMemoryAccesses(other, load, true) {
+			t.Fatalf("accepted a descriptor with unrelated effects %#x", extra)
+		}
+	}
 	store.RelativeOffset = -5
 	if DisjointSourceMemoryAccesses(load, store, true) {
 		t.Fatal("overlap proved disjoint")
@@ -113,8 +131,8 @@ func TestSourceMemoryDisjointMatchesBoundedRelativeRanges(t *testing.T) {
 		for b := int64(-16); b <= 16; b++ {
 			for _, aw := range []uint8{1, 2, 4, 8} {
 				for _, bw := range []uint8{1, 2, 4, 8} {
-					x := SourceMemoryAccess{RelativeOffset: a, Width: aw}
-					y := SourceMemoryAccess{RelativeOffset: b, Width: bw}
+					x := SourceMemoryAccess{RelativeOffset: a, Width: aw, Effects: SourceMemoryRead}
+					y := SourceMemoryAccess{RelativeOffset: b, Width: bw, Effects: SourceMemoryWrite}
 					want := a+int64(aw) <= b || b+int64(bw) <= a
 					if got := DisjointSourceMemoryAccesses(x, y, true); got != want {
 						t.Fatalf("%+v %+v: %v != %v", x, y, got, want)

@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
@@ -405,7 +404,8 @@ func (f *fn) materializePendingLoadsBeforeStore(base Reg, baseLocal int, baseLoc
 		}
 		load := shared.SourceMemoryAccess{RelativeOffset: int64(e.st.memDisp()), Width: uint8(e.st.memSize()), Effects: shared.SourceMemoryRead}
 		sameBase := e.st.reg == base || baseLocalOK && e.st.memAliasLocal() == baseLocal
-		if shared.DisjointSourceMemoryAccesses(load, store, sameBase) {
+		// Both descriptors were constructed here from scalar load/store operands.
+		if shared.DisjointScalarMemoryRanges(load, store, sameBase) {
 			f.stats.peep("alias-load-kept")
 			continue
 		}

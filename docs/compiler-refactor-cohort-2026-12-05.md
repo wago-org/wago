@@ -4431,3 +4431,26 @@ build and separate captures. Generator, overlays, and samples are
 `/tmp/wago-order-screen-gen.py`, `/tmp/wago-order-screen-{0,1,2,3}.json`,
 `/tmp/wago-order-screen-{0,1,2,3}-173.jsonl`, and
 `/tmp/wago-order-screen-{0,1}-repeat-173.jsonl`.
+
+### Conservative source effects and scalar ranges
+
+The shared effect model now distinguishes table reads and writes, and includes
+both in unknown effects. General memory-disjointness queries reject accesses
+with missing memory classification or effects outside scalar memory and traps.
+The ARM64 forwarding path constructs both scalar descriptors itself and uses
+the separate range-only proof, keeping trap ordering independent from address
+disjointness.
+
+Shared compiler, ARM64 backend, public runtime and `wago_regalloccheck` tests
+passed, as did a Linux ARM64 Go build and TinyGo 0.41.1 with Go 1.25.8 build
+and tiny-add compilation. The 173 reconstructed local workloads produced 346
+matching native images and selected metadata under default and explicit bounds
+modes. Fifteen- and 30-pair Darwin ARM64 fresh-process screens using Go 1.27.1
+measured candidate/control geometric compile ratios 1.0002 and 0.9998, and
+peak-RSS ratios 0.9975 and 0.9976. The small differences are sensitive to host
+activity and do not establish a performance gain. Execution was not separately
+measured; matching images and selected metadata do not cover every runtime
+property. The shared host lock covered builds, tests and captures. Samples,
+summary and parity receipts are `/tmp/wago-effects-specialized{,-repeat}-173.jsonl`,
+`/tmp/wago-effects-specialized{,-repeat}-173-summary.json`, and
+`/tmp/wago-effects-image-specialized-parity-173.json`.

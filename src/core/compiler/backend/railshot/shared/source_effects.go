@@ -24,9 +24,11 @@ const (
 	SourceLocalWrite
 	SourceGlobalRead
 	SourceGlobalWrite
+	SourceTableRead
+	SourceTableWrite
 )
 
-const SourceUnknown = SourceMemoryRead | SourceMemoryWrite | SourceMayTrap | SourceCall | SourceSynchronize | SourceGC | SourceControl | SourceLocalRead | SourceLocalWrite | SourceGlobalRead | SourceGlobalWrite
+const SourceUnknown = SourceMemoryRead | SourceMemoryWrite | SourceMayTrap | SourceCall | SourceSynchronize | SourceGC | SourceControl | SourceLocalRead | SourceLocalWrite | SourceGlobalRead | SourceGlobalWrite | SourceTableRead | SourceTableWrite
 
 // OpcodeEffects classifies common scalar instructions. Prefixes and other
 // instructions stay conservative until their full operands can be inspected.
@@ -55,6 +57,10 @@ func OpcodeEffects(op byte) SourceEffects {
 		return SourceGlobalRead
 	case 0x24:
 		return SourceGlobalWrite
+	case 0x25:
+		return SourceTableRead | SourceMayTrap
+	case 0x26:
+		return SourceTableWrite | SourceMayTrap
 	default:
 		return SourceUnknown
 	}
@@ -101,7 +107,23 @@ func (a SourceMemoryAccess) WithProvenBounds() SourceMemoryAccess {
 // memory indices: distinct imports can designate the same underlying memory.
 // sameBase must prove the complete dynamic address base is equal, rather than
 // merely asserting that the two addresses have the same type or shape.
+// Unclassified accesses or descriptors containing other effects cannot be
+// represented completely by these ranges.
+// A true result proves disjoint addresses, not that trapping accesses may move.
 func DisjointSourceMemoryAccesses(a, b SourceMemoryAccess, sameBase bool) bool {
+	const scalarMemory = SourceMemoryRead | SourceMemoryWrite | SourceMayTrap
+	const memoryAccess = SourceMemoryRead | SourceMemoryWrite
+	if a.Effects&memoryAccess == 0 || b.Effects&memoryAccess == 0 ||
+		(a.Effects|b.Effects)&^scalarMemory != 0 {
+		return false
+	}
+	return DisjointScalarMemoryRanges(a, b, sameBase)
+}
+
+// DisjointScalarMemoryRanges tests only address ranges. Callers must already
+// have proved that both descriptors describe scalar memory accesses and that
+// no other effects are being reordered. Trap ordering remains a separate proof.
+func DisjointScalarMemoryRanges(a, b SourceMemoryAccess, sameBase bool) bool {
 	if !sameBase || a.MemoryIndex != b.MemoryIndex || a.Width == 0 || b.Width == 0 {
 		return false
 	}
