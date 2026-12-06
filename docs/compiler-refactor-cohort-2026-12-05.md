@@ -1780,3 +1780,15 @@ Darwin compilation, and per-workload variation remains possible. This probe
 suggests compiler code layout and inlining merit investigation for larger
 bodies, but does not meet the cohort or RSS targets and is not enabled in the
 project. Raw samples: `/tmp/wago-pgo-coremark-148.jsonl`.
+
+The PGO build's symbol and inlining diagnostics showed substantial compiler
+code growth: for example, `bodyLoop` grew from 1,840 to 4,480 bytes and
+`opBlock` from 6,384 to 13,040 bytes. This is correlation, not an attribution
+of the RSS change or the larger-body speedup. The PGO build inlined the
+checked `Reader.U32` at several hot backend call sites. In the ordinary build,
+Go reported inlining costs of 100 and 115 for `U32` and `I32` against its
+budget of 80. A checked fast-path refactor that moved the slow paths to
+non-inlined helpers still cost 103 and 108, so it did not achieve the intended
+inlining and was discarded. Wasm and ARM64 backend tests passed before the
+helper annotation; the final transient variant was not benchmarked or
+qualified. Diagnostic logs: `/tmp/wago-inline-{ordinary,pgo,wasm,reader}.log`.
