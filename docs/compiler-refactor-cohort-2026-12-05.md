@@ -602,3 +602,17 @@ samples showed a 0.1% higher compile geometric mean and 0.2% higher RSS;
 A 50-pair repeat measured PCRE2 0.4% faster. These small, mixed results do not
 justify the additional policy, so the prototype was discarded before full
 correctness qualification. Captures are `wago-unused-inline-{148,large,key-repeat}.jsonl`.
+
+An ARM64 `wago_codegenstats` census measured the retained operand-node scratch
+peak envelope for each of the 148 artifacts after register-owner rewind. Its
+mean was 7,971 bytes, median 6,144, and maximum 18,432. SQLite, esbuild and
+the separate giant body each reported 18,432 bytes. As a deliberately
+optimistic sizing exercise, shrinking every reported byte as if it came from a
+24-byte record to a 20-byte record (16-byte hot record plus four bytes of
+side storage) would save about 1,329 bytes per workload on average; treating
+the whole record as 16 bytes with no side storage would save about 2,657 bytes.
+Actual sidecars, overflow links, alignment and allocator behavior would change
+those figures. These are capacity diagnostics, not RSS or a performance
+projection, and instrumentation changes the build. They show that record
+compression alone cannot account for the multi-megabyte cohort RSS gap in
+this configuration. The capture is `operand-record-census.jsonl`.
