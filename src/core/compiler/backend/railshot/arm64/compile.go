@@ -2201,6 +2201,12 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		var trapBodyCluster sharedTrapBodyCluster
 		streamingImage := codeBuffer.StreamingStaging()
 		var functionScratch []byte
+		var functionStaging *coreruntime.CodeBuffer
+		defer func() {
+			if functionStaging != nil {
+				_ = functionStaging.Close()
+			}
+		}()
 		pressureAt := shared.PressureThreshold(opts.MemoryPressureAt, codeCap)
 		for i := range m.Code {
 			var st *CodegenStats
@@ -2238,11 +2244,28 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			entry[i] = len(code)
 			var tail []byte
 			if streamingImage {
-				need := asmCapForBody(len(m.Code[i].BodyBytes))
-				if cap(functionScratch) < need {
-					functionScratch = make([]byte, 0, need)
+				bodyLen := len(m.Code[i].BodyBytes)
+				if bodyLen >= 512<<10 {
+					// Reserve virtual space without retaining a large Go heap buffer
+					// between functions. Unusually expansive native output can still
+					// grow off the mapping through the assembler's ordinary append.
+					reserve := min(bodyLen, 16<<20) * 4
+					functionStaging, _ = coreruntime.NewStagingCodeBuffer(reserve)
+					if functionStaging != nil {
+						functionScratch = nil
+						tail, err = functionStaging.AppendTail(0)
+						if err != nil {
+							return nil, fmt.Errorf("arm64: reserve function staging: %w", err)
+						}
+					}
 				}
-				tail = functionScratch[:0]
+				if functionStaging == nil {
+					need := asmCapForBody(bodyLen)
+					if cap(functionScratch) < need {
+						functionScratch = make([]byte, 0, need)
+					}
+					tail = functionScratch[:0]
+				}
 			} else {
 				tail, err = codeBuffer.AppendTail(asmCapForBody(len(m.Code[i].BodyBytes)))
 				if err != nil {
@@ -2311,7 +2334,16 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 					ms.Compile.EmissionScratchPeak = max(ms.Compile.EmissionScratchPeak, peak)
 				}
 				streamingImage = codeBuffer.StreamingStaging()
-				functionScratch = retainStreamedFunctionScratch(sc.asm, fnCode)
+				if functionStaging != nil {
+					sc.asm.B = nil
+					functionScratch = nil
+					if err := functionStaging.Close(); err != nil {
+						return nil, fmt.Errorf("arm64: release function staging: %w", err)
+					}
+					functionStaging = nil
+				} else {
+					functionScratch = retainStreamedFunctionScratch(sc.asm, fnCode)
+				}
 			} else {
 				if !codeBuffer.CommitTail(fnCode) && !codeBuffer.AdoptHeapImage(fnCode) {
 					if err := codeBuffer.Append(fnCode); err != nil {

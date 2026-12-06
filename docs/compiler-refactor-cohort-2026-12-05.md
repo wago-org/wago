@@ -2187,3 +2187,34 @@ runtime suites passed, as did the focused scratch-retention check with and
 without register-allocation checks. Raw captures and diagnostic:
 `/tmp/wago-stream-two-giant-compare.jsonl`,
 `/tmp/wago-stream-release-148.jsonl`, and `/tmp/wago-stream-scratch-live.go`.
+
+### Mapped scratch for oversized streamed functions
+
+For Darwin ARM64 file-backed streaming, functions with at least 512 KiB of
+Wasm body now emit into a bounded anonymous mapping, released after streaming.
+Mapping failure falls back to heap scratch; native output exceeding the mapping
+uses the assembler's ordinary append-growth path. The reservation is capped at
+64 MiB of virtual address space and is separate from the final code image.
+
+On the synthetic two-giant-function module, two independent 20-pair fresh-
+process comparisons measured candidate/control median peak-RSS ratios of
+0.5122 and 0.5102, with compile ratios of 1.0199 and 1.0076. In the final
+run, median peak RSS was 30,973,952 versus 15,802,368 bytes and compile time
+121.93 versus 122.85 ms, before and after. This is a large-body improvement,
+not a cohort-wide result. On the 148 hash-verified ordinary artifacts, 15 pairs
+with the final build gave geometric ratios of 0.9969 compile and 1.0004 peak
+RSS; esbuild measured 0.9908 and 0.9994 in 12 pairs using the preceding
+prototype. These small changes are not evidence of a general improvement.
+
+Native hashes matched for all 148 artifacts, esbuild, the two-giant module,
+and a distinct module whose second function exceeded the mapping estimate.
+The Darwin regression verifies the overflow path against heap staging and
+executes the resulting function, including its divide-by-zero trap. ARM64
+backend and public runtime suites passed, as did the focused test with
+register-allocation checks. TinyGo 0.41.1 with Go 1.25.8 built and compiled
+the tiny fixture; this does not test the standard-Go Darwin streaming path.
+Go 1.27.1, `GOMAXPROCS=1`, one worker, and the shared lock were used for the
+paired measurements. Raw samples: `/tmp/wago-stream-mapped-two-giant.jsonl`,
+`/tmp/wago-stream-mapped-giant-final.jsonl`,
+`/tmp/wago-stream-mapped-final-148.jsonl`, and
+`/tmp/wago-stream-mapped-esbuild.jsonl`.
