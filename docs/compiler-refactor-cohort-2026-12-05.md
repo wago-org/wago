@@ -1995,3 +1995,17 @@ ratios of 1.0152 for compile time and 1.0067 for peak RSS. Native sizes matched;
 image hashes, full execution oracles and TinyGo were not checked. The prototype
 was discarded because it worsened both cohort metrics. The shared host lock
 covered build, tests and capture. Raw samples: `/tmp/wago-maps-clone-148.jsonl`.
+
+### Imported-function count handoff (discarded)
+
+An ARM64 prototype carried the imported-function count already computed by
+module setup in the worker's existing module-type cache. Function compilation
+and lowering reused it, with a direct-count fallback for standalone states.
+The ARM64 backend and public runtime suites passed. Fifteen paired Darwin ARM64
+fresh-process samples across 148 hash-verified artifacts, Go 1.27.1,
+`GOMAXPROCS=1` and one worker, measured candidate/control geometric ratios of
+1.0001 for compile and 1.0016 for peak RSS. Native sizes matched, but native
+hashes, concurrency, mutation, and execution were not separately qualified.
+The additional state and cross-file plumbing were discarded without a
+measurable benefit. The shared host lock covered build, tests and capture. Raw
+samples: `/tmp/wago-import-handoff-148.jsonl`.
