@@ -2860,3 +2860,18 @@ the target, so the stub was removed. The shared host lock covered builds and
 capture. Overlay generator, stub, samples and audit are
 `/tmp/wago-no-crypto-overlay.py`, `/tmp/wago-no-crypto-stub.go`,
 `/tmp/wago-no-crypto-floor-148.jsonl`, and `/tmp/wago-no-crypto-audit.txt`.
+
+### Outlined dispatcher with lean caller (discarded)
+
+The earlier reference/prefixed opcode dispatcher split was reapplied to the
+current ARM64 driver without reverting later interval guards. Backend, public
+runtime and register-check suites passed. Fifteen paired Darwin ARM64 fresh-
+process samples across 148 hash-verified artifacts, Go 1.27.1, `GOMAXPROCS=1`
+and one worker, gave candidate/control geometric ratios of 1.0078 compile and
+1.0090 peak RSS with the lean public compile caller. Native sizes matched;
+exact hashes and execution were not separately checked. A virtual machine and
+Docker renderer were active. This comparison does not reproduce the earlier
+rich-caller compile gain, and the split was discarded. The shared host lock
+covered builds, tests and capture. Patch, samples and audit:
+`/tmp/wago-outline-lean.patch`, `/tmp/wago-outline-lean-148.jsonl`, and
+`/tmp/wago-outline-lean-audit.txt`.
