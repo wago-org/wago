@@ -3600,3 +3600,20 @@ ratios; its longer repeated outliers included parity. Raw source captures are
 `/tmp/wago-invoke-source-v-main-steady-outliers/`, and
 `/tmp/wago-invoke-source-v-main-durbin/`. Capture labels reference the parent
 commit because the measured source changes were uncommitted at capture time.
+
+### Post-layout dispatcher screen (discarded)
+
+The earlier reference/prefixed-opcode dispatcher split was reapplied as a
+build overlay after the compiler and invocation source-layout changes. It
+moves the existing rare opcode cases behind a non-inlined helper without
+intentionally changing lowering. Fifteen paired fresh-process samples for the
+148 artifacts versus the source at `756caa8c8` measured a 0.9926 geometric
+compile ratio and 1.0044 peak-RSS ratio; native image sizes matched. No exact
+image, execution, or correctness qualification was done. These small mixed
+results are sensitive to Go binary layout and concurrent host activity and do
+not advance the RSS target, so the overlay was discarded. The shared lock
+covered build and capture. Overlay, capture, summary, and audit are
+`/tmp/wago-outline-post-layout.json`,
+`/tmp/wago-outline-post-layout-148.jsonl`,
+`/tmp/wago-outline-post-layout-summary.json`, and
+`/tmp/wago-outline-post-layout-audit.txt`.
