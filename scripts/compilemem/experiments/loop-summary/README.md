@@ -75,6 +75,19 @@ patch is `gated-consumer.patch`; raw samples, hashes and activation census are
 `/tmp/wago-summary-gated-148.jsonl`, `/tmp/wago-summary-gated-hash-148.json`,
 and `/tmp/wago-summary-gated-census-148.json`.
 
+A follow-up (`reduced-collector.patch`, relative to the gated overlay) avoids
+calling the collector for ordinary numeric, memory and control instructions;
+a call or unrecognized instruction invalidates the active summaries instead
+of retaining call descriptors. In a 15-pair public-compile screen, geometric
+candidate/control ratios were 1.0002 compile and 0.9978 RSS overall, and 1.0001
+compile and 1.0016 RSS for the 35 previously active workloads. A separate
+instrumented build observed the same 948 substitutions in 35 artifacts; all
+148 native image hashes and lengths matched. These small results are noisy and
+do not establish a gain. Runtime, full feature paths and execution were not
+requalified. Raw samples and parity/census are
+`/tmp/wago-summary-fast-148.jsonl` and
+`/tmp/wago-summary-fast-parity-148.json`.
+
 Before this can replace any scan, broaden comparison with
 `scanLoopSetLocals` to include barriers, all call forms,
 inline local bases, nested scopes, work limits, wide locals and incomplete or
