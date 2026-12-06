@@ -797,3 +797,13 @@ sizes do not establish identical images. The source files were restored; this
 layout-dependent probe was not qualified for production. Raw samples and the
 Linux driver are `wago-hot-layout{,-linux,-linux-repeat}-148.jsonl` and
 `wago-hot-layout-linux.py`.
+
+A guarded-memory grow-call summary probe reduced edge chunks from 2,048 to 256
+entries, lowering the first edge allocation from 16 KiB to 2 KiB while retaining
+the existing total-edge bound. Shared, ARM64 backend and public API tests
+passed. Fifteen paired Darwin cohort samples showed a 0.04% lower compile
+geometric mean and 0.16% lower peak-RSS geometric mean; native sizes matched.
+The smaller chunks add allocations for large graphs, and this capture does not
+establish a process-level benefit that justifies that tradeoff. The prototype
+was discarded before byte-image qualification. Raw samples are
+`wago-grow-chunk-148.jsonl`.
