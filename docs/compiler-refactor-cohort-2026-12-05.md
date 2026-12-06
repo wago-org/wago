@@ -1211,3 +1211,18 @@ matched. This result does not establish a benefit sufficient to justify a new
 decoder path. The prototype was discarded before exhaustive malformed-input,
 byte-image and broader qualification. Raw samples and patch:
 `/tmp/wago-two-byte-leb-148.jsonl`, `/tmp/wago-two-byte-leb.patch`.
+
+### Compiler-private snapshot sharing (rejected)
+
+A prototype shared freshly compiled, private import-signature and passive
+element arrays with the ARM64 execution snapshot, while continuing to charge
+them to the snapshot quota and retaining copies for non-compiler snapshots.
+ARM64 backend and public API tests passed. Fifteen paired Darwin ARM64
+fresh-process samples across 148 artifacts, Go 1.27.1 with `GOMAXPROCS=1`
+and one worker, gave candidate/current geometric ratios of 0.9966 for compile
+and 1.0004 for RSS. Arithmetic mean workload-median compile was 394.7 versus
+395.9 microseconds; native sizes matched. This small change does not justify a
+second ownership policy without stronger evidence, so the prototype was
+discarded before dedicated ownership-mutation, native byte-image and broader
+qualification. Raw samples and patch: `/tmp/wago-private-snapshot-148.jsonl`,
+`/tmp/wago-private-snapshot.patch`.
