@@ -245,3 +245,11 @@ Across nine paired cohort samples, compile time was effectively unchanged
 (-0.3% geometric mean), while PCRE2 peak RSS increased 2.8% and yyjson RSS
 increased 1.2%. The probe was discarded. The capture is
 `prefault-native-cohort.jsonl`.
+
+A diagnostic run disabled the existing bounded shared-scalar planner using
+`WAGO_SHARED_SCALAR=0`, forcing its eligible functions onto the established
+target backend. On nine paired cohort samples this was 1.9% slower in compile
+time and effectively unchanged in RSS. Native size changed, so this is not a
+byte-parity experiment or an execution qualification, and the setting was not
+retained. It indicates that removing this planner outright does not expose the
+needed compilation savings. The raw capture is `no-scalar-cohort.jsonl`.
