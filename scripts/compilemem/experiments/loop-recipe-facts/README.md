@@ -54,3 +54,19 @@ select it. It writes only under `/tmp`; it should not be applied to the current
 source, where the handoff is already present. The census tool consumes a
 separately instrumented probe. Use the shared host lock in `/Users/work/LOCK.md`
 for intensive builds, tests and captures.
+
+A direct follow-up compared the source build of `ad8e51742` with the same
+caller built from exact main `266b67c7b947b363c04802c3500a10646dd22984`, using
+30 alternating fresh-process pairs per reconstructed workload. Candidate/main
+workload-median ratios were 0.88234 geometric and 0.88348 arithmetic for
+compile time. Arithmetic means of the workload medians were 450.3 µs on main
+and 410.1 µs on the candidate. Mean workload-median peak RSS was 6.951 MiB on
+main and 6.465 MiB on the candidate, a 7.0% reduction (geometric ratio
+0.92975). Native sizes matched. The source build was made before its commit,
+with the same production files, so its Go build metadata describes a dirty
+parent checkout. VM and browser activity limit timing precision; this run is
+not independent proof that the small handoff caused the change. It does not
+measure execution performance or metadata parity. The exact requested compile
+and RSS reductions remain unmet. Raw samples and summary are
+`/tmp/wago-loop-recipe-source-v-main-173.jsonl` and
+`/tmp/wago-loop-recipe-source-v-main-173-summary.json` while available.
