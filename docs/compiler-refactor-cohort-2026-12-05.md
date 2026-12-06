@@ -905,3 +905,14 @@ same-toolchain main comparison. Toolchain choice materially affects this
 particular caller's footprint, but neither default result reaches 4–5 MiB.
 Raw captures and driver are `wago-go-runtime{,-repeat}-148.jsonl` and
 `wago-go-runtime-compare.py`.
+
+A validator control-frame probe stored nonempty block parameter signatures
+indirectly, reducing the 64-bit frame size from 80 to 64 bytes at the cost of
+an allocation for parameterized blocks. Wasm validator, ARM64 backend and public
+API tests passed. In a `MemProfileRate=1` PCRE2 census, validator control-frame
+growth allocation fell from 47.53 to 38.50 KiB, though total profiled
+allocations differed in other sites and this is not RSS attribution. Fifteen
+paired Darwin cohort samples measured 0.42% higher compile and 0.31% higher
+peak-RSS geometric means; native code sizes matched. The prototype was removed
+before native-image and broader feature qualification. Raw evidence is
+`wago-validator-inptr-148.jsonl` and `wago-validator-inptr.pprof`.
