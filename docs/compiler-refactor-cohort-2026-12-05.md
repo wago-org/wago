@@ -476,3 +476,29 @@ Darwin samples across the cohort, however, compile geometric mean increased
 The experiment was discarded. Allocation profiles perturb execution and are
 diagnostics, not RSS. Captures are `control-capacity{,-deep}-148.jsonl` and
 `wago-control-{alloc-baseline,alloc-candidate,deep-alloc}.pprof`.
+
+### Caller-footprint diagnostic
+
+The compile-only probe above links SHA-256 and JSON support and hashes the input
+before its compile timer. A minimal caller using the same public API, without
+those packages, was compared against that probe on the Linux ARM64 VM. Both
+read the same 148 hash-verified artifacts and reported identical native-image
+sizes. With five paired samples per artifact, default huge pages, and
+`GOMAXPROCS=1`, mean synchronized post-compile RSS was 7.86 MiB for the
+minimal caller versus 9.21 MiB for the original caller. With
+`GODEBUG=disablethp=1`, the corresponding means were 5.48 and 6.96 MiB. The
+minimal binary was 9.2 MiB on disk versus 14 MiB for the original probe.
+These are different linked programs, not different Wago revisions; neither
+result meets the default RSS target or replaces the adapter comparison.
+
+The minimal caller also measured 22.3% lower compile-time geometric mean
+under the default huge-page policy, even though its compilation call is the
+same. On PCRE2 the individual median fell from 10.27 to 9.97 ms; the geometric
+mean is more sensitive to small workloads. A separate five-pair experiment
+with one identical linked probe toggled only the pre-timer SHA-256 computation:
+disabling that computation changed compile geometric mean by +0.3% and RSS
+geometric mean by -0.5%. Thus hashing alone does not explain the caller
+difference. Program layout, initialization and other caller behavior remain
+confounded. These timings are not a compiler improvement or an exact-main
+comparison. Captures are `linux-lean-harness-148.jsonl` and
+`linux-hash-toggle-148.jsonl`.
