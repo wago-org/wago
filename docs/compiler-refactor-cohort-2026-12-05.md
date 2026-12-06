@@ -1390,3 +1390,20 @@ The bookkeeping and dense storage did not demonstrate a worthwhile gain; the
 overlay was discarded before implementing parallel support or focused proof
 and overflow tests. Overlay generator and raw samples:
 `/tmp/wago-inline-handoff-overlay.py` and `/tmp/wago-inline-handoff-148.jsonl`.
+
+### Sparse large-body inline-call handoff (rejected)
+
+A follow-up ARM64 overlay stored summaries only for byte-backed functions of
+at least 1,024 bytes, with up to 16 distinct ordinary targets and a per-target
+loop mask. Smaller functions and overflowing or missing summaries used the
+existing body walk. This serial-only prototype used a sparse ordered sidecar
+and did not implement the parallel hint path.
+
+Fifteen paired fresh-process Darwin ARM64 samples across the 148 artifacts,
+Go 1.27.1 with `GOMAXPROCS=1` and one worker, gave candidate/current geometric
+ratios of 1.0044 for compile and 1.0078 for peak RSS. The PCRE2 compile median
+was 1.009 times baseline; yyjson was 0.995 and CoreMark 1.004. Native sizes
+matched, but byte hashes, serial/parallel parity, and execution correctness were
+not qualified. The result does not justify the extra sidecar and scan-time
+bookkeeping, so the overlay was discarded. Generator and raw samples:
+`/tmp/wago-inline-sparse-overlay.py` and `/tmp/wago-inline-sparse-148.jsonl`.
