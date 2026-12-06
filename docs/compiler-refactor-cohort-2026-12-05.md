@@ -238,3 +238,10 @@ unchanged and the giant body was 2.2% faster. Since the giant is a single body,
 a between-function reset is not an established explanation for that movement.
 The probe was discarded pending a causal demonstration. Captures are
 `ctrl-active-{cohort,large,large-repeat}.jsonl`.
+
+A diagnostic eagerly zeroed the anonymous native staging mapping before
+emission to test whether batching demand-page touches improved compilation.
+Across nine paired cohort samples, compile time was effectively unchanged
+(-0.3% geometric mean), while PCRE2 peak RSS increased 2.8% and yyjson RSS
+increased 1.2%. The probe was discarded. The capture is
+`prefault-native-cohort.jsonl`.
