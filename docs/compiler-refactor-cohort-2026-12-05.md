@@ -1941,3 +1941,31 @@ were not separately qualified. The prototype was discarded because the cost
 and complexity were not supported by a repeatable cohort gain. The shared host
 lock covered builds, tests and both captures. Raw samples:
 `/tmp/wago-shared-map-prefix{,-repeat}-148.jsonl`.
+
+### Vector planning follow-up
+
+The individual `dot-loop-vector` policy comparison was repeated with 15 paired
+fresh processes per artifact using the same explicit `WithOptimizations` path
+for both variants. Disabled/enabled geometric ratios were 0.9633 for compile
+and 0.9966 for peak RSS; native sizes changed for 31 of 148 hash-verified
+artifacts. This confirms a cost signal in this caller, but the option controls
+multiple recognizers and changes lowering; it is not a safe default change.
+Raw samples: `/tmp/wago-dot-cost-repeat-148.jsonl`.
+
+A separate max-sum screen prototype replaced general instruction classification
+with checked local/immediate reads and the existing memory-width-aware scalar
+memarg skip. ARM64 backend tests passed. Fifteen paired lean-probe Darwin
+samples gave candidate/control geometric ratios of 1.0026 for compile and
+1.0025 for peak RSS, with matching native sizes. Image hashes, malformed-input
+screen parity and execution were not qualified; the prototype was discarded.
+Raw samples: `/tmp/wago-maxsum-screen-148.jsonl`.
+
+Matched Go CPU profiles of 50,000 repeated CoreMark compilations per variant
+were also captured (`/tmp/wago-dot-{enabled,disabled}-paired.cpu`). Both
+variants used `WithOptimizations`, and they emitted different native code.
+The enabled/disabled sample difference was scattered across validation,
+lowering, runtime events and vector recognizers, so it does not isolate a
+particular removable scan. These repeated-process profiles are not fresh-process
+latency or RSS measurements. Earlier profiles without matched configuration
+(`wago-dot-{enabled,disabled}{,-50k}.cpu`) are not used for attribution. The
+host lock covered builds, tests, timing and profiling.
