@@ -1,0 +1,89 @@
+// Experimental only: bounded nested results gathered during an existing scan.
+type nestedLoopSummary struct {
+    locals uint64
+    offset uint32
+    constMask uint8
+    blocked bool
+    hasConstants bool
+}
+type nestedLoopCache struct {
+    entries [64]nestedLoopSummary
+    n int
+}
+type nestedLoopFrame struct {
+    nestedLoopSummary
+    depth int
+    invalid bool
+    constMask uint8
+    blocked bool
+}
+type nestedLoopCollector struct {
+    cache *nestedLoopCache
+    frames [8]nestedLoopFrame
+    n int
+    disabled bool
+    hints *scopedLoopConstHints
+}
+func (c *nestedLoopCollector) begin(depth, offset int) {
+    if c == nil || c.disabled { return }
+    if c.n == len(c.frames) || offset < 0 || uint64(offset) > uint64(^uint32(0)) { c.disabled = true; return }
+    x := nestedLoopFrame{depth: depth}
+    x.offset = uint32(offset)
+    if c.hints != nil { x.hasConstants = true }
+    c.frames[c.n] = x
+    c.n++
+}
+func (c *nestedLoopCollector) local(index uint32) {
+    if c == nil || c.disabled || c.n == 0 { return }
+    x := &c.frames[c.n-1]
+    if index >= 64 { x.invalid = true } else { x.locals |= uint64(1)<<index }
+}
+func (c *nestedLoopCollector) constant(op byte, r *wasm.Reader) {
+    if c == nil || c.disabled || c.n == 0 || c.hints == nil { return }
+    x := &c.frames[c.n-1]
+    u := scopedLoopConstUses{hints: c.hints, mask: x.constMask, blocked: x.blocked}
+    u.note(op, r)
+    x.constMask, x.blocked = u.mask, u.blocked
+}
+func (c *nestedLoopCollector) invalidate() {
+    if c != nil && !c.disabled && c.n != 0 { c.frames[c.n-1].invalid = true }
+}
+func (c *nestedLoopCollector) end(depth int) {
+    if c == nil || c.disabled || c.n == 0 || c.frames[c.n-1].depth != depth { return }
+    c.n--
+    x := c.frames[c.n]
+    x.nestedLoopSummary.constMask, x.nestedLoopSummary.blocked = x.constMask, x.blocked
+    if !x.invalid && c.cache.n < len(c.cache.entries) {
+        c.cache.entries[c.cache.n] = x.nestedLoopSummary
+        c.cache.n++
+    }
+    if c.n != 0 {
+        p := &c.frames[c.n-1]
+        p.invalid = p.invalid || x.invalid
+        p.locals |= x.locals
+        if x.blocked { p.blocked = true; p.constMask = 0
+        } else if !p.blocked { p.constMask |= x.constMask }
+    }
+}
+func scanNestedCached(source *wasm.Reader, classifier wasm.ModuleInstructionClassifier, dst []uint16, uses *scopedLoopConstUses, cache *nestedLoopCache) ([]uint16, bool) {
+    if uses == nil || uses.work == nil {
+        for i := cache.n-1; i >= 0; i-- {
+            x := cache.entries[i]
+            if int(x.offset) != source.Offset() || (uses != nil && !x.hasConstants) { continue }
+            var shadowUses *scopedLoopConstUses
+            var shadow scopedLoopConstUses
+            if uses != nil { shadow = *uses; shadowUses = &shadow }
+            shadowDst := append([]uint16{}, dst...)
+            expected, expectedCall := scanLoopSetLocals(source, classifier, shadowDst, shadowUses)
+            if uses != nil { uses.mask, uses.blocked = x.constMask, x.blocked }
+            for mask := x.locals; mask != 0; mask &= mask-1 { dst = append(dst, uint16(bits.TrailingZeros64(mask))) }
+            if dst == nil { dst = []uint16{} }
+            if expectedCall || !slices.Equal(expected, dst) || (uses != nil && (uses.mask != shadow.mask || uses.blocked != shadow.blocked || uses.callsPreservePins != shadow.callsPreservePins)) {
+                panic(fmt.Sprintf("nested loop cache mismatch at %d: got %v mask=%v want %v mask=%v call=%v", source.Offset(), dst, x.constMask, expected, shadow.mask, expectedCall))
+            }
+            println("WAGO_NESTED_HIT", source.Offset())
+            return dst, false
+        }
+    }
+    return scanLoopSetLocalsImpl(source, classifier, dst, uses, cache)
+}
