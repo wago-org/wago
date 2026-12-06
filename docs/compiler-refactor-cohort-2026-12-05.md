@@ -2561,3 +2561,23 @@ optimization policy. No emitter was disabled in production. Each capture
 held and released the shared host lock separately. Raw samples and overlays
 are `/tmp/wago-recipe-disabled-<name>-148.jsonl` and
 `/tmp/wago-recipe-disable-<name>.json` for the seven names above.
+
+### Vector workspace reset (discarded)
+
+An ARM64 prototype reset the integer-word planner's scalar state while
+retaining its overwritten node, local and store arrays; the use tables still
+reset at their existing proof boundary. A follow-up also retained the
+float-map planner's overwritten arrays while clearing its invariants and
+scalar state. The integer version passed ARM64 backend, public runtime and
+register-check suites, including a rejected-candidate-then-successful-reuse
+test. The combined version passed backend and public runtime suites.
+
+Fifteen paired Darwin ARM64 fresh-process samples on 148 hash-verified
+artifacts gave integer-only candidate/control geometric ratios of 1.0025
+compile and 1.0045 peak RSS; the combined variant measured 1.0049 and 1.0044.
+Native sizes matched. These small differences are noisy, and the proposed
+reset would require stronger stale-state and image-parity qualification. It
+was discarded because it showed no process-level benefit. The shared host
+lock covered builds, tests and captures. Raw samples and patch are
+`/tmp/wago-{word,vector}-reset-148.jsonl` and
+`/tmp/wago-vector-reset-prototype.patch`.
