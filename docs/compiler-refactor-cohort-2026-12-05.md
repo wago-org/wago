@@ -3027,3 +3027,38 @@ discarded. The shared lock covered builds, tests and captures. Raw data and
 patches: `/tmp/wago-{plain-gc-metadata,validated-plain-metadata,validated-plain-metadata-v2}-148.jsonl`,
 `/tmp/wago-plain-gc-metadata-census.tsv`, and
 `/tmp/wago-{plain-gc-metadata,validated-plain-metadata-v1,validated-plain-metadata-v2}.patch`.
+
+### Cohort-weighted Go PGO diagnostics
+
+The lean public compile probe at `1c26c39fc` was built with standard Go 1.27.1
+using each earlier cohort-weighted Linux and Darwin CPU profile, and against
+the same source built with PGO off. These profiles come from repeated compiles
+in one process, not cold launches. Fifteen paired Darwin ARM64 fresh-process
+samples per artifact across the 148 hash-verified artifacts, `GOMAXPROCS=1`
+and one worker, measured Linux-profile PGO/control geometric ratios of 1.0129
+compile and 1.0016 peak RSS; the Darwin-profile ratios were 1.0065 and 1.0008.
+The Linux-profile build measured 0.9815 for yyjson and 0.9599 for PCRE2 but
+1.0829 for tiny-add in this capture. Native sizes matched; image hashes,
+execution, feature profiles and TinyGo were not qualified. An active virtual
+machine was present, especially for the Linux-profile run. PGO is a caller
+build policy, not an automatic source improvement for library users; neither
+profile was retained as a project default. The shared host lock covered builds
+and captures. Profiles, samples and audits: `/tmp/wago-weighted-profile{,-linux}.cpu`,
+`/tmp/wago-weighted-{linux,darwin}-pgo-148.jsonl`, and corresponding audits.
+
+### Inlined local-index byte read (discarded)
+
+An ARM64 prototype added an inlinable checked one-byte u32 reader at local.get,
+local.set and local.tee, falling back without advancing the cursor for longer
+or truncated immediates. Exhaustive first-byte and malformed-input reader
+tests, Wasm validator, ARM64 backend, public runtime and register-check suites
+passed. Go reported the helper inlineable at cost 31; the host scalar dispatcher
+increased from 4,416 to 4,496 bytes. Fifteen paired Darwin ARM64 fresh-process
+samples across 148 hash-verified artifacts measured candidate/control geometric
+ratios of 1.0036 compile and 1.0042 peak RSS. Native sizes matched; hashes,
+execution and TinyGo were not separately qualified. A virtual machine was
+active. The change did not show a benefit and was discarded. The shared host
+lock covered build, tests and capture. Patch, test, samples and audit:
+`/tmp/wago-inline-local-u32.patch`, `/tmp/wago-inline-local-u32-test.go`,
+`/tmp/wago-inline-local-u32-148.jsonl`, and
+`/tmp/wago-inline-local-u32-audit.txt`.
