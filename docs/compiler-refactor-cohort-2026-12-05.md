@@ -672,3 +672,12 @@ A TinyGo-built public-API invocation probe compiled and instantiated the tiny
 100 further calls. No broader TinyGo execution or performance parity follows
 from that smoke test. Raw compile samples and build warnings are
 `wago-tinygo-go-lean-148.jsonl` and `wago-tinygo-invoke-build.log`.
+
+An ARM64 nested-block probe reused an enclosing fallthrough scan's bounded
+proof for directly nested blocks when the enclosing scan excluded calls.
+Focused ARM64 and shared scanner tests passed. Nine paired fresh-process
+Darwin samples on the 148 artifacts measured a 0.05% lower compile geometric
+mean and 0.03% higher peak-RSS geometric mean; native code sizes matched.
+These small differences do not establish a benefit, and matching sizes do not
+prove matching bytes. The probe was discarded before broader qualification.
+Raw samples are `wago-nested-proof-148.jsonl`.
