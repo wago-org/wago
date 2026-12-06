@@ -60,3 +60,41 @@ Raw local evidence is under
 The first single-sample execution sweep verified both oracles for all 148
 contracts but its summary script divided by zero on a timer-resolution-zero
 host-call sample; it is not used for the table above.
+
+## Darwin large-image staging probe
+
+A later isolated experiment used an unlinked file-backed mapping for the native
+image and `MS_INVALIDATE` to release completed pages, first during function
+emission and again while patching call relocations in function order. The
+probe preserved esbuild's native-image hash and size. It is not a production
+implementation: its ownership, failure, concurrency, first-call, and execution
+paths still need full qualification.
+
+With Go 1.27.1, `GOMAXPROCS=1`, and one function worker, paired fresh-process
+esbuild results against `6f762f0be` were:
+
+| Retirement batch | Pairs | Compile time | Peak compile-process RSS |
+| --- | ---: | ---: | ---: |
+| 64 KiB, synchronous | 12 | +20.5% | -38.5% |
+| 64 KiB, asynchronous | 12 | +16.6% | -38.5% |
+| 1 MiB, asynchronous | 12 | +12.8% | -37.8% |
+| 4 MiB, asynchronous | 8 | +11.0% | -36.7% |
+| 8 MiB, asynchronous | 8 | +9.2% | -32.4% |
+
+The compile-time increase fails the goal, so the prototype was removed from the
+branch. The results identify a meaningful resident native-image cost and the
+price of writing and revisiting it; reducing that cost requires a different
+emission/fixup design, not simply enabling file staging. In particular, any
+future design should measure bounded output buffering and patching without
+refaulting the entire image, and must preserve exact native bytes, ownership,
+error cleanup, and first-call behavior. The experimental patch and standalone
+Darwin file are saved alongside the raw `darwin-file-stage-*.jsonl` captures in
+the evidence directory above; they are not included in the compiler build.
+
+A separate floor probe used the same linked executable, input read and runtime
+configuration as the compile probe, but stopped just before `Compile`. In 12
+paired fresh processes, its median RSS was 6,152,192 bytes for tiny versus
+8,167,424 bytes with compilation, and 6,471,680 versus 9,846,784 for PCRE2.
+This is not a universal lower bound: it includes the particular probe, Go
+runtime, input, and host. It does show why compiler scratch alone cannot account
+for a 31% reduction on every small workload under this measurement method.
