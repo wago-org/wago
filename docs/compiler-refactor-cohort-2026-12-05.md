@@ -533,3 +533,27 @@ showed a 0.4% higher compile geometric mean and a 1.3% lower synchronized RSS
 geometric mean. With no demonstrated compile gain, the prototype was discarded
 before native-image and full correctness qualification. Captures are
 `plainrun-{darwin,linux}-148.jsonl`.
+
+### Exact-main refresh after register-owner rewind
+
+The remote main reference still pointed to
+`266b67c7b947b363c04802c3500a10646dd22984` at this refresh. Against its
+previously built Go 1.27.1 Darwin ARM64 probe, the current branch measured a
+1.64% lower cold-compile geometric mean and a 0.21% higher peak-RSS geometric
+mean on the 148-artifact cohort, using 15 paired fresh-process samples per
+artifact. Arithmetic means of the per-artifact ratios were -1.57% and +0.21%.
+This is not an exact comparison with the historical 173-artifact Linux run.
+
+The matching adapter comparison ran five paired launches with nine timed
+samples each after three warmups. Every result oracle passed. The arithmetic
+mean of per-workload execution ratios was 1.0072 and their geometric mean was
+1.0037; these short samples alone cannot establish parity. Five initial
+outliers were repeated with 30 paired launches and 30 samples per launch.
+Candidate/main ratios for tiny addition, UTF normalization, Forth, register
+VM, and Welford were 0.990, 0.995, 0.990, 1.005, and 1.000 respectively;
+their bootstrap intervals all included 1.0. This repeat narrows those
+particular outliers, not every possible workload regression. Host load was
+4.27/4.09/4.09 at the first sweep's start and 5.14/4.29/4.16 at its end; an
+immediate later power check reported AC. The capture is not an idle-host
+qualification. Raw evidence is `register-vs-main-148.jsonl`,
+`register-rewind-exec/`, and `register-rewind-outliers/`.
