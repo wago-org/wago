@@ -1071,3 +1071,15 @@ which does not establish byte identity. The additional per-instruction work
 and retained sidecar did not pay for this limited coverage, so the prototype
 was removed rather than completing its parallel path. Raw samples and patch:
 `/tmp/wago-loop-handoff-148.jsonl`, `/tmp/wago-loop-handoff.patch`.
+
+A follow-up prototype removed the preceding loop probe's per-instruction
+eligibility check. It updated write masks at local assignments and loop
+boundaries, reused the hint scanner's call tracking, and conservatively fell
+back when a function mutated tables or used memory.grow. It still had only a
+serial sidecar and was not correctness-qualified. Fifteen paired Darwin ARM64
+fresh-process cohort samples with Go 1.27.1, `GOMAXPROCS=1` and one worker
+measured candidate/current geometric ratios of 1.0084 for compile and 1.0077
+for peak RSS. Arithmetic mean workload-median compile was 389.8 versus 390.2
+microseconds; native sizes matched. These results do not justify retaining the
+sidecar. Raw samples and patch: `/tmp/wago-loop-sparse-148.jsonl` and
+`/tmp/wago-loop-handoff-sparse.patch`.
