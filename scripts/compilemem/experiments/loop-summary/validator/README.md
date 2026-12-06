@@ -100,3 +100,44 @@ can affect the result, but the extension did not repay its added cost and is
 not retained in production. The shared host lock covered builds, tests,
 census and capture. Raw files are `/tmp/wago-validator-loop-bloom-173.jsonl`,
 its adjacent summary, and `/tmp/wago-validator-loop-bloom-census-173.json`.
+
+## Gate collection after a validated call
+
+`generate-call-gate.py`, run after `generate-bloom.py`, keeps the original
+scalar validator loop for functions until a validated call or helper-capable
+boundary has been seen. It uses a specialized collector afterward. A loop
+before that boundary simply receives no proof and uses the existing backend
+scanner. The consumer and the bounded sparse storage remain experimental.
+
+```sh
+python3 scripts/compilemem/experiments/loop-summary/validator/generate-call-gate.py
+go test -overlay /tmp/wago-validator-loop-call-gate-overlay.json \
+  ./src/core/compiler/wasm ./src/core/compiler/backend/railshot/arm64 ./src/wago
+cp scripts/compilemem/experiments/loop-summary/validator/check-call-gate.go.txt /tmp/wago-validator-loop-check-call-gate.go
+go run -overlay /tmp/wago-validator-loop-call-gate-overlay.json /tmp/wago-validator-loop-check-call-gate.go
+```
+
+The suites and targeted check passed, including the expected no-proof fallback
+before a call, proof collection after a call, serial/parallel agreement,
+signed constants, the division fallback and a late invalid body. An
+instrumented corpus run matched all 60 substituted scans in 18 of the 173
+reconstructed workloads against the existing scanner. This is not coverage of
+all instructions, feature configurations, exact native images or execution.
+
+In 15 alternating fresh-process pairs per workload on standard Go 1.27.1
+Darwin ARM64 with one worker and `GOMAXPROCS=1`, the gated source build had
+candidate/control geometric ratios of 1.0222 for compilation and 1.0115 for
+RSS. A same-binary on/off version gave 0.9993 and 1.0002, respectively. A
+source overlay placing the specialized validator loop in a separate later
+file gave 1.0228 and 1.0078 against the original branch. Native byte counts
+matched throughout. The source builds did not demonstrate a benefit, while the
+same-binary result does not establish that layout alone explains the source
+regression. Host activity and executable layout limit these small comparisons.
+The shared host lock covered build, test, census and capture; no version is
+retained in production.
+
+`generate-call-switch.py` produces the same-binary environment switch and
+driver; `generate-call-layout.py` produces the later-file overlay. Raw captures
+are `/tmp/wago-validator-loop-call-{gate,switch,layout}-173.jsonl` with
+adjacent summaries, and the instrumented census is
+`/tmp/wago-validator-loop-call-gate-census-173.json`.
