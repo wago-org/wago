@@ -977,3 +977,16 @@ measured 0.12% higher compile and 0.66% higher peak-RSS geometric means; native
 sizes matched. The larger retained owner did not demonstrate a cohort benefit,
 so the prototype was discarded before byte-image and broader qualification.
 Raw samples are `wago-small-snapshot-148.jsonl`.
+
+### Type-descriptor snapshot count handoff (rejected)
+
+The snapshot quota pass already visits each defined type. A probe carried its
+nested supertype, value type, and field counts into the packed metadata clone,
+removing that clone's separate count walk while retaining the existing quota and
+copy semantics. API and ARM64 backend tests passed. In 15 paired fresh-process
+Darwin ARM64 measurements on all 148 local corpus artifacts, candidate/current
+geometric mean compile ratio was 0.9947 and RSS ratio was 1.0012; arithmetic
+mean compile was 401.4 vs 400.8 microseconds and RSS was 8.669 vs 8.658 MiB.
+All native image hashes matched. These small mixed differences do not establish a
+worthwhile improvement, so the added plumbing was discarded. Raw measurements:
+`/tmp/wago-type-count-148.jsonl`; Go 1.27.1, AC power.
