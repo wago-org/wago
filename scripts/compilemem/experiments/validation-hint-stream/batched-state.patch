@@ -1,0 +1,171 @@
+--- a/src/core/compiler/wasm/zz_pipeline_observer_experiment.go
++++ b/src/core/compiler/wasm/zz_pipeline_observer_experiment.go
+@@ -143,6 +143,62 @@
+ 	var flags ValidatedFuncFlags
+  numericStart := -1
+  numeric := v.streamObserver.NumericState(localIndex)
++ var cachedPrevOp byte
++ var cachedPrevPrevOp byte
++ var cachedPrevIndex uint32
++ var cachedPrevPrevIndex uint32
++ var cachedImmediateFreeOps uint16
++ var cachedDepth int
++ var cachedHotnessWeight int64
++ var cachedEntrySeen uint64
++ var cachedEntryInitialized uint64
++ var cachedEntryPrefix bool
++ var cachedLocalEventCount int
++ var cachedLocalEventOverflow bool
++ var cachedLoopDepth int
++ var cachedCollectLoopConsts bool
++ var cachedMemorySeen bool
++ var cachedMemoryOps uint32
++ var cachedParamAddressSeen uint64
++ loadCached := func() {
++  if numeric.PrevOp != nil { cachedPrevOp = *numeric.PrevOp }
++  if numeric.PrevPrevOp != nil { cachedPrevPrevOp = *numeric.PrevPrevOp }
++  if numeric.PrevIndex != nil { cachedPrevIndex = *numeric.PrevIndex }
++  if numeric.PrevPrevIndex != nil { cachedPrevPrevIndex = *numeric.PrevPrevIndex }
++  if numeric.ImmediateFreeOps != nil { cachedImmediateFreeOps = *numeric.ImmediateFreeOps }
++  if numeric.Depth != nil { cachedDepth = *numeric.Depth }
++  if numeric.HotnessWeight != nil { cachedHotnessWeight = *numeric.HotnessWeight }
++  if numeric.EntrySeen != nil { cachedEntrySeen = *numeric.EntrySeen }
++  if numeric.EntryInitialized != nil { cachedEntryInitialized = *numeric.EntryInitialized }
++  if numeric.EntryPrefix != nil { cachedEntryPrefix = *numeric.EntryPrefix }
++  if numeric.LocalEventCount != nil { cachedLocalEventCount = *numeric.LocalEventCount }
++  if numeric.LocalEventOverflow != nil { cachedLocalEventOverflow = *numeric.LocalEventOverflow }
++  if numeric.LoopDepth != nil { cachedLoopDepth = *numeric.LoopDepth }
++  if numeric.CollectLoopConsts != nil { cachedCollectLoopConsts = *numeric.CollectLoopConsts }
++  if numeric.MemorySeen != nil { cachedMemorySeen = *numeric.MemorySeen }
++  if numeric.MemoryOps != nil { cachedMemoryOps = *numeric.MemoryOps }
++  if numeric.ParamAddressSeen != nil { cachedParamAddressSeen = *numeric.ParamAddressSeen }
++ }
++ flushCached := func() {
++  if numeric.PrevOp != nil { *numeric.PrevOp = cachedPrevOp }
++  if numeric.PrevPrevOp != nil { *numeric.PrevPrevOp = cachedPrevPrevOp }
++  if numeric.PrevIndex != nil { *numeric.PrevIndex = cachedPrevIndex }
++  if numeric.PrevPrevIndex != nil { *numeric.PrevPrevIndex = cachedPrevPrevIndex }
++  if numeric.ImmediateFreeOps != nil { *numeric.ImmediateFreeOps = cachedImmediateFreeOps }
++  if numeric.Depth != nil { *numeric.Depth = cachedDepth }
++  if numeric.HotnessWeight != nil { *numeric.HotnessWeight = cachedHotnessWeight }
++  if numeric.EntrySeen != nil { *numeric.EntrySeen = cachedEntrySeen }
++  if numeric.EntryInitialized != nil { *numeric.EntryInitialized = cachedEntryInitialized }
++  if numeric.EntryPrefix != nil { *numeric.EntryPrefix = cachedEntryPrefix }
++  if numeric.LocalEventCount != nil { *numeric.LocalEventCount = cachedLocalEventCount }
++  if numeric.LocalEventOverflow != nil { *numeric.LocalEventOverflow = cachedLocalEventOverflow }
++  if numeric.LoopDepth != nil { *numeric.LoopDepth = cachedLoopDepth }
++  if numeric.CollectLoopConsts != nil { *numeric.CollectLoopConsts = cachedCollectLoopConsts }
++  if numeric.MemorySeen != nil { *numeric.MemorySeen = cachedMemorySeen }
++  if numeric.MemoryOps != nil { *numeric.MemoryOps = cachedMemoryOps }
++  if numeric.ParamAddressSeen != nil { *numeric.ParamAddressSeen = cachedParamAddressSeen }
++ }
++ loadCached()
+ run:
+ 	for position < len(data) {
+ 		start := position
+@@ -296,75 +352,78 @@
+ 		}
+   if opcode >= 0x45 && opcode <= 0xc4 {
+    if numericStart < 0 { numericStart = start }
+-   if opcode == 0x6a && *numeric.PrevOp == 0x6a && *numeric.PrevPrevOp == 0x6a { *numeric.ImmediateFreeOps |= numeric.ReductionMask }
+-   if *numeric.ImmediateFreeOps & numeric.CountMask < numeric.CountLimit { *numeric.ImmediateFreeOps++ }
+-   *numeric.PrevPrevOp, *numeric.PrevPrevIndex = *numeric.PrevOp, *numeric.PrevIndex
+-   *numeric.PrevOp, *numeric.PrevIndex = opcode, ^uint32(0)
++   if opcode == 0x6a && cachedPrevOp == 0x6a && cachedPrevPrevOp == 0x6a { cachedImmediateFreeOps |= numeric.ReductionMask }
++   if cachedImmediateFreeOps & numeric.CountMask < numeric.CountLimit { cachedImmediateFreeOps++ }
++   cachedPrevPrevOp, cachedPrevPrevIndex = cachedPrevOp, cachedPrevIndex
++   cachedPrevOp, cachedPrevIndex = opcode, ^uint32(0)
+    continue
+   }
+   if opcode == 0x41 || opcode == 0x42 {
+-   needsHint := *numeric.CollectLoopConsts && *numeric.LoopDepth != 0 && position < len(data) && observedConstConsumer(data[position])
++   needsHint := cachedCollectLoopConsts && cachedLoopDepth != 0 && position < len(data) && observedConstConsumer(data[position])
+    if !needsHint {
+     if numericStart < 0 { numericStart = start }
+-    *numeric.PrevPrevOp, *numeric.PrevPrevIndex = *numeric.PrevOp, *numeric.PrevIndex
+-    *numeric.PrevOp, *numeric.PrevIndex = opcode, ^uint32(0)
++    cachedPrevPrevOp, cachedPrevPrevIndex = cachedPrevOp, cachedPrevIndex
++    cachedPrevOp, cachedPrevIndex = opcode, ^uint32(0)
+     continue
+    }
+   }
+   if opcode >= 0x28 && opcode <= 0x3e && numeric.EnableMemory && position-start == 3 && data[start+2] < 128 {
+    if numericStart < 0 { numericStart = start }
+-   *numeric.MemorySeen = true
+-   if *numeric.MemoryOps & numeric.MemoryCountMask != numeric.MemoryCountMask { *numeric.MemoryOps++ }
+-   if *numeric.LoopDepth != 0 { *numeric.MemoryOps |= numeric.LoopMemoryMask }
+-   if observedBounds4Opcode(opcode) && data[start+2] == 0 && (*numeric.MemoryOps >> numeric.MemoryCountBits & numeric.Bounds4Mask) != numeric.Bounds4Mask { *numeric.MemoryOps += 1 << numeric.MemoryCountBits }
+-   if opcode <= 0x35 && *numeric.PrevOp == 0x20 {
+-    local := *numeric.PrevIndex
++   cachedMemorySeen = true
++   if cachedMemoryOps & numeric.MemoryCountMask != numeric.MemoryCountMask { cachedMemoryOps++ }
++   if cachedLoopDepth != 0 { cachedMemoryOps |= numeric.LoopMemoryMask }
++   if observedBounds4Opcode(opcode) && data[start+2] == 0 && (cachedMemoryOps >> numeric.MemoryCountBits & numeric.Bounds4Mask) != numeric.Bounds4Mask { cachedMemoryOps += 1 << numeric.MemoryCountBits }
++   if opcode <= 0x35 && cachedPrevOp == 0x20 {
++    local := cachedPrevIndex
+     if local < 64 && int(local) < len(numeric.LocalScores) {
+      bit := uint64(1) << local
+-     if *numeric.ParamAddressSeen & bit != 0 { numeric.LocalScores[local] |= numeric.ParamAddressReuseFlag } else { *numeric.ParamAddressSeen |= bit }
++     if cachedParamAddressSeen & bit != 0 { numeric.LocalScores[local] |= numeric.ParamAddressReuseFlag } else { cachedParamAddressSeen |= bit }
+     }
+    }
+-   *numeric.PrevPrevOp, *numeric.PrevPrevIndex = *numeric.PrevOp, *numeric.PrevIndex
+-   *numeric.PrevOp, *numeric.PrevIndex = opcode, ^uint32(0)
++   cachedPrevPrevOp, cachedPrevPrevIndex = cachedPrevOp, cachedPrevIndex
++   cachedPrevOp, cachedPrevIndex = opcode, ^uint32(0)
+    continue
+   }
+   index := uint32(0)
+   fastLocal := false
+   if opcode >= 0x20 && opcode <= 0x22 && numeric.EnableLocal {
+    index = uint32(data[start+1])
+-   fastLocal = *numeric.Depth == 0 || !*numeric.EntryPrefix || opcode == 0x20 || index >= 64 || *numeric.EntrySeen & (uint64(1) << index) != 0
++   fastLocal = cachedDepth == 0 || !cachedEntryPrefix || opcode == 0x20 || index >= 64 || cachedEntrySeen & (uint64(1) << index) != 0
+   }
+   if fastLocal {
+    if numericStart < 0 { numericStart = start }
+    if int(index) < numeric.NLocals {
+     if numeric.LocalEventCount != nil {
+-     if numeric.LocalEventLimit <= 0 || *numeric.LocalEventCount >= numeric.LocalEventLimit { *numeric.LocalEventOverflow = true } else { *numeric.LocalEventCount++ }
++     if numeric.LocalEventLimit <= 0 || cachedLocalEventCount >= numeric.LocalEventLimit { cachedLocalEventOverflow = true } else { cachedLocalEventCount++ }
+     }
+-    if *numeric.PrevOp == 0x28 && opcode != 0x20 && *numeric.PrevPrevOp == 0x20 && *numeric.PrevPrevIndex == index && int(index) < len(numeric.LocalScores) { numeric.LocalScores[index] |= numeric.LoadDefinedFlag }
+-    if *numeric.EntryPrefix && index < 64 {
++    if cachedPrevOp == 0x28 && opcode != 0x20 && cachedPrevPrevOp == 0x20 && cachedPrevPrevIndex == index && int(index) < len(numeric.LocalScores) { numeric.LocalScores[index] |= numeric.LoadDefinedFlag }
++    if cachedEntryPrefix && index < 64 {
+      bit := uint64(1) << index
+-     if *numeric.EntrySeen & bit == 0 {
+-      *numeric.EntrySeen |= bit
+-      if opcode != 0x20 && int(index) < len(numeric.LocalScores) { *numeric.EntryInitialized |= bit; numeric.LocalScores[index] |= numeric.EntryInitializedFlag }
++     if cachedEntrySeen & bit == 0 {
++      cachedEntrySeen |= bit
++      if opcode != 0x20 && int(index) < len(numeric.LocalScores) { cachedEntryInitialized |= bit; numeric.LocalScores[index] |= numeric.EntryInitializedFlag }
+      }
+     }
+-    if int(index) < len(numeric.LocalScores) && *numeric.HotnessWeight > 0 {
+-     delta := *numeric.HotnessWeight; if opcode != 0x20 { delta *= 2 }
++    if int(index) < len(numeric.LocalScores) && cachedHotnessWeight > 0 {
++     delta := cachedHotnessWeight; if opcode != 0x20 { delta *= 2 }
+      score := numeric.LocalScores[index]; flags := score & ^numeric.HotnessMask; value := score & numeric.HotnessMask
+      if uint64(value)+uint64(delta) >= uint64(numeric.HotnessMask) { numeric.LocalScores[index] = flags | numeric.HotnessMask } else { numeric.LocalScores[index] = flags | (value+uint32(delta)) }
+     }
+     if opcode == 0x20 && int(index) < len(numeric.LocalLastGet) { numeric.LocalLastGet[index] = uint32(position) }
+    }
+-   *numeric.PrevPrevOp, *numeric.PrevPrevIndex = *numeric.PrevOp, *numeric.PrevIndex
+-   *numeric.PrevOp, *numeric.PrevIndex = opcode, index
++   cachedPrevPrevOp, cachedPrevPrevIndex = cachedPrevOp, cachedPrevIndex
++   cachedPrevOp, cachedPrevIndex = opcode, index
+    continue
+   }
++  flushCached()
+   if numericStart >= 0 { v.streamObserver.NumericRun(localIndex, numericStart, start); numericStart = -1 }
+   if opcode >= 0x20 && opcode <= 0x22 || opcode == 0x0c || opcode == 0x0d { op.instr.Index = uint32(data[start+1]) }
+   if opcode == 0x41 { op.instr.I32 = int32(observedShortSigned(data[start+1:position])) }
+   if opcode == 0x42 { op.instr.I64 = observedShortSigned(data[start+1:position]) }
+   v.streamObserver.Instruction(localIndex, start, position, opcode, observedPayload(opcode, &op.instr))
++  loadCached()
+ 	}
++ flushCached()
+  if numericStart >= 0 { v.streamObserver.NumericRun(localIndex, numericStart, position) }
+ 	r.pos = position
+ 	v.vals = vals

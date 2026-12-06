@@ -127,3 +127,20 @@ candidate. The manifest is a JSON array containing `id`, `sha256` and absolute
 `artifact` fields. Coordinate intensive builds and timing captures through the
 machine's shared host lock. Source changes may make the patch fail to apply;
 do not silently retarget it.
+
+A further prototype caches 17 mutable scalar hint fields in local variables
+inside the observed validation run and synchronizes them before and after
+observer callbacks, rather than dereferencing backend-owned fields for every
+fast instruction. It uses the original `prototype.patch`, without the later
+incremental branch/block patches. Complete packed hints matched on all 173
+reconstructed local workload IDs and the late-invalid-body observer test
+passed. In 15 alternating fresh-process pairs per workload with the same
+experimental binary, enabling fusion measured 1.0164 times compile time and
+1.0054 times peak RSS geometrically; native image sizes matched. Exact image
+bytes, execution, malformed-input breadth, and non-default configurations were
+not qualified. The host was not isolated from unrelated activity. The local
+IDs have verified artifacts but do not establish historical artifact identity.
+This is not a production candidate. The incremental patch is
+`batched-state.patch`; samples and summary are
+`/tmp/wago-batched-cache-173.jsonl` and
+`/tmp/wago-batched-cache-173-summary.json`.
