@@ -552,13 +552,17 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	if goruntime.GOARCH != "riscv64" && wruntime.NativeScalarLeafSupported && cfg.optimizations["native-leaf-host"] && importedFuncs > 0 && len(customInstructions) == 0 && len(internalEntry) != 0 {
 		internalEntry[0] = int(uint(internalEntry[0]) | nativeScalarLeafMask)
 	}
-	if goruntime.GOARCH != "riscv64" && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && boundedModuleHostSegments(m) && len(internalEntry) != 0 {
-		internalEntry[0] = int(uint(internalEntry[0]) | directHostSegmentsMask)
+	boundedSegments := false
+	if goruntime.GOARCH != "riscv64" && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && len(internalEntry) != 0 {
+		boundedSegments = boundedModuleHostSegments(m)
+		if boundedSegments {
+			internalEntry[0] = int(uint(internalEntry[0]) | directHostSegmentsMask)
+		}
 	}
 	if goruntime.GOARCH != "riscv64" && wruntime.NativeScalarLeafSupported && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && boundedModuleNativeHostBody(m) && len(internalEntry) != 0 {
 		internalEntry[0] = int(uint(internalEntry[0]) | nativeScalarBoundedMask)
 	}
-	if (goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64") && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && boundedIntegerModuleHostSegmentsFor(m, goruntime.GOARCH == "arm64") && len(internalEntry) != 0 {
+	if (goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64") && boundedSegments && integerHostModuleRegistersFor(m, goruntime.GOARCH == "arm64") {
 		internalEntry[0] = int(uint(internalEntry[0]) | integerHostContextMask)
 	}
 	for i := range internalEntry {

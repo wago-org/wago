@@ -3850,10 +3850,20 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		f.sharedStoreForward = mem.Shared && !mem.Limits.Addr64 && mem.Limits.HasMax && mem.Limits.Min == mem.Limits.Max && os.Getenv("WAGO_ARM64_SHARED_STORE_FORWARD") != "0"
 	}
 	f.syncHostCalls = syncHostCalls
+	// Both host-call lowering and loop-local pinning may need this same CFG
+	// proof. Keep it function-local and compute it only if a consumer needs it.
+	var hostSegmentsKnown, hostSegments bool
+	boundedHostSegments := func() bool {
+		if !hostSegmentsKnown {
+			hostSegments = shared.BoundedHostSegments(c.BodyBytes, uint32(m.ImportedFuncCount()))
+			hostSegmentsKnown = true
+		}
+		return hostSegments
+	}
 	// This proof is consumed only by direct imported calls. A leaf or a body
 	// touching memory cannot use it; reject those from the existing hints before
 	// allocating a CFG for every small function in a large module.
-	f.dynamicHostFast = f.opt(optDirectGoHostImport) && syncHostCalls && !f.moduleEH && hints.flags.has(hintHasCall) && !hints.flags.has(hintTouchesMemory) && m.ImportedFuncCount() != 0 && shared.BoundedHostSegments(c.BodyBytes, uint32(m.ImportedFuncCount()))
+	f.dynamicHostFast = f.opt(optDirectGoHostImport) && syncHostCalls && !f.moduleEH && hints.flags.has(hintHasCall) && !hints.flags.has(hintTouchesMemory) && m.ImportedFuncCount() != 0 && boundedHostSegments()
 	for _, typ := range ft.Params {
 		if typ.Kind() != wasm.ValNum || mtOf(typ) == mtV128 {
 			f.dynamicHostFast = false
@@ -4149,7 +4159,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		}
 	}
 	if (nativeLeaf || fixedSharedGo) && syncHostCalls && hints.flags.has(hintCallsImport) && hints.flags.has(hintHasLoopCall) && !hints.flags.has(hintHasNonDirectCall|hintModuleEH) && len(modGlobals) == 0 && m.GlobalCount() == 0 && len(customInstructions) == 0 && len(gcTypeLayouts) == 0 && len(inlinedCallees) == 0 {
-		proof := shared.BoundedHostSegments(c.BodyBytes, uint32(m.ImportedFuncCount()))
+		proof := boundedHostSegments()
 		if !proof && fixedShared {
 			proof, _ = shared.BoundedFixedSharedHostSegments(c.BodyBytes, uint32(m.ImportedFuncCount()), 0)
 		}
