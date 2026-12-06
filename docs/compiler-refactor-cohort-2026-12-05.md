@@ -343,3 +343,71 @@ higher RSS. The 13 artifacts whose total files were 8–128 KiB measured 0.48%
 lower compile time and 0.41% higher RSS; file size is only an upper bound for
 body size. The differences are small, so the existing threshold remains. Raw
 samples are `active-arena-threshold-cohort.jsonl`.
+
+## Operand lifetime compaction
+
+The ARM64 operand arena now requests a rewind after its overflow grows and
+when it becomes empty. At the next top-level instruction boundary, it compacts
+at most 32 live tape records into the initial chunk, remapping deferred child
+IDs. It declines if a child is absent, an inline frame or custom instruction is
+active, register ownership is live, or the initial chunk cannot hold the
+schedule. The new live-tree path is disabled in profiling and register-check
+builds; their prior canonical-slot rewind remains available. Linux can release
+now-unused mapped pages. This preserves current lowering and does not create a
+module-wide IR.
+
+On the synthetic giant body the diagnostic node-scratch peak envelope fell
+from 976,896 to 18,432 bytes; 40 paired Darwin fresh-process samples measured
+3.1% lower compile time and 3.5% lower RSS versus the immediately preceding
+mapped-arena branch. A second giant body with a live constant showed the same
+scratch change, 3.3% lower compile time and 2.5% lower RSS. A case whose live
+value owned a register correctly declined the compaction and showed no material
+gain. A 15-pair 148-artifact cohort sample measured 0.5% lower compile
+geometric mean and 0.1% lower RSS. These scratch figures are diagnostics, not
+RSS, and none of these results meets the overall goal.
+
+All 151 native images (148 cohort artifacts plus SQLite, esbuild and the giant
+body) matched the pre-compaction branch. All 148 execution oracles passed in
+three paired launches; execution candidate/main geometric and arithmetic
+ratios were 1.0029 and 1.0067, respectively, with noisy short-call outliers.
+Backend, public API, register-check, Linux ARM64 mapped-arena, trap-effect and
+concurrent race tests passed. A TinyGo build ran the tiny fixture. Three full
+`wago_profile`-tag tests failed identically before and after this change; the
+focused profile rewind tests passed. Raw captures include
+`operand-empty-rewind-{giant,cohort}.jsonl`, `live-rewind-{cohort,prefix-giant,constant-giant}.jsonl`,
+`giant{,-rewind}-ledger.*`, and `live-rewind-exec/`.
+
+## Linux RSS target and measurement boundary
+
+The requested target is now under 4 MiB mean, with 5 MiB as the upper bound.
+The supplied Slipstream report uses 173 contracts, Wago main `5771e817`, Linux
+x86-64, and adapter process-lifetime `wait4` RSS; every Wago row is exactly
+26,845,184 bytes. In a separate Linux ARM64 VM experiment, a 40 MiB Go parent
+launching `/bin/true` reported 46,976 KiB via the child's `wait4` rusage, while
+a child reading its post-exec `/proc/self/status` showed 1,680 KiB and `wait4`
+showed 45,896 KiB when launched by a similarly sized Python parent. Parent RSS
+inheritance is therefore a plausible explanation for a constant process peak,
+but the historical raw bundle was unavailable here, so its precise cause is
+not established.
+
+On this host's Linux ARM64 Docker VM with Go 1.27.1 and `GOMAXPROCS=1`, the
+available 148-artifact cohort (144 IDs overlap the report's 173) averaged
+9.22 MiB candidate and 9.27 MiB exact main in a fresh compile-only process,
+using each workload's median of five paired samples. The probe read
+`smaps_rollup` followed by `VmHWM` after Compile; this synchronizes resident
+accounting but is a diagnostic post-compile read, not an independently sampled
+true peak. Reading `VmHWM` alone reported only 7.05 MiB for the candidate and
+understated this VM's resident accounting. A separate full Wago adapter run,
+including setup, five verified compiles, result verification and instantiation,
+measured 11.97 MiB candidate and 11.85 MiB main across three paired launches.
+All 148 adapter result checks passed. These boundaries, artifacts and
+architecture differ from the historical report; neither mean meets 4–5 MiB.
+
+The VM had transparent huge pages set to `always`. In one tiny-module
+`smaps` snapshot, default Go used 4 MiB of anonymous huge pages and total RSS
+was about 10.3 MiB. `GODEBUG=disablethp=1` removed those huge pages and the
+snapshot was about 6.8 MiB. A separate five-pair cohort run with that setting
+measured 6.86 MiB candidate mean using the synchronized probe. This is a
+runtime-configuration diagnostic, not a default-build result or a completed
+solution. Raw files are `linux-arm64-{selfrss,rollup,rollup-nothp,adapter-sync}-148.jsonl`
+and `wago-smaps-{,nothp}*` in the evidence directory.
