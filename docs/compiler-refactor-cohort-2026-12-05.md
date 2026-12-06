@@ -2581,3 +2581,19 @@ was discarded because it showed no process-level benefit. The shared host
 lock covered builds, tests and captures. Raw samples and patch are
 `/tmp/wago-{word,vector}-reset-148.jsonl` and
 `/tmp/wago-vector-reset-prototype.patch`.
+
+### Outlined segment metadata (discarded)
+
+A prototype moved element and data segment metadata construction into a
+non-inlined helper, skipping it for modules without segments or segment state.
+The public runtime and ARM64 backend suites passed. The Darwin probe's common
+metadata function shrank from 18,528 to 13,472 host-code bytes, with a
+5,184-byte helper. Fifteen paired fresh-process samples across the 148
+hash-verified artifacts, Go 1.27.1 with `GOMAXPROCS=1` and one worker, gave
+candidate/control geometric ratios of 1.0059 compile and 1.0025 peak RSS.
+Native code sizes matched; exact images, metadata equality and execution were
+not separately qualified. This noisy process-level result does not show a
+benefit from the smaller function, so the prototype was discarded. The shared
+host lock covered tests, builds and capture. Raw samples and patch are
+`/tmp/wago-metadata-segments-148.jsonl` and
+`/tmp/wago-metadata-segments-prototype.patch`.
