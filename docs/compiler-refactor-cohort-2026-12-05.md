@@ -4686,3 +4686,38 @@ the proof budget and late exception handling; targeted race tests, public
 execution and full ARM64 register-allocation-check package tests passed.
 Linux ARM64 standard-Go cross-build and Darwin TinyGo smoke compile passed.
 These checks do not prove full-corpus execution performance parity.
+
+### Darwin loop-free native finalizer scan
+
+For Darwin ARM64 functions whose finalizer state has no loop, the native-word
+scan now omits four candidate checks whose existing eligibility conditions
+all require a loop. Other checks retain their original order and the normal
+scan remains for loop-bearing functions. A Darwin differential test compares
+both scans on 200 generated streams with forward branches and stack
+store/load candidates, excluding loop-only rewrite patterns. The two scans
+must be kept in sync when modifying shared finalizer checks.
+
+On 173 reconstructed IDs, standard Go 1.27.1 Darwin ARM64, one worker and
+`GOMAXPROCS=1`, 15 and 30 alternating fresh-process pairs against the prior
+branch gave candidate/control compile geometric ratios of 0.9948 and 0.9876,
+and RSS ratios of 0.9979 and 0.9978. A 15-pair same-binary switch screen
+measured 0.9938 compile and 1.0000 RSS. These small results are sensitive to
+binary layout and background activity; they do not satisfy the overall goal.
+An unrestricted version measured 0.9931 and 0.9896 compile on Darwin but
+1.0002 compile and 1.0037 RSS on Linux in one batch. A smaller grouped-scan
+alternative measured 0.9969 compile and 1.0021 RSS on Darwin and was not
+retained. The Darwin-only version had identical Linux `.text` bytes to its
+control; a separate Linux Go 1.25.8 screen measured 1.0016 compile and 0.9999
+RSS. Native sizes matched in all screens. Machine load and absolute Linux
+compile timings varied; these are not isolated measurements.
+
+Final-source native hashes matched the previous branch in default and explicit
+bounds modes across 173 reconstructed IDs, two local-score stress modules and
+a giant body (352 comparisons). ARM64 backend, public runtime, register-check
+and the differential test passed; TinyGo 0.41.1 with Go 1.25.8 built and
+compiled tiny-add. Exact selected metadata, broad execution performance and
+non-default feature combinations were not independently compared here. The
+shared host lock covered builds, tests and captures. Inputs are hash-verified
+but are not proven identical to the historical report's artifacts. Raw samples
+are `/tmp/wago-finalizer-{no-loop,no-loop-repeat,loop-gate,darwin,darwin-repeat,switch,linux,linux-darwin-only}-173.jsonl`;
+image checks are `/tmp/wago-finalizer-image-parity-176.json`.

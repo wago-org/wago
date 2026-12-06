@@ -7,11 +7,11 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
 	"encoding/binary"
+	"runtime"
 )
 
 // finalizePeepholes runs the size-preserving post-assembly peepholes over the
@@ -106,119 +106,216 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 	exitCompare := f.opt(optCommonExitCompare) && !f.opaqueFragments && !f.moduleEH && len(f.customInstructions) == 0
 	testCompare := f.opt(optGuardedTestCCMP) && !f.opaqueFragments
 	b = b[:n:n]
-	for pc := 0; pc <= len(b)-4; pc += 4 {
-		w := rdWord(b, pc)
-		if multiplyCompareEligible && multiplyCompareN < len(multiplyCompareSites) && pc+12 <= n &&
-			w&0x7fe0fc00 == 0x1b007c00 && multiplyCompareWords(w, rdWord(b, pc+4)) &&
-			rdWord(b, pc+8)&0xff000010 == 0x54000000 {
-			multiplyCompareSites[multiplyCompareN] = pc
-			multiplyCompareN++
-		}
-		if condNegEligible && condNegN < len(condNegSites) && pc+12 <= n &&
-			(w&0xffffffe0 == 0xd2800000 && rdWord(b, pc+4)&0xffe0fc00 == 0x4b000000 ||
-				w&0xfffffc00 == 0x131f7c00) {
-			condNegSites[condNegN] = pc
-			condNegN++
-		}
-		if swapHeadEligible && swapHeadN < len(swapHeadSites) && pc+32 <= n &&
-			w&0xffc0001f == 0x7100001f && rdWord(b, pc+4)&0xff00001f == 0x54000000|uint32(condAE) &&
-			rdWord(b, pc+8)&0xffe0fc00 == 0x0b000800 {
-			swapHeadSites[swapHeadN] = pc
-			swapHeadN++
-		}
-		// Earlier rewrites cannot introduce frame loads/stores. Record bounded
-		// candidates now; overflow falls back to the original whole-function walk.
-		if storeLoad && !storeLoadOverflow && w&0xbfc003e0 == 0xb90003e0 && pc+8 <= n && rdWord(b, pc+4)&^uint32(31) == (w|1<<22)&^uint32(31) {
-			if storeLoadN == len(storeLoadSites) || uint64(pc) > uint64(^uint32(0)) {
-				storeLoadOverflow = true
-			} else {
-				storeLoadSites[storeLoadN] = uint32(pc)
-				storeLoadN++
-			}
-		}
-		if scratchReloadEligible && w&0x7f80001f == 0x52800011 {
-			if scratchReloadN < len(scratchReloadSites) && w == lastScratchMove && pc-lastScratchMoveAt <= maxScratchConstantReloadDistance {
-				scratchReloadSites[scratchReloadN] = uint32(pc)
-				scratchReloadN++
-			}
-			lastScratchMove, lastScratchMoveAt = w, pc
-		}
-		if addressEligible && addressSiteN < len(addressSites) && pc+20 <= n && w&0xffe0fc00 == 0x8b000000 && w&31 == 16 && w>>5&31 == 26 && rdWord(b, pc+12) == w {
-			addressSites[addressSiteN] = uint32(pc)
-			addressSiteN++
-		}
-		if addressEligible && isIndirectBranch(w) {
-			addressEligible = false
-		}
-		if lineageEligible {
-			// No boolean lineage can precede its first CSET. Record the last
-			// possible consumer while the native stream is already being read.
-			if firstLineageSet < 0 {
-				if w&0x7fff0fe0 == 0x1a9f07e0 {
-					firstLineageSet = pc
+	// The Darwin scan for loop-free functions omits checks whose eligibility
+	// requires f.hasLoop. Keep all other checks in the same order as the
+	// general scan below so both paths make the same rewrite decisions.
+	if runtime.GOOS == "darwin" && !f.hasLoop {
+		for pc := 0; pc <= len(b)-4; pc += 4 {
+			w := rdWord(b, pc)
+			// Earlier rewrites cannot introduce frame loads/stores. Record bounded
+			// candidates now; overflow falls back to the original whole-function walk.
+			if storeLoad && !storeLoadOverflow && w&0xbfc003e0 == 0xb90003e0 && pc+8 <= n && rdWord(b, pc+4)&^uint32(31) == (w|1<<22)&^uint32(31) {
+				if storeLoadN == len(storeLoadSites) || uint64(pc) > uint64(^uint32(0)) {
+					storeLoadOverflow = true
+				} else {
+					storeLoadSites[storeLoadN] = uint32(pc)
+					storeLoadN++
 				}
-			} else if w & ^uint32(31<<5) == 0x7100001f && pc+8 <= n && csetLineagePair(w, rdWord(b, pc+4)) {
-				lineageCandidate = true
-				lastLineageCandidate = pc
 			}
-		}
-		if !compact && isIndirectBranch(w) {
-			if validateReuse {
-				// Peepholes stop at an indirect branch, but validation must also
-				// inspect its remaining suffix. The prefix was already checked.
-				for at := pc + 4; at <= n-4; at += 4 {
-					word := rdWord(b, at)
-					if target, ok := branchTarget(at, word); ok && !f.a.IndexedReuseAcceptsTarget(target) {
-						return errIndexedReuseTarget
+			if addressEligible && addressSiteN < len(addressSites) && pc+20 <= n && w&0xffe0fc00 == 0x8b000000 && w&31 == 16 && w>>5&31 == 26 && rdWord(b, pc+12) == w {
+				addressSites[addressSiteN] = uint32(pc)
+				addressSiteN++
+			}
+			if addressEligible && isIndirectBranch(w) {
+				addressEligible = false
+			}
+			if lineageEligible {
+				// No boolean lineage can precede its first CSET. Record the last
+				// possible consumer while the native stream is already being read.
+				if firstLineageSet < 0 {
+					if w&0x7fff0fe0 == 0x1a9f07e0 {
+						firstLineageSet = pc
 					}
-					if word&0x9f000000 == 0x10000000 {
-						imm := int32((word>>5&0x7ffff)<<2|word>>29&3) << 11 >> 11
-						if !f.a.IndexedReuseAcceptsTarget(at + int(imm)) {
+				} else if w & ^uint32(31<<5) == 0x7100001f && pc+8 <= n && csetLineagePair(w, rdWord(b, pc+4)) {
+					lineageCandidate = true
+					lastLineageCandidate = pc
+				}
+			}
+			if !compact && isIndirectBranch(w) {
+				if validateReuse {
+					// Peepholes stop at an indirect branch, but validation must also
+					// inspect its remaining suffix. The prefix was already checked.
+					for at := pc + 4; at <= n-4; at += 4 {
+						word := rdWord(b, at)
+						if target, ok := branchTarget(at, word); ok && !f.a.IndexedReuseAcceptsTarget(target) {
 							return errIndexedReuseTarget
+						}
+						if word&0x9f000000 == 0x10000000 {
+							imm := int32((word>>5&0x7ffff)<<2|word>>29&3) << 11 >> 11
+							if !f.a.IndexedReuseAcceptsTarget(at + int(imm)) {
+								return errIndexedReuseTarget
+							}
 						}
 					}
 				}
+				return nil
 			}
-			return nil
-		}
-		if t, ok := branchTarget(pc, w); ok {
-			if validateReuse && !f.a.IndexedReuseAcceptsTarget(t) {
-				return errIndexedReuseTarget
-			}
-			sc.hasBranchTargets = true
-			branchTargetAdd(targets, t, n)
-			if w&0xff000010 == 0x54000000 {
-				if branchFold && !branchPairCandidate && pc+8 <= n {
-					_, skip := bcondSkipOne(w)
-					branchPairCandidate = skip && rdWord(b, pc+4)&0xfc000000 == 0x14000000
+			if t, ok := branchTarget(pc, w); ok {
+				if validateReuse && !f.a.IndexedReuseAcceptsTarget(t) {
+					return errIndexedReuseTarget
 				}
-				// These folds require two adjacent compare/branch pairs. Earlier
-				// passes can remove such roots, but cannot create new compares.
-				if pc >= 4 && pc+12 <= n && rdWord(b, pc+8)&0xff000010 == 0x54000000 {
-					first := rdWord(b, pc-4)
-					exitCompareCandidate = exitCompareCandidate || exitCompare && pureCompareWord(first)
-					testCompareCandidate = testCompareCandidate || testCompare && first&0x7fe0fc1f == 0x6a00001f
+				sc.hasBranchTargets = true
+				branchTargetAdd(targets, t, n)
+				if w&0xff000010 == 0x54000000 {
+					if branchFold && !branchPairCandidate && pc+8 <= n {
+						_, skip := bcondSkipOne(w)
+						branchPairCandidate = skip && rdWord(b, pc+4)&0xfc000000 == 0x14000000
+					}
+					// These folds require two adjacent compare/branch pairs. Earlier
+					// passes can remove such roots, but cannot create new compares.
+					if pc >= 4 && pc+12 <= n && rdWord(b, pc+8)&0xff000010 == 0x54000000 {
+						first := rdWord(b, pc-4)
+						exitCompareCandidate = exitCompareCandidate || exitCompare && pureCompareWord(first)
+						testCompareCandidate = testCompareCandidate || testCompare && first&0x7fe0fc1f == 0x6a00001f
+					}
+				}
+				if threadEligible && !threadCandidate && w&0x7e000000 == 0x34000000 && t >= 0 && t+4 <= n && t != pc {
+					next := rdWord(b, t)
+					threadCandidate = next&0x7e000000 == 0x34000000 && (w^next)&0xfe00001f == 0
+				}
+				if compact && t == pc+4 && w&0xFC000000 != 0x94000000 {
+					f.recordBranchNext(pc)
+				}
+				// Inspect only bounded direct branch destinations in the existing
+				// scan; other functions never pay a second boolean-region walk.
+				// Include B here because branch folding may turn its preceding
+				// conditional skip into the eventual guarded region branch.
+				if guardedEligible && !guardedCandidate && w&0xfc000000 != 0x94000000 && t >= pc+20 && t <= pc+68 && t <= n {
+					guardedCandidate = rdWord(b, t-8)&0x7fff0fe0 == 0x1a9f07e0 && rdWord(b, t-4)&0x7fe0fc00 == 0x4a000000
 				}
 			}
-			if threadEligible && !threadCandidate && w&0x7e000000 == 0x34000000 && t >= 0 && t+4 <= n && t != pc {
-				next := rdWord(b, t)
-				threadCandidate = next&0x7e000000 == 0x34000000 && (w^next)&0xfe00001f == 0
-			}
-			if compact && t == pc+4 && w&0xFC000000 != 0x94000000 {
-				f.recordBranchNext(pc)
-			}
-			// Inspect only bounded direct branch destinations in the existing
-			// scan; other functions never pay a second boolean-region walk.
-			// Include B here because branch folding may turn its preceding
-			// conditional skip into the eventual guarded region branch.
-			if guardedEligible && !guardedCandidate && w&0xfc000000 != 0x94000000 && t >= pc+20 && t <= pc+68 && t <= n {
-				guardedCandidate = rdWord(b, t-8)&0x7fff0fe0 == 0x1a9f07e0 && rdWord(b, t-4)&0x7fe0fc00 == 0x4a000000
+			if validateReuse && w&0x9f000000 == 0x10000000 { // ADR
+				imm := int32((w>>5&0x7ffff)<<2|w>>29&3) << 11 >> 11
+				if !f.a.IndexedReuseAcceptsTarget(pc + int(imm)) {
+					return errIndexedReuseTarget
+				}
 			}
 		}
-		if validateReuse && w&0x9f000000 == 0x10000000 { // ADR
-			imm := int32((w>>5&0x7ffff)<<2|w>>29&3) << 11 >> 11
-			if !f.a.IndexedReuseAcceptsTarget(pc + int(imm)) {
-				return errIndexedReuseTarget
+	} else {
+		for pc := 0; pc <= len(b)-4; pc += 4 {
+			w := rdWord(b, pc)
+			if multiplyCompareEligible && multiplyCompareN < len(multiplyCompareSites) && pc+12 <= n &&
+				w&0x7fe0fc00 == 0x1b007c00 && multiplyCompareWords(w, rdWord(b, pc+4)) &&
+				rdWord(b, pc+8)&0xff000010 == 0x54000000 {
+				multiplyCompareSites[multiplyCompareN] = pc
+				multiplyCompareN++
+			}
+			if condNegEligible && condNegN < len(condNegSites) && pc+12 <= n &&
+				(w&0xffffffe0 == 0xd2800000 && rdWord(b, pc+4)&0xffe0fc00 == 0x4b000000 ||
+					w&0xfffffc00 == 0x131f7c00) {
+				condNegSites[condNegN] = pc
+				condNegN++
+			}
+			if swapHeadEligible && swapHeadN < len(swapHeadSites) && pc+32 <= n &&
+				w&0xffc0001f == 0x7100001f && rdWord(b, pc+4)&0xff00001f == 0x54000000|uint32(condAE) &&
+				rdWord(b, pc+8)&0xffe0fc00 == 0x0b000800 {
+				swapHeadSites[swapHeadN] = pc
+				swapHeadN++
+			}
+			// Earlier rewrites cannot introduce frame loads/stores. Record bounded
+			// candidates now; overflow falls back to the original whole-function walk.
+			if storeLoad && !storeLoadOverflow && w&0xbfc003e0 == 0xb90003e0 && pc+8 <= n && rdWord(b, pc+4)&^uint32(31) == (w|1<<22)&^uint32(31) {
+				if storeLoadN == len(storeLoadSites) || uint64(pc) > uint64(^uint32(0)) {
+					storeLoadOverflow = true
+				} else {
+					storeLoadSites[storeLoadN] = uint32(pc)
+					storeLoadN++
+				}
+			}
+			if scratchReloadEligible && w&0x7f80001f == 0x52800011 {
+				if scratchReloadN < len(scratchReloadSites) && w == lastScratchMove && pc-lastScratchMoveAt <= maxScratchConstantReloadDistance {
+					scratchReloadSites[scratchReloadN] = uint32(pc)
+					scratchReloadN++
+				}
+				lastScratchMove, lastScratchMoveAt = w, pc
+			}
+			if addressEligible && addressSiteN < len(addressSites) && pc+20 <= n && w&0xffe0fc00 == 0x8b000000 && w&31 == 16 && w>>5&31 == 26 && rdWord(b, pc+12) == w {
+				addressSites[addressSiteN] = uint32(pc)
+				addressSiteN++
+			}
+			if addressEligible && isIndirectBranch(w) {
+				addressEligible = false
+			}
+			if lineageEligible {
+				// No boolean lineage can precede its first CSET. Record the last
+				// possible consumer while the native stream is already being read.
+				if firstLineageSet < 0 {
+					if w&0x7fff0fe0 == 0x1a9f07e0 {
+						firstLineageSet = pc
+					}
+				} else if w & ^uint32(31<<5) == 0x7100001f && pc+8 <= n && csetLineagePair(w, rdWord(b, pc+4)) {
+					lineageCandidate = true
+					lastLineageCandidate = pc
+				}
+			}
+			if !compact && isIndirectBranch(w) {
+				if validateReuse {
+					// Peepholes stop at an indirect branch, but validation must also
+					// inspect its remaining suffix. The prefix was already checked.
+					for at := pc + 4; at <= n-4; at += 4 {
+						word := rdWord(b, at)
+						if target, ok := branchTarget(at, word); ok && !f.a.IndexedReuseAcceptsTarget(target) {
+							return errIndexedReuseTarget
+						}
+						if word&0x9f000000 == 0x10000000 {
+							imm := int32((word>>5&0x7ffff)<<2|word>>29&3) << 11 >> 11
+							if !f.a.IndexedReuseAcceptsTarget(at + int(imm)) {
+								return errIndexedReuseTarget
+							}
+						}
+					}
+				}
+				return nil
+			}
+			if t, ok := branchTarget(pc, w); ok {
+				if validateReuse && !f.a.IndexedReuseAcceptsTarget(t) {
+					return errIndexedReuseTarget
+				}
+				sc.hasBranchTargets = true
+				branchTargetAdd(targets, t, n)
+				if w&0xff000010 == 0x54000000 {
+					if branchFold && !branchPairCandidate && pc+8 <= n {
+						_, skip := bcondSkipOne(w)
+						branchPairCandidate = skip && rdWord(b, pc+4)&0xfc000000 == 0x14000000
+					}
+					// These folds require two adjacent compare/branch pairs. Earlier
+					// passes can remove such roots, but cannot create new compares.
+					if pc >= 4 && pc+12 <= n && rdWord(b, pc+8)&0xff000010 == 0x54000000 {
+						first := rdWord(b, pc-4)
+						exitCompareCandidate = exitCompareCandidate || exitCompare && pureCompareWord(first)
+						testCompareCandidate = testCompareCandidate || testCompare && first&0x7fe0fc1f == 0x6a00001f
+					}
+				}
+				if threadEligible && !threadCandidate && w&0x7e000000 == 0x34000000 && t >= 0 && t+4 <= n && t != pc {
+					next := rdWord(b, t)
+					threadCandidate = next&0x7e000000 == 0x34000000 && (w^next)&0xfe00001f == 0
+				}
+				if compact && t == pc+4 && w&0xFC000000 != 0x94000000 {
+					f.recordBranchNext(pc)
+				}
+				// Inspect only bounded direct branch destinations in the existing
+				// scan; other functions never pay a second boolean-region walk.
+				// Include B here because branch folding may turn its preceding
+				// conditional skip into the eventual guarded region branch.
+				if guardedEligible && !guardedCandidate && w&0xfc000000 != 0x94000000 && t >= pc+20 && t <= pc+68 && t <= n {
+					guardedCandidate = rdWord(b, t-8)&0x7fff0fe0 == 0x1a9f07e0 && rdWord(b, t-4)&0x7fe0fc00 == 0x4a000000
+				}
+			}
+			if validateReuse && w&0x9f000000 == 0x10000000 { // ADR
+				imm := int32((w>>5&0x7ffff)<<2|w>>29&3) << 11 >> 11
+				if !f.a.IndexedReuseAcceptsTarget(pc + int(imm)) {
+					return errIndexedReuseTarget
+				}
 			}
 		}
 	}
