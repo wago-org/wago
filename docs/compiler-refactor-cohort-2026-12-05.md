@@ -739,3 +739,19 @@ The complete `cli/manager/internal/standalone` package subsequently passed with
 Go 1.25.8 and TinyGo 0.41.1 (`wago-pin-tinygo-full.log`), resolving the package
 failure caused by selecting Go 1.27 for the previous full-suite run. This was a
 package rerun, not a complete repository-wide rerun under Go 1.25.8.
+
+The final pin-lookup code was also compared with exact main using five paired
+steady-execution launches per artifact, with three warmups and nine timed
+samples per launch. All 148 result oracles passed. Candidate/main ratios
+averaged 1.0216 arithmetically and 1.0122 geometrically; the arithmetic mean
+was strongly affected by an initial 3.46 ratio for the nanosecond-scale tiny
+addition test. Six apparent regressions were repeated with 30 paired launches
+and 30 samples per launch. Their candidate/main ratios and bootstrap 95%
+intervals were: tiny add 1.007 [0.955, 1.062], yyjson 0.983 [0.952, 1.018],
+vision Otsu 1.008 [0.9999, 1.020], k-means 0.996 [0.981, 1.010], GCD 1.009
+[0.974, 1.045], and CORDIC 1.012 [0.954, 1.076]. These repeats include parity
+but do not establish parity for all workloads. The first sweep's host load
+was 6.25/5.35/5.21 at start and 5.22/5.17/5.14 at end; a subsequent power
+check showed AC. Neither capture establishes an idle-host result. Raw trials,
+oracle checks and audits are `wago-pin-v-main-exec/` and
+`wago-pin-v-main-outliers/`.
