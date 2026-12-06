@@ -73,6 +73,16 @@ unqualified. The incremental patch is `constant-filter.patch`; raw census and
 samples are `/tmp/wago-stream-opcensus-148.json` and
 `/tmp/wago-fused-const-filter-148.jsonl`.
 
+A subsequent direct branch-hint path handled validated `br`, `br_if`, return
+and unreachable events without invoking the resumable scanner, retaining local
+boundary events and cursor state. In combination with the constant filter it
+matched packed hints on all 148 artifacts. A 15-pair same-binary public screen
+measured geometric enabled/disabled ratios of 1.0133 compile and 1.0056 peak
+RSS; native byte counts matched. This does not demonstrate a gain, and the
+incremental prototype remains unqualified for arbitrary modules, images,
+metadata and execution. Patch and samples are `branch-fast-path.patch` and
+`/tmp/wago-fused-branch-148.jsonl`.
+
 Recreate the overlay without modifying a checkout:
 
 ```sh
