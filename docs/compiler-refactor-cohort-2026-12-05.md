@@ -4538,3 +4538,19 @@ The shared host lock covered build and capture. Generator, overlay, raw samples
 and summary are `/tmp/wago-float-map-handoff.py`,
 `/tmp/wago-float-map-handoff.json`, `/tmp/wago-float-map-handoff-173.jsonl`
 and `/tmp/wago-float-map-handoff-173-summary.json`.
+
+### Native-finalizer predicate order (discarded)
+
+A temporary ARM64 overlay moved several cheap native-word mask checks before
+per-function eligibility and bounded-site checks in the existing finalizer
+scan. The predicates and rewrite order were otherwise unchanged. Fifteen
+alternating fresh-process pairs per reconstructed workload on Go 1.27.1 Darwin
+ARM64, one worker and `GOMAXPROCS=1`, measured candidate/control geometric
+ratios of 1.0059 compile and 0.9979 peak RSS; native byte counts matched. The
+host was not isolated and these small differences are noisy. Exact native
+bytes, execution and feature variants were not qualified; the source change was
+not retained. The shared lock covered build and measurement. Generator, overlay,
+capture and summary are `/tmp/wago-word-first-gen.py`,
+`/tmp/wago-word-first-overlay.json`, `/tmp/wago-word-first-173.jsonl` and
+`/tmp/wago-word-first-173-summary.json`. The local reconstructed artifacts are
+hash-verified but cannot be proven identical to the historical report.
