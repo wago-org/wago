@@ -767,3 +767,10 @@ repeated the compiler's reserved-register clobber warnings. The small timing
 and RSS differences are not proof of a broad gain or of the overall goal.
 Raw captures are `wago-snapshot-check{,-repeat}-148.jsonl`,
 `wago-snapshot-check-parity.json`, and `wago-snapshot-tests.log`.
+
+A shifted-register selector probe avoided entering the recognizer when neither
+binary operand was deferred. ARM64 backend tests passed, but 15 paired Darwin
+cohort samples measured a 0.22% higher compile geometric mean and 0.02% higher
+peak-RSS geometric mean; native code sizes matched. The prototype was discarded
+before byte-image and broader correctness qualification. Raw samples are
+`wago-shift-guard-148.jsonl`.
