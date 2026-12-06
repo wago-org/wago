@@ -110,3 +110,28 @@ native sizes do not imply equal bytes or runtime behavior. Peak RSS includes
 startup and the input read, not only compiler scratch. The linked caller also
 changes process footprint, so compare like-for-like harnesses and do not mix
 these results with the Linux diagnostic above or guest/instantiation RSS.
+
+## Fresh-process first-call summary
+
+For a wasmbench adapter capture, request `first-call` with exactly one sample
+per fresh process and alternate baseline and candidate launches. Keep the
+adapter's `metadata.json` and `trial-*.json` files, including the verified
+result-oracle responses. Summarize the capture against its expected cohort:
+
+```
+python3 scripts/compilemem/summarize-first-call.py /path/to/capture \
+  --manifest /path/to/manifest.json --pairs 30
+```
+
+The reader checks the expected workload IDs and artifact hashes against capture
+metadata, requires a complete set of paired launches, and rejects failed or
+unverified adapter samples. It reports each workload's median paired log ratio,
+a bootstrap interval, and arithmetic and geometric means of those workload
+ratios. It uses only one measured call per process: averaging that call with
+later calls on new instances can conceal process-cold behavior. An identical-
+binary control and longer repeats of outliers help expose noise, particularly
+for short calls; the intervals do not correct for multiple comparisons. The
+reader checks recorded identities and adapter verification, but does not itself
+rehash artifacts or rerun result oracles. Record and check those independently
+at capture time, and do not interpret the adapter's guest RSS as compile-only
+RSS.
