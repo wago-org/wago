@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	"github.com/wago-org/wago/tests/support/wasmtest"
 )
@@ -31,5 +32,11 @@ func TestGuardedGrowCallCapacityDoesNotChangeReachability(t *testing.T) {
 		if got, want := guardedMemoryGrowFunctions(m, &analysis, capacity), []bool{true, true, false}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("capacity %d: got %v, want %v", capacity, got, want)
 		}
+	}
+	summary := shared.NewGrowCallSummary(m)
+	summary.Record(0, 1)
+	summary.Finish(m)
+	if got, ok := summary.GrowingFunctions(m, &analysis); !ok || !reflect.DeepEqual(got, []bool{true, true, false}) {
+		t.Fatalf("collected grow reachability = %v, available = %v", got, ok)
 	}
 }

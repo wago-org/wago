@@ -1006,7 +1006,7 @@ func (s *byteBodyScanner) scanBodyBytesIntoModule(body []byte, localDeclBytes ui
 	} else {
 		cached = wasm.NewModuleInstructionClassifier(m, true)
 	}
-	*s = byteBodyScanner{r: byteScanReader{Reader: r}, exprParentOverflow: s.exprParentOverflow, h: h, nLocals: nLocals, nGlobals: nGlobals, selfIdx: selfIdx, localDeclBytes: localDeclBytes, branchHints: branchHints, elig: elig, globalHints: globalHints, m: m, classifier: cached, moduleHints: moduleHints, parallelCalls: parallelCalls, importedFuncs: importedFuncs, entryPrefix: true, collectLoopIntConsts: collectLoopIntConsts, collectLoopMemoryBases: collectLoopMemoryBases}
+	*s = byteBodyScanner{r: byteScanReader{Reader: r}, exprParentOverflow: s.exprParentOverflow, h: h, nLocals: nLocals, nGlobals: nGlobals, selfIdx: selfIdx, localDeclBytes: localDeclBytes, branchHints: branchHints, elig: elig, globalHints: globalHints, m: m, classifier: cached, moduleHints: moduleHints, parallelCalls: parallelCalls, importedFuncs: importedFuncs, entryPrefix: true, collectLoopIntConsts: collectLoopIntConsts, collectLoopMemoryBases: collectLoopMemoryBases, growCalls: s.growCalls}
 	called, term, err := s.scanExpr()
 	if err != nil {
 		return s.h, err
@@ -1050,6 +1050,7 @@ func (c *loopIntConstCandidate) addScore(score uint64) {
 }
 
 type byteBodyScanner struct {
+	growCalls              *shared.GrowCallSummary
 	exprParentOverflow     []hintExprParent
 	r                      byteScanReader
 	h                      funcHintView
@@ -1744,6 +1745,9 @@ func (s *byteBodyScanner) noteDirectCallRef(globalIdx uint32, inline, inLoop boo
 	local := int(globalIdx) - s.importedFuncs
 	if local < 0 || local >= len(s.moduleHints) && local >= len(s.parallelCalls) {
 		return
+	}
+	if s.growCalls != nil {
+		s.growCalls.Record(s.selfIdx-uint32(s.importedFuncs), uint32(local))
 	}
 	if count := s.h.callRelocSiteCount(); count != callRelocSiteCountMask {
 		s.h.callRelocSites = s.h.callRelocSites&(callRelocLoopIntConstMask|callRelocUnsupportedDynamicMask) | count + 1

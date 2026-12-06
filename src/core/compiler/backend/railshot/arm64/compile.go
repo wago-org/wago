@@ -1807,8 +1807,11 @@ type CompileOptions struct {
 	// GrowCallCapacity receives a bounded estimate for the frontend's
 	// conditional memory-grow call analysis, collected by the existing scan.
 	GrowCallCapacity *int
-	SourceMaps       bool
-	UnwindMaps       bool
+	// GrowCalls optionally shares direct-call edges collected during serial
+	// hints with the frontend's conditional memory-grow analysis.
+	GrowCalls  *shared.GrowCallSummary
+	SourceMaps bool
+	UnwindMaps bool
 	// Profile records finalized code regions without changing emitted bytes. Requires Stats.
 	Profile          bool
 	BitCountFeatures uint8 // unused on arm64; keeps the public compile contract uniform
@@ -2016,7 +2019,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	if diagnosticsEnabled && (opts.Stats != nil || explainEnabled) {
 		hintStart = time.Now()
 	}
-	allHints, hintSidecar, globalScores, err := computeModuleHintsWithWorkersResidencyPolicy(m, nGlobals, importedFuncs, workers, policy, diagnosticsEnabled && (opts.Stats != nil || explainEnabled))
+	allHints, hintSidecar, globalScores, err := computeModuleHintsWithGrowCalls(m, nGlobals, importedFuncs, workers, policy, diagnosticsEnabled && (opts.Stats != nil || explainEnabled), opts.GrowCalls)
 	if err != nil {
 		return nil, fmt.Errorf("arm64: %w", err)
 	}
@@ -2079,6 +2082,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	}
 	if diagnosticsEnabled && ms != nil {
 		hintHeaderBytes, hintSidecarBytes := funcHintStorageBytes(allHints, hintSidecar)
+		hintSidecarBytes += opts.GrowCalls.ScratchBytes()
 		*ms = ModuleStats{
 			Funcs:            make([]*CodegenStats, n),
 			ModuleGlobalPins: moduleGlobalPinInfos(modGlobals),
@@ -2943,6 +2947,10 @@ func computeModuleHintsWithWorkersPolicy(m *wasm.Module, nGlobals, importedFuncs
 }
 
 func computeModuleHintsWithWorkersResidencyPolicy(m *wasm.Module, nGlobals, importedFuncs, workers int, policy CodegenPolicy, detailedResidency bool) ([]funcHints, funcHintSidecar, []int64, error) {
+	return computeModuleHintsWithGrowCalls(m, nGlobals, importedFuncs, workers, policy, detailedResidency, nil)
+}
+
+func computeModuleHintsWithGrowCalls(m *wasm.Module, nGlobals, importedFuncs, workers int, policy CodegenPolicy, detailedResidency bool, growCalls *shared.GrowCallSummary) ([]funcHints, funcHintSidecar, []int64, error) {
 	n := len(m.Code)
 	allHints := make([]funcHints, n)
 	totalScores := 0
@@ -3033,7 +3041,12 @@ func computeModuleHintsWithWorkersResidencyPolicy(m *wasm.Module, nGlobals, impo
 		}
 		intervalEventAt := 0
 		var scanner byteBodyScanner
+		scanner.growCalls = growCalls
+		completeGrowCalls := growCalls != nil
 		for i := range m.Code {
+			if len(m.Code[i].BodyBytes) == 0 {
+				completeGrowCalls = false
+			}
 			nLocals := int(allHints[i].localCount)
 			intervalStorage := allHints[i].flags.has(hintIntervalRegionStorage)
 			scoreCount := retainedLocalScoreCount(allHints[i])
@@ -3100,6 +3113,9 @@ func computeModuleHintsWithWorkersResidencyPolicy(m *wasm.Module, nGlobals, impo
 			for _, gh := range sparseGlobals[start:] {
 				agg[gh.Index] += int64(gh.Score)
 			}
+		}
+		if completeGrowCalls {
+			growCalls.Finish(m)
 		}
 	}
 	moduleSIMD := false

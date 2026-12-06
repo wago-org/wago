@@ -28,3 +28,9 @@ func railshotHostSegmentProofs(m *wasm.Module, options *railshotCompileOptions) 
 func railshotGrowCallCapacity(options *railshotCompileOptions, capacity *int) {
 	options.GrowCallCapacity = capacity
 }
+
+func railshotGrowCallSummary(m *wasm.Module, options *railshotCompileOptions) *shared.GrowCallSummary {
+	summary := shared.NewGrowCallSummary(m)
+	options.GrowCalls = summary
+	return summary
+}
