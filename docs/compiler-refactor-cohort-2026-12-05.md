@@ -4391,3 +4391,23 @@ benefit, so both were discarded. The shared host lock covered builds, tests and
 captures. Generators and samples are `/tmp/wago-scalar-dispatch-gen.py`,
 `/tmp/wago-scalar-dispatch-source-gen.py`, `/tmp/wago-scalar-dispatch-173.jsonl`
 and `/tmp/wago-scalar-dispatch-source-173.jsonl`.
+
+### Direct private JIT output (discarded)
+
+A Darwin ARM64 prototype changed the serial compiler's private output from
+deferred staging to a writable `MAP_JIT` code buffer, retaining that mapping
+for later activation. This uses the existing code-buffer ownership path and
+does not intentionally change source or native lowering. The prototype did
+not implement a fallback for a failed or disallowed JIT mapping; hardened
+runtime mapping limits, concurrent compiles, failure cleanup, image bytes,
+instantiation and execution were not qualified.
+
+In 15 alternating fresh-process pairs for 173 reconstructed local IDs with the
+same binary and Go 1.27.1, `GOMAXPROCS=1`, enabling direct output measured
+1.0146 times compile time and 1.0100 times peak RSS geometrically. Native image
+sizes matched. The host was not isolated from unrelated activity, and local
+artifact hashes do not establish historical artifact identity. Direct output
+could move activation work but this screen did not measure it; the compile and
+RSS results do not support adoption. The shared host lock covered the build
+and capture. Patch, samples and summary are `/tmp/wago-direct-jit-prototype.patch`,
+`/tmp/wago-direct-jit-173.jsonl`, and `/tmp/wago-direct-jit-173-summary.json`.
