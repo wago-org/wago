@@ -1712,3 +1712,35 @@ concurrent configuration mutation and broader correctness were not qualified.
 The allocation-oriented change did not improve the target measurements and was
 discarded. Overlay and samples: `/tmp/wago-direct-opt.json` and
 `/tmp/wago-direct-opt-148.jsonl`.
+
+### CoreMark finalizer profile and bounded lineage scan (reverted)
+
+A Linux ARM64 Go 1.27.1 profile of 10,000 repeated public CoreMark compiles,
+`GOMAXPROCS=1` and one worker, attributed 13.7% of samples cumulatively to
+`finalizePeepholes`, 65.5% to `bodyLoop`, and 5.3% to hint `scanExpr`. These
+figures overlap and are not additive; repeated compilation is a hotspot guide,
+not cold latency. A separate instrumented Darwin scan found 940 bytes after the
+last boolean-lineage candidate in one CoreMark function, 748 bytes across two
+yyjson functions, and 580 bytes across two PCRE2 functions. This is a small
+sample and instrumentation changes the build.
+
+A prototype scanned backwards after earlier finalizer rewrites to find the last
+remaining compare/select candidate, then stopped lineage fact propagation there.
+It preserved full-function bounds for its flag and value safety checks. Focused
+and full ARM64 backend, public API and `wago_regalloccheck` tests passed; a
+separated-pair regression test passed; 148 native image hashes plus the giant
+fixture matched; and TinyGo 0.41.1 with Go 1.25.8 built and compiled tiny-add.
+Two 15-pair rich-probe cohort runs against the preceding branch showed compile
+geometric ratios of 0.9946 and 0.9952 with RSS ratios of 1.0000 and 1.0004;
+the final actual source build measured 0.9964 and 1.0004. However, a 15-pair
+comparison with the committed lean caller measured 1.0021 for compile and
+1.0019 for RSS against that same preceding branch. Versus exact main the lean
+caller measured 1.0063 compile and 1.0029 RSS. These caller-sensitive,
+sub-percent results do not establish a general gain, so the implementation and
+its regression test were reverted.
+
+Evidence: `/tmp/wago-coremark-linux.cpu`, `/tmp/wago-lineage-window.txt`,
+`/tmp/wago-lineage-tail{,-repeat}-148.jsonl`,
+`/tmp/wago-lineage-final-148.jsonl`, `/tmp/wago-lineage-v-prior-lean-148.jsonl`,
+and `/tmp/wago-lineage-v-main-148.jsonl`. The shared lock covered builds, tests,
+profiling and captures.
