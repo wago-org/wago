@@ -3104,3 +3104,20 @@ plan, Linux executable, CPU profile and audit are
 `/tmp/wago-weighted-current-linux`, `/tmp/wago-weighted-current-linux.cpu`,
 and `/tmp/wago-weighted-current-audit.txt`.
 
+### Reused minimum-memory limit (discarded)
+
+A prototype calculated the maximum allowed dynamic address once for the
+existing minimum-memory proof, then compared the existing expression range
+against it. It replaced the two calls that previously repeated the declared
+minimum, offset and access-size checks. Shared compiler, ARM64 backend and
+public runtime tests passed. In 15 paired fresh-process samples across the
+148 hash-verified artifacts, Go 1.27.1 on Darwin ARM64 with one worker and
+`GOMAXPROCS=1`, candidate/control geometric ratios were 1.0057 for compile
+time and 1.0028 for peak RSS. Native image sizes matched; image hashes and
+execution were not separately checked. The machine was on AC power and a VM
+and browser were active. The small differences are noisy, but show no useful
+gain, so the prototype was discarded. This does not rule out broader changes
+to the address-lowering path. The shared host lock covered build, tests and
+capture. Patch, raw samples and audit: `/tmp/wago-memlimit-prototype.patch`,
+`/tmp/wago-memlimit-148.jsonl` and `/tmp/wago-memlimit-audit.txt`.
+
