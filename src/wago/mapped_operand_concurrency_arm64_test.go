@@ -103,3 +103,35 @@ func TestLargeLiveOperandPreservesTrapEffects(t *testing.T) {
 		t.Fatalf("trap = %v; memory[0] = %d", err, memory.UnsafeBytes()[0])
 	}
 }
+
+func TestLargeRegisterOperandSurvivesArenaRewind(t *testing.T) {
+	// Division forces the parameter value into a register before the long run
+	// of short-lived operands. The result must remain owned across rewinds.
+	body := []byte{0x20, 0, 0x41, 3, 0x6d}
+	for i := 0; i < 40000; i++ {
+		body = append(body, 0x41, 1, 0x1a)
+	}
+	body = append(body, 0x0b)
+	module := wasmtest.Module(
+		wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType([]wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32}))),
+		wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0))),
+		wasmtest.Section(7, wasmtest.Vec(wasmtest.ExportEntry("run", 0, 0))),
+		wasmtest.Section(10, wasmtest.Vec(wasmtest.Code(body))),
+	)
+	compiled, err := Compile(NewRuntimeConfig().WithFunctionWorkers(1), module)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compiled.Close()
+	instance, err := Instantiate(compiled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.Close()
+	for _, input := range []uint64{0, 42, 0x80000000, 0xffffffff} {
+		got, err := instance.Invoke("run", input)
+		if err != nil || len(got) != 1 || AsI32(got[0]) != int32(uint32(input))/3 {
+			t.Fatalf("run(%d) = %v, %v", input, got, err)
+		}
+	}
+}

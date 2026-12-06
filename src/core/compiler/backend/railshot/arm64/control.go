@@ -1249,18 +1249,13 @@ func (f *fn) setDepthTypesWithGCRoots(types []machineType, gcRoots []bool) {
 // rewindOperandsAtBoundary runs only at top-level bytecode boundaries. The
 // previous instruction has returned, so detached operands cannot survive in
 // callers. Reuse arena slots only when the remaining live schedule and its
-// child links fit in the initial chunk and no register owner remains.
+// child links and register owners fit in the initial chunk.
 func (f *fn) rewindOperandsAtBoundary() {
 	s := f.s
 	s.rewindPending = false
 	if f.guardedNonzeroDivisor != nilNodeID || f.pinned != 0 || f.fpinned != 0 ||
 		f.inlineDepth != 0 || len(f.customInstructions) != 0 {
 		return
-	}
-	for i := range f.regUser {
-		if f.regUser[i] != nilNodeID || f.fregUser[i] != nilNodeID {
-			return
-		}
 	}
 	// Copy only the live physical schedule. Deferred children must belong to
 	// that schedule, and the first chunk must hold the entire compacted set.
@@ -1293,6 +1288,19 @@ func (f *fn) rewindOperandsAtBoundary() {
 		}
 		return nilNodeID, false
 	}
+	// Register owners are arena IDs too. Validate all mappings before moving
+	// anything so a detached or otherwise unknown owner leaves the old arena
+	// and allocator state untouched.
+	var regs, fregs [32]nodeID
+	for i := range f.regUser {
+		var ok bool
+		if regs[i], ok = remap(f.regUser[i]); !ok {
+			return
+		}
+		if fregs[i], ok = remap(f.fregUser[i]); !ok {
+			return
+		}
+	}
 	for i := 0; i < n; i++ {
 		if live[i].isDeferred() {
 			left, ok := remap(live[i].child0ID())
@@ -1323,6 +1331,7 @@ func (f *fn) rewindOperandsAtBoundary() {
 		s.head = &s.first[0]
 		s.head.next, s.head.prev = 2, nodeID(n+1)
 	}
+	f.regUser, f.fregUser = regs, fregs
 	if previousEnd != 0 {
 		s.releaseOperandPages(previousEnd)
 	}

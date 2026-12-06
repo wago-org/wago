@@ -437,15 +437,33 @@ func TestRewindLiveOperandTree(t *testing.T) {
 }
 
 func TestRewindPreservesOwnedRegisters(t *testing.T) {
+	if profileEnabled || regallocCheckEnabled {
+		t.Skip("live-tree rewinds are disabled in instrumented builds")
+	}
 	s := newStackWithCap(16)
 	f := fn{s: s}
 	for i := 0; i < 128; i++ {
 		s.alloc()
 	}
-	f.regUser[0] = s.id(s.pushValue(storage{kind: stConst, typ: mtI32, cval: 9}))
-	before := f.regUser[0]
+	f.regUser[0] = s.id(s.pushValue(storage{kind: stReg, typ: mtI32, reg: X0, cval: 9}))
+	f.fregUser[1] = s.id(s.pushValue(storage{kind: stReg, typ: mtF64, reg: Reg(1), cval: 42}))
 	f.rewindOperandsAtBoundary()
-	if s.cur == 0 || f.regUser[0] != before || s.node(before).st.cval != 9 {
-		t.Fatal("rewind moved a register-owned value")
+	if s.cur != 0 || f.regUser[0] != 2 || f.fregUser[1] != 3 || s.node(f.regUser[0]).st.cval != 9 || s.node(f.fregUser[1]).st.cval != 42 {
+		t.Fatal("rewind did not remap register-owned values")
+	}
+}
+
+func TestRewindRejectsDetachedRegisterOwner(t *testing.T) {
+	s := newStackWithCap(16)
+	f := fn{s: s}
+	for i := 0; i < 128; i++ {
+		s.alloc()
+	}
+	id, value := s.alloc()
+	value.st = storage{kind: stReg, typ: mtI32, reg: X0, cval: 9}
+	f.regUser[0] = id
+	f.rewindOperandsAtBoundary()
+	if s.cur == 0 || f.regUser[0] != id || s.node(id).st.cval != 9 {
+		t.Fatal("rewind changed a detached register owner")
 	}
 }
