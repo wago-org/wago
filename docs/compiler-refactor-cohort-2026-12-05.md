@@ -2071,3 +2071,16 @@ which had matched main, but this does not compare all metadata. Captures are
 `/tmp/wago-interval-v-main-exec/` and
 `/tmp/wago-interval-v-main-exec-outliers/`. The shared host lock covered builds
 and all captures; AC power was confirmed after the run.
+
+### Private-constant worker workspace (discarded)
+
+A prototype moved the fixed private-global initializer and local-constant arrays
+from per-function state into reusable ARM64 worker scratch, borrowing that
+workspace only after a private-global proof became eligible. The ARM64 backend
+and public runtime suites passed. Fifteen paired Darwin ARM64 fresh-process
+samples across 148 hash-verified artifacts, Go 1.27.1, `GOMAXPROCS=1` and one
+worker, gave candidate/control geometric ratios of 1.0203 for compile time and
+1.0046 for peak RSS. Native sizes matched; exact image hashes, repeated-worker
+lifetime, execution and TinyGo were not separately qualified. The prototype
+was discarded because it worsened both cohort metrics. The shared host lock
+covered build, tests and capture. Raw samples: `/tmp/wago-private-workspace-148.jsonl`.
