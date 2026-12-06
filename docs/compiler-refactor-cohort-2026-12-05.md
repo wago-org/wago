@@ -3085,3 +3085,22 @@ covered build and measurement separately. The 4,440 raw samples and host audit
 are `/tmp/wago-direct-main-3af5-148.jsonl` and
 `/tmp/wago-direct-main-3af5-audit.txt`.
 
+### Longer current-source weighted CPU profile
+
+On current source `081dc2113` (whose only change from `3af5ea030` is the
+preceding measurement note), a Linux ARM64 Go 1.27.1 diagnostic compiled the
+same 148 inputs repeatedly with one worker. It used the existing inverse-cold-
+latency weights, 40 rounds, and produced 21.59 seconds of CPU samples. In this
+profile, the ARM64 body loop accounted for 53.0% cumulative, native peephole
+finalization 8.9%, module hints 6.7%, and scalar memory-address lowering 5.7%.
+These call stacks overlap and cannot be added. Repeated warm compiles, garbage
+collection, the profiler and the weighting differ from fresh-process cold
+compilation; the sample shares do not predict a change's cold latency or RSS.
+
+The shared host lock covered build and profiling separately. The host was on AC
+power, with a virtual machine and other processes active. The source, weighted
+plan, Linux executable, CPU profile and audit are
+`/tmp/wago-weighted-profile-long.go`, `/tmp/wago-weighted-profile-plan.tsv`,
+`/tmp/wago-weighted-current-linux`, `/tmp/wago-weighted-current-linux.cpu`,
+and `/tmp/wago-weighted-current-audit.txt`.
+
