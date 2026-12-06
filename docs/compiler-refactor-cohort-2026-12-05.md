@@ -253,3 +253,10 @@ time and effectively unchanged in RSS. Native size changed, so this is not a
 byte-parity experiment or an execution qualification, and the setting was not
 retained. It indicates that removing this planner outright does not expose the
 needed compilation savings. The raw capture is `no-scalar-cohort.jsonl`.
+
+A further encoder overlay used `append` followed by a 32-bit store. Go 1.27.1
+reported that it could inline this writer (cost 24 versus 92 for the current
+writer), but nine paired fresh-process cohort samples measured 5.3% slower
+compilation and 1.5% higher peak RSS. This is a whole-binary result, not proof
+of a specific instruction-cache cause. The overlay was discarded; raw samples
+are `asm-inline-word-cohort.jsonl`.
