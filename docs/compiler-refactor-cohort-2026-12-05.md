@@ -1897,3 +1897,30 @@ host lock covered build, test and capture. Raw samples:
 
 The remote main reference was rechecked as
 `266b67c7b947b363c04802c3500a10646dd22984` after this probe.
+
+### Planning option cost census and vector-recipe hints
+
+A diagnostic sweep disabled each of the 17 planning options individually, using
+one Go 1.27.1 public-compile probe and three alternating fresh-process pairs for
+all 148 hash-verified artifacts (`GOMAXPROCS=1`, one worker). It is a noisy
+ranking, not a production policy or an additive accounting. Disabling
+`dot-loop-vector` measured a 0.9657 geometric compile ratio; that option gates
+multiple distinct vector recipes and changed native sizes on 31 artifacts.
+`interval-region-pins` measured 0.9826 and changed sizes on six; individual
+other options ranged from 0.9871 to 1.0027. Each comparison used the same
+`WithOptimizations` setup for both variants. Size changes do not establish
+execution impact, and unchanged sizes do not prove byte identity. No option
+was disabled in production. Raw samples: `/tmp/wago-option-cost-148.jsonl`;
+probe source and driver: `/tmp/wago-policy-cost-single.go` and
+`/tmp/wago-option-cost-148.py`.
+
+A follow-up prototype recorded the presence of i32 multiply and select during
+the existing function-hint walk, then avoided the dot-product or min-plus
+recognizer only when its necessary opcode was absent. It covered byte-backed and
+structured input; the ARM64 backend suite passed. Fifteen paired lean-probe
+Darwin samples over 148 artifacts gave candidate/control geometric ratios of
+0.9987 for compile and 1.0023 for peak RSS; native sizes matched. Native hashes,
+execution and feature-profile correctness were not qualified. Since these two
+recognizers cover only part of the option's work and the result was mixed, the
+prototype was discarded. Raw samples: `/tmp/wago-recipe-hints-148.jsonl`.
+The shared host lock covered builds, test and both measurement batches.
