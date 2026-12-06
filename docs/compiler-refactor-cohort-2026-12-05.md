@@ -2837,3 +2837,26 @@ Raw samples, audits, census, patch and record variants are
 `/tmp/wago-validation-tape{,-8}-census.jsonl`,
 `/tmp/wago-validation-tape.patch`, and
 `/tmp/wago-validation-tape-{16,8}.go`.
+
+### Cryptographic dependency startup diagnostic
+
+A deliberately non-production Go overlay replaced every linked `crypto/sha256`
+use with a small non-cryptographic stub and replaced random reference tokens
+with the earlier constant stub. The resulting compile-only caller had no
+`crypto` packages in its `go list -deps`; it does not preserve digests,
+reference-token safety, or general program behavior and is not a candidate.
+The ordinary and stubbed probes used the same source caller and Go 1.27.1.
+
+Nine paired fresh processes per each of 148 hash-verified inputs on Darwin
+ARM64, `GOMAXPROCS=1` and one worker, measured mean workload-median RSS of
+5,561,372 versus 5,413,584 bytes before compilation, and 7,272,171 versus
+7,177,410 bytes after compilation, for normal versus stub. The geometric
+compile-time ratio was 1.0038 and native sizes matched. The executables have
+different layouts and initialization, the fake digest can change compiler
+behavior, and native bytes and execution were not qualified; this is not a
+causal attribution or a safe optimization. A virtual machine was active during
+the run. Removing both dependencies even in this invalid build did not approach
+the target, so the stub was removed. The shared host lock covered builds and
+capture. Overlay generator, stub, samples and audit are
+`/tmp/wago-no-crypto-overlay.py`, `/tmp/wago-no-crypto-stub.go`,
+`/tmp/wago-no-crypto-floor-148.jsonl`, and `/tmp/wago-no-crypto-audit.txt`.
