@@ -4373,3 +4373,21 @@ artifact identity. The flat result did not justify changing operand-list
 invariants, so the prototype was discarded. The shared host lock covered build,
 tests and capture. Samples and summary are `/tmp/wago-bulk-retire-173.jsonl`
 and `/tmp/wago-bulk-retire-173-summary.json`.
+
+### Split scalar opcode dispatcher (discarded)
+
+An ARM64 prototype split local, integer-constant and scalar integer opcodes
+from the existing dispatcher while retaining their source-order lowering. The
+same-binary on/off variant passed ARM64 backend and public runtime suites. In
+15 alternating fresh-process pairs across 173 reconstructed local IDs, Go
+1.27.1 on Darwin ARM64, it measured enabled/disabled geometric ratios of 0.9989
+for compilation and 0.9998 for peak RSS. A separate source variant removed the
+duplicate cases from the old dispatcher and measured 1.0067 and 1.0005 against
+the preceding source. Native image sizes matched in both; exact bytes,
+execution and non-default configurations were not separately qualified. The
+host was not isolated from unrelated activity, and local artifact hashes do
+not establish historical artifact identity. Neither variant showed a useful
+benefit, so both were discarded. The shared host lock covered builds, tests and
+captures. Generators and samples are `/tmp/wago-scalar-dispatch-gen.py`,
+`/tmp/wago-scalar-dispatch-source-gen.py`, `/tmp/wago-scalar-dispatch-173.jsonl`
+and `/tmp/wago-scalar-dispatch-source-173.jsonl`.
