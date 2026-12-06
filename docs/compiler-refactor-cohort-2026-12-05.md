@@ -260,3 +260,13 @@ writer), but nine paired fresh-process cohort samples measured 5.3% slower
 compilation and 1.5% higher peak RSS. This is a whole-binary result, not proof
 of a specific instruction-cache cause. The overlay was discarded; raw samples
 are `asm-inline-word-cohort.jsonl`.
+
+An overlay added a two-bit summary to existing function hints so the inline
+planner could reuse the hint scanner's proof that a short integer body contains
+only its allowed nontrapping operations. The old body walk remained the fallback
+when no summary was available. Across nine- and 15-pair cohort captures,
+compile geometric means were 0.5% and 0.1% lower and RSS was 0.3% lower; the
+synthetic many-inline-target case was 0.5% slower in 30 pairs. The extra
+per-opcode check may offset the removed short scan, and the results do not
+justify retaining this prototype. It was not correctness-qualified. Raw
+captures are `inline-summary-{cohort,repeat,many}.jsonl`.
