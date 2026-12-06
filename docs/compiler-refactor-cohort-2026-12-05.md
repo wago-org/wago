@@ -2892,3 +2892,39 @@ discarded. The shared host lock covered builds, tests and capture. Patch,
 samples and audit: `/tmp/wago-validator-reserve.patch`,
 `/tmp/wago-validator-reserve-148.jsonl`, and
 `/tmp/wago-validator-reserve-audit.txt`.
+
+### Shared scalar source-effect classification
+
+The existing integer opcode table now carries a source-level trap bit for
+integer division and remainder. ARM64's bounded integer run uses that same
+lookup for selection and trap admission, retaining source-order fallback for
+trapping and unknown instructions. A small shared source-effect classification
+also distinguishes scalar memory reads, memory writes, traps, and mutable local
+and global access; instructions not explicitly classified, including prefixed
+families, conservatively report all effects. This is an initial classification,
+not complete function/block effect summaries or a general scheduler. Native
+register clobbers and safepoints are not represented by these Wasm effects.
+Tests exhaustively compare the integer admission guard over all 256 opcode bytes
+and verify that clearing a bounds trap does not clear a memory dependency.
+
+Shared, ARM64 backend, public runtime and backend register-check suites passed,
+including the public trap/effect-order regression; the shared package also
+cross-compiled for Linux AMD64. TinyGo 0.41.1 with Go 1.25.8 built the probe
+and compiled the tiny fixture. All 148 cohort native image hashes and two
+giant-body image hashes matched the preceding branch.
+
+Two 15-pair Darwin ARM64 fresh-process captures across 148 hash-verified
+artifacts, Go 1.27.1, `GOMAXPROCS=1` and one worker, gave candidate/control
+geometric compile ratios of 0.9980 and 0.9996, and peak-RSS ratios of 1.0021
+and 1.0022. These do not establish a compile improvement and show a small RSS
+increase. The unchanged native images do not independently establish metadata
+parity. Both execution adapters passed all 148 exact result oracles in five
+paired launches of nine samples; execution candidate/control ratios averaged
+1.0079 geometrically and 1.0106 arithmetically. Thirteen initially slow or
+noisy workloads were repeated for 30 launches of 30 samples; all result oracles
+passed and every interval included parity. A virtual machine was active during
+captures. The shared host lock covered builds, tests, measurements and execution.
+Raw captures are `/tmp/wago-pure-int-effects{,-repeat}-148.jsonl`, image hashes
+are `/tmp/wago-pure-int-effects-parity.jsonl`, and execution receipts are
+`/tmp/wago-pure-int-effects-exec-{run,repeat}/` with corresponding audits.
+The overall 30% compile and 31% RSS targets remain unmet.

@@ -240,8 +240,8 @@ func (f *fn) completeIntegerRun(r *wasm.Reader) {
 		if !ok {
 			return
 		}
-		operation, wide := shared.DecodeIntegerOpcode(op)
-		if operation == shared.IntNone || operation >= shared.IntDivU && operation <= shared.IntRemS {
+		operation, wide := shared.DecodePureIntegerOpcode(op)
+		if operation == shared.IntNone {
 			return
 		}
 		f.wasmPC = f.tracePCBase + uint32(r.Offset())
