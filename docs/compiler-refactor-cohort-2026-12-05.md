@@ -3915,3 +3915,19 @@ shared host lock covered build and capture. Raw samples and overlay are
 `/tmp/wago-finalizer-reuse-indirect-148.jsonl` and
 `/tmp/wago-finalizer-reuse-indirect.json`; the candidate revision label names
 its parent plus an overlay, not an exact committed tree.
+
+### Dropping decoder descriptor arrays (discarded)
+
+A temporary overlay released code and data descriptor arrays when returning
+compiler decode scratch instead of clearing and retaining them; pointer-free
+compact-data scratch kept its existing retention policy. Fifteen paired fresh
+processes per artifact over the 148 hash-verified workloads measured a 1.0014
+candidate/control geometric compile ratio and a 1.0001 peak-RSS ratio; native
+sizes matched. The machine was on AC power, with a VM, Docker and other work
+active. Exact native bytes, correctness, repeated-compile allocation and warm
+performance were not qualified. The cold screen did not justify sacrificing
+reuse, so the overlay was discarded. The shared host lock covered build and
+capture. Raw samples and overlay are
+`/tmp/wago-drop-decode-descriptors-148.jsonl` and
+`/tmp/wago-drop-decode-descriptors.json`; the candidate label identifies the
+parent and an overlay rather than an exact committed tree.
