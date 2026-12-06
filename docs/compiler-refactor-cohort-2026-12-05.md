@@ -1838,3 +1838,15 @@ measured candidate/control geometric ratios of 1.0027 for compile time and
 not checked. The extra condition did not demonstrate a benefit and was
 removed. The shared host lock covered build, tests and capture. Raw samples:
 `/tmp/wago-pin-recovery-148.jsonl`.
+
+### Live-range control scratch clearing (discarded)
+
+A worker-reset probe cleared the active control-merge and GC-root slice lengths
+instead of their full retained capacities. The ARM64 backend and public runtime
+suites passed. Fifteen paired Darwin fresh-process samples across 148
+hash-verified artifacts, Go 1.27.1, `GOMAXPROCS=1`, and one function worker,
+gave candidate/control geometric ratios of 0.9981 for compile and 1.0025 for
+peak RSS. CoreMark, yyjson, and PCRE2 compile medians were 1.012, 1.010, and
+1.006 times control respectively. The small mixed result did not justify the
+change; native hashes and execution were not qualified. The shared host lock
+covered build, tests, and capture. Raw samples: `/tmp/wago-control-reset-148.jsonl`.
