@@ -4721,3 +4721,17 @@ shared host lock covered builds, tests and captures. Inputs are hash-verified
 but are not proven identical to the historical report's artifacts. Raw samples
 are `/tmp/wago-finalizer-{no-loop,no-loop-repeat,loop-gate,darwin,darwin-repeat,switch,linux,linux-darwin-only}-173.jsonl`;
 image checks are `/tmp/wago-finalizer-image-parity-176.json`.
+
+A direct 30-pair follow-up compared committed source `2418ab6e5` with the
+same-caller exact-main binary at `266b67c7b947b363c04802c3500a10646dd22984`.
+On the 173 reconstructed IDs, candidate/main compile ratios were 0.8709
+geometric and 0.8724 arithmetic; mean workload-median compile time was
+403.6 versus 447.8 microseconds. Mean workload-median peak RSS was 6.500
+versus 6.959 MiB, with a geometric ratio of 0.9338. All native byte counts
+matched. The same Go 1.27.1 Darwin ARM64 caller, one worker and `GOMAXPROCS=1`
+were used; the shared host lock covered build and capture. The host was on AC
+with a heavily active VM and other applications. This capture does not measure
+execution or compare image hashes; it does not independently prove the earlier
+relative-to-previous change or meet the requested targets. Raw samples and
+summary are `/tmp/wago-finalizer-source-v-main-173.jsonl` and
+`/tmp/wago-finalizer-source-v-main-173-summary.json`.
