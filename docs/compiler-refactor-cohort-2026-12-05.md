@@ -2799,6 +2799,26 @@ tracked-file patch and prototype wrapper files are
 `/tmp/wago-hint-interleaved.patch`, and
 `/tmp/wago-validation-hints-{arm64,other}.go`.
 
+### Fused handoff ordering constraints
+
+The current code has a more specific ordering constraint than needing each
+function's local hints before emission: `CompileModuleWith` picks pinned module
+globals from aggregate scores and decides host adapters from cross-function
+call counts after `computeModuleHintsWithGrowCalls` has scanned every body.
+These decisions can affect native bytes of earlier functions. Moving validation
+and emission together one function at a time cannot preserve current lowering
+decisions unless those module summaries are available first, emission is
+deferred, or the decisions change and are requalified. The interleaving
+experiment above did not solve this dependency or share decoding.
+
+The byte-backed validator also has multiple paths a fused consumer must cover:
+`stepScalarRun`, direct scalar, memory, numeric, control and call cases, and the
+generic `decodeDirectOp` fallback. A hook only in the generic decoder would miss
+common instructions. A consumer must observe successfully validated instructions
+in source order and discard its results on a later validation error, including
+errors after earlier functions validated. These are source inspection findings,
+not a completed implementation or a new performance measurement.
+
 ### Function-local validation tape storage diagnostic
 
 A temporary serial validator probe recorded each successfully decoded public-
