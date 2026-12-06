@@ -3617,3 +3617,6 @@ covered build and capture. Overlay, capture, summary, and audit are
 `/tmp/wago-outline-post-layout-148.jsonl`,
 `/tmp/wago-outline-post-layout-summary.json`, and
 `/tmp/wago-outline-post-layout-audit.txt`.
+The committed invocation source also passed the focused standalone TinyGo
+machine-code and integer-entry profile tests under Go 1.25.8; this is not a
+full TinyGo suite. Log: `/tmp/wago-invoke-source-tinygo-tests.log`.
