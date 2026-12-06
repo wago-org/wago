@@ -4312,3 +4312,23 @@ condition, so the prototype was discarded. The shared host lock covered build,
 tests and both captures. Samples and summaries are
 `/tmp/wago-binary-shape{,-repeat}-173.jsonl` and
 `/tmp/wago-binary-shape{,-repeat}-173-summary.json`.
+
+### Resolved ARM64 lowering option table (discarded)
+
+A generated prototype replaced 269 `f.opt` sites with indexed boolean reads
+from a per-worker table of 114 options. It rebuilt the table whenever the
+immutable selection changed and retained a policy lookup fallback for direct
+`fn` construction in tests. ARM64 backend and public runtime suites passed.
+The prototype was not qualified for all feature profiles, concurrency,
+TinyGo, native image bytes, or execution.
+
+In 15 alternating fresh-process pairs per workload across 173 reconstructed
+local IDs, using the same public compile caller and Go 1.27.1 on Darwin ARM64,
+candidate/control geometric ratios were 0.9994 for compile time and 0.9988
+for peak RSS. Native image sizes matched. The host was not isolated from
+unrelated activity; the reconstructed local artifact hashes do not establish
+historical artifact identity. These differences do not justify the added
+state and generated dispatch, so the prototype was discarded. The shared host
+lock covered build, tests and capture. Generator, raw samples and summary are
+`/tmp/wago-fast-options-generate.py`, `/tmp/wago-fast-options-173.jsonl` and
+`/tmp/wago-fast-options-173-summary.json`.
