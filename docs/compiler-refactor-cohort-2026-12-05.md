@@ -1757,3 +1757,26 @@ experiment did not check native hashes or execution. The change was discarded
 because it did not improve either target; the short run cannot resolve small
 changes precisely. Raw samples: `/tmp/wago-classified-finalizer.jsonl`. The
 shared host lock covered the build, test, and measurement batches.
+
+### Go PGO diagnostic for the compiler hot path
+
+Built the same lean Darwin ARM64 public-compile caller at `9265a5890` with
+Go 1.27.1's `-pgo` option using the earlier Linux ARM64 CoreMark repeated-
+compile profile (`/tmp/wago-coremark-linux.cpu`); the control used the same
+source and toolchain without PGO. Both use `GOMAXPROCS=1` and one function
+worker. Under the shared host lock, 15 paired fresh-process samples per each
+of the 148 hash-verified artifacts measured PGO/control geometric ratios of
+1.0014 for compile time and 1.0106 for peak RSS. The arithmetic means of
+workload-median compile times were 383.4 and 378.1 microseconds for control
+and PGO, respectively. Native code sizes matched, but hashes and execution
+were not checked. This is a build-policy comparison on one revision, not a
+candidate-versus-main result.
+
+By control compile-time quartile, the geometric compile ratios were 1.0090,
+1.0076, 0.9997 and 0.9893, from smallest to largest; yyjson and PCRE2 alone
+measured 0.963 and 0.951. RSS rose about 1% in every quartile. A Linux
+repeated-CoreMark profile may be a poor or biased training profile for cold
+Darwin compilation, and per-workload variation remains possible. This probe
+suggests compiler code layout and inlining merit investigation for larger
+bodies, but does not meet the cohort or RSS targets and is not enabled in the
+project. Raw samples: `/tmp/wago-pgo-coremark-148.jsonl`.
