@@ -1197,3 +1197,17 @@ were 394.2 versus 412.9 microseconds; mean peak RSS was 8.081 versus 8.091
 MiB. Native sizes matched, but this measurement did not compare bytes or run
 execution oracles. The targets remain unmet. Raw capture:
 `/tmp/wago-current-v-main-procs1-148.jsonl`.
+
+### Two-byte immediate decoder (rejected)
+
+An ARM64-only probe added checked two-byte fast paths for signed and unsigned
+32-bit immediates in the backend byte reader; longer and incomplete encodings
+kept the existing decoder. Wasm validator, ARM64 backend and public API tests
+passed. Fifteen paired Darwin ARM64 fresh-process samples across 148 artifacts
+with Go 1.27.1, `GOMAXPROCS=1` and one worker measured candidate/current
+geometric ratios of 0.9989 for compile and 1.0021 for RSS. Arithmetic mean
+workload-median compile was 386.2 versus 388.8 microseconds; native sizes
+matched. This result does not establish a benefit sufficient to justify a new
+decoder path. The prototype was discarded before exhaustive malformed-input,
+byte-image and broader qualification. Raw samples and patch:
+`/tmp/wago-two-byte-leb-148.jsonl`, `/tmp/wago-two-byte-leb.patch`.
