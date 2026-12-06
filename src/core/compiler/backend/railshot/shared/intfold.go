@@ -86,59 +86,6 @@ func DecodeIntegerOpcode(op byte) (operation IntOp, wide bool) {
 	return entry &^ (integerOperandWide | integerMayTrap), entry&integerOperandWide != 0
 }
 
-// SourceEffects describes observable WebAssembly behavior, not native
-// register clobbers or safepoints. Unknown instructions conservatively carry
-// every effect until their complete opcode and immediates are classified.
-type SourceEffects uint16
-
-const (
-	SourceMemoryRead SourceEffects = 1 << iota
-	SourceMemoryWrite
-	SourceMayTrap
-	SourceCall
-	SourceSynchronize
-	SourceGC
-	SourceControl
-	SourceLocalRead
-	SourceLocalWrite
-	SourceGlobalRead
-	SourceGlobalWrite
-)
-
-const SourceUnknown = SourceMemoryRead | SourceMemoryWrite | SourceMayTrap | SourceCall | SourceSynchronize | SourceGC | SourceControl | SourceLocalRead | SourceLocalWrite | SourceGlobalRead | SourceGlobalWrite
-
-// OpcodeEffects classifies common scalar instructions. Prefixes and other
-// instructions stay conservative until their full operands can be inspected.
-func OpcodeEffects(op byte) SourceEffects {
-	entry := integerOpcode[op]
-	if entry != 0 {
-		if entry&integerMayTrap != 0 {
-			return SourceMayTrap
-		}
-		return 0
-	}
-	switch {
-	case op >= 0x28 && op <= 0x35:
-		return SourceMemoryRead | SourceMayTrap
-	case op >= 0x36 && op <= 0x3e:
-		return SourceMemoryWrite | SourceMayTrap
-	}
-	switch op {
-	case 0x01, 0x41, 0x42, 0x43, 0x44:
-		return 0
-	case 0x20:
-		return SourceLocalRead
-	case 0x21, 0x22:
-		return SourceLocalWrite
-	case 0x23:
-		return SourceGlobalRead
-	case 0x24:
-		return SourceGlobalWrite
-	default:
-		return SourceUnknown
-	}
-}
-
 // DecodePureIntegerOpcode combines selection and the integer trap check in
 // the same lookup. Unknown and trapping instructions stay with the ordinary
 // source-order driver.

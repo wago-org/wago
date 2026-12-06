@@ -2928,3 +2928,39 @@ Raw captures are `/tmp/wago-pure-int-effects{,-repeat}-148.jsonl`, image hashes
 are `/tmp/wago-pure-int-effects-parity.jsonl`, and execution receipts are
 `/tmp/wago-pure-int-effects-exec-{run,repeat}/` with corresponding audits.
 The overall 30% compile and 31% RSS targets remain unmet.
+
+### Shared scalar memory-effect proof
+
+The source-effect definitions now include a scalar memory-access descriptor
+with memory index, width, relative range and separately tracked bounds/other
+trap causes. A bounds proof clears only the classified bounds trap; memory
+read/write effects and unclassified or other trap causes remain. Its disjoint
+range proof requires an independently proven equal dynamic base and the same
+memory index: different imports may alias. The existing ARM64 pending-load
+versus store check now uses this proof with its existing base test and lowering
+order. This is one consumer, not complete per-instruction effect tracking or a
+function-wide scheduler.
+
+Shared, ARM64 backend and public runtime suites passed, as did targeted
+`wago_codegenstats` alias/shared-memory checks and `wago_regalloccheck`
+pending-load checks. Tests cover overlapping and adjacent ranges, negative
+relative offsets, unknown width, different indices, integer overflow, and
+bounds proof with an additional or unclassified trap. TinyGo 0.41.1 with Go
+1.25.8 built the probe and compiled tiny-add. Corrected native-image parity
+matched all 148 artifacts and both giant fixtures against `44ced171f`.
+
+Two 15-pair Darwin ARM64 fresh-process captures over the 148 hash-verified
+artifacts, Go 1.27.1, `GOMAXPROCS=1` and one worker, gave candidate/control
+geometric compile ratios of 1.0039 and 1.0022, with peak-RSS ratios of 0.9998
+in both. The small compile increase and essentially flat RSS do not establish
+a performance gain. Both adapters passed all 148 exact execution oracles in
+five paired launches of nine samples; execution candidate/control ratios were
+1.0031 geometrically and 1.0058 arithmetically. Eleven initially slow or noisy
+workloads were repeated for 30 launches of 30 samples; all oracles passed and
+every confidence interval included parity. The host had an active virtual
+machine. The shared lock covered builds, tests and captures. Samples, corrected
+image hashes, execution receipts and audits are
+`/tmp/wago-memory-effect-proof{,-repeat}-148.jsonl`,
+`/tmp/wago-memory-effect-proof-parity.jsonl`,
+`/tmp/wago-memory-effect-proof-exec-{run,repeat}/`, and corresponding audit
+files. Overall compile and RSS targets remain unmet.

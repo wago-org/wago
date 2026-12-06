@@ -10,6 +10,7 @@
 package arm64
 
 import (
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/runtime"
 	"os"
 )
@@ -516,15 +517,14 @@ func (f *fn) materializePendingEffects(loads bool) {
 // complete alias proof. Different registers remain conservative because two
 // wasm addresses may hold the same offset.
 func (f *fn) materializePendingLoadsBeforeStore(base Reg, baseLocal int, baseLocalOK bool, disp int32, size int) {
-	storeLo, storeHi := int64(disp), int64(disp)+int64(size)
+	store := shared.SourceMemoryAccess{RelativeOffset: int64(disp), Width: uint8(size), Effects: shared.SourceMemoryWrite}
 	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
 		if e.elemKind() != ekValue || e.st.kind != stMemRef {
 			continue
 		}
-		loadLo := int64(e.st.memDisp())
-		loadHi := loadLo + int64(e.st.memSize())
+		load := shared.SourceMemoryAccess{RelativeOffset: int64(e.st.memDisp()), Width: uint8(e.st.memSize()), Effects: shared.SourceMemoryRead}
 		sameBase := e.st.reg == base || baseLocalOK && e.st.memAliasLocal() == baseLocal
-		if sameBase && (loadHi <= storeLo || storeHi <= loadLo) {
+		if shared.DisjointSourceMemoryAccesses(load, store, sameBase) {
 			f.stats.peep("alias-load-kept")
 			continue
 		}

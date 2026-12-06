@@ -60,3 +60,58 @@ func TestIntegerTrapOpcodesKeepDecodedOperationAndWidth(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceMemoryAccessBoundsAndDisjointness(t *testing.T) {
+	load := SourceMemoryAccess{MemoryIndex: 0, RelativeOffset: -8, Width: 4, Effects: SourceMemoryRead | SourceMayTrap, Traps: SourceBoundsTrap}
+	proved := load.WithProvenBounds()
+	if proved.Effects != SourceMemoryRead {
+		t.Fatalf("bounds proof removed memory effect: %#x", proved.Effects)
+	}
+	other := load
+	other.Traps |= SourceOtherMemoryTrap
+	if other.WithProvenBounds().Effects&SourceMayTrap == 0 {
+		t.Fatal("bounds proof removed a different trap")
+	}
+	unknown := load
+	unknown.Traps = 0
+	if unknown.WithProvenBounds().Effects&SourceMayTrap == 0 {
+		t.Fatal("bounds proof removed an unclassified trap")
+	}
+	store := SourceMemoryAccess{MemoryIndex: 0, RelativeOffset: -4, Width: 4, Effects: SourceMemoryWrite | SourceMayTrap}
+	if !DisjointSourceMemoryAccesses(load, store, true) || DisjointSourceMemoryAccesses(load, store, false) {
+		t.Fatal("base or adjacent range proof incorrect")
+	}
+	store.RelativeOffset = -5
+	if DisjointSourceMemoryAccesses(load, store, true) {
+		t.Fatal("overlap proved disjoint")
+	}
+	store.RelativeOffset, store.MemoryIndex = 4, 1
+	if DisjointSourceMemoryAccesses(load, store, true) {
+		t.Fatal("distinct imported memory indices may alias")
+	}
+	store.MemoryIndex, store.Width = 0, 0
+	if DisjointSourceMemoryAccesses(load, store, true) {
+		t.Fatal("unknown width proved disjoint")
+	}
+	store.Width, store.RelativeOffset = 8, int64(^uint64(0)>>1)-3
+	if DisjointSourceMemoryAccesses(load, store, true) {
+		t.Fatal("overflowing range proved disjoint")
+	}
+}
+
+func TestSourceMemoryDisjointMatchesBoundedRelativeRanges(t *testing.T) {
+	for a := int64(-16); a <= 16; a++ {
+		for b := int64(-16); b <= 16; b++ {
+			for _, aw := range []uint8{1, 2, 4, 8} {
+				for _, bw := range []uint8{1, 2, 4, 8} {
+					x := SourceMemoryAccess{RelativeOffset: a, Width: aw}
+					y := SourceMemoryAccess{RelativeOffset: b, Width: bw}
+					want := a+int64(aw) <= b || b+int64(bw) <= a
+					if got := DisjointSourceMemoryAccesses(x, y, true); got != want {
+						t.Fatalf("%+v %+v: %v != %v", x, y, got, want)
+					}
+				}
+			}
+		}
+	}
+}
