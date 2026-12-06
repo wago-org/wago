@@ -1675,3 +1675,12 @@ sizes matched, which does not independently establish byte or execution parity.
 The samples include revision labels and manifest and binary hashes:
 `/tmp/wago-committed-probe-v-main-148.jsonl`. This lean caller's results should
 not be mixed with the earlier JSON probe or interpreted as meeting the targets.
+
+A follow-up numeric hint scanner overlay inspected the unread source slice and
+advanced the reader once per run, rather than peeking and advancing per opcode.
+ARM64 backend and public API tests passed. Fifteen paired fresh-process Darwin
+ARM64 cohort samples, Go 1.27.1, `GOMAXPROCS=1` and one worker, gave
+candidate/current geometric ratios of 1.0020 for compile and 1.0005 for RSS;
+native sizes matched. The overlay was discarded before native-byte and
+malformed-input qualification. Generator and samples:
+`/tmp/wago-hint-slice-run-gen.py` and `/tmp/wago-hint-slice-run-148.jsonl`.
