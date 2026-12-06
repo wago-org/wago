@@ -3954,3 +3954,19 @@ artifacts; no differences were found. Both probes used the same public compile
 caller, Go toolchain, one worker and `GOMAXPROCS=1`. The shared host lock covered
 the probe builds and image comparison. This check does not measure runtime
 execution or establish performance parity.
+
+### Local-hint extraction execution check and removal
+
+The extracted local-hint helper was compared in a rebuilt public wasmbench
+adapter against both exact main and the immediately preceding compiler, using
+30 alternating fresh-process first-call pairs per workload across the same 148
+hash-verified artifacts. All result oracles passed. Candidate/baseline ratios
+of per-workload median paired log ratios averaged 1.0193 geometrically and
+1.0198 arithmetically against main, and 1.0183 and 1.0187 against the previous
+branch. A VM and other host activity were present, so these results do not
+establish a precise causal effect. They do flag a possible first-call cost.
+The extraction did not yet remove any decoding or otherwise improve compilation,
+so it was removed rather than retained on this evidence. The shared host lock
+covered the adapter build and each independent capture. Results and audits are
+`/tmp/wago-hint-seam-first-{main,prior}/`, with summaries in
+`/tmp/wago-hint-seam-first{,-prior}-summary.json`.
