@@ -1497,3 +1497,25 @@ caller. This is not a universal Go-process floor or an assertion about another
 caller, operating system, or binary layout. Probe, driver and samples:
 `/tmp/wago-darwin-lean-floor.go`, `/tmp/wago-darwin-lean-floor.py`, and
 `/tmp/wago-darwin-lean-floor-148.jsonl`.
+
+### Optional JSON dependency footprint diagnostic
+
+A non-production copy of exact main replaced its `encoding/json` uses in the
+plugin, provider-catalog and profile configuration paths and `jsonstrict` with
+stubs. The stubs do not implement those features, so this binary is not a
+candidate and cannot establish behavior or execution parity. The compiler's
+ordinary lean probe was built against this copy and against unmodified exact
+main. The executable's JSON initialization symbols were absent in the stub
+build; its file size was 9,537,634 versus 9,734,082 bytes.
+
+Nine paired fresh-process samples over all 148 hash-verified artifacts, Darwin
+ARM64 Go 1.27.1, `GOMAXPROCS=1`, one worker and the shared lock, measured mean
+workload-median pre-compile peak RSS of 5,432,514 bytes with stubs versus
+5,537,460 with standard JSON. Post-compile peak RSS was 7,197,336 versus
+7,261,765 bytes; the corresponding geometric ratio was 0.9911. Compile-time
+geometric ratio was 1.0183, and native sizes matched. These linked binaries
+have different code layout and initialization; the result is not an isolated
+causal measurement of JSON alone. Even the deliberately broken diagnostic
+does not expose a reduction near the requested RSS target. Its source copy,
+driver, and samples are `/tmp/wago-jsonstub-src/`,
+`/tmp/wago-jsonstub-compare.py`, and `/tmp/wago-jsonstub-148.jsonl`.
