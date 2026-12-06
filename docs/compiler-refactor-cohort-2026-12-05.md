@@ -1136,3 +1136,22 @@ matched. The result does not establish a benefit from outlining and the change
 was discarded before native byte-image and broader correctness qualification.
 Raw samples and patch: `/tmp/wago-outline-import-148.jsonl`,
 `/tmp/wago-outline-import.patch`.
+
+### Fused local type and home construction
+
+ARM64 function setup now fills the existing local-type and stack-home tables in
+one pass, converting each declared-local run's type once. The same slot layout
+is constructed before the existing local-address proof. Two 15-pair Darwin
+ARM64 fresh-process comparisons against the preceding branch, with Go 1.27.1,
+`GOMAXPROCS=1` and one function worker, gave candidate/current compile
+geometric ratios of 0.9975 and 0.9938; RSS ratios were 1.0000 in both. These
+small timing changes are susceptible to noise and do not meet the overall
+performance target. Native image hashes and sizes matched the preceding branch
+for all 148 local artifacts and the giant live-prefix fixture.
+
+ARM64 backend and public API tests, ARM64 `wago_regalloccheck` tests, and the
+`src/wago` and public API race suites passed. A TinyGo 0.41.1 build using Go
+1.25.8 completed without warnings and compiled the tiny-add smoke artifact;
+this does not establish full TinyGo execution parity. Raw captures are
+`/tmp/wago-local-homes-fused{,-repeat}-148.jsonl`; parity driver is
+`/tmp/wago-local-homes-parity.py`.
