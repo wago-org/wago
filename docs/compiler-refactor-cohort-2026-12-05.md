@@ -755,3 +755,15 @@ was 6.25/5.35/5.21 at start and 5.22/5.17/5.14 at end; a subsequent power
 check showed AC. Neither capture establishes an idle-host result. Raw trials,
 oracle checks and audits are `wago-pin-v-main-exec/` and
 `wago-pin-v-main-outliers/`.
+
+ARM64 local-reference realization now checks the common eligibility of the
+square and shifted-binary snapshot recognizers once, invoking them only for a
+matching pinned integer local. Two 15-pair fresh-process Darwin cohort runs
+against the preceding branch measured 1.0% and 0.9% lower compile geometric
+means, with RSS 0.22% and 0.17% higher. All 148 cohort native-image hashes and
+the giant fixture matched the preceding branch. ARM64 backend and public API
+tests passed; a Linux ARM64 TinyGo 0.41.1 build with Go 1.25.8 succeeded and
+repeated the compiler's reserved-register clobber warnings. The small timing
+and RSS differences are not proof of a broad gain or of the overall goal.
+Raw captures are `wago-snapshot-check{,-repeat}-148.jsonl`,
+`wago-snapshot-check-parity.json`, and `wago-snapshot-tests.log`.
