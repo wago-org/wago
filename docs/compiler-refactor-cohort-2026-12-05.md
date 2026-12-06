@@ -3655,3 +3655,15 @@ audit are `/tmp/wago-selector-admission.json`,
 `/tmp/wago-selector-admission-148.jsonl`,
 `/tmp/wago-selector-admission-summary.json`, and
 `/tmp/wago-selector-admission-audit.txt`.
+
+The scanner census was repeated with two wider candidate opcode sets. Adding
+scalar memory accesses, floating constants, drop and select yielded 333 of 833
+visits and 9,964 of 715,319 reader bytes (about 1.4%). Also allowing structured
+control, branches and return yielded 508 visits and 126,150 bytes (about
+17.6%). The latter includes PCRE2, yyjson and other substantial functions, but
+is only an opcode-set census: it does not construct local scores, loop weights,
+branch-hint effects, edge state, trap ordering, or exact scanner output.
+Consequently it neither establishes that those visits can be skipped nor
+measures a speedup. The shared lock covered both builds and captures; raw
+outputs are `/tmp/wago-hint-broad-census-148.json` and
+`/tmp/wago-hint-control-census-148.json`, with matching temporary overlays.
