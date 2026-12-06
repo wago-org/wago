@@ -344,7 +344,20 @@ func (f *fn) zeroBranchJump(fr *ctrlFrame, condition Reg) bool {
 // (the body start, just past the blocktype) to the matching `end`, recording the
 // locals it sets. The module-aware classifier keeps mixed memory-width
 // immediates synchronized. Any unexpected decode failure returns no proof.
-func scanLoopSetLocals(source *wasm.Reader, classifier wasm.ModuleInstructionClassifier, dst []uint16, uses *scopedLoopConstUses) (setLocals []uint16, hasCall bool) {
+// loopRecipeFacts are conservative prerequisites for two loop recipes. Counts
+// include nested instructions, so their absence proves absence in the loop;
+// presence still requires the existing recognizer to prove the full pattern.
+type loopRecipeFacts struct {
+	loads, stores uint8
+	signedShift   bool
+	complete      bool
+}
+
+func scanLoopSetLocals(source *wasm.Reader, classifier wasm.ModuleInstructionClassifier, dst []uint16, uses *scopedLoopConstUses) ([]uint16, bool) {
+	return scanLoopSetLocalsFacts(source, classifier, dst, uses, nil)
+}
+
+func scanLoopSetLocalsFacts(source *wasm.Reader, classifier wasm.ModuleInstructionClassifier, dst []uint16, uses *scopedLoopConstUses, facts *loopRecipeFacts) (setLocals []uint16, hasCall bool) {
 	reader := *source
 	r := &reader
 	start := r.Offset()
@@ -378,11 +391,22 @@ func scanLoopSetLocals(source *wasm.Reader, classifier wasm.ModuleInstructionCla
 		// locals/call admission. Local operations need only their index, so do
 		// not construct a complete classification for these common cases.
 		if op >= 0x45 && op <= 0xc4 {
+			if facts != nil && op == 0x75 {
+				facts.signedShift = true
+			}
 			continue
 		}
 		// Scalar memory accesses cannot write locals or call a helper. Skip
 		// their memarg directly, retaining module-specific memory widths.
 		if op >= 0x28 && op <= 0x3e {
+			if facts != nil {
+				if op == 0x28 && facts.loads < 6 {
+					facts.loads++
+				}
+				if op == 0x36 && facts.stores < 2 {
+					facts.stores++
+				}
+			}
 			if err := classifier.SkipScalarMemoryImmediate(r); err != nil {
 				return nil, true
 			}
@@ -475,6 +499,9 @@ func scanLoopSetLocals(source *wasm.Reader, classifier wasm.ModuleInstructionCla
 					slices.Sort(modified)
 					modified = slices.Compact(modified)
 					setLocals = setLocals[:base+len(modified)]
+				}
+				if facts != nil {
+					facts.complete = true
 				}
 				return
 			}

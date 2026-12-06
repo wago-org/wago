@@ -981,6 +981,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		}
 	}
 
+	var recipeFacts loopRecipeFacts
 	wideConstContext := wideScopedLoopConstsEnabled && f.nLocals > 64 && f.pinnedLocalMask == 0 && f.fpinnedLocalMask == 0
 	wideConstProbe := kind == cfLoop && wideConstContext && f.hasWideScopedConstPrefix(r)
 	loopConstCallsPreservePins := false
@@ -997,7 +998,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 			}
 			collect = &uses
 		}
-		setLocals, hasCall := scanLoopSetLocals(r, f.classifier, f.scratchState().loopSetLocals, collect)
+		setLocals, hasCall := scanLoopSetLocalsFacts(r, f.classifier, f.scratchState().loopSetLocals, collect, &recipeFacts)
 		if f.localBase != 0 && setLocals != nil {
 			for i := base; i < len(setLocals); i++ {
 				absolute := uint64(setLocals[i]) + uint64(f.localBase)
@@ -1138,11 +1139,15 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 					f.emitMaxSumLoop(r)
 					f.emitByteReduceLoop(r)
 					f.emitDotLoop(r)
-					f.emitMinPlusLoop(r)
+					if !recipeFacts.complete || recipeFacts.loads >= 6 && recipeFacts.stores >= 2 {
+						f.emitMinPlusLoop(r)
+					}
 					f.emitFloatMapLoop(r)
 					f.emitIntegerLoadMap(r)
 					f.emitIntegerWordMap(r)
-					f.emitAbsReduceLoop(r)
+					if !recipeFacts.complete || recipeFacts.signedShift {
+						f.emitAbsReduceLoop(r)
+					}
 				}
 			}
 			f.beginLoopLocalLease(r, &fr)
