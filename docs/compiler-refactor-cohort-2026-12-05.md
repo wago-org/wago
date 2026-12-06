@@ -4139,3 +4139,23 @@ call-preservation facts, preserve conservative handling of incomplete scans,
 and be measured for sidecar cost. The shared host lock covered the build and
 census. Raw output and temporary overlay are `/tmp/wago-loopscan-census-148.json`
 and `/tmp/wago-loopscan-census-overlay.json`.
+
+A shared loop summary cannot simply store the current `scopedLoopConstUses`
+mask while the module hint scanner is still walking the function: that mask is
+indexed by the function's final four selected constants, which are chosen only
+at the end of the scan. It also cannot decide the existing call-preservation
+proof solely from a Wasm call effect: `call_indirect` admission depends on
+backend policy, prepared table targets, callee hints, EH depth and the current
+FP pin mask. These are distinct from Wasm effects.
+
+A viable bounded experiment would collect normalized constant/consumer pairs,
+local writes, blocking native-lowering operations and call descriptors for
+active loops during the existing hint walk; after selecting function constants,
+map those candidates to the four selected slots. At loop entry, resolve call
+preservation using the actual backend state. Any candidate, nesting or call
+inventory overflow must retain the original scan, including its 512-byte and
+4,096-unit wide-probe budgets. Nested loops must contribute to every enclosing
+loop that the current scanner would visit, and inline bodies need independent
+source identity and local-base handling. This is a proposed experiment, not an
+implemented or measured optimization; the extra nested bookkeeping and
+sidecars may cost more than the scan they replace.
