@@ -280,3 +280,37 @@ SQLite and 1.5–1.7% faster for esbuild and the synthetic giant body. These
 mixed, small differences do not establish a general gain, and the prototype was
 not retained or otherwise correctness-qualified. Raw captures are
 `branch-sites-{cohort,large}.jsonl`.
+
+## Refreshed exact-main comparison
+
+Rebuilt both public compile probes and execution adapters from a fresh archive
+of main `266b67c7b947b363c04802c3500a10646dd22984` and branch
+`dc1fe3ae1543d866480a972ff790455943bf75ea`, with Go 1.27.1, one function
+worker and `GOMAXPROCS=1`. The machine was on AC power. The shared lock covered
+each measurement batch; other processes were present (the execution capture's
+start load averages were 3.97, 4.27 and 3.89).
+
+Fifteen paired fresh-process samples of each of the 148 contracts measured
+compile-time candidate/main geometric and arithmetic means of 0.9843 and
+0.9847, and peak compile-process RSS means of 1.0063 for both. Individual
+compile medians included tiny +8.5%, CoreMark +1.0%, yyjson -5.9% and PCRE2
+-7.8%; these short-run outliers warrant further sampling. Twelve paired large
+samples measured SQLite 86.0 to 81.1 ms and 17.5 to 17.0 MB RSS; esbuild 690.4
+to 649.8 ms and 107.7 to 66.0 MB; and the synthetic giant body 2.30 to 2.26 ms
+and 9.31 to 9.40 MB. RSS is compile-only maximum resident set size, not guest
+or instantiated RSS.
+
+All 148 recorded execution oracles passed on both builds. Three paired
+launches with nine samples per contract gave candidate/main execution geometric
+and arithmetic means of 1.0085 and 1.0107. Follow-up runs of 30 launches with
+51 samples per launch changed the apparent map-point-segment ratio from 1.207
+to 0.965, ML k-NN from 1.212 to 1.017, and Wasm-to-host call from 1.675 to
+1.051; the latter's reported interval includes parity. The tiny-add timings
+varied sharply between captures, so neither its ratio nor small execution
+outliers establish parity or regression. Native bytes had matched main in the
+previous 148-artifact check. These results are not an idle-host qualification
+and do not meet the requested compile and RSS targets.
+
+Raw evidence: `verified-main-current-15.jsonl`,
+`verified-main-current-large.jsonl`, `verified-main-current-exec/`, and
+`verified-main-current-outliers/` under the evidence directory above.
