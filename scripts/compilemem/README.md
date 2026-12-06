@@ -96,7 +96,7 @@ Summarize the complete capture with:
 
 ```
 python3 scripts/compilemem/summarize-darwin.py /tmp/wago-cold.jsonl \
-  --manifest /path/to/manifest.json
+  --manifest /path/to/manifest.json --pairs 15
 ```
 
 The summary rejects a different manifest, missing workloads or paired samples,

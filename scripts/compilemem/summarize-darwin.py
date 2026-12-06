@@ -17,7 +17,9 @@ from collections import defaultdict
 from pathlib import Path
 
 
-def summarize(path, manifest_path):
+def summarize(path, manifest_path, expected_pairs):
+    if expected_pairs < 1:
+        raise ValueError("expected pair count must be positive")
     records = defaultdict(lambda: defaultdict(dict))
     provenance = {}
     manifest = None
@@ -56,17 +58,15 @@ def summarize(path, manifest_path):
         raise ValueError("capture does not contain the exact manifest cohort")
 
     workloads = []
-    pair_ids = None
+    pair_ids = set(range(expected_pairs))
     for (name, digest), variants in sorted(records.items()):
         if set(variants) != {"baseline", "candidate"}:
             raise ValueError(f"{name}: missing variant")
         baseline, candidate = variants["baseline"], variants["candidate"]
         if not baseline or set(baseline) != set(candidate):
             raise ValueError(f"{name}: unmatched pairs")
-        if pair_ids is None:
-            pair_ids = set(baseline)
         if set(baseline) != pair_ids:
-            raise ValueError(f"{name}: different pair IDs")
+            raise ValueError(f"{name}: incomplete or unexpected pair IDs")
         for variant in ("baseline", "candidate"):
             if len({row["native_bytes"] for row in variants[variant].values()}) != 1:
                 raise ValueError(f"{name}: inconsistent {variant} native size")
@@ -109,5 +109,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
     parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--pairs", required=True, type=int, help="expected number of pairs per workload")
     args = parser.parse_args()
-    print(json.dumps(summarize(args.capture, args.manifest), indent=2))
+    print(json.dumps(summarize(args.capture, args.manifest, args.pairs), indent=2))
