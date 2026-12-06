@@ -4272,3 +4272,24 @@ the capture and summary are `/tmp/wago-fn-reordered-173.jsonl` and
 `/tmp/wago-fn-reordered-173-summary.json`. This reconstructed set has verified
 local artifact hashes but cannot establish the original report's artifact
 identity. The host was not isolated from unrelated processes.
+
+### Reference-only decoder descriptor reset (discarded)
+
+A prototype retained the existing shared 64 KiB descriptor budget but reset
+only slice references in pooled function and data descriptors, leaving scalar
+fields to be overwritten by the next decode. The purpose was to reduce the
+pointer-aware bulk clearing visible in a repeated Linux compile profile; that
+profile does not by itself establish cold-process cost. Wasm compiler and
+public runtime tests passed. The prototype was not qualified for all feature
+profiles, reference lifetime scenarios, native image equality or execution.
+
+Fifteen alternating fresh-process pairs on 173 reconstructed workload IDs,
+using the identical public compile caller and Go 1.27.1 on Darwin ARM64, gave
+candidate/control geometric ratios of 1.0048 for compile time and 1.0007 for
+peak RSS. Native sizes matched. The reconstructed IDs use verified local
+artifacts but do not establish historical artifact identity. The host was not
+isolated from unrelated activity. The reference-only reset did not show a
+useful improvement and was discarded. The shared host lock covered the build,
+tests and capture; raw samples and summary are
+`/tmp/wago-descriptor-pointer-173.jsonl` and
+`/tmp/wago-descriptor-pointer-173-summary.json`.
