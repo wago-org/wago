@@ -130,3 +130,34 @@ Generator, overlay, samples and summary are `/tmp/wago-loop-handoff-decoded.py`,
 `/tmp/wago-loop-handoff-decoded-overlay.json`,
 `/tmp/wago-loop-handoff-decoded-173.jsonl` and
 `/tmp/wago-loop-handoff-decoded-173-summary.json`.
+
+## Compact conservative summary
+
+`compact/summary.go` is an alternate builder for the decoded-collector
+prototype. Its common record is 16 bytes: a 64-bit local-write mask, a source
+offset and a 31-bit constant fingerprint plus an invalidation bit. It supports
+at most eight nested active loops and 64 recorded loops. A wide local,
+unsupported instruction, call or nesting overflow invalidates affected loops;
+the established scan remains the fallback. The fingerprint can report a false
+match: `compact-consumer.go.txt` falls back when a selected function constant
+might occur, rather than changing its register-pinning decision. Builder tests
+cover record size, nested propagation, negative constants and invalidation.
+This is not a complete production effect or liveness summary.
+
+For the screen, the compact builder replaced `summary.go` via a Go overlay,
+`compact-consumer.go.txt` replaced the prior experimental consumer, and the
+decoded-collector overlay above supplied the remaining experimental wiring.
+The ARM64 backend and public runtime suites passed; this does not qualify all
+fallback, sidecar-accounting, build-profile or concurrency cases.
+
+Fifteen alternating fresh-process pairs per reconstructed workload, standard
+Go 1.27.1 on Darwin ARM64, one worker and `GOMAXPROCS=1`, measured
+candidate/current geometric ratios of **1.0067 compile** and **1.0072 peak
+RSS**. Native byte counts matched. Exact native bytes, metadata and execution
+were not separately checked. This result did not justify production adoption;
+small differences are affected by binary layout and host activity. The local
+artifacts are hash-verified but not proven identical to the historical report.
+Builds, tests and capture used the shared host lock. Raw output, summary and
+experimental overlay are `/tmp/wago-loop-compact-173.jsonl`,
+`/tmp/wago-loop-compact-173-summary.json` and
+`/tmp/wago-loop-compact-overlay.json`.

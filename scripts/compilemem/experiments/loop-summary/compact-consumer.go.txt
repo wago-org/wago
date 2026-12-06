@@ -1,0 +1,31 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build arm64
+package arm64
+import (
+ "math/bits"
+ loopsummary "github.com/wago-org/wago/scripts/compilemem/experiments/loop-summary"
+ "github.com/wago-org/wago/src/core/compiler/wasm"
+)
+type loopSummaryEntry struct {function,offset uint32; locals uint64; constMask uint8}
+func appendLoopSummaryEntries(dst []loopSummaryEntry, function uint32, h funcHintView, summaries []loopsummary.Summary) []loopSummaryEntry {
+ for _,s:=range summaries {
+  if !s.Complete() || len(dst)>=4096 {continue}
+  possible:=false
+  for i:=0;i<int(h.loopIntConstCount);i++ { if s.MayContain(h.loopIntConst[i], h.loopIntConstTypes>>(2*i)&3) {possible=true;break} }
+  if possible {continue}
+  dst=append(dst,loopSummaryEntry{function:function,offset:s.Offset,locals:s.Locals})
+ };return dst
+}
+func loopSummariesFor(s []loopSummaryEntry, fn int) []loopSummaryEntry {
+ if fn<0{return nil};lo,hi:=0,len(s);for lo<hi {mid:=(lo+hi)/2;if int(s[mid].function)<fn {lo=mid+1}else{hi=mid}};start:=lo;for lo<len(s)&&int(s[lo].function)==fn {lo++};return s[start:lo]
+}
+func (f *fn) useLoopSummary(r *wasm.Reader, uses *scopedLoopConstUses, dst []uint16) ([]uint16,bool,bool) {
+ if f.inlineDepth!=0 || f.localBase!=0 || uses!=nil && uses.work!=nil {return nil,false,false}
+ for _,s:=range f.loopSummaries {if int(s.offset)!=r.Offset(){continue};for mask:=s.locals;mask!=0;mask&=mask-1 {dst=append(dst,uint16(bits.TrailingZeros64(mask)))};if uses!=nil {uses.mask=s.constMask};if dst==nil {dst=[]uint16{}};return dst,false,true};return nil,false,false
+}
