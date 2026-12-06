@@ -2009,3 +2009,15 @@ hashes, concurrency, mutation, and execution were not separately qualified.
 The additional state and cross-file plumbing were discarded without a
 measurable benefit. The shared host lock covered build, tests and capture. Raw
 samples: `/tmp/wago-import-handoff-148.jsonl`.
+
+### Empty execution-snapshot maps (discarded)
+
+A snapshot probe represented empty private function/global export maps as nil
+instead of allocating empty copies; public metadata maps remained unchanged.
+Runtime and ARM64 backend suites passed. Fifteen paired Darwin ARM64 fresh-
+process samples across 148 hash-verified artifacts, Go 1.27.1, `GOMAXPROCS=1`
+and one worker, measured candidate/control geometric ratios of 1.0068 for
+compile time and 1.0023 for peak RSS. Native hashes, full execution oracles and
+all snapshot consumers were not separately qualified. The prototype was
+removed because it did not improve the targets. The host lock covered build,
+tests and capture. Raw samples: `/tmp/wago-empty-snapshot-map-148.jsonl`.
