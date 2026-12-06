@@ -2,8 +2,54 @@ package shared
 
 import (
 	"bytes"
+	"sync"
 	"testing"
+
+	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
+
+func TestHostSegmentProofs(t *testing.T) {
+	hostLoop := []byte{0x03, 0x40, 0x10, 0, 0x0c, 0, 0x0b, 0x0b}
+	unbounded := []byte{0x03, 0x40, 0x0c, 0, 0x0b, 0x0b}
+	m := &wasm.Module{Imports: []wasm.Import{{}}, Code: []wasm.Func{{BodyBytes: hostLoop}, {BodyBytes: unbounded}}}
+	proofs := NewHostSegmentProofs(m)
+	if !proofs.Bounded(m, 0, false) || proofs.Bounded(m, 0, true) {
+		t.Fatal("a host-yielding loop must not have a native whole-body bound")
+	}
+	for i := range m.Code {
+		for _, native := range []bool{false, true} {
+			want := (*HostSegmentProofs)(nil).Bounded(m, i, native)
+			for range 2 {
+				if got := proofs.Bounded(m, i, native); got != want {
+					t.Fatalf("function %d native=%v: got %v, want %v", i, native, got, want)
+				}
+			}
+		}
+	}
+	other := &wasm.Module{Code: []wasm.Func{{BodyBytes: unbounded}}}
+	if proofs.Bounded(other, 0, false) {
+		t.Fatal("cache reused a proof for another module")
+	}
+}
+
+func TestHostSegmentProofsConcurrentFunctions(t *testing.T) {
+	m := &wasm.Module{Code: make([]wasm.Func, 64)}
+	for i := range m.Code {
+		m.Code[i].BodyBytes = []byte{0x41, 0, 0x0b}
+	}
+	proofs := NewHostSegmentProofs(m)
+	var workers sync.WaitGroup
+	for i := range m.Code {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			if !proofs.Bounded(m, i, false) || !proofs.Bounded(m, i, true) {
+				t.Errorf("function %d did not retain bounded proofs", i)
+			}
+		}()
+	}
+	workers.Wait()
+}
 
 func TestBoundedHostSegments(t *testing.T) {
 	for _, tc := range []struct {

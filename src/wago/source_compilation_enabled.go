@@ -522,6 +522,10 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	railshotConfigureGCTypeSubtypingTransitiveMismatchLink(gcTypeSubtypingTransitiveMismatchLinkSourceVariant, &compileOptions)
 	railshotConfigureGCTypeSubtypingNonFlatExport(exactGCTypeSubtypingNonFlatExportSource, &compileOptions)
 	railshotConfigureGCTypeSubtypingRefFuncGlobals(gcTypeSubtypingRefFuncGlobalsSourceVariant, &compileOptions)
+	var hostSegmentProofs *shared.HostSegmentProofs
+	if cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && importedFuncs > 0 && importedFuncs <= 64 && len(m.Code) != 0 {
+		hostSegmentProofs = railshotHostSegmentProofs(m, &compileOptions)
+	}
 	var cm *railshotCompiledModule
 	cm, err = railshotCompileValidatedModuleWith(m, compileOptions, &validationAnalysis, validationFeatures)
 	if err != nil {
@@ -554,12 +558,12 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	}
 	boundedSegments := false
 	if goruntime.GOARCH != "riscv64" && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && len(internalEntry) != 0 {
-		boundedSegments = boundedModuleHostSegments(m)
+		boundedSegments = boundedModuleHostCodeWithProofs(m, false, hostSegmentProofs)
 		if boundedSegments {
 			internalEntry[0] = int(uint(internalEntry[0]) | directHostSegmentsMask)
 		}
 	}
-	if goruntime.GOARCH != "riscv64" && wruntime.NativeScalarLeafSupported && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && boundedModuleNativeHostBody(m) && len(internalEntry) != 0 {
+	if goruntime.GOARCH != "riscv64" && wruntime.NativeScalarLeafSupported && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && boundedModuleHostCodeWithProofs(m, true, hostSegmentProofs) && len(internalEntry) != 0 {
 		internalEntry[0] = int(uint(internalEntry[0]) | nativeScalarBoundedMask)
 	}
 	if (goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64") && boundedSegments && integerHostModuleRegistersFor(m, goruntime.GOARCH == "arm64") {

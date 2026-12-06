@@ -21,11 +21,11 @@ func boundedModuleHostSegments(m *wasm.Module) bool {
 	return boundedModuleHostCode(m, false)
 }
 
-func boundedModuleNativeHostBody(m *wasm.Module) bool {
-	return coreruntime.NativeScalarLeafSupported && boundedModuleHostCode(m, true)
+func boundedModuleHostCode(m *wasm.Module, native bool) bool {
+	return boundedModuleHostCodeWithProofs(m, native, nil)
 }
 
-func boundedModuleHostCode(m *wasm.Module, native bool) bool {
+func boundedModuleHostCodeWithProofs(m *wasm.Module, native bool, proofs *shared.HostSegmentProofs) bool {
 	imports := m.ImportedFuncCount()
 	if imports == 0 || imports > 64 || native && imports != 1 || len(m.Code) == 0 {
 		return false
@@ -34,11 +34,7 @@ func boundedModuleHostCode(m *wasm.Module, native bool) bool {
 		if !numericHostFunction(m, i, fn) {
 			return false
 		}
-		proof := shared.BoundedHostSegments
-		if coreruntime.NativeScalarLeafSupported && native {
-			proof = shared.BoundedNativeHostBody
-		}
-		if !proof(fn.BodyBytes, uint32(imports)) {
+		if !proofs.Bounded(m, i, coreruntime.NativeScalarLeafSupported && native) {
 			return false
 		}
 	}

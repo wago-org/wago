@@ -9,6 +9,47 @@ package shared
 
 import "github.com/wago-org/wago/src/core/compiler/wasm"
 
+// HostSegmentProofs shares bounded host CFG proofs between the compiler and
+// the frontend of one compilation. Each function is assigned to at most one
+// compiler worker, and the frontend reads the results only after workers join.
+// The module and its bodies must remain immutable for the cache's lifetime.
+type HostSegmentProofs struct {
+	module *wasm.Module
+	states []uint8
+}
+
+// NewHostSegmentProofs creates a compact, compile-scoped summary. Callers may
+// omit it and use the ordinary proof directly.
+func NewHostSegmentProofs(m *wasm.Module) *HostSegmentProofs {
+	return &HostSegmentProofs{module: m, states: make([]uint8, len(m.Code))}
+}
+
+// Bounded returns the proof for one function, computing it on demand. A nil or
+// mismatched cache falls back to the ordinary proof.
+func (p *HostSegmentProofs) Bounded(m *wasm.Module, index int, native bool) bool {
+	const knownSegment, validSegment, knownNative, validNative = 1, 2, 4, 8
+	known, valid := uint8(knownSegment), uint8(validSegment)
+	if native {
+		known, valid = knownNative, validNative
+	}
+	if p != nil && p.module == m && index >= 0 && index < len(p.states) && p.states[index]&known != 0 {
+		return p.states[index]&valid != 0
+	}
+	var result bool
+	if native {
+		result = BoundedNativeHostBody(m.Code[index].BodyBytes, uint32(m.ImportedFuncCount()))
+	} else {
+		result = BoundedHostSegments(m.Code[index].BodyBytes, uint32(m.ImportedFuncCount()))
+	}
+	if p != nil && p.module == m && index >= 0 && index < len(p.states) {
+		p.states[index] |= known
+		if result {
+			p.states[index] |= valid
+		}
+	}
+	return result
+}
+
 // BoundedHostSegments proves that every native path reaches a direct imported
 // call, return, or trap within a capped amount of scalar work. Imported calls
 // are cut edges, not assumed-bounded native calls: the instance must separately

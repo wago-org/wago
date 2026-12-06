@@ -798,6 +798,7 @@ type scratch struct {
 	compareAndPlan        *compareAndPlan
 	classifier            wasm.ModuleInstructionClassifier
 	moduleTypes           moduleTypeCache
+	hostSegmentProofs     *shared.HostSegmentProofs
 	directPrepared        bool
 	directPreparedLight   bool
 	directPreparedBounded bool
@@ -1800,8 +1801,11 @@ type ImportBinding = shared.ImportBinding
 
 // CompileOptions configures direct wasm-to-arm64 compilation.
 type CompileOptions struct {
-	SourceMaps bool
-	UnwindMaps bool
+	// HostSegmentProofs is an optional compile-scoped cache shared with the
+	// frontend after compilation. The module must remain immutable.
+	HostSegmentProofs *shared.HostSegmentProofs
+	SourceMaps        bool
+	UnwindMaps        bool
 	// Profile records finalized code regions without changing emitted bytes. Requires Stats.
 	Profile          bool
 	BitCountFeatures uint8 // unused on arm64; keeps the public compile contract uniform
@@ -2144,6 +2148,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		}
 		sc.classifier = classifier
 		sc.moduleTypes = moduleTypes
+		sc.hostSegmentProofs = opts.HostSegmentProofs
 		sc.reserveLocalScratch(serialLocalScratchCapacity(allHints, inlineTargets, hostAdapters))
 		if ctrlCap := moduleControlFrameCap(m, allHints); ctrlCap != 0 {
 			sc.reserveControlFrames(ctrlCap)
@@ -2450,6 +2455,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.classifier = classifier
 		states[i].scratch.taskDirectCalls = taskDirectCalls
 		states[i].scratch.moduleTypes = moduleTypes
+		states[i].scratch.hostSegmentProofs = opts.HostSegmentProofs
 		states[i].scratch.reserveLocalScratch(localCap)
 		if ctrlCap != 0 {
 			states[i].scratch.reserveControlFrames(ctrlCap)
@@ -3855,7 +3861,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	var hostSegmentsKnown, hostSegments bool
 	boundedHostSegments := func() bool {
 		if !hostSegmentsKnown {
-			hostSegments = shared.BoundedHostSegments(c.BodyBytes, uint32(m.ImportedFuncCount()))
+			hostSegments = sc.hostSegmentProofs.Bounded(m, funcIdx, false)
 			hostSegmentsKnown = true
 		}
 		return hostSegments
@@ -3954,7 +3960,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// still requires the module-wide work proof and a proven native import.
 	directPrepared := policy.EnabledOption(optPreparedDirectEntry) && policy.EnabledOption(optRegABI) && (preparedDirectIntSig(ft) || preparedDirectFloatSupported && (preparedDirectFloatSig(ft) || preparedDirectMixedSig(ft))) && !touchesMemory && len(modGlobals) == 0 && !hints.flags.has(hintModuleEH) && len(c.BodyBytes) <= 96 && nLocals <= 8 &&
 		((m.ImportedFuncCount() == 0 && (m.MemCount() == 0 || !hasCall)) ||
-			policy.EnabledOption(optNativeLeafHost) && policy.EnabledOption(optPreparedBoundedEntry) && m.ImportedFuncCount() == 1 && shared.BoundedNativeHostBody(c.BodyBytes, 1))
+			policy.EnabledOption(optNativeLeafHost) && policy.EnabledOption(optPreparedBoundedEntry) && m.ImportedFuncCount() == 1 && sc.hostSegmentProofs.Bounded(m, funcIdx, true))
 	// Auto-inlining: collect the callees this caller will splice (before the pin
 	// setup below, which the plan can influence). A spliced memory-touching callee
 	// runs its linear-memory ops in THIS caller's frame, so fold it into
