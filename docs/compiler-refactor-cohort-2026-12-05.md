@@ -3957,19 +3957,12 @@ execution or establish performance parity.
 
 ### Local-hint extraction execution check and removal
 
-The extracted local-hint helper was compared in a rebuilt public wasmbench
-adapter against both exact main and the immediately preceding compiler, using
-30 alternating fresh-process first-call pairs per workload across the same 148
-hash-verified artifacts. All result oracles passed. Candidate/baseline ratios
-of per-workload median paired log ratios averaged 1.0193 geometrically and
-1.0198 arithmetically against main, and 1.0183 and 1.0187 against the previous
-branch. A VM and other host activity were present, so these results do not
-establish a precise causal effect. They do flag a possible first-call cost.
-The extraction did not yet remove any decoding or otherwise improve compilation,
-so it was removed rather than retained on this evidence. The shared host lock
-covered the adapter build and each independent capture. Results and audits are
-`/tmp/wago-hint-seam-first-{main,prior}/`, with summaries in
-`/tmp/wago-hint-seam-first{,-prior}-summary.json`.
+The earlier first-call comparison for the local-hint extraction is invalid:
+the candidate adapter was built using a different Wago checkout after its
+module replacement changed. Its 1.8% and 1.9% ratios cannot be attributed
+to the extraction. The extraction was removed; native image and correctness
+checks above remain valid because those probes linked the intended worktree.
+
 
 ### Indexed optimization binding setup (discarded)
 
@@ -3984,3 +3977,32 @@ correctness and TinyGo were not separately qualified. The overlay was discarded.
 The shared host lock covered the build and capture. Raw samples and overlay are
 `/tmp/wago-catalog-index-148.jsonl` and `/tmp/wago-catalog-index.json`; the
 candidate label identifies the parent plus an overlay.
+
+### 75-workload coverage layout prototype
+
+A temporary overlay moved 585 ARM64 backend and 209 Wasm validator functions
+reached by at least 75 of the 148 instrumented workloads into earlier-sorting
+per-file companions. Two selected ARM64 functions could not be relocated; the
+overlay leaves them in place. The coverage records were collected before the
+recent local-hint extraction and its subsequent removal. The overlay does not
+move `init` functions and is not yet a production source change.
+
+Two 15-pair fresh-process corpus screens against the prior compiler measured
+candidate/control geometric compile ratios 0.9807 and 0.9823, and peak-RSS
+ratios 0.9962 and 0.9963. Native sizes matched. VM, Docker and other activity
+limit precision. All 148 native code hashes and sizes matched, and Wasm,
+ARM64 backend and public runtime suites passed under the overlay. Thirty
+fresh-process first-call pairs per workload using an adapter explicitly
+verified to link this Wago worktree gave geometric and arithmetic ratios
+0.9978 and 0.9982 versus the preceding branch; all oracles passed. These are
+screens, not full parity qualification, and do not prove the execution or
+RSS goals. The adapter was built from a temporary copy with explicit module
+replacements after discovering the original harness had switched checkouts.
+
+The shared host lock covered builds, tests and captures. Overlay, measurements
+and first-call summary are `/tmp/wago-common-75.json`,
+`/tmp/wago-common-75{,-repeat}-148.jsonl`, and
+`/tmp/wago-common-75-first-verified-summary.json`; candidate labels identify
+the parent plus an overlay, not an exact committed tree. Preserving build
+constraints and testing all affected build configurations remain necessary
+before adopting a source layout.
