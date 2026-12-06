@@ -3287,3 +3287,37 @@ samples and audits are `/tmp/wago-validator-callsummary-prototype.patch`,
 `/tmp/wago-validator-callsummary-census.jsonl`,
 `/tmp/wago-validator-callsummary-{fixed,lazy}-148.jsonl`, and matching audits.
 
+### Bounded interval-event handoff (discarded)
+
+An ARM64 serial prototype recorded four-byte local-access and control-boundary
+events in the existing function hint walk. The regional allocator replayed
+them instead of decoding the function again; unsupported and parallel paths
+retained the old scan. Recording was capped at 16,384 events and 1,024
+function ranges per module, and overflow discarded the current function's
+partial events before falling back. Both side-array capacities were charged to
+hint scratch. This was a bounded planning summary, not a complete instruction
+representation.
+
+ARM64 backend, public runtime and register-check suites passed. A differential
+test compared access lists and wide-loop scores with the original scan, and a
+separate test checked cap rollback. An instrumented corpus census recorded
+9,955 replayed events in eight functions across six of the 148 artifacts.
+Across workloads, mean retained event/range capacity was 1,220 bytes and the
+maximum was 32,960 bytes; instrumentation changes the build and these are
+capacity diagnostics, not RSS.
+
+Fifteen paired fresh-process samples across 148 hash-verified artifacts, Go
+1.27.1 on Darwin ARM64 with `GOMAXPROCS=1` and one worker, measured
+candidate/control geometric ratios of 1.0039 compile and 0.9990 peak RSS.
+PCRE2 and yyjson compile ratios were 1.0119 and 1.0057; native sizes matched.
+Exact native hashes, execution, cap-wide concurrency and all feature profiles
+were not separately qualified. A VM and other processes were active, so the
+small timing differences are uncertain. This version showed no useful
+aggregate gain and was discarded. The shared host lock covered builds, tests
+and capture. Patch, tests, census, samples, summary and audit are
+`/tmp/wago-interval-handoff.patch`, `/tmp/wago-interval-handoff-test.go`,
+`/tmp/wago-interval-handoff-census.jsonl`,
+`/tmp/wago-interval-handoff-148.jsonl`,
+`/tmp/wago-interval-handoff-summary.json`, and
+`/tmp/wago-interval-handoff-audit.txt`.
+
