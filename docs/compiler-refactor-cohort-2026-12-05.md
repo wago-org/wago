@@ -454,3 +454,13 @@ RSS increased 3.1% geometric and 4.2% arithmetic; PCRE2 compilation alone was
 to the transparent-huge-page and measurement qualifications above. The
 prototype was discarded because the cohort did not show a general gain.
 Captures are `fused-opaque-finalizer-{darwin,linux}-148.jsonl`.
+
+A hint-scanner experiment dispatched the immediate-free numeric opcode range
+before its full switch, preserving the existing density and adjacent-op facts.
+Focused hint tests passed. Seven paired Darwin cohort samples gave a 0.4%
+lower compile geometric mean; five paired Linux samples gave a 1.2% reduction,
+but a nine-pair Linux repeat narrowed that to 0.3%, and a nine-pair run with
+`GODEBUG=disablethp=1` was 0.3% slower. Linux RSS moved in opposite directions
+between the default runs and was unchanged with huge pages disabled. The
+changes are too small and inconsistent to establish an improvement, and the
+prototype was discarded. Captures are `hint-numeric-{darwin,linux,linux-repeat,linux-nothp}-148.jsonl`.
