@@ -2199,6 +2199,8 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			}
 		}
 		var trapBodyCluster sharedTrapBodyCluster
+		streamingImage := codeBuffer.StreamingStaging()
+		var functionScratch []byte
 		pressureAt := shared.PressureThreshold(opts.MemoryPressureAt, codeCap)
 		for i := range m.Code {
 			var st *CodegenStats
@@ -2218,15 +2220,34 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			// the mapping tail, CommitTail rejects the detached slice and Append
 			// preserves the old capacity-underestimate fallback.
 			if pad := functionStartPadding(len(codeBuffer.Bytes()), len(m.Code[i].BodyBytes), hostAdapters[i], allHints[i], policy); pad != 0 {
-				if err := codeBuffer.AppendZeros(pad); err != nil {
+				if streamingImage {
+					var zero [64]byte
+					for pad > 0 {
+						n := min(pad, len(zero))
+						if err := codeBuffer.AppendStreamed(zero[:n]); err != nil {
+							return nil, err
+						}
+						pad -= n
+					}
+					streamingImage = codeBuffer.StreamingStaging()
+				} else if err := codeBuffer.AppendZeros(pad); err != nil {
 					return nil, fmt.Errorf("arm64: grow code image: %w", err)
 				}
 			}
 			code := codeBuffer.Bytes()
 			entry[i] = len(code)
-			tail, err := codeBuffer.AppendTail(asmCapForBody(len(m.Code[i].BodyBytes)))
-			if err != nil {
-				return nil, fmt.Errorf("arm64: grow code image: %w", err)
+			var tail []byte
+			if streamingImage {
+				need := asmCapForBody(len(m.Code[i].BodyBytes))
+				if cap(functionScratch) < need {
+					functionScratch = make([]byte, 0, need)
+				}
+				tail = functionScratch[:0]
+			} else {
+				tail, err = codeBuffer.AppendTail(asmCapForBody(len(m.Code[i].BodyBytes)))
+				if err != nil {
+					return nil, fmt.Errorf("arm64: grow code image: %w", err)
+				}
 			}
 			sc.asm.B = tail
 			hints := hintSidecar.viewAt(allHints[i], i)
@@ -2252,7 +2273,8 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 				trapBodyCluster.reset()
 			}
 			if policy.EnabledOption(optSharedTrapBody) && policy.CompactNative {
-				fnCode = trapBodyCluster.share(codeBuffer.Bytes(), fnCode, entry[i], sc.fnState.sharedTrapBodyInfo(), st)
+				pendingStart, pending := codeBuffer.PendingStaging()
+				fnCode = trapBodyCluster.shareBuffered(codeBuffer.Bytes(), fnCode, entry[i], sc.fnState.sharedTrapBodyInfo(), st, pendingStart, pending)
 			}
 			if sc.directPrepared {
 				directPrepared = markDirectPrepared(directPrepared, n, i)
@@ -2280,15 +2302,36 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			if !relocs.appendFunction(i, rl) {
 				return nil, fmt.Errorf("arm64: module call relocations exceed 32-bit range")
 			}
-			if !codeBuffer.CommitTail(fnCode) && !codeBuffer.AdoptHeapImage(fnCode) {
-				if err := codeBuffer.Append(fnCode); err != nil {
-					return nil, fmt.Errorf("arm64: grow code image: %w", err)
+			if streamingImage {
+				if err := codeBuffer.AppendStreamed(fnCode); err != nil {
+					return nil, fmt.Errorf("arm64: write code image: %w", err)
 				}
+				if diagnosticsEnabled && ms != nil {
+					peak := uint64(cap(fnCode)) + uint64(codeBuffer.StreamingScratchCapacity())
+					ms.Compile.EmissionScratchPeak = max(ms.Compile.EmissionScratchPeak, peak)
+				}
+				streamingImage = codeBuffer.StreamingStaging()
+				if cap(fnCode) <= 2<<20 {
+					functionScratch = fnCode[:0]
+				} else {
+					functionScratch = nil
+				}
+			} else {
+				if !codeBuffer.CommitTail(fnCode) && !codeBuffer.AdoptHeapImage(fnCode) {
+					if err := codeBuffer.Append(fnCode); err != nil {
+						return nil, fmt.Errorf("arm64: grow code image: %w", err)
+					}
+				}
+				codeBuffer.ReclaimStagingPrefix()
 			}
-			codeBuffer.ReclaimStagingPrefix()
 			if !pressureDone && opts.MemoryPressure != nil && len(codeBuffer.Bytes()) >= pressureAt {
 				pressureDone = true
 				opts.MemoryPressure()
+			}
+		}
+		if streamingImage {
+			if err := codeBuffer.FlushStreaming(); err != nil {
+				return nil, fmt.Errorf("arm64: flush code image: %w", err)
 			}
 		}
 		ms.setNodeScratchStats(sc)
@@ -2332,7 +2375,11 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		if profileEnabled && opts.Profile {
 			recordProfileRegions(ms, entry, importedFuncs, len(code), len(code)-moduleOther, moduleOther)
 		}
-		if err := patchCallRelocs(code, entry, internalEntry, &relocs, ms); err != nil {
+		var fixupStaging *coreruntime.CodeBuffer
+		if codeBuffer.BeginStagingFixups() {
+			fixupStaging = codeBuffer
+		}
+		if err := patchCallRelocsReclaim(code, entry, internalEntry, &relocs, fixupStaging, ms); err != nil {
 			return nil, err
 		}
 		directPreparedBounded = mergeGCReducedBounds(resolveBoundedPreparedEntries(m, directPreparedBounded, allHints, relocs, immutableTable), gcReducedBounded)
@@ -2788,6 +2835,10 @@ func finalizeOmittedInlineEntries(entry, internalEntry []int, relocs *callRelocT
 }
 
 func patchCallRelocs(code []byte, entry, internalEntry []int, relocs *callRelocTable, diagnostics ...*ModuleStats) error {
+	return patchCallRelocsReclaim(code, entry, internalEntry, relocs, nil, diagnostics...)
+}
+
+func patchCallRelocsReclaim(code []byte, entry, internalEntry []int, relocs *callRelocTable, staging *coreruntime.CodeBuffer, diagnostics ...*ModuleStats) error {
 	if len(entry) < relocs.functions() {
 		return fmt.Errorf("arm64: relocation entry table has %d functions, want at least %d", len(entry), relocs.functions())
 	}
@@ -2797,6 +2848,9 @@ func patchCallRelocs(code []byte, entry, internalEntry []int, relocs *callRelocT
 		functionRelocs := relocs.serialFunction(i)
 		if relocs.results != nil {
 			functionRelocs = relocs.parallelFunction(i)
+		}
+		if staging != nil && len(functionRelocs) != 0 {
+			staging.ReclaimStagingFixups(base)
 		}
 		for _, rl := range functionRelocs {
 			if rl.at == invalidCallRelocField || base < 0 || base > len(code)-4 || uint64(rl.at) > uint64(len(code)-base-4) {

@@ -10,12 +10,14 @@
 package runtime
 
 import (
+	"os"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
 const codeStagingFileSupported = true
+const codeStagingLargeDarwin = false
 
 type codeStagingFile struct {
 	fd      int
@@ -84,3 +86,9 @@ func (*codeStagingFile) reclaimImage(mem []byte, used int) {
 func (f *codeStagingFile) close() {
 	_ = syscall.Close(f.fd)
 }
+
+func (f *codeStagingFile) resetReclaim() { f.retired = 0 }
+
+func (*codeStagingFile) writeAt([]byte, int64) (int, error) { return 0, syscall.EINVAL }
+
+func (*codeStagingFile) duplicateFile() (*os.File, error) { return nil, nil }

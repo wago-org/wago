@@ -9,6 +9,8 @@
 
 package wago
 
+import "os"
+
 const compilerCodeStaging = false
 
 type compilerCodeStage struct{}
@@ -20,3 +22,6 @@ func (*Compiled) releaseCodeStagingLocked() error { return nil }
 func (*Compiled) stagingCodeMapping() []byte { return nil }
 
 func (*Compiled) takeCodeStagingLocked() []byte { return nil }
+
+func (*Compiled) retainCodeStagingFile(*os.File) {}
+func (*Compiled) stagingCodeFile() *os.File      { return nil }

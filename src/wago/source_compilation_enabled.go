@@ -700,9 +700,19 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		compiled.codeCache.gcMetadataFlags |= compiledGCMetadataOpaqueExternFrames
 	}
 	if cm.CodeImage != nil {
+		var stagingFile *os.File
+		if image, ok := cm.CodeImage.(*wruntime.CodeBuffer); ok {
+			stagingFile, _ = image.DuplicateStagingFile()
+		}
 		mapping, base, err := cm.CodeImage.Take()
 		if err != nil {
+			if stagingFile != nil {
+				_ = stagingFile.Close()
+			}
 			return nil, wrapContextError("compile: transfer code image", err)
+		}
+		if stagingFile != nil {
+			compiled.retainCodeStagingFile(stagingFile)
 		}
 		if image, ok := cm.CodeImage.(*wruntime.CodeBuffer); compilerCodeStaging && ok && image.IsStaging() {
 			compiled.retainCodeStaging(mapping)

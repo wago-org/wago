@@ -33,6 +33,9 @@ type CompileResourceStats struct {
 
 	FunctionAttempts uint64
 
+	// EmissionScratchPeak is the serial function buffer plus staged write buffer.
+	EmissionScratchPeak uint64
+
 	// NodeScratchReserved is the sum of workers' initial operand-node backing.
 	// Peak is the sum of each worker's individual high-water (an envelope, not a
 	// claim that every worker peaked simultaneously). Retained is the backing left

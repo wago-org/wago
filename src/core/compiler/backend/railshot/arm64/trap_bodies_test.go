@@ -48,3 +48,21 @@ func TestSharedTrapBodyPositionIndependentArm64(t *testing.T) {
 		t.Fatal("literal load accepted")
 	}
 }
+
+func TestSharedTrapBodyUsesPendingStaging(t *testing.T) {
+	first := make([]byte, 16)
+	second := make([]byte, 16)
+	for off := 0; off < len(first); off += 4 {
+		binary.LittleEndian.PutUint32(first[off:], 0xd503201f)
+		binary.LittleEndian.PutUint32(second[off:], 0xd503201f)
+	}
+	info := sharedTrapBodyInfo{off: 4, endOff: 16}
+	var cluster sharedTrapBodyCluster
+	cluster.share(nil, first, 0, info, nil)
+	// The mapping has not received the first function yet; the pending suffix
+	// must supply the previous body for an identical lowering decision.
+	got := cluster.shareBuffered(make([]byte, len(first)), second, len(first), info, nil, 0, first)
+	if len(got) != 8 {
+		t.Fatalf("shared body length = %d, want 8", len(got))
+	}
+}

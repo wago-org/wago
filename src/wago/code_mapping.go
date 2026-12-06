@@ -543,6 +543,20 @@ func (c *Compiled) allocateCodeMappingLocked() ([]byte, uintptr, error) {
 			return mem, uintptr(unsafe.Pointer(unsafe.SliceData(mem))), nil
 		}
 	}
+	if file := c.stagingCodeFile(); file != nil {
+		mem, base, err := coreruntime.ReserveWritableCode(len(c.code))
+		if err != nil {
+			return nil, 0, err
+		}
+		if _, err = file.ReadAt(mem[:len(c.code)], 0); err != nil {
+			if cleanup := coreruntime.Unmap(mem); cleanup != nil {
+				c.retainUnpublishedMappingLocked(mem)
+				err = errors.Join(err, cleanup)
+			}
+			return nil, 0, err
+		}
+		return mem, base, nil
+	}
 	return coreruntime.MapWritableCode(c.code)
 }
 

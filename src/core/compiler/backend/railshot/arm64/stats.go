@@ -521,6 +521,7 @@ func (ms *ModuleStats) String() string {
 		ms.Compile.StageNanos[shared.CompileStageHints], ms.Compile.StageNanos[shared.CompileStageFunctions],
 		ms.Compile.StageNanos[shared.CompileStageFinalize], ms.Compile.HintHeaderBytes,
 		ms.Compile.HintSidecarBytes, ms.Compile.FunctionAttempts)
+	fmt.Fprintf(&b, "compile-emission-scratch: peak=%dB\n", ms.Compile.EmissionScratchPeak)
 	fmt.Fprintf(&b, "compile-node-scratch: reserved=%dB peak-envelope=%dB retained=%dB discarded=%dB\n",
 		ms.Compile.NodeScratchReserved, ms.Compile.NodeScratchPeak,
 		ms.Compile.NodeScratchRetained, ms.Compile.NodeScratchDiscarded)
