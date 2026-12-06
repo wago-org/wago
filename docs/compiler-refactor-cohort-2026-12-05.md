@@ -1850,3 +1850,21 @@ peak RSS. CoreMark, yyjson, and PCRE2 compile medians were 1.012, 1.010, and
 1.006 times control respectively. The small mixed result did not justify the
 change; native hashes and execution were not qualified. The shared host lock
 covered build, tests, and capture. Raw samples: `/tmp/wago-control-reset-148.jsonl`.
+
+### Reusing cached value-fact policy (discarded)
+
+ARM64 function setup already records whether value-fact optimizations are
+selected. A probe reused this field in place of the equivalent resolved policy
+bit tests throughout lowering. Two 15-pair Darwin ARM64 fresh-process runs over
+the 148 hash-verified artifacts, Go 1.27.1, `GOMAXPROCS=1`, one worker,
+measured candidate/control geometric compile ratios of 0.9896 and 0.9899, but
+peak-RSS ratios of 1.0039 and 1.0037. PCRE2 compile medians were 1.013 and
+1.011 times control. A narrower variant affecting only operand and memory paths
+measured 1.0016 for compile and 1.0020 for RSS in one 15-pair run. Native sizes
+matched in the broad runs; hashes and execution were not checked. The broad
+prototype also failed four isolated backend tests because their manually
+constructed function states did not initialize the cached field. Those
+fixtures were not changed or requalified. Both variants were discarded due to
+the repeatable RSS increase and PCRE2 regression. The host lock covered the
+builds, the attempted test suite and captures. Raw samples:
+`/tmp/wago-valuefacts-{cache,cache-repeat,narrow}-148.jsonl`.
