@@ -15,6 +15,12 @@ candidate/control geometric ratios were:
 | 15 | 0.99365 | 0.99734 |
 | 30 | 0.99631 | 0.99778 |
 
+An earlier version of this same gate was already screened on 148 artifacts; see
+“Host-call type-check setup gate (discarded)” in
+`docs/compiler-refactor-cohort-2026-12-05.md`. That screen measured 1.0111
+compile and 1.0016 peak RSS candidate/control. The repeat here was redundant,
+and the conflicting small movements reinforce the decision to discard it.
+
 The control was the current branch without the overlay, not main. Native image
 sizes matched in every pair. The ARM64 backend and public runtime suites passed
 with the overlay; exact native image bytes, metadata, other feature profiles,
