@@ -2725,3 +2725,18 @@ cost or benefit of collecting richer hints directly during validation. The
 shared host lock covered builds, tests and capture. Raw samples and patch are
 `/tmp/wago-validation-inline-148.jsonl` and
 `/tmp/wago-validation-inline-prototype.patch`.
+
+### Shared dot and min-plus loop scan (discarded)
+
+A prototype handed the existing bounded symbolic scratch from the dot-loop
+recognizer to the min-plus recognizer when their accepted opcode prefixes
+matched. It preserved the original fallback when dot recognition was ineligible
+and skipped min-plus only when its grammar was already impossible. ARM64
+backend, public runtime and register-check suites passed. Fifteen paired
+fresh-process samples across 148 hash-verified artifacts on Darwin ARM64, Go
+1.27.1, `GOMAXPROCS=1` and one worker, gave candidate/control geometric ratios
+of 1.0037 compile and 1.0067 peak RSS. Native sizes matched; image hashes and
+execution were not separately qualified. The mixed-to-negative measurement did
+not justify the extra state and coupling, so the prototype was discarded. The
+shared host lock covered builds, tests and capture. Raw samples and patch are
+`/tmp/wago-dot-min-shared-148.jsonl` and `/tmp/wago-dot-min-shared.patch`.
