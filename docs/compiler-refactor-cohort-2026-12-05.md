@@ -4799,3 +4799,26 @@ are `/tmp/wago-noncode-simd-{fuse,wide,known}-173.jsonl` and adjacent
 `-summary.json` files. The narrow and wide generators use the same prefixes
 with `-gen.py`; all three overlays use `-overlay.json`. The local inputs are
 hash-verified reconstructions, not a sealed historical artifact bundle.
+
+### Shared import prepass probes (discarded)
+
+Two temporary frontend overlays reduced repeated import traversal. The first
+merged memory feature detection into the existing feature pass. The second also
+computed the checked imported host-call slot capacity during that pass for
+validated ARM64 modules, retaining the original capacity walk as fallback and
+delaying its error until the original call site. The second prototype was not
+qualified for all invalid inputs, feature profiles, metadata, TinyGo or guest
+execution. Both retained native byte counts in the screen, but exact images
+were not compared.
+
+Fifteen alternating fresh-process pairs for each of the 173 reconstructed
+workload IDs on standard Go 1.27.1 Darwin ARM64, one worker and `GOMAXPROCS=1`,
+gave candidate/control compile geometric ratios of 1.0016 for the feature-only
+merge and 0.9985 for the capacity handoff. Their RSS ratios were 0.9997 and
+1.0004. These small mixed movements are affected by host activity and binary
+layout and do not establish a compile or RSS improvement, so neither overlay
+was retained. The shared host lock covered build and capture. Raw samples are
+`/tmp/wago-fused-import-feature-173.jsonl` and
+`/tmp/wago-import-capacity-173.jsonl`; the second generator and overlay are
+`/tmp/wago-import-capacity-fuse-gen.py` and
+`/tmp/wago-import-capacity-overlay.json`.
