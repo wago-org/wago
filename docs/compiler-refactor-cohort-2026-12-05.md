@@ -3970,3 +3970,17 @@ so it was removed rather than retained on this evidence. The shared host lock
 covered the adapter build and each independent capture. Results and audits are
 `/tmp/wago-hint-seam-first-{main,prior}/`, with summaries in
 `/tmp/wago-hint-seam-first{,-prior}-summary.json`.
+
+### Indexed optimization binding setup (discarded)
+
+A temporary overlay constructed a transient name-to-index map while binding
+backend optimization options, replacing repeated linear catalog searches during
+package initialization. It preserved the binding checks in the prototype.
+Fifteen paired fresh-process samples for the 148 hash-verified artifacts gave
+candidate/control geometric ratios of 0.9978 compile and 1.0036 peak RSS; native
+sizes matched. The host was on AC with a VM, Docker and other activity. The
+screen did not justify the extra map allocation; exact native bytes, execution,
+correctness and TinyGo were not separately qualified. The overlay was discarded.
+The shared host lock covered the build and capture. Raw samples and overlay are
+`/tmp/wago-catalog-index-148.jsonl` and `/tmp/wago-catalog-index.json`; the
+candidate label identifies the parent plus an overlay.
