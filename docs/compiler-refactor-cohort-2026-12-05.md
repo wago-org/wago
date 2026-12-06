@@ -1051,3 +1051,23 @@ and one worker, gave candidate/current geometric ratios 0.9982 for compile and
 396.8 microseconds. The extra function state was discarded; byte-image and
 broader correctness qualification were not attempted. Raw samples:
 `/tmp/wago-single-memory-148.jsonl`.
+
+### Loop-write hint handoff (rejected prototype)
+
+A serial ARM64 prototype recorded bounded local-write masks for simple loops
+while scanning existing function hints, then reused them in place of the
+lowering-time loop scan when no scoped-constant details were needed. It fell
+back for calls, unsupported instructions, deep loops, wide locals, and inlined
+bodies. This exercised nested loop propagation but did not implement the
+parallel hint path: the backend suite reported two serial/parallel sidecar
+parity failures, while the public API suites passed. It was not fully
+correctness-qualified.
+
+In 15 paired Darwin ARM64 fresh-process samples over the 148 artifacts, Go
+1.27.1 with `GOMAXPROCS=1` and one function worker, candidate/current geometric
+ratios were 1.0161 for compile and 1.0077 for RSS; arithmetic mean workload
+median compile was 400.5 versus 395.4 microseconds. Native code sizes matched,
+which does not establish byte identity. The additional per-instruction work
+and retained sidecar did not pay for this limited coverage, so the prototype
+was removed rather than completing its parallel path. Raw samples and patch:
+`/tmp/wago-loop-handoff-148.jsonl`, `/tmp/wago-loop-handoff.patch`.
