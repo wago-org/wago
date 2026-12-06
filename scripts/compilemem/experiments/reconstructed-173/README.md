@@ -14,7 +14,24 @@ memory-output oracles for LZ4 and QOI, not only return values. The two synthetic
 artifacts cannot be verified against the historical report's missing hashes.
 The manifest identifies each source group and hashes the complete local
 workload JSON with only its artifact path omitted; the serialization is sorted,
-compact UTF-8 JSON. It does not embed artifact bytes or full workload JSON.
+compact UTF-8 JSON. `workloads.json` preserves the full contracts and oracles
+with portable artifact paths; artifact bytes are not embedded.
+
+To recreate a runnable corpus, supply one or more directories containing files
+named `<sha256>.wasm` and a new or empty output directory:
+
+```sh
+python3 scripts/compilemem/experiments/reconstructed-173/materialize.py \
+  --artifact-dir /path/to/cache --artifact-dir /path/to/other/artifacts \
+  --out /tmp/wago-reconstructed-173
+```
+
+The materializer verifies every workload fingerprint, copies only artifacts
+whose contents match the recorded hashes, and writes a `workloads.json` and
+compile-only `manifest.json` for the existing runners. A trial receipt folder
+can be checked independently of timing with `verify-oracles.py <capture-dir>`.
+This check accepts zero-duration samples as valid oracle checks; they cannot
+support per-sample timing ratios.
 
 On Darwin ARM64 with Go 1.27.1, 30 paired fresh compile processes per contract
 used identical caller source, exact Wago main
@@ -35,7 +52,8 @@ first-call outliers were repeated for 100 pairs; all intervals included
 parity. Seven steady outliers were repeated for 30 launches of 30 samples:
 all intervals included parity except `mechanisms/identity`, whose roughly
 25 ns single-operation samples were noisy; a same-binary 60-by-60 control was
-also variable. Separate longer LZ4, miniz and QOI screens passed their exact
+also variable. The 173-workload steady capture contained 80 zero-duration
+measured samples, reinforcing the timing limit for very short calls. Separate longer LZ4, miniz and QOI screens passed their exact
 oracles. These are exploratory screens, not parity proof for every workload;
 intervals are uncorrected for multiple comparisons. The host was on AC with
 substantial VM and Docker activity.
@@ -48,3 +66,11 @@ combined compile summary is `/tmp/wago-historical-ids-173-summary.json`, image
 comparison is `/tmp/wago-historical-ids-173-image-parity.json`, and execution
 receipts are the corresponding `-first`, `-steady`, and `-outliers` folders.
 The requested 30% compile and 31% RSS reductions remain unmet.
+
+A materialized copy reproduced all 173 contract fingerprints and 172 distinct
+artifact hashes. Both adapters passed all 346 one-launch oracle trials. The
+existing timing runner failed while summarizing three zero-duration samples;
+`verify-oracles.py` checked the complete receipts without interpreting those
+samples as timings. The same verifier checked all five paired launches of the
+173-workload steady capture. Raw receipts are
+`/tmp/wago-reconstructed-materialized-oracles/`.
