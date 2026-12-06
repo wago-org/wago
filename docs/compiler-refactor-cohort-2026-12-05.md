@@ -807,3 +807,23 @@ The smaller chunks add allocations for large graphs, and this capture does not
 establish a process-level benefit that justifies that tradeoff. The prototype
 was discarded before byte-image qualification. Raw samples are
 `wago-grow-chunk-148.jsonl`.
+
+ARM64 control-merge scratch now moves overflow end sites, cold edges and
+exception data to a lazy sidecar; its common record is 64 bytes instead of
+112. Sidecars are cleared and reused by control depth during a function and
+released with the existing scratch lifetime. The first version allocated a
+sidecar repeatedly: a `MemProfileRate=1` PCRE2 census rose from 667.84 to
+677.28 KiB including the 304 KiB input read. The revised version reuses
+sidecars and measured 665.69 KiB in that census. Allocation profiles perturb the
+run and are not RSS.
+
+Two 15-pair Darwin cohort captures for the revised version against its preceding
+branch measured 1.6% and 2.0% lower compile geometric means and 0.55% and
+0.69% lower peak-RSS geometric means. All 148 native-image hashes plus the
+giant fixture matched the preceding branch. ARM64 backend, public API,
+register-check and public race tests passed; targeted Linux ARM64 control
+scratch tests and a TinyGo 0.41.1 build with Go 1.25.8 passed. TinyGo again
+emitted reserved-register clobber warnings. These small measurements do not
+establish the overall target. Raw captures include
+`wago-merge-{extra,reuse}{,-repeat}-148.jsonl`, allocation profiles,
+`wago-merge-reuse-parity.json`, and `wago-merge-reuse-{tests,portability}.log`.
