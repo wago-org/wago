@@ -3121,3 +3121,20 @@ to the address-lowering path. The shared host lock covered build, tests and
 capture. Patch, raw samples and audit: `/tmp/wago-memlimit-prototype.patch`,
 `/tmp/wago-memlimit-148.jsonl` and `/tmp/wago-memlimit-audit.txt`.
 
+### Fresh-process decoder descriptor clearing census
+
+The longer repeated-compilation profile attributed 0.82 seconds cumulatively
+to clearing retained code and data descriptors (including runtime write-barrier
+work). To check whether clearing only populated entries could matter to the
+requested cold path, an instrumented Go 1.27.1 Darwin ARM64 public compile
+probe recorded descriptor length and capacity on reset for one fresh process
+per each of the 148 artifacts. All compiles succeeded. Across the corpus,
+code descriptors had 86,632 bytes of length and capacity; data descriptors had
+85,440 bytes of each. Neither descriptor type had any case with excess
+capacity. Therefore a prefix-only clear would remove no descriptor clearing
+in this fresh-process cohort, although the repeated warm profile may have a
+different capacity history. This census is instrumented, is not a timing or
+RSS measurement, and does not include other scratch storage. The temporary
+instrumentation was removed. The shared host lock covered build and capture;
+raw per-workload counts are `/tmp/wago-decode-clear-census.jsonl`.
+
