@@ -353,7 +353,7 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 			}
 		}
 		var value *elem
-		if !forwarded {
+		if !forwarded && len(f.intervalLast) != 0 {
 			f.activateIntervalLocal(int(x), r.Offset(), true)
 			if reg, ok := f.takeFinalIntervalGet(int(x), r.Offset()); ok {
 				value = f.pushReg(reg, f.localType[x])
@@ -1390,7 +1390,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 	}
 
 	f.realizeLocalRefs(x, skipFrom)
-	if reader != nil {
+	if reader != nil && len(f.intervalLast) != 0 {
 		f.activateIntervalLocal(x, reader.Offset(), false)
 	}
 	pr, isFloat, pinned := f.pinReg(x)
