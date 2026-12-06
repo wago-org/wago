@@ -2434,3 +2434,26 @@ captures used the shared host lock. Compile captures are
 `/tmp/wago-lineage-tail-v-main-final-148.jsonl`; execution captures are
 `/tmp/wago-lineage-shared-tail-exec-run/` and
 `/tmp/wago-lineage-shared-tail-exec-repeat/`.
+
+### Explicit-bounds local proof census
+
+A diagnostic instrumented the existing local-address proof on all 148
+hash-verified artifacts with explicit bounds checks, one worker, and Go 1.27.1
+on Darwin ARM64. It recorded 404 eligible proof invocations, of which 107
+reached the end of the function and 96 retained at least one bound. The
+eligible bodies contained 312,902 bytes and the proof read 218,457 bytes;
+the remainder was avoided by its existing early exit. These count invocations
+across compilations, not unique source functions or compile-time samples.
+
+A conservative diagnostic also counted 66 invocations where writes from
+producers incapable of supplying either fact had already invalidated every
+eligible local. It only observes the prefix the existing proof reads, so a
+complete hint scan could identify more. This is a coverage estimate, not an
+implemented hint or a performance result. A full handoff would need to retain
+the exact bound and alignment semantics, account for its per-instruction and
+per-function storage costs, and preserve the existing fallback for incomplete
+hints. Normal signal-based Darwin compilation does not run this proof; the
+earlier Linux weighted profile attributed 3.6% of samples cumulatively to it.
+The shared host lock covered build and census. The instrumentation and output
+are `/tmp/wago-address-proof-census.go` and
+`/tmp/wago-address-proof-conservative-census.txt`.
