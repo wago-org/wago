@@ -1462,3 +1462,18 @@ and one worker, candidate/current geometric ratios were 0.9991 for compile and
 cohort benefit and was discarded before native-byte, AST fallback and
 correctness qualification. Raw samples and overlay:
 `/tmp/wago-inline-zero-call-148.jsonl` and `/tmp/wago-inline-zero-call.json`.
+
+### Buffered medium-function emission (rejected)
+
+A serial ARM64 overlay emitted each function into reusable heap scratch for
+modules with at least 16 functions and 64 KiB–1 MiB of source bodies, then
+copied each completed function to the existing private code image. The
+existing streamed large-image path and other modules kept their prior policy.
+In 15 paired fresh-process Darwin ARM64 samples across the 148 artifacts, Go
+1.27.1 with `GOMAXPROCS=1` and one worker, candidate/current geometric ratios
+were 0.9974 for compile and 1.0052 for peak RSS. PCRE2 compile time rose 2.2%
+and peak RSS 13.3%; yyjson compile rose 0.4% and peak RSS 7.3%. Native sizes
+matched, but byte-image and correctness tests were not run. The added live
+scratch and copy did not pay off, so the overlay was discarded. Overlay and
+samples: `/tmp/wago-medium-func-buffer.json` and
+`/tmp/wago-medium-func-buffer-148.jsonl`.
