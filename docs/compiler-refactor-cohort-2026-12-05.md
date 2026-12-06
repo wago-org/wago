@@ -4476,3 +4476,24 @@ tests and captures. Raw data and parity receipts are
 `/tmp/wago-expanded-effects-173.jsonl`,
 `/tmp/wago-expanded-effects-173-summary.json` and
 `/tmp/wago-expanded-effects-parity-173.json`.
+
+### Guard-mode pending-trap proof (discarded)
+
+An ARM64 prototype recorded absence of integer div/rem in the existing
+bytecode hint scan. It could skip a pending-trap walk in explicit-bounds mode,
+or in signal mode when neither the function nor any inlined callee touched
+memory. Custom instructions and missing proofs fell back. The existing
+crowded-product finalization still ran when applicable. ARM64 backend, public
+runtime and register-check suites passed; a focused test covered opcode-like
+immediate bytes. Exact native hashes, trap-effect order, all inlining and
+feature profiles, and execution were not separately qualified.
+
+Fifteen alternating fresh-process pairs on 173 reconstructed local IDs, Go
+1.27.1 on Darwin ARM64 with the identical public caller, measured a 1.0107
+compile geometric ratio and 0.9988 peak-RSS ratio against the preceding source;
+native sizes matched. Host activity limits precision, and local artifact hashes
+do not establish historical identity. The proof did not demonstrate a gain and
+was discarded. The shared host lock covered builds, tests and capture. Patch,
+raw samples and summary are `/tmp/wago-guard-no-trap-prototype.patch`,
+`/tmp/wago-guard-no-trap-173.jsonl`, and
+`/tmp/wago-guard-no-trap-173-summary.json`.
