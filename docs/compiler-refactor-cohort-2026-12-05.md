@@ -950,3 +950,14 @@ tests passed. Fifteen paired Darwin cohort samples measured 0.29% higher
 compile and 0.31% higher peak-RSS geometric means; native sizes matched. The
 prototype was removed before byte-image, exhaustive mutation-path and broader
 correctness qualification. Raw samples are `wago-local-union-148.jsonl`.
+
+A temporary Go overlay batched 117 simple ARM64 environment-flag reads in a
+table-driven initializer. ARM64 backend and public API tests passed with default
+environment settings. The generated package initializer plus table loop was
+about 4.4 KiB smaller in the Darwin probe binary. Fifteen paired Darwin cohort
+samples measured 0.31% lower compile and 0.19% lower peak-RSS geometric means;
+native code sizes matched. Those differences do not justify changing 68 source
+files or establish preservation of every flag's initialization-order behavior.
+The overlay was not applied or qualified with nondefault environments or byte
+parity. Raw samples and overlay generator are `wago-init-batch-148.jsonl` and
+`wago-init-overlay.py`.
