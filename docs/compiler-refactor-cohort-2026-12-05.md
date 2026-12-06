@@ -2344,3 +2344,28 @@ and compiled the tiny fixture. The shared lock covered tests and captures. Raw
 samples are `/tmp/wago-pointerfree-final{,-repeat,-v-main}-148.jsonl`; execution
 captures are `/tmp/wago-pointerfree-v-main-exec/` and
 `/tmp/wago-pointerfree-v-main-outliers/`.
+
+### Pointer-free control-frame experiments (discarded)
+
+After the pointer-free merge change, a prototype moved variable control-frame
+types into its sparse extra sidecar, making the common frame pointer-free and
+reducing its size from 72 to 48 bytes. It also kept single-result function and
+inline frames in their existing scalar result field. ARM64 backend and public
+runtime suites passed. Two 15-pair Darwin ARM64 fresh-process cohort captures
+gave candidate/control geometric ratios of 0.9977 and 0.9982 compile, with
+peak-RSS ratios of 1.0073 and 1.0071. Native sizes matched; exact image hashes
+and execution were not separately qualified.
+
+A `MemProfileRate=1` PCRE2 allocation census attributed 42.05 KiB before and
+23.91 KiB after to control-frame growth, but extra-sidecar growth rose from
+18.56 to 47.86 KiB. Total profiled allocation, including the 304 KiB input,
+rose from 655.41 to 666.53 KiB. These are perturbed allocation diagnostics,
+not RSS attribution. A second variant stored rare type slices indirectly
+instead of enlarging every sidecar. Its allocation census total was 668.91
+KiB; 15 paired cohort samples measured compile and RSS ratios of 1.0042 and
+1.0058. Backend and runtime suites passed, and native sizes matched, but the
+variant was not further qualified. Both prototypes were discarded. Captures
+used Go 1.27.1, `GOMAXPROCS=1`, one worker, and the shared lock. Raw samples:
+`/tmp/wago-pointerfree-frame{,-repeat,-indirect}-148.jsonl`; allocation
+profiles: `/tmp/wago-frame-alloc-{before,after}.pb.gz` and
+`/tmp/wago-frame-indirect-alloc.pb.gz`.
