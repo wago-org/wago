@@ -1744,3 +1744,16 @@ Evidence: `/tmp/wago-coremark-linux.cpu`, `/tmp/wago-lineage-window.txt`,
 `/tmp/wago-lineage-final-148.jsonl`, `/tmp/wago-lineage-v-prior-lean-148.jsonl`,
 and `/tmp/wago-lineage-v-main-148.jsonl`. The shared lock covered builds, tests,
 profiling and captures.
+
+### Native-word classification preflight (discarded)
+
+A prototype grouped the existing native finalizer's preflight checks by the
+instruction's high byte, keeping their full masks and preserving the existing
+branch and indirect-branch checks. ARM64 backend tests passed. A five-pair
+fresh-process comparison of the lean public-compile harness across all 148
+hash-verified artifacts measured candidate/prior geometric ratios of 1.0037
+for compile time and 1.0019 for peak RSS. Native code sizes matched, but this
+experiment did not check native hashes or execution. The change was discarded
+because it did not improve either target; the short run cannot resolve small
+changes precisely. Raw samples: `/tmp/wago-classified-finalizer.jsonl`. The
+shared host lock covered the build, test, and measurement batches.
