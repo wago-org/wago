@@ -204,3 +204,14 @@ measured median backend times of 0.644/0.770 ms for CoreMark,
 Instrumentation adds overhead, and these are not current-main comparisons;
 they bound the value of optimizing validation alone and direct further work
 toward backend emission and its memory footprint.
+
+A bounded backend experiment extended the existing pure-integer run to consume
+validated i32/i64 constants, leaving malformed immediates to the ordinary
+reader. Entering the run only after an integer opcode was flat on a nine-pair
+cohort capture. Allowing a constant to start a run measured 0.7% faster in a
+nine-pair capture but effectively unchanged in a 15-pair repeat; CoreMark was
+5.2% slower in the latter. RSS moved by less than 0.4% on each cohort capture.
+All 148 native images matched the existing encoder, but the inconsistent timing
+did not justify the extra path, so neither variant was retained. Raw captures
+are `const-run-cohort.jsonl`, `const-run-start-cohort.jsonl`, and
+`const-run-start-repeat.jsonl`.
