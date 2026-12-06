@@ -2218,3 +2218,16 @@ paired measurements. Raw samples: `/tmp/wago-stream-mapped-two-giant.jsonl`,
 `/tmp/wago-stream-mapped-giant-final.jsonl`,
 `/tmp/wago-stream-mapped-final-148.jsonl`, and
 `/tmp/wago-stream-mapped-esbuild.jsonl`.
+
+### Reused mapped function scratch (discarded)
+
+A follow-up prototype retained mappings of up to 16 MiB only across adjacent,
+non-omitted large streamed functions, releasing them on a larger reservation,
+streaming fallback, or module completion. In 30 paired fresh-process runs of
+the synthetic two-giant-function module, candidate/control median compile
+time was 1.0149 and peak RSS was 1.0016; native sizes matched. The existing
+mapped-growth execution and trap regression passed, but exact hashes, broader
+correctness, and cohort execution were not separately qualified. Because this
+small sample showed no improvement, the added lifetime complexity was
+discarded. Go 1.27.1, one worker and `GOMAXPROCS=1` were used under the shared
+host lock. Raw samples: `/tmp/wago-stream-mapped-reuse-giant.jsonl`.
