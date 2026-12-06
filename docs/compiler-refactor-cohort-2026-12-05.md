@@ -3519,3 +3519,31 @@ alone is much smaller than the observed multi-MiB process footprint. The
 shared lock covered the build and diagnostic run. Sources and output are
 `/tmp/wago-startup-heap.go`, `/tmp/wago-startup-memstats.json`,
 `/tmp/wago-startup-heap.pprof`, and `/tmp/wago-startup-{heap,alloc}-top.txt`.
+
+#### Fresh-process first-call correction
+
+The earlier first-call screen above mixed the first call in a newly launched
+process with first calls on subsequent fresh instances. For example, the
+same-binary Fibonacci control had median first samples of approximately
+5.4–5.6 microseconds while later samples in a process were much shorter. The
+reported per-launch mean and raw-ratio average are therefore not a clean
+process-cold first-call estimate.
+
+A separate capture ran one `first-call` sample per fresh process, 30 alternating
+pairs per artifact, across the 148 exact oracles. For each workload, the median
+of the paired log ratios was used, followed by arithmetic and geometric means
+across workload ratios. Candidate/main measured 1.0225 arithmetic and 1.0221
+geometric; all oracles passed. An identical-main-binary control measured
+0.9996 and 0.9995. A separate direct comparison of the committed split against
+its pre-split branch measured 0.9969 and 0.9967, and the pre-split branch versus
+main measured 1.0222 and 1.0217. Thus the observed approximately 2.2% mean
+cold-first-call difference versus main predates the source split in these
+captures. Per-workload intervals are exploratory and do not correct for
+multiple comparisons; host activity and separate capture batches limit causal
+interpretation. This remains an execution-parity concern to investigate.
+Captures are `/tmp/wago-split-source-v-main-process-first-call/`,
+`/tmp/wago-process-first-full-self-control/`,
+`/tmp/wago-split-source-v-branch-process-first-call/`, and
+`/tmp/wago-branch-v-main-process-first-call/`. The verification and median-log
+analysis script is `/tmp/wago-process-first-summarize.py` with matching summary
+JSON files under `/tmp/wago-process-first*-summary.json`.
