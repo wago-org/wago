@@ -592,3 +592,13 @@ directions across the two runs. With `GODEBUG=disablethp=1`, nine paired
 samples showed 0.3% higher compile and 0.1% higher RSS. The intervention did
 not establish an improvement, was not correctness-qualified, and was
 discarded. Captures are `wago-tiny-stage-linux{-148,-repeat-148,-nothp-148}.jsonl`.
+
+An ARM64 inline-planning experiment used the existing complete byte-scanner
+direct-call counts to skip candidates with no ordinary callers, while keeping
+the old behavior for incomplete or AST-backed hints. Focused inline and tail
+tests passed and all 148 native images matched. Nine paired Darwin cohort
+samples showed a 0.1% higher compile geometric mean and 0.2% higher RSS;
+12-pair large-input samples showed SQLite 0.8% faster and esbuild 0.3% slower.
+A 50-pair repeat measured PCRE2 0.4% faster. These small, mixed results do not
+justify the additional policy, so the prototype was discarded before full
+correctness qualification. Captures are `wago-unused-inline-{148,large,key-repeat}.jsonl`.
