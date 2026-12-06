@@ -961,3 +961,19 @@ files or establish preservation of every flag's initialization-order behavior.
 The overlay was not applied or qualified with nondefault environments or byte
 parity. Raw samples and overlay generator are `wago-init-batch-148.jsonl` and
 `wago-init-overlay.py`.
+
+A Linux ARM64 Go 1.27.1 CPU profile of one million repeated tiny-module public
+compiles attributed 42.9% cumulatively to ARM64 module compilation and 12.9%
+to freezing the execution snapshot; these include children and are not
+additive. Allocation and GC were prominent in the repeated-run profile. This
+is a hotspot guide, not fresh-process latency or RSS. The profile is
+`wago-tiny-linux.cpu`.
+
+A bounded ARM64 snapshot prototype placed small entry, signature and value-type
+arrays in the private snapshot owner, charging unused inline capacity to the
+existing metadata budget. Runtime and public API tests, including snapshot
+mutation and budget checks, passed. Fifteen paired Darwin cohort samples
+measured 0.12% higher compile and 0.66% higher peak-RSS geometric means; native
+sizes matched. The larger retained owner did not demonstrate a cohort benefit,
+so the prototype was discarded before byte-image and broader qualification.
+Raw samples are `wago-small-snapshot-148.jsonl`.
