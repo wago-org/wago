@@ -4775,3 +4775,27 @@ overlay was not retained. The shared lock covered build and capture. Raw
 samples and summary are `/tmp/wago-short-memarg-173.jsonl` and
 `/tmp/wago-short-memarg-173-summary.json`; the generator and overlay are
 `/tmp/wago-short-memarg-gen.py` and `/tmp/wago-short-memarg-overlay.json`.
+
+### Validated non-code SIMD handoffs (discarded)
+
+Three overlays explored eliminating the separate non-code SIMD walk in module
+requirement analysis. A narrow version reused validated facts only for modules
+with function types and no defined tables, elements or data. A wider prototype
+folded byte-backed initializer SIMD detection into the existing feature walk,
+retaining the old scan for unvalidated and tree-backed inputs. A third version
+skipped the non-code walk only when validated function facts already proved
+SIMD was required. The wide prototype needs additional conservative fallback
+for ignored or malformed inactive fields; none was correctness-qualified for
+all feature combinations, malformed modules, native image bytes or execution.
+
+In separate 15-pair fresh-process screens across 173 reconstructed IDs on
+standard Go 1.27.1 Darwin ARM64 with one worker, narrow, wide and known-SIMD
+candidate/control compile geometric ratios were 0.9988, 1.0078 and 1.0032;
+peak-RSS ratios were 0.9978, 1.0001 and 0.9978. Native sizes matched in all
+screens. The small movements are subject to host activity and code layout;
+none demonstrates a compile improvement, so the overlays were discarded.
+The shared host lock covered builds and captures. Raw samples and summaries
+are `/tmp/wago-noncode-simd-{fuse,wide,known}-173.jsonl` and adjacent
+`-summary.json` files. The narrow and wide generators use the same prefixes
+with `-gen.py`; all three overlays use `-overlay.json`. The local inputs are
+hash-verified reconstructions, not a sealed historical artifact bundle.
