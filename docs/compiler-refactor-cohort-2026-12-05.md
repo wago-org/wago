@@ -4606,3 +4606,28 @@ Build and capture used the shared host lock. Generator, overlay, samples and
 summary are `/tmp/wago-init-gc-locality-gen.py`,
 `/tmp/wago-init-gc-locality.json`, `/tmp/wago-init-gc-locality-173.jsonl` and
 `/tmp/wago-init-gc-locality-173-summary.json`.
+
+### TinyGo exact-main comparison and Linux RSS control
+
+A Linux ARM64 comparison using the same TinyGo 0.41.1 / Go 1.25.8 caller,
+one worker, `GOMAXPROCS=1`, and 15 fresh-process pairs per reconstructed ID
+measured candidate/main compile ratios of 0.9104 geometric and 0.9122
+arithmetic. Mean workload-median RSS was 1.994 MiB on the branch versus
+1.971 MiB on exact main (geometric ratio 1.0116). The RSS uses the maximum of
+self-reported high-water marks before and after closing the compiled image and
+a small launcher's `wait4` value; the counters sometimes disagree, and the
+final status read does not observe later process exit. All native sizes matched;
+exact images, full result oracles and execution were not qualified. TinyGo
+LLVM emitted reserved-register clobber warnings in both builds. This is a
+separate Linux TinyGo comparison, not the standard-Go goal measurement.
+
+A controlled launcher test demonstrated that an RSS-heavy pre-exec parent can
+inflate Linux `wait4` peak RSS from about 1.9 MiB to about 64 MiB while the
+child's post-exec `VmHWM` remains about 1.9 MiB. In an invalid Python-direct
+capture all 5,190 `wait4` values were the same 28.36 MiB. This failure mode is
+consistent with, but does not prove the cause of, the historical report's
+constant 25.60 MiB Wago figure. The sealed historical bundle and collector
+trace were unavailable. See `scripts/compilemem/experiments/linux-tinygo-rss`
+for the reproducible tooling, limitations, selected workload repeats and data
+paths. The host was not isolated; the local hashes do not prove historical
+artifact identity. Shared host locking covered builds and measurement.
