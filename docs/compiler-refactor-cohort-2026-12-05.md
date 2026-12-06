@@ -3842,3 +3842,18 @@ summaries and audits are `/tmp/wago-finalizer-sites{,-repeat}-148.jsonl`,
 `/tmp/wago-finalizer-source-v-main-steady-outliers/`, and
 `/tmp/wago-finalizer-source-v-main-giant.jsonl`. Candidate revision labels on
 captures identify the parent commit because the source was uncommitted then.
+
+### Bounded common-exit compare sites (discarded)
+
+A follow-up ARM64 overlay recorded up to 64 possible common-exit compare
+roots in the existing finalizer scan and reused them in the same rewrite order,
+falling back to the original full walk on overflow. Fifteen paired
+fresh-process samples over the 148 hash-verified artifacts measured
+candidate/control geometric ratios of 1.0050 compile and 0.9996 peak RSS;
+native sizes matched. The candidate reserved another 256 bytes of local
+site storage. Exact images, malformed-input behavior, overflow tests and
+execution were not separately qualified. VM and other host activity limit
+precision. The small mixed result did not justify retaining the extra state.
+The shared lock covered build and capture. Overlay, capture, summary and audit
+are `/tmp/wago-exit-sites.json`, `/tmp/wago-exit-sites-148.jsonl`,
+`/tmp/wago-exit-sites-summary.json`, and `/tmp/wago-exit-sites-audit.txt`.
