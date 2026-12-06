@@ -4195,3 +4195,38 @@ capture. Overlay, generator and samples are `/tmp/wago-ranked-layout.json`,
 `/tmp/wago-ranked-layout-gen.go`, and `/tmp/wago-ranked-layout-148.jsonl`.
 The remote main reference was rechecked and remained
 `266b67c7b947b363c04802c3500a10646dd22984`.
+
+### Identical-caller exact-main refresh
+
+The previous `29778b1f2` versus main compile screen used two slightly different
+caller source files: both used the public `Compile` API, but the branch caller
+also checked argument count and stdout errors. This difference can change host
+code layout. The reported 11.4% and 6.0% figures should therefore be read as
+mixed-caller results, not as an identical-caller comparison.
+
+A new comparison built both revisions from exactly `/tmp/wago-darwin-lean-probe.go`
+(SHA-256 `4b7183204ff12e86decb97aea8ca3d2b432bb72a9ec57e222ce9dca0b7298c4c`),
+with Go 1.27.1, `GOWORK=off`, one function worker and `GOMAXPROCS=1`. The
+baseline source copy was checked against main
+`266b67c7b947b363c04802c3500a10646dd22984`: all 5,569 tracked Go and module
+files matched their Git blob hashes, with no extra Go files. The branch build
+was from `e65d09195cb27468b5bd77f67d705934973517b9`; its non-code changes to
+`.gitignore` and deleted documentation were not staged or modified. Both
+binaries report `command-line-arguments` as their main package. Their SHA-256
+hashes are `43bca15241bb5701d0be312a55fc5802614a228c9458ab9c65a3c8d2cc9dacce`
+(main) and `03e3b8ae3cac8452648c2860db94cd2c1bcc0a782aa823c463242fa8027751c7`
+(branch).
+
+Thirty paired fresh processes for each of the 148 hash-verified artifacts gave
+candidate/main geometric and arithmetic ratios of 0.8891 and 0.8900 for
+compile time, and 0.9402 and 0.9403 for peak RSS. The arithmetic means of
+workload-median peak RSS were 6.93 MiB for main and 6.52 MiB for the branch.
+Native byte counts matched; this capture did not compare image hashes,
+metadata, first call or steady execution. The shared host lock covered builds
+and capture. The host was on AC, but a VM and Docker were active, so these are
+not isolated timing results. The cohort overlaps 144 of the historical
+173-workload Slipstream report; the report lacks artifact hashes and the 29
+remaining contracts were not available in this local manifest. Do not treat
+this screen as a result for those missing contracts. Raw samples and summary:
+`/tmp/wago-identical-caller-main-148.jsonl` and
+`/tmp/wago-identical-caller-main-summary.json`.
