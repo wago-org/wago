@@ -1226,3 +1226,16 @@ second ownership policy without stronger evidence, so the prototype was
 discarded before dedicated ownership-mutation, native byte-image and broader
 qualification. Raw samples and patch: `/tmp/wago-private-snapshot-148.jsonl`,
 `/tmp/wago-private-snapshot.patch`.
+
+### Page-level residency attribution attempts
+
+Two temporary Darwin diagnostics queried every executable text page before and
+after compiling tiny-add in the same process: one used `mincore`, the other
+`mach_vm_page_query` and its low-byte disposition flags. Neither reported a
+changed page, despite the separate `vmmap` process snapshots above showing a
+substantial change in resident text. Their page state therefore cannot be used
+as a per-process resident-page attribution in this setup; cache residency or
+other accounting differences may explain the discrepancy, but were not proven.
+These cgo diagnostic programs are not part of Wago or the production design.
+They are `/tmp/wago-text-pages{,-mach,-flags}.go`, with corresponding `.out`
+files; the shared lock covered each build and capture.
