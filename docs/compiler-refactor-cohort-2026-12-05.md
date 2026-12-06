@@ -3931,3 +3931,19 @@ capture. Raw samples and overlay are
 `/tmp/wago-drop-decode-descriptors-148.jsonl` and
 `/tmp/wago-drop-decode-descriptors.json`; the candidate label identifies the
 parent and an overlay rather than an exact committed tree.
+
+### Local-hint consumer extraction
+
+The ARM64 hint scanner now separates decoded local get/set/tee updates from the
+byte reader. The consumer receives the decoded index, prior-op context, control
+depth, weight and byte offset explicitly. This is a preparatory seam; validation
+still does not call it, and neither the hint scan nor its decoding is removed.
+A temporary overlay passed the Wasm, ARM64 backend and public runtime suites.
+Fifteen paired fresh-process samples across 148 hash-verified artifacts measured
+candidate/control geometric compile and RSS ratios of 0.9992 and 1.0027; native
+sizes matched. A VM was heavily active, so this is a noisy screen, not evidence
+of a performance gain. Exact native images and execution were not separately
+qualified. The shared host lock covered build, tests and capture. Raw samples
+and overlay are `/tmp/wago-local-hint-seam-148.jsonl` and
+`/tmp/wago-local-hint-seam.json`; the candidate label describes a parent and
+an overlay rather than an exact committed tree.

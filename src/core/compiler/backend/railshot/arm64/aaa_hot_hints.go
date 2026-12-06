@@ -568,6 +568,41 @@ func (s *byteBodyScanner) expressionParent(inline *[inlineHintExprDepth]hintExpr
 	return &s.exprParentOverflow[depth-len(inline)]
 }
 
+func (s *byteBodyScanner) noteLocalInstruction(op byte, idx uint32, prevOp, prevPrevOp byte, prevPrevIndex uint32, depth int, hotnessWeight int64, endOffset uint32) {
+	if int(idx) < s.nLocals {
+		// Recognize a true dependent pointer recurrence:
+		// local.get x; scalar load; local.set/tee x. Broader
+		// "assigned by any load" marking retains dependency-breaking
+		// renames in unrelated codec temporaries and loses their gain.
+		if prevOp == 0x28 && op != 0x20 &&
+			prevPrevOp == 0x20 && prevPrevIndex == idx {
+			s.h.markLoadDefined(idx)
+		}
+		kind := shared.LocalEventDefine
+		if op == 0x20 {
+			kind = shared.LocalEventRead
+		}
+		s.h.noteLocalEvent(kind, idx, depth)
+		if s.entryPrefix && idx < 64 {
+			bit := uint64(1) << idx
+			if s.entrySeen&bit == 0 {
+				s.entrySeen |= bit
+				if op != 0x20 && (depth == 0 || s.blockEntryLocalEligible(idx)) {
+					s.h.markEntryInitialized(idx)
+				}
+			}
+		}
+		if op == 0x20 {
+			addHotness(s.h.localScore, idx, hotnessWeight)
+			if int(idx) < len(s.h.localLastGet) {
+				s.h.localLastGet[idx] = endOffset
+			}
+		} else {
+			addHotness(s.h.localScore, idx, 2*hotnessWeight)
+		}
+	}
+}
+
 func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 	var inlineParents [inlineHintExprDepth]hintExprParent
 	depth, loopDepth := 0, 0
@@ -752,38 +787,7 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 				return true, 0, err
 			}
 			curIndex = idx
-			if int(idx) < s.nLocals {
-				// Recognize a true dependent pointer recurrence:
-				// local.get x; scalar load; local.set/tee x. Broader
-				// "assigned by any load" marking retains dependency-breaking
-				// renames in unrelated codec temporaries and loses their gain.
-				if prevOp == 0x28 && op != 0x20 &&
-					prevPrevOp == 0x20 && prevPrevIndex == idx {
-					s.h.markLoadDefined(idx)
-				}
-				kind := shared.LocalEventDefine
-				if op == 0x20 {
-					kind = shared.LocalEventRead
-				}
-				s.h.noteLocalEvent(kind, idx, depth)
-				if s.entryPrefix && idx < 64 {
-					bit := uint64(1) << idx
-					if s.entrySeen&bit == 0 {
-						s.entrySeen |= bit
-						if op != 0x20 && (depth == 0 || s.blockEntryLocalEligible(idx)) {
-							s.h.markEntryInitialized(idx)
-						}
-					}
-				}
-				if op == 0x20 {
-					addHotness(s.h.localScore, idx, hotnessWeight)
-					if int(idx) < len(s.h.localLastGet) {
-						s.h.localLastGet[idx] = uint32(s.r.off())
-					}
-				} else {
-					addHotness(s.h.localScore, idx, 2*hotnessWeight)
-				}
-			}
+			s.noteLocalInstruction(op, idx, prevOp, prevPrevOp, prevPrevIndex, depth, hotnessWeight, uint32(s.r.off()))
 		case 0x23, 0x24: // global.get/set
 			idx, err := s.r.U32()
 			if err != nil {
