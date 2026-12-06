@@ -782,3 +782,18 @@ Darwin cohort samples measured a 0.4% lower compile geometric mean and 0.14%
 higher peak-RSS geometric mean, with matching native code sizes. This small
 single-run change does not establish a benefit, and the prototype was removed
 before broader qualification. Raw samples are `wago-linear-depth-148.jsonl`.
+
+A code-locality probe temporarily moved five hot ARM64 source files earlier in
+Go's input order. The linked host-code addresses changed and ARM64 backend
+tests passed. Fifteen paired Darwin samples across the cohort measured a 0.15%
+lower compile geometric mean and 0.11% lower peak-RSS geometric mean. On
+Linux ARM64, using a lean compile-only caller, nine paired samples measured
+0.6% lower compile and 2.1% lower synchronized RSS geometrically; a 15-pair
+repeat measured 1.2% lower compile but 0.5% higher RSS. Mean Linux peak RSS
+shifted from 7.75 to 7.58 MiB in the first capture and from 6.28 to 6.32 MiB
+in the repeat. These are different linked host programs, the Linux runs are
+sensitive to page residency and huge-page behavior, and matching native code
+sizes do not establish identical images. The source files were restored; this
+layout-dependent probe was not qualified for production. Raw samples and the
+Linux driver are `wago-hot-layout{,-linux,-linux-repeat}-148.jsonl` and
+`wago-hot-layout-linux.py`.
