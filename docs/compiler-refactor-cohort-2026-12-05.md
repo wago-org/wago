@@ -1618,3 +1618,17 @@ ratios of 1.0106 for compile and 1.0016 for peak RSS; native sizes matched.
 The packed form was discarded before correctness or byte-image qualification.
 Raw samples and overlay: `/tmp/wago-loop-i32-packed-148.jsonl` and
 `/tmp/wago-loop-i32-packed.json`.
+
+### Loop-boundary shared local-type proof (rejected)
+
+A follow-up ARM64 overlay checked the common dot, min-plus and absolute
+reduction local-type condition once at the loop boundary, then passed control to
+the existing recognizers in their original order. It retained no per-function
+proof cache. Two 15-pair Darwin ARM64 fresh-process runs across 148 artifacts,
+Go 1.27.1 with `GOMAXPROCS=1` and one worker, produced candidate/current
+geometric compile ratios of 0.9951 and 0.9993 and RSS ratios of 1.0036 and
+1.0032. A large initial CoreMark timing improvement did not repeat. Native
+sizes matched; byte parity and correctness were not qualified. The mixed
+compile result and repeatable RSS increase did not justify the change. Overlay
+and captures: `/tmp/wago-loop-i32-local.json` and
+`/tmp/wago-loop-i32-local{,-repeat}-148.jsonl`.
