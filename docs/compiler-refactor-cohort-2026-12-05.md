@@ -1369,3 +1369,24 @@ It includes distinct imported and local targets, and makes no execution or RSS
 claim. Drivers and output: `/tmp/wago-inline-{site,unique}-census.go` and
 `/tmp/wago-inline-{site,unique}-census.txt`. The shared host lock covered both
 builds and censuses.
+
+### Bounded inline-call handoff prototype (rejected)
+
+A serial ARM64 overlay stored up to four distinct ordinary-call targets in
+source order while gathering existing function hints, with a per-target loop
+bit and fallback to the existing inline-plan body walk on overflow or missing
+summaries. It retained tail-transfer information for the all-calls-inline proof.
+The new fixed sidecar was allocated per function; the parallel hint path was
+not implemented. Public API suites passed and 149 native image hashes matched
+the branch, including the giant fixture. Two backend serial/parallel sidecar
+parity tests failed because the new sidecar was absent from the parallel path;
+the prototype was not otherwise fully correctness-qualified.
+
+Fifteen paired Darwin ARM64 fresh-process samples on the 148-artifact cohort,
+Go 1.27.1, `GOMAXPROCS=1` and one function worker, gave candidate/current
+geometric ratios of 1.0046 for compile and 1.0058 for peak RSS. PCRE2 and
+yyjson compile medians were 1.018 and 1.016 times the baseline in that sample.
+The bookkeeping and dense storage did not demonstrate a worthwhile gain; the
+overlay was discarded before implementing parallel support or focused proof
+and overflow tests. Overlay generator and raw samples:
+`/tmp/wago-inline-handoff-overlay.py` and `/tmp/wago-inline-handoff-148.jsonl`.
