@@ -132,20 +132,14 @@ type ctrlFrameMerge struct {
 	entryState   packedLocStates
 	loopSetStart uint32 // loop: modified-local range; other frames: first packed end site
 	loopSetMeta  uint32 // loop: count/known/counted-counter; other frames: second packed end site
-	extra        *ctrlFrameMergeExtra
+	extraIndex   uint32
 }
 
 type ctrlFrameMergeExtra struct {
 	ends      []uint32 // overflow after two inline packed forward-end sites
 	coldEdges []coldEdge
 	eh        *ctrlFrameEH
-}
-
-func (m *ctrlFrameMerge) ensureExtra() *ctrlFrameMergeExtra {
-	if m.extra == nil {
-		m.extra = new(ctrlFrameMergeExtra)
-	}
-	return m.extra
+	nextFree  uint32
 }
 
 // ctrlFrameRoots is allocated as a depth-parallel sidecar only when exact GC
@@ -484,14 +478,14 @@ type ctrlFrameEH struct {
 }
 
 func (f *fn) frameEH(fr *ctrlFrame) *ctrlFrameEH {
-	if cold := f.ctrlMerge(fr); cold != nil && cold.extra != nil {
-		return cold.extra.eh
+	if extra := f.ctrlExtra(fr); extra != nil {
+		return extra.eh
 	}
 	return nil
 }
 
 func (f *fn) ensureFrameEH(fr *ctrlFrame) *ctrlFrameEH {
-	cold := f.ensureCtrlMerge(fr).ensureExtra()
+	cold := f.ensureCtrlExtra(fr)
 	if cold.eh == nil {
 		cold.eh = new(ctrlFrameEH)
 	}
@@ -516,6 +510,32 @@ func (f *fn) ensureCtrlMerge(fr *ctrlFrame) *ctrlFrameMerge {
 	sc.ctrlMerges = append(sc.ctrlMerges, ctrlFrameMerge{})
 	fr.mergeIndex = uint32(len(sc.ctrlMerges))
 	return &sc.ctrlMerges[fr.mergeIndex-1]
+}
+
+func (f *fn) ctrlExtra(fr *ctrlFrame) *ctrlFrameMergeExtra {
+	merge := f.ctrlMerge(fr)
+	if merge == nil || merge.extraIndex == 0 {
+		return nil
+	}
+	return &f.scratchState().ctrlExtras[merge.extraIndex-1]
+}
+
+func (f *fn) ensureCtrlExtra(fr *ctrlFrame) *ctrlFrameMergeExtra {
+	merge := f.ensureCtrlMerge(fr)
+	sc := f.scratchState()
+	if merge.extraIndex != 0 {
+		return &sc.ctrlExtras[merge.extraIndex-1]
+	}
+	if sc.ctrlExtraFree != 0 {
+		merge.extraIndex = sc.ctrlExtraFree
+		extra := &sc.ctrlExtras[merge.extraIndex-1]
+		sc.ctrlExtraFree = extra.nextFree
+		*extra = ctrlFrameMergeExtra{}
+	} else {
+		sc.ctrlExtras = append(sc.ctrlExtras, ctrlFrameMergeExtra{})
+		merge.extraIndex = uint32(len(sc.ctrlExtras))
+	}
+	return &sc.ctrlExtras[merge.extraIndex-1]
 }
 
 func (f *fn) ctrlRoots(fr *ctrlFrame) *ctrlFrameRoots {
@@ -543,12 +563,11 @@ func (f *fn) releaseCtrlMerge(fr *ctrlFrame) {
 	}
 	sc := f.scratchState()
 	merge := &sc.ctrlMerges[fr.mergeIndex-1]
-	extra := merge.extra
-	if extra != nil {
-		*extra = ctrlFrameMergeExtra{}
+	extraIndex := merge.extraIndex
+	if extraIndex != 0 {
+		sc.ctrlExtras[extraIndex-1] = ctrlFrameMergeExtra{}
 	}
-	*merge = ctrlFrameMerge{}
-	merge.extra = extra
+	*merge = ctrlFrameMerge{extraIndex: extraIndex}
 	if int(fr.mergeIndex) <= len(sc.ctrlRoots) {
 		sc.ctrlRoots[fr.mergeIndex-1] = ctrlFrameRoots{}
 	}
@@ -567,6 +586,10 @@ func (f *fn) pushCtrl(fr *ctrlFrame) {
 		case stale != 0 && stale != fr.mergeIndex:
 			sc := f.scratchState()
 			fresh := fr.mergeIndex
+			if extra := sc.ctrlMerges[stale-1].extraIndex; extra != 0 {
+				sc.ctrlExtras[extra-1] = ctrlFrameMergeExtra{nextFree: sc.ctrlExtraFree}
+				sc.ctrlExtraFree = extra
+			}
 			sc.ctrlMerges[stale-1] = sc.ctrlMerges[fresh-1]
 			sc.ctrlMerges[fresh-1] = ctrlFrameMerge{}
 			if int(fresh) <= len(sc.ctrlRoots) {
@@ -712,14 +735,14 @@ func (f *fn) appendFrameEnd(fr *ctrlFrame, site int, conditional bool) {
 		cold.loopSetMeta = packed
 		return
 	}
-	f.appendEndSite(&cold.ensureExtra().ends, packed)
+	f.appendEndSite(&f.ensureCtrlExtra(fr).ends, packed)
 }
 
 func (f *fn) frameEndSites(fr *ctrlFrame) (uint32, uint32, []uint32) {
 	if fr.kind != cfLoop {
 		if cold := f.ctrlMerge(fr); cold != nil {
-			if cold.extra != nil {
-				return cold.loopSetStart, cold.loopSetMeta, cold.extra.ends
+			if extra := f.ctrlExtra(fr); extra != nil {
+				return cold.loopSetStart, cold.loopSetMeta, extra.ends
 			}
 			return cold.loopSetStart, cold.loopSetMeta, nil
 		}
@@ -804,14 +827,14 @@ func loopSetsLocal(locals []uint16, index uint32) bool {
 }
 
 func (f *fn) frameColdEdges(fr *ctrlFrame) []coldEdge {
-	if cold := f.ctrlMerge(fr); cold != nil && cold.extra != nil {
-		return cold.extra.coldEdges
+	if extra := f.ctrlExtra(fr); extra != nil {
+		return extra.coldEdges
 	}
 	return nil
 }
 
 func (f *fn) appendFrameColdEdge(fr *ctrlFrame, edge coldEdge) {
-	cold := f.ensureCtrlMerge(fr).ensureExtra()
+	cold := f.ensureCtrlExtra(fr)
 	cold.coldEdges = append(cold.coldEdges, edge)
 }
 

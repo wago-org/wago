@@ -807,6 +807,8 @@ type scratch struct {
 	retSiteHead             uint32 // word index+1; links live in unresolved B immediates
 	ctrl                    []ctrlFrame
 	ctrlMerges              []ctrlFrameMerge
+	ctrlExtras              []ctrlFrameMergeExtra
+	ctrlExtraFree           uint32
 	ctrlRoots               []ctrlFrameRoots
 	functionResultTypeArena [maxScratchFunctionResults]machineType
 	trapSites               [trapAtomicUnaligned + 1][]trapSite
@@ -837,6 +839,8 @@ type scratch struct {
 	controlScratchDiscarded int
 	controlMergePeak        int
 	controlMergeDiscarded   int
+	controlExtraPeak        int
+	controlExtraDiscarded   int
 	controlRootsPeak        int
 	controlRootsDiscarded   int
 	adapterTemplate         adapterTemplateCache
@@ -1104,6 +1108,9 @@ func (sc *scratch) noteControlScratch() {
 	if capacity := cap(sc.ctrlMerges); capacity > sc.controlMergePeak {
 		sc.controlMergePeak = capacity
 	}
+	if capacity := cap(sc.ctrlExtras); capacity > sc.controlExtraPeak {
+		sc.controlExtraPeak = capacity
+	}
 	if capacity := cap(sc.ctrlRoots); capacity > sc.controlRootsPeak {
 		sc.controlRootsPeak = capacity
 	}
@@ -1122,6 +1129,10 @@ func (sc *scratch) finishControlWorker() {
 		sc.ctrlMerges = nil
 		sc.controlMergeDiscarded += capacity
 	}
+	clear(sc.ctrlExtras[:cap(sc.ctrlExtras)])
+	sc.controlExtraDiscarded += cap(sc.ctrlExtras)
+	sc.ctrlExtras = nil
+	sc.ctrlExtraFree = 0
 	if capacity := cap(sc.ctrlRoots); capacity != 0 {
 		clear(sc.ctrlRoots[:capacity])
 		sc.ctrlRoots = nil
@@ -1258,6 +1269,9 @@ func (sc *scratch) reset() {
 	sc.ctrl = sc.ctrl[:0]
 	sc.transient.loopSetLocals = sc.transient.loopSetLocals[:0]
 	clear(sc.ctrlMerges[:cap(sc.ctrlMerges)])
+	clear(sc.ctrlExtras[:cap(sc.ctrlExtras)])
+	sc.ctrlExtras = sc.ctrlExtras[:0]
+	sc.ctrlExtraFree = 0
 	clear(sc.ctrlRoots[:cap(sc.ctrlRoots)])
 	sc.ctrlRoots = sc.ctrlRoots[:0]
 	for i := range sc.trapSites {

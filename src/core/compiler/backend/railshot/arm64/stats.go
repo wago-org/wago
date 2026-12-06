@@ -276,15 +276,16 @@ func workerScratchStats(sc *scratch) shared.WorkerScratchStats {
 	_, retained := sc.stack.nodeMemory()
 	frameBytes := uint64(unsafe.Sizeof(ctrlFrame{}))
 	mergeBytes := uint64(unsafe.Sizeof(ctrlFrameMerge{}))
+	extraBytes := uint64(unsafe.Sizeof(ctrlFrameMergeExtra{}))
 	rootBytes := uint64(unsafe.Sizeof(ctrlFrameRoots{}))
 	return shared.WorkerScratchStats{
 		ScalarPeak: sc.scalar.Peak, ScalarRetained: sc.scalar.Memory(), ScalarDiscarded: sc.scalar.Discarded,
 		NodeReserved: sc.nodeScratchReserved, NodePeak: sc.nodeScratchPeak,
 		NodeRetained: retained, NodeDiscarded: sc.nodeScratchDiscarded,
 		ControlReserved:  uint64(sc.controlScratchReserved) * frameBytes,
-		ControlPeak:      uint64(sc.controlScratchPeak)*frameBytes + uint64(sc.controlMergePeak)*mergeBytes + uint64(sc.controlRootsPeak)*rootBytes,
-		ControlRetained:  uint64(cap(sc.ctrl))*frameBytes + uint64(cap(sc.ctrlMerges))*mergeBytes + uint64(cap(sc.ctrlRoots))*rootBytes,
-		ControlDiscarded: uint64(sc.controlScratchDiscarded)*frameBytes + uint64(sc.controlMergeDiscarded)*mergeBytes + uint64(sc.controlRootsDiscarded)*rootBytes,
+		ControlPeak:      uint64(sc.controlScratchPeak)*frameBytes + uint64(sc.controlMergePeak)*mergeBytes + uint64(sc.controlExtraPeak)*extraBytes + uint64(sc.controlRootsPeak)*rootBytes,
+		ControlRetained:  uint64(cap(sc.ctrl))*frameBytes + uint64(cap(sc.ctrlMerges))*mergeBytes + uint64(cap(sc.ctrlExtras))*extraBytes + uint64(cap(sc.ctrlRoots))*rootBytes,
+		ControlDiscarded: uint64(sc.controlScratchDiscarded)*frameBytes + uint64(sc.controlMergeDiscarded)*mergeBytes + uint64(sc.controlExtraDiscarded)*extraBytes + uint64(sc.controlRootsDiscarded)*rootBytes,
 	}
 }
 

@@ -2299,3 +2299,48 @@ parity were not separately checked. The final version was discarded because
 its small compile changes were inconsistent. These runs used Go 1.27.1,
 `GOMAXPROCS=1`, one worker and the shared host lock. Raw samples:
 `/tmp/wago-fallthrough-scalar{,-repeat,-final,-final-repeat}-148.jsonl`.
+
+### Cohort-weighted profiles and pointer-free control merges
+
+A diagnostic compiled all 148 recorded artifacts repeatedly in one process,
+choosing per-artifact iteration counts inversely proportional to its earlier
+fresh-process median. The workload mix is only approximate: repeated compiles,
+GC, profiling overhead and the retained input set differ from cold processes.
+The Linux ARM64 profile had 2.82 seconds of samples: ARM64 `bodyLoop` was
+44.7% cumulative, finalization 11.7%, hint computation 8.5% and validation
+9.6%; these values overlap and are not additive. The Darwin profile was
+dominated by runtime scheduler and memory-system samples, so it is not used to
+assign equivalent compiler-stage percentages. Sources, plan and profiles are
+`/tmp/wago-weighted-profile.go`, `/tmp/wago-weighted-profile-plan.tsv`, and
+`/tmp/wago-weighted-profile{,-linux}.cpu`. The shared host lock covered both
+builds and captures; the Linux profile ran in Docker.
+
+ARM64 control-merge records now contain no pointers. Rare overflow ends, cold
+edges and exception state live in a sparse scratch sidecar whose indices are
+recycled when merge slots move. The sidecar capacity is included in control
+scratch statistics; separately allocated payloads remain outside that fixed-
+record accounting. A focused test covers recycling a moved slot without
+clobbering a live neighbor, and another guards the pointer-free record.
+
+Two 15-pair Darwin ARM64 fresh-process cohort captures of the final build
+against the preceding branch measured candidate/control geometric compile
+ratios of 0.9939 and 0.9941 and peak-RSS ratios of 0.9992 in both. In a
+separate 15-pair comparison against exact main
+`266b67c7b947b363c04802c3500a10646dd22984`, the geometric ratios were 0.9865
+compile and 1.0025 peak RSS; mean workload-median peak RSS was 6.912 and
+6.929 MiB respectively. These modest, noisy changes fall short of the goal.
+All 148 native image hashes matched main; another comparison matched the
+preceding branch for those artifacts and two giant synthetic modules.
+
+Both adapters passed all 148 exact execution oracles in five paired launches
+of nine timed samples. Candidate/main execution time ratios averaged 1.0122
+geometrically and 1.0181 arithmetically; small-call timing was particularly
+noisy. Repeating 14 initially slow workloads for 30 launches of 30 samples
+gave confidence intervals containing parity for each, including tiny add and
+`many_funcs`. This does not prove parity for every workload or all metadata.
+ARM64 backend and public runtime suites, full backend register-check tests,
+targeted race and diagnostics tests passed. TinyGo 0.41.1 with Go 1.25.8 built
+and compiled the tiny fixture. The shared lock covered tests and captures. Raw
+samples are `/tmp/wago-pointerfree-final{,-repeat,-v-main}-148.jsonl`; execution
+captures are `/tmp/wago-pointerfree-v-main-exec/` and
+`/tmp/wago-pointerfree-v-main-outliers/`.
