@@ -927,3 +927,17 @@ cohort samples measured 0.36% higher compile and 0.33% higher peak-RSS geometric
 means, with matching native code sizes. The additional unsafe representation
 was discarded before native-image and broader portability qualification. Raw
 evidence is `wago-validator-view-148.jsonl` and `wago-validator-view.pprof`.
+
+A fresh-process Darwin ARM64 diagnostic timed `prepareIntervalEvents`, the
+later local-access scan used by regional register planning. Nine alternating
+pairs per artifact compared an instrumented build with the preceding branch,
+using `GOMAXPROCS=1` and one function worker. The scan ran in 6 of 148
+artifacts. Its per-workload median time divided by the uninstrumented median
+public compile time averaged 0.16% across the cohort; among the six active
+workloads it ranged from 2.3% to 5.1%. The instrumented/uninstrumented total
+compile geometric ratio was 1.042, so timer, printing and binary-layout
+perturbation limit precision. This is an attribution probe, not a strict speedup
+ceiling: it indicates that fusing this particular scan cannot by itself move
+the cohort close to the 30% goal. Temporary instrumentation was removed. Raw
+samples and driver are `wago-interval-attribution-148.jsonl` and
+`wago-interval-attribution.py`.
