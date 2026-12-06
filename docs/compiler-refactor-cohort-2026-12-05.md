@@ -1792,3 +1792,18 @@ non-inlined helpers still cost 103 and 108, so it did not achieve the intended
 inlining and was discarded. Wasm and ARM64 backend tests passed before the
 helper annotation; the final transient variant was not benchmarked or
 qualified. Diagnostic logs: `/tmp/wago-inline-{ordinary,pgo,wasm,reader}.log`.
+
+### Inlined one-byte immediate path (discarded)
+
+An ARM64 lowering probe added an inlinable, bounds-checked one-byte unsigned
+immediate reader for `local.get`, `local.set`/`local.tee`, and the scalar
+memory alignment. Multi-byte and missing immediates continued through the
+existing full decoder. Wasm and ARM64 backend suites passed. Fifteen paired
+Darwin fresh-process samples across all 148 hash-verified artifacts, using the
+lean public-compile probe, Go 1.27.1, one function worker and `GOMAXPROCS=1`,
+measured candidate/control geometric ratios of 1.00002 for compile time and
+0.99990 for peak RSS; native sizes matched. The individual CoreMark, yyjson,
+and PCRE2 compile medians were approximately 1% faster, but that does not
+establish a broad benefit or byte/execution parity. The additional decoder path
+was discarded. The shared host lock covered build, tests and capture. Raw
+samples: `/tmp/wago-inline-reader-148.jsonl`.
