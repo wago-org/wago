@@ -1252,3 +1252,17 @@ compiles, which this fresh-process measurement does not assess. The mixed
 result does not justify changing the pooling policy; the overlay was not
 correctness-qualified. Raw samples and overlay are
 `/tmp/wago-no-decode-pool-148.jsonl` and `/tmp/wago-no-decode-pool.json`.
+
+### Combined native-pair inventory (rejected)
+
+An ARM64 finalizer prototype recorded branch-fold and adjacent store/load sites
+in one bounded inventory during the existing branch-target scan. It applied the
+existing rewrite checks to recorded sites and retained the original full scans
+on overflow. ARM64 backend and public API tests passed. Fifteen paired Darwin
+ARM64 fresh-process samples across 148 artifacts with Go 1.27.1, `GOMAXPROCS=1`
+and one worker measured candidate/current geometric ratios of 1.0164 for
+compile and 1.0074 for RSS. Arithmetic mean workload-median compile was 394.6
+versus 392.6 microseconds; native sizes matched. The inventory overhead was not
+justified, so the prototype was discarded before byte-image, overflow-specific
+and broader correctness qualification. Raw samples and patch:
+`/tmp/wago-combined-pairs-148.jsonl`, `/tmp/wago-combined-pairs.patch`.
