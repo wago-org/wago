@@ -15,9 +15,10 @@ parser.add_argument("--baseline", type=pathlib.Path, required=True)
 parser.add_argument("--candidate", type=pathlib.Path, required=True)
 parser.add_argument("--output", type=pathlib.Path, required=True)
 parser.add_argument("--pairs", type=int, default=12)
+parser.add_argument("--samples", type=int, default=1)
 args = parser.parse_args()
-if args.pairs < 1:
-    parser.error("--pairs must be positive")
+if args.pairs < 1 or args.samples < 1:
+    parser.error("--pairs and --samples must be positive")
 source = (args.corpus / "source-manifest.json").read_bytes()
 recorded = pathlib.Path(__file__).with_name("source-manifest.json").read_bytes()
 if source != recorded:
@@ -38,7 +39,7 @@ def digest(path):
 
 
 binaries = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
-metadata = {"source_manifest_sha256": hashlib.sha256(source).hexdigest(), "pairs": args.pairs,
+metadata = {"source_manifest_sha256": hashlib.sha256(source).hexdigest(), "pairs": args.pairs, "samples": args.samples,
             "binaries": {k: {"path": str(v), "sha256": digest(v)} for k, v in binaries.items()}}
 
 
@@ -60,17 +61,24 @@ def trial(role, w):
         compiled = send({"op": "compile", "path": paths[w["id"]]["artifact"]})
         instance = send({"op": "instantiate", "module_id": compiled["module_id"], "imports": w["imports"]})
         result = send({"op": "call", "instance_id": instance["instance_id"], "export": w["export"],
-                       "args": w["args"], "samples": 1, "warmup": 0, "repeat": 1})
+                       "args": w["args"], "samples": args.samples, "warmup": 0, "repeat": 1})
         if [str(v) for v in result["results"]] != w["expected"]:
             raise ValueError((role, w["id"], result["results"], w["expected"]))
         elapsed = time.monotonic_ns() - start
+        samples = result["samples_ns"]
+        if len(samples) != args.samples or any(v < 0 for v in samples) or samples[0] != result["first_ns"]:
+            raise ValueError((role, w["id"], "invalid sample list", samples))
+        # Match wasm.fyi's lifecycle estimate when multiple calls were sampled:
+        # subtract later call durations and do not go below the timed phases.
+        elapsed = max(elapsed - sum(samples[1:]),
+                      compiled["time_ns"] + instance["time_ns"] + result["first_ns"])
         send({"op": "quit"})
         if proc.wait(timeout=60) != 0:
             raise RuntimeError((role, w["id"], "adapter failed on exit"))
         return {"role": role, "id": w["id"], "sha256": w["sha256"],
                 "e2e_ns": elapsed, "compile_ns": compiled["time_ns"],
                 "instantiate_ns": instance["time_ns"], "first_call_ns": result["first_ns"],
-                "expected": w["expected"], "results": result["results"]}
+                "samples_ns": samples, "expected": w["expected"], "results": result["results"]}
     finally:
         if proc.poll() is None:
             proc.kill()

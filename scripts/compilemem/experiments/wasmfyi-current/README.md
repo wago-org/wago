@@ -94,3 +94,12 @@ host lock to build and run. `summarize-official-e2e.py` checks corpus identity,
 all expected results and complete role/pair receipts before computing median
 paired workload ratios. Run `python3 test_tools.py` for synthetic success and
 corruption checks of the benchmark tools.
+
+For multiple execution samples, pass `--samples N`. The runner records all
+adapter sample durations and checks the final result, matching the wasm.fyi
+adapter protocol. Its lifecycle estimate subtracts later sample durations and
+is clamped to at least compile + instantiate + first-call duration, as in the
+CLI. The summarizer reports the median of later samples as a steady diagnostic;
+it withholds aggregate steady ratios if any workload contains a zero-duration
+sample. These short samples can still be noisy, and checking the final result
+is not equivalent to verifying every intermediate invocation.

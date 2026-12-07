@@ -81,7 +81,7 @@ for line in sys.stdin:
     response = {'ok': True}
     if op == 'compile': response.update(module_id='m', time_ns=1)
     if op == 'instantiate': response.update(instance_id='i', time_ns=1)
-    if op == 'call': response.update(results=['9'], first_ns=1)
+    if op == 'call': response.update(results=['9'], first_ns=1, samples_ns=[1] * req['samples'])
     print(json.dumps(response), flush=True)
     if op == 'quit': break
 """)
@@ -89,7 +89,7 @@ for line in sys.stdin:
             output = root / "capture.jsonl"
             run = [sys.executable, str(root / "official-e2e.py"), "--corpus", str(root),
                    "--baseline", str(adapter), "--candidate", str(adapter),
-                   "--output", str(output), "--pairs", "2"]
+                   "--output", str(output), "--pairs", "2", "--samples", "3"]
             result = subprocess.run(run, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             summarize = [sys.executable, str(root / "summarize-official-e2e.py"), str(output)]
