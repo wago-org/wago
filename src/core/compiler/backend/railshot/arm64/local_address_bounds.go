@@ -25,98 +25,39 @@ func (f *fn) prepareLocalAddressBounds(body []byte) {
 	if !ok || memory.Limits.Addr64 || memory.Limits.Min == 0 {
 		return
 	}
-	var bounds [64]uint32
-	var invalid uint64
-	var aligned8 uint64
-	for i, typ := range f.localType {
-		if i < f.nParams || typ != mtI32 {
-			invalid |= uint64(1) << uint(i)
-		} else {
-			aligned8 |= uint64(1) << uint(i) // declared locals start at zero
-		}
-	}
-	allLocals := uint64(1)<<uint(f.nLocals) - 1
-	if invalid == allLocals && aligned8 == 0 {
+	proof := newLocalAddressProof(f.localType, f.nParams)
+	if proof.exhausted() {
 		return
 	}
-	type producer struct {
-		op       byte
-		bound    uint32
-		known    bool
-		aligned8 bool
-	}
-	var previous, beforePrevious producer
 	r := wasm.NewReader(body)
 	for r.HasNext() {
 		op, err := r.Byte()
 		if err != nil {
 			return
 		}
-		current := producer{op: op}
-		if op == 0x41 {
+		var immediate uint32
+		switch op {
+		case 0x41:
 			value, err := r.I32()
 			if err != nil {
 				return
 			}
-			current.bound, current.known = uint32(value), true
-			current.aligned8 = uint32(value)&7 == 0
-		} else if op != 0x21 && op != 0x22 && (op < 0x45 || op > 0xc4) {
-			if err := f.classifier.SkipImmediate(r, op); err != nil {
+			immediate = uint32(value)
+		case 0x21, 0x22:
+			immediate, err = r.U32()
+			if err != nil || int(immediate) >= f.nLocals {
+				return
+			}
+		default:
+			if (op < 0x45 || op > 0xc4) && f.classifier.SkipImmediate(r, op) != nil {
 				return
 			}
 		}
-		switch op {
-		case 0x71: // i32.and: the immediately preceding constant is the RHS.
-			if previous.op == 0x41 {
-				current.bound, current.known = previous.bound, true
-				current.aligned8 = previous.bound&7 == 0 || beforePrevious.aligned8
-			}
-		case 0x70: // i32.rem_u with a nonzero constant divisor.
-			if previous.op == 0x41 && previous.bound != 0 {
-				current.bound, current.known = previous.bound-1, true
-			}
-		case 0x74: // i32.shl: do not infer a wrapped upper bound.
-			if previous.op == 0x41 {
-				current.aligned8 = previous.bound&31 >= 3 || beforePrevious.aligned8
-			}
-			if previous.op == 0x41 && beforePrevious.known {
-				maximum := uint64(beforePrevious.bound) << (previous.bound & 31)
-				if maximum <= uint64(^uint32(0)) {
-					current.bound, current.known = uint32(maximum), true
-				}
-			}
-		case 0x6c: // multiplying by a multiple of eight clears the low three bits
-			current.aligned8 = previous.op == 0x41 && (previous.aligned8 || beforePrevious.aligned8)
-			if previous.op == 0x41 && beforePrevious.known {
-				maximum := uint64(beforePrevious.bound) * uint64(previous.bound)
-				if maximum <= uint64(^uint32(0)) {
-					current.bound, current.known = uint32(maximum), true
-				}
-			}
-		case 0x6a, 0x6b, 0x72, 0x73: // a known aligned producer and an aligned constant
-			current.aligned8 = previous.op == 0x41 && previous.aligned8 && beforePrevious.aligned8
-		case 0x21, 0x22: // local.set, local.tee
-			index, err := r.U32()
-			if err != nil || int(index) >= f.nLocals {
-				return
-			}
-			bit := uint64(1) << index
-			if !previous.aligned8 {
-				aligned8 &^= bit
-			}
-			if !previous.known {
-				invalid |= bit
-			} else if previous.bound > bounds[index] {
-				bounds[index] = previous.bound
-			}
-			// Both facts only weaken. Once every local is unknown and no
-			// alignment survives, the remaining source cannot restore a proof.
-			if invalid == allLocals && aligned8 == 0 {
-				return
-			}
+		if !proof.step(op, immediate) {
+			return
 		}
-		beforePrevious, previous = previous, current
 	}
+	aligned8, invalid, bounds := proof.aligned8, proof.invalid, proof.bounds
 	f.localAddressAligned8 = aligned8
 	useful := false
 	for i := 0; i < f.nLocals; i++ {
@@ -130,4 +71,94 @@ func (f *fn) prepareLocalAddressBounds(body []byte) {
 	if useful {
 		f.localAddressBounds = append([]uint32(nil), bounds[:f.nLocals]...)
 	}
+}
+
+// localAddressProof consumes decoded instructions in source order. Its two
+// producer slots deliberately describe adjacent instructions, not values on
+// the Wasm operand stack; unknown and intervening producers erase facts.
+// The same state can be fed by the hint walk once its lifetime and policy
+// gates are shared with the backend.
+type localAddressProof struct {
+	bounds                       [64]uint32
+	invalid, aligned8, allLocals uint64
+	previous, beforePrevious     localAddressProducer
+}
+
+type localAddressProducer struct {
+	op              byte
+	bound           uint32
+	known, aligned8 bool
+}
+
+func newLocalAddressProof(types []machineType, params int) localAddressProof {
+	var p localAddressProof
+	for i, typ := range types {
+		if i < params || typ != mtI32 {
+			p.invalid |= uint64(1) << uint(i)
+		} else {
+			p.aligned8 |= uint64(1) << uint(i)
+		}
+	}
+	p.allLocals = uint64(1)<<uint(len(types)) - 1
+	return p
+}
+
+func (p *localAddressProof) exhausted() bool {
+	return p.invalid == p.allLocals && p.aligned8 == 0
+}
+
+// step returns false when no proof can survive. immediate is the decoded
+// constant or local index for instructions that need it.
+func (p *localAddressProof) step(op byte, immediate uint32) bool {
+	previous, beforePrevious := p.previous, p.beforePrevious
+	current := localAddressProducer{op: op}
+	switch op {
+	case 0x41:
+		current.bound, current.known = immediate, true
+		current.aligned8 = immediate&7 == 0
+	case 0x71:
+		if previous.op == 0x41 {
+			current.bound, current.known = previous.bound, true
+			current.aligned8 = previous.bound&7 == 0 || beforePrevious.aligned8
+		}
+	case 0x70:
+		if previous.op == 0x41 && previous.bound != 0 {
+			current.bound, current.known = previous.bound-1, true
+		}
+	case 0x74:
+		if previous.op == 0x41 {
+			current.aligned8 = previous.bound&31 >= 3 || beforePrevious.aligned8
+		}
+		if previous.op == 0x41 && beforePrevious.known {
+			maximum := uint64(beforePrevious.bound) << (previous.bound & 31)
+			if maximum <= uint64(^uint32(0)) {
+				current.bound, current.known = uint32(maximum), true
+			}
+		}
+	case 0x6c:
+		current.aligned8 = previous.op == 0x41 && (previous.aligned8 || beforePrevious.aligned8)
+		if previous.op == 0x41 && beforePrevious.known {
+			maximum := uint64(beforePrevious.bound) * uint64(previous.bound)
+			if maximum <= uint64(^uint32(0)) {
+				current.bound, current.known = uint32(maximum), true
+			}
+		}
+	case 0x6a, 0x6b, 0x72, 0x73:
+		current.aligned8 = previous.op == 0x41 && previous.aligned8 && beforePrevious.aligned8
+	case 0x21, 0x22:
+		bit := uint64(1) << immediate
+		if !previous.aligned8 {
+			p.aligned8 &^= bit
+		}
+		if !previous.known {
+			p.invalid |= bit
+		} else if previous.bound > p.bounds[immediate] {
+			p.bounds[immediate] = previous.bound
+		}
+		if p.exhausted() {
+			return false
+		}
+	}
+	p.beforePrevious, p.previous = previous, current
+	return true
 }

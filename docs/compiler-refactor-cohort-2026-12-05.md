@@ -5222,3 +5222,26 @@ patch are `/tmp/wago-linear-workspace-173.jsonl`,
 `/tmp/wago-linear-workspace-audit.txt`, and `/tmp/wago-linear-workspace.patch`
 while available. The local inputs are reconstructed, not verified as the
 historical sealed bundle.
+
+## Decoded local-address proof state
+
+The ARM64 local-address bounds proof now consumes decoded opcode/immediate
+pairs through a function-local state object. The existing source walk still
+feeds that state; no scan has yet been removed. This is preparation for testing
+a handoff from an existing decoded walk, with the old path available until a
+handoff is qualified. The reducer keeps only adjacent-producer facts and
+invalidates bounds and alignment monotonically; a focused test covers
+alignment, a shifted bound, unknown writes and exhaustion.
+
+The backend, public runtime, register-check backend and focused codegen-stats
+tests passed. Native image hashes matched the preceding branch in all 346
+comparisons across the 173 reconstructed IDs with default and explicit bounds.
+Fifteen fresh-process pairs under explicit bounds, Go 1.27.1 on Darwin ARM64,
+one worker and the shared lock, gave candidate/control geometric ratios of
+1.0020 compile and 1.0017 peak RSS. This intermediate refactor does not
+establish a performance improvement. Host activity and executable layout limit
+precision; exact metadata, full execution timings, TinyGo, and historical
+artifact identity were not established. Captures and audit are
+`/tmp/wago-decoded-bounds-explicit-173.jsonl`,
+`/tmp/wago-decoded-bounds-explicit-audit.txt`, and
+`/tmp/wago-decoded-bounds-image-parity.json` while available.

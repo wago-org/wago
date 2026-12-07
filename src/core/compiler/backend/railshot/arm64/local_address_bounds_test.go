@@ -79,3 +79,30 @@ func TestLocalAddressBoundsAssignmentsArm64(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalAddressProofDecodedSteps(t *testing.T) {
+	p := newLocalAddressProof([]machineType{mtI32, mtI32, mtI32}, 1)
+	// local 1 receives (unknown & 63) << 3. Local 2 receives an unknown
+	// value and must remain unknown even after a later known assignment.
+	for _, step := range []struct {
+		op  byte
+		imm uint32
+	}{
+		{0x20, 0}, {0x41, 63}, {0x71, 0}, {0x41, 3}, {0x74, 0}, {0x21, 1},
+		{0x20, 0}, {0x21, 2}, {0x41, 8}, {0x21, 2},
+	} {
+		if !p.step(step.op, step.imm) {
+			t.Fatal("proof ended while local 1 remained known")
+		}
+	}
+	if p.bounds[1] != 504 || p.invalid&(1<<1) != 0 || p.aligned8&(1<<1) == 0 {
+		t.Fatalf("local 1: bounds=%d invalid=%x aligned=%x", p.bounds[1], p.invalid, p.aligned8)
+	}
+	if p.invalid&(1<<2) == 0 || p.aligned8&(1<<2) != 0 {
+		t.Fatalf("local 2 must remain unknown: invalid=%x aligned=%x", p.invalid, p.aligned8)
+	}
+	p.step(0x20, 0)
+	if p.step(0x21, 1) {
+		t.Fatal("all local proofs were invalidated")
+	}
+}
