@@ -4822,3 +4822,19 @@ was retained. The shared host lock covered build and capture. Raw samples are
 `/tmp/wago-import-capacity-173.jsonl`; the second generator and overlay are
 `/tmp/wago-import-capacity-fuse-gen.py` and
 `/tmp/wago-import-capacity-overlay.json`.
+
+## ARM64 paired constant emission probe (2026-12-06)
+
+An experimental encoder emitted the two move-wide instructions for a 32-bit
+constant with one buffer extension, preserving individual register-write events
+when `wago_regalloccheck` is enabled. The normal and register-check encoder
+tests passed. Against the unchanged production compiler (`ad8e51742`), 15
+alternating fresh-process pairs per workload across the 173 locally
+reconstructed inputs measured a 0.9967 compile-time geometric mean ratio and
+a 1.0024 mean peak RSS ratio. Native code sizes matched; full byte parity was
+not checked. The host was on AC power and running a busy virtual machine and
+desktop processes, so these small differences are not conclusive. This did not
+justify the extra encoder path, and the candidate was discarded. Raw samples
+and the host audit are `/tmp/wago-movepair-173.jsonl` and
+`/tmp/wago-movepair-audit.txt`.
+
