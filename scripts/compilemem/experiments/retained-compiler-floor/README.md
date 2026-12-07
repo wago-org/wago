@@ -39,3 +39,20 @@ then use `scripts/compilemem/compare-darwin.py` with the same manifest and
 `WAGO_MEASURE_FLOOR=1` for the pre-compile capture. Omit the variable for the
 full-compile capture. Use the machine's shared host lock for builds and
 measurements.
+
+## Optimization snapshot ablation
+
+A non-production overlay made `initializeOptimizationDefaults` a no-op and ran
+only the pre-compile mode. This intentionally breaks config snapshot semantics
+and must not be used for compilation. Against the branch floor binary above,
+15 alternating fresh-process pairs per ID measured mean workload-median peaks
+of 5,560,142 bytes normally and 5,473,961 bytes with the snapshot skipped
+(geometric ratio 0.98450). This roughly 84 KiB difference does not include
+the snapshot work that a real implementation would need before compilation.
+The changed executable layout and host activity affect the result, so it is
+not a strict bound on every possible implementation. It does not support
+prioritizing a semantic change to the optimization snapshot as a route to the
+remaining RSS goal. The shared host lock covered the build and measurement;
+the overlay, samples and audit are `/tmp/wago-floor-no-defaults.json`,
+`/tmp/wago-floor-no-defaults.go`, `/tmp/wago-floor-no-defaults-173.jsonl`,
+and `/tmp/wago-floor-no-defaults-audit.txt`.
