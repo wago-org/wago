@@ -579,7 +579,8 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 			PreparedIsolatedTables: lazyState.preparedIsolatedTables(),
 		}
 	} else {
-		cm, err = railshotCompileValidatedModuleWith(m, compileOptions, &validationAnalysis, validationFeatures)
+		railshotEnableStaging(&compileOptions)
+		cm, err = compileValidatedModuleEager(m, compileOptions, &validationAnalysis, validationFeatures)
 		if err != nil {
 			return nil, wrapContextError("compile", err)
 		}
@@ -895,4 +896,9 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		data.Bytes = wasmBytes[int(offset) : int(offset)+len(data.Bytes)]
 	}
 	return published, nil
+}
+
+//go:noinline
+func compileValidatedModuleEager(m *wasm.Module, options railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, features wasm.ValidationFeatures) (*railshotCompiledModule, error) {
+	return railshotCompileValidatedModuleWith(m, options, analysis, features)
 }

@@ -14,10 +14,8 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-// Call the same backend directly to avoid two nested forwarding wrappers
-// exceeding the ordinary Go inlining budget.
+// Call the backend directly with staging already configured on options so this
+// wrapper stays well below Go's inlining budget even inside conditional branches.
 func railshotCompileValidatedModuleWith(m *wasm.Module, options railshotCompileOptions, _ *wasm.ValidatedModuleAnalysis, _ wasm.ValidationFeatures) (*railshotCompiledModule, error) {
-	options.MapDeferredCode = compilerCodeStaging
-	options.MapOperandScratch = compilerCodeStaging
 	return railshot.CompileModuleWith(m, options)
 }

@@ -45,6 +45,8 @@ func railshotCompileValidatedModuleWith(m *wasm.Module, options railshotCompileO
 	return railshotCompileModuleWith(m, options)
 }
 
+func railshotEnableStaging(*railshotCompileOptions) {}
+
 func railshotCompileModuleWith(m *wasm.Module, opts railshotCompileOptions) (*railshotCompiledModule, error) {
 	if m == nil {
 		return railshot.CompileModuleWith(m, opts)
