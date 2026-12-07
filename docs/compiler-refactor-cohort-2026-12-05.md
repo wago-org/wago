@@ -4923,3 +4923,36 @@ shared lock covered build, tests and capture; raw samples and audit are
 `/tmp/wago-shape-expanded-173.jsonl` and
 `/tmp/wago-shape-expanded-audit.txt`.
 
+## Loop recipe prefix handoff (discarded)
+
+A serial ARM64 prototype collected the results and exact work charges of the
+integer-load and integer-word recipe prefix screens while an existing
+loop-local/call scan was already decoding that loop. A completed scan with a
+matching source offset could bypass a rejected prefix; incomplete scans,
+matching prefixes and changed offsets retained the original path. Each
+screen's eligibility and remaining work budget were still checked at its
+original position. This is bounded loop metadata, not an instruction IR.
+
+Focused tests covered rejected prefixes, immediate bytes, nested blocks, the
+24-op limit and near-exhausted or exhausted budgets. Backend and public
+runtime suites passed before the source-offset guard was added; focused tests
+passed again after it. Fifteen alternating fresh-process pairs over the 173
+locally reconstructed IDs measured candidate/control geometric ratios of
+1.0075 compile and 1.0072 peak RSS. Native sizes matched; exact image bytes,
+execution, all malformed inputs and feature profiles were not qualified. The
+prototype was discarded: bookkeeping did not pay for the avoided scans in
+this screen. Host activity and executable layout affect small differences.
+The shared lock covered builds, tests and capture. Patch, raw samples and
+audit are `/tmp/wago-loop-prefix-handoff.patch`,
+`/tmp/wago-loop-prefix-handoff-173.jsonl`, and
+`/tmp/wago-loop-prefix-handoff-audit.txt`.
+
+A refreshed Linux ARM64 weighted warm-compile profile of current source
+sampled 22.22 seconds over 148 workloads with one worker. `bodyLoop` was 53.9%
+cumulative, `emitPlainStep` 32.5%, `opBlock` 10.0%, and `finalizePeepholes`
+7.1%; these stacks overlap. The profile is a hotspot guide, not cold latency
+or RSS. It also avoids stale source-line mapping from a profile captured before
+compiler files moved. Build and profile used the shared lock separately. The
+binary and profile are `/tmp/wago-current-source-linux-profile` and
+`/tmp/wago-current-source-linux.cpu`.
+
