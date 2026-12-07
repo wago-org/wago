@@ -1,3 +1,10 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Wago authors and contributors
+
 from pathlib import Path
 import json
 p=Path(__file__).resolve().parents[4]/'src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_peephole.go';s=p.read_text()

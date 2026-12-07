@@ -1,3 +1,10 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Wago authors and contributors
+
 import os,subprocess
 artifact='/tmp/wago-reconstructed-materialized/artifacts/b1db87bef75ea124f339b6331951ae1406581add804b44f6b6ccf696d0c3674a.wasm'
 for mode in ('normal','random'):

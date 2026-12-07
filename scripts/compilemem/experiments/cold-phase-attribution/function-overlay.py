@@ -1,3 +1,10 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Wago authors and contributors
+
 import json,pathlib
 r=pathlib.Path.cwd();o=pathlib.Path('/tmp/wago-full-phase-overlay');d=json.loads((o/'overlay-backend.json').read_text())
 p=r/'src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_compile.go';q=o/'backend_compile.go';s=q.read_text()
