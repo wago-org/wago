@@ -6,6 +6,7 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--out", type=Path, default=Path("/tmp"))
+parser.add_argument("--precheck", action="store_true", help="peek for i32.const before calling the run helper")
 args = parser.parse_args()
 out = args.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
@@ -55,6 +56,9 @@ b='''		value.st.setGCRoot(f.gcFrameLocal(int(x)))
 		if allowRun { f.completeLocalConstAdd(r) }
 	case 0x21, 0x22: // local.set / local.tee
 '''
+if args.precheck:
+    b = b.replace("if allowRun { f.completeLocalConstAdd(r) }",
+                  "if allowRun { if next, ok := r.Peek(); ok && next == 0x41 { f.completeLocalConstAdd(r) } }")
 if s.count(a) != 1:
     raise ValueError("driver source no longer matches the expected shape")
 s = s.replace(a, b, 1)
