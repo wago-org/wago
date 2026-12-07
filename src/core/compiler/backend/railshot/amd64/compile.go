@@ -428,10 +428,11 @@ type fn struct {
 	pinned regMask
 
 	// Parallel XMM-register occupancy for float values (Phase 5).
-	fregUser [16]*elem
-	fpinned  regMask
-	fconsts  []floatConstReg
-	vconsts  []v128ConstReg // repeated v128.const values cached in reserved XMM regs
+	fregUser       [16]*elem
+	fpinned        regMask
+	fconsts        []floatConstReg
+	funcFConstBase int
+	vconsts        []v128ConstReg // repeated v128.const values cached in reserved XMM regs
 
 	maxSpill int // high-water number of operand spill slots used
 	// spillFloor reserves canonical destinations while pending values are

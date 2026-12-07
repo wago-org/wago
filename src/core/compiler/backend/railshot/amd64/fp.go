@@ -276,11 +276,31 @@ func (f *fn) floatConstReg(st storage) (Reg, bool) {
 // lowering starts. Constants discovered later cannot be cached persistently:
 // their first use may be inside one control-flow arm, while a later use is
 // reachable from another arm that never initialized the register.
-func (f *fn) preloadFloatConst(st storage) (Reg, bool) {
+const (
+	maxBaseFloatConsts     = 2
+	maxExtraLoopFConsts    = 6
+	extraFConstFreeReserve = 6
+)
+
+func (f *fn) freeFRegCount() int {
+	blocked := f.fpinned.union(f.fpinnedLocalMask).union(f.fconstMask()).union(f.v128ConstMask())
+	n := 0
+	for r := Reg(0); r < 16; r++ {
+		if !blocked.has(r) && f.fregUser[r] == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func (f *fn) preloadFloatConstWithLimit(st storage, limit, reserve int) (Reg, bool) {
 	if r, ok := f.floatConstReg(st); ok {
 		return r, true
 	}
-	if len(f.fconsts) >= 2 {
+	if len(f.fconsts) >= limit {
+		return regNone, false
+	}
+	if reserve > 0 && f.freeFRegCount() <= reserve {
 		return regNone, false
 	}
 	x := f.freeFReg(0)
@@ -293,6 +313,10 @@ func (f *fn) preloadFloatConst(st storage) (Reg, bool) {
 		f.checkImmutable(x, true, checkSize(st.typ))
 	}
 	return x, true
+}
+
+func (f *fn) preloadFloatConst(st storage) (Reg, bool) {
+	return f.preloadFloatConstWithLimit(st, maxBaseFloatConsts, 0)
 }
 
 func (f *fn) preloadFloatConsts(code []byte) {
@@ -308,6 +332,8 @@ func (f *fn) preloadFloatConsts(code []byte) {
 		if changed {
 			f.stats.peep("float-preload-ranked")
 		}
+		f.preloadExtraLoopFloatConsts(code)
+		f.funcFConstBase = len(f.fconsts)
 		return
 	}
 	r := wasm.NewReader(code)

@@ -416,6 +416,13 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 				}
 			}
 		}
+		if op == 0x22 {
+			if next, ok := r.Peek(); ok && next == 0x20 {
+				if f.tryFoldNewtonSqrt(r, written) {
+					break
+				}
+			}
+		}
 		fact := f.gcPendingReference
 		f.setLocal(r, written, op == 0x22) // localBase remaps an inlined callee's locals; 0 otherwise
 		f.storeGCLocalTypeFact(written, fact)

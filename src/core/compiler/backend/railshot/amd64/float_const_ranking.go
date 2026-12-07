@@ -100,3 +100,110 @@ func (f *fn) rankFloatConsts(code []byte) (choice [2]storage, count int, changed
 	changed = best != [2]int{0, 1}
 	return
 }
+
+// preloadExtraLoopFloatConsts hoists up to 4 additional repeated loop float
+// constants (slots 2..5) whenever ample free XMM registers remain.
+func (f *fn) preloadExtraLoopFloatConsts(code []byte) {
+	if len(f.fconsts) >= maxExtraLoopFConsts || f.freeFRegCount() <= extraFConstFreeReserve {
+		return
+	}
+	var cands [32]struct {
+		bits     int64
+		loopUses uint16
+		typ      machineType
+	}
+	n := 0
+	loopDepth := 0
+	var blockStack [64]bool
+	bDepth := 0
+	r := wasm.NewReader(code)
+	for r.HasNext() {
+		op, err := r.Byte()
+		if err != nil {
+			return
+		}
+		switch op {
+		case 0x02, 0x04:
+			if err := f.classifier.SkipImmediate(r, op); err != nil {
+				return
+			}
+			if bDepth < len(blockStack) {
+				blockStack[bDepth] = false
+				bDepth++
+			}
+		case 0x03:
+			if err := f.classifier.SkipImmediate(r, op); err != nil {
+				return
+			}
+			if bDepth < len(blockStack) {
+				blockStack[bDepth] = true
+				bDepth++
+			}
+			loopDepth++
+		case 0x0b:
+			if bDepth > 0 {
+				bDepth--
+				if blockStack[bDepth] && loopDepth > 0 {
+					loopDepth--
+				}
+			}
+		case 0x43, 0x44:
+			var typ machineType
+			var bits int64
+			if op == 0x43 {
+				v, err := r.LEU32()
+				if err != nil {
+					return
+				}
+				typ, bits = mtF32, int64(v)
+			} else {
+				v, err := r.LEU64()
+				if err != nil {
+					return
+				}
+				typ, bits = mtF64, int64(v)
+			}
+			if loopDepth == 0 || bits == 0 {
+				continue
+			}
+			st := storage{kind: stConst, typ: typ, cval: bits}
+			if _, ok := f.floatConstReg(st); ok {
+				continue
+			}
+			at := 0
+			for at < n && (cands[at].typ != typ || cands[at].bits != bits) {
+				at++
+			}
+			if at == n {
+				if n == len(cands) {
+					continue
+				}
+				cands[at].typ, cands[at].bits = typ, bits
+				n++
+			}
+			cands[at].loopUses++
+		default:
+			if err := f.classifier.SkipImmediate(r, op); err != nil {
+				return
+			}
+		}
+	}
+	for len(f.fconsts) < maxExtraLoopFConsts && f.freeFRegCount() > extraFConstFreeReserve {
+		best := -1
+		for i := 0; i < n; i++ {
+			if cands[i].loopUses >= 2 && (best < 0 || cands[i].loopUses > cands[best].loopUses) {
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		st := storage{kind: stConst, typ: cands[best].typ, cval: cands[best].bits}
+		cands[best].loopUses = 0
+		if _, ok := f.preloadFloatConstWithLimit(st, maxExtraLoopFConsts, extraFConstFreeReserve); ok {
+			f.stats.peep("fp-cache-extra-repeated")
+		} else {
+			break
+		}
+	}
+}

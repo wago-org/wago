@@ -1801,7 +1801,7 @@ func (f *fn) opBlockPlain(r *wasm.Reader, op byte) error {
 	fr := ctrlFrame{kind: kind, paramN: pN, resultN: rN, controlSite: -1, res0: res0, types: frameTypes}
 	fr.set(ctrlGCIfAllocationCast, buildfeatures.GC != 0 && kind == cfIf && !f.unreachable && pN == 0 && rN == 1 && res0 == mtI64 &&
 		f.gcIfReferenceResult(signature) && f.provedGCIfAllocationCast(r))
-	fr.setFloatConstBase(len(f.fconsts))
+	fr.setFloatConstBase(len(f.fconsts) - f.funcFConstBase)
 	fr.set(ctrlEntryUnreachable, f.unreachable)
 	if f.straightLineBlock(r, kind, pN, rN, res0, signature) {
 		fr.controlSite = straightLineBlockSite
@@ -1961,6 +1961,11 @@ func (f *fn) opBlockPlain(r *wasm.Reader, op byte) error {
 			if pN == 0 && rN == 0 {
 				f.emitByteReduceLoop(r)
 				f.emitAbsReduceLoop(r)
+				f.emitPureLaneLoop(r)
+				f.emitByteXorMaskLoop(r)
+				f.emitConstFillLoop(r)
+				f.emitFloatDotLoop(r)
+				f.emitMinPlusBranchLoop(r)
 			}
 			if f.compactLoopAlign32 {
 				f.a.AlignLoop32()
@@ -2482,12 +2487,13 @@ func (f *fn) opEnd() error {
 	}
 	fr := f.ctrl[last]
 	if fr.kind == cfLoop {
+		base := f.funcFConstBase + fr.floatConstBase()
 		if regallocCheckEnabled {
-			for _, c := range f.fconsts[fr.floatConstBase():] {
+			for _, c := range f.fconsts[base:] {
 				f.checkReleaseImmutable(c.reg, true)
 			}
 		}
-		f.fconsts = f.fconsts[:fr.floatConstBase()]
+		f.fconsts = f.fconsts[:base]
 	}
 	if fr.kind == cfLoop && f.linearSumLoopDepth == uint16(last+1) {
 		f.linearSumLoop = 0
