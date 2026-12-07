@@ -5013,3 +5013,17 @@ candidate also matched exact-main native image hashes in 352 comparisons:
 That image check used one worker; it does not establish complete metadata or
 execution parity. Its receipt is `/tmp/wago-node-budget-compact-image-parity.json`.
 
+A subsequent direct comparison of committed production source `71fca8bb1`
+against exact main `266b67c7b947b363c04802c3500a10646dd22984` used the same
+caller, Go 1.27.1 on Darwin ARM64, one worker, and 15 alternating fresh-process
+pairs for each of the 173 reconstructed IDs. Candidate/main geometric ratios
+were 0.8849 compile time and 0.9388 peak RSS; arithmetic means of the
+per-workload ratios were 0.8861 and 0.9389. Mean workload-median compile time
+was 416 versus 458 microseconds, and mean workload-median RSS was 6.53 versus
+6.95 MiB. The process-wall geometric ratio was 0.9956, including launcher,
+startup and other non-compile work. Native code sizes matched. Exact image
+hashes were separately checked as above; this capture does not measure guest
+execution. The machine had background activity and the inputs are locally
+reconstructed. Raw samples and audit are `/tmp/wago-node-budget-v-main-173.jsonl`
+and `/tmp/wago-node-budget-v-main-audit.txt`.
+
