@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 
@@ -31,5 +32,16 @@ func main() {
 			}
 		}
 	}
+	for _, input := range []uint32{0, 1, 0xffffffff} {
+		_, err := instance.Invoke("effect", uint64(input))
+		if err == nil {
+			panic("effect did not trap")
+		}
+		got := binary.LittleEndian.Uint32(instance.Memory().UnsafeBytes()[:4])
+		if want := input + 7; got != want {
+			panic(fmt.Sprintf("effect(%d) stored %d; want %d", input, got, want))
+		}
+	}
 	fmt.Println("512 signed-immediate cases passed")
+	fmt.Println("three trap-visible memory effects passed")
 }

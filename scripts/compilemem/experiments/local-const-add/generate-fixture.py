@@ -46,6 +46,13 @@ else:
         body = bytes([0, 0x41, 0, 0x28, 2, 0, 0x1a,
                       0x20, 0, 0x41, constant & 0x7f, 0x6a, 0x0b])
         bodies.append(uleb(len(body)) + body)
+    # Store the result of the same source-order sequence before trapping.
+    # The host checks that the store is visible despite the trap.
+    functions.append(b"\x00")
+    exports.append(b"\x06effect\x00" + uleb(128))
+    body = bytes([0, 0x41, 0, 0x20, 0, 0x41, 7, 0x6a,
+                  0x36, 2, 0, 0x00, 0x0b])
+    bodies.append(uleb(len(body)) + body)
 module = (b"\x00asm\x01\x00\x00\x00" + section(1, vector([function_type])) +
           section(3, vector(functions)) + section(5, vector([b"\x00\x01"])) +
           section(7, vector(exports)) + section(10, vector(bodies)))
