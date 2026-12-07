@@ -12,6 +12,8 @@ args = parser.parse_args()
 raw = (args.corpus / "source-manifest.json").read_bytes()
 if hashlib.sha256(raw).hexdigest() != (args.corpus / "source-manifest.sha256").read_text().strip():
     raise ValueError("source manifest hash mismatch")
+if raw != pathlib.Path(__file__).with_name("source-manifest.json").read_bytes():
+    raise ValueError("source manifest differs from the recorded snapshot")
 source = json.loads(raw)
 expected = {v["id"]: v for v in source["workloads"]}
 metadata = json.loads((args.capture / "metadata.json").read_text())
