@@ -48,7 +48,7 @@ func TestNativeImportVariantSourceArtifactAndCalls(t *testing.T) {
 					images := map[string][]byte{}
 					for _, mode := range []string{"0", "1"} {
 						t.Setenv("WAGO_ARM64_NATIVE_IMPORT_VARIANT", mode)
-						cfg := NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit)
+						cfg := NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false)
 						c, err := cfg.Compile(nativeImportVariantModule(pair))
 						if err != nil {
 							t.Fatal(err)

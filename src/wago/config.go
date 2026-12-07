@@ -326,7 +326,7 @@ func NewRuntimeConfig() *RuntimeConfig {
 		functionWorkers:      1,
 		nativeStackBytes:     DefaultNativeStackBytes,
 		independentInstances: true,
-		lazyCompilation:      os.Getenv("WAGO_LAZY_COMPILE") == "1",
+		lazyCompilation:      lazyCompilationSupported && os.Getenv("WAGO_LAZY_COMPILE") != "0",
 	}
 	config.initializeOptimizationDefaults()
 	return config

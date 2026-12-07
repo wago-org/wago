@@ -10,7 +10,7 @@ func TestNativeCodeLimitIsOneFinalModuleBudget(t *testing.T) {
 	source := benchImportedModule(64, 8)
 	for _, workers := range []int{1, 4} {
 		t.Run(fmt.Sprint(workers), func(t *testing.T) {
-			cfg := NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithFunctionWorkers(workers)
+			cfg := NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithFunctionWorkers(workers).WithLazyCompilation(false)
 			baseline, err := Compile(cfg, source)
 			if err != nil {
 				t.Fatal(err)

@@ -64,7 +64,7 @@ func TestNativeImportVariantTrap(t *testing.T) {
 	var images [2][]byte
 	for mode, flag := range []string{"0", "1"} {
 		t.Setenv("WAGO_ARM64_NATIVE_IMPORT_VARIANT", flag)
-		c, err := NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).Compile(module)
+		c, err := NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false).Compile(module)
 		if err != nil {
 			t.Fatal(err)
 		}

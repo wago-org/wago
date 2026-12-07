@@ -83,6 +83,10 @@ func (a *JITArena) allocSlabLocked(minBytes int) (*jitSlab, error) {
 	if err != nil {
 		return nil, fmt.Errorf("jit: map MAP_JIT arena (%d bytes): %w", size, err)
 	}
+	if err := registerExecutableCode(mem); err != nil {
+		_ = munmap(mem)
+		return nil, fmt.Errorf("jit: register MAP_JIT arena: %w", err)
+	}
 	a.slabs = append(a.slabs, jitSlab{mem: mem})
 	return &a.slabs[len(a.slabs)-1], nil
 }
@@ -255,6 +259,7 @@ func (a *JITArena) Close() error {
 	a.closed = true
 	var firstErr error
 	for i := range a.slabs {
+		unregisterExecutableCode(a.slabs[i].mem)
 		if err := munmap(a.slabs[i].mem); err != nil && firstErr == nil {
 			firstErr = err
 		}

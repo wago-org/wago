@@ -979,6 +979,11 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 				if ex.localIdx < 0 || ex.localIdx >= len(ex.inst.c.Entry) {
 					return nil, fmt.Errorf("cross-instance import %q references an unavailable function", displayKey)
 				}
+				if ex.inst.c.isLazy() {
+					if err := ex.inst.c.ensureLazyCompiled(ex.localIdx); err != nil {
+						return nil, err
+					}
+				}
 				binary.LittleEndian.PutUint64(dispatch[off+runtime.ImportDispatchCodePtrOffset:], uint64(ex.inst.base)+uint64(ex.inst.c.Entry[ex.localIdx]))
 				binary.LittleEndian.PutUint64(dispatch[off+runtime.ImportDispatchHomeLinMemOffset:], uint64(ex.inst.jm.LinMemBase()))
 				binary.LittleEndian.PutUint64(dispatch[off+runtime.ImportDispatchTargetContextOffset:], uint64(ex.inst.nativeContext))
@@ -1180,6 +1185,11 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 					importRefEntries[fidx] = importReferenceEntry{address: addr, native: native, host: host}
 					code, home, kind = addr, selfLinMem, abi.FuncRefEntryLocalWrapper
 				} else if ex, ok := imports[c.functionImportBindingKey(fidx)].(*InstanceExport); ok && ex != nil && ex.inst != nil && ex.localIdx < len(ex.inst.c.Entry) {
+					if ex.inst.c.isLazy() {
+						if err := ex.inst.c.ensureLazyCompiled(ex.localIdx); err != nil {
+							return nil, err
+						}
+					}
 					code = uint64(ex.inst.base) + uint64(ex.inst.c.Entry[ex.localIdx])
 					home = uint64(ex.inst.jm.LinMemBase())
 					targetContext = uint64(ex.inst.nativeContext)
@@ -1349,6 +1359,11 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 					if fidx, ok := producer.funcrefDescriptorIndex(bits); ok {
 						li := fidx - producer.c.NumImports
 						if li >= 0 && li < len(producer.c.Entry) {
+							if producer.c.isLazy() {
+								if err := producer.c.ensureLazyCompiled(li); err != nil {
+									return err
+								}
+							}
 							taggedHome, ok := abi.TagFuncRefHome(uint64(producer.jm.LinMemBase()), abi.FuncRefEntryCrossInstanceWrapper)
 							if !ok {
 								return errors.New("funcref element global producer home collides with descriptor tags")

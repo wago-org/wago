@@ -132,12 +132,12 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.Module
 	for i := range m.Code {
 		totalBody += len(m.Code[i].BodyBytes)
 	}
-	// Reserve a single contiguous virtual MAP_JIT slab sized proportionally to
-	// the module so all functions fit within ARM64's ±128 MiB BL range while
-	// keeping XNU VM reservation overhead minimal for small modules.
-	slabBytes := totalBody*6 + 64<<10
-	if slabBytes < 64<<10 {
-		slabBytes = 64 << 10
+	// Reserve a single contiguous virtual MAP_JIT slab sized generously enough
+	// for EH/SIMD expansion while staying within ARM64's ±128 MiB BL range.
+	// Physical pages remain unfaulted (0 RSS) until written.
+	slabBytes := totalBody*16 + 1<<20
+	if slabBytes < 8<<20 {
+		slabBytes = 8 << 20
 	}
 	if slabBytes > 120<<20 {
 		slabBytes = 120 << 20
@@ -149,8 +149,8 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.Module
 	immTable := immutableTableHint{monomorphicTarget: -1}
 	if analysis != nil && analysis.ValidFor(m) &&
 		policy.EnabledOption(optImmutableTable) &&
-		m.ImportedTableCount() == 0 && len(m.Tables) == 1 && !moduleExportsTable(m) &&
-		analysis.Flags()&(wasm.ValidatedFuncUsesReferenceTypes|wasm.ValidatedFuncUsesTableGrow) == 0 {
+		m.ImportedTableCount() == 0 && m.ImportedFuncCount() == 0 && len(m.Tables) == 1 && !moduleExportsTable(m) &&
+		analysis.Flags()&(wasm.ValidatedFuncUsesReferenceTypes|wasm.ValidatedFuncUsesTableGrow|wasm.ValidatedFuncUsesBulkMemory) == 0 {
 		tableType, tableTyped := immutableLocalTableTypeWithPolicy(m, policy)
 		hint := immutableTableHint{
 			local:             true,
@@ -532,7 +532,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			internalOff:           internalOff,
 			directPrepared:        sc.directPrepared,
 			directPreparedLight:   sc.directPreparedLight,
-			directPreparedBounded: sc.directPreparedBounded && lc.importedFuncs == 0,
+			directPreparedBounded: sc.directPreparedBounded && lc.importedFuncs == 0 && len(rl) == 0 && !h.flags.has(hintHasNonDirectCall),
 		}
 		// 16-byte align each function inside the slab.
 		totalEmitBytes += (len(fnCode) + 15) &^ 15

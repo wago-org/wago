@@ -17,13 +17,13 @@ import (
 
 func TestCapturedOptimizationSelectionPreservesConfig(t *testing.T) {
 	const knob = "reg-abi"
-	before := NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit)
+	before := NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false)
 	enabled := before.optimizations[knob]
 	if !SetOptKnob(knob, !enabled) {
 		t.Fatalf("missing %q option", knob)
 	}
 	t.Cleanup(func() { SetOptKnob(knob, enabled) })
-	after := NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit)
+	after := NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false)
 
 	compile := func(cfg *RuntimeConfig) *Compiled {
 		t.Helper()

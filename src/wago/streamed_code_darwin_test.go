@@ -10,7 +10,10 @@ import (
 )
 
 func TestStreamedCodeActivation(t *testing.T) {
-	compiled := MustCompile(benchAddOneModule())
+	compiled, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), benchAddOneModule())
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer compiled.Close()
 	want := bytes.Clone(compiled.code)
 	staging, err := coreruntime.NewDeferredCompilerCodeBuffer(9<<20, 9<<20, 32, true)

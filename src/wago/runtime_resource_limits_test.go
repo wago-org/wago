@@ -335,7 +335,7 @@ func TestCompileByteAndNativeCodeQuotas(t *testing.T) {
 	if _, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithMaxModuleBytes(uint64(len(source)-1)), source); !errors.Is(err, ErrResourceLimit) {
 		t.Fatalf("module-byte quota error = %v, want resource limit", err)
 	}
-	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit), source)
+	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false), source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +353,7 @@ func TestCompileByteAndNativeCodeQuotas(t *testing.T) {
 		t.Fatalf("native-code quota error = %v, want resource limit", err)
 	}
 
-	compiled, err = Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit), source)
+	compiled, err = Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false), source)
 	if err != nil {
 		t.Fatal(err)
 	}

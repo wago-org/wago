@@ -42,7 +42,7 @@ func TestPreparedDirectARM64IgnoresUnusedModuleMemory(t *testing.T) {
 			wasmtest.Code([]byte{0x10, 0x01, 0x0b}),
 		)),
 	)
-	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit), module)
+	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false), module)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestPreparedDirectARM64IgnoresUnusedModuleMemory(t *testing.T) {
 }
 
 func TestPreparedDirectARM64CallIndirectAndTrapRecovery(t *testing.T) {
-	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit), callIndirectModule(2, 1, 2))
+	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false), callIndirectModule(2, 1, 2))
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -226,7 +226,7 @@ func TestPreparedDirectARM64ContinuationTrapRecovery(t *testing.T) {
 				wasmtest.Section(7, wasmtest.Vec(wasmtest.ExportEntry("div", 0, 0))),
 				wasmtest.Section(10, wasmtest.Vec(tc.code)),
 			)
-			compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit), module)
+			compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false), module)
 			if err != nil {
 				t.Fatalf("compile: %v", err)
 			}
@@ -266,7 +266,7 @@ func TestPreparedDirectARM64BoundedEntryRejectsLoop(t *testing.T) {
 			wasmtest.Code([]byte{0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b}),
 		)),
 	)
-	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit), module)
+	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false), module)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -286,7 +286,7 @@ func TestPreparedDirectARM64BoundedEntryRejectsRecursiveCallGraph(t *testing.T) 
 			wasmtest.Code([]byte{0x10, 0x00, 0x0b}),
 		)),
 	)
-	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit), module)
+	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false), module)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -307,7 +307,7 @@ func TestPreparedDirectARM64BoundedEntryRejectsInlinedCall(t *testing.T) {
 			wasmtest.Code([]byte{0x20, 0x00, 0x10, 0x00, 0x0b}),
 		)),
 	)
-	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit), module)
+	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false), module)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -395,7 +395,7 @@ func TestPreparedDirectARM64BoundedEntryAllowsFullRegisterSave(t *testing.T) {
 		wasmtest.Section(7, wasmtest.Vec(wasmtest.ExportEntry("f", 0, 0))),
 		wasmtest.Section(10, wasmtest.Vec(append(wasmtest.ULEB(uint32(len(body))), body...))),
 	)
-	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit), module)
+	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false), module)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}

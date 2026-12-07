@@ -79,7 +79,7 @@ func TestPublicCompileFixedMetadataPreservesCodeIdentity(t *testing.T) {
 
 func TestCompileDoesNotRetainSourceForLinking(t *testing.T) {
 	source := returningImportModule([]byte{0x60, 0x00, 0x01, 0x7f}, []byte{0x00, 0x10, 0x00, 0x0b})
-	compiled, err := Compile(nil, source)
+	compiled, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), source)
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
@@ -93,7 +93,7 @@ func TestCompileDoesNotRetainSourceForLinking(t *testing.T) {
 }
 
 func TestCompileDefersExecutableCodeUntilInstantiate(t *testing.T) {
-	compiled, err := Compile(NewRuntimeConfig().WithFunctionWorkers(1), benchAddOneModule())
+	compiled, err := Compile(NewRuntimeConfig().WithFunctionWorkers(1).WithLazyCompilation(false), benchAddOneModule())
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestCompileDefersExecutableCodeUntilInstantiate(t *testing.T) {
 }
 
 func TestSerialCompiledCloseBeforeInstantiateReleasesCodeImage(t *testing.T) {
-	compiled, err := Compile(NewRuntimeConfig().WithFunctionWorkers(1), benchAddOneModule())
+	compiled, err := Compile(NewRuntimeConfig().WithFunctionWorkers(1).WithLazyCompilation(false), benchAddOneModule())
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestSerialCompiledCloseBeforeInstantiateReleasesCodeImage(t *testing.T) {
 }
 
 func TestCompilerCloseBeforeInstantiateReleasesSnapshotCodeImage(t *testing.T) {
-	compiled, err := Compile(NewRuntimeConfig().WithFunctionWorkers(1), benchAddOneModule())
+	compiled, err := Compile(NewRuntimeConfig().WithFunctionWorkers(1).WithLazyCompilation(false), benchAddOneModule())
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestCompilerCloseBeforeInstantiateReleasesSnapshotCodeImage(t *testing.T) {
 }
 
 func TestCompiledCodeInspectionDoesNotExposeMutableStorage(t *testing.T) {
-	compiled, err := Compile(NewRuntimeConfig().WithFunctionWorkers(1), benchAddOneModule())
+	compiled, err := Compile(NewRuntimeConfig().WithFunctionWorkers(1).WithLazyCompilation(false), benchAddOneModule())
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}

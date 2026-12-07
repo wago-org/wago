@@ -43,7 +43,7 @@ func testDeferredCompilerStagingLifecycle(t *testing.T, vector bool) {
 		wasmtest.Section(10, wasmtest.Vec(codes...)),
 	)
 	for _, activate := range []bool{false, true} {
-		c, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithFunctionWorkers(1), bytes.Clone(module))
+		c, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithFunctionWorkers(1).WithLazyCompilation(false), bytes.Clone(module))
 		if err != nil {
 			t.Fatal(err)
 		}
