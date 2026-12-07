@@ -4838,3 +4838,18 @@ justify the extra encoder path, and the candidate was discarded. Raw samples
 and the host audit are `/tmp/wago-movepair-173.jsonl` and
 `/tmp/wago-movepair-audit.txt`.
 
+## Current-source lazy block-end state repeat
+
+The earlier lazy block-end state overlay was reapplied on current production
+source, retaining intervening loop-recipe facts. ARM64 backend, Wasm compiler,
+public runtime and register-check backend tests passed. Two independent
+30-pair fresh-process captures per workload across the 173 locally
+reconstructed IDs gave candidate/control compile geometric ratios of 0.9970
+and 1.0136, and peak-RSS geometric ratios of 1.0046 and 1.0050. Native image
+sizes matched. The earlier 148-input screens do not establish an improvement
+on the current code, so the candidate was discarded; exact images and
+execution were not requalified. The host had active background work. The
+shared lock covered build, tests and captures. Raw captures and audits are
+`/tmp/wago-lazy-end-current{,-repeat}-173.jsonl` and
+`/tmp/wago-lazy-end-current{,-repeat}-audit.txt`.
+
