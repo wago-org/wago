@@ -9,6 +9,8 @@
 
 package arm64
 
+import "github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+
 // Parameter assignments are private and cannot be observed by a trap. With one
 // trapping argument expression, destination-directed evaluation cannot reorder
 // observable failures. Prefix traps, multiple effects and guard-backed loads
@@ -31,6 +33,9 @@ func (f *fn) canDeferInlineTailTrap(index uint32) bool {
 	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
 		if e == start {
 			inside = true
+		}
+		if e.elemKind() == ekValue && e.st.kind == stMemRef && e.st.sourceMemoryAccess().Effects&shared.SourceMayTrap != 0 {
+			return false
 		}
 		if e.isDeferred() && e.deferredSourceEffects() != 0 {
 			if !isDivRem(e.deferredOp()) {

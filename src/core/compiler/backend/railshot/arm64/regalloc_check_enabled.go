@@ -32,6 +32,7 @@ type regallocFnState struct {
 	immutableFPMask     uint32
 	callPreservedGPMask uint32
 	deferredGPMask      uint32
+	liveMemoryRefs      map[nodeID]struct{}
 	readCheck           regallocReadMask
 	globalCellCheck     bool
 	terminalWrites      bool
@@ -363,13 +364,14 @@ func (f *fn) checkObserveGPWrites() {
 	})
 }
 
-// Use a spare storage metadata bit without enlarging ordinary stack nodes.
-// Popped nodes remain in the arena and keep this bit until consumed.
-const checkMemRefLive uint8 = 1 << 5
-
+// Keep diagnostic liveness outside operand metadata, which carries source
+// proofs in every build. Detached nodes remain live until consumed.
 func (f *fn) checkTrackMemRef(e *elem) {
 	if e.elemKind() == ekValue && e.st.kind == stMemRef {
-		e.st.meta |= checkMemRefLive
+		if f.liveMemoryRefs == nil {
+			f.liveMemoryRefs = make(map[nodeID]struct{})
+		}
+		f.liveMemoryRefs[f.s.id(e)] = struct{}{}
 		f.deferredGPMask |= uint32(1) << uint8(e.st.reg)
 		f.checkObserveGPWrites()
 	}
@@ -378,7 +380,9 @@ func (f *fn) checkTrackMemRef(e *elem) {
 // Retire only this load, before the instruction that reads its address. Other
 // loads can still borrow the same register and must retain their protection.
 func (f *fn) checkConsumeMemRef(e *elem) {
-	e.st.meta &^= checkMemRefLive
+	if f.liveMemoryRefs != nil {
+		delete(f.liveMemoryRefs, f.s.id(e))
+	}
 }
 
 // An earlier memory32 load already zero-extended this address. Repeating that
@@ -398,7 +402,10 @@ func (f *fn) checkDeferredGPWrites(mask uint32) {
 		chunk := *f.s.chunk(index)
 		for i := range chunk {
 			e := &chunk[i]
-			if e.elemKind() != ekValue || e.st.kind != stMemRef || e.st.meta&checkMemRefLive == 0 {
+			if e.elemKind() != ekValue || e.st.kind != stMemRef {
+				continue
+			}
+			if _, ok := f.liveMemoryRefs[shared.NewOperandID(index, i)]; !ok {
 				continue
 			}
 			bit := uint32(1) << uint8(e.st.reg)
@@ -518,6 +525,7 @@ func (f *fn) checkEndLifetimes() {
 	f.immutableGPMask = 0
 	f.immutableFPMask = 0
 	f.deferredGPMask = 0
+	clear(f.liveMemoryRefs)
 	f.readCheck = regallocReadMask{}
 	f.globalCellCheck, f.terminalWrites = false, false
 }

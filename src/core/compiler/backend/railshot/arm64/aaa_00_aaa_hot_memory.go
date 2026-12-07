@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
@@ -726,6 +725,9 @@ func (f *fn) memLoad(r *wasm.Reader, size int, signed, wide bool) error {
 	// so unlike x86 there is no r/m consumer, but deferring still lets the consumer
 	// pick the destination register and elide dead loads).
 	st := memRefStorage(ea, disp, size, signed, wide, borrow, aliasLocal)
+	if !f.guardMode {
+		st.markMemBoundsProven()
+	}
 	if uxtw {
 		st = st.withMemUXTW()
 	}

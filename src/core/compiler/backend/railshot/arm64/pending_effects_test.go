@@ -46,6 +46,33 @@ func TestDeferredNodeSourceEffects(t *testing.T) {
 	}
 }
 
+func TestDeferredMemoryReadCarriesBoundsProof(t *testing.T) {
+	for _, st := range []storage{
+		memRefStorage(X12, -8, 4, true, false, 3, 4).withMemUXTW(),
+		fmemRefStorage(X13, 12, true, -1, 5),
+	} {
+		before := st
+		if got := st.sourceMemoryAccess(); got.Effects != shared.SourceMemoryRead|shared.SourceMayTrap || got.Traps != shared.SourceBoundsTrap {
+			t.Fatalf("unproved read=%+v", got)
+		}
+		st.markMemBoundsProven()
+		if got := st.sourceMemoryAccess(); got.Effects != shared.SourceMemoryRead || got.Traps != 0 || got.RelativeOffset != int64(before.memDisp()) || got.Width != uint8(before.memSize()) {
+			t.Fatalf("proved read=%+v", got)
+		}
+		if st.memBorrow() != before.memBorrow() || st.memAliasLocal() != before.memAliasLocal() || st.memFlags() != before.memFlags() {
+			t.Fatalf("proof changed addressing: before=%+v after=%+v", before, st)
+		}
+	}
+	// Unknown bounds must force the read before the next observable effect,
+	// even if the function otherwise uses explicit bounds checks.
+	f := &fn{a: &encoder.Asm{}, s: newStack(), sc: newScratch()}
+	load := f.pushValue(memRefStorage(X12, 0, 4, false, false, -1, -1))
+	f.materializePendingTraps()
+	if load.st.kind != stReg {
+		t.Fatalf("unproved read remained deferred: %+v", load.st)
+	}
+}
+
 func TestPendingTrapsPreservePureAncestors(t *testing.T) {
 	f := &fn{a: &encoder.Asm{}, s: newStack(), sc: newScratch()}
 	f.pushValue(storage{kind: stLocalRef, typ: mtI32})
@@ -59,7 +86,9 @@ func TestPendingTrapsPreservePureAncestors(t *testing.T) {
 	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 3})
 	f.pushBinOp(opAdd, mtI32)
 	ancestor := f.s.back()
-	load := f.pushValue(memRefStorage(X12, 0, 4, false, false, -1, -1))
+	loadStorage := memRefStorage(X12, 0, 4, false, false, -1, -1)
+	loadStorage.markMemBoundsProven()
+	load := f.pushValue(loadStorage)
 	argument := f.pushValue(storage{kind: stSlot, typ: mtI32, aux: 0})
 	f.materializePendingTraps()
 	if !pure.isDeferred() || !ancestor.isDeferred() {

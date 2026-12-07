@@ -380,7 +380,8 @@ func (f *fn) materializePendingEffects(loads bool) {
 	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
 		if e.isDeferred() && e.deferredSourceEffects()&shared.SourceMayTrap != 0 {
 			f.materialize(e)
-		} else if loads && e.elemKind() == ekValue && e.st.kind == stMemRef {
+		} else if e.elemKind() == ekValue && e.st.kind == stMemRef &&
+			(loads || e.st.sourceMemoryAccess().Effects&shared.SourceMayTrap != 0) {
 			f.stats.addForcedLoad()
 			f.materializeByType(e)
 		}
@@ -402,15 +403,9 @@ func (f *fn) materializePendingLoadsBeforeStore(base Reg, baseLocal int, baseLoc
 		if e.elemKind() != ekValue || e.st.kind != stMemRef {
 			continue
 		}
-		load := shared.SourceMemoryAccess{RelativeOffset: int64(e.st.memDisp()), Width: uint8(e.st.memSize()),
-			Effects: shared.SourceMemoryRead | shared.SourceMayTrap, Traps: shared.SourceBoundsTrap}
-		// In explicit-bounds mode, the load's bounds check was emitted before
-		// it became deferred. Guard-backed loads retain their trap dependency.
-		if !f.guardMode {
-			load = load.WithProvenBounds()
-		}
+		load := e.st.sourceMemoryAccess()
 		sameBase := e.st.reg == base || baseLocalOK && e.st.memAliasLocal() == baseLocal
-		proof := shared.SourceReadMotionProof{SameBase: sameBase, ReadNonTrapping: !f.guardMode,
+		proof := shared.SourceReadMotionProof{SameBase: sameBase, ReadNonTrapping: load.Effects&shared.SourceMayTrap == 0,
 			UnsharedMemory: !f.threadedMemory0}
 		if shared.CanDelayScalarReadPastWrite(load, store, proof) {
 			f.stats.peep("alias-load-kept")

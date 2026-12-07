@@ -83,6 +83,24 @@ func (st storage) memUXTW() bool { return st.memFlags()&0x200 != 0 }
 
 func (st storage) memAliasLocal() int { return int(st.memFlags()>>10) - 1 }
 
+// The low metadata bits describe values; bit 5 is available on operand
+// storage (localDef uses its own separate epoch bits). It records only the
+// bounds proof for a deferred memory read, never the absence of a memory effect.
+const memBoundsProvenMeta = uint8(1 << 5)
+
+func (st *storage) markMemBoundsProven() { st.meta |= memBoundsProvenMeta }
+
+// sourceMemoryAccess is valid for an stMemRef, which currently always refers
+// to the unshared memory-zero path. Indexed/shared accesses are emitted eagerly.
+func (st storage) sourceMemoryAccess() shared.SourceMemoryAccess {
+	access := shared.SourceMemoryAccess{RelativeOffset: int64(st.memDisp()), Width: uint8(st.memSize()),
+		Effects: shared.SourceMemoryRead | shared.SourceMayTrap, Traps: shared.SourceBoundsTrap}
+	if st.meta&memBoundsProvenMeta != 0 {
+		access = access.WithProvenBounds()
+	}
+	return access
+}
+
 // memBorrow returns the local whose pinned register serves as this deferred
 // load's address, or -1 when the address register is owned.
 func (st storage) memBorrow() int { return shared.MemoryOperandBorrow(st.cval) }

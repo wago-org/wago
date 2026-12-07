@@ -15,7 +15,10 @@ func deferredAddressFunction(t *testing.T, wide bool, borrow int) (*fn, *elem) {
 	if wide {
 		size = 8
 	}
-	e := f.pushValue(memRefStorage(X12, 8, size, false, wide, borrow, borrow))
+	// This fixture models the explicit-bounds path after its check has run.
+	st := memRefStorage(X12, 8, size, false, wide, borrow, borrow)
+	st.markMemBoundsProven()
+	e := f.pushValue(st)
 	if borrow < 0 {
 		f.regUser[X12] = f.s.id(e)
 	} else {

@@ -1182,7 +1182,11 @@ func (f *fn) fload(r *wasm.Reader, f64 bool) error {
 		rangeExtent = f.loadRangeExtent(r, off, size)
 	}
 	ea, eaOwned, borrow, disp := f.memAddr(off, size, true, rangeExtent, f.guardMode)
-	f.pushValue(fmemRefStorage(ea, disp, f64, borrow, aliasLocal))
+	st := fmemRefStorage(ea, disp, f64, borrow, aliasLocal)
+	if !f.guardMode {
+		st.markMemBoundsProven()
+	}
+	f.pushValue(st)
 	if eaOwned {
 		f.regUser[ea] = f.s.head.prev
 	}

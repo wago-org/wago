@@ -9,6 +9,8 @@
 
 package arm64
 
+import "github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+
 func (f *fn) treeDiscardable(e *elem) bool {
 	if e == nil || e.elemKind() == ekSkip || e.elemKind() == ekBlock {
 		return false
@@ -21,9 +23,9 @@ func (f *fn) treeDiscardable(e *elem) bool {
 	if e.st.hasEHRoot() {
 		return false
 	}
-	// In guard mode the deferred load itself is the bounds trap. Explicit mode
-	// has already emitted the check, so an unconsumed load is side-effect free.
-	return e.st.kind != stMemRef || !f.guardMode
+	// An unconsumed read can be discarded only after its bounds trap has been
+	// discharged. The descriptor still retains the memory effect after proof.
+	return e.st.kind != stMemRef || e.st.sourceMemoryAccess().Effects&shared.SourceMayTrap == 0
 }
 
 // deferredOpDiscardable is deliberately a whitelist: adding a new deferred op
