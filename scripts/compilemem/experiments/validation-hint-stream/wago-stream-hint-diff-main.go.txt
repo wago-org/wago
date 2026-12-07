@@ -1,3 +1,0 @@
-package main
-import("fmt";"os";"github.com/wago-org/wago/src/core/compiler/wasm"; arm64 "github.com/wago-org/wago/src/core/compiler/backend/railshot/arm64")
-func main(){b,e:=os.ReadFile(os.Args[1]);if e!=nil{panic(e)};m,e:=wasm.DecodeModuleForValidationWithFeatures(b,wasm.ValidationFeatures{});if e!=nil{panic(e)};if e=arm64.PrototypeCheckStreamHints(m,"check");e!=nil{fmt.Fprintln(os.Stderr,e);os.Exit(1)};fmt.Println("ok")}
