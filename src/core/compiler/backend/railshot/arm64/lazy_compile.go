@@ -448,6 +448,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 
 	results := make([]lazyCompiledFunc, len(batch))
 	totalEmitBytes := 0
+	anyComplexBounded := false
 	n := len(lc.m.Code)
 	moduleHasTailCall := lc.analysis != nil && lc.analysis.ValidFor(lc.m) && lc.analysis.Flags()&wasm.ValidatedFuncHasTailCall != 0
 
@@ -614,6 +615,10 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			relocsCopy = make([]callReloc, len(rl))
 			copy(relocsCopy, rl)
 		}
+		isLeafBounded := sc.directPreparedBounded && lc.importedFuncs == 0 && len(rl) == 0 && !h.flags.has(hintHasNonDirectCall)
+		if sc.directPreparedBounded && !isLeafBounded && calleeHints != nil {
+			anyComplexBounded = true
+		}
 		results[bi] = lazyCompiledFunc{
 			localIdx:              fIdx,
 			code:                  fnCode,
@@ -621,10 +626,14 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			internalOff:           internalOff,
 			directPrepared:        sc.directPrepared,
 			directPreparedLight:   sc.directPreparedLight,
-			directPreparedBounded: sc.directPreparedBounded && lc.importedFuncs == 0 && len(rl) == 0 && !h.flags.has(hintHasNonDirectCall),
+			directPreparedBounded: isLeafBounded,
 		}
 		// 16-byte align each function inside the slab.
 		totalEmitBytes += (len(fnCode) + 15) &^ 15
+	}
+
+	if anyComplexBounded && lc.importedFuncs == 0 {
+		resolveBatchBoundedPreparedEntries(lc.m, lc.directPreparedBound, calleeHints, results, lc.immutableTable)
 	}
 
 	if totalEmitBytes == 0 {
@@ -843,4 +852,99 @@ func buildInlineTargetsForBatch(m *wasm.Module, allHints []funcHints, batch []in
 		data.slots[i] = uint32(len(data.targets))
 	}
 	return targets
+}
+
+// resolveBatchBoundedPreparedEntries mirrors resolveBoundedPreparedEntries over
+// a single lazy batch so bounded direct/call_indirect dispatchers (e.g.
+// immutable-table dispatchers) receive directPreparedBounded parity with eager
+// compilation without scanning dead functions.
+func resolveBatchBoundedPreparedEntries(m *wasm.Module, candidates []uint64, hints []funcHints, results []lazyCompiledFunc, table immutableTableHint) {
+	if len(candidates) == 0 || len(results) == 0 || len(hints) == 0 {
+		return
+	}
+	n := len(m.Code)
+	var tableTargets []uint64
+	var tableTargetsOK bool
+	for i := range results {
+		fIdx := results[i].localIdx
+		if directPreparedMarked(candidates, fIdx) && fIdx < len(hints) && hints[fIdx].flags.has(hintHasNonDirectCall) {
+			tableTargets, tableTargetsOK = immutablePreparedTableTargets(m, table)
+			break
+		}
+	}
+	safe := make([]uint64, len(candidates))
+	work := make([]uint16, n)
+	depth := make([]uint8, n)
+	for i := range results {
+		if results[i].directPreparedBounded {
+			fIdx := results[i].localIdx
+			bodyBytes := len(m.Code[fIdx].BodyBytes)
+			if bodyBytes > 0 && bodyBytes <= maxBoundedPreparedBodyBytes {
+				safe[fIdx>>6] |= uint64(1) << uint(fIdx&63)
+				work[fIdx] = uint16(bodyBytes)
+				depth[fIdx] = 1
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for i := range results {
+			fIdx := results[i].localIdx
+			if !directPreparedMarked(candidates, fIdx) || directPreparedMarked(safe, fIdx) || fIdx >= len(hints) {
+				continue
+			}
+			h := hints[fIdx]
+			if h.hasUnsupportedDynamicCall() || h.flags.has(hintHasLoop) {
+				continue
+			}
+			bodyBytes := len(m.Code[fIdx].BodyBytes)
+			if bodyBytes == 0 || bodyBytes > maxBoundedPreparedBodyBytes {
+				continue
+			}
+			candidateWork, candidateDepth := bodyBytes, 1
+			admit := true
+			for _, rl := range results[i].relocs {
+				target := int(rl.target)
+				if rl.target == invalidCallRelocField || target >= n || !directPreparedMarked(safe, target) {
+					admit = false
+					break
+				}
+				candidateWork += int(work[target])
+				candidateDepth = max(candidateDepth, int(depth[target])+1)
+			}
+			if !admit {
+				continue
+			}
+			if h.flags.has(hintHasNonDirectCall) {
+				if !tableTargetsOK {
+					continue
+				}
+				maxTargetWork, maxTargetDepth := 0, 0
+				for target := 0; target < n; target++ {
+					if !directPreparedMarked(tableTargets, target) {
+						continue
+					}
+					if !directPreparedMarked(safe, target) {
+						admit = false
+						break
+					}
+					maxTargetWork = max(maxTargetWork, int(work[target]))
+					maxTargetDepth = max(maxTargetDepth, int(depth[target]))
+				}
+				if !admit {
+					continue
+				}
+				candidateWork += maxTargetWork * (bodyBytes / 2)
+				candidateDepth = max(candidateDepth, maxTargetDepth+1)
+			}
+			if candidateWork > maxBoundedPreparedWorkBytes || candidateDepth > maxBoundedPreparedCallDepth {
+				continue
+			}
+			safe[fIdx>>6] |= uint64(1) << uint(fIdx&63)
+			work[fIdx] = uint16(candidateWork)
+			depth[fIdx] = uint8(candidateDepth)
+			results[i].directPreparedBounded = true
+			changed = true
+		}
+	}
 }
