@@ -5027,3 +5027,25 @@ execution. The machine had background activity and the inputs are locally
 reconstructed. Raw samples and audit are `/tmp/wago-node-budget-v-main-173.jsonl`
 and `/tmp/wago-node-budget-v-main-audit.txt`.
 
+## Validation memory-admission handoff (discarded)
+
+A prototype recorded explicit indexed memory operations during authoritative
+validation, allowing frontend admission to avoid rescanning ordinary memory
+bodies when the frontend disables multi-memory. It preserved the contextual
+scanner for explicit zero memargs, nonzero memory indices, memory64 and other
+incomplete cases. Focused tests covered scalar and SIMD memargs, restricted
+validation, memory size, fill and copy. Frontend, validator, ARM64 backend and
+public runtime suites passed; the focused tests were repeated after adding
+explicit SIMD and nonzero-index cases.
+
+This does not remove a scan from the default public path: its frontend already
+enables multi-memory, so the original admission gate already skips that scan.
+Fifteen paired fresh-process samples per 173 reconstructed IDs on Darwin
+ARM64, standard Go 1.27.1, one worker, gave candidate/control geometric ratios
+1.0017 for compile time and 1.0022 for peak RSS. Native sizes matched; native
+images and execution were not checked. Host activity included a busy VM and
+browser, so small differences are uncertain. The prototype was discarded.
+Patch, samples and audit: `/tmp/wago-indexed-memory-proof.patch`,
+`/tmp/wago-indexed-memory-proof-173.jsonl`, and
+`/tmp/wago-indexed-memory-proof-audit.txt`.
+
