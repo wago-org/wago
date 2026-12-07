@@ -56,6 +56,28 @@ class CorpusToolsTest(unittest.TestCase):
             self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
 
 
+
+    def test_opcode_census_skips_immediate_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            # The immediate 0x20 is not a local.get. The later sequence is real.
+            body = bytes([0, 0x41, 0x20, 0x1a, 0x20, 0, 0x41, 7, 0x6a, 0x1a, 0x0b])
+            section = bytes([1, len(body)]) + body
+            artifact = b"\x00asm\x01\x00\x00\x00" + bytes([10, len(section)]) + section
+            path = root / "fixture.wasm"
+            path.write_bytes(artifact)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps([{"id": "fixture", "artifact": str(path),
+                                              "sha256": hashlib.sha256(artifact).hexdigest()}]))
+            run = subprocess.run([sys.executable, str(HERE / "opcode-census.py"), str(manifest)],
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("local.get / one-byte i32.const / i32.add 1", run.stdout)
+            path.write_bytes(artifact + b"x")
+            self.assertNotEqual(subprocess.run([sys.executable, str(HERE / "opcode-census.py"), str(manifest)],
+                                               capture_output=True).returncode, 0)
+
+
     def test_official_lifecycle_requires_complete_receipts(self):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
