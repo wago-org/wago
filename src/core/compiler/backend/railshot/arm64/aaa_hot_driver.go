@@ -306,10 +306,65 @@ func (f *fn) trySelectOnFlags(cond *elem) bool {
 		return true
 	}
 	w := at.is64() || bt.is64()
+	gcRoot := (aRoot.elemKind() == ekValue && aRoot.st.hasGCRoot()) || (bRoot.elemKind() == ekValue && bRoot.st.hasGCRoot())
+
+	// Fast single-instruction conditional select specializations when both arms
+	// are pure constants {0, 1} / {0, -1}, or a local paired with its negation
+	// (CSNEG: abs) or +1 increment (CSINC).
+	if !gcRoot && aRoot.elemKind() == ekValue && bRoot.elemKind() == ekValue &&
+		aRoot.st.kind == stConst && bRoot.st.kind == stConst {
+		av, bv := aRoot.st.cval, bRoot.st.cval
+		if !w {
+			av = int64(int32(av))
+			bv = int64(int32(bv))
+		}
+		if (av == 1 && bv == 0) || (av == 0 && bv == 1) || (av == -1 && bv == 0) || (av == 0 && bv == -1) {
+			cc := f.condenseToFlags(cond)
+			dest := f.allocReg(0)
+			switch {
+			case av == 1 && bv == 0:
+				f.a.Csinc(dest, ZR, ZR, invertCond(cc), w)
+			case av == 0 && bv == 1:
+				f.a.Csinc(dest, ZR, ZR, cc, w)
+			case av == -1 && bv == 0:
+				f.a.Csinv(dest, ZR, ZR, invertCond(cc), w)
+			case av == 0 && bv == -1:
+				f.a.Csinv(dest, ZR, ZR, cc, w)
+			}
+			f.stats.peep("select-flags-csinc-csinv")
+			f.erase(bRoot)
+			f.erase(aRoot)
+			f.pushReg(dest, mtI32OrWide(w))
+			return true
+		}
+	}
+	if !gcRoot {
+		if locElem, negMode, incMode, ok := f.matchSelectUnaryLocal(aRoot, bRoot, w); ok {
+			srcReg := f.materialize(locElem)
+			f.pinned = f.pinned.add(srcReg)
+			cc := f.condenseToFlags(cond)
+			f.pinned = f.pinned.remove(srcReg)
+			switch {
+			case negMode == 1: // cond ? x : -x
+				f.a.Csneg(srcReg, srcReg, srcReg, cc, w)
+			case negMode == -1: // cond ? -x : x
+				f.a.Csneg(srcReg, srcReg, srcReg, invertCond(cc), w)
+			case incMode == 1: // cond ? x : x+1
+				f.a.Csinc(srcReg, srcReg, srcReg, cc, w)
+			case incMode == -1: // cond ? x+1 : x
+				f.a.Csinc(srcReg, srcReg, srcReg, invertCond(cc), w)
+			}
+			f.stats.peep("select-flags-csneg-csinc")
+			f.erase(bRoot)
+			f.erase(aRoot)
+			f.pushReg(srcReg, mtI32OrWide(w))
+			return true
+		}
+	}
+
 	// Materialize nonzero branches into owned registers BEFORE the compare: their
 	// loads clobber flags harmlessly (the CMP comes after and sets them cleanly), and
 	// they are pinned so condensing the compare's operands cannot spill them.
-	gcRoot := (aRoot.elemKind() == ekValue && aRoot.st.hasGCRoot()) || (bRoot.elemKind() == ekValue && bRoot.st.hasGCRoot())
 	aZero := f.opt(optSelectSourceRead) && aRoot.elemKind() == ekValue && aRoot.st.kind == stConst && aRoot.st.cval == 0
 	bZero := f.opt(optSelectSourceRead) && bRoot.elemKind() == ekValue && bRoot.st.kind == stConst && bRoot.st.cval == 0
 	if aZero == bZero {
@@ -351,4 +406,51 @@ func (f *fn) trySelectOnFlags(cond *elem) bool {
 	f.erase(aRoot)
 	f.pushReg(dest, mtI32OrWide(w)).st.setGCRoot(gcRoot)
 	return true
+}
+
+func sameLocalValue(a, b *elem) bool {
+	if a == nil || b == nil || a.elemKind() != ekValue || b.elemKind() != ekValue {
+		return false
+	}
+	ak, bk := a.st.kind, b.st.kind
+	if (ak != stLocalReg && ak != stLocalRef) || (bk != stLocalReg && bk != stLocalRef) {
+		return false
+	}
+	return a.st.aux == b.st.aux && a.st.typ == b.st.typ
+}
+
+// matchSelectUnaryLocal recognizes select(x, 0-x, cond), select(0-x, x, cond),
+// select(x, x+1, cond), and select(x+1, x, cond) for a local x so trySelectOnFlags
+// can emit a single CSNEG or CSINC without materializing the derived arm.
+func (f *fn) matchSelectUnaryLocal(aRoot, bRoot *elem, w bool) (loc *elem, negMode, incMode int, ok bool) {
+	wantType := mtI32OrWide(w)
+	checkNeg := func(plain, derived *elem) bool {
+		if !derived.isDeferred() || derived.deferredOp() != opSub || derived.st.typ != wantType {
+			return false
+		}
+		lhs, rhs := f.s.arg0(derived), f.s.arg1(derived)
+		return lhs != nil && lhs.elemKind() == ekValue && lhs.st.kind == stConst && lhs.st.cval == 0 && sameLocalValue(plain, rhs)
+	}
+	checkInc := func(plain, derived *elem) bool {
+		if !derived.isDeferred() || derived.deferredOp() != opAdd || derived.st.typ != wantType {
+			return false
+		}
+		lhs, rhs := f.s.arg0(derived), f.s.arg1(derived)
+		if lhs != nil && lhs.elemKind() == ekValue && lhs.st.kind == stConst && lhs.st.cval == 1 && sameLocalValue(plain, rhs) {
+			return true
+		}
+		return rhs != nil && rhs.elemKind() == ekValue && rhs.st.kind == stConst && rhs.st.cval == 1 && sameLocalValue(plain, lhs)
+	}
+	switch {
+	case checkNeg(aRoot, bRoot):
+		return aRoot, 1, 0, true
+	case checkNeg(bRoot, aRoot):
+		return bRoot, -1, 0, true
+	case checkInc(aRoot, bRoot):
+		return aRoot, 0, 1, true
+	case checkInc(bRoot, aRoot):
+		return bRoot, 0, -1, true
+	default:
+		return nil, 0, 0, false
+	}
 }

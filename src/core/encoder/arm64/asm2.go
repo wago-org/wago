@@ -1517,6 +1517,30 @@ func (a *Asm) Csel(rd, rn, rm Reg, c Cond, wide bool) {
 	}
 }
 
+// Csinc is Rd = cond ? Rn : Rm+1.
+func (a *Asm) Csinc(rd, rn, rm Reg, c Cond, wide bool) {
+	a.word(wbase(!wide, 0x1A800400, 0x9A800400) | r(rm)<<16 | uint32(c)<<12 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
+
+// Csinv is Rd = cond ? Rn : ~Rm.
+func (a *Asm) Csinv(rd, rn, rm Reg, c Cond, wide bool) {
+	a.word(wbase(!wide, 0x5A800000, 0xDA800000) | r(rm)<<16 | uint32(c)<<12 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
+
+// Csneg is Rd = cond ? Rn : -Rm.
+func (a *Asm) Csneg(rd, rn, rm Reg, c Cond, wide bool) {
+	a.word(wbase(!wide, 0x5A800400, 0xDA800400) | r(rm)<<16 | uint32(c)<<12 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
+
 // NeonMov16b copies a full 128-bit vector: MOV Vd.16b, Vn.16b (ORR Vd,Vn,Vn).
 func (a *Asm) NeonMov16b(dst, src Reg) {
 	if regallocCheckEnabled {
