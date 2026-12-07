@@ -5372,3 +5372,27 @@ compile improvement and the overlay was discarded. Samples and summary are
 `/tmp/wago-padded-operand-163.jsonl` and
 `/tmp/wago-padded-operand-163-summary.json` while available.
 
+## Shared ARM64 vector-recipe eligibility
+
+Commit `226873da384b422d38376ad7b425d156daaf17d9` evaluates common
+prerequisites once for seven loop-vector recipes, retaining recipe-specific
+checks and the existing position of byte reduction. ARM64 backend and public
+runtime tests, plus backend `wago_regalloccheck` and `wago_codegenstats`
+configurations, passed.
+
+On the local 163-contract snapshot, 30 and 60 paired fresh-process screens of
+the overlay gave candidate/current compile geometric ratios of 0.9911 and
+0.9946, with RSS ratios of 1.0005 and 1.0010. A separate 60-pair capture of the
+committed production source gave ratios of 0.9862 compile and 0.9985 RSS.
+The latter's mean workload-median RSS was 6.380 MiB for the previous branch
+and 6.370 MiB for the candidate. All native code byte counts matched; the
+production source additionally matched all 326 native images in default and
+explicit bounds modes. These comparisons use standard Go 1.27.1 on Darwin
+ARM64, `GOMAXPROCS=1` and one function worker. The shared lock covered tests,
+builds and captures. Background VM and desktop activity and binary layout
+limit the precision of these small changes; image equality is not an execution
+timing or metadata test. TinyGo and every feature profile have not been
+requalified. Captures, summaries and image receipt use the prefix
+`/tmp/wago-vector-production-163` and
+`/tmp/wago-vector-production-image-parity-163.json` while available.
+
