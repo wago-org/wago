@@ -104,7 +104,7 @@ func TestHostEventNativeReturnBoundary(t *testing.T) {
 	raw := hostEventBoundaryModule()
 	for _, deferred := range []bool{false, true} {
 		t.Run(fmt.Sprintf("deferred=%v", deferred), func(t *testing.T) {
-			c, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithFunctionWorkers(1), append([]byte(nil), raw...))
+			c, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithFunctionWorkers(1).WithLazyCompilation(false), append([]byte(nil), raw...))
 			if err != nil {
 				t.Fatal(err)
 			}
