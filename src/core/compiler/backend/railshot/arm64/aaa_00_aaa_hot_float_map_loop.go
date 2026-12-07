@@ -189,15 +189,8 @@ func (f *fn) inspectFloatMapLoop(source *wasm.Reader, p *floatMapPlan, integer b
 				a.offset = stores[i].Offset
 				p.addresses[stores[i].Address] = a
 			}
-			if p.normalizedInduction && !p.integer {
-				strided := false
-				for i := 0; i < n; i++ {
-					strided = strided || p.load(p.nodes[i].op) && p.addresses[i].stride > 1
-				}
-				if !strided {
-					return false
-				}
-			}
+			// Normalized induction supports dynamic limits and multiple byte-pointer
+			// inductions for both contiguous and strided floating-point maps.
 			var used [128]uint8
 			var storeMask uint8
 			var mark func(int)
@@ -254,7 +247,7 @@ func (f *fn) inspectFloatMapLoop(source *wasm.Reader, p *floatMapPlan, integer b
 }
 
 func (f *fn) emitFloatMapLoop(source *wasm.Reader) {
-	if len(f.intervalLast) != 0 {
+	if len(f.intervalLast) != 0 && (!integerMapIntervalsEnabled || !f.intervalControl || f.intervalActive != 0) {
 		return
 	}
 	if !f.hasFloatMapPrefix(source, false) {

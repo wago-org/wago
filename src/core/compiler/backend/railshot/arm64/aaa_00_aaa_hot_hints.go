@@ -369,6 +369,11 @@ func loopIntConstNeedsRegister(next byte, bits int64, typ uint8) bool {
 		return typ == 1 && !a64.LogicalImmediate32(uint32(bits))
 	case 0x83, 0x84, 0x85: // i64 and/or/xor logical immediate.
 		return typ == 2 && !a64.LogicalImmediate64(uint64(bits))
+	case 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+		0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a:
+		return bits < -0xfff || bits > 0xfff
+	case 0x36, 0x37:
+		return intConstWideMoveCost(bits, typ) >= 2
 	default:
 		return false
 	}

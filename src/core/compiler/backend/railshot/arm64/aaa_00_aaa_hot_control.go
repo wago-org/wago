@@ -1152,6 +1152,10 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 						f.emitFloatMapLoop(r)
 						f.emitIntegerLoadMap(r)
 						f.emitIntegerWordMap(r)
+						f.emitByteXorMaskLoop(r)
+						f.emitConstFillLoop(r)
+						f.emitFloatDotLoop(r)
+						f.emitMinPlusBranchLoop(r)
 						if !recipeFacts.complete || recipeFacts.signedShift {
 							f.emitAbsReduceLoop(r)
 						}

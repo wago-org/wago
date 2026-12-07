@@ -58,9 +58,10 @@ type floatConstReg struct {
 }
 
 const (
-	maxPreloadedFloatConsts    = 5
+	maxPreloadedFloatConsts    = 12
 	extraFloatConstMinUses     = 9
 	extraFloatConstFreeReserve = 10
+	loopFloatConstFreeReserve  = 12
 )
 
 // spillF evicts a V-resident float/vector value to a fresh frame slot.
@@ -214,6 +215,9 @@ func (f *fn) preloadFloatConsts(code []byte) {
 	// than rank an incomplete set. Ties retain bytecode order, also preserving the
 	// old choice for functions whose constants are all used equally often.
 	var cand [32]floatConstCandidate
+	var loopHeat [32]int
+	var ctrlIsLoop [64]bool
+	ctrlDepth, loopDepth := 0, 0
 	nCand := 0
 	r := wasm.NewReader(code)
 	for r.HasNext() {
@@ -224,6 +228,26 @@ func (f *fn) preloadFloatConsts(code []byte) {
 		var typ machineType
 		var bits int64
 		switch op {
+		case 0x02, 0x03, 0x04: // block, loop, if
+			if err := f.classifier.SkipImmediate(r, op); err != nil {
+				return
+			}
+			if ctrlDepth < len(ctrlIsLoop) {
+				ctrlIsLoop[ctrlDepth] = op == 0x03
+			}
+			ctrlDepth++
+			if op == 0x03 {
+				loopDepth++
+			}
+			continue
+		case 0x0b: // end
+			if ctrlDepth > 0 {
+				ctrlDepth--
+				if ctrlDepth < len(ctrlIsLoop) && ctrlIsLoop[ctrlDepth] {
+					loopDepth--
+				}
+			}
+			continue
 		case 0x43: // f32.const
 			v, err := r.LEU32()
 			if err != nil {
@@ -242,10 +266,19 @@ func (f *fn) preloadFloatConsts(code []byte) {
 			}
 			continue
 		}
+		heat := 0
+		if loopDepth > 0 {
+			d := loopDepth
+			if d > 4 {
+				d = 4
+			}
+			heat = 1 << uint(d-1)
+		}
 		found := false
 		for i := 0; i < nCand; i++ {
 			if cand[i].typ == typ && cand[i].bits == bits {
 				cand[i].n++
+				loopHeat[i] += heat
 				found = true
 				break
 			}
@@ -258,6 +291,7 @@ func (f *fn) preloadFloatConsts(code []byte) {
 				return
 			}
 			cand[nCand].typ, cand[nCand].bits, cand[nCand].n = typ, bits, 1
+			loopHeat[nCand] = heat
 			nCand++
 		}
 	}
@@ -311,8 +345,26 @@ func (f *fn) preloadFloatConsts(code []byte) {
 	available := -1
 	for len(f.fconsts) < maxPreloadedFloatConsts && len(f.fconsts) < nCand {
 		bestExtra := -1
+		bestScore := 0
 		for i := 0; i < nCand; i++ {
-			if cand[i].n < extraFloatConstMinUses {
+			score := 0
+			if loopHeat[i] > 0 {
+				// Prioritize literal-pool loop constants (which otherwise emit L1 loads)
+				// above FMOV-immediate constants.
+				bits := uint64(cand[i].bits)
+				if cand[i].typ == mtF32 {
+					bits = uint64(uint32(cand[i].bits))
+				}
+				cost := 4
+				if bits == 0 {
+					cost = 1
+				} else if _, ok := encodeFPImmediate(bits, cand[i].typ == mtF64); ok {
+					cost = 1
+				}
+				score = 1000 + loopHeat[i]*cost
+			} else if cand[i].n >= extraFloatConstMinUses {
+				score = cand[i].n
+			} else {
 				continue
 			}
 			selected := false
@@ -322,8 +374,9 @@ func (f *fn) preloadFloatConsts(code []byte) {
 					break
 				}
 			}
-			if !selected && (bestExtra < 0 || cand[i].n > cand[bestExtra].n) {
+			if !selected && (bestExtra < 0 || score > bestScore) {
 				bestExtra = i
+				bestScore = score
 			}
 		}
 		if bestExtra < 0 {
@@ -338,7 +391,11 @@ func (f *fn) preloadFloatConsts(code []byte) {
 				}
 			}
 		}
-		if available <= extraFloatConstFreeReserve {
+		reserve := extraFloatConstFreeReserve
+		if len(f.fconsts) >= 5 {
+			reserve = loopFloatConstFreeReserve
+		}
+		if available <= reserve {
 			break
 		}
 		f.preloadFloatConst(storage{kind: stConst, typ: cand[bestExtra].typ, cval: cand[bestExtra].bits})

@@ -22,7 +22,7 @@ func (f *fn) preloadScopedFloatConsts(source *wasm.Reader) {
 	}
 	scan := *source
 	start := scan.Offset()
-	var constants [2]storage
+	var constants [8]storage
 	n := 0
 	var imm wasm.InstructionImmediate
 	for scan.Offset()-start < 512 {

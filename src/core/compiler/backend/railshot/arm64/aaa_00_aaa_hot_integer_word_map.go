@@ -25,7 +25,7 @@ func (f *fn) hasIntegerWordMapPrefix(source *wasm.Reader) bool {
 			return false
 		}
 		switch op {
-		case 0x6c, 0x71, 0x72, 0x73, 0x74, 0x76:
+		case 0x6c, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76:
 			return true
 		case 0x20, 0x21, 0x22:
 			if _, err := r.U32(); err != nil {
@@ -33,6 +33,10 @@ func (f *fn) hasIntegerWordMapPrefix(source *wasm.Reader) bool {
 			}
 		case 0x41:
 			if _, err := r.I32(); err != nil {
+				return false
+			}
+		case 0x28:
+			if i < 2 || f.classifier.SkipScalarMemoryImmediate(&r) != nil {
 				return false
 			}
 		case 0x6a, 0x6b:
@@ -133,7 +137,7 @@ func (f *fn) scanIntegerWordMap(source *wasm.Reader, p *integerWordMapPlan) bool
 			if err != nil || !push(add(op, 0, 0, uint64(uint32(x)), pc)) {
 				return false
 			}
-		case 0x6a, 0x6b, 0x6c, 0x71, 0x72, 0x73, 0x74, 0x76, 0x47, 0x49:
+		case 0x6a, 0x6b, 0x6c, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x47, 0x49:
 			if depth < 2 {
 				return false
 			}
@@ -150,8 +154,18 @@ func (f *fn) scanIntegerWordMap(source *wasm.Reader, p *integerWordMapPlan) bool
 				return false
 			}
 			stack[depth-1] = x
-		case 0x36, 0x38, 0x39:
-			if op != 0x36 && !integerFloatMapEnabled {
+		case 0x28:
+			mem, offset, err := f.readMemArg(&r)
+			if err != nil || mem != 0 || offset > 1<<20 || depth == 0 {
+				return false
+			}
+			x := add(op, stack[depth-1], 0, offset, pc)
+			if x < 0 {
+				return false
+			}
+			stack[depth-1] = x
+		case 0x36, 0x38, 0x39, 0x3a, 0x3b:
+			if (op == 0x38 || op == 0x39) && !integerFloatMapEnabled {
 				return false
 			}
 			mem, offset, err := f.readMemArg(&r)
@@ -172,38 +186,77 @@ func (f *fn) scanIntegerWordMap(source *wasm.Reader, p *integerWordMapPlan) bool
 				return false
 			}
 			end, err := r.Byte()
-			if err != nil || end != 0x0b || r.Offset()-start > 512 {
+			if err != nil {
+				return false
+			}
+			if end == 0x0c {
+				// Trailing exit branch after br_if(0) is safe because the vector
+				// prefix always leaves >= 1 iteration for the original scalar loop.
+				if _, err := r.U32(); err != nil {
+					return false
+				}
+				end, err = r.Byte()
+				if err != nil {
+					return false
+				}
+			}
+			if end != 0x0b || r.Offset()-start > 512 {
 				return false
 			}
 			condition := p.nodes[stack[0]]
-			if condition.Op != 0x47 && condition.Op != 0x49 {
-				return false
-			}
 			p.proofLimit = integerWordMapWorkLimit - int(f.integerWordMapWork)
-			// Match the positive index update on either side of !=, but only
-			// on the left of the unsigned ordered comparison.
-			for _, cell := range p.locals[:p.localN] {
-				if !cell.Written {
-					continue
-				}
-				step, valid := p.increment(cell.Value, cell.Initial)
-				if !valid || step != uint32(p.storeN) {
-					continue
-				}
-				limit := condition.Right
-				if condition.Left != cell.Value {
-					if condition.Op != 0x47 || condition.Right != cell.Value {
+			if condition.Op == 0x47 || condition.Op == 0x49 {
+				// Match the positive index update on either side of !=, but only
+				// on the left of the unsigned ordered comparison.
+				for _, cell := range p.locals[:p.localN] {
+					if !cell.Written {
 						continue
 					}
-					limit = condition.Left
+					step, valid := p.increment(cell.Value, cell.Initial)
+					if !valid || step != uint32(p.storeN) {
+						continue
+					}
+					limit := condition.Right
+					if condition.Left != cell.Value {
+						if condition.Op != 0x47 || condition.Right != cell.Value {
+							continue
+						}
+						limit = condition.Left
+					}
+					p.index, p.limit = int(cell.Index), limit
+					if !p.invariantLeaf(limit) {
+						continue
+					}
+					if p.finish(entryRead) {
+						return true
+					}
 				}
-				p.index, p.limit = int(cell.Index), limit
-				if !p.invariantLeaf(limit) {
+				return false
+			}
+			// Negative pointer count-up-to-zero latch: ptr += elemBytes*storeN; br_if(ptr).
+			for _, ptrCell := range p.locals[:p.localN] {
+				if !ptrCell.Written || ptrCell.Value != stack[0] {
 					continue
 				}
-				if p.finish(entryRead) {
-					return true
+				ptrStep, valid := p.increment(ptrCell.Value, ptrCell.Initial)
+				if !valid || ptrStep != p.elementBytes()*uint32(p.storeN) {
+					continue
 				}
+				p.negZeroLatch = true
+				for _, idxCell := range p.locals[:p.localN] {
+					if !idxCell.Written {
+						continue
+					}
+					idxStep, ok := p.increment(idxCell.Value, idxCell.Initial)
+					if !ok || idxStep != uint32(p.storeN) {
+						continue
+					}
+					p.index = int(idxCell.Index)
+					if p.finishWithPointer(entryRead, int(ptrCell.Index)) {
+						return true
+					}
+				}
+				p.negZeroLatch = false
 			}
 			return false
 		default:
