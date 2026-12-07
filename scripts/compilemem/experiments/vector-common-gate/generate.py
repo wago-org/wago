@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Generate an experimental shared vector-recipe eligibility overlay."""
+import argparse
 import json
 import re
 from pathlib import Path
 
+parser = argparse.ArgumentParser()
+parser.add_argument("--out", type=Path, default=Path("/tmp/wago-vector-common-gate"))
+args = parser.parse_args()
 root = Path("src/core/compiler/backend/railshot/arm64")
-out = Path("/tmp/wago-vector-common-gate")
-out.mkdir(exist_ok=True)
+out = args.out.resolve()
+out.mkdir(parents=True, exist_ok=True)
 replacements = {}
 
 # Removing guards from the helpers is safe only while this remains their sole
