@@ -5299,3 +5299,26 @@ classification was discarded. The patch, raw samples and host audit are
 `/tmp/wago-condense-dispatch.patch`, `/tmp/wago-condense-dispatch-173.jsonl`,
 and `/tmp/wago-condense-dispatch-audit.txt` while available. The inputs are
 locally reconstructed and not verified as the historical sealed corpus.
+## wasm.fyi adapter lifecycle screen
+
+On the local 163-contract snapshot (source manifest SHA-256
+`8ce77137a33efb8c001bbe140d3794218fa18d9874738b6571155a933f013a44`),
+12 alternating fresh-process pairs per contract used the wasm.fyi Wago adapter
+to compile, instantiate and make one checked call. All results matched their
+oracles. The geometric and arithmetic means of the per-contract median paired
+candidate/main ratios were 1.0022 and 1.0024 respectively. The means of the
+per-contract median elapsed times were 2.573 ms for main and 2.577 ms for the
+branch. Timing includes adapter startup after process creation, file reading,
+JSON communication, compilation, instantiation and the first call. It does not
+measure steady execution independently or include process teardown.
+
+The largest observed paired median ratios were 1.0561 for document edit
+distance and 0.9508 for reverse complement; these are unconfirmed outliers.
+The host was on AC power, with a VM and desktop applications active, so this
+screen cannot establish a small performance difference or full execution
+parity. The shared lock covered the capture. Raw receipts, summary and host
+audit are `/tmp/wago-wasmfyi-official-e2e-163.jsonl`,
+`/tmp/wago-wasmfyi-official-e2e-163-summary.json`, and
+`/tmp/wago-wasmfyi-official-e2e-audit.txt` while available. This snapshot is
+local and is not asserted to be the published wasm.fyi corpus.
+
