@@ -5396,3 +5396,32 @@ requalified. Captures, summaries and image receipt use the prefix
 `/tmp/wago-vector-production-163` and
 `/tmp/wago-vector-production-image-parity-163.json` while available.
 
+## Direct main comparison after shared vector guard
+
+On the local 163-contract snapshot, exact main
+`266b67c7b947b363c04802c3500a10646dd22984` and branch production
+`226873da384b422d38376ad7b425d156daaf17d9` were measured with 60
+alternating fresh-process pairs per contract. Standard Go 1.27.1 on Darwin
+ARM64 used `GOMAXPROCS=1` and one function worker. Branch/main geometric and
+arithmetic means of workload-median compile ratios were 0.8780 and 0.8785;
+mean workload-median compile times were 207.4 and 183.1 microseconds. Mean
+workload-median process peak RSS was 6.847 and 6.369 MiB; the geometric RSS
+ratio was 0.9303. Native byte counts matched. This is compile-process peak RSS,
+not instantiation or guest RSS. The shared lock covered capture; the host was
+on AC with a VM and desktop activity. Captures and summary are
+`/tmp/wago-vector-production-vs-main-163.jsonl` and
+`/tmp/wago-vector-production-vs-main-163-summary.json` while available.
+
+A separate 12-pair-per-contract adapter lifecycle screen with ten call samples
+per launch passed the final result oracle in every run. Its branch/main
+geometric and arithmetic ratios were 1.0008 and 1.0012; mean workload-median
+estimates were 2.617 and 2.618 ms. The estimate includes process startup after
+creation, protocol, compilation, instantiation and first call, subtracts later
+timed calls, and is clamped to the measured phase sum. The adapter checks the
+last call result, not every intermediate invocation. Two workloads had
+zero-duration steady samples, so no complete steady mean is reported. The
+individual lifecycle outliers ranged from 0.9234 to 1.0927 and are unconfirmed.
+Host activity and short samples limit precision. Samples, summary and host
+audit use the prefix `/tmp/wago-vector-official-e2e-163` and
+`/tmp/wago-vector-official-e2e-audit.txt` while available.
+
