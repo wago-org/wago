@@ -2,6 +2,13 @@ func TestLocalConstAddRunFallbackAndRewind(t *testing.T) {
 	if profileEnabled || regallocCheckEnabled {
 		t.Skip("probe is disabled under instrumentation")
 	}
+	// The batched instructions bypass the outer driver's boundary checks.
+	// Fail closed if those opcodes acquire different control or forwarding rules.
+	for _, op := range []byte{0x41, 0x6a} {
+		if !frameForwardOpcode(op) || intervalRegionBoundary(op, false) || intervalRegionBoundary(op, true) {
+			t.Fatalf("opcode %#x is no longer safe across the batched boundary", op)
+		}
+	}
 	for _, tc := range []struct {
 		name     string
 		code     []byte
