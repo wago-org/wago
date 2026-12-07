@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Generate an experimental shared vector-recipe eligibility overlay."""
+import json
+from pathlib import Path
+
+root = Path("src/core/compiler/backend/railshot/arm64")
+out = Path("/tmp/wago-vector-common-gate")
+out.mkdir(exist_ok=True)
+replacements = {}
+
+
+def edit(name, old, new):
+    source = (root / name).resolve()
+    text = source.read_text()
+    if text.count(old) != 1:
+        raise ValueError(f"{name}: expected source shape changed")
+    target = out / name
+    target.write_text(text.replace(old, new, 1))
+    replacements[str(source)] = str(target)
+
+
+old = '''				if f.loopMemory {
+					f.emitMaxSumLoop(r)
+					f.emitByteReduceLoop(r)
+					f.emitDotLoop(r)
+					if !recipeFacts.complete || recipeFacts.loads >= 6 && recipeFacts.stores >= 2 {
+						f.emitMinPlusLoop(r)
+					}
+					f.emitFloatMapLoop(r)
+					f.emitIntegerLoadMap(r)
+					f.emitIntegerWordMap(r)
+					if !recipeFacts.complete || recipeFacts.signedShift {
+						f.emitAbsReduceLoop(r)
+					}
+				}
+'''
+new = '''				if f.loopMemory {
+					vectorRecipes := f.opt(optDotLoopVector) && !f.loopInterruptible() && !f.moduleEH &&
+						f.localBase == 0 && len(f.customInstructions) == 0 && !f.memoryAddr64(0) && !f.threadedMemory0
+					if vectorRecipes {
+						f.emitMaxSumLoop(r)
+					}
+					f.emitByteReduceLoop(r)
+					if vectorRecipes {
+						f.emitDotLoop(r)
+						if !recipeFacts.complete || recipeFacts.loads >= 6 && recipeFacts.stores >= 2 {
+							f.emitMinPlusLoop(r)
+						}
+						f.emitFloatMapLoop(r)
+						f.emitIntegerLoadMap(r)
+						f.emitIntegerWordMap(r)
+						if !recipeFacts.complete || recipeFacts.signedShift {
+							f.emitAbsReduceLoop(r)
+						}
+					}
+				}
+'''
+edit("aaa_00_aaa_hot_control.go", old, new)
+common = "f.loopInterruptible() || f.moduleEH || f.localBase != 0 || len(f.customInstructions) != 0 || "
+for name in ("aaa_00_aaa_hot_max_sum_loop_emit.go", "aaa_00_aaa_hot_minplus_loop.go",
+             "aaa_00_aaa_hot_float_map_loop.go", "aaa_00_aaa_hot_integer_load_map.go",
+             "aaa_00_aaa_hot_integer_word_map.go", "aaa_00_aaa_hot_abs_reduce_loop.go"):
+    source = (root / name).resolve()
+    text = source.read_text()
+    if text.count("!f.opt(optDotLoopVector) || ") != 1 or text.count(common) != 1 or text.count("f.memoryAddr64(0) || f.threadedMemory0") != 1:
+        raise ValueError(f"{name}: recipe guard changed")
+    text = text.replace("!f.opt(optDotLoopVector) || ", "", 1)
+    text = text.replace(common, "", 1)
+    text = text.replace("f.memoryAddr64(0) || f.threadedMemory0", "false", 1)
+    target = out / name
+    target.write_text(text)
+    replacements[str(source)] = str(target)
+name = "aaa_00_aaa_hot_dot_loop.go"
+source = (root / name).resolve()
+text = source.read_text()
+old = '''!f.opt(optDotLoopVector) || f.dotLoop != nil || f.usesCalls || f.loopInterruptible() || f.moduleEH ||
+		f.localBase != 0 || len(f.customInstructions) != 0 || len(f.intervalLast) != 0 ||
+		f.depth() != 0 || f.memoryAddr64(0) || f.threadedMemory0'''
+new = '''f.dotLoop != nil || f.usesCalls || len(f.intervalLast) != 0 || f.depth() != 0'''
+if text.count(old) != 1:
+    raise ValueError(f"{name}: recipe guard changed")
+target = out / name
+target.write_text(text.replace(old, new, 1))
+replacements[str(source)] = str(target)
+(out / "overlay.json").write_text(json.dumps({"Replace": replacements}) + "\n")
