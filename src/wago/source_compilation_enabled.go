@@ -871,6 +871,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	published, err := publishCompilerCompiled(compiled)
 	if err == nil && useLazy {
 		m.DropPostMetadataRetainedData()
+		lazyState.compactCode(wasmBytes)
 	}
 	if err != nil || staged == nil {
 		return published, err

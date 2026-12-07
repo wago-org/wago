@@ -39,6 +39,13 @@ func (s *compiledLazyState) preparedIsolatedTables() bool {
 	return s != nil && s.compiler != nil && s.compiler.PreparedIsolatedTables()
 }
 
+func (s *compiledLazyState) compactCode(wasmBytes []byte) {
+	if s == nil || s.compiler == nil {
+		return
+	}
+	s.compiler.CompactCode(wasmBytes)
+}
+
 func (s *compiledLazyState) trimAfterMetadata(m *wasm.Module) {
 	if s == nil || m == nil {
 		return

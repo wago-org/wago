@@ -371,3 +371,11 @@ func decodeLocalRun(r *reader, total *uint64) (LocalRun, error) {
 	*total += uint64(count)
 	return LocalRun{Count: count, Type: t}, nil
 }
+
+// DecodeLocals decodes a validated function's local-declaration prefix bytes.
+func DecodeLocals(b []byte) (Locals, error) {
+	var r reader
+	r.reset(b)
+	var lr compilerLocalRuns
+	return lr.decode(&r)
+}

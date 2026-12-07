@@ -21,6 +21,7 @@ func newCompiledLazyState(*wasm.Module, railshotCompileOptions, *wasm.ValidatedM
 
 func (*compiledLazyState) preparedIsolatedTables() bool { return false }
 
+func (*compiledLazyState) compactCode([]byte)             {}
 func (*compiledLazyState) trimAfterMetadata(*wasm.Module) {}
 func (*compiledLazyState) entrySlices() ([]int, []int)    { return nil, nil }
 func (*compiledLazyState) reserveBase() (uintptr, error)  { return 0, nil }

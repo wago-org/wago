@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -21,11 +22,20 @@ import (
 	coreruntime "github.com/wago-org/wago/src/core/runtime"
 )
 
+type compactLazyFunc struct {
+	bodyOff        uint32
+	bodyLen        uint32
+	localDeclBytes uint32
+}
+
 // LazyCompiler implements Railshot v2's per-function / reachable-subset lazy
 // compilation on top of off-heap Arena A (reclaimable scratch) and Arena B
 // (contiguous MAP_JIT incremental executable slab).
 type LazyCompiler struct {
 	m              *wasm.Module
+	numFuncs       int
+	wasmSource     []byte
+	compactCode    []compactLazyFunc
 	opts           CompileOptions
 	policy         CodegenPolicy
 	sidetable      *wasm.ModuleSidetable
@@ -140,11 +150,20 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.Module
 		totalBody += len(m.Code[i].BodyBytes)
 	}
 	// Reserve a single contiguous virtual MAP_JIT slab sized generously enough
-	// for EH/SIMD expansion while staying within ARM64's ±128 MiB BL range.
-	// Physical pages remain unfaulted (0 RSS) until written.
-	slabBytes := totalBody*16 + 1<<20
-	if slabBytes < 8<<20 {
-		slabBytes = 8 << 20
+	// for EH/SIMD/br_table expansion while staying within ARM64's ±128 MiB BL range.
+	// Physical pages remain unfaulted (0 RSS) until written; small non-EH
+	// modules use a 1 MiB virtual reservation to cut kernel VM-map overhead.
+	var slabBytes int
+	if totalBody < 16<<10 && m.TagCount() == 0 {
+		slabBytes = totalBody*16 + 256<<10
+		if slabBytes < 1<<20 {
+			slabBytes = 1 << 20
+		}
+	} else {
+		slabBytes = totalBody*16 + 1<<20
+		if slabBytes < 8<<20 {
+			slabBytes = 8 << 20
+		}
 	}
 	if slabBytes > 120<<20 {
 		slabBytes = 120 << 20
@@ -174,6 +193,7 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.Module
 	entry, internalEntry := shared.ModuleEntries(n)
 	return &LazyCompiler{
 		m:              m,
+		numFuncs:       n,
 		opts:           opts,
 		policy:         policy,
 		sidetable:      sidetable,
@@ -189,6 +209,75 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.Module
 		internalEntry:  internalEntry,
 		totalBodyBytes: totalBody,
 	}, nil
+}
+
+// CompactCode replaces pointer-rich m.Code ([]wasm.Func + LocalRuns) with a
+// pointer-free 12-byte-per-function offset table backed by wasmBytes, cutting
+// post-compile retained heap and GC pointer scanning on large modules.
+func (lc *LazyCompiler) CompactCode(wasmBytes []byte) {
+	if lc == nil || lc.m == nil || len(lc.m.Code) < 256 || len(wasmBytes) == 0 || uint64(len(wasmBytes)) > uint64(^uint32(0)) {
+		return
+	}
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	if lc.closed || lc.compactCode != nil || len(lc.m.Code) != lc.numFuncs {
+		return
+	}
+	basePtr := uintptr(unsafe.Pointer(unsafe.SliceData(wasmBytes)))
+	totalLen := uintptr(len(wasmBytes))
+	compact := make([]compactLazyFunc, lc.numFuncs)
+	for i := range lc.m.Code {
+		body := lc.m.Code[i].BodyBytes
+		decl := lc.m.Code[i].LocalDeclBytes
+		if len(body) == 0 {
+			return
+		}
+		off := uintptr(unsafe.Pointer(unsafe.SliceData(body))) - basePtr
+		if off > totalLen || uintptr(len(body)) > totalLen-off || uintptr(decl) > off {
+			return
+		}
+		compact[i] = compactLazyFunc{
+			bodyOff:        uint32(off),
+			bodyLen:        uint32(len(body)),
+			localDeclBytes: decl,
+		}
+	}
+	lc.compactCode = compact
+	lc.wasmSource = wasmBytes
+	lc.m.Code = nil
+}
+
+func (lc *LazyCompiler) bodyBytesLocked(fIdx int) []byte {
+	if lc.compactCode != nil {
+		c := lc.compactCode[fIdx]
+		return lc.wasmSource[c.bodyOff : c.bodyOff+c.bodyLen]
+	}
+	return lc.m.Code[fIdx].BodyBytes
+}
+
+func (lc *LazyCompiler) materializeBatchLocked(batch []int) error {
+	if lc.compactCode == nil {
+		return nil
+	}
+	if lc.m.Code == nil {
+		lc.m.Code = make([]wasm.Func, lc.numFuncs)
+	}
+	for _, fIdx := range batch {
+		if len(lc.m.Code[fIdx].BodyBytes) != 0 {
+			continue
+		}
+		c := lc.compactCode[fIdx]
+		locals, err := wasm.DecodeLocals(lc.wasmSource[c.bodyOff-c.localDeclBytes : c.bodyOff])
+		if err != nil {
+			return fmt.Errorf("arm64: lazy function %d locals: %w", fIdx, err)
+		}
+		lc.m.Code[fIdx] = wasm.Func{
+			Locals:         locals,
+			LocalDeclBytes: c.localDeclBytes,
+			BodyBytes:      lc.wasmSource[c.bodyOff : c.bodyOff+c.bodyLen],
+		}
+	}
+	return nil
 }
 
 // PreparedIsolatedTables reports whether table 0 is local, unexported, and
@@ -271,6 +360,9 @@ func (lc *LazyCompiler) EnsureReachable(roots ...int) (int, error) {
 	if lc.closed {
 		return 0, fmt.Errorf("arm64: lazy compiler closed")
 	}
+	if lc.compactCode != nil && lc.m.Code == nil {
+		lc.m.Code = make([]wasm.Func, lc.numFuncs)
+	}
 
 	if !lc.classifierReady {
 		lc.classifier = wasm.NewModuleInstructionClassifier(lc.m, true)
@@ -301,6 +393,9 @@ func (lc *LazyCompiler) EnsureReachable(roots ...int) (int, error) {
 	batch := lc.collectReachableUncompiledLocked(roots)
 	if len(batch) == 0 {
 		return 0, nil
+	}
+	if err := lc.materializeBatchLocked(batch); err != nil {
+		return 0, err
 	}
 
 	if err := lc.compileAndPublishBatchLocked(batch); err != nil {
@@ -335,7 +430,7 @@ func (lc *LazyCompiler) collectReachableUncompiledLocked(roots []int) []int {
 		if hasAnalysis && lc.analysis.Func(fIdx).Flags&callScanMask == 0 {
 			continue
 		}
-		body := lc.m.Code[fIdx].BodyBytes
+		body := lc.bodyBytesLocked(fIdx)
 		if len(body) == 0 {
 			continue
 		}
