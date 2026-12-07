@@ -5516,3 +5516,11 @@ handing it these records would not eliminate that walk. The shared host lock
 covered build and capture. Hash-checked per-contract data are in
 `/tmp/wago-branch-target-census-163.jsonl` while available.
 
+A follow-up classified the 758 branches without wrapper records: 677
+conditional branches, 49 compare-and-branch instructions, and 32 direct
+calls. No unconditional or test-bit branches were missing in this sample.
+The same instrumentation and exclusions apply; it does not determine the
+source of each missing record or imply that these counts generalize to other
+modules or configurations. Raw classified data are
+`/tmp/wago-branch-target-census-classes-163.jsonl` while available.
+
