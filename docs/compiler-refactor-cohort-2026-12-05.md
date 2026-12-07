@@ -4908,3 +4908,18 @@ shared host lock covered tests, build and captures. Raw samples and audits are
 `/tmp/wago-worker-resolve{,-repeat}-173.jsonl` and
 `/tmp/wago-worker-resolve{,-repeat}-audit.txt`.
 
+## Expanded binary selector shape gate (discarded)
+
+An ARM64 prototype checked once for a deferred binary operand and used that
+fact to bypass tree selectors that require one. It retained their ordering and
+the existing general lowering. ARM64 backend, public runtime and register-check
+backend suites passed. Fifteen alternating fresh-process pairs per workload
+across 173 reconstructed IDs measured candidate/control geometric ratios of
+0.9962 for compile time and 1.0025 for peak RSS. Native sizes matched; exact
+images, metadata, execution and other feature profiles were not requalified.
+Host activity and executable layout limit precision. This expanded gate was
+discarded rather than retaining extra hot-path checks on mixed evidence. The
+shared lock covered build, tests and capture; raw samples and audit are
+`/tmp/wago-shape-expanded-173.jsonl` and
+`/tmp/wago-shape-expanded-audit.txt`.
+
