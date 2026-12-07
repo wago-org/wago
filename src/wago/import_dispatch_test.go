@@ -60,7 +60,7 @@ func TestImportedModuleCodeIsBindingIndependent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if !c.dynamicImports || len(c.code) == 0 || len(c.Entry) == 0 {
+	if !c.dynamicImports || (!c.isLazy() && len(c.code) == 0) || len(c.Entry) == 0 {
 		t.Fatalf("imported module dynamic=%v code=%d entries=%d", c.dynamicImports, len(c.code), len(c.Entry))
 	}
 	stubs := testImports()

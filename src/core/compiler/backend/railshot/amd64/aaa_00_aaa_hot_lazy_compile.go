@@ -234,12 +234,12 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 	var slabBytes int
 	hasEH := m.TagCount() != 0 || (analysis != nil && analysis.ValidFor(m) && analysis.Flags()&wasm.ValidatedFuncUsesExceptionHandling != 0)
 	if totalBody < 16<<10 && !hasEH {
-		slabBytes = totalBody*20 + 256<<10
+		slabBytes = totalBody*20 + n*4096 + 256<<10
 		if slabBytes < 1<<20 {
 			slabBytes = 1 << 20
 		}
 	} else {
-		slabBytes = totalBody*20 + 2<<20
+		slabBytes = totalBody*20 + n*4096 + 2<<20
 		if slabBytes < 8<<20 {
 			slabBytes = 8 << 20
 		}

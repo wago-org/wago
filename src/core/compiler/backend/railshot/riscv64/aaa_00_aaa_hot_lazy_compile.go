@@ -227,14 +227,17 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 	for i := range m.Code {
 		totalBody += len(m.Code[i].BodyBytes)
 	}
+	// Reserve a contiguous virtual slab (0 physical RSS until faulted). Include
+	// one 4 KiB page per function so page-aligned incremental batches never
+	// exhaust the slab even when every export is invoked separately.
 	var slabBytes int
 	if totalBody < 16<<10 {
-		slabBytes = totalBody*24 + 64<<10
-		if slabBytes < 256<<10 {
-			slabBytes = 256 << 10
+		slabBytes = totalBody*24 + n*4096 + 256<<10
+		if slabBytes < 1<<20 {
+			slabBytes = 1 << 20
 		}
 	} else {
-		slabBytes = totalBody*24 + 1<<20
+		slabBytes = totalBody*24 + n*4096 + 1<<20
 		if slabBytes < 2<<20 {
 			slabBytes = 2 << 20
 		}

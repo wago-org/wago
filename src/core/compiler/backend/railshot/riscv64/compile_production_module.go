@@ -41,7 +41,7 @@ func AdmitProductionSourceWithFeatures(data []byte, hasEH, hasGC, hasRef bool) e
 	if hasEH && buildfeatures.ExceptionHandling != 0 && AdmitExceptionHandlingSource(data) {
 		return nil
 	}
-	if hasGC && buildfeatures.RISCV64CollectorFrameRoots && admitRV64GCRootedScalarWire(data) {
+	if (hasGC || hasRef) && buildfeatures.RISCV64CollectorFrameRoots && admitRV64GCRootedScalarWire(data) {
 		return nil
 	}
 	if (hasRef || hasGC) && buildfeatures.ReferenceTypes != 0 && admitReferenceWire(data) {

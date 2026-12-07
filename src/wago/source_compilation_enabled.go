@@ -164,7 +164,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	exactGCTypeSubtypingRuntimeFinalityCallCastSource := hasGCOrTypedRef && railshotGCTypeSubtypingRuntimeFinalityCallCastSource(wasmBytes)
 	exactGCTypeSubtypingRuntimeTypedTableCallSource := hasGCOrTypedRef && railshotGCTypeSubtypingRuntimeTypedTableCallSource(wasmBytes)
 	exactGCTypeSubtypingNonFlatExportSource := hasGCOrTypedRef && railshotGCTypeSubtypingNonFlatExportSource(wasmBytes)
-	exactGCRootedScalarSource := hasGCOrTypedRef && railshotGCRootedScalarSource(wasmBytes)
+	exactGCRootedScalarSource := (hasGCOrTypedRef || requiredByModule.IsEnabled(CoreFeatureReferenceTypes)) && railshotGCRootedScalarSource(wasmBytes)
 	exactGCStructGetSource := hasGCOrTypedRef && railshotGCStructGetSource(wasmBytes)
 	exactGCStructMutationSource := hasGCOrTypedRef && railshotGCStructMutationSource(wasmBytes)
 	exactGCStructNullSource := hasGCOrTypedRef && railshotGCStructNullSource(wasmBytes)

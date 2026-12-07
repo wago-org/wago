@@ -249,7 +249,11 @@ func rv64RawOwnedTableGuard(t *testing.T, in *Instance, args ...uint64) error {
 	if err := refreshNativeControl(true, in.eng, in.jm, in.trap); err != nil {
 		t.Fatal(err)
 	}
-	entry := in.base + uintptr(in.c.Entry[in.c.Exports["call"]-in.c.NumImports])
+	localIdx := in.c.Exports["call"] - in.c.NumImports
+	if err := in.c.ensureLazyCompiled1(localIdx); err != nil {
+		t.Fatal(err)
+	}
+	entry := in.base + uintptr(in.c.Entry[localIdx])
 	return in.decorateTrap(in.eng.CallPrepared(entry, in.serArgs, in.jm.LinMemBase(), in.trap, in.results))
 }
 

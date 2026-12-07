@@ -216,7 +216,11 @@ func rv64RawTwoTable32Call(t *testing.T, in *Instance, name string, arguments ..
 	if err := refreshNativeControl(true, in.eng, in.jm, in.trap); err != nil {
 		t.Fatal(err)
 	}
-	entry := in.base + uintptr(in.c.Entry[in.c.Exports[name]-in.c.NumImports])
+	localIdx := in.c.Exports[name] - in.c.NumImports
+	if err := in.c.ensureLazyCompiled1(localIdx); err != nil {
+		t.Fatal(err)
+	}
+	entry := in.base + uintptr(in.c.Entry[localIdx])
 	err := in.decorateTrap(in.eng.CallPrepared(entry, in.serArgs, in.jm.LinMemBase(), in.trap, in.results))
 	return binary.LittleEndian.Uint64(in.results), err
 }

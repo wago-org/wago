@@ -401,6 +401,9 @@ func TestRV64PublicNativeImportTrapGraphBoundAndRethrow(t *testing.T) {
 		t.Fatal(err)
 	}
 	jm.SetStackFence(engine.StackLimit())
+	if err := fixture.c.ensureLazyCompiled1(0); err != nil {
+		t.Fatal(err)
+	}
 	for _, identity := range []uintptr{owners[255].nativeContext, 0xabcdef, 0} {
 		jm.SetRV64NativeContext(identity)
 		err := engine.CallPrepared(fixture.base+uintptr(fixture.c.Entry[0]), nil, jm.LinMemBase(), trapBytes, nil)
