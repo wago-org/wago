@@ -232,7 +232,8 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 	// Reserve a contiguous virtual slab within AMD64's +/-2 GiB rel32 range.
 	// Physical pages stay unfaulted (0 RSS) until written.
 	var slabBytes int
-	if totalBody < 16<<10 && m.TagCount() == 0 {
+	hasEH := m.TagCount() != 0 || (analysis != nil && analysis.ValidFor(m) && analysis.Flags()&wasm.ValidatedFuncUsesExceptionHandling != 0)
+	if totalBody < 16<<10 && !hasEH {
 		slabBytes = totalBody*20 + 256<<10
 		if slabBytes < 1<<20 {
 			slabBytes = 1 << 20
@@ -594,7 +595,8 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	if mt, ok := lc.m.MemoryType(0); ok {
 		memory64 = mt.Limits.Addr64
 	}
-	moduleEH := lc.m.TagCount() != 0
+	moduleEH := lc.m.TagCount() != 0 || (lc.analysis != nil && lc.analysis.ValidFor(lc.m) && lc.analysis.Flags()&wasm.ValidatedFuncUsesExceptionHandling != 0)
+	moduleHasTailCall := lc.analysis == nil || !lc.analysis.ValidFor(lc.m) || lc.analysis.Flags()&wasm.ValidatedFuncHasTailCall != 0
 	collectLoopIntConsts := lc.policy.EnabledOption(optWideLoopIntConst)
 	useLiteralIsland := moduleLiteralIsland(lc.policy)
 
@@ -642,6 +644,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			prevSites := calleeHints[fIdx].inlineCallSites
 			calleeHints[fIdx] = h.funcHints
 			calleeHints[fIdx].inlineCallSites = prevSites
+			if moduleEH {
+				calleeHints[fIdx].flags.assign(hintModuleEH, true)
+			}
 		}
 		allowTail := buildfeatures.TailCall != 0 && lc.policy.EnabledOption(optTailLoopInline) &&
 			!profileEnabled && !lc.opts.Interruptible && lc.opts.GCFrameRoots == nil &&
@@ -716,6 +721,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		if err != nil {
 			return fmt.Errorf("amd64: lazy function %d hints: %w", fIdx, err)
 		}
+		if moduleEH {
+			h.flags.assign(hintModuleEH, true)
+		}
 		var loopEntry loopIntConstHintEntry
 		if loopCount != 0 {
 			loopEntry = loopIntConstHintEntry{function: uint32(fIdx), bits: loopBits, count: loopCount}
@@ -740,7 +748,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 
 		needAdapter := true
 		if fIdx >= 0 && fIdx < len(lc.hostAdapters) {
-			needAdapter = lc.hostAdapters[fIdx] || lc.tableTargetsQueued || h.flags.has(hintHasTailCall)
+			needAdapter = lc.hostAdapters[fIdx] || lc.tableTargetsQueued || moduleHasTailCall
 		}
 		fnCode, rl, internalOff, err := compileFunc(
 			lc.m, lc.opts.Codegen.Module.GCTypeLayouts, fIdx,

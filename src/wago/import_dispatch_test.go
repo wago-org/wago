@@ -14,7 +14,7 @@ func TestSyncHostPolicyUsesBindingIndependentCode(t *testing.T) {
 	if err := c.validateImportBindings(imports.bindings, nil); err != nil {
 		t.Fatalf("validate synchronous binding: %v", err)
 	}
-	if !c.dynamicImports || len(c.code) == 0 {
+	if !c.dynamicImports || (!c.isLazy() && len(c.code) == 0) {
 		t.Fatalf("dynamic=%v code=%d", c.dynamicImports, len(c.code))
 	}
 }

@@ -151,7 +151,8 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 	// Physical pages remain unfaulted (0 RSS) until written; small non-EH
 	// modules use a 1 MiB virtual reservation to cut kernel VM-map overhead.
 	var slabBytes int
-	if totalBody < 16<<10 && m.TagCount() == 0 {
+	hasEH := m.TagCount() != 0 || (analysis != nil && analysis.ValidFor(m) && analysis.Flags()&wasm.ValidatedFuncUsesExceptionHandling != 0)
+	if totalBody < 16<<10 && !hasEH {
 		slabBytes = totalBody*16 + 256<<10
 		if slabBytes < 1<<20 {
 			slabBytes = 1 << 20
@@ -500,7 +501,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	var localScoresBuf []uint32
 	var localLastGetsBuf []uint32
 	var localEvents shared.LocalEventTape
-	moduleEH := lc.m.TagCount() != 0
+	moduleEH := lc.m.TagCount() != 0 || (lc.analysis != nil && lc.analysis.ValidFor(lc.m) && lc.analysis.Flags()&wasm.ValidatedFuncUsesExceptionHandling != 0)
 	collectLoopIntConsts := lc.policy.EnabledOption(optLoopIntConst)
 	collectLoopMemoryBases := lc.policy.EnabledOption(optLoopMemoryBase)
 
@@ -561,6 +562,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			calleeHints[fIdx].directCallRefs = prevRefs
 			if prevLoopCall {
 				calleeHints[fIdx].flags.set(hintHasInlineLoopCall)
+			}
+			if moduleEH {
+				calleeHints[fIdx].flags.assign(hintModuleEH, true)
 			}
 			calleeHints[fIdx].flags.assign(hintPreservesCallerPins, preservesCallerPins(ft, nLocals, calleeHints[fIdx]))
 			if buildfeatures.TailCall != 0 && !calleeHints[fIdx].flags.has(hintPreservesCallerPins) && calleeHints[fIdx].hasTailTransfer() {
@@ -624,6 +628,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		)
 		if err != nil {
 			return fmt.Errorf("arm64: lazy function %d hints: %w", fIdx, err)
+		}
+		if moduleEH {
+			h.flags.assign(hintModuleEH, true)
 		}
 
 		if calleeHints != nil {

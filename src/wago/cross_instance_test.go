@@ -746,7 +746,7 @@ func TestCrossInstanceCallNoArgs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile B: %v", err)
 	}
-	if !cB.dynamicImports || len(cB.code) == 0 {
+	if !cB.dynamicImports || (!cB.isLazy() && len(cB.code) == 0) {
 		t.Fatalf("B should compile returning imports through dynamic dispatch")
 	}
 	inB, err := Instantiate(cB, InstantiateOptions{Imports: testImports("env.f", fExport)})
@@ -996,7 +996,7 @@ func TestCrossInstanceCallV128(t *testing.T) {
 		wasmtest.Section(10, wasmtest.Vec(wasmtest.Code(body))),
 	)
 	cB := MustCompile(modB)
-	if !cB.dynamicImports || len(cB.code) == 0 {
+	if !cB.dynamicImports || (!cB.isLazy() && len(cB.code) == 0) {
 		t.Fatal("v128 function import should compile through dynamic dispatch")
 	}
 	inB, err := Instantiate(cB, InstantiateOptions{Imports: testImports("env.id", idExport)})
