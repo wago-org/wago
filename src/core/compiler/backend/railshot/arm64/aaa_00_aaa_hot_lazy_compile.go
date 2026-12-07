@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -750,7 +751,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		for i := range results {
 			cur = (cur + 15) &^ 15
 			fIdx := results[i].localIdx
-			lc.entry[fIdx] = cur
+			atomic.StoreUintptr((*uintptr)(unsafe.Pointer(&lc.entry[fIdx])), uintptr(cur))
 			flags := uint(lc.internalEntry[fIdx]) &^ internalOffsetMask
 			if results[i].directPrepared {
 				flags |= directPreparedBit
@@ -764,7 +765,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			if batchGrowsMemory {
 				flags |= guardedMemoryGrowBit
 			}
-			lc.internalEntry[fIdx] = int(flags | uint(cur+results[i].internalOff))
+			atomic.StoreUintptr((*uintptr)(unsafe.Pointer(&lc.internalEntry[fIdx])), uintptr(flags|uint(cur+results[i].internalOff)))
 			copy(slab[cur:cur+len(results[i].code)], results[i].code)
 			cur += len(results[i].code)
 		}

@@ -20,7 +20,7 @@ import (
 	"github.com/wago-org/wago/tests/support/wasmtest"
 )
 
-func runMemVectorWith(t *testing.T, m *wasm.Module, initial []byte, counter string) (uint32, []byte, error, int) {
+func runMemVectorWith(t *testing.T, m *wasm.Module, initial []byte, counter string) (uint32, []byte, int, error) {
 	t.Helper()
 	var opts CompileOptions
 	var st ModuleStats
@@ -34,7 +34,7 @@ func runMemVectorWith(t *testing.T, m *wasm.Module, initial []byte, counter stri
 	if diagnosticsEnabled && len(st.Funcs) > 0 && st.Funcs[0] != nil {
 		hits = st.Funcs[0].Peephole[counter]
 	}
-	return uint32(res), mem, err, hits
+	return uint32(res), mem, hits, err
 }
 
 func newtonSqrtFixtureAMD64(t testing.TB, steps int, returnPrevLocal bool) *wasm.Module {
@@ -154,9 +154,9 @@ func TestByteXorMaskLoopAMD64(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := byteXorMaskFixtureAMD64(t, tc.buf, tc.key, tc.length)
 			byteXorMaskEnabled = false
-			want, wantMem, errOff, _ := runMemVectorWith(t, m, initial, "byte-xor-mask-vector")
+			want, wantMem, _, errOff := runMemVectorWith(t, m, initial, "byte-xor-mask-vector")
 			byteXorMaskEnabled = true
-			got, gotMem, errOn, hits := runMemVectorWith(t, m, initial, "byte-xor-mask-vector")
+			got, gotMem, hits, errOn := runMemVectorWith(t, m, initial, "byte-xor-mask-vector")
 			if got != want || !bytes.Equal(gotMem, wantMem) || fmt.Sprint(errOn) != fmt.Sprint(errOff) {
 				t.Fatalf("mismatch got=%#x err=%v want=%#x err=%v", got, errOn, want, errOff)
 			}
@@ -205,9 +205,9 @@ func TestConstFillLoopAMD64(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := constFillFixtureAMD64(t, tc.dest, tc.count, tc.val)
 			constFillLoopEnabled = false
-			want, wantMem, errOff, _ := runMemVectorWith(t, m, initial, "const-fill-vector")
+			want, wantMem, _, errOff := runMemVectorWith(t, m, initial, "const-fill-vector")
 			constFillLoopEnabled = true
-			got, gotMem, errOn, hits := runMemVectorWith(t, m, initial, "const-fill-vector")
+			got, gotMem, hits, errOn := runMemVectorWith(t, m, initial, "const-fill-vector")
 			if got != want || !bytes.Equal(gotMem, wantMem) || fmt.Sprint(errOn) != fmt.Sprint(errOff) {
 				t.Fatalf("mismatch got=%#x err=%v want=%#x err=%v", got, errOn, want, errOff)
 			}
@@ -274,9 +274,9 @@ func TestFloatDotLoopAMD64(t *testing.T) {
 			t.Run(fmt.Sprintf("sub=%v/%s", sub, tc.name), func(t *testing.T) {
 				m := floatDotFixtureAMD64(t, tc.baseA, 4096, tc.cnt, sub)
 				floatDotLoopEnabled = false
-				want, _, errOff, _ := runMemVectorWith(t, m, initial, "float-dot-vector")
+				want, _, _, errOff := runMemVectorWith(t, m, initial, "float-dot-vector")
 				floatDotLoopEnabled = true
-				got, _, errOn, hits := runMemVectorWith(t, m, initial, "float-dot-vector")
+				got, _, hits, errOn := runMemVectorWith(t, m, initial, "float-dot-vector")
 				if got != want || fmt.Sprint(errOn) != fmt.Sprint(errOff) {
 					t.Fatalf("mismatch got=%#x err=%v want=%#x err=%v", got, errOn, want, errOff)
 				}
@@ -337,9 +337,9 @@ func TestMinPlusBranchLoopAMD64(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := minPlusBackwardFixtureAMD64(t, tc.count, tc.weight, tc.val)
 			minPlusBranchLoopEnabled = false
-			want, wantMem, errOff, _ := runMemVectorWith(t, m, initial, "minplus-branch-vector")
+			want, wantMem, _, errOff := runMemVectorWith(t, m, initial, "minplus-branch-vector")
 			minPlusBranchLoopEnabled = true
-			got, gotMem, errOn, hits := runMemVectorWith(t, m, initial, "minplus-branch-vector")
+			got, gotMem, hits, errOn := runMemVectorWith(t, m, initial, "minplus-branch-vector")
 			if got != want || !bytes.Equal(gotMem, wantMem) || fmt.Sprint(errOn) != fmt.Sprint(errOff) {
 				t.Fatalf("mismatch got=%#x err=%v want=%#x err=%v", got, errOn, want, errOff)
 			}
@@ -398,9 +398,9 @@ func TestPureLaneLoopAMD64(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := pureLaneLoadFixtureAMD64(t, tc.start, tc.cnt, tc.step)
 			pureLaneLoopEnabled = false
-			want, _, errOff, _ := runMemVectorWith(t, m, initial, "pure-lane-load-vector")
+			want, _, _, errOff := runMemVectorWith(t, m, initial, "pure-lane-load-vector")
 			pureLaneLoopEnabled = true
-			got, _, errOn, hits := runMemVectorWith(t, m, initial, "pure-lane-load-vector")
+			got, _, hits, errOn := runMemVectorWith(t, m, initial, "pure-lane-load-vector")
 			if got != want || fmt.Sprint(errOn) != fmt.Sprint(errOff) {
 				t.Fatalf("mismatch got=%#x err=%v want=%#x err=%v", got, errOn, want, errOff)
 			}

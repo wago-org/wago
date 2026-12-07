@@ -635,7 +635,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		for i := range results {
 			cur = (cur + 15) &^ 15
 			fIdx := results[i].localIdx
-			lc.entry[fIdx] = cur
+			atomic.StoreUintptr((*uintptr)(unsafe.Pointer(&lc.entry[fIdx])), uintptr(cur))
 			flags := uint(lc.internalEntry[fIdx]) &^ internalOffsetMask
 			if results[i].directOff != 0 {
 				flags |= directPreparedBit
@@ -643,7 +643,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 					flags |= directPreparedBoundedBit
 				}
 			}
-			lc.internalEntry[fIdx] = int(flags | uint(cur+results[i].directOff))
+			atomic.StoreUintptr((*uintptr)(unsafe.Pointer(&lc.internalEntry[fIdx])), uintptr(flags|uint(cur+results[i].directOff)))
 			copy(slab[cur:cur+len(results[i].code)], results[i].code)
 			cur += len(results[i].code)
 		}

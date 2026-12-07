@@ -14,6 +14,7 @@ import (
 	goruntime "runtime"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
@@ -1419,23 +1420,30 @@ func internalEntryOffset(off int) int {
 	return int(uint(off) &^ (directPreparedEntryMask | directPreparedLightMask | directPreparedBoundedMask | directHostSegmentsMask | nativeScalarLeafMask | nativeScalarBoundedMask | goHostDispatchTagMask | integerHostContextMask | guardedMemoryGrowMask))
 }
 
+func (c *Compiled) internalEntry0() uint {
+	if c == nil || len(c.InternalEntry) == 0 {
+		return 0
+	}
+	return uint(atomic.LoadUintptr((*uintptr)(unsafe.Pointer(&c.InternalEntry[0]))))
+}
+
 // Only fresh compiler output advertises the tagged native import ABI. The codec
 // strips this capability so older native artifacts receive untagged metadata
 // and the dynamic wrapper fallback remains valid for both code generations.
 func (c *Compiled) supportsGoHostDispatchTag() bool {
-	return c != nil && len(c.InternalEntry) != 0 && uint(c.InternalEntry[0])&goHostDispatchTagMask != 0
+	return c.internalEntry0()&goHostDispatchTagMask != 0
 }
 
 func (c *Compiled) boundedNativeScalarLeaf() bool {
-	return coreruntime.NativeScalarLeafSupported && c != nil && len(c.InternalEntry) != 0 && uint(c.InternalEntry[0])&nativeScalarBoundedMask != 0
+	return coreruntime.NativeScalarLeafSupported && c.internalEntry0()&nativeScalarBoundedMask != 0
 }
 
 func (c *Compiled) nativeScalarLeafAllowed() bool {
-	return c != nil && (railshotNativeLeafAllowed(c) || coreruntime.NativeScalarLeafSupported && len(c.InternalEntry) != 0 && uint(c.InternalEntry[0])&nativeScalarLeafMask != 0)
+	return c != nil && (railshotNativeLeafAllowed(c) || coreruntime.NativeScalarLeafSupported && c.internalEntry0()&nativeScalarLeafMask != 0)
 }
 
 func (c *Compiled) boundedHostSegments() bool {
-	return c != nil && len(c.InternalEntry) != 0 && uint(c.InternalEntry[0])&directHostSegmentsMask != 0
+	return c.internalEntry0()&directHostSegmentsMask != 0
 }
 
 // RequiresBMI2 reports whether compilation selected BMI2 instructions.
@@ -2088,5 +2096,5 @@ func (in *Instance) exportedGlobalIndex(name string) (int, error) {
 }
 
 func (c *Compiled) integerHostContextAllowed() bool {
-	return c != nil && len(c.InternalEntry) != 0 && uint(c.InternalEntry[0])&integerHostContextMask != 0
+	return c.internalEntry0()&integerHostContextMask != 0
 }
