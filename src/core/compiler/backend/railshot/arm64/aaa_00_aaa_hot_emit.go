@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
@@ -51,7 +50,9 @@ func (f *fn) condense(node *elem, dest Reg) Reg {
 // place (const→imm, memory→register load, reg→reg). AArch64 is three-operand, so
 // the in-place accumulate is `op Rd,Rn,Rm` with Rd==Rn==dest.
 func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
-	if node.deferredOp() == opAnd {
+	// Failed selectors leave the parent operation intact; successful ones return.
+	operation := node.deferredOp()
+	if operation == opAnd {
 		if r := f.tryCompareAndChain(node, dest); r != regNone {
 			return r
 		}
@@ -59,7 +60,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	if r := f.tryLinearIntegerTree(node, dest); r != regNone {
 		return r
 	}
-	if node.deferredOp() == opAnd {
+	if operation == opAnd {
 		if r := f.tryBitfieldPair(node, dest); r != regNone {
 			return r
 		}
@@ -67,7 +68,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	w := node.st.typ.is64()
 	left := f.s.arg0(node)
 	right := f.s.arg1(node)
-	if node.deferredOp() == opAdd {
+	if operation == opAdd {
 		if r := f.tryIncrementIfZero(node, left, right, dest); r != regNone {
 			return r
 		}
@@ -79,7 +80,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	// Commutative reassociation (selectInstr): if the left operand is a constant
 	// but the right is not, swap so the constant folds as an immediate rather than
 	// being loaded into dest.
-	if node.deferredOp().commutative() &&
+	if operation.commutative() &&
 		left.elemKind() == ekValue && left.st.kind == stConst &&
 		!(right.elemKind() == ekValue && right.st.kind == stConst) {
 		left, right = right, left
@@ -93,7 +94,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	// in one instruction when the multiply operands have a safe bounded cover.
 	// A constant 1+2^k product can instead use a shifted ADD and an ADD/SUB.
 	// Checked before the LEA/local-sink forms so a*b±c never splits into MUL + ADD.
-	if node.deferredOp() == opAdd || node.deferredOp() == opSub {
+	if operation == opAdd || operation == opSub {
 		if r := f.tryMulAddFuse(node, dest, w); r != regNone {
 			return r
 		}
@@ -102,7 +103,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	// Prefer the exact extended-register cover before the generic three-operand
 	// local sink. Both accept a borrowed destination source, but UXTW folds the
 	// conversion too and therefore emits one instruction instead of two.
-	if node.deferredOp() == opAdd {
+	if operation == opAdd {
 		if r := f.trySignedExtendAdd(node, left, right, dest); r != regNone {
 			return r
 		}
@@ -134,7 +135,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	// Scaled-index fusion: add(x, shl(y, k∈1..3)) → `ADD dest, x, y, LSL #k` (the
 	// add-shifted-register form) — one instruction replacing shl+add. The common
 	// AssemblyScript array-address shape (`base + (i << log2size)`).
-	if node.deferredOp() == opAdd {
+	if operation == opAdd {
 		if r := f.tryLeaScaledAdd(node, left, right, dest); r != regNone {
 			return r
 		}
@@ -153,7 +154,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 
 	// Fold constant 1 +/- 2^k products into one shifted ADD/SUB. The
 	// multiplier sits on the right after the commutative swap above.
-	if node.deferredOp() == opMul {
+	if operation == opMul {
 		if r := f.tryLeaMul(node, left, right, dest); r != regNone {
 			return r
 		}
@@ -178,7 +179,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 		f.pinned = f.pinned.add(dest)
 		lr, owned := f.materializeRead(left)
 		f.pinned = f.pinned.remove(dest)
-		f.aluRR3(node.deferredOp(), dest, lr, dest, w)
+		f.aluRR3(operation, dest, lr, dest, w)
 		if owned && lr != dest {
 			f.release(lr)
 		}
@@ -239,7 +240,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 			f.pinned = f.pinned.add(dest)
 			lr, owned := f.materializeRead(left)
 			f.pinned = f.pinned.remove(dest)
-			f.aluRR3(node.deferredOp(), dest, lr, dest, w)
+			f.aluRR3(operation, dest, lr, dest, w)
 			if owned && lr != dest {
 				f.release(lr)
 			}
@@ -271,7 +272,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	if f.opt(optThreeOpSink) && dest == regNone && left.elemKind() == ekValue &&
 		(left.st.kind == stLocalReg || left.st.kind == stGlobReg) && right.elemKind() == ekValue && right.st.kind == stConst {
 		dest = f.allocReg(maskOf(left.st.reg))
-		if node.deferredOp() == opAdd && leaRightOK(right) {
+		if operation == opAdd && leaRightOK(right) {
 			// Preserve addDisp's ordinary shifted-immediate policy as well as
 			// its independent source register.
 			f.emitLeaAdd(dest, left.st.reg, right, w)
@@ -295,7 +296,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 		} else {
 			dest = f.allocReg(maskOf(left.st.reg, right.st.reg))
 		}
-		f.aluRR3(node.deferredOp(), dest, left.st.reg, right.st.reg, w)
+		f.aluRR3(operation, dest, left.st.reg, right.st.reg, w)
 		f.release(rightReleaseAfter)
 		f.consumeBlockBelow(node)
 		f.occupy(node, dest)
@@ -320,7 +321,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 		//    in place would require a preceding copy for).
 		//  - in-place: reuse an owned-register left as the destination, so the op
 		//    accumulates in place with no preceding mov.
-		if node.deferredOp() == opAdd && left.elemKind() == ekValue && (left.st.kind == stLocalReg || left.st.kind == stGlobReg) && leaRightOK(right) {
+		if operation == opAdd && left.elemKind() == ekValue && (left.st.kind == stLocalReg || left.st.kind == stGlobReg) && leaRightOK(right) {
 			dest = f.allocReg(0)
 			f.emitLeaAdd(dest, left.st.reg, right, w)
 			f.release(rightReleaseAfter)
@@ -336,10 +337,10 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	}
 	f.pinned = f.pinned.add(dest)
 	f.condenseInto(left, dest)
-	if node.deferredOp() == opMul {
+	if operation == opMul {
 		f.applyMul(dest, right, w)
 	} else {
-		f.applyALU(aluTable[node.deferredOp()], dest, right, w)
+		f.applyALU(aluTable[operation], dest, right, w)
 	}
 	f.pinned = f.pinned.remove(dest)
 	if pinnedRight != regNone {
