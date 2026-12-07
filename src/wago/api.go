@@ -3967,11 +3967,6 @@ func (in *Instance) invokeWithTokenAdmittedBody(export string, args []uint64, co
 	if len(in.hostLog) > 0 {
 		binary.LittleEndian.PutUint32(in.hostLog, 0) // reset host-call log
 	}
-	if in.c.isLazy() {
-		if err := in.c.ensureLazyCompiled1(li); err != nil {
-			return nil, err
-		}
-	}
 	entry := in.base + uintptr(in.c.Entry[li])
 	if !standaloneBareImage && contexts.interrupt != nil {
 		stopCancel, err := in.startCancellationWatch(contexts.interrupt, in.trap)
@@ -4154,10 +4149,8 @@ func (in *Instance) invokeAttachedLocalContextBody(li int, args []uint64, contex
 	if len(in.hostLog) > 0 {
 		binary.LittleEndian.PutUint32(in.hostLog, 0)
 	}
-	if in.c.isLazy() {
-		if err := in.c.ensureLazyCompiled1(li); err != nil {
-			return nil, err
-		}
+	if err := in.c.ensureLazyCompiled1(li); err != nil {
+		return nil, err
 	}
 	entry := in.base + uintptr(in.c.Entry[li])
 	if len(activeTrap) < 4 {
@@ -4493,10 +4486,8 @@ func (in *Instance) fillInvokeCacheIndex(subject string, gfi int) (*invokeCache,
 	if li < 0 || li >= len(in.c.Funcs) {
 		return nil, invokeExportIndexError(subject, gfi)
 	}
-	if in.c.isLazy() {
-		if err := in.c.ensureLazyCompiled1(li); err != nil {
-			return nil, err
-		}
+	if err := in.c.ensureLazyCompiled1(li); err != nil {
+		return nil, err
 	}
 	sig := in.c.Funcs[li]
 	paramSlots, resultSlots := len(sig.Params), len(sig.Results)
