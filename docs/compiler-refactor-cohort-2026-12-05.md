@@ -5345,3 +5345,20 @@ promoted. The lower-overhead entry-gate variant remains a separate experiment.
 Samples and summary are `/tmp/wago-local-const-add-163.jsonl` and
 `/tmp/wago-local-const-add-163-summary.json` while available.
 
+## Padded operand-node layout screen
+
+An ARM64 overlay padded operand nodes from 24 to 32 bytes to test whether
+cheaper power-of-two indexing outweighed the additional storage. The initial
+cached chunk grew from 6 to 8 KiB. With the size assertions adjusted for the
+overlay, backend and public runtime tests passed.
+
+Thirty alternating fresh-process pairs per local 163-contract workload on Go
+1.27.1 Darwin ARM64, one worker and `GOMAXPROCS=1`, gave candidate/current
+geometric ratios of 1.0062 compile and 1.0013 peak RSS. Native byte counts
+matched. Exact images, guest timing, metadata, TinyGo and all feature profiles
+were not qualified. The shared lock covered tests and capture; host background
+activity and executable layout limit precision. This did not demonstrate a
+compile improvement and the overlay was discarded. Samples and summary are
+`/tmp/wago-padded-operand-163.jsonl` and
+`/tmp/wago-padded-operand-163-summary.json` while available.
+
