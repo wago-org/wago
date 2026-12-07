@@ -4956,3 +4956,18 @@ compiler files moved. Build and profile used the shared lock separately. The
 binary and profile are `/tmp/wago-current-source-linux-profile` and
 `/tmp/wago-current-source-linux.cpu`.
 
+## Local-fact diagnostic gate (discarded)
+
+An ARM64 prototype explicitly gated local-fact statistics bookkeeping with
+the existing compile-time diagnostics flag. Fact computation remained active;
+the normal build no longer contained an out-of-line `applyFactsForLocal`
+symbol. ARM64 backend, public runtime and `wago_codegenstats` backend suites
+passed. Fifteen alternating fresh-process pairs per reconstructed workload
+measured candidate/control geometric ratios of 0.9931 compile and 1.0050 peak
+RSS; native sizes matched. Host load and executable layout limit precision.
+Exact native bytes, execution and other build profiles were not requalified,
+and the candidate was discarded on the mixed result. The shared lock covered
+tests, build and capture. Samples and audit are
+`/tmp/wago-local-facts-gate-173.jsonl` and
+`/tmp/wago-local-facts-gate-audit.txt`.
+
