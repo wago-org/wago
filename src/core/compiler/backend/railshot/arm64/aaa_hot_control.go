@@ -955,9 +955,9 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 			f.unreachable = true
 			return nil
 		}
-		for range labels {
-			f.a.B = append(f.a.B, 0, 0, 0, 0) // placeholder entries
-		}
+		// Reserve the zeroed offset table in one growth operation. Every entry
+		// is patched after its target stub has been emitted.
+		f.a.B = append(f.a.B, make([]byte, 4*len(labels))...)
 		f.recordJumpTableData(tablePos, f.a.Len())
 		if brTableSmallLabelsUnique(labels) {
 			defIdx := -1
@@ -1009,8 +1009,9 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 			return p
 		}
 		for i, lbl := range labels {
-			f.a.NoteBranchTarget(stub(lbl))
-			f.a.PatchU32(tablePos+4*i, uint32(stub(lbl)-tablePos))
+			p := stub(lbl)
+			f.a.NoteBranchTarget(p)
+			f.a.PatchU32(tablePos+4*i, uint32(p-tablePos))
 		}
 		if p := stubAt[def]; p >= 0 {
 			f.patchBranch19(defSite, p)

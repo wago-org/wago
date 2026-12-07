@@ -5151,3 +5151,32 @@ explicit bounds (348 comparisons); receipt:
 `/tmp/wago-label-retention-image-parity.json`. This is not full metadata or
 execution parity.
 
+## Dense branch-table emission
+
+ARM64 now extends the zeroed jump-table placeholder region in one append and
+reuses each resolved stub offset for target tracking and patching. The table is
+still zero-filled before stub emission, and the existing order of stubs,
+targets, fixups and lowering decisions is unchanged. On the synthetic
+70,000-entry branch table followed by a memory-heavy function, 30 fresh-process
+pairs of the combined source versus `efe6506d2` gave a 0.9722 compile-time
+ratio and 0.9984 peak-RSS ratio. Two earlier 30-pair screens of the bulk-only
+version gave compile ratios 0.9672 and 0.9632 with unchanged median peak RSS.
+These are synthetic large-table results, not a full-cohort gain.
+
+For the combined source, 15 and 30 alternating pairs per reconstructed
+workload gave candidate/control geometric compile ratios 1.0073 and 0.9941,
+with peak-RSS ratios 1.0002 and 1.0001. The contradictory small timing changes
+do not establish a cohort-wide gain. All 348 native-image comparisons against
+exact main matched (173 reconstructed IDs and the synthetic fixture, both
+bounds modes). Backend, public runtime and register-check suites passed; an
+execution test exercises a 70,000-entry dense table with repeated targets and
+the default branch. TinyGo 0.41.1 with Go 1.25.8 built the Linux ARM64 public
+compile probe and compiled the synthetic module; LLVM emitted reserved-register
+clobber warnings. That smoke does not establish full TinyGo execution parity.
+
+Measurements used standard Go 1.27.1 on Darwin ARM64 with one worker. The host
+had background activity; the local cohort is not proven identical to the
+historical sealed bundle. Captures are `/tmp/wago-brtable-combined-{173,repeat-173,stress}.jsonl`,
+`/tmp/wago-bulk-brtable-stress{,-repeat}.jsonl`, and
+`/tmp/wago-bulk-brtable-image-parity.json` while available.
+
