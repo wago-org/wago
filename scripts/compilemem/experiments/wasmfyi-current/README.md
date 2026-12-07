@@ -38,3 +38,28 @@ includes startup, protocol, input handling, compilation, instantiation, first
 call, verification and teardown. It is distinct from compile-only time and RSS.
 Use the shared host lock for builds, tests and timing captures, and preserve
 power and process audits.
+
+## Compile-only comparison
+
+The identical public compile caller was built with standard Go 1.27.1 for
+Darwin ARM64, `GOMAXPROCS=1` and one function worker. Exact Wago main
+`266b67c7b947b363c04802c3500a10646dd22984` and branch production code at
+`b1c460889` were compared across all 163 recorded contracts in 30 alternating
+fresh-process pairs per contract. Later branch changes through `535dddbb5`
+are tests or benchmark documentation and do not alter production code.
+
+The branch/main geometric and arithmetic means of workload-median compile
+ratios were 0.8852 and 0.8858. Mean workload-median compile times were
+211.7 µs on main and 188.4 µs on the branch. Mean workload-median peak RSS
+was 6.845 MiB on main and 6.381 MiB on the branch; the geometric RSS ratio
+was 0.9321. Native code sizes matched. The process-wall geometric ratio was
+1.0000; this separate metric includes process startup and is not compile
+latency. These are compile-only process peaks, not instantiation or guest RSS.
+
+The host was not isolated from other activity, and this local untracked corpus
+snapshot is not a claim about a published wasm.fyi revision. Code size parity
+is not image-byte, metadata, oracle or execution parity. Captures and host
+audit are `/tmp/wago-wasmfyi-current-compile-163.jsonl`,
+`/tmp/wago-wasmfyi-current-compile-163-summary.json`, and
+`/tmp/wago-wasmfyi-current-compile-audit.txt` while available. The shared
+host lock covered the timing batch.
