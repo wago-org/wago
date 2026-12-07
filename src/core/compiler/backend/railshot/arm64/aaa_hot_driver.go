@@ -355,7 +355,13 @@ func (f *fn) trySelectOnFlags(cond *elem) bool {
 				f.a.Csinc(srcReg, srcReg, srcReg, invertCond(cc), w)
 			}
 			f.stats.peep("select-flags-csneg-csinc")
+			if bRoot.isDeferred() {
+				f.consumeBlockBelow(bRoot)
+			}
 			f.erase(bRoot)
+			if aRoot.isDeferred() {
+				f.consumeBlockBelow(aRoot)
+			}
 			f.erase(aRoot)
 			f.pushReg(srcReg, mtI32OrWide(w))
 			return true
