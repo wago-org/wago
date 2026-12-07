@@ -41,3 +41,27 @@ repository root are hard-coded for this checkout and they invoke
 lists. The top variant used the grouped generator with rank at most three and
 one band per rank. `inventory.go.txt` generated the current declaration list.
 Build and measurement batches used the shared host lock in `/Users/work/LOCK.md`.
+
+## Coalesced ranked layout screen
+
+A follow-up regenerated the approximate ranked moves on production source
+`ad8e51742`, then combined the resulting 578 ARM64 and 210 Wasm functions into
+one temporary companion file per package in rank order. Nine old ARM64 rank
+entries no longer matched source positions; positions may also match a changed
+declaration, so this is not the same selection as the earlier screen. Import
+aliases were mechanically reconciled. The overlay is only a Darwin ARM64
+layout diagnostic: it was not qualified for all build constraints, identifier
+shadowing, native-image bytes, metadata, tests or execution.
+
+In independent 15- and 30-pair fresh-process captures per reconstructed ID,
+candidate/control compile geometric ratios were 0.9752 and 0.9922; arithmetic
+mean ratios were 0.9987 and 1.0093. Peak-RSS geometric ratios were 1.0009 and
+1.0013. Native sizes matched. The host was heavily loaded and baseline mean
+compile times were much higher than earlier captures, so these results do not
+establish a reliable benefit. The generated files were about 566 KiB and
+120 KiB; the layout was not retained. The shared lock covered regeneration,
+build and each capture. Generator, overlay, samples and audits are
+`/tmp/wago-coalesced-layout-gen.go`, `/tmp/wago-coalesce-functions.py`,
+`/tmp/wago-coalesced-single-overlay.json`,
+`/tmp/wago-coalesced-single{,-repeat}-173.jsonl`, and
+`/tmp/wago-coalesced-single{,-repeat}-audit.txt`.
