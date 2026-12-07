@@ -50,7 +50,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		}
 	}
 	var decodeScratch *wasm.CompilerDecodeScratch
-	if retainCompilerDecodeScratch && !(lazyCompilationSupported && cfg.lazyCompilation) && goruntime.GOARCH == "arm64" &&
+	if retainCompilerDecodeScratch && !(lazyCompilationSupported && cfg.lazyCompilation) &&
 		cfg.codeProfile == nil && !codegen.SourceChecks && !hasPluginInstructions(instructions) {
 		decodeScratch = borrowCompilerDecodeScratch()
 		defer returnCompilerDecodeScratch(decodeScratch)
@@ -107,61 +107,81 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 			return nil, err
 		}
 	}
-	if err := railshotAdmitSource(wasmBytes, m); err != nil {
+	requiredByModule := requirements.features
+	if err := railshotAdmitSource(wasmBytes, m, requiredByModule); err != nil {
 		return nil, wrapContextError("compile", err)
 	}
-	exactI31CoreSource := buildfeatures.GC != 0 && railshotI31CoreSource(wasmBytes)
-	exactGCRefEqSource := buildfeatures.GC != 0 && railshotGCRefEqSource(wasmBytes)
-	exactGCRefTestTableSource := buildfeatures.GC != 0 && railshotGCRefTestTableSource(wasmBytes)
-	exactGCRefTestConcreteSource := buildfeatures.GC != 0 && railshotGCRefTestConcreteSource(wasmBytes)
-	exactGCRefTestAbstractSource := buildfeatures.GC != 0 && railshotGCRefTestAbstractSource(wasmBytes)
-	exactGCExternSource := buildfeatures.GC != 0 && railshotGCExternSource(wasmBytes)
-	exactGCRefCastAbstractSource := buildfeatures.GC != 0 && railshotGCRefCastAbstractSource(wasmBytes)
-	exactGCRefCastConcreteSource := buildfeatures.GC != 0 && railshotGCRefCastConcreteSource(wasmBytes)
-	exactGCBrOnCastAbstractSource := buildfeatures.GC != 0 && railshotGCBrOnCastAbstractSource(wasmBytes)
-	exactGCBrOnCastFailAbstractSource := buildfeatures.GC != 0 && railshotGCBrOnCastFailAbstractSource(wasmBytes)
-	exactGCBrOnCastConcreteSource := buildfeatures.GC != 0 && railshotGCBrOnCastConcreteSource(wasmBytes)
-	exactGCBrOnCastFailConcreteSource := buildfeatures.GC != 0 && railshotGCBrOnCastFailConcreteSource(wasmBytes)
-	exactGCBrOnCastNullabilitySource := buildfeatures.GC != 0 && railshotGCBrOnCastNullabilitySource(wasmBytes)
-	exactGCBrOnCastFailNullabilitySource := buildfeatures.GC != 0 && railshotGCBrOnCastFailNullabilitySource(wasmBytes)
-	gcTypeSubtypingDeclarationsSourceVariant := railshotGCTypeSubtypingDeclarationsSource(wasmBytes)
-	gcTypeSubtypingRecursiveFunctionsSourceVariant := railshotGCTypeSubtypingRecursiveFunctionsSource(wasmBytes)
-	gcTypeSubtypingRefFuncGlobalsSourceVariant := railshotGCTypeSubtypingRefFuncGlobalsSource(wasmBytes)
-	exactGCTypeSubtypingRuntimeCallCastSource := buildfeatures.GC != 0 && railshotGCTypeSubtypingRuntimeCallCastSource(wasmBytes)
-	exactGCTypeSubtypingRuntimeFinalityCallCastSource := buildfeatures.GC != 0 && railshotGCTypeSubtypingRuntimeFinalityCallCastSource(wasmBytes)
-	exactGCTypeSubtypingRuntimeTypedTableCallSource := buildfeatures.GC != 0 && railshotGCTypeSubtypingRuntimeTypedTableCallSource(wasmBytes)
-	gcTypeSubtypingRefTestSingleSourceVariant := railshotGCTypeSubtypingRefTestSingleSource(wasmBytes)
-	gcTypeSubtypingLinkSourceVariant := railshotGCTypeSubtypingLinkSource(wasmBytes)
-	gcTypeSubtypingFinalityLinkSourceVariant := railshotGCTypeSubtypingFinalityLinkSource(wasmBytes)
-	gcTypeSubtypingStructLinkSourceVariant := railshotGCTypeSubtypingStructLinkSource(wasmBytes)
-	gcTypeSubtypingStructProjectionLinkSourceVariant := railshotGCTypeSubtypingStructProjectionLinkSource(wasmBytes)
-	gcTypeSubtypingStructMismatchLinkSourceVariant := railshotGCTypeSubtypingStructMismatchLinkSource(wasmBytes)
-	gcTypeSubtypingIndependentStructLinkSourceVariant := railshotGCTypeSubtypingIndependentStructLinkSource(wasmBytes)
-	gcTypeSubtypingExtendedProjectionLinkSourceVariant := railshotGCTypeSubtypingExtendedProjectionLinkSource(wasmBytes)
-	gcTypeSubtypingDuplicateRecursiveLinkSourceVariant := railshotGCTypeSubtypingDuplicateRecursiveLinkSource(wasmBytes)
-	gcTypeSubtypingExtendedRecursiveLinkSourceVariant := railshotGCTypeSubtypingExtendedRecursiveLinkSource(wasmBytes)
-	gcTypeSubtypingCrossGroupMismatchLinkSourceVariant := railshotGCTypeSubtypingCrossGroupMismatchLinkSource(wasmBytes)
-	gcTypeSubtypingTransitiveMismatchLinkSourceVariant := railshotGCTypeSubtypingTransitiveMismatchLinkSource(wasmBytes)
-	exactGCTypeSubtypingNonFlatExportSource := buildfeatures.GC != 0 && railshotGCTypeSubtypingNonFlatExportSource(wasmBytes)
-	exactGCRootedScalarSource := buildfeatures.GC != 0 && railshotGCRootedScalarSource(wasmBytes)
-	exactGCStructGetSource := buildfeatures.GC != 0 && railshotGCStructGetSource(wasmBytes)
-	exactGCStructMutationSource := buildfeatures.GC != 0 && railshotGCStructMutationSource(wasmBytes)
-	exactGCStructNullSource := buildfeatures.GC != 0 && railshotGCStructNullSource(wasmBytes)
-	exactGCStructPackedSource := buildfeatures.GC != 0 && railshotGCStructPackedSource(wasmBytes)
-	exactGCStructBasicSource := buildfeatures.GC != 0 && railshotGCStructBasicSource(wasmBytes)
-	exactGCStructNumericGlobalsSource := buildfeatures.GC != 0 && railshotGCStructNumericGlobalsSource(wasmBytes)
-	exactGCArrayLocalSource := compiledArchitecture != 4 && railshotGCArrayLocalSource(wasmBytes)
-	exactGCArrayUniformSource := compiledArchitecture != 4 && railshotGCArrayUniformSource(wasmBytes)
-	exactGCArrayFixedLocalSource := compiledArchitecture != 4 && railshotGCArrayFixedLocalSource(wasmBytes)
-	exactGCArrayFixedOfficialSource := compiledArchitecture != 4 && railshotGCArrayFixedOfficialSource(wasmBytes)
-	exactGCArrayDefaultOfficialSource := compiledArchitecture != 4 && railshotGCArrayDefaultOfficialSource(wasmBytes)
-	exactGCArrayPackedDataSource := compiledArchitecture != 4 && railshotGCArrayPackedDataSource(wasmBytes)
-	exactGCArrayReferenceSource := compiledArchitecture != 4 && railshotGCArrayReferenceSource(wasmBytes)
-	exactGCArrayInitElemSource := compiledArchitecture != 4 && railshotGCArrayInitElemSource(wasmBytes)
-	exactGCArrayInitDataSource := compiledArchitecture != 4 && railshotGCArrayInitDataSource(wasmBytes)
-	exactGCArrayFillSource := compiledArchitecture != 4 && railshotGCArrayFillSource(wasmBytes)
-	exactGCArrayCopySource := compiledArchitecture != 4 && railshotGCArrayCopySource(wasmBytes)
-	requiredByModule := requirements.features
+	hasGCOrTypedRef := buildfeatures.GC != 0 && (requiredByModule.IsEnabled(CoreFeatureGC) || requiredByModule.IsEnabled(CoreFeatureTypedFunctionReferences))
+	exactI31CoreSource := hasGCOrTypedRef && railshotI31CoreSource(wasmBytes)
+	exactGCRefEqSource := hasGCOrTypedRef && railshotGCRefEqSource(wasmBytes)
+	exactGCRefTestTableSource := hasGCOrTypedRef && railshotGCRefTestTableSource(wasmBytes)
+	exactGCRefTestConcreteSource := hasGCOrTypedRef && railshotGCRefTestConcreteSource(wasmBytes)
+	exactGCRefTestAbstractSource := hasGCOrTypedRef && railshotGCRefTestAbstractSource(wasmBytes)
+	exactGCExternSource := hasGCOrTypedRef && railshotGCExternSource(wasmBytes)
+	exactGCRefCastAbstractSource := hasGCOrTypedRef && railshotGCRefCastAbstractSource(wasmBytes)
+	exactGCRefCastConcreteSource := hasGCOrTypedRef && railshotGCRefCastConcreteSource(wasmBytes)
+	exactGCBrOnCastAbstractSource := hasGCOrTypedRef && railshotGCBrOnCastAbstractSource(wasmBytes)
+	exactGCBrOnCastFailAbstractSource := hasGCOrTypedRef && railshotGCBrOnCastFailAbstractSource(wasmBytes)
+	exactGCBrOnCastConcreteSource := hasGCOrTypedRef && railshotGCBrOnCastConcreteSource(wasmBytes)
+	exactGCBrOnCastFailConcreteSource := hasGCOrTypedRef && railshotGCBrOnCastFailConcreteSource(wasmBytes)
+	exactGCBrOnCastNullabilitySource := hasGCOrTypedRef && railshotGCBrOnCastNullabilitySource(wasmBytes)
+	exactGCBrOnCastFailNullabilitySource := hasGCOrTypedRef && railshotGCBrOnCastFailNullabilitySource(wasmBytes)
+	var (
+		gcTypeSubtypingDeclarationsSourceVariant           uint8
+		gcTypeSubtypingRecursiveFunctionsSourceVariant     uint8
+		gcTypeSubtypingRefFuncGlobalsSourceVariant         uint8
+		gcTypeSubtypingRefTestSingleSourceVariant          uint8
+		gcTypeSubtypingLinkSourceVariant                   uint8
+		gcTypeSubtypingFinalityLinkSourceVariant           uint8
+		gcTypeSubtypingStructLinkSourceVariant             uint8
+		gcTypeSubtypingStructProjectionLinkSourceVariant   uint8
+		gcTypeSubtypingStructMismatchLinkSourceVariant     uint8
+		gcTypeSubtypingIndependentStructLinkSourceVariant  uint8
+		gcTypeSubtypingExtendedProjectionLinkSourceVariant uint8
+		gcTypeSubtypingDuplicateRecursiveLinkSourceVariant uint8
+		gcTypeSubtypingExtendedRecursiveLinkSourceVariant  uint8
+		gcTypeSubtypingCrossGroupMismatchLinkSourceVariant uint8
+		gcTypeSubtypingTransitiveMismatchLinkSourceVariant uint8
+	)
+	if hasGCOrTypedRef {
+		gcTypeSubtypingDeclarationsSourceVariant = railshotGCTypeSubtypingDeclarationsSource(wasmBytes)
+		gcTypeSubtypingRecursiveFunctionsSourceVariant = railshotGCTypeSubtypingRecursiveFunctionsSource(wasmBytes)
+		gcTypeSubtypingRefFuncGlobalsSourceVariant = railshotGCTypeSubtypingRefFuncGlobalsSource(wasmBytes)
+		gcTypeSubtypingRefTestSingleSourceVariant = railshotGCTypeSubtypingRefTestSingleSource(wasmBytes)
+		gcTypeSubtypingLinkSourceVariant = railshotGCTypeSubtypingLinkSource(wasmBytes)
+		gcTypeSubtypingFinalityLinkSourceVariant = railshotGCTypeSubtypingFinalityLinkSource(wasmBytes)
+		gcTypeSubtypingStructLinkSourceVariant = railshotGCTypeSubtypingStructLinkSource(wasmBytes)
+		gcTypeSubtypingStructProjectionLinkSourceVariant = railshotGCTypeSubtypingStructProjectionLinkSource(wasmBytes)
+		gcTypeSubtypingStructMismatchLinkSourceVariant = railshotGCTypeSubtypingStructMismatchLinkSource(wasmBytes)
+		gcTypeSubtypingIndependentStructLinkSourceVariant = railshotGCTypeSubtypingIndependentStructLinkSource(wasmBytes)
+		gcTypeSubtypingExtendedProjectionLinkSourceVariant = railshotGCTypeSubtypingExtendedProjectionLinkSource(wasmBytes)
+		gcTypeSubtypingDuplicateRecursiveLinkSourceVariant = railshotGCTypeSubtypingDuplicateRecursiveLinkSource(wasmBytes)
+		gcTypeSubtypingExtendedRecursiveLinkSourceVariant = railshotGCTypeSubtypingExtendedRecursiveLinkSource(wasmBytes)
+		gcTypeSubtypingCrossGroupMismatchLinkSourceVariant = railshotGCTypeSubtypingCrossGroupMismatchLinkSource(wasmBytes)
+		gcTypeSubtypingTransitiveMismatchLinkSourceVariant = railshotGCTypeSubtypingTransitiveMismatchLinkSource(wasmBytes)
+	}
+	exactGCTypeSubtypingRuntimeCallCastSource := hasGCOrTypedRef && railshotGCTypeSubtypingRuntimeCallCastSource(wasmBytes)
+	exactGCTypeSubtypingRuntimeFinalityCallCastSource := hasGCOrTypedRef && railshotGCTypeSubtypingRuntimeFinalityCallCastSource(wasmBytes)
+	exactGCTypeSubtypingRuntimeTypedTableCallSource := hasGCOrTypedRef && railshotGCTypeSubtypingRuntimeTypedTableCallSource(wasmBytes)
+	exactGCTypeSubtypingNonFlatExportSource := hasGCOrTypedRef && railshotGCTypeSubtypingNonFlatExportSource(wasmBytes)
+	exactGCRootedScalarSource := hasGCOrTypedRef && railshotGCRootedScalarSource(wasmBytes)
+	exactGCStructGetSource := hasGCOrTypedRef && railshotGCStructGetSource(wasmBytes)
+	exactGCStructMutationSource := hasGCOrTypedRef && railshotGCStructMutationSource(wasmBytes)
+	exactGCStructNullSource := hasGCOrTypedRef && railshotGCStructNullSource(wasmBytes)
+	exactGCStructPackedSource := hasGCOrTypedRef && railshotGCStructPackedSource(wasmBytes)
+	exactGCStructBasicSource := hasGCOrTypedRef && railshotGCStructBasicSource(wasmBytes)
+	exactGCStructNumericGlobalsSource := hasGCOrTypedRef && railshotGCStructNumericGlobalsSource(wasmBytes)
+	exactGCArrayLocalSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayLocalSource(wasmBytes)
+	exactGCArrayUniformSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayUniformSource(wasmBytes)
+	exactGCArrayFixedLocalSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayFixedLocalSource(wasmBytes)
+	exactGCArrayFixedOfficialSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayFixedOfficialSource(wasmBytes)
+	exactGCArrayDefaultOfficialSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayDefaultOfficialSource(wasmBytes)
+	exactGCArrayPackedDataSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayPackedDataSource(wasmBytes)
+	exactGCArrayReferenceSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayReferenceSource(wasmBytes)
+	exactGCArrayInitElemSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayInitElemSource(wasmBytes)
+	exactGCArrayInitDataSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayInitDataSource(wasmBytes)
+	exactGCArrayFillSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayFillSource(wasmBytes)
+	exactGCArrayCopySource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayCopySource(wasmBytes)
 	narrowFrontendFeatures(&features, requiredByModule)
 	if buildfeatures.Threads != 0 && requiredByModule.IsEnabled(CoreFeatureThreads) {
 		if err := validateThreadedExecutionBoundary(m, cfg.boundsChecks, &validationAnalysis); err != nil {

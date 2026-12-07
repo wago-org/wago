@@ -103,27 +103,91 @@ func (f *integerEmitter) bulkRange(offset enc.Reg) {
 }
 
 func (f *integerEmitter) bulkLoop(fill, backward bool) {
-	loop := f.Position()
-	f.emitProductionInterruptPoll()
-	if backward {
-		f.a.Addi(enc.X5, enc.X5, -1)
-		f.a.Addi(enc.X6, enc.X6, -1)
-	}
-	if fill {
-		f.a.Sb(enc.X6, enc.X5, 0)
-	} else {
-		f.a.Lbu(enc.X29, enc.X6, 0)
-		f.a.Sb(enc.X29, enc.X5, 0)
-	}
+	// Fast 8-byte word loop for forward aligned fills and non-backward copies.
+	// Periodically polls interrupts every 256 words and falls through to the
+	// byte loop for any <8-byte tail or unaligned range.
 	if !backward {
+		var skipFast []int
+		f.a.Addi(enc.X28, enc.Zero, 8)
+		skipFast = append(skipFast, f.a.Len())
+		f.a.Branch(enc.LTU, enc.X7, enc.X28, 0)
+		if fill {
+			f.a.Andi(enc.X28, enc.X5, 7)
+		} else {
+			f.a.Or(enc.X28, enc.X5, enc.X6)
+			f.a.Andi(enc.X28, enc.X28, 7)
+		}
+		skipFast = append(skipFast, f.a.Len())
+		f.a.Branch(enc.NE, enc.X28, enc.Zero, 0)
+
+		if fill {
+			// Broadcast low byte across all 8 bytes in X6 (survives
+			// emitProductionInterruptPoll which clobbers X28/X29; low byte of
+			// X6 stays identical for any remaining byte tail).
+			f.a.Andi(enc.X6, enc.X6, 0xff)
+			f.a.Constant64(enc.X29, 0x0101010101010101)
+			f.a.Mul(enc.X6, enc.X6, enc.X29)
+		}
+		wordLoop := f.Position()
+		f.emitProductionInterruptPoll()
+		if fill {
+			f.a.Sd(enc.X6, enc.X5, 0)
+			f.a.Addi(enc.X5, enc.X5, 8)
+		} else {
+			f.a.Ld(enc.X29, enc.X6, 0)
+			f.a.Sd(enc.X29, enc.X5, 0)
+			f.a.Addi(enc.X5, enc.X5, 8)
+			f.a.Addi(enc.X6, enc.X6, 8)
+		}
+		f.a.Addi(enc.X7, enc.X7, -8)
+		f.a.Addi(enc.X29, enc.Zero, 8)
+		backWord := f.a.Len()
+		f.a.Branch(enc.GEU, enc.X7, enc.X29, 0)
+		if err := f.a.PatchBranch(backWord, wordLoop); err != nil {
+			f.err = err
+		}
+		allDone := f.a.Len()
+		f.a.Branch(enc.EQ, enc.X7, enc.Zero, 0)
+		for _, site := range skipFast {
+			if err := f.a.PatchBranch(site, f.Position()); err != nil {
+				f.err = err
+			}
+		}
+
+		loop := f.Position()
+		f.emitProductionInterruptPoll()
+		if fill {
+			f.a.Sb(enc.X6, enc.X5, 0)
+		} else {
+			f.a.Lbu(enc.X29, enc.X6, 0)
+			f.a.Sb(enc.X29, enc.X5, 0)
+		}
 		f.a.Addi(enc.X5, enc.X5, 1)
 		if !fill {
 			f.a.Addi(enc.X6, enc.X6, 1)
 		}
+		f.a.Addi(enc.X7, enc.X7, -1)
+		back := f.a.Len()
+		f.a.Branch(enc.NE, enc.X7, enc.Zero, 0)
+		if err := f.a.PatchBranch(back, loop); err != nil {
+			f.err = err
+		}
+		if err := f.a.PatchBranch(allDone, f.Position()); err != nil {
+			f.err = err
+		}
+		return
 	}
+
+	loop := f.Position()
+	f.emitProductionInterruptPoll()
+	f.a.Addi(enc.X5, enc.X5, -1)
+	f.a.Addi(enc.X6, enc.X6, -1)
+	f.a.Lbu(enc.X29, enc.X6, 0)
+	f.a.Sb(enc.X29, enc.X5, 0)
 	f.a.Addi(enc.X7, enc.X7, -1)
-	back := f.a.BranchLong(enc.NE, enc.X7, enc.Zero)
-	if err := f.Patch(back, loop); err != nil {
+	back := f.a.Len()
+	f.a.Branch(enc.NE, enc.X7, enc.Zero, 0)
+	if err := f.a.PatchBranch(back, loop); err != nil {
 		f.err = err
 	}
 }

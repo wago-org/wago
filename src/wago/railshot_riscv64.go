@@ -101,11 +101,14 @@ func railshotHostIndirectOwnedSyncThunk(index uint32, params, results int) []byt
 	return railshot.HostIndirectOwnedSyncThunk(index, params, results)
 }
 
-func railshotAdmitSource(data []byte, m *wasm.Module) error {
-	if err := railshot.AdmitProductionSource(data); err != nil {
+func railshotAdmitSource(data []byte, m *wasm.Module, required CoreFeatures) error {
+	hasEH := required.IsEnabled(CoreFeatureExceptionHandling)
+	hasGC := required.IsEnabled(CoreFeatureGC) || required.IsEnabled(CoreFeatureTypedFunctionReferences)
+	hasRef := required.IsEnabled(CoreFeatureReferenceTypes)
+	if err := railshot.AdmitProductionSourceWithFeatures(data, hasEH, hasGC, hasRef); err != nil {
 		return err
 	}
-	if buildfeatures.ExceptionHandling != 0 && railshot.AdmitExceptionHandlingModule(m) {
+	if hasEH && buildfeatures.ExceptionHandling != 0 && railshot.AdmitExceptionHandlingModule(m) {
 		return railshot.AdmitExceptionHandlingInitializers(m)
 	}
 	return railshot.AdmitPublicInitializers(m)

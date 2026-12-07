@@ -23,7 +23,7 @@ func railshotNeedsLegacyGCProducts(*Compiled) bool { return false }
 func railshotLegacyI31ProductMask(*Compiled) uint16     { return 0 }
 func railshotPrimitiveReferenceContract(*Compiled) bool { return false }
 
-func railshotAdmitSource([]byte, *wasm.Module) error                                    { return nil }
+func railshotAdmitSource([]byte, *wasm.Module, CoreFeatures) error                      { return nil }
 func railshotI31CoreSource([]byte) bool                                                 { return false }
 func railshotConfigureI31Core(bool, *railshotCompileOptions)                            {}
 func railshotGeneralI31Module(*wasm.Module) bool                                        { return false }

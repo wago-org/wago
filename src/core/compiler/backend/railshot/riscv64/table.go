@@ -2593,26 +2593,33 @@ func admitOwnedTwoTable32InitDrop(m *wasm.Module, production, public bool) bool 
 // Imported storage uses the retained canonical target ABI, never the private
 // same-instance pilot. Count and capacity limits precede validation/copies.
 func admitTableProfile(m *wasm.Module, production, importedTables bool) (bool, error) {
-	immediate := buildfeatures.GC != 0 && production && importedTables && admitRV64ImmediateReferenceModule(m)
-	rootedScalar := admitRV64GCRootedScalarModule(m)
-	// Exact i31-table products use compact immediate carriers rather than
-	// callable funcref descriptors. Their classifiers pin the sole table and
-	// either every table instruction/segment or the imported initializer.
-	if buildfeatures.GC != 0 && production && importedTables && (admitRV64I31TableProduct(m) || admitRV64GCRefEq(m) || admitRV64GCRefTestTable(m) || admitRV64GCRefTestConcrete(m) || admitRV64GCRefCastConcrete(m) || admitRV64GCBrOnCastConcrete(m) || admitRV64GCBrOnCastFailConcrete(m) || admitRV64GCRefTestAbstract(m) || admitRV64GCExtern(m) || admitRV64GCRefCastAbstract(m) || admitRV64GCBrOnCastAbstract(m) || admitRV64GCBrOnCastFailAbstract(m)) {
-		return true, nil
-	}
-	// The exact typed-table subtype product pins its indexed table and typed
-	// element payload in full; generic public-table admission is funcref-only.
-	if buildfeatures.GC != 0 && production && importedTables && admitRV64GCTypeSubtypingRuntimeTypedTableCall(m) {
-		return true, nil
+	return admitTableProfileCore(m, production, importedTables, false)
+}
+
+func admitTableProfileCore(m *wasm.Module, production, importedTables, skipGCRefProbes bool) (bool, error) {
+	var immediate, rootedScalar bool
+	if !skipGCRefProbes {
+		immediate = buildfeatures.GC != 0 && production && importedTables && admitRV64ImmediateReferenceModule(m)
+		rootedScalar = admitRV64GCRootedScalarModule(m)
+		// Exact i31-table products use compact immediate carriers rather than
+		// callable funcref descriptors. Their classifiers pin the sole table and
+		// either every table instruction/segment or the imported initializer.
+		if buildfeatures.GC != 0 && production && importedTables && (admitRV64I31TableProduct(m) || admitRV64GCRefEq(m) || admitRV64GCRefTestTable(m) || admitRV64GCRefTestConcrete(m) || admitRV64GCRefCastConcrete(m) || admitRV64GCBrOnCastConcrete(m) || admitRV64GCBrOnCastFailConcrete(m) || admitRV64GCRefTestAbstract(m) || admitRV64GCExtern(m) || admitRV64GCRefCastAbstract(m) || admitRV64GCBrOnCastAbstract(m) || admitRV64GCBrOnCastFailAbstract(m)) {
+			return true, nil
+		}
+		// The exact typed-table subtype product pins its indexed table and typed
+		// element payload in full; generic public-table admission is funcref-only.
+		if buildfeatures.GC != 0 && production && importedTables && admitRV64GCTypeSubtypingRuntimeTypedTableCall(m) {
+			return true, nil
+		}
 	}
 	if err := ownedTableBounds(m, production && importedTables); err != nil {
 		return false, err
 	}
-	if buildfeatures.GC != 0 && admitRV64GCArrayReference(m) {
+	if !skipGCRefProbes && buildfeatures.GC != 0 && admitRV64GCArrayReference(m) {
 		return false, nil
 	}
-	if production && importedTables && isCore3RefIsNullExecution(m) {
+	if !skipGCRefProbes && production && importedTables && isCore3RefIsNullExecution(m) {
 		return true, nil
 	}
 	if m.ImportedTableCount() != 0 && (!production || !importedTables) {

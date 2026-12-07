@@ -130,6 +130,69 @@ type LazyCompiler struct {
 // Returns (nil, nil) if the module uses RV64-specific profiles (SWAR SIMD,
 // exceptions, native tail calls, reference functions, or custom instructions)
 // that must take the eager CompileModuleWith path.
+func pureNumericLazyValidated(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis) bool {
+	if m == nil || analysis == nil || !analysis.ValidFor(m) {
+		return false
+	}
+	if analysis.Flags()&(wasm.ValidatedFuncUsesReferenceTypes|
+		wasm.ValidatedFuncUsesTypedFunctionReferences|
+		wasm.ValidatedFuncUsesGC|
+		wasm.ValidatedFuncUsesRefFunc|
+		wasm.ValidatedFuncUsesExceptionHandling) != 0 {
+		return false
+	}
+	if len(m.Tags) != 0 || len(m.StringRefs) != 0 {
+		return false
+	}
+	for _, rec := range m.Types {
+		if len(rec.SubTypes) != 1 {
+			return false
+		}
+		st := &rec.SubTypes[0]
+		if !st.Final || st.HasPrefix || len(st.Supers) != 0 || st.Comp.Kind != wasm.CompFunc {
+			return false
+		}
+		for _, t := range st.Comp.Params {
+			if t.Kind() == wasm.ValRef {
+				return false
+			}
+		}
+		for _, t := range st.Comp.Results {
+			if t.Kind() == wasm.ValRef {
+				return false
+			}
+		}
+	}
+	for _, imp := range m.Imports {
+		switch imp.Type.Kind {
+		case wasm.ExternGlobal:
+			if imp.Type.GlobalType().Type.Kind() == wasm.ValRef {
+				return false
+			}
+		case wasm.ExternTable:
+			if !wasm.EqualValType(wasm.RefVal(imp.Type.TableType().Ref), wasm.FuncRef) {
+				return false
+			}
+		}
+	}
+	for _, g := range m.Globals {
+		if g.Type.Type.Kind() == wasm.ValRef {
+			return false
+		}
+	}
+	for _, t := range m.Tables {
+		if !wasm.EqualValType(wasm.RefVal(t.Type.Ref), wasm.FuncRef) || t.Init != nil {
+			return false
+		}
+	}
+	for _, e := range m.Elements {
+		if e.Kind.Kind == wasm.ElemTypedExprs {
+			return false
+		}
+	}
+	return true
+}
+
 func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.ValidatedModuleAnalysis) (*LazyCompiler, error) {
 	if m == nil || len(m.Code) == 0 || m.TagCount() != 0 ||
 		opts.NativeTailCalls || opts.NativeReferenceCalls || opts.NativeReferenceFunctions ||
@@ -138,7 +201,7 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 		return nil, nil
 	}
 	if analysis != nil && analysis.ValidFor(m) &&
-		analysis.Flags()&(wasm.ValidatedFuncUsesSIMD|wasm.ValidatedFuncUsesReferenceTypes|wasm.ValidatedFuncUsesBulkMemory) != 0 {
+		analysis.Flags()&(wasm.ValidatedFuncUsesSIMD|wasm.ValidatedFuncUsesReferenceTypes|wasm.ValidatedFuncUsesGC|wasm.ValidatedFuncUsesTypedFunctionReferences|wasm.ValidatedFuncUsesExceptionHandling) != 0 {
 		return nil, nil
 	}
 	if usesSWAR, err := UsesSWARWithAnalysis(m, analysis); err != nil || usesSWAR {
@@ -147,10 +210,11 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 	opts.production = true
 	opts.publicStarts = true
 	opts.hostImports = true
-	if err := admitShapeProfileFunctions(m, true, true, true, false, false); err != nil {
+	pureNumeric := pureNumericLazyValidated(m, analysis)
+	if err := admitShapeProfileFunctionsCore(m, true, true, true, false, false, pureNumeric); err != nil {
 		return nil, nil
 	}
-	state, err := admitStatePolicy(m, true, true, true, opts.Interruptible && opts.ForeignTableCalls)
+	state, err := admitStatePolicyCore(m, true, true, true, opts.Interruptible && opts.ForeignTableCalls, pureNumeric)
 	if err != nil {
 		return nil, nil
 	}
@@ -163,9 +227,17 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 	for i := range m.Code {
 		totalBody += len(m.Code[i].BodyBytes)
 	}
-	slabBytes := totalBody*24 + 1<<20
-	if slabBytes < 2<<20 {
-		slabBytes = 2 << 20
+	var slabBytes int
+	if totalBody < 16<<10 {
+		slabBytes = totalBody*24 + 64<<10
+		if slabBytes < 256<<10 {
+			slabBytes = 256 << 10
+		}
+	} else {
+		slabBytes = totalBody*24 + 1<<20
+		if slabBytes < 2<<20 {
+			slabBytes = 2 << 20
+		}
 	}
 	if slabBytes > 256<<20 {
 		slabBytes = 256 << 20
@@ -428,17 +500,48 @@ type lazyCompiledFunc struct {
 	directBounded bool
 }
 
+type rv64LazyScratch struct {
+	worker   shared.ScalarState
+	emission functionEmissionScratch
+}
+
+var idleRV64LazyScratch atomic.Pointer[rv64LazyScratch]
+
+func takeRV64LazyScratch() *rv64LazyScratch {
+	if s := idleRV64LazyScratch.Swap(nil); s != nil {
+		return s
+	}
+	return new(rv64LazyScratch)
+}
+
+func releaseRV64LazyScratch(s *rv64LazyScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.emission.code) > 256<<10 {
+		s.emission.code = nil
+	}
+	if !idleRV64LazyScratch.CompareAndSwap(nil, s) {
+		s.worker.FinishWorker()
+	}
+}
+
 func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	const scalarEffects = wasm.ValidatedFuncHasLoop | wasm.ValidatedFuncHasDirectCall |
 		wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasCallRef |
 		wasm.ValidatedFuncTouchesMemory | wasm.ValidatedFuncTouchesTable |
 		wasm.ValidatedFuncTouchesGlobal | wasm.ValidatedFuncUsesSIMD
 	hasAnalysis := lc.analysis != nil && lc.analysis.ValidFor(lc.m)
-	var worker shared.ScalarState
-	defer worker.FinishWorker()
-	var emissionScratch functionEmissionScratch
+	ls := takeRV64LazyScratch()
+	defer releaseRV64LazyScratch(ls)
 
-	results := make([]lazyCompiledFunc, len(batch))
+	var singleResult [1]lazyCompiledFunc
+	var results []lazyCompiledFunc
+	if len(batch) == 1 {
+		results = singleResult[:]
+	} else {
+		results = make([]lazyCompiledFunc, len(batch))
+	}
 	totalEmitBytes := 0
 	for bi, fIdx := range batch {
 		ft, ok := lc.m.LocalFuncType(fIdx)
@@ -463,7 +566,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		if !lc.opts.ForceFallback && (!hasAnalysis || lc.analysis.Func(fIdx).Flags&scalarEffects == 0) {
 			summary := shared.AdmitScalarFunction(&lc.m.Code[fIdx], ft)
 			if summary.Eligible {
-				code, info, err = compileFunctionMode(&worker, &lc.m.Code[fIdx], ft, summary, scalarRegisters[:], mode, nil)
+				code, info, err = compileFunctionMode(&ls.worker, &lc.m.Code[fIdx], ft, summary, scalarRegisters[:], mode, ls.emission.code)
 				if err != nil {
 					return fmt.Errorf("rv64: lazy function %d: %w", fIdx, err)
 				}
@@ -475,35 +578,50 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			if err != nil {
 				return fmt.Errorf("rv64: lazy function %d: %w", fIdx, err)
 			}
-			code, info, calls, err = emitIntegerFunction(&lc.m.Code[fIdx], ft, &lc.state, summary, mode, &emissionScratch)
+			code, info, calls, err = emitIntegerFunction(&lc.m.Code[fIdx], ft, &lc.state, summary, mode, &ls.emission)
 			if err != nil {
 				return fmt.Errorf("rv64: lazy function %d: %w", fIdx, err)
 			}
 		}
-		// Clone emitted bytes since emissionScratch reuses its slice across functions.
-		codeCopy := append([]byte(nil), code...)
+		// Only clone emitted bytes when compiling multiple functions in a batch
+		// (ls.emission reuses its backing slice on the next iteration).
+		codeBuf := code
+		if len(batch) > 1 {
+			codeBuf = append([]byte(nil), code...)
+		}
 		directOff := 0
 		directBounded := false
 		if fIdx/64 < len(lc.directExports) && lc.directExports[fIdx/64]&(1<<uint(fIdx%64)) != 0 &&
-			directIntegerSignature(ft) && boundedDirectInteger(&lc.m.Code[fIdx], codeCopy, info.FrameBytes) {
-			direct := (len(codeCopy) + 15) &^ 15
+			directIntegerSignature(ft) && boundedDirectInteger(&lc.m.Code[fIdx], codeBuf, info.FrameBytes) {
+			direct := (len(codeBuf) + 15) &^ 15
 			if adapter := directIntegerAdapter(-int64(direct), len(ft.Params), len(ft.Results)); len(adapter) != 0 {
-				for len(codeCopy) < direct {
-					codeCopy = append(codeCopy, 0x13, 0, 0, 0)
+				if len(batch) == 1 {
+					// Avoid mutating ls.emission's backing array past len(code) if shared.
+					grown := make([]byte, direct+len(adapter))
+					copy(grown, codeBuf)
+					for p := len(codeBuf); p < direct; p += 4 {
+						grown[p] = 0x13
+					}
+					copy(grown[direct:], adapter)
+					codeBuf = grown
+				} else {
+					for len(codeBuf) < direct {
+						codeBuf = append(codeBuf, 0x13, 0, 0, 0)
+					}
+					codeBuf = append(codeBuf, adapter...)
 				}
-				codeCopy = append(codeCopy, adapter...)
 				directOff = direct
 				directBounded = lc.opts.Optimizations["prepared-bounded-entry"]
 			}
 		}
 		results[bi] = lazyCompiledFunc{
 			localIdx:      fIdx,
-			code:          codeCopy,
+			code:          codeBuf,
 			calls:         calls,
 			directOff:     directOff,
 			directBounded: directBounded,
 		}
-		totalEmitBytes += (len(codeCopy) + 15) &^ 15
+		totalEmitBytes += (len(codeBuf) + 15) &^ 15
 	}
 	if totalEmitBytes == 0 {
 		return nil

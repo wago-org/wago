@@ -147,10 +147,95 @@ func (f *integerEmitter) emitExpression(id shared.OperandID, index int) {
 			f.unaryOperation(v.Op, reg, v.InputWide, v.Wide)
 			return
 		}
+		if rv := f.expressions.Value(right); rv.Kind == shared.ExpressionConstant && !profileEnabled && !f.mode.referenceFunctions {
+			if f.tryPureBinaryImmediate(v.Op, reg, rv.Payload, v.InputWide) {
+				f.emitExpressionOrigin(id)
+				return
+			}
+		}
 		f.emitExpressionRight(right, index+1)
 		f.emitExpressionOrigin(id)
 		f.pureBinaryOperation(v.Op, reg, expressionRegisters[index+1], v.InputWide)
 	}
+}
+
+func (f *integerEmitter) tryPureBinaryImmediate(op shared.IntOp, reg uint8, payload int64, wide bool) bool {
+	r := enc.Reg(reg)
+	imm := payload
+	if !wide {
+		imm = int64(int32(payload))
+	}
+	switch op {
+	case shared.IntAdd:
+		if imm < -2048 || imm > 2047 {
+			return false
+		}
+		if wide {
+			f.a.Addi(r, r, int32(imm))
+		} else {
+			f.a.Addiw(r, r, int32(imm))
+			f.NormalizeI32(reg)
+		}
+		return true
+	case shared.IntSub:
+		neg := -imm
+		if neg < -2048 || neg > 2047 {
+			return false
+		}
+		if wide {
+			f.a.Addi(r, r, int32(neg))
+		} else {
+			f.a.Addiw(r, r, int32(neg))
+			f.NormalizeI32(reg)
+		}
+		return true
+	case shared.IntAnd:
+		if imm < -2048 || imm > 2047 {
+			return false
+		}
+		f.a.Andi(r, r, int32(imm))
+		if !wide && imm < 0 {
+			f.NormalizeI32(reg)
+		}
+		return true
+	case shared.IntXor:
+		if imm < -2048 || imm > 2047 {
+			return false
+		}
+		f.a.Xori(r, r, int32(imm))
+		if !wide && imm < 0 {
+			f.NormalizeI32(reg)
+		}
+		return true
+	case shared.IntShl:
+		if wide {
+			f.a.Slli(r, r, uint8(payload&63))
+		} else {
+			f.a.Slliw(r, r, uint8(payload&31))
+			f.NormalizeI32(reg)
+		}
+		return true
+	case shared.IntShrU:
+		if wide {
+			f.a.Srli(r, r, uint8(payload&63))
+		} else {
+			c := uint8(payload & 31)
+			f.a.Srliw(r, r, c)
+			if c == 0 {
+				f.NormalizeI32(reg)
+			}
+		}
+		return true
+	case shared.IntShrS:
+		if wide {
+			f.a.Srai(r, r, uint8(payload&63))
+		} else {
+			f.a.Sraiw(r, r, uint8(payload&31))
+			f.NormalizeI32(reg)
+		}
+		return true
+	}
+	return false
 }
 
 func (f *integerEmitter) writeExpression(home int32, id shared.OperandID, wide, paired bool) {

@@ -1012,17 +1012,13 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				emit.Load(5, emit.SpillOffset(cond), false)
 				emit.Load(6, emit.SpillOffset(h+1), w)
 				emit.Load(7, emit.SpillOffset(h), w)
-				site := emit.BranchZero(5)
-				emit.Move(5, 7, w)
-				end := emit.Jump()
-				if err = patch(site, position()); err != nil {
+				keepFalse := emit.a.Len()
+				emit.a.Branch(enc.EQ, enc.X5, enc.Zero, 0)
+				emit.a.Add(enc.X6, enc.X7, enc.Zero)
+				if err = emit.a.PatchBranch(keepFalse, emit.a.Len()); err != nil {
 					return integerSummary{}, err
 				}
-				emit.Move(5, 6, w)
-				if err = patch(end, position()); err != nil {
-					return integerSummary{}, err
-				}
-				emit.Store(emit.SpillOffset(h), 5, w)
+				emit.Store(emit.SpillOffset(h), 6, w)
 			}
 			if err = push(w); err != nil {
 				return integerSummary{}, err
@@ -3326,55 +3322,86 @@ func (f *integerEmitter) unaryOperation(op shared.IntOp, reg uint8, w, resultWid
 		}
 	case shared.IntSExt32:
 		f.a.Addiw(value, value, 0)
-	case shared.IntClz, shared.IntCtz, shared.IntPopcnt:
+	case shared.IntPopcnt:
+		// Branchless 64-bit SWAR parallel popcount (i32 inputs are already zero-extended).
+		if !w {
+			f.NormalizeI32(reg)
+		}
+		f.a.Srli(temporary, value, 1)
+		f.a.Constant64(count, 0x5555555555555555)
+		f.a.And(temporary, temporary, count)
+		f.a.Sub(value, value, temporary)
+		f.a.Constant64(count, 0x3333333333333333)
+		f.a.Srli(temporary, value, 2)
+		f.a.And(value, value, count)
+		f.a.And(temporary, temporary, count)
+		f.a.Add(value, value, temporary)
+		f.a.Srli(temporary, value, 4)
+		f.a.Add(value, value, temporary)
+		f.a.Constant64(count, 0x0f0f0f0f0f0f0f0f)
+		f.a.And(value, value, count)
+		f.a.Constant64(count, 0x0101010101010101)
+		f.a.Mul(value, value, count)
+		f.a.Srli(value, value, 56)
+	case shared.IntClz:
 		width := 32
 		if w {
 			width = 64
-		}
-		initial := width
-		if op == shared.IntPopcnt {
-			initial = 0
-		}
-		f.Constant(uint8(count), int64(initial), true)
-		done := f.a.BranchLong(enc.EQ, value, enc.Zero)
-		f.Constant(uint8(count), 0, true)
-		start := f.Position()
-		if op == shared.IntPopcnt {
-			f.a.Addi(temporary, value, -1)
-			f.a.And(value, value, temporary)
-			f.a.Addi(count, count, 1)
-			again := f.a.BranchLong(enc.NE, value, enc.Zero)
-			if e := f.Patch(again, start); e != nil {
-				f.err = e
-			}
 		} else {
-			if op == shared.IntClz {
-				f.a.Srli(temporary, value, uint8(width-1))
-			} else {
-				f.a.Andi(temporary, value, 1)
+			f.NormalizeI32(reg)
+		}
+		f.a.Addi(count, enc.Zero, int32(width))
+		zeroDone := f.a.Len()
+		f.a.Branch(enc.EQ, value, enc.Zero, 0)
+		f.a.Addi(count, enc.Zero, 0)
+		if !w {
+			f.a.Slli(value, value, 32)
+		}
+		for _, step := range []uint8{32, 16, 8, 4, 2, 1} {
+			if !w && step == 32 {
+				continue
 			}
-			stop := f.a.BranchLong(enc.NE, temporary, enc.Zero)
-			if op == shared.IntClz {
-				f.a.Slli(value, value, 1)
-				if !w {
-					f.NormalizeI32(reg)
-				}
-			} else {
-				f.a.Srli(value, value, 1)
-			}
-			f.a.Addi(count, count, 1)
-			back := f.Jump()
-			if e := f.Patch(back, start); e != nil {
-				f.err = e
-			}
-			if e := f.Patch(stop, f.Position()); e != nil {
+			f.a.Srli(temporary, value, 64-step)
+			skip := f.a.Len()
+			f.a.Branch(enc.NE, temporary, enc.Zero, 0)
+			f.a.Addi(count, count, int32(step))
+			f.a.Slli(value, value, step)
+			if e := f.a.PatchBranch(skip, f.Position()); e != nil {
 				f.err = e
 			}
 		}
-		if e := f.Patch(done, f.Position()); e != nil {
+		if e := f.a.PatchBranch(zeroDone, f.Position()); e != nil {
 			f.err = e
 		}
-		f.Move(reg, uint8(count), true)
+		f.a.Add(value, count, enc.Zero)
+	case shared.IntCtz:
+		width := 32
+		if w {
+			width = 64
+		} else {
+			f.NormalizeI32(reg)
+		}
+		f.a.Addi(count, enc.Zero, int32(width))
+		zeroDone := f.a.Len()
+		f.a.Branch(enc.EQ, value, enc.Zero, 0)
+		f.a.Addi(count, enc.Zero, 0)
+		for _, step := range []uint8{32, 16, 8, 4, 2, 1} {
+			if !w && step == 32 {
+				continue
+			}
+			f.a.Slli(temporary, value, 64-step)
+			skip := f.a.Len()
+			f.a.Branch(enc.NE, temporary, enc.Zero, 0)
+			f.a.Addi(count, count, int32(step))
+			f.a.Srli(value, value, step)
+			if e := f.a.PatchBranch(skip, f.Position()); e != nil {
+				f.err = e
+			}
+		}
+		if e := f.a.PatchBranch(zeroDone, f.Position()); e != nil {
+			f.err = e
+		}
+		f.a.Add(value, count, enc.Zero)
 	default:
 		f.err = fmt.Errorf("rv64: unsupported integer unary %d", op)
 	}
