@@ -667,7 +667,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		nativeGCABIVersion = gc.NativeABIVersion
 	}
 	c := newCompilerCompiled()
-	c.codeCache.lazy = lazyState
+	c.ensureCompileIndexes().lazy = lazyState
 	c.codeCache.recordGCHelperUses(cm.GCHelperUses)
 	c.codeCache.recordAtomicHelperUses(cm.AtomicHelperUses)
 	c.code = code
@@ -868,6 +868,9 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		return nil, joinPrimary(fmt.Errorf("compile: %w", err), compiled.Close())
 	}
 	published, err := publishCompilerCompiled(compiled)
+	if err == nil && useLazy {
+		m.DropPostMetadataRetainedData()
+	}
 	if err != nil || staged == nil {
 		return published, err
 	}

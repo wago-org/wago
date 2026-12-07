@@ -725,6 +725,20 @@ func (m *Module) HasNameMetadata() bool {
 	return m != nil && (m.NameSec != nil || len(m.RawNameSecPayload) != 0)
 }
 
+// DropPostMetadataRetainedData releases decoded sections that are already
+// materialized into Compiled metadata and never read by lazy codegen.
+func (m *Module) DropPostMetadataRetainedData() {
+	if m == nil {
+		return
+	}
+	m.Customs = nil
+	m.NameSec = nil
+	m.RawNameSecPayload = nil
+	m.Data = nil
+	m.compactData = nil
+	m.compactDataBytes = nil
+}
+
 type MemArg struct {
 	Align  uint32
 	Mem    *MemIdx
