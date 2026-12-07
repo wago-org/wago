@@ -20,7 +20,12 @@ if len(expected) != source["count"] or len(actual) != len(metadata["workloads"])
     raise ValueError("contract inventory mismatch")
 for ident, entry in expected.items():
     w = actual[ident]
-    if (w["sha256"] != entry["sha256"] or w["export"] != entry["export"] or
+    artifact = pathlib.Path(w["artifact"])
+    if hashlib.sha256(artifact.read_bytes()).hexdigest() != entry["sha256"]:
+        raise ValueError(f"artifact mismatch: {ident}")
+    if (w["sha256"] != entry["sha256"] or w["abi"] != "core" or
+        w["features"] != ["mvp"] or w["reset"] != "fresh_instance_per_sample" or
+        w["export"] != entry["export"] or
         w["args"] != [str(v) for v in entry["args"]] or
         w["oracle"] != {"kind": "exact_u64", "expected": entry["expected"]} or
         w.get("host_profile", "") != ("identity-v1" if entry["imports"] == "host_bench" else "")):
