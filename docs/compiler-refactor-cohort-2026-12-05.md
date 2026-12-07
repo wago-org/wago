@@ -5305,7 +5305,9 @@ On the local 163-contract snapshot (source manifest SHA-256
 `8ce77137a33efb8c001bbe140d3794218fa18d9874738b6571155a933f013a44`),
 12 alternating fresh-process pairs per contract used the wasm.fyi Wago adapter
 to compile, instantiate and make one checked call. All results matched their
-oracles. The geometric and arithmetic means of the per-contract median paired
+oracles. The adapters used standard Go 1.27.1 on Darwin ARM64 with
+`GOMAXPROCS=1`, one function worker, deferred bounds checks and the platform's
+built-in signal-backed guard pages. The geometric and arithmetic means of the per-contract median paired
 candidate/main ratios were 1.0022 and 1.0024 respectively. The means of the
 per-contract median elapsed times were 2.573 ms for main and 2.577 ms for the
 branch. Timing includes adapter startup after process creation, file reading,
