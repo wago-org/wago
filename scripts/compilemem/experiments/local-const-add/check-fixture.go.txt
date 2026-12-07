@@ -26,7 +26,7 @@ func main() {
 		for _, input := range []uint32{0, 1, 0x7fffffff, 0xffffffff} {
 			got, err := instance.Invoke(fmt.Sprintf("f%d", index), uint64(input))
 			want := uint32(int64(input) + int64(index-64))
-			if err != nil || len(got) != 1 || uint32(got[0]) != want {
+			if err != nil || len(got) != 1 || got[0] != uint64(want) {
 				panic(fmt.Sprintf("f%d(%d) = %v, %v; want %d", index, input, got, err, want))
 			}
 		}
