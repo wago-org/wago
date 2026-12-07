@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
@@ -23,7 +22,7 @@ func (p *floatMapPlan) spend() bool {
 }
 
 func (f *fn) emitIntegerLoadMap(source *wasm.Reader) {
-	if !integerLoadMapEnabled || !f.opt(optDotLoopVector) || f.loopInterruptible() || f.moduleEH || f.localBase != 0 || len(f.customInstructions) != 0 || f.memoryAddr64(0) || f.threadedMemory0 {
+	if !integerLoadMapEnabled {
 		return
 	}
 	if len(f.intervalLast) != 0 && (!integerMapIntervalsEnabled || !f.intervalControl || f.intervalActive != 0) {

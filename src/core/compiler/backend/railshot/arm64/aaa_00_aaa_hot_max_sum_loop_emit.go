@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
@@ -43,7 +42,7 @@ func (f *fn) hasMaxSumPrefix(source *wasm.Reader) bool {
 }
 
 func (f *fn) emitMaxSumLoop(source *wasm.Reader) {
-	if !maxSumLoopEnabled || !f.opt(optDotLoopVector) || f.loopInterruptible() || f.moduleEH || f.localBase != 0 || len(f.customInstructions) != 0 || f.tracksGCFrameRoots() || f.memoryAddr64(0) || f.threadedMemory0 || f.a.Len() > 64<<10 {
+	if !maxSumLoopEnabled || f.tracksGCFrameRoots() || f.a.Len() > 64<<10 {
 		return
 	}
 	if len(f.intervalLast) != 0 && (!integerMapIntervalsEnabled || !f.intervalControl || f.intervalActive != 0) {

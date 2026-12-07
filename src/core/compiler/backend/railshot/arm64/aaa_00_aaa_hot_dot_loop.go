@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
@@ -162,9 +161,7 @@ func (f *fn) inspectDotLoop(r *wasm.Reader) (plan dotLoopPlan, ok bool) {
 // Other final locals use canonical slots. Both paths therefore satisfy the
 // scalar lowering's final local-storage state, with value/range facts cleared.
 func (f *fn) emitDotLoop(r *wasm.Reader) {
-	if !f.opt(optDotLoopVector) || f.dotLoop != nil || f.usesCalls || f.loopInterruptible() || f.moduleEH ||
-		f.localBase != 0 || len(f.customInstructions) != 0 || len(f.intervalLast) != 0 ||
-		f.depth() != 0 || f.memoryAddr64(0) || f.threadedMemory0 {
+	if f.dotLoop != nil || f.usesCalls || len(f.intervalLast) != 0 || f.depth() != 0 {
 		return
 	}
 	plan, ok := f.inspectDotLoop(r)

@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
@@ -28,7 +27,7 @@ func (f *fn) inspectAbsReduceLoop(source *wasm.Reader) (shared.AbsReducePlan, bo
 }
 
 func (f *fn) emitAbsReduceLoop(source *wasm.Reader) {
-	if !f.opt(optDotLoopVector) || f.loopInterruptible() || f.moduleEH || f.localBase != 0 || len(f.customInstructions) != 0 || len(f.intervalLast) != 0 || f.memoryAddr64(0) || f.threadedMemory0 {
+	if len(f.intervalLast) != 0 {
 		return
 	}
 	p, ok := f.inspectAbsReduceLoop(source)

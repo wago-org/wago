@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
@@ -215,7 +214,7 @@ func (f *fn) scanIntegerWordMap(source *wasm.Reader, p *integerWordMapPlan) bool
 }
 
 func (f *fn) emitIntegerWordMap(source *wasm.Reader) {
-	if !integerWordMapEnabled || !f.opt(optDotLoopVector) || f.loopInterruptible() || f.moduleEH || f.localBase != 0 || len(f.customInstructions) != 0 || f.memoryAddr64(0) || f.threadedMemory0 {
+	if !integerWordMapEnabled {
 		return
 	}
 	// The driver canonicalizes interval residents at the source loop boundary.

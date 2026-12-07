@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
@@ -1136,17 +1135,25 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				}
 				f.emitPureReduce(r)
 				if f.loopMemory {
-					f.emitMaxSumLoop(r)
-					f.emitByteReduceLoop(r)
-					f.emitDotLoop(r)
-					if !recipeFacts.complete || recipeFacts.loads >= 6 && recipeFacts.stores >= 2 {
-						f.emitMinPlusLoop(r)
+					// These prerequisites are shared by all dot-loop vector recipes.
+					// Byte reduction has a separate policy and keeps its original order.
+					vectorRecipes := f.opt(optDotLoopVector) && !f.loopInterruptible() && !f.moduleEH &&
+						f.localBase == 0 && len(f.customInstructions) == 0 && !f.memoryAddr64(0) && !f.threadedMemory0
+					if vectorRecipes {
+						f.emitMaxSumLoop(r)
 					}
-					f.emitFloatMapLoop(r)
-					f.emitIntegerLoadMap(r)
-					f.emitIntegerWordMap(r)
-					if !recipeFacts.complete || recipeFacts.signedShift {
-						f.emitAbsReduceLoop(r)
+					f.emitByteReduceLoop(r)
+					if vectorRecipes {
+						f.emitDotLoop(r)
+						if !recipeFacts.complete || recipeFacts.loads >= 6 && recipeFacts.stores >= 2 {
+							f.emitMinPlusLoop(r)
+						}
+						f.emitFloatMapLoop(r)
+						f.emitIntegerLoadMap(r)
+						f.emitIntegerWordMap(r)
+						if !recipeFacts.complete || recipeFacts.signedShift {
+							f.emitAbsReduceLoop(r)
+						}
 					}
 				}
 			}

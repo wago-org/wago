@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
@@ -218,7 +217,7 @@ func (f *fn) inspectMinPlusLoop(r *wasm.Reader) (p minPlusPlan, ok bool) {
 // tail restores every source temporary, including values observable after the
 // loop. Failed guards leave all locals and memory untouched.
 func (f *fn) emitMinPlusLoop(r *wasm.Reader) {
-	if !f.opt(optDotLoopVector) || f.dotLoop != nil || f.loopInterruptible() || f.moduleEH || f.localBase != 0 || len(f.customInstructions) != 0 || len(f.intervalLast) != 0 || f.memoryAddr64(0) || f.threadedMemory0 {
+	if f.dotLoop != nil || len(f.intervalLast) != 0 {
 		return
 	}
 	p, ok := f.inspectMinPlusLoop(r)

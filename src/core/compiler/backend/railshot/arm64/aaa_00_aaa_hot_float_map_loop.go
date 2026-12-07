@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
@@ -255,7 +254,7 @@ func (f *fn) inspectFloatMapLoop(source *wasm.Reader, p *floatMapPlan, integer b
 }
 
 func (f *fn) emitFloatMapLoop(source *wasm.Reader) {
-	if !f.opt(optDotLoopVector) || f.loopInterruptible() || f.moduleEH || f.localBase != 0 || len(f.customInstructions) != 0 || len(f.intervalLast) != 0 || f.memoryAddr64(0) || f.threadedMemory0 {
+	if len(f.intervalLast) != 0 {
 		return
 	}
 	if !f.hasFloatMapPrefix(source, false) {
