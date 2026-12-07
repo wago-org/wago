@@ -5479,3 +5479,18 @@ summary and image receipt are `/tmp/wago-binary-cache-production-163.jsonl`,
 `/tmp/wago-binary-cache-production-163-summary.json`, and
 `/tmp/wago-binary-production-image-parity-163.json` while available.
 
+## Direct main comparison after binary opcode cache
+
+Exact main `266b67c7b947b363c04802c3500a10646dd22984` and branch production
+`20c48fcbb9a182cf06738e80d1a460d38e928b3f` were compared on the local 163
+hash-checked contracts in 60 alternating fresh-process pairs each. Standard Go
+1.27.1 Darwin ARM64, `GOMAXPROCS=1` and one worker gave branch/main geometric
+and arithmetic compile ratios of 0.8656 and 0.8662. Mean workload-median
+compile times were 207.5 and 180.8 microseconds. Mean workload-median
+compile-process peak RSS was 6.847 and 6.369 MiB, with geometric ratio 0.9301.
+Native byte counts matched. The shared lock covered capture, but the host was
+not isolated. This is not an execution-time measurement; images were compared
+separately to the preceding branch. Raw capture and summary are
+`/tmp/wago-binary-production-vs-main-163.jsonl` and
+`/tmp/wago-binary-production-vs-main-163-summary.json` while available.
+
