@@ -5180,3 +5180,28 @@ historical sealed bundle. Captures are `/tmp/wago-brtable-combined-{173,repeat-1
 `/tmp/wago-bulk-brtable-stress{,-repeat}.jsonl`, and
 `/tmp/wago-bulk-brtable-image-parity.json` while available.
 
+
+## Branch-label decode batching experiment
+
+A discarded prototype batched ARM64 branch-table label decoding, using a
+one-byte fast path and the existing checked reader for other encodings. A
+second variant also batched the validator's direct branch-label reads. Focused
+tests compared both paths with individual checked reads, including mixed,
+truncated and malformed encodings; the ARM64 branch-table and validator tests
+passed. No execution-speed parity or full metadata comparison was performed.
+
+Against `b1c460889`, the emission-only variant gave geometric compile and peak
+RSS ratios of 0.9964 and 0.9997 in 15 fresh-process pairs for each of the 173
+reconstructed workloads. The combined validator and emission variant gave
+1.0151 and 0.9999 in another 15-pair screen. Their native sizes matched. On the
+70,000-label synthetic stress module, the combined variant gave 0.9872 compile
+and 0.9951 peak RSS ratios over 30 pairs. These small and inconsistent results
+do not justify retaining the additional decoding paths. Measurements used
+standard Go 1.27.1 on Darwin ARM64 with one worker and the shared host lock;
+background CPU activity was substantial, and the reconstructed inputs are not
+proven identical to the historical sealed artifacts. The prototype and focused
+tests are saved under `/tmp/wago-batch-branch-labels.patch`,
+`/tmp/wago-reader-u32s-test.go` and `/tmp/wago-branch-labels-batch-test.go`;
+raw samples are `/tmp/wago-batch-label-173.jsonl`,
+`/tmp/wago-batch-label-stress.jsonl`, `/tmp/wago-batch-both-173.jsonl` and
+`/tmp/wago-batch-both-stress.jsonl` while available.
