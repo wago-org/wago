@@ -39,3 +39,8 @@ memory-using functions covering all one-byte signed i32 constants. Copy
 production source and once with the overlay; each must pass 512 result checks.
 The memory operation keeps the functions on the ordinary backend path. Compare
 native images as well; result equality alone does not prove the same lowering.
+
+With `--giant`, the same generator creates one body containing 70,000
+`local.get; i32.const; i32.add; local.set` updates. `check-giant.go.txt` checks
+four modular i32 results. Measure it separately from the corpus so giant-body
+arena growth, image bytes and peak RSS cannot disappear in workload averages.

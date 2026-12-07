@@ -5,6 +5,7 @@ import pathlib
 
 parser = argparse.ArgumentParser()
 parser.add_argument("output", type=pathlib.Path)
+parser.add_argument("--giant", action="store_true", help="generate one 70,000-update body")
 args = parser.parse_args()
 
 
@@ -27,16 +28,24 @@ def section(ident, contents):
 
 
 function_type = b"\x60\x01\x7f\x01\x7f"  # (i32) -> i32
-functions = [b"\x00" for _ in range(128)]
-exports = []
-bodies = []
-for index, constant in enumerate(range(-64, 64)):
-    name = f"f{index}".encode()
-    exports.append(uleb(len(name)) + name + b"\x00" + uleb(index))
-    # The load prevents the scalar-leaf path from bypassing the general backend.
-    body = bytes([0, 0x41, 0, 0x28, 2, 0, 0x1a,
-                  0x20, 0, 0x41, constant & 0x7f, 0x6a, 0x0b])
-    bodies.append(uleb(len(body)) + body)
+if args.giant:
+    body = (bytes([0, 0x41, 0, 0x28, 2, 0, 0x1a]) +
+            bytes([0x20, 0, 0x41, 7, 0x6a, 0x21, 0]) * 70000 +
+            bytes([0x20, 0, 0x0b]))
+    exports = [b"\x03run\x00\x00"]
+    bodies = [uleb(len(body)) + body]
+    functions = [b"\x00"]
+else:
+    functions = [b"\x00" for _ in range(128)]
+    exports = []
+    bodies = []
+    for index, constant in enumerate(range(-64, 64)):
+        name = f"f{index}".encode()
+        exports.append(uleb(len(name)) + name + b"\x00" + uleb(index))
+        # The load prevents the scalar-leaf path from bypassing the general backend.
+        body = bytes([0, 0x41, 0, 0x28, 2, 0, 0x1a,
+                      0x20, 0, 0x41, constant & 0x7f, 0x6a, 0x0b])
+        bodies.append(uleb(len(body)) + body)
 module = (b"\x00asm\x01\x00\x00\x00" + section(1, vector([function_type])) +
           section(3, vector(functions)) + section(5, vector([b"\x00\x01"])) +
           section(7, vector(exports)) + section(10, vector(bodies)))
