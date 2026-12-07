@@ -26,5 +26,6 @@ func (*compiledLazyState) entrySlices() ([]int, []int)    { return nil, nil }
 func (*compiledLazyState) reserveBase() (uintptr, error)  { return 0, nil }
 func (*compiledLazyState) usedBytes() int                 { return 0 }
 func (*compiledLazyState) ensureCompiled(...int) error    { return nil }
+func (*compiledLazyState) ensureCompiled1(int) error      { return nil }
 func (*compiledLazyState) compiledCount() int             { return 0 }
 func (*compiledLazyState) close() error                   { return nil }

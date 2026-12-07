@@ -80,6 +80,14 @@ func (s *compiledLazyState) ensureCompiled(roots ...int) error {
 	return err
 }
 
+func (s *compiledLazyState) ensureCompiled1(localIdx int) error {
+	if s == nil || s.compiler == nil || s.compiler.IsCompiled(localIdx) {
+		return nil
+	}
+	_, err := s.compiler.EnsureReachable(localIdx)
+	return err
+}
+
 func (s *compiledLazyState) compiledCount() int {
 	if s == nil || s.compiler == nil {
 		return 0

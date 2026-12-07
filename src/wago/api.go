@@ -3968,7 +3968,7 @@ func (in *Instance) invokeWithTokenAdmittedBody(export string, args []uint64, co
 		binary.LittleEndian.PutUint32(in.hostLog, 0) // reset host-call log
 	}
 	if in.c.isLazy() {
-		if err := in.c.ensureLazyCompiled(li); err != nil {
+		if err := in.c.ensureLazyCompiled1(li); err != nil {
 			return nil, err
 		}
 	}
@@ -4155,7 +4155,7 @@ func (in *Instance) invokeAttachedLocalContextBody(li int, args []uint64, contex
 		binary.LittleEndian.PutUint32(in.hostLog, 0)
 	}
 	if in.c.isLazy() {
-		if err := in.c.ensureLazyCompiled(li); err != nil {
+		if err := in.c.ensureLazyCompiled1(li); err != nil {
 			return nil, err
 		}
 	}
@@ -4494,7 +4494,7 @@ func (in *Instance) fillInvokeCacheIndex(subject string, gfi int) (*invokeCache,
 		return nil, invokeExportIndexError(subject, gfi)
 	}
 	if in.c.isLazy() {
-		if err := in.c.ensureLazyCompiled(li); err != nil {
+		if err := in.c.ensureLazyCompiled1(li); err != nil {
 			return nil, err
 		}
 	}

@@ -111,14 +111,14 @@ func (fn *WasmFunc) tryDirectGateState() (held, valid bool) {
 
 func (c *Compiled) directPreparedAt(local int) bool {
 	if c != nil && c.isLazy() {
-		_ = c.ensureLazyCompiled(local)
+		_ = c.ensureLazyCompiled1(local)
 	}
 	return c != nil && local >= 0 && local < len(c.InternalEntry) && directPreparedEntry(c.InternalEntry[local])
 }
 
 func (c *Compiled) directPreparedLightAt(local int) bool {
 	if c != nil && c.isLazy() {
-		_ = c.ensureLazyCompiled(local)
+		_ = c.ensureLazyCompiled1(local)
 	}
 	return c != nil && local >= 0 && local < len(c.InternalEntry) && directPreparedLightEntry(c.InternalEntry[local])
 }
@@ -127,7 +127,7 @@ func (c *Compiled) directPreparedLightAt(local int) bool {
 // register entry; callers must check directPreparedAt separately when needed.
 func (c *Compiled) directPreparedBoundedAt(local int) bool {
 	if c != nil && c.isLazy() {
-		_ = c.ensureLazyCompiled(local)
+		_ = c.ensureLazyCompiled1(local)
 	}
 	return c != nil && local >= 0 && local < len(c.InternalEntry) && directPreparedBoundedEntry(c.InternalEntry[local])
 }

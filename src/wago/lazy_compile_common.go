@@ -35,6 +35,15 @@ func (c *Compiled) ensureLazyCompiled(roots ...int) error {
 	return lazy.ensureCompiled(roots...)
 }
 
+// ensureLazyCompiled1 is the zero-allocation single-root fast path used on hot
+// invocation entrypoints.
+func (c *Compiled) ensureLazyCompiled1(localIdx int) error {
+	if lazy := c.lazyState(); lazy != nil {
+		return lazy.ensureCompiled1(localIdx)
+	}
+	return nil
+}
+
 // ensureLazyInitFuncs compiles any local functions needed during Instantiate:
 // the module start function (if local) and any local functions placed in tables
 // via TableInitFunc or element segments. Modules without start/elements compile

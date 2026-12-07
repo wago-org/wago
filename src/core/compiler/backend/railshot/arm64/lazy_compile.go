@@ -457,7 +457,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	// without touching dead functions.
 	var inlineTargets inlineTargetTable
 	var calleeHints []funcHints
-	if len(batch) > 1 || n == 1 {
+	const anyCallMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasTailCall
+	hasAnyCall := lc.analysis == nil || !lc.analysis.ValidFor(lc.m) || lc.analysis.Flags()&anyCallMask != 0
+	if hasAnyCall && (len(batch) > 1 || n == 1) {
 		if lc.calleeHints == nil {
 			lc.calleeHints = make([]funcHints, n)
 		}

@@ -980,7 +980,7 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 					return nil, fmt.Errorf("cross-instance import %q references an unavailable function", displayKey)
 				}
 				if ex.inst.c.isLazy() {
-					if err := ex.inst.c.ensureLazyCompiled(ex.localIdx); err != nil {
+					if err := ex.inst.c.ensureLazyCompiled1(ex.localIdx); err != nil {
 						return nil, err
 					}
 				}
@@ -1186,7 +1186,7 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 					code, home, kind = addr, selfLinMem, abi.FuncRefEntryLocalWrapper
 				} else if ex, ok := imports[c.functionImportBindingKey(fidx)].(*InstanceExport); ok && ex != nil && ex.inst != nil && ex.localIdx < len(ex.inst.c.Entry) {
 					if ex.inst.c.isLazy() {
-						if err := ex.inst.c.ensureLazyCompiled(ex.localIdx); err != nil {
+						if err := ex.inst.c.ensureLazyCompiled1(ex.localIdx); err != nil {
 							return nil, err
 						}
 					}
@@ -1360,7 +1360,7 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 						li := fidx - producer.c.NumImports
 						if li >= 0 && li < len(producer.c.Entry) {
 							if producer.c.isLazy() {
-								if err := producer.c.ensureLazyCompiled(li); err != nil {
+								if err := producer.c.ensureLazyCompiled1(li); err != nil {
 									return err
 								}
 							}
