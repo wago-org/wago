@@ -5274,3 +5274,8 @@ prototype and samples are `/tmp/wago-bounds-handoff.patch`,
 `/tmp/wago-bounds-handoff-{explicit,default}-173.jsonl`, and
 `/tmp/wago-bounds-handoff-image-parity.json` while available. The inputs are
 locally reconstructed and not proven identical to the historical sealed corpus.
+
+After discarding the handoff, the preparatory proof-state refactor was also
+reverted: it no longer has a production consumer and its intermediate screen
+did not show a compile-time gain. The experiment remains reproducible from
+commit `09f61ae92` and the saved handoff patch above.
