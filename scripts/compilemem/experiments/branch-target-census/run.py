@@ -21,9 +21,13 @@ with args.output.open("x") as output:
         counts = []
         for line in result.stderr.splitlines():
             if line.startswith("WAGO_BRANCH_CENSUS "):
-                size, branches, covered, mismatched, b, bl, cond, cb, tb = map(int, line.split()[1:])
+                size, branches, covered, mismatched, b, bl, cond, cb, tb, encoder, encoder_wrong, eb, ebl, ec, ecb, etb = map(int, line.split()[1:])
                 if branches != covered + mismatched + b + bl + cond + cb + tb:
                     raise ValueError(f"unclassified branch in {row['id']}")
+                if branches != encoder + encoder_wrong + eb + ebl + ec + ecb + etb:
+                    raise ValueError(f"unclassified encoder branch in {row['id']}")
                 counts.append({"bytes": size, "branches": branches, "covered": covered, "mismatched": mismatched,
-                               "missing": {"b": b, "bl": bl, "conditional": cond, "compare": cb, "test": tb}})
+                               "missing": {"b": b, "bl": bl, "conditional": cond, "compare": cb, "test": tb},
+                               "encoder_covered": encoder, "encoder_mismatched": encoder_wrong,
+                               "encoder_missing": {"b": eb, "bl": ebl, "conditional": ec, "compare": ecb, "test": etb}})
         output.write(json.dumps({"id": row["id"], "sha256": row["sha256"], "functions": counts}) + "\n")

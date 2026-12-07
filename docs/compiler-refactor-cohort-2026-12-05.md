@@ -5524,3 +5524,15 @@ source of each missing record or imply that these counts generalize to other
 modules or configurations. Raw classified data are
 `/tmp/wago-branch-target-census-classes-163.jsonl` while available.
 
+Recording calls to the encoder's `PatchBranch19` and `PatchBranch26` methods
+instead covered 3,886 of the same 3,924 in-range branches, again with no
+recorded target mismatches. Of 172 branch-bearing invocations, 158 were fully
+covered. The 38 uncovered branches comprised 32 direct calls and six
+conditional branches. The diagnostic clears its map at the existing encoder
+reuse reset, but speculative patches, later code rewrites, additional entries,
+other branch forms and opaque functions still need explicit treatment before
+such an inventory could become authoritative. Tracking a map here is only
+instrumentation; its allocation and execution costs are not measured and it
+is not a proposed production representation. Raw output is
+`/tmp/wago-branch-target-census-encoder-classes-163.jsonl` while available.
+
