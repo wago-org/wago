@@ -4853,3 +4853,25 @@ shared lock covered build, tests and captures. Raw captures and audits are
 `/tmp/wago-lazy-end-current{,-repeat}-173.jsonl` and
 `/tmp/wago-lazy-end-current{,-repeat}-audit.txt`.
 
+## Fresh-process garbage collection ablation
+
+The repeated Linux compile profile showed garbage-collector and write-barrier
+work, but repeated warm compilation is not the requested cold path. A
+diagnostic used the same standard-Go 1.27.1 Darwin ARM64 public compile binary
+(`b359c1b32fe07d45e4700bfaa55e38da47dbc0936309ab6807bffb910b575279`)
+through matching shell `exec` wrappers, with default GC in one and `GOGC=off`
+in the other. The wrappers' startup can affect process high-water RSS, and the
+environment affects runtime behavior; this is not a production configuration
+or a direct accounting of all allocation costs.
+
+Across 15 alternating fresh-process pairs for each of 173 locally reconstructed
+IDs, disabled/default geometric ratios were 0.9992 for compile time and
+1.0003 for peak RSS; native sizes matched. CoreMark, yyjson and PCRE2 compile
+median ratios were 0.9977, 0.9996 and 1.0079 respectively. A VM and desktop
+processes were active. These noisy results do not show that GC cycles account
+for a material cohort-wide share of fresh-process compile latency, and they do
+not justify changing the host application's global GC policy. They do not rule
+out gains from reducing allocations, clearing, write barriers, or larger-module
+work. The shared host lock covered the capture; raw samples and host audit are
+`/tmp/wago-gc-off-173.jsonl` and `/tmp/wago-gc-off-audit.txt`.
+
