@@ -1,12 +1,25 @@
 #!/usr/bin/env python3
 """Generate an experimental shared vector-recipe eligibility overlay."""
 import json
+import re
 from pathlib import Path
 
 root = Path("src/core/compiler/backend/railshot/arm64")
 out = Path("/tmp/wago-vector-common-gate")
 out.mkdir(exist_ok=True)
 replacements = {}
+
+# Removing guards from the helpers is safe only while this remains their sole
+# production call site. Fail closed if a future edit introduces another one.
+recipe_names = ("emitMaxSumLoop", "emitDotLoop", "emitMinPlusLoop", "emitFloatMapLoop",
+                "emitIntegerLoadMap", "emitIntegerWordMap", "emitAbsReduceLoop")
+for name in recipe_names:
+    pattern = re.compile(r"\." + name + r"\s*\(")
+    sites = [(path.name, len(pattern.findall(path.read_text()))) for path in root.glob("*.go")
+             if not path.name.endswith("_test.go")]
+    sites = [(name, count) for name, count in sites if count]
+    if sites != [("aaa_00_aaa_hot_control.go", 1)]:
+        raise ValueError(f"{name}: expected one production call site, got {sites}")
 
 
 def edit(name, old, new):
