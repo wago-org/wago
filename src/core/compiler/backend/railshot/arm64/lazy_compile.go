@@ -58,6 +58,9 @@ type LazyCompiler struct {
 	directPrepared      []uint64
 	directPreparedLight []uint64
 	directPreparedBound []uint64
+	boundedSafe         []uint64
+	boundedWork         []uint16
+	boundedDepth        []uint8
 	closed              bool
 }
 
@@ -467,7 +470,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	var calleeHints []funcHints
 	const anyCallMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasTailCall
 	hasAnyCall := lc.analysis == nil || !lc.analysis.ValidFor(lc.m) || lc.analysis.Flags()&anyCallMask != 0
-	if hasAnyCall && (len(batch) > 1 || n == 1) {
+	if hasAnyCall && (len(batch) > 1 || n == 1 || lc.calleeHints != nil) {
 		if lc.calleeHints == nil {
 			lc.calleeHints = make([]funcHints, n)
 		}
@@ -644,8 +647,26 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		totalEmitBytes += (len(fnCode) + 15) &^ 15
 	}
 
-	if anyComplexBounded && lc.importedFuncs == 0 {
-		resolveBatchBoundedPreparedEntries(lc.m, lc.directPreparedBound, calleeHints, results, lc.immutableTable)
+	if lc.importedFuncs == 0 && (anyComplexBounded || lc.boundedSafe != nil) {
+		lc.resolveBatchBoundedPreparedEntriesLocked(calleeHints, results)
+	} else if lc.importedFuncs == 0 && lc.calleeHints != nil {
+		// Record proved leaf-bounded functions from this batch so subsequent
+		// batches (e.g. a call_indirect dispatcher) can prove themselves bounded.
+		for i := range results {
+			if results[i].directPreparedBounded {
+				fIdx := results[i].localIdx
+				if bodyBytes := len(lc.m.Code[fIdx].BodyBytes); bodyBytes > 0 && bodyBytes <= maxBoundedPreparedBodyBytes {
+					if lc.boundedSafe == nil {
+						lc.boundedSafe = make([]uint64, (n+63)/64)
+						lc.boundedWork = make([]uint16, n)
+						lc.boundedDepth = make([]uint8, n)
+					}
+					lc.boundedSafe[fIdx>>6] |= uint64(1) << uint(fIdx&63)
+					lc.boundedWork[fIdx] = uint16(bodyBytes)
+					lc.boundedDepth[fIdx] = 1
+				}
+			}
+		}
 	}
 
 	if totalEmitBytes == 0 {
@@ -866,27 +887,34 @@ func buildInlineTargetsForBatch(m *wasm.Module, allHints []funcHints, batch []in
 	return targets
 }
 
-// resolveBatchBoundedPreparedEntries mirrors resolveBoundedPreparedEntries over
-// a single lazy batch so bounded direct/call_indirect dispatchers (e.g.
-// immutable-table dispatchers) receive directPreparedBounded parity with eager
-// compilation without scanning dead functions.
-func resolveBatchBoundedPreparedEntries(m *wasm.Module, candidates []uint64, hints []funcHints, results []lazyCompiledFunc, table immutableTableHint) {
+// resolveBatchBoundedPreparedEntriesLocked mirrors resolveBoundedPreparedEntries
+// across lazy batches so bounded direct/call_indirect dispatchers (e.g.
+// immutable-table dispatchers compiled after their table targets) receive
+// directPreparedBounded parity with eager compilation without scanning dead functions.
+func (lc *LazyCompiler) resolveBatchBoundedPreparedEntriesLocked(hints []funcHints, results []lazyCompiledFunc) {
+	candidates := lc.directPreparedBound
 	if len(candidates) == 0 || len(results) == 0 || len(hints) == 0 {
 		return
 	}
+	m := lc.m
 	n := len(m.Code)
 	var tableTargets []uint64
 	var tableTargetsOK bool
 	for i := range results {
 		fIdx := results[i].localIdx
 		if directPreparedMarked(candidates, fIdx) && fIdx < len(hints) && hints[fIdx].flags.has(hintHasNonDirectCall) {
-			tableTargets, tableTargetsOK = immutablePreparedTableTargets(m, table)
+			tableTargets, tableTargetsOK = immutablePreparedTableTargets(m, lc.immutableTable)
 			break
 		}
 	}
-	safe := make([]uint64, len(candidates))
-	work := make([]uint16, n)
-	depth := make([]uint8, n)
+	if lc.boundedSafe == nil {
+		lc.boundedSafe = make([]uint64, len(candidates))
+		lc.boundedWork = make([]uint16, n)
+		lc.boundedDepth = make([]uint8, n)
+	}
+	safe := lc.boundedSafe
+	work := lc.boundedWork
+	depth := lc.boundedDepth
 	for i := range results {
 		if results[i].directPreparedBounded {
 			fIdx := results[i].localIdx
