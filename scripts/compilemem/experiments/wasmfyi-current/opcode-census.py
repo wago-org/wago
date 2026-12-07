@@ -16,6 +16,8 @@ triples = collections.Counter()
 functions = 0
 short_local_const_add = 0
 short_local_const_add_by_workload = collections.Counter()
+loop_memory_functions = 0
+loops_in_memory_functions = 0
 
 
 def skip_leb(data, offset):
@@ -33,7 +35,7 @@ def unsigned_leb(data, offset):
 
 
 def scan_code(data, offset, section_end, ident):
-    global functions, short_local_const_add
+    global functions, short_local_const_add, loop_memory_functions, loops_in_memory_functions
     count, offset = unsigned_leb(data, offset)
     for _ in range(count):
         size, offset = unsigned_leb(data, offset)
@@ -43,6 +45,9 @@ def scan_code(data, offset, section_end, ident):
             _, offset = unsigned_leb(data, offset)
             offset += 1  # value type
         depth = 1
+        frames = [0]
+        loop_count = 0
+        loop_memory = False
         prior = []
         previous_short_const = False
         functions += 1
@@ -50,6 +55,8 @@ def scan_code(data, offset, section_end, ident):
             op = data[offset]
             offset += 1
             opcodes[op] += 1
+            if 0x28 <= op <= 0x40 and 0x03 in frames:
+                loop_memory = True
             if op == 0x6a and prior == [0x20, 0x41] and previous_short_const:
                 short_local_const_add += 1
                 short_local_const_add_by_workload[ident] += 1
@@ -61,9 +68,13 @@ def scan_code(data, offset, section_end, ident):
             prior = (prior + [op])[-2:]
             if op in (0x02, 0x03, 0x04):
                 depth += 1
+                frames.append(op)
+                if op == 0x03:
+                    loop_count += 1
                 offset = skip_leb(data, offset)  # block type
             elif op == 0x0b:
                 depth -= 1
+                frames.pop()
                 if depth == 0:
                     break
             elif op in (0x0c, 0x0d, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24, 0x3f, 0x40, 0x41, 0x42):
@@ -88,6 +99,9 @@ def scan_code(data, offset, section_end, ident):
             previous_short_const = short_const
         if depth != 0 or offset != end:
             raise ValueError(f"{ident}: incomplete or malformed function")
+        if loop_memory:
+            loop_memory_functions += 1
+            loops_in_memory_functions += loop_count
     if offset != section_end:
         raise ValueError(f"{ident}: code section length mismatch")
 
@@ -113,6 +127,7 @@ for workload in manifest:
 print("modules", len(manifest), "functions", functions, "instructions", sum(opcodes.values()))
 print("local.get / one-byte i32.const / i32.add", short_local_const_add)
 print("workloads containing that sequence", len(short_local_const_add_by_workload))
+print("functions with loop memory", loop_memory_functions, "loops in those functions", loops_in_memory_functions)
 print("highest counts", short_local_const_add_by_workload.most_common(10))
 for label, counter in (("opcodes", opcodes), ("pairs", pairs), ("triples", triples)):
     entries = []

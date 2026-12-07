@@ -122,3 +122,7 @@ Of those 4,025 triples, 2,447 use a one-byte encoded constant. This static
 count does not account for runtime compiler-state gates or repeated compilation.
 The one-byte form appears in 160 of the 163 static artifacts; this still does
 not establish whether the compiler-state guards admit those occurrences.
+The same static scan found 129 functions containing a memory instruction
+inside a loop, with 708 total loop headers in those functions. This is an
+upper-shape census for loop-recipe work, not a count of eligible or executed
+recipes; it includes nested headers and memory-size/grow operations.
