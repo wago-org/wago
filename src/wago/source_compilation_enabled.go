@@ -868,11 +868,11 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	if err := installRV64SourceExecutionContract(compiled); err != nil {
 		return nil, joinPrimary(fmt.Errorf("compile: %w", err), compiled.Close())
 	}
-	published, err := publishCompilerCompiled(compiled)
-	if err == nil && useLazy {
+	if useLazy {
 		m.DropPostMetadataRetainedData()
 		lazyState.compactCode(wasmBytes)
 	}
+	published, err := publishCompilerCompiled(compiled)
 	if err != nil || staged == nil {
 		return published, err
 	}

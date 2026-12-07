@@ -10,6 +10,7 @@ package wasm
 import (
 	"encoding/binary"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // reset re-points an existing reader at a new buffer so a single reader value can
@@ -155,6 +156,9 @@ func readVec[T any](r *reader, fn func(*reader) (T, error)) ([]T, error) {
 		return nil, err
 	}
 	capHint := boundedVecCap(n, r.left())
+	if unsafe.Sizeof(*new(T)) <= 16 && uint64(n) <= uint64(r.left()) {
+		capHint = int(n)
+	}
 	out := make([]T, 0, capHint)
 	for i := uint32(0); i < n; i++ {
 		v, err := fn(r)

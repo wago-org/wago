@@ -329,6 +329,9 @@ func readDirectFuncIdxSummary(r *reader, de *directElem) error {
 		return err
 	}
 	capHint := boundedVecCap(n, r.left())
+	if uint64(n) <= uint64(r.left()) {
+		capHint = int(n)
+	}
 	de.funcs = make([]FuncIdx, 0, capHint)
 	for i := uint32(0); i < n; i++ {
 		x, err := r.u32()
