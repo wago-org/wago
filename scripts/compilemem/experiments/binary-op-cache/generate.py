@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """Prototype carrying the binary opcode through existing ARM64 lowering."""
 import json
+import argparse
+import re
 from pathlib import Path
 
+parser = argparse.ArgumentParser()
+parser.add_argument('--assert-invariant', action='store_true')
+args = parser.parse_args()
 root = Path(__file__).resolve().parents[4]
 source = root / 'src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_emit.go'
 text = source.read_text()
@@ -13,6 +18,18 @@ assert body.count('node.deferredOp()') == 16, body.count('node.deferredOp()')
 body = body.replace('node.deferredOp()', 'operation')
 body = body.replace('func (f *fn) condenseBinary(node *elem, dest Reg) Reg {',
                     'func (f *fn) condenseBinary(node *elem, dest Reg) Reg {\n\toperation := node.deferredOp()', 1)
-out = Path('/tmp/wago-binary-op-cache-emit.go')
+suffix = '-checked' if args.assert_invariant else ''
+if args.assert_invariant:
+    declaration, rest = body.split('\n\toperation := node.deferredOp()', 1)
+    rest = re.sub(r'\boperation\b', 'checkedBinaryOp(node, operation)', rest)
+    body = '''func checkedBinaryOp(node *elem, cached wOp) wOp {
+	if node.deferredOp() != cached {
+		panic("binary lowering changed the parent operation")
+	}
+	return cached
+}
+
+''' + declaration + '\n\toperation := node.deferredOp()' + rest
+out = Path(f'/tmp/wago-binary-op-cache{suffix}-emit.go')
 out.write_text(text[:start] + body + text[end:])
-Path('/tmp/wago-binary-op-cache-overlay.json').write_text(json.dumps({'Replace': {str(source): str(out)}}))
+Path(f'/tmp/wago-binary-op-cache{suffix}-overlay.json').write_text(json.dumps({'Replace': {str(source): str(out)}}))
