@@ -522,37 +522,10 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	railshotConfigureGCTypeSubtypingTransitiveMismatchLink(gcTypeSubtypingTransitiveMismatchLinkSourceVariant, &compileOptions)
 	railshotConfigureGCTypeSubtypingNonFlatExport(exactGCTypeSubtypingNonFlatExportSource, &compileOptions)
 	railshotConfigureGCTypeSubtypingRefFuncGlobals(gcTypeSubtypingRefFuncGlobalsSourceVariant, &compileOptions)
-	moduleExportsTable := false
-	for _, ex := range m.Exports {
-		if ex.Index.Kind == wasm.ExternTable {
-			moduleExportsTable = true
-			break
-		}
-	}
-	hasRefGlobalOrExprElem := false
-	for i := range m.Globals {
-		if wasm.GlobalValueType(m.Globals[i].Type).Kind() == wasm.ValRef {
-			hasRefGlobalOrExprElem = true
-			break
-		}
-	}
-	if !hasRefGlobalOrExprElem {
-		for i := range m.Elements {
-			if m.Elements[i].Kind.Kind != wasm.ElemFuncs {
-				hasRefGlobalOrExprElem = true
-				break
-			}
-		}
-	}
-	useLazy := lazyCompilationSupported && cfg.lazyCompilation && cfg.functionWorkers <= 1 &&
-		!codeProfileEnabled && len(customInstructions) == 0 && !codegen.SourceChecks &&
-		!exactNativeGCRoots && !gcAllocationSites && !gcStructHelpers && !gcArrayHelpers &&
-		!requiredByModule.IsEnabled(CoreFeatureGC) &&
-		!requiredByModule.IsEnabled(CoreFeatureTypedFunctionReferences) &&
-		!requiredByModule.IsEnabled(CoreFeatureThreads) &&
-		m.ImportedTableCount() == 0 && !moduleExportsTable && !hasRefGlobalOrExprElem &&
-		!atomicWaitHelpers && validationAnalysis.Flags()&wasm.ValidatedFuncUsesRefFunc == 0 &&
-		cfg.maxNativeCodeBytes == 0 && !cfg.gcCodeTelemetry && len(m.Code) > 0
+	useLazy := lazyCompilationEligible(
+		cfg, m, &validationAnalysis, requiredByModule, len(customInstructions),
+		exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers,
+	)
 	var hostSegmentProofs *shared.HostSegmentProofs
 	if !useLazy && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && importedFuncs > 0 && importedFuncs <= 64 && len(m.Code) != 0 {
 		hostSegmentProofs = railshotHostSegmentProofs(m, &compileOptions)
@@ -897,6 +870,40 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		data.Bytes = wasmBytes[int(offset) : int(offset)+len(data.Bytes)]
 	}
 	return published, nil
+}
+
+func lazyCompilationEligible(
+	cfg *RuntimeConfig,
+	m *wasm.Module,
+	analysis *wasm.ValidatedModuleAnalysis,
+	required CoreFeatures,
+	customInstructionCount int,
+	exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers bool,
+) bool {
+	if !lazyCompilationSupported || !cfg.lazyCompilation || cfg.functionWorkers > 1 ||
+		codeProfileEnabled || customInstructionCount != 0 || codegen.SourceChecks ||
+		exactNativeGCRoots || gcAllocationSites || gcStructHelpers || gcArrayHelpers || atomicWaitHelpers ||
+		required.IsEnabled(CoreFeatureGC) || required.IsEnabled(CoreFeatureTypedFunctionReferences) || required.IsEnabled(CoreFeatureThreads) ||
+		m.ImportedTableCount() != 0 || analysis.Flags()&wasm.ValidatedFuncUsesRefFunc != 0 ||
+		cfg.maxNativeCodeBytes != 0 || cfg.gcCodeTelemetry || len(m.Code) == 0 {
+		return false
+	}
+	for _, ex := range m.Exports {
+		if ex.Index.Kind == wasm.ExternTable {
+			return false
+		}
+	}
+	for i := range m.Globals {
+		if wasm.GlobalValueType(m.Globals[i].Type).Kind() == wasm.ValRef {
+			return false
+		}
+	}
+	for i := range m.Elements {
+		if m.Elements[i].Kind.Kind != wasm.ElemFuncs {
+			return false
+		}
+	}
+	return true
 }
 
 //go:noinline

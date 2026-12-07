@@ -766,55 +766,18 @@ func (f *fn) fcopysign(f64 bool) {
 func (f *fn) fcmp(kind wOp, f64 bool) {
 	b := f.popValue()
 	a := f.popValue()
-	if isFloatZeroConst(b, f64) {
-		xa, xaOwned := f.operandRegF(a)
+	if isFloatZeroConst(b, f64) || isFloatZeroConst(a, f64) {
+		swapped := !isFloatZeroConst(b, f64)
+		val := a
+		if swapped {
+			val = b
+		}
+		xr, owned := f.operandRegF(val)
 		dst := f.allocReg(0)
-		f.a.FcmpZero(xa, f64)
-		var cc Cond
-		switch kind {
-		case opEq:
-			cc = condE
-		case opNe:
-			cc = condNE
-		case opLtS:
-			cc = condS
-		case opLeS:
-			cc = condBE
-		case opGtS:
-			cc = condG
-		case opGeS:
-			cc = condGE
-		}
-		f.a.Cset32(dst, cc)
-		if xaOwned {
-			f.releaseF(xa)
-		}
-		f.stats.peep("float-compare-zero")
-		f.pushReg(dst, mtI32)
-		return
-	}
-	if isFloatZeroConst(a, f64) {
-		xb, xbOwned := f.operandRegF(b)
-		dst := f.allocReg(0)
-		f.a.FcmpZero(xb, f64)
-		var cc Cond
-		switch kind {
-		case opEq:
-			cc = condE
-		case opNe:
-			cc = condNE
-		case opLtS:
-			cc = condG
-		case opLeS:
-			cc = condGE
-		case opGtS:
-			cc = condS
-		case opGeS:
-			cc = condBE
-		}
-		f.a.Cset32(dst, cc)
-		if xbOwned {
-			f.releaseF(xb)
+		f.a.FcmpZero(xr, f64)
+		f.a.Cset32(dst, floatZeroCompareCond(kind, swapped))
+		if owned {
+			f.releaseF(xr)
 		}
 		f.stats.peep("float-compare-zero")
 		f.pushReg(dst, mtI32)

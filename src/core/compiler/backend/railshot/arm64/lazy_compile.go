@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -22,23 +21,16 @@ import (
 	coreruntime "github.com/wago-org/wago/src/core/runtime"
 )
 
-type compactLazyFunc struct {
-	bodyOff        uint32
-	bodyLen        uint32
-	localDeclBytes uint32
-}
-
 // LazyCompiler implements Railshot v2's per-function / reachable-subset lazy
 // compilation on top of off-heap Arena A (reclaimable scratch) and Arena B
 // (contiguous MAP_JIT incremental executable slab).
 type LazyCompiler struct {
+	// Immutable module and codegen configuration.
 	m              *wasm.Module
 	numFuncs       int
-	wasmSource     []byte
-	compactCode    []compactLazyFunc
+	totalBodyBytes int
 	opts           CompileOptions
 	policy         CodegenPolicy
-	sidetable      *wasm.ModuleSidetable
 	analysis       *wasm.ValidatedModuleAnalysis
 	immutableTable immutableTableHint
 	importedFuncs  int
@@ -46,23 +38,27 @@ type LazyCompiler struct {
 	guardMode      bool
 	boundsFacts    bool
 
+	// Arena B: contiguous incremental MAP_JIT executable slab.
 	jitArena *coreruntime.JITArena
 
+	// Lock-free publication state read by invocation fast paths.
+	compiled      []atomic.Uint32
+	compiledCount atomic.Int32
+	requiresLSE   atomic.Bool
+
+	// Mutex-guarded compilation, reachability, and batch-analysis state.
 	mu                  sync.Mutex
-	compiled            []atomic.Uint32
+	compact             compactLazyCode
 	entry               []int
 	internalEntry       []int
 	hostAdapters        []bool
 	hostAdaptersReady   bool
 	calleeHints         []funcHints
-	compiledCount       atomic.Int32
-	requiresLSE         atomic.Bool
 	tableTargetsQueued  bool
 	classifierReady     bool
 	classifier          wasm.ModuleInstructionClassifier
 	moduleTypesReady    bool
 	moduleTypes         moduleTypeCache
-	totalBodyBytes      int
 	gcHelperUses        uint64
 	atomicHelperUses    uint8
 	directPrepared      []uint64
@@ -113,7 +109,7 @@ func releaseLazyScratchArena(a *coreruntime.ScratchArena) {
 
 // NewLazyCompiler initializes a lazy ARM64 compiler for a validated module.
 // Zero machine code is emitted and zero RX pages are faulted.
-func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.ModuleSidetable, analysis *wasm.ValidatedModuleAnalysis) (*LazyCompiler, error) {
+func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.ValidatedModuleAnalysis) (*LazyCompiler, error) {
 	if opts.SyncHostSlots == 0 {
 		opts.SyncHostSlots = coreruntime.MaxHostArity
 	}
@@ -194,9 +190,9 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.Module
 	return &LazyCompiler{
 		m:              m,
 		numFuncs:       n,
+		totalBodyBytes: totalBody,
 		opts:           opts,
 		policy:         policy,
-		sidetable:      sidetable,
 		analysis:       analysis,
 		immutableTable: immTable,
 		importedFuncs:  m.ImportedFuncCount(),
@@ -207,7 +203,6 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.Module
 		compiled:       make([]atomic.Uint32, n),
 		entry:          entry,
 		internalEntry:  internalEntry,
-		totalBodyBytes: totalBody,
 	}, nil
 }
 
@@ -215,69 +210,15 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.Module
 // pointer-free 12-byte-per-function offset table backed by wasmBytes, cutting
 // post-compile retained heap and GC pointer scanning on large modules.
 func (lc *LazyCompiler) CompactCode(wasmBytes []byte) {
-	if lc == nil || lc.m == nil || len(lc.m.Code) < 256 || len(wasmBytes) == 0 || uint64(len(wasmBytes)) > uint64(^uint32(0)) {
+	if lc == nil {
 		return
 	}
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
-	if lc.closed || lc.compactCode != nil || len(lc.m.Code) != lc.numFuncs {
+	if lc.closed {
 		return
 	}
-	basePtr := uintptr(unsafe.Pointer(unsafe.SliceData(wasmBytes)))
-	totalLen := uintptr(len(wasmBytes))
-	compact := make([]compactLazyFunc, lc.numFuncs)
-	for i := range lc.m.Code {
-		body := lc.m.Code[i].BodyBytes
-		decl := lc.m.Code[i].LocalDeclBytes
-		if len(body) == 0 {
-			return
-		}
-		off := uintptr(unsafe.Pointer(unsafe.SliceData(body))) - basePtr
-		if off > totalLen || uintptr(len(body)) > totalLen-off || uintptr(decl) > off {
-			return
-		}
-		compact[i] = compactLazyFunc{
-			bodyOff:        uint32(off),
-			bodyLen:        uint32(len(body)),
-			localDeclBytes: decl,
-		}
-	}
-	lc.compactCode = compact
-	lc.wasmSource = wasmBytes
-	lc.m.Code = nil
-}
-
-func (lc *LazyCompiler) bodyBytesLocked(fIdx int) []byte {
-	if lc.compactCode != nil {
-		c := lc.compactCode[fIdx]
-		return lc.wasmSource[c.bodyOff : c.bodyOff+c.bodyLen]
-	}
-	return lc.m.Code[fIdx].BodyBytes
-}
-
-func (lc *LazyCompiler) materializeBatchLocked(batch []int) error {
-	if lc.compactCode == nil {
-		return nil
-	}
-	if lc.m.Code == nil {
-		lc.m.Code = make([]wasm.Func, lc.numFuncs)
-	}
-	for _, fIdx := range batch {
-		if len(lc.m.Code[fIdx].BodyBytes) != 0 {
-			continue
-		}
-		c := lc.compactCode[fIdx]
-		locals, err := wasm.DecodeLocals(lc.wasmSource[c.bodyOff-c.localDeclBytes : c.bodyOff])
-		if err != nil {
-			return fmt.Errorf("arm64: lazy function %d locals: %w", fIdx, err)
-		}
-		lc.m.Code[fIdx] = wasm.Func{
-			Locals:         locals,
-			LocalDeclBytes: c.localDeclBytes,
-			BodyBytes:      lc.wasmSource[c.bodyOff : c.bodyOff+c.bodyLen],
-		}
-	}
-	return nil
+	lc.compact.compact(lc.m, lc.numFuncs, wasmBytes)
 }
 
 // PreparedIsolatedTables reports whether table 0 is local, unexported, and
@@ -360,9 +301,7 @@ func (lc *LazyCompiler) EnsureReachable(roots ...int) (int, error) {
 	if lc.closed {
 		return 0, fmt.Errorf("arm64: lazy compiler closed")
 	}
-	if lc.compactCode != nil && lc.m.Code == nil {
-		lc.m.Code = make([]wasm.Func, lc.numFuncs)
-	}
+	lc.compact.ensureCodeSlice(lc.m, lc.numFuncs)
 
 	if !lc.classifierReady {
 		lc.classifier = wasm.NewModuleInstructionClassifier(lc.m, true)
@@ -394,7 +333,7 @@ func (lc *LazyCompiler) EnsureReachable(roots ...int) (int, error) {
 	if len(batch) == 0 {
 		return 0, nil
 	}
-	if err := lc.materializeBatchLocked(batch); err != nil {
+	if err := lc.compact.materializeBatch(lc.m, lc.numFuncs, batch); err != nil {
 		return 0, err
 	}
 
@@ -430,7 +369,7 @@ func (lc *LazyCompiler) collectReachableUncompiledLocked(roots []int) []int {
 		if hasAnalysis && lc.analysis.Func(fIdx).Flags&callScanMask == 0 {
 			continue
 		}
-		body := lc.bodyBytesLocked(fIdx)
+		body := lc.compact.bodyBytes(lc.m, fIdx)
 		if len(body) == 0 {
 			continue
 		}
@@ -866,220 +805,4 @@ func (lc *LazyCompiler) Close() error {
 		lc.jitArena = nil
 	}
 	return firstErr
-}
-
-// buildInlineTargetsForBatch mirrors buildInlineTargets over a single lazy batch
-// in O(len(batch)) time, keeping standalone bodies available for future batches.
-func buildInlineTargetsForBatch(m *wasm.Module, allHints []funcHints, batch []int, policy CodegenPolicy, classifier wasm.ModuleInstructionClassifier, allowTail bool) inlineTargetTable {
-	if !policy.EnabledOption(optInline) || len(batch) == 0 {
-		return inlineTargetTable{}
-	}
-	hasCall := false
-	for _, i := range batch {
-		if allHints[i].flags.has(hintHasCall) {
-			hasCall = true
-			break
-		}
-	}
-	if !hasCall {
-		return inlineTargetTable{}
-	}
-	importedFuncs := m.ImportedFuncCount()
-	if uint64(len(m.Code)) > uint64(^uint32(0)) {
-		return inlineTargetTable{}
-	}
-	candidateCount, typeCount := 0, 0
-	var slots []uint32
-	for _, i := range batch {
-		ft, facts, ok := inlineTargetFacts(m, allHints, i, policy, classifier, allowTail)
-		if !ok {
-			continue
-		}
-		if slots == nil {
-			slots = make([]uint32, len(m.Code))
-		}
-		slots[i] = 1
-		if facts.boundedTuple {
-			slots[i] = 2
-		}
-		candidateCount++
-		add := int(allHints[i].localCount) + len(ft.Results)
-		if add < 0 || typeCount > int(^uint32(0))-add {
-			return inlineTargetTable{}
-		}
-		typeCount += add
-	}
-	if candidateCount == 0 || candidateCount >= int(inlineTargetInvalid) {
-		return inlineTargetTable{}
-	}
-	data := &inlineTargetData{
-		slots:   slots,
-		targets: make([]inlineTarget, 0, candidateCount),
-		types:   make([]machineType, 0, typeCount),
-	}
-	targets := inlineTargetTable{first: importedFuncs, data: data, classifier: classifier}
-	for _, i := range batch {
-		candidate := slots[i]
-		if candidate == 0 {
-			continue
-		}
-		ft, facts, _ := inlineTargetBaseFacts(m, allHints, i)
-		facts.boundedTuple = candidate == 2
-		h := allHints[i]
-		localStart := len(data.types)
-		for _, p := range ft.Params {
-			data.types = append(data.types, mtOf(p))
-		}
-		for _, run := range m.Code[i].Locals.Runs {
-			for k := 0; k < int(run.Count); k++ {
-				data.types = append(data.types, mtOf(run.Type))
-			}
-		}
-		localEnd := len(data.types)
-		for _, result := range ft.Results {
-			data.types = append(data.types, mtOf(result))
-		}
-		resultEnd := len(data.types)
-		res0 := mtNone
-		if len(ft.Results) > 0 {
-			res0 = data.types[localEnd]
-		}
-		params := uint32(facts.params)
-		if allowTail && tailLoopInlineCandidate(m, allHints, i, policy) {
-			params |= inlineTailLoopFlag
-			facts.hasControlFlow = true
-		}
-		if recursiveInlineCandidate(m, allHints, i, facts, policy) {
-			params |= inlineRecursiveFlag
-		}
-		zeroMask := uint8(0)
-		if buildfeatures.TailCall != 0 && params&inlineTailLoopFlag != 0 {
-			zeroMask = tailInlineZeroMask(m.Code[i].BodyBytes, facts.params, int(h.localCount), targets.classifier)
-		}
-		data.targets = append(data.targets, inlineTarget{
-			body:           m.Code[i].BodyBytes,
-			globalIdx:      importedFuncs + i,
-			localDeclBytes: m.Code[i].LocalDeclBytes,
-			typeStart:      uint32(localStart),
-			localTypeEnd:   uint32(localEnd),
-			resultTypeEnd:  uint32(resultEnd),
-			params:         params,
-			res0:           res0,
-			tailZeroMask:   zeroMask,
-			touchesMem:     facts.touchesMem,
-			touchesGlob:    facts.touchesGlobal,
-			hasCtrl:        facts.hasControlFlow,
-			omitStandalone: false, // lazy mode retains standalone bodies for future batches
-			scalarLeaf: facts.regABIIntOnly && facts.params <= 4 && facts.results == 1 && facts.declaredLocals == 0 &&
-				!facts.hasControlFlow && !facts.touchesMem && !facts.touchesGlobal && readonlyIntegerScalarBody(m.Code[i].BodyBytes, targets.classifier),
-			pairLeaf: facts.regABIIntOnly && facts.params <= 4 && facts.results == 2 && facts.declaredLocals == 0 &&
-				facts.calleeCount == 0 && !facts.hasControlFlow && !facts.touchesMem && !facts.touchesGlobal && len(m.Code[i].BodyBytes) <= 16 &&
-				shared.IsStraightLineBlock(wasm.NewReader(m.Code[i].BodyBytes), targets.classifier),
-			tupleControl: (facts.hasLoop || facts.bodyBytes > inlineMaxBytes) && facts.inlineIntegerTuple(policy),
-		})
-		data.slots[i] = uint32(len(data.targets))
-	}
-	return targets
-}
-
-// resolveBatchBoundedPreparedEntriesLocked mirrors resolveBoundedPreparedEntries
-// across lazy batches so bounded direct/call_indirect dispatchers (e.g.
-// immutable-table dispatchers compiled after their table targets) receive
-// directPreparedBounded parity with eager compilation without scanning dead functions.
-func (lc *LazyCompiler) resolveBatchBoundedPreparedEntriesLocked(hints []funcHints, results []lazyCompiledFunc) {
-	candidates := lc.directPreparedBound
-	if len(candidates) == 0 || len(results) == 0 || len(hints) == 0 {
-		return
-	}
-	m := lc.m
-	n := len(m.Code)
-	var tableTargets []uint64
-	var tableTargetsOK bool
-	for i := range results {
-		fIdx := results[i].localIdx
-		if directPreparedMarked(candidates, fIdx) && fIdx < len(hints) && hints[fIdx].flags.has(hintHasNonDirectCall) {
-			tableTargets, tableTargetsOK = immutablePreparedTableTargets(m, lc.immutableTable)
-			break
-		}
-	}
-	if lc.boundedSafe == nil {
-		lc.boundedSafe = make([]uint64, len(candidates))
-		lc.boundedWork = make([]uint16, n)
-		lc.boundedDepth = make([]uint8, n)
-	}
-	safe := lc.boundedSafe
-	work := lc.boundedWork
-	depth := lc.boundedDepth
-	for i := range results {
-		if results[i].directPreparedBounded {
-			fIdx := results[i].localIdx
-			bodyBytes := len(m.Code[fIdx].BodyBytes)
-			if bodyBytes > 0 && bodyBytes <= maxBoundedPreparedBodyBytes {
-				safe[fIdx>>6] |= uint64(1) << uint(fIdx&63)
-				work[fIdx] = uint16(bodyBytes)
-				depth[fIdx] = 1
-			}
-		}
-	}
-	for changed := true; changed; {
-		changed = false
-		for i := range results {
-			fIdx := results[i].localIdx
-			if !directPreparedMarked(candidates, fIdx) || directPreparedMarked(safe, fIdx) || fIdx >= len(hints) {
-				continue
-			}
-			h := hints[fIdx]
-			if h.hasUnsupportedDynamicCall() || h.flags.has(hintHasLoop) {
-				continue
-			}
-			bodyBytes := len(m.Code[fIdx].BodyBytes)
-			if bodyBytes == 0 || bodyBytes > maxBoundedPreparedBodyBytes {
-				continue
-			}
-			candidateWork, candidateDepth := bodyBytes, 1
-			admit := true
-			for _, rl := range results[i].relocs {
-				target := int(rl.target)
-				if rl.target == invalidCallRelocField || target >= n || !directPreparedMarked(safe, target) {
-					admit = false
-					break
-				}
-				candidateWork += int(work[target])
-				candidateDepth = max(candidateDepth, int(depth[target])+1)
-			}
-			if !admit {
-				continue
-			}
-			if h.flags.has(hintHasNonDirectCall) {
-				if !tableTargetsOK {
-					continue
-				}
-				maxTargetWork, maxTargetDepth := 0, 0
-				for target := 0; target < n; target++ {
-					if !directPreparedMarked(tableTargets, target) {
-						continue
-					}
-					if !directPreparedMarked(safe, target) {
-						admit = false
-						break
-					}
-					maxTargetWork = max(maxTargetWork, int(work[target]))
-					maxTargetDepth = max(maxTargetDepth, int(depth[target]))
-				}
-				if !admit {
-					continue
-				}
-				candidateWork += maxTargetWork * (bodyBytes / 2)
-				candidateDepth = max(candidateDepth, maxTargetDepth+1)
-			}
-			if candidateWork > maxBoundedPreparedWorkBytes || candidateDepth > maxBoundedPreparedCallDepth {
-				continue
-			}
-			safe[fIdx>>6] |= uint64(1) << uint(fIdx&63)
-			work[fIdx] = uint16(candidateWork)
-			depth[fIdx] = uint8(candidateDepth)
-			results[i].directPreparedBounded = true
-			changed = true
-		}
-	}
 }

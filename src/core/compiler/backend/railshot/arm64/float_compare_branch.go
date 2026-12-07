@@ -72,60 +72,59 @@ func isFloatZeroConst(e *elem, f64 bool) bool {
 	return uint32(e.st.cval)&^(uint32(1)<<31) == 0
 }
 
+// floatZeroCompareCond maps a float relational op (deferred opF* or eager op*)
+// against #0.0 to its NaN-exact ARM64 condition code. When swapped is true,
+// the original comparison was `0.0 op x`, which is lowered as `FCMP x, #0.0`.
+func floatZeroCompareCond(op wOp, swapped bool) Cond {
+	switch op {
+	case opFEq, opEq:
+		return condE
+	case opFNe, opNe:
+		return condNE
+	case opFLt, opLtS:
+		if swapped {
+			return condG // 0 < x <=> x > 0
+		}
+		return condS
+	case opFLe, opLeS:
+		if swapped {
+			return condGE // 0 <= x <=> x >= 0
+		}
+		return condBE
+	case opFGt, opGtS:
+		if swapped {
+			return condS // 0 > x <=> x < 0
+		}
+		return condG
+	case opFGe, opGeS:
+		if swapped {
+			return condBE // 0 >= x <=> x <= 0
+		}
+		return condGE
+	default:
+		panic("arm64: invalid float comparison op")
+	}
+}
+
 // Reconciliation runs before this final flag producer. No GP scratch is needed.
 func (f *fn) emitFloatCompareFlags(node *elem) Cond {
 	left, right := f.s.arg0(node), f.s.arg1(node)
 	f64 := left.st.typ == mtF64
 	op := node.deferredOp()
-	if isFloatZeroConst(right, f64) {
-		xa, ownA := f.operandRegF(left)
-		f.a.FcmpZero(xa, f64)
-		if ownA {
-			f.releaseF(xa)
+	if isFloatZeroConst(right, f64) || isFloatZeroConst(left, f64) {
+		swapped := !isFloatZeroConst(right, f64)
+		val := left
+		if swapped {
+			val = right
+		}
+		xr, own := f.operandRegF(val)
+		f.a.FcmpZero(xr, f64)
+		if own {
+			f.releaseF(xr)
 		}
 		f.consumeBlockBelow(node)
 		f.stats.peep("float-compare-zero")
-		switch op {
-		case opFEq:
-			return condE
-		case opFNe:
-			return condNE
-		case opFLt:
-			return condS
-		case opFLe:
-			return condBE
-		case opFGt:
-			return condG
-		case opFGe:
-			return condGE
-		default:
-			panic("arm64: invalid deferred float comparison")
-		}
-	}
-	if isFloatZeroConst(left, f64) {
-		xb, ownB := f.operandRegF(right)
-		f.a.FcmpZero(xb, f64)
-		if ownB {
-			f.releaseF(xb)
-		}
-		f.consumeBlockBelow(node)
-		f.stats.peep("float-compare-zero")
-		switch op {
-		case opFEq:
-			return condE
-		case opFNe:
-			return condNE
-		case opFLt: // 0 < x  <=>  x > 0
-			return condG
-		case opFLe: // 0 <= x <=>  x >= 0
-			return condGE
-		case opFGt: // 0 > x  <=>  x < 0
-			return condS
-		case opFGe: // 0 >= x <=>  x <= 0
-			return condBE
-		default:
-			panic("arm64: invalid deferred float comparison")
-		}
+		return floatZeroCompareCond(op, swapped)
 	}
 	xa, ownA := f.operandRegF(left)
 	saved := f.fpinned

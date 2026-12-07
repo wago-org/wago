@@ -12,27 +12,20 @@ package wago
 import (
 	railshot "github.com/wago-org/wago/src/core/compiler/backend/railshot/arm64"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
-	wruntime "github.com/wago-org/wago/src/core/runtime"
 )
 
 const lazyCompilationSupported = true
 
 type compiledLazyState struct {
 	compiler *railshot.LazyCompiler
-	coldSlab *wruntime.ColdSlab
 }
 
 func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis) (*compiledLazyState, error) {
-	// Defer sidetable and codegen work strictly to functions that are actually
-	// invoked so Compile() allocates O(1) compiler scratch and zero dead-function
-	// metadata.
-	lc, err := railshot.NewLazyCompiler(m, opts, nil, analysis)
+	lc, err := railshot.NewLazyCompiler(m, opts, analysis)
 	if err != nil {
 		return nil, err
 	}
-	return &compiledLazyState{
-		compiler: lc,
-	}, nil
+	return &compiledLazyState{compiler: lc}, nil
 }
 
 func (s *compiledLazyState) preparedIsolatedTables() bool {
@@ -103,21 +96,10 @@ func (s *compiledLazyState) compiledCount() int {
 }
 
 func (s *compiledLazyState) close() error {
-	if s == nil {
+	if s == nil || s.compiler == nil {
 		return nil
 	}
-	var firstErr error
-	if s.compiler != nil {
-		if err := s.compiler.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		s.compiler = nil
-	}
-	if s.coldSlab != nil {
-		if err := s.coldSlab.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		s.coldSlab = nil
-	}
-	return firstErr
+	err := s.compiler.Close()
+	s.compiler = nil
+	return err
 }

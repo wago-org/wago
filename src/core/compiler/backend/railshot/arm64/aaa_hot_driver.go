@@ -285,87 +285,12 @@ func (f *fn) trySelectOnFlags(cond *elem) bool {
 		return false
 	}
 	if at.isFloat() || bt.isFloat() {
-		typ := at
-		if !typ.isFloat() {
-			typ = bt
-		}
-		f64 := typ == mtF64
-		aX := f.materializeF(aRoot)
-		f.fpinned = f.fpinned.add(aX)
-		bX := f.materializeF(bRoot)
-		f.fpinned = f.fpinned.add(bX)
-		cc := f.condenseToFlags(cond)
-		f.stats.peep("select-flags-fcsel")
-		f.a.Fcsel(aX, aX, bX, cc, f64) // cond true → a, cond false → b (branchless)
-		f.fpinned = f.fpinned.remove(aX)
-		f.fpinned = f.fpinned.remove(bX)
-		f.releaseF(bX)
-		f.erase(bRoot)
-		f.erase(aRoot)
-		f.pushFReg(aX, typ)
-		return true
+		return f.emitFloatSelectOnFlags(aRoot, bRoot, cond, at, bt)
 	}
 	w := at.is64() || bt.is64()
 	gcRoot := (aRoot.elemKind() == ekValue && aRoot.st.hasGCRoot()) || (bRoot.elemKind() == ekValue && bRoot.st.hasGCRoot())
-
-	// Fast single-instruction conditional select specializations when both arms
-	// are pure constants {0, 1} / {0, -1}, or a local paired with its negation
-	// (CSNEG: abs) or +1 increment (CSINC).
-	if !gcRoot && aRoot.elemKind() == ekValue && bRoot.elemKind() == ekValue &&
-		aRoot.st.kind == stConst && bRoot.st.kind == stConst {
-		av, bv := aRoot.st.cval, bRoot.st.cval
-		if !w {
-			av = int64(int32(av))
-			bv = int64(int32(bv))
-		}
-		if (av == 1 && bv == 0) || (av == 0 && bv == 1) || (av == -1 && bv == 0) || (av == 0 && bv == -1) {
-			cc := f.condenseToFlags(cond)
-			dest := f.allocReg(0)
-			switch {
-			case av == 1 && bv == 0:
-				f.a.Csinc(dest, ZR, ZR, invertCond(cc), w)
-			case av == 0 && bv == 1:
-				f.a.Csinc(dest, ZR, ZR, cc, w)
-			case av == -1 && bv == 0:
-				f.a.Csinv(dest, ZR, ZR, invertCond(cc), w)
-			case av == 0 && bv == -1:
-				f.a.Csinv(dest, ZR, ZR, cc, w)
-			}
-			f.stats.peep("select-flags-csinc-csinv")
-			f.erase(bRoot)
-			f.erase(aRoot)
-			f.pushReg(dest, mtI32OrWide(w))
-			return true
-		}
-	}
-	if !gcRoot {
-		if locElem, negMode, incMode, ok := f.matchSelectUnaryLocal(aRoot, bRoot, w); ok {
-			srcReg := f.materialize(locElem)
-			f.pinned = f.pinned.add(srcReg)
-			cc := f.condenseToFlags(cond)
-			f.pinned = f.pinned.remove(srcReg)
-			switch {
-			case negMode == 1: // cond ? x : -x
-				f.a.Csneg(srcReg, srcReg, srcReg, cc, w)
-			case negMode == -1: // cond ? -x : x
-				f.a.Csneg(srcReg, srcReg, srcReg, invertCond(cc), w)
-			case incMode == 1: // cond ? x : x+1
-				f.a.Csinc(srcReg, srcReg, srcReg, cc, w)
-			case incMode == -1: // cond ? x+1 : x
-				f.a.Csinc(srcReg, srcReg, srcReg, invertCond(cc), w)
-			}
-			f.stats.peep("select-flags-csneg-csinc")
-			if bRoot.isDeferred() {
-				f.consumeBlockBelow(bRoot)
-			}
-			f.erase(bRoot)
-			if aRoot.isDeferred() {
-				f.consumeBlockBelow(aRoot)
-			}
-			f.erase(aRoot)
-			f.pushReg(srcReg, mtI32OrWide(w))
-			return true
-		}
+	if !gcRoot && (f.trySelectConstBitOnFlags(aRoot, bRoot, cond, w) || f.trySelectUnaryLocalOnFlags(aRoot, bRoot, cond, w)) {
+		return true
 	}
 
 	// Materialize nonzero branches into owned registers BEFORE the compare: their
@@ -411,6 +336,91 @@ func (f *fn) trySelectOnFlags(cond *elem) bool {
 	f.erase(bRoot)
 	f.erase(aRoot)
 	f.pushReg(dest, mtI32OrWide(w)).st.setGCRoot(gcRoot)
+	return true
+}
+
+func (f *fn) emitFloatSelectOnFlags(aRoot, bRoot, cond *elem, at, bt machineType) bool {
+	typ := at
+	if !typ.isFloat() {
+		typ = bt
+	}
+	f64 := typ == mtF64
+	aX := f.materializeF(aRoot)
+	f.fpinned = f.fpinned.add(aX)
+	bX := f.materializeF(bRoot)
+	f.fpinned = f.fpinned.add(bX)
+	cc := f.condenseToFlags(cond)
+	f.stats.peep("select-flags-fcsel")
+	f.a.Fcsel(aX, aX, bX, cc, f64) // cond true -> a, cond false -> b (branchless)
+	f.fpinned = f.fpinned.remove(aX)
+	f.fpinned = f.fpinned.remove(bX)
+	f.releaseF(bX)
+	f.erase(bRoot)
+	f.erase(aRoot)
+	f.pushFReg(aX, typ)
+	return true
+}
+
+func (f *fn) trySelectConstBitOnFlags(aRoot, bRoot, cond *elem, w bool) bool {
+	if aRoot.elemKind() != ekValue || bRoot.elemKind() != ekValue ||
+		aRoot.st.kind != stConst || bRoot.st.kind != stConst {
+		return false
+	}
+	av, bv := aRoot.st.cval, bRoot.st.cval
+	if !w {
+		av, bv = int64(int32(av)), int64(int32(bv))
+	}
+	if !((av == 1 && bv == 0) || (av == 0 && bv == 1) || (av == -1 && bv == 0) || (av == 0 && bv == -1)) {
+		return false
+	}
+	cc := f.condenseToFlags(cond)
+	dest := f.allocReg(0)
+	switch {
+	case av == 1 && bv == 0:
+		f.a.Csinc(dest, ZR, ZR, invertCond(cc), w)
+	case av == 0 && bv == 1:
+		f.a.Csinc(dest, ZR, ZR, cc, w)
+	case av == -1 && bv == 0:
+		f.a.Csinv(dest, ZR, ZR, invertCond(cc), w)
+	case av == 0 && bv == -1:
+		f.a.Csinv(dest, ZR, ZR, cc, w)
+	}
+	f.stats.peep("select-flags-csinc-csinv")
+	f.erase(bRoot)
+	f.erase(aRoot)
+	f.pushReg(dest, mtI32OrWide(w))
+	return true
+}
+
+func (f *fn) trySelectUnaryLocalOnFlags(aRoot, bRoot, cond *elem, w bool) bool {
+	locElem, negMode, incMode, ok := f.matchSelectUnaryLocal(aRoot, bRoot, w)
+	if !ok {
+		return false
+	}
+	srcReg := f.materialize(locElem)
+	f.pinned = f.pinned.add(srcReg)
+	cc := f.condenseToFlags(cond)
+	f.pinned = f.pinned.remove(srcReg)
+	switch {
+	case negMode == 1: // cond ? x : -x
+		f.a.Csneg(srcReg, srcReg, srcReg, cc, w)
+	case negMode == -1: // cond ? -x : x
+		f.a.Csneg(srcReg, srcReg, srcReg, invertCond(cc), w)
+	case incMode == 1: // cond ? x : x+1
+		f.a.Csinc(srcReg, srcReg, srcReg, cc, w)
+	case incMode == -1: // cond ? x+1 : x
+		f.a.Csinc(srcReg, srcReg, srcReg, invertCond(cc), w)
+	}
+	f.stats.peep("select-flags-csneg-csinc")
+	if bRoot.isDeferred() {
+		f.consumeBlockBelow(bRoot)
+	}
+	f.erase(bRoot)
+	if aRoot.isDeferred() {
+		f.consumeBlockBelow(aRoot)
+	}
+	f.erase(aRoot)
+	f.pushReg(srcReg, mtI32OrWide(w))
 	return true
 }
 

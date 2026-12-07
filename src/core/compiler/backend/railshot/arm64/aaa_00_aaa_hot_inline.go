@@ -101,67 +101,73 @@ func buildInlineTargets(m *wasm.Module, allHints []funcHints, policy CodegenPoli
 		if candidate == 0 {
 			continue
 		}
-		ft, facts, _ := inlineTargetBaseFacts(m, allHints, i)
-		facts.boundedTuple = candidate == 2
-		h := allHints[i]
-		localStart := len(data.types)
-		for _, p := range ft.Params {
-			data.types = append(data.types, mtOf(p))
-		}
-		for _, run := range m.Code[i].Locals.Runs {
-			for k := 0; k < int(run.Count); k++ {
-				data.types = append(data.types, mtOf(run.Type))
-			}
-		}
-		localEnd := len(data.types)
-		for _, result := range ft.Results {
-			data.types = append(data.types, mtOf(result))
-		}
-		resultEnd := len(data.types)
-		res0 := mtNone
-		if len(ft.Results) > 0 {
-			res0 = data.types[localEnd]
-		}
-		params := uint32(facts.params)
-		if allowTail && tailLoopInlineCandidate(m, allHints, i, policy) {
-			params |= inlineTailLoopFlag
-			facts.hasControlFlow = true
-		}
-		if recursiveInlineCandidate(m, allHints, i, facts, policy) {
-			params |= inlineRecursiveFlag
-		}
-		zeroMask := uint8(0)
-		if buildfeatures.TailCall != 0 && params&inlineTailLoopFlag != 0 {
-			zeroMask = tailInlineZeroMask(m.Code[i].BodyBytes, facts.params, int(h.localCount), targets.classifier)
-		}
-		data.targets = append(data.targets, inlineTarget{
-			body:           m.Code[i].BodyBytes,
-			globalIdx:      importedFuncs + i,
-			localDeclBytes: m.Code[i].LocalDeclBytes,
-			typeStart:      uint32(localStart),
-			localTypeEnd:   uint32(localEnd),
-			resultTypeEnd:  uint32(resultEnd),
-			params:         params,
-			res0:           res0,
-			tailZeroMask:   zeroMask,
-			touchesMem:     facts.touchesMem,
-			touchesGlob:    facts.touchesGlobal,
-			hasCtrl:        facts.hasControlFlow,
-			omitStandalone: policy.CompactNative &&
-				h.inlineCallSites == 1 && h.directCallRefs == 1 && !h.flags.has(hintHasInlineLoopCall),
-			scalarLeaf: facts.regABIIntOnly && facts.params <= 4 && facts.results == 1 && facts.declaredLocals == 0 &&
-				!facts.hasControlFlow && !facts.touchesMem && !facts.touchesGlobal && readonlyIntegerScalarBody(m.Code[i].BodyBytes, targets.classifier),
-			pairLeaf: facts.regABIIntOnly && facts.params <= 4 && facts.results == 2 && facts.declaredLocals == 0 &&
-				facts.calleeCount == 0 && !facts.hasControlFlow && !facts.touchesMem && !facts.touchesGlobal && len(m.Code[i].BodyBytes) <= 16 &&
-				shared.IsStraightLineBlock(wasm.NewReader(m.Code[i].BodyBytes), targets.classifier),
-			tupleControl: (facts.hasLoop || facts.bodyBytes > inlineMaxBytes) && facts.inlineIntegerTuple(policy),
-		})
-		data.slots[i] = uint32(len(data.targets))
+		appendInlineTargetEntry(m, allHints, i, candidate, importedFuncs, policy, targets.classifier, allowTail, true, data)
 	}
 	if policy.CompactNative {
 		pruneNestedSizeInlineTargets(m, &targets)
 	}
 	return targets
+}
+
+// appendInlineTargetEntry materializes one admitted inline candidate into data.
+// Shared by eager buildInlineTargets and lazy buildInlineTargetsForBatch.
+func appendInlineTargetEntry(m *wasm.Module, allHints []funcHints, i int, candidate uint32, importedFuncs int, policy CodegenPolicy, classifier wasm.ModuleInstructionClassifier, allowTail, allowOmitStandalone bool, data *inlineTargetData) {
+	ft, facts, _ := inlineTargetBaseFacts(m, allHints, i)
+	facts.boundedTuple = candidate == 2
+	h := allHints[i]
+	localStart := len(data.types)
+	for _, p := range ft.Params {
+		data.types = append(data.types, mtOf(p))
+	}
+	for _, run := range m.Code[i].Locals.Runs {
+		for k := 0; k < int(run.Count); k++ {
+			data.types = append(data.types, mtOf(run.Type))
+		}
+	}
+	localEnd := len(data.types)
+	for _, result := range ft.Results {
+		data.types = append(data.types, mtOf(result))
+	}
+	resultEnd := len(data.types)
+	res0 := mtNone
+	if len(ft.Results) > 0 {
+		res0 = data.types[localEnd]
+	}
+	params := uint32(facts.params)
+	if allowTail && tailLoopInlineCandidate(m, allHints, i, policy) {
+		params |= inlineTailLoopFlag
+		facts.hasControlFlow = true
+	}
+	if recursiveInlineCandidate(m, allHints, i, facts, policy) {
+		params |= inlineRecursiveFlag
+	}
+	zeroMask := uint8(0)
+	if buildfeatures.TailCall != 0 && params&inlineTailLoopFlag != 0 {
+		zeroMask = tailInlineZeroMask(m.Code[i].BodyBytes, facts.params, int(h.localCount), classifier)
+	}
+	data.targets = append(data.targets, inlineTarget{
+		body:           m.Code[i].BodyBytes,
+		globalIdx:      importedFuncs + i,
+		localDeclBytes: m.Code[i].LocalDeclBytes,
+		typeStart:      uint32(localStart),
+		localTypeEnd:   uint32(localEnd),
+		resultTypeEnd:  uint32(resultEnd),
+		params:         params,
+		res0:           res0,
+		tailZeroMask:   zeroMask,
+		touchesMem:     facts.touchesMem,
+		touchesGlob:    facts.touchesGlobal,
+		hasCtrl:        facts.hasControlFlow,
+		omitStandalone: allowOmitStandalone && policy.CompactNative &&
+			h.inlineCallSites == 1 && h.directCallRefs == 1 && !h.flags.has(hintHasInlineLoopCall),
+		scalarLeaf: facts.regABIIntOnly && facts.params <= 4 && facts.results == 1 && facts.declaredLocals == 0 &&
+			!facts.hasControlFlow && !facts.touchesMem && !facts.touchesGlobal && readonlyIntegerScalarBody(m.Code[i].BodyBytes, classifier),
+		pairLeaf: facts.regABIIntOnly && facts.params <= 4 && facts.results == 2 && facts.declaredLocals == 0 &&
+			facts.calleeCount == 0 && !facts.hasControlFlow && !facts.touchesMem && !facts.touchesGlobal && len(m.Code[i].BodyBytes) <= 16 &&
+			shared.IsStraightLineBlock(wasm.NewReader(m.Code[i].BodyBytes), classifier),
+		tupleControl: (facts.hasLoop || facts.bodyBytes > inlineMaxBytes) && facts.inlineIntegerTuple(policy),
+	})
+	data.slots[i] = uint32(len(data.targets))
 }
 
 // reserveInlineLocals scans the caller body for calls to inline targets and, for
