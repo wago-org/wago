@@ -50,6 +50,25 @@ disjoint load remains deferred while an overlapping load is forced. All 326
 default/explicit-bounds native images matched the immediately preceding branch
 on the local snapshot. This is not an execution timing comparison.
 
+Deferred arithmetic and comparison nodes in the existing ARM64 operand arena
+now retain their own source-effect class in previously unused payload bits.
+Known integer divide/remainder operations carry a possible trap; explicitly
+listed pure operations carry none; an unknown future operation carries all
+effects conservatively. Children keep their own effects in physical source
+order: the parent bit is not a subtree summary. Trap materialization consumes
+these facts, and the inline-tail trap optimization rejects unknown effects.
+Changing an opcode updates the class, and changing the node depth preserves it.
+The node remains pointer-free and 24 bytes, with no effect side array.
+
+The ARM64 backend and public runtime suites, register-check and
+codegen-statistics configurations, and focused no-sign-extension tests passed.
+The test covers all 256 opcode values and opcode/depth mutation. All 326 native
+images matched the preceding branch for the local snapshot in default and
+explicit bounds modes. TinyGo 0.41.1 with Go 1.25.8 built the Linux ARM64
+compile-only caller and compiled tiny-add and the 129-function signed-constant
+and trap fixture in a Linux container. That smoke check does not execute the
+guest or establish TinyGo performance.
+
 This integration does not yet provide general per-instruction effects to scheduling,
 function summaries to callers, function-wide register planning, or a
 validator-to-backend handoff. Those remain separate work; none can infer safe
