@@ -15,6 +15,7 @@ pairs = collections.Counter()
 triples = collections.Counter()
 functions = 0
 short_local_const_add = 0
+short_local_const_add_by_workload = collections.Counter()
 
 
 def skip_leb(data, offset):
@@ -51,6 +52,7 @@ def scan_code(data, offset, section_end, ident):
             opcodes[op] += 1
             if op == 0x6a and prior == [0x20, 0x41] and previous_short_const:
                 short_local_const_add += 1
+                short_local_const_add_by_workload[ident] += 1
             short_const = False
             if prior:
                 pairs[(prior[-1], op)] += 1
@@ -110,6 +112,8 @@ for workload in manifest:
 
 print("modules", len(manifest), "functions", functions, "instructions", sum(opcodes.values()))
 print("local.get / one-byte i32.const / i32.add", short_local_const_add)
+print("workloads containing that sequence", len(short_local_const_add_by_workload))
+print("highest counts", short_local_const_add_by_workload.most_common(10))
 for label, counter in (("opcodes", opcodes), ("pairs", pairs), ("triples", triples)):
     entries = []
     for key, count in counter.most_common(15):

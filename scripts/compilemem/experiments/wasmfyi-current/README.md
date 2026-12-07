@@ -120,3 +120,5 @@ occurrences. Immediate widths and optimization eligibility are not counted, so
 this does not predict the coverage or benefit of any specialized lowering.
 Of those 4,025 triples, 2,447 use a one-byte encoded constant. This static
 count does not account for runtime compiler-state gates or repeated compilation.
+The one-byte form appears in 160 of the 163 static artifacts; this still does
+not establish whether the compiler-state guards admit those occurrences.
