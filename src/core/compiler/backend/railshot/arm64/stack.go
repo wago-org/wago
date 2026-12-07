@@ -125,14 +125,22 @@ type elem struct {
 const (
 	elemKindShift = 6
 	elemKindMask  = uint8(0x3 << elemKindShift)
+	// Deferred nodes use the high byte of aux for their own source effects.
+	// Child effects remain on their own nodes in physical Wasm order.
+	deferredMayTrap     = uint32(1 << 24)
+	deferredUnknown     = uint32(1 << 25)
+	deferredEffectsMask = deferredMayTrap | deferredUnknown
 )
 
 func (e *elem) setDeferredOp(op wOp) {
 	e.st.aux = e.st.aux&^0xff | uint32(op)
+	if e.isDeferred() {
+		e.st.aux = e.st.aux&^deferredEffectsMask | deferredEffectBits(op)
+	}
 }
 
 func (e *elem) setDeferredDepth(depth int16) {
-	e.st.aux = uint32(e.deferredOp()) | uint32(uint16(depth))<<8
+	e.st.aux = e.st.aux&0xff000000 | uint32(e.deferredOp()) | uint32(uint16(depth))<<8
 }
 
 type nodeID = shared.OperandID

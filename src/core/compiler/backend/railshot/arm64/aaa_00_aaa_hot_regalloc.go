@@ -378,7 +378,7 @@ func (f *fn) materializePendingEffects(loads bool) {
 	// The physical stack is in postfix/bytecode order. Visit individual trapping
 	// nodes so pure ancestors stay deferred and nested traps cannot be reordered.
 	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
-		if e.isDeferred() && isDivRem(e.deferredOp()) {
+		if e.isDeferred() && e.deferredSourceEffects()&shared.SourceMayTrap != 0 {
 			f.materialize(e)
 		} else if loads && e.elemKind() == ekValue && e.st.kind == stMemRef {
 			f.stats.addForcedLoad()

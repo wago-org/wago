@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 import (
@@ -98,11 +97,37 @@ func (e *elem) deferredOp() wOp { return wOp(e.st.aux) }
 
 func (e *elem) deferredDepth() int16 { return int16(e.st.aux >> 8) }
 
+// deferredEffectBits records the operation's own effects, not its children's.
+// Unknown future operations fail closed instead of becoming silently pure.
+func deferredEffectBits(op wOp) uint32 {
+	if isDivRem(op) {
+		return deferredMayTrap
+	}
+	switch op {
+	case opAdd, opSub, opAnd, opOr, opXor, opShl, opShrU, opShrS, opRotl, opRotr, opMul,
+		opClz, opCtz, opPopcnt, opWrap, opSExt32, opZExt32, opSExt8, opSExt16,
+		opEq, opNe, opLtS, opLtU, opGtS, opGtU, opLeS, opLeU, opGeS, opGeU, opEqz,
+		opFEq, opFNe, opFLt, opFGt, opFLe, opFGe:
+		return 0
+	}
+	return deferredUnknown
+}
+
+func (e *elem) deferredSourceEffects() shared.SourceEffects {
+	if e.st.aux&deferredUnknown != 0 {
+		return shared.SourceUnknown
+	}
+	if e.st.aux&deferredMayTrap != 0 {
+		return shared.SourceMayTrap
+	}
+	return 0
+}
+
 // deferredStorage initializes a freshly allocated operand node in one value.
 func deferredStorage(op wOp, typ machineType, left, right nodeID, depth int16, facts valueFacts) storage {
 	return storage{
 		cval: shared.PackOperandPair(left, right),
-		aux:  uint32(op) | uint32(uint16(depth))<<8,
+		aux:  uint32(op) | uint32(uint16(depth))<<8 | deferredEffectBits(op),
 		typ:  typ,
 		meta: uint8(ekDeferred)<<elemKindShift | uint8(facts&valueFactMask),
 	}

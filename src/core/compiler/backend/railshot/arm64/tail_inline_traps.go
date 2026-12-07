@@ -32,7 +32,10 @@ func (f *fn) canDeferInlineTailTrap(index uint32) bool {
 		if e == start {
 			inside = true
 		}
-		if e.isDeferred() && isDivRem(e.deferredOp()) {
+		if e.isDeferred() && e.deferredSourceEffects() != 0 {
+			if !isDivRem(e.deferredOp()) {
+				return false
+			}
 			count++
 			argTrap = inside
 			if count > 1 {
