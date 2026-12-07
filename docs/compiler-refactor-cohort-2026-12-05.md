@@ -5536,3 +5536,18 @@ instrumentation; its allocation and execution costs are not measured and it
 is not a proposed production representation. Raw output is
 `/tmp/wago-branch-target-census-encoder-classes-163.jsonl` while available.
 
+## Single-byte signed-33 reader screen (discarded)
+
+An overlay added a single-byte signed-33 path to both Wasm readers. Wasm,
+ARM64 backend and public runtime suites passed, including differential checks
+over every possible first byte, malformed and truncated encodings, values,
+errors and cursor positions. Thirty alternating fresh-process pairs for each
+of the 163 local contracts on Go 1.27.1 Darwin ARM64 with `GOMAXPROCS=1` and
+one worker gave candidate/current geometric ratios of 1.0051 compile and
+1.0030 peak RSS; native byte counts matched. The shared lock covered tests and
+capture, and the host was not isolated. Exact native images, guest timing,
+metadata, TinyGo and all feature profiles were not qualified. This screen did
+not demonstrate a benefit, so the overlay was discarded. Samples and summary
+are `/tmp/wago-s33-fast-path-163.jsonl` and
+`/tmp/wago-s33-fast-path-163-summary.json` while available.
+
