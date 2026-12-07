@@ -13,7 +13,23 @@ import (
 	"os"
 	"sync"
 	"syscall"
+	"unsafe"
 )
+
+const madvFreeReusable = 7
+
+// madviseFreeReusable marks anonymous pages reusable on Darwin (MADV_FREE_REUSABLE),
+// dropping their contribution to phys_footprint while keeping the virtual mapping valid.
+func madviseFreeReusable(b []byte) error {
+	if len(b) == 0 {
+		return nil
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_MADVISE,
+		uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)), madvFreeReusable); errno != 0 {
+		return errno
+	}
+	return nil
+}
 
 var pageSize = os.Getpagesize()
 
@@ -152,6 +168,13 @@ func ReleaseArena(a *Arena) error {
 	}
 	arenaCache.Lock()
 	if arenaCache.a == nil {
+		dirtyEnd := roundUpPage(a.off)
+		if dirtyEnd > len(a.mem) {
+			dirtyEnd = len(a.mem)
+		}
+		if a.off > 0 && dirtyEnd >= pageSize {
+			_ = madviseFreeReusable(a.mem[:dirtyEnd])
+		}
 		a.off = 0
 		a.zeroOnAlloc = true
 		arenaCache.a = a

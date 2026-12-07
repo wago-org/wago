@@ -39,7 +39,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	decodeFeatures := wasm.ValidationFeatures{MultiMemory: features.MultiMemory}
 	source := wasmBytes
 	var staged *wruntime.Arena
-	if compilerInputStaging && len(wasmBytes) >= 128<<10 && len(wasmBytes) <= 1<<20 &&
+	if compilerInputStaging && !(lazyCompilationSupported && cfg.lazyCompilation) && len(wasmBytes) >= 128<<10 && len(wasmBytes) <= 1<<20 &&
 		cfg.codeProfile == nil && !codegen.SourceChecks && !hasPluginInstructions(instructions) {
 		staged, _ = wruntime.NewArena(len(wasmBytes))
 		if staged != nil {
@@ -50,7 +50,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		}
 	}
 	var decodeScratch *wasm.CompilerDecodeScratch
-	if retainCompilerDecodeScratch && goruntime.GOARCH == "arm64" &&
+	if retainCompilerDecodeScratch && !(lazyCompilationSupported && cfg.lazyCompilation) && goruntime.GOARCH == "arm64" &&
 		cfg.codeProfile == nil && !codegen.SourceChecks && !hasPluginInstructions(instructions) {
 		decodeScratch = borrowCompilerDecodeScratch()
 		defer returnCompilerDecodeScratch(decodeScratch)
@@ -534,15 +534,35 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 			growCalls = railshotGrowCallSummary(m, &compileOptions)
 		}
 	}
+	useLazy := lazyCompilationSupported && cfg.lazyCompilation &&
+		cfg.codeProfile == nil && len(customInstructions) == 0 && !codegen.SourceChecks &&
+		!exactNativeGCRoots && !gcAllocationSites && !gcStructHelpers && !gcArrayHelpers &&
+		cfg.maxNativeCodeBytes == 0 && !cfg.gcCodeTelemetry && len(m.Code) > 0
+	var lazyState *compiledLazyState
 	var cm *railshotCompiledModule
-	cm, err = railshotCompileValidatedModuleWith(m, compileOptions, &validationAnalysis, validationFeatures)
-	if err != nil {
-		return nil, wrapContextError("compile", err)
+	if useLazy {
+		lazyState, err = newCompiledLazyState(m, compileOptions)
+		if err != nil {
+			return nil, wrapContextError("compile", err)
+		}
+		lazyEntry, lazyInternal := lazyState.entrySlices()
+		cm = &railshotCompiledModule{
+			Entry:         lazyEntry,
+			InternalEntry: lazyInternal,
+		}
+	} else {
+		cm, err = railshotCompileValidatedModuleWith(m, compileOptions, &validationAnalysis, validationFeatures)
+		if err != nil {
+			return nil, wrapContextError("compile", err)
+		}
 	}
 	keepCodeImage := false
 	defer func() {
 		if cm.CodeImage != nil && !keepCodeImage {
 			_ = cm.CodeImage.Close()
+		}
+		if lazyState != nil && !keepCodeImage {
+			_ = lazyState.close()
 		}
 	}()
 	if cfg.maxNativeCodeBytes != 0 && uint64(len(cm.Code)) > cfg.maxNativeCodeBytes {
@@ -619,6 +639,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		nativeGCABIVersion = gc.NativeABIVersion
 	}
 	c := newCompilerCompiled()
+	c.codeCache.lazy = lazyState
 	c.codeCache.recordGCHelperUses(cm.GCHelperUses)
 	c.codeCache.recordAtomicHelperUses(cm.AtomicHelperUses)
 	c.code = code
@@ -684,8 +705,11 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	if err := compileModuleMetadata(c, constExprCtx, features, &requirements, unsafeDirectTailImports, gcArrayProduct, gcTypeSubtypingProduct, indexedFunctionRefOps); err != nil {
 		return nil, err
 	}
+	if lazyState != nil {
+		lazyState.trimAfterMetadata(m)
+	}
 	compiled := c
-	if (goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64") && c.NumImports == 0 && cm.CodeImage == nil {
+	if (goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64") && c.NumImports == 0 && cm.CodeImage == nil && lazyState == nil {
 		// There is no non-Go resource to reclaim until the code is mapped.
 		c.ensureCompileIndexes().pendingFinalizer = c
 	} else {

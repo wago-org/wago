@@ -2117,13 +2117,15 @@ func (c *Compiled) validateStructuralMetadata() error {
 	if len(c.Entry) != len(c.Funcs) {
 		return fmt.Errorf("compiled metadata invalid: Entry length %d != Funcs length %d", len(c.Entry), len(c.Funcs))
 	}
-	for i, off := range c.Entry {
-		if off < 0 || off >= len(c.code) {
-			return fmt.Errorf("compiled metadata invalid: Entry[%d] offset %d out of code range %d", i, off, len(c.code))
+	if !c.isLazy() {
+		for i, off := range c.Entry {
+			if off < 0 || off >= len(c.code) {
+				return fmt.Errorf("compiled metadata invalid: Entry[%d] offset %d out of code range %d", i, off, len(c.code))
+			}
 		}
-	}
-	if err := c.validateInternalEntries(); err != nil {
-		return err
+		if err := c.validateInternalEntries(); err != nil {
+			return err
+		}
 	}
 	totalFuncs := c.NumImports + len(c.Funcs)
 	if len(c.FuncTypeID) != totalFuncs {
@@ -2996,6 +2998,9 @@ func (c *Compiled) CodeSize() int {
 	defer c.codeCache.mu.Unlock()
 	if c.codeCache.closed {
 		return 0
+	}
+	if c.codeCache.lazy != nil {
+		return c.codeCache.lazy.usedBytes()
 	}
 	return len(c.code)
 }
@@ -4477,6 +4482,11 @@ func (in *Instance) fillInvokeCacheIndex(subject string, gfi int) (*invokeCache,
 	li := gfi - in.c.NumImports
 	if li < 0 || li >= len(in.c.Funcs) {
 		return nil, invokeExportIndexError(subject, gfi)
+	}
+	if in.c.isLazy() {
+		if err := in.c.ensureLazyCompiled(li); err != nil {
+			return nil, err
+		}
 	}
 	sig := in.c.Funcs[li]
 	paramSlots, resultSlots := len(sig.Params), len(sig.Results)

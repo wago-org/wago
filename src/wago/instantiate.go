@@ -770,6 +770,15 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 		}
 		return nil, err
 	}
+	if c.isLazy() {
+		if err := c.ensureLazyInitFuncs(); err != nil {
+			c.releaseCode()
+			if arenaForImage {
+				cleanup.run(func() { runtime.ReleaseArena(ar) })
+			}
+			return nil, err
+		}
+	}
 	var tailInstance *Instance
 	var thunkMem []byte // instance-specific HostFuncRef thunks; unmapped on failure/close
 	defer func() {

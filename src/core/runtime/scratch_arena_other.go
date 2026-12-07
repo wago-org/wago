@@ -1,0 +1,92 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build (!darwin && !linux) || tinygo
+
+package runtime
+
+import "fmt"
+
+// ScratchArena is the portable fallback for Arena A on platforms without
+// direct Unix mmap+madvise reclaim.
+type ScratchArena struct {
+	mem       []byte
+	off       int
+	highWater int
+}
+
+func NewScratchArena(capacity int) (*ScratchArena, error) {
+	if capacity <= 0 {
+		return nil, fmt.Errorf("jit: non-positive scratch arena capacity %d", capacity)
+	}
+	return &ScratchArena{mem: make([]byte, capacity)}, nil
+}
+
+func (a *ScratchArena) Alloc(n int) []byte { return a.AllocAligned(n, 8) }
+
+func (a *ScratchArena) AllocAligned(n, align int) []byte {
+	if a == nil || n < 0 {
+		return nil
+	}
+	if align <= 1 {
+		align = 1
+	}
+	mask := align - 1
+	start := (a.off + mask) &^ mask
+	end := start + n
+	if end < start || end > len(a.mem) {
+		return nil
+	}
+	a.off = end
+	if end > a.highWater {
+		a.highWater = end
+	}
+	return a.mem[start:end:end]
+}
+
+func (a *ScratchArena) Used() int {
+	if a == nil {
+		return 0
+	}
+	return a.off
+}
+
+func (a *ScratchArena) HighWater() int {
+	if a == nil {
+		return 0
+	}
+	return a.highWater
+}
+
+func (a *ScratchArena) Capacity() int {
+	if a == nil {
+		return 0
+	}
+	return len(a.mem)
+}
+
+func (a *ScratchArena) Reset() {
+	if a != nil {
+		a.off = 0
+	}
+}
+
+func (a *ScratchArena) Reclaim() {
+	if a != nil {
+		a.off = 0
+		a.highWater = 0
+	}
+}
+
+func (a *ScratchArena) Close() error {
+	if a != nil {
+		a.mem = nil
+		a.off = 0
+		a.highWater = 0
+	}
+	return nil
+}

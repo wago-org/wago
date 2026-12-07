@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build !linux
+//go:build (!linux && !darwin) || tinygo
 
 package shared
 

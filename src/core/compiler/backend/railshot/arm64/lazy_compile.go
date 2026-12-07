@@ -1,0 +1,574 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build arm64
+
+package arm64
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
+	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
+	coreruntime "github.com/wago-org/wago/src/core/runtime"
+)
+
+// LazyCompiler implements Railshot v2's per-function / reachable-subset lazy
+// compilation on top of off-heap Arena A (reclaimable scratch) and Arena B
+// (contiguous MAP_JIT incremental executable slab).
+//
+// At module load time, LazyCompiler emits zero machine code and allocates no
+// executable physical pages. On first invocation of an exported function (or
+// start/table entry), EnsureReachable compiles only the uncompiled functions
+// reachable from those roots directly into the fixed-base MAP_JIT slab, patches
+// direct BL/B call relocations, invalidates icache, and reclaims scratch RSS.
+type LazyCompiler struct {
+	m             *wasm.Module
+	opts          CompileOptions
+	policy        CodegenPolicy
+	sidetable     *wasm.ModuleSidetable
+	importedFuncs int
+	nGlobals      int
+	guardMode     bool
+	boundsFacts   bool
+
+	jitArena     *coreruntime.JITArena
+	scratchArena *coreruntime.ScratchArena
+
+	mu                  sync.Mutex
+	compiled            []atomic.Uint32
+	entry               []int
+	internalEntry       []int
+	compiledCount       atomic.Int32
+	requiresLSE         atomic.Bool
+	tableTargetsQueued  bool
+	classifierReady     bool
+	classifier          wasm.ModuleInstructionClassifier
+	moduleTypesReady    bool
+	moduleTypes         moduleTypeCache
+	totalBodyBytes      int
+	gcHelperUses        uint64
+	atomicHelperUses    uint8
+	directPrepared      []uint64
+	directPreparedLight []uint64
+	directPreparedBound []uint64
+	closed              bool
+}
+
+// NewLazyCompiler initializes a lazy ARM64 compiler for a validated module.
+// Zero machine code is emitted and zero RX pages are faulted.
+func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.ModuleSidetable) (*LazyCompiler, error) {
+	if opts.SyncHostSlots == 0 {
+		opts.SyncHostSlots = coreruntime.MaxHostArity
+	}
+	if opts.SyncHostSlots < coreruntime.MaxHostArity || opts.SyncHostSlots > coreruntime.MaxSyncHostSlots {
+		return nil, fmt.Errorf("arm64: synchronous host slot capacity %d is outside %d..%d", opts.SyncHostSlots, coreruntime.MaxHostArity, coreruntime.MaxSyncHostSlots)
+	}
+	opts.SyncHostCalls = opts.SyncHostCalls || opts.GCStructHelpers || opts.GCArrayHelpers || moduleUsesSyncHostCalls(m, opts.ImportBindings)
+
+	selection := opts.Selection
+	if !optimizationBindings.Owns(selection) {
+		var err error
+		selection, err = optimizationBindings.ResolveSnapshot(opts.Optimizations, opts.OptimizationSnapshot, opts.OptimizationDeltas)
+		if err != nil {
+			return nil, fmt.Errorf("arm64: %w", err)
+		}
+	}
+	policy := shared.DefaultCodegenPolicy(selection)
+	if !nativeCompactionDisabled && opts.CompactNative {
+		policy = shared.CompactCodegenPolicy(selection)
+	}
+	if policy.FunctionAlignLog2 < 2 {
+		policy.FunctionAlignLog2 = 2
+	}
+	if policy.InternalAlignLog2 < 2 {
+		policy.InternalAlignLog2 = 2
+	}
+	if policy.LoopAlignLog2 < 2 {
+		policy.LoopAlignLog2 = 2
+	}
+
+	n := len(m.Code)
+	totalBody := 0
+	for i := range m.Code {
+		totalBody += len(m.Code[i].BodyBytes)
+	}
+	// Reserve a single contiguous virtual MAP_JIT slab sized so all functions
+	// can fit within ARM64's ±128 MiB BL range. Physical pages remain unfaulted
+	// (0 RSS) until written.
+	slabBytes := max(64<<20, totalBody*5+64<<10)
+	if slabBytes > 120<<20 {
+		slabBytes = 120 << 20
+	}
+	arena, err := coreruntime.NewJITArena(slabBytes)
+	if err != nil {
+		return nil, fmt.Errorf("arm64: lazy jit arena: %w", err)
+	}
+	scratchArena, err := coreruntime.NewScratchArena(4 << 20)
+	if err != nil {
+		_ = arena.Close()
+		return nil, fmt.Errorf("arm64: lazy scratch arena: %w", err)
+	}
+	entry, internalEntry := shared.ModuleEntries(n)
+	return &LazyCompiler{
+		m:              m,
+		opts:           opts,
+		policy:         policy,
+		sidetable:      sidetable,
+		importedFuncs:  m.ImportedFuncCount(),
+		nGlobals:       m.GlobalCount(),
+		guardMode:      opts.ElideBoundsChecks,
+		boundsFacts:    policy.EnabledOption(optBoundsFacts) && !opts.NoBoundsFacts,
+		jitArena:       arena,
+		scratchArena:   scratchArena,
+		compiled:       make([]atomic.Uint32, n),
+		entry:          entry,
+		internalEntry:  internalEntry,
+		totalBodyBytes: totalBody,
+	}, nil
+}
+
+// ReserveBase reserves the contiguous MAP_JIT slab (0 physical RSS until written)
+// and returns its fixed base address.
+func (lc *LazyCompiler) ReserveBase() (uintptr, error) {
+	return lc.jitArena.ReserveBase()
+}
+
+// Base returns the fixed MAP_JIT base address (0 if ReserveBase not yet called).
+func (lc *LazyCompiler) Base() uintptr {
+	return lc.jitArena.Base()
+}
+
+// IsCompiled reports whether local function localIdx has been compiled.
+func (lc *LazyCompiler) IsCompiled(localIdx int) bool {
+	if lc == nil || localIdx < 0 || localIdx >= len(lc.compiled) {
+		return false
+	}
+	return lc.compiled[localIdx].Load() != 0
+}
+
+// CompiledCount returns the number of local functions compiled so far.
+func (lc *LazyCompiler) CompiledCount() int {
+	if lc == nil {
+		return 0
+	}
+	return int(lc.compiledCount.Load())
+}
+
+// UsedBytes returns the total executable machine-code bytes published so far.
+func (lc *LazyCompiler) UsedBytes() int {
+	if lc == nil || lc.jitArena == nil {
+		return 0
+	}
+	return lc.jitArena.UsedBytes()
+}
+
+// EntryAt returns the published host-wrapper and internal entry offsets for
+// localIdx relative to Base(). Caller must ensure IsCompiled(localIdx) is true.
+func (lc *LazyCompiler) EntryAt(localIdx int) (entry, internal int) {
+	return lc.entry[localIdx], lc.internalEntry[localIdx]
+}
+
+// EntrySlices returns the shared entry and internalEntry offset slices.
+func (lc *LazyCompiler) EntrySlices() (entry, internal []int) {
+	return lc.entry, lc.internalEntry
+}
+
+// RequiresLSE reports whether any lazily compiled function emitted ARM64 LSE instructions.
+func (lc *LazyCompiler) RequiresLSE() bool {
+	return lc != nil && lc.requiresLSE.Load()
+}
+
+// EnsureReachable compiles all uncompiled local functions reachable from roots
+// in a single incremental MAP_JIT batch. Returns the number of newly compiled
+// functions.
+func (lc *LazyCompiler) EnsureReachable(roots ...int) (int, error) {
+	if lc == nil || len(roots) == 0 {
+		return 0, nil
+	}
+	allReady := true
+	for _, r := range roots {
+		if r >= 0 && r < len(lc.compiled) && lc.compiled[r].Load() == 0 {
+			allReady = false
+			break
+		}
+	}
+	if allReady {
+		return 0, nil
+	}
+
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	if lc.closed {
+		return 0, fmt.Errorf("arm64: lazy compiler closed")
+	}
+
+	if !lc.classifierReady {
+		lc.classifier = wasm.NewModuleInstructionClassifier(lc.m, true)
+		lc.classifierReady = true
+	}
+	if !lc.moduleTypesReady {
+		lc.moduleTypes = buildModuleTypeCache(lc.m, lc.totalBodyBytes)
+		lc.moduleTypesReady = true
+	}
+
+	batch := lc.collectReachableUncompiledLocked(roots)
+	if len(batch) == 0 {
+		return 0, nil
+	}
+
+	if err := lc.compileAndPublishBatchLocked(batch); err != nil {
+		return 0, err
+	}
+	return len(batch), nil
+}
+
+func (lc *LazyCompiler) collectReachableUncompiledLocked(roots []int) []int {
+	n := len(lc.m.Code)
+	visited := make([]bool, n)
+	queue := make([]int, 0, len(roots)*2+8)
+	enqueue := func(localIdx int) {
+		if localIdx < 0 || localIdx >= n {
+			return
+		}
+		if visited[localIdx] || lc.compiled[localIdx].Load() != 0 {
+			return
+		}
+		visited[localIdx] = true
+		queue = append(queue, localIdx)
+	}
+	for _, r := range roots {
+		enqueue(r)
+	}
+
+	var imm wasm.InstructionImmediate
+	for head := 0; head < len(queue); head++ {
+		fIdx := queue[head]
+		body := lc.m.Code[fIdx].BodyBytes
+		if len(body) == 0 {
+			continue
+		}
+		r := wasm.NewReader(body)
+		for r.HasNext() {
+			op, err := r.Byte()
+			if err != nil {
+				break
+			}
+			imm = wasm.InstructionImmediate{}
+			if err := lc.classifier.ClassifyInto(r, op, &imm); err != nil {
+				break
+			}
+			switch imm.Kind {
+			case wasm.InstrCall, wasm.InstrReturnCall, wasm.InstrRefFunc:
+				gIdx := int(imm.Index)
+				if gIdx >= lc.importedFuncs {
+					enqueue(gIdx - lc.importedFuncs)
+				}
+			case wasm.InstrCallIndirect, wasm.InstrReturnCallIndirect, wasm.InstrCallRef, wasm.InstrReturnCallRef:
+				if !lc.tableTargetsQueued {
+					lc.tableTargetsQueued = true
+					lc.enqueueTableAndGlobalFuncRefsLocked(enqueue)
+				}
+			}
+		}
+	}
+	return queue
+}
+
+func (lc *LazyCompiler) enqueueTableAndGlobalFuncRefsLocked(enqueue func(int)) {
+	scanExpr := func(expr wasm.Expr) {
+		if len(expr.BodyBytes) != 0 {
+			r := wasm.NewReader(expr.BodyBytes)
+			var imm wasm.InstructionImmediate
+			for r.HasNext() {
+				op, err := r.Byte()
+				if err != nil {
+					break
+				}
+				imm = wasm.InstructionImmediate{}
+				if err := lc.classifier.ClassifyInto(r, op, &imm); err != nil {
+					break
+				}
+				if imm.Kind == wasm.InstrRefFunc && int(imm.Index) >= lc.importedFuncs {
+					enqueue(int(imm.Index) - lc.importedFuncs)
+				}
+			}
+			return
+		}
+		for _, in := range expr.Instrs {
+			if in.Kind == wasm.InstrRefFunc && int(in.Index) >= lc.importedFuncs {
+				enqueue(int(in.Index) - lc.importedFuncs)
+			}
+		}
+	}
+	for i := range lc.m.Elements {
+		el := &lc.m.Elements[i]
+		for _, fnIdx := range el.Kind.Funcs {
+			if int(fnIdx) >= lc.importedFuncs {
+				enqueue(int(fnIdx) - lc.importedFuncs)
+			}
+		}
+		for _, expr := range el.Kind.Exprs {
+			scanExpr(expr)
+		}
+	}
+	for i := range lc.m.Globals {
+		scanExpr(lc.m.Globals[i].Init)
+	}
+}
+
+type lazyCompiledFunc struct {
+	localIdx              int
+	code                  []byte
+	relocs                []callReloc
+	internalOff           int
+	alignPad              int
+	directPrepared        bool
+	directPreparedLight   bool
+	directPreparedBounded bool
+}
+
+func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
+	owner := takeSerialCompileScratch()
+	defer releaseSerialCompileScratch(owner)
+	if lc.scratchArena != nil {
+		defer lc.scratchArena.Reclaim()
+	}
+
+	// Estimate per-function stack arena cap across only this batch.
+	maxBody := 0
+	for _, fIdx := range batch {
+		if l := len(lc.m.Code[fIdx].BodyBytes); l > maxBody {
+			maxBody = l
+		}
+	}
+	sc := owner.prepare(defaultStackArenaCap)
+	sc.mappedOperands = shouldMapOperands(maxBody)
+	if sc.mappedOperands {
+		defer sc.finishStackWorker()
+	} else if sc.stackCap == defaultStackArenaCap {
+		defer sc.cacheInitialStackChunk()
+	}
+	sc.classifier = lc.classifier
+	sc.moduleTypes = lc.moduleTypes
+	sc.hostSegmentProofs = lc.opts.HostSegmentProofs
+
+	var scanner byteBodyScanner
+	var sparseAccum shared.GlobalHintAccumulator
+	elig := newGlobalEligibilityTracker(lc.nGlobals)
+	var localScoresBuf []uint32
+	var localLastGetsBuf []uint32
+	var localEvents shared.LocalEventTape
+	moduleEH := lc.m.TagCount() != 0
+	collectLoopIntConsts := lc.policy.EnabledOption(optLoopIntConst)
+	collectLoopMemoryBases := lc.policy.EnabledOption(optLoopMemoryBase)
+
+	results := make([]lazyCompiledFunc, len(batch))
+	totalEmitBytes := 0
+	n := len(lc.m.Code)
+
+	for bi, fIdx := range batch {
+		ft, ok := lc.m.LocalFuncType(fIdx)
+		if !ok {
+			return fmt.Errorf("arm64: lazy function %d: unknown function type", fIdx)
+		}
+		nLocals, err := countLocals(ft.Params, lc.m.Code[fIdx].Locals)
+		if err != nil {
+			return fmt.Errorf("arm64: lazy function %d: %w", fIdx, err)
+		}
+		intervalStorage := intervalRegionHintStorageEligible(lc.policy.EnabledOption(optIntervalRegionPins), len(lc.m.Code[fIdx].BodyBytes), nLocals, moduleEH)
+		scoreCount := nLocals
+		if nLocals > 64 && !intervalStorage {
+			scoreCount = 64
+		}
+		if cap(localScoresBuf) < scoreCount {
+			localScoresBuf = make([]uint32, scoreCount)
+		}
+		scores := localScoresBuf[:scoreCount]
+		clear(scores)
+
+		h := funcHintsWithStorage(scores)
+		h.nLocals = nLocals
+		h.localCount = uint16(nLocals)
+		h.flags.assign(hintIntervalRegionStorage, intervalStorage)
+		var lastGets []uint32
+		if intervalStorage {
+			if cap(localLastGetsBuf) < nLocals {
+				localLastGetsBuf = make([]uint32, nLocals)
+			}
+			lastGets = localLastGetsBuf[:nLocals]
+			clear(lastGets)
+			h.localLastGet = lastGets
+			localEvents.ResetCountOnly(shared.LocalEventLimit)
+			h.localEvents = &localEvents
+		}
+		sparseAccum.Reset(lc.nGlobals)
+		h, err = scanner.scanFuncBodyIntoModule(
+			lc.m.Code[fIdx], nLocals, lc.nGlobals,
+			uint32(lc.importedFuncs+fIdx),
+			lc.m.BranchHintsForFunc(uint32(lc.importedFuncs+fIdx)),
+			h, &elig, lc.m, &lc.classifier, nil, lc.importedFuncs,
+			&sparseAccum, collectLoopIntConsts, collectLoopMemoryBases,
+		)
+		if err != nil {
+			return fmt.Errorf("arm64: lazy function %d hints: %w", fIdx, err)
+		}
+
+		// Reserve per-function assembler buffer in off-heap ScratchArena (Arena A)
+		// when it fits, avoiding Go-heap churn; falls back cleanly for huge bodies.
+		asmNeed := asmCapForBody(len(lc.m.Code[fIdx].BodyBytes))
+		if buf := lc.scratchArena.AllocAligned(asmNeed, 16); buf != nil {
+			sc.asm.B = buf[:0]
+		} else {
+			sc.asm.B = make([]byte, 0, asmNeed)
+		}
+		sc.reserveLocalScratch(nLocals + 16)
+
+		fnCode, rl, internalOff, err := compileFunc(
+			lc.m, lc.opts.Codegen.Module.GCTypeLayouts, fIdx,
+			true, // retain host adapter so both host and internal calls work seamlessly
+			lc.guardMode, lc.boundsFacts, lc.opts.Interruptible,
+			nil, // no module-global pins in lazy mode so functions compile independently
+			&h, immutableTableHint{},
+			lc.opts.ImportBindings, lc.opts.SyncHostCalls, lc.opts.SyncHostSlots,
+			lc.opts.GCTypeSubtypingRefTest, lc.opts.GCStructHelpers, lc.opts.GCArrayHelpers,
+			lc.opts.GCFrameRoots.Function(fIdx), lc.opts.CustomInstructions,
+			nil, inlineTargetTable{}, nil, lc.policy, sc,
+		)
+		if err != nil {
+			return fmt.Errorf("arm64: lazy function %d: %w", fIdx, err)
+		}
+		if sc.fnState.requiresLSE {
+			lc.requiresLSE.Store(true)
+		}
+		if sc.directPrepared {
+			lc.directPrepared = markDirectPrepared(lc.directPrepared, n, fIdx)
+		}
+		if sc.directPreparedLight {
+			lc.directPreparedLight = markDirectPrepared(lc.directPreparedLight, n, fIdx)
+		}
+		if sc.directPreparedBounded {
+			lc.directPreparedBound = markDirectPrepared(lc.directPreparedBound, n, fIdx)
+		}
+		lc.gcHelperUses |= sc.fnState.gcHelperUses
+		lc.atomicHelperUses |= sc.fnState.atomicHelperUses
+
+		// Clone relocs slice since sc reuses its backing array on the next function.
+		var relocsCopy []callReloc
+		if len(rl) > 0 {
+			relocsCopy = make([]callReloc, len(rl))
+			copy(relocsCopy, rl)
+		}
+		results[bi] = lazyCompiledFunc{
+			localIdx:              fIdx,
+			code:                  fnCode,
+			relocs:                relocsCopy,
+			internalOff:           internalOff,
+			directPrepared:        sc.directPrepared,
+			directPreparedLight:   sc.directPreparedLight,
+			directPreparedBounded: sc.directPreparedBounded && lc.importedFuncs == 0,
+		}
+		// 16-byte align each function inside the slab.
+		totalEmitBytes += (len(fnCode) + 15) &^ 15
+	}
+
+	if totalEmitBytes == 0 {
+		return nil
+	}
+
+	// Publish the entire batch directly into the contiguous MAP_JIT slab under
+	// a single pthread_jit_write_protect_np toggle + sys_icache_invalidate.
+	_, _, err := lc.jitArena.PublishBatchAtOffset(totalEmitBytes, 16, func(slab []byte, startOff int) (int, error) {
+		cur := startOff
+		const internalOffsetMask = (uint(1) << 54) - 1
+		directPreparedBit := ^(^uint(0) >> 1)
+		directPreparedLightBit := directPreparedBit >> 1
+		directPreparedBoundedBit := directPreparedBit >> 2
+		for i := range results {
+			cur = (cur + 15) &^ 15
+			fIdx := results[i].localIdx
+			lc.entry[fIdx] = cur
+			flags := uint(lc.internalEntry[fIdx]) &^ internalOffsetMask
+			if results[i].directPrepared {
+				flags |= directPreparedBit
+			}
+			if results[i].directPreparedLight {
+				flags |= directPreparedLightBit
+			}
+			if results[i].directPreparedBounded {
+				flags |= directPreparedBoundedBit
+			}
+			lc.internalEntry[fIdx] = int(flags | uint(cur+results[i].internalOff))
+			copy(slab[cur:cur+len(results[i].code)], results[i].code)
+			cur += len(results[i].code)
+		}
+		// Patch all call relocations for this batch (both intra-batch and to
+		// previously published functions in the same contiguous slab).
+		asm := &a64.Asm{B: slab[:cur]}
+		for i := range results {
+			fIdx := results[i].localIdx
+			base := lc.entry[fIdx]
+			for _, rl := range results[i].relocs {
+				if rl.gcObject {
+					return 0, fmt.Errorf("arm64: lazy function %d: checked-object stub unsupported in lazy batch", fIdx)
+				}
+				targetIdx := int(rl.target)
+				if rl.target == invalidCallRelocField || targetIdx >= n {
+					return 0, fmt.Errorf("arm64: lazy function %d: invalid call relocation target %d", fIdx, rl.target)
+				}
+				site := base + int(rl.at)
+				target := lc.entry[targetIdx]
+				if rl.internal {
+					target = int(uint(lc.internalEntry[targetIdx]) & internalOffsetMask)
+				}
+				if !asm.PatchBranch26(site, target) {
+					return 0, fmt.Errorf("arm64: lazy relocation from %d (%#x) to %d (%#x) exceeds BL range", fIdx, site, targetIdx, target)
+				}
+			}
+		}
+		return cur - startOff, nil
+	})
+	if err != nil {
+		return err
+	}
+
+	for i := range results {
+		lc.compiled[results[i].localIdx].Store(1)
+	}
+	lc.compiledCount.Add(int32(len(results)))
+	return nil
+}
+
+// Close releases the MAP_JIT executable slab and all compiler state.
+func (lc *LazyCompiler) Close() error {
+	if lc == nil {
+		return nil
+	}
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	if lc.closed {
+		return nil
+	}
+	lc.closed = true
+	var firstErr error
+	if lc.scratchArena != nil {
+		if err := lc.scratchArena.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		lc.scratchArena = nil
+	}
+	if lc.jitArena != nil {
+		if err := lc.jitArena.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		lc.jitArena = nil
+	}
+	return firstErr
+}

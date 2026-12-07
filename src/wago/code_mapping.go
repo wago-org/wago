@@ -57,6 +57,7 @@ type compiledCodeCache struct {
 	// direct-Instantiation native stack capacity without growing this sidecar.
 	// Neither half is serialized; codec reload restores only generic features.
 	stagedFeatures CoreFeatures
+	lazy           *compiledLazyState
 }
 
 type compiledHostThunkCache struct {
@@ -497,6 +498,17 @@ func (c *Compiled) mapCodeLocked() error {
 		return nil
 	}
 	cc := c.codeCache
+	if cc.lazy != nil {
+		if cc.base == 0 {
+			base, err := cc.lazy.reserveBase()
+			if err != nil {
+				return err
+			}
+			cc.base = base
+			cc.sealed = true
+		}
+		return nil
+	}
 	if cc.mem != nil {
 		if compilerCodeStaging {
 			return c.releaseCodeStagingLocked()
@@ -618,6 +630,18 @@ func (c *Compiled) acquireCode() (uintptr, error) {
 	if cc.closed {
 		return 0, fmt.Errorf("compiled module is closed")
 	}
+	if cc.lazy != nil {
+		if cc.base == 0 {
+			base, err := cc.lazy.reserveBase()
+			if err != nil {
+				return 0, err
+			}
+			cc.base = base
+			cc.sealed = true
+		}
+		cc.refs++
+		return cc.base, nil
+	}
 	if functionCodeForImage {
 		if err := c.releaseFailedPublicationMappingsLocked(); err != nil {
 			return 0, fmt.Errorf("release failed executable mappings: %w", err)
@@ -658,6 +682,11 @@ func (c *Compiled) releaseCode() {
 		cc.refs--
 	}
 	if cc.refs == 0 && cc.closed {
+		if cc.lazy != nil {
+			_ = cc.lazy.close()
+			cc.lazy = nil
+			cc.base = 0
+		}
 		if functionCodeForImage && cc.mem != nil {
 			if c.unmapProfileCode(cc.mem) == nil {
 				cc.mem = nil
@@ -842,6 +871,10 @@ func (c *Compiled) Close() error {
 	}
 	cc.base = 0
 	var err error
+	if cc.lazy != nil {
+		err = cc.lazy.close()
+		cc.lazy = nil
+	}
 	if functionCodeForImage && cc.mem != nil {
 		if cleanup := c.unmapProfileCode(cc.mem); cleanup != nil {
 			err = cleanup
