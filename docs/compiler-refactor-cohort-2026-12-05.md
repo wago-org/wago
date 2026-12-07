@@ -5330,8 +5330,8 @@ An experimental ARM64 overlay batched a `local.get`, one-byte `i32.const`,
 and `i32.add` sequence while retaining the existing lowering calls and
 conservative fallbacks. Backend and public runtime tests passed. Both baseline
 and overlay passed 512 signed-immediate cases and four cases in a 70,000-update
-body. A separate trap-visible effect fixture is queued and was not part of
-these results.
+body. A separate fixture also passed three checks that a store remains visible
+after a trap, for both baseline and overlay.
 
 Thirty alternating fresh-process pairs for each of 163 locally sourced,
 hash-checked wasm.fyi contracts on Go 1.27.1 Darwin ARM64 with one worker and
@@ -5341,9 +5341,19 @@ native byte counts matched. Exact native images, metadata, all feature
 profiles, guest timing and TinyGo were not qualified. The host was on AC with
 a VM and desktop activity. The shared lock covered the tests and capture.
 These noisy results do not show a compile improvement, so this version is not
-promoted. The lower-overhead entry-gate variant remains a separate experiment.
+promoted.
 Samples and summary are `/tmp/wago-local-const-add-163.jsonl` and
 `/tmp/wago-local-const-add-163-summary.json` while available.
+
+A variant checked the next opcode before calling the batching helper. The
+backend and public runtime suites passed. In another 30-pair screen on the
+same 163 contracts, candidate/current geometric ratios were 1.0028 compile
+and 0.9982 RSS, with equal native byte counts. The shared lock covered tests
+and capture; the host was not isolated from background activity. Exact image
+bytes, guest timing, metadata, TinyGo and all feature profiles were not
+qualified. This variant also did not show a compile gain and was discarded.
+Samples and summary are `/tmp/wago-local-const-precheck-163.jsonl` and
+`/tmp/wago-local-const-precheck-163-summary.json` while available.
 
 ## Padded operand-node layout screen
 
