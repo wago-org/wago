@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build darwin && arm64 && !tinygo && !wago_standalone && !wago_standalone_generator && !wago_regalloccheck
+//go:build darwin && arm64 && !tinygo && !wago_standalone && !wago_standalone_generator && !wago_regalloccheck && !wago_profile
 
 package wago
 

@@ -545,7 +545,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		}
 	}
 	useLazy := lazyCompilationSupported && cfg.lazyCompilation && cfg.functionWorkers <= 1 &&
-		cfg.codeProfile == nil && len(customInstructions) == 0 && !codegen.SourceChecks &&
+		!codeProfileEnabled && len(customInstructions) == 0 && !codegen.SourceChecks &&
 		!exactNativeGCRoots && !gcAllocationSites && !gcStructHelpers && !gcArrayHelpers &&
 		!requiredByModule.IsEnabled(CoreFeatureGC) &&
 		!requiredByModule.IsEnabled(CoreFeatureTypedFunctionReferences) &&
