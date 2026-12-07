@@ -20,22 +20,26 @@ func (f *fn) emitPureReduce(r *wasm.Reader) {
 	if !f.opt(optPureReduceVector) || f.pureReduce != nil || f.dotLoop != nil || f.usesCalls || f.loopInterruptible() || f.moduleEH || f.preserveCallerPins || f.localBase != 0 || len(f.customInstructions) != 0 || len(f.intervalLast) != 0 || f.depth() != 0 {
 		return
 	}
-	if f.nLocals > 32 {
-		return
-	}
-	wide := false
-	for _, typ := range f.localType {
-		if typ != mtI32 && typ != mtI64 {
-			return
+	if f.nLocals <= 32 {
+		wide := false
+		onlyInt := true
+		for _, typ := range f.localType {
+			if typ != mtI32 && typ != mtI64 {
+				onlyInt = false
+				break
+			}
+			if typ == mtI64 {
+				wide = true
+			}
 		}
-		if typ == mtI64 {
-			wide = true
+		if onlyInt && wide {
+			f.emitPureReduceBody(r)
+			if f.pureReduce != nil {
+				return
+			}
 		}
 	}
-	if !wide {
-		return
-	}
-	f.emitPureReduceBody(r)
+	f.emitPureLaneLoop(r)
 }
 
 func (f *fn) finishPureReduce(depth int) {
@@ -44,8 +48,8 @@ func (f *fn) finishPureReduce(depth int) {
 		return
 	}
 	f.patchBranch19(state.site, f.a.Len())
-	for local := 0; local < f.nLocals; local++ {
-		if state.written&(1<<local) != 0 {
+	for local := 0; local < f.nLocals && local < 64; local++ {
+		if state.written&(uint64(1)<<uint(local)) != 0 {
 			f.setFactsForLocal(local, 0)
 		}
 	}

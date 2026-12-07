@@ -272,6 +272,7 @@ func releaseSerialCompileScratch(owner *compileScratchOwner) {
 	var endsPool [][]uint32
 	var floatPlan *floatMapPlan
 	var wordPlan *integerWordMapPlan
+	var pureLanePlan *pureLaneScratch
 	var symbolicPlan *symbolicLoopScratch
 	if runtime.GOOS == "darwin" {
 		// Keep only fixed-size numeric workspaces in the idle owner. Each
@@ -280,6 +281,7 @@ func releaseSerialCompileScratch(owner *compileScratchOwner) {
 		endsPool = owner.scratch.endsPool
 		floatPlan = owner.scratch.floatMapScratch
 		wordPlan = owner.scratch.wordMapScratch
+		pureLanePlan = owner.scratch.pureLane
 		symbolicPlan = owner.scratch.symbolicLoop
 	}
 	*owner = compileScratchOwner{scratch: scratch{
@@ -288,6 +290,7 @@ func releaseSerialCompileScratch(owner *compileScratchOwner) {
 		ctrlMerges:      merges,
 		floatMapScratch: floatPlan,
 		wordMapScratch:  wordPlan,
+		pureLane:        pureLanePlan,
 		symbolicLoop:    symbolicPlan,
 	}}
 	idleSerialCompileScratch.CompareAndSwap(nil, owner)

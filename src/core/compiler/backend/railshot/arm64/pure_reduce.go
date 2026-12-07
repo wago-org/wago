@@ -35,7 +35,7 @@ type pureReducePlan struct {
 }
 type pureReduceJoin struct {
 	depth, site int
-	written     uint32
+	written     uint64
 }
 
 func (f *fn) inspectPureReduce(r *wasm.Reader) (p pureReducePlan, ok bool) {
@@ -620,7 +620,7 @@ func (f *fn) emitPureReduceBody(r *wasm.Reader) {
 			}
 		}
 	}
-	f.pureReduce = &pureReduceJoin{depth: len(f.ctrl) + 1, site: finished, written: p.written}
+	f.pureReduce = &pureReduceJoin{depth: len(f.ctrl) + 1, site: finished, written: uint64(p.written)}
 	f.invalidateBoundsCert()
 	f.invalidateStoreForward()
 	f.stats.peep("pure-reduce-vector")

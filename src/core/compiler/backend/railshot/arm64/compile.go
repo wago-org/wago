@@ -637,6 +637,7 @@ type scratch struct {
 	gpPinPool             [24]Reg     // rebuilt before pin assignment
 	floatMapScratch       *floatMapPlan
 	wordMapScratch        *integerWordMapPlan
+	pureLane              *pureLaneScratch
 	symbolicLoop          *symbolicLoopScratch
 	linearTreePlan        *linearIntegerTree
 	compareAndPlan        *compareAndPlan
