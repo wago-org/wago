@@ -4908,6 +4908,17 @@ shared host lock covered tests, build and captures. Raw samples and audits are
 `/tmp/wago-worker-resolve{,-repeat}-173.jsonl` and
 `/tmp/wago-worker-resolve{,-repeat}-audit.txt`.
 
+The same worker-resolution change was later rebuilt from the source form with
+an explanatory comment. The worker-policy and public runtime suites passed,
+and all 352 native-image comparisons across the reconstructed cohort and
+stress inputs matched under default and explicit bounds. A 30-pair repeat of
+that build measured a 0.9994 compile geometric ratio and 1.0050 peak-RSS
+ratio. The earlier compile improvement did not reproduce, so the change was
+again discarded. These captures do not qualify full execution parity. Samples,
+image receipt and audit are `/tmp/wago-worker-final-173.jsonl`,
+`/tmp/wago-worker-final-image-parity.json`, and
+`/tmp/wago-worker-final-audit.txt`.
+
 ## Expanded binary selector shape gate (discarded)
 
 An ARM64 prototype checked once for a deferred binary operand and used that
