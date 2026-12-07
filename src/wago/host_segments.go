@@ -17,14 +17,6 @@ import (
 // locally resumed continuation has the same bound. Runtime admission separately
 // requires every selected import to be an admitted numeric Go callback.
 // Native-only bodies retain the stricter single-import contract.
-func boundedModuleHostSegments(m *wasm.Module) bool {
-	return boundedModuleHostCode(m, false)
-}
-
-func boundedModuleHostCode(m *wasm.Module, native bool) bool {
-	return boundedModuleHostCodeWithProofs(m, native, nil)
-}
-
 func boundedModuleHostCodeWithProofs(m *wasm.Module, native bool, proofs *shared.HostSegmentProofs) bool {
 	imports := m.ImportedFuncCount()
 	if imports == 0 || imports > 64 || native && imports != 1 || len(m.Code) == 0 {
@@ -82,13 +74,6 @@ func (in *Instance) isolatedNativeScalarLeaf() bool {
 		}
 	}
 	return true
-}
-
-// Integer-only guest execution cannot observe or modify FP control/status.
-// ARM64 integer popcount lowers through the SIMD allocator. A register-free
-// guest certificate must exclude it even though it does not affect FP control.
-func boundedIntegerModuleHostSegmentsFor(m *wasm.Module, noSIMD bool) bool {
-	return boundedModuleHostSegments(m) && integerHostModuleRegistersFor(m, noSIMD)
 }
 
 // The selected CFG proof separately excludes helpers and unsupported memory operations.

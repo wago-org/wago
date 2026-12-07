@@ -57,7 +57,6 @@ type compiledCodeCache struct {
 	// direct-Instantiation native stack capacity without growing this sidecar.
 	// Neither half is serialized; codec reload restores only generic features.
 	stagedFeatures CoreFeatures
-	lazy           *compiledLazyState
 }
 
 type compiledHostThunkCache struct {
@@ -83,6 +82,7 @@ type compiledCacheIndexes struct {
 	unmapCode      func([]byte) error // per-owner fault injection; nil normally
 	mapThunkCode   func([]byte) ([]byte, uintptr, error)
 	sealCode       func([]byte) error
+	lazy           *compiledLazyState
 }
 
 // compilerCompiledState groups the fixed private state owned for the complete
@@ -498,9 +498,9 @@ func (c *Compiled) mapCodeLocked() error {
 		return nil
 	}
 	cc := c.codeCache
-	if cc.lazy != nil {
+	if lazy := c.lazyState(); lazy != nil {
 		if cc.base == 0 {
-			base, err := cc.lazy.reserveBase()
+			base, err := lazy.reserveBase()
 			if err != nil {
 				return err
 			}
@@ -630,9 +630,9 @@ func (c *Compiled) acquireCode() (uintptr, error) {
 	if cc.closed {
 		return 0, fmt.Errorf("compiled module is closed")
 	}
-	if cc.lazy != nil {
+	if lazy := c.lazyState(); lazy != nil {
 		if cc.base == 0 {
-			base, err := cc.lazy.reserveBase()
+			base, err := lazy.reserveBase()
 			if err != nil {
 				return 0, err
 			}
@@ -682,9 +682,9 @@ func (c *Compiled) releaseCode() {
 		cc.refs--
 	}
 	if cc.refs == 0 && cc.closed {
-		if cc.lazy != nil {
-			_ = cc.lazy.close()
-			cc.lazy = nil
+		if indexes := c.loadCompileIndexes(); indexes != nil && indexes.lazy != nil {
+			_ = indexes.lazy.close()
+			indexes.lazy = nil
 			cc.base = 0
 		}
 		if functionCodeForImage && cc.mem != nil {
@@ -871,9 +871,9 @@ func (c *Compiled) Close() error {
 	}
 	cc.base = 0
 	var err error
-	if cc.lazy != nil {
-		err = cc.lazy.close()
-		cc.lazy = nil
+	if indexes := c.loadCompileIndexes(); indexes != nil && indexes.lazy != nil {
+		err = indexes.lazy.close()
+		indexes.lazy = nil
 	}
 	if functionCodeForImage && cc.mem != nil {
 		if cleanup := c.unmapProfileCode(cc.mem); cleanup != nil {

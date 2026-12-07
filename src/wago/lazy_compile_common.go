@@ -7,26 +7,32 @@
 
 package wago
 
+func (c *Compiled) lazyState() *compiledLazyState {
+	if c == nil {
+		return nil
+	}
+	if indexes := c.loadCompileIndexes(); indexes != nil {
+		return indexes.lazy
+	}
+	return nil
+}
+
 // isLazy reports whether c uses Railshot v2 on-demand per-function compilation.
 func (c *Compiled) isLazy() bool {
-	if c == nil {
-		return false
-	}
-	cc := c.loadCodeCache()
-	return cc != nil && cc.lazy != nil
+	return c.lazyState() != nil
 }
 
 // ensureLazyCompiled compiles local function roots (and any uncompiled direct
 // callees) on demand into c's contiguous MAP_JIT Arena B.
 func (c *Compiled) ensureLazyCompiled(roots ...int) error {
-	if c == nil || len(roots) == 0 {
+	if len(roots) == 0 {
 		return nil
 	}
-	cc := c.loadCodeCache()
-	if cc == nil || cc.lazy == nil {
+	lazy := c.lazyState()
+	if lazy == nil {
 		return nil
 	}
-	return cc.lazy.ensureCompiled(roots...)
+	return lazy.ensureCompiled(roots...)
 }
 
 // ensureLazyInitFuncs compiles any local functions needed during Instantiate:
@@ -67,9 +73,8 @@ func (c *Compiled) LazyCompiledFunctions() int {
 	if c == nil {
 		return 0
 	}
-	cc := c.loadCodeCache()
-	if cc != nil && cc.lazy != nil {
-		return cc.lazy.compiledCount()
+	if lazy := c.lazyState(); lazy != nil {
+		return lazy.compiledCount()
 	}
 	return len(c.Funcs)
 }

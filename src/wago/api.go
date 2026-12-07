@@ -2999,8 +2999,8 @@ func (c *Compiled) CodeSize() int {
 	if c.codeCache.closed {
 		return 0
 	}
-	if c.codeCache.lazy != nil {
-		return c.codeCache.lazy.usedBytes()
+	if lazy := c.lazyState(); lazy != nil {
+		return lazy.usedBytes()
 	}
 	return len(c.code)
 }
