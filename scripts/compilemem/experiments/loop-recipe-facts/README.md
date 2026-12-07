@@ -77,3 +77,47 @@ shared host lock covered the run. Its full output is
 `/tmp/wago-loop-facts-full-go125-tests.log` while available. This is a local
 suite result for that toolchain, not a cross-platform or execution-performance
 qualification.
+
+## Execution refresh against main
+
+On Darwin ARM64, two wasmbench adapters built with standard Go 1.27.1 used the
+same adapter source and harness, with Wago replaced by an archive of exact main
+`266b67c7b947b363c04802c3500a10646dd22984` or this branch at `dcb4ec0ab`
+(production code unchanged since `ad8e51742`). `GOMAXPROCS=1` and one worker
+were used. All 173 reconstructed workload oracles passed in each screen.
+
+Thirty paired fresh-process first calls per workload gave candidate/main
+geometric and arithmetic means of the workload median paired ratios of 1.0040
+and 1.0042. Five initially slower cases were repeated with 100 pairs; all
+exploratory intervals included parity, including QOI encode (1.0255,
+[0.9966, 1.0553]). A tiny-add control also included parity. There were no
+zero-duration first-call samples.
+
+Five paired steady launches per workload, with three warmups and nine measured
+samples each, gave geometric and arithmetic means of the workload mean
+per-launch ratios of 1.0242 and 1.0294. This is a noisy initial regression,
+not a parity result. The screen had 89 zero-duration measured samples. A
+30-launch, 30-sample repeat covered 26 flagged cases and controls; two cases
+still had intervals excluding parity. A further 60-launch, 60-sample repeat
+produced ratios of 1.0712 [0.9928, 1.2157] for document optimal wrapping and
+1.0041 [0.9930, 1.0176] for video deblocking; CoreMark was 0.9996
+[0.9956, 1.0033]. All intervals in that repeat included parity. A same-binary
+control produced 0.9876 [0.9699, 1.0016] for optimal wrapping and 1.0103
+[1.0002, 1.0220] for video deblocking, illustrating measurement variability.
+The 26-case repeat had 471 zero-duration samples; the final four-case and
+same-binary repeats had none. Ratios and intervals are exploratory, not
+corrected for multiple comparisons, and the selected repeats do not replace
+the full-cohort average or establish full parity. A VM and other processes were
+active throughout.
+
+The full-cohort captures and summaries are
+`/tmp/wago-loop-facts-v-main-{first,steady}-173/` and
+`/tmp/wago-loop-facts-v-main-first-173-summary.json`; repeat captures are
+`/tmp/wago-loop-facts-v-main-{first-outliers,steady-outliers,steady-final}/`
+and `/tmp/wago-loop-facts-steady-same-control/`. All original result oracles
+and repeat receipts passed; the 173-ID artifacts remain locally reconstructed,
+not proven to be the historical sealed bundle. The shared host lock covered
+builds and captures. First-call receipts were checked using the repository's
+summarizer and full-cohort verifier; subset receipts were independently
+checked against the recorded IDs, hashes, successful responses and verified
+samples.
