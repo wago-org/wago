@@ -32,3 +32,10 @@ trap-visible effects, execution, feature configurations, TinyGo and scratch.
 Pass `--out <directory>` to isolate generated files from other running probes.
 `python3 scripts/compilemem/experiments/local-const-add/test_generate.py` checks
 that the generator rejects a changed driver shape.
+
+`generate-fixture.py /tmp/wago-local-const-add-fixture.wasm` creates 128
+memory-using functions covering all one-byte signed i32 constants. Copy
+`check-fixture.go.txt` to a temporary `.go` file and build it once with the
+production source and once with the overlay; each must pass 512 result checks.
+The memory operation keeps the functions on the ordinary backend path. Compare
+native images as well; result equality alone does not prove the same lowering.
