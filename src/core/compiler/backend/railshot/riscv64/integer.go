@@ -470,6 +470,10 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				return integerSummary{}, e
 			}
 			h -= len(params)
+			if op == 0x03 && live && emit != nil && len(params) == 0 && len(results) == 0 {
+				emit.flushExpressions(spillHome, false)
+				emitRVLoopFastPaths(&r, nlocals, locals, localRefs, state, emit)
+			}
 			fr := integerControl{base: h, kind: op, params: params, results: results, paramRefs: paramRefs, resultRefs: resultRefs, entry: live, start: position(), falseSite: -1}
 			if buildfeatures.ExceptionHandling != 0 && op == 0x1f {
 				control, e := parseExceptionCatches(&r, state.exceptionModule, depth, &nextExceptionRoot)
@@ -1051,18 +1055,25 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				if _, err = popClass(localRefs[idx]); err != nil {
 					return integerSummary{}, err
 				}
-				if live && emit != nil {
-					home := emit.LocalOffset(int(idx))
-					if !emit.storeLocalExpression(home, h, w, false, op == 0x22, spillHome) {
-						emit.Load(5, emit.SpillOffset(h), w)
-						emit.Store(home, 5, w)
-					}
-				}
-				if op == 0x22 {
+				if op == 0x22 && live && floating && tryFoldNewtonSqrtRV64(&r, int(idx), nlocals, locals, localRefs, h, spillHome, emit) {
 					if err = push(w); err != nil {
 						return integerSummary{}, err
 					}
 					stackRefs[h-1] = localRefs[idx]
+				} else {
+					if live && emit != nil {
+						home := emit.LocalOffset(int(idx))
+						if !emit.storeLocalExpression(home, h, w, false, op == 0x22, spillHome) {
+							emit.Load(5, emit.SpillOffset(h), w)
+							emit.Store(home, 5, w)
+						}
+					}
+					if op == 0x22 {
+						if err = push(w); err != nil {
+							return integerSummary{}, err
+						}
+						stackRefs[h-1] = localRefs[idx]
+					}
 				}
 			}
 		case 0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0x25, 0x26:

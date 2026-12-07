@@ -94,6 +94,32 @@ func TestFloatAssembler(t *testing.T) {
 	}
 }
 
+func TestFloatLoadStoreEncodings(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		emit func(*Asm)
+		want uint32
+	}{
+		{"Flw f5,8(x6)", func(a *Asm) { a.Flw(F5, X6, 8) }, 0x00832287},
+		{"Fld f5,16(x6)", func(a *Asm) { a.Fld(F5, X6, 16) }, 0x01033287},
+		{"Fld f0,-8(x2)", func(a *Asm) { a.Fld(F0, SP, -8) }, 0xff813007},
+		{"Fsw f5,8(x6)", func(a *Asm) { a.Fsw(F5, X6, 8) }, 0x00532427},
+		{"Fsd f5,16(x6)", func(a *Asm) { a.Fsd(F5, X6, 16) }, 0x00533827},
+		{"Fsd f0,-8(x2)", func(a *Asm) { a.Fsd(F0, SP, -8) }, 0xfe013c27},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var a Asm
+			tc.emit(&a)
+			if a.Err() != nil || len(a.B) != 4 {
+				t.Fatalf("bytes=%x err=%v", a.B, a.Err())
+			}
+			if got := binary.LittleEndian.Uint32(a.B); got != tc.want {
+				t.Fatalf("got %#08x want %#08x", got, tc.want)
+			}
+		})
+	}
+}
+
 func invalidFloatEmitters() []func(*Asm) {
 	return []func(*Asm){
 		func(a *Asm) { a.FaddS(32, F6, F7, RNE) },
