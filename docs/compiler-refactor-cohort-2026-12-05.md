@@ -4892,3 +4892,19 @@ each capture. Samples and audits are `/tmp/wago-simd-summary-fused-173.jsonl`,
 `/tmp/wago-simd-summary-fused-audit.txt`, and
 `/tmp/wago-simd-summary-repeat-audit.txt`.
 
+## Explicit worker-resolution scan (discarded)
+
+A public compile-path prototype skipped summing the lengths of all function
+bodies when an explicit worker policy already determines that the size cannot
+affect the worker count. Adaptive policy retained the original scan. The
+worker-policy and public runtime tests passed. Independent 15- and 30-pair
+Darwin ARM64 fresh-process captures over the 173 reconstructed IDs measured
+candidate/control compile geometric ratios of 0.9918 and 0.9936, and
+peak-RSS ratios of 1.0029 and 1.0026. Native sizes matched. These small changes
+are sensitive to host activity and executable layout; exact native hashes,
+other feature profiles and execution were not requalified. The source change
+was discarded because the screen did not improve both requested metrics. The
+shared host lock covered tests, build and captures. Raw samples and audits are
+`/tmp/wago-worker-resolve{,-repeat}-173.jsonl` and
+`/tmp/wago-worker-resolve{,-repeat}-audit.txt`.
+
