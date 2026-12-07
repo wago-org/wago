@@ -345,9 +345,9 @@ func (f *fn) zeroBranchJump(fr *ctrlFrame, condition Reg) bool {
 // (the body start, just past the blocktype) to the matching `end`, recording the
 // locals it sets. The module-aware classifier keeps mixed memory-width
 // immediates synchronized. Any unexpected decode failure returns no proof.
-// loopRecipeFacts are conservative prerequisites for two loop recipes. Counts
-// include nested instructions, so their absence proves absence in the loop;
-// presence still requires the existing recognizer to prove the full pattern.
+// loopRecipeFacts carry conservative Wasm effects and recipe prerequisites.
+// Facts include nested instructions; presence still requires the existing
+// recognizer to prove the full pattern.
 type loopRecipeFacts struct {
 	loads, stores uint8
 	signedShift   bool

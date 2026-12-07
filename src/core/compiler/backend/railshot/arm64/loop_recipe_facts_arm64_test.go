@@ -74,6 +74,23 @@ func TestLoopSourceEffectsConservative(t *testing.T) {
 	if !facts.complete || facts.mayHaveEffect(shared.SourceGC) {
 		t.Fatalf("pure prefixed opcode stayed unknown: %+v", facts)
 	}
+	if buildfeatures.SIMD != 0 {
+		// A v128 load retains both the memory and trap dependencies; a pure
+		// vector constant must not acquire an unknown GC effect.
+		r = wasm.ReaderFrom([]byte{0xfd, 0, 0, 0, 0x0b})
+		scanLoopSetLocalsFacts(&r, classifier, nil, nil, &facts)
+		want := shared.SourceMemoryRead | shared.SourceMayTrap
+		if !facts.complete || facts.effects&want != want || facts.mayHaveEffect(shared.SourceGC) {
+			t.Fatalf("SIMD load effects=%+v, want %#x and no GC", facts, want)
+		}
+		constant := append([]byte{0xfd, 12}, make([]byte, 16)...)
+		constant = append(constant, 0x0b)
+		r = wasm.ReaderFrom(constant)
+		scanLoopSetLocalsFacts(&r, classifier, nil, nil, &facts)
+		if !facts.complete || facts.mayHaveEffect(shared.SourceGC|shared.SourceMemoryRead|shared.SourceMemoryWrite) {
+			t.Fatalf("pure SIMD constant effects=%+v", facts)
+		}
+	}
 }
 
 func TestLoopRecipeFactsSaturateAndFailClosed(t *testing.T) {
