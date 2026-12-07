@@ -20,11 +20,19 @@ func (sc *scratch) finishStackFunction() {
 	if reserved > sc.nodeScratchPeak {
 		sc.nodeScratchPeak = reserved
 	}
-	if reserved <= shared.MaxRetainedStackArenaBytes {
+	limit := sc.retainedNodeLimit()
+	if reserved <= limit {
 		return
 	}
 	sc.resetOperandScratch()
-	sc.nodeScratchDiscarded += sc.stack.finishFunction()
+	sc.nodeScratchDiscarded += sc.stack.finishFunctionWithLimit(limit)
+}
+
+func (sc *scratch) retainedNodeLimit() uint64 {
+	if sc.nodeRetainedLimit != 0 {
+		return uint64(sc.nodeRetainedLimit)
+	}
+	return shared.MaxRetainedStackArenaBytes
 }
 
 // finishStackWorker releases worker-owned node chunks after emission. Module

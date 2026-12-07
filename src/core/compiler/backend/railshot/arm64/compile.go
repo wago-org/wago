@@ -621,11 +621,12 @@ const (
 // the next function runs — so reset-and-reuse replaces per-function allocation.
 // Compile is sequential, so a single scratch is shared safely.
 type scratch struct {
-	mappedOperands   bool
-	nativeImportFast bool // isolated guarded variant compilation only
-	taskDirectCalls  bool // the local call graph stays in native code
-	attemptStage     compileAttemptStage
-	scalar           shared.ScalarState
+	mappedOperands    bool
+	nativeImportFast  bool // isolated guarded variant compilation only
+	taskDirectCalls   bool // the local call graph stays in native code
+	attemptStage      compileAttemptStage
+	nodeRetainedLimit uint32 // zero uses the serial worker limit
+	scalar            shared.ScalarState
 
 	stack                 *stack      // the valent-block operand stack
 	stackCap              int         // deferred initial reservation for function-level fallback
@@ -1147,7 +1148,22 @@ func parallelLocalScratchCapacity(allHints []funcHints, inlineTargets inlineTarg
 
 // compileModuleParallel is split from CompileModuleWith so the goroutine closure
 // and its captured state cannot escape into or add allocations to the serial path.
+func parallelOperandLimits(workers int, mapped bool) (int, uint64, bool) {
+	// Every worker needs at least one minimal operand chunk.
+	workers = max(1, min(workers, shared.MaxRetainedStackArenaBytes/(minStackArenaCap*int(unsafe.Sizeof(elem{})))))
+	limit := uint64(shared.MaxRetainedStackArenaBytes) / uint64(workers)
+	page := uint64(os.Getpagesize())
+	if limit >= page {
+		limit -= limit % page
+	} else {
+		// A mapping would consume a whole page even for a smaller budget.
+		mapped = false
+	}
+	return workers, limit, mapped
+}
+
 func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap int, entry, internalEntry []int, allHints []funcHints, hintSidecar funcHintSidecar, immutableTable immutableTableHint, modGlobals []moduleGlobalPin, hostAdapters []bool, inlineTargets inlineTargetTable, moduleTypes moduleTypeCache, policy CodegenPolicy, ms *ModuleStats, guardMode, boundsFacts bool, importedFuncs int, mappedOperands bool) (*a64.CompiledModule, error) {
+	workers, nodeLimit, mappedOperands := parallelOperandLimits(workers, mappedOperands)
 	requiresLSE := false
 	n := len(m.Code)
 	if diagnosticsEnabled && ms != nil {
@@ -1171,6 +1187,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	}
 	expandedLowering := expandedStackLowering(opts)
 	stackCap := workerStackArenaCap(m, allHints, inlineTargets, expandedLowering)
+	stackCap = min(stackCap, int(nodeLimit/uint64(unsafe.Sizeof(elem{}))))
 	ctrlCap := workerControlFrameCap(m, allHints)
 	localCap := parallelLocalScratchCapacity(allHints, inlineTargets, hostAdapters)
 	pressureAt := shared.PressureThreshold(opts.MemoryPressureAt, codeCap)
@@ -1180,6 +1197,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints, immutableTable)
 	for i := range states {
 		states[i].scratch = newCompileScratch(stackCap)
+		states[i].scratch.nodeRetainedLimit = uint32(nodeLimit)
 		if mapWorkerCode {
 			states[i].staging, _ = coreruntime.NewStagingCodeBuffer(arenaCap)
 		}

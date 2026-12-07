@@ -9,6 +9,7 @@
 
 package arm64
 
-func shouldMapOperands(int) bool     { return false }
-func newOperandArena() *operandArena { return nil }
-func (*operandArena) close()         {}
+func shouldMapOperands(int) bool                    { return false }
+func newOperandArena() *operandArena                { return nil }
+func newOperandArenaWithLimit(uint64) *operandArena { return nil }
+func (*operandArena) close()                        {}

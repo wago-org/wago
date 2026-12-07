@@ -4982,3 +4982,34 @@ tests, build and capture. Samples and audit are
 `/tmp/wago-local-facts-gate-173.jsonl` and
 `/tmp/wago-local-facts-gate-audit.txt`.
 
+## ARM64 parallel operand-node retention budget
+
+ARM64 now divides its 1 MiB retained operand-node budget among workers in a
+module. A function can temporarily exceed its share; overflow chunks are
+discarded at its boundary, and the mapped arena's cursor is rewound to the end
+of retained mapped chunks. This is a per-module bound on retained node backing,
+not a bound on concurrent giant functions, all scratch, other concurrently
+compiled modules, or process RSS. Mapping budgets are page-aligned; workers
+with less than a page use heap backing. The worker count is capped only when
+the requested count could not fit even the minimum chunk for each worker.
+
+On Darwin ARM64, Go 1.27.1, one worker, 15 alternating fresh-process pairs for
+each of 173 locally reconstructed workloads compared this change to the
+preceding production source `ad8e51742`. Geometric ratios were 1.0002 compile
+time and 1.0100 peak RSS (mean workload-median RSS 6.53 versus 6.46 MiB).
+Native image sizes matched. Process-wall geometric ratio was 0.9977, including
+launcher and startup. This is a small serial RSS regression in this capture,
+not evidence of a single-worker memory win. Host activity and binary layout
+limit attribution; the reconstructed artifacts are not proven identical to
+the historical sealed corpus. Samples and host audit are
+`/tmp/wago-node-budget-compact-173.jsonl` and
+`/tmp/wago-node-budget-compact-audit.txt`.
+
+Targeted ARM64 tests cover repeated heap and mapped overflow, mapping cursor
+rewind, aggregate retained chunk capacities across four workers, and
+serial/parallel deterministic output on the existing fixtures. The compact
+candidate also matched exact-main native image hashes in 352 comparisons:
+173 workloads and three stress inputs, each with default and explicit bounds.
+That image check used one worker; it does not establish complete metadata or
+execution parity. Its receipt is `/tmp/wago-node-budget-compact-image-parity.json`.
+

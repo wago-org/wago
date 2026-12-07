@@ -3,6 +3,7 @@
 package arm64
 
 import (
+	"os"
 	"reflect"
 	"runtime"
 	"slices"
@@ -208,6 +209,83 @@ func TestScratchResetsOperandIDsArm64(t *testing.T) {
 	}
 	if len(sc.transient.tmpRoots) != 0 || len(sc.transient.tmpDeferred) != 0 {
 		t.Fatal("scratch schedules retained active operand IDs")
+	}
+}
+
+func TestWorkerOperandRetentionBudget(t *testing.T) {
+	const limit = uint64(16 << 10)
+	for _, mapped := range []bool{false, true} {
+		t.Run(map[bool]string{false: "heap", true: "mapped"}[mapped], func(t *testing.T) {
+			var arena *operandArena
+			if mapped {
+				arena = newOperandArenaWithLimit(limit)
+				if arena == nil {
+					t.Skip("operand mapping unavailable")
+				}
+				defer arena.close()
+			}
+			var stack stack
+			stack.initWithArena(minStackArenaCap, arena)
+			sc := scratch{stack: &stack, nodeRetainedLimit: uint32(limit)}
+			for round := 0; round < 3; round++ {
+				stack.reset()
+				for i := 0; i < 5000; i++ {
+					stack.alloc()
+				}
+				sc.finishStackFunction()
+				_, retained := stack.nodeMemory()
+				if retained > limit {
+					t.Fatalf("round %d retained %d bytes, limit %d", round, retained, limit)
+				}
+				if arena != nil && (arena.used > len(arena.mapping) || len(arena.mapping) != int(limit)) {
+					t.Fatalf("round %d mapped used=%d capacity=%d", round, arena.used, len(arena.mapping))
+				}
+				if arena != nil {
+					end := 0
+					for i := 0; i < stack.chunkCount(); i++ {
+						chunk := *stack.chunk(i)
+						end = max(end, shared.OperandChunkMappingEnd(arena.mapping, chunk[:cap(chunk)]))
+					}
+					if arena.used != end {
+						t.Fatalf("round %d mapped used=%d, retained end=%d", round, arena.used, end)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestParallelOperandLimitsBoundAggregate(t *testing.T) {
+	for _, requested := range []int{1, 2, 3, 4, 16, 10000} {
+		workers, limit, mapped := parallelOperandLimits(requested, true)
+		if uint64(workers)*limit > shared.MaxRetainedStackArenaBytes || limit < uint64(minStackArenaCap)*uint64(unsafe.Sizeof(elem{})) {
+			t.Fatalf("requested=%d workers=%d limit=%d", requested, workers, limit)
+		}
+		if mapped && limit%uint64(os.Getpagesize()) != 0 {
+			t.Fatalf("mapped limit %d is not page aligned", limit)
+		}
+	}
+}
+
+func TestParallelWorkersRetainBoundedOperandNodes(t *testing.T) {
+	workers, limit, _ := parallelOperandLimits(4, false)
+	stacks := make([]stack, workers)
+	for i := range stacks {
+		stacks[i].initWithArena(minStackArenaCap, nil)
+		for j := 0; j < 12000; j++ {
+			stacks[i].alloc()
+		}
+		if discarded := stacks[i].finishFunctionWithLimit(limit); discarded == 0 {
+			t.Fatalf("worker %d did not exercise the retention limit", i)
+		}
+	}
+	var retained uint64
+	for i := range stacks {
+		_, bytes := stacks[i].nodeMemory()
+		retained += bytes
+	}
+	if retained > shared.MaxRetainedStackArenaBytes {
+		t.Fatalf("workers retained %d bytes, limit %d", retained, shared.MaxRetainedStackArenaBytes)
 	}
 }
 

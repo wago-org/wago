@@ -222,12 +222,16 @@ func (s *stack) setElemCold(e *elem, custom *coreplugins.CustomType, vregs []Reg
 // scratch-owned node references. Keeping every chunk within the byte budget
 // makes reuse independent of function ordering; giant overflow is ephemeral.
 func (s *stack) finishFunction() (discarded uint64) {
+	return s.finishFunctionWithLimit(shared.MaxRetainedStackArenaBytes)
+}
+
+func (s *stack) finishFunctionWithLimit(limit uint64) (discarded uint64) {
 	elemBytes := uint64(unsafe.Sizeof(elem{}))
 	retained, keep := uint64(0), 0
 	count := s.chunkCount()
 	for i := 0; i < count; i++ {
 		chunkBytes := uint64(cap(*s.chunk(i))) * elemBytes
-		if i != 0 && (retained >= shared.MaxRetainedStackArenaBytes || chunkBytes > shared.MaxRetainedStackArenaBytes-retained) {
+		if i != 0 && (retained >= limit || chunkBytes > limit-retained) {
 			break
 		}
 		retained += chunkBytes
@@ -245,6 +249,14 @@ func (s *stack) finishFunction() (discarded uint64) {
 		s.sidecar.overflow[i] = nil
 	}
 	s.sidecar.overflow = s.sidecar.overflow[:keep-1]
+	if arena := s.mappedArena(); arena != nil {
+		end := 0
+		for i := 0; i < keep; i++ {
+			chunk := *s.chunk(i)
+			end = max(end, shared.OperandChunkMappingEnd(arena.mapping, chunk[:cap(chunk)]))
+		}
+		arena.used = end
+	}
 	s.resetGrowthCaps()
 	s.initSentinel()
 	return discarded

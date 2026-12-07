@@ -299,7 +299,7 @@ func (sc *scratch) ensureTargetStack() {
 	}
 	var arena *operandArena
 	if sc.mappedOperands {
-		arena = newOperandArena()
+		arena = newOperandArenaWithLimit(sc.retainedNodeLimit())
 	}
 	sc.stack.initWithArena(sc.stackCap, arena)
 	_, reserved := sc.stack.nodeMemory()
