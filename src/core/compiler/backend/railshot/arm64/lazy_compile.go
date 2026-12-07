@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
@@ -43,6 +44,7 @@ type LazyCompiler struct {
 	internalEntry       []int
 	hostAdapters        []bool
 	hostAdaptersReady   bool
+	calleeHints         []funcHints
 	compiledCount       atomic.Int32
 	requiresLSE         atomic.Bool
 	tableTargetsQueued  bool
@@ -447,6 +449,68 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	results := make([]lazyCompiledFunc, len(batch))
 	totalEmitBytes := 0
 	n := len(lc.m.Code)
+	moduleHasTailCall := lc.analysis != nil && lc.analysis.ValidFor(lc.m) && lc.analysis.Flags()&wasm.ValidatedFuncHasTailCall != 0
+
+	// Wave 2B: when compiling a multi-function batch (or single-function recursive module),
+	// populate per-batch calleeHints (hintPreservesCallerPins) and build a batch-scoped
+	// inlineTargetTable so lazy execution gets full leaf inlining and pin-preserving calls
+	// without touching dead functions.
+	var inlineTargets inlineTargetTable
+	var calleeHints []funcHints
+	if len(batch) > 1 || n == 1 {
+		if lc.calleeHints == nil {
+			lc.calleeHints = make([]funcHints, n)
+		}
+		calleeHints = lc.calleeHints
+		for _, fIdx := range batch {
+			ft, ok := lc.m.LocalFuncType(fIdx)
+			if !ok {
+				return fmt.Errorf("arm64: lazy function %d: unknown function type", fIdx)
+			}
+			nLocals, err := countLocals(ft.Params, lc.m.Code[fIdx].Locals)
+			if err != nil {
+				return fmt.Errorf("arm64: lazy function %d: %w", fIdx, err)
+			}
+			h := funcHintView{}
+			h.nLocals = nLocals
+			h.localCount = uint16(nLocals)
+			sparseAccum.Reset(lc.nGlobals)
+			h, err = scanner.scanFuncBodyIntoModule(
+				lc.m.Code[fIdx], nLocals, lc.nGlobals,
+				uint32(lc.importedFuncs+fIdx),
+				lc.m.BranchHintsForFunc(uint32(lc.importedFuncs+fIdx)),
+				h, &elig, lc.m, &lc.classifier, calleeHints, lc.importedFuncs,
+				&sparseAccum, false, false,
+			)
+			if err != nil {
+				return fmt.Errorf("arm64: lazy function %d pre-hints: %w", fIdx, err)
+			}
+			// Preserve call-site counts accumulated by earlier functions in this batch.
+			prevSites := calleeHints[fIdx].inlineCallSites
+			prevRefs := calleeHints[fIdx].directCallRefs
+			prevLoopCall := calleeHints[fIdx].flags.has(hintHasInlineLoopCall)
+			calleeHints[fIdx] = h.funcHints
+			calleeHints[fIdx].inlineCallSites = prevSites
+			calleeHints[fIdx].directCallRefs = prevRefs
+			if prevLoopCall {
+				calleeHints[fIdx].flags.set(hintHasInlineLoopCall)
+			}
+			calleeHints[fIdx].flags.assign(hintPreservesCallerPins, preservesCallerPins(ft, nLocals, calleeHints[fIdx]))
+			if buildfeatures.TailCall != 0 && !calleeHints[fIdx].flags.has(hintPreservesCallerPins) && calleeHints[fIdx].hasTailTransfer() {
+				th := calleeHints[fIdx]
+				th.flags.assign(hintHasCall, false)
+				if preservesCallerPins(ft, nLocals, th) {
+					calleeHints[fIdx].flags.assign(hintPreservesCallerPins, proveSelfTailCallerPins(lc.m, ft, fIdx, &lc.opts, th, lc.policy, lc.classifier, lc.immutableTable))
+				}
+			}
+		}
+		allowTail := buildfeatures.TailCall != 0 && lc.policy.EnabledOption(optTailLoopInline) &&
+			!profileEnabled && !lc.opts.Interruptible && lc.opts.GCFrameRoots == nil &&
+			len(lc.opts.CustomInstructions) == 0 && !lc.opts.SourceMaps && !lc.opts.UnwindMaps
+		inlineTargets = buildInlineTargetsForBatch(lc.m, calleeHints, batch, lc.policy, lc.classifier, allowTail)
+	}
+	sc.adapterBacklinkKnown = true
+	sc.adapterBacklink = moduleHasTailCall
 
 	for bi, fIdx := range batch {
 		ft, ok := lc.m.LocalFuncType(fIdx)
@@ -495,6 +559,10 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			return fmt.Errorf("arm64: lazy function %d hints: %w", fIdx, err)
 		}
 
+		if calleeHints != nil {
+			h.flags.assign(hintPreservesCallerPins, calleeHints[fIdx].flags.has(hintPreservesCallerPins))
+		}
+
 		// Reserve per-function assembler buffer in off-heap ScratchArena (Arena A)
 		// when it fits, avoiding Go-heap churn; falls back cleanly for huge bodies.
 		asmNeed := asmCapForBody(len(lc.m.Code[fIdx].BodyBytes))
@@ -505,7 +573,6 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		}
 		sc.reserveLocalScratch(nLocals + 16)
 
-		moduleHasTailCall := lc.analysis != nil && lc.analysis.ValidFor(lc.m) && lc.analysis.Flags()&wasm.ValidatedFuncHasTailCall != 0
 		needAdapter := true
 		if fIdx >= 0 && fIdx < len(lc.hostAdapters) {
 			needAdapter = lc.hostAdapters[fIdx] || lc.tableTargetsQueued || moduleHasTailCall
@@ -519,7 +586,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			lc.opts.ImportBindings, lc.opts.SyncHostCalls, lc.opts.SyncHostSlots,
 			lc.opts.GCTypeSubtypingRefTest, lc.opts.GCStructHelpers, lc.opts.GCArrayHelpers,
 			lc.opts.GCFrameRoots.Function(fIdx), lc.opts.CustomInstructions,
-			nil, inlineTargetTable{}, nil, lc.policy, sc,
+			nil, inlineTargets, calleeHints, lc.policy, sc,
 		)
 		if err != nil {
 			return fmt.Errorf("arm64: lazy function %d: %w", fIdx, err)
@@ -660,4 +727,118 @@ func (lc *LazyCompiler) Close() error {
 		lc.jitArena = nil
 	}
 	return firstErr
+}
+
+// buildInlineTargetsForBatch mirrors buildInlineTargets over a single lazy batch
+// in O(len(batch)) time, keeping standalone bodies available for future batches.
+func buildInlineTargetsForBatch(m *wasm.Module, allHints []funcHints, batch []int, policy CodegenPolicy, classifier wasm.ModuleInstructionClassifier, allowTail bool) inlineTargetTable {
+	if !policy.EnabledOption(optInline) || len(batch) == 0 {
+		return inlineTargetTable{}
+	}
+	hasCall := false
+	for _, i := range batch {
+		if allHints[i].flags.has(hintHasCall) {
+			hasCall = true
+			break
+		}
+	}
+	if !hasCall {
+		return inlineTargetTable{}
+	}
+	importedFuncs := m.ImportedFuncCount()
+	if uint64(len(m.Code)) > uint64(^uint32(0)) {
+		return inlineTargetTable{}
+	}
+	candidateCount, typeCount := 0, 0
+	var slots []uint32
+	for _, i := range batch {
+		ft, facts, ok := inlineTargetFacts(m, allHints, i, policy, classifier, allowTail)
+		if !ok {
+			continue
+		}
+		if slots == nil {
+			slots = make([]uint32, len(m.Code))
+		}
+		slots[i] = 1
+		if facts.boundedTuple {
+			slots[i] = 2
+		}
+		candidateCount++
+		add := int(allHints[i].localCount) + len(ft.Results)
+		if add < 0 || typeCount > int(^uint32(0))-add {
+			return inlineTargetTable{}
+		}
+		typeCount += add
+	}
+	if candidateCount == 0 || candidateCount >= int(inlineTargetInvalid) {
+		return inlineTargetTable{}
+	}
+	data := &inlineTargetData{
+		slots:   slots,
+		targets: make([]inlineTarget, 0, candidateCount),
+		types:   make([]machineType, 0, typeCount),
+	}
+	targets := inlineTargetTable{first: importedFuncs, data: data, classifier: classifier}
+	for _, i := range batch {
+		candidate := slots[i]
+		if candidate == 0 {
+			continue
+		}
+		ft, facts, _ := inlineTargetBaseFacts(m, allHints, i)
+		facts.boundedTuple = candidate == 2
+		h := allHints[i]
+		localStart := len(data.types)
+		for _, p := range ft.Params {
+			data.types = append(data.types, mtOf(p))
+		}
+		for _, run := range m.Code[i].Locals.Runs {
+			for k := 0; k < int(run.Count); k++ {
+				data.types = append(data.types, mtOf(run.Type))
+			}
+		}
+		localEnd := len(data.types)
+		for _, result := range ft.Results {
+			data.types = append(data.types, mtOf(result))
+		}
+		resultEnd := len(data.types)
+		res0 := mtNone
+		if len(ft.Results) > 0 {
+			res0 = data.types[localEnd]
+		}
+		params := uint32(facts.params)
+		if allowTail && tailLoopInlineCandidate(m, allHints, i, policy) {
+			params |= inlineTailLoopFlag
+			facts.hasControlFlow = true
+		}
+		if recursiveInlineCandidate(m, allHints, i, facts, policy) {
+			params |= inlineRecursiveFlag
+		}
+		zeroMask := uint8(0)
+		if buildfeatures.TailCall != 0 && params&inlineTailLoopFlag != 0 {
+			zeroMask = tailInlineZeroMask(m.Code[i].BodyBytes, facts.params, int(h.localCount), targets.classifier)
+		}
+		data.targets = append(data.targets, inlineTarget{
+			body:           m.Code[i].BodyBytes,
+			globalIdx:      importedFuncs + i,
+			localDeclBytes: m.Code[i].LocalDeclBytes,
+			typeStart:      uint32(localStart),
+			localTypeEnd:   uint32(localEnd),
+			resultTypeEnd:  uint32(resultEnd),
+			params:         params,
+			res0:           res0,
+			tailZeroMask:   zeroMask,
+			touchesMem:     facts.touchesMem,
+			touchesGlob:    facts.touchesGlobal,
+			hasCtrl:        facts.hasControlFlow,
+			omitStandalone: false, // lazy mode retains standalone bodies for future batches
+			scalarLeaf: facts.regABIIntOnly && facts.params <= 4 && facts.results == 1 && facts.declaredLocals == 0 &&
+				!facts.hasControlFlow && !facts.touchesMem && !facts.touchesGlobal && readonlyIntegerScalarBody(m.Code[i].BodyBytes, targets.classifier),
+			pairLeaf: facts.regABIIntOnly && facts.params <= 4 && facts.results == 2 && facts.declaredLocals == 0 &&
+				facts.calleeCount == 0 && !facts.hasControlFlow && !facts.touchesMem && !facts.touchesGlobal && len(m.Code[i].BodyBytes) <= 16 &&
+				shared.IsStraightLineBlock(wasm.NewReader(m.Code[i].BodyBytes), targets.classifier),
+			tupleControl: (facts.hasLoop || facts.bodyBytes > inlineMaxBytes) && facts.inlineIntegerTuple(policy),
+		})
+		data.slots[i] = uint32(len(data.targets))
+	}
+	return targets
 }
