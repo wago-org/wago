@@ -29,3 +29,6 @@ If an asserted source substitution fails, inspect the current code and
 rederive the semantic conditions; do not silently apply this prototype to a
 changed source. A useful result must also check image bytes, metadata,
 trap-visible effects, execution, feature configurations, TinyGo and scratch.
+Pass `--out <directory>` to isolate generated files from other running probes.
+`python3 scripts/compilemem/experiments/local-const-add/test_generate.py` checks
+that the generator rejects a changed driver shape.

@@ -1,5 +1,15 @@
+#!/usr/bin/env python3
+"""Generate source-order lowering and focused-test overlays."""
+import argparse
 import json
 from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--out", type=Path, default=Path("/tmp"))
+args = parser.parse_args()
+out = args.out.resolve()
+out.mkdir(parents=True, exist_ok=True)
+
 p=Path('src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_driver.go').resolve()
 s=p.read_text()
 a='func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {'
@@ -33,7 +43,9 @@ func (f *fn) completeLocalConstAdd(r *wasm.Reader) {
 }
 
 ''' + a
-assert s.count(a)==1;s=s.replace(a,b,1)
+if s.count(a) != 1:
+    raise ValueError("driver source no longer matches the expected shape")
+s = s.replace(a, b, 1)
 a='''		value.st.setGCRoot(f.gcFrameLocal(int(x)))
 		f.applyFactsForLocal(value, int(x))
 	case 0x21, 0x22: // local.set / local.tee
@@ -43,13 +55,16 @@ b='''		value.st.setGCRoot(f.gcFrameLocal(int(x)))
 		if allowRun { f.completeLocalConstAdd(r) }
 	case 0x21, 0x22: // local.set / local.tee
 '''
-assert s.count(a)==1;s=s.replace(a,b,1)
-q=Path('/tmp/wago-local-const-add-driver.go');q.write_text(s)
-Path('/tmp/wago-local-const-add-overlay.json').write_text(json.dumps({'Replace':{str(p):str(q)}}))
+if s.count(a) != 1:
+    raise ValueError("driver source no longer matches the expected shape")
+s = s.replace(a, b, 1)
+q = out / "wago-local-const-add-driver.go"
+q.write_text(s)
+(out / "wago-local-const-add-overlay.json").write_text(json.dumps({'Replace':{str(p):str(q)}}))
 
 test_path = Path('src/core/compiler/backend/railshot/arm64/stack_arm64_test.go').resolve()
 fragment = Path(__file__).with_name('stack-test.go.txt').read_text()
-test_output = Path('/tmp/wago-local-const-add-stack-test.go')
+test_output = (out / "wago-local-const-add-stack-test.go")
 test_output.write_text(test_path.read_text() + '\n' + fragment)
 test_overlay = {'Replace': {str(p): str(q), str(test_path): str(test_output)}}
-Path('/tmp/wago-local-const-add-tests-overlay.json').write_text(json.dumps(test_overlay))
+(out / "wago-local-const-add-tests-overlay.json").write_text(json.dumps(test_overlay))
