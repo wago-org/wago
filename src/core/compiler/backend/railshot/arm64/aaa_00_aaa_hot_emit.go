@@ -368,6 +368,14 @@ func (f *fn) tryThreeOperandLocalSink(node *elem, dest Reg, left, right *elem, w
 			f.occupy(node, dest)
 			return true
 		}
+		if shift, postShift, subtract, ok := f.selectEvenShiftedIntegerMultiply(right.st, w); ok {
+			f.shiftedIntegerMultiply(dest, left.st.reg, shift, subtract, w)
+			f.a.LslImm(dest, dest, postShift, !w)
+			f.stats.peep("local-3op-sink")
+			f.consumeBlockBelow(node)
+			f.occupy(node, dest)
+			return true
+		}
 	}
 	var rhs Reg
 	ownedRHS := false
@@ -802,8 +810,12 @@ func (f *fn) tryLeaMul(node, left, right *elem, dest Reg) Reg {
 	}
 	w := node.st.typ.is64()
 	shift, subtract, ok := f.selectShiftedIntegerMultiply(right.st, w)
+	postShift := uint8(0)
 	if !ok {
-		return regNone
+		shift, postShift, subtract, ok = f.selectEvenShiftedIntegerMultiply(right.st, w)
+		if !ok {
+			return regNone
+		}
 	}
 	if left.elemKind() != ekValue {
 		return regNone
@@ -817,6 +829,9 @@ func (f *fn) tryLeaMul(node, left, right *elem, dest Reg) Reg {
 		}
 	}
 	f.shiftedIntegerMultiply(dest, x, shift, subtract, w)
+	if postShift != 0 {
+		f.a.LslImm(dest, dest, postShift, !w)
+	}
 	if xOwned && x != dest {
 		f.release(x)
 	}
@@ -916,6 +931,46 @@ func (f *fn) addDisp(dst, base Reg, disp int32, w bool) {
 			f.a.SubImm32(dst, base, uint32(-disp))
 		}
 	default:
+		typ := mtI32
+		if w {
+			typ = mtI64
+		}
+		if cached, ok := f.cachedIntConst(storage{kind: stConst, typ: typ, cval: int64(disp)}); ok {
+			if w {
+				f.a.Add64(dst, base, cached)
+			} else {
+				f.a.Add32(dst, base, cached)
+			}
+			f.stats.peep("lea-cached-disp")
+			return
+		}
+		if disp > 0 && disp <= 0xFFFFFF {
+			hi := uint32(disp) & 0xFFF000
+			lo := uint32(disp) & 0xFFF
+			if w {
+				f.a.AddImm64LSL12(dst, base, hi)
+				f.a.AddImm64(dst, dst, lo)
+			} else {
+				f.a.AddImm32LSL12(dst, base, hi)
+				f.a.AddImm32(dst, dst, lo)
+			}
+			f.stats.peep("lea-split-disp")
+			return
+		}
+		if disp < 0 && disp >= -0xFFFFFF {
+			mag := uint32(-disp)
+			hi := mag & 0xFFF000
+			lo := mag & 0xFFF
+			if w {
+				f.a.SubImm64LSL12(dst, base, hi)
+				f.a.SubImm64(dst, dst, lo)
+			} else {
+				f.a.SubImm32LSL12(dst, base, hi)
+				f.a.SubImm32(dst, dst, lo)
+			}
+			f.stats.peep("lea-split-disp")
+			return
+		}
 		if w {
 			f.a.MovImm64(X16, uint64(int64(disp)))
 			f.a.Add64(dst, base, X16)

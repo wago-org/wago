@@ -673,7 +673,7 @@ func (f *fn) memLoad(r *wasm.Reader, size int, signed, wide bool) error {
 		}
 		f.release(out)
 	}
-	if f.opt(optLoadPair) && !uxtw && !f.memoryAddr64(0) && !f.guardMode && !f.threadedMemory0 && !signed &&
+	if f.opt(optLoadPair) && !uxtw && !f.memoryAddr64(0) && !f.threadedMemory0 && !signed &&
 		(size == 4 && !wide || size == 8 && wide) && addrOK {
 		if first := f.s.back(); first != nil && first.elemKind() == ekValue && first.st.kind == stMemRef &&
 			!first.st.memUXTW() &&

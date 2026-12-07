@@ -48,3 +48,31 @@ func (f *fn) tryCompareAndChain(node *elem, dest Reg) Reg {
 	*p = compareAndPlan{}
 	return result
 }
+
+// tryCompareAndChainToFlags lowers a comparison conjunction directly to NZCV
+// flags (CMP; CCMP...) without materializing a CSET boolean or follow-up TST.
+func (f *fn) tryCompareAndChainToFlags(node *elem) (Cond, bool) {
+	if !compareAndChainEnabled || !f.opt(optGuardedTestCCMP) || node.st.typ != mtI32 || node.deferredDepth() < 2 {
+		return 0, false
+	}
+	sc := f.scratchState()
+	if sc.compareAndPlan == nil {
+		sc.compareAndPlan = new(compareAndPlan)
+	}
+	p := sc.compareAndPlan
+	if p.n != 0 {
+		p = new(compareAndPlan)
+	}
+	var cc Cond
+	ok := false
+	if p.collect(f.s, node) && p.n >= 2 {
+		cc = f.emitCompareAndLeaf(p.leaves[0], 0, false)
+		for _, leaf := range p.leaves[1:p.n] {
+			cc = f.emitCompareAndLeaf(leaf, cc, true)
+		}
+		f.stats.peep("compare-and-chain-flags")
+		ok = true
+	}
+	*p = compareAndPlan{}
+	return cc, ok
+}

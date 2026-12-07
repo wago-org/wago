@@ -939,9 +939,8 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 			f.a.AddImm64(X16, X16, uint32(align4(len(labels))))
 			f.a.AddShifted(X17, X16, X17, 2, false) // X17 = &branchVector[ID]
 		} else {
-			f.a.LslImm(ireg, ireg, 2, false)              // idx *= 4 (u32 entries)
-			f.a.LoadIdx(X17, X16, ireg, 0, 4, true, true) // X17 = (i32)table[idx]
-			f.a.Add64(X17, X16, X17)                      // target = table base + entry
+			f.a.LdrswIdxUXTWShift2(X17, X16, ireg) // X17 = (i32)table[uint32(idx)]
+			f.a.Add64(X17, X16, X17)               // target = table base + entry
 		}
 		f.a.Br(X17)
 		tablePos := f.a.Len()

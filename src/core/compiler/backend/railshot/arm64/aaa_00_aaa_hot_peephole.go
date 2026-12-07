@@ -14,6 +14,44 @@ import (
 	"runtime"
 )
 
+// threadJumpTables rewrites br_table jump-table offsets that point to pure
+// unconditional B trampolines so BR jumps directly to the final case target,
+// eliminating the second branch on every VM/parser dispatch.
+func (f *fn) threadJumpTables() {
+	sc := f.scratchState()
+	if len(sc.reuseData) == 0 {
+		return
+	}
+	b := f.a.B
+	n := len(b) &^ 3
+	for _, r := range sc.reuseData {
+		if !r.jump || r.start < 0 || r.end > n || r.start >= r.end {
+			continue
+		}
+		for pos := r.start; pos+4 <= r.end; pos += 4 {
+			off := int(int32(binary.LittleEndian.Uint32(b[pos:])))
+			target := r.start + off
+			cur := target
+			for hop := 0; hop < 4 && cur >= 0 && cur+4 <= n; hop++ {
+				w := binary.LittleEndian.Uint32(b[cur:])
+				if w>>26 != 0x05 {
+					break
+				}
+				imm26 := int32(w<<6) >> 6
+				next := cur + int(imm26)*4
+				if next < 0 || next >= n || next == cur {
+					break
+				}
+				cur = next
+			}
+			if cur != target {
+				binary.LittleEndian.PutUint32(b[pos:], uint32(int32(cur-r.start)))
+				f.stats.peep("br-table-direct-target")
+			}
+		}
+	}
+}
+
 // finalizePeepholes runs the size-preserving post-assembly peepholes over the
 // finalized function code. They share one linear scan's worth of preconditions:
 // the code must contain no indirect branch (br_table jump table — its embedded

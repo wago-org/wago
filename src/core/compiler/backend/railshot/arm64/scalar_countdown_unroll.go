@@ -32,6 +32,14 @@ func scalarUnrollWord(w uint32) (writes uint32, ok bool) {
 		}
 		return 0, true
 	}
+	if w&0x7fbfe000 != 0x1e202000 { // exclude FCMP (writes NZCV)
+		if rd, ok := scalarLoopFloatWord(w); ok {
+			if rd == regNone {
+				return 0, true
+			}
+			return (uint32(1) << uint32(rd)) & 0x7fffffff, true
+		}
+	}
 	x, ok := guardedIntegerWord(w)
 	return x.writes, ok && !x.flags && !x.readsFlags
 }
@@ -68,7 +76,7 @@ func matchScalarUnroll(b []byte, back, n int) (g scalarUnrollLoop, ok bool) {
 		return
 	}
 	start, valid := branchTarget(back, branch)
-	if !valid || start < 4 || back-start < 12 || back-start > 60 {
+	if !valid || start < 4 || back-start < 12 || back-start > 128 {
 		return
 	}
 	sub := rdWord(b, back-4)

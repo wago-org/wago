@@ -2537,6 +2537,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		if err := f.finalizePeepholes(internalOff); err != nil {
 			return nil, nil, 0, err
 		}
+		f.threadJumpTables()
 		f.finalizeNativeLoopConsts(internalOff)
 		f.finalizeAffineBoundsLoops(internalOff)
 		f.finalizeScalarLoopUnroll(internalOff)

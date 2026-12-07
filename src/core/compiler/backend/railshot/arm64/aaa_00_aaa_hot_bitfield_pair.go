@@ -79,6 +79,18 @@ func (f *fn) tryBitfieldPair(node *elem, dest Reg) Reg {
 		immr = shift
 		imms = shift + uint64(n) - 1
 		f.stats.peep("bitfield-mask-before-shift")
+	case op == opAnd && innerOp == opShl:
+		mask := uint64(right.st.cval)
+		if width == 32 {
+			mask = uint64(uint32(mask))
+		}
+		shift := uint64(constant.st.cval) & countMask
+		n := lowMaskWidth(int64(mask >> shift))
+		if shift == 0 || n == 0 {
+			return regNone
+		}
+		immr = (width - shift) & countMask
+		imms = min(width-shift, uint64(n)) - 1
 	case op == opShl && innerOp == opAnd:
 		n := lowMaskWidth(constant.st.cval)
 		shift := uint64(right.st.cval) & countMask

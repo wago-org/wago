@@ -697,6 +697,14 @@ func (a *Asm) LdrIdxUXTW(rt, rn, rm Reg, size int, signed, wideDest bool) {
 	}
 }
 
+// LdrswIdxUXTWShift2 loads sign-extended 32-bit word rt = int64(*(int32*)(rn + uint64(uint32(rm))<<2)).
+func (a *Asm) LdrswIdxUXTWShift2(rt, rn, rm Reg) {
+	a.word(0xB8A05800 | r(rm)<<16 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rt, false))
+	}
+}
+
 // StrIdx stores the low `size` bytes of rt to [rn + rm] (unscaled byte offset).
 func (a *Asm) StrIdx(rt, rn, rm Reg, size int) {
 	a.word(0x38206800 | sizeField(size) | r(rm)<<16 | r(rn)<<5 | r(rt))

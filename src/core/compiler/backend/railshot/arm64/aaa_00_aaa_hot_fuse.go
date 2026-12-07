@@ -48,6 +48,13 @@ func (f *fn) tryMaskedEqzToFlags(node *elem) (Cond, bool) {
 	if inner == nil || !inner.isDeferred() || inner.deferredOp() != opAnd {
 		return 0, false
 	}
+	if chainCC, ok := f.tryCompareAndChainToFlags(inner); ok {
+		if cc == condE {
+			chainCC = invertCond(chainCC)
+		}
+		f.consumeBlockBelow(node)
+		return chainCC, true
+	}
 	left, right := f.s.arg0(inner), f.s.arg1(inner)
 	if left.elemKind() == ekValue && left.st.kind == stConst {
 		left, right = right, left
