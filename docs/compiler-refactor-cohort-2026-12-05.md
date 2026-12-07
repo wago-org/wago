@@ -5205,3 +5205,20 @@ tests are saved under `/tmp/wago-batch-branch-labels.patch`,
 raw samples are `/tmp/wago-batch-label-173.jsonl`,
 `/tmp/wago-batch-label-stress.jsonl`, `/tmp/wago-batch-both-173.jsonl` and
 `/tmp/wago-batch-both-stress.jsonl` while available.
+
+## Linear planner workspace clearing experiment
+
+A discarded ARM64 prototype set only the live owner and work budget on entry
+to the linear integer planner, relying on its existing full clear on exit and
+scratch recovery rather than clearing the pointer-bearing workspace twice.
+The backend and public runtime suites passed. Fifteen alternating fresh-process
+pairs per reconstructed workload against `b1c460889` gave geometric compile
+and peak RSS ratios of 0.9992 and 0.9989; native sizes matched. Exact images,
+execution, and all recovery paths were not separately qualified. The small
+movement does not justify the less direct reset invariant. Measurements used
+standard Go 1.27.1, Darwin ARM64, one worker, and the shared host lock; host
+activity and executable layout limit precision. The raw sample, audit and
+patch are `/tmp/wago-linear-workspace-173.jsonl`,
+`/tmp/wago-linear-workspace-audit.txt`, and `/tmp/wago-linear-workspace.patch`
+while available. The local inputs are reconstructed, not verified as the
+historical sealed bundle.
