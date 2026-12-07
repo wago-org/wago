@@ -62,10 +62,71 @@ func (f *fn) fcmpNext(r *wasm.Reader, kind wOp, f64 bool) {
 	f.fcmp(kind, f64)
 }
 
+func isFloatZeroConst(e *elem, f64 bool) bool {
+	if e == nil || e.elemKind() != ekValue || e.st.kind != stConst {
+		return false
+	}
+	if f64 {
+		return uint64(e.st.cval)&^(uint64(1)<<63) == 0
+	}
+	return uint32(e.st.cval)&^(uint32(1)<<31) == 0
+}
+
 // Reconciliation runs before this final flag producer. No GP scratch is needed.
 func (f *fn) emitFloatCompareFlags(node *elem) Cond {
 	left, right := f.s.arg0(node), f.s.arg1(node)
 	f64 := left.st.typ == mtF64
+	op := node.deferredOp()
+	if isFloatZeroConst(right, f64) {
+		xa, ownA := f.operandRegF(left)
+		f.a.FcmpZero(xa, f64)
+		if ownA {
+			f.releaseF(xa)
+		}
+		f.consumeBlockBelow(node)
+		f.stats.peep("float-compare-zero")
+		switch op {
+		case opFEq:
+			return condE
+		case opFNe:
+			return condNE
+		case opFLt:
+			return condS
+		case opFLe:
+			return condBE
+		case opFGt:
+			return condG
+		case opFGe:
+			return condGE
+		default:
+			panic("arm64: invalid deferred float comparison")
+		}
+	}
+	if isFloatZeroConst(left, f64) {
+		xb, ownB := f.operandRegF(right)
+		f.a.FcmpZero(xb, f64)
+		if ownB {
+			f.releaseF(xb)
+		}
+		f.consumeBlockBelow(node)
+		f.stats.peep("float-compare-zero")
+		switch op {
+		case opFEq:
+			return condE
+		case opFNe:
+			return condNE
+		case opFLt: // 0 < x  <=>  x > 0
+			return condG
+		case opFLe: // 0 <= x <=>  x >= 0
+			return condGE
+		case opFGt: // 0 > x  <=>  x < 0
+			return condS
+		case opFGe: // 0 >= x <=>  x <= 0
+			return condBE
+		default:
+			panic("arm64: invalid deferred float comparison")
+		}
+	}
 	xa, ownA := f.operandRegF(left)
 	saved := f.fpinned
 	f.fpinned = saved.add(xa)
@@ -73,7 +134,7 @@ func (f *fn) emitFloatCompareFlags(node *elem) Cond {
 	f.fpinned = saved
 	var cc Cond
 	cmpA, cmpB := xa, xb
-	switch node.deferredOp() {
+	switch op {
 	case opFEq:
 		cc = condE
 	case opFNe:

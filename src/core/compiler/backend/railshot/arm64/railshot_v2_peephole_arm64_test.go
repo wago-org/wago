@@ -42,6 +42,21 @@ func TestRailshotV2FloatSelectUsesFCSEL(t *testing.T) {
 	}
 }
 
+func TestRailshotV2FloatCompareZeroUsesFcmpZero(t *testing.T) {
+	// (func (param f64) (result i32) local.get 0 f64.const 0.0 f64.lt)
+	body := []byte{0, 0x20, 0, 0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0x63, 0x0b}
+	m := mod1(t, []wasm.ValType{wasm.F64}, []wasm.ValType{wasm.I32}, body)
+	cm, err := CompileModuleWith(m, CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cm.CodeImage.Close()
+	// FCMP Dn, #0.0: 0x1E602008 (mask 0xFFFFFC1F)
+	if !codeHasInsnMask(cm.Code, 0xFFFFFC1F, 0x1E602008) {
+		t.Fatalf("expected FCMP Dn, #0.0 in compiled code for f64.lt against 0.0")
+	}
+}
+
 func TestRailshotV2SelectCSNEGAndCSINC(t *testing.T) {
 	t.Run("i32_abs_csneg", func(t *testing.T) {
 		// select(x, 0-x, x >= 0) -> CSNEG Wd, Wn, Wn, GE
