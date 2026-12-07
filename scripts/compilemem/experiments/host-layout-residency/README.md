@@ -56,3 +56,23 @@ linker seed, then run `wall-compare.py` as the existing Darwin comparison
 driver. For mappings, copy `vmmap.go.txt` to a `.go` path, build both variants,
 and adjust the artifact and binary paths in `vmmap.py`. Coordinate all builds
 and captures through `/Users/work/LOCK.md`.
+
+## Branch versus main process wall time
+
+The original identical-caller binaries for exact main
+`266b67c7b947b363c04802c3500a10646dd22984` and production branch source
+`ad8e51742` were measured with the process-wall driver, 30 alternating
+fresh-process pairs for each of the 173 reconstructed IDs. Branch/main
+geometric ratios were 0.8862 for the `Compile` timer, 0.9294 for peak RSS,
+and 0.9969 for parent-observed process wall time. The arithmetic mean of
+per-workload process-wall ratios was 1.0001. Mean workload-median wall times
+were 12.396 ms on main and 12.340 ms on the branch. These wall times include
+the launcher and other non-compile work; they do not contradict the narrower
+compile-timer result, and the two timings must not be subtracted as exact
+phase costs. Native sizes matched.
+
+The machine had multiple active CPU-heavy Node processes and other activity;
+this noisy capture does not resolve small process-wall differences. The host
+lock covered the capture. Raw samples and host audit are
+`/tmp/wago-main-branch-wall-173.jsonl` and
+`/tmp/wago-main-branch-wall-audit.txt`.

@@ -90,7 +90,9 @@ The manifest is an array, or a `corpus` array, of records with `id`, `sha256`,
 and either `artifact` or `path`; relative paths resolve against `--root`. The
 driver verifies artifact hashes before launching, alternates binary order, sets
 `GOMAXPROCS=1`, and records `/usr/bin/time -l` peak RSS and compile time for
-each fresh process. Each record includes binary and manifest hashes and the
+each fresh process. It also records parent-observed `process_wall_ns`, which
+includes launching `/usr/bin/time`, input read, configuration, output and
+process exit; it is not pure compilation or startup time. Each record includes binary and manifest hashes and the
 user-supplied revision label; the label is not verified against the binary.
 Summarize the complete capture with:
 
@@ -104,6 +106,8 @@ inconsistent binaries, and varying native sizes within one variant. It reports
 absolute means and medians, arithmetic and geometric means of per-workload
 median ratios, the ten highest ratios, and native-size mismatches. Ratios are
 candidate divided by baseline; they do not establish statistical significance.
+When process-wall values are present in every sample, the summary reports them
+separately; older captures without those values remain supported.
 Keep build commands, Go version, machine and power state alongside the capture.
 Use an independent native-byte and oracle-checked execution comparison: equal
 native sizes do not imply equal bytes or runtime behavior. Peak RSS includes

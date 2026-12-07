@@ -23,6 +23,7 @@ def summarize(path, manifest_path, expected_pairs):
     records = defaultdict(lambda: defaultdict(dict))
     provenance = {}
     manifest = None
+    has_process_wall = None
     with path.open() as source:
         for line_number, line in enumerate(source, 1):
             row = json.loads(line)
@@ -42,6 +43,13 @@ def summarize(path, manifest_path, expected_pairs):
                 raise ValueError(f"line {line_number}: duplicate {variant} pair {pair}")
             if row["compile_ns"] <= 0 or row["peak_rss_bytes"] <= 0:
                 raise ValueError(f"line {line_number}: nonpositive measurement")
+            row_has_wall = "process_wall_ns" in row
+            if has_process_wall is None:
+                has_process_wall = row_has_wall
+            elif has_process_wall != row_has_wall:
+                raise ValueError(f"line {line_number}: inconsistent process wall measurements")
+            if row_has_wall and row["process_wall_ns"] <= 0:
+                raise ValueError(f"line {line_number}: nonpositive process wall measurement")
             records[key][variant][pair] = row
     if not records or set(provenance) != {"baseline", "candidate"}:
         raise ValueError("capture must contain both variants")
@@ -71,7 +79,10 @@ def summarize(path, manifest_path, expected_pairs):
             if len({row["native_bytes"] for row in variants[variant].values()}) != 1:
                 raise ValueError(f"{name}: inconsistent {variant} native size")
         measurements = {}
-        for metric in ("compile_ns", "peak_rss_bytes", "native_bytes"):
+        metrics = ["compile_ns", "peak_rss_bytes", "native_bytes"]
+        if has_process_wall:
+            metrics.append("process_wall_ns")
+        for metric in metrics:
             measurements[metric] = {
                 variant: statistics.median(row[metric] for row in variants[variant].values())
                 for variant in ("baseline", "candidate")
@@ -82,7 +93,10 @@ def summarize(path, manifest_path, expected_pairs):
 
     result = {"manifest_sha256": manifest, "provenance": provenance,
               "workloads": len(workloads), "pairs_per_workload": len(pair_ids)}
-    for metric in ("compile_ns", "peak_rss_bytes"):
+    aggregate_metrics = ["compile_ns", "peak_rss_bytes"]
+    if has_process_wall:
+        aggregate_metrics.append("process_wall_ns")
+    for metric in aggregate_metrics:
         baseline = [w[metric]["baseline"] for w in workloads]
         candidate = [w[metric]["candidate"] for w in workloads]
         ratios = [c / b for b, c in zip(baseline, candidate)]

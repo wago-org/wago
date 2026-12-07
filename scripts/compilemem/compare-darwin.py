@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 
 def digest(path):
@@ -55,10 +56,12 @@ with args.output.open("x") as output:
         for pair in range(args.pairs):
             order = ("baseline", "candidate") if pair % 2 == 0 else ("candidate", "baseline")
             for variant in order:
+                wall_start = time.perf_counter_ns()
                 result = subprocess.run(
                     ["/usr/bin/time", "-l", str(images[variant]), row["input"]],
                     env=env, check=True, capture_output=True, text=True,
                 )
+                process_wall_ns = time.perf_counter_ns() - wall_start
                 match = re.search(r"(\d+)\s+maximum resident set size", result.stderr)
                 if match is None:
                     raise SystemExit(f"missing peak RSS for {row['id']}: {result.stderr}")
@@ -68,6 +71,7 @@ with args.output.open("x") as output:
                     "variant": variant, "revision": revisions[variant],
                     "binary_sha256": image_hashes[variant], "manifest_sha256": manifest_hash,
                     "compile_ns": compile_ns,
+                    "process_wall_ns": process_wall_ns,
                     "native_bytes": native_bytes, "peak_rss_bytes": int(match.group(1)),
                 }
                 output.write(json.dumps(sample) + "\n")
