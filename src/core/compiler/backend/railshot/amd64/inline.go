@@ -795,6 +795,158 @@ func buildInlineTargets(m *wasm.Module, allHints []funcHints, policy CodegenPoli
 	return targets
 }
 
+// buildInlineTargetsForBatch mirrors buildInlineTargets over a single lazy batch
+// in O(len(batch)) time while preserving standalone bodies for future batches.
+func buildInlineTargetsForBatch(m *wasm.Module, allHints []funcHints, batch []int, policy CodegenPolicy, classifier wasm.ModuleInstructionClassifier, allowTail bool) inlineTargetTable {
+	if !policy.EnabledOption(optInline) || len(batch) == 0 {
+		return inlineTargetTable{}
+	}
+	hasCall := false
+	for _, i := range batch {
+		if allHints[i].flags.has(hintHasCall) {
+			hasCall = true
+			break
+		}
+	}
+	if !hasCall {
+		return inlineTargetTable{}
+	}
+	importedFuncs := m.ImportedFuncCount()
+	if uint64(len(m.Code)) > uint64(^uint32(0)) {
+		return inlineTargetTable{}
+	}
+	const (
+		admitted = 1 << iota
+		tupleLoop
+		tailLoop
+		recursive
+		touchesMemory
+		hasControl
+	)
+	var slots []uint32
+	candidateCount, typeCount := 0, 0
+	for _, i := range batch {
+		ft, facts, ok := inlineTargetFacts(m, allHints, i, policy, classifier, allowTail)
+		if !ok {
+			continue
+		}
+		candidateCount++
+		add := int(allHints[i].localCount) + len(ft.Results)
+		if add < 0 || typeCount > int(^uint32(0))-add {
+			return inlineTargetTable{}
+		}
+		typeCount += add
+		flags := uint32(admitted)
+		if facts.inlineTupleLoop(policy) {
+			flags |= tupleLoop
+		}
+		if allowTail && tailLoopInlineCandidate(m, allHints, i, policy) {
+			flags |= tailLoop | hasControl
+		}
+		if recursiveInlineCandidate(m, allHints, i, facts, policy) {
+			flags |= recursive
+		}
+		if facts.touchesMem {
+			flags |= touchesMemory
+		}
+		if facts.hasControlFlow {
+			flags |= hasControl
+		}
+		if slots == nil {
+			slots = make([]uint32, len(m.Code))
+		}
+		slots[i] = flags
+	}
+	if candidateCount == 0 || candidateCount >= int(inlineTargetInvalid) {
+		return inlineTargetTable{}
+	}
+	data := &inlineTargetData{
+		slots:   slots,
+		targets: make([]inlineTarget, 0, candidateCount),
+		types:   make([]machineType, 0, typeCount),
+	}
+	targets := inlineTargetTable{first: importedFuncs, data: data, classifier: classifier}
+	for _, i := range batch {
+		flags := slots[i]
+		if flags == 0 {
+			continue
+		}
+		ft, _ := m.LocalFuncType(i)
+		h := allHints[i]
+		localStart := len(data.types)
+		for _, p := range ft.Params {
+			data.types = append(data.types, mtOf(p))
+		}
+		for _, run := range m.Code[i].Locals.Runs {
+			for k := 0; k < int(run.Count); k++ {
+				data.types = append(data.types, mtOf(run.Type))
+			}
+		}
+		localEnd := len(data.types)
+		for _, result := range ft.Results {
+			data.types = append(data.types, mtOf(result))
+		}
+		resultEnd := len(data.types)
+		res0 := mtNone
+		if len(ft.Results) > 0 {
+			res0 = data.types[localEnd]
+		}
+		addConst, addImmediate := inlineI32AddConst(m.Code[i].BodyBytes, ft)
+		localDeclBytes := m.Code[i].LocalDeclBytes
+		paramCount := len(ft.Params)
+		noDeclaredLocals := int(h.localCount) == paramCount
+		params := uint32(paramCount)
+		if flags&tupleLoop != 0 {
+			params |= inlineTupleLoopFlag
+		}
+		if !policy.CompactNative && !profileEnabled && policy.EnabledOption(optTupleIfSelect) && noDeclaredLocals &&
+			paramCount <= 4 && integerTupleSelectTarget(m, m.Code[i], ft) {
+			params |= inlineTupleSelectFlag
+		}
+		if buildfeatures.TailCall != 0 && flags&tailLoop != 0 {
+			params |= inlineTailLoopFlag
+			params |= uint32(tailInlineZeroMask(m.Code[i].BodyBytes, paramCount, int(h.localCount), targets.classifier)) << inlineTailZeroShift
+		}
+		if addConst {
+			params |= inlineI32AddConstFlag
+			localDeclBytes = uint32(addImmediate)
+		} else if noDeclaredLocals && inlineI32AddParams(m.Code[i].BodyBytes, ft) {
+			params |= inlineI32AddParamsFlag
+		}
+		if flags&recursive != 0 {
+			params |= inlineRecursiveFlag
+		}
+		if h.flags.has(hintHasCall) && params&inlineTailLoopFlag == 0 {
+			params |= inlineMakesCallsFlag
+		}
+		var gcParamMask uint16
+		for pi, typ := range ft.Params {
+			if typ.Kind() == wasm.ValRef {
+				gcParamMask |= uint16(1) << uint(pi)
+			}
+		}
+		if gcParamMask != 0 {
+			params |= inlineGCParamsFlag
+			localDeclBytes |= uint32(gcParamMask) << 16
+		}
+		data.targets = append(data.targets, inlineTarget{
+			body:           m.Code[i].BodyBytes,
+			globalIdx:      importedFuncs + i,
+			localDeclBytes: localDeclBytes,
+			typeStart:      uint32(localStart),
+			localTypeEnd:   uint32(localEnd),
+			resultTypeEnd:  uint32(resultEnd),
+			params:         params,
+			res0:           res0,
+			touchesMem:     flags&touchesMemory != 0,
+			hasCtrl:        flags&hasControl != 0,
+			omitStandalone: false, // keep standalone bodies available for future lazy batches
+		})
+		data.slots[i] = uint32(len(data.targets))
+	}
+	return targets
+}
+
 func inlineI32AddParams(body []byte, ft *wasm.CompType) bool {
 	if ft == nil || len(ft.Params) != 2 || ft.Params[0] != wasm.I32 || ft.Params[1] != wasm.I32 ||
 		len(ft.Results) != 1 || ft.Results[0] != wasm.I32 {

@@ -1002,6 +1002,51 @@ func newCompileScratch(stackCap int) *scratch {
 	return &scratch{stack: &stack{}, stackCap: stackCap, asm: &amd64.Asm{}}
 }
 
+type compileScratchOwner struct {
+	scratch scratch
+	stack   stack
+	asm     amd64.Asm
+}
+
+var idleSerialCompileScratch atomic.Pointer[compileScratchOwner]
+
+func (o *compileScratchOwner) prepare(stackCap int) *scratch {
+	o.scratch.stack = &o.stack
+	o.scratch.asm = &o.asm
+	o.scratch.stackCap = stackCap
+	return &o.scratch
+}
+
+func takeSerialCompileScratch() *compileScratchOwner {
+	if owner := idleSerialCompileScratch.Swap(nil); owner != nil {
+		return owner
+	}
+	return new(compileScratchOwner)
+}
+
+func releaseSerialCompileScratch(owner *compileScratchOwner) {
+	if owner == nil {
+		return
+	}
+	closeOperandArena(owner.stack.arena)
+	const idleControlBufferBytes = 16 << 10
+	var frames []ctrlFrame
+	var merges []ctrlFrameMerge
+	if capacity := cap(owner.scratch.ctrl); capacity <= idleControlBufferBytes/int(unsafe.Sizeof(ctrlFrame{})) {
+		frames = owner.scratch.ctrl[:0]
+		clear(frames[:capacity])
+	}
+	if capacity := cap(owner.scratch.ctrlMerges); capacity <= idleControlBufferBytes/int(unsafe.Sizeof(ctrlFrameMerge{})) {
+		merges = owner.scratch.ctrlMerges[:0]
+		clear(merges[:capacity])
+	}
+	*owner = compileScratchOwner{scratch: scratch{
+		ctrl:       frames,
+		ctrlMerges: merges,
+	}}
+	idleSerialCompileScratch.CompareAndSwap(nil, owner)
+}
+
 func (sc *scratch) ensureTargetStack() {
 	if len(sc.stack.chunks) != 0 {
 		return
@@ -2098,8 +2143,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		// Keep the serial compiler as a distinct fast path: one reusable scratch,
 		// no goroutines, channels, atomics, worker metadata, or intermediate arena.
 		expandedLowering := expandedStackLowering(opts, policy)
-		sc := newCompileScratch(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
-		defer func() { closeOperandArena(sc.stack.arena) }()
+		owner := takeSerialCompileScratch()
+		defer releaseSerialCompileScratch(owner)
+		sc := owner.prepare(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
 		sc.mappedOperands = shouldMapOperands(totalBody)
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints)
 		sc.amd64Features = opts.AMD64Features

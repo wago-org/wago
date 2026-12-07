@@ -1958,14 +1958,28 @@ func (f *fn) opBlockPlain(r *wasm.Reader, op byte) error {
 					f.stats.peep("callfree-loop-fconst")
 				}
 			}
-			if pN == 0 && rN == 0 {
+			if pN == 0 && rN == 0 && !f.unreachable && !f.moduleEH && !f.interruptible &&
+				f.localBase == 0 && len(f.customInstructions) == 0 && r != nil {
+				preLen := f.a.Len()
 				f.emitByteReduceLoop(r)
-				f.emitAbsReduceLoop(r)
-				f.emitPureLaneLoop(r)
-				f.emitByteXorMaskLoop(r)
-				f.emitConstFillLoop(r)
-				f.emitFloatDotLoop(r)
-				f.emitMinPlusBranchLoop(r)
+				if f.a.Len() == preLen {
+					f.emitAbsReduceLoop(r)
+				}
+				if f.a.Len() == preLen {
+					f.emitPureLaneLoop(r)
+				}
+				if f.a.Len() == preLen {
+					f.emitByteXorMaskLoop(r)
+				}
+				if f.a.Len() == preLen {
+					f.emitConstFillLoop(r)
+				}
+				if f.a.Len() == preLen {
+					f.emitFloatDotLoop(r)
+				}
+				if f.a.Len() == preLen {
+					f.emitMinPlusBranchLoop(r)
+				}
 			}
 			if f.compactLoopAlign32 {
 				f.a.AlignLoop32()

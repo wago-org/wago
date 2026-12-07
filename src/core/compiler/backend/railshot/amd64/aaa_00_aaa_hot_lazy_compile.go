@@ -10,6 +10,7 @@
 package amd64
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -103,18 +104,20 @@ func (c *compactLazyCode) materializeBatch(m *wasm.Module, numFuncs int, batch [
 // LazyCompiler implements Railshot v2's per-function / reachable-subset lazy
 // compilation on AMD64 using an incremental contiguous executable JITArena.
 type LazyCompiler struct {
-	m               *wasm.Module
-	numFuncs        int
-	totalBodyBytes  int
-	opts            CompileOptions
-	policy          CodegenPolicy
-	analysis        *wasm.ValidatedModuleAnalysis
-	immutableTables []immutableTableHint
-	importedFuncs   int
-	nGlobals        int
-	guardMode       bool
-	boundsFacts     bool
-	moduleHasSIMD   bool
+	m                *wasm.Module
+	numFuncs         int
+	totalBodyBytes   int
+	opts             CompileOptions
+	policy           CodegenPolicy
+	analysis         *wasm.ValidatedModuleAnalysis
+	immutableTables  []immutableTableHint
+	importedFuncs    int
+	nGlobals         int
+	guardMode        bool
+	boundsFacts      bool
+	moduleHasSIMD    bool
+	taskDirectCalls  bool
+	guardVecEligible bool
 
 	jitArena *coreruntime.JITArena
 
@@ -123,18 +126,23 @@ type LazyCompiler struct {
 	usedAMD64Features atomic.Uint32
 	requiresBMI2      atomic.Bool
 
-	mu                 sync.Mutex
-	compact            compactLazyCode
-	entry              []int
-	internalEntry      []int
-	hostAdapters       []bool
-	hostAdaptersReady  bool
-	tableTargetsQueued bool
-	classifierReady    bool
-	classifier         wasm.ModuleInstructionClassifier
-	moduleTypesReady   bool
-	moduleTypes        moduleTypeCache
-	closed             bool
+	mu                  sync.Mutex
+	compact             compactLazyCode
+	entry               []int
+	internalEntry       []int
+	hostAdapters        []bool
+	hostAdaptersReady   bool
+	calleeHints         []funcHints
+	directPreparedBound []uint64
+	boundedSafe         []uint64
+	boundedWork         []uint16
+	boundedDepth        []uint8
+	tableTargetsQueued  bool
+	classifierReady     bool
+	classifier          wasm.ModuleInstructionClassifier
+	moduleTypesReady    bool
+	moduleTypes         moduleTypeCache
+	closed              bool
 }
 
 var lazyScratchPool struct {
@@ -208,6 +216,9 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 	if err != nil {
 		return nil, fmt.Errorf("amd64: %w", err)
 	}
+	if !optimizationBindings.Owns(selection) {
+		return nil, fmt.Errorf("amd64: optimization snapshot does not belong to amd64 backend")
+	}
 	policy := shared.DefaultCodegenPolicy(selection)
 	if !nativeCompactionDisabled && opts.CompactNative {
 		policy = shared.CompactCodegenPolicy(selection)
@@ -258,24 +269,40 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 		immTables = []immutableTableHint{hint}
 	}
 	hasSIMD := analysis != nil && analysis.ValidFor(m) && analysis.Flags()&wasm.ValidatedFuncUsesSIMD != 0
+	hasAnalysis := analysis != nil && analysis.ValidFor(m)
+	mem0, hasMem0 := m.MemoryType(0)
+	taskDirectCalls := opts.Interruptible && !coreruntime.NativeCancellationSchedulerAvailable() &&
+		m.ImportedFuncCount() == 0 && m.TableCount() == 0 && m.MemCount() <= 1 && m.TagCount() == 0 &&
+		!opts.SyncHostCalls && !opts.GCTypeSubtypingRefTest && opts.GCFrameRoots == nil &&
+		len(opts.Codegen.Module.GCTypeLayouts) == 0 && len(opts.CustomInstructions) == 0 &&
+		(!hasMem0 || !mem0.Shared) &&
+		hasAnalysis && analysis.Flags()&(wasm.ValidatedFuncHasIndirectCall|wasm.ValidatedFuncHasCallRef) == 0
+	guardVecEligible := opts.ElideBoundsChecks && guardVectorCacheEnabled && !profileEnabled &&
+		!opts.Interruptible && opts.GCFrameRoots == nil &&
+		len(opts.Codegen.Module.GCTypeLayouts) == 0 && len(opts.CustomInstructions) == 0 &&
+		hasMem0 && !mem0.Shared && !mem0.Limits.Addr64 && len(m.Memories) > 0 &&
+		m.ImportedFuncCount() == 0 && m.ImportedMemCount() == 0 && m.TableCount() == 0 && m.TagCount() == 0 &&
+		hasAnalysis && analysis.Flags()&(wasm.ValidatedFuncHasIndirectCall|wasm.ValidatedFuncHasCallRef) == 0
 	entry, internalEntry := shared.ModuleEntries(n)
 	return &LazyCompiler{
-		m:               m,
-		numFuncs:        n,
-		totalBodyBytes:  totalBody,
-		opts:            opts,
-		policy:          policy,
-		analysis:        analysis,
-		immutableTables: immTables,
-		importedFuncs:   m.ImportedFuncCount(),
-		nGlobals:        m.GlobalCount(),
-		guardMode:       opts.ElideBoundsChecks,
-		boundsFacts:     policy.EnabledOption(optBoundsFacts) && !opts.NoBoundsFacts,
-		moduleHasSIMD:   hasSIMD,
-		jitArena:        arena,
-		compiled:        make([]atomic.Uint32, n),
-		entry:           entry,
-		internalEntry:   internalEntry,
+		m:                m,
+		numFuncs:         n,
+		totalBodyBytes:   totalBody,
+		opts:             opts,
+		policy:           policy,
+		analysis:         analysis,
+		immutableTables:  immTables,
+		importedFuncs:    m.ImportedFuncCount(),
+		nGlobals:         m.GlobalCount(),
+		guardMode:        opts.ElideBoundsChecks,
+		boundsFacts:      policy.EnabledOption(optBoundsFacts) && !opts.NoBoundsFacts,
+		moduleHasSIMD:    hasSIMD,
+		taskDirectCalls:  taskDirectCalls,
+		guardVecEligible: guardVecEligible,
+		jitArena:         arena,
+		compiled:         make([]atomic.Uint32, n),
+		entry:            entry,
+		internalEntry:    internalEntry,
 	}, nil
 }
 
@@ -519,32 +546,55 @@ type lazyCompiledFunc struct {
 
 func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	n := len(lc.m.Code)
-	totalBatchBody := 0
+	maxBody := 0
 	for _, fIdx := range batch {
-		totalBatchBody += len(lc.m.Code[fIdx].BodyBytes)
+		if l := len(lc.m.Code[fIdx].BodyBytes); l > maxBody {
+			maxBody = l
+		}
 	}
 	var scratchArena *coreruntime.ScratchArena
-	if len(batch) > 4 || totalBatchBody > 4096 {
+	if maxBody >= 16<<10 || len(batch) >= 32 {
 		scratchArena = acquireLazyScratchArena()
 		defer releaseLazyScratchArena(scratchArena)
 	}
 
-	stackCap := 256
-	if totalBatchBody > 4096 {
-		stackCap = 1024
+	stackCap := defaultStackArenaCap
+	if maxBody < 512 && len(batch) <= 4 {
+		stackCap = max(32, maxBody/2)
 	}
-	sc := newCompileScratch(stackCap)
-	defer func() { closeOperandArena(sc.stack.arena) }()
+	owner := takeSerialCompileScratch()
+	defer releaseSerialCompileScratch(owner)
+	sc := owner.prepare(stackCap)
+	sc.mappedOperands = shouldMapOperands(maxBody)
+	sc.taskDirectCalls = lc.taskDirectCalls
 	sc.amd64Features = lc.opts.AMD64Features
 	sc.asm.BitCountState = lc.opts.BitCountFeatures & 0x07
 	sc.policy = lc.policy
 	sc.classifier = lc.classifier
 	sc.moduleTypes = lc.moduleTypes
 
+	if lc.guardVecEligible {
+		tryInt := integerMapLoopEnabled && lc.opts.AMD64Features.Has(shared.AMD64SSE41)
+		tryAbs := absReduceLoopEnabled && lc.opts.AMD64Features.Has(shared.AMD64SSSE3)
+		if tryInt || tryAbs {
+			for _, fIdx := range batch {
+				data := lc.m.Code[fIdx].BodyBytes
+				if len(data) <= 32768 && bytes.IndexByte(data, 0x03) >= 0 && bytes.IndexByte(data, 0x28) >= 0 {
+					if (tryInt && (bytes.IndexByte(data, 0x36) >= 0 || bytes.IndexByte(data, 0x3a) >= 0 || bytes.IndexByte(data, 0x3b) >= 0 || bytes.IndexByte(data, 0x38) >= 0 || bytes.IndexByte(data, 0x39) >= 0)) ||
+						(tryAbs && bytes.IndexByte(data, 0x75) >= 0) {
+						sc.guardVectorCache = true
+						break
+					}
+				}
+			}
+		}
+	}
+
 	memory64 := false
 	if mt, ok := lc.m.MemoryType(0); ok {
 		memory64 = mt.Limits.Addr64
 	}
+	moduleEH := lc.m.TagCount() != 0
 	collectLoopIntConsts := lc.policy.EnabledOption(optWideLoopIntConst)
 	useLiteralIsland := moduleLiteralIsland(lc.policy)
 
@@ -555,12 +605,68 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	var localScoresBuf []uint32
 	var localLastGetsBuf []uint32
 
-	results := make([]lazyCompiledFunc, len(batch))
+	// Populate per-batch calleeHints and build a batch-scoped inlineTargetTable
+	// so lazy execution gets full leaf/tuple/tail-loop inlining without touching
+	// dead functions.
+	var inlineTargets inlineTargetTable
+	var calleeHints []funcHints
+	const anyCallMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasTailCall
+	hasAnyCall := lc.analysis == nil || !lc.analysis.ValidFor(lc.m) || lc.analysis.Flags()&anyCallMask != 0
+	if hasAnyCall && (len(batch) > 1 || n == 1 || lc.calleeHints != nil) {
+		if lc.calleeHints == nil {
+			lc.calleeHints = make([]funcHints, n)
+		}
+		calleeHints = lc.calleeHints
+		for _, fIdx := range batch {
+			ft, ok := lc.m.LocalFuncType(fIdx)
+			if !ok {
+				return fmt.Errorf("amd64: lazy function %d: unknown function type", fIdx)
+			}
+			nLocals, err := countLocals(ft.Params, lc.m.Code[fIdx].Locals)
+			if err != nil {
+				return fmt.Errorf("amd64: lazy function %d: %w", fIdx, err)
+			}
+			h := funcHintView{}
+			h.nLocals = nLocals
+			h.localCount = uint16(nLocals)
+			sparseAccum.Reset(lc.nGlobals)
+			h, _, _, err = scanner.scanFuncBodyWithLoopIntConsts(
+				lc.m.Code[fIdx], nLocals, lc.nGlobals,
+				uint32(lc.importedFuncs+fIdx), h, &elig, memory64, lc.m, &lc.classifier,
+				lc.opts.Codegen.Module.GCTypeLayouts, lc.opts.GCStructHelpers,
+				calleeHints, lc.importedFuncs, &sparseAccum, false,
+			)
+			if err != nil {
+				return fmt.Errorf("amd64: lazy function %d pre-hints: %w", fIdx, err)
+			}
+			prevSites := calleeHints[fIdx].inlineCallSites
+			calleeHints[fIdx] = h.funcHints
+			calleeHints[fIdx].inlineCallSites = prevSites
+		}
+		allowTail := buildfeatures.TailCall != 0 && lc.policy.EnabledOption(optTailLoopInline) &&
+			!profileEnabled && !lc.opts.Interruptible && lc.opts.GCFrameRoots == nil &&
+			len(lc.opts.CustomInstructions) == 0 && !lc.opts.SourceMaps && !lc.opts.UnwindMaps
+		inlineTargets = buildInlineTargetsForBatch(lc.m, calleeHints, batch, lc.policy, lc.classifier, allowTail)
+	}
+
+	var singleResult [1]lazyCompiledFunc
+	var results []lazyCompiledFunc
+	if len(batch) == 1 {
+		results = singleResult[:]
+	} else {
+		results = make([]lazyCompiledFunc, len(batch))
+	}
 	totalEmitBytes := 0
+	anyComplexBounded := false
 	var allBatchLiterals []uint64
+	var singleLitOffsets [2]uint32
 	var batchLiteralOffsets []uint32
 	if useLiteralIsland {
-		batchLiteralOffsets = make([]uint32, len(batch)+1)
+		if len(batch) == 1 {
+			batchLiteralOffsets = singleLitOffsets[:]
+		} else {
+			batchLiteralOffsets = make([]uint32, len(batch)+1)
+		}
 	}
 
 	for bi, fIdx := range batch {
@@ -573,8 +679,11 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			return fmt.Errorf("amd64: lazy function %d: %w", fIdx, err)
 		}
 		bodyLen := len(lc.m.Code[fIdx].BodyBytes)
-		intervalStorage := nLocals > 0 && nLocals <= 64 && bodyLen > 0
+		intervalStorage := intervalRegionHintStorageEligible(lc.policy.EnabledOption(optIntervalRegionPins), bodyLen, nLocals, moduleEH)
 		scoreCount := nLocals
+		if nLocals > 64 && !intervalStorage {
+			scoreCount = 64
+		}
 		if cap(localScoresBuf) < scoreCount {
 			localScoresBuf = make([]uint32, scoreCount)
 		}
@@ -641,7 +750,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			lc.opts.ImportBindings, lc.opts.SyncHostCalls, lc.opts.SyncHostSlots,
 			lc.opts.GCTypeSubtypingRefTest, lc.opts.GCStructHelpers, lc.opts.GCArrayHelpers,
 			lc.opts.CustomInstructions, lc.opts.GCFrameRoots.Function(fIdx),
-			nil, inlineTargetTable{}, sc, nil, lc.opts.Codegen.Module.GCBodyViews,
+			nil, inlineTargets, sc, nil, lc.opts.Codegen.Module.GCBodyViews,
 		)
 		if err != nil {
 			return fmt.Errorf("amd64: lazy function %d: %w", fIdx, err)
@@ -658,6 +767,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 				}
 			}
 		}
+		if sc.directPreparedBounded {
+			lc.directPreparedBound = markDirectPrepared(lc.directPreparedBound, n, fIdx)
+		}
 
 		var relocsCopy []callReloc
 		if len(rl) > 0 {
@@ -673,6 +785,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			batchLiteralOffsets[bi+1] = uint32(len(allBatchLiterals))
 		}
 		isLeafBounded := sc.directPreparedBounded && lc.importedFuncs == 0 && len(rl) == 0 && !h.hasNonDirectCall()
+		if sc.directPreparedBounded && !isLeafBounded && calleeHints != nil {
+			anyComplexBounded = true
+		}
 		results[bi] = lazyCompiledFunc{
 			localIdx:              fIdx,
 			code:                  fnCode,
@@ -683,6 +798,26 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			directPreparedBounded: isLeafBounded,
 		}
 		totalEmitBytes += (len(fnCode) + 15) &^ 15
+	}
+
+	if lc.importedFuncs == 0 && (anyComplexBounded || lc.boundedSafe != nil) {
+		lc.resolveBatchBoundedPreparedEntriesLocked(calleeHints, results)
+	} else if lc.importedFuncs == 0 && lc.calleeHints != nil {
+		for i := range results {
+			if results[i].directPreparedBounded {
+				fIdx := results[i].localIdx
+				if bodyBytes := len(lc.m.Code[fIdx].BodyBytes); bodyBytes > 0 && bodyBytes <= maxBoundedPreparedBodyBytes {
+					if lc.boundedSafe == nil {
+						lc.boundedSafe = make([]uint64, (n+63)/64)
+						lc.boundedWork = make([]uint16, n)
+						lc.boundedDepth = make([]uint8, n)
+					}
+					lc.boundedSafe[fIdx>>6] |= uint64(1) << uint(fIdx&63)
+					lc.boundedWork[fIdx] = uint16(bodyBytes)
+					lc.boundedDepth[fIdx] = 1
+				}
+			}
+		}
 	}
 
 	var literalCode []byte
@@ -714,7 +849,13 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			}
 		}
 
-		batchEntries := make([]int, len(results))
+		var singleEntry [1]int
+		var batchEntries []int
+		if len(results) == 1 {
+			batchEntries = singleEntry[:]
+		} else {
+			batchEntries = make([]int, len(results))
+		}
 		for i := range results {
 			cur = (cur + 15) &^ 15
 			fIdx := results[i].localIdx
@@ -783,6 +924,90 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	}
 	lc.compiledCount.Add(int32(len(results)))
 	return nil
+}
+
+// resolveBatchBoundedPreparedEntriesLocked mirrors resolveBoundedPreparedEntries
+// across lazy batches so bounded direct and immutable-table call_indirect
+// dispatchers receive directPreparedBounded parity with eager compilation.
+func (lc *LazyCompiler) resolveBatchBoundedPreparedEntriesLocked(hints []funcHints, results []lazyCompiledFunc) {
+	candidates := lc.directPreparedBound
+	if len(candidates) == 0 || len(results) == 0 || len(hints) == 0 {
+		return
+	}
+	m := lc.m
+	n := len(m.Code)
+	var tableTargets []uint64
+	var tableTargetsOK bool
+	for i := range results {
+		fIdx := results[i].localIdx
+		if directPreparedMarked(candidates, fIdx) && fIdx < len(hints) && hints[fIdx].hasNonDirectCall() {
+			tableTargets, tableTargetsOK = immutablePreparedTableTargets(m, lc.immutableTables)
+			break
+		}
+	}
+	if lc.boundedSafe == nil {
+		lc.boundedSafe = make([]uint64, len(candidates))
+		lc.boundedWork = make([]uint16, n)
+		lc.boundedDepth = make([]uint8, n)
+	}
+	safe, work, depth := lc.boundedSafe, lc.boundedWork, lc.boundedDepth
+	for i := range results {
+		if results[i].directPreparedBounded {
+			fIdx := results[i].localIdx
+			if bodyBytes := len(m.Code[fIdx].BodyBytes); bodyBytes > 0 && bodyBytes <= maxBoundedPreparedBodyBytes {
+				safe[fIdx>>6] |= uint64(1) << uint(fIdx&63)
+				work[fIdx] = uint16(bodyBytes)
+				depth[fIdx] = 1
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		tableTargetsSafe, maxTargetWork, maxTargetDepth := boundedPreparedTableSummary(tableTargets, safe, work, depth, n, tableTargetsOK)
+		for i := range results {
+			fIdx := results[i].localIdx
+			if !directPreparedMarked(candidates, fIdx) || directPreparedMarked(safe, fIdx) || fIdx >= len(hints) {
+				continue
+			}
+			h := hints[fIdx]
+			if h.hasUnsupportedDynamicCall() || h.flags.has(hintHasLoop|hintHasTailCall) {
+				continue
+			}
+			bodyBytes := len(m.Code[fIdx].BodyBytes)
+			if bodyBytes == 0 || bodyBytes > maxBoundedPreparedBodyBytes {
+				continue
+			}
+			candidateWork, candidateDepth := bodyBytes, 1
+			admit := true
+			for _, rl := range results[i].relocs {
+				target := int(rl.target)
+				if rl.gcStub != gcSharedStubNone || rl.target == invalidCallRelocField || target >= n || !directPreparedMarked(safe, target) {
+					admit = false
+					break
+				}
+				candidateWork += int(work[target])
+				candidateDepth = max(candidateDepth, int(depth[target])+1)
+			}
+			if !admit {
+				continue
+			}
+			if h.hasNonDirectCall() {
+				if !tableTargetsSafe {
+					continue
+				}
+				candidateWork += maxTargetWork * (bodyBytes / 2)
+				candidateDepth = max(candidateDepth, maxTargetDepth+1)
+			}
+			if candidateWork > maxBoundedPreparedWorkBytes || candidateDepth > maxBoundedPreparedCallDepth {
+				continue
+			}
+			safe[fIdx>>6] |= uint64(1) << uint(fIdx&63)
+			work[fIdx] = uint16(candidateWork)
+			depth[fIdx] = uint8(candidateDepth)
+			results[i].directPreparedBounded = true
+			changed = true
+		}
+	}
 }
 
 // Close releases the executable slab and compiler state.

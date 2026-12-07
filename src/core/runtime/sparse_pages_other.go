@@ -11,6 +11,7 @@ package runtime
 
 func preferSmallLinearPages([]byte, int) {}
 func preferSmallStackPages([]byte)       {}
+func preferSmallCodePages([]byte)        {}
 
 func prepareReusedLinearPages([]byte, int) {}
 

@@ -55,6 +55,7 @@ func (a *JITArena) allocSlabLocked(minBytes int) (*jitSlab, error) {
 	if err != nil {
 		return nil, fmt.Errorf("jit: map arena (%d bytes): %w", size, err)
 	}
+	preferSmallCodePages(mem)
 	if err := registerExecutableCode(mem); err != nil {
 		_ = munmap(mem)
 		return nil, fmt.Errorf("jit: register arena: %w", err)
