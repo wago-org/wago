@@ -363,6 +363,10 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 				if done, err := f.tryTeeCompareBrIf(r, int(x)+f.localBase); done || err != nil {
 					return err
 				}
+			} else if ok && next == 0x20 {
+				if f.tryFoldNewtonSqrt(r, int(x)+f.localBase) {
+					return nil
+				}
 			}
 		}
 		f.setLocal(r, int(x)+f.localBase, op == 0x22) // localBase remaps an inlined callee's locals; 0 otherwise
