@@ -40,6 +40,7 @@ def digest(path):
 
 binaries = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
 metadata = {"source_manifest_sha256": hashlib.sha256(source).hexdigest(), "pairs": args.pairs, "samples": args.samples,
+            "runner_sha256": digest(pathlib.Path(__file__).resolve()),
             "binaries": {k: {"path": str(v), "sha256": digest(v)} for k, v in binaries.items()}}
 
 
