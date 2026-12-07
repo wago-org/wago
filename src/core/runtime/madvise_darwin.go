@@ -38,3 +38,18 @@ func madviseDontNeed(b []byte) error {
 	clear(b)
 	return nil
 }
+
+const madvFreeReusable = 7
+
+// madviseFreeReusable marks anonymous pages reusable on Darwin (MADV_FREE_REUSABLE),
+// dropping their contribution to phys_footprint while keeping the virtual mapping valid.
+func madviseFreeReusable(b []byte) error {
+	if len(b) == 0 {
+		return nil
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_MADVISE,
+		uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)), madvFreeReusable); errno != 0 {
+		return errno
+	}
+	return nil
+}
