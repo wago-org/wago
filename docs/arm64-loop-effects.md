@@ -32,7 +32,25 @@ cost or establish execution timing parity. Raw capture and summary are
 `/tmp/wago-loop-effects-163.jsonl` and
 `/tmp/wago-loop-effects-163-summary.json` while available.
 
-This integration does not yet provide per-instruction effects to scheduling,
+The ARM64 deferred-load path also uses a shared source-effect ordering proof
+before allowing a read to remain deferred across a later scalar store. The
+proof requires an independently established nontrapping read, unshared memory,
+an equal dynamic base, and disjoint ranges. Synchronization, unknown effects,
+overlap, a missing trap proof, or a missing base proof reject the motion. In
+explicit-bounds mode the read descriptor starts with a bounds-trap dependency;
+the already-emitted bounds proof removes that trap while preserving the memory
+read. Guard-backed loads remain conservative. A later store may itself trap:
+the earlier read is already proved nontrapping and has no externally visible
+effect on unshared memory.
+
+The shared and ARM64 backend suites, public runtime suite (including
+`TestARM64MemoryEffectsAcrossBoundsProofAndTrap`), register checks and
+codegen-statistics suite passed for this integration. The latter checks that a
+disjoint load remains deferred while an overlapping load is forced. All 326
+default/explicit-bounds native images matched the immediately preceding branch
+on the local snapshot. This is not an execution timing comparison.
+
+This integration does not yet provide general per-instruction effects to scheduling,
 function summaries to callers, function-wide register planning, or a
 validator-to-backend handoff. Those remain separate work; none can infer safe
 motion solely from this union.
