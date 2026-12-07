@@ -278,11 +278,15 @@ func (lc *LazyCompiler) EnsureReachable(roots ...int) (int, error) {
 		lc.moduleTypesReady = true
 	}
 	if !lc.hostAdaptersReady {
-		ha, err := shared.HostAdapterSet(lc.m)
-		if err != nil {
-			return 0, fmt.Errorf("arm64: lazy host adapter analysis: %w", err)
+		if len(lc.m.Code) == 1 {
+			lc.hostAdapters = []bool{true}
+		} else {
+			ha, err := shared.HostAdapterSet(lc.m)
+			if err != nil {
+				return 0, fmt.Errorf("arm64: lazy host adapter analysis: %w", err)
+			}
+			lc.hostAdapters = ha
 		}
-		lc.hostAdapters = ha
 		lc.hostAdaptersReady = true
 	}
 	for _, r := range roots {
@@ -415,8 +419,6 @@ type lazyCompiledFunc struct {
 func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	owner := takeSerialCompileScratch()
 	defer releaseSerialCompileScratch(owner)
-	scratchArena := acquireLazyScratchArena()
-	defer releaseLazyScratchArena(scratchArena)
 
 	// Estimate per-function stack arena cap across only this batch.
 	maxBody := 0
@@ -424,6 +426,11 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		if l := len(lc.m.Code[fIdx].BodyBytes); l > maxBody {
 			maxBody = l
 		}
+	}
+	var scratchArena *coreruntime.ScratchArena
+	if maxBody >= 2048 || len(batch) >= 16 {
+		scratchArena = acquireLazyScratchArena()
+		defer releaseLazyScratchArena(scratchArena)
 	}
 	sc := owner.prepare(defaultStackArenaCap)
 	sc.mappedOperands = shouldMapOperands(maxBody)
@@ -567,10 +574,15 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		}
 
 		// Reserve per-function assembler buffer in off-heap ScratchArena (Arena A)
-		// when it fits, avoiding Go-heap churn; falls back cleanly for huge bodies.
+		// for large functions/batches, avoiding Go-heap churn; small batches use
+		// a tiny slice without paying an mmap(4 MiB) syscall.
 		asmNeed := asmCapForBody(len(lc.m.Code[fIdx].BodyBytes))
-		if buf := scratchArena.AllocAligned(asmNeed, 16); buf != nil {
-			sc.asm.B = buf[:0]
+		if scratchArena != nil {
+			if buf := scratchArena.AllocAligned(asmNeed, 16); buf != nil {
+				sc.asm.B = buf[:0]
+			} else {
+				sc.asm.B = make([]byte, 0, asmNeed)
+			}
 		} else {
 			sc.asm.B = make([]byte, 0, asmNeed)
 		}
