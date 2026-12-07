@@ -5081,3 +5081,17 @@ metadata or execution parity. Raw captures are
 `/tmp/wago-control-budget-{173,final-173,deep,deep-repeat}.jsonl`; the final
 image receipt is `/tmp/wago-control-budget-final2-image-parity.json`.
 
+## Default ARM64 switch specialization diagnostic
+
+A temporary overlay fixed 116 simple environment switches to their default
+values while retaining default optimization bindings. This deliberately
+removed nondefault environment behavior and was not a production candidate.
+Fifteen fresh-process pairs per reconstructed workload, Go 1.27.1 on Darwin
+ARM64 with one worker, gave candidate/control geometric ratios of 1.0154 for
+compile time and 1.0049 for peak RSS; native sizes matched. Mach-O instruction
+text was 24,144 bytes smaller, but that is not a residency measurement. The
+host was not isolated, and exact images and execution were not checked. This
+does not support removing the switches to meet the targets. Generator,
+limitations and raw-sample locations are in
+`scripts/compilemem/experiments/constant-switches/README.md`.
+
