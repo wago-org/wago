@@ -1,0 +1,41 @@
+# Pre-compile RSS with the compiler retained
+
+This diagnostic compares fresh processes before and after the public compile
+call while keeping that call reachable in both binaries. The probe reads the
+artifact and constructs the ordinary one-worker configuration in either mode.
+With `WAGO_MEASURE_FLOOR=1`, it returns immediately before compiling; otherwise
+it compiles and reports native image size. The pre-compile duration printed by
+this probe is only the time taken to check the environment and keep values
+alive, **not compile latency**. The full-compile duration includes the same
+environment check, so use the dedicated compile probe for the main comparison.
+
+The same source was built using standard Go 1.27.1 on Darwin ARM64, once at
+main `266b67c7b947b363c04802c3500a10646dd22984` and once at branch
+`d2b76a090`, with `GOMAXPROCS=1`. For 173 locally reconstructed IDs, 30
+alternating fresh-process pairs per ID in pre-compile mode measured mean
+workload-median peak RSS of 5,549,535 bytes on main and 5,560,332 bytes on the
+branch, a branch/main geometric ratio of 1.00195. In a separate capture with
+the same binaries and 15 pairs per ID in compile mode, those means were
+7,292,679 and 6,797,750 bytes respectively, a geometric ratio of 0.93184.
+Native image sizes matched. These are independent process high-water marks,
+not a breakdown of physical memory; do not subtract them as an attribution.
+They indicate that the observed difference in this particular caller appears
+after the pre-compile boundary, but cannot identify whether code residency,
+heap, mappings or other behavior cause it. The pre-compile footprint itself
+already exceeds 31% below this main compile mean, so reducing scratch alone in
+this caller cannot reach that target without also changing its earlier
+footprint. A different caller or executable layout can have a different floor.
+
+The host was on AC power, with a VM and desktop workloads active. Input hashes
+match the local manifest, but the reconstructed inputs are not proven identical
+to the historical Slipstream report's sealed artifacts. Both binaries were
+built under the shared host lock; each capture held the lock separately. Raw
+samples are `/tmp/wago-retained-floor-173.jsonl` and
+`/tmp/wago-retained-compile-173.jsonl`; host audits are
+`/tmp/wago-retained-floor-audit.txt` and `/tmp/wago-retained-compile-audit.txt`.
+
+To reproduce, build `probe.go.txt` as a Go source file from each revision,
+then use `scripts/compilemem/compare-darwin.py` with the same manifest and
+`WAGO_MEASURE_FLOOR=1` for the pre-compile capture. Omit the variable for the
+full-compile capture. Use the machine's shared host lock for builds and
+measurements.

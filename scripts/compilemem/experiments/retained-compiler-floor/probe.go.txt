@@ -1,0 +1,27 @@
+package main
+
+import (
+    "os"
+    "runtime"
+    "strconv"
+    "time"
+
+    wago "github.com/wago-org/wago"
+)
+
+func main() {
+    input, err := os.ReadFile(os.Args[1])
+    if err != nil { panic(err) }
+    config := wago.NewRuntimeConfig().WithFunctionWorkers(1)
+    start := time.Now()
+    if os.Getenv("WAGO_MEASURE_FLOOR") == "1" {
+        runtime.KeepAlive(input)
+        runtime.KeepAlive(config)
+        os.Stdout.WriteString(strconv.FormatInt(max(1, time.Since(start).Nanoseconds()), 10) + " 0\n")
+        return
+    }
+    compiled, err := wago.Compile(config, input)
+    if err != nil { panic(err) }
+    os.Stdout.WriteString(strconv.FormatInt(time.Since(start).Nanoseconds(), 10) + " " + strconv.Itoa(compiled.CodeSize()) + "\n")
+    compiled.Close()
+}
