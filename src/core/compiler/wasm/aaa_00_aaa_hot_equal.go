@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-
 package wasm
 
 // EqualValType reports whether two value types are structurally identical.

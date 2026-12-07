@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 func intervalRegionHintStorageEligible(enabled bool, bodyLen, nLocals int, moduleEH bool) bool {

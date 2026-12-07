@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // Finish independent pure products after the caller has realized pending

@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 func (f *fn) foldRepeatedStoreRegions(b []byte, targets []uint64, entries ...int) {

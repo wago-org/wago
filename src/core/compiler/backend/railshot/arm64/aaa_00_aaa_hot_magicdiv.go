@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // An unsigned quotient plus its remainder is n - q*(d-1). Reuse the

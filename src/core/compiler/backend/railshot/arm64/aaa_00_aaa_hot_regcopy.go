@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // Emit the common empty and single-move cases before constructing callbacks.

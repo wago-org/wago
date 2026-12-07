@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-
 package wasm
 
 // One compact index array covers every import kind. It is built before parallel

@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // Guards choose an exact scalar clone. They never trap and never reorder memory

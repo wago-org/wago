@@ -7,7 +7,6 @@
 
 //go:build !wago_no_memory64
 
-
 package wasm
 
 func moduleMemargWidths(m *Module) memargWidths {

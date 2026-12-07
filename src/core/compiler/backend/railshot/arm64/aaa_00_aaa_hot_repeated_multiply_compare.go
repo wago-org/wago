@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 func multiplyCompareWords(mul, cmp uint32) bool {

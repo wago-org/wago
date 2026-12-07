@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // The proof excludes every local written inside a loop. Outside loops, any

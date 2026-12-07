@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 func discountShiftedImmediateHint(consumer byte, value int64) bool {

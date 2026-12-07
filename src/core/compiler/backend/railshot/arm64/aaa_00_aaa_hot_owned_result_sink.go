@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // The ordinary RHS realization has already completed before this cover runs.

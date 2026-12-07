@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // Explicit equality/inequality with zero has the same Z-flag predicate as eqz

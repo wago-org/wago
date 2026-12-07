@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // Separate from size-preserving peepholes: the original body entry redirects

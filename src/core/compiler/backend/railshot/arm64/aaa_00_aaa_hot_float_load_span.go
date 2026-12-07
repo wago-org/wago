@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // Only an already-proved current base may lend its certificate to base+delta.

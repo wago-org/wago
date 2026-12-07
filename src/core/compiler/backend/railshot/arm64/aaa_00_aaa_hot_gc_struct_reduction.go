@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // Reduced functions have no native loop or guest call. Publish their segment

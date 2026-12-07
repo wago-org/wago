@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // prepareIntervalRegion discovers profitable integer-local lifetimes in bounded

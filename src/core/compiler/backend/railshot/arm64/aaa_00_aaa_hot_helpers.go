@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 func (f *fn) ldst(store bool, size int, rt, base Reg, disp int32) {

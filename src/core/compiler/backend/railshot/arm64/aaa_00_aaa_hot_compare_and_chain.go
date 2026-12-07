@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 func (p *compareAndPlan) collect(s *stack, e *elem) bool {

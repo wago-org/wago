@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // An owned local.tee result still names the assigned local when its canonical

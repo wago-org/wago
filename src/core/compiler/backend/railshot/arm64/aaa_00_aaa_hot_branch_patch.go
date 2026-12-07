@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // Mandatory patches must not discard a range failure. Keep the first error in

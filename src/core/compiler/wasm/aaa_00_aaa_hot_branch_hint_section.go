@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-
 package wasm
 
 // validateBranchHints checks that every hint names a defined function and an

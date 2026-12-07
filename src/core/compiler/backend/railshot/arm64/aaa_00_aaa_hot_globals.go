@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // invalidateGlobalsCache drops the cached global cell pointer (unpins its

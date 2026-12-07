@@ -7,7 +7,6 @@
 
 //go:build arm64
 
-
 package arm64
 
 // Lease an otherwise unused native register for exactly one loop. No memory
