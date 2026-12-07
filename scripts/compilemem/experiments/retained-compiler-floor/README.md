@@ -56,3 +56,21 @@ remaining RSS goal. The shared host lock covered the build and measurement;
 the overlay, samples and audit are `/tmp/wago-floor-no-defaults.json`,
 `/tmp/wago-floor-no-defaults.go`, `/tmp/wago-floor-no-defaults-173.jsonl`,
 and `/tmp/wago-floor-no-defaults-audit.txt`.
+
+## Backend flag initialization ablation
+
+A second diagnostic overlay replaced 136 simple ARM64 backend package-variable
+environment comparisons with their default boolean values in 74 files. It
+intentionally ignores nondefault settings and is not a production change. In
+15 alternating pre-compile fresh-process pairs per reconstructed workload,
+the normal and ablated mean workload-median peaks were 5,558,438 and
+5,575,390 bytes respectively (geometric ratio 1.00305). The same retained
+compiler driver was used, but the overlay changes executable layout, so this
+is not a strict bound on possible startup refactors. It provides no evidence
+that eliminating these reads would deliver the required RSS reduction.
+
+The host was on AC with other processes active. The shared lock covered build
+and capture. The temporary overlay and raw samples are
+`/tmp/wago-env-constant-overlay.json` and
+`/tmp/wago-env-constant-floor-173.jsonl`; the host audit is
+`/tmp/wago-env-constant-floor-audit.txt`.
