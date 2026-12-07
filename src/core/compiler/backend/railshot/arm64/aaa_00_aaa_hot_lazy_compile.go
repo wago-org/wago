@@ -345,6 +345,17 @@ func (lc *LazyCompiler) EnsureReachable(roots ...int) (int, error) {
 
 func (lc *LazyCompiler) collectReachableUncompiledLocked(roots []int) []int {
 	n := len(lc.m.Code)
+	const callScanMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasCallRef | wasm.ValidatedFuncUsesRefFunc
+	hasAnalysis := lc.analysis != nil && lc.analysis.ValidFor(lc.m)
+	if len(roots) == 1 {
+		r := roots[0]
+		if r < 0 || r >= n || lc.compiled[r].Load() != 0 {
+			return nil
+		}
+		if hasAnalysis && lc.analysis.Func(r).Flags&callScanMask == 0 {
+			return roots
+		}
+	}
 	visited := make([]bool, n)
 	queue := make([]int, 0, len(roots)*2+8)
 	enqueue := func(localIdx int) {
@@ -362,8 +373,6 @@ func (lc *LazyCompiler) collectReachableUncompiledLocked(roots []int) []int {
 	}
 
 	var imm wasm.InstructionImmediate
-	const callScanMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasCallRef | wasm.ValidatedFuncUsesRefFunc
-	hasAnalysis := lc.analysis != nil && lc.analysis.ValidFor(lc.m)
 	for head := 0; head < len(queue); head++ {
 		fIdx := queue[head]
 		if hasAnalysis && lc.analysis.Func(fIdx).Flags&callScanMask == 0 {
@@ -465,11 +474,15 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		}
 	}
 	var scratchArena *coreruntime.ScratchArena
-	if maxBody >= 2048 || len(batch) >= 16 {
+	if maxBody >= 16<<10 || len(batch) >= 32 {
 		scratchArena = acquireLazyScratchArena()
 		defer releaseLazyScratchArena(scratchArena)
 	}
-	sc := owner.prepare(defaultStackArenaCap)
+	stackCap := defaultStackArenaCap
+	if maxBody < 512 && len(batch) <= 4 {
+		stackCap = max(32, maxBody/2)
+	}
+	sc := owner.prepare(stackCap)
 	sc.mappedOperands = shouldMapOperands(maxBody)
 	if sc.mappedOperands {
 		defer sc.finishStackWorker()
@@ -490,7 +503,13 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	collectLoopIntConsts := lc.policy.EnabledOption(optLoopIntConst)
 	collectLoopMemoryBases := lc.policy.EnabledOption(optLoopMemoryBase)
 
-	results := make([]lazyCompiledFunc, len(batch))
+	var singleResult [1]lazyCompiledFunc
+	var results []lazyCompiledFunc
+	if len(batch) == 1 {
+		results = singleResult[:]
+	} else {
+		results = make([]lazyCompiledFunc, len(batch))
+	}
 	totalEmitBytes := 0
 	anyComplexBounded := false
 	n := len(lc.m.Code)
