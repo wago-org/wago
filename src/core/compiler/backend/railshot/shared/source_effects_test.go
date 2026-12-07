@@ -55,6 +55,46 @@ func TestSourceEffectsPreserveMemoryDependencyAfterBoundsProof(t *testing.T) {
 	}
 }
 
+func TestDelayScalarReadPastWriteRequiresEffectsAndBounds(t *testing.T) {
+	read := SourceMemoryAccess{RelativeOffset: 0, Width: 4, Effects: SourceMemoryRead | SourceMayTrap, Traps: SourceBoundsTrap}
+	write := SourceMemoryAccess{RelativeOffset: 8, Width: 4, Effects: SourceMemoryWrite | SourceMayTrap, Traps: SourceBoundsTrap}
+	proof := SourceReadMotionProof{SameBase: true, UnsharedMemory: true}
+	if CanDelayScalarReadPastWrite(read, write, proof) {
+		t.Fatal("a possibly trapping read moved past a store")
+	}
+	read = read.WithProvenBounds()
+	proof.ReadNonTrapping = true
+	if read.Effects != SourceMemoryRead || !CanDelayScalarReadPastWrite(read, write, proof) {
+		t.Fatal("a proven nontrapping, disjoint read was not delayable")
+	}
+	proof.UnsharedMemory = false
+	if CanDelayScalarReadPastWrite(read, write, proof) {
+		t.Fatal("a read on potentially shared memory moved past a store")
+	}
+	for _, tc := range []struct {
+		name              string
+		r, w              SourceMemoryAccess
+		base, nontrapping bool
+	}{
+		{"no base proof", read, write, false, true},
+		{"no trap proof", read, write, true, false},
+		{"overlap", read, SourceMemoryAccess{RelativeOffset: 3, Width: 4, Effects: SourceMemoryWrite}, true, true},
+		{"different memory", read, SourceMemoryAccess{MemoryIndex: 1, RelativeOffset: 8, Width: 4, Effects: SourceMemoryWrite}, true, true},
+		{"read synchronization", SourceMemoryAccess{Width: 4, Effects: SourceMemoryRead | SourceSynchronize}, write, true, true},
+		{"trapping read", SourceMemoryAccess{Width: 4, Effects: SourceMemoryRead | SourceMayTrap}, write, true, true},
+		{"unknown read", SourceMemoryAccess{Width: 4, Effects: SourceUnknown}, write, true, true},
+		{"write synchronization", read, SourceMemoryAccess{RelativeOffset: 8, Width: 4, Effects: SourceMemoryWrite | SourceSynchronize}, true, true},
+		{"unknown write", read, SourceMemoryAccess{RelativeOffset: 8, Width: 4, Effects: SourceUnknown}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proof := SourceReadMotionProof{SameBase: tc.base, ReadNonTrapping: tc.nontrapping, UnsharedMemory: true}
+			if CanDelayScalarReadPastWrite(tc.r, tc.w, proof) {
+				t.Fatal("unsafe delay accepted")
+			}
+		})
+	}
+}
+
 func TestIntegerTrapOpcodesKeepDecodedOperationAndWidth(t *testing.T) {
 	for _, tc := range []struct {
 		opcode byte

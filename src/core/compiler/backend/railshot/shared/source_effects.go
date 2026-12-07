@@ -191,6 +191,30 @@ func DisjointSourceMemoryAccesses(a, b SourceMemoryAccess, sameBase bool) bool {
 	return DisjointScalarMemoryRanges(a, b, sameBase)
 }
 
+// SourceReadMotionProof supplies facts that cannot be inferred from offsets or
+// opcode effects. UnsharedMemory excludes externally observable concurrent
+// memory accesses, including non-atomic accesses to shared memory.
+type SourceReadMotionProof struct {
+	SameBase        bool
+	ReadNonTrapping bool
+	UnsharedMemory  bool
+}
+
+// CanDelayScalarReadPastWrite proves the limited ordering used by the backend
+// when a pending scalar read remains deferred across a later store. The caller
+// must independently prove that the read cannot trap; a later trapping store
+// can then discard the unused read without hiding an earlier observable effect.
+// This does not authorize moving a store, a synchronization operation, or an
+// access with unknown effects. Address disjointness remains a separate proof.
+func CanDelayScalarReadPastWrite(read, write SourceMemoryAccess, proof SourceReadMotionProof) bool {
+	const writeEffects = SourceMemoryWrite | SourceMayTrap
+	if !proof.ReadNonTrapping || !proof.UnsharedMemory || read.Effects != SourceMemoryRead ||
+		write.Effects&SourceMemoryWrite == 0 || write.Effects & ^writeEffects != 0 {
+		return false
+	}
+	return DisjointScalarMemoryRanges(read, write, proof.SameBase)
+}
+
 // DisjointScalarMemoryRanges tests only address ranges. Callers must already
 // have proved that both descriptors describe scalar memory accesses and that
 // no other effects are being reordered. Trap ordering remains a separate proof.

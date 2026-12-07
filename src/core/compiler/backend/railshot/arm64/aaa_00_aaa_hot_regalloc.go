@@ -397,15 +397,22 @@ func (f *fn) materializePendingEffects(loads bool) {
 // complete alias proof. Different registers remain conservative because two
 // wasm addresses may hold the same offset.
 func (f *fn) materializePendingLoadsBeforeStore(base Reg, baseLocal int, baseLocalOK bool, disp int32, size int) {
-	store := shared.SourceMemoryAccess{RelativeOffset: int64(disp), Width: uint8(size), Effects: shared.SourceMemoryWrite}
+	store := shared.SourceMemoryAccess{RelativeOffset: int64(disp), Width: uint8(size), Effects: shared.SourceMemoryWrite | shared.SourceMayTrap}
 	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
 		if e.elemKind() != ekValue || e.st.kind != stMemRef {
 			continue
 		}
-		load := shared.SourceMemoryAccess{RelativeOffset: int64(e.st.memDisp()), Width: uint8(e.st.memSize()), Effects: shared.SourceMemoryRead}
+		load := shared.SourceMemoryAccess{RelativeOffset: int64(e.st.memDisp()), Width: uint8(e.st.memSize()),
+			Effects: shared.SourceMemoryRead | shared.SourceMayTrap, Traps: shared.SourceBoundsTrap}
+		// In explicit-bounds mode, the load's bounds check was emitted before
+		// it became deferred. Guard-backed loads retain their trap dependency.
+		if !f.guardMode {
+			load = load.WithProvenBounds()
+		}
 		sameBase := e.st.reg == base || baseLocalOK && e.st.memAliasLocal() == baseLocal
-		// Both descriptors were constructed here from scalar load/store operands.
-		if shared.DisjointScalarMemoryRanges(load, store, sameBase) {
+		proof := shared.SourceReadMotionProof{SameBase: sameBase, ReadNonTrapping: !f.guardMode,
+			UnsharedMemory: !f.threadedMemory0}
+		if shared.CanDelayScalarReadPastWrite(load, store, proof) {
 			f.stats.peep("alias-load-kept")
 			continue
 		}
