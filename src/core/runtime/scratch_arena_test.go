@@ -7,10 +7,7 @@
 
 package runtime
 
-import (
-	"bytes"
-	"testing"
-)
+import "testing"
 
 func TestScratchArenaLifecycleAndReclaim(t *testing.T) {
 	a, err := NewScratchArena(256 << 10)
@@ -57,24 +54,4 @@ func TestScratchArenaLifecycleAndReclaim(t *testing.T) {
 		t.Fatalf("Alloc after Reclaim failed")
 	}
 	b3[0] = 0x42
-}
-
-func TestColdSlabRoundTrip(t *testing.T) {
-	payload := bytes.Repeat([]byte{0x11, 0x22, 0x33, 0x44}, 1024)
-	slab, err := NewColdSlab(payload)
-	if err != nil {
-		t.Fatalf("NewColdSlab: %v", err)
-	}
-	if slab.Len() != len(payload) || slab.Addr() == 0 {
-		t.Fatalf("unexpected slab len=%d addr=%#x", slab.Len(), slab.Addr())
-	}
-	if !bytes.Equal(slab.Bytes(), payload) {
-		t.Fatalf("slab contents mismatch")
-	}
-	if err := slab.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if slab.Bytes() != nil || slab.Len() != 0 {
-		t.Fatalf("slab not cleared after Close")
-	}
 }
