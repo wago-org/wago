@@ -39,3 +39,22 @@ python3 scripts/compilemem/experiments/exact-main-image/compare.py \
 The comparator fails on an input hash mismatch or any image mismatch and
 records per-input results. Coordinate intensive builds and capture with the
 shared host lock in `/Users/work/LOCK.md`.
+
+## Function-entry metadata comparison
+
+`entries.go.txt` fingerprints a deterministic JSON encoding of `Entry`,
+`InternalEntry` (including its packed prepared-entry flags), local function
+signatures, function exports and imported-function count. The same source was
+built from exact main `266b67c7b947b363c04802c3500a10646dd22984` and branch
+`b5684963d`, using Go 1.27.1 on Darwin ARM64. Set the link variable
+`main.boundsMode` to `explicit` for the explicit-bounds build; leave it empty
+for the default build. The existing `compare.py` compares its hash and encoded
+length in the same way as the image probe.
+
+All 352 comparisons matched: 173 locally reconstructed workload IDs and three
+stress inputs, in both bounds modes. Artifact hashes were checked. The
+receipt is `/tmp/wago-entry-main-branch-176.json`; builds and comparison held
+the shared host lock separately. These are selected fields, not a complete
+metadata comparison, and matching them does not prove execution timing parity.
+The reconstructed inputs are not proven identical to the historical report's
+sealed bundle.
