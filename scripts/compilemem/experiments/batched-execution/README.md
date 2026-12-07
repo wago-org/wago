@@ -83,3 +83,69 @@ The captures and audits are `/tmp/wago-batched-stateless-104/`,
 `/tmp/wago-batched-stateless-outliers/`, `/tmp/wago-batched-stateless-control/`
 and `/tmp/wago-batched-stateless-deep/`. Each independent timing capture held
 the shared host lock.
+
+## Single-instance process lifecycle
+
+`runner.py` also records `process_wall_ns` around the complete adapter process.
+For `first-call` with one sample this includes process startup, protocol and
+JSON handling, input loading and hashing, compilation, instantiation, the first
+call, oracle checking and cleanup. It is a whole-harness wall time, not pure
+compiler time or just the timed call. Do not compare its RSS with compile-only
+RSS: this process instantiates and runs the guest.
+
+The harness version used below ordinarily instantiates in `setup` and then
+again for the first-call sample. `one-instance-overlay.py` generates a Go
+build overlay that replaces the first setup with compilation only; the first
+sample creates and initializes one instance. It asserts the source matches the
+expected version. Build both compared adapters from the same harness source and
+same overlay, changing only their Wago module replacement. The overlay is a
+measurement variant, not a change to wasmbench's regular first-call scenario.
+It does not qualify command, vector or trap-specific paths.
+
+```sh
+python3 scripts/compilemem/experiments/batched-execution/one-instance-overlay.py \
+  /path/to/wasmbench/adapters/wago /tmp/wago-one-instance-overlay
+# Build both adapters with -overlay /tmp/wago-one-instance-overlay/overlay.json,
+# using separate go.mod replacements for exact main and the candidate.
+python3 /Users/work/benchmark-lock.py --wait --planned-minutes 10 \
+  --owner 'wago: single instance lifecycle comparison' -- \
+  python3 scripts/compilemem/experiments/batched-execution/runner.py \
+  --root /tmp/wago-reconstructed-materialized --out /tmp/wago-lifecycle \
+  --scenario first-call --samples 1 --launches 12 \
+  --baseline-binary /path/to/main-adapter --candidate-binary /path/to/branch-adapter
+python3 scripts/compilemem/experiments/reconstructed-173/verify-oracles.py /tmp/wago-lifecycle
+python3 scripts/compilemem/experiments/batched-execution/summarize-process-wall.py /tmp/wago-lifecycle
+```
+
+The wall summary verifies receipt identities and sample verification, uses the
+median paired log ratio per workload, and reports arithmetic and geometric
+means of workload ratios. Run the separate oracle verifier as well. Workload
+IDs and artifacts are local reconstructions, not the sealed historical bundle.
+
+On Darwin ARM64 and standard Go 1.27.1, exact main
+`266b67c7b947b363c04802c3500a10646dd22984` and branch production source at
+`ea1f1e403` used the same single-instance adapter source and one worker. Twelve
+alternating fresh-process pairs for each of 173 reconstructed contracts passed
+all oracles; no first-call sample had zero duration. The process-wall workload
+ratios averaged 0.9939 geometrically and 0.9941 arithmetically. Mean workload
+median walls were 7.138 ms and 7.082 ms. These include all harness overhead,
+not only Wago, and individual workload ratios were noisy. The VM and desktop
+processes were active. Raw receipts and summary are
+`/tmp/wago-single-instance-e2e-173/` and
+`/tmp/wago-single-instance-e2e-173-summary.json` while available.
+
+A separate current-branch steady screen used the ordinary adapter and all 104
+eligible stateless workloads: 12 paired launches, ten samples, a one-millisecond
+batch target and 4,096-operation cap. All 24,960 measured samples were nonzero,
+with a median duration of 605 microseconds, and all oracles passed. Arithmetic
+and geometric means of workload paired ratios were 1.0022 and 1.0021. Three
+initial slower cases were repeated for 60 pairs; point-in-polygon remained at
+1.0080 [1.0016, 1.0156]. A separate 120-pair, 30-sample repeat with a two-ms
+target gave 0.9968 [0.9901, 1.0030]. A same-main control measured 0.9980
+[0.9924, 1.0034] on point-in-polygon. Intervals are exploratory and not adjusted
+for multiple comparisons. This is not full execution parity: stateful workloads
+are excluded, host activity remains, and the historical bundle is unverified.
+Raw receipts and audits are `/tmp/wago-current-stateless-104/`,
+`/tmp/wago-current-stateless-outliers/`, `/tmp/wago-current-stateless-self/`,
+and `/tmp/wago-current-stateless-geo-repeat/` while available. Each measurement
+batch held the shared host lock.

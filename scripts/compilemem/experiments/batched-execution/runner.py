@@ -135,6 +135,7 @@ def trial(role, workload, launch):
         },
         {"version": 1, "id": 3, "method": "close"},
     ]
+    wall_start = time.monotonic_ns()
     result = subprocess.run(
         ["/usr/bin/time", "-l", str(binaries[role])],
         input="".join(json.dumps(request) + "\n" for request in requests),
@@ -143,6 +144,7 @@ def trial(role, workload, launch):
         env=dict(os.environ, GOMAXPROCS="1", **role_env[role]),
         timeout=60,
     )
+    process_wall_ns = time.monotonic_ns() - wall_start
     responses = [json.loads(line) for line in result.stdout.splitlines()]
     if result.returncode or len(responses) != 3 or any(response["status"] != "ok" for response in responses):
         raise RuntimeError((role, workload["id"], launch, result.returncode, result.stderr, responses))
@@ -154,6 +156,7 @@ def trial(role, workload, launch):
         "role": role,
         "workload": workload["id"],
         "launch": launch,
+        "process_wall_ns": process_wall_ns,
         "mean_ns": statistics.mean(values),
         "median_ns": statistics.median(values),
         "responses": responses,
