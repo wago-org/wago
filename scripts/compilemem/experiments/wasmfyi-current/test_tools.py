@@ -56,5 +56,50 @@ class CorpusToolsTest(unittest.TestCase):
             self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
 
 
+    def test_official_lifecycle_requires_complete_receipts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            for name in ("official-e2e.py", "summarize-official-e2e.py"):
+                shutil.copy(HERE / name, root / name)
+            artifact = b"\x00asm\x01\x00\x00\x00"
+            path = root / "test.wasm"
+            path.write_bytes(artifact)
+            digest = hashlib.sha256(artifact).hexdigest()
+            contract = {"id": "test/run", "sha256": digest, "imports": "none",
+                        "export": "run", "args": [], "expected": ["9"]}
+            manifest = {"count": 1, "workloads": [contract]}
+            raw = json.dumps(manifest).encode()
+            (root / "source-manifest.json").write_bytes(raw)
+            (root / "manifest.json").write_text(json.dumps([
+                {"id": contract["id"], "sha256": digest, "artifact": str(path)}]))
+            adapter = root / "adapter.py"
+            adapter.write_text("""#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req['op']
+    response = {'ok': True}
+    if op == 'compile': response.update(module_id='m', time_ns=1)
+    if op == 'instantiate': response.update(instance_id='i', time_ns=1)
+    if op == 'call': response.update(results=['9'], first_ns=1)
+    print(json.dumps(response), flush=True)
+    if op == 'quit': break
+""")
+            adapter.chmod(0o755)
+            output = root / "capture.jsonl"
+            run = [sys.executable, str(root / "official-e2e.py"), "--corpus", str(root),
+                   "--baseline", str(adapter), "--candidate", str(adapter),
+                   "--output", str(output), "--pairs", "2"]
+            result = subprocess.run(run, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summarize = [sys.executable, str(root / "summarize-official-e2e.py"), str(output)]
+            result = subprocess.run(summarize, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["workloads"], 1)
+            lines = output.read_text().splitlines()
+            output.write_text("\n".join(lines[:-1]) + "\n")
+            self.assertNotEqual(subprocess.run(summarize, capture_output=True).returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

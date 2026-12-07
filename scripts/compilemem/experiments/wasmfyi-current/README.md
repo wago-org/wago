@@ -63,3 +63,34 @@ audit are `/tmp/wago-wasmfyi-current-compile-163.jsonl`,
 `/tmp/wago-wasmfyi-current-compile-163-summary.json`, and
 `/tmp/wago-wasmfyi-current-compile-audit.txt` while available. The shared
 host lock covered the timing batch.
+
+## Oracle and lifecycle checks
+
+The wasmbench adapter variant passed all 163 exact result oracles for both
+main and branch. A separate image comparison found no mismatches across all
+326 default- and explicit-bounds native images. These checks do not establish
+metadata or execution-time parity.
+
+Twelve fresh-process pairs per contract using that single-instance adapter
+also passed all oracles. Whole-process wall ratios were 0.9966 geometric and
+0.9969 arithmetic; mean workload-median walls were 6.294 ms on main and
+6.260 ms on the branch. This includes startup and harness overhead, so it is
+not the wasm.fyi CLI's own end-to-end timing. Machine activity and 12-pair
+sampling limit precision. Receipts, image comparison, and summary are
+`/tmp/wago-wasmfyi-current-oracles-163/`,
+`/tmp/wago-wasmfyi-current-image-parity.json`,
+`/tmp/wago-wasmfyi-current-e2e-163/`, and
+`/tmp/wago-wasmfyi-current-e2e-163-summary.json` while available.
+
+`official-e2e.py` compares two builds of the unmodified wasm.fyi Wago adapter
+using its native JSON protocol and one fresh process per role and pair. It
+starts its timer after process creation, then sends compile, instantiate and
+one-call requests and checks the exact result before stopping the timer. This
+follows the wasm.fyi CLI's one-sample lifecycle boundary, including adapter
+startup that continues after process creation, input reading, protocol
+roundtrips and verification. It is not compile-only time or RSS. Build the
+same adapter source with separate Wago module replacements; use the shared
+host lock to build and run. `summarize-official-e2e.py` checks corpus identity,
+all expected results and complete role/pair receipts before computing median
+paired workload ratios. Run `python3 test_tools.py` for synthetic success and
+corruption checks of the benchmark tools.
