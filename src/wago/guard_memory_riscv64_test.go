@@ -77,7 +77,7 @@ func TestRV64GuardBoundsCodeSize(t *testing.T) {
 	source := rv64GuardStoreModule(false)
 	var sizes [2]int
 	for i, mode := range []BoundsCheckMode{BoundsChecksExplicit, BoundsChecksSignalsBased} {
-		c, err := Compile(compatibilityDefaultConfig().WithBoundsChecks(mode), source)
+		c, err := Compile(compatibilityDefaultConfig().WithBoundsChecks(mode).WithLazyCompilation(false), source)
 		if err != nil {
 			t.Fatal(err)
 		}
