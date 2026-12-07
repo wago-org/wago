@@ -70,3 +70,10 @@ measure execution performance or metadata parity. The exact requested compile
 and RSS reductions remain unmet. Raw samples and summary are
 `/tmp/wago-loop-recipe-source-v-main-173.jsonl` and
 `/tmp/wago-loop-recipe-source-v-main-173-summary.json` while available.
+
+The repository-wide `go test ./...` suite subsequently passed on Darwin ARM64
+with standard Go 1.25.8, including the TinyGo standalone build matrix. The
+shared host lock covered the run. Its full output is
+`/tmp/wago-loop-facts-full-go125-tests.log` while available. This is a local
+suite result for that toolchain, not a cross-platform or execution-performance
+qualification.
