@@ -19,9 +19,51 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	encoder "github.com/wago-org/wago/src/core/encoder/arm64"
 	rt "github.com/wago-org/wago/src/core/runtime"
+	"github.com/wago-org/wago/tests/support/wasmtest"
 )
 
 var workerResetNames = []string{"tiny", "large", "branches", "float", "simd", "memory", "divide", "call", "locals", "control", "large-scalar"}
+
+func TestBranchTableScratchRetention(t *testing.T) {
+	makeBody := func(labels int) []byte {
+		body := []byte{0, 0x02, 0x40, 0x20, 0, 0x0e}
+		body = append(body, wasmtest.ULEB(uint32(labels))...)
+		body = append(body, make([]byte, labels+1)...)
+		return append(body, 0x0b, 0x0b)
+	}
+	small, medium, large := makeBody(8), makeBody(20000), makeBody(70000)
+	params := []wasm.ValType{wasm.I32}
+	m := modFuncs(t, funcDef{params: params, body: small}, funcDef{params: params, body: medium}, funcDef{params: params, body: large})
+	policy := currentCodegenPolicy()
+	hints, sidecar, _, err := computeModuleHintsWithPolicy(m, 0, 0, policy, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &workerResetContext{m, hints, sidecar, policy, buildModuleTypeCache(m, len(small)+len(medium)+len(large))}
+	sc := c.worker()
+	defer workerResetClose(sc)
+	if _, err := c.compile(sc, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if cap(sc.tmpLabels) < 8 {
+		t.Fatal("ordinary branch table did not retain scratch")
+	}
+	_, nodeLimit, _ := parallelOperandLimits(4, false)
+	sc.nodeRetainedLimit = uint32(nodeLimit)
+	if _, err := c.compile(sc, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	if sc.tmpLabels != nil {
+		t.Fatalf("parallel worker retained %d labels", cap(sc.tmpLabels))
+	}
+	sc.nodeRetainedLimit = 0
+	if _, err := c.compile(sc, 2, false); err != nil {
+		t.Fatal(err)
+	}
+	if sc.tmpLabels != nil {
+		t.Fatalf("serial worker retained %d labels", cap(sc.tmpLabels))
+	}
+}
 
 type workerResetContext struct {
 	m       *wasm.Module

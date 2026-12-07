@@ -5116,3 +5116,38 @@ builds because TinyGo 0.41.1 accepts Go versions only through 1.26. Both runs
 used the shared host lock. Logs are `/tmp/wago-current-control-cap-full-go125.log`
 and `/tmp/wago-current-control-cap-full-suite.log`.
 
+## Transient and branch-table scratch retention
+
+A prototype summed the capacities of the ARM64 worker's flat temporary vectors
+after every function attempt and dropped them together over a per-worker share.
+It also cleared interval aliases and linked control owners, and tracked
+function-boundary vector capacity separately from maps, nested pools and
+in-function peaks. Focused diagnostics confirmed that a 70,000-entry branch
+table released its 280,000-byte label vector. Two fresh-process screens on
+the 173 reconstructed IDs, with 15 and 30 pairs respectively, measured
+candidate/control compile geometric ratios 1.0148 and 1.0076, and RSS ratios
+1.0019 and 1.0019. A 20-pair synthetic large-table-followed-by-memory screen
+gave 1.0141 compile and 1.0033 RSS. Native sizes matched. The aggregate
+prototype was discarded: the per-function accounting added cost without a
+measured peak-RSS improvement. Patch and samples are
+`/tmp/wago-transient-budget.patch`, `/tmp/wago-transient-budget{,-repeat}-173.jsonl`,
+and `/tmp/wago-transient-budget-stress.jsonl`.
+
+A narrower implementation drops only oversized branch-table label backing when
+that instruction completes, using one quarter of the worker's operand budget
+as its retention limit. Ordinary tables retain their backing; active tables may
+exceed the limit. This is not a cap on all transient scratch. A 30-pair screen
+of the same synthetic fixture gave candidate/control ratios 1.0217 compile and
+0.9992 peak RSS; a 15-pair ordinary-cohort screen gave 1.0023 and 1.0007.
+Neither screen demonstrates a speed or peak-RSS improvement. The fixture is
+reproduced with `scripts/compilemem/experiments/control-retention/generate_branch_table.py`.
+Backend, public runtime and register-check suites passed; focused checks cover
+ordinary, serial-oversized and parallel-share-oversized tables. These screens
+used Go 1.27.1, Darwin ARM64 and one worker. The host was not isolated, and the
+ordinary artifacts are reconstructed. Samples are `/tmp/wago-label-retention-173.jsonl`
+and `/tmp/wago-label-retention-stress.jsonl`. Native image hashes matched exact
+main across the 173 IDs and the synthetic fixture, under both default and
+explicit bounds (348 comparisons); receipt:
+`/tmp/wago-label-retention-image-parity.json`. This is not full metadata or
+execution parity.
+

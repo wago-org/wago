@@ -849,7 +849,13 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 		labels = make([]uint32, 0, labelN)
 	}
 	labels = labels[:labelN]
-	f.scratchState().tmpLabels = labels
+	sc := f.scratchState()
+	sc.tmpLabels = labels
+	if uint64(cap(labels))*4 > sc.retainedNodeLimit()/4 {
+		// Branch-table labels are temporary. A giant table must not pin its
+		// backing for every later function compiled by this worker.
+		defer func() { sc.tmpLabels = nil }()
+	}
 	for i := range labels {
 		if labels[i], err = r.U32(); err != nil {
 			return err
