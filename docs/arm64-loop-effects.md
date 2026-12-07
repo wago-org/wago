@@ -60,6 +60,25 @@ these facts, and the inline-tail trap optimization rejects unknown effects.
 Changing an opcode updates the class, and changing the node depth preserves it.
 The node remains pointer-free and 24 bytes, with no effect side array.
 
+Deferred scalar integer and floating-point memory reads carry a bounds-proof bit
+in the existing operand metadata. The read descriptor always retains the Wasm
+memory-read effect; an unmarked read remains potentially trapping. Explicit
+bounds checks mark a read only after the check is emitted, while guard-backed
+reads stay conservative. Pending-trap materialization, load/store motion,
+discard, and inline-tail planning now consult that per-read fact. Shared or
+indexed memory remains on the existing eager path.
+
+The bounds bit previously overlapped the register-check build's private
+live-address marker. That diagnostic state now uses a map keyed by stable
+operand IDs and is cleared when its lifetime observer ends; ordinary builds
+retain no such map. Detached operands stay tracked until consumed. The ARM64
+backend and public runtime suites, register-check and codegen-statistics
+configurations passed, and all 326 local native images matched the preceding
+branch in default and explicit bounds modes. This checks image parity, not
+execution timing. TinyGo 0.41.1 with Go 1.25.8 also built the Linux ARM64
+compile caller and compiled tiny-add and the signed-constant/trap fixture;
+those smoke checks do not execute the guest.
+
 The ARM64 backend and public runtime suites, register-check and
 codegen-statistics configurations, and focused no-sign-extension tests passed.
 The test covers all 256 opcode values and opcode/depth mutation. All 326 native
