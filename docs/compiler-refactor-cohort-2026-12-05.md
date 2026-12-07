@@ -5456,3 +5456,26 @@ were not qualified. This did not demonstrate a gain and was discarded. Raw
 samples and summary are `/tmp/wago-loop-weight-table-163.jsonl` and
 `/tmp/wago-loop-weight-table-163-summary.json` while available.
 
+## Binary lowering opcode cache
+
+Commit `20c48fcbb9a182cf06738e80d1a460d38e928b3f` reads the parent binary
+operation once during ARM64 lowering. Existing selectors retain their order;
+successful selectors return, and failed selectors must leave the parent's
+operation intact. A diagnostic overlay checked that invariant at each cached
+use while running the backend and public runtime suites and compiling all 163
+local artifacts. This does not prove it for every possible input.
+
+The normal, register-check and codegen-statistics backend suites and public
+runtime suite passed. Two 30- and 60-pair overlay screens gave candidate/current
+compile geometric ratios of 0.9973 and 0.9951 with RSS ratios of 1.0000 and
+1.0001. A separate 60-pair screen of the committed production build measured
+0.9951 compile and 0.9999 peak RSS. All native byte counts matched, and the
+production build matched all 326 default and explicit bounds native images.
+The local snapshot, Go 1.27.1 Darwin ARM64, `GOMAXPROCS=1`, one worker and
+shared host lock were used. Background activity and host binary layout limit
+precision; exact image equality does not establish execution timing or metadata
+parity. TinyGo and every feature profile were not requalified. Raw capture,
+summary and image receipt are `/tmp/wago-binary-cache-production-163.jsonl`,
+`/tmp/wago-binary-cache-production-163-summary.json`, and
+`/tmp/wago-binary-production-image-parity-163.json` while available.
+
