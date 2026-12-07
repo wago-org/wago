@@ -76,3 +76,26 @@ this noisy capture does not resolve small process-wall differences. The host
 lock covered the capture. Raw samples and host audit are
 `/tmp/wago-main-branch-wall-173.jsonl` and
 `/tmp/wago-main-branch-wall-audit.txt`.
+
+## Main and branch executable-text snapshots
+
+`main-branch-vmmap.py` used the same `vmmap.go.txt` caller built from exact
+main `266b67c7b947b363c04802c3500a10646dd22984` and branch production source
+`ad8e51742`. Each input hash was checked. One live snapshot per revision,
+workload and phase on Darwin ARM64 showed the following resident KiB in each
+executable's own `__TEXT` mapping:
+
+| Workload | Main before / after compile | Branch before / after compile |
+| --- | ---: | ---: |
+| Tiny add | 1,808 / 2,976 | 1,808 / 2,592 |
+| CoreMark | 1,792 / 3,328 | 1,808 / 2,848 |
+| PCRE2 | 1,792 / 3,328 | 1,808 / 2,784 |
+
+These are single snapshots in separate processes, include shared file-backed
+residency, and are not peak RSS or a causal attribution. The branch executable
+mapping was 5,520 KiB versus 5,440 KiB for main. The lower post-compile text
+residency is consistent with the separate peak-RSS comparison and motivates
+further locality work; it does not by itself prove the cause of the difference
+or quantify a savings ceiling. The shared host lock covered build and capture.
+Snapshots are `/tmp/wago-main-branch-vmmap-*.txt`. The script's binary,
+manifest and output paths are local and must be adjusted for another checkout.
