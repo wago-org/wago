@@ -5245,3 +5245,32 @@ artifact identity were not established. Captures and audit are
 `/tmp/wago-decoded-bounds-explicit-173.jsonl`,
 `/tmp/wago-decoded-bounds-explicit-audit.txt`, and
 `/tmp/wago-decoded-bounds-image-parity.json` while available.
+
+## Local-address proof hint handoff (discarded)
+
+A serial ARM64 prototype fed the local-address proof from the decoded hint walk
+and retained at most 128 function summaries in a charged sidecar. Guard-page,
+parallel-hint, unsupported and oversized cases retained the original scan.
+An initial worker diagnostic caught a necessary inlining fallback: the
+backend can add locals after the hint walk, so a proof for the original local
+set cannot describe the expanded one. After requiring the original and final
+local counts to match, the backend, public runtime, and combined register-check
+and codegen-stats suites passed. The serial-only sidecar makes scratch totals
+differ from parallel scans; the diagnostic comparison was adjusted in the
+prototype to permit that storage difference. All 346 default and explicit
+bounds native-image hashes matched the preceding branch in an earlier build;
+that check preceded the final local-count guard and is not a qualification of
+all inlining or malformed-input cases.
+
+Fifteen alternating fresh-process pairs per reconstructed workload, Go 1.27.1
+on Darwin ARM64 and one worker, measured candidate/control geometric compile
+and peak RSS ratios of 1.0063 and 1.0078 under explicit bounds, and 1.0057 and
+1.0118 with default bounds. Native byte counts matched. Background activity and
+binary layout limit precision. Neither screen supports a compile improvement,
+and default mode should not incur bookkeeping for an explicit-bounds proof,
+so the handoff was discarded. It did not qualify execution timing, metadata,
+TinyGo or all feature profiles. The shared host lock covered tests and captures;
+prototype and samples are `/tmp/wago-bounds-handoff.patch`,
+`/tmp/wago-bounds-handoff-{explicit,default}-173.jsonl`, and
+`/tmp/wago-bounds-handoff-image-parity.json` while available. The inputs are
+locally reconstructed and not proven identical to the historical sealed corpus.
