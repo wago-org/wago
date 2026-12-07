@@ -209,16 +209,6 @@ func (a *Asm) LslImm64(rd, rn Reg, sh uint8) { a.LslImm(rd, rn, sh, false) }
 func (a *Asm) LsrImm32(rd, rn Reg, sh uint8) { a.LsrImm(rd, rn, sh, true) }
 func (a *Asm) AsrImm64(rd, rn Reg, sh uint8) { a.AsrImm(rd, rn, sh, false) }
 
-// Ubfx extracts width bits starting at lsb, zero-extending into rd.
-func (a *Asm) Ubfx(rd, rn Reg, lsb, width uint8, w bool) {
-	a.bfm(0x53000000, 0xD3400000, rd, rn, uint32(lsb), uint32(lsb+width-1), w)
-}
-
-// Sbfx extracts width bits starting at lsb, sign-extending into rd.
-func (a *Asm) Sbfx(rd, rn Reg, lsb, width uint8, w bool) {
-	a.bfm(0x13000000, 0x93400000, rd, rn, uint32(lsb), uint32(lsb+width-1), w)
-}
-
 // RorImm is ROR rd, rn, #sh, encoded as EXTR rd, rn, rn, #sh.
 func (a *Asm) RorImm(rd, rn Reg, sh uint8, w bool) {
 	a.word(wbase(w, 0x13800000, 0x93C00000) | r(rn)<<16 | (uint32(sh)&0x3F)<<10 | r(rn)<<5 | r(rd))
