@@ -5442,3 +5442,17 @@ host lock covered the capture; raw receipts and audit are
 `/tmp/wago-micro-steady-163.jsonl` and `/tmp/wago-micro-steady-audit.txt`
 while available.
 
+## Loop-weight lookup screen (discarded)
+
+An ARM64 overlay replaced repeated multiplication in the loop hotness weight
+helper with a bounded table. Backend and public runtime tests passed, including
+negative, zero, each supported depth and over-limit depth. Thirty alternating
+fresh-process pairs for each local 163-contract workload on Go 1.27.1 Darwin
+ARM64, `GOMAXPROCS=1` and one worker, measured candidate/current geometric
+ratios of 1.0099 compile and 1.0047 peak RSS, with matching native byte counts.
+The shared lock covered the test and capture; the host was not isolated.
+Exact native images, metadata, execution timing, TinyGo and every build profile
+were not qualified. This did not demonstrate a gain and was discarded. Raw
+samples and summary are `/tmp/wago-loop-weight-table-163.jsonl` and
+`/tmp/wago-loop-weight-table-163-summary.json` while available.
+
