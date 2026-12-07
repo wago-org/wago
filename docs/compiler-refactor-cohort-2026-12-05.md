@@ -4875,3 +4875,20 @@ out gains from reducing allocations, clearing, write barriers, or larger-module
 work. The shared host lock covered the capture; raw samples and host audit are
 `/tmp/wago-gc-off-173.jsonl` and `/tmp/wago-gc-off-audit.txt`.
 
+## Fused module SIMD summary (discarded)
+
+The serial hint builder was tested with module SIMD presence accumulated while
+each existing function hint was stored, eliminating its later pass over the
+function summaries. The parallel path retained its own summary walk. ARM64
+backend and Wasm compiler tests passed. In independent 15- and 30-pair
+fresh-process captures over the 173 locally reconstructed IDs, compile
+geometric ratios against current production were 0.9924 and 0.9963; peak-RSS
+ratios were 1.0054 and 1.0051. Native sizes matched; byte images, execution,
+and all feature profiles were not requalified. Host activity and executable
+layout can affect these small movements. The change was discarded because it
+did not improve both target metrics. The shared lock covered tests, build and
+each capture. Samples and audits are `/tmp/wago-simd-summary-fused-173.jsonl`,
+`/tmp/wago-simd-summary-repeat-173.jsonl`,
+`/tmp/wago-simd-summary-fused-audit.txt`, and
+`/tmp/wago-simd-summary-repeat-audit.txt`.
+
