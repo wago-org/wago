@@ -41,6 +41,8 @@ type LazyCompiler struct {
 	compiled            []atomic.Uint32
 	entry               []int
 	internalEntry       []int
+	hostAdapters        []bool
+	hostAdaptersReady   bool
 	compiledCount       atomic.Int32
 	requiresLSE         atomic.Bool
 	tableTargetsQueued  bool
@@ -273,6 +275,19 @@ func (lc *LazyCompiler) EnsureReachable(roots ...int) (int, error) {
 		lc.moduleTypes = buildModuleTypeCache(lc.m, lc.totalBodyBytes)
 		lc.moduleTypesReady = true
 	}
+	if !lc.hostAdaptersReady {
+		ha, err := shared.HostAdapterSet(lc.m)
+		if err != nil {
+			return 0, fmt.Errorf("arm64: lazy host adapter analysis: %w", err)
+		}
+		lc.hostAdapters = ha
+		lc.hostAdaptersReady = true
+	}
+	for _, r := range roots {
+		if r >= 0 && r < len(lc.hostAdapters) {
+			lc.hostAdapters[r] = true
+		}
+	}
 
 	batch := lc.collectReachableUncompiledLocked(roots)
 	if len(batch) == 0 {
@@ -490,9 +505,14 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		}
 		sc.reserveLocalScratch(nLocals + 16)
 
+		moduleHasTailCall := lc.analysis != nil && lc.analysis.ValidFor(lc.m) && lc.analysis.Flags()&wasm.ValidatedFuncHasTailCall != 0
+		needAdapter := true
+		if fIdx >= 0 && fIdx < len(lc.hostAdapters) {
+			needAdapter = lc.hostAdapters[fIdx] || lc.tableTargetsQueued || moduleHasTailCall
+		}
 		fnCode, rl, internalOff, err := compileFunc(
 			lc.m, lc.opts.Codegen.Module.GCTypeLayouts, fIdx,
-			true, // retain host adapter so both host and internal calls work seamlessly
+			needAdapter,
 			lc.guardMode, lc.boundsFacts, lc.opts.Interruptible,
 			nil, // no module-global pins in lazy mode so functions compile independently
 			&h, lc.immutableTable,
