@@ -1,0 +1,4158 @@
+{
+  "schema": 2,
+  "wasm_version": "1.0",
+  "mvp_validated": true,
+  "generated_at": "2026-12-07T02:38:44.471Z",
+  "count": 163,
+  "total_bytes": 167860,
+  "categories": [
+    "3D & rendering",
+    "Audio",
+    "Bioinformatics",
+    "Call latency",
+    "Calls & memory",
+    "Compilers & development tools",
+    "Compression",
+    "Computer vision",
+    "Databases & analytics",
+    "Documents & layout",
+    "Files & directories",
+    "Finance & quant",
+    "Games & physics",
+    "Geospatial",
+    "Graphics & images",
+    "Hardware design",
+    "Hashing & cryptography",
+    "Image editing",
+    "Integer & graph algorithms",
+    "JSON & serialization",
+    "Language runtimes",
+    "Linear algebra",
+    "Machine learning",
+    "Networking & protocols",
+    "Numerical arithmetic",
+    "Optimization & scheduling",
+    "Search & indexing",
+    "Signal processing & DSP",
+    "Statistics",
+    "Stencils",
+    "Text & parsing",
+    "Video processing",
+    "Web & browser engines"
+  ],
+  "workloads": [
+    {
+      "id": "kernels/image-blur",
+      "name": "image-blur",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Image editing",
+      "description": "3×3 Gaussian blur with clamped image borders",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/image-blur.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=1",
+      "export": "benchmark",
+      "args": [
+        192
+      ],
+      "expected": [
+        "3893430917"
+      ],
+      "work_unit": "pixels",
+      "units_per_invocation": 36864,
+      "license": "MIT",
+      "bytes": 871,
+      "sha256": "1461cf2745707540a93a6e8a40462b12f4bed25cf929be35597ea43e53542dcd"
+    },
+    {
+      "id": "kernels/image-resize",
+      "name": "image-resize",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Image editing",
+      "description": "Bilinear image downsampling at pixel centers",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/image-resize.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=2",
+      "export": "benchmark",
+      "args": [
+        192
+      ],
+      "expected": [
+        "4194833873"
+      ],
+      "work_unit": "output_pixels",
+      "units_per_invocation": 9216,
+      "license": "MIT",
+      "bytes": 630,
+      "sha256": "7e59634a686a644f00fcac585ce7ade7aa4061c8d8349dbb3d96514c69182a59"
+    },
+    {
+      "id": "kernels/image-composite",
+      "name": "image-composite",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Image editing",
+      "description": "Alpha compositing and clamped color adjustment",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/image-composite.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=3",
+      "export": "benchmark",
+      "args": [
+        192
+      ],
+      "expected": [
+        "70197008"
+      ],
+      "work_unit": "pixels",
+      "units_per_invocation": 36864,
+      "license": "MIT",
+      "bytes": 463,
+      "sha256": "c8984d778969c130a5bbc6dbf3cb921ab67adf91385f14f49b22c0657728a0fe"
+    },
+    {
+      "id": "kernels/vision-sobel",
+      "name": "vision-sobel",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Computer vision",
+      "description": "Sobel horizontal/vertical edges and gradient magnitude",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/vision-sobel.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=4",
+      "export": "benchmark",
+      "args": [
+        192
+      ],
+      "expected": [
+        "2897459629"
+      ],
+      "work_unit": "interior_pixels",
+      "units_per_invocation": 36100,
+      "license": "MIT",
+      "bytes": 521,
+      "sha256": "7cfe928bc8cc1e5914d01d6c67d6affec46ff3c31f9c409201b609f0fc2532e7"
+    },
+    {
+      "id": "kernels/video-motion",
+      "name": "video-motion",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Video processing",
+      "description": "8×8 block motion estimation over a 5×5 displacement search",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/video-motion.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=5",
+      "export": "benchmark",
+      "args": [
+        192
+      ],
+      "expected": [
+        "3546805851"
+      ],
+      "work_unit": "blocks",
+      "units_per_invocation": 529,
+      "license": "MIT",
+      "bytes": 947,
+      "sha256": "b84ad9a9ac36834611c1e4e6e8af58b7ca90165852b9bd9361ad7a728292eddf"
+    },
+    {
+      "id": "kernels/mesh-skinning",
+      "name": "mesh-skinning",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "3D & rendering",
+      "description": "Fixed-point skeletal skinning with four bone influences and 3×4 matrices",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/mesh-skinning.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=6",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "3549135095"
+      ],
+      "work_unit": "vertices",
+      "units_per_invocation": 4096,
+      "license": "MIT",
+      "bytes": 537,
+      "sha256": "1b59b36c3dc25d40aaf1d0ea54b5c96f6bac15ecf9feace7f33b0584804f36da"
+    },
+    {
+      "id": "kernels/triangle-raster",
+      "name": "triangle-raster",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "3D & rendering",
+      "description": "CPU triangle coverage rasterization into a 128×128 depth buffer",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/triangle-raster.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=7",
+      "export": "benchmark",
+      "args": [
+        512
+      ],
+      "expected": [
+        "1135284062"
+      ],
+      "work_unit": "triangles",
+      "units_per_invocation": 512,
+      "license": "MIT",
+      "bytes": 569,
+      "sha256": "45f21d1ffa1b4aa83a628186d22896c39707d24a3ad7690aba7fa119a926819f"
+    },
+    {
+      "id": "kernels/particle-physics",
+      "name": "particle-physics",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Games & physics",
+      "description": "64 simulation steps of particle integration, gravity and reflecting wall collisions",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/particle-physics.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=8",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "1090096643"
+      ],
+      "work_unit": "particle_steps",
+      "units_per_invocation": 262144,
+      "license": "MIT",
+      "bytes": 458,
+      "sha256": "03198bba53dc326b7fa69c4632d206291f04dfc63b72fe019250eba6704a2ad9"
+    },
+    {
+      "id": "kernels/ml-inference",
+      "name": "ml-inference",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Machine learning",
+      "description": "Int8 dense inference: 64 input channels, 32 outputs, ReLU activation",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/ml-inference.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=9",
+      "export": "benchmark",
+      "args": [
+        16
+      ],
+      "expected": [
+        "2121291528"
+      ],
+      "work_unit": "multiply_accumulates",
+      "units_per_invocation": 32768,
+      "license": "MIT",
+      "bytes": 505,
+      "sha256": "71563da19336d6f7dcd0170bcf32b874abc99382965fd5856ea17f6406b96f3a"
+    },
+    {
+      "id": "kernels/audio-fir",
+      "name": "audio-fir",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Audio",
+      "description": "32-tap fixed-point FIR audio filtering",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/audio-fir.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=10",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "1949460860"
+      ],
+      "work_unit": "samples",
+      "units_per_invocation": 4096,
+      "license": "MIT",
+      "bytes": 1611,
+      "sha256": "47368c2174ec16ab7e49e298b5f5b60616196a854fd80450cdd07ac0c9e7399c"
+    },
+    {
+      "id": "kernels/columnar-query",
+      "name": "columnar-query",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Databases & analytics",
+      "description": "Columnar range filter with grouped SUM and COUNT over 256 keys",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/columnar-query.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=11",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "292501697"
+      ],
+      "work_unit": "rows",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 412,
+      "sha256": "9734efa50e11b3f66c53bec750ad502383f235170001b673a97943284ef6e107"
+    },
+    {
+      "id": "kernels/map-point-segment",
+      "name": "map-point-segment",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Geospatial",
+      "description": "Map geometry classification by exact squared distance to a finite line segment",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/map-point-segment.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=12",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "961886331"
+      ],
+      "work_unit": "points",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 309,
+      "sha256": "d45391871d44aa77f29a80925c67e4e6fafb95147e85022776e075eb1ed2a4ad"
+    },
+    {
+      "id": "kernels/document-layout",
+      "name": "document-layout",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Documents & layout",
+      "description": "Proportional glyph advances and greedy word line breaking into 640-unit lines",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/document-layout.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=13",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "3467107960"
+      ],
+      "work_unit": "words",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 457,
+      "sha256": "cc4b73297c2632bdd4d26654e31ff14af03bb776fc32eb0bb50d27fa4d178cb6"
+    },
+    {
+      "id": "kernels/grid-pathfinding",
+      "name": "grid-pathfinding",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Games & physics",
+      "description": "Four-neighbor breadth-first shortest paths over a seeded obstacle grid",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/grid-pathfinding.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=14",
+      "export": "benchmark",
+      "args": [
+        96
+      ],
+      "expected": [
+        "188870306"
+      ],
+      "work_unit": "cells",
+      "units_per_invocation": 9216,
+      "license": "MIT",
+      "bytes": 1067,
+      "sha256": "7ee5dc63a6992516ddb1bbdfbdb818a7e91d273b92b3567e235da3ff5e2f3c38"
+    },
+    {
+      "id": "kernels/frustum-culling",
+      "name": "frustum-culling",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "3D & rendering",
+      "description": "Orthographic sphere/frustum culling against six clipping planes",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/frustum-culling.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=15",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "1236507853"
+      ],
+      "work_unit": "spheres",
+      "units_per_invocation": 4096,
+      "license": "MIT",
+      "bytes": 330,
+      "sha256": "4ba0ecc74ff833374af96927470dfa9ae8f2ddde7759ea5f3efd5de44c677920"
+    },
+    {
+      "id": "kernels/ray-box",
+      "name": "ray-box",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "3D & rendering",
+      "description": "Fixed-point slab ray/AABB intersection with positive ray directions",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/ray-box.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=16",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "85739125"
+      ],
+      "work_unit": "rays",
+      "units_per_invocation": 4096,
+      "license": "MIT",
+      "bytes": 555,
+      "sha256": "f4499558de77a0dc92c4f271ac693f16e1bd85fa2b89513515fee3582224c1f1"
+    },
+    {
+      "id": "kernels/bezier-tessellation",
+      "name": "bezier-tessellation",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "3D & rendering",
+      "description": "Cubic 3D Bezier tessellation using Bernstein evaluation at 17 samples",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/bezier-tessellation.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=17",
+      "export": "benchmark",
+      "args": [
+        256
+      ],
+      "expected": [
+        "2398655558"
+      ],
+      "work_unit": "curve_samples",
+      "units_per_invocation": 4352,
+      "license": "MIT",
+      "bytes": 749,
+      "sha256": "e5d4e2d30ba88f9f50f1e07b7587c5fdc03734bdfa5922000cb48631a397ea38"
+    },
+    {
+      "id": "kernels/audio-biquad",
+      "name": "audio-biquad",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Audio",
+      "description": "Q8 second-order low-pass IIR biquad with reset filter history",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/audio-biquad.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=18",
+      "export": "benchmark",
+      "args": [
+        8192
+      ],
+      "expected": [
+        "2608287928"
+      ],
+      "work_unit": "samples",
+      "units_per_invocation": 8192,
+      "license": "MIT",
+      "bytes": 235,
+      "sha256": "d0ef219c69b50bd4389448c80c9dfdfd79ddd466d4234d4768d8ab3f63ad6661"
+    },
+    {
+      "id": "kernels/audio-autocorrelation",
+      "name": "audio-autocorrelation",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Audio",
+      "description": "Pitch-analysis autocorrelation over 32 positive sample lags",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/audio-autocorrelation.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=19",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "910808844"
+      ],
+      "work_unit": "sample_pairs",
+      "units_per_invocation": 130544,
+      "license": "MIT",
+      "bytes": 567,
+      "sha256": "10970647e9003eb8ed1912a20b877f74e8a601f1b33774d61dc902c7816f3ce3"
+    },
+    {
+      "id": "kernels/audio-adpcm",
+      "name": "audio-adpcm",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Audio",
+      "description": "Custom adaptive 4-bit differential PCM: saturating predictor and variable quantizer step",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/audio-adpcm.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=20",
+      "export": "benchmark",
+      "args": [
+        8192
+      ],
+      "expected": [
+        "3062729234"
+      ],
+      "work_unit": "samples",
+      "units_per_invocation": 8192,
+      "license": "MIT",
+      "bytes": 285,
+      "sha256": "4bfcd111e7fc92e2a06c09684626d20486a6c88b0abb1f463088598b3d645d05"
+    },
+    {
+      "id": "kernels/compiler-constant-fold",
+      "name": "compiler-constant-fold",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Compilers & development tools",
+      "description": "Constant propagation and folding over a mixed literal/variable expression DAG",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/compiler-constant-fold.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=21",
+      "export": "benchmark",
+      "args": [
+        512
+      ],
+      "expected": [
+        "683184763"
+      ],
+      "work_unit": "ir_nodes",
+      "units_per_invocation": 512,
+      "license": "MIT",
+      "bytes": 589,
+      "sha256": "cdc960b89db3385048b2b7505329b1f426653cd5c497ee5d1d7532d623b9ee60"
+    },
+    {
+      "id": "kernels/compiler-dead-code",
+      "name": "compiler-dead-code",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Compilers & development tools",
+      "description": "Backward reachability elimination of dead nodes in an acyclic IR dependency graph",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/compiler-dead-code.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=22",
+      "export": "benchmark",
+      "args": [
+        2048
+      ],
+      "expected": [
+        "3367823284"
+      ],
+      "work_unit": "ir_nodes",
+      "units_per_invocation": 2048,
+      "license": "MIT",
+      "bytes": 639,
+      "sha256": "215d4d63e6a20e2776566a2a7d3963235cf687da1a9ede05c8ef6b92237e7ee6"
+    },
+    {
+      "id": "kernels/compiler-register-allocation",
+      "name": "compiler-register-allocation",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Compilers & development tools",
+      "description": "Linear-scan register allocation with eight registers and furthest-end spilling",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/compiler-register-allocation.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=23",
+      "export": "benchmark",
+      "args": [
+        2048
+      ],
+      "expected": [
+        "1790173339"
+      ],
+      "work_unit": "live_intervals",
+      "units_per_invocation": 2048,
+      "license": "MIT",
+      "bytes": 1319,
+      "sha256": "9ed8041d42b0aea5ee7568ef9b7516f02d166da3d40860eaa394e2e048d6c436"
+    },
+    {
+      "id": "kernels/compression-rle",
+      "name": "compression-rle",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Compression",
+      "description": "Byte run-length encoding of mixed repeated and noisy input spans",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/compression-rle.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=24",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "1534801090"
+      ],
+      "work_unit": "input_bytes",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 309,
+      "sha256": "8c0d8de4176c48e8cd0fba697eb999319cbbababae99ccb50aa4094ae399f456"
+    },
+    {
+      "id": "kernels/compression-lzw",
+      "name": "compression-lzw",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Compression",
+      "description": "Lempel–Ziv–Welch dictionary compression with 12-bit code-space limit",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/compression-lzw.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=25",
+      "export": "benchmark",
+      "args": [
+        2048
+      ],
+      "expected": [
+        "1530084046"
+      ],
+      "work_unit": "input_bytes",
+      "units_per_invocation": 2048,
+      "license": "MIT",
+      "bytes": 344,
+      "sha256": "cd1ae4acd649d3fb24675a4c8b08f902581929377ebd04da940c86de7eb38a40"
+    },
+    {
+      "id": "kernels/vision-otsu",
+      "name": "vision-otsu",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Computer vision",
+      "description": "Otsu histogram-based global threshold selection for grayscale segmentation",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/vision-otsu.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=26",
+      "export": "benchmark",
+      "args": [
+        128
+      ],
+      "expected": [
+        "4195109838"
+      ],
+      "work_unit": "pixels",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 758,
+      "sha256": "d18358d45a8c0313d4e44db3a3e2a9f5ed2adbbd3f303d290f0b24828f1be142"
+    },
+    {
+      "id": "kernels/vision-dilation",
+      "name": "vision-dilation",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Computer vision",
+      "description": "Binary 3×3 morphological dilation with cropped image borders",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/vision-dilation.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=27",
+      "export": "benchmark",
+      "args": [
+        128
+      ],
+      "expected": [
+        "633963730"
+      ],
+      "work_unit": "pixels",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 751,
+      "sha256": "5e2a5dff50fb7f2c4cc15276e1e21852b30d7b412966036cf0c4c88b31db47a8"
+    },
+    {
+      "id": "kernels/vision-components",
+      "name": "vision-components",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Computer vision",
+      "description": "Four-connected binary component labeling by union-find with canonical minimum labels",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/vision-components.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=28",
+      "export": "benchmark",
+      "args": [
+        128
+      ],
+      "expected": [
+        "1698848657"
+      ],
+      "work_unit": "pixels",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 1048,
+      "sha256": "e367028d368de67455a1823ce25c37f3b406a25bec79e66612d277651283f4e8"
+    },
+    {
+      "id": "kernels/vision-fast-corners",
+      "name": "vision-fast-corners",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Computer vision",
+      "description": "FAST-9 corner detection on the 16-sample radius-three ring",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/vision-fast-corners.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=29",
+      "export": "benchmark",
+      "args": [
+        96
+      ],
+      "expected": [
+        "1331967096"
+      ],
+      "work_unit": "interior_pixels",
+      "units_per_invocation": 8100,
+      "license": "MIT",
+      "bytes": 1133,
+      "sha256": "2f56aa82dccb82860dd3748251127f60e149c32a54acab7bc5222f83745c4916"
+    },
+    {
+      "id": "kernels/vision-distance-transform",
+      "name": "vision-distance-transform",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Computer vision",
+      "description": "Two-pass city-block distance transform of a binary image",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/vision-distance-transform.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=30",
+      "export": "benchmark",
+      "args": [
+        128
+      ],
+      "expected": [
+        "1599402902"
+      ],
+      "work_unit": "pixels",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 1346,
+      "sha256": "9ae8f9a8502ad5cb9de45d5ab20219f9b1012f64698d516f238e2e570b26a091"
+    },
+    {
+      "id": "kernels/db-btree",
+      "name": "db-btree",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Databases & analytics",
+      "description": "Bulk-built eight-way B-tree index and point lookups",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/db-btree.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=31",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "1814604097"
+      ],
+      "work_unit": "lookups",
+      "units_per_invocation": 1024,
+      "license": "MIT",
+      "bytes": 1322,
+      "sha256": "fe61de0b7736e4677b03078ddc1fe5c4e689ed8e3be21dac223ab909559a15fa"
+    },
+    {
+      "id": "kernels/db-hash-join",
+      "name": "db-hash-join",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Databases & analytics",
+      "description": "Chained hash equijoin emitting matching left/right row pairs",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/db-hash-join.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=32",
+      "export": "benchmark",
+      "args": [
+        512
+      ],
+      "expected": [
+        "529148674"
+      ],
+      "work_unit": "input_rows",
+      "units_per_invocation": 1024,
+      "license": "MIT",
+      "bytes": 431,
+      "sha256": "9ab2e976c8b7f55e689335e6d750c560d70f8a9b97ba5375b7465c10653cf3aa"
+    },
+    {
+      "id": "kernels/db-sort-merge-join",
+      "name": "db-sort-merge-join",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Databases & analytics",
+      "description": "Sort-merge equijoin with grouped result multiplicities",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/db-sort-merge-join.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=33",
+      "export": "benchmark",
+      "args": [
+        512
+      ],
+      "expected": [
+        "3741875524"
+      ],
+      "work_unit": "input_rows",
+      "units_per_invocation": 1024,
+      "license": "MIT",
+      "bytes": 720,
+      "sha256": "b526022711a662fa8ec7228b4da471c0b85a15d9743a67160aceb1165b59d5cd"
+    },
+    {
+      "id": "kernels/db-bitmap-index",
+      "name": "db-bitmap-index",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Databases & analytics",
+      "description": "Bitmap filter intersection and set-bit counting",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/db-bitmap-index.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=34",
+      "export": "benchmark",
+      "args": [
+        8192
+      ],
+      "expected": [
+        "1902093787"
+      ],
+      "work_unit": "rows",
+      "units_per_invocation": 8192,
+      "license": "MIT",
+      "bytes": 738,
+      "sha256": "f125d4c64851c54c0ff52c0fcac6b3b21135781bb073973550bf53515e1322ca"
+    },
+    {
+      "id": "kernels/document-optimal-wrap",
+      "name": "document-optimal-wrap",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Documents & layout",
+      "description": "Dynamic-programming minimum-raggedness line breaking with quadratic slack cost",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/document-optimal-wrap.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=35",
+      "export": "benchmark",
+      "args": [
+        512
+      ],
+      "expected": [
+        "522152461"
+      ],
+      "work_unit": "words",
+      "units_per_invocation": 512,
+      "license": "MIT",
+      "bytes": 524,
+      "sha256": "2262004b9c7a9c554a6b7ad641ba21bca171894e0682ba81a7136def16827246"
+    },
+    {
+      "id": "kernels/document-edit-distance",
+      "name": "document-edit-distance",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Documents & layout",
+      "description": "Two-row Levenshtein document-token edit distance",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/document-edit-distance.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=36",
+      "export": "benchmark",
+      "args": [
+        256
+      ],
+      "expected": [
+        "3977000791"
+      ],
+      "work_unit": "token_pairs",
+      "units_per_invocation": 65536,
+      "license": "MIT",
+      "bytes": 765,
+      "sha256": "3d30bf23d42f8dd3e49837271aba9cc94ed58017ef1585b6aee653866e9dd35c"
+    },
+    {
+      "id": "kernels/document-kerning",
+      "name": "document-kerning",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Documents & layout",
+      "description": "Glyph positioning with pair-kerning adjustments and proportional advances",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/document-kerning.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=37",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "854986772"
+      ],
+      "work_unit": "glyphs",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 262,
+      "sha256": "861d7fa1c8fa009f5fda8f9e145309ecc2f83bd71e5a660745f85996b7317b8d"
+    },
+    {
+      "id": "kernels/document-bidi-reorder",
+      "name": "document-bidi-reorder",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Documents & layout",
+      "description": "Bidirectional run reordering from supplied embedding levels (L2 stage only)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/document-bidi-reorder.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=38",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "1326668093"
+      ],
+      "work_unit": "glyphs",
+      "units_per_invocation": 4096,
+      "license": "MIT",
+      "bytes": 1236,
+      "sha256": "c07e3abe3f2d5e5d799814414feff023bc5ec2504047fd3467797313d7890688"
+    },
+    {
+      "id": "kernels/document-page-packing",
+      "name": "document-page-packing",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Documents & layout",
+      "description": "First-fit decreasing page packing of document block heights",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/document-page-packing.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=39",
+      "export": "benchmark",
+      "args": [
+        512
+      ],
+      "expected": [
+        "924129302"
+      ],
+      "work_unit": "blocks",
+      "units_per_invocation": 512,
+      "license": "MIT",
+      "bytes": 800,
+      "sha256": "3880a6e0f0918f58b28075c818e2b1e3f4ccc33889b28b5bf1283359751ed736"
+    },
+    {
+      "id": "kernels/files-path-normalize",
+      "name": "files-path-normalize",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Files & directories",
+      "description": "Lexical path normalization by dot-segment stack reduction",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/files-path-normalize.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=40",
+      "export": "benchmark",
+      "args": [
+        2048
+      ],
+      "expected": [
+        "1104246865"
+      ],
+      "work_unit": "paths",
+      "units_per_invocation": 2048,
+      "license": "MIT",
+      "bytes": 1352,
+      "sha256": "6c6d9714fbec4059db782261998877460e9897d8838db80125d33b656ce3a796"
+    },
+    {
+      "id": "kernels/files-content-chunking",
+      "name": "files-content-chunking",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Files & directories",
+      "description": "Gear-hash content-defined chunk boundaries with 32-byte minimum and 1024-byte maximum",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/files-content-chunking.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=41",
+      "export": "benchmark",
+      "args": [
+        32768
+      ],
+      "expected": [
+        "277211628"
+      ],
+      "work_unit": "bytes",
+      "units_per_invocation": 32768,
+      "license": "MIT",
+      "bytes": 264,
+      "sha256": "df23fd1b5cea821f5bf18f876bf820f463ce4041304e7a501e4070290ee56184"
+    },
+    {
+      "id": "kernels/files-merkle-tree",
+      "name": "files-merkle-tree",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Files & directories",
+      "description": "Binary Merkle content tree with a non-cryptographic FNV fixture hash",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/files-merkle-tree.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=42",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "1009693302"
+      ],
+      "work_unit": "leaf_blocks",
+      "units_per_invocation": 1024,
+      "license": "MIT",
+      "bytes": 1074,
+      "sha256": "3f69a5b569fa0813e48132191e38c1f47e7f1c0213eac3b9627386548a2f5d1e"
+    },
+    {
+      "id": "kernels/files-glob-match",
+      "name": "files-glob-match",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Files & directories",
+      "description": "Wildcard filename matching with star backtracking and single-character wildcards",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/files-glob-match.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=43",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "2821549928"
+      ],
+      "work_unit": "filenames",
+      "units_per_invocation": 4096,
+      "license": "MIT",
+      "bytes": 347,
+      "sha256": "b3404832b1cf5274f85c6853ac39b4c85757b267b39f2ee19eb15951d0f6c80a"
+    },
+    {
+      "id": "kernels/files-path-trie",
+      "name": "files-path-trie",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Files & directories",
+      "description": "Directory-component trie construction with deduplicated prefixes",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/files-path-trie.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=44",
+      "export": "benchmark",
+      "args": [
+        512
+      ],
+      "expected": [
+        "2659599166"
+      ],
+      "work_unit": "paths",
+      "units_per_invocation": 512,
+      "license": "MIT",
+      "bytes": 1092,
+      "sha256": "ba36e43255e4c7d9e639ae87260050572356ec7976888bff9e3e5f94e8423999"
+    },
+    {
+      "id": "kernels/game-collision-impulse",
+      "name": "game-collision-impulse",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Games & physics",
+      "description": "One-dimensional elastic collision impulse resolution for contacting bodies",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/game-collision-impulse.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=45",
+      "export": "benchmark",
+      "args": [
+        8192
+      ],
+      "expected": [
+        "1633653864"
+      ],
+      "work_unit": "body_pairs",
+      "units_per_invocation": 8192,
+      "license": "MIT",
+      "bytes": 353,
+      "sha256": "1bcbdc8ec986f5f48304aae77e49136fa0a2c0a7a54181811be7e94a8b1ebf95"
+    },
+    {
+      "id": "kernels/game-flocking",
+      "name": "game-flocking",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Games & physics",
+      "description": "Local-neighbor boid cohesion and separation steering",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/game-flocking.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=46",
+      "export": "benchmark",
+      "args": [
+        256
+      ],
+      "expected": [
+        "2205891779"
+      ],
+      "work_unit": "agents",
+      "units_per_invocation": 256,
+      "license": "MIT",
+      "bytes": 468,
+      "sha256": "f0dfd695cca11a44c93bb9daf442e1267534738c8038b1edde3ccb4f51dae2eb"
+    },
+    {
+      "id": "kernels/game-spatial-hash",
+      "name": "game-spatial-hash",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Games & physics",
+      "description": "Uniform-grid broadphase pair enumeration for collision candidates",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/game-spatial-hash.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=47",
+      "export": "benchmark",
+      "args": [
+        2048
+      ],
+      "expected": [
+        "2296175715"
+      ],
+      "work_unit": "bodies",
+      "units_per_invocation": 2048,
+      "license": "MIT",
+      "bytes": 440,
+      "sha256": "664cda6d0d95b3919a94429461f4889f9ca2735b16c3041ba9153705c4478827"
+    },
+    {
+      "id": "kernels/game-cellular-automata",
+      "name": "game-cellular-automata",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Games & physics",
+      "description": "Eight generations of Conway Life on a toroidal game grid",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/game-cellular-automata.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=48",
+      "export": "benchmark",
+      "args": [
+        64
+      ],
+      "expected": [
+        "540738277"
+      ],
+      "work_unit": "cell_steps",
+      "units_per_invocation": 32768,
+      "license": "MIT",
+      "bytes": 1047,
+      "sha256": "20fb63b99473359f01fe955d258f4b80fa7d6280bf0c38ca234b12e619c9fbf7"
+    },
+    {
+      "id": "kernels/geo-point-in-polygon",
+      "name": "geo-point-in-polygon",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Geospatial",
+      "description": "Even-odd point-in-polygon classification against an eight-vertex map polygon",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/geo-point-in-polygon.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=49",
+      "export": "benchmark",
+      "args": [
+        8192
+      ],
+      "expected": [
+        "3744639311"
+      ],
+      "work_unit": "points",
+      "units_per_invocation": 8192,
+      "license": "MIT",
+      "bytes": 522,
+      "sha256": "42f921c30d50f68ec38dbff834678159270ea4fb3b43879bddb1ff4938be3ee3"
+    },
+    {
+      "id": "kernels/geo-convex-hull",
+      "name": "geo-convex-hull",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Geospatial",
+      "description": "Andrew monotone-chain convex hull of two-dimensional map points",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/geo-convex-hull.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=50",
+      "export": "benchmark",
+      "args": [
+        256
+      ],
+      "expected": [
+        "794895337"
+      ],
+      "work_unit": "points",
+      "units_per_invocation": 256,
+      "license": "MIT",
+      "bytes": 1105,
+      "sha256": "e3b2f7d69e16a4ebcc0372b842b34fd5942d6ad0cc01e563da024e658c22664f"
+    },
+    {
+      "id": "kernels/geo-polygon-clipping",
+      "name": "geo-polygon-clipping",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Geospatial",
+      "description": "Integer Sutherland–Hodgman clipping of map polygons to a tile rectangle",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/geo-polygon-clipping.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=51",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "1489213650"
+      ],
+      "work_unit": "polygons",
+      "units_per_invocation": 1024,
+      "license": "MIT",
+      "bytes": 1352,
+      "sha256": "f292ed825065ff627546346a85a14b1549a85371c25220a1ccf02d2e5f286531"
+    },
+    {
+      "id": "kernels/geo-polyline-simplify",
+      "name": "geo-polyline-simplify",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Geospatial",
+      "description": "Ramer–Douglas–Peucker polyline simplification with squared perpendicular-distance tolerance",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/geo-polyline-simplify.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=52",
+      "export": "benchmark",
+      "args": [
+        512
+      ],
+      "expected": [
+        "909564558"
+      ],
+      "work_unit": "points",
+      "units_per_invocation": 512,
+      "license": "MIT",
+      "bytes": 849,
+      "sha256": "d0ca57d66474ce298aee724dfa3bd05e8ec29adf025659c3bca792790aa1882b"
+    },
+    {
+      "id": "kernels/geo-geohash",
+      "name": "geo-geohash",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Geospatial",
+      "description": "Binary geohash encoding by interleaving quantized longitude/latitude bits",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/geo-geohash.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=53",
+      "export": "benchmark",
+      "args": [
+        8192
+      ],
+      "expected": [
+        "3724339737"
+      ],
+      "work_unit": "coordinates",
+      "units_per_invocation": 8192,
+      "license": "MIT",
+      "bytes": 508,
+      "sha256": "8f321e384048a927119daba520fc7adf87a7137c88da8d8ee6a11696ac4be471"
+    },
+    {
+      "id": "kernels/graphics-bresenham",
+      "name": "graphics-bresenham",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Graphics & images",
+      "description": "Bresenham integer line rasterization into a 128×128 coverage image",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/graphics-bresenham.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=54",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "556916192"
+      ],
+      "work_unit": "lines",
+      "units_per_invocation": 1024,
+      "license": "MIT",
+      "bytes": 648,
+      "sha256": "3d1d6b60c5473318f51a48cbf250385eaf8252e3ea262c1b93a7303129e0df3c"
+    },
+    {
+      "id": "kernels/graphics-png-paeth",
+      "name": "graphics-png-paeth",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Graphics & images",
+      "description": "PNG Paeth scanline residual filtering with four-byte pixels",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/graphics-png-paeth.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=55",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "2483152447"
+      ],
+      "work_unit": "bytes",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 410,
+      "sha256": "4386663df5b27c59a740c03045e5013b05548237f9ef50fe6acd743f40449a77"
+    },
+    {
+      "id": "kernels/graphics-reed-solomon",
+      "name": "graphics-reed-solomon",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Graphics & images",
+      "description": "GF(256) polynomial multiplication used in Reed–Solomon image-code parity construction",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/graphics-reed-solomon.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=56",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "3255182738"
+      ],
+      "work_unit": "polynomial_products",
+      "units_per_invocation": 1024,
+      "license": "MIT",
+      "bytes": 1930,
+      "sha256": "b4d0df500e757f94db64eba2e377a788b25249d26cf21de08bf53605ad7a5640"
+    },
+    {
+      "id": "kernels/hardware-prime-implicants",
+      "name": "hardware-prime-implicants",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Hardware design",
+      "description": "Four-variable Boolean truth-table prime implicant enumeration",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/hardware-prime-implicants.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=57",
+      "export": "benchmark",
+      "args": [
+        128
+      ],
+      "expected": [
+        "175048590"
+      ],
+      "work_unit": "truth_tables",
+      "units_per_invocation": 128,
+      "license": "MIT",
+      "bytes": 765,
+      "sha256": "bd0689a8fab78b877a4831c8bbc8c30204b2a895153ceb1140fa98d10c96b067"
+    },
+    {
+      "id": "kernels/hardware-boolean-anf",
+      "name": "hardware-boolean-anf",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Hardware design",
+      "description": "Boolean Möbius transform into algebraic normal form for eight-input logic functions",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/hardware-boolean-anf.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=58",
+      "export": "benchmark",
+      "args": [
+        64
+      ],
+      "expected": [
+        "420236253"
+      ],
+      "work_unit": "truth_tables",
+      "units_per_invocation": 64,
+      "license": "MIT",
+      "bytes": 1330,
+      "sha256": "679434000300182dbc1f3000918c580605adc43f2b1c95b6b0c14c3dca68c7db"
+    },
+    {
+      "id": "kernels/image-median",
+      "name": "image-median",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Image editing",
+      "description": "3×3 median filtering of interior grayscale pixels",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/image-median.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=59",
+      "export": "benchmark",
+      "args": [
+        128
+      ],
+      "expected": [
+        "923151373"
+      ],
+      "work_unit": "interior_pixels",
+      "units_per_invocation": 15876,
+      "license": "MIT",
+      "bytes": 1751,
+      "sha256": "84074468273e6ba4e31deb1f94bad9efa570d2b82726fcca063b69d6ae642424"
+    },
+    {
+      "id": "kernels/image-error-diffusion",
+      "name": "image-error-diffusion",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Image editing",
+      "description": "Floyd–Steinberg monochrome error-diffusion dithering",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/image-error-diffusion.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=60",
+      "export": "benchmark",
+      "args": [
+        128
+      ],
+      "expected": [
+        "427732607"
+      ],
+      "work_unit": "pixels",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 805,
+      "sha256": "e667a612b6de34ba7449a6ec6fd72efa40cf4f7835328362a821f501ea3cfbbe"
+    },
+    {
+      "id": "kernels/image-ycocg",
+      "name": "image-ycocg",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Image editing",
+      "description": "Reversible integer RGB-to-YCoCg lifting color transform",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/image-ycocg.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=61",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "3888679863"
+      ],
+      "work_unit": "pixels",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 269,
+      "sha256": "f109423a938a979b9911f2b6da9126f0fd0f2180b197af2b0399f03679885637"
+    },
+    {
+      "id": "kernels/graph-dijkstra",
+      "name": "graph-dijkstra",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Integer & graph algorithms",
+      "description": "Dense-graph Dijkstra single-source shortest paths",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/graph-dijkstra.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=62",
+      "export": "benchmark",
+      "args": [
+        64
+      ],
+      "expected": [
+        "2984294662"
+      ],
+      "work_unit": "edges",
+      "units_per_invocation": 4096,
+      "license": "MIT",
+      "bytes": 941,
+      "sha256": "547562474be749ca740e9b3d6e1563257b8a02799021ed524dfeec91a53cdd9a"
+    },
+    {
+      "id": "kernels/serialization-msgpack",
+      "name": "serialization-msgpack",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "JSON & serialization",
+      "description": "MessagePack shortest-form unsigned integer encoding",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/serialization-msgpack.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=63",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "3029124425"
+      ],
+      "work_unit": "integers",
+      "units_per_invocation": 4096,
+      "license": "MIT",
+      "bytes": 254,
+      "sha256": "6e0f59985ea2641495ba13915f8e544f52abf5355e3785ee7ae4a59dd96e377e"
+    },
+    {
+      "id": "kernels/serialization-protobuf",
+      "name": "serialization-protobuf",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "JSON & serialization",
+      "description": "Packed Protobuf unsigned-varint stream decoding, with fixture encoding included",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/serialization-protobuf.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=64",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "2361721365"
+      ],
+      "work_unit": "integers",
+      "units_per_invocation": 4096,
+      "license": "MIT",
+      "bytes": 532,
+      "sha256": "8777c90dfc70d4c0527c36fdf932c4aa7e7c76b75265e95950ab1d550bdcb979"
+    },
+    {
+      "id": "kernels/language-forth",
+      "name": "language-forth",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Language runtimes",
+      "description": "Tiny Forth-style text interpreter: decimal literals, arithmetic and output words",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/language-forth.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=65",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "3733424421"
+      ],
+      "work_unit": "programs",
+      "units_per_invocation": 1024,
+      "license": "MIT",
+      "bytes": 763,
+      "sha256": "27299764e8c86d35854763ddbbf3b7e9eb30a7b3f578b3774d29015f133a7155"
+    },
+    {
+      "id": "kernels/language-brainfuck",
+      "name": "language-brainfuck",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Language runtimes",
+      "description": "Brainfuck tape interpreter with bracket scanning and loop control",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/language-brainfuck.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=66",
+      "export": "benchmark",
+      "args": [
+        256
+      ],
+      "expected": [
+        "141845189"
+      ],
+      "work_unit": "programs",
+      "units_per_invocation": 256,
+      "license": "MIT",
+      "bytes": 447,
+      "sha256": "e69dc1460b499559b33f4845b18d5754b4b32225b40d2daf4d2dfdf217e0bea0"
+    },
+    {
+      "id": "kernels/language-register-vm",
+      "name": "language-register-vm",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Language runtimes",
+      "description": "Eight-register bytecode interpreter with arithmetic, table loads and conditional skips",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/language-register-vm.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=67",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "2017001135"
+      ],
+      "work_unit": "instructions",
+      "units_per_invocation": 4096,
+      "license": "MIT",
+      "bytes": 747,
+      "sha256": "64ab43e352b270ed82c70e85c366a17d35bbbe43ffa97f5d74688e97b7cdb090"
+    },
+    {
+      "id": "kernels/ml-convolution",
+      "name": "ml-convolution",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Machine learning",
+      "description": "Valid 3×3 int8 convolution followed by ReLU activation",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/ml-convolution.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=68",
+      "export": "benchmark",
+      "args": [
+        128
+      ],
+      "expected": [
+        "2319580307"
+      ],
+      "work_unit": "output_pixels",
+      "units_per_invocation": 15876,
+      "license": "MIT",
+      "bytes": 509,
+      "sha256": "999a09eee593de504e5189c6d106629e71855c263703741aac5a49aacf5b4a4b"
+    },
+    {
+      "id": "kernels/ml-max-pooling",
+      "name": "ml-max-pooling",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Machine learning",
+      "description": "2×2 maximum-pooling reduction of activation planes",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/ml-max-pooling.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=69",
+      "export": "benchmark",
+      "args": [
+        192
+      ],
+      "expected": [
+        "2249658059"
+      ],
+      "work_unit": "output_pixels",
+      "units_per_invocation": 9216,
+      "license": "MIT",
+      "bytes": 457,
+      "sha256": "c7e7a4f419e05f3360ff18d56ac043bf8c518f95bb39be2b21c8af053f7b580b"
+    },
+    {
+      "id": "kernels/ml-decision-tree",
+      "name": "ml-decision-tree",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Machine learning",
+      "description": "Depth-eight decision-tree classifier over eight input features",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/ml-decision-tree.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=70",
+      "export": "benchmark",
+      "args": [
+        8192
+      ],
+      "expected": [
+        "164180015"
+      ],
+      "work_unit": "rows",
+      "units_per_invocation": 8192,
+      "license": "MIT",
+      "bytes": 780,
+      "sha256": "3cf9b94cb21e909ac580400b372e40aafc6b2b410ac2b246a0828e1acaa41e44"
+    },
+    {
+      "id": "kernels/ml-knn",
+      "name": "ml-knn",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Machine learning",
+      "description": "Five-nearest-neighbor classification against 32 eight-dimensional training vectors",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/ml-knn.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=71",
+      "export": "benchmark",
+      "args": [
+        256
+      ],
+      "expected": [
+        "979739074"
+      ],
+      "work_unit": "queries",
+      "units_per_invocation": 256,
+      "license": "MIT",
+      "bytes": 1339,
+      "sha256": "492f1150fc33d471bebcc676971278aa2f7e13bd4434b7e5a84b3f03a6ad13ad"
+    },
+    {
+      "id": "kernels/ml-kmeans",
+      "name": "ml-kmeans",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Machine learning",
+      "description": "Five Lloyd iterations of eight-cluster two-dimensional k-means",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/ml-kmeans.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=72",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "1342930999"
+      ],
+      "work_unit": "points",
+      "units_per_invocation": 1024,
+      "license": "MIT",
+      "bytes": 1490,
+      "sha256": "5472e683c6cc3cc951a228488e035c1d53fd0b200deda8065d898400e03d02aa"
+    },
+    {
+      "id": "kernels/numeric-integer-sqrt",
+      "name": "numeric-integer-sqrt",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Numerical arithmetic",
+      "description": "Integer Newton square-root iteration with floor-result correction",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/numeric-integer-sqrt.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=73",
+      "export": "benchmark",
+      "args": [
+        8192
+      ],
+      "expected": [
+        "1879957229"
+      ],
+      "work_unit": "roots",
+      "units_per_invocation": 8192,
+      "license": "MIT",
+      "bytes": 227,
+      "sha256": "1e0d4637bd7025f7dc6f2fd68635da847cac65f5ffc9985e4ba05304c4dccb8d"
+    },
+    {
+      "id": "kernels/numeric-euclidean-gcd",
+      "name": "numeric-euclidean-gcd",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Numerical arithmetic",
+      "description": "Euclidean greatest-common-divisor reduction of integer pairs",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/numeric-euclidean-gcd.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=74",
+      "export": "benchmark",
+      "args": [
+        8192
+      ],
+      "expected": [
+        "3087244663"
+      ],
+      "work_unit": "pairs",
+      "units_per_invocation": 8192,
+      "license": "MIT",
+      "bytes": 235,
+      "sha256": "78be8f26a99dd92f9f593751fa12e2fb2d482c1ffe307572ac246a76e9cbbdfe"
+    },
+    {
+      "id": "kernels/numeric-cordic",
+      "name": "numeric-cordic",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Numerical arithmetic",
+      "description": "Q16 CORDIC sine/cosine rotation over angles in the convergence interval",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/numeric-cordic.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=75",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "855718519"
+      ],
+      "work_unit": "angles",
+      "units_per_invocation": 4096,
+      "license": "MIT",
+      "bytes": 1268,
+      "sha256": "85ada5cd6cf51d1501c13f7218bfe9e93d2f7744668485451dce75be2f4959e3"
+    },
+    {
+      "id": "kernels/numeric-simpson",
+      "name": "numeric-simpson",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Numerical arithmetic",
+      "description": "Composite Simpson quadrature of a quadratic polynomial over integer sample points",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/numeric-simpson.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=76",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "1058565808"
+      ],
+      "work_unit": "function_evaluations",
+      "units_per_invocation": 1025,
+      "license": "MIT",
+      "bytes": 293,
+      "sha256": "dd688b98faece10fd2805482b576f1af758626d7d70f46227e3ee8d9c254f988"
+    },
+    {
+      "id": "kernels/search-kmp",
+      "name": "search-kmp",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Search & indexing",
+      "description": "Knuth–Morris–Pratt substring matching with prefix failure links",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/search-kmp.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=77",
+      "export": "benchmark",
+      "args": [
+        32768
+      ],
+      "expected": [
+        "2780936362"
+      ],
+      "work_unit": "characters",
+      "units_per_invocation": 32768,
+      "license": "MIT",
+      "bytes": 969,
+      "sha256": "3f6cbe94ab0b73ebabc23efb73d55b04765e56d70ec033113a540809ecc83fab"
+    },
+    {
+      "id": "kernels/search-horspool",
+      "name": "search-horspool",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Search & indexing",
+      "description": "Boyer–Moore–Horspool substring search with bad-character shifts",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/search-horspool.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=78",
+      "export": "benchmark",
+      "args": [
+        32768
+      ],
+      "expected": [
+        "2780936362"
+      ],
+      "work_unit": "characters",
+      "units_per_invocation": 32768,
+      "license": "MIT",
+      "bytes": 1648,
+      "sha256": "7b16b4a26f0f3d75c65754081a97c4064a8bd4fdd98534e745bd85e455b9a940"
+    },
+    {
+      "id": "kernels/search-rabin-karp",
+      "name": "search-rabin-karp",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Search & indexing",
+      "description": "Rabin–Karp rolling polynomial hash with exact match verification",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/search-rabin-karp.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=79",
+      "export": "benchmark",
+      "args": [
+        32768
+      ],
+      "expected": [
+        "2780936362"
+      ],
+      "work_unit": "characters",
+      "units_per_invocation": 32768,
+      "license": "MIT",
+      "bytes": 2119,
+      "sha256": "ff963351505b990c8f11114fee687e2a4beb54eb9c20bfa51f92e186106c0d7a"
+    },
+    {
+      "id": "kernels/search-aho-corasick",
+      "name": "search-aho-corasick",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Search & indexing",
+      "description": "Aho–Corasick multi-pattern automaton with suffix-failure links",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/search-aho-corasick.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=80",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "1555535051"
+      ],
+      "work_unit": "characters",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 4194,
+      "sha256": "eb6b614066da259e9a74148b3fc93cf7b26d655d311ec27243a6abddc31f1123"
+    },
+    {
+      "id": "kernels/search-bk-tree",
+      "name": "search-bk-tree",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Search & indexing",
+      "description": "BK-tree fuzzy lookup using Hamming distance over 16-bit symbol vectors",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/search-bk-tree.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=81",
+      "export": "benchmark",
+      "args": [
+        512
+      ],
+      "expected": [
+        "1037118446"
+      ],
+      "work_unit": "queries",
+      "units_per_invocation": 512,
+      "license": "MIT",
+      "bytes": 838,
+      "sha256": "a21b9a1aa866958795a050ef06a34f7d7c0760104bfd3bad1e64c294a6405b7b"
+    },
+    {
+      "id": "kernels/stats-quickselect",
+      "name": "stats-quickselect",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Statistics",
+      "description": "Lomuto quickselect median without fully sorting observations",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/stats-quickselect.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=82",
+      "export": "benchmark",
+      "args": [
+        4095
+      ],
+      "expected": [
+        "625152274"
+      ],
+      "work_unit": "observations",
+      "units_per_invocation": 4095,
+      "license": "MIT",
+      "bytes": 552,
+      "sha256": "a0de1d84dd57a6eb74a8c23a97083e59d2550933737a8188cbb8d86ba6ca5143"
+    },
+    {
+      "id": "kernels/stats-welford",
+      "name": "stats-welford",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Statistics",
+      "description": "Q8 online Welford mean and variance accumulator",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/stats-welford.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=83",
+      "export": "benchmark",
+      "args": [
+        8192
+      ],
+      "expected": [
+        "638514455"
+      ],
+      "work_unit": "observations",
+      "units_per_invocation": 8192,
+      "license": "MIT",
+      "bytes": 218,
+      "sha256": "fe990822dd87324bd9938f1cddc31def2a44bff45b85e4aa5f8c4ba2562fb166"
+    },
+    {
+      "id": "kernels/stats-linear-regression",
+      "name": "stats-linear-regression",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Statistics",
+      "description": "Q8 ordinary least-squares slope and intercept from sufficient statistics",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/stats-linear-regression.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=84",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "4156416353"
+      ],
+      "work_unit": "observations",
+      "units_per_invocation": 4096,
+      "license": "MIT",
+      "bytes": 311,
+      "sha256": "f75b7e038eb5bf4efe2bf0cad87c8bbcdd69d82a65c6ddc844d4daf9d573d5b4"
+    },
+    {
+      "id": "kernels/stats-gini",
+      "name": "stats-gini",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Statistics",
+      "description": "Q16 empirical categorical Gini impurity from class-frequency counts",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/stats-gini.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=85",
+      "export": "benchmark",
+      "args": [
+        8192
+      ],
+      "expected": [
+        "2042313038"
+      ],
+      "work_unit": "observations",
+      "units_per_invocation": 8192,
+      "license": "MIT",
+      "bytes": 953,
+      "sha256": "edbd9963a0bf83e0cb6ec7fc755c0b0e4309b6b7431654a381289b0ea38b250b"
+    },
+    {
+      "id": "kernels/stats-bootstrap",
+      "name": "stats-bootstrap",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Statistics",
+      "description": "Deterministic bootstrap resampling of the mean, 64 resample replicates",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/stats-bootstrap.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=86",
+      "export": "benchmark",
+      "args": [
+        512
+      ],
+      "expected": [
+        "2128756097"
+      ],
+      "work_unit": "resampled_observations",
+      "units_per_invocation": 32768,
+      "license": "MIT",
+      "bytes": 572,
+      "sha256": "33d68bef04af0f768443497384e78cba1dbc190f9551e026bf33ae5ecb3d3257"
+    },
+    {
+      "id": "kernels/video-dct",
+      "name": "video-dct",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Video processing",
+      "description": "Separable Q10 8×8 cosine transform (unscaled DCT-II coefficients)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/video-dct.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=87",
+      "export": "benchmark",
+      "args": [
+        256
+      ],
+      "expected": [
+        "2678657190"
+      ],
+      "work_unit": "blocks",
+      "units_per_invocation": 256,
+      "license": "MIT",
+      "bytes": 2504,
+      "sha256": "fe023fc6f8848374ca92fa76797113ff448a84a53917cb5e45243c2c970c3f46"
+    },
+    {
+      "id": "kernels/video-yuv420",
+      "name": "video-yuv420",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Video processing",
+      "description": "Integer BT.601 RGB-to-YUV420 conversion with 2×2 chroma averaging",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/video-yuv420.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=88",
+      "export": "benchmark",
+      "args": [
+        128
+      ],
+      "expected": [
+        "2206744163"
+      ],
+      "work_unit": "pixels",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 565,
+      "sha256": "57635170ff1c81c7ed43d91d1ec5a6c834eccdea903f6f228a0940ad6bbb5b98"
+    },
+    {
+      "id": "kernels/video-deblocking",
+      "name": "video-deblocking",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Video processing",
+      "description": "Thresholded vertical block-boundary deblocking with clamped pair updates",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/video-deblocking.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=89",
+      "export": "benchmark",
+      "args": [
+        128
+      ],
+      "expected": [
+        "1137278470"
+      ],
+      "work_unit": "pixels",
+      "units_per_invocation": 16384,
+      "license": "MIT",
+      "bytes": 735,
+      "sha256": "a0371f00889d71b431c361066cf69d88bfa504057417b6a341dffb7353061226"
+    },
+    {
+      "id": "kernels/video-temporal-denoise",
+      "name": "video-temporal-denoise",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Video processing",
+      "description": "Ten-frame exponential temporal denoising with integer 3:1 history weighting",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/video-temporal-denoise.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=90",
+      "export": "benchmark",
+      "args": [
+        128
+      ],
+      "expected": [
+        "533417437"
+      ],
+      "work_unit": "pixel_frames",
+      "units_per_invocation": 163840,
+      "license": "MIT",
+      "bytes": 2869,
+      "sha256": "422f1538bc33b28465571a4b420536597ecc233f7a00d71e48e15f20519e0522"
+    },
+    {
+      "id": "kernels/video-optical-flow",
+      "name": "video-optical-flow",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Video processing",
+      "description": "Q6 Lucas–Kanade optical flow from 3×3 patch normal equations",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/video-optical-flow.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=91",
+      "export": "benchmark",
+      "args": [
+        96
+      ],
+      "expected": [
+        "1254824370"
+      ],
+      "work_unit": "patches",
+      "units_per_invocation": 961,
+      "license": "MIT",
+      "bytes": 1207,
+      "sha256": "e109691f5858d9ed63bed5fb470a74c5a7b74b7490eb74f24d7b1ee0121d0cab"
+    },
+    {
+      "id": "kernels/graph-kruskal",
+      "name": "graph-kruskal",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Integer & graph algorithms",
+      "description": "Kruskal minimum-spanning-tree weight using sorted edges and disjoint sets",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/graph-kruskal.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=92",
+      "export": "benchmark",
+      "args": [
+        32
+      ],
+      "expected": [
+        "4261704474"
+      ],
+      "work_unit": "edges",
+      "units_per_invocation": 496,
+      "license": "MIT",
+      "bytes": 859,
+      "sha256": "5bc34905a55132e498734a05d45a42aaa330fcb71f31bc72bf5dc87400bbbe9f"
+    },
+    {
+      "id": "kernels/crypto-aes128",
+      "name": "crypto-aes128",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Hashing & cryptography",
+      "description": "AES-128 ECB encryption with key expansion and algebraic S-box setup included",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/crypto-aes128.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=93",
+      "export": "benchmark",
+      "args": [
+        256
+      ],
+      "expected": [
+        "1379342584"
+      ],
+      "work_unit": "blocks",
+      "units_per_invocation": 256,
+      "license": "MIT",
+      "bytes": 3212,
+      "sha256": "e7792dd01b20458e01b9913d9fa0a3a67e85090dbe4df176a9e29408fb454c1c"
+    },
+    {
+      "id": "kernels/checksum-crc32",
+      "name": "checksum-crc32",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Hashing & cryptography",
+      "description": "IEEE CRC-32 byte-stream checksum using reflected bitwise polynomial reduction",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/checksum-crc32.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=94",
+      "export": "benchmark",
+      "args": [
+        32768
+      ],
+      "expected": [
+        "2144986142"
+      ],
+      "work_unit": "bytes",
+      "units_per_invocation": 32768,
+      "license": "MIT",
+      "bytes": 304,
+      "sha256": "362aec564e90e257c5dec6572dffb561ff13103937feb62db3238e8c36b1f7e3"
+    },
+    {
+      "id": "kernels/stencil-lattice-boltzmann",
+      "name": "stencil-lattice-boltzmann",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Stencils",
+      "description": "D2Q9 lattice-Boltzmann fluid collision/streaming with BGK relaxation",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/stencil-lattice-boltzmann.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=95",
+      "export": "benchmark",
+      "args": [
+        32
+      ],
+      "expected": [
+        "1721874033"
+      ],
+      "work_unit": "population_steps",
+      "units_per_invocation": 92160,
+      "license": "MIT",
+      "bytes": 2250,
+      "sha256": "bb8ea72c9f79a5f0b66f8d1cfffcb8701bd0c6b037d2811121366b4eabaac5f8"
+    },
+    {
+      "id": "kernels/stencil-wave-equation",
+      "name": "stencil-wave-equation",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Stencils",
+      "description": "Second-order two-dimensional wave-equation time stepping on a periodic grid",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/stencil-wave-equation.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=96",
+      "export": "benchmark",
+      "args": [
+        64
+      ],
+      "expected": [
+        "3827178327"
+      ],
+      "work_unit": "cell_steps",
+      "units_per_invocation": 32768,
+      "license": "MIT",
+      "bytes": 1174,
+      "sha256": "a003c20236a8efff8e20cea9d4cc862c5e71f71e47a0b3f31e4758cc7efd7a8a"
+    },
+    {
+      "id": "kernels/bio-lcs",
+      "name": "bio-lcs",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Bioinformatics",
+      "description": "Longest common subsequence length of two deterministic DNA strings",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/bio-lcs.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=97",
+      "export": "benchmark",
+      "args": [
+        256
+      ],
+      "expected": [
+        "1779132702"
+      ],
+      "work_unit": "alignment_cells",
+      "units_per_invocation": 65536,
+      "license": "MIT",
+      "bytes": 683,
+      "sha256": "c4e8a86bbcb8bced26b0fb94351197e21c62af26127756579a8b81b3c62e3274"
+    },
+    {
+      "id": "kernels/bio-global-alignment",
+      "name": "bio-global-alignment",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Bioinformatics",
+      "description": "Needleman-Wunsch global DNA alignment score with linear gap penalty",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/bio-global-alignment.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=98",
+      "export": "benchmark",
+      "args": [
+        256
+      ],
+      "expected": [
+        "2668243341"
+      ],
+      "work_unit": "alignment_cells",
+      "units_per_invocation": 65536,
+      "license": "MIT",
+      "bytes": 738,
+      "sha256": "59a542d8d04134c86c6a5e1fc8a3079ba98562eec4dce3f6ed2fed1938325a63"
+    },
+    {
+      "id": "kernels/bio-local-alignment",
+      "name": "bio-local-alignment",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Bioinformatics",
+      "description": "Smith-Waterman best local DNA alignment score with linear gap penalty",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/bio-local-alignment.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=99",
+      "export": "benchmark",
+      "args": [
+        256
+      ],
+      "expected": [
+        "1527365249"
+      ],
+      "work_unit": "alignment_cells",
+      "units_per_invocation": 65536,
+      "license": "MIT",
+      "bytes": 721,
+      "sha256": "26972b8ac8a5ce12324e3170f0be70d0df075dba7f7f4d6b498080b3f49a4380"
+    },
+    {
+      "id": "kernels/bio-kmer-count",
+      "name": "bio-kmer-count",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Bioinformatics",
+      "description": "Complete histogram of overlapping DNA 5-mers",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/bio-kmer-count.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=100",
+      "export": "benchmark",
+      "args": [
+        32768
+      ],
+      "expected": [
+        "670916107"
+      ],
+      "work_unit": "kmers",
+      "units_per_invocation": 32764,
+      "license": "MIT",
+      "bytes": 354,
+      "sha256": "fff4894661e750a00a1e4114334e757d897aea75bff5dbfa7e10a1e1d54b541f"
+    },
+    {
+      "id": "kernels/bio-reverse-complement",
+      "name": "bio-reverse-complement",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Bioinformatics",
+      "description": "Reverse complement of a deterministic DNA sequence",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/bio-reverse-complement.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=101",
+      "export": "benchmark",
+      "args": [
+        32768
+      ],
+      "expected": [
+        "2482558909"
+      ],
+      "work_unit": "bases",
+      "units_per_invocation": 32768,
+      "license": "MIT",
+      "bytes": 296,
+      "sha256": "a113241d259f4b1aaa2042372f33a4af0ecadbeda3e38f320bf11cb73b0e9807"
+    },
+    {
+      "id": "kernels/text-substitution",
+      "name": "text-substitution",
+      "family": "kernels",
+      "kind": "kernel",
+      "category": "Text & parsing",
+      "description": "Literal non-overlapping error and warning substitutions over a deterministic record stream",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/kernels/text-substitution.wasm",
+      "source": "sources/kernels.c",
+      "source_define": "KIND=102",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "425963705"
+      ],
+      "work_unit": "records",
+      "units_per_invocation": 4096,
+      "license": "MIT",
+      "bytes": 542,
+      "sha256": "5d772351ffa8e186dd9c7321e0f4026d1ed5fb98ab843e28604c8a03cdabea93"
+    },
+    {
+      "id": "polybench/polybench-gemm",
+      "name": "polybench-gemm",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Linear algebra",
+      "description": "Dense matrix multiplication C = alpha*A*B + beta*C (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-gemm.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=1",
+      "export": "benchmark",
+      "args": [
+        48
+      ],
+      "expected": [
+        "3131393733"
+      ],
+      "license": "MIT",
+      "bytes": 1144,
+      "sha256": "a688c8922e4b6ed9832e8ad4fd228c9667c278400c41fc50e4c3d249c31b2a54"
+    },
+    {
+      "id": "polybench/polybench-cholesky",
+      "name": "polybench-cholesky",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Linear algebra",
+      "description": "Symmetric positive-definite Cholesky factorization (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-cholesky.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=2",
+      "export": "benchmark",
+      "args": [
+        40
+      ],
+      "expected": [
+        "3339021278"
+      ],
+      "license": "MIT",
+      "bytes": 2854,
+      "sha256": "2da58ed5d8b3059f865c904fe1408708899cfc413fceab7ae977352b57731513"
+    },
+    {
+      "id": "polybench/polybench-gramschmidt",
+      "name": "polybench-gramschmidt",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Linear algebra",
+      "description": "Modified Gram-Schmidt QR decomposition (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-gramschmidt.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=3",
+      "export": "benchmark",
+      "args": [
+        40
+      ],
+      "expected": [
+        "3080564945"
+      ],
+      "license": "MIT",
+      "bytes": 2075,
+      "sha256": "59adb2393b2f17b5f651430e5bd8b681b1b7b0d20c8af51c731e27806696256d"
+    },
+    {
+      "id": "polybench/polybench-lu",
+      "name": "polybench-lu",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Linear algebra",
+      "description": "Dense LU matrix factorization without pivoting (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-lu.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=4",
+      "export": "benchmark",
+      "args": [
+        48
+      ],
+      "expected": [
+        "1695725363"
+      ],
+      "license": "MIT",
+      "bytes": 1141,
+      "sha256": "029e1763b99d4d184b094d6d5f2385b10964d13ec460ba89a430034f445c35c6"
+    },
+    {
+      "id": "polybench/polybench-durbin",
+      "name": "polybench-durbin",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Linear algebra",
+      "description": "Levinson-Durbin Toeplitz linear system solver (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-durbin.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=5",
+      "export": "benchmark",
+      "args": [
+        64
+      ],
+      "expected": [
+        "745952127"
+      ],
+      "license": "MIT",
+      "bytes": 1405,
+      "sha256": "4fecec5f0e35975327c2af2cc1cc8adac660987c18b2f92ca3d8bd12ed241f57"
+    },
+    {
+      "id": "polybench/polybench-trisolv",
+      "name": "polybench-trisolv",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Linear algebra",
+      "description": "Lower-triangular forward substitution solver (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-trisolv.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=6",
+      "export": "benchmark",
+      "args": [
+        64
+      ],
+      "expected": [
+        "2785539345"
+      ],
+      "license": "MIT",
+      "bytes": 1122,
+      "sha256": "c8500491ffbd57fe1839060dbb1efadfc3e8f2828386f2ae3e8afc0cea9a4ebe"
+    },
+    {
+      "id": "polybench/polybench-adi",
+      "name": "polybench-adi",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Stencils",
+      "description": "Alternating Direction Implicit 2D PDE solver (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-adi.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=7",
+      "export": "benchmark",
+      "args": [
+        32
+      ],
+      "expected": [
+        "3491501494"
+      ],
+      "license": "MIT",
+      "bytes": 1698,
+      "sha256": "4c4a939f0d66a77d6741342166e95ae6d2cce4ee3df83f5073fffe3e6652acac"
+    },
+    {
+      "id": "polybench/polybench-fdtd-2d",
+      "name": "polybench-fdtd-2d",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Stencils",
+      "description": "2D Finite-Difference Time-Domain electromagnetic stencil (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-fdtd-2d.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=8",
+      "export": "benchmark",
+      "args": [
+        40
+      ],
+      "expected": [
+        "3322809293"
+      ],
+      "license": "MIT",
+      "bytes": 1651,
+      "sha256": "1872394856847c2ac9f10030d0826b84d7ece4c148d1ee98ad40d41558fbb66f"
+    },
+    {
+      "id": "polybench/polybench-jacobi-2d",
+      "name": "polybench-jacobi-2d",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Stencils",
+      "description": "2D 5-point iterative Jacobi stencil (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-jacobi-2d.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=9",
+      "export": "benchmark",
+      "args": [
+        48
+      ],
+      "expected": [
+        "474020464"
+      ],
+      "license": "MIT",
+      "bytes": 1020,
+      "sha256": "bf6aeb6c6e0b959add3aafbc40615c38b30c3270ce37a99714f345d78b5010d7"
+    },
+    {
+      "id": "polybench/polybench-seidel-2d",
+      "name": "polybench-seidel-2d",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Stencils",
+      "description": "2D 9-point Gauss-Seidel iterative stencil (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-seidel-2d.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=10",
+      "export": "benchmark",
+      "args": [
+        48
+      ],
+      "expected": [
+        "3839099982"
+      ],
+      "license": "MIT",
+      "bytes": 974,
+      "sha256": "6ceba64954bf7127c25792531564fe2051fa9c5e7c810e197f2db1fa20b984de"
+    },
+    {
+      "id": "polybench/polybench-floyd-warshall",
+      "name": "polybench-floyd-warshall",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Integer & graph algorithms",
+      "description": "All-pairs shortest paths via Floyd-Warshall DP (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-floyd-warshall.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=11",
+      "export": "benchmark",
+      "args": [
+        48
+      ],
+      "expected": [
+        "768781657"
+      ],
+      "license": "MIT",
+      "bytes": 796,
+      "sha256": "ae102d4d1c9c22e669f43ce1b1d756795527c3bdd36c749812207b6545089937"
+    },
+    {
+      "id": "polybench/polybench-correlation",
+      "name": "polybench-correlation",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Statistics",
+      "description": "Pearson correlation matrix computation (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-correlation.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=12",
+      "export": "benchmark",
+      "args": [
+        48
+      ],
+      "expected": [
+        "235811669"
+      ],
+      "license": "MIT",
+      "bytes": 2302,
+      "sha256": "64fa2a7d81506d546349e61b025b2de085b891d5b79a734b708fd9b83918a68b"
+    },
+    {
+      "id": "polybench/polybench-deriche",
+      "name": "polybench-deriche",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Graphics & images",
+      "description": "2D recursive Deriche edge-detection image filter (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-deriche.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=13",
+      "export": "benchmark",
+      "args": [
+        48
+      ],
+      "expected": [
+        "1088970999"
+      ],
+      "license": "MIT",
+      "bytes": 2217,
+      "sha256": "528da58c4759277e1a5c3f2c982631ee476654eae986ee7482a577242c888b9e"
+    },
+    {
+      "id": "polybench/polybench-nussinov",
+      "name": "polybench-nussinov",
+      "family": "polybench",
+      "kind": "polybench",
+      "category": "Bioinformatics",
+      "description": "RNA secondary-structure folding dynamic programming (PolyBench/C)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/polybench/polybench-nussinov.wasm",
+      "source": "sources/polybench.c",
+      "source_define": "KIND=14",
+      "export": "benchmark",
+      "args": [
+        48
+      ],
+      "expected": [
+        "1574353098"
+      ],
+      "license": "MIT",
+      "bytes": 1148,
+      "sha256": "a9c33e9495da89b05cae24911557dd12ee16cd30cbb53c578f2a6b4b08cf7066"
+    },
+    {
+      "id": "classic/raytrace",
+      "name": "raytrace",
+      "family": "classic",
+      "kind": "classic",
+      "category": "3D & rendering",
+      "description": "Recursive Whitted ray tracer: 4 spheres + checker plane, depth-4 reflections",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/raytrace.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=1",
+      "export": "benchmark",
+      "args": [
+        48
+      ],
+      "expected": [
+        "1777321589"
+      ],
+      "license": "MIT",
+      "bytes": 3910,
+      "sha256": "31baf6d65eaf78909f6ed97350374a30b3479369ce2bae76b00fbc85a237f573"
+    },
+    {
+      "id": "classic/nbody",
+      "name": "nbody",
+      "family": "classic",
+      "kind": "classic",
+      "category": "Numerical arithmetic",
+      "description": "Benchmarks-Game 5-body solar system leapfrog symplectic integrator",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/nbody.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=2",
+      "export": "benchmark",
+      "args": [
+        4000
+      ],
+      "expected": [
+        "4005044771"
+      ],
+      "license": "MIT",
+      "bytes": 3084,
+      "sha256": "3f18eb0b90c7afc065a275b2ca6df2356a274527d456cd1262c4b53720d839d6"
+    },
+    {
+      "id": "classic/fannkuch",
+      "name": "fannkuch",
+      "family": "classic",
+      "kind": "classic",
+      "category": "Integer & graph algorithms",
+      "description": "Benchmarks-Game fannkuch-redux permutation pancake-flip kernel",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/fannkuch.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=3",
+      "export": "benchmark",
+      "args": [
+        8
+      ],
+      "expected": [
+        "1973218683"
+      ],
+      "license": "MIT",
+      "bytes": 1327,
+      "sha256": "44c8d83631f04cb46fbf6bc55157feeff076e98603c7eac4497bbb69f142f345"
+    },
+    {
+      "id": "classic/sha256",
+      "name": "sha256",
+      "family": "classic",
+      "kind": "classic",
+      "category": "Hashing & cryptography",
+      "description": "Standards-correct FIPS 180-4 SHA-256 over deterministic byte buffer",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/sha256.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=4",
+      "export": "benchmark",
+      "args": [
+        32
+      ],
+      "expected": [
+        "1761167515"
+      ],
+      "license": "MIT",
+      "bytes": 1624,
+      "sha256": "36a485faa89a92890297d18d7082106e39b54af7f7504805588d503a6012ecbc"
+    },
+    {
+      "id": "classic/blake3",
+      "name": "blake3",
+      "family": "classic",
+      "kind": "classic",
+      "category": "Hashing & cryptography",
+      "description": "BLAKE3 7-round ChaCha-style cryptographic compression hash",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/blake3.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=5",
+      "export": "benchmark",
+      "args": [
+        32
+      ],
+      "expected": [
+        "2633414034"
+      ],
+      "license": "MIT",
+      "bytes": 1476,
+      "sha256": "57b11ab46c223c8b9b3b26ed1a7250a979c7c3ec88a8693b6ce31b5412a293bf"
+    },
+    {
+      "id": "classic/xxhash64",
+      "name": "xxhash64",
+      "family": "classic",
+      "kind": "classic",
+      "category": "Hashing & cryptography",
+      "description": "XXH64 4-lane non-cryptographic high-throughput 64-bit hash",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/xxhash64.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=6",
+      "export": "benchmark",
+      "args": [
+        32768
+      ],
+      "expected": [
+        "3491301468"
+      ],
+      "license": "MIT",
+      "bytes": 884,
+      "sha256": "4b62dbf9530866b844c94899a8b0210d64cfcee260957b632210056747e7abe6"
+    },
+    {
+      "id": "classic/chacha20",
+      "name": "chacha20",
+      "family": "classic",
+      "kind": "classic",
+      "category": "Hashing & cryptography",
+      "description": "RFC 8439 ChaCha20 20-round ARX stream cipher encryption",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/chacha20.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=7",
+      "export": "benchmark",
+      "args": [
+        256
+      ],
+      "expected": [
+        "3533979434"
+      ],
+      "license": "MIT",
+      "bytes": 1387,
+      "sha256": "a29568eaa7892a89ba2d45f732d482397b04d445278b063d1e7fb8f7fa8d529e"
+    },
+    {
+      "id": "classic/qoi-encode",
+      "name": "qoi-encode",
+      "family": "classic",
+      "kind": "classic",
+      "category": "Graphics & images",
+      "description": "Quite OK Image (QOI) lossless RGBA encoder over procedural frame",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/qoi-encode.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=8",
+      "export": "benchmark",
+      "args": [
+        96
+      ],
+      "expected": [
+        "3253652643"
+      ],
+      "license": "MIT",
+      "bytes": 1735,
+      "sha256": "a4c2cec7699ed62bd4c3bcbb3a5704780cdbabf15fb2ceba8e2886143244798d"
+    },
+    {
+      "id": "classic/lz4-compress",
+      "name": "lz4-compress",
+      "family": "classic",
+      "kind": "classic",
+      "category": "Compression",
+      "description": "Hash-table LZ4 block compressor over mixed repetitive/noisy bytes",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/lz4-compress.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=9",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "2251389576"
+      ],
+      "license": "MIT",
+      "bytes": 1548,
+      "sha256": "cac12942455e7de86bed75c660177492f7d3770ea4e3f15c5d25010a2e9e8ee9"
+    },
+    {
+      "id": "classic/huffman-codec",
+      "name": "huffman-codec",
+      "family": "classic",
+      "kind": "classic",
+      "category": "Compression",
+      "description": "Canonical Huffman tree construction and bit-length encoding",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/huffman-codec.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=10",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "2216038419"
+      ],
+      "license": "MIT",
+      "bytes": 1281,
+      "sha256": "72a49247c33b2f9eb2d493e7fc14e48f31a84c28b3ba666c493f983500efbd73"
+    },
+    {
+      "id": "classic/json-parse",
+      "name": "json-parse",
+      "family": "classic",
+      "kind": "classic",
+      "category": "JSON & serialization",
+      "description": "Streaming JSON tokenizer, key/string counter, and integer accumulator",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/json-parse.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=11",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "3846213103"
+      ],
+      "license": "MIT",
+      "bytes": 507,
+      "sha256": "909a679b0adbb5d5f7f03992313cc502c94a975b9088366780fbbfcfe7404cc2"
+    },
+    {
+      "id": "classic/utf8-casefold",
+      "name": "utf8-casefold",
+      "family": "classic",
+      "kind": "classic",
+      "category": "Text & parsing",
+      "description": "UTF-8 multibyte decoder, validator, and Latin-1 case folding",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/utf8-casefold.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=12",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "1441598523"
+      ],
+      "license": "MIT",
+      "bytes": 616,
+      "sha256": "82066cb337f8ce4a191f0404fe56abfa5cf62d6fe0dd2090b0abbd1fd6fa187f"
+    },
+    {
+      "id": "classic/decimal-parse",
+      "name": "decimal-parse",
+      "family": "classic",
+      "kind": "classic",
+      "category": "Text & parsing",
+      "description": "Fast decimal ASCII-to-IEEE-754 floating-point parser",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/decimal-parse.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=13",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "3930097128"
+      ],
+      "license": "MIT",
+      "bytes": 704,
+      "sha256": "65cda639932752bb3285d18c1f61c351e946baf9b3114a950cdee96ef6b59578"
+    },
+    {
+      "id": "classic/regex-nfa",
+      "name": "regex-nfa",
+      "family": "classic",
+      "kind": "classic",
+      "category": "Text & parsing",
+      "description": "Bit-parallel Thompson NFA regular-expression matcher",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/regex-nfa.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=14",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "2885653007"
+      ],
+      "license": "MIT",
+      "bytes": 430,
+      "sha256": "3f08964be0372b763e49229bc7b55f59f02ed4e559fc58adfd366260e205243f"
+    },
+    {
+      "id": "classic/kissfft-radix2",
+      "name": "kissfft-radix2",
+      "family": "classic",
+      "kind": "classic",
+      "category": "Audio",
+      "description": "Iterative Cooley-Tukey 1024-point radix-2 complex FFT",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/classic/kissfft-radix2.wasm",
+      "source": "sources/classic.c",
+      "source_define": "KIND=15",
+      "export": "benchmark",
+      "args": [
+        8
+      ],
+      "expected": [
+        "4276508715"
+      ],
+      "license": "MIT",
+      "bytes": 1184,
+      "sha256": "90b6f056c15425450d2a401d72c966c891852ddf4e9c5ec7a3c7652a31b4f4d0"
+    },
+    {
+      "id": "realworld/net-http1-parse",
+      "name": "net-http1-parse",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Networking & protocols",
+      "description": "HTTP/1.1 request line and case-insensitive header parser",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/net-http1-parse.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=1",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "2792807597"
+      ],
+      "license": "MIT",
+      "bytes": 1380,
+      "sha256": "2f0997d201a973d283eccd6a9d99f26e596d74704e061cfbb47a2846b21c4bda"
+    },
+    {
+      "id": "realworld/net-dns-decode",
+      "name": "net-dns-decode",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Networking & protocols",
+      "description": "RFC 1035 DNS wire-format packet decoder with pointer compression",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/net-dns-decode.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=2",
+      "export": "benchmark",
+      "args": [
+        2048
+      ],
+      "expected": [
+        "531692997"
+      ],
+      "license": "MIT",
+      "bytes": 1301,
+      "sha256": "902a2d4ff295d73fb7106186054327ac3b836820c59d06517d5a06019be8af17"
+    },
+    {
+      "id": "realworld/net-ipv4-lpm",
+      "name": "net-ipv4-lpm",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Networking & protocols",
+      "description": "IPv4 CIDR longest-prefix-match binary radix trie routing lookups",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/net-ipv4-lpm.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=3",
+      "export": "benchmark",
+      "args": [
+        8192
+      ],
+      "expected": [
+        "3441764387"
+      ],
+      "license": "MIT",
+      "bytes": 518,
+      "sha256": "73d263ccfd0d299ebb8f7bbfdecaf08ec92205eb2a463b2bfbb625129dec140f"
+    },
+    {
+      "id": "realworld/net-websocket-mask",
+      "name": "net-websocket-mask",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Networking & protocols",
+      "description": "RFC 6455 WebSocket payload XOR unmasking and checksum pass",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/net-websocket-mask.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=4",
+      "export": "benchmark",
+      "args": [
+        32768
+      ],
+      "expected": [
+        "1088040885"
+      ],
+      "license": "MIT",
+      "bytes": 1788,
+      "sha256": "1228790162423a873ad35decb91d06565b121e2cd9c14d7539b9d91c86ad15b8"
+    },
+    {
+      "id": "realworld/fin-orderbook-match",
+      "name": "fin-orderbook-match",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Finance & quant",
+      "description": "Limit order book price-time priority matching engine",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/fin-orderbook-match.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=5",
+      "export": "benchmark",
+      "args": [
+        8192
+      ],
+      "expected": [
+        "2608676703"
+      ],
+      "license": "MIT",
+      "bytes": 824,
+      "sha256": "158e0b4f1133e81ce9a04fd2de629cea7bb654cb66302a15eee8853d73dfa592"
+    },
+    {
+      "id": "realworld/fin-black-scholes",
+      "name": "fin-black-scholes",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Finance & quant",
+      "description": "European Black-Scholes option pricing with Abramowitz-Stegun normal CDF",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/fin-black-scholes.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=6",
+      "export": "benchmark",
+      "args": [
+        2048
+      ],
+      "expected": [
+        "3324439210"
+      ],
+      "license": "MIT",
+      "bytes": 3005,
+      "sha256": "75176b5fe2c2182a74e9b3b27deb54e525de3306ea026fd622a7462557d6b5dd"
+    },
+    {
+      "id": "realworld/fin-monte-carlo-var",
+      "name": "fin-monte-carlo-var",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Finance & quant",
+      "description": "Monte Carlo portfolio Value-at-Risk and Expected Shortfall simulation",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/fin-monte-carlo-var.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=7",
+      "export": "benchmark",
+      "args": [
+        2048
+      ],
+      "expected": [
+        "1640197980"
+      ],
+      "license": "MIT",
+      "bytes": 596,
+      "sha256": "0816e8a167ea9b1321b5696b60c4204e16d61aeb59fe9c41a1af8bcd045bb381"
+    },
+    {
+      "id": "realworld/fin-ewma-volatility",
+      "name": "fin-ewma-volatility",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Finance & quant",
+      "description": "RiskMetrics EWMA rolling volatility and Bollinger breakout scanner",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/fin-ewma-volatility.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=8",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "1016871925"
+      ],
+      "license": "MIT",
+      "bytes": 911,
+      "sha256": "075f7d10a1b5b1cf3571cb8472f645e1b925a502ae008c8928f7b9958dccf391"
+    },
+    {
+      "id": "realworld/dsp-kalman-1d",
+      "name": "dsp-kalman-1d",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Signal processing & DSP",
+      "description": "1D Kalman state-estimation filter over noisy sensor trace",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/dsp-kalman-1d.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=9",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "1984830192"
+      ],
+      "license": "MIT",
+      "bytes": 355,
+      "sha256": "bb6edfb594aa0fa2d52f4a5521a72d21fe5411800a94195a6cf2c86e13c6f1ee"
+    },
+    {
+      "id": "realworld/dsp-goertzel-dtmf",
+      "name": "dsp-goertzel-dtmf",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Signal processing & DSP",
+      "description": "8-frequency Goertzel DTMF multi-tone detector bank",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/dsp-goertzel-dtmf.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=10",
+      "export": "benchmark",
+      "args": [
+        512
+      ],
+      "expected": [
+        "3756190050"
+      ],
+      "license": "MIT",
+      "bytes": 1952,
+      "sha256": "ea69ff5544931ba5eadab95de0c4ed6f2fee176e632fb56e274bf721da996d2c"
+    },
+    {
+      "id": "realworld/dsp-median-spike",
+      "name": "dsp-median-spike",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Signal processing & DSP",
+      "description": "Sliding 5-tap median impulse de-spiking signal filter",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/dsp-median-spike.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=11",
+      "export": "benchmark",
+      "args": [
+        16384
+      ],
+      "expected": [
+        "1241356622"
+      ],
+      "license": "MIT",
+      "bytes": 839,
+      "sha256": "f67ca35c9c5377fad0e165aaec4e5ad7e3dff9deda5ab6dbfb04983d2855e78e"
+    },
+    {
+      "id": "realworld/dsp-hilbert-envelope",
+      "name": "dsp-hilbert-envelope",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Signal processing & DSP",
+      "description": "15-tap FIR Hilbert transform analytic envelope extraction",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/dsp-hilbert-envelope.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=12",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "3646910688"
+      ],
+      "license": "MIT",
+      "bytes": 1142,
+      "sha256": "e333fddcdd5170287c117609b8198f0c97fe892a9b80e436f3e1639c1b3a7325"
+    },
+    {
+      "id": "realworld/opt-knapsack-dp",
+      "name": "opt-knapsack-dp",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Optimization & scheduling",
+      "description": "0/1 integer knapsack dynamic programming solver",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/opt-knapsack-dp.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=13",
+      "export": "benchmark",
+      "args": [
+        192
+      ],
+      "expected": [
+        "2972613347"
+      ],
+      "license": "MIT",
+      "bytes": 467,
+      "sha256": "bab657d8958f2fa227eb4090e1e8847e6633599ea71d95d694381af8a3733adc"
+    },
+    {
+      "id": "realworld/opt-tsp-2opt",
+      "name": "opt-tsp-2opt",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Optimization & scheduling",
+      "description": "Traveling Salesman 2-opt local search heuristic over Euclidean cities",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/opt-tsp-2opt.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=14",
+      "export": "benchmark",
+      "args": [
+        64
+      ],
+      "expected": [
+        "3592556415"
+      ],
+      "license": "MIT",
+      "bytes": 984,
+      "sha256": "9c335c9084754755650bd355e7c8e1f8bc9e2aea874fcede92d3d9a777204ae0"
+    },
+    {
+      "id": "realworld/opt-interval-schedule",
+      "name": "opt-interval-schedule",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Optimization & scheduling",
+      "description": "Weighted job interval scheduling via Shell sort and binary-search DP",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/opt-interval-schedule.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=15",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "1129963961"
+      ],
+      "license": "MIT",
+      "bytes": 873,
+      "sha256": "4631b289afae2b434962f11bfbed70625df057e11c05d7aba282069e82cb7f14"
+    },
+    {
+      "id": "realworld/opt-bin-packing",
+      "name": "opt-bin-packing",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Optimization & scheduling",
+      "description": "Best-fit decreasing bin packing heuristic",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/opt-bin-packing.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=16",
+      "export": "benchmark",
+      "args": [
+        512
+      ],
+      "expected": [
+        "1929246396"
+      ],
+      "license": "MIT",
+      "bytes": 1075,
+      "sha256": "10dc2ce4f9c83282e99f7f73eb4f6a60c235d13a0423342860ade0b87b3e5e52"
+    },
+    {
+      "id": "realworld/web-html-tokenize",
+      "name": "web-html-tokenize",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Web & browser engines",
+      "description": "WHATWG-style HTML tag, attribute, and text state-machine tokenizer",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/web-html-tokenize.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=17",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "823471735"
+      ],
+      "license": "MIT",
+      "bytes": 643,
+      "sha256": "a380f948e24641c8b78fd37a1a6c8f8968e7f5179118253e7cd64fcb604c9251"
+    },
+    {
+      "id": "realworld/web-css-selector",
+      "name": "web-css-selector",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Web & browser engines",
+      "description": "Compound descendant CSS selector matching over a 2048-node DOM tree",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/web-css-selector.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=18",
+      "export": "benchmark",
+      "args": [
+        2048
+      ],
+      "expected": [
+        "1313487967"
+      ],
+      "license": "MIT",
+      "bytes": 1192,
+      "sha256": "ecaee18219a37d15eb76ba2bc39530857d1d35858a98e37ba863b085a4ea9ea4"
+    },
+    {
+      "id": "realworld/web-diff-myers",
+      "name": "web-diff-myers",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Web & browser engines",
+      "description": "Myers O(ND) shortest edit-script sequence diff",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/web-diff-myers.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=19",
+      "export": "benchmark",
+      "args": [
+        256
+      ],
+      "expected": [
+        "890022063"
+      ],
+      "license": "MIT",
+      "bytes": 715,
+      "sha256": "0a29c92465837d4c320e6b8336e75517cc3b4ccfc204a406b4afe5360f88678e"
+    },
+    {
+      "id": "realworld/web-lru-cache",
+      "name": "web-lru-cache",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "Web & browser engines",
+      "description": "Doubly-linked LRU cache with Zipf-skewed lookup/eviction traffic",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/web-lru-cache.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=20",
+      "export": "benchmark",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "183432299"
+      ],
+      "license": "MIT",
+      "bytes": 681,
+      "sha256": "3192fcff271a363bc707f7bb18ae9653b556784c342f161ffe45959a2d86de1c"
+    },
+    {
+      "id": "realworld/json-serialize",
+      "name": "json-serialize",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "JSON & serialization",
+      "description": "JSON stringification with control/quote escaping, nested objects, arrays, and signed integers",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/json-serialize.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=21",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "4189312493"
+      ],
+      "license": "MIT",
+      "bytes": 3774,
+      "sha256": "1ac7e9acd84f6cfc326ce744438afb2e8e38c137333cf4a328314edf7cbb2960"
+    },
+    {
+      "id": "realworld/cbor-roundtrip",
+      "name": "cbor-roundtrip",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "JSON & serialization",
+      "description": "RFC 8949 CBOR structured map/array/string/int serialize and deserialize round-trip",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/cbor-roundtrip.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=22",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "4186104051"
+      ],
+      "license": "MIT",
+      "bytes": 3038,
+      "sha256": "278dcbeaae1ff50336dc916686ef9c8378abdbf1ccdf5a4f0ab8121f9a242d20"
+    },
+    {
+      "id": "realworld/protobuf-wire-codec",
+      "name": "protobuf-wire-codec",
+      "family": "realworld",
+      "kind": "realworld",
+      "category": "JSON & serialization",
+      "description": "Protobuf v3 structured message serialize and deserialize with zigzag, submessages, and packed varints",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/realworld/protobuf-wire-codec.wasm",
+      "source": "sources/realworld.c",
+      "source_define": "KIND=23",
+      "export": "benchmark",
+      "args": [
+        1024
+      ],
+      "expected": [
+        "3390447521"
+      ],
+      "license": "MIT",
+      "bytes": 3097,
+      "sha256": "bb8f902fa4458a19281220d3cd384f4552df29ff7fc4cedc86a25f3369d3000d"
+    },
+    {
+      "id": "micro/tiny-add",
+      "name": "tiny-add",
+      "family": "micro",
+      "kind": "micro",
+      "category": "Calls & memory",
+      "description": "Minimal two-argument addition module exercising fixed pipeline overhead",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/micro/tiny-add.wasm",
+      "source": "sources/wat/tiny-add.wat",
+      "export": "add",
+      "args": [
+        7,
+        5
+      ],
+      "expected": [
+        "12"
+      ],
+      "license": "MIT",
+      "bytes": 60,
+      "sha256": "b1db87bef75ea124f339b6331951ae1406581add804b44f6b6ccf696d0c3674a"
+    },
+    {
+      "id": "micro/fib-rec",
+      "name": "fib-rec",
+      "family": "micro",
+      "kind": "micro",
+      "category": "Calls & memory",
+      "description": "Recursive Fibonacci(28) stressing call/return stack frame overhead",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/micro/fib-rec.wasm",
+      "source": "sources/wat/fib-rec.wat",
+      "export": "fib",
+      "args": [
+        28
+      ],
+      "expected": [
+        "317811"
+      ],
+      "license": "MIT",
+      "bytes": 77,
+      "sha256": "c5823c8500d79b353f53731138f229f60778439f0e86c81a9648c6259eb00749"
+    },
+    {
+      "id": "micro/memory-sum",
+      "name": "memory-sum",
+      "family": "micro",
+      "kind": "micro",
+      "category": "Calls & memory",
+      "description": "Sequential linear-memory load/store accumulation loop",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/micro/memory-sum.wasm",
+      "source": "sources/wat/memory-sum.wat",
+      "export": "sum",
+      "args": [
+        512
+      ],
+      "expected": [
+        "0"
+      ],
+      "license": "MIT",
+      "bytes": 171,
+      "sha256": "12754a2abd37f9e5a727b0bf634230e78cd4c7c08f893f607629902ab4124fd9"
+    },
+    {
+      "id": "micro/memory-tree",
+      "name": "memory-tree",
+      "family": "micro",
+      "kind": "micro",
+      "category": "Calls & memory",
+      "description": "Recursive call tree with linear-memory load/store churn at every node",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/micro/memory-tree.wasm",
+      "source": "sources/wat/memory-tree.wat",
+      "export": "run",
+      "args": [
+        8,
+        24
+      ],
+      "expected": [
+        "1145872061923292664"
+      ],
+      "result_type": "i64",
+      "license": "MIT",
+      "bytes": 280,
+      "sha256": "0ddeb11924b3b9321e5dfdcc179dfd93033d893cb23f2ede5a3f59035a28a121"
+    },
+    {
+      "id": "micro/dispatch-indirect",
+      "name": "dispatch-indirect",
+      "family": "micro",
+      "kind": "micro",
+      "category": "Calls & memory",
+      "description": "Dynamic call_indirect dispatch through a typed function table",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/micro/dispatch-indirect.wasm",
+      "source": "sources/wat/dispatch-indirect.wat",
+      "export": "apply",
+      "args": [
+        2,
+        6,
+        7
+      ],
+      "expected": [
+        "42"
+      ],
+      "license": "MIT",
+      "bytes": 146,
+      "sha256": "89fa00dd4bd27901649f8857dbd9b9351439a12ce11c3f3d395d6ddc47dd09c1"
+    },
+    {
+      "id": "micro/many-funcs",
+      "name": "many-funcs",
+      "family": "micro",
+      "kind": "micro",
+      "category": "Calls & memory",
+      "description": "300 small functions exercising per-function compilation and call chains",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/micro/many-funcs.wasm",
+      "source": "sources/wat/many-funcs.wat",
+      "export": "run",
+      "args": [
+        5
+      ],
+      "expected": [
+        "464"
+      ],
+      "license": "MIT",
+      "bytes": 4867,
+      "sha256": "eea26d7633730a40e97f53f58e000018a468a60b595fdadd4e4638418ac7ef69"
+    },
+    {
+      "id": "micro/linked-list",
+      "name": "linked-list",
+      "family": "micro",
+      "kind": "micro",
+      "category": "Calls & memory",
+      "description": "Singly-linked list construction and dependent-load pointer chasing (4096 nodes)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/micro/linked-list.wasm",
+      "source": "sources/wat/linked-list.wat",
+      "export": "sum",
+      "args": [
+        4096
+      ],
+      "expected": [
+        "8386560"
+      ],
+      "license": "MIT",
+      "bytes": 206,
+      "sha256": "45eb1f997763ab466228a3adec5aae84ff6974a96d7ac72f77be2f24d0cc3a22"
+    },
+    {
+      "id": "calls/host-to-wasm",
+      "name": "host-to-wasm",
+      "family": "calls",
+      "kind": "call_host_to_wasm",
+      "category": "Call latency",
+      "description": "Repeated Host → Wasm → Host typed call boundary overhead",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "none",
+      "wasm": "wasm/micro/host-to-wasm.wasm",
+      "source": "sources/wat/host-to-wasm.wat",
+      "export": "call_id",
+      "args": [
+        41
+      ],
+      "expected": [
+        "42"
+      ],
+      "license": "MIT",
+      "bytes": 44,
+      "sha256": "9b489a26d411cd0829c5607dd4946a4fa87807800dd2c3b98f82997e22aab4a5"
+    },
+    {
+      "id": "calls/wasm-to-host",
+      "name": "wasm-to-host",
+      "family": "calls",
+      "kind": "call_wasm_to_host",
+      "category": "Call latency",
+      "description": "Wasm loop invoking an imported host function 100,000 times (Wasm → Host → Wasm)",
+      "wasm_version": "1.0",
+      "abi": "core",
+      "imports": "host_bench",
+      "wasm": "wasm/micro/wasm-to-host.wasm",
+      "source": "sources/wat/wasm-to-host.wat",
+      "export": "loop_host",
+      "args": [
+        100000
+      ],
+      "expected": [
+        "100000"
+      ],
+      "iterations": 100000,
+      "license": "MIT",
+      "bytes": 153,
+      "sha256": "79d57234c4eb7888cf8a4c21475c02de316b995abb32f4b8f7a1a5c3dd4360e9"
+    }
+  ]
+}
