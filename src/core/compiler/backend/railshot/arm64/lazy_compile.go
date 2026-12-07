@@ -550,6 +550,19 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		directPreparedBit := ^(^uint(0) >> 1)
 		directPreparedLightBit := directPreparedBit >> 1
 		directPreparedBoundedBit := directPreparedBit >> 2
+		guardedMemoryGrowBit := directPreparedBit >> 8
+		batchGrowsMemory := false
+		if lc.guardMode && lc.analysis != nil && lc.analysis.ValidFor(lc.m) &&
+			lc.analysis.Flags()&wasm.ValidatedFuncUsesMemoryGrow != 0 {
+			if _, multipleMemories := lc.m.MemoryType(1); !multipleMemories {
+				for i := range results {
+					if lc.analysis.Func(results[i].localIdx).Flags&wasm.ValidatedFuncUsesMemoryGrow != 0 {
+						batchGrowsMemory = true
+						break
+					}
+				}
+			}
+		}
 		for i := range results {
 			cur = (cur + 15) &^ 15
 			fIdx := results[i].localIdx
@@ -563,6 +576,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			}
 			if results[i].directPreparedBounded {
 				flags |= directPreparedBoundedBit
+			}
+			if batchGrowsMemory {
+				flags |= guardedMemoryGrowBit
 			}
 			lc.internalEntry[fIdx] = int(flags | uint(cur+results[i].internalOff))
 			copy(slab[cur:cur+len(results[i].code)], results[i].code)

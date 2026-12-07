@@ -522,22 +522,22 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	railshotConfigureGCTypeSubtypingTransitiveMismatchLink(gcTypeSubtypingTransitiveMismatchLinkSourceVariant, &compileOptions)
 	railshotConfigureGCTypeSubtypingNonFlatExport(exactGCTypeSubtypingNonFlatExportSource, &compileOptions)
 	railshotConfigureGCTypeSubtypingRefFuncGlobals(gcTypeSubtypingRefFuncGlobalsSourceVariant, &compileOptions)
+	useLazy := lazyCompilationSupported && cfg.lazyCompilation &&
+		cfg.codeProfile == nil && len(customInstructions) == 0 && !codegen.SourceChecks &&
+		!exactNativeGCRoots && !gcAllocationSites && !gcStructHelpers && !gcArrayHelpers &&
+		cfg.maxNativeCodeBytes == 0 && !cfg.gcCodeTelemetry && len(m.Code) > 0
 	var hostSegmentProofs *shared.HostSegmentProofs
-	if cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && importedFuncs > 0 && importedFuncs <= 64 && len(m.Code) != 0 {
+	if !useLazy && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && importedFuncs > 0 && importedFuncs <= 64 && len(m.Code) != 0 {
 		hostSegmentProofs = railshotHostSegmentProofs(m, &compileOptions)
 	}
 	var growCallCapacity int
 	var growCalls *shared.GrowCallSummary
-	if goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && validationAnalysis.ValidFor(m) && validationAnalysis.Flags()&wasm.ValidatedFuncUsesMemoryGrow != 0 {
+	if !useLazy && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && validationAnalysis.ValidFor(m) && validationAnalysis.Flags()&wasm.ValidatedFuncUsesMemoryGrow != 0 {
 		railshotGrowCallCapacity(&compileOptions, &growCallCapacity)
 		if _, multipleMemories := m.MemoryType(1); !multipleMemories && workers <= 1 && validationAnalysis.Flags()&wasm.ValidatedFuncHasDirectCall != 0 {
 			growCalls = railshotGrowCallSummary(m, &compileOptions)
 		}
 	}
-	useLazy := lazyCompilationSupported && cfg.lazyCompilation &&
-		cfg.codeProfile == nil && len(customInstructions) == 0 && !codegen.SourceChecks &&
-		!exactNativeGCRoots && !gcAllocationSites && !gcStructHelpers && !gcArrayHelpers &&
-		cfg.maxNativeCodeBytes == 0 && !cfg.gcCodeTelemetry && len(m.Code) > 0
 	var lazyState *compiledLazyState
 	var cm *railshotCompiledModule
 	if useLazy {
@@ -615,7 +615,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 			internalEntry[i] = markDirectPreparedBoundedEntry(internalEntry[i])
 		}
 	}
-	if goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && validationAnalysis.ValidFor(m) {
+	if !useLazy && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && validationAnalysis.ValidFor(m) {
 		if _, multipleMemories := m.MemoryType(1); !multipleMemories {
 			grows, ok := growCalls.GrowingFunctions(m, &validationAnalysis)
 			growCalls.Release()
