@@ -14,6 +14,7 @@ import (
 	"slices"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -1130,7 +1131,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 					f.pushCtrl(&fr)
 					return nil
 				}
-				if f.gcArrayHelpers {
+				if f.gcArrayHelpers && recipeFacts.mayHaveEffect(shared.SourceGC) {
 					f.emitGCArrayCopyPrefix(r)
 				}
 				f.emitPureReduce(r)

@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -351,6 +352,13 @@ type loopRecipeFacts struct {
 	loads, stores uint8
 	signedShift   bool
 	complete      bool
+	effects       shared.SourceEffects
+}
+
+// mayHaveEffect is conservative until the matching loop end was decoded.
+// These are Wasm effects; native register clobbers and safepoints are separate.
+func (facts loopRecipeFacts) mayHaveEffect(effect shared.SourceEffects) bool {
+	return !facts.complete || facts.effects&effect != 0
 }
 
 func scanLoopSetLocals(source *wasm.Reader, classifier wasm.ModuleInstructionClassifier, dst []uint16, uses *scopedLoopConstUses) ([]uint16, bool) {
@@ -358,6 +366,9 @@ func scanLoopSetLocals(source *wasm.Reader, classifier wasm.ModuleInstructionCla
 }
 
 func scanLoopSetLocalsFacts(source *wasm.Reader, classifier wasm.ModuleInstructionClassifier, dst []uint16, uses *scopedLoopConstUses, facts *loopRecipeFacts) (setLocals []uint16, hasCall bool) {
+	if facts != nil {
+		*facts = loopRecipeFacts{}
+	}
 	reader := *source
 	r := &reader
 	start := r.Offset()
@@ -381,6 +392,11 @@ func scanLoopSetLocalsFacts(source *wasm.Reader, classifier wasm.ModuleInstructi
 		op, err := r.Byte()
 		if err != nil {
 			return nil, true
+		}
+		// Prefix subopcodes are classified below after their immediates have
+		// been decoded. Unknown instructions retain every possible effect.
+		if facts != nil && (op < 0xfb || op > 0xfe) {
+			facts.effects |= shared.OpcodeEffects(op)
 		}
 		if uses != nil && uses.work != nil && (op == 0xfb || op == 0xfe) {
 			uses.blocked = true
@@ -472,6 +488,13 @@ func scanLoopSetLocalsFacts(source *wasm.Reader, classifier wasm.ModuleInstructi
 			}
 		} else if err := classifier.ClassifyInto(r, op, &imm); err != nil {
 			return nil, true
+		}
+		if facts != nil && op >= 0xfb && op <= 0xfe {
+			if imm.Prefix == op {
+				facts.effects |= shared.PrefixedOpcodeEffects(op, imm.Subopcode)
+			} else {
+				facts.effects |= shared.SourceUnknown
+			}
 		}
 		if uses != nil && (usesBulkScratch(imm.Kind) || wideScopedLoopConstsEnabled && scopedConstTableBarrier(imm.Kind)) {
 			uses.blocked = true
