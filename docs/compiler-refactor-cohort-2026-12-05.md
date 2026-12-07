@@ -5279,3 +5279,23 @@ After discarding the handoff, the preparatory proof-state refactor was also
 reverted: it no longer has a production consumer and its intermediate screen
 did not show a compile-time gain. The experiment remains reproducible from
 commit `09f61ae92` and the saved handoff patch above.
+
+## Direct deferred-op dispatch (discarded)
+
+A temporary ARM64 prototype dispatched deferred operations with one direct
+opcode switch instead of sequential classification helpers. It retained the
+same lowering calls and sign-extension feature gate. Backend, public runtime,
+and register-check backend suites passed. The linked host `condense` symbol
+was 320 bytes versus 368 bytes in the control; symbol size is not an RSS or
+latency measurement.
+
+Thirty alternating fresh-process pairs per reconstructed workload using Go
+1.27.1 on Darwin ARM64, one worker and the shared lock measured geometric
+candidate/control ratios of 1.0027 compile and 0.9970 peak RSS. Native sizes
+matched, but image hashes, metadata, execution timing, TinyGo, and all feature
+profiles were not checked. Background activity and binary layout limit
+precision. This does not establish a compile-time gain, so the duplicated
+classification was discarded. The patch, raw samples and host audit are
+`/tmp/wago-condense-dispatch.patch`, `/tmp/wago-condense-dispatch-173.jsonl`,
+and `/tmp/wago-condense-dispatch-audit.txt` while available. The inputs are
+locally reconstructed and not verified as the historical sealed corpus.
