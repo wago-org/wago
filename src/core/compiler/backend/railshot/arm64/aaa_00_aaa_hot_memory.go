@@ -891,13 +891,17 @@ func (f *fn) memStore(r *wasm.Reader, size int) error {
 		read = checkProtectRead(f, vreg, false, vtyp.is64())
 	}
 	addrLocal, addrOK := localAddressKey(f.s.back())
-	ea, eaOwned, _, disp := f.memAddr(off, size, true, 0, guard)
+	ea, eaOwned, _, disp, uxtw := f.memAddrMode(off, size, true, 0, guard, true)
 	f.pinned = f.pinned.add(ea)
 	f.materializePendingLoadsBeforeStore(ea, addrLocal, addrOK, disp, size)
 	if regallocCheckEnabled {
 		checkRestoreRead(f, read)
 	}
-	f.storeLinearIdx(ea, vreg, disp, size)
+	if uxtw {
+		f.a.StoreIdxUXTW(linMemReg, ea, vreg, disp, size)
+	} else {
+		f.storeLinearIdx(ea, vreg, disp, size)
+	}
 	f.pinned = f.pinned.remove(ea)
 	f.pinned = f.pinned.remove(vreg)
 	if eaOwned {

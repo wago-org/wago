@@ -702,6 +702,24 @@ func (a *Asm) StrIdx(rt, rn, rm Reg, size int) {
 	a.word(0x38206800 | sizeField(size) | r(rm)<<16 | r(rn)<<5 | r(rt))
 }
 
+// StrIdxUXTW stores the low `size` bytes of rt to [rn + uint32(rm)] (unscaled byte offset).
+func (a *Asm) StrIdxUXTW(rt, rn, rm Reg, size int) {
+	a.word(0x38204800 | sizeField(size) | r(rm)<<16 | r(rn)<<5 | r(rt))
+}
+
+// FLdrIdxUXTW loads scalar f32/f64 rt = [rn + uint32(rm)] (unscaled byte offset).
+func (a *Asm) FLdrIdxUXTW(rt, rn, rm Reg, f64 bool) {
+	a.word(fbase(f64, 0xBC604800, 0xFC604800) | r(rm)<<16 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(rt))
+	}
+}
+
+// FStrIdxUXTW stores scalar f32/f64 rt to [rn + uint32(rm)] (unscaled byte offset).
+func (a *Asm) FStrIdxUXTW(rt, rn, rm Reg, f64 bool) {
+	a.word(fbase(f64, 0xBC204800, 0xFC204800) | r(rm)<<16 | r(rn)<<5 | r(rt))
+}
+
 // --- Loads / stores: scalar-FP + vector scaled-immediate offset ---
 
 func (a *Asm) ldStrScaled(base uint32, shift uint, rt, rn Reg, off uint32) bool {
@@ -1355,6 +1373,67 @@ func (a *Asm) StrFIdx(base, index, src Reg, disp int32, f64 bool) {
 	a.addDispX16(disp)
 	a.word(fbase(f64, 0xBC206800, 0xFC206800) | r(XZR)<<16 | r(X16)<<5 | r(src))
 }
+
+// StoreIdxUXTW is StoreIdx for a memory32 byte index whose upper register half
+// is not known canonical, folding UXTW into the store or address ADD.
+func (a *Asm) StoreIdxUXTW(base, index, src Reg, disp int32, size int) {
+	if disp == 0 {
+		a.StrIdxUXTW(src, base, index, size)
+		return
+	}
+	a.AddExtUXTW(X16, base, index)
+	if a.storeDisp(src, X16, disp, size) {
+		return
+	}
+	a.addDispX16(disp)
+	a.StrIdx(src, X16, XZR, size)
+}
+
+// LdrFIdxUXTW is LdrFIdx for a memory32 byte index whose upper register half
+// is not known canonical, folding UXTW into the load or address ADD.
+func (a *Asm) LdrFIdxUXTW(dst, base, index Reg, disp int32, f64 bool) {
+	if disp == 0 {
+		a.FLdrIdxUXTW(dst, base, index, f64)
+		return
+	}
+	a.AddExtUXTW(X16, base, index)
+	if foldIdxDispEnabled && a.DenseIdxDisp {
+		shift := uint(2)
+		if f64 {
+			shift = 3
+		}
+		if disp >= 0 && a.ldStrScaled(fbase(f64, 0xBD400000, 0xFD400000), shift, dst, X16, uint32(disp)) {
+			return
+		}
+	}
+	a.addDispX16(disp)
+	a.word(fbase(f64, 0xBC606800, 0xFC606800) | r(XZR)<<16 | r(X16)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
+
+// StrFIdxUXTW is StrFIdx for a memory32 byte index whose upper register half
+// is not known canonical, folding UXTW into the store or address ADD.
+func (a *Asm) StrFIdxUXTW(base, index, src Reg, disp int32, f64 bool) {
+	if disp == 0 {
+		a.FStrIdxUXTW(src, base, index, f64)
+		return
+	}
+	a.AddExtUXTW(X16, base, index)
+	if foldIdxDispEnabled && a.DenseIdxDisp {
+		shift := uint(2)
+		if f64 {
+			shift = 3
+		}
+		if disp >= 0 && a.ldStrScaled(fbase(f64, 0xBD000000, 0xFD000000), shift, src, X16, uint32(disp)) {
+			return
+		}
+	}
+	a.addDispX16(disp)
+	a.word(fbase(f64, 0xBC206800, 0xFC206800) | r(XZR)<<16 | r(X16)<<5 | r(src))
+}
+
 func (a *Asm) LdrQIdx(rt, rn, rm Reg, disp int32) {
 	if disp == 0 {
 		a.word(0x3CE06800 | r(rm)<<16 | r(rn)<<5 | r(rt))

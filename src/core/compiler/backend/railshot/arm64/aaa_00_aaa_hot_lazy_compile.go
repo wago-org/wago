@@ -728,7 +728,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 
 	// Publish the entire batch directly into the contiguous MAP_JIT slab under
 	// a single pthread_jit_write_protect_np toggle + sys_icache_invalidate.
-	_, _, err := lc.jitArena.PublishBatchAtOffset(totalEmitBytes, 16, func(slab []byte, startOff int) (int, error) {
+	_, _, err := lc.jitArena.PublishBatchAtOffset(totalEmitBytes, 64, func(slab []byte, startOff int) (int, error) {
 		cur := startOff
 		const internalOffsetMask = (uint(1) << 54) - 1
 		directPreparedBit := ^(^uint(0) >> 1)

@@ -1198,8 +1198,11 @@ func (f *fn) fload(r *wasm.Reader, f64 bool) error {
 	if floatLoadSpanEnabled && f.localBase == 0 {
 		rangeExtent = f.loadRangeExtent(r, off, size)
 	}
-	ea, eaOwned, borrow, disp := f.memAddr(off, size, true, rangeExtent, f.guardMode)
+	ea, eaOwned, borrow, disp, uxtw := f.memAddrMode(off, size, true, rangeExtent, f.guardMode, true)
 	st := fmemRefStorage(ea, disp, f64, borrow, aliasLocal)
+	if uxtw {
+		st = st.withMemUXTW()
+	}
 	if !f.guardMode {
 		st.markMemBoundsProven()
 	}
@@ -1246,10 +1249,14 @@ func (f *fn) fstore(r *wasm.Reader, f64 bool) error {
 		return nil
 	}
 	addrLocal, addrOK := localAddressKey(f.s.back())
-	ea, eaOwned, _, disp := f.memAddr(off, size, true, 0, f.guardMode)
+	ea, eaOwned, _, disp, uxtw := f.memAddrMode(off, size, true, 0, f.guardMode, true)
 	f.pinned = f.pinned.add(ea)
 	f.materializePendingLoadsBeforeStore(ea, addrLocal, addrOK, disp, size)
-	f.a.StrFIdx(linMemReg, ea, xmm, disp, f64)
+	if uxtw {
+		f.a.StrFIdxUXTW(linMemReg, ea, xmm, disp, f64)
+	} else {
+		f.a.StrFIdx(linMemReg, ea, xmm, disp, f64)
+	}
 	f.pinned = f.pinned.remove(ea)
 	f.fpinned = previousPins
 	if eaOwned {
@@ -1272,7 +1279,11 @@ func (f *fn) loadFMemRef(dst Reg, e *elem) {
 		defer f.switchProfileOrigin(previous)
 	}
 	st := e.st
-	f.a.LdrFIdx(dst, linMemReg, st.reg, st.memDisp(), st.typ == mtF64)
+	if st.memUXTW() {
+		f.a.LdrFIdxUXTW(dst, linMemReg, st.reg, st.memDisp(), st.typ == mtF64)
+	} else {
+		f.a.LdrFIdx(dst, linMemReg, st.reg, st.memDisp(), st.typ == mtF64)
+	}
 }
 
 func fsize(f64 bool) int {
