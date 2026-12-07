@@ -5,12 +5,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build darwin && arm64 && !tinygo && !wago_standalone && !wago_standalone_generator
+//go:build linux && riscv64 && !tinygo && !wago_target_tinygo && !wago_standalone && !wago_standalone_generator
 
 package wago
 
 import (
-	railshot "github.com/wago-org/wago/src/core/compiler/backend/railshot/arm64"
+	railshot "github.com/wago-org/wago/src/core/compiler/backend/railshot/riscv64"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -21,8 +21,11 @@ type compiledLazyState struct {
 }
 
 func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis) (*compiledLazyState, error) {
+	opts.Interruptible = true
+	opts.ForeignTableCalls = true
+	opts.InvocationContext = true
 	lc, err := railshot.NewLazyCompiler(m, opts, analysis)
-	if err != nil {
+	if err != nil || lc == nil {
 		return nil, err
 	}
 	return &compiledLazyState{compiler: lc}, nil
@@ -43,8 +46,6 @@ func (s *compiledLazyState) trimAfterMetadata(m *wasm.Module) {
 	if s == nil || m == nil {
 		return
 	}
-	// Release module sections already extracted into *Compiled metadata so
-	// lazy compilation does not pin duplicate Go-heap slices.
 	m.Data = nil
 	m.Customs = nil
 	m.NameSec = nil
@@ -63,6 +64,13 @@ func (s *compiledLazyState) reserveBase() (uintptr, error) {
 		return 0, nil
 	}
 	return s.compiler.ReserveBase()
+}
+
+func (s *compiledLazyState) publishedSpan() ([]byte, uintptr) {
+	if s == nil || s.compiler == nil {
+		return nil, 0
+	}
+	return s.compiler.PublishedSpan()
 }
 
 func (s *compiledLazyState) usedBytes() int {
@@ -86,6 +94,13 @@ func (s *compiledLazyState) ensureCompiled1(localIdx int) error {
 	}
 	_, err := s.compiler.EnsureReachable(localIdx)
 	return err
+}
+
+func (s *compiledLazyState) isCompiled(localIdx int) bool {
+	if s == nil || s.compiler == nil {
+		return false
+	}
+	return s.compiler.IsCompiled(localIdx)
 }
 
 func (s *compiledLazyState) compiledCount() int {

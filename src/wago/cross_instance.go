@@ -80,6 +80,9 @@ func (in *Instance) ExportedFunc(name string) (*InstanceExport, error) {
 	if li < 0 || li >= len(in.c.Funcs) {
 		return nil, fmt.Errorf("export %q function index %d out of range", name, gfi)
 	}
+	if err := in.c.ensureLazyCompiled1(li); err != nil {
+		return nil, err
+	}
 	sig := in.c.Funcs[li]
 	in.markNativeControlShared()
 	return &InstanceExport{inst: in, localIdx: li, params: sig.Params, results: sig.Results}, nil

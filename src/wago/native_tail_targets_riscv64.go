@@ -148,6 +148,9 @@ func rv64PrepareTailTargets(in *Instance, imports resolvedImports, sharedBase ui
 			if local >= len(in.c.Entry) || local >= len(in.c.Funcs) {
 				return fmt.Errorf("RV64 tail target function directory")
 			}
+			if lazy := in.c.lazyState(); lazy != nil && !lazy.isCompiled(local) {
+				continue
+			}
 			entry = uint64(in.base) + uint64(in.c.Entry[local])
 			home, context = uint64(in.jm.LinMemBase()), uint64(in.nativeContext)
 		} else {
@@ -226,7 +229,24 @@ func rv64ValidateTailTargets(in *Instance) error {
 			if local >= len(in.c.Entry) {
 				return fmt.Errorf("RV64 tail target local function index")
 			}
-			expected = uint64(in.base) + uint64(in.c.Entry[local])
+			if lazy := in.c.lazyState(); lazy != nil {
+				if !lazy.isCompiled(local) {
+					if !rv64EmptyTailTargetRow(row) {
+						return fmt.Errorf("RV64 uncompiled lazy tail row must be empty")
+					}
+					continue
+				}
+				expected = uint64(in.base) + uint64(in.c.Entry[local])
+				if rv64EmptyTailTargetRow(row) && expected != 0 && expected&15 == 0 {
+					binary.LittleEndian.PutUint64(row, expected)
+					binary.LittleEndian.PutUint64(row[8:], home)
+					binary.LittleEndian.PutUint64(row[16:], context)
+					binary.LittleEndian.PutUint64(row[24:], flags)
+					entry = expected
+				}
+			} else {
+				expected = uint64(in.base) + uint64(in.c.Entry[local])
+			}
 		} else {
 			if !hostFunctionImportsBuilt {
 				return fmt.Errorf("RV64 imported tail target exceeds the standalone runtime profile")
