@@ -226,9 +226,9 @@ func (f *fn) emitSelect() {
 		f.fpinned = f.fpinned.add(aX)
 		bX := f.materializeF(b)
 		f.pinned = f.pinned.remove(condReg)
-		skip := f.a.Cbnz64(condReg) // cond != 0 → keep a (CBNZ fuses test+branch)
-		f.a.FmovReg(aX, bX, f64)    // cond == 0 → a = b
-		f.patchBranch19(skip, f.a.Len())
+		f.stats.peep("select-fcsel")
+		f.a.CmpImm32(condReg, 0)
+		f.a.Fcsel(aX, bX, aX, condE, f64) // cond == 0 → a = b (branchless)
 		f.fpinned = f.fpinned.remove(aX)
 		f.releaseF(bX)
 		f.release(condReg)
@@ -281,8 +281,29 @@ func (f *fn) trySelectOnFlags(cond *elem) bool {
 		return false
 	}
 	at, bt := rootMachineType(aRoot), rootMachineType(bRoot)
-	if at.isFloat() || at.isV128() || bt.isFloat() || bt.isV128() {
+	if at.isV128() || bt.isV128() {
 		return false
+	}
+	if at.isFloat() || bt.isFloat() {
+		typ := at
+		if !typ.isFloat() {
+			typ = bt
+		}
+		f64 := typ == mtF64
+		aX := f.materializeF(aRoot)
+		f.fpinned = f.fpinned.add(aX)
+		bX := f.materializeF(bRoot)
+		f.fpinned = f.fpinned.add(bX)
+		cc := f.condenseToFlags(cond)
+		f.stats.peep("select-flags-fcsel")
+		f.a.Fcsel(aX, aX, bX, cc, f64) // cond true → a, cond false → b (branchless)
+		f.fpinned = f.fpinned.remove(aX)
+		f.fpinned = f.fpinned.remove(bX)
+		f.releaseF(bX)
+		f.erase(bRoot)
+		f.erase(aRoot)
+		f.pushFReg(aX, typ)
+		return true
 	}
 	w := at.is64() || bt.is64()
 	// Materialize nonzero branches into owned registers BEFORE the compare: their

@@ -10,6 +10,8 @@
 package arm64
 
 import (
+	"math/bits"
+
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
 
@@ -87,6 +89,9 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	}
 
 	if r := f.tryInvertedLogical(node, left, right, dest); r != regNone {
+		return r
+	}
+	if r := f.tryBitfieldExtract(node, left, right, dest); r != regNone {
 		return r
 	}
 
@@ -709,6 +714,104 @@ func (f *fn) tryInvertedLogical(node, left, right *elem, dest Reg) Reg {
 		f.release(rm)
 	}
 	f.stats.peep("inverted-logical")
+	f.consumeBlockBelow(node)
+	f.occupy(node, rd)
+	return rd
+}
+
+// tryBitfieldExtract fuses `(x >>u s) & ((1<<w)-1)` and `(x << s1) >>{u,s} s2`
+// into a single ARM64 UBFX or SBFX instruction.
+func (f *fn) tryBitfieldExtract(node, left, right *elem, dest Reg) Reg {
+	if right.elemKind() != ekValue || right.st.kind != stConst || !left.isDeferred() {
+		return regNone
+	}
+	typ := node.st.typ
+	if typ != mtI32 && typ != mtI64 {
+		return regNone
+	}
+	if left.st.typ != typ {
+		return regNone
+	}
+	w := typ.is64()
+	bitWidth := uint8(32)
+	if w {
+		bitWidth = 64
+	}
+	var src *elem
+	var lsb, width uint8
+	var signed bool
+	switch node.deferredOp() {
+	case opAnd:
+		if left.deferredOp() != opShrU {
+			return regNone
+		}
+		shArg := f.s.arg1(left)
+		if shArg == nil || shArg.elemKind() != ekValue || shArg.st.kind != stConst {
+			return regNone
+		}
+		s := uint8(shArg.st.cval & int64(bitWidth-1))
+		if s == 0 {
+			return regNone
+		}
+		var mask uint64
+		if w {
+			mask = uint64(right.st.cval)
+		} else {
+			mask = uint64(uint32(right.st.cval))
+		}
+		if mask == 0 || mask&(mask+1) != 0 {
+			return regNone
+		}
+		mw := uint8(bits.OnesCount64(mask))
+		if mw == 0 {
+			return regNone
+		}
+		if s+mw > bitWidth {
+			mw = bitWidth - s
+		}
+		src = f.s.arg0(left)
+		lsb, width = s, mw
+	case opShrU, opShrS:
+		if left.deferredOp() != opShl {
+			return regNone
+		}
+		sh1Arg := f.s.arg1(left)
+		if sh1Arg == nil || sh1Arg.elemKind() != ekValue || sh1Arg.st.kind != stConst {
+			return regNone
+		}
+		s1 := uint8(sh1Arg.st.cval & int64(bitWidth-1))
+		s2 := uint8(right.st.cval & int64(bitWidth-1))
+		if s1 == 0 || s2 < s1 || s2 >= bitWidth {
+			return regNone
+		}
+		src = f.s.arg0(left)
+		lsb = s2 - s1
+		width = bitWidth - s2
+		signed = node.deferredOp() == opShrS
+	default:
+		return regNone
+	}
+	if src == nil || width == 0 || lsb+width > bitWidth {
+		return regNone
+	}
+	rn, ownRN := f.materializeRead(src)
+	rd := dest
+	if rd == regNone {
+		if ownRN {
+			rd = rn
+		} else {
+			rd = f.allocReg(maskOf(rn))
+		}
+	}
+	if signed {
+		f.a.Sbfx(rd, rn, lsb, width, !w)
+	} else {
+		f.a.Ubfx(rd, rn, lsb, width, !w)
+	}
+	if ownRN && rn != rd {
+		f.release(rn)
+	}
+	f.stats.peep("bitfield-extract")
 	f.consumeBlockBelow(node)
 	f.occupy(node, rd)
 	return rd
