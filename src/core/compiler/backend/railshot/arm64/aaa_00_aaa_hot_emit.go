@@ -1075,7 +1075,7 @@ func isFusableMul(s *stack, e *elem) bool {
 	arg0, arg1 := s.arg0(e), s.arg1(e)
 	return arg0 != nil && arg1 != nil &&
 		(arg0.elemKind() == ekValue && arg1.elemKind() == ekValue ||
-			pureMulAddOperand(s, arg0, 4) && pureMulAddOperand(s, arg1, 4))
+			pureMulAddOperand(s, arg0, 8) && pureMulAddOperand(s, arg1, 8))
 }
 
 // tryMulAddFuse fuses add(c, a*b) → MADD (d = c + a*b) and sub(c, a*b) → MSUB
@@ -1105,7 +1105,7 @@ func (f *fn) tryMulAddFuse(node *elem, dest Reg, w bool) Reg {
 			mul, addend = arg0, arg1 // affine MUL-immediate-SUB cover only
 		}
 	}
-	if mul == nil || (addend.elemKind() != ekValue && !pureMulAddOperand(f.s, addend, 4)) {
+	if mul == nil || (addend.elemKind() != ekValue && !pureMulAddOperand(f.s, addend, 8)) {
 		return regNone
 	}
 	if result := f.tryMulAddAffineImmediate(node, mul, addend, dest, w); result != regNone {

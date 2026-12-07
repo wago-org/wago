@@ -509,7 +509,7 @@ func pureMulAddOperand(s *stack, e *elem, budget int) bool {
 		return false
 	}
 	switch e.deferredOp() {
-	case opAdd, opSub, opMul, opAnd, opOr, opXor:
+	case opAdd, opSub, opMul, opAnd, opOr, opXor, opShl, opShrS, opShrU:
 		return pureMulAddOperand(s, s.arg0(e), budget-1) && pureMulAddOperand(s, s.arg1(e), budget-1)
 	}
 	return false
