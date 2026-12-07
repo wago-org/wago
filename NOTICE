@@ -32,6 +32,16 @@ the following terms:
 
 Additional contributors are recorded in the version-control history.
 
+Architectural acknowledgements (clean-room MPL-2.0 implementations inspired by
+published research and open-source designs):
+
+* Wizard Research Engine (control-flow sidetable design) — Ben L. Titzer
+  (OOPSLA 2022, arXiv:2205.01183)
+* TPDE (direct single-pass fused lowering concepts) — Tobias Schwarz,
+  Tobias Kamm, Alexis Engelke (TUM, 2025, arXiv:2505.22610)
+* Cranelift Acyclic E-Graphs (bounded local value-numbering concepts) —
+  Chris Fallin (Bytecode Alliance)
+
 Pinned conformance submodules, imported regression corpora, benchmark inputs,
 and external libraries retain the licenses and provenance recorded alongside
 them. The regression corpus has its own tests/corpus/regressions/LICENSE;
