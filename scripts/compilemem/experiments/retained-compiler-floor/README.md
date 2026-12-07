@@ -74,3 +74,25 @@ and capture. The temporary overlay and raw samples are
 `/tmp/wago-env-constant-overlay.json` and
 `/tmp/wago-env-constant-floor-173.jsonl`; the host audit is
 `/tmp/wago-env-constant-floor-audit.txt`.
+
+## Serial-only linker ablation
+
+A non-production overlay forced serial ARM64 backend compilation, hint
+scanning and Wasm function validation. The resulting binary no longer exposed
+`compileModuleParallel`, `scanModuleHintsParallel`, or
+`validateFunctionsParallel` symbols in `go tool nm`. It does not implement
+requested parallel worker behavior and is not a production candidate.
+
+Fifteen alternating fresh-process pairs per reconstructed workload compared
+the same retained-compiler driver with and without the overlay. Mean
+workload-median pre-compile RSS was 5,559,195 and 5,575,958 bytes respectively
+(geometric ratio 1.0030). A separate full-compile capture measured geometric
+candidate/control ratios of 0.9951 for compile time and 1.0025 for peak RSS;
+native sizes matched. Changed executable layout and host activity limit
+precision. These results do not show a large serial-caller benefit from
+removing the three paths, and do not measure parallel workloads, complete
+metadata, native byte equality or execution. Each capture held the shared host
+lock independently. Overlay, samples and audits are
+`/tmp/wago-no-parallel-overlay.json`,
+`/tmp/wago-no-parallel-{floor,compile}-173.jsonl`, and
+`/tmp/wago-no-parallel-{floor,compile}-audit.txt`.
