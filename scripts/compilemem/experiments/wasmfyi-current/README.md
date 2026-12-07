@@ -118,3 +118,5 @@ measurement. It counted 477 functions and 72,965 instructions in this snapshot;
 `local.get; i32.const; i32.add` was the most frequent triple, with 4,025 static
 occurrences. Immediate widths and optimization eligibility are not counted, so
 this does not predict the coverage or benefit of any specialized lowering.
+Of those 4,025 triples, 2,447 use a one-byte encoded constant. This static
+count does not account for runtime compiler-state gates or repeated compilation.

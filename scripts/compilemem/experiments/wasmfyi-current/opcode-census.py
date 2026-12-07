@@ -14,6 +14,7 @@ opcodes = collections.Counter()
 pairs = collections.Counter()
 triples = collections.Counter()
 functions = 0
+short_local_const_add = 0
 
 
 def skip_leb(data, offset):
@@ -31,7 +32,7 @@ def unsigned_leb(data, offset):
 
 
 def scan_code(data, offset, section_end, ident):
-    global functions
+    global functions, short_local_const_add
     count, offset = unsigned_leb(data, offset)
     for _ in range(count):
         size, offset = unsigned_leb(data, offset)
@@ -42,11 +43,15 @@ def scan_code(data, offset, section_end, ident):
             offset += 1  # value type
         depth = 1
         prior = []
+        previous_short_const = False
         functions += 1
         while offset < end:
             op = data[offset]
             offset += 1
             opcodes[op] += 1
+            if op == 0x6a and prior == [0x20, 0x41] and previous_short_const:
+                short_local_const_add += 1
+            short_const = False
             if prior:
                 pairs[(prior[-1], op)] += 1
             if len(prior) > 1:
@@ -60,7 +65,9 @@ def scan_code(data, offset, section_end, ident):
                 if depth == 0:
                     break
             elif op in (0x0c, 0x0d, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24, 0x3f, 0x40, 0x41, 0x42):
+                start = offset
                 offset = skip_leb(data, offset)
+                short_const = op == 0x41 and offset == start + 1
             elif op == 0x0e:
                 labels, offset = unsigned_leb(data, offset)
                 for _ in range(labels + 1):
@@ -76,6 +83,7 @@ def scan_code(data, offset, section_end, ident):
                 pass
             else:
                 raise ValueError(f"{ident}: unsupported opcode {op:#x}")
+            previous_short_const = short_const
         if depth != 0 or offset != end:
             raise ValueError(f"{ident}: incomplete or malformed function")
     if offset != section_end:
@@ -101,6 +109,7 @@ for workload in manifest:
         offset = end
 
 print("modules", len(manifest), "functions", functions, "instructions", sum(opcodes.values()))
+print("local.get / one-byte i32.const / i32.add", short_local_const_add)
 for label, counter in (("opcodes", opcodes), ("pairs", pairs), ("triples", triples)):
     entries = []
     for key, count in counter.most_common(15):
