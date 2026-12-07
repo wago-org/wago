@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Collect branch patch-wrapper coverage; this is not a timing benchmark."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+parser = argparse.ArgumentParser()
+parser.add_argument("manifest", type=Path)
+parser.add_argument("binary", type=Path)
+parser.add_argument("output", type=Path)
+args = parser.parse_args()
+rows = json.loads(args.manifest.read_text())
+with args.output.open("x") as output:
+    for row in rows:
+        artifact = Path(row["artifact"])
+        if hashlib.sha256(artifact.read_bytes()).hexdigest() != row["sha256"]:
+            raise ValueError(f"artifact hash mismatch: {row['id']}")
+        result = subprocess.run([str(args.binary.resolve()), str(artifact)], capture_output=True, text=True, check=True)
+        counts = []
+        for line in result.stderr.splitlines():
+            if line.startswith("WAGO_BRANCH_CENSUS "):
+                size, branches, covered, mismatched = map(int, line.split()[1:])
+                counts.append({"bytes": size, "branches": branches, "covered": covered, "mismatched": mismatched})
+        output.write(json.dumps({"id": row["id"], "sha256": row["sha256"], "functions": counts}) + "\n")

@@ -5494,3 +5494,25 @@ separately to the preceding branch. Raw capture and summary are
 `/tmp/wago-binary-production-vs-main-163.jsonl` and
 `/tmp/wago-binary-production-vs-main-163-summary.json` while available.
 
+## Native branch patch-wrapper census
+
+An instrumented ARM64 overlay recorded site and target pairs at the backend's
+`patchBranch19` and `patchBranch26` wrappers, then independently decoded the
+finished native words at finalizer entry. It omitted functions marked as
+containing opaque fragments and counted only direct branch destinations inside
+the function. The local 163-contract snapshot yielded 472 scanned finalizer
+invocations, 219,848 native bytes and 3,924 in-range direct branches. Of those
+branches, 3,166 had matching wrapper records and none had a recorded but
+different target. Of 172 invocations with at least one such branch, only 11
+had complete wrapper coverage; another 300 had no in-range direct branches.
+Four contracts produced no census rows, including any skipped opaque cases.
+
+This is a diagnostic count, not a timing or RSS measurement. It does not prove
+that any target inventory is safe for rewriting: direct encoder patches,
+other branch forms, late changes, entry offsets, indirect branches, opaque
+fragments and branch-target validation require coverage too. The existing
+finalizer also collects rewrite candidates in its native-word walk, so simply
+handing it these records would not eliminate that walk. The shared host lock
+covered build and capture. Hash-checked per-contract data are in
+`/tmp/wago-branch-target-census-163.jsonl` while available.
+
