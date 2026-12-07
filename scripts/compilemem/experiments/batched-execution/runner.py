@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import pathlib
 import random
@@ -26,6 +27,9 @@ parser.add_argument("--scenario", choices=("steady", "compile", "first-call"), r
 parser.add_argument("--launches", type=int, default=16)
 parser.add_argument("--samples", type=int, default=15)
 parser.add_argument("--operations", type=int, default=1)
+parser.add_argument("--stateless-only", action="store_true")
+parser.add_argument("--calibration-summary", type=pathlib.Path)
+parser.add_argument("--target-sample-ns", type=int, default=100_000)
 parser.add_argument("--baseline-env", action="append", default=[])
 parser.add_argument("--candidate-env", action="append", default=[])
 parser.add_argument("--workload", action="append", default=[])
@@ -34,6 +38,8 @@ parser.add_argument("--candidate-binary", type=pathlib.Path)
 args = parser.parse_args()
 if args.operations < 1:
     parser.error("--operations must be positive")
+if args.target_sample_ns < 1:
+    parser.error("--target-sample-ns must be positive")
 
 
 def parse_env(items):
@@ -54,6 +60,8 @@ role_env = {
 root = args.root.resolve()
 out = args.out.resolve()
 workloads = json.loads((root / "workloads.json").read_text())
+if args.stateless_only:
+    workloads = [w for w in workloads if w.get("reset") == "stateless" and not w.get("vectors")]
 if args.workload:
     selected = set(args.workload)
     workloads = [workload for workload in workloads if workload["id"] in selected]
@@ -62,6 +70,20 @@ if args.workload:
         raise ValueError("unknown workloads: " + ", ".join(sorted(missing)))
 if args.operations > 1 and (args.scenario != "steady" or any(w.get("reset") != "stateless" or w.get("vectors") for w in workloads)):
     raise ValueError("batched execution requires stateless non-vector workloads")
+calibration = {}
+if args.calibration_summary:
+    if args.scenario != "steady" or any(w.get("reset") != "stateless" or w.get("vectors") for w in workloads):
+        raise ValueError("calibrated batching requires stateless non-vector workloads")
+    calibration = {
+        row["workload"]: row["baseline_mean_ns"]
+        for row in json.loads(args.calibration_summary.read_text())["rows"]
+    }
+for workload in workloads:
+    estimate = calibration.get(workload["id"])
+    workload["batch_operations"] = (
+        min(args.operations, max(1, math.ceil(args.target_sample_ns / estimate)))
+        if estimate is not None and estimate > 0 else args.operations
+    )
 binaries = {
     "baseline": (args.baseline_binary or root / "adapter-baseline").resolve(),
     "candidate": (args.candidate_binary or root / "adapter-candidate").resolve(),
@@ -87,6 +109,7 @@ def audit(label):
 
 def trial(role, workload, launch):
     warmup = 3 if args.scenario == "steady" else 0
+    operations = workload["batch_operations"]
     requests = [
         {
             "version": 1,
@@ -106,7 +129,7 @@ def trial(role, workload, launch):
             "run": {
                 "scenario": args.scenario,
                 "samples": args.samples,
-                "operations": args.operations,
+                "operations": operations,
                 "warmup": warmup,
             },
         },
@@ -124,7 +147,7 @@ def trial(role, workload, launch):
     if result.returncode or len(responses) != 3 or any(response["status"] != "ok" for response in responses):
         raise RuntimeError((role, workload["id"], launch, result.returncode, result.stderr, responses))
     samples = [sample for sample in responses[1]["samples"] if not sample["warmup"]]
-    if len(samples) != args.samples or not all(sample["verified"] and sample["operations"] == args.operations for sample in samples):
+    if len(samples) != args.samples or not all(sample["verified"] and sample["operations"] == operations for sample in samples):
         raise RuntimeError((role, workload["id"], launch, samples))
     values = [sample["elapsed_ns"] / sample["operations"] for sample in samples]
     record = {
@@ -150,6 +173,9 @@ out.mkdir(exist_ok=False)
             "scenario": args.scenario,
             "launches": args.launches,
             "samples": args.samples,
+            "calibration_summary": str(args.calibration_summary) if args.calibration_summary else None,
+            "calibration_sha256": digest(args.calibration_summary) if args.calibration_summary else None,
+            "target_sample_ns": args.target_sample_ns,
             "role_env": role_env,
             "workloads": workloads,
             "binaries": {

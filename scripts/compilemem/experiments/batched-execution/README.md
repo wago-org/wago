@@ -45,3 +45,36 @@ and `1687f0a290ecf98fedd0e9b59e27f38a0763a18e47393cf5631b5774f6727aa2`.
 Raw receipts, summaries and audits are `/tmp/wago-batched-exec-11/`,
 `/tmp/wago-batched-exec-repeat/` and `/tmp/wago-batched-exec-self/` while
 available. The shared lock covered each independent batch.
+
+## Expanded stateless run
+
+`--stateless-only` selects eligible contracts, and `--calibration-summary`
+sets a fixed batch size per contract from an earlier baseline-only summary.
+`--operations` caps that size and `--target-sample-ns` chooses the approximate
+duration; missing or zero estimates use the cap. The selected sizes are
+recorded with the workloads, and the adapter still checks every result. This
+calibration is a batching heuristic, not a measurement of the new candidate.
+
+An expanded Darwin ARM64 run covered all 104 eligible stateless contracts,
+20 paired launches and 15 samples each, with a 128-operation cap and 100 µs
+target. All result checks passed and all 62,400 timed samples were nonzero.
+The arithmetic mean of the per-workload mean paired ratios was 1.4876 and the
+geometric mean was 1.2891, but these are dominated by extreme noise: one
+individual paired ratio exceeded 400. These aggregates do not establish a
+performance regression or parity.
+
+Seven apparent outliers were repeated with 40 launches and 30 samples; a
+separate same-main-binary control used the same settings. Sobel and Kruskal
+remained noisy apparent regressions in the repeat. A further 60-pair repeat
+with a 1 ms batching target measured Sobel at 1.077 with exploratory 95%
+interval [0.983, 1.169], and Kruskal at 1.082 [0.985, 1.189]. Both intervals
+include parity; they are not proof of parity and are not adjusted for multiple
+comparisons. Existing native-image hash parity and the same-binary control do
+not establish identical runtime behavior. The host had active background work,
+and these are locally reconstructed artifacts rather than the historical
+sealed bundle. Fresh-instance contracts remain outside this batched run.
+
+The captures and audits are `/tmp/wago-batched-stateless-104/`,
+`/tmp/wago-batched-stateless-outliers/`, `/tmp/wago-batched-stateless-control/`
+and `/tmp/wago-batched-stateless-deep/`. Each independent timing capture held
+the shared host lock.
