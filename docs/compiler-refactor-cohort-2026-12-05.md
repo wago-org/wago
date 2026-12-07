@@ -5324,3 +5324,24 @@ audit are `/tmp/wago-wasmfyi-official-e2e-163.jsonl`,
 `/tmp/wago-wasmfyi-official-e2e-audit.txt` while available. This snapshot is
 local and is not asserted to be the published wasm.fyi corpus.
 
+## Source-order local and constant addition screen
+
+An experimental ARM64 overlay batched a `local.get`, one-byte `i32.const`,
+and `i32.add` sequence while retaining the existing lowering calls and
+conservative fallbacks. Backend and public runtime tests passed. Both baseline
+and overlay passed 512 signed-immediate cases and four cases in a 70,000-update
+body. A separate trap-visible effect fixture is queued and was not part of
+these results.
+
+Thirty alternating fresh-process pairs for each of 163 locally sourced,
+hash-checked wasm.fyi contracts on Go 1.27.1 Darwin ARM64 with one worker and
+`GOMAXPROCS=1` gave candidate/current geometric ratios of 1.0038 compile and
+0.9981 peak RSS. Mean workload-median peak RSS was 6.381 MiB versus 6.368 MiB;
+native byte counts matched. Exact native images, metadata, all feature
+profiles, guest timing and TinyGo were not qualified. The host was on AC with
+a VM and desktop activity. The shared lock covered the tests and capture.
+These noisy results do not show a compile improvement, so this version is not
+promoted. The lower-overhead entry-gate variant remains a separate experiment.
+Samples and summary are `/tmp/wago-local-const-add-163.jsonl` and
+`/tmp/wago-local-const-add-163-summary.json` while available.
+
