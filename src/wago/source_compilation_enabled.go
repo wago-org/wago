@@ -541,14 +541,15 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	var lazyState *compiledLazyState
 	var cm *railshotCompiledModule
 	if useLazy {
-		lazyState, err = newCompiledLazyState(m, compileOptions)
+		lazyState, err = newCompiledLazyState(m, compileOptions, &validationAnalysis)
 		if err != nil {
 			return nil, wrapContextError("compile", err)
 		}
 		lazyEntry, lazyInternal := lazyState.entrySlices()
 		cm = &railshotCompiledModule{
-			Entry:         lazyEntry,
-			InternalEntry: lazyInternal,
+			Entry:                  lazyEntry,
+			InternalEntry:          lazyInternal,
+			PreparedIsolatedTables: lazyState.preparedIsolatedTables(),
 		}
 	} else {
 		cm, err = railshotCompileValidatedModuleWith(m, compileOptions, &validationAnalysis, validationFeatures)

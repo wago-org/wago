@@ -22,17 +22,21 @@ type compiledLazyState struct {
 	coldSlab *wruntime.ColdSlab
 }
 
-func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions) (*compiledLazyState, error) {
+func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis) (*compiledLazyState, error) {
 	// Defer sidetable and codegen work strictly to functions that are actually
 	// invoked so Compile() allocates O(1) compiler scratch and zero dead-function
 	// metadata.
-	lc, err := railshot.NewLazyCompiler(m, opts, nil)
+	lc, err := railshot.NewLazyCompiler(m, opts, nil, analysis)
 	if err != nil {
 		return nil, err
 	}
 	return &compiledLazyState{
 		compiler: lc,
 	}, nil
+}
+
+func (s *compiledLazyState) preparedIsolatedTables() bool {
+	return s != nil && s.compiler != nil && s.compiler.PreparedIsolatedTables()
 }
 
 func (s *compiledLazyState) trimAfterMetadata(m *wasm.Module) {

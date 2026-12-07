@@ -15,9 +15,11 @@ const lazyCompilationSupported = false
 
 type compiledLazyState struct{}
 
-func newCompiledLazyState(*wasm.Module, railshotCompileOptions) (*compiledLazyState, error) {
+func newCompiledLazyState(*wasm.Module, railshotCompileOptions, *wasm.ValidatedModuleAnalysis) (*compiledLazyState, error) {
 	return nil, nil
 }
+
+func (*compiledLazyState) preparedIsolatedTables() bool { return false }
 
 func (*compiledLazyState) trimAfterMetadata(*wasm.Module) {}
 func (*compiledLazyState) entrySlices() ([]int, []int)    { return nil, nil }

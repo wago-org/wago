@@ -23,24 +23,19 @@ import (
 // LazyCompiler implements Railshot v2's per-function / reachable-subset lazy
 // compilation on top of off-heap Arena A (reclaimable scratch) and Arena B
 // (contiguous MAP_JIT incremental executable slab).
-//
-// At module load time, LazyCompiler emits zero machine code and allocates no
-// executable physical pages. On first invocation of an exported function (or
-// start/table entry), EnsureReachable compiles only the uncompiled functions
-// reachable from those roots directly into the fixed-base MAP_JIT slab, patches
-// direct BL/B call relocations, invalidates icache, and reclaims scratch RSS.
 type LazyCompiler struct {
-	m             *wasm.Module
-	opts          CompileOptions
-	policy        CodegenPolicy
-	sidetable     *wasm.ModuleSidetable
-	importedFuncs int
-	nGlobals      int
-	guardMode     bool
-	boundsFacts   bool
+	m              *wasm.Module
+	opts           CompileOptions
+	policy         CodegenPolicy
+	sidetable      *wasm.ModuleSidetable
+	analysis       *wasm.ValidatedModuleAnalysis
+	immutableTable immutableTableHint
+	importedFuncs  int
+	nGlobals       int
+	guardMode      bool
+	boundsFacts    bool
 
-	jitArena     *coreruntime.JITArena
-	scratchArena *coreruntime.ScratchArena
+	jitArena *coreruntime.JITArena
 
 	mu                  sync.Mutex
 	compiled            []atomic.Uint32
@@ -62,9 +57,46 @@ type LazyCompiler struct {
 	closed              bool
 }
 
+var lazyScratchPool struct {
+	mu    sync.Mutex
+	arena *coreruntime.ScratchArena
+}
+
+func acquireLazyScratchArena() *coreruntime.ScratchArena {
+	lazyScratchPool.mu.Lock()
+	a := lazyScratchPool.arena
+	lazyScratchPool.arena = nil
+	lazyScratchPool.mu.Unlock()
+	if a != nil {
+		a.Reset()
+		return a
+	}
+	a, _ = coreruntime.NewScratchArena(4 << 20)
+	return a
+}
+
+func releaseLazyScratchArena(a *coreruntime.ScratchArena) {
+	if a == nil {
+		return
+	}
+	if a.HighWater() >= 16<<10 {
+		a.Reclaim()
+	} else {
+		a.Reset()
+	}
+	lazyScratchPool.mu.Lock()
+	if lazyScratchPool.arena == nil {
+		lazyScratchPool.arena = a
+		lazyScratchPool.mu.Unlock()
+		return
+	}
+	lazyScratchPool.mu.Unlock()
+	_ = a.Close()
+}
+
 // NewLazyCompiler initializes a lazy ARM64 compiler for a validated module.
 // Zero machine code is emitted and zero RX pages are faulted.
-func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.ModuleSidetable) (*LazyCompiler, error) {
+func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.ModuleSidetable, analysis *wasm.ValidatedModuleAnalysis) (*LazyCompiler, error) {
 	if opts.SyncHostSlots == 0 {
 		opts.SyncHostSlots = coreruntime.MaxHostArity
 	}
@@ -100,10 +132,13 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.Module
 	for i := range m.Code {
 		totalBody += len(m.Code[i].BodyBytes)
 	}
-	// Reserve a single contiguous virtual MAP_JIT slab sized so all functions
-	// can fit within ARM64's ±128 MiB BL range. Physical pages remain unfaulted
-	// (0 RSS) until written.
-	slabBytes := max(64<<20, totalBody*5+64<<10)
+	// Reserve a single contiguous virtual MAP_JIT slab sized proportionally to
+	// the module so all functions fit within ARM64's ±128 MiB BL range while
+	// keeping XNU VM reservation overhead minimal for small modules.
+	slabBytes := totalBody*6 + 64<<10
+	if slabBytes < 64<<10 {
+		slabBytes = 64 << 10
+	}
 	if slabBytes > 120<<20 {
 		slabBytes = 120 << 20
 	}
@@ -111,10 +146,23 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.Module
 	if err != nil {
 		return nil, fmt.Errorf("arm64: lazy jit arena: %w", err)
 	}
-	scratchArena, err := coreruntime.NewScratchArena(4 << 20)
-	if err != nil {
-		_ = arena.Close()
-		return nil, fmt.Errorf("arm64: lazy scratch arena: %w", err)
+	immTable := immutableTableHint{monomorphicTarget: -1}
+	if analysis != nil && analysis.ValidFor(m) &&
+		policy.EnabledOption(optImmutableTable) &&
+		m.ImportedTableCount() == 0 && len(m.Tables) == 1 && !moduleExportsTable(m) &&
+		analysis.Flags()&(wasm.ValidatedFuncUsesReferenceTypes|wasm.ValidatedFuncUsesTableGrow) == 0 {
+		tableType, tableTyped := immutableLocalTableTypeWithPolicy(m, policy)
+		hint := immutableTableHint{
+			local:             true,
+			typeKey:           tableType,
+			typed:             tableTyped,
+			monomorphicTarget: -1,
+		}
+		hint.preparedTargets, hint.preparedLocal = immutablePreparedTableTargets(m, hint)
+		if hint.preparedLocal {
+			hint.monomorphicTarget = immutableLocalTableTarget(m)
+		}
+		immTable = hint
 	}
 	entry, internalEntry := shared.ModuleEntries(n)
 	return &LazyCompiler{
@@ -122,17 +170,24 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, sidetable *wasm.Module
 		opts:           opts,
 		policy:         policy,
 		sidetable:      sidetable,
+		analysis:       analysis,
+		immutableTable: immTable,
 		importedFuncs:  m.ImportedFuncCount(),
 		nGlobals:       m.GlobalCount(),
 		guardMode:      opts.ElideBoundsChecks,
 		boundsFacts:    policy.EnabledOption(optBoundsFacts) && !opts.NoBoundsFacts,
 		jitArena:       arena,
-		scratchArena:   scratchArena,
 		compiled:       make([]atomic.Uint32, n),
 		entry:          entry,
 		internalEntry:  internalEntry,
 		totalBodyBytes: totalBody,
 	}, nil
+}
+
+// PreparedIsolatedTables reports whether table 0 is local, unexported, and
+// statically proven immutable by validation analysis.
+func (lc *LazyCompiler) PreparedIsolatedTables() bool {
+	return lc != nil && lc.immutableTable.local
 }
 
 // ReserveBase reserves the contiguous MAP_JIT slab (0 physical RSS until written)
@@ -249,8 +304,13 @@ func (lc *LazyCompiler) collectReachableUncompiledLocked(roots []int) []int {
 	}
 
 	var imm wasm.InstructionImmediate
+	const callScanMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasCallRef | wasm.ValidatedFuncUsesRefFunc
+	hasAnalysis := lc.analysis != nil && lc.analysis.ValidFor(lc.m)
 	for head := 0; head < len(queue); head++ {
 		fIdx := queue[head]
+		if hasAnalysis && lc.analysis.Func(fIdx).Flags&callScanMask == 0 {
+			continue
+		}
 		body := lc.m.Code[fIdx].BodyBytes
 		if len(body) == 0 {
 			continue
@@ -338,9 +398,8 @@ type lazyCompiledFunc struct {
 func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	owner := takeSerialCompileScratch()
 	defer releaseSerialCompileScratch(owner)
-	if lc.scratchArena != nil {
-		defer lc.scratchArena.Reclaim()
-	}
+	scratchArena := acquireLazyScratchArena()
+	defer releaseLazyScratchArena(scratchArena)
 
 	// Estimate per-function stack arena cap across only this batch.
 	maxBody := 0
@@ -424,7 +483,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		// Reserve per-function assembler buffer in off-heap ScratchArena (Arena A)
 		// when it fits, avoiding Go-heap churn; falls back cleanly for huge bodies.
 		asmNeed := asmCapForBody(len(lc.m.Code[fIdx].BodyBytes))
-		if buf := lc.scratchArena.AllocAligned(asmNeed, 16); buf != nil {
+		if buf := scratchArena.AllocAligned(asmNeed, 16); buf != nil {
 			sc.asm.B = buf[:0]
 		} else {
 			sc.asm.B = make([]byte, 0, asmNeed)
@@ -436,7 +495,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			true, // retain host adapter so both host and internal calls work seamlessly
 			lc.guardMode, lc.boundsFacts, lc.opts.Interruptible,
 			nil, // no module-global pins in lazy mode so functions compile independently
-			&h, immutableTableHint{},
+			&h, lc.immutableTable,
 			lc.opts.ImportBindings, lc.opts.SyncHostCalls, lc.opts.SyncHostSlots,
 			lc.opts.GCTypeSubtypingRefTest, lc.opts.GCStructHelpers, lc.opts.GCArrayHelpers,
 			lc.opts.GCFrameRoots.Function(fIdx), lc.opts.CustomInstructions,
@@ -558,12 +617,6 @@ func (lc *LazyCompiler) Close() error {
 	}
 	lc.closed = true
 	var firstErr error
-	if lc.scratchArena != nil {
-		if err := lc.scratchArena.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		lc.scratchArena = nil
-	}
 	if lc.jitArena != nil {
 		if err := lc.jitArena.Close(); err != nil && firstErr == nil {
 			firstErr = err
