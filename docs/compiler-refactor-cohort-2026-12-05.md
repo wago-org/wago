@@ -5109,3 +5109,10 @@ silently omitting samples. The capture is `/tmp/wago-control-cap-oracles-173/`.
 The host lock covered the build and run; these locally reconstructed artifacts
 are not proven to be the historical sealed bundle.
 
+The repository-wide `go test ./...` suite subsequently passed on Darwin ARM64
+at branch source `87479687f` using Go 1.25.8 and TinyGo 0.41.1. A first run
+with Go 1.27.1 passed the other packages but failed the standalone TinyGo
+builds because TinyGo 0.41.1 accepts Go versions only through 1.26. Both runs
+used the shared host lock. Logs are `/tmp/wago-current-control-cap-full-go125.log`
+and `/tmp/wago-current-control-cap-full-suite.log`.
+
