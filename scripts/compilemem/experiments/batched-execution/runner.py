@@ -201,14 +201,36 @@ audit("end")
 rows = []
 rng = random.Random(16112026)
 for workload in workloads:
+    selected_records = [record for record in records if record["workload"] == workload["id"]]
     by_role = {
         role: [
             record["mean_ns"]
-            for record in records
-            if record["workload"] == workload["id"] and record["role"] == role
+            for record in selected_records if record["role"] == role
         ]
         for role in binaries
     }
+    zeros = {
+        role: sum(
+            sample["elapsed_ns"] == 0
+            for record in selected_records if record["role"] == role
+            for sample in record["responses"][1]["samples"] if not sample["warmup"]
+        )
+        for role in binaries
+    }
+    # A zero-duration sample is below the timer's resolution. Do not silently
+    # exclude it or manufacture a ratio from the remaining measurements.
+    if any(zeros.values()):
+        rows.append({
+            "workload": workload["id"],
+            "baseline_mean_ns": statistics.mean(by_role["baseline"]),
+            "candidate_mean_ns": statistics.mean(by_role["candidate"]),
+            "candidate_over_baseline": None,
+            "ci95": None,
+            "candidate_wins": None,
+            "paired_ratios": [],
+            "zero_duration_samples": zeros,
+        })
+        continue
     paired = [
         by_role["candidate"][index] / by_role["baseline"][index]
         for index in range(args.launches)
@@ -226,6 +248,7 @@ for workload in workloads:
             "ci95": [percentile(bootstrap, 0.025), percentile(bootstrap, 0.975)],
             "candidate_wins": sum(ratio < 1 for ratio in paired),
             "paired_ratios": paired,
+            "zero_duration_samples": zeros,
         }
     )
 summary = {"all_verified": True, "rows": rows}

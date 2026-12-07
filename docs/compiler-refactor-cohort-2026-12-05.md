@@ -5095,3 +5095,17 @@ does not support removing the switches to meet the targets. Generator,
 limitations and raw-sample locations are in
 `scripts/compilemem/experiments/constant-switches/README.md`.
 
+## Current-branch oracle refresh
+
+After the operand and control retention changes, adapters built with Go 1.27.1
+on Darwin ARM64 from exact main `266b67c7b947b363c04802c3500a10646dd22984`
+and branch source `ab9453404` each passed one steady-execution result-oracle
+trial for all 173 reconstructed contracts. This is a correctness screen, not
+an execution parity measurement. The runner's old summary failed on two
+zero-duration measured samples after writing all receipts; the independent
+oracle verifier checked all 346 receipts. The runner now records zero counts
+and marks the affected ratios unavailable instead of dividing by zero or
+silently omitting samples. The capture is `/tmp/wago-control-cap-oracles-173/`.
+The host lock covered the build and run; these locally reconstructed artifacts
+are not proven to be the historical sealed bundle.
+

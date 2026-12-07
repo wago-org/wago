@@ -9,6 +9,11 @@ reduces timer quantization for short calls but also includes the adapter's
 per-invocation result copying, so it is not a pure native-instruction timing.
 It does not qualify fresh-instance, stateful, or vector contracts.
 
+If any measured sample for a workload has zero duration, the runner reports
+the zero counts and sets that workload's ratio and interval to null. It still
+keeps the verified oracle receipts; the quantized samples cannot support a
+timing comparison. Increase the batch size where the contract permits it.
+
 For example, with materialized workloads and adapters built from the same
 harness against exact main and the branch:
 
