@@ -5425,3 +5425,20 @@ Host activity and short samples limit precision. Samples, summary and host
 audit use the prefix `/tmp/wago-vector-official-e2e-163` and
 `/tmp/wago-vector-official-e2e-audit.txt` while available.
 
+## Batched pure-call steady diagnostic
+
+The two contracts with zero-duration steady samples in the adapter screen,
+`micro/tiny-add` and `calls/host-to-wasm`, are pure addition functions. A
+separate hash-checked adapter diagnostic used 30 alternating fresh-process
+pairs, three warmups and ten samples of 1,000 calls per sample. It checked the
+final exact result in each launch and used the median of the last nine samples.
+Median paired branch/main ratios were 0.9746 and 0.9866 respectively. The
+median per-launch medians were 23.02 versus 22.54 ns/call for tiny-add, and
+18.75 versus 19.79 ns/call for host-to-wasm; these independently aggregated
+medians need not yield the paired ratios. Host activity and short samples
+limit precision. This two-contract diagnostic does not establish the full
+corpus's steady execution mean or verify each intermediate result. The shared
+host lock covered the capture; raw receipts and audit are
+`/tmp/wago-micro-steady-163.jsonl` and `/tmp/wago-micro-steady-audit.txt`
+while available.
+
