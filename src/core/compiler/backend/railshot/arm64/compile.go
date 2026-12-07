@@ -788,6 +788,31 @@ func (sc *scratch) noteControlScratch() {
 	}
 }
 
+// finishControlFunction drops unusually deep control state after an attempt.
+// Each of the four control buffers has a separate share; parallel workers use
+// the same division as the operand arena. Active functions may exceed it.
+func (sc *scratch) finishControlFunction() {
+	limit := int(min(uint64(idleControlBufferBytes), sc.retainedNodeLimit()/16))
+	if cap(sc.ctrl)*int(unsafe.Sizeof(ctrlFrame{})) <= limit &&
+		cap(sc.ctrlMerges)*int(unsafe.Sizeof(ctrlFrameMerge{})) <= limit &&
+		cap(sc.ctrlExtras)*int(unsafe.Sizeof(ctrlFrameMergeExtra{})) <= limit &&
+		cap(sc.ctrlRoots)*int(unsafe.Sizeof(ctrlFrameRoots{})) <= limit {
+		return
+	}
+	// Frames retain merge indices for reuse, so discard the linked buffers as a
+	// unit rather than leaving indices into a released sidecar.
+	if diagnosticsEnabled {
+		sc.noteControlScratch()
+	}
+	sc.controlScratchDiscarded += cap(sc.ctrl)
+	sc.controlMergeDiscarded += cap(sc.ctrlMerges)
+	sc.controlExtraDiscarded += cap(sc.ctrlExtras)
+	sc.controlRootsDiscarded += cap(sc.ctrlRoots)
+	sc.ctrl, sc.fnState.ctrl = nil, nil
+	sc.ctrlMerges, sc.ctrlExtras, sc.ctrlRoots = nil, nil, nil
+	sc.ctrlExtraFree = 0
+}
+
 // finishControlWorker releases pointer-rich control frames before the parallel
 // join allocates the final module image. No later phase reuses worker scratch.
 func (sc *scratch) finishControlWorker() {
@@ -1189,6 +1214,8 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	stackCap := workerStackArenaCap(m, allHints, inlineTargets, expandedLowering)
 	stackCap = min(stackCap, int(nodeLimit/uint64(unsafe.Sizeof(elem{}))))
 	ctrlCap := workerControlFrameCap(m, allHints)
+	controlLimit := min(uint64(idleControlBufferBytes), nodeLimit/16)
+	ctrlCap = min(ctrlCap, int(controlLimit/uint64(unsafe.Sizeof(ctrlFrame{}))))
 	localCap := parallelLocalScratchCapacity(allHints, inlineTargets, hostAdapters)
 	pressureAt := shared.PressureThreshold(opts.MemoryPressureAt, codeCap)
 	classifier := wasm.NewModuleInstructionClassifier(m, true)

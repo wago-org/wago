@@ -1893,6 +1893,9 @@ func (sc *scratch) finishCompileAttempt(m *wasm.Module, funcIdx int, err *error)
 		if regallocCheckEnabled {
 			state.checkEndLifetimes()
 		}
+		if sc.attemptStage == attemptOwnsBuffers {
+			sc.finishControlFunction()
+		}
 	}
 	if recovered := recover(); recovered != nil {
 		if os.Getenv("WAGO_DEBUG_PANIC") == "1" {

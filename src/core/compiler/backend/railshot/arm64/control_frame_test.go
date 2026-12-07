@@ -37,6 +37,38 @@ func TestControlMergeRecordIsPointerFree(t *testing.T) {
 	}
 }
 
+func TestControlFunctionRetentionDropsLinkedBuffers(t *testing.T) {
+	for _, workers := range []int{1, 4} {
+		_, nodeLimit, _ := parallelOperandLimits(workers, false)
+		limit := int(min(uint64(idleControlBufferBytes), nodeLimit/16))
+		var sc scratch
+		sc.nodeRetainedLimit = uint32(nodeLimit)
+		sc.ctrl = make([]ctrlFrame, 0, limit/int(unsafe.Sizeof(ctrlFrame{})))
+		sc.fnState.ctrl = sc.ctrl
+		sc.ctrlMerges = make([]ctrlFrameMerge, 0, 1)
+		sc.ctrlExtras = make([]ctrlFrameMergeExtra, 0, 1)
+		sc.ctrlRoots = make([]ctrlFrameRoots, 0, 1)
+		sc.finishControlFunction()
+		if sc.ctrl == nil || sc.ctrlMerges == nil || sc.ctrlExtras == nil || sc.ctrlRoots == nil {
+			t.Fatalf("workers=%d: dropped buffers within their limit", workers)
+		}
+		// A stale frame can hold an index into the merge sidecar. Growing any
+		// linked buffer past its share must discard every buffer together.
+		sc.ctrlMerges = make([]ctrlFrameMerge, 0, limit/int(unsafe.Sizeof(ctrlFrameMerge{}))+1)
+		sc.ctrlExtraFree = 1
+		sc.finishControlFunction()
+		if sc.ctrl != nil || sc.fnState.ctrl != nil || sc.ctrlMerges != nil || sc.ctrlExtras != nil || sc.ctrlRoots != nil || sc.ctrlExtraFree != 0 {
+			t.Fatalf("workers=%d: retained part of an oversized control arena", workers)
+		}
+		if sc.controlScratchDiscarded == 0 || sc.controlMergeDiscarded == 0 {
+			t.Fatalf("workers=%d: missing discard accounting", workers)
+		}
+		if diagnosticsEnabled && (sc.controlScratchPeak == 0 || sc.controlMergePeak == 0) {
+			t.Fatalf("workers=%d: missing peak accounting", workers)
+		}
+	}
+}
+
 func TestCtrlFrameSize(t *testing.T) {
 	if got, want := unsafe.Sizeof(ctrlFrame{}), uintptr(72); got != want {
 		t.Fatalf("ctrlFrame size = %d, want %d", got, want)

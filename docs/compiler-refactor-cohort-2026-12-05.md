@@ -5049,3 +5049,35 @@ Patch, samples and audit: `/tmp/wago-indexed-memory-proof.patch`,
 `/tmp/wago-indexed-memory-proof-173.jsonl`, and
 `/tmp/wago-indexed-memory-proof-audit.txt`.
 
+## ARM64 control scratch retention
+
+At a function-attempt boundary ARM64 releases its control frames and their
+linked merge, extra, and root sidecars together if any backing exceeds its
+share. Each share is at most 64 KiB and is divided across parallel workers;
+parallel initial frame reservations are capped to that share too. Active
+functions can temporarily exceed the cap. This limits the capacities of these
+four retained backings, not allocator rounding, objects referenced by them,
+other scratch, concurrent modules, or peak process RSS. Releasing them as a
+unit prevents stale frame merge indices from referencing a discarded sidecar.
+Diagnostic peak counts are captured before discarding an oversized backing.
+
+Two 15-pair Darwin ARM64 Go 1.27.1 single-worker screens across 173 locally
+reconstructed IDs gave candidate/control geometric compile ratios 1.0022 and
+1.0034, with peak-RSS ratios 0.9980 and 0.9981. Native sizes matched. The
+second build included the peak-count fix but preceded a parallel-only initial
+reservation cap. A generated deep-control function followed by a large memory
+function showed 0.9757 compile and 0.9736 RSS in an initial nine-pair screen;
+a separate 30-pair repeat gave 0.9989 and 1.0000. The repeat does not support
+claiming a peak-RSS or compile-time gain on that fixture. Host activity limits
+the precision of these small results. The fixture generator is
+`scripts/compilemem/experiments/control-retention/generate.py`.
+
+The ARM64 backend, public runtime, diagnostic and register-check suites passed;
+focused tests exercise discard and diagnostic accounting and compare serial
+with four-worker output after deep functions. On the final source, 354
+default/explicit-bounds native image comparisons against exact main matched:
+173 reconstructed IDs and four stress inputs. This does not establish full
+metadata or execution parity. Raw captures are
+`/tmp/wago-control-budget-{173,final-173,deep,deep-repeat}.jsonl`; the final
+image receipt is `/tmp/wago-control-budget-final2-image-parity.json`.
+
