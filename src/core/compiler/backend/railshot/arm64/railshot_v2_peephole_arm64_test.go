@@ -88,3 +88,31 @@ func TestRailshotV2SelectCSNEGAndCSINC(t *testing.T) {
 		}
 	})
 }
+
+func TestRailshotV2LoopBitBranchUsesTBZAndTBNZ(t *testing.T) {
+	// (func (param i32) (result i32)
+	//   (loop $L
+	//     local.get 0 i32.const 1 i32.sub local.tee 0
+	//     i32.const 0 i32.ge_s br_if $L)
+	//   local.get 0)
+	body := []byte{
+		0,
+		0x03, 0x40, // loop
+		0x20, 0, 0x41, 1, 0x6b, 0x22, 0, // local.tee 0 (x - 1)
+		0x41, 0, 0x4e, // i32.ge_s 0
+		0x0d, 0, // br_if 0
+		0x0b,    // end loop
+		0x20, 0, // local.get 0
+		0x0b, // end func
+	}
+	m := mod1(t, []wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32}, body)
+	cm, err := CompileModuleWith(m, CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cm.CodeImage.Close()
+	// TBZ Wt, #31, label: b5=0, op=0x36, b40=31 -> 0x36F80000 (mask 0xFFF80000)
+	if !codeHasInsnMask(cm.Code, 0xFFF80000, 0x36F80000) {
+		t.Fatalf("expected TBZ Wt, #31, loop in compiled code")
+	}
+}

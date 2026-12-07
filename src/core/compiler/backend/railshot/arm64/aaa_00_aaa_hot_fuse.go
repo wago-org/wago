@@ -475,6 +475,11 @@ func (f *fn) brIfFusedSet(top *elem, labelIdx uint32, setLocal int) error {
 		defer f.restoreConditionalBounds(f.conditionalBoundsSnapshot(setLocal))
 	}
 	k := f.flushBelow(top)
+	if f.opt(optBranchFold) && fr.kind == cfLoop && len(coldEdgeCode) == 0 && setLocal < 0 &&
+		fr.branchArity() == 0 && !fr.has(ctrlRegMerge1) && f.ehTryDepth == 0 &&
+		f.tryEmitLoopBitBranch(top, fr) {
+		return nil
+	}
 	cc := f.condenseToFlags(top)
 	if setLocal >= 0 {
 		f.setFusedCompareLocal(setLocal, cc)
@@ -538,4 +543,144 @@ func (f *fn) brIfFusedSet(top *elem, labelIdx uint32, setLocal int) error {
 	f.branchJump(fr)
 	f.patchBranch19(over, f.a.Len())
 	return nil
+}
+
+// tryEmitLoopBitBranch lowers single-bit or sign-bit loop backedges
+// (`x <s 0`, `x >=s 0`, `(x & (1<<k)) == 0`, `(x & (1<<k)) != 0`) into a single
+// ARM64 TBZ or TBNZ instruction when the backward offset fits in imm14 (±32 KiB).
+func (f *fn) tryEmitLoopBitBranch(top *elem, fr *ctrlFrame) bool {
+	if !top.isDeferred() {
+		return false
+	}
+	// Quick distance pre-check before materializing operands (leave headroom for materialization).
+	if f.a.Len()-fr.controlSite > 32000 {
+		return false
+	}
+	var src *elem
+	var bit uint8
+	var nonZero bool
+	matchAndSingleBit := func(e *elem) (*elem, uint8, bool) {
+		if e == nil || !e.isDeferred() || e.deferredOp() != opAnd {
+			return nil, 0, false
+		}
+		a, b := f.s.arg0(e), f.s.arg1(e)
+		if a == nil || b == nil {
+			return nil, 0, false
+		}
+		if a.elemKind() == ekValue && a.st.kind == stConst && !(b.elemKind() == ekValue && b.st.kind == stConst) {
+			a, b = b, a
+		}
+		if b.elemKind() != ekValue || b.st.kind != stConst {
+			return nil, 0, false
+		}
+		var mask uint64
+		if e.st.typ.is64() {
+			mask = uint64(b.st.cval)
+		} else {
+			mask = uint64(uint32(b.st.cval))
+		}
+		if mask == 0 || mask&(mask-1) != 0 {
+			return nil, 0, false
+		}
+		var k uint8
+		for (mask >> k) != 1 {
+			k++
+		}
+		return a, k, true
+	}
+	switch top.deferredOp() {
+	case opLtS, opGeS:
+		lhs, rhs := f.s.arg0(top), f.s.arg1(top)
+		if lhs == nil || rhs == nil || rhs.elemKind() != ekValue || rhs.st.kind != stConst || rhs.st.cval != 0 {
+			return false
+		}
+		src = lhs
+		if lhs.st.typ.is64() {
+			bit = 63
+		} else {
+			bit = 31
+		}
+		nonZero = top.deferredOp() == opLtS
+	case opEqz:
+		arg := f.s.arg0(top)
+		s, k, ok := matchAndSingleBit(arg)
+		if !ok {
+			return false
+		}
+		src, bit, nonZero = s, k, false
+	case opEq, opNe:
+		lhs, rhs := f.s.arg0(top), f.s.arg1(top)
+		if lhs == nil || rhs == nil {
+			return false
+		}
+		if lhs.elemKind() == ekValue && lhs.st.kind == stConst && lhs.st.cval == 0 {
+			lhs, rhs = rhs, lhs
+		}
+		if rhs.elemKind() != ekValue || rhs.st.kind != stConst || rhs.st.cval != 0 {
+			return false
+		}
+		s, k, ok := matchAndSingleBit(lhs)
+		if !ok {
+			return false
+		}
+		src, bit, nonZero = s, k, top.deferredOp() == opNe
+	default:
+		return false
+	}
+	reg, owned := f.materializeRead(src)
+	deltaBytes := fr.controlSite - f.a.Len()
+	if deltaBytes&3 != 0 || deltaBytes < -32768 || deltaBytes > 32764 {
+		// Rare: materialization pushed us past ±32 KiB. Emit standard TST/CMP + B.cond.
+		if top.deferredOp() == opLtS || top.deferredOp() == opGeS {
+			if src.st.typ.is64() {
+				f.a.CmpImm64(reg, 0)
+			} else {
+				f.a.CmpImm32(reg, 0)
+			}
+			cc := condGE
+			if nonZero {
+				cc = condL
+			}
+			f.branchJumpCondFallback(fr, cc)
+		} else {
+			if bit >= 32 {
+				f.a.TstImm64(reg, uint64(1)<<bit)
+			} else {
+				f.a.TstImm32(reg, uint32(1)<<bit)
+			}
+			cc := condE
+			if nonZero {
+				cc = condNE
+			}
+			f.branchJumpCondFallback(fr, cc)
+		}
+		if owned {
+			f.release(reg)
+		}
+		f.consumeBlockBelow(top)
+		f.erase(top)
+		return true
+	}
+	deltaWords := int32(deltaBytes >> 2)
+	if nonZero {
+		f.a.TbnzTo(reg, bit, deltaWords)
+	} else {
+		f.a.TbzTo(reg, bit, deltaWords)
+	}
+	if owned {
+		f.release(reg)
+	}
+	f.stats.peep("loop-bit-branch")
+	f.consumeBlockBelow(top)
+	f.erase(top)
+	return true
+}
+
+func (f *fn) branchJumpCondFallback(fr *ctrlFrame, cc Cond) {
+	if f.condBranchJump(fr, cc) {
+		return
+	}
+	over := f.a.Bcond(invertCond(cc))
+	f.branchJump(fr)
+	f.patchBranch19(over, f.a.Len())
 }

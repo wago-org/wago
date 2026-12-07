@@ -1531,6 +1531,20 @@ func (a *Asm) Csneg(rd, rn, rm Reg, c Cond, wide bool) {
 	}
 }
 
+// TbzTo emits TBZ rt, #bit, (deltaWords*4) for a known imm14 displacement (-8192..8191).
+func (a *Asm) TbzTo(rt Reg, bit uint8, deltaWords int32) {
+	b5 := uint32(bit>>5) & 1
+	b40 := uint32(bit) & 0x1F
+	a.word((b5 << 31) | 0x36000000 | (b40 << 19) | ((uint32(deltaWords) & 0x3FFF) << 5) | r(rt))
+}
+
+// TbnzTo emits TBNZ rt, #bit, (deltaWords*4) for a known imm14 displacement (-8192..8191).
+func (a *Asm) TbnzTo(rt Reg, bit uint8, deltaWords int32) {
+	b5 := uint32(bit>>5) & 1
+	b40 := uint32(bit) & 0x1F
+	a.word((b5 << 31) | 0x37000000 | (b40 << 19) | ((uint32(deltaWords) & 0x3FFF) << 5) | r(rt))
+}
+
 // NeonMov16b copies a full 128-bit vector: MOV Vd.16b, Vn.16b (ORR Vd,Vn,Vn).
 func (a *Asm) NeonMov16b(dst, src Reg) {
 	if regallocCheckEnabled {
