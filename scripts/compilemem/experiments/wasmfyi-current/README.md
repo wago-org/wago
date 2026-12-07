@@ -108,3 +108,13 @@ In that compile capture, the largest candidate workload-median peak RSS was
 6.922 MiB (`realworld/protobuf-wire-codec`), and none of the 163 workload
 medians exceeded 7 MiB. This does not bound individual launches or other
 workloads; the user-set threshold is a mean peak-RSS target.
+
+## Static opcode census
+
+`opcode-census.py <materialized-manifest>` verifies artifact hashes and counts
+MVP instructions and adjacent opcode pairs and triples within function bodies.
+It is a corpus diagnostic, not a validator, dynamic execution count, or timing
+measurement. It counted 477 functions and 72,965 instructions in this snapshot;
+`local.get; i32.const; i32.add` was the most frequent triple, with 4,025 static
+occurrences. Immediate widths and optimization eligibility are not counted, so
+this does not predict the coverage or benefit of any specialized lowering.
