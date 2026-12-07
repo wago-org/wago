@@ -103,3 +103,8 @@ CLI. The summarizer reports the median of later samples as a steady diagnostic;
 it withholds aggregate steady ratios if any workload contains a zero-duration
 sample. These short samples can still be noisy, and checking the final result
 is not equivalent to verifying every intermediate invocation.
+
+In that compile capture, the largest candidate workload-median peak RSS was
+6.922 MiB (`realworld/protobuf-wire-codec`), and none of the 163 workload
+medians exceeded 7 MiB. This does not bound individual launches or other
+workloads; the user-set threshold is a mean peak-RSS target.
