@@ -48,7 +48,10 @@ const (
 	IntEqz
 )
 
-const integerOperandWide IntOp = 1 << 7
+const (
+	integerOperandWide IntOp = 1 << 7
+	integerMayTrap     IntOp = 1 << 6
+)
 
 // The binary opcode is the stable source identifier for the integer
 // comparisons and arithmetic instructions. Their selected operation and
@@ -63,14 +66,14 @@ var integerOpcode = [256]IntOp{
 	0x57: IntLeS | integerOperandWide, 0x58: IntLeU | integerOperandWide, 0x59: IntGeS | integerOperandWide,
 	0x5a: IntGeU | integerOperandWide, 0x67: IntClz, 0x68: IntCtz,
 	0x69: IntPopcnt, 0x6a: IntAdd, 0x6b: IntSub,
-	0x6c: IntMul, 0x6d: IntDivS, 0x6e: IntDivU,
-	0x6f: IntRemS, 0x70: IntRemU, 0x71: IntAnd,
+	0x6c: IntMul, 0x6d: IntDivS | integerMayTrap, 0x6e: IntDivU | integerMayTrap,
+	0x6f: IntRemS | integerMayTrap, 0x70: IntRemU | integerMayTrap, 0x71: IntAnd,
 	0x72: IntOr, 0x73: IntXor, 0x74: IntShl,
 	0x75: IntShrS, 0x76: IntShrU, 0x77: IntRotl,
 	0x78: IntRotr, 0x79: IntClz | integerOperandWide, 0x7a: IntCtz | integerOperandWide,
 	0x7b: IntPopcnt | integerOperandWide, 0x7c: IntAdd | integerOperandWide, 0x7d: IntSub | integerOperandWide,
-	0x7e: IntMul | integerOperandWide, 0x7f: IntDivS | integerOperandWide, 0x80: IntDivU | integerOperandWide,
-	0x81: IntRemS | integerOperandWide, 0x82: IntRemU | integerOperandWide, 0x83: IntAnd | integerOperandWide,
+	0x7e: IntMul | integerOperandWide, 0x7f: IntDivS | integerOperandWide | integerMayTrap, 0x80: IntDivU | integerOperandWide | integerMayTrap,
+	0x81: IntRemS | integerOperandWide | integerMayTrap, 0x82: IntRemU | integerOperandWide | integerMayTrap, 0x83: IntAnd | integerOperandWide,
 	0x84: IntOr | integerOperandWide, 0x85: IntXor | integerOperandWide, 0x86: IntShl | integerOperandWide,
 	0x87: IntShrS | integerOperandWide, 0x88: IntShrU | integerOperandWide, 0x89: IntRotl | integerOperandWide,
 	0x8a: IntRotr | integerOperandWide,
@@ -80,6 +83,17 @@ var integerOpcode = [256]IntOp{
 // IntNone indicates that the opcode is outside this group.
 func DecodeIntegerOpcode(op byte) (operation IntOp, wide bool) {
 	entry := integerOpcode[op]
+	return entry &^ (integerOperandWide | integerMayTrap), entry&integerOperandWide != 0
+}
+
+// DecodePureIntegerOpcode combines selection and the integer trap check in
+// the same lookup. Unknown and trapping instructions stay with the ordinary
+// source-order driver.
+func DecodePureIntegerOpcode(op byte) (operation IntOp, wide bool) {
+	entry := integerOpcode[op]
+	if entry&integerMayTrap != 0 {
+		return IntNone, false
+	}
 	return entry &^ integerOperandWide, entry&integerOperandWide != 0
 }
 

@@ -34,7 +34,7 @@ func TestCanonicalRewindReleasesDeadMappedPages(t *testing.T) {
 		t.Fatal("expected complete dead pages after the first page")
 	}
 	arena.mapping[retired] = 0x81
-	f.rewindCanonicalOperands()
+	f.rewindOperandsAtBoundary()
 
 	first := s.node(s.head.next)
 	second := s.node(first.next)

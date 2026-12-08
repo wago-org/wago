@@ -39,12 +39,6 @@ func (*Engine) EnterPreparedIntCallBounded(call *PreparedIntCall, a0, a1, a2, a3
 	return uint64(enterNativeIntCallRaw(call))
 }
 
-// EnterPreparedIntPreboundContextBounded reads immutable entry state from call
-// while keeping per-invocation arguments in the Go ABI frame.
-func (*Engine) EnterPreparedIntPreboundContextBounded(call *PreparedIntCall, a0, a1, a2, a3 uint64) uint64 {
-	return uint64(enterNativeIntPreboundContextRaw(call, uintptr(a0), uintptr(a1), uintptr(a2), uintptr(a3)))
-}
-
 func (e *Engine) EnterPreparedInt(code, linMemBase uintptr, a0, a1, a2, a3 uint64) (uint64, error) {
 	return uint64(enterNativeInt(code, linMemBase, uintptr(a0), uintptr(a1), uintptr(a2), uintptr(a3), e.stackTop)), nil
 }
@@ -110,13 +104,6 @@ func (e *Engine) EnterPreparedMixedBounded(code, linMemBase uintptr, args *[8]ui
 // callee-saved register traffic.
 func (e *Engine) EnterPreparedIntLightBounded(code, linMemBase uintptr, a0, a1, a2, a3 uint64) (uint64, error) {
 	return uint64(enterNativeIntLightRaw(code, linMemBase, uintptr(a0), uintptr(a1), uintptr(a2), uintptr(a3), e.stackTop)), nil
-}
-
-func PreparedIntTrapCode(trap []byte) TrapCode {
-	if len(trap) < 4 {
-		return TrapNone
-	}
-	return TrapCode(loadTrap(trap))
 }
 
 func ConsumePreparedIntTrap(trap []byte) error {

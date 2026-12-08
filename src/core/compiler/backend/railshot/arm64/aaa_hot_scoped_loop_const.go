@@ -1,0 +1,187 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build arm64
+
+package arm64
+
+import (
+	"github.com/wago-org/wago/src/core/compiler/wasm"
+)
+
+func scopedConstHintsFrom(h *funcHintView) scopedLoopConstHints {
+	return scopedLoopConstHints{loopIntConst: h.loopIntConst, flags: h.flags, loopIntConstTypes: h.loopIntConstTypes, loopIntConstCount: h.loopIntConstCount}
+}
+
+func (f *fn) scopedLoopConstUses() (scopedLoopConstUses, bool) {
+	h := &f.scopedConstHints
+	if h.loopIntConstCount == 0 || !f.opt(optLoopIntConst) || f.loopInterruptible() || f.moduleEH || len(f.customInstructions) != 0 || h.flags.has(hintMutatesTable) || !wideScopedLoopConstsEnabled && f.m != nil && len(f.m.Tables) != 0 {
+		return scopedLoopConstUses{}, false
+	}
+	return scopedLoopConstUses{hints: h, callProof: f, callsPreservePins: true}, true
+}
+
+// consumeScopedLoopCall consumes one call-like immediate and proves whether the
+// emitted physical call uses the same caller-pin-preserving path as callIndirect.
+// All other call forms fail closed while retaining the scanner's reader sync.
+func (f *fn) consumeScopedLoopCall(op byte, r *wasm.Reader) (bool, error) {
+	if op != 0x11 { // call_indirect
+		return false, f.classifier.SkipImmediate(r, op)
+	}
+	typeIdx, err := r.U32()
+	if err != nil {
+		return false, err
+	}
+	tableIdx, err := r.U32()
+	if err != nil {
+		return false, err
+	}
+	ft, ok := f.m.TypeFunc(typeIdx)
+	if !ok || tableIdx != 0 || !f.opt(optRegABI) || !f.immutablePreparedTable ||
+		f.m.ImportedFuncCount() != 0 || len(ft.Results) > 2 || !sigFitsRegABI(ft) ||
+		!sigIsIntOnly(ft) || f.ehTryDepth != 0 || f.fpinnedLocalMask != 0 {
+		return false, nil
+	}
+	return immutablePreparedTableTypePreservesPins(
+		f.m,
+		f.immutablePreparedTargets,
+		f.calleeHints,
+		typeIdx,
+	), nil
+}
+
+func (u *scopedLoopConstUses) consume(op byte, immediate *wasm.Reader) (wasm.InstrKind, error) {
+	typ := uint8(1)
+	kind := wasm.InstrI32Const
+	var value int64
+	var err error
+	if op == 0x41 {
+		var v int32
+		v, err = immediate.I32()
+		value = int64(v)
+	} else {
+		typ = 2
+		kind = wasm.InstrI64Const
+		value, err = immediate.I64()
+	}
+	if err != nil {
+		return kind, err
+	}
+	if u.blocked || u.mask == uint8(1<<u.hints.loopIntConstCount)-1 {
+		return kind, nil
+	}
+	consumer, ok := immediate.Peek()
+	if !ok {
+		return kind, nil
+	}
+	value, typ, ok = loopIntConstRegisterValue(consumer, value, typ)
+	if !ok {
+		return kind, nil
+	}
+	var matches uint8
+	for i := 0; i < int(u.hints.loopIntConstCount); i++ {
+		bit := uint8(1 << i)
+		if u.mask&bit == 0 && u.hints.loopIntConstTypes>>(2*i)&3 == typ && u.hints.loopIntConst[i] == value {
+			matches |= bit
+		}
+	}
+	if matches == 0 {
+		return kind, nil
+	}
+	// The native operator disappears before instruction selection for x*2^n.
+	// An existing function hint may include it; a new scoped lease must not
+	// reserve a register for a consumer that has already become a shift.
+	if consumer == 0x6c || consumer == 0x7e {
+		v := uint64(value)
+		if typ == 1 {
+			v = uint64(uint32(value))
+		}
+		if v != 0 && v&(v-1) == 0 {
+			return kind, nil
+		}
+	}
+	u.mask |= matches
+	return kind, nil
+}
+
+func (f *fn) releaseScopedLoopConsts(base uint8) {
+	for i := base; i < f.iconstN; i++ {
+		c := f.iconsts[i]
+		f.reserved = f.reserved.remove(c.reg)
+		if regallocCheckEnabled {
+			f.checkReleaseImmutableGP(c.reg)
+		}
+		f.iconsts[i] = intConstReg{}
+	}
+	f.iconstN = base
+	if f.intervalControl {
+		f.intervalRegLimit = f.currentIntervalRegLimit()
+	}
+}
+
+// Table helpers are a boundary even when the selected loop otherwise makes no
+// calls. A module's unused tables do not require rejecting a pure numeric loop.
+func scopedConstTableBarrier(kind wasm.InstrKind) bool {
+	switch kind {
+	case wasm.InstrTableGet, wasm.InstrTableSet, wasm.InstrTableSize, wasm.InstrTableGrow, wasm.InstrTableInit, wasm.InstrTableCopy, wasm.InstrTableFill, wasm.InstrElemDrop:
+		return true
+	default:
+		return false
+	}
+}
+
+// Admit detailed scanning only when a short copied-reader prefix contains a
+// selected costly constant. Independent bounded accounting prevents earlier
+// map/reduction probes from starving a late loop, without repeated full scans.
+func (f *fn) hasWideScopedConstPrefix(source *wasm.Reader) bool {
+	if !f.usesCalls || f.scopedConstWork >= scopedLoopConstWorkLimit {
+		return false
+	}
+	uses, ok := f.scopedLoopConstUses()
+	if !ok {
+		return false
+	}
+	r := *source
+	start := r.Offset()
+	var imm wasm.InstructionImmediate
+	for ops := 0; ops < 16 && r.Offset()-start < 128 && f.scopedConstWork < scopedLoopConstWorkLimit; ops++ {
+		f.scopedConstWork++
+		op, e := r.Byte()
+		if e != nil {
+			return false
+		}
+		if op >= 0x45 && op <= 0xc4 {
+			continue
+		}
+		if op >= 0x20 && op <= 0x22 {
+			index, e := r.U32()
+			if e != nil || index >= uint32(f.nLocals) {
+				return false
+			}
+			continue
+		}
+		if op == 0xfb || op == 0xfe {
+			return false
+		}
+		if op == 0x41 || op == 0x42 {
+			if _, e = uses.consume(op, &r); e != nil {
+				return false
+			}
+			if uses.mask != 0 {
+				return true
+			}
+			continue
+		}
+		if e = f.classifier.ClassifyInto(&r, op, &imm); e != nil {
+			return false
+		}
+		if loopInstructionMayCall(imm.Kind) || usesBulkScratch(imm.Kind) || scopedConstTableBarrier(imm.Kind) || op == 0x0b {
+			return false
+		}
+	}
+	return false
+}

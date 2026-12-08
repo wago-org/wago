@@ -25,3 +25,12 @@ func madviseDontNeed(b []byte) error {
 	}
 	return nil
 }
+
+func madviseFreeReusable(b []byte) error {
+	if len(b) == 0 {
+		return nil
+	}
+	const madvFreeReusable = 7
+	_ = libcMadvise(unsafe.Pointer(unsafe.SliceData(b)), uintptr(len(b)), madvFreeReusable)
+	return nil
+}

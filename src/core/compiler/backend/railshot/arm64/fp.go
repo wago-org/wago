@@ -10,8 +10,6 @@
 package arm64
 
 import (
-	"encoding/binary"
-	"fmt"
 	"math"
 	"math/bits"
 	"os"
@@ -52,25 +50,6 @@ func floatBits(v float64, f64 bool) uint64 {
 
 // --- V (NEON) allocator ---
 
-func (f *fn) occupyF(e *elem, r Reg) {
-	if regallocCheckEnabled {
-		f.checkOccupy(e, r, true)
-	}
-
-	f.fregUser[r] = f.s.id(e)
-	if e.isDeferred() {
-		f.s.removePendingDeferred()
-	}
-	e.st.kind, e.st.reg = stReg, r
-	e.setElemKind(ekValue)
-}
-
-func (f *fn) releaseF(r Reg) {
-	if r != regNone {
-		f.fregUser[r] = nilNodeID
-	}
-}
-
 type floatConstReg struct {
 	typ       machineType
 	bits      int64
@@ -79,41 +58,11 @@ type floatConstReg struct {
 }
 
 const (
-	maxPreloadedFloatConsts    = 5
+	maxPreloadedFloatConsts    = 12
 	extraFloatConstMinUses     = 9
 	extraFloatConstFreeReserve = 10
+	loopFloatConstFreeReserve  = 12
 )
-
-func (f *fn) fconstMask() regMask {
-	var m regMask
-	for _, c := range f.fconsts {
-		m = m.add(c.reg)
-	}
-	return m
-}
-
-func (f *fn) blockedFRegs(avoid regMask) regMask {
-	return avoid.union(f.fpinned).union(f.fpinnedLocalMask).union(f.fconstMask()).union(f.v128ConstMask())
-}
-
-// allocFReg returns a free V register, spilling the deepest float-resident stack
-// value if none is free.
-func (f *fn) allocFReg(avoid regMask) Reg {
-	block := f.blockedFRegs(avoid)
-	for _, r := range fpAllocRegs {
-		if f.fregUser[r] == nilNodeID && !block.has(r) {
-			return r
-		}
-	}
-	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
-		if e.elemKind() == ekValue && e.st.kind == stReg && e.st.typ.isXMM() && !block.has(e.st.reg) {
-			r := e.st.reg
-			f.spillF(e)
-			return r
-		}
-	}
-	panic("arm64: no V register available to spill")
-}
 
 // spillF evicts a V-resident float/vector value to a fresh frame slot.
 func (f *fn) spillF(e *elem) {
@@ -266,6 +215,9 @@ func (f *fn) preloadFloatConsts(code []byte) {
 	// than rank an incomplete set. Ties retain bytecode order, also preserving the
 	// old choice for functions whose constants are all used equally often.
 	var cand [32]floatConstCandidate
+	var loopHeat [32]int
+	var ctrlIsLoop [64]bool
+	ctrlDepth, loopDepth := 0, 0
 	nCand := 0
 	r := wasm.NewReader(code)
 	for r.HasNext() {
@@ -276,6 +228,26 @@ func (f *fn) preloadFloatConsts(code []byte) {
 		var typ machineType
 		var bits int64
 		switch op {
+		case 0x02, 0x03, 0x04: // block, loop, if
+			if err := f.classifier.SkipImmediate(r, op); err != nil {
+				return
+			}
+			if ctrlDepth < len(ctrlIsLoop) {
+				ctrlIsLoop[ctrlDepth] = op == 0x03
+			}
+			ctrlDepth++
+			if op == 0x03 {
+				loopDepth++
+			}
+			continue
+		case 0x0b: // end
+			if ctrlDepth > 0 {
+				ctrlDepth--
+				if ctrlDepth < len(ctrlIsLoop) && ctrlIsLoop[ctrlDepth] {
+					loopDepth--
+				}
+			}
+			continue
 		case 0x43: // f32.const
 			v, err := r.LEU32()
 			if err != nil {
@@ -294,10 +266,19 @@ func (f *fn) preloadFloatConsts(code []byte) {
 			}
 			continue
 		}
+		heat := 0
+		if loopDepth > 0 {
+			d := loopDepth
+			if d > 4 {
+				d = 4
+			}
+			heat = 1 << uint(d-1)
+		}
 		found := false
 		for i := 0; i < nCand; i++ {
 			if cand[i].typ == typ && cand[i].bits == bits {
 				cand[i].n++
+				loopHeat[i] += heat
 				found = true
 				break
 			}
@@ -310,6 +291,7 @@ func (f *fn) preloadFloatConsts(code []byte) {
 				return
 			}
 			cand[nCand].typ, cand[nCand].bits, cand[nCand].n = typ, bits, 1
+			loopHeat[nCand] = heat
 			nCand++
 		}
 	}
@@ -363,8 +345,26 @@ func (f *fn) preloadFloatConsts(code []byte) {
 	available := -1
 	for len(f.fconsts) < maxPreloadedFloatConsts && len(f.fconsts) < nCand {
 		bestExtra := -1
+		bestScore := 0
 		for i := 0; i < nCand; i++ {
-			if cand[i].n < extraFloatConstMinUses {
+			score := 0
+			if loopHeat[i] > 0 {
+				// Prioritize literal-pool loop constants (which otherwise emit L1 loads)
+				// above FMOV-immediate constants.
+				bits := uint64(cand[i].bits)
+				if cand[i].typ == mtF32 {
+					bits = uint64(uint32(cand[i].bits))
+				}
+				cost := 4
+				if bits == 0 {
+					cost = 1
+				} else if _, ok := encodeFPImmediate(bits, cand[i].typ == mtF64); ok {
+					cost = 1
+				}
+				score = 1000 + loopHeat[i]*cost
+			} else if cand[i].n >= extraFloatConstMinUses {
+				score = cand[i].n
+			} else {
 				continue
 			}
 			selected := false
@@ -374,8 +374,9 @@ func (f *fn) preloadFloatConsts(code []byte) {
 					break
 				}
 			}
-			if !selected && (bestExtra < 0 || cand[i].n > cand[bestExtra].n) {
+			if !selected && (bestExtra < 0 || score > bestScore) {
 				bestExtra = i
+				bestScore = score
 			}
 		}
 		if bestExtra < 0 {
@@ -390,7 +391,11 @@ func (f *fn) preloadFloatConsts(code []byte) {
 				}
 			}
 		}
-		if available <= extraFloatConstFreeReserve {
+		reserve := extraFloatConstFreeReserve
+		if len(f.fconsts) >= 5 {
+			reserve = loopFloatConstFreeReserve
+		}
+		if available <= reserve {
 			break
 		}
 		f.preloadFloatConst(storage{kind: stConst, typ: cand[bestExtra].typ, cval: cand[bestExtra].bits})
@@ -458,43 +463,6 @@ func (f *fn) recordFloatLiteral(bits uint64, f64 bool, site int) {
 	f.scratchState().floatPoolSites = append(f.scratchState().floatPoolSites, floatPoolSite{off: uint32(site)})
 	f.scratchState().floatPool = append(f.scratchState().floatPool, floatPoolConst{bits: bits, head: uint32(len(f.scratchState().floatPoolSites)), f64: f64})
 	f.recordPCRelative(site)
-}
-
-// emitFloatConstPool appends deduplicated scalar constants after the terminating
-// code and patches every LDR literal site. The pool is opaque to the native
-// finalizer, which still remaps each PC-relative load when it compacts code.
-func (f *fn) emitFloatConstPool() error {
-	if len(f.scratchState().floatPool) == 0 {
-		return nil
-	}
-	poolStart := f.a.Len()
-	if poolStart&7 != 0 {
-		f.a.B = append(f.a.B, 0, 0, 0, 0)
-	}
-	for _, c := range f.scratchState().floatPool {
-		off := f.a.Len()
-		var raw [8]byte
-		binary.LittleEndian.PutUint64(raw[:], c.bits)
-		size := 4
-		if c.f64 {
-			size = 8
-		}
-		f.a.B = append(f.a.B, raw[:size]...)
-		for head := c.head; head != 0; {
-			s := f.scratchState().floatPoolSites[head-1]
-			if !f.a.PatchLiteral19(int(s.off), off) {
-				return fmt.Errorf("arm64: float literal at %d is out of range from load at %d", off, s.off)
-			}
-			head = s.next
-		}
-	}
-	f.recordOpaqueData(poolStart, f.a.Len())
-	if diagnosticsEnabled && f.stats != nil {
-		f.stats.NativeSize.LiteralPoolBytes += f.a.Len() - poolStart
-	}
-	f.scratchState().floatPool = f.scratchState().floatPool[:0]
-	f.scratchState().floatPoolSites = f.scratchState().floatPoolSites[:0]
-	return nil
 }
 
 // encodeFPImmediate is the inverse of ARM's VFPExpandImm for f32/f64. The
@@ -855,6 +823,23 @@ func (f *fn) fcopysign(f64 bool) {
 func (f *fn) fcmp(kind wOp, f64 bool) {
 	b := f.popValue()
 	a := f.popValue()
+	if isFloatZeroConst(b, f64) || isFloatZeroConst(a, f64) {
+		swapped := !isFloatZeroConst(b, f64)
+		val := a
+		if swapped {
+			val = b
+		}
+		xr, owned := f.operandRegF(val)
+		dst := f.allocReg(0)
+		f.a.FcmpZero(xr, f64)
+		f.a.Cset32(dst, floatZeroCompareCond(kind, swapped))
+		if owned {
+			f.releaseF(xr)
+		}
+		f.stats.peep("float-compare-zero")
+		f.pushReg(dst, mtI32)
+		return
+	}
 	xa, xaOwned := f.operandRegF(a) // read-only: only compared
 	saved := f.fpinned
 	f.fpinned = saved.add(xa)
@@ -1270,8 +1255,15 @@ func (f *fn) fload(r *wasm.Reader, f64 bool) error {
 	if floatLoadSpanEnabled && f.localBase == 0 {
 		rangeExtent = f.loadRangeExtent(r, off, size)
 	}
-	ea, eaOwned, borrow, disp := f.memAddr(off, size, true, rangeExtent, f.guardMode)
-	f.pushValue(fmemRefStorage(ea, disp, f64, borrow, aliasLocal))
+	ea, eaOwned, borrow, disp, uxtw := f.memAddrMode(off, size, true, rangeExtent, f.guardMode, true)
+	st := fmemRefStorage(ea, disp, f64, borrow, aliasLocal)
+	if uxtw {
+		st = st.withMemUXTW()
+	}
+	if !f.guardMode {
+		st.markMemBoundsProven()
+	}
+	f.pushValue(st)
 	if eaOwned {
 		f.regUser[ea] = f.s.head.prev
 	}
@@ -1314,10 +1306,14 @@ func (f *fn) fstore(r *wasm.Reader, f64 bool) error {
 		return nil
 	}
 	addrLocal, addrOK := localAddressKey(f.s.back())
-	ea, eaOwned, _, disp := f.memAddr(off, size, true, 0, f.guardMode)
+	ea, eaOwned, _, disp, uxtw := f.memAddrMode(off, size, true, 0, f.guardMode, true)
 	f.pinned = f.pinned.add(ea)
 	f.materializePendingLoadsBeforeStore(ea, addrLocal, addrOK, disp, size)
-	f.a.StrFIdx(linMemReg, ea, xmm, disp, f64)
+	if uxtw {
+		f.a.StrFIdxUXTW(linMemReg, ea, xmm, disp, f64)
+	} else {
+		f.a.StrFIdx(linMemReg, ea, xmm, disp, f64)
+	}
 	f.pinned = f.pinned.remove(ea)
 	f.fpinned = previousPins
 	if eaOwned {
@@ -1340,7 +1336,11 @@ func (f *fn) loadFMemRef(dst Reg, e *elem) {
 		defer f.switchProfileOrigin(previous)
 	}
 	st := e.st
-	f.a.LdrFIdx(dst, linMemReg, st.reg, st.memDisp(), st.typ == mtF64)
+	if st.memUXTW() {
+		f.a.LdrFIdxUXTW(dst, linMemReg, st.reg, st.memDisp(), st.typ == mtF64)
+	} else {
+		f.a.LdrFIdx(dst, linMemReg, st.reg, st.memDisp(), st.typ == mtF64)
+	}
 }
 
 func fsize(f64 bool) int {

@@ -697,9 +697,35 @@ func (a *Asm) LdrIdxUXTW(rt, rn, rm Reg, size int, signed, wideDest bool) {
 	}
 }
 
+// LdrswIdxUXTWShift2 loads sign-extended 32-bit word rt = int64(*(int32*)(rn + uint64(uint32(rm))<<2)).
+func (a *Asm) LdrswIdxUXTWShift2(rt, rn, rm Reg) {
+	a.word(0xB8A05800 | r(rm)<<16 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rt, false))
+	}
+}
+
 // StrIdx stores the low `size` bytes of rt to [rn + rm] (unscaled byte offset).
 func (a *Asm) StrIdx(rt, rn, rm Reg, size int) {
 	a.word(0x38206800 | sizeField(size) | r(rm)<<16 | r(rn)<<5 | r(rt))
+}
+
+// StrIdxUXTW stores the low `size` bytes of rt to [rn + uint32(rm)] (unscaled byte offset).
+func (a *Asm) StrIdxUXTW(rt, rn, rm Reg, size int) {
+	a.word(0x38204800 | sizeField(size) | r(rm)<<16 | r(rn)<<5 | r(rt))
+}
+
+// FLdrIdxUXTW loads scalar f32/f64 rt = [rn + uint32(rm)] (unscaled byte offset).
+func (a *Asm) FLdrIdxUXTW(rt, rn, rm Reg, f64 bool) {
+	a.word(fbase(f64, 0xBC604800, 0xFC604800) | r(rm)<<16 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(rt))
+	}
+}
+
+// FStrIdxUXTW stores scalar f32/f64 rt to [rn + uint32(rm)] (unscaled byte offset).
+func (a *Asm) FStrIdxUXTW(rt, rn, rm Reg, f64 bool) {
+	a.word(fbase(f64, 0xBC204800, 0xFC204800) | r(rm)<<16 | r(rn)<<5 | r(rt))
 }
 
 // --- Loads / stores: scalar-FP + vector scaled-immediate offset ---
@@ -1355,6 +1381,67 @@ func (a *Asm) StrFIdx(base, index, src Reg, disp int32, f64 bool) {
 	a.addDispX16(disp)
 	a.word(fbase(f64, 0xBC206800, 0xFC206800) | r(XZR)<<16 | r(X16)<<5 | r(src))
 }
+
+// StoreIdxUXTW is StoreIdx for a memory32 byte index whose upper register half
+// is not known canonical, folding UXTW into the store or address ADD.
+func (a *Asm) StoreIdxUXTW(base, index, src Reg, disp int32, size int) {
+	if disp == 0 {
+		a.StrIdxUXTW(src, base, index, size)
+		return
+	}
+	a.AddExtUXTW(X16, base, index)
+	if a.storeDisp(src, X16, disp, size) {
+		return
+	}
+	a.addDispX16(disp)
+	a.StrIdx(src, X16, XZR, size)
+}
+
+// LdrFIdxUXTW is LdrFIdx for a memory32 byte index whose upper register half
+// is not known canonical, folding UXTW into the load or address ADD.
+func (a *Asm) LdrFIdxUXTW(dst, base, index Reg, disp int32, f64 bool) {
+	if disp == 0 {
+		a.FLdrIdxUXTW(dst, base, index, f64)
+		return
+	}
+	a.AddExtUXTW(X16, base, index)
+	if foldIdxDispEnabled && a.DenseIdxDisp {
+		shift := uint(2)
+		if f64 {
+			shift = 3
+		}
+		if disp >= 0 && a.ldStrScaled(fbase(f64, 0xBD400000, 0xFD400000), shift, dst, X16, uint32(disp)) {
+			return
+		}
+	}
+	a.addDispX16(disp)
+	a.word(fbase(f64, 0xBC606800, 0xFC606800) | r(XZR)<<16 | r(X16)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
+
+// StrFIdxUXTW is StrFIdx for a memory32 byte index whose upper register half
+// is not known canonical, folding UXTW into the store or address ADD.
+func (a *Asm) StrFIdxUXTW(base, index, src Reg, disp int32, f64 bool) {
+	if disp == 0 {
+		a.FStrIdxUXTW(src, base, index, f64)
+		return
+	}
+	a.AddExtUXTW(X16, base, index)
+	if foldIdxDispEnabled && a.DenseIdxDisp {
+		shift := uint(2)
+		if f64 {
+			shift = 3
+		}
+		if disp >= 0 && a.ldStrScaled(fbase(f64, 0xBD000000, 0xFD000000), shift, src, X16, uint32(disp)) {
+			return
+		}
+	}
+	a.addDispX16(disp)
+	a.word(fbase(f64, 0xBC206800, 0xFC206800) | r(XZR)<<16 | r(X16)<<5 | r(src))
+}
+
 func (a *Asm) LdrQIdx(rt, rn, rm Reg, disp int32) {
 	if disp == 0 {
 		a.word(0x3CE06800 | r(rm)<<16 | r(rn)<<5 | r(rt))
@@ -1505,6 +1592,44 @@ func (a *Asm) Csel(rd, rn, rm Reg, c Cond, wide bool) {
 	} else {
 		a.Csel32(rd, rn, rm, c)
 	}
+}
+
+// Csinc is Rd = cond ? Rn : Rm+1.
+func (a *Asm) Csinc(rd, rn, rm Reg, c Cond, wide bool) {
+	a.word(wbase(!wide, 0x1A800400, 0x9A800400) | r(rm)<<16 | uint32(c)<<12 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
+
+// Csinv is Rd = cond ? Rn : ~Rm.
+func (a *Asm) Csinv(rd, rn, rm Reg, c Cond, wide bool) {
+	a.word(wbase(!wide, 0x5A800000, 0xDA800000) | r(rm)<<16 | uint32(c)<<12 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
+
+// Csneg is Rd = cond ? Rn : -Rm.
+func (a *Asm) Csneg(rd, rn, rm Reg, c Cond, wide bool) {
+	a.word(wbase(!wide, 0x5A800400, 0xDA800400) | r(rm)<<16 | uint32(c)<<12 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
+
+// TbzTo emits TBZ rt, #bit, (deltaWords*4) for a known imm14 displacement (-8192..8191).
+func (a *Asm) TbzTo(rt Reg, bit uint8, deltaWords int32) {
+	b5 := uint32(bit>>5) & 1
+	b40 := uint32(bit) & 0x1F
+	a.word((b5 << 31) | 0x36000000 | (b40 << 19) | ((uint32(deltaWords) & 0x3FFF) << 5) | r(rt))
+}
+
+// TbnzTo emits TBNZ rt, #bit, (deltaWords*4) for a known imm14 displacement (-8192..8191).
+func (a *Asm) TbnzTo(rt Reg, bit uint8, deltaWords int32) {
+	b5 := uint32(bit>>5) & 1
+	b40 := uint32(bit) & 0x1F
+	a.word((b5 << 31) | 0x37000000 | (b40 << 19) | ((uint32(deltaWords) & 0x3FFF) << 5) | r(rt))
 }
 
 // NeonMov16b copies a full 128-bit vector: MOV Vd.16b, Vn.16b (ORR Vd,Vn,Vn).
@@ -2107,6 +2232,7 @@ func (a *Asm) NeonRev32H(dst, n Reg) {
 }
 
 func (a *Asm) NeonZip1B(dst, n, m Reg) { a.neon3(0x4E003800, 1, dst, n, m) }
+func (a *Asm) NeonUzp1S(dst, n, m Reg) { a.neon3(0x4E001800, 4, dst, n, m) }
 func (a *Asm) NeonUzp2S(dst, n, m Reg) { a.neon3(0x4E005800, 4, dst, n, m) }
 func (a *Asm) NeonZip1H(dst, n, m Reg) { a.neon3(0x4E003800, 2, dst, n, m) }
 func (a *Asm) NeonZip1S(dst, n, m Reg) { a.neon3(0x4E003800, 4, dst, n, m) }

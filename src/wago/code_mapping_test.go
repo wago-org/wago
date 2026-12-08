@@ -24,7 +24,7 @@ func TestGCFrameOffsetInternerSharesImmutableMaps(t *testing.T) {
 }
 
 func TestCompiledMapsExecutableCodeAtFirstInstantiate(t *testing.T) {
-	c, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit), fibWasm)
+	c, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false), fibWasm)
 	if err != nil {
 		t.Fatal(err)
 	}

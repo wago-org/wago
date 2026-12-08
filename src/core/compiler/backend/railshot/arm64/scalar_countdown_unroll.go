@@ -32,6 +32,14 @@ func scalarUnrollWord(w uint32) (writes uint32, ok bool) {
 		}
 		return 0, true
 	}
+	if w&0x7fbfe000 != 0x1e202000 { // exclude FCMP (writes NZCV)
+		if rd, ok := scalarLoopFloatWord(w); ok {
+			if rd == regNone {
+				return 0, true
+			}
+			return (uint32(1) << uint32(rd)) & 0x7fffffff, true
+		}
+	}
 	x, ok := guardedIntegerWord(w)
 	return x.writes, ok && !x.flags && !x.readsFlags
 }
@@ -68,7 +76,7 @@ func matchScalarUnroll(b []byte, back, n int) (g scalarUnrollLoop, ok bool) {
 		return
 	}
 	start, valid := branchTarget(back, branch)
-	if !valid || start < 4 || back-start < 12 || back-start > 60 {
+	if !valid || start < 4 || back-start < 12 || back-start > 128 {
 		return
 	}
 	sub := rdWord(b, back-4)
@@ -96,21 +104,6 @@ func matchScalarUnroll(b []byte, back, n int) (g scalarUnrollLoop, ok bool) {
 		}
 	}
 	return scalarUnrollLoop{start, exit, back, counter}, true
-}
-
-// Separate from size-preserving peepholes: the original body entry redirects
-// to a bounded appended loop. A parity peel leaves an even count, allowing two
-// exact iterations per backedge. The final SUBS preserves the original exit
-// counter representation and NZCV. The original zero-entry guard remains.
-func (f *fn) finalizeScalarLoopUnroll(entries ...int) {
-	if !f.opt(optScalarLoopUnroll) || profileEnabled || f.stats != nil && f.stats.RecordSources || f.moduleEH || f.loopInterruptible() || f.guardMode || f.threadedMemory0 || f.memoryAddr64(0) || f.opaqueFragments || len(f.customInstructions) != 0 || f.tracksGCFrameRoots() {
-		return
-	}
-	n := len(f.a.B) &^ 3
-	if n > 64<<10 || !hasScalarUnrollLatch(f.a.B[:n]) {
-		return
-	}
-	f.emitScalarLoopUnroll(n, entries)
 }
 
 func (f *fn) emitScalarLoopUnroll(n int, entries []int) {

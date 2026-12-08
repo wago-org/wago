@@ -5,13 +5,18 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build !linux || (!amd64 && !arm64 && !riscv64) || tinygo
+//go:build (!linux || (!amd64 && !arm64 && !riscv64) || tinygo) && !(darwin && arm64 && !tinygo)
 
 package runtime
 
-import "errors"
+import (
+	"errors"
+	"os"
+	"syscall"
+)
 
 const codeStagingFileSupported = false
+const codeStagingLargeDarwin = false
 
 type codeStagingFile struct{}
 
@@ -22,3 +27,9 @@ func (*codeStagingFile) mapCode(int) ([]byte, error) {
 func (*codeStagingFile) reclaimPrefix([]byte, int) {}
 func (*codeStagingFile) reclaimImage([]byte, int)  {}
 func (*codeStagingFile) close()                    {}
+
+func (*codeStagingFile) resetReclaim() {}
+
+func (*codeStagingFile) writeAt([]byte, int64) (int, error) { return 0, syscall.EINVAL }
+
+func (*codeStagingFile) duplicateFile() (*os.File, error) { return nil, nil }

@@ -3,6 +3,7 @@
 package arm64
 
 import (
+	"os"
 	"reflect"
 	"runtime"
 	"slices"
@@ -211,6 +212,83 @@ func TestScratchResetsOperandIDsArm64(t *testing.T) {
 	}
 }
 
+func TestWorkerOperandRetentionBudget(t *testing.T) {
+	const limit = uint64(16 << 10)
+	for _, mapped := range []bool{false, true} {
+		t.Run(map[bool]string{false: "heap", true: "mapped"}[mapped], func(t *testing.T) {
+			var arena *operandArena
+			if mapped {
+				arena = newOperandArenaWithLimit(limit)
+				if arena == nil {
+					t.Skip("operand mapping unavailable")
+				}
+				defer arena.close()
+			}
+			var stack stack
+			stack.initWithArena(minStackArenaCap, arena)
+			sc := scratch{stack: &stack, nodeRetainedLimit: uint32(limit)}
+			for round := 0; round < 3; round++ {
+				stack.reset()
+				for i := 0; i < 5000; i++ {
+					stack.alloc()
+				}
+				sc.finishStackFunction()
+				_, retained := stack.nodeMemory()
+				if retained > limit {
+					t.Fatalf("round %d retained %d bytes, limit %d", round, retained, limit)
+				}
+				if arena != nil && (arena.used > len(arena.mapping) || len(arena.mapping) != int(limit)) {
+					t.Fatalf("round %d mapped used=%d capacity=%d", round, arena.used, len(arena.mapping))
+				}
+				if arena != nil {
+					end := 0
+					for i := 0; i < stack.chunkCount(); i++ {
+						chunk := *stack.chunk(i)
+						end = max(end, shared.OperandChunkMappingEnd(arena.mapping, chunk[:cap(chunk)]))
+					}
+					if arena.used != end {
+						t.Fatalf("round %d mapped used=%d, retained end=%d", round, arena.used, end)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestParallelOperandLimitsBoundAggregate(t *testing.T) {
+	for _, requested := range []int{1, 2, 3, 4, 16, 10000} {
+		workers, limit, mapped := parallelOperandLimits(requested, true)
+		if uint64(workers)*limit > shared.MaxRetainedStackArenaBytes || limit < uint64(minStackArenaCap)*uint64(unsafe.Sizeof(elem{})) {
+			t.Fatalf("requested=%d workers=%d limit=%d", requested, workers, limit)
+		}
+		if mapped && limit%uint64(os.Getpagesize()) != 0 {
+			t.Fatalf("mapped limit %d is not page aligned", limit)
+		}
+	}
+}
+
+func TestParallelWorkersRetainBoundedOperandNodes(t *testing.T) {
+	workers, limit, _ := parallelOperandLimits(4, false)
+	stacks := make([]stack, workers)
+	for i := range stacks {
+		stacks[i].initWithArena(minStackArenaCap, nil)
+		for j := 0; j < 12000; j++ {
+			stacks[i].alloc()
+		}
+		if discarded := stacks[i].finishFunctionWithLimit(limit); discarded == 0 {
+			t.Fatalf("worker %d did not exercise the retention limit", i)
+		}
+	}
+	var retained uint64
+	for i := range stacks {
+		_, bytes := stacks[i].nodeMemory()
+		retained += bytes
+	}
+	if retained > shared.MaxRetainedStackArenaBytes {
+		t.Fatalf("workers retained %d bytes, limit %d", retained, shared.MaxRetainedStackArenaBytes)
+	}
+}
+
 func TestScratchNodeResourceStatsArm64(t *testing.T) {
 	requireCompilerDiagnostics(t)
 	nodes := int(shared.MaxRetainedStackArenaBytes/uint64(unsafe.Sizeof(elem{}))) + maxStackChunkCap
@@ -371,7 +449,7 @@ func TestRewindCanonicalOperandsReusesDetachedArena(t *testing.T) {
 	if !f.s.rewindPending || f.s.cur == 0 {
 		t.Fatal("canonical frame did not leave a detached arena suffix")
 	}
-	f.rewindCanonicalOperands()
+	f.rewindOperandsAtBoundary()
 	if f.s.rewindPending || f.s.cur != 0 {
 		t.Fatal("canonical rewind did not reuse the initial chunk")
 	}
@@ -381,5 +459,89 @@ func TestRewindCanonicalOperandsReusesDetachedArena(t *testing.T) {
 		second.st.kind != stSlot || second.st.typ != mtI64 || second.st.aux != 2 || !second.st.hasGCRoot() ||
 		second.next != sentinelNodeID {
 		t.Fatalf("incorrect canonical frame after rewind: first=%+v second=%+v", first.st, second.st)
+	}
+}
+
+func TestEmptyOperandStackRequestsSafeRewind(t *testing.T) {
+	if profileEnabled || regallocCheckEnabled {
+		t.Skip("empty-stack rewinds are disabled in instrumented builds")
+	}
+	s := newStackWithCap(16)
+	f := fn{s: s}
+	for i := 0; i < 128; i++ {
+		s.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(i)})
+	}
+	for s.back() != nil {
+		s.erase(s.back())
+	}
+	if !s.rewindPending || s.cur == 0 {
+		t.Fatal("empty overflowed stack did not request a rewind")
+	}
+	f.rewindOperandsAtBoundary()
+	if s.rewindPending || s.cur != 0 || s.head.next != sentinelNodeID || s.head.prev != sentinelNodeID {
+		t.Fatal("empty-stack rewind did not restore the initial arena")
+	}
+	value := s.pushValue(storage{kind: stConst, typ: mtI32, cval: 42})
+	if s.back() != value || value.st.cval != 42 {
+		t.Fatal("reused arena lost its new value")
+	}
+}
+
+func TestRewindLiveOperandTree(t *testing.T) {
+	if profileEnabled || regallocCheckEnabled {
+		t.Skip("live-tree rewinds are disabled in instrumented builds")
+	}
+	s := newStackWithCap(16)
+	f := fn{s: s}
+	for i := 0; i < 128; i++ {
+		s.alloc()
+	}
+	left := s.pushValue(storage{kind: stConst, typ: mtI32, cval: 7})
+	right := s.pushValue(storage{kind: stConst, typ: mtI32, cval: 42})
+	id, root := s.alloc()
+	root.st = deferredStorage(opAdd, mtI32, s.id(left), s.id(right), 1, 0)
+	s.push(id, root)
+	if !s.rewindPending {
+		t.Fatal("overflow did not request a rewind")
+	}
+	f.rewindOperandsAtBoundary()
+	if s.cur != 0 || s.pendingDeferred != 1 {
+		t.Fatal("live tree did not move to the initial arena")
+	}
+	root = s.back()
+	if !root.isDeferred() || root.deferredOp() != opAdd || s.arg0(root).st.cval != 7 || s.arg1(root).st.cval != 42 {
+		t.Fatalf("rewind changed deferred tree: %+v", root)
+	}
+}
+
+func TestRewindPreservesOwnedRegisters(t *testing.T) {
+	if profileEnabled || regallocCheckEnabled {
+		t.Skip("live-tree rewinds are disabled in instrumented builds")
+	}
+	s := newStackWithCap(16)
+	f := fn{s: s}
+	for i := 0; i < 128; i++ {
+		s.alloc()
+	}
+	f.regUser[0] = s.id(s.pushValue(storage{kind: stReg, typ: mtI32, reg: X0, cval: 9}))
+	f.fregUser[1] = s.id(s.pushValue(storage{kind: stReg, typ: mtF64, reg: Reg(1), cval: 42}))
+	f.rewindOperandsAtBoundary()
+	if s.cur != 0 || f.regUser[0] != 2 || f.fregUser[1] != 3 || s.node(f.regUser[0]).st.cval != 9 || s.node(f.fregUser[1]).st.cval != 42 {
+		t.Fatal("rewind did not remap register-owned values")
+	}
+}
+
+func TestRewindRejectsDetachedRegisterOwner(t *testing.T) {
+	s := newStackWithCap(16)
+	f := fn{s: s}
+	for i := 0; i < 128; i++ {
+		s.alloc()
+	}
+	id, value := s.alloc()
+	value.st = storage{kind: stReg, typ: mtI32, reg: X0, cval: 9}
+	f.regUser[0] = id
+	f.rewindOperandsAtBoundary()
+	if s.cur == 0 || f.regUser[0] != id || s.node(id).st.cval != 9 {
+		t.Fatal("rewind changed a detached register owner")
 	}
 }

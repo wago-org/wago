@@ -105,25 +105,6 @@ func (in *Instance) endOrdinaryInvocationSlow(state *instancePluginState) {
 	in.endDirectInvocation()
 }
 
-func (fn *WasmFunc) tryBeginFastInvocation() bool {
-	in := fn.in
-	if in.rt != nil || fn.directGate == nil || fn.directGate.state.shared != &in.invocationState.word ||
-		!in.invocationState.word.CompareAndSwap(0, instanceFastAdmission) {
-		return false
-	}
-	if in.guestStorageBorrowed() || !in.preparedFastStateValid() {
-		in.endFastInvocation(in.pluginState.Load())
-		return false
-	}
-	return true
-}
-
-func (in *Instance) endFastInvocation(state *instancePluginState) {
-	if !in.invocationState.word.CompareAndSwap(instanceFastAdmission, 0) {
-		in.endFastInvocationSlow(state)
-	}
-}
-
 //go:noinline
 func (in *Instance) endFastInvocationSlow(state *instancePluginState) {
 	if state == nil {

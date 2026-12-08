@@ -187,7 +187,7 @@ func TestPreparedBoundedAMD64AllowsSpecializedInlinedCall(t *testing.T) {
 			wasmtest.Code([]byte{0x20, 0x00, 0x10, 0x00, 0x0b}),
 		)),
 	)
-	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit), module)
+	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false), module)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestPreparedBoundedAMD64RejectsGenericInlinedCall(t *testing.T) {
 			wasmtest.Code([]byte{0x20, 0x00, 0x10, 0x00, 0x0b}),
 		)),
 	)
-	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit), module)
+	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false), module)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -216,7 +216,7 @@ func TestPreparedBoundedAMD64RejectsGenericInlinedCall(t *testing.T) {
 }
 
 func TestPreparedBoundedAMD64CallIndirectAndTrapRecovery(t *testing.T) {
-	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit), callIndirectModule(2, 1, 2))
+	compiled, err := Compile(NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false), callIndirectModule(2, 1, 2))
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}

@@ -42,6 +42,11 @@ func IsFallthroughBlock(source *wasm.Reader, classifier wasm.ModuleInstructionCl
 		if err != nil {
 			return false
 		}
+		// Core numeric instructions have no immediates and cannot alter
+		// control flow. Leave proposal-gated opcodes to the classifier.
+		if op >= 0x45 && op <= 0xbf {
+			continue
+		}
 		if op == 0x0b {
 			if depth == 0 {
 				return true

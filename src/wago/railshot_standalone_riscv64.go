@@ -19,7 +19,7 @@ import (
 
 type railshotCompiledModule = encoder.CompiledModule
 
-func railshotAdmitSource([]byte, *wasm.Module) error {
+func railshotAdmitSource([]byte, *wasm.Module, CoreFeatures) error {
 	return fmt.Errorf("source compilation is unavailable in a standalone executable")
 }
 

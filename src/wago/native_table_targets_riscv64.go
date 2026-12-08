@@ -627,8 +627,16 @@ func rv64PublishedDescriptor(owner *Instance, descriptor uint64) ([]byte, bool) 
 			return nil, false
 		}
 		code := owner.c.Entry[local]
-		indexes := owner.c.loadCompileIndexes()
-		if owner.base == 0 || code < 0 || code&15 != 0 || indexes == nil || code >= indexes.railshotTail.mappedCodeBytes {
+		mappedBytes := 0
+		if lazy := owner.c.lazyState(); lazy != nil {
+			b, base := lazy.publishedSpan()
+			if base == owner.base {
+				mappedBytes = len(b)
+			}
+		} else if indexes := owner.c.loadCompileIndexes(); indexes != nil {
+			mappedBytes = indexes.railshotTail.mappedCodeBytes
+		}
+		if owner.base == 0 || code < 0 || code&15 != 0 || code >= mappedBytes {
 			return nil, false
 		}
 		entry = uint64(owner.base) + uint64(code)

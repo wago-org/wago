@@ -602,13 +602,16 @@ func admitShapeProfileReferences(m *wasm.Module, floating, publicStarts, referen
 	return admitShapeProfileFunctions(m, floating, publicStarts, referencesAllowed, typed, false)
 }
 func admitShapeProfileFunctions(m *wasm.Module, floating, publicStarts, referencesAllowed, typed, referenceFunctions bool) error {
+	return admitShapeProfileFunctionsCore(m, floating, publicStarts, referencesAllowed, typed, referenceFunctions, false)
+}
+func admitShapeProfileFunctionsCore(m *wasm.Module, floating, publicStarts, referencesAllowed, typed, referenceFunctions, skipGCRefProbes bool) error {
 	if publicStarts && admitPublicTypeDeclarations(m) {
 		return nil
 	}
-	if referenceFunctions && admitRV64GCRootedScalarModule(m) {
+	if !skipGCRefProbes && referenceFunctions && admitRV64GCRootedScalarModule(m) {
 		return nil
 	}
-	if buildfeatures.GC != 0 && admitLegacyGCShape(m, referenceFunctions) {
+	if !skipGCRefProbes && buildfeatures.GC != 0 && admitLegacyGCShape(m, referenceFunctions) {
 		return nil
 	}
 	i31Core := buildfeatures.GC != 0 && referenceFunctions && admitRV64I31Core(m)
@@ -651,7 +654,7 @@ func admitShapeProfileFunctions(m *wasm.Module, floating, publicStarts, referenc
 		}
 	}
 	flatIndex := uint32(0)
-	primitiveDeclarations := buildfeatures.ReferenceSignatures && publicStarts && admitPublicPrimitiveReferenceModule(m, false)
+	primitiveDeclarations := !skipGCRefProbes && buildfeatures.ReferenceSignatures && publicStarts && admitPublicPrimitiveReferenceModule(m, false)
 	for _, rec := range m.Types {
 		if len(rec.SubTypes) != 1 && !publicStarts {
 			return unsupported("recursive type group")

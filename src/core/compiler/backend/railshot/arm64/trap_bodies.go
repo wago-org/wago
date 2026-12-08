@@ -49,13 +49,15 @@ type sharedTrapBodyCluster struct {
 	n      uint8
 }
 
-func (c *sharedTrapBodyCluster) reset() { c.n = 0 }
-
 // share keeps the first complete body of each exact shape in place and turns
 // later function-tail copies into one backward B. The first body is already a
 // cold function fragment, so this achieves module reuse without a second code
 // image, a whole-module deletion map, or per-function heap storage.
 func (c *sharedTrapBodyCluster) share(codeBefore, fnCode []byte, entry int, info sharedTrapBodyInfo, stats *CodegenStats) []byte {
+	return c.shareBuffered(codeBefore, fnCode, entry, info, stats, 0, nil)
+}
+
+func (c *sharedTrapBodyCluster) shareBuffered(codeBefore, fnCode []byte, entry int, info sharedTrapBodyInfo, stats *CodegenStats, pendingStart int, pending []byte) []byte {
 	if info.endOff == 0 || int(info.endOff) != len(fnCode) || int(info.off)+sharedTrapBodyThunkBytes >= len(fnCode) {
 		return fnCode
 	}
@@ -69,7 +71,11 @@ func (c *sharedTrapBodyCluster) share(codeBefore, fnCode []byte, entry int, info
 		if group.hash != hash || group.length != len(body) || group.target < 0 || group.target+group.length > len(codeBefore) {
 			continue
 		}
-		if !bytes.Equal(body, codeBefore[group.target:group.target+group.length]) {
+		previous := codeBefore[group.target : group.target+group.length]
+		if group.target >= pendingStart && group.target+group.length <= pendingStart+len(pending) {
+			previous = pending[group.target-pendingStart : group.target-pendingStart+group.length]
+		}
+		if !bytes.Equal(body, previous) {
 			continue
 		}
 		asm := &a64.Asm{B: fnCode}

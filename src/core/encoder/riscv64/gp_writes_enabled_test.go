@@ -29,7 +29,7 @@ func decodedGPWrites(t *testing.T, b []byte) []uint32 {
 			if dst != 0 {
 				masks = append(masks, ^uint32(1))
 			}
-		case 0x23, 0x63, 0x0f:
+		case 0x23, 0x63, 0x0f, 0x07, 0x27:
 		case 0x53:
 			// OP-FP comparisons (10100), FP-to-int conversions (11000),
 			// class and FP-to-GP moves (11100) write the integer file.
@@ -132,7 +132,18 @@ func TestGPWritesEveryTypedEmitter(t *testing.T) {
 			fc.name, func(a *Asm, d Reg) { fc.emit(a, d, FReg(d)) },
 		})
 	}
-	audited := map[string]bool{"Err": true, "Len": true, "ObserveGPWrites": true, "ObserveRegalloc": true, "PatchLong": true}
+	for _, fc := range []struct {
+		name string
+		emit func(*Asm, Reg)
+	}{
+		{"Flw", func(a *Asm, d Reg) { a.Flw(FReg(d), X6, 8) }},
+		{"Fld", func(a *Asm, d Reg) { a.Fld(FReg(d), X6, 16) }},
+		{"Fsw", func(a *Asm, d Reg) { a.Fsw(FReg(d), X6, 8) }},
+		{"Fsd", func(a *Asm, d Reg) { a.Fsd(FReg(d), X6, 16) }},
+	} {
+		cases = append(cases, fc)
+	}
+	audited := map[string]bool{"Err": true, "Len": true, "ObserveGPWrites": true, "ObserveRegalloc": true, "PatchLong": true, "PatchBranch": true}
 	for _, tc := range cases {
 		audited[tc.name] = true
 		for _, d := range []Reg{Zero, X9, SP, X31} {

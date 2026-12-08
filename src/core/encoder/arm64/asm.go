@@ -133,9 +133,8 @@ func (a *Asm) word(w uint32) {
 		a.appendWordWithGrowth(w)
 		return
 	}
-	code := a.B[:end+4]
-	binary.LittleEndian.PutUint32(code[end:], w)
-	a.B = code
+	a.B = a.B[:end+4]
+	binary.LittleEndian.PutUint32(a.B[end:], w)
 }
 
 // Keep append's slow path out of inlined emitter bodies.

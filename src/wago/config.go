@@ -259,6 +259,7 @@ type RuntimeConfig struct {
 	nativeStackBytes         uint64 // per-Engine foreign execution stack capacity
 	gcCodeTelemetry          bool   // collect code-neutral per-family WasmGC native byte attribution
 	independentInstances     bool   // allow unrelated instances to execute native code concurrently
+	lazyCompilation          bool   // compile local functions on demand into incremental MAP_JIT Arena B
 	instanceLimits           *runtimeInstanceLimits
 }
 
@@ -325,6 +326,7 @@ func NewRuntimeConfig() *RuntimeConfig {
 		functionWorkers:      1,
 		nativeStackBytes:     DefaultNativeStackBytes,
 		independentInstances: true,
+		lazyCompilation:      lazyCompilationSupported && os.Getenv("WAGO_LAZY_COMPILE") != "0",
 	}
 	config.initializeOptimizationDefaults()
 	return config
@@ -575,6 +577,19 @@ func (c *RuntimeConfig) WithIndependentInstanceExecution(enabled bool) *RuntimeC
 
 	return &n
 }
+
+// WithLazyCompilation enables Railshot v2's per-function lazy compilation on
+// supported targets (Darwin ARM64). When enabled, Compile validates the module
+// and builds a compact control-flow sidetable without emitting eager machine
+// code; functions are compiled on demand into incremental MAP_JIT memory.
+func (c *RuntimeConfig) WithLazyCompilation(enabled bool) *RuntimeConfig {
+	n := *c
+	n.lazyCompilation = enabled
+	return &n
+}
+
+// LazyCompilation reports whether per-function lazy compilation is enabled.
+func (c *RuntimeConfig) LazyCompilation() bool { return c.lazyCompilation }
 
 // WithCompileWorkers is retained for source compatibility.
 // Deprecated: use WithFunctionWorkers.

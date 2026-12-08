@@ -353,7 +353,7 @@ func TestSemanticProfilesAndExecutionIdentity(t *testing.T) {
 					return append(append([]byte(nil), raw...), wasmtest.Section(0, wasmtest.Name("valid-substitute"))...)
 				}
 			}
-			cfg := wago.NewRuntimeConfig().WithBoundsChecks(wago.BoundsChecksExplicit).WithFunctionWorkers(1)
+			cfg := wago.NewRuntimeConfig().WithBoundsChecks(wago.BoundsChecksExplicit).WithFunctionWorkers(1).WithLazyCompilation(false)
 			stats := runSpecExecFileObserved(t, "semantic-profile", dir, sf, cfg, nil, observer)
 			// Both faulty wrappers still pass the runner's individual value assertions.
 			// The independent scheduled-case/loaded-identity gate must reject them.

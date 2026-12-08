@@ -683,7 +683,7 @@ func TestMaxFunctionLocalsCountsParametersAndPreservesStackFence(t *testing.T) {
 		compiled.Close()
 	}
 
-	_, err := Compile(NewRuntimeConfig().WithMaxFunctionLocals(MaxFunctionLocalsLimit), functionLocalLimitModule(0, MaxFunctionLocalsLimit, wasm.V128))
+	_, err := Compile(NewRuntimeConfig().WithMaxFunctionLocals(MaxFunctionLocalsLimit).WithLazyCompilation(false), functionLocalLimitModule(0, MaxFunctionLocalsLimit, wasm.V128))
 	if err == nil || !strings.Contains(err.Error(), "exceeds stack-fence headroom") {
 		t.Fatalf("uint16 maximum must retain native stack-fence rejection, got %v", err)
 	}

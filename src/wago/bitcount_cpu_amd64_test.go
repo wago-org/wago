@@ -78,7 +78,7 @@ func TestAMD64BitCountPaths(t *testing.T) {
 					mask = tc.feature
 				}
 				bitCountHostFeaturesSupported = func() uint8 { return mask }
-				compiled, err := Compile(nil, bitCountModule(tc.op, tc.width))
+				compiled, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), bitCountModule(tc.op, tc.width))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -173,7 +173,7 @@ func BenchmarkAMD64BitCountInvoke(b *testing.B) {
 					mask = tc.feature
 				}
 				bitCountHostFeaturesSupported = func() uint8 { return mask }
-				compiled, err := Compile(nil, bitCountModule(tc.op, tc.width))
+				compiled, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), bitCountModule(tc.op, tc.width))
 				if err != nil {
 					b.Fatal(err)
 				}

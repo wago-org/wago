@@ -26,22 +26,28 @@ import (
 // frontend discards present empty sections and explicit singleton rec groups.
 // It is an execution policy for already decoded/validated source, not a decoder.
 func AdmitProductionSource(data []byte) error {
+	return AdmitProductionSourceWithFeatures(data, true, true, true)
+}
+
+// AdmitProductionSourceWithFeatures skips EH, GC, and reference wire probes
+// when prior validation already proved the module uses none of those features.
+func AdmitProductionSourceWithFeatures(data []byte, hasEH, hasGC, hasRef bool) error {
 	if len(data) < 8 || !bytes.Equal(data[:8], []byte{0, 'a', 's', 'm', 1, 0, 0, 0}) {
 		return fmt.Errorf("rv64: invalid source header")
 	}
 	if len(data) > MaxPublicCodeBytes {
 		return unsupported("bounded source size")
 	}
-	if buildfeatures.ExceptionHandling != 0 && AdmitExceptionHandlingSource(data) {
+	if hasEH && buildfeatures.ExceptionHandling != 0 && AdmitExceptionHandlingSource(data) {
 		return nil
 	}
-	if buildfeatures.RISCV64CollectorFrameRoots && admitRV64GCRootedScalarWire(data) {
+	if (hasGC || hasRef) && buildfeatures.RISCV64CollectorFrameRoots && admitRV64GCRootedScalarWire(data) {
 		return nil
 	}
-	if buildfeatures.ReferenceTypes != 0 && admitReferenceWire(data) {
+	if (hasRef || hasGC) && buildfeatures.ReferenceTypes != 0 && admitReferenceWire(data) {
 		return nil
 	}
-	if buildfeatures.GC != 0 && admitLegacyGCWire(data) {
+	if hasGC && buildfeatures.GC != 0 && admitLegacyGCWire(data) {
 		return nil
 	}
 	if err := admitWireStartProfile(data, true, true, true); err != nil {

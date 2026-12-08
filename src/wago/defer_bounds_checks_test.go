@@ -27,8 +27,8 @@ func twoLoadModule() []byte {
 }
 
 func TestWithDeferBoundsChecks(t *testing.T) {
-	// Force explicit mode so the facts machinery applies regardless of build tag.
-	base := NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit)
+	// Force explicit eager mode so the facts machinery applies and emits code immediately regardless of build tag.
+	base := NewRuntimeConfig().WithBoundsChecks(BoundsChecksExplicit).WithLazyCompilation(false)
 	if !base.DeferBoundsChecks() {
 		t.Fatal("defer-bounds-checks should default on")
 	}

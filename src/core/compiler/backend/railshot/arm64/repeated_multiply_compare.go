@@ -9,11 +9,6 @@
 
 package arm64
 
-func multiplyCompareWords(mul, cmp uint32) bool {
-	return mul&0x7fe0fc00 == 0x1b007c00 && cmp&0x7fe0fc1f == 0x6b00001f &&
-		(mul^cmp)&0x80000000 == 0 && cmp>>5&31 == mul&31
-}
-
 // repeatedMultiplyCompare finds a repeated flag-only comparison of a register
 // product. The second multiply still writes its original destination. Every
 // path reaching the second comparison must pass the first one, and nothing

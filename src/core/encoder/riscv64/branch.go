@@ -110,3 +110,26 @@ func (a *Asm) PatchLong(site int, target int64) error {
 	binary.LittleEndian.PutUint32(a.B[site+4:], loWord&0xfffff|(uint32(low)&0xfff)<<20)
 	return nil
 }
+
+// PatchBranch patches a short B-type conditional branch emitted at site to
+// target using a signed 12-bit four-byte-aligned displacement.
+func (a *Asm) PatchBranch(site, target int) error {
+	if a.Err() != nil {
+		return a.Err()
+	}
+	if site < 0 || site&3 != 0 || target&3 != 0 || site > len(a.B)-4 {
+		return fmt.Errorf("riscv64: invalid short branch fixup site or alignment")
+	}
+	word := binary.LittleEndian.Uint32(a.B[site:])
+	if word&0x7f != 0x63 {
+		return fmt.Errorf("riscv64: fixup site is not a B-type branch")
+	}
+	delta := target - site
+	if delta < -4096 || delta > 4092 {
+		return fmt.Errorf("riscv64: short branch displacement %d out of range", delta)
+	}
+	u := uint32(delta) & 0x1fff
+	word = word&0x01fff07f | ((u>>11)&1)<<7 | ((u>>1)&15)<<8 | ((u>>5)&63)<<25 | ((u>>12)&1)<<31
+	binary.LittleEndian.PutUint32(a.B[site:], word)
+	return nil
+}

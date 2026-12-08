@@ -10,23 +10,8 @@
 package arm64
 
 import (
-	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
-
-func (f *fn) directIntegerPairCandidate(c *wasm.Func) bool {
-	if profileEnabled || f.interruptible || f.moduleEH || f.gcFrameRoots != nil || len(f.customInstructions) != 0 || f.makesCalls || len(f.ft.Results) != 2 || !sigIsIntOnly(f.ft) || f.nLocals > 8 || len(c.BodyBytes) > 64 {
-		return false
-	}
-	for _, run := range c.Locals.Runs {
-		if run.Type != wasm.I32 && run.Type != wasm.I64 {
-			return false
-		}
-	}
-	// Every normal exit is the final function end; explicit returns, branches,
-	// calls, loops and conditional control retain canonical result slots.
-	return shared.IsStraightLineBlock(wasm.NewReader(c.BodyBytes), f.classifier)
-}
 
 func (f *fn) placeDirectIntegerPair() {
 	roots := f.rootsBottomToTop()

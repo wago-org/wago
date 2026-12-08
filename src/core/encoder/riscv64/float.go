@@ -350,3 +350,41 @@ func (a *Asm) ReadFcsr(dst Reg)    { a.floatCSR(3, dst, Zero, false) }
 func (a *Asm) WriteFcsr(src Reg)   { a.floatCSR(3, Zero, src, true) }
 func (a *Asm) ReadFflags(dst Reg)  { a.floatCSR(1, dst, Zero, false) }
 func (a *Asm) WriteFflags(src Reg) { a.floatCSR(1, Zero, src, true) }
+
+func (a *Asm) floatLoad(f3 uint32, dst FReg, base Reg, offset int32) {
+	if !a.registers(Reg(dst), base) {
+		return
+	}
+	if offset < -2048 || offset > 2047 {
+		a.fail("float load offset outside signed 12-bit range")
+		return
+	}
+	if regallocCheckEnabled && a.err == nil && len(a.B)&3 == 0 {
+		a.regallocFloatDefinition(dst)
+	}
+	a.word(0x07 | uint32(dst)<<7 | f3<<12 | uint32(base)<<15 | (uint32(offset)&0xfff)<<20)
+}
+
+// Flw loads a 32-bit IEEE-754 float (NaN-boxed into FLEN=64) from [base+offset].
+func (a *Asm) Flw(dst FReg, base Reg, offset int32) { a.floatLoad(2, dst, base, offset) }
+
+// Fld loads a 64-bit IEEE-754 double from [base+offset].
+func (a *Asm) Fld(dst FReg, base Reg, offset int32) { a.floatLoad(3, dst, base, offset) }
+
+func (a *Asm) floatStore(f3 uint32, src FReg, base Reg, offset int32) {
+	if !a.registers(Reg(src), base) {
+		return
+	}
+	if offset < -2048 || offset > 2047 {
+		a.fail("float store offset outside signed 12-bit range")
+		return
+	}
+	u := uint32(offset) & 0xfff
+	a.word(0x27 | (u&31)<<7 | f3<<12 | uint32(base)<<15 | uint32(src)<<20 | (u>>5)<<25)
+}
+
+// Fsw stores the low 32 bits of src to [base+offset].
+func (a *Asm) Fsw(src FReg, base Reg, offset int32) { a.floatStore(2, src, base, offset) }
+
+// Fsd stores all 64 bits of src to [base+offset].
+func (a *Asm) Fsd(src FReg, base Reg, offset int32) { a.floatStore(3, src, base, offset) }

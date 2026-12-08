@@ -33,7 +33,6 @@ func (c *Compiled) setPreparedGCInductions(proofs []uint64) {
 	}
 }
 
-func (fn *WasmFunc) hasPreparedI31Induction() bool  { return fn.gcI31Induction }
 func (fn *WasmFunc) hasPreparedDeadInduction() bool { return fn.gcDeadInductionLayout != 0 }
 
 func (fn *WasmFunc) prepareGCInductions(local int) {

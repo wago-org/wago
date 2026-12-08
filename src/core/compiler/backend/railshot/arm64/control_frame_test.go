@@ -3,6 +3,7 @@
 package arm64
 
 import (
+	"reflect"
 	"testing"
 	"unsafe"
 
@@ -11,11 +12,68 @@ import (
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
 
+func TestControlMergeRecordIsPointerFree(t *testing.T) {
+	var pointerFree func(reflect.Type) bool
+	pointerFree = func(typ reflect.Type) bool {
+		switch typ.Kind() {
+		case reflect.Struct:
+			for i := 0; i < typ.NumField(); i++ {
+				if !pointerFree(typ.Field(i).Type) {
+					return false
+				}
+			}
+			return true
+		case reflect.Array:
+			return pointerFree(typ.Elem())
+		case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+			return true
+		default:
+			return false
+		}
+	}
+	if !pointerFree(reflect.TypeOf(ctrlFrameMerge{})) {
+		t.Fatal("common control merge record contains a pointer")
+	}
+}
+
+func TestControlFunctionRetentionDropsLinkedBuffers(t *testing.T) {
+	for _, workers := range []int{1, 4} {
+		_, nodeLimit, _ := parallelOperandLimits(workers, false)
+		limit := int(min(uint64(idleControlBufferBytes), nodeLimit/16))
+		var sc scratch
+		sc.nodeRetainedLimit = uint32(nodeLimit)
+		sc.ctrl = make([]ctrlFrame, 0, limit/int(unsafe.Sizeof(ctrlFrame{})))
+		sc.fnState.ctrl = sc.ctrl
+		sc.ctrlMerges = make([]ctrlFrameMerge, 0, 1)
+		sc.ctrlExtras = make([]ctrlFrameMergeExtra, 0, 1)
+		sc.ctrlRoots = make([]ctrlFrameRoots, 0, 1)
+		sc.finishControlFunction()
+		if sc.ctrl == nil || sc.ctrlMerges == nil || sc.ctrlExtras == nil || sc.ctrlRoots == nil {
+			t.Fatalf("workers=%d: dropped buffers within their limit", workers)
+		}
+		// A stale frame can hold an index into the merge sidecar. Growing any
+		// linked buffer past its share must discard every buffer together.
+		sc.ctrlMerges = make([]ctrlFrameMerge, 0, limit/int(unsafe.Sizeof(ctrlFrameMerge{}))+1)
+		sc.ctrlExtraFree = 1
+		sc.finishControlFunction()
+		if sc.ctrl != nil || sc.fnState.ctrl != nil || sc.ctrlMerges != nil || sc.ctrlExtras != nil || sc.ctrlRoots != nil || sc.ctrlExtraFree != 0 {
+			t.Fatalf("workers=%d: retained part of an oversized control arena", workers)
+		}
+		if sc.controlScratchDiscarded == 0 || sc.controlMergeDiscarded == 0 {
+			t.Fatalf("workers=%d: missing discard accounting", workers)
+		}
+		if diagnosticsEnabled && (sc.controlScratchPeak == 0 || sc.controlMergePeak == 0) {
+			t.Fatalf("workers=%d: missing peak accounting", workers)
+		}
+	}
+}
+
 func TestCtrlFrameSize(t *testing.T) {
 	if got, want := unsafe.Sizeof(ctrlFrame{}), uintptr(72); got != want {
 		t.Fatalf("ctrlFrame size = %d, want %d", got, want)
 	}
-	if got, want := unsafe.Sizeof(ctrlFrameMerge{}), uintptr(112); got != want {
+	if got, want := unsafe.Sizeof(ctrlFrameMerge{}), uintptr(64); got != want {
 		t.Fatalf("ctrlFrameMerge size = %d, want %d", got, want)
 	}
 	if got, want := unsafe.Sizeof(ctrlFrameRoots{}), uintptr(24); got != want {
@@ -183,7 +241,13 @@ func TestFrameEndSitesInlinePairArm64(t *testing.T) {
 	fr := ctrlFrame{kind: cfIf, controlSite: 99}
 	f.appendFrameEnd(&fr, 4, false)
 	f.appendFrameEnd(&fr, 12, true)
+	if f.ctrlExtra(&fr) != nil {
+		t.Fatal("inline end sites allocated overflow storage")
+	}
 	f.appendFrameEnd(&fr, 20, false)
+	if f.ctrlExtra(&fr) == nil {
+		t.Fatal("overflow end site did not allocate extra storage")
+	}
 	first, second, overflow := f.frameEndSites(&fr)
 	if first != 5 {
 		t.Fatalf("first packed end site = %#x, want %#x", first, uint32(5))
@@ -196,6 +260,11 @@ func TestFrameEndSitesInlinePairArm64(t *testing.T) {
 	}
 	if fr.controlSite != 99 {
 		t.Fatalf("if false-edge site = %d, want 99", fr.controlSite)
+	}
+	extra := f.ctrlExtra(&fr)
+	f.releaseCtrlMerge(&fr)
+	if got := f.ctrlExtra(&fr); got != extra || got.ends != nil || got.coldEdges != nil || got.eh != nil {
+		t.Fatal("released merge did not clear and reuse its extra storage")
 	}
 }
 
@@ -343,6 +412,33 @@ func TestPushCtrlReusesMergeSlotAtDepth(t *testing.T) {
 	}
 	if got := f.frameBaseGCRoots(&f.ctrl[0]); got != nil {
 		t.Fatalf("released GC roots = %v, want nil", got)
+	}
+}
+
+func TestMovedControlMergeRecyclesExtraSlot(t *testing.T) {
+	f := fn{ctrl: make([]ctrlFrame, 0, 1)}
+	first := ctrlFrame{}
+	f.ensureCtrlExtra(&first).ends = []uint32{1}
+	f.pushCtrl(&first)
+	f.releaseCtrlMerge(&f.ctrl[0])
+	f.ctrl = f.ctrl[:0]
+
+	next := ctrlFrame{}
+	f.ensureCtrlExtra(&next).ends = []uint32{2}
+	f.pushCtrl(&next)
+	if got := f.ctrlExtra(&f.ctrl[0]).ends; len(got) != 1 || got[0] != 2 {
+		t.Fatalf("moved merge extra = %v, want [2]", got)
+	}
+	inner := ctrlFrame{}
+	f.ensureCtrlExtra(&inner).ends = []uint32{3}
+	if got := len(f.scratchState().ctrlExtras); got != 2 {
+		t.Fatalf("sidecar grew to %d records, want 2", got)
+	}
+	if got := f.ctrlExtra(&f.ctrl[0]).ends; len(got) != 1 || got[0] != 2 {
+		t.Fatalf("recycling changed the live merge extra: %v", got)
+	}
+	if got := f.ctrlExtra(&inner).ends; len(got) != 1 || got[0] != 3 {
+		t.Fatalf("recycled merge extra = %v, want [3]", got)
 	}
 }
 

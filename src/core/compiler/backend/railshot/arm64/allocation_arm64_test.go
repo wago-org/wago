@@ -373,6 +373,32 @@ func TestExecBrTableCompactTargetIDsImmediateBoundaryArm64(t *testing.T) {
 	}
 }
 
+func TestExecLargeDenseBranchTableArm64(t *testing.T) {
+	requireCompilerDiagnostics(t)
+	labels := make([]uint32, 70000)
+	for i := range labels {
+		labels[i] = uint32(i % 3)
+	}
+	m := brTableComputedLabelsArm64(t, labels, 3)
+	var stats ModuleStats
+	if _, err := CompileModuleWith(m, CompileOptions{Stats: &stats}); err != nil {
+		t.Fatal(err)
+	}
+	if stats.Funcs[0].Peephole["br-table-jump"] == 0 {
+		t.Fatal("large table did not use dense jump-table lowering")
+	}
+	for _, index := range []uint64{0, 1, 2, 69999, 70000} {
+		want := uint64(1003)
+		if index < uint64(len(labels)) {
+			want = 1000 + uint64(labels[index])
+		}
+		got, err := runArm64WrapperWithOptions(t, m, CompileOptions{}, index, 1)
+		if err != nil || got != want {
+			t.Fatalf("index %d: got %d, %v; want %d", index, got, err, want)
+		}
+	}
+}
+
 // TestExecBrTableComputedIndexArm64 is the br_table jump-table register-allocation
 // regression: the dispatch index (from a div) must survive the table-base load and
 // dispatch to the correct arm. It also asserts the jump-table lowering actually

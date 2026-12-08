@@ -299,7 +299,7 @@ func TestReturningHostImportUsesCompiledDispatch(t *testing.T) {
 		wasmtest.Section(7, wasmtest.Vec(wasmtest.ExportEntry("run", 0, 1))),
 		wasmtest.Section(10, wasmtest.Vec(wasmtest.Code([]byte{0x10, 0, 0x0b}))),
 	)
-	c, err := Compile(nil, mod)
+	c, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), mod)
 	if err != nil {
 		t.Fatalf("Compile deferred host module: %v", err)
 	}

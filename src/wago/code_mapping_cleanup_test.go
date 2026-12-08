@@ -245,7 +245,10 @@ func TestConcurrentPrivatePublicationRetainsFailureBeforeNextBuilder(t *testing.
 }
 
 func TestCompiledSealFailureClosesOwnerAfterRX(t *testing.T) {
-	c := MustCompile(benchAddOneModule())
+	c, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), benchAddOneModule())
+	if err != nil {
+		t.Fatal(err)
+	}
 	indexes := c.ensureCompileIndexes()
 	failure := errors.New("injected failure after RX publication")
 	seals, unmaps := 0, 0
@@ -287,7 +290,7 @@ func TestCompiledSealFailureClosesOwnerAfterRX(t *testing.T) {
 }
 
 func TestInstantiateSealFailureClearsPublicAndExecutionViews(t *testing.T) {
-	rt := NewRuntime()
+	rt := NewRuntime(WithRuntimeConfig(NewRuntimeConfig().WithLazyCompilation(false)))
 	defer rt.Close()
 	mod, err := rt.Compile(benchAddOneModule())
 	if err != nil {

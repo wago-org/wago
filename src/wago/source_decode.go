@@ -35,7 +35,7 @@ func decodeCompilerSource(data []byte, features wasm.ValidationFeatures, scratch
 		m, err := wasm.DecodeModuleWithFeatures(data, features)
 		return m, false, err
 	}
-	m, err := scratch.DecodeForValidation(data, features)
+	m, err := scratch.DecodeForCompilation(data, features)
 	if err != nil {
 		m, err = wasm.DecodeModuleWithFeatures(data, features)
 		return m, false, err

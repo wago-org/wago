@@ -103,9 +103,6 @@ const (
 	mutableBit      = uint64(1) << 49
 )
 
-func AbsHeap(abs AbsHeapType) HeapType {
-	return HeapType{lo: uint64(HeapAbs)<<heapKindShift | uint64(abs)<<heapAbsShift}
-}
 func IndexedHeap(idx TypeIdx) HeapType {
 	lo := uint64(HeapTypeIndex) << heapKindShift
 	if idx.Rec {
@@ -125,11 +122,7 @@ func DefinedHeap(def *DefType) HeapType {
 	}
 	return h
 }
-func (h HeapType) Kind() HeapTypeKind { return HeapTypeKind((h.lo >> heapKindShift) & heapKindMask) }
-func (h HeapType) Abs() AbsHeapType   { return AbsHeapType((h.lo & heapAbsMask) >> heapAbsShift) }
-func (h HeapType) Type() TypeIdx {
-	return TypeIdx{Index: uint32(h.hi), Rec: h.lo&typeRecBit != 0}
-}
+
 func (h HeapType) Def() (group, member uint32, kind CompTypeKind, valid bool) {
 	return uint32(h.hi), uint32(h.hi >> 32), CompTypeKind((h.lo & defKindMask) >> defKindShift), h.lo&defPresentBit != 0
 }
@@ -139,27 +132,8 @@ func (h HeapType) DefCompKind() (CompTypeKind, bool) {
 
 type RefType struct{ lo, hi uint64 }
 
-func AbsRef(abs AbsHeapType) RefType {
-	h := AbsHeap(abs)
-	return RefType{lo: h.lo | nullableBit | bareBit, hi: h.hi}
-}
-func Ref(nullable bool, heap HeapType, exact bool) RefType {
-	lo := heap.lo
-	if nullable {
-		lo |= nullableBit
-	}
-	if exact {
-		lo |= exactBit
-	}
-	return RefType{lo: lo, hi: heap.hi}
-}
+func (rt RefType) Bare() bool { return rt.lo&bareBit != 0 }
 
-func (rt RefType) Nullable() bool { return rt.lo&nullableBit != 0 }
-func (rt RefType) Exact() bool    { return rt.lo&exactBit != 0 }
-func (rt RefType) Bare() bool     { return rt.lo&bareBit != 0 }
-func (rt RefType) Heap() HeapType {
-	return HeapType{lo: rt.lo & (heapKindMask | heapAbsMask | typeRecBit | defPresentBit | defKindMask | defKindValidBit), hi: rt.hi}
-}
 func (rt RefType) WithNullable(nullable bool) RefType {
 	if nullable {
 		rt.lo |= nullableBit
@@ -247,10 +221,6 @@ const (
 
 type ValType struct{ lo, hi uint64 }
 
-func newValType(kind ValTypeKind, num NumType) ValType {
-	return ValType{lo: uint64(kind)<<valKindShift | uint64(num)<<numTypeShift}
-}
-
 // Static initializers let the linker discard unreferenced built-in types.
 const (
 	i32ValueBits             = uint64(ValNum)<<valKindShift | uint64(NumI32)<<numTypeShift
@@ -275,15 +245,6 @@ var (
 	I31Ref    = ValType{lo: nullableAbstractRefValue | bareBit | uint64(HeapI31)<<heapAbsShift}
 	StringRef = ValType{lo: nullableAbstractRefValue | uint64(HeapString)<<heapAbsShift}
 )
-
-func RefVal(rt RefType) ValType {
-	return ValType{lo: rt.lo | uint64(ValRef)<<valKindShift, hi: rt.hi}
-}
-func (v ValType) Kind() ValTypeKind { return ValTypeKind((v.lo & valKindMask) >> valKindShift) }
-func (v ValType) Num() NumType      { return NumType((v.lo & numTypeMask) >> numTypeShift) }
-func (v ValType) Ref() RefType {
-	return RefType{lo: v.lo &^ (valKindMask | numTypeMask | packedBit | packTypeMask | mutableBit), hi: v.hi}
-}
 
 func (v ValType) String() string {
 	switch v.Kind() {
@@ -409,12 +370,6 @@ func SomeTypeIdx(idx TypeIdx) OptionalTypeIdx {
 	}
 	return OptionalTypeIdx{bits: b}
 }
-
-func (o OptionalTypeIdx) Get() (TypeIdx, bool) {
-	return TypeIdx{Index: uint32(o.bits), Rec: o.bits&optionalTypeIdxRec != 0}, o.bits&optionalTypeIdxPresent != 0
-}
-
-func (o OptionalTypeIdx) Present() bool { return o.bits&optionalTypeIdxPresent != 0 }
 
 type TypeMetadata struct {
 	Describes  OptionalTypeIdx
@@ -660,6 +615,15 @@ type Data struct {
 	Init []byte
 }
 
+// compactDataRecord is a compiler-only view into an immutable data section.
+// Byte offsets are relative to Module.compactDataBytes.
+type compactDataRecord struct {
+	offsetStart, offsetEnd uint32
+	initStart, initEnd     uint32
+	memory                 uint32
+	kind                   DataModeKind
+}
+
 type Func struct {
 	Locals Locals
 	Body   Expr
@@ -735,6 +699,8 @@ type Module struct {
 	DataCount         *uint32
 	Code              []Func
 	Data              []Data
+	compactData       []compactDataRecord
+	compactDataBytes  []byte
 
 	UsesCompactImports bool
 
@@ -751,8 +717,6 @@ type Module struct {
 	importIndexDirectory *moduleImportIndexDirectory
 }
 
-func (m *Module) ImportedFuncCount() int { return m.importCount(ExternFunc) }
-
 // HasNameMetadata reports whether a decoded or hand-built module carries a
 // parsed or raw name-section view. Compiler backends use this structural bit
 // only to reject metadata from exact, closed module profiles; names never
@@ -761,70 +725,19 @@ func (m *Module) HasNameMetadata() bool {
 	return m != nil && (m.NameSec != nil || len(m.RawNameSecPayload) != 0)
 }
 
-// BranchHintsForFunc returns the ordered metadata hints for funcIndex. It does
-// not allocate; most modules have no branch-hint section, and the section's
-// function entries are already required to be sorted.
-func (m *Module) BranchHintsForFunc(funcIndex uint32) []BranchHint {
-	hints := m.BranchHints
-	for len(hints) > 8 {
-		mid := len(hints) / 2
-		if hints[mid].FuncIndex < funcIndex {
-			hints = hints[mid+1:]
-		} else {
-			hints = hints[:mid+1]
-		}
+// DropPostMetadataRetainedData releases decoded sections that are already
+// materialized into Compiled metadata and never read by lazy codegen.
+func (m *Module) DropPostMetadataRetainedData() {
+	if m == nil {
+		return
 	}
-	for i := range hints {
-		if hints[i].FuncIndex == funcIndex {
-			return hints[i].Hints
-		}
-		if hints[i].FuncIndex > funcIndex {
-			break
-		}
-	}
-	return nil
+	m.Customs = nil
+	m.NameSec = nil
+	m.RawNameSecPayload = nil
+	m.Data = nil
+	m.compactData = nil
+	m.compactDataBytes = nil
 }
-
-func (m *Module) ImportedTableCount() int  { return m.importCount(ExternTable) }
-func (m *Module) ImportedMemCount() int    { return m.importCount(ExternMem) }
-func (m *Module) ImportedGlobalCount() int { return m.importCount(ExternGlobal) }
-func (m *Module) ImportedTagCount() int    { return m.importCount(ExternTag) }
-
-//go:noinline
-func (m *Module) importCount(k ExternKind) int {
-	if m != nil && len(m.Imports) <= 32 {
-		count := 0
-		for i := range m.Imports {
-			if m.Imports[i].Type.Kind == k {
-				count++
-			}
-		}
-		return count
-	}
-	imports := m.importIndex()
-	if imports == nil {
-		return 0
-	}
-	switch k {
-	case ExternFunc:
-		return len(imports.funcs)
-	case ExternTable:
-		return len(imports.tables)
-	case ExternMem:
-		return len(imports.memories)
-	case ExternGlobal:
-		return len(imports.globals)
-	case ExternTag:
-		return imports.tags
-	default:
-		return 0
-	}
-}
-func (m *Module) FuncCount() int   { return m.ImportedFuncCount() + len(m.FuncTypes) }
-func (m *Module) TableCount() int  { return m.ImportedTableCount() + len(m.Tables) }
-func (m *Module) MemCount() int    { return m.ImportedMemCount() + len(m.Memories) }
-func (m *Module) GlobalCount() int { return m.ImportedGlobalCount() + len(m.Globals) }
-func (m *Module) TagCount() int    { return m.ImportedTagCount() + len(m.Tags) }
 
 type MemArg struct {
 	Align  uint32
@@ -1501,18 +1414,7 @@ func (in *Instruction) Catches() []Catch {
 	}
 	return in.ext.Catches
 }
-func (in *Instruction) Indices() []uint32 {
-	if in.ext == nil {
-		return nil
-	}
-	return in.ext.Indices
-}
-func (in *Instruction) ValTypes() []ValType {
-	if in.ext == nil {
-		return nil
-	}
-	return in.ext.ValTypes
-}
+
 func (in *Instruction) MemArg() MemArg {
 	if in.ext == nil {
 		return MemArg{}

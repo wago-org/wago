@@ -371,6 +371,9 @@ func railshotRequiresNativeHostControl(c *Compiled) bool {
 	if !functionCodeForImage || c == nil {
 		return false
 	}
+	if c.lazyState() != nil && c.hasTableDeclarationMetadata() {
+		return true
+	}
 	tail := rv64NativeTailModule(c)
 	return tail != nil && len(tail.Plans) != 0 || railshot.NativeTableHostControlRequired(c.code)
 }

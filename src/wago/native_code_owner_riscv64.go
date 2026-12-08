@@ -27,6 +27,19 @@ func rv64PublishedCodeView(in *Instance, allowEmpty bool) ([]byte, error) {
 	if in.resourcesClosed || in.c == nil || in.jm == nil || in.ar == nil || in.base == 0 || in.nativeContext == 0 || in.resourceRefs == 0 && in.invocationState.Load()&instanceInvocationCount == 0 {
 		return nil, fmt.Errorf("%w: RV64 published image has no physical instance lease", railshot.ErrUnsupported)
 	}
+	if lazy := in.c.lazyState(); lazy != nil {
+		b, base := lazy.publishedSpan()
+		if base == 0 || base != in.base {
+			return nil, fmt.Errorf("%w: RV64 lazy published code has a different base", railshot.ErrUnsupported)
+		}
+		if len(b) == 0 {
+			if allowEmpty {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("%w: RV64 lazy owner has no executable guest span", railshot.ErrUnsupported)
+		}
+		return b, nil
+	}
 	cc := in.c.loadCodeCache()
 	if cc == nil {
 		return nil, fmt.Errorf("%w: RV64 published image has no code cache", railshot.ErrUnsupported)

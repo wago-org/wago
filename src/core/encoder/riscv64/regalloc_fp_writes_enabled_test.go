@@ -15,6 +15,8 @@ func TestRegallocFPWritesIndependentAndBeforeEmission(t *testing.T) {
 		"double arithmetic": func(a *Asm) { a.FaddD(F0, F1, F2, RNE) },
 		"single input":      func(a *Asm) { a.FmvWX(F0, X5) },
 		"double input":      func(a *Asm) { a.FmvDX(F0, X5) },
+		"single load":       func(a *Asm) { a.Flw(F0, X5, 8) },
+		"double load":       func(a *Asm) { a.Fld(F0, X5, 16) },
 		"conversion":        func(a *Asm) { a.FcvtSD(F0, F1, RNE) },
 		"direct call":       func(a *Asm) { a.Jal(RA, 4) },
 		"indirect call":     func(a *Asm) { a.Jalr(X5, X6, 0) },

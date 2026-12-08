@@ -64,7 +64,7 @@ func TestDarwinARM64PublicCompileOmitsCooperativeInterruptPolls(t *testing.T) {
 	if len(withoutPolls.Code) >= len(withPolls.Code) {
 		t.Fatalf("poll-free code size = %d, cooperative = %d", len(withoutPolls.Code), len(withPolls.Code))
 	}
-	public, err := Compile(nil, append([]byte(nil), raw...))
+	public, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), append([]byte(nil), raw...))
 	if err != nil {
 		t.Fatal(err)
 	}

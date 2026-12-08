@@ -150,7 +150,10 @@ func cloneCompiledMetadataWithDataPolicy(c *Compiled, compactExecution, nativeDa
 }
 
 func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeData bool) *Compiled {
-	entries := packedCloneStorage[int]{values: make([]int, len(c.Entry)+len(c.InternalEntry))}
+	var entries packedCloneStorage[int]
+	if !c.isLazy() {
+		entries.values = make([]int, len(c.Entry)+len(c.InternalEntry))
+	}
 	funcSigs := packedCloneStorage[FuncSig]{values: make([]FuncSig, len(c.Funcs)+len(c.importFuncSigs))}
 	valTypes := packedCloneStorage[ValType]{values: make([]ValType, plan.valTypes)}
 	elems := packedCloneStorage[ElemInit]{values: make([]ElemInit, len(c.Elems)+len(c.passiveElems))}
@@ -169,8 +172,13 @@ func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeDa
 		out = new(Compiled)
 		*out = *c
 	}
-	out.Entry = entries.clone(c.Entry)
-	out.InternalEntry = entries.clone(c.InternalEntry)
+	if c.isLazy() {
+		out.Entry = c.Entry
+		out.InternalEntry = c.InternalEntry
+	} else {
+		out.Entry = entries.clone(c.Entry)
+		out.InternalEntry = entries.clone(c.InternalEntry)
+	}
 	out.Funcs = cloneFuncSigs(c.Funcs, &funcSigs, &valTypes)
 	out.importFuncSigs = cloneFuncSigs(c.importFuncSigs, &funcSigs, &valTypes)
 	out.Types, out.ValueTypes = cloneDefinedTypeDescriptorsAndValues(c.Types, c.ValueTypes)

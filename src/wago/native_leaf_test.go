@@ -80,7 +80,7 @@ func TestNativeScalarLeafInstanceBindingsAndCrossInstance(t *testing.T) {
 	if codeProfileEnabled {
 		t.Skip("profiling retains Go callbacks")
 	}
-	c, err := Compile(NewRuntimeConfig(), benchReturningImportModule())
+	c, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), benchReturningImportModule())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestNativeScalarLeafSignedAndLogicalArithmetic(t *testing.T) {
 	if codeProfileEnabled {
 		t.Skip("profiling retains Go callbacks")
 	}
-	c, err := Compile(NewRuntimeConfig(), benchReturningImportModule())
+	c, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), benchReturningImportModule())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +212,7 @@ func TestNativeScalarLeafShortEntryIsolation(t *testing.T) {
 	if codeProfileEnabled {
 		t.Skip("profiling retains Go callbacks")
 	}
-	c, err := Compile(NewRuntimeConfig(), benchReturningImportModule())
+	c, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), benchReturningImportModule())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -33,6 +33,9 @@ type CompileResourceStats struct {
 
 	FunctionAttempts uint64
 
+	// EmissionScratchPeak is the serial function buffer plus staged write buffer.
+	EmissionScratchPeak uint64
+
 	// NodeScratchReserved is the sum of workers' initial operand-node backing.
 	// Peak is the sum of each worker's individual high-water (an envelope, not a
 	// claim that every worker peaked simultaneously). Retained is the backing left
@@ -44,8 +47,8 @@ type CompileResourceStats struct {
 	NodeScratchDiscarded uint64
 
 	// ControlScratch fields use the same summed-worker envelope convention for
-	// pointer-rich control-frame backing. Unlike node chunks, control backing is
-	// currently retained until the module compile finishes.
+	// pointer-rich control-frame backing. ARM64 can discard unusually large
+	// backing at function boundaries as well as at worker completion.
 	ControlScratchReserved  uint64
 	ControlScratchPeak      uint64
 	ControlScratchRetained  uint64

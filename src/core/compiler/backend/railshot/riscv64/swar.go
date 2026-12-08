@@ -148,10 +148,16 @@ func (f *integerEmitter) swarMemoryAddressTypedAt(index uint32, offset uint64, f
 	}
 	// Keep the complete offset through the unsigned carry check. X6/X7 are
 	// live scalar/vector payloads; long veneers may consume only Scratch1.
-	f.a.Constant64(enc.Scratch0, int64(offset))
-	f.a.Add(enc.X5, enc.X5, enc.Scratch0)
-	if address64 {
-		f.trap(TrapMemoryBounds, f.a.BranchLong(enc.LTU, enc.X5, enc.Scratch0))
+	if offset != 0 {
+		if !address64 && offset <= 2047 {
+			f.a.Addi(enc.X5, enc.X5, int32(offset))
+		} else {
+			f.a.Constant64(enc.Scratch0, int64(offset))
+			f.a.Add(enc.X5, enc.X5, enc.Scratch0)
+			if address64 {
+				f.trap(TrapMemoryBounds, f.a.BranchLong(enc.LTU, enc.X5, enc.Scratch0))
+			}
+		}
 	}
 	if f.mode.production && f.mode.elideBounds && index == 0 && !address64 {
 		// The guard reservation covers every memory32 index plus its complete

@@ -8,14 +8,3 @@
 //go:build arm64
 
 package wasm
-
-func (r *Reader) I64() (int64, error) {
-	if r.pos < len(r.data) {
-		if b := r.data[r.pos]; b < 0x80 {
-			r.pos++
-			return int64(int8(b<<1)) >> 1, nil
-		}
-	}
-	v, err := r.leb128(true, 64)
-	return int64(v), err
-}

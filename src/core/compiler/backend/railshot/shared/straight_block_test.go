@@ -71,6 +71,22 @@ func TestStraightBlockProofRejectsControlAndCalls(t *testing.T) {
 	}
 }
 
+func TestFallthroughCoreNumericEncodings(t *testing.T) {
+	classifier := wasm.NewModuleInstructionClassifier(&wasm.Module{}, true)
+	for op := 0x45; op <= 0xbf; op++ {
+		// The scanner may skip this entire core range only while the
+		// authoritative immediate classifier agrees it consumes no bytes.
+		immediate := wasm.ReaderFrom(nil)
+		if err := classifier.SkipImmediate(&immediate, byte(op)); err != nil || immediate.Offset() != 0 {
+			t.Fatalf("opcode %#x: classifier consumed %d bytes: %v", op, immediate.Offset(), err)
+		}
+		reader := wasm.ReaderFrom([]byte{byte(op), 0x0b})
+		if !IsStraightLineBlock(&reader, classifier) || reader.Offset() != 0 {
+			t.Fatalf("opcode %#x: fallthrough proof failed or changed the reader", op)
+		}
+	}
+}
+
 func TestStraightBlockNativeAtomics(t *testing.T) {
 	classifier := wasm.NewModuleInstructionClassifier(&wasm.Module{}, true)
 	for sub := byte(0x10); sub <= 0x4e; sub++ {

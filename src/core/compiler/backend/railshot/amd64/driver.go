@@ -416,6 +416,13 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 				}
 			}
 		}
+		if op == 0x22 {
+			if next, ok := r.Peek(); ok && next == 0x20 {
+				if f.tryFoldNewtonSqrt(r, written) {
+					break
+				}
+			}
+		}
 		fact := f.gcPendingReference
 		f.setLocal(r, written, op == 0x22) // localBase remaps an inlined callee's locals; 0 otherwise
 		f.storeGCLocalTypeFact(written, fact)
@@ -1318,12 +1325,64 @@ func (f *fn) trySelectOnFlags(cond *elem) bool {
 		return false
 	}
 	w := at.is64() || bt.is64()
+	gcRoot := (aRoot.isValue() && aRoot.st.hasGCRoot()) || (bRoot.isValue() && bRoot.st.hasGCRoot())
+	// Specialize constant {0, 1} / {1, 0} / {0, -1} / {-1, 0} arms into
+	// SETcc (+ optional NEG), eliminating two constant materializations + CMOV.
+	if !gcRoot && aRoot.isValue() && bRoot.isValue() && aRoot.st.kind == stConst && bRoot.st.kind == stConst {
+		av, bv := aRoot.st.cval, bRoot.st.cval
+		if !w {
+			av = int64(int32(av))
+			bv = int64(int32(bv))
+		}
+		var invert, negate, matched bool
+		switch {
+		case av == 1 && bv == 0:
+			matched = true
+		case av == 0 && bv == 1:
+			matched = true
+			invert = true
+		case av == -1 && bv == 0:
+			matched = true
+			negate = true
+		case av == 0 && bv == -1:
+			matched = true
+			invert = true
+			negate = true
+		}
+		if matched {
+			fixedGP := regMask(0).add(RAX).add(RDX).add(RCX)
+			if dst := f.allocRegOrNone(fixedGP); dst != regNone {
+				savedReserved := f.reserved
+				f.reserved = f.reserved.add(dst)
+				f.pinned = f.pinned.add(dst)
+				masked := f.s.isMaskedI32Condition(cond)
+				cc := f.condenseToFlags(cond)
+				if invert {
+					cc = invertCond(cc)
+				}
+				f.a.SetccReg(cc, dst)
+				if negate {
+					f.a.Neg(dst, w)
+				}
+				f.pinned = f.pinned.remove(dst)
+				f.reserved = savedReserved
+				if masked {
+					f.stats.peep("select-mask-flags")
+				}
+				f.stats.peep("select-flags")
+				f.stats.peep("select-flags-const")
+				f.erase(bRoot)
+				f.erase(aRoot)
+				f.pushReg(dst, mtI32OrWide(w))
+				return true
+			}
+		}
+	}
 	// Prepare both branches BEFORE the compare: their loads
 	// clobber flags harmlessly (the CMP comes after and sets them cleanly). Keep them
 	// out of x86's fixed-role registers: nested div/rem and shifts reclaim RAX/RDX/RCX
 	// even when ordinary allocator pins are set, so caching one of those register
 	// numbers across condenseToFlags would make the CMOV read a clobbered value.
-	gcRoot := (aRoot.isValue() && aRoot.st.hasGCRoot()) || (bRoot.isValue() && bRoot.st.hasGCRoot())
 	aReg := f.materializeSelectBranch(aRoot, at)
 	f.pinned = f.pinned.add(aReg)
 	savedReserved := f.reserved
@@ -1581,7 +1640,8 @@ func (f *fn) setLocalValue(reader *wasm.Reader, x int, tee bool) {
 	if reader != nil && f.hasIntervalLocal(x) {
 		f.activateIntervalLocal(x, reader.Offset(), false)
 	}
-	if pr, isFloat, ok := f.pinReg(x); ok && !isFloat {
+	pr, isFloat, pinned := f.pinReg(x)
+	if pinned && !isFloat {
 		// Register-pinned local: compute/load directly into the local's register.
 		// condenseInto may temporarily mark pr as an owned result for deferred
 		// expressions; clear that ownership because pinned-local registers are not
@@ -1626,7 +1686,7 @@ func (f *fn) setLocalValue(reader *wasm.Reader, x int, tee bool) {
 			return
 		}
 	}
-	if pr, _, ok := f.pinReg(x); ok && f.localType[x] == mtV128 {
+	if pinned && f.localType[x] == mtV128 {
 		// Register-pinned v128 local: 128-bit move into its XMM register (the
 		// scalar FMov below would drop the upper 64 bits).
 		facts := e.st.valueFacts()
@@ -1650,7 +1710,7 @@ func (f *fn) setLocalValue(reader *wasm.Reader, x int, tee bool) {
 		}
 		return
 	}
-	if pr, isFloat, ok := f.pinReg(x); ok && isFloat {
+	if pinned && isFloat {
 		// Register-pinned float local: move the value into its XMM register.
 		f.evictRelinquishedFReg(pr)
 		f64 := f.localType[x] == mtF64

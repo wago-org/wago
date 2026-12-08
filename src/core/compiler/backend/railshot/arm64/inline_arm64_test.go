@@ -77,6 +77,9 @@ func TestAllCallsWillInlineDeepControlArm64(t *testing.T) {
 	if !allCallsWillInline(&wasm.Func{BodyBytes: body}, targets, policy) {
 		t.Fatal("deep block-nested direct call was not recognized as fully inlineable")
 	}
+	if _, ok := planInlinedCallees(&wasm.Func{BodyBytes: body}, targets, true); !ok {
+		t.Fatal("combined plan missed the deep block-nested call")
+	}
 
 	// A loop in the deep fallback must still activate the loop regression guard.
 	body = []byte{0x00}
@@ -89,6 +92,39 @@ func TestAllCallsWillInlineDeepControlArm64(t *testing.T) {
 	}
 	if allCallsWillInline(&wasm.Func{BodyBytes: body}, targets, policy) {
 		t.Fatal("regressive call in a deeply nested loop was classified as fully inlineable")
+	}
+	if _, ok := planInlinedCallees(&wasm.Func{BodyBytes: body}, targets, true); ok {
+		t.Fatal("combined plan admitted a regressive call in a deep loop")
+	}
+}
+
+func TestCombinedInlinePlanMatchesCallProofArm64(t *testing.T) {
+	for _, name := range []string{"semantic/coremark/coremark.wasm", "semantic/yyjson/yyjson.wasm", "semantic/pcre2/pcre2.wasm"} {
+		t.Run(name, func(t *testing.T) {
+			m := readParallelTestModuleArm64(t, "../../../../../../corpus/workloads/"+name)
+			policy := currentCodegenPolicy()
+			hints, _, _, err := computeModuleHints(m, m.GlobalCount(), m.ImportedFuncCount())
+			if err != nil {
+				t.Fatal(err)
+			}
+			targets := buildInlineTargets(m, hints, policy)
+			for i := range m.Code {
+				_, got := planInlinedCallees(&m.Code[i], targets, true)
+				if want := allCallsWillInline(&m.Code[i], targets, policy); got != want {
+					t.Fatalf("function %d: combined proof = %v, old proof = %v", i, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCombinedInlinePlanKeepsTargetsAfterRejectedCallArm64(t *testing.T) {
+	data := &inlineTargetData{slots: []uint32{1}, targets: []inlineTarget{{globalIdx: 0}}}
+	targets := inlineTargetTable{data: data, classifier: wasm.NewModuleInstructionClassifier(&wasm.Module{}, true)}
+	body := []byte{0x10, 1, 0x10, 0, 0x0b} // Missing target first; valid target second.
+	callees, all := planInlinedCallees(&wasm.Func{BodyBytes: body}, targets, true)
+	if all || len(callees) != 1 || callees[0].globalIdx != 0 {
+		t.Fatalf("combined plan = %v, all=%v", callees, all)
 	}
 }
 
@@ -137,6 +173,33 @@ func TestInlineTargetPlanWithoutCandidatesDoesNotAllocateArm64(t *testing.T) {
 	}
 	if !targets.empty() {
 		t.Fatal("candidate-free inline plan is not empty")
+	}
+}
+
+func TestInlineTargetPlanKeepsTupleProofAndSparseIndicesArm64(t *testing.T) {
+	params := []wasm.ValType{wasm.I32, wasm.I32, wasm.I32}
+	caller := []byte{0, 0x20, 0, 0x20, 1, 0x20, 2, 0x10, 1, 0x1a, 0x1a, 0x20, 0, 0x10, 3, 0x0b}
+	tuple := []byte{0, 0x03, 0x40, 0x0b, 0x20, 0, 0x20, 1, 0x0b}
+	leaf := []byte{0, 0x20, 0, 0x41, 1, 0x6a, 0x0b}
+	m := modFuncs(t,
+		funcDef{params, []wasm.ValType{wasm.I32}, caller},
+		funcDef{params, []wasm.ValType{wasm.I32, wasm.I32}, tuple},
+		funcDef{body: []byte{0, 0x10, 2, 0x0b}}, // not an inline candidate
+		funcDef{[]wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32}, leaf},
+	)
+	hints, _, _, err := computeModuleHints(m, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := buildInlineTargets(m, hints, currentCodegenPolicy())
+	if tupleTarget := targets.target(1); tupleTarget == nil || !tupleTarget.tupleControl {
+		t.Fatalf("tuple target = %#v", tupleTarget)
+	}
+	if target := targets.target(2); target != nil {
+		t.Fatalf("recursive target unexpectedly admitted: %#v", target)
+	}
+	if target := targets.target(3); target == nil || target.globalIdx != 3 || !target.scalarLeaf {
+		t.Fatalf("later scalar target = %#v", target)
 	}
 }
 

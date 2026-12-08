@@ -439,7 +439,7 @@ func TestCompiledValidateGCTypeDescFailures(t *testing.T) {
 }
 
 func TestInstantiateGCCollectorLifecycle(t *testing.T) {
-	c, err := Compile(nil, fibWasm)
+	c, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), fibWasm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,7 +476,7 @@ func TestInstantiateGCCollectorLifecycle(t *testing.T) {
 }
 
 func TestInstantiateWithOptionsGCConfig(t *testing.T) {
-	c, err := Compile(nil, fibWasm)
+	c, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), fibWasm)
 	if err != nil {
 		t.Fatal(err)
 	}

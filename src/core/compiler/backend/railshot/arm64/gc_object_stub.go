@@ -31,21 +31,6 @@ func patchGCObjectCall(a *a64.Asm, site, stub int, helperDelta uint32) bool {
 	return a.PatchBranch26(site, site+int(helperDelta))
 }
 
-func needsGCObjectStub(relocs *callRelocTable) bool {
-	for i := 0; i < relocs.functions(); i++ {
-		function := relocs.serialFunction(i)
-		if relocs.results != nil {
-			function = relocs.parallelFunction(i)
-		}
-		for _, rl := range function {
-			if rl.gcObject {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // emitGCObjectStub appends the module's checked-object leaf. Its internal ABI
 // takes a full compact reference in X16 and a required byte extent in W11
 // (at least HeaderSize).

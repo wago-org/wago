@@ -35,7 +35,7 @@ type pureReducePlan struct {
 }
 type pureReduceJoin struct {
 	depth, site int
-	written     uint32
+	written     uint64
 }
 
 func (f *fn) inspectPureReduce(r *wasm.Reader) (p pureReducePlan, ok bool) {
@@ -426,31 +426,6 @@ func (f *fn) planPureVectors(p *pureReducePlan) (v pureVectorLayout, ok bool) {
 	return v, true
 }
 
-// Process groups of four, merge 64-bit lane sums, and restore every modified
-// scalar local. Up to three remaining iterations enter the unchanged scalar
-// body. Scalar backedges skip the vector prefix and its initialization.
-func (f *fn) emitPureReduce(r *wasm.Reader) {
-	if !f.opt(optPureReduceVector) || f.pureReduce != nil || f.dotLoop != nil || f.usesCalls || f.loopInterruptible() || f.moduleEH || f.preserveCallerPins || f.localBase != 0 || len(f.customInstructions) != 0 || len(f.intervalLast) != 0 || f.depth() != 0 {
-		return
-	}
-	if f.nLocals > 32 {
-		return
-	}
-	wide := false
-	for _, typ := range f.localType {
-		if typ != mtI32 && typ != mtI64 {
-			return
-		}
-		if typ == mtI64 {
-			wide = true
-		}
-	}
-	if !wide {
-		return
-	}
-	f.emitPureReduceBody(r)
-}
-
 func (f *fn) emitPureReduceBody(r *wasm.Reader) {
 	p, ok := f.inspectPureReduce(r)
 	if !ok {
@@ -645,24 +620,8 @@ func (f *fn) emitPureReduceBody(r *wasm.Reader) {
 			}
 		}
 	}
-	f.pureReduce = &pureReduceJoin{depth: len(f.ctrl) + 1, site: finished, written: p.written}
+	f.pureReduce = &pureReduceJoin{depth: len(f.ctrl) + 1, site: finished, written: uint64(p.written)}
 	f.invalidateBoundsCert()
 	f.invalidateStoreForward()
 	f.stats.peep("pure-reduce-vector")
-}
-
-func (f *fn) finishPureReduce(depth int) {
-	state := f.pureReduce
-	if state == nil || state.depth != depth {
-		return
-	}
-	f.patchBranch19(state.site, f.a.Len())
-	for local := 0; local < f.nLocals; local++ {
-		if state.written&(1<<local) != 0 {
-			f.setFactsForLocal(local, 0)
-		}
-	}
-	f.invalidateBoundsCert()
-	f.invalidateStoreForward()
-	f.pureReduce = nil
 }

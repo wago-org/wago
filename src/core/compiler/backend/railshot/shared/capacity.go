@@ -23,8 +23,9 @@ const (
 	MaxInitialStackArenaCapacity = 2048
 
 	// MaxRetainedStackArenaBytes bounds reusable operand-node backing per compiler
-	// worker. Functions may grow past it for correctness, but the excess is
-	// released at the function boundary rather than becoming worker high-water.
+	// worker. ARM64 divides this budget among parallel workers in a module.
+	// Functions may grow past it for correctness, but the excess is released at
+	// the function boundary rather than becoming worker high-water.
 	MaxRetainedStackArenaBytes = 1 << 20
 
 	// MaxRetainedGCCallsiteOffsetBytes bounds the reusable temporary root-offset

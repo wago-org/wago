@@ -10,6 +10,7 @@ package runtime
 import (
 	"errors"
 	"fmt"
+	"os"
 	"unsafe"
 )
 
@@ -29,9 +30,11 @@ type CodeBuffer struct {
 	closed     bool
 	// A failed growth retirement can leave both mappings owned. The buffer
 	// rejects further use and Close retries their release independently.
-	retired []byte
-	file    *codeStagingFile
-	ops     *codeBufferOps
+	retired     []byte
+	file        *codeStagingFile
+	ops         *codeBufferOps
+	streamBuf   []byte
+	streamStart int
 }
 
 // Per-owner fault injection avoids changing process-wide mapping operations.
@@ -90,7 +93,21 @@ func NewDeferredCompilerCodeBuffer(capacity, bodyBytes, functions int, mapped bo
 	if functions >= 16 {
 		minMapped = 64 << 10
 	}
-	if mapped && ((capacity >= minMapped && capacity <= 8<<20) || capacity >= 64<<20) {
+	if mapped && ((capacity >= minMapped && capacity <= 8<<20) || capacity >= 64<<20 || codeStagingLargeDarwin && capacity >= 8<<20) {
+		// If a Darwin backing file cannot be created, preserve the ordinary
+		// heap path instead of imposing a new filesystem requirement.
+		if codeStagingLargeDarwin && capacity >= 8<<20 && bodyBytes >= 64<<10 {
+			stagingCapacity := capacity
+			if capacity >= 64<<20 {
+				const maxInt = int(^uint(0) >> 1)
+				stagingCapacity += min(capacity/4, maxInt-capacity)
+			}
+			file, mem := newCodeStagingFile(stagingCapacity)
+			if file == nil {
+				return NewHeapCodeBuffer(capacity)
+			}
+			return &CodeBuffer{mem: mem, staging: true, file: file}, nil
+		}
 		stagingCapacity := capacity
 		if capacity >= 64<<20 {
 			// Committing on write makes room for an underestimated large image
@@ -125,8 +142,9 @@ func NewStagingCodeBuffer(capacity int) (*CodeBuffer, error) {
 }
 
 // NewReclaimableStagingCodeBuffer stages large images in an owned file when
-// the platform can later seal that mapping executable. Ordinary staging is
-// the fallback when file-backed executable mappings are unavailable.
+// the platform supports reclaimable staging. Activation either seals that
+// mapping or copies it into an executable mapping, depending on the platform.
+// Ordinary staging is the fallback when file-backed staging is unavailable.
 func NewReclaimableStagingCodeBuffer(capacity int) (*CodeBuffer, error) {
 	if capacity < 0 {
 		return NewStagingCodeBuffer(capacity)
@@ -151,6 +169,123 @@ func (b *CodeBuffer) ReclaimStagingImage() {
 	if codeStagingFileSupported && b.file != nil {
 		b.file.reclaimImage(b.mem, b.n)
 	}
+}
+
+// BeginStagingFixups restarts sequential retirement after emission.
+func (b *CodeBuffer) BeginStagingFixups() bool {
+	if !codeStagingLargeDarwin || b == nil || b.file == nil {
+		return false
+	}
+	b.file.resetReclaim()
+	return true
+}
+
+// ReclaimStagingFixups retires completed sequential patch sites.
+func (b *CodeBuffer) ReclaimStagingFixups(end int) {
+	if codeStagingLargeDarwin && b != nil && b.file != nil {
+		b.file.reclaimPrefix(b.mem, end)
+	}
+}
+
+// StreamingStaging reports whether the image can be appended without mapping writes.
+func (b *CodeBuffer) StreamingStaging() bool {
+	return codeStagingLargeDarwin && b != nil && b.file != nil
+}
+
+// AppendStreamed buffers completed function bytes for the backing file. Until
+// FlushStreaming, Bytes has the correct length but its pending suffix is
+// visible only through PendingStaging. No other mutating method may be used
+// before the suffix is flushed.
+func (b *CodeBuffer) AppendStreamed(code []byte) error {
+	if !b.StreamingStaging() {
+		if b != nil && b.heap {
+			return b.Append(code)
+		}
+		return fmt.Errorf("jit: streaming staging unavailable")
+	}
+	if err := b.grow(len(code)); err != nil {
+		if b.closed {
+			return err
+		}
+		if fallback := b.fallbackStreamingToHeap(); fallback != nil {
+			return errors.Join(err, fallback)
+		}
+		return b.Append(code)
+	}
+	const limit = 256 << 10
+	if len(b.streamBuf) > 0 && len(code) > limit-len(b.streamBuf) {
+		if err := b.FlushStreaming(); err != nil {
+			return err
+		}
+		if b.heap {
+			return b.Append(code)
+		}
+	}
+	if len(b.streamBuf) == 0 {
+		b.streamStart = b.n
+	}
+	if len(code) > limit {
+		n, err := b.file.writeAt(code, int64(b.n))
+		if err != nil || n != len(code) {
+			if err := b.fallbackStreamingToHeap(); err != nil {
+				return err
+			}
+			return b.Append(code)
+		}
+	} else {
+		b.streamBuf = append(b.streamBuf, code...)
+	}
+	b.n += len(code)
+	return nil
+}
+
+// FlushStreaming makes all staged bytes visible in the shared mapping. If
+// file writes fail, preserve all previously emitted bytes in heap storage.
+func (b *CodeBuffer) FlushStreaming() error {
+	if len(b.streamBuf) == 0 {
+		return nil
+	}
+	n, err := b.file.writeAt(b.streamBuf, int64(b.streamStart))
+	if err != nil || n != len(b.streamBuf) {
+		return b.fallbackStreamingToHeap()
+	}
+	b.streamBuf = b.streamBuf[:0]
+	return nil
+}
+
+func (b *CodeBuffer) fallbackStreamingToHeap() error {
+	mem := make([]byte, len(b.mem))
+	copy(mem, b.mem[:b.n])
+	copy(mem[b.streamStart:], b.streamBuf)
+	if err := b.unmap(b.mem); err != nil {
+		return fmt.Errorf("jit: retire failed staging image: %w", err)
+	}
+	b.mem = mem
+	b.closeStagingFile()
+	b.staging = false
+	b.heap = true
+	b.streamBuf = nil
+	return nil
+}
+
+// StreamingScratchCapacity reports retained write-buffer capacity in bytes.
+func (b *CodeBuffer) StreamingScratchCapacity() int { return cap(b.streamBuf) }
+
+// PendingStaging exposes the unflushed suffix for bounded native lookback.
+func (b *CodeBuffer) PendingStaging() (int, []byte) {
+	if len(b.streamBuf) == 0 {
+		return b.n, nil
+	}
+	return b.streamStart, b.streamBuf
+}
+
+// DuplicateStagingFile retains a readable descriptor across mapping transfer.
+// A nil file means activation must use the mapped view instead.
+func (b *CodeBuffer) DuplicateStagingFile() (*os.File, error) {
+	if !b.StreamingStaging() {
+		return nil, nil
+	}
+	return b.file.duplicateFile()
 }
 
 // IsStaging reports whether the mapping owns deferred, non-executable code.
@@ -289,8 +424,10 @@ func (b *CodeBuffer) AdoptHeapImage(code []byte) bool {
 	return true
 }
 
-// Bytes returns the exact logical image. It is writable until Seal succeeds
-// and read-only afterward. Callers must not retain it after Close.
+// Bytes returns the logical image. After AppendStreamed its pending suffix
+// becomes visible only after FlushStreaming; PendingStaging supplies that
+// suffix in the meantime. The image is writable until Seal succeeds and
+// read-only afterward. Callers must not retain it after Close.
 func (b *CodeBuffer) Bytes() []byte {
 	if b == nil || b.closed {
 		return nil
@@ -357,7 +494,14 @@ func (b *CodeBuffer) Take() ([]byte, uintptr, error) {
 	if b.heap {
 		return nil, 0, fmt.Errorf("jit: heap code buffer has no mapping")
 	}
+	if err := b.FlushStreaming(); err != nil {
+		return nil, 0, err
+	}
+	if b.heap {
+		return nil, 0, fmt.Errorf("jit: staging fell back to heap")
+	}
 	mem, base := b.mem, b.Base()
+	b.streamBuf = nil
 	b.closeStagingFile()
 	b.mem = nil
 	b.n = 0
@@ -395,6 +539,7 @@ func (b *CodeBuffer) Close() error {
 	}
 	b.n = 0
 	b.closed = true
+	b.streamBuf = nil
 	b.closeStagingFile()
 	if b.heap {
 		b.mem = nil

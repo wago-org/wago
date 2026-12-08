@@ -87,7 +87,7 @@ func rv64SourceContractValid(c *Compiled) bool {
 		return false
 	}
 	contract := c.rv64ExecutionContract()
-	if memo.executionView() == c && contract.verified.Load() == c && (len(c.Funcs) == 0 || len(c.code) != 0) {
+	if memo.executionView() == c && contract.verified.Load() == c && (len(c.Funcs) == 0 || len(c.code) != 0 || c.lazyState() != nil) {
 		return true
 	}
 	if railshotValidateTableCapacities(c) != nil {

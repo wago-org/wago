@@ -592,7 +592,7 @@ func stagedExceptionHandlingShape(m *wasm.Module, exceptionReferences, tailCalls
 		return err
 	}
 	exactTailTable := tailCalls && m.TableCount() == 1 && m.ImportedTableCount() == 0 && len(m.Elements) == 1
-	if m.MemCount() != 0 || m.GlobalCount() != 0 || len(m.Data) != 0 || (m.TableCount() != 0 && !exactTailTable) || (len(m.Elements) != 0 && !exactTailTable && !hasFuncrefPayload) {
+	if m.MemCount() != 0 || m.GlobalCount() != 0 || m.NumDataSegments() != 0 || (m.TableCount() != 0 && !exactTailTable) || (len(m.Elements) != 0 && !exactTailTable && !hasFuncrefPayload) {
 		return errors.New("bounded exception handling requires functions without memory/global/data state and only the exact immutable local tail table")
 	}
 	for _, ex := range m.Exports {
@@ -781,7 +781,7 @@ const (
 )
 
 func stagedNullReferenceProductShape(m *wasm.Module) (stagedNullReferenceProduct, error) {
-	if m == nil || len(m.Imports) != 0 || m.Start != nil || m.TagCount() != 0 || m.MemCount() != 0 || m.TableCount() != 0 || len(m.Elements) != 0 || len(m.Data) != 0 {
+	if m == nil || len(m.Imports) != 0 || m.Start != nil || m.TagCount() != 0 || m.MemCount() != 0 || m.TableCount() != 0 || len(m.Elements) != 0 || m.NumDataSegments() != 0 {
 		return 0, errors.New("null-reference product requires only local functions and immutable local globals")
 	}
 	if len(m.Types) == 10 && m.FuncCount() == 9 && len(m.Code) == 9 && len(m.Globals) == 18 && len(m.Exports) == 9 {
@@ -1067,7 +1067,7 @@ func narrowFrontendFeatures(features *frontend.Features, requiredByModule CoreFe
 	}
 }
 
-func guardedMemoryGrowFunctions(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis) []bool {
+func guardedMemoryGrowFunctions(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis, callCapacity int) []bool {
 	if !analysis.ValidFor(m) || analysis.Flags()&wasm.ValidatedFuncUsesMemoryGrow == 0 {
 		return nil
 	}
@@ -1078,6 +1078,9 @@ func guardedMemoryGrowFunctions(m *wasm.Module, analysis *wasm.ValidatedModuleAn
 		next   uint32
 	}
 	var callEdges []callEdge
+	if callCapacity > 0 {
+		callEdges = make([]callEdge, 0, callCapacity)
+	}
 	queue := make([]uint32, 0, len(m.Code))
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	imported := uint32(m.ImportedFuncCount())
@@ -1555,12 +1558,12 @@ func moduleSegmentStateCounts(m *wasm.Module) (elemCount, dataCount int) {
 			elemCount = i + 1
 		}
 	}
-	for i := range m.Data {
-		if m.Data[i].Mode.Kind == wasm.DataPassive {
+	for i := 0; i < m.NumDataSegments(); i++ {
+		if m.DataSegment(i).Mode.Kind == wasm.DataPassive {
 			dataCount = i + 1
 		}
 	}
-	if elemCount == len(m.Elements) && dataCount == len(m.Data) {
+	if elemCount == len(m.Elements) && dataCount == m.NumDataSegments() {
 		// Every declared index already has a passive descriptor slot (including
 		// the common zero-segment case), so no instruction walk is needed.
 		return elemCount, dataCount
@@ -1573,7 +1576,7 @@ func moduleSegmentStateCounts(m *wasm.Module) (elemCount, dataCount int) {
 				// nevertheless disagrees, reserve every declared slot rather than emit
 				// code that can index beyond the runtime descriptor arrays.
 				elemCount = len(m.Elements)
-				dataCount = len(m.Data)
+				dataCount = m.NumDataSegments()
 			}
 		} else {
 			instrsSegmentStateCounts(fn.Body.Instrs, &elemCount, &dataCount)
@@ -2114,13 +2117,15 @@ func (c *Compiled) validateStructuralMetadata() error {
 	if len(c.Entry) != len(c.Funcs) {
 		return fmt.Errorf("compiled metadata invalid: Entry length %d != Funcs length %d", len(c.Entry), len(c.Funcs))
 	}
-	for i, off := range c.Entry {
-		if off < 0 || off >= len(c.code) {
-			return fmt.Errorf("compiled metadata invalid: Entry[%d] offset %d out of code range %d", i, off, len(c.code))
+	if !c.isLazy() {
+		for i, off := range c.Entry {
+			if off < 0 || off >= len(c.code) {
+				return fmt.Errorf("compiled metadata invalid: Entry[%d] offset %d out of code range %d", i, off, len(c.code))
+			}
 		}
-	}
-	if err := c.validateInternalEntries(); err != nil {
-		return err
+		if err := c.validateInternalEntries(); err != nil {
+			return err
+		}
 	}
 	totalFuncs := c.NumImports + len(c.Funcs)
 	if len(c.FuncTypeID) != totalFuncs {
@@ -2993,6 +2998,9 @@ func (c *Compiled) CodeSize() int {
 	defer c.codeCache.mu.Unlock()
 	if c.codeCache.closed {
 		return 0
+	}
+	if lazy := c.lazyState(); lazy != nil {
+		return lazy.usedBytes()
 	}
 	return len(c.code)
 }
@@ -4141,6 +4149,9 @@ func (in *Instance) invokeAttachedLocalContextBody(li int, args []uint64, contex
 	if len(in.hostLog) > 0 {
 		binary.LittleEndian.PutUint32(in.hostLog, 0)
 	}
+	if err := in.c.ensureLazyCompiled1(li); err != nil {
+		return nil, err
+	}
 	entry := in.base + uintptr(in.c.Entry[li])
 	if len(activeTrap) < 4 {
 		activeTrap = in.trap
@@ -4474,6 +4485,9 @@ func (in *Instance) fillInvokeCacheIndex(subject string, gfi int) (*invokeCache,
 	li := gfi - in.c.NumImports
 	if li < 0 || li >= len(in.c.Funcs) {
 		return nil, invokeExportIndexError(subject, gfi)
+	}
+	if err := in.c.ensureLazyCompiled1(li); err != nil {
+		return nil, err
 	}
 	sig := in.c.Funcs[li]
 	paramSlots, resultSlots := len(sig.Params), len(sig.Results)

@@ -82,6 +82,7 @@ type compiledCacheIndexes struct {
 	unmapCode      func([]byte) error // per-owner fault injection; nil normally
 	mapThunkCode   func([]byte) ([]byte, uintptr, error)
 	sealCode       func([]byte) error
+	lazy           *compiledLazyState
 }
 
 // compilerCompiledState groups the fixed private state owned for the complete
@@ -497,6 +498,17 @@ func (c *Compiled) mapCodeLocked() error {
 		return nil
 	}
 	cc := c.codeCache
+	if lazy := c.lazyState(); lazy != nil {
+		if cc.base == 0 {
+			base, err := lazy.reserveBase()
+			if err != nil {
+				return err
+			}
+			cc.base = base
+			cc.sealed = true
+		}
+		return nil
+	}
 	if cc.mem != nil {
 		if compilerCodeStaging {
 			return c.releaseCodeStagingLocked()
@@ -542,6 +554,20 @@ func (c *Compiled) allocateCodeMappingLocked() ([]byte, uintptr, error) {
 		if mem := c.takeCodeStagingLocked(); mem != nil {
 			return mem, uintptr(unsafe.Pointer(unsafe.SliceData(mem))), nil
 		}
+	}
+	if file := c.stagingCodeFile(); file != nil {
+		mem, base, err := coreruntime.ReserveWritableCode(len(c.code))
+		if err != nil {
+			return nil, 0, err
+		}
+		if _, err = file.ReadAt(mem[:len(c.code)], 0); err != nil {
+			if cleanup := coreruntime.Unmap(mem); cleanup != nil {
+				c.retainUnpublishedMappingLocked(mem)
+				err = errors.Join(err, cleanup)
+			}
+			return nil, 0, err
+		}
+		return mem, base, nil
 	}
 	return coreruntime.MapWritableCode(c.code)
 }
@@ -604,6 +630,18 @@ func (c *Compiled) acquireCode() (uintptr, error) {
 	if cc.closed {
 		return 0, fmt.Errorf("compiled module is closed")
 	}
+	if lazy := c.lazyState(); lazy != nil {
+		if cc.base == 0 {
+			base, err := lazy.reserveBase()
+			if err != nil {
+				return 0, err
+			}
+			cc.base = base
+			cc.sealed = true
+		}
+		cc.refs++
+		return cc.base, nil
+	}
 	if functionCodeForImage {
 		if err := c.releaseFailedPublicationMappingsLocked(); err != nil {
 			return 0, fmt.Errorf("release failed executable mappings: %w", err)
@@ -644,6 +682,11 @@ func (c *Compiled) releaseCode() {
 		cc.refs--
 	}
 	if cc.refs == 0 && cc.closed {
+		if indexes := c.loadCompileIndexes(); indexes != nil && indexes.lazy != nil {
+			_ = indexes.lazy.close()
+			indexes.lazy = nil
+			cc.base = 0
+		}
 		if functionCodeForImage && cc.mem != nil {
 			if c.unmapProfileCode(cc.mem) == nil {
 				cc.mem = nil
@@ -828,6 +871,10 @@ func (c *Compiled) Close() error {
 	}
 	cc.base = 0
 	var err error
+	if indexes := c.loadCompileIndexes(); indexes != nil && indexes.lazy != nil {
+		err = indexes.lazy.close()
+		indexes.lazy = nil
+	}
 	if functionCodeForImage && cc.mem != nil {
 		if cleanup := c.unmapProfileCode(cc.mem); cleanup != nil {
 			err = cleanup

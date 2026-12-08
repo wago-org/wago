@@ -130,14 +130,6 @@ func (v *guestStorageView) ensureActive() error {
 	return nil
 }
 
-func (in *Instance) guestStorageBorrowed() bool {
-	if in == nil {
-		return false
-	}
-	state := in.pluginState.Load()
-	return state != nil && state.guestStorageBorrow.Load() != 0
-}
-
 func beginGuestStorageBorrow(in *Instance) (*instancePluginState, error) {
 	if in == nil {
 		return nil, fmt.Errorf("wago: guest storage has no instance")

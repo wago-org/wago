@@ -49,7 +49,7 @@ func TestBMI2OptimizationHostGateAndCodecRequirement(t *testing.T) {
 		wasmtest.Section(10, wasmtest.Vec(wasmtest.Code(body))),
 	)
 	bmi2HostFeaturesSupported = func() bool { return false }
-	fallback, err := unsupported.WithOptimization("bmi2-rorx", true).Compile(module)
+	fallback, err := unsupported.WithOptimization("bmi2-rorx", true).WithLazyCompilation(false).Compile(module)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestBMI2OptimizationHostGateAndCodecRequirement(t *testing.T) {
 	}
 	fallback.Close()
 	bmi2HostFeaturesSupported = func() bool { return true }
-	compiled, err := cfg.Compile(module)
+	compiled, err := cfg.WithLazyCompilation(false).Compile(module)
 	if err != nil {
 		t.Fatal(err)
 	}

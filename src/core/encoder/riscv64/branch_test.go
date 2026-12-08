@@ -203,3 +203,23 @@ func FuzzLongFixup(f *testing.F) {
 		}
 	})
 }
+
+func TestPatchBranchRoundTrip(t *testing.T) {
+	for _, delta := range []int32{-4096, -12, 0, 12, 4092} {
+		var want Asm
+		want.Branch(NE, X5, X6, delta)
+		var got Asm
+		got.Branch(NE, X5, X6, 0)
+		if err := got.PatchBranch(0, int(delta)); err != nil {
+			t.Fatalf("delta=%d: %v", delta, err)
+		}
+		if !bytes.Equal(got.B, want.B) {
+			t.Fatalf("delta=%d: got %x want %x", delta, got.B, want.B)
+		}
+	}
+	var bad Asm
+	bad.Nop()
+	if err := bad.PatchBranch(0, 4); err == nil {
+		t.Fatal("PatchBranch accepted non-branch instruction")
+	}
+}

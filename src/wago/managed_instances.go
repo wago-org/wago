@@ -415,6 +415,13 @@ func (m *InstanceManager) ensureVoidDispatcher() (uintptr, error) {
 		_ = c.Close()
 		return 0, fmt.Errorf("managed dispatcher has %d entries", len(c.Entry))
 	}
+	if c.isLazy() {
+		if err := c.ensureLazyCompiled1(0); err != nil {
+			c.releaseCode()
+			_ = c.Close()
+			return 0, err
+		}
+	}
 	m.dispatchCode, m.dispatchBase = c, base+uintptr(c.Entry[0])
 	return m.dispatchBase, nil
 }

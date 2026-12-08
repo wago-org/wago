@@ -39,7 +39,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	decodeFeatures := wasm.ValidationFeatures{MultiMemory: features.MultiMemory}
 	source := wasmBytes
 	var staged *wruntime.Arena
-	if compilerInputStaging && len(wasmBytes) >= 128<<10 && len(wasmBytes) <= 1<<20 &&
+	if compilerInputStaging && !(lazyCompilationSupported && cfg.lazyCompilation) && len(wasmBytes) >= 128<<10 && len(wasmBytes) <= 1<<20 &&
 		cfg.codeProfile == nil && !codegen.SourceChecks && !hasPluginInstructions(instructions) {
 		staged, _ = wruntime.NewArena(len(wasmBytes))
 		if staged != nil {
@@ -50,7 +50,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		}
 	}
 	var decodeScratch *wasm.CompilerDecodeScratch
-	if retainCompilerDecodeScratch && goruntime.GOARCH == "arm64" &&
+	if retainCompilerDecodeScratch && !(lazyCompilationSupported && cfg.lazyCompilation) &&
 		cfg.codeProfile == nil && !codegen.SourceChecks && !hasPluginInstructions(instructions) {
 		decodeScratch = borrowCompilerDecodeScratch()
 		defer returnCompilerDecodeScratch(decodeScratch)
@@ -107,61 +107,81 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 			return nil, err
 		}
 	}
-	if err := railshotAdmitSource(wasmBytes, m); err != nil {
+	requiredByModule := requirements.features
+	if err := railshotAdmitSource(wasmBytes, m, requiredByModule); err != nil {
 		return nil, wrapContextError("compile", err)
 	}
-	exactI31CoreSource := buildfeatures.GC != 0 && railshotI31CoreSource(wasmBytes)
-	exactGCRefEqSource := buildfeatures.GC != 0 && railshotGCRefEqSource(wasmBytes)
-	exactGCRefTestTableSource := buildfeatures.GC != 0 && railshotGCRefTestTableSource(wasmBytes)
-	exactGCRefTestConcreteSource := buildfeatures.GC != 0 && railshotGCRefTestConcreteSource(wasmBytes)
-	exactGCRefTestAbstractSource := buildfeatures.GC != 0 && railshotGCRefTestAbstractSource(wasmBytes)
-	exactGCExternSource := buildfeatures.GC != 0 && railshotGCExternSource(wasmBytes)
-	exactGCRefCastAbstractSource := buildfeatures.GC != 0 && railshotGCRefCastAbstractSource(wasmBytes)
-	exactGCRefCastConcreteSource := buildfeatures.GC != 0 && railshotGCRefCastConcreteSource(wasmBytes)
-	exactGCBrOnCastAbstractSource := buildfeatures.GC != 0 && railshotGCBrOnCastAbstractSource(wasmBytes)
-	exactGCBrOnCastFailAbstractSource := buildfeatures.GC != 0 && railshotGCBrOnCastFailAbstractSource(wasmBytes)
-	exactGCBrOnCastConcreteSource := buildfeatures.GC != 0 && railshotGCBrOnCastConcreteSource(wasmBytes)
-	exactGCBrOnCastFailConcreteSource := buildfeatures.GC != 0 && railshotGCBrOnCastFailConcreteSource(wasmBytes)
-	exactGCBrOnCastNullabilitySource := buildfeatures.GC != 0 && railshotGCBrOnCastNullabilitySource(wasmBytes)
-	exactGCBrOnCastFailNullabilitySource := buildfeatures.GC != 0 && railshotGCBrOnCastFailNullabilitySource(wasmBytes)
-	gcTypeSubtypingDeclarationsSourceVariant := railshotGCTypeSubtypingDeclarationsSource(wasmBytes)
-	gcTypeSubtypingRecursiveFunctionsSourceVariant := railshotGCTypeSubtypingRecursiveFunctionsSource(wasmBytes)
-	gcTypeSubtypingRefFuncGlobalsSourceVariant := railshotGCTypeSubtypingRefFuncGlobalsSource(wasmBytes)
-	exactGCTypeSubtypingRuntimeCallCastSource := buildfeatures.GC != 0 && railshotGCTypeSubtypingRuntimeCallCastSource(wasmBytes)
-	exactGCTypeSubtypingRuntimeFinalityCallCastSource := buildfeatures.GC != 0 && railshotGCTypeSubtypingRuntimeFinalityCallCastSource(wasmBytes)
-	exactGCTypeSubtypingRuntimeTypedTableCallSource := buildfeatures.GC != 0 && railshotGCTypeSubtypingRuntimeTypedTableCallSource(wasmBytes)
-	gcTypeSubtypingRefTestSingleSourceVariant := railshotGCTypeSubtypingRefTestSingleSource(wasmBytes)
-	gcTypeSubtypingLinkSourceVariant := railshotGCTypeSubtypingLinkSource(wasmBytes)
-	gcTypeSubtypingFinalityLinkSourceVariant := railshotGCTypeSubtypingFinalityLinkSource(wasmBytes)
-	gcTypeSubtypingStructLinkSourceVariant := railshotGCTypeSubtypingStructLinkSource(wasmBytes)
-	gcTypeSubtypingStructProjectionLinkSourceVariant := railshotGCTypeSubtypingStructProjectionLinkSource(wasmBytes)
-	gcTypeSubtypingStructMismatchLinkSourceVariant := railshotGCTypeSubtypingStructMismatchLinkSource(wasmBytes)
-	gcTypeSubtypingIndependentStructLinkSourceVariant := railshotGCTypeSubtypingIndependentStructLinkSource(wasmBytes)
-	gcTypeSubtypingExtendedProjectionLinkSourceVariant := railshotGCTypeSubtypingExtendedProjectionLinkSource(wasmBytes)
-	gcTypeSubtypingDuplicateRecursiveLinkSourceVariant := railshotGCTypeSubtypingDuplicateRecursiveLinkSource(wasmBytes)
-	gcTypeSubtypingExtendedRecursiveLinkSourceVariant := railshotGCTypeSubtypingExtendedRecursiveLinkSource(wasmBytes)
-	gcTypeSubtypingCrossGroupMismatchLinkSourceVariant := railshotGCTypeSubtypingCrossGroupMismatchLinkSource(wasmBytes)
-	gcTypeSubtypingTransitiveMismatchLinkSourceVariant := railshotGCTypeSubtypingTransitiveMismatchLinkSource(wasmBytes)
-	exactGCTypeSubtypingNonFlatExportSource := buildfeatures.GC != 0 && railshotGCTypeSubtypingNonFlatExportSource(wasmBytes)
-	exactGCRootedScalarSource := buildfeatures.GC != 0 && railshotGCRootedScalarSource(wasmBytes)
-	exactGCStructGetSource := buildfeatures.GC != 0 && railshotGCStructGetSource(wasmBytes)
-	exactGCStructMutationSource := buildfeatures.GC != 0 && railshotGCStructMutationSource(wasmBytes)
-	exactGCStructNullSource := buildfeatures.GC != 0 && railshotGCStructNullSource(wasmBytes)
-	exactGCStructPackedSource := buildfeatures.GC != 0 && railshotGCStructPackedSource(wasmBytes)
-	exactGCStructBasicSource := buildfeatures.GC != 0 && railshotGCStructBasicSource(wasmBytes)
-	exactGCStructNumericGlobalsSource := buildfeatures.GC != 0 && railshotGCStructNumericGlobalsSource(wasmBytes)
-	exactGCArrayLocalSource := compiledArchitecture != 4 && railshotGCArrayLocalSource(wasmBytes)
-	exactGCArrayUniformSource := compiledArchitecture != 4 && railshotGCArrayUniformSource(wasmBytes)
-	exactGCArrayFixedLocalSource := compiledArchitecture != 4 && railshotGCArrayFixedLocalSource(wasmBytes)
-	exactGCArrayFixedOfficialSource := compiledArchitecture != 4 && railshotGCArrayFixedOfficialSource(wasmBytes)
-	exactGCArrayDefaultOfficialSource := compiledArchitecture != 4 && railshotGCArrayDefaultOfficialSource(wasmBytes)
-	exactGCArrayPackedDataSource := compiledArchitecture != 4 && railshotGCArrayPackedDataSource(wasmBytes)
-	exactGCArrayReferenceSource := compiledArchitecture != 4 && railshotGCArrayReferenceSource(wasmBytes)
-	exactGCArrayInitElemSource := compiledArchitecture != 4 && railshotGCArrayInitElemSource(wasmBytes)
-	exactGCArrayInitDataSource := compiledArchitecture != 4 && railshotGCArrayInitDataSource(wasmBytes)
-	exactGCArrayFillSource := compiledArchitecture != 4 && railshotGCArrayFillSource(wasmBytes)
-	exactGCArrayCopySource := compiledArchitecture != 4 && railshotGCArrayCopySource(wasmBytes)
-	requiredByModule := requirements.features
+	hasGCOrTypedRef := buildfeatures.GC != 0 && (requiredByModule.IsEnabled(CoreFeatureGC) || requiredByModule.IsEnabled(CoreFeatureTypedFunctionReferences))
+	exactI31CoreSource := hasGCOrTypedRef && railshotI31CoreSource(wasmBytes)
+	exactGCRefEqSource := hasGCOrTypedRef && railshotGCRefEqSource(wasmBytes)
+	exactGCRefTestTableSource := hasGCOrTypedRef && railshotGCRefTestTableSource(wasmBytes)
+	exactGCRefTestConcreteSource := hasGCOrTypedRef && railshotGCRefTestConcreteSource(wasmBytes)
+	exactGCRefTestAbstractSource := hasGCOrTypedRef && railshotGCRefTestAbstractSource(wasmBytes)
+	exactGCExternSource := hasGCOrTypedRef && railshotGCExternSource(wasmBytes)
+	exactGCRefCastAbstractSource := hasGCOrTypedRef && railshotGCRefCastAbstractSource(wasmBytes)
+	exactGCRefCastConcreteSource := hasGCOrTypedRef && railshotGCRefCastConcreteSource(wasmBytes)
+	exactGCBrOnCastAbstractSource := hasGCOrTypedRef && railshotGCBrOnCastAbstractSource(wasmBytes)
+	exactGCBrOnCastFailAbstractSource := hasGCOrTypedRef && railshotGCBrOnCastFailAbstractSource(wasmBytes)
+	exactGCBrOnCastConcreteSource := hasGCOrTypedRef && railshotGCBrOnCastConcreteSource(wasmBytes)
+	exactGCBrOnCastFailConcreteSource := hasGCOrTypedRef && railshotGCBrOnCastFailConcreteSource(wasmBytes)
+	exactGCBrOnCastNullabilitySource := hasGCOrTypedRef && railshotGCBrOnCastNullabilitySource(wasmBytes)
+	exactGCBrOnCastFailNullabilitySource := hasGCOrTypedRef && railshotGCBrOnCastFailNullabilitySource(wasmBytes)
+	var (
+		gcTypeSubtypingDeclarationsSourceVariant           uint8
+		gcTypeSubtypingRecursiveFunctionsSourceVariant     uint8
+		gcTypeSubtypingRefFuncGlobalsSourceVariant         uint8
+		gcTypeSubtypingRefTestSingleSourceVariant          uint8
+		gcTypeSubtypingLinkSourceVariant                   uint8
+		gcTypeSubtypingFinalityLinkSourceVariant           uint8
+		gcTypeSubtypingStructLinkSourceVariant             uint8
+		gcTypeSubtypingStructProjectionLinkSourceVariant   uint8
+		gcTypeSubtypingStructMismatchLinkSourceVariant     uint8
+		gcTypeSubtypingIndependentStructLinkSourceVariant  uint8
+		gcTypeSubtypingExtendedProjectionLinkSourceVariant uint8
+		gcTypeSubtypingDuplicateRecursiveLinkSourceVariant uint8
+		gcTypeSubtypingExtendedRecursiveLinkSourceVariant  uint8
+		gcTypeSubtypingCrossGroupMismatchLinkSourceVariant uint8
+		gcTypeSubtypingTransitiveMismatchLinkSourceVariant uint8
+	)
+	if hasGCOrTypedRef {
+		gcTypeSubtypingDeclarationsSourceVariant = railshotGCTypeSubtypingDeclarationsSource(wasmBytes)
+		gcTypeSubtypingRecursiveFunctionsSourceVariant = railshotGCTypeSubtypingRecursiveFunctionsSource(wasmBytes)
+		gcTypeSubtypingRefFuncGlobalsSourceVariant = railshotGCTypeSubtypingRefFuncGlobalsSource(wasmBytes)
+		gcTypeSubtypingRefTestSingleSourceVariant = railshotGCTypeSubtypingRefTestSingleSource(wasmBytes)
+		gcTypeSubtypingLinkSourceVariant = railshotGCTypeSubtypingLinkSource(wasmBytes)
+		gcTypeSubtypingFinalityLinkSourceVariant = railshotGCTypeSubtypingFinalityLinkSource(wasmBytes)
+		gcTypeSubtypingStructLinkSourceVariant = railshotGCTypeSubtypingStructLinkSource(wasmBytes)
+		gcTypeSubtypingStructProjectionLinkSourceVariant = railshotGCTypeSubtypingStructProjectionLinkSource(wasmBytes)
+		gcTypeSubtypingStructMismatchLinkSourceVariant = railshotGCTypeSubtypingStructMismatchLinkSource(wasmBytes)
+		gcTypeSubtypingIndependentStructLinkSourceVariant = railshotGCTypeSubtypingIndependentStructLinkSource(wasmBytes)
+		gcTypeSubtypingExtendedProjectionLinkSourceVariant = railshotGCTypeSubtypingExtendedProjectionLinkSource(wasmBytes)
+		gcTypeSubtypingDuplicateRecursiveLinkSourceVariant = railshotGCTypeSubtypingDuplicateRecursiveLinkSource(wasmBytes)
+		gcTypeSubtypingExtendedRecursiveLinkSourceVariant = railshotGCTypeSubtypingExtendedRecursiveLinkSource(wasmBytes)
+		gcTypeSubtypingCrossGroupMismatchLinkSourceVariant = railshotGCTypeSubtypingCrossGroupMismatchLinkSource(wasmBytes)
+		gcTypeSubtypingTransitiveMismatchLinkSourceVariant = railshotGCTypeSubtypingTransitiveMismatchLinkSource(wasmBytes)
+	}
+	exactGCTypeSubtypingRuntimeCallCastSource := hasGCOrTypedRef && railshotGCTypeSubtypingRuntimeCallCastSource(wasmBytes)
+	exactGCTypeSubtypingRuntimeFinalityCallCastSource := hasGCOrTypedRef && railshotGCTypeSubtypingRuntimeFinalityCallCastSource(wasmBytes)
+	exactGCTypeSubtypingRuntimeTypedTableCallSource := hasGCOrTypedRef && railshotGCTypeSubtypingRuntimeTypedTableCallSource(wasmBytes)
+	exactGCTypeSubtypingNonFlatExportSource := hasGCOrTypedRef && railshotGCTypeSubtypingNonFlatExportSource(wasmBytes)
+	exactGCRootedScalarSource := (hasGCOrTypedRef || requiredByModule.IsEnabled(CoreFeatureReferenceTypes)) && railshotGCRootedScalarSource(wasmBytes)
+	exactGCStructGetSource := hasGCOrTypedRef && railshotGCStructGetSource(wasmBytes)
+	exactGCStructMutationSource := hasGCOrTypedRef && railshotGCStructMutationSource(wasmBytes)
+	exactGCStructNullSource := hasGCOrTypedRef && railshotGCStructNullSource(wasmBytes)
+	exactGCStructPackedSource := hasGCOrTypedRef && railshotGCStructPackedSource(wasmBytes)
+	exactGCStructBasicSource := hasGCOrTypedRef && railshotGCStructBasicSource(wasmBytes)
+	exactGCStructNumericGlobalsSource := hasGCOrTypedRef && railshotGCStructNumericGlobalsSource(wasmBytes)
+	exactGCArrayLocalSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayLocalSource(wasmBytes)
+	exactGCArrayUniformSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayUniformSource(wasmBytes)
+	exactGCArrayFixedLocalSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayFixedLocalSource(wasmBytes)
+	exactGCArrayFixedOfficialSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayFixedOfficialSource(wasmBytes)
+	exactGCArrayDefaultOfficialSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayDefaultOfficialSource(wasmBytes)
+	exactGCArrayPackedDataSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayPackedDataSource(wasmBytes)
+	exactGCArrayReferenceSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayReferenceSource(wasmBytes)
+	exactGCArrayInitElemSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayInitElemSource(wasmBytes)
+	exactGCArrayInitDataSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayInitDataSource(wasmBytes)
+	exactGCArrayFillSource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayFillSource(wasmBytes)
+	exactGCArrayCopySource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayCopySource(wasmBytes)
 	narrowFrontendFeatures(&features, requiredByModule)
 	if buildfeatures.Threads != 0 && requiredByModule.IsEnabled(CoreFeatureThreads) {
 		if err := validateThreadedExecutionBoundary(m, cfg.boundsChecks, &validationAnalysis); err != nil {
@@ -522,15 +542,54 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	railshotConfigureGCTypeSubtypingTransitiveMismatchLink(gcTypeSubtypingTransitiveMismatchLinkSourceVariant, &compileOptions)
 	railshotConfigureGCTypeSubtypingNonFlatExport(exactGCTypeSubtypingNonFlatExportSource, &compileOptions)
 	railshotConfigureGCTypeSubtypingRefFuncGlobals(gcTypeSubtypingRefFuncGlobalsSourceVariant, &compileOptions)
+	useLazy := lazyCompilationEligible(
+		cfg, m, &validationAnalysis, requiredByModule, len(customInstructions),
+		exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers,
+	)
+	var hostSegmentProofs *shared.HostSegmentProofs
+	if !useLazy && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && importedFuncs > 0 && importedFuncs <= 64 && len(m.Code) != 0 {
+		hostSegmentProofs = railshotHostSegmentProofs(m, &compileOptions)
+	}
+	var growCallCapacity int
+	var growCalls *shared.GrowCallSummary
+	if !useLazy && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && validationAnalysis.ValidFor(m) && validationAnalysis.Flags()&wasm.ValidatedFuncUsesMemoryGrow != 0 {
+		railshotGrowCallCapacity(&compileOptions, &growCallCapacity)
+		if _, multipleMemories := m.MemoryType(1); !multipleMemories && workers <= 1 && validationAnalysis.Flags()&wasm.ValidatedFuncHasDirectCall != 0 {
+			growCalls = railshotGrowCallSummary(m, &compileOptions)
+		}
+	}
+	var lazyState *compiledLazyState
 	var cm *railshotCompiledModule
-	cm, err = railshotCompileValidatedModuleWith(m, compileOptions, &validationAnalysis, validationFeatures)
-	if err != nil {
-		return nil, wrapContextError("compile", err)
+	if useLazy {
+		lazyState, err = newCompiledLazyState(m, compileOptions, &validationAnalysis)
+		if err != nil {
+			return nil, wrapContextError("compile", err)
+		}
+		if lazyState != nil {
+			lazyEntry, lazyInternal := lazyState.entrySlices()
+			cm = &railshotCompiledModule{
+				Entry:                  lazyEntry,
+				InternalEntry:          lazyInternal,
+				PreparedIsolatedTables: lazyState.preparedIsolatedTables(),
+			}
+		} else {
+			useLazy = false
+		}
+	}
+	if !useLazy {
+		railshotEnableStaging(&compileOptions)
+		cm, err = compileValidatedModuleEager(m, compileOptions, &validationAnalysis, validationFeatures)
+		if err != nil {
+			return nil, wrapContextError("compile", err)
+		}
 	}
 	keepCodeImage := false
 	defer func() {
 		if cm.CodeImage != nil && !keepCodeImage {
 			_ = cm.CodeImage.Close()
+		}
+		if lazyState != nil && !keepCodeImage {
+			_ = lazyState.close()
 		}
 	}()
 	if cfg.maxNativeCodeBytes != 0 && uint64(len(cm.Code)) > cfg.maxNativeCodeBytes {
@@ -552,13 +611,17 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	if goruntime.GOARCH != "riscv64" && wruntime.NativeScalarLeafSupported && cfg.optimizations["native-leaf-host"] && importedFuncs > 0 && len(customInstructions) == 0 && len(internalEntry) != 0 {
 		internalEntry[0] = int(uint(internalEntry[0]) | nativeScalarLeafMask)
 	}
-	if goruntime.GOARCH != "riscv64" && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && boundedModuleHostSegments(m) && len(internalEntry) != 0 {
-		internalEntry[0] = int(uint(internalEntry[0]) | directHostSegmentsMask)
+	boundedSegments := false
+	if goruntime.GOARCH != "riscv64" && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && len(internalEntry) != 0 {
+		boundedSegments = boundedModuleHostCodeWithProofs(m, false, hostSegmentProofs)
+		if boundedSegments {
+			internalEntry[0] = int(uint(internalEntry[0]) | directHostSegmentsMask)
+		}
 	}
-	if goruntime.GOARCH != "riscv64" && wruntime.NativeScalarLeafSupported && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && boundedModuleNativeHostBody(m) && len(internalEntry) != 0 {
+	if goruntime.GOARCH != "riscv64" && wruntime.NativeScalarLeafSupported && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && boundedModuleHostCodeWithProofs(m, true, hostSegmentProofs) && len(internalEntry) != 0 {
 		internalEntry[0] = int(uint(internalEntry[0]) | nativeScalarBoundedMask)
 	}
-	if (goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64") && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && boundedIntegerModuleHostSegmentsFor(m, goruntime.GOARCH == "arm64") && len(internalEntry) != 0 {
+	if (goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64") && boundedSegments && integerHostModuleRegistersFor(m, goruntime.GOARCH == "arm64") {
 		internalEntry[0] = int(uint(internalEntry[0]) | integerHostContextMask)
 	}
 	for i := range internalEntry {
@@ -578,9 +641,14 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 			internalEntry[i] = markDirectPreparedBoundedEntry(internalEntry[i])
 		}
 	}
-	if goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && validationAnalysis.ValidFor(m) {
+	if !useLazy && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && validationAnalysis.ValidFor(m) {
 		if _, multipleMemories := m.MemoryType(1); !multipleMemories {
-			for i, growsMemory := range guardedMemoryGrowFunctions(m, &validationAnalysis) {
+			grows, ok := growCalls.GrowingFunctions(m, &validationAnalysis)
+			growCalls.Release()
+			if !ok {
+				grows = guardedMemoryGrowFunctions(m, &validationAnalysis, growCallCapacity)
+			}
+			for i, growsMemory := range grows {
 				if growsMemory {
 					internalEntry[i] = markGuardedMemoryGrowEntry(internalEntry[i])
 				}
@@ -598,6 +666,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		nativeGCABIVersion = gc.NativeABIVersion
 	}
 	c := newCompilerCompiled()
+	c.ensureCompileIndexes().lazy = lazyState
 	c.codeCache.recordGCHelperUses(cm.GCHelperUses)
 	c.codeCache.recordAtomicHelperUses(cm.AtomicHelperUses)
 	c.code = code
@@ -663,8 +732,11 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	if err := compileModuleMetadata(c, constExprCtx, features, &requirements, unsafeDirectTailImports, gcArrayProduct, gcTypeSubtypingProduct, indexedFunctionRefOps); err != nil {
 		return nil, err
 	}
+	if lazyState != nil {
+		lazyState.trimAfterMetadata(m)
+	}
 	compiled := c
-	if (goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64") && c.NumImports == 0 && cm.CodeImage == nil {
+	if (goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64") && c.NumImports == 0 && cm.CodeImage == nil && lazyState == nil {
 		// There is no non-Go resource to reclaim until the code is mapped.
 		c.ensureCompileIndexes().pendingFinalizer = c
 	} else {
@@ -679,9 +751,19 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		compiled.codeCache.gcMetadataFlags |= compiledGCMetadataOpaqueExternFrames
 	}
 	if cm.CodeImage != nil {
+		var stagingFile *os.File
+		if image, ok := cm.CodeImage.(*wruntime.CodeBuffer); ok {
+			stagingFile, _ = image.DuplicateStagingFile()
+		}
 		mapping, base, err := cm.CodeImage.Take()
 		if err != nil {
+			if stagingFile != nil {
+				_ = stagingFile.Close()
+			}
 			return nil, wrapContextError("compile: transfer code image", err)
+		}
+		if stagingFile != nil {
+			compiled.retainCodeStagingFile(stagingFile)
 		}
 		if image, ok := cm.CodeImage.(*wruntime.CodeBuffer); compilerCodeStaging && ok && image.IsStaging() {
 			compiled.retainCodeStaging(mapping)
@@ -784,6 +866,10 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	if err := installRV64SourceExecutionContract(compiled); err != nil {
 		return nil, joinPrimary(fmt.Errorf("compile: %w", err), compiled.Close())
 	}
+	if useLazy {
+		m.DropPostMetadataRetainedData()
+		lazyState.compactCode(wasmBytes)
+	}
 	published, err := publishCompilerCompiled(compiled)
 	if err != nil || staged == nil {
 		return published, err
@@ -809,4 +895,43 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		data.Bytes = wasmBytes[int(offset) : int(offset)+len(data.Bytes)]
 	}
 	return published, nil
+}
+
+func lazyCompilationEligible(
+	cfg *RuntimeConfig,
+	m *wasm.Module,
+	analysis *wasm.ValidatedModuleAnalysis,
+	required CoreFeatures,
+	customInstructionCount int,
+	exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers bool,
+) bool {
+	if !lazyCompilationSupported || !cfg.lazyCompilation || cfg.functionWorkers > 1 ||
+		codeProfileEnabled || customInstructionCount != 0 || codegen.SourceChecks ||
+		exactNativeGCRoots || gcAllocationSites || gcStructHelpers || gcArrayHelpers || atomicWaitHelpers ||
+		required.IsEnabled(CoreFeatureGC) || required.IsEnabled(CoreFeatureTypedFunctionReferences) || required.IsEnabled(CoreFeatureThreads) ||
+		m.ImportedTableCount() != 0 || analysis.Flags()&wasm.ValidatedFuncUsesRefFunc != 0 ||
+		cfg.maxNativeCodeBytes != 0 || cfg.gcCodeTelemetry || len(m.Code) == 0 {
+		return false
+	}
+	for _, ex := range m.Exports {
+		if ex.Index.Kind == wasm.ExternTable {
+			return false
+		}
+	}
+	for i := range m.Globals {
+		if wasm.GlobalValueType(m.Globals[i].Type).Kind() == wasm.ValRef {
+			return false
+		}
+	}
+	for i := range m.Elements {
+		if m.Elements[i].Kind.Kind != wasm.ElemFuncs {
+			return false
+		}
+	}
+	return true
+}
+
+//go:noinline
+func compileValidatedModuleEager(m *wasm.Module, options railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, features wasm.ValidationFeatures) (*railshotCompiledModule, error) {
+	return railshotCompileValidatedModuleWith(m, options, analysis, features)
 }

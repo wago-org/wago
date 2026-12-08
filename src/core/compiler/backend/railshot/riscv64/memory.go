@@ -251,29 +251,37 @@ func admitStateMode(m *wasm.Module, production bool) (moduleState, error) {
 	return admitStatePolicy(m, production, false, false, false)
 }
 func admitStatePolicy(m *wasm.Module, production, hostImports, publicExports, importedTables bool) (moduleState, error) {
+	return admitStatePolicyCore(m, production, hostImports, publicExports, importedTables, false)
+}
+func admitStatePolicyCore(m *wasm.Module, production, hostImports, publicExports, importedTables, skipGCRefProbes bool) (moduleState, error) {
 	s := moduleState{publicReferences: production && publicExports && importedTables, production: production, memoryExports: make(map[string]bool), globalExports: make(map[string]int)}
 	if production && publicExports && admitPublicTypeDeclarations(m) {
 		return s, nil
 	}
-	gcRootedScalar := admitRV64GCRootedScalarModule(m)
+	var gcRootedScalar bool
 	var legacyGC legacyGCStateProducts
-	if buildfeatures.GC != 0 {
-		legacyGC = admitLegacyGCStateProducts(m)
+	var legacyI31 bool
+	var i31RefEq bool
+	if !skipGCRefProbes {
+		gcRootedScalar = admitRV64GCRootedScalarModule(m)
+		if buildfeatures.GC != 0 {
+			legacyGC = admitLegacyGCStateProducts(m)
+		}
+		legacyI31 = buildfeatures.GC != 0 && legacyGC.i31Core
+		i31RefEq = gcRootedScalar || buildfeatures.GC != 0 && (admitRV64ImmediateReferenceModule(m) || legacyI31 && (admitRV64I31RefEqPilot(m) || legacyGC.refEq))
+		s.mutableFuncrefGlobalClear = admitMutableFunctionGlobalClear(m)
+		s.mutableFuncrefGlobalSetSelf = admitMutableFunctionGlobalSetSelf(m)
+		s.mutableFuncrefGlobalCopy = admitMutableFunctionGlobalCopy(m)
+		s.mutableFuncrefGlobalMove = admitMutableFunctionGlobalMove(m)
+		s.mutableFuncrefGlobalBidirectionalCopy = admitMutableFunctionGlobalBidirectionalCopy(m)
+		s.mutableFuncrefGlobalLocalCopy = admitMutableFunctionGlobalLocalCopy(m)
+		s.mutableFuncrefGlobalLocalPublish = admitMutableFunctionGlobalLocalPublish(m)
+		s.mutableFuncrefGlobalLocalTransfer = admitMutableFunctionGlobalLocalTransfer(m)
+		s.mutableFuncrefGlobalLocalExport = admitMutableFunctionGlobalLocalExport(m)
+		s.mutableFuncrefGlobalLocalObserve = admitMutableFunctionGlobalLocalObserve(m)
+		s.mutableFuncrefGlobalLocalCall = admitMutableFunctionGlobalLocalCall(m)
+		s.publicReferenceStores = buildfeatures.ReferenceSignatures && s.publicReferences && (admitPublicPrimitiveReferenceModule(m, false) || admitPublicPrimitiveReferenceModule(m, true))
 	}
-	legacyI31 := buildfeatures.GC != 0 && legacyGC.i31Core
-	i31RefEq := gcRootedScalar || buildfeatures.GC != 0 && (admitRV64ImmediateReferenceModule(m) || legacyI31 && (admitRV64I31RefEqPilot(m) || legacyGC.refEq))
-	s.mutableFuncrefGlobalClear = admitMutableFunctionGlobalClear(m)
-	s.mutableFuncrefGlobalSetSelf = admitMutableFunctionGlobalSetSelf(m)
-	s.mutableFuncrefGlobalCopy = admitMutableFunctionGlobalCopy(m)
-	s.mutableFuncrefGlobalMove = admitMutableFunctionGlobalMove(m)
-	s.mutableFuncrefGlobalBidirectionalCopy = admitMutableFunctionGlobalBidirectionalCopy(m)
-	s.mutableFuncrefGlobalLocalCopy = admitMutableFunctionGlobalLocalCopy(m)
-	s.mutableFuncrefGlobalLocalPublish = admitMutableFunctionGlobalLocalPublish(m)
-	s.mutableFuncrefGlobalLocalTransfer = admitMutableFunctionGlobalLocalTransfer(m)
-	s.mutableFuncrefGlobalLocalExport = admitMutableFunctionGlobalLocalExport(m)
-	s.mutableFuncrefGlobalLocalObserve = admitMutableFunctionGlobalLocalObserve(m)
-	s.mutableFuncrefGlobalLocalCall = admitMutableFunctionGlobalLocalCall(m)
-	s.publicReferenceStores = buildfeatures.ReferenceSignatures && s.publicReferences && (admitPublicPrimitiveReferenceModule(m, false) || admitPublicPrimitiveReferenceModule(m, true))
 	s.importReferences = production && (importedTables || gcRootedScalar)
 	if production && gcRootedScalar {
 		// Rooted admission proves every compact reference global and every
@@ -281,7 +289,7 @@ func admitStatePolicy(m *wasm.Module, production, hostImports, publicExports, im
 		// the ordinary shared 64-bit global slot, not the funcref park bridge.
 		s.localMutableReferences = true
 	}
-	if production && publicExports && importedTables {
+	if !skipGCRefProbes && production && publicExports && importedTables {
 		mutableFunctionGlobals, err := admitLocalMutableFunctionGlobals(m)
 		if err != nil {
 			return s, err
@@ -290,7 +298,7 @@ func admitStatePolicy(m *wasm.Module, production, hostImports, publicExports, im
 	}
 	s.indexedMemories = production && publicExports
 	var tableErr error
-	s.ownedTable, tableErr = admitTableProfile(m, production, importedTables)
+	s.ownedTable, tableErr = admitTableProfileCore(m, production, importedTables, skipGCRefProbes)
 	s.elementCount = len(m.Elements)
 	if gcRootedScalar {
 		s.elementGCRef = make([]bool, len(m.Elements))
@@ -384,12 +392,12 @@ func admitStatePolicy(m *wasm.Module, production, hostImports, publicExports, im
 		return s, unsupported("state count bound")
 	}
 	importedGlobals := len(s.globals)
-	stateOnlyExternrefs := buildfeatures.ReferenceTypes != 0 && admitStateOnlyExternrefGlobals(m, production, publicExports)
+	stateOnlyExternrefs := !skipGCRefProbes && buildfeatures.ReferenceTypes != 0 && admitStateOnlyExternrefGlobals(m, production, publicExports)
 	var aggregateParser *rootedScalarReferenceInitializer
 	if gcRootedScalar {
 		aggregateParser = newRootedScalarReferenceInitializer(m)
 	}
-	immediate := buildfeatures.GC != 0 && production && publicExports && admitRV64ImmediateReferenceModule(m)
+	immediate := !skipGCRefProbes && buildfeatures.GC != 0 && production && publicExports && admitRV64ImmediateReferenceModule(m)
 	for i, g := range m.Globals {
 		if buildfeatures.ReferenceSignatures && production && publicExports && abstractCollectorNullInitializer(g) || immediate && immediateCollectorType(g.Type.Type) && immediateReferenceInitializer(g.Init, m) {
 			s.globals = append(s.globals, globalSpec{wide: true, reference: true, mutable: g.Type.Mutable, typ: g.Type.Type})
@@ -476,7 +484,7 @@ func admitStatePolicy(m *wasm.Module, production, hostImports, publicExports, im
 	}
 	for _, d := range m.Data {
 		if d.Mode.Kind == wasm.DataPassive {
-			s.passiveData = append(s.passiveData, append([]byte(nil), d.Init...))
+			s.passiveData = append(s.passiveData, d.Init)
 			continue
 		}
 		if s.memory == nil || d.Mode.Kind != wasm.DataActive || uint64(d.Mode.Mem) >= uint64(s.memoryCount) || !s.indexedMemories && d.Mode.Mem != 0 {
@@ -491,7 +499,7 @@ func admitStatePolicy(m *wasm.Module, production, hostImports, publicExports, im
 			return s, err
 		}
 		if d.Mode.Mem == 0 && !s.memories[0].Limits.Addr64 {
-			s.data = append(s.data, native.MemoryInitializer{Offset: uint32(off), Bytes: append([]byte(nil), d.Init...)})
+			s.data = append(s.data, native.MemoryInitializer{Offset: uint32(off), Bytes: d.Init})
 		}
 		s.passiveData = append(s.passiveData, nil)
 	}
@@ -742,13 +750,78 @@ func (f *integerEmitter) memoryAccessTypedAt(index uint32, offset uint64, size i
 		return
 	}
 	if store {
+		if size == 1 {
+			f.a.Sb(enc.X6, enc.X5, 0)
+			return
+		}
+		// Aligned fast path: single native Sh/Sw/Sd for naturally aligned stores;
+		// unaligned accesses fall back to the byte-by-byte store loop.
+		f.a.Andi(enc.X28, enc.X5, int32(size-1))
+		unaligned := f.a.Len()
+		f.a.Branch(enc.NE, enc.X28, enc.Zero, 0)
+		switch size {
+		case 2:
+			f.a.Sh(enc.X6, enc.X5, 0)
+		case 4:
+			f.a.Sw(enc.X6, enc.X5, 0)
+		case 8:
+			f.a.Sd(enc.X6, enc.X5, 0)
+		}
+		doneSite := f.a.Len()
+		f.a.Branch(enc.EQ, enc.Zero, enc.Zero, 0)
+		if err := f.a.PatchBranch(unaligned, f.a.Len()); err != nil {
+			f.err = err
+		}
 		for j := 0; j < size; j++ {
 			f.a.Sb(enc.X6, enc.X5, int32(j))
 			if j+1 < size {
 				f.a.Srli(enc.X6, enc.X6, 8)
 			}
 		}
+		if err := f.a.PatchBranch(doneSite, f.a.Len()); err != nil {
+			f.err = err
+		}
 		return
+	}
+	if size == 1 {
+		f.a.Lbu(enc.X5, enc.X5, 0)
+		if signed {
+			f.a.Slli(enc.X5, enc.X5, 56)
+			f.a.Srai(enc.X5, enc.X5, 56)
+			if !wide {
+				f.NormalizeI32(5)
+			}
+		}
+		return
+	}
+	// Aligned fast path: single native Lhu/Lw/Lwu/Ld for naturally aligned loads;
+	// unaligned accesses fall back to the byte-by-byte load loop.
+	f.a.Andi(enc.X28, enc.X5, int32(size-1))
+	unaligned := f.a.Len()
+	f.a.Branch(enc.NE, enc.X28, enc.Zero, 0)
+	switch size {
+	case 2:
+		f.a.Lhu(enc.X5, enc.X5, 0)
+		if signed {
+			f.a.Slli(enc.X5, enc.X5, 48)
+			f.a.Srai(enc.X5, enc.X5, 48)
+			if !wide {
+				f.NormalizeI32(5)
+			}
+		}
+	case 4:
+		if signed && wide {
+			f.a.Lw(enc.X5, enc.X5, 0)
+		} else {
+			f.a.Lwu(enc.X5, enc.X5, 0)
+		}
+	case 8:
+		f.a.Ld(enc.X5, enc.X5, 0)
+	}
+	doneSite := f.a.Len()
+	f.a.Branch(enc.EQ, enc.Zero, enc.Zero, 0)
+	if err := f.a.PatchBranch(unaligned, f.a.Len()); err != nil {
+		f.err = err
 	}
 	f.Constant(6, 0, true)
 	for j := 0; j < size; j++ {
@@ -766,6 +839,9 @@ func (f *integerEmitter) memoryAccessTypedAt(index uint32, offset uint64, size i
 	}
 	if !wide {
 		f.NormalizeI32(5)
+	}
+	if err := f.a.PatchBranch(doneSite, f.a.Len()); err != nil {
+		f.err = err
 	}
 }
 func (f *integerEmitter) memorySizeGrowTypedAt(index uint32, grow, address64 bool) {

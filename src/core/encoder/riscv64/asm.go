@@ -9,7 +9,10 @@
 // It does not allocate registers, publish executable memory, or implement Wasm.
 package riscv64
 
-import "fmt"
+import (
+	"encoding/binary"
+	"fmt"
+)
 
 // Reg is a physical integer register number; aliases never change its encoding.
 type Reg uint8
@@ -113,13 +116,36 @@ func (a *Asm) registers(regs ...Reg) bool {
 	return true
 }
 
+//go:noinline
+func (a *Asm) growWord() {
+	n := len(a.B)
+	newCap := cap(a.B) * 2
+	if newCap < n+4 {
+		newCap = n + 4
+	}
+	if newCap < 64 {
+		newCap = 64
+	}
+	b := make([]byte, n, newCap)
+	copy(b, a.B)
+	a.B = b
+}
+
 func (a *Asm) word(w uint32) {
-	if len(a.B)&3 != 0 {
+	n := len(a.B)
+	if n&3 != 0 {
 		a.fail("unaligned code buffer")
+		return
 	}
-	if a.err == nil {
-		a.B = append(a.B, byte(w), byte(w>>8), byte(w>>16), byte(w>>24))
+	if a.err != nil {
+		return
 	}
+	if cap(a.B)-n < 4 {
+		a.growWord()
+	}
+	b := a.B[:n+4]
+	binary.LittleEndian.PutUint32(b[n:], w)
+	a.B = b
 }
 
 func (a *Asm) r(op, f3, f7 uint32, dst, left, right Reg) {

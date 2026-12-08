@@ -372,22 +372,56 @@ func (a *Asm) Grow(n int) {
 	}
 }
 
-func (a *Asm) emit(bs ...byte) {
-	switch len(bs) {
-	case 1:
-		a.B = append(a.B, bs[0])
-	case 2:
-		a.B = append(a.B, bs[0], bs[1])
-	case 3:
-		a.B = append(a.B, bs[0], bs[1], bs[2])
-	case 4:
-		a.B = append(a.B, bs[0], bs[1], bs[2], bs[3])
-	default:
-		a.B = append(a.B, bs...)
+//go:noinline
+func (a *Asm) growEmit(need int) {
+	n := len(a.B)
+	newCap := cap(a.B) * 2
+	if newCap < n+need {
+		newCap = n + need
 	}
+	if newCap < 64 {
+		newCap = 64
+	}
+	b := make([]byte, n, newCap)
+	copy(b, a.B)
+	a.B = b
+}
+
+func (a *Asm) emit(bs ...byte) {
+	k := len(bs)
+	n := len(a.B)
+	if cap(a.B)-n < k {
+		a.growEmit(k)
+	}
+	b := a.B[:n+k]
+	switch k {
+	case 1:
+		b[n] = bs[0]
+	case 2:
+		b[n] = bs[0]
+		b[n+1] = bs[1]
+	case 3:
+		b[n] = bs[0]
+		b[n+1] = bs[1]
+		b[n+2] = bs[2]
+	case 4:
+		b[n] = bs[0]
+		b[n+1] = bs[1]
+		b[n+2] = bs[2]
+		b[n+3] = bs[3]
+	default:
+		copy(b[n:], bs)
+	}
+	a.B = b
 }
 func (a *Asm) imm32(v int32) {
-	a.B = append(a.B, byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
+	n := len(a.B)
+	if cap(a.B)-n < 4 {
+		a.growEmit(4)
+	}
+	b := a.B[:n+4]
+	binary.LittleEndian.PutUint32(b[n:], uint32(v))
+	a.B = b
 }
 func (a *Asm) Len() int                  { return len(a.B) }
 func (a *Asm) PatchU32(at int, v uint32) { binary.LittleEndian.PutUint32(a.B[at:], v) }

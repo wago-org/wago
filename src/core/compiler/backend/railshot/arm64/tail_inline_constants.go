@@ -63,12 +63,3 @@ func (f *fn) noteTailInlineDivConstant(value int64) {
 	h.loopIntConstTypes |= 1 << (2 * i)
 	h.loopIntConstCount++
 }
-func (f *fn) preloadTailInlineDivConstants() {
-	if f.makesCalls || f.scopedConstHints.loopIntConstCount == 0 {
-		return
-	}
-	h := funcHintView{funcHints: funcHints{flags: f.scopedConstHints.flags}, loopIntConst: f.scopedConstHints.loopIntConst, loopIntConstTypes: f.scopedConstHints.loopIntConstTypes, loopIntConstCount: f.scopedConstHints.loopIntConstCount}
-	before := f.iconstN
-	f.preloadLoopIntConsts(&h)
-	f.stats.peepN("tail-inline-div-const", int(f.iconstN-before))
-}

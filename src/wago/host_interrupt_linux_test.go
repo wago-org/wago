@@ -41,7 +41,7 @@ func TestPublicCompileOmitsCooperativeInterruptPolls(t *testing.T) {
 	}
 	t.Logf("spin module native code: poll-free=%d bytes cooperative=%d bytes", len(withoutPolls.Code), len(withPolls.Code))
 
-	public, err := Compile(nil, append([]byte(nil), raw...))
+	public, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), append([]byte(nil), raw...))
 	if err != nil {
 		t.Fatal(err)
 	}

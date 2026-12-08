@@ -16,6 +16,25 @@ import (
 
 var parallelStackOutlierSinkArm64 *encoder.CompiledModule
 
+func TestDeepControlThenOrdinaryFunctionArm64(t *testing.T) {
+	requireCompilerDiagnostics(t)
+	body := []byte{0} // no locals
+	for range 1200 {
+		body = append(body, 0x02, 0x40)
+	}
+	for range 1200 {
+		body = append(body, 0x0b)
+	}
+	body = append(body, 0x0b)
+	m := modFuncs(t, funcDef{body: body}, funcDef{body: []byte{0, 0x41, 7, 0x1a, 0x0b}}, funcDef{body: body}, funcDef{body: []byte{0, 0x0b}})
+	serial, stats := compileWorkerTestModuleArm64(t, m, 1)
+	if stats.Compile.ControlScratchDiscarded == 0 {
+		t.Fatal("deep function did not exercise control scratch release")
+	}
+	parallel, _ := compileWorkerTestModuleArm64(t, m, 4)
+	assertCompiledModuleEqualArm64(t, parallel, serial)
+}
+
 func BenchmarkRailshotCompileParallelStackOutliersArm64(b *testing.B) {
 	body := make([]byte, 1, 1+(64<<10)*3+1) // no locals
 	for range 64 << 10 {

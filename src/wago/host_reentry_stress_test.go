@@ -344,6 +344,10 @@ func TestNestedHostReentryRestorePropagatesCloseInterrupt(t *testing.T) {
 		restore()
 		t.Fatalf("nested trap after close = %v, want interrupted", got)
 	}
+	if err := in.c.ensureLazyCompiled(0); err != nil {
+		restore()
+		t.Fatal(err)
+	}
 	entry := in.base + uintptr(in.c.Entry[0])
 	callErr := in.callNativeSyncWithTrapContext(entry, nestedTrap, nil)
 	var trap *wruntime.TrapError

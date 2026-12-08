@@ -428,10 +428,11 @@ type fn struct {
 	pinned regMask
 
 	// Parallel XMM-register occupancy for float values (Phase 5).
-	fregUser [16]*elem
-	fpinned  regMask
-	fconsts  []floatConstReg
-	vconsts  []v128ConstReg // repeated v128.const values cached in reserved XMM regs
+	fregUser       [16]*elem
+	fpinned        regMask
+	fconsts        []floatConstReg
+	funcFConstBase int
+	vconsts        []v128ConstReg // repeated v128.const values cached in reserved XMM regs
 
 	maxSpill int // high-water number of operand spill slots used
 	// spillFloor reserves canonical destinations while pending values are
@@ -999,6 +1000,51 @@ func newScratchWithStackCap(stackCap int) *scratch {
 // The empty stack object remains available to diagnostics and worker teardown.
 func newCompileScratch(stackCap int) *scratch {
 	return &scratch{stack: &stack{}, stackCap: stackCap, asm: &amd64.Asm{}}
+}
+
+type compileScratchOwner struct {
+	scratch scratch
+	stack   stack
+	asm     amd64.Asm
+}
+
+var idleSerialCompileScratch atomic.Pointer[compileScratchOwner]
+
+func (o *compileScratchOwner) prepare(stackCap int) *scratch {
+	o.scratch.stack = &o.stack
+	o.scratch.asm = &o.asm
+	o.scratch.stackCap = stackCap
+	return &o.scratch
+}
+
+func takeSerialCompileScratch() *compileScratchOwner {
+	if owner := idleSerialCompileScratch.Swap(nil); owner != nil {
+		return owner
+	}
+	return new(compileScratchOwner)
+}
+
+func releaseSerialCompileScratch(owner *compileScratchOwner) {
+	if owner == nil {
+		return
+	}
+	closeOperandArena(owner.stack.arena)
+	const idleControlBufferBytes = 16 << 10
+	var frames []ctrlFrame
+	var merges []ctrlFrameMerge
+	if capacity := cap(owner.scratch.ctrl); capacity <= idleControlBufferBytes/int(unsafe.Sizeof(ctrlFrame{})) {
+		frames = owner.scratch.ctrl[:0]
+		clear(frames[:capacity])
+	}
+	if capacity := cap(owner.scratch.ctrlMerges); capacity <= idleControlBufferBytes/int(unsafe.Sizeof(ctrlFrameMerge{})) {
+		merges = owner.scratch.ctrlMerges[:0]
+		clear(merges[:capacity])
+	}
+	*owner = compileScratchOwner{scratch: scratch{
+		ctrl:       frames,
+		ctrlMerges: merges,
+	}}
+	idleSerialCompileScratch.CompareAndSwap(nil, owner)
 }
 
 func (sc *scratch) ensureTargetStack() {
@@ -2097,8 +2143,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		// Keep the serial compiler as a distinct fast path: one reusable scratch,
 		// no goroutines, channels, atomics, worker metadata, or intermediate arena.
 		expandedLowering := expandedStackLowering(opts, policy)
-		sc := newCompileScratch(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
-		defer func() { closeOperandArena(sc.stack.arena) }()
+		owner := takeSerialCompileScratch()
+		defer releaseSerialCompileScratch(owner)
+		sc := owner.prepare(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
 		sc.mappedOperands = shouldMapOperands(totalBody)
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints)
 		sc.amd64Features = opts.AMD64Features

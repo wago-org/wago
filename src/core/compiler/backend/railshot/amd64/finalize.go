@@ -177,7 +177,65 @@ func (f *fn) jumpTableBranchRelaxationLimit() int {
 	return min(limit, shared.MaxWideOffsetMapDeletions)
 }
 
+// threadJumpTables rewrites br_table jump-table delta entries that target pure
+// unconditional JMP (0xE9 rel32 / 0xEB rel8) trampolines so indirect JMP lands
+// directly at the final case target, eliminating the second branch on dispatch.
+func (f *fn) threadJumpTables() {
+	sc := f.scratchState()
+	if len(sc.jumpTableFragments) == 0 || sc.fragmentOverflow {
+		return
+	}
+	b := f.a.B
+	n := len(b)
+	inTable := func(off int) bool {
+		for _, frag := range sc.jumpTableFragments {
+			if off >= int(frag.start) && off < int(frag.end) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, frag := range sc.jumpTableFragments {
+		if frag.kind != jumpTableFragmentDeltas {
+			continue
+		}
+		start, end := int(frag.start), int(frag.end)
+		if start < 0 || end > n || start >= end || (end-start)&3 != 0 {
+			continue
+		}
+		for pos := start; pos+4 <= end; pos += 4 {
+			off := int(int32(binary.LittleEndian.Uint32(b[pos:])))
+			target := start + off
+			cur := target
+			for hop := 0; hop < 8 && cur >= 0 && cur < n && !inTable(cur); hop++ {
+				var next int
+				if b[cur] == 0xE9 && cur+5 <= n {
+					rel := int(int32(binary.LittleEndian.Uint32(b[cur+1:])))
+					next = cur + 5 + rel
+				} else if b[cur] == 0xEB && cur+2 <= n {
+					rel := int(int8(b[cur+1]))
+					next = cur + 2 + rel
+				} else {
+					break
+				}
+				if next < 0 || next >= n || next == cur || inTable(next) {
+					break
+				}
+				cur = next
+			}
+			if cur != target {
+				delta := int64(cur - start)
+				if delta >= -(1<<31) && delta < 1<<31 {
+					binary.LittleEndian.PutUint32(b[pos:], uint32(int32(delta)))
+					f.stats.peep("br-table-direct-target")
+				}
+			}
+		}
+	}
+}
+
 func (f *fn) finalizeNativeCode(internalOff int) (int, error) {
+	f.threadJumpTables()
 	if profileEnabled {
 		if err := f.collectProfileAdapterUnwind(); err != nil {
 			return 0, err

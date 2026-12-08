@@ -4,6 +4,7 @@ package arm64
 
 import (
 	"bytes"
+	"errors"
 	"slices"
 	"testing"
 
@@ -11,6 +12,93 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
+
+func TestPeepholeScanValidatesIndexedReuseArm64(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		indirect bool
+		adr      bool
+		branch   string
+		badEntry bool
+		noOpts   bool
+		opaque   bool
+		wantErr  bool
+	}{
+		{name: "straight-line"},
+		{name: "backward-branch", wantErr: true},
+		{name: "conditional-branch", branch: "cond", wantErr: true},
+		{name: "compare-branch", branch: "compare", wantErr: true},
+		{name: "test-branch", branch: "test", wantErr: true},
+		{name: "adr-target", adr: true, wantErr: true},
+		{name: "indirect-then-branch", indirect: true, wantErr: true},
+		{name: "internal-entry", badEntry: true, wantErr: true},
+		{name: "disabled-peepholes", noOpts: true, wantErr: true},
+		{name: "opaque-range", opaque: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &a64.Asm{DenseIdxDisp: true, ReuseIndexedBase: true}
+			a.LoadIdx(a64.X1, a64.X26, a64.X22, 8, 4, false, false)
+			access := a.Len()
+			a.LoadIdx(a64.X3, a64.X26, a64.X22, 0xa8, 8, false, true)
+			if a.IndexedReuseCount() != 1 {
+				t.Fatal("fixture failed to create indexed reuse")
+			}
+			if tc.indirect {
+				a.Br(a64.X1)
+			}
+			if tc.adr {
+				site := a.Adr(a64.X0)
+				if !a.PatchAdr(site, access) {
+					t.Fatal("ADR patch failed")
+				}
+			} else if tc.wantErr && !tc.badEntry {
+				switch tc.branch {
+				case "cond", "compare":
+					var site int
+					if tc.branch == "cond" {
+						site = a.Bcond(a64.CondEQ)
+					} else {
+						site = a.Cbz32(a64.X1)
+					}
+					if !a.PatchBranch19(site, access) {
+						t.Fatal("conditional branch patch failed")
+					}
+				case "test":
+					site := a.Len()
+					a.Nop()
+					words := (access - site) / 4
+					wrWord(a.B, site, 0x36000000|uint32(words&0x3fff)<<5)
+				default:
+					site := a.Branch()
+					if !a.PatchBranch26(site, access) {
+						t.Fatal("branch patch failed")
+					}
+				}
+			}
+			sc := &scratch{asm: a}
+			f := fn{a: a, sc: sc, policy: currentCodegenPolicy()}
+			if tc.noOpts {
+				f.policy = CodegenPolicy{}
+			}
+			if tc.opaque {
+				sc.reuseData = []reuseDataRange{{start: 0, end: 4}}
+			}
+			var entries []int
+			if tc.badEntry {
+				entries = []int{access}
+			}
+			want := f.validateIndexedReuse(entries...)
+			before := bytes.Clone(a.B)
+			got := f.finalizePeepholes(entries...)
+			if errors.Is(got, errIndexedReuseTarget) != tc.wantErr || (got != nil) != (want != nil) {
+				t.Fatalf("fused validation = %v; old validation = %v", got, want)
+			}
+			if tc.wantErr && !bytes.Equal(a.B, before) {
+				t.Fatal("failed validation modified native code")
+			}
+		})
+	}
+}
 
 func TestFinalizerRejectsFragmentOffsetOverflowArm64(t *testing.T) {
 	before := nativeFinalizerEnabled

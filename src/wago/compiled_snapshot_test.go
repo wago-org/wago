@@ -278,7 +278,10 @@ func BenchmarkCompiledSnapshotCopy(b *testing.B) {
 }
 
 func TestHandBuiltCompiledConcurrentFirstUse(t *testing.T) {
-	owner := MustCompile(benchAddOneModule())
+	owner, err := Compile(NewRuntimeConfig().WithLazyCompilation(false), benchAddOneModule())
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer owner.Close()
 	c := *owner
 	c.codeCache, c.validateMemo = nil, nil

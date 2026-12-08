@@ -19,10 +19,6 @@ type coldLoopPair struct {
 	save, sum, assign int
 }
 
-func coldLoopMove64(word uint32) (Reg, Reg, bool) {
-	return Reg(word & 31), Reg(word >> 16 & 31), word&0xffe0ffe0 == 0xaa0003e0
-}
-
 func (f *fn) findColdLoopPair(words []uint32, exit int) (coldLoopPair, bool) {
 	var empty coldLoopPair
 	for save := exit + 1; save+2 < len(words); save++ {

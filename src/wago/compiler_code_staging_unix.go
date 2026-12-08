@@ -9,7 +9,11 @@
 
 package wago
 
-import coreruntime "github.com/wago-org/wago/src/core/runtime"
+import (
+	"errors"
+	coreruntime "github.com/wago-org/wago/src/core/runtime"
+	"os"
+)
 
 // wago_tinygo_finalizers is for TinyGo SDKs that implement SetFinalizer for
 // the block-based collectors. Compiled.Close is optional, so deferred native
@@ -18,22 +22,42 @@ const compilerCodeStaging = true
 
 type compilerCodeStage struct {
 	codeStaging []byte
+	stagingFile *os.File
 }
 
 func (c *Compiled) retainCodeStaging(mapping []byte) {
 	c.ensureCompileIndexes().codeStaging = mapping
 }
 
+func (c *Compiled) retainCodeStagingFile(file *os.File) {
+	c.ensureCompileIndexes().stagingFile = file
+}
+
+func (c *Compiled) stagingCodeFile() *os.File {
+	if indexes := c.loadCompileIndexes(); indexes != nil {
+		return indexes.stagingFile
+	}
+	return nil
+}
+
 func (c *Compiled) releaseCodeStagingLocked() error {
 	indexes := c.loadCompileIndexes()
-	if indexes == nil || indexes.codeStaging == nil {
+	if indexes == nil {
 		return nil
 	}
-	if err := coreruntime.Unmap(indexes.codeStaging); err != nil {
-		return err
+	var err error
+	if indexes.codeStaging != nil {
+		if e := coreruntime.Unmap(indexes.codeStaging); e != nil {
+			err = errors.Join(err, e)
+		} else {
+			indexes.codeStaging = nil
+		}
 	}
-	indexes.codeStaging = nil
-	return nil
+	if indexes.stagingFile != nil {
+		err = errors.Join(err, indexes.stagingFile.Close())
+		indexes.stagingFile = nil
+	}
+	return err
 }
 
 func (c *Compiled) stagingCodeMapping() []byte {

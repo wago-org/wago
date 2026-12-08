@@ -32,6 +32,12 @@ func preferSmallStackPages(mem []byte) {
 	}
 }
 
+func preferSmallCodePages(mem []byte) {
+	if len(mem) >= linuxPMDPageBytes {
+		preferBasePages(mem)
+	}
+}
+
 func preferBasePages(mem []byte) {
 	if syscall.Getpagesize() != 4096 {
 		return

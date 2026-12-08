@@ -162,9 +162,11 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 		}
 		return dest
 	}
+	op := node.deferredOp()
+	comm := op.commutative()
 	// Integer subtraction from zero is modular negation. Reuse the operand's
 	// owned register, copying borrowed locals through ordinary materialization.
-	if dest == regNone && node.deferredOp() == opSub && left.isValue() &&
+	if dest == regNone && op == opSub && left.isValue() &&
 		left.st.kind == stConst && left.st.cval == 0 {
 		r := f.materialize(right)
 		f.a.Neg(r, w)
@@ -195,7 +197,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	// their expression evaluation in bytecode order: commuting a deferred tree
 	// can extend a local read across an interval eviction and observe a reused
 	// register. The ordinary allocator has no such position-based ownership.
-	if len(f.intervalReg) == 0 && node.deferredOp().commutative() && left.isDeferred() &&
+	if len(f.intervalReg) == 0 && comm && left.isDeferred() &&
 		f.s.treeRegisterNeed(left) > f.s.treeRegisterNeed(right) &&
 		f.s.treeReorderSafe(left) && f.s.treeReorderSafe(right) {
 		f.stats.peep("tree-order-candidate")
@@ -211,7 +213,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	// owned-register right accumulates into that register and folds the memory as an
 	// r/m operand — `add rr,[m]` — instead of loading [m] into dest then adding rr
 	// (the mirror of the memory-on-the-right case already folded by applyALU).
-	if node.deferredOp().commutative() && left.isValue() {
+	if comm && left.isValue() {
 		swapConst := left.st.kind == stConst && !(right.isValue() && right.st.kind == stConst)
 		swapMem := commuteMemLeftEnabled && right.isValue() && right.st.kind == stReg &&
 			(left.st.kind == stSlot || left.st.kind == stLocalRef || left.st.kind == stMemRef)
@@ -226,7 +228,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	// Scaled-index fusion: add(x, shl(y, k∈1..3)) → `lea dest,[x + y*2ᵏ]` — one
 	// instruction replacing shl+add. The common AssemblyScript array-address
 	// shape (`base + (i << log2size)`).
-	if node.deferredOp() == opAdd {
+	if op == opAdd {
 		if r := f.tryLeaScaledAdd(node, left, right, dest); r != regNone {
 			return r
 		}
@@ -235,7 +237,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	// Strength-reduce x * {3,5,9} to a single LEA `[x + x*{2,4,8}]` (base == index
 	// == x), replacing an IMUL by a small constant. The multiplier sits on the
 	// right after the commutative swap above.
-	if node.deferredOp() == opMul {
+	if op == opMul {
 		if r := f.tryLeaMul(node, left, right, dest); r != regNone {
 			return r
 		}
@@ -258,7 +260,7 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	// may claim one of those directly even while it is occupied.
 	fixedDest := dest == RAX || dest == RDX || dest == RCX
 	fixedDestSafe := f.s.fixedSelfUpdateAccumulatorSafe(dest, left, f.opt(optCommuteFixedSelfUpdate))
-	commuteSelfUpdate := node.deferredOp().commutative() && dest != regNone && fixedDestSafe &&
+	commuteSelfUpdate := comm && dest != regNone && fixedDestSafe &&
 		right.isValue() &&
 		(right.st.kind == stReg || right.st.kind == stLocalReg || right.st.kind == stGlobReg) &&
 		right.st.reg == dest
@@ -274,13 +276,13 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 		if left.isDeferred() {
 			f.condense(left, regNone)
 		}
-		if node.deferredOp() == opMul {
+		if op == opMul {
 			f.applyMul(dest, left, w)
 		} else {
 			if regallocCheckEnabled {
 				checkNativeSourceALUBefore(f, node, right, left)
 			}
-			f.applyALU(aluTable[node.deferredOp()], dest, left, w)
+			f.applyALU(aluTable[op], dest, left, w)
 			if regallocCheckEnabled {
 				checkNativeSourceALUAfter(f)
 			}

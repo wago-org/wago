@@ -280,6 +280,35 @@ func TestCsetLineageSequentialBooleanConsumers(t *testing.T) {
 	}
 }
 
+func TestCsetLineageBoundedTailMatchesFullScan(t *testing.T) {
+	for _, flagConsumer := range []bool{false, true} {
+		a, _, set, first, sel := csetLineageFixture(true, false, true, true, Cond(3), condE)
+		tail := append([]byte(nil), a.B[sel+4:]...)
+		a.B = a.B[:sel+4]
+		second := a.Len()
+		a.CmpImm32(X9, 0)
+		a.Csel(X2, X2, X1, condNE, true)
+		if flagConsumer {
+			a.Bcond(condE)
+		}
+		for range 80 {
+			a.Nop()
+		}
+		a.B = append(a.B, tail...)
+		full := append([]byte(nil), a.B...)
+		bounded := append([]byte(nil), a.B...)
+		f := fn{policy: currentCodegenPolicy()}
+		f.foldCsetLineage(full, len(full), set, nil)
+		f.foldCsetLineageUntil(bounded, len(bounded), set, second, nil)
+		if !bytes.Equal(full, bounded) {
+			t.Fatalf("bounded tail changed output, flag consumer=%t", flagConsumer)
+		}
+		if rdWord(bounded, first) != nopWord {
+			t.Fatal("first candidate was not considered")
+		}
+	}
+}
+
 func TestCsetLineageBoundedStartMatchesFullScan(t *testing.T) {
 	old := csetLineageEnabled
 	csetLineageEnabled = true

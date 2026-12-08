@@ -129,6 +129,26 @@ func TestRegallocDeferredLoadAddressObserverScopes(t *testing.T) {
 	f.a.MovImm64(X12, 0)
 }
 
+func TestRegallocMemoryTrackingPreservesSourceProof(t *testing.T) {
+	f, load := deferredAddressFunction(t, false, -1)
+	load.st.meta &^= memBoundsProvenMeta
+	if got := load.st.sourceMemoryAccess().Effects; got&shared.SourceMayTrap == 0 {
+		t.Fatalf("unproved load effects=%#x", got)
+	}
+	f.checkConsumeMemRef(load)
+	f.checkTrackMemRef(load)
+	if got := load.st.sourceMemoryAccess().Effects; got&shared.SourceMayTrap == 0 {
+		t.Fatalf("checker made unproved load nontrapping: %#x", got)
+	}
+	load.st.markMemBoundsProven()
+	f.checkConsumeMemRef(load)
+	if got := load.st.sourceMemoryAccess().Effects; got != shared.SourceMemoryRead {
+		t.Fatalf("checker removed bounds proof: %#x", got)
+	}
+	f.checkTrackMemRef(load)
+	requireAllocationFailure(t, "deferred load address", func() { f.a.MovImm64(X12, 0) })
+}
+
 // This is the instruction ordering from an unprotected destination hint:
 // the left sink overwrites the still-pending right load's address.
 func TestRegallocDeferredLoadAddressHintedSink(t *testing.T) {

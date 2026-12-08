@@ -31,7 +31,7 @@ func TestMappedWorkerOutputParityArm64(t *testing.T) {
 	)
 	// This input exceeds the mapped-output threshold in TinyGo with four
 	// workers. Standard Go exercises the same function layout on the heap.
-	serial, err := NewRuntimeConfig().WithFunctionWorkers(1).Compile(source)
+	serial, err := NewRuntimeConfig().WithFunctionWorkers(1).WithLazyCompilation(false).Compile(source)
 	if err != nil {
 		t.Fatal(err)
 	}

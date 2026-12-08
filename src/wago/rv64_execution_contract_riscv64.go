@@ -55,6 +55,9 @@ func rv64SourceFrameOwnership(c *Compiled) bool {
 		len(c.code) > 1<<31-1 || roots != nil && len(c.Entry) > railshot.MaxModuleFunctions {
 		return false
 	}
+	if c.lazyState() != nil && len(c.code) == 0 && roots == nil && c.nativeGCABIRequirement() == 0 {
+		return functionCodeForImage
+	}
 	if len(c.Entry) == 0 {
 		if len(c.code) != 0 {
 			return false
@@ -173,14 +176,18 @@ func rv64DirectIntegerAdapter(c *Compiled, i int) bool {
 			}
 		}
 	}
-	end := len(c.code)
-	if i+1 < len(c.Entry) {
+	code := c.code
+	if lazy := c.lazyState(); lazy != nil {
+		code, _ = lazy.publishedSpan()
+	}
+	end := len(code)
+	if c.lazyState() == nil && i+1 < len(c.Entry) {
 		end = c.Entry[i+1]
 	}
-	if end < 0 || end > len(c.code) {
+	if end < 0 || end > len(code) {
 		return false
 	}
-	return railshot.NativeDirectIntegerEntry(c.code[:end], internalEntryOffset(c.InternalEntry[i]), c.Entry[i], len(sig.Params), len(sig.Results))
+	return railshot.NativeDirectIntegerEntry(code[:end], internalEntryOffset(c.InternalEntry[i]), c.Entry[i], len(sig.Params), len(sig.Results))
 }
 
 func rv64DirectIntegerMarkerShape(entry int, adapter bool) bool {
