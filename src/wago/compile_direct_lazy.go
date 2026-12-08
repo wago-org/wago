@@ -367,18 +367,18 @@ func compileDirectLazy(
 	}
 
 	lazyState.trimAfterMetadata(m)
-	installRV64StorageFreeProof(c, m)
-	if err := installRV64SourceExecutionContract(c); err != nil {
-		return nil, true, wrapContextError("compile", err)
-	}
-	installCompilerCompiledFinalizer(c)
-	keepLazy = true
 	if guardPageBuilt && cfg.boundsChecks == BoundsChecksSignalsBased {
 		c.codeCache.flags |= compiledCacheGuardMemory
 	}
 	if buildfeatures.TailCall != 0 && features.TailCalls || features.TypedTailCalls {
 		c.codeCache.stagedFeatures |= CoreFeatureTailCall
 	}
+	installRV64StorageFreeProof(c, m)
+	if err := installRV64SourceExecutionContract(c); err != nil {
+		return nil, true, wrapContextError("compile", err)
+	}
+	installCompilerCompiledFinalizer(c)
+	keepLazy = true
 	m.DropPostMetadataRetainedData()
 	lazyState.compactCode(wasmBytes)
 	published, err := publishCompilerCompiled(c)
