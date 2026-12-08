@@ -870,6 +870,9 @@ func TestInertOversizedTable32DeclarationKeepsExactMaxAndMinimumStorage(t *testi
 		t.Fatalf("Instantiate: %v", err)
 	}
 	defer in.Close()
+	if err := in.ensureMaterialized(); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
 	if got := len(in.tableDescriptor(0)); got != 8 {
 		t.Fatalf("inert table32 descriptor bytes = %d, want 8", got)
 	}

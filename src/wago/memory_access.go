@@ -51,6 +51,9 @@ func (in *Instance) memPtr(offset uint32, size int) (unsafe.Pointer, bool) {
 // Callers must hold an invocation lease or be executing inside a host callback
 // whose outer invocation owns one.
 func (in *Instance) mem() []byte {
+	if in.hasLazyBacking() {
+		_ = in.ensureMaterialized()
+	}
 	if in.c.threadedMemory0() && in.memory != nil {
 		return in.memory.hostBytes()
 	}

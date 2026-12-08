@@ -223,9 +223,6 @@ func instantiateCoreWithModuleLease(c, mappingOwner *Compiled, opts InstantiateO
 			return nil, wrapContextError("instantiate: synchronous host protocol", err)
 		}
 	}
-	if err := mappingOwner.prepareCodeMapping(); err != nil {
-		return nil, wrapContextError("wago: instantiate: map code", err)
-	}
 	var err error
 	c, err = c.freezeExecution(opts.MaxCompiledMetadataBytes)
 	if err != nil {
@@ -235,12 +232,21 @@ func instantiateCoreWithModuleLease(c, mappingOwner *Compiled, opts InstantiateO
 	// Bare launchers supply no storage bindings. Keep platform admission and
 	// code mapping ahead of the existing missing-binding diagnostic.
 	if buildfeatures.StandaloneUnboundStorageDiagnostic != "" {
+		if err := mappingOwner.prepareCodeMapping(); err != nil {
+			return nil, wrapContextError("wago: instantiate: map code", err)
+		}
 		return nil, errors.New(buildfeatures.StandaloneUnboundStorageDiagnostic)
 	}
 	if moduleImportsBuilt && buildfeatures.StandaloneUnboundTagImport == "" {
 		if err := c.preflightImportBindings(imports); err != nil {
 			return nil, err
 		}
+	}
+	if inst, ok, err := b.tryLazyInstantiate(mappingOwner); ok || err != nil {
+		return inst, err
+	}
+	if err := mappingOwner.prepareCodeMapping(); err != nil {
+		return nil, wrapContextError("wago: instantiate: map code", err)
 	}
 	return b.instantiate(mappingOwner)
 }
@@ -451,6 +457,10 @@ func (b *instanceBuilder) instantiate(mappingOwner *Compiled) (result *Instance,
 }
 
 func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup *instanceConstructionCleanup) (result *Instance, err error) {
+	return b.instantiateWithCleanupTarget(mappingOwner, cleanup, nil)
+}
+
+func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, cleanup *instanceConstructionCleanup, target *Instance) (result *Instance, err error) {
 	if err := b.validateCompiled(); err != nil {
 		return nil, err
 	}
@@ -763,7 +773,12 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 			return nil, err
 		}
 	}
-	base, err := mappingOwner.acquireCode()
+	var base uintptr
+	if target != nil {
+		base, err = mappingOwner.materializeCodeRef()
+	} else {
+		base, err = mappingOwner.acquireCode()
+	}
 	if err != nil {
 		if arenaForImage {
 			cleanup.run(func() { runtime.ReleaseArena(ar) })
@@ -772,7 +787,9 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 	}
 	if c.isLazy() {
 		if err := c.ensureLazyInitFuncs(); err != nil {
-			c.releaseCode()
+			if target == nil {
+				c.releaseCode()
+			}
 			if arenaForImage {
 				cleanup.run(func() { runtime.ReleaseArena(ar) })
 			}
@@ -791,7 +808,9 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 		if hostFunctionImportsBuilt && thunkMem != nil {
 			cleanup.run(func() { _ = c.releaseOwnedCodeMapping(thunkMem) })
 		}
-		cleanup.run(c.releaseCode)
+		if target == nil {
+			cleanup.run(c.releaseCode)
+		}
 		if exceptionTagsForImage {
 			cleanup.run(func() { releaseNativeExceptionTags(c, nativeTagIDs) })
 		}
@@ -1927,13 +1946,39 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 		finishMemoryContext(initErr == nil)
 		finishMemoryContext = nil
 	}
-	in := &Instance{
-		c: c, eng: eng, jm: jm, memory: memObj, ownsMem: ownsMem, ar: ar, base: base, hostEvents: hostEvents, imports: imports, hostLog: hostLog, syncMode: syncMode, ctrl: ctrl, syncHosts: syncHosts, globals: globals, globalCells: globalCells, tableDescPtr: tableDescPtr, tableDescLen: len(tableDesc), funcRefDescs: funcRefDescs, passiveDataDesc: passiveDataDesc, thunkMem: thunkMem, gc: collector,
-		instanceCollectorMetadata: newInstanceCollectorMetadata(gcTypeMap, gcNativeView),
-		serArgs:                   serArgs, results: results, trap: trap, rt: opts.runtime,
-		nativeContext:      nativeContextPtr,
-		threadedMemoryZero: c.threadedMemory0(),
-		moduleIdentity:     opts.moduleIdentity,
+	var in *Instance
+	if target != nil {
+		in = target
+		in.eng = eng
+		in.jm = jm
+		in.memory = memObj
+		in.ownsMem = ownsMem
+		in.ar = ar
+		in.base = base
+		in.hostEvents = hostEvents
+		in.hostLog = hostLog
+		in.ctrl = ctrl
+		in.syncHosts = syncHosts
+		in.globals = globals
+		in.globalCells = globalCells
+		in.tableDescPtr = tableDescPtr
+		in.tableDescLen = len(tableDesc)
+		in.funcRefDescs = funcRefDescs
+		in.passiveDataDesc = passiveDataDesc
+		in.thunkMem = thunkMem
+		in.serArgs = serArgs
+		in.results = results
+		in.trap = trap
+		in.nativeContext = nativeContextPtr
+	} else {
+		in = &Instance{
+			c: c, eng: eng, jm: jm, memory: memObj, ownsMem: ownsMem, ar: ar, base: base, hostEvents: hostEvents, imports: imports, hostLog: hostLog, syncMode: syncMode, ctrl: ctrl, syncHosts: syncHosts, globals: globals, globalCells: globalCells, tableDescPtr: tableDescPtr, tableDescLen: len(tableDesc), funcRefDescs: funcRefDescs, passiveDataDesc: passiveDataDesc, thunkMem: thunkMem, gc: collector,
+			instanceCollectorMetadata: newInstanceCollectorMetadata(gcTypeMap, gcNativeView),
+			serArgs:                   serArgs, results: results, trap: trap, rt: opts.runtime,
+			nativeContext:      nativeContextPtr,
+			threadedMemoryZero: c.threadedMemory0(),
+			moduleIdentity:     opts.moduleIdentity,
+		}
 	}
 	if guardedGrowthForImage && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && c.boundsMode == BoundsChecksSignalsBased && c.HasMemory && !c.threadedMemory0() && c.MemMaxPages > c.MemMinPages {
 		in.guardCommitPages = c.MemMinPages + 1
@@ -1998,13 +2043,15 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 	// calls take the domain lock, but native allocation fast paths also mutate the
 	// collector and cannot safely overlap another tenant. Private collectors may
 	// retain instance-local execution.
-	if !collectorShared && c.allowsIndependentInstanceExecution(imports, independentInstances) {
+	if target == nil && !collectorShared && c.allowsIndependentInstanceExecution(imports, independentInstances) {
 		in.executionFlags.Store(executionFlagIndependent)
 	}
 	if sharedMemoryRuntimeBuilt {
 		in.prepareThreadedExecution(threadedControl, collectorShared)
 	}
-	b.registeredInstance = in
+	if target == nil {
+		b.registeredInstance = in
+	}
 	if foreignHostControlForImage && syncHostControlForImage && in.syncMode {
 		if err := registerHostControl(in); err != nil {
 			return nil, wrapContextError("instantiate: register host control frame", err)
@@ -2086,6 +2133,21 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 			cfg := *opts.pluginGC
 			state.gcConfig = &cfg
 		}
+	}
+	if target != nil {
+		if initErr != nil {
+			target.jm, target.memory, target.ar, target.eng, target.base = nil, nil, nil, nil, 0
+			return nil, initErr
+		}
+		if referenceStoreForImage && opts.store != nil && in.refStore == nil {
+			if err := opts.store.registerInstance(in); err != nil {
+				target.jm, target.memory, target.ar, target.eng, target.base = nil, nil, nil, nil, 0
+				return nil, err
+			}
+			in.refStore = opts.store
+		}
+		b.success = true
+		return in, nil
 	}
 	// Native start execution, including an RV64 native imported start, may carry
 	// a raw legacy panic(nil) through the native host bridge. Both profiling and

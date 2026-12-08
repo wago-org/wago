@@ -615,11 +615,76 @@ func publishCompilerCompiled(c *Compiled) (*Compiled, error) {
 	if err != nil {
 		return nil, joinPrimary(err, published.Close())
 	}
+	if memo := published.loadValidateMemo(); memo != nil {
+		memo.compilerTrusted = true
+		published.computeFastLazyEligibility(memo, snapshot)
+	}
 	if snapshot.compactData != nil && snapshot.compactData.arena != nil && indexes != nil && indexes.pendingFinalizer != nil {
 		indexes.pendingFinalizer = nil
 		goruntime.SetFinalizer(published, finalizeCompiled)
 	}
 	return published, nil
+}
+
+func (c *Compiled) retainCodeRef() error {
+	c.ensureCodeCache()
+	cc := c.codeCache
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if cc.closed {
+		return fmt.Errorf("compiled module is closed")
+	}
+	cc.refs++
+	return nil
+}
+
+func (c *Compiled) hasMappedCode() bool {
+	cc := c.loadCodeCache()
+	if cc == nil {
+		return false
+	}
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	return cc.mem != nil && cc.sealed
+}
+
+func (c *Compiled) materializeCodeRef() (uintptr, error) {
+	c.ensureCodeCache()
+	cc := c.codeCache
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if lazy := c.lazyState(); lazy != nil {
+		if cc.base == 0 {
+			base, err := lazy.reserveBase()
+			if err != nil {
+				return 0, err
+			}
+			cc.base = base
+			cc.sealed = true
+		}
+		return cc.base, nil
+	}
+	if functionCodeForImage {
+		if err := c.releaseFailedPublicationMappingsLocked(); err != nil {
+			return 0, fmt.Errorf("release failed executable mappings: %w", err)
+		}
+	}
+	if err := c.mapCodeLocked(); err != nil {
+		return 0, err
+	}
+	if !functionCodeForImage || cc.mem == nil && c.hasNoFunctionCode() {
+		return 0, nil
+	}
+	if !cc.sealed {
+		if err := c.sealCode(cc.mem); err != nil {
+			cc.closed, cc.base = true, 0
+			c.clearCodeViewsLocked()
+			return 0, err
+		}
+		cc.sealed = true
+		c.registerProfileCodeLocked()
+	}
+	return cc.base, nil
 }
 
 func (c *Compiled) acquireCode() (uintptr, error) {
@@ -856,7 +921,6 @@ func (c *Compiled) Close() error {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	cc.closed = true
-	c.code = nil
 	if indexes := c.loadCompileIndexes(); indexes != nil && indexes.pendingFinalizer != nil {
 		indexes.pendingFinalizer = nil
 	} else {
@@ -865,6 +929,7 @@ func (c *Compiled) Close() error {
 	if cc.refs != 0 {
 		return nil
 	}
+	c.code = nil
 	c.clearCodeViewsLocked()
 	if c.validateMemo != nil {
 		c.validateMemo.structuralCallIdentities.Store(nil)

@@ -30,6 +30,9 @@ func TestCompiledStructuralCallIdentityCacheLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := in.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
 	if compiled.validateMemo.structuralCallIdentities.Load() != structuralCallIdentitySeenSentinel {
 		t.Fatal("structural identity cache built for one-shot instantiation")
 	}
@@ -38,6 +41,9 @@ func TestCompiledStructuralCallIdentityCacheLifecycle(t *testing.T) {
 	}
 	in, err = rt.Instantiate(context.Background(), module)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := in.ensureMaterialized(); err != nil {
 		t.Fatal(err)
 	}
 	got, ok := compiled.cachedStructuralCallIdentity(0)
@@ -180,7 +186,15 @@ func TestRuntimeRejectsForcedHashEqualDistinctNativeTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer in.Close()
-	if _, err := rt.Instantiate(context.Background(), second); err == nil || !strings.Contains(err.Error(), "collides with a distinct store type") {
+	if err := in.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
+	in2, err := rt.Instantiate(context.Background(), second)
+	if err == nil {
+		err = in2.ensureMaterialized()
+		_ = in2.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "collides with a distinct store type") {
 		t.Fatalf("forced collision instantiate error = %v", err)
 	}
 }

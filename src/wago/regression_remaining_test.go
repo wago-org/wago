@@ -50,6 +50,9 @@ func TestRuntimeRegressionPortReusedMemoryIsZeroed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer second.Close()
+	if err := second.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
 	if second.jm != reused {
 		t.Fatalf("JobMemory cache did not reuse the dirtied mapping: first=%p second=%p", reused, second.jm)
 	}
@@ -86,6 +89,9 @@ func TestRuntimeRegressionPortReusedFuncrefTableIsZeroed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer second.Close()
+	if err := second.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
 	if second.ar != reused {
 		t.Fatalf("arena cache did not reuse the dirtied table arena: first=%p second=%p", reused, second.ar)
 	}
@@ -189,6 +195,10 @@ func TestRuntimeRegressionPortMemoryReuseKeepsBounds(t *testing.T) {
 		in, err := Instantiate(oobCode)
 		if err != nil {
 			t.Fatalf("iteration %d instantiate bounds module: %v", i, err)
+		}
+		if err := in.ensureMaterialized(); err != nil {
+			_ = in.Close()
+			t.Fatalf("iteration %d materialize bounds module: %v", i, err)
 		}
 		if in.jm != grown.memory {
 			_ = in.Close()
