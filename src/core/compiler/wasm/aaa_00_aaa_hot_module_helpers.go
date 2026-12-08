@@ -8,8 +8,8 @@
 package wasm
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
+	sha256 "github.com/wago-org/wago/internal/sha256lite"
 )
 
 // invalidateTypeAnalysisCaches starts a fresh validation view. Modules are

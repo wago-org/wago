@@ -13,6 +13,7 @@ import (
 
 func simdOpEffect(kind InstrKind) simdEffect {
 	if buildfeatures.SIMD != 0 {
+		ensureSIMDEffects()
 		if index := kind - InstrV128Load; index < InstrKind(len(simdEffects)) {
 			return simdEffects[index]
 		}

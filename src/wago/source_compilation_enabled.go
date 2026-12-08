@@ -26,7 +26,43 @@ import (
 	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 )
 
-func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []byte, features frontend.Features, instructions pluginInstructions) (*Compiled, error) {
+func compileWithValidatedModuleFull(
+	cfg *RuntimeConfig,
+	wasmBytes []byte,
+	m *wasm.Module,
+	validationAnalysis *wasm.ValidatedModuleAnalysis,
+	requirements *moduleRequirements,
+	features frontend.Features,
+	validationFeatures wasm.ValidationFeatures,
+	workers int,
+	instructions pluginInstructions,
+) (*Compiled, error) {
+	if cfg != nil && cfg.optimizations == nil {
+		cp := *cfg
+		cp.initializeOptimizationDefaults()
+		cfg = &cp
+	}
+	validationLimits := wasm.ValidationLimits{MaxFunctionLocals: cfg.maxFunctionLocals, MaxMemoriesPerModule: cfg.maxMemoriesPerModule}
+	usePrivateGCView := wasmGCBuilt && goruntime.GOARCH == "amd64" && goruntime.GOOS == "linux" &&
+		cfg.codeProfile == nil && !hasPluginInstructions(instructions) && len(m.BranchHints) == 0 &&
+		os.Getenv("WAGO_AMD64_NO_GC_CARRIER_ELISION") != "1" && gcOptionMayContainCarrier(m)
+	if usePrivateGCView {
+		for _, custom := range m.Customs {
+			if custom.Name == "metadata.code.branch_hint" {
+				usePrivateGCView = false
+				break
+			}
+		}
+	}
+	return compileWithValidatedModuleInner(cfg, wasmBytes, m, *validationAnalysis, *requirements, features, validationFeatures, validationLimits, workers, instructions, usePrivateGCView, nil, wasmBytes)
+}
+
+func compileWithFrontendFeaturesAndInstructionsFull(cfg *RuntimeConfig, wasmBytes []byte, features frontend.Features, instructions pluginInstructions) (*Compiled, error) {
+	if cfg != nil && cfg.optimizations == nil {
+		cp := *cfg
+		cp.initializeOptimizationDefaults()
+		cfg = &cp
+	}
 	railshotConfigureFrontendTable64(&features)
 	if cfg.maxModuleBytes != 0 && uint64(len(wasmBytes)) > cfg.maxModuleBytes {
 		return nil, &wruntime.ResourceLimitError{
@@ -107,6 +143,25 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 			return nil, err
 		}
 	}
+	return compileWithValidatedModuleInner(cfg, wasmBytes, m, validationAnalysis, requirements, features, validationFeatures, validationLimits, workers, instructions, usePrivateGCView, staged, source)
+}
+
+func compileWithValidatedModuleInner(
+	cfg *RuntimeConfig,
+	wasmBytes []byte,
+	m *wasm.Module,
+	validationAnalysis wasm.ValidatedModuleAnalysis,
+	requirements moduleRequirements,
+	features frontend.Features,
+	validationFeatures wasm.ValidationFeatures,
+	validationLimits wasm.ValidationLimits,
+	workers int,
+	instructions pluginInstructions,
+	usePrivateGCView bool,
+	staged *wruntime.Arena,
+	source []byte,
+) (*Compiled, error) {
+	var err error
 	requiredByModule := requirements.features
 	if err := railshotAdmitSource(wasmBytes, m, requiredByModule); err != nil {
 		return nil, wrapContextError("compile", err)
@@ -545,7 +600,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	useLazy := lazyCompilationEligible(
 		cfg, m, &validationAnalysis, requiredByModule, len(customInstructions),
 		exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers,
-	)
+	) && (boundsMode != BoundsChecksSignalsBased || validationAnalysis.Flags()&wasm.ValidatedFuncUsesMemoryGrow == 0)
 	var hostSegmentProofs *shared.HostSegmentProofs
 	if !useLazy && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && importedFuncs > 0 && importedFuncs <= 64 && len(m.Code) != 0 {
 		hostSegmentProofs = railshotHostSegmentProofs(m, &compileOptions)
@@ -931,7 +986,6 @@ func lazyCompilationEligible(
 	return true
 }
 
-//go:noinline
 func compileValidatedModuleEager(m *wasm.Module, options railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, features wasm.ValidationFeatures) (*railshotCompiledModule, error) {
 	return railshotCompileValidatedModuleWith(m, options, analysis, features)
 }

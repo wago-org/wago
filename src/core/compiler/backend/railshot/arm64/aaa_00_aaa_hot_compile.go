@@ -17,6 +17,7 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -246,7 +247,15 @@ func (o *compileScratchOwner) prepare(stackCap int) *scratch {
 	return &o.scratch
 }
 
+var (
+	staticSerialCompileScratch      compileScratchOwner
+	staticSerialCompileScratchInUse atomic.Bool
+)
+
 func takeSerialCompileScratch() *compileScratchOwner {
+	if !staticSerialCompileScratchInUse.Swap(true) {
+		return &staticSerialCompileScratch
+	}
 	if owner := idleSerialCompileScratch.Swap(nil); owner != nil {
 		return owner
 	}
@@ -254,6 +263,11 @@ func takeSerialCompileScratch() *compileScratchOwner {
 }
 
 func releaseSerialCompileScratch(owner *compileScratchOwner) {
+	if owner == &staticSerialCompileScratch {
+		*owner = compileScratchOwner{}
+		staticSerialCompileScratchInUse.Store(false)
+		return
+	}
 	if !retainIdleControlStorage {
 		*owner = compileScratchOwner{}
 		idleSerialCompileScratch.CompareAndSwap(nil, owner)

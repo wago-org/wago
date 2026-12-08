@@ -168,7 +168,6 @@ func ensureValidationEffects() {
 }
 
 func (v *moduleValidator) validateModule() error {
-	ensureValidationEffects()
 	if len(v.m.FuncTypes) != len(v.m.Code) {
 		return v.err(ErrUnknownFunc, "function and code section counts differ")
 	}
