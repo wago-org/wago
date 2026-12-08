@@ -32,6 +32,9 @@ func TestClosedInstanceMemoryAccessCannotReachReusedJobMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer b.Close()
+	if err := b.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
 	if b.jm != reused {
 		t.Fatalf("JobMemory cache did not deterministically reuse object: A=%p B=%p", reused, b.jm)
 	}

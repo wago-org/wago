@@ -103,6 +103,9 @@ func TestDirectInstantiateUsesCompiledNativeStackCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer instance.Close()
+	if err := instance.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
 	if got := instance.eng.StackBytes(); got != stackBytes {
 		t.Fatalf("direct instance native stack = %d, want %d", got, stackBytes)
 	}
