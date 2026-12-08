@@ -26,11 +26,17 @@ func rv64PublishedCodeImageLeaseForTest(t *testing.T, artifact bool) {
 		t.Fatal(err)
 	}
 	defer in.Close()
+	if err := in.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
 	other, err := Instantiate(c, NewImports())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer other.Close()
+	if err := other.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
 	owner := rv64TailCodeOwner{in}
 	if image, err := railshot.NewNativeTailCodeImage(owner); image != nil || !errors.Is(err, railshot.ErrUnsupported) {
 		t.Fatal("cache refs alone authorized an unleased instance", err)
