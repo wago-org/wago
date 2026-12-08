@@ -95,7 +95,7 @@ func directTypeDescriptors(m *wasm.Module) ([]DefinedTypeDescriptor, bool) {
 func isDirectLazyCandidate(cfg *RuntimeConfig, m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis, required CoreFeatures, features frontend.Features, boundsMode BoundsCheckMode) bool {
 	const coldFeatures = CoreFeatureGC | CoreFeatureTypedFunctionReferences | CoreFeatureExceptionHandling |
 		CoreFeatureThreads | CoreFeatureMultiMemory | CoreFeatureMemory64 | CoreFeatureTable64 | CoreFeatureReferenceTypes
-	if required&coldFeatures != 0 || required&^cfg.features != 0 ||
+	if compiledArchitecture == 4 || required&coldFeatures != 0 || required&^cfg.features != 0 ||
 		(required.IsEnabled(CoreFeatureSIMD) && !features.SIMD) ||
 		(required.IsEnabled(CoreFeatureTailCall) && !features.TailCalls) ||
 		m.UsesCompactImports || len(m.Code) == 0 ||
@@ -372,10 +372,6 @@ func compileDirectLazy(
 	}
 	if buildfeatures.TailCall != 0 && features.TailCalls || features.TypedTailCalls {
 		c.codeCache.stagedFeatures |= CoreFeatureTailCall
-	}
-	installRV64StorageFreeProof(c, m)
-	if err := installRV64SourceExecutionContract(c); err != nil {
-		return nil, true, wrapContextError("compile", err)
 	}
 	installCompilerCompiledFinalizer(c)
 	keepLazy = true
