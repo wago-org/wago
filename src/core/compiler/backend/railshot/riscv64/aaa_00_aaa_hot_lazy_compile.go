@@ -508,9 +508,16 @@ type rv64LazyScratch struct {
 	emission functionEmissionScratch
 }
 
-var idleRV64LazyScratch atomic.Pointer[rv64LazyScratch]
+var (
+	idleRV64LazyScratch        atomic.Pointer[rv64LazyScratch]
+	staticRV64LazyScratch      rv64LazyScratch
+	staticRV64LazyScratchInUse atomic.Bool
+)
 
 func takeRV64LazyScratch() *rv64LazyScratch {
+	if staticRV64LazyScratchInUse.CompareAndSwap(false, true) {
+		return &staticRV64LazyScratch
+	}
 	if s := idleRV64LazyScratch.Swap(nil); s != nil {
 		return s
 	}
@@ -523,6 +530,10 @@ func releaseRV64LazyScratch(s *rv64LazyScratch) {
 	}
 	if cap(s.emission.code) > 256<<10 {
 		s.emission.code = nil
+	}
+	if s == &staticRV64LazyScratch {
+		staticRV64LazyScratchInUse.Store(false)
+		return
 	}
 	if !idleRV64LazyScratch.CompareAndSwap(nil, s) {
 		s.worker.FinishWorker()

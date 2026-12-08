@@ -170,9 +170,7 @@ func compileDirectLazy(
 	}
 	setCapturedOptimizationSelection(&compileOptions, cfg)
 	railshotConfigureResourceLimits(cfg, &compileOptions)
-	if requirements.features.IsEnabled(CoreFeatureTailCall) {
-		railshotConfigureNativeTail(requirements.features, cfg, &compileOptions)
-	}
+	railshotConfigureNativeTail(requirements.features, cfg, &compileOptions)
 	lazyState, err := newCompiledLazyState(m, compileOptions, validationAnalysis)
 	if err != nil {
 		return nil, true, wrapContextError("compile", err)
@@ -369,14 +367,14 @@ func compileDirectLazy(
 	}
 
 	lazyState.trimAfterMetadata(m)
-	installCompilerCompiledFinalizer(c)
-	keepLazy = true
 	if guardPageBuilt && cfg.boundsChecks == BoundsChecksSignalsBased {
 		c.codeCache.flags |= compiledCacheGuardMemory
 	}
 	if buildfeatures.TailCall != 0 && features.TailCalls || features.TypedTailCalls {
 		c.codeCache.stagedFeatures |= CoreFeatureTailCall
 	}
+	installCompilerCompiledFinalizer(c)
+	keepLazy = true
 	m.DropPostMetadataRetainedData()
 	lazyState.compactCode(wasmBytes)
 	published, err := publishCompilerCompiled(c)

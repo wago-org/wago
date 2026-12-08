@@ -1980,6 +1980,9 @@ func (f *fn) opBlockPlain(r *wasm.Reader, op byte) error {
 				if f.a.Len() == preLen {
 					f.emitMinPlusBranchLoop(r)
 				}
+				if f.a.Len() == preLen {
+					f.emitPopcountLoopSummary(r)
+				}
 			}
 			if f.compactLoopAlign32 {
 				f.a.AlignLoop32()
