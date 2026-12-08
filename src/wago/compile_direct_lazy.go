@@ -1,0 +1,525 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build !wago_standalone
+
+package wago
+
+import (
+	"encoding/binary"
+	"github.com/wago-org/wago/internal/buildfeatures"
+	"github.com/wago-org/wago/src/core/compiler/codegen"
+	"github.com/wago-org/wago/src/core/compiler/frontend"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
+	wruntime "github.com/wago-org/wago/src/core/runtime"
+	goruntime "runtime"
+)
+
+func directValDesc(t wasm.ValType) (ValueTypeDescriptor, ValType, bool) {
+	switch t {
+	case wasm.I32:
+		return ValueTypeDescriptor{Kind: ValueTypeI32}, ValI32, true
+	case wasm.I64:
+		return ValueTypeDescriptor{Kind: ValueTypeI64}, ValI64, true
+	case wasm.F32:
+		return ValueTypeDescriptor{Kind: ValueTypeF32}, ValF32, true
+	case wasm.F64:
+		return ValueTypeDescriptor{Kind: ValueTypeF64}, ValF64, true
+	case wasm.V128:
+		return ValueTypeDescriptor{Kind: ValueTypeV128}, ValV128, true
+	default:
+		return ValueTypeDescriptor{}, 0, false
+	}
+}
+
+func directTypeDescriptors(m *wasm.Module) ([]DefinedTypeDescriptor, bool) {
+	n := len(m.Types)
+	if n == 0 {
+		return nil, true
+	}
+	totalVal := 0
+	for i := range m.Types {
+		if len(m.Types[i].SubTypes) != 1 {
+			return nil, false
+		}
+		st := &m.Types[i].SubTypes[0]
+		if !st.Final || len(st.Supers) != 0 || st.Comp.Kind != wasm.CompFunc {
+			return nil, false
+		}
+		totalVal += len(st.Comp.Params) + len(st.Comp.Results)
+	}
+	out := make([]DefinedTypeDescriptor, n)
+	vals := make([]ValueTypeDescriptor, totalVal)
+	at := 0
+	for i := range m.Types {
+		ft := &m.Types[i].SubTypes[0].Comp
+		pStart := at
+		for _, p := range ft.Params {
+			d, _, ok := directValDesc(p)
+			if !ok {
+				return nil, false
+			}
+			vals[at] = d
+			at++
+		}
+		rStart := at
+		for _, r := range ft.Results {
+			d, _, ok := directValDesc(r)
+			if !ok {
+				return nil, false
+			}
+			vals[at] = d
+			at++
+		}
+		out[i] = DefinedTypeDescriptor{
+			RecGroup: uint32(i),
+			Final:    true,
+			Kind:     CompositeTypeFunction,
+			Params:   vals[pStart:rStart:rStart],
+			Results:  vals[rStart:at:at],
+		}
+	}
+	return out, true
+}
+
+// isDirectLazyCandidate reports whether m can use the compact direct lazy
+// compilation finalizer. This is feature-agnostic (works for MVP, SIMD,
+// bulk-memory, sign-ext, nontrapping-fptoint, multi-value, tail-call,
+// mutable-globals, etc.) and only excludes structural features that require
+// the cold full-staging compiler (GC, EH, Threads, MultiMemory, Memory64,
+// Table64, imports, tables, elements, start, or guard-paged memory.grow).
+func isDirectLazyCandidate(cfg *RuntimeConfig, m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis, required CoreFeatures, features frontend.Features, boundsMode BoundsCheckMode) bool {
+	const coldFeatures = CoreFeatureGC | CoreFeatureTypedFunctionReferences | CoreFeatureExceptionHandling |
+		CoreFeatureThreads | CoreFeatureMultiMemory | CoreFeatureMemory64 | CoreFeatureTable64 | CoreFeatureReferenceTypes
+	if compiledArchitecture == 4 || required&coldFeatures != 0 || required&^cfg.features != 0 ||
+		(required.IsEnabled(CoreFeatureSIMD) && !features.SIMD) ||
+		(required.IsEnabled(CoreFeatureTailCall) && !features.TailCalls) ||
+		m.UsesCompactImports || len(m.Code) == 0 ||
+		len(m.Imports) != 0 || m.TableCount() != 0 || len(m.Elements) != 0 || m.Start != nil ||
+		m.MemCount() > 1 || m.TagCount() != 0 ||
+		analysis.Flags()&wasm.ValidatedFuncUsesRefFunc != 0 ||
+		(boundsMode == BoundsChecksSignalsBased && analysis.Flags()&wasm.ValidatedFuncUsesMemoryGrow != 0) {
+		return false
+	}
+	for _, custom := range m.Customs {
+		if custom.Name == "metadata.code.branch_hint" {
+			return false
+		}
+	}
+	if m.MemCount() == 1 {
+		if mt, ok := m.MemoryType(0); !ok || mt.Limits.Addr64 {
+			return false
+		}
+	}
+	for i := range m.Globals {
+		if wasm.GlobalValueType(m.Globals[i].Type).Kind() == wasm.ValRef {
+			return false
+		}
+	}
+	return true
+}
+
+func internDirectValueType(c *Compiled, v ValueTypeDescriptor) uint32 {
+	for i := range c.ValueTypes {
+		if c.ValueTypes[i] == v {
+			return uint32(i)
+		}
+	}
+	idx := uint32(len(c.ValueTypes))
+	c.ValueTypes = append(c.ValueTypes, v)
+	return idx
+}
+
+func compileDirectLazy(
+	cfg *RuntimeConfig,
+	wasmBytes []byte,
+	m *wasm.Module,
+	validationAnalysis *wasm.ValidatedModuleAnalysis,
+	requirements *moduleRequirements,
+	features frontend.Features,
+	workers int,
+	boundsMode BoundsCheckMode,
+) (*Compiled, bool, error) {
+	if cfg != nil && cfg.optimizations == nil {
+		cp := *cfg
+		cp.initializeOptimizationDefaults()
+		cfg = &cp
+	}
+	types, ok := directTypeDescriptors(m)
+	if !ok {
+		return nil, false, nil
+	}
+	elide := boundsMode == BoundsChecksSignalsBased
+	pressureAt, pressure := compileMemoryPressure(len(wasmBytes))
+	compileOptions := railshotCompileOptions{
+		BitCountFeatures:     bitCountHostFeaturesSupported(),
+		Workers:              workers,
+		DeferCodeMapping:     true,
+		Optimizations:        cfg.optimizations,
+		OptimizationSnapshot: cfg.optimizationSnapshot,
+		OptimizationDeltas:   cfg.optimizationDeltas,
+		ElideBoundsChecks:    elide,
+		NoBoundsFacts:        cfg.noDeferBounds,
+		Interruptible:        !wruntime.HostInterruptSupported(),
+		MemoryPressureAt:     pressureAt,
+		MemoryPressure:       pressure,
+	}
+	setCapturedOptimizationSelection(&compileOptions, cfg)
+	railshotConfigureResourceLimits(cfg, &compileOptions)
+	if requirements.features.IsEnabled(CoreFeatureTailCall) {
+		railshotConfigureNativeTail(requirements.features, cfg, &compileOptions)
+	}
+	lazyState, err := newCompiledLazyState(m, compileOptions, validationAnalysis)
+	if err != nil {
+		return nil, true, wrapContextError("compile", err)
+	}
+	if lazyState == nil {
+		return nil, false, nil
+	}
+	keepLazy := false
+	defer func() {
+		if !keepLazy {
+			_ = lazyState.close()
+		}
+	}()
+	lazyEntry, lazyInternal := lazyState.entrySlices()
+	c := newCompilerCompiled()
+	c.ensureCompileIndexes().lazy = lazyState
+	c.Entry = lazyEntry
+	c.InternalEntry = lazyInternal
+	c.registerABIDisabled = goruntime.GOARCH == "riscv64" || (cfg.optimizations != nil && !cfg.optimizations["reg-abi"])
+	c.Types = types
+	c.Exports = make(map[string]int, len(m.Exports))
+	c.Names = m.NameSec
+	c.GlobalExports = make(map[string]int)
+	c.hasTableExportMetadata = true
+	c.boundsMode = boundsMode
+	c.independentInstances = cfg.independentInstances
+	if buildfeatures.BulkMemoryOperations != 0 && goruntime.GOOS == "linux" && goruntime.GOARCH == "amd64" && preparedBoundedWrapperSchedulerSupported && requirements.features.IsEnabled(CoreFeatureBulkMemoryOperations) && cfg.optimizations["prepared-bounded-entry"] && !compileOptions.Interruptible {
+		c.boundedBulkPlans = boundedBulkArgumentPlans(m)
+	}
+	c.requiredFeatures = requirements.features
+	c.core1SegmentPreflight = !features.BulkMemory
+	c.codeCache.setNativeStackBytes(cfg.nativeStackBytes)
+	if c.validateMemo != nil {
+		c.validateMemo.memoryLimitPages = cfg.maxMemoryPages
+		c.validateMemo.maxInstanceMetadataBytes = cfg.maxInstanceMetadataBytes
+		c.validateMemo.snapshotLimit = cfg.maxCompiledMetadataBytes
+	}
+	c.memoryDir.exactExports = true
+
+	// Build Funcs and FuncTypeID directly from already-validated types.
+	funcABIValueCount := 0
+	for _, typeIndex := range m.FuncTypes {
+		if typeIndex.Rec || uint64(typeIndex.Index) >= uint64(len(types)) {
+			return nil, false, nil
+		}
+		sig := &types[typeIndex.Index]
+		funcABIValueCount += len(sig.Params) + len(sig.Results)
+	}
+	c.Funcs = make([]FuncSig, len(m.FuncTypes))
+	funcABIValues := make([]ValType, funcABIValueCount)
+	funcABIAt := 0
+	c.FuncTypeID = make([]uint64, len(m.FuncTypes))
+	var typeKeys compiledFuncTypeKeyCache
+	maxParams, maxResults := 0, 0
+	for li, typeIndex := range m.FuncTypes {
+		sig := &types[typeIndex.Index]
+		pEnd := funcABIAt + len(sig.Params)
+		pSlots := 0
+		for j, p := range sig.Params {
+			vt := ValType(p.Kind)
+			funcABIValues[funcABIAt+j] = vt
+			if vt == ValV128 {
+				pSlots += 2
+			} else {
+				pSlots++
+			}
+		}
+		if pSlots > maxParams {
+			maxParams = pSlots
+		}
+		rEnd := pEnd + len(sig.Results)
+		rSlots := 0
+		for j, r := range sig.Results {
+			vt := ValType(r.Kind)
+			funcABIValues[pEnd+j] = vt
+			if vt == ValV128 {
+				rSlots += 2
+			} else {
+				rSlots++
+			}
+		}
+		if rSlots > maxResults {
+			maxResults = rSlots
+		}
+		c.Funcs[li] = FuncSig{
+			Params:       funcABIValues[funcABIAt:pEnd:pEnd],
+			Results:      funcABIValues[pEnd:rEnd:rEnd],
+			TypeIndex:    typeIndex.Index,
+			HasTypeIndex: true,
+		}
+		funcABIAt = rEnd
+		key, ok := typeKeys.key(m, typeIndex.Index)
+		if !ok {
+			return nil, false, nil
+		}
+		c.FuncTypeID[li] = key
+	}
+	c.maxParamSlots = maxParams
+	c.maxResultSlots = maxResults
+
+	// Globals (i32/i64/f32/f64/v128 constant initializers).
+	if len(m.Globals) != 0 {
+		c.Globals = make([]GlobalDef, len(m.Globals))
+		for i := range m.Globals {
+			gDesc, abiType, ok := directValDesc(m.Globals[i].Type.Type)
+			if !ok {
+				return nil, false, nil
+			}
+			bits, v128, ok := evalDirectConstValue(m.Globals[i].Init, m.Globals[i].Type.Type)
+			if !ok {
+				return nil, false, nil
+			}
+			c.Globals[i] = GlobalDef{
+				Type:           abiType,
+				ValueTypeIndex: internDirectValueType(c, gDesc),
+				HasValueType:   true,
+				Mutable:        m.Globals[i].Type.Mutable,
+				Bits:           bits,
+				V128:           v128,
+			}
+		}
+	}
+
+	// Exports.
+	for i := range m.Exports {
+		ex := &m.Exports[i]
+		switch ex.Index.Kind {
+		case wasm.ExternFunc:
+			c.Exports[ex.Name] = int(ex.Index.Index)
+		case wasm.ExternGlobal:
+			c.GlobalExports[ex.Name] = int(ex.Index.Index)
+		case wasm.ExternMem:
+			if c.memoryDir.exports == nil {
+				c.memoryDir.exports = make(map[string]int, 1)
+			}
+			c.memoryDir.exports[ex.Name] = int(ex.Index.Index)
+		default:
+			return nil, false, nil
+		}
+	}
+
+	// Memory 0.
+	if len(m.Memories) == 1 {
+		def := memoryDefFromWasm(m.Memories[0])
+		c.memoryDir.defs = []memoryDef{def}
+		c.HasMemory = true
+		if def.Min <= uint64(^uint32(0)) {
+			c.MemMinPages = uint32(def.Min)
+		}
+		c.MemMaxPages = 65536
+		c.MemHasMax = def.HasMax
+		if def.HasMax && def.Max < uint64(c.MemMaxPages) {
+			c.MemMaxPages = uint32(def.Max)
+		}
+		moduleFacts := requirements.moduleFacts
+		memory0Observable := len(moduleFacts.MemoryGrowUsed) != 0 && (moduleFacts.MemoryGrowUsed[0] || moduleFacts.MemoryExported[0])
+		if !memory0Observable {
+			c.MemMaxPages = c.MemMinPages
+		}
+	}
+
+	// Data segments (active + passive for bulk-memory).
+	if requirements.dataStateCount > 0 {
+		c.PassiveData = make([]PassiveDataInit, requirements.dataStateCount)
+	}
+	numData := m.NumDataSegments()
+	if numData > 0 {
+		activeData := 0
+		for i := 0; i < numData; i++ {
+			if m.DataSegment(i).Mode.Kind != wasm.DataPassive {
+				activeData++
+			}
+		}
+		c.Data = make([]DataInit, 0, activeData)
+		for i := 0; i < numData; i++ {
+			d := m.DataSegment(i)
+			if d.Mode.Kind == wasm.DataPassive {
+				c.PassiveData[i] = PassiveDataInit{Bytes: append([]byte(nil), d.Init...)}
+				continue
+			}
+			if d.Mode.Mem != 0 {
+				return nil, false, nil
+			}
+			off, _, ok := evalDirectConstValue(d.Mode.Offset, wasm.I32)
+			if !ok {
+				return nil, false, nil
+			}
+			c.Data = append(c.Data, DataInit{
+				MemoryIndex: 0,
+				Offset:      OffsetInit{Base: uint32(off)},
+				Bytes:       d.Init,
+			})
+		}
+	}
+
+	lazyState.trimAfterMetadata(m)
+	installCompilerCompiledFinalizer(c)
+	keepLazy = true
+	if guardPageBuilt && cfg.boundsChecks == BoundsChecksSignalsBased {
+		c.codeCache.flags |= compiledCacheGuardMemory
+	}
+	if buildfeatures.TailCall != 0 && features.TailCalls || features.TypedTailCalls {
+		c.codeCache.stagedFeatures |= CoreFeatureTailCall
+	}
+	m.DropPostMetadataRetainedData()
+	lazyState.compactCode(wasmBytes)
+	published, err := publishCompilerCompiled(c)
+	return published, true, err
+}
+
+func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []byte, features frontend.Features, instructions pluginInstructions) (*Compiled, error) {
+	railshotConfigureFrontendTable64(&features)
+	if cfg.maxModuleBytes != 0 && uint64(len(wasmBytes)) > cfg.maxModuleBytes {
+		return nil, &wruntime.ResourceLimitError{
+			Resource:  "module bytes",
+			Scope:     "compile",
+			Requested: uint64(len(wasmBytes)),
+			Limit:     cfg.maxModuleBytes,
+		}
+	}
+	// Fast path for pure Wasm 1.0 (MVP) modules with lazy compilation enabled
+	// and no plugins/profiling/staging. Keeps hot compile instructions on a few
+	// contiguous pages instead of faulting cold GC/EH/Threads/Table64 paths.
+	if lazyCompilationSupported && cfg.lazyCompilation && cfg.functionWorkers <= 1 &&
+		!codeProfileEnabled && cfg.codeProfile == nil && !codegen.SourceChecks &&
+		!hasPluginInstructions(instructions) && cfg.maxNativeCodeBytes == 0 && !cfg.gcCodeTelemetry {
+		validationFeatures := wasm.ValidationFeatures{
+			CompactImports:       features.CompactImports || features.MultiMemory,
+			MultiMemory:          features.MultiMemory,
+			ExtendedConstGlobals: features.ExtendedConstGlobals,
+			GCConstExpr:          features.GCStructProducts || features.GCArrayProducts || features.GCI31Products,
+		}
+		var validationAnalysis wasm.ValidatedModuleAnalysis
+		validationLimits := wasm.ValidationLimits{MaxFunctionLocals: cfg.maxFunctionLocals, MaxMemoriesPerModule: cfg.maxMemoriesPerModule}
+		decodeFeatures := wasm.ValidationFeatures{MultiMemory: features.MultiMemory}
+		m, deferredSyntax, err := decodeCompilerSource(wasmBytes, decodeFeatures, nil)
+		if err != nil {
+			return nil, wrapContextError("decode", err)
+		}
+		workers := functionWorkersForModule(m, cfg.functionWorkers)
+		if err := wasm.ValidateModuleWithAnalysis(m, validationFeatures, workers, validationLimits, &validationAnalysis); err != nil {
+			if deferredSyntax {
+				if _, syntaxErr := wasm.DecodeModuleWithFeatures(wasmBytes, decodeFeatures); syntaxErr != nil {
+					return nil, wrapContextError("decode", syntaxErr)
+				}
+			}
+			requirements := analyzeModuleRequirements(m)
+			narrowFrontendFeatures(&features, requirements.features)
+			if unsupported := frontend.RejectUnsupportedWithFeatures(m, features); unsupported != nil && isUnsupportedProposalError(unsupported) {
+				return nil, wrapContextError("compile", unsupported)
+			}
+			return nil, wrapContextError("validate", err)
+		}
+		requirements := analyzeModuleRequirementsWithValidation(m, &validationAnalysis)
+		if buildfeatures.Custom {
+			required := requirements.features
+			if m.UsesCompactImports {
+				required |= CoreFeatureCompactImports
+			}
+			if err := checkCompiledFeatures(required); err != nil {
+				return nil, err
+			}
+		}
+		narrowFrontendFeatures(&features, requirements.features)
+		boundsMode := effectiveCompileBoundsMode(cfg.boundsChecks, m)
+		if isDirectLazyCandidate(cfg, m, &validationAnalysis, requirements.features, features, boundsMode) {
+			if compiled, handled, err := compileDirectLazy(cfg, wasmBytes, m, &validationAnalysis, &requirements, features, workers, boundsMode); handled {
+				return compiled, err
+			}
+		}
+		return compileWithValidatedModuleFull(cfg, wasmBytes, m, &validationAnalysis, &requirements, features, validationFeatures, workers, instructions)
+	}
+	return compileWithFrontendFeaturesAndInstructionsFull(cfg, wasmBytes, features, instructions)
+}
+
+func evalDirectConstValue(e wasm.Expr, want wasm.ValType) (uint64, V128, bool) {
+	if len(e.BodyBytes) != 0 {
+		r := wasm.NewReader(e.BodyBytes)
+		op, err := r.Byte()
+		if err != nil {
+			return 0, V128{}, false
+		}
+		var bits uint64
+		var v128 V128
+		switch op {
+		case 0x41: // i32.const
+			if want != wasm.I32 {
+				return 0, V128{}, false
+			}
+			v, err := r.I32()
+			if err != nil {
+				return 0, V128{}, false
+			}
+			bits = uint64(uint32(v))
+		case 0x42: // i64.const
+			if want != wasm.I64 {
+				return 0, V128{}, false
+			}
+			v, err := r.I64()
+			if err != nil {
+				return 0, V128{}, false
+			}
+			bits = uint64(v)
+		case 0x43: // f32.const
+			if want != wasm.F32 {
+				return 0, V128{}, false
+			}
+			v, err := r.LEU32()
+			if err != nil {
+				return 0, V128{}, false
+			}
+			bits = uint64(v)
+		case 0x44: // f64.const
+			if want != wasm.F64 {
+				return 0, V128{}, false
+			}
+			v, err := r.LEU64()
+			if err != nil {
+				return 0, V128{}, false
+			}
+			bits = v
+		case 0xfd: // SIMD prefix: v128.const (0x0c)
+			if want != wasm.V128 {
+				return 0, V128{}, false
+			}
+			sub, err := r.U32()
+			if err != nil || sub != 0x0c {
+				return 0, V128{}, false
+			}
+			lo, err := r.LEU64()
+			if err != nil {
+				return 0, V128{}, false
+			}
+			hi, err := r.LEU64()
+			if err != nil {
+				return 0, V128{}, false
+			}
+			binary.LittleEndian.PutUint64(v128[0:8], lo)
+			binary.LittleEndian.PutUint64(v128[8:16], hi)
+		default:
+			return 0, V128{}, false
+		}
+		end, err := r.Byte()
+		if err != nil || end != 0x0b || r.BytesLeft() != 0 {
+			return 0, V128{}, false
+		}
+		return bits, v128, true
+	}
+	return 0, V128{}, false
+}

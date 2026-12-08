@@ -7,7 +7,7 @@
 
 package codeimage
 
-import "crypto/sha256"
+import sha256 "github.com/wago-org/wago/internal/sha256lite"
 
 // IntegrityDigest authenticates the immutable logical span of one emitted
 // native-code object. It is code-ownership metadata, never a workload selector.

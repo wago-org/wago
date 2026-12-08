@@ -1126,6 +1126,11 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		if kind == cfLoop {
 			f.settleByteBoundsPhase()
 			if pN == 0 && rN == 0 {
+				if f.tryEmitMVPVecLoop(r) {
+					fr.controlSite = f.a.Len()
+					f.pushCtrl(&fr)
+					return nil
+				}
 				if f.emitPopcountLoopSummary(r) {
 					fr.controlSite = f.a.Len()
 					f.pushCtrl(&fr)

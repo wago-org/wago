@@ -10,6 +10,7 @@
 package wago
 
 import (
+	"context"
 	"runtime"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot"
