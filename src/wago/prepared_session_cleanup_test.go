@@ -69,6 +69,9 @@ func preparedCleanupInstantiate(t *testing.T, c *Compiled, imports *Imports) *In
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cleanupTestPanic(func() { _ = in.Close() }) })
+	if err := in.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
 	if in.jm == nil || in.ar == nil || in.eng == nil {
 		t.Fatal("fixture lacks actual native mappings")
 	}

@@ -1537,6 +1537,11 @@ func (in *Instance) suspendHostReentry(requireNested bool) (*HostReentrySuspensi
 // is parked. Reusing any of those buffers corrupts the parked frame and can turn
 // an ordinary guest trap into a process fault.
 func (in *Instance) prepareHostReentryState() (func(), error) {
+	if in.hasLazyBacking() {
+		if err := in.ensureMaterialized(); err != nil {
+			return nil, err
+		}
+	}
 	in.invalidateNativeContext()
 	in.lifeMu.Lock()
 	invocation := activeHostInvocationContext(in)

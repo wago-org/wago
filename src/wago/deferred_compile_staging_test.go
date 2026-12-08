@@ -70,6 +70,9 @@ func testDeferredCompilerStagingLifecycle(t *testing.T, vector bool) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if err := in.ensureMaterialized(); err != nil {
+				t.Fatal(err)
+			}
 			if c.codeCache.mem == nil || c.codeCache.base == 0 || !c.codeCache.sealed {
 				t.Fatal("activation did not map and seal deferred code")
 			}

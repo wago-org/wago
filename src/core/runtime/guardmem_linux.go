@@ -176,41 +176,39 @@ func releaseGuardedJobMemory(j *JobMemory) bool {
 }
 
 // decommitGuarded clears or reclaims every page the instance could have dirtied.
-// On AMD64, initial pages can remain writable while parked; growth pages are
-// re-guarded, and rearmGuarded adjusts protections when the next size differs.
-// Other architectures re-guard the entire range. Runs off the cache lock.
+// Small initial pages remain writable while parked so a subsequent same-sized
+// instance can reuse them without mprotect; growth pages are re-guarded, and
+// rearmGuarded adjusts protections when the next size differs. Runs off the
+// cache lock.
 func (j *JobMemory) decommitGuarded() error {
 	used := uintptr(roundUpPage(j.curBytes()))
-	if used == 0 {
+	initial := uintptr(j.linLen)
+	if used == 0 && initial == 0 {
 		return nil
 	}
 	linBase := j.reserveBase + uintptr(j.linOff)
-	if goruntime.GOARCH == "amd64" {
-		// Keep the initial region writable when the reservation is parked.
-		// A subsequent same-sized instance can reuse it without mprotect.
-		// Pages committed after memory.grow must still be re-guarded.
-		initial := uintptr(j.linLen)
-		if used > initial {
-			if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase+initial, used-initial, syscall.PROT_NONE); errno != 0 {
-				return errno
-			}
-			if _, _, errno := syscall.Syscall(syscall.SYS_MADVISE, linBase+initial, used-initial, syscall.MADV_DONTNEED); errno != 0 {
-				return errno
-			}
-		}
-		if initial <= jobMemoryReclaimThreshold {
-			clear(j.mem[j.linOff : j.linOff+int(initial)])
-		} else if _, _, errno := syscall.Syscall(syscall.SYS_MADVISE, linBase, initial, syscall.MADV_DONTNEED); errno != 0 {
+	if used > initial {
+		if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase+initial, used-initial, syscall.PROT_NONE); errno != 0 {
 			return errno
 		}
+		if _, _, errno := syscall.Syscall(syscall.SYS_MADVISE, linBase+initial, used-initial, syscall.MADV_DONTNEED); errno != 0 {
+			return errno
+		}
+	}
+	if initial == 0 {
 		return nil
 	}
-	if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase, used, syscall.PROT_NONE); errno != 0 {
+	if initial <= jobMemoryReclaimThreshold {
+		clear(j.mem[j.linOff : j.linOff+int(initial)])
+		return nil
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase, initial, syscall.PROT_NONE); errno != 0 {
 		return errno
 	}
-	if _, _, errno := syscall.Syscall(syscall.SYS_MADVISE, linBase, used, syscall.MADV_DONTNEED); errno != 0 {
+	if _, _, errno := syscall.Syscall(syscall.SYS_MADVISE, linBase, initial, syscall.MADV_DONTNEED); errno != 0 {
 		return errno
 	}
+	j.linLen = 0
 	return nil
 }
 
@@ -220,20 +218,13 @@ func (j *JobMemory) decommitGuarded() error {
 // The reservation and its registry entry remain unchanged. Runs off the lock.
 func (j *JobMemory) rearmGuarded(linBytes, maxBytes int) error {
 	linBase := j.reserveBase + uintptr(j.linOff)
-	if goruntime.GOARCH == "amd64" {
-		old := j.linLen
-		if linBytes > old {
-			if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase+uintptr(old), uintptr(linBytes-old), syscall.PROT_READ|syscall.PROT_WRITE); errno != 0 {
-				return errno
-			}
-		} else if linBytes < old {
-			if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase+uintptr(linBytes), uintptr(old-linBytes), syscall.PROT_NONE); errno != 0 {
-				return errno
-			}
+	old := j.linLen
+	if linBytes > old {
+		if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase+uintptr(old), uintptr(linBytes-old), syscall.PROT_READ|syscall.PROT_WRITE); errno != 0 {
+			return errno
 		}
-	} else if linBytes > 0 {
-		if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase, uintptr(linBytes),
-			syscall.PROT_READ|syscall.PROT_WRITE); errno != 0 {
+	} else if linBytes < old {
+		if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase+uintptr(linBytes), uintptr(old-linBytes), syscall.PROT_NONE); errno != 0 {
 			return errno
 		}
 	}

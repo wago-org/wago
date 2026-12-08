@@ -70,6 +70,11 @@ func (in *Instance) NewExternRef(value any) (ExternRef, error) {
 	if in == nil {
 		return ExternRef{}, fmt.Errorf("wago: nil instance")
 	}
+	if in.hasLazyBacking() {
+		if err := in.ensureMaterialized(); err != nil {
+			return ExternRef{}, err
+		}
+	}
 	store, err := in.referenceStoreForBoundary()
 	if err != nil {
 		return ExternRef{}, err
@@ -88,6 +93,9 @@ func (in *Instance) ExternRefValue(ref ExternRef) (any, bool) {
 	if ref.IsNull() {
 		return nil, true
 	}
+	if in != nil && in.hasLazyBacking() {
+		_ = in.ensureMaterialized()
+	}
 	if in == nil || in.refStore == nil || in.rt != nil && in.rt.isClosed() {
 		return nil, false
 	}
@@ -99,6 +107,9 @@ func (in *Instance) ExternRefValue(ref ExternRef) (any, bool) {
 func (in *Instance) ReleaseExternRef(ref ExternRef) bool {
 	if ref.IsNull() {
 		return true
+	}
+	if in != nil && in.hasLazyBacking() {
+		_ = in.ensureMaterialized()
 	}
 	if in == nil || in.refStore == nil || in.rt != nil && in.rt.isClosed() {
 		return false

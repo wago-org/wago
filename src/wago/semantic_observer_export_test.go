@@ -19,6 +19,11 @@ import (
 // compiler-path report is accepted. It supports the import-free profile fixture.
 func SemanticCodeEvidenceForTest(t testing.TB, raw []byte, c *Compiled, in *Instance) (hash string, requiredCPU uint32, paths []string) {
 	t.Helper()
+	if in != nil && in.hasLazyBacking() {
+		if err := in.ensureMaterialized(); err != nil {
+			t.Fatalf("materialize loaded instance: %v", err)
+		}
+	}
 	cache := c.codeCache
 	if cache == nil || cache.base != in.base || len(cache.mem) < len(c.code) {
 		t.Fatal("loaded code mapping is unavailable")

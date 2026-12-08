@@ -244,7 +244,16 @@ func (in *Instance) beginInvocation() error {
 		return fmt.Errorf("instance access is unavailable while guest storage is borrowed: %w", ErrPermissionDenied)
 	}
 	if in.rt == nil {
-		return in.beginInstanceInvocation()
+		if err := in.beginInstanceInvocation(); err != nil {
+			return err
+		}
+		if in.hasLazyBacking() {
+			if err := in.ensureMaterialized(); err != nil {
+				in.endInvocation()
+				return err
+			}
+		}
+		return nil
 	}
 	in.rt.mu.Lock()
 	if in.rt.state == runtimeClosed || in.rt.state == runtimeClosing && in.instantiateOrigin() != InstantiateManaged {
@@ -267,6 +276,12 @@ func (in *Instance) beginInvocation() error {
 		return err
 	}
 	admitted = true
+	if in.hasLazyBacking() {
+		if err := in.ensureMaterialized(); err != nil {
+			in.endInvocation()
+			return err
+		}
+	}
 	return nil
 }
 
@@ -296,7 +311,7 @@ func (in *Instance) beginDirectInvocation() error {
 // inline. A false result acquired no lease; the caller must use beginInvocation
 // for Runtime accounting, contention, and the original error handling.
 func (in *Instance) tryBeginDirectInvocation() bool {
-	return in.rt == nil && !in.guestStorageBorrowed() && in.invocationState.word.CompareAndSwap(0, 1)
+	return in.rt == nil && !in.guestStorageBorrowed() && !in.hasLazyBacking() && in.invocationState.word.CompareAndSwap(0, 1)
 }
 
 func (in *Instance) endInvocation() {
@@ -599,6 +614,18 @@ func (in *Instance) constructionReservationSnapshot() pluginReservation {
 // releaseResources performs the physical teardown after tryFinalize has claimed
 // it by setting resourcesClosed under lifeMu.
 func (in *Instance) releaseResources(cleanup *resourceCleanup) {
+	if in.clearLazyBacking() {
+		if state := in.closeState.Load(); state != nil && state.interruptStop != nil {
+			state.interruptStop()
+			state.interruptStop = nil
+		}
+		in.c.releaseCode()
+		if in.rt != nil {
+			in.rt.detachInstance(in)
+		}
+		in.resultVals = nil
+		return
+	}
 	if codeProfileEnabled && in.lifecycleProfile() != nil {
 		span := in.beginProfileLifecycle("physical-release")
 		defer finishProfileBoundary(span, nil)
@@ -772,10 +799,13 @@ func (in *Instance) releaseSecondaryMemories(managedMemories bool, detachedMemor
 // zero-copy byte view. A close that wins the acquisition race returns nil
 // instead of a dangling object.
 func (in *Instance) Memory() *Memory {
-	if in == nil || in.c == nil || in.c.memoryCount() == 0 || in.memory == nil || in.beginInvocation() != nil {
+	if in == nil || in.c == nil || in.c.memoryCount() == 0 || in.beginInvocation() != nil {
 		return nil
 	}
 	defer in.endInvocation()
+	if in.memory == nil {
+		return nil
+	}
 	if in.ownsMem && in.memory.observeOwner(in) != nil {
 		return nil
 	}

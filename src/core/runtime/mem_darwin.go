@@ -152,12 +152,13 @@ func ReleaseArena(a *Arena) error {
 	}
 	arenaCache.Lock()
 	if arenaCache.a == nil {
+		const arenaReuseKeepBytes = 64 << 10
 		dirtyEnd := roundUpPage(a.off)
 		if dirtyEnd > len(a.mem) {
 			dirtyEnd = len(a.mem)
 		}
-		if a.off > 0 && dirtyEnd >= pageSize {
-			_ = madviseFreeReusable(a.mem[:dirtyEnd])
+		if dirtyEnd > arenaReuseKeepBytes {
+			_ = madviseFreeReusable(a.mem[arenaReuseKeepBytes:dirtyEnd])
 		}
 		a.off = 0
 		a.zeroOnAlloc = true

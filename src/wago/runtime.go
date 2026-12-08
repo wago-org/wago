@@ -76,6 +76,9 @@ type Runtime struct {
 	capOrder      []Capability
 	pluginRuns    pluginRunList
 	instructions  pluginInstructions
+	firstInst     *Instance
+	firstInstSeq  uint64
+	preallocLazy  atomic.Pointer[preallocLazyInstance]
 }
 
 type runtimeInstanceReservation struct {
@@ -182,9 +185,9 @@ func WithImportOverridePolicy(p ImportOverridePolicy) RuntimeOption {
 // NewRuntime creates a runtime with no plugins loaded.
 func NewRuntime(opts ...RuntimeOption) *Runtime {
 	rt := &Runtime{
-		cfg:       NewRuntimeConfig(),
-		instances: map[*Instance]uint64{},
+		cfg: NewRuntimeConfig(),
 	}
+	rt.preallocLazy.Store(&preallocLazyInstance{})
 	if referenceStoreForImage {
 		rt.initReferenceStore()
 	}
@@ -324,6 +327,9 @@ func (rt *Runtime) registerInstance(in *Instance, reservation *runtimeInstanceRe
 		return fmt.Errorf("wago: runtime closed during instantiation")
 	}
 	rt.instanceSequence++
+	if rt.instances == nil {
+		rt.instances = make(map[*Instance]uint64, 4)
+	}
 	rt.instances[in] = rt.instanceSequence
 	if !standaloneBareImage && reservation != nil {
 		if rt.instanceReservations == nil {
@@ -342,7 +348,12 @@ func (rt *Runtime) directInstancesSnapshot() []*Instance {
 		value    *Instance
 		sequence uint64
 	}
-	ordered := make([]orderedInstance, 0, len(rt.instances))
+	ordered := make([]orderedInstance, 0, len(rt.instances)+1)
+	if rt.firstInst != nil {
+		if standaloneBareImage || rt.firstInst.instantiateOrigin() == InstantiateDirect {
+			ordered = append(ordered, orderedInstance{value: rt.firstInst, sequence: rt.firstInstSeq})
+		}
+	}
 	for in, sequence := range rt.instances {
 		// Plugin-managed instances are owned by their InstanceManager. Closing
 		// them here would tear down a provider's workers before dependent plugin
@@ -365,7 +376,12 @@ func (rt *Runtime) unregisterInstance(in *Instance) {
 		return
 	}
 	rt.mu.Lock()
-	delete(rt.instances, in)
+	if rt.firstInst == in {
+		rt.firstInst = nil
+		rt.firstInstSeq = 0
+	} else {
+		delete(rt.instances, in)
+	}
 	if standaloneBareImage {
 		rt.mu.Unlock()
 		return
@@ -907,6 +923,11 @@ func (rt *Runtime) instantiateOrigin(ctx context.Context, mod *Module, origin In
 	if mod.rt != rt {
 		return nil, fmt.Errorf("wago: Instantiate: %w", ErrForeignModule)
 	}
+	if origin == InstantiateDirect && !allowLoading && len(opts) == 0 {
+		if in, ok, err := rt.tryFastLazyInstantiate(ctx, mod); ok || err != nil {
+			return in, err
+		}
+	}
 	hooks, operation, err := rt.beginOperationGeneration("Instantiate", allowLoading)
 	if err != nil {
 		return nil, err
@@ -964,6 +985,9 @@ func (rt *Runtime) instantiateOrigin(ctx context.Context, mod *Module, origin In
 }
 
 func (rt *Runtime) resolveInstantiationImports(mod *Module, cfg instantiateConfig) (resolvedImports, map[uint32]struct{}, error) {
+	if len(mod.imports) == 0 && cfg.imports == nil && len(cfg.extraImports) == 0 && len(cfg.exactImports) == 0 {
+		return nil, nil, nil
+	}
 	var overrides resolvedImports
 	if cfg.imports != nil {
 		var err error
@@ -1296,7 +1320,7 @@ func (rt *Runtime) Close() error {
 	// place. Besides avoiding a needless goroutine, this prevents cooperative
 	// TinyGo builds from accumulating teardown tasks between short-lived runtime
 	// iterations.
-	finishInline := rt.activeOperations == 0 && len(rt.instances) == 0 &&
+	finishInline := rt.activeOperations == 0 && rt.firstInst == nil && len(rt.instances) == 0 &&
 		len(hooks) == 0 && len(internalClose) == 0 && pluginRunsEmpty(pluginRuns) &&
 		rt.referenceStoreEmptyForInlineClose()
 	rt.mu.Unlock()
@@ -1541,6 +1565,8 @@ func (rt *Runtime) rollbackCommittedPluginPlan(ctx context.Context) error {
 	if pluginRuntimeBuilt {
 		rt.resetPluginRegistrationLocked()
 	}
+	rt.firstInst = nil
+	rt.firstInstSeq = 0
 	rt.instances = map[*Instance]uint64{}
 	rt.instanceReservations = nil
 	rt.instanceSequence = 0

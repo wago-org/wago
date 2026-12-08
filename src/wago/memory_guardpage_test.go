@@ -116,7 +116,7 @@ func TestImportedMemoryGuardPageCrossInstance(t *testing.T) {
 		t.Fatalf("instantiate A: %v", err)
 	}
 	defer inA.Close()
-	if guarded, _ := inA.memory.importShape(); !guarded {
+	if guarded, _ := inA.Memory().importShape(); !guarded {
 		t.Fatal("A's memory should be guard-page backed under the guard tag")
 	}
 	memImport, err := inA.ExportedMemory("mem")

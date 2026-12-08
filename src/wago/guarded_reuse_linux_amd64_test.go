@@ -30,6 +30,9 @@ func TestGuardedReuseResizesAndClearsMemory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if err := in.ensureMaterialized(); err != nil {
+			t.Fatal(err)
+		}
 		if base != 0 && in.jm.LinMemBase() != base {
 			t.Fatal("guard reservation was not reused")
 		}

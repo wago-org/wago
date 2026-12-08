@@ -147,33 +147,67 @@ func releaseGuardedJobMemory(j *JobMemory) bool {
 
 func (j *JobMemory) decommitGuarded() error {
 	used := uintptr(roundUpPage(j.curBytes()))
-	if used == 0 {
+	initial := uintptr(j.linLen)
+	extent := used
+	if initial > extent {
+		extent = initial
+	}
+	if extent == 0 {
 		return nil
 	}
-	full := j.mem[:j.linOff+int(used)]
+	full := j.mem[:j.linOff+int(extent)]
 	lin := full[j.linOff:]
-	if err := syscall.Mprotect(lin, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+	if used > initial {
+		grown := lin[initial:used]
+		if err := syscall.Mprotect(grown, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+			return err
+		}
+		// Reclaim while the range is writable. On Intel macOS madviseDontNeed
+		// deliberately clears the range because Rosetta's MADV_ZERO does not discard
+		// translated pages; doing that after PROT_NONE would fault in host code.
+		if err := madviseDontNeed(grown); err != nil {
+			return err
+		}
+		if err := syscall.Mprotect(grown, syscall.PROT_NONE); err != nil {
+			return err
+		}
+	}
+	if initial == 0 {
+		return nil
+	}
+	if initial <= jobMemoryReclaimThreshold {
+		// Keep small initial regions writable while parked so a subsequent
+		// same-sized instance reuses the mapping without mprotect syscalls.
+		clear(lin[:initial])
+		return nil
+	}
+	if err := madviseDontNeed(lin[:initial]); err != nil {
 		return err
 	}
-	// Reclaim while the range is writable. On Intel macOS madviseDontNeed
-	// deliberately clears the range because Rosetta's MADV_ZERO does not discard
-	// translated pages; doing that after PROT_NONE would fault in host code.
-	if err := madviseDontNeed(lin); err != nil {
+	if err := syscall.Mprotect(lin[:initial], syscall.PROT_NONE); err != nil {
 		return err
 	}
-	return syscall.Mprotect(lin, syscall.PROT_NONE)
+	j.linLen = 0
+	return nil
 }
 
 func (j *JobMemory) rearmGuarded(linBytes, maxBytes int) error {
-	if linBytes > 0 {
-		lin := j.mem[:j.linOff+linBytes][j.linOff:]
-		if err := syscall.Mprotect(lin, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+	old := j.linLen
+	if linBytes > old {
+		grow := j.mem[:j.linOff+linBytes][j.linOff+old:]
+		if err := syscall.Mprotect(grow, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+			return err
+		}
+	} else if linBytes < old {
+		shrink := j.mem[:j.linOff+old][j.linOff+linBytes:]
+		if err := syscall.Mprotect(shrink, syscall.PROT_NONE); err != nil {
 			return err
 		}
 	}
 	j.mem = j.mem[:j.linOff+linBytes]
 	j.linLen = linBytes
 	clear(j.mem[j.linOff-basedataSize : j.linOff])
+	j.SetGuardOwner(j.reserveBase + uintptr(j.linOff))
 	j.putGuardedSizeCaches(linBytes, maxBytes)
 	return nil
 }

@@ -108,6 +108,9 @@ func TestCompileDefersExecutableCodeUntilInstantiate(t *testing.T) {
 		t.Fatalf("Instantiate: %v", err)
 	}
 	defer instance.Close()
+	if err := instance.ensureMaterialized(); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
 	if compiled.codeCache.mem == nil {
 		t.Fatal("first Instantiate did not allocate executable memory")
 	}

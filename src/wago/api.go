@@ -5264,6 +5264,11 @@ func sameExportName(a, b string) bool {
 // per-local-function entry offsets, for external profilers (e.g. writing a
 // /tmp/perf-<pid>.map JIT symbol map). Debug/introspection use only.
 func (in *Instance) CodeBase() (base uintptr, entries []int) {
+	if in != nil && in.hasLazyBacking() {
+		if in.beginInvocation() == nil {
+			defer in.endInvocation()
+		}
+	}
 	// Copy the entry table so callers cannot mutate the compiled module's
 	// (potentially shared) state through the returned slice.
 	return in.base, append([]int(nil), in.c.Entry...)

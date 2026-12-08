@@ -652,6 +652,9 @@ func TestRuntimeUsesConfiguredNativeStackCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer instance.Close()
+	if err := instance.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
 	if got := instance.eng.StackBytes(); got != 8<<20 {
 		t.Fatalf("instance native stack = %d, want %d", got, uint64(8<<20))
 	}

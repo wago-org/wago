@@ -89,6 +89,9 @@ func TestNativeIdleCacheResidencyDiagnostic(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer in.Close()
+			if err := in.ensureMaterialized(); err != nil {
+				t.Fatal(err)
+			}
 			address := in.eng.StackTop() - 1
 			owner := in.eng
 			logIdleMapping(t, "created", address)
@@ -115,6 +118,9 @@ func TestNativeIdleCacheResidencyDiagnostic(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer next.Close()
+			if err := next.ensureMaterialized(); err != nil {
+				t.Fatal(err)
+			}
 			t.Logf("same-engine-owner=%v", owner == next.eng)
 			if _, err := next.Invoke("f", 1); err != nil {
 				t.Fatal(err)
@@ -147,6 +153,9 @@ func TestNativeIdleCacheResidencyDiagnostic(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer in.Close()
+			if err := in.ensureMaterialized(); err != nil {
+				t.Fatal(err)
+			}
 			address, owner := in.nativeContext, in.ar
 			t.Logf("arena-required-bytes=%d", c.executionView().instantiateArenaNeed)
 			logIdleMapping(t, "initialized", address)
@@ -165,6 +174,9 @@ func TestNativeIdleCacheResidencyDiagnostic(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer next.Close()
+			if err := next.ensureMaterialized(); err != nil {
+				t.Fatal(err)
+			}
 			t.Logf("same-arena-owner=%v", owner == next.ar)
 			if _, err := next.Invoke("f", 1); err != nil {
 				t.Fatal(err)

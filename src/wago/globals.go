@@ -1470,8 +1470,12 @@ type validateMemo struct {
 	hostThunks     [2]compiledHostThunkCache
 	compileIndexes *compiledCacheIndexes
 
-	once sync.Once
-	err  error
+	once                   sync.Once
+	err                    error
+	compilerTrusted        bool
+	fastLazyEligible       bool
+	fastLazySyncMode       bool
+	fastLazyMaxResultSlots int
 	compiledGCFrameRootState
 	rv64RootedReceiptCache
 	structuralCallIdentities atomic.Pointer[structuralCallIdentityCache]
