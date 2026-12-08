@@ -911,6 +911,9 @@ func (c *Compiled) Close() error {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	cc.closed = true
+	if cc.mem != nil || c.lazyState() != nil {
+		c.code = nil
+	}
 	if indexes := c.loadCompileIndexes(); indexes != nil && indexes.pendingFinalizer != nil {
 		indexes.pendingFinalizer = nil
 	} else {
