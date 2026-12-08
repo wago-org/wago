@@ -88,29 +88,30 @@ func emitRVLoopFastPaths(
 	locals, localRefs []bool,
 	state *moduleState,
 	emit *integerEmitter,
-) {
+) int {
 	if !rvLoopFastPathsEnabled || emit == nil || emit.err != nil || emit.a.Err() != nil {
-		return
+		return -1
 	}
 	if profileEnabled {
-		return
+		return -1
 	}
 	hasMem0 := rvHasSimpleMem0(state)
 	if hasMem0 && rvByteXorMaskEnabled && emitRVByteXorMaskLoop(source, nlocals, locals, localRefs, emit) {
-		return
+		return -1
 	}
 	if hasMem0 && rvConstFillEnabled && emitRVConstFillLoop(source, nlocals, locals, localRefs, emit) {
-		return
+		return -1
 	}
 	if hasMem0 && rvFloatDotEnabled && emitRVFloatDotLoop(source, nlocals, locals, localRefs, emit) {
-		return
+		return -1
 	}
 	if hasMem0 && rvMinPlusBranchEnabled && emitRVMinPlusBranchLoop(source, nlocals, locals, localRefs, emit) {
-		return
+		return -1
 	}
-	if rvPureLaneEnabled {
-		emitRVPureLaneLoop(source, nlocals, locals, localRefs, hasMem0, emit)
+	if rvPureLaneEnabled && emitRVPureLaneLoop(source, nlocals, locals, localRefs, hasMem0, emit) {
+		return -1
 	}
+	return emitRVPopcountLoopSummary(source, nlocals, locals, localRefs, emit)
 }
 
 // -----------------------------------------------------------------------------

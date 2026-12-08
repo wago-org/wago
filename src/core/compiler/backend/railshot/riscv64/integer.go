@@ -470,11 +470,15 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				return integerSummary{}, e
 			}
 			h -= len(params)
+			skipLoopSite := -1
 			if op == 0x03 && live && emit != nil && len(params) == 0 && len(results) == 0 {
 				emit.flushExpressions(spillHome, false)
-				emitRVLoopFastPaths(&r, nlocals, locals, localRefs, state, emit)
+				skipLoopSite = emitRVLoopFastPaths(&r, nlocals, locals, localRefs, state, emit)
 			}
 			fr := integerControl{base: h, kind: op, params: params, results: results, paramRefs: paramRefs, resultRefs: resultRefs, entry: live, start: position(), falseSite: -1}
+			if skipLoopSite >= 0 {
+				fr.sites = append(fr.sites, skipLoopSite)
+			}
 			if buildfeatures.ExceptionHandling != 0 && op == 0x1f {
 				control, e := parseExceptionCatches(&r, state.exceptionModule, depth, &nextExceptionRoot)
 				if e != nil {

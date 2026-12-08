@@ -1008,7 +1008,11 @@ type compileScratchOwner struct {
 	asm     amd64.Asm
 }
 
-var idleSerialCompileScratch atomic.Pointer[compileScratchOwner]
+var (
+	idleSerialCompileScratch        atomic.Pointer[compileScratchOwner]
+	staticSerialCompileScratch      compileScratchOwner
+	staticSerialCompileScratchInUse atomic.Bool
+)
 
 func (o *compileScratchOwner) prepare(stackCap int) *scratch {
 	o.scratch.stack = &o.stack
@@ -1018,6 +1022,9 @@ func (o *compileScratchOwner) prepare(stackCap int) *scratch {
 }
 
 func takeSerialCompileScratch() *compileScratchOwner {
+	if staticSerialCompileScratchInUse.CompareAndSwap(false, true) {
+		return &staticSerialCompileScratch
+	}
 	if owner := idleSerialCompileScratch.Swap(nil); owner != nil {
 		return owner
 	}
@@ -1044,6 +1051,10 @@ func releaseSerialCompileScratch(owner *compileScratchOwner) {
 		ctrl:       frames,
 		ctrlMerges: merges,
 	}}
+	if owner == &staticSerialCompileScratch {
+		staticSerialCompileScratchInUse.Store(false)
+		return
+	}
 	idleSerialCompileScratch.CompareAndSwap(nil, owner)
 }
 
