@@ -850,6 +850,9 @@ func (in *Instance) tableDescriptor(index int) []byte {
 	if !tablesForImage || in == nil || in.c == nil || index < 0 || index >= in.c.tableCount() {
 		return nil
 	}
+	if in.hasLazyBacking() {
+		_ = in.ensureMaterialized()
+	}
 	if tableImportsForImage {
 		if _, imported := in.c.tableImportAt(index); imported {
 			table, ok := in.imports.table(in.c.tableImportBindingKey(index))
