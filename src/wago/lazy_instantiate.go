@@ -608,7 +608,7 @@ func (rt *Runtime) tryFastLazyInstantiate(ctx context.Context, mod *Module) (*In
 	}
 
 	rt.mu.Lock()
-	if rt.state != runtimeReady || rt.hooks.hasInstantiationHooks() || rt.callerResolverActive.Load() || rt.cfg.instanceLimits != nil {
+	if rt.state != runtimeReady || rt.loadHooks().hasInstantiationHooks() || rt.callerResolverActive.Load() || rt.cfg.instanceLimits != nil {
 		rt.mu.Unlock()
 		in.clearLazyBacking()
 		c.releaseCode()

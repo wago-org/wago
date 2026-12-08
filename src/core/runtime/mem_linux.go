@@ -78,9 +78,8 @@ func munmap(b []byte) error {
 
 // Arena is a bump allocator over stable off-heap memory.
 type Arena struct {
-	mem         []byte
-	off         int
-	zeroOnAlloc bool
+	mem []byte
+	off int
 }
 
 func NewArena(n int) (*Arena, error) {
@@ -108,7 +107,6 @@ func AcquireArena(n int) (*Arena, error) {
 		arenaCache.a = nil
 		arenaCache.Unlock()
 		a.off = 0
-		a.zeroOnAlloc = true
 		return a, nil
 	}
 	if a != nil && len(a.mem) < need {
@@ -122,11 +120,7 @@ func AcquireArena(n int) (*Arena, error) {
 }
 
 func (a *Arena) Alloc(n int) []byte {
-	b := a.AllocNoZero(n)
-	if a.zeroOnAlloc {
-		clear(b)
-	}
-	return b
+	return a.AllocNoZero(n)
 }
 
 // AllocNoZero skips explicit zeroing. Callers must fully initialize the bytes
@@ -146,14 +140,13 @@ func (a *Arena) Close() error {
 		return err
 	}
 	a.off = 0
-	a.zeroOnAlloc = false
 	return nil
 }
 
 // ReleaseArena returns a to the bounded cache or unmaps it if the cache is
-// occupied. All allocations and borrowed views must be released first. Reused
-// arenas zero each Alloc call; pages above the warm threshold are reclaimed
-// via MADV_DONTNEED so idle RSS stays bounded.
+// occupied. All allocations and borrowed views must be released first. A
+// successful private-anonymous MADV_DONTNEED guarantees zero-fill on reuse;
+// failure closes the mapping so stale bytes cannot be reused.
 func ReleaseArena(a *Arena) error {
 	if a == nil {
 		return nil
@@ -163,19 +156,10 @@ func ReleaseArena(a *Arena) error {
 	}
 	arenaCache.Lock()
 	if arenaCache.a == nil {
-		const arenaReuseKeepBytes = 64 << 10
-		dirtyEnd := roundUpPage(a.off)
-		if dirtyEnd > len(a.mem) {
-			dirtyEnd = len(a.mem)
+		if err := madviseDontNeed(a.mem); err != nil {
+			arenaCache.Unlock()
+			return a.Close()
 		}
-		if dirtyEnd > arenaReuseKeepBytes {
-			if err := madviseDontNeed(a.mem[arenaReuseKeepBytes:dirtyEnd]); err != nil {
-				arenaCache.Unlock()
-				return a.Close()
-			}
-		}
-		a.off = 0
-		a.zeroOnAlloc = true
 		arenaCache.a = a
 		arenaCache.Unlock()
 		return nil
