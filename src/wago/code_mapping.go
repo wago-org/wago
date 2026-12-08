@@ -638,16 +638,6 @@ func (c *Compiled) retainCodeRef() error {
 	return nil
 }
 
-func (c *Compiled) hasMappedCode() bool {
-	cc := c.loadCodeCache()
-	if cc == nil {
-		return false
-	}
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	return cc.mem != nil && cc.sealed
-}
-
 func (c *Compiled) materializeCodeRef() (uintptr, error) {
 	c.ensureCodeCache()
 	cc := c.codeCache

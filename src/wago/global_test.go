@@ -446,6 +446,9 @@ func TestInstantiateInitializesGlobalSlots(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer in.Close()
+	if err := in.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
 	if len(in.globalCells) != 2 {
 		t.Fatalf("global cells = %d, want 2", len(in.globalCells))
 	}
@@ -505,6 +508,12 @@ func TestInstantiateGlobalStorageIsPerInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer in2.Close()
+	if err := in1.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
+	if err := in2.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
 	writeGlobalObject(in1.globalCells[0], ValI32, 99)
 	if got := readGlobalObject(in2.globalCells[0], ValI32); got != 7 {
 		t.Fatalf("instance 2 global = %d, want initial 7", got)

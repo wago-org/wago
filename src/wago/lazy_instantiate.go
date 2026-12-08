@@ -323,9 +323,11 @@ func (b *instanceBuilder) tryLazyInstantiate(mappingOwner *Compiled) (*Instance,
 	if guardedGrowthForImage && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && c.boundsMode == BoundsChecksSignalsBased && c.HasMemory && c.MemMaxPages > c.MemMinPages {
 		in.guardCommitPages = c.MemMinPages + 1
 	}
-	maxResultSlots := c.maxResultSlots
-	if maxResultSlots == 0 && c.validateMemo != nil {
+	maxResultSlots := 0
+	if c.validateMemo != nil && c.validateMemo.compilerTrusted {
 		maxResultSlots = c.validateMemo.fastLazyMaxResultSlots
+	} else {
+		maxResultSlots = c.maxResultSlots
 	}
 	if maxResultSlots > 0 {
 		if maxResultSlots <= len(in.resultInline) {
@@ -578,9 +580,11 @@ func (rt *Runtime) tryFastLazyInstantiate(ctx context.Context, mod *Module) (*In
 	if guardedGrowthForImage && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && c.boundsMode == BoundsChecksSignalsBased && c.HasMemory && c.MemMaxPages > c.MemMinPages {
 		in.guardCommitPages = c.MemMinPages + 1
 	}
-	maxResultSlots := c.maxResultSlots
-	if maxResultSlots == 0 && c.validateMemo != nil {
+	maxResultSlots := 0
+	if c.validateMemo != nil && c.validateMemo.compilerTrusted {
 		maxResultSlots = c.validateMemo.fastLazyMaxResultSlots
+	} else {
+		maxResultSlots = c.maxResultSlots
 	}
 	if maxResultSlots > 0 {
 		if maxResultSlots <= len(in.resultInline) {
