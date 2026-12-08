@@ -170,9 +170,7 @@ func compileDirectLazy(
 	}
 	setCapturedOptimizationSelection(&compileOptions, cfg)
 	railshotConfigureResourceLimits(cfg, &compileOptions)
-	if requirements.features.IsEnabled(CoreFeatureTailCall) {
-		railshotConfigureNativeTail(requirements.features, cfg, &compileOptions)
-	}
+	railshotConfigureNativeTail(requirements.features, cfg, &compileOptions)
 	lazyState, err := newCompiledLazyState(m, compileOptions, validationAnalysis)
 	if err != nil {
 		return nil, true, wrapContextError("compile", err)
