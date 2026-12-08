@@ -38,6 +38,9 @@ func TestCompiledMapsExecutableCodeAtFirstInstantiate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer in.Close()
+	if err := in.ensureMaterialized(); err != nil {
+		t.Fatal(err)
+	}
 	if len(c.codeCache.mem) == 0 || len(c.code) == 0 {
 		t.Fatal("executable mapping or readable code view is empty")
 	}
