@@ -195,7 +195,8 @@ jobs:
           WAGO_APP_CORPUS_REFERENCE: wago-only
         run: |
           just test corpus "$CORPUS_PROFILE"
-          cd bench && go test -tags=wago_regalloccheck -count=1 -timeout 15m -run '^TestApplicationCorpusRuns$' ./suite -args "-wago.corpus=$CORPUS_PROFILE"
+          # Qualify application commands with the same compiler build shipped to users.
+          cd bench && go test -count=1 -timeout 15m -run '^TestApplicationCorpusRuns$' ./suite -args "-wago.corpus=$CORPUS_PROFILE"
 
   tinygo:
     name: TinyGo / ${{ matrix.name }}
