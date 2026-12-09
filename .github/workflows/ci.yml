@@ -86,13 +86,16 @@ jobs:
             bench/go.sum
             cli/wago-installer/go.mod
       - name: Build packages and CLI
+        shell: bash
         run: |
           go build ./...
           go build -tags wago_runtime ./cli/...
       - name: Run unit and contract tests
+        shell: bash
         run: |
           go test -tags=wago_regalloccheck -count=1 ./...
           go test -tags=wago_regalloccheck,wago_runtime -count=1 ./cli/...
+          (cd cli/wago-installer && go test -tags=wago_regalloccheck -count=1 ./...)
 
   spec-v3:
     name: Wasm 3.0 Spec / ${{ matrix.name }}
@@ -183,11 +186,14 @@ jobs:
             bench/go.mod
             bench/go.sum
             cli/wago-installer/go.mod
-      - name: Run corpus correctness suite
+      - name: Run corpus correctness and application suites
         env:
           CORPUS_PROFILE: ${{ github.event_name == 'pull_request' && 'quick' || 'all' }}
           WAGO_CORPUS_TIMEOUT: 20s
-        run: just test corpus "$CORPUS_PROFILE"
+          WAGO_APP_CORPUS_REFERENCE: wago-only
+        run: |
+          just test corpus "$CORPUS_PROFILE"
+          cd bench && go test -tags=wago_regalloccheck -count=1 -timeout 15m -run '^TestApplicationCorpusRuns$' ./suite -args "-wago.corpus=$CORPUS_PROFILE"
 
   ci-ok:
     name: CI
