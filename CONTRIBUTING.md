@@ -11,15 +11,7 @@ I'd reccomend starting with [README.md](README.md)
 for developer commands. Its first-class targets are linux/amd64,
 linux/arm64, linux/riscv64, darwin/amd64, darwin/arm64, windows/amd64, and
 windows/arm64. CI, release assets, and conformance gates cover these targets. Linux/riscv64 uses
-the native RISE runner and standard Go builds. See
-[FEATURES.md](FEATURES.md) for feature-level platform support.
-
-Read these files before you plan feature work:
-
-- [FEATURES.md](FEATURES.md) lists implemented and unsupported features.
-- [ROADMAP.md](ROADMAP.md) lists the current priorities.
-- [ARCHITECTURE.md](ARCHITECTURE.md) explains the main compiler and runtime
-  parts.
+the native RISE runner and standard Go builds.
 
 ## Set Up a Checkout
 
@@ -100,8 +92,6 @@ For a new opcode or module feature:
 2. Validate it against the WebAssembly type rules.
 3. Compile it completely or reject it clearly.
 4. Test successful execution and failure or trap behavior.
-5. Update [FEATURES.md](FEATURES.md) and [ROADMAP.md](ROADMAP.md) when support
-   status changes.
 
 Take extra care in runtime code. It crosses into native execution.
 
@@ -161,27 +151,9 @@ under standard Go; callers must retain their own length limits.
 
 ### WebAssembly Conformance
 
-[SPECTEST.md](SPECTEST.md) records results against the official WebAssembly
-testsuite. The WebAssembly 1.0 suite is vendored as the `tests/conformance/spec-v1` submodule
-at a pre-reference-types revision. `TestSpecExec` runs its `assert_return` and
-`assert_trap` assertions in isolated subprocesses. It needs the checked-out
-submodule and WABT's `wast2json` on `PATH`.
-
-`TestSpecExec` runs on linux/amd64, linux/arm64, and darwin/arm64. Regenerate
-the WebAssembly 1.0 report when conformance changes:
-
-```bash
-git submodule update --init tests/conformance/spec-v1
-WAGO_SPECTEST_WRITE=SPECTEST.md go test . -run TestSpecExec
-```
-
-The report's `note` column gives the first blocker for each file. A missing
-opcode can block a whole module. Commit the regenerated report with the
-conformance change.
-
-The pinned WebAssembly 2.0 wrappers need WABT and `tests/conformance/spec-v2`. Run
-`just test spec v2` when you change decoding, validation, linking, or execution
-semantics.
+Run `just test spec` to test all pinned WebAssembly spec suites. Use
+`just test spec v1`, `just test spec v2`, or `just test spec v3` for an
+individual suite. See [tests/README.md](tests/README.md) for test setup.
 
 ## Measure Performance and Stress
 

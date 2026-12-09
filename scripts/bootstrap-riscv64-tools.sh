@@ -3,8 +3,7 @@ set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo"
-command -v mise >/dev/null
-mise install go just gh wasm-tools
+command -v go >/dev/null
 
 missing=false
 for tool in qemu-riscv64 qemu-system-riscv64 riscv64-linux-gnu-objdump clang \
@@ -39,9 +38,9 @@ done
 ln -sfn "$interpreter" .tools/bin/wasm-spec-interpreter
 benchstat_version=v0.0.0-20261009192801-be2c69fb417e
 if [[ ! -x .tools/bin/benchstat ]] || \
-    ! mise exec -- go version -m .tools/bin/benchstat | \
+    ! go version -m .tools/bin/benchstat | \
       awk -v version="$benchstat_version" '$1 == "mod" && $2 == "golang.org/x/perf" && $3 == version { found = 1 } END { exit !found }'; then
-  mise exec -- env GOBIN="$repo/.tools/bin" \
+  GOBIN="$repo/.tools/bin" \
     go install "golang.org/x/perf/cmd/benchstat@$benchstat_version"
 fi
 
@@ -65,8 +64,6 @@ for profile in numeric float memory control multimemory memory64 fac call; do
 done
 scripts/bootstrap-wabt.sh --verify
 scripts/bootstrap-spec-interpreter.sh --verify
-mise exec -- go version
+go version
 qemu-riscv64 --version | head -1
 qemu-system-riscv64 --version | head -1
-mise exec -- just --version
-mise exec -- wasm-tools --version

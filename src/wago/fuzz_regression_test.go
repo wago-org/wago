@@ -417,8 +417,8 @@ func TestFuzzRegressionCorpus(t *testing.T) {
 	for _, id := range []string{"2137", "2140"} {
 		id := id
 		t.Run(id+"_extended_const", func(t *testing.T) {
-			// FEATURES.md advertises extended constant expressions, so these
-			// imported-global element initializers are required to compile and link.
+			// These imported-global element initializers exercise extended
+			// constant expressions.
 			testExtendedConstElementFixture(t, id)
 		})
 	}

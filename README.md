@@ -35,12 +35,10 @@ machine code.
 
 ## Why Wago?
 
-* **Fast and lightweight.** Using a few *kilobytes* of ram, we compile _5x quicker_ and execute _1.9x faster_ than wazero.
-* **Pure Go.** Embed Wago without CGO while keeping straightforward Go builds
-  and cross-compilation.
-* **Standards Compliant** We pass the [official WebAssembly test suite](https://github.com/WebAssembly/testsuite), millions of fuzzes, and many real-world corpora.
-* **Extensible by design.** WASI, the Component Model, and other host
-  capabilities live outside the core runtime as plugins.
+* **Fast and lightweight.** Using a few *megabits* of ram, we compile _7x quicker_ and execute _2.2x faster_ than wazero.
+* **Pure Go.** Embed Wago without CGO while keeping straightforward Go builds and cross-compilation.
+* **Wasm 3.0+** We pass the [official WebAssembly test suites](https://github.com/WebAssembly/testsuite), millions of fuzzes, and many real-world corpora.
+* **Extensible by design.** WASI, Component Model, and other host capabilities live outside the core runtime as plugins and don't bloat.
 * **Standalone executables** Compile your `.wasm` to _tiny_ native executables. Great for CLIs.
 
 > Pronounced wag-oh
@@ -101,12 +99,6 @@ Run the complete Go API example:
 go run github.com/wago-org/wago/examples/23-public-api@latest
 ```
 
-The example loads a checked-in `.wasm` fixture, registers host functions,
-compiles and instantiates it, and invokes exports by name and through a resolved
-`WasmFunc`.
-See
-[Embed Wago in Go](https://docs.wago.sh/guides/embed-wago) for the complete guide.
-
 Register synchronous imports with ordinary Go functions. Wago infers supported
 hot signatures once and dispatches them without reflection or allocation:
 
@@ -115,13 +107,6 @@ imports := wago.NewImports()
 imports.HostFunc("env", "add", func(a, b int32) int32 { return a + b })
 imports.HostFunc("math", "hypot", func(a, b float64) float64 { return math.Hypot(a, b) })
 ```
-
-For arbitrary arity, mixed scalar types, or references, use the same `HostFunc`
-method with `func(wago.HostCall)`. The call is a borrowed logical view supported
-under both Go and TinyGo. Eligible wide scalar signatures use the parked
-argument/result slots directly. High-arity adapters can process the borrowed raw
-ABI slices directly with `ParamSlots()` and `ResultSlots()`. V128 values are
-intentionally unsupported at host callback boundaries for now.
 
 Resolve an export once when it will be called repeatedly:
 
@@ -132,15 +117,6 @@ if err != nil {
 }
 out, err := step.Invoke(wago.I32(41))
 ```
-
-`Invoke` handles every supported arity. The returned slice is borrowed until
-the next invocation on that instance; copy slots that must survive another
-call. A `WasmFunc` does not hold an execution reservation between calls.
-
-For high-frequency one-way `(i32) -> ()` imports, `wago.I32HostEvent` avoids a
-Go stack transition for every call. Events are delivered in order after the
-native invocation returns. This is an explicit deferred contract; use a normal
-host function when Wasm must observe the callback's effects immediately.
 
 ## Build with selected WebAssembly features
 
@@ -226,10 +202,7 @@ See [NOTICE](NOTICE) for contributors and retained third-party attributions.
 
 [Documentation](https://docs.wago.sh) ·
 [Examples](examples/README.md) ·
-[Features](FEATURES.md) ·
-[Architecture](ARCHITECTURE.md) ·
 [Benchmarks](bench/README.md) ·
-[Roadmap](ROADMAP.md) ·
 [Contributing](CONTRIBUTING.md) ·
 [Issues](https://github.com/wago-org/wago/issues) ·
 [Sponsor us!](https://github.com/sponsors/JairusSW)

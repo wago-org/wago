@@ -43,14 +43,13 @@ Linux/RISC-V64 is supported by the ordinary build. The acceptance set covers
 spec conformance, runtime and host APIs, artifacts and compiler-free loading,
 snapshots, GC, threads, guard pages, plugins, and profiling.
 
-Run `scripts/bootstrap-riscv64-tools.sh` from the repository root. The script
-uses the versions in `mise.toml`, installs missing Debian system packages,
-checks out the recorded spec commits without forcing local changes, verifies
-WABT 1.0.41 and the official Core 3 interpreter, and prepares the RV64 fixtures.
-It also installs Clang/LLVM, RISC-V binutils, `perf`, and pinned `benchstat`.
-
-Run the tools through `mise exec --` or activate `mise` in your shell. The
-configuration adds the verified WABT binaries to `PATH` after bootstrap.
+Install Go and put it on your `PATH`, then run
+`scripts/bootstrap-riscv64-tools.sh` from the repository root. The script
+installs missing Debian system packages, checks out the recorded spec commits
+without forcing local changes, verifies WABT 1.0.41 and the official Core 3
+interpreter, and prepares the RV64 fixtures. It also installs Clang/LLVM,
+RISC-V binutils, `perf`, and pinned `benchstat`. The test script adds
+`.tools/bin` to its `PATH`.
 
 ```sh
 scripts/test-riscv64.sh --ci smoke
