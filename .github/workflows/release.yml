@@ -15,6 +15,9 @@ on:
         description: "Full 40-character main commit SHA that passed CI"
         required: true
         type: string
+      release_notes:
+        description: "Markdown release notes (blank to generate notes)"
+        type: string
 
 permissions:
   actions: read
@@ -465,12 +468,17 @@ jobs:
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           RESUME_DRAFT: ${{ steps.release.outputs.resume_draft }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
-          generated_notes=$(gh api --method POST \
-            "repos/${{ github.repository }}/releases/generate-notes" \
-            -f tag_name="$VERSION" -f target_commitish="$SOURCE_SHA" --jq .body)
-          printf '%s\n' "$generated_notes" |
-            sed 's/^## New Contributors$/## First-time contributors/' >release-notes.md
+          if [ -n "$RELEASE_NOTES" ]; then
+            printf '%s\n' "$RELEASE_NOTES" >release-notes.md
+          else
+            generated_notes=$(gh api --method POST \
+              "repos/${{ github.repository }}/releases/generate-notes" \
+              -f tag_name="$VERSION" -f target_commitish="$SOURCE_SHA" --jq .body)
+            printf '%s\n' "$generated_notes" |
+              sed 's/^## New Contributors$/## First-time contributors/' >release-notes.md
+          fi
           mapfile -t assets < <(find release -maxdepth 1 -type f -name 'wago-*' -print | sort)
           assets+=(release/release-manifest.json release/release-manifest.json.sha256)
           assets+=(release/LICENSE release/NOTICE release/LICENSES/Apache-2.0.txt)

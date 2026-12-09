@@ -6,6 +6,8 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ## [Unreleased]
 
+## [v0.1.0-beta.16] - 2026-12-09
+
 ### Added
 
 - Run WASI Preview 2 and Preview 3 command components with `wago run` when
@@ -120,6 +122,14 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Documentation and CI
 
+- Refresh README performance and feature highlights, remove obsolete
+  repository docs and root-level Go tests, and use tools on `PATH` for local
+  RISC-V checks.
+  ([`3f6cd1642`](https://github.com/wago-org/wago/commit/3f6cd1642bb7904939fa36a86f6d23dbf0ea6557))
+- Qualify rewritten pushes to `main` when the previous tip is unavailable and
+  give Linux and Windows standalone integration builds more time in CI.
+  ([`8d524f50e`](https://github.com/wago-org/wago/commit/8d524f50e2de291d6c5be678af9f5b75ce260034),
+  [`4fc75cdad`](https://github.com/wago-org/wago/commit/4fc75cdada0b5455e6449bff1e86276c138b77c8))
 - Replace the README header with light and dark dot-matrix banners.
   ([`bd9f7b90c`](https://github.com/wago-org/wago/commit/bd9f7b90cf09994bec99ca9470f3090f1cec4db1))
 - Retry benchmark dependency downloads before native platform tests.
@@ -1108,7 +1118,8 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
   incomplete typed-select immediate decoding.
 - Fixed Beta discovery and retracted legacy tagged Canary module versions.
 
-[Unreleased]: https://github.com/wago-org/wago/compare/ccc1e1cacf9e45f1f8cb75198e7e1a488396ad81...HEAD
+[Unreleased]: https://github.com/wago-org/wago/compare/v0.1.0-beta.16...HEAD
+[v0.1.0-beta.16]: https://github.com/wago-org/wago/compare/ccc1e1cacf9e45f1f8cb75198e7e1a488396ad81...v0.1.0-beta.16
 [v0.1.0-beta.15]: https://github.com/wago-org/wago/compare/v0.1.0-beta.14...v0.1.0-beta.15
 [v0.1.0-beta.14]: https://github.com/wago-org/wago/compare/v0.1.0-beta.13...v0.1.0-beta.14
 [v0.1.0-beta.13]: https://github.com/wago-org/wago/compare/v0.1.0-beta.12...v0.1.0-beta.13
