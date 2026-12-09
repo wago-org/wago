@@ -30,7 +30,7 @@ env:
 jobs:
   lint:
     name: Lint
-    runs-on: ubuntu-26.04
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -70,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON((github.event_name == 'pull_request' && github.event.pull_request.draft) && '[{"name":"Linux amd64","runner":"ubuntu-26.04"}]' || '[{"name":"Linux amd64","runner":"ubuntu-26.04"},{"name":"Linux arm64","runner":"ubuntu-26.04-arm"},{"name":"macOS arm64","runner":"macos-15"},{"name":"Windows amd64","runner":"windows-2025-vs2026"}]') }}
+        include: ${{ fromJSON((github.event_name == 'pull_request' && github.event.pull_request.draft) && '[{"name":"Linux amd64","runner":"blacksmith-4vcpu-ubuntu-2604"}]' || '[{"name":"Linux amd64","runner":"blacksmith-4vcpu-ubuntu-2604"},{"name":"Linux arm64","runner":"blacksmith-4vcpu-ubuntu-2604-arm"},{"name":"macOS arm64","runner":"blacksmith-6vcpu-macos-15"},{"name":"Windows amd64","runner":"blacksmith-4vcpu-windows-2025"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
@@ -106,11 +106,11 @@ jobs:
       matrix:
         include:
           - name: Linux amd64
-            runner: ubuntu-26.04
+            runner: blacksmith-4vcpu-ubuntu-2604
           - name: Linux arm64
-            runner: ubuntu-26.04-arm
+            runner: blacksmith-4vcpu-ubuntu-2604-arm
           - name: macOS arm64
-            runner: macos-15
+            runner: blacksmith-6vcpu-macos-15
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
@@ -166,9 +166,9 @@ jobs:
       matrix:
         include:
           - name: Linux amd64
-            runner: ubuntu-26.04
+            runner: blacksmith-4vcpu-ubuntu-2604
           - name: Linux arm64
-            runner: ubuntu-26.04-arm
+            runner: blacksmith-4vcpu-ubuntu-2604-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
@@ -204,9 +204,9 @@ jobs:
       matrix:
         include:
           - name: Linux amd64
-            runner: ubuntu-26.04
+            runner: blacksmith-4vcpu-ubuntu-2604
           - name: Linux arm64
-            runner: ubuntu-26.04-arm
+            runner: blacksmith-4vcpu-ubuntu-2604-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
@@ -297,7 +297,7 @@ jobs:
     name: CI
     if: always() && !cancelled()
     needs: [lint, build, spec-v3, corpus, tinygo, riscv64]
-    runs-on: ubuntu-26.04
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
       - name: Verify all required jobs succeeded
         shell: bash

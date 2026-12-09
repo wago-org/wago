@@ -1,4 +1,5 @@
-# Hosted labels newer than the pinned actionlint version, plus the custom RV64 runner.
+# Hosted labels newer than the pinned actionlint version, the custom RV64 runner,
+# and Blacksmith runners.
 self-hosted-runner:
   labels:
     - ubuntu-26.04
@@ -8,3 +9,4 @@ self-hosted-runner:
     - windows-2025-vs2026
     - windows-11-vs2026-arm
     - ubuntu-24.04-riscv
+    - blacksmith-*
