@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var repeatedStoreRegionEnabled = os.Getenv("WAGO_ARM64_NO_REPEATED_STORE_REGION") != "1"
+var repeatedStoreRegionEnabled = true
 
 // A short NOP run is cheap enough to leave size-stable. Longer deleted regions
 // would still consume frontend bandwidth on every execution, so skip them with

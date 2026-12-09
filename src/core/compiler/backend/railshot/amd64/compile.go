@@ -39,26 +39,26 @@ import (
 // flush-to-slot + reload. Default ON (fib_rec −13.7%, json-as serialize −1.5%, no
 // regressions; validated against the spec suite + full corpus differential).
 // WAGO_REG_MERGE=0 restores the slot path — kept as the reference oracle for A/B.
-var regMergeEnabled = os.Getenv("WAGO_REG_MERGE") != "0"
+var regMergeEnabled = true
 
 // Binding-time Go classification permits direct control-frame calls in bounded numeric functions.
-var nativeLeafHostEnabled = os.Getenv("WAGO_AMD64_NO_NATIVE_LEAF_HOST") != "1"
+var nativeLeafHostEnabled = true
 
-var directGoImportEnabled = os.Getenv("WAGO_AMD64_NO_DIRECT_GO_IMPORT") != "1"
+var directGoImportEnabled = true
 
 // Lend R11 to guarded call-making local pins. The second lease below can
 // also use R10; call capture and spill contracts still apply.
 // WAGO_AMD64_GUARD_CALL_PIN=0 restores the previous pin pool for comparison.
-var guardCallPinEnabled = os.Getenv("WAGO_AMD64_GUARD_CALL_PIN") != "0"
+var guardCallPinEnabled = true
 
 // A second lease for numeric guarded callers keeps the existing local homes
 // first, then offers R10. GC, EH, and custom lowering retain their current
 // scratch contracts. Set WAGO_AMD64_SECOND_CALL_PIN=0 for comparison.
-var guardSecondCallPinEnabled = os.Getenv("WAGO_AMD64_SECOND_CALL_PIN") != "0"
+var guardSecondCallPinEnabled = true
 
 // Keep the guarded R9 local lease conservative around bulk memory, table
 // mutation, and inlined callees with unpropagated scratch uses.
-var guardThirdCallPinEnabled = os.Getenv("WAGO_AMD64_THIRD_CALL_PIN") != "0"
+var guardThirdCallPinEnabled = true
 
 func thirdCallPinEligible(flags funcHintFlags, inlineCallees int) bool {
 	return inlineCallees == 0 && !flags.has(hintUsesBulkMem|hintMutatesTable)
@@ -107,13 +107,13 @@ var gcSharedStubsEnabled bool
 // sharedAdaptersEnabled lets compact code replace byte-identical register-ABI
 // host adapters with compact function-local target thunks plus one cold
 // module copy. WAGO_AMD64_NO_SHARED_ADAPTERS=1 retains adapter-tail sharing.
-var sharedAdaptersEnabled = os.Getenv("WAGO_AMD64_NO_SHARED_ADAPTERS") != "1"
+var sharedAdaptersEnabled = true
 
 // stackDeltaAdapterThunkEnabled pushes an internal-entry delta before jumping
 // to the shared adapter. Its fixed prefix consumes that delta and restores the
 // original host stack before running the existing adapter body.
 // The kill switch restores the former LEA/JMP thunk byte for byte.
-var stackDeltaAdapterThunkEnabled = os.Getenv("WAGO_AMD64_NO_STACK_DELTA_ADAPTER_THUNK") != "1"
+var stackDeltaAdapterThunkEnabled = true
 
 // gcResolveReuseEnabled retains one resolved object address only across a
 // compiler-proven straight-line, safepoint-free region. The compact local remains
@@ -124,18 +124,18 @@ var gcResolveReuseEnabled bool
 // scan proves table 0 is a private, never-mutated table of same-module functions
 // (no home/tag fork, and a monomorphic table becomes a direct call). Default ON;
 // WAGO_AMD64_NO_IMMUTABLE_TABLE=1 restores the general indirect path for A/B.
-var immutableLocalTableEnabled = os.Getenv("WAGO_AMD64_NO_IMMUTABLE_TABLE") != "1"
+var immutableLocalTableEnabled = true
 
 // immutableTableTypeEnabled removes call_indirect's dynamic type check only when
 // the immutable table is uniformly typed. Default ON; WAGO_AMD64_NO_IMMUTABLE_TABLE_TYPE=1
 // keeps the type check for A/B.
-var immutableTableTypeEnabled = os.Getenv("WAGO_AMD64_NO_IMMUTABLE_TABLE_TYPE") != "1"
+var immutableTableTypeEnabled = true
 
 // linearStoreForwardEnabled keeps an owned full-width store value in a register
 // across a very short window (local.get leaves + the exact matching load) so an
 // immediately re-read linear-memory slot forwards the value instead of reloading
 // it. Default ON; WAGO_AMD64_NOMEMFWD=1 disables it for A/B.
-var linearStoreForwardEnabled = os.Getenv("WAGO_AMD64_NOMEMFWD") != "1"
+var linearStoreForwardEnabled = true
 
 // unaryLocalSinkEnabled / teeLocalSinkEnabled extend in-place local-result
 // sinking (`local.set $x (op (local.get $x) …)` computed straight into x's
@@ -143,34 +143,34 @@ var linearStoreForwardEnabled = os.Getenv("WAGO_AMD64_NOMEMFWD") != "1"
 // producers, and the `local.tee` form. Default ON; WAGO_AMD64_NOUNARYSINK /
 // WAGO_AMD64_NOTEESINK disable them for A/B. Mirrors arm64.
 var (
-	unaryLocalSinkEnabled = os.Getenv("WAGO_AMD64_NOUNARYSINK") != "1"
-	teeLocalSinkEnabled   = os.Getenv("WAGO_AMD64_NOTEESINK") != "1"
+	unaryLocalSinkEnabled = true
+	teeLocalSinkEnabled   = true
 )
 
 // entryArgPinsEnabled lets a call-free reg-ABI leaf pin hot locals in the free
 // incoming-arg registers (R9-R11 past the param count). Default ON;
 // WAGO_AMD64_NO_ENTRY_ARG_PINS=1 disables it for A/B.
-var entryArgPinsEnabled = os.Getenv("WAGO_AMD64_NO_ENTRY_ARG_PINS") != "1"
+var entryArgPinsEnabled = true
 
 // inlineCallFreeHintsEnabled lets a function whose every direct call is inlined be
 // planned as call-free (aggressive pins, no STACK_REG spill model), since inline
 // targets are call-free leaves. Default ON; WAGO_AMD64_NO_INLINE_CALLFREE=1
 // disables it for A/B.
-var inlineCallFreeHintsEnabled = os.Getenv("WAGO_AMD64_NO_INLINE_CALLFREE") != "1"
+var inlineCallFreeHintsEnabled = true
 
 // extendedFPPinsEnabled lets a function use the WARP-sized float-local pin pool
 // beyond baseFPPins. Default ON; WAGO_AMD64_NO_EXTFPPINS=1 caps at baseFPPins.
-var extendedFPPinsEnabled = os.Getenv("WAGO_AMD64_NO_EXTFPPINS") != "1"
+var extendedFPPinsEnabled = true
 
 // vexFloatMemEnabled folds a scalar float memory operand into a non-destructive
 // AVX operation, avoiding the legacy source-to-scratch copy for borrowed locals.
 // Default ON; WAGO_AMD64_NO_VEX_FLOAT_MEM=1 restores the two-operand sequence.
-var vexFloatMemEnabled = os.Getenv("WAGO_AMD64_NO_VEX_FLOAT_MEM") != "1"
+var vexFloatMemEnabled = true
 
 // multiBoundsCertEnabled keeps independent straight-line bounds proofs for a
 // small set of address sources. Default ON; WAGO_AMD64_SINGLE_BOUNDS_CERT=1
 // restores the original one-entry certificate for A/B.
-var multiBoundsCertEnabled = os.Getenv("WAGO_AMD64_SINGLE_BOUNDS_CERT") != "1"
+var multiBoundsCertEnabled = true
 
 // v128LocalPinsEnabled keeps hot v128 locals in an XMM register for the whole
 // function instead of reloading them from the frame slot on every SIMD op — the
@@ -186,92 +186,92 @@ var v128LocalPinsEnabled bool
 // selects RIP-relative literals for implicit scalar-float sign/magnitude masks.
 // The amd64 analog of arm64 preloadV128Consts. Default ON;
 // WAGO_AMD64_NO_V128_CONST_CACHE=1 disables both uses for A/B.
-var v128ConstCacheEnabled = os.Getenv("WAGO_AMD64_NO_V128_CONST_CACHE") != "1"
+var v128ConstCacheEnabled = true
 
 // treeOrderEnabled lets commutative, non-trapping Valent trees choose which
 // child is evaluated first from a bounded register-need estimate. It adds no
 // per-node state: maxDeferDepth bounds the recursive inspection.
-var treeOrderEnabled = os.Getenv("WAGO_AMD64_NO_TREE_ORDER") != "1"
+var treeOrderEnabled = true
 
 // associativeTreeEnabled covers small, trap-free associative trees as one
 // accumulator instead of materializing their internal binary nodes.
-var associativeTreeEnabled = os.Getenv("WAGO_AMD64_NO_ASSOC_TREE") != "1"
+var associativeTreeEnabled = true
 
 // Addition trees flatten only at higher estimated register pressure; zero
 // retains balanced lowering for paired measurements.
-var associativeAddTreeEnabled = os.Getenv("WAGO_AMD64_ASSOC_ADD") != "0"
+var associativeAddTreeEnabled = true
 
 // intervalRegionPinsEnabled reuses GP registers across integer local lifetimes
 // in bounded, call-free straight-line functions. Unlike whole-function hot-local
 // pins, the regional cache is pressure-spillable and returns a register at the
 // local's final get. WAGO_AMD64_INTERVAL_REGIONS=0 keeps the old whole-function
 // pin allocator as an A/B and correctness oracle.
-var intervalRegionPinsEnabled = os.Getenv("WAGO_AMD64_INTERVAL_REGIONS") != "0"
+var intervalRegionPinsEnabled = true
 
 // Reconcile a small regional local cache at calls and control boundaries.
 // WAGO_AMD64_INTERVAL_CONTROL=0 retains the previous whole-function pins.
-var intervalControlEnabled = os.Getenv("WAGO_AMD64_INTERVAL_CONTROL") != "0"
+var intervalControlEnabled = true
 
 // Call-free regional functions reconcile dedicated pins to register homes.
-var callFreeRegMergesEnabled = os.Getenv("WAGO_AMD64_CALLFREE_REG_MERGES") != "0"
+var callFreeRegMergesEnabled = true
 
 // intervalNextUseEnabled builds a compact per-local event tape for bounded
 // straight-line regions, letting eviction choose the farthest next access and
 // discard values killed by a later definition. RuntimeConfig optimization
 // selection retains the former static-hotness victim policy as an oracle.
-var intervalNextUseEnabled = os.Getenv("WAGO_AMD64_NO_INTERVAL_NEXT_USE") != "1"
+var intervalNextUseEnabled = true
 
 // intervalScratchLeaseEnabled lets straight-line integer regions with at most
 // one result borrow RDX when the hint scan proves that no div/rem instruction
 // needs the architectural pair. Ordinary expression pressure can still evict
 // the cache.
-var intervalScratchLeaseEnabled = os.Getenv("WAGO_AMD64_NO_INTERVAL_SCRATCH_LEASE") != "1"
+var intervalScratchLeaseEnabled = true
 
 // intervalR8LeaseEnabled lends the last fixed-scratch GPR to regional integer
 // locals only when module and function facts exclude every lowering with an
 // implicit R8 role. WAGO_AMD64_NO_INTERVAL_R8_LEASE=1 keeps R8 reserved.
-var intervalR8LeaseEnabled = os.Getenv("WAGO_AMD64_NO_INTERVAL_R8_LEASE") != "1"
+var intervalR8LeaseEnabled = true
 
-var shiftOwnedDestinationEnabled = os.Getenv("WAGO_AMD64_SHIFT_OWNED_DESTINATION") != "0"
+var shiftOwnedDestinationEnabled = true
 
 // countedLoopLatchEnabled folds exact non-interruptible top-tested countdown
 // loops onto their decrement flags. WAGO_AMD64_NO_COUNTED_LOOP_LATCH=1 keeps
 // the ordinary header-test backedge.
-var countedLoopLatchEnabled = os.Getenv("WAGO_AMD64_NO_COUNTED_LOOP_LATCH") != "1"
+var countedLoopLatchEnabled = true
 
 // linearSumLoopEnabled hoists one exact bounds proof and unrolls recognized
 // scalar i64 memory reductions across four native accumulators. RuntimeConfig
 // selection retains the ordinary counted-loop lowering as an oracle.
-var linearSumLoopEnabled = os.Getenv("WAGO_AMD64_NO_LINEAR_SUM_LOOP") != "1"
+var linearSumLoopEnabled = true
 
 // callFreeLoopColdExitEnabled defers pinned-local reconciliation from a loop's
 // hot conditional fall-through to its taken exit when a complete scan proves
 // the loop cannot call, grow memory, or enter a helper.
-var callFreeLoopColdExitEnabled = os.Getenv("WAGO_AMD64_NO_CALLFREE_LOOP_COLD_EXIT") != "1"
+var callFreeLoopColdExitEnabled = true
 
 // intervalI64WeightEnabled prices a packed full-width local reload above an i32
 // reload when regional pressure chooses an eviction victim. The relative score
 // changes only cache residency; canonical frame values remain authoritative.
 // WAGO_AMD64_NO_INTERVAL_I64_WEIGHT=1 restores equal-width scoring for A/B.
-var intervalI64WeightEnabled = os.Getenv("WAGO_AMD64_NO_INTERVAL_I64_WEIGHT") != "1"
+var intervalI64WeightEnabled = true
 
 // memory32AddrZExtElimEnabled avoids a redundant self-move when the storage
 // form feeding a memory32 access already guarantees a zero upper half. Default
 // ON; WAGO_AMD64_NO_ADDR_ZEXT_ELIM=1 disables it for A/B.
-var memory32AddrZExtElimEnabled = os.Getenv("WAGO_AMD64_NO_ADDR_ZEXT_ELIM") != "1"
+var memory32AddrZExtElimEnabled = true
 
 // canonicalI32CarriersEnabled canonicalizes call-free i32 pinned-local ingress
 // and consumes regional pins and spill slots in their canonical 32-bit form,
 // avoiding repeated memory32 cleanup.
 // Default ON; WAGO_AMD64_NO_CANONICAL_I32=1 disables it for A/B.
-var canonicalI32CarriersEnabled = os.Getenv("WAGO_AMD64_NO_CANONICAL_I32") != "1"
+var canonicalI32CarriersEnabled = true
 
 // valueFactsEnabled carries bounded upper-zero and boolean provenance on Valent
 // nodes. WAGO_AMD64_NOPROVENANCE=1 retains the pre-facts path for A/B checks.
-var valueFactsEnabled = os.Getenv("WAGO_AMD64_NOPROVENANCE") != "1"
+var valueFactsEnabled = true
 
 // Captured address proofs are enabled by default; zero provides an A/B control.
-var capturedBoundsEnabled = os.Getenv("WAGO_AMD64_CAPTURED_BOUNDS") != "0"
+var capturedBoundsEnabled = true
 
 // bmi2RorxEnabled uses BMI2's non-destructive immediate rotate. It is off in
 // the low-level backend default and selected by the public runtime only after
@@ -281,7 +281,7 @@ var bmi2RorxEnabled bool
 // smallFrameElideEnabled drops the frame entirely (frameSize 0, so `sub/add rsp`
 // adjust nothing) for a register-homed call-free reg-ABI leaf whose frame slots
 // are never touched. Default ON; WAGO_AMD64_NO_FRAME_ELIDE=1 disables it for A/B.
-var smallFrameElideEnabled = os.Getenv("WAGO_AMD64_NO_FRAME_ELIDE") != "1"
+var smallFrameElideEnabled = true
 
 // storeForward is the one-entry linear store→load forwarding window: a store's
 // value register kept live for an immediately-following load of the same local
@@ -1999,7 +1999,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 	// This is a module invariant. Resolve it once rather than rescanning imports
 	// for every function.
 	opts.SyncHostCalls = opts.SyncHostCalls || opts.GCStructHelpers || opts.GCArrayHelpers || moduleUsesSyncHostCalls(m, opts.ImportBindings)
-	selection, err := optimizationBindings.ResolveSnapshot(opts.Optimizations, opts.OptimizationSnapshot, opts.OptimizationDeltas)
+	selection, err := resolveSelection(opts)
 	if err != nil {
 		return nil, fmt.Errorf("amd64: %w", err)
 	}

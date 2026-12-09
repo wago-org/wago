@@ -10,12 +10,11 @@
 package arm64
 
 import (
-	"os"
 	"sort"
 )
 
-var nativeLoopConstEnabled = os.Getenv("WAGO_ARM64_NO_NATIVE_LOOP_CONST") != "1"
-var nativeLoopConstLayoutOnly = os.Getenv("WAGO_ARM64_NATIVE_LOOP_CONST_LAYOUT_ONLY") == "1"
+var nativeLoopConstEnabled = true
+var nativeLoopConstLayoutOnly = false
 
 type nativeLoopConstant struct {
 	pc, words int

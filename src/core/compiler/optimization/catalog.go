@@ -93,8 +93,15 @@ func (s Snapshot) ResolveSelection(overrides map[string]bool) (Selection, error)
 // copy into a compilation policy and read concurrently for the compilation's
 // lifetime.
 type Selection struct {
-	bindings *Bindings
-	bits     [2]uint64
+	bindings   *Bindings
+	bits       [2]uint64
+	allEnabled bool
+}
+
+// AllEnabledSelection returns a lightweight selection in which every
+// architecture option is enabled, without initializing the catalog bindings.
+func AllEnabledSelection() Selection {
+	return Selection{allEnabled: true}
 }
 
 // Option is a pre-resolved flag owned by one architecture's Bindings. Backends
@@ -119,6 +126,9 @@ func (s Selection) Enabled(name string) bool {
 // EnabledOption reports whether a pre-resolved option is enabled. An option
 // from another architecture is rejected just like an unknown string name.
 func (s Selection) EnabledOption(option Option) bool {
+	if s.allEnabled {
+		return true
+	}
 	return s.bindings != nil && s.bindings == option.bindings && s.bits[option.word]&option.mask != 0
 }
 
@@ -126,11 +136,11 @@ func (s Selection) EnabledOption(option Option) bool {
 // same Bindings that produced this Selection. Backend initialization validates
 // that ownership once, so per-instruction lowering need only test the bit.
 func (s *Selection) EnabledResolvedOption(option Option) bool {
-	return s.bits[option.word]&option.mask != 0
+	return s.bits[option.word]&option.mask != 0 || s.allEnabled
 }
 
 // Valid reports whether the selection was resolved by a Bindings owner.
-func (s Selection) Valid() bool { return s.bindings != nil }
+func (s Selection) Valid() bool { return s.bindings != nil || s.allEnabled }
 
 // Owns reports whether the supplied selection was resolved by these bindings.
 func (b *Bindings) Owns(s Selection) bool { return s.bindings == b }

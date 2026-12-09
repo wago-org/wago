@@ -11,12 +11,11 @@ package amd64
 
 import (
 	"math"
-	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 )
 
-var constantFloatDivisionEnabled = os.Getenv("WAGO_AMD64_NO_CONST_FLOAT_DIV") != "1"
+var constantFloatDivisionEnabled = true
 
 func (f *fn) constantFloatDivision(op byte, f64 bool, divisor *elem) (hi, lo uint64, ok bool) {
 	if !constantFloatDivisionEnabled || op != 0x5e || !f64 || !divisor.isValue() ||

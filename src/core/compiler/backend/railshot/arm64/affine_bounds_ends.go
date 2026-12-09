@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var affineBoundsKeepEnds = os.Getenv("WAGO_ARM64_AFFINE_BOUNDS_KEEP_ENDS") == "1"
+var affineBoundsKeepEnds = false
 
 // A removed bound comparison need not make its ADD result dead. Track possible
 // differences through this one straight-line loop, starting with all candidates

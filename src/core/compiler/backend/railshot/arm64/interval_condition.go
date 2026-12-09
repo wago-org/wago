@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var regionalConditionFusionEnabled = os.Getenv("WAGO_ARM64_NO_REGIONAL_CONDITION_FUSION") != "1"
+var regionalConditionFusionEnabled = true
 
 // Regional locals still need canonical homes at every edge. A pure condition
 // can stay deferred while those homes are written: demoting its borrowed local

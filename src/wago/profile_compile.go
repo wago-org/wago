@@ -10,10 +10,10 @@
 package wago
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	sha256 "github.com/wago-org/wago/internal/sha256lite"
 	"runtime"
 
 	"github.com/wago-org/wago/internal/jitprofile"

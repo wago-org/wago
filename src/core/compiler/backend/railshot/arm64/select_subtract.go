@@ -9,11 +9,7 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var selectSubtractEnabled = os.Getenv("WAGO_ARM64_NO_SELECT_SUBTRACT") != "1"
+var selectSubtractEnabled = true
 
 func isSelectLocal(e *elem) bool {
 	return e != nil && e.elemKind() == ekValue && (e.st.kind == stLocalReg || e.st.kind == stLocalRef) && !e.st.hasGCRoot()

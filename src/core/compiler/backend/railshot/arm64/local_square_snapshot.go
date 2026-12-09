@@ -9,6 +9,4 @@
 
 package arm64
 
-import "os"
-
-var localSquareSnapshotEnabled = os.Getenv("WAGO_ARM64_NO_LOCAL_SQUARE_SNAPSHOT") != "1"
+var localSquareSnapshotEnabled = true

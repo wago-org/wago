@@ -9,8 +9,8 @@ package wago
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"fmt"
+	sha256 "github.com/wago-org/wago/internal/sha256lite"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/codegen"
 	"github.com/wago-org/wago/src/core/compiler/wasm"

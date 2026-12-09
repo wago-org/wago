@@ -11,12 +11,11 @@ package amd64
 
 import (
 	"math/bits"
-	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var modularLoadGroupEnabled = os.Getenv("WAGO_AMD64_MODULAR_LOAD_GROUP") != "0"
+var modularLoadGroupEnabled = true
 
 // modularLoadAddress recognizes wrapping i32 source arithmetic, not the
 // widened memory immediate. The bounded group currently covers word loads.

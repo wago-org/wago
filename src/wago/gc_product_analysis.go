@@ -7,17 +7,9 @@
 
 package wago
 
-import "os"
-
 // Feature requirements are already proved by validation.
 // It avoids product hashes and opcode walks for modules that cannot use GC.
-var gcProductRequiredGateEnabled bool
-
-func init() {
-	if wasmGCBuilt {
-		gcProductRequiredGateEnabled = os.Getenv("WAGO_GC_PRODUCT_GATE") != "0"
-	}
-}
+var gcProductRequiredGateEnabled = wasmGCBuilt
 
 func gcProductAnalysisNeeded(required CoreFeatures) bool {
 	return wasmGCBuilt && (!gcProductRequiredGateEnabled || required.IsEnabled(CoreFeatureGC))

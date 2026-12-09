@@ -9,8 +9,4 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var shiftedIntegerMultiplyEnabled = os.Getenv("WAGO_ARM64_NO_SHIFTED_INTEGER_MULTIPLY") != "1"
+var shiftedIntegerMultiplyEnabled = true

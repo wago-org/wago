@@ -11,7 +11,6 @@ package amd64
 
 import (
 	"fmt"
-	"os"
 	"sort"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
@@ -34,14 +33,14 @@ func (f *fn) refreshCachedMemoryBoundAfterExternalCall() {
 
 // regABIEnabled turns on the register-based internal-call ABI (default on;
 // WAGO_Amd64_NOREGABI=1 forces the wrapper ABI everywhere, for A/B measurement).
-var regABIEnabled = os.Getenv("WAGO_Amd64_NOREGABI") != "1"
+var regABIEnabled = true
 
 // noStackFence skips the per-entry stack-overflow fence check (A/B measurement).
-var noStackFence = os.Getenv("WAGO_Amd64_NOFENCE") == "1"
+var noStackFence = false
 
 // noStackReg disables the WARP STACK_REG lazy local model (reverts to spill-all/
 // reload-all around calls, no branch reconcile) — A/B measurement.
-var noStackReg = os.Getenv("WAGO_Amd64_NOSTACKREG") == "1"
+var noStackReg = false
 
 // Function calls. Internal (wasm→wasm) calls use wago's WasmWrapper ABI: the
 // arguments and result slots live in a native-stack buffer at RSP; the callee is

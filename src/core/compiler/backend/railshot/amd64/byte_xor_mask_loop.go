@@ -10,12 +10,10 @@
 package amd64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var byteXorMaskEnabled = os.Getenv("WAGO_AMD64_NO_BYTE_XOR_MASK") != "1"
+var byteXorMaskEnabled = true
 
 type byteXorMaskPlan struct {
 	idxLocal   int

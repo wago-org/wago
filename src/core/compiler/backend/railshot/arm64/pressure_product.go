@@ -9,6 +9,4 @@
 
 package arm64
 
-import "os"
-
-var crowdedProductsEnabled = os.Getenv("WAGO_ARM64_NO_CROWDED_PRODUCTS") != "1"
+var crowdedProductsEnabled = true

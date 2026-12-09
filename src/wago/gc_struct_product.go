@@ -8,8 +8,8 @@
 package wago
 
 import (
-	"crypto/sha256"
 	"fmt"
+	sha256 "github.com/wago-org/wago/internal/sha256lite"
 	"sort"
 	"strings"
 

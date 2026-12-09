@@ -23,7 +23,7 @@ import (
 
 // moduleLiteralIslandEnabled defers compact function pools to one module
 // island. WAGO_AMD64_NOMODULELITERALS=1 is the byte/performance rollback oracle.
-var moduleLiteralIslandEnabled = os.Getenv("WAGO_AMD64_NOMODULELITERALS") != "1"
+var moduleLiteralIslandEnabled = true
 
 func moduleLiteralIsland(policy CodegenPolicy) bool {
 	return moduleLiteralIslandEnabled && policy.CompactNative

@@ -9,11 +9,7 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var arithmeticTeeBranchEnabled = os.Getenv("WAGO_ARM64_NO_ARITHMETIC_TEE_BRANCH") != "1"
+var arithmeticTeeBranchEnabled = true
 
 func arithmeticFlagGapWord(w uint32) (writes uint32, ok bool) {
 	// Scalar/vector unsigned-offset memory operations have no writeback or NZCV

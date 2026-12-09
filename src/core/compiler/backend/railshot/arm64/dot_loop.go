@@ -9,11 +9,7 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var dotLoopEnabled = os.Getenv("WAGO_ARM64_NO_DOT_LOOP") != "1"
+var dotLoopEnabled = true
 
 // A bounded symbolic scan proves a read-only modular i32 dot reduction. No
 // expression, local, memory or control effect outside this grammar is admitted.

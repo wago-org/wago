@@ -21,7 +21,6 @@ package arm64
 
 import (
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 	"unsafe"
@@ -41,21 +40,21 @@ var (
 	explainEnabled = explainMode == "1" || explainMode == "size"
 	// debugModGlobals prints the module-pinned-global choices (the #90-era temp
 	// print, now first-class).
-	debugModGlobals = diagnosticsEnabled && os.Getenv("WAGO_DEBUG_MODGLOBALS") == "1"
+	debugModGlobals = false
 	// pinGlobalK overrides the adaptive module-global pin count K: -1 = auto (the
 	// pickModuleGlobals heuristic), 0..len(moduleGlobalRegs) = force that many.
-	pinGlobalK = parsePinGlobalK(os.Getenv("WAGO_PIN_GLOBAL_K"))
+	pinGlobalK = -1
 	// boundsFactsEnabled gates P6.1 straight-line bounds-check elision (explicit
 	// mode). WAGO_NO_BOUNDS_FACTS=1 forces every check â the A/B oracle + kill switch.
-	boundsFactsEnabled = os.Getenv("WAGO_NO_BOUNDS_FACTS") != "1"
+	boundsFactsEnabled = true
 	// stFlagsEnabled gates the stFlags tee-forward window (R1): a compare stored by
 	// `local.tee $c` and consumed by the next if/br_if/select fuses into the branch,
 	// storing $c with a flag-neutral Cset after the CMP. WAGO_NO_STFLAGS=1 is the
 	// A/B oracle + kill switch for this flag-desync-sensitive path.
-	stFlagsEnabled = os.Getenv("WAGO_NO_STFLAGS") != "1"
+	stFlagsEnabled = true
 	// swarMaskTestEnabled gates direct packed-word mask-test fusion.
 	// WAGO_NO_SWAR_MASK_TEST=1 is the A/B oracle.
-	swarMaskTestEnabled = os.Getenv("WAGO_NO_SWAR_MASK_TEST") != "1"
+	swarMaskTestEnabled = true
 	// simdSuperoptEnabled gates exact bounded selection of multi-op Wasm SIMD
 	// sequences. WAGO_NO_SIMD_SUPEROPT=1 is the A/B oracle.
 	simdSuperoptEnabled bool
@@ -66,7 +65,7 @@ var (
 	// intervalRegionPinsEnabled reuses GP registers across integer-local
 	// lifetimes in bounded call-free straight-line functions. The cache is
 	// pressure-spillable and releases a register at the local's final get.
-	intervalRegionPinsEnabled = os.Getenv("WAGO_ARM64_INTERVAL_REGIONS") != "0"
+	intervalRegionPinsEnabled = true
 	// intervalNextUseEnabled chooses regional victims by the exact next local
 	// access and drops dirty values killed before any subsequent read.
 	intervalNextUseEnabled = true
@@ -75,65 +74,65 @@ var (
 	// accumulators. RuntimeConfig optimization selection is the A/B oracle.
 	linearSumLoopEnabled     = true
 	memcopyTail4Enabled      bool
-	commonBoundsLimitEnabled = os.Getenv("WAGO_ARM64_NO_COMMON_BOUNDS_LIMIT") != "1"
+	commonBoundsLimitEnabled = true
 	// multiBoundsCertEnabled keeps independent straight-line bounds proofs for a
 	// small set of address sources. The kill switch restores the single proof.
-	multiBoundsCertEnabled = os.Getenv("WAGO_ARM64_SINGLE_BOUNDS_CERT") != "1"
+	multiBoundsCertEnabled = true
 	// leafScratchMemSizeEnabled caches memBytes in backend scratch X17 for bounded
 	// straight-line regional leaves, freeing X27 for one more resident local.
-	leafScratchMemSizeEnabled = os.Getenv("WAGO_ARM64_NO_LEAF_SCRATCH_MEMSIZE") != "1"
+	leafScratchMemSizeEnabled = true
 	// loopTrapCellEnabled keeps the invocation's stable trap-cell pointer in a
 	// dedicated register across call-free loops, leaving every cancellation poll
 	// intact while removing its repeated basedata load. This is independent of
 	// whether the loop also accesses linear memory.
-	loopTrapCellEnabled = os.Getenv("WAGO_ARM64_NO_LOOP_TRAP_CELL") != "1"
+	loopTrapCellEnabled = true
 	// preparedDirectEntryEnabled admits the compiler-proved register-ABI entry
 	// family. Disabling it removes all direct/light/bounded entry metadata, so
 	// prepared calls retain the ordinary adapter as a correctness and A/B oracle.
-	preparedDirectEntryEnabled  = os.Getenv("WAGO_ARM64_NO_PREPARED_DIRECT_ENTRY") != "1"
-	preparedLightEntryEnabled   = os.Getenv("WAGO_ARM64_NO_PREPARED_LIGHT_ENTRY") != "1"
-	preparedBoundedEntryEnabled = os.Getenv("WAGO_ARM64_NO_PREPARED_BOUNDED_ENTRY") != "1"
-	nativeLeafHostEnabled       = os.Getenv("WAGO_ARM64_NO_NATIVE_LEAF_HOST") != "1"
-	loopIntConstEnabled         = os.Getenv("WAGO_ARM64_NO_LOOP_INT_CONST") != "1"
-	indexedBaseReuseEnabled     = os.Getenv("WAGO_ARM64_NO_INDEXED_BASE_REUSE") != "1"
-	convertReadEnabled          = os.Getenv("WAGO_ARM64_NO_CONVERT_READ") != "1"
+	preparedDirectEntryEnabled  = true
+	preparedLightEntryEnabled   = true
+	preparedBoundedEntryEnabled = true
+	nativeLeafHostEnabled       = true
+	loopIntConstEnabled         = true
+	indexedBaseReuseEnabled     = true
+	convertReadEnabled          = true
 	// shiftedRegisterALUEnabled folds an integer constant shift used as the right
 	// operand of ADD/SUB/AND/OR/XOR into AArch64's shifted-register ALU form.
-	shiftedRegisterALUEnabled = os.Getenv("WAGO_ARM64_NO_SHIFTED_REGISTER_ALU") != "1"
+	shiftedRegisterALUEnabled = true
 	// fpImmediateConstEnabled selects exact AArch64 FMOV immediates (and the zero
 	// register for +0) before falling back to integer-bit materialization.
-	fpImmediateConstEnabled  = os.Getenv("WAGO_ARM64_NO_FP_IMMEDIATE_CONST") != "1"
-	coldCallLocalPinsEnabled = os.Getenv("WAGO_ARM64_NO_COLD_CALL_LOCAL_PINS") != "1"
+	fpImmediateConstEnabled  = true
+	coldCallLocalPinsEnabled = true
 	// entryInitElisionEnabled skips zero-initialization for declared locals whose
 	// first straight-line access is a set/tee. The kill switch is the A/B oracle.
-	entryInitElisionEnabled = os.Getenv("WAGO_ARM64_NO_ENTRY_INIT_ELISION") != "1"
+	entryInitElisionEnabled = true
 
 	// zeroBranchEnabled selects CBZ/CBNZ for flag-dead i32 control tests instead
 	// of materializing NZCV with CMP before B.cond. The kill switch is the A/B
 	// oracle for the one-word lowering.
-	zeroBranchEnabled = os.Getenv("WAGO_ARM64_NO_ZERO_BRANCH") != "1"
+	zeroBranchEnabled = true
 	// logicalMoveImmediateEnabled lets constant materialization use the one-word
 	// ORR-from-zero-register alias when the value is a logical immediate.
-	logicalMoveImmediateEnabled = os.Getenv("WAGO_ARM64_NO_LOGICAL_MOVE_IMMEDIATE") != "1"
+	logicalMoveImmediateEnabled = true
 	// singleNegativeMove32Enabled permits one W-MOVN without the full compact-i32 policy.
-	singleNegativeMove32Enabled = os.Getenv("WAGO_ARM64_NO_SINGLE_NEGATIVE_MOVE32") != "1"
+	singleNegativeMove32Enabled = true
 	// compactMoveImmediate32Enabled selects true W-register MOVZ/MOVN/MOVK
 	// sequences instead of constructing every i32 as a zero-extended i64.
-	compactMoveImmediate32Enabled = os.Getenv("WAGO_ARM64_NO_COMPACT_MOVE_IMMEDIATE32") != "1"
+	compactMoveImmediate32Enabled = true
 	// shiftedAddSubImmediateEnabled selects the legal imm12 LSL #12 form for
 	// compact add, sub, compare, and address displacement operations.
-	shiftedAddSubImmediateEnabled = os.Getenv("WAGO_ARM64_NO_SHIFTED_ADD_SUB_IMMEDIATE") != "1"
+	shiftedAddSubImmediateEnabled = true
 	// sharedTrapBodyEnabled lets compact trap groups share the complete
 	// terminal trap record/writeback/unwind body within one function.
-	sharedTrapBodyEnabled = os.Getenv("WAGO_ARM64_NO_SHARED_TRAP_BODY") != "1"
+	sharedTrapBodyEnabled = true
 	// loadPairEnabled combines exact adjacent full-width scalar loads into LDP.
 	// WAGO_ARM64_NO_LOAD_PAIR=1 is the A/B oracle and rollback switch.
-	loadPairEnabled = os.Getenv("WAGO_ARM64_NO_LOAD_PAIR") != "1"
+	loadPairEnabled = true
 
 	// mulAddFuseEnabled gates MADD/MSUB fusion of add(c, a*b)/sub(c, a*b) into a
 	// single multiply-add/-subtract. WAGO_NO_MULADD=1 is the A/B oracle.
-	invertedLogicalEnabled = os.Getenv("WAGO_ARM64_NO_INVERTED_LOGICAL") != "1"
-	mulAddFuseEnabled      = os.Getenv("WAGO_NO_MULADD") != "1"
+	invertedLogicalEnabled = true
+	mulAddFuseEnabled      = true
 )
 
 const (
@@ -250,12 +249,6 @@ func (s *CodegenStats) setFinalizerFallback(reason string) {
 }
 
 // --- nil-safe counter methods (no-op when collection is off) ---
-
-func (s *CodegenStats) addSpill() {
-	if diagnosticsEnabled && s != nil {
-		s.Spills++
-	}
-}
 
 func (s *CodegenStats) addBoundsInLoop() {
 	if diagnosticsEnabled && s != nil {

@@ -9,6 +9,4 @@
 
 package arm64
 
-import "os"
-
-var boundedBranchIndexEnabled = os.Getenv("WAGO_ARM64_NO_BOUNDED_BRANCH_INDEX") != "1"
+var boundedBranchIndexEnabled = true

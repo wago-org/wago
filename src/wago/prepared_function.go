@@ -428,8 +428,10 @@ func (in *Instance) WasmFunc(export string) (*WasmFunc, error) {
 			fn.directGate = &in.ensurePluginState().invokeMu
 		}
 	}
-	fn.prepareGCScalar()
-	fn.prepareGCInductions(ic.li)
+	if wasmGCBuilt && (in.gc != nil || in.c.requiredFeatures.IsEnabled(CoreFeatureGC)) {
+		fn.prepareGCScalar()
+		fn.prepareGCInductions(ic.li)
+	}
 	fn.directIntOneArg = preparedIntOneArgForImage && !codeProfileEnabled && !fn.guardedMemoryGrow && fn.paramSlots == 1 &&
 		!fn.hasPreparedI31Induction() && (!preparedDirectWideSupported || fn.resultSlots <= 2)
 	if preparedEarlyI32LightSupported {

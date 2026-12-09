@@ -10,15 +10,13 @@
 package arm64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
 
-var integerWordMapEnabled = os.Getenv("WAGO_ARM64_NO_INTEGER_WORD_MAP") != "1"
-var integerFloatMapEnabled = os.Getenv("WAGO_ARM64_NO_INTEGER_FLOAT_MAP") != "1"
-var integerMapIntervalsEnabled = os.Getenv("WAGO_ARM64_NO_INTEGER_MAP_INTERVALS") != "1"
+var integerWordMapEnabled = true
+var integerFloatMapEnabled = true
+var integerMapIntervalsEnabled = true
 
 const integerWordMapWorkLimit = 4096
 

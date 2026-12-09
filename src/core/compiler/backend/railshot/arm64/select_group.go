@@ -9,11 +9,7 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var selectGroupEnabled = os.Getenv("WAGO_ARM64_NO_SELECT_GROUP") != "1"
+var selectGroupEnabled = true
 
 type selectGroupValue struct {
 	kind  uint8 // 1 local, 2 constant, 3 mask, 4 expression, 5 selected value

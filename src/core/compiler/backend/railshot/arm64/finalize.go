@@ -11,7 +11,6 @@ package arm64
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 )
@@ -20,50 +19,22 @@ import (
 // default identity path retains explicit sites and remaps offsets without
 // shrinking; later relaxation changes must remain byte-for-byte comparable
 // through this switch until their corpus and metadata gates pass.
-var nativeFinalizerEnabled = os.Getenv("WAGO_FINALIZE") != "0"
-var nativeFinalizerValidate = os.Getenv("WAGO_FINALIZE_VALIDATE") == "1"
+var nativeFinalizerEnabled = true
+var nativeFinalizerValidate = false
 
 // WAGO_COMPACT=1 forces bounded shrinking for measurement and rollout checks.
 // CompileOptions.CompactNative selects the same path for an individual
 // compilation; WAGO_COMPACT=0 disables it globally as a rollback oracle.
-var nativeCompactionEnabled = os.Getenv("WAGO_COMPACT") == "1"
-var nativeCompactionDisabled = os.Getenv("WAGO_COMPACT") == "0"
-var loopCompactionEnabled = os.Getenv("WAGO_ARM64_NO_LOOP_COMPACTION") != "1"
+var nativeCompactionEnabled = false
+var nativeCompactionDisabled = false
+var loopCompactionEnabled = true
 
 // WAGO_ARM64_LOOP_COMPACTION_LIMIT selects the measured rollback/experiment
 // bounds around the 32 KiB default. The immutable per-compilation policy remains
 // the upper bound.
-var arm64LoopCompactionLimit = func() int {
-	switch os.Getenv("WAGO_ARM64_LOOP_COMPACTION_LIMIT") {
-	case "16K":
-		return 16 << 10
-	case "24K":
-		return 24 << 10
-	case "64K":
-		return 64 << 10
-	default:
-		return 32 << 10
-	}
-}()
+var arm64LoopCompactionLimit = 32 << 10
 
-// WAGO_FINALIZER_DELETIONS selects an older bounded compaction policy for
-// exact rollout comparisons. It can only lower the immutable policy limit.
-var finalizerDeletionLimitOverride = func() int {
-	switch os.Getenv("WAGO_FINALIZER_DELETIONS") {
-	case "8":
-		return 8
-	case "16":
-		return 16
-	case "32":
-		return 32
-	case "48":
-		return 48
-	case "64":
-		return 64
-	default:
-		return 0
-	}
-}()
+var finalizerDeletionLimitOverride = 0
 
 const maxFinalizerDeletions = shared.MaxOffsetMapDeletions
 

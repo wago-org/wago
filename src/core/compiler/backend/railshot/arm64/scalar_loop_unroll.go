@@ -9,11 +9,7 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var scalarLoopUnrollEnabled = os.Getenv("WAGO_ARM64_NO_SCALAR_LOOP_UNROLL") != "1"
+var scalarLoopUnrollEnabled = true
 
 const scalarLoopFence = 0xd5033bbf // DMB ISH
 

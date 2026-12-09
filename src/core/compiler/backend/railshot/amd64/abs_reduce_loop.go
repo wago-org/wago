@@ -10,13 +10,11 @@
 package amd64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var absReduceLoopEnabled = os.Getenv("WAGO_AMD64_NO_ABS_REDUCE") != "1"
+var absReduceLoopEnabled = true
 
 func (f *fn) inspectAbsReduceLoop(source *wasm.Reader) (shared.AbsReducePlan, bool) {
 	if f.nLocals > 32 {

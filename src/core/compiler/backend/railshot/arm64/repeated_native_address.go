@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var repeatedNativeAddressEnabled = os.Getenv("WAGO_ARM64_NO_REPEATED_NATIVE_ADDRESS") != "1"
+var repeatedNativeAddressEnabled = true
 
 // Used by focused tests to exercise every possible local site.
 func reuseRepeatedNativeAddress(b []byte, targets []uint64, entries []int) int {

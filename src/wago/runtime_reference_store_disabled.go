@@ -15,6 +15,8 @@ func (*Runtime) initReferenceStore() {}
 
 func (*Runtime) references() *referenceStore { return nil }
 
+func (*Runtime) referencesIfInitialized() *referenceStore { return nil }
+
 func (*Runtime) referenceStoreEmptyForInlineClose() bool { return true }
 
 func randomNonzeroUint64() (uint64, error) { return 0, ErrPermissionDenied }

@@ -9,11 +9,7 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var expensiveLoopLeaseEnabled = os.Getenv("WAGO_ARM64_NO_EXPENSIVE_LOOP_LEASE") != "1"
+var expensiveLoopLeaseEnabled = true
 
 type intConstReg struct {
 	typ     machineType

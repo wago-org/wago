@@ -9,11 +9,7 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var csetLineageEnabled = os.Getenv("WAGO_ARM64_NO_CSET_LINEAGE") != "1"
+var csetLineageEnabled = true
 
 const csetLineageFunctionLimit = 8192
 

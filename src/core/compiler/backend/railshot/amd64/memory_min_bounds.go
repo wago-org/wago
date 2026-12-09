@@ -10,13 +10,11 @@
 package amd64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 )
 
 var memoryMinimumBoundsEnabled = true
-var teeMinimumRangeEnabled = os.Getenv("WAGO_AMD64_NO_TEE_MIN_RANGE") != "1"
+var teeMinimumRangeEnabled = true
 
 func (f *fn) minimumMemoryAccess(memoryIndex uint32, offset uint64, size int) bool {
 	if !f.opt(optMemoryMinimumBounds) {

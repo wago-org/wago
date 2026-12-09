@@ -9,11 +9,9 @@
 
 package amd64
 
-import "os"
-
 // Expensive pure select arms can be skipped; zero retains the eager path for
 // diagnostics and paired measurements.
-var pureSelectEnabled = os.Getenv("WAGO_AMD64_PURE_SELECT") != "0"
+var pureSelectEnabled = true
 
 const pureSelectMaxOps = 12
 

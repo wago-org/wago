@@ -10,12 +10,10 @@
 package amd64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var floatConstRankingEnabled = os.Getenv("WAGO_AMD64_FLOAT_CONST_RANKING") != "0"
+var floatConstRankingEnabled = true
 
 const floatConstRankingMaxBytes = 4096
 

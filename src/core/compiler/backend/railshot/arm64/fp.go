@@ -12,16 +12,15 @@ package arm64
 import (
 	"math"
 	"math/bits"
-	"os"
 
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var floatMemoryBorrowEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_MEMORY_BORROW") != "1"
+var floatMemoryBorrowEnabled = true
 
-var floatLiteralPoolEnabled = os.Getenv("WAGO_ARM64_NO_FCONST_POOL") != "1"
+var floatLiteralPoolEnabled = true
 
 type floatPoolConst struct {
 	bits uint64

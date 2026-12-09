@@ -8,7 +8,6 @@
 package wago
 
 import (
-	"os"
 	goruntime "runtime"
 	"unsafe"
 
@@ -17,11 +16,11 @@ import (
 
 // A signature-specific owner calls the rooted closure without an adapter frame.
 // The override retains the fixed dispatcher for paired diagnosis.
-var directIntegerI32Enabled = os.Getenv("WAGO_DIRECT_INTEGER_I32") != "0"
+var directIntegerI32Enabled = true
 
-var armPrivateNumericSessionEnabled = os.Getenv("WAGO_ARM64_PRIVATE_SESSION") != "0"
+var armPrivateNumericSessionEnabled = true
 
-var privateNumericSessionEnabled = os.Getenv("WAGO_PRIVATE_NUMERIC_SESSION") != "0"
+var privateNumericSessionEnabled = true
 
 // This context belongs to one reserved session and one immutable private bridge.
 // Reentry uses another engine; the active guard prevents overlapping invocations.

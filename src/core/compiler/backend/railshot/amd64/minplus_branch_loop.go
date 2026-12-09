@@ -10,13 +10,11 @@
 package amd64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var minPlusBranchLoopEnabled = os.Getenv("WAGO_AMD64_NO_MINPLUS_BRANCH") != "1"
+var minPlusBranchLoopEnabled = true
 
 type minPlusBranchPlan struct {
 	backward    bool

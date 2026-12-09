@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var wideQuotientSinkEnabled = os.Getenv("WAGO_ARM64_NO_WIDE_QUOTIENT_SINK") != "1"
+var wideQuotientSinkEnabled = true
 
 // For 1<d<2^32, m=ceil(2^64/d) gives floor(n*m/2^64)=floor(n/d)
 // for every 0<=n<2^32. Write d*m=2^64+e, with 0<=e<d. The

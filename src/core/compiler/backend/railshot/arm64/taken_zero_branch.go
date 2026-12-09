@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var takenZeroBranchEnabled = os.Getenv("WAGO_ARM64_NO_TAKEN_ZERO_BRANCH") != "1"
+var takenZeroBranchEnabled = true
 
 // The taken edge of CBZ/CBNZ already determines a second same-width test of
 // the same register at its direct destination. Bypass that second test without

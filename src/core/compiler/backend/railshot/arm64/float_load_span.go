@@ -10,12 +10,10 @@
 package arm64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var floatLoadSpanEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_LOAD_SPAN") != "1"
+var floatLoadSpanEnabled = true
 
 // A successful base access proves base < memoryBytes. A declared memory32
 // maximum below 4GiB then gives a fixed amount of headroom for a positive

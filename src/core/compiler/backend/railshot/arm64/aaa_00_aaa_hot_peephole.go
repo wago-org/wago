@@ -108,7 +108,7 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 	sc.branchTargets = targets
 	threadEligible := f.opt(optTakenZeroBranch) && !f.opaqueFragments && !f.moduleEH && len(f.customInstructions) == 0
 	threadCandidate := false
-	addressEligible := f.opt(optRepeatedNativeAddress) && !f.opaqueFragments && !f.moduleEH && !f.interruptible && len(f.customInstructions) == 0
+	addressEligible := f.opt(optRepeatedNativeAddress) && !f.opaqueFragments && !f.moduleEH && !f.loopInterruptible() && len(f.customInstructions) == 0
 	var addressSites [32]uint32
 	addressSiteN := 0
 	guardedEligible := f.opt(optGuardedBooleanXor) && !f.moduleEH && len(f.customInstructions) == 0 && !f.opaqueFragments

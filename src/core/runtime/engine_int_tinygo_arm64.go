@@ -76,6 +76,14 @@ func (e *Engine) EnterPreparedInt(code, linMemBase uintptr, a0, a1, a2, a3 uint6
 }
 
 func (e *Engine) EnterPreparedIntLight(code, linMemBase uintptr, a0, a1, a2, a3 uint64) (uint64, error) {
+	if tinygoPreparedLightIntForImage {
+		entries := tinygoARM64Entries.Load()
+		if entries != nil && e.stackTop != 0 {
+			fv := tinygoARM64FuncValue{context: code, fnptr: entries.lightInt}
+			call := *(*func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) uintptr)(unsafe.Pointer(&fv))
+			return uint64(call(uintptr(a0), uintptr(a1), uintptr(a2), uintptr(a3), linMemBase, e.stackTop)), nil
+		}
+	}
 	return e.EnterPreparedInt(code, linMemBase, a0, a1, a2, a3)
 }
 
@@ -84,7 +92,7 @@ func (e *Engine) EnterPreparedIntBounded(code, linMemBase uintptr, a0, a1, a2, a
 }
 
 func (e *Engine) EnterPreparedIntLightBounded(code, linMemBase uintptr, a0, a1, a2, a3 uint64) (uint64, error) {
-	return e.EnterPreparedInt(code, linMemBase, a0, a1, a2, a3)
+	return e.EnterPreparedIntLight(code, linMemBase, a0, a1, a2, a3)
 }
 
 func (e *Engine) PrepareIntCall(call *PreparedIntCall, code, linMem uintptr) {
