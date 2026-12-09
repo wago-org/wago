@@ -28,7 +28,7 @@ typedef struct {
 	uintptr_t active;
 } wago_interrupt_slot;
 
-#define WAGO_MAX_EXEC_RANGES 256
+#define WAGO_MAX_EXEC_RANGES 4096
 #define WAGO_MAX_INTERRUPT_SLOTS 64
 
 static wago_exec_range wago_exec_ranges[WAGO_MAX_EXEC_RANGES];
