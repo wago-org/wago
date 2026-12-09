@@ -120,6 +120,43 @@ func TestChangeDetectionFailuresDoNotSelectEmptyWork(t *testing.T) {
 	}
 }
 
+func TestMainPushAfterHistoryRewrite(t *testing.T) {
+	root := t.TempDir()
+	runGit(t, root, "init", "-b", "main")
+	runGit(t, root, "config", "user.name", "CI Test")
+	runGit(t, root, "config", "user.email", "ci@example.invalid")
+	writeCommit(t, root, "README.md", "base\n", "base")
+	runGit(t, root, "checkout", "-b", "old-main")
+	writeCommit(t, root, "tests/corpus/fixture", "old fixture\n", "old tip")
+	before := strings.TrimSpace(runGit(t, root, "rev-parse", "HEAD"))
+	runGit(t, root, "checkout", "main")
+	writeCommit(t, root, "README.md", "new tip\n", "new tip")
+	after := strings.TrimSpace(runGit(t, root, "rev-parse", "HEAD"))
+
+	ref := "refs/heads/main"
+	push := event{Ref: ref, Before: before, After: after}
+	paths, source, err := changedPathsAt(root, "push", push, ref)
+	if err != nil || source != after || !reflect.DeepEqual(paths, []string{"README.md", "tests/corpus/fixture"}) {
+		t.Fatalf("rewritten main diff = %v, source=%q, err=%v", paths, source, err)
+	}
+
+	push.Before = strings.Repeat("a", 40) // The previous tip can be absent from a fresh checkout.
+	paths, source, err = changedPathsAt(root, "push", push, ref)
+	if err != nil || source != after || len(paths) != 0 {
+		t.Fatalf("missing old tip changes = %v, source=%q, err=%v", paths, source, err)
+	}
+	p, err := makePlan("push", push, paths, source)
+	if err != nil || p.Profile != "full" || p.SourceSHA != after || !p.CorpusSources ||
+		!slicesContain(p.ExpectedJobs, "regression-rebuild") {
+		t.Fatalf("missing old tip plan = %+v, err=%v", p, err)
+	}
+
+	push.After = strings.Repeat("b", 40)
+	if _, _, err := changedPathsAt(root, "push", push, ref); err == nil {
+		t.Fatal("unavailable new tip was accepted")
+	}
+}
+
 func TestAggregateRequiresEveryExpectedJob(t *testing.T) {
 	results := map[string]jobState{"smoke": {Result: "success"}}
 	if err := verifyResults("smoke", true, false, results); err != nil {
@@ -153,7 +190,7 @@ func writeCommit(t *testing.T, root, path, contents, message string) {
 		t.Fatal(err)
 	}
 	runGit(t, root, "add", path)
-	runGit(t, root, "commit", "-m", message)
+	runGit(t, root, "-c", "commit.gpgsign=false", "commit", "-m", message)
 }
 
 func runGit(t *testing.T, root string, args ...string) string {

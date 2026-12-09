@@ -49,8 +49,8 @@ jobs:
             exit 1
           fi
 
-  # The planner owns lifecycle, path, and expected-job policy. A diff failure is
-  # a failed preflight, so it cannot turn an empty selection into a green check.
+  # The planner owns lifecycle, path, and expected-job policy. A diff failure
+  # on a main push with a verified checkout runs the full suite.
   changes:
     name: Plan CI profile
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft

@@ -156,11 +156,20 @@ func changedPathsAt(root, name string, e event, ref string) ([]string, string, e
 			return nil, "", fmt.Errorf("unexpected push ref %q", ref)
 		}
 		if e.Before == "" || e.After == "" || strings.Trim(e.Before, "0") == "" {
-			return nil, "", nil // An initial or incomplete push is qualified in full.
+			return nil, e.After, nil // An initial or incomplete push is qualified in full.
 		}
-		paths, err := gitDiffNamesAt(root, e.Before+"..."+e.After)
+		paths, err := gitDiffNamesAt(root, e.Before+".."+e.After)
 		if err != nil {
-			return nil, "", fmt.Errorf("detect pushed changes: %w", err)
+			// A fresh checkout may lack the old tip of a force push. If we
+			// have the new tip checked out, run every check conservatively.
+			cmd := exec.Command("git", "rev-parse", "--verify", "HEAD")
+			cmd.Dir = root
+			head, headErr := cmd.Output()
+			if headErr != nil || strings.TrimSpace(string(head)) != e.After {
+				return nil, "", fmt.Errorf("detect pushed changes: %w", err)
+			}
+			fmt.Fprintf(os.Stderr, "ci-plan: could not determine pushed paths; running full CI: %v\n", err)
+			return nil, e.After, nil
 		}
 		return paths, e.After, nil
 	case "workflow_dispatch", "merge_group":
@@ -199,7 +208,7 @@ func makePlan(name string, e event, paths []string, sourceSHA string) (plan, err
 		return planFor("full", true, true, true, sourceSHA), nil
 	}
 	if len(paths) == 0 && name == "push" {
-		return planFor("full", true, true, false, sourceSHA), nil
+		return planFor("full", true, true, true, sourceSHA), nil
 	}
 	if len(paths) == 0 {
 		return plan{}, errors.New("change detection returned an empty selection")
