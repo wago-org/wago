@@ -10,9 +10,8 @@
 package runtime
 
 import (
-	"crypto/rand"
-	"encoding/binary"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	goruntime "runtime"
 	"strconv"
@@ -408,11 +407,7 @@ func requestInterruptPointer(trapPtr uintptr) bool {
 // identify a new request after its sequence number is reused.
 func renewInterruptCookie() error {
 	old := atomic.LoadUint32(&interruptCookie)
-	var bytes [4]byte
-	if _, err := rand.Read(bytes[:]); err != nil {
-		return err
-	}
-	cookie := binary.LittleEndian.Uint32(bytes[:]) | 1
+	cookie := rand.Uint32() | 1
 	if cookie == old {
 		cookie += 2
 	} // odd, nonzero, and distinct even on wrap

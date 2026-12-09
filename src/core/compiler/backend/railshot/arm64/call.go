@@ -38,14 +38,14 @@ var tailSelfLoopEnabled = true
 // WAGO_ARM64_NOREGABI=1 forces the wrapper ABI everywhere, for A/B measurement).
 var borrowedRegisterArgsEnabled = true
 
-var regABIEnabled = os.Getenv("WAGO_ARM64_NOREGABI") != "1"
+var regABIEnabled = true
 
 // noStackFence skips the per-entry stack-overflow fence check (A/B measurement).
-var noStackFence = os.Getenv("WAGO_ARM64_NOFENCE") == "1"
+var noStackFence = false
 
 // noStackReg disables the WARP STACK_REG lazy local model (reverts to spill-all/
 // reload-all around calls, no branch reconcile) — A/B measurement.
-var noStackReg = os.Getenv("WAGO_ARM64_NOSTACKREG") == "1"
+var noStackReg = false
 
 // Function calls. Internal (wasm→wasm) calls use wago's WasmWrapper ABI: the
 // arguments and result slots live in a native-stack buffer at SP; the callee is
@@ -331,7 +331,7 @@ func (f *fn) emitTailFrameRelease() {
 // Interruptible/profiled functions retain their ordinary entry checks and maps.
 func (f *fn) canReuseSelfTailFrame() bool {
 	return buildfeatures.TailCall != 0 && f.opt(optTailSelfLoop) && f.entryTrapEnd != 0 && f.localBase == 0 &&
-		!f.interruptible && !profileEnabled && !f.moduleEH && f.gcFrameRoots == nil &&
+		!f.loopInterruptible() && !profileEnabled && !f.moduleEH && f.gcFrameRoots == nil &&
 		len(f.customInstructions) == 0 && len(f.intervalLast) == 0 && !f.lazyZero &&
 		!f.scalarSummary.Eligible && sigIsIntOnly(f.ft)
 }

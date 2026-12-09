@@ -15,28 +15,27 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	"math/bits"
-	"os"
 )
 
 // Bounded literal hoisting is enabled by default; zero permits diagnostic A/B.
-var regionConstantHoistEnabled = os.Getenv("WAGO_AMD64_LOOP_CONSTANT_HOIST") != "0"
+var regionConstantHoistEnabled = true
 
 // Qualified bounded invariant prefixes are enabled by default; zero permits diagnostic A/B.
-var regionInvariantPrefixEnabled = os.Getenv("WAGO_AMD64_REGION_INVARIANT_PREFIX") != "0"
+var regionInvariantPrefixEnabled = true
 
 // Exact adjacent outputs are the qualified default; zero permits diagnostic A/B.
-var regionAdjacentEnabled = os.Getenv("WAGO_AMD64_ADJACENT_LOOP_PAIR") != "0"
+var regionAdjacentEnabled = true
 
-var regionLoopMemForms = os.Getenv("WAGO_AMD64_VECTOR_MAP_MEMFORMS") != "0"
+var regionLoopMemForms = true
 
 // Modular zero-counter loops use guarded trip counting and the original checked fallback.
-var regionZeroCounterEnabled = os.Getenv("WAGO_AMD64_ZERO_COUNTER_LOOP") != "0"
+var regionZeroCounterEnabled = true
 
 // Pair independent scalar iterations when setup can amortize; zero disables it.
-var regionLoopEnabled = os.Getenv("WAGO_AMD64_VECTOR_MAP_LOOP") != "0"
+var regionLoopEnabled = true
 
 // Diagnostic assertion for qualification only; ordinary timings leave it off.
-var regionLoopTestFast = os.Getenv("WAGO_AMD64_VECTOR_MAP_ASSERT_FAST") == "1"
+var regionLoopTestFast = false
 
 const (
 	regionLoopSlots         = 28

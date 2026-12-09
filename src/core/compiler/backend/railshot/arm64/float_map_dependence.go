@@ -9,11 +9,9 @@
 
 package arm64
 
-import "os"
+var floatMapDirectionGuardEnabled = true
 
-var floatMapDirectionGuardEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_MAP_DIRECTION_GUARD") != "1"
-
-var floatMapPacketDependenceEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_MAP_PACKET_DEPENDENCE") != "1"
+var floatMapPacketDependenceEnabled = true
 
 // Each emitted group loads its expression, stores one Q register, then begins
 // the next group. Native unrolling never holds stores across these boundaries.

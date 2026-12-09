@@ -10,8 +10,6 @@
 package arm64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
@@ -53,11 +51,11 @@ type packedLocStates struct {
 	present bool
 }
 
-var registerOnlyMergeEnabled = os.Getenv("WAGO_ARM64_NO_REGISTER_ONLY_MERGE") != "1"
+var registerOnlyMergeEnabled = true
 
-var implicitEntryRegisterMergeEnabled = os.Getenv("WAGO_ARM64_NO_IMPLICIT_ENTRY_REGISTER_MERGE") != "1"
+var implicitEntryRegisterMergeEnabled = true
 
-var registerMergeLoopLimitEnabled = os.Getenv("WAGO_ARM64_NO_REGISTER_MERGE_LOOP_LIMIT") != "1"
+var registerMergeLoopLimitEnabled = true
 
 type localStateSnapshot [64]locState
 

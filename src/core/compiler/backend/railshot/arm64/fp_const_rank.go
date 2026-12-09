@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var floatConstSlotRankingEnabled = os.Getenv("WAGO_ARM64_NO_FP_CONST_SLOT_RANKING") != "1"
+var floatConstSlotRankingEnabled = true
 
 type floatConstCandidate struct {
 	typ  machineType

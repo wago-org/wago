@@ -11,13 +11,12 @@ package amd64
 
 import (
 	"encoding/binary"
-	"os"
 	"slices"
 )
 
 // branchFoldEnabled gates the post-assembly double-branch peephole. On by
 // default; WAGO_AMD64_NOBRFOLD=1 disables it for A/B measurement.
-var branchFoldEnabled = os.Getenv("WAGO_AMD64_NOBRFOLD") != "1"
+var branchFoldEnabled = true
 
 // recordBrFold notes a br_if lowering that collapsed to the `Jcc over ; JMP
 // target ; over:` idiom with no edge code — a candidate for folding into a single

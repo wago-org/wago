@@ -158,21 +158,24 @@ func (b *instanceBuilder) canLazyMaterialize(mappingOwner *Compiled, syncMode bo
 		if compiledArchitecture == 4 || c.requiredFeatures&CoreFeatureGC != 0 {
 			return false
 		}
-		if cache := c.loadCodeCache(); cache != nil && (cache.hasGCObjectProducts() ||
-			cache.gcMetadataFlags&nativeGCMetadataABIMask() != 0) {
+		if len(c.GCTypeDescs) != 0 && gc.HasHeapObjectTypes(c.GCTypeDescs) {
 			return false
 		}
-		if gc.HasHeapObjectTypes(c.GCTypeDescs) {
-			return false
+		if cache := c.loadCodeCache(); cache != nil && (cache.gcMetadataFlags != 0 || cache.hasGCObjectProducts()) {
+			if cache.hasGCObjectProducts() || cache.gcMetadataFlags&nativeGCMetadataABIMask() != 0 {
+				return false
+			}
 		}
 	}
-	if gcExternConversionForImage && c.stagedGCStructProduct().requiresExternConversion() {
+	if gcExternConversionForImage && c.requiredFeatures&CoreFeatureGC != 0 && c.stagedGCStructProduct().requiresExternConversion() {
 		return false
 	}
-	if referenceStoreForImage && opts.store == nil && (c.usesGuestGlobalStoreHelper() || compiledManagedFunctionReachability(c) || compactExternConstructionForImage && compactExternConstructionNeeded(c)) {
+	if referenceStoreForImage && opts.store == nil &&
+		(c.requiredFeatures&(CoreFeatureGC|CoreFeatureReferenceTypes|CoreFeatureTypedFunctionReferences) != 0 || len(c.GCTypeDescs) != 0) &&
+		(c.usesGuestGlobalStoreHelper() || compiledManagedFunctionReachability(c) || compactExternConstructionForImage && compactExternConstructionNeeded(c)) {
 		return false
 	}
-	if exceptionTagsForImage && c.memoryDir != nil && len(c.memoryDir.exceptionTags()) != 0 {
+	if exceptionTagsForImage && c.requiredFeatures&CoreFeatureExceptionHandling != 0 && c.memoryDir != nil && len(c.memoryDir.exceptionTags()) != 0 {
 		return false
 	}
 	if c.HasMemory && c.memoryDef(0).Addr64 {

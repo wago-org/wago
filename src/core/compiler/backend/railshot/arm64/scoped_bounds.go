@@ -9,10 +9,8 @@
 
 package arm64
 
-import "os"
-
 // A conditional branch leaves the fallthrough path dominated by the checks
 // immediately preceding it. A normal flush clears these facts for joins, but
 // the fallthrough may retain local certificates whose source did not change.
 // The usual control-boundary invalidation still applies at the eventual join.
-var conditionalBoundsEnabled = os.Getenv("WAGO_ARM64_NO_CONDITIONAL_BOUNDS") != "1"
+var conditionalBoundsEnabled = true

@@ -35,53 +35,53 @@ import (
 // regMergeEnabled carries a single scalar block/if result in the target merge
 // register across converged edges. WAGO_REG_MERGE=0 is the legacy rollback;
 // the architecture-specific name is the public A/B oracle going forward.
-var regMergeEnabled = os.Getenv("WAGO_ARM64_NO_REG_MERGE") != "1" && os.Getenv("WAGO_REG_MERGE") != "0"
+var regMergeEnabled = true
 
-var layoutPaddingSkipEnabled = os.Getenv("WAGO_ARM64_NO_LAYOUT_PADDING_SKIP") != "1"
+var layoutPaddingSkipEnabled = true
 
 // directGoImportEnabled bypasses cross-instance marshaling for bound Go imports
 // in bounded numeric functions. The dispatch tag remains an instance decision.
-var directGoImportEnabled = os.Getenv("WAGO_ARM64_NO_DIRECT_GO_IMPORT") != "1"
+var directGoImportEnabled = true
 
 // uxtwAddEnabled gates folding i64.add(x, i64.extend_i32_u(y)) into a single
 // UXTW extended-register add. On by default; WAGO_ARM64_NOUXTW=1 disables it for
 // A/B measurement.
-var uxtwAddEnabled = os.Getenv("WAGO_ARM64_NOUXTW") != "1"
+var uxtwAddEnabled = true
 
 // valueFactsEnabled carries bounded upper-zero and boolean provenance on Valent
 // nodes. WAGO_ARM64_NOPROVENANCE=1 retains the pre-facts path for A/B checks.
-var valueFactsEnabled = os.Getenv("WAGO_ARM64_NOPROVENANCE") != "1"
+var valueFactsEnabled = true
 
 // mergeNextUseEnabled avoids forward-edge local reloads when bounded lookahead
 // proves the local is overwritten or dead before its next read. Loop and EH
 // targets stay conservative. WAGO_ARM64_NO_MERGE_NEXT_USE=1 restores eager loads.
-var mergeNextUseEnabled = os.Getenv("WAGO_ARM64_NO_MERGE_NEXT_USE") != "1"
+var mergeNextUseEnabled = true
 
 // countedLoopLatchEnabled folds exact non-interruptible top-tested countdown
 // loops onto their decrement flags. WAGO_ARM64_NO_COUNTED_LOOP_LATCH=1 keeps
 // the ordinary header-test backedge.
-var countedLoopLatchEnabled = os.Getenv("WAGO_ARM64_NO_COUNTED_LOOP_LATCH") != "1"
+var countedLoopLatchEnabled = true
 
 // callFreeLoopColdExitEnabled moves local-slot reconciliation from a conditional
 // exit's hot fall-through into its taken edge when the exited loop cannot call.
 // RuntimeConfig optimization selection restores eager edge reconciliation.
-var callFreeLoopColdExitEnabled = os.Getenv("WAGO_ARM64_NO_CALLFREE_LOOP_COLD_EXIT") != "1"
+var callFreeLoopColdExitEnabled = true
 
 // These two switches isolate the loop-header and nested-region halves of the
 // call-free state experiment. They remain separate from cold-edge placement so
 // each mechanism can be measured against the same generated control flow.
-var callFreeLoopEntryEnabled = os.Getenv("WAGO_ARM64_NO_CALLFREE_LOOP_ENTRY") != "1"
-var callFreeLoopRegionEnabled = os.Getenv("WAGO_ARM64_NO_CALLFREE_LOOP_REGION") != "1"
+var callFreeLoopEntryEnabled = true
+var callFreeLoopRegionEnabled = true
 
 // localLoopPinsEnabled lets direct same-instance calls inside loops use the
 // existing STACK_REG-managed extended pin pool. Imports, indirect calls and
 // tables retain the callee-saved-only pool. The switch is an A/B rollback.
-var localLoopPinsEnabled = os.Getenv("WAGO_ARM64_NO_LOCAL_LOOP_PINS") != "1"
+var localLoopPinsEnabled = true
 
 // weightedScalarMergeEnabled reserves the canonical merge register in
 // call-free functions with loop-hot scalar result joins. It changes only the
 // whole-function pin choice; structured-control convergence remains unchanged.
-var weightedScalarMergeEnabled = os.Getenv("WAGO_ARM64_NO_WEIGHTED_SCALAR_MERGE") != "1"
+var weightedScalarMergeEnabled = true
 
 // memcopyQPairsEnabled halves the load/store instruction count in the 32- and
 // 64-byte dynamic memory.copy loops. WAGO_ARM64_NO_MEMCOPY_QPAIRS=1 restores
@@ -91,62 +91,62 @@ var memcopyQPairsEnabled bool
 // sharedAdaptersEnabled lets compact code replace byte-identical register-ABI
 // host adapters with eight-byte function-local target thunks plus one cold
 // module copy. WAGO_ARM64_NO_SHARED_ADAPTERS=1 retains adapter-tail sharing.
-var sharedAdaptersEnabled = os.Getenv("WAGO_ARM64_NO_SHARED_ADAPTERS") != "1"
+var sharedAdaptersEnabled = true
 
 // smallFrameAdjustEnabled replaces the fixed MOVZ+MOVK+SUB/ADD frame sequences
 // with one immediate SP adjustment for the overwhelmingly common <=4095-byte
 // frames. The reserved trailing words become NOPs so code offsets stay stable.
 // WAGO_ARM64_NOSMALLFRAME=1 restores the wide uniform sequence for A/B checks.
-var smallFrameAdjustEnabled = os.Getenv("WAGO_ARM64_NOSMALLFRAME") != "1"
+var smallFrameAdjustEnabled = true
 
 // frameElideRegHomed extends frame elision to call-free leaves that keep extra
 // locals (beyond params) permanently in registers — the reserved local slots are
 // never touched, so the SUB/ADD SP pair is dead. Off restores the old
 // preserveCallerPins-only gate for A/B and rollback checks.
-var frameElideRegHomed = os.Getenv("WAGO_ARM64_NO_FRAME_ELIDE_REGHOMED") != "1"
+var frameElideRegHomed = true
 
 // inlineCallFreeHintsEnabled lets frame/register planning use the post-inline
 // fact that no native call remains. Disable only for A/B and rollback checks.
-var inlineCallFreeHintsEnabled = os.Getenv("WAGO_ARM64_NO_INLINE_CALLFREE") != "1"
+var inlineCallFreeHintsEnabled = true
 
 // immutableLocalTableEnabled specializes call_indirect when the one-pass module
 // scan proves table 0 cannot change and every non-null entry is a same-module
 // function. WAGO_ARM64_NO_IMMUTABLE_TABLE=1 restores the general home-tag fork.
-var immutableLocalTableEnabled = os.Getenv("WAGO_ARM64_NO_IMMUTABLE_TABLE") != "1"
+var immutableLocalTableEnabled = true
 
 // entryParamPairsEnabled packs adjacent wrapper-ABI scalar parameter homes into
 // pair loads/stores. Register-ABI entries retain scalar stores: their immediate
 // scalar-reload workloads measured slower with STP on current Apple cores.
 // The environment switch retains exact scalar lowering for A/B.
-var entryParamPairsEnabled = os.Getenv("WAGO_ARM64_NO_ENTRY_PARAM_PAIRS") != "1"
+var entryParamPairsEnabled = true
 
 // entryZeroPairsEnabled packs adjacent declared-local zero stores into one
 // offset STP. The environment switch retains exact single-store lowering for A/B.
-var entryZeroPairsEnabled = os.Getenv("WAGO_ARM64_NO_ENTRY_ZERO_PAIRS") != "1"
+var entryZeroPairsEnabled = true
 
 // immutableTableTypeEnabled removes call_indirect's dynamic type check only
 // when every possible non-null entry in the immutable local table has one
 // proven structural function type.
-var immutableTableTypeEnabled = os.Getenv("WAGO_ARM64_NO_IMMUTABLE_TABLE_TYPE") != "1"
+var immutableTableTypeEnabled = true
 
 // linearStoreForwardEnabled keeps an owned full-width store value across a very
 // short, side-effect-free local.get window and forwards an exact same-address
 // load. WAGO_ARM64_NOMEMFWD=1 restores the load for A/B and rollback checks.
-var linearStoreForwardEnabled = os.Getenv("WAGO_ARM64_NOMEMFWD") != "1"
+var linearStoreForwardEnabled = true
 
 // The switches below isolate register-lifetime changes while the ARM64 WIP is
 // validated against high-pressure corpus functions. Each disabled path restores
 // the immediately preceding code shape; keep them package-init constants so a
 // parent/child corpus run can A/B one compiler mechanism per fresh process.
 var (
-	extendedFPPinsEnabled   = os.Getenv("WAGO_ARM64_NO_EXTFPPINS") != "1"
-	threeOperandSinkEnabled = os.Getenv("WAGO_ARM64_NO3OPSINK") != "1"
-	oldDestRHSSinkEnabled   = os.Getenv("WAGO_ARM64_NO_OLDDEST_RHS") != "1"
-	callFreeX8PinEnabled    = os.Getenv("WAGO_ARM64_NO_X8PIN") != "1"
-	leafScratchPinsEnabled  = os.Getenv("WAGO_ARM64_NO_LEAF_SCRATCH_PINS") != "1"
-	entryArgPinsEnabled     = os.Getenv("WAGO_ARM64_NO_ENTRY_ARG_PINS") != "1"
-	unaryLocalSinkEnabled   = os.Getenv("WAGO_ARM64_NOUNARYSINK") != "1"
-	teeLocalSinkEnabled     = os.Getenv("WAGO_ARM64_NOTEESINK") != "1"
+	extendedFPPinsEnabled   = true
+	threeOperandSinkEnabled = true
+	oldDestRHSSinkEnabled   = true
+	callFreeX8PinEnabled    = true
+	leafScratchPinsEnabled  = true
+	entryArgPinsEnabled     = true
+	unaryLocalSinkEnabled   = true
+	teeLocalSinkEnabled     = true
 	// v128LocalPinsEnabled caches hot v128 locals in NEON V registers for the whole
 	// function, exactly like the scalar-float pin pool. Calls spill and lazily
 	// restore the full 128 bits through the existing local-state machinery; the

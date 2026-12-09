@@ -10,7 +10,6 @@
 package amd64
 
 import (
-	"os"
 	"unsafe"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -18,7 +17,7 @@ import (
 )
 
 // Disable for paired code-generation and performance comparisons.
-var repeatedLocalEarly = os.Getenv("WAGO_AMD64_NO_REPEATED_LOCAL_EARLY") != "1"
+var repeatedLocalEarly = true
 
 func (s *stack) treeUsesBorrowedLocal(e *elem, kind storageKind, idx uint32) bool {
 	if e == nil {

@@ -9,9 +9,7 @@
 
 package amd64
 
-import "os"
-
-var predicateShiftEnabled = os.Getenv("WAGO_AMD64_PREDICATE_SHIFT") != "0"
+var predicateShiftEnabled = true
 
 // An integer comparison produces exactly 0 or 1. Select between the original
 // value and its one-bit shift using the comparison flags, without SETcc or CL.

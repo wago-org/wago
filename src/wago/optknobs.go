@@ -7,7 +7,13 @@
 
 package wago
 
-import "github.com/wago-org/wago/src/core/compiler/optimization"
+import (
+	"sync/atomic"
+
+	"github.com/wago-org/wago/src/core/compiler/optimization"
+)
+
+var optKnobMutated atomic.Bool
 
 // Optimization metadata and selection defaults. Public sense is always
 // On == optimization enabled.
@@ -36,4 +42,7 @@ func OptimizationInfos() []OptKnobInfo {
 
 // SetOptKnob changes the active backend's process default.
 // Deprecated: use RuntimeConfig.WithOptimization for runtime-local selection.
-func SetOptKnob(name string, on bool) bool { return railshotSetOptKnob(name, on) }
+func SetOptKnob(name string, on bool) bool {
+	optKnobMutated.Store(true)
+	return railshotSetOptKnob(name, on)
+}

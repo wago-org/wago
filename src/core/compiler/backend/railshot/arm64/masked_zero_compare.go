@@ -9,6 +9,4 @@
 
 package arm64
 
-import "os"
-
-var maskedZeroCompareEnabled = os.Getenv("WAGO_ARM64_NO_MASKED_ZERO_COMPARE") != "1"
+var maskedZeroCompareEnabled = true

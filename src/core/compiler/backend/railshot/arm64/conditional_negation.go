@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var conditionalNegationEnabled = os.Getenv("WAGO_ARM64_NO_CONDITIONAL_NEGATION") != "1"
+var conditionalNegationEnabled = true
 
 func condNegWord(src, dst uint32, cc Cond) uint32 {
 	return 0x5a800400 | src<<16 | uint32(cc)<<12 | src<<5 | dst

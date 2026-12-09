@@ -71,8 +71,10 @@ func planCompiledSnapshot(c *Compiled, limit uint64, plan *compiledClonePlan) (u
 	limit = normalizeSnapshotLimit(limit)
 	b := snapshotBudget{remaining: limit, limit: limit}
 	b.add(1, unsafe.Sizeof(Compiled{}))
-	b.add(1, railshotExecutionSnapshotCacheBytes(c))
-	b.add(1, railshotTableCapacitySnapshotBytes(c))
+	if compiledArchitecture == 4 {
+		b.add(1, railshotExecutionSnapshotCacheBytes(c))
+		b.add(1, railshotTableCapacitySnapshotBytes(c))
+	}
 	snapshotSlice(&b, c.Entry)
 	snapshotSlice(&b, c.InternalEntry)
 	snapshotSlice(&b, c.Funcs)

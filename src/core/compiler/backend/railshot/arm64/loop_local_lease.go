@@ -9,13 +9,9 @@
 
 package arm64
 
-import (
-	"os"
-)
+var loopLocalLeaseEnabled = true
 
-var loopLocalLeaseEnabled = os.Getenv("WAGO_ARM64_NO_LOOP_LOCAL_LEASE") != "1"
-
-var temporaryLoopLeaseEnabled = os.Getenv("WAGO_ARM64_NO_TEMP_LOOP_LEASE") != "1"
+var temporaryLoopLeaseEnabled = true
 
 // A lease belongs to one call-free loop. Classic leases remain flat. Temporary
 // leases may cross structured control while publishing local homes only on

@@ -11,12 +11,11 @@ package amd64
 
 import (
 	"math/bits"
-	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var constFillLoopEnabled = os.Getenv("WAGO_AMD64_NO_CONST_FILL") != "1"
+var constFillLoopEnabled = true
 
 type constFillLatch uint8
 

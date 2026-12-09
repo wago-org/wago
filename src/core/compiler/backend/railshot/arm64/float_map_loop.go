@@ -10,27 +10,26 @@
 package arm64
 
 import (
-	"os"
 	"runtime"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 )
 
 // Nonzero-immediate maps retain a same-binary scalar control for qualification.
-var floatMapScatterEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_MAP_SCATTER") != "1"
+var floatMapScatterEnabled = true
 
-var floatMapOffsetsEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_MAP_OFFSETS") != "1"
+var floatMapOffsetsEnabled = true
 
-var floatMapLaneFPLoadsEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_MAP_LANE_FP_LOADS") != "1"
+var floatMapLaneFPLoadsEnabled = true
 
-var floatMapLaneOffsetsEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_MAP_LANE_OFFSETS") != "1"
+var floatMapLaneOffsetsEnabled = true
 
-var floatMapInductionEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_MAP_INDUCTION") != "1"
+var floatMapInductionEnabled = true
 
-var floatMapPacketsEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_MAP_PACKETS") != "1"
-var floatMapInvariantsEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_MAP_INVARIANTS") != "1"
-var floatMapLatchEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_MAP_LATCH") != "1"
-var floatMapFourPacketsEnabled = os.Getenv("WAGO_ARM64_FLOAT_MAP_PACKET_COUNT") != "2"
+var floatMapPacketsEnabled = true
+var floatMapInvariantsEnabled = true
+var floatMapLatchEnabled = true
+var floatMapFourPacketsEnabled = true
 
 // A bounded symbolic proof admits only independent scalar floating-point maps.
 // The vector prefix preserves the expression tree and leaves an original scalar

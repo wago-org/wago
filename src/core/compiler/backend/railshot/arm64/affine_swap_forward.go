@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var affineSwapForwardEnabled = os.Getenv("WAGO_ARM64_NO_AFFINE_SWAP_FORWARD") != "1"
+var affineSwapForwardEnabled = true
 
 type affineSwapHead struct {
 	header, load, store, skip, join int

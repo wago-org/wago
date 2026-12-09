@@ -10,12 +10,10 @@
 package amd64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var floatDotLoopEnabled = os.Getenv("WAGO_AMD64_NO_FLOAT_DOT") != "1"
+var floatDotLoopEnabled = true
 
 type floatDotStream struct {
 	ptrLocal int

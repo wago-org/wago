@@ -10,8 +10,6 @@
 package wago
 
 import (
-	"os"
-
 	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 )
 
@@ -19,13 +17,7 @@ func (in *Instance) prepareNativeLiveStructAllocation(_ DefinedTypeDescriptor, _
 	in.gc.PrepareNativeStructAllocation(size)
 }
 
-var nativeStructAllocEnabled bool
-
-func init() {
-	if wasmGCBuilt {
-		nativeStructAllocEnabled = os.Getenv("WAGO_AMD64_NO_GC_NATIVE_ALLOC") != "1"
-	}
-}
+var nativeStructAllocEnabled = wasmGCBuilt
 
 func (in *Instance) prepareNativeArrayAllocation(typeID, length uint32) {
 	in.prepareNativeArrayAllocationMode(typeID, length, false)

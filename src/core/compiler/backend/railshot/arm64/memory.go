@@ -10,8 +10,6 @@
 package arm64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
@@ -21,11 +19,11 @@ import (
 	"github.com/wago-org/wago/src/core/runtime/abi"
 )
 
-var directByteBoundsAlignEnabled = os.Getenv("WAGO_ARM64_NO_DIRECT_BYTE_BOUNDS_ALIGN") != "1"
+var directByteBoundsAlignEnabled = true
 
-var directByteBoundsEnabled = os.Getenv("WAGO_ARM64_NO_DIRECT_BYTE_BOUNDS") != "1"
+var directByteBoundsEnabled = true
 
-var wideZeroStoreEnabled = os.Getenv("WAGO_ARM64_NO_WIDE_ZERO_STORE") != "1"
+var wideZeroStoreEnabled = true
 
 // memAccessSize returns the byte width of a plain scalar memory instruction.
 func memAccessSize(op byte) int {

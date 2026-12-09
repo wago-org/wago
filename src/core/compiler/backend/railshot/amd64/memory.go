@@ -11,7 +11,6 @@ package amd64
 
 import (
 	"errors"
-	"os"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -22,9 +21,9 @@ import (
 
 // WAGO_AMD64_NO_STORE_VALUE_LOAD_FOLD=1 keeps the eager pre-store load path as
 // an exact A/B and correctness oracle.
-var storeValueLoadFoldEnabled = os.Getenv("WAGO_AMD64_NO_STORE_VALUE_LOAD_FOLD") != "1"
+var storeValueLoadFoldEnabled = true
 
-var fallthroughBoundsEnabled = os.Getenv("WAGO_AMD64_NO_FALLTHROUGH_BOUNDS") != "1"
+var fallthroughBoundsEnabled = true
 
 // storeValueLastFoldableLoad returns the last deferred load in a pure integer
 // value tree. Earlier loads are forced in source order before condensation, so

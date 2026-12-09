@@ -10,14 +10,13 @@
 package arm64
 
 import (
-	"os"
 	"unsafe"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var blockEntryInitEnabled = os.Getenv("WAGO_ARM64_NO_BLOCK_ENTRY_INIT") != "1"
+var blockEntryInitEnabled = true
 
 func funcHintStorageBytes(hints []funcHints, sidecar funcHintSidecar) (headers, sidecars uint64) {
 	headers = uint64(cap(hints)) * uint64(unsafe.Sizeof(funcHints{}))

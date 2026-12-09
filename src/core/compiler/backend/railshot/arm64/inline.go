@@ -11,9 +11,7 @@ package arm64
 
 import (
 	"fmt"
-	"os"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
@@ -57,25 +55,11 @@ const maxRetainedInlineBases = 64
 
 // inlineDeadBodyEnabled is the rollout/measurement oracle for module-layout
 // omission of fully spliced, non-addressable compact callees.
-var inlineDeadBodyEnabled = os.Getenv("WAGO_INLINE_DEAD_BODY") != "0"
+var inlineDeadBodyEnabled = true
 
-var inlineMaxBytes = func() int {
-	if v := os.Getenv("WAGO_INLINE_MAXBYTES"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			return n
-		}
-	}
-	return inlineMaxBodyBytes
-}()
+var inlineMaxBytes = inlineMaxBodyBytes
 
-var compactInlineMaxBytesOverride = func() int {
-	if v := os.Getenv("WAGO_COMPACT_INLINE_MAXBYTES"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 255 {
-			return n
-		}
-	}
-	return -1
-}()
+var compactInlineMaxBytesOverride = -1
 
 func compactInlineBodyLimit(policy CodegenPolicy) int {
 	if compactInlineMaxBytesOverride >= 0 {
@@ -438,7 +422,7 @@ func truncName(s string) string {
 // runs regardless. It defaults on because Impart-style AS rules spend real time
 // in tiny string/range helpers where the call sequence dominates; set
 // WAGO_INLINE=0/off/false to disable it for A/B runs.
-var inlineEnabled = envDefaultOn(os.Getenv("WAGO_INLINE"))
+var inlineEnabled = true
 
 // Recursive inlining admits one deliberately narrow non-leaf class: a
 // small, numeric, single-function module whose direct calls can only target
@@ -446,7 +430,7 @@ var inlineEnabled = envDefaultOn(os.Getenv("WAGO_INLINE"))
 // calls. Separate parameter homes preserve outer values across nested splices.
 const recursiveInlineDepth = 2
 
-var recursiveInlineEnabled = envDefaultOn(os.Getenv("WAGO_RECURSIVE_INLINE"))
+var recursiveInlineEnabled = true
 
 // inlineTarget is a callee that will be spliced at its call sites: a straight-line
 // leaf with an int-only register-ABI signature and a small body.

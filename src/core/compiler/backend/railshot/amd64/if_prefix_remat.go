@@ -10,14 +10,12 @@
 package amd64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 // Bounded immutable prefixes avoid control-edge frame traffic. Zero disables
 // the policy for comparisons.
-var ifPrefixRematEnabled = os.Getenv("WAGO_AMD64_IF_PREFIX_REMAT") != "0"
+var ifPrefixRematEnabled = true
 
 // ifPrefixLocal admits one non-trapping local read, optionally plus an i32
 // constant. Every leaf is reconstructible; no owned register, frame operand,

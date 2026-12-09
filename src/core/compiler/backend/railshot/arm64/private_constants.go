@@ -10,12 +10,10 @@
 package arm64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var privateConstantsEnabled = os.Getenv("WAGO_ARM64_NO_PRIVATE_CONSTANTS") != "1"
+var privateConstantsEnabled = true
 
 type privateLocalConstant struct {
 	bits  int64

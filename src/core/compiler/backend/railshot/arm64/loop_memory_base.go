@@ -9,6 +9,4 @@
 
 package arm64
 
-import "os"
-
-var loopMemoryBaseEnabled = os.Getenv("WAGO_ARM64_NO_LOOP_MEMORY_BASE") != "1"
+var loopMemoryBaseEnabled = true

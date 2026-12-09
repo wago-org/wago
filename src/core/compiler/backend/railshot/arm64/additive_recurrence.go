@@ -9,11 +9,7 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var additiveRecurrenceEnabled = os.Getenv("WAGO_ARM64_NO_ADDITIVE_RECURRENCE") != "1"
+var additiveRecurrenceEnabled = true
 
 type additiveRecurrence struct {
 	cutoff, near, far uint32
@@ -39,7 +35,7 @@ func (f *fn) emitAdditiveRecurrence(p additiveRecurrence, entry int) {
 		f.recordPCRelative(site)
 		f.patchBranch19(site, entry+4)
 	}
-	if f.interruptible {
+	if f.loopInterruptible() {
 		// The bounded recurrence skips recursive entries and their polls. Use
 		// the normal entry to handle a pending interruption before running it.
 		f.ld64(X16, linMemReg, -int32(offTrapCellPtr))

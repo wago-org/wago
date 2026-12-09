@@ -207,10 +207,12 @@ func instantiateCoreWithModuleLease(c, mappingOwner *Compiled, opts InstantiateO
 	if !hostFunctionImportsBuilt && c.NumImports != 0 {
 		return nil, errors.New("wago: standalone image does not support function imports")
 	}
-	if err := railshotValidateReferenceFunctionInstance(c, opts); err != nil {
-		return nil, err
+	if compiledArchitecture == 4 || c.nativeReferenceCallABI || c.nativeReferenceControlABI || c.nativeReferenceFunctionABI || c.nativeTable64ABI != nativeTable64NoABI {
+		if err := railshotValidateReferenceFunctionInstance(c, opts); err != nil {
+			return nil, err
+		}
 	}
-	if moduleImportsBuilt {
+	if moduleImportsBuilt && compiledArchitecture == 4 && (len(imports) != 0 || c.declaredImportCount() != 0) {
 		if err := railshotValidateResolvedImports(c, imports, opts.store); err != nil {
 			return nil, err
 		}
@@ -237,7 +239,7 @@ func instantiateCoreWithModuleLease(c, mappingOwner *Compiled, opts InstantiateO
 		}
 		return nil, errors.New(buildfeatures.StandaloneUnboundStorageDiagnostic)
 	}
-	if moduleImportsBuilt && buildfeatures.StandaloneUnboundTagImport == "" {
+	if moduleImportsBuilt && buildfeatures.StandaloneUnboundTagImport == "" && c.declaredImportCount() != 0 {
 		if err := c.preflightImportBindings(imports); err != nil {
 			return nil, err
 		}

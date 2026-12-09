@@ -9,6 +9,4 @@
 
 package arm64
 
-import "os"
-
-var teeAddressCertEnabled = os.Getenv("WAGO_ARM64_NO_TEE_ADDRESS_CERT") != "1"
+var teeAddressCertEnabled = true

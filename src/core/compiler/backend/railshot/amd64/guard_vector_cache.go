@@ -11,13 +11,12 @@ package amd64
 
 import (
 	"bytes"
-	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var guardVectorCacheEnabled = os.Getenv("WAGO_AMD64_NO_GUARD_VECTOR_CACHE") != "1"
+var guardVectorCacheEnabled = true
 
 // moduleNeedsGuardVectorCache uses existing loop proofs to reserve the memory
 // extent register module-wide only when a vector lowering can use it. Its

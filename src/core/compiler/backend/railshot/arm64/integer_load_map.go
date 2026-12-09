@@ -9,11 +9,7 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var integerLoadMapEnabled = os.Getenv("WAGO_ARM64_NO_INTEGER_LOAD_MAP") != "1"
+var integerLoadMapEnabled = true
 
 const integerLoadMapWorkLimit = 4096
 

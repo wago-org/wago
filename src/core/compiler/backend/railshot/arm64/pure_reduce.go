@@ -11,14 +11,13 @@ package arm64
 
 import (
 	"math/bits"
-	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var pureReduceAccumulateEnabled = os.Getenv("WAGO_ARM64_NO_PURE_REDUCE_ACCUMULATE") != "1"
+var pureReduceAccumulateEnabled = true
 
-var pureReduceEnabled = os.Getenv("WAGO_ARM64_NO_PURE_REDUCE") != "1"
+var pureReduceEnabled = true
 
 // The bounded scan expands local tees into a DAG. Eligible bodies have one
 // modular i32 induction, a countdown exit, and independent additive i64

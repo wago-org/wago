@@ -21,7 +21,7 @@ import (
 // default on the platform with native correctness and performance qualification.
 // WAGO_AMD64_NO_LOOP_PIN_EXCHANGE=1 is the rollback switch.
 var loopPinExchangeEnabled = runtime.GOOS == "linux" && os.Getenv("WAGO_AMD64_NO_LOOP_PIN_EXCHANGE") != "1"
-var loopFreePinEnabled = os.Getenv("WAGO_AMD64_NO_LOOP_FREE_PIN") != "1"
+var loopFreePinEnabled = true
 
 const loopPinBits = 17
 

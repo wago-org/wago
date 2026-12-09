@@ -9,6 +9,4 @@
 
 package arm64
 
-import "os"
-
-var ownedResultSinkEnabled = os.Getenv("WAGO_ARM64_NO_OWNED_RESULT_SINK") != "1"
+var ownedResultSinkEnabled = true

@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var wideReciprocalReuseEnabled = os.Getenv("WAGO_ARM64_NO_WIDE_RECIPROCAL_REUSE") != "1"
+var wideReciprocalReuseEnabled = true
 
 func (f *fn) wideReciprocalReuseActive() bool {
 	return wideReciprocalReuseEnabled && f.wideReciprocalActive && !f.makesCalls && !f.moduleEH && len(f.customInstructions) == 0 && !f.streamingReduction && f.selectGroupEnd == 0 && f.localBase == 0 && f.inlineForwardN == 0

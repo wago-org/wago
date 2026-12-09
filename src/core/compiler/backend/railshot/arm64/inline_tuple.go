@@ -11,8 +11,6 @@ package arm64
 
 import (
 	"fmt"
-	"os"
-	"strconv"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
@@ -96,11 +94,4 @@ func (f *fn) inlineTupleFallsThrough(t *inlineTarget) bool {
 }
 
 // Explicit ordinary inliner limits continue to bound this class as well.
-var inlineTupleMaxBytes = func() int {
-	if v := os.Getenv("WAGO_INLINE_MAXBYTES"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			return min(n, 64)
-		}
-	}
-	return 64
-}()
+var inlineTupleMaxBytes = 64

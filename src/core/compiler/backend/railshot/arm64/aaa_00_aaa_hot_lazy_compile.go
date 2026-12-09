@@ -27,17 +27,18 @@ import (
 // (contiguous MAP_JIT incremental executable slab).
 type LazyCompiler struct {
 	// Immutable module and codegen configuration.
-	m              *wasm.Module
-	numFuncs       int
-	totalBodyBytes int
-	opts           CompileOptions
-	policy         CodegenPolicy
-	analysis       *wasm.ValidatedModuleAnalysis
-	immutableTable immutableTableHint
-	importedFuncs  int
-	nGlobals       int
-	guardMode      bool
-	boundsFacts    bool
+	m               *wasm.Module
+	numFuncs        int
+	totalBodyBytes  int
+	opts            CompileOptions
+	policy          CodegenPolicy
+	analysis        *wasm.ValidatedModuleAnalysis
+	immutableTable  immutableTableHint
+	importedFuncs   int
+	nGlobals        int
+	guardMode       bool
+	boundsFacts     bool
+	taskDirectCalls bool
 
 	// Arena B: contiguous incremental MAP_JIT executable slab.
 	jitArena *coreruntime.JITArena
@@ -119,13 +120,9 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 	}
 	opts.SyncHostCalls = opts.SyncHostCalls || opts.GCStructHelpers || opts.GCArrayHelpers || moduleUsesSyncHostCalls(m, opts.ImportBindings)
 
-	selection := opts.Selection
-	if !optimizationBindings.Owns(selection) {
-		var err error
-		selection, err = optimizationBindings.ResolveSnapshot(opts.Optimizations, opts.OptimizationSnapshot, opts.OptimizationDeltas)
-		if err != nil {
-			return nil, fmt.Errorf("arm64: %w", err)
-		}
+	selection, err := resolveSelection(opts)
+	if err != nil {
+		return nil, fmt.Errorf("arm64: %w", err)
 	}
 	policy := shared.DefaultCodegenPolicy(selection)
 	if !nativeCompactionDisabled && opts.CompactNative {
@@ -188,23 +185,35 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 		}
 		immTable = hint
 	}
+	hasAnalysis := analysis != nil && analysis.ValidFor(m)
+	mem0, hasMem0 := m.MemoryType(0)
+	taskDirectCalls := opts.Interruptible && !coreruntime.NativeCancellationSchedulerAvailable() &&
+		!profileEnabled && !opts.SourceMaps && !opts.UnwindMaps &&
+		m.ImportedFuncCount() == 0 && m.MemCount() <= 1 && m.TagCount() == 0 &&
+		!opts.SyncHostCalls && !opts.GCTypeSubtypingRefTest && !opts.GCStructHelpers && !opts.GCArrayHelpers &&
+		opts.GCFrameRoots == nil && len(opts.Codegen.Module.GCTypeLayouts) == 0 && len(opts.CustomInstructions) == 0 &&
+		(!hasMem0 || !mem0.Shared) &&
+		hasAnalysis &&
+		(m.TableCount() == 0 && analysis.Flags()&(wasm.ValidatedFuncHasIndirectCall|wasm.ValidatedFuncHasCallRef) == 0 ||
+			m.TableCount() == 1 && immTable.preparedLocal && analysis.Flags()&(wasm.ValidatedFuncHasCallRef|wasm.ValidatedFuncUsesTableGrow) == 0)
 	entry, internalEntry := shared.ModuleEntries(n)
 	return &LazyCompiler{
-		m:              m,
-		numFuncs:       n,
-		totalBodyBytes: totalBody,
-		opts:           opts,
-		policy:         policy,
-		analysis:       analysis,
-		immutableTable: immTable,
-		importedFuncs:  m.ImportedFuncCount(),
-		nGlobals:       m.GlobalCount(),
-		guardMode:      opts.ElideBoundsChecks,
-		boundsFacts:    policy.EnabledOption(optBoundsFacts) && !opts.NoBoundsFacts,
-		jitArena:       arena,
-		compiled:       make([]atomic.Uint32, n),
-		entry:          entry,
-		internalEntry:  internalEntry,
+		m:               m,
+		numFuncs:        n,
+		totalBodyBytes:  totalBody,
+		opts:            opts,
+		policy:          policy,
+		analysis:        analysis,
+		immutableTable:  immTable,
+		importedFuncs:   m.ImportedFuncCount(),
+		nGlobals:        m.GlobalCount(),
+		guardMode:       opts.ElideBoundsChecks,
+		boundsFacts:     policy.EnabledOption(optBoundsFacts) && !opts.NoBoundsFacts,
+		taskDirectCalls: taskDirectCalls,
+		jitArena:        arena,
+		compiled:        make([]atomic.Uint32, n),
+		entry:           entry,
+		internalEntry:   internalEntry,
 	}, nil
 }
 
@@ -485,6 +494,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		stackCap = max(32, maxBody/2)
 	}
 	sc := owner.prepare(stackCap)
+	sc.taskDirectCalls = lc.taskDirectCalls
 	sc.mappedOperands = shouldMapOperands(maxBody)
 	if sc.mappedOperands {
 		defer sc.finishStackWorker()

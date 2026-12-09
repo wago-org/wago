@@ -9,10 +9,8 @@
 
 package amd64
 
-import "os"
-
-var lonePredicateEnabled = os.Getenv("WAGO_AMD64_LONE_PREDICATE") != "0"
-var borrowedPredicateEnabled = os.Getenv("WAGO_AMD64_BORROWED_PREDICATE") != "0"
+var lonePredicateEnabled = true
+var borrowedPredicateEnabled = true
 
 // Older operands require full staging: canonical destinations may overwrite
 // their existing spill homes. A lone owned root outside the local pin pool can

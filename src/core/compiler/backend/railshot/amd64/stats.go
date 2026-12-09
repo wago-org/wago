@@ -41,18 +41,18 @@ var (
 	explainEnabled = explainMode == "1" || explainMode == "size"
 	// debugModGlobals prints the module-pinned-global choices (the #90-era temp
 	// print, now first-class).
-	debugModGlobals = diagnosticsEnabled && os.Getenv("WAGO_DEBUG_MODGLOBALS") == "1"
+	debugModGlobals = false
 	// pinGlobalK overrides the adaptive module-global pin count K: -1 = auto (the
 	// pickModuleGlobals heuristic), 0..len(moduleGlobalRegs) = force that many.
-	pinGlobalK = parsePinGlobalK(os.Getenv("WAGO_PIN_GLOBAL_K"))
+	pinGlobalK = -1
 	// boundsFactsEnabled gates P6.1 straight-line bounds-check elision (explicit
 	// mode). WAGO_NO_BOUNDS_FACTS=1 forces every check — the A/B oracle + kill switch.
-	boundsFactsEnabled = os.Getenv("WAGO_NO_BOUNDS_FACTS") != "1"
+	boundsFactsEnabled = true
 	// preparedDirectEntryEnabled admits compiler-proved register-ABI entries.
 	// preparedBoundedEntryEnabled further marks the loop-free subset which may
 	// retain its P across the tightly bounded native activation.
-	preparedDirectEntryEnabled  = os.Getenv("WAGO_AMD64_NO_PREPARED_DIRECT_ENTRY") != "1"
-	preparedBoundedEntryEnabled = os.Getenv("WAGO_AMD64_NO_PREPARED_BOUNDED_ENTRY") != "1"
+	preparedDirectEntryEnabled  = true
+	preparedBoundedEntryEnabled = true
 	// wideLoopIntConstEnabled keeps repeatedly materialized non-imm32 i64 loop
 	// constants in otherwise-idle registers. It defaults on only for the
 	// Linux/AMD64 target whose native corpus qualifies its fixed-register
@@ -62,51 +62,51 @@ var (
 	// memSizeRegionalLeaseEnabled lets a large straight-line, call-free regional
 	// allocator borrow R15. Bounds checks read the immutable current byte size
 	// directly, and the register-ABI return reloads R15 for its caller.
-	memSizeRegionalLeaseEnabled      = os.Getenv("WAGO_AMD64_NO_MEMSIZE_REGIONAL_LEASE") != "1"
-	moduleGlobalRegionalLeaseEnabled = os.Getenv("WAGO_AMD64_NO_MODULE_GLOBAL_REGIONAL_LEASE") != "1"
+	memSizeRegionalLeaseEnabled      = true
+	moduleGlobalRegionalLeaseEnabled = true
 	// compactLoopAlign32Enabled gives small loop functions a complete 32-byte
 	// fetch block. Larger functions retain the lower-padding mixed policy.
-	compactLoopAlign32Enabled = os.Getenv("WAGO_AMD64_NO_COMPACT_LOOP_ALIGN32") != "1"
+	compactLoopAlign32Enabled = true
 	// compactI32FrameEnabled packs i32 locals in admitted kernels.
-	compactI32FrameEnabled = os.Getenv("WAGO_NO_COMPACT_I32_FRAME") != "1"
+	compactI32FrameEnabled = true
 	// accumulatorImmediateEnabled admits ModRM-free RAX/EAX imm32 encodings on
 	// the explicit native-compaction path.
-	accumulatorImmediateEnabled = os.Getenv("WAGO_AMD64_NO_ACCUMULATOR_IMMEDIATE") != "1"
+	accumulatorImmediateEnabled = true
 	// sharedTrapBodyEnabled lets compact trap groups share the invariant
 	// trap-cell stores and native-stack unwind within one compiled function.
-	sharedTrapBodyEnabled = os.Getenv("WAGO_AMD64_NO_SHARED_TRAP_BODY") != "1"
+	sharedTrapBodyEnabled = true
 	// compactLowPinEnabled makes RBP the first integer-local pin only for
 	// call-free, straight-line compact functions. The register set and pin
 	// count stay unchanged; this is an encoded-size tie-break experiment.
-	compactLowPinEnabled = os.Getenv("WAGO_AMD64_NO_COMPACT_LOW_PIN") != "1"
+	compactLowPinEnabled = true
 	// localSlotOrderEnabled records exact emitted local-home references and lets
 	// compact compilation swap referenced disp32 homes with equal-type zero-reference
 	// low homes during finalization. WAGO_LOCAL_SLOT_ORDER=0 is the rollback.
-	localSlotOrderEnabled = os.Getenv("WAGO_LOCAL_SLOT_ORDER") != "0"
+	localSlotOrderEnabled = true
 	// commuteSelfUpdateEnabled makes a non-fixed destination the accumulator for
 	// commutative x=f(y) op x expressions instead of spilling x first.
 	// WAGO_AMD64_NO_COMMUTE_SELF_UPDATE=1 is the A/B oracle.
-	commuteSelfUpdateEnabled      = os.Getenv("WAGO_AMD64_NO_COMMUTE_SELF_UPDATE") != "1"
-	commuteFixedSelfUpdateEnabled = os.Getenv("WAGO_AMD64_NO_COMMUTE_FIXED_SELF_UPDATE") != "1"
+	commuteSelfUpdateEnabled      = true
+	commuteFixedSelfUpdateEnabled = true
 	// i64Mask32Enabled lowers i64.and with any low-32-bit mask to a 32-bit AND whose
 	// destination write implicitly zero-extends. WAGO_AMD64_NO_I64_MASK32=1 is the
 	// A/B oracle.
-	i64Mask32Enabled = os.Getenv("WAGO_AMD64_NO_I64_MASK32") != "1"
+	i64Mask32Enabled = true
 	// stFlagsEnabled gates the stFlags tee-forward window (R1): a compare stored by
 	// `local.tee $c` and consumed by the next if/br_if/select fuses into the branch,
 	// storing $c with a flag-neutral SETcc after the CMP. WAGO_NO_STFLAGS=1 is the
 	// A/B oracle + kill switch for this flag-desync-sensitive path.
-	stFlagsEnabled = os.Getenv("WAGO_NO_STFLAGS") != "1"
+	stFlagsEnabled = true
 	// store8FlagsEnabled gates direct low-byte comparison results consumed by an
 	// i32.store8. WAGO_NO_STORE8_FLAGS=1 is the A/B oracle.
-	store8FlagsEnabled   = os.Getenv("WAGO_NO_STORE8_FLAGS") != "1"
-	setGetTeeFoldEnabled = os.Getenv("WAGO_AMD64_NO_SET_GET_TEE_FOLD") != "1"
+	store8FlagsEnabled   = true
+	setGetTeeFoldEnabled = true
 	// swarMaskTestEnabled gates direct packed-word mask-test fusion.
 	// WAGO_NO_SWAR_MASK_TEST=1 is the A/B oracle.
-	swarMaskTestEnabled = os.Getenv("WAGO_NO_SWAR_MASK_TEST") != "1"
+	swarMaskTestEnabled = true
 	// singleBitMaskTestEnabled selects BT for one-bit mask predicates in
 	// native compaction. WAGO_AMD64_NO_SINGLE_BIT_MASK_TEST=1 is the A/B oracle.
-	singleBitMaskTestEnabled = os.Getenv("WAGO_AMD64_NO_SINGLE_BIT_MASK_TEST") != "1"
+	singleBitMaskTestEnabled = true
 	// simdSuperoptEnabled gates exact bounded selection of multi-op Wasm SIMD
 	// sequences. WAGO_NO_SIMD_SUPEROPT=1 is the A/B oracle.
 	simdSuperoptEnabled bool
@@ -116,24 +116,24 @@ var (
 	// WAGO_AMD64_NO_AVX512_VROTATE=1 disables packed rotate selection.
 	avx512VRotateEnabled bool
 	// WAGO_AMD64_NO_CALLFREE_LOOP_REG_STATE=1 is the A/B rollback switch.
-	callFreeLoopRegStateEnabled = os.Getenv("WAGO_AMD64_NO_CALLFREE_LOOP_REG_STATE") != "1"
+	callFreeLoopRegStateEnabled = true
 
 	// mul3opEnabled gates three-operand IMUL (dest = src*imm) that folds a borrowed
 	// register source into a constant multiply. WAGO_NO_MUL3=1 is the A/B oracle.
-	mul3opEnabled = os.Getenv("WAGO_NO_MUL3") != "1"
+	mul3opEnabled = true
 
 	// commuteMemLeftEnabled gates swapping a commutative op's memory left operand
 	// with an owned-register right, to fold the memory as an r/m operand and
 	// accumulate in the register. WAGO_NO_COMMUTE_MEM=1 is the A/B oracle.
-	commuteMemLeftEnabled   = os.Getenv("WAGO_NO_COMMUTE_MEM") != "1"
-	lateFrameCommuteEnabled = os.Getenv("WAGO_AMD64_LATE_FRAME_COMMUTE") != "0"
+	commuteMemLeftEnabled   = true
+	lateFrameCommuteEnabled = true
 
 	// commuteFMemEnabled gates the float analogue: swapping a commutative float
 	// op's (add/mul) memRef left operand with a non-memRef right so the load folds
 	// as the SSE memory source instead of being materialized. IEEE add/mul are
 	// exactly commutative (incl. NaN/±0), so output is bit-identical.
 	// WAGO_NO_COMMUTE_FMEM=1 is the A/B oracle.
-	commuteFMemEnabled = os.Getenv("WAGO_NO_COMMUTE_FMEM") != "1"
+	commuteFMemEnabled = true
 )
 
 func wideLoopIntConstPlatformDefault(goos string) bool { return goos == "linux" }
