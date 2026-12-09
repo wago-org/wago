@@ -53,6 +53,9 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Fixed
 
+- Report native-code parity only when both cold benchmark samples export their
+  complete code image, and record code size before and after the first result.
+
 - Build release binaries with Go 1.27.4 to pick up upstream security fixes.
 - Generate standalone modules with their own compiled-code finalizer.
 - Run `ref.cast` and `br_on_cast` against the abstract `func`, `extern`, and
@@ -687,87 +690,7 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 - Escape every textual perf-map symbol field to prevent format injection.
   ([#894](https://github.com/wago-org/wago/pull/894))
 
-- Preserve mixed scalar host-call results, restore pinned locals/globals after result
-  loads, and prevent general-purpose allocation from spilling floating-point registers
-  on ARM64. Reject out-of-range adapter PC-relative address patches.
-  ([#868](https://github.com/wago-org/wago/pull/868),
-  [#899](https://github.com/wago-org/wago/pull/899))
-
-- Align the installer module dependency and workspace replacement with beta.13 so
-  release qualification accepts the requested version.
-
-## [v0.1.0-beta.12] - 2026-10-07
-
-### Changed
-
-- Reduce AMD64 compilation allocations and repeated work in immutable-table
-  analysis, adapter grouping, spill tracking, local realization, and barriers.
-- Avoid callback-context allocations and cancellation watchers for synchronous
-  re-entry from invocations with no cancellation or deadline signal.
-- Keep native profiling and compiler diagnostics out of ordinary builds;
-  enable them with `wago_profile` and `wago_codegenstats` build tags.
-- Raise release size limits to 12 MB for Go builds and 3 MB for TinyGo.
-- Reuse both AMD64 hardware divide results for adjacent division/remainder
-  pairs on the same local operands, reducing dependent-pair latency.
-
-- Emit one AMD64 immediate store for i64 constants representable as a signed
-  imm32, and shorten guarded constant-store register lifetimes under pressure.
-- Improve AMD64 execution with bounded local and caller register reuse, direct
-  branch-result transfers, memory operands, and scalar/vector loop lowering.
-- Reduce compilation work by skipping GC conversion scans for validated non-GC
-  modules and synchronizing only the globals assigned to physical registers.
-- Reuse owned integer shift operands and an additional revocable local register
-  in admitted straight-line AMD64 functions.
-
-### Added
-
-- Add opt-in native profiling commands to record workloads, inspect hot
-  functions and instructions, compare captures, and view invocation timelines.
-- Add compile-time register-transfer and immutable-register lifetime checks
-  for AMD64 and ARM64 through the `wago_regalloccheck` build tag, plus a bounded
-  control-flow verification core.
-- Add an experimental shared scalar compiler path for AMD64 and ARM64.
-- Add Wazy to the cross-runtime benchmark corpus and publish its results.
-- Add AMD64 bounds-proof invalidation tests and compile/execution benchmarks.
-
-- Add rejection controls for omitted native padding and artifact metadata.
-
-- Add host-event timing-boundary and replay-failure controls.
-
-- Add exact core-SIMD source-pair checks and benchmarks for byte averages,
-  high-byte extraction, and signed constant dot/sub expressions.
-
-- Add semantic result-profile controls and loaded-artifact/omitted-case checks
-  to the conformance test runner.
-
-- Add shared/established compiler-path comparisons at admission boundaries,
-  with typed-control validation, execution controls, and paired benchmarks.
-
-- Add bounded rule-directed scalar, SWAR, and SIMD compiler checks, independent
-  result models, activation controls, and equal-budget generation benchmarks.
-
-- Add AMD64 loop-boundary regression checks for deferred producer placement,
-  floating-point transport, register pressure, and zero-iteration traps.
-
-- Add AMD64 fresh-worker comparisons for reused compiler scratch, error recovery,
-  native execution, and worker memory release, with a test-only omitted-reset control.
-
-- Add two prebuilt Grain standard-library assertion suites to the executable
-  corpus, with matching guest sources, reproducible rebuild instructions,
-  preserved licenses, and independently verified WASI execution oracles.
-
-### Fixed
-
-- Publish `wago build` output atomically, preserving existing artifacts when
-  publication fails and respecting platform access controls and file metadata.
-- Bound CLI module reads and artifact-cache admission, rejecting oversized
-  inputs before cache lookup or allocation.
-- Serialize plugin builds and configuration mutations, keep rejected staged
-  rebuilds out of the active runtime, and cancel active Go commands during
-  staged plugin changes. Bound verification and retry runners after publication.
-- Read plugin metadata as one snapshot and isolate mutable plugin-set metadata.
-- Make `wago add --allow-all` noninteractive, route plugin inspection aliases
-  to the runtime, and group canonical plugin repository paths consistently.
+…1104 tokens truncated…plugin repository paths consistently.
 - Keep version-cache cleanup within its intended tree, select stable semantic
   versions for official releases, and resolve annotated rolling-release tags.
 - Reconnect refreshed installer shells to terminal input, await CLI runtime

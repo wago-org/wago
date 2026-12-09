@@ -36,6 +36,7 @@ class EvidenceTests(unittest.TestCase):
             target.write_text("package fixture\n")
         self.dirty = ""
         self.failure = None
+        self.native_hash = lambda image: "native"
         for target, value in (("ROOT", self.root), ("OUTPUT", self.output), ("MANIFEST", self.manifest)):
             self.enterContext(patch.object(cold, target, value))
         self.enterContext(patch.object(cold.platform, "system", return_value="Darwin"))
@@ -57,7 +58,8 @@ class EvidenceTests(unittest.TestCase):
             if "-test.run=^$" in args:
                 return "BenchmarkCompileSmallModule 10000 8000 ns/op"
             row = {"id": "fixture", "phase": kwargs["env"]["WAGO_STUDY_PHASE"],
-                   "oracle": "pass", "sha256": "hash", "native_code_sha256": "native"}
+                   "oracle": "pass", "sha256": "hash",
+                   "native_code_sha256": self.native_hash(Path(args[4]).stem)}
             row.update({k: 1 for k in ("compile_ns", "compile_peak_rss_bytes", "allocated_bytes",
                                       "first_result_ns", "first_result_peak_rss_bytes",
                                       "pipeline_allocated_bytes", "exec_ns")})
@@ -103,6 +105,21 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotEqual(failed.parent, summaries[0].parent)
         self.assertFalse((failed.parent / "summary.json").exists())
         self.assertEqual(summaries[0].read_bytes(), previous)
+
+    def test_only_available_native_images_are_compared(self):
+        cases = ((None, None, 0, 0), ("native", None, 0, 0),
+                 ("native", "other", 1, 0), ("native", "native", 1, 1))
+        for base, candidate, comparable, equal in cases:
+            with self.subTest(base=base, candidate=candidate):
+                self.native_hash = {"base": base, "candidate": candidate}.__getitem__
+                cold.main()
+                summary_path, = self.output.rglob("summary.json")
+                summary = json.loads(summary_path.read_text())
+                for phase in ("compile", "first-result"):
+                    self.assertEqual(summary[phase]["native_hash_pairs_comparable"], comparable)
+                    self.assertEqual(summary[phase]["native_hashes_equal"], equal)
+                    self.assertEqual(summary[phase]["oracles_passed"], 2)
+                summary_path.unlink()
 
     def test_dirty_source_is_rejected_before_building(self):
         self.dirty = " M src/wago/api.go\n?? extra.go"
