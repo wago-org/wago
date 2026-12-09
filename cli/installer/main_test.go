@@ -48,6 +48,7 @@ func TestPathSuggestionsOnlyReturnMatchingDirectories(t *testing.T) {
 }
 
 func TestEnvironmentRadioUsesConfiguredDefaultWithoutConsole(t *testing.T) {
+	t.Setenv("TERM", "dumb")
 	t.Setenv("WAGO_UI_RADIO_TITLE", "Choose")
 	t.Setenv("WAGO_UI_RADIO_ITEMS", "One|First|one|current\nTwo||two|")
 	t.Setenv("WAGO_UI_RADIO_CURSOR", "1")

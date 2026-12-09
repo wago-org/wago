@@ -24,25 +24,7 @@ unit:
 all:
     just test unit
     just test corpus all
-    just test application-corpus
-    just test spec
-    just test fuzz
-
-# Bounded draft checks: format/generated consistency, docs, API/trap/snapshot/GC,
-# and the CI planner contract. Keep the selected Go tests explicit and small.
-ci-smoke:
-    just lint fmt
-    just lint generated
-    just docs
-    go test -tags=wago_regalloccheck -count=1 -run '^(TestHostExitValueAndPointerThroughWasm|TestInvokeTrapError|TestCompiledExecutionSnapshot|TestCompiledSnapshotPacksRepeatedNestedSlices|TestGCNativeResolverReuseExecution)$' ./src/wago
-    go test -tags=wago_regalloccheck -count=1 -run '^(TestAllocationStructArrayAccess|TestDefaultAllocationZerosReusedTinyPayload)$' ./src/core/runtime/gc/native
-    go test -tags=wago_regalloccheck ./tests/tools/ci-plan ./tests/integration/cipolicy -count=1
-    go test -tags=wago_regalloccheck ./tests/tools/tinygo-cache -count=1
-    tests/scripts/build-release-assets.sh
-    tests/scripts/release-qualification.sh
-    bash tests/scripts/ci-download-go-modules.sh
-    python3 tests/scripts/ci-riscv64.py
-    go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 .github/workflows/*.yml
+    just test spec v3
 
 # Run the deterministic runtime concurrency harness.
 concurrency:

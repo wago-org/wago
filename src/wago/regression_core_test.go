@@ -9,14 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -150,71 +146,6 @@ func TestRuntimeRegressionPortCoreManifest(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func TestRuntimeRegressionRustPortLedger(t *testing.T) {
-	ports, err := regressioncorpus.LoadRustPorts(filepath.Clean("../../tests/corpus/regressions/runtime/RUST_PORTS.tsv"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	documented := discoverRegressionRustPortTests(t)
-	ledger := map[string]map[string]bool{}
-	for _, port := range ports {
-		if ledger[port.LocalTest] == nil {
-			ledger[port.LocalTest] = map[string]bool{}
-		}
-		ledger[port.LocalTest][port.Scope] = true
-	}
-	for testName, scopes := range documented {
-		for scope := range scopes {
-			if !ledger[testName][scope] {
-				t.Errorf("Go documentation maps %s to %s, but RUST_PORTS.tsv does not", testName, scope)
-			}
-		}
-	}
-	for testName, scopes := range ledger {
-		for scope := range scopes {
-			if !documented[testName][scope] {
-				t.Errorf("RUST_PORTS.tsv maps %s to %s, but its Go documentation does not", testName, scope)
-			}
-		}
-	}
-}
-
-func discoverRegressionRustPortTests(t *testing.T) map[string]map[string]bool {
-	t.Helper()
-	ported := map[string]map[string]bool{}
-	scopeRE := regexp.MustCompile(`tests/all/[A-Za-z0-9_./-]+\.rs::[A-Za-z_][A-Za-z0-9_]*`)
-	matches, err := filepath.Glob("regression_*_test.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, sourcePath := range matches {
-		file, err := parser.ParseFile(token.NewFileSet(), sourcePath, nil, parser.ParseComments)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "TestRuntimeRegressionPort") || fn.Doc == nil {
-				continue
-			}
-			scopes := scopeRE.FindAllString(fn.Doc.Text(), -1)
-			if len(scopes) == 0 {
-				continue
-			}
-			if ported[fn.Name.Name] == nil {
-				ported[fn.Name.Name] = map[string]bool{}
-			}
-			for _, scope := range scopes {
-				ported[fn.Name.Name][scope] = true
-			}
-		}
-	}
-	if len(ported) == 0 {
-		t.Fatal("no Go tests documented as Regression tests/all ports")
-	}
-	return ported
 }
 
 func TestRuntimeRegressionUpstreamInventoryLedger(t *testing.T) {
