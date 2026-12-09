@@ -91,7 +91,9 @@ def main():
                 groups = {image:{r["id"]:r for r in samples if r["phase"]==phase and r["image"]==image} for image in ("base","candidate")}
                 a,b = groups["base"],groups["candidate"]
                 metrics = ("compile_ns","compile_peak_rss_bytes","allocated_bytes") if phase=="compile" else ("first_result_ns","first_result_peak_rss_bytes","pipeline_allocated_bytes")
-                summary[phase] = {"pairs":len(a),"oracles_passed":len(a)+len(b),"native_hashes_equal":sum(a[k]["native_code_sha256"]==b[k]["native_code_sha256"] for k in a),"ratios":{m:sum(r[m] for r in b.values())/sum(r[m] for r in a.values()) for m in metrics},"per_input":{k:{m:b[k][m]/a[k][m] for m in metrics} for k in a}}
+                comparable = [(a[k]["native_code_sha256"], b[k]["native_code_sha256"])
+                              for k in a if a[k]["native_code_sha256"] and b[k]["native_code_sha256"]]
+                summary[phase] = {"pairs":len(a),"oracles_passed":len(a)+len(b),"native_hash_pairs_comparable":len(comparable),"native_hashes_equal":sum(left==right for left,right in comparable),"ratios":{m:sum(r[m] for r in b.values())/sum(r[m] for r in a.values()) for m in metrics},"per_input":{k:{m:b[k][m]/a[k][m] for m in metrics} for k in a}}
                 if phase=="compile":summary[phase]["execution_geomean_ratio"]=math.exp(sum(math.log(b[k]["exec_ns"]/a[k]["exec_ns"]) for k in a)/len(a))
             (output/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
             print(json.dumps(summary,indent=2))

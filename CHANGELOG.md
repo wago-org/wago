@@ -53,6 +53,9 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Fixed
 
+- Report native-code parity only when both cold benchmark samples export their
+  complete code image, and record code size before and after the first result.
+
 - Build release binaries with Go 1.27.4 to pick up upstream security fixes.
 - Generate standalone modules with their own compiled-code finalizer.
 - Run `ref.cast` and `br_on_cast` against the abstract `func`, `extern`, and

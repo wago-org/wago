@@ -124,7 +124,7 @@ func TestOptimizationStudySample(t *testing.T) {
 	}
 	defer compiled.Close()
 	peak := int64(0)
-	code := compiled.CodeSize()
+	codeAfterCompile := compiled.CodeSize()
 	if !firstResultPhase {
 		runtime.ReadMemStats(&after)
 		peak = rss()
@@ -220,12 +220,9 @@ func TestOptimizationStudySample(t *testing.T) {
 		}
 		firstNS := time.Since(pipelineStarted).Nanoseconds()
 		runtime.ReadMemStats(&after)
-		h := sha256.New()
 		peak = rss()
-		if _, err := compiled.WriteCodeTo(h); err != nil {
-			t.Fatal(err)
-		}
-		out := map[string]any{"id": m.ID, "phase": "first-result", "sha256": entry.SHA256, "go": runtime.Version(), "compile_ns": compileNS, "first_result_ns": firstNS, "first_result_peak_rss_bytes": peak, "pipeline_allocated_bytes": after.TotalAlloc - before.TotalAlloc, "native_code_bytes": code, "native_code_sha256": hex.EncodeToString(h.Sum(nil)), "oracle": "pass"}
+		out := map[string]any{"id": m.ID, "phase": "first-result", "sha256": entry.SHA256, "go": runtime.Version(), "compile_ns": compileNS, "first_result_ns": firstNS, "first_result_peak_rss_bytes": peak, "pipeline_allocated_bytes": after.TotalAlloc - before.TotalAlloc, "native_code_bytes_after_compile": codeAfterCompile, "oracle": "pass"}
+		recordStudyNativeCode(t, out, compiled)
 		raw, err := json.Marshal(out)
 		if err != nil {
 			t.Fatal(err)
@@ -257,16 +254,31 @@ func TestOptimizationStudySample(t *testing.T) {
 		}
 	}
 	execNS := float64(time.Since(started).Nanoseconds()) / float64(count)
-	out := map[string]any{"id": m.ID, "optimization": opt, "on": enabled, "sha256": entry.SHA256, "go": runtime.Version(), "compile_ns": compileNS, "startup_peak_rss_bytes": startup, "compile_peak_rss_bytes": peak, "allocated_bytes": after.TotalAlloc - before.TotalAlloc, "allocations": after.Mallocs - before.Mallocs, "retained_heap_bytes": retained.HeapAlloc, "native_code_bytes": code, "exec_ns": execNS, "exec_calls": count, "oracle": "pass"}
-	h := sha256.New()
-	if _, err := compiled.WriteCodeTo(h); err != nil {
-		t.Fatal(err)
-	}
-	out["native_code_sha256"] = hex.EncodeToString(h.Sum(nil))
+	out := map[string]any{"id": m.ID, "optimization": opt, "on": enabled, "sha256": entry.SHA256, "go": runtime.Version(), "compile_ns": compileNS, "startup_peak_rss_bytes": startup, "compile_peak_rss_bytes": peak, "allocated_bytes": after.TotalAlloc - before.TotalAlloc, "allocations": after.Mallocs - before.Mallocs, "retained_heap_bytes": retained.HeapAlloc, "native_code_bytes_after_compile": codeAfterCompile, "exec_ns": execNS, "exec_calls": count, "oracle": "pass"}
+	recordStudyNativeCode(t, out, compiled)
 	out["phase"] = "compile"
 	raw, err = json.Marshal(out)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fmt.Println("STUDY_SAMPLE " + string(raw))
+}
+
+// Capture size and export at the same point, after all measured work.
+func recordStudyNativeCode(t *testing.T, out map[string]any, compiled *wago.Compiled) {
+	t.Helper()
+	emitted := compiled.CodeSize()
+	h := sha256.New()
+	exported, err := compiled.WriteCodeTo(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out["native_code_bytes"] = emitted
+	out["native_code_export_bytes"] = exported
+	out["native_code_sha256"] = nil
+	// The lazy arena and the eager export buffer are separate. An empty or
+	// incomplete export cannot establish image parity.
+	if emitted > 0 && exported == int64(emitted) {
+		out["native_code_sha256"] = hex.EncodeToString(h.Sum(nil))
+	}
 }
