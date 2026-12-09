@@ -9,8 +9,8 @@ source_sha=0123456789abcdef0123456789abcdef01234567
 run_id=123456
 version=v1.2.3-beta.1
 repository=wago-org/wago
-success_needs='{"lint":{"result":"success"},"build":{"result":"success"},"spec-v3":{"result":"success"},"corpus":{"result":"success"},"tinygo":{"result":"success"}}'
-expected_jobs='lint,build,spec-v3,corpus,tinygo'
+success_needs='{"lint":{"result":"success"},"build":{"result":"success"},"spec-v3":{"result":"success"},"corpus":{"result":"success"},"tinygo":{"result":"success"},"riscv64":{"result":"success"}}'
+expected_jobs='lint,build,spec-v3,corpus,tinygo,riscv64'
 
 CI_NEEDS="$success_needs" \
 CI_EXPECTED_JOBS="$expected_jobs" \

@@ -258,26 +258,65 @@ jobs:
       - name: Test standalone linking under TinyGo
         run: go test -count=1 -run '^(TestBuildTinyGoLinksMachineCodeWithoutCompiler|TestBuildTinyGoStripsByDefault|TestTinyGoSupportsCooperativeInterruption)$' ./cli/manager/internal/standalone
 
+  riscv64:
+    name: Linux RISC-V64 / RISE
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04-riscv
+    timeout-minutes: 30
+    env:
+      # Go 1.27.1 has shown native compiler and scheduler lock failures on RISE.
+      GO_VERSION: "1.26.10"
+      GOWORK: "off"
+      GOTOOLCHAIN: local
+      GORISCV64: rva20u64
+      CGO_ENABLED: "0"
+      GOMAXPROCS: "2"
+      GOFLAGS: ""
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify native RISC-V64 runner and install pinned Go
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = riscv64
+          scripts/setup-riscv64-go.sh
+      - name: Build and test native RISC-V64 runtime and API
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build ./...
+          go build -tags wago_runtime ./cli/...
+          go test -tags=wago_regalloccheck -count=1 ./src/core/encoder/riscv64 ./src/core/runtime/riscv64 ./src/wago
+      - name: Native RISC-V64 CLI and standalone qualification
+        shell: bash
+        run: scripts/check-riscv64-cli.sh
+
   ci-ok:
     name: CI
     if: always() && !cancelled()
-    needs: [lint, build, spec-v3, corpus, tinygo]
+    needs: [lint, build, spec-v3, corpus, tinygo, riscv64]
     runs-on: ubuntu-26.04
     steps:
       - name: Verify all required jobs succeeded
         shell: bash
         env:
           IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           LINT_RESULT: ${{ needs.lint.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           SPEC_RESULT: ${{ needs.spec-v3.result }}
           CORPUS_RESULT: ${{ needs.corpus.result }}
           TINYGO_RESULT: ${{ needs.tinygo.result }}
+          RISCV64_RESULT: ${{ needs.riscv64.result }}
         run: |
           if [[ "$IS_DRAFT" == "true" ]]; then
             required=("lint:$LINT_RESULT" "build:$BUILD_RESULT")
-          else
+          elif [[ "$IS_FORK" == "true" ]]; then
             required=("lint:$LINT_RESULT" "build:$BUILD_RESULT" "spec-v3:$SPEC_RESULT" "corpus:$CORPUS_RESULT" "tinygo:$TINYGO_RESULT")
+          else
+            required=("lint:$LINT_RESULT" "build:$BUILD_RESULT" "spec-v3:$SPEC_RESULT" "corpus:$CORPUS_RESULT" "tinygo:$TINYGO_RESULT" "riscv64:$RISCV64_RESULT")
           fi
           for pair in "${required[@]}"; do
             name="${pair%%:*}"
@@ -315,7 +354,7 @@ jobs:
           CI_RUN_ATTEMPT: ${{ github.run_attempt }}
           CI_WORKFLOW_REF: ${{ github.workflow_ref }}
           CI_PROFILE: full
-          CI_EXPECTED_JOBS: lint,build,spec-v3,corpus,tinygo
+          CI_EXPECTED_JOBS: lint,build,spec-v3,corpus,tinygo,riscv64
         run: scripts/release-qualification.sh record-ci stable-qualification/ci-qualification.json
       - name: Upload main-branch qualification
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
