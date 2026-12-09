@@ -514,9 +514,9 @@ jobs:
       - name: Build & test
         if: matrix.runtime && runner.os != 'Windows'
         env:
-          # Standalone integration tests compile many executables. The Intel
-          # macOS runner needs extra time to finish the same package tests.
-          GOFLAGS: ${{ matrix.goos == 'darwin' && (matrix.goarch == 'amd64' && '-timeout=40m' || '-timeout=20m') || '' }}
+          # Standalone integration tests compile many executables. Intel
+          # macOS runners need the longest package timeout.
+          GOFLAGS: ${{ matrix.goos == 'darwin' && matrix.goarch == 'amd64' && '-timeout=40m' || '-timeout=20m' }}
         run: just test unit
 
       # Preserve per-case PASS/SKIP evidence for the publication regressions;
@@ -581,6 +581,8 @@ jobs:
       - name: Build & test (Windows)
         if: matrix.runtime && runner.os == 'Windows'
         shell: pwsh
+        env:
+          GOFLAGS: '-timeout=20m'
         run: |
           go build ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
