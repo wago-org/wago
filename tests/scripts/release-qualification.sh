@@ -9,8 +9,8 @@ source_sha=0123456789abcdef0123456789abcdef01234567
 run_id=123456
 version=v1.2.3-beta.1
 repository=wago-org/wago
-success_needs='{"changes":{"result":"success"},"smoke":{"result":"skipped"},"docs":{"result":"success"},"lint":{"result":"success"},"regression-integrity":{"result":"success"},"regression-rebuild":{"result":"skipped"},"gc-hardening":{"result":"success"},"race":{"result":"success"},"current-go":{"result":"success"},"platform-test":{"result":"success"},"corpus-correctness":{"result":"success"},"app-corpus":{"result":"success"},"app-corpus-verify":{"result":"success"},"spec-v1":{"result":"success"},"core-v2":{"result":"success"},"core-v3":{"result":"success"},"fuzz":{"result":"success"},"tinygo":{"result":"success"},"size":{"result":"success"}}'
-expected_jobs='changes,docs,lint,regression-integrity,gc-hardening,race,current-go,platform-test,corpus-correctness,app-corpus,app-corpus-verify,spec-v1,core-v2,core-v3,fuzz,tinygo,size'
+success_needs='{"lint":{"result":"success"},"build":{"result":"success"},"spec-v3":{"result":"success"},"corpus":{"result":"success"}}'
+expected_jobs='lint,build,spec-v3,corpus'
 
 CI_NEEDS="$success_needs" \
 CI_EXPECTED_JOBS="$expected_jobs" \
@@ -30,8 +30,8 @@ if "$repository_root/scripts/release-qualification.sh" verify-ci \
   exit 1
 fi
 
-missing_fuzz_needs=${success_needs/,\"fuzz\":{\"result\":\"success\"}/}
-CI_NEEDS="$missing_fuzz_needs" \
+missing_corpus_needs=${success_needs/,\"corpus\":{\"result\":\"success\"}/}
+CI_NEEDS="$missing_corpus_needs" \
 CI_EXPECTED_JOBS="$expected_jobs" \
 CI_PROFILE=full \
 CI_REPOSITORY="$repository" \
@@ -39,12 +39,12 @@ CI_SOURCE_SHA="$source_sha" \
 CI_RUN_ID="$run_id" \
 CI_RUN_ATTEMPT=1 \
 CI_WORKFLOW_REF="$repository/.github/workflows/ci.yml@refs/heads/main" \
-  go run "$repository_root/tests/tools/release-qualification" record-ci "$test_root/ci-missing-fuzz.json" 2>/dev/null && {
-    echo "qualification record missing fuzz unexpectedly verified" >&2
+  go run "$repository_root/tests/tools/release-qualification" record-ci "$test_root/ci-missing-corpus.json" 2>/dev/null && {
+    echo "qualification record missing corpus unexpectedly verified" >&2
     exit 1
   }
 
-skipped_needs=${success_needs/\"core-v3\":{\"result\":\"success\"}/\"core-v3\":{\"result\":\"skipped\"}}
+skipped_needs=${success_needs/\"spec-v3\":{\"result\":\"success\"}/\"spec-v3\":{\"result\":\"skipped\"}}
 CI_NEEDS="$skipped_needs" \
 CI_EXPECTED_JOBS="$expected_jobs" \
 CI_PROFILE=full \

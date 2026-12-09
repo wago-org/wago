@@ -40,6 +40,7 @@ jobs:
     runs-on: ubuntu-26.04
     outputs:
       sha: ${{ steps.version.outputs.sha }}
+      build_version: ${{ steps.build_version.outputs.version }}
       native: ${{ steps.paths.outputs.native }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -131,6 +132,21 @@ jobs:
             done < <(git diff --name-only "$parent" "$SOURCE_SHA")
           fi
           echo "native=$native" >> "$GITHUB_OUTPUT"
+      - name: Determine artifact build version
+        id: build_version
+        env:
+          SOURCE_SHA: ${{ steps.version.outputs.sha }}
+        run: |
+          dep=$(cd cli/wago-installer && go mod edit -json | jq -r \
+            '.Require[] | select(.Path == "github.com/wago-org/wago") | .Version')
+          work=$(go work edit -json | jq -r \
+            '.Replace[] | select(.Old.Path == "github.com/wago-org/wago" and .New.Path == ".") | .Old.Version')
+          git fetch --tags origin >/dev/null 2>&1 || true
+          if [[ "$dep" == "$work" ]] && [[ "$dep" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.(0|[1-9][0-9]*))?$ ]] && ! git rev-parse -q --verify "refs/tags/$dep" >/dev/null; then
+            echo "version=$dep" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=canary@$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          fi
 
   build:
     name: Build canary (${{ matrix.goos }}/${{ matrix.goarch }})
@@ -161,7 +177,7 @@ jobs:
             goarch: amd64
             target: darwin-amd64
             best_effort: false
-          - runner: macos-26
+          - runner: macos-15
             goos: darwin
             goarch: arm64
             target: darwin-arm64
@@ -237,11 +253,12 @@ jobs:
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          WAGO_VERSION: canary@${{ needs.prepare.outputs.sha }}
+          WAGO_VERSION: ${{ needs.prepare.outputs.build_version }}
         run: |
           scripts/build-release-assets.sh
           scripts/verify-channel-assets.sh . "${{ matrix.target }}"
-          scripts/smoke-release-assets.sh . "${{ matrix.target }}" "canary@${{ needs.prepare.outputs.sha }}"
+          scripts/smoke-release-assets.sh . "${{ matrix.target }}" "$WAGO_VERSION"
+          printf '%s\n' "$WAGO_VERSION" > "build-version-${{ matrix.target }}.txt"
       - name: Native riscv64 CLI and standalone qualification
         if: matrix.goarch == 'riscv64'
         shell: bash
@@ -254,6 +271,7 @@ jobs:
             LICENSE
             NOTICE
             LICENSES/Apache-2.0.txt
+            build-version-${{ matrix.target }}.txt
             wago-${{ matrix.target }}
             wago-${{ matrix.target }}.sha256
             wago-installer-${{ matrix.target }}

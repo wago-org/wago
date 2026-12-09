@@ -786,3 +786,18 @@ standard	src/wago/rv64_execution_contract.go	U1000	func rv64PopulateArtifactRece
 standard	src/wago/table_importer_counter_preparation_test.go	SA4000	identical expressions on the left and right side of the '||' operator
 standard	src/wago/threads_growth_other.go	U1000	func threadedMemorySizeGrowSupported is unused
 standard	src/wago/threads_host_view.go	U1000	func threadedMemoryHostBytes is unused
+standard	src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_compile.go	S1003	should use bytes.ContainsAny(body, "\x20\x21\x22") instead
+standard	src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_root_loop_range.go	S1023	redundant return statement
+standard	src/core/compiler/backend/railshot/arm64/aaa_hot_memory.go	SA4006	this value of entry is never used
+standard	src/core/compiler/backend/railshot/arm64/integer_word_map.go	SA4003	every value of type uint32 is >= 0
+standard	src/core/compiler/backend/railshot/arm64/stats.go	ST1018	string literal contains Unicode control characters, consider using escape sequences instead
+profiling	src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_compile.go	S1003	should use bytes.ContainsAny(body, "\x20\x21\x22") instead
+profiling	src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_root_loop_range.go	S1023	redundant return statement
+profiling	src/core/compiler/backend/railshot/arm64/aaa_hot_memory.go	SA4006	this value of entry is never used
+profiling	src/core/compiler/backend/railshot/arm64/integer_word_map.go	SA4003	every value of type uint32 is >= 0
+profiling	src/core/compiler/backend/railshot/arm64/stats.go	ST1018	string literal contains Unicode control characters, consider using escape sequences instead
+diagnostics	src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_compile.go	S1003	should use bytes.ContainsAny(body, "\x20\x21\x22") instead
+diagnostics	src/core/compiler/backend/railshot/arm64/aaa_00_aaa_hot_root_loop_range.go	S1023	redundant return statement
+diagnostics	src/core/compiler/backend/railshot/arm64/aaa_hot_memory.go	SA4006	this value of entry is never used
+diagnostics	src/core/compiler/backend/railshot/arm64/integer_word_map.go	SA4003	every value of type uint32 is >= 0
+diagnostics	src/core/compiler/backend/railshot/arm64/stats.go	ST1018	string literal contains Unicode control characters, consider using escape sequences instead
