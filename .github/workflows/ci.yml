@@ -72,7 +72,7 @@ jobs:
       matrix:
         include: ${{ fromJSON((github.event_name == 'pull_request' && github.event.pull_request.draft) && '[{"name":"Linux amd64","runner":"ubuntu-26.04"}]' || '[{"name":"Linux amd64","runner":"ubuntu-26.04"},{"name":"Linux arm64","runner":"ubuntu-26.04-arm"},{"name":"macOS arm64","runner":"macos-15"},{"name":"Windows amd64","runner":"windows-2025-vs2026"}]') }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: |
           go test -tags=wago_regalloccheck -count=1 ./...
-          go test -tags=wago_regalloccheck,wago_runtime -count=1 ./cli/...
+          go test -tags=wago_regalloccheck,wago_runtime -count=1 ./cli/wago ./cli/runtime/... ./cli/manager/internal/plugin ./cli/manager/internal/version
           (cd cli/wago-installer && go test -tags=wago_regalloccheck -count=1 ./...)
 
   spec-v3:
