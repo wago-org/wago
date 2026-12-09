@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
 // SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
 
 //go:build amd64
 

@@ -1146,7 +1146,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 					if vectorRecipes && (!recipeFacts.complete || recipeFacts.anyLoads) {
 						f.emitMaxSumLoop(r)
 					}
-					if !recipeFacts.complete || recipeFacts.hasByteMem {
+					if !recipeFacts.complete || recipeFacts.anyLoads {
 						f.emitByteReduceLoop(r)
 					}
 					if vectorRecipes {
