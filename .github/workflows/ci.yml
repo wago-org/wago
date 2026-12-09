@@ -94,7 +94,8 @@ jobs:
       - name: Run unit and contract tests
         shell: bash
         run: |
-          go test -tags=wago_regalloccheck -count=1 ./...
+          # The standalone package builds multiple executables on hosted runners.
+          go test -tags=wago_regalloccheck -count=1 -timeout 20m ./...
           go test -tags=wago_regalloccheck,wago_runtime -count=1 ./cli/wago ./cli/runtime/... ./cli/manager/internal/plugin ./cli/manager/internal/version
           (cd cli/wago-installer && go test -tags=wago_regalloccheck -count=1 ./...)
 

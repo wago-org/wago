@@ -122,6 +122,10 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Documentation and CI
 
+- Consolidate CI around WebAssembly 3.0, corpus checks, TinyGo, and native
+  RISC-V 64. Publish releases from the platform artifacts built and smoke-tested
+  by the canary workflow.
+  ([#1094](https://github.com/wago-org/wago/pull/1094))
 - Refresh README performance and feature highlights, remove obsolete
   repository docs and root-level Go tests, and use tools on `PATH` for local
   RISC-V checks.

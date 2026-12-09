@@ -117,18 +117,14 @@ go test -tags=wago_regalloccheck ./...
 (cd bench && go test -tags=wago_regalloccheck ./...)
 ```
 
-CI validates documentation for every change. Changes limited to Markdown,
-`LICENSE`, or `docs/` paths skip the native code matrix; mixed or executable
-changes run both documentation validation and the full matrix
+The required CI check verifies lint, builds, WebAssembly 3.0 conformance,
+corpus correctness, TinyGo, and native Linux RISC-V64 on main. Draft pull
+requests run lint and the Linux AMD64 build. PR title and description checks
+run separately from the build matrix.
 
-The required `CI` check verifies every expected job even when an earlier job
-fails. Cancelled workflow runs skip the aggregate and corpus-verification jobs
-so superseded runs can release their concurrency slot for the latest commit.
-
-macOS ARM64 native, corpus, conformance, and TinyGo CI jobs use the `macos-15`
-hosted pool. Preserve ARM64 coverage and the required checks when changing pools.
-TinyGo starts after the native, application-corpus, and Core 3 jobs finish so it
-does not compete with those jobs for the capacity-constrained ARM64 pool.
+A successful main push records qualification for the exact commit. The
+canary workflow builds and smoke-tests the platform assets, and the release
+workflow verifies and publishes those same assets.
 
 Use the smallest fixture that proves new behavior. Prefer readable WAT in a
 test or a small checked-in `.wasm` file under `tests/fixtures/wasm`. See
