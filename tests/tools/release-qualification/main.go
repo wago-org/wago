@@ -27,7 +27,7 @@ var (
 )
 
 var requiredJobs = []string{
-	"lint", "build", "spec-v3", "corpus",
+	"lint", "build", "spec-v3", "corpus", "tinygo",
 }
 
 type qualificationJob struct {

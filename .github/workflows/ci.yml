@@ -24,6 +24,7 @@ concurrency:
 
 env:
   GO_VERSION: "1.27.4"
+  TINYGO_VERSION: "0.42.0"
   JUST_VERSION: "1.58.0"
 
 jobs:
@@ -195,10 +196,72 @@ jobs:
           just test corpus "$CORPUS_PROFILE"
           cd bench && go test -tags=wago_regalloccheck -count=1 -timeout 15m -run '^TestApplicationCorpusRuns$' ./suite -args "-wago.corpus=$CORPUS_PROFILE"
 
+  tinygo:
+    name: TinyGo / ${{ matrix.name }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux amd64
+            runner: ubuntu-26.04
+          - name: Linux arm64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        with:
+          just-version: ${{ env.JUST_VERSION }}
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: |
+            go.work
+            go.mod
+            go.sum
+            bench/go.mod
+            bench/go.sum
+            cli/wago-installer/go.mod
+      - name: Identify Go toolchain for TinyGo cache
+        id: tinygo-go
+        run: echo "version=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+      - name: Restore TinyGo toolchain
+        id: tinygo-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.tool_cache }}/tinygo/${{ env.TINYGO_VERSION }}
+          key: tinygo-${{ runner.os }}-${{ runner.arch }}-${{ env.TINYGO_VERSION }}-${{ steps.tinygo-go.outputs.version }}-${{ hashFiles('tests/tools/tinygo-cache/main.go') }}
+      - name: Verify restored TinyGo tree
+        env:
+          TINYGO_GO_VERSION: ${{ steps.tinygo-go.outputs.version }}
+          TINYGO_CACHE_HIT: ${{ steps.tinygo-cache.outputs.cache-hit }}
+        run: go run ./tests/tools/tinygo-cache verify
+      - uses: acifani/setup-tinygo@db56321a62b9a67922bb9ac8f9d085e218807bb3 # v2
+        with:
+          tinygo-version: ${{ env.TINYGO_VERSION }}
+          install-binaryen: false
+      - name: Apply upstream TinyGo task scheduler fix
+        run: scripts/patch-tinygo-042.sh
+      - name: Record TinyGo tree provenance
+        env:
+          TINYGO_GO_VERSION: ${{ steps.tinygo-go.outputs.version }}
+        run: go run ./tests/tools/tinygo-cache record
+      - name: Install lld
+        run: sudo apt-get update && sudo apt-get install -y lld
+      - name: Build CLI with TinyGo
+        run: just build tinygo
+      - name: Test runtime and public API under TinyGo
+        run: just test tinygo
+      - name: Test standalone linking under TinyGo
+        run: go test -count=1 -run '^(TestBuildTinyGoLinksMachineCodeWithoutCompiler|TestBuildTinyGoStripsByDefault|TestTinyGoSupportsCooperativeInterruption)$' ./cli/manager/internal/standalone
+
   ci-ok:
     name: CI
     if: always() && !cancelled()
-    needs: [lint, build, spec-v3, corpus]
+    needs: [lint, build, spec-v3, corpus, tinygo]
     runs-on: ubuntu-26.04
     steps:
       - name: Verify all required jobs succeeded
@@ -209,11 +272,12 @@ jobs:
           BUILD_RESULT: ${{ needs.build.result }}
           SPEC_RESULT: ${{ needs.spec-v3.result }}
           CORPUS_RESULT: ${{ needs.corpus.result }}
+          TINYGO_RESULT: ${{ needs.tinygo.result }}
         run: |
           if [[ "$IS_DRAFT" == "true" ]]; then
             required=("lint:$LINT_RESULT" "build:$BUILD_RESULT")
           else
-            required=("lint:$LINT_RESULT" "build:$BUILD_RESULT" "spec-v3:$SPEC_RESULT" "corpus:$CORPUS_RESULT")
+            required=("lint:$LINT_RESULT" "build:$BUILD_RESULT" "spec-v3:$SPEC_RESULT" "corpus:$CORPUS_RESULT" "tinygo:$TINYGO_RESULT")
           fi
           for pair in "${required[@]}"; do
             name="${pair%%:*}"
@@ -251,7 +315,7 @@ jobs:
           CI_RUN_ATTEMPT: ${{ github.run_attempt }}
           CI_WORKFLOW_REF: ${{ github.workflow_ref }}
           CI_PROFILE: full
-          CI_EXPECTED_JOBS: lint,build,spec-v3,corpus
+          CI_EXPECTED_JOBS: lint,build,spec-v3,corpus,tinygo
         run: scripts/release-qualification.sh record-ci stable-qualification/ci-qualification.json
       - name: Upload main-branch qualification
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
