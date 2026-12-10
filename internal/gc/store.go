@@ -114,9 +114,11 @@ type Store struct {
 	warmPool []*cage.BlockHeader
 
 	// Major GC cycle state (Sections 5.3–5.6).
-	currentCycle     uint64
-	cycleActive      bool // Invariant 5: stays true until Final Pause completes
-	holeReuseFrozen  bool
+	currentCycle         uint64
+	cycleActive          bool // Invariant 5: stays true until Final Pause completes
+	cyclePreTenuredCount int  // snapshot at cycle start for race-free parallel mark gating
+	cyclePreLOSCount     int
+	holeReuseFrozen      bool
 	majorTrigger     uint64
 	tenuredLiveBytes uint64
 	allocSinceMark   uint64 // SLUICE pacing debt accumulator

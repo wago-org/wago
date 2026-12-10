@@ -155,6 +155,8 @@ func (s *Store) startMajorCycleLocked() {
 	s.partialNoPtrBlocks = s.partialNoPtrBlocks[:0]
 	s.cycleActive = true
 	s.currentCycle++
+	s.cyclePreTenuredCount = len(s.tenuredBlocks)
+	s.cyclePreLOSCount = len(s.losList)
 
 	// 5. Snapshot Store.VisitRoots into the off-heap root buffer (marking any
 	//    ExternValTable handles found).
@@ -251,6 +253,7 @@ func (s *Store) markRef(ref types.WasmRef) bool {
 			return false
 		}
 		los.Marked = 1
+		los.MarkState.Store(1)
 		if los.PointerFree == 0 && los.InScanQueue == 0 {
 			los.InScanQueue = 1
 			los.ScanNext = nil
@@ -429,8 +432,9 @@ func (s *Store) runConcurrentCycle() {
 	// 2. Concurrent marking + bounded K-round termination (Section 5.4, Invariant 4).
 	rounds := 0
 	for {
-		// Drain concurrently WITHOUT holding Store.mu!
-		s.drainMarkWorkLocked(-1)
+		// Drain concurrently WITHOUT holding Store.mu (fanned out across WorkerCount
+		// goroutines when the Store has enough pre-existing tenured work).
+		s.drainMarkWorkConcurrent()
 
 		// Request finish handshake with MarkActive STILL 1 (Invariant 4).
 		finished := false
@@ -738,6 +742,7 @@ func (s *Store) sweepOneBlock(blk *cage.BlockHeader) (isEmpty bool, isPartial bo
 	clear(blk.MarkBits[:])
 	clear(blk.ScannedBits[:])
 	blk.InScanQueue = 0
+	blk.ScanState.Store(0)
 
 	if occ == 0 {
 		clear(blk.LineMarks[:])
@@ -821,30 +826,9 @@ func (s *Store) runConcurrentSweep() {
 	s.mu.Unlock()
 
 	// Phase 1 (concurrent, no Store.mu): clear AllocBits &= MarkBits on ALL
-	// pre-existing blocks and collect empty quarantine list.
-	var emptyQuarantine []*cage.BlockHeader
-	for _, b := range ptrPre {
-		empty, partial := s.sweepOneBlock(b)
-		if empty {
-			emptyQuarantine = append(emptyQuarantine, b)
-		} else if partial {
-			select {
-			case s.reusableFromSweep <- b:
-			default:
-			}
-		}
-	}
-	for _, b := range noPtrPre {
-		empty, partial := s.sweepOneBlock(b)
-		if empty {
-			emptyQuarantine = append(emptyQuarantine, b)
-		} else if partial {
-			select {
-			case s.reusableFromSweep <- b:
-			default:
-			}
-		}
-	}
+	// pre-existing blocks (parallelized across WorkerCount goroutines for large
+	// heaps) and collect empty quarantine list.
+	emptyQuarantine := s.sweepBlocksParallel(ptrPre, noPtrPre)
 
 	// Phase 2 (under Store.mu): now that EVERY pre-existing block has finished
 	// AllocBits &= MarkBits, remove quarantined empty blocks from tenured lists,
@@ -914,6 +898,7 @@ func (s *Store) releaseQuarantineAndSweepLOSLocked() {
 	for _, los := range s.losList {
 		if los.AllocCycle == s.currentCycle {
 			los.Marked = 0
+			los.MarkState.Store(0)
 			los.Scanned = 0
 			los.InScanQueue = 0
 			keptLOS = append(keptLOS, los)
@@ -921,6 +906,7 @@ func (s *Store) releaseQuarantineAndSweepLOSLocked() {
 		}
 		if los.Marked != 0 {
 			los.Marked = 0
+			los.MarkState.Store(0)
 			los.Scanned = 0
 			los.InScanQueue = 0
 			keptLOS = append(keptLOS, los)

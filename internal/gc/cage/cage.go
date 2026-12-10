@@ -154,6 +154,9 @@ type BlockHeader struct {
 	Next     *BlockHeader
 	ScanNext *BlockHeader
 
+	// Parallel mark state machine (0=idle, 1=queued, 2=scanning, 3=scanning+dirty).
+	ScanState atomic.Uint32
+
 	// Warm-pool decay timestamp (UnixNano when returned to warm pool).
 	IdleSince int64
 }
@@ -172,6 +175,7 @@ type LOSHeader struct {
 	CycleTouched uint8 // mutator-owned
 	InScanQueue  uint8 // worker-owned
 	_            [3]byte
+	MarkState    atomic.Uint32 // parallel mark deduplication (0=unmarked, 1=marked)
 	Next         *LOSHeader
 	ScanNext     *LOSHeader
 }
@@ -744,6 +748,64 @@ func (hdr *BlockHeader) SetMarkBit(off uintptr) bool {
 	}
 	hdr.MarkBits[word] |= bit
 	return true
+}
+
+// SetMarkBitAtomic atomically sets the MarkBits bit at byte offset off and
+// returns true if this call transitioned the bit from 0 to 1.
+func (hdr *BlockHeader) SetMarkBitAtomic(off uintptr) bool {
+	gran := off >> GranuleShift
+	word := gran >> 6
+	bit := uint64(1) << (gran & 63)
+	addr := &hdr.MarkBits[word]
+	for {
+		old := atomic.LoadUint64(addr)
+		if old&bit != 0 {
+			return false
+		}
+		if atomic.CompareAndSwapUint64(addr, old, old|bit) {
+			return true
+		}
+	}
+}
+
+// MarkLinesAtomic atomically marks all 128 B lines covered by an object at
+// [off, off+size) (relative to block start).
+func (hdr *BlockHeader) MarkLinesAtomic(off, size uintptr) {
+	if size == 0 {
+		return
+	}
+	firstLine := (off - BlockHeaderSize) >> LineShift
+	lastLine := (off + size - 1 - BlockHeaderSize) >> LineShift
+	if lastLine >= LinesPerBlock {
+		lastLine = LinesPerBlock - 1
+	}
+	for l := firstLine; l <= lastLine; {
+		w := l >> 6
+		lo := l & 63
+		end := (w+1)<<6 - 1
+		if end > lastLine {
+			end = lastLine
+		}
+		hi := end & 63
+		count := hi - lo + 1
+		var mask uint64
+		if count >= 64 {
+			mask = ^uint64(0)
+		} else {
+			mask = ((uint64(1) << count) - 1) << lo
+		}
+		addr := &hdr.LineMarks[w]
+		for {
+			old := atomic.LoadUint64(addr)
+			if old&mask == mask {
+				break
+			}
+			if atomic.CompareAndSwapUint64(addr, old, old|mask) {
+				break
+			}
+		}
+		l = end + 1
+	}
 }
 
 // HasMarkBit returns true if MarkBits is set at byte offset off inside hdr.
