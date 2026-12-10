@@ -4229,6 +4229,10 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	}
 	if !pinLocals {
 		gpPool = nil
+	} else if nLocals > 64 && len(gpPool) > 2 {
+		// x86-64 has 16 GP registers; wide-local functions cap GP pins at 2
+		// to preserve the transient floor while still allowing full XMM FP pins.
+		gpPool = gpPool[:2]
 	}
 	// Hot mutable-int globals share the GP pin pool with locals, holding their VALUE
 	// in the register (WARP's model). In call-free functions any loop-accessed global

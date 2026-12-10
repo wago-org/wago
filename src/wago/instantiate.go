@@ -1189,7 +1189,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 					kind = abi.FuncRefEntryCrossInstanceWrapper
 				}
 				localInternalRegABI := regABIEnabled && funcSigIntRegABI(c.Funcs[li])
-				if goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64" {
+				if goruntime.GOARCH == "arm64" {
 					localInternalRegABI = localRegABI
 				}
 				if !localFuncrefsMayEscape && internal != c.Entry[li] && (localInternalRegABI || stagedTailRegABI) {
