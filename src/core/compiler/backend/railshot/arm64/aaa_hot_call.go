@@ -11,7 +11,7 @@ package arm64
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -231,7 +231,11 @@ func (f *fn) prepareGCFrameCallsite(paramCount int) ([]uint32, bool) {
 			f.scratchState().tmpGCOffsets = nil
 		}
 	}()
-	if !plan.VisitLiveLocals(siteIndex, true, func(root int) {
+	if plan.Conservative {
+		for _, loc := range plan.Locals {
+			offsets = append(offsets, loc.Offset)
+		}
+	} else if !plan.VisitLiveLocals(siteIndex, true, func(root int) {
 		offsets = append(offsets, plan.Locals[root].Offset)
 	}) {
 		plan.Exact = false
@@ -252,7 +256,7 @@ func (f *fn) prepareGCFrameCallsite(paramCount int) ([]uint32, bool) {
 		slot += rootMachineType(root).stackSlots()
 	}
 	offsets = append(offsets, plan.FixedOffsets()...)
-	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
+	slices.Sort(offsets)
 	return offsets, true
 }
 

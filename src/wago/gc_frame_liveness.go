@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/bits"
 	"slices"
+	"sync"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
@@ -135,6 +136,67 @@ type gcFrameLivenessScratch struct {
 	predCursor       []uint32
 	predSources      []uint32
 	queued           []bool
+}
+
+var gcFrameLivenessScratchPool = sync.Pool{
+	New: func() any { return new(gcFrameLivenessScratch) },
+}
+
+func acquireGCFrameLivenessScratch() *gcFrameLivenessScratch {
+	return gcFrameLivenessScratchPool.Get().(*gcFrameLivenessScratch)
+}
+
+func releaseGCFrameLivenessScratch(s *gcFrameLivenessScratch) {
+	if s == nil {
+		return
+	}
+	// Drop oversized slices so giant modules do not pin memory in the pool.
+	const maxNodes = 4096
+	const maxWords = 8192
+	if cap(s.nodes) > maxNodes {
+		s.nodes = nil
+	}
+	if cap(s.frames) > 512 {
+		s.frames = nil
+	}
+	if cap(s.stack) > 512 {
+		s.stack = nil
+	}
+	if cap(s.branchTargets) > 1024 {
+		s.branchTargets = nil
+	}
+	if cap(s.work) > maxNodes {
+		s.work = nil
+	}
+	if cap(s.liveIn) > maxWords {
+		s.liveIn = nil
+	}
+	if cap(s.predOffsets) > maxNodes {
+		s.predOffsets = nil
+	}
+	if cap(s.predCursor) > maxNodes {
+		s.predCursor = nil
+	}
+	if cap(s.predSources) > maxWords {
+		s.predSources = nil
+	}
+	if cap(s.queued) > maxNodes {
+		s.queued = nil
+	}
+	if cap(s.usedRootBits) > 64 {
+		s.usedRootBits = nil
+	}
+	if len(s.rootByLocalIndex) > 128 {
+		s.rootByLocalIndex = nil
+	} else {
+		clear(s.rootByLocalIndex)
+	}
+	if len(s.rootToLiveIndex) > 128 {
+		s.rootToLiveIndex = nil
+	} else {
+		clear(s.rootToLiveIndex)
+	}
+	gcFrameLivenessScratchPool.Put(s)
 }
 
 func gcFrameScratchEmpty[T any](storage *[]T, capacity int) []T {
@@ -298,15 +360,33 @@ func gcFrameLocalLivenessArenaWithScratch(body []byte, locals []shared.GCFrameLo
 	if scratch == nil {
 		scratch = new(gcFrameLivenessScratch)
 	}
-	rootByLocalIndex := scratch.rootByLocalIndex
-	if rootByLocalIndex == nil {
-		rootByLocalIndex = make(map[uint32]uint32, len(locals))
-		scratch.rootByLocalIndex = rootByLocalIndex
-	} else {
-		clear(rootByLocalIndex)
+	var rootByLocalArr [64]uint32
+	useSmallRootArr := true
+	for _, local := range locals {
+		if local.Index >= uint32(len(rootByLocalArr)) {
+			useSmallRootArr = false
+			break
+		}
 	}
-	for i, local := range locals {
-		rootByLocalIndex[local.Index] = uint32(i)
+	var rootByLocalIndex map[uint32]uint32
+	if useSmallRootArr {
+		for i := range rootByLocalArr {
+			rootByLocalArr[i] = noGCLiveIndex
+		}
+		for i, local := range locals {
+			rootByLocalArr[local.Index] = uint32(i)
+		}
+	} else {
+		rootByLocalIndex = scratch.rootByLocalIndex
+		if rootByLocalIndex == nil {
+			rootByLocalIndex = make(map[uint32]uint32, len(locals))
+			scratch.rootByLocalIndex = rootByLocalIndex
+		} else {
+			clear(rootByLocalIndex)
+		}
+		for i, local := range locals {
+			rootByLocalIndex[local.Index] = uint32(i)
+		}
 	}
 	var usedRootBits []uint64
 	usedRootCount := len(locals)
@@ -371,11 +451,19 @@ func gcFrameLocalLivenessArenaWithScratch(body []byte, locals []shared.GCFrameLo
 
 		switch imm.Kind {
 		case wasm.InstrLocalGet:
-			if bit, ok := rootByLocalIndex[imm.Index]; ok {
+			if useSmallRootArr {
+				if imm.Index < uint32(len(rootByLocalArr)) {
+					node.use = rootByLocalArr[imm.Index]
+				}
+			} else if bit, ok := rootByLocalIndex[imm.Index]; ok {
 				node.use = bit
 			}
 		case wasm.InstrLocalSet, wasm.InstrLocalTee:
-			if bit, ok := rootByLocalIndex[imm.Index]; ok {
+			if useSmallRootArr {
+				if imm.Index < uint32(len(rootByLocalArr)) {
+					node.def = rootByLocalArr[imm.Index]
+				}
+			} else if bit, ok := rootByLocalIndex[imm.Index]; ok {
 				node.def = bit
 			}
 		}
@@ -925,6 +1013,114 @@ func gcFrameAllLiveMasksArena(body []byte, localRoots int) (gcFrameLiveMasks, er
 	return gcFrameAllLiveMasksArenaWithClassifier(body, localRoots, &classifier)
 }
 
+// gcFrameFastCountConservativeSites counts allocation and native-call safepoints
+// in a single direct byte walk without per-instruction ModuleInstructionClassifier
+// dispatch, falling back (ok=false) on complex prefixes (0xFC/0xFD/0xFE/EH/br_table).
+func gcFrameFastCountConservativeSites(body []byte) (allocationN, callN int, ok bool) {
+	i, n := 0, len(body)
+	for i < n {
+		op := body[i]
+		i++
+		var stepOK bool
+		switch op {
+		case 0x02, 0x03, 0x04, 0x0C, 0x0D, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x3F, 0x40, 0x41, 0x42, 0xD0, 0xD2, 0xD5, 0xD6:
+			if i, stepOK = fastSkipLEB(body, i); !stepOK {
+				return 0, 0, false
+			}
+		case 0x10, 0x14: // call, call_ref
+			if i, stepOK = fastSkipLEB(body, i); !stepOK {
+				return 0, 0, false
+			}
+			callN++
+		case 0x11: // call_indirect
+			if i, stepOK = fastSkipLEB(body, i); !stepOK {
+				return 0, 0, false
+			}
+			if i, stepOK = fastSkipLEB(body, i); !stepOK {
+				return 0, 0, false
+			}
+			callN++
+		case 0x12, 0x15: // return_call, return_call_ref
+			if i, stepOK = fastSkipLEB(body, i); !stepOK {
+				return 0, 0, false
+			}
+		case 0x13: // return_call_indirect
+			if i, stepOK = fastSkipLEB(body, i); !stepOK {
+				return 0, 0, false
+			}
+			if i, stepOK = fastSkipLEB(body, i); !stepOK {
+				return 0, 0, false
+			}
+		case 0x43: // f32.const
+			i += 4
+			if i > n {
+				return 0, 0, false
+			}
+		case 0x44: // f64.const
+			i += 8
+			if i > n {
+				return 0, 0, false
+			}
+		case 0xFB: // GC prefix
+			var sub uint32
+			if sub, i, stepOK = fastReadU32(body, i); !stepOK {
+				return 0, 0, false
+			}
+			switch sub {
+			case 0, 1, 6, 7: // struct.new*, array.new, array.new_default
+				if i, stepOK = fastSkipLEB(body, i); !stepOK {
+					return 0, 0, false
+				}
+				allocationN++
+			case 8, 9, 10: // array.new_fixed, array.new_data, array.new_elem
+				if i, stepOK = fastSkipLEB(body, i); !stepOK {
+					return 0, 0, false
+				}
+				if i, stepOK = fastSkipLEB(body, i); !stepOK {
+					return 0, 0, false
+				}
+				allocationN++
+			case 2, 3, 4, 5, 17: // struct.get*, struct.set, array.copy
+				if i, stepOK = fastSkipLEB(body, i); !stepOK {
+					return 0, 0, false
+				}
+				if i, stepOK = fastSkipLEB(body, i); !stepOK {
+					return 0, 0, false
+				}
+			case 11, 12, 13, 14, 18, 20, 21, 22, 23: // array.get*, array.set, array.fill, ref.test*, ref.cast*
+				if i, stepOK = fastSkipLEB(body, i); !stepOK {
+					return 0, 0, false
+				}
+			case 15, 26, 27, 28, 29, 30: // array.len, extern/any convert, i31
+			default:
+				return 0, 0, false
+			}
+		case 0x00, 0x01, 0x05, 0x0B, 0x0F, 0x1A, 0x1B, 0xD1, 0xD3, 0xD4:
+			// zero-immediate control/stack/ref ops
+		default:
+			if op >= 0x45 && op <= 0xC4 {
+				// zero-immediate numeric ops
+			} else if op >= 0x28 && op <= 0x3E {
+				var flags uint32
+				if flags, i, stepOK = fastReadU32(body, i); !stepOK {
+					return 0, 0, false
+				}
+				if flags&0x40 != 0 {
+					if i, stepOK = fastSkipLEB(body, i); !stepOK {
+						return 0, 0, false
+					}
+				}
+				if i, stepOK = fastSkipLEB(body, i); !stepOK {
+					return 0, 0, false
+				}
+			} else {
+				return 0, 0, false
+			}
+		}
+	}
+	return allocationN, callN, true
+}
+
 func gcFrameAllLiveMasksArenaWithClassifier(body []byte, localRoots int, classifier *wasm.ModuleInstructionClassifier, typedModule ...*wasm.Module) (gcFrameLiveMasks, error) {
 	var m *wasm.Module
 	if len(typedModule) != 0 {
@@ -937,7 +1133,13 @@ func gcFrameAllLiveMasksArenaWithClassifier(body []byte, localRoots int, classif
 	if wordCount == 0 {
 		wordCount = 1
 	}
-	words := make([]uint64, wordCount)
+	var stackWord [1]uint64
+	var words []uint64
+	if wordCount == 1 {
+		words = stackWord[:]
+	} else {
+		words = make([]uint64, wordCount)
+	}
 	for i := range words {
 		words[i] = ^uint64(0)
 	}
@@ -947,6 +1149,11 @@ func gcFrameAllLiveMasksArenaWithClassifier(body []byte, localRoots int, classif
 		words[0] = 0
 	}
 	countSites := func() (allocationN, callN int, err error) {
+		if m == nil && compiledArchitecture != 4 {
+			if aN, cN, ok := gcFrameFastCountConservativeSites(body); ok {
+				return aN, cN, nil
+			}
+		}
 		r := wasm.NewReader(body)
 		for r.HasNext() {
 			op, readErr := r.Byte()
@@ -979,33 +1186,15 @@ func gcFrameAllLiveMasksArenaWithClassifier(body []byte, localRoots int, classif
 		return gcFrameLiveMasks{}, fmt.Errorf("GC conservative liveness mask arena exceeds %d-byte implementation limit", maxGCFrameLivenessArenaBytes)
 	}
 	masks := newGCFrameLiveMasks(allocationN, callN, wordCount)
-	allocationIndex, callIndex := 0, 0
-	appendMask := func(site int) {
-		copy(masks.site(site), words)
-	}
-	r := wasm.NewReader(body)
-	for r.HasNext() {
-		op, readErr := r.Byte()
-		if readErr != nil {
-			return gcFrameLiveMasks{}, readErr
+	if wordCount == 1 {
+		w0 := words[0]
+		for i := range masks.words {
+			masks.words[i] = w0
 		}
-		var imm wasm.InstructionImmediate
-		if readErr := classifier.ClassifyInto(r, op, &imm); readErr != nil {
-			return gcFrameLiveMasks{}, readErr
-		}
-		if op == 0xfb {
-			if gcFrameInstructionMayAllocate(op, imm) {
-				appendMask(allocationIndex)
-				allocationIndex++
-			}
-		}
-		if wasm.OpaqueStorageMutation(m, imm.Kind, imm.Index, imm.Index2) {
-			appendMask(allocationIndex)
-			allocationIndex++
-		}
-		if gcFrameNativeCall(imm.Kind) {
-			appendMask(allocationN + callIndex)
-			callIndex++
+	} else {
+		totalSites := allocationN + callN
+		for site := 0; site < totalSites; site++ {
+			copy(masks.site(site), words)
 		}
 	}
 	return masks, nil

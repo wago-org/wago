@@ -243,6 +243,10 @@ func (c *Collector) refDesc(r Ref) (TypeDesc, error) {
 }
 
 func (c *Collector) refDescPtr(r Ref) (*TypeDesc, error) {
+	if c.v6 != nil {
+		d, _, _, err := c.v6LookupDesc(r)
+		return d, err
+	}
 	d, _, err := c.refDescPtrBytes(r)
 	return d, err
 }
@@ -266,6 +270,10 @@ func (c *Collector) refDescPtrBytes(r Ref) (*TypeDesc, []byte, error) {
 	return &c.types[id], object, nil
 }
 func (c *Collector) validObjectRef(r Ref) bool {
+	if c.v6 != nil {
+		_, _, _, err := c.v6LookupDesc(r)
+		return err == nil
+	}
 	if !r.IsObj() {
 		return false
 	}

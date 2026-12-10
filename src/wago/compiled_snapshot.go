@@ -151,14 +151,29 @@ func cloneCompiledMetadataWithDataPolicy(c *Compiled, compactExecution, nativeDa
 
 func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeData bool) *Compiled {
 	var entries packedCloneStorage[int]
-	if !c.isLazy() {
+	if !c.isLazy() && len(c.Entry)+len(c.InternalEntry) > 0 {
 		entries.values = make([]int, len(c.Entry)+len(c.InternalEntry))
 	}
-	funcSigs := packedCloneStorage[FuncSig]{values: make([]FuncSig, len(c.Funcs)+len(c.importFuncSigs))}
-	valTypes := packedCloneStorage[ValType]{values: make([]ValType, plan.valTypes)}
-	elems := packedCloneStorage[ElemInit]{values: make([]ElemInit, len(c.Elems)+len(c.passiveElems))}
-	refInits := packedCloneStorage[RefInit]{values: make([]RefInit, plan.refInits)}
-	bytes := packedCloneStorage[byte]{values: make([]byte, plan.bytes)}
+	var funcSigs packedCloneStorage[FuncSig]
+	if len(c.Funcs) > 0 {
+		funcSigs.values = make([]FuncSig, len(c.Funcs))
+	}
+	var valTypes packedCloneStorage[ValType]
+	if plan.valTypes > 0 {
+		valTypes.values = make([]ValType, plan.valTypes)
+	}
+	var elems packedCloneStorage[ElemInit]
+	if len(c.Elems) > 0 {
+		elems.values = make([]ElemInit, len(c.Elems))
+	}
+	var refInits packedCloneStorage[RefInit]
+	if plan.refInits > 0 {
+		refInits.values = make([]RefInit, plan.refInits)
+	}
+	var bytes packedCloneStorage[byte]
+	if plan.bytes > 0 {
+		bytes.values = make([]byte, plan.bytes)
+	}
 
 	var out *Compiled
 	if plan.compactData {
@@ -180,7 +195,7 @@ func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeDa
 		out.InternalEntry = entries.clone(c.InternalEntry)
 	}
 	out.Funcs = cloneFuncSigs(c.Funcs, &funcSigs, &valTypes)
-	out.importFuncSigs = cloneFuncSigs(c.importFuncSigs, &funcSigs, &valTypes)
+	out.importFuncSigs = c.importFuncSigs
 	out.Types, out.ValueTypes = cloneDefinedTypeDescriptorsAndValues(c.Types, c.ValueTypes)
 	out.Imports = slices.Clone(c.Imports)
 	out.Exports = cloneExportMap(c.Exports)
@@ -197,7 +212,7 @@ func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeDa
 	out.GlobalExports = cloneExportMap(c.GlobalExports)
 	out.FuncTypeID = slices.Clone(c.FuncTypeID)
 	out.Elems = cloneCompiledElems(c.Elems, &elems, &refInits, &bytes)
-	out.passiveElems = cloneCompiledElems(c.passiveElems, &elems, &refInits, &bytes)
+	out.passiveElems = c.passiveElems
 	if plan.compactData {
 		out.Data = nil
 		cloneCompactActiveData(out.compactData, c, plan.activeData, nativeData)
@@ -224,7 +239,10 @@ func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeDa
 	for i := range c.GCTypeDescs {
 		gcFieldCount += len(c.GCTypeDescs[i].Fields)
 	}
-	gcFields := packedCloneStorage[gc.FieldDesc]{values: make([]gc.FieldDesc, gcFieldCount)}
+	var gcFields packedCloneStorage[gc.FieldDesc]
+	if gcFieldCount > 0 {
+		gcFields.values = make([]gc.FieldDesc, gcFieldCount)
+	}
 	for i := range out.GCTypeDescs {
 		out.GCTypeDescs[i].Fields = gcFields.clone(c.GCTypeDescs[i].Fields)
 	}
@@ -260,7 +278,7 @@ func cloneFuncSigs(in []FuncSig, funcs *packedCloneStorage[FuncSig], valTypes *p
 }
 
 func cloneExportMap(in map[string]int) map[string]int {
-	if in == nil {
+	if len(in) == 0 {
 		return nil
 	}
 	out := make(map[string]int, len(in))

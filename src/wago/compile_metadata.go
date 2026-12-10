@@ -263,6 +263,9 @@ func compileModuleMetadata(c *Compiled, constExprCtx *constExprCompileContext, f
 		case wasm.ExternFunc:
 			c.Exports[m.Exports[i].Name] = int(m.Exports[i].Index.Index)
 		case wasm.ExternGlobal:
+			if c.GlobalExports == nil {
+				c.GlobalExports = make(map[string]int)
+			}
 			c.GlobalExports[m.Exports[i].Name] = int(m.Exports[i].Index.Index)
 		case wasm.ExternTable:
 			if c.tableExports == nil {

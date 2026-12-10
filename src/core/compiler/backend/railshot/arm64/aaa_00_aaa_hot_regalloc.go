@@ -196,6 +196,9 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 	block := avoid.union(f.pinned).union(f.pinnedLocalMask).union(f.reserved)
 	for _, r := range gpAlloc {
 		if f.regUser[r] == nilNodeID && !block.has(r) {
+			if r == X15 {
+				f.v6StructBaseLocal = 0
+			}
 			return r
 		}
 	}

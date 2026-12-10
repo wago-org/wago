@@ -508,6 +508,29 @@ type fn struct {
 	gcDeadBatchLayout         uint64
 	gcI31Induction            bool
 	gcStructHelpers           bool
+	gcDisableLegacyHandleCast bool
+	v6ArrLoopDepth            int
+	v6ArrLocal                int
+	v6ArrBaseReg              Reg
+	v6ArrLenReg               Reg
+	v6ArrLocal2               int
+	v6ArrBaseReg2             Reg
+	v6ArrLenReg2              Reg
+	v6ArrBCEIdxLocal          int
+	v6ArrBCE1                 bool
+	v6ArrBCE2                 bool
+	v6PendingArrLen           int16
+	v6ArrLenLocal             [64]int16
+	v6NonNullLocalMask        uint64
+	v6NullCheckedLocalMask    uint64
+	v6NonNegMask              uint64
+	v6LastCmpDepth            int
+	v6LastCmpIdx              int
+	v6LastCmpBound            int
+	v6IfGuardDepth            int
+	v6IfGuardIdx              int
+	v6IfGuardBound            int
+	v6StructBaseLocal         int // 1-based local index whose decoded 64-bit cage ptr is cached in X15 (0 = none)
 	gcArrayHelpers            bool
 	gcFrameRoots              *shared.GCFrameRootPlan
 	gcCallsiteIndex           int
@@ -624,6 +647,7 @@ type scratch struct {
 	mappedOperands    bool
 	nativeImportFast  bool // isolated guarded variant compilation only
 	taskDirectCalls   bool // the local call graph stays in native code
+	v6GCABI           bool // cached WAGO_GC_PROFILE != "" per module compile
 	attemptStage      compileAttemptStage
 	nodeRetainedLimit uint32 // zero uses the serial worker limit
 	scalar            shared.ScalarState
@@ -1223,6 +1247,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	var pressureBytes atomic.Int64
 	var pressureOnce sync.Once
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints, immutableTable)
+	v6GCABI := os.Getenv("WAGO_GC_PROFILE") != ""
 	for i := range states {
 		states[i].scratch = newCompileScratch(stackCap)
 		states[i].scratch.nodeRetainedLimit = uint32(nodeLimit)
@@ -1238,6 +1263,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		}
 		states[i].scratch.classifier = classifier
 		states[i].scratch.taskDirectCalls = taskDirectCalls
+		states[i].scratch.v6GCABI = v6GCABI
 		states[i].scratch.moduleTypes = moduleTypes
 		states[i].scratch.hostSegmentProofs = opts.HostSegmentProofs
 		states[i].scratch.reserveLocalScratch(localCap)

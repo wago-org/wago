@@ -35,6 +35,9 @@ func (c *Collector) NewStructWithRootScratch(typeID TypeID, values []Value, root
 // words after exact field validation. The mutable words are rooted and reread if
 // allocation moves an initializer object, avoiding an intermediate []Value walk.
 func (c *Collector) NewStructWordsPrevalidatedWithRootScratch(typeID TypeID, words []uint64, roots RootSet, scratch *InitializerWordRootScratch) (Ref, error) {
+	if c.v6 != nil {
+		return c.v6NewStructWords(typeID, words, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err
@@ -92,6 +95,9 @@ func (c *Collector) NewStructWordsPrevalidatedWithRootScratch(typeID TypeID, wor
 }
 
 func (c *Collector) newStructWithRoots(typeID TypeID, values []Value, roots RootSet, scratch *InitializerRootScratch) (Ref, error) {
+	if c.v6 != nil {
+		return c.v6NewStruct(typeID, values, false, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err
@@ -157,6 +163,9 @@ func (c *Collector) newStructWithRoots(typeID TypeID, values []Value, roots Root
 // before roots are released. Cross-domain graph cloning uses this bounded
 // two-pass primitive to restore cycles.
 func (c *Collector) NewStructUninitializedWithRoots(typeID TypeID, roots RootSet) (Ref, error) {
+	if c.v6 != nil {
+		return c.v6NewStruct(typeID, nil, false, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err
@@ -174,6 +183,9 @@ func (c *Collector) NewStructUninitializedWithRoots(typeID TypeID, roots RootSet
 }
 
 func (c *Collector) NewStructDefaultWithRoots(typeID TypeID, roots RootSet) (Ref, error) {
+	if c.v6 != nil {
+		return c.v6NewStruct(typeID, nil, true, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err
@@ -202,6 +214,9 @@ func (c *Collector) NewStructDefaultWithRoots(typeID TypeID, roots RootSet) (Ref
 // does not apply defaultability: struct.new operands have already been validated
 // and evaluated by the caller.
 func (c *Collector) ReserveDeadStructAllocation(typeID TypeID, roots RootSet) (Ref, error) {
+	if c.v6 != nil {
+		return c.v6NewStruct(typeID, nil, false, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err
@@ -261,6 +276,9 @@ func (c *Collector) CheckArrayAllocation(typeID TypeID, length uint32) error {
 // keeps verification and accidental diagnostics safe until the unreachable
 // object is collected.
 func (c *Collector) ReserveDeadArrayAllocation(typeID TypeID, length uint32, roots RootSet) (Ref, error) {
+	if c.v6 != nil {
+		return c.v6NewArray(typeID, length, nil, nil, false, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err
@@ -280,6 +298,9 @@ func (c *Collector) ReserveDeadArrayAllocation(typeID TypeID, length uint32, roo
 // ReserveDeadDefaultArrayAllocation additionally preserves the defaultability
 // check required by array.new_default before reserving its dropped allocation.
 func (c *Collector) ReserveDeadDefaultArrayAllocation(typeID TypeID, length uint32, roots RootSet) (Ref, error) {
+	if c.v6 != nil {
+		return c.v6NewArray(typeID, length, nil, nil, true, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err
@@ -330,6 +351,9 @@ func (c *Collector) newArrayFixedWithRootScratch(typeID TypeID, values []Value, 
 }
 
 func (c *Collector) newArrayFixedWithRoots(typeID TypeID, values []Value, roots RootSet, prevalidated, valuesRooted bool) (Ref, error) {
+	if c.v6 != nil {
+		return c.v6NewArray(typeID, uint32(len(values)), nil, values, false, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err
@@ -370,6 +394,9 @@ func (c *Collector) newArrayFixedWithRoots(typeID TypeID, values []Value, roots 
 // NewArrayWithRootScratch is the allocation-free repeated-construction form of
 // NewArrayWithRoots for reference arrays. Numeric arrays ignore scratch.
 func (c *Collector) NewArrayWithRootScratch(typeID TypeID, length uint32, init Value, roots RootSet, scratch *ArrayInitializerRootScratch) (Ref, error) {
+	if c.v6 != nil {
+		return c.v6NewArray(typeID, length, &init, nil, false, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err
@@ -404,6 +431,9 @@ func (c *Collector) NewArrayWithRootScratch(typeID TypeID, length uint32, init V
 }
 
 func (c *Collector) NewArrayWithRoots(typeID TypeID, length uint32, init Value, roots RootSet) (Ref, error) {
+	if c.v6 != nil {
+		return c.v6NewArray(typeID, length, &init, nil, false, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err
@@ -446,6 +476,10 @@ func (c *Collector) NewArrayWithRoots(typeID TypeID, length uint32, init Value, 
 // owned mutable root slot. The slot must also be present in roots when allocation
 // may collect; it is reread after allocation so moving collectors can rewrite it.
 func (c *Collector) NewRefArrayWithRoots(typeID TypeID, length uint32, init RootSlot, roots RootSet) (Ref, error) {
+	if c.v6 != nil {
+		iv := RefValue(init.GetRef())
+		return c.v6NewArray(typeID, length, &iv, nil, false, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err
@@ -480,6 +514,9 @@ func (c *Collector) NewArrayDefault(typeID TypeID, length uint32) (Ref, error) {
 // NewArrayUninitializedWithRoots is the array counterpart of
 // NewStructUninitializedWithRoots for transactional graph reconstruction.
 func (c *Collector) NewArrayUninitializedWithRoots(typeID TypeID, length uint32, roots RootSet) (Ref, error) {
+	if c.v6 != nil {
+		return c.v6NewArray(typeID, length, nil, nil, false, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err
@@ -507,6 +544,9 @@ func (c *Collector) NewArrayDefaultPrevalidatedWithRoots(typeID TypeID, length u
 }
 
 func (c *Collector) newArrayDefaultWithRoots(typeID TypeID, length uint32, roots RootSet, prevalidated bool) (Ref, error) {
+	if c.v6 != nil {
+		return c.v6NewArray(typeID, length, nil, nil, true, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err
@@ -531,6 +571,13 @@ func (c *Collector) newArrayDefaultWithRoots(typeID TypeID, length uint32, roots
 // ObjectType returns the exact runtime descriptor id for a live object ref.
 // Null, i31, stale, forged, or closed-collector references reject.
 func (c *Collector) ObjectType(ref Ref) (TypeID, error) {
+	if c.v6 != nil {
+		d, _, _, err := c.v6LookupDesc(ref)
+		if err != nil {
+			return 0, err
+		}
+		return d.ID, nil
+	}
 	d, err := c.refDesc(ref)
 	if err != nil {
 		return 0, err
@@ -539,6 +586,9 @@ func (c *Collector) ObjectType(ref Ref) (TypeID, error) {
 }
 
 func (c *Collector) ArrayLen(ref Ref) (uint32, error) {
+	if c.v6 != nil {
+		return c.v6ArrayLen(ref)
+	}
 	d, e := c.refDesc(ref)
 	if e != nil {
 		return 0, e
@@ -552,6 +602,19 @@ func (c *Collector) ArrayLen(ref Ref) (uint32, error) {
 // ArrayLenTyped combines the dynamic type check and length load after resolving
 // the compact object handle once. exact is valid for final required types.
 func (c *Collector) ArrayLenTyped(ref Ref, required TypeID, exact bool) (length uint32, actual TypeID, matched bool, err error) {
+	if c.v6 != nil {
+		d, _, _, err := c.v6LookupDesc(ref)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		actual = d.ID
+		matched, err = c.typeDescSubtype(*d, required, exact)
+		if err != nil || !matched {
+			return 0, actual, matched, err
+		}
+		ln, err := c.v6ArrayLen(ref)
+		return ln, actual, true, err
+	}
 	d, err := c.refDesc(ref)
 	if err != nil {
 		return 0, 0, false, err
@@ -567,6 +630,9 @@ func (c *Collector) ArrayLenTyped(ref Ref, required TypeID, exact bool) (length 
 	return c.header(ref).Aux, actual, true, nil
 }
 func (c *Collector) StructGet(ref Ref, field uint32) (Value, error) {
+	if c.v6 != nil {
+		return c.v6StructGet(ref, int(field))
+	}
 	d, e := c.refDesc(ref)
 	if e != nil {
 		return Value{}, e
@@ -586,6 +652,19 @@ func (c *Collector) StructGet(ref Ref, field uint32) (Value, error) {
 // types retain declared-super traversal. actual is returned for precise caller
 // diagnostics when matched is false.
 func (c *Collector) StructGetTyped(ref Ref, required TypeID, exact bool, field uint32) (value Value, actual TypeID, matched bool, err error) {
+	if c.v6 != nil {
+		d, _, _, err := c.v6LookupDesc(ref)
+		if err != nil {
+			return Value{}, 0, false, err
+		}
+		actual = d.ID
+		matched, err = c.typeDescSubtypePtr(d, required, exact)
+		if err != nil || !matched {
+			return Value{}, actual, matched, err
+		}
+		val, err := c.v6StructGet(ref, int(field))
+		return val, actual, true, err
+	}
 	d, object, err := c.refDescPtrBytes(ref)
 	if err != nil {
 		return Value{}, 0, false, err
@@ -612,6 +691,13 @@ func (c *Collector) StructGetTyped(ref Ref, required TypeID, exact bool, field u
 // directly. It deliberately does not perform declared-super traversal: callers
 // may use it only for statically final required struct types.
 func (c *Collector) StructGetFinalRef(ref Ref, required TypeID, field uint32) (value Ref, matched bool, err error) {
+	if c.v6 != nil {
+		val, _, ok, err := c.StructGetTyped(ref, required, true, field)
+		if err != nil || !ok {
+			return Null(), ok, err
+		}
+		return val.Ref, true, nil
+	}
 	if err := c.errIfClosed(); err != nil {
 		return Null(), false, err
 	}
@@ -651,6 +737,9 @@ func (c *Collector) StructGetFinalRef(ref Ref, required TypeID, field uint32) (v
 }
 
 func (c *Collector) StructSet(ref Ref, field uint32, value Value) error {
+	if c.v6 != nil {
+		return c.v6StructSet(ref, int(field), value)
+	}
 	d, e := c.refDesc(ref)
 	if e != nil {
 		return e
@@ -684,6 +773,18 @@ func (c *Collector) StructSet(ref Ref, field uint32, value Value) error {
 // exact/open type test, value validation, write barrier, and store from one
 // resolved descriptor.
 func (c *Collector) StructSetTyped(ref Ref, required TypeID, exact bool, field uint32, value Value) (actual TypeID, matched bool, err error) {
+	if c.v6 != nil {
+		d, _, _, err := c.v6LookupDesc(ref)
+		if err != nil {
+			return 0, false, err
+		}
+		actual = d.ID
+		matched, err = c.typeDescSubtypePtr(d, required, exact)
+		if err != nil || !matched {
+			return actual, matched, err
+		}
+		return actual, true, c.v6StructSet(ref, int(field), value)
+	}
 	d, err := c.refDesc(ref)
 	if err != nil {
 		return 0, false, err
@@ -741,6 +842,9 @@ func (c *Collector) typeDescSubtypePtr(dynamic *TypeDesc, required TypeID, exact
 }
 
 func (c *Collector) ArrayGet(ref Ref, index uint32) (Value, error) {
+	if c.v6 != nil {
+		return c.v6ArrayGet(ref, index)
+	}
 	d, e := c.refDesc(ref)
 	if e != nil {
 		return Value{}, e
@@ -758,6 +862,19 @@ func (c *Collector) ArrayGet(ref Ref, index uint32) (Value, error) {
 // ArrayGetTyped combines the dynamic array type test, bounds check, and element
 // load after one compact-handle resolution.
 func (c *Collector) ArrayGetTyped(ref Ref, required TypeID, exact bool, index uint32) (value Value, actual TypeID, matched bool, err error) {
+	if c.v6 != nil {
+		d, _, _, err := c.v6LookupDesc(ref)
+		if err != nil {
+			return Value{}, 0, false, err
+		}
+		actual = d.ID
+		matched, err = c.typeDescSubtype(*d, required, exact)
+		if err != nil || !matched {
+			return Value{}, actual, matched, err
+		}
+		val, err := c.v6ArrayGet(ref, index)
+		return val, actual, true, err
+	}
 	d, err := c.refDesc(ref)
 	if err != nil {
 		return Value{}, 0, false, err
@@ -778,6 +895,9 @@ func (c *Collector) ArrayGetTyped(ref Ref, required TypeID, exact bool, index ui
 }
 
 func (c *Collector) ArraySet(ref Ref, index uint32, value Value) error {
+	if c.v6 != nil {
+		return c.v6ArraySet(ref, index, value)
+	}
 	d, e := c.refDesc(ref)
 	if e != nil {
 		return e
@@ -801,6 +921,9 @@ func (c *Collector) ArraySet(ref Ref, index uint32, value Value) error {
 // destination range before returning to Wasm. Tiny rejects this API because its
 // incremental invariant requires each newly published edge to shade immediately.
 func (c *Collector) ArraySetDeferredBarrier(ref Ref, index uint32, value Value) error {
+	if c.v6 != nil {
+		return c.v6ArraySet(ref, index, value)
+	}
 	if c.cfg.Profile == ProfileTiny {
 		return errors.New("gc: deferred array barrier is unavailable for Tiny")
 	}
@@ -828,6 +951,18 @@ func (c *Collector) ArraySetDeferredBarrier(ref Ref, index uint32, value Value) 
 // ArraySetTyped is ArrayGetTyped's mutation counterpart and retains reference
 // validation and write-barrier behavior through storeArrayValue.
 func (c *Collector) ArraySetTyped(ref Ref, required TypeID, exact bool, index uint32, value Value) (actual TypeID, matched bool, err error) {
+	if c.v6 != nil {
+		d, _, _, err := c.v6LookupDesc(ref)
+		if err != nil {
+			return 0, false, err
+		}
+		actual = d.ID
+		matched, err = c.typeDescSubtype(*d, required, exact)
+		if err != nil || !matched {
+			return actual, matched, err
+		}
+		return actual, true, c.v6ArraySet(ref, index, value)
+	}
 	d, err := c.refDesc(ref)
 	if err != nil {
 		return 0, false, err
@@ -865,6 +1000,9 @@ func (c *Collector) ArrayFillNoBarrier(ref Ref, start uint32, value Value, lengt
 }
 
 func (c *Collector) arrayFill(ref Ref, start uint32, value Value, length uint32, barrier bool) error {
+	if c.v6 != nil {
+		return c.v6ArrayFill(ref, start, value, length)
+	}
 	d, err := c.refDesc(ref)
 	if err != nil {
 		return err
@@ -927,6 +1065,9 @@ func (c *Collector) fillArrayPayload(ref Ref, d TypeDesc, start uint32, value Va
 // byte range before mutation. It does not allocate or collect. Source bytes are
 // decoded little-endian according to the destination element width.
 func (c *Collector) ArrayInitData(dst Ref, dstStart uint32, data []byte, srcStart uint32, length uint32) error {
+	if c.v6 != nil {
+		return c.v6ArrayInitData(dst, dstStart, data, srcStart, length)
+	}
 	d, err := c.refDesc(dst)
 	if err != nil {
 		return err
@@ -957,6 +1098,9 @@ func (c *Collector) ArrayInitData(dst Ref, dstStart uint32, data []byte, srcStar
 // caller-provided words. It does not allocate, collect, scan, or barrier: the
 // words are non-collector identities owned by the caller's exact product.
 func (c *Collector) ArrayInitWords(dst Ref, dstStart uint32, words []uint64) error {
+	if c.v6 != nil {
+		return c.v6ArrayInitWords(dst, dstStart, words)
+	}
 	d, err := c.refDesc(dst)
 	if err != nil {
 		return err
@@ -978,6 +1122,9 @@ func (c *Collector) ArrayInitWords(dst Ref, dstStart uint32, words []uint64) err
 }
 
 func (c *Collector) ArrayCopy(dst Ref, dstStart uint32, src Ref, srcStart uint32, length uint32) error {
+	if c.v6 != nil {
+		return c.v6ArrayCopy(dst, dstStart, src, srcStart, length)
+	}
 	dstDesc, err := c.refDesc(dst)
 	if err != nil {
 		return err

@@ -102,6 +102,11 @@ func (b *instanceBuilder) prepareCollector() error {
 			return err
 		}
 	}
+	if gcConfig.Profile == gc.ProfileThroughput {
+		if p, ok := envGCProfileOverride(); ok {
+			gcConfig.Profile = p
+		}
+	}
 	collector, err := gc.NewCollector(gcConfig, descs)
 	if err != nil {
 		return err

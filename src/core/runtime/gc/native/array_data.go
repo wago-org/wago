@@ -14,6 +14,9 @@ import "errors"
 // precede allocation; no collection occurs between allocation and publication
 // of the completely initialized result.
 func (c *Collector) NewArrayDataWithRoots(typeID TypeID, length uint32, data []byte, source uint32, roots RootSet) (Ref, error) {
+	if c.v6 != nil {
+		return c.v6NewArrayDataWithRoots(typeID, length, data, source, roots)
+	}
 	d, err := c.desc(typeID)
 	if err != nil {
 		return Null(), err

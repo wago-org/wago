@@ -1,0 +1,241 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+// Package gc implements Wago's unified WasmGC runtime: shared 5-primitive
+// Railshot ABI (MutatorCtx), Layer 0 bump-only stub, Layer 1 STW reference
+// collector, Layer 2 EPOCH incremental zero-thread collector, and Layer 3
+// IMMIX-GT concurrent Green-Tea SIMD collector.
+package gc
+
+import (
+	"runtime"
+	"time"
+	"unsafe"
+
+	"github.com/wago-org/wago/internal/gc/cage"
+)
+
+// CollectorMode selects the collection algorithm for a Store.
+// All modes execute identical Railshot machine code against MutatorCtx.
+type CollectorMode uint8
+
+const (
+	// ModeEpoch is the zero-thread ephemeral/embedded/CLI collector:
+	// copying nursery, opt-in ResetEpoch(), incremental Yuasa SATB major GC,
+	// inline decay scavenging.
+	ModeEpoch CollectorMode = iota
+	// ModeImmixGT is the off-thread concurrent collector for persistent
+	// workloads: Engine worker pool, concurrent Green-Tea SIMD SATB marking,
+	// budgeted zero-read-barrier evacuation.
+	ModeImmixGT
+	// ModeSTW is the Layer 1 Stop-the-World reference collector (used as the
+	// differential-fuzzing oracle for EPOCH and IMMIX-GT).
+	ModeSTW
+	// ModeBumpOnly is the Layer 0 bump-only stub (no collection).
+	ModeBumpOnly
+)
+
+func (m CollectorMode) String() string {
+	switch m {
+	case ModeEpoch:
+		return "EPOCH"
+	case ModeImmixGT:
+		return "IMMIX-GT"
+	case ModeSTW:
+		return "STW"
+	case ModeBumpOnly:
+		return "BUMP-ONLY"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+// Config configures a Store or Engine collector. Zero values receive tuned defaults.
+type Config struct {
+	Mode CollectorMode
+
+	// NurseryBlocks is the number of 32 KiB blocks in the nursery before Minor GC.
+	// Default: 16 blocks (512 KiB).
+	NurseryBlocks int
+
+	// MajorTriggerBytes is the initial tenured live-bytes threshold to trigger
+	// a major GC cycle. Default: 2 MiB.
+	MajorTriggerBytes uint64
+
+	// MajorGrowthFactor multiplies post-GC live bytes to set the next trigger.
+	// Default: 2.0.
+	MajorGrowthFactor float64
+
+	// PacingRatio (EPOCH) is the ratio of mark bytes per allocated byte.
+	// Default: 2.0.
+	PacingRatio float64
+
+	// EvacOccupiedLineThreshold selects pre-existing tenured blocks whose
+	// OccupiedLines / 240 is below this ratio as evacuation candidates.
+	// Default: 0.45.
+	EvacOccupiedLineThreshold float64
+
+	// EvacBudgetBytes caps total estimated live bytes in evacuation candidates.
+	// Default: 512 KiB.
+	EvacBudgetBytes uint64
+
+	// MaxIncomingPerBlock aborts evacuation of a candidate block if more than
+	// this many external slots point into it. Default: 4096.
+	MaxIncomingPerBlock int
+
+	// MaxIncomingTotal aborts further candidate incoming-slot recording globally.
+	// Default: 32768.
+	MaxIncomingTotal int
+
+	// MaxEvacWork skips evacuation in Final Pause if surviving IncomingSlots +
+	// CycleDirty cards exceed this work budget. Default: 65536.
+	MaxEvacWork int
+
+	// MaxTerminateRounds (K) caps concurrent SATB drain handshake rounds in
+	// IMMIX-GT before draining remaining refs inside the safepoint. Default: 4.
+	MaxTerminateRounds int
+
+	// WarmFloorBlocks is the minimum number of empty blocks kept committed in
+	// the Store warm pool before decay scavenging. Default: 8 (256 KiB).
+	WarmFloorBlocks int
+
+	// DecayWindow is how long excess warm blocks remain idle before decommit.
+	// Default: 500ms.
+	DecayWindow time.Duration
+
+	// WorkerCount is the number of Engine worker goroutines for IMMIX-GT.
+	// Default: max(1, GOMAXPROCS/4).
+	WorkerCount int
+
+	// Debug / stress toggles:
+	VerifyAfterCollect bool
+	ForceMajorOnMinor  bool
+	DisableEvacuation  bool
+	UsePureGoScanner   bool // differential test toggle for Green-Tea SIMD vs pure Go
+}
+
+// Normalize fills zero fields in Config with defaults.
+func (c Config) Normalize() Config {
+	if c.NurseryBlocks <= 0 {
+		if c.Mode == ModeImmixGT {
+			c.NurseryBlocks = 10 // 320 KiB: fewer minor GCs while staying >34% below baseline heap
+		} else {
+			c.NurseryBlocks = 8 // 256 KiB (ultra-low RSS, L1/L2-cache resident)
+		}
+	}
+	if c.MajorTriggerBytes == 0 {
+		if c.Mode == ModeImmixGT {
+			c.MajorTriggerBytes = 640 * 1024 // 640 KiB: fewer concurrent cycle handshakes
+		} else {
+			c.MajorTriggerBytes = 512 * 1024 // 512 KiB (adapts via MajorGrowthFactor)
+		}
+	}
+	if c.MajorGrowthFactor <= 1.0 {
+		c.MajorGrowthFactor = 2.0
+	}
+	if c.PacingRatio <= 0 {
+		c.PacingRatio = 2.0
+	}
+	if c.EvacOccupiedLineThreshold <= 0 || c.EvacOccupiedLineThreshold > 1.0 {
+		c.EvacOccupiedLineThreshold = 0.45
+	}
+	if c.EvacBudgetBytes == 0 {
+		c.EvacBudgetBytes = 512 * 1024 // 512 KiB
+	}
+	if c.MaxIncomingPerBlock <= 0 {
+		c.MaxIncomingPerBlock = 4096
+	}
+	if c.MaxIncomingTotal <= 0 {
+		c.MaxIncomingTotal = 32768
+	}
+	if c.MaxEvacWork <= 0 {
+		c.MaxEvacWork = 65536
+	}
+	if c.MaxTerminateRounds <= 0 {
+		c.MaxTerminateRounds = 4
+	}
+	if c.WarmFloorBlocks <= 0 {
+		c.WarmFloorBlocks = 2 // 64 KiB post-decay warm floor
+	}
+	if c.DecayWindow <= 0 {
+		c.DecayWindow = cage.DefaultDecayWindow
+	}
+	if c.WorkerCount <= 0 {
+		n := runtime.GOMAXPROCS(0) / 4
+		if n < 1 {
+			n = 1
+		}
+		c.WorkerCount = n
+	}
+	return c
+}
+
+// Stats tracks collection telemetry for a Store.
+type Stats struct {
+	MinorCollections    uint64
+	MajorCycles         uint64
+	EpochResetsFast     uint64
+	EpochResetsEscape   uint64
+	EvacuatedBlocks     uint64
+	EvacuatedObjects    uint64
+	EvacAborts          uint64
+	BlocksDecommitted   uint64
+	BytesAllocated      uint64
+	TenuredLiveBytes    uint64
+	ExternHandlesSwept  uint64
+	TerminateRoundsLast int
+}
+
+// MutatorCtx is the shared Railshot GC ABI structure pinned in MUTATOR_CTX
+// (R13 on amd64, X20 on arm64, X19 on riscv64). Field offsets are fixed ABI
+// constants (Section 4.2).
+type MutatorCtx struct {
+	CageBase      uintptr // 0: mirrored in CAGE_BASE register
+	AllocPtr      uintptr // 8: pointer-bearing nursery cursor
+	AllocLimit    uintptr // 16: pointer-bearing nursery limit
+	NoPtrAllocPtr uintptr // 24: pointer-free nursery cursor
+	NoPtrLimit    uintptr // 32: pointer-free nursery limit
+	SATBCur       uintptr // 40: write cursor in local SATB chunk
+	SATBEnd       uintptr // 48: end of local SATB chunk
+	FuncTable     uintptr // 56: Store function table base (call_ref)
+	Poll          uint32  // 64: inline poll word (1-load safepoint check)
+	MarkActive    uint32  // 68: 1 while SATB logging is active (written only in safepoints)
+	DirtyGlobals  uint32  // 72: set on global.set of any/extern/exn
+	_             uint32  // 76: alignment padding
+}
+
+// Fixed MutatorCtx ABI offsets for Railshot codegen.
+const (
+	CtxOffCageBase      = 0
+	CtxOffAllocPtr      = 8
+	CtxOffAllocLimit    = 16
+	CtxOffNoPtrAllocPtr = 24
+	CtxOffNoPtrLimit    = 32
+	CtxOffSATBCur       = 40
+	CtxOffSATBEnd       = 48
+	CtxOffFuncTable     = 56
+	CtxOffPoll          = 64
+	CtxOffMarkActive    = 68
+	CtxOffDirtyGlobals  = 72
+	CtxSize             = 80
+)
+
+// Compile-time ABI offset verification.
+var (
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.CageBase) - CtxOffCageBase]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.AllocPtr) - CtxOffAllocPtr]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.AllocLimit) - CtxOffAllocLimit]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.NoPtrAllocPtr) - CtxOffNoPtrAllocPtr]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.NoPtrLimit) - CtxOffNoPtrLimit]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.SATBCur) - CtxOffSATBCur]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.SATBEnd) - CtxOffSATBEnd]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.FuncTable) - CtxOffFuncTable]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.Poll) - CtxOffPoll]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.MarkActive) - CtxOffMarkActive]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.DirtyGlobals) - CtxOffDirtyGlobals]struct{}{}
+	_ [0]struct{} = [unsafe.Sizeof(MutatorCtx{}) - CtxSize]struct{}{}
+)

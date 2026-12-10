@@ -40,6 +40,10 @@ const (
 	GCAllocatorTinyFixedBlock     = gc.AllocatorTinyFixedBlock
 	GCProfileThroughput           = gc.ProfileThroughput
 	GCProfileTiny                 = gc.ProfileTiny
+	GCProfileEpoch                = gc.ProfileEpoch
+	GCProfileImmixGT              = gc.ProfileImmixGT
+	GCProfileSTW                  = gc.ProfileSTW
+	GCProfileBumpOnly             = gc.ProfileBumpOnly
 	GCRuntimeGenerational         = gc.RuntimeGenerational
 	GCRuntimeIncrementalMarkSweep = gc.RuntimeIncrementalMarkSweep
 )
@@ -3074,6 +3078,11 @@ func (in *Instance) Invoke(export string, args ...uint64) ([]uint64, error) {
 		return in.invokeEntry(export, args, invocationContextSet{})
 	}
 	if hostFunctionImportsBuilt && in.syncMode {
+		if wasmGCBuilt && in.gc != nil && in.gc.V6Store() != nil && len(in.syncHosts) == 0 && !codeProfileEnabled {
+			if out, err, ok := in.tryInvokeCachedV6GC(export, args); ok {
+				return out, err
+			}
+		}
 		if goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64" {
 			if out, err, ok := in.tryInvokeCachedHostScalar1(export, args); ok {
 				return out, err
@@ -3109,6 +3118,11 @@ func (in *Instance) Invoke(export string, args ...uint64) ([]uint64, error) {
 			if out, err, ok := in.tryInvokeCachedMultiNumeric(export, args); ok {
 				return out, err
 			}
+		}
+	}
+	if in != nil && !in.syncMode && in.gc == nil && in.c != nil && len(in.c.v6LeafNoCalls) > 0 && !codeProfileEnabled {
+		if out, err, ok := in.tryInvokeCachedV6GC(export, args); ok {
+			return out, err
 		}
 	}
 	if in != nil && (!in.syncMode || in.executionFlags.Load()&executionFlagNativeScalarLeaf != 0 && in.c.boundedNativeScalarLeaf()) {

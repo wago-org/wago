@@ -152,7 +152,7 @@ func asmCapForBody(bodyLen int) int {
 		minAsmCap = 128
 		maxAsmCap = 64 << 10
 	)
-	capHint := 64 + bodyLen*4
+	capHint := 128 + bodyLen*8
 	if capHint < minAsmCap {
 		return minAsmCap
 	}
@@ -263,14 +263,14 @@ func takeSerialCompileScratch() *compileScratchOwner {
 }
 
 func releaseSerialCompileScratch(owner *compileScratchOwner) {
-	if owner == &staticSerialCompileScratch {
-		*owner = compileScratchOwner{}
-		staticSerialCompileScratchInUse.Store(false)
-		return
-	}
+	isStatic := owner == &staticSerialCompileScratch
 	if !retainIdleControlStorage {
 		*owner = compileScratchOwner{}
-		idleSerialCompileScratch.CompareAndSwap(nil, owner)
+		if isStatic {
+			staticSerialCompileScratchInUse.Store(false)
+		} else {
+			idleSerialCompileScratch.CompareAndSwap(nil, owner)
+		}
 		return
 	}
 	var frames []ctrlFrame
@@ -288,6 +288,38 @@ func releaseSerialCompileScratch(owner *compileScratchOwner) {
 	var wordPlan *integerWordMapPlan
 	var pureLanePlan *pureLaneScratch
 	var symbolicPlan *symbolicLoopScratch
+	trapSites := owner.scratch.trapSites
+	var tmpRoots []nodeID
+	var tmpTypes []machineType
+	var tmpGCOffsets []uint32
+	var localType []machineType
+	var localSlot []uint32
+	var locals []localDef
+	for i := range trapSites {
+		if c := cap(trapSites[i]); c > 0 && c <= 64 {
+			trapSites[i] = trapSites[i][:0]
+		} else {
+			trapSites[i] = nil
+		}
+	}
+	if c := cap(owner.scratch.tmpRoots); c > 0 && c <= 128 {
+		tmpRoots = owner.scratch.tmpRoots[:0]
+	}
+	if c := cap(owner.scratch.tmpTypes); c > 0 && c <= 128 {
+		tmpTypes = owner.scratch.tmpTypes[:0]
+	}
+	if c := cap(owner.scratch.tmpGCOffsets); c > 0 && c <= 128 {
+		tmpGCOffsets = owner.scratch.tmpGCOffsets[:0]
+	}
+	if c := cap(owner.scratch.fnState.localType); c > 0 && c <= 128 {
+		localType = owner.scratch.fnState.localType[:0]
+	}
+	if c := cap(owner.scratch.fnState.localSlot); c > 0 && c <= 128 {
+		localSlot = owner.scratch.fnState.localSlot[:0]
+	}
+	if c := cap(owner.scratch.fnState.locals); c > 0 && c <= 128 {
+		locals = owner.scratch.fnState.locals[:0]
+	}
 	if runtime.GOOS == "darwin" {
 		// Keep only fixed-size numeric workspaces in the idle owner. Each
 		// recognizer resets its plan before inspecting another function.
@@ -299,14 +331,20 @@ func releaseSerialCompileScratch(owner *compileScratchOwner) {
 		symbolicPlan = owner.scratch.symbolicLoop
 	}
 	*owner = compileScratchOwner{scratch: scratch{
-		ctrl:            frames,
-		transient:       transient{endsPool: endsPool},
-		ctrlMerges:      merges,
+		ctrl:       frames,
+		transient:  transient{endsPool: endsPool, tmpRoots: tmpRoots, tmpTypes: tmpTypes, tmpGCOffsets: tmpGCOffsets},
+		ctrlMerges: merges,
+		trapSites:  trapSites,
+		fnState:    fn{localType: localType, localSlot: localSlot, locals: locals},
 		floatMapScratch: floatPlan,
 		wordMapScratch:  wordPlan,
 		pureLane:        pureLanePlan,
 		symbolicLoop:    symbolicPlan,
 	}}
+	if isStatic {
+		staticSerialCompileScratchInUse.Store(false)
+		return
+	}
 	idleSerialCompileScratch.CompareAndSwap(nil, owner)
 }
 
@@ -345,9 +383,21 @@ func (sc *scratch) reserveLocalScratch(capacity int) {
 	if capacity <= 0 {
 		return
 	}
-	sc.fnState.localType = make([]machineType, 0, capacity)
-	sc.fnState.localSlot = make([]uint32, 0, capacity)
-	sc.fnState.locals = make([]localDef, 0, capacity)
+	if cap(sc.fnState.localType) < capacity {
+		sc.fnState.localType = make([]machineType, 0, capacity)
+	} else {
+		sc.fnState.localType = sc.fnState.localType[:0]
+	}
+	if cap(sc.fnState.localSlot) < capacity {
+		sc.fnState.localSlot = make([]uint32, 0, capacity)
+	} else {
+		sc.fnState.localSlot = sc.fnState.localSlot[:0]
+	}
+	if cap(sc.fnState.locals) < capacity {
+		sc.fnState.locals = make([]localDef, 0, capacity)
+	} else {
+		sc.fnState.locals = sc.fnState.locals[:0]
+	}
 }
 
 // moduleStackArenaCap chooses the first operand-stack chunk reused across the
@@ -794,7 +844,12 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	if diagnosticsEnabled && (opts.Stats != nil || explainEnabled) {
 		hintStart = time.Now()
 	}
-	allHints, hintSidecar, globalScores, err := computeModuleHintsWithGrowCalls(m, nGlobals, importedFuncs, workers, policy, diagnosticsEnabled && (opts.Stats != nil || explainEnabled), opts.GrowCalls)
+	var hintScratch *moduleHintScratch
+	if workers <= 1 && !staticHintScratchInUse.Swap(true) {
+		hintScratch = &staticHintScratch
+		defer staticHintScratchInUse.Store(false)
+	}
+	allHints, hintSidecar, globalScores, err := computeModuleHintsWithGrowCallsScratch(m, nGlobals, importedFuncs, workers, policy, diagnosticsEnabled && (opts.Stats != nil || explainEnabled), opts.GrowCalls, hintScratch)
 	if err != nil {
 		return nil, fmt.Errorf("arm64: %w", err)
 	}
@@ -910,6 +965,13 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	// Retain enough headroom for dense large images: a 3x estimate forced
 	// another allocation and copy of esbuild's entire code buffer.
 	codeCap := shared.TaperedModuleCodeCapacity(totalBody, n, 32, 28, 768<<10)
+	gcHelpers := opts.GCStructHelpers || opts.GCArrayHelpers
+	if gcHelpers && codeCap < 64<<10 {
+		gcCap := 128*n + totalBody*10
+		if gcCap > codeCap {
+			codeCap = min(gcCap, 64<<10)
+		}
+	}
 	moduleTypes := buildModuleTypeCache(m, totalBody)
 	mapOperands := opts.MapOperandScratch && shouldMapOperands(totalBody)
 	requiresLSE := false
@@ -922,6 +984,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		defer releaseSerialCompileScratch(owner)
 		sc := owner.prepare(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints, immutableTable)
+		sc.v6GCABI = os.Getenv("WAGO_GC_PROFILE") != ""
 		sc.mappedOperands = mapOperands
 		releaseStack := sc.mappedOperands
 		if releaseStack {
@@ -1042,7 +1105,11 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 					tail = functionScratch[:0]
 				}
 			} else {
-				tail, err = codeBuffer.AppendTail(asmCapForBody(len(m.Code[i].BodyBytes)))
+				asmCap := asmCapForBody(len(m.Code[i].BodyBytes))
+				if gcHelpers {
+					asmCap = min(max(asmCap, 128+len(m.Code[i].BodyBytes)*8), codeCap)
+				}
+				tail, err = codeBuffer.AppendTail(asmCap)
 				if err != nil {
 					return nil, fmt.Errorf("arm64: grow code image: %w", err)
 				}
@@ -1406,9 +1473,36 @@ func finalizeModuleNativeSize(ms *ModuleStats, codeLen, moduleOther, mappedBytes
 	ms.NativeSize.SetExecutableMapping(codeLen, mappedBytes)
 }
 
+type moduleHintScratch struct {
+	allHints       []funcHints
+	localScores    []uint32
+	localLastGets  []uint32
+	localEventMeta []uint32
+}
+
+var (
+	staticHintScratch      moduleHintScratch
+	staticHintScratchInUse atomic.Bool
+)
+
 func computeModuleHintsWithGrowCalls(m *wasm.Module, nGlobals, importedFuncs, workers int, policy CodegenPolicy, detailedResidency bool, growCalls *shared.GrowCallSummary) ([]funcHints, funcHintSidecar, []int64, error) {
+	return computeModuleHintsWithGrowCallsScratch(m, nGlobals, importedFuncs, workers, policy, detailedResidency, growCalls, nil)
+}
+
+func computeModuleHintsWithGrowCallsScratch(m *wasm.Module, nGlobals, importedFuncs, workers int, policy CodegenPolicy, detailedResidency bool, growCalls *shared.GrowCallSummary, hs *moduleHintScratch) ([]funcHints, funcHintSidecar, []int64, error) {
 	n := len(m.Code)
-	allHints := make([]funcHints, n)
+	var allHints []funcHints
+	if hs != nil && n <= 256 {
+		if cap(hs.allHints) < n {
+			hs.allHints = make([]funcHints, n)
+		} else {
+			hs.allHints = hs.allHints[:n]
+			clear(hs.allHints)
+		}
+		allHints = hs.allHints
+	} else {
+		allHints = make([]funcHints, n)
+	}
 	totalScores := 0
 	intervalLocals := 0
 	intervalFunctions := 0
@@ -1453,7 +1547,18 @@ func computeModuleHintsWithGrowCalls(m *wasm.Module, nGlobals, importedFuncs, wo
 	}
 	shareZeroScores := savedScoreSlots != 0
 	scoreStorage := totalScores - savedScoreSlots
-	localScores := make([]uint32, scoreStorage)
+	var localScores []uint32
+	if hs != nil && scoreStorage <= 2048 {
+		if cap(hs.localScores) < scoreStorage {
+			hs.localScores = make([]uint32, scoreStorage)
+		} else {
+			hs.localScores = hs.localScores[:scoreStorage]
+			clear(hs.localScores)
+		}
+		localScores = hs.localScores
+	} else {
+		localScores = make([]uint32, scoreStorage)
+	}
 	// Dense storage needs no per-function index. Use sparse ranges only when
 	// their index plus eligible-local payload is strictly smaller, so this
 	// representation cannot increase retained last-get bytes on modules where
@@ -1465,8 +1570,31 @@ func computeModuleHintsWithGrowCalls(m *wasm.Module, nGlobals, importedFuncs, wo
 	if compactLastGets {
 		lastGetCount = intervalLocals + intervalFunctions*2
 	}
-	localLastGets := make([]uint32, lastGetCount)
-	localEventMeta := make([]uint32, intervalFunctions*2)
+	var localLastGets []uint32
+	if hs != nil && lastGetCount <= 2048 {
+		if cap(hs.localLastGets) < lastGetCount {
+			hs.localLastGets = make([]uint32, lastGetCount)
+		} else {
+			hs.localLastGets = hs.localLastGets[:lastGetCount]
+			clear(hs.localLastGets)
+		}
+		localLastGets = hs.localLastGets
+	} else {
+		localLastGets = make([]uint32, lastGetCount)
+	}
+	eventMetaCount := intervalFunctions * 2
+	var localEventMeta []uint32
+	if hs != nil && eventMetaCount <= 512 {
+		if cap(hs.localEventMeta) < eventMetaCount {
+			hs.localEventMeta = make([]uint32, eventMetaCount)
+		} else {
+			hs.localEventMeta = hs.localEventMeta[:eventMetaCount]
+			clear(hs.localEventMeta)
+		}
+		localEventMeta = hs.localEventMeta
+	} else {
+		localEventMeta = make([]uint32, eventMetaCount)
+	}
 	var residencyShadow []shared.ResidencyShadowEntry
 	if detailedResidency {
 		residencyShadow = make([]shared.ResidencyShadowEntry, intervalFunctions)
@@ -1972,6 +2100,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.hasLoop = hints.flags.has(hintHasLoop)
 	f.loopMemory = hints.hasLoopMemory()
 	f.gcStructHelpers, f.gcArrayHelpers, f.gcFrameRoots = gcStructHelpers, gcArrayHelpers, gcFrameRoots
+	f.gcDisableLegacyHandleCast = sc.v6GCABI
 	f.moduleEH = hints.flags.has(hintModuleEH)
 	f.regMerge = policy.EnabledOption(optRegMerge)
 	f.globalCellReg, f.memSizeReg, f.memLimitReg, f.trapCellReg = regNone, regNone, regNone, regNone
@@ -2060,7 +2189,12 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.syncHostSlots = syncHostSlots
 	f.gcTypeSubtypingRefTest = gcTypeSubtypingRefTest
 	if f.threadedMemory0 && buildfeatures.Threads != 0 && f.opt(optSharedMemoryBase) || !guardMode && len(m.Memories) > 0 {
-		f.memSizeReg = X27 // explicit bounds: X27 = memBytes for the whole module
+		if f.gcStructHelpers || f.gcArrayHelpers {
+			// Hard Invariant 1: JIT code in GC modules never writes X18, X27, or X28.
+			f.memSizeReg = X24
+		} else {
+			f.memSizeReg = X27 // explicit bounds: X27 = memBytes for the whole module
+		}
 	}
 	if cap(f.localType) < nLocals {
 		f.localType = make([]machineType, nLocals)
@@ -2075,17 +2209,40 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// Validation caps a function at 65,535 locals, so even an all-v128
 	// local area fits exactly in uint32 slots. Construct the type and home
 	// tables together, converting each declared-local run only once.
+	f.v6NonNullLocalMask = 0
+	f.v6NullCheckedLocalMask = 0
+	f.v6NonNegMask = 0
+	f.v6ArrLenLocal = [64]int16{}
+	f.v6PendingArrLen = 0
+	f.v6LastCmpDepth = 0
+	f.v6IfGuardDepth = 0
+	f.v6ArrBCEIdxLocal = -1
+	f.v6ArrBCE1 = false
+	f.v6ArrBCE2 = false
 	i, slots := 0, 0
 	for _, param := range ft.Params {
 		typ := mtOf(param)
 		f.localType[i], f.localSlot[i] = typ, uint32(slots)
+		if i < 64 && param.Kind() == wasm.ValRef && !param.Ref().Nullable() {
+			f.v6NonNullLocalMask |= 1 << uint(i)
+		}
 		slots += typ.stackSlots()
 		i++
 	}
 	for _, run := range c.Locals.Runs {
 		typ := mtOf(run.Type)
+		nonNull := run.Type.Kind() == wasm.ValRef && !run.Type.Ref().Nullable()
+		nonNeg := typ == mtI32
 		for k := uint32(0); k < run.Count; k++ {
 			f.localType[i], f.localSlot[i] = typ, uint32(slots)
+			if i < 64 {
+				if nonNull {
+					f.v6NonNullLocalMask |= 1 << uint(i)
+				}
+				if nonNeg {
+					f.v6NonNegMask |= 1 << uint(i)
+				}
+			}
 			slots += typ.stackSlots()
 			i++
 		}
@@ -2249,6 +2406,14 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		// exception-enabled module. Cross-instance call paths save it explicitly.
 		gpPool = withoutReg(gpPool, ehReg)
 		f.reserved = f.reserved.add(ehReg)
+	}
+	if f.gcStructHelpers || f.gcArrayHelpers {
+		// Hard Invariant 1 (X18/X27/X28 untouched) & Section 4.1 pinned GC regs:
+		// X19 = CAGE_BASE, X20 = MUTATOR_CTX.
+		for _, r := range [...]Reg{X19, X20, X27} {
+			gpPool = withoutReg(gpPool, r)
+			f.reserved = f.reserved.add(r)
+		}
 	}
 	if policy.EnabledOption(optLeafScratchPins) && !hasCall {
 		// Keep the conservative loop exclusion and reserve X12-X14 for memory,
@@ -2554,9 +2719,15 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		if err := f.finalizePeepholes(internalOff); err != nil {
 			return nil, nil, 0, err
 		}
-		f.threadJumpTables()
-		f.finalizeNativeLoopConsts(internalOff)
-		f.finalizeAffineBoundsLoops(internalOff)
+		if f.opaqueFragments {
+			f.threadJumpTables()
+		}
+		if f.hasLoop {
+			f.finalizeNativeLoopConsts(internalOff)
+			if f.m != nil && f.m.MemCount() > 0 {
+				f.finalizeAffineBoundsLoops(internalOff)
+			}
+		}
 		f.finalizeScalarLoopUnroll(internalOff)
 		if err := f.emitFloatConstPool(); err != nil {
 			return nil, nil, 0, err
@@ -2585,6 +2756,11 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	}
 	if buildfeatures.SIMD != 0 && (hints.hasVectorConstCandidates()) {
 		f.preloadV128Consts(c.BodyBytes)
+	}
+	if (f.gcStructHelpers || f.gcArrayHelpers) && f.gcDisableLegacyHandleCast {
+		// Load pinned v6 GC registers (X20 = MUTATOR_CTX, X19 = CAGE_BASE) once
+		// at function entry; hostCallStub preserves X19/X20 across parked calls.
+		f.emitLoadV6GCRegs()
 	}
 	if err := f.runBody(c); err != nil {
 		return nil, nil, 0, err
@@ -3148,6 +3324,11 @@ func (f *fn) emitHostAdapter(np, rN int) int {
 		f.loadMemoryCache()
 	}
 	f.deriveModuleGlobals()   // offset-0 entry: cells → module-pinned registers
+	if (f.gcStructHelpers || f.gcArrayHelpers) && f.gcDisableLegacyHandleCast {
+		// Load pinned v6 GC registers (X20 = MUTATOR_CTX, X19 = CAGE_BASE) once
+		// at the Go→Wasm adapter entry; internal calls and hostCallStub preserve X19/X20.
+		f.emitLoadV6GCRegs()
+	}
 	a.StpPre(LR, X3, SP, -16) // save LR (BL clobbers it) + results ptr; keeps SP 16-aligned
 	gp, fp := 0, 0
 	x0ArgOff := int32(-1) // the arg targeting X0 aliases the serArgs base: load it LAST

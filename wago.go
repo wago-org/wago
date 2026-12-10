@@ -311,6 +311,10 @@ const (
 	Experimental                               = impl.Experimental
 	GCAllocatorPagedSizeClass                  = impl.GCAllocatorPagedSizeClass
 	GCAllocatorTinyFixedBlock                  = impl.GCAllocatorTinyFixedBlock
+	GCProfileBumpOnly                          = impl.GCProfileBumpOnly
+	GCProfileEpoch                             = impl.GCProfileEpoch
+	GCProfileImmixGT                           = impl.GCProfileImmixGT
+	GCProfileSTW                               = impl.GCProfileSTW
 	GCProfileThroughput                        = impl.GCProfileThroughput
 	GCProfileTiny                              = impl.GCProfileTiny
 	GCRuntimeGenerational                      = impl.GCRuntimeGenerational

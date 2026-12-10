@@ -19,6 +19,9 @@ func (c *Collector) CollectFull(roots RootSet) error {
 	if err := c.errIfClosed(); err != nil {
 		return err
 	}
+	if c.v6 != nil {
+		return c.v6CollectFull(roots)
+	}
 	c.discardNativeStructHandles()
 	c.discardNativeLargeArrayAllocation()
 	defer c.refreshNativeView()
@@ -46,6 +49,9 @@ func (c *Collector) CollectFull(roots RootSet) error {
 func (c *Collector) CollectMinor(roots RootSet) error {
 	if err := c.errIfClosed(); err != nil {
 		return err
+	}
+	if c.v6 != nil {
+		return c.v6CollectMinor(roots)
 	}
 	youngObjects := uint32(min(uint64(len(c.nurseryHandles)), uint64(^uint32(0))))
 	c.discardNativeStructHandles()

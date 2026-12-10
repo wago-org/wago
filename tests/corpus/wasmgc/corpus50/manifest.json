@@ -1,0 +1,302 @@
+[
+  {
+    "name": "01_cons_build_sum",
+    "file": "01_cons_build_sum.wasm",
+    "arg": 1000,
+    "want": 500500
+  },
+  {
+    "name": "02_cons_map_filter",
+    "file": "02_cons_map_filter.wasm",
+    "arg": 800,
+    "want": 480400
+  },
+  {
+    "name": "03_cons_reverse_append",
+    "file": "03_cons_reverse_append.wasm",
+    "arg": 600,
+    "want": 3165521236
+  },
+  {
+    "name": "04_dlist_insert_remove",
+    "file": "04_dlist_insert_remove.wasm",
+    "arg": 400,
+    "want": 79800
+  },
+  {
+    "name": "05_ring_queue_struct",
+    "file": "05_ring_queue_struct.wasm",
+    "arg": 500,
+    "want": 124750
+  },
+  {
+    "name": "06_bst_insert_sum",
+    "file": "06_bst_insert_sum.wasm",
+    "arg": 256,
+    "want": 8455173
+  },
+  {
+    "name": "07_bst_search_update",
+    "file": "07_bst_search_update.wasm",
+    "arg": 200,
+    "want": 244
+  },
+  {
+    "name": "08_binary_tree_alloc_check",
+    "file": "08_binary_tree_alloc_check.wasm",
+    "arg": 9,
+    "want": 1023
+  },
+  {
+    "name": "09_nary_tree_dfs",
+    "file": "09_nary_tree_dfs.wasm",
+    "arg": 5,
+    "want": 422
+  },
+  {
+    "name": "10_ephemeral_vec3_norm",
+    "file": "10_ephemeral_vec3_norm.wasm",
+    "arg": 1500,
+    "want": 1126126750
+  },
+  {
+    "name": "11_i32_array_prefix_sum",
+    "file": "11_i32_array_prefix_sum.wasm",
+    "arg": 1024,
+    "want": 524800
+  },
+  {
+    "name": "12_i64_array_dot_product",
+    "file": "12_i64_array_dot_product.wasm",
+    "arg": 512,
+    "want": 654080
+  },
+  {
+    "name": "13_i8_packed_fnv_hash",
+    "file": "13_i8_packed_fnv_hash.wasm",
+    "arg": 2048,
+    "want": 918388165
+  },
+  {
+    "name": "14_i8_packed_signed_sum",
+    "file": "14_i8_packed_signed_sum.wasm",
+    "arg": 2048,
+    "want": 4294966272
+  },
+  {
+    "name": "15_i16_packed_fir_filter",
+    "file": "15_i16_packed_fir_filter.wasm",
+    "arg": 1024,
+    "want": 4294965252
+  },
+  {
+    "name": "16_array_copy_reverse",
+    "file": "16_array_copy_reverse.wasm",
+    "arg": 512,
+    "want": 130305
+  },
+  {
+    "name": "17_array_fill_stride",
+    "file": "17_array_fill_stride.wasm",
+    "arg": 1024,
+    "want": 3420
+  },
+  {
+    "name": "18_array_new_fixed_poly",
+    "file": "18_array_new_fixed_poly.wasm",
+    "arg": 300,
+    "want": 49350
+  },
+  {
+    "name": "19_matrix_mul_gc",
+    "file": "19_matrix_mul_gc.wasm",
+    "arg": 16,
+    "want": 5964800
+  },
+  {
+    "name": "20_quicksort_i32_array",
+    "file": "20_quicksort_i32_array.wasm",
+    "arg": 256,
+    "want": 65611
+  },
+  {
+    "name": "21_ref_array_hash_table",
+    "file": "21_ref_array_hash_table.wasm",
+    "arg": 256,
+    "want": 97920
+  },
+  {
+    "name": "22_ref_array_chaining_map",
+    "file": "22_ref_array_chaining_map.wasm",
+    "arg": 300,
+    "want": 45150
+  },
+  {
+    "name": "23_ref_array_swap_shuffle",
+    "file": "23_ref_array_swap_shuffle.wasm",
+    "arg": 400,
+    "want": 219338078
+  },
+  {
+    "name": "24_ref_array_copy_grow",
+    "file": "24_ref_array_copy_grow.wasm",
+    "arg": 300,
+    "want": 44850
+  },
+  {
+    "name": "25_graph_bfs_adjlist",
+    "file": "25_graph_bfs_adjlist.wasm",
+    "arg": 128,
+    "want": 8128
+  },
+  {
+    "name": "26_union_find_gc",
+    "file": "26_union_find_gc.wasm",
+    "arg": 256,
+    "want": 0
+  },
+  {
+    "name": "27_lru_cache_sim",
+    "file": "27_lru_cache_sim.wasm",
+    "arg": 300,
+    "want": 1528
+  },
+  {
+    "name": "28_priority_heap_struct",
+    "file": "28_priority_heap_struct.wasm",
+    "arg": 200,
+    "want": 35
+  },
+  {
+    "name": "29_rope_concat_sum",
+    "file": "29_rope_concat_sum.wasm",
+    "arg": 6,
+    "want": 7168
+  },
+  {
+    "name": "30_trie_insert_lookup",
+    "file": "30_trie_insert_lookup.wasm",
+    "arg": 128,
+    "want": 128
+  },
+  {
+    "name": "31_subtyping_ast_eval",
+    "file": "31_subtyping_ast_eval.wasm",
+    "arg": 8,
+    "want": 768
+  },
+  {
+    "name": "32_br_on_cast_dispatch",
+    "file": "32_br_on_cast_dispatch.wasm",
+    "arg": 400,
+    "want": 10706800
+  },
+  {
+    "name": "33_i31_tagged_array_sum",
+    "file": "33_i31_tagged_array_sum.wasm",
+    "arg": 512,
+    "want": 130816
+  },
+  {
+    "name": "34_i31_unsigned_bitops",
+    "file": "34_i31_unsigned_bitops.wasm",
+    "arg": 1024,
+    "want": 14155264
+  },
+  {
+    "name": "35_closure_vtable_map",
+    "file": "35_closure_vtable_map.wasm",
+    "arg": 500,
+    "want": 251000
+  },
+  {
+    "name": "36_closure_compose_chain",
+    "file": "36_closure_compose_chain.wasm",
+    "arg": 400,
+    "want": 247800
+  },
+  {
+    "name": "37_interface_vtable_shapes",
+    "file": "37_interface_vtable_shapes.wasm",
+    "arg": 400,
+    "want": 121600
+  },
+  {
+    "name": "38_ref_eq_intern_table",
+    "file": "38_ref_eq_intern_table.wasm",
+    "arg": 400,
+    "want": 25
+  },
+  {
+    "name": "39_any_extern_roundtrip",
+    "file": "39_any_extern_roundtrip.wasm",
+    "arg": 500,
+    "want": 124750
+  },
+  {
+    "name": "40_packed_struct_fields",
+    "file": "40_packed_struct_fields.wasm",
+    "arg": 600,
+    "want": 3299624
+  },
+  {
+    "name": "41_json_tokenizer_gc",
+    "file": "41_json_tokenizer_gc.wasm",
+    "arg": 512,
+    "want": 16800
+  },
+  {
+    "name": "42_rle_encode_decode",
+    "file": "42_rle_encode_decode.wasm",
+    "arg": 1024,
+    "want": 9152
+  },
+  {
+    "name": "43_mergesort_cons_list",
+    "file": "43_mergesort_cons_list.wasm",
+    "arg": 256,
+    "want": 319
+  },
+  {
+    "name": "44_sieve_eratosthenes_i8",
+    "file": "44_sieve_eratosthenes_i8.wasm",
+    "arg": 1024,
+    "want": 172
+  },
+  {
+    "name": "45_large_struct_record",
+    "file": "45_large_struct_record.wasm",
+    "arg": 400,
+    "want": 159600
+  },
+  {
+    "name": "46_sliding_window_churn",
+    "file": "46_sliding_window_churn.wasm",
+    "arg": 1500,
+    "want": 1030330
+  },
+  {
+    "name": "47_string_builder_gc",
+    "file": "47_string_builder_gc.wasm",
+    "arg": 500,
+    "want": 38690
+  },
+  {
+    "name": "48_bytecode_vm_gc",
+    "file": "48_bytecode_vm_gc.wasm",
+    "arg": 400,
+    "want": 79801
+  },
+  {
+    "name": "49_quadtree_point_count",
+    "file": "49_quadtree_point_count.wasm",
+    "arg": 4,
+    "want": 341
+  },
+  {
+    "name": "50_gc_stress_mixed_graph",
+    "file": "50_gc_stress_mixed_graph.wasm",
+    "arg": 300,
+    "want": 40398
+  }
+]

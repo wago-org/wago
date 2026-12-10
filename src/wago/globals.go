@@ -1308,6 +1308,7 @@ type Compiled struct {
 	// Source-only shared host certificates occupy alignment padding before memoryDir.
 	// Codecs discard both; resource-free private bridges do not consume them.
 	fixedSharedHostSegments bool
+	v6LeafNoCalls           []uint8 // compile-only: 1=leaf no calls/parks (CallPrepared), 2=straight-line bounded leaf (CallPreparedBounded)
 	fixedSharedHostInteger  bool
 	memoryDir               *compiledMemoryDirectory
 

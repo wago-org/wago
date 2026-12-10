@@ -165,11 +165,22 @@ func (c *Collector) refTest(r Ref, target RefTestTarget, canonical *TypeCanonica
 		return target.Kind == RefTestAny || target.Kind == RefTestEq, nil
 	}
 
-	dynamic, object, err := c.refDescPtrBytes(r)
-	if err != nil {
-		return false, err
+	var dynamic *TypeDesc
+	var flags uint32
+	if c.v6 != nil {
+		d, _, _, v6err := c.v6LookupDesc(r)
+		if v6err != nil {
+			return false, v6err
+		}
+		dynamic = d
+	} else {
+		var object []byte
+		dynamic, object, err = c.refDescPtrBytes(r)
+		if err != nil {
+			return false, err
+		}
+		flags = binary.LittleEndian.Uint32(object[12:16])
 	}
-	flags := binary.LittleEndian.Uint32(object[12:16])
 	switch target.Kind {
 	case RefTestStruct:
 		if flags&FlagTypeFastValid != 0 {

@@ -533,6 +533,7 @@ func (f *fn) frameDepthTypesForFrame(fr *ctrlFrame, parameters bool) []machineTy
 // deferred nodes, then rebuilds the stack model as canonical slot entries with
 // all registers freed. v128 values occupy two adjacent 8-byte slots.
 func (f *fn) flush() {
+	f.v6StructBaseLocal = 0
 	f.stats.addFlush()
 	f.invalidateGlobalsCache() // the cached cell ptr must not span a call/control boundary
 	f.invalidateBoundsCert()   // bounds facts are valid only within a straight-line region
@@ -746,6 +747,26 @@ func (f *fn) popCtrl() {
 	if f.loopLocalParams.depth == uint32(last+1) {
 		f.loopLocalParams = loopLocalParamHomes{}
 	}
+	if f.v6ArrLoopDepth == last+1 {
+		f.pinned = f.pinned.remove(f.v6ArrBaseReg).remove(f.v6ArrLenReg)
+		if f.v6ArrLocal2 >= 0 {
+			f.pinned = f.pinned.remove(f.v6ArrBaseReg2).remove(f.v6ArrLenReg2)
+		}
+		f.v6ArrLoopDepth = 0
+		f.v6ArrLocal = -1
+		f.v6ArrBaseReg = regNone
+		f.v6ArrLenReg = regNone
+		f.v6ArrLocal2 = -1
+		f.v6ArrBaseReg2 = regNone
+		f.v6ArrLenReg2 = regNone
+		f.v6ArrBCEIdxLocal = -1
+		f.v6ArrBCE1 = false
+		f.v6ArrBCE2 = false
+	}
+	if f.v6IfGuardDepth == last+1 {
+		f.v6IfGuardDepth = 0
+	}
+	f.v6PendingArrLen = 0
 	fr := f.ctrl[last]
 	f.ctrl[last] = ctrlFrame{mergeIndex: fr.mergeIndex}
 	f.ctrl = f.ctrl[:last]
@@ -929,6 +950,14 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		if done, err := f.tryPureIntegerIfSelect(r, res0); done || err != nil {
 			return err
 		}
+	}
+	if kind == cfIf && !f.unreachable && f.gcDisableLegacyHandleCast && f.v6LastCmpDepth != 0 {
+		if top := f.s.back(); top != nil && f.v6LastCmpDepth == int(f.s.id(top))+1 {
+			f.v6IfGuardDepth = len(f.ctrl) + 1
+			f.v6IfGuardIdx = f.v6LastCmpIdx
+			f.v6IfGuardBound = f.v6LastCmpBound
+		}
+		f.v6LastCmpDepth = 0
 	}
 	fr := ctrlFrame{kind: kind, paramN: pN, resultN: rN, controlSite: -1, res0: res0, types: frameTypes}
 	f.setInlineNonzeroPredicate(predicate)
@@ -1126,7 +1155,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		if kind == cfLoop {
 			f.settleByteBoundsPhase()
 			if pN == 0 && rN == 0 {
-				if f.emitPopcountLoopSummary(r) {
+				if !f.gcStructHelpers && !f.gcArrayHelpers && f.emitPopcountLoopSummary(r) {
 					fr.controlSite = f.a.Len()
 					f.pushCtrl(&fr)
 					return nil
@@ -1163,6 +1192,9 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				}
 			}
 			f.beginLoopLocalLease(r, &fr)
+			if f.gcDisableLegacyHandleCast && f.gcArrayHelpers && f.v6ArrLoopDepth == 0 && pN == 0 && rN == 0 {
+				f.tryHoistV6LoopArray(r)
+			}
 			f.preloadScopedLoopConsts(&fr, loopConstCallsPreservePins)
 			f.preloadScopedFloatConsts(r)
 			if !f.alignCountedLoopBody(r, &fr) {
@@ -1195,15 +1227,20 @@ func (f *fn) markEHReferenceResults(fr *ctrlFrame) {
 func (f *fn) opEnd(r *wasm.Reader) error {
 	last := len(f.ctrl) - 1
 	fr := f.ctrl[last]
-	if fr.kind != cfFunc {
-		defer f.clearLocalValueFacts()
+	err := f.opEndInner(r, last, fr)
+	if fr.has(ctrlLoopConstScope) {
+		f.releaseScopedLoopConsts(uint8(fr.flags >> 12))
 	}
 	if fr.kind == cfLoop {
-		defer f.releaseScopedFloatConsts(last + 1)
+		f.releaseScopedFloatConsts(last + 1)
 	}
-	if fr.has(ctrlLoopConstScope) {
-		defer f.releaseScopedLoopConsts(uint8(fr.flags >> 12))
+	if fr.kind != cfFunc {
+		f.clearLocalValueFacts()
 	}
+	return err
+}
+
+func (f *fn) opEndInner(r *wasm.Reader, last int, fr ctrlFrame) error {
 	if fr.kind == cfLoop && f.linearSumLoopDepth == uint16(last+1) {
 		f.linearSumLoop = 0
 		f.linearSumLoopDepth = 0

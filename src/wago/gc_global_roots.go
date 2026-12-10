@@ -8,9 +8,11 @@
 package wago
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 
+	v6types "github.com/wago-org/wago/internal/gc/types"
 	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 )
 
@@ -52,6 +54,34 @@ func (in *Instance) installGlobalRootMappings(public *gcPublicState, mappings []
 		mappings = append(mappings, gcGlobalRootMapping{GlobalIndex: uint32(i), SlotIndex: slot})
 	}
 	public.setGlobalRootMappings(mappings)
+	if st := in.gc.V6Store(); st != nil && len(mappings) > 0 {
+		// Invariant 7: register Wasm ref globals directly on Store.VisitRoots
+		// so Minor GC, ResetEpoch, Major mark start, and Evacuation patch live
+		// global cells in-place without stale copies.
+		cells := make([]*Global, 0, len(mappings))
+		for _, m := range mappings {
+			if int(m.GlobalIndex) < len(in.globalCells) && in.globalCells[m.GlobalIndex] != nil {
+				cells = append(cells, in.globalCells[m.GlobalIndex])
+			}
+		}
+		st.RegisterRootSource(func(visit func(slot *v6types.WasmRef)) {
+			for _, cell := range cells {
+				if cell == nil || len(cell.cell) < 8 {
+					continue
+				}
+				oldBits := binary.LittleEndian.Uint64(cell.cell)
+				oldRef := v6types.WasmRef(uint32(oldBits))
+				if oldBits != uint64(oldRef) {
+					continue
+				}
+				r := oldRef
+				visit(&r)
+				if r != oldRef {
+					binary.LittleEndian.PutUint64(cell.cell, uint64(r))
+				}
+			}
+		})
+	}
 	return nil
 }
 

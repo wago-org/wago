@@ -519,12 +519,13 @@ func buildGCOptionBodyViewWithLocalLimit(m *wasm.Module, localLimit uint32) (*gc
 	view := &gcOptionView{Origins: map[uint32][]gcOptionOrigin{}}
 	private := *m
 	private.Code = append([]wasm.Func(nil), m.Code...)
-	var livenessScratch gcFrameLivenessScratch
+	livenessScratch := acquireGCFrameLivenessScratch()
+	defer releaseGCFrameLivenessScratch(livenessScratch)
 	for local, code := range m.Code {
 		if len(code.BodyBytes) > 16384 || !gcOptionMayContainCandidateCall(code.BodyBytes, &prefixes) {
 			continue
 		}
-		ins, families := gcOptionFamilies(m, local, summaries, &livenessScratch)
+		ins, families := gcOptionFamilies(m, local, summaries, livenessScratch)
 		if len(families) == 0 {
 			continue
 		}

@@ -124,6 +124,9 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 			f.wideReciprocalEnd = 0
 		}
 		f.prepareStoreForward(op)
+		if op <= 0x15 || op == 0x1f {
+			f.v6StructBaseLocal = 0
+		}
 		switch op {
 		case 0x00: // unreachable
 			if !f.unreachable {
@@ -225,6 +228,9 @@ func (f *fn) completeIntegerRun(r *wasm.Reader) {
 }
 
 func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
+	if op <= 0x15 || op == 0x1f {
+		f.v6StructBaseLocal = 0
+	}
 	switch op {
 	case 0x08: // throw
 		if buildfeatures.ExceptionHandling == 0 {
@@ -349,6 +355,32 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 			return err
 		}
 		written := int(x) + f.localBase
+		if written+1 == f.v6StructBaseLocal {
+			f.v6StructBaseLocal = 0
+		}
+		if f.gcDisableLegacyHandleCast && written >= 0 && written < 64 {
+			if f.v6IfGuardDepth != 0 && (written == f.v6IfGuardIdx || written == f.v6IfGuardBound) {
+				f.v6IfGuardDepth = 0
+			}
+			for j := range f.v6ArrLenLocal {
+				if f.v6ArrLenLocal[j] == int16(written)+1 {
+					f.v6ArrLenLocal[j] = 0
+				}
+			}
+			if op == 0x21 && f.v6PendingArrLen > 0 && len(f.ctrl) == 1 {
+				f.v6ArrLenLocal[written] = f.v6PendingArrLen
+			} else {
+				f.v6ArrLenLocal[written] = 0
+			}
+			f.v6PendingArrLen = 0
+			if top := f.s.back(); top != nil && top.elemKind() == ekValue && top.st.kind == stConst && int32(top.st.cval) >= 0 {
+				f.v6NonNegMask |= 1 << uint(written)
+			} else {
+				f.v6NonNegMask &^= 1 << uint(written)
+			}
+		} else {
+			f.v6PendingArrLen = 0
+		}
 		if written >= 0 && written < 64 {
 			f.localWritten |= 1 << written
 		}
@@ -397,11 +429,36 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 		0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x7c,
 		0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88,
 		0x89, 0x8a:
+		v6CmpMatch := false
+		if f.gcDisableLegacyHandleCast && (op == 0x48 || op == 0x49 || op == 0x4a || op == 0x4b) {
+			rhs := f.s.back()
+			if rhs != nil && rhs.prev != nilNodeID {
+				lhs := f.s.node(rhs.prev)
+				if lhs != nil && rhs.elemKind() == ekValue && lhs.elemKind() == ekValue &&
+					(rhs.st.kind == stLocalRef || rhs.st.kind == stLocalReg) &&
+					(lhs.st.kind == stLocalRef || lhs.st.kind == stLocalReg) &&
+					rhs.st.aux < 64 && lhs.st.aux < 64 {
+					if op == 0x48 || op == 0x49 { // lhs < rhs
+						f.v6LastCmpIdx = int(lhs.st.aux)
+						f.v6LastCmpBound = int(rhs.st.aux)
+					} else { // lhs > rhs  =>  rhs < lhs
+						f.v6LastCmpIdx = int(rhs.st.aux)
+						f.v6LastCmpBound = int(lhs.st.aux)
+					}
+					v6CmpMatch = true
+				}
+			}
+		}
 		if op == 0x6d && f.opt(optBoundedQuotient) && f.tryBoundedSignedQuotient(r) {
 			break
 		}
 		operation, wide := shared.DecodeIntegerOpcode(op)
 		f.emitIntegerValue(operation, wide)
+		if v6CmpMatch {
+			if top := f.s.back(); top != nil {
+				f.v6LastCmpDepth = int(f.s.id(top)) + 1
+			}
+		}
 		if allowRun && (operation < shared.IntDivU || operation > shared.IntRemS) {
 			f.completeIntegerRun(r)
 		}

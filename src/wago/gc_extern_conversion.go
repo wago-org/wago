@@ -74,6 +74,9 @@ func (s *gcExternConversionState) anyFromExternLocked(extern uint64) (uint64, er
 	if extern == 0 {
 		return 0, nil
 	}
+	if s.collector != nil && s.collector.V6Store() != nil && extern>>32 == 0 {
+		return extern, nil
+	}
 	for i := range s.entries {
 		entry := &s.entries[i]
 		switch entry.kind {
@@ -253,6 +256,9 @@ func (s *gcExternConversionState) internalExternFromPublic(word uint64) (uint64,
 	if word == 0 {
 		return 0, nil
 	}
+	if s.collector != nil && s.collector.V6Store() != nil && word>>32 == 0 {
+		return word, nil
+	}
 	for i := range s.entries {
 		entry := &s.entries[i]
 		if entry.kind == gcExternConversionData && entry.publicExternWord == word {
@@ -276,6 +282,9 @@ func (s *gcExternConversionState) publicExternFromInternal(word uint64) (uint64,
 	}
 	if word == 0 {
 		return 0, nil
+	}
+	if s.collector != nil && s.collector.V6Store() != nil && word>>32 == 0 {
+		return word, nil
 	}
 	for i := range s.entries {
 		entry := &s.entries[i]

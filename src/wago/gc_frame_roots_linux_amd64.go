@@ -11,6 +11,7 @@ package wago
 
 import (
 	"fmt"
+	"os"
 
 	railamd64 "github.com/wago-org/wago/src/core/compiler/backend/railshot/amd64"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -93,7 +94,10 @@ func newGCFrameRootPlan(m *wasm.Module, exactRoots, _ bool, diagnostic *string, 
 	}
 	var safepointBase uint32
 	ehMapIndex := 0
-	var livenessScratch gcFrameLivenessScratch
+	livenessScratch := acquireGCFrameLivenessScratch()
+	defer releaseGCFrameLivenessScratch(livenessScratch)
+	v6FastLeaf := os.Getenv("WAGO_GC_PROFILE") != ""
+	analysisValid := analysis != nil && analysis.ValidFor(m)
 	for function := range m.Code {
 		hasFixedRoots := false
 		if ehMapIndex < len(ehMaps) && ehMaps[ehMapIndex].LocalFunction == uint32(function) {
@@ -152,22 +156,33 @@ func newGCFrameRootPlan(m *wasm.Module, exactRoots, _ bool, diagnostic *string, 
 		}
 		var liveMasks gcFrameLiveMasks
 		var err error
-		plan.Conservative = bodyUsesEH(m.Code[function].BodyBytes, &classifier) || len(plan.Locals) == 0 && !gcFrameNeedsReachableMasks(m.Code[function].BodyBytes, &classifier)
+		isLeaf := false
+		if analysisValid {
+			facts := analysis.Func(function)
+			if uint64(facts.BodyBytes) == uint64(len(m.Code[function].BodyBytes)) {
+				isLeaf = facts.Flags&(wasm.ValidatedFuncHasDirectCall|wasm.ValidatedFuncHasIndirectCall|wasm.ValidatedFuncHasCallRef|wasm.ValidatedFuncHasTailCall) == 0
+			}
+		}
+		plan.Conservative = bodyUsesEH(m.Code[function].BodyBytes, &classifier) ||
+			(v6FastLeaf && len(m.Code[function].BodyBytes) <= 512 && ((isLeaf && len(plan.Locals) <= 8) || len(plan.Locals) <= 2)) ||
+			(len(plan.Locals) == 0 && !gcFrameNeedsReachableMasks(m.Code[function].BodyBytes, &classifier))
 		if plan.Conservative {
 			liveMasks, err = gcFrameConservativeMasks(m.Code[function].BodyBytes, len(plan.Locals), &classifier)
 		} else {
-			liveMasks, err = gcFrameLocalLivenessArenaWithScratch(m.Code[function].BodyBytes, plan.Locals, &classifier, &livenessScratch)
+			liveMasks, err = gcFrameLocalLivenessArenaWithScratch(m.Code[function].BodyBytes, plan.Locals, &classifier, livenessScratch)
 		}
 		if err != nil {
 			return reject("function %d exact local liveness: %v", function, err)
 		}
-		allReferenceLocals := plan.Locals
-		plan.Locals, liveMasks, _, err = gcFrameCompactLiveLocalsArena(plan.Locals, liveMasks)
-		if err != nil {
-			return reject("function %d exact local liveness: %v", function, err)
-		}
-		if len(plan.Locals) != len(allReferenceLocals) {
-			plan.AllReferenceLocals = allReferenceLocals
+		if !plan.Conservative || liveMasks.allocationN+liveMasks.callN == 0 {
+			allReferenceLocals := plan.Locals
+			plan.Locals, liveMasks, _, err = gcFrameCompactLiveLocalsArena(plan.Locals, liveMasks)
+			if err != nil {
+				return reject("function %d exact local liveness: %v", function, err)
+			}
+			if len(plan.Locals) != len(allReferenceLocals) {
+				plan.AllReferenceLocals = allReferenceLocals
+			}
 		}
 		if uint64(safepointBase)+uint64(liveMasks.allocationN) > uint64(shared.GCSafepointIDMax) {
 			return reject("function %d exceeds the dense safepoint ID bound", function)

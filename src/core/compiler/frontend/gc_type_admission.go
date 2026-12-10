@@ -14,22 +14,24 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-func (p supportPass) validateAggregateType(comp wasm.CompType, ctx string, group int) error {
+func (p supportPass) validateAggregateType(comp wasm.CompType, typeIndex, group int) error {
 	switch comp.Kind {
 	case wasm.CompStruct:
 		for fi := range comp.Fields {
 			storage := comp.Fields[fi].Storage()
 			if !storage.Packed() {
-				if err := p.aggregateStorageType(storage.Val(), fmt.Sprintf("%s field %d", ctx, fi), group); err != nil {
-					return err
+				v := storage.Val()
+				if !p.aggregateStorageTypeOK(v, group) {
+					return p.aggregateStorageType(v, fmt.Sprintf("type %d field %d", typeIndex, fi), group)
 				}
 			}
 		}
 	case wasm.CompArray:
 		storage := comp.Array.Storage()
 		if !storage.Packed() {
-			if err := p.aggregateStorageType(storage.Val(), ctx+" array element", group); err != nil {
-				return err
+			v := storage.Val()
+			if !p.aggregateStorageTypeOK(v, group) {
+				return p.aggregateStorageType(v, fmt.Sprintf("type %d array element", typeIndex), group)
 			}
 		}
 	}
@@ -42,7 +44,17 @@ func (p supportPass) validateAggregateType(comp wasm.CompType, ctx string, group
 	if p.feat.GCArrayProducts && comp.Kind == wasm.CompArray {
 		return nil
 	}
-	return p.unsupported("gc type", compTypeName(comp.Kind)+" (gc disabled)", ctx)
+	return p.unsupported("gc type", compTypeName(comp.Kind)+" (gc disabled)", fmt.Sprintf("type %d", typeIndex))
+}
+
+func (p supportPass) aggregateStorageTypeOK(v wasm.ValType, group int) bool {
+	if v.Kind() == wasm.ValRef {
+		rt := v.Ref()
+		if p.supportedRecursiveAggregateStorageRef(rt, group) || p.supportedExactAggregateStorageRef(rt) {
+			return true
+		}
+	}
+	return p.supportedValType(v)
 }
 
 func (p supportPass) supportedGCReference(rt wasm.RefType) bool {

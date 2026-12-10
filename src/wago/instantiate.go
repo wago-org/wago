@@ -1924,9 +1924,20 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 	}
 	var gcNativeView *gc.NativeInstanceView
 	if nativeCollectorFrameRootsBuilt && collector != nil && c.needsNativeGCABI() {
-		gcNativeView, err = b.prepareNativeGCView()
-		if err != nil {
-			return nil, err
+		if collector.V6Store() != nil {
+			state := b.collectorBuildState()
+			localTypes := make([]gc.TypeID, len(b.c.Types))
+			for local := range localTypes {
+				if domain, ok := state.typeMap.domain(uint32(local)); ok {
+					localTypes[local] = domain
+				}
+			}
+			gcNativeView = gc.BuildV6NativeInstanceView(collector, &v6ZeroCollectorView, localTypes)
+		} else {
+			gcNativeView, err = b.prepareNativeGCView()
+			if err != nil {
+				return nil, err
+			}
 		}
 		jm.SetGCNativeViewPtr(uintptr(unsafe.Pointer(gcNativeView)))
 	}

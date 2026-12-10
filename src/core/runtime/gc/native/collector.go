@@ -15,13 +15,28 @@ import (
 type Profile uint8
 
 const (
-	// ProfileThroughput uses wago's higher-throughput generational scaffold with
-	// nursery allocation and reusable old/large-object spaces.
+	// ProfileThroughput uses wago's legacy generational collector (retained
+	// temporarily only as a local benchmark baseline).
 	ProfileThroughput Profile = iota
-	// ProfileTiny uses a fixed-size, non-moving heap with compact block metadata
-	// and incremental tri-color mark/sweep for constrained targets.
+	// ProfileTiny uses wago's legacy fixed-block collector (retained
+	// temporarily only as a local benchmark baseline).
 	ProfileTiny
+	// ProfileEpoch selects the v6 EPOCH zero-thread collector: copying nursery,
+	// opt-in ResetEpoch(), incremental Yuasa SATB major GC, inline decay.
+	ProfileEpoch
+	// ProfileImmixGT selects the v6 IMMIX-GT concurrent collector: Engine worker
+	// pool, concurrent Green-Tea SIMD SATB marking, budgeted evacuation.
+	ProfileImmixGT
+	// ProfileSTW selects the v6 Layer-1 STW reference collector (oracle).
+	ProfileSTW
+	// ProfileBumpOnly selects the v6 Layer-0 bump-only stub.
+	ProfileBumpOnly
 )
+
+// IsV6Profile reports whether p selects one of the v6 cage-based collectors.
+func (p Profile) IsV6Profile() bool {
+	return p == ProfileEpoch || p == ProfileImmixGT || p == ProfileSTW || p == ProfileBumpOnly
+}
 
 // AllocatorKind selects the heap allocator family after Config normalization.
 type AllocatorKind uint8
@@ -177,6 +192,7 @@ type Collector struct {
 	majorBlocks    []uint64 // lazy AMD64 full-collection occupancy; one bit per256handles
 	// A validated list-position hint; compaction may move or remove the entry.
 	nativeLargeArrayNurseryIndex int
+	v6                           *v6State
 }
 
 const defaultNursery = 64 << 10
@@ -193,11 +209,21 @@ func NewCollector(config Config, types []TypeDesc) (*Collector, error) {
 		config.ThroughputHeapBytes == 0 && config.LargeObjectBytes == 0 && config.MinorPauseTargetMicros == 0 &&
 		!config.DisableCollection && !config.DisableMovingNursery && !config.CollectEveryAlloc && !config.ForceMajorEveryMinor
 	var err error
+	if config.Profile.IsV6Profile() {
+		explicitNursery := config.NurseryBytes != 0 || config.StressNurseryBytes != 0
+		config, err = normalizeConfig(config)
+		if err != nil {
+			return nil, err
+		}
+		if !explicitNursery {
+			config.NurseryBytes = 0
+		}
+		return newV6Collector(config, types)
+	}
 	config, err = normalizeConfig(config)
 	if err != nil {
 		return nil, err
 	}
-
 	if config.Profile == ProfileTiny {
 		return newTinyCollector(config, types)
 	}
@@ -244,6 +270,11 @@ func NewCollector(config Config, types []TypeDesc) (*Collector, error) {
 // errCollectorClosed. It is idempotent; Stats remains safe for post-close
 // counters, while unchecked root-slot reads return null after slots are released.
 func (c *Collector) Close() {
+	if c.v6 != nil {
+		c.v6Close()
+		c.closed = true
+		return
+	}
 	c.notifyCollectorClosed()
 	c.discardNativeStructHandles()
 	c.discardNativeLargeArrayAllocation()
@@ -287,6 +318,9 @@ func (c *Collector) AddTypes(types []TypeDesc) error {
 	}
 	if len(types) == 0 {
 		return nil
+	}
+	if c.v6 != nil {
+		return c.v6AddTypes(types)
 	}
 	oldCount := len(c.types)
 	combined := append(c.types, types...)
@@ -359,6 +393,9 @@ func (c *Collector) errIfClosed() error {
 // LiveObjects is recomputed from retained handles and is zero once Close releases
 // the handle table.
 func (c *Collector) Stats() Stats {
+	if c.v6 != nil {
+		return c.v6Stats()
+	}
 	s := c.stats
 	if c.nativeStructAlloc.ChunkEnd == 0 {
 		used := min(c.nativeStructAlloc.Cursor, c.nativeStructAlloc.Count, uint32(len(c.nativeStructAlloc.Handles)))

@@ -10,6 +10,7 @@
 package arm64
 
 import (
+	"bytes"
 	"fmt"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
@@ -86,6 +87,16 @@ func BuildExceptionRootMaps(m *wasm.Module) ([]nativeabi.FunctionRootMap, error)
 	// Tag-free modules can still catch foreign exceptions through catch_all_ref.
 	// Scan their bodies so the dedicated GC payload lanes remain rooted.
 	if m == nil {
+		return nil, nil
+	}
+	hasTryTable := false
+	for i := range m.Code {
+		if bytes.IndexByte(m.Code[i].BodyBytes, 0x1f) >= 0 {
+			hasTryTable = true
+			break
+		}
+	}
+	if !hasTryTable {
 		return nil, nil
 	}
 	maps := make([]nativeabi.FunctionRootMap, 0, len(m.Code))

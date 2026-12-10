@@ -1054,6 +1054,11 @@ func (s *referenceStore) acquireGCCollector(ctx context.Context, config gc.Confi
 			s.mu.Unlock()
 			return nil, nil, err
 		}
+		if config.Profile == gc.ProfileThroughput {
+			if p, ok := envGCProfileOverride(); ok {
+				config.Profile = p
+			}
+		}
 		collector, err := gc.NewCollector(config, types)
 		if err != nil {
 			s.mu.Unlock()
