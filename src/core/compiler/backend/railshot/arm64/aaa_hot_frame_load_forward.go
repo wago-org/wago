@@ -74,7 +74,7 @@ func (f *fn) rememberFrameLoad(offset int32, reg Reg) {
 
 func (f *fn) verifyFrameForwardSlot(startPC uint32, source Reg, targetOff int32) bool {
 	start, end := int(startPC), f.a.Len()
-	if end < start || end-start > 64 {
+	if end < start || end-start > 128 {
 		return false
 	}
 	for pc := start; pc < end; pc += 4 {
@@ -84,6 +84,28 @@ func (f *fn) verifyFrameForwardSlot(startPC uint32, source Reg, targetOff int32)
 		}
 	}
 	return true
+}
+
+// liveCacheRegMask returns a soft-avoid mask of registers currently holding
+// basic-block frame-forward or linear-memory load-cache entries, so allocReg
+// avoids immediately clobbering a cached unpinned local when other free GP
+// registers exist.
+func (f *fn) liveCacheRegMask() regMask {
+	var m regMask
+	if f.frameForwardEnd != 0 {
+		m = m.add(f.frameForwardReg)
+	}
+	for i := range f.frameFwdExtra {
+		if f.frameFwdExtra[i].end != 0 {
+			m = m.add(f.frameFwdExtra[i].reg)
+		}
+	}
+	for i := range f.memLoadCache {
+		if f.memLoadCache[i].endPC != 0 {
+			m = m.add(f.memLoadCache[i].reg)
+		}
+	}
+	return m
 }
 
 func (f *fn) frameForwardSource(offset int32) (Reg, bool) {
@@ -169,10 +191,22 @@ func frameForwardWordForOff(w uint32, targetOff int32) (uint32, bool) {
 		}
 		return 0, false
 	}
-	// The only admitted register-offset store has the pinned linear-memory base.
-	// Linear memory cannot alias a native frame. Exclude atomics and writeback.
-	if w&0x3fe00c00 == 0x38200800 && w>>5&31 == uint32(linMemReg) {
-		return 0, true
+	// Register-offset loads/stores (LDR/STR/LDRB/LDRH/LDRSB/LDRSH/LDRSW/FP).
+	// Loads only write Rt (or FP reg); stores are safe when base is linear memory (X26/X16).
+	if w&0x3b200c00 == 0x38200800 {
+		rn := (w >> 5) & 31
+		isFP := w&(1<<26) != 0
+		opc := (w >> 22) & 3
+		if opc != 0 {
+			if isFP {
+				return 0, true
+			}
+			return (uint32(1) << (w & 31)) & 0x7fffffff, true
+		}
+		if rn == uint32(linMemReg) || rn == uint32(X16) {
+			return 0, true
+		}
+		return 0, false
 	}
 	x, ok := guardedIntegerWord(w)
 	return x.writes, ok

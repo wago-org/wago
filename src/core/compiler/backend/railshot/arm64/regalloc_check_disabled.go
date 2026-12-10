@@ -20,7 +20,8 @@ func (*fn) checkTrackMemRef(*elem)     {}
 func (*fn) checkConsumeMemRef(*elem)   {}
 func (*fn) checkZeroExtendMemAddr(Reg) {}
 
-func (*fn) checkBeginFlush([]nodeID) bool        { return false }
+func (*fn) checkBeginFlush([]nodeID) bool              { return false }
+func (*fn) checkBeginFlushMasked([]nodeID, uint64) bool { return false }
 func (*fn) checkEndFlush()                       {}
 func (*fn) checkUse(*elem)                       {}
 func (*fn) checkOccupy(*elem, Reg, bool)         {}

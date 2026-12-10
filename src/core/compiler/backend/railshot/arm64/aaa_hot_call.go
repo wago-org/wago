@@ -330,9 +330,35 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 			deferred = append(deferred, deferredArg{target: intArgRegs[i], root: argRoots[i]})
 		}
 	}
+	var skipBelowMask uint64
+	var preservedBelow [8]storage
 	if p > 0 {
+		if !f.tracksGCFrameRoots() && f.ehTryDepth == 0 {
+			nBelow := d - p
+			if nBelow > len(preservedBelow) {
+				nBelow = len(preservedBelow)
+			}
+			for i := 0; i < nBelow; i++ {
+				br := f.s.node(allRoots[i])
+				if br.elemKind() != ekValue {
+					continue
+				}
+				if br.st.kind == stConst && br.st.typ != mtV128 {
+					skipBelowMask |= uint64(1) << uint(i)
+					preservedBelow[i] = br.st
+					continue
+				}
+				if br.st.kind == stLocalReg && br.st.typ != mtV128 && f.calleeSavedABI {
+					locIdx := int(br.st.aux)
+					if locIdx != resHint && locIdx < len(f.locals) && f.isCalleeSavedLocal(f.locals[locIdx]) {
+						skipBelowMask |= uint64(1) << uint(i)
+						preservedBelow[i] = br.st
+					}
+				}
+			}
+		}
 		f.stats.addCallFlush()
-		f.flushBelow(f.s.node(argRoots[0])) // operands below the args → canonical slots
+		f.flushBelowSkipping(f.s.node(argRoots[0]), skipBelowMask) // operands below the args → canonical slots
 	} else {
 		f.stats.addCallFlush()
 		f.flush()
@@ -399,6 +425,15 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 
 	// Consume the args while preserving v128 slot widths and collector identity.
 	f.setDepthTypesWithGCRoots(belowTypes, belowGCRoots)
+	if skipBelowMask != 0 {
+		i := 0
+		for e := f.s.next(f.s.head); e != f.s.head && i < len(preservedBelow); e = f.s.next(e) {
+			if skipBelowMask&(uint64(1)<<uint(i)) != 0 {
+				e.st = preservedBelow[i]
+			}
+			i++
+		}
+	}
 
 	// No environment passing: linMemReg (linMem) is a whole-module invariant and the
 	// trap cell pointer lives in basedata — the callee inherits both (WARP model).
@@ -425,13 +460,26 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 		f.a.Blr(indirect)
 		returnOffset = uint32(f.a.Len())
 	}
+	f.clearFrameForward()
+	f.clearMemLoadCache()
 
 	// A pin-preserving callee leaves the caller state untouched, so its result can
-	// remain allocator-owned in X0. Calls that reload state still copy it out first
-	// because those reload sequences may use X0 as scratch.
+	// remain allocator-owned in X0. For direct internal calls in STACK_REG mode
+	// with no non-module pinned globals, no post-call reload runs either, so X0/X1
+	// can stay in place. (Indirect calls join a slow path that allocates via gpAlloc.)
+	noPostCallReload := preservesPins
+	if !noPostCallReload && localIdx >= 0 && f.usesCalls {
+		noPostCallReload = true
+		for g, state := range f.globalReg {
+			if globalRegValue(state) != regNone && !f.isModuleGlobal(g) {
+				noPostCallReload = false
+				break
+			}
+		}
+	}
 	resReg := regNone
 	if rN == 1 && resHint < 0 {
-		if preservesPins {
+		if noPostCallReload && !f.pinned.has(X0) && !f.pinnedLocalMask.has(X0) && !f.reserved.has(X0) && f.regUser[X0] == nilNodeID {
 			resReg = X0
 			f.stats.peep("call-result-x0")
 		} else {
@@ -442,7 +490,10 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	}
 	var pairRes [2]Reg
 	if rN == 2 && isIntValType(ft.Results[0]) {
-		if preservesPins {
+		if noPostCallReload && !f.pinned.has(X0) && !f.pinned.has(X1) &&
+			!f.pinnedLocalMask.has(X0) && !f.pinnedLocalMask.has(X1) &&
+			!f.reserved.has(X0) && !f.reserved.has(X1) &&
+			f.regUser[X0] == nilNodeID && f.regUser[X1] == nilNodeID {
 			pairRes = [2]Reg{X0, X1}
 		} else {
 			pairRes[0] = f.allocReg(maskOf(X0, X1))

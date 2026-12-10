@@ -194,10 +194,20 @@ func (f *fn) allocReg(avoid regMask) Reg {
 // instead of failing under extreme pressure.
 func (f *fn) allocRegOrNone(avoid regMask) Reg {
 	block := avoid.union(f.pinned).union(f.pinnedLocalMask).union(f.reserved)
+	softAvoid := f.liveCacheRegMask()
+	fallback := regNone
 	for _, r := range gpAlloc {
 		if f.regUser[r] == nilNodeID && !block.has(r) {
-			return r
+			if !softAvoid.has(r) {
+				return r
+			}
+			if fallback == regNone {
+				fallback = r
+			}
 		}
+	}
+	if fallback != regNone {
+		return fallback
 	}
 	// Regional pins are a cache, not a hard reservation. Under pressure, evict a
 	// non-borrowed cached local before spilling a live operand-stack value.

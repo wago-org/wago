@@ -1153,11 +1153,11 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				// With no call in the body, every backedge preserves that state.
 				f.prepareCallFreeLoopEntry()
 			} else {
-				// Calling loops converge eagerly (all lsStackReg), hoisting any
-				// post-call reload out of the body and avoiding re-spilling
-				// read-only loop-invariant locals on every call iteration.
-				f.reconcileLocals()
-				f.convergeFrameBranchState(&fr) // records the all-lsStackReg target
+				// Calling loops keep callee-saved pins in registers (lsReg) and
+				// demote caller-saved pins to lsMem so backedges never reload
+				// unused or call-clobbered caller-saved locals on every iteration.
+				f.prepareCallingLoopEntry()
+				f.convergeFrameBranchState(&fr)
 			}
 		}
 		f.flush()

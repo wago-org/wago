@@ -110,6 +110,50 @@ func (f *fn) reconcileLocals() {
 	}
 }
 
+// prepareCallingLoopEntry establishes the entry/backedge local-state target for
+// a loop that contains calls. Callee-saved pins (X19..X23, D8..D14) stay in
+// registers (lsReg) across all internal calls and backedges. Caller-saved pins
+// are flushed once if dirty and demoted to lsMem so backedges never eagerly
+// reload caller-saved locals that are unused or clobbered by calls in the loop.
+func (f *fn) prepareCallingLoopEntry() {
+	if f.lazyZero {
+		for x := 0; x < f.nLocals; x++ {
+			if f.locals[x].state == lsConstZero {
+				f.materializeZeroLocal(x, true)
+			}
+		}
+	}
+	if !f.usesCalls || f.pinSlotMask == 0 {
+		return
+	}
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
+		d := f.locals[x]
+		if f.calleeSavedABI && f.isCalleeSavedLocal(d) {
+			if d.state == lsMem {
+				f.loadLocalReg(x, d.reg, d.isFloat)
+			}
+			f.locals[x].state = lsReg
+			continue
+		}
+		if d.isFloat {
+			switch d.state {
+			case lsMem:
+				f.loadLocalReg(x, d.reg, true)
+			case lsReg:
+				f.storeLocalReg(x, d.reg, true)
+			}
+			f.locals[x].state = lsStackReg
+			continue
+		}
+		if d.state == lsReg {
+			f.storeLocalReg(x, d.reg, false)
+		}
+		f.locals[x].state = lsMem
+	}
+}
+
 func (f *fn) packFrameEndSite(site int, conditional bool) uint32 {
 	if site < 0 || site >= int(frameEndConditional)-1 {
 		f.setRepresentationLimit(functionRepresentationFrameEnd)

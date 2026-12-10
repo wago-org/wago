@@ -2708,6 +2708,8 @@ func (f *fn) emitIndirectCallHomeAware(ft *wasm.CompType, homeReg, targetContext
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()           // cross-instance callee may have written shared global cells
 	f.patchBranch26(jdone, f.a.Len()) // fr.jdone is an unconditional B (imm26)
+	f.clearFrameForward()
+	f.clearMemLoadCache()
 
 	f.reloadLocalsForCall()
 	f.derivePinnedGlobals()

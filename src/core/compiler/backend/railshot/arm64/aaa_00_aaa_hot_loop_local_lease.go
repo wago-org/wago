@@ -36,10 +36,11 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 	count := 0
 	depth := 0
 	structured := false
+	hasBackedge := false
 	peek := *r
 	start := peek.Offset()
 	var imm wasm.InstructionImmediate
-	for n := 0; n < 256 && peek.Offset()-start < 1024; n++ {
+	for n := 0; n < 1024 && peek.Offset()-start < 4096; n++ {
 		if f.loopLocalLeaseWork >= loopLocalLeaseWorkLimit {
 			return plan, false
 		}
@@ -48,26 +49,10 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 		if err != nil {
 			return plan, false
 		}
-		// A final conditional self-backedge closes the candidate. Leases may also
-		// publish homes on conditional exits to the parent.
-		if op == 0x0d {
-			label, err := peek.U32()
-			if err != nil {
-				return plan, false
-			}
-			if depth != 0 {
-				continue
-			}
-			if label == 1 {
-				// The immediate enclosing void target gets current homes on its
-				// taken edge. The existing cold-edge path preserves hot residency.
-				if len(f.ctrl) == 0 || f.ctrl[len(f.ctrl)-1].branchArity() != 0 {
-					return plan, false
-				}
-				continue
-			}
-			end, endErr := peek.Byte()
-			if endErr != nil || label != 0 || end != 0x0b || peek.Offset()-start > 1024 {
+		// Closing `end` of the loop body: finalize candidate selection if the
+		// loop actually has a backedge and at least one hot unpinned local.
+		if op == 0x0b && depth == 0 {
+			if !hasBackedge {
 				return plan, false
 			}
 			minimumRefs := uint16(2)
@@ -117,8 +102,9 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 			return plan, plan.count != 0
 		}
 		// Structured, call-free control does not invalidate a lease.
-		// Track nesting so only the outer loop latch closes this candidate; inner
-		// branches continue to use the same local-to-register mapping.
+		// Track nesting so only the outer loop `end` closes this candidate; inner
+		// branches continue to use the same local-to-register mapping and exits
+		// publish homes via publishTemporaryLoopExit.
 		switch op {
 		case 0x02, 0x03, 0x04: // block, loop, if
 			structured = true
@@ -132,20 +118,37 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 				return plan, false
 			}
 			continue
-		case 0x0b: // nested end; the outer end is consumed with its latch above
-			if depth == 0 {
-				return plan, false
-			}
+		case 0x0b: // nested end
 			depth--
 			continue
-		case 0x0c: // br
-			if _, err := peek.U32(); err != nil || depth == 0 {
+		case 0x0c, 0x0d: // br, br_if
+			label, err := peek.U32()
+			if err != nil {
 				return plan, false
+			}
+			if int(label) == depth {
+				hasBackedge = true
+			}
+			continue
+		case 0x0e: // br_table
+			structured = true
+			cnt, err := peek.U32()
+			if err != nil || cnt > 256 {
+				return plan, false
+			}
+			for j := uint32(0); j <= cnt; j++ {
+				label, err := peek.U32()
+				if err != nil {
+					return plan, false
+				}
+				if int(label) == depth {
+					hasBackedge = true
+				}
 			}
 			continue
 		}
 		// Admitted zero-immediate scalar integer & float operations.
-		if op == 0x01 || op == 0x1a || op == 0x1b ||
+		if op == 0x00 || op == 0x01 || op == 0x0f || op == 0x1a || op == 0x1b ||
 			op >= 0x45 && op <= 0xbf ||
 			op >= 0xc0 && op <= 0xc4 {
 			continue
@@ -154,6 +157,10 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 		switch {
 		case op >= 0x20 && op <= 0x22:
 			x, err = peek.U32()
+		case op == 0x23 || op == 0x24: // global.get, global.set
+			_, err = peek.U32()
+		case op == 0x3f: // memory.size
+			_, err = peek.U32()
 		case op == 0x41:
 			_, err = peek.I32()
 		case op == 0x42:
@@ -351,7 +358,9 @@ func (f *fn) finishLoopLocalLease(depth int) {
 	// exits already published these homes through branch convergence.
 	for i := 0; i < int(plan.count); i++ {
 		x, reg, isFloat := int(plan.local[i]), plan.reg[i], plan.isFloat[i]
-		f.storeLocalReg(x, reg, isFloat)
+		if !f.unreachable {
+			f.storeLocalReg(x, reg, isFloat)
+		}
 		f.clearLocalPin(x)
 		f.locals[x].state = lsMem
 	}
