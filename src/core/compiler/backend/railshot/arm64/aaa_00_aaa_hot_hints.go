@@ -49,6 +49,10 @@ func (h funcHints) hasVectorConstCandidates() bool {
 	return h.immediateFreeOps&vectorConstHintMask != 0
 }
 
+func (h funcHints) preservesFP() bool {
+	return h.immediateFreeOps&calleePreservesFPHintMask != 0
+}
+
 func (h funcHints) hasTailTransfer() bool {
 	return h.immediateFreeOps&tailTransferHintMask != 0
 }
@@ -314,6 +318,11 @@ func (s *byteBodyScanner) scanBodyBytesIntoModule(body []byte, localDeclBytes ui
 	}
 	if s.loopIntConstN != 0 || s.loopMemoryBaseN != 0 {
 		s.finishLoopIntConsts()
+	}
+	if !s.usesFP &&
+		!s.h.flags.has(hintUsesBulkMem|hintModuleSIMD|hintHasFloatConst|hintHasNonDirectCall|hintCallsImport|hintModuleEH) &&
+		!s.h.hasTailTransfer() && !s.h.hasStreamingReduction() && !s.h.hasVectorConstCandidates() {
+		s.h.immediateFreeOps |= calleePreservesFPHintMask
 	}
 	return s.h, nil
 }
@@ -749,11 +758,13 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 				}
 			}
 		case 0x43: // f32.const
+			s.usesFP = true
 			s.h.flags.set(hintHasFloatConst)
 			if _, err := s.r.Bytes(4); err != nil {
 				return true, 0, err
 			}
 		case 0x44: // f64.const
+			s.usesFP = true
 			s.h.flags.set(hintHasFloatConst)
 			if _, err := s.r.Bytes(8); err != nil {
 				return true, 0, err
@@ -792,6 +803,9 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 				s.entryPrefix = false
 			}
 		case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0xfc, 0xfd, 0xfe, 0xfb:
+			if op == 0x2a || op == 0x2b || op == 0x38 || op == 0x39 || op >= 0xfb {
+				s.usesFP = true
+			}
 			if op <= 0x3e && s.consumeShortMemoryHints(op, prevOp, prevIndex, loopDepth) {
 				break
 			}
@@ -808,6 +822,9 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 		case 0x0a: // throw_ref
 			s.h.flags.set(hintModuleEH)
 		default:
+			if op >= 0x5b && op <= 0x66 || op >= 0x8b && op <= 0xbf {
+				s.usesFP = true
+			}
 			if _, ok := wasm.ImmediateFreeInstructionKind(op); ok {
 				if s.h.immediateFreeOpCount() < defaultStackArenaCap {
 					s.h.immediateFreeOps++

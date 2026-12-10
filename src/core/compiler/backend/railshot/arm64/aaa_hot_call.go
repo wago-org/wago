@@ -340,7 +340,14 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	// resolve all aliases. Lazy reload on the next read — WARP's STACK_REG model.
 	if !preservesPins {
 		f.discardDeadTerminalCallLocals()
-		f.spillLocalsForCall()
+		if localIdx >= 0 && f.directCalleePreservesFP(localIdx) {
+			// Callee uses no V8..V31 registers (at most V0..V7 in integer NEON loops).
+			// Spill/invalidate only GP pins and V0..V7; preserve all V8..V31 FP pins.
+			f.spillLocalsForClobbers(^regMask(0), regMask(0xff))
+			f.stats.peep("call-preserve-fp-pins")
+		} else {
+			f.spillLocalsForCall()
+		}
 	}
 
 	// Unpin the owned source registers, then resolve the parallel move into targets.
@@ -516,15 +523,31 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 // directCalleePreservesPins returns the module-precomputed leaf classification
 // for one direct target. This is compile-time only; execution stays a plain BL.
 func (f *fn) directCalleePreservesPins(localIdx int) bool {
-	// A catch needs current local homes. The leaf proof also reserves only GP
-	// pins: even an integer-signature leaf may use FP or SIMD scratch registers.
-	if f.ehTryDepth != 0 || f.fpinnedLocalMask != 0 {
+	if f.ehTryDepth != 0 {
 		return false
 	}
 	if localIdx < 0 || localIdx >= len(f.calleeHints) {
 		return false
 	}
-	return f.calleeHints[localIdx].flags.has(hintPreservesCallerPins)
+	if !f.calleeHints[localIdx].flags.has(hintPreservesCallerPins) {
+		return false
+	}
+	if f.fpinnedLocalMask == 0 {
+		return true
+	}
+	return f.fpinnedLocalMask&regMask(0xff) == 0 && f.calleeHints[localIdx].preservesFP()
+}
+
+// directCalleePreservesFP reports whether calling localIdx preserves V8..V31
+// (no FP/SIMD ops in the callee or its transitive direct callees).
+func (f *fn) directCalleePreservesFP(localIdx int) bool {
+	if f.ehTryDepth != 0 || f.fpinnedLocalMask == 0 {
+		return false
+	}
+	if localIdx < 0 || localIdx >= len(f.calleeHints) {
+		return false
+	}
+	return f.calleeHints[localIdx].preservesFP()
 }
 
 // immutableTableTypeKeyBits returns the shortest little-endian key prefix that

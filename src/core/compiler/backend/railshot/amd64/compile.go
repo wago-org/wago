@@ -4813,6 +4813,9 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 		if f.nLocals > 64 && localHotness(scores[int(local)]) == 0 {
 			break
 		}
+		if hasCall && f.nLocals > 64 && localHotness(scores[int(local)]) < 4 {
+			break
+		}
 		i := int(local)
 		if pinnedFLocalRegs[k] < 12 {
 			f.stats.peep("deep-fp-local-pin") // extended XMM8-10/XMM4-7 pin

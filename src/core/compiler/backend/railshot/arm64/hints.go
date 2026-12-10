@@ -96,6 +96,7 @@ type funcHints struct {
 const (
 	immediateFreeOpCountMask   = uint16(1<<9 - 1)
 	vectorConstHintMask        = uint16(1 << 9)
+	calleePreservesFPHintMask  = uint16(1 << 11)
 	tailTransferHintMask       = uint16(1 << 12)
 	loopI32OneHintMask         = uint16(1 << 13)
 	loopI64OneHintMask         = uint16(1 << 14)
@@ -688,6 +689,7 @@ type byteBodyScanner struct {
 	parallelCalls          []parallelCalleeHints
 	importedFuncs          int
 	entryPrefix            bool
+	usesFP                 bool
 	entrySeen              uint64
 	entryBlockGP           uint64
 	entryBlockTypesReady   bool

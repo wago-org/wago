@@ -1593,6 +1593,7 @@ func computeModuleHintsWithGrowCalls(m *wasm.Module, nGlobals, importedFuncs, wo
 			allHints[i].flags.assign(hintModuleSIMD, moduleSIMD)
 		}
 	}
+	propagateCalleePreservesFP(m, allHints)
 	if buildfeatures.ExceptionHandling != 0 && moduleEH && !storageModuleEH {
 		localScores = compactEHLocalScores(allHints, localScores)
 		localLastGets = nil
@@ -2443,7 +2444,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		loopLocalPinSites = 0
 		f.stats.peep("interval-loop-pins-deferred")
 	}
-	f.assignPinnedLocals(hints.localScore, globalHints, gpPool, hasCall, pinLocals, loopLocalPinSites)
+	f.assignPinnedLocals(hints.localScore, globalHints, gpPool, hasCall, pinLocals, loopLocalPinSites, int(hints.callRelocSiteCount()), hints.flags.has(hintHasLoopCall))
 	if f.intervalControl {
 		f.intervalRegLimit = f.currentIntervalRegLimit()
 	}
@@ -2712,7 +2713,7 @@ func gpPinLimit(reserved regMask) int {
 	return available - minTransientGP
 }
 
-func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint, gpPool []Reg, hasCall, pinLocals bool, loopLocalPinSites uint16) {
+func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint, gpPool []Reg, hasCall, pinLocals bool, loopLocalPinSites uint16, callSites int, hasLoopCall bool) {
 	if cap(f.locals) < f.nLocals {
 		f.locals = make([]localDef, f.nLocals)
 	} else {
@@ -2775,6 +2776,9 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 		// and call-spill traffic for nothing. Zero-score candidates still fill the
 		// base slots so byte-backed decoded bodies keep the first-N fallback.
 		if (k >= len(pinnedLocalRegs) || f.nLocals > 64) && c.score == 0 {
+			break
+		}
+		if hasCall && f.nLocals > 64 && (callSites >= 16 || hasLoopCall) && c.score < 4 {
 			break
 		}
 		// Direct same-instance calls preserve the ordinary STACK_REG contract, but
@@ -2850,6 +2854,10 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 	} else if hasCall && fpPinLimit > 27 {
 		fpPinLimit = 27
 	}
+	callHeavy := hasCall && (callSites >= 16 || hasLoopCall)
+	if callHeavy && fpPinLimit > 16 {
+		fpPinLimit = 16
+	}
 	if !pinLocals {
 		fpPinLimit = 0
 	}
@@ -2869,8 +2877,18 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 	usedFP := 0
 	for k, local := range fc[:fcCount] {
 		i := int(local)
-		if (deepV128Pins || f.nLocals > 64) && localHotness(scores[i]) == 0 {
+		hot := localHotness(scores[i])
+		if (deepV128Pins || f.nLocals > 64) && hot == 0 {
 			break
+		}
+		if callHeavy {
+			minScore := uint32(4)
+			if k >= 8 && (hasLoopCall || f.nLocals > 64) {
+				minScore = loopMin
+			}
+			if hot < minScore {
+				break
+			}
 		}
 		f.setLocalPin(i, pinnedFLocalRegs[k], true)
 		f.stats.addPinnedLocal()
