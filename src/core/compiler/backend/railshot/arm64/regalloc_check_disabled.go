@@ -20,16 +20,16 @@ func (*fn) checkTrackMemRef(*elem)     {}
 func (*fn) checkConsumeMemRef(*elem)   {}
 func (*fn) checkZeroExtendMemAddr(Reg) {}
 
-func (*fn) checkBeginFlush([]nodeID) bool              { return false }
+func (*fn) checkBeginFlush([]nodeID) bool               { return false }
 func (*fn) checkBeginFlushMasked([]nodeID, uint64) bool { return false }
-func (*fn) checkEndFlush()                       {}
-func (*fn) checkUse(*elem)                       {}
-func (*fn) checkOccupy(*elem, Reg, bool)         {}
-func (*fn) checkBeginSlots(int, int, int) func() { return nil }
-func (*fn) checkImmutable(Reg, bool, int)        {}
-func (*fn) checkCallClobber()                    {}
-func (*fn) checkCallClobberPreservingPins()      {}
-func checkSize(machineType) int                  { return 0 }
+func (*fn) checkEndFlush()                              {}
+func (*fn) checkUse(*elem)                              {}
+func (*fn) checkOccupy(*elem, Reg, bool)                {}
+func (*fn) checkBeginSlots(int, int, int) func()        { return nil }
+func (*fn) checkImmutable(Reg, bool, int)               {}
+func (*fn) checkCallClobber()                           {}
+func (*fn) checkCallClobberPreservingPins()             {}
+func checkSize(machineType) int                         { return 0 }
 
 func (*fn) checkBeginRegMoves([]regMove, bool) func() { return nil }
 
