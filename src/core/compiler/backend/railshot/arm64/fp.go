@@ -1255,6 +1255,22 @@ func (f *fn) fload(r *wasm.Reader, f64 bool) error {
 		rangeExtent = f.loadRangeExtent(r, off, size)
 	}
 	ea, eaOwned, borrow, disp, uxtw := f.memAddrMode(off, size, true, rangeExtent, f.guardMode, true)
+	if !eaOwned && borrow < 0 {
+		// Borrowed pinned global: emit float load immediately with zero address copy.
+		out := f.allocFReg(0)
+		if uxtw {
+			f.a.LdrFIdxUXTW(out, linMemReg, ea, disp, f64)
+		} else {
+			f.a.LdrFIdx(out, linMemReg, ea, disp, f64)
+		}
+		typ := mtF32
+		if f64 {
+			typ = mtF64
+		}
+		f.pushFReg(out, typ)
+		f.stats.peep("global-base-direct-load")
+		return nil
+	}
 	st := fmemRefStorage(ea, disp, f64, borrow, aliasLocal)
 	if uxtw {
 		st = st.withMemUXTW()

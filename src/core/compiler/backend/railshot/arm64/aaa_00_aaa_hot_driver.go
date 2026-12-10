@@ -844,6 +844,24 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 	}
 	pr, isFloat, pinned := f.pinReg(x)
 	if pinned && !isFloat {
+		if f.localType[x] == mtI32 && f.canonicalI32Local(x) &&
+			e.elemKind() == ekValue && (e.st.kind == stLocalReg || e.st.kind == stReg || e.st.kind == stGlobReg) {
+			src := e.st.reg
+			if src != pr || !assignedFacts.has(factUpper32Zero) {
+				f.a.MovReg32(pr, src) // single instruction: copy + zero-extend upper 32 bits
+				f.stats.peep("local-i32-mov32")
+			}
+			if e.st.kind == stReg && src != pr {
+				f.release(src)
+			}
+			f.markLocalDirty(x)
+			if tee {
+				f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: uint32(x)})
+			} else {
+				f.erase(e)
+			}
+			return
+		}
 		// Register-pinned local: compute/load directly into the local's register.
 		// condenseInto may temporarily mark pr as an owned result for deferred
 		// expressions; clear that ownership because pinned-local registers are not
