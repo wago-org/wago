@@ -12,7 +12,9 @@
 package gc
 
 import (
+	"os"
 	"runtime"
+	"strconv"
 	"time"
 	"unsafe"
 
@@ -171,6 +173,13 @@ func (c Config) Normalize() Config {
 	}
 	if c.DecayWindow <= 0 {
 		c.DecayWindow = cage.DefaultDecayWindow
+	}
+	if c.WorkerCount <= 0 {
+		if env := os.Getenv("WAGO_GC_WORKERS"); env != "" {
+			if n, err := strconv.Atoi(env); err == nil && n > 0 {
+				c.WorkerCount = n
+			}
+		}
 	}
 	if c.WorkerCount <= 0 {
 		n := runtime.GOMAXPROCS(0) / 4

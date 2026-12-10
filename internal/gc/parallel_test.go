@@ -19,10 +19,10 @@ import (
 // buildParallelGraph builds a balanced fan-out graph of `trees` roots, each a
 // binary tree of depth `depth`, promoted into tenured space so major GC has
 // plenty of pointer-bearing blocks to mark and sweep in parallel.
-func buildParallelGraph(tb testing.TB, workers, trees, depth int) (*Engine, *Store, *types.WasmRef) {
+func buildParallelGraphMode(tb testing.TB, mode CollectorMode, workers, trees, depth int) (*Engine, *Store, *types.WasmRef) {
 	tb.Helper()
 	cfg := Config{
-		Mode:        ModeDredge,
+		Mode:        mode,
 		WorkerCount: workers,
 	}
 	eng, err := NewEngine(cfg)
@@ -104,6 +104,10 @@ func buildParallelGraph(tb testing.TB, workers, trees, depth int) (*Engine, *Sto
 	return eng, st, rootsArr
 }
 
+func buildParallelGraph(tb testing.TB, workers, trees, depth int) (*Engine, *Store, *types.WasmRef) {
+	return buildParallelGraphMode(tb, ModeDredge, workers, trees, depth)
+}
+
 func TestDredgeParallelMarkAndSweepCorrectness(t *testing.T) {
 	for _, workers := range []int{1, 2, 4, 8} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
@@ -127,10 +131,23 @@ func TestDredgeParallelMarkAndSweepCorrectness(t *testing.T) {
 	}
 }
 
-// BenchmarkDredgeParallelSingleStoreScaling measures single-Store DREDGE major
-// GC cycle time (concurrent Green-Tea parallel mark + parallel sweep) as
-// WorkerCount increases from 1 -> 2 -> 4 -> 8 -> 16 on a ~12 MiB retained object graph.
+// BenchmarkDredgeParallelSingleStoreScaling measures single-Store major GC cycle
+// time across SLUICE (0 workers) and DREDGE (1 -> 2 -> 4 -> 8 -> 16 workers)
+// on a ~8.4 MiB retained object graph (524,224 live nodes).
 func BenchmarkDredgeParallelSingleStoreScaling(b *testing.B) {
+	b.Run("workers=0_SLUICE", func(b *testing.B) {
+		eng, st, _ := buildParallelGraphMode(b, ModeSluice, 0, 64, 12)
+		defer func() {
+			st.Close()
+			eng.Close()
+		}()
+		st.CollectMajor()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			st.CollectMajor()
+		}
+		b.StopTimer()
+	})
 	for _, workers := range []int{1, 2, 4, 8, 16} {
 		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
 			// 64 trees of depth 12 = 64 * 8,191 = 524,224 live nodes (~8.4 MiB live across ~300 blocks)
