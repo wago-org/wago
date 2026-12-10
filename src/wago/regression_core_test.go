@@ -712,3 +712,139 @@ func assertRegressionTrapCode(t *testing.T, in *wago.Instance, export string, wa
 		t.Fatalf("%s%v trapped with %s, want %s", export, args, trap.Code, want)
 	}
 }
+
+// TestRegressionGlobalCellCacheEvictionUnderStorePressure exercises a call-free
+// function that fills the GP pinned-local pool up to the transient register
+// floor, caches a mutable global cell pointer in f.pinned, and then performs an
+// explicit bounds-checked i64.store whose lowering needs all 4 transient GP
+// registers (value, effective address, end-offset, memory byte length). Before
+// the fix, arm64 failed with:
+// "no GP register available after applying the transient register floor".
+func TestRegressionGlobalCellCacheEvictionUnderStorePressure(t *testing.T) {
+	// Build minimal Wasm module:
+	// (module
+	//   (memory 1)
+	//   (global (mut i32) (i32.const 512))
+	//   (func (export "run") (param i32) (result i64)
+	//     (local i32 x 24)
+	//     ;; Populate globalCellReg cache (not value-pinned since accessed outside loop)
+	//     (global.set 0 (i32.add (global.get 0) (i32.const -64)))
+	//     ;; Computed address + computed i64 value -> i64.store offset=269 (needs 4 transient GPs)
+	//     (i64.store offset=269
+	//       (i32.add (global.get 0) (i32.const 19))
+	//       (i64.xor (i64.const 0x1122334455667788) (i64.const 0x0102030405060708)))
+	//     ;; Touch all 24 i32 locals inside a loop so assignPinnedLocals fills gpPinLimit (19 GP pins)
+	//     (loop
+	//       (local.set 1..24 ...)
+	//       (br_if 0 (local.tee 0 (i32.sub (local.get 0) (i32.const 1))))
+	//     )
+	//     ;; Re-read global 0 (verifies globalCellReg re-derives cleanly after eviction)
+	//     ;; and return loaded i64 + i64(global.get 0)
+	//     (i64.add
+	//       (i64.load offset=269 (i32.add (global.get 0) (i32.const 19)))
+	//       (i64.extend_i32_u (global.get 0)))
+	//   )
+	// )
+	sleb64 := func(v int64) []byte {
+		var out []byte
+		for {
+			b := byte(v & 0x7f)
+			v >>= 7
+			if (v == 0 && b&0x40 == 0) || (v == -1 && b&0x40 != 0) {
+				out = append(out, b)
+				return out
+			}
+			out = append(out, b|0x80)
+		}
+	}
+
+	var body []byte
+	// 1 local decl run: 24 x i32 (locals 1..24; param 0 is i32)
+	body = append(body, 0x01, 24, 0x7f)
+	// global.set 0 (i32.add (global.get 0) (i32.const -64))
+	body = append(body, 0x23, 0x00, 0x41, 0x40, 0x6a, 0x24, 0x00)
+	// addr = i32.add (global.get 0) (i32.const 19)
+	body = append(body, 0x23, 0x00, 0x41, 19, 0x6a)
+	// val = i64.xor (i64.const 0x1122334455667788) (i64.const 0x0102030405060708)
+	body = append(body, 0x42)
+	body = append(body, sleb64(0x1122334455667788)...)
+	body = append(body, 0x42)
+	body = append(body, sleb64(0x0102030405060708)...)
+	body = append(body, 0x85) // i64.xor
+	// i64.store align=3 offset=269 (0x8d 0x02)
+	body = append(body, 0x37, 0x03, 0x8d, 0x02)
+	// loop touching all 24 i32 locals so they get hotness scores > 0
+	body = append(body, 0x03, 0x40) // loop void
+	for l := byte(1); l <= 24; l++ {
+		// local.set l (i32.add (local.get l) (i32.const 1))
+		body = append(body, 0x20, l, 0x41, 0x01, 0x6a, 0x21, l)
+	}
+	// local.tee 0 (i32.sub (local.get 0) (i32.const 1)); br_if 0
+	body = append(body, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00)
+	body = append(body, 0x0b) // end loop
+	// i64.load align=3 offset=269 (i32.add (global.get 0) (i32.const 19))
+	body = append(body, 0x23, 0x00, 0x41, 19, 0x6a, 0x29, 0x03, 0x8d, 0x02)
+	// i64.extend_i32_u (global.get 0)
+	body = append(body, 0x23, 0x00, 0xad)
+	// i64.add
+	body = append(body, 0x7c)
+	body = append(body, 0x0b) // end func
+
+	uleb := func(n int) []byte {
+		var out []byte
+		for {
+			b := byte(n & 0x7f)
+			n >>= 7
+			if n != 0 {
+				b |= 0x80
+			}
+			out = append(out, b)
+			if n == 0 {
+				break
+			}
+		}
+		return out
+	}
+	section := func(id byte, payload []byte) []byte {
+		out := []byte{id}
+		out = append(out, uleb(len(payload))...)
+		return append(out, payload...)
+	}
+
+	var mod []byte
+	mod = append(mod, 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
+	// Type section: 1 func (i32) -> (i64)
+	mod = append(mod, section(1, []byte{0x01, 0x60, 0x01, 0x7f, 0x01, 0x7e})...)
+	// Function section: 1 func of type 0
+	mod = append(mod, section(3, []byte{0x01, 0x00})...)
+	// Memory section: 1 memory, min=1 page
+	mod = append(mod, section(5, []byte{0x01, 0x00, 0x01})...)
+	// Global section: 1 mut i32 = 512 (sleb: 0x80, 0x04)
+	mod = append(mod, section(6, []byte{0x01, 0x7f, 0x01, 0x41, 0x80, 0x04, 0x0b})...)
+	// Export section: "run" -> func 0
+	mod = append(mod, section(7, []byte{0x01, 0x03, 'r', 'u', 'n', 0x00, 0x00})...)
+	// Code section: 1 body
+	var codePayload []byte
+	codePayload = append(codePayload, 0x01)
+	codePayload = append(codePayload, uleb(len(body))...)
+	codePayload = append(codePayload, body...)
+	mod = append(mod, section(10, codePayload)...)
+
+	rt := wago.NewRuntime()
+	t.Cleanup(func() { _ = rt.Close() })
+
+	compiled, err := rt.Compile(mod)
+	if err != nil {
+		t.Fatalf("compile failed: %v", err)
+	}
+	t.Cleanup(func() { _ = compiled.Compiled().Close() })
+
+	inst, err := rt.Instantiate(context.Background(), compiled)
+	if err != nil {
+		t.Fatalf("instantiate failed: %v", err)
+	}
+	t.Cleanup(func() { _ = inst.Close() })
+
+	const want uint64 = (0x1122334455667788 ^ 0x0102030405060708) + (512 - 64)
+	assertRegressionResult(t, inst, "run", []uint64{want}, 4)
+}

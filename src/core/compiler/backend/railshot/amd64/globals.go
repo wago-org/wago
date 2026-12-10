@@ -99,12 +99,12 @@ func (f *fn) globalGetIndex(x uint32) error {
 	cell := f.globalCellPtr(x) // cached, pinned — read the value into a separate reg
 	switch {
 	case wasm.EqualValType(gtv, wasm.I64) || gtv.Kind() == wasm.ValRef:
-		dst := f.allocReg(0)
+		dst := f.allocReg(maskOf(cell))
 		f.a.Load64(dst, cell, 0)
 		value := f.pushReg(dst, mtI64)
 		f.setStackGCRoot(value, gcFrameRefType(f.m, gtv))
 	case wasm.EqualValType(gtv, wasm.I32):
-		dst := f.allocReg(0)
+		dst := f.allocReg(maskOf(cell))
 		f.a.Load32(dst, cell, 0) // low half of the 8-byte cell
 		f.pushReg(dst, mtI32)
 	case wasm.EqualValType(gtv, wasm.F32) || wasm.EqualValType(gtv, wasm.F64):
