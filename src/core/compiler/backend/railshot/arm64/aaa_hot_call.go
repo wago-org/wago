@@ -99,7 +99,10 @@ func (f *fn) callOp(r *wasm.Reader) error {
 	// so this is a pure operand-stack/local transform.
 	if !f.inlineTargets.empty() {
 		if t := f.inlineTargets.target(int(idx)); t != nil {
-			if _, ok := f.inlineBase[int(idx)]; ok && (!t.recursive() || f.inlineDepth < recursiveInlineDepth) && !(t.inlineInLoopIsRegressive() && f.inCallSiteLoop()) {
+			if _, ok := f.inlineBase[int(idx)]; ok && (!t.recursive() || f.inlineDepth < recursiveInlineDepth) && !(t.inlineInLoopIsRegressive() && f.inCallSiteLoop()) && (!t.usesExpandedBudget() || f.inlineExpandedBytes+len(t.body) <= inlineMaxCallerGrowthBytes) {
+				if t.usesExpandedBudget() {
+					f.inlineExpandedBytes += len(t.body)
+				}
 				f.consumeGCFrameCallsite()
 				return f.inlineCall(t, r)
 			}

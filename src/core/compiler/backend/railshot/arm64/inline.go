@@ -33,12 +33,19 @@ import (
 // call_indirect / return_call cycles, so the whole class is trivially safe to
 // reason about — an inline of such a body cannot re-enter the inliner.
 
-// inlineMaxBodyBytes is the default encoded-body-size ceiling for ordinary candidates
-// (a proxy for how much code each inline site adds). Tiny helpers retain the
-// measured call-chain win; larger leaves stay as register-ABI calls instead of
-// multiplying lowering work and native bytes at every call site. Tune via
-// WAGO_INLINE_MAXBYTES for controlled experiments.
-const inlineMaxBodyBytes = 16
+// inlineSmallBodyBytes is the tiny-helper ceiling always inlined without
+// consuming the per-caller expanded-inline growth budget.
+const inlineSmallBodyBytes = 16
+
+// inlineMaxBodyBytes is the default encoded-body-size ceiling for ordinary
+// leaf candidates. Helpers larger than inlineSmallBodyBytes are bounded per
+// caller by inlineMaxCallerGrowthBytes so code size and compile time stay
+// tightly controlled. Tune via WAGO_INLINE_MAXBYTES for controlled experiments.
+const inlineMaxBodyBytes = 48
+
+// inlineMaxCallerGrowthBytes caps the total encoded Wasm bytes spliced from
+// expanded (> inlineSmallBodyBytes) leaf helpers into any single caller.
+const inlineMaxCallerGrowthBytes = 512
 
 // inlineCallSeqBytes is a rough per-call-site machine-code cost for the call
 // sequence an inline removes (arg staging + call + result handling). Used only
@@ -83,6 +90,7 @@ type inlineFacts struct {
 	results        int
 	declaredLocals int
 	callSites      int
+	regABIFits     bool // signature fits the register ABI (int, float, or mixed)
 	regABIIntOnly  bool // signature fits the int-only register ABI
 	boundedTuple   bool // small numeric tuple leaf, including structured loops
 }
@@ -197,8 +205,8 @@ func inlineClass(f inlineFacts, policy CodegenPolicy) (bool, string) {
 		// mode register pressure in ways that regressed sqlite/bignum. Leaf-only keeps
 		// the transform to bodies that add no call machinery.
 		return false, fmt.Sprintf("non-leaf (%d call(s))", f.calleeCount)
-	case !f.regABIIntOnly:
-		return false, "signature not int-only reg-ABI"
+	case !f.regABIFits:
+		return false, "signature not reg-ABI"
 	case f.inlineIntegerTuple(policy):
 		return true, ""
 	case f.hasLoop:
@@ -247,7 +255,8 @@ func scanInlineFacts(m *wasm.Module, fn wasm.Func, localIdx, importedFuncs int, 
 	if ft, ok := m.LocalFuncType(localIdx); ok {
 		f.params = len(ft.Params)
 		f.results = len(ft.Results)
-		f.regABIIntOnly = sigFitsRegABI(ft) && sigIsIntOnly(ft)
+		f.regABIFits = sigFitsRegABI(ft)
+		f.regABIIntOnly = f.regABIFits && sigIsIntOnly(ft)
 	}
 	for _, run := range fn.Locals.Runs {
 		f.declaredLocals += int(run.Count)
@@ -463,6 +472,9 @@ func (t *inlineTarget) tailLoop() bool {
 }
 
 func (t *inlineTarget) recursive() bool { return t.params&inlineRecursiveFlag != 0 }
+func (t *inlineTarget) usesExpandedBudget() bool {
+	return len(t.body) > inlineSmallBodyBytes && !t.tupleControl && !t.tailLoop() && !t.recursive()
+}
 func (t *inlineTarget) paramCount() int {
 	return int(t.params &^ (inlineRecursiveFlag | inlineTailLoopFlag))
 }

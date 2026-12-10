@@ -165,7 +165,7 @@ func appendInlineTargetEntry(m *wasm.Module, allHints []funcHints, i int, candid
 		pairLeaf: facts.regABIIntOnly && facts.params <= 4 && facts.results == 2 && facts.declaredLocals == 0 &&
 			facts.calleeCount == 0 && !facts.hasControlFlow && !facts.touchesMem && !facts.touchesGlobal && len(m.Code[i].BodyBytes) <= 16 &&
 			shared.IsStraightLineBlock(wasm.NewReader(m.Code[i].BodyBytes), classifier),
-		tupleControl: (facts.hasLoop || facts.bodyBytes > inlineMaxBytes) && facts.inlineIntegerTuple(policy),
+		tupleControl: (facts.hasLoop || facts.bodyBytes > inlineSmallBodyBytes) && facts.inlineIntegerTuple(policy),
 	})
 	data.slots[i] = uint32(len(data.targets))
 }

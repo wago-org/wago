@@ -460,10 +460,11 @@ type fn struct {
 	// prologue's zeroDeclaredLocals never touches them). localBase is added to every
 	// local index while a splice runs, remapping the callee's locals onto that base;
 	// it is 0 outside a splice.
-	inlineTargets inlineTargetTable
-	inlineBase    map[int]int
-	localBase     int
-	inlineDepth   int
+	inlineTargets       inlineTargetTable
+	inlineBase          map[int]int
+	localBase           int
+	inlineDepth         int
+	inlineExpandedBytes int
 	// Read-only pair splices can read an original caller local directly. The
 	// emitted stack references retain its original index, so setLocal preserves
 	// their get-time values before any subsequent caller mutation.
