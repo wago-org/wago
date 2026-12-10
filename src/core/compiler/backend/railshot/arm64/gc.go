@@ -312,7 +312,7 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 				for range st.Comp.Fields {
 					f.dropValue()
 				}
-				f.pushValue(forward)
+				f.pushForwardedStorage(forward)
 				*r = next
 				f.stats.peep("gc-v6-constructor-get-elide")
 				return nil
@@ -335,8 +335,40 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 		if helper == gcStructAllocOne {
 			f.nativeStructAllocation = typeIndex + 1
 		}
-		if err := f.callGCStructHelper(helper, params, []wasm.ValType{result}); err != nil {
+		fusedSetLocal := -1
+		var fusedSetNext wasm.Reader
+		if f.gcDisableLegacyHandleCast && helper == gcStructAllocOne && !forwardOK {
+			if nextOp, ok := r.Peek(); ok && nextOp == 0x21 {
+				peek := *r
+				_, _ = peek.Byte()
+				if lidx, err := peek.U32(); err == nil && int(lidx) < f.nLocals {
+					if pr, isFloat, ok := f.pinReg(int(lidx)); ok && !isFloat &&
+						!maskOf(X14, X16, X17).has(pr) && f.locals[lidx].state != lsStackReg {
+						fusedSetLocal = int(lidx)
+						fusedSetNext = peek
+						f.v6StructSetDstReg = pr
+						f.v6StructSetFused = false
+					}
+				}
+			}
+		}
+		err = f.callGCStructHelper(helper, params, []wasm.ValType{result})
+		fused := f.v6StructSetFused
+		f.v6StructSetDstReg = regNone
+		f.v6StructSetFused = false
+		if err != nil {
 			return err
+		}
+		if fused && fusedSetLocal >= 0 {
+			*r = fusedSetNext
+			f.locals[fusedSetLocal].state = lsReg
+			f.setFactsForLocal(fusedSetLocal, 0)
+			f.v6MarkLocalNullChecked(fusedSetLocal)
+			if f.v6StructBaseLocal == fusedSetLocal+1 {
+				f.v6StructBaseLocal = 0
+			}
+			f.stats.peep("gc-v6-struct-new-local-set-fuse")
+			return nil
 		}
 		if forwardOK {
 			f.dropValue()
@@ -384,7 +416,52 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 		} else if field.Storage().Packed() {
 			return fmt.Errorf("arm64: plain struct.get cannot access a packed field")
 		}
-		if f.v6TryEmitStructGetDirect(typeIndex, fieldIndex, sub, resultType) {
+		fusedGetLocal := -1
+		fusedGetReg := regNone
+		fusedGetTee := false
+		var fusedGetNext wasm.Reader
+		if f.gcDisableLegacyHandleCast {
+			mt := mtOf(resultType)
+			if (mt == mtI32 || mt == mtI64) && f.s.back() != nil {
+				if nextOp, ok := r.Peek(); ok && (nextOp == 0x21 || nextOp == 0x22) {
+					peek := *r
+					_, _ = peek.Byte()
+					if lidx, err := peek.U32(); err == nil && int(lidx) < f.nLocals {
+						if pr, isFloat, ok := f.pinReg(int(lidx)); ok && !isFloat && pr != X15 && !f.v6StackHasLocalBelowTop(lidx) {
+							fusedGetLocal = int(lidx)
+							fusedGetReg = pr
+							fusedGetTee = nextOp == 0x22
+							fusedGetNext = peek
+						}
+					}
+				}
+			}
+		}
+		if f.v6TryEmitStructGetDirect(typeIndex, fieldIndex, sub, resultType, fusedGetReg) {
+			if fusedGetLocal >= 0 {
+				*r = fusedGetNext
+				f.locals[fusedGetLocal].state = lsReg
+				f.invalidateLocalWriteFacts(fusedGetLocal)
+				if mtOf(resultType) == mtI32 {
+					f.setFactsForLocal(fusedGetLocal, factUpper32Zero)
+				}
+				if resultType.Kind() == wasm.ValRef && !resultType.Ref().Nullable() {
+					f.v6MarkLocalNullChecked(fusedGetLocal)
+				}
+				if f.v6StructBaseLocal == fusedGetLocal+1 {
+					f.v6StructBaseLocal = 0
+				}
+				if fusedGetTee {
+					st := storage{kind: stLocalReg, reg: fusedGetReg, typ: mtOf(resultType), aux: uint32(fusedGetLocal)}
+					if mtOf(resultType) == mtI32 {
+						st.setValueFacts(factUpper32Zero)
+					}
+					if f.gcFrameLocal(fusedGetLocal) {
+						st.setGCRoot(true)
+					}
+					f.pushValue(st)
+				}
+			}
 			return nil
 		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
@@ -457,7 +534,7 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		}
 		if forwardOK {
 			f.dropValue()
-			f.pushValue(forward)
+			f.pushForwardedStorage(forward)
 			*r = next
 			f.stats.peep("gc-array-constructor-get-forward")
 		}
@@ -562,7 +639,52 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		} else if field.Storage().Packed() {
 			return fmt.Errorf("arm64: plain array.get cannot access packed storage")
 		}
-		if f.v6TryEmitArrayGetDirect(typeIndex, sub, resultType) {
+		fusedArrLocal := -1
+		fusedArrReg := regNone
+		fusedArrTee := false
+		var fusedArrNext wasm.Reader
+		if f.gcDisableLegacyHandleCast {
+			mt := mtOf(resultType)
+			if (mt == mtI32 || mt == mtI64) && f.s.back() != nil {
+				if nextOp, ok := r.Peek(); ok && (nextOp == 0x21 || nextOp == 0x22) {
+					peek := *r
+					_, _ = peek.Byte()
+					if lidx, err := peek.U32(); err == nil && int(lidx) < f.nLocals {
+						if pr, isFloat, ok := f.pinReg(int(lidx)); ok && !isFloat && pr != X15 && !f.v6StackHasLocalBelowTop2(lidx) {
+							fusedArrLocal = int(lidx)
+							fusedArrReg = pr
+							fusedArrTee = nextOp == 0x22
+							fusedArrNext = peek
+						}
+					}
+				}
+			}
+		}
+		if f.v6TryEmitArrayGetDirect(typeIndex, sub, resultType, fusedArrReg) {
+			if fusedArrLocal >= 0 {
+				*r = fusedArrNext
+				f.locals[fusedArrLocal].state = lsReg
+				f.invalidateLocalWriteFacts(fusedArrLocal)
+				if mtOf(resultType) == mtI32 {
+					f.setFactsForLocal(fusedArrLocal, factUpper32Zero)
+				}
+				if resultType.Kind() == wasm.ValRef && !resultType.Ref().Nullable() {
+					f.v6MarkLocalNullChecked(fusedArrLocal)
+				}
+				if f.v6StructBaseLocal == fusedArrLocal+1 {
+					f.v6StructBaseLocal = 0
+				}
+				if fusedArrTee {
+					st := storage{kind: stLocalReg, reg: fusedArrReg, typ: mtOf(resultType), aux: uint32(fusedArrLocal)}
+					if mtOf(resultType) == mtI32 {
+						st.setValueFacts(factUpper32Zero)
+					}
+					if f.gcFrameLocal(fusedArrLocal) {
+						st.setGCRoot(true)
+					}
+					f.pushValue(st)
+				}
+			}
 			return nil
 		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})

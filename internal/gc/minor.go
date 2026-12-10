@@ -85,8 +85,8 @@ func hasAnyMinorDirtyCard(cards []byte) bool {
 
 // minorGC executes Section 5.1. Caller holds s.mu.
 func (s *Store) minorGC() {
-	nurseryEmpty := (len(s.nurseryBlocks) == 0 || (len(s.nurseryBlocks) == 1 && s.Ctx.AllocPtr == cage.BlockPayloadStart(s.nurseryBlocks[0]))) &&
-		(len(s.nurseryNoPtrBlocks) == 0 || (len(s.nurseryNoPtrBlocks) == 1 && s.Ctx.NoPtrAllocPtr == cage.BlockPayloadStart(s.nurseryNoPtrBlocks[0])))
+	nurseryEmpty := (len(s.nurseryBlocks) == 0 && (s.nurserySlabChunks == 0 || s.Ctx.AllocPtr == s.nurserySlabStart)) &&
+		(len(s.nurseryNoPtrBlocks) == 0 && (s.nurseryNoPtrSlabChunks == 0 || s.Ctx.NoPtrAllocPtr == s.nurseryNoPtrSlabStart))
 	if nurseryEmpty {
 		// Still clear dirty flags if any.
 		s.clearMinorCardsAndResetDirty()
@@ -257,11 +257,36 @@ func (s *Store) clearMinorCardsAndResetDirty() {
 // warmPool churn or PublishChunk fences (preserves Invariants 3 & 8).
 func (s *Store) resetNurseryLocked() {
 	var nowNano int64
-	if len(s.nurseryBlocks) > 1 || len(s.nurseryNoPtrBlocks) > 1 {
+	if len(s.nurseryBlocks) > 0 || len(s.nurseryNoPtrBlocks) > 0 {
 		nowNano = time.Now().UnixNano()
 	}
 	pollActive := atomic.LoadUint32(&s.Ctx.Poll) != 0
-	if len(s.nurseryBlocks) > 0 {
+	if s.nurserySlabChunks > 0 {
+		for _, b := range s.nurseryBlocks {
+			s.returnBlockToWarmPool(b, nowNano)
+		}
+		s.nurseryBlocks = s.nurseryBlocks[:0]
+		s.curNursery = nil
+		if s.nurseryWantGrow {
+			s.nurseryWantGrow = false
+			target := uint32(min(32, s.cfg.NurseryBlocks))
+			if target > s.nurserySlabChunks {
+				if start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, target); err == nil {
+					s.Engine.Cage.FreeNurserySlab(s.nurserySlabChunk, s.nurserySlabChunks)
+					s.nurserySlabStart = start
+					s.nurserySlabEnd = end
+					s.nurserySlabChunk = chunk
+					s.nurserySlabChunks = target
+				}
+			}
+		}
+		s.Ctx.AllocPtr = s.nurserySlabStart
+		if pollActive {
+			atomic.StoreUintptr(&s.Ctx.AllocLimit, 0)
+		} else {
+			atomic.StoreUintptr(&s.Ctx.AllocLimit, s.nurserySlabEnd)
+		}
+	} else if len(s.nurseryBlocks) > 0 {
 		for _, b := range s.nurseryBlocks[1:] {
 			s.returnBlockToWarmPool(b, nowNano)
 		}
@@ -279,7 +304,32 @@ func (s *Store) resetNurseryLocked() {
 		s.Ctx.AllocPtr = 0
 		atomic.StoreUintptr(&s.Ctx.AllocLimit, 0)
 	}
-	if len(s.nurseryNoPtrBlocks) > 0 {
+	if s.nurseryNoPtrSlabChunks > 0 {
+		for _, b := range s.nurseryNoPtrBlocks {
+			s.returnBlockToWarmPool(b, nowNano)
+		}
+		s.nurseryNoPtrBlocks = s.nurseryNoPtrBlocks[:0]
+		s.curNurseryNoPtr = nil
+		if s.nurseryNoPtrWantGrow {
+			s.nurseryNoPtrWantGrow = false
+			target := uint32(min(32, s.cfg.NurseryBlocks))
+			if target > s.nurseryNoPtrSlabChunks {
+				if start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, target); err == nil {
+					s.Engine.Cage.FreeNurserySlab(s.nurseryNoPtrSlabChunk, s.nurseryNoPtrSlabChunks)
+					s.nurseryNoPtrSlabStart = start
+					s.nurseryNoPtrSlabEnd = end
+					s.nurseryNoPtrSlabChunk = chunk
+					s.nurseryNoPtrSlabChunks = target
+				}
+			}
+		}
+		s.Ctx.NoPtrAllocPtr = s.nurseryNoPtrSlabStart
+		if pollActive {
+			atomic.StoreUintptr(&s.Ctx.NoPtrLimit, 0)
+		} else {
+			atomic.StoreUintptr(&s.Ctx.NoPtrLimit, s.nurseryNoPtrSlabEnd)
+		}
+	} else if len(s.nurseryNoPtrBlocks) > 0 {
 		for _, b := range s.nurseryNoPtrBlocks[1:] {
 			s.returnBlockToWarmPool(b, nowNano)
 		}
@@ -297,6 +347,30 @@ func (s *Store) resetNurseryLocked() {
 		s.Ctx.NoPtrAllocPtr = 0
 		atomic.StoreUintptr(&s.Ctx.NoPtrLimit, 0)
 	}
+}
+
+// isNurseryEmptyLocked reports whether zero bytes have been allocated in either
+// the pointer-bearing or pointer-free nursery since the last reset.
+func (s *Store) isNurseryEmptyLocked() bool {
+	if s.nurserySlabChunks > 0 {
+		if s.Ctx.AllocPtr != s.nurserySlabStart || len(s.nurseryBlocks) > 0 {
+			return false
+		}
+	} else if len(s.nurseryBlocks) > 1 {
+		return false
+	} else if s.curNursery != nil && s.Ctx.AllocPtr != cage.BlockPayloadStart(s.curNursery) {
+		return false
+	}
+	if s.nurseryNoPtrSlabChunks > 0 {
+		if s.Ctx.NoPtrAllocPtr != s.nurseryNoPtrSlabStart || len(s.nurseryNoPtrBlocks) > 0 {
+			return false
+		}
+	} else if len(s.nurseryNoPtrBlocks) > 1 {
+		return false
+	} else if s.curNurseryNoPtr != nil && s.Ctx.NoPtrAllocPtr != cage.BlockPayloadStart(s.curNurseryNoPtr) {
+		return false
+	}
+	return true
 }
 
 // promoteNurseryObject copies a live nursery object at addr into tenured space,

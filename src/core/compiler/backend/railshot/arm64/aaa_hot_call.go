@@ -122,7 +122,7 @@ func (f *fn) callOp(r *wasm.Reader) error {
 	// int result feeds a pinned local moves X0 straight into the local's
 	// register — no intermediate result register, no separate set lowering.
 	hint := -1
-	if f.opt(optRegABI) && sigFitsRegABI(ft) && sigIsIntOnly(ft) && len(ft.Results) == 1 {
+	if f.opt(optRegABI) && ((sigFitsRegABI(ft) && sigIsIntOnly(ft)) || (f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft) && sigIsV6GPOnly(ft))) && len(ft.Results) == 1 {
 		r2 := *r // peek past the call without committing
 		if b, err := r2.Byte(); err == nil && b == 0x21 {
 			if x, err := r2.U32(); err == nil {
@@ -162,6 +162,7 @@ func (f *fn) callInternal(localIdx int, ft *wasm.CompType, resHint int) error {
 	var recordRoots bool
 	if buildfeatures.GC != 0 {
 		rootOffsets, recordRoots = f.prepareGCFrameCallsite(len(ft.Params))
+		defer func() { f.gcCallDeadRefMask = 0 }()
 	}
 	relocBase := len(f.relocs)
 	finishRoots := func() {
@@ -174,8 +175,8 @@ func (f *fn) callInternal(localIdx int, ft *wasm.CompType, resHint int) error {
 		}
 		f.gcFrameRoots.RecordCallsite(uint32(f.relocs[relocBase].at+4), 0, rootOffsets)
 	}
-	if f.opt(optRegABI) && stagedTailRegisterABI(ft, f.stagedTailDescriptors) {
-		if sigIsIntOnly(ft) {
+	if f.opt(optRegABI) && (stagedTailRegisterABI(ft, f.stagedTailDescriptors) || (f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft))) {
+		if sigIsIntOnly(ft) || (f.gcDisableLegacyHandleCast && sigIsV6GPOnly(ft)) {
 			f.stats.call(callKindRegisterABI)
 			preservesPins := f.directCalleePreservesPins(localIdx)
 			if recordRoots {
@@ -231,15 +232,29 @@ func (f *fn) prepareGCFrameCallsite(paramCount int) ([]uint32, bool) {
 			f.scratchState().tmpGCOffsets = nil
 		}
 	}()
+	f.gcCallDeadRefMask = 0
 	if plan.Conservative {
 		for _, loc := range plan.Locals {
 			offsets = append(offsets, loc.Offset)
 		}
-	} else if !plan.VisitLiveLocals(siteIndex, true, func(root int) {
-		offsets = append(offsets, plan.Locals[root].Offset)
-	}) {
-		plan.Exact = false
-		return nil, false
+	} else {
+		var allRefMask, liveRefMask uint64
+		for _, loc := range plan.Locals {
+			if loc.Index < 64 {
+				allRefMask |= 1 << loc.Index
+			}
+		}
+		if !plan.VisitLiveLocals(siteIndex, true, func(root int) {
+			loc := plan.Locals[root]
+			offsets = append(offsets, loc.Offset)
+			if loc.Index < 64 {
+				liveRefMask |= 1 << loc.Index
+			}
+		}) {
+			plan.Exact = false
+			return nil, false
+		}
+		f.gcCallDeadRefMask = allRefMask &^ liveRefMask
 	}
 	hidden := len(roots) - paramCount
 	slot := 0
@@ -272,6 +287,7 @@ func (f *fn) emitRegisterCall(localIdx int, ft *wasm.CompType, resHint int, pres
 // emitRegisterCallVia emits either a direct internal BL (localIdx >= 0) or an
 // indirect BLR. Explicit operands avoid allocating a closure at every wasm call.
 func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins bool, localIdx int, indirect Reg) uint32 {
+	f.v6StructBaseLocal = 0
 	if indirect != regNone {
 		// Argument staging owns X0-X7, including a target selected under pressure.
 		f.a.MovReg64(X17, indirect)
@@ -316,7 +332,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 		if capture {
 			var reg Reg
 			if f.opt(optBorrowedRegisterArgs) && root.elemKind() == ekValue && root.st.kind == stLocalReg &&
-				(ft.Params[i] == wasm.I32 || ft.Params[i] == wasm.I64) {
+				(ft.Params[i] == wasm.I32 || ft.Params[i] == wasm.I64 || (f.gcDisableLegacyHandleCast && ft.Params[i].Kind() == wasm.ValRef)) {
 				// The local pin is stable through the lower-stack flush and
 				// spillLocalsForCall only stores it. Parallel moves resolve
 				// staging aliases before the callee can clobber this register.
@@ -421,7 +437,8 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	// because those reload sequences may use X0 as scratch.
 	resReg := regNone
 	if rN == 1 && resHint < 0 {
-		if preservesPins {
+		keepX0 := preservesPins || (indirect == regNone && f.usesCalls && len(f.globalReg) == 0 && !f.pinned.has(X0) && !f.pinnedLocalMask.has(X0) && !f.reserved.has(X0) && f.regUser[X0] == nilNodeID)
+		if keepX0 {
 			resReg = X0
 			f.stats.peep("call-result-x0")
 		} else {
@@ -496,7 +513,10 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 
 	if rN == 1 && resHint < 0 {
 		f.pinned = f.pinned.remove(resReg)
-		f.pushReg(resReg, mtOf(ft.Results[0]))
+		e := f.pushReg(resReg, mtOf(ft.Results[0]))
+		if f.tracksGCFrameRoots() && arm64GCFrameRefType(f.m, ft.Results[0]) {
+			e.st.setGCRoot(true)
+		}
 	}
 	if preparedDirectFloatSupported && rN == 2 && isFloatValType(ft.Results[0]) {
 		for i := range 2 {
@@ -632,6 +652,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	var recordRoots bool
 	if buildfeatures.GC != 0 {
 		rootOffsets, recordRoots = f.prepareGCFrameCallsite(len(ft.Params))
+		defer func() { f.gcCallDeadRefMask = 0 }()
 	}
 	relocBase := len(f.relocs)
 	f.canonicalizeTableOperand(idxReg, tableIdx)

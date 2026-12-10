@@ -50,9 +50,11 @@ type Store struct {
 	state           StoreState
 	handshakeCond   *sync.Cond
 	handshakeActive bool
-	nativeHeld      bool // true while native Wasm execution holds s.mu (mutator-only)
-	workerScheduled atomic.Bool
-	closed          atomic.Bool
+	nativeHeld         bool // true while native Wasm execution is active (mutator-only)
+	nativeFastUnlocked bool // true while ModeDredge EnterNative skipped s.mu (no active worker/decay)
+	workerScheduled    atomic.Bool
+	warmPoolLen        atomic.Int32
+	closed             atomic.Bool
 
 	// Host handle tables (Section 3.5). externTab is lazily allocated on first
 	// NewExternVal so cold-start Store RSS stays minimal (~3 KiB/Store).
@@ -65,11 +67,21 @@ type Store struct {
 	segmentRoots []*types.WasmRef // passive ref segment WasmRefs (pretenured, immutable)
 	extraRoots   []RootSource     // Wasm stack walkers / custom root sources
 
-	// Nursery blocks (Kind == ChunkNursery).
-	nurseryBlocks      []*cage.BlockHeader
-	nurseryNoPtrBlocks []*cage.BlockHeader
-	curNursery         *cage.BlockHeader
-	curNurseryNoPtr    *cage.BlockHeader
+	// Nursery blocks (Kind == ChunkNursery) and contiguous nursery slabs.
+	nurseryBlocks          []*cage.BlockHeader
+	nurseryNoPtrBlocks     []*cage.BlockHeader
+	curNursery             *cage.BlockHeader
+	curNurseryNoPtr        *cage.BlockHeader
+	nurserySlabStart       uintptr
+	nurserySlabEnd         uintptr
+	nurserySlabChunk       uint32
+	nurserySlabChunks      uint32
+	nurseryNoPtrSlabStart  uintptr
+	nurseryNoPtrSlabEnd    uintptr
+	nurseryNoPtrSlabChunk  uint32
+	nurseryNoPtrSlabChunks uint32
+	nurseryWantGrow        bool
+	nurseryNoPtrWantGrow   bool
 
 	// Tenured blocks (Kind == ChunkTenured or ChunkTenuredNoPtr).
 	tenuredBlocks      []*cage.BlockHeader
@@ -155,6 +167,7 @@ func newStore(e *Engine, id uint32, cfg Config) *Store {
 		s.handshakeCond = sync.NewCond(&s.mu)
 	}
 	s.Ctx.CageBase = e.Cage.Base()
+	s.Ctx.CardTableBase = e.Cage.Base() - cage.CardTableSize
 	return s
 }
 
@@ -193,23 +206,44 @@ func (s *Store) closeInternal() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := s.Engine.Cage
-	for _, b := range s.nurseryBlocks {
+	if s.nurserySlabChunks > 0 {
+		c.FreeNurserySlab(s.nurserySlabChunk, s.nurserySlabChunks)
+		s.nurserySlabStart, s.nurserySlabEnd = 0, 0
+		s.nurserySlabChunk, s.nurserySlabChunks = 0, 0
+	}
+	if s.nurseryNoPtrSlabChunks > 0 {
+		c.FreeNurserySlab(s.nurseryNoPtrSlabChunk, s.nurseryNoPtrSlabChunks)
+		s.nurseryNoPtrSlabStart, s.nurseryNoPtrSlabEnd = 0, 0
+		s.nurseryNoPtrSlabChunk, s.nurseryNoPtrSlabChunks = 0, 0
+	}
+	decommitted := make(map[*cage.BlockHeader]struct{}, len(s.tenuredBlocks)+len(s.warmPool)+len(s.quarantineEmpty))
+	decommitOnce := func(b *cage.BlockHeader) {
+		if b == nil {
+			return
+		}
+		if _, dup := decommitted[b]; dup {
+			return
+		}
+		decommitted[b] = struct{}{}
 		c.DecommitBlock(b)
+	}
+	for _, b := range s.nurseryBlocks {
+		decommitOnce(b)
 	}
 	for _, b := range s.nurseryNoPtrBlocks {
-		c.DecommitBlock(b)
+		decommitOnce(b)
 	}
 	for _, b := range s.tenuredBlocks {
-		c.DecommitBlock(b)
+		decommitOnce(b)
 	}
 	for _, b := range s.tenuredNoPtrBlocks {
-		c.DecommitBlock(b)
+		decommitOnce(b)
 	}
 	for _, b := range s.warmPool {
-		c.DecommitBlock(b)
+		decommitOnce(b)
 	}
 	for _, b := range s.quarantineEmpty {
-		c.DecommitBlock(b)
+		decommitOnce(b)
 	}
 	for _, l := range s.losList {
 		c.FreeLOS(l)
@@ -221,6 +255,7 @@ func (s *Store) closeInternal() {
 	s.partialBlocks = nil
 	s.partialNoPtrBlocks = nil
 	s.warmPool = nil
+	s.warmPoolLen.Store(0)
 	s.quarantineEmpty = nil
 	s.losList = nil
 }
@@ -239,8 +274,24 @@ func (s *Store) EnterNative() {
 		s.state = StateRunning
 		return
 	}
+	if !s.workerScheduled.Load() && s.warmPoolLen.Load() <= int32(s.cfg.WarmFloorBlocks) {
+		s.state = StateRunning
+		s.nativeHeld = true
+		s.nativeFastUnlocked = true
+		return
+	}
 	s.EnterRunning()
 	s.nativeHeld = true
+	s.nativeFastUnlocked = false
+}
+
+// ensureNativeMuLocked upgrades a lock-free ModeDredge EnterNative() frame to
+// hold s.mu before enabling any background worker or warm-pool decay activity.
+func (s *Store) ensureNativeMuLocked() {
+	if s.nativeFastUnlocked {
+		s.mu.Lock()
+		s.nativeFastUnlocked = false
+	}
 }
 
 // LeaveNative releases Store.mu after a native Wasm invocation exits.
@@ -250,6 +301,11 @@ func (s *Store) LeaveNative() {
 		return
 	}
 	s.nativeHeld = false
+	if s.nativeFastUnlocked {
+		s.nativeFastUnlocked = false
+		s.state = StateIdle
+		return
+	}
 	s.LeaveRunning()
 }
 
@@ -260,12 +316,20 @@ func (s *Store) LeaveNative() {
 // Section 5.2), it performs an O(1) nursery reset before releasing the lock.
 func (s *Store) LeaveNativeCleanBoundary() {
 	if (s.cfg.Mode == ModeSluice || s.cfg.Mode == ModeDredge) && !s.cycleActive {
-		totalNursery := len(s.nurseryBlocks) + len(s.nurseryNoPtrBlocks)
-		if totalNursery > 0 && s.canFastResetEpochLocked() {
+		hasNursery := len(s.nurseryBlocks) > 0 || len(s.nurseryNoPtrBlocks) > 0 || s.nurserySlabChunks > 0 || s.nurseryNoPtrSlabChunks > 0
+		if hasNursery && s.canFastResetEpochLocked() {
 			s.Stats.EpochResetsFast++
-			if len(s.nurseryBlocks) <= 1 && len(s.nurseryNoPtrBlocks) <= 1 {
-				// Fast L1-hot in-place rewind: zero warmPool churn, zero time.Now(),
-				// zero PublishChunk fences, and zero allocNurserySlow traps!
+			if !s.nurseryWantGrow && !s.nurseryNoPtrWantGrow && len(s.nurseryBlocks) == 0 && len(s.nurseryNoPtrBlocks) == 0 {
+				// Fast L1-hot in-place rewind of contiguous nursery slabs: zero
+				// warmPool churn, zero time.Now(), zero PublishChunks fences, and
+				// zero allocNurserySlow traps!
+				if s.nurserySlabChunks > 0 {
+					s.Ctx.AllocPtr = s.nurserySlabStart
+				}
+				if s.nurseryNoPtrSlabChunks > 0 {
+					s.Ctx.NoPtrAllocPtr = s.nurseryNoPtrSlabStart
+				}
+			} else if !s.nurseryWantGrow && !s.nurseryNoPtrWantGrow && len(s.nurseryBlocks) <= 1 && len(s.nurseryNoPtrBlocks) <= 1 && s.nurserySlabChunks == 0 && s.nurseryNoPtrSlabChunks == 0 {
 				if s.curNursery != nil {
 					s.Ctx.AllocPtr = cage.BlockPayloadStart(s.curNursery)
 				}
@@ -353,9 +417,13 @@ func (s *Store) runHandshake(fn func()) {
 	fn()
 	if s.curNursery != nil {
 		atomic.StoreUintptr(&s.Ctx.AllocLimit, cage.BlockEnd(s.curNursery))
+	} else if s.nurserySlabEnd != 0 {
+		atomic.StoreUintptr(&s.Ctx.AllocLimit, s.nurserySlabEnd)
 	}
 	if s.curNurseryNoPtr != nil {
 		atomic.StoreUintptr(&s.Ctx.NoPtrLimit, cage.BlockEnd(s.curNurseryNoPtr))
+	} else if s.nurseryNoPtrSlabEnd != 0 {
+		atomic.StoreUintptr(&s.Ctx.NoPtrLimit, s.nurseryNoPtrSlabEnd)
 	}
 	s.handshakeActive = false
 	atomic.StoreUint32(&s.Ctx.Poll, 0)
@@ -544,6 +612,7 @@ func (s *Store) allocBlockFromWarmOrCage(allocCycle uint64, kind cage.ChunkKind)
 	if n := len(s.warmPool); n > 0 {
 		hdr := s.warmPool[n-1]
 		s.warmPool = s.warmPool[:n-1]
+		s.warmPoolLen.Store(int32(n - 1))
 		idx := hdr.ChunkIdx
 		if kind == cage.ChunkNursery {
 			// Copying nursery chunks never use AllocBits, MarkBits, ScannedBits,
@@ -578,6 +647,10 @@ func (s *Store) returnBlockToWarmPool(hdr *cage.BlockHeader, nowNano int64) {
 	hdr.ScanNext = nil
 	hdr.IdleSince = nowNano
 	s.warmPool = append(s.warmPool, hdr)
+	if len(s.warmPool) > s.cfg.WarmFloorBlocks {
+		s.ensureNativeMuLocked()
+	}
+	s.warmPoolLen.Store(int32(len(s.warmPool)))
 }
 
 // decayWarmPoolLocked decommits idle excess blocks above WarmFloorBlocks whose
@@ -601,10 +674,14 @@ func (s *Store) decayWarmPoolLocked(nowNano int64, maxDecommit int) int {
 		}
 	}
 	s.warmPool = kept
+	s.warmPoolLen.Store(int32(len(kept)))
 	return decommitted
 }
 
 func (s *Store) tryDecayWarmPool(nowNano int64) {
+	if s.warmPoolLen.Load() <= int32(s.cfg.WarmFloorBlocks) {
+		return
+	}
 	if !s.mu.TryLock() {
 		return
 	}
@@ -755,7 +832,7 @@ func (s *Store) allocNurserySlow(size uint32, ptrFree bool) (uintptr, error) {
 		s.decayWarmPoolLocked(time.Now().UnixNano(), 2)
 	}
 	// Check if nursery block limit reached -> trigger Minor GC (unless BumpOnly).
-	totalNursery := len(s.nurseryBlocks) + len(s.nurseryNoPtrBlocks)
+	totalNursery := int(s.nurserySlabChunks) + len(s.nurseryBlocks) + int(s.nurseryNoPtrSlabChunks) + len(s.nurseryNoPtrBlocks)
 	if totalNursery >= s.cfg.NurseryBlocks && s.cfg.Mode != ModeBumpOnly {
 		s.minorGC()
 		if s.cfg.ForceMajorOnMinor {
@@ -763,18 +840,74 @@ func (s *Store) allocNurserySlow(size uint32, ptrFree bool) (uintptr, error) {
 		} else {
 			s.maybeStartMajorCycle(false)
 		}
-		// Fast path: resetNurseryLocked retained 1 empty nursery block per kind.
+		// Fast path: resetNurseryLocked retained the contiguous slab (or 1 empty block).
 		if ptrFree {
-			if s.curNurseryNoPtr != nil && s.Ctx.NoPtrAllocPtr+uintptr(size) <= cage.BlockEnd(s.curNurseryNoPtr) {
+			lim := atomic.LoadUintptr(&s.Ctx.NoPtrLimit)
+			if s.Ctx.NoPtrAllocPtr != 0 && s.Ctx.NoPtrAllocPtr+uintptr(size) <= lim {
 				addr := s.Ctx.NoPtrAllocPtr
 				s.Ctx.NoPtrAllocPtr = addr + uintptr(size)
 				return addr, nil
 			}
 		} else {
-			if s.curNursery != nil && s.Ctx.AllocPtr+uintptr(size) <= cage.BlockEnd(s.curNursery) {
+			lim := atomic.LoadUintptr(&s.Ctx.AllocLimit)
+			if s.Ctx.AllocPtr != 0 && s.Ctx.AllocPtr+uintptr(size) <= lim {
 				addr := s.Ctx.AllocPtr
 				s.Ctx.AllocPtr = addr + uintptr(size)
 				return addr, nil
+			}
+		}
+	}
+	// Claim an initial 2-chunk (64 KiB) contiguous nursery slab for the first
+	// allocation of each kind (demand-paged by OS, zero RSS for untouched pages).
+	// If a Store overflows its 64 KiB slab, mark wantGrow so the next empty
+	// nursery reset promotes it to up to 8 chunks (256 KiB), eliminating slow-path
+	// traps on medium-to-large allocations like mergesort/sliding-window.
+	if s.cfg.Mode != ModeBumpOnly {
+		if ptrFree {
+			if s.nurseryNoPtrSlabChunks == 0 {
+				n := uint32(2)
+				if s.cfg.NurseryBlocks < int(n) {
+					n = uint32(max(1, s.cfg.NurseryBlocks))
+				}
+				start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, n)
+				if err != nil {
+					return 0, err
+				}
+				s.nurseryNoPtrSlabStart = start
+				s.nurseryNoPtrSlabEnd = end
+				s.nurseryNoPtrSlabChunk = chunk
+				s.nurseryNoPtrSlabChunks = n
+				s.curNurseryNoPtr = nil
+				s.Ctx.NoPtrAllocPtr = start + uintptr(size)
+				atomic.StoreUintptr(&s.Ctx.NoPtrLimit, end)
+				return start, nil
+			}
+			maxSlab := uint32(min(32, s.cfg.NurseryBlocks))
+			if s.nurseryNoPtrSlabChunks < maxSlab {
+				s.nurseryNoPtrWantGrow = true
+			}
+		} else {
+			if s.nurserySlabChunks == 0 {
+				n := uint32(2)
+				if s.cfg.NurseryBlocks < int(n) {
+					n = uint32(max(1, s.cfg.NurseryBlocks))
+				}
+				start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, n)
+				if err != nil {
+					return 0, err
+				}
+				s.nurserySlabStart = start
+				s.nurserySlabEnd = end
+				s.nurserySlabChunk = chunk
+				s.nurserySlabChunks = n
+				s.curNursery = nil
+				s.Ctx.AllocPtr = start + uintptr(size)
+				atomic.StoreUintptr(&s.Ctx.AllocLimit, end)
+				return start, nil
+			}
+			maxSlab := uint32(min(32, s.cfg.NurseryBlocks))
+			if s.nurserySlabChunks < maxSlab {
+				s.nurseryWantGrow = true
 			}
 		}
 	}

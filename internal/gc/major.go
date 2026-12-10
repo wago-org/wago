@@ -71,9 +71,10 @@ func (s *Store) maybeStartMajorCycle(force bool) {
 	case ModeSluice:
 		s.startMajorCycleLocked()
 	case ModeDredge:
-		// Mutator already holds s.mu (and just emptied the nursery in minorGC),
+		// Mutator already holds s.mu (or upgrades from lock-free fast path),
 		// so start the major cycle right here without a redundant start handshake
 		// and hand off only concurrent marking + termination + sweep to the worker.
+		s.ensureNativeMuLocked()
 		if s.workerScheduled.CompareAndSwap(false, true) {
 			s.startMajorCycleLocked()
 			s.Engine.enqueueCycleAlreadyScheduled(s)
@@ -89,7 +90,9 @@ func (s *Store) startMajorCycleLocked() {
 	s.finishAllSweepLocked()
 
 	// 2. Run Minor GC so the nursery is 100% empty at snapshot time (Invariant 3).
-	s.minorGC()
+	if !s.isNurseryEmptyLocked() {
+		s.minorGC()
+	}
 
 	// 3. Select EvacCandidates: pre-existing tenured blocks whose current
 	//    OccupiedLines / 240 < threshold, excluding blocks claimed in the

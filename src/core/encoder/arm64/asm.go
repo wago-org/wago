@@ -528,6 +528,12 @@ func (a *Asm) FLdpOffset64(rt, rt2, rn Reg, imm int32) {
 	a.word(0x6D400000 | a.pairImm7(imm) | r(rt2)<<10 | r(rn)<<5 | r(rt))
 }
 
+// StpOffset32 stores wt,wt2 at [rn, #imm] without modifying rn.
+// imm is a BYTE offset, a signed multiple of 4 in [-256, 252].
+func (a *Asm) StpOffset32(rt, rt2, rn Reg, imm int32) {
+	a.word(0x29000000 | uint32((imm/4)&0x7F)<<15 | r(rt2)<<10 | r(rn)<<5 | r(rt))
+}
+
 // LdpOffset32 loads wt,wt2 from [rn, #imm] without modifying rn.
 // imm is a BYTE offset, a signed multiple of 4 in [-256, 252].
 func (a *Asm) LdpOffset32(rt, rt2, rn Reg, imm int32) {

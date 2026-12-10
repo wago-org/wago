@@ -100,7 +100,9 @@ func (f *fn) prepareCallFreeLoopEntry() {
 // follows; the next read recovers lazily. Callers must emit this before a call.
 func (f *fn) spillLocalsForCall() {
 	position, discardDead := f.deadCallLocalPosition()
-	f.spillLocalsForClobbersAt(^regMask(0), ^regMask(0), discardDead, position)
+	deadRefMask := f.gcCallDeadRefMask
+	f.gcCallDeadRefMask = 0
+	f.spillLocalsForClobbersAtWithDeadRef(^regMask(0), ^regMask(0), discardDead, position, deadRefMask)
 }
 
 // Loop-free interval candidates retain exact source offsets for every local's
@@ -114,6 +116,10 @@ func (f *fn) deadCallLocalPosition() (uint32, bool) {
 }
 
 func (f *fn) spillLocalsForClobbersAt(gpClobbers, fpClobbers regMask, discardDead bool, position uint32) {
+	f.spillLocalsForClobbersAtWithDeadRef(gpClobbers, fpClobbers, discardDead, position, 0)
+}
+
+func (f *fn) spillLocalsForClobbersAtWithDeadRef(gpClobbers, fpClobbers regMask, discardDead bool, position uint32, deadRefMask uint64) {
 	if f.pinnedLocalMask&gpClobbers == 0 && f.fpinnedLocalMask&fpClobbers == 0 {
 		return
 	}
@@ -138,7 +144,10 @@ func (f *fn) spillLocalsForClobbersAt(gpClobbers, fpClobbers regMask, discardDea
 		}
 		if f.locals[x].state == lsReg { // dirty: write it back unless no source read remains
 			last := f.intervalLast
-			if discardDead && (last[x] == 0 || last[x] <= position) {
+			v6Dead := f.v6HasLocalLastGet && !f.hasLoop && !f.moduleEH && f.inlineDepth == 0 &&
+				f.wasmPC >= f.tracePCBase && x < 64 &&
+				(f.v6LocalLastGet[x] == 0 || f.v6LocalLastGet[x] <= uint32(f.wasmPC-f.tracePCBase))
+			if (x < 64 && deadRefMask&(1<<uint(x)) != 0) || (discardDead && (last[x] == 0 || last[x] <= position)) || v6Dead {
 				f.stats.peep("dead-call-local-store")
 			} else {
 				f.storeLocalReg(x, reg, isFloat)

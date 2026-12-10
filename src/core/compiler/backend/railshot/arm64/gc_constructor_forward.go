@@ -96,3 +96,14 @@ func (f *fn) constructorSubtypeProof(source, target uint32) bool {
 	required := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: target}), false)
 	return f.m.ReferenceTypeSubtype(actual, required)
 }
+
+func (f *fn) pushForwardedStorage(st storage) {
+	if st.kind == stLocalRef {
+		x := int(st.aux)
+		if reg, _, ok := f.pinReg(x); ok && (f.locals[x].state == lsReg || f.locals[x].state == lsStackReg) {
+			f.pushValue(storage{kind: stLocalReg, typ: st.typ, reg: reg, aux: st.aux})
+			return
+		}
+	}
+	f.pushValue(st)
+}

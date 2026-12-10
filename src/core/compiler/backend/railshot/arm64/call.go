@@ -699,7 +699,12 @@ func (f *fn) returnCallRefType(typeIdx uint32) error {
 	code := f.allocReg(0)
 	f.ld64(code, ref, runtime.TableEntryCodePtrOffset)
 	f.trapIfZero(code, true, true, trapIndirectOOB)
-	f.checkCallType(ref, runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(ref, code))
+	// Per the Wasm typed-function-references / WasmGC spec, call_ref is statically
+	// typed by validation and only traps on null funcref; skip the redundant dynamic
+	// signature-hash check under v6 GC ABI.
+	if !f.gcDisableLegacyHandleCast {
+		f.checkCallType(ref, runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(ref, code))
+	}
 	home := f.allocReg(maskOf(ref, code))
 	f.ld64(home, ref, runtime.TableEntryHomeLinMemOffset)
 	targetContext := f.allocReg(maskOf(ref, code, home))
@@ -1297,6 +1302,10 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 
 	preFlushGCDone := -1
 	preFlushDstReg := X0
+	v6FusedSet := false
+	var savedNullChecked uint64
+	f.v6LastPFCold = false
+	f.v6LastPFFallbackN = 0
 	var savedBelowBuf [8]storage
 	var savedBelowSlotsBuf [8]uint32
 	var savedLocalStatesBuf [64]locState
@@ -1307,17 +1316,34 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 		helperID, _ := shared.DecodeGCDispatch(uint32(importIdx) &^ gcStructDispatchBit)
 		canPreFlush := (nativeStructAllocation != 0 && helperID == gcStructAllocOne && d >= p && p > 1 && p-1 <= 16) ||
 			(nativeStructAllocation != 0 && helperID == gcStructAllocDefault && d >= p && p == 1 && len(ft.Results) == 1) ||
-			(nativeArrayHelper == gcArrayAllocDefault && helperID == gcArrayAllocDefault && d >= p && p == 2 && len(ft.Results) == 1) ||
-			(nativeArrayHelper == gcArrayAllocUniform && helperID == gcArrayAllocUniform && d >= p && p == 3 && len(ft.Results) == 1) ||
+			(nativeArrayHelper == gcArrayAllocDefault && d >= p && p == 2 && len(ft.Results) == 1) ||
+			(nativeArrayHelper == gcArrayAllocUniform && d >= p && p == 3 && len(ft.Results) == 1) ||
 			(helperID == gcStructSet && p == 4 && len(ft.Results) == 0) ||
 			(helperID == gcArraySet && p == 4 && len(ft.Results) == 0) ||
 			(helperID == gcAnyConvertExtern && d >= p && p == 1 && len(ft.Results) == 1)
 		if canPreFlush {
 			pfScratchMask := regMask(1)<<X12 | regMask(1)<<X13 | regMask(1)<<X14 | regMask(1)<<X16 | regMask(1)<<X17
-			if helperID == gcStructAllocOne || helperID == gcStructAllocDefault {
+			if helperID == gcStructAllocOne || helperID == gcStructAllocDefault || nativeArrayHelper == gcArrayAllocDefault || helperID == gcStructSet || helperID == gcArraySet {
 				pfScratchMask = regMask(1)<<X14 | regMask(1)<<X16 | regMask(1)<<X17
 			}
 			belowOK := f.pinnedLocalMask.union(f.reserved)&pfScratchMask == 0
+			if belowOK {
+				// Materialize any deferred expression nodes (e.g. i32.and, i32.shl,
+				// i32.add) or deferred memory loads on the value stack into GP/FP
+				// registers outside pfScratchMask so pre-flush shortcuts don't miss
+				// and fall back to full f.flush() spills.
+				f.pinned = pfScratchMask
+				for i := 0; i < d; i++ {
+					node := f.s.node(roots[i])
+					if node.st.typ.isV128() {
+						continue
+					}
+					if node.elemKind() == ekDeferred || node.st.kind == stMemRef {
+						f.materializeByType(node)
+					}
+				}
+				f.pinned = 0
+			}
 			var belowRegMask regMask
 			for i := 0; i < d-p; i++ {
 				node := f.s.node(roots[i])
@@ -1345,18 +1371,23 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 			}
 			// Pick a result register for struct.new that does not collide with
 			// any stReg value below it or any pinned/reserved register.
-			if belowOK && (helperID == gcStructAllocOne || helperID == gcStructAllocDefault || helperID == gcArrayAllocDefault || helperID == gcArrayAllocUniform || helperID == gcAnyConvertExtern) {
-				blocked := belowRegMask.union(f.pinnedLocalMask).union(f.reserved).union(pfScratchMask)
-				found := false
-				for _, cand := range [...]Reg{X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X12, X13} {
-					if !blocked.has(cand) {
-						preFlushDstReg = cand
-						found = true
-						break
+			if belowOK && (helperID == gcStructAllocOne || helperID == gcStructAllocDefault || nativeArrayHelper == gcArrayAllocDefault || nativeArrayHelper == gcArrayAllocUniform || helperID == gcAnyConvertExtern) {
+				if helperID == gcStructAllocOne && f.v6StructSetDstReg != regNone && d == p && !pfScratchMask.has(f.v6StructSetDstReg) {
+					preFlushDstReg = f.v6StructSetDstReg
+					v6FusedSet = true
+				} else {
+					blocked := belowRegMask.union(f.pinnedLocalMask).union(f.reserved).union(pfScratchMask)
+					found := false
+					for _, cand := range [...]Reg{X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X12, X13} {
+						if !blocked.has(cand) {
+							preFlushDstReg = cand
+							found = true
+							break
+						}
 					}
-				}
-				if !found {
-					belowOK = false
+					if !found {
+						belowOK = false
+					}
 				}
 			}
 			extractPFArg := func(id nodeID) (v6StructPreFlushArg, bool) {
@@ -1381,7 +1412,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 					if st.typ == mtF32 || st.typ == mtF64 {
 						return v6StructPreFlushArg{kind: 5, reg: st.reg}, true
 					}
-					if st.typ != mtI32 && st.typ != mtI64 {
+					if (st.typ != mtI32 && st.typ != mtI64) || pfScratchMask.has(st.reg) {
 						return v6StructPreFlushArg{}, false
 					}
 					return v6StructPreFlushArg{kind: 1, reg: st.reg}, true
@@ -1422,12 +1453,12 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 				}
 			} else if belowOK && helperID == gcStructAllocDefault {
 				preFlushGCDone = f.v6StructAllocDefaultPreFlushShortcut(nativeStructAllocation-1, preFlushDstReg)
-			} else if belowOK && helperID == gcArrayAllocDefault {
+			} else if belowOK && nativeArrayHelper == gcArrayAllocDefault {
 				lenArg, ok1 := extractPFArg(roots[d-2])
 				if ok1 {
 					preFlushGCDone = f.v6ArrayAllocDefaultPreFlushShortcut(nativeArrayType, lenArg, preFlushDstReg)
 				}
-			} else if belowOK && helperID == gcArrayAllocUniform {
+			} else if belowOK && nativeArrayHelper == gcArrayAllocUniform {
 				initArg, ok1 := extractPFArg(roots[d-3])
 				lenArg, ok2 := extractPFArg(roots[d-2])
 				if ok1 && ok2 {
@@ -1454,6 +1485,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 				}
 			}
 			if preFlushGCDone >= 0 {
+				savedNullChecked = f.v6NullCheckedLocalMask
 				nBelow := d - p
 				if nBelow <= len(savedBelowBuf) {
 					savedBelow = savedBelowBuf[:nBelow]
@@ -1500,6 +1532,19 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 		}
 	}
 
+	pfColdActive := preFlushGCDone >= 0 && f.v6LastPFCold
+	var pfMainBuf []byte
+	pfStubOff := 0
+	pfResumePC := 0
+	pfColdRetOff := -1
+	if pfColdActive {
+		pfResumePC = f.a.Len()
+		pfMainBuf = f.a.B
+		f.a.B = f.v6ColdBuf
+		pfStubOff = f.a.Len()
+	}
+
+	f.flushV6HoistedAllocPtr()
 	f.flush() // operands to canonical slot-width slots
 	f.spillLocalsForClobbers(hostGPClobbers, hostFPClobbers)
 	if regallocCheckEnabled {
@@ -1540,7 +1585,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 			gcDone = f.deadStructShortcut(nativeDeadStructType - 1)
 		}
 
-		if nativeArrayHelper != 0 && !wide {
+		if preFlushGCDone < 0 && nativeArrayHelper != 0 && !wide {
 			if f.gcDisableLegacyHandleCast {
 				if nativeArrayHelper == gcArrayAllocDefault || nativeArrayHelper == gcArrayAllocUniform {
 					gcDone = f.v6ArrayAllocShortcut(nativeArrayHelper, nativeArrayType, int(slotOf[d-p]))
@@ -1655,7 +1700,11 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	}
 	f.a.Blr(X16)
 	if recordRoots {
-		f.gcFrameRoots.RecordCallsite(uint32(f.a.Len()), 0, rootOffsets)
+		if pfColdActive {
+			pfColdRetOff = f.a.Len()
+		} else {
+			f.gcFrameRoots.RecordCallsite(uint32(f.a.Len()), 0, rootOffsets)
+		}
 	}
 	restorePreFlushSlow := func() {
 		// Slow-path-only restore before merging with preFlushGCDone:
@@ -1683,8 +1732,11 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 				}
 			}
 		}
+		// 3. Reload loop-hoisted AllocPtr/AllocLimit if active.
+		f.reloadV6HoistedAllocPtr()
 	}
 	restorePreFlushStack := func() {
+		f.v6NullCheckedLocalMask = savedNullChecked
 		f.s.head.prev, f.s.head.next = sentinelNodeID, sentinelNodeID
 		clear(f.regUser[:])
 		clear(f.fregUser[:])
@@ -1706,12 +1758,15 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	}
 	if (v6DirectX0 || preFlushGCDone >= 0) && len(ft.Results) == 1 {
 		// Slow path only: load WasmRef result into dstReg from [ctrl + hcResults].
-		f.ld64(X11, linMemReg, -int32(offCustomCtx))
 		dstReg := X0
 		if preFlushGCDone >= 0 {
 			dstReg = preFlushDstReg
 		}
-		f.syncHostLoad64(dstReg, X11, resultsOffset)
+		fusedPF := v6FusedSet && preFlushGCDone >= 0
+		if !fusedPF {
+			f.ld64(X11, linMemReg, -int32(offCustomCtx))
+			f.syncHostLoad64(dstReg, X11, resultsOffset)
+		}
 		if gcDone >= 0 {
 			f.patchBranch26(gcDone, f.a.Len())
 		}
@@ -1719,10 +1774,29 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 		f.derivePinnedGlobals()
 		if preFlushGCDone >= 0 {
 			restorePreFlushSlow()
-			f.patchBranch26(preFlushGCDone, f.a.Len())
+			if fusedPF {
+				// Load result into pinned local reg AFTER restorePreFlushSlow so the
+				// local reload does not clobber the newly allocated WasmRef.
+				// Use scratch X16 (never X11, which may hold a reloaded pinned local!).
+				f.ld64(X16, linMemReg, -int32(offCustomCtx))
+				f.syncHostLoad64(dstReg, X16, resultsOffset)
+			}
+			if pfColdActive {
+				backBranch := f.a.Branch()
+				f.v6ColdBuf = f.a.B
+				f.a.B = pfMainBuf
+				f.recordV6ColdStub(pfStubOff, backBranch, pfResumePC, recordRoots, pfColdRetOff, rootOffsets)
+			} else {
+				f.patchBranch26(preFlushGCDone, f.a.Len())
+			}
 			restorePreFlushStack()
 		} else {
+			f.reloadV6HoistedAllocPtr()
 			f.setDepthTypesWithGCRoots(belowTypes, belowGCRoots)
+		}
+		if fusedPF {
+			f.v6StructSetFused = true
+			return nil
 		}
 		value := f.pushReg(dstReg, mtOf(ft.Results[0]))
 		value.st.setGCRoot(f.tracksGCFrameRoots() && arm64GCFrameRefType(f.m, ft.Results[0]))
@@ -1741,10 +1815,18 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 		f.reloadLocalsForClobbers(hostGPClobbers, hostFPClobbers)
 		f.derivePinnedGlobals()
 		restorePreFlushSlow()
-		f.patchBranch26(preFlushGCDone, f.a.Len())
+		if pfColdActive {
+			backBranch := f.a.Branch()
+			f.v6ColdBuf = f.a.B
+			f.a.B = pfMainBuf
+			f.recordV6ColdStub(pfStubOff, backBranch, pfResumePC, recordRoots, pfColdRetOff, rootOffsets)
+		} else {
+			f.patchBranch26(preFlushGCDone, f.a.Len())
+		}
 		restorePreFlushStack()
 		return nil
 	}
+	f.reloadV6HoistedAllocPtr()
 	f.setDepthTypesWithGCRoots(belowTypes, belowGCRoots)
 
 	// Publish each result immediately so later loads can spill it to the existing
@@ -2506,6 +2588,7 @@ func (f *fn) canonicalizeFlushSpills(slot int, roots []nodeID) {
 }
 
 func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompType) uint32 {
+	f.v6StructBaseLocal = 0
 	if indirect != regNone {
 		// GP argument staging owns X0-X7. Preserve a descriptor target selected in
 		// that bank before parallel moves and deferred loads overwrite it.
@@ -2730,7 +2813,10 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 		} else {
 			resReg := f.allocReg(maskOf(X0))
 			f.a.MovReg64(resReg, X0)
-			f.pushReg(resReg, rt)
+			e := f.pushReg(resReg, rt)
+			if f.tracksGCFrameRoots() && arm64GCFrameRefType(f.m, ft.Results[0]) {
+				e.st.setGCRoot(true)
+			}
 		}
 	}
 	if mixedPair {
@@ -2853,16 +2939,17 @@ func (f *fn) callRef(r *wasm.Reader) error {
 	code := f.allocReg(0)
 	f.ld64(code, ref, runtime.TableEntryCodePtrOffset)
 	f.trapIfZero(code, true, true, trapIndirectOOB)
-	f.checkCallType(ref, runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(ref, code))
+	// Per the Wasm typed-function-references / WasmGC spec, call_ref is statically
+	// typed by validation and only traps on null funcref; skip the redundant dynamic
+	// signature-hash check under v6 GC ABI.
+	if !f.gcDisableLegacyHandleCast {
+		f.checkCallType(ref, runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(ref, code))
+	}
 	home := f.allocReg(maskOf(ref, code))
 	f.ld64(home, ref, runtime.TableEntryHomeLinMemOffset)
-	targetContext := f.allocReg(maskOf(ref, code, home))
-	f.ld64(targetContext, ref, runtime.FuncRefContextOffset)
-	f.trapIfZero(targetContext, true, true, trapIndirectOOB)
-	f.pinned = f.pinned.remove(ref)
-	f.release(ref)
 
-	if sigFitsRegABI(ft) && sigIsIntOnly(ft) || sigFitsReferenceResultRegABI(ft) {
+	v6RegCall := f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft)
+	if (sigFitsRegABI(ft) && sigIsIntOnly(ft)) || sigFitsReferenceResultRegABI(ft) || v6RegCall {
 		roots := f.rootsBottomToTop()
 		types := make([]machineType, len(roots))
 		var gcRoots []bool
@@ -2873,19 +2960,21 @@ func (f *fn) callRef(r *wasm.Reader) error {
 			root := f.s.node(id)
 			types[i] = rootMachineType(root)
 		}
-		f.pinned = f.pinned.add(code).add(home).add(targetContext)
+		f.pinned = f.pinned.add(code).add(home)
 		f.flush()
 		savedLocals := append([]localDef(nil), f.locals...)
-		kind := f.descriptorEntryKind(home, maskOf(code, home, targetContext))
+		kind := f.descriptorEntryKind(home, maskOf(ref, code, home))
 		f.cmpImm(kind, uint32(abi.FuncRefInternalTagValue), true)
 		wrapper := f.a.Bcond(condNE)
-		f.stripDescriptorHomeTags(home)
-		f.pinned = f.pinned.remove(home)
+		f.pinned = f.pinned.remove(ref).remove(home)
+		f.release(ref)
+		f.release(home)
+		f.release(kind)
 		var returnOffset uint32
-		if sigFitsReferenceResultRegABI(ft) {
-			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
-		} else {
+		if (sigFitsRegABI(ft) && sigIsIntOnly(ft)) || (v6RegCall && sigIsV6GPOnly(ft)) {
 			returnOffset = f.emitRegisterCallVia(ft, -1, false, -1, code)
+		} else {
+			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
 		}
 		if recordRoots {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
@@ -2897,16 +2986,25 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		f.patchBranch19(wrapper, f.a.Len())
 		f.locals = savedLocals
 		f.setDepthTypesWithGCRoots(types, gcRoots)
+		targetContext := f.allocReg(maskOf(ref, code, home, kind))
+		f.ld64(targetContext, ref, runtime.FuncRefContextOffset)
+		f.trapIfZero(targetContext, true, true, trapIndirectOOB)
+		f.release(ref)
 		f.stripDescriptorHomeTags(home)
 		f.validateWrapperDescriptor(kind, home)
 		f.release(kind)
 		f.st64(linMemReg, -int32(offSpillRegion), code)
-		f.pinned = f.pinned.remove(code)
 		f.release(code)
 		f.emitIndirectCallHomeAware(ft, home, targetContext, rootOffsets, recordRoots)
 		f.patchBranch26(done, f.a.Len())
 		return nil
 	}
+
+	targetContext := f.allocReg(maskOf(ref, code, home))
+	f.ld64(targetContext, ref, runtime.FuncRefContextOffset)
+	f.trapIfZero(targetContext, true, true, trapIndirectOOB)
+	f.pinned = f.pinned.remove(ref)
+	f.release(ref)
 
 	kind := f.descriptorEntryKind(home, maskOf(code, home, targetContext))
 	f.stripDescriptorHomeTags(home)

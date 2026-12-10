@@ -564,3 +564,228 @@ func TestV6CompileAndRSSReport(t *testing.T) {
 		inst.Close()
 	}
 }
+
+// buildV6PersistentRetainedHeapModule constructs a WasmGC module representing a
+// persistent/long-running service heap:
+//   - global 0 holds an array<ref null $node> of N slots (live retained working set)
+//   - init(slots, chainLen): populates all slots with chains of chainLen nodes
+//   - churn(slotIdx, replaceCount, chainLen): replaces replaceCount slots with fresh
+//     chains and returns a checksum (forcing continuous Minor + Major GC cycles
+//     over a large live tenured graph where DREDGE's concurrent Green-Tea SIMD
+//     marking & sweeping runs off-thread vs SLUICE's inline mutator-thread marking).
+func buildV6PersistentRetainedHeapModule() []byte {
+	encU32 := func(v uint32) []byte {
+		var out []byte
+		for {
+			b := byte(v & 0x7f)
+			v >>= 7
+			if v != 0 {
+				b |= 0x80
+			}
+			out = append(out, b)
+			if v == 0 {
+				break
+			}
+		}
+		return out
+	}
+	sec := func(id byte, payload []byte) []byte {
+		out := []byte{id}
+		out = append(out, encU32(uint32(len(payload)))...)
+		out = append(out, payload...)
+		return out
+	}
+	// Types:
+	//   0: (struct (field (mut i32)) (field (mut (ref null 0))))
+	//   1: (array (mut (ref null 0)))
+	//   2: (func (param i32 i32) (result i32))          ;; init(slots, chainLen)
+	//   3: (func (param i32 i32 i32) (result i32))      ;; churn(startSlot, replaceCount, chainLen)
+	typeSec := []byte{
+		4,
+		0x5f, 2, 0x7f, 0x01, 0x63, 0x00, 0x01,
+		0x5e, 0x63, 0x00, 0x01,
+		0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+		0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+	}
+	funcSec := []byte{2, 2, 3}
+	globalSec := []byte{
+		1,
+		0x63, 0x01, 0x01, // (mut (ref null 1))
+		0xd0, 0x01, 0x0b, // ref.null 1; end
+	}
+	exportSec := []byte{2}
+	addExp := func(name string, idx byte) {
+		exportSec = append(exportSec, byte(len(name)))
+		exportSec = append(exportSec, name...)
+		exportSec = append(exportSec, 0x00, idx)
+	}
+	addExp("init", 0)
+	addExp("churn", 1)
+
+	// func 0: init(slots:0, chainLen:1) -> i32
+	// locals: arr(2): (ref null 1), i(3): i32, j(4): i32, head(5): (ref null 0)
+	initBody := []byte{
+		3, // 3 local runs
+		1, 0x63, 0x01, // local 2: (ref null 1)
+		2, 0x7f, // local 3, 4: i32
+		1, 0x63, 0x00, // local 5: (ref null 0)
+		// arr = array.new_default 1 (slots)
+		0x20, 0, 0xfb, 7, 1, 0x22, 2, 0x24, 0, // global.set 0
+		// i = 0
+		0x02, 0x40,
+		0x03, 0x40,
+		0x20, 3, 0x20, 0, 0x4e, 0x0d, 1, // br_if 1 (i >= slots)
+		// head = null; j = 0
+		0xd0, 0x00, 0x21, 5,
+		0x41, 0, 0x21, 4,
+		0x02, 0x40,
+		0x03, 0x40,
+		0x20, 4, 0x20, 1, 0x4e, 0x0d, 1, // br_if 1 (j >= chainLen)
+		// head = struct.new 0 (i+j, head)
+		0x20, 3, 0x20, 4, 0x6a, 0x20, 5, 0xfb, 0, 0, 0x21, 5,
+		0x20, 4, 0x41, 1, 0x6a, 0x21, 4,
+		0x0c, 0,
+		0x0b, 0x0b,
+		// array.set 1 (arr, i, head)
+		0x20, 2, 0x20, 3, 0x20, 5, 0xfb, 14, 1,
+		0x20, 3, 0x41, 1, 0x6a, 0x21, 3,
+		0x0c, 0,
+		0x0b, 0x0b,
+		0x20, 0,
+		0x0b,
+	}
+
+	// func 1: churn(startSlot:0, replaceCount:1, chainLen:2) -> i32
+	// locals: arr(3): (ref null 1), len(4): i32, i(5): i32, j(6): i32, idx(7): i32, sum(8): i32, head(9): (ref null 0)
+	churnBody := []byte{
+		3,
+		1, 0x63, 0x01, // local 3: arr
+		5, 0x7f, // locals 4..8: len, i, j, idx, sum
+		1, 0x63, 0x00, // local 9: head
+		// arr = global.get 0; len = array.len arr
+		0x23, 0, 0x22, 3, 0xfb, 15, 0x21, 4,
+		0x02, 0x40,
+		0x03, 0x40,
+		0x20, 5, 0x20, 1, 0x4e, 0x0d, 1, // br_if 1 (i >= replaceCount)
+		// head = null; j = 0
+		0xd0, 0x00, 0x21, 9,
+		0x41, 0, 0x21, 6,
+		0x02, 0x40,
+		0x03, 0x40,
+		0x20, 6, 0x20, 2, 0x4e, 0x0d, 1, // br_if 1 (j >= chainLen)
+		0x20, 0, 0x20, 5, 0x6a, 0x20, 6, 0x6a, 0x20, 9, 0xfb, 0, 0, 0x21, 9,
+		0x20, 6, 0x41, 1, 0x6a, 0x21, 6,
+		0x0c, 0,
+		0x0b, 0x0b,
+		// idx = (startSlot + i) & (len - 1)
+		0x20, 0, 0x20, 5, 0x6a, 0x20, 4, 0x41, 1, 0x6b, 0x71, 0x21, 7,
+		// sum += struct.get 0 0 (array.get 1 arr idx)
+		0x20, 8, 0x20, 3, 0x20, 7, 0xfb, 11, 1, 0xfb, 2, 0, 0, 0x6a, 0x21, 8,
+		// array.set 1 (arr, idx, head)
+		0x20, 3, 0x20, 7, 0x20, 9, 0xfb, 14, 1,
+		0x20, 5, 0x41, 1, 0x6a, 0x21, 5,
+		0x0c, 0,
+		0x0b, 0x0b,
+		0x20, 8,
+		0x0b,
+	}
+
+	codeSec := []byte{2}
+	codeSec = append(codeSec, encU32(uint32(len(initBody)))...)
+	codeSec = append(codeSec, initBody...)
+	codeSec = append(codeSec, encU32(uint32(len(churnBody)))...)
+	codeSec = append(codeSec, churnBody...)
+
+	var mod []byte
+	mod = append(mod, 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
+	mod = append(mod, sec(1, typeSec)...)
+	mod = append(mod, sec(3, funcSec)...)
+	mod = append(mod, sec(6, globalSec)...)
+	mod = append(mod, sec(7, exportSec)...)
+	mod = append(mod, sec(10, codeSec)...)
+	return mod
+}
+
+func BenchmarkV6PersistentRetainedHeap(b *testing.B) {
+	wasmBytes := buildV6PersistentRetainedHeapModule()
+	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences)
+	compiled, err := Compile(cfg, wasmBytes)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer compiled.Close()
+
+	const (
+		slots        = 4096 // 4096 * 16 = 65,536 live objects (~1.05 MiB retained tenured heap)
+		chainLen     = 16
+		replaceCount = 128 // 2,048 new objects (32 KiB churn) per op
+	)
+	for _, tc := range []struct {
+		name    string
+		profile GCProfile
+	}{
+		{"V6_SLUICE", GCProfileSluice},
+		{"V6_DREDGE", GCProfileDredge},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			inst, err := Instantiate(compiled, InstantiateOptions{
+				GC: GCConfig{Profile: tc.profile},
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer inst.Close()
+			if _, err := inst.Invoke("init", uint64(slots), uint64(chainLen)); err != nil {
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := inst.Invoke("churn", uint64((i*replaceCount)&(slots-1)), uint64(replaceCount), uint64(chainLen)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkV6PersistentLargeRetainedHeap(b *testing.B) {
+	wasmBytes := buildV6PersistentRetainedHeapModule()
+	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences)
+	compiled, err := Compile(cfg, wasmBytes)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer compiled.Close()
+
+	const (
+		slots        = 16384 // 16384 * 16 = 262,144 live objects (~4.2 MiB retained tenured heap)
+		chainLen     = 16
+		replaceCount = 128 // 2,048 new objects (32 KiB churn) per op
+	)
+	for _, tc := range []struct {
+		name    string
+		profile GCProfile
+	}{
+		{"V6_SLUICE", GCProfileSluice},
+		{"V6_DREDGE", GCProfileDredge},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			inst, err := Instantiate(compiled, InstantiateOptions{
+				GC: GCConfig{Profile: tc.profile},
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer inst.Close()
+			if _, err := inst.Invoke("init", uint64(slots), uint64(chainLen)); err != nil {
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := inst.Invoke("churn", uint64((i*replaceCount)&(slots-1)), uint64(replaceCount), uint64(chainLen)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

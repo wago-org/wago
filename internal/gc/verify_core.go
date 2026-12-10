@@ -72,6 +72,16 @@ func (s *Store) VerifyHeap(phase string) {
 		chunkIdx := c.AddrToChunk(addr)
 		switch kind {
 		case cage.ChunkNursery, cage.ChunkTenured, cage.ChunkTenuredNoPtr:
+			if kind == cage.ChunkNursery {
+				inSlab := (s.nurserySlabChunks > 0 && chunkIdx >= s.nurserySlabChunk && chunkIdx < s.nurserySlabChunk+s.nurserySlabChunks) ||
+					(s.nurseryNoPtrSlabChunks > 0 && chunkIdx >= s.nurseryNoPtrSlabChunk && chunkIdx < s.nurseryNoPtrSlabChunk+s.nurseryNoPtrSlabChunks)
+				if inSlab {
+					if (addr & (cage.GranuleSize - 1)) != 0 {
+						panic(fmt.Sprintf("gcverify [%s]: ref %#x has misaligned offset in nursery slab chunk %d (%s)", phase, ref, chunkIdx, context))
+					}
+					break
+				}
+			}
 			blk, ok := ownedBlocks[chunkIdx]
 			if !ok {
 				panic(fmt.Sprintf("gcverify [%s]: ref %#x points to unowned block chunk %d kind=%v (%s)", phase, ref, chunkIdx, kind, context))

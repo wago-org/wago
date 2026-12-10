@@ -23,6 +23,8 @@ import (
 //   2: straight-line bounded leaf with zero loops and zero parks (use CallPreparedBounded)
 //   3: pure leaf with a single counted loop bounded by param 0 (use CallPreparedBounded when 0 <= arg0 <= 4096)
 //   4: call-free GC function with non-nested counted loop(s) bounded by param 0 (use CallWithHostBasePrepared bounded=true when 0 <= arg0 <= 4096)
+//   7: call-free GC function with 2-level nested counted loops bounded by param 0 (bounded=true when 0 <= arg0 <= 128)
+//   8: call-free GC function with 3-level nested counted loops bounded by param 0 (bounded=true when 0 <= arg0 <= 32)
 func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 	if m == nil || len(m.Code) == 0 {
 		return nil
@@ -42,6 +44,41 @@ func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 		}
 		return loopFreeState[li] == 1
 	}
+	isTypeLoopFree := func(typeIdx uint32) bool {
+		if imported > 0 {
+			return false
+		}
+		found := false
+		for li, ftIdx := range m.FuncTypes {
+			if ftIdx.Index == typeIdx {
+				found = true
+				if !isLoopFree(li) {
+					return false
+				}
+			}
+		}
+		return found
+	}
+	var countedHelperState [32]int8 // 0=unchecked, 1=depth1 counted, 2=depth2 counted, -1=not
+	isCountedHelper := func(li int) int {
+		if li < 0 || li >= len(m.Code) || li >= len(countedHelperState) {
+			return 0
+		}
+		if countedHelperState[li] == 0 {
+			countedHelperState[li] = -1 // break any mutual recursion
+			k := wasmBodyLeafKind(m.Code[li].BodyBytes, imported, isLoopFree, isTypeLoopFree, nil)
+			switch k {
+			case 2, 3, 4, 5, 6:
+				countedHelperState[li] = 1
+			case 7:
+				countedHelperState[li] = 2
+			}
+		}
+		if countedHelperState[li] > 0 {
+			return int(countedHelperState[li])
+		}
+		return 0
+	}
 	out := make([]uint8, len(m.Code))
 	for i := range m.Exports {
 		if m.Exports[i].Index.Kind != wasm.ExternFunc {
@@ -53,7 +90,7 @@ func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 		}
 		li := int(fidx - imported)
 		if li < len(m.Code) && out[li] == 0 {
-			out[li] = wasmBodyLeafKind(m.Code[li].BodyBytes, imported, isLoopFree)
+			out[li] = wasmBodyLeafKind(m.Code[li].BodyBytes, imported, isLoopFree, isTypeLoopFree, isCountedHelper)
 		}
 	}
 	return out
@@ -229,7 +266,7 @@ func wasmBodyIsLoopCallFree(body []byte) bool {
 	return true
 }
 
-func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool) uint8 {
+func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, isTypeLoopFree func(uint32) bool, isCountedHelper func(int) int) uint8 {
 	if len(body) == 0 {
 		return 0
 	}
@@ -237,17 +274,35 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool) u
 	hasAnyGC := false
 	loopCount := 0
 	countedLoopCount := 0
-	loopDepth := 0
-	nestedLoop := false
-	branchInLoop := 0
-	incLocal := -1
-	incCount := 0
-	backedgeIdx := -1
-	backedgeOK := false
-	topGuardIdx := -1
-	topGuardOK := false
+	type loopTrack struct {
+		relDepth      int
+		branchInLoop  int
+		incLocal      int
+		incCount      int
+		decLocal      int
+		decCount      int
+		aliasTmp      int
+		aliasSrc      int
+		backedgeIdx   int
+		backedgeOK    bool
+		backedgeDec   bool
+		constBound    bool
+		topGuardIdx   int
+		topGuardOK    bool
+		topGuardDec   bool
+		topGuardConst bool
+		topExitIdx    int
+		topExitOK     bool
+		topExitConst  bool
+	}
+	var loops [3]loopTrack
+	nLoops := 0
+	maxNest := 0
+	innerAllConst := true
+	tooDeep := false
 	param0Written := false
 	var negInitMask uint64
+	var boundedLocalMask uint64 = 1 // bit 0 = param0
 	var w0, w1, w2, w3 uint32 // sliding window of last 4 opcodes/imms: (op << 24) | imm
 	i, n := 0, len(body)
 	for i < n {
@@ -256,19 +311,47 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool) u
 		var ok bool
 		var winImm uint32
 		switch op {
-		case 0x10: // direct call: bounded if target is a loop-free, call-free local helper
+		case 0x10: // direct call: bounded if target is loop-free or a top-level counted-loop helper
 			var target uint32
 			if target, i, ok = fastReadU32(body, i); !ok {
 				return 0
 			}
-			if target < imported || isLoopFree == nil || !isLoopFree(int(target-imported)) {
+			if target < imported {
+				return 0
+			}
+			tli := int(target - imported)
+			if isLoopFree != nil && isLoopFree(tli) {
+				// loop-free call-free helper: allowed anywhere
+			} else if nLoops == 0 && isCountedHelper != nil {
+				hd := isCountedHelper(tli)
+				arg0OK := w3 == (0x20<<24|0) || w2 == (0x20<<24|0) ||
+					((w3>>24) == 0x41 && (w3&0x00FFFFFF) <= 128) ||
+					((w2>>24) == 0x41 && (w2&0x00FFFFFF) <= 128)
+				if hd == 0 || !arg0OK {
+					return 0
+				}
+				if hd > maxNest {
+					maxNest = hd
+				}
+			} else {
 				return 0
 			}
 			hasParkingGC = true
 			hasAnyGC = true
 			winImm = target
+		case 0x14: // call_ref: bounded if every function of this type in the module is loop-free & call-free
+			var typeIdx uint32
+			if typeIdx, i, ok = fastReadU32(body, i); !ok {
+				return 0
+			}
+			if isTypeLoopFree == nil || !isTypeLoopFree(typeIdx) {
+				return 0
+			}
+			hasParkingGC = true
+			hasAnyGC = true
+			winImm = typeIdx
 		case 0x06, 0x07, 0x08, 0x09, 0x0A, // throw / try / catch
-			0x11, 0x12, 0x13, 0x14, 0x15, // call_indirect / return_call* / call_ref
+			0x11, 0x12, 0x13, 0x15, // call_indirect / return_call* / return_call_ref
 			0x1F,       // try_table
 			0x25, 0x26, // table.get / table.set
 			0x40,             // memory.grow
@@ -286,7 +369,7 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool) u
 				if i, ok = fastSkipLEB(body, i); !ok {
 					return 0
 				}
-			case 5, 8: // struct.set, array.new_fixed
+			case 5, 8, 9, 10, 16, 19: // struct.set, array.new_fixed/data/elem, array.init_data/elem
 				hasParkingGC = true
 				if i, ok = fastSkipLEB(body, i); !ok {
 					return 0
@@ -325,52 +408,118 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool) u
 						return 0
 					}
 				}
+			case 24, 25: // br_on_cast / br_on_cast_fail
+				hasParkingGC = true
+				if i >= n {
+					return 0
+				}
+				i++ // flags byte
+				var lbl uint32
+				if lbl, i, ok = fastReadU32(body, i); !ok {
+					return 0
+				}
+				if i, ok = fastSkipLEB(body, i); !ok {
+					return 0
+				}
+				if i, ok = fastSkipLEB(body, i); !ok {
+					return 0
+				}
+				for k := 0; k < nLoops; k++ {
+					if int(lbl) == loops[k].relDepth-1 {
+						loops[k].branchInLoop += 2
+					}
+				}
 			default:
 				return 0
 			}
 			winImm = sub
+		case 0xD5, 0xD6: // br_on_null / br_on_non_null
+			var lbl uint32
+			if lbl, i, ok = fastReadU32(body, i); !ok {
+				return 0
+			}
+			for k := 0; k < nLoops; k++ {
+				if int(lbl) == loops[k].relDepth-1 {
+					loops[k].branchInLoop += 2
+				}
+			}
+			winImm = lbl
 		case 0x03: // loop
 			if i, ok = fastSkipLEB(body, i); !ok {
 				return 0
 			}
 			loopCount++
-			if loopDepth > 0 {
-				nestedLoop = true
-			} else {
-				branchInLoop = 0
-				incLocal = -1
-				incCount = 0
-				backedgeIdx = -1
-				backedgeOK = false
-				topGuardIdx = -1
-				topGuardOK = false
+			for k := 0; k < nLoops; k++ {
+				loops[k].relDepth++
 			}
-			loopDepth++
+			if nLoops < len(loops) {
+				loops[nLoops] = loopTrack{
+					relDepth:    1,
+					incLocal:    -1,
+					decLocal:    -1,
+					aliasTmp:    -1,
+					aliasSrc:    -1,
+					backedgeIdx: -1,
+					topGuardIdx: -1,
+					topExitIdx:  -1,
+				}
+				nLoops++
+				if nLoops > maxNest {
+					maxNest = nLoops
+				}
+			} else {
+				tooDeep = true
+			}
 		case 0x02, 0x04: // block / if
 			if i, ok = fastSkipLEB(body, i); !ok {
 				return 0
 			}
-			if op == 0x04 && loopDepth == 1 {
-				w1Bound := w1 == (0x20<<24|0) || ((w1>>24) == 0x41 && (w1&0x00FFFFFF) <= 4096)
-				w0Bound := w0 == (0x20<<24|0) || ((w0>>24) == 0x41 && (w0&0x00FFFFFF) <= 4096)
+			if op == 0x04 && nLoops > 0 && loops[nLoops-1].relDepth == 1 {
+				lt := &loops[nLoops-1]
+				w1Const := (w1>>24) == 0x41 && (w1&0x00800000) == 0 && (w1&0x00FFFFFF) <= 4096
+				w0Const := (w0>>24) == 0x41 && (w0&0x00800000) == 0 && (w0&0x00FFFFFF) <= 4096
+				w1Bound := ((w1>>24) == 0x20 && (w1&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w1&0x00FFFFFF)) != 0) || w1Const
+				w0Bound := ((w0>>24) == 0x20 && (w0&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w0&0x00FFFFFF)) != 0) || w0Const
 				if w1Bound && (w2>>24) == 0x20 && (w3>>24) == 0x4a {
-					topGuardIdx = int(w2 & 0x00FFFFFF)
-					topGuardOK = true
-				} else if w0Bound && (w1>>24) == 0x20 && (w2>>24) == 0x4c && (w3>>24) == 0x45 {
-					topGuardIdx = int(w1 & 0x00FFFFFF)
-					topGuardOK = true
+					lt.topGuardIdx = int(w2 & 0x00FFFFFF)
+					lt.topGuardOK = true
+					lt.topGuardConst = w1Const && (w1&0x00FFFFFF) <= 32
+				} else if w0Bound && (w1>>24) == 0x20 && ((w2>>24) == 0x4c || (w2>>24) == 0x4d) && (w3>>24) == 0x45 {
+					lt.topGuardIdx = int(w1 & 0x00FFFFFF)
+					lt.topGuardOK = true
+					lt.topGuardConst = w0Const && (w0&0x00FFFFFF) <= 32
+				} else if (w0>>24) == 0x20 && (w0&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w0&0x00FFFFFF)) != 0 &&
+					(w1>>24) == 0x41 && (w1&0x00FFFFFF) == 0 && (w2>>24) == 0x4c && (w3>>24) == 0x45 {
+					// !(i <= 0) => i > 0 countdown loop with i initialized to a bounded local
+					lt.topGuardIdx = int(w0 & 0x00FFFFFF)
+					lt.topGuardOK = true
+					lt.topGuardDec = true
+				} else if (w1>>24) == 0x20 && (w1&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w1&0x00FFFFFF)) != 0 &&
+					(w2>>24) == 0x41 && (w2&0x00FFFFFF) == 0 && (w3>>24) == 0x4a {
+					// i > 0 countdown loop
+					lt.topGuardIdx = int(w1 & 0x00FFFFFF)
+					lt.topGuardOK = true
+					lt.topGuardDec = true
 				}
 			}
-			if loopDepth > 0 {
-				loopDepth++
+			for k := 0; k < nLoops; k++ {
+				loops[k].relDepth++
 			}
 		case 0x0b: // end
-			if loopDepth > 0 {
-				loopDepth--
-				if loopDepth == 0 {
-					if branchInLoop == 1 && backedgeOK && incCount == 1 && incLocal == backedgeIdx &&
-						backedgeIdx > 0 && backedgeIdx < 64 && negInitMask&(1<<backedgeIdx) == 0 {
-						countedLoopCount++
+			for k := 0; k < nLoops; k++ {
+				loops[k].relDepth--
+			}
+			if nLoops > 0 && loops[nLoops-1].relDepth == 0 {
+				lt := loops[nLoops-1]
+				nLoops--
+				upOK := !lt.backedgeDec && lt.branchInLoop == 1 && lt.backedgeOK && lt.incCount == 1 && lt.incLocal == lt.backedgeIdx &&
+					lt.backedgeIdx > 0 && lt.backedgeIdx < 64 && negInitMask&(1<<lt.backedgeIdx) == 0
+				downOK := lt.backedgeDec && lt.branchInLoop == 1 && lt.backedgeOK && lt.decCount == 1 && lt.decLocal == lt.backedgeIdx &&
+					lt.backedgeIdx > 0 && lt.backedgeIdx < 64 && boundedLocalMask&(1<<lt.backedgeIdx) != 0
+				if upOK || downOK {
+					countedLoopCount++
+					if nLoops > 0 && !lt.constBound {
+						innerAllConst = false
 					}
 				}
 			}
@@ -379,25 +528,82 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool) u
 			if lbl, i, ok = fastReadU32(body, i); !ok {
 				return 0
 			}
-			if loopDepth > 0 {
-				if loopDepth == 1 && op == 0x0D && lbl == 0 {
-					branchInLoop++
+			if nLoops > 0 {
+				lt := &loops[nLoops-1]
+				if lt.relDepth == 1 && op == 0x0D && lbl == 0 {
+					lt.branchInLoop++
 					cmpOp := byte(w3 >> 24)
-					w1Bound := w1 == (0x20<<24|0) || ((w1>>24) == 0x41 && (w1&0x00FFFFFF) <= 4096)
-					w2Bound := w2 == (0x20<<24|0) || ((w2>>24) == 0x41 && (w2&0x00FFFFFF) <= 4096)
+					w0Const := (w0>>24) == 0x41 && (w0&0x00800000) == 0 && (w0&0x00FFFFFF) <= 4096
+					w1Const := (w1>>24) == 0x41 && (w1&0x00800000) == 0 && (w1&0x00FFFFFF) <= 4096
+					w2Const := (w2>>24) == 0x41 && (w2&0x00800000) == 0 && (w2&0x00FFFFFF) <= 4096
+					w0Bound := ((w0>>24) == 0x20 && (w0&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w0&0x00FFFFFF)) != 0) || w0Const
+					w1Bound := ((w1>>24) == 0x20 && (w1&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w1&0x00FFFFFF)) != 0) || w1Const
+					w2Bound := ((w2>>24) == 0x20 && (w2&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w2&0x00FFFFFF)) != 0) || w2Const
 					if w1Bound && ((w2>>24) == 0x20 || (w2>>24) == 0x22) && (cmpOp == 0x4a || cmpOp == 0x4b || cmpOp == 0x4e) {
-						backedgeIdx = int(w2 & 0x00FFFFFF)
-						backedgeOK = true
+						lt.backedgeIdx = int(w2 & 0x00FFFFFF)
+						lt.backedgeOK = true
+						lt.constBound = w1Const && (w1&0x00FFFFFF) <= 32
 					} else if ((w1>>24) == 0x20 || (w1>>24) == 0x22) && w2Bound && (cmpOp == 0x48 || cmpOp == 0x49 || cmpOp == 0x4c) {
-						backedgeIdx = int(w1 & 0x00FFFFFF)
-						backedgeOK = true
+						lt.backedgeIdx = int(w1 & 0x00FFFFFF)
+						lt.backedgeOK = true
+						lt.constBound = w2Const && (w2&0x00FFFFFF) <= 32
+					} else if w0Bound && ((w1>>24) == 0x20 || (w1>>24) == 0x22) && ((w2>>24) == 0x4c || (w2>>24) == 0x4d) && cmpOp == 0x45 {
+						// Rotated top-tested loop: !(bound <= i) => bound > i
+						lt.backedgeIdx = int(w1 & 0x00FFFFFF)
+						lt.backedgeOK = true
+						lt.constBound = w0Const && (w0&0x00FFFFFF) <= 32
+					} else if ((w0>>24) == 0x20 || (w0>>24) == 0x22) && w1Bound && ((w2>>24) == 0x4e || (w2>>24) == 0x4f) && cmpOp == 0x45 {
+						// Rotated top-tested loop: !(i >= bound) => i < bound
+						lt.backedgeIdx = int(w0 & 0x00FFFFFF)
+						lt.backedgeOK = true
+						lt.constBound = w1Const && (w1&0x00FFFFFF) <= 32
+					} else if ((w0>>24) == 0x20 || (w0>>24) == 0x22) && (w0&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w0&0x00FFFFFF)) != 0 &&
+						(w1>>24) == 0x41 && (w1&0x00FFFFFF) == 0 && (w2>>24) == 0x4c && cmpOp == 0x45 {
+						// Rotated countdown loop: !(i <= 0) => i > 0
+						lt.backedgeIdx = int(w0 & 0x00FFFFFF)
+						lt.backedgeOK = true
+						lt.backedgeDec = true
+					} else if ((w1>>24) == 0x20 || (w1>>24) == 0x22) && (w1&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w1&0x00FFFFFF)) != 0 &&
+						(w2>>24) == 0x41 && (w2&0x00FFFFFF) == 0 && cmpOp == 0x4a {
+						// Countdown loop: i > 0
+						lt.backedgeIdx = int(w1 & 0x00FFFFFF)
+						lt.backedgeOK = true
+						lt.backedgeDec = true
 					}
-				} else if loopDepth == 2 && op == 0x0C && lbl == 1 && topGuardOK {
-					branchInLoop++
-					backedgeIdx = topGuardIdx
-					backedgeOK = true
-				} else if int(lbl) >= loopDepth-1 {
-					branchInLoop += 2
+				} else if lt.relDepth == 1 && op == 0x0D && lbl == 1 && lt.branchInLoop == 0 && !lt.topExitOK {
+					// block { loop { br_if 1 (i >= bound); ...; i += 1; br 0 } }
+					cmpOp := byte(w3 >> 24)
+					w1Const := (w1>>24) == 0x41 && (w1&0x00800000) == 0 && (w1&0x00FFFFFF) <= 4096
+					w2Const := (w2>>24) == 0x41 && (w2&0x00800000) == 0 && (w2&0x00FFFFFF) <= 4096
+					w1Bound := ((w1>>24) == 0x20 && (w1&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w1&0x00FFFFFF)) != 0) || w1Const
+					w2Bound := ((w2>>24) == 0x20 && (w2&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w2&0x00FFFFFF)) != 0) || w2Const
+					if ((w1>>24) == 0x20 || (w1>>24) == 0x22) && w2Bound && (cmpOp == 0x4e || cmpOp == 0x4f || cmpOp == 0x4a || cmpOp == 0x46) {
+						lt.topExitIdx = int(w1 & 0x00FFFFFF)
+						lt.topExitOK = true
+						lt.topExitConst = w2Const && (w2&0x00FFFFFF) <= 32
+					} else if w1Bound && ((w2>>24) == 0x20 || (w2>>24) == 0x22) && (cmpOp == 0x4c || cmpOp == 0x4d || cmpOp == 0x48 || cmpOp == 0x46) {
+						lt.topExitIdx = int(w2 & 0x00FFFFFF)
+						lt.topExitOK = true
+						lt.topExitConst = w1Const && (w1&0x00FFFFFF) <= 32
+					}
+				} else if lt.relDepth == 1 && op == 0x0C && lbl == 0 && lt.topExitOK {
+					lt.branchInLoop++
+					lt.backedgeIdx = lt.topExitIdx
+					lt.backedgeOK = true
+					lt.constBound = lt.topExitConst
+				} else if lt.relDepth == 2 && op == 0x0C && lbl == 1 && lt.topGuardOK {
+					lt.branchInLoop++
+					lt.backedgeIdx = lt.topGuardIdx
+					lt.backedgeOK = true
+					lt.backedgeDec = lt.topGuardDec
+					lt.constBound = lt.topGuardConst
+				} else if int(lbl) == lt.relDepth-1 {
+					lt.branchInLoop += 2
+				}
+				for k := 0; k < nLoops-1; k++ {
+					if int(lbl) == loops[k].relDepth-1 {
+						loops[k].branchInLoop += 2
+					}
 				}
 			}
 			winImm = lbl
@@ -412,22 +618,82 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool) u
 			if (op == 0x21 || op == 0x22) && imm == 0 {
 				param0Written = true
 			}
-			if loopDepth == 0 && (op == 0x21 || op == 0x22) && imm > 0 && imm < 64 {
-				if (w3>>24) != 0x41 || (w3&0x00800000) != 0 {
-					negInitMask |= 1 << imm
-				} else {
-					negInitMask &^= 1 << imm
+			if (op == 0x21 || op == 0x22) && imm > 0 && imm < 64 {
+				// Record non-negative constant initialization before any loop that uses imm.
+				inInnerInc := false
+				inInnerDec := false
+				if nLoops > 0 {
+					lt := &loops[nLoops-1]
+					stepOK := (w2>>24) == 0x41 && (w2&0x00800000) == 0 && (w2&0x00FFFFFF) >= 1
+					atLoopLevel := lt.relDepth == 1 || (lt.relDepth == 2 && lt.topGuardOK)
+					if atLoopLevel && w1 == (0x20<<24|imm) && stepOK && (w3>>24) == 0x6a {
+						lt.incLocal = int(imm)
+						lt.incCount++
+						inInnerInc = true
+					} else if atLoopLevel && lt.aliasTmp >= 0 && w3 == (0x20<<24|uint32(lt.aliasTmp)) && int(imm) == lt.aliasSrc {
+						// Binaryen pattern: tmp = i + K; ...; i = tmp
+						lt.incLocal = int(imm)
+						lt.incCount++
+						lt.aliasTmp = -1
+						lt.aliasSrc = -1
+						inInnerInc = true
+					} else if atLoopLevel && (w1>>24) == 0x20 && (w1&0x00FFFFFF) != imm && stepOK && (w3>>24) == 0x6a {
+						// Record tmp = src + K for subsequent `src = tmp`
+						lt.aliasTmp = int(imm)
+						lt.aliasSrc = int(w1 & 0x00FFFFFF)
+					} else if atLoopLevel && w1 == (0x20<<24|imm) && stepOK && (w3>>24) == 0x6b {
+						lt.decLocal = int(imm)
+						lt.decCount++
+						inInnerDec = true
+					} else {
+						if int(imm) == lt.aliasTmp || int(imm) == lt.aliasSrc {
+							lt.aliasTmp = -1
+							lt.aliasSrc = -1
+						}
+						if int(imm) == lt.incLocal {
+							lt.incCount += 2
+							inInnerInc = true
+						}
+						if int(imm) == lt.decLocal {
+							lt.decCount += 2
+							inInnerDec = true
+						}
+					}
+					for k := 0; k < nLoops-1; k++ {
+						if int(imm) == loops[k].incLocal {
+							loops[k].incCount += 2
+						}
+						if int(imm) == loops[k].decLocal {
+							loops[k].decCount += 2
+						}
+					}
 				}
-			}
-			if (loopDepth == 1 || (loopDepth == 2 && topGuardOK)) && (op == 0x21 || op == 0x22) && imm > 0 {
-				if w1 == (0x20<<24|imm) && w2 == (0x41<<24|1) && (w3>>24) == 0x6a {
-					incLocal = int(imm)
-					incCount++
-				} else if int(imm) == incLocal {
-					incCount += 2
+				if !inInnerInc && !inInnerDec {
+					if (w3>>24) != 0x41 || (w3&0x00800000) != 0 {
+						negInitMask |= 1 << imm
+					} else {
+						negInitMask &^= 1 << imm
+					}
 				}
-			} else if loopDepth > 1 && (op == 0x21 || op == 0x22) && int(imm) == incLocal {
-				incCount += 2
+				// Track locals bounded by <= max(param0, 4096) for loop bounds.
+				isBoundedVal := false
+				if nLoops == 0 {
+					if (w3>>24) == 0x41 && (w3&0x00800000) == 0 && (w3&0x00FFFFFF) <= 4096 {
+						isBoundedVal = true
+					} else if (w3>>24) == 0x20 && (w3&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w3&0x00FFFFFF)) != 0 {
+						isBoundedVal = true
+					} else if ((w3>>24) == 0x6b || (w3>>24) == 0x75 || (w3>>24) == 0x76 || (w3>>24) == 0x6d || (w3>>24) == 0x6e) &&
+						(w1>>24) == 0x20 && (w1&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w1&0x00FFFFFF)) != 0 &&
+						(w2>>24) == 0x41 && (w2&0x00800000) == 0 && (w2&0x00FFFFFF) >= 1 {
+						// boundedLocal - K, boundedLocal >> K, boundedLocal / K
+						isBoundedVal = true
+					}
+				}
+				if isBoundedVal {
+					boundedLocalMask |= 1 << imm
+				} else if !inInnerDec {
+					boundedLocalMask &^= 1 << imm
+				}
 			}
 			winImm = imm
 		case 0x0E: // br_table
@@ -436,12 +702,15 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool) u
 				return 0
 			}
 			for j := uint32(0); j <= cnt; j++ {
-				if i, ok = fastSkipLEB(body, i); !ok {
+				var tlbl uint32
+				if tlbl, i, ok = fastReadU32(body, i); !ok {
 					return 0
 				}
-			}
-			if loopDepth > 0 {
-				branchInLoop += 2
+				for k := 0; k < nLoops; k++ {
+					if int(tlbl) == loops[k].relDepth-1 {
+						loops[k].branchInLoop += 2
+					}
+				}
 			}
 			winImm = cnt
 		case 0x1C: // select t*
@@ -500,14 +769,25 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool) u
 		}
 		return 2
 	}
-	if !nestedLoop && !param0Written && countedLoopCount == loopCount && loopCount <= 4 {
-		if hasParkingGC {
-			return 4
+	if !tooDeep && !param0Written && countedLoopCount == loopCount && loopCount <= 8 {
+		if maxNest == 1 {
+			if hasParkingGC {
+				return 4
+			}
+			if !hasAnyGC {
+				return 6
+			}
+			return 3
 		}
-		if !hasAnyGC {
-			return 6
+		if maxNest == 2 {
+			if innerAllConst {
+				return 4 // outer <= arg0, inner <= 32 -> <= 32*arg0 (bounded for arg0 <= 4096)
+			}
+			return 7
 		}
-		return 3
+		if maxNest == 3 {
+			return 8
+		}
 	}
 	if hasParkingGC {
 		return 0
@@ -662,7 +942,9 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 				in.v6Activation.state = state
 				in.v6Activation.invocation = hostInvocationContext{}
 			}
-			bounded := leafKind == 4 && (len(args) == 0 || (int32(args[0]) >= 0 && int32(args[0]) <= 4096))
+			bounded := (leafKind == 4 && (len(args) == 0 || (int32(args[0]) >= 0 && int32(args[0]) <= 4096))) ||
+				(leafKind == 7 && (len(args) == 0 || (int32(args[0]) >= 0 && int32(args[0]) <= 128))) ||
+				(leafKind == 8 && (len(args) == 0 || (int32(args[0]) >= 0 && int32(args[0]) <= 32)))
 			err = in.eng.CallWithHostBasePrepared(entry, in.serArgs, in.jm.LinMemBase(), in.trap, in.results, in.ctrl, in.v6Dispatch, bounded)
 		}
 		st.LeaveNativeCleanBoundary()

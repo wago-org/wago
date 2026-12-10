@@ -559,6 +559,78 @@ func (c *Cage) AllocLOS(storeID uint32, allocCycle uint64, objectBytes uint32, p
 	return hdr, nil
 }
 
+// AllocNurserySlab claims numChunks contiguous 32 KiB chunks as a single
+// bump-pointer nursery slab, stamps every chunk in chunkMap with ChunkNursery,
+// and executes PublishChunks. Physical pages remain demand-paged until touched.
+func (c *Cage) AllocNurserySlab(allocCycle uint64, numChunks uint32) (start, end uintptr, startIdx uint32, err error) {
+	if numChunks == 0 {
+		return 0, 0, 0, ErrInvalidSize
+	}
+	c.mu.Lock()
+	found := false
+	for i, ex := range c.freeExtents {
+		if ex.count >= numChunks {
+			startIdx = ex.start
+			if ex.count == numChunks {
+				c.freeExtents[i] = c.freeExtents[len(c.freeExtents)-1]
+				c.freeExtents = c.freeExtents[:len(c.freeExtents)-1]
+			} else {
+				c.freeExtents[i].start += numChunks
+				c.freeExtents[i].count -= numChunks
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		if c.nextChunk+numChunks > HeapEndChunk {
+			c.mu.Unlock()
+			return 0, 0, 0, ErrCageExhausted
+		}
+		startIdx = c.nextChunk
+		c.nextChunk += numChunks
+	}
+	if err := c.ensureCardPagesLocked(startIdx, numChunks); err != nil {
+		c.mu.Unlock()
+		return 0, 0, 0, err
+	}
+	c.mu.Unlock()
+
+	addr := c.ChunkAddr(startIdx)
+	sizeBytes := uintptr(numChunks) * ChunkSize
+	if err := commitVirtual(addr, sizeBytes); err != nil {
+		return 0, 0, 0, err
+	}
+	c.committedCnt.Add(int64(numChunks))
+
+	entry := EncodeChunkEntry(allocCycle, ChunkNursery, 0)
+	for i := uint32(0); i < numChunks; i++ {
+		c.chunkMap[startIdx+i].Store(entry)
+	}
+	StoreStoreFence()
+	return addr, addr + sizeBytes, startIdx, nil
+}
+
+// FreeNurserySlab clears chunkMap entries, decommits the slab pages, and
+// returns the contiguous chunk run to the cage extent free-list.
+func (c *Cage) FreeNurserySlab(startIdx, numChunks uint32) {
+	if numChunks == 0 {
+		return
+	}
+	for i := uint32(0); i < numChunks; i++ {
+		c.chunkMap[startIdx+i].Store(EncodeChunkEntry(0, ChunkFree, 0))
+	}
+	_ = decommitVirtual(c.ChunkAddr(startIdx), uintptr(numChunks)*ChunkSize)
+	c.committedCnt.Add(-int64(numChunks))
+	c.mu.Lock()
+	if numChunks == 1 {
+		c.decommitted = append(c.decommitted, startIdx)
+	} else {
+		c.freeExtents = append(c.freeExtents, extent{start: startIdx, count: numChunks})
+	}
+	c.mu.Unlock()
+}
+
 // FreeLOS decommits a LOS extent and recycles its virtual range.
 func (c *Cage) FreeLOS(hdr *LOSHeader) {
 	if hdr == nil {

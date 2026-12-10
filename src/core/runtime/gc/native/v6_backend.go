@@ -31,6 +31,7 @@ type v6State struct {
 	activeTempRefs []Ref // temporary field/init refs rooted across alloc without boxing/closures
 	tempRefBuf     [16]Ref
 	allocCount     uint64
+	viewCount      uint32
 }
 
 func v6ModeForProfile(p Profile) v6gc.CollectorMode {
@@ -287,6 +288,14 @@ func BuildV6NativeInstanceView(c *Collector, zeroCollector *NativeCollectorView,
 		keepV6Headers: headers,
 	}
 	copy(view.V6InlineHeaders[:], headers)
+	if ctx := c.MutatorCtx(); ctx != nil {
+		if c.v6.viewCount == 0 {
+			copy(ctx.InlineHeaders[:], headers)
+		} else {
+			clear(ctx.InlineHeaders[:])
+		}
+		c.v6.viewCount++
+	}
 	return view
 }
 

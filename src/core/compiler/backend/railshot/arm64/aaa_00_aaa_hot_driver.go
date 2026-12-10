@@ -124,7 +124,7 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 			f.wideReciprocalEnd = 0
 		}
 		f.prepareStoreForward(op)
-		if op <= 0x15 || op == 0x1f {
+		if (op <= 0x15 && op != 0x04) || op == 0x1f {
 			f.v6StructBaseLocal = 0
 		}
 		switch op {
@@ -867,10 +867,15 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 	// Capture the semantic result before condensing or moving it. Every assignment
 	// replaces the current straight-line version of the local.
 	assignedFacts := e.st.valueFacts()
+	srcNonNull := f.gcDisableLegacyHandleCast && e != nil && e.elemKind() == ekValue &&
+		(e.st.kind == stLocalRef || e.st.kind == stLocalReg) && f.v6IsLocalNonNull(int(e.st.aux))
 	if f.privateInitializerN != 0 {
 		f.rememberPrivateLocalConstant(x, reader)
 	}
 	f.setFactsForLocal(x, assignedFacts)
+	if srcNonNull {
+		f.v6MarkLocalNullChecked(x)
+	}
 	// In-place self-update `local.set $x (binop (local.get $x) …)`: let condenseInto
 	// consume the top expression straight into x's register instead of pre-copying
 	// its (local.get $x) operand. condenseBinary handles an operand aliasing dest.

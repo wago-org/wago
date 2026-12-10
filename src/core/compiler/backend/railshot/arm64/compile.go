@@ -510,6 +510,17 @@ type fn struct {
 	gcStructHelpers           bool
 	gcDisableLegacyHandleCast bool
 	v6ArrLoopDepth            int
+	v6AllocLoopDepth          int
+	v6AllocLoopPtrFree        bool
+	v6AllocLoopHasHdr         bool
+	v6AllocLoopTypeIdx        uint32
+	v6ColdBuf                 []byte
+	v6ColdStubs               []v6ColdStub
+	v6LastPFFallbacks         [6]int
+	v6LastPFFallbackN         int
+	v6LastPFCold              bool
+	v6StructSetDstReg         Reg
+	v6StructSetFused          bool
 	v6ArrLocal                int
 	v6ArrBaseReg              Reg
 	v6ArrLenReg               Reg
@@ -519,10 +530,17 @@ type fn struct {
 	v6ArrBCEIdxLocal          int
 	v6ArrBCE1                 bool
 	v6ArrBCE2                 bool
+	v6ArrCheckedIdx1          uint64
+	v6ArrCheckedIdx2          uint64
 	v6PendingArrLen           int16
 	v6ArrLenLocal             [64]int16
 	v6NonNullLocalMask        uint64
 	v6NullCheckedLocalMask    uint64
+	v6IfEntryNullChecked      [32]uint64
+	v6IfEntryStructBase       [32]int
+	v6IfThenEndNullChecked    [32]uint64
+	v6IfThenUnreachable       [32]bool
+	v6IfFalseNonNull          [32]int8
 	v6NonNegMask              uint64
 	v6LastCmpDepth            int
 	v6LastCmpIdx              int
@@ -534,7 +552,10 @@ type fn struct {
 	gcArrayHelpers            bool
 	gcFrameRoots              *shared.GCFrameRootPlan
 	gcCallsiteIndex           int
-	moduleEH                  bool // reserve the handler register and fixed EH frame area
+	gcCallDeadRefMask         uint64 // bit x set => GC-ref local x is dead across the pending direct call
+	v6HasLocalLastGet         bool
+	v6LocalLastGet            [64]uint32
+	moduleEH                  bool   // reserve the handler register and fixed EH frame area
 	compactFrameHeader        bool // register ABI: no wrapper results-pointer header
 
 	// stats collects per-function codegen counters. nil

@@ -122,14 +122,14 @@ type Config struct {
 func (c Config) Normalize() Config {
 	if c.NurseryBlocks <= 0 {
 		if c.Mode == ModeDredge {
-			c.NurseryBlocks = 10 // 320 KiB: fewer minor GCs while staying >34% below baseline heap
+			c.NurseryBlocks = 32 // 1 MiB (demand-paged from 64 KiB): matches V8 young-gen, zero minor-GC stalls on alloc-heavy loops
 		} else {
 			c.NurseryBlocks = 8 // 256 KiB (ultra-low RSS, L1/L2-cache resident)
 		}
 	}
 	if c.MajorTriggerBytes == 0 {
 		if c.Mode == ModeDredge {
-			c.MajorTriggerBytes = 640 * 1024 // 640 KiB: fewer concurrent cycle handshakes
+			c.MajorTriggerBytes = 2 * 1024 * 1024 // 2 MiB: fewer concurrent cycle handshakes on persistent heaps
 		} else {
 			c.MajorTriggerBytes = 512 * 1024 // 512 KiB (adapts via MajorGrowthFactor)
 		}
@@ -141,10 +141,18 @@ func (c Config) Normalize() Config {
 		c.PacingRatio = 2.0
 	}
 	if c.EvacOccupiedLineThreshold <= 0 || c.EvacOccupiedLineThreshold > 1.0 {
-		c.EvacOccupiedLineThreshold = 0.45
+		if c.Mode == ModeDredge {
+			c.EvacOccupiedLineThreshold = 0.35
+		} else {
+			c.EvacOccupiedLineThreshold = 0.45
+		}
 	}
 	if c.EvacBudgetBytes == 0 {
-		c.EvacBudgetBytes = 512 * 1024 // 512 KiB
+		if c.Mode == ModeDredge {
+			c.EvacBudgetBytes = 256 * 1024 // 256 KiB: keep concurrent Final Pause ultra-short
+		} else {
+			c.EvacBudgetBytes = 512 * 1024 // 512 KiB
+		}
 	}
 	if c.MaxIncomingPerBlock <= 0 {
 		c.MaxIncomingPerBlock = 4096
@@ -194,34 +202,39 @@ type Stats struct {
 // (R13 on amd64, X20 on arm64, X19 on riscv64). Field offsets are fixed ABI
 // constants (Section 4.2).
 type MutatorCtx struct {
-	CageBase      uintptr // 0: mirrored in CAGE_BASE register
-	AllocPtr      uintptr // 8: pointer-bearing nursery cursor
-	AllocLimit    uintptr // 16: pointer-bearing nursery limit
-	NoPtrAllocPtr uintptr // 24: pointer-free nursery cursor
-	NoPtrLimit    uintptr // 32: pointer-free nursery limit
-	SATBCur       uintptr // 40: write cursor in local SATB chunk
-	SATBEnd       uintptr // 48: end of local SATB chunk
-	FuncTable     uintptr // 56: Store function table base (call_ref)
-	Poll          uint32  // 64: inline poll word (1-load safepoint check)
-	MarkActive    uint32  // 68: 1 while SATB logging is active (written only in safepoints)
-	DirtyGlobals  uint32  // 72: set on global.set of any/extern/exn
-	_             uint32  // 76: alignment padding
+	CageBase      uintptr    // 0: mirrored in CAGE_BASE register
+	AllocPtr      uintptr    // 8: pointer-bearing nursery cursor
+	AllocLimit    uintptr    // 16: pointer-bearing nursery limit
+	NoPtrAllocPtr uintptr    // 24: pointer-free nursery cursor
+	NoPtrLimit    uintptr    // 32: pointer-free nursery limit
+	SATBCur       uintptr    // 40: write cursor in local SATB chunk
+	SATBEnd       uintptr    // 48: end of local SATB chunk
+	FuncTable     uintptr    // 56: Store function table base (call_ref)
+	Poll          uint32     // 64: inline poll word (1-load safepoint check)
+	MarkActive    uint32     // 68: 1 while SATB logging is active (written only in safepoints)
+	DirtyGlobals  uint32     // 72: set on global.set of any/extern/exn
+	_             uint32     // 76: alignment padding
+	CardTableBase uintptr    // 80: precomputed CageBase - CardTableSize
+	InlineHeaders [16]uint32 // 88: single-instance cached HeaderWords (zeroed if >1 view)
 }
 
 // Fixed MutatorCtx ABI offsets for Railshot codegen.
 const (
-	CtxOffCageBase      = 0
-	CtxOffAllocPtr      = 8
-	CtxOffAllocLimit    = 16
-	CtxOffNoPtrAllocPtr = 24
-	CtxOffNoPtrLimit    = 32
-	CtxOffSATBCur       = 40
-	CtxOffSATBEnd       = 48
-	CtxOffFuncTable     = 56
-	CtxOffPoll          = 64
-	CtxOffMarkActive    = 68
-	CtxOffDirtyGlobals  = 72
-	CtxSize             = 80
+	CtxOffCageBase       = 0
+	CtxOffAllocPtr       = 8
+	CtxOffAllocLimit     = 16
+	CtxOffNoPtrAllocPtr  = 24
+	CtxOffNoPtrLimit     = 32
+	CtxOffSATBCur        = 40
+	CtxOffSATBEnd        = 48
+	CtxOffFuncTable      = 56
+	CtxOffPoll           = 64
+	CtxOffMarkActive     = 68
+	CtxOffDirtyGlobals   = 72
+	CtxOffCardTableBase  = 80
+	CtxOffInlineHeaders  = 88
+	CtxInlineHeaderCount = 16
+	CtxSize              = 152
 )
 
 // Compile-time ABI offset verification.
@@ -237,5 +250,7 @@ var (
 	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.Poll) - CtxOffPoll]struct{}{}
 	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.MarkActive) - CtxOffMarkActive]struct{}{}
 	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.DirtyGlobals) - CtxOffDirtyGlobals]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.CardTableBase) - CtxOffCardTableBase]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.InlineHeaders) - CtxOffInlineHeaders]struct{}{}
 	_ [0]struct{} = [unsafe.Sizeof(MutatorCtx{}) - CtxSize]struct{}{}
 )

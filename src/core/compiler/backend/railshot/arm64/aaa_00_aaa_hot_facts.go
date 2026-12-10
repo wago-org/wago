@@ -84,7 +84,10 @@ func canonicalI32ParamMask(hints *funcHintView, localTypes []machineType, nParam
 
 func (f *fn) setFactsForLocal(x int, facts valueFacts) {
 	if uint(x) < 64 {
-		f.v6NullCheckedLocalMask &^= 1 << uint(x)
+		bit := uint64(1) << uint(x)
+		f.v6NullCheckedLocalMask &^= bit
+		f.v6ArrCheckedIdx1 &^= bit
+		f.v6ArrCheckedIdx2 &^= bit
 	}
 	if f.localFactsEnabled && uint(x) < uint(len(f.locals)) {
 		f.locals[x].facts = facts&valueFactMask&^factNonZero | f.localFactEpoch
@@ -97,6 +100,8 @@ func (f *fn) setFactsForLocal(x int, facts valueFacts) {
 // Roots are separate storage bits and remain untouched.
 func (f *fn) clearLocalValueFacts() {
 	f.v6NullCheckedLocalMask = 0
+	f.v6ArrCheckedIdx1 = 0
+	f.v6ArrCheckedIdx2 = 0
 	if !f.localFactsEnabled {
 		return
 	}

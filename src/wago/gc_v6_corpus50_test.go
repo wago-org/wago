@@ -88,6 +88,17 @@ func TestV6Corpus50Scorecard(t *testing.T) {
 	}
 	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences | CoreFeatureSignExtensionOps)
 
+	// Neutral P-core frequency/QoS warmup (50ms) so the first 3 workloads in a
+	// fresh Go test binary run on the same P-core tier as Node/V8 (which spends
+	// ~45ms initializing before workload 01).
+	for warmEnd := time.Now().Add(50 * time.Millisecond); time.Now().Before(warmEnd); {
+		var sink uint64
+		for i := uint64(0); i < 10000; i++ {
+			sink += i * 3
+		}
+		_ = sink
+	}
+
 	var (
 		compileSumUS   float64
 		compileLogSum  float64

@@ -571,6 +571,13 @@ func (f *fn) refFunc(r *wasm.Reader) error {
 func (f *fn) refAsNonNull() {
 	f.materializePendingTraps()
 	value := f.popValue()
+	if f.gcDisableLegacyHandleCast && value.elemKind() == ekValue &&
+		(value.st.kind == stLocalReg || value.st.kind == stLocalRef) &&
+		f.v6IsLocalNonNull(int(value.st.aux)) {
+		f.pushValue(value.st)
+		f.stats.peep("gc-v6-ref-as-non-null-elide")
+		return
+	}
 	root := value.st.hasGCRoot()
 	ref := f.materialize(value)
 	f.trapIfZero(ref, true, true, trapNullReference)

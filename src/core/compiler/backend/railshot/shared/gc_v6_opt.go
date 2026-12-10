@@ -63,7 +63,7 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 		hasStructGet := bytes.Contains(body, []byte{0xfb, 0x02})
 		canSR := hasStructGet && len(fn.Locals.Runs) > 0 && (bytes.Contains(body, []byte{0xfb, 0x00}) || bytes.Contains(body, []byte{0xfb, 0x01}))
 		canRotate := bytes.Contains(body, []byte{0x03, 0x40}) && (bytes.Contains(body, []byte{0x0c, 0x01, 0x0b, 0x0b}) || bytes.Contains(body, []byte{0x02, 0x40, 0x03, 0x40}))
-		canInlineRec := len(ft.Params) == 1 && len(ft.Results) == 1 && len(body) <= 96 && len(body) >= 10 && bytes.IndexByte(body, 0x10) >= 0
+		canInlineRec := len(ft.Params) >= 1 && len(ft.Params) <= 2 && len(ft.Results) == 1 && len(body) <= 160 && len(body) >= 10 && bytes.IndexByte(body, 0x10) >= 0
 		canCSE := hasStructGet && bytes.IndexByte(body, 0xd1) >= 0
 		if !canSR && !canRotate && !canInlineRec && !canCSE {
 			continue
@@ -109,15 +109,31 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 				}
 			}
 		}
-		if canInlineRec && len(fn.BodyBytes) <= 96 && len(fn.BodyBytes) >= 10 {
-			if f2, ok := inlineRecursiveLeafFunc(ft, fn, importedFuncs+uint32(i), insts); ok {
-				fn = f2
-				changed = true
-				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
-				if decoded {
-					instsBuf = insts
-				} else {
-					goto commit
+		if canInlineRec && len(fn.BodyBytes) <= 160 && len(fn.BodyBytes) >= 10 {
+			recInlined := false
+			if len(fn.BodyBytes) <= 96 {
+				if f2, ok := inlineSelfRecursiveOneLevel(ft, fn, importedFuncs+uint32(i), insts); ok {
+					fn = f2
+					changed = true
+					recInlined = true
+					insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+					if decoded {
+						instsBuf = insts
+					} else {
+						goto commit
+					}
+				}
+			}
+			if !recInlined && len(ft.Params) == 1 {
+				if f2, ok := inlineRecursiveLeafFunc(ft, fn, importedFuncs+uint32(i), insts); ok {
+					fn = f2
+					changed = true
+					insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+					if decoded {
+						instsBuf = insts
+					} else {
+						goto commit
+					}
 				}
 			}
 		}
@@ -173,8 +189,8 @@ type srCandidate struct {
 	fields        []wasm.FieldType
 	escaped       bool
 	writeCount    int
-	fieldReadMask uint8
-	fieldLocals   [4]uint32
+	fieldReadMask uint16
+	fieldLocals   [16]uint32
 }
 
 type srRewriteKind uint8
@@ -229,7 +245,7 @@ func scalarReplaceFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, insts []
 			if rt.Heap().Kind() == wasm.HeapTypeIndex {
 				tidx := rt.Heap().Type().Index
 				if st, ok := m.TypeSubType(tidx); ok && st.Comp.Kind == wasm.CompStruct &&
-					len(st.Comp.Fields) >= 1 && len(st.Comp.Fields) <= 4 {
+					len(st.Comp.Fields) >= 1 && len(st.Comp.Fields) <= 16 {
 					allOK := true
 					for _, fld := range st.Comp.Fields {
 						if fld.Storage().Packed() {
@@ -428,7 +444,7 @@ func scalarReplaceFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, insts []
 		case srOmit:
 		case srNewDefault:
 			c := &cands[rw.cand]
-			var overwrittenMask uint8
+			var overwrittenMask uint16
 			for j := i + 1; j < len(insts); j++ {
 				jr := rewrites[j]
 				if jr.kind == srOmit && jr.cand == rw.cand {
@@ -436,7 +452,7 @@ func scalarReplaceFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, insts []
 				}
 				if jr.kind == srFieldSet && jr.cand == rw.cand {
 					overwrittenMask |= 1 << jr.field
-					break
+					continue
 				}
 				op := insts[j].op
 				if op <= 0x10 || (jr.kind == srFieldGet && jr.cand == rw.cand) {
@@ -803,7 +819,7 @@ func invertI32Cmp(op byte) (byte, bool) {
 // Eliminates ~50% of all recursive calls in divide-and-conquer / tree functions
 // (e.g. BinaryTrees make_tree & check_tree, list traversals).
 func inlineRecursiveLeafFunc(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []srInst) (wasm.Func, bool) {
-	if len(ft.Params) != 1 || len(ft.Results) != 1 || len(fn.BodyBytes) > 96 || len(fn.BodyBytes) < 10 || len(insts) < 8 {
+	if len(ft.Params) != 1 || len(ft.Results) != 1 || len(fn.BodyBytes) > 160 || len(fn.BodyBytes) < 10 || len(insts) < 8 {
 		return fn, false
 	}
 	paramType := ft.Params[0]
@@ -1218,8 +1234,29 @@ func decodeSRInstsInto(body []byte, out []srInst) ([]srInst, bool) {
 			if err != nil {
 				return nil, false
 			}
-			if bt != 0x40 && bt != 0x7f && bt != 0x7e && bt != 0x7d && bt != 0x7c && bt != 0x7b {
-				return nil, false
+			switch bt {
+			case 0x40, 0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x70, 0x6f, 0x6e, 0x6d, 0x6c, 0x6b, 0x6a, 0x69, 0x68:
+				// Single-byte void, numeric, or abstract heap-ref blocktype.
+			case 0x63, 0x64: // (ref null ht) / (ref ht)
+				if _, err := r.S33(); err != nil {
+					return nil, false
+				}
+			default:
+				if bt < 0x40 || bt >= 0x80 {
+					// Positive s33 type index.
+					r2 := wasm.ReaderFrom(body[start+1:])
+					v, err := r2.S33()
+					if err != nil || v < 0 {
+						return nil, false
+					}
+					for r.Offset() < start+1+r2.Offset() {
+						if _, err := r.Byte(); err != nil {
+							return nil, false
+						}
+					}
+				} else {
+					return nil, false
+				}
 			}
 		case 0x0c, 0x0d, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24, 0xd2:
 			v, err := r.U32()
@@ -1279,7 +1316,11 @@ func decodeSRInstsInto(body []byte, out []srInst) ([]srInst, bool) {
 					return nil, false
 				}
 				imm1, imm2 = v1, v2
-			case 15, 28, 29, 30:
+			case 15, 26, 27, 28, 29, 30:
+			case 20, 21, 22, 23: // ref.test / ref.test_null / ref.cast / ref.cast_null
+				if _, err := r.S33(); err != nil {
+					return nil, false
+				}
 			default:
 				return nil, false
 			}
@@ -1299,4 +1340,194 @@ func decodeSRInstsInto(body []byte, out []srInst) ([]srInst, bool) {
 		})
 	}
 	return out, true
+}
+
+func toDefaultableSRValType(vt wasm.ValType) (wasm.ValType, bool, bool) {
+	if vt.Kind() == wasm.ValNum {
+		if wasm.EqualValType(vt, wasm.V128) {
+			return vt, false, false
+		}
+		return vt, false, true
+	}
+	if vt.Kind() == wasm.ValRef {
+		rt := vt.Ref()
+		if rt.Nullable() {
+			return vt, false, true
+		}
+		return wasm.RefVal(wasm.Ref(true, rt.Heap(), rt.Exact())), true, true
+	}
+	return vt, false, false
+}
+
+// inlineSelfRecursiveOneLevel performs 1-level Wasm-to-Wasm self-inlining for
+// small, loop-free 1..2-param recursive functions (<= 96 B, 1..2 self-calls;
+// or <= 64 B, 1..4 self-calls), halving recursive call overhead (e.g. mergesort
+// merge, binary/n-ary/quadtree alloc & check, BST sum, union-find, AST eval).
+func inlineSelfRecursiveOneLevel(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []srInst) (wasm.Func, bool) {
+	if len(ft.Params) < 1 || len(ft.Params) > 2 || len(ft.Results) != 1 || len(fn.BodyBytes) > 96 || len(insts) < 6 {
+		return fn, false
+	}
+	var cloneLocalTypes []wasm.ValType
+	var nonNullLocalMask uint64
+	for p, pt := range ft.Params {
+		dt, wasNonNull, ok := toDefaultableSRValType(pt)
+		if !ok {
+			return fn, false
+		}
+		if wasNonNull && p < 64 {
+			nonNullLocalMask |= 1 << uint(p)
+		}
+		cloneLocalTypes = append(cloneLocalTypes, dt)
+	}
+	resCloneType, resWasNonNull, ok := toDefaultableSRValType(ft.Results[0])
+	if !ok {
+		return fn, false
+	}
+	for _, run := range fn.Locals.Runs {
+		dt, wasNonNull, ok := toDefaultableSRValType(run.Type)
+		if !ok {
+			return fn, false
+		}
+		for k := uint32(0); k < run.Count; k++ {
+			idx := len(cloneLocalTypes)
+			if wasNonNull && idx < 64 {
+				nonNullLocalMask |= 1 << uint(idx)
+			}
+			cloneLocalTypes = append(cloneLocalTypes, dt)
+		}
+	}
+	if len(cloneLocalTypes) > 6 {
+		return fn, false
+	}
+
+	// Verify eligibility: 1..2 self-calls (or 1..4 for tiny <= 64 B bodies),
+	// zero loops/EH/br_table, no branch targeting the function's outer label.
+	selfCalls := 0
+	ctrlDepth := 0
+	for i, ins := range insts {
+		switch ins.op {
+		case 0x02, 0x04: // block, if
+			ctrlDepth++
+		case 0x03, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0e, 0x11, 0x12, 0x13, 0x14, 0x15, 0x1f:
+			return fn, false
+		case 0x0b: // end
+			if i == len(insts)-1 {
+				if ctrlDepth != 0 {
+					return fn, false
+				}
+			} else {
+				if ctrlDepth == 0 {
+					return fn, false
+				}
+				ctrlDepth--
+			}
+		case 0x0c, 0x0d, 0xd5, 0xd6: // br, br_if, br_on_null, br_on_non_null
+			if int(ins.imm1) >= ctrlDepth {
+				return fn, false
+			}
+		case 0x10: // call
+			if ins.imm1 == selfIdx {
+				selfCalls++
+			}
+		}
+	}
+	maxCalls := 2
+	if len(fn.BodyBytes) <= 64 {
+		maxCalls = 4
+	}
+	if selfCalls < 1 || selfCalls > maxCalls {
+		return fn, false
+	}
+
+	// Helper to build one cloned inline body using locals [baseLocal, baseLocal+origN)
+	// and result local resLocal, optionally splicing innerClone at each self-call.
+	buildClone := func(baseLocal, resLocal uint32, innerClone []byte) []byte {
+		var clone []byte
+		for p := len(ft.Params) - 1; p >= 0; p-- {
+			clone = append(clone, 0x21) // local.set (baseLocal + p)
+			clone = appendU32LEB(clone, baseLocal+uint32(p))
+		}
+		for l := len(ft.Params); l < len(cloneLocalTypes); l++ {
+			clone = appendDefaultValue(clone, cloneLocalTypes[l])
+			clone = append(clone, 0x21)
+			clone = appendU32LEB(clone, baseLocal+uint32(l))
+		}
+		clone = append(clone, 0x02, 0x40) // block (void)
+		cDepth := 0
+		for i, ins := range insts {
+			if i == len(insts)-1 && ins.op == 0x0b {
+				// Fallthrough of cloned body: store result into resLocal (unless preceded by return/unreachable).
+				prevOp := insts[i-1].op
+				if prevOp != 0x0f && prevOp != 0x00 {
+					clone = append(clone, 0x21)
+					clone = appendU32LEB(clone, resLocal)
+				}
+				clone = append(clone, 0x0b) // end block (void)
+				break
+			}
+			switch ins.op {
+			case 0x02, 0x04:
+				cDepth++
+				clone = append(clone, fn.BodyBytes[ins.start:ins.end]...)
+			case 0x0b:
+				cDepth--
+				clone = append(clone, 0x0b)
+			case 0x0f: // return -> local.set resLocal; br cDepth
+				clone = append(clone, 0x21)
+				clone = appendU32LEB(clone, resLocal)
+				clone = append(clone, 0x0c)
+				clone = appendU32LEB(clone, uint32(cDepth))
+			case 0x10:
+				if innerClone != nil && ins.imm1 == selfIdx {
+					clone = append(clone, innerClone...)
+				} else {
+					clone = append(clone, fn.BodyBytes[ins.start:ins.end]...)
+				}
+			case 0x20, 0x21, 0x22: // remap local index
+				clone = append(clone, ins.op)
+				clone = appendU32LEB(clone, baseLocal+ins.imm1)
+				if (ins.op == 0x20 || ins.op == 0x22) && ins.imm1 < 64 && nonNullLocalMask&(1<<ins.imm1) != 0 {
+					clone = append(clone, 0xd4) // ref.as_non_null
+				}
+			default:
+				clone = append(clone, fn.BodyBytes[ins.start:ins.end]...)
+			}
+		}
+		clone = append(clone, 0x20) // local.get resLocal
+		clone = appendU32LEB(clone, resLocal)
+		if resWasNonNull {
+			clone = append(clone, 0xd4) // ref.as_non_null
+		}
+		return clone
+	}
+
+	origN := uint32(len(cloneLocalTypes))
+	baseLocal1 := origN
+	resLocal1 := baseLocal1 + origN
+	clone := buildClone(baseLocal1, resLocal1, nil)
+	extraSets := 1
+
+	// Splice cloned body at each `call selfIdx` in the outer function.
+	out := make([]byte, 0, len(fn.BodyBytes)+selfCalls*len(clone))
+	for _, ins := range insts {
+		if ins.op == 0x10 && ins.imm1 == selfIdx {
+			out = append(out, clone...)
+		} else {
+			out = append(out, fn.BodyBytes[ins.start:ins.end]...)
+		}
+	}
+
+	newRuns := make([]wasm.LocalRun, 0, len(fn.Locals.Runs)+extraSets*(len(cloneLocalTypes)+1))
+	newRuns = append(newRuns, fn.Locals.Runs...)
+	for s := 0; s < extraSets; s++ {
+		for _, vt := range cloneLocalTypes {
+			newRuns = append(newRuns, wasm.LocalRun{Count: 1, Type: vt})
+		}
+		newRuns = append(newRuns, wasm.LocalRun{Count: 1, Type: resCloneType})
+	}
+
+	outFn := fn
+	outFn.Locals.Runs = newRuns
+	outFn.BodyBytes = out
+	return outFn, true
 }

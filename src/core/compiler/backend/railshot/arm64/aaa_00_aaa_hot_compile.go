@@ -2219,6 +2219,17 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.v6ArrBCEIdxLocal = -1
 	f.v6ArrBCE1 = false
 	f.v6ArrBCE2 = false
+	f.v6AllocLoopDepth = 0
+	f.v6AllocLoopPtrFree = false
+	f.v6AllocLoopHasHdr = false
+	f.v6AllocLoopTypeIdx = 0
+	f.v6ColdBuf = f.v6ColdBuf[:0]
+	f.v6ColdStubs = f.v6ColdStubs[:0]
+	f.v6LastPFFallbackN = 0
+	f.v6LastPFCold = false
+	f.v6StructSetDstReg = regNone
+	f.v6StructSetFused = false
+	f.v6HasLocalLastGet = false
 	i, slots := 0, 0
 	for _, param := range ft.Params {
 		typ := mtOf(param)
@@ -2365,7 +2376,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 			f.reserved = f.reserved.add(r)
 		}
 	}
-	regABI := policy.EnabledOption(optRegABI) && (sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft)))
+	regABI := policy.EnabledOption(optRegABI) && (sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft)) || (f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft)))
 	// A proven scalar straight-line regional leaf does not use backend scratch X17 on
 	// its successful path. Cache memBytes there so X27 can hold one more hot local
 	// without adding a load at every check. Trap stubs may overwrite X17 only on
@@ -2380,7 +2391,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// below the internal frame, while direct internal and tail paths return in
 	// registers. EH and GC frame plans retain the established fixed layout until
 	// their independently generated offset tables become header-relative.
-	f.compactFrameHeader = regABI && !f.moduleEH
+	f.compactFrameHeader = regABI && !f.moduleEH && (gcFrameRoots == nil || f.nLocalSlots > 0)
 	if f.compactFrameHeader && !f.prepareCompactGCFrameHeader(gcFrameRoots) {
 		f.compactFrameHeader = false
 	}
@@ -2623,6 +2634,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		f.stats.peep("interval-loop-pins-deferred")
 	}
 	f.assignPinnedLocals(hints.localScore, globalHints, gpPool, hasCall, pinLocals, loopLocalPinSites)
+	if f.gcDisableLegacyHandleCast && !f.hasLoop && f.usesCalls && !f.moduleEH && f.nLocals > 0 && f.nLocals <= 64 && len(inlinedCallees) == 0 {
+		f.computeV6LocalLastGet(c.BodyBytes, hints)
+	}
 	if f.intervalControl {
 		f.intervalRegLimit = f.currentIntervalRegLimit()
 	}
@@ -2769,6 +2783,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	if profileEnabled {
 		f.collectProfileSources(0)
 	}
+	f.emitV6ColdStubs()
 	f.emitTrapStubs()
 	f.emitPrivateZeroFillStubs()
 	f.emitPhasePadding()
@@ -2976,6 +2991,9 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 		// X8 and X27 have a higher threshold because they are opportunistic pins
 		// that increase pressure around call setup. This uses the generic hint
 		// scores and relocation count, rather than recognizing source shapes.
+		if gpPool[k] == X15 && f.gcDisableLegacyHandleCast && f.gcStructHelpers {
+			break // keep X15 free for v6 decoded-struct-base cache and regMerge
+		}
 		if loopLocalPinSites != 0 {
 			if (gpPool[k] == X8 || gpPool[k] == X15 || gpPool[k] == X27) && !localLoopPinProfitable(gpPool[k], loopLocalPinSites, c.score) {
 				break
@@ -3647,6 +3665,7 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, ha
 	if profileEnabled {
 		f.collectProfileSources(internalOff)
 	}
+	f.emitV6ColdStubs()
 	f.emitTrapStubs()
 	f.emitPrivateZeroFillStubs()
 	f.emitPhasePadding()
