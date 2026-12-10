@@ -63,16 +63,18 @@ func (s *Store) canFastResetEpochLocked() bool {
 		return false
 	}
 	c := s.Engine.Cage
-	for _, blk := range s.tenuredBlocks {
-		if hasAnyMinorDirtyCard(c.ChunkCards(blk.ChunkIdx)) {
-			return false
-		}
-	}
+	// Check LOS extents first (usually few, e.g. large root/table arrays) so
+	// dirty persistent roots fail fast without scanning all tenured blocks.
 	for _, los := range s.losList {
 		if los.PointerFree != 0 {
 			continue
 		}
 		if hasAnyMinorDirtyCard(c.ExtentCards(los.ChunkIdx, los.NumChunks)) {
+			return false
+		}
+	}
+	for _, blk := range s.tenuredBlocks {
+		if hasAnyMinorDirtyCard(c.ChunkCards(blk.ChunkIdx)) {
 			return false
 		}
 	}
@@ -107,7 +109,7 @@ func (s *Store) minorGC() {
 	c := s.Engine.Cage
 	scanBlocks := s.tenuredBlocks
 	preFiltered := false
-	if s.cfg.Mode == ModeDredge && len(scanBlocks) >= 64 && s.Engine.Config.WorkerCount > 1 {
+	if s.cfg.Mode == ModeDredge && len(scanBlocks) >= 512 && s.Engine.Config.WorkerCount > 1 {
 		scanBlocks = s.filterMinorDirtyBlocksParallel()
 		preFiltered = true
 	}

@@ -9,6 +9,7 @@ package gc
 
 import (
 	"math/bits"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -34,6 +35,7 @@ type incomingPair struct {
 // half the slice from the head (FIFO, oldest/broadest subtrees).
 type workerDeque struct {
 	mu       sync.Mutex
+	count    atomic.Int32 // fast lock-free emptiness check for thieves
 	blocks   []*cage.BlockHeader
 	los      []*cage.LOSHeader
 	incoming []incomingPair
@@ -41,19 +43,21 @@ type workerDeque struct {
 }
 
 type parallelMarkState struct {
-	s        *Store
-	deques   []workerDeque
-	pending  atomic.Int64 // total queued + actively scanning items across all deques
-	sleeping atomic.Int32 // number of workers parked on wakeCond
-	satbMu   sync.Mutex   // serializes concurrent SATB pops from the SPSC queue
-	wakeMu   sync.Mutex
-	wakeCond *sync.Cond
-	done     bool
+	s           *Store
+	deques      []workerDeque
+	pending     atomic.Int64 // total queued + actively scanning items across all deques
+	sleeping    atomic.Int32 // exact number of workers parked on wakeCond
+	wakePending atomic.Bool  // coalesces concurrent wakeOne() calls
+	satbMu      sync.Mutex   // serializes concurrent SATB pops from the SPSC queue
+	wakeMu      sync.Mutex
+	wakeCond    *sync.Cond
+	done        bool
 }
 
 func (p *parallelMarkState) wakeOne() {
-	if p.sleeping.Load() > 0 {
+	if p.sleeping.Load() > 0 && p.wakePending.CompareAndSwap(false, true) {
 		p.wakeMu.Lock()
+		p.wakePending.Store(false)
 		p.wakeCond.Signal()
 		p.wakeMu.Unlock()
 	}
@@ -71,6 +75,7 @@ func (p *parallelMarkState) enqueueBlock(workerIdx int, blk *cage.BlockHeader) {
 				dq := &p.deques[workerIdx]
 				dq.mu.Lock()
 				dq.blocks = append(dq.blocks, blk)
+				dq.count.Store(int32(len(dq.blocks) + len(dq.los)))
 				dq.mu.Unlock()
 				p.wakeOne()
 				return
@@ -88,6 +93,7 @@ func (p *parallelMarkState) enqueueLOS(workerIdx int, los *cage.LOSHeader) {
 	dq := &p.deques[workerIdx]
 	dq.mu.Lock()
 	dq.los = append(dq.los, los)
+	dq.count.Store(int32(len(dq.blocks) + len(dq.los)))
 	dq.mu.Unlock()
 	p.wakeOne()
 }
@@ -168,6 +174,33 @@ func (p *parallelMarkState) recordIncoming(slotAddr uintptr, targetRef types.Was
 	*local = append(*local, incomingPair{chunkIdx: targetBlk.ChunkIdx, slotAddr: slotAddr})
 }
 
+// markRefInBlock fast-paths null refs and intra-block pointers (which skip
+// ChunkMap lookup, BlockAt, and deque/ScanState updates completely).
+func (p *parallelMarkState) markRefInBlock(workerIdx int, ref types.WasmRef, curBlk *cage.BlockHeader, curBlkBase uintptr, selfDirty *bool) {
+	if ref == 0 {
+		return
+	}
+	if types.IsHeapRef(ref) {
+		addr := p.s.Engine.Cage.RefToAddr(ref)
+		if (addr ^ curBlkBase) < cage.ChunkSize {
+			off := addr - curBlkBase
+			if !curBlk.SetMarkBitAtomic(off) {
+				return
+			}
+			hdr := *(*uint32)(unsafe.Pointer(addr))
+			desc := p.s.Engine.Registry.Lookup(types.HeaderTypeID(hdr))
+			var length uint32
+			if desc.IsArray() {
+				length = *(*uint32)(unsafe.Pointer(addr + types.ArrayLengthOffset))
+			}
+			curBlk.MarkLinesAtomic(off, uintptr(desc.ObjectSize(length)))
+			*selfDirty = true
+			return
+		}
+	}
+	p.markRef(workerIdx, ref)
+}
+
 func (p *parallelMarkState) scanBlock(workerIdx int, blk *cage.BlockHeader, local *[]incomingPair) {
 	s := p.s
 	blkBase := uintptr(unsafe.Pointer(blk))
@@ -177,6 +210,7 @@ func (p *parallelMarkState) scanBlock(workerIdx int, blk *cage.BlockHeader, loca
 	for {
 		var todo [cage.BitmapWords]uint64
 		any := s.computeTodoParallel(&todo, blk)
+		selfDirty := false
 		if any != 0 {
 			for base := cage.FirstUsableGran >> 6; base < cage.BitmapWords; base += 4 {
 				if (todo[base]|todo[base+1])|(todo[base+2]|todo[base+3]) == 0 {
@@ -203,7 +237,10 @@ func (p *parallelMarkState) scanBlock(workerIdx int, blk *cage.BlockHeader, loca
 							for i := uint32(0); i < length; i++ {
 								slotAddr := baseAddr + uintptr(i)*4
 								r := *(*types.WasmRef)(unsafe.Pointer(slotAddr))
-								p.markRef(workerIdx, r)
+								if r == 0 {
+									continue
+								}
+								p.markRefInBlock(workerIdx, r, blk, blkBase, &selfDirty)
 								if hasEvac {
 									p.recordIncoming(slotAddr, r, ownerIsCand, local)
 								}
@@ -216,7 +253,10 @@ func (p *parallelMarkState) scanBlock(workerIdx int, blk *cage.BlockHeader, loca
 							bm &= bm - 1
 							slotAddr := objAddr + uintptr(btz)*4
 							r := *(*types.WasmRef)(unsafe.Pointer(slotAddr))
-							p.markRef(workerIdx, r)
+							if r == 0 {
+								continue
+							}
+							p.markRefInBlock(workerIdx, r, blk, blkBase, &selfDirty)
 							if hasEvac {
 								p.recordIncoming(slotAddr, r, ownerIsCand, local)
 							}
@@ -228,7 +268,10 @@ func (p *parallelMarkState) scanBlock(workerIdx int, blk *cage.BlockHeader, loca
 								ext &= ext - 1
 								slotAddr := objAddr + (baseWord+uintptr(btz))*4
 								r := *(*types.WasmRef)(unsafe.Pointer(slotAddr))
-								p.markRef(workerIdx, r)
+								if r == 0 {
+									continue
+								}
+								p.markRefInBlock(workerIdx, r, blk, blkBase, &selfDirty)
 								if hasEvac {
 									p.recordIncoming(slotAddr, r, ownerIsCand, local)
 								}
@@ -239,6 +282,9 @@ func (p *parallelMarkState) scanBlock(workerIdx int, blk *cage.BlockHeader, loca
 			}
 		}
 
+		if selfDirty {
+			continue
+		}
 		// Transition scanning -> idle; if another worker marked new bits while we
 		// were scanning (state == rescan), transition rescan -> scanning and loop
 		// immediately while blk is hot in L1.
@@ -272,31 +318,43 @@ func (p *parallelMarkState) drainSATBChunk(workerIdx int) bool {
 }
 
 func (p *parallelMarkState) popLocal(dq *workerDeque) (*cage.BlockHeader, *cage.LOSHeader) {
+	if dq.count.Load() == 0 {
+		return nil, nil
+	}
 	dq.mu.Lock()
 	if n := len(dq.blocks); n > 0 {
 		blk := dq.blocks[n-1]
 		dq.blocks = dq.blocks[:n-1]
+		dq.count.Store(int32(len(dq.blocks) + len(dq.los)))
 		dq.mu.Unlock()
 		return blk, nil
 	}
 	if n := len(dq.los); n > 0 {
 		los := dq.los[n-1]
 		dq.los = dq.los[:n-1]
+		dq.count.Store(int32(len(dq.blocks) + len(dq.los)))
 		dq.mu.Unlock()
 		return nil, los
 	}
+	dq.count.Store(0)
 	dq.mu.Unlock()
 	return nil, nil
 }
 
 // stealHalf steals half of the blocks (or 1 LOS extent) from a sibling worker's
-// deque, placing the remainder into dq and returning one item immediately.
+// deque using a lock-free emptiness check and TryLock to eliminate mutex
+// contention when scaling to 8-16 workers.
 func (p *parallelMarkState) stealHalf(workerIdx int, dq *workerDeque) (*cage.BlockHeader, *cage.LOSHeader) {
 	nW := len(p.deques)
 	for step := 1; step < nW; step++ {
 		vIdx := (workerIdx + step) % nW
 		vdq := &p.deques[vIdx]
-		vdq.mu.Lock()
+		if vdq.count.Load() == 0 {
+			continue
+		}
+		if !vdq.mu.TryLock() {
+			continue
+		}
 		if n := len(vdq.blocks); n > 0 {
 			steal := (n + 1) / 2
 			first := vdq.blocks[0]
@@ -307,10 +365,12 @@ func (p *parallelMarkState) stealHalf(workerIdx int, dq *workerDeque) (*cage.Blo
 			}
 			rem := copy(vdq.blocks, vdq.blocks[steal:])
 			vdq.blocks = vdq.blocks[:rem]
+			vdq.count.Store(int32(len(vdq.blocks) + len(vdq.los)))
 			vdq.mu.Unlock()
 			if len(extra) > 0 {
 				dq.mu.Lock()
 				dq.blocks = append(dq.blocks, extra...)
+				dq.count.Store(int32(len(dq.blocks) + len(dq.los)))
 				dq.mu.Unlock()
 				p.wakeOne()
 			}
@@ -320,9 +380,11 @@ func (p *parallelMarkState) stealHalf(workerIdx int, dq *workerDeque) (*cage.Blo
 			los := vdq.los[0]
 			rem := copy(vdq.los, vdq.los[1:])
 			vdq.los = vdq.los[:rem]
+			vdq.count.Store(int32(len(vdq.blocks) + len(vdq.los)))
 			vdq.mu.Unlock()
 			return nil, los
 		}
+		vdq.count.Store(0)
 		vdq.mu.Unlock()
 	}
 	return nil, nil
@@ -332,12 +394,14 @@ func (p *parallelMarkState) worker(workerIdx int) {
 	s := p.s
 	dq := &p.deques[workerIdx]
 	hasEvac := len(s.evacCandidates) > 0
+	spins := 0
 
 	for {
 		blk, los := p.popLocal(dq)
 		if blk == nil && los == nil {
 			// Periodically absorb in-flight SATB chunks pushed by the mutator.
 			if p.drainSATBChunk(workerIdx) {
+				spins = 0
 				continue
 			}
 			blk, los = p.stealHalf(workerIdx, dq)
@@ -350,6 +414,16 @@ func (p *parallelMarkState) worker(workerIdx int) {
 				p.wakeMu.Unlock()
 				return
 			}
+			// Adaptive spin before kernel condvar sleep: absorbs short bursty
+			// block discovery without pthread_cond_wait / pthread_cond_signal storms.
+			if spins < 24 {
+				spins++
+				if spins == 8 || spins == 16 {
+					runtime.Gosched()
+				}
+				continue
+			}
+			spins = 0
 			p.wakeMu.Lock()
 			if p.done || p.pending.Load() == 0 {
 				p.done = true
@@ -367,6 +441,7 @@ func (p *parallelMarkState) worker(workerIdx int) {
 			}
 			continue
 		}
+		spins = 0
 
 		if blk != nil {
 			blk.ScanState.Store(scanStateScanning)
@@ -401,7 +476,7 @@ func (p *parallelMarkState) worker(workerIdx int) {
 // across the persistent Engine helper pool; tiny heaps stay on the zero-overhead
 // single-worker path.
 func (s *Store) drainMarkWorkConcurrent() {
-	maxWorkers := s.Engine.Config.WorkerCount
+	maxWorkers := s.Engine.storeParallelBudget()
 	if maxWorkers <= 1 || (s.cyclePreTenuredCount < 4 && s.cyclePreLOSCount < 2) {
 		s.drainMarkWorkLocked(-1)
 		return
@@ -465,7 +540,7 @@ func (s *Store) drainMarkWorkConcurrent() {
 			p.done = true
 		}
 	}, func(workerIdx, _ int) {
-		if p.done {
+		if p.pending.Load() == 0 {
 			return
 		}
 		p.worker(workerIdx)
@@ -503,7 +578,7 @@ func (s *Store) drainMarkWorkConcurrent() {
 // sweep, no Store.mu held). Returns the merged empty-block quarantine list.
 func (s *Store) sweepBlocksParallel(ptrPre, noPtrPre []*cage.BlockHeader) []*cage.BlockHeader {
 	total := len(ptrPre) + len(noPtrPre)
-	maxWorkers := s.Engine.Config.WorkerCount
+	maxWorkers := s.Engine.storeParallelBudget()
 	if maxWorkers <= 1 || total < 8 {
 		var emptyQuarantine []*cage.BlockHeader
 		for _, b := range ptrPre {
@@ -585,7 +660,17 @@ func (s *Store) sweepBlocksParallel(ptrPre, noPtrPre []*cage.BlockHeader) []*cag
 func (s *Store) filterMinorDirtyBlocksParallel() []*cage.BlockHeader {
 	blocks := s.tenuredBlocks
 	total := len(blocks)
-	maxWorkers := s.Engine.Config.WorkerCount
+	maxWorkers := s.Engine.storeParallelBudget()
+	if maxWorkers <= 1 {
+		var dirty []*cage.BlockHeader
+		c := s.Engine.Cage
+		for _, blk := range blocks {
+			if swarHasMinorDirty(c.ChunkCards(blk.ChunkIdx)) {
+				dirty = append(dirty, blk)
+			}
+		}
+		return dirty
+	}
 	if maxWorkers > total/32 {
 		maxWorkers = total / 32
 		if maxWorkers < 2 {

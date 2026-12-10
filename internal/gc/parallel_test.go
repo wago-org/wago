@@ -9,6 +9,7 @@ package gc
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -128,9 +129,9 @@ func TestDredgeParallelMarkAndSweepCorrectness(t *testing.T) {
 
 // BenchmarkDredgeParallelSingleStoreScaling measures single-Store DREDGE major
 // GC cycle time (concurrent Green-Tea parallel mark + parallel sweep) as
-// WorkerCount increases from 1 -> 2 -> 4 -> 8 on a ~12 MiB retained object graph.
+// WorkerCount increases from 1 -> 2 -> 4 -> 8 -> 16 on a ~12 MiB retained object graph.
 func BenchmarkDredgeParallelSingleStoreScaling(b *testing.B) {
-	for _, workers := range []int{1, 2, 4, 8} {
+	for _, workers := range []int{1, 2, 4, 8, 16} {
 		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
 			// 64 trees of depth 12 = 64 * 8,191 = 524,224 live nodes (~8.4 MiB live across ~300 blocks)
 			eng, st, _ := buildParallelGraph(b, workers, 64, 12)
@@ -142,6 +143,116 @@ func BenchmarkDredgeParallelSingleStoreScaling(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				st.CollectMajor()
+			}
+			b.StopTimer()
+		})
+	}
+}
+
+// BenchmarkDredgeMultiStoreScaling measures 8 concurrent DREDGE Stores sharing
+// one Engine collecting simultaneously as WorkerCount scales 1 -> 2 -> 4 -> 8 -> 16.
+func BenchmarkDredgeMultiStoreScaling(b *testing.B) {
+	const numStores = 8
+	for _, workers := range []int{1, 2, 4, 8, 16} {
+		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
+			cfg := Config{
+				Mode:        ModeDredge,
+				WorkerCount: workers,
+			}
+			eng, err := NewEngine(cfg)
+			if err != nil {
+				b.Fatalf("NewEngine: %v", err)
+			}
+			defer eng.Close()
+			nodeDesc, err := eng.Registry.RegisterSingle(types.TypeSpec{
+				Kind:  types.KindStruct,
+				Final: true,
+				Fields: []types.FieldSpec{
+					{Storage: types.StorageI32, Mutable: true},
+					{Storage: types.StorageGCWord, Mutable: true},
+					{Storage: types.StorageGCWord, Mutable: true},
+				},
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			arrDesc, err := eng.Registry.RegisterSingle(types.TypeSpec{
+				Kind:        types.KindArray,
+				Final:       true,
+				ElemStorage: types.StorageGCWord,
+				ElemMutable: true,
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			valOff := uintptr(nodeDesc.Fields[0].Offset)
+			leftOff := nodeDesc.Fields[1].Offset
+			rightOff := nodeDesc.Fields[2].Offset
+
+			stores := make([]*Store, numStores)
+			for si := 0; si < numStores; si++ {
+				st, err := eng.NewStore(cfg)
+				if err != nil {
+					b.Fatal(err)
+				}
+				stores[si] = st
+				rootsArr := new(types.WasmRef)
+				st.RegisterGlobalRoot(rootsArr)
+				st.EnterRunning()
+				arr, err := st.AllocPretenuredArray(arrDesc.ID, 16)
+				if err != nil {
+					b.Fatal(err)
+				}
+				*rootsArr = arr
+				var makeTree func(d int, val uint32) types.WasmRef
+				makeTree = func(d int, val uint32) types.WasmRef {
+					ref, err := st.AllocStruct(nodeDesc.ID)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if d == 0 {
+						*(*uint32)(unsafe.Pointer(eng.Cage.RefToAddr(ref) + valOff)) = val
+						return ref
+					}
+					h := st.PushRoot(ref)
+					left := makeTree(d-1, val*2+1)
+					lh := st.PushRoot(left)
+					right := makeTree(d-1, val*2+2)
+					ref, _ = st.RootTable.Get(h)
+					left, _ = st.RootTable.Get(lh)
+					*(*uint32)(unsafe.Pointer(eng.Cage.RefToAddr(ref) + valOff)) = val
+					_ = st.StructSetRef(ref, leftOff, left)
+					_ = st.StructSetRef(ref, rightOff, right)
+					st.PopRoot(lh)
+					st.PopRoot(h)
+					return ref
+				}
+				for t := 0; t < 16; t++ {
+					tr := makeTree(11, uint32(t+1)) // 16 * 4095 = 65,520 live nodes per Store
+					_ = st.ArraySetRef(*rootsArr, uint32(t), tr)
+				}
+				st.MinorGCLocked()
+				st.LeaveRunning()
+				st.CollectMajor()
+			}
+			defer func() {
+				for _, st := range stores {
+					st.Close()
+				}
+			}()
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var wg sync.WaitGroup
+				wg.Add(numStores)
+				for si := 0; si < numStores; si++ {
+					st := stores[si]
+					go func() {
+						defer wg.Done()
+						st.CollectMajor()
+					}()
+				}
+				wg.Wait()
 			}
 			b.StopTimer()
 		})

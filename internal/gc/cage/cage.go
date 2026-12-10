@@ -757,23 +757,32 @@ func (hdr *BlockHeader) SetMarkBitAtomic(off uintptr) bool {
 	word := gran >> 6
 	bit := uint64(1) << (gran & 63)
 	addr := &hdr.MarkBits[word]
-	for {
-		old := atomic.LoadUint64(addr)
-		if old&bit != 0 {
-			return false
-		}
-		if atomic.CompareAndSwapUint64(addr, old, old|bit) {
-			return true
-		}
+	if atomic.LoadUint64(addr)&bit != 0 {
+		return false
 	}
+	return (atomicOrUint64(addr, bit) & bit) == 0
 }
 
 // MarkLinesAtomic atomically marks all 128 B lines covered by an object at
-// [off, off+size) (relative to block start).
+// [off, off+size) (relative to block start). The common single-line case
+// (size <= 128 B without straddling a line boundary) is inlineable.
 func (hdr *BlockHeader) MarkLinesAtomic(off, size uintptr) {
 	if size == 0 {
 		return
 	}
+	if (off&(LineSize-1))+size <= LineSize {
+		l := (off - BlockHeaderSize) >> LineShift
+		addr := &hdr.LineMarks[l>>6]
+		bit := uint64(1) << (l & 63)
+		if atomic.LoadUint64(addr)&bit == 0 {
+			atomicOrUint64Void(addr, bit)
+		}
+		return
+	}
+	hdr.markLinesAtomicSlow(off, size)
+}
+
+func (hdr *BlockHeader) markLinesAtomicSlow(off, size uintptr) {
 	firstLine := (off - BlockHeaderSize) >> LineShift
 	lastLine := (off + size - 1 - BlockHeaderSize) >> LineShift
 	if lastLine >= LinesPerBlock {
@@ -795,14 +804,8 @@ func (hdr *BlockHeader) MarkLinesAtomic(off, size uintptr) {
 			mask = ((uint64(1) << count) - 1) << lo
 		}
 		addr := &hdr.LineMarks[w]
-		for {
-			old := atomic.LoadUint64(addr)
-			if old&mask == mask {
-				break
-			}
-			if atomic.CompareAndSwapUint64(addr, old, old|mask) {
-				break
-			}
+		if atomic.LoadUint64(addr)&mask != mask {
+			atomicOrUint64Void(addr, mask)
 		}
 		l = end + 1
 	}

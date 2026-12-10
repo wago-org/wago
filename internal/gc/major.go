@@ -418,6 +418,8 @@ func (s *Store) runConcurrentCycle() {
 	if s.closed.Load() {
 		return
 	}
+	s.Engine.activeCycles.Add(1)
+	defer s.Engine.activeCycles.Add(-1)
 
 	// 1. Start handshake (Section 5.3): runs under unified Store lock if not
 	// already started inline by the mutator at the end of minorGC.
