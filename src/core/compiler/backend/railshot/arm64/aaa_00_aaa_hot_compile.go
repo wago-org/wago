@@ -1934,7 +1934,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	nLocals := hints.nLocals
 
 	sc.reset()
-	sc.asm.DenseIdxDisp = hints.memOpCount() >= 8
+	sc.asm.DenseIdxDisp = true
 	// The encoder accepts only a tiny straight-line window whose instructions
 	// preserve the base, index, and X16. Branches and unknown words terminate the
 	// proof, so check-elided code can use the same local reuse safely.
