@@ -10,6 +10,8 @@
 package arm64
 
 import (
+	"math/bits"
+
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
@@ -84,21 +86,18 @@ func (f *fn) reconcileLocals() {
 	if !f.usesCalls {
 		return
 	}
-	// Call-making functions with no local pins retain the register-call frame
-	// shape but have no local register state to reconcile.
-	if f.pinnedLocalMask == 0 && f.fpinnedLocalMask == 0 {
+	if f.pinSlotMask == 0 {
 		return
 	}
-	for x := 0; x < f.nLocals; x++ {
-		reg, isFloat, ok := f.pinReg(x)
-		if !ok {
-			continue
-		}
-		switch f.locals[x].state {
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
+		d := f.locals[x]
+		switch d.state {
 		case lsMem:
-			f.loadLocalReg(x, reg, isFloat)
+			f.loadLocalReg(x, d.reg, d.isFloat)
 		case lsReg:
-			f.storeLocalReg(x, reg, isFloat)
+			f.storeLocalReg(x, d.reg, d.isFloat)
 		}
 		f.locals[x].state = lsStackReg
 	}
@@ -138,22 +137,20 @@ func (f *fn) convergeEdgeToWithDead(target *packedLocStates, deadGP, deadFP regM
 	}
 	// Merge snapshots describe only register-homed locals. Avoid allocating and
 	// copying an all-dead snapshot for call-making functions with no local pins.
-	if f.pinnedLocalMask == 0 && f.fpinnedLocalMask == 0 {
+	if f.pinSlotMask == 0 {
 		return
 	}
 	firstEdge := target.empty()
 	if !registerTarget || !firstEdge {
-		for x := range locals {
+		for m := f.pinSlotMask; m != 0; m &= m - 1 {
+			slot := bits.TrailingZeros64(m)
+			x := int(f.pinnedLocals[slot])
 			local := &locals[x]
-			reg, isFloat := local.reg, local.isFloat
-			if reg == regNone {
-				continue
-			}
 			// The first edge may choose a register-only target. Later edges
 			// materialize a dirty slot only when the recorded target requires it.
-			if locals[x].state == lsReg && (!registerTarget || target.get(x) != lsReg) {
-				f.storeLocalReg(x, reg, isFloat)
-				locals[x].state = lsStackReg
+			if local.state == lsReg && (!registerTarget || target.get(slot) != lsReg) {
+				f.storeLocalReg(x, local.reg, local.isFloat)
+				local.state = lsStackReg
 			}
 		}
 	}
@@ -162,12 +159,15 @@ func (f *fn) convergeEdgeToWithDead(target *packedLocStates, deadGP, deadFP regM
 		preferEntry := registerTarget && implicitEntryRegisterMergeEnabled && preferredEntry != nil && !preferredEntry.empty()
 		changed := false
 		if preferEntry {
-			for x := range locals {
+			t.present = true
+			for m := f.pinSlotMask; m != 0; m &= m - 1 {
+				slot := bits.TrailingZeros64(m)
+				x := int(f.pinnedLocals[slot])
 				local := &locals[x]
 				state := local.state
 				// An implicit false edge already guarantees this register. Choosing
 				// it here avoids a second state walk and a false-edge store stub.
-				if local.reg != regNone && preferredEntry.get(x) == lsReg && state != lsReg {
+				if preferredEntry.get(slot) == lsReg && state != lsReg {
 					if state == lsMem {
 						f.loadLocalReg(x, local.reg, local.isFloat)
 						local.state = lsStackReg
@@ -175,10 +175,10 @@ func (f *fn) convergeEdgeToWithDead(target *packedLocStates, deadGP, deadFP regM
 					state = lsReg
 					changed = true
 				}
-				t.set(x, state)
+				t.set(slot, state)
 			}
 		} else {
-			t = packLocalStates(locals)
+			t = f.packLocalStates()
 		}
 		*target = t
 		if changed {
@@ -187,26 +187,26 @@ func (f *fn) convergeEdgeToWithDead(target *packedLocStates, deadGP, deadFP regM
 		return
 	}
 	t := *target
-	for x := range locals {
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
 		local := &locals[x]
 		reg, isFloat := local.reg, local.isFloat
-		if reg == regNone {
-			continue
-		}
-		if (t.get(x) == lsStackReg || t.get(x) == lsReg) && locals[x].state == lsMem {
+		if (t.get(slot) == lsStackReg || t.get(slot) == lsReg) && local.state == lsMem {
 			dead := deadGP.has(reg)
 			if isFloat {
 				dead = deadFP.has(reg)
 			}
 			if dead {
-				t.set(x, lsMem)
+				t.set(slot, lsMem)
 				f.stats.peep("merge-dead-reload")
 				continue
 			}
 			f.loadLocalReg(x, reg, isFloat)
-			locals[x].state = lsStackReg
+			local.state = lsStackReg
 		}
 	}
+	*target = t
 }
 
 // planForwardMergeDeadLocals returns fixed register masks for target locals
@@ -220,22 +220,21 @@ func (f *fn) planForwardMergeDeadLocals(r *wasm.Reader, target, source packedLoc
 	}
 	var candidates [64]shared.MergeLocalCandidate
 	n := 0
-	for x := 0; x < f.nLocals; x++ {
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
 		state := f.locals[x].state
 		if !source.empty() {
-			state = source.get(x)
+			state = source.get(slot)
 		}
-		if target.get(x) != lsStackReg || state != lsMem {
+		if target.get(slot) != lsStackReg || state != lsMem {
 			continue
 		}
-		reg, isFloat, ok := f.pinReg(x)
-		if !ok {
-			continue
-		}
+		d := f.locals[x]
 		if n == len(candidates) {
 			return 0, 0
 		}
-		candidates[n] = shared.MergeLocalCandidate{Local: uint32(x), Reg: uint8(reg), FP: isFloat}
+		candidates[n] = shared.MergeLocalCandidate{Local: uint32(x), Reg: uint8(d.reg), FP: d.isFloat}
 		n++
 	}
 	if n == 0 {
@@ -254,9 +253,9 @@ func (f *fn) setLocalsState(t packedLocStates) {
 	if !f.usesCalls || t.empty() {
 		return
 	}
-	for x := 0; x < f.nLocals; x++ {
-		if _, _, ok := f.pinReg(x); ok {
-			f.locals[x].state = t.get(x)
-		}
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
+		f.locals[x].state = t.get(slot)
 	}
 }

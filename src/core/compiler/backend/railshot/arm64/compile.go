@@ -235,6 +235,8 @@ type fn struct {
 	locals           []localDef
 	pinnedLocalMask  regMask
 	fpinnedLocalMask regMask
+	pinSlotMask      uint64
+	pinnedLocals     [packedLocStateCapacity]uint32
 
 	// Bounded straight-line local intervals. A nonzero last-get offset plus the
 	// score marks eligibility; locals[x].reg exists only while the cache is live.
@@ -1940,8 +1942,7 @@ func (f *fn) pinLeafRegABIIntParams() {
 		if old := f.locals[i].reg; old != regNone {
 			f.pinnedLocalMask = f.pinnedLocalMask.remove(old)
 		}
-		f.locals[i].reg = intArgRegs[gp]
-		f.pinnedLocalMask = f.pinnedLocalMask.add(intArgRegs[gp])
+		f.setLocalPin(i, intArgRegs[gp], false)
 		gp++
 	}
 }

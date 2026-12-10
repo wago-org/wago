@@ -11,6 +11,7 @@ package arm64
 
 import (
 	"fmt"
+	"math/bits"
 	"slices"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
@@ -1329,12 +1330,11 @@ func (f *fn) opEnd(r *wasm.Reader) error {
 		deadGP, deadFP := f.planForwardMergeDeadLocals(r, branchState, entryState)
 		needLocals := false
 		if f.usesCalls && !branchState.empty() && !entryState.empty() {
-			for x := 0; x < f.nLocals; x++ {
-				reg, isFloat, ok := f.pinReg(x)
-				if !ok {
-					continue
-				}
-				target, source := branchState.get(x), entryState.get(x)
+			for m := f.pinSlotMask; m != 0; m &= m - 1 {
+				slot := bits.TrailingZeros64(m)
+				x := int(f.pinnedLocals[slot])
+				d := f.locals[x]
+				target, source := branchState.get(slot), entryState.get(slot)
 				if source == lsReg && target != lsReg {
 					needLocals = true
 					break
@@ -1342,9 +1342,9 @@ func (f *fn) opEnd(r *wasm.Reader) error {
 				if (target != lsStackReg && target != lsReg) || source != lsMem {
 					continue
 				}
-				dead := deadGP.has(reg)
-				if isFloat {
-					dead = deadFP.has(reg)
+				dead := deadGP.has(d.reg)
+				if d.isFloat {
+					dead = deadFP.has(d.reg)
 				}
 				if !dead {
 					needLocals = true
@@ -1421,8 +1421,10 @@ func (f *fn) opEnd(r *wasm.Reader) error {
 	if endReachable {
 		if fr.kind != cfLoop {
 			if fr.isColdTupleLoopExit() {
-				for x := range f.locals {
-					f.locals[x].state = entryState.get(x)
+				for m := f.pinSlotMask; m != 0; m &= m - 1 {
+					slot := bits.TrailingZeros64(m)
+					x := int(f.pinnedLocals[slot])
+					f.locals[x].state = entryState.get(slot)
 				}
 			} else if fr.has(ctrlCallFreeRegion) {
 				f.markPinnedLocalsDirty()
@@ -1569,7 +1571,7 @@ func (f *fn) opBrWithArithmeticFlags(r *wasm.Reader, conditional bool, arithmeti
 	fr := &f.ctrl[fi]
 	reconcileMark := f.a.Len()
 	canDefer := f.callFreeLoopExit(fi)
-	var saved localStateSnapshot
+	var saved packedLocStates
 	if canDefer {
 		saved, canDefer = f.snapshotLocalStates()
 	}

@@ -75,10 +75,12 @@ func (h *funcHints) markLoopIntConsts() {
 	h.callRelocSites |= callRelocLoopIntConstMask
 }
 
+const maxScoredLocals = 512
+
 func retainedLocalScoreCount(h funcHints) int {
 	n := int(h.localCount)
-	if n > 64 && !h.flags.has(hintIntervalRegionStorage) {
-		return 64
+	if n > maxScoredLocals && !h.flags.has(hintIntervalRegionStorage) {
+		return maxScoredLocals
 	}
 	return n
 }

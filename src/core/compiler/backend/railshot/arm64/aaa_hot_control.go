@@ -63,7 +63,7 @@ func (f *fn) appendFrameColdEdge(fr *ctrlFrame, edge coldEdge) {
 
 func (f *fn) convergeFrameEntryState(fr *ctrlFrame) {
 	if f.frameLocalsDie(fr) {
-		state := packLocalStates(f.locals[:f.nLocals])
+		state := f.packLocalStates()
 		f.ensureCtrlMerge(fr).entryState = state
 		return
 	}

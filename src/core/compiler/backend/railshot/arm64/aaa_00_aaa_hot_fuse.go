@@ -389,7 +389,7 @@ func (f *fn) brIfSimpleEqz(r *wasm.Reader, top *elem, labelIdx uint32) (bool, er
 	}
 	mark := f.a.Len()
 	canDefer := f.callFreeLoopExit(fi)
-	var saved localStateSnapshot
+	var saved packedLocStates
 	if canDefer {
 		saved, canDefer = f.snapshotLocalStates()
 	}
@@ -464,7 +464,7 @@ func (f *fn) brIfFusedSet(top *elem, labelIdx uint32, setLocal int) error {
 	fr := &f.ctrl[fi]
 	reconcileMark := f.a.Len()
 	canDefer := f.callFreeLoopExit(fi)
-	var saved localStateSnapshot
+	var saved packedLocStates
 	if canDefer {
 		saved, canDefer = f.snapshotLocalStates()
 	}

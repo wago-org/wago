@@ -212,7 +212,7 @@ func (f *fn) reserveInlineLocals(callees []*inlineTarget, targets inlineTargetTa
 				// slots, so this representation is exact on every successful path.
 				f.localSlot = append(f.localSlot, uint32(f.nLocalSlots))
 				f.nLocalSlots += lt.stackSlots()
-				f.locals = append(f.locals, localDef{reg: regNone, state: lsMem})
+				f.locals = append(f.locals, localDef{reg: regNone, state: lsMem, pinSlot: unpinnedSlot})
 			}
 		}
 		if t.tailLoop() && !f.makesCalls {
@@ -220,8 +220,7 @@ func (f *fn) reserveInlineLocals(callees []*inlineTarget, targets inlineTargetTa
 			for i := base; i < len(f.localType); i++ {
 				for _, reg := range pool {
 					if !f.reserved.has(reg) && !f.pinnedLocalMask.has(reg) {
-						f.locals[i].reg = reg
-						f.pinnedLocalMask = f.pinnedLocalMask.add(reg)
+						f.setLocalPin(i, reg, false)
 						break
 					}
 				}
@@ -241,8 +240,7 @@ func (f *fn) reserveInlineLocals(callees []*inlineTarget, targets inlineTargetTa
 					if reg == mergeReg || f.reserved.has(reg) || f.pinnedLocalMask.has(reg) || f.pinnedLocalMask.count() >= gpPinLimit(f.reserved) {
 						continue
 					}
-					f.locals[i].reg = reg
-					f.pinnedLocalMask = f.pinnedLocalMask.add(reg)
+					f.setLocalPin(i, reg, false)
 					if t.tupleControl {
 						f.stats.peep("inline-integer-tuple-local-pin")
 					} else {

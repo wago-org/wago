@@ -604,8 +604,8 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		}
 		intervalStorage := intervalRegionHintStorageEligible(lc.policy.EnabledOption(optIntervalRegionPins), len(lc.m.Code[fIdx].BodyBytes), nLocals, moduleEH)
 		scoreCount := nLocals
-		if nLocals > 64 && !intervalStorage {
-			scoreCount = 64
+		if nLocals > maxScoredLocals && !intervalStorage {
+			scoreCount = maxScoredLocals
 		}
 		if cap(localScoresBuf) < scoreCount {
 			localScoresBuf = make([]uint32, scoreCount)

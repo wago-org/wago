@@ -3010,8 +3010,8 @@ func computeModuleHintsWithWorkersResidencyPolicy(m *wasm.Module, nGlobals, impo
 		intervalStorage := intervalRegionHintStorageEligible(policy.EnabledOption(optIntervalRegionPins), len(m.Code[i].BodyBytes), count, storageModuleEH)
 		wideScores := policy.EnabledOption(optWideLocalPins) && count > 64 && count <= maxWideLocalPinsLocals && !storageModuleEH && len(gcTypeLayouts) == 0
 		scoreCount := count
-		if count > 64 && !intervalStorage && !wideScores {
-			scoreCount = 64
+		if count > maxScoredLocals && !intervalStorage && !wideScores {
+			scoreCount = maxScoredLocals
 		}
 		if scoreCount > int(^uint(0)>>1)-totalScores {
 			return nil, funcHintSidecar{}, nil, fmt.Errorf("function hint locals overflow")
@@ -4227,20 +4227,6 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	if len(gpPool) > maxPins {
 		gpPool = gpPool[:maxPins]
 	}
-	// Wide functions keep their conservative stack policy except for bounded
-	// numeric loop bodies. Two pins per bank preserve a large transient floor.
-	wideLocalPins := f.opt(optWideLocalPins) && hints.hasWideLocalScores() && pinLocals &&
-		hints.flags.has(hintHasLoop) && !moduleHasSIMD && len(custom) == 0 && len(gcTypeLayouts) == 0 && gcFrameRoots == nil
-	if nLocals > 64 {
-		if wideLocalPins {
-			if len(gpPool) > 2 {
-				gpPool = gpPool[:2]
-			}
-			f.stats.peep("wide-local-pins")
-		} else {
-			pinLocals = false
-		}
-	}
 	if !pinLocals {
 		gpPool = nil
 	}
@@ -4261,9 +4247,6 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	fpPinLimit := baseFPPins
 	if f.opt(optExtendedFPPins) {
 		fpPinLimit = len(pinnedFLocalRegs)
-	}
-	if wideLocalPins && fpPinLimit > 2 {
-		fpPinLimit = 2
 	}
 	if !pinLocals {
 		fpPinLimit = 0
@@ -4752,7 +4735,7 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 	}
 	gp := f.sc.gpPinCandidates[:0]
 	if len(gpPool) != 0 {
-		for i := 0; i < f.nLocals; i++ {
+		for i := 0; i < f.nLocals && i < len(scores); i++ {
 			if f.localType[i] == mtI32 || f.localType[i] == mtI64 {
 				n := insertGPCandidate(gp, gpCand{idx: uint32(i), score: localHotness(scores[i])}, len(gpPool))
 				gp = gp[:n]
@@ -4780,7 +4763,7 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 		// are actually used (score > 0): pinning a cold local there costs prologue
 		// and call-spill traffic for nothing. Zero-score candidates still fill the
 		// base slots so byte-backed decoded bodies keep the first-N fallback.
-		if k >= len(pinnedLocalRegs) && c.score == 0 {
+		if (k >= len(pinnedLocalRegs) || f.nLocals > 64) && c.score == 0 {
 			break
 		}
 		idx := int(c.idx)
@@ -4808,7 +4791,7 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 	}
 	fc := f.sc.fpPinCandidates[:0]
 	if fpPinLimit != 0 {
-		for i := 0; i < f.nLocals; i++ {
+		for i := 0; i < f.nLocals && i < len(scores); i++ {
 			if f.localType[i].isFloat() || (pinV128 && f.localType[i] == mtV128) {
 				n := insertLocalCandidate(fc, uint16(i), scores, fpPinLimit)
 				fc = fc[:n]
@@ -4817,6 +4800,9 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 	}
 	for k, local := range fc {
 		if k >= fpPinLimit {
+			break
+		}
+		if f.nLocals > 64 && localHotness(scores[int(local)]) == 0 {
 			break
 		}
 		i := int(local)

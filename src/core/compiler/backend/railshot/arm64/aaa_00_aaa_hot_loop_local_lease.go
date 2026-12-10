@@ -233,8 +233,7 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 	for i := 0; i < n; i++ {
 		x, reg := int(plan.local[i]), plan.reg[i]
 		zero := f.locals[x].state == lsConstZero
-		f.locals[x].reg = reg
-		f.pinnedLocalMask = f.pinnedLocalMask.add(reg)
+		f.setLocalPin(x, reg, false)
 		if zero {
 			f.materializeZeroLocal(x, false)
 		} else {
@@ -261,9 +260,8 @@ func (f *fn) finishLoopLocalLease(depth int) {
 	for i := 0; i < int(plan.count); i++ {
 		x, reg := int(plan.local[i]), plan.reg[i]
 		f.storeLocalReg(x, reg, false)
-		f.locals[x].reg = regNone
+		f.clearLocalPin(x)
 		f.locals[x].state = lsMem
-		f.pinnedLocalMask = f.pinnedLocalMask.remove(reg)
 	}
 	f.loopLocalLease = loopLocalLease{}
 }

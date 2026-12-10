@@ -1422,8 +1422,8 @@ func computeModuleHintsWithGrowCalls(m *wasm.Module, nGlobals, importedFuncs, wo
 		}
 		intervalStorage := intervalRegionHintStorageEligible(policy.EnabledOption(optIntervalRegionPins), len(m.Code[i].BodyBytes), count, storageModuleEH)
 		scoreCount := count
-		if count > 64 && !intervalStorage {
-			scoreCount = 64
+		if count > maxScoredLocals && !intervalStorage {
+			scoreCount = maxScoredLocals
 		}
 		if scoreCount > int(^uint(0)>>1)-totalScores {
 			return nil, funcHintSidecar{}, nil, fmt.Errorf("function hint locals overflow")
@@ -2384,18 +2384,8 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	if len(gpPool) > maxPins {
 		gpPool = gpPool[:maxPins]
 	}
-	// Wide local tables begin canonical so their many borrowed values cannot consume
-	// the target-derived transient floor. There is no failed-attempt retry.
 	if !pinLocals {
 		gpPool = nil
-	} else if nLocals > 64 {
-		if !hasCall && hints.flags.has(hintIntervalRegionStorage) && len(hints.localScore) == nLocals && f.opt(optWideReusePins) {
-			if len(gpPool) > 4 {
-				gpPool = gpPool[:4]
-			}
-		} else {
-			gpPool = nil
-		}
 	}
 	// Hot mutable-int globals share the GP pin pool with locals, holding their VALUE
 	// in the register (WARP's model). In call-free functions any loop-accessed global
@@ -2728,12 +2718,13 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 	} else {
 		f.locals = f.locals[:f.nLocals]
 	}
+	f.pinSlotMask = 0
 	for i := range f.locals {
 		facts := valueFacts(0)
 		if f.localFactsEnabled && i >= f.nParams && f.localType[i] == mtI32 {
 			facts = factUpper32Zero | factBoolean // declared locals start at zero
 		}
-		f.locals[i] = localDef{reg: regNone, facts: facts, state: lsReg}
+		f.locals[i] = localDef{reg: regNone, facts: facts, state: lsReg, pinSlot: unpinnedSlot}
 	}
 	// Module-pinned globals (installModuleGlobals) already occupy globalReg
 	// entries; keep them and size for whichever view is larger.
@@ -2752,26 +2743,22 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 	gp := gpStorage[:len(gpPool)]
 	gpCount := 0
 	if len(gpPool) != 0 {
-		if f.nLocals > 64 {
-			for i := 0; i < f.nLocals && i < 256; i++ {
-				if (f.localType[i] == mtI32 || f.localType[i] == mtI64) && i < len(f.wideReuseScore) && f.wideReuseScore[i] != 0 {
-					gpCount = insertGPCandidate(gp, gpCount, gpCand{idx: uint32(i), score: f.wideReuseScore[i]})
+		scoreLen := len(scores)
+		for i := 0; i < f.nLocals; i++ {
+			if f.localType[i] == mtI32 || f.localType[i] == mtI64 {
+				var score uint32
+				if i < scoreLen {
+					score = localHotness(scores[i])
 				}
-			}
-		} else {
-			for i := 0; i < f.nLocals; i++ {
-				if f.localType[i] == mtI32 || f.localType[i] == mtI64 {
-					gpCount = insertGPCandidate(gp, gpCount, gpCand{idx: uint32(i), score: localHotness(scores[i])})
+				if i < len(f.wideReuseScore) && f.wideReuseScore[i] > score {
+					score = f.wideReuseScore[i]
 				}
+				gpCount = insertGPCandidate(gp, gpCount, gpCand{idx: uint32(i), score: score})
 			}
 		}
 	}
 	loopMin := uint32(loopWeight(1))
-	// Wide-table reservations are limited to the analyzed locals.
 	for _, gh := range globalHints {
-		if f.nLocals > 64 {
-			continue
-		}
 		g := int(gh.Index)
 		if gh.Score < loopMin || f.isModuleGlobal(g) || hasCall && !gh.Eligible {
 			continue
@@ -2819,8 +2806,9 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 		if c.global {
 			f.globalReg[idx] = gpPool[k]
 			f.stats.addPinnedGlobalValue()
+			f.pinnedLocalMask = f.pinnedLocalMask.add(gpPool[k])
 		} else {
-			f.locals[idx].reg = gpPool[k]
+			f.setLocalPin(idx, gpPool[k], false)
 			f.stats.addPinnedLocal()
 			if f.nLocals > 64 {
 				f.stats.peep("wide-reuse-local-pin")
@@ -2829,14 +2817,13 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 				}
 			}
 		}
-		f.pinnedLocalMask = f.pinnedLocalMask.add(gpPool[k])
 	}
 	// Float and v128 locals share the V pin pool. Call boundaries home vector
 	// locals at full width and recover them lazily after the call.
 	pinV128 := buildfeatures.SIMD != 0 && f.opt(optV128Pins)
 	hotV128Candidates := 0
-	if pinLocals && f.nLocals <= 64 {
-		for i := 0; i < f.nLocals; i++ {
+	if pinLocals {
+		for i := 0; i < f.nLocals && i < len(scores); i++ {
 			if pinV128 && f.localType[i] == mtV128 && localHotness(scores[i]) > 0 {
 				hotV128Candidates++
 			}
@@ -2863,9 +2850,7 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 	} else if hasCall && fpPinLimit > 27 {
 		fpPinLimit = 27
 	}
-	if !pinLocals || f.nLocals > 64 {
-		// Keep very wide signatures canonical so optional V-register pins cannot
-		// consume the transient register floor.
+	if !pinLocals {
 		fpPinLimit = 0
 	}
 	var fcStorage [32]uint16 // bounded by the 32-register architectural V file
@@ -2875,7 +2860,7 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 	fc := fcStorage[:fpPinLimit]
 	fcCount := 0
 	if fpPinLimit != 0 {
-		for i := 0; i < f.nLocals; i++ {
+		for i := 0; i < f.nLocals && i < len(scores); i++ {
 			if f.localType[i].isFloat() || (pinV128 && f.localType[i] == mtV128) {
 				fcCount = insertLocalCandidate(fc, fcCount, uint16(i), scores)
 			}
@@ -2884,12 +2869,10 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 	usedFP := 0
 	for k, local := range fc[:fcCount] {
 		i := int(local)
-		if deepV128Pins && localHotness(scores[i]) == 0 {
+		if (deepV128Pins || f.nLocals > 64) && localHotness(scores[i]) == 0 {
 			break
 		}
-		f.locals[i].reg = pinnedFLocalRegs[k]
-		f.locals[i].isFloat = true
-		f.fpinnedLocalMask = f.fpinnedLocalMask.add(pinnedFLocalRegs[k])
+		f.setLocalPin(i, pinnedFLocalRegs[k], true)
 		f.stats.addPinnedLocal()
 		usedFP++
 	}
