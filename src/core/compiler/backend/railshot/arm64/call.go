@@ -2519,7 +2519,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 	f.pinned = f.pinned.remove(ref)
 	f.release(ref)
 
-	if sigFitsRegABI(ft) && sigIsIntOnly(ft) || sigFitsReferenceResultRegABI(ft) {
+	if f.opt(optRegABI) && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft)) {
 		roots := f.rootsBottomToTop()
 		types := make([]machineType, len(roots))
 		var gcRoots []bool
@@ -2539,10 +2539,10 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		f.stripDescriptorHomeTags(home)
 		f.pinned = f.pinned.remove(home)
 		var returnOffset uint32
-		if sigFitsReferenceResultRegABI(ft) {
-			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
-		} else {
+		if sigIsIntOnly(ft) {
 			returnOffset = f.emitRegisterCallVia(ft, -1, false, -1, code)
+		} else {
+			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
 		}
 		if recordRoots {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)

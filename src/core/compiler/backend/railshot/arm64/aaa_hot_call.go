@@ -643,8 +643,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	f.trapIf(condAE, trapIndirectOOB) // idx >= length → cold stub
 
 	// 64-bit pointer arithmetic: entry address = tbl + idx*32 (TableEntryBytes).
-	f.a.LslImm64(idxReg, idxReg, 5) // idx *= 32
-	f.a.Add64(idxReg, idxReg, tbl)  // idx += tbl
+	f.a.AddShifted(idxReg, tbl, idxReg, 5, false) // idx = tbl + (idx << 5)
 	f.pinned = f.pinned.remove(tbl)
 	f.release(tbl)
 
@@ -675,17 +674,21 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	// testing the internal-entry tag, emitting the wrapper/cross-instance path, and
 	// reconciling two compiler states. The ordinary OOB/null/type checks above are
 	// still required and deliberately remain on this hot path.
-	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.monomorphicTarget >= 0 && sigFitsRegABI(ft) && sigIsIntOnly(ft) {
+	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.monomorphicTarget >= 0 && sigFitsRegABI(ft) {
 		f.pinned = f.pinned.remove(idxReg)
 		f.release(idxReg)
 		f.pinned = f.pinned.remove(code)
 		f.release(code)
 		f.stats.peep("monomorphic-call-indirect")
-		preservesPins := f.directCalleePreservesPins(f.monomorphicTarget)
-		if recordRoots {
-			preservesPins = false
+		if sigIsIntOnly(ft) {
+			preservesPins := f.directCalleePreservesPins(f.monomorphicTarget)
+			if recordRoots {
+				preservesPins = false
+			}
+			f.emitRegisterCall(f.monomorphicTarget, ft, -1, preservesPins)
+		} else {
+			f.emitMixedRegisterCallVia(f.monomorphicTarget, regNone, ft)
 		}
-		f.emitRegisterCall(f.monomorphicTarget, ft, -1, preservesPins)
 		if recordRoots {
 			if len(f.relocs) != relocBase+1 {
 				f.gcFrameRoots.Exact = false
@@ -701,7 +704,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	// once on the cold-failure branches and call the selected internal entry
 	// directly through the register ABI. This is the polymorphic counterpart of
 	// the monomorphic direct-call specialization above.
-	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.m.ImportedFuncCount() == 0 && len(ft.Results) <= 2 && sigFitsRegABI(ft) && sigIsIntOnly(ft) {
+	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.m.ImportedFuncCount() == 0 && len(ft.Results) <= 2 && sigFitsRegABI(ft) {
 		home := f.allocReg(maskOf(idxReg, code))
 		f.ld64(home, idxReg, 24)
 		expected := f.allocReg(maskOf(idxReg, code, home))
@@ -720,11 +723,16 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		f.stats.peep("internal-call-indirect-context-elide")
 		f.stats.peep("immutable-local-indirect-descriptor-elide")
 		f.stats.peep("immutable-local-call-indirect")
-		preservesPins := f.ehTryDepth == 0 && f.fpinnedLocalMask == 0 && immutablePreparedTableTypePreservesPins(f.m, f.immutablePreparedTargets, f.calleeHints, typeIdx)
-		if preservesPins {
-			f.stats.peep("immutable-local-call-preserve-pins")
+		var returnOffset uint32
+		if sigIsIntOnly(ft) {
+			preservesPins := f.ehTryDepth == 0 && f.fpinnedLocalMask == 0 && immutablePreparedTableTypePreservesPins(f.m, f.immutablePreparedTargets, f.calleeHints, typeIdx)
+			if preservesPins {
+				f.stats.peep("immutable-local-call-preserve-pins")
+			}
+			returnOffset = f.emitRegisterCallVia(ft, -1, preservesPins, -1, code)
+		} else {
+			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
 		}
-		returnOffset := f.emitRegisterCallVia(ft, -1, preservesPins, -1, code)
 		if recordRoots {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
 		}
@@ -739,18 +747,10 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	// therefore have valid local descriptors. Keep the entry cursor until the
 	// wrapper arm needs that descriptor, while retaining the runtime ABI tag fork.
 	localDescriptors := tableIdx == 0 && f.immutableLocalTable && f.immutableTableTyped && f.immutableTableType == canon && f.m.ImportedFuncCount() == 0
-	targetContext := idxReg
-	if !localDescriptors {
-		targetContext = f.allocReg(maskOf(idxReg, code, home))
-		f.ld64(targetContext, idxReg, 32) // canonical descriptor pointer
-		f.trapIfZero(targetContext, true, true, trapIndirectOOB)
-		f.pinned = f.pinned.remove(idxReg)
-		f.release(idxReg)
-	}
-	if sigFitsRegABI(ft) && sigIsIntOnly(ft) || sigFitsReferenceResultRegABI(ft) {
+	if f.opt(optRegABI) && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft)) {
 		// Flush once, then emit both guarded paths from the same canonical stack
-		// state. The compiler state for locals is restored before producing the
-		// wrapper path; at run time only one branch executes.
+		// state. Keep targetContext loading and tag stripping exclusively in the
+		// cold wrapper arm so same-instance regABI calls take the leanest path.
 		roots := f.rootsBottomToTop()
 		types := make([]machineType, len(roots))
 		gcRoots := f.gcRootFlags(roots)
@@ -761,48 +761,55 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 				types[i] = root.st.typ
 			}
 		}
-		f.pinned = f.pinned.add(code).add(home).add(targetContext)
+		f.pinned = f.pinned.add(code).add(home).add(idxReg)
 		f.flush()
 		savedLocals := append([]localDef(nil), f.locals...)
-		kind := f.descriptorEntryKind(home, maskOf(code, home, targetContext))
-		f.cmpImm(kind, uint32(abi.FuncRefInternalTagValue), true)
-		wrapper := f.a.Bcond(condNE)
-		// Internal entries inherit the active instance context. Resolve the
-		// descriptor's context only in the wrapper arm, where it is needed.
+		// FuncRefInternalHomeTag is bit 63 (sign bit): home < 0 iff internal regABI.
+		f.a.CmpImm64(home, 0)
+		wrapper := f.a.Bcond(condGE)
 		f.stats.peep("internal-call-indirect-context-elide")
 		if localDescriptors {
 			f.stats.peep("immutable-local-indirect-descriptor-elide")
 		}
-		f.stripDescriptorHomeTags(home)
-		f.pinned = f.pinned.remove(home)
+		f.pinned = f.pinned.remove(home).remove(idxReg)
 		var returnOffset uint32
-		if sigFitsReferenceResultRegABI(ft) {
-			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
-		} else {
+		if sigIsIntOnly(ft) {
 			returnOffset = f.emitRegisterCallVia(ft, -1, false, -1, code)
+		} else {
+			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
 		}
 		if recordRoots {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
 		}
+		f.pinned = f.pinned.remove(code)
 		done := f.a.Branch()
 		f.patchBranch19(wrapper, f.a.Len())
 		f.locals = savedLocals
 		f.setDepthTypesWithGCRoots(types, gcRoots)
-		if localDescriptors {
-			f.ld64(targetContext, targetContext, 32)
-			f.trapIfZero(targetContext, true, true, trapIndirectOOB)
-		}
+		f.pinned = f.pinned.add(code).add(home).add(idxReg)
+		targetContext := idxReg
+		f.ld64(targetContext, targetContext, 32)
+		f.trapIfZero(targetContext, true, true, trapIndirectOOB)
 		f.ld64(targetContext, targetContext, runtime.FuncRefContextOffset)
 		f.trapIfZero(targetContext, true, true, trapIndirectOOB)
 		f.st64(linMemReg, -int32(offSpillRegion), code)
 		f.pinned = f.pinned.remove(code)
 		f.release(code)
+		kind := f.descriptorEntryKind(home, maskOf(home, targetContext))
 		f.stripDescriptorHomeTags(home)
 		f.validateWrapperDescriptor(kind, home)
 		f.release(kind)
 		f.emitIndirectCallHomeAware(ft, home, targetContext, rootOffsets, recordRoots)
 		f.patchBranch26(done, f.a.Len())
 		return nil
+	}
+	targetContext := idxReg
+	if !localDescriptors {
+		targetContext = f.allocReg(maskOf(idxReg, code, home))
+		f.ld64(targetContext, idxReg, 32) // canonical descriptor pointer
+		f.trapIfZero(targetContext, true, true, trapIndirectOOB)
+		f.pinned = f.pinned.remove(idxReg)
+		f.release(idxReg)
 	}
 
 	// This signature always uses the wrapper entry and its descriptor context.
