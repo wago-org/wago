@@ -29,6 +29,7 @@ type Engine struct {
 	// Worker pool for DREDGE (started lazily on first DREDGE Store).
 	poolOnce sync.Once
 	workCh   chan *Store
+	helperCh chan func() // unbuffered persistent helper pool for intra-Store parallelism
 	stopCh   chan struct{}
 	workerWG sync.WaitGroup
 
@@ -68,10 +69,73 @@ func (e *Engine) ensureWorkerPool() {
 			e.workerWG.Add(1)
 			go e.workerLoop()
 		}
+		if n > 1 {
+			e.helperCh = make(chan func())
+			for i := 1; i < n; i++ {
+				e.workerWG.Add(1)
+				go e.helperLoop()
+			}
+		}
 		// Decay driver goroutine for DREDGE warm pools.
 		e.workerWG.Add(1)
 		go e.decayLoop()
 	})
+}
+
+func (e *Engine) helperLoop() {
+	defer e.workerWG.Done()
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case task := <-e.helperCh:
+			if task != nil {
+				task()
+			}
+		}
+	}
+}
+
+// runParallel dispatches fn(workerIdx, totalWorkers) across the caller (worker 0)
+// plus up to maxWorkers-1 idle persistent Engine helper goroutines without
+// spawning per-cycle goroutines or risking deadlock when the pool is saturated.
+// If setup != nil, setup(totalWorkers) is called on the caller before any worker
+// executes fn.
+func (e *Engine) runParallel(maxWorkers int, setup func(totalWorkers int), fn func(workerIdx, totalWorkers int)) {
+	if maxWorkers <= 1 || e.helperCh == nil {
+		if setup != nil {
+			setup(1)
+		}
+		fn(0, 1)
+		return
+	}
+	start := make(chan struct{})
+	var total int
+	var wg sync.WaitGroup
+	dispatched := 0
+	for w := 1; w < maxWorkers; w++ {
+		idx := w
+		wg.Add(1)
+		select {
+		case e.helperCh <- func() {
+			defer wg.Done()
+			<-start
+			fn(idx, total)
+		}:
+			dispatched++
+		default:
+			wg.Done()
+			goto launch
+		}
+	}
+launch:
+	total = 1 + dispatched
+	if setup != nil {
+		setup(total)
+	}
+	close(start)
+	fn(0, total)
+	wg.Wait()
 }
 
 func (e *Engine) workerLoop() {

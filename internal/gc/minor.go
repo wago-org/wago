@@ -102,10 +102,18 @@ func (s *Store) minorGC() {
 
 	// 1b. Scan MinorDirty (bit 0) cards across all tenured pointer-bearing blocks
 	// using hybrid SWAR+NEON fast pre-check and inline SWAR word loop (zero closures).
+	// On large DREDGE heaps (>= 64 tenured blocks), pre-filter dirty blocks in
+	// parallel across idle Engine helpers so clean blocks are skipped at memory-bandwidth speed.
 	c := s.Engine.Cage
-	for _, blk := range s.tenuredBlocks {
+	scanBlocks := s.tenuredBlocks
+	preFiltered := false
+	if s.cfg.Mode == ModeDredge && len(scanBlocks) >= 64 && s.Engine.Config.WorkerCount > 1 {
+		scanBlocks = s.filterMinorDirtyBlocksParallel()
+		preFiltered = true
+	}
+	for _, blk := range scanBlocks {
 		cards := c.ChunkCards(blk.ChunkIdx)
-		if !swarHasMinorDirty(cards) {
+		if !preFiltered && !swarHasMinorDirty(cards) {
 			continue
 		}
 		blkBase := uintptr(unsafe.Pointer(blk))
