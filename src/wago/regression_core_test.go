@@ -848,3 +848,109 @@ func TestRegressionGlobalCellCacheEvictionUnderStorePressure(t *testing.T) {
 	const want uint64 = (0x1122334455667788 ^ 0x0102030405060708) + (512 - 64)
 	assertRegressionResult(t, inst, "run", []uint64{want}, 4)
 }
+
+// TestRegressionWideLocalPackedStatesMerge exercises call-making functions with
+// >64 locals (and >256 locals) where assignPinnedLocals pins hot integer locals
+// via wideReuseScore and a control-flow merge calls packLocalStates /
+// convergeEdgeToWithDead. Before the fix, arm64 panicked with:
+// "runtime error: index out of range [2] with length 2".
+func TestRegressionWideLocalPackedStatesMerge(t *testing.T) {
+	uleb := func(n int) []byte {
+		var out []byte
+		for {
+			b := byte(n & 0x7f)
+			n >>= 7
+			if n != 0 {
+				b |= 0x80
+			}
+			out = append(out, b)
+			if n == 0 {
+				break
+			}
+		}
+		return out
+	}
+	section := func(id byte, payload []byte) []byte {
+		out := []byte{id}
+		out = append(out, uleb(len(payload))...)
+		return append(out, payload...)
+	}
+
+	buildWideFunc := func(numBodyLocals int) []byte {
+		var b []byte
+		// 1 local decl run: numBodyLocals x i32 (param 0 is i32)
+		b = append(b, 0x01)
+		b = append(b, uleb(numBodyLocals)...)
+		b = append(b, 0x7f)
+		// local 1 = param 0
+		b = append(b, 0x20, 0x00, 0x21, 0x01)
+		// block { loop {
+		//   local 2 = call 0(local 1)
+		//   local 1 = local 2 + 1
+		//   local 0 = local 0 - 1
+		//   br_if 1 (i32.eqz (local 0))
+		//   br 0
+		// } }
+		b = append(b, 0x02, 0x40) // block
+		b = append(b, 0x03, 0x40) // loop
+		// Repeat uses of local 1 and local 2 so wideReuseScore pins them
+		b = append(b, 0x20, 0x01, 0x10, 0x00, 0x21, 0x02) // local.set 2 (call 0 (local.get 1))
+		b = append(b, 0x20, 0x02, 0x20, 0x01, 0x6a, 0x21, 0x01)
+		b = append(b, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x21, 0x01)
+		b = append(b, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x45, 0x0d, 0x01)
+		b = append(b, 0x0c, 0x00)
+		b = append(b, 0x0b, 0x0b)       // end loop, end block
+		b = append(b, 0x20, 0x01, 0x0b) // return local 1
+		return b
+	}
+
+	// Func 0: callee (i32) -> (i32): return param0 + 3
+	callee := []byte{0x00, 0x20, 0x00, 0x41, 0x03, 0x6a, 0x0b}
+	wide72 := buildWideFunc(72)
+	wide300 := buildWideFunc(300)
+
+	var mod []byte
+	mod = append(mod, 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
+	// Type 0: (i32) -> (i32)
+	mod = append(mod, section(1, []byte{0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f})...)
+	// 3 funcs all type 0
+	mod = append(mod, section(3, []byte{0x03, 0x00, 0x00, 0x00})...)
+	// Exports: "wide72" -> func 1, "wide300" -> func 2
+	var expPayload []byte
+	expPayload = append(expPayload, 0x02)
+	expPayload = append(expPayload, 6)
+	expPayload = append(expPayload, "wide72"...)
+	expPayload = append(expPayload, 0x00, 0x01)
+	expPayload = append(expPayload, 7)
+	expPayload = append(expPayload, "wide300"...)
+	expPayload = append(expPayload, 0x00, 0x02)
+	mod = append(mod, section(7, expPayload)...)
+	// Code section
+	var codePayload []byte
+	codePayload = append(codePayload, 0x03)
+	for _, fnBody := range [][]byte{callee, wide72, wide300} {
+		codePayload = append(codePayload, uleb(len(fnBody))...)
+		codePayload = append(codePayload, fnBody...)
+	}
+	mod = append(mod, section(10, codePayload)...)
+
+	rt := wago.NewRuntime()
+	t.Cleanup(func() { _ = rt.Close() })
+
+	compiled, err := rt.Compile(mod)
+	if err != nil {
+		t.Fatalf("compile failed: %v", err)
+	}
+	t.Cleanup(func() { _ = compiled.Compiled().Close() })
+
+	inst, err := rt.Instantiate(context.Background(), compiled)
+	if err != nil {
+		t.Fatalf("instantiate failed: %v", err)
+	}
+	t.Cleanup(func() { _ = inst.Close() })
+
+	// Recurrence: start x=4; each step x = (x + 3) + x + 1 = 2*x + 4
+	// 4 -> 12 -> 28 -> 60 -> 124
+	assertRegressionResult(t, inst, "wide72", []uint64{124}, 4)
+	assertRegressionResult(t, inst, "wide300", []uint64{124}, 4)
+}
