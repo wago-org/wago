@@ -93,6 +93,13 @@ func (f *fn) reconcileLocals() {
 		slot := bits.TrailingZeros64(m)
 		x := int(f.pinnedLocals[slot])
 		d := f.locals[x]
+		if f.calleeSavedABI && f.isCalleeSavedLocal(d) {
+			if d.state == lsMem {
+				f.loadLocalReg(x, d.reg, d.isFloat)
+			}
+			f.locals[x].state = lsReg
+			continue
+		}
 		switch d.state {
 		case lsMem:
 			f.loadLocalReg(x, d.reg, d.isFloat)

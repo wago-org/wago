@@ -928,6 +928,21 @@ func (a *Asm) pairQ(base uint32, rt, rt2, rn Reg, off int32) {
 	}
 }
 
+// LdpD / StpD load or store two adjacent 64-bit FP (D) registers without
+// modifying the base. off is a signed byte offset, aligned to 8 bytes, in [-512, 504].
+func (a *Asm) LdpD(rt, rt2, rn Reg, off int32) { a.pairD(0x6D400000, rt, rt2, rn, off) }
+func (a *Asm) StpD(rt, rt2, rn Reg, off int32) { a.pairD(0x6D000000, rt, rt2, rn, off) }
+
+func (a *Asm) pairD(base uint32, rt, rt2, rn Reg, off int32) {
+	if off < -512 || off > 504 || off&7 != 0 {
+		panic("arm64: D-register pair offset out of range or unaligned")
+	}
+	a.word(base | uint32((off/8)&0x7f)<<15 | r(rt2)<<10 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled && base&(1<<22) != 0 {
+		a.regallocFPWrites(uint32(1)<<r(rt) | uint32(1)<<r(rt2))
+	}
+}
+
 // LoadIdx / StoreIdx / StoreImmIdx are the base+index(+disp) linear-memory
 // accessors the port calls with the amd64 shape. AArch64 has no base+index+disp
 // form, so a nonzero displacement is folded by computing the effective address

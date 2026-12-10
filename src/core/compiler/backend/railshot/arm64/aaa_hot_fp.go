@@ -18,7 +18,7 @@ func (f *fn) fconstMask() regMask {
 }
 
 func (f *fn) blockedFRegs(avoid regMask) regMask {
-	return avoid.union(f.fpinned).union(f.fpinnedLocalMask).union(f.fconstMask()).union(f.v128ConstMask())
+	return avoid.union(f.fpinned).union(f.fpinnedLocalMask).union(f.freserved).union(f.fconstMask()).union(f.v128ConstMask())
 }
 
 // allocFReg returns a free V register, spilling the deepest float-resident stack

@@ -345,8 +345,12 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 		f.discardDeadTerminalCallLocals()
 		if localIdx >= 0 && f.directCalleePreservesFP(localIdx) {
 			// Callee uses no V8..V31 registers (at most V0..V7 in integer NEON loops).
-			// Spill/invalidate only GP pins and V0..V7; preserve all V8..V31 FP pins.
-			f.spillLocalsForClobbers(^regMask(0), regMask(0xff))
+			// Spill/invalidate only caller-saved GP pins and V0..V7; preserve V8..V31 FP pins.
+			gpClobbers := ^regMask(0)
+			if f.calleeSavedABI {
+				gpClobbers &^= f.calleeSavedGPMask
+			}
+			f.spillLocalsForClobbers(gpClobbers, regMask(0xff))
 			f.stats.peep("call-preserve-fp-pins")
 		} else {
 			f.spillLocalsForCall()
@@ -1018,7 +1022,7 @@ func (f *fn) wrapperResultsFitRegisters(results []wasm.ValType) bool {
 			gpAvail++
 		}
 	}
-	fpBlock := f.fpinnedLocalMask.union(f.fconstMask())
+	fpBlock := f.fpinnedLocalMask.union(f.freserved).union(f.fconstMask())
 	fpAvail := 0
 	for _, r := range fpAllocRegs {
 		if !fpBlock.has(r) {

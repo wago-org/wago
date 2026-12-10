@@ -244,7 +244,7 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 		}
 	}
 
-	fpBlocked := f.fpinned.union(f.fpinnedLocalMask).union(f.fconstMask())
+	fpBlocked := f.fpinned.union(f.fpinnedLocalMask).union(f.freserved).union(f.fconstMask())
 	freeFP := 0
 	for _, r := range fpAllocRegs {
 		if !fpBlocked.has(r) && f.fregUser[r] == nilNodeID {

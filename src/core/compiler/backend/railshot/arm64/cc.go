@@ -158,14 +158,13 @@ var pinnedFLocalRegs = []Reg{
 	4, 5, 6, 7,
 }
 
-// fpAllocRegs is the transient FP/SIMD operand pool. Keep the historical V0-V15
-// order first for stable codegen, then use the caller-saved V16-V31 range before
-// spilling under high vector pressure.
+// fpAllocRegs is the transient FP/SIMD operand pool. Prefer caller-saved
+// V0-V7 and V16-V31 before callee-saved V8-V14 and merge register V15.
 var fpAllocRegs = []Reg{
 	0, 1, 2, 3, 4, 5, 6, 7,
-	8, 9, 10, 11, 12, 13, 14, 15,
 	16, 17, 18, 19, 20, 21, 22, 23,
 	24, 25, 26, 27, 28, 29, 30, 31,
+	8, 9, 10, 11, 12, 13, 14, 15,
 }
 
 // isScratchGP reports whether r is one of the reserved scratch GPRs (the trailing

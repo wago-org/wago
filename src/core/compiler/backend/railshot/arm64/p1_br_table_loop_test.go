@@ -121,10 +121,14 @@ func TestP1BrTableNoEagerSpillBeforeDispatch(t *testing.T) {
 	if brPos < 0 {
 		t.Fatalf("expected jump-table BR X17 in func 1 [%d..%d)", start, end)
 	}
-	// Check the 16 instructions immediately preceding BR X17: there must be 0 SP stores!
-	windowStart := brPos - 16*4
-	if windowStart < start {
-		windowStart = start
+	// Check from the loop header up to BR X17: there must be 0 SP stores!
+	loopStart, _, ok := findTightestBackBranchLoop(cm.Code, start, end)
+	if !ok {
+		t.Fatalf("failed to locate VM dispatch loop in func 1 [%d..%d)", start, end)
+	}
+	windowStart := loopStart
+	if windowStart > brPos {
+		windowStart = brPos - 4*4
 	}
 	spStores := 0
 	for off := windowStart; off < brPos; off += 4 {

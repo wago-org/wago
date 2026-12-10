@@ -148,7 +148,12 @@ func (f *fn) prepareCallFreeLoopEntry() {
 // follows; the next read recovers lazily. Callers must emit this before a call.
 func (f *fn) spillLocalsForCall() {
 	position, discardDead := f.deadCallLocalPosition()
-	f.spillLocalsForClobbersAt(^regMask(0), ^regMask(0), discardDead, position)
+	gpClobbers, fpClobbers := ^regMask(0), ^regMask(0)
+	if f.calleeSavedABI {
+		gpClobbers &^= f.calleeSavedGPMask
+		fpClobbers &^= f.calleeSavedFPMask
+	}
+	f.spillLocalsForClobbersAt(gpClobbers, fpClobbers, discardDead, position)
 }
 
 // Loop-free interval candidates retain exact source offsets for every local's

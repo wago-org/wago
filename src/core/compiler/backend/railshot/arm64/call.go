@@ -1913,7 +1913,7 @@ func (f *fn) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) error {
 		f.spillLocalsForClobbers((1<<18)-1, 0)
 		nativeLocals, _ = f.snapshotLocalStates()
 	} else {
-		f.spillLocalsForCall()
+		f.spillLocalsForClobbers(^regMask(0), ^regMask(0))
 	}
 	f.storeModuleGlobals(X9) // cross-instance boundary: shared globals must be cell-coherent
 
@@ -1946,7 +1946,7 @@ func (f *fn) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) error {
 	f.a.LeaSP(X0, argOff)
 	f.a.LeaSP(X3, f.spillOff(resultSlot))
 	if preserveNativeLocals {
-		f.spillLocalsForCall()
+		f.spillLocalsForClobbers(^regMask(0), ^regMask(0))
 	}
 
 	// Preserve the caller's module-invariant registers (linMemReg=linMem, X27=memSize,

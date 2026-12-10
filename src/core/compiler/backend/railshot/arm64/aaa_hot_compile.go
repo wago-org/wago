@@ -328,6 +328,7 @@ func (f *fn) prologue(localScores []uint32) {
 		f.ld64(f.trapCellReg, linMemReg, -int32(offTrapCellPtr))
 	}
 	f.st64(SP, frResultsOff, X3) // results ptr (trap cell ptr lives in basedata)
+	f.emitCalleeSavePrologue()
 	if f.memSizeReg != regNone {
 		// Offset-0 entry: establish the module-wide memBytes cache. Direct wasm→wasm
 		// register-ABI calls skip this (the caller's value is valid by construction).
@@ -479,6 +480,7 @@ func (f *fn) epilogue() {
 		}
 		out += abiValSize(rt)
 	}
+	f.emitCalleeRestoreEpilogue()
 	f.addRspAt = a.Len()
 	a.Movz64(X16, 0, 0) // undo the frame; imm patched after body
 	a.Movk64(X16, 0, 1)
