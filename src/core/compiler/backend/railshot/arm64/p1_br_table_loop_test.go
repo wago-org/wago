@@ -27,8 +27,8 @@ func isSPStore(word uint32) bool {
 	if (word>>27)&7 == 7 && (word>>24)&3 == 1 && ((word>>22)&1) == 0 {
 		return true
 	}
-	// STP: bits [29:27] == 101, bit 22 == 0 (store)
-	if (word>>27)&7 == 5 && ((word>>22)&1) == 0 {
+	// STP: bits [29:27] == 101, bit 25 == 0 (load/store pair, not logical ORR), bit 22 == 0 (store)
+	if (word>>27)&7 == 5 && ((word>>25)&1) == 0 && ((word>>22)&1) == 0 {
 		return true
 	}
 	return false

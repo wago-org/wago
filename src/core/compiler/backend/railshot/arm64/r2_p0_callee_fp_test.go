@@ -34,13 +34,14 @@ func TestR2P0CalleePreservesFPNoSpillReload(t *testing.T) {
 	}
 	funcSec := []byte{2, 0, 1}
 
-	// func 0: integer-only helper with a loop (not preserveCallerPins because it has a loop,
-	// so it tests calleePreservesFP specifically!)
+	// func 0: loop-free integer-only helper (> 48B so it is not inlined and has
+	// no loop so NEON auto-vectorizers cannot run; tests calleePreservesFP specifically).
 	var helperCode []byte
-	helperCode = append(helperCode, 0x03, 0x40) // loop
-	helperCode = append(helperCode, 0x20, 0x01, 0x20, 0x00, 0x6a, 0x21, 0x01)
-	helperCode = append(helperCode, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00)
-	helperCode = append(helperCode, 0x0b, 0x20, 0x01, 0x0b)
+	helperCode = append(helperCode, 0x20, 0x00) // local.get 0
+	for i := 0; i < 16; i++ {
+		helperCode = append(helperCode, 0x41, byte(i+3), 0x6c, 0x41, byte(i+7), 0x73) // i32.mul; i32.xor
+	}
+	helperCode = append(helperCode, 0x0b)
 
 	// func 1: param 0 = n (i32), local 1 = i (i32), locals 2..13 = 12 f32 accumulators
 	var callerCode []byte

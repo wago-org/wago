@@ -382,13 +382,7 @@ func (f *fn) frameColdEdges(fr *ctrlFrame) []coldEdge {
 // backedge by forgetting clean slot guarantees. Keep canonical loop-contained
 // targets; acyclic targets can retain registers without that repeated cost.
 func (f *fn) registerOnlyMergeFor(fr *ctrlFrame) bool {
-	if !registerOnlyMergeEnabled || f.moduleEH {
-		return false
-	}
-	if fr.kind == cfLoop {
-		return true
-	}
-	return !registerMergeLoopLimitEnabled || fr.has(ctrlAcyclicLocalMerge)
+	return registerOnlyMergeEnabled && !f.moduleEH && (!registerMergeLoopLimitEnabled || fr.kind != cfLoop && fr.has(ctrlAcyclicLocalMerge))
 }
 
 func (f *fn) convergeFrameBranchState(fr *ctrlFrame) {
@@ -1158,16 +1152,10 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				// Keep live pins in registers and reload only memory-resident ones.
 				// With no call in the body, every backedge preserves that state.
 				f.prepareCallFreeLoopEntry()
-			} else if registerOnlyMergeEnabled && !f.moduleEH && callFreeLoopEntryEnabled {
-				// Calling loops can also enter register-resident (all lsReg):
-				// reload lsMem pins once before the header, keep dirty lsReg pins
-				// in registers without storing, and let actual call sites spill
-				// dirty pins lazily on demand.
-				f.prepareCallFreeLoopEntry()
-				f.convergeFrameBranchState(&fr) // records the all-lsReg target
 			} else {
-				// EH modules converge eagerly (all lsStackReg), hoisting any
-				// post-call reload out of the body.
+				// Calling loops converge eagerly (all lsStackReg), hoisting any
+				// post-call reload out of the body and avoiding re-spilling
+				// read-only loop-invariant locals on every call iteration.
 				f.reconcileLocals()
 				f.convergeFrameBranchState(&fr) // records the all-lsStackReg target
 			}

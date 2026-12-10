@@ -320,7 +320,7 @@ func (s *byteBodyScanner) scanBodyBytesIntoModule(body []byte, localDeclBytes ui
 		s.finishLoopIntConsts()
 	}
 	if !s.usesFP &&
-		!s.h.flags.has(hintUsesBulkMem|hintModuleSIMD|hintHasFloatConst|hintHasNonDirectCall|hintCallsImport|hintModuleEH) &&
+		!s.h.flags.has(hintUsesBulkMem|hintModuleSIMD|hintHasFloatConst|hintHasNonDirectCall|hintCallsImport|hintModuleEH|hintHasLoop) &&
 		!s.h.hasTailTransfer() && !s.h.hasStreamingReduction() && !s.h.hasVectorConstCandidates() {
 		s.h.immediateFreeOps |= calleePreservesFPHintMask
 	}
@@ -718,6 +718,11 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 			if err != nil {
 				return true, 0, err
 			}
+			if s.m != nil {
+				if gt, ok := s.m.GlobalTypeByIndex(idx); !ok || !isIntValType(gt.Type) {
+					s.usesFP = true
+				}
+			}
 			if int(idx) < s.nGlobals {
 				if op == 0x24 {
 					addGlobalHotness(s.globalHints, idx, 2*hotnessWeight)
@@ -803,7 +808,7 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 				s.entryPrefix = false
 			}
 		case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0xfc, 0xfd, 0xfe, 0xfb:
-			if op == 0x2a || op == 0x2b || op == 0x38 || op == 0x39 || op >= 0xfb {
+			if op == 0x2a || op == 0x2b || op == 0x38 || op == 0x39 || op == 0x40 || op >= 0xfb {
 				s.usesFP = true
 			}
 			if op <= 0x3e && s.consumeShortMemoryHints(op, prevOp, prevIndex, loopDepth) {
