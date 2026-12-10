@@ -4269,7 +4269,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.noteResidencyEvents(hints)
 	intervalControl := f.opt(optIntervalControl) && !f.moduleHasSIMD && len(f.customInstructions) == 0 &&
 		(hasCall || hints.flags.has(hintHasControlFlow|hintUsesBulkMem))
-	intervalEligible := pinLocals && regABI && !f.localTailLeaf && len(inlinedCallees) == 0 &&
+	intervalEligible := pinLocals && nLocals <= 64 && regABI && !f.localTailLeaf && len(inlinedCallees) == 0 &&
 		((!hasCall && !hints.flags.has(hintHasControlFlow|hintUsesBulkMem)) || intervalControl)
 	f.intervalControl = intervalControl
 	if f.bmi2Rorx && intervalEligible && denseRotateRegionalBody(c.BodyBytes, hints, f.localType, sc.classifier) {
