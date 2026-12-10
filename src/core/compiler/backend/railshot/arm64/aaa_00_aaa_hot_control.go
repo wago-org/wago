@@ -382,7 +382,13 @@ func (f *fn) frameColdEdges(fr *ctrlFrame) []coldEdge {
 // backedge by forgetting clean slot guarantees. Keep canonical loop-contained
 // targets; acyclic targets can retain registers without that repeated cost.
 func (f *fn) registerOnlyMergeFor(fr *ctrlFrame) bool {
-	return registerOnlyMergeEnabled && !f.moduleEH && (!registerMergeLoopLimitEnabled || fr.kind != cfLoop && fr.has(ctrlAcyclicLocalMerge))
+	if !registerOnlyMergeEnabled || f.moduleEH {
+		return false
+	}
+	if fr.kind == cfLoop {
+		return true
+	}
+	return !registerMergeLoopLimitEnabled || fr.has(ctrlAcyclicLocalMerge)
 }
 
 func (f *fn) convergeFrameBranchState(fr *ctrlFrame) {
@@ -803,9 +809,10 @@ func (f *fn) callFreeLoopExit(fi int) bool {
 			return true
 		}
 	}
-	// A forward br_if inside any loop exiting to an enclosing block/if should
-	// flush dirty pinned locals on its cold taken edge, not on the hot fall-through.
-	if f.ctrl[fi].kind != cfLoop && f.innermostLoop != 0 && uint32(fi) < f.innermostLoop {
+	// A forward br_if inside any loop (targeting a block/if inside or outside
+	// the loop) should flush dirty pinned locals on its cold taken edge, never
+	// on the hot fall-through path.
+	if f.ctrl[fi].kind != cfLoop && f.innermostLoop != 0 {
 		return true
 	}
 	return false
@@ -1151,8 +1158,15 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				// Keep live pins in registers and reload only memory-resident ones.
 				// With no call in the body, every backedge preserves that state.
 				f.prepareCallFreeLoopEntry()
+			} else if registerOnlyMergeEnabled && !f.moduleEH && callFreeLoopEntryEnabled {
+				// Calling loops can also enter register-resident (all lsReg):
+				// reload lsMem pins once before the header, keep dirty lsReg pins
+				// in registers without storing, and let actual call sites spill
+				// dirty pins lazily on demand.
+				f.prepareCallFreeLoopEntry()
+				f.convergeFrameBranchState(&fr) // records the all-lsReg target
 			} else {
-				// Calling loops converge eagerly (all lsStackReg), hoisting any
+				// EH modules converge eagerly (all lsStackReg), hoisting any
 				// post-call reload out of the body.
 				f.reconcileLocals()
 				f.convergeFrameBranchState(&fr) // records the all-lsStackReg target
