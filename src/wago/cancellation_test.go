@@ -122,14 +122,16 @@ func TestInvokeContextInterruptsHostCallLoop(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	c := MustCompile(mod)
-	in, err := Instantiate(c, InstantiateOptions{Imports: testImports("env.tick", slotHostFunc(func(_ HostModule, _, r []uint64) {
+	imports := NewImports()
+	imports.HostFunc("env", "tick", func(hc HostCall) {
 		calls++
 		if calls == 1<<20+1 {
 			cancelRequested = time.Now()
 			cancel()
 		}
-		r[0] = I32(0)
-	}))})
+		hc.ResultSlots()[0] = I32(0)
+	})
+	in, err := Instantiate(c, InstantiateOptions{Imports: imports})
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
@@ -165,9 +167,11 @@ func TestInvokeContextReportsCancellationDuringHostReturn(t *testing.T) {
 	)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	in, err := Instantiate(MustCompile(mod), InstantiateOptions{Imports: testImports("env.tick", slotHostFunc(func(_ HostModule, _, _ []uint64) {
+	imports := NewImports()
+	imports.HostFunc("env", "tick", func() {
 		cancel()
-	}))})
+	})
+	in, err := Instantiate(MustCompile(mod), InstantiateOptions{Imports: imports})
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
@@ -190,9 +194,11 @@ func TestInvokeContextHostPanicStopsCancellationWatch(t *testing.T) {
 	compiled := MustCompile(mod)
 	defer compiled.Close()
 	panicValue := errors.New("host panic sentinel")
-	in, err := Instantiate(compiled, InstantiateOptions{Imports: testImports("env.panic", slotHostFunc(func(HostModule, []uint64, []uint64) {
+	imports := NewImports()
+	imports.HostFunc("env", "panic", func() {
 		panic(panicValue)
-	}))})
+	})
+	in, err := Instantiate(compiled, InstantiateOptions{Imports: imports})
 	if err != nil {
 		t.Fatal(err)
 	}

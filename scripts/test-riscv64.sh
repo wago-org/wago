@@ -3,9 +3,7 @@ set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo"
-if [[ ${WAGO_RV64_MISE_READY:-0} != 1 ]]; then
-  exec mise exec -- env WAGO_RV64_MISE_READY=1 bash "$0" "$@"
-fi
+export PATH="$repo/.tools/bin:$PATH"
 command -v qemu-riscv64 >/dev/null
 
 tags=${WAGO_RV64_TEST_TAGS:-}

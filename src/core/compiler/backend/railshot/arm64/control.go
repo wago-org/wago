@@ -11,7 +11,6 @@ package arm64
 
 import (
 	"fmt"
-	"os"
 	"slices"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -20,7 +19,7 @@ import (
 	"github.com/wago-org/wago/src/core/runtime/abi"
 )
 
-var normalZeroBranchEnabled = os.Getenv("WAGO_ARM64_NO_NORMAL_ZERO_BRANCH") != "1"
+var normalZeroBranchEnabled = true
 
 // Control flow: block / loop / if / else / end / br / br_if / br_table / return /
 // unreachable. Ported from WARP's control-flow lowering, but using the canonical-

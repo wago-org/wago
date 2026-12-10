@@ -10,8 +10,6 @@
 package arm64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
@@ -45,19 +43,23 @@ const (
 	lsConstZero                 // declared local's initial zero, not materialized yet
 )
 
-// packedLocStates stores up to 64 local states in two bits each. Presence is
-// separate because a valid snapshot can contain only lsReg, encoded as zero.
-// Raw entry and exception snapshots retain all four local states.
+// packedLocStateCapacity matches the maximum local index (0..255) that
+// assignPinnedLocals may pin via wideReuseScore.
+const packedLocStateCapacity = 256
+
+// packedLocStates stores up to packedLocStateCapacity local states in two bits
+// each. Presence is separate because a valid snapshot can contain only lsReg,
+// encoded as zero. Raw entry and exception snapshots retain all four local states.
 type packedLocStates struct {
-	states  [2]uint64
+	states  [packedLocStateCapacity / 32]uint64
 	present bool
 }
 
-var registerOnlyMergeEnabled = os.Getenv("WAGO_ARM64_NO_REGISTER_ONLY_MERGE") != "1"
+var registerOnlyMergeEnabled = true
 
-var implicitEntryRegisterMergeEnabled = os.Getenv("WAGO_ARM64_NO_IMPLICIT_ENTRY_REGISTER_MERGE") != "1"
+var implicitEntryRegisterMergeEnabled = true
 
-var registerMergeLoopLimitEnabled = os.Getenv("WAGO_ARM64_NO_REGISTER_MERGE_LOOP_LIMIT") != "1"
+var registerMergeLoopLimitEnabled = true
 
 type localStateSnapshot [64]locState
 

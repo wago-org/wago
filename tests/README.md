@@ -43,14 +43,13 @@ Linux/RISC-V64 is supported by the ordinary build. The acceptance set covers
 spec conformance, runtime and host APIs, artifacts and compiler-free loading,
 snapshots, GC, threads, guard pages, plugins, and profiling.
 
-Run `scripts/bootstrap-riscv64-tools.sh` from the repository root. The script
-uses the versions in `mise.toml`, installs missing Debian system packages,
-checks out the recorded spec commits without forcing local changes, verifies
-WABT 1.0.41 and the official Core 3 interpreter, and prepares the RV64 fixtures.
-It also installs Clang/LLVM, RISC-V binutils, `perf`, and pinned `benchstat`.
-
-Run the tools through `mise exec --` or activate `mise` in your shell. The
-configuration adds the verified WABT binaries to `PATH` after bootstrap.
+Install Go and put it on your `PATH`, then run
+`scripts/bootstrap-riscv64-tools.sh` from the repository root. The script
+installs missing Debian system packages, checks out the recorded spec commits
+without forcing local changes, verifies WABT 1.0.41 and the official Core 3
+interpreter, and prepares the RV64 fixtures. It also installs Clang/LLVM,
+RISC-V binutils, `perf`, and pinned `benchstat`. The test script adds
+`.tools/bin` to its `PATH`.
 
 ```sh
 scripts/test-riscv64.sh --ci smoke
@@ -71,15 +70,11 @@ requires zero module or assertion gaps. Core 1 discovers every top-level pinned
 Core 2 and Core 3 use the full discovered suites. Do not set `WAGO_SPEC_FILES`
 when collecting a full-suite result.
 
-The public CI command runs source compilation, execution, and ownership checks
-in ordinary and register-checking builds. Native RISE qualification separates
-these public lanes, guard-page lanes, and a core backend/runtime/CLI lane. Each
-job has a 90-minute timeout and the native matrix runs at most two jobs at once.
-The final `JIT / native Linux RISC-V64` check requires every lane to pass.
-
-Select one build with `WAGO_RV64_CI_CHECK=ordinary` or `checked` (default `all`).
-Run `python3 tests/scripts/ci-riscv64.py` to check lane coverage and failure
-propagation without a native runner; `just test ci-smoke` includes this check.
+The local public qualification runs source compilation, execution, and
+ownership checks in ordinary and register-checking builds. Select one build
+with `WAGO_RV64_CI_CHECK=ordinary` or `checked` (default `all`). Hosted CI runs
+the Linux RISC-V64 build, runtime, public API, CLI, and standalone checks on
+the native RISE runner.
 
 Record the commit, local diff, tool versions, corpus pins, test tags, raw test
 output, failures, and skips for each result. Keep captures in `.validation/`.

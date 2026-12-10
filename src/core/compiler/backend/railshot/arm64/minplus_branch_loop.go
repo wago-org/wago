@@ -10,12 +10,10 @@
 package arm64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var minPlusBranchLoopEnabled = os.Getenv("WAGO_ARM64_NO_MINPLUS_BRANCH") != "1"
+var minPlusBranchLoopEnabled = true
 
 // minPlusBranchPlan represents a 2x-unrolled conditional-store min-plus or max-plus loop:
 //   - Forward signed min-plus (Floyd-Warshall):

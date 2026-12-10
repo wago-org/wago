@@ -9,7 +9,6 @@ package wago
 
 import (
 	"encoding/binary"
-	"os"
 	"unsafe"
 
 	wruntime "github.com/wago-org/wago/src/core/runtime"
@@ -18,13 +17,13 @@ import (
 // Only fresh tagged imports and resource-free guest segments can use the
 // engine's private basedata image. The override retains the mutable-context path
 // for paired measurements and diagnosis.
-var armIntegerNumericEnabled = os.Getenv("WAGO_ARM64_INTEGER_HOST") != "0"
+var armIntegerNumericEnabled = true
 
-var armDetachedNumericEnabled = os.Getenv("WAGO_ARM64_DETACHED_NUMERIC") != "0"
+var armDetachedNumericEnabled = true
 
-var detachedNumericHostEnabled = os.Getenv("WAGO_DETACHED_NUMERIC_HOST") != "0"
-var privateNumericLiveRouteEnabled = os.Getenv("WAGO_PRIVATE_NUMERIC_LIVE_ROUTE") != "0"
-var integerNumericHostEnabled = os.Getenv("WAGO_INTEGER_NUMERIC_HOST") != "0"
+var detachedNumericHostEnabled = true
+var privateNumericLiveRouteEnabled = true
+var integerNumericHostEnabled = true
 
 func detachedNumericDispatchI32(context unsafe.Pointer, a0, a1 uint64) uint64 {
 	a := (*boundedTypedHostActivation)(context)

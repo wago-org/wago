@@ -76,8 +76,10 @@ func (c *Compiled) freezeExecutionWithNativeData(limit uint64, nativeData bool) 
 		}
 		snapshot = cloneCompiledMetadataFromPlan(c, plan, nativeData)
 	}
-	if err := railshotInitializeExecutionSnapshot(snapshot); err != nil {
-		return nil, joinPrimary(err, snapshot.closeNativeActiveData())
+	if compiledArchitecture == 4 {
+		if err := railshotInitializeExecutionSnapshot(snapshot); err != nil {
+			return nil, joinPrimary(err, snapshot.closeNativeActiveData())
+		}
 	}
 	memo.snapshotBytes = size
 	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&memo.execution)), unsafe.Pointer(snapshot))
@@ -234,17 +236,18 @@ func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeDa
 	for i := range out.PassiveData {
 		out.PassiveData[i].Bytes = bytes.clone(c.PassiveData[i].Bytes)
 	}
-	out.GCTypeDescs = slices.Clone(c.GCTypeDescs)
-	gcFieldCount := 0
-	for i := range c.GCTypeDescs {
-		gcFieldCount += len(c.GCTypeDescs[i].Fields)
-	}
-	var gcFields packedCloneStorage[gc.FieldDesc]
-	if gcFieldCount > 0 {
-		gcFields.values = make([]gc.FieldDesc, gcFieldCount)
-	}
-	for i := range out.GCTypeDescs {
-		out.GCTypeDescs[i].Fields = gcFields.clone(c.GCTypeDescs[i].Fields)
+	if len(c.GCTypeDescs) != 0 {
+		out.GCTypeDescs = slices.Clone(c.GCTypeDescs)
+		gcFieldCount := 0
+		for i := range c.GCTypeDescs {
+			gcFieldCount += len(c.GCTypeDescs[i].Fields)
+		}
+		if gcFieldCount != 0 {
+			gcFields := packedCloneStorage[gc.FieldDesc]{values: make([]gc.FieldDesc, gcFieldCount)}
+			for i := range out.GCTypeDescs {
+				out.GCTypeDescs[i].Fields = gcFields.clone(c.GCTypeDescs[i].Fields)
+			}
+		}
 	}
 	return out
 }

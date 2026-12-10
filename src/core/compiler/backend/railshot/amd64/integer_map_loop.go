@@ -13,22 +13,21 @@ import (
 	"bytes"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
-	"os"
 )
 
 // A/B switch for qualification; supported recipes are admitted by default.
-var integerMapLoopEnabled = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_LOOP") != "1"
+var integerMapLoopEnabled = true
 var integerMapPackEnabled = true
 var integerMapTestFast bool
-var integerMapInvariantReuse = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_INVARIANT_REUSE") != "1"
-var integerMapWideInterleave = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_WIDE_INTERLEAVE") != "1"
-var integerMapIncrementCache = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_INCREMENT_CACHE") != "1"
-var integerMapAddressCache = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_ADDRESS_CACHE") != "1"
-var integerMapAffineExit = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_AFFINE_EXIT") != "1"
-var integerMapSLPEnabled = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_SLP") != "1"
-var integerMapSLPWide = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_SLP_WIDE") != "1"
-var integerMapWideUnroll = os.Getenv("WAGO_AMD64_NO_WIDE_UNROLL") != "1"
-var integerMapWideInvariantCache = os.Getenv("WAGO_AMD64_NO_WIDE_INVARIANT_CACHE") != "1"
+var integerMapInvariantReuse = true
+var integerMapWideInterleave = true
+var integerMapIncrementCache = true
+var integerMapAddressCache = true
+var integerMapAffineExit = true
+var integerMapSLPEnabled = true
+var integerMapSLPWide = true
+var integerMapWideUnroll = true
+var integerMapWideInvariantCache = true
 
 const integerMapFunctionWorkLimit = 256
 

@@ -173,6 +173,10 @@ func newOptimizationBindings() *optimization.Bindings {
 	return optimization.NewBindings("arm64", specs...)
 }
 
-func OptKnobSnapshot() ([]KnobInfo, OptimizationSnapshot) { return optimizationBindings.Snapshot() }
+func OptKnobSnapshot() ([]KnobInfo, OptimizationSnapshot) {
+	return ensureOptimizationBindings().Snapshot()
+}
 
-func CurrentOptKnobSnapshot() OptimizationSnapshot { return optimizationBindings.CurrentSnapshot() }
+func CurrentOptKnobSnapshot() OptimizationSnapshot {
+	return ensureOptimizationBindings().CurrentSnapshot()
+}

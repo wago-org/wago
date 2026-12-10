@@ -18,7 +18,14 @@ import (
 	"time"
 )
 
-var sharedScalarEnabled = os.Getenv("WAGO_SHARED_SCALAR") != "0"
+var sharedScalarEnabled = true
+
+func init() {
+	if hasWagoEnv {
+		sharedScalarEnabled = os.Getenv("WAGO_SHARED_SCALAR") != "0"
+	}
+}
+
 var scalarRegisterOrder = func() []uint8 {
 	r := make([]uint8, len(gpAlloc))
 	for i, v := range gpAlloc {

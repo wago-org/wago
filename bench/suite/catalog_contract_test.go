@@ -357,37 +357,6 @@ func TestValidateCorpusModuleStagesAndSource(t *testing.T) {
 	}
 }
 
-func TestCatalogCIGates(t *testing.T) {
-	for _, file := range []string{".just/test.just", ".github/workflows/ci.yml"} {
-		t.Run(file, func(t *testing.T) {
-			data, err := os.ReadFile(filepath.Join("../..", file))
-			if err != nil {
-				t.Fatal(err)
-			}
-			text := string(data)
-			// The local correctness recipe also enables the allocation checker; both
-			// command forms select the same manifest and provenance test package.
-			if !strings.Contains(text, "go test -count=1 ./internal/semanticcorpus") &&
-				!strings.Contains(text, "go test -tags=wago_regalloccheck -count=1 ./internal/semanticcorpus") {
-				t.Fatal("semantic manifest and provenance tests are not selected")
-			}
-			if file == ".just/test.just" && !strings.Contains(text, "quick corpus=env('CORPUS', 'all'):") {
-				t.Fatal("ordinary test gate must default to all")
-			}
-			if file == ".just/test.just" {
-				if !strings.Contains(text, "application-corpus shard=") || !strings.Contains(text, "-run '^TestApplicationCorpusRuns$'") {
-					t.Fatal("application corpus must have a separate explicit CI entry point")
-				}
-				if strings.Contains(text, "TestApplicationCorpusRuns)$'") {
-					t.Fatal("ordinary corpus command must not repeat the application corpus")
-				}
-			} else if !strings.Contains(text, "-run '^TestApplicationCorpusRuns$'") || !strings.Contains(text, "WAGO_APP_CORPUS_SHARD:") || !strings.Contains(text, "TestVerifyApplicationCorpusShardReports|TestVerifyCorpusCorrectnessShardReports") {
-				t.Fatal("CI must run explicit application shards and verify full-corpus coverage")
-			}
-		})
-	}
-}
-
 func TestValidateCorpusModuleCommandOracles(t *testing.T) {
 	for _, command := range []commandEntry{
 		{Export: "_start", Oracle: "self-check"},

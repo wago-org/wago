@@ -9,17 +9,13 @@
 
 package arm64
 
-import (
-	"os"
-)
-
 // branchFoldEnabled gates the post-assembly double-branch peephole. On by
 // default; WAGO_ARM64_NOBRFOLD=1 disables it for A/B measurement.
-var branchFoldEnabled = os.Getenv("WAGO_ARM64_NOBRFOLD") != "1"
+var branchFoldEnabled = true
 
 // storeLoadFwdEnabled gates the adjacent store→load forwarding peephole. On by
 // default; WAGO_ARM64_NOSTLDFWD=1 disables it for A/B measurement.
-var storeLoadFwdEnabled = os.Getenv("WAGO_ARM64_NOSTLDFWD") != "1"
+var storeLoadFwdEnabled = true
 
 const (
 	nopWord = 0xD503201F // NOP (HINT #0)

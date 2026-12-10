@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var scalarLoopUnrollLayoutOnly = os.Getenv("WAGO_ARM64_SCALAR_LOOP_UNROLL_LAYOUT_ONLY") == "1"
+var scalarLoopUnrollLayoutOnly = false
 
 // No control, NZCV dependency, native pointer or SP update is cloned. Every
 // admitted word has the same architectural effects on every iteration.

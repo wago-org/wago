@@ -15,6 +15,12 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 )
 
+func (s *CodegenStats) addSpill() {
+	if diagnosticsEnabled && s != nil {
+		s.Spills++
+	}
+}
+
 func parsePinGlobalK(s string) int {
 	switch s {
 	case "0":

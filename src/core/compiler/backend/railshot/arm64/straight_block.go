@@ -9,13 +9,9 @@
 
 package arm64
 
-import (
-	"os"
-)
-
 var straightLineBlockEnabled = true
 
-var nestedFallthroughIfEnabled = os.Getenv("WAGO_ARM64_NO_NESTED_FALLTHROUGH_IF") != "1"
+var nestedFallthroughIfEnabled = true
 
 // Ordinary blocks have no header branch site (-1). This distinct sentinel
 // records the proven fallthrough-only frame without consuming packed flag bits.

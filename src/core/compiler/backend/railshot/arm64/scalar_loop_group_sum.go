@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var scalarGroupSumEnabled = os.Getenv("WAGO_ARM64_NO_SCALAR_GROUP_SUM") != "1"
+var scalarGroupSumEnabled = true
 
 type scalarGroupSum struct {
 	index                int

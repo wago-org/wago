@@ -11,14 +11,14 @@ package amd64
 
 import (
 	"math/bits"
-	"os"
+	"runtime"
 
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var pureLaneLoopEnabled = os.Getenv("WAGO_AMD64_NO_PURE_LANE") != "1"
+var pureLaneLoopEnabled = true
 
 const (
 	pureLaneMaxLocals     = 64
@@ -659,7 +659,7 @@ func (f *fn) inspectPureLaneLoop(source *wasm.Reader) (*pureLanePlan, bool) {
 }
 
 func (f *fn) emitPureLaneLoop(source *wasm.Reader) {
-	if !pureLaneLoopEnabled || f.byteReduceLoop != nil || f.usesCalls || f.interruptible || f.moduleEH || f.localBase != 0 ||
+	if !pureLaneLoopEnabled || runtime.Compiler == "tinygo" || f.byteReduceLoop != nil || f.usesCalls || f.interruptible || f.moduleEH || f.localBase != 0 ||
 		len(f.customInstructions) != 0 || len(f.intervalLast) != 0 || f.depth() != 0 || f.memoryAddr64(0) || f.threadedMemory0 ||
 		profileEnabled && f.stats != nil && f.stats.RecordSources ||
 		!f.cpuHas(shared.AMD64SSE41) {

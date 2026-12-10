@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var selectSinkPureGuardEnabled = os.Getenv("WAGO_ARM64_NO_SELECT_SINK_PURE_GUARD") != "1"
+var selectSinkPureGuardEnabled = true
 
 // Pure integer work can be skipped when a select keeps its destination local.
 // Trapping loads/divides and unsupported nodes decline. The bounded weighted

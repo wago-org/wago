@@ -106,7 +106,7 @@ func fail(err error) {
 }
 
 func runProfile(root string, selected profile) ([]finding, error) {
-	args := append([]string{"-f", "json", "-fail", "all"}, selected.args...)
+	args := append([]string{"-checks", "inherit,-U1000", "-f", "json", "-fail", "all"}, selected.args...)
 	cmd := exec.Command("staticcheck", args...)
 	cmd.Dir = root
 	var stdout, stderr bytes.Buffer

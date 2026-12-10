@@ -10,8 +10,7 @@
 package wago
 
 import (
-	"crypto/rand"
-	"encoding/binary"
+	"math/rand/v2"
 )
 
 type runtimeReferenceStore struct {
@@ -19,23 +18,24 @@ type runtimeReferenceStore struct {
 }
 
 func (rt *Runtime) initReferenceStore() {
-	rt.refStore = newReferenceStore(false)
+	rt.refStore = &referenceStore{}
 }
 
-func (rt *Runtime) references() *referenceStore { return rt.refStore }
+func (rt *Runtime) references() *referenceStore {
+	return rt.refStore
+}
+
+func (rt *Runtime) referencesIfInitialized() *referenceStore {
+	return rt.refStore
+}
 
 func (rt *Runtime) referenceStoreEmptyForInlineClose() bool {
-	store := rt.references()
-	return store == nil || store.emptyForInlineClose()
+	return rt.refStore == nil || rt.refStore.emptyForInlineClose()
 }
 
 func randomNonzeroUint64() (uint64, error) {
-	var buf [8]byte
 	for {
-		if _, err := rand.Read(buf[:]); err != nil {
-			return 0, err
-		}
-		if token := binary.LittleEndian.Uint64(buf[:]); token != 0 {
+		if token := rand.Uint64(); token != 0 {
 			return token, nil
 		}
 	}

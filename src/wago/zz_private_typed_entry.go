@@ -8,11 +8,10 @@
 package wago
 
 import (
-	"os"
 	goruntime "runtime"
 )
 
-var smallTypedEntryEnabled = os.Getenv("WAGO_SMALL_TYPED_ENTRY") != "0"
+var smallTypedEntryEnabled = true
 
 // The caller selects the immutable single-import integer certificate. This
 // driver revalidates mutable ownership under the ordinary invocation gates.

@@ -21,7 +21,7 @@ import (
 
 // Preserve an independent stack copy of a pinned-local tee for an immediate
 // predicate. Set WAGO_AMD64_TEE_SLOT_PREDICATE=0 to compare the original path.
-var teeSlotPredicateEnabled = os.Getenv("WAGO_AMD64_TEE_SLOT_PREDICATE") != "0"
+var teeSlotPredicateEnabled = true
 
 // body walks the function's expression bytecode once, driving the operand stack:
 // leaves (const, local.get) push lazily, binary ops push deferred nodes, and
@@ -1048,7 +1048,7 @@ func (f *fn) tryFscalarLocalSet(r *wasm.Reader, f64 bool, arity int, emit func(R
 	return true, nil
 }
 
-var selectLocalSinkEnabled = os.Getenv("WAGO_AMD64_NO_SELECT_LOCAL_SINK") != "1"
+var selectLocalSinkEnabled = true
 
 // trySelectLocalSink coalesces a conditional assignment into its pinned local
 // when one alternative is the local's current value. Both alternatives and the
@@ -1414,7 +1414,7 @@ func (f *fn) trySelectOnFlags(cond *elem) bool {
 // Default only on the platform qualified with native corpus measurements.
 var selectReadBorrowEnabled = runtime.GOOS == "linux" && os.Getenv("WAGO_AMD64_SELECT_READ_BORROW") != "0"
 
-var selectConditionBorrowEnabled = os.Getenv("WAGO_AMD64_NO_SELECT_CONDITION_BORROW") != "1"
+var selectConditionBorrowEnabled = true
 
 // Keep ordinary CMOV borrowing independently reversible during qualification.
 var selectCmovReadBorrowEnabled = runtime.GOOS == "linux" && os.Getenv("WAGO_AMD64_SELECT_CMOV_READ_BORROW") != "0"

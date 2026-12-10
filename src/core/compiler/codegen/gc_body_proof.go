@@ -7,7 +7,7 @@
 
 package codegen
 
-import "crypto/sha256"
+import sha256 "github.com/wago-org/wago/internal/sha256lite"
 
 // GCBodyProof binds compiler-only metadata to the exact body that produced it.
 // The digest is private: consumers can verify integrity but cannot use its

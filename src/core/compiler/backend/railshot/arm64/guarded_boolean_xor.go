@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var guardedBooleanXorEnabled = os.Getenv("WAGO_ARM64_NO_GUARDED_BOOLEAN_XOR") != "1"
+var guardedBooleanXorEnabled = true
 
 // Convert a bounded integer-only guarded boolean XOR to a conditional compare.
 // The speculative body cannot change NZCV, trap, touch memory, or modify any

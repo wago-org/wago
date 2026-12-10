@@ -235,6 +235,22 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 			return r
 		}
 	}
+	// The cached global cell pointer and store-forwarding entry are straight-line
+	// caches pinned in f.pinned, not hard semantic reservations. Under peak
+	// transient pressure (e.g. a 4-register bounds-checked store with 19 pinned
+	// locals), evict them rather than exhausting the transient GP floor.
+	if r := f.globalCellReg; r != regNone && !avoid.has(r) &&
+		!f.pinnedLocalMask.has(r) && !f.reserved.has(r) && f.regUser[r] == nilNodeID {
+		f.invalidateGlobalsCache()
+		return r
+	}
+	if f.storeFwd.valid {
+		if r := f.storeFwd.reg; r != regNone && !avoid.has(r) &&
+			!f.pinnedLocalMask.has(r) && !f.reserved.has(r) && f.regUser[r] == nilNodeID {
+			f.invalidateStoreForward()
+			return r
+		}
+	}
 	return regNone
 }
 

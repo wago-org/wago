@@ -9,6 +9,4 @@
 
 package arm64
 
-import "os"
-
-var guardedTestCCMPEnabled = os.Getenv("WAGO_ARM64_NO_GUARDED_TEST_CCMP") != "1"
+var guardedTestCCMPEnabled = true

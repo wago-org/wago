@@ -1188,7 +1188,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		if kind == cfLoop {
 			f.settleByteBoundsPhase()
 			if pN == 0 && rN == 0 {
-				if !f.gcStructHelpers && !f.gcArrayHelpers && f.emitPopcountLoopSummary(r) {
+				if !f.gcStructHelpers && !f.gcArrayHelpers && (!recipeFacts.complete || recipeFacts.hasAndOrPopcnt) && f.emitPopcountLoopSummary(r) {
 					fr.controlSite = f.a.Len()
 					f.pushCtrl(&fr)
 					return nil
@@ -1198,26 +1198,47 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				}
 				f.emitPureReduce(r)
 				if f.loopMemory {
+					if !recipeFacts.complete {
+						_, _ = scanLoopSetLocalsFacts(r, f.classifier, nil, nil, &recipeFacts)
+					}
 					// These prerequisites are shared by all dot-loop vector recipes.
 					// Byte reduction has a separate policy and keeps its original order.
 					vectorRecipes := f.opt(optDotLoopVector) && !f.loopInterruptible() && !f.moduleEH &&
 						f.localBase == 0 && len(f.customInstructions) == 0 && !f.memoryAddr64(0) && !f.threadedMemory0
-					if vectorRecipes {
+					if vectorRecipes && (!recipeFacts.complete || recipeFacts.anyLoads) {
 						f.emitMaxSumLoop(r)
 					}
-					f.emitByteReduceLoop(r)
+					if !recipeFacts.complete || recipeFacts.anyLoads {
+						f.emitByteReduceLoop(r)
+					}
 					if vectorRecipes {
-						f.emitDotLoop(r)
+						if !recipeFacts.complete || recipeFacts.anyLoads {
+							f.emitDotLoop(r)
+						}
 						if !recipeFacts.complete || recipeFacts.loads >= 6 && recipeFacts.stores >= 2 {
 							f.emitMinPlusLoop(r)
 						}
-						f.emitFloatMapLoop(r)
-						f.emitIntegerLoadMap(r)
-						f.emitIntegerWordMap(r)
-						f.emitByteXorMaskLoop(r)
-						f.emitConstFillLoop(r)
-						f.emitFloatDotLoop(r)
-						f.emitMinPlusBranchLoop(r)
+						if !recipeFacts.complete || recipeFacts.hasFloatMem {
+							f.emitFloatMapLoop(r)
+						}
+						if !recipeFacts.complete || recipeFacts.anyLoads {
+							f.emitIntegerLoadMap(r)
+						}
+						if !recipeFacts.complete || recipeFacts.anyStores {
+							f.emitIntegerWordMap(r)
+						}
+						if !recipeFacts.complete || (recipeFacts.hasXor && recipeFacts.hasByteMem) {
+							f.emitByteXorMaskLoop(r)
+						}
+						if !recipeFacts.complete || recipeFacts.anyStores {
+							f.emitConstFillLoop(r)
+						}
+						if !recipeFacts.complete || recipeFacts.hasFloatMem {
+							f.emitFloatDotLoop(r)
+						}
+						if !recipeFacts.complete || (recipeFacts.anyLoads && recipeFacts.anyStores) {
+							f.emitMinPlusBranchLoop(r)
+						}
 						if !recipeFacts.complete || recipeFacts.signedShift {
 							f.emitAbsReduceLoop(r)
 						}

@@ -11,12 +11,11 @@ package amd64
 
 import (
 	"encoding/binary"
-	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var newtonSqrtFoldEnabled = os.Getenv("WAGO_AMD64_NO_NEWTON_SQRT") != "1"
+var newtonSqrtFoldEnabled = true
 
 const f64HalfBits uint64 = 0x3fe0000000000000 // +0.5
 

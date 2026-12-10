@@ -1,0 +1,65 @@
+name: PR Check
+
+on:
+  pull_request:
+    branches: [main]
+    types:
+      - opened
+      - edited
+      - reopened
+      - synchronize
+      - ready_for_review
+
+permissions: {}
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-metadata:
+    name: PR title & description
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Validate PR title and description
+        shell: bash
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+
+          # 1. Conventional Commit title: "type: description" or "type(scope): description"
+          title_pattern='^[[:alnum:]][[:alnum:]_.-]*(\([^()]*[^()[:space:]][^()]*\))?!?: [[:blank:]]*[^[:space:]].*$'
+          if [[ ! $PR_TITLE =~ $title_pattern ]]; then
+            echo '::error::PR title must match "type: description" or "type(scope): description" (e.g. "perf(arm64): speed up compilation").'
+            exit 1
+          fi
+
+          # 2. Non-empty, meaningful PR description (strip HTML comments and whitespace)
+          cleaned="$(python3 - <<'PY'
+          import os, re
+          body = os.environ.get("PR_BODY", "")
+          body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+          # Strip unfilled template placeholder lines and markdown headings/bullets
+          lines = []
+          for line in body.splitlines():
+              s = line.strip()
+              if not s:
+                  continue
+              if s in ("(1-3 sentences)", "(1-3 sentences + code examples if needed)", "*", "-", "- [ ]"):
+                  continue
+              if re.match(r"^\*\*[^*]+\*\*$", s):
+                  continue
+              if re.match(r"^- \[[ xX]\] ", s):
+                  continue
+              if s.startswith("If this has changed any deltas, please include"):
+                  continue
+              lines.append(s)
+          print("\n".join(lines).strip())
+          PY
+          )"
+          if [[ ${#cleaned} -lt 20 ]]; then
+            echo '::error::PR description must explain what this PR does and why (at least 20 characters outside template boilerplate).'
+            exit 1
+          fi

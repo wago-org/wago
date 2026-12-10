@@ -183,6 +183,13 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 			return r
 		}
 	}
+	// The cached global cell pointer is a pure straight-line cache pinned in
+	// f.pinned. Evict it under pressure before homing a pinned local.
+	if r := f.globalCellReg; r != regNone && !avoid.has(r) &&
+		!f.pinnedLocalMask.has(r) && !f.reserved.has(r) && f.regUser[r] == nil {
+		f.invalidateGlobalsCache()
+		return r
+	}
 	// A pinned local is a cache, not a semantic reservation. At the exact
 	// exhaustion point, home one non-borrowed GP local and lend its register to the
 	// current lowering step. recoverLocal evicts any borrower before restoring the

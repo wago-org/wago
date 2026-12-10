@@ -9,11 +9,7 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var popcountLoopSummaryEnabled = os.Getenv("WAGO_ARM64_NO_POPCOUNT_LOOP_SUMMARY") != "1"
+var popcountLoopSummaryEnabled = true
 
 const popcountLoopWorkLimit = 16384
 

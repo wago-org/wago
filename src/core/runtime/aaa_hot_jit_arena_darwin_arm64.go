@@ -5,41 +5,16 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build darwin && arm64 && !tinygo
+//go:build darwin && arm64
 
 package runtime
 
 import (
 	"fmt"
-	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
 )
-
-func libcPthreadJITWriteProtectTrampoline()
-func addrLibcPthreadJITWriteProtectTrampoline() uintptr
-
-func libcSysIcacheInvalidateTrampoline()
-func addrLibcSysIcacheInvalidateTrampoline() uintptr
-
-//go:cgo_import_dynamic libc_pthread_jit_write_protect_np pthread_jit_write_protect_np "/usr/lib/libSystem.B.dylib"
-//go:cgo_import_dynamic libc_sys_icache_invalidate sys_icache_invalidate "/usr/lib/libSystem.B.dylib"
-
-// pthreadJITWriteProtectNP toggles Apple Silicon's per-thread MAP_JIT write
-// protection (0 = writable, 1 = executable) without mprotect or CGO.
-func pthreadJITWriteProtectNP(enabled int) {
-	_, _, _ = rawSyscall6(addrLibcPthreadJITWriteProtectTrampoline(), uintptr(enabled), 0, 0, 0, 0, 0)
-}
-
-// sysIcacheInvalidate flushes the data cache and invalidates the instruction
-// cache for [addr, addr+size) on Darwin ARM64.
-func sysIcacheInvalidate(addr uintptr, size int) {
-	if addr == 0 || size <= 0 {
-		return
-	}
-	_, _, _ = rawSyscall6(addrLibcSysIcacheInvalidateTrampoline(), addr, uintptr(size), 0, 0, 0, 0)
-}
 
 const defaultJITArenaSlabBytes = 4 << 20 // 4 MiB virtual reservation (0 RSS until touched)
 
@@ -127,7 +102,7 @@ func (a *JITArena) Emit(maxBytes, align int, writeFn func(dst []byte) (int, erro
 		return 0, 0, err
 	}
 	dst := slab.mem[start : start+maxBytes : start+maxBytes]
-	runtime.LockOSThread()
+	lockJITThread()
 	pthreadJITWriteProtectNP(0)
 	n, werr := writeFn(dst)
 	if werr == nil && (n < 0 || n > maxBytes) {
@@ -138,7 +113,7 @@ func (a *JITArena) Emit(maxBytes, align int, writeFn func(dst []byte) (int, erro
 		sysIcacheInvalidate(addr, n)
 	}
 	pthreadJITWriteProtectNP(1)
-	runtime.UnlockOSThread()
+	unlockJITThread()
 	if werr != nil {
 		return 0, 0, werr
 	}
@@ -213,7 +188,7 @@ func (a *JITArena) PublishBatchAtOffset(needBytes, align int, writeFn func(slab 
 	if start+needBytes > len(s.mem) {
 		return 0, 0, fmt.Errorf("jit: primary MAP_JIT slab exhausted (%d + %d > %d)", start, needBytes, len(s.mem))
 	}
-	runtime.LockOSThread()
+	lockJITThread()
 	pthreadJITWriteProtectNP(0)
 	n, werr := writeFn(s.mem, start)
 	if werr == nil && (n < 0 || start+n > len(s.mem)) {
@@ -224,7 +199,7 @@ func (a *JITArena) PublishBatchAtOffset(needBytes, align int, writeFn func(slab 
 		sysIcacheInvalidate(addr, n)
 	}
 	pthreadJITWriteProtectNP(1)
-	runtime.UnlockOSThread()
+	unlockJITThread()
 	if werr != nil {
 		return 0, 0, werr
 	}

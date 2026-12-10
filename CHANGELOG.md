@@ -6,36 +6,66 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ## [Unreleased]
 
+## [v0.1.0-beta.16] - 2026-12-09
+
+### Added
+
+- Run WASI Preview 2 and Preview 3 command components with `wago run` when
+  the matching provider plugin is installed. Add the plugin command contract
+  and expose the Core features used by a module through `Compiled.RequiredFeatures()`.
+  ([#1084](https://github.com/wago-org/wago/pull/1084))
+- Compile eligible functions on first use on AMD64, ARM64, and RISC-V 64.
+  Railshot emits code into incremental JIT slabs and uses off-heap arenas for
+  compiler storage. Disable lazy compilation with `WithLazyCompilation(false)`
+  or `WAGO_LAZY_COMPILE=0`.
+  ([#1086](https://github.com/wago-org/wago/pull/1086))
+
 ### Changed
 
+- Reduce memory use and improve TinyGo compilation and execution on ARM64 and
+  AMD64. Defer runtime configuration allocations and preserve native fast
+  paths for TinyGo builds.
+  ([#1092](https://github.com/wago-org/wago/pull/1092))
+- Reuse decoded and validated module data when selecting the lazy or eager
+  compiler path, and reduce hashing overhead for type and code-image metadata.
+  ([#1089](https://github.com/wago-org/wago/pull/1089))
+- Add general population-count loop lowering on AMD64 and RISC-V 64, and
+  remove workload-specific ARM64 loop matchers.
+  ([#1090](https://github.com/wago-org/wago/pull/1090))
+- Instantiate eligible modules lazily and reuse warm linear-memory mappings
+  and arenas across instances to reduce repeated instantiation cost.
+  ([#1088](https://github.com/wago-org/wago/pull/1088))
 - Improve AMD64 execution with vectorized integer reductions, faster constant
   floating-point division, and bounds-check reuse. Linux AMD64 Go builds now
-  default to signal-based bounds checks; use `WAGO_BOUNDS=explicit`,
+  default to signal-based bounds checks. Use `WAGO_BOUNDS=explicit`,
   `WithBoundsChecks(BoundsChecksExplicit)`, or the `wago_no_guardpage` build
   tag to select explicit checks.
-
-- Shrink standalone Wasm executables by linking only the runtime paths used
-  by each compiled image.
-- Reduce the size of the standard and minimal runtime binaries shipped with
-  Wago.
+  ([#1085](https://github.com/wago-org/wago/pull/1085))
 - Reduce compilation churn with compact validation tables, reused ARM64 operand
   storage, and deferred native-code mapping. Add a reproducible Linux ARM64
   benchmark preset for measuring peak RSS through compilation and execution.
-
-- Extend compact operand storage and compiler scratch reuse to AMD64 and
+  Extend compact operand storage and compiler scratch reuse to AMD64 and
   RISC-V. On Linux RISC-V, emit large native-code images into file-backed
-  mappings and reuse those mappings at first execution.
-- Use precise garbage collection for managed TinyGo builds on Linux AMD64.
-
+  mappings and reuse those mappings at first execution. Use precise garbage
+  collection for managed TinyGo builds on Linux AMD64.
+  ([#1082](https://github.com/wago-org/wago/pull/1082))
+- Shrink standalone Wasm executables by linking only the runtime paths used
+  by each compiled image. Reduce the size of the standard and minimal runtime
+  binaries shipped with Wago.
+  ([#1079](https://github.com/wago-org/wago/pull/1079),
+  [#1080](https://github.com/wago-org/wago/pull/1080))
 - Speed up eligible ARM64 search loops with guard-page bounds checks by
   unrolling conditional backedges.
-
+  ([#1077](https://github.com/wago-org/wago/pull/1077))
 - Reduce AMD64 compile overhead by reusing established control merge state.
+  ([#1076](https://github.com/wago-org/wago/pull/1076))
 - Improve TinyGo execution on ARM64 with shorter call trampolines, bounded
   recurrence lowering, and bounds-check reuse in task-native loops. Enable
   LSE atomics in managed Darwin ARM64 TinyGo builds.
+  ([#1075](https://github.com/wago-org/wago/pull/1075))
 - Improve ARM64 execution with faster loop lowering, conditional arithmetic,
   and SIMD splats. Enable guard-page bounds checks on Darwin ARM64 with TinyGo.
+  ([#1074](https://github.com/wago-org/wago/pull/1074))
 - Improve TinyGo compilation and prepared-call latency on AMD64 and ARM64.
   Extend the AMD64 operand-storage and prepared integer-call optimizations
   to standard Go.
@@ -50,27 +80,73 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
   ([#1073](https://github.com/wago-org/wago/pull/1073))
 - Avoid copying entire GC struct field lists for each access or construction
   during validation, preventing allocation amplification from repeated accesses.
+  ([#1039](https://github.com/wago-org/wago/pull/1039))
+- Build and index the CLI settings catalog once per process so feature and
+  optimization settings are faster to look up.
+  ([#1071](https://github.com/wago-org/wago/pull/1071))
 
 ### Fixed
 
+- Report native-code parity only when both cold benchmark samples export their
+  complete code image, and record code size before and after the first result.
+  ([#1091](https://github.com/wago-org/wago/pull/1091))
 - Build release binaries with Go 1.27.4 to pick up upstream security fixes.
+  ([#1079](https://github.com/wago-org/wago/pull/1079))
+- Detect ARM64 `v128.const` and `i8x16.shuffle` instructions when selecting
+  candidates for the vector constant cache.
+  ([`28f95dd91`](https://github.com/wago-org/wago/commit/28f95dd911df978ae360daa8452528a0026190bd))
+- Retry TinyGo runtime installs from source with the Go version reported by
+  TinyGo when the host Go toolchain is too new.
+  ([`a36630aa7`](https://github.com/wago-org/wago/commit/a36630aa7801a77607b81928b1b7a694564c3edf))
 - Generate standalone modules with their own compiled-code finalizer.
+  ([#1075](https://github.com/wago-org/wago/pull/1075))
 - Run `ref.cast` and `br_on_cast` against the abstract `func`, `extern`, and
   `exn` hierarchies (including `noextern`, `nofunc`, and `noexn`) instead of
   trapping or rejecting the module at compile time.
+  ([#1069](https://github.com/wago-org/wago/pull/1069))
 - Allow `elem.drop` of declarative and passive element segments in AMD64 GC
   modules that use array helpers.
+  ([#1069](https://github.com/wago-org/wago/pull/1069))
 - Use 8-byte entries for `exnref`, `nullexnref`, and `nullexternref` tables in
   AMD64 and ARM64 code. Growing or filling such a table wrote 32-byte entries
-  past its storage, corrupting adjacent tables or crashing, and non-null
-  `exnref` values could not be read back from a table.
-- Publish ARM64 module-pinned globals before `throw` and `throw_ref`; a caught
-  exception reloaded them from stale memory cells, discarding earlier
-  `global.set` values (for example, loop counters reset and never terminated).
+  past its storage, corrupting adjacent tables or crashing. Non-null
+  `exnref` values can now be read back from a table.
+  ([#1069](https://github.com/wago-org/wago/pull/1069))
+- Publish ARM64 module-pinned globals before `throw` and `throw_ref` so caught
+  exceptions preserve earlier `global.set` writes.
+  ([#1069](https://github.com/wago-org/wago/pull/1069))
 - Capture AMD64 register-call results in spill slots when no free register
-  remains. A call returning three to seven integers in a function with
-  module-pinned and value-pinned globals failed to compile with "no GP register
-  available after spilling optional pins".
+  remains, fixing compilation of calls returning three to seven integers under
+  register pressure.
+  ([#1069](https://github.com/wago-org/wago/pull/1069))
+
+### Documentation and CI
+
+- Consolidate CI around WebAssembly 3.0, corpus checks, TinyGo, and native
+  RISC-V 64. Publish releases from the platform artifacts built and smoke-tested
+  by the canary workflow.
+  ([#1094](https://github.com/wago-org/wago/pull/1094))
+- Refresh README performance and feature highlights, remove obsolete
+  repository docs and root-level Go tests, and use tools on `PATH` for local
+  RISC-V checks.
+  ([`3f6cd1642`](https://github.com/wago-org/wago/commit/3f6cd1642bb7904939fa36a86f6d23dbf0ea6557))
+- Qualify rewritten pushes to `main` when the previous tip is unavailable and
+  give Linux and Windows standalone integration builds more time in CI.
+  ([`8d524f50e`](https://github.com/wago-org/wago/commit/8d524f50e2de291d6c5be678af9f5b75ce260034),
+  [`4fc75cdad`](https://github.com/wago-org/wago/commit/4fc75cdada0b5455e6449bff1e86276c138b77c8))
+- Replace the README header with light and dark dot-matrix banners.
+  ([`bd9f7b90c`](https://github.com/wago-org/wago/commit/bd9f7b90cf09994bec99ca9470f3090f1cec4db1))
+- Retry benchmark dependency downloads before native platform tests.
+  ([`bb52c2c87`](https://github.com/wago-org/wago/commit/bb52c2c879fc20c7bcb50cbfe676f98d6f693bfb))
+- Hide the closing thank-you in the pull request template.
+  ([`5771e817f`](https://github.com/wago-org/wago/commit/5771e817f163e0c80b8f4797a8fd8b12c195e8ef))
+- Restore cross-platform checks by restricting ARM64 idle-control code to
+  ARM64 and accounting for released compiler scratch in the retained plugin
+  context test.
+  ([`09b317def`](https://github.com/wago-org/wago/commit/09b317def9c35785b4a0e18d98e04915c5d39f82))
+- Require pull request titles to follow the `type: description` or
+  `type(scope): description` format in CI.
+  ([`0204de40c`](https://github.com/wago-org/wago/commit/0204de40ca2eeb704e2f7b87c957016d200d101b))
 
 ## [v0.1.0-beta.15] - 2026-11-18
 
@@ -1046,7 +1122,8 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
   incomplete typed-select immediate decoding.
 - Fixed Beta discovery and retracted legacy tagged Canary module versions.
 
-[Unreleased]: https://github.com/wago-org/wago/compare/v0.1.0-beta.15...HEAD
+[Unreleased]: https://github.com/wago-org/wago/compare/v0.1.0-beta.16...HEAD
+[v0.1.0-beta.16]: https://github.com/wago-org/wago/compare/ccc1e1cacf9e45f1f8cb75198e7e1a488396ad81...v0.1.0-beta.16
 [v0.1.0-beta.15]: https://github.com/wago-org/wago/compare/v0.1.0-beta.14...v0.1.0-beta.15
 [v0.1.0-beta.14]: https://github.com/wago-org/wago/compare/v0.1.0-beta.13...v0.1.0-beta.14
 [v0.1.0-beta.13]: https://github.com/wago-org/wago/compare/v0.1.0-beta.12...v0.1.0-beta.13

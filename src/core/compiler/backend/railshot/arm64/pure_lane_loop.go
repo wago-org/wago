@@ -11,13 +11,12 @@ package arm64
 
 import (
 	"math/bits"
-	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var pureLaneLoopEnabled = os.Getenv("WAGO_ARM64_NO_PURE_LANE") != "1"
+var pureLaneLoopEnabled = true
 
 const (
 	pureLaneMaxNodes      = 512

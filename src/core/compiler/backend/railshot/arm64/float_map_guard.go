@@ -9,6 +9,4 @@
 
 package arm64
 
-import "os"
-
-var floatMapGuardSelectionEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_MAP_GUARD_SELECTION") != "1"
+var floatMapGuardSelectionEnabled = true

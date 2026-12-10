@@ -11,13 +11,12 @@ package arm64
 
 import (
 	"math/bits"
-	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
 
-var constFillLoopEnabled = os.Getenv("WAGO_ARM64_NO_CONST_FILL") != "1"
+var constFillLoopEnabled = true
 
 type constFillLatch uint8
 

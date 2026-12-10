@@ -9,21 +9,19 @@
 
 package amd64
 
-import "os"
-
 // Four independent scalar iterations may share one feature-qualified AVX
 // register; remainder iterations use the original checked loop. Set the
 // environment switch to 0 to disable this lowering for comparisons.
-var regionWideIndependentEnabled = os.Getenv("WAGO_AMD64_WIDE_INDEPENDENT_LOOP") != "0"
+var regionWideIndependentEnabled = true
 
 // Two iterations of exact adjacent output pairs map to four lanes without
 // reassociation. Existing stream guards cover the complete access extent;
 // invariant loads remain exact scalar accesses followed by broadcasts.
-var regionWideAdjacentEnabled = os.Getenv("WAGO_AMD64_WIDE_ADJACENT_LOOP") != "0"
+var regionWideAdjacentEnabled = true
 
 // Reuse the original checked body only when its entry homes equal the fast
 // exit homes. Other loops keep the separately emitted paired tail.
-var regionWideCheckedTailEnabled = os.Getenv("WAGO_AMD64_WIDE_CHECKED_TAIL") != "0"
+var regionWideCheckedTailEnabled = true
 
 func (f *fn) regionCheckedTailHomes(entry *[256]regionEntryLocal) bool {
 	for i := 0; i < f.nLocals; i++ {
@@ -122,4 +120,4 @@ func (e *regionLoopEmitter) bodyWithCheckedTail(checkedTail int) {
 }
 
 // Preserve exact eight-byte memory accesses while defining all wide lanes.
-var regionWideBroadcastEnabled = os.Getenv("WAGO_AMD64_WIDE_LOOP_BROADCAST") != "0"
+var regionWideBroadcastEnabled = true

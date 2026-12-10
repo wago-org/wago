@@ -62,7 +62,7 @@ const inlineLinearSeenTargets = 8
 // with a very large inline plan to establish module-lifetime map high-water.
 const maxRetainedInlineBases = 64
 
-var inlineDeadBodyEnabled = os.Getenv("WAGO_INLINE_DEAD_BODY") != "0"
+var inlineDeadBodyEnabled = true
 
 var inlineMaxBytes = func() int {
 	if v := os.Getenv("WAGO_INLINE_MAXBYTES"); v != "" {
@@ -504,13 +504,13 @@ func truncName(s string) string {
 // runs regardless. It defaults on because Impart-style AS rules spend real time
 // in tiny string/range helpers where the call sequence dominates; set
 // WAGO_INLINE=0/off/false to disable it for A/B runs.
-var inlineEnabled = envDefaultOn(os.Getenv("WAGO_INLINE"))
+var inlineEnabled = true
 
 // recursiveInlineEnabled admits one deliberately narrow non-leaf class: a
 // small, numeric, single-function module whose direct calls can only target
 // itself. Each call site is expanded one level; calls encountered while lowering
 // that expansion remain native calls, which bounds code growth and compile work.
-var recursiveInlineEnabled = envDefaultOn(os.Getenv("WAGO_RECURSIVE_INLINE"))
+var recursiveInlineEnabled = true
 
 // envDefaultOn parses a default-on (opt-out) boolean knob: empty/unset means
 // enabled; 0/false/off/no disables it.

@@ -10,18 +10,16 @@
 package arm64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var wideReusePinsEnabled = os.Getenv("WAGO_ARM64_NO_WIDE_REUSE_PINS") != "1" && os.Getenv("WAGO_ARM64_EXPERIMENT_WIDE_REUSE_PINS") != "0"
+var wideReusePinsEnabled = true
 
-var intervalCallRegionsEnabled = os.Getenv("WAGO_ARM64_NO_INTERVAL_CALL_REGIONS") != "1" && os.Getenv("WAGO_ARM64_EXPERIMENT_INTERVAL_CALL_REGIONS") != "0"
+var intervalCallRegionsEnabled = true
 
-var intervalControlsEnabled = os.Getenv("WAGO_ARM64_INTERVAL_CONTROLS") != "0"
+var intervalControlsEnabled = true
 
-var intervalWritebackCostEnabled = os.Getenv("WAGO_ARM64_NO_INTERVAL_WRITEBACK_COST") != "1"
+var intervalWritebackCostEnabled = true
 
 const (
 	noIntervalEvent   = ^uint32(0)

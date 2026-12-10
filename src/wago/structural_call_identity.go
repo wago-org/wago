@@ -9,9 +9,9 @@ package wago
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	sha256 "github.com/wago-org/wago/internal/sha256lite"
 )
 
 type structuralCallIdentityCache struct {

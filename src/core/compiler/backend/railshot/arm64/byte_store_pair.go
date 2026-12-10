@@ -9,8 +9,4 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var byteStorePairEnabled = os.Getenv("WAGO_ARM64_NO_BYTE_STORE_PAIR") != "1"
+var byteStorePairEnabled = true

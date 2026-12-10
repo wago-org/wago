@@ -7,23 +7,6 @@
 
 package gc
 
-import "os"
-
 const nativeStructHandleBatch = 512
 
 var nativeStructHandleBatchSize = nativeStructHandleBatch
-
-func init() {
-	if nativeCollectorFastPaths {
-		switch os.Getenv("WAGO_AMD64_GC_STRUCT_BATCH") {
-		case "32":
-			nativeStructHandleBatchSize = 32
-		case "64":
-			nativeStructHandleBatchSize = 64
-		case "128":
-			nativeStructHandleBatchSize = 128
-		case "256":
-			nativeStructHandleBatchSize = 256
-		}
-	}
-}

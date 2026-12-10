@@ -9,9 +9,7 @@
 
 package amd64
 
-import "os"
-
-var divRemConstPairEnabled = os.Getenv("WAGO_AMD64_DIVREM_CONST_PAIR") != "0"
+var divRemConstPairEnabled = true
 
 // Share one quotient between adjacent deferred unsigned i32 div/rem operations.
 // Each operand must be the same unchanged local and nonzero constant. Up to

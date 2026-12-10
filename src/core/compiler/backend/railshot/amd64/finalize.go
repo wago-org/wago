@@ -22,15 +22,15 @@ import (
 // WAGO_FINALIZE=0 retains the pre-finalizer path as a rollout oracle. The
 // identity finalizer changes no bytes; it establishes one owner for every
 // function-relative metadata offset before AMD64 relaxation can shrink code.
-var nativeFinalizerEnabled = os.Getenv("WAGO_FINALIZE") != "0"
+var nativeFinalizerEnabled = true
 
 // WAGO_COMPACT=1 forces bounded shrinking for measurement and rollout checks.
 // CompileOptions.CompactNative selects the same path for an individual
 // compilation; WAGO_COMPACT=0 disables it globally as a rollback oracle.
-var nativeCompactionEnabled = os.Getenv("WAGO_COMPACT") == "1"
-var nativeCompactionDisabled = os.Getenv("WAGO_COMPACT") == "0"
-var loopCompactionEnabled = os.Getenv("WAGO_AMD64_NO_LOOP_COMPACTION") != "1"
-var jumpTableCompactionEnabled = os.Getenv("WAGO_AMD64_NO_JUMP_TABLE_COMPACTION") != "1"
+var nativeCompactionEnabled = false
+var nativeCompactionDisabled = false
+var loopCompactionEnabled = true
+var jumpTableCompactionEnabled = true
 var jumpTableBranchRelaxationRoundsOverride = func() int {
 	switch os.Getenv("WAGO_AMD64_JUMP_TABLE_RELAX") {
 	case "0":
@@ -83,7 +83,7 @@ var finalizerRel32SiteLimitOverride = func() int {
 		return 0
 	}
 }()
-var partialHoleCompactionEnabled = os.Getenv("WAGO_AMD64_NO_PARTIAL_HOLE_COMPACTION") != "1"
+var partialHoleCompactionEnabled = true
 
 // WAGO_FINALIZER_DELETIONS selects an older bounded compaction policy for
 // exact rollout comparisons. It can only lower the immutable policy limit.

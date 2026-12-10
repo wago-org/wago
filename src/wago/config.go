@@ -328,7 +328,9 @@ func NewRuntimeConfig() *RuntimeConfig {
 		independentInstances: true,
 		lazyCompilation:      lazyCompilationSupported && os.Getenv("WAGO_LAZY_COMPILE") != "0",
 	}
-	config.initializeOptimizationDefaults()
+	if optKnobMutated.Load() {
+		config.initializeOptimizationDefaults()
+	}
 	return config
 }
 
@@ -426,7 +428,10 @@ func (c *RuntimeConfig) WithGCCodeTelemetry(enabled bool) *RuntimeConfig {
 // selected on or off. Unknown names are rejected by Validate and Compile.
 func (c *RuntimeConfig) WithOptimization(name string, enabled bool) *RuntimeConfig {
 	n := *c
-	n.optimizations = c.optimizationValues()
+	if n.optimizations == nil {
+		n.initializeOptimizationDefaults()
+	}
+	n.optimizations = n.optimizationValues()
 	n.optimizations[name] = enabled
 	n.optimizationDeltas = c.optimizationDeltaValues()
 	n.optimizationDeltas[name] = enabled
@@ -438,7 +443,10 @@ func (c *RuntimeConfig) WithOptimization(name string, enabled bool) *RuntimeConf
 // selections applied to the current selection.
 func (c *RuntimeConfig) WithOptimizations(values map[string]bool) *RuntimeConfig {
 	n := *c
-	n.optimizations = c.optimizationValues()
+	if n.optimizations == nil {
+		n.initializeOptimizationDefaults()
+	}
+	n.optimizations = n.optimizationValues()
 	for name, enabled := range values {
 		n.optimizations[name] = enabled
 	}
@@ -613,6 +621,11 @@ func (c *RuntimeConfig) OptimizationInfos() []OptKnobInfo {
 }
 
 func (c *RuntimeConfig) optimizationValues() map[string]bool {
+	if c.optimizations == nil {
+		cp := *c
+		cp.initializeOptimizationDefaults()
+		c = &cp
+	}
 	values := make(map[string]bool, len(c.optimizations))
 	for name, enabled := range c.optimizations {
 		values[name] = enabled
@@ -633,7 +646,9 @@ func (c *RuntimeConfig) clone() *RuntimeConfig {
 		return NewRuntimeConfig()
 	}
 	clone := *c
-	clone.optimizations = c.optimizationValues()
+	if c.optimizations != nil {
+		clone.optimizations = c.optimizationValues()
+	}
 	return &clone
 }
 

@@ -11,12 +11,11 @@ package arm64
 
 import (
 	"math/bits"
-	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var floatDotLoopEnabled = os.Getenv("WAGO_ARM64_NO_FLOAT_DOT") != "1"
+var floatDotLoopEnabled = true
 
 // floatDotStream describes one contiguous f64 memory stream:
 //

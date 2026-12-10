@@ -112,7 +112,7 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 	threadEligible := f.opt(optTakenZeroBranch) && !f.opaqueFragments && !f.moduleEH && len(f.customInstructions) == 0
 	threadCandidate := false
 	hasMem := f.m != nil && f.m.MemCount() > 0
-	addressEligible := hasMem && f.opt(optRepeatedNativeAddress) && !f.opaqueFragments && !f.moduleEH && !f.interruptible && len(f.customInstructions) == 0
+	addressEligible := hasMem && f.opt(optRepeatedNativeAddress) && !f.opaqueFragments && !f.moduleEH && !f.loopInterruptible() && len(f.customInstructions) == 0
 	var addressSites [32]uint32
 	addressSiteN := 0
 	gcFastPeep := f.gcDisableLegacyHandleCast && !hasMem && !f.opaqueFragments && f.a.IndexedReuseCount() == 0

@@ -174,7 +174,12 @@ func WithRuntimeConfig(cfg *RuntimeConfig) RuntimeOption {
 // Zero adapts to module size, one selects serial compilation, and a larger
 // value caps the number of workers.
 func WithFunctionWorkers(workers int) RuntimeOption {
-	return func(rt *Runtime) { rt.cfg = rt.cfg.WithFunctionWorkers(workers) }
+	return func(rt *Runtime) {
+		if rt.cfg == nil {
+			rt.cfg = NewRuntimeConfig()
+		}
+		rt.cfg = rt.cfg.WithFunctionWorkers(workers)
+	}
 }
 
 // WithImportOverridePolicy sets how import collisions are resolved.
@@ -184,10 +189,13 @@ func WithImportOverridePolicy(p ImportOverridePolicy) RuntimeOption {
 
 // NewRuntime creates a runtime with no plugins loaded.
 func NewRuntime(opts ...RuntimeOption) *Runtime {
-	rt := &Runtime{
-		cfg: NewRuntimeConfig(),
+	rt := &Runtime{}
+	for _, opt := range opts {
+		opt(rt)
 	}
-	rt.preallocLazy.Store(&preallocLazyInstance{})
+	if rt.cfg == nil {
+		rt.cfg = NewRuntimeConfig()
+	}
 	if referenceStoreForImage {
 		rt.initReferenceStore()
 	}
@@ -195,14 +203,6 @@ func NewRuntime(opts ...RuntimeOption) *Runtime {
 	rt.stateCond = sync.NewCond(&rt.mu)
 	if pluginRuntimeBuilt {
 		rt.initializePluginRuntime()
-	}
-	for _, opt := range opts {
-		opt(rt)
-	}
-	if rt.cfg == nil {
-		rt.cfg = NewRuntimeConfig()
-	}
-	if pluginRuntimeBuilt {
 		rt.publishInitialHooks()
 	}
 	return rt
@@ -1425,7 +1425,7 @@ func (rt *Runtime) publishCloseLocked() *runtimeCloseState {
 }
 
 func (rt *Runtime) stateWasLoadingLocked() bool {
-	if !pluginRuntimeBuilt {
+	if !pluginRuntimeBuilt || rt.loadingDone == nil {
 		return false
 	}
 	select {
@@ -1526,8 +1526,10 @@ func (rt *Runtime) finishClose(ctx context.Context, state *runtimeCloseState, ho
 		}
 	}
 	if referenceStoreForImage && !standaloneStopsBeforeReferencePreparation {
-		if err := closeRuntimeReferenceStore(rt.references()); err != nil {
-			errs = append(errs, err)
+		if store := rt.referencesIfInitialized(); store != nil {
+			if err := closeRuntimeReferenceStore(store); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	rt.hostStack.close()

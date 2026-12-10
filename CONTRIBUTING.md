@@ -11,15 +11,7 @@ I'd reccomend starting with [README.md](README.md)
 for developer commands. Its first-class targets are linux/amd64,
 linux/arm64, linux/riscv64, darwin/amd64, darwin/arm64, windows/amd64, and
 windows/arm64. CI, release assets, and conformance gates cover these targets. Linux/riscv64 uses
-the native RISE runner and standard Go builds. See
-[FEATURES.md](FEATURES.md) for feature-level platform support.
-
-Read these files before you plan feature work:
-
-- [FEATURES.md](FEATURES.md) lists implemented and unsupported features.
-- [ROADMAP.md](ROADMAP.md) lists the current priorities.
-- [ARCHITECTURE.md](ARCHITECTURE.md) explains the main compiler and runtime
-  parts.
+the native RISE runner and standard Go builds.
 
 ## Set Up a Checkout
 
@@ -100,8 +92,6 @@ For a new opcode or module feature:
 2. Validate it against the WebAssembly type rules.
 3. Compile it completely or reject it clearly.
 4. Test successful execution and failure or trap behavior.
-5. Update [FEATURES.md](FEATURES.md) and [ROADMAP.md](ROADMAP.md) when support
-   status changes.
 
 Take extra care in runtime code. It crosses into native execution.
 
@@ -127,18 +117,14 @@ go test -tags=wago_regalloccheck ./...
 (cd bench && go test -tags=wago_regalloccheck ./...)
 ```
 
-CI validates documentation for every change. Changes limited to Markdown,
-`LICENSE`, or `docs/` paths skip the native code matrix; mixed or executable
-changes run both documentation validation and the full matrix
+The required CI check verifies lint, builds, WebAssembly 3.0 conformance,
+corpus correctness, TinyGo, and native Linux RISC-V64 on main. Draft pull
+requests run lint and the Linux AMD64 build. PR title and description checks
+run separately from the build matrix.
 
-The required `CI` check verifies every expected job even when an earlier job
-fails. Cancelled workflow runs skip the aggregate and corpus-verification jobs
-so superseded runs can release their concurrency slot for the latest commit.
-
-macOS ARM64 native, corpus, conformance, and TinyGo CI jobs use the `macos-15`
-hosted pool. Preserve ARM64 coverage and the required checks when changing pools.
-TinyGo starts after the native, application-corpus, and Core 3 jobs finish so it
-does not compete with those jobs for the capacity-constrained ARM64 pool.
+A successful main push records qualification for the exact commit. The
+canary workflow builds and smoke-tests the platform assets, and the release
+workflow verifies and publishes those same assets.
 
 Use the smallest fixture that proves new behavior. Prefer readable WAT in a
 test or a small checked-in `.wasm` file under `tests/fixtures/wasm`. See
@@ -161,27 +147,9 @@ under standard Go; callers must retain their own length limits.
 
 ### WebAssembly Conformance
 
-[SPECTEST.md](SPECTEST.md) records results against the official WebAssembly
-testsuite. The WebAssembly 1.0 suite is vendored as the `tests/conformance/spec-v1` submodule
-at a pre-reference-types revision. `TestSpecExec` runs its `assert_return` and
-`assert_trap` assertions in isolated subprocesses. It needs the checked-out
-submodule and WABT's `wast2json` on `PATH`.
-
-`TestSpecExec` runs on linux/amd64, linux/arm64, and darwin/arm64. Regenerate
-the WebAssembly 1.0 report when conformance changes:
-
-```bash
-git submodule update --init tests/conformance/spec-v1
-WAGO_SPECTEST_WRITE=SPECTEST.md go test . -run TestSpecExec
-```
-
-The report's `note` column gives the first blocker for each file. A missing
-opcode can block a whole module. Commit the regenerated report with the
-conformance change.
-
-The pinned WebAssembly 2.0 wrappers need WABT and `tests/conformance/spec-v2`. Run
-`just test spec v2` when you change decoding, validation, linking, or execution
-semantics.
+Run `just test spec` to test all pinned WebAssembly spec suites. Use
+`just test spec v1`, `just test spec v2`, or `just test spec v3` for an
+individual suite. See [tests/README.md](tests/README.md) for test setup.
 
 ## Measure Performance and Stress
 

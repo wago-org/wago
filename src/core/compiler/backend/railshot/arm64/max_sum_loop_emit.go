@@ -9,11 +9,7 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var maxSumLoopEnabled = os.Getenv("WAGO_ARM64_NO_MAX_SUM_LOOP") != "1"
+var maxSumLoopEnabled = true
 
 // Guard the complete read ranges and the invariant destination before changing
 // guest state. A failed guard executes the original ordered body, preserving the

@@ -9,8 +9,4 @@
 
 package arm64
 
-import (
-	"os"
-)
-
-var signedQuotientDirectEnabled = os.Getenv("WAGO_ARM64_NO_SIGNED_QUOTIENT_DIRECT") != "1"
+var signedQuotientDirectEnabled = true

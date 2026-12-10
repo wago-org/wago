@@ -10,12 +10,10 @@
 package amd64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-var byteSwapCoverEnabled = os.Getenv("WAGO_AMD64_NO_BSWAP_COVER") != "1"
+var byteSwapCoverEnabled = true
 
 func byteSwapOpcode(r *wasm.Reader, want byte) bool {
 	got, err := r.Byte()

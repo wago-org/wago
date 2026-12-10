@@ -212,12 +212,9 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 	}
 	opts.SyncHostCalls = opts.SyncHostCalls || opts.GCStructHelpers || opts.GCArrayHelpers || moduleUsesSyncHostCalls(m, opts.ImportBindings)
 
-	selection, err := optimizationBindings.ResolveSnapshot(opts.Optimizations, opts.OptimizationSnapshot, opts.OptimizationDeltas)
+	selection, err := resolveSelection(opts)
 	if err != nil {
 		return nil, fmt.Errorf("amd64: %w", err)
-	}
-	if !optimizationBindings.Owns(selection) {
-		return nil, fmt.Errorf("amd64: optimization snapshot does not belong to amd64 backend")
 	}
 	policy := shared.DefaultCodegenPolicy(selection)
 	if !nativeCompactionDisabled && opts.CompactNative {
@@ -279,7 +276,7 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 		(!hasMem0 || !mem0.Shared) &&
 		hasAnalysis && analysis.Flags()&(wasm.ValidatedFuncHasIndirectCall|wasm.ValidatedFuncHasCallRef) == 0
 	guardVecEligible := opts.ElideBoundsChecks && guardVectorCacheEnabled && !profileEnabled &&
-		!opts.Interruptible && opts.GCFrameRoots == nil &&
+		(!opts.Interruptible || taskDirectCalls) && opts.GCFrameRoots == nil &&
 		len(opts.Codegen.Module.GCTypeLayouts) == 0 && len(opts.CustomInstructions) == 0 &&
 		hasMem0 && !mem0.Shared && !mem0.Limits.Addr64 && len(m.Memories) > 0 &&
 		m.ImportedFuncCount() == 0 && m.ImportedMemCount() == 0 && m.TableCount() == 0 && m.TagCount() == 0 &&

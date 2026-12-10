@@ -10,11 +10,10 @@
 package arm64
 
 import (
-	"os"
 	"sort"
 )
 
-var affineBoundsLoopEnabled = os.Getenv("WAGO_ARM64_NO_AFFINE_BOUNDS_LOOP") != "1"
+var affineBoundsLoopEnabled = true
 
 // The workspace describes one already-emitted, straight-line loop. Its mutable
 // register cells retain only the current affine value, never assignment history.

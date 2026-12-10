@@ -9,9 +9,7 @@
 
 package arm64
 
-import "os"
-
-var compareAndChainEnabled = os.Getenv("WAGO_ARM64_NO_COMPARE_AND_CHAIN") != "1"
+var compareAndChainEnabled = true
 
 const maxCompareAndLeaves = 16
 

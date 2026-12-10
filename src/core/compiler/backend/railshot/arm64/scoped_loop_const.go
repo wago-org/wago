@@ -10,17 +10,15 @@
 package arm64
 
 import (
-	"os"
-
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 // Immutable leases exist inside proven call-free loops or across the narrower
 // immutable-table call path whose targets reserve every call-safe lease register.
 // The process default is opt-in; the per-compilation policy owns each selected state.
-var wideScopedLoopConstsEnabled = os.Getenv("WAGO_ARM64_NO_WIDE_SCOPED_CONST") != "1"
+var wideScopedLoopConstsEnabled = true
 
-var scopedLoopConstsEnabled = os.Getenv("WAGO_ARM64_EXPERIMENT_SCOPED_LOOP_CONST") != "0"
+var scopedLoopConstsEnabled = true
 
 // Keep only the lease metadata in compiler scratch state. A pointer
 // to the full function hint view can make scan-local views escape even when the

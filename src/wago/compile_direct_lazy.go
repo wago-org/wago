@@ -144,11 +144,6 @@ func compileDirectLazy(
 	workers int,
 	boundsMode BoundsCheckMode,
 ) (*Compiled, bool, error) {
-	if cfg != nil && cfg.optimizations == nil {
-		cp := *cfg
-		cp.initializeOptimizationDefaults()
-		cfg = &cp
-	}
 	types, ok := directTypeDescriptors(m)
 	if !ok {
 		return nil, false, nil
@@ -170,7 +165,9 @@ func compileDirectLazy(
 	}
 	setCapturedOptimizationSelection(&compileOptions, cfg)
 	railshotConfigureResourceLimits(cfg, &compileOptions)
-	railshotConfigureNativeTail(requirements.features, cfg, &compileOptions)
+	if compiledArchitecture == 4 || requirements.features.IsEnabled(CoreFeatureTailCall) {
+		railshotConfigureNativeTail(requirements.features, cfg, &compileOptions)
+	}
 	lazyState, err := newCompiledLazyState(m, compileOptions, validationAnalysis)
 	if err != nil {
 		return nil, true, wrapContextError("compile", err)
@@ -197,7 +194,7 @@ func compileDirectLazy(
 	c.hasTableExportMetadata = true
 	c.boundsMode = boundsMode
 	c.independentInstances = cfg.independentInstances
-	if buildfeatures.BulkMemoryOperations != 0 && goruntime.GOOS == "linux" && goruntime.GOARCH == "amd64" && preparedBoundedWrapperSchedulerSupported && requirements.features.IsEnabled(CoreFeatureBulkMemoryOperations) && cfg.optimizations["prepared-bounded-entry"] && !compileOptions.Interruptible {
+	if buildfeatures.BulkMemoryOperations != 0 && goruntime.GOOS == "linux" && goruntime.GOARCH == "amd64" && preparedBoundedWrapperSchedulerSupported && requirements.features.IsEnabled(CoreFeatureBulkMemoryOperations) && (cfg.optimizations == nil || cfg.optimizations["prepared-bounded-entry"]) && !compileOptions.Interruptible {
 		c.boundedBulkPlans = boundedBulkArgumentPlans(m)
 	}
 	c.requiredFeatures = requirements.features

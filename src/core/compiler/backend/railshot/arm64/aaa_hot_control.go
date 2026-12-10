@@ -356,10 +356,16 @@ func (f *fn) zeroBranchJump(fr *ctrlFrame, condition Reg) bool {
 // Facts include nested instructions; presence still requires the existing
 // recognizer to prove the full pattern.
 type loopRecipeFacts struct {
-	loads, stores uint8
-	signedShift   bool
-	complete      bool
-	effects       shared.SourceEffects
+	loads, stores  uint8
+	signedShift    bool
+	hasFloatMem    bool
+	hasXor         bool
+	hasByteMem     bool
+	hasAndOrPopcnt bool
+	anyLoads       bool
+	anyStores      bool
+	complete       bool
+	effects        shared.SourceEffects
 }
 
 // mayHaveEffect is conservative until the matching loop end was decoded.
@@ -414,8 +420,14 @@ func scanLoopSetLocalsFacts(source *wasm.Reader, classifier wasm.ModuleInstructi
 		// locals/call admission. Local operations need only their index, so do
 		// not construct a complete classification for these common cases.
 		if op >= 0x45 && op <= 0xc4 {
-			if facts != nil && op == 0x75 {
-				facts.signedShift = true
+			if facts != nil {
+				if op == 0x75 {
+					facts.signedShift = true
+				} else if op == 0x73 {
+					facts.hasXor = true
+				} else if op == 0x69 || op == 0x71 || op == 0x7b || op == 0x83 {
+					facts.hasAndOrPopcnt = true
+				}
 			}
 			continue
 		}
@@ -423,11 +435,24 @@ func scanLoopSetLocalsFacts(source *wasm.Reader, classifier wasm.ModuleInstructi
 		// their memarg directly, retaining module-specific memory widths.
 		if op >= 0x28 && op <= 0x3e {
 			if facts != nil {
-				if op == 0x28 && facts.loads < 6 {
-					facts.loads++
-				}
-				if op == 0x36 && facts.stores < 2 {
-					facts.stores++
+				if op <= 0x35 {
+					facts.anyLoads = true
+					if op == 0x28 && facts.loads < 6 {
+						facts.loads++
+					} else if op == 0x2a || op == 0x2b {
+						facts.hasFloatMem = true
+					} else if op == 0x2c || op == 0x2d {
+						facts.hasByteMem = true
+					}
+				} else {
+					facts.anyStores = true
+					if op == 0x36 && facts.stores < 2 {
+						facts.stores++
+					} else if op == 0x38 || op == 0x39 {
+						facts.hasFloatMem = true
+					} else if op == 0x3a {
+						facts.hasByteMem = true
+					}
 				}
 			}
 			if err := classifier.SkipScalarMemoryImmediate(r); err != nil {

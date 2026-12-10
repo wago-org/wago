@@ -811,13 +811,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	// This is a module invariant. Resolve it once rather than rescanning imports
 	// for every function.
 	opts.SyncHostCalls = opts.SyncHostCalls || opts.GCStructHelpers || opts.GCArrayHelpers || moduleUsesSyncHostCalls(m, opts.ImportBindings)
-	selection := opts.Selection
-	if !optimizationBindings.Owns(selection) {
-		var err error
-		selection, err = optimizationBindings.ResolveSnapshot(opts.Optimizations, opts.OptimizationSnapshot, opts.OptimizationDeltas)
-		if err != nil {
-			return nil, fmt.Errorf("arm64: %w", err)
-		}
+	selection, err := resolveSelection(opts)
+	if err != nil {
+		return nil, fmt.Errorf("arm64: %w", err)
 	}
 	policy := shared.DefaultCodegenPolicy(selection)
 	if !nativeCompactionDisabled && opts.CompactNative {
@@ -2610,7 +2606,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	}
 	f.installModuleGlobals(modGlobals)
 	f.noteResidencyEvents(hints)
-	callRegions := hasCall && f.opt(optIntervalCallRegions) && !f.interruptible && !f.threadedMemory0 && len(gcTypeLayouts) == 0 && gcFrameRoots == nil &&
+	callRegions := hasCall && f.opt(optIntervalCallRegions) && !f.loopInterruptible() && !f.threadedMemory0 && len(gcTypeLayouts) == 0 && gcFrameRoots == nil &&
 		!hints.flags.has(hintModuleSIMD|hintModuleEH|hintMutatesTable) && len(m.Tables) == 0 && len(customInstructions) == 0
 	intervalRegion := !localTailLeaf && pinLocals && regABI && (!hasCall || callRegions) && (!hints.flags.has(hintHasControlFlow) || intervalControlsEnabled && !hints.flags.has(hintModuleSIMD) && len(m.Tables) == 0 && len(customInstructions) == 0) &&
 		(!hints.flags.has(hintUsesBulkMem|hintMutatesTable) || callRegions) && len(inlinedCallees) == 0 && f.prepareIntervalRegion(c.BodyBytes, hints)

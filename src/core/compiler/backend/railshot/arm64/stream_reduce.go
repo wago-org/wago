@@ -11,10 +11,9 @@ package arm64
 
 import (
 	"github.com/wago-org/wago/src/core/compiler/wasm"
-	"os"
 )
 
-var streamReduceEnabled = os.Getenv("WAGO_ARM64_NO_STREAM_REDUCE") != "1"
+var streamReduceEnabled = true
 
 type streamReduction struct {
 	ends         [64]int

@@ -14,11 +14,17 @@ import (
 )
 
 func (s packedLocStates) get(index int) locState {
+	if index < 0 || index >= packedLocStateCapacity {
+		return lsReg
+	}
 	return locState(s.states[index>>5] >> (uint(index&31) * 2) & 3)
 }
 
 func (s *packedLocStates) set(index int, state locState) {
 	s.present = true
+	if index < 0 || index >= packedLocStateCapacity {
+		return
+	}
 	word := index >> 5
 	shift := uint(index&31) * 2
 	mask := uint64(3) << shift
@@ -27,9 +33,10 @@ func (s *packedLocStates) set(index int, state locState) {
 
 func packLocalStates(locals []localDef) (snapshot packedLocStates) {
 	snapshot.present = len(locals) != 0
-	for base := 0; base < len(locals); base += 32 {
+	limit := min(len(locals), packedLocStateCapacity)
+	for base := 0; base < limit; base += 32 {
 		var word uint64
-		for x := min(base+32, len(locals)); x > base; x-- {
+		for x := min(base+32, limit); x > base; x-- {
 			word = word<<2 | uint64(locals[x-1].state)
 		}
 		snapshot.states[base>>5] = word

@@ -9,6 +9,4 @@
 
 package arm64
 
-import "os"
-
-var brTableRunsEnabled = os.Getenv("WAGO_ARM64_NO_BR_TABLE_RUNS") != "1"
+var brTableRunsEnabled = true

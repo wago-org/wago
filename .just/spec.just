@@ -34,7 +34,7 @@ wabt:
 interpreter:
     scripts/bootstrap-spec-interpreter.sh --verify
 
-# Run the pinned WebAssembly 3.0 core suite.
+# Run the pinned WebAssembly 3.0 core suite with explicit bounds checks.
 v3: wabt interpreter
     #!/usr/bin/env bash
     set -euo pipefail
@@ -42,7 +42,7 @@ v3: wabt interpreter
     interpreter="$(scripts/bootstrap-spec-interpreter.sh --print-path)"
     interpreter_revision="$(scripts/bootstrap-spec-interpreter.sh --print-revision)"
     test -f '{{ spec3 }}/test/core/i32.wast' || git submodule update --init tests/conformance/spec-v3
-    WAGO_WAST2JSON="$wast2json" WAGO_WABT_VERSION=1.0.41 \
+    WAGO_BOUNDS=explicit WAGO_WAST2JSON="$wast2json" WAGO_WABT_VERSION=1.0.41 \
     WAGO_SPEC_INTERPRETER="$interpreter" WAGO_SPEC_INTERPRETER_REVISION="$interpreter_revision" \
     WAGO_SPECTEST_DIR='{{ spec3 }}' WAGO_SPEC_VERSION=3.0 \
       go test -tags=wago_regalloccheck -count=1 -run TestSpecSuiteExec -v ./src/wago/
