@@ -119,6 +119,7 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 			// branch, call, frame store, or carrier write invalidates it first.
 			if op != 0x04 {
 				f.frameForwardEnd = 0
+				f.fpFrameForwardEnd = 0
 			}
 			f.frameForwardLocalLive = false
 			f.wideReciprocalEnd = 0
@@ -167,7 +168,7 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 		}
 		f.wideReciprocalActive = false
 		if !frameForwardSafe {
-			f.frameForwardEnd, f.wideReciprocalEnd = 0, 0
+			f.frameForwardEnd, f.fpFrameForwardEnd, f.wideReciprocalEnd = 0, 0, 0
 		}
 		if profileEnabled && f.stats != nil && f.stats.RecordSources {
 			f.switchProfileOrigin(previous)
@@ -927,7 +928,9 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 	}
 	if f.localType[x].isFloat() {
 		xmm := f.materializeF(e)
-		f.stF(SP, f.localOff(x), xmm, f.localType[x] == mtF64) // helper hides the scaled-offset fallback (§6.1)
+		f64 := f.localType[x] == mtF64
+		f.stF(SP, f.localOff(x), xmm, f64) // helper hides the scaled-offset fallback (§6.1)
+		f.rememberFPFrameStore(x, xmm, f64)
 		f.locals[x].state = lsMem
 		if !tee {
 			f.erase(e)

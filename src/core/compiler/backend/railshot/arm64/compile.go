@@ -538,6 +538,11 @@ type fn struct {
 	frameForwardReg       Reg
 	frameForwardLocal     int
 	frameForwardLocalLive bool
+
+	fpFrameForwardEnd uint32
+	fpFrameForwardOff int32
+	fpFrameForwardReg Reg
+	fpFrameForwardF64 bool
 	// One-entry linear-memory store forwarding window. The value register is
 	// protected in f.pinned until an exact load consumes it or any non-local.get
 	// opcode invalidates it; address identity is deliberately limited to a local.

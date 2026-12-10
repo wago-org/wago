@@ -339,25 +339,91 @@ func (f *fn) trySelectOnFlags(cond *elem) bool {
 	return true
 }
 
+type floatSelectOperandKey struct {
+	valid bool
+	kind  storageKind
+	typ   machineType
+	aux   uint32
+	cval  int64
+}
+
+func makeFloatSelectOperandKey(e *elem) floatSelectOperandKey {
+	if e == nil || e.elemKind() != ekValue {
+		return floatSelectOperandKey{}
+	}
+	switch e.st.kind {
+	case stLocalRef, stLocalReg:
+		return floatSelectOperandKey{valid: true, kind: stLocalRef, typ: e.st.typ, aux: e.st.aux}
+	case stConst:
+		return floatSelectOperandKey{valid: true, kind: stConst, typ: e.st.typ, cval: e.st.cval}
+	default:
+		return floatSelectOperandKey{}
+	}
+}
+
 func (f *fn) emitFloatSelectOnFlags(aRoot, bRoot, cond *elem, at, bt machineType) bool {
 	typ := at
 	if !typ.isFloat() {
 		typ = bt
 	}
 	f64 := typ == mtF64
-	aX := f.materializeF(aRoot)
+	aKey := makeFloatSelectOperandKey(aRoot)
+	bKey := makeFloatSelectOperandKey(bRoot)
+	aX, aOwned := f.operandRegF(aRoot)
 	f.fpinned = f.fpinned.add(aX)
-	bX := f.materializeF(bRoot)
+	bX, bOwned := f.operandRegF(bRoot)
 	f.fpinned = f.fpinned.add(bX)
-	cc := f.condenseToFlags(cond)
+
+	// Deduplicate float compare operands that match aRoot or bRoot (e.g.
+	// select(a, b, f32.gt(a, b)) or select(const, a, f32.gt(a, const))),
+	// avoiding duplicate stack or literal-pool loads.
+	var cc Cond
+	invert := false
+	cmpNode := cond
+	if f.opt(optSTFlags) {
+		for cmpNode.deferredOp() == opEqz && isFusableCompare(f.s.arg0(cmpNode)) {
+			inner := f.s.arg0(cmpNode)
+			f.erase(cmpNode)
+			f.stats.peep("eqz-fold")
+			cmpNode = inner
+			invert = !invert
+		}
+	}
+	if isFloatCompare(cmpNode.deferredOp()) {
+		cc = f.emitFloatCompareFlagsWithKnown(cmpNode, aKey, aX, bKey, bX)
+		f.erase(cmpNode)
+		f.stats.peep("float-branch-fuse")
+		if invert {
+			cc = invertCond(cc)
+		}
+	} else {
+		cc = f.condenseToFlags(cmpNode)
+		if invert {
+			cc = invertCond(cc)
+		}
+	}
+
+	dest := aX
+	if !aOwned {
+		if bOwned {
+			dest = bX
+		} else {
+			dest = f.allocFReg(0)
+		}
+	}
 	f.stats.peep("select-flags-fcsel")
-	f.a.Fcsel(aX, aX, bX, cc, f64) // cond true -> a, cond false -> b (branchless)
+	f.a.Fcsel(dest, aX, bX, cc, f64) // cond true -> a, cond false -> b (branchless)
 	f.fpinned = f.fpinned.remove(aX)
 	f.fpinned = f.fpinned.remove(bX)
-	f.releaseF(bX)
+	if aOwned && aX != dest {
+		f.releaseF(aX)
+	}
+	if bOwned && bX != dest {
+		f.releaseF(bX)
+	}
 	f.erase(bRoot)
 	f.erase(aRoot)
-	f.pushFReg(aX, typ)
+	f.pushFReg(dest, typ)
 	return true
 }
 
