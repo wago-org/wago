@@ -736,10 +736,32 @@ func (f *fn) convergeBranchLocals(fr *ctrlFrame) {
 	f.convergeFrameBranchState(fr)
 }
 
-// Blocks inherit the nearest loop. Only leaving a loop requires searching for
-// its parent, rather than searching the entire control stack at every block.
+func (f *fn) convergeBrTableCaseLocals(fr *ctrlFrame) {
+	f.publishTemporaryLoopExit(fr)
+	if fr.kind == cfFunc || f.frameLocalsDie(fr) {
+		return
+	}
+	if callFreeLoopRegionEnabled && (fr.has(ctrlLoopCallFree) || fr.has(ctrlCallFreeRegion)) {
+		return
+	}
+	state := f.frameBranchState(fr)
+	registerTarget := fr.kind != cfLoop && !f.moduleEH
+	f.convergeEdgeToWithDead(&state, 0, 0, registerTarget, nil)
+	f.setFrameBranchState(fr, state)
+}
+
+// Blocks inherit the nearest loop or enclosing call-free region. Only leaving a
+// loop requires searching for its parent, rather than searching the entire
+// control stack at every block.
 func (f *fn) inCallFreeLoop() bool {
 	return f.innermostLoop != 0 && f.ctrl[f.innermostLoop-1].has(ctrlLoopCallFree)
+}
+
+func (f *fn) inCallFreeRegion() bool {
+	if f.inCallFreeLoop() {
+		return true
+	}
+	return len(f.ctrl) > 0 && f.ctrl[len(f.ctrl)-1].has(ctrlCallFreeRegion)
 }
 
 func (f *fn) popCtrl() {
@@ -770,10 +792,21 @@ func (f *fn) callFreeLoopExit(fi int) bool {
 	if !f.opt(optCallFreeLoopColdExit) {
 		return false
 	}
+	if fi < 0 || fi >= len(f.ctrl) {
+		return false
+	}
 	for i := len(f.ctrl) - 1; i > fi; i-- {
 		if f.ctrl[i].kind == cfLoop && f.ctrl[i].has(ctrlLoopCallFree) {
 			return true
 		}
+		if f.ctrl[i].has(ctrlCallFreeRegion) {
+			return true
+		}
+	}
+	// A forward br_if inside any loop exiting to an enclosing block/if should
+	// flush dirty pinned locals on its cold taken edge, not on the hot fall-through.
+	if f.ctrl[fi].kind != cfLoop && f.innermostLoop != 0 && uint32(fi) < f.innermostLoop {
+		return true
 	}
 	return false
 }
@@ -964,14 +997,16 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 	// through, else, br/br_if/br_table, and an if's cond-false passthrough) instead
 	// of a frame slot. Excludes loops (params, back-edge) and multi-value.
 	fr.set(ctrlRegMerge1, f.regMerge && (kind == cfBlock || kind == cfIf) && rN == 1 && res0 != mtNone && res0 != mtV128)
-	fr.set(ctrlCallFreeRegion, callFreeLoopRegionEnabled && kind != cfLoop && f.inCallFreeLoop())
+	fr.set(ctrlCallFreeRegion, callFreeLoopRegionEnabled && kind != cfLoop && f.inCallFreeRegion())
 	fr.set(ctrlAcyclicLocalMerge, kind != cfLoop && f.innermostLoop == 0)
-	// A bounded block wrapping a call-free loop can retain the same register
-	// invariant through its exit. Establish every pin before the region so a
-	// preceding call cannot leave a stale register marked live at the merge.
-	if callFreeLoopRegionEnabled && kind == cfBlock && !f.unreachable && pN == 0 && rN == 0 &&
-		f.usesCalls && !f.moduleEH && len(f.customInstructions) == 0 && f.nLocals <= 64 && r.BytesLeft() <= 4096 {
-		if next, ok := r.Peek(); ok && next == 0x03 {
+	// A bounded block wrapping a call-free loop (or a call-free block inside a
+	// function with loops) can retain the same register invariant through its
+	// exit. Establish every pin before the region so a preceding call cannot
+	// leave a stale register marked live at the merge.
+	if callFreeLoopRegionEnabled && kind == cfBlock && !fr.has(ctrlCallFreeRegion) && !f.unreachable && pN == 0 && rN == 0 &&
+		f.usesCalls && !f.moduleEH && len(f.customInstructions) == 0 && f.pinSlotMask != 0 && r.BytesLeft() <= 4096 {
+		next, ok := r.Peek()
+		if ok && (next == 0x03 || (f.hasLoop && r.BytesLeft() <= 1024)) {
 			var modified [64]uint16
 			sets, hasCall := scanLoopSetLocals(r, f.classifier, modified[:0], nil)
 			if sets != nil && !hasCall {
