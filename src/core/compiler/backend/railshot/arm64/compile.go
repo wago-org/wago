@@ -548,6 +548,8 @@ type fn struct {
 	frameForwardLocalLive bool
 	frameFwdExtra         [3]frameFwdSlot
 	frameFwdNext          uint8
+	memLoadCache          [4]memLoadCacheEntry
+	memLoadCacheNext      uint8
 	smallFrameSlot        bool
 
 	fpFrameForwardEnd uint32

@@ -2581,7 +2581,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// dispatch) but adds register pressure in the deep, memory-bound call graphs
 	// (json-as's TLSF/GC) where it measured as a small regression. Gate it on
 	// !touchesMemory so it only fires where it's a win.
-	f.singleRegResult = regABI && !touchesMemory && len(ft.Results) == 1
+	f.singleRegResult = regABI && len(ft.Results) == 1
 	f.directPairResult = regABI && !policy.CompactNative && !touchesMemory && hints.globalCount == 0 && f.directIntegerPairCandidate(c)
 	if f.singleRegResult {
 		rt := mtOf(ft.Results[0])
@@ -3459,10 +3459,19 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, ha
 			}
 		} else if pr, isFloat, ok := f.pinReg(i); ok && !isFloat {
 			if f.canonicalI32Local(i) {
-				a.MovReg32(intArgRegs[gp], intArgRegs[gp])
+				if pr == intArgRegs[gp] {
+					a.MovReg32(pr, pr)
+				} else if pr >= X8 {
+					// Pinned locals live in X8..X15/X19..X27 (disjoint from incoming
+					// intArgRegs X0..X7), so MOV Wd, Ws both copies and zero-extends
+					// in one instruction instead of MOV W0, W0 + MOV Xd, X0.
+					a.MovReg32(pr, intArgRegs[gp])
+				} else {
+					a.MovReg32(intArgRegs[gp], intArgRegs[gp])
+					moves = append(moves, regMove{dst: pr, src: intArgRegs[gp]})
+				}
 				f.stats.peep("entry-i32-param-canonicalize")
-			}
-			if pr != intArgRegs[gp] {
+			} else if pr != intArgRegs[gp] {
 				moves = append(moves, regMove{dst: pr, src: intArgRegs[gp]})
 			}
 		} else {

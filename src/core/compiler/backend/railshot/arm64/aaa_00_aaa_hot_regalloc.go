@@ -364,10 +364,27 @@ func (f *fn) loadMemRef(dst Reg, e *elem) {
 		defer f.switchProfileOrigin(previous)
 	}
 	st := e.st
+	aliasLocal := st.memAliasLocal()
+	if aliasLocal >= 0 && !f.memoryAddr64(0) && !f.threadedMemory0 {
+		if src, ok := f.lookupMemLoadCache(uint32(aliasLocal), st.memDisp(), uint8(st.memSize()), st.memSigned(), st.typ.is64()); ok {
+			if dst != src {
+				if st.typ.is64() {
+					f.a.MovReg64(dst, src)
+				} else {
+					f.a.MovReg32(dst, src)
+				}
+			}
+			f.stats.peep("bb-mem-load-cache")
+			return
+		}
+	}
 	if st.memUXTW() {
 		f.loadLinearIdxUXTW(dst, st.reg, st.memDisp(), st.memSize(), st.memSigned(), st.typ.is64())
 	} else {
 		f.loadLinearIdx(dst, st.reg, st.memDisp(), st.memSize(), st.memSigned(), st.typ.is64())
+	}
+	if aliasLocal >= 0 {
+		f.recordMemLoadCache(uint32(aliasLocal), st.memDisp(), uint8(st.memSize()), st.memSigned(), st.typ.is64(), dst)
 	}
 }
 

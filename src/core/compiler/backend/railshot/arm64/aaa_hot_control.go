@@ -260,6 +260,7 @@ func valByteMT(b byte) machineType {
 // hint for returns, skipping the flush-to-slot + epilogue-reload round trip. Only
 // used when f.singleRegResult holds.
 func (f *fn) placeSingleResult() {
+	f.invalidateGlobalsCache()
 	e := f.s.back()
 	if f.resultFloat {
 		x := f.materializeF(e)

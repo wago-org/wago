@@ -763,6 +763,7 @@ func (f *fn) memLoad(r *wasm.Reader, size int, signed, wide bool) error {
 
 // memStore lowers a scalar store of `size` bytes.
 func (f *fn) memStore(r *wasm.Reader, size int) error {
+	f.clearMemLoadCache()
 	memoryIndex, off, err := f.readMemArg(r)
 	if err != nil {
 		return err

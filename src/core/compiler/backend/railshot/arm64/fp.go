@@ -1286,6 +1286,7 @@ func (f *fn) fload(r *wasm.Reader, f64 bool) error {
 }
 
 func (f *fn) fstore(r *wasm.Reader, f64 bool) error {
+	f.clearMemLoadCache()
 	memoryIndex, off, err := f.readMemArg(r)
 	if err != nil {
 		return err

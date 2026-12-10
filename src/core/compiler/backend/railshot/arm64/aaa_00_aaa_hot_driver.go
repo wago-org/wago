@@ -120,6 +120,7 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 			keepForConsumer := op == 0x04 || op == 0x0f || (op == 0x0b && len(f.ctrl) == 1)
 			if !keepForConsumer {
 				f.clearFrameForward()
+				f.clearMemLoadCache()
 				f.fpFrameForwardEnd = 0
 			}
 			f.frameForwardLocalLive = false
@@ -170,6 +171,7 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 		f.wideReciprocalActive = false
 		if !frameForwardSafe {
 			f.clearFrameForward()
+			f.clearMemLoadCache()
 			f.fpFrameForwardEnd, f.wideReciprocalEnd = 0, 0
 		}
 		if profileEnabled && f.stats != nil && f.stats.RecordSources {
@@ -841,6 +843,7 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 	}
 
 	f.realizeLocalRefs(x, skipFrom)
+	defer f.invalidateMemLoadKey(uint32(x))
 	if reader != nil && len(f.intervalLast) != 0 {
 		f.activateIntervalLocal(x, reader.Offset(), false)
 	}
