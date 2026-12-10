@@ -265,7 +265,7 @@ func compileWithValidatedModuleInner(
 	metadataOnlyTypes := false
 	generalI31Source := false
 	if v6FastGC {
-		// v6 GC (EPOCH / IMMIX-GT) uses one unified generic ABI on complete Core 3
+		// v6 GC (SLUICE / DREDGE) uses one unified generic ABI on complete Core 3
 		// backends, bypassing legacy staged-product recognizers and SHA-256 witnesses.
 		hasArrayType := false
 		for i := range m.Types {

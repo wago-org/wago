@@ -18,12 +18,12 @@ import (
 )
 
 // CollectMajor forces a complete major GC cycle (used by Instance.CollectGC
-// and tests). Works uniformly across STW, EPOCH, and IMMIX-GT.
+// and tests). Works uniformly across STW, SLUICE, and DREDGE.
 func (s *Store) CollectMajor() {
 	if s.cfg.Mode == ModeBumpOnly {
 		return
 	}
-	if s.cfg.Mode == ModeImmixGT {
+	if s.cfg.Mode == ModeDredge {
 		// Wait for any in-flight worker cycle, then run one synchronously via worker protocol.
 		for s.workerScheduled.Load() {
 			time.Sleep(100 * time.Microsecond)
@@ -68,9 +68,9 @@ func (s *Store) maybeStartMajorCycle(force bool) {
 		s.drainMarkWorkLocked(-1)
 		s.finishMajorCycleLocked()
 		s.finishAllSweepLocked()
-	case ModeEpoch:
+	case ModeSluice:
 		s.startMajorCycleLocked()
-	case ModeImmixGT:
+	case ModeDredge:
 		// Mutator already holds s.mu (and just emptied the nursery in minorGC),
 		// so start the major cycle right here without a redundant start handshake
 		// and hand off only concurrent marking + termination + sweep to the worker.
@@ -82,7 +82,7 @@ func (s *Store) maybeStartMajorCycle(force bool) {
 }
 
 // startMajorCycleLocked executes Section 5.3 (Major Cycle Start).
-// Caller holds s.mu (either mutator in STW/EPOCH, or worker inside start handshake).
+// Caller holds s.mu (either mutator in STW/SLUICE, or worker inside start handshake).
 func (s *Store) startMajorCycleLocked() {
 	// 1. Finish any incomplete sweep from the previous cycle (including releasing
 	//    quarantined empty blocks).
@@ -168,7 +168,7 @@ func (s *Store) startMajorCycleLocked() {
 	})
 
 	// Reset scan queues and ensure SATB queue/chunk are initialized before
-	// publishing MarkActive = 1 (race-free under concurrent IMMIX-GT worker).
+	// publishing MarkActive = 1 (race-free under concurrent DREDGE worker).
 	s.ensureSATBQueue()
 	if s.satbLocal == nil {
 		s.installFreshSATBChunk()
@@ -380,7 +380,7 @@ func (s *Store) drainMarkWorkLocked(budgetBytes int64) (scannedBytes int64, mark
 	return scannedBytes, markedAny
 }
 
-// epochPaceWork executes Section 5.4 EPOCH pacing: each allocated byte performs
+// epochPaceWork executes Section 5.4 SLUICE pacing: each allocated byte performs
 // pacingRatio bytes of mark work on the mutator thread. When both SATB and
 // grey worklists empty, enters Final Pause immediately.
 func (s *Store) epochPaceWork(allocBytes uint32) {
@@ -405,7 +405,7 @@ func (s *Store) epochPaceWork(allocBytes uint32) {
 	}
 }
 
-// runConcurrentCycle is executed by an Engine worker goroutine for an IMMIX-GT
+// runConcurrentCycle is executed by an Engine worker goroutine for an DREDGE
 // Store (Sections 5.3–5.6).
 func (s *Store) runConcurrentCycle() {
 	defer s.workerScheduled.Store(false)
@@ -743,7 +743,7 @@ func (s *Store) sweepOneBlock(blk *cage.BlockHeader) (isEmpty bool, isPartial bo
 	return false, occ < cage.LinesPerBlock
 }
 
-// sweepStepLocked sweeps up to maxBlocks pre-existing blocks (used by EPOCH
+// sweepStepLocked sweeps up to maxBlocks pre-existing blocks (used by SLUICE
 // incremental sweep). Only releases quarantined empty blocks once ALL blocks
 // have finished AllocBits &= MarkBits (Invariant 10).
 func (s *Store) sweepStepLocked(maxBlocks int) {
@@ -789,7 +789,7 @@ func (s *Store) finishAllSweepLocked() {
 	s.sweepStepLocked(-1)
 }
 
-// runConcurrentSweep executes Section 5.6 on the IMMIX-GT worker goroutine:
+// runConcurrentSweep executes Section 5.6 on the DREDGE worker goroutine:
 // snapshots the pre-existing block lists under lock, sweeps AllocBits &= MarkBits
 // across every pre-existing block concurrently, pushes partial blocks to the
 // mutator over s.reusableFromSweep, and releases quarantined empty blocks &

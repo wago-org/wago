@@ -41,9 +41,9 @@ func loadCorpus50(t *testing.T) (string, []corpus50Entry) {
 
 func TestV6Corpus50Correctness(t *testing.T) {
 	dir, entries := loadCorpus50(t)
-	profile := GCProfileEpoch
-	if os.Getenv("WAGO_GC_PROFILE") == "immix-gt" {
-		profile = GCProfileImmixGT
+	profile := GCProfileSluice
+	if os.Getenv("WAGO_GC_PROFILE") == "dredge" {
+		profile = GCProfileDredge
 	}
 	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences | CoreFeatureSignExtensionOps)
 	for _, e := range entries {
@@ -80,11 +80,11 @@ func TestV6Corpus50Scorecard(t *testing.T) {
 		t.Skip("set WAGO_CORPUS50_SCORECARD=1 to run 50-workload EPOCH scorecard")
 	}
 	dir, entries := loadCorpus50(t)
-	profile := GCProfileEpoch
-	profileLabel := "EPOCH"
-	if os.Getenv("WAGO_GC_PROFILE") == "immix-gt" {
-		profile = GCProfileImmixGT
-		profileLabel = "IMMIX-GT"
+	profile := GCProfileSluice
+	profileLabel := "SLUICE"
+	if os.Getenv("WAGO_GC_PROFILE") == "dredge" {
+		profile = GCProfileDredge
+		profileLabel = "DREDGE"
 	}
 	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences | CoreFeatureSignExtensionOps)
 

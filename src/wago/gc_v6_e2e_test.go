@@ -13,7 +13,7 @@ import (
 )
 
 // TestV6CollectorsEndToEndAndResetEpoch verifies real WasmGC execution on
-// GCProfileEpoch and GCProfileImmixGT, including struct allocation/mutation,
+// GCProfileSluice and GCProfileDredge, including struct allocation/mutation,
 // array access, CollectGC(), and opt-in ResetEpoch().
 func TestV6CollectorsEndToEndAndResetEpoch(t *testing.T) {
 	// WasmGC module:
@@ -33,8 +33,8 @@ func TestV6CollectorsEndToEndAndResetEpoch(t *testing.T) {
 		name    string
 		profile GCProfile
 	}{
-		{"EPOCH", GCProfileEpoch},
-		{"IMMIX-GT", GCProfileImmixGT},
+		{"SLUICE", GCProfileSluice},
+		{"DREDGE", GCProfileDredge},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inst, err := Instantiate(compiled, InstantiateOptions{
@@ -96,7 +96,7 @@ func TestV6BinaryTreesGCStats(t *testing.T) {
 	}
 	defer compiled.Close()
 	inst, err := Instantiate(compiled, InstantiateOptions{
-		GC: GCConfig{Profile: GCProfileEpoch},
+		GC: GCConfig{Profile: GCProfileSluice},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +127,7 @@ func TestV6CorpusClosureMapGCStats(t *testing.T) {
 	}
 	defer compiled.Close()
 	inst, err := Instantiate(compiled, InstantiateOptions{
-		GC: GCConfig{Profile: GCProfileEpoch},
+		GC: GCConfig{Profile: GCProfileSluice},
 	})
 	if err != nil {
 		t.Fatal(err)

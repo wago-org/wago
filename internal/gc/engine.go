@@ -17,7 +17,7 @@ import (
 )
 
 // Engine owns one 16 GiB virtual address cage, one canonical TypeRegistry,
-// and (lazily started only when an IMMIX-GT Store is created) one worker pool.
+// and (lazily started only when an DREDGE Store is created) one worker pool.
 // EPOCH-only Engines spawn zero background goroutines (Section 3.7).
 type Engine struct {
 	Cage     *cage.Cage
@@ -26,7 +26,7 @@ type Engine struct {
 
 	nextStoreID atomic.Uint32
 
-	// Worker pool for IMMIX-GT (started lazily on first IMMIX-GT Store).
+	// Worker pool for DREDGE (started lazily on first DREDGE Store).
 	poolOnce sync.Once
 	workCh   chan *Store
 	stopCh   chan struct{}
@@ -39,7 +39,7 @@ type Engine struct {
 
 // NewEngine creates a new GC Engine with a fresh 16 GiB virtual cage and
 // canonical TypeRegistry. Zero background goroutines are started until an
-// IMMIX-GT Store is created.
+// DREDGE Store is created.
 func NewEngine(cfg Config) (*Engine, error) {
 	cfg = cfg.Normalize()
 	c, err := cage.New()
@@ -56,7 +56,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 }
 
 // ensureWorkerPool starts the Engine worker pool (default max(1, GOMAXPROCS/4)
-// plain goroutines) and periodic decay ticker once for IMMIX-GT.
+// plain goroutines) and periodic decay ticker once for DREDGE.
 func (e *Engine) ensureWorkerPool() {
 	e.poolOnce.Do(func() {
 		n := e.Config.WorkerCount
@@ -68,7 +68,7 @@ func (e *Engine) ensureWorkerPool() {
 			e.workerWG.Add(1)
 			go e.workerLoop()
 		}
-		// Decay driver goroutine for IMMIX-GT warm pools.
+		// Decay driver goroutine for DREDGE warm pools.
 		e.workerWG.Add(1)
 		go e.decayLoop()
 	})
@@ -104,7 +104,7 @@ func (e *Engine) decayLoop() {
 			e.mu.Lock()
 			stores := make([]*Store, 0, len(e.stores))
 			for _, s := range e.stores {
-				if s.cfg.Mode == ModeImmixGT {
+				if s.cfg.Mode == ModeDredge {
 					stores = append(stores, s)
 				}
 			}
@@ -161,7 +161,7 @@ func (e *Engine) Close() error {
 // NewStore creates a new Store sub-allocated from e.Cage with the given config.
 func (e *Engine) NewStore(cfg Config) (*Store, error) {
 	cfg = cfg.Normalize()
-	if cfg.Mode == ModeImmixGT {
+	if cfg.Mode == ModeDredge {
 		e.ensureWorkerPool()
 	}
 	id := e.nextStoreID.Add(1)

@@ -107,7 +107,7 @@ type Store struct {
 	holeReuseFrozen  bool
 	majorTrigger     uint64
 	tenuredLiveBytes uint64
-	allocSinceMark   uint64 // EPOCH pacing debt accumulator
+	allocSinceMark   uint64 // SLUICE pacing debt accumulator
 	markWorkDebt     int64
 
 	// SATB local buffer + SPSC ring (lazily allocated on first major cycle).
@@ -125,7 +125,7 @@ type Store struct {
 	incomingTotal   int
 	quarantineEmpty []*cage.BlockHeader
 
-	// Incremental sweep state (EPOCH) / concurrent sweep output (IMMIX-GT).
+	// Incremental sweep state (SLUICE) / concurrent sweep output (DREDGE).
 	sweepIdx          int
 	sweepPending      bool
 	reusableFromSweep chan *cage.BlockHeader
@@ -150,7 +150,7 @@ func newStore(e *Engine, id uint32, cfg Config) *Store {
 		cfg:          cfg,
 		majorTrigger: cfg.MajorTriggerBytes,
 	}
-	if cfg.Mode == ModeImmixGT {
+	if cfg.Mode == ModeDredge {
 		s.reusableFromSweep = make(chan *cage.BlockHeader, 128)
 		s.handshakeCond = sync.NewCond(&s.mu)
 	}
@@ -186,7 +186,7 @@ func (s *Store) closeInternal() {
 	if !s.closed.CompareAndSwap(false, true) {
 		return
 	}
-	// Wait for any in-flight IMMIX-GT worker to finish before freeing chunks.
+	// Wait for any in-flight DREDGE worker to finish before freeing chunks.
 	for s.workerScheduled.Load() {
 		time.Sleep(time.Millisecond)
 	}
@@ -232,10 +232,10 @@ func (s *Store) Mode() CollectorMode { return s.cfg.Mode }
 func (s *Store) TenuredLiveBytes() uint64 { return s.tenuredLiveBytes }
 
 // EnterNative acquires Store.mu for the duration of a native Wasm invocation
-// (Invariant 12). Paired with LeaveNative. In single-threaded ModeEpoch /
+// (Invariant 12). Paired with LeaveNative. In single-threaded ModeSluice /
 // ModeSTW / ModeBumpOnly (no background worker goroutines), avoids mutex traffic.
 func (s *Store) EnterNative() {
-	if s.cfg.Mode != ModeImmixGT {
+	if s.cfg.Mode != ModeDredge {
 		s.state = StateRunning
 		return
 	}
@@ -245,7 +245,7 @@ func (s *Store) EnterNative() {
 
 // LeaveNative releases Store.mu after a native Wasm invocation exits.
 func (s *Store) LeaveNative() {
-	if s.cfg.Mode != ModeImmixGT {
+	if s.cfg.Mode != ModeDredge {
 		s.state = StateIdle
 		return
 	}
@@ -259,7 +259,7 @@ func (s *Store) LeaveNative() {
 // or host root references the nursery (verified by canFastResetEpochLocked,
 // Section 5.2), it performs an O(1) nursery reset before releasing the lock.
 func (s *Store) LeaveNativeCleanBoundary() {
-	if (s.cfg.Mode == ModeEpoch || s.cfg.Mode == ModeImmixGT) && !s.cycleActive {
+	if (s.cfg.Mode == ModeSluice || s.cfg.Mode == ModeDredge) && !s.cycleActive {
 		totalNursery := len(s.nurseryBlocks) + len(s.nurseryNoPtrBlocks)
 		if totalNursery > 0 && s.canFastResetEpochLocked() {
 			s.Stats.EpochResetsFast++
@@ -301,7 +301,7 @@ func (s *Store) LeaveRunning() {
 }
 
 // ParkForHostCall transitions a Running Store to StateParked and releases
-// Store.mu so an IMMIX-GT worker can execute handshakes while the mutator is
+// Store.mu so an DREDGE worker can execute handshakes while the mutator is
 // blocked inside a Go host import (Section 3.7).
 func (s *Store) ParkForHostCall() {
 	s.state = StateParked
@@ -325,7 +325,7 @@ func (s *Store) CheckSafepoint() {
 	if atomic.LoadUint32(&s.Ctx.Poll) == 0 {
 		return
 	}
-	// Release s.mu and yield briefly so a concurrent IMMIX-GT worker completing
+	// Release s.mu and yield briefly so a concurrent DREDGE worker completing
 	// a microsecond-scale handshake avoids an OS condvar park/unpark round-trip.
 	s.state = StateParked
 	s.mu.Unlock()
@@ -340,7 +340,7 @@ func (s *Store) CheckSafepoint() {
 	s.state = StateRunning
 }
 
-// runHandshake is called by an IMMIX-GT worker to execute fn atomically with
+// runHandshake is called by an DREDGE worker to execute fn atomically with
 // respect to the Store (works identically for Running, Parked, and Idle Stores).
 func (s *Store) runHandshake(fn func()) {
 	atomic.StoreUint32(&s.Ctx.Poll, 1)
@@ -659,8 +659,8 @@ func (s *Store) allocObject(desc *types.TypeDesc, size, arrayLen uint32, pretenu
 	ptrFree := desc.IsPointerFree()
 	size = types.Align8(size)
 
-	// EPOCH incremental pacing on allocation slow/go paths.
-	if s.cfg.Mode == ModeEpoch && s.Ctx.MarkActive != 0 {
+	// SLUICE incremental pacing on allocation slow/go paths.
+	if s.cfg.Mode == ModeSluice && s.Ctx.MarkActive != 0 {
 		s.epochPaceWork(size)
 	}
 
@@ -720,7 +720,7 @@ func (s *Store) initObjectAt(addr uintptr, desc *types.TypeDesc, size, arrayLen 
 }
 
 func (s *Store) allocNurserySlow(size uint32, ptrFree bool) (uintptr, error) {
-	// Service any pending IMMIX-GT handshake immediately (runHandshake zeroes
+	// Service any pending DREDGE handshake immediately (runHandshake zeroes
 	// AllocLimit/NoPtrLimit to trap JIT inline allocators into this slow path).
 	if atomic.LoadUint32(&s.Ctx.Poll) != 0 {
 		s.CheckSafepoint()
@@ -738,9 +738,9 @@ func (s *Store) allocNurserySlow(size uint32, ptrFree bool) (uintptr, error) {
 			}
 		}
 	}
-	// In EPOCH, drive incremental sweep even between major cycles so empty
+	// In SLUICE, drive incremental sweep even between major cycles so empty
 	// tenured blocks return to warmPool for reuse without OS mprotect/page faults.
-	if s.cfg.Mode == ModeEpoch {
+	if s.cfg.Mode == ModeSluice {
 		if s.sweepPending {
 			s.sweepStepLocked(16)
 		}
@@ -748,10 +748,10 @@ func (s *Store) allocNurserySlow(size uint32, ptrFree bool) (uintptr, error) {
 			s.epochPaceWork(cage.ChunkSize - cage.BlockHeaderSize)
 		}
 	}
-	// In EPOCH, drive gradual decay incrementally on alloc slow paths, but keep
+	// In SLUICE, drive gradual decay incrementally on alloc slow paths, but keep
 	// at least NurseryBlocks warm while actively allocating to avoid decommit/recommit
 	// thrashing on the active nursery working set.
-	if s.cfg.Mode == ModeEpoch && len(s.warmPool) > s.cfg.NurseryBlocks && len(s.warmPool) > s.cfg.WarmFloorBlocks {
+	if s.cfg.Mode == ModeSluice && len(s.warmPool) > s.cfg.NurseryBlocks && len(s.warmPool) > s.cfg.WarmFloorBlocks {
 		s.decayWarmPoolLocked(time.Now().UnixNano(), 2)
 	}
 	// Check if nursery block limit reached -> trigger Minor GC (unless BumpOnly).

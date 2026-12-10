@@ -121,7 +121,7 @@ func registerWorkloadTypes(t *testing.T, reg *types.Registry) workloadTypes {
 
 // runDeterministicGraphWorkload runs a rich randomized graph-mutation, bulk-op,
 // LOS, table.grow, extern handle, and i31 workload and returns a deterministic
-// checksum of reachable node IDs so STW, EPOCH, and IMMIX-GT can be compared.
+// checksum of reachable node IDs so STW, SLUICE, and DREDGE can be compared.
 func runDeterministicGraphWorkload(t *testing.T, mode CollectorMode, seed int64, ops int, pacing float64) uint64 {
 	t.Helper()
 	cfg := Config{
@@ -180,7 +180,7 @@ func runDeterministicGraphWorkload(t *testing.T, mode CollectorMode, seed int64,
 	}
 
 	for step := 0; step < ops; step++ {
-		if mode == ModeImmixGT && step%16 == 0 {
+		if mode == ModeDredge && step%16 == 0 {
 			store.CheckSafepoint()
 		}
 		action := rng.Intn(10)
@@ -330,24 +330,24 @@ func TestDifferentialSTWvsEpochvsImmixGT(t *testing.T) {
 	const ops = 4000
 
 	sumSTW := runDeterministicGraphWorkload(t, ModeSTW, seed, ops, 2.0)
-	sumEpoch := runDeterministicGraphWorkload(t, ModeEpoch, seed, ops, 2.0)
-	sumEpochLowPace := runDeterministicGraphWorkload(t, ModeEpoch, seed, ops, 0.5)
-	sumImmix := runDeterministicGraphWorkload(t, ModeImmixGT, seed, ops, 2.0)
+	sumEpoch := runDeterministicGraphWorkload(t, ModeSluice, seed, ops, 2.0)
+	sumEpochLowPace := runDeterministicGraphWorkload(t, ModeSluice, seed, ops, 0.5)
+	sumImmix := runDeterministicGraphWorkload(t, ModeDredge, seed, ops, 2.0)
 
 	if sumSTW != sumEpoch {
-		t.Fatalf("STW vs EPOCH checksum mismatch: %#x != %#x", sumSTW, sumEpoch)
+		t.Fatalf("STW vs SLUICE checksum mismatch: %#x != %#x", sumSTW, sumEpoch)
 	}
 	if sumSTW != sumEpochLowPace {
-		t.Fatalf("STW vs EPOCH(pace=0.5) checksum mismatch: %#x != %#x", sumSTW, sumEpochLowPace)
+		t.Fatalf("STW vs SLUICE(pace=0.5) checksum mismatch: %#x != %#x", sumSTW, sumEpochLowPace)
 	}
 	if sumSTW != sumImmix {
-		t.Fatalf("STW vs IMMIX-GT checksum mismatch: %#x != %#x", sumSTW, sumImmix)
+		t.Fatalf("STW vs DREDGE checksum mismatch: %#x != %#x", sumSTW, sumImmix)
 	}
 }
 
 func TestResetEpochFastAndEscapePaths(t *testing.T) {
 	cfg := Config{
-		Mode:               ModeEpoch,
+		Mode:               ModeSluice,
 		NurseryBlocks:      8,
 		VerifyAfterCollect: true,
 	}
@@ -357,7 +357,7 @@ func TestResetEpochFastAndEscapePaths(t *testing.T) {
 	}
 	defer eng.Close()
 
-	// Verify EPOCH-only Engine spawns zero background goroutines.
+	// Verify SLUICE-only Engine spawns zero background goroutines.
 	gBefore := runtime.NumGoroutine()
 	store, err := eng.NewStore(cfg)
 	if err != nil {
@@ -365,7 +365,7 @@ func TestResetEpochFastAndEscapePaths(t *testing.T) {
 	}
 	defer store.Close()
 	if gAfter := runtime.NumGoroutine(); gAfter > gBefore {
-		t.Fatalf("EPOCH Engine spawned background goroutines: before=%d after=%d", gBefore, gAfter)
+		t.Fatalf("SLUICE Engine spawned background goroutines: before=%d after=%d", gBefore, gAfter)
 	}
 
 	wt := registerWorkloadTypes(t, eng.Registry)
@@ -404,7 +404,7 @@ func TestResetEpochFastAndEscapePaths(t *testing.T) {
 
 func TestImmixGTConcurrentStoresAndParkedHandshakes(t *testing.T) {
 	cfg := Config{
-		Mode:               ModeImmixGT,
+		Mode:               ModeDredge,
 		NurseryBlocks:      2,
 		MajorTriggerBytes:  32 * 1024,
 		MajorGrowthFactor:  1.25,

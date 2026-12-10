@@ -36,7 +36,7 @@ func normalizeConfig(cfg Config) (Config, error) {
 			cfg.Allocator = AllocatorTinyFixedBlock
 			cfg.Runtime = RuntimeIncrementalMarkSweep
 		}
-	case ProfileEpoch, ProfileImmixGT, ProfileBump:
+	case ProfileSluice, ProfileDredge, ProfileBump:
 		return cfg, nil
 	default:
 		return cfg, fmt.Errorf("gc: unsupported profile %d", cfg.Profile)

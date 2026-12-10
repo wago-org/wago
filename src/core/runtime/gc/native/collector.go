@@ -21,19 +21,19 @@ const (
 	// ProfileTiny uses wago's legacy fixed-block collector (retained
 	// temporarily only as a local benchmark baseline).
 	ProfileTiny
-	// ProfileEpoch selects the v6 EPOCH zero-thread collector: copying nursery,
+	// ProfileSluice selects the v6 SLUICE zero-thread collector: copying nursery,
 	// opt-in ResetEpoch(), incremental Yuasa SATB major GC, inline decay.
-	ProfileEpoch
-	// ProfileImmixGT selects the v6 IMMIX-GT concurrent collector: Engine worker
+	ProfileSluice
+	// ProfileDredge selects the v6 DREDGE concurrent collector: Engine worker
 	// pool, concurrent Green-Tea SIMD SATB marking, budgeted evacuation.
-	ProfileImmixGT
+	ProfileDredge
 	// ProfileBump selects the v6 bump-only allocator (no collection).
 	ProfileBump
 )
 
 // IsV6Profile reports whether p selects one of the v6 cage-based collectors.
 func (p Profile) IsV6Profile() bool {
-	return p == ProfileEpoch || p == ProfileImmixGT || p == ProfileBump
+	return p == ProfileSluice || p == ProfileDredge || p == ProfileBump
 }
 
 // AllocatorKind selects the heap allocator family after Config normalization.

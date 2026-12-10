@@ -21,7 +21,7 @@ import (
 
 // v6State bridges src/core/runtime/gc/native.Collector onto the clean-slate v6
 // internal/gc Engine + Store (16 GiB cage, 4-byte headers, unified 32-bit
-// WasmRef, EPOCH / IMMIX-GT / STW / BUMP-ONLY).
+// WasmRef, SLUICE / DREDGE / STW / BUMP).
 type v6State struct {
 	engine         *v6gc.Engine
 	store          *v6gc.Store
@@ -35,12 +35,12 @@ type v6State struct {
 
 func v6ModeForProfile(p Profile) v6gc.CollectorMode {
 	switch p {
-	case ProfileImmixGT:
-		return v6gc.ModeImmixGT
+	case ProfileDredge:
+		return v6gc.ModeDredge
 	case ProfileBump:
 		return v6gc.ModeBumpOnly
 	default:
-		return v6gc.ModeEpoch
+		return v6gc.ModeSluice
 	}
 }
 

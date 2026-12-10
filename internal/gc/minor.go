@@ -45,7 +45,7 @@ func (s *Store) ResetEpoch() {
 	if s.cfg.Mode == ModeBumpOnly {
 		return
 	}
-	if s.cfg.Mode == ModeEpoch || s.cfg.Mode == ModeImmixGT {
+	if s.cfg.Mode == ModeSluice || s.cfg.Mode == ModeDredge {
 		s.decayWarmPoolLocked(time.Now().UnixNano(), len(s.warmPool))
 	}
 	if s.canFastResetEpochLocked() {
@@ -466,7 +466,7 @@ func (s *Store) allocTenuredSpace(size uint32, ptrFree bool) (uintptr, *cage.Blo
 // findHoleInPartialBlocks searches partial blocks for a contiguous run of
 // unmarked 128 B lines large enough for size bytes.
 func (s *Store) findHoleInPartialBlocks(size uint32, ptrFree bool) (uintptr, *cage.BlockHeader, bool) {
-	// Drain any reusable partial blocks sent by IMMIX-GT concurrent sweep only
+	// Drain any reusable partial blocks sent by DREDGE concurrent sweep only
 	// when the active bump cursor is exhausted.
 	s.drainReusableFromSweep()
 	list := &s.partialBlocks

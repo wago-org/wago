@@ -40,8 +40,8 @@ const (
 	GCAllocatorTinyFixedBlock     = gc.AllocatorTinyFixedBlock
 	GCProfileThroughput           = gc.ProfileThroughput
 	GCProfileTiny                 = gc.ProfileTiny
-	GCProfileEpoch                = gc.ProfileEpoch
-	GCProfileImmixGT              = gc.ProfileImmixGT
+	GCProfileSluice               = gc.ProfileSluice
+	GCProfileDredge               = gc.ProfileDredge
 	GCProfileBump                 = gc.ProfileBump
 	GCRuntimeGenerational         = gc.RuntimeGenerational
 	GCRuntimeIncrementalMarkSweep = gc.RuntimeIncrementalMarkSweep

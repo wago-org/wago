@@ -19,10 +19,10 @@ var v6ZeroCollectorView gc.NativeCollectorView
 func envGCProfileOverride() (gc.Profile, bool) {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv("WAGO_GC_PROFILE")))
 	switch v {
-	case "epoch":
-		return gc.ProfileEpoch, true
-	case "immix-gt", "immixgt":
-		return gc.ProfileImmixGT, true
+	case "sluice":
+		return gc.ProfileSluice, true
+	case "dredge":
+		return gc.ProfileDredge, true
 	case "bump":
 		return gc.ProfileBump, true
 	default:

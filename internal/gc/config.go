@@ -7,8 +7,8 @@
 
 // Package gc implements Wago's unified WasmGC runtime: shared 5-primitive
 // Railshot ABI (MutatorCtx), Layer 0 bump-only stub, Layer 1 STW reference
-// collector, Layer 2 EPOCH incremental zero-thread collector, and Layer 3
-// IMMIX-GT concurrent Green-Tea SIMD collector.
+// collector, Layer 2 SLUICE incremental zero-thread collector, and Layer 3
+// DREDGE concurrent Green-Tea SIMD collector.
 package gc
 
 import (
@@ -24,16 +24,16 @@ import (
 type CollectorMode uint8
 
 const (
-	// ModeEpoch is the zero-thread ephemeral/embedded/CLI collector:
+	// ModeSluice is the zero-thread ephemeral/embedded/CLI collector:
 	// copying nursery, opt-in ResetEpoch(), incremental Yuasa SATB major GC,
 	// inline decay scavenging.
-	ModeEpoch CollectorMode = iota
-	// ModeImmixGT is the off-thread concurrent collector for persistent
+	ModeSluice CollectorMode = iota
+	// ModeDredge is the off-thread concurrent collector for persistent
 	// workloads: Engine worker pool, concurrent Green-Tea SIMD SATB marking,
 	// budgeted zero-read-barrier evacuation.
-	ModeImmixGT
+	ModeDredge
 	// ModeSTW is the Layer 1 Stop-the-World reference collector (used as the
-	// differential-fuzzing oracle for EPOCH and IMMIX-GT).
+	// differential-fuzzing oracle for SLUICE and DREDGE).
 	ModeSTW
 	// ModeBumpOnly is the Layer 0 bump-only stub (no collection).
 	ModeBumpOnly
@@ -41,10 +41,10 @@ const (
 
 func (m CollectorMode) String() string {
 	switch m {
-	case ModeEpoch:
-		return "EPOCH"
-	case ModeImmixGT:
-		return "IMMIX-GT"
+	case ModeSluice:
+		return "SLUICE"
+	case ModeDredge:
+		return "DREDGE"
 	case ModeSTW:
 		return "STW"
 	case ModeBumpOnly:
@@ -70,7 +70,7 @@ type Config struct {
 	// Default: 2.0.
 	MajorGrowthFactor float64
 
-	// PacingRatio (EPOCH) is the ratio of mark bytes per allocated byte.
+	// PacingRatio (SLUICE) is the ratio of mark bytes per allocated byte.
 	// Default: 2.0.
 	PacingRatio float64
 
@@ -96,7 +96,7 @@ type Config struct {
 	MaxEvacWork int
 
 	// MaxTerminateRounds (K) caps concurrent SATB drain handshake rounds in
-	// IMMIX-GT before draining remaining refs inside the safepoint. Default: 4.
+	// DREDGE before draining remaining refs inside the safepoint. Default: 4.
 	MaxTerminateRounds int
 
 	// WarmFloorBlocks is the minimum number of empty blocks kept committed in
@@ -107,7 +107,7 @@ type Config struct {
 	// Default: 500ms.
 	DecayWindow time.Duration
 
-	// WorkerCount is the number of Engine worker goroutines for IMMIX-GT.
+	// WorkerCount is the number of Engine worker goroutines for DREDGE.
 	// Default: max(1, GOMAXPROCS/4).
 	WorkerCount int
 
@@ -121,14 +121,14 @@ type Config struct {
 // Normalize fills zero fields in Config with defaults.
 func (c Config) Normalize() Config {
 	if c.NurseryBlocks <= 0 {
-		if c.Mode == ModeImmixGT {
+		if c.Mode == ModeDredge {
 			c.NurseryBlocks = 10 // 320 KiB: fewer minor GCs while staying >34% below baseline heap
 		} else {
 			c.NurseryBlocks = 8 // 256 KiB (ultra-low RSS, L1/L2-cache resident)
 		}
 	}
 	if c.MajorTriggerBytes == 0 {
-		if c.Mode == ModeImmixGT {
+		if c.Mode == ModeDredge {
 			c.MajorTriggerBytes = 640 * 1024 // 640 KiB: fewer concurrent cycle handshakes
 		} else {
 			c.MajorTriggerBytes = 512 * 1024 // 512 KiB (adapts via MajorGrowthFactor)

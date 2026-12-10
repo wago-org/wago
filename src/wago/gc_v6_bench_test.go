@@ -37,9 +37,9 @@ func BenchmarkV6vsLegacyEphemeral(b *testing.B) {
 	}{
 		{"LegacyThroughput", GCProfileThroughput, false},
 		{"LegacyTiny", GCProfileTiny, false},
-		{"V6_EPOCH", GCProfileEpoch, false},
-		{"V6_EPOCH_ResetEpoch", GCProfileEpoch, true},
-		{"V6_IMMIX_GT", GCProfileImmixGT, false},
+		{"V6_SLUICE", GCProfileSluice, false},
+		{"V6_SLUICE_ResetEpoch", GCProfileSluice, true},
+		{"V6_DREDGE", GCProfileDredge, false},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			inst, err := Instantiate(compiled, InstantiateOptions{
@@ -78,8 +78,8 @@ func BenchmarkV6vsLegacyPersistentList(b *testing.B) {
 	}{
 		{"LegacyThroughput", GCProfileThroughput},
 		{"LegacyTiny", GCProfileTiny},
-		{"V6_EPOCH", GCProfileEpoch},
-		{"V6_IMMIX_GT", GCProfileImmixGT},
+		{"V6_SLUICE", GCProfileSluice},
+		{"V6_DREDGE", GCProfileDredge},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			inst, err := Instantiate(compiled, InstantiateOptions{
@@ -104,7 +104,7 @@ func BenchmarkV6vsLegacyPersistentList(b *testing.B) {
 }
 
 func BenchmarkV6ColdStart1000Stores(b *testing.B) {
-	eng, err := v6gc.NewEngine(v6gc.Config{Mode: v6gc.ModeEpoch})
+	eng, err := v6gc.NewEngine(v6gc.Config{Mode: v6gc.ModeSluice})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func BenchmarkV6ColdStart1000Stores(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		stores := make([]*v6gc.Store, 1000)
 		for j := range stores {
-			st, err := eng.NewStore(v6gc.Config{Mode: v6gc.ModeEpoch})
+			st, err := eng.NewStore(v6gc.Config{Mode: v6gc.ModeSluice})
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -300,8 +300,8 @@ func BenchmarkV6BinaryTrees(b *testing.B) {
 		name    string
 		profile GCProfile
 	}{
-		{"V6_EPOCH", GCProfileEpoch},
-		{"V6_IMMIX_GT", GCProfileImmixGT},
+		{"V6_SLUICE", GCProfileSluice},
+		{"V6_DREDGE", GCProfileDredge},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			inst, err := Instantiate(compiled, InstantiateOptions{
@@ -334,8 +334,8 @@ func BenchmarkV6ArraySum(b *testing.B) {
 		name    string
 		profile GCProfile
 	}{
-		{"V6_EPOCH", GCProfileEpoch},
-		{"V6_IMMIX_GT", GCProfileImmixGT},
+		{"V6_SLUICE", GCProfileSluice},
+		{"V6_DREDGE", GCProfileDredge},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			inst, err := Instantiate(compiled, InstantiateOptions{
@@ -372,8 +372,8 @@ func benchmarkV6CorpusFile(b *testing.B, file, export string, arg, wantVal uint6
 		name    string
 		profile GCProfile
 	}{
-		{"V6_EPOCH", GCProfileEpoch},
-		{"V6_IMMIX_GT", GCProfileImmixGT},
+		{"V6_SLUICE", GCProfileSluice},
+		{"V6_DREDGE", GCProfileDredge},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			inst, err := Instantiate(compiled, InstantiateOptions{
@@ -499,14 +499,14 @@ func TestV6CompileAndRSSReport(t *testing.T) {
 	baseRSS := readRSSKiB()
 	t.Logf("RSS baseline (Go test process): %.2f MiB", float64(baseRSS)/1024.0)
 
-	eng, err := v6gc.NewEngine(v6gc.Config{Mode: v6gc.ModeEpoch})
+	eng, err := v6gc.NewEngine(v6gc.Config{Mode: v6gc.ModeSluice})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t0 := time.Now()
 	stores := make([]*v6gc.Store, 1000)
 	for i := range stores {
-		st, err := eng.NewStore(v6gc.Config{Mode: v6gc.ModeEpoch})
+		st, err := eng.NewStore(v6gc.Config{Mode: v6gc.ModeSluice})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -531,8 +531,8 @@ func TestV6CompileAndRSSReport(t *testing.T) {
 		name    string
 		profile GCProfile
 	}{
-		{"EPOCH", GCProfileEpoch},
-		{"IMMIX-GT", GCProfileImmixGT},
+		{"SLUICE", GCProfileSluice},
+		{"DREDGE", GCProfileDredge},
 	} {
 		goruntime.GC()
 		beforeRSS := readRSSKiB()

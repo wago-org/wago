@@ -22,7 +22,7 @@ import (
 // and Idle handshakes under -tags=gcverify.
 func TestImmixGT500ConcurrentStores(t *testing.T) {
 	cfg := Config{
-		Mode:              ModeImmixGT,
+		Mode:              ModeDredge,
 		NurseryBlocks:     2,
 		MajorTriggerBytes: 32 * 1024,
 		MajorGrowthFactor: 1.5,
@@ -83,10 +83,10 @@ func TestImmixGT500ConcurrentStores(t *testing.T) {
 // mutator continuously allocates in nursery, triggers Minor GC promotions into
 // fresh AllocCycle == currentCycle chunks published via publishChunks, and
 // writes those promoted refs into pre-existing tenured objects while the
-// IMMIX-GT worker concurrently scans them.
+// DREDGE worker concurrently scans them.
 func TestConcurrentPromotionDuringMarking(t *testing.T) {
 	cfg := Config{
-		Mode:               ModeImmixGT,
+		Mode:               ModeDredge,
 		NurseryBlocks:      1, // aggressive Minor GCs during marking
 		MajorTriggerBytes:  32 * 1024,
 		MajorGrowthFactor:  1.15,
@@ -161,7 +161,7 @@ func TestConcurrentPromotionDuringMarking(t *testing.T) {
 func TestEvacuationAndAbortPaths(t *testing.T) {
 	for _, maxWork := range []int{65536, 1} {
 		cfg := Config{
-			Mode:                      ModeEpoch,
+			Mode:                      ModeSluice,
 			NurseryBlocks:             2,
 			MajorTriggerBytes:         32 * 1024,
 			MajorGrowthFactor:         1.2,
@@ -234,14 +234,14 @@ func TestEvacuationAndAbortPaths(t *testing.T) {
 }
 
 // TestDifferentialMultiSeedFuzz runs deterministic differential fuzzing across
-// multiple seeds comparing STW (oracle), EPOCH, IMMIX-GT (SIMD), and IMMIX-GT
+// multiple seeds comparing STW (oracle), SLUICE, DREDGE (SIMD), and DREDGE
 // (pure-Go scanner) under -tags=gcverify.
 func TestDifferentialMultiSeedFuzz(t *testing.T) {
 	seeds := []int64{101, 202, 303, 404, 505, 606}
 	for _, seed := range seeds {
 		sumSTW := runDeterministicGraphWorkload(t, ModeSTW, seed, 1500, 2.0)
-		sumEpoch := runDeterministicGraphWorkload(t, ModeEpoch, seed, 1500, 0.5)
-		sumImmix := runDeterministicGraphWorkload(t, ModeImmixGT, seed, 1500, 2.0)
+		sumEpoch := runDeterministicGraphWorkload(t, ModeSluice, seed, 1500, 0.5)
+		sumImmix := runDeterministicGraphWorkload(t, ModeDredge, seed, 1500, 2.0)
 		if sumSTW != sumEpoch || sumSTW != sumImmix {
 			t.Fatalf("seed %d checksum mismatch: stw=%#x epoch=%#x immix=%#x", seed, sumSTW, sumEpoch, sumImmix)
 		}
@@ -252,7 +252,7 @@ func TestDifferentialMultiSeedFuzz(t *testing.T) {
 // decommits excess idle warm blocks after DecayWindow while keeping WarmFloorBlocks.
 func TestWarmPoolDecayScavenging(t *testing.T) {
 	cfg := Config{
-		Mode:            ModeEpoch,
+		Mode:            ModeSluice,
 		NurseryBlocks:   16,
 		WarmFloorBlocks: 2,
 		DecayWindow:     20 * time.Millisecond,
