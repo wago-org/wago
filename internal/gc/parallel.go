@@ -128,11 +128,11 @@ func (p *parallelMarkState) markRef(workerIdx int, ref types.WasmRef) {
 		if !blk.SetMarkBitAtomic(off) {
 			return
 		}
-		hdr := *(*uint32)(unsafe.Pointer(addr))
+		hdr := *(*uint32)(cage.Ptr(addr))
 		desc := s.Engine.Registry.Lookup(types.HeaderTypeID(hdr))
 		var length uint32
 		if desc.IsArray() {
-			length = *(*uint32)(unsafe.Pointer(addr + types.ArrayLengthOffset))
+			length = *(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset))
 		}
 		size := desc.ObjectSize(length)
 		blk.MarkLinesAtomic(off, uintptr(size))
@@ -187,11 +187,11 @@ func (p *parallelMarkState) markRefInBlock(workerIdx int, ref types.WasmRef, cur
 			if !curBlk.SetMarkBitAtomic(off) {
 				return
 			}
-			hdr := *(*uint32)(unsafe.Pointer(addr))
+			hdr := *(*uint32)(cage.Ptr(addr))
 			desc := p.s.Engine.Registry.Lookup(types.HeaderTypeID(hdr))
 			var length uint32
 			if desc.IsArray() {
-				length = *(*uint32)(unsafe.Pointer(addr + types.ArrayLengthOffset))
+				length = *(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset))
 			}
 			curBlk.MarkLinesAtomic(off, uintptr(desc.ObjectSize(length)))
 			*selfDirty = true
@@ -223,7 +223,7 @@ func (p *parallelMarkState) scanBlock(workerIdx int, blk *cage.BlockHeader, loca
 						bitsWord &= bitsWord - 1
 						gran := (w << 6) + tz
 						objAddr := blkBase + uintptr(gran)<<cage.GranuleShift
-						hdr := *(*uint32)(unsafe.Pointer(objAddr))
+						hdr := *(*uint32)(cage.Ptr(objAddr))
 						if hdr == 0 || types.IsForwarded(hdr) || types.HeaderIsPointerFree(hdr) {
 							continue
 						}
@@ -232,11 +232,11 @@ func (p *parallelMarkState) scanBlock(workerIdx int, blk *cage.BlockHeader, loca
 							continue
 						}
 						if desc.IsArray() {
-							length := *(*uint32)(unsafe.Pointer(objAddr + types.ArrayLengthOffset))
+							length := *(*uint32)(cage.Ptr(objAddr + types.ArrayLengthOffset))
 							baseAddr := objAddr + types.ArrayPayloadOffset
 							for i := uint32(0); i < length; i++ {
 								slotAddr := baseAddr + uintptr(i)*4
-								r := *(*types.WasmRef)(unsafe.Pointer(slotAddr))
+								r := *(*types.WasmRef)(cage.Ptr(slotAddr))
 								if r == 0 {
 									continue
 								}
@@ -252,7 +252,7 @@ func (p *parallelMarkState) scanBlock(workerIdx int, blk *cage.BlockHeader, loca
 							btz := bits.TrailingZeros64(bm)
 							bm &= bm - 1
 							slotAddr := objAddr + uintptr(btz)*4
-							r := *(*types.WasmRef)(unsafe.Pointer(slotAddr))
+							r := *(*types.WasmRef)(cage.Ptr(slotAddr))
 							if r == 0 {
 								continue
 							}
@@ -267,7 +267,7 @@ func (p *parallelMarkState) scanBlock(workerIdx int, blk *cage.BlockHeader, loca
 								btz := bits.TrailingZeros64(ext)
 								ext &= ext - 1
 								slotAddr := objAddr + (baseWord+uintptr(btz))*4
-								r := *(*types.WasmRef)(unsafe.Pointer(slotAddr))
+								r := *(*types.WasmRef)(cage.Ptr(slotAddr))
 								if r == 0 {
 									continue
 								}

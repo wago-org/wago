@@ -13,7 +13,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/wago-org/wago/internal/gc/cage"
 	"github.com/wago-org/wago/internal/gc/types"
@@ -172,11 +171,11 @@ func runDeterministicGraphWorkload(t *testing.T, mode CollectorMode, seed int64,
 	nextID := int32(1)
 	setNodeID := func(ref types.WasmRef, id int32) {
 		addr := eng.Cage.RefToAddr(ref)
-		*(*int32)(unsafe.Pointer(addr + uintptr(wt.nodeType.Fields[0].Offset))) = id
+		*(*int32)(cage.Ptr(addr + uintptr(wt.nodeType.Fields[0].Offset))) = id
 	}
 	getNodeID := func(ref types.WasmRef) int32 {
 		addr := eng.Cage.RefToAddr(ref)
-		return *(*int32)(unsafe.Pointer(addr + uintptr(wt.nodeType.Fields[0].Offset)))
+		return *(*int32)(cage.Ptr(addr + uintptr(wt.nodeType.Fields[0].Offset)))
 	}
 
 	for step := 0; step < ops; step++ {

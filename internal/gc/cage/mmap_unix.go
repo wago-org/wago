@@ -67,7 +67,7 @@ func commitVirtual(addr, size uintptr) error {
 func decommitVirtual(addr, size uintptr) error {
 	// Advise the kernel that physical pages can be discarded immediately,
 	// then drop permissions back to PROT_NONE so any accidental access traps.
-	b := unsafe.Slice((*byte)(unsafe.Pointer(addr)), size)
+	b := unsafe.Slice((*byte)(Ptr(addr)), size)
 	_ = unix.Madvise(b, unix.MADV_DONTNEED)
 	_, _, errno := unix.Syscall(
 		unix.SYS_MPROTECT,

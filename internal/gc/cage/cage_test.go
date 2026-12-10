@@ -9,7 +9,6 @@ package cage
 
 import (
 	"testing"
-	"unsafe"
 )
 
 func TestCageBlockAndLOSLifecycle(t *testing.T) {
@@ -54,7 +53,7 @@ func TestCageBlockAndLOSLifecycle(t *testing.T) {
 
 	// Verify card table write at negative offset from CAGE_BASE.
 	cardAddr := c.CardAddr(objAddr + 1024)
-	*(*byte)(unsafe.Pointer(cardAddr)) = CardBothDirty
+	*(*byte)(Ptr(cardAddr)) = CardBothDirty
 	cards := c.ChunkCards(blk.ChunkIdx)
 	cardIdx := (BlockHeaderSize + 1024) >> CardShift
 	if cards[cardIdx] != CardBothDirty {

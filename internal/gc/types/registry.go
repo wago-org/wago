@@ -224,12 +224,12 @@ type Registry struct {
 	// reallocates a live slice under concurrent readers/markers.
 	chunks [maxDescChunks]atomic.Pointer[[descChunkSize]atomic.Pointer[TypeDesc]]
 
-	mu           sync.Mutex
-	nextID       TypeID
-	freeIDs      []TypeID
-	nextGroupID  uint32
-	groupsByKey  map[string]*recGroupEntry
-	groupsByID   map[uint32]*recGroupEntry
+	mu          sync.Mutex
+	nextID      TypeID
+	freeIDs     []TypeID
+	nextGroupID uint32
+	groupsByKey map[string]*recGroupEntry
+	groupsByID  map[uint32]*recGroupEntry
 }
 
 // NewRegistry creates an empty Engine TypeRegistry.

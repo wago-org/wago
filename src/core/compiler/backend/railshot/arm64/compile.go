@@ -555,7 +555,7 @@ type fn struct {
 	gcCallDeadRefMask         uint64 // bit x set => GC-ref local x is dead across the pending direct call
 	v6HasLocalLastGet         bool
 	v6LocalLastGet            [64]uint32
-	moduleEH                  bool   // reserve the handler register and fixed EH frame area
+	moduleEH                  bool // reserve the handler register and fixed EH frame area
 	compactFrameHeader        bool // register ABI: no wrapper results-pointer header
 
 	// stats collects per-function codegen counters. nil

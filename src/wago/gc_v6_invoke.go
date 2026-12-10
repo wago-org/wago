@@ -18,13 +18,14 @@ import (
 )
 
 // computeV6LeafNoCalls classifies each local function for direct native entry:
-//   0: may call functions or has unbounded loops (use CallWithHostBasePrepared bounded=false)
-//   1: pure leaf with general loops, never parks into Go (use CallPrepared)
-//   2: straight-line bounded leaf with zero loops and zero parks (use CallPreparedBounded)
-//   3: pure leaf with a single counted loop bounded by param 0 (use CallPreparedBounded when 0 <= arg0 <= 4096)
-//   4: call-free GC function with non-nested counted loop(s) bounded by param 0 (use CallWithHostBasePrepared bounded=true when 0 <= arg0 <= 4096)
-//   7: call-free GC function with 2-level nested counted loops bounded by param 0 (bounded=true when 0 <= arg0 <= 128)
-//   8: call-free GC function with 3-level nested counted loops bounded by param 0 (bounded=true when 0 <= arg0 <= 32)
+//
+//	0: may call functions or has unbounded loops (use CallWithHostBasePrepared bounded=false)
+//	1: pure leaf with general loops, never parks into Go (use CallPrepared)
+//	2: straight-line bounded leaf with zero loops and zero parks (use CallPreparedBounded)
+//	3: pure leaf with a single counted loop bounded by param 0 (use CallPreparedBounded when 0 <= arg0 <= 4096)
+//	4: call-free GC function with non-nested counted loop(s) bounded by param 0 (use CallWithHostBasePrepared bounded=true when 0 <= arg0 <= 4096)
+//	7: call-free GC function with 2-level nested counted loops bounded by param 0 (bounded=true when 0 <= arg0 <= 128)
+//	8: call-free GC function with 3-level nested counted loops bounded by param 0 (bounded=true when 0 <= arg0 <= 32)
 func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 	if m == nil || len(m.Code) == 0 {
 		return nil
@@ -303,7 +304,7 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 	param0Written := false
 	var negInitMask uint64
 	var boundedLocalMask uint64 = 1 // bit 0 = param0
-	var w0, w1, w2, w3 uint32 // sliding window of last 4 opcodes/imms: (op << 24) | imm
+	var w0, w1, w2, w3 uint32       // sliding window of last 4 opcodes/imms: (op << 24) | imm
 	i, n := 0, len(body)
 	for i < n {
 		op := body[i]
@@ -929,7 +930,8 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 					return nil, err, true
 				}
 				in.jm.SetCustomCtx(uintptr(unsafe.Pointer(&in.ctrl[0])))
-				*(*uint64)(unsafe.Pointer(in.jm.LinMemBase() - abi.TrapCellPtrOffset)) = uint64(offHeapSlicePtr(in.trap))
+				trapSlot := in.jm.LinMemBase() - abi.TrapCellPtrOffset
+				*(*uint64)(*(*unsafe.Pointer)(unsafe.Pointer(&trapSlot))) = uint64(offHeapSlicePtr(in.trap))
 				in.v6Activation = hostLoopActivation{
 					root:                        in,
 					ctrl:                        offHeapSlicePtr(in.ctrl),

@@ -211,8 +211,8 @@ func buildV6TestModule() []byte {
 
 	// Func 0: ephemeral(n=local 0): locals: i(1)=i32, sum(2)=i32, tmp(3)=(ref null 0)
 	f0Body := []byte{
-		2,             // 2 local decl groups
-		2, 0x7f,       // 2 x i32 (local 1=i, local 2=sum)
+		2,       // 2 local decl groups
+		2, 0x7f, // 2 x i32 (local 1=i, local 2=sum)
 		1, 0x63, 0x00, // 1 x (ref null 0) (local 3=tmp)
 		// local 1 = 1
 		0x41, 1, 0x21, 1,
@@ -232,8 +232,8 @@ func buildV6TestModule() []byte {
 		0x20, 1, 0x41, 1, 0x6a, 0x21, 1,
 		// br $L
 		0x0c, 0,
-		0x0b, // end loop
-		0x0b, // end block
+		0x0b,    // end loop
+		0x0b,    // end block
 		0x20, 2, // return sum
 		0x0b, // end func
 	}
@@ -241,7 +241,7 @@ func buildV6TestModule() []byte {
 	// Func 1: build(n=local 0): builds list in global 0, returns sum
 	f1Body := []byte{
 		2,
-		2, 0x7f,       // local 1=i, local 2=sum
+		2, 0x7f, // local 1=i, local 2=sum
 		1, 0x63, 0x00, // local 3=node
 		// global 0 = ref.null 0
 		0xd0, 0x00, 0x24, 0,
@@ -268,7 +268,7 @@ func buildV6TestModule() []byte {
 	// Func 2: sum_list(): walks global 0 and sums field 0
 	f2Body := []byte{
 		2,
-		1, 0x7f,       // local 0=sum
+		1, 0x7f, // local 0=sum
 		1, 0x63, 0x00, // local 1=cur
 		0x23, 0, 0x21, 1, // cur = global.get 0
 		0x02, 0x40, // block

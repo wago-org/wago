@@ -58,8 +58,9 @@ func EncodeExternVal(idx uint32) WasmRef { return ExternValBase + (idx << 1) }
 func DecodeExternVal(r WasmRef) uint32 { return (r - ExternValBase) >> 1 }
 
 // 4-byte Object Header encoding (at offset 0 of every 8-byte-aligned heap object):
-//   Live:      [ TypeID (24 bits, 31..8) | Flags (7 bits, 7..1) | 0 ]
-//   Forwarded: [ newRef (31 bits, 31..1)                        | 1 ]
+//
+//	Live:      [ TypeID (24 bits, 31..8) | Flags (7 bits, 7..1) | 0 ]
+//	Forwarded: [ newRef (31 bits, 31..1)                        | 1 ]
 const (
 	HeaderForwardBit      uint32 = 1 << 0
 	HeaderFlagIsArray     uint32 = 1 << 1

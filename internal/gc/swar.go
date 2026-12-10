@@ -77,7 +77,7 @@ func swarHasMinorDirtyPure(cards []byte) bool {
 		w1 := *(*uint64)(unsafe.Add(base, i+8))
 		w2 := *(*uint64)(unsafe.Add(base, i+16))
 		w3 := *(*uint64)(unsafe.Add(base, i+24))
-		if ((w0 | w1) | (w2 | w3))&swarMaskMinor64 != 0 {
+		if ((w0|w1)|(w2|w3))&swarMaskMinor64 != 0 {
 			return true
 		}
 	}
@@ -189,7 +189,7 @@ func swarClearMinorAndCheckCycle(cards []byte) bool {
 		m2 := (w2 & swarMaskMinor64) << 1
 		m3 := (w3 & swarMaskMinor64) << 1
 		anyCycle |= (w0 & m0) | (w1 & m1) | (w2 & m2) | (w3 & m3)
-		if ((w0 | w1) | (w2 | w3))&swarMaskMinor64 != 0 {
+		if ((w0|w1)|(w2|w3))&swarMaskMinor64 != 0 {
 			*p0 = w0 &^ swarMaskMinor64
 			*p1 = w1 &^ swarMaskMinor64
 			*p2 = w2 &^ swarMaskMinor64
@@ -233,7 +233,7 @@ func swarVisitMinorDirtyCards(cards []byte, visit func(cardIdx int)) bool {
 		w1 := *(*uint64)(unsafe.Add(base, i+8))
 		w2 := *(*uint64)(unsafe.Add(base, i+16))
 		w3 := *(*uint64)(unsafe.Add(base, i+24))
-		if ((w0 | w1) | (w2 | w3))&swarMaskMinor64 == 0 {
+		if ((w0|w1)|(w2|w3))&swarMaskMinor64 == 0 {
 			continue
 		}
 		words := [4]uint64{w0, w1, w2, w3}
@@ -297,7 +297,7 @@ func swarVisitCycleDirtyCards(cards []byte, visit func(cardIdx int)) {
 		w1 := *(*uint64)(unsafe.Add(base, i+8))
 		w2 := *(*uint64)(unsafe.Add(base, i+16))
 		w3 := *(*uint64)(unsafe.Add(base, i+24))
-		if ((w0 | w1) | (w2 | w3))&swarMaskCycle64 == 0 {
+		if ((w0|w1)|(w2|w3))&swarMaskCycle64 == 0 {
 			continue
 		}
 		words := [4]uint64{w0, w1, w2, w3}

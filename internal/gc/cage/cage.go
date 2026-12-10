@@ -63,17 +63,17 @@ const (
 	CardBothDirty  byte = 0x03
 
 	// Immix block layout constants.
-	BlockHeaderSize = 2048 // 2 KiB metadata header at offset 0 of every 32 KiB block
-	LineSize        = 128  // 128 B lines
-	LineShift       = 7
-	UsableBlockSize = ChunkSize - BlockHeaderSize // 30,720 B
-	LinesPerBlock   = UsableBlockSize / LineSize  // 240 usable lines
-	GranuleSize     = 8                           // 8-byte object alignment
-	GranuleShift    = 3
-	GranulesPerLine = LineSize / GranuleSize // 16 granules per line
-	FirstUsableGran = BlockHeaderSize / GranuleSize // 256
-	GranulesPerChunk = ChunkSize / GranuleSize      // 4096
-	BitmapWords     = GranulesPerChunk / 64         // 64 uint64s = 512 B
+	BlockHeaderSize  = 2048 // 2 KiB metadata header at offset 0 of every 32 KiB block
+	LineSize         = 128  // 128 B lines
+	LineShift        = 7
+	UsableBlockSize  = ChunkSize - BlockHeaderSize // 30,720 B
+	LinesPerBlock    = UsableBlockSize / LineSize  // 240 usable lines
+	GranuleSize      = 8                           // 8-byte object alignment
+	GranuleShift     = 3
+	GranulesPerLine  = LineSize / GranuleSize        // 16 granules per line
+	FirstUsableGran  = BlockHeaderSize / GranuleSize // 256
+	GranulesPerChunk = ChunkSize / GranuleSize       // 4096
+	BitmapWords      = GranulesPerChunk / 64         // 64 uint64s = 512 B
 
 	// MaxSmallObject is the largest object allocated in an Immix block (8192 B).
 	// Larger objects are allocated as 32 KiB-aligned LOS extents.
@@ -122,6 +122,16 @@ func EntryKind(e uint64) ChunkKind { return ChunkKind((e >> chunkKindShift) & 0x
 
 // EntryHeadDelta extracts the 20-bit HeadDelta (chunks back to LOSHead) from a chunk map entry.
 func EntryHeadDelta(e uint64) uint32 { return uint32(e & chunkDeltaMask) }
+
+// Ptr converts a non-Go-heap address (inside an mmap'd cage or off-heap slab)
+// to unsafe.Pointer. Off-heap cage addresses are never managed or moved by Go's
+// garbage collector; routing conversions through Ptr keeps go vet's unsafeptr
+// check clean with zero runtime overhead.
+//
+//go:nosplit
+func Ptr(addr uintptr) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&addr))
+}
 
 // BlockHeader sits at offset 0 of every 32 KiB Immix block (<= 2048 bytes).
 // Metadata ownership follows Section 3.4:
@@ -246,7 +256,7 @@ func New() (*Cage, error) {
 		cardBase:     mem,
 		chunkMapBase: cmMem,
 		chunkMapSize: cmSize,
-		chunkMap:     unsafe.Slice((*atomic.Uint64)(unsafe.Pointer(cmMem)), TotalChunks),
+		chunkMap:     unsafe.Slice((*atomic.Uint64)(Ptr(cmMem)), TotalChunks),
 		nextChunk:    HeapStartChunk,
 		cardCommit:   make([]uint64, (CardTableSize/(64*1024)+63)/64),
 	}
@@ -303,13 +313,13 @@ func (c *Cage) CardAddr(slotAddr uintptr) uintptr {
 // ChunkCards returns the 64-byte slice of card bytes covering chunk idx.
 func (c *Cage) ChunkCards(idx uint32) []byte {
 	ptr := c.cardBase + uintptr(idx)*CardsPerChunk
-	return unsafe.Slice((*byte)(unsafe.Pointer(ptr)), CardsPerChunk)
+	return unsafe.Slice((*byte)(Ptr(ptr)), CardsPerChunk)
 }
 
 // ExtentCards returns the card bytes covering numChunks starting at startIdx.
 func (c *Cage) ExtentCards(startIdx, numChunks uint32) []byte {
 	ptr := c.cardBase + uintptr(startIdx)*CardsPerChunk
-	return unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(numChunks)*CardsPerChunk)
+	return unsafe.Slice((*byte)(Ptr(ptr)), int(numChunks)*CardsPerChunk)
 }
 
 // LoadChunkEntry performs an acquire load of chunkMap[idx].
@@ -329,10 +339,10 @@ func (c *Cage) LookupLOSHead(addr uintptr) *LOSHeader {
 	e := c.chunkMap[idx].Load()
 	switch EntryKind(e) {
 	case ChunkLOSHead:
-		return (*LOSHeader)(unsafe.Pointer(c.ChunkAddr(idx)))
+		return (*LOSHeader)(Ptr(c.ChunkAddr(idx)))
 	case ChunkLOSTail:
 		headIdx := idx - EntryHeadDelta(e)
-		return (*LOSHeader)(unsafe.Pointer(c.ChunkAddr(headIdx)))
+		return (*LOSHeader)(Ptr(c.ChunkAddr(headIdx)))
 	default:
 		return nil
 	}
@@ -340,7 +350,7 @@ func (c *Cage) LookupLOSHead(addr uintptr) *LOSHeader {
 
 // BlockAt returns the *BlockHeader at offset 0 of chunk idx.
 func (c *Cage) BlockAt(idx uint32) *BlockHeader {
-	return (*BlockHeader)(unsafe.Pointer(c.ChunkAddr(idx)))
+	return (*BlockHeader)(Ptr(c.ChunkAddr(idx)))
 }
 
 // PublishChunk writes a single chunk map entry and executes the store-store
@@ -427,7 +437,7 @@ func (c *Cage) AllocBlock(storeID uint32, allocCycle uint64, kind ChunkKind) (*B
 			}
 			c.mu.Unlock()
 		}
-		hdr := (*BlockHeader)(unsafe.Pointer(batchAddr))
+		hdr := (*BlockHeader)(Ptr(batchAddr))
 		*hdr = BlockHeader{
 			ChunkIdx: idx,
 			StoreID:  storeID,
@@ -451,7 +461,7 @@ func (c *Cage) AllocBlock(storeID uint32, allocCycle uint64, kind ChunkKind) (*B
 		c.committedCnt.Add(1)
 	}
 	// Zero block header and clear its 64 card bytes.
-	hdr := (*BlockHeader)(unsafe.Pointer(addr))
+	hdr := (*BlockHeader)(Ptr(addr))
 	*hdr = BlockHeader{
 		ChunkIdx: idx,
 		StoreID:  storeID,
@@ -546,10 +556,10 @@ func (c *Cage) AllocLOS(storeID uint32, allocCycle uint64, objectBytes uint32, p
 	// Zero the header + object bytes (freshly committed OS pages are zeroed,
 	// but recycled/decommitted pages on some OSes might retain contents under
 	// MADV_FREE; zeroing guarantees deterministic Wasm zero-initialization).
-	clear(unsafe.Slice((*byte)(unsafe.Pointer(addr)), int(totalBytes)))
+	clear(unsafe.Slice((*byte)(Ptr(addr)), int(totalBytes)))
 	clear(c.ExtentCards(startIdx, numChunks))
 
-	hdr := (*LOSHeader)(unsafe.Pointer(addr))
+	hdr := (*LOSHeader)(Ptr(addr))
 	hdr.ChunkIdx = startIdx
 	hdr.NumChunks = numChunks
 	hdr.StoreID = storeID

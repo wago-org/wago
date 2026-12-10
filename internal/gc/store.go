@@ -46,10 +46,10 @@ type Store struct {
 	Ctx MutatorCtx
 
 	// Unified Store lock + handshake synchronization (Section 3.7).
-	mu              sync.Mutex
-	state           StoreState
-	handshakeCond   *sync.Cond
-	handshakeActive bool
+	mu                 sync.Mutex
+	state              StoreState
+	handshakeCond      *sync.Cond
+	handshakeActive    bool
 	nativeHeld         bool // true while native Wasm execution is active (mutator-only)
 	nativeFastUnlocked bool // true while ModeDredge EnterNative skipped s.mu (no active worker/decay)
 	workerScheduled    atomic.Bool
@@ -90,12 +90,12 @@ type Store struct {
 	partialBlocks      []*cage.BlockHeader
 	partialNoPtrBlocks []*cage.BlockHeader
 	// Current hole-fill cursor for Minor GC promotion when !cycleActive.
-	holeBlock          *cage.BlockHeader
-	holeCursor         uintptr
-	holeLimit          uintptr
-	holeNoPtrBlock     *cage.BlockHeader
-	holeNoPtrCursor    uintptr
-	holeNoPtrLimit     uintptr
+	holeBlock       *cage.BlockHeader
+	holeCursor      uintptr
+	holeLimit       uintptr
+	holeNoPtrBlock  *cage.BlockHeader
+	holeNoPtrCursor uintptr
+	holeNoPtrLimit  uintptr
 	// Fresh dense promotion cursor used when cycleActive == true.
 	freshPromoBlock      *cage.BlockHeader
 	freshPromoCursor     uintptr
@@ -119,10 +119,10 @@ type Store struct {
 	cyclePreTenuredCount int  // snapshot at cycle start for race-free parallel mark gating
 	cyclePreLOSCount     int
 	holeReuseFrozen      bool
-	majorTrigger     uint64
-	tenuredLiveBytes uint64
-	allocSinceMark   uint64 // SLUICE pacing debt accumulator
-	markWorkDebt     int64
+	majorTrigger         uint64
+	tenuredLiveBytes     uint64
+	allocSinceMark       uint64 // SLUICE pacing debt accumulator
+	markWorkDebt         int64
 
 	// SATB local buffer + SPSC ring (lazily allocated on first major cycle).
 	satbLocal *satbChunk
@@ -571,7 +571,7 @@ func (s *Store) FlushSATBLocal() bool {
 // MarkSlotCard sets both MinorDirty and CycleDirty (0x03) on the card for slotAddr.
 func (s *Store) MarkSlotCard(slotAddr uintptr) {
 	cardAddr := s.Engine.Cage.CardAddr(slotAddr)
-	*(*byte)(unsafe.Pointer(cardAddr)) = cage.CardBothDirty
+	*(*byte)(cage.Ptr(cardAddr)) = cage.CardBothDirty
 }
 
 // MarkRangeCards sets 0x03 on all cards covering [startAddr, endAddr) and
@@ -584,14 +584,14 @@ func (s *Store) MarkRangeCards(startAddr, endAddr uintptr) {
 	firstCard := c.CardAddr(startAddr)
 	lastCard := c.CardAddr(endAddr - 1)
 	for p := firstCard; p <= lastCard; p++ {
-		*(*byte)(unsafe.Pointer(p)) = cage.CardBothDirty
+		*(*byte)(cage.Ptr(p)) = cage.CardBothDirty
 	}
 }
 
 // WriteRefSlot performs the full write barrier (SATB oldVal + store + dual-bit
 // card mark) for any heap slot write (struct.set, array.set, table.set, host API).
 func (s *Store) WriteRefSlot(slotAddr uintptr, newVal types.WasmRef) {
-	slot := (*types.WasmRef)(unsafe.Pointer(slotAddr))
+	slot := (*types.WasmRef)(cage.Ptr(slotAddr))
 	if s.Ctx.MarkActive != 0 {
 		s.LogSATB(*slot)
 	}
@@ -784,11 +784,11 @@ func (s *Store) allocObject(desc *types.TypeDesc, size, arrayLen uint32, pretenu
 
 func (s *Store) initObjectAt(addr uintptr, desc *types.TypeDesc, size, arrayLen uint32, isLOS, isNursery bool) {
 	// Zero payload (header + length + fields/elements).
-	clear(unsafe.Slice((*byte)(unsafe.Pointer(addr)), size))
+	clear(unsafe.Slice((*byte)(cage.Ptr(addr)), size))
 	// Write 4-byte immutable live header at offset 0.
-	*(*uint32)(unsafe.Pointer(addr)) = desc.HeaderWord
+	*(*uint32)(cage.Ptr(addr)) = desc.HeaderWord
 	if desc.IsArray() {
-		*(*uint32)(unsafe.Pointer(addr + types.ArrayLengthOffset)) = arrayLen
+		*(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset)) = arrayLen
 	}
 	// Copying nursery chunks are never card-scanned or swept, so only tenured
 	// blocks need AllocBits maintained on allocation.
@@ -998,7 +998,7 @@ func (s *Store) ArrayLen(ref types.WasmRef) (uint32, error) {
 		return 0, ErrNullRef
 	}
 	addr := s.Engine.Cage.RefToAddr(ref)
-	return *(*uint32)(unsafe.Pointer(addr + types.ArrayLengthOffset)), nil
+	return *(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset)), nil
 }
 
 // ArrayGetRef reads a WasmRef element from a reference array.
@@ -1007,11 +1007,11 @@ func (s *Store) ArrayGetRef(ref types.WasmRef, index uint32) (types.WasmRef, err
 		return types.NullRef, ErrNullRef
 	}
 	addr := s.Engine.Cage.RefToAddr(ref)
-	length := *(*uint32)(unsafe.Pointer(addr + types.ArrayLengthOffset))
+	length := *(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset))
 	if index >= length {
 		return types.NullRef, ErrOutOfBounds
 	}
-	return *(*types.WasmRef)(unsafe.Pointer(addr + types.ArrayPayloadOffset + uintptr(index)*4)), nil
+	return *(*types.WasmRef)(cage.Ptr(addr + types.ArrayPayloadOffset + uintptr(index)*4)), nil
 }
 
 // ArraySetRef writes a WasmRef element with full SATB + dual-bit card barrier.
@@ -1020,7 +1020,7 @@ func (s *Store) ArraySetRef(ref types.WasmRef, index uint32, val types.WasmRef) 
 		return ErrNullRef
 	}
 	addr := s.Engine.Cage.RefToAddr(ref)
-	length := *(*uint32)(unsafe.Pointer(addr + types.ArrayLengthOffset))
+	length := *(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset))
 	if index >= length {
 		return ErrOutOfBounds
 	}
@@ -1037,7 +1037,7 @@ func (s *Store) ArrayFillRef(dstRef types.WasmRef, dstOff uint32, val types.Wasm
 		return ErrNullRef
 	}
 	addr := s.Engine.Cage.RefToAddr(dstRef)
-	length := *(*uint32)(unsafe.Pointer(addr + types.ArrayLengthOffset))
+	length := *(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset))
 	if uint64(dstOff)+uint64(count) > uint64(length) {
 		return ErrOutOfBounds
 	}
@@ -1045,7 +1045,7 @@ func (s *Store) ArrayFillRef(dstRef types.WasmRef, dstOff uint32, val types.Wasm
 		return nil
 	}
 	base := addr + types.ArrayPayloadOffset + uintptr(dstOff)*4
-	slots := unsafe.Slice((*types.WasmRef)(unsafe.Pointer(base)), count)
+	slots := unsafe.Slice((*types.WasmRef)(cage.Ptr(base)), count)
 	if s.Ctx.MarkActive != 0 {
 		for _, old := range slots {
 			s.LogSATB(old)
@@ -1067,8 +1067,8 @@ func (s *Store) ArrayCopyRef(dstRef types.WasmRef, dstOff uint32, srcRef types.W
 	c := s.Engine.Cage
 	dstAddr := c.RefToAddr(dstRef)
 	srcAddr := c.RefToAddr(srcRef)
-	dstLen := *(*uint32)(unsafe.Pointer(dstAddr + types.ArrayLengthOffset))
-	srcLen := *(*uint32)(unsafe.Pointer(srcAddr + types.ArrayLengthOffset))
+	dstLen := *(*uint32)(cage.Ptr(dstAddr + types.ArrayLengthOffset))
+	srcLen := *(*uint32)(cage.Ptr(srcAddr + types.ArrayLengthOffset))
 	if uint64(dstOff)+uint64(count) > uint64(dstLen) || uint64(srcOff)+uint64(count) > uint64(srcLen) {
 		return ErrOutOfBounds
 	}
@@ -1077,8 +1077,8 @@ func (s *Store) ArrayCopyRef(dstRef types.WasmRef, dstOff uint32, srcRef types.W
 	}
 	dstBase := dstAddr + types.ArrayPayloadOffset + uintptr(dstOff)*4
 	srcBase := srcAddr + types.ArrayPayloadOffset + uintptr(srcOff)*4
-	dstSlots := unsafe.Slice((*types.WasmRef)(unsafe.Pointer(dstBase)), count)
-	srcSlots := unsafe.Slice((*types.WasmRef)(unsafe.Pointer(srcBase)), count)
+	dstSlots := unsafe.Slice((*types.WasmRef)(cage.Ptr(dstBase)), count)
+	srcSlots := unsafe.Slice((*types.WasmRef)(cage.Ptr(srcBase)), count)
 	if s.Ctx.MarkActive != 0 {
 		for _, old := range dstSlots {
 			s.LogSATB(old)
@@ -1142,7 +1142,7 @@ func (s *Store) StructGetRef(ref types.WasmRef, fieldOff uint32) (types.WasmRef,
 		return types.NullRef, ErrNullRef
 	}
 	addr := s.Engine.Cage.RefToAddr(ref)
-	return *(*types.WasmRef)(unsafe.Pointer(addr + uintptr(fieldOff))), nil
+	return *(*types.WasmRef)(cage.Ptr(addr + uintptr(fieldOff))), nil
 }
 
 // StructSetRef writes a traced WasmRef field at byte offset fieldOff with full barrier.
@@ -1160,7 +1160,7 @@ func (s *Store) ObjectHeader(ref types.WasmRef) uint32 {
 	if !types.IsHeapRef(ref) {
 		return 0
 	}
-	return *(*uint32)(unsafe.Pointer(s.Engine.Cage.RefToAddr(ref)))
+	return *(*uint32)(cage.Ptr(s.Engine.Cage.RefToAddr(ref)))
 }
 
 // TypeOf returns the *TypeDesc for a live heap ref (nil for non-heap).

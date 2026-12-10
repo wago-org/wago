@@ -331,11 +331,11 @@ func releaseSerialCompileScratch(owner *compileScratchOwner) {
 		symbolicPlan = owner.scratch.symbolicLoop
 	}
 	*owner = compileScratchOwner{scratch: scratch{
-		ctrl:       frames,
-		transient:  transient{endsPool: endsPool, tmpRoots: tmpRoots, tmpTypes: tmpTypes, tmpGCOffsets: tmpGCOffsets},
-		ctrlMerges: merges,
-		trapSites:  trapSites,
-		fnState:    fn{localType: localType, localSlot: localSlot, locals: locals},
+		ctrl:            frames,
+		transient:       transient{endsPool: endsPool, tmpRoots: tmpRoots, tmpTypes: tmpTypes, tmpGCOffsets: tmpGCOffsets},
+		ctrlMerges:      merges,
+		trapSites:       trapSites,
+		fnState:         fn{localType: localType, localSlot: localSlot, locals: locals},
 		floatMapScratch: floatPlan,
 		wordMapScratch:  wordPlan,
 		pureLane:        pureLanePlan,
@@ -3337,7 +3337,7 @@ func (f *fn) emitHostAdapter(np, rN int) int {
 		// memBytes cache before the internal entry runs (which relies on it).
 		f.loadMemoryCache()
 	}
-	f.deriveModuleGlobals()   // offset-0 entry: cells → module-pinned registers
+	f.deriveModuleGlobals() // offset-0 entry: cells → module-pinned registers
 	if (f.gcStructHelpers || f.gcArrayHelpers) && f.gcDisableLegacyHandleCast {
 		// Load pinned v6 GC registers (X20 = MUTATOR_CTX, X19 = CAGE_BASE) once
 		// at the Go→Wasm adapter entry; internal calls and hostCallStub preserve X19/X20.

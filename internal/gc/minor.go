@@ -177,12 +177,12 @@ func (s *Store) minorGC() {
 	} else {
 		for i := 0; i < len(s.promoQueue); i++ {
 			objAddr := s.promoQueue[i]
-			hdr := *(*uint32)(unsafe.Pointer(objAddr))
+			hdr := *(*uint32)(cage.Ptr(objAddr))
 			desc := reg.Lookup(types.HeaderTypeID(hdr))
 			if desc != nil && !desc.IsArray() && desc.PtrBitmapExt == nil {
 				for bm := desc.PtrBitmap; bm != 0; bm &= bm - 1 {
 					bit := bits.TrailingZeros64(bm)
-					slot := (*types.WasmRef)(unsafe.Pointer(objAddr + uintptr(bit)*4))
+					slot := (*types.WasmRef)(cage.Ptr(objAddr + uintptr(bit)*4))
 					s.minorEvacSlot(slot)
 				}
 			} else {
@@ -233,7 +233,7 @@ func (s *Store) minorEvacSlotCycleActive(slot *types.WasmRef) {
 			targetBlk := c.BlockAt(c.AddrToChunk(targetAddr))
 			if targetBlk.IsEvacCandidate != 0 {
 				slotAddr := uintptr(unsafe.Pointer(slot))
-				cardPtr := (*byte)(unsafe.Pointer(c.CardAddr(slotAddr)))
+				cardPtr := (*byte)(cage.Ptr(c.CardAddr(slotAddr)))
 				*cardPtr |= cage.CardCycleDirty
 				ownerBlk := c.BlockAt(c.AddrToChunk(slotAddr))
 				ownerBlk.CycleTouched = 1
@@ -389,14 +389,14 @@ func (s *Store) isNurseryEmptyLocked() bool {
 // leaving a forwarding header (newRef | 1) in the nursery copy. Returns
 // (newRef, newAddr, ptrFree) where newAddr == 0 if already forwarded.
 func (s *Store) promoteNurseryObject(addr uintptr) (types.WasmRef, uintptr, bool) {
-	hdr := *(*uint32)(unsafe.Pointer(addr))
+	hdr := *(*uint32)(cage.Ptr(addr))
 	if types.IsForwarded(hdr) {
 		return types.ForwardedRef(hdr), 0, true
 	}
 	desc := s.Engine.Registry.Lookup(types.HeaderTypeID(hdr))
 	var length uint32
 	if desc.IsArray() {
-		length = *(*uint32)(unsafe.Pointer(addr + types.ArrayLengthOffset))
+		length = *(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset))
 	}
 	size := desc.ObjectSize(length)
 	ptrFree := desc.IsPointerFree()
@@ -408,23 +408,23 @@ func (s *Store) promoteNurseryObject(addr uintptr) (types.WasmRef, uintptr, bool
 	// Copy bytes from nursery to tenured (inline fast path for common 8..64B structs).
 	switch size {
 	case 8:
-		*(*uint64)(unsafe.Pointer(dstAddr)) = *(*uint64)(unsafe.Pointer(addr))
+		*(*uint64)(cage.Ptr(dstAddr)) = *(*uint64)(cage.Ptr(addr))
 	case 16:
-		*(*[2]uint64)(unsafe.Pointer(dstAddr)) = *(*[2]uint64)(unsafe.Pointer(addr))
+		*(*[2]uint64)(cage.Ptr(dstAddr)) = *(*[2]uint64)(cage.Ptr(addr))
 	case 24:
-		*(*[3]uint64)(unsafe.Pointer(dstAddr)) = *(*[3]uint64)(unsafe.Pointer(addr))
+		*(*[3]uint64)(cage.Ptr(dstAddr)) = *(*[3]uint64)(cage.Ptr(addr))
 	case 32:
-		*(*[4]uint64)(unsafe.Pointer(dstAddr)) = *(*[4]uint64)(unsafe.Pointer(addr))
+		*(*[4]uint64)(cage.Ptr(dstAddr)) = *(*[4]uint64)(cage.Ptr(addr))
 	case 40:
-		*(*[5]uint64)(unsafe.Pointer(dstAddr)) = *(*[5]uint64)(unsafe.Pointer(addr))
+		*(*[5]uint64)(cage.Ptr(dstAddr)) = *(*[5]uint64)(cage.Ptr(addr))
 	case 48:
-		*(*[6]uint64)(unsafe.Pointer(dstAddr)) = *(*[6]uint64)(unsafe.Pointer(addr))
+		*(*[6]uint64)(cage.Ptr(dstAddr)) = *(*[6]uint64)(cage.Ptr(addr))
 	case 56:
-		*(*[7]uint64)(unsafe.Pointer(dstAddr)) = *(*[7]uint64)(unsafe.Pointer(addr))
+		*(*[7]uint64)(cage.Ptr(dstAddr)) = *(*[7]uint64)(cage.Ptr(addr))
 	case 64:
-		*(*[8]uint64)(unsafe.Pointer(dstAddr)) = *(*[8]uint64)(unsafe.Pointer(addr))
+		*(*[8]uint64)(cage.Ptr(dstAddr)) = *(*[8]uint64)(cage.Ptr(addr))
 	default:
-		copy(unsafe.Slice((*byte)(unsafe.Pointer(dstAddr)), size), unsafe.Slice((*byte)(unsafe.Pointer(addr)), size))
+		copy(unsafe.Slice((*byte)(cage.Ptr(dstAddr)), size), unsafe.Slice((*byte)(cage.Ptr(addr)), size))
 	}
 
 	// Set AllocBit on destination block (exclusive mutator ownership during minorGC).
@@ -455,7 +455,7 @@ func (s *Store) promoteNurseryObject(addr uintptr) (types.WasmRef, uintptr, bool
 
 	newRef := c.AddrToRef(dstAddr)
 	// Leave forwarding header in nursery object.
-	*(*uint32)(unsafe.Pointer(addr)) = types.MakeForwardedHeader(newRef)
+	*(*uint32)(cage.Ptr(addr)) = types.MakeForwardedHeader(newRef)
 	s.tenuredLiveBytes += uint64(size)
 	return newRef, dstAddr, ptrFree
 }
@@ -679,7 +679,7 @@ func (s *Store) scanLOSCard(los *cage.LOSHeader, cardStart, cardEnd uintptr, vis
 
 // visitObjectRefSlots visits every traced WasmRef slot of the live object at objAddr.
 func (s *Store) visitObjectRefSlots(objAddr uintptr, visit func(slot *types.WasmRef)) {
-	hdr := *(*uint32)(unsafe.Pointer(objAddr))
+	hdr := *(*uint32)(cage.Ptr(objAddr))
 	if hdr == 0 || types.IsForwarded(hdr) || types.HeaderIsPointerFree(hdr) {
 		return
 	}
@@ -688,10 +688,10 @@ func (s *Store) visitObjectRefSlots(objAddr uintptr, visit func(slot *types.Wasm
 		return
 	}
 	if desc.IsArray() {
-		length := *(*uint32)(unsafe.Pointer(objAddr + types.ArrayLengthOffset))
+		length := *(*uint32)(cage.Ptr(objAddr + types.ArrayLengthOffset))
 		base := objAddr + types.ArrayPayloadOffset
 		for i := uint32(0); i < length; i++ {
-			visit((*types.WasmRef)(unsafe.Pointer(base + uintptr(i)*4)))
+			visit((*types.WasmRef)(cage.Ptr(base + uintptr(i)*4)))
 		}
 		return
 	}
@@ -699,14 +699,14 @@ func (s *Store) visitObjectRefSlots(objAddr uintptr, visit func(slot *types.Wasm
 	bm := desc.PtrBitmap
 	for bm != 0 {
 		tz := bits.TrailingZeros64(bm)
-		visit((*types.WasmRef)(unsafe.Pointer(objAddr + uintptr(tz)*4)))
+		visit((*types.WasmRef)(cage.Ptr(objAddr + uintptr(tz)*4)))
 		bm &= bm - 1
 	}
 	for wi, ext := range desc.PtrBitmapExt {
 		baseWord := uintptr(64 + wi*64)
 		for ext != 0 {
 			tz := bits.TrailingZeros64(ext)
-			visit((*types.WasmRef)(unsafe.Pointer(objAddr + (baseWord+uintptr(tz))*4)))
+			visit((*types.WasmRef)(cage.Ptr(objAddr + (baseWord+uintptr(tz))*4)))
 			ext &= ext - 1
 		}
 	}
@@ -715,7 +715,7 @@ func (s *Store) visitObjectRefSlots(objAddr uintptr, visit func(slot *types.Wasm
 // visitObjectRefSlotsInRange visits only traced WasmRef slots of objAddr whose
 // address lies in [rangeStart, rangeEnd).
 func (s *Store) visitObjectRefSlotsInRange(objAddr, rangeStart, rangeEnd uintptr, visit func(slot *types.WasmRef)) {
-	hdr := *(*uint32)(unsafe.Pointer(objAddr))
+	hdr := *(*uint32)(cage.Ptr(objAddr))
 	if hdr == 0 || types.IsForwarded(hdr) || types.HeaderIsPointerFree(hdr) {
 		return
 	}
@@ -724,7 +724,7 @@ func (s *Store) visitObjectRefSlotsInRange(objAddr, rangeStart, rangeEnd uintptr
 		return
 	}
 	if desc.IsArray() {
-		length := *(*uint32)(unsafe.Pointer(objAddr + types.ArrayLengthOffset))
+		length := *(*uint32)(cage.Ptr(objAddr + types.ArrayLengthOffset))
 		payloadStart := objAddr + types.ArrayPayloadOffset
 		payloadEnd := payloadStart + uintptr(length)*4
 		lo := rangeStart
@@ -740,7 +740,7 @@ func (s *Store) visitObjectRefSlotsInRange(objAddr, rangeStart, rangeEnd uintptr
 			lo += 4 - rem
 		}
 		for p := lo; p+4 <= hi; p += 4 {
-			visit((*types.WasmRef)(unsafe.Pointer(p)))
+			visit((*types.WasmRef)(cage.Ptr(p)))
 		}
 		return
 	}
@@ -753,7 +753,7 @@ func (s *Store) visitObjectRefSlotsInRange(objAddr, rangeStart, rangeEnd uintptr
 		tz := bits.TrailingZeros64(bm)
 		p := objAddr + uintptr(tz)*4
 		if p >= rangeStart && p < rangeEnd {
-			visit((*types.WasmRef)(unsafe.Pointer(p)))
+			visit((*types.WasmRef)(cage.Ptr(p)))
 		}
 		bm &= bm - 1
 	}
@@ -763,7 +763,7 @@ func (s *Store) visitObjectRefSlotsInRange(objAddr, rangeStart, rangeEnd uintptr
 			tz := bits.TrailingZeros64(ext)
 			p := objAddr + (baseWord+uintptr(tz))*4
 			if p >= rangeStart && p < rangeEnd {
-				visit((*types.WasmRef)(unsafe.Pointer(p)))
+				visit((*types.WasmRef)(cage.Ptr(p)))
 			}
 			ext &= ext - 1
 		}

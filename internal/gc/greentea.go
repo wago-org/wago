@@ -23,9 +23,9 @@ func computeTodoPureGo(todo, mark, scanned *[cage.BitmapWords]uint64) uint64 {
 }
 
 // scanBlockGreenTea executes Green-Tea block-batched scanning (Section 5.4):
-// 1. Computes todo = MarkBits &^ ScannedBits and sets ScannedBits |= todo using
-//    the SIMD kernel (NEON on arm64, SSE2/AVX2 on amd64, pure-Go fallback).
-// 2. Scans every set bit in todo linearly in address order.
+//  1. Computes todo = MarkBits &^ ScannedBits and sets ScannedBits |= todo using
+//     the SIMD kernel (NEON on arm64, SSE2/AVX2 on amd64, pure-Go fallback).
+//  2. Scans every set bit in todo linearly in address order.
 func (s *Store) scanBlockGreenTea(blk *cage.BlockHeader) (scannedBytes int64, markedAny bool) {
 	var todo [cage.BitmapWords]uint64
 	var any uint64
@@ -54,7 +54,7 @@ func (s *Store) scanBlockGreenTea(blk *cage.BlockHeader) (scannedBytes int64, ma
 				bitsWord &= bitsWord - 1
 				gran := (w << 6) + tz
 				objAddr := blkBase + uintptr(gran)<<cage.GranuleShift
-				hdr := *(*uint32)(unsafe.Pointer(objAddr))
+				hdr := *(*uint32)(cage.Ptr(objAddr))
 				if hdr == 0 || types.IsForwarded(hdr) || types.HeaderIsPointerFree(hdr) {
 					continue
 				}
@@ -63,11 +63,11 @@ func (s *Store) scanBlockGreenTea(blk *cage.BlockHeader) (scannedBytes int64, ma
 					continue
 				}
 				if desc.IsArray() {
-					length := *(*uint32)(unsafe.Pointer(objAddr + types.ArrayLengthOffset))
+					length := *(*uint32)(cage.Ptr(objAddr + types.ArrayLengthOffset))
 					baseAddr := objAddr + types.ArrayPayloadOffset
 					for i := uint32(0); i < length; i++ {
 						slotAddr := baseAddr + uintptr(i)*4
-						r := *(*types.WasmRef)(unsafe.Pointer(slotAddr))
+						r := *(*types.WasmRef)(cage.Ptr(slotAddr))
 						if s.markRef(r) {
 							markedAny = true
 						}
@@ -82,7 +82,7 @@ func (s *Store) scanBlockGreenTea(blk *cage.BlockHeader) (scannedBytes int64, ma
 					btz := bits.TrailingZeros64(bm)
 					bm &= bm - 1
 					slotAddr := objAddr + uintptr(btz)*4
-					r := *(*types.WasmRef)(unsafe.Pointer(slotAddr))
+					r := *(*types.WasmRef)(cage.Ptr(slotAddr))
 					if s.markRef(r) {
 						markedAny = true
 					}
@@ -94,7 +94,7 @@ func (s *Store) scanBlockGreenTea(blk *cage.BlockHeader) (scannedBytes int64, ma
 						btz := bits.TrailingZeros64(ext)
 						ext &= ext - 1
 						slotAddr := objAddr + (baseWord+uintptr(btz))*4
-						r := *(*types.WasmRef)(unsafe.Pointer(slotAddr))
+						r := *(*types.WasmRef)(cage.Ptr(slotAddr))
 						if s.markRef(r) {
 							markedAny = true
 						}

@@ -149,13 +149,13 @@ const (
 // Uses a fixed 2-level chunk directory so growth never relocates existing
 // chunks under a concurrent marker (Invariant 11).
 type ExternValTable struct {
-	vals       [ExternValMaxChunks]atomic.Pointer[[ExternValChunkSize]any]
-	marks      [ExternValMaxChunks]atomic.Pointer[[ExternValChunkSize]atomic.Uint32]
-	occupied   [ExternValMaxChunks]*[ExternValChunkSize]uint8 // mutator-only
-	numChunks  int
-	nextIdx    uint32
-	freeList   []uint32
-	liveCount  int
+	vals      [ExternValMaxChunks]atomic.Pointer[[ExternValChunkSize]any]
+	marks     [ExternValMaxChunks]atomic.Pointer[[ExternValChunkSize]atomic.Uint32]
+	occupied  [ExternValMaxChunks]*[ExternValChunkSize]uint8 // mutator-only
+	numChunks int
+	nextIdx   uint32
+	freeList  []uint32
+	liveCount int
 }
 
 // Alloc registers val in the ExternValTable and returns its encoded WasmRef.
@@ -297,9 +297,9 @@ func (t *ExternValTable) ForEachLive(fn func(ref types.WasmRef)) {
 // StackSafepoint describes the live WasmRef slots in a single Wasm stack frame
 // at a safepoint or call site.
 type StackSafepoint struct {
-	FrameBytes   uint32
-	StackAdjust  uint32 // caller SP delta across callsite
-	RefOffsets   []uint32
+	FrameBytes  uint32
+	StackAdjust uint32 // caller SP delta across callsite
+	RefOffsets  []uint32
 }
 
 // StackMapTable maps safepoint IDs and return PCs to StackSafepoint entries.
@@ -311,7 +311,8 @@ type StackMapTable struct {
 // VisitFrame visits all live WasmRef slots in a frame rooted at frameBase.
 func (sp StackSafepoint) VisitFrame(frameBase uintptr, fn func(slot *types.WasmRef)) {
 	for _, off := range sp.RefOffsets {
-		slot := (*types.WasmRef)(unsafe.Pointer(frameBase + uintptr(off)))
+		addr := frameBase + uintptr(off)
+		slot := (*types.WasmRef)(*(*unsafe.Pointer)(unsafe.Pointer(&addr)))
 		fn(slot)
 	}
 }

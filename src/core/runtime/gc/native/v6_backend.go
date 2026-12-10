@@ -345,7 +345,7 @@ func (c *Collector) v6LookupDesc(r Ref) (*TypeDesc, *v6types.TypeDesc, uintptr, 
 		return nil, nil, 0, errors.New("gc: ref is not object")
 	}
 	addr := c.v6.engine.Cage.RefToAddr(wr)
-	hdr := *(*uint32)(unsafe.Pointer(addr))
+	hdr := *(*uint32)(cage.Ptr(addr))
 	if hdr == 0 || v6types.IsForwarded(hdr) {
 		return nil, nil, 0, errors.New("gc: invalid object ref")
 	}
@@ -368,15 +368,15 @@ func (c *Collector) v6WriteField(addr uintptr, f FieldDesc, v6Off uint32, v Valu
 	slotAddr := addr + uintptr(v6Off)
 	switch f.Kind {
 	case StorageI8:
-		*(*byte)(unsafe.Pointer(slotAddr)) = byte(v.Bits)
+		*(*byte)(cage.Ptr(slotAddr)) = byte(v.Bits)
 	case StorageI16:
-		binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 2), uint16(v.Bits))
+		binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 2), uint16(v.Bits))
 	case StorageI32, StorageF32:
-		binary.LittleEndian.PutUint32(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 4), uint32(v.Bits))
+		binary.LittleEndian.PutUint32(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 4), uint32(v.Bits))
 	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
-		binary.LittleEndian.PutUint64(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 8), v.Bits)
+		binary.LittleEndian.PutUint64(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 8), v.Bits)
 	case StorageV128:
-		b := unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 16)
+		b := unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 16)
 		binary.LittleEndian.PutUint64(b[0:8], v.Bits)
 		binary.LittleEndian.PutUint64(b[8:16], v.BitsHi)
 	case StorageRef, StorageRefNull:
@@ -392,20 +392,20 @@ func (c *Collector) v6ReadField(addr uintptr, f FieldDesc, v6Off uint32) Value {
 	slotAddr := addr + uintptr(v6Off)
 	switch f.Kind {
 	case StorageI8:
-		return Value{Kind: StorageI8, Bits: uint64(*(*byte)(unsafe.Pointer(slotAddr)))}
+		return Value{Kind: StorageI8, Bits: uint64(*(*byte)(cage.Ptr(slotAddr)))}
 	case StorageI16:
-		return Value{Kind: StorageI16, Bits: uint64(binary.LittleEndian.Uint16(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 2)))}
+		return Value{Kind: StorageI16, Bits: uint64(binary.LittleEndian.Uint16(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 2)))}
 	case StorageI32:
-		return Value{Kind: StorageI32, Bits: uint64(binary.LittleEndian.Uint32(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 4)))}
+		return Value{Kind: StorageI32, Bits: uint64(binary.LittleEndian.Uint32(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 4)))}
 	case StorageF32:
-		return Value{Kind: StorageF32, Bits: uint64(binary.LittleEndian.Uint32(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 4)))}
+		return Value{Kind: StorageF32, Bits: uint64(binary.LittleEndian.Uint32(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 4)))}
 	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
-		return Value{Kind: f.Kind, Bits: binary.LittleEndian.Uint64(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 8))}
+		return Value{Kind: f.Kind, Bits: binary.LittleEndian.Uint64(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 8))}
 	case StorageV128:
-		b := unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 16)
+		b := unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 16)
 		return Value{Kind: StorageV128, Bits: binary.LittleEndian.Uint64(b[0:8]), BitsHi: binary.LittleEndian.Uint64(b[8:16])}
 	case StorageRef, StorageRefNull:
-		r := *(*v6types.WasmRef)(unsafe.Pointer(slotAddr))
+		r := *(*v6types.WasmRef)(cage.Ptr(slotAddr))
 		return Value{Kind: f.Kind, Ref: Ref(r)}
 	default:
 		return Value{}
@@ -593,15 +593,15 @@ func (c *Collector) v6WriteElem(addr uintptr, kind StorageKind, elemSize, index 
 	slotAddr := addr + v6types.ArrayPayloadOffset + uintptr(index)*uintptr(elemSize)
 	switch kind {
 	case StorageI8:
-		*(*byte)(unsafe.Pointer(slotAddr)) = byte(v.Bits)
+		*(*byte)(cage.Ptr(slotAddr)) = byte(v.Bits)
 	case StorageI16:
-		binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 2), uint16(v.Bits))
+		binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 2), uint16(v.Bits))
 	case StorageI32, StorageF32:
-		binary.LittleEndian.PutUint32(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 4), uint32(v.Bits))
+		binary.LittleEndian.PutUint32(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 4), uint32(v.Bits))
 	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
-		binary.LittleEndian.PutUint64(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 8), v.Bits)
+		binary.LittleEndian.PutUint64(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 8), v.Bits)
 	case StorageV128:
-		b := unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 16)
+		b := unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 16)
 		binary.LittleEndian.PutUint64(b[0:8], v.Bits)
 		binary.LittleEndian.PutUint64(b[8:16], v.BitsHi)
 	case StorageRef, StorageRefNull:
@@ -617,20 +617,20 @@ func (c *Collector) v6ReadElem(addr uintptr, kind StorageKind, elemSize, index u
 	slotAddr := addr + v6types.ArrayPayloadOffset + uintptr(index)*uintptr(elemSize)
 	switch kind {
 	case StorageI8:
-		return Value{Kind: StorageI8, Bits: uint64(*(*byte)(unsafe.Pointer(slotAddr)))}
+		return Value{Kind: StorageI8, Bits: uint64(*(*byte)(cage.Ptr(slotAddr)))}
 	case StorageI16:
-		return Value{Kind: StorageI16, Bits: uint64(binary.LittleEndian.Uint16(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 2)))}
+		return Value{Kind: StorageI16, Bits: uint64(binary.LittleEndian.Uint16(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 2)))}
 	case StorageI32:
-		return Value{Kind: StorageI32, Bits: uint64(binary.LittleEndian.Uint32(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 4)))}
+		return Value{Kind: StorageI32, Bits: uint64(binary.LittleEndian.Uint32(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 4)))}
 	case StorageF32:
-		return Value{Kind: StorageF32, Bits: uint64(binary.LittleEndian.Uint32(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 4)))}
+		return Value{Kind: StorageF32, Bits: uint64(binary.LittleEndian.Uint32(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 4)))}
 	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
-		return Value{Kind: kind, Bits: binary.LittleEndian.Uint64(unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 8))}
+		return Value{Kind: kind, Bits: binary.LittleEndian.Uint64(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 8))}
 	case StorageV128:
-		b := unsafe.Slice((*byte)(unsafe.Pointer(slotAddr)), 16)
+		b := unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 16)
 		return Value{Kind: StorageV128, Bits: binary.LittleEndian.Uint64(b[0:8]), BitsHi: binary.LittleEndian.Uint64(b[8:16])}
 	case StorageRef, StorageRefNull:
-		r := *(*v6types.WasmRef)(unsafe.Pointer(slotAddr))
+		r := *(*v6types.WasmRef)(cage.Ptr(slotAddr))
 		return Value{Kind: kind, Ref: Ref(r)}
 	default:
 		return Value{}
@@ -645,7 +645,7 @@ func (c *Collector) v6ArrayLen(ref Ref) (uint32, error) {
 	if d.Kind != KindArray {
 		return 0, errors.New("gc: ref is not array")
 	}
-	return *(*uint32)(unsafe.Pointer(addr + v6types.ArrayLengthOffset)), nil
+	return *(*uint32)(cage.Ptr(addr + v6types.ArrayLengthOffset)), nil
 }
 
 func (c *Collector) v6ArrayGet(ref Ref, index uint32) (Value, error) {
@@ -656,7 +656,7 @@ func (c *Collector) v6ArrayGet(ref Ref, index uint32) (Value, error) {
 	if d.Kind != KindArray {
 		return Value{}, errors.New("gc: ref is not array")
 	}
-	length := *(*uint32)(unsafe.Pointer(addr + v6types.ArrayLengthOffset))
+	length := *(*uint32)(cage.Ptr(addr + v6types.ArrayLengthOffset))
 	if index >= length {
 		return Value{}, errors.New("gc: index out of range")
 	}
@@ -671,7 +671,7 @@ func (c *Collector) v6ArraySet(ref Ref, index uint32, v Value) error {
 	if d.Kind != KindArray {
 		return errors.New("gc: ref is not array")
 	}
-	length := *(*uint32)(unsafe.Pointer(addr + v6types.ArrayLengthOffset))
+	length := *(*uint32)(cage.Ptr(addr + v6types.ArrayLengthOffset))
 	if index >= length {
 		return errors.New("gc: index out of range")
 	}
@@ -690,7 +690,7 @@ func (c *Collector) v6ArrayFill(ref Ref, start uint32, v Value, length uint32) e
 	if d.Kind != KindArray {
 		return errors.New("gc: ref is not array")
 	}
-	arrLen := *(*uint32)(unsafe.Pointer(addr + v6types.ArrayLengthOffset))
+	arrLen := *(*uint32)(cage.Ptr(addr + v6types.ArrayLengthOffset))
 	if uint64(start)+uint64(length) > uint64(arrLen) {
 		return errors.New("gc: index out of range")
 	}
@@ -725,8 +725,8 @@ func (c *Collector) v6ArrayCopy(dst Ref, dstStart uint32, src Ref, srcStart uint
 	if dstD.Kind != KindArray || srcD.Kind != KindArray {
 		return errors.New("gc: array.copy requires array refs")
 	}
-	dstLen := *(*uint32)(unsafe.Pointer(dstAddr + v6types.ArrayLengthOffset))
-	srcLen := *(*uint32)(unsafe.Pointer(srcAddr + v6types.ArrayLengthOffset))
+	dstLen := *(*uint32)(cage.Ptr(dstAddr + v6types.ArrayLengthOffset))
+	srcLen := *(*uint32)(cage.Ptr(srcAddr + v6types.ArrayLengthOffset))
 	if uint64(dstStart)+uint64(length) > uint64(dstLen) || uint64(srcStart)+uint64(length) > uint64(srcLen) {
 		return errors.New("gc: index out of range")
 	}
@@ -744,8 +744,8 @@ func (c *Collector) v6ArrayCopy(dst Ref, dstStart uint32, src Ref, srcStart uint
 	if elemBytes != uintptr(srcV6.ElemSize) {
 		return errors.New("gc: array.copy element size mismatch")
 	}
-	dstSlice := unsafe.Slice((*byte)(unsafe.Pointer(dstAddr+v6types.ArrayPayloadOffset+uintptr(dstStart)*elemBytes)), uintptr(length)*elemBytes)
-	srcSlice := unsafe.Slice((*byte)(unsafe.Pointer(srcAddr+v6types.ArrayPayloadOffset+uintptr(srcStart)*elemBytes)), uintptr(length)*elemBytes)
+	dstSlice := unsafe.Slice((*byte)(cage.Ptr(dstAddr+v6types.ArrayPayloadOffset+uintptr(dstStart)*elemBytes)), uintptr(length)*elemBytes)
+	srcSlice := unsafe.Slice((*byte)(cage.Ptr(srcAddr+v6types.ArrayPayloadOffset+uintptr(srcStart)*elemBytes)), uintptr(length)*elemBytes)
 	copy(dstSlice, srcSlice)
 	return nil
 }
@@ -758,7 +758,7 @@ func (c *Collector) v6ArrayInitData(dst Ref, dstStart uint32, data []byte, srcSt
 	if d.Kind != KindArray || !isNumericStorage(d.Elem) {
 		return errors.New("gc: array.init_data requires numeric array")
 	}
-	arrLen := *(*uint32)(unsafe.Pointer(addr + v6types.ArrayLengthOffset))
+	arrLen := *(*uint32)(cage.Ptr(addr + v6types.ArrayLengthOffset))
 	elemBytes := uint64(v6Desc.ElemSize)
 	if uint64(dstStart)+uint64(length) > uint64(arrLen) {
 		return errors.New("gc: index out of range")
@@ -770,7 +770,7 @@ func (c *Collector) v6ArrayInitData(dst Ref, dstStart uint32, data []byte, srcSt
 		return nil
 	}
 	byteLen := uintptr(uint64(length) * elemBytes)
-	dstSlice := unsafe.Slice((*byte)(unsafe.Pointer(addr+v6types.ArrayPayloadOffset+uintptr(dstStart)*uintptr(elemBytes))), byteLen)
+	dstSlice := unsafe.Slice((*byte)(cage.Ptr(addr+v6types.ArrayPayloadOffset+uintptr(dstStart)*uintptr(elemBytes))), byteLen)
 	copy(dstSlice, data[srcStart:uint64(srcStart)+uint64(byteLen)])
 	return nil
 }
@@ -783,7 +783,7 @@ func (c *Collector) v6ArrayInitWords(dst Ref, dstStart uint32, words []uint64) e
 	if d.Kind != KindArray {
 		return errors.New("gc: ref is not array")
 	}
-	arrLen := *(*uint32)(unsafe.Pointer(addr + v6types.ArrayLengthOffset))
+	arrLen := *(*uint32)(cage.Ptr(addr + v6types.ArrayLengthOffset))
 	if uint64(dstStart)+uint64(len(words)) > uint64(arrLen) {
 		return errors.New("gc: index out of range")
 	}
@@ -816,7 +816,7 @@ func (c *Collector) v6ArrayPayload(ref Ref) (ArrayPayloadView, error) {
 	if isAnyReferenceStorage(d.Elem) {
 		return ArrayPayloadView{}, errors.New("gc: reference array has no raw payload view")
 	}
-	length := *(*uint32)(unsafe.Pointer(addr + v6types.ArrayLengthOffset))
+	length := *(*uint32)(cage.Ptr(addr + v6types.ArrayLengthOffset))
 	byteLen := uint64(length) * uint64(v6Desc.ElemSize)
 	if byteLen > math.MaxInt {
 		return ArrayPayloadView{}, errors.New("gc: array payload exceeds addressable size")
@@ -824,7 +824,7 @@ func (c *Collector) v6ArrayPayload(ref Ref) (ArrayPayloadView, error) {
 	return ArrayPayloadView{
 		Storage: d.Elem,
 		Length:  length,
-		Bytes:   unsafe.Slice((*byte)(unsafe.Pointer(addr+v6types.ArrayPayloadOffset)), int(byteLen)),
+		Bytes:   unsafe.Slice((*byte)(cage.Ptr(addr+v6types.ArrayPayloadOffset)), int(byteLen)),
 	}, nil
 }
 
@@ -850,7 +850,7 @@ func (c *Collector) v6NewArrayDataWithRoots(typeID TypeID, length uint32, data [
 	}
 	if byteLen > 0 {
 		addr := c.v6.engine.Cage.RefToAddr(v6types.WasmRef(r))
-		dst := unsafe.Slice((*byte)(unsafe.Pointer(addr+v6types.ArrayPayloadOffset)), int(byteLen))
+		dst := unsafe.Slice((*byte)(cage.Ptr(addr+v6types.ArrayPayloadOffset)), int(byteLen))
 		copy(dst, data[uint64(source):end])
 	}
 	return r, nil
@@ -925,20 +925,20 @@ func (c *Collector) v6NewStructWords(typeID TypeID, words []uint64, roots RootSe
 			slotAddr := addr + uintptr(v6Desc.Fields[i].Offset)
 			switch f.Kind {
 			case StorageI8:
-				*(*byte)(unsafe.Pointer(slotAddr)) = byte(words[wCursor])
+				*(*byte)(cage.Ptr(slotAddr)) = byte(words[wCursor])
 				wCursor++
 			case StorageI16:
-				*(*uint16)(unsafe.Pointer(slotAddr)) = uint16(words[wCursor])
+				*(*uint16)(cage.Ptr(slotAddr)) = uint16(words[wCursor])
 				wCursor++
 			case StorageI32, StorageF32:
-				*(*uint32)(unsafe.Pointer(slotAddr)) = uint32(words[wCursor])
+				*(*uint32)(cage.Ptr(slotAddr)) = uint32(words[wCursor])
 				wCursor++
 			case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
-				*(*uint64)(unsafe.Pointer(slotAddr)) = words[wCursor]
+				*(*uint64)(cage.Ptr(slotAddr)) = words[wCursor]
 				wCursor++
 			case StorageV128:
-				*(*uint64)(unsafe.Pointer(slotAddr)) = words[wCursor]
-				*(*uint64)(unsafe.Pointer(slotAddr + 8)) = words[wCursor+1]
+				*(*uint64)(cage.Ptr(slotAddr)) = words[wCursor]
+				*(*uint64)(cage.Ptr(slotAddr + 8)) = words[wCursor+1]
 				wCursor += 2
 			case StorageRef, StorageRefNull:
 				r := tempRefs[refIdx]

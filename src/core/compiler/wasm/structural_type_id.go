@@ -147,9 +147,9 @@ func (m *Module) structuralIndexedFuncTypeKey(typeIdx uint32) (uint64, bool) {
 			}
 		} else if result, ok := cache.keys[typeIdx]; ok {
 			if isPlain && result.ok && result.key != 0 {
-		plainNumericFuncTypeKeyTable[plainP0][plainP1][plainP2][plainR0].Store(result.key)
-	}
-	return result.key, result.ok
+				plainNumericFuncTypeKeyTable[plainP0][plainP1][plainP2][plainR0].Store(result.key)
+			}
+			return result.key, result.ok
 		}
 	}
 	flat := m.flattenedTypeCount()
@@ -166,9 +166,9 @@ func (m *Module) structuralIndexedFuncTypeKey(typeIdx uint32) (uint64, bool) {
 		}
 	} else if result, ok := cache.keys[typeIdx]; ok {
 		if isPlain && result.ok && result.key != 0 {
-		plainNumericFuncTypeKeyTable[plainP0][plainP1][plainP2][plainR0].Store(result.key)
-	}
-	return result.key, result.ok
+			plainNumericFuncTypeKeyTable[plainP0][plainP1][plainP2][plainR0].Store(result.key)
+		}
+		return result.key, result.ok
 	}
 	// A completed group digest is enough to derive any member key. Avoid
 	// rebuilding per-query graph scratch when the module cache already owns it.

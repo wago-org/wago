@@ -222,11 +222,11 @@ func (s *Store) markRef(ref types.WasmRef) bool {
 			return false
 		}
 		// Compute object size to mark covered 128 B lines.
-		hdr := *(*uint32)(unsafe.Pointer(addr))
+		hdr := *(*uint32)(cage.Ptr(addr))
 		desc := s.Engine.Registry.Lookup(types.HeaderTypeID(hdr))
 		var length uint32
 		if desc.IsArray() {
-			length = *(*uint32)(unsafe.Pointer(addr + types.ArrayLengthOffset))
+			length = *(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset))
 		}
 		size := desc.ObjectSize(length)
 		blk.MarkLines(off, uintptr(size))
@@ -597,23 +597,23 @@ func (s *Store) evacuateCandidatesLocked(candidates []*cage.BlockHeader) {
 				mb &= mb - 1
 				gran := (w << 6) + tz
 				oldAddr := candBase + uintptr(gran)<<cage.GranuleShift
-				hdr := *(*uint32)(unsafe.Pointer(oldAddr))
+				hdr := *(*uint32)(cage.Ptr(oldAddr))
 				desc := s.Engine.Registry.Lookup(types.HeaderTypeID(hdr))
 				var length uint32
 				if desc.IsArray() {
-					length = *(*uint32)(unsafe.Pointer(oldAddr + types.ArrayLengthOffset))
+					length = *(*uint32)(cage.Ptr(oldAddr + types.ArrayLengthOffset))
 				}
 				size := desc.ObjectSize(length)
 
 				newAddr := allocEvacDst(size)
 				copy(
-					unsafe.Slice((*byte)(unsafe.Pointer(newAddr)), size),
-					unsafe.Slice((*byte)(unsafe.Pointer(oldAddr)), size),
+					unsafe.Slice((*byte)(cage.Ptr(newAddr)), size),
+					unsafe.Slice((*byte)(cage.Ptr(oldAddr)), size),
 				)
 				dstOff := newAddr - uintptr(unsafe.Pointer(dstBlk))
 				dstBlk.SetAllocBit(dstOff)
 				newRef := c.AddrToRef(newAddr)
-				*(*uint32)(unsafe.Pointer(oldAddr)) = types.MakeForwardedHeader(newRef)
+				*(*uint32)(cage.Ptr(oldAddr)) = types.MakeForwardedHeader(newRef)
 				newCopies = append(newCopies, newAddr)
 				s.Stats.EvacuatedObjects++
 			}
@@ -626,7 +626,7 @@ func (s *Store) evacuateCandidatesLocked(candidates []*cage.BlockHeader) {
 			return
 		}
 		addr := c.RefToAddr(r)
-		hdr := *(*uint32)(unsafe.Pointer(addr))
+		hdr := *(*uint32)(cage.Ptr(addr))
 		if types.IsForwarded(hdr) {
 			*slot = types.ForwardedRef(hdr)
 		}
@@ -658,7 +658,7 @@ func (s *Store) evacuateCandidatesLocked(candidates []*cage.BlockHeader) {
 			if isInsideCandidate(slotAddr) {
 				continue
 			}
-			forwardIfNeeded((*types.WasmRef)(unsafe.Pointer(slotAddr)))
+			forwardIfNeeded((*types.WasmRef)(cage.Ptr(slotAddr)))
 		}
 		delete(s.incomingByChunk, cand.ChunkIdx)
 	}

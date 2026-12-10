@@ -127,8 +127,9 @@ func BenchmarkV6ColdStart1000Stores(b *testing.B) {
 
 // buildV6BinaryTreeModule builds a WasmGC module implementing recursive
 // BinaryTrees:
-//   type 0: (struct (field i32) (field (ref null 0)) (field (ref null 0)))
-//   bench_tree(depth i32) -> i32: allocates 2^(depth+1)-1 nodes and sums field 0
+//
+//	type 0: (struct (field i32) (field (ref null 0)) (field (ref null 0)))
+//	bench_tree(depth i32) -> i32: allocates 2^(depth+1)-1 nodes and sums field 0
 func buildV6BinaryTreeModule() []byte {
 	encU32 := func(v uint32) []byte {
 		var out []byte
@@ -173,7 +174,7 @@ func buildV6BinaryTreeModule() []byte {
 
 	// f0: make_tree(depth=local 0) -> (ref null 0)
 	f0 := []byte{
-		0, // no extra locals
+		0,             // no extra locals
 		0x20, 0, 0x45, // local.get 0; i32.eqz
 		0x04, 0x40, // if (void)
 		0x41, 1, 0xd0, 0x00, 0xd0, 0x00, 0xfb, 0x00, 0x00, 0x0f, // struct.new 0 (1, null, null); return
@@ -625,7 +626,7 @@ func buildV6PersistentRetainedHeapModule() []byte {
 	// func 0: init(slots:0, chainLen:1) -> i32
 	// locals: arr(2): (ref null 1), i(3): i32, j(4): i32, head(5): (ref null 0)
 	initBody := []byte{
-		3, // 3 local runs
+		3,             // 3 local runs
 		1, 0x63, 0x01, // local 2: (ref null 1)
 		2, 0x7f, // local 3, 4: i32
 		1, 0x63, 0x00, // local 5: (ref null 0)

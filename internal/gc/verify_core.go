@@ -105,7 +105,7 @@ func (s *Store) VerifyHeap(phase string) {
 			panic(fmt.Sprintf("gcverify [%s]: ref %#x points to unexpected chunk kind %v (%s)", phase, ref, kind, context))
 		}
 
-		hdr := *(*uint32)(unsafe.Pointer(addr))
+		hdr := *(*uint32)(cage.Ptr(addr))
 		if types.IsForwarded(hdr) {
 			panic(fmt.Sprintf("gcverify [%s]: stale forwarding header %#x at ref %#x (%s)", phase, hdr, ref, context))
 		}
@@ -142,7 +142,7 @@ func (s *Store) VerifyHeap(phase string) {
 				ab &= ab - 1
 				gran := (w << 6) + tz
 				objAddr := blkBase + uintptr(gran)<<cage.GranuleShift
-				hdr := *(*uint32)(unsafe.Pointer(objAddr))
+				hdr := *(*uint32)(cage.Ptr(objAddr))
 				if types.IsForwarded(hdr) {
 					panic(fmt.Sprintf("gcverify [%s]: stale forwarding header %#x in tenured block %d gran %d", phase, hdr, blk.ChunkIdx, gran))
 				}

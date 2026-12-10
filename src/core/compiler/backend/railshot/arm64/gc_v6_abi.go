@@ -146,8 +146,9 @@ func (f *fn) emitV6DecodeHeapRef(argSlot int, fallback *[]int) {
 
 // emitV6CardMark emits the branchless 5-instruction dual-bit slot card mark
 // for slotAddr in X10 (requires X19 = CAGE_BASE):
-//   cardAddr = CAGE_BASE - CardTableSize + ((slotAddr - CAGE_BASE) >> 9)
-//   *cardAddr = 0x03 (CardBothDirty)
+//
+//	cardAddr = CAGE_BASE - CardTableSize + ((slotAddr - CAGE_BASE) >> 9)
+//	*cardAddr = 0x03 (CardBothDirty)
 func (f *fn) emitV6CardMark(slotReg Reg) {
 	f.a.Sub64(X16, slotReg, gcCageBaseReg)
 	f.ld64(X17, gcMutatorCtxReg, v6gc.CtxOffCardTableBase)
@@ -2728,7 +2729,7 @@ done:
 	f.v6AllocLoopDepth = releaseDepth
 	f.v6AllocLoopPtrFree = allocPtrFree
 	f.v6AllocLoopHasHdr = false
-	if singleType && allocTypeIdx <= 4095 && !(f.pinnedLocalMask|f.reserved|f.pinned).has(X8) && f.regUser[X8] == nilNodeID {
+	if singleType && allocTypeIdx <= 4095 && !(f.pinnedLocalMask | f.reserved | f.pinned).has(X8) && f.regUser[X8] == nilNodeID {
 		f.v6AllocLoopHasHdr = true
 		f.v6AllocLoopTypeIdx = allocTypeIdx
 		f.emitLoadV6HoistedHeader()

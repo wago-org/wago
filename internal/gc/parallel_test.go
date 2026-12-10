@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"sync"
 	"testing"
-	"unsafe"
 
+	"github.com/wago-org/wago/internal/gc/cage"
 	"github.com/wago-org/wago/internal/gc/types"
 )
 
@@ -77,7 +77,7 @@ func buildParallelGraphMode(tb testing.TB, mode CollectorMode, workers, trees, d
 			tb.Fatalf("AllocStruct: %v", err)
 		}
 		if d == 0 {
-			*(*uint32)(unsafe.Pointer(eng.Cage.RefToAddr(ref) + valOff)) = val
+			*(*uint32)(cage.Ptr(eng.Cage.RefToAddr(ref) + valOff)) = val
 			return ref
 		}
 		h := st.PushRoot(ref)
@@ -87,7 +87,7 @@ func buildParallelGraphMode(tb testing.TB, mode CollectorMode, workers, trees, d
 		ref, _ = st.RootTable.Get(h)
 		left, _ = st.RootTable.Get(lh)
 		addr := eng.Cage.RefToAddr(ref)
-		*(*uint32)(unsafe.Pointer(addr + valOff)) = val
+		*(*uint32)(cage.Ptr(addr + valOff)) = val
 		_ = st.StructSetRef(ref, leftOff, left)
 		_ = st.StructSetRef(ref, rightOff, right)
 		st.PopRoot(lh)
@@ -228,7 +228,7 @@ func BenchmarkDredgeMultiStoreScaling(b *testing.B) {
 						b.Fatal(err)
 					}
 					if d == 0 {
-						*(*uint32)(unsafe.Pointer(eng.Cage.RefToAddr(ref) + valOff)) = val
+						*(*uint32)(cage.Ptr(eng.Cage.RefToAddr(ref) + valOff)) = val
 						return ref
 					}
 					h := st.PushRoot(ref)
@@ -237,7 +237,7 @@ func BenchmarkDredgeMultiStoreScaling(b *testing.B) {
 					right := makeTree(d-1, val*2+2)
 					ref, _ = st.RootTable.Get(h)
 					left, _ = st.RootTable.Get(lh)
-					*(*uint32)(unsafe.Pointer(eng.Cage.RefToAddr(ref) + valOff)) = val
+					*(*uint32)(cage.Ptr(eng.Cage.RefToAddr(ref) + valOff)) = val
 					_ = st.StructSetRef(ref, leftOff, left)
 					_ = st.StructSetRef(ref, rightOff, right)
 					st.PopRoot(lh)

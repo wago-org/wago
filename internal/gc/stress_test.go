@@ -12,8 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unsafe"
 
+	"github.com/wago-org/wago/internal/gc/cage"
 	"github.com/wago-org/wago/internal/gc/types"
 )
 
@@ -194,7 +194,7 @@ func TestEvacuationAndAbortPaths(t *testing.T) {
 				t.Fatal(err)
 			}
 			addr := eng.Cage.RefToAddr(r)
-			*(*int32)(unsafe.Pointer(addr + uintptr(wt.nodeType.Fields[0].Offset))) = int32(i + 1)
+			*(*int32)(cage.Ptr(addr + uintptr(wt.nodeType.Fields[0].Offset))) = int32(i + 1)
 			if i > 0 {
 				_ = st.StructSetRef(r, wt.nodeType.Fields[1].Offset, roots[i-1])
 			}
@@ -220,7 +220,7 @@ func TestEvacuationAndAbortPaths(t *testing.T) {
 		for i := range roots {
 			if i%5 == 0 {
 				addr := eng.Cage.RefToAddr(roots[i])
-				got := *(*int32)(unsafe.Pointer(addr + uintptr(wt.nodeType.Fields[0].Offset)))
+				got := *(*int32)(cage.Ptr(addr + uintptr(wt.nodeType.Fields[0].Offset)))
 				if got != int32(i+1) {
 					st.mu.Unlock()
 					t.Fatalf("maxWork=%d: root %d corrupted: got id %d want %d", maxWork, i, got, i+1)

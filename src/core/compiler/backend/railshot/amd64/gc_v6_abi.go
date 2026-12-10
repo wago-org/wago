@@ -163,9 +163,10 @@ func (f *fn) v6StructLayout(typeIndex uint32) (size uint32, ptrFree bool, ok boo
 
 // emitV6DirectStructGet lowers struct.get / struct.get_s / struct.get_u
 // directly in registers with zero operand-stack flush:
-//   TESTL ref, ref; JZ trapNull
-//   LEA   addr, [R12 + ref*4 + off]   // 1-instruction cage decode + field offset!
-//   MOV   dst, [addr]
+//
+//	TESTL ref, ref; JZ trapNull
+//	LEA   addr, [R12 + ref*4 + off]   // 1-instruction cage decode + field offset!
+//	MOV   dst, [addr]
 func (f *fn) emitV6DirectStructGet(typeIndex, fieldIndex, sub uint32) bool {
 	off, sk, ok := f.v6StructFieldOffset(typeIndex, fieldIndex)
 	if !ok || sk == v6types.StorageV128 || off >= 65536 {
@@ -276,9 +277,10 @@ func (f *fn) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 }
 
 // emitV6DirectArrayLen lowers array.len directly in registers:
-//   TESTL ref, ref; JZ trapNull
-//   LEA   addr, [R12 + ref*4]
-//   MOV   dst, dword [addr + 4]
+//
+//	TESTL ref, ref; JZ trapNull
+//	LEA   addr, [R12 + ref*4]
+//	MOV   dst, dword [addr + 4]
 func (f *fn) emitV6DirectArrayLen() bool {
 	objElem := f.popValue()
 	ref := f.materialize(objElem)
@@ -486,10 +488,11 @@ func (f *fn) emitV6DirectArraySet(typeIndex uint32) bool {
 
 // v6EmitCardMark marks the dual-bit card (0x03) for slotAddr in `slotReg`,
 // clobbering `tmp`.
-//   cardAddr = CAGE_BASE - CardTableSize + ((slotAddr - CAGE_BASE) >> 9)
+//
+//	cardAddr = CAGE_BASE - CardTableSize + ((slotAddr - CAGE_BASE) >> 9)
 func (f *fn) v6EmitCardMark(slotReg, tmp Reg) {
 	f.a.MovReg64(tmp, slotReg)
-	f.a.AluRR(0x29, tmp, gcCageBaseReg, true) // tmp = slotAddr - CAGE_BASE
+	f.a.AluRR(0x29, tmp, gcCageBaseReg, true)  // tmp = slotAddr - CAGE_BASE
 	f.a.ShiftImm(5, tmp, cage.CardShift, true) // tmp >>= 9
 	// Store byte 0x03 at [R12 + tmp - CardTableSize].
 	f.a.StoreImmIdx(gcCageBaseReg, tmp, -int32(cage.CardTableSize), int32(cage.CardBothDirty), 1)
@@ -692,7 +695,7 @@ func (f *fn) v6ArrayAllocDefaultShortcut(typeIndex uint32) int {
 		f.a.ShiftImm(4, RDX, shift, true) // SHL
 	}
 	f.a.AluRI(0, RDX, v6types.ArrayPayloadOffset+7, true) // ADD
-	f.a.AluRI(4, RDX, ^int32(7), true)                   // AND ~7
+	f.a.AluRI(4, RDX, ^int32(7), true)                    // AND ~7
 
 	ptrOff, limOff := int32(v6gc.CtxOffAllocPtr), int32(v6gc.CtxOffAllocLimit)
 	if ptrFree {
