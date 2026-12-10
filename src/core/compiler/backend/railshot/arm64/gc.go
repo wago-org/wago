@@ -364,6 +364,9 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 			f.locals[fusedSetLocal].state = lsReg
 			f.setFactsForLocal(fusedSetLocal, 0)
 			f.v6MarkLocalNullChecked(fusedSetLocal)
+			if sz, ok := f.v6StructTotalSize(typeIndex); ok && sz <= 8192 {
+				f.v6MarkLocalFreshNursery(fusedSetLocal)
+			}
 			if f.v6StructBaseLocal == fusedSetLocal+1 {
 				f.v6StructBaseLocal = 0
 			}
@@ -375,6 +378,8 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 			f.pushValue(forward)
 			*r = next
 			f.stats.peep("gc-constructor-get-forward")
+		} else {
+			f.v6MarkTopFreshNurseryStruct(typeIndex)
 		}
 		return nil
 	case 1: // struct.new_default
@@ -388,7 +393,11 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		result := wasm.RefVal(wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
 		f.nativeStructAllocation = typeIndex + 1
-		return f.callGCStructHelper(gcStructAllocDefault, []wasm.ValType{wasm.I32}, []wasm.ValType{result})
+		if err := f.callGCStructHelper(gcStructAllocDefault, []wasm.ValType{wasm.I32}, []wasm.ValType{result}); err != nil {
+			return err
+		}
+		f.v6MarkTopFreshNurseryStruct(typeIndex)
+		return nil
 	case 2, 3, 4:
 		typeIndex, err := r.U32()
 		if err != nil {
@@ -589,7 +598,11 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(count)})
 		params = append(params, wasm.I32, wasm.I32)
 		result := wasm.RefVal(wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
-		return f.callGCStructHelper(gcArrayAllocFixed, params, []wasm.ValType{result})
+		if err := f.callGCStructHelper(gcArrayAllocFixed, params, []wasm.ValType{result}); err != nil {
+			return err
+		}
+		f.v6MarkTopFreshNurseryArrayFixed(typeIndex, count)
+		return nil
 	case 9, 10: // array.new_data / array.new_elem
 		typeIndex, err := r.U32()
 		if err != nil {
@@ -753,11 +766,14 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if f.v6TryEmitArrayCopyDirect(dstType, srcType) {
 			return nil
 		}
+		f.v6PendingArrayCopyRef = f.v6IsRefArrayCopy(dstType, srcType)
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(dstType)})
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(srcType)})
 		dst := wasm.RefVal(wasm.Ref(true, wasm.IndexedHeap(wasm.TypeIdx{Index: dstType}), false))
 		src := wasm.RefVal(wasm.Ref(true, wasm.IndexedHeap(wasm.TypeIdx{Index: srcType}), false))
-		return f.callGCStructHelper(gcArrayCopy, []wasm.ValType{dst, wasm.I32, src, wasm.I32, wasm.I32, wasm.I32, wasm.I32}, nil)
+		err = f.callGCStructHelper(gcArrayCopy, []wasm.ValType{dst, wasm.I32, src, wasm.I32, wasm.I32, wasm.I32, wasm.I32}, nil)
+		f.v6PendingArrayCopyRef = false
+		return err
 	case 18, 19:
 		typeIndex, err := r.U32()
 		if err != nil {

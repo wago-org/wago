@@ -69,6 +69,10 @@ type Config struct {
 	// or WAGO_GC_NURSERY_MB when neither NurseryBlocks nor NurseryBytes is set.
 	NurseryBytes uint64
 
+	// nurseryExplicit is set by Normalize when the caller or env explicitly chose
+	// a fixed nursery size, disabling DREDGE adaptive nursery growth.
+	nurseryExplicit bool
+
 	// MajorTriggerBytes is the initial tenured live-bytes threshold to trigger
 	// a major GC cycle. Default: 2 MiB.
 	MajorTriggerBytes uint64
@@ -127,12 +131,16 @@ type Config struct {
 
 // Normalize fills zero fields in Config with defaults.
 func (c Config) Normalize() Config {
+	if c.NurseryBlocks > 0 {
+		c.nurseryExplicit = true
+	}
 	if c.NurseryBlocks <= 0 && c.NurseryBytes > 0 {
 		blocks := int((c.NurseryBytes + cage.ChunkSize - 1) / cage.ChunkSize)
 		if blocks < 1 {
 			blocks = 1
 		}
 		c.NurseryBlocks = blocks
+		c.nurseryExplicit = true
 	}
 	if c.NurseryBlocks <= 0 {
 		if env := os.Getenv("WAGO_GC_NURSERY_BYTES"); env != "" {
@@ -142,10 +150,12 @@ func (c Config) Normalize() Config {
 					blocks = 1
 				}
 				c.NurseryBlocks = blocks
+				c.nurseryExplicit = true
 			}
 		} else if env := os.Getenv("WAGO_GC_NURSERY_MB"); env != "" {
 			if mb, err := strconv.ParseUint(env, 10, 64); err == nil && mb > 0 {
 				c.NurseryBlocks = int(mb * (1024 * 1024 / cage.ChunkSize))
+				c.nurseryExplicit = true
 			}
 		}
 	}

@@ -766,6 +766,9 @@ func (f *fn) trySelectLocalSet(r *wasm.Reader) (bool, error) {
 // condensing a deferred node first. The returned elem's storage is live.
 func (f *fn) popValue() *elem {
 	e := f.s.back()
+	if f.v6FreshNurseryStackID != nilNodeID && f.s.id(e) == f.v6FreshNurseryStackID {
+		f.v6FreshNurseryStackID = nilNodeID
+	}
 	if e.isDeferred() {
 		f.condense(e, regNone)
 	}
@@ -869,11 +872,16 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 	assignedFacts := e.st.valueFacts()
 	srcNonNull := f.gcDisableLegacyHandleCast && e != nil && e.elemKind() == ekValue &&
 		(e.st.kind == stLocalRef || e.st.kind == stLocalReg) && f.v6IsLocalNonNull(int(e.st.aux))
+	srcFreshNursery := f.gcDisableLegacyHandleCast && f.v6NodeIsFreshNursery(e)
 	if f.privateInitializerN != 0 {
 		f.rememberPrivateLocalConstant(x, reader)
 	}
 	f.setFactsForLocal(x, assignedFacts)
 	if srcNonNull {
+		f.v6MarkLocalNullChecked(x)
+	}
+	if srcFreshNursery {
+		f.v6MarkLocalFreshNursery(x)
 		f.v6MarkLocalNullChecked(x)
 	}
 	// In-place self-update `local.set $x (binop (local.get $x) …)`: let condenseInto

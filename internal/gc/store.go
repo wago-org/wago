@@ -82,6 +82,8 @@ type Store struct {
 	nurseryNoPtrSlabChunks uint32
 	nurseryWantGrow        bool
 	nurseryNoPtrWantGrow   bool
+	minorGCsSinceGrow      uint32      // DREDGE adaptive nursery growth counter
+	nurseryAdapted         atomic.Bool // true while DREDGE nursery is adaptively grown above 1 MiB
 
 	// Tenured blocks (Kind == ChunkTenured or ChunkTenuredNoPtr).
 	tenuredBlocks      []*cage.BlockHeader
@@ -276,7 +278,7 @@ func (s *Store) EnterNative() {
 		s.state = StateRunning
 		return
 	}
-	if !s.workerScheduled.Load() && s.warmPoolLen.Load() <= int32(s.cfg.WarmFloorBlocks) {
+	if !s.workerScheduled.Load() && s.warmPoolLen.Load() <= int32(s.cfg.WarmFloorBlocks) && !s.nurseryAdapted.Load() {
 		s.state = StateRunning
 		s.nativeHeld = true
 		s.nativeFastUnlocked = true
@@ -681,14 +683,43 @@ func (s *Store) decayWarmPoolLocked(nowNano int64, maxDecommit int) int {
 }
 
 func (s *Store) tryDecayWarmPool(nowNano int64) {
-	if s.warmPoolLen.Load() <= int32(s.cfg.WarmFloorBlocks) {
+	if s.warmPoolLen.Load() <= int32(s.cfg.WarmFloorBlocks) && !s.nurseryAdapted.Load() {
 		return
 	}
 	if !s.mu.TryLock() {
 		return
 	}
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return
+	}
 	s.decayWarmPoolLocked(nowNano, 64)
-	s.mu.Unlock()
+	if s.nurseryAdapted.Load() && s.state == StateIdle && s.isNurseryEmptyLocked() {
+		if s.nurserySlabChunks > 32 {
+			if start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, 32); err == nil {
+				s.Engine.Cage.FreeNurserySlab(s.nurserySlabChunk, s.nurserySlabChunks)
+				s.nurserySlabStart = start
+				s.nurserySlabEnd = end
+				s.nurserySlabChunk = chunk
+				s.nurserySlabChunks = 32
+				s.Ctx.AllocPtr = start
+				atomic.StoreUintptr(&s.Ctx.AllocLimit, end)
+			}
+		}
+		if s.nurseryNoPtrSlabChunks > 32 {
+			if start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, 32); err == nil {
+				s.Engine.Cage.FreeNurserySlab(s.nurseryNoPtrSlabChunk, s.nurseryNoPtrSlabChunks)
+				s.nurseryNoPtrSlabStart = start
+				s.nurseryNoPtrSlabEnd = end
+				s.nurseryNoPtrSlabChunk = chunk
+				s.nurseryNoPtrSlabChunks = 32
+				s.Ctx.NoPtrAllocPtr = start
+				atomic.StoreUintptr(&s.Ctx.NoPtrLimit, end)
+			}
+		}
+		s.cfg.NurseryBlocks = 32
+		s.nurseryAdapted.Store(false)
+	}
 }
 
 // --- Allocation Fast & Slow Paths ---

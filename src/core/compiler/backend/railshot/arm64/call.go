@@ -1643,6 +1643,10 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 				} else {
 					gcDone = f.arrayLenShortcut(int(slotOf[d-p]))
 				}
+			case gcArrayCopy:
+				if f.gcDisableLegacyHandleCast && f.v6PendingArrayCopyRef {
+					gcDone = f.v6ArrayCopyRefShortcut(int(slotOf[d-p]))
+				}
 			}
 		}
 	}

@@ -24,6 +24,78 @@ const (
 	gcMutatorCtxReg = X20
 )
 
+// v6StructTotalSize returns the 8-byte aligned total allocation size of a v6
+// struct type (header + fields). Used to verify an allocation fits in the
+// copying nursery (<= 8192 B, never LOS).
+func (f *fn) v6StructTotalSize(typeIndex uint32) (uint32, bool) {
+	layout, ok := f.gcTypeLayout(typeIndex, wasm.CompStruct)
+	if !ok {
+		return 0, false
+	}
+	var off uint32 = v6types.ObjectHeaderSize
+	for i := range layout.FieldLayout {
+		sk, ok := gcStorageToV6Storage(layout.FieldLayout[i].Storage)
+		if !ok {
+			return 0, false
+		}
+		align := v6types.StorageAlign(sk)
+		size := v6types.StorageSize(sk)
+		off = (off + align - 1) &^ (align - 1)
+		off += size
+	}
+	return (off + 7) &^ 7, true
+}
+
+func (f *fn) v6IsLocalFreshNursery(localIdx int) bool {
+	return localIdx >= 0 && localIdx < 64 && f.v6FreshNurseryLocalMask&(1<<uint(localIdx)) != 0
+}
+
+func (f *fn) v6MarkLocalFreshNursery(localIdx int) {
+	if localIdx >= 0 && localIdx < 64 {
+		f.v6FreshNurseryLocalMask |= 1 << uint(localIdx)
+	}
+}
+
+func (f *fn) v6NodeIsFreshNursery(n *elem) bool {
+	if n == nil || n.elemKind() != ekValue {
+		return false
+	}
+	if f.v6FreshNurseryStackID != nilNodeID && f.s.id(n) == f.v6FreshNurseryStackID {
+		return true
+	}
+	if n.st.kind == stLocalRef || n.st.kind == stLocalReg {
+		return f.v6IsLocalFreshNursery(int(n.st.aux))
+	}
+	return false
+}
+
+func (f *fn) v6MarkTopFreshNurseryStruct(typeIndex uint32) {
+	if !f.gcDisableLegacyHandleCast {
+		return
+	}
+	if sz, ok := f.v6StructTotalSize(typeIndex); ok && sz <= 8192 {
+		if top := f.s.back(); top != nil && top.elemKind() == ekValue {
+			f.v6FreshNurseryStackID = f.s.id(top)
+		}
+	}
+}
+
+func (f *fn) v6MarkTopFreshNurseryArrayFixed(typeIndex, count uint32) {
+	if !f.gcDisableLegacyHandleCast {
+		return
+	}
+	if layout, ok := f.gcTypeLayout(typeIndex, wasm.CompArray); ok {
+		if sk, ok := gcStorageToV6Storage(layout.ElemLayout.Storage); ok {
+			total := uint64(v6types.ArrayPayloadOffset) + uint64(count)*uint64(v6types.StorageSize(sk))
+			if (total+7)&^7 <= 8192 {
+				if top := f.s.back(); top != nil && top.elemKind() == ekValue {
+					f.v6FreshNurseryStackID = f.s.id(top)
+				}
+			}
+		}
+	}
+}
+
 // v6StructFieldOffset computes the exact v6 field byte offset for a struct
 // field (starting at offset 4 after the 4-byte immutable header, matching
 // internal/gc/types.Registry.buildDescLocked). Returns (offset, storageKind, ok).
@@ -1241,8 +1313,22 @@ func (f *fn) v6TryEmitStructSetDirect(typeIndex, fieldIndex uint32) bool {
 		return false
 	}
 	off, sk, ok := f.v6StructFieldOffset(typeIndex, fieldIndex)
-	if !ok || off >= 16380 || (v6types.IsTracedRef(sk) && !f.v6StructFieldIsI31(typeIndex, fieldIndex)) {
+	if !ok || off >= 16380 {
 		return false
+	}
+	if v6types.IsTracedRef(sk) && !f.v6StructFieldIsI31(typeIndex, fieldIndex) {
+		// Sound write-barrier elision: a <=8 KiB object allocated in ChunkNursery
+		// since the last safepoint/flush cannot be in the Yuasa SATB snapshot
+		// (Invariant 3: nursery is empty at snapshot) and is not in tenured space,
+		// so overwriting its reference fields requires neither SATB nor card marks.
+		valNode := f.s.back()
+		if valNode == nil {
+			return false
+		}
+		refNode := f.s.prev(f.s.baseOfValentBlock(valNode))
+		if !f.v6NodeIsFreshNursery(refNode) {
+			return false
+		}
 	}
 	size := v6types.StorageSize(sk)
 	if size != 1 && size != 2 && size != 4 && size != 8 {
@@ -1602,8 +1688,23 @@ func (f *fn) v6TryEmitArraySetDirect(typeIndex uint32) bool {
 		return false
 	}
 	sk, ok := gcStorageToV6Storage(layout.ElemLayout.Storage)
-	if !ok || (v6types.IsTracedRef(sk) && !f.v6ArrayElemIsI31(typeIndex)) || sk == v6types.StorageV128 {
+	if !ok || sk == v6types.StorageV128 {
 		return false
+	}
+	if v6types.IsTracedRef(sk) && !f.v6ArrayElemIsI31(typeIndex) {
+		// Sound write-barrier elision for freshly allocated nursery arrays (<= 8 KiB).
+		valNode := f.s.back()
+		if valNode == nil {
+			return false
+		}
+		idxNode := f.s.prev(f.s.baseOfValentBlock(valNode))
+		if idxNode == nil {
+			return false
+		}
+		refNode := f.s.prev(f.s.baseOfValentBlock(idxNode))
+		if !f.v6NodeIsFreshNursery(refNode) {
+			return false
+		}
 	}
 	size := v6types.StorageSize(sk)
 	var shift uint8
@@ -1787,8 +1888,28 @@ func (f *fn) v6TryEmitArrayFillDirect(typeIndex uint32) bool {
 		return false
 	}
 	sk, ok := gcStorageToV6Storage(layout.ElemLayout.Storage)
-	if !ok || (v6types.IsTracedRef(sk) && !f.v6ArrayElemIsI31(typeIndex)) || sk == v6types.StorageV128 {
+	if !ok || sk == v6types.StorageV128 {
 		return false
+	}
+	if v6types.IsTracedRef(sk) && !f.v6ArrayElemIsI31(typeIndex) {
+		// Sound write-barrier elision for freshly allocated nursery arrays (<= 8 KiB).
+		// Stack args: arr, d (offset), val, n (count).
+		nNode := f.s.back()
+		if nNode == nil {
+			return false
+		}
+		valNode := f.s.prev(f.s.baseOfValentBlock(nNode))
+		if valNode == nil {
+			return false
+		}
+		dNode := f.s.prev(f.s.baseOfValentBlock(valNode))
+		if dNode == nil {
+			return false
+		}
+		arrNode := f.s.prev(f.s.baseOfValentBlock(dNode))
+		if !f.v6NodeIsFreshNursery(arrNode) {
+			return false
+		}
 	}
 	size := v6types.StorageSize(sk)
 	var shift uint8
@@ -1830,6 +1951,41 @@ func (f *fn) v6TryEmitArrayFillDirect(typeIndex uint32) bool {
 	} else {
 		f.a.Add64(X16, X16, dReg)
 	}
+	// 16-byte STP unrolled fill loop (reuses dead dReg to broadcast valReg into X17).
+	elemsPer16 := uint32(16 / size)
+	f.cmpImm(nReg, elemsPer16, true)
+	skipWide := f.a.Bcond(condB)
+	switch size {
+	case 1:
+		f.a.AndImm32(X17, valReg, 0xff)
+		f.a.LslImm64(dReg, X17, 8)
+		f.a.Orr64(X17, X17, dReg)
+		f.a.LslImm64(dReg, X17, 16)
+		f.a.Orr64(X17, X17, dReg)
+		f.a.LslImm64(dReg, X17, 32)
+		f.a.Orr64(X17, X17, dReg)
+	case 2:
+		f.a.AndImm32(X17, valReg, 0xffff)
+		f.a.LslImm64(dReg, X17, 16)
+		f.a.Orr64(X17, X17, dReg)
+		f.a.LslImm64(dReg, X17, 32)
+		f.a.Orr64(X17, X17, dReg)
+	case 4:
+		f.a.MovReg32(X17, valReg)
+		f.a.LslImm64(dReg, X17, 32)
+		f.a.Orr64(X17, X17, dReg)
+	case 8:
+		f.a.MovReg64(X17, valReg)
+	}
+	wideLoop := f.a.Len()
+	f.a.StpOffset(X17, X17, X16, 0)
+	f.a.AddImm64(X16, X16, 16)
+	f.a.SubImm64(nReg, nReg, elemsPer16)
+	f.cmpImm(nReg, elemsPer16, true)
+	f.patchBranch19(f.a.Bcond(condAE), wideLoop)
+	f.patchBranch19(skipWide, f.a.Len())
+	doneAfterWide := f.a.Cbz64(nReg)
+
 	loopHead := f.a.Len()
 	switch size {
 	case 1:
@@ -1844,7 +2000,9 @@ func (f *fn) v6TryEmitArrayFillDirect(typeIndex uint32) bool {
 	f.a.AddImm64(X16, X16, size)
 	f.a.SubImm64(nReg, nReg, 1)
 	f.patchBranch19(f.a.Cbnz64(nReg), loopHead)
-	f.patchBranch19(doneEmpty, f.a.Len())
+	endFill := f.a.Len()
+	f.patchBranch19(doneEmpty, endFill)
+	f.patchBranch19(doneAfterWide, endFill)
 
 	f.release(nReg)
 	f.release(valReg)
@@ -1930,11 +2088,34 @@ func (f *fn) v6TryEmitArrayCopyDirect(dstType, srcType uint32) bool {
 		f.a.Add64(srcReg, srcReg, sReg)
 	}
 
+	// If dstPtr == srcPtr, self-copy at same offset is a no-op.
 	// If dstPtr > srcPtr, copy backward to handle overlapping ranges safely.
 	f.cmpRR(dstReg, srcReg, true)
+	doneSame := f.a.Bcond(condE)
 	goBackward := f.a.Bcond(condA)
 
-	// Forward loop: [0 .. n-1]
+	// Forward 16-byte loop when non-overlapping (srcPtr - dstPtr >= 16) and n >= 16/size.
+	elemsPer16 := uint32(16 / size)
+	f.a.Sub64(X16, srcReg, dstReg)
+	f.cmpImm(X16, 16, true)
+	skipWideFwd := f.a.Bcond(condB)
+	f.cmpImm(nReg, elemsPer16, true)
+	skipWideFwdN := f.a.Bcond(condB)
+	wideFwdLoop := f.a.Len()
+	f.ld64(X16, srcReg, 0)
+	f.ld64(X17, srcReg, 8)
+	f.st64(dstReg, 0, X16)
+	f.st64(dstReg, 8, X17)
+	f.a.AddImm64(srcReg, srcReg, 16)
+	f.a.AddImm64(dstReg, dstReg, 16)
+	f.a.SubImm64(nReg, nReg, elemsPer16)
+	f.cmpImm(nReg, elemsPer16, true)
+	f.patchBranch19(f.a.Bcond(condAE), wideFwdLoop)
+	doneWideFwd := f.a.Cbz64(nReg)
+	f.patchBranch19(skipWideFwd, f.a.Len())
+	f.patchBranch19(skipWideFwdN, f.a.Len())
+
+	// Forward tail loop: [0 .. n-1]
 	fwdLoop := f.a.Len()
 	switch size {
 	case 1:
@@ -1987,6 +2168,8 @@ func (f *fn) v6TryEmitArrayCopyDirect(dstType, srcType uint32) bool {
 
 	end := f.a.Len()
 	f.patchBranch19(doneEmpty, end)
+	f.patchBranch19(doneSame, end)
+	f.patchBranch19(doneWideFwd, end)
 	f.patchBranch26(doneFwd, end)
 
 	f.release(nReg)
@@ -1996,6 +2179,151 @@ func (f *fn) v6TryEmitArrayCopyDirect(dstType, srcType uint32) bool {
 	f.release(dstReg)
 	f.stats.peep("gc-v6-array-copy-direct")
 	return true
+}
+
+// v6IsRefArrayCopy reports whether dstType and srcType are both 4-byte traced
+// WasmRef (StorageGCWord) arrays eligible for v6ArrayCopyRefShortcut.
+func (f *fn) v6IsRefArrayCopy(dstType, srcType uint32) bool {
+	if !f.gcDisableLegacyHandleCast {
+		return false
+	}
+	dstLayout, ok1 := f.gcTypeLayout(dstType, wasm.CompArray)
+	srcLayout, ok2 := f.gcTypeLayout(srcType, wasm.CompArray)
+	if !ok1 || !ok2 {
+		return false
+	}
+	dstSK, ok1 := gcStorageToV6Storage(dstLayout.ElemLayout.Storage)
+	srcSK, ok2 := gcStorageToV6Storage(srcLayout.ElemLayout.Storage)
+	return ok1 && ok2 && dstSK == v6types.StorageGCWord && srcSK == v6types.StorageGCWord
+}
+
+// v6ArrayCopyRefShortcut emits a post-flush inline fast path for traced WasmRef
+// array.copy when MarkActive == 0 (no SATB logging needed). Copies 4-byte
+// WasmRefs with 16-byte forward unrolling + overlap-safe backward loop, then
+// marks all covered 512 B destination cards 0x03 (CardBothDirty, Invariant 6).
+// Falls back to the Go gcArrayCopy helper on null, OOB, or MarkActive != 0.
+func (f *fn) v6ArrayCopyRefShortcut(argSlot int) int {
+	var fbBuf [8]int
+	fallback := fbBuf[:0]
+
+	fallback = append(fallback, f.a.Cbz64(gcMutatorCtxReg))
+	// When SATB marking is active, defer to Go helper to log overwritten refs.
+	f.ld32(X17, gcMutatorCtxReg, v6gc.CtxOffMarkActive)
+	fallback = append(fallback, f.a.Cbnz32(X17))
+
+	// Load dst (X10) and src (X11); null traps go through Go helper.
+	f.ld32(X10, SP, f.spillOff(argSlot))
+	fallback = append(fallback, f.a.Cbz32(X10))
+	f.ld32(X11, SP, f.spillOff(argSlot+2))
+	fallback = append(fallback, f.a.Cbz32(X11))
+
+	f.a.AddShifted(X10, gcCageBaseReg, X10, 2, false)
+	f.a.AddShifted(X11, gcCageBaseReg, X11, 2, false)
+
+	// Load d (X12), s (X13), n (X14) zero-extended to 64-bit.
+	f.ld32(X12, SP, f.spillOff(argSlot+1))
+	f.ld32(X13, SP, f.spillOff(argSlot+3))
+	f.ld32(X14, SP, f.spillOff(argSlot+4))
+
+	// Overflow-safe bounds checks: d+n <= dstLen, s+n <= srcLen.
+	f.a.Add64(X16, X12, X14)
+	f.ld32(X17, X10, v6types.ArrayLengthOffset)
+	f.cmpRR(X16, X17, true)
+	fallback = append(fallback, f.a.Bcond(condA))
+
+	f.a.Add64(X16, X13, X14)
+	f.ld32(X17, X11, v6types.ArrayLengthOffset)
+	f.cmpRR(X16, X17, true)
+	fallback = append(fallback, f.a.Bcond(condA))
+
+	doneEmpty := f.a.Cbz64(X14)
+
+	// Compute dstPtr (X10) and srcPtr (X11).
+	f.a.AddImm64(X10, X10, v6types.ArrayPayloadOffset)
+	f.a.AddShifted(X10, X10, X12, 2, false)
+	f.a.AddImm64(X11, X11, v6types.ArrayPayloadOffset)
+	f.a.AddShifted(X11, X11, X13, 2, false)
+
+	f.cmpRR(X10, X11, true)
+	doneSame := f.a.Bcond(condE)
+
+	// Preserve dstStart (X12) and dstEnd (X13) for card marking.
+	f.a.MovReg64(X12, X10)
+	f.a.AddShifted(X13, X10, X14, 2, false)
+
+	goBackward := f.a.Bcond(condA)
+
+	// Forward 16-byte loop (4 refs/iter) when non-overlapping (srcPtr - dstPtr >= 16).
+	f.a.Sub64(X16, X11, X10)
+	f.cmpImm(X16, 16, true)
+	skipWide := f.a.Bcond(condB)
+	f.cmpImm(X14, 4, true)
+	skipWideN := f.a.Bcond(condB)
+	wideLoop := f.a.Len()
+	f.ld64(X16, X11, 0)
+	f.ld64(X17, X11, 8)
+	f.st64(X10, 0, X16)
+	f.st64(X10, 8, X17)
+	f.a.AddImm64(X11, X11, 16)
+	f.a.AddImm64(X10, X10, 16)
+	f.a.SubImm64(X14, X14, 4)
+	f.cmpImm(X14, 4, true)
+	f.patchBranch19(f.a.Bcond(condAE), wideLoop)
+	toCardFromWide := f.a.Cbz64(X14)
+	f.patchBranch19(skipWide, f.a.Len())
+	f.patchBranch19(skipWideN, f.a.Len())
+
+	fwdLoop := f.a.Len()
+	f.ld32(X16, X11, 0)
+	f.st32(X10, 0, X16)
+	f.a.AddImm64(X11, X11, 4)
+	f.a.AddImm64(X10, X10, 4)
+	f.a.SubImm64(X14, X14, 1)
+	f.patchBranch19(f.a.Cbnz64(X14), fwdLoop)
+	toCardFromFwd := f.a.Branch()
+
+	// Backward 4-byte loop.
+	f.patchBranch19(goBackward, f.a.Len())
+	f.a.AddShifted(X10, X10, X14, 2, false)
+	f.a.AddShifted(X11, X11, X14, 2, false)
+	bwdLoop := f.a.Len()
+	f.a.SubImm64(X11, X11, 4)
+	f.a.SubImm64(X10, X10, 4)
+	f.ld32(X16, X11, 0)
+	f.st32(X10, 0, X16)
+	f.a.SubImm64(X14, X14, 1)
+	f.patchBranch19(f.a.Cbnz64(X14), bwdLoop)
+
+	// Mark every 512 B card covering [dstStart (X12), dstEnd-1 (X13-1)] with 0x03.
+	cardStart := f.a.Len()
+	f.patchBranch19(toCardFromWide, cardStart)
+	f.patchBranch26(toCardFromFwd, cardStart)
+	f.a.Sub64(X12, X12, gcCageBaseReg)
+	f.a.LsrImm(X12, X12, cage.CardShift, false)
+	f.a.SubImm64(X13, X13, 1)
+	f.a.Sub64(X13, X13, gcCageBaseReg)
+	f.a.LsrImm(X13, X13, cage.CardShift, false)
+	f.ld64(X15, gcMutatorCtxReg, v6gc.CtxOffCardTableBase)
+	f.a.Add64(X12, X15, X12)
+	f.a.Add64(X13, X15, X13)
+	f.a.MovImm32(X17, int32(cage.CardBothDirty))
+	cardLoop := f.a.Len()
+	f.a.Strb(X17, X12, 0)
+	f.a.AddImm64(X12, X12, 1)
+	f.cmpRR(X12, X13, true)
+	f.patchBranch19(f.a.Bcond(condBE), cardLoop)
+
+	endDone := f.a.Len()
+	f.patchBranch19(doneEmpty, endDone)
+	f.patchBranch19(doneSame, endDone)
+	done := f.a.Branch()
+
+	fbTarget := f.a.Len()
+	for _, site := range fallback {
+		f.patchBranch19(site, fbTarget)
+	}
+	f.stats.peep("gc-v6-array-copy-ref-native")
+	return done
 }
 
 // tryHoistV6LoopArray scans a call-free, allocation-free loop body for an

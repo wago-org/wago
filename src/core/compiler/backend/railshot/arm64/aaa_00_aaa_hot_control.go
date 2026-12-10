@@ -537,6 +537,8 @@ func (f *fn) frameDepthTypesForFrame(fr *ctrlFrame, parameters bool) []machineTy
 // all registers freed. v128 values occupy two adjacent 8-byte slots.
 func (f *fn) flush() {
 	f.v6StructBaseLocal = 0
+	f.v6FreshNurseryLocalMask = 0
+	f.v6FreshNurseryStackID = nilNodeID
 	f.stats.addFlush()
 	f.invalidateGlobalsCache() // the cached cell ptr must not span a call/control boundary
 	f.invalidateBoundsCert()   // bounds facts are valid only within a straight-line region

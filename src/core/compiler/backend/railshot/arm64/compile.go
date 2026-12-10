@@ -533,9 +533,12 @@ type fn struct {
 	v6ArrCheckedIdx1          uint64
 	v6ArrCheckedIdx2          uint64
 	v6PendingArrLen           int16
+	v6PendingArrayCopyRef     bool
 	v6ArrLenLocal             [64]int16
 	v6NonNullLocalMask        uint64
 	v6NullCheckedLocalMask    uint64
+	v6FreshNurseryLocalMask   uint64 // locals provably holding a <=8 KiB nursery object allocated since last safepoint/flush
+	v6FreshNurseryStackID     nodeID // stack value provably holding a <=8 KiB nursery object allocated since last safepoint/flush
 	v6IfEntryNullChecked      [32]uint64
 	v6IfEntryStructBase       [32]int
 	v6IfThenEndNullChecked    [32]uint64

@@ -196,7 +196,30 @@ func (s *Store) minorGC() {
 	s.Ctx.DirtyGlobals = 0
 	s.RootTable.NurseryRootCount = 0
 
-	// 4. Reset nursery (chunks retain Kind = ChunkNursery).
+	// 4. Adaptive DREDGE nursery growth under sustained Minor GC churn:
+	//    if a default-configured DREDGE Store triggers repeated Minor GCs, double
+	//    the demand-paged nursery ceiling up to 16 MiB (512 blocks) so churn-heavy
+	//    persistent workloads amortize Minor GC pauses without bloating small Stores.
+	if s.cfg.Mode == ModeDredge && !s.cfg.nurseryExplicit && s.cfg.NurseryBlocks < adaptiveMaxNurseryBlocks {
+		s.minorGCsSinceGrow++
+		if s.minorGCsSinceGrow >= 4 {
+			s.minorGCsSinceGrow = 0
+			next := s.cfg.NurseryBlocks * 2
+			if next > adaptiveMaxNurseryBlocks {
+				next = adaptiveMaxNurseryBlocks
+			}
+			s.cfg.NurseryBlocks = next
+			s.nurseryAdapted.Store(true)
+			if s.nurserySlabChunks > 0 && s.nurserySlabChunks < uint32(next) {
+				s.nurseryWantGrow = true
+			}
+			if s.nurseryNoPtrSlabChunks > 0 && s.nurseryNoPtrSlabChunks < uint32(next) {
+				s.nurseryNoPtrWantGrow = true
+			}
+		}
+	}
+
+	// 5. Reset nursery (chunks retain Kind = ChunkNursery).
 	s.resetNurseryLocked()
 	s.Stats.MinorCollections++
 	s.verifyIfEnabled("after minorGC")
@@ -261,7 +284,10 @@ func (s *Store) clearMinorCardsAndResetDirty() {
 	s.RootTable.NurseryRootCount = 0
 }
 
-const maxNurserySlabChunks = 1024 // up to 32 MiB contiguous nursery slab (demand-paged from 64 KiB)
+const (
+	maxNurserySlabChunks     = 1024 // up to 32 MiB contiguous nursery slab (demand-paged from 64 KiB)
+	adaptiveMaxNurseryBlocks = 512  // 16 MiB adaptive ceiling for default DREDGE under sustained churn
+)
 
 // resetNurseryLocked resets nursery bump cursors and returns excess nursery
 // blocks to the warm pool, retaining at most 1 empty block per kind (still

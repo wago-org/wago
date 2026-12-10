@@ -2207,6 +2207,8 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// tables together, converting each declared-local run only once.
 	f.v6NonNullLocalMask = 0
 	f.v6NullCheckedLocalMask = 0
+	f.v6FreshNurseryLocalMask = 0
+	f.v6FreshNurseryStackID = nilNodeID
 	f.v6NonNegMask = 0
 	f.v6ArrLenLocal = [64]int16{}
 	f.v6PendingArrLen = 0
