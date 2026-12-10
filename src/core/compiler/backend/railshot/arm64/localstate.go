@@ -43,11 +43,15 @@ const (
 	lsConstZero                 // declared local's initial zero, not materialized yet
 )
 
-// packedLocStates stores up to 64 local states in two bits each. Presence is
-// separate because a valid snapshot can contain only lsReg, encoded as zero.
-// Raw entry and exception snapshots retain all four local states.
+// packedLocStateCapacity matches the maximum local index (0..255) that
+// assignPinnedLocals may pin via wideReuseScore.
+const packedLocStateCapacity = 256
+
+// packedLocStates stores up to packedLocStateCapacity local states in two bits
+// each. Presence is separate because a valid snapshot can contain only lsReg,
+// encoded as zero. Raw entry and exception snapshots retain all four local states.
 type packedLocStates struct {
-	states  [2]uint64
+	states  [packedLocStateCapacity / 32]uint64
 	present bool
 }
 
