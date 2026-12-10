@@ -153,9 +153,11 @@ func (f *fn) convergeEdgeToWithDead(target *packedLocStates, deadGP, deadFP regM
 			slot := bits.TrailingZeros64(m)
 			x := int(f.pinnedLocals[slot])
 			local := &locals[x]
-			// The first edge may choose a register-only target. Later edges
-			// materialize a dirty slot only when the recorded target requires it.
-			if local.state == lsReg && (!registerTarget || target.get(slot) != lsReg) {
+			// Callee-saved pins (X19..X23, D8..D14) survive all internal Wasm calls
+			// in registers, so they never need eager [SP] publication on loop
+			// entries, backedges, or control-flow joins.
+			regOnly := registerTarget || f.isCalleeSavedLocal(*local)
+			if local.state == lsReg && (!regOnly || (!firstEdge && target.get(slot) != lsReg)) {
 				f.storeLocalReg(x, local.reg, local.isFloat)
 				local.state = lsStackReg
 			}

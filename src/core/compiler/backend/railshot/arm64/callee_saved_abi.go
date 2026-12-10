@@ -56,9 +56,6 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 		return 0, 0
 	}
 	gp := calleeSavedGPBaseMask
-	if guardMode && m.ImportedFuncCount() == 0 {
-		gp = calleeSavedGPGuardMask
-	}
 	for _, mg := range modGlobals {
 		gp = gp.remove(mg.reg)
 	}
