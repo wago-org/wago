@@ -60,11 +60,13 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 		}
 		changed := false
 		body := fn.BodyBytes
-		hasStructGet := bytes.Contains(body, []byte{0xfb, 0x02})
-		canSR := hasStructGet && len(fn.Locals.Runs) > 0 && (bytes.Contains(body, []byte{0xfb, 0x00}) || bytes.Contains(body, []byte{0xfb, 0x01}))
-		canRotate := bytes.Contains(body, []byte{0x03, 0x40}) && (bytes.Contains(body, []byte{0x0c, 0x01, 0x0b, 0x0b}) || bytes.Contains(body, []byte{0x02, 0x40, 0x03, 0x40}))
-		canInlineRec := len(ft.Params) >= 1 && len(ft.Params) <= 2 && len(ft.Results) == 1 && len(body) <= 160 && len(body) >= 10 && bytes.IndexByte(body, 0x10) >= 0
-		canCSE := hasStructGet && bytes.IndexByte(body, 0xd1) >= 0
+		hasGC := bytes.IndexByte(body, 0xfb) >= 0
+		hasLoop := bytes.IndexByte(body, 0x03) >= 0
+		hasCall := bytes.IndexByte(body, 0x10) >= 0
+		canSR := hasGC && len(fn.Locals.Runs) > 0
+		canRotate := hasLoop
+		canInlineRec := len(ft.Params) >= 1 && len(ft.Params) <= 2 && len(ft.Results) == 1 && len(body) <= 160 && len(body) >= 10 && hasCall
+		canCSE := hasGC && bytes.IndexByte(body, 0xd1) >= 0
 		if !canSR && !canRotate && !canInlineRec && !canCSE {
 			continue
 		}
@@ -104,9 +106,6 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 				} else {
 					goto commit
 				}
-				if !bytes.Contains(fn.BodyBytes, []byte{0x0c, 0x01, 0x0b, 0x0b}) && !bytes.Contains(fn.BodyBytes, []byte{0x02, 0x40, 0x03, 0x40}) {
-					break
-				}
 			}
 		}
 		if canInlineRec && len(fn.BodyBytes) <= 160 && len(fn.BodyBytes) >= 10 {
@@ -137,7 +136,7 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 				}
 			}
 		}
-		if canCSE && bytes.Contains(fn.BodyBytes, []byte{0xfb, 0x02}) {
+		if canCSE && bytes.IndexByte(fn.BodyBytes, 0xfb) >= 0 {
 			if f2, ok := cseStructGetNullBranchFunc(m, ft, fn, insts); ok {
 				fn = f2
 				changed = true
@@ -211,7 +210,7 @@ type srRewrite struct {
 }
 
 func scalarReplaceFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, insts []srInst) (wasm.Func, bool) {
-	if len(fn.BodyBytes) == 0 || !bytes.Contains(fn.BodyBytes, []byte{0xfb}) {
+	if len(fn.BodyBytes) == 0 || bytes.IndexByte(fn.BodyBytes, 0xfb) < 0 {
 		return fn, false
 	}
 
