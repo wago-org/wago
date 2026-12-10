@@ -884,7 +884,7 @@ func (s *Store) allocNurserySlow(size uint32, ptrFree bool) (uintptr, error) {
 				atomic.StoreUintptr(&s.Ctx.NoPtrLimit, end)
 				return start, nil
 			}
-			maxSlab := uint32(min(32, s.cfg.NurseryBlocks))
+			maxSlab := uint32(min(maxNurserySlabChunks, s.cfg.NurseryBlocks))
 			if s.nurseryNoPtrSlabChunks < maxSlab {
 				s.nurseryNoPtrWantGrow = true
 			}
@@ -907,7 +907,7 @@ func (s *Store) allocNurserySlow(size uint32, ptrFree bool) (uintptr, error) {
 				atomic.StoreUintptr(&s.Ctx.AllocLimit, end)
 				return start, nil
 			}
-			maxSlab := uint32(min(32, s.cfg.NurseryBlocks))
+			maxSlab := uint32(min(maxNurserySlabChunks, s.cfg.NurseryBlocks))
 			if s.nurserySlabChunks < maxSlab {
 				s.nurseryWantGrow = true
 			}

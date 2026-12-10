@@ -261,6 +261,8 @@ func (s *Store) clearMinorCardsAndResetDirty() {
 	s.RootTable.NurseryRootCount = 0
 }
 
+const maxNurserySlabChunks = 1024 // up to 32 MiB contiguous nursery slab (demand-paged from 64 KiB)
+
 // resetNurseryLocked resets nursery bump cursors and returns excess nursery
 // blocks to the warm pool, retaining at most 1 empty block per kind (still
 // stamped Kind = ChunkNursery) so the next allocation bumps immediately without
@@ -279,7 +281,7 @@ func (s *Store) resetNurseryLocked() {
 		s.curNursery = nil
 		if s.nurseryWantGrow {
 			s.nurseryWantGrow = false
-			target := uint32(min(32, s.cfg.NurseryBlocks))
+			target := uint32(min(maxNurserySlabChunks, s.cfg.NurseryBlocks))
 			if target > s.nurserySlabChunks {
 				if start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, target); err == nil {
 					s.Engine.Cage.FreeNurserySlab(s.nurserySlabChunk, s.nurserySlabChunks)
@@ -322,7 +324,7 @@ func (s *Store) resetNurseryLocked() {
 		s.curNurseryNoPtr = nil
 		if s.nurseryNoPtrWantGrow {
 			s.nurseryNoPtrWantGrow = false
-			target := uint32(min(32, s.cfg.NurseryBlocks))
+			target := uint32(min(maxNurserySlabChunks, s.cfg.NurseryBlocks))
 			if target > s.nurseryNoPtrSlabChunks {
 				if start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, target); err == nil {
 					s.Engine.Cage.FreeNurserySlab(s.nurseryNoPtrSlabChunk, s.nurseryNoPtrSlabChunks)

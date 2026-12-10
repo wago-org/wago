@@ -61,8 +61,13 @@ type Config struct {
 	Mode CollectorMode
 
 	// NurseryBlocks is the number of 32 KiB blocks in the nursery before Minor GC.
-	// Default: 16 blocks (512 KiB).
+	// Default: 32 blocks (1 MiB) for DREDGE, 8 blocks (256 KiB) for SLUICE.
 	NurseryBlocks int
+
+	// NurseryBytes configures the nursery size in bytes when NurseryBlocks is 0
+	// (rounded up to 32 KiB blocks). Can also be overridden via WAGO_GC_NURSERY_BYTES
+	// or WAGO_GC_NURSERY_MB when neither NurseryBlocks nor NurseryBytes is set.
+	NurseryBytes uint64
 
 	// MajorTriggerBytes is the initial tenured live-bytes threshold to trigger
 	// a major GC cycle. Default: 2 MiB.
@@ -122,6 +127,28 @@ type Config struct {
 
 // Normalize fills zero fields in Config with defaults.
 func (c Config) Normalize() Config {
+	if c.NurseryBlocks <= 0 && c.NurseryBytes > 0 {
+		blocks := int((c.NurseryBytes + cage.ChunkSize - 1) / cage.ChunkSize)
+		if blocks < 1 {
+			blocks = 1
+		}
+		c.NurseryBlocks = blocks
+	}
+	if c.NurseryBlocks <= 0 {
+		if env := os.Getenv("WAGO_GC_NURSERY_BYTES"); env != "" {
+			if n, err := strconv.ParseUint(env, 10, 64); err == nil && n > 0 {
+				blocks := int((n + cage.ChunkSize - 1) / cage.ChunkSize)
+				if blocks < 1 {
+					blocks = 1
+				}
+				c.NurseryBlocks = blocks
+			}
+		} else if env := os.Getenv("WAGO_GC_NURSERY_MB"); env != "" {
+			if mb, err := strconv.ParseUint(env, 10, 64); err == nil && mb > 0 {
+				c.NurseryBlocks = int(mb * (1024 * 1024 / cage.ChunkSize))
+			}
+		}
+	}
 	if c.NurseryBlocks <= 0 {
 		if c.Mode == ModeDredge {
 			c.NurseryBlocks = 32 // 1 MiB (demand-paged from 64 KiB): matches V8 young-gen, zero minor-GC stalls on alloc-heavy loops
