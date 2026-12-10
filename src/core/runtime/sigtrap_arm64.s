@@ -73,6 +73,31 @@ next:
 	ADD	$32, R10
 	SUB	$1, R11
 	CBNZ	R11, scan
+
+	// Check v6 WasmGC 64 KiB null guard page: [cageBase, cageBase + 65536).
+	// Linux arm64 sigcontext.regs[19] = 176 + 8 + 19*8 = +336.
+	MOVD	$·gcGuardRegions(SB), R10
+	MOVD	$64, R11
+gcscan:
+	LDAR	(R10), R9               // acquire cageBase publication
+	CBZ	R9, gcnext
+	SUB	R9, R8, R12             // R12 = faultAddr - cageBase
+	CMP	$65536, R12
+	BHS	gcnext
+	MOVD	336(R15), R13           // saved X19 (gcCageBaseReg)
+	CMP	R9, R13
+	BNE	gcnext
+	MOVD	392(R15), R26           // saved X26 (primary linMem)
+	CBZ	R26, gcchain
+	MOVD	-104(R26), R12          // basedata trap-cell pointer
+	CBZ	R12, gcchain
+	MOVW	$16, R13                // TrapNullReference
+	B	settrap
+gcnext:
+	ADD	$8, R10
+	SUB	$1, R11
+	CBNZ	R11, gcscan
+gcchain:
 	CMPW	$7, R0                  // SIGBUS=7, SIGSEGV=11 on Linux
 	BEQ	chainbus
 	MOVD	·guardOldSEGVHandler(SB), R9

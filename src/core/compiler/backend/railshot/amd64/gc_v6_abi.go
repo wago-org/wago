@@ -189,10 +189,12 @@ func (f *fn) emitV6DirectStructGet(typeIndex, fieldIndex, sub uint32) bool {
 
 	objElem := f.popValue()
 	ref := f.materialize(objElem)
-	// Zero-extend 32-bit WasmRef and check null.
+	// Zero-extend 32-bit WasmRef and check null (elided in guardMode when off < 64 KiB).
 	f.a.MovRegReg32(ref, ref)
-	f.a.TestSelf(ref, false)
-	f.trapIf(condE, trapNullReference)
+	if !f.guardMode {
+		f.a.TestSelf(ref, false)
+		f.trapIf(condE, trapNullReference)
+	}
 
 	addr := f.allocReg(maskOf(ref))
 	f.a.LeaScaled(addr, gcCageBaseReg, ref, 2, int32(off))
@@ -249,8 +251,10 @@ func (f *fn) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 		fval := f.materializeF(valElem)
 		ref := f.materialize(objElem)
 		f.a.MovRegReg32(ref, ref)
-		f.a.TestSelf(ref, false)
-		f.trapIf(condE, trapNullReference)
+		if !f.guardMode {
+			f.a.TestSelf(ref, false)
+			f.trapIf(condE, trapNullReference)
+		}
 		addr := f.allocReg(maskOf(ref))
 		f.a.LeaScaled(addr, gcCageBaseReg, ref, 2, int32(off))
 		f.release(ref)
@@ -262,8 +266,10 @@ func (f *fn) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 		f.pinned |= maskOf(val)
 		ref := f.materialize(objElem)
 		f.a.MovRegReg32(ref, ref)
-		f.a.TestSelf(ref, false)
-		f.trapIf(condE, trapNullReference)
+		if !f.guardMode {
+			f.a.TestSelf(ref, false)
+			f.trapIf(condE, trapNullReference)
+		}
 		addr := f.allocReg(maskOf(ref) | maskOf(val))
 		f.a.LeaScaled(addr, gcCageBaseReg, ref, 2, int32(off))
 		f.release(ref)
@@ -285,8 +291,10 @@ func (f *fn) emitV6DirectArrayLen() bool {
 	objElem := f.popValue()
 	ref := f.materialize(objElem)
 	f.a.MovRegReg32(ref, ref)
-	f.a.TestSelf(ref, false)
-	f.trapIf(condE, trapNullReference)
+	if !f.guardMode {
+		f.a.TestSelf(ref, false)
+		f.trapIf(condE, trapNullReference)
+	}
 	addr := f.allocReg(maskOf(ref))
 	f.a.LeaScaled(addr, gcCageBaseReg, ref, 2, 0)
 	f.release(ref)
@@ -330,8 +338,10 @@ func (f *fn) emitV6DirectArrayGet(typeIndex, sub uint32) bool {
 	f.pinned |= maskOf(idx)
 	ref := f.materialize(objElem)
 	f.a.MovRegReg32(ref, ref)
-	f.a.TestSelf(ref, false)
-	f.trapIf(condE, trapNullReference)
+	if !f.guardMode {
+		f.a.TestSelf(ref, false)
+		f.trapIf(condE, trapNullReference)
+	}
 
 	base := f.allocReg(maskOf(ref) | maskOf(idx))
 	f.a.LeaScaled(base, gcCageBaseReg, ref, 2, 0)
@@ -431,8 +441,10 @@ func (f *fn) emitV6DirectArraySet(typeIndex uint32) bool {
 		f.pinned |= maskOf(idx)
 		ref := f.materialize(objElem)
 		f.a.MovRegReg32(ref, ref)
-		f.a.TestSelf(ref, false)
-		f.trapIf(condE, trapNullReference)
+		if !f.guardMode {
+			f.a.TestSelf(ref, false)
+			f.trapIf(condE, trapNullReference)
+		}
 		base := f.allocReg(maskOf(ref) | maskOf(idx))
 		f.a.LeaScaled(base, gcCageBaseReg, ref, 2, 0)
 		f.release(ref)
@@ -455,8 +467,10 @@ func (f *fn) emitV6DirectArraySet(typeIndex uint32) bool {
 		f.pinned |= maskOf(idx)
 		ref := f.materialize(objElem)
 		f.a.MovRegReg32(ref, ref)
-		f.a.TestSelf(ref, false)
-		f.trapIf(condE, trapNullReference)
+		if !f.guardMode {
+			f.a.TestSelf(ref, false)
+			f.trapIf(condE, trapNullReference)
+		}
 		base := f.allocReg(maskOf(ref) | maskOf(idx) | maskOf(val))
 		f.a.LeaScaled(base, gcCageBaseReg, ref, 2, 0)
 		f.release(ref)
@@ -1212,5 +1226,231 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 	f.pushReg(ref, mtI64)
 	f.markTopGCReference()
 	f.stats.peep("gc-v6-ref-cast-direct")
+	return true
+}
+
+// emitV6DirectArrayFill lowers scalar (non-traced, integer) array.fill directly
+// in registers on AMD64 with zero flush and zero Go park.
+func (f *fn) emitV6DirectArrayFill(typeIndex uint32) bool {
+	layout, ok := f.gcTypeLayout(typeIndex, wasm.CompArray)
+	if !ok {
+		return false
+	}
+	sk, ok := gcStorageToV6Storage(layout.ElemLayout.Storage)
+	if !ok || sk == v6types.StorageV128 || sk == v6types.StorageF32 || sk == v6types.StorageF64 {
+		return false
+	}
+	if v6types.IsTracedRef(sk) && !f.v6ArrayElemIsI31(typeIndex) {
+		return false
+	}
+	size := int(v6types.StorageSize(sk))
+	var scale uint8
+	switch size {
+	case 1:
+		scale = 0
+	case 2:
+		scale = 1
+	case 4:
+		scale = 2
+	case 8:
+		scale = 3
+	default:
+		return false
+	}
+
+	// Stack args: arr, d (offset), val, n (count).
+	nElem := f.popValue()
+	valElem := f.popValue()
+	dElem := f.popValue()
+	arrElem := f.popValue()
+
+	nReg := f.materialize(nElem)
+	f.pinned |= maskOf(nReg)
+	valReg := f.materialize(valElem)
+	f.pinned |= maskOf(valReg)
+	dReg := f.materialize(dElem)
+	f.pinned |= maskOf(dReg)
+	arrReg := f.materialize(arrElem)
+	f.pinned |= maskOf(arrReg)
+
+	f.a.MovRegReg32(arrReg, arrReg)
+	if !f.guardMode {
+		f.a.TestSelf(arrReg, false)
+		f.trapIf(condE, trapNullReference)
+	}
+	f.a.MovRegReg32(dReg, dReg)
+	f.a.MovRegReg32(nReg, nReg)
+
+	base := f.allocReg(maskOf(arrReg) | maskOf(dReg) | maskOf(valReg) | maskOf(nReg))
+	f.a.LeaScaled(base, gcCageBaseReg, arrReg, 2, 0)
+	f.pinned &^= maskOf(arrReg)
+	f.release(arrReg)
+
+	// Overflow-safe 64-bit bounds check: uint64(d) + uint64(n) <= len.
+	tmp := f.allocReg(maskOf(base) | maskOf(dReg) | maskOf(valReg) | maskOf(nReg))
+	f.a.MovReg64(tmp, dReg)
+	f.a.Add64(tmp, nReg)
+	lenReg := f.allocReg(maskOf(base) | maskOf(dReg) | maskOf(valReg) | maskOf(nReg) | maskOf(tmp))
+	f.a.Load32(lenReg, base, v6types.ArrayLengthOffset)
+	f.a.Cmp64(tmp, lenReg)
+	f.trapIf(condA, trapBuiltin)
+	f.release(lenReg)
+	f.release(tmp)
+
+	f.a.TestSelf(nReg, true)
+	doneEmpty := f.a.JccPlaceholder(condE)
+
+	f.a.LeaScaled(base, base, dReg, scale, v6types.ArrayPayloadOffset)
+	f.pinned &^= maskOf(dReg)
+	f.release(dReg)
+
+	loopHead := f.a.Len()
+	f.a.StoreIdx(base, RSP, valReg, 0, size)
+	f.a.AluRI(0, base, int32(size), true) // ADD base, size
+	f.a.AluRI(5, nReg, 1, true)           // SUB nReg, 1
+	back := f.a.JccPlaceholder(condNE)
+	f.a.PatchRel32(back, loopHead)
+
+	f.a.PatchRel32(doneEmpty, f.a.Len())
+	f.release(base)
+	f.pinned &^= maskOf(valReg) | maskOf(nReg)
+	f.release(valReg)
+	f.release(nReg)
+	f.stats.peep("gc-v6-array-fill-direct")
+	return true
+}
+
+// emitV6DirectArrayCopy lowers scalar (non-traced, 1/2/4/8-byte) array.copy
+// directly in registers on AMD64 with overlap-safe forward/backward copy.
+func (f *fn) emitV6DirectArrayCopy(dstType, srcType uint32) bool {
+	dstLayout, ok1 := f.gcTypeLayout(dstType, wasm.CompArray)
+	srcLayout, ok2 := f.gcTypeLayout(srcType, wasm.CompArray)
+	if !ok1 || !ok2 {
+		return false
+	}
+	dstSK, ok1 := gcStorageToV6Storage(dstLayout.ElemLayout.Storage)
+	srcSK, ok2 := gcStorageToV6Storage(srcLayout.ElemLayout.Storage)
+	if !ok1 || !ok2 || v6types.IsTracedRef(dstSK) || v6types.IsTracedRef(srcSK) ||
+		dstSK == v6types.StorageV128 || srcSK == v6types.StorageV128 {
+		return false
+	}
+	size := int(v6types.StorageSize(dstSK))
+	if size != int(v6types.StorageSize(srcSK)) {
+		return false
+	}
+	var scale uint8
+	switch size {
+	case 1:
+		scale = 0
+	case 2:
+		scale = 1
+	case 4:
+		scale = 2
+	case 8:
+		scale = 3
+	default:
+		return false
+	}
+
+	// Stack args: dst, d (dstOff), src, s (srcOff), n (count).
+	nElem := f.popValue()
+	sElem := f.popValue()
+	srcElem := f.popValue()
+	dElem := f.popValue()
+	dstElem := f.popValue()
+
+	nReg := f.materialize(nElem)
+	f.pinned |= maskOf(nReg)
+	sReg := f.materialize(sElem)
+	f.pinned |= maskOf(sReg)
+	srcReg := f.materialize(srcElem)
+	f.pinned |= maskOf(srcReg)
+	dReg := f.materialize(dElem)
+	f.pinned |= maskOf(dReg)
+	dstReg := f.materialize(dstElem)
+	f.pinned |= maskOf(dstReg)
+
+	f.a.MovRegReg32(dstReg, dstReg)
+	if !f.guardMode {
+		f.a.TestSelf(dstReg, false)
+		f.trapIf(condE, trapNullReference)
+	}
+	f.a.MovRegReg32(srcReg, srcReg)
+	if !f.guardMode {
+		f.a.TestSelf(srcReg, false)
+		f.trapIf(condE, trapNullReference)
+	}
+	f.a.MovRegReg32(dReg, dReg)
+	f.a.MovRegReg32(sReg, sReg)
+	f.a.MovRegReg32(nReg, nReg)
+
+	f.a.LeaScaled(dstReg, gcCageBaseReg, dstReg, 2, 0)
+	f.a.LeaScaled(srcReg, gcCageBaseReg, srcReg, 2, 0)
+
+	tmp := f.allocReg(maskOf(dstReg) | maskOf(srcReg) | maskOf(dReg) | maskOf(sReg) | maskOf(nReg))
+	lenReg := f.allocReg(maskOf(dstReg) | maskOf(srcReg) | maskOf(dReg) | maskOf(sReg) | maskOf(nReg) | maskOf(tmp))
+	// Check d+n <= dstLen.
+	f.a.MovReg64(tmp, dReg)
+	f.a.Add64(tmp, nReg)
+	f.a.Load32(lenReg, dstReg, v6types.ArrayLengthOffset)
+	f.a.Cmp64(tmp, lenReg)
+	f.trapIf(condA, trapBuiltin)
+
+	// Check s+n <= srcLen.
+	f.a.MovReg64(tmp, sReg)
+	f.a.Add64(tmp, nReg)
+	f.a.Load32(lenReg, srcReg, v6types.ArrayLengthOffset)
+	f.a.Cmp64(tmp, lenReg)
+	f.trapIf(condA, trapBuiltin)
+	f.release(lenReg)
+
+	f.a.TestSelf(nReg, true)
+	doneEmpty := f.a.JccPlaceholder(condE)
+
+	f.a.LeaScaled(dstReg, dstReg, dReg, scale, v6types.ArrayPayloadOffset)
+	f.a.LeaScaled(srcReg, srcReg, sReg, scale, v6types.ArrayPayloadOffset)
+	f.pinned &^= maskOf(dReg) | maskOf(sReg)
+	f.release(dReg)
+	f.release(sReg)
+
+	f.a.Cmp64(dstReg, srcReg)
+	doneSame := f.a.JccPlaceholder(condE)
+	goBackward := f.a.JccPlaceholder(condA)
+
+	// Forward loop.
+	fwdLoop := f.a.Len()
+	f.a.LoadIdx(tmp, srcReg, RSP, 0, size, false, size == 8)
+	f.a.StoreIdx(dstReg, RSP, tmp, 0, size)
+	f.a.AluRI(0, srcReg, int32(size), true)
+	f.a.AluRI(0, dstReg, int32(size), true)
+	f.a.AluRI(5, nReg, 1, true)
+	fwdBack := f.a.JccPlaceholder(condNE)
+	f.a.PatchRel32(fwdBack, fwdLoop)
+	doneFwd := f.a.JmpPlaceholder()
+
+	// Backward loop.
+	f.a.PatchRel32(goBackward, f.a.Len())
+	f.a.LeaScaled(dstReg, dstReg, nReg, scale, 0)
+	f.a.LeaScaled(srcReg, srcReg, nReg, scale, 0)
+	bwdLoop := f.a.Len()
+	f.a.AluRI(5, srcReg, int32(size), true)
+	f.a.AluRI(5, dstReg, int32(size), true)
+	f.a.LoadIdx(tmp, srcReg, RSP, 0, size, false, size == 8)
+	f.a.StoreIdx(dstReg, RSP, tmp, 0, size)
+	f.a.AluRI(5, nReg, 1, true)
+	bwdBack := f.a.JccPlaceholder(condNE)
+	f.a.PatchRel32(bwdBack, bwdLoop)
+
+	end := f.a.Len()
+	f.a.PatchRel32(doneEmpty, end)
+	f.a.PatchRel32(doneSame, end)
+	f.a.PatchRel32(doneFwd, end)
+
+	f.release(tmp)
+	f.pinned &^= maskOf(dstReg) | maskOf(srcReg) | maskOf(nReg)
+	f.release(dstReg)
+	f.release(srcReg)
+	f.release(nReg)
+	f.stats.peep("gc-v6-array-copy-direct")
 	return true
 }

@@ -349,6 +349,9 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 			valueType = wasm.I32
 		}
 		helper := uint32(gcArrayFill)
+		if f.gcV6ABI && f.emitV6DirectArrayFill(typeIndex) {
+			return nil
+		}
 		if !f.gcV6ABI && (f.emitDirectGCArrayFill(typeIndex) || f.emitDynamicGCArrayFill(typeIndex)) {
 			return nil
 		}
@@ -413,6 +416,9 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		}
 		if _, ok := f.stagedArrayType(srcType); !ok {
 			return fmt.Errorf("amd64: array.copy source type %d is unavailable", srcType)
+		}
+		if f.gcV6ABI && f.emitV6DirectArrayCopy(dstType, srcType) {
+			return nil
 		}
 		if !f.gcV6ABI && (f.emitDirectGCArrayCopy(dstType, srcType) || f.emitDynamicGCArrayCopy(dstType, srcType)) {
 			return nil

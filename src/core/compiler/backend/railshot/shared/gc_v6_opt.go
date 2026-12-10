@@ -66,8 +66,9 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 		canSR := hasGC && len(fn.Locals.Runs) > 0
 		canRotate := hasLoop
 		canInlineRec := len(ft.Params) >= 1 && len(ft.Params) <= 2 && len(ft.Results) == 1 && len(body) <= 160 && len(body) >= 10 && hasCall
-		canCSE := hasGC && bytes.IndexByte(body, 0xd1) >= 0
-		if !canSR && !canRotate && !canInlineRec && !canCSE {
+		canCSE := hasGC
+		canInlineLeaf := hasCall && len(body) <= 4096
+		if !canSR && !canRotate && !canInlineRec && !canCSE && !canInlineLeaf {
 			continue
 		}
 
@@ -136,8 +137,32 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 				}
 			}
 		}
+		if canInlineLeaf && bytes.IndexByte(fn.BodyBytes, 0x10) >= 0 {
+			if f2, ok := inlineDirectLeafCallsFunc(m, ft, fn, importedFuncs, importedFuncs+uint32(i), insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+		}
 		if canCSE && bytes.IndexByte(fn.BodyBytes, 0xfb) >= 0 {
-			if f2, ok := cseStructGetNullBranchFunc(m, ft, fn, insts); ok {
+			if bytes.IndexByte(fn.BodyBytes, 0xd1) >= 0 {
+				if f2, ok := cseStructGetNullBranchFunc(m, ft, fn, insts); ok {
+					fn = f2
+					changed = true
+					insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+					if decoded {
+						instsBuf = insts
+					} else {
+						goto commit
+					}
+				}
+			}
+			if f2, ok := cseImmutableStructGetFunc(m, ft, fn, insts); ok {
 				fn = f2
 				changed = true
 			}
@@ -1525,6 +1550,308 @@ func inlineSelfRecursiveOneLevel(ft *wasm.CompType, fn wasm.Func, selfIdx uint32
 		newRuns = append(newRuns, wasm.LocalRun{Count: 1, Type: resCloneType})
 	}
 
+	outFn := fn
+	outFn.Locals.Runs = newRuns
+	outFn.BodyBytes = out
+	return outFn, true
+}
+
+// inlineDirectLeafCallsFunc inlines tiny non-recursive same-module leaf
+// functions (<= 20 instructions, 0 local declarations, no control flow or calls)
+// directly into their callers, eliminating call overhead and exposing cross-call
+// null-check/field-CSE opportunities on both ARM64 and AMD64.
+func inlineDirectLeafCallsFunc(m *wasm.Module, callerFT *wasm.CompType, fn wasm.Func, importedFuncs, selfIdx uint32, insts []srInst) (wasm.Func, bool) {
+	type leafCandidate struct {
+		ft         *wasm.CompType
+		body       []byte
+		insts      []srInst
+		baseLocal  uint32
+		nonNullMsk uint64
+	}
+	var cands map[uint32]*leafCandidate
+	nextLocal := uint32(len(callerFT.Params))
+	for _, r := range fn.Locals.Runs {
+		nextLocal += r.Count
+	}
+	var addedRuns []wasm.LocalRun
+	inlinedCount := 0
+
+	for _, ins := range insts {
+		if ins.op != 0x10 || ins.imm1 == selfIdx || ins.imm1 < importedFuncs {
+			continue
+		}
+		calleeLocalIdx := int(ins.imm1 - importedFuncs)
+		if calleeLocalIdx < 0 || calleeLocalIdx >= len(m.Code) {
+			continue
+		}
+		if cands != nil {
+			if c, seen := cands[ins.imm1]; seen {
+				if c != nil {
+					inlinedCount++
+				}
+				continue
+			}
+		}
+		callee := m.Code[calleeLocalIdx]
+		if len(callee.Locals.Runs) != 0 || len(callee.BodyBytes) == 0 || len(callee.BodyBytes) > 48 {
+			if cands == nil {
+				cands = make(map[uint32]*leafCandidate, 4)
+			}
+			cands[ins.imm1] = nil
+			continue
+		}
+		calleeFT, ok := m.LocalFuncType(calleeLocalIdx)
+		if !ok || len(calleeFT.Params) > 4 || len(calleeFT.Results) > 1 {
+			if cands == nil {
+				cands = make(map[uint32]*leafCandidate, 4)
+			}
+			cands[ins.imm1] = nil
+			continue
+		}
+		cInsts, ok := decodeSRInstsInto(callee.BodyBytes, nil)
+		if !ok || len(cInsts) < 2 || len(cInsts) > 20 || cInsts[len(cInsts)-1].op != 0x0b {
+			if cands == nil {
+				cands = make(map[uint32]*leafCandidate, 4)
+			}
+			cands[ins.imm1] = nil
+			continue
+		}
+		pureLeaf := true
+		for _, ci := range cInsts[:len(cInsts)-1] {
+			switch ci.op {
+			case 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0b,
+				0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+				0x18, 0x19, 0x1f:
+				pureLeaf = false
+			case 0xfb:
+				if ci.sub == 24 || ci.sub == 25 { // br_on_cast / br_on_cast_fail
+					pureLeaf = false
+				}
+			}
+			if !pureLeaf {
+				break
+			}
+		}
+		if cands == nil {
+			cands = make(map[uint32]*leafCandidate, 4)
+		}
+		if !pureLeaf {
+			cands[ins.imm1] = nil
+			continue
+		}
+		base := nextLocal
+		var nnMask uint64
+		for pIdx, pt := range calleeFT.Params {
+			locType := pt
+			if pt.Kind() == wasm.ValRef && !pt.Ref().Nullable() {
+				locType = wasm.RefVal(wasm.Ref(true, pt.Ref().Heap(), pt.Ref().Exact()))
+				if pIdx < 64 {
+					nnMask |= 1 << uint(pIdx)
+				}
+			}
+			addedRuns = append(addedRuns, wasm.LocalRun{Count: 1, Type: locType})
+			nextLocal++
+		}
+		cands[ins.imm1] = &leafCandidate{
+			ft:         calleeFT,
+			body:       callee.BodyBytes,
+			insts:      cInsts[:len(cInsts)-1],
+			baseLocal:  base,
+			nonNullMsk: nnMask,
+		}
+		inlinedCount++
+	}
+	if inlinedCount == 0 {
+		return fn, false
+	}
+
+	out := make([]byte, 0, len(fn.BodyBytes)+inlinedCount*32)
+	for _, ins := range insts {
+		if ins.op == 0x10 {
+			if c := cands[ins.imm1]; c != nil {
+				// Pop arguments into the callee's parameter locals in reverse order.
+				for p := len(c.ft.Params) - 1; p >= 0; p-- {
+					out = append(out, 0x21) // local.set
+					out = appendU32LEB(out, c.baseLocal+uint32(p))
+				}
+				for _, ci := range c.insts {
+					switch ci.op {
+					case 0x20, 0x21, 0x22:
+						out = append(out, ci.op)
+						out = appendU32LEB(out, c.baseLocal+ci.imm1)
+						if (ci.op == 0x20 || ci.op == 0x22) && ci.imm1 < 64 && c.nonNullMsk&(1<<ci.imm1) != 0 {
+							out = append(out, 0xd4) // ref.as_non_null
+						}
+					default:
+						out = append(out, c.body[ci.start:ci.end]...)
+					}
+				}
+				continue
+			}
+		}
+		out = append(out, fn.BodyBytes[ins.start:ins.end]...)
+	}
+
+	newRuns := make([]wasm.LocalRun, 0, len(fn.Locals.Runs)+len(addedRuns))
+	newRuns = append(newRuns, fn.Locals.Runs...)
+	newRuns = append(newRuns, addedRuns...)
+	outFn := fn
+	outFn.Locals.Runs = newRuns
+	outFn.BodyBytes = out
+	return outFn, true
+}
+
+// cseImmutableStructGetFunc eliminates redundant (local.get $x; struct.get $T $f)
+// loads on immutable (const) struct fields when the first load dominates later
+// loads with no intervening write to $x or control-flow join. Tees the first load
+// into a fresh local $tmp and replaces dominated duplicates with local.get $tmp.
+func cseImmutableStructGetFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, insts []srInst) (wasm.Func, bool) {
+	if len(insts) < 6 {
+		return fn, false
+	}
+	nextLocal := uint32(len(ft.Params))
+	for _, r := range fn.Locals.Runs {
+		nextLocal += r.Count
+	}
+
+	type csePlan struct {
+		firstGetIdx int
+		tmpLocal    uint32
+		nonNullRef  bool
+		replaces    []int // index of local.get (followed by struct.get at +1)
+	}
+	var plans []csePlan
+	claimed := make([]bool, len(insts))
+	var addedRuns []wasm.LocalRun
+
+	for i := 0; i+1 < len(insts); i++ {
+		if claimed[i] {
+			continue
+		}
+		g0 := insts[i]
+		s0 := insts[i+1]
+		if g0.op != 0x20 || s0.op != 0xfb || (s0.sub != 2 && s0.sub != 3 && s0.sub != 4) {
+			continue
+		}
+		localIdx := g0.imm1
+		typeIdx := s0.imm1
+		fieldIdx := s0.imm2
+		getSub := s0.sub
+
+		// Verify field is immutable (const) so no intervening struct.set or call can mutate it.
+		st, ok := m.TypeSubType(typeIdx)
+		if !ok || st.Comp.Kind != wasm.CompStruct || int(fieldIdx) >= len(st.Comp.Fields) {
+			continue
+		}
+		field := st.Comp.Fields[fieldIdx]
+		if field.Mut() != wasm.Const {
+			continue
+		}
+		var valType wasm.ValType
+		if field.Storage().Packed() {
+			valType = wasm.I32
+		} else {
+			valType = field.Storage().Val()
+		}
+
+		// Scan forward within the dominated region (depth >= 0, stopping at else at depth 0,
+		// end at depth < 0, loop at depth 0, or any write to localIdx).
+		depth := 0
+		var replaces []int
+		for j := i + 2; j < len(insts); j++ {
+			ins := insts[j]
+			if ins.op == 0x02 || ins.op == 0x04 || ins.op == 0x1f {
+				depth++
+				continue
+			}
+			if ins.op == 0x03 {
+				// Entering a loop could be re-entered from a backedge that modified localIdx;
+				// only safe if localIdx is never written inside the loop, so conservatively stop.
+				break
+			}
+			if ins.op == 0x05 {
+				if depth == 0 {
+					break
+				}
+				continue
+			}
+			if ins.op == 0x0b {
+				if depth == 0 {
+					break
+				}
+				depth--
+				continue
+			}
+			if (ins.op == 0x21 || ins.op == 0x22) && ins.imm1 == localIdx {
+				break
+			}
+			if j+1 < len(insts) && !claimed[j] &&
+				ins.op == 0x20 && ins.imm1 == localIdx &&
+				insts[j+1].op == 0xfb && insts[j+1].sub == getSub &&
+				insts[j+1].imm1 == typeIdx && insts[j+1].imm2 == fieldIdx {
+				replaces = append(replaces, j)
+				j++ // skip paired struct.get
+			}
+		}
+		if len(replaces) == 0 || nextLocal >= 12 {
+			continue
+		}
+		tmpLocal := nextLocal
+		nextLocal++
+		locType := valType
+		nonNull := false
+		if valType.Kind() == wasm.ValRef && !valType.Ref().Nullable() {
+			locType = wasm.RefVal(wasm.Ref(true, valType.Ref().Heap(), valType.Ref().Exact()))
+			nonNull = true
+		}
+		addedRuns = append(addedRuns, wasm.LocalRun{Count: 1, Type: locType})
+		claimed[i] = true
+		claimed[i+1] = true
+		for _, r := range replaces {
+			claimed[r] = true
+			claimed[r+1] = true
+		}
+		plans = append(plans, csePlan{
+			firstGetIdx: i + 1,
+			tmpLocal:    tmpLocal,
+			nonNullRef:  nonNull,
+			replaces:    replaces,
+		})
+	}
+	if len(plans) == 0 {
+		return fn, false
+	}
+
+	teeAt := make(map[int]uint32, len(plans))
+	repAt := make(map[int]csePlan, len(plans)*2)
+	for _, p := range plans {
+		teeAt[p.firstGetIdx] = p.tmpLocal
+		for _, r := range p.replaces {
+			repAt[r] = p
+		}
+	}
+
+	out := make([]byte, 0, len(fn.BodyBytes)+len(plans)*4)
+	for i := 0; i < len(insts); i++ {
+		if p, ok := repAt[i]; ok {
+			out = append(out, 0x20) // local.get tmpLocal
+			out = appendU32LEB(out, p.tmpLocal)
+			if p.nonNullRef {
+				out = append(out, 0xd4) // ref.as_non_null
+			}
+			i++ // skip paired struct.get
+			continue
+		}
+		out = append(out, fn.BodyBytes[insts[i].start:insts[i].end]...)
+		if tmp, ok := teeAt[i]; ok {
+			out = append(out, 0x22) // local.tee tmpLocal
+			out = appendU32LEB(out, tmp)
+		}
+	}
+
+	newRuns := make([]wasm.LocalRun, 0, len(fn.Locals.Runs)+len(addedRuns))
+	newRuns = append(newRuns, fn.Locals.Runs...)
+	newRuns = append(newRuns, addedRuns...)
 	outFn := fn
 	outFn.Locals.Runs = newRuns
 	outFn.BodyBytes = out

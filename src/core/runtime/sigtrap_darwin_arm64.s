@@ -91,6 +91,29 @@ next:
 	SUB	$1, R11
 	CBNZ	R11, scan
 
+	// Check v6 WasmGC 64 KiB null guard page: [cageBase, cageBase + 65536).
+	// Require saved X19 (gcCageBaseReg) == cageBase and active linMem in X26.
+	MOVD	$·gcGuardRegions(SB), R10
+	MOVD	$64, R11
+gcscan:
+	LDAR	(R10), R9               // acquire cageBase publication
+	CBZ	R9, gcnext
+	SUB	R9, R8, R12             // R12 = faultAddr - cageBase
+	CMP	$65536, R12
+	BHS	gcnext                  // outside [0, 64 KiB) null guard page
+	MOVD	48(R2), R14             // ucontext.uc_mcontext
+	MOVD	168(R14), R13           // saved X19 (gcCageBaseReg: 16 + 19*8)
+	CMP	R9, R13
+	BNE	gcnext                  // not Wasm JIT executing against this cage
+	MOVD	224(R14), R26           // saved X26 (primary linMem)
+	CBZ	R26, chain
+	MOVW	$16, R13                // TrapNullReference
+	B	settrap
+gcnext:
+	ADD	$8, R10
+	SUB	$1, R11
+	CBNZ	R11, gcscan
+
 chain:
 	// SIGBUS is 10 and SIGSEGV is 11 on Darwin. Preserve R0/R1/R2 so the old
 	// SA_SIGINFO handler receives the original signal arguments.

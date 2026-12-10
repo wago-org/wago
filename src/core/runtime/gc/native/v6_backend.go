@@ -17,6 +17,7 @@ import (
 	v6gc "github.com/wago-org/wago/internal/gc"
 	"github.com/wago-org/wago/internal/gc/cage"
 	v6types "github.com/wago-org/wago/internal/gc/types"
+	wruntime "github.com/wago-org/wago/src/core/runtime"
 )
 
 // v6State bridges src/core/runtime/gc/native.Collector onto the clean-slate v6
@@ -88,6 +89,7 @@ func newV6Collector(config Config, types []TypeDesc) (*Collector, error) {
 	if err != nil {
 		return nil, err
 	}
+	_ = wruntime.RegisterGCGuardCage(eng.Cage.Base())
 	st, err := eng.NewStore(v6cfg)
 	if err != nil {
 		_ = eng.Close()
@@ -230,6 +232,7 @@ func (c *Collector) v6Close() {
 	if c.v6 == nil {
 		return
 	}
+	wruntime.UnregisterGCGuardCage(c.v6.engine.Cage.Base())
 	c.v6.store.Close()
 	_ = c.v6.engine.Close()
 	c.v6 = nil

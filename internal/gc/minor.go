@@ -9,6 +9,7 @@ package gc
 
 import (
 	"math/bits"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -169,11 +170,15 @@ func (s *Store) minorGC() {
 
 	// 2. Cheney scan all newly promoted pointer-bearing objects (zero closures,
 	// inlined fast path for small structs <= 256B with no PtrBitmapExt).
+	// On large high-survival DREDGE nurseries (>= 256 promoted roots, !cycleActive),
+	// parallelize Cheney copying across Engine helpers with atomic forwarding CAS.
 	reg := s.Engine.Registry
 	if s.cycleActive {
 		for i := 0; i < len(s.promoQueue); i++ {
 			s.visitObjectRefSlots(s.promoQueue[i], s.minorEvacSlotCycleActive)
 		}
+	} else if s.cfg.Mode == ModeDredge && len(s.promoQueue) >= 256 && s.Engine.Config.WorkerCount > 1 {
+		s.parallelCheneyPromoteLocked()
 	} else {
 		for i := 0; i < len(s.promoQueue); i++ {
 			objAddr := s.promoQueue[i]
@@ -794,4 +799,178 @@ func (s *Store) visitObjectRefSlotsInRange(objAddr, rangeStart, rangeEnd uintptr
 			ext &= ext - 1
 		}
 	}
+}
+
+// parallelCheneyPromoteLocked evacuates surviving nursery subgraphs in parallel
+// across Engine workers using atomic CAS forwarding on the 4-byte nursery object
+// header and per-worker exclusive tenured promotion blocks.
+// Caller holds s.mu and !s.cycleActive.
+func (s *Store) parallelCheneyPromoteLocked() {
+	nRoots := len(s.promoQueue)
+	budget := s.Engine.storeParallelBudget()
+	workers := nRoots / 64
+	if workers > budget {
+		workers = budget
+	}
+	if workers < 2 {
+		workers = 2
+	}
+
+	c := s.Engine.Cage
+	reg := s.Engine.Registry
+	var blkMu sync.Mutex
+	var nextIdx atomic.Int64
+	var totalPromoted atomic.Uint64
+
+	type promoBuf struct {
+		blk *cage.BlockHeader
+		cur uintptr
+		lim uintptr
+	}
+	allocBuf := func(pb *promoBuf, size uint32, ptrFree bool) (uintptr, *cage.BlockHeader) {
+		size = types.Align8(size)
+		if pb.cur+uintptr(size) <= pb.lim {
+			addr := pb.cur
+			pb.cur += uintptr(size)
+			return addr, pb.blk
+		}
+		kind := cage.ChunkTenured
+		if ptrFree {
+			kind = cage.ChunkTenuredNoPtr
+		}
+		blkMu.Lock()
+		blk, err := s.allocBlockFromWarmOrCage(s.currentCycle, kind)
+		if err == nil {
+			if ptrFree {
+				s.tenuredNoPtrBlocks = append(s.tenuredNoPtrBlocks, blk)
+			} else {
+				s.tenuredBlocks = append(s.tenuredBlocks, blk)
+			}
+		}
+		blkMu.Unlock()
+		if err != nil {
+			panic(err)
+		}
+		start := cage.BlockPayloadStart(blk)
+		pb.blk = blk
+		pb.cur = start + uintptr(size)
+		pb.lim = cage.BlockEnd(blk)
+		return start, blk
+	}
+
+	s.Engine.runParallel(workers, nil, func(_, _ int) {
+		var ptrBuf, noPtrBuf promoBuf
+		localQueue := make([]uintptr, 0, 256)
+		var localBytes uint64
+
+		evacSlot := func(slot *types.WasmRef) {
+			r := *slot
+			if !types.IsHeapRef(r) {
+				return
+			}
+			addr := c.RefToAddr(r)
+			if cage.EntryKind(c.LookupAddr(addr)) != cage.ChunkNursery {
+				return
+			}
+			hdrPtr := (*uint32)(cage.Ptr(addr))
+			hdr := atomic.LoadUint32(hdrPtr)
+			if types.IsForwarded(hdr) {
+				*slot = types.ForwardedRef(hdr)
+				return
+			}
+			desc := reg.Lookup(types.HeaderTypeID(hdr))
+			var length uint32
+			if desc.IsArray() {
+				length = *(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset))
+			}
+			size := types.Align8(desc.ObjectSize(length))
+			ptrFree := desc.IsPointerFree()
+
+			pb := &ptrBuf
+			if ptrFree {
+				pb = &noPtrBuf
+			}
+			dstAddr, dstBlk := allocBuf(pb, size, ptrFree)
+
+			// Write live header word directly and copy only bytes [4..size),
+			// avoiding any non-atomic read of bytes 0..3 that race with CAS.
+			*(*uint32)(cage.Ptr(dstAddr)) = hdr
+			if size > 4 {
+				copy(
+					unsafe.Slice((*byte)(cage.Ptr(dstAddr+4)), size-4),
+					unsafe.Slice((*byte)(cage.Ptr(addr+4)), size-4),
+				)
+			}
+			newRef := c.AddrToRef(dstAddr)
+			if !atomic.CompareAndSwapUint32(hdrPtr, hdr, types.MakeForwardedHeader(newRef)) {
+				// Another worker won forwarding; rewind our private bump cursor.
+				pb.cur -= uintptr(size)
+				winnerHdr := atomic.LoadUint32(hdrPtr)
+				*slot = types.ForwardedRef(winnerHdr)
+				return
+			}
+
+			// We won forwarding: mark AllocBit + LineMarks on our exclusively owned block.
+			dstOff := dstAddr - uintptr(unsafe.Pointer(dstBlk))
+			dstBlk.SetAllocBitExclusive(dstOff)
+			if (dstOff&(cage.LineSize-1))+uintptr(size) <= cage.LineSize {
+				l := uint32((dstOff - cage.BlockHeaderSize) >> cage.LineShift)
+				w := l >> 6
+				b := uint64(1) << (l & 63)
+				if dstBlk.LineMarks[w]&b == 0 {
+					dstBlk.LineMarks[w] |= b
+					dstBlk.OccupiedLines++
+				}
+			} else {
+				firstLine := uint32((dstOff - cage.BlockHeaderSize) >> cage.LineShift)
+				lastLine := uint32((dstOff + uintptr(size) - 1 - cage.BlockHeaderSize) >> cage.LineShift)
+				for l := firstLine; l <= lastLine && l < cage.LinesPerBlock; l++ {
+					if !dstBlk.IsLineMarked(l) {
+						dstBlk.SetLineMarked(l)
+						dstBlk.OccupiedLines++
+					}
+				}
+			}
+			*slot = newRef
+			localBytes += uint64(size)
+			if !ptrFree {
+				localQueue = append(localQueue, dstAddr)
+			}
+		}
+
+		scanObj := func(objAddr uintptr) {
+			hdr := *(*uint32)(cage.Ptr(objAddr))
+			desc := reg.Lookup(types.HeaderTypeID(hdr))
+			if desc != nil && !desc.IsArray() && desc.PtrBitmapExt == nil {
+				for bm := desc.PtrBitmap; bm != 0; bm &= bm - 1 {
+					bit := bits.TrailingZeros64(bm)
+					slot := (*types.WasmRef)(cage.Ptr(objAddr + uintptr(bit)*4))
+					evacSlot(slot)
+				}
+			} else {
+				s.visitObjectRefSlots(objAddr, evacSlot)
+			}
+		}
+
+		for {
+			end := int(nextIdx.Add(64))
+			start := end - 64
+			if start >= nRoots {
+				break
+			}
+			if end > nRoots {
+				end = nRoots
+			}
+			for i := start; i < end; i++ {
+				scanObj(s.promoQueue[i])
+			}
+			for head := 0; head < len(localQueue); head++ {
+				scanObj(localQueue[head])
+			}
+			localQueue = localQueue[:0]
+		}
+		totalPromoted.Add(localBytes)
+	})
+
+	s.tenuredLiveBytes += totalPromoted.Load()
 }

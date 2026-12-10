@@ -1190,10 +1190,7 @@ func (f *fn) v6TryEmitStructGetDirect(typeIndex, fieldIndex, sub uint32, resultT
 			return true
 		}
 		ref := f.materialize(f.popValue())
-		if !f.v6IsLocalNonNull(localIdx) {
-			f.trapIfZero(ref, true, true, trapNullReference)
-			f.v6MarkLocalNullChecked(localIdx)
-		}
+		f.v6EmitNullCheck(ref, localIdx, off)
 		baseReg := X16
 		if x15Free && localIdx >= 0 && ref != X15 {
 			baseReg = X15
@@ -1275,10 +1272,7 @@ func (f *fn) v6TryEmitStructGetDirect(typeIndex, fieldIndex, sub uint32, resultT
 			dstReg = srcReg
 		}
 	}
-	if !f.v6IsLocalNonNull(localIdx) {
-		f.trapIfZero(srcReg, true, true, trapNullReference)
-		f.v6MarkLocalNullChecked(localIdx)
-	}
+	f.v6EmitNullCheck(srcReg, localIdx, off)
 	baseReg := X16
 	if x15Free && localIdx >= 0 && srcReg != X15 && dstReg != X15 {
 		baseReg = X15
@@ -1344,10 +1338,7 @@ func (f *fn) v6TryEmitStructSetDirect(typeIndex, fieldIndex uint32) bool {
 		fval := f.materializeF(f.popValue())
 		refLocal := f.v6TopLocalIdx()
 		ref := f.materialize(f.popValue())
-		if !f.v6IsLocalNonNull(refLocal) {
-			f.trapIfZero(ref, true, true, trapNullReference)
-			f.v6MarkLocalNullChecked(refLocal)
-		}
+		f.v6EmitNullCheck(ref, refLocal, off)
 		f.a.AddShifted(X16, gcCageBaseReg, ref, 2, false)
 		f.a.FStoreDisp(X16, int32(off), fval, sk == v6types.StorageF64)
 		f.releaseF(fval)
@@ -1375,10 +1366,7 @@ func (f *fn) v6TryEmitStructSetDirect(typeIndex, fieldIndex uint32) bool {
 		if valOwned {
 			f.pinned = f.pinned.remove(val)
 		}
-		if !f.v6IsLocalNonNull(refLocal) {
-			f.trapIfZero(ref, true, true, trapNullReference)
-			f.v6MarkLocalNullChecked(refLocal)
-		}
+		f.v6EmitNullCheck(ref, refLocal, off)
 		baseReg = X16
 		if x15Free && refLocal >= 0 && ref != X15 && val != X15 {
 			baseReg = X15
@@ -1419,6 +1407,19 @@ func (f *fn) v6MarkLocalNullChecked(localIdx int) {
 	}
 }
 
+// v6EmitNullCheck emits an explicit null trap unless localIdx is already proven
+// non-null or hardware guard-page null checks cover access offset off (< 64 KiB,
+// Section 4.3 Primitive 3). Always marks localIdx non-null for subsequent uses.
+func (f *fn) v6EmitNullCheck(ref Reg, refLocal int, off uint32) {
+	if f.v6IsLocalNonNull(refLocal) {
+		return
+	}
+	if !f.guardMode || off >= 65536 {
+		f.trapIfZero(ref, true, true, trapNullReference)
+	}
+	f.v6MarkLocalNullChecked(refLocal)
+}
+
 // v6CondNonNullLocal returns the local index proven non-null when cond
 // evaluates to wantTrue:
 //   - wantTrue == true:  i32.eqz(ref.is_null(local.get X)) => X != null in then
@@ -1457,10 +1458,7 @@ func (f *fn) v6TryEmitArrayLenDirect() bool {
 	}
 	refLocal := f.v6TopLocalIdx()
 	ref := f.materialize(f.popValue())
-	if !f.v6IsLocalNonNull(refLocal) {
-		f.trapIfZero(ref, true, true, trapNullReference)
-		f.v6MarkLocalNullChecked(refLocal)
-	}
+	f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
 	f.a.AddShifted(X16, gcCageBaseReg, ref, 2, false)
 	f.ld32(ref, X16, v6types.ArrayLengthOffset)
 	f.pushReg(ref, mtI32).st.setValueFacts(factUpper32Zero)
@@ -1545,10 +1543,7 @@ func (f *fn) v6TryEmitArrayGetDirect(typeIndex, sub uint32, resultType wasm.ValT
 		}
 		refLocal := f.v6TopLocalIdx()
 		ref := f.materialize(f.popValue())
-		if !f.v6IsLocalNonNull(refLocal) {
-			f.trapIfZero(ref, true, true, trapNullReference)
-			f.v6MarkLocalNullChecked(refLocal)
-		}
+		f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
 		f.a.AddShifted(X16, gcCageBaseReg, ref, 2, false)
 		f.ld32(X17, X16, v6types.ArrayLengthOffset)
 		f.cmpRR(idx, X17, false)
@@ -1631,10 +1626,7 @@ func (f *fn) v6TryEmitArrayGetDirect(typeIndex, sub uint32, resultType wasm.ValT
 	if idxOwned {
 		f.pinned = f.pinned.remove(idx)
 	}
-	if !f.v6IsLocalNonNull(refLocal) {
-		f.trapIfZero(ref, true, true, trapNullReference)
-		f.v6MarkLocalNullChecked(refLocal)
-	}
+	f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
 	// 1-instruction 64-bit cage decode: X16 = CAGE_BASE + (ref << 2)
 	f.a.AddShifted(X16, gcCageBaseReg, ref, 2, false)
 	// Bounds check: uint32(idx) < uint32(len)
@@ -1759,10 +1751,7 @@ func (f *fn) v6TryEmitArraySetDirect(typeIndex uint32) bool {
 		}
 		refLocal := f.v6TopLocalIdx()
 		ref := f.materialize(f.popValue())
-		if !f.v6IsLocalNonNull(refLocal) {
-			f.trapIfZero(ref, true, true, trapNullReference)
-			f.v6MarkLocalNullChecked(refLocal)
-		}
+		f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
 		f.a.AddShifted(X16, gcCageBaseReg, ref, 2, false)
 		f.ld32(X17, X16, v6types.ArrayLengthOffset)
 		f.cmpRR(idx, X17, false)
@@ -1840,10 +1829,7 @@ func (f *fn) v6TryEmitArraySetDirect(typeIndex uint32) bool {
 	if idxOwned {
 		f.pinned = f.pinned.remove(idx)
 	}
-	if !f.v6IsLocalNonNull(refLocal) {
-		f.trapIfZero(ref, true, true, trapNullReference)
-		f.v6MarkLocalNullChecked(refLocal)
-	}
+	f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
 	f.a.AddShifted(X16, gcCageBaseReg, ref, 2, false)
 	f.ld32(X17, X16, v6types.ArrayLengthOffset)
 	f.cmpRR(idx, X17, false)

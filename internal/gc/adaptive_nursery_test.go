@@ -10,6 +10,10 @@ package gc
 import (
 	"testing"
 	"time"
+
+	"github.com/wago-org/wago/internal/gc/cage"
+	"github.com/wago-org/wago/internal/gc/roots"
+	"github.com/wago-org/wago/internal/gc/types"
 )
 
 func TestDredgeAdaptiveNurseryGrowsAndShrinks(t *testing.T) {
@@ -95,4 +99,97 @@ func TestExplicitNurseryDoesNotAdaptivelyGrow(t *testing.T) {
 	if s.cfg.NurseryBlocks != 64 {
 		t.Fatalf("explicit NurseryBlocks changed to %d, want fixed 64", s.cfg.NurseryBlocks)
 	}
+}
+
+func TestDredgeParallelMinorGCPromotion(t *testing.T) {
+	cfg := Config{
+		Mode:               ModeDredge,
+		WorkerCount:        4,
+		NurseryBytes:       4 << 20, // 4 MiB nursery
+		VerifyAfterCollect: true,
+	}
+	eng, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	wt := registerWorkloadTypes(t, eng.Registry)
+	s, err := eng.NewStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Build 512 rooted subtrees (4,096 live nursery objects) with shared DAG
+	// edges to exercise atomic CAS forwarding contention across 4 workers.
+	s.EnterRunning()
+	offID := wt.nodeType.Fields[0].Offset
+	offNext := wt.nodeType.Fields[1].Offset
+	offAux := wt.nodeType.Fields[2].Offset
+
+	setID := func(r types.WasmRef, v int32) {
+		*(*int32)(cage.Ptr(s.Engine.Cage.RefToAddr(r) + uintptr(offID))) = v
+	}
+	getID := func(r types.WasmRef) int32 {
+		return *(*int32)(cage.Ptr(s.Engine.Cage.RefToAddr(r) + uintptr(offID)))
+	}
+
+	rootHandles := make([]roots.RootHandle, 512)
+	sharedLeaf, err := s.AllocStruct(wt.nodeType.ID)
+	if err != nil {
+		s.LeaveRunning()
+		t.Fatal(err)
+	}
+	setID(sharedLeaf, 999)
+	for i := range rootHandles {
+		head, err := s.AllocStruct(wt.nodeType.ID)
+		if err != nil {
+			s.LeaveRunning()
+			t.Fatal(err)
+		}
+		setID(head, int32(i))
+		cur := head
+		for d := 0; d < 7; d++ {
+			nxt, err := s.AllocStruct(wt.nodeType.ID)
+			if err != nil {
+				s.LeaveRunning()
+				t.Fatal(err)
+			}
+			setID(nxt, int32(i*10+d+1))
+			_ = s.StructSetRef(nxt, offAux, sharedLeaf)
+			_ = s.StructSetRef(cur, offNext, nxt)
+			cur = nxt
+		}
+		rootHandles[i] = s.PushRoot(head)
+	}
+
+	// Trigger Minor GC -> len(promoQueue) == 512 >= 256 -> parallel Cheney promotion!
+	s.minorGC()
+
+	// Verify every single chain and shared leaf survived intact with exact values.
+	for i, h := range rootHandles {
+		cur, ok := s.RootTable.Get(h)
+		if !ok {
+			s.LeaveRunning()
+			t.Fatalf("root %d missing", i)
+		}
+		if got := getID(cur); got != int32(i) {
+			s.LeaveRunning()
+			t.Fatalf("root %d id = %d, want %d", i, got, i)
+		}
+		for d := 0; d < 7; d++ {
+			cur, _ = s.StructGetRef(cur, offNext)
+			if got := getID(cur); got != int32(i*10+d+1) {
+				s.LeaveRunning()
+				t.Fatalf("root %d depth %d id = %d, want %d", i, d, got, i*10+d+1)
+			}
+			leaf, _ := s.StructGetRef(cur, offAux)
+			if got := getID(leaf); got != 999 {
+				s.LeaveRunning()
+				t.Fatalf("shared leaf id = %d, want 999", got)
+			}
+		}
+	}
+	s.LeaveRunning()
 }

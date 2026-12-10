@@ -2960,9 +2960,18 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		if f.tracksGCFrameRoots() {
 			gcRoots = f.gcRootFlags(roots)
 		}
+		var preservedArgRegs [8]Reg
+		pCount := len(ft.Params)
+		canForwardArgs := v6RegCall && pCount > 0 && pCount <= len(preservedArgRegs) && len(roots) >= pCount
 		for i, id := range roots {
 			root := f.s.node(id)
 			types[i] = rootMachineType(root)
+			if canForwardArgs && i >= len(roots)-pCount {
+				if root.elemKind() == ekValue && root.st.kind == stLocalReg &&
+					hostCallPreservedGP.has(root.st.reg) && (root.st.typ == mtI32 || root.st.typ == mtI64) {
+					preservedArgRegs[i-(len(roots)-pCount)] = root.st.reg
+				}
+			}
 		}
 		f.pinned = f.pinned.add(code).add(home)
 		f.flush()
@@ -2974,6 +2983,21 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		f.release(ref)
 		f.release(home)
 		f.release(kind)
+		// Forward preserved-register args directly on the internal call_ref fast
+		// path to avoid a store-to-load stall against the stack slot just written
+		// by f.flush() (needed only on the cold cross-instance wrapper path).
+		if canForwardArgs {
+			flushedRoots := f.rootsBottomToTop()
+			if len(flushedRoots) >= pCount {
+				for i := 0; i < pCount; i++ {
+					if reg := preservedArgRegs[i]; reg != regNone && reg != code {
+						n := f.s.node(flushedRoots[len(flushedRoots)-pCount+i])
+						n.st.kind = stLocalReg
+						n.st.reg = reg
+					}
+				}
+			}
+		}
 		var returnOffset uint32
 		if (sigFitsRegABI(ft) && sigIsIntOnly(ft)) || (v6RegCall && sigIsV6GPOnly(ft)) {
 			returnOffset = f.emitRegisterCallVia(ft, -1, false, -1, code)
