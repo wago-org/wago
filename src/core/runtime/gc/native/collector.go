@@ -27,15 +27,13 @@ const (
 	// ProfileImmixGT selects the v6 IMMIX-GT concurrent collector: Engine worker
 	// pool, concurrent Green-Tea SIMD SATB marking, budgeted evacuation.
 	ProfileImmixGT
-	// ProfileSTW selects the v6 Layer-1 STW reference collector (oracle).
-	ProfileSTW
-	// ProfileBumpOnly selects the v6 Layer-0 bump-only stub.
-	ProfileBumpOnly
+	// ProfileBump selects the v6 bump-only allocator (no collection).
+	ProfileBump
 )
 
 // IsV6Profile reports whether p selects one of the v6 cage-based collectors.
 func (p Profile) IsV6Profile() bool {
-	return p == ProfileEpoch || p == ProfileImmixGT || p == ProfileSTW || p == ProfileBumpOnly
+	return p == ProfileEpoch || p == ProfileImmixGT || p == ProfileBump
 }
 
 // AllocatorKind selects the heap allocator family after Config normalization.

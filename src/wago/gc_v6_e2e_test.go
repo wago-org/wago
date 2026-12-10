@@ -13,8 +13,8 @@ import (
 )
 
 // TestV6CollectorsEndToEndAndResetEpoch verifies real WasmGC execution on
-// GCProfileEpoch, GCProfileImmixGT, and GCProfileSTW, including struct
-// allocation/mutation, array access, CollectGC(), and opt-in ResetEpoch().
+// GCProfileEpoch and GCProfileImmixGT, including struct allocation/mutation,
+// array access, CollectGC(), and opt-in ResetEpoch().
 func TestV6CollectorsEndToEndAndResetEpoch(t *testing.T) {
 	// WasmGC module:
 	// (type $node (struct (field (mut i32)) (field (mut (ref null $node)))))
@@ -35,7 +35,6 @@ func TestV6CollectorsEndToEndAndResetEpoch(t *testing.T) {
 	}{
 		{"EPOCH", GCProfileEpoch},
 		{"IMMIX-GT", GCProfileImmixGT},
-		{"STW", GCProfileSTW},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inst, err := Instantiate(compiled, InstantiateOptions{

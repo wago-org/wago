@@ -42,8 +42,7 @@ const (
 	GCProfileTiny                 = gc.ProfileTiny
 	GCProfileEpoch                = gc.ProfileEpoch
 	GCProfileImmixGT              = gc.ProfileImmixGT
-	GCProfileSTW                  = gc.ProfileSTW
-	GCProfileBumpOnly             = gc.ProfileBumpOnly
+	GCProfileBump                 = gc.ProfileBump
 	GCRuntimeGenerational         = gc.RuntimeGenerational
 	GCRuntimeIncrementalMarkSweep = gc.RuntimeIncrementalMarkSweep
 )

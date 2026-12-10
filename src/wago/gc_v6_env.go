@@ -23,10 +23,8 @@ func envGCProfileOverride() (gc.Profile, bool) {
 		return gc.ProfileEpoch, true
 	case "immix-gt", "immixgt":
 		return gc.ProfileImmixGT, true
-	case "stw":
-		return gc.ProfileSTW, true
-	case "bump-only", "bumponly":
-		return gc.ProfileBumpOnly, true
+	case "bump":
+		return gc.ProfileBump, true
 	default:
 		return gc.ProfileThroughput, false
 	}

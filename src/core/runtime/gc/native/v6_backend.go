@@ -37,9 +37,7 @@ func v6ModeForProfile(p Profile) v6gc.CollectorMode {
 	switch p {
 	case ProfileImmixGT:
 		return v6gc.ModeImmixGT
-	case ProfileSTW:
-		return v6gc.ModeSTW
-	case ProfileBumpOnly:
+	case ProfileBump:
 		return v6gc.ModeBumpOnly
 	default:
 		return v6gc.ModeEpoch
