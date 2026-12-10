@@ -117,8 +117,9 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 			// boundary. Let that condition use the native-word forwarding proof;
 			// the proof is still cleared after lowering this opcode. Any emitted
 			// branch, call, frame store, or carrier write invalidates it first.
-			if op != 0x04 {
-				f.frameForwardEnd = 0
+			keepForConsumer := op == 0x04 || op == 0x0f || (op == 0x0b && len(f.ctrl) == 1)
+			if !keepForConsumer {
+				f.clearFrameForward()
 				f.fpFrameForwardEnd = 0
 			}
 			f.frameForwardLocalLive = false
@@ -168,7 +169,8 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 		}
 		f.wideReciprocalActive = false
 		if !frameForwardSafe {
-			f.frameForwardEnd, f.fpFrameForwardEnd, f.wideReciprocalEnd = 0, 0, 0
+			f.clearFrameForward()
+			f.fpFrameForwardEnd, f.wideReciprocalEnd = 0, 0
 		}
 		if profileEnabled && f.stats != nil && f.stats.RecordSources {
 			f.switchProfileOrigin(previous)

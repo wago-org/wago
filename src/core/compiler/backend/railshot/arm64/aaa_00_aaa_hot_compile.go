@@ -661,12 +661,33 @@ func (f *fn) elideRegisterOnlyFrame() bool {
 	return true
 }
 
+var errSmallFrameOverflow = errors.New("arm64: small frame slot overflow")
+
 func (f *fn) patchFrameAdjusts() error {
 	size := f.frameSize()
 	if err := f.validateFrameSize(size); err != nil {
 		return err
 	}
 	addSites := append(f.tailFrameSites, f.addRspAt)
+	if f.smallFrameSlot {
+		if size > 4095 {
+			return errSmallFrameOverflow
+		}
+		const nop = 0xD503201F
+		if size == 0 {
+			f.a.PatchU32(f.subRspAt, nop)
+			for _, at := range addSites {
+				f.a.PatchU32(at, nop)
+			}
+		} else {
+			f.a.PatchU32(f.subRspAt, 0xD10003FF|uint32(size)<<10) // SUB SP,SP,#size
+			for _, at := range addSites {
+				f.a.PatchU32(at, 0x910003FF|uint32(size)<<10) // ADD SP,SP,#size
+			}
+			f.stats.peep("small-frame-adjust")
+		}
+		return nil
+	}
 	if diagnosticsEnabled && f.stats != nil {
 		sites := len(addSites) + 1
 		f.stats.NativeSize.FrameAdjustmentBytes += 12 * sites
@@ -919,7 +940,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		defer releaseSerialCompileScratch(owner)
 		sc := owner.prepare(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints, immutableTable)
-		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals)
+		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 		sc.mappedOperands = mapOperands
 		releaseStack := sc.mappedOperands
 		if releaseStack {
@@ -1792,7 +1813,24 @@ func compileFunc(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, funcIdx i
 		gcFrameRoots.AdapterReturnOffset = 0
 	}
 	sc.asm.ReserveBranch19 = false
+	sc.forceLargeFrame = false
 	code, relocs, internalOff, err = compileFuncAttempt(m, gcTypeLayouts, funcIdx, hostAdapter, guardMode, boundsFacts, interruptible, modGlobals, hints, immutableTable, importBindings, syncHostCalls, syncHostSlots, gcTypeSubtypingRefTest, gcStructHelpers, gcArrayHelpers, gcFrameRoots, customInstructions, stats, true, inlineTargets, calleeHints, policy, sc)
+	if errors.Is(err, errSmallFrameOverflow) {
+		sc.forceLargeFrame = true
+		defer func() { sc.forceLargeFrame = false }()
+		if stats != nil {
+			*stats = CodegenStats{FuncIdx: stats.FuncIdx, Name: stats.Name,
+				RecordSources: stats.RecordSources, FunctionAttempts: stats.FunctionAttempts + 1}
+		}
+		if gcFrameRoots != nil && gcFrameRoots.Candidate {
+			gcFrameRoots.Exact = true
+			gcFrameRoots.ResetSafepoints()
+			gcFrameRoots.ResetCallsites()
+			gcFrameRoots.FrameBytes = 0
+			gcFrameRoots.AdapterReturnOffset = 0
+		}
+		code, relocs, internalOff, err = compileFuncAttempt(m, gcTypeLayouts, funcIdx, hostAdapter, guardMode, boundsFacts, interruptible, modGlobals, hints, immutableTable, importBindings, syncHostCalls, syncHostSlots, gcTypeSubtypingRefTest, gcStructHelpers, gcArrayHelpers, gcFrameRoots, customInstructions, stats, true, inlineTargets, calleeHints, policy, sc)
+	}
 	if errors.Is(err, errIndexedReuseTarget) {
 		// An omitted X16 address computation turned out to be a branch target.
 		// Recompile once without indexed-base reuse; keep it off for any
@@ -2263,21 +2301,38 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 			gpPool = append(gpPool, X14)
 		}
 	}
-	if f.calleeSavedABI && !hasCall && f.calleeSavedGPMask != 0 {
-		// Leaf functions prefer caller-saved GP pins first so they avoid saving
-		// and restoring callee-saved X19..X23 in their prologue/epilogue.
+	if f.calleeSavedABI && f.calleeSavedGPMask != 0 {
 		var reordered [32]Reg
 		rn := 0
-		for _, r := range gpPool {
-			if !f.calleeSavedGPMask.has(r) {
-				reordered[rn] = r
-				rn++
+		if hasCall {
+			// Calling functions put all callee-saved GP regs (including X24/X25/X27
+			// when available) first so calling loops keep up to 7-8 GP locals call-safe.
+			for _, r := range gpPool {
+				if f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
 			}
-		}
-		for _, r := range gpPool {
-			if f.calleeSavedGPMask.has(r) {
-				reordered[rn] = r
-				rn++
+			for _, r := range gpPool {
+				if !f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+		} else {
+			// Leaf functions prefer caller-saved GP pins first so they avoid saving
+			// and restoring callee-saved registers in their prologue/epilogue.
+			for _, r := range gpPool {
+				if !f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+			for _, r := range gpPool {
+				if f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
 			}
 		}
 		gpPool = append(gpPool[:0], reordered[:rn]...)
@@ -2541,6 +2596,8 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// scratch, optionally pinned for bounded pairs; each splice binds/zeroes it.
 	f.reserveInlineLocals(inlinedCallees, inlineTargets)
 	f.computeCalleeSaveArea(hints, gcTypeLayouts)
+	f.smallFrameSlot = !sc.forceLargeFrame && !policy.CompactNative && f.opt(optSmallFrame) &&
+		f.frameHeaderBytes()+8*f.nLocalSlots+f.ehFrameBytes() <= 3072
 	for _, target := range inlinedCallees {
 		if target.tailLoop() {
 			f.noteTailInlineDivConstants(c.BodyBytes)
@@ -2716,9 +2773,7 @@ func gpPinPoolWithPolicy(pool []Reg, regABI bool, nParams int, callFree bool, po
 		// X8 is neither an internal integer argument (X0-X7) nor a fixed-role
 		// backend scratch.
 	}
-	if !regABI || nParams <= 4 {
-		pool = append(pool, X9, X10, X11)
-	}
+	pool = append(pool, X9, X10, X11)
 	pool = append(pool, X15)
 	if !callFree {
 		pool = append(pool, X27)
@@ -3359,9 +3414,13 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, ha
 		a.AddImm64(FP, SP, 0)     // MOV X29, SP
 	}
 	f.subRspAt = a.Len()
-	a.Movz64(X16, 0, 0)
-	a.Movk64(X16, 0, 1)
-	a.SubSPReg(X16)
+	if f.smallFrameSlot {
+		a.SubImm64(SP, SP, 0)
+	} else {
+		a.Movz64(X16, 0, 0)
+		a.Movk64(X16, 0, 1)
+		a.SubSPReg(X16)
+	}
 	f.emitCalleeSavePrologue()
 	// X16 (backend scratch) is the fence scratch: the reg-ABI args occupy X0-X7 at
 	// entry, so an arg register cannot double as scratch here (amd64 used RSI, which
@@ -3511,9 +3570,13 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, ha
 	}
 	f.emitCalleeRestoreEpilogue()
 	f.addRspAt = a.Len()
-	a.Movz64(X16, 0, 0) // undo the frame; imm patched after body
-	a.Movk64(X16, 0, 1)
-	a.AddSPReg(X16)
+	if f.smallFrameSlot {
+		a.AddImm64(SP, SP, 0)
+	} else {
+		a.Movz64(X16, 0, 0) // undo the frame; imm patched after body
+		a.Movk64(X16, 0, 1)
+		a.AddSPReg(X16)
+	}
 	if f.makesCalls {
 		a.LdpPost(FP, LR, SP, 16) // restore FP/LR
 	}

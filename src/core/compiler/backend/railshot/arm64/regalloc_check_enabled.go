@@ -129,6 +129,13 @@ func (f *fn) checkBeginFlush(roots []nodeID) bool {
 		value := c.state.Seed(regalloccheck.Slot(f.frameForwardOff), 8)
 		c.state.Put(checkReg(source, false), value)
 	}
+	for i := range f.frameFwdExtra {
+		s := f.frameFwdExtra[i]
+		if s.end != 0 && f.verifyFrameForwardSlot(s.end, s.reg, s.off) {
+			value := c.state.Seed(regalloccheck.Slot(s.off), 8)
+			c.state.Put(checkReg(s.reg, false), value)
+		}
+	}
 	for _, id := range roots {
 		f.checkSeed(f.s.node(id))
 	}

@@ -319,9 +319,13 @@ func (f *fn) emitTailFrameRelease() {
 	f.discardEHHandlersForTail()
 	at := f.a.Len()
 	f.tailFrameSites = append(f.tailFrameSites, at)
-	f.a.Movz64(X16, 0, 0)
-	f.a.Movk64(X16, 0, 1)
-	f.a.AddSPReg(X16)
+	if f.smallFrameSlot {
+		f.a.AddImm64(SP, SP, 0)
+	} else {
+		f.a.Movz64(X16, 0, 0)
+		f.a.Movk64(X16, 0, 1)
+		f.a.AddSPReg(X16)
+	}
 	if f.makesCalls {
 		f.a.LdpPost(FP, LR, SP, 16)
 	}

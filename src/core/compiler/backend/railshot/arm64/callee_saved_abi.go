@@ -22,8 +22,9 @@ const (
 	// X19..X23 (minus any module-pinned global) and D8..D14 (64-bit scalar FP)
 	// are preserved across all internal Wasm-to-Wasm calls when calleeSavedABI
 	// is active for the module.
-	calleeSavedGPMask regMask = 1<<X19 | 1<<X20 | 1<<X21 | 1<<X22 | 1<<X23
-	calleeSavedFPMask regMask = 1<<8 | 1<<9 | 1<<10 | 1<<11 | 1<<12 | 1<<13 | 1<<14
+	calleeSavedGPBaseMask  regMask = 1<<X19 | 1<<X20 | 1<<X21 | 1<<X22 | 1<<X23
+	calleeSavedGPGuardMask regMask = calleeSavedGPBaseMask | 1<<X24 | 1<<X25 | 1<<X27
+	calleeSavedFPMask      regMask = 1<<8 | 1<<9 | 1<<10 | 1<<11 | 1<<12 | 1<<13 | 1<<14
 )
 
 // pinnedFLocalRegsLeaf prefers caller-saved V-registers (V16..V31, V4..V7)
@@ -38,7 +39,7 @@ var pinnedFLocalRegsLeaf = []Reg{
 
 var calleeSavedABIEnabled = os.Getenv("WAGO_ARM64_NO_CALLEE_SAVED_ABI") != "1"
 
-func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenPolicy, allHints []funcHints, modGlobals []moduleGlobalPin) (regMask, regMask) {
+func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenPolicy, allHints []funcHints, modGlobals []moduleGlobalPin, guardMode bool) (regMask, regMask) {
 	if !calleeSavedABIEnabled || profileEnabled || opts.GCFrameRoots != nil || len(opts.CustomInstructions) != 0 || opts.Interruptible || policy.CompactNative {
 		return 0, 0
 	}
@@ -54,7 +55,10 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 	if !hasAnyCall {
 		return 0, 0
 	}
-	gp := calleeSavedGPMask
+	gp := calleeSavedGPBaseMask
+	if guardMode && m.ImportedFuncCount() == 0 {
+		gp = calleeSavedGPGuardMask
+	}
 	for _, mg := range modGlobals {
 		gp = gp.remove(mg.reg)
 	}

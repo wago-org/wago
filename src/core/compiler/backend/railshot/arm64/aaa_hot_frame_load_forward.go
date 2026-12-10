@@ -9,37 +9,103 @@
 
 package arm64
 
-func (f *fn) rememberFrameStore(local int, reg Reg) {
+type frameFwdSlot struct {
+	end uint32
+	off int32
+	reg Reg
+}
+
+func (f *fn) clearFrameForward() {
 	f.frameForwardEnd = 0
 	f.frameForwardLocalLive = false
-	if !f.opt(optStoreLoadFwd) || f.moduleEH || len(f.customInstructions) != 0 || (f.localType[local] != mtI32 && f.localType[local] != mtI64) || reg == SP || f.a.Len() < 4 {
+	f.frameFwdExtra = [3]frameFwdSlot{}
+}
+
+func (f *fn) invalidateFrameForwardOff(off int32) {
+	if f.frameForwardEnd != 0 && f.frameForwardOff == off {
+		f.frameForwardEnd = 0
+		f.frameForwardLocalLive = false
+	}
+	for i := range f.frameFwdExtra {
+		if f.frameFwdExtra[i].end != 0 && f.frameFwdExtra[i].off == off {
+			f.frameFwdExtra[i].end = 0
+		}
+	}
+}
+
+func (f *fn) rememberFrameStore(local int, reg Reg) {
+	if f.frameForwardEnd != 0 {
+		// Demote previous primary entry into the 3-slot secondary cache so up to
+		// 4 recent frame homes remain forwardable across the basic block.
+		if f.frameForwardOff != f.localOff(local) {
+			f.frameFwdExtra[f.frameFwdNext%3] = frameFwdSlot{
+				end: f.frameForwardEnd,
+				off: f.frameForwardOff,
+				reg: f.frameForwardReg,
+			}
+			f.frameFwdNext++
+		}
+	}
+	f.frameForwardEnd = 0
+	f.frameForwardLocalLive = false
+	if !f.opt(optStoreLoadFwd) || f.moduleEH || len(f.customInstructions) != 0 || (f.localType[local] != mtI32 && f.localType[local] != mtI64) || reg == SP || reg == X16 || reg == X17 || reg == ZR || f.a.Len() < 4 {
 		return
 	}
 	source, offset, wide, ok := spStoreImm(rdWord(f.a.B, f.a.Len()-4))
 	if ok && wide && source == reg && int32(offset) == f.localOff(local) {
+		f.invalidateFrameForwardOff(int32(offset))
 		f.frameForwardEnd, f.frameForwardOff, f.frameForwardReg = uint32(f.a.Len()), int32(offset), reg
 		f.frameForwardLocal, f.frameForwardLocalLive = local, true
 	}
 }
 
-func (f *fn) frameForwardSource(offset int32) (Reg, bool) {
-	if f.frameForwardEnd == 0 || f.frameForwardOff != offset || !f.opt(optStoreLoadFwd) {
-		return regNone, false
+func (f *fn) rememberFrameLoad(offset int32, reg Reg) {
+	if !f.opt(optStoreLoadFwd) || f.moduleEH || len(f.customInstructions) != 0 || reg == SP || reg == X16 || reg == X17 || reg == ZR {
+		return
 	}
-	start, end := int(f.frameForwardEnd), f.a.Len()
-	if end < start || end-start > 48 {
-		f.frameForwardEnd = 0
-		return regNone, false
+	f.invalidateFrameForwardOff(offset)
+	f.frameFwdExtra[f.frameFwdNext%3] = frameFwdSlot{
+		end: uint32(f.a.Len()),
+		off: offset,
+		reg: reg,
 	}
-	source := f.frameForwardReg
+	f.frameFwdNext++
+}
+
+func (f *fn) verifyFrameForwardSlot(startPC uint32, source Reg, targetOff int32) bool {
+	start, end := int(startPC), f.a.Len()
+	if end < start || end-start > 64 {
+		return false
+	}
 	for pc := start; pc < end; pc += 4 {
-		writes, ok := frameForwardWord(rdWord(f.a.B, pc))
+		writes, ok := frameForwardWordForOff(rdWord(f.a.B, pc), targetOff)
 		if !ok || writes&(uint32(1)<<source|uint32(1)<<linMemReg) != 0 {
-			f.frameForwardEnd = 0
-			return regNone, false
+			return false
 		}
 	}
-	return source, true
+	return true
+}
+
+func (f *fn) frameForwardSource(offset int32) (Reg, bool) {
+	if !f.opt(optStoreLoadFwd) {
+		return regNone, false
+	}
+	if f.frameForwardEnd != 0 && f.frameForwardOff == offset {
+		if f.verifyFrameForwardSlot(f.frameForwardEnd, f.frameForwardReg, offset) {
+			return f.frameForwardReg, true
+		}
+		f.frameForwardEnd = 0
+	}
+	for i := range f.frameFwdExtra {
+		s := &f.frameFwdExtra[i]
+		if s.end != 0 && s.off == offset {
+			if f.verifyFrameForwardSlot(s.end, s.reg, offset) {
+				return s.reg, true
+			}
+			s.end = 0
+		}
+	}
+	return regNone, false
 }
 
 func (f *fn) forwardFrameLoad(dst Reg, offset int32) bool {
@@ -55,15 +121,53 @@ func (f *fn) forwardFrameLoad(dst Reg, offset int32) bool {
 }
 
 func frameForwardWord(w uint32) (uint32, bool) {
-	// Plain scalar unsigned-offset loads may read frame homes. Stores to SP
-	// decline, including another width/overlapping slot. Other stores must
-	// have the pinned linear-memory base; arbitrary native pointers may alias
-	// the frame. No writeback admitted.
+	return frameForwardWordForOff(w, -1)
+}
+
+func frameForwardWordForOff(w uint32, targetOff int32) (uint32, bool) {
+	// Plain scalar unsigned-offset loads/stores.
 	if w&0x3b000000 == 0x39000000 && w&(1<<26) == 0 && w>>22&3 <= 1 {
 		if w&(1<<22) != 0 {
 			return (uint32(1) << (w & 31)) & 0x7fffffff, true
 		}
-		return 0, w>>5&31 == uint32(linMemReg)
+		rn := (w >> 5) & 31
+		if rn == uint32(linMemReg) || rn == uint32(X16) {
+			return 0, true
+		}
+		if rn == 31 && targetOff >= 0 {
+			// Store to a different 8-byte SP slot cannot alias targetOff.
+			if _, off, wide, ok := spStoreImm(w); ok && wide && int32(off) != targetOff {
+				return 0, true
+			}
+		}
+		return 0, false
+	}
+	// FP/SIMD unsigned-offset loads/stores to SP/X16/X26 don't write GP registers.
+	if w&0x3b000000 == 0x39000000 && w&(1<<26) != 0 {
+		if w&(1<<22) != 0 {
+			return 0, true
+		}
+		rn := (w >> 5) & 31
+		if rn == uint32(linMemReg) || rn == uint32(X16) {
+			return 0, true
+		}
+		if rn == 31 && targetOff >= 0 {
+			if _, off, _, ok := spFPStoreImm(w); ok && (int32(off)+8 <= targetOff || int32(off) >= targetOff+8) {
+				return 0, true
+			}
+		}
+		return 0, false
+	}
+	// Unscaled LDUR/STUR to linear memory (X26/X16) cannot alias SP.
+	if w&0x3b200c00 == 0x38000000 {
+		rn := (w >> 5) & 31
+		if rn == uint32(linMemReg) || rn == uint32(X16) {
+			if w&(1<<22) != 0 && w&(1<<26) == 0 {
+				return (uint32(1) << (w & 31)) & 0x7fffffff, true
+			}
+			return 0, true
+		}
+		return 0, false
 	}
 	// The only admitted register-offset store has the pinned linear-memory base.
 	// Linear memory cannot alias a native frame. Exclude atomics and writeback.

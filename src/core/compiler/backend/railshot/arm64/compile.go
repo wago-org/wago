@@ -546,6 +546,9 @@ type fn struct {
 	frameForwardReg       Reg
 	frameForwardLocal     int
 	frameForwardLocalLive bool
+	frameFwdExtra         [3]frameFwdSlot
+	frameFwdNext          uint8
+	smallFrameSlot        bool
 
 	fpFrameForwardEnd uint32
 	fpFrameForwardOff int32
@@ -641,6 +644,7 @@ type scratch struct {
 	taskDirectCalls   bool // the local call graph stays in native code
 	calleeSavedGP     regMask
 	calleeSavedFP     regMask
+	forceLargeFrame   bool
 	attemptStage      compileAttemptStage
 	nodeRetainedLimit uint32 // zero uses the serial worker limit
 	scalar            shared.ScalarState
@@ -1240,7 +1244,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	var pressureBytes atomic.Int64
 	var pressureOnce sync.Once
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints, immutableTable)
-	calleeSavedGP, calleeSavedFP := moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals)
+	calleeSavedGP, calleeSavedFP := moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 	for i := range states {
 		states[i].scratch = newCompileScratch(stackCap)
 		states[i].scratch.nodeRetainedLimit = uint32(nodeLimit)

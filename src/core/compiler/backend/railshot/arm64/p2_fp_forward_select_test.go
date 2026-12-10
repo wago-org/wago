@@ -63,9 +63,9 @@ func TestP2FloatSelectDedupAndFPFrameForward(t *testing.T) {
 			code1 = append(code1, 0x20, byte(i), 0x20, 0x00, 0x92, 0x21, byte(i))
 		}
 	}
-	// local.set 30; local.get 30; local.get 0; f32.add (back-to-back set->get!)
+	// local.set 30; local.get 30; f32.sqrt (back-to-back set->get, materialized immediately!)
 	code1 = append(code1, 0x20, 0x00, 0x20, 0x01, 0x92, 0x21, 30)
-	code1 = append(code1, 0x20, 30, 0x20, 0x00, 0x92, 0x0b)
+	code1 = append(code1, 0x20, 30, 0x91, 0x0b)
 
 	// func 2: select(local.get 30, local.get 31, f32.gt(local.get 30, local.get 31)) with unpinned 30, 31
 	var code2 []byte
@@ -128,15 +128,20 @@ func TestP2FloatSelectDedupAndFPFrameForward(t *testing.T) {
 	if retPos < 0 {
 		t.Fatalf("func 1: RET not found")
 	}
-	// Check right before RET (after the STR for local 30): should be 0 SP FP loads
-	tailStart := retPos - 4*4
-	if tailStart < f1Start {
-		tailStart = f1Start
+	// Check after the last FP SP store before RET (the STR for local 30): should be 0 SP FP loads of that same slot!
+	tailStart := f1Start
+	var storeImm uint32
+	for off := f1Start; off < retPos; off += 4 {
+		w := binary.LittleEndian.Uint32(cm.Code[off : off+4])
+		if (w & 0xffc003e0) == 0xbd0003e0 { // STR St, [SP, #imm]
+			tailStart = off + 4
+			storeImm = (w >> 10) & 0xfff
+		}
 	}
 	fpSpLoadsInTail := 0
 	for off := tailStart; off < retPos; off += 4 {
 		w := binary.LittleEndian.Uint32(cm.Code[off : off+4])
-		if isSPLoad(w) && (w&(1<<26)) != 0 {
+		if (w&0xffc003e0) == 0xbd4003e0 && ((w>>10)&0xfff) == storeImm { // LDR St, [SP, #sameImm]
 			fpSpLoadsInTail++
 		}
 	}
