@@ -2551,6 +2551,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 
 	pos := int32(2)
 	f.callSites = f.callSites[:0]
+	hasBulkOrGrow := false
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		b.startPos = pos
@@ -2565,6 +2566,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				continue
 			}
 			nd.pos = pos
+			if nd.op == irMemCopy || nd.op == irMemFill || nd.op == irMemGrow {
+				hasBulkOrGrow = true
+			}
 			if nd.op == irCall || nd.op == irCallIndirect {
 				cgp := ^regMask(0)
 				cfp := ^regMask(0)
@@ -3200,22 +3204,40 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			break
 		}
 		if nd.typ.isFloat() {
-			if fpP >= 2 && fpP < len(fpArgRegs) {
+			if (fpP >= 2 || (fpP == 0 && !hasBulkOrGrow)) && fpP < len(fpArgRegs) {
 				hintRegOf[i] = fpArgRegs[fpP]
 			}
 			fpP++
 		} else {
-			if gpP >= 2 && gpP < len(intArgRegs) {
+			if (gpP >= 2 || (gpP == 0 && !hasBulkOrGrow)) && gpP < len(intArgRegs) {
 				hintRegOf[i] = intArgRegs[gpP]
 			}
 			gpP++
 		}
 	}
 	for _, bid := range f.rpo {
-		for _, nid := range f.blocks[bid].nodes {
+		b := &f.blocks[bid]
+		if !hasBulkOrGrow && b.term == irTermReturn && b.termCond != railIRNoVal && int(b.termCond) < nNodes {
+			rn := &f.nodes[b.termCond]
+			if !rn.dead && !rn.op.isConst() && hintRegOf[b.termCond] == regNone {
+				if rn.typ.isFloat() {
+					hintRegOf[b.termCond] = 0
+				} else {
+					hintRegOf[b.termCond] = X0
+				}
+			}
+		}
+		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
 			if nd.dead || (nd.op != irCall && nd.op != irCallIndirect) {
 				continue
+			}
+			if !hasBulkOrGrow && nd.typ != mtNone && hintRegOf[nid] == regNone {
+				if nd.typ.isFloat() {
+					hintRegOf[nid] = 0
+				} else {
+					hintRegOf[nid] = X0
+				}
 			}
 			nArgs := nd.arg1
 			if nd.op == irCallIndirect {
@@ -3233,12 +3255,12 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					continue
 				}
 				if f.nodes[av].typ.isFloat() {
-					if fpA >= 2 && fpA < len(fpArgRegs) && hintRegOf[av] == regNone {
+					if (fpA >= 2 || (fpA == 0 && !hasBulkOrGrow)) && fpA < len(fpArgRegs) && hintRegOf[av] == regNone {
 						hintRegOf[av] = fpArgRegs[fpA]
 					}
 					fpA++
 				} else {
-					if gpA >= 2 && gpA < len(intArgRegs) && hintRegOf[av] == regNone {
+					if (gpA >= 2 || (gpA == 0 && !hasBulkOrGrow)) && gpA < len(intArgRegs) && hintRegOf[av] == regNone {
 						hintRegOf[av] = intArgRegs[gpA]
 					}
 					gpA++
@@ -3439,6 +3461,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	rawGPCaller := []Reg{X9, X10, X11, X12, X13, X14, X15, X8, X2, X3, X4, X5, X6, X7}
 	gpCalleeRegs := []Reg{X19, X20, X21, X22, X23, X24, X25, X27}
 	fpCallerRegs := []Reg{16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 4, 5, 6, 7, 2, 3}
+	if !hasBulkOrGrow {
+		rawGPCaller = append(rawGPCaller, X0)
+		fpCallerRegs = append(fpCallerRegs, 0)
+	}
 	fpCalleeRegs := []Reg{8, 9, 10, 11, 12, 13, 14}
 
 	gpCallerRegs := make([]Reg, 0, len(rawGPCaller)+len(gpCalleeRegs))
