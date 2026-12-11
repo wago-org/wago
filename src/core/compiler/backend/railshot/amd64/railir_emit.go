@@ -2657,7 +2657,7 @@ func tryCompileRailIR(
 				totalLoopSpills += blkSpills
 			}
 		}
-		if (hasBigLoopBrTable && maxLoopPhis >= 12) || maxBlockSpills > 24 || (ir.hasAnyCall && (totalLoopSpills > 64 || ir.numSpillFP > 12)) {
+		if (hasBigLoopBrTable && (maxLoopPhis >= 12 || (ir.hasAnyCall && maxLoopPhis >= 4))) || maxBlockSpills > 24 || (ir.hasAnyCall && (totalLoopSpills > 64 || ir.numSpillFP > 12)) {
 			return nil, nil, 0, errRailIRFallback
 		}
 	}
