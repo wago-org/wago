@@ -2481,7 +2481,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		// Chaitin-Briggs / Wimmer-Franz spill-cost density in uint64 (no wraparound!).
 		// Dampen very short spans (+64) so 1-use temps do not evict hot loop variables.
 		span := uint64(ivEnd[v] - ivStart[v] + 64)
-		if nd.op == irPhi && span > 256 {
+		if (nd.op == irPhi || nd.op == irParam) && span > 256 {
 			span = 256
 		}
 		density := (w * 1024) / span
@@ -3043,7 +3043,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	f.coalesceEdgePhiDefs(liveIn, words, rpoIdx)
 
 	// Post-regalloc loop-invariant spill promotion into unused loop registers.
-	if f.hasAnyLoop && (f.numSpillGP > 0 || f.numSpillFP > 0) {
+	if f.hasAnyLoop {
 		f.promoteSpilledLoopValues(liveIn, liveOut, words, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 	}
 	return nil
@@ -3458,7 +3458,7 @@ func (f *irFunc) promoteSpilledLoopValues(
 						return
 					}
 					nd := &f.nodes[v]
-					if nd.dead || nd.remat || nd.physReg != regNone || nd.homeSlot == railIRNoSlot {
+					if nd.dead || nd.remat || nd.physReg != regNone || (nd.homeSlot == railIRNoSlot && !nd.op.isConst()) {
 						return
 					}
 					if inLoop[nd.block] {
@@ -3494,6 +3494,11 @@ func (f *irFunc) promoteSpilledLoopValues(
 						case irStore:
 							noteCand(nd.arg0)
 							noteCand(nd.arg1)
+						case irI32DivS, irI32DivU, irI32RemS, irI32RemU, irI64DivS, irI64DivU, irI64RemS, irI64RemU:
+							noteCand(nd.arg0)
+							if nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() {
+								noteCand(nd.arg1)
+							}
 						default:
 							noteCand(nd.arg0)
 							if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
@@ -3635,6 +3640,11 @@ func (f *irFunc) promoteSpilledLoopValues(
 								case irStore:
 									nd.arg0 = subVal(nd.arg0)
 									nd.arg1 = subVal(nd.arg1)
+								case irI32DivS, irI32DivU, irI32RemS, irI32RemU, irI64DivS, irI64DivU, irI64RemS, irI64RemU:
+									nd.arg0 = subVal(nd.arg0)
+									if nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() {
+										nd.arg1 = subVal(nd.arg1)
+									}
 								default:
 									nd.arg0 = subVal(nd.arg0)
 									if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {

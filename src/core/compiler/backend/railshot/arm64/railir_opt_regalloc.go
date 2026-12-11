@@ -3033,7 +3033,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		// and cap span for loop Phis so mutually-exclusive br_table arms cannot crush
 		// hot dispatch-header Phi priority.
 		span := uint64(ivEnd[v] - ivStart[v] + 64)
-		if nd.op == irPhi && span > 256 {
+		if (nd.op == irPhi || nd.op == irParam) && span > 256 {
 			span = 256
 		}
 		density := (w * 1024) / span
@@ -3650,7 +3650,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// (e.g. evicted by a call or high-pressure block elsewhere) is used inside a
 	// loop that has unused registers across the entire loop, hoist a single reload
 	// onto the loop entry edge(s) via a self-looping header Phi.
-	if f.hasAnyLoop && (f.numSpillGP > 0 || f.numSpillFP > 0) {
+	if f.hasAnyLoop {
 		f.promoteSpilledLoopValues(liveIn, liveOut, words, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 	}
 	return nil
@@ -4097,7 +4097,7 @@ func (f *irFunc) promoteSpilledLoopValues(
 						return
 					}
 					nd := &f.nodes[v]
-					if nd.dead || nd.remat || nd.physReg != regNone || nd.homeSlot == railIRNoSlot {
+					if nd.dead || nd.remat || nd.physReg != regNone || (nd.homeSlot == railIRNoSlot && !nd.op.isConst()) {
 						return
 					}
 					if inLoop[nd.block] {
@@ -4138,6 +4138,11 @@ func (f *irFunc) promoteSpilledLoopValues(
 							noteCand(nd.arg1)
 							if nd.sub&irMemConstBaseFlag != 0 {
 								noteCand(nd.arg2)
+							}
+						case irI32DivS, irI32DivU, irI32RemS, irI32RemU, irI64DivS, irI64DivU, irI64RemS, irI64RemU:
+							noteCand(nd.arg0)
+							if nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() {
+								noteCand(nd.arg1)
 							}
 						default:
 							noteCand(nd.arg0)
@@ -4285,6 +4290,11 @@ func (f *irFunc) promoteSpilledLoopValues(
 									nd.arg1 = subVal(nd.arg1)
 									if nd.sub&irMemConstBaseFlag != 0 {
 										nd.arg2 = subVal(nd.arg2)
+									}
+								case irI32DivS, irI32DivU, irI32RemS, irI32RemU, irI64DivS, irI64DivU, irI64RemS, irI64RemU:
+									nd.arg0 = subVal(nd.arg0)
+									if nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() {
+										nd.arg1 = subVal(nd.arg1)
 									}
 								default:
 									nd.arg0 = subVal(nd.arg0)

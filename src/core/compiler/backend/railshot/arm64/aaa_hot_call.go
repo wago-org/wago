@@ -660,6 +660,41 @@ func (f *fn) directCalleePreservesFP(localIdx int) bool {
 	return f.calleeHints[localIdx].preservesFP()
 }
 
+// immutableTableMonoTarget returns the unique local function index in the
+// private immutable table whose declared structural type matches canon, or -1
+// if 0 or >=2 table entries match.
+func (f *fn) immutableTableMonoTarget(typeIdx uint32, canon uint64) int {
+	if !f.immutablePreparedTable || f.m.ImportedFuncCount() != 0 {
+		return -1
+	}
+	target, ok := f.m.TypeSubType(typeIdx)
+	if !ok || !target.Final {
+		return -1
+	}
+	if f.immutableTableTyped && f.immutableTableType == canon && f.monomorphicTarget >= 0 {
+		return f.monomorphicTarget
+	}
+	found := -1
+	for local := range f.m.Code {
+		if !directPreparedMarked(f.immutablePreparedTargets, local) {
+			continue
+		}
+		declared, valid := f.m.FuncTypeIndex(uint32(local))
+		if !valid {
+			return -1
+		}
+		candidate, valid := f.m.StructuralTypeKeyChecked(declared.Index)
+		if !valid || candidate != canon {
+			continue
+		}
+		if found >= 0 && found != local {
+			return -1
+		}
+		found = local
+	}
+	return found
+}
+
 // immutableTableTypeKeyBits returns the shortest little-endian key prefix that
 // distinguishes this final call type from every other initialized type in the
 // private immutable table. The runtime compares the same structural keys; a
