@@ -3548,12 +3548,12 @@ func tryCompileRailIR(
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintCallsImport) || hints.hasTailTransfer() {
 			return nil, nil, 0, errRailIRFallback
 		}
-		if len(body) < 160 || len(body) > 24576 || nLocals > railIRMaxLocals {
+		if len(body) < 160 || len(body) > 32768 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
-		// Keep small/medium call-free kernels on Level 1 where Wago's NEON loop
-		// vectorizers, scalar unrollers, and 24-reg loop_local_lease shine.
-		if hasLoop && !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 1024 {
+		// Keep tiny call-free kernels (< 512B) on Level 1 where Wago's NEON loop
+		// vectorizers (pureReduce, dotLoop, byteReduceLoop) shine.
+		if hasLoop && !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 512 {
 			return nil, nil, 0, errRailIRFallback
 		}
 	} else if hints.flags.has(hintModuleEH) || len(body) > 32768 || nLocals > railIRMaxLocals {
@@ -3584,50 +3584,6 @@ func tryCompileRailIR(
 	defer releaseIRFunc(ir)
 
 	ir.computeRPO()
-	// Defer simple call-free array/numeric innermost loops to Level 1 where
-	// Wago's NEON SIMD auto-vectorizers and scalar loop unrollers apply.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall {
-		rpoIdx := make([]int, len(ir.blocks))
-		for i := range rpoIdx {
-			rpoIdx[i] = -1
-		}
-		for i, bid := range ir.rpo {
-			rpoIdx[bid] = i
-		}
-		for ri, bid := range ir.rpo {
-			hdr := &ir.blocks[bid]
-			if !hdr.isLoopHdr {
-				continue
-			}
-			endRPO := ri
-			for _, p := range hdr.preds {
-				if rpoIdx[p] > endRPO {
-					endRPO = rpoIdx[p]
-				}
-			}
-			if hdr.loopEndBlk != railIRNoBlock && rpoIdx[hdr.loopEndBlk] > endRPO {
-				endRPO = rpoIdx[hdr.loopEndBlk]
-			}
-			loopBlks := 0
-			loopNodes := 0
-			hasNested := false
-			for j := ri; j <= endRPO; j++ {
-				b := &ir.blocks[ir.rpo[j]]
-				if b.loopDepth < hdr.loopDepth {
-					continue
-				}
-				if j > ri && b.isLoopHdr {
-					hasNested = true
-					break
-				}
-				loopBlks++
-				loopNodes += len(b.nodes)
-			}
-			if !hasNested && loopBlks <= 6 && loopNodes <= 256 {
-				return nil, nil, 0, errRailIRFallback
-			}
-		}
-	}
 	ir.peepholeUmulh()
 	ir.runDCE()
 	if ir.hasAnyLoop {
@@ -3669,80 +3625,6 @@ func tryCompileRailIR(
 	ir.markPreRegAllocFusions()
 	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI); err != nil {
 		return nil, nil, 0, err
-	}
-
-	// Self-measuring Switchyard quality gate (general, ISA/allocation-driven):
-	// 1) Avoid emitting giant br_table dispatch loops with heavy Phi edge-move
-	//    overhead where Level 1's fixed-pinned-local dispatch has 0 edge moves.
-	// 2) Avoid emitting huge functions where global linear scan spills many
-	//    loop-hot values (Level 1's per-loop lease keeps inner loops in regs).
-	if !forceAll {
-		maxLoopDepth := uint8(0)
-		for _, bid := range ir.rpo {
-			if d := ir.blocks[bid].loopDepth; d > maxLoopDepth {
-				maxLoopDepth = d
-			}
-		}
-		hasBigLoopBrTable := false
-		hasHugeLoopBrTable := false
-		maxLoopPhis := 0
-		maxLoopSpilledPhis := 0
-		maxInnerBlockSpills := 0
-		totalInnerLoopSpills := 0
-		totalInnerLoopNodes := 0
-		for _, bid := range ir.rpo {
-			b := &ir.blocks[bid]
-			if b.loopDepth > 0 {
-				blkSpills := 0
-				if b.term == irTermBrTable {
-					if b.tableCount >= 6 {
-						hasBigLoopBrTable = true
-					}
-					if b.tableCount >= 64 {
-						hasHugeLoopBrTable = true
-					}
-				}
-				if b.isLoopHdr {
-					livePhis := 0
-					spilledPhis := 0
-					for _, pnid := range b.phis {
-						if !ir.nodes[pnid].dead {
-							livePhis++
-							if ir.nodes[pnid].physReg == regNone {
-								blkSpills++
-								spilledPhis++
-							}
-						}
-					}
-					if livePhis > maxLoopPhis {
-						maxLoopPhis = livePhis
-					}
-					if spilledPhis > maxLoopSpilledPhis {
-						maxLoopSpilledPhis = spilledPhis
-					}
-				}
-				for _, nid := range b.nodes {
-					nd := &ir.nodes[nid]
-					if !nd.dead && !nd.remat && !nd.op.isConst() && nd.op.hasResult() && nd.physReg == regNone && !(int(nid) < len(ir.fused) && ir.fused[nid]) {
-						blkSpills++
-					}
-				}
-				if b.loopDepth == maxLoopDepth {
-					if blkSpills > maxInnerBlockSpills {
-						maxInnerBlockSpills = blkSpills
-					}
-					totalInnerLoopSpills += blkSpills
-					totalInnerLoopNodes += len(b.nodes)
-				}
-			}
-		}
-		if (hasHugeLoopBrTable && (maxLoopSpilledPhis >= 2 || (ir.hasAnyCall && maxLoopPhis >= 6))) ||
-			(hasBigLoopBrTable && (maxLoopSpilledPhis >= 4 || maxLoopPhis >= 16 || (ir.hasAnyCall && maxLoopPhis >= 4))) ||
-			maxInnerBlockSpills > 24 ||
-			(ir.hasAnyCall && totalInnerLoopSpills > 64 && totalInnerLoopSpills*10 > totalInnerLoopNodes) ||
-			(!ir.hasAnyLoop && ir.hasAnyCall && ir.numSpillGP+ir.numSpillFP > 8) {
-			return nil, nil, 0, errRailIRFallback
-		}
 	}
 
 	// Build a minimal fn host for a64.Asm, adapter, trap stubs, and relocs.
