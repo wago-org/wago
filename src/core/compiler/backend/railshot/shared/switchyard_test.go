@@ -37,7 +37,7 @@ func TestMachineEnvARM64AndAMD64(t *testing.T) {
 	if armEHGC.CalleeSavedGP&((1<<19)|(1<<20)|(1<<22)|(1<<24)|(1<<27)) != 0 {
 		t.Fatalf("ARM64 EH+GC explicit bounds must reserve X19,X20,X22,X24,X27; got 0x%x", armEHGC.CalleeSavedGP)
 	}
-	if armEHGC.CalleeSavedGP&((1<<21)|(1<<23)|(1<<25)) != ((1<<21)|(1<<23)|(1<<25)) {
+	if armEHGC.CalleeSavedGP&((1<<21)|(1<<23)|(1<<25)) != ((1 << 21) | (1 << 23) | (1 << 25)) {
 		t.Fatalf("ARM64 EH+GC explicit bounds should retain X21,X23,X25; got 0x%x", armEHGC.CalleeSavedGP)
 	}
 
@@ -91,7 +91,7 @@ func TestPackHomeHullsAndRailVerify(t *testing.T) {
 	hulls := []HomeHull{
 		{HomeID: 1, StartInst: 0, EndInst: 10, Width: 8},
 		{HomeID: 2, StartInst: 5, EndInst: 15, Width: 8},
-		{HomeID: 3, StartInst: 11, EndInst: 20, Width: 8}, // can reuse HomeID 1's slot!
+		{HomeID: 3, StartInst: 11, EndInst: 20, Width: 8},                 // can reuse HomeID 1's slot!
 		{HomeID: 4, StartInst: 11, EndInst: 20, Width: 8, IsGCRoot: true}, // must NOT reuse non-GC slot
 		{HomeID: 5, StartInst: 0, EndInst: 25, Width: 16},
 	}

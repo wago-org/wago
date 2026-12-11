@@ -28,22 +28,22 @@ const (
 
 // CapacitySpec defines the exact checked upper bounds for one Level-2 RailIR arena.
 type CapacitySpec struct {
-	Tier           ArenaTier
-	MaxNodes       int
-	MaxBlocks      int
-	MaxEdges       int
-	MaxCross       int
-	MaxExtraArgs   int
-	MaxUseEvents   int
-	MaxPhysTails   int
-	MaxBranchUndo  int
-	MaxLoops       int
-	MaxLocals      int
-	MaxHomes       int
-	MaxEdits       int
-	MaxSafepoints  int
-	GVNSlots       int
-	FactSlots      int
+	Tier          ArenaTier
+	MaxNodes      int
+	MaxBlocks     int
+	MaxEdges      int
+	MaxCross      int
+	MaxExtraArgs  int
+	MaxUseEvents  int
+	MaxPhysTails  int
+	MaxBranchUndo int
+	MaxLoops      int
+	MaxLocals     int
+	MaxHomes      int
+	MaxEdits      int
+	MaxSafepoints int
+	GVNSlots      int
+	FactSlots     int
 }
 
 // MicroCapacitySpec: 91.25 KiB (93,440 B) all-in peak.

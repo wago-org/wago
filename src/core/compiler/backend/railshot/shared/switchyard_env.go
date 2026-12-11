@@ -49,17 +49,17 @@ func (r PhysReg) Bit() uint64 {
 // MachineEnv captures target- and mode-derived register pools and ABI rules.
 // Every physical register policy queries MachineEnv instead of hardcoding masks.
 type MachineEnv struct {
-	Arch           TargetArch
-	AllocGP        uint64 // allocatable GP bits (in 0..31)
-	AllocFP        uint64 // allocatable FP bits (in 32..63)
-	CalleeSavedGP  uint64 // internal Wasm-to-Wasm callee-saved GP bits
-	CalleeSavedFP  uint64 // internal Wasm-to-Wasm callee-saved FP bits (low 64-bit on ARM64)
-	Reserved       uint64 // permanently reserved bits (linMem, SP, FP, LR, g, ehReg, GC cage/ctx, memSize)
-	FixedScratch   uint64 // ISA-preferred scratch bits (allocated last)
-	FPPartialSave  bool   // true on AAPCS64 where V8..V15 only preserve low 64 bits (D8..D15)
-	GuardMode      bool
-	ModuleEH       bool
-	GCEnabled      bool
+	Arch          TargetArch
+	AllocGP       uint64 // allocatable GP bits (in 0..31)
+	AllocFP       uint64 // allocatable FP bits (in 32..63)
+	CalleeSavedGP uint64 // internal Wasm-to-Wasm callee-saved GP bits
+	CalleeSavedFP uint64 // internal Wasm-to-Wasm callee-saved FP bits (low 64-bit on ARM64)
+	Reserved      uint64 // permanently reserved bits (linMem, SP, FP, LR, g, ehReg, GC cage/ctx, memSize)
+	FixedScratch  uint64 // ISA-preferred scratch bits (allocated last)
+	FPPartialSave bool   // true on AAPCS64 where V8..V15 only preserve low 64 bits (D8..D15)
+	GuardMode     bool
+	ModuleEH      bool
+	GCEnabled     bool
 }
 
 // Allocatable returns all allocatable bits for the requested bank.
@@ -327,23 +327,23 @@ func MergeJoinSnapshots(a, b RegSnapshot) RegSnapshot {
 type EdgeEditKind uint8
 
 const (
-	EdgeEditRegMove EdgeEditKind = iota + 1 // DstReg <- SrcReg
-	EdgeEditSpill                           // HomeID <- SrcReg
-	EdgeEditReload                          // DstReg <- HomeID
-	EdgeEditRemat                           // DstReg <- Remat(ValID)
-	EdgeEditHomeCopy                        // DstHomeID <- SrcHomeID (phi mem-to-mem)
+	EdgeEditRegMove  EdgeEditKind = iota + 1 // DstReg <- SrcReg
+	EdgeEditSpill                            // HomeID <- SrcReg
+	EdgeEditReload                           // DstReg <- HomeID
+	EdgeEditRemat                            // DstReg <- Remat(ValID)
+	EdgeEditHomeCopy                         // DstHomeID <- SrcHomeID (phi mem-to-mem)
 )
 
 // EdgeEdit is a 12-byte self-contained logical edge or gap edit built during
 // Sweep 3a and lowered after Sweep 3b physical slot packing.
 type EdgeEdit struct {
-	ValID    uint16
-	HomeID   uint16
-	DstHome  uint16 // used only for EdgeEditHomeCopy
-	SrcReg   PhysReg
-	DstReg   PhysReg
-	Kind     EdgeEditKind
-	Width    uint8 // 4, 8, or 16 bytes
-	Reason   TrafficReason
-	_        uint8
+	ValID   uint16
+	HomeID  uint16
+	DstHome uint16 // used only for EdgeEditHomeCopy
+	SrcReg  PhysReg
+	DstReg  PhysReg
+	Kind    EdgeEditKind
+	Width   uint8 // 4, 8, or 16 bytes
+	Reason  TrafficReason
+	_       uint8
 }

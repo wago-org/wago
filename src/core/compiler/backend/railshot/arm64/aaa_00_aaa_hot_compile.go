@@ -2663,15 +2663,31 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// bound over the allocatable file after module roles are removed, not a
 	// workload heuristic. The allocator may still use these registers normally;
 	// whole-function pins alone cannot consume them.
-	pinReserved := f.reserved
 	if f.calleeSavedABI && !hasCall {
-		// Leaf functions reserve unused callee-saved X19..X23 out of transient
-		// allocation after pinning; account for them so >= 4 transient GP regs remain.
-		pinReserved = pinReserved.union(f.calleeSavedGPMask)
-	}
-	maxPins := gpPinLimit(pinReserved)
-	if len(gpPool) > maxPins {
-		gpPool = gpPool[:maxPins]
+		// Leaf functions reserve unused callee-saved regs out of transient
+		// allocation after pinning, so transient expressions must always have
+		// >= 4 caller-saved GP regs left. Cap caller-saved pins at
+		// gpPinLimit(f.reserved | f.calleeSavedGPMask), while still allowing
+		// hot leaf functions to spill over into callee-saved GP pins on top!
+		maxCallerPins := gpPinLimit(f.reserved.union(f.calleeSavedGPMask))
+		var filtered [32]Reg
+		fnCount, csUsed := 0, 0
+		for _, r := range gpPool {
+			if f.calleeSavedGPMask.has(r) {
+				filtered[fnCount] = r
+				fnCount++
+			} else if csUsed < maxCallerPins {
+				filtered[fnCount] = r
+				fnCount++
+				csUsed++
+			}
+		}
+		gpPool = append(gpPool[:0], filtered[:fnCount]...)
+	} else {
+		maxPins := gpPinLimit(f.reserved)
+		if len(gpPool) > maxPins {
+			gpPool = gpPool[:maxPins]
+		}
 	}
 	if !pinLocals {
 		gpPool = nil

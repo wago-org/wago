@@ -289,10 +289,18 @@ func (f *fn) materializeGCFrameLocal(index uint32) {
 }
 
 func (f *fn) spillLocalsForCall() {
+	f.spillLocalsForCallMode(false)
+}
+
+func (f *fn) spillAllLocalsForCall() {
+	f.spillLocalsForCallMode(true)
+}
+
+func (f *fn) spillLocalsForCallMode(spillAll bool) {
 	f.publishCalleeSavedLocalsForEH()
 	position, discardDead := f.deadCallLocalPosition()
 	for _, x := range f.pinnedLocals {
-		if f.isCalleeSavedLocalIndex(x) {
+		if !spillAll && f.isCalleeSavedLocalIndex(x) {
 			continue
 		}
 		reg, isFloat := f.locals[x].reg, f.locals[x].isFloat

@@ -1520,7 +1520,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	atomicDone := -1
 	if buildfeatures.Threads != 0 && (atomicFast || growFast) {
 		f.materializeGCFrameRootLocalsForCall(importIdx)
-		f.spillLocalsForCall()
+		f.spillAllLocalsForCall()
 		if regallocCheckEnabled {
 			f.checkCallClobber()
 		}
@@ -1571,7 +1571,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	// published. Then store every dirty pinned local and mark it for lazy reload.
 	if !atomicFast && !growFast {
 		f.materializeGCFrameRootLocalsForCall(importIdx)
-		f.spillLocalsForCall()
+		f.spillAllLocalsForCall()
 	}
 	nativeAllocDone := -1
 	if buildfeatures.GC != 0 && f.gcV6ABI && internalGCHelper && !wide {
@@ -1810,7 +1810,7 @@ func (f *fn) callNativeStructDirectSlots(importIdx int, ft *wasm.CompType, typeI
 		ctrlSlot += mt.stackSlots()
 	}
 	f.materializeGCFrameRootLocalsForCall(importIdx)
-	f.spillLocalsForCall()
+	f.spillAllLocalsForCall()
 	f.a.StoreImm32Mem(R8, hcImportIdx, int32(importIdx))
 	f.a.StoreImm32Mem(R8, hcNArgs, int32(paramSlots|resultSlots<<16))
 	if regallocCheckEnabled {

@@ -98,17 +98,17 @@ type DomFact struct {
 
 // BlockMeta is the 24-byte persistent CFG block descriptor.
 type BlockMeta struct {
-	IDom       uint16 // immediate dominator block index (0 for entry)
-	LoopID     uint16 // innermost enclosing loop ID + 1 (0 if outside loops)
-	FirstInst  uint16
-	InstCount  uint16
-	PredStart  uint16
-	PredCount  uint16
-	SuccStart  uint16
-	SuccCount  uint16
-	Depth      uint16
-	Flags      uint16
-	_          uint32
+	IDom      uint16 // immediate dominator block index (0 for entry)
+	LoopID    uint16 // innermost enclosing loop ID + 1 (0 if outside loops)
+	FirstInst uint16
+	InstCount uint16
+	PredStart uint16
+	PredCount uint16
+	SuccStart uint16
+	SuccCount uint16
+	Depth     uint16
+	Flags     uint16
+	_         uint32
 }
 
 // LoopMeta is the 32-byte persistent loop descriptor.
@@ -130,14 +130,14 @@ type LoopMeta struct {
 // RailRegion is a bounded Level-2 RailIR optimization & allocation unit backed
 // by a CapacitySpec (never silently exceeding any integer width or table cap).
 type RailRegion struct {
-	Spec     CapacitySpec
-	Nodes    []ValNode
-	Sidecar  []ValueSidecar
-	Blocks   []BlockMeta
-	Loops    []LoopMeta
-	Facts    []DomFact
-	GVNMap   map[gvnKey]uint16 // bounded by Spec.GVNSlots
-	Succs    []uint16
+	Spec    CapacitySpec
+	Nodes   []ValNode
+	Sidecar []ValueSidecar
+	Blocks  []BlockMeta
+	Loops   []LoopMeta
+	Facts   []DomFact
+	GVNMap  map[gvnKey]uint16 // bounded by Spec.GVNSlots
+	Succs   []uint16
 }
 
 type gvnKey struct {

@@ -126,7 +126,8 @@ func (f *fn) computeCalleeSaveArea(hints *funcHintView, gcTypeLayouts []codegen.
 	// the full internal callee-saved GP set for its caller.
 	mayCallGo := (hints.flags.has(hintHasCall) && f.m.ImportedFuncCount() > 0) ||
 		(hints.hasNonDirectCall() && (f.m.ImportedFuncCount() > 0 || len(gcTypeLayouts) > 0 || f.hasSharedMemory())) ||
-		f.ehTryCap > 0 || f.gcStructHelpers || f.gcArrayHelpers || f.gcFrameRoots != nil || f.memSizeRegionalLease
+		f.ehTryCap > 0 || f.gcStructHelpers || f.gcArrayHelpers || f.gcFrameRoots != nil || f.memSizeRegionalLease ||
+		len(f.intervalReg) != 0 || f.scalarSummary.Eligible
 	if mayCallGo {
 		saveGP = f.calleeSavedGPMask
 	}

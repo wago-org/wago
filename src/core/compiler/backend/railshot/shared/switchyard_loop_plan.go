@@ -13,22 +13,22 @@ import "math/bits"
 type RegClass uint8
 
 const (
-	RegClassCalleeSaved    RegClass = iota // survives all internal calls
-	RegClassCalleePreserved                // preserved by all callees in loop subtree
-	RegClassCallClobbered                  // caller-saved, clobbered by calls in loop
+	RegClassCalleeSaved     RegClass = iota // survives all internal calls
+	RegClassCalleePreserved                 // preserved by all callees in loop subtree
+	RegClassCallClobbered                   // caller-saved, clobbered by calls in loop
 )
 
 // LoopCandidate describes one local or SSA value competing for residency in a loop.
 type LoopCandidate struct {
-	LocalID           uint16
-	IsFP              bool
-	Width             uint8   // 4, 8, or 16
-	ReadsInLoop       uint16  // weighted reads inside this loop
-	WritesInLoop      uint16  // weighted writes inside this loop
-	CallsCrossing     uint16  // weighted calls across which this candidate is live
+	LocalID            uint16
+	IsFP               bool
+	Width              uint8  // 4, 8, or 16
+	ReadsInLoop        uint16 // weighted reads inside this loop
+	WritesInLoop       uint16 // weighted writes inside this loop
+	CallsCrossing      uint16 // weighted calls across which this candidate is live
 	CallBeforeFirstUse bool   // true if a clobbering call precedes first use in loop
-	IsGCRoot          bool
-	ChildDeltaScore   int32 // actual (Reg_child - Mem_child) benefit from already-planned child loops
+	IsGCRoot           bool
+	ChildDeltaScore    int32 // actual (Reg_child - Mem_child) benefit from already-planned child loops
 }
 
 // LoopPlanInput captures the loop-level inputs for Switchyard's 3-class +
@@ -52,11 +52,11 @@ type LoopPlanInput struct {
 
 // LoopAssignment is the chosen physical register for one admitted candidate.
 type LoopAssignment struct {
-	LocalID    uint16
-	Reg        PhysReg
-	IsFP       bool
+	LocalID       uint16
+	Reg           PhysReg
+	IsFP          bool
 	LentFromOuter bool // true if Reg was borrowed via Use-Gap Lending
-	Score      int32
+	Score         int32
 }
 
 // ScoreLoopCandidate computes the net benefit of keeping c resident in a

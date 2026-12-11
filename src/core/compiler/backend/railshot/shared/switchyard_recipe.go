@@ -13,17 +13,17 @@ import "fmt"
 type OperandTiming uint8
 
 const (
-	TimingNormalUse      OperandTiming = iota // read before def
-	TimingEarlyUse                            // read before early-clobber defs
-	TimingLateUse                             // live past normal def (cannot share reg with def)
-	TimingNormalDef                           // written after normal uses
-	TimingEarlyClobberDef                     // written before late uses (cannot share reg with any input)
+	TimingNormalUse       OperandTiming = iota // read before def
+	TimingEarlyUse                             // read before early-clobber defs
+	TimingLateUse                              // live past normal def (cannot share reg with def)
+	TimingNormalDef                            // written after normal uses
+	TimingEarlyClobberDef                      // written before late uses (cannot share reg with any input)
 )
 
 // OperandConstraint describes one operand slot in a declarative RecipeHeader.
 type OperandConstraint struct {
-	FixedReg PhysReg       // PhysRegNone if any allocatable reg in bank is allowed
-	TiedTo   int8          // >= 0 if tied to input index (e.g. x86 two-address dst==src0), -1 otherwise
+	FixedReg PhysReg // PhysRegNone if any allocatable reg in bank is allowed
+	TiedTo   int8    // >= 0 if tied to input index (e.g. x86 two-address dst==src0), -1 otherwise
 	Timing   OperandTiming
 	IsFP     bool
 	Width    uint8 // 4, 8, or 16 bytes

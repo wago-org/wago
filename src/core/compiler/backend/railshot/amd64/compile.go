@@ -630,7 +630,7 @@ type fn struct {
 	v6ArrayType              uint32
 	gcFrameRoots             *shared.GCFrameRootPlan
 	gcCallsiteIndex          int
-	compactFrameHeader       bool   // register ABI: no wrapper results-pointer header
+	compactFrameHeader       bool // register ABI: no wrapper results-pointer header
 	calleeSavedABI           bool
 	calleeSavedGPMask        regMask
 	calleeSaveGP             regMask
@@ -4240,6 +4240,38 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		gpPool = withoutReg(gpPool, mg.reg) // module-pinned global registers
 		f.reserved = f.reserved.add(mg.reg)
 	}
+	if f.calleeSavedABI && f.calleeSavedGPMask != 0 {
+		var reordered [16]Reg
+		rn := 0
+		if hasCall {
+			for _, r := range gpPool {
+				if f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+			for _, r := range gpPool {
+				if !f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+		} else {
+			for _, r := range gpPool {
+				if !f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+			for _, r := range gpPool {
+				if f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+		}
+		gpPool = append(gpPool[:0], reordered[:rn]...)
+	}
 	// Preserve the established pin budget for ordinary functions. Deep variable-
 	// shift trees reserve a wider transient floor because every active local is
 	// commonly borrowed by the tree; all other functions can relinquish a pin
@@ -4257,6 +4289,22 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	}
 	if hints.hasDeepVariableShift() {
 		maxPins = gpPinLimit(f.reserved, 9)
+	}
+	if f.calleeSavedABI && !hasCall {
+		maxCallerPins := gpPinLimit(f.reserved.union(f.calleeSavedGPMask), numScratchGP)
+		var filtered [16]Reg
+		fnCount, csUsed := 0, 0
+		for _, r := range gpPool {
+			if f.calleeSavedGPMask.has(r) {
+				filtered[fnCount] = r
+				fnCount++
+			} else if csUsed < maxCallerPins {
+				filtered[fnCount] = r
+				fnCount++
+				csUsed++
+			}
+		}
+		gpPool = append(gpPool[:0], filtered[:fnCount]...)
 	}
 	if len(gpPool) > maxPins {
 		gpPool = gpPool[:maxPins]
@@ -5060,8 +5108,8 @@ func (f *fn) storePinnedGlobals(dirtyOnly bool) {
 // locals.
 func (f *fn) prologue(localScores []uint32) {
 	a := f.a
-	f.subRspAt = len(a.B) + 3         // SubRsp opcode is 3 bytes (48 81 EC), then imm32
-	a.SubRsp(0)                       // frame; imm32 patched after body
+	f.subRspAt = len(a.B) + 3 // SubRsp opcode is 3 bytes (48 81 EC), then imm32
+	a.SubRsp(0)               // frame; imm32 patched after body
 	f.emitCalleeSavePrologue()
 	a.MovReg64(RBX, RSI)              // linMem → RBX (pinned for the whole function)
 	a.Store64(RSP, frResultsOff, RCX) // results ptr (trap cell ptr lives in basedata)

@@ -11,9 +11,9 @@ package shared
 type PrecisionLevel uint8
 
 const (
-	PrecisionL0AcyclicDirect  PrecisionLevel = iota // loop-free, single-walk Valent
-	PrecisionL1LoopPlanned                          // loop-planned stream / outer shell
-	PrecisionL2RegionalSSA                          // bounded RailIR SSA region
+	PrecisionL0AcyclicDirect PrecisionLevel = iota // loop-free, single-walk Valent
+	PrecisionL1LoopPlanned                         // loop-planned stream / outer shell
+	PrecisionL2RegionalSSA                         // bounded RailIR SSA region
 )
 
 // WorkWeights are offline-calibrated cost weights for deterministic Stage-0
@@ -54,12 +54,12 @@ type RegionCandidate struct {
 
 // RegionAssignment is the Stage-0 frozen decision for one RegionCandidate.
 type RegionAssignment struct {
-	FuncIdx     uint32
-	RegionIdx   uint16
-	Level       PrecisionLevel
-	Tier        ArenaTier
-	NeedsSlice  bool // true if whole function exceeded MaxSingleJobWork and must slice into loop nests
-	EstWork     uint64
+	FuncIdx    uint32
+	RegionIdx  uint16
+	Level      PrecisionLevel
+	Tier       ArenaTier
+	NeedsSlice bool // true if whole function exceeded MaxSingleJobWork and must slice into loop nests
+	EstWork    uint64
 }
 
 // PlanModuleAdmission computes the deterministic Stage-0 tier assignments for
