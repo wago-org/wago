@@ -6,6 +6,17 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ## [Unreleased]
 
+### Changed
+
+- Implement the Switchyard register allocation and regional optimization architecture across ARM64 and AMD64:
+  - Lift module-wide internal callee-saved ABI exclusions for tail calls (`return_call*`), exception handling (`try_table`), and WasmGC non-reference scalars, expanding ARM64 callee-saved GP capacity (`X19..X25`, plus `X27` in guard mode) and adding internal callee-saved GP support on AMD64 (`RBP`, `R12..R14`, plus `R15` in guard mode).
+  - Add architecture-neutral Switchyard `MachineEnv`, `RegOwner`, declarative `RecipeHeader` + encoder write audit, `HomeHull` $O(H \log H)$ spill-slot packer, `railverify`, 9-reason `TrafficLedger`, Tarjan SCC wave analysis, 3-class loop residency planner, and Level-2 `RailIR` with phase-overlaid `91.25 / 395.50 / 891.00 KiB` arenas, deterministic blocking `1.25 MiB` `ArenaPool`, and offline-calibrated critical-path admission controller.
+  - Enable Use-Gap Lending and EH/WasmGC-safe call-free loop leasing on ARM64 and register-only control-flow merges on AMD64.
+
+### Fixed
+
+- Enforce full-footprint 64 KiB hardware null-guard bounds (`offset + access_width <= 65536`) in ARM64 and AMD64 WasmGC fast paths, and formalize SATB/card-mark separation and `base + delta` derived pointer re-derivation.
+
 ## [v0.1.0-beta.17] - 2026-12-10
 
 ### Fixed
