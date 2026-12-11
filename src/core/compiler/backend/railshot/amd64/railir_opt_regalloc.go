@@ -659,9 +659,6 @@ func (f *irFunc) splitCallFreeLoopExits() {
 		}
 		for ri := hdrRPO; ri <= endRPO; ri++ {
 			b := &f.blocks[f.rpo[ri]]
-			if b.term == irTermTrap {
-				continue
-			}
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
 				if !nd.dead && (nd.op == irCall || nd.op == irCallIndirect) {
