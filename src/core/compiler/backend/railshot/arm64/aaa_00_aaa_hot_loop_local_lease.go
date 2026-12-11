@@ -20,8 +20,8 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 	if !loopLocalLeaseEnabled || !temporaryLoopLeaseEnabled || !callFreeLoopRegionEnabled ||
 		len(f.locals) != f.nLocals || f.intervalActive != 0 || f.depth() != 0 || f.loopLocalLease.depth != 0 ||
 		f.pureReduce != nil || f.dotLoop != nil || f.byteReduceLoop != nil ||
-		f.loopInterruptible() || f.threadedMemory0 || f.moduleEH || f.preserveCallerPins ||
-		len(f.gcTypeLayouts) != 0 || f.gcFrameRoots != nil || len(f.customInstructions) != 0 ||
+		f.loopInterruptible() || f.threadedMemory0 || f.ehTryDepth != 0 || f.preserveCallerPins ||
+		len(f.customInstructions) != 0 ||
 		f.inlineDepth != 0 || f.localBase != 0 ||
 		f.loopLocalLeaseWork >= loopLocalLeaseWorkLimit {
 		return plan, false
@@ -193,7 +193,17 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 			if !isFloat && typ != mtI32 && typ != mtI64 {
 				return plan, false
 			}
+			if f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(x) {
+				// Never lease a GC-root local into a temporary loop register.
+				if f.locals[x].reg != regNone && f.locals[x].pinSlot != unpinnedSlot {
+					plan.usedPinsMask |= 1 << f.locals[x].pinSlot
+				}
+				continue
+			}
 			if f.locals[x].reg != regNone {
+				if f.locals[x].pinSlot != unpinnedSlot {
+					plan.usedPinsMask |= 1 << f.locals[x].pinSlot
+				}
 				continue
 			}
 			i := count
@@ -266,6 +276,69 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 		}
 	}
 
+	// Build list of lendable outer pins (Use-Gap Lending: LiveIn(C) \ UsedIn(C)).
+	// Only eligible in usesCalls functions where lsMem lazy recovery is active
+	// and no enclosing control frame already requires the outer pin in a register.
+	var lendGP [maxLoopLeaseGP]uint16
+	var lendFP [maxLoopLeaseFP]uint16
+	nLendGP, nLendFP := 0, 0
+	if f.usesCalls && !f.moduleEH && f.pinSlotMask != 0 {
+		for m := f.pinSlotMask; m != 0; m &= m - 1 {
+			slot := bits.TrailingZeros64(m)
+			if plan.usedPinsMask&(1<<uint(slot)) != 0 {
+				continue // outer pin IS used inside this loop
+			}
+			outer := int(f.pinnedLocals[slot])
+			d := f.locals[outer]
+			if d.reg == regNone || f.localType[outer] == mtV128 {
+				continue
+			}
+			if f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(outer)) {
+				continue
+			}
+			if d.isFloat {
+				if (d.reg == mergeFReg && f.regMerge) || f.fpinned.has(d.reg) || f.fregUser[d.reg] != nilNodeID {
+					continue
+				}
+			} else {
+				if (d.reg == mergeReg && f.regMerge) || f.pinned.has(d.reg) || f.regUser[d.reg] != nilNodeID {
+					continue
+				}
+			}
+			// Ensure no enclosing control frame already recorded a register contract for this slot.
+			enclosingNeedsReg := false
+			for ci := range f.ctrl {
+				cfr := &f.ctrl[ci]
+				if cfr.has(ctrlLoopCallFree) || cfr.has(ctrlCallFreeRegion) {
+					enclosingNeedsReg = true
+					break
+				}
+				if bs := f.frameBranchState(cfr); !bs.empty() && bs.get(slot) != lsMem {
+					enclosingNeedsReg = true
+					break
+				}
+				if es := f.frameEntryState(cfr); !es.empty() && es.get(slot) != lsMem {
+					enclosingNeedsReg = true
+					break
+				}
+			}
+			if enclosingNeedsReg {
+				continue
+			}
+			if d.isFloat {
+				if nLendFP < len(lendFP) {
+					lendFP[nLendFP] = uint16(outer)
+					nLendFP++
+				}
+			} else {
+				if nLendGP < len(lendGP) {
+					lendGP[nLendGP] = uint16(outer)
+					nLendGP++
+				}
+			}
+		}
+	}
+
 	slotBudget := packedLocStateCapacity - bits.OnesCount64(f.pinSlotMask)
 	if slotBudget <= 0 {
 		return
@@ -273,58 +346,72 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 
 	gpIdx := 0
 	fpIdx := 0
+	lendGPIdx := 0
+	lendFPIdx := 0
 	out := 0
 	for i := 0; i < int(plan.count) && out < slotBudget; i++ {
 		if plan.isFloat[i] {
-			if fpBudget <= 0 {
-				continue
-			}
 			var reg Reg = regNone
-			for gpOrFp := fpIdx; gpOrFp < len(fpRegs); gpOrFp++ {
-				cand := fpRegs[gpOrFp]
-				if cand == mergeFReg && f.regMerge {
-					continue
+			lentOuter := noLentOuter
+			if fpBudget > 0 {
+				for gpOrFp := fpIdx; gpOrFp < len(fpRegs); gpOrFp++ {
+					cand := fpRegs[gpOrFp]
+					if cand == mergeFReg && f.regMerge {
+						continue
+					}
+					if fpBlocked.has(cand) || f.fregUser[cand] != nilNodeID {
+						continue
+					}
+					reg = cand
+					fpIdx = gpOrFp + 1
+					break
 				}
-				if fpBlocked.has(cand) || f.fregUser[cand] != nilNodeID {
-					continue
-				}
-				reg = cand
-				fpIdx = gpOrFp + 1
-				break
 			}
-			if reg == regNone {
+			if reg != regNone {
+				fpBlocked = fpBlocked.add(reg)
+				fpBudget--
+			} else if lendFPIdx < nLendFP {
+				lentOuter = lendFP[lendFPIdx]
+				lendFPIdx++
+				reg = f.locals[lentOuter].reg
+			} else {
 				continue
 			}
-			fpBlocked = fpBlocked.add(reg)
-			fpBudget--
 			plan.local[out] = plan.local[i]
 			plan.reg[out] = reg
 			plan.isFloat[out] = true
+			plan.lentOuter[out] = lentOuter
 			out++
 		} else {
-			if gpBudget <= 0 {
-				continue
-			}
 			var reg Reg = regNone
-			for k := gpIdx; k < len(gpRegs); k++ {
-				cand := gpRegs[k]
-				if cand == mergeReg && f.regMerge {
-					continue
+			lentOuter := noLentOuter
+			if gpBudget > 0 {
+				for k := gpIdx; k < len(gpRegs); k++ {
+					cand := gpRegs[k]
+					if cand == mergeReg && f.regMerge {
+						continue
+					}
+					if f.pinned.has(cand) || f.reserved.has(cand) || f.pinnedLocalMask.has(cand) || f.regUser[cand] != nilNodeID {
+						continue
+					}
+					reg = cand
+					gpIdx = k + 1
+					break
 				}
-				if f.pinned.has(cand) || f.reserved.has(cand) || f.pinnedLocalMask.has(cand) || f.regUser[cand] != nilNodeID {
-					continue
-				}
-				reg = cand
-				gpIdx = k + 1
-				break
 			}
-			if reg == regNone {
+			if reg != regNone {
+				gpBudget--
+			} else if lendGPIdx < nLendGP {
+				lentOuter = lendGP[lendGPIdx]
+				lendGPIdx++
+				reg = f.locals[lentOuter].reg
+			} else {
 				continue
 			}
-			gpBudget--
 			plan.local[out] = plan.local[i]
 			plan.reg[out] = reg
 			plan.isFloat[out] = false
+			plan.lentOuter[out] = lentOuter
 			out++
 		}
 	}
@@ -335,6 +422,15 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 	plan.depth = uint32(len(f.ctrl) + 1)
 	for i := 0; i < out; i++ {
 		x, reg, isFloat := int(plan.local[i]), plan.reg[i], plan.isFloat[i]
+		if outer := plan.lentOuter[i]; outer != noLentOuter {
+			// Publish outer pin once if dirty (0 stores if lsStackReg or lsMem),
+			// then mark it lsMem so inner control merges never touch its reg.
+			if f.locals[outer].state == lsReg {
+				f.storeLocalReg(int(outer), reg, isFloat)
+			}
+			f.locals[outer].state = lsMem
+			f.stats.peep("use-gap-lend-outer-pin")
+		}
 		zero := f.locals[x].state == lsConstZero
 		f.setLocalPin(x, reg, isFloat)
 		if zero {
@@ -363,6 +459,16 @@ func (f *fn) finishLoopLocalLease(depth int) {
 		}
 		f.clearLocalPin(x)
 		f.locals[x].state = lsMem
+		if outer := plan.lentOuter[i]; outer != noLentOuter {
+			// Restore physical ownership mask to the lent outer pin with lazy
+			// destination-driven exit state (lsMem: zero eager reload!).
+			if isFloat {
+				f.fpinnedLocalMask = f.fpinnedLocalMask.add(reg)
+			} else {
+				f.pinnedLocalMask = f.pinnedLocalMask.add(reg)
+			}
+			f.locals[outer].state = lsMem
+		}
 	}
 	f.loopLocalLease = loopLocalLease{}
 }

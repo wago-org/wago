@@ -554,11 +554,14 @@ func (f *fn) convergeEdgeTo(target *[]locState) {
 		}
 		return
 	}
-	// A proved call-free loop can require register residency at its header.
-	// Its backedges keep the register live and avoid writing the frame slot on
-	// every iteration. If a pin was temporarily homed, reload it for the edge.
+	// A proved call-free loop or register-only merge can keep dirty locals in
+	// registers at the join without flushing to [RSP]. Callee-saved locals
+	// survive internal calls in registers and never need eager join stores.
 	t := *target
+	firstEdge := t == nil
+	regOnlyJoin := !f.moduleEH
 	for i, x := range f.pinnedLocals {
+		regOnly := regOnlyJoin || f.isCalleeSavedLocalIndex(x)
 		if t != nil && t[i] == lsReg {
 			if f.locals[x].state == lsMem {
 				f.loadLocalReg(x, f.locals[x].reg, f.locals[x].isFloat)
@@ -566,12 +569,12 @@ func (f *fn) convergeEdgeTo(target *[]locState) {
 			f.locals[x].state = lsReg
 			continue
 		}
-		if f.locals[x].state == lsReg {
+		if f.locals[x].state == lsReg && (!regOnly || (!firstEdge && t[i] != lsReg)) {
 			f.storeLocalReg(x, f.locals[x].reg, f.locals[x].isFloat)
 			f.locals[x].state = lsStackReg
 		}
 	}
-	if *target == nil { // first edge fixes the frame's merge state
+	if firstEdge { // first edge fixes the frame's merge state
 		t := f.newLocStateBuf()
 		for i, x := range f.pinnedLocals {
 			t[i] = f.locals[x].state
@@ -580,7 +583,7 @@ func (f *fn) convergeEdgeTo(target *[]locState) {
 		return
 	}
 	for i, x := range f.pinnedLocals {
-		if t[i] == lsStackReg && f.locals[x].state == lsMem {
+		if (t[i] == lsStackReg || t[i] == lsReg) && f.locals[x].state == lsMem {
 			f.loadLocalReg(x, f.locals[x].reg, f.locals[x].isFloat)
 			f.locals[x].state = lsStackReg
 		}
