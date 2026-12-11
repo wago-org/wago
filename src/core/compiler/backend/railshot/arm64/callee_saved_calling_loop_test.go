@@ -90,8 +90,8 @@ func TestCallingLoopCalleeSavedAndNoCallerSavedBackedgeReload(t *testing.T) {
 	}
 	if cm.CodeImage != nil {
 		if cm.CodeImage != nil {
-		defer cm.CodeImage.Close()
-	}
+			defer cm.CodeImage.Close()
+		}
 	}
 
 	fStart := cm.Entry[1]
@@ -183,8 +183,8 @@ func TestCalleeSavedABIActiveWithTailCallAndEH(t *testing.T) {
 	}
 	if cm.CodeImage != nil {
 		if cm.CodeImage != nil {
-		defer cm.CodeImage.Close()
-	}
+			defer cm.CodeImage.Close()
+		}
 	}
 
 	fStart := cm.Entry[1]

@@ -1303,57 +1303,8 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	return nil
 }
 
-func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
+func (b *irBuilder) lowerCallIndirect(_ *wasm.Reader) error {
 	return errRailIRFallback
-	typeIdx, err := r.U32()
-	if err != nil {
-		return errRailIRFallback
-	}
-	tableIdx, err := r.U32()
-	if err != nil {
-		return errRailIRFallback
-	}
-	if tableIdx != 0 || !b.immutableTable.preparedLocal || b.importedFuncs != 0 {
-		return errRailIRFallback
-	}
-	ft, ok := b.m.TypeFunc(typeIdx)
-	if !ok || !sigFitsRegABI(ft) || len(ft.Results) > 1 {
-		return errRailIRFallback
-	}
-	if _, ok := b.m.StructuralTypeKeyChecked(typeIdx); !ok {
-		return errRailIRFallback
-	}
-	p := len(ft.Params)
-	if len(b.valStack) < p+1 {
-		return errRailIRFallback
-	}
-	idxVal, err := b.popVal()
-	if err != nil {
-		return err
-	}
-	argStart := len(b.fn.extraArgs)
-	b.fn.extraArgs = append(b.fn.extraArgs, b.valStack[len(b.valStack)-p:]...)
-	b.fn.extraArgs = append(b.fn.extraArgs, idxVal)
-	b.valStack = b.valStack[:len(b.valStack)-p]
-	b.memEpoch++
-	b.fn.hasAnyCall = true
-	resT := mtNone
-	if len(ft.Results) == 1 {
-		resT = mtOf(ft.Results[0])
-		if resT != mtI32 && resT != mtI64 && resT != mtF32 && resT != mtF64 {
-			return errRailIRFallback
-		}
-	}
-	id, err := b.addNode(irNode{
-		op: irCallIndirect, typ: resT, arg0: uint16(argStart), arg1: uint16(p + 1), imm32: typeIdx,
-	})
-	if err != nil {
-		return err
-	}
-	if resT != mtNone {
-		b.pushVal(id)
-	}
-	return nil
 }
 
 func (b *irBuilder) lowerLoad(r *wasm.Reader, op byte) error {
@@ -1849,7 +1800,7 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 				} else {
 					folded = false
 				}
-		case irI32And:
+			case irI32And:
 				res = a & c
 			case irI32Or:
 				res = a | c

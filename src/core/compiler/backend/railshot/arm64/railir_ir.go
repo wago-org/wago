@@ -31,16 +31,16 @@ const (
 type irOp uint8
 
 const (
-	irNop irOp = iota
-	irParam    // imm32 = param index
-	irPhi      // arg0 = phi index in fn.phis
-	irCopy          // arg0 = source ValueID (for live-range splitting at loop exits)
-	irHostBase      // arg0 = i32 guest addr -> X26 + UXTW(addr) (mtI64, hoisted out of call-free loops)
-	irHostConstBase // imm32 = guest const offset -> X26 + uint64(imm32) (mtI64, hoisted table base)
-	irConstI32 // imm64 = int32 value
-	irConstI64 // imm64 = int64 value
-	irConstF32 // imm64 = float32 bits
-	irConstF64 // imm64 = float64 bits
+	irNop           irOp = iota
+	irParam              // imm32 = param index
+	irPhi                // arg0 = phi index in fn.phis
+	irCopy               // arg0 = source ValueID (for live-range splitting at loop exits)
+	irHostBase           // arg0 = i32 guest addr -> X26 + UXTW(addr) (mtI64, hoisted out of call-free loops)
+	irHostConstBase      // imm32 = guest const offset -> X26 + uint64(imm32) (mtI64, hoisted table base)
+	irConstI32           // imm64 = int32 value
+	irConstI64           // imm64 = int64 value
+	irConstF32           // imm64 = float32 bits
+	irConstF64           // imm64 = float64 bits
 
 	// Integer unary
 	irI32Eqz
@@ -217,16 +217,16 @@ const (
 
 // Load/store sub-kinds encoded in irNode.sub.
 const (
-	irMemI32   uint8 = 0 // 4B
-	irMemI64   uint8 = 1 // 8B
-	irMemF32   uint8 = 2 // 4B float
-	irMemF64   uint8 = 3 // 8B float
-	irMemI8S   uint8 = 4 // 1B signed
-	irMemI8U   uint8 = 5 // 1B unsigned
-	irMemI16S  uint8 = 6 // 2B signed
-	irMemI16U  uint8 = 7 // 2B unsigned
-	irMemI32S  uint8 = 8 // 4B signed -> i64
-	irMemI32U  uint8 = 9 // 4B unsigned -> i64
+	irMemI32  uint8 = 0 // 4B
+	irMemI64  uint8 = 1 // 8B
+	irMemF32  uint8 = 2 // 4B float
+	irMemF64  uint8 = 3 // 8B float
+	irMemI8S  uint8 = 4 // 1B signed
+	irMemI8U  uint8 = 5 // 1B unsigned
+	irMemI16S uint8 = 6 // 2B signed
+	irMemI16U uint8 = 7 // 2B unsigned
+	irMemI32S uint8 = 8 // 4B signed -> i64
+	irMemI32U uint8 = 9 // 4B unsigned -> i64
 	// Flags OR'd into irNode.sub for hoisted host bases.
 	irMemHostBaseFlag  uint8 = 0x80 // arg0 is irHostBase (X26 + UXTW(addr)), imm32 is disp
 	irMemConstBaseFlag uint8 = 0x40 // arg2 is irHostConstBase (X26 + offset), arg0 is i32 index
@@ -284,12 +284,12 @@ type irNode struct {
 type irTermKind uint8
 
 const (
-	irTermNone irTermKind = iota
-	irTermJump            // unconditional jump to succ0
-	irTermBranch          // if cond != 0 -> succ0 else succ1
-	irTermBrTable         // switch cond -> extraTargets[targetStart : targetStart+targetCount], default = succ0
-	irTermReturn          // return val (or railIRNoVal if void)
-	irTermTrap            // unreachable
+	irTermNone    irTermKind = iota
+	irTermJump               // unconditional jump to succ0
+	irTermBranch             // if cond != 0 -> succ0 else succ1
+	irTermBrTable            // switch cond -> extraTargets[targetStart : targetStart+targetCount], default = succ0
+	irTermReturn             // return val (or railIRNoVal if void)
+	irTermTrap               // unreachable
 )
 
 type irPhiDesc struct {
@@ -313,23 +313,23 @@ type irEdgeMove struct {
 }
 
 type irBlock struct {
-	id          uint16
-	loopDepth   uint8
-	isLoopHdr   bool
-	loopEndBlk  uint16 // for loop headers: last block in loop body (inclusive)
-	idom        uint16
-	preds       []uint16
-	nodes       []uint16 // ordered ValueIDs emitted in this block
-	phis        []uint16 // ordered ValueIDs of irPhi nodes in this block
-	term        irTermKind
-	termCond    uint16 // ValueID for irTermBranch / irTermBrTable / irTermReturn
-	succ0       uint16 // true target / jump target / br_table default
-	succ1       uint16 // false target (for irTermBranch)
-	tableStart  uint32 // start in fn.tableTargets
-	tableCount  uint32
-	startPos    int32 // linear regalloc start pos
-	endPos      int32 // linear regalloc end pos
-	codeOff     int   // emitted ARM64 byte offset
+	id         uint16
+	loopDepth  uint8
+	isLoopHdr  bool
+	loopEndBlk uint16 // for loop headers: last block in loop body (inclusive)
+	idom       uint16
+	preds      []uint16
+	nodes      []uint16 // ordered ValueIDs emitted in this block
+	phis       []uint16 // ordered ValueIDs of irPhi nodes in this block
+	term       irTermKind
+	termCond   uint16 // ValueID for irTermBranch / irTermBrTable / irTermReturn
+	succ0      uint16 // true target / jump target / br_table default
+	succ1      uint16 // false target (for irTermBranch)
+	tableStart uint32 // start in fn.tableTargets
+	tableCount uint32
+	startPos   int32 // linear regalloc start pos
+	endPos     int32 // linear regalloc end pos
+	codeOff    int   // emitted ARM64 byte offset
 }
 
 type irInterval struct {
@@ -346,18 +346,18 @@ type irInterval struct {
 }
 
 type irFunc struct {
-	nodes        []irNode
-	blocks       []irBlock
-	phis         []irPhiDesc
-	phiInputs    []irPhiInput
-	extraArgs    []uint16
-	tableTargets []uint16
-	rpo          []uint16 // blocks in RPO order
-	intervals    []irInterval
-	callSites    []irCallSitePos
-	nParams      int
-	nLocals      int
-	resultType   machineType // mtNone for void
+	nodes         []irNode
+	blocks        []irBlock
+	phis          []irPhiDesc
+	phiInputs     []irPhiInput
+	extraArgs     []uint16
+	tableTargets  []uint16
+	rpo           []uint16 // blocks in RPO order
+	intervals     []irInterval
+	callSites     []irCallSitePos
+	nParams       int
+	nLocals       int
+	resultType    machineType // mtNone for void
 	numSpillGP    int
 	numSpillFP    int
 	callSaveSlots int
