@@ -3282,6 +3282,7 @@ func tryCompileRailIR(
 			}
 		}
 	}
+	ir.runLocalGVNAndCSE()
 	ir.runDCE()
 	if ir.hasAnyLoop {
 		ir.runLICM(guardMode)
