@@ -2383,7 +2383,11 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 		f64 := sub == irMemF64
 		d := e.destFP(nd, 0)
 		if useIdx {
-			a.FLdrIdxUXTW(d, base, idxReg, f64)
+			if nd.sub&irMemScaledIdxFlag != 0 {
+				a.FLdrIdxUXTWScaled(d, base, idxReg, f64)
+			} else {
+				a.FLdrIdxUXTW(d, base, idxReg, f64)
+			}
 		} else {
 			a.FLoadDisp(d, base, disp, f64)
 		}
@@ -2486,7 +2490,11 @@ func (e *irEmitter) emitStore(nd *irNode) {
 		f64 := sub == irMemF64
 		v := e.loadFP(nd.arg1, 1)
 		if useIdx {
-			a.FStrIdxUXTW(v, base, idxReg, f64)
+			if nd.sub&irMemScaledIdxFlag != 0 {
+				a.FStrIdxUXTWScaled(v, base, idxReg, f64)
+			} else {
+				a.FStrIdxUXTW(v, base, idxReg, f64)
+			}
 		} else {
 			a.FStoreDisp(base, disp, v, f64)
 		}

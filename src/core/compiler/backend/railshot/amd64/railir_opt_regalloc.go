@@ -2924,7 +2924,7 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
 					afterGP = afterGP.add(vn.physReg)
 				}
 			}
-			if depth == 0 && vn.block == bid && vn.op.isCompare() {
+			if depth == 0 && vn.block == bid && (vn.op.isCompare() || vn.op == irI32Shl || vn.op == irI64Shl) {
 				noteValReg(vn.arg0, 1)
 				if vn.arg1 != railIRNoVal && vn.op != irI32Eqz && vn.op != irI64Eqz {
 					noteValReg(vn.arg1, 1)

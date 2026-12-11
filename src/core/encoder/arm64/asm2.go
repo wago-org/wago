@@ -777,9 +777,22 @@ func (a *Asm) FLdrIdxUXTW(rt, rn, rm Reg, f64 bool) {
 	}
 }
 
+// FLdrIdxUXTWScaled loads scalar f32/f64 rt = [rn + uint32(rm)<<2/3] (scaled element index).
+func (a *Asm) FLdrIdxUXTWScaled(rt, rn, rm Reg, f64 bool) {
+	a.word(fbase(f64, 0xBC605800, 0xFC605800) | r(rm)<<16 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(rt))
+	}
+}
+
 // FStrIdxUXTW stores scalar f32/f64 rt to [rn + uint32(rm)] (unscaled byte offset).
 func (a *Asm) FStrIdxUXTW(rt, rn, rm Reg, f64 bool) {
 	a.word(fbase(f64, 0xBC204800, 0xFC204800) | r(rm)<<16 | r(rn)<<5 | r(rt))
+}
+
+// FStrIdxUXTWScaled stores scalar f32/f64 rt to [rn + uint32(rm)<<2/3] (scaled element index).
+func (a *Asm) FStrIdxUXTWScaled(rt, rn, rm Reg, f64 bool) {
+	a.word(fbase(f64, 0xBC205800, 0xFC205800) | r(rm)<<16 | r(rn)<<5 | r(rt))
 }
 
 // --- Loads / stores: scalar-FP + vector scaled-immediate offset ---

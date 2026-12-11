@@ -1098,9 +1098,6 @@ func (f *irFunc) runLICM(guardMode bool) {
 					continue
 				}
 				sub := nd.sub &^ irMemFlagMask
-				if sub == irMemF32 || sub == irMemF64 {
-					continue
-				}
 				sz := irMemSizeBytes(sub)
 				var shift uint64
 				switch sz {

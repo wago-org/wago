@@ -477,6 +477,22 @@ func (e *irEmitter) computeUsesAndFusions() {
 				if pn.op.isCompare() && !pn.op.isFloatCompare() {
 					e.fused[prevEmit] = true
 				}
+			} else if prevEmit != railIRNoVal && (nd.op == irI32Add || nd.op == irI64Add) && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
+				pn := &e.ir.nodes[prevEmit]
+				wantShl := irI32Shl
+				mask := uint64(31)
+				if nd.op == irI64Add {
+					wantShl = irI64Shl
+					mask = 63
+				}
+				if pn.op == wantShl && pn.arg1 != railIRNoVal {
+					if cn := &e.ir.nodes[pn.arg1]; cn.op.isConst() {
+						amt := cn.imm64 & mask
+						if amt >= 1 && amt <= 3 {
+							e.fused[prevEmit] = true
+						}
+					}
+				}
 			}
 			prevEmit = nid
 		}
@@ -638,6 +654,24 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irI32Add, irI64Add:
 		w := nd.op == irI64Add
 		d := e.destGP(nd, RAX)
+		// Fuse ADD(x, SHL(y, 1/2/3)) into 1-instruction LEA d, [x + y*scale].
+		if e.fused[nd.arg1] || e.fused[nd.arg0] {
+			shV, otherV := nd.arg1, nd.arg0
+			if e.fused[nd.arg0] {
+				shV, otherV = nd.arg0, nd.arg1
+			}
+			shNd := &e.ir.nodes[shV]
+			mask := uint64(31)
+			if w {
+				mask = 63
+			}
+			scale := uint8(e.ir.nodes[shNd.arg1].imm64 & mask)
+			rBase := e.loadGP(otherV, RAX)
+			rIdx := e.loadGP(shNd.arg0, RDX)
+			a.LeaScaledW(d, rBase, rIdx, scale, 0, w)
+			e.commitGP(nd, d)
+			return
+		}
 		aNd := &e.ir.nodes[nd.arg0]
 		bNd := &e.ir.nodes[nd.arg1]
 		// Use 3-address LEA when adding an encodable int32 immediate or two registers!
