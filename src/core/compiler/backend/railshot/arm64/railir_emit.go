@@ -1929,7 +1929,11 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 	}
 	d := e.destGP(nd, X0)
 	if useIdx {
-		a.LdrIdxUXTW(d, base, idxReg, size, signed, wide)
+		if nd.sub&irMemScaledIdxFlag != 0 {
+			a.LdrIdxUXTWScaled(d, base, idxReg, size, signed, wide)
+		} else {
+			a.LdrIdxUXTW(d, base, idxReg, size, signed, wide)
+		}
 	} else if disp == 0 {
 		switch size {
 		case 1:
@@ -2023,7 +2027,11 @@ func (e *irEmitter) emitStore(nd *irNode) {
 	}
 	v := e.loadGP(nd.arg1, X1)
 	if useIdx {
-		a.StrIdxUXTW(v, base, idxReg, size)
+		if nd.sub&irMemScaledIdxFlag != 0 {
+			a.StrIdxUXTWScaled(v, base, idxReg, size)
+		} else {
+			a.StrIdxUXTW(v, base, idxReg, size)
+		}
 		return
 	}
 	switch size {

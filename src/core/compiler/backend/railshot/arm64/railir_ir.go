@@ -227,10 +227,11 @@ const (
 	irMemI16U uint8 = 7 // 2B unsigned
 	irMemI32S uint8 = 8 // 4B signed -> i64
 	irMemI32U uint8 = 9 // 4B unsigned -> i64
-	// Flags OR'd into irNode.sub for hoisted host bases.
+	// Flags OR'd into irNode.sub for hoisted host bases and scaled indexing.
 	irMemHostBaseFlag  uint8 = 0x80 // arg0 is irHostBase (X26 + UXTW(addr)), imm32 is disp
 	irMemConstBaseFlag uint8 = 0x40 // arg2 is irHostConstBase (X26 + offset), arg0 is i32 index
-	irMemFlagMask      uint8 = 0xC0
+	irMemScaledIdxFlag uint8 = 0x20 // arg0 is unshifted index (KnownLZ >= log2(size)), use UXTW #s
+	irMemFlagMask      uint8 = 0xE0
 )
 
 func (op irOp) isPure() bool {

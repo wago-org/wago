@@ -242,6 +242,38 @@ func (f *irFunc) runDCE() {
 	}
 }
 
+// irKnownLZ32 returns a conservative lower bound on leading zero bits of a 32-bit
+// unsigned SSA value (used for Rule E1 scaled UXTW #s addressing legality).
+func (f *irFunc) irKnownLZ32(v uint16) int {
+	if v == railIRNoVal || int(v) >= len(f.nodes) {
+		return 0
+	}
+	nd := &f.nodes[v]
+	switch nd.op {
+	case irConstI32:
+		return bits.LeadingZeros32(uint32(nd.imm64))
+	case irI32And:
+		if int(nd.arg1) < len(f.nodes) && f.nodes[nd.arg1].op == irConstI32 {
+			return bits.LeadingZeros32(uint32(f.nodes[nd.arg1].imm64))
+		}
+		if int(nd.arg0) < len(f.nodes) && f.nodes[nd.arg0].op == irConstI32 {
+			return bits.LeadingZeros32(uint32(f.nodes[nd.arg0].imm64))
+		}
+	case irI32ShrU:
+		if int(nd.arg1) < len(f.nodes) && f.nodes[nd.arg1].op == irConstI32 {
+			return int(f.nodes[nd.arg1].imm64 & 31)
+		}
+	case irLoad:
+		switch nd.sub &^ irMemFlagMask {
+		case irMemI8U:
+			return 24
+		case irMemI16U:
+			return 16
+		}
+	}
+	return 0
+}
+
 func (f *irFunc) runLICM(guardMode bool) {
 	// Map block ID -> RPO index for dominance/preheader checks.
 	rpoIdx := make([]int, len(f.blocks))
@@ -714,6 +746,47 @@ func (f *irFunc) runLICM(guardMode bool) {
 				newNodes = append(newNodes, nid)
 			}
 			b.nodes = newNodes
+		}
+
+		// Rule E1: Fold i32.shl(idx, log2(size)) into scaled ARM64 [X26, W_idx, UXTW #s]
+		// when offset == 0 and KnownLZ32(idx) >= log2(size) proves zero 32-bit wraparound.
+		foldedScale := false
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemFlagMask != 0 || nd.imm32 != 0 {
+					continue
+				}
+				sub := nd.sub &^ irMemFlagMask
+				if sub == irMemF32 || sub == irMemF64 {
+					continue
+				}
+				sz := irMemSizeBytes(sub)
+				var shift uint64
+				switch sz {
+				case 2:
+					shift = 1
+				case 4:
+					shift = 2
+				case 8:
+					shift = 3
+				default:
+					continue
+				}
+				shNd := &f.nodes[nd.arg0]
+				if shNd.op == irI32Shl && shNd.arg1 != railIRNoVal && f.nodes[shNd.arg1].op == irConstI32 && (f.nodes[shNd.arg1].imm64&31) == shift {
+					idxV := shNd.arg0
+					if !f.nodes[idxV].op.isConst() && f.irKnownLZ32(idxV) >= int(shift) {
+						nd.arg0 = idxV
+						nd.sub |= irMemScaledIdxFlag
+						foldedScale = true
+					}
+				}
+			}
+		}
+		if foldedScale {
+			f.runDCE()
 		}
 	}
 }
