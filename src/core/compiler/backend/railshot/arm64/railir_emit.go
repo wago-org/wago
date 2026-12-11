@@ -230,6 +230,17 @@ func (e *irEmitter) emitRematAddGP(dst Reg, nd *irNode) {
 			a.AddImm32(dst, baseReg, uint32(delta))
 		} else if delta >= -4095 && delta < 0 {
 			a.SubImm32(dst, baseReg, uint32(-delta))
+		} else if delta > 0 && delta <= 0xFFFFFF {
+			a.AddImm32LSL12(dst, baseReg, uint32(delta)&0xFFF000)
+			if lo := uint32(delta) & 0xFFF; lo != 0 {
+				a.AddImm32(dst, dst, lo)
+			}
+		} else if delta < 0 && -delta <= 0xFFFFFF {
+			u := uint32(-delta)
+			a.SubImm32LSL12(dst, baseReg, u&0xFFF000)
+			if lo := u & 0xFFF; lo != 0 {
+				a.SubImm32(dst, dst, lo)
+			}
 		} else {
 			tmp := X17
 			if dst == X17 {
@@ -249,6 +260,17 @@ func (e *irEmitter) emitRematAddGP(dst Reg, nd *irNode) {
 		a.AddImm64(dst, baseReg, uint32(delta))
 	} else if delta >= -4095 && delta < 0 {
 		a.SubImm64(dst, baseReg, uint32(-delta))
+	} else if delta > 0 && delta <= 0xFFFFFF {
+		a.AddImm64LSL12(dst, baseReg, uint32(delta)&0xFFF000)
+		if lo := uint32(delta) & 0xFFF; lo != 0 {
+			a.AddImm64(dst, dst, lo)
+		}
+	} else if delta < 0 && -delta <= 0xFFFFFF {
+		u := uint32(-delta)
+		a.SubImm64LSL12(dst, baseReg, u&0xFFF000)
+		if lo := u & 0xFFF; lo != 0 {
+			a.SubImm64(dst, dst, lo)
+		}
 	} else {
 		tmp := X17
 		if dst == X17 {

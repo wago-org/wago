@@ -4020,13 +4020,13 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					if nd.op == irI32Sub {
 						d32 = -d32
 					}
-					immOK := (nd.op == irI32Add || nd.op == irI32Sub) && d32 >= -4095 && d32 <= 4095
+					immOK := (nd.op == irI32Add || nd.op == irI32Sub) && d32 >= -0xFFFFFF && d32 <= 0xFFFFFF
 					if !immOK && (nd.op == irI64Add || nd.op == irI64Sub) {
 						d64 := int64(cNd.imm64)
 						if nd.op == irI64Sub {
 							d64 = -d64
 						}
-						immOK = d64 >= -4095 && d64 <= 4095
+						immOK = d64 >= -0xFFFFFF && d64 <= 0xFFFFFF
 					}
 					if immOK {
 						callSafe := true
