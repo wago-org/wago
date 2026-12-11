@@ -2677,5 +2677,252 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			f.nodes[fpSpillVals[i]].homeSlot = int16(f.numSpillGP + int(s.Offset/8))
 		}
 	}
+
+	// Post-regalloc backedge/merge Phi-def coalescing: when a block b computes a
+	// value v feeding a Phi p in successor succ (e.g. `i_next = i + 1; b hdr`),
+	// linear scan assigns v != p.physReg because p is live across the loop. If
+	// p.physReg is dead after v in b and not needed by any other Phi/successor,
+	// retarget v.physReg = p.physReg directly to eliminate the edge MOV.
+	f.coalesceEdgePhiDefs(liveIn, words, rpoIdx)
 	return nil
+}
+
+func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
+	nNodes := len(f.nodes)
+	testLiveIn := func(bid, v uint16) bool {
+		if bid == railIRNoBlock || rpoIdx[bid] < 0 || v == railIRNoVal || int(v) >= nNodes {
+			return false
+		}
+		return liveIn[int(bid)*words+int(v)/64]&(1<<(v&63)) != 0
+	}
+	// Collect regs live-in to a block (excluding its own Phis, which are defined at startPos).
+	liveInRegs := func(bid uint16) (gp, fp regMask) {
+		if bid == railIRNoBlock || rpoIdx[bid] < 0 {
+			return 0, 0
+		}
+		bo := int(bid) * words
+		for w := 0; w < words; w++ {
+			for m := liveIn[bo+w]; m != 0; m &= m - 1 {
+				v := w*64 + bits.TrailingZeros64(m)
+				if v >= nNodes {
+					continue
+				}
+				nd := &f.nodes[v]
+				if nd.physReg != regNone {
+					if nd.typ.isFloat() {
+						fp = fp.add(nd.physReg)
+					} else {
+						gp = gp.add(nd.physReg)
+					}
+				}
+			}
+		}
+		return gp, fp
+	}
+
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if len(b.nodes) == 0 {
+			continue
+		}
+		var targetSucc, otherSucc uint16 = railIRNoBlock, railIRNoBlock
+		switch b.term {
+		case irTermJump:
+			targetSucc = b.succ0
+		case irTermBranch:
+			// Prefer the loop-header backedge successor if present.
+			if b.succ0 != railIRNoBlock && f.blocks[b.succ0].isLoopHdr {
+				targetSucc, otherSucc = b.succ0, b.succ1
+			} else if b.succ1 != railIRNoBlock && f.blocks[b.succ1].isLoopHdr {
+				targetSucc, otherSucc = b.succ1, b.succ0
+			} else if b.succ0 != railIRNoBlock && len(f.blocks[b.succ0].phis) > 0 {
+				targetSucc, otherSucc = b.succ0, b.succ1
+			} else if b.succ1 != railIRNoBlock && len(f.blocks[b.succ1].phis) > 0 {
+				targetSucc, otherSucc = b.succ1, b.succ0
+			}
+		default:
+			continue
+		}
+		if targetSucc == railIRNoBlock || rpoIdx[targetSucc] < 0 || len(f.blocks[targetSucc].phis) == 0 {
+			continue
+		}
+		sb := &f.blocks[targetSucc]
+
+		// Map srcVal -> target Phi node ID for edge bid -> targetSucc.
+		// Track regs live-in to targetSucc, otherSucc, and regs read by other Phis.
+		var phiSrcMap map[uint16]uint16
+		var multiFeed map[uint16]bool
+		for _, pnid := range sb.phis {
+			pnd := &f.nodes[pnid]
+			if pnd.dead || pnd.physReg == regNone {
+				continue
+			}
+			p := &f.phis[pnd.arg0]
+			for i := uint16(0); i < p.inCount; i++ {
+				inp := f.phiInputs[p.inStart+uint32(i)]
+				if inp.pred != bid || inp.val == railIRNoVal || int(inp.val) >= nNodes {
+					continue
+				}
+				src := &f.nodes[inp.val]
+				if src.dead || src.block != bid || src.physReg == regNone || src.physReg == pnd.physReg {
+					continue
+				}
+				if src.op.isConst() || src.op == irParam || src.op == irPhi || src.op == irCall || src.op == irCallIndirect {
+					continue
+				}
+				if phiSrcMap == nil {
+					phiSrcMap = make(map[uint16]uint16, 4)
+				}
+				if _, dup := phiSrcMap[inp.val]; dup {
+					if multiFeed == nil {
+						multiFeed = make(map[uint16]bool, 2)
+					}
+					multiFeed[inp.val] = true
+				} else {
+					phiSrcMap[inp.val] = pnid
+				}
+			}
+		}
+		if len(phiSrcMap) == 0 {
+			continue
+		}
+
+		// Compute forbidden registers at block exit:
+		// 1. Live-in to targetSucc or otherSucc.
+		// 2. Used by any Phi in otherSucc from bid.
+		forbGP, forbFP := liveInRegs(targetSucc)
+		if otherSucc != railIRNoBlock && rpoIdx[otherSucc] >= 0 {
+			ogp, ofp := liveInRegs(otherSucc)
+			forbGP |= ogp
+			forbFP |= ofp
+			for _, pnid := range f.blocks[otherSucc].phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				p := &f.phis[f.nodes[pnid].arg0]
+				for i := uint16(0); i < p.inCount; i++ {
+					inp := f.phiInputs[p.inStart+uint32(i)]
+					if inp.pred == bid && inp.val != railIRNoVal && int(inp.val) < nNodes {
+						sn := &f.nodes[inp.val]
+						if sn.physReg != regNone {
+							if sn.typ.isFloat() {
+								forbFP = forbFP.add(sn.physReg)
+							} else {
+								forbGP = forbGP.add(sn.physReg)
+							}
+						}
+						// Also forbid retargeting inp.val itself since otherSucc's Phi reads it.
+						delete(phiSrcMap, inp.val)
+					}
+				}
+			}
+		}
+		if len(phiSrcMap) == 0 {
+			continue
+		}
+
+		// Walk b.nodes backward from the end, tracking every register read or written
+		// by nodes after the current position (starting with b.termCond).
+		// Stop at any call site (cannot move reg across a call without updating saveGP/saveFP).
+		var afterGP, afterFP regMask
+		noteValReg := func(v uint16, skipVal uint16) {
+			if v == railIRNoVal || v == skipVal || int(v) >= nNodes {
+				return
+			}
+			vn := &f.nodes[v]
+			if vn.physReg != regNone {
+				if vn.typ.isFloat() {
+					afterFP = afterFP.add(vn.physReg)
+				} else {
+					afterGP = afterGP.add(vn.physReg)
+				}
+			}
+		}
+		if b.termCond != railIRNoVal {
+			noteValReg(b.termCond, railIRNoVal)
+		}
+
+		for j := len(b.nodes) - 1; j >= 0; j-- {
+			nid := b.nodes[j]
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			if nd.op == irCall || nd.op == irCallIndirect {
+				break
+			}
+			if pnid, ok := phiSrcMap[nid]; ok && !multiFeed[nid] && !testLiveIn(targetSucc, nid) && !testLiveIn(otherSucc, nid) {
+				targetReg := f.nodes[pnid].physReg
+				isFP := nd.typ.isFloat()
+				// Check targetReg is not forbidden at exit, not touched by any later
+				// instruction in b, and not read by any OTHER Phi in targetSucc from bid.
+				conflict := false
+				if isFP {
+					conflict = forbFP.has(targetReg) || afterFP.has(targetReg)
+				} else {
+					conflict = forbGP.has(targetReg) || afterGP.has(targetReg)
+				}
+				if !conflict {
+					// Check no OTHER Phi in targetSucc reads targetReg from bid.
+					for _, opn := range sb.phis {
+						if opn == pnid || f.nodes[opn].dead {
+							continue
+						}
+						op := &f.phis[f.nodes[opn].arg0]
+						for i := uint16(0); i < op.inCount; i++ {
+							inp := f.phiInputs[op.inStart+uint32(i)]
+							if inp.pred == bid && inp.val != railIRNoVal && int(inp.val) < nNodes {
+								sn := &f.nodes[inp.val]
+								if sn.physReg == targetReg && sn.typ.isFloat() == isFP {
+									conflict = true
+									break
+								}
+							}
+						}
+						if conflict {
+							break
+						}
+					}
+				}
+				if !conflict {
+					// Also verify that if b.termCond == nid or a later node in b used nid,
+					// it didn't conflict — wait: we added b.termCond's OLD reg to afterGP,
+					// and any later node in b that used nid added nid's OLD reg (not targetReg!).
+					// So targetReg is genuinely unused after j (except by nid itself if we now assign it!).
+					nd.physReg = targetReg
+				}
+			}
+			// Record nid's def reg and operand regs into afterGP/afterFP for earlier nodes.
+			if nd.physReg != regNone {
+				if nd.typ.isFloat() {
+					afterFP = afterFP.add(nd.physReg)
+				} else {
+					afterGP = afterGP.add(nd.physReg)
+				}
+			}
+			switch nd.op {
+			case irSelect, irMemCopy, irMemFill:
+				noteValReg(nd.arg0, railIRNoVal)
+				noteValReg(nd.arg1, railIRNoVal)
+				noteValReg(nd.arg2, railIRNoVal)
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+			case irLoad:
+				noteValReg(nd.arg0, railIRNoVal)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					noteValReg(nd.arg2, railIRNoVal)
+				}
+			case irStore:
+				noteValReg(nd.arg0, railIRNoVal)
+				noteValReg(nd.arg1, railIRNoVal)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					noteValReg(nd.arg2, railIRNoVal)
+				}
+			default:
+				noteValReg(nd.arg0, railIRNoVal)
+				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap {
+					noteValReg(nd.arg1, railIRNoVal)
+				}
+			}
+		}
+	}
 }

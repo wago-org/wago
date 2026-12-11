@@ -2406,5 +2406,223 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			f.nodes[fpSpillVals[i]].homeSlot = int16(f.numSpillGP + int(s.Offset/8))
 		}
 	}
+
+	// Post-regalloc backedge/merge Phi-def coalescing to eliminate edge MOVs.
+	f.coalesceEdgePhiDefs(liveIn, words, rpoIdx)
 	return nil
+}
+
+func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
+	nNodes := len(f.nodes)
+	testLiveIn := func(bid, v uint16) bool {
+		if bid == railIRNoBlock || rpoIdx[bid] < 0 || v == railIRNoVal || int(v) >= nNodes {
+			return false
+		}
+		return liveIn[int(bid)*words+int(v)/64]&(1<<(v&63)) != 0
+	}
+	liveInRegs := func(bid uint16) (gp, fp regMask) {
+		if bid == railIRNoBlock || rpoIdx[bid] < 0 {
+			return 0, 0
+		}
+		bo := int(bid) * words
+		for w := 0; w < words; w++ {
+			for m := liveIn[bo+w]; m != 0; m &= m - 1 {
+				v := w*64 + bits.TrailingZeros64(m)
+				if v >= nNodes {
+					continue
+				}
+				nd := &f.nodes[v]
+				if nd.physReg != regNone {
+					if nd.typ.isFloat() {
+						fp = fp.add(nd.physReg)
+					} else {
+						gp = gp.add(nd.physReg)
+					}
+				}
+			}
+		}
+		return gp, fp
+	}
+
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if len(b.nodes) == 0 {
+			continue
+		}
+		var targetSucc, otherSucc uint16 = railIRNoBlock, railIRNoBlock
+		switch b.term {
+		case irTermJump:
+			targetSucc = b.succ0
+		case irTermBranch:
+			if b.succ0 != railIRNoBlock && f.blocks[b.succ0].isLoopHdr {
+				targetSucc, otherSucc = b.succ0, b.succ1
+			} else if b.succ1 != railIRNoBlock && f.blocks[b.succ1].isLoopHdr {
+				targetSucc, otherSucc = b.succ1, b.succ0
+			} else if b.succ0 != railIRNoBlock && len(f.blocks[b.succ0].phis) > 0 {
+				targetSucc, otherSucc = b.succ0, b.succ1
+			} else if b.succ1 != railIRNoBlock && len(f.blocks[b.succ1].phis) > 0 {
+				targetSucc, otherSucc = b.succ1, b.succ0
+			}
+		default:
+			continue
+		}
+		if targetSucc == railIRNoBlock || rpoIdx[targetSucc] < 0 || len(f.blocks[targetSucc].phis) == 0 {
+			continue
+		}
+		sb := &f.blocks[targetSucc]
+
+		var phiSrcMap map[uint16]uint16
+		var multiFeed map[uint16]bool
+		for _, pnid := range sb.phis {
+			pnd := &f.nodes[pnid]
+			if pnd.dead || pnd.physReg == regNone {
+				continue
+			}
+			p := &f.phis[pnd.arg0]
+			for i := uint16(0); i < p.inCount; i++ {
+				inp := f.phiInputs[p.inStart+uint32(i)]
+				if inp.pred != bid || inp.val == railIRNoVal || int(inp.val) >= nNodes {
+					continue
+				}
+				src := &f.nodes[inp.val]
+				if src.dead || src.block != bid || src.physReg == regNone || src.physReg == pnd.physReg {
+					continue
+				}
+				if src.op.isConst() || src.op == irParam || src.op == irPhi || src.op == irCall || src.op == irCallIndirect {
+					continue
+				}
+				if phiSrcMap == nil {
+					phiSrcMap = make(map[uint16]uint16, 4)
+				}
+				if _, dup := phiSrcMap[inp.val]; dup {
+					if multiFeed == nil {
+						multiFeed = make(map[uint16]bool, 2)
+					}
+					multiFeed[inp.val] = true
+				} else {
+					phiSrcMap[inp.val] = pnid
+				}
+			}
+		}
+		if len(phiSrcMap) == 0 {
+			continue
+		}
+
+		forbGP, forbFP := liveInRegs(targetSucc)
+		if otherSucc != railIRNoBlock && rpoIdx[otherSucc] >= 0 {
+			ogp, ofp := liveInRegs(otherSucc)
+			forbGP |= ogp
+			forbFP |= ofp
+			for _, pnid := range f.blocks[otherSucc].phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				p := &f.phis[f.nodes[pnid].arg0]
+				for i := uint16(0); i < p.inCount; i++ {
+					inp := f.phiInputs[p.inStart+uint32(i)]
+					if inp.pred == bid && inp.val != railIRNoVal && int(inp.val) < nNodes {
+						sn := &f.nodes[inp.val]
+						if sn.physReg != regNone {
+							if sn.typ.isFloat() {
+								forbFP = forbFP.add(sn.physReg)
+							} else {
+								forbGP = forbGP.add(sn.physReg)
+							}
+						}
+						delete(phiSrcMap, inp.val)
+					}
+				}
+			}
+		}
+		if len(phiSrcMap) == 0 {
+			continue
+		}
+
+		var afterGP, afterFP regMask
+		noteValReg := func(v uint16) {
+			if v == railIRNoVal || int(v) >= nNodes {
+				return
+			}
+			vn := &f.nodes[v]
+			if vn.physReg != regNone {
+				if vn.typ.isFloat() {
+					afterFP = afterFP.add(vn.physReg)
+				} else {
+					afterGP = afterGP.add(vn.physReg)
+				}
+			}
+		}
+		if b.termCond != railIRNoVal {
+			noteValReg(b.termCond)
+		}
+
+		for j := len(b.nodes) - 1; j >= 0; j-- {
+			nid := b.nodes[j]
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			if nd.op == irCall || nd.op == irCallIndirect {
+				break
+			}
+			if pnid, ok := phiSrcMap[nid]; ok && !multiFeed[nid] && !testLiveIn(targetSucc, nid) && !testLiveIn(otherSucc, nid) {
+				targetReg := f.nodes[pnid].physReg
+				isFP := nd.typ.isFloat()
+				conflict := false
+				if isFP {
+					conflict = forbFP.has(targetReg) || afterFP.has(targetReg)
+				} else {
+					conflict = forbGP.has(targetReg) || afterGP.has(targetReg)
+				}
+				if !conflict {
+					for _, opn := range sb.phis {
+						if opn == pnid || f.nodes[opn].dead {
+							continue
+						}
+						op := &f.phis[f.nodes[opn].arg0]
+						for i := uint16(0); i < op.inCount; i++ {
+							inp := f.phiInputs[op.inStart+uint32(i)]
+							if inp.pred == bid && inp.val != railIRNoVal && int(inp.val) < nNodes {
+								sn := &f.nodes[inp.val]
+								if sn.physReg == targetReg && sn.typ.isFloat() == isFP {
+									conflict = true
+									break
+								}
+							}
+						}
+						if conflict {
+							break
+						}
+					}
+				}
+				if !conflict {
+					nd.physReg = targetReg
+				}
+			}
+			if nd.physReg != regNone {
+				if nd.typ.isFloat() {
+					afterFP = afterFP.add(nd.physReg)
+				} else {
+					afterGP = afterGP.add(nd.physReg)
+				}
+			}
+			switch nd.op {
+			case irSelect, irMemCopy, irMemFill:
+				noteValReg(nd.arg0)
+				noteValReg(nd.arg1)
+				noteValReg(nd.arg2)
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+			case irLoad:
+				noteValReg(nd.arg0)
+			case irStore:
+				noteValReg(nd.arg0)
+				noteValReg(nd.arg1)
+			default:
+				noteValReg(nd.arg0)
+				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap {
+					noteValReg(nd.arg1)
+				}
+			}
+		}
+	}
 }

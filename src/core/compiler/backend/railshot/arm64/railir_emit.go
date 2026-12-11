@@ -2879,8 +2879,8 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		})
 		adrAt := a.Adr(X16)
 		a.LdrswIdxUXTWShift2(X17, X16, rIdx)
-		a.Add64(X16, X16, X17)
-		a.Br(X16)
+		a.Add64(X17, X16, X17)
+		a.Br(X17)
 		tableOff := a.Len()
 		if !a.PatchAdr(adrAt, tableOff) {
 			return
@@ -3366,7 +3366,7 @@ func tryCompileRailIR(
 				totalLoopSpills += blkSpills
 			}
 		}
-		if hasHugeLoopBrTable || (hasBigLoopBrTable && maxLoopPhis >= 4) || maxBlockSpills > 24 || (ir.hasAnyCall && totalLoopSpills > 64) || (!ir.hasAnyLoop && ir.hasAnyCall && ir.numSpillGP+ir.numSpillFP > 8) {
+		if hasHugeLoopBrTable || (hasBigLoopBrTable && maxLoopPhis >= 16) || maxBlockSpills > 24 || (ir.hasAnyCall && totalLoopSpills > 64) || (!ir.hasAnyLoop && ir.hasAnyCall && ir.numSpillGP+ir.numSpillFP > 8) {
 			return nil, nil, 0, errRailIRFallback
 		}
 	}
