@@ -152,6 +152,8 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 				}
 				if int(label) == depth {
 					hasBackedge = true
+				} else if int(label) > depth {
+					plan.hasEarlyExit = true
 				}
 			}
 			continue
@@ -305,18 +307,33 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 	}
 
 	// Build list of lendable outer pins (Use-Gap Lending: LiveIn(C) \ UsedIn(C)).
-	// Only eligible in call-free loops of usesCalls functions where lsMem lazy
-	// recovery is active and no enclosing control frame requires the outer pin.
+	// When the loop has no early exits (!plan.hasEarlyExit), ANY unused whole-function
+	// pin can be safely saved before the loop and reloaded at loop end (1 STR + 1 LDR
+	// outside the loop), giving every inner loop its own full GP+FP register file!
 	var lendGP [maxLoopLeaseGP]uint16
 	var lendFP [maxLoopLeaseFP]uint16
 	nLendGP, nLendFP := 0, 0
-	if !plan.hasCall && f.usesCalls && !f.moduleEH && f.pinSlotMask != 0 {
+	isTempLeased := func(loc int) bool {
+		for k := 0; k < int(f.loopLocalLeaseN); k++ {
+			p := &f.loopLocalLeaseStack[k]
+			for j := 0; j < int(p.count); j++ {
+				if int(p.local[j]) == loc {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if !plan.hasCall && !plan.hasEarlyExit && !f.moduleEH && f.pinSlotMask != 0 {
 		for m := f.pinSlotMask; m != 0; m &= m - 1 {
 			slot := bits.TrailingZeros64(m)
 			if plan.usedPinsMask&(1<<uint(slot)) != 0 {
 				continue // outer pin IS used inside this loop
 			}
 			outer := int(f.pinnedLocals[slot])
+			if isTempLeased(outer) {
+				continue
+			}
 			d := f.locals[outer]
 			if d.reg == regNone || d.state == lsConstZero || f.localType[outer] == mtV128 {
 				continue
@@ -332,26 +349,6 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 				if (d.reg == mergeReg && f.regMerge) || f.pinned.has(d.reg) || f.regUser[d.reg] != nilNodeID {
 					continue
 				}
-			}
-			// Ensure no enclosing control frame already recorded a register contract for this slot.
-			enclosingNeedsReg := false
-			for ci := range f.ctrl {
-				cfr := &f.ctrl[ci]
-				if cfr.has(ctrlLoopCallFree) || cfr.has(ctrlCallFreeRegion) {
-					enclosingNeedsReg = true
-					break
-				}
-				if bs := f.frameBranchState(cfr); !bs.empty() && bs.get(slot) != lsMem {
-					enclosingNeedsReg = true
-					break
-				}
-				if es := f.frameEntryState(cfr); !es.empty() && es.get(slot) != lsMem {
-					enclosingNeedsReg = true
-					break
-				}
-			}
-			if enclosingNeedsReg {
-				continue
 			}
 			if d.isFloat {
 				if nLendFP < len(lendFP) {
@@ -452,10 +449,11 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 	plan.depth = uint32(len(f.ctrl) + 1)
 	for i := 0; i < out; i++ {
 		x, reg, isFloat := int(plan.local[i]), plan.reg[i], plan.isFloat[i]
-		if outer := plan.lentOuter[i]; outer != noLentOuter {
-			// Publish outer pin once if dirty (0 stores if lsStackReg or lsMem),
-			// then mark it lsMem so inner control merges never touch its reg.
-			if f.locals[outer].state == lsReg {
+		outer := plan.lentOuter[i]
+		if outer != noLentOuter {
+			// Save outer pin once if dirty (0 stores if lsStackReg or lsMem).
+			plan.lentOuterState[i] = f.locals[outer].state
+			if !f.usesCalls || f.locals[outer].state == lsReg {
 				f.storeLocalReg(int(outer), reg, isFloat)
 			}
 			f.locals[outer].state = lsMem
@@ -466,6 +464,13 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 			plan.written[i] = true
 		}
 		f.setLocalPin(x, reg, isFloat)
+		if outer != noLentOuter {
+			// Hide outer's pinSlot AFTER setLocalPin allocates a distinct slot
+			// for x, so inner control merges never touch outer's slot.
+			if outerSlot := f.locals[outer].pinSlot; outerSlot != unpinnedSlot {
+				f.pinSlotMask &^= 1 << outerSlot
+			}
+		}
 		if zero {
 			f.materializeZeroLocal(x, false)
 			f.locals[x].state = lsReg
@@ -511,14 +516,27 @@ func (f *fn) finishLoopLocalLease(depth int) {
 		f.clearLocalPin(x)
 		f.locals[x].state = lsMem
 		if outer := plan.lentOuter[i]; outer != noLentOuter {
-			// Restore physical ownership mask to the lent outer pin with lazy
-			// destination-driven exit state (lsMem: zero eager reload!).
+			// Restore outer pinSlot and physical ownership mask; reload outer
+			// from its home if the enclosing scope expects it resident.
+			if outerSlot := f.locals[outer].pinSlot; outerSlot != unpinnedSlot {
+				f.pinSlotMask |= 1 << outerSlot
+			}
 			if isFloat {
 				f.fpinnedLocalMask = f.fpinnedLocalMask.add(reg)
 			} else {
 				f.pinnedLocalMask = f.pinnedLocalMask.add(reg)
 			}
-			f.locals[outer].state = lsMem
+			prevState := plan.lentOuterState[i]
+			if !f.unreachable && (!f.usesCalls || prevState == lsReg || prevState == lsStackReg) {
+				f.loadLocalReg(int(outer), reg, isFloat)
+				if f.usesCalls {
+					f.locals[outer].state = lsStackReg
+				} else {
+					f.locals[outer].state = lsReg
+				}
+			} else {
+				f.locals[outer].state = lsMem
+			}
 		}
 	}
 	f.loopLocalLeaseN--
@@ -548,17 +566,19 @@ func (f *fn) publishTemporaryLoopExit(fr *ctrlFrame) {
 			return
 		}
 		for i := 0; i < int(p.count); i++ {
-			if !p.written[i] {
-				continue
-			}
 			x := int(p.local[i])
-			if p.hasCall && f.locals[x].state == lsMem {
-				continue
+			if p.written[i] && !(p.hasCall && f.locals[x].state == lsMem) {
+				f.storeLocalReg(x, p.reg[i], p.isFloat[i])
+				// Both locations now hold the source value. Ordinary convergence can
+				// reuse this publication; a cold edge restores the hot state snapshot.
+				f.locals[x].state = lsStackReg
 			}
-			f.storeLocalReg(x, p.reg[i], p.isFloat[i])
-			// Both locations now hold the source value. Ordinary convergence can
-			// reuse this publication; a cold edge restores the hot state snapshot.
-			f.locals[x].state = lsStackReg
+			if outer := p.lentOuter[i]; outer != noLentOuter && fr.kind != cfFunc && !f.frameLocalsDie(fr) {
+				prevState := p.lentOuterState[i]
+				if !f.usesCalls || prevState == lsReg || prevState == lsStackReg {
+					f.loadLocalReg(int(outer), p.reg[i], p.isFloat[i])
+				}
+			}
 		}
 	}
 }

@@ -14,8 +14,8 @@ var loopLocalLeaseEnabled = true
 var temporaryLoopLeaseEnabled = true
 
 const (
-	maxLoopLeaseGP    = 8
-	maxLoopLeaseFP    = 8
+	maxLoopLeaseGP    = 10
+	maxLoopLeaseFP    = 12
 	maxLoopLeaseTotal = maxLoopLeaseGP + maxLoopLeaseFP
 )
 
@@ -28,18 +28,20 @@ const noLentOuter uint16 = 0xFFFF
 const maxLoopLeaseDepth = 4
 
 type loopLocalLease struct {
-	depth        uint32
-	count        uint8
-	temporary    bool
-	hasCall      bool
-	callClobGP   regMask
-	callClobFP   regMask
-	usedPinsMask uint64 // bitmask of pinSlot indices accessed inside this loop
-	local        [maxLoopLeaseTotal]uint16
-	reg          [maxLoopLeaseTotal]Reg
-	isFloat      [maxLoopLeaseTotal]bool
-	written      [maxLoopLeaseTotal]bool
-	lentOuter    [maxLoopLeaseTotal]uint16 // outer local index whose reg was lent, or noLentOuter
+	depth          uint32
+	count          uint8
+	temporary      bool
+	hasCall        bool
+	hasEarlyExit   bool
+	callClobGP     regMask
+	callClobFP     regMask
+	usedPinsMask   uint64 // bitmask of pinSlot indices accessed inside this loop
+	local          [maxLoopLeaseTotal]uint16
+	reg            [maxLoopLeaseTotal]Reg
+	isFloat        [maxLoopLeaseTotal]bool
+	written        [maxLoopLeaseTotal]bool
+	lentOuter      [maxLoopLeaseTotal]uint16 // outer local index whose reg was lent, or noLentOuter
+	lentOuterState [maxLoopLeaseTotal]locState
 }
 
 const loopLocalLeaseWorkLimit = 8192
