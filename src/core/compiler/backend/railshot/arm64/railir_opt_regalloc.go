@@ -3050,6 +3050,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 
 	var gpSpills, fpSpills []shared.HomeHull
 	var gpSpillVals, fpSpillVals []uint16
+	phiCoalesced := make([]bool, nNodes)
 
 	allocateBank := func(isFloat bool, callerPool, calleePool []Reg) {
 		type activeItem struct {
@@ -3175,6 +3176,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 									active[ai].weight = ^uint64(0)
 									active[ai].val = iv.val
 									active[ai].ivIdx = idx
+									phiCoalesced[tgt] = true
 									pick = hr
 									break
 								}
@@ -3198,6 +3200,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 								if active[ai].val == tgt && active[ai].reg == hr && active[ai].end >= iv.end && active[ai].pinnedUntil <= iv.start {
 									f.nodes[iv.val].physReg = hr
 									active[ai].pinnedUntil = iv.end
+									phiCoalesced[tgt] = true
 									pick = hr
 									break
 								}
@@ -3428,6 +3431,93 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 	}
 
+	// RematDependent: demote spilled add/sub(reg, const) GEPs whose base register
+	// stays live and preserved across the entire interval, eliminating stack spill
+	// slots and [SP] traffic (e.g. LLVM-hoisted struct-field pointer offsets).
+	if len(gpSpills) > 0 {
+		noRemat := make([]bool, nNodes)
+		for pi := range f.phis {
+			p := &f.phis[pi]
+			if f.nodes[p.valID].dead {
+				continue
+			}
+			for k := uint16(0); k < p.inCount; k++ {
+				if v := f.phiInputs[p.inStart+uint32(k)].val; v != railIRNoVal && int(v) < nNodes {
+					noRemat[v] = true
+				}
+			}
+		}
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				if nd.op == irCall || nd.op == irCallIndirect {
+					for k := uint16(0); k < nd.arg1; k++ {
+						if v := f.extraArgs[nd.arg0+k]; v != railIRNoVal && int(v) < nNodes {
+							noRemat[v] = true
+						}
+					}
+				} else if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0 {
+					if nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes {
+						noRemat[nd.arg2] = true
+					}
+				}
+			}
+		}
+		finalEnd := make([]int32, nNodes)
+		for idx := range f.intervals {
+			iv := &f.intervals[idx]
+			finalEnd[iv.val] = iv.end
+		}
+		w := 0
+		for i, v := range gpSpillVals {
+			nd := &f.nodes[v]
+			canRemat := false
+			if !noRemat[v] && (nd.op == irI32Add || nd.op == irI32Sub || nd.op == irI64Add || nd.op == irI64Sub) &&
+				nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal &&
+				int(nd.arg0) < nNodes && int(nd.arg1) < nNodes {
+				bNd := &f.nodes[nd.arg0]
+				cNd := &f.nodes[nd.arg1]
+				if !bNd.dead && bNd.physReg != regNone && !phiCoalesced[nd.arg0] &&
+					cNd.op.isConst() && finalEnd[nd.arg0] >= finalEnd[v] {
+					immOK := nd.op == irI32Add || nd.op == irI32Sub
+					if !immOK {
+						d64 := int64(cNd.imm64)
+						immOK = (d64 >= -4095 && d64 <= 4095) || (cNd.imm64 <= 0xFFFF)
+					}
+					if immOK {
+						callSafe := true
+						if len(f.callSites) > 0 && !(calleeSavedABI && calleeSavedGP.has(bNd.physReg)) {
+							for ci, cs := range f.callSites {
+								if csLive[ci*words+int(v)/64]&(1<<(v&63)) != 0 && cs.clobGP.has(bNd.physReg) {
+									if csLive[ci*words+int(nd.arg0)/64]&(1<<(nd.arg0&63)) == 0 {
+										callSafe = false
+										break
+									}
+								}
+							}
+						}
+						canRemat = callSafe
+					}
+				}
+			}
+			if canRemat {
+				nd.remat = true
+				nd.homeSlot = railIRNoSlot
+				continue
+			}
+			gpSpills[w] = gpSpills[i]
+			gpSpills[w].HomeID = uint16(w)
+			gpSpillVals[w] = v
+			w++
+		}
+		gpSpills = gpSpills[:w]
+		gpSpillVals = gpSpillVals[:w]
+	}
+
 	// Pack spill slots via O(H log H) Switchyard PackHomeHulls!
 	if len(gpSpills) > 0 {
 		slots, totalBytes := shared.PackHomeHulls(gpSpills)
@@ -3487,6 +3577,10 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
 						fp = fp.add(nd.physReg)
 					} else {
 						gp = gp.add(nd.physReg)
+					}
+				} else if nd.remat && !nd.op.isConst() && nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes {
+					if br := f.nodes[nd.arg0].physReg; br != regNone {
+						gp = gp.add(br)
 					}
 				}
 			}
@@ -3827,6 +3921,10 @@ func (f *irFunc) promoteSpilledLoopValues(
 						usedFP = usedFP.add(nd.physReg)
 					} else {
 						usedGP = usedGP.add(nd.physReg)
+					}
+				} else if nd.remat && !nd.op.isConst() && nd.arg0 != railIRNoVal && int(nd.arg0) < len(f.nodes) {
+					if br := f.nodes[nd.arg0].physReg; br != regNone {
+						usedGP = usedGP.add(br)
 					}
 				}
 			}

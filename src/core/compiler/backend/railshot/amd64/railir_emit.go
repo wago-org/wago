@@ -169,6 +169,26 @@ func (e *irEmitter) loadImmFP(dst Reg, imm uint64, is64 bool) {
 	}
 }
 
+func (e *irEmitter) emitRematAddGP(dst Reg, nd *irNode) {
+	baseReg := e.ir.nodes[nd.arg0].physReg
+	imm := e.ir.nodes[nd.arg1].imm64
+	is64 := nd.op == irI64Add || nd.op == irI64Sub
+	var delta int32
+	if is64 {
+		d64 := int64(imm)
+		if nd.op == irI64Sub {
+			d64 = -d64
+		}
+		delta = int32(d64)
+	} else {
+		delta = int32(imm)
+		if nd.op == irI32Sub {
+			delta = -delta
+		}
+	}
+	e.f.a.LeaDispW(dst, baseReg, delta, is64)
+}
+
 func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
 	nd := &e.ir.nodes[v]
 	if nd.physReg != regNone {
@@ -176,6 +196,10 @@ func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
 	}
 	if nd.op.isConst() {
 		e.loadImmGP(scratch, nd.imm64, nd.typ == mtI64)
+		return scratch
+	}
+	if nd.remat {
+		e.emitRematAddGP(scratch, nd)
 		return scratch
 	}
 	if nd.typ == mtI64 {
@@ -197,6 +221,10 @@ func (e *irEmitter) loadGPNoFlags(v uint16, scratch Reg) Reg {
 		} else {
 			e.f.a.MovImm32(scratch, int32(uint32(nd.imm64)))
 		}
+		return scratch
+	}
+	if nd.remat {
+		e.emitRematAddGP(scratch, nd)
 		return scratch
 	}
 	if nd.typ == mtI64 {
@@ -431,7 +459,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 		prevEmit := railIRNoVal
 		for _, nid := range b.nodes {
 			nd := &e.ir.nodes[nid]
-			if nd.dead || (nd.op.isConst() && nd.remat) || nd.op == irParam || nd.op == irPhi || nd.op == irNop || e.fused[nid] {
+			if nd.dead || nd.remat || nd.op == irParam || nd.op == irPhi || nd.op == irNop || e.fused[nid] {
 				continue
 			}
 			hasFusedArg := nd.op != irCall && nd.op != irCallIndirect &&
@@ -508,7 +536,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 						safe := true
 						for idx := cndIdx + 1; idx < len(b.nodes); idx++ {
 							mn := &e.ir.nodes[b.nodes[idx]]
-							if mn.dead || (mn.op.isConst() && mn.remat) || mn.op == irParam || mn.op == irPhi || mn.op == irNop || e.fused[b.nodes[idx]] {
+							if mn.dead || mn.remat || mn.op == irParam || mn.op == irPhi || mn.op == irNop || e.fused[b.nodes[idx]] {
 								continue
 							}
 							if clobbersArg(mn, cnd.arg0) || (cnd.op != irI32Eqz && cnd.op != irI64Eqz && clobbersArg(mn, cnd.arg1)) {
@@ -2601,7 +2629,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			hasLiveNode := false
 			for _, nid := range tb.nodes {
 				nd := &ir.nodes[nid]
-				if !nd.dead && !(nd.op.isConst() && nd.remat) && nd.op != irParam && nd.op != irPhi && nd.op != irNop {
+				if !nd.dead && !nd.remat && nd.op != irParam && nd.op != irPhi && nd.op != irNop {
 					hasLiveNode = true
 					break
 				}

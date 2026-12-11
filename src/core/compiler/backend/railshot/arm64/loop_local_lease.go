@@ -44,4 +44,4 @@ type loopLocalLease struct {
 	lentOuterState [maxLoopLeaseTotal]locState
 }
 
-const loopLocalLeaseWorkLimit = 8192
+const loopLocalLeaseWorkLimit = 65535

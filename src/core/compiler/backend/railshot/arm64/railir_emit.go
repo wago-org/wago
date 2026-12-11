@@ -192,6 +192,49 @@ func (e *irEmitter) loadImmFP(dst Reg, bits uint64, f64 bool) {
 	e.f.recordFloatLiteral(bits, f64, e.f.a.LdrLiteralF(dst, f64))
 }
 
+func (e *irEmitter) emitRematAddGP(dst Reg, nd *irNode) {
+	a := e.f.a
+	baseReg := e.ir.nodes[nd.arg0].physReg
+	imm := e.ir.nodes[nd.arg1].imm64
+	if nd.op == irI32Add || nd.op == irI32Sub {
+		delta := int32(imm)
+		if nd.op == irI32Sub {
+			delta = -delta
+		}
+		if delta >= 0 && delta <= 4095 {
+			a.AddImm32(dst, baseReg, uint32(delta))
+		} else if delta < 0 && -delta <= 4095 {
+			a.SubImm32(dst, baseReg, uint32(-delta))
+		} else {
+			tmp := X17
+			if dst == X17 {
+				tmp = X16
+				e.clobberX16()
+			}
+			a.MovImm32(tmp, delta)
+			a.Add32(dst, baseReg, tmp)
+		}
+		return
+	}
+	delta := int64(imm)
+	if nd.op == irI64Sub {
+		delta = -delta
+	}
+	if delta >= 0 && delta <= 4095 {
+		a.AddImm64(dst, baseReg, uint32(delta))
+	} else if delta < 0 && -delta <= 4095 {
+		a.SubImm64(dst, baseReg, uint32(-delta))
+	} else {
+		tmp := X17
+		if dst == X17 {
+			tmp = X16
+			e.clobberX16()
+		}
+		e.loadImmGP(tmp, uint64(delta), true)
+		a.Add64(dst, baseReg, tmp)
+	}
+}
+
 func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
 	nd := &e.ir.nodes[v]
 	if nd.physReg != regNone {
@@ -199,6 +242,24 @@ func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
 	}
 	if nd.op.isConst() {
 		e.loadImmGP(scratch, nd.imm64, nd.typ == mtI64)
+		return scratch
+	}
+	if nd.remat {
+		if scratch == X0 || scratch == X1 {
+			if e.scratchGPVal[scratch] == v {
+				return scratch
+			}
+			other := Reg(1) - scratch
+			if e.scratchGPVal[other] == v {
+				e.f.a.MovReg64(scratch, other)
+				e.scratchGPVal[scratch] = v
+				return scratch
+			}
+		}
+		e.emitRematAddGP(scratch, nd)
+		if scratch == X0 || scratch == X1 {
+			e.scratchGPVal[scratch] = v
+		}
 		return scratch
 	}
 	if scratch == X0 || scratch == X1 {
@@ -446,7 +507,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 		prevEmit := railIRNoVal
 		for _, nid := range b.nodes {
 			nd := &e.ir.nodes[nid]
-			if nd.dead || (nd.op.isConst() && nd.remat) || nd.op == irParam || nd.op == irPhi || nd.op == irNop || e.fused[nid] {
+			if nd.dead || nd.remat || nd.op == irParam || nd.op == irPhi || nd.op == irNop || e.fused[nid] {
 				continue
 			}
 			hasFusedArg := nd.op != irCall && nd.op != irCallIndirect &&
@@ -3263,14 +3324,14 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		for ni := 0; ni < len(b.nodes); ni++ {
 			nid := b.nodes[ni]
 			nd := &ir.nodes[nid]
-			if nd.dead || (nd.op.isConst() && nd.remat) || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
+			if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 				continue
 			}
 			if nd.op == irLoad || nd.op == irStore {
 				nj := ni + 1
 				for nj < len(b.nodes) {
 					nn := &ir.nodes[b.nodes[nj]]
-					if nn.dead || (nn.op.isConst() && nn.remat) || e.fused[b.nodes[nj]] || nn.op == irParam || nn.op == irPhi || nn.op == irNop {
+					if nn.dead || nn.remat || e.fused[b.nodes[nj]] || nn.op == irParam || nn.op == irPhi || nn.op == irNop {
 						nj++
 						continue
 					}
@@ -3608,7 +3669,7 @@ func tryCompileRailIR(
 				}
 				for _, nid := range b.nodes {
 					nd := &ir.nodes[nid]
-					if !nd.dead && !nd.op.isConst() && nd.op.hasResult() && nd.physReg == regNone && !(int(nid) < len(ir.fused) && ir.fused[nid]) {
+					if !nd.dead && !nd.remat && !nd.op.isConst() && nd.op.hasResult() && nd.physReg == regNone && !(int(nid) < len(ir.fused) && ir.fused[nid]) {
 						blkSpills++
 					}
 				}
