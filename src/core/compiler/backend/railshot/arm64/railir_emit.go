@@ -1675,6 +1675,48 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.f.ld32(d, linMemReg, -int32(bdCurPages))
 		e.commitGP(nd, d)
 
+	case irMemGrow:
+		e.clobberX16()
+		rDelta := e.loadGP(nd.arg0, X0)
+		e.f.ld32(X1, linMemReg, -int32(bdCurPages))
+		zeroDelta := a.Cbz32(rDelta)
+		a.Adds32(X16, X1, rDelta)
+		failOverflow := a.Bcond(a64.CondCS)
+		e.f.ld32(X17, linMemReg, -int32(bdMaxPages))
+		a.CmpReg32(X16, X17)
+		failMax := a.Bcond(a64.CondHI)
+		e.f.ld64(X17, linMemReg, -int32(offMemoryDirPtr))
+		noPolicyDir := a.Cbz64(X17)
+		e.f.ld32(X17, X17, abi.MemoryDirPolicyMaxPagesOffset)
+		noPolicy := a.Cbz32(X17)
+		a.CmpReg32(X16, X17)
+		failPolicy := a.Bcond(a64.CondHI)
+		policyDone := a.Len()
+		e.f.patchBranch19(noPolicyDir, policyDone)
+		e.f.patchBranch19(noPolicy, policyDone)
+		e.f.st32(linMemReg, -int32(bdCurPages), X16)
+		a.LslImm64(X16, X16, wasmPageLog)
+		a.SubImm64(X17, linMemReg, uint32(bdCurBytes))
+		a.Store64(X16, X17, 0)
+		e.f.st32(linMemReg, -8, X16)
+		if e.f.memSizeReg != regNone {
+			a.MovReg64(e.f.memSizeReg, X16)
+		}
+		done := a.Branch()
+		failOff := a.Len()
+		e.f.patchBranch19(failOverflow, failOff)
+		e.f.patchBranch19(failMax, failOff)
+		e.f.patchBranch19(failPolicy, failOff)
+		a.MovImm32(X1, -1)
+		endOff := a.Len()
+		e.f.patchBranch19(zeroDelta, endOff)
+		e.f.patchBranch26(done, endOff)
+		d := e.destGP(nd, X1)
+		if d != X1 {
+			a.MovReg32(d, X1)
+		}
+		e.commitGP(nd, d)
+
 	case irLoad:
 		e.emitLoad(nd)
 

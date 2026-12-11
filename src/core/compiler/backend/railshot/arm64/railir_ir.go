@@ -206,6 +206,7 @@ const (
 	irGlobalGet // imm32 = globalIdx
 	irGlobalSet // arg0 = val, imm32 = globalIdx
 	irMemSize   // result mtI32
+	irMemGrow   // arg0=delta(mtI32), result mtI32
 	irLoad      // arg0 = addr, imm32 = offset, flags = load kind
 	irStore     // arg0 = addr, arg1 = val, imm32 = offset, flags = store kind
 	irMemCopy   // arg0 = dst, arg1 = src, arg2 = count (memory 0)
@@ -246,7 +247,7 @@ func (op irOp) isPure() bool {
 		irI64DivS, irI64DivU, irI64RemS, irI64RemU,
 		irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
 		irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
-		irLoad, irGlobalGet, irMemSize:
+		irLoad, irGlobalGet, irMemSize, irMemGrow:
 		return false
 	default:
 		return true

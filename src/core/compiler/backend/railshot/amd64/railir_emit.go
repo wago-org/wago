@@ -1465,6 +1465,51 @@ func (e *irEmitter) emitNode(nid uint16) {
 		a.Load32(d, RBX, -int32(bdCurPages))
 		e.commitGP(nd, d)
 
+	case irMemGrow:
+		rDelta := e.loadGP(nd.arg0, RDX)
+		a.Load32(RAX, RBX, -int32(bdCurPages))
+		a.TestSelf(rDelta, false)
+		zeroDelta := a.JccPlaceholder(condE)
+		a.MovRegReg32(RCX, RAX)
+		a.Add32(RCX, rDelta)
+		failOverflow := a.JccPlaceholder(condB)
+		a.Load32(RDX, RBX, -int32(bdMaxPages))
+		a.Cmp32(RCX, RDX)
+		failMax := a.JccPlaceholder(condA)
+		a.Load64(RDX, RBX, -int32(offMemoryDirPtr))
+		a.TestSelf(RDX, true)
+		noPolicyDir := a.JccPlaceholder(condE)
+		a.Load32(RDX, RDX, abi.MemoryDirPolicyMaxPagesOffset)
+		a.TestSelf(RDX, false)
+		noPolicy := a.JccPlaceholder(condE)
+		a.Cmp32(RCX, RDX)
+		failPolicy := a.JccPlaceholder(condA)
+		policyDone := a.Len()
+		a.PatchRel32(noPolicyDir, policyDone)
+		a.PatchRel32(noPolicy, policyDone)
+		a.Store32(RBX, -int32(bdCurPages), RCX)
+		a.MovRegReg32(RDX, RCX)
+		a.ShiftImm(4, RDX, wasmPageLog, true)
+		a.Store64(RBX, -int32(bdCurBytes), RDX)
+		a.Store32(RBX, -8, RDX)
+		if e.f.memSizeReg != regNone {
+			a.MovReg64(e.f.memSizeReg, RDX)
+		}
+		done := a.JmpPlaceholder()
+		failOff := a.Len()
+		a.PatchRel32(failOverflow, failOff)
+		a.PatchRel32(failMax, failOff)
+		a.PatchRel32(failPolicy, failOff)
+		a.MovImm32(RAX, -1)
+		endOff := a.Len()
+		a.PatchRel32(zeroDelta, endOff)
+		a.PatchRel32(done, endOff)
+		d := e.destGP(nd, RAX)
+		if d != RAX {
+			a.MovRegReg32(d, RAX)
+		}
+		e.commitGP(nd, d)
+
 	case irMemCopy:
 		e.emitMemCopy(nd)
 
@@ -2821,7 +2866,7 @@ func tryCompileRailIR(
 					}
 				case irI32DivS, irI32DivU, irI32RemS, irI32RemU,
 					irI64DivS, irI64DivU, irI64RemS, irI64RemU,
-					irMemCopy, irMemFill, irCallIndirect, irF64Copysign,
+					irMemCopy, irMemFill, irMemGrow, irCallIndirect, irF64Copysign,
 					irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
 					irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
 					irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,

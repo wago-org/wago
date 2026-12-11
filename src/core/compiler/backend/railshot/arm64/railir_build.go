@@ -851,6 +851,21 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			}
 			b.pushVal(id)
 
+		case 0x40: // memory.grow
+			memIdx, err := r.U32()
+			if err != nil || memIdx != 0 {
+				return errRailIRFallback
+			}
+			delta, err := b.popVal()
+			if err != nil {
+				return err
+			}
+			id, err := b.addNode(irNode{op: irMemGrow, typ: mtI32, arg0: delta, arg1: railIRNoVal})
+			if err != nil {
+				return err
+			}
+			b.pushVal(id)
+
 		case 0x41: // i32.const
 			v, err := r.I32()
 			if err != nil {
