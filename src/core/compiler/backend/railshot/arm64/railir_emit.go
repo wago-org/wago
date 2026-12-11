@@ -3363,7 +3363,13 @@ func tryCompileRailIR(
 	}
 	ir.runDCE()
 	if ir.hasAnyLoop {
-		ir.runLICM(guardMode, calleeClobbers)
+		memBelow4GiB := false
+		if guardMode {
+			if mt, ok := m.MemoryType(0); ok && mt.Limits.HasMax && mt.Limits.Max < 65536 {
+				memBelow4GiB = true
+			}
+		}
+		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers)
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()
