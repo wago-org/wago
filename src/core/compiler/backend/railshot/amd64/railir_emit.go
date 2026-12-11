@@ -419,51 +419,8 @@ func (e *irEmitter) emitEdgeMoves(pred, succ uint16) {
 
 func (e *irEmitter) computeUsesAndFusions() {
 	n := len(e.ir.nodes)
-	e.useCount = make([]uint16, n)
-	e.fused = make([]bool, n)
-	copy(e.fused, e.ir.fused)
-	inc := func(v uint16) {
-		if v != railIRNoVal && int(v) < n {
-			e.useCount[v]++
-		}
-	}
-	for _, bid := range e.ir.rpo {
-		b := &e.ir.blocks[bid]
-		if b.termCond != railIRNoVal {
-			inc(b.termCond)
-		}
-		for _, nid := range b.phis {
-			if e.ir.nodes[nid].dead {
-				continue
-			}
-			p := &e.ir.phis[e.ir.nodes[nid].arg0]
-			for i := uint16(0); i < p.inCount; i++ {
-				inc(e.ir.phiInputs[p.inStart+uint32(i)].val)
-			}
-		}
-		for _, nid := range b.nodes {
-			nd := &e.ir.nodes[nid]
-			if nd.dead || nd.op.isConst() {
-				continue
-			}
-			switch nd.op {
-			case irCall, irCallIndirect:
-				for i := uint16(0); i < nd.arg1; i++ {
-					inc(e.ir.extraArgs[nd.arg0+i])
-				}
-			case irSelect, irMemCopy, irMemFill:
-				inc(nd.arg0)
-				inc(nd.arg1)
-				inc(nd.arg2)
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irUnreachable, irNop:
-			default:
-				inc(nd.arg0)
-				if nd.arg1 != railIRNoVal && nd.op != irLoad && nd.op != irGlobalSet {
-					inc(nd.arg1)
-				}
-			}
-		}
-	}
+	e.useCount = e.ir.raUseCount
+	e.fused = e.ir.fused
 	// Fuse immediately-preceding single-use compare -> branch or compare -> select.
 	for _, bid := range e.ir.rpo {
 		b := &e.ir.blocks[bid]
@@ -495,6 +452,20 @@ func (e *irEmitter) computeUsesAndFusions() {
 						if amt >= 1 && amt <= 3 {
 							e.fused[prevEmit] = true
 						}
+					}
+				}
+			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && e.f.guardMode && e.f.cpuHas(shared.AMD64AVX) && e.useCount[prevEmit] == 1 &&
+				(nd.op == irF32Add || nd.op == irF64Add || nd.op == irF32Sub || nd.op == irF64Sub ||
+					nd.op == irF32Mul || nd.op == irF64Mul || nd.op == irF32Div || nd.op == irF64Div) {
+				comm := nd.op == irF32Add || nd.op == irF64Add || nd.op == irF32Mul || nd.op == irF64Mul
+				if prevEmit == nd.arg1 || (comm && prevEmit == nd.arg0) {
+					pn := &e.ir.nodes[prevEmit]
+					wantSub := irMemF32
+					if nd.typ == mtF64 {
+						wantSub = irMemF64
+					}
+					if pn.op == irLoad && pn.sub == wantSub && pn.imm32 <= 0x7FFF_FFFF && !e.ir.nodes[pn.arg0].op.isConst() {
+						e.fused[prevEmit] = true
 					}
 				}
 			}
@@ -1128,7 +1099,16 @@ func (e *irEmitter) emitNode(nid uint16) {
 		bSpilled := bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0
 		d := e.destFP(nd, 0)
 		if e.f.cpuHas(shared.AMD64AVX) {
-			if bSpilled {
+			if e.fused[nd.arg1] || (comm && e.fused[nd.arg0]) {
+				loadID, otherID := nd.arg1, nd.arg0
+				if comm && e.fused[nd.arg0] {
+					loadID, otherID = nd.arg0, nd.arg1
+				}
+				ln := &e.ir.nodes[loadID]
+				rOther := e.loadFP(otherID, 0)
+				rAddr := e.loadGP(ln.arg0, RAX)
+				a.VFMemIdx(sseOp, d, rOther, RBX, rAddr, int32(ln.imm32), f64)
+			} else if bSpilled {
 				r0 := e.loadFP(nd.arg0, 0)
 				a.VFMemDisp(sseOp, d, r0, RSP, e.spillOff(bNd.homeSlot), f64)
 			} else if comm && aSpilled {

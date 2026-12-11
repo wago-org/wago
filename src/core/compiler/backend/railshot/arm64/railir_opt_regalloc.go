@@ -1716,7 +1716,13 @@ func (f *irFunc) markPreRegAllocFusions() {
 		f.fused = f.fused[:n]
 		clear(f.fused)
 	}
-	useCount := make([]uint16, n)
+	if cap(f.raUseCount) < n {
+		f.raUseCount = make([]uint16, n)
+	} else {
+		f.raUseCount = f.raUseCount[:n]
+		clear(f.raUseCount)
+	}
+	useCount := f.raUseCount
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		for _, pnid := range b.phis {
@@ -1810,7 +1816,13 @@ func (f *irFunc) markPreRegAllocFusions() {
 	}
 
 	// Track per-block call epoch so we never stretch a fusion across an intervening call.
-	defEpoch := make([]uint16, n)
+	if cap(f.raDefEpoch) < n {
+		f.raDefEpoch = make([]uint16, n)
+	} else {
+		f.raDefEpoch = f.raDefEpoch[:n]
+		clear(f.raDefEpoch)
+	}
+	defEpoch := f.raDefEpoch
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		epoch := uint16(1)

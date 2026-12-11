@@ -85,7 +85,7 @@ type irEmitter struct {
 	spillBase     int32
 	callSaveBase  int32
 	frameSize     int32
-	useCount      []int32
+	useCount      []uint16
 	fused         []bool
 	branchPatches []irBranchPatch
 	coldStubs     []irColdEdgeStub
@@ -355,54 +355,8 @@ func (e *irEmitter) emitEdgeMoves(pred, succ uint16) {
 
 func (e *irEmitter) computeUsesAndFusions() {
 	n := len(e.ir.nodes)
-	e.useCount = make([]int32, n)
-	e.fused = make([]bool, n)
-	copy(e.fused, e.ir.fused)
-	inc := func(v uint16) {
-		if v != railIRNoVal && int(v) < n {
-			e.useCount[v]++
-		}
-	}
-	for _, bid := range e.ir.rpo {
-		b := &e.ir.blocks[bid]
-		if b.termCond != railIRNoVal {
-			inc(b.termCond)
-		}
-		for _, nid := range b.phis {
-			if e.ir.nodes[nid].dead {
-				continue
-			}
-			p := &e.ir.phis[e.ir.nodes[nid].arg0]
-			for i := uint16(0); i < p.inCount; i++ {
-				inc(e.ir.phiInputs[p.inStart+uint32(i)].val)
-			}
-		}
-		for _, nid := range b.nodes {
-			nd := &e.ir.nodes[nid]
-			if nd.dead || nd.op.isConst() {
-				continue
-			}
-			switch nd.op {
-			case irCall, irCallIndirect:
-				for i := uint16(0); i < nd.arg1; i++ {
-					inc(e.ir.extraArgs[nd.arg0+i])
-				}
-			case irSelect, irMemCopy, irMemFill:
-				inc(nd.arg0)
-				inc(nd.arg1)
-				inc(nd.arg2)
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irUnreachable, irNop:
-			default:
-				inc(nd.arg0)
-				if nd.arg1 != railIRNoVal && nd.op != irLoad && nd.op != irGlobalSet {
-					inc(nd.arg1)
-				}
-				if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0 {
-					inc(nd.arg2)
-				}
-			}
-		}
-	}
+	e.useCount = e.ir.raUseCount
+	e.fused = e.ir.fused
 	// Mark immediately-preceding single-use producers fused into their consumers:
 	// 1) compare -> irTermBranch (CMP+B.cond / CBZ / CBNZ)
 	// 2) compare -> irSelect (CMP+CSEL / FCMP+FCSEL)
