@@ -1821,7 +1821,12 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int) (base R
 			}
 		}
 		a.AddImm64(X17, X16, uint32(size))
-		a.CmpReg64(X17, e.f.memSizeReg)
+		if e.f.memSizeReg != regNone {
+			a.CmpReg64(X17, e.f.memSizeReg)
+		} else {
+			e.f.ld64(X0, linMemReg, -int32(bdCurBytes))
+			a.CmpReg64(X17, X0)
+		}
 		e.f.trapIf(a64.CondHI, trapMemOOB)
 		a.Add64(X16, linMemReg, X16)
 		return X16, 0, false, regNone
@@ -2874,7 +2879,7 @@ func tryCompileRailIR(
 		immutableTableType:     immutableTable.typeKey,
 		immutableTableTyped:    immutableTable.typed,
 	}
-	if guardMode {
+	if guardMode || len(m.Memories) == 0 {
 		f.memSizeReg = regNone
 	}
 	f.installModuleGlobals(modGlobals)
