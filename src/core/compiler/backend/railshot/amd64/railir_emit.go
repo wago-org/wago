@@ -10,6 +10,7 @@
 package amd64
 
 import (
+	"encoding/binary"
 	"math"
 	"math/bits"
 	"os"
@@ -156,13 +157,16 @@ func (e *irEmitter) loadImmFP(dst Reg, imm uint64, is64 bool) {
 		a.SseRR(0x66, 0xEF, dst, dst, false) // PXOR dst, dst
 		return
 	}
-	if !is64 {
-		a.MovImm32(RAX, int32(uint32(imm)))
-		a.MovGprToXmm(dst, RAX, false)
-		return
+	site := a.MovsRipPlaceholder(dst, is64)
+	if is64 {
+		var b [8]byte
+		binary.LittleEndian.PutUint64(b[:], imm)
+		e.f.recordConst(b[:], site)
+	} else {
+		var b [4]byte
+		binary.LittleEndian.PutUint32(b[:], uint32(imm))
+		e.f.recordConst(b[:], site)
 	}
-	a.MovImm64(RAX, imm)
-	a.MovGprToXmm(dst, RAX, true)
 }
 
 func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
@@ -2681,6 +2685,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 
 	// 9. Trap stubs & host adapter patch.
 	f.emitTrapStubs()
+	f.emitV128ConstPool()
 	if hostAdapter {
 		a.PatchRel32(adapterCall, internalOff)
 	}
