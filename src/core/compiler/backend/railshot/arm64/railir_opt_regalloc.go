@@ -1310,16 +1310,20 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 			if !loopHasCall && !loopHasUnknownStore && loopStoreCount > 0 {
 				f.promoteLoopMemScalars(hdrID, preID, hdrRPO, endRPO, dominates, alwaysTraps)
 			}
-
+		}
+		if f.blocks[preID].term == irTermJump {
 			// Induction-variable strength reduction: replace loop mul(iv, K) with
 			// an additive Phi acc += step*K (1-cycle ADD instead of 3-cycle MUL).
 			f.reduceLoopMulIVs(hdrID, preID, hdrRPO, endRPO, dominates)
 
 			// Host-pointer induction variable strength reduction: promote ascending
 			// i32 pointer Phis p = phi(pInit, p + stride) into 64-bit host pointers
-			// X_p = X26 + UXTW(p) when unconditional header accesses prove p + stride
-			// cannot wrap 32-bit unsigned, eliminating per-iteration ADD UXTW!
-			f.promoteLoopHostPtrIVs(hdrID, preID, hdrRPO, endRPO, memBelow4GiB, dominates)
+			// X_p = X26 + UXTW(p) when unconditional header/body accesses prove
+			// p + stride cannot wrap 32-bit unsigned (safe across calls in guardMode
+			// because X26 never relocates and X_p replaces p in-place with 0 extra regs).
+			if guardMode {
+				f.promoteLoopHostPtrIVs(hdrID, preID, hdrRPO, endRPO, memBelow4GiB, dominates)
+			}
 		}
 	}
 
@@ -2059,20 +2063,39 @@ func (f *irFunc) promoteLoopHostPtrIVs(
 			continue
 		}
 
-		// Quick header pre-check before full-function use scan: require an
-		// unconditional header load/store on p that satisfies non-wraparound.
+		// Quick header/body pre-check before full-function use scan: require an
+		// unconditional load/store on p in hdr (or single-pred bodyBlk dominating
+		// backPred for while-loops) that satisfies non-wraparound.
 		hasHdrMemUse := false
 		var maxHdrEnd uint64
-		for _, nid := range hdr.nodes {
-			nd := &f.nodes[nid]
-			if !nd.dead && (nd.op == irLoad || nd.op == irStore) &&
-				nd.arg0 == p && (nd.op == irLoad || nd.arg1 != p) &&
-				nd.sub&irMemFlagMask == 0 && irArm64OffEncodable(nd.sub, nd.imm32) {
-				hasHdrMemUse = true
-				endOff := uint64(nd.imm32) + uint64(irMemSizeBytes(nd.sub))
-				if endOff > maxHdrEnd {
-					maxHdrEnd = endOff
+		scanUncondBlk := func(blk *irBlock) {
+			for _, nid := range blk.nodes {
+				nd := &f.nodes[nid]
+				if !nd.dead && (nd.op == irLoad || nd.op == irStore) &&
+					nd.arg0 == p && (nd.op == irLoad || nd.arg1 != p) &&
+					nd.sub&irMemFlagMask == 0 && irArm64OffEncodable(nd.sub, nd.imm32) {
+					hasHdrMemUse = true
+					endOff := uint64(nd.imm32) + uint64(irMemSizeBytes(nd.sub))
+					if endOff > maxHdrEnd {
+						maxHdrEnd = endOff
+					}
 				}
+			}
+		}
+		scanUncondBlk(hdr)
+		if !hasHdrMemUse && hdr.term == irTermBranch {
+			var bodyBlk uint16 = railIRNoBlock
+			if hdr.succ0 != railIRNoBlock && inLoop[hdr.succ0] && hdr.succ0 != hdrID &&
+				len(f.blocks[hdr.succ0].preds) == 1 && f.blocks[hdr.succ0].preds[0] == hdrID &&
+				dominates(hdr.succ0, backPred) {
+				bodyBlk = hdr.succ0
+			} else if hdr.succ1 != railIRNoBlock && inLoop[hdr.succ1] && hdr.succ1 != hdrID &&
+				len(f.blocks[hdr.succ1].preds) == 1 && f.blocks[hdr.succ1].preds[0] == hdrID &&
+				dominates(hdr.succ1, backPred) {
+				bodyBlk = hdr.succ1
+			}
+			if bodyBlk != railIRNoBlock {
+				scanUncondBlk(&f.blocks[bodyBlk])
 			}
 		}
 		if !hasHdrMemUse || (!memBelow4GiB && maxHdrEnd <= uint64(stride)) {
