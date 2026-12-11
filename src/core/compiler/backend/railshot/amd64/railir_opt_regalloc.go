@@ -175,6 +175,17 @@ func (f *irFunc) runLocalGVNAndCSE() {
 	blkLoads := make(map[loadKey]uint16, 16)
 	blkGlobals := make(map[uint32]uint16, 8)
 	blkPure := make(map[pureKey]uint16, 32)
+	type shortStore struct {
+		valid   bool
+		sub     uint8
+		typ     machineType
+		base    uint16
+		off     uint32
+		sz      uint32
+		val     uint16
+		nodeIdx int
+	}
+	var recentStores [2]shortStore
 
 	isCommutative := func(op irOp) bool {
 		switch op {
@@ -210,8 +221,9 @@ func (f *irFunc) runLocalGVNAndCSE() {
 		clear(blkLoads)
 		clear(blkGlobals)
 		clear(blkPure)
+		recentStores = [2]shortStore{}
 
-		for _, nid := range b.nodes {
+		for nIdx, nid := range b.nodes {
 			nd := &f.nodes[nid]
 			if nd.dead || nd.op.isConst() {
 				continue
@@ -224,6 +236,7 @@ func (f *irFunc) runLocalGVNAndCSE() {
 				clear(blkLoads)
 				clear(blkGlobals)
 				clear(blkPure)
+				recentStores = [2]shortStore{}
 				continue
 			case irSelect:
 				nd.arg0 = resolve(nd.arg0)
@@ -234,11 +247,43 @@ func (f *irFunc) runLocalGVNAndCSE() {
 				nd.arg1 = resolve(nd.arg1)
 				nd.arg2 = resolve(nd.arg2)
 				clear(blkLoads)
+				recentStores = [2]shortStore{}
 				continue
 			case irStore:
 				nd.arg0 = resolve(nd.arg0)
 				nd.arg1 = resolve(nd.arg1)
 				clear(blkLoads)
+				stSub := nd.sub &^ irMemFlagMask
+				stSz := uint32(irMemSizeBytes(stSub))
+				stStart := uint64(nd.imm32)
+				stEnd := stStart + uint64(stSz)
+				for si := range recentStores {
+					rs := &recentStores[si]
+					if !rs.valid {
+						continue
+					}
+					if rs.base != nd.arg0 {
+						rs.valid = false
+						continue
+					}
+					rStart := uint64(rs.off)
+					rEnd := rStart + uint64(rs.sz)
+					if !(stEnd <= rStart || rEnd <= stStart) {
+						rs.valid = false
+					}
+				}
+				if nd.sub&irMemFlagMask == 0 && (stSub == irMemI32 || stSub == irMemI64 || stSub == irMemF32 || stSub == irMemF64) {
+					vTyp := f.nodes[nd.arg1].typ
+					if (stSub == irMemI32 && vTyp == mtI32) || (stSub == irMemI64 && vTyp == mtI64) ||
+						(stSub == irMemF32 && vTyp == mtF32) || (stSub == irMemF64 && vTyp == mtF64) {
+						recentStores[1] = recentStores[0]
+						recentStores[0] = shortStore{
+							valid: true, sub: stSub, typ: vTyp,
+							base: nd.arg0, off: nd.imm32, sz: stSz,
+							val: nd.arg1, nodeIdx: nIdx,
+						}
+					}
+				}
 				continue
 			case irGlobalSet:
 				nd.arg0 = resolve(nd.arg0)
@@ -257,6 +302,20 @@ func (f *irFunc) runLocalGVNAndCSE() {
 				continue
 			case irLoad:
 				nd.arg0 = resolve(nd.arg0)
+				if nd.sub&irMemFlagMask == 0 {
+					for si := range recentStores {
+						rs := &recentStores[si]
+						if rs.valid && nIdx-rs.nodeIdx <= 6 && rs.sub == nd.sub && rs.typ == nd.typ && rs.base == nd.arg0 && rs.off == nd.imm32 {
+							repl[nid] = rs.val
+							nd.dead = true
+							anyChanged = true
+							break
+						}
+					}
+					if nd.dead {
+						continue
+					}
+				}
 				lk := loadKey{sub: nd.sub, typ: nd.typ, base: nd.arg0, off: nd.imm32}
 				if prev, ok := blkLoads[lk]; ok {
 					repl[nid] = prev
