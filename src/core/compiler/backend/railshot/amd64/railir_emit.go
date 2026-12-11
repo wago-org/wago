@@ -2443,7 +2443,7 @@ func tryCompileRailIR(
 		if !hasLoop || hints.flags.has(hintModuleEH|hintHasTailCall) || hints.hasUnsupportedDynamicCall() {
 			return nil, nil, 0, errRailIRFallback
 		}
-		if len(body) < 160 || len(body) > 16384 || nLocals > railIRMaxLocals {
+		if len(body) < 160 || len(body) > 12288 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 		// Keep small call-free loops on Level 1 where AVX2/SSE2 auto-vectorizers and unrollers shine.

@@ -1225,11 +1225,11 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				break
 			}
 		}
-		maxInlineBytes := 160
+		maxInlineBytes := 128
 		if b.loopDepth >= 2 {
-			maxInlineBytes = 640
+			maxInlineBytes = 320
 		} else if b.loopDepth > 0 || b.inHotCaller {
-			maxInlineBytes = 512
+			maxInlineBytes = 256
 		}
 		if !isRec && len(c.BodyBytes) <= maxInlineBytes {
 			if okInline, calleeCalls := b.canInlineAcyclicCallee(c.BodyBytes); okInline && (calleeCalls == 0 || (b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160)) {
@@ -1238,7 +1238,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				for _, lr := range c.Locals.Runs {
 					nLoc += int(lr.Count)
 				}
-				if nLoc <= 24 && len(b.valStack) >= p {
+				if nLoc <= 16 && len(b.valStack) >= p {
 					lTypes := make([]machineType, 0, nLoc)
 					typesOK := true
 					for _, pt := range ft.Params {
