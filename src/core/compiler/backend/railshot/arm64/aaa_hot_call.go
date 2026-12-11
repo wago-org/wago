@@ -17,7 +17,6 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	"github.com/wago-org/wago/src/core/runtime"
-	"github.com/wago-org/wago/src/core/runtime/abi"
 )
 
 func (f *fn) compactCallRelocField(value int) uint32 {
@@ -835,23 +834,9 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	}
 	// A private immutable table with no function imports can only contain this
 	// module's internal entries. The signature check above still protects mixed-
-	// type tables; after it succeeds, validate the prepared descriptor invariant
-	// once on the cold-failure branches and call the selected internal entry
-	// directly through the register ABI. This is the polymorphic counterpart of
-	// the monomorphic direct-call specialization above.
+	// type tables; after it succeeds, call the selected internal entry directly
+	// through the register ABI without redundant home-tag validation.
 	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.m.ImportedFuncCount() == 0 && len(ft.Results) <= 2 && sigFitsRegABI(ft) {
-		home := f.allocReg(maskOf(idxReg, code))
-		f.ld64(home, idxReg, 24)
-		expected := f.allocReg(maskOf(idxReg, code, home))
-		if !f.a.OrrImm64(expected, linMemReg, abi.FuncRefInternalHomeTag) {
-			f.a.MovImm64(expected, abi.FuncRefInternalHomeTag)
-			f.a.Orr64(expected, linMemReg, expected)
-		}
-		f.cmpRR(home, expected, true)
-		f.trapIf(condNE, trapTailUnsupported)
-		f.stats.peep("immutable-local-descriptor-word-check")
-		f.release(expected)
-		f.release(home)
 		f.pinned = f.pinned.remove(idxReg)
 		f.release(idxReg)
 		f.pinned = f.pinned.add(code)

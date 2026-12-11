@@ -105,6 +105,13 @@ type irEmitter struct {
 	modGlobalReg  map[uint32]Reg
 	x16BaseVal    uint16 // ValueID whose X26+UXTW(val) is currently cached in X16
 	x16BaseReg    Reg    // physical reg holding x16BaseVal
+	scratchGPVal  [2]uint16
+	curEmitNode   uint16
+}
+
+func (e *irEmitter) clobberScratchGP() {
+	e.scratchGPVal[0] = railIRNoVal
+	e.scratchGPVal[1] = railIRNoVal
 }
 
 func (e *irEmitter) clobberX16() {
@@ -116,6 +123,9 @@ func (e *irEmitter) clobberGP(r Reg) {
 	if r == e.x16BaseReg || r == X16 {
 		e.x16BaseVal = railIRNoVal
 		e.x16BaseReg = regNone
+	}
+	if r == X0 || r == X1 {
+		e.scratchGPVal[r] = railIRNoVal
 	}
 }
 
@@ -149,6 +159,9 @@ func imm64NeedsLiteral(imm uint64) bool {
 }
 
 func (e *irEmitter) loadImmGP(dst Reg, imm uint64, is64 bool) {
+	if dst == X0 || dst == X1 {
+		e.scratchGPVal[dst] = railIRNoVal
+	}
 	if is64 {
 		if imm > 0xFFFF && ^imm > 0xFFFF && e.f.a.OrrImm64(dst, a64.XZR, imm) {
 			return
@@ -188,6 +201,20 @@ func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
 		e.loadImmGP(scratch, nd.imm64, nd.typ == mtI64)
 		return scratch
 	}
+	if scratch == X0 || scratch == X1 {
+		if e.scratchGPVal[scratch] == v {
+			return scratch
+		}
+		other := Reg(1) - scratch
+		if e.scratchGPVal[other] == v {
+			e.f.a.MovReg64(scratch, other)
+			e.scratchGPVal[scratch] = v
+			return scratch
+		}
+		e.f.a.Load64(scratch, SP, uint32(e.spillOff(nd.homeSlot)))
+		e.scratchGPVal[scratch] = v
+		return scratch
+	}
 	e.f.a.Load64(scratch, SP, uint32(e.spillOff(nd.homeSlot)))
 	return scratch
 }
@@ -209,12 +236,18 @@ func (e *irEmitter) destGP(nd *irNode, scratch Reg) Reg {
 	if nd.physReg != regNone {
 		return nd.physReg
 	}
+	if scratch == X0 || scratch == X1 {
+		e.scratchGPVal[scratch] = railIRNoVal
+	}
 	return scratch
 }
 
 func (e *irEmitter) commitGP(nd *irNode, r Reg) {
 	if nd.physReg == regNone && nd.homeSlot >= 0 {
 		e.f.a.Store64(r, SP, uint32(e.spillOff(nd.homeSlot)))
+		if (r == X0 || r == X1) && e.curEmitNode != railIRNoVal {
+			e.scratchGPVal[r] = e.curEmitNode
+		}
 	}
 }
 
@@ -281,6 +314,9 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool) {
 	if len(moves) == 0 {
 		return
+	}
+	if !isFloat {
+		e.clobberScratchGP()
 	}
 	var pending []irParMove
 	var consts []irParMove
@@ -1719,6 +1755,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irMemGrow:
 		e.clobberX16()
 		rDelta := e.loadGP(nd.arg0, X0)
+		e.clobberScratchGP()
 		e.f.ld32(X1, linMemReg, -int32(bdCurPages))
 		zeroDelta := a.Cbz32(rDelta)
 		a.Adds32(X16, X1, rDelta)
@@ -1783,6 +1820,8 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 func (e *irEmitter) emitMemCopy(nd *irNode) {
 	e.clobberX16()
+	e.clobberScratchGP()
+	defer e.clobberScratchGP()
 	a := e.f.a
 	rDst := e.loadGP(nd.arg0, X0)
 	a.MovReg32(X0, rDst)
@@ -1955,6 +1994,8 @@ func (e *irEmitter) emitMemCopy(nd *irNode) {
 
 func (e *irEmitter) emitMemFill(nd *irNode) {
 	e.clobberX16()
+	e.clobberScratchGP()
+	defer e.clobberScratchGP()
 	a := e.f.a
 	rDst := e.loadGP(nd.arg0, X0)
 	a.MovReg32(X0, rDst)
@@ -2290,6 +2331,7 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int, sub uin
 		if e.f.memSizeReg != regNone {
 			a.CmpReg64(X17, e.f.memSizeReg)
 		} else {
+			e.clobberGP(X0)
 			e.f.ld64(X0, linMemReg, -int32(bdCurBytes))
 			a.CmpReg64(X17, X0)
 		}
@@ -2755,6 +2797,7 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 	}
 	e.emitParallelMoves(gpMoves, false)
 	e.emitParallelMoves(fpMoves, true)
+	e.clobberScratchGP()
 
 	blOff := e.f.a.Bl()
 	e.f.relocs = append(e.f.relocs, callReloc{
@@ -2827,6 +2870,12 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 		if skipSig {
 			a.Load64(LR, X16, 8)
 			e.f.trapIfZero(LR, true, true, trapIndirectOOB)
+		} else if e.f.immutableTableTypeKeyBits(nd.imm32, canon) == 8 {
+			a.Load64(LR, X16, 8)
+			e.f.trapIfZero(LR, true, true, trapIndirectOOB)
+			a.Ldrb(X17, X16, 8+runtime.TableEntrySigKeyOffset)
+			a.CmpImm32(X17, uint32(canon&0xff))
+			e.f.trapIf(condNE, trapIndirectSig)
 		} else {
 			// Load entry fnPtr into LR and sigKey into X17 in a single LDP!
 			a.LdpOffset(LR, X17, X16, 8)
@@ -2880,9 +2929,9 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	}
 	e.emitParallelMoves(gpMoves, false)
 	e.emitParallelMoves(fpMoves, true)
+	e.clobberScratchGP()
 
-	a.MovReg64(X16, LR)
-	a.Blr(X16)
+	a.Blr(LR)
 
 	if nd.typ != mtNone && !nd.dead {
 		if nd.typ.isFloat() {
@@ -3210,6 +3259,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		}
 		b.codeOff = a.Len()
 		e.clobberX16()
+		e.clobberScratchGP()
 		for ni := 0; ni < len(b.nodes); ni++ {
 			nid := b.nodes[ni]
 			nd := &ir.nodes[nid]
@@ -3226,13 +3276,16 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 					}
 					break
 				}
+				e.curEmitNode = railIRNoVal
 				if nj < len(b.nodes) && e.tryEmitLoadStorePair(nid, b.nodes[nj]) {
 					ni = nj
 					continue
 				}
 			}
+			e.curEmitNode = nid
 			e.emitNode(nid)
 		}
+		e.curEmitNode = railIRNoVal
 		e.emitBlockTerminator(ri, bid)
 	}
 
@@ -3594,10 +3647,12 @@ func tryCompileRailIR(
 		calleeSavedFPMask:      csFP,
 		adapterBacklink:        sc.moduleNeedsAdapterBacklink(calleeHints),
 		traceFuncIdx:           uint32(m.ImportedFuncCount() + funcIdx),
-		immutableLocalTable:    immutableTable.local,
-		immutablePreparedTable: immutableTable.preparedLocal,
-		immutableTableType:     immutableTable.typeKey,
-		immutableTableTyped:    immutableTable.typed,
+		immutableLocalTable:      immutableTable.local,
+		immutablePreparedTable:   immutableTable.preparedLocal,
+		immutablePreparedTargets: immutableTable.preparedTargets,
+		immutableTableType:       immutableTable.typeKey,
+		immutableTableTyped:      immutableTable.typed,
+		calleeHints:              calleeHints,
 	}
 	if guardMode || len(m.Memories) == 0 {
 		f.memSizeReg = regNone
