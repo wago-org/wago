@@ -357,6 +357,9 @@ func (f *irFunc) runLICM(guardMode bool) {
 		loopWritesHighGlobal := false
 		for ri := hdrRPO; ri <= endRPO; ri++ {
 			b := &f.blocks[f.rpo[ri]]
+			if b.term == irTermTrap {
+				continue
+			}
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
 				if nd.dead {
@@ -656,6 +659,9 @@ func (f *irFunc) splitCallFreeLoopExits() {
 		}
 		for ri := hdrRPO; ri <= endRPO; ri++ {
 			b := &f.blocks[f.rpo[ri]]
+			if b.term == irTermTrap {
+				continue
+			}
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
 				if !nd.dead && (nd.op == irCall || nd.op == irCallIndirect) {
@@ -1406,7 +1412,92 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 	}
 
-	// Build sorted intervals list and tag call crossings.
+	// Compute exact per-callsite live-across bitsets by walking each call-containing
+	// block backwards from liveOut[bid] (+ termCond).
+	var csLive []uint64
+	if len(f.callSites) > 0 {
+		csLive = make([]uint64, len(f.callSites)*words)
+		csByNode := make(map[uint16]int, len(f.callSites))
+		for ci := range f.callSites {
+			csByNode[f.callSites[ci].nodeID] = ci
+		}
+		curLive := make([]uint64, words)
+		setCur := func(v uint16) {
+			if v == railIRNoVal || int(v) >= nNodes || ivStart[v] < 0 {
+				return
+			}
+			curLive[int(v)/64] |= 1 << (v & 63)
+		}
+		clrCur := func(v uint16) {
+			if v == railIRNoVal || int(v) >= nNodes {
+				return
+			}
+			curLive[int(v)/64] &^= 1 << (v & 63)
+		}
+		visitedBlk := make(map[uint16]bool, len(f.callSites))
+		for ci := range f.callSites {
+			bid := f.nodes[f.callSites[ci].nodeID].block
+			if visitedBlk[bid] {
+				continue
+			}
+			visitedBlk[bid] = true
+			b := &f.blocks[bid]
+			copy(curLive, liveOut[int(bid)*words:int(bid)*words+words])
+			if b.termCond != railIRNoVal {
+				setCur(b.termCond)
+			}
+			for j := len(b.nodes) - 1; j >= 0; j-- {
+				nid := b.nodes[j]
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op.isConst() {
+					continue
+				}
+				clrCur(nid)
+				if nd.op == irCall || nd.op == irCallIndirect {
+					if idx, ok := csByNode[nid]; ok {
+						copy(csLive[idx*words:idx*words+words], curLive)
+					}
+					for k := uint16(0); k < nd.arg1; k++ {
+						setCur(f.extraArgs[nd.arg0+k])
+					}
+					continue
+				}
+				switch nd.op {
+				case irSelect:
+					setCur(nd.arg0)
+					setCur(nd.arg1)
+					setCur(nd.arg2)
+				case irParam, irGlobalGet, irMemSize, irUnreachable, irNop:
+				case irLoad:
+					setCur(nd.arg0)
+				case irStore:
+					setCur(nd.arg0)
+					setCur(nd.arg1)
+				case irCopy, irGlobalSet, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+					irI64Clz, irI64Ctz, irI64Popcnt,
+					irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
+					irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
+					irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+					irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+					irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+					irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
+					irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+					irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
+					irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
+					irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
+					irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64:
+					setCur(nd.arg0)
+				default:
+					setCur(nd.arg0)
+					if nd.arg1 != railIRNoVal {
+						setCur(nd.arg1)
+					}
+				}
+			}
+		}
+	}
+
+	// Build sorted intervals list and tag exact call crossings.
 	f.intervals = f.intervals[:0]
 	for v := 0; v < nNodes; v++ {
 		if ivStart[v] < 0 {
@@ -1436,8 +1527,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			isConst: nd.op.isConst(),
 			hintReg: hintRegOf[v],
 		}
-		for _, cs := range f.callSites {
-			if cs.pos > iv.start && cs.pos < iv.end {
+		for ci, cs := range f.callSites {
+			if csLive[ci*words+v/64]&(1<<(uint(v)&63)) != 0 {
 				iv.crossCall = true
 				iv.clobGP |= cs.clobGP
 				iv.clobFP |= cs.clobFP
@@ -1647,8 +1738,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			allowCallerSave := false
 			if pick == regNone && iv.crossCall && !iv.isConst {
 				var callSaveCost uint64
-				for _, cs := range f.callSites {
-					if cs.pos > iv.start && cs.pos < iv.end {
+				for ci, cs := range f.callSites {
+					if csLive[ci*words+int(iv.val)/64]&(1<<(iv.val&63)) != 0 {
 						callSaveCost += 2 * depthWeight(cs.loopDepth)
 					}
 				}
@@ -1736,10 +1827,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			callNd := &f.nodes[cs.nodeID]
 			for idx := range f.intervals {
 				iv := &f.intervals[idx]
-				if iv.start >= cs.pos {
-					break
-				}
-				if iv.end <= cs.pos {
+				if csLive[ci*words+int(iv.val)/64]&(1<<(iv.val&63)) == 0 {
 					continue
 				}
 				r := f.nodes[iv.val].physReg
