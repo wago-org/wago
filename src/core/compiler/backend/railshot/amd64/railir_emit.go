@@ -2023,10 +2023,11 @@ func (e *irEmitter) emitStore(nd *irNode) {
 			return
 		}
 	}
-	// Preserve idx in RAX if emitMemAddr returned RAX, load value into RCX if spilled.
-	valScratch := RCX
-	if hasIdx && idx == RCX {
-		valScratch = RDX
+	// Preserve idx in RAX if emitMemAddr returned RAX; use RDX as spill scratch
+	// so RCX remains untouched when dynamically allocated.
+	valScratch := RDX
+	if hasIdx && idx == RDX {
+		valScratch = RCX
 	}
 	v := e.loadGP(nd.arg1, valScratch)
 	if hasIdx {
@@ -2735,6 +2736,48 @@ func tryCompileRailIR(
 	var excludeGP regMask
 	if !guardMode {
 		excludeGP = excludeGP.add(R15)
+		excludeGP = excludeGP.add(RCX)
+	} else {
+		// Unlock RCX as a 12th allocatable GP register whenever no op in this
+		// function requires RCX as an architectural or scratch register.
+		needsRCX := false
+		for _, bid := range ir.rpo {
+			b := &ir.blocks[bid]
+			if b.term == irTermBrTable {
+				needsRCX = true
+				break
+			}
+			for _, nid := range b.nodes {
+				nd := &ir.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				switch nd.op {
+				case irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
+					irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr:
+					if nd.arg1 == railIRNoVal || !ir.nodes[nd.arg1].op.isConst() {
+						needsRCX = true
+					}
+				case irI32DivS, irI32DivU, irI32RemS, irI32RemU,
+					irI64DivS, irI64DivU, irI64RemS, irI64RemU,
+					irMemCopy, irMemFill, irCallIndirect, irSelect, irF64Copysign,
+					irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+					irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
+					irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+					irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U:
+					needsRCX = true
+				}
+				if needsRCX {
+					break
+				}
+			}
+			if needsRCX {
+				break
+			}
+		}
+		if needsRCX {
+			excludeGP = excludeGP.add(RCX)
+		}
 	}
 	var modGlobMap map[uint32]Reg
 	if len(modGlobals) > 0 {

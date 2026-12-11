@@ -2434,7 +2434,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	})
 
 	// 3. Linear-scan allocation for GP and FP banks independently.
-	rawGPCaller := []Reg{RDI, RSI, RBP, R8, R9, R10, R11}
+	rawGPCaller := []Reg{RDI, RSI, RBP, R8, R9, R10, R11, RCX}
 	gpCalleeRegs := []Reg{R12, R13, R14, R15}
 	fpCallerRegs := []Reg{2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
 	fpCalleeRegs := []Reg{12, 13, 14, 15}
