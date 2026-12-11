@@ -84,24 +84,31 @@ type irTruncStub struct {
 }
 
 type irTablePatch struct {
-	tableOff int
+	jtIdx    int
 	entryIdx int
 	target   uint16
 	stubIdx  int
 }
 
+type irJumpTable struct {
+	adrAt      int
+	tableCount uint32
+	tableOff   int
+}
+
 type irEmitter struct {
-	f             *fn
-	ir            *irFunc
-	spillBase     int32
-	callSaveBase  int32
-	frameSize     int32
-	useCount      []uint16
-	fused         []bool
-	branchPatches []irBranchPatch
-	coldStubs     []irColdEdgeStub
-	truncStubs    []irTruncStub
-	tablePatches  []irTablePatch
+	f              *fn
+	ir             *irFunc
+	spillBase      int32
+	callSaveBase   int32
+	frameSize      int32
+	useCount       []uint16
+	fused          []bool
+	branchPatches  []irBranchPatch
+	coldStubs      []irColdEdgeStub
+	truncStubs     []irTruncStub
+	jumpTables     []irJumpTable
+	tablePatches   []irTablePatch
 	modGlobalReg  map[uint32]Reg
 	x16BaseVal     uint16 // ValueID whose X26+UXTW(val) is currently cached in X16
 	x16BaseReg     Reg    // physical reg holding x16BaseVal
@@ -2021,10 +2028,12 @@ func (e *irEmitter) emitNode(nid uint16) {
 				e.commitFP(nd, d)
 			} else {
 				d := e.destGP(nd, X1)
-				if nd.typ == mtI64 {
-					a.MovReg64(d, mr)
-				} else {
-					a.MovReg32(d, mr)
+				if d != mr {
+					if nd.typ == mtI64 {
+						a.MovReg64(d, mr)
+					} else {
+						a.MovReg32(d, mr)
+					}
 				}
 				e.commitGP(nd, d)
 			}
@@ -3444,10 +3453,11 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		a.LdrswIdxUXTWShift2(X17, X16, rIdx)
 		a.Add64(X17, X16, X17)
 		a.Br(X17)
-		tableOff := a.Len()
-		if !a.PatchAdr(adrAt, tableOff) {
-			return
-		}
+		jtIdx := len(e.jumpTables)
+		e.jumpTables = append(e.jumpTables, irJumpTable{
+			adrAt:      adrAt,
+			tableCount: b.tableCount,
+		})
 		for i := uint32(0); i < b.tableCount; i++ {
 			tgt := e.ir.tableTargets[b.tableStart+i]
 			eGP, eFP := e.collectEdgeMoves(bid, tgt)
@@ -3456,9 +3466,8 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 				stIdx = e.addColdStub(bid, tgt)
 			}
 			e.tablePatches = append(e.tablePatches, irTablePatch{
-				tableOff: tableOff, entryIdx: int(i), target: tgt, stubIdx: stIdx,
+				jtIdx: jtIdx, entryIdx: int(i), target: tgt, stubIdx: stIdx,
 			})
-			a.B = binary.LittleEndian.AppendUint32(a.B, 0)
 		}
 
 	case irTermReturn:
@@ -3725,6 +3734,18 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		}
 	}
 
+	// 6c. Out-of-line br_table jump tables (keeps hot dispatch code contiguous in I-cache).
+	for i := range e.jumpTables {
+		jt := &e.jumpTables[i]
+		jt.tableOff = a.Len()
+		if !a.PatchAdr(jt.adrAt, jt.tableOff) {
+			return 0, errRailIRFallback
+		}
+		for k := uint32(0); k < jt.tableCount; k++ {
+			a.B = binary.LittleEndian.AppendUint32(a.B, 0)
+		}
+	}
+
 	// 7. Patch all branches and br_table entries.
 	for _, bp := range e.branchPatches {
 		var tgtOff int
@@ -3753,12 +3774,13 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		}
 	}
 	for _, tp := range e.tablePatches {
+		tableOff := e.jumpTables[tp.jtIdx].tableOff
 		tgtOff := ir.blocks[tp.target].codeOff
 		if tp.stubIdx >= 0 {
 			tgtOff = e.coldStubs[tp.stubIdx].off
 		}
-		rel := int32(tgtOff - tp.tableOff)
-		a.PatchU32(tp.tableOff+tp.entryIdx*4, uint32(rel))
+		rel := int32(tgtOff - tableOff)
+		a.PatchU32(tableOff+tp.entryIdx*4, uint32(rel))
 	}
 
 	// 8. Trap stubs, literal pool & host adapter patch.
@@ -3918,6 +3940,7 @@ func tryCompileRailIR(
 			}
 		}
 		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers)
+		ir.unrollCompactLoops()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()
@@ -3931,11 +3954,18 @@ func tryCompileRailIR(
 		excludeGP = excludeGP.add(X27)
 	}
 	var modGlobMap map[uint32]Reg
+	var roModGlobals map[uint32]Reg
 	if len(modGlobals) > 0 {
 		modGlobMap = make(map[uint32]Reg, len(modGlobals))
 		for _, mg := range modGlobals {
 			excludeGP = excludeGP.add(mg.reg)
 			modGlobMap[mg.global] = mg.reg
+			if gt, ok := m.GlobalTypeByIndex(mg.global); ok && !gt.Mutable {
+				if roModGlobals == nil {
+					roModGlobals = make(map[uint32]Reg, len(modGlobals))
+				}
+				roModGlobals[mg.global] = mg.reg
+			}
 		}
 	}
 
@@ -3947,7 +3977,7 @@ func tryCompileRailIR(
 		csABI = csGP != 0 || csFP != 0
 	}
 	ir.markPreRegAllocFusions()
-	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI); err != nil {
+	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI, roModGlobals); err != nil {
 		return nil, nil, 0, err
 	}
 

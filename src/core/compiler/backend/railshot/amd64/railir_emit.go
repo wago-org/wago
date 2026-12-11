@@ -2873,6 +2873,7 @@ func tryCompileRailIR(
 	ir.runDCE()
 	if ir.hasAnyLoop {
 		ir.runLICM(guardMode)
+		ir.unrollCompactLoops()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()
