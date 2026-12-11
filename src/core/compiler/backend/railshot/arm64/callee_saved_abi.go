@@ -56,20 +56,14 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 	if !hasAnyCall {
 		return 0, 0
 	}
-	gp := calleeSavedGPBaseMask | 1<<X24 | 1<<X25
-	if guardMode {
-		gp |= 1 << X27
-	}
+	gp := calleeSavedGPBaseMask
 	if hasModuleEH {
 		// X22 carries the active exception-handler chain across internal calls.
 		gp = gp.remove(ehReg)
 	}
 	if opts.GCFrameRoots != nil || opts.GCStructHelpers || opts.GCArrayHelpers || opts.GCV6ABI {
-		// WasmGC reserves X19 (cage base), X20 (MutatorCtx), and X27 (and X24 for memSize in explicit bounds).
-		gp = gp &^ (1<<X19 | 1<<X20 | 1<<X27)
-		if !guardMode {
-			gp = gp.remove(X24)
-		}
+		// WasmGC reserves X19 (cage base) and X20 (MutatorCtx).
+		gp = gp &^ (1<<X19 | 1<<X20)
 	}
 	for _, mg := range modGlobals {
 		gp = gp.remove(mg.reg)
