@@ -278,7 +278,9 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 	}
 	freeGP := 0
 	for _, r := range gpAlloc {
-		if !f.pinned.has(r) && !f.reserved.has(r) && !f.pinnedLocalMask.has(r) && f.regUser[r] == nilNodeID && (!plan.hasCall || !plan.callClobGP.has(r)) {
+		if !f.pinned.has(r) && !f.reserved.has(r) && !f.pinnedLocalMask.has(r) && f.regUser[r] == nilNodeID &&
+			(!plan.hasCall || !plan.callClobGP.has(r)) &&
+			!(f.calleeSavedABI && f.calleeSavedGPMask.has(r) && !f.calleeSaveGP.has(r)) {
 			freeGP++
 		}
 	}
@@ -291,6 +293,9 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 	}
 
 	fpBlocked := f.fpinned.union(f.fpinnedLocalMask).union(f.freserved).union(f.fconstMask())
+	if f.calleeSavedABI {
+		fpBlocked = fpBlocked.union(f.calleeSavedFPMask &^ f.calleeSaveFP)
+	}
 	if plan.hasCall {
 		fpBlocked = fpBlocked.union(plan.callClobFP)
 	}
@@ -366,7 +371,7 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 		}
 	}
 
-	slotBudget := packedLocStateCapacity - bits.OnesCount64(f.pinSlotMask)
+	slotBudget := packedLocStateCapacity - bits.OnesCount64(f.pinSlotMask|f.hiddenPinSlotMask)
 	if slotBudget <= 0 {
 		return
 	}
@@ -419,7 +424,9 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 					if cand == mergeReg && f.regMerge {
 						continue
 					}
-					if f.pinned.has(cand) || f.reserved.has(cand) || f.pinnedLocalMask.has(cand) || f.regUser[cand] != nilNodeID || (plan.hasCall && plan.callClobGP.has(cand)) {
+					if f.pinned.has(cand) || f.reserved.has(cand) || f.pinnedLocalMask.has(cand) || f.regUser[cand] != nilNodeID ||
+						(plan.hasCall && plan.callClobGP.has(cand)) ||
+						(f.calleeSavedABI && f.calleeSavedGPMask.has(cand) && !f.calleeSaveGP.has(cand)) {
 						continue
 					}
 					reg = cand
@@ -455,7 +462,7 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 		if outer != noLentOuter {
 			// Save outer pin once if dirty (0 stores if lsStackReg or lsMem).
 			plan.lentOuterState[i] = f.locals[outer].state
-			if !f.usesCalls || f.locals[outer].state == lsReg {
+			if f.locals[outer].state == lsReg || (!f.usesCalls && f.locals[outer].state != lsMem) {
 				f.storeLocalReg(int(outer), reg, isFloat)
 			}
 			f.locals[outer].state = lsMem
@@ -468,9 +475,11 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 		f.setLocalPin(x, reg, isFloat)
 		if outer != noLentOuter {
 			// Hide outer's pinSlot AFTER setLocalPin allocates a distinct slot
-			// for x, so inner control merges never touch outer's slot.
+			// for x, and mark it in hiddenPinSlotMask so subsequent setLocalPin
+			// calls cannot reuse and overwrite f.pinnedLocals[outerSlot].
 			if outerSlot := f.locals[outer].pinSlot; outerSlot != unpinnedSlot {
 				f.pinSlotMask &^= 1 << outerSlot
+				f.hiddenPinSlotMask |= 1 << outerSlot
 			}
 		}
 		if zero {
@@ -521,6 +530,7 @@ func (f *fn) finishLoopLocalLease(depth int) {
 			// Restore outer pinSlot and physical ownership mask; reload outer
 			// from its home if the enclosing scope expects it resident.
 			if outerSlot := f.locals[outer].pinSlot; outerSlot != unpinnedSlot {
+				f.hiddenPinSlotMask &^= 1 << outerSlot
 				f.pinSlotMask |= 1 << outerSlot
 			}
 			if isFloat {

@@ -3202,6 +3202,7 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 		f.locals = f.locals[:f.nLocals]
 	}
 	f.pinSlotMask = 0
+	f.hiddenPinSlotMask = 0
 	for i := range f.locals {
 		facts := valueFacts(0)
 		if f.localFactsEnabled && i >= f.nParams && f.localType[i] == mtI32 {

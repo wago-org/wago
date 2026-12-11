@@ -17,7 +17,7 @@ import (
 
 func (f *fn) setLocalPin(x int, reg Reg, isFloat bool) {
 	if f.locals[x].pinSlot == unpinnedSlot {
-		slot := bits.TrailingZeros64(^f.pinSlotMask)
+		slot := bits.TrailingZeros64(^(f.pinSlotMask | f.hiddenPinSlotMask))
 		if slot >= packedLocStateCapacity {
 			panic("arm64: pinned local slots exceed packedLocStateCapacity")
 		}

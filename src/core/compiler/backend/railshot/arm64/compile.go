@@ -244,6 +244,7 @@ type fn struct {
 	calleeSaveBytes   int
 	calleeClobbers    []calleeClobberSummary
 	pinSlotMask       uint64
+	hiddenPinSlotMask uint64
 	pinnedLocals      [packedLocStateCapacity]uint32
 
 	// Bounded straight-line local intervals. A nonzero last-get offset plus the
