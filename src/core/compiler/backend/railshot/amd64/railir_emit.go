@@ -1749,6 +1749,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		}
 		adapterCall = a.CallRel32()
 		a.Pop(RCX)
+		f.storeModuleGlobals(RDX)
 		if rN == 1 {
 			mt := mtOf(f.ft.Results[0])
 			if mt.isFloat() {
@@ -1954,7 +1955,7 @@ func tryCompileRailIR(
 		if !hasLoop || hints.flags.has(hintModuleEH|hintUsesBulkMem|hintHasTailCall) || hints.hasUnsupportedDynamicCall() {
 			return nil, nil, 0, errRailIRFallback
 		}
-		if len(body) < 160 || len(body) > 12288 || nLocals > railIRMaxLocals {
+		if len(body) < 160 || len(body) > 8192 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 		// Keep small call-free loops on Level 1 where AVX2/SSE2 auto-vectorizers and unrollers shine.
