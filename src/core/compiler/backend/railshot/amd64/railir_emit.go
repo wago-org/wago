@@ -10,6 +10,7 @@
 package amd64
 
 import (
+	"math"
 	"math/bits"
 	"os"
 
@@ -1097,6 +1098,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 		d := e.destFP(nd, 0)
 		a.Cvtsi2f(d, r0, nd.op == irF64ConvertI64S, true)
 		e.commitFP(nd, d)
+	case irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+		irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U:
+		e.emitTruncSat(nd)
 	case irI32ReinterpretF32, irI64ReinterpretF64:
 		r0 := e.loadFP(nd.arg0, 0)
 		d := e.destGP(nd, RAX)
@@ -1223,6 +1227,87 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irCall:
 		e.emitCall(nid, nd)
 	}
+}
+
+func (e *irEmitter) emitTruncSat(nd *irNode) {
+	a := e.f.a
+	f64src := nd.op == irI32TruncSatF64S || nd.op == irI32TruncSatF64U ||
+		nd.op == irI64TruncSatF64S || nd.op == irI64TruncSatF64U
+	dstWide := nd.op >= irI64TruncSatF32S
+	signed := nd.op == irI32TruncSatF32S || nd.op == irI32TruncSatF64S ||
+		nd.op == irI64TruncSatF32S || nd.op == irI64TruncSatF64S
+
+	x := e.loadFP(nd.arg0, 0)
+	// Use RCX if spilled so loadImmFP (which uses RAX) never clobbers d.
+	d := e.destGP(nd, RCX)
+	if signed {
+		n := 32
+		if dstWide {
+			n = 64
+		}
+		e.loadImmFP(1, floatBits(math.Ldexp(1, n-1), f64src), f64src)
+		a.Cvttf2si(d, x, f64src, dstWide)
+		a.Ucomis(x, x, f64src)
+		notNaN := a.JccPlaceholder(condNP)
+		a.XorSelf32(d)
+		toEnd := a.JmpPlaceholder()
+		a.PatchRel32(notNaN, a.Len())
+		a.Ucomis(x, 1, f64src)
+		below := a.JccPlaceholder(condB)
+		if dstWide {
+			a.MovImm64(d, 0x7FFFFFFFFFFFFFFF)
+		} else {
+			a.MovImm32(d, 0x7FFFFFFF)
+		}
+		a.PatchRel32(below, a.Len())
+		a.PatchRel32(toEnd, a.Len())
+	} else if !dstWide {
+		a.Cvttf2si(d, x, f64src, true)
+		e.loadImmFP(1, 0, f64src)
+		a.Ucomis(x, 1, f64src)
+		pos := a.JccPlaceholder(condA)
+		a.XorSelf32(d)
+		toEnd := a.JmpPlaceholder()
+		a.PatchRel32(pos, a.Len())
+		e.loadImmFP(1, floatBits(math.Ldexp(1, 32), f64src), f64src)
+		a.Ucomis(x, 1, f64src)
+		below := a.JccPlaceholder(condB)
+		a.MovImm32(d, -1)
+		a.PatchRel32(below, a.Len())
+		a.PatchRel32(toEnd, a.Len())
+	} else {
+		// Copy x to XMM0 so FSub does not clobber a live allocated XMM register.
+		if x != 0 {
+			a.FMov(0, x, f64src)
+			x = 0
+		}
+		e.loadImmFP(1, 0, f64src)
+		a.Ucomis(x, 1, f64src)
+		pos := a.JccPlaceholder(condA)
+		a.XorSelf32(d)
+		end0 := a.JmpPlaceholder()
+		a.PatchRel32(pos, a.Len())
+		e.loadImmFP(1, floatBits(math.Ldexp(1, 64), f64src), f64src)
+		a.Ucomis(x, 1, f64src)
+		inRange := a.JccPlaceholder(condB)
+		a.MovImm64(d, 0xFFFFFFFFFFFFFFFF)
+		endMax := a.JmpPlaceholder()
+		a.PatchRel32(inRange, a.Len())
+		e.loadImmFP(1, floatBits2p63(f64src), f64src)
+		a.Ucomis(x, 1, f64src)
+		simple := a.JccPlaceholder(condB)
+		a.FSub(x, 1, f64src)
+		a.Cvttf2si(d, x, f64src, true)
+		a.MovImm64(RDX, 0x8000000000000000)
+		a.Add64(d, RDX)
+		biasEnd := a.JmpPlaceholder()
+		a.PatchRel32(simple, a.Len())
+		a.Cvttf2si(d, x, f64src, true)
+		a.PatchRel32(biasEnd, a.Len())
+		a.PatchRel32(endMax, a.Len())
+		a.PatchRel32(end0, a.Len())
+	}
+	e.commitGP(nd, d)
 }
 
 func (e *irEmitter) emitDivRem(nd *irNode) {
