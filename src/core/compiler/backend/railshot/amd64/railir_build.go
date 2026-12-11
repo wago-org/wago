@@ -2311,7 +2311,19 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 			if c == 0 {
 				return lhs, true, nil
 			}
-		case irI32Shl, irI32ShrU, irI32ShrS, irI32Rotl, irI32Rotr:
+		case irI32ShrS:
+			if (c & 31) == 0 {
+				return lhs, true, nil
+			}
+			if (c&31) == 24 && ln.op == irI32Shl && b.fn.nodes[ln.arg1].op == irConstI32 && (b.fn.nodes[ln.arg1].imm64&31) == 24 {
+				id, err := b.addGVNNode(irNode{op: irI32Extend8S, typ: mtI32, arg0: ln.arg0}, false)
+				return id, true, err
+			}
+			if (c&31) == 16 && ln.op == irI32Shl && b.fn.nodes[ln.arg1].op == irConstI32 && (b.fn.nodes[ln.arg1].imm64&31) == 16 {
+				id, err := b.addGVNNode(irNode{op: irI32Extend16S, typ: mtI32, arg0: ln.arg0}, false)
+				return id, true, err
+			}
+		case irI32Shl, irI32ShrU, irI32Rotl, irI32Rotr:
 			if (c & 31) == 0 {
 				return lhs, true, nil
 			}

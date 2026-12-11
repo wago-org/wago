@@ -2429,6 +2429,36 @@ func (f *irFunc) markPreRegAllocFusions() {
 		clear(f.raDefEpoch)
 	}
 	defEpoch := f.raDefEpoch
+	isIntCmp := func(v, bid, epoch uint16) bool {
+		if v == railIRNoVal || int(v) >= n || f.fused[v] || useCount[v] != 1 {
+			return false
+		}
+		cn := &f.nodes[v]
+		return !cn.dead && cn.block == bid && defEpoch[v] == epoch && ((cn.op >= irI32Eq && cn.op <= irI64GeU) || cn.op == irI32Eqz || cn.op == irI64Eqz) && !hasFusedInput(cn)
+	}
+	var canCmpChain func(v, bid, epoch uint16, depth int) bool
+	canCmpChain = func(v, bid, epoch uint16, depth int) bool {
+		if isIntCmp(v, bid, epoch) {
+			return true
+		}
+		if depth >= 8 || v == railIRNoVal || int(v) >= n || f.fused[v] || useCount[v] != 1 {
+			return false
+		}
+		cn := &f.nodes[v]
+		if cn.dead || cn.block != bid || defEpoch[v] != epoch || (cn.op != irI32Or && cn.op != irI32And) || hasFusedInput(cn) {
+			return false
+		}
+		return canCmpChain(cn.arg0, bid, epoch, depth+1) && isIntCmp(cn.arg1, bid, epoch)
+	}
+	var markCmpChain func(v uint16)
+	markCmpChain = func(v uint16) {
+		f.fused[v] = true
+		cn := &f.nodes[v]
+		if cn.op == irI32Or || cn.op == irI32And {
+			markCmpChain(cn.arg0)
+			f.fused[cn.arg1] = true
+		}
+	}
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		epoch := uint16(1)
@@ -2450,6 +2480,8 @@ func (f *irFunc) markPreRegAllocFusions() {
 					cn := &f.nodes[c]
 					if cn.op.isCompare() && !hasFusedInput(cn) {
 						f.fused[c] = true
+					} else if (cn.op == irI32Or || cn.op == irI32And) && canCmpChain(c, bid, epoch, 0) {
+						markCmpChain(c)
 					}
 				}
 			case irI32Add, irI32And, irI32Or, irI32Xor:
@@ -2491,8 +2523,12 @@ func (f *irFunc) markPreRegAllocFusions() {
 		if b.term == irTermBranch && b.termCond != railIRNoVal && int(b.termCond) < n && !f.fused[b.termCond] {
 			c := b.termCond
 			cn := &f.nodes[c]
-			if useCount[c] == 1 && cn.block == bid && defEpoch[c] == epoch && (cn.op.isCompare() || cn.op == irI32And) && !hasFusedInput(cn) {
-				f.fused[c] = true
+			if useCount[c] == 1 && cn.block == bid && defEpoch[c] == epoch && !hasFusedInput(cn) {
+				if (cn.op == irI32Or || cn.op == irI32And) && canCmpChain(c, bid, epoch, 0) {
+					markCmpChain(c)
+				} else if cn.op.isCompare() || cn.op == irI32And {
+					f.fused[c] = true
+				}
 			}
 		}
 	}

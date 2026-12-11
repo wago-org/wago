@@ -826,10 +826,88 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 	return true
 }
 
+func nzcvForCond(cc a64.Cond, wantTrue bool) uint8 {
+	if !wantTrue {
+		cc ^= 1
+	}
+	switch cc {
+	case a64.CondEQ:
+		return 4 // Z=1
+	case a64.CondNE:
+		return 0 // Z=0
+	case a64.CondLT:
+		return 8 // N=1,V=0
+	case a64.CondGE:
+		return 0 // N=0,V=0
+	case a64.CondLE:
+		return 4 // Z=1
+	case a64.CondGT:
+		return 0 // Z=0,N=0,V=0
+	case a64.CondCC:
+		return 0 // C=0
+	case a64.CondCS:
+		return 2 // C=1
+	case a64.CondLS:
+		return 4 // Z=1
+	case a64.CondHI:
+		return 2 // C=1,Z=0
+	default:
+		return 0
+	}
+}
+
+func (e *irEmitter) emitCondCompareToFlags(v uint16, gateCC a64.Cond, wantTrueIfSkipped bool) a64.Cond {
+	nd := &e.ir.nodes[v]
+	var cc a64.Cond
+	w32 := true
+	switch nd.op {
+	case irI32Eqz:
+		cc = a64.CondEQ
+		r0 := e.loadGP(nd.arg0, X0)
+		e.f.a.CcmpImm(r0, 0, nzcvForCond(cc, wantTrueIfSkipped), gateCC, true)
+		return cc
+	case irI64Eqz:
+		cc = a64.CondEQ
+		r0 := e.loadGP(nd.arg0, X0)
+		e.f.a.CcmpImm(r0, 0, nzcvForCond(cc, wantTrueIfSkipped), gateCC, false)
+		return cc
+	case irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU:
+		w32 = false
+		cc = irIntCond(nd.op)
+	default:
+		cc = irIntCond(nd.op)
+	}
+	nzcv := nzcvForCond(cc, wantTrueIfSkipped)
+	r0 := e.loadGP(nd.arg0, X0)
+	bNd := &e.ir.nodes[nd.arg1]
+	if bNd.op.isConst() {
+		if w32 {
+			imm := uint32(bNd.imm64)
+			if imm <= 31 {
+				e.f.a.CcmpImm(r0, uint8(imm), nzcv, gateCC, true)
+				return cc
+			}
+		} else if bNd.imm64 <= 31 {
+			e.f.a.CcmpImm(r0, uint8(bNd.imm64), nzcv, gateCC, false)
+			return cc
+		}
+	}
+	r1 := e.loadGP(nd.arg1, X1)
+	e.f.a.CcmpReg(r0, r1, nzcv, gateCC, w32)
+	return cc
+}
+
 func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 	nd := &e.ir.nodes[v]
 	switch nd.op {
+	case irI32Or:
+		cc1 := e.emitCompareToFlags(nd.arg0)
+		return e.emitCondCompareToFlags(nd.arg1, cc1^1, true)
 	case irI32And:
+		if int(nd.arg0) < len(e.fused) && int(nd.arg1) < len(e.fused) && e.fused[nd.arg0] && e.fused[nd.arg1] {
+			cc1 := e.emitCompareToFlags(nd.arg0)
+			return e.emitCondCompareToFlags(nd.arg1, cc1, false)
+		}
 		r0 := e.loadGP(nd.arg0, X0)
 		bNd := &e.ir.nodes[nd.arg1]
 		if bNd.op == irConstI32 && e.f.a.TstImm32(r0, uint32(bNd.imm64)) {
