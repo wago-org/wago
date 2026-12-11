@@ -353,6 +353,414 @@ func (f *irFunc) runDCE() {
 	}
 }
 
+func (f *irFunc) foldDominatedBranches() {
+	nBlks := len(f.blocks)
+	if len(f.rpo) < 3 {
+		return
+	}
+	if cap(f.raRPOIdx) < nBlks {
+		f.raRPOIdx = make([]int, nBlks)
+	} else {
+		f.raRPOIdx = f.raRPOIdx[:nBlks]
+	}
+	rpoIdx := f.raRPOIdx
+	for i := range rpoIdx {
+		rpoIdx[i] = -1
+	}
+	for i, bid := range f.rpo {
+		rpoIdx[bid] = i
+	}
+	if cap(f.raIdom) < nBlks {
+		f.raIdom = make([]int, nBlks)
+	} else {
+		f.raIdom = f.raIdom[:nBlks]
+	}
+	idom := f.raIdom
+	for i := range idom {
+		idom[i] = -1
+	}
+	idom[f.rpo[0]] = 0
+	intersect := func(b1, b2 int) int {
+		for b1 != b2 {
+			for b1 > b2 {
+				b1 = idom[f.rpo[b1]]
+			}
+			for b2 > b1 {
+				b2 = idom[f.rpo[b2]]
+			}
+		}
+		return b1
+	}
+	changed := true
+	for changed {
+		changed = false
+		for i := 1; i < len(f.rpo); i++ {
+			bid := f.rpo[i]
+			newIdom := -1
+			for _, p := range f.blocks[bid].preds {
+				pi := rpoIdx[p]
+				if pi >= 0 && idom[p] >= 0 {
+					if newIdom < 0 {
+						newIdom = pi
+					} else {
+						newIdom = intersect(pi, newIdom)
+					}
+				}
+			}
+			if newIdom >= 0 && idom[bid] != newIdom {
+				idom[bid] = newIdom
+				changed = true
+			}
+		}
+	}
+
+	firstChild := make([]int32, nBlks)
+	nextSib := make([]int32, nBlks)
+	for i := range firstChild {
+		firstChild[i] = -1
+		nextSib[i] = -1
+	}
+	for i := 1; i < len(f.rpo); i++ {
+		bid := f.rpo[i]
+		pRPO := idom[bid]
+		if pRPO >= 0 {
+			pBid := f.rpo[pRPO]
+			nextSib[bid] = firstChild[pBid]
+			firstChild[pBid] = int32(bid)
+		}
+	}
+
+	type cmpFact struct {
+		op     irOp
+		a, b   uint16
+		isTrue bool
+	}
+	invertCmp := func(op irOp) irOp {
+		switch op {
+		case irI32LtU:
+			return irI32GeU
+		case irI32GeU:
+			return irI32LtU
+		case irI32LtS:
+			return irI32GeS
+		case irI32GeS:
+			return irI32LtS
+		case irI32Eq:
+			return irI32Ne
+		case irI32Ne:
+			return irI32Eq
+		case irI64LtU:
+			return irI64GeU
+		case irI64GeU:
+			return irI64LtU
+		case irI64LtS:
+			return irI64GeS
+		case irI64GeS:
+			return irI64LtS
+		case irI64Eq:
+			return irI64Ne
+		case irI64Ne:
+			return irI64Eq
+		}
+		return irNop
+	}
+	extractCmp := func(v uint16, wantTrue bool) cmpFact {
+		if v == railIRNoVal || int(v) >= len(f.nodes) {
+			return cmpFact{op: irNop, a: v, b: railIRNoVal, isTrue: wantTrue}
+		}
+		nd := &f.nodes[v]
+		neg := false
+		if nd.op == irI32Eqz && nd.arg0 != railIRNoVal && int(nd.arg0) < len(f.nodes) {
+			inner := &f.nodes[nd.arg0]
+			if inner.op.isCompare() && !inner.typ.isFloat() {
+				nd = inner
+				neg = true
+			}
+		}
+		tr := wantTrue != neg
+		switch nd.op {
+		case irI32LtU, irI32GeU, irI32LtS, irI32GeS, irI32Eq, irI32Ne,
+			irI64LtU, irI64GeU, irI64LtS, irI64GeS, irI64Eq, irI64Ne:
+			op := nd.op
+			if !tr {
+				op = invertCmp(op)
+				tr = true
+			}
+			return cmpFact{op: op, a: nd.arg0, b: nd.arg1, isTrue: true}
+		case irI32GtU:
+			op := irI32LtU
+			if !tr {
+				op = irI32GeU
+			}
+			return cmpFact{op: op, a: nd.arg1, b: nd.arg0, isTrue: true}
+		case irI32LeU:
+			op := irI32GeU
+			if !tr {
+				op = irI32LtU
+			}
+			return cmpFact{op: op, a: nd.arg1, b: nd.arg0, isTrue: true}
+		case irI32GtS:
+			op := irI32LtS
+			if !tr {
+				op = irI32GeS
+			}
+			return cmpFact{op: op, a: nd.arg1, b: nd.arg0, isTrue: true}
+		case irI32LeS:
+			op := irI32GeS
+			if !tr {
+				op = irI32LtS
+			}
+			return cmpFact{op: op, a: nd.arg1, b: nd.arg0, isTrue: true}
+		case irI64GtU:
+			op := irI64LtU
+			if !tr {
+				op = irI64GeU
+			}
+			return cmpFact{op: op, a: nd.arg1, b: nd.arg0, isTrue: true}
+		case irI64LeU:
+			op := irI64GeU
+			if !tr {
+				op = irI64LtU
+			}
+			return cmpFact{op: op, a: nd.arg1, b: nd.arg0, isTrue: true}
+		case irI64GtS:
+			op := irI64LtS
+			if !tr {
+				op = irI64GeS
+			}
+			return cmpFact{op: op, a: nd.arg1, b: nd.arg0, isTrue: true}
+		case irI64LeS:
+			op := irI64GeS
+			if !tr {
+				op = irI64LtS
+			}
+			return cmpFact{op: op, a: nd.arg1, b: nd.arg0, isTrue: true}
+		case irI32Eqz:
+			return cmpFact{op: irI32Eqz, a: nd.arg0, b: railIRNoVal, isTrue: tr}
+		case irI64Eqz:
+			return cmpFact{op: irI64Eqz, a: nd.arg0, b: railIRNoVal, isTrue: tr}
+		}
+		return cmpFact{op: irNop, a: v, b: railIRNoVal, isTrue: tr}
+	}
+
+	evalAgainst := func(known, query cmpFact) int {
+		if known.op == irNop {
+			if query.op == irNop && query.a == known.a {
+				if known.isTrue == query.isTrue {
+					return 1
+				}
+				return -1
+			}
+			if query.op == irI32Eqz && query.a == known.a {
+				if known.isTrue == query.isTrue {
+					return -1
+				}
+				return 1
+			}
+			return 0
+		}
+		if known.op == irI32Eqz {
+			if query.op == irI32Eqz && query.a == known.a {
+				if known.isTrue == query.isTrue {
+					return 1
+				}
+				return -1
+			}
+			if query.op == irNop && query.a == known.a {
+				if known.isTrue == query.isTrue {
+					return -1
+				}
+				return 1
+			}
+			return 0
+		}
+		if known.op == irI64Eqz {
+			if query.op == irI64Eqz && query.a == known.a {
+				if known.isTrue == query.isTrue {
+					return 1
+				}
+				return -1
+			}
+			return 0
+		}
+		if query.op == irNop || query.op == irI32Eqz || query.op == irI64Eqz {
+			return 0
+		}
+		if known.a == query.a && known.b == query.b {
+			if known.op == query.op {
+				return 1
+			}
+			if invertCmp(known.op) == query.op {
+				return -1
+			}
+			switch known.op {
+			case irI32LtU, irI32LtS:
+				if query.op == irI32Ne {
+					return 1
+				}
+				if query.op == irI32Eq {
+					return -1
+				}
+			case irI64LtU, irI64LtS:
+				if query.op == irI64Ne {
+					return 1
+				}
+				if query.op == irI64Eq {
+					return -1
+				}
+			case irI32Eq:
+				if query.op == irI32GeU || query.op == irI32GeS {
+					return 1
+				}
+				if query.op == irI32LtU || query.op == irI32LtS {
+					return -1
+				}
+			case irI64Eq:
+				if query.op == irI64GeU || query.op == irI64GeS {
+					return 1
+				}
+				if query.op == irI64LtU || query.op == irI64LtS {
+					return -1
+				}
+			}
+		}
+		if known.a == query.b && known.b == query.a {
+			if (known.op == irI32Eq && query.op == irI32Eq) || (known.op == irI32Ne && query.op == irI32Ne) ||
+				(known.op == irI64Eq && query.op == irI64Eq) || (known.op == irI64Ne && query.op == irI64Ne) {
+				return 1
+			}
+			if (known.op == irI32Eq && query.op == irI32Ne) || (known.op == irI32Ne && query.op == irI32Eq) ||
+				(known.op == irI64Eq && query.op == irI64Ne) || (known.op == irI64Ne && query.op == irI64Eq) {
+				return -1
+			}
+			if (known.op == irI32LtU && query.op == irI32GeU) || (known.op == irI32LtS && query.op == irI32GeS) ||
+				(known.op == irI64LtU && query.op == irI64GeU) || (known.op == irI64LtS && query.op == irI64GeS) {
+				return 1
+			}
+			if (known.op == irI32LtU && query.op == irI32LtU) || (known.op == irI32LtS && query.op == irI32LtS) ||
+				(known.op == irI64LtU && query.op == irI64LtU) || (known.op == irI64LtS && query.op == irI64LtS) {
+				return -1
+			}
+		}
+		if known.op == irI32LtU && known.a == query.a &&
+			f.nodes[known.b].op == irConstI32 && f.nodes[query.b].op == irConstI32 {
+			k1 := uint32(f.nodes[known.b].imm64)
+			k2 := uint32(f.nodes[query.b].imm64)
+			if k1 <= k2 {
+				if query.op == irI32LtU || query.op == irI32Ne {
+					return 1
+				}
+				if query.op == irI32GeU || query.op == irI32Eq {
+					return -1
+				}
+			}
+		}
+		return 0
+	}
+
+	removePredEdge := func(from, to uint16) {
+		tb := &f.blocks[to]
+		out := tb.preds[:0]
+		for _, p := range tb.preds {
+			if p != from {
+				out = append(out, p)
+			}
+		}
+		tb.preds = out
+		for _, pnid := range tb.phis {
+			pnd := &f.nodes[pnid]
+			if pnd.dead {
+				continue
+			}
+			pd := &f.phis[pnd.arg0]
+			w := uint16(0)
+			for k := uint16(0); k < pd.inCount; k++ {
+				inp := f.phiInputs[pd.inStart+uint32(k)]
+				if inp.pred != from {
+					f.phiInputs[pd.inStart+uint32(w)] = inp
+					w++
+				}
+			}
+			pd.inCount = w
+		}
+	}
+
+	var facts [32]cmpFact
+	nFacts := 0
+	folded := false
+
+	var dfs func(bid uint16)
+	dfs = func(bid uint16) {
+		b := &f.blocks[bid]
+		if b.term == irTermBranch && b.termCond != railIRNoVal && b.succ0 != b.succ1 && nFacts > 0 {
+			q := extractCmp(b.termCond, true)
+			res := 0
+			for i := nFacts - 1; i >= 0; i-- {
+				if r := evalAgainst(facts[i], q); r != 0 {
+					res = r
+					break
+				}
+			}
+			if res > 0 {
+				deadSucc := b.succ1
+				b.term = irTermJump
+				b.termCond = railIRNoVal
+				b.succ1 = railIRNoBlock
+				removePredEdge(bid, deadSucc)
+				folded = true
+			} else if res < 0 {
+				deadSucc := b.succ0
+				b.term = irTermJump
+				b.termCond = railIRNoVal
+				b.succ0 = b.succ1
+				b.succ1 = railIRNoBlock
+				removePredEdge(bid, deadSucc)
+				folded = true
+			}
+		}
+		for ch := firstChild[bid]; ch >= 0; ch = nextSib[ch] {
+			cbid := uint16(ch)
+			pushed := false
+			if b.term == irTermBranch && b.termCond != railIRNoVal && b.succ0 != b.succ1 &&
+				len(f.blocks[cbid].preds) == 1 && f.blocks[cbid].preds[0] == bid && nFacts < len(facts) {
+				if cbid == b.succ0 {
+					facts[nFacts] = extractCmp(b.termCond, true)
+					nFacts++
+					pushed = true
+				} else if cbid == b.succ1 {
+					facts[nFacts] = extractCmp(b.termCond, false)
+					nFacts++
+					pushed = true
+				}
+			}
+			dfs(cbid)
+			if pushed {
+				nFacts--
+			}
+		}
+	}
+	dfs(f.rpo[0])
+
+	if folded {
+		f.computeRPO()
+		hasCall := false
+		for _, bid := range f.rpo {
+			for _, nid := range f.blocks[bid].nodes {
+				nd := &f.nodes[nid]
+				if !nd.dead && (nd.op == irCall || nd.op == irCallIndirect) {
+					hasCall = true
+					break
+				}
+			}
+			if hasCall {
+				break
+			}
+		}
+		f.hasAnyCall = hasCall
+		f.runDCE()
+	}
+}
+
 func (f *irFunc) runLICM(guardMode bool) {
 	// Map block ID -> RPO index for dominance/preheader checks.
 	if cap(f.raRPOIdx) < len(f.blocks) {

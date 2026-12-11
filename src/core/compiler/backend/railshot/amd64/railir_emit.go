@@ -2878,6 +2878,7 @@ func tryCompileRailIR(
 
 	ir.peepholeUmulh()
 	ir.runDCE()
+	ir.foldDominatedBranches()
 	if ir.hasAnyLoop {
 		ir.runLICM(guardMode)
 		if ir.hasAnyCall {

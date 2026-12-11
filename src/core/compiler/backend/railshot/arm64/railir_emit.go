@@ -3953,6 +3953,7 @@ func tryCompileRailIR(
 	}
 	ir.peepholeUmulh()
 	ir.runDCE()
+	ir.foldDominatedBranches()
 	if ir.hasAnyLoop {
 		memBelow4GiB := false
 		if guardMode {
