@@ -24,17 +24,27 @@ type irMergeIncoming struct {
 }
 
 type irCtrlFrame struct {
-	kind        uint8 // 0=func, 1=block, 2=loop, 3=if, 4=unreachable, 5=inline
-	resType     machineType
-	stackBase   int
-	hdrBlk      uint16 // loop header (for loop) or merge block (for block/if/func)
-	elseBlk     uint16 // for if
-	hasElse     bool
-	ifEntryDef  []uint16 // snapshot of curDefs at `if` entry
-	loopPhis    []uint16 // phi indices (in fn.phis) created at loop header
-	incoming    []irMergeIncoming
-	gvnMark     int
-	unreachable bool
+	kind         uint8 // 0=func, 1=block, 2=loop, 3=if, 4=unreachable, 5=inline
+	resType      machineType
+	stackBase    int
+	hdrBlk       uint16 // loop header (for loop) or merge block (for block/if/func)
+	elseBlk      uint16 // for if
+	hasElse      bool
+	ifEntryDef   []uint16 // snapshot of curDefs at `if` entry
+	loopPhis     []uint16 // phi indices (in fn.phis) created at loop header
+	incoming     []irMergeIncoming
+	gvnMark      int
+	unreachable  bool
+	hasCacheSnap bool
+}
+
+type irCacheSnap struct {
+	mem       [8]irMemCacheEntry
+	memLen    uint8
+	memValid  bool
+	glob      [16]irGlobalCacheEntry
+	globLen   uint8
+	globValid bool
 }
 
 type irGVNUndo struct {
@@ -114,7 +124,66 @@ type irBuilder struct {
 	globalCache    [16]irGlobalCacheEntry
 	globalCacheBlk uint16
 	globalCacheLen uint8
+	ifCacheStack   [8]irCacheSnap
+	ifCacheDepth   int
 	inlineCache    [256]int8 // 0=unknown, -1=no, 1=leaf, 2=1-call
+}
+
+func (b *irBuilder) carryCaches(fromBlk, toBlk uint16) {
+	if b.memCacheBlk == fromBlk {
+		b.memCacheBlk = toBlk
+	}
+	if b.globalCacheBlk == fromBlk {
+		b.globalCacheBlk = toBlk
+	}
+}
+
+func (b *irBuilder) pushIfCacheSnap(entryBlk uint16) bool {
+	if b.ifCacheDepth >= len(b.ifCacheStack) {
+		return false
+	}
+	s := &b.ifCacheStack[b.ifCacheDepth]
+	s.memValid = b.memCacheBlk == entryBlk && b.memCacheLen > 0
+	if s.memValid {
+		s.mem = b.memCache
+		s.memLen = b.memCacheLen
+	}
+	s.globValid = b.globalCacheBlk == entryBlk && b.globalCacheLen > 0
+	if s.globValid {
+		s.glob = b.globalCache
+		s.globLen = b.globalCacheLen
+	}
+	b.ifCacheDepth++
+	return true
+}
+
+func (b *irBuilder) restoreIfCacheSnap(toBlk uint16) {
+	if b.ifCacheDepth <= 0 {
+		return
+	}
+	s := &b.ifCacheStack[b.ifCacheDepth-1]
+	if s.memValid {
+		b.memCache = s.mem
+		b.memCacheLen = s.memLen
+		b.memCacheBlk = toBlk
+	} else {
+		b.memCacheBlk = railIRNoBlock
+		b.memCacheLen = 0
+	}
+	if s.globValid {
+		b.globalCache = s.glob
+		b.globalCacheLen = s.globLen
+		b.globalCacheBlk = toBlk
+	} else {
+		b.globalCacheBlk = railIRNoBlock
+		b.globalCacheLen = 0
+	}
+}
+
+func (b *irBuilder) popIfCacheSnap() {
+	if b.ifCacheDepth > 0 {
+		b.ifCacheDepth--
+	}
 }
 
 func (b *irBuilder) globalCacheLookup(idx uint32, typ machineType) (uint16, bool) {
@@ -701,10 +770,13 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			b.addEdge(entryBlk, elseBlk)
 
 			entryDefs := b.snapDefs()
+			hasSnap := b.pushIfCacheSnap(entryBlk)
 			b.ctrl = append(b.ctrl, irCtrlFrame{
 				kind: 3, resType: rt, stackBase: len(b.valStack),
 				hdrBlk: mergeBlk, elseBlk: elseBlk, ifEntryDef: entryDefs, gvnMark: len(b.gvnUndo),
+				hasCacheSnap: hasSnap,
 			})
+			b.carryCaches(entryBlk, thenBlk)
 			b.curBlk = thenBlk
 
 		case 0x05: // else
@@ -728,6 +800,9 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			b.valStack = b.valStack[:fr.stackBase]
 			copy(b.curDefs, fr.ifEntryDef)
 			b.curBlk = fr.elseBlk
+			if fr.hasCacheSnap {
+				b.restoreIfCacheSnap(fr.elseBlk)
+			}
 
 		case 0x0b: // end
 			if inlined && len(b.ctrl) == 0 {
@@ -794,6 +869,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			b.fn.blocks[cur].succ1 = fallBlk
 			b.recordBranchTo(tIdx, cur, v)
 			b.addEdge(cur, fallBlk)
+			b.carryCaches(cur, fallBlk)
 			b.curBlk = fallBlk
 
 		case 0x0e: // br_table
@@ -1238,19 +1314,34 @@ func (b *irBuilder) handleEnd() error {
 		})
 	}
 
+	prevCur := b.curBlk
 	b.valStack = b.valStack[:fr.stackBase]
 	b.curBlk = fr.hdrBlk
 	if len(fr.incoming) == 0 {
+		if fr.kind == 3 && fr.hasCacheSnap {
+			b.popIfCacheSnap()
+		}
 		b.unreachable = true
 		return nil
 	}
 	b.unreachable = false
 	if len(fr.incoming) == 1 {
+		if fr.kind == 3 && !fr.hasElse && fr.incoming[0].pred == fr.elseBlk && fr.hasCacheSnap {
+			b.restoreIfCacheSnap(fr.hdrBlk)
+		} else if fr.incoming[0].pred == prevCur {
+			b.carryCaches(prevCur, fr.hdrBlk)
+		}
+		if fr.kind == 3 && fr.hasCacheSnap {
+			b.popIfCacheSnap()
+		}
 		copy(b.curDefs, fr.incoming[0].defs)
 		if fr.resType != mtNone {
 			b.pushVal(fr.incoming[0].val)
 		}
 		return nil
+	}
+	if fr.kind == 3 && fr.hasCacheSnap {
+		b.popIfCacheSnap()
 	}
 
 	// Merge locals: create Phi only for locals with differing incoming ValueIDs.
@@ -1324,6 +1415,9 @@ func (b *irBuilder) skipUnreachableOp(r *wasm.Reader, op byte, inlined bool) err
 		b.valStack = b.valStack[:fr.stackBase]
 		copy(b.curDefs, fr.ifEntryDef)
 		b.curBlk = fr.elseBlk
+		if fr.hasCacheSnap {
+			b.restoreIfCacheSnap(fr.elseBlk)
+		}
 		b.unreachable = false
 		return nil
 	case 0x0b: // end
