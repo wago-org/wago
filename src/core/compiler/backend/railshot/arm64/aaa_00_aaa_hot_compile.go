@@ -1084,70 +1084,58 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		var wave0Results []serialWave0Result
 		var wave0Code []byte
 		if waveClobberSummaryEnabled && !policy.CompactNative && n > 1 {
-			hasW0, hasW1 := false, false
-			for i := 0; i < n; i++ {
-				if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) {
-					continue
-				}
-				if isWave0Leaf(allHints[i], hostAdapters[i]) {
-					hasW0 = true
-				} else {
-					hasW1 = true
-				}
-				if hasW0 && hasW1 {
-					break
-				}
-			}
-			if hasW0 && hasW1 {
+			waveGroups, funcWave := buildModuleSCCWaves(m, allHints, hostAdapters, inlineTargets)
+			if len(waveGroups) > 1 {
 				calleeClobbers := make([]calleeClobberSummary, n)
 				wave0Results = make([]serialWave0Result, n)
 				wave0Code = make([]byte, 0, min(codeCap, 64<<10))
-				for i := range m.Code {
-					if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) || !isWave0Leaf(allHints[i], hostAdapters[i]) {
-						continue
+				// Compile all earlier waves (0..len(waveGroups)-2) in topological order,
+				// publishing exact transitive clobber masks for each completed wave.
+				for w := 0; w < len(waveGroups)-1; w++ {
+					if w > 0 {
+						sc.calleeClobbers = calleeClobbers
 					}
-					var st *CodegenStats
-					if diagnosticsEnabled && ms != nil {
-						st = &CodegenStats{RecordSources: profileEnabled && opts.Profile && opts.SourceMaps, FuncIdx: i, Name: funcDisplayName(m, i, importedFuncs)}
-						ms.Funcs[i] = st
+					for _, i := range waveGroups[w] {
+						var st *CodegenStats
+						if diagnosticsEnabled && ms != nil {
+							st = &CodegenStats{RecordSources: profileEnabled && opts.Profile && opts.SourceMaps, FuncIdx: i, Name: funcDisplayName(m, i, importedFuncs)}
+							ms.Funcs[i] = st
+						}
+						need := asmCapForBody(len(m.Code[i].BodyBytes))
+						if cap(functionScratch) < need {
+							functionScratch = make([]byte, 0, need)
+						}
+						sc.asm.B = functionScratch[:0]
+						hints := hintSidecar.viewAt(allHints[i], i)
+						fnCode, rl, internalOff, err := compileFunc(m, opts.Codegen.Module.GCTypeLayouts, i, hostAdapters[i], guardMode, boundsFacts, opts.Interruptible, modGlobals, &hints, immutableTable, opts.ImportBindings, opts.SyncHostCalls, opts.SyncHostSlots, opts.GCTypeSubtypingRefTest, opts.GCStructHelpers, opts.GCArrayHelpers, opts.GCFrameRoots.Function(i), opts.CustomInstructions, st, inlineTargets, allHints, policy, sc)
+						if err != nil {
+							return nil, fmt.Errorf("arm64: function %d: %w", i, err)
+						}
+						recordClobberSummary(i, fnCode, internalOff, rl, allHints[i], calleeClobbers, uint32(w), funcWave)
+						start := len(wave0Code)
+						wave0Code = append(wave0Code, fnCode...)
+						var rlCopy []callReloc
+						if len(rl) > 0 {
+							rlCopy = append([]callReloc(nil), rl...)
+						}
+						wave0Results[i] = serialWave0Result{
+							valid:                 true,
+							start:                 start,
+							end:                   len(wave0Code),
+							internalOff:           internalOff,
+							relocs:                rlCopy,
+							requiresLSE:           sc.fnState.requiresLSE,
+							directPrepared:        sc.directPrepared,
+							directPreparedLight:   sc.directPreparedLight,
+							directPreparedBounded: sc.directPreparedBounded,
+							gcI31Induction:        sc.fnState.gcI31Induction,
+							gcReducedBounded:      sc.fnState.gcReducedBounded,
+							gcHelperUses:          sc.fnState.gcHelperUses,
+							atomicHelperUses:      sc.fnState.atomicHelperUses,
+							gcDeadBatchLayout:     sc.fnState.gcDeadBatchLayout,
+						}
+						functionScratch = retainStreamedFunctionScratch(sc.asm, fnCode)
 					}
-					need := asmCapForBody(len(m.Code[i].BodyBytes))
-					if cap(functionScratch) < need {
-						functionScratch = make([]byte, 0, need)
-					}
-					sc.asm.B = functionScratch[:0]
-					hints := hintSidecar.viewAt(allHints[i], i)
-					fnCode, rl, internalOff, err := compileFunc(m, opts.Codegen.Module.GCTypeLayouts, i, hostAdapters[i], guardMode, boundsFacts, opts.Interruptible, modGlobals, &hints, immutableTable, opts.ImportBindings, opts.SyncHostCalls, opts.SyncHostSlots, opts.GCTypeSubtypingRefTest, opts.GCStructHelpers, opts.GCArrayHelpers, opts.GCFrameRoots.Function(i), opts.CustomInstructions, st, inlineTargets, allHints, policy, sc)
-					if err != nil {
-						return nil, fmt.Errorf("arm64: function %d: %w", i, err)
-					}
-					if internalOff <= len(fnCode) {
-						cgp, cfp := arm64ScanClobbers(fnCode[internalOff:])
-						calleeClobbers[i] = calleeClobberSummary{gp: cgp, fp: cfp, valid: true}
-					}
-					start := len(wave0Code)
-					wave0Code = append(wave0Code, fnCode...)
-					var rlCopy []callReloc
-					if len(rl) > 0 {
-						rlCopy = append([]callReloc(nil), rl...)
-					}
-					wave0Results[i] = serialWave0Result{
-						valid:                 true,
-						start:                 start,
-						end:                   len(wave0Code),
-						internalOff:           internalOff,
-						relocs:                rlCopy,
-						requiresLSE:           sc.fnState.requiresLSE,
-						directPrepared:        sc.directPrepared,
-						directPreparedLight:   sc.directPreparedLight,
-						directPreparedBounded: sc.directPreparedBounded,
-						gcI31Induction:        sc.fnState.gcI31Induction,
-						gcReducedBounded:      sc.fnState.gcReducedBounded,
-						gcHelperUses:          sc.fnState.gcHelperUses,
-						atomicHelperUses:      sc.fnState.atomicHelperUses,
-						gcDeadBatchLayout:     sc.fnState.gcDeadBatchLayout,
-					}
-					functionScratch = retainStreamedFunctionScratch(sc.asm, fnCode)
 				}
 				sc.calleeClobbers = calleeClobbers
 			}

@@ -1329,22 +1329,13 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		}
 	}
 	results := make([]funcResult, n)
-	var wave0, wave1 []int
+	var waveGroups [][]int
+	var funcWave []uint32
 	var calleeClobbers []calleeClobberSummary
 	if waveClobberSummaryEnabled && !policy.CompactNative {
-		wave0 = make([]int, 0, n/2)
-		wave1 = make([]int, 0, n/2)
-		for i := 0; i < n; i++ {
-			if isWave0Leaf(allHints[i], hostAdapters[i]) {
-				wave0 = append(wave0, i)
-			} else {
-				wave1 = append(wave1, i)
-			}
-		}
-		if len(wave0) > 0 && len(wave1) > 0 {
+		waveGroups, funcWave = buildModuleSCCWaves(m, allHints, hostAdapters, inlineTargets)
+		if len(waveGroups) > 1 {
 			calleeClobbers = make([]calleeClobberSummary, n)
-		} else {
-			wave0, wave1 = nil, nil
 		}
 	}
 	var work struct {
@@ -1358,7 +1349,11 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 			shared.SetSourceContext(&states[workerID].scratch.scalar, srcCtx)
 		}
 	}
-	runWaveWorker := func(workerID int, indices []int, recordClobber bool) {
+	var waveClobberOut []calleeClobberSummary
+	if calleeClobbers != nil {
+		waveClobberOut = make([]calleeClobberSummary, n)
+	}
+	runWaveWorker := func(workerID int, indices []int, recordClobber bool, myWave uint32) {
 		ws := &states[workerID]
 		for {
 			pos := int(work.next.Add(1) - 1)
@@ -1398,9 +1393,8 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 				work.failures.Record(i, err)
 				continue
 			}
-			if recordClobber && internalOff <= len(fnCode) {
-				cgp, cfp := arm64ScanClobbers(fnCode[internalOff:])
-				calleeClobbers[i] = calleeClobberSummary{gp: cgp, fp: cfp, valid: true}
+			if recordClobber {
+				recordClobberSummaryInto(i, fnCode, internalOff, rl, allHints[i], calleeClobbers, waveClobberOut, myWave, funcWave)
 			}
 			start := len(ws.arena)
 			compactStart, compactEnd, ok := compactFuncResultRange(start, len(fnCode))
@@ -1468,10 +1462,10 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 			}
 		}
 	}
-	runWave := func(indices []int, recordClobber bool) {
+	runWave := func(indices []int, recordClobber bool, myWave uint32) {
 		work.next.Store(0)
 		if workers == 1 {
-			runWaveWorker(0, indices, recordClobber)
+			runWaveWorker(0, indices, recordClobber, myWave)
 			return
 		}
 		var wg sync.WaitGroup
@@ -1479,19 +1473,35 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		for workerID := range states {
 			go func(id int) {
 				defer wg.Done()
-				runWaveWorker(id, indices, recordClobber)
+				runWaveWorker(id, indices, recordClobber, myWave)
 			}(workerID)
 		}
 		wg.Wait()
 	}
 	if calleeClobbers != nil {
-		runWave(wave0, true)
-		for workerID := range states {
-			states[workerID].scratch.calleeClobbers = calleeClobbers
+		for w, grp := range waveGroups {
+			if len(grp) == 0 {
+				continue
+			}
+			// calleeClobbers is strictly read-only during runWave; wave w writes
+			// only into waveClobberOut[i] and commits after wg.Wait() (race-free!).
+			if w > 0 {
+				for workerID := range states {
+					states[workerID].scratch.calleeClobbers = calleeClobbers
+				}
+			}
+			record := w < len(waveGroups)-1
+			runWave(grp, record, uint32(w))
+			if record {
+				for _, idx := range grp {
+					if waveClobberOut[idx].valid {
+						calleeClobbers[idx] = waveClobberOut[idx]
+					}
+				}
+			}
 		}
-		runWave(wave1, false)
 	} else {
-		runWave(nil, false)
+		runWave(nil, false, 0)
 	}
 	for workerID := range states {
 		ws := &states[workerID]

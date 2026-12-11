@@ -12,6 +12,9 @@ package arm64
 import (
 	"encoding/binary"
 	"os"
+
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 var waveClobberSummaryEnabled = os.Getenv("WAGO_ARM64_NO_WAVE_CLOBBERS") != "1"
@@ -38,11 +41,153 @@ func isWave0Leaf(h funcHints, isHostAdapter bool) bool {
 	return true
 }
 
+// buildModuleSCCWaves partitions module functions into deterministic Tarjan
+// SCC topological waves so callers in wave w > 0 can consume exact transitive
+// GP and FP clobber summaries from callees in strictly earlier waves (< w).
+// Returns nil when only one wave exists or wave summaries are disabled.
+func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bool, inlineTargets inlineTargetTable) (waveGroups [][]int, funcWave []uint32) {
+	n := len(m.Code)
+	if !waveClobberSummaryEnabled || n <= 1 {
+		return nil, nil
+	}
+	hasLeaf, hasCaller := false, false
+	for i := 0; i < n; i++ {
+		if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) {
+			continue
+		}
+		if isWave0Leaf(allHints[i], hostAdapters[i]) {
+			hasLeaf = true
+		} else {
+			hasCaller = true
+		}
+		if hasLeaf && hasCaller {
+			break
+		}
+	}
+	if !hasLeaf || !hasCaller {
+		return nil, nil
+	}
+	imported := m.ImportedFuncCount()
+	classifier := wasm.NewModuleInstructionClassifier(m, true)
+	edges := make([][]int, n)
+	for i := 0; i < n; i++ {
+		h := allHints[i]
+		if !h.flags.has(hintHasCall) || h.flags.has(hintHasNonDirectCall|hintCallsImport|hintModuleEH) || h.hasTailTransfer() {
+			continue
+		}
+		body := m.Code[i].BodyBytes
+		if len(body) == 0 {
+			continue
+		}
+		r := wasm.NewReader(body)
+		var imm wasm.InstructionImmediate
+		var callees []int
+		for r.HasNext() {
+			op, err := r.Byte()
+			if err != nil {
+				break
+			}
+			if op == 0x10 { // call
+				idx, err := r.U32()
+				if err != nil {
+					break
+				}
+				local := int(idx) - imported
+				if local >= 0 && local < n {
+					dup := false
+					for _, prev := range callees {
+						if prev == local {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						callees = append(callees, local)
+					}
+				}
+				continue
+			}
+			if classifier.ClassifyInto(r, op, &imm) != nil {
+				break
+			}
+		}
+		edges[i] = callees
+	}
+	waves, numWaves := shared.ComputeSCCWaves(n, edges)
+	if numWaves <= 1 {
+		return nil, nil
+	}
+	// Cap wave count to keep scheduling overhead tiny on pathological chains:
+	// merge waves >= 8 into wave 7 (functions in wave 7 still see waves 0..6!).
+	const maxWaves = 8
+	if numWaves > maxWaves {
+		for i := range waves {
+			if waves[i] >= maxWaves {
+				waves[i] = maxWaves - 1
+			}
+		}
+		numWaves = maxWaves
+	}
+	counts := make([]int, numWaves)
+	for i := 0; i < n; i++ {
+		if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) {
+			continue
+		}
+		counts[waves[i]]++
+	}
+	groups := make([][]int, numWaves)
+	for w := uint32(0); w < numWaves; w++ {
+		if counts[w] > 0 {
+			groups[w] = make([]int, 0, counts[w])
+		}
+	}
+	for i := 0; i < n; i++ {
+		if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) {
+			continue
+		}
+		groups[waves[i]] = append(groups[waves[i]], i)
+	}
+	return groups, waves
+}
+
+// recordClobberSummary computes the transitive GP and FP clobber mask for a
+// compiled function i in wave myWave, unioning its own scanned register writes
+// with the verified summaries of all direct internal callees in earlier waves.
+func recordClobberSummary(i int, fnCode []byte, internalOff int, rl []callReloc, h funcHints, calleeClobbers []calleeClobberSummary, myWave uint32, funcWave []uint32) {
+	recordClobberSummaryInto(i, fnCode, internalOff, rl, h, calleeClobbers, calleeClobbers, myWave, funcWave)
+}
+
+func recordClobberSummaryInto(i int, fnCode []byte, internalOff int, rl []callReloc, h funcHints, readFrom, writeTo []calleeClobberSummary, myWave uint32, funcWave []uint32) {
+	if h.flags.has(hintHasNonDirectCall|hintCallsImport|hintModuleEH) || h.hasTailTransfer() || internalOff > len(fnCode) {
+		return
+	}
+	cgp, cfp := arm64ScanClobbersWithBL(fnCode[internalOff:], len(rl) > 0)
+	if cgp == ^regMask(0) && cfp == ^regMask(0) {
+		return
+	}
+	for _, r := range rl {
+		if r.gcObject || r.tail || !r.internal {
+			return
+		}
+		tgt := int(r.target)
+		if tgt < 0 || tgt >= len(readFrom) || funcWave[tgt] >= myWave || !readFrom[tgt].valid {
+			return
+		}
+		cgp |= readFrom[tgt].gp
+		cfp |= readFrom[tgt].fp
+	}
+	writeTo[i] = calleeClobberSummary{gp: cgp, fp: cfp, valid: true}
+}
+
 // arm64ScanClobbers scans an emitted AArch64 function body [internalOff:] and
 // returns a conservative superset of all GP (X0..X30) and FP (V0..V31)
 // registers written by any instruction in the function. Unknown opcodes or
 // call instructions conservatively return all-clobbered (^regMask(0)).
 func arm64ScanClobbers(code []byte) (gp, fp regMask) {
+	return arm64ScanClobbersWithBL(code, false)
+}
+
+func arm64ScanClobbersWithBL(code []byte, allowDirectBL bool) (gp, fp regMask) {
 	if len(code) == 0 || len(code)&3 != 0 {
 		return ^regMask(0), ^regMask(0)
 	}
@@ -70,7 +215,11 @@ func arm64ScanClobbers(code []byte) (gp, fp regMask) {
 		case op0 == 0xA || op0 == 0xB: // Branches, Exception Generating and System (101x)
 			top6 := w >> 26
 			switch {
-			case top6 == 0x25: // BL imm26 -> conservatively clobber all
+			case top6 == 0x25: // BL imm26
+				if allowDirectBL {
+					addGP(30) // LR
+					continue
+				}
 				return allGP, allFP
 			case top6 == 0x05: // B imm26
 				continue
