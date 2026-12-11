@@ -109,17 +109,17 @@ type irEmitter struct {
 	truncStubs     []irTruncStub
 	jumpTables     []irJumpTable
 	tablePatches   []irTablePatch
-	modGlobalReg  map[uint32]Reg
+	modGlobalReg   map[uint32]Reg
 	x16BaseVal     uint16 // ValueID whose X26+UXTW(val) is currently cached in X16
 	x16BaseReg     Reg    // physical reg holding x16BaseVal
 	x16HostBaseVal uint16 // ValueID of spilled/remat irHostBase/irHostConstBase cached in X16
 	x16PageValid   bool   // X16 holds X26 + x16Page (4 KiB aligned)
 	x16Page        uint64
-	x16GlobalValid bool   // X16 holds &globals[x16GlobalIdx]
+	x16GlobalValid bool // X16 holds &globals[x16GlobalIdx]
 	x16GlobalIdx   uint32
 	scratchGPVal   [2]uint16
-	scratchFPVal  [2]uint16
-	curEmitNode   uint16
+	scratchFPVal   [2]uint16
+	curEmitNode    uint16
 }
 
 func (e *irEmitter) clobberScratchGP() {
@@ -2676,6 +2676,7 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int, sub uin
 	a := e.f.a
 	aNd := &e.ir.nodes[addrVal]
 	if !e.f.guardMode {
+		e.clobberX16()
 		// Explicit 64-bit bounds check: (uint64(uint32(addr)) + offset + size) > memSizeReg
 		if aNd.op == irConstI32 {
 			ea := uint64(uint32(aNd.imm64)) + uint64(offset)
@@ -3841,7 +3842,7 @@ func tryCompileRailIR(
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
 		isHotAcyclic := !hasLoop && hints.flags.has(hintHasInlineLoopCall) && len(body) >= 160 &&
-			((nLocals >= 10 && len(body) <= 1536) || (!hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 20 && len(body) <= 8192))
+			((nLocals >= 10 && len(body) <= 1536) || (!hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 32 && len(body) <= 8192))
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintCallsImport) || hints.hasTailTransfer() {
 			return nil, nil, 0, errRailIRFallback
 		}
@@ -3984,19 +3985,19 @@ func tryCompileRailIR(
 	sc.reset()
 	sc.asm.Grow(asmCapForBody(len(body)))
 	f := &fn{
-		m:                      m,
-		ft:                     ft,
-		a:                      sc.asm,
-		sc:                     sc,
-		localType:              localTypes,
-		guardMode:              guardMode,
-		policy:                 policy,
-		memSizeReg:             X27,
-		calleeSavedABI:         csABI,
-		calleeSavedGPMask:      csGP,
-		calleeSavedFPMask:      csFP,
-		adapterBacklink:        sc.moduleNeedsAdapterBacklink(calleeHints),
-		traceFuncIdx:           uint32(m.ImportedFuncCount() + funcIdx),
+		m:                        m,
+		ft:                       ft,
+		a:                        sc.asm,
+		sc:                       sc,
+		localType:                localTypes,
+		guardMode:                guardMode,
+		policy:                   policy,
+		memSizeReg:               X27,
+		calleeSavedABI:           csABI,
+		calleeSavedGPMask:        csGP,
+		calleeSavedFPMask:        csFP,
+		adapterBacklink:          sc.moduleNeedsAdapterBacklink(calleeHints),
+		traceFuncIdx:             uint32(m.ImportedFuncCount() + funcIdx),
 		immutableLocalTable:      immutableTable.local,
 		immutablePreparedTable:   immutableTable.preparedLocal,
 		immutablePreparedTargets: immutableTable.preparedTargets,

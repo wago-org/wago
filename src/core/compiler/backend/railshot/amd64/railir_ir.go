@@ -384,19 +384,19 @@ type irFunc struct {
 	hasAnyLoop    bool
 
 	// Pooled scratch buffers reused across compilations (zero per-function heap allocs).
-	raLiveIn   []uint64
-	raLiveOut  []uint64
-	raDef      []uint64
-	raUse      []uint64
-	raStart    []int32
-	raEnd      []int32
-	raWeight   []uint64
-	raLastUse  []int32
-	raPhiTgt   []uint16
-	raPhiSrc   []uint16
-	raRPOIdx   []int
-	raIdom     []int
-	raHintReg  []Reg
+	raLiveIn     []uint64
+	raLiveOut    []uint64
+	raDef        []uint64
+	raUse        []uint64
+	raStart      []int32
+	raEnd        []int32
+	raWeight     []uint64
+	raLastUse    []int32
+	raPhiTgt     []uint16
+	raPhiSrc     []uint16
+	raRPOIdx     []int
+	raIdom       []int
+	raHintReg    []Reg
 	raUseCount   []uint16
 	raDefEpoch   []uint16
 	raDefPool    []uint16
