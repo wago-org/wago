@@ -620,6 +620,16 @@ func (e *irEmitter) emitNode(nid uint16) {
 		dst := e.valLoc(nid)
 		src := e.valLoc(nd.arg0)
 		e.emitSingleMove(dst, src, nd.typ.isFloat())
+	case irSpillGap:
+		slot := int16(e.ir.numSpillGP+e.ir.numSpillFP) + int16(nd.imm32)
+		dst := irMoveLoc{kind: irLocSlot, slot: slot, typ: nd.typ}
+		src := e.valLoc(nd.arg0)
+		e.emitSingleMove(dst, src, nd.typ.isFloat())
+	case irReloadGap:
+		slot := int16(e.ir.numSpillGP+e.ir.numSpillFP) + int16(nd.imm32)
+		dst := e.valLoc(nid)
+		src := irMoveLoc{kind: irLocSlot, slot: slot, typ: nd.typ}
+		e.emitSingleMove(dst, src, nd.typ.isFloat())
 	case irUnreachable:
 		e.f.trapAlways(trapUnreachable)
 
@@ -2300,7 +2310,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		f.calleeSaveBytes = align16(8 * totalCS)
 	}
 	e.spillBase = int32(f.calleeSaveBytes)
-	e.callSaveBase = int32(align16(f.calleeSaveBytes + 8*(ir.numSpillGP+ir.numSpillFP)))
+	e.callSaveBase = int32(align16(f.calleeSaveBytes + 8*(ir.numSpillGP+ir.numSpillFP+ir.numGapSlots)))
 	rawFrame := int(e.callSaveBase) + 8*ir.callSaveSlots
 	// At internal entry RSP % 16 == 8 (return address pushed by CALL).
 	// Keep RSP % 16 == 0 at all call sites by making frameSize == 8 mod 16 when non-zero or making calls!
@@ -2578,6 +2588,7 @@ func tryCompileRailIR(
 		ir.runLICM(guardMode)
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
+			ir.splitOuterLoopGaps()
 		}
 	}
 

@@ -43,6 +43,8 @@ const (
 	irCopy               // arg0 = source ValueID (for live-range splitting at loop exits)
 	irHostBase           // arg0 = i32 guest addr -> X26 + UXTW(addr) (mtI64, hoisted out of call-free loops)
 	irHostConstBase      // imm32 = guest const offset -> X26 + uint64(imm32) (mtI64, hoisted table base)
+	irSpillGap           // arg0 = source ValueID -> store to dedicated gap slot imm32 (outer-loop use-gap split)
+	irReloadGap          // imm32 = dedicated gap slot -> load into physReg/homeSlot (outer-loop use-gap split)
 	irConstI32           // imm64 = int32 value
 	irConstI64           // imm64 = int64 value
 	irConstF32           // imm64 = float32 bits
@@ -244,6 +246,7 @@ const (
 func (op irOp) isPure() bool {
 	switch op {
 	case irGlobalSet, irStore, irMemCopy, irMemFill, irCall, irCallIndirect, irUnreachable,
+		irSpillGap, irReloadGap,
 		irI32DivS, irI32DivU, irI32RemS, irI32RemU,
 		irI64DivS, irI64DivU, irI64RemS, irI64RemU,
 		irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
@@ -265,7 +268,7 @@ func (op irOp) isCompare() bool {
 
 func (op irOp) hasResult() bool {
 	switch op {
-	case irNop, irGlobalSet, irStore, irMemCopy, irMemFill, irUnreachable:
+	case irNop, irGlobalSet, irStore, irMemCopy, irMemFill, irUnreachable, irSpillGap:
 		return false
 	default:
 		return true
@@ -368,6 +371,7 @@ type irFunc struct {
 	resultType    machineType // mtNone for void
 	numSpillGP    int
 	numSpillFP    int
+	numGapSlots   int
 	callSaveSlots int
 	callSiteOf    map[uint16]int
 	usedCSGP      regMask
@@ -438,6 +442,7 @@ func acquireIRFunc() *irFunc {
 	f.resultType = mtNone
 	f.numSpillGP = 0
 	f.numSpillFP = 0
+	f.numGapSlots = 0
 	f.callSaveSlots = 0
 	f.callSiteOf = nil
 	f.usedCSGP = 0
