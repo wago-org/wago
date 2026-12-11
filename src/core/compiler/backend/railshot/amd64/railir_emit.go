@@ -2942,58 +2942,6 @@ func tryCompileRailIR(
 		return nil, nil, 0, err
 	}
 
-	// Self-measuring Switchyard quality gate on amd64.
-	if !forceAll {
-		maxLoopDepth := uint8(0)
-		for _, bid := range ir.rpo {
-			if d := ir.blocks[bid].loopDepth; d > maxLoopDepth {
-				maxLoopDepth = d
-			}
-		}
-		hasBigLoopBrTable := false
-		maxLoopPhis := 0
-		maxInnerBlockSpills := 0
-		totalInnerLoopSpills := 0
-		for _, bid := range ir.rpo {
-			b := &ir.blocks[bid]
-			if b.loopDepth > 0 {
-				blkSpills := 0
-				if b.term == irTermBrTable && b.tableCount >= 6 {
-					hasBigLoopBrTable = true
-				}
-				if b.isLoopHdr {
-					livePhis := 0
-					for _, pnid := range b.phis {
-						if !ir.nodes[pnid].dead {
-							livePhis++
-							if ir.nodes[pnid].physReg == regNone {
-								blkSpills++
-							}
-						}
-					}
-					if livePhis > maxLoopPhis {
-						maxLoopPhis = livePhis
-					}
-				}
-				for _, nid := range b.nodes {
-					nd := &ir.nodes[nid]
-					if !nd.dead && !nd.op.isConst() && nd.op.hasResult() && nd.physReg == regNone && !(int(nid) < len(ir.fused) && ir.fused[nid]) {
-						blkSpills++
-					}
-				}
-				if b.loopDepth == maxLoopDepth {
-					if blkSpills > maxInnerBlockSpills {
-						maxInnerBlockSpills = blkSpills
-					}
-					totalInnerLoopSpills += blkSpills
-				}
-			}
-		}
-		if (hasBigLoopBrTable && (maxLoopPhis >= 12 || (ir.hasAnyCall && maxLoopPhis >= 4))) || maxInnerBlockSpills > 24 || (ir.hasAnyCall && (totalInnerLoopSpills > 64 || ir.numSpillFP > 12)) {
-			return nil, nil, 0, errRailIRFallback
-		}
-	}
-
 	sc.reset()
 	sc.asm.Grow(asmCapForBody(len(body)))
 	f := &fn{
