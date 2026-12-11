@@ -447,7 +447,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 				for i := uint16(0); i < nd.arg1; i++ {
 					inc(e.ir.extraArgs[nd.arg0+i])
 				}
-			case irSelect:
+			case irSelect, irMemCopy, irMemFill:
 				inc(nd.arg0)
 				inc(nd.arg1)
 				inc(nd.arg2)
@@ -1224,9 +1224,243 @@ func (e *irEmitter) emitNode(nid uint16) {
 		a.Load32(d, RBX, -int32(bdCurPages))
 		e.commitGP(nd, d)
 
+	case irMemCopy:
+		e.emitMemCopy(nd)
+
+	case irMemFill:
+		e.emitMemFill(nd)
+
 	case irCall:
 		e.emitCall(nid, nd)
 	}
+}
+
+func (e *irEmitter) emitMemCopy(nd *irNode) {
+	a := e.f.a
+	// Fast path: small constant length (<= 32B) unrolled straight-line with
+	// load-all-before-store-all overlap safety and zero pushes/branches.
+	if cntNd := &e.ir.nodes[nd.arg2]; cntNd.op == irConstI32 {
+		n := uint32(cntNd.imm64)
+		if n <= 32 {
+			a.Load64(RCX, RBX, -int32(bdCurBytes))
+			if n > 0 {
+				a.AluRI(5, RCX, int32(n), true)
+				e.f.trapIf(condB, trapMemOOB)
+			}
+			rDst := e.loadGP(nd.arg0, RAX)
+			a.MovRegReg32(RAX, rDst)
+			a.AluRR(0x39, RAX, RCX, true)
+			e.f.trapIf(condA, trapMemOOB)
+			rSrc := e.loadGP(nd.arg1, RDX)
+			a.MovRegReg32(RDX, rSrc)
+			a.AluRR(0x39, RDX, RCX, true)
+			e.f.trapIf(condA, trapMemOOB)
+			if n == 0 {
+				return
+			}
+			ni := int32(n)
+			switch {
+			case n == 1:
+				a.LoadIdx(RCX, RBX, RDX, 0, 1, false, false)
+				a.StoreIdx(RBX, RAX, RCX, 0, 1)
+			case n == 2:
+				a.LoadIdx(RCX, RBX, RDX, 0, 2, false, false)
+				a.StoreIdx(RBX, RAX, RCX, 0, 2)
+			case n == 3:
+				a.LoadIdx(RCX, RBX, RDX, 0, 2, false, false)
+				a.MovGprToXmm(0, RCX, false)
+				a.LoadIdx(RCX, RBX, RDX, 2, 1, false, false)
+				a.StoreIdx(RBX, RAX, RCX, 2, 1)
+				a.MovXmmToGpr(RCX, 0, false)
+				a.StoreIdx(RBX, RAX, RCX, 0, 2)
+			case n == 4:
+				a.LoadIdx(RCX, RBX, RDX, 0, 4, false, false)
+				a.StoreIdx(RBX, RAX, RCX, 0, 4)
+			case n < 8:
+				a.LoadIdx(RCX, RBX, RDX, 0, 4, false, false)
+				a.MovGprToXmm(0, RCX, false)
+				a.LoadIdx(RCX, RBX, RDX, ni-4, 4, false, false)
+				a.StoreIdx(RBX, RAX, RCX, ni-4, 4)
+				a.MovXmmToGpr(RCX, 0, false)
+				a.StoreIdx(RBX, RAX, RCX, 0, 4)
+			case n == 8:
+				a.LoadIdx(RCX, RBX, RDX, 0, 8, false, true)
+				a.StoreIdx(RBX, RAX, RCX, 0, 8)
+			case n < 16:
+				a.LoadIdx(RCX, RBX, RDX, 0, 8, false, true)
+				a.MovGprToXmm(0, RCX, true)
+				a.LoadIdx(RCX, RBX, RDX, ni-8, 8, false, true)
+				a.StoreIdx(RBX, RAX, RCX, ni-8, 8)
+				a.MovXmmToGpr(RCX, 0, true)
+				a.StoreIdx(RBX, RAX, RCX, 0, 8)
+			case n == 16:
+				a.MovdquLoadIdx(0, RBX, RDX, 0)
+				a.MovdquStoreIdx(RBX, RAX, 0, 0)
+			default: // 17..32
+				a.MovdquLoadIdx(0, RBX, RDX, 0)
+				a.MovdquLoadIdx(1, RBX, RDX, ni-16)
+				a.MovdquStoreIdx(RBX, RAX, 0, 0)
+				a.MovdquStoreIdx(RBX, RAX, 1, ni-16)
+			}
+			return
+		}
+	}
+
+	// Exact Wasm 3.0 bounds check (including count == 0) before touching RSP/RDI/RSI.
+	rCnt := e.loadGP(nd.arg2, RCX)
+	a.MovRegReg32(RCX, rCnt) // zero-extends 32-bit count into RCX
+	a.Load64(RAX, RBX, -int32(bdCurBytes))
+	a.AluRR(0x29, RAX, RCX, true) // RAX = memBytes - count
+	e.f.trapIf(condB, trapMemOOB)
+	rDst := e.loadGP(nd.arg0, RDX)
+	a.MovRegReg32(RDX, rDst)
+	a.AluRR(0x39, RDX, RAX, true) // dst > memBytes - count
+	e.f.trapIf(condA, trapMemOOB)
+	rSrc := e.loadGP(nd.arg1, RDX)
+	a.MovRegReg32(RDX, rSrc)
+	a.AluRR(0x39, RDX, RAX, true) // src > memBytes - count
+	e.f.trapIf(condA, trapMemOOB)
+
+	a.TestSelf(RCX, true)
+	doneZero := a.JccPlaceholder(condE)
+
+	// Load dst -> RAX, src -> RDX (both zero-extended u32; RAX/RCX/RDX are unallocated).
+	rDst2 := e.loadGP(nd.arg0, RAX)
+	a.MovRegReg32(RAX, rDst2)
+	rSrc2 := e.loadGP(nd.arg1, RDX)
+	a.MovRegReg32(RDX, rSrc2)
+
+	a.Push(RDI)
+	a.Push(RSI)
+	a.MovReg64(RDI, RAX)
+	a.AluRR(0x01, RDI, RBX, true) // RDI = &mem[dst]
+	a.MovReg64(RSI, RDX)
+	a.AluRR(0x01, RSI, RBX, true) // RSI = &mem[src]
+
+	a.AluRR(0x29, RAX, RDX, true) // RAX = dst - src
+	doneSame := a.JccPlaceholder(condE)
+	a.AluRR(0x39, RAX, RCX, true) // (uint64)(dst - src) < count iff src < dst < src+count
+	bwdBr := a.JccPlaceholder(condB)
+
+	// Forward copy (DF=0 by ABI).
+	a.RepMovsb()
+	fwdDone := a.JmpPlaceholder()
+
+	// Backward copy (src < dst < src + count): 8B loop, 1B tail.
+	a.PatchRel32(bwdBr, a.Len())
+	back8 := a.Len()
+	a.AluRI(7, RCX, 8, true)
+	back8Done := a.JccPlaceholder(condB)
+	a.LoadIdx(RAX, RSI, RCX, -8, 8, false, true)
+	a.StoreIdx(RDI, RCX, RAX, -8, 8)
+	a.AluRI(5, RCX, 8, true)
+	a.JmpBack(back8)
+	a.PatchRel32(back8Done, a.Len())
+
+	back1 := a.Len()
+	a.TestSelf(RCX, true)
+	bwdDone := a.JccPlaceholder(condE)
+	a.LoadIdx(RAX, RSI, RCX, -1, 1, false, false)
+	a.StoreIdx(RDI, RCX, RAX, -1, 1)
+	a.AluRI(5, RCX, 1, true)
+	a.JmpBack(back1)
+
+	popPC := a.Len()
+	a.PatchRel32(doneSame, popPC)
+	a.PatchRel32(fwdDone, popPC)
+	a.PatchRel32(bwdDone, popPC)
+	a.Pop(RSI)
+	a.Pop(RDI)
+	a.PatchRel32(doneZero, a.Len())
+}
+
+func (e *irEmitter) emitMemFill(nd *irNode) {
+	a := e.f.a
+	// Fast path: small constant length (<= 32B) unrolled straight-line.
+	if cntNd := &e.ir.nodes[nd.arg2]; cntNd.op == irConstI32 {
+		n := uint32(cntNd.imm64)
+		if n <= 32 {
+			a.Load64(RCX, RBX, -int32(bdCurBytes))
+			if n > 0 {
+				a.AluRI(5, RCX, int32(n), true)
+				e.f.trapIf(condB, trapMemOOB)
+			}
+			rDst := e.loadGP(nd.arg0, RDX)
+			a.MovRegReg32(RDX, rDst)
+			a.AluRR(0x39, RDX, RCX, true)
+			e.f.trapIf(condA, trapMemOOB)
+			if n == 0 {
+				return
+			}
+			if valNd := &e.ir.nodes[nd.arg1]; valNd.op == irConstI32 {
+				b := uint8(valNd.imm64)
+				if b == 0 {
+					a.AluRR(0x31, RAX, RAX, false) // XOR EAX, EAX
+				} else {
+					a.MovImm64(RAX, uint64(b)*0x0101010101010101)
+				}
+			} else {
+				rVal := e.loadGP(nd.arg1, RAX)
+				a.MovRegReg32(RAX, rVal)
+				a.AluRI(4, RAX, 0xFF, false)
+				a.MovImm64(RCX, 0x0101010101010101)
+				a.ImulRR(RAX, RCX, true)
+			}
+			ni := int32(n)
+			switch {
+			case n == 1:
+				a.StoreIdx(RBX, RDX, RAX, 0, 1)
+			case n == 2:
+				a.StoreIdx(RBX, RDX, RAX, 0, 2)
+			case n == 3:
+				a.StoreIdx(RBX, RDX, RAX, 0, 2)
+				a.StoreIdx(RBX, RDX, RAX, 2, 1)
+			case n == 4:
+				a.StoreIdx(RBX, RDX, RAX, 0, 4)
+			case n < 8:
+				a.StoreIdx(RBX, RDX, RAX, 0, 4)
+				a.StoreIdx(RBX, RDX, RAX, ni-4, 4)
+			case n == 8:
+				a.StoreIdx(RBX, RDX, RAX, 0, 8)
+			case n < 16:
+				a.StoreIdx(RBX, RDX, RAX, 0, 8)
+				a.StoreIdx(RBX, RDX, RAX, ni-8, 8)
+			default: // 16..32
+				off := int32(0)
+				for ; off+8 <= ni; off += 8 {
+					a.StoreIdx(RBX, RDX, RAX, off, 8)
+				}
+				if off < ni {
+					a.StoreIdx(RBX, RDX, RAX, ni-8, 8)
+				}
+			}
+			return
+		}
+	}
+
+	// Exact Wasm 3.0 bounds check (including count == 0) before touching RSP/RDI.
+	rCnt := e.loadGP(nd.arg2, RCX)
+	a.MovRegReg32(RCX, rCnt)
+	a.Load64(RAX, RBX, -int32(bdCurBytes))
+	a.AluRR(0x29, RAX, RCX, true)
+	e.f.trapIf(condB, trapMemOOB)
+	rDst := e.loadGP(nd.arg0, RDX)
+	a.MovRegReg32(RDX, rDst)
+	a.AluRR(0x39, RDX, RAX, true)
+	e.f.trapIf(condA, trapMemOOB)
+
+	a.TestSelf(RCX, true)
+	doneZero := a.JccPlaceholder(condE)
+
+	// RDX already holds zero-extended dst; load val into RAX (AL = fill byte).
+	rVal := e.loadGP(nd.arg1, RAX)
+	a.MovRegReg32(RAX, rVal)
+	a.Push(RDI)
+	a.MovReg64(RDI, RDX)
+	a.AluRR(0x01, RDI, RBX, true) // RDI = &mem[dst]
+	a.RepStosb()
+	a.Pop(RDI)
+	a.PatchRel32(doneZero, a.Len())
 }
 
 func (e *irEmitter) emitTruncSat(nd *irNode) {
@@ -2038,7 +2272,7 @@ func tryCompileRailIR(
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
-		if !hasLoop || hints.flags.has(hintModuleEH|hintUsesBulkMem|hintHasTailCall) || hints.hasUnsupportedDynamicCall() {
+		if !hasLoop || hints.flags.has(hintModuleEH|hintHasTailCall) || hints.hasUnsupportedDynamicCall() {
 			return nil, nil, 0, errRailIRFallback
 		}
 		if len(body) < 160 || len(body) > 8192 || nLocals > railIRMaxLocals {

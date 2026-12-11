@@ -386,7 +386,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 				for i := uint16(0); i < nd.arg1; i++ {
 					inc(e.ir.extraArgs[nd.arg0+i])
 				}
-			case irSelect:
+			case irSelect, irMemCopy, irMemFill:
 				inc(nd.arg0)
 				inc(nd.arg1)
 				inc(nd.arg2)
@@ -1619,6 +1619,12 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irStore:
 		e.emitStore(nd)
 
+	case irMemCopy:
+		e.emitMemCopy(nd)
+
+	case irMemFill:
+		e.emitMemFill(nd)
+
 	case irCall:
 		e.emitCall(nid, nd)
 
@@ -1628,6 +1634,302 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irUnreachable:
 		e.f.trapAlways(trapUnreachable)
 	}
+}
+
+func (e *irEmitter) emitMemCopy(nd *irNode) {
+	e.clobberX16()
+	a := e.f.a
+	rDst := e.loadGP(nd.arg0, X0)
+	a.MovReg32(X0, rDst)
+	rSrc := e.loadGP(nd.arg1, X1)
+	a.MovReg32(X1, rSrc)
+
+	// Fast path: small constant length (<= 64B) unrolled straight-line with
+	// load-all-before-store-all overlap safety and zero loop branches.
+	if cntNd := &e.ir.nodes[nd.arg2]; cntNd.op == irConstI32 {
+		n := uint32(cntNd.imm64)
+		if n <= 64 {
+			e.f.ld64(X17, linMemReg, -int32(bdCurBytes))
+			if n > 0 {
+				a.SubsImm64(X17, X17, n)
+				e.f.trapIf(condB, trapMemOOB)
+			}
+			e.f.cmpRR(X0, X17, true)
+			e.f.trapIf(condA, trapMemOOB)
+			e.f.cmpRR(X1, X17, true)
+			e.f.trapIf(condA, trapMemOOB)
+			if n == 0 {
+				return
+			}
+			a.Add64(X0, X0, linMemReg)
+			a.Add64(X1, X1, linMemReg)
+			ni := int32(n)
+			switch {
+			case n == 1:
+				a.Ldrb(X17, X1, 0)
+				a.Strb(X17, X0, 0)
+			case n == 2:
+				a.Ldrh(X17, X1, 0)
+				a.Strh(X17, X0, 0)
+			case n == 3:
+				a.Ldrh(X16, X1, 0)
+				a.Ldrb(X17, X1, 2)
+				a.Strh(X16, X0, 0)
+				a.Strb(X17, X0, 2)
+			case n == 4:
+				a.Load32(X17, X1, 0)
+				a.Store32(X17, X0, 0)
+			case n < 8:
+				a.Ldur32(X16, X1, 0)
+				a.Ldur32(X17, X1, ni-4)
+				a.Stur32(X16, X0, 0)
+				a.Stur32(X17, X0, ni-4)
+			case n == 8:
+				a.Load64(X17, X1, 0)
+				a.Store64(X17, X0, 0)
+			case n < 16:
+				a.Ldur64(X16, X1, 0)
+				a.Ldur64(X17, X1, ni-8)
+				a.Stur64(X16, X0, 0)
+				a.Stur64(X17, X0, ni-8)
+			case n == 16:
+				a.LdrQ(0, X1, 0)
+				a.StrQ(X0, 0, 0)
+			case n < 32:
+				a.LdrQ(0, X1, 0)
+				a.LdrQ(1, X1, ni-16)
+				a.StrQ(X0, 0, 0)
+				a.StrQ(X0, ni-16, 1)
+			case n == 32:
+				a.LdpQ(0, 1, X1, 0)
+				a.StpQ(0, 1, X0, 0)
+			case n <= 48:
+				a.LdpQ(0, 1, X1, 0)
+				a.LdrQ(31, X1, ni-16)
+				a.StpQ(0, 1, X0, 0)
+				a.StrQ(X0, ni-16, 31)
+			default: // 49..64
+				a.LdpQ(0, 1, X1, 0)
+				a.LdrQ(31, X1, 32)
+				a.Ldur64(X16, X1, ni-16)
+				a.Ldur64(X17, X1, ni-8)
+				a.StpQ(0, 1, X0, 0)
+				a.StrQ(X0, 32, 31)
+				a.Stur64(X16, X0, ni-16)
+				a.Stur64(X17, X0, ni-8)
+			}
+			return
+		}
+	}
+
+	rCnt := e.loadGP(nd.arg2, X16)
+	a.MovReg32(X16, rCnt)
+
+	// Exact Wasm 3.0 bounds check (including count == 0):
+	// memBytes - count >= 0 && dst <= memBytes - count && src <= memBytes - count.
+	e.f.ld64(X17, linMemReg, -int32(bdCurBytes))
+	a.Subs64(X17, X17, X16)
+	e.f.trapIf(condB, trapMemOOB)
+	e.f.cmpRR(X0, X17, true)
+	e.f.trapIf(condA, trapMemOOB)
+	e.f.cmpRR(X1, X17, true)
+	e.f.trapIf(condA, trapMemOOB)
+
+	doneZero := a.Cbz64(X16)
+	a.Sub64(X17, X0, X1)
+	doneSame := a.Cbz64(X17)
+	a.Add64(X0, X0, linMemReg)
+	a.Add64(X1, X1, linMemReg)
+	e.f.cmpRR(X17, X16, true) // (uint64)(dst - src) < count iff src < dst < src+count
+	bwdBr := a.Bcond(condB)
+
+	// Forward copy: 32B Q-pair loop, 8B loop, 1B tail.
+	fwd32 := a.Len()
+	a.CmpImm64(X16, 32)
+	fwd32Done := a.Bcond(condB)
+	a.LdpQ(0, 1, X1, 0)
+	a.StpQ(0, 1, X0, 0)
+	a.AddImm64(X1, X1, 32)
+	a.AddImm64(X0, X0, 32)
+	a.SubImm64(X16, X16, 32)
+	e.f.patchBranch26(a.Branch(), fwd32)
+	e.f.patchBranch19(fwd32Done, a.Len())
+
+	fwd8 := a.Len()
+	a.CmpImm64(X16, 8)
+	fwd8Done := a.Bcond(condB)
+	a.Load64(X17, X1, 0)
+	a.Store64(X17, X0, 0)
+	a.AddImm64(X1, X1, 8)
+	a.AddImm64(X0, X0, 8)
+	a.SubImm64(X16, X16, 8)
+	e.f.patchBranch26(a.Branch(), fwd8)
+	e.f.patchBranch19(fwd8Done, a.Len())
+
+	fwdDone := a.Cbz64(X16)
+	fwd1 := a.Len()
+	a.Ldrb(X17, X1, 0)
+	a.Strb(X17, X0, 0)
+	a.AddImm64(X1, X1, 1)
+	a.AddImm64(X0, X0, 1)
+	a.SubImm64(X16, X16, 1)
+	e.f.patchBranch19(a.Cbnz64(X16), fwd1)
+	fwdEnd := a.Branch()
+
+	// Backward copy (src < dst < src + count): 8B loop, 1B tail.
+	e.f.patchBranch19(bwdBr, a.Len())
+	a.Add64(X0, X0, X16)
+	a.Add64(X1, X1, X16)
+	bwd8 := a.Len()
+	a.CmpImm64(X16, 8)
+	bwd8Done := a.Bcond(condB)
+	a.SubImm64(X1, X1, 8)
+	a.SubImm64(X0, X0, 8)
+	a.Load64(X17, X1, 0)
+	a.Store64(X17, X0, 0)
+	a.SubImm64(X16, X16, 8)
+	e.f.patchBranch26(a.Branch(), bwd8)
+	e.f.patchBranch19(bwd8Done, a.Len())
+
+	bwdDone := a.Cbz64(X16)
+	bwd1 := a.Len()
+	a.SubImm64(X1, X1, 1)
+	a.SubImm64(X0, X0, 1)
+	a.Ldrb(X17, X1, 0)
+	a.Strb(X17, X0, 0)
+	a.SubImm64(X16, X16, 1)
+	e.f.patchBranch19(a.Cbnz64(X16), bwd1)
+
+	endPC := a.Len()
+	e.f.patchBranch19(doneZero, endPC)
+	e.f.patchBranch19(doneSame, endPC)
+	e.f.patchBranch19(fwdDone, endPC)
+	e.f.patchBranch26(fwdEnd, endPC)
+	e.f.patchBranch19(bwdDone, endPC)
+}
+
+func (e *irEmitter) emitMemFill(nd *irNode) {
+	e.clobberX16()
+	a := e.f.a
+	rDst := e.loadGP(nd.arg0, X0)
+	a.MovReg32(X0, rDst)
+
+	valNd := &e.ir.nodes[nd.arg1]
+	isConstVal := valNd.op == irConstI32
+	var constByte uint8
+	if isConstVal {
+		constByte = uint8(valNd.imm64)
+	}
+	prepFillReg := func() Reg {
+		if isConstVal {
+			if constByte == 0 {
+				return a64.XZR
+			}
+			a.MovImm64(X1, uint64(constByte)*0x0101010101010101)
+			return X1
+		}
+		rVal := e.loadGP(nd.arg1, X1)
+		a.AndImm32(X1, rVal, 0xFF)
+		a.MovImm64(X17, 0x0101010101010101)
+		a.Mul64(X1, X1, X17)
+		return X1
+	}
+
+	// Fast path: small constant length (<= 64B) unrolled straight-line.
+	if cntNd := &e.ir.nodes[nd.arg2]; cntNd.op == irConstI32 {
+		n := uint32(cntNd.imm64)
+		if n <= 64 {
+			e.f.ld64(X17, linMemReg, -int32(bdCurBytes))
+			if n > 0 {
+				a.SubsImm64(X17, X17, n)
+				e.f.trapIf(condB, trapMemOOB)
+			}
+			e.f.cmpRR(X0, X17, true)
+			e.f.trapIf(condA, trapMemOOB)
+			if n == 0 {
+				return
+			}
+			fillReg := prepFillReg()
+			a.Add64(X0, X0, linMemReg)
+			ni := int32(n)
+			switch {
+			case n == 1:
+				a.Strb(fillReg, X0, 0)
+			case n == 2:
+				a.Strh(fillReg, X0, 0)
+			case n == 3:
+				a.Strh(fillReg, X0, 0)
+				a.Strb(fillReg, X0, 2)
+			case n == 4:
+				a.Store32(fillReg, X0, 0)
+			case n < 8:
+				a.Stur32(fillReg, X0, 0)
+				a.Stur32(fillReg, X0, ni-4)
+			case n == 8:
+				a.Store64(fillReg, X0, 0)
+			case n < 16:
+				a.Stur64(fillReg, X0, 0)
+				a.Stur64(fillReg, X0, ni-8)
+			default: // 16..64
+				off := int32(0)
+				for ; off+16 <= ni; off += 16 {
+					a.StpOffset(fillReg, fillReg, X0, off)
+				}
+				rem := ni - off
+				if rem > 8 {
+					a.Stur64(fillReg, X0, ni-16)
+					a.Stur64(fillReg, X0, ni-8)
+				} else if rem > 0 {
+					a.Stur64(fillReg, X0, ni-8)
+				}
+			}
+			return
+		}
+	}
+
+	rCnt := e.loadGP(nd.arg2, X16)
+	a.MovReg32(X16, rCnt)
+
+	// Exact Wasm 3.0 bounds check (including count == 0).
+	e.f.ld64(X17, linMemReg, -int32(bdCurBytes))
+	a.Subs64(X17, X17, X16)
+	e.f.trapIf(condB, trapMemOOB)
+	e.f.cmpRR(X0, X17, true)
+	e.f.trapIf(condA, trapMemOOB)
+
+	doneZero := a.Cbz64(X16)
+	fillReg := prepFillReg()
+	a.Add64(X0, X0, linMemReg)
+
+	// 16B STP loop (keeps integer-only functions free of FP clobbers).
+	fill16 := a.Len()
+	a.CmpImm64(X16, 16)
+	fill16Done := a.Bcond(condB)
+	a.StpOffset(fillReg, fillReg, X0, 0)
+	a.AddImm64(X0, X0, 16)
+	a.SubImm64(X16, X16, 16)
+	e.f.patchBranch26(a.Branch(), fill16)
+	e.f.patchBranch19(fill16Done, a.Len())
+
+	// 8B tail.
+	a.CmpImm64(X16, 8)
+	fill8Done := a.Bcond(condB)
+	a.Store64(fillReg, X0, 0)
+	a.AddImm64(X0, X0, 8)
+	a.SubImm64(X16, X16, 8)
+	e.f.patchBranch19(fill8Done, a.Len())
+
+	// 1B tail.
+	fillDone := a.Cbz64(X16)
+	fill1 := a.Len()
+	a.Strb(fillReg, X0, 0)
+	a.AddImm64(X0, X0, 1)
+	a.SubImm64(X16, X16, 1)
+	e.f.patchBranch19(a.Cbnz64(X16), fill1)
+
+	endPC := a.Len()
+	e.f.patchBranch19(doneZero, endPC)
+	e.f.patchBranch19(fillDone, endPC)
 }
 
 func (e *irEmitter) emitDivRem(nd *irNode) {
@@ -2731,7 +3033,7 @@ func tryCompileRailIR(
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
 		isHotAcyclic := !hasLoop && hints.flags.has(hintHasInlineLoopCall) && nLocals >= 10 && len(body) >= 160 && len(body) <= 1536
-		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintUsesBulkMem|hintCallsImport) || hints.hasTailTransfer() {
+		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintCallsImport) || hints.hasTailTransfer() {
 			return nil, nil, 0, errRailIRFallback
 		}
 		if len(body) < 160 || len(body) > 12288 || nLocals > railIRMaxLocals {

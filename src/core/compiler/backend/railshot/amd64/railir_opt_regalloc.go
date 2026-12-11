@@ -112,7 +112,7 @@ func (f *irFunc) runDCE() {
 			for i := uint16(0); i < nd.arg1; i++ {
 				mark(f.extraArgs[nd.arg0+i])
 			}
-		case irSelect:
+		case irSelect, irMemCopy, irMemFill:
 			mark(nd.arg0)
 			mark(nd.arg1)
 			mark(nd.arg2)
@@ -198,7 +198,7 @@ func (f *irFunc) runDCE() {
 				for i := uint16(0); i < nd.arg1; i++ {
 					countUse(f.extraArgs[nd.arg0+i], inLoop)
 				}
-			case irSelect:
+			case irSelect, irMemCopy, irMemFill:
 				countUse(nd.arg0, inLoop)
 				countUse(nd.arg1, inLoop)
 				countUse(nd.arg2, inLoop)
@@ -399,6 +399,8 @@ func (f *irFunc) runLICM(guardMode bool) {
 					} else {
 						loopHasUnknownStore = true
 					}
+				} else if nd.op == irMemCopy || nd.op == irMemFill {
+					loopHasUnknownStore = true
 				} else if nd.op == irGlobalSet {
 					if nd.imm32 < 64 {
 						loopWrittenGlobals |= 1 << nd.imm32
@@ -759,7 +761,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 						for i := uint16(0); i < nd.arg1; i++ {
 							countInv(f.extraArgs[nd.arg0+i])
 						}
-					case irSelect:
+					case irSelect, irMemCopy, irMemFill:
 						countInv(nd.arg0)
 						countInv(nd.arg1)
 						countInv(nd.arg2)
@@ -805,7 +807,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 							for i := uint16(0); i < nd.arg1; i++ {
 								remapInv(&f.extraArgs[nd.arg0+i])
 							}
-						case irSelect:
+						case irSelect, irMemCopy, irMemFill:
 							remapInv(&nd.arg0)
 							remapInv(&nd.arg1)
 							remapInv(&nd.arg2)
@@ -870,7 +872,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 					for i := uint16(0); i < nd.arg1; i++ {
 						markOutsideUse(f.extraArgs[nd.arg0+i])
 					}
-				case irSelect:
+				case irSelect, irMemCopy, irMemFill:
 					markOutsideUse(nd.arg0)
 					markOutsideUse(nd.arg1)
 					markOutsideUse(nd.arg2)
@@ -934,7 +936,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 					for i := uint16(0); i < nd.arg1; i++ {
 						remap(&f.extraArgs[nd.arg0+i])
 					}
-				case irSelect:
+				case irSelect, irMemCopy, irMemFill:
 					remap(&nd.arg0)
 					remap(&nd.arg1)
 					remap(&nd.arg2)
@@ -1058,7 +1060,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				for i := uint16(0); i < nd.arg1; i++ {
 					markUse(bid, f.extraArgs[nd.arg0+i])
 				}
-			case irSelect:
+			case irSelect, irMemCopy, irMemFill:
 				markUse(bid, nd.arg0)
 				markUse(bid, nd.arg1)
 				markUse(bid, nd.arg2)
@@ -1234,7 +1236,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				for i := uint16(0); i < nd.arg1; i++ {
 					extend(f.extraArgs[nd.arg0+i], usePos)
 				}
-			case irSelect:
+			case irSelect, irMemCopy, irMemFill:
 				extend(nd.arg0, usePos)
 				extend(nd.arg1, usePos)
 				extend(nd.arg2, usePos)
@@ -1341,7 +1343,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					addW(av, w)
 					noteUse(av, upos)
 				}
-			case irSelect:
+			case irSelect, irMemCopy, irMemFill:
 				addW(nd.arg0, w)
 				addW(nd.arg1, w)
 				addW(nd.arg2, w)
@@ -1481,7 +1483,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					continue
 				}
 				switch nd.op {
-				case irSelect:
+				case irSelect, irMemCopy, irMemFill:
 					setCur(nd.arg0)
 					setCur(nd.arg1)
 					setCur(nd.arg2)

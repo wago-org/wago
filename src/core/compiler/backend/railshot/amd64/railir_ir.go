@@ -212,6 +212,8 @@ const (
 	irMemSize   // result mtI32
 	irLoad      // arg0 = addr, imm32 = offset, flags = load kind
 	irStore     // arg0 = addr, arg1 = val, imm32 = offset, flags = store kind
+	irMemCopy   // arg0 = dst, arg1 = src, arg2 = count (memory 0)
+	irMemFill   // arg0 = dst, arg1 = val, arg2 = count (memory 0)
 
 	// Calls
 	irCall         // imm32 = localCalleeIdx, arg0 = argStart in extraArgs, arg1 = argCount
@@ -241,7 +243,7 @@ const (
 
 func (op irOp) isPure() bool {
 	switch op {
-	case irGlobalSet, irStore, irCall, irCallIndirect, irUnreachable,
+	case irGlobalSet, irStore, irMemCopy, irMemFill, irCall, irCallIndirect, irUnreachable,
 		irI32DivS, irI32DivU, irI32RemS, irI32RemU,
 		irI64DivS, irI64DivU, irI64RemS, irI64RemU,
 		irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
@@ -263,7 +265,7 @@ func (op irOp) isCompare() bool {
 
 func (op irOp) hasResult() bool {
 	switch op {
-	case irNop, irGlobalSet, irStore, irUnreachable:
+	case irNop, irGlobalSet, irStore, irMemCopy, irMemFill, irUnreachable:
 		return false
 	default:
 		return true

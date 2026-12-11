@@ -1501,30 +1501,84 @@ func (b *irBuilder) lowerStore(r *wasm.Reader, op byte) error {
 }
 
 func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
-	// Saturating float-to-int truncations (0xFC 0x00..0x07).
+	// 0xFC prefix: saturating float-to-int truncations (0x00..0x07) and
+	// bulk memory ops memory.copy (0x0a) / memory.fill (0x0b) on memory 0.
 	if op == 0xfc {
 		sub, err := r.U32()
-		if err != nil || sub > 7 {
+		if err != nil {
 			return errRailIRFallback
 		}
-		a, err := b.popVal()
-		if err != nil {
-			return err
+		if sub <= 7 {
+			a, err := b.popVal()
+			if err != nil {
+				return err
+			}
+			ops := [8]irOp{
+				irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+				irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
+			}
+			mt := mtI32
+			if sub >= 4 {
+				mt = mtI64
+			}
+			id, err := b.addGVNNode(irNode{op: ops[sub], typ: mt, arg0: a}, false)
+			if err != nil {
+				return err
+			}
+			b.pushVal(id)
+			return nil
 		}
-		ops := [8]irOp{
-			irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
-			irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
+		if sub == 10 { // memory.copy
+			dstMem, err := r.U32()
+			if err != nil || dstMem != 0 {
+				return errRailIRFallback
+			}
+			srcMem, err := r.U32()
+			if err != nil || srcMem != 0 {
+				return errRailIRFallback
+			}
+			n, err := b.popVal()
+			if err != nil {
+				return err
+			}
+			src, err := b.popVal()
+			if err != nil {
+				return err
+			}
+			dst, err := b.popVal()
+			if err != nil {
+				return err
+			}
+			if _, err := b.addNode(irNode{op: irMemCopy, typ: mtNone, arg0: dst, arg1: src, arg2: n}); err != nil {
+				return err
+			}
+			b.memEpoch++
+			return nil
 		}
-		mt := mtI32
-		if sub >= 4 {
-			mt = mtI64
+		if sub == 11 { // memory.fill
+			dstMem, err := r.U32()
+			if err != nil || dstMem != 0 {
+				return errRailIRFallback
+			}
+			n, err := b.popVal()
+			if err != nil {
+				return err
+			}
+			val, err := b.popVal()
+			if err != nil {
+				return err
+			}
+			dst, err := b.popVal()
+			if err != nil {
+				return err
+			}
+			if _, err := b.addNode(irNode{op: irMemFill, typ: mtNone, arg0: dst, arg1: val, arg2: n}); err != nil {
+				return err
+			}
+			b.memEpoch++
+			return nil
 		}
-		id, err := b.addGVNNode(irNode{op: ops[sub], typ: mt, arg0: a}, false)
-		if err != nil {
-			return err
-		}
-		b.pushVal(id)
-		return nil
+		return errRailIRFallback
 	}
 
 	// Unary ops
