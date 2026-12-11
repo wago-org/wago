@@ -20,7 +20,7 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 	if !loopLocalLeaseEnabled || !temporaryLoopLeaseEnabled || !callFreeLoopRegionEnabled ||
 		f.intervalActive != 0 || f.depth() != 0 || int(f.loopLocalLeaseN) >= maxLoopLeaseDepth ||
 		f.pureReduce != nil || f.dotLoop != nil || f.byteReduceLoop != nil ||
-		f.loopInterruptible() || f.threadedMemory0 || f.ehTryDepth != 0 || f.preserveCallerPins ||
+		f.loopInterruptible() || f.threadedMemory0 || f.moduleEH || f.preserveCallerPins ||
 		len(f.customInstructions) != 0 ||
 		f.inlineDepth != 0 || f.localBase != 0 ||
 		f.loopLocalLeaseWork >= loopLocalLeaseWorkLimit {
@@ -137,6 +137,8 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 			}
 			if int(label) == depth {
 				hasBackedge = true
+			} else if int(label) > depth {
+				plan.hasEarlyExit = true
 			}
 			continue
 		case 0x0e: // br_table
