@@ -80,7 +80,7 @@ func (f *fn) lookupMemLoadCache(key uint32, disp int32, size uint8, signed, wide
 
 func (f *fn) verifyMemLoadCacheEntry(startPC uint32, source Reg) bool {
 	start, end := int(startPC), f.a.Len()
-	if end < start || end-start > 64 {
+	if end < start || end-start > 256 {
 		return false
 	}
 	for pc := start; pc < end; pc += 4 {
@@ -96,8 +96,9 @@ func (f *fn) verifyMemLoadCacheEntry(startPC uint32, source Reg) bool {
 // store to linear memory, branch, call, or clobber unknown GP registers.
 func memLoadCacheWord(w uint32) (uint32, bool) {
 	// Scalar unsigned-offset loads (any base) and stores ONLY to SP (frame).
-	if w&0x3b000000 == 0x39000000 && w&(1<<26) == 0 && w>>22&3 <= 1 {
-		if w&(1<<22) != 0 {
+	if w&0x3b000000 == 0x39000000 && w&(1<<26) == 0 {
+		opc := (w >> 22) & 3
+		if opc != 0 { // LDR / LDRS
 			return (uint32(1) << (w & 31)) & 0x7fffffff, true
 		}
 		return 0, (w>>5)&31 == 31 // SP frame store cannot alias linear memory
@@ -109,12 +110,30 @@ func memLoadCacheWord(w uint32) (uint32, bool) {
 		}
 		return 0, (w>>5)&31 == 31
 	}
+	// Register-offset loads (e.g. LDRB/LDRH/LDR [X26, Xm]): cannot store to memory.
+	if w&0x3b200c00 == 0x38200800 {
+		opc := (w >> 22) & 3
+		if opc != 0 {
+			if w&(1<<26) == 0 {
+				return (uint32(1) << (w & 31)) & 0x7fffffff, true
+			}
+			return 0, true
+		}
+		return 0, false
+	}
 	// Unscaled LDUR loads (no stores!).
-	if w&0x3b200c00 == 0x38000000 && w&(1<<22) != 0 {
+	if w&0x3b200c00 == 0x38000000 && (w>>22)&3 != 0 {
 		if w&(1<<26) == 0 {
 			return (uint32(1) << (w & 31)) & 0x7fffffff, true
 		}
 		return 0, true
+	}
+	// Scalar FP arithmetic/compare/select never writes GP or linear memory.
+	if rd, ok := scalarLoopFloatWord(w); ok {
+		if rd == regNone {
+			return 0, true
+		}
+		return (uint32(1) << rd) & 0x7fffffff, true
 	}
 	x, ok := guardedIntegerWord(w)
 	return x.writes, ok

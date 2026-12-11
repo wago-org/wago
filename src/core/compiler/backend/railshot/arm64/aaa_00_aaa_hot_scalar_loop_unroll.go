@@ -41,6 +41,7 @@ func scalarLoopWord(word uint32) (Reg, bool) {
 		}
 	case word&0x1f000000 == 0x0a000000: // logical shifted register, including MOV
 	case word&0x1f800000 == 0x12800000: // MOVN/MOVZ/MOVK
+	case word&0x1f800000 == 0x13000000 && (word>>29)&3 != 1: // SBFM/UBFM (LSL/LSR/ASR/UBFX/SBFX)
 	case word&0x7fe0fc00 == 0x1ac00800: // UDIV has no architectural trap; control checks are copied separately
 	case word&0x1f000000 == 0x1b000000: // integer multiply/add/subtract
 	default:
@@ -67,6 +68,9 @@ func scalarLoopFloatWord(word uint32) (Reg, bool) {
 		0x1e201800, 0x1e601800, // FDIV S/D
 		0x1e202800, 0x1e602800, // FADD S/D
 		0x1e203800, 0x1e603800: // FSUB S/D
+		return regNone, true
+	}
+	if word&0xff200c00 == 0x1e200c00 { // FCSEL S/D
 		return regNone, true
 	}
 	switch word &^ twoRegs {
@@ -138,10 +142,10 @@ func (f *fn) unrollScalarLatch(fr *ctrlFrame, cc Cond) bool {
 	if f.loopInterruptible() {
 		start += loopInterruptCheckBytes
 	}
-	if start < 0 || end-start < 8 || end-start > 32 || (end-start)&3 != 0 {
+	if start < 0 || end-start < 8 || end-start > 64 || (end-start)&3 != 0 {
 		return false
 	}
-	var words [8]uint32
+	var words [16]uint32
 	n := (end - start) / 4
 	used := regMask(0)
 	increment := -1
