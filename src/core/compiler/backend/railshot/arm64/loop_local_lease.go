@@ -13,15 +13,21 @@ var loopLocalLeaseEnabled = true
 
 var temporaryLoopLeaseEnabled = true
 
-// A lease belongs to one call-free loop. Classic leases remain flat. Temporary
-// leases may cross structured control while publishing local homes only on
-// branches that leave the leased region.
+const (
+	maxLoopLeaseGP    = 8
+	maxLoopLeaseFP    = 8
+	maxLoopLeaseTotal = maxLoopLeaseGP + maxLoopLeaseFP
+)
+
+// A lease belongs to one call-free loop. Leases may cross structured control
+// while publishing local homes only on branches that leave the leased region.
 type loopLocalLease struct {
 	depth     uint32
 	count     uint8
 	temporary bool
-	local     [4]uint16
-	reg       [4]Reg
+	local     [maxLoopLeaseTotal]uint16
+	reg       [maxLoopLeaseTotal]Reg
+	isFloat   [maxLoopLeaseTotal]bool
 }
 
 const loopLocalLeaseWorkLimit = 4096

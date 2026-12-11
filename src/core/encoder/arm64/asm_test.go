@@ -496,7 +496,7 @@ func TestStoreImmIdxDenseFallbackMaterializesValueOnce(t *testing.T) {
 		name string
 		disp int32
 	}{
-		{"unaligned", 3},
+		{"unaligned beyond unscaled", 259},
 		{"beyond scaled range", 16384},
 		{"large unaligned", 0x12345},
 		{"negative", -16384},

@@ -277,10 +277,9 @@ func (f *fn) activateIntervalLocal(x, pos int, load bool) {
 		f.ld64(reg, SP, f.localOff(x))
 		f.locals[x].state = lsStackReg
 	}
-	f.locals[x].reg = reg
+	f.setLocalPin(x, reg, false)
 	f.intervalOwner[reg] = x
 	f.intervalActive++
-	f.pinnedLocalMask = f.pinnedLocalMask.add(reg)
 	f.stats.peep("interval-region-reactivate")
 	f.noteResidencyActivation(load)
 }
@@ -310,11 +309,10 @@ func (f *fn) takeFinalIntervalGet(x, pos int) (Reg, bool) {
 	}
 	f.realizeLocalRefs(x, nil)
 	reg := f.locals[x].reg
-	f.locals[x].reg = regNone
+	f.clearLocalPin(x)
 	f.locals[x].state = lsMem
 	f.intervalOwner[reg] = -1
 	f.intervalActive--
-	f.pinnedLocalMask = f.pinnedLocalMask.remove(reg)
 	if diagnosticsEnabled && f.stats != nil {
 		f.stats.Residency.FinalTransfers++
 	}
@@ -378,11 +376,10 @@ func (f *fn) evictIntervalLocalBelow(avoid regMask, scoreLimit int) Reg {
 	if !f.nextUsePolicy() {
 		f.demoteIntervalLocalRefs(best)
 	}
-	f.locals[best].reg = regNone
+	f.clearLocalPin(best)
 	f.locals[best].state = lsMem
 	f.intervalOwner[reg] = -1
 	f.intervalActive--
-	f.pinnedLocalMask = f.pinnedLocalMask.remove(reg)
 	f.stats.peep("interval-region-evict")
 	if diagnosticsEnabled && f.stats != nil {
 		f.stats.Residency.Evictions++
@@ -526,10 +523,9 @@ func (f *fn) canonicalizeIntervalControlRegion(condition *elem) {
 			f.st64(SP, f.localOff(x), Reg(reg))
 		}
 		f.demoteIntervalLocalRefs(x)
-		f.locals[x].reg = regNone
+		f.clearLocalPin(x)
 		f.locals[x].state = lsMem
 		f.intervalOwner[reg] = -1
-		f.pinnedLocalMask = f.pinnedLocalMask.remove(Reg(reg))
 	}
 	f.intervalActive = 0
 	f.intervalNext = next

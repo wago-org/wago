@@ -928,6 +928,21 @@ func (a *Asm) pairQ(base uint32, rt, rt2, rn Reg, off int32) {
 	}
 }
 
+// LdpD / StpD load or store two adjacent 64-bit FP (D) registers without
+// modifying the base. off is a signed byte offset, aligned to 8 bytes, in [-512, 504].
+func (a *Asm) LdpD(rt, rt2, rn Reg, off int32) { a.pairD(0x6D400000, rt, rt2, rn, off) }
+func (a *Asm) StpD(rt, rt2, rn Reg, off int32) { a.pairD(0x6D000000, rt, rt2, rn, off) }
+
+func (a *Asm) pairD(base uint32, rt, rt2, rn Reg, off int32) {
+	if off < -512 || off > 504 || off&7 != 0 {
+		panic("arm64: D-register pair offset out of range or unaligned")
+	}
+	a.word(base | uint32((off/8)&0x7f)<<15 | r(rt2)<<10 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled && base&(1<<22) != 0 {
+		a.regallocFPWrites(uint32(1)<<r(rt) | uint32(1)<<r(rt2))
+	}
+}
+
 // LoadIdx / StoreIdx / StoreImmIdx are the base+index(+disp) linear-memory
 // accessors the port calls with the amd64 shape. AArch64 has no base+index+disp
 // form, so a nonzero displacement is folded by computing the effective address
@@ -951,6 +966,29 @@ func (a *Asm) addDispX16(disp int32) {
 	}
 }
 
+func (a *Asm) ldurUnscaled(op uint32, dst, base Reg, disp int32, isFP bool) bool {
+	if disp < -256 || disp > 255 {
+		return false
+	}
+	a.word(op | (uint32(disp)&0x1ff)<<12 | r(base)<<5 | r(dst))
+	if regallocCheckEnabled {
+		if isFP {
+			a.regallocFPWrites(uint32(1) << r(dst))
+		} else {
+			a.regallocGPWrites(regallocGPMask(dst, false))
+		}
+	}
+	return true
+}
+
+func (a *Asm) sturUnscaled(op uint32, src, base Reg, disp int32) bool {
+	if disp < -256 || disp > 255 {
+		return false
+	}
+	a.word(op | (uint32(disp)&0x1ff)<<12 | r(base)<<5 | r(src))
+	return true
+}
+
 func (a *Asm) loadDisp(dst, base Reg, disp int32, size int, signed, wideDest bool) bool {
 	if disp < 0 {
 		return false
@@ -961,11 +999,20 @@ func (a *Asm) loadDisp(dst, base Reg, disp int32, size int, signed, wideDest boo
 		case 1:
 			return a.Ldrb(dst, base, off)
 		case 2:
-			return a.Ldrh(dst, base, off)
+			if a.Ldrh(dst, base, off) {
+				return true
+			}
+			return a.ldurUnscaled(0x78400000, dst, base, disp, false)
 		case 4:
-			return a.Load32(dst, base, off)
+			if a.Load32(dst, base, off) {
+				return true
+			}
+			return a.ldurUnscaled(0xB8400000, dst, base, disp, false)
 		case 8:
-			return a.Load64(dst, base, off)
+			if a.Load64(dst, base, off) {
+				return true
+			}
+			return a.ldurUnscaled(0xF8400000, dst, base, disp, false)
 		}
 	}
 	var op uint32
@@ -986,7 +1033,10 @@ func (a *Asm) loadDisp(dst, base Reg, disp int32, size int, signed, wideDest boo
 		if wideDest {
 			op = 0xB9800000 // LDRSW Xt
 		} else {
-			return a.Load32(dst, base, off)
+			if a.Load32(dst, base, off) {
+				return true
+			}
+			return a.ldurUnscaled(0xB8400000, dst, base, disp, false)
 		}
 	default:
 		return false
@@ -995,7 +1045,10 @@ func (a *Asm) loadDisp(dst, base Reg, disp int32, size int, signed, wideDest boo
 	for 1<<shift < size {
 		shift++
 	}
-	return a.ldStrScaled(op, shift, dst, base, off)
+	if a.ldStrScaled(op, shift, dst, base, off) {
+		return true
+	}
+	return a.ldurUnscaled(op&^uint32(1<<24), dst, base, disp, false)
 }
 
 func (a *Asm) storeDisp(src, base Reg, disp int32, size int) bool {
@@ -1007,11 +1060,20 @@ func (a *Asm) storeDisp(src, base Reg, disp int32, size int) bool {
 	case 1:
 		return a.Strb(src, base, off)
 	case 2:
-		return a.Strh(src, base, off)
+		if a.Strh(src, base, off) {
+			return true
+		}
+		return a.sturUnscaled(0x78000000, src, base, disp)
 	case 4:
-		return a.Store32(src, base, off)
+		if a.Store32(src, base, off) {
+			return true
+		}
+		return a.sturUnscaled(0xB8000000, src, base, disp)
 	case 8:
-		return a.Store64(src, base, off)
+		if a.Store64(src, base, off) {
+			return true
+		}
+		return a.sturUnscaled(0xF8000000, src, base, disp)
 	}
 	return false
 }
@@ -1021,7 +1083,10 @@ func (a *Asm) storeDisp(src, base Reg, disp int32, size int) bool {
 func canStoreDisp(disp int32, size int) bool {
 	switch size {
 	case 1, 2, 4, 8:
-		return disp >= 0 && uint32(disp)&uint32(size-1) == 0 && uint32(disp) <= 0xfff*uint32(size)
+		if disp >= 0 && uint32(disp)&uint32(size-1) == 0 && uint32(disp) <= 0xfff*uint32(size) {
+			return true
+		}
+		return disp >= 0 && disp <= 255
 	default:
 		return false
 	}
@@ -1067,7 +1132,10 @@ func (a *Asm) LoadIdxUXTW(dst, base, index Reg, disp int32, size int, signed, wi
 		a.LdrIdxUXTW(dst, base, index, size, signed, wideDest)
 		return
 	}
-	a.AddExtUXTW(X16, base, index)
+	reused := foldIdxDispEnabled && a.reuseIndexedBaseUXTW(base, index)
+	if !reused {
+		a.AddExtUXTW(X16, base, index)
+	}
 	if a.loadDisp(dst, X16, disp, size, signed, wideDest) {
 		return
 	}
@@ -1136,9 +1204,11 @@ func (a *Asm) reuseIndexedBase(base, index Reg) bool {
 		return false
 	}
 	mem := a.wordAt(len(a.B) - 4)
-	// Unsigned-immediate integer and SIMD/FP accesses have fixed bits 0x39000000;
-	// bits 9:5 are Rn. This form never writes its base register back.
-	if mem&0x3B000000 != 0x39000000 || Reg(mem>>5&31) != X16 {
+	// Unsigned-immediate (0x39000000) and unscaled LDUR/STUR (0x38000000, no writeback)
+	// integer and SIMD/FP accesses never write their base register back.
+	isScaled := mem&0x3B000000 == 0x39000000
+	isUnscaled := mem&0x3B200C00 == 0x38000000
+	if (!isScaled && !isUnscaled) || Reg(mem>>5&31) != X16 {
 		return false
 	}
 	if loadStoreMayWriteGPR(mem) {
@@ -1164,7 +1234,7 @@ func (a *Asm) reuseIndexedBaseStablePhase(base, index Reg) bool {
 	wantAdd := uint32(0x8B000000) | uint32(index&31)<<16 | uint32(base&31)<<5 | uint32(X16)
 	wantCanonical := uint32(0x2A000000) | uint32(index&31)<<16 | uint32(XZR)<<5 | uint32(index&31)
 	sawCanonical := false
-	for words := 1; words <= 4 && words*4 <= len(a.B); words++ {
+	for words := 1; words <= 8 && words*4 <= len(a.B); words++ {
 		instruction := a.wordAt(len(a.B) - words*4)
 		if instruction == wantAdd {
 			start := len(a.B) - words*4
@@ -1184,6 +1254,29 @@ func (a *Asm) reuseIndexedBaseStablePhase(base, index Reg) bool {
 		if instruction == wantCanonical {
 			sawCanonical = true
 			continue
+		}
+		if !preservesIndexedBase(instruction, base, index) {
+			return false
+		}
+	}
+	return false
+}
+
+// reuseIndexedBaseUXTW proves that X16 still holds base + uint32(index) from a
+// recent ADD X16, base, index, UXTW within the same straight-line window.
+func (a *Asm) reuseIndexedBaseUXTW(base, index Reg) bool {
+	if !a.ReuseIndexedBase || len(a.B) < 8 || base == X16 || index == X16 || base == ZR || index == ZR {
+		return false
+	}
+	wantAdd := uint32(0x8B204000) | uint32(index&31)<<16 | uint32(base&31)<<5 | uint32(X16)
+	for words := 1; words <= 8 && words*4 <= len(a.B); words++ {
+		instruction := a.wordAt(len(a.B) - words*4)
+		if instruction == wantAdd {
+			if !a.admitIndexedReuse(len(a.B) - words*4) {
+				return false
+			}
+			a.IndexedBaseReuses++
+			return true
 		}
 		if !preservesIndexedBase(instruction, base, index) {
 			return false
@@ -1289,7 +1382,7 @@ func preservesIndexedBase(instruction uint32, base, index Reg) bool {
 	writesAddress := func(dst Reg) bool {
 		return dst == X16 || dst == base || dst == index
 	}
-	if instruction&0x3B000000 == 0x39000000 {
+	if instruction&0x3B000000 == 0x39000000 || instruction&0x3B200C00 == 0x38000000 {
 		return !loadStoreMayWriteGPR(instruction) || !writesAddress(Reg(instruction&31))
 	}
 	if instruction&0x3B20FC00 == 0x38206800 {
@@ -1297,6 +1390,14 @@ func preservesIndexedBase(instruction uint32, base, index Reg) bool {
 	}
 	if dst, ok := gpResultDestination(instruction); ok {
 		return !writesAddress(dst)
+	}
+	// Scalar FP-to-FP data-processing ops (FADD/FSUB/FMUL/FDIV/FCMP/FCSEL/FMOV/FMADD)
+	// never write any GPR and therefore preserve X16, base, and index.
+	if instruction&0xff000000 == 0x1e000000 && instruction&0x0020fc00 != 0x00200000 {
+		return true
+	}
+	if instruction&0xff000000 == 0x1f000000 {
+		return true
 	}
 	return false
 }
@@ -1346,13 +1447,19 @@ func (a *Asm) LdrFIdx(dst, base, index Reg, disp int32, f64 bool) {
 
 		return
 	}
-	a.AddShifted(X16, base, index, 0, false)
+	reused := foldIdxDispEnabled && a.DenseIdxDisp && (a.reuseIndexedBase(base, index) || a.reuseIndexedBaseStablePhase(base, index))
+	if !reused {
+		a.AddShifted(X16, base, index, 0, false)
+	}
 	if foldIdxDispEnabled && a.DenseIdxDisp {
 		shift := uint(2)
 		if f64 {
 			shift = 3
 		}
 		if disp >= 0 && a.ldStrScaled(fbase(f64, 0xBD400000, 0xFD400000), shift, dst, X16, uint32(disp)) {
+			return
+		}
+		if disp >= 0 && a.ldurUnscaled(fbase(f64, 0xBC400000, 0xFC400000), dst, X16, disp, true) {
 			return
 		}
 	}
@@ -1368,13 +1475,19 @@ func (a *Asm) StrFIdx(base, index, src Reg, disp int32, f64 bool) {
 		a.word(fbase(f64, 0xBC206800, 0xFC206800) | r(index)<<16 | r(base)<<5 | r(src))
 		return
 	}
-	a.AddShifted(X16, base, index, 0, false)
+	reused := foldIdxDispEnabled && a.DenseIdxDisp && (a.reuseIndexedBase(base, index) || a.reuseIndexedBaseStablePhase(base, index))
+	if !reused {
+		a.AddShifted(X16, base, index, 0, false)
+	}
 	if foldIdxDispEnabled && a.DenseIdxDisp {
 		shift := uint(2)
 		if f64 {
 			shift = 3
 		}
 		if disp >= 0 && a.ldStrScaled(fbase(f64, 0xBD000000, 0xFD000000), shift, src, X16, uint32(disp)) {
+			return
+		}
+		if disp >= 0 && a.sturUnscaled(fbase(f64, 0xBC000000, 0xFC000000), src, X16, disp) {
 			return
 		}
 	}
@@ -1389,7 +1502,10 @@ func (a *Asm) StoreIdxUXTW(base, index, src Reg, disp int32, size int) {
 		a.StrIdxUXTW(src, base, index, size)
 		return
 	}
-	a.AddExtUXTW(X16, base, index)
+	reused := foldIdxDispEnabled && a.reuseIndexedBaseUXTW(base, index)
+	if !reused {
+		a.AddExtUXTW(X16, base, index)
+	}
 	if a.storeDisp(src, X16, disp, size) {
 		return
 	}
@@ -1404,13 +1520,19 @@ func (a *Asm) LdrFIdxUXTW(dst, base, index Reg, disp int32, f64 bool) {
 		a.FLdrIdxUXTW(dst, base, index, f64)
 		return
 	}
-	a.AddExtUXTW(X16, base, index)
+	reused := foldIdxDispEnabled && a.DenseIdxDisp && a.reuseIndexedBaseUXTW(base, index)
+	if !reused {
+		a.AddExtUXTW(X16, base, index)
+	}
 	if foldIdxDispEnabled && a.DenseIdxDisp {
 		shift := uint(2)
 		if f64 {
 			shift = 3
 		}
 		if disp >= 0 && a.ldStrScaled(fbase(f64, 0xBD400000, 0xFD400000), shift, dst, X16, uint32(disp)) {
+			return
+		}
+		if disp >= 0 && a.ldurUnscaled(fbase(f64, 0xBC400000, 0xFC400000), dst, X16, disp, true) {
 			return
 		}
 	}
@@ -1428,13 +1550,19 @@ func (a *Asm) StrFIdxUXTW(base, index, src Reg, disp int32, f64 bool) {
 		a.FStrIdxUXTW(src, base, index, f64)
 		return
 	}
-	a.AddExtUXTW(X16, base, index)
+	reused := foldIdxDispEnabled && a.DenseIdxDisp && a.reuseIndexedBaseUXTW(base, index)
+	if !reused {
+		a.AddExtUXTW(X16, base, index)
+	}
 	if foldIdxDispEnabled && a.DenseIdxDisp {
 		shift := uint(2)
 		if f64 {
 			shift = 3
 		}
 		if disp >= 0 && a.ldStrScaled(fbase(f64, 0xBD000000, 0xFD000000), shift, src, X16, uint32(disp)) {
+			return
+		}
+		if disp >= 0 && a.sturUnscaled(fbase(f64, 0xBC000000, 0xFC000000), src, X16, disp) {
 			return
 		}
 	}
@@ -1451,7 +1579,10 @@ func (a *Asm) LdrQIdx(rt, rn, rm Reg, disp int32) {
 
 		return
 	}
-	a.AddShifted(X16, rn, rm, 0, false)
+	reused := foldIdxDispEnabled && a.DenseIdxDisp && (a.reuseIndexedBase(rn, rm) || a.reuseIndexedBaseStablePhase(rn, rm))
+	if !reused {
+		a.AddShifted(X16, rn, rm, 0, false)
+	}
 	if foldIdxDispEnabled && a.DenseIdxDisp && disp >= 0 && a.ldStrScaled(0x3DC00000, 4, rt, X16, uint32(disp)) {
 		return
 	}
@@ -1467,7 +1598,10 @@ func (a *Asm) StrQIdx(rn, rm, rt Reg, disp int32) {
 		a.word(0x3CA06800 | r(rm)<<16 | r(rn)<<5 | r(rt))
 		return
 	}
-	a.AddShifted(X16, rn, rm, 0, false)
+	reused := foldIdxDispEnabled && a.DenseIdxDisp && (a.reuseIndexedBase(rn, rm) || a.reuseIndexedBaseStablePhase(rn, rm))
+	if !reused {
+		a.AddShifted(X16, rn, rm, 0, false)
+	}
 	if foldIdxDispEnabled && a.DenseIdxDisp && disp >= 0 && a.ldStrScaled(0x3D800000, 4, rt, X16, uint32(disp)) {
 		return
 	}

@@ -17,7 +17,7 @@ import "github.com/wago-org/wago/src/core/compiler/wasm"
 func (f *fn) emitNullI31Reference(sub uint32, heap int64) error {
 	// Both edges need the same stack and pin homes before a conditional call.
 	f.flush()
-	f.spillLocalsForCall()
+	f.spillLocalsForClobbers(^regMask(0), ^regMask(0))
 	f.storePinnedGlobals(false)
 	slot := f.s.back().st.slotIndex()
 	ref := f.allocReg(0)

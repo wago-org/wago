@@ -568,6 +568,10 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			prevRefs := calleeHints[fIdx].directCallRefs
 			prevLoopCall := calleeHints[fIdx].flags.has(hintHasInlineLoopCall)
 			calleeHints[fIdx] = h.funcHints
+			// Lazy-compiled callees may hit a lazy-compilation stub that enters
+			// the Go runtime and clobbers caller V-registers, so never advertise
+			// calleePreservesFP in lazy compilation mode.
+			calleeHints[fIdx].immediateFreeOps &^= calleePreservesFPHintMask
 			calleeHints[fIdx].inlineCallSites = prevSites
 			calleeHints[fIdx].directCallRefs = prevRefs
 			if prevLoopCall {
@@ -604,8 +608,8 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		}
 		intervalStorage := intervalRegionHintStorageEligible(lc.policy.EnabledOption(optIntervalRegionPins), len(lc.m.Code[fIdx].BodyBytes), nLocals, moduleEH)
 		scoreCount := nLocals
-		if nLocals > 64 && !intervalStorage {
-			scoreCount = 64
+		if nLocals > maxScoredLocals && !intervalStorage {
+			scoreCount = maxScoredLocals
 		}
 		if cap(localScoresBuf) < scoreCount {
 			localScoresBuf = make([]uint32, scoreCount)

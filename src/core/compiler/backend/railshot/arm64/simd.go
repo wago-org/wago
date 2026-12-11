@@ -163,7 +163,7 @@ func (f *fn) preloadV128Consts(code []byte) {
 	// Generic widening sequences can require seven simultaneous vector
 	// temporaries. Persistent float constants and pinned locals occupy the same
 	// physical pool, so narrow the cache before it removes that scratch floor.
-	if available := len(fpAllocRegs) - f.fpinnedLocalMask.count() - len(f.fconsts) - v128ConstTransientRegReserve; limit > available {
+	if available := len(fpAllocRegs) - f.fpinnedLocalMask.count() - f.freserved.count() - len(f.fconsts) - v128ConstTransientRegReserve; limit > available {
 		limit = available
 	}
 	if limit <= 0 {

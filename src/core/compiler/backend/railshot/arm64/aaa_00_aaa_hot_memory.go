@@ -378,11 +378,13 @@ func (f *fn) memAddrMode(off uint64, size int, aliasPinned bool, rangeExtent int
 	leaDisp := int32(size)
 	needAdd := int64(off32)+int64(size) > 0x7FFFFFFF && off32 != 0
 	canFoldUXTW := allowUXTW && f.opt(optUXTWAdd) && (guard || minimumAccess) && !needAdd
-	// Deferred-load borrows track local indices, so a global needs an owned
-	// address copy that remains valid if global.set overwrites its pinned value.
-	if aliasPinned && !needAdd && e.st.kind != stGlobReg {
-		ea, eaOwned = f.materializeRead(e) // a pinned local's reg is read in place
-		if !eaOwned {
+	// Borrowed pinned locals are tracked by local index; borrowed pinned globals
+	// (when upper32Zero or UXTW-folded) are consumed immediately by the caller
+	// rather than deferred across a later global.set.
+	canAliasGlobal := e.st.kind == stGlobReg && (upper32Zero || canFoldUXTW)
+	if aliasPinned && !needAdd && (e.st.kind != stGlobReg || canAliasGlobal) {
+		ea, eaOwned = f.materializeRead(e) // pinned local or global read in place
+		if !eaOwned && e.st.kind == stLocalReg {
 			borrow = e.st.index()
 		}
 	} else {
@@ -720,6 +722,22 @@ func (f *fn) memLoad(r *wasm.Reader, size int, signed, wide bool) error {
 			}
 		}
 	}
+	if !eaOwned && borrow < 0 {
+		// Borrowed pinned global: emit the load immediately so a subsequent
+		// global.set cannot invalidate the address, with zero reg-to-reg copy.
+		out := f.allocReg(maskOf(ea))
+		if uxtw {
+			f.a.LoadIdxUXTW(out, linMemReg, ea, disp, size, signed, wide)
+		} else {
+			f.a.LoadIdx(out, linMemReg, ea, disp, size, signed, wide)
+		}
+		value := f.pushReg(out, mtI32OrWide(wide))
+		if f.opt(optValueFacts) && !wide {
+			value.st.setValueFacts(factUpper32Zero)
+		}
+		f.stats.peep("global-base-direct-load")
+		return nil
+	}
 	// Defer the load: push a bounds-checked memory reference (the LDR is emitted
 	// when the value is materialized — arm64 has no memory operand to fold into,
 	// so unlike x86 there is no r/m consumer, but deferring still lets the consumer
@@ -745,6 +763,7 @@ func (f *fn) memLoad(r *wasm.Reader, size int, signed, wide bool) error {
 
 // memStore lowers a scalar store of `size` bytes.
 func (f *fn) memStore(r *wasm.Reader, size int) error {
+	f.clearMemLoadCache()
 	memoryIndex, off, err := f.readMemArg(r)
 	if err != nil {
 		return err

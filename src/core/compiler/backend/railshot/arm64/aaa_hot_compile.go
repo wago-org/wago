@@ -320,14 +320,19 @@ func (f *fn) prologue(localScores []uint32) {
 	// 12 bits, so we materialize the size in the backend scratch X16 — uniform for
 	// any frame size). See CONTRACT §4h option 1.
 	f.subRspAt = a.Len()
-	a.Movz64(X16, 0, 0)       // frame size lo 16 bits; patched after body
-	a.Movk64(X16, 0, 1)       // frame size hi 16 bits
-	a.SubSPReg(X16)           // SUB SP, SP, X16
+	if f.smallFrameSlot {
+		a.SubImm64(SP, SP, 0)
+	} else {
+		a.Movz64(X16, 0, 0) // frame size lo 16 bits; patched after body
+		a.Movk64(X16, 0, 1) // frame size hi 16 bits
+		a.SubSPReg(X16)     // SUB SP, SP, X16
+	}
 	a.MovReg64(linMemReg, X1) // linMem → linMemReg (pinned for the whole function)
 	if f.trapCellReg != regNone {
 		f.ld64(f.trapCellReg, linMemReg, -int32(offTrapCellPtr))
 	}
 	f.st64(SP, frResultsOff, X3) // results ptr (trap cell ptr lives in basedata)
+	f.emitCalleeSavePrologue()
 	if f.memSizeReg != regNone {
 		// Offset-0 entry: establish the module-wide memBytes cache. Direct wasm→wasm
 		// register-ABI calls skip this (the caller's value is valid by construction).
@@ -479,10 +484,15 @@ func (f *fn) epilogue() {
 		}
 		out += abiValSize(rt)
 	}
+	f.emitCalleeRestoreEpilogue()
 	f.addRspAt = a.Len()
-	a.Movz64(X16, 0, 0) // undo the frame; imm patched after body
-	a.Movk64(X16, 0, 1)
-	a.AddSPReg(X16)
+	if f.smallFrameSlot {
+		a.AddImm64(SP, SP, 0)
+	} else {
+		a.Movz64(X16, 0, 0) // undo the frame; imm patched after body
+		a.Movk64(X16, 0, 1)
+		a.AddSPReg(X16)
+	}
 	if f.makesCalls {
 		a.LdpPost(FP, LR, SP, 16) // restore FP/LR
 	}

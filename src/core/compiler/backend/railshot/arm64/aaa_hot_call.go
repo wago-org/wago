@@ -99,7 +99,10 @@ func (f *fn) callOp(r *wasm.Reader) error {
 	// so this is a pure operand-stack/local transform.
 	if !f.inlineTargets.empty() {
 		if t := f.inlineTargets.target(int(idx)); t != nil {
-			if _, ok := f.inlineBase[int(idx)]; ok && (!t.recursive() || f.inlineDepth < recursiveInlineDepth) && !(t.inlineInLoopIsRegressive() && f.inCallSiteLoop()) {
+			if _, ok := f.inlineBase[int(idx)]; ok && (!t.recursive() || f.inlineDepth < recursiveInlineDepth) && !(t.inlineInLoopIsRegressive() && f.inCallSiteLoop()) && (!t.usesExpandedBudget() || f.inlineExpandedBytes+len(t.body) <= inlineMaxCallerGrowthBytes) {
+				if t.usesExpandedBudget() {
+					f.inlineExpandedBytes += len(t.body)
+				}
 				f.consumeGCFrameCallsite()
 				return f.inlineCall(t, r)
 			}
@@ -327,9 +330,35 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 			deferred = append(deferred, deferredArg{target: intArgRegs[i], root: argRoots[i]})
 		}
 	}
+	var skipBelowMask uint64
+	var preservedBelow [8]storage
 	if p > 0 {
+		if !f.tracksGCFrameRoots() && f.ehTryDepth == 0 {
+			nBelow := d - p
+			if nBelow > len(preservedBelow) {
+				nBelow = len(preservedBelow)
+			}
+			for i := 0; i < nBelow; i++ {
+				br := f.s.node(allRoots[i])
+				if br.elemKind() != ekValue {
+					continue
+				}
+				if br.st.kind == stConst && br.st.typ != mtV128 {
+					skipBelowMask |= uint64(1) << uint(i)
+					preservedBelow[i] = br.st
+					continue
+				}
+				if br.st.kind == stLocalReg && br.st.typ != mtV128 && f.calleeSavedABI {
+					locIdx := int(br.st.aux)
+					if locIdx != resHint && locIdx < len(f.locals) && f.isCalleeSavedLocal(f.locals[locIdx]) {
+						skipBelowMask |= uint64(1) << uint(i)
+						preservedBelow[i] = br.st
+					}
+				}
+			}
+		}
 		f.stats.addCallFlush()
-		f.flushBelow(f.s.node(argRoots[0])) // operands below the args → canonical slots
+		f.flushBelowSkipping(f.s.node(argRoots[0]), skipBelowMask) // operands below the args → canonical slots
 	} else {
 		f.stats.addCallFlush()
 		f.flush()
@@ -340,7 +369,18 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	// resolve all aliases. Lazy reload on the next read — WARP's STACK_REG model.
 	if !preservesPins {
 		f.discardDeadTerminalCallLocals()
-		f.spillLocalsForCall()
+		if localIdx >= 0 && f.directCalleePreservesFP(localIdx) {
+			// Callee uses no V8..V31 registers (at most V0..V7 in integer NEON loops).
+			// Spill/invalidate only caller-saved GP pins and V0..V7; preserve V8..V31 FP pins.
+			gpClobbers := ^regMask(0)
+			if f.calleeSavedABI {
+				gpClobbers &^= f.calleeSavedGPMask
+			}
+			f.spillLocalsForClobbers(gpClobbers, regMask(0xff))
+			f.stats.peep("call-preserve-fp-pins")
+		} else {
+			f.spillLocalsForCall()
+		}
 	}
 
 	// Unpin the owned source registers, then resolve the parallel move into targets.
@@ -385,6 +425,15 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 
 	// Consume the args while preserving v128 slot widths and collector identity.
 	f.setDepthTypesWithGCRoots(belowTypes, belowGCRoots)
+	if skipBelowMask != 0 {
+		i := 0
+		for e := f.s.next(f.s.head); e != f.s.head && i < len(preservedBelow); e = f.s.next(e) {
+			if skipBelowMask&(uint64(1)<<uint(i)) != 0 {
+				e.st = preservedBelow[i]
+			}
+			i++
+		}
+	}
 
 	// No environment passing: linMemReg (linMem) is a whole-module invariant and the
 	// trap cell pointer lives in basedata — the callee inherits both (WARP model).
@@ -411,13 +460,26 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 		f.a.Blr(indirect)
 		returnOffset = uint32(f.a.Len())
 	}
+	f.clearFrameForward()
+	f.clearMemLoadCache()
 
 	// A pin-preserving callee leaves the caller state untouched, so its result can
-	// remain allocator-owned in X0. Calls that reload state still copy it out first
-	// because those reload sequences may use X0 as scratch.
+	// remain allocator-owned in X0. For direct internal calls in STACK_REG mode
+	// with no non-module pinned globals, no post-call reload runs either, so X0/X1
+	// can stay in place. (Indirect calls join a slow path that allocates via gpAlloc.)
+	noPostCallReload := preservesPins
+	if !noPostCallReload && localIdx >= 0 && f.usesCalls {
+		noPostCallReload = true
+		for g, state := range f.globalReg {
+			if globalRegValue(state) != regNone && !f.isModuleGlobal(g) {
+				noPostCallReload = false
+				break
+			}
+		}
+	}
 	resReg := regNone
 	if rN == 1 && resHint < 0 {
-		if preservesPins {
+		if noPostCallReload && !f.pinned.has(X0) && !f.pinnedLocalMask.has(X0) && !f.reserved.has(X0) && f.regUser[X0] == nilNodeID {
 			resReg = X0
 			f.stats.peep("call-result-x0")
 		} else {
@@ -428,7 +490,10 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	}
 	var pairRes [2]Reg
 	if rN == 2 && isIntValType(ft.Results[0]) {
-		if preservesPins {
+		if noPostCallReload && !f.pinned.has(X0) && !f.pinned.has(X1) &&
+			!f.pinnedLocalMask.has(X0) && !f.pinnedLocalMask.has(X1) &&
+			!f.reserved.has(X0) && !f.reserved.has(X1) &&
+			f.regUser[X0] == nilNodeID && f.regUser[X1] == nilNodeID {
 			pairRes = [2]Reg{X0, X1}
 		} else {
 			pairRes[0] = f.allocReg(maskOf(X0, X1))
@@ -516,15 +581,31 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 // directCalleePreservesPins returns the module-precomputed leaf classification
 // for one direct target. This is compile-time only; execution stays a plain BL.
 func (f *fn) directCalleePreservesPins(localIdx int) bool {
-	// A catch needs current local homes. The leaf proof also reserves only GP
-	// pins: even an integer-signature leaf may use FP or SIMD scratch registers.
-	if f.ehTryDepth != 0 || f.fpinnedLocalMask != 0 {
+	if f.ehTryDepth != 0 {
 		return false
 	}
 	if localIdx < 0 || localIdx >= len(f.calleeHints) {
 		return false
 	}
-	return f.calleeHints[localIdx].flags.has(hintPreservesCallerPins)
+	if !f.calleeHints[localIdx].flags.has(hintPreservesCallerPins) {
+		return false
+	}
+	if f.fpinnedLocalMask == 0 {
+		return true
+	}
+	return f.fpinnedLocalMask&regMask(0xff) == 0 && f.calleeHints[localIdx].preservesFP()
+}
+
+// directCalleePreservesFP reports whether calling localIdx preserves V8..V31
+// (no FP/SIMD ops in the callee or its transitive direct callees).
+func (f *fn) directCalleePreservesFP(localIdx int) bool {
+	if f.ehTryDepth != 0 || f.fpinnedLocalMask == 0 {
+		return false
+	}
+	if localIdx < 0 || localIdx >= len(f.calleeHints) {
+		return false
+	}
+	return f.calleeHints[localIdx].preservesFP()
 }
 
 // immutableTableTypeKeyBits returns the shortest little-endian key prefix that
@@ -643,8 +724,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	f.trapIf(condAE, trapIndirectOOB) // idx >= length → cold stub
 
 	// 64-bit pointer arithmetic: entry address = tbl + idx*32 (TableEntryBytes).
-	f.a.LslImm64(idxReg, idxReg, 5) // idx *= 32
-	f.a.Add64(idxReg, idxReg, tbl)  // idx += tbl
+	f.a.AddShifted(idxReg, tbl, idxReg, 5, false) // idx = tbl + (idx << 5)
 	f.pinned = f.pinned.remove(tbl)
 	f.release(tbl)
 
@@ -675,17 +755,21 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	// testing the internal-entry tag, emitting the wrapper/cross-instance path, and
 	// reconciling two compiler states. The ordinary OOB/null/type checks above are
 	// still required and deliberately remain on this hot path.
-	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.monomorphicTarget >= 0 && sigFitsRegABI(ft) && sigIsIntOnly(ft) {
+	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.monomorphicTarget >= 0 && sigFitsRegABI(ft) {
 		f.pinned = f.pinned.remove(idxReg)
 		f.release(idxReg)
 		f.pinned = f.pinned.remove(code)
 		f.release(code)
 		f.stats.peep("monomorphic-call-indirect")
-		preservesPins := f.directCalleePreservesPins(f.monomorphicTarget)
-		if recordRoots {
-			preservesPins = false
+		if sigIsIntOnly(ft) {
+			preservesPins := f.directCalleePreservesPins(f.monomorphicTarget)
+			if recordRoots {
+				preservesPins = false
+			}
+			f.emitRegisterCall(f.monomorphicTarget, ft, -1, preservesPins)
+		} else {
+			f.emitMixedRegisterCallVia(f.monomorphicTarget, regNone, ft)
 		}
-		f.emitRegisterCall(f.monomorphicTarget, ft, -1, preservesPins)
 		if recordRoots {
 			if len(f.relocs) != relocBase+1 {
 				f.gcFrameRoots.Exact = false
@@ -701,7 +785,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	// once on the cold-failure branches and call the selected internal entry
 	// directly through the register ABI. This is the polymorphic counterpart of
 	// the monomorphic direct-call specialization above.
-	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.m.ImportedFuncCount() == 0 && len(ft.Results) <= 2 && sigFitsRegABI(ft) && sigIsIntOnly(ft) {
+	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.m.ImportedFuncCount() == 0 && len(ft.Results) <= 2 && sigFitsRegABI(ft) {
 		home := f.allocReg(maskOf(idxReg, code))
 		f.ld64(home, idxReg, 24)
 		expected := f.allocReg(maskOf(idxReg, code, home))
@@ -720,11 +804,16 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		f.stats.peep("internal-call-indirect-context-elide")
 		f.stats.peep("immutable-local-indirect-descriptor-elide")
 		f.stats.peep("immutable-local-call-indirect")
-		preservesPins := f.ehTryDepth == 0 && f.fpinnedLocalMask == 0 && immutablePreparedTableTypePreservesPins(f.m, f.immutablePreparedTargets, f.calleeHints, typeIdx)
-		if preservesPins {
-			f.stats.peep("immutable-local-call-preserve-pins")
+		var returnOffset uint32
+		if sigIsIntOnly(ft) {
+			preservesPins := f.ehTryDepth == 0 && f.fpinnedLocalMask == 0 && immutablePreparedTableTypePreservesPins(f.m, f.immutablePreparedTargets, f.calleeHints, typeIdx)
+			if preservesPins {
+				f.stats.peep("immutable-local-call-preserve-pins")
+			}
+			returnOffset = f.emitRegisterCallVia(ft, -1, preservesPins, -1, code)
+		} else {
+			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
 		}
-		returnOffset := f.emitRegisterCallVia(ft, -1, preservesPins, -1, code)
 		if recordRoots {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
 		}
@@ -739,18 +828,10 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	// therefore have valid local descriptors. Keep the entry cursor until the
 	// wrapper arm needs that descriptor, while retaining the runtime ABI tag fork.
 	localDescriptors := tableIdx == 0 && f.immutableLocalTable && f.immutableTableTyped && f.immutableTableType == canon && f.m.ImportedFuncCount() == 0
-	targetContext := idxReg
-	if !localDescriptors {
-		targetContext = f.allocReg(maskOf(idxReg, code, home))
-		f.ld64(targetContext, idxReg, 32) // canonical descriptor pointer
-		f.trapIfZero(targetContext, true, true, trapIndirectOOB)
-		f.pinned = f.pinned.remove(idxReg)
-		f.release(idxReg)
-	}
-	if sigFitsRegABI(ft) && sigIsIntOnly(ft) || sigFitsReferenceResultRegABI(ft) {
+	if f.opt(optRegABI) && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft)) {
 		// Flush once, then emit both guarded paths from the same canonical stack
-		// state. The compiler state for locals is restored before producing the
-		// wrapper path; at run time only one branch executes.
+		// state. Keep targetContext loading and tag stripping exclusively in the
+		// cold wrapper arm so same-instance regABI calls take the leanest path.
 		roots := f.rootsBottomToTop()
 		types := make([]machineType, len(roots))
 		gcRoots := f.gcRootFlags(roots)
@@ -761,48 +842,55 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 				types[i] = root.st.typ
 			}
 		}
-		f.pinned = f.pinned.add(code).add(home).add(targetContext)
+		f.pinned = f.pinned.add(code).add(home).add(idxReg)
 		f.flush()
 		savedLocals := append([]localDef(nil), f.locals...)
-		kind := f.descriptorEntryKind(home, maskOf(code, home, targetContext))
-		f.cmpImm(kind, uint32(abi.FuncRefInternalTagValue), true)
-		wrapper := f.a.Bcond(condNE)
-		// Internal entries inherit the active instance context. Resolve the
-		// descriptor's context only in the wrapper arm, where it is needed.
+		// FuncRefInternalHomeTag is bit 63 (sign bit): home < 0 iff internal regABI.
+		f.a.CmpImm64(home, 0)
+		wrapper := f.a.Bcond(condGE)
 		f.stats.peep("internal-call-indirect-context-elide")
 		if localDescriptors {
 			f.stats.peep("immutable-local-indirect-descriptor-elide")
 		}
-		f.stripDescriptorHomeTags(home)
-		f.pinned = f.pinned.remove(home)
+		f.pinned = f.pinned.remove(home).remove(idxReg)
 		var returnOffset uint32
-		if sigFitsReferenceResultRegABI(ft) {
-			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
-		} else {
+		if sigIsIntOnly(ft) {
 			returnOffset = f.emitRegisterCallVia(ft, -1, false, -1, code)
+		} else {
+			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
 		}
 		if recordRoots {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
 		}
+		f.pinned = f.pinned.remove(code)
 		done := f.a.Branch()
 		f.patchBranch19(wrapper, f.a.Len())
 		f.locals = savedLocals
 		f.setDepthTypesWithGCRoots(types, gcRoots)
-		if localDescriptors {
-			f.ld64(targetContext, targetContext, 32)
-			f.trapIfZero(targetContext, true, true, trapIndirectOOB)
-		}
+		f.pinned = f.pinned.add(code).add(home).add(idxReg)
+		targetContext := idxReg
+		f.ld64(targetContext, targetContext, 32)
+		f.trapIfZero(targetContext, true, true, trapIndirectOOB)
 		f.ld64(targetContext, targetContext, runtime.FuncRefContextOffset)
 		f.trapIfZero(targetContext, true, true, trapIndirectOOB)
 		f.st64(linMemReg, -int32(offSpillRegion), code)
 		f.pinned = f.pinned.remove(code)
 		f.release(code)
+		kind := f.descriptorEntryKind(home, maskOf(home, targetContext))
 		f.stripDescriptorHomeTags(home)
 		f.validateWrapperDescriptor(kind, home)
 		f.release(kind)
 		f.emitIndirectCallHomeAware(ft, home, targetContext, rootOffsets, recordRoots)
 		f.patchBranch26(done, f.a.Len())
 		return nil
+	}
+	targetContext := idxReg
+	if !localDescriptors {
+		targetContext = f.allocReg(maskOf(idxReg, code, home))
+		f.ld64(targetContext, idxReg, 32) // canonical descriptor pointer
+		f.trapIfZero(targetContext, true, true, trapIndirectOOB)
+		f.pinned = f.pinned.remove(idxReg)
+		f.release(idxReg)
 	}
 
 	// This signature always uses the wrapper entry and its descriptor context.
@@ -985,7 +1073,7 @@ func (f *fn) wrapperResultsFitRegisters(results []wasm.ValType) bool {
 			gpAvail++
 		}
 	}
-	fpBlock := f.fpinnedLocalMask.union(f.fconstMask())
+	fpBlock := f.fpinnedLocalMask.union(f.freserved).union(f.fconstMask())
 	fpAvail := 0
 	for _, r := range fpAllocRegs {
 		if !fpBlock.has(r) {

@@ -43,13 +43,16 @@ const (
 	lsConstZero                 // declared local's initial zero, not materialized yet
 )
 
-// packedLocStateCapacity matches the maximum local index (0..255) that
-// assignPinnedLocals may pin via wideReuseScore.
-const packedLocStateCapacity = 256
+// packedLocStateCapacity bounds the number of simultaneously pinned locals
+// (GP + FP/V) tracked in packedLocStates via compact pinSlot indices.
+const packedLocStateCapacity = 64
 
-// packedLocStates stores up to packedLocStateCapacity local states in two bits
-// each. Presence is separate because a valid snapshot can contain only lsReg,
-// encoded as zero. Raw entry and exception snapshots retain all four local states.
+const unpinnedSlot = uint8(0xff)
+
+// packedLocStates stores up to packedLocStateCapacity pinned-local states in
+// two bits each, indexed by localDef.pinSlot (not raw Wasm local index).
+// Presence is separate because a valid snapshot can contain only lsReg,
+// encoded as zero. Raw entry and exception snapshots retain all four states.
 type packedLocStates struct {
 	states  [packedLocStateCapacity / 32]uint64
 	present bool
@@ -61,13 +64,12 @@ var implicitEntryRegisterMergeEnabled = true
 
 var registerMergeLoopLimitEnabled = true
 
-type localStateSnapshot [64]locState
-
 type localDef struct {
 	facts   valueFacts
 	reg     Reg
 	isFloat bool
 	state   locState
+	pinSlot uint8
 }
 
 func zeroStorage(typ machineType) storage {

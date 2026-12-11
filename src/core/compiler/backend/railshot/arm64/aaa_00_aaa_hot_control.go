@@ -11,6 +11,7 @@ package arm64
 
 import (
 	"fmt"
+	"math/bits"
 	"slices"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
@@ -735,10 +736,32 @@ func (f *fn) convergeBranchLocals(fr *ctrlFrame) {
 	f.convergeFrameBranchState(fr)
 }
 
-// Blocks inherit the nearest loop. Only leaving a loop requires searching for
-// its parent, rather than searching the entire control stack at every block.
+func (f *fn) convergeBrTableCaseLocals(fr *ctrlFrame) {
+	f.publishTemporaryLoopExit(fr)
+	if fr.kind == cfFunc || f.frameLocalsDie(fr) {
+		return
+	}
+	if callFreeLoopRegionEnabled && (fr.has(ctrlLoopCallFree) || fr.has(ctrlCallFreeRegion)) {
+		return
+	}
+	state := f.frameBranchState(fr)
+	registerTarget := fr.kind != cfLoop && !f.moduleEH
+	f.convergeEdgeToWithDead(&state, 0, 0, registerTarget, nil)
+	f.setFrameBranchState(fr, state)
+}
+
+// Blocks inherit the nearest loop or enclosing call-free region. Only leaving a
+// loop requires searching for its parent, rather than searching the entire
+// control stack at every block.
 func (f *fn) inCallFreeLoop() bool {
 	return f.innermostLoop != 0 && f.ctrl[f.innermostLoop-1].has(ctrlLoopCallFree)
+}
+
+func (f *fn) inCallFreeRegion() bool {
+	if f.inCallFreeLoop() {
+		return true
+	}
+	return len(f.ctrl) > 0 && f.ctrl[len(f.ctrl)-1].has(ctrlCallFreeRegion)
 }
 
 func (f *fn) popCtrl() {
@@ -769,10 +792,22 @@ func (f *fn) callFreeLoopExit(fi int) bool {
 	if !f.opt(optCallFreeLoopColdExit) {
 		return false
 	}
+	if fi < 0 || fi >= len(f.ctrl) {
+		return false
+	}
 	for i := len(f.ctrl) - 1; i > fi; i-- {
 		if f.ctrl[i].kind == cfLoop && f.ctrl[i].has(ctrlLoopCallFree) {
 			return true
 		}
+		if f.ctrl[i].has(ctrlCallFreeRegion) {
+			return true
+		}
+	}
+	// A forward br_if inside any loop (targeting a block/if inside or outside
+	// the loop) should flush dirty pinned locals on its cold taken edge, never
+	// on the hot fall-through path.
+	if f.ctrl[fi].kind != cfLoop && f.innermostLoop != 0 {
+		return true
 	}
 	return false
 }
@@ -963,14 +998,16 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 	// through, else, br/br_if/br_table, and an if's cond-false passthrough) instead
 	// of a frame slot. Excludes loops (params, back-edge) and multi-value.
 	fr.set(ctrlRegMerge1, f.regMerge && (kind == cfBlock || kind == cfIf) && rN == 1 && res0 != mtNone && res0 != mtV128)
-	fr.set(ctrlCallFreeRegion, callFreeLoopRegionEnabled && kind != cfLoop && f.inCallFreeLoop())
+	fr.set(ctrlCallFreeRegion, callFreeLoopRegionEnabled && kind != cfLoop && f.inCallFreeRegion())
 	fr.set(ctrlAcyclicLocalMerge, kind != cfLoop && f.innermostLoop == 0)
-	// A bounded block wrapping a call-free loop can retain the same register
-	// invariant through its exit. Establish every pin before the region so a
-	// preceding call cannot leave a stale register marked live at the merge.
-	if callFreeLoopRegionEnabled && kind == cfBlock && !f.unreachable && pN == 0 && rN == 0 &&
-		f.usesCalls && !f.moduleEH && len(f.customInstructions) == 0 && f.nLocals <= 64 && r.BytesLeft() <= 4096 {
-		if next, ok := r.Peek(); ok && next == 0x03 {
+	// A bounded block wrapping a call-free loop (or a call-free block inside a
+	// function with loops) can retain the same register invariant through its
+	// exit. Establish every pin before the region so a preceding call cannot
+	// leave a stale register marked live at the merge.
+	if callFreeLoopRegionEnabled && kind == cfBlock && !fr.has(ctrlCallFreeRegion) && !f.unreachable && pN == 0 && rN == 0 &&
+		f.usesCalls && !f.moduleEH && len(f.customInstructions) == 0 && f.pinSlotMask != 0 && r.BytesLeft() <= 4096 {
+		next, ok := r.Peek()
+		if ok && (next == 0x03 || (f.hasLoop && r.BytesLeft() <= 1024)) {
 			var modified [64]uint16
 			sets, hasCall := scanLoopSetLocals(r, f.classifier, modified[:0], nil)
 			if sets != nil && !hasCall {
@@ -1116,10 +1153,11 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				// With no call in the body, every backedge preserves that state.
 				f.prepareCallFreeLoopEntry()
 			} else {
-				// Calling loops converge eagerly (all lsStackReg), hoisting any
-				// post-call reload out of the body.
-				f.reconcileLocals()
-				f.convergeFrameBranchState(&fr) // records the all-lsStackReg target
+				// Calling loops keep callee-saved pins in registers (lsReg) and
+				// demote caller-saved pins to lsMem so backedges never reload
+				// unused or call-clobbered caller-saved locals on every iteration.
+				f.prepareCallingLoopEntry()
+				f.convergeFrameBranchState(&fr)
 			}
 		}
 		f.flush()
@@ -1329,12 +1367,11 @@ func (f *fn) opEnd(r *wasm.Reader) error {
 		deadGP, deadFP := f.planForwardMergeDeadLocals(r, branchState, entryState)
 		needLocals := false
 		if f.usesCalls && !branchState.empty() && !entryState.empty() {
-			for x := 0; x < f.nLocals; x++ {
-				reg, isFloat, ok := f.pinReg(x)
-				if !ok {
-					continue
-				}
-				target, source := branchState.get(x), entryState.get(x)
+			for m := f.pinSlotMask; m != 0; m &= m - 1 {
+				slot := bits.TrailingZeros64(m)
+				x := int(f.pinnedLocals[slot])
+				d := f.locals[x]
+				target, source := branchState.get(slot), entryState.get(slot)
 				if source == lsReg && target != lsReg {
 					needLocals = true
 					break
@@ -1342,9 +1379,9 @@ func (f *fn) opEnd(r *wasm.Reader) error {
 				if (target != lsStackReg && target != lsReg) || source != lsMem {
 					continue
 				}
-				dead := deadGP.has(reg)
-				if isFloat {
-					dead = deadFP.has(reg)
+				dead := deadGP.has(d.reg)
+				if d.isFloat {
+					dead = deadFP.has(d.reg)
 				}
 				if !dead {
 					needLocals = true
@@ -1421,8 +1458,10 @@ func (f *fn) opEnd(r *wasm.Reader) error {
 	if endReachable {
 		if fr.kind != cfLoop {
 			if fr.isColdTupleLoopExit() {
-				for x := range f.locals {
-					f.locals[x].state = entryState.get(x)
+				for m := f.pinSlotMask; m != 0; m &= m - 1 {
+					slot := bits.TrailingZeros64(m)
+					x := int(f.pinnedLocals[slot])
+					f.locals[x].state = entryState.get(slot)
 				}
 			} else if fr.has(ctrlCallFreeRegion) {
 				f.markPinnedLocalsDirty()
@@ -1569,7 +1608,7 @@ func (f *fn) opBrWithArithmeticFlags(r *wasm.Reader, conditional bool, arithmeti
 	fr := &f.ctrl[fi]
 	reconcileMark := f.a.Len()
 	canDefer := f.callFreeLoopExit(fi)
-	var saved localStateSnapshot
+	var saved packedLocStates
 	if canDefer {
 		saved, canDefer = f.snapshotLocalStates()
 	}

@@ -10,14 +10,15 @@
 package arm64
 
 import (
+	"math/bits"
+
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 	var plan loopLocalLease
-	classic := f.nLocals > 64 && f.pinnedLocalMask == 0 && f.fpinnedLocalMask == 0 && len(f.intervalLast) == 0
-	temporary := temporaryLoopLeaseEnabled && f.usesCalls && f.nLocals <= 64 && len(f.locals) == f.nLocals && f.intervalActive == 0 && f.depth() == 0
-	if !loopLocalLeaseEnabled || !callFreeLoopRegionEnabled || (!classic && !temporary) || f.loopLocalLease.depth != 0 ||
+	if !loopLocalLeaseEnabled || !temporaryLoopLeaseEnabled || !callFreeLoopRegionEnabled ||
+		len(f.locals) != f.nLocals || f.intervalActive != 0 || f.depth() != 0 || f.loopLocalLease.depth != 0 ||
 		f.pureReduce != nil || f.dotLoop != nil || f.byteReduceLoop != nil ||
 		f.loopInterruptible() || f.threadedMemory0 || f.moduleEH || f.preserveCallerPins ||
 		len(f.gcTypeLayouts) != 0 || f.gcFrameRoots != nil || len(f.customInstructions) != 0 ||
@@ -25,19 +26,21 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 		f.loopLocalLeaseWork >= loopLocalLeaseWorkLimit {
 		return plan, false
 	}
-	plan.temporary = temporary && !classic
-	var cells [16]struct {
-		local uint16
-		refs  uint16
+	plan.temporary = true
+	var cells [32]struct {
+		local   uint16
+		refs    uint16
+		isFloat bool
 	}
 	var lowSlots [64]uint8 // cell index plus one; zero is absent
 	count := 0
 	depth := 0
 	structured := false
+	hasBackedge := false
 	peek := *r
 	start := peek.Offset()
 	var imm wasm.InstructionImmediate
-	for n := 0; n < 128 && peek.Offset()-start < 512; n++ {
+	for n := 0; n < 1024 && peek.Offset()-start < 4096; n++ {
 		if f.loopLocalLeaseWork >= loopLocalLeaseWorkLimit {
 			return plan, false
 		}
@@ -46,37 +49,21 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 		if err != nil {
 			return plan, false
 		}
-		// A final conditional self-backedge closes the candidate. Temporary
-		// leases may also publish homes on conditional exits to the parent.
-		// Source validation supplies the empty stack at this void loop's end.
-		if op == 0x0d {
-			label, err := peek.U32()
-			if err != nil {
-				return plan, false
-			}
-			if depth != 0 {
-				continue
-			}
-			if plan.temporary && label == 1 {
-				// The immediate enclosing void target gets current homes on its
-				// taken edge. The existing cold-edge path preserves hot residency.
-				if len(f.ctrl) == 0 || f.ctrl[len(f.ctrl)-1].branchArity() != 0 {
-					return plan, false
-				}
-				continue
-			}
-			end, endErr := peek.Byte()
-			if endErr != nil || label != 0 || end != 0x0b || peek.Offset()-start > 512 {
+		// Closing `end` of the loop body: finalize candidate selection if the
+		// loop actually has a backedge and at least one hot unpinned local.
+		if op == 0x0b && depth == 0 {
+			if !hasBackedge {
 				return plan, false
 			}
 			minimumRefs := uint16(2)
 			if structured {
 				minimumRefs = 3
 			}
-			for slot := 0; slot < len(plan.local); slot++ {
+			gpCount := 0
+			for gpCount < maxLoopLeaseGP {
 				best := -1
 				for i := 0; i < count; i++ {
-					if plan.temporary && f.locals[cells[i].local].reg != regNone {
+					if cells[i].isFloat || f.locals[cells[i].local].reg != regNone {
 						continue
 					}
 					if cells[i].refs >= minimumRefs && (best < 0 || cells[i].refs > cells[best].refs) {
@@ -87,62 +74,103 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 					break
 				}
 				plan.local[plan.count] = cells[best].local
+				plan.isFloat[plan.count] = false
 				plan.count++
+				gpCount++
+				cells[best].refs = 0
+			}
+			fpCount := 0
+			for fpCount < maxLoopLeaseFP {
+				best := -1
+				for i := 0; i < count; i++ {
+					if !cells[i].isFloat || f.locals[cells[i].local].reg != regNone {
+						continue
+					}
+					if cells[i].refs >= minimumRefs && (best < 0 || cells[i].refs > cells[best].refs) {
+						best = i
+					}
+				}
+				if best < 0 {
+					break
+				}
+				plan.local[plan.count] = cells[best].local
+				plan.isFloat[plan.count] = true
+				plan.count++
+				fpCount++
 				cells[best].refs = 0
 			}
 			return plan, plan.count != 0
 		}
-		// Structured, call-free control does not invalidate a temporary lease.
-		// Track nesting so only the outer loop latch closes this candidate; inner
-		// branches continue to use the same local-to-register mapping.
+		// Structured, call-free control does not invalidate a lease.
+		// Track nesting so only the outer loop `end` closes this candidate; inner
+		// branches continue to use the same local-to-register mapping and exits
+		// publish homes via publishTemporaryLoopExit.
 		switch op {
 		case 0x02, 0x03, 0x04: // block, loop, if
-			if !plan.temporary {
-				return plan, false
-			}
 			structured = true
-			// The module is already validated. Only advance over the signed
-			// block-type LEB; the planner does not need its decoded signature.
 			if _, err := peek.I64(); err != nil {
 				return plan, false
 			}
 			depth++
 			continue
 		case 0x05: // else
-			if !plan.temporary || depth == 0 {
+			if depth == 0 {
 				return plan, false
 			}
 			continue
-		case 0x0b: // nested end; the outer end is consumed with its latch above
-			if !plan.temporary || depth == 0 {
-				return plan, false
-			}
+		case 0x0b: // nested end
 			depth--
 			continue
-		case 0x0c: // br
-			if _, err := peek.U32(); err != nil || !plan.temporary || depth == 0 {
+		case 0x0c, 0x0d: // br, br_if
+			label, err := peek.U32()
+			if err != nil {
 				return plan, false
+			}
+			if int(label) == depth {
+				hasBackedge = true
+			}
+			continue
+		case 0x0e: // br_table
+			structured = true
+			cnt, err := peek.U32()
+			if err != nil || cnt > 256 {
+				return plan, false
+			}
+			for j := uint32(0); j <= cnt; j++ {
+				label, err := peek.U32()
+				if err != nil {
+					return plan, false
+				}
+				if int(label) == depth {
+					hasBackedge = true
+				}
 			}
 			continue
 		}
-		// These admitted operations have no immediates and neither access
-		// memory nor name locals. The full classifier is unnecessary here.
-		if op == 0x01 || op == 0x1a || op == 0x1b || op >= 0x45 && op <= 0x5a ||
-			op >= 0x67 && op <= 0x8a || op == 0xa7 || op == 0xac || op == 0xad || op >= 0xc0 && op <= 0xc4 {
+		// Admitted zero-immediate scalar integer & float operations.
+		if op == 0x00 || op == 0x01 || op == 0x0f || op == 0x1a || op == 0x1b ||
+			op >= 0x45 && op <= 0xbf ||
+			op >= 0xc0 && op <= 0xc4 {
 			continue
 		}
 		var x uint32
 		switch {
 		case op >= 0x20 && op <= 0x22:
 			x, err = peek.U32()
+		case op == 0x23 || op == 0x24: // global.get, global.set
+			_, err = peek.U32()
+		case op == 0x3f: // memory.size
+			_, err = peek.U32()
 		case op == 0x41:
 			_, err = peek.I32()
 		case op == 0x42:
 			_, err = peek.I64()
-		case op == 0x28 || op == 0x29 || op >= 0x2c && op <= 0x37 || op >= 0x3a && op <= 0x3e:
+		case op == 0x43:
+			_, err = peek.Bytes(4)
+		case op == 0x44:
+			_, err = peek.Bytes(8)
+		case op >= 0x28 && op <= 0x3e:
 			if align, ok := peek.Peek(); ok && align < 64 {
-				// An implicit index always selects memory zero. The shared
-				// skipper still handles its 32- or 64-bit offset correctly.
 				err = f.classifier.SkipScalarMemoryImmediate(&peek)
 			} else {
 				err = f.classifier.ClassifyInto(&peek, op, &imm)
@@ -157,8 +185,16 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 			return plan, false
 		}
 		if op >= 0x20 && op <= 0x22 {
-			if uint64(x) >= uint64(len(f.localType)) || x > 65535 || (f.localType[x] != mtI32 && f.localType[x] != mtI64) {
+			if uint64(x) >= uint64(len(f.localType)) || x > 65535 {
 				return plan, false
+			}
+			typ := f.localType[x]
+			isFloat := typ == mtF32 || typ == mtF64
+			if !isFloat && typ != mtI32 && typ != mtI64 {
+				return plan, false
+			}
+			if f.locals[x].reg != regNone {
+				continue
 			}
 			i := count
 			if x < uint32(len(lowSlots)) {
@@ -173,9 +209,10 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 			}
 			if i == count {
 				if count == len(cells) {
-					return plan, false
+					continue
 				}
 				cells[i].local = uint16(x)
+				cells[i].isFloat = isFloat
 				if x < uint32(len(lowSlots)) {
 					lowSlots[x] = uint8(i + 1)
 				}
@@ -197,58 +234,119 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 	}
 	// Reserve through the existing allocator masks; never displace a live
 	// operand, immutable constant, memory base, global, or other reservation.
-	n := 0
-	registers := [...]Reg{X19, X20, X21, X22, X9, X10, X11, X12, X13, X14, X15}
-	limit := 4
-	if plan.temporary {
-		limit = len(registers)
-		free := 0
-		for _, r := range gpAlloc {
-			if !f.pinned.has(r) && !f.reserved.has(r) && !f.pinnedLocalMask.has(r) && f.regUser[r] == nilNodeID {
-				free++
-			}
-		}
-		if free <= 7 {
-			return
-		}
-		if int(plan.count) > free-7 {
-			plan.count = uint8(free - 7)
+	gpRegs := [...]Reg{X19, X20, X21, X22, X23, X24, X25, X27, X8, X10, X11, X12, X13, X14, X15, X2, X3, X4, X5, X6, X7}
+	fpRegs := [...]Reg{31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 14, 13, 12, 11, 10, 9, 8}
+
+	freeGP := 0
+	for _, r := range gpAlloc {
+		if !f.pinned.has(r) && !f.reserved.has(r) && !f.pinnedLocalMask.has(r) && f.regUser[r] == nilNodeID {
+			freeGP++
 		}
 	}
-	for _, reg := range registers[:limit] {
-		if f.pinned.has(reg) || f.reserved.has(reg) || f.pinnedLocalMask.has(reg) || f.regUser[reg] != nilNodeID {
-			continue
-		}
-		plan.reg[n] = reg
-		n++
-		if n == int(plan.count) {
-			break
+	gpBudget := 0
+	if freeGP > 6 {
+		gpBudget = freeGP - 6
+		if gpBudget > maxLoopLeaseGP {
+			gpBudget = maxLoopLeaseGP
 		}
 	}
-	if n == 0 {
+
+	fpBlocked := f.fpinned.union(f.fpinnedLocalMask).union(f.freserved).union(f.fconstMask())
+	freeFP := 0
+	for _, r := range fpAllocRegs {
+		if !fpBlocked.has(r) && f.fregUser[r] == nilNodeID {
+			freeFP++
+		}
+	}
+	fpBudget := 0
+	if freeFP > 6 {
+		fpBudget = freeFP - 6
+		if fpBudget > maxLoopLeaseFP {
+			fpBudget = maxLoopLeaseFP
+		}
+	}
+
+	slotBudget := packedLocStateCapacity - bits.OnesCount64(f.pinSlotMask)
+	if slotBudget <= 0 {
 		return
 	}
-	plan.count = uint8(n)
+
+	gpIdx := 0
+	fpIdx := 0
+	out := 0
+	for i := 0; i < int(plan.count) && out < slotBudget; i++ {
+		if plan.isFloat[i] {
+			if fpBudget <= 0 {
+				continue
+			}
+			var reg Reg = regNone
+			for gpOrFp := fpIdx; gpOrFp < len(fpRegs); gpOrFp++ {
+				cand := fpRegs[gpOrFp]
+				if cand == mergeFReg && f.regMerge {
+					continue
+				}
+				if fpBlocked.has(cand) || f.fregUser[cand] != nilNodeID {
+					continue
+				}
+				reg = cand
+				fpIdx = gpOrFp + 1
+				break
+			}
+			if reg == regNone {
+				continue
+			}
+			fpBlocked = fpBlocked.add(reg)
+			fpBudget--
+			plan.local[out] = plan.local[i]
+			plan.reg[out] = reg
+			plan.isFloat[out] = true
+			out++
+		} else {
+			if gpBudget <= 0 {
+				continue
+			}
+			var reg Reg = regNone
+			for k := gpIdx; k < len(gpRegs); k++ {
+				cand := gpRegs[k]
+				if cand == mergeReg && f.regMerge {
+					continue
+				}
+				if f.pinned.has(cand) || f.reserved.has(cand) || f.pinnedLocalMask.has(cand) || f.regUser[cand] != nilNodeID {
+					continue
+				}
+				reg = cand
+				gpIdx = k + 1
+				break
+			}
+			if reg == regNone {
+				continue
+			}
+			gpBudget--
+			plan.local[out] = plan.local[i]
+			plan.reg[out] = reg
+			plan.isFloat[out] = false
+			out++
+		}
+	}
+	if out == 0 {
+		return
+	}
+	plan.count = uint8(out)
 	plan.depth = uint32(len(f.ctrl) + 1)
-	for i := 0; i < n; i++ {
-		x, reg := int(plan.local[i]), plan.reg[i]
+	for i := 0; i < out; i++ {
+		x, reg, isFloat := int(plan.local[i]), plan.reg[i], plan.isFloat[i]
 		zero := f.locals[x].state == lsConstZero
-		f.locals[x].reg = reg
-		f.pinnedLocalMask = f.pinnedLocalMask.add(reg)
+		f.setLocalPin(x, reg, isFloat)
 		if zero {
 			f.materializeZeroLocal(x, false)
 		} else {
-			f.loadLocalReg(x, reg, false)
+			f.loadLocalReg(x, reg, isFloat)
 		}
 		f.locals[x].state = lsReg
 	}
 	f.loopLocalLease = plan
 	fr.set(ctrlLoopCallFree, true)
-	if plan.temporary {
-		f.stats.peep("temporary-loop-local-lease")
-	} else {
-		f.stats.peep("loop-local-lease")
-	}
+	f.stats.peep("temporary-loop-local-lease")
 }
 
 func (f *fn) finishLoopLocalLease(depth int) {
@@ -259,11 +357,12 @@ func (f *fn) finishLoopLocalLease(depth int) {
 	// opEnd has flushed pending roots on normal fallthrough. Early taken
 	// exits already published these homes through branch convergence.
 	for i := 0; i < int(plan.count); i++ {
-		x, reg := int(plan.local[i]), plan.reg[i]
-		f.storeLocalReg(x, reg, false)
-		f.locals[x].reg = regNone
+		x, reg, isFloat := int(plan.local[i]), plan.reg[i], plan.isFloat[i]
+		if !f.unreachable {
+			f.storeLocalReg(x, reg, isFloat)
+		}
+		f.clearLocalPin(x)
 		f.locals[x].state = lsMem
-		f.pinnedLocalMask = f.pinnedLocalMask.remove(reg)
 	}
 	f.loopLocalLease = loopLocalLease{}
 }
@@ -286,7 +385,7 @@ func (f *fn) publishTemporaryLoopExit(fr *ctrlFrame) {
 	}
 	for i := 0; i < int(p.count); i++ {
 		x := int(p.local[i])
-		f.storeLocalReg(x, p.reg[i], false)
+		f.storeLocalReg(x, p.reg[i], p.isFloat[i])
 		// Both locations now hold the source value. Ordinary convergence can
 		// reuse this publication; a cold edge restores the hot state snapshot.
 		f.locals[x].state = lsStackReg

@@ -63,7 +63,7 @@ func (f *fn) appendFrameColdEdge(fr *ctrlFrame, edge coldEdge) {
 
 func (f *fn) convergeFrameEntryState(fr *ctrlFrame) {
 	if f.frameLocalsDie(fr) {
-		state := packLocalStates(f.locals[:f.nLocals])
+		state := f.packLocalStates()
 		f.ensureCtrlMerge(fr).entryState = state
 		return
 	}
@@ -260,6 +260,7 @@ func valByteMT(b byte) machineType {
 // hint for returns, skipping the flush-to-slot + epilogue-reload round trip. Only
 // used when f.singleRegResult holds.
 func (f *fn) placeSingleResult() {
+	f.invalidateGlobalsCache()
 	e := f.s.back()
 	if f.resultFloat {
 		x := f.materializeF(e)
@@ -882,8 +883,28 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 	if f.opt(optBoundedBranchIndex) {
 		indexBound, indexBounded = f.branchIndexUpperBound(f.s.back())
 	}
-	f.reconcileLocals() // eager: one state (all lsStackReg) satisfies every target
-	ireg := f.materialize(f.popValue())
+	regResidentBrTable := registerOnlyMergeEnabled && f.usesCalls && !f.moduleEH && f.pinSlotMask != 0
+	if regResidentBrTable {
+		if f.lazyZero {
+			for x := 0; x < f.nLocals; x++ {
+				if f.locals[x].state == lsConstZero {
+					f.materializeZeroLocal(x, true)
+				}
+			}
+		}
+		for m := f.pinSlotMask; m != 0; m &= m - 1 {
+			slot := bits.TrailingZeros64(m)
+			x := int(f.pinnedLocals[slot])
+			d := f.locals[x]
+			if d.state == lsMem {
+				f.loadLocalReg(x, d.reg, d.isFloat)
+				f.locals[x].state = lsStackReg
+			}
+		}
+	} else {
+		f.reconcileLocals() // eager: one state (all lsStackReg) satisfies every target
+	}
+	ireg, iOwned := f.materializeRead(f.popValue())
 	n, err := r.U32()
 	if err != nil {
 		return err
@@ -914,15 +935,28 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 		return err
 	}
 	d := f.depth()
-	f.pinned = f.pinned.add(ireg) // survive the flush
+	if iOwned {
+		f.pinned = f.pinned.add(ireg) // survive the flush
+	}
 	f.flush()
+	var savedLocals packedLocStates
+	if regResidentBrTable {
+		savedLocals = f.packLocalStates()
+	}
 	// After the flush + reconcile, per-case edge code (converge / slot moves /
 	// merge-reg load) uses only fixed scratch and pinned registers and mutates no
 	// compile-time state — so case bodies can be emitted in any order and shared.
 	emitCase := func(labelIdx uint32) {
+		if regResidentBrTable {
+			f.restoreLocalStates(savedLocals)
+		}
 		fi := f.sourceLabelFrame(labelIdx)
 		fr := &f.ctrl[fi]
-		f.convergeBranchLocals(fr) // post-reconcile state records/no-op converges (no code, no flags)
+		if regResidentBrTable {
+			f.convergeBrTableCaseLocals(fr)
+		} else {
+			f.convergeBranchLocals(fr) // post-reconcile state records/no-op converges (no code, no flags)
+		}
 		if fr.has(ctrlRegMerge1) {
 			f.branchEdgeToMerge1(fr, d)
 		} else {
@@ -1072,12 +1106,19 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 	for i, lbl := range labels {
 		fi := len(f.ctrl) - 1 - int(lbl)
 		fr := &f.ctrl[fi]
-		if f.opt(optBranchFold) && !f.moduleEH && f.gcFrameRoots == nil && len(f.gcTypeLayouts) == 0 && len(f.customInstructions) == 0 &&
+		emptyEdgeOK := !regResidentBrTable || fr.has(ctrlCallFreeRegion) || f.frameBranchState(fr).empty()
+		if emptyEdgeOK && f.opt(optBranchFold) && !f.moduleEH && f.gcFrameRoots == nil && len(f.gcTypeLayouts) == 0 && len(f.customInstructions) == 0 &&
 			(fr.kind == cfBlock || fr.kind == cfIf) && fr.branchArity() == 0 && !fr.has(ctrlRegMerge1) {
-			// Reconciliation above made every local and operand canonical. An
+			// Reconciliation above made every local and operand canonical (or the
+			// register-resident case accepts the current state with 0 stores). An
 			// empty block edge has no taken-path work, so branch directly instead
 			// of guarding an unconditional jump (and retaining its padding).
-			f.convergeBranchLocals(fr)
+			if regResidentBrTable {
+				f.restoreLocalStates(savedLocals)
+				f.convergeBrTableCaseLocals(fr)
+			} else {
+				f.convergeBranchLocals(fr)
+			}
 			f.moveBranchValues(fr, d, 0)
 			if i == 0 {
 				f.appendFrameEnd(fr, f.zeroBranch(ireg, false, true), true)

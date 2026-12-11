@@ -11,6 +11,7 @@ package arm64
 
 import (
 	"fmt"
+	"math/bits"
 	"os"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
@@ -318,9 +319,13 @@ func (f *fn) emitTailFrameRelease() {
 	f.discardEHHandlersForTail()
 	at := f.a.Len()
 	f.tailFrameSites = append(f.tailFrameSites, at)
-	f.a.Movz64(X16, 0, 0)
-	f.a.Movk64(X16, 0, 1)
-	f.a.AddSPReg(X16)
+	if f.smallFrameSlot {
+		f.a.AddImm64(SP, SP, 0)
+	} else {
+		f.a.Movz64(X16, 0, 0)
+		f.a.Movk64(X16, 0, 1)
+		f.a.AddSPReg(X16)
+	}
 	if f.makesCalls {
 		f.a.LdpPost(FP, LR, SP, 16)
 	}
@@ -1678,7 +1683,7 @@ func (f *fn) emitDynamicHostOrCrossInstance(b ImportBinding, ft *wasm.CompType) 
 	disp := int32(b.ImportIndex * runtime.ImportDispatchEntryBytes)
 	f.loadImportDispatchBase(X16)
 	f.ld64(X12, X16, disp+runtime.ImportDispatchCallerContextOffset)
-	nativeEarly := f.nativeLeafContextShortcut(b, ft, false) && f.m.ImportedFuncCount() > 1 && f.m.GlobalCount() == 0 && f.usesCalls && len(locals) <= len(localStateSnapshot{}) && !f.pinnedLocalMask.has(X16) && !f.pinnedLocalMask.has(X17)
+	nativeEarly := f.nativeLeafContextShortcut(b, ft, false) && f.m.ImportedFuncCount() > 1 && f.m.GlobalCount() == 0 && f.usesCalls && !f.pinnedLocalMask.has(X16) && !f.pinnedLocalMask.has(X17)
 	nativeBranch := -1
 	if nativeEarly {
 		f.a.AndImm64(X17, X12, runtime.ImportDispatchCallerNativeLeafTag)
@@ -1690,9 +1695,11 @@ func (f *fn) emitDynamicHostOrCrossInstance(b ImportBinding, ft *wasm.CompType) 
 		return err
 	}
 	if f.preserveNativeImportLocals(f.nativeLeafContextShortcut(b, ft, false)) {
-		var saved localStateSnapshot
-		for x := range locals {
-			saved[x] = locals[x].state
+		var saved packedLocStates
+		for m := f.pinSlotMask; m != 0; m &= m - 1 {
+			slot := bits.TrailingZeros64(m)
+			x := int(f.pinnedLocals[slot])
+			saved.set(slot, locals[x].state)
 		}
 		f.restoreNativeLeafPreservedLocals(saved)
 	}
@@ -1820,16 +1827,19 @@ func (f *fn) nativeLeafContextShortcut(b ImportBinding, ft *wasm.CompType, recor
 	return contextShortcut && b.Dynamic && !recordRoots && p >= 1 && p <= 2 && len(ft.Results) == 1 && ft.Results[0] == wasm.I32 && ft.Params[0] == wasm.I32 && (p == 1 || ft.Params[1] == wasm.I32)
 }
 
-func (f *fn) restoreNativeLeafPreservedLocals(saved localStateSnapshot) {
-	for x := 0; x < f.nLocals; x++ {
-		reg, fp, ok := f.pinReg(x)
-		if !ok || !fp && reg < 18 {
+func (f *fn) restoreNativeLeafPreservedLocals(saved packedLocStates) {
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
+		d := f.locals[x]
+		if !d.isFloat && d.reg < 18 {
 			continue
 		}
-		if saved[x] == lsReg || saved[x] == lsStackReg {
-			f.loadLocalReg(x, reg, fp)
+		st := saved.get(slot)
+		if st == lsReg || st == lsStackReg {
+			f.loadLocalReg(x, d.reg, d.isFloat)
 		}
-		f.locals[x].state = saved[x]
+		f.locals[x].state = st
 	}
 }
 
@@ -1897,7 +1907,7 @@ func (f *fn) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) error {
 		argOff = f.spillOff(int(slotOf[d-p]))
 	}
 	nativeCandidate := f.nativeLeafContextShortcut(b, ft, recordRoots)
-	var nativeLocals localStateSnapshot
+	var nativeLocals packedLocStates
 	// Import aliases and proven fixed shared loops preserve native callee-saved
 	// pins. Every dynamic alternative joins with this same saved local state.
 	preserveNativeLocals := f.preserveNativeImportLocals(nativeCandidate)
@@ -1907,7 +1917,7 @@ func (f *fn) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) error {
 		f.spillLocalsForClobbers((1<<18)-1, 0)
 		nativeLocals, _ = f.snapshotLocalStates()
 	} else {
-		f.spillLocalsForCall()
+		f.spillLocalsForClobbers(^regMask(0), ^regMask(0))
 	}
 	f.storeModuleGlobals(X9) // cross-instance boundary: shared globals must be cell-coherent
 
@@ -1940,7 +1950,7 @@ func (f *fn) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) error {
 	f.a.LeaSP(X0, argOff)
 	f.a.LeaSP(X3, f.spillOff(resultSlot))
 	if preserveNativeLocals {
-		f.spillLocalsForCall()
+		f.spillLocalsForClobbers(^regMask(0), ^regMask(0))
 	}
 
 	// Preserve the caller's module-invariant registers (linMemReg=linMem, X27=memSize,
@@ -2513,7 +2523,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 	f.pinned = f.pinned.remove(ref)
 	f.release(ref)
 
-	if sigFitsRegABI(ft) && sigIsIntOnly(ft) || sigFitsReferenceResultRegABI(ft) {
+	if f.opt(optRegABI) && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft)) {
 		roots := f.rootsBottomToTop()
 		types := make([]machineType, len(roots))
 		var gcRoots []bool
@@ -2533,10 +2543,10 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		f.stripDescriptorHomeTags(home)
 		f.pinned = f.pinned.remove(home)
 		var returnOffset uint32
-		if sigFitsReferenceResultRegABI(ft) {
-			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
-		} else {
+		if sigIsIntOnly(ft) {
 			returnOffset = f.emitRegisterCallVia(ft, -1, false, -1, code)
+		} else {
+			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
 		}
 		if recordRoots {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
@@ -2698,6 +2708,8 @@ func (f *fn) emitIndirectCallHomeAware(ft *wasm.CompType, homeReg, targetContext
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()           // cross-instance callee may have written shared global cells
 	f.patchBranch26(jdone, f.a.Len()) // fr.jdone is an unconditional B (imm26)
+	f.clearFrameForward()
+	f.clearMemLoadCache()
 
 	f.reloadLocalsForCall()
 	f.derivePinnedGlobals()
@@ -2839,7 +2851,7 @@ const hostCallPreservedGP regMask = (1 << (X27 + 1)) - (1 << X19)
 // Snapshot the choice once at function setup so all dynamic import alternatives
 // agree on their local-state join. A clobbering branch homes live pins.
 func (f *fn) preserveNativeImportLocals(nativeCandidate bool) bool {
-	return nativeCandidate && f.usesCalls && len(f.locals) <= len(localStateSnapshot{}) && (f.m.ImportedFuncCount() > 1 || f.sharedNativePins)
+	return nativeCandidate && f.usesCalls && (f.m.ImportedFuncCount() > 1 || f.sharedNativePins)
 }
 
 // Keep source trap/load order and reject overlapping noncanonical homes.

@@ -165,7 +165,7 @@ func appendInlineTargetEntry(m *wasm.Module, allHints []funcHints, i int, candid
 		pairLeaf: facts.regABIIntOnly && facts.params <= 4 && facts.results == 2 && facts.declaredLocals == 0 &&
 			facts.calleeCount == 0 && !facts.hasControlFlow && !facts.touchesMem && !facts.touchesGlobal && len(m.Code[i].BodyBytes) <= 16 &&
 			shared.IsStraightLineBlock(wasm.NewReader(m.Code[i].BodyBytes), classifier),
-		tupleControl: (facts.hasLoop || facts.bodyBytes > inlineMaxBytes) && facts.inlineIntegerTuple(policy),
+		tupleControl: (facts.hasLoop || facts.bodyBytes > inlineSmallBodyBytes) && facts.inlineIntegerTuple(policy),
 	})
 	data.slots[i] = uint32(len(data.targets))
 }
@@ -212,7 +212,7 @@ func (f *fn) reserveInlineLocals(callees []*inlineTarget, targets inlineTargetTa
 				// slots, so this representation is exact on every successful path.
 				f.localSlot = append(f.localSlot, uint32(f.nLocalSlots))
 				f.nLocalSlots += lt.stackSlots()
-				f.locals = append(f.locals, localDef{reg: regNone, state: lsMem})
+				f.locals = append(f.locals, localDef{reg: regNone, state: lsMem, pinSlot: unpinnedSlot})
 			}
 		}
 		if t.tailLoop() && !f.makesCalls {
@@ -220,8 +220,7 @@ func (f *fn) reserveInlineLocals(callees []*inlineTarget, targets inlineTargetTa
 			for i := base; i < len(f.localType); i++ {
 				for _, reg := range pool {
 					if !f.reserved.has(reg) && !f.pinnedLocalMask.has(reg) {
-						f.locals[i].reg = reg
-						f.pinnedLocalMask = f.pinnedLocalMask.add(reg)
+						f.setLocalPin(i, reg, false)
 						break
 					}
 				}
@@ -241,8 +240,7 @@ func (f *fn) reserveInlineLocals(callees []*inlineTarget, targets inlineTargetTa
 					if reg == mergeReg || f.reserved.has(reg) || f.pinnedLocalMask.has(reg) || f.pinnedLocalMask.count() >= gpPinLimit(f.reserved) {
 						continue
 					}
-					f.locals[i].reg = reg
-					f.pinnedLocalMask = f.pinnedLocalMask.add(reg)
+					f.setLocalPin(i, reg, false)
 					if t.tupleControl {
 						f.stats.peep("inline-integer-tuple-local-pin")
 					} else {

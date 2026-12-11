@@ -20,7 +20,7 @@ const coldTupleLoopExitSite = -3
 // local homes; its false arm computes arguments and branches back to that loop.
 // An existing cold edge carries the true arm's canonical result stores.
 func (f *fn) tryColdTupleLoopExit(r *wasm.Reader, signature wasm.Reader, types []machineType) (bool, error) {
-	if !f.opt(optColdTupleLoopExit) || f.unreachable || len(types) != 2 || len(f.locals) > 64 || len(f.ctrl) == 0 || f.loopLocalParams.depth != uint32(len(f.ctrl)) {
+	if !f.opt(optColdTupleLoopExit) || f.unreachable || f.lazyZero || len(types) != 2 || len(f.locals) > 64 || len(f.ctrl) == 0 || f.loopLocalParams.depth != uint32(len(f.ctrl)) {
 		return false, nil
 	}
 	loop := &f.ctrl[len(f.ctrl)-1]
@@ -158,7 +158,7 @@ func (f *fn) tryColdTupleLoopExit(r *wasm.Reader, signature wasm.Reader, types [
 	f.captureGCFrameShape(&fr)
 	// Only the cold edge reaches this block's end. Preserve its header tracker,
 	// including lazy zero locals that the hot continuation might merely read.
-	entry := packLocalStates(f.locals)
+	entry := f.packLocalStates()
 	f.setFrameEntryState(&fr, entry)
 	f.pushCtrl(&fr)
 	frame := &f.ctrl[len(f.ctrl)-1]
