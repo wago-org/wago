@@ -1179,8 +1179,10 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 			}
 		}
 		maxInlineBytes := 192
-		if b.loopDepth > 0 {
-			maxInlineBytes = 384
+		if b.loopDepth >= 2 {
+			maxInlineBytes = 640
+		} else if b.loopDepth > 0 {
+			maxInlineBytes = 512
 		}
 		if !isRec && len(c.BodyBytes) <= maxInlineBytes && b.canInlineAcyclicCallee(c.BodyBytes) {
 			p := len(ft.Params)

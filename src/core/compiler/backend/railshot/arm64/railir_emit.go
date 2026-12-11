@@ -849,6 +849,13 @@ func (e *irEmitter) emitNode(nid uint16) {
 		if e.tryEmitFusedALU(nd) {
 			return
 		}
+		if aNd := &e.ir.nodes[nd.arg0]; aNd.op == irConstI32 && uint32(aNd.imm64) == 0 {
+			r1 := e.loadGP(nd.arg1, X1)
+			d := e.destGP(nd, X0)
+			a.Sub32(d, a64.XZR, r1)
+			e.commitGP(nd, d)
+			return
+		}
 		r0 := e.loadGP(nd.arg0, X0)
 		d := e.destGP(nd, X0)
 		bNd := &e.ir.nodes[nd.arg1]
@@ -872,6 +879,13 @@ func (e *irEmitter) emitNode(nid uint16) {
 		if e.tryEmitFusedALU(nd) {
 			return
 		}
+		if aNd := &e.ir.nodes[nd.arg0]; aNd.op == irConstI64 && aNd.imm64 == 0 {
+			r1 := e.loadGP(nd.arg1, X1)
+			d := e.destGP(nd, X0)
+			a.Sub64(d, a64.XZR, r1)
+			e.commitGP(nd, d)
+			return
+		}
 		r0 := e.loadGP(nd.arg0, X0)
 		d := e.destGP(nd, X0)
 		bNd := &e.ir.nodes[nd.arg1]
@@ -893,15 +907,47 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 	case irI32Mul:
 		r0 := e.loadGP(nd.arg0, X0)
-		r1 := e.loadGP(nd.arg1, X1)
 		d := e.destGP(nd, X0)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 {
+			switch uint32(bNd.imm64) {
+			case 3:
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, true)
+				e.commitGP(nd, d)
+				return
+			case 5:
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 2, true)
+				e.commitGP(nd, d)
+				return
+			case 9:
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 3, true)
+				e.commitGP(nd, d)
+				return
+			}
+		}
+		r1 := e.loadGP(nd.arg1, X1)
 		a.Mul32(d, r0, r1)
 		e.commitGP(nd, d)
 
 	case irI64Mul:
 		r0 := e.loadGP(nd.arg0, X0)
-		r1 := e.loadGP(nd.arg1, X1)
 		d := e.destGP(nd, X0)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI64 {
+			switch bNd.imm64 {
+			case 3:
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, false)
+				e.commitGP(nd, d)
+				return
+			case 5:
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 2, false)
+				e.commitGP(nd, d)
+				return
+			case 9:
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 3, false)
+				e.commitGP(nd, d)
+				return
+			}
+		}
+		r1 := e.loadGP(nd.arg1, X1)
 		a.Mul64(d, r0, r1)
 		e.commitGP(nd, d)
 
@@ -1802,14 +1848,14 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 		}
 	} else {
 		if signed {
-			e.clobberX16()
-			if disp <= 4095 {
-				a.AddImm64(X16, base, uint32(disp))
-			} else {
-				a.MovImm64(X17, uint64(disp))
-				a.Add64(X16, base, X17)
+			switch size {
+			case 1:
+				a.LdrsbImm(d, base, uint32(disp), wide)
+			case 2:
+				a.LdrshImm(d, base, uint32(disp), wide)
+			default:
+				a.LdrswImm(d, base, uint32(disp))
 			}
-			a.LdrIdx(d, X16, a64.XZR, size, true, wide)
 		} else {
 			switch size {
 			case 1:
@@ -2152,8 +2198,9 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		hasTakenMoves := len(tGP)+len(tFP) > 0
 		hasFallMoves := len(fGP)+len(fFP) > 0
 
-		// If succ0 is nextBlk and fallthrough has no moves, invert branch to avoid stub.
-		if b.succ0 == nextBlk && !hasFallMoves {
+		// If succ0 is nextBlk (or a hot loop backedge with taken Phi moves!) and fallthrough
+		// has no moves, invert the branch so taken moves execute inline with zero cold stub!
+		if (b.succ0 == nextBlk || (e.ir.blocks[b.succ0].isLoopHdr && hasTakenMoves)) && !hasFallMoves {
 			var at int
 			if e.fused[b.termCond] {
 				cnd := &e.ir.nodes[b.termCond]
@@ -2175,6 +2222,11 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 			})
 			e.emitParallelMoves(tGP, false)
 			e.emitParallelMoves(tFP, true)
+			if b.succ0 != nextBlk {
+				e.branchPatches = append(e.branchPatches, irBranchPatch{
+					at: a.Branch(), target: b.succ0, isB19: false, stubIdx: -1,
+				})
+			}
 			return
 		}
 
@@ -2620,7 +2672,7 @@ func tryCompileRailIR(
 				loopBlks++
 				loopNodes += len(b.nodes)
 			}
-			if !hasNested && loopBlks <= 4 && loopNodes <= 256 {
+			if !hasNested && loopBlks <= 6 && loopNodes <= 256 {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
@@ -2664,6 +2716,7 @@ func tryCompileRailIR(
 	//    loop-hot values (Level 1's per-loop lease keeps inner loops in regs).
 	if !forceAll {
 		hasBigLoopBrTable := false
+		hasHugeLoopBrTable := false
 		maxLoopPhis := 0
 		maxBlockSpills := 0
 		totalLoopSpills := 0
@@ -2671,8 +2724,13 @@ func tryCompileRailIR(
 			b := &ir.blocks[bid]
 			if b.loopDepth > 0 {
 				blkSpills := 0
-				if b.term == irTermBrTable && b.tableCount >= 6 {
-					hasBigLoopBrTable = true
+				if b.term == irTermBrTable {
+					if b.tableCount >= 6 {
+						hasBigLoopBrTable = true
+					}
+					if b.tableCount >= 64 {
+						hasHugeLoopBrTable = true
+					}
 				}
 				if b.isLoopHdr {
 					livePhis := 0
@@ -2700,7 +2758,7 @@ func tryCompileRailIR(
 				totalLoopSpills += blkSpills
 			}
 		}
-		if (hasBigLoopBrTable && maxLoopPhis >= 4) || maxBlockSpills > 24 || (ir.hasAnyCall && totalLoopSpills > 64) {
+		if hasHugeLoopBrTable || (hasBigLoopBrTable && maxLoopPhis >= 4) || maxBlockSpills > 24 || (ir.hasAnyCall && totalLoopSpills > 64) {
 			return nil, nil, 0, errRailIRFallback
 		}
 	}

@@ -223,11 +223,6 @@ func (f *irFunc) runDCE() {
 			continue
 		}
 		switch nd.op {
-		case irConstI32:
-			v := uint32(nd.imm64)
-			if v > 0xFFFF && ^v > 0xFFFF && (v&(v+1)) != 0 && (v&(v-1)) != 0 {
-				nd.remat = false
-			}
 		case irConstI64:
 			// Multi-word 64-bit constant (needs >= 2 MOVZ/MOVK insns): hoist & allocate,
 			// EXCEPT 0xFFFFFFFF / single-bit / contiguous bitmasks which fold into AND/ORR/EOR imm!
@@ -348,9 +343,11 @@ func (f *irFunc) runLICM(guardMode bool) {
 		if preCount != 1 || preID == railIRNoBlock {
 			continue
 		}
-		// Check if loop body has any store or call (for 5-part read-only load hoisting & host-base hoisting).
+		// Check if loop body has any store, call, or global.set.
 		loopHasStoreOrCall := false
 		loopHasCall := false
+		var loopWrittenGlobals uint64 // bitmask for globals 0..63
+		loopWritesHighGlobal := false
 		for ri := hdrRPO; ri <= endRPO; ri++ {
 			b := &f.blocks[f.rpo[ri]]
 			for _, nid := range b.nodes {
@@ -361,8 +358,15 @@ func (f *irFunc) runLICM(guardMode bool) {
 				if nd.op == irCall || nd.op == irCallIndirect {
 					loopHasCall = true
 					loopHasStoreOrCall = true
-				} else if nd.op == irStore || nd.op == irGlobalSet {
+				} else if nd.op == irStore {
 					loopHasStoreOrCall = true
+				} else if nd.op == irGlobalSet {
+					loopHasStoreOrCall = true
+					if nd.imm32 < 64 {
+						loopWrittenGlobals |= 1 << nd.imm32
+					} else {
+						loopWritesHighGlobal = true
+					}
 				}
 			}
 		}
@@ -400,6 +404,12 @@ func (f *irFunc) runLICM(guardMode bool) {
 				}
 			} else if nd.op == irLoad && !loopHasStoreOrCall && !sawEffectOrTrap {
 				canHoist = isInvariant(nd.arg0)
+			} else if nd.op == irGlobalGet && !loopHasCall {
+				if nd.imm32 < 64 {
+					canHoist = (loopWrittenGlobals & (1 << nd.imm32)) == 0
+				} else {
+					canHoist = !loopWritesHighGlobal
+				}
 			}
 			if canHoist {
 				nd.block = preID
@@ -412,8 +422,9 @@ func (f *irFunc) runLICM(guardMode bool) {
 			kept = append(kept, nid)
 		}
 		hdr.nodes = kept
-		// Also hoist non-remat constants and pure invariant ops from all inner blocks
-		// dominated by hdrID to preID (pure ops and constants never trap!).
+		// Also hoist non-remat constants from all inner blocks dominated by hdrID
+		// to preID (constants are pure and never trap; avoid hoisting arbitrary
+		// cold-arm pure ops that extend live ranges and inflate loop pressure).
 		for ri := hdrRPO + 1; ri <= endRPO; ri++ {
 			bid := f.rpo[ri]
 			b := &f.blocks[bid]
@@ -423,25 +434,7 @@ func (f *irFunc) runLICM(guardMode bool) {
 			bk := b.nodes[:0]
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
-				if nd.dead {
-					continue
-				}
-				canHoist := false
-				if nd.op.isConst() && !nd.remat {
-					canHoist = true
-				} else if nd.op.isPure() && nd.op != irPhi && nd.op != irParam && nd.op != irCopy && !nd.op.isConst() {
-					switch nd.op {
-					case irSelect:
-						canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1) && isInvariant(nd.arg2)
-					default:
-						if nd.arg1 == railIRNoVal || nd.op == irI32Eqz || nd.op == irI64Eqz {
-							canHoist = isInvariant(nd.arg0)
-						} else {
-							canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1)
-						}
-					}
-				}
-				if canHoist {
+				if !nd.dead && nd.op.isConst() && !nd.remat {
 					nd.block = preID
 					f.blocks[preID].nodes = append(f.blocks[preID].nodes, nid)
 					continue

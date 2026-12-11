@@ -212,6 +212,35 @@ func (a *Asm) Ubfx(rd, rn Reg, lsb, width uint8, w bool) {
 	a.bfm(0x53000000, 0xD3400000, rd, rn, uint32(lsb), uint32(lsb+width-1), w)
 }
 
+func (a *Asm) LdrsbImm(rt, rn Reg, off uint32, wide bool) {
+	base := uint32(0x39C00000)
+	if wide {
+		base = 0x39800000
+	}
+	a.word(base | (off&0xFFF)<<10 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rt, false))
+	}
+}
+
+func (a *Asm) LdrshImm(rt, rn Reg, off uint32, wide bool) {
+	base := uint32(0x79C00000)
+	if wide {
+		base = 0x79800000
+	}
+	a.word(base | ((off>>1)&0xFFF)<<10 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rt, false))
+	}
+}
+
+func (a *Asm) LdrswImm(rt, rn Reg, off uint32) {
+	a.word(0xB9800000 | ((off>>2)&0xFFF)<<10 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rt, false))
+	}
+}
+
 // RorImm is ROR rd, rn, #sh, encoded as EXTR rd, rn, rn, #sh.
 func (a *Asm) RorImm(rd, rn Reg, sh uint8, w bool) {
 	a.word(wbase(w, 0x13800000, 0x93C00000) | r(rn)<<16 | (uint32(sh)&0x3F)<<10 | r(rn)<<5 | r(rd))
