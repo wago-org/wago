@@ -313,6 +313,26 @@ func (f *irFunc) runLICM(guardMode bool) {
 		return false
 	}
 
+	// Compute alwaysTraps: blocks that can only reach irTermTrap (including
+	// multi-block panic/abort diamonds).
+	alwaysTraps := make([]bool, len(f.blocks))
+	for ri := len(f.rpo) - 1; ri >= 0; ri-- {
+		bid := f.rpo[ri]
+		b := &f.blocks[bid]
+		switch b.term {
+		case irTermTrap:
+			alwaysTraps[bid] = true
+		case irTermJump:
+			if b.succ0 != railIRNoBlock && alwaysTraps[b.succ0] {
+				alwaysTraps[bid] = true
+			}
+		case irTermBranch:
+			if b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock && alwaysTraps[b.succ0] && alwaysTraps[b.succ1] {
+				alwaysTraps[bid] = true
+			}
+		}
+	}
+
 	for _, hdrID := range f.rpo {
 		hdr := &f.blocks[hdrID]
 		if !hdr.isLoopHdr || hdr.loopEndBlk == railIRNoBlock {
@@ -356,8 +376,9 @@ func (f *irFunc) runLICM(guardMode bool) {
 		var loopWrittenGlobals uint64 // bitmask for globals 0..63
 		loopWritesHighGlobal := false
 		for ri := hdrRPO; ri <= endRPO; ri++ {
-			b := &f.blocks[f.rpo[ri]]
-			if b.term == irTermTrap {
+			bid := f.rpo[ri]
+			b := &f.blocks[bid]
+			if alwaysTraps[bid] {
 				continue
 			}
 			for _, nid := range b.nodes {

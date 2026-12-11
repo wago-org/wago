@@ -73,6 +73,7 @@ type irBuilder struct {
 	loopDepth      uint8
 	unreachable    bool
 	memEpoch       uint32
+	globalEpoch    uint32
 	inlineDepth    int
 	inlineNodes    int
 	inliningStack  [4]int // local func indices currently being inlined (prevents recursion)
@@ -154,7 +155,11 @@ func (b *irBuilder) addConst(op irOp, typ machineType, bits uint64) (uint16, err
 func (b *irBuilder) addGVNNode(n irNode, useMemEpoch bool) (uint16, error) {
 	ep := uint32(0)
 	if useMemEpoch {
-		ep = b.memEpoch
+		if n.op == irGlobalGet {
+			ep = b.globalEpoch
+		} else {
+			ep = b.memEpoch
+		}
 	}
 	h := uint32(n.op)*31 ^ uint32(n.arg0)*131 ^ uint32(n.arg1)*977 ^ n.imm32*17 ^ uint32(n.sub)*7 ^ ep*13
 	idx := uint8(h & 255)
@@ -489,6 +494,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			b.loopDepth++
 			b.fn.hasAnyLoop = true
 			b.memEpoch++
+			b.globalEpoch++
 			hdrBlk, err := b.newBlock(b.loopDepth)
 			if err != nil {
 				return err
@@ -809,9 +815,19 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if err != nil {
 				return err
 			}
-			b.memEpoch++
+			b.globalEpoch++
 			if _, err := b.addNode(irNode{op: irGlobalSet, typ: mtNone, arg0: v, imm32: g}); err != nil {
 				return err
+			}
+			if gt, ok := b.globalType(g); ok {
+				mt := mtOf(wasm.GlobalValueType(gt))
+				if mt == mtI32 || mt == mtI64 || mt == mtF32 || mt == mtF64 {
+					h := uint32(irGlobalGet)*31 ^ uint32(0)*131 ^ uint32(0)*977 ^ g*17 ^ uint32(0)*7 ^ b.globalEpoch*13
+					b.gvnSet(uint8(h&255), irGVNEntry{
+						block: b.curBlk, epoch: b.globalEpoch, op: irGlobalGet, typ: mt,
+						arg0: 0, arg1: 0, imm32: g, val: v,
+					})
+				}
 			}
 
 		case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35:
@@ -992,6 +1008,7 @@ func (b *irBuilder) handleEnd() error {
 	if fr.kind == 2 { // loop end
 		b.gvnUnwind(fr.gvnMark)
 		b.memEpoch++
+		b.globalEpoch++
 		b.loopDepth--
 		b.fn.blocks[fr.hdrBlk].loopEndBlk = b.curBlk
 		if b.unreachable {
@@ -1286,6 +1303,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	b.fn.extraArgs = append(b.fn.extraArgs, b.valStack[len(b.valStack)-p:]...)
 	b.valStack = b.valStack[:len(b.valStack)-p]
 	b.memEpoch++
+	b.globalEpoch++
 	b.fn.hasAnyCall = true
 	resT := mtNone
 	if len(ft.Results) == 1 {
