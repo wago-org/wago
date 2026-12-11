@@ -2660,23 +2660,21 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 	var deferredBuf [16]deferredMixedArg
 	gpMoves, fpMoves := gpBuf[:0], fpBuf[:0]
 	deferred := deferredBuf[:0]
+	var gpPinnedArgs, fpPinnedArgs regMask
+	var gpArgResMask, fpArgResMask regMask
 	gp, fp := 0, 0
 	for i, t := range ft.Params {
 		mt := mtOf(t)
 		root := f.s.node(argRoots[i])
 		if mt.isFloat() {
 			target := fpArgRegs[fp]
-			if root.elemKind() == ekValue && root.st.kind == stLocalReg {
-				available := ^uint32(f.blockedFRegs(0))
-				if available&(available-1) == 0 {
-					// spillLocalsForCall makes this borrowed local's home current.
-					deferred = append(deferred, deferredMixedArg{target: target, root: argRoots[i], float: true})
-					f.stats.peep("mixed-call-local-home")
-					fp++
-					continue
-				}
-			}
-			if root.isDeferred() || (root.elemKind() == ekValue && (root.st.kind == stReg || root.st.kind == stLocalReg || root.st.kind == stGlobReg || root.st.kind == stMemRef)) {
+			fpArgResMask = fpArgResMask.add(target)
+			if root.elemKind() == ekValue && (root.st.kind == stLocalReg || root.st.kind == stGlobReg) {
+				// Borrow pinned float local/global directly into the parallel move
+				// without copying into a temporary V register.
+				fpMoves = append(fpMoves, regMove{dst: target, src: root.st.reg})
+				f.stats.peep("mixed-call-reg-arg")
+			} else if root.isDeferred() || (root.elemKind() == ekValue && (root.st.kind == stReg || root.st.kind == stMemRef)) {
 				reg := f.materializeF(root)
 				// Keep one V register for later arguments and the below-call flush.
 				// Reload overflow arguments after the parallel register moves.
@@ -2685,6 +2683,7 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 					deferred = append(deferred, deferredMixedArg{target: target, root: argRoots[i], float: true})
 				} else {
 					f.fpinned = f.fpinned.add(reg)
+					fpPinnedArgs = fpPinnedArgs.add(reg)
 					fpMoves = append(fpMoves, regMove{dst: target, src: reg})
 					f.stats.peep("mixed-call-reg-arg")
 				}
@@ -2694,9 +2693,16 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 			fp++
 		} else {
 			target := intArgRegs[gp]
-			if root.isDeferred() || (root.elemKind() == ekValue && (root.st.kind == stReg || root.st.kind == stLocalReg || root.st.kind == stGlobReg || root.st.kind == stMemRef)) {
+			gpArgResMask = gpArgResMask.add(target)
+			if root.elemKind() == ekValue && (root.st.kind == stLocalReg || root.st.kind == stGlobReg) {
+				// Borrow pinned GP local/global directly into the parallel move
+				// without copying into a temporary GP register.
+				gpMoves = append(gpMoves, regMove{dst: target, src: root.st.reg})
+				f.stats.peep("mixed-call-reg-arg")
+			} else if root.isDeferred() || (root.elemKind() == ekValue && (root.st.kind == stReg || root.st.kind == stMemRef)) {
 				reg := f.materialize(root)
 				f.pinned = f.pinned.add(reg)
+				gpPinnedArgs = gpPinnedArgs.add(reg)
 				gpMoves = append(gpMoves, regMove{dst: target, src: reg})
 				f.stats.peep("mixed-call-reg-arg")
 			} else {
@@ -2705,19 +2711,91 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 			gp++
 		}
 	}
+	{
+		gpRes, fpRes := 0, 0
+		for _, rt := range ft.Results {
+			if isFloatValType(rt) {
+				if fpRes < len(fpArgRegs) {
+					fpArgResMask = fpArgResMask.add(fpArgRegs[fpRes])
+					fpRes++
+				}
+			} else {
+				if gpRes < len(intArgRegs) {
+					gpArgResMask = gpArgResMask.add(intArgRegs[gpRes])
+					gpRes++
+				}
+			}
+		}
+	}
+	var skipBelowMask uint64
+	var preservedBelow [8]storage
 	if p > 0 {
+		if !f.tracksGCFrameRoots() && f.ehTryDepth == 0 {
+			nBelow := d - p
+			if nBelow > len(preservedBelow) {
+				nBelow = len(preservedBelow)
+			}
+			for i := 0; i < nBelow; i++ {
+				br := f.s.node(allRoots[i])
+				if br.elemKind() != ekValue {
+					continue
+				}
+				if br.st.kind == stConst && br.st.typ != mtV128 {
+					skipBelowMask |= uint64(1) << uint(i)
+					preservedBelow[i] = br.st
+					continue
+				}
+				if br.st.kind == stLocalReg && br.st.typ != mtV128 {
+					locIdx := int(br.st.aux)
+					if locIdx < len(f.locals) {
+						d := f.locals[locIdx]
+						preserved := f.calleeSavedABI && f.isCalleeSavedLocalIndex(locIdx)
+						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid &&
+							!(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(locIdx))) && d.reg != regNone {
+							if d.isFloat {
+								preserved = !f.calleeClobbers[localIdx].fp.has(d.reg) && !fpArgResMask.has(d.reg)
+							} else {
+								preserved = !f.calleeClobbers[localIdx].gp.has(d.reg) && !gpArgResMask.has(d.reg)
+							}
+						}
+						if preserved {
+							skipBelowMask |= uint64(1) << uint(i)
+							preservedBelow[i] = br.st
+						}
+					}
+				}
+			}
+		}
 		f.stats.addCallFlush()
-		f.flushBelow(f.s.node(argRoots[0]))
+		f.flushBelowSkipping(f.s.node(argRoots[0]), skipBelowMask)
 	} else {
 		f.stageFlushSpills(belowSlots, allRoots[:d-p])
 		f.stats.addCallFlush()
 		f.flush()
 	}
 	// Save dirty locals before register moves or deferred local-home loads.
-	f.spillLocalsForCall()
-	for _, m := range gpMoves {
-		f.pinned = f.pinned.remove(m.src)
+	if localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid {
+		f.publishCalleeSavedLocalsForEH()
+		gpClobbers := f.calleeClobbers[localIdx].gp | gpArgResMask
+		fpClobbers := f.calleeClobbers[localIdx].fp | fpArgResMask
+		if f.calleeSavedABI {
+			gpClobbers &^= f.calleeSavedGPMask
+			fpClobbers &^= f.calleeSavedFPMask
+		}
+		f.spillLocalsForClobbers(gpClobbers, fpClobbers)
+		f.stats.peep("call-wave-clobber-mask")
+	} else if localIdx >= 0 && f.directCalleePreservesFP(localIdx) {
+		f.publishCalleeSavedLocalsForEH()
+		gpClobbers := ^regMask(0)
+		if f.calleeSavedABI {
+			gpClobbers &^= f.calleeSavedGPMask
+		}
+		f.spillLocalsForClobbers(gpClobbers, regMask(0xff)|fpArgResMask)
+		f.stats.peep("call-preserve-fp-pins")
+	} else {
+		f.spillLocalsForCall()
 	}
+	f.pinned = f.pinned &^ gpPinnedArgs
 	var checkGPMoves func()
 	if regallocCheckEnabled {
 		checkGPMoves = f.checkBeginRegMoves(gpMoves, false)
@@ -2728,9 +2806,7 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 		checkGPMoves()
 	}
 	f.stats.peepN("machine-swap-chain", gpSwapChains)
-	for _, m := range fpMoves {
-		f.fpinned = f.fpinned.remove(m.src)
-	}
+	f.fpinned = f.fpinned &^ fpPinnedArgs
 	fpSwapSlot := -1
 	var checkFPMoves func()
 	if regallocCheckEnabled {
@@ -2792,6 +2868,15 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 		}
 	}
 	f.setDepthTypesWithGCRoots(belowTypes, belowGCRoots)
+	if skipBelowMask != 0 {
+		i := 0
+		for e := f.s.next(f.s.head); e != f.s.head && i < len(preservedBelow); e = f.s.next(e) {
+			if skipBelowMask&(uint64(1)<<uint(i)) != 0 {
+				e.st = preservedBelow[i]
+			}
+			i++
+		}
+	}
 	// Standalone emitter fixtures can omit a physical caller frame record.
 	lrSlot := -1
 	if !f.makesCalls {
