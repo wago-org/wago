@@ -1907,7 +1907,7 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	e.f.trapIf(condAE, trapIndirectOOB)
 
 	// 3. Entry pointer: RAX = tbl + (idx << 5).
-	a.ShlImm(RCX, 5, true)
+	a.ShiftImm(4, RCX, 5, true)
 	a.AluRR(0x01, RAX, RCX, true)
 
 	// 4. Null entry check (must precede signature check per Wasm spec).
