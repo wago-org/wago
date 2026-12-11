@@ -586,7 +586,7 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		} else {
 			a.AluRI(7, r0, int32(bNd.imm64), true)
 		}
-	} else if bNd.physReg == regNone && !bNd.op.isConst() {
+	} else if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 {
 		a.AluRM(0x3B, r0, RSP, e.spillOff(bNd.homeSlot), w)
 	} else {
 		r1 := e.loadGP(nd.arg1, RDX)
@@ -622,7 +622,7 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 
 func (e *irEmitter) emitNode(nid uint16) {
 	nd := &e.ir.nodes[nid]
-	if nd.dead || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
+	if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 		return
 	}
 	a := e.f.a
@@ -706,7 +706,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			return
 		}
 		// Fold spilled [RSP + off] operand directly into ADD reg, [RSP + off].
-		if bNd.physReg == regNone && !bNd.op.isConst() {
+		if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 {
 			r0 := e.loadGP(nd.arg0, RAX)
 			if d != r0 {
 				if w {
@@ -719,7 +719,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		if aNd.physReg == regNone && !aNd.op.isConst() && bNd.physReg != regNone {
+		if aNd.physReg == regNone && !aNd.op.isConst() && aNd.homeSlot >= 0 && bNd.physReg != regNone {
 			if d != bNd.physReg {
 				if w {
 					a.MovReg64(d, bNd.physReg)
@@ -774,7 +774,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		if bNd.physReg == regNone && !bNd.op.isConst() {
+		if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 {
 			r0 := e.loadGP(nd.arg0, RAX)
 			if d != r0 {
 				if w {
@@ -835,7 +835,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			return
 		}
 		aNd := &e.ir.nodes[nd.arg0]
-		if bNd.physReg == regNone && !bNd.op.isConst() {
+		if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 {
 			r0 := e.loadGP(nd.arg0, RAX)
 			if d != r0 {
 				if w {
@@ -848,7 +848,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		if aNd.physReg == regNone && !aNd.op.isConst() && bNd.physReg != regNone {
+		if aNd.physReg == regNone && !aNd.op.isConst() && aNd.homeSlot >= 0 && bNd.physReg != regNone {
 			if d != bNd.physReg {
 				if w {
 					a.MovReg64(d, bNd.physReg)
@@ -903,7 +903,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		if bNd.physReg == regNone && !bNd.op.isConst() {
+		if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 {
 			r0 := e.loadGP(nd.arg0, RAX)
 			if d != r0 {
 				if w {
@@ -916,7 +916,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		if aNd.physReg == regNone && !aNd.op.isConst() && bNd.physReg != regNone {
+		if aNd.physReg == regNone && !aNd.op.isConst() && aNd.homeSlot >= 0 && bNd.physReg != regNone {
 			if d != bNd.physReg {
 				if w {
 					a.MovReg64(d, bNd.physReg)

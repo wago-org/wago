@@ -3460,6 +3460,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 							noRemat[v] = true
 						}
 					}
+				} else if nd.op == irCopy || nd.op == irSpillGap {
+					if nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes {
+						noRemat[nd.arg0] = true
+					}
 				} else if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0 {
 					if nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes {
 						noRemat[nd.arg2] = true
