@@ -1773,26 +1773,39 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 			}
 
-			// Call-site caller-save: if iv crosses calls (e.g. cold error/alloc branch
-			// or outer call) and all un-clobbered regs are full, check whether keeping iv
-			// in a caller-saved reg and saving/restoring only around crossed calls is
-			// cheaper than spilling iv to [SP] on every use!
+			// Call-site caller-save: pick the free caller-saved reg with the lowest
+			// weighted save/restore cost across the specific calls that clobber it.
 			allowCallerSave := false
 			if pick == regNone && iv.crossCall && !iv.isConst {
-				var callSaveCost uint64
-				for ci, cs := range f.callSites {
-					if csLive[ci*words+int(iv.val)/64]&(1<<(iv.val&63)) != 0 {
-						callSaveCost += 2 * depthWeight(cs.loopDepth)
+				bestReg := regNone
+				bestCost := valWeight[iv.val]
+				for _, r := range callerPool {
+					if usedMask.has(r) {
+						continue
 					}
-				}
-				if valWeight[iv.val] > callSaveCost {
-					allowCallerSave = true
-					for _, r := range callerPool {
-						if !usedMask.has(r) {
-							pick = r
-							break
+					var cost uint64
+					for ci, cs := range f.callSites {
+						if csLive[ci*words+int(iv.val)/64]&(1<<(iv.val&63)) != 0 {
+							cMask := cs.clobGP
+							if isFloat {
+								cMask = cs.clobFP
+							}
+							if cMask.has(r) {
+								cost += 2 * depthWeight(cs.loopDepth)
+								if cost >= bestCost {
+									break
+								}
+							}
 						}
 					}
+					if cost < bestCost {
+						bestCost = cost
+						bestReg = r
+					}
+				}
+				if bestReg != regNone {
+					allowCallerSave = true
+					pick = bestReg
 				}
 			}
 
