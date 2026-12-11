@@ -3863,6 +3863,17 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// local runs. Reuse that result.
 	nLocals := hints.nLocals
 
+	if pinLocals && railIREnabled {
+		if rCode, rRelocs, rInternal, rErr := tryCompileRailIR(
+			m, funcIdx, c.BodyBytes, ft, nLocals,
+			hostAdapter, guardMode, interruptible, modGlobals, hints,
+			gcFrameRoots, gcStructHelpers, gcArrayHelpers, custom,
+			inlineTargets, immutableTables, sc,
+		); rErr == nil {
+			return rCode, rRelocs, rInternal, nil
+		}
+	}
+
 	sc.reset()
 	if diagnosticsEnabled && stats != nil {
 		sc.asm.EncodingStats = &stats.Encoding
