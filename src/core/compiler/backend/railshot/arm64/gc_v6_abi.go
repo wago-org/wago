@@ -2433,7 +2433,7 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 			if err != nil {
 				return
 			}
-			if int(idx) < len(f.localType) && f.localType[idx] == mtI64 {
+			if idx < 64 && f.v6ArrayRefLocalMask&(1<<idx) != 0 {
 				prevLocalGet = int(idx)
 			}
 			pushBW(op, idx)
@@ -2453,7 +2453,7 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 					bceOK = false
 				}
 			}
-			if int(idx) < len(f.localType) && f.localType[idx] == mtI64 {
+			if idx < 64 && f.v6ArrayRefLocalMask&(1<<idx) != 0 {
 				prevLocalGet = -1
 			}
 			pushBW(op, idx)

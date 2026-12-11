@@ -77,7 +77,7 @@ next:
 	// Check v6 WasmGC 64 KiB null guard page: [cageBase, cageBase + 65536).
 	// Linux arm64 sigcontext.regs[19] = 176 + 8 + 19*8 = +336.
 	MOVD	$·gcGuardRegions(SB), R10
-	MOVD	$64, R11
+	MOVD	$256, R11
 gcscan:
 	LDAR	(R10), R9               // acquire cageBase publication
 	CBZ	R9, gcnext

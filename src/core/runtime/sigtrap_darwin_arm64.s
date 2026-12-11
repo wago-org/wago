@@ -94,7 +94,7 @@ next:
 	// Check v6 WasmGC 64 KiB null guard page: [cageBase, cageBase + 65536).
 	// Require saved X19 (gcCageBaseReg) == cageBase and active linMem in X26.
 	MOVD	$·gcGuardRegions(SB), R10
-	MOVD	$64, R11
+	MOVD	$256, R11
 gcscan:
 	LDAR	(R10), R9               // acquire cageBase publication
 	CBZ	R9, gcnext

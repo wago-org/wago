@@ -92,7 +92,11 @@ func Instantiate(source Instantiable, opts ...any) (*Instance, error) {
 	}
 	switch s := source.(type) {
 	case *Compiled:
-		return instantiateCore(s, instOpts)
+		target, err := s.resolveCompiledForGCProfile(instOpts.GC.Profile)
+		if err != nil {
+			return nil, err
+		}
+		return instantiateCore(target, instOpts)
 	case nil:
 		return nil, errors.New("wago: Instantiate: nil source")
 	default:

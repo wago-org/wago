@@ -536,6 +536,7 @@ type fn struct {
 	v6PendingArrayCopyRef     bool
 	v6ArrLenLocal             [64]int16
 	v6NonNullLocalMask        uint64
+	v6ArrayRefLocalMask       uint64 // locals whose Wasm type is a concrete array reference
 	v6NullCheckedLocalMask    uint64
 	v6FreshNurseryLocalMask   uint64 // locals provably holding a <=8 KiB nursery object allocated since last safepoint/flush
 	v6FreshNurseryStackID     nodeID // stack value provably holding a <=8 KiB nursery object allocated since last safepoint/flush
@@ -1128,6 +1129,9 @@ type CompileOptions struct {
 	// GCArrayHelpers independently admits collector-backed array helper lowering.
 	GCArrayHelpers bool
 
+	// GCV6ABI selects the v6 WasmGC 32-bit WasmRef cage ABI (SLUICE/DREDGE/BUMP).
+	GCV6ABI bool
+
 	// GCFrameRoots carries exact arm64 local/hidden-spill safepoints and caller
 	// maps for direct, host, foreign, monomorphic-indirect, and local call_ref
 	// boundaries. Tail/EH and polymorphic/foreign reference calls remain fail-closed.
@@ -1271,7 +1275,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	var pressureBytes atomic.Int64
 	var pressureOnce sync.Once
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints, immutableTable)
-	v6GCABI := os.Getenv("WAGO_GC_PROFILE") != ""
+	v6GCABI := opts.GCV6ABI
 	for i := range states {
 		states[i].scratch = newCompileScratch(stackCap)
 		states[i].scratch.nodeRetainedLimit = uint32(nodeLimit)

@@ -153,6 +153,7 @@ func (s *Store) startMajorCycleLocked() {
 	s.freshPromoNoPtrLim = 0
 	s.partialBlocks = s.partialBlocks[:0]
 	s.partialNoPtrBlocks = s.partialNoPtrBlocks[:0]
+	s.discardReusableFromSweep()
 	s.cycleActive = true
 	s.currentCycle++
 	s.cyclePreTenuredCount = len(s.tenuredBlocks)
@@ -483,14 +484,21 @@ func (s *Store) finishMajorCycleLocked() {
 	s.minorGC()
 
 	// Step 2: Budget check — count surviving IncomingSlots + CycleDirty cards
-	// in CycleTouched blocks/extents.
-	activeCandidates := s.evacCandidates[:0]
+	// in CycleTouched blocks/extents. Separate aborted candidates so they are
+	// never reclaimed and their outgoing refs to moved blocks are still patched.
+	var activeCandidates []*cage.BlockHeader
+	var abortedCandidates []*cage.BlockHeader
 	work := 0
 	for _, blk := range s.evacCandidates {
-		if blk.IsEvacCandidate != 0 && blk.EvacAbort == 0 {
-			activeCandidates = append(activeCandidates, blk)
-			work += len(s.incomingByChunk[blk.ChunkIdx])
+		if blk.IsEvacCandidate == 0 {
+			continue
 		}
+		if blk.EvacAbort != 0 {
+			abortedCandidates = append(abortedCandidates, blk)
+			continue
+		}
+		activeCandidates = append(activeCandidates, blk)
+		work += len(s.incomingByChunk[blk.ChunkIdx])
 	}
 	c := s.Engine.Cage
 	if len(activeCandidates) > 0 {
@@ -509,7 +517,14 @@ func (s *Store) finishMajorCycleLocked() {
 	}
 
 	if len(activeCandidates) > 0 && work <= s.cfg.MaxEvacWork {
-		s.evacuateCandidatesLocked(activeCandidates)
+		// Clear candidate flags on aborted blocks before evacuation so Step 6
+		// never reclaims them and Step 5c/5d can patch their outgoing pointers.
+		for _, blk := range abortedCandidates {
+			blk.IsEvacCandidate = 0
+			blk.EvacAbort = 0
+			delete(s.incomingByChunk, blk.ChunkIdx)
+		}
+		s.evacuateCandidatesLocked(activeCandidates, abortedCandidates)
 	} else {
 		if len(activeCandidates) > 0 {
 			s.Stats.EvacAborts++
@@ -560,7 +575,7 @@ func (s *Store) finishMajorCycleLocked() {
 }
 
 // evacuateCandidatesLocked executes Section 5.5 steps 3–5 inside Final Pause.
-func (s *Store) evacuateCandidatesLocked(candidates []*cage.BlockHeader) {
+func (s *Store) evacuateCandidatesLocked(candidates, abortedCandidates []*cage.BlockHeader) {
 	c := s.Engine.Cage
 	var newCopies []uintptr
 	var dstBlk *cage.BlockHeader
@@ -693,6 +708,22 @@ func (s *Store) evacuateCandidatesLocked(candidates []*cage.BlockHeader) {
 			cardEnd := cardStart + cage.CardSize
 			s.scanLOSCard(los, cardStart, cardEnd, forwardIfNeeded)
 		})
+	}
+
+	// Step 5d: Patch outgoing pointers from aborted candidate blocks (whose
+	// outgoing edges to moved candidates were skipped by recordIncoming).
+	for _, blk := range abortedCandidates {
+		blkBase := uintptr(unsafe.Pointer(blk))
+		for w := 0; w < cage.BitmapWords; w++ {
+			bitsWord := blk.MarkBits[w]
+			for bitsWord != 0 {
+				b := bits.TrailingZeros64(bitsWord)
+				bitsWord &^= uint64(1) << uint(b)
+				granule := w*64 + b
+				objAddr := blkBase + cage.BlockHeaderSize + uintptr(granule)*cage.GranuleSize
+				s.visitObjectRefSlots(objAddr, forwardIfNeeded)
+			}
+		}
 	}
 
 	// Step 6 (evacuated block removal): remove evacuated candidates from
@@ -843,6 +874,19 @@ func (s *Store) runConcurrentSweep() {
 	s.mu.Unlock()
 }
 
+func (s *Store) discardReusableFromSweep() {
+	if s.reusableFromSweep == nil {
+		return
+	}
+	for {
+		select {
+		case <-s.reusableFromSweep:
+		default:
+			return
+		}
+	}
+}
+
 func (s *Store) drainReusableFromSweep() {
 	if s.reusableFromSweep == nil {
 		return
@@ -850,12 +894,12 @@ func (s *Store) drainReusableFromSweep() {
 	for {
 		select {
 		case blk := <-s.reusableFromSweep:
-			if blk == nil {
+			if blk == nil || blk.Quarantined != 0 {
 				continue
 			}
 			if blk.Kind == cage.ChunkTenuredNoPtr {
 				s.partialNoPtrBlocks = append(s.partialNoPtrBlocks, blk)
-			} else {
+			} else if blk.Kind == cage.ChunkTenured {
 				s.partialBlocks = append(s.partialBlocks, blk)
 			}
 		default:

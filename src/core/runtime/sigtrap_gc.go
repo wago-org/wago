@@ -10,15 +10,19 @@
 package runtime
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 )
 
 const (
-	maxGCGuardCages = 64
+	maxGCGuardCages = 256
 	_               = uint(TrapNullReference - 16)
 	_               = uint(16 - TrapNullReference)
 )
+
+// ErrGCGuardRegistryFull is returned when all GC null-guard cage slots are occupied.
+var ErrGCGuardRegistryFull = errors.New("wago: GC guard-page cage registry exhausted")
 
 // gcGuardRegions holds active v6 WasmGC cage base addresses whose [base, base+64KiB)
 // PROT_NONE null guard page is trapped into TrapNullReference by guardSigHandler.
@@ -50,7 +54,7 @@ func RegisterGCGuardCage(cageBase uintptr) error {
 			return nil
 		}
 	}
-	return nil
+	return ErrGCGuardRegistryFull
 }
 
 // UnregisterGCGuardCage removes cageBase from the signal handler's table.

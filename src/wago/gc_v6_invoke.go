@@ -325,7 +325,7 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 				// loop-free call-free helper: allowed anywhere
 			} else if nLoops == 0 && isCountedHelper != nil {
 				hd := isCountedHelper(tli)
-				arg0OK := w3 == (0x20<<24|0) || w2 == (0x20<<24|0) ||
+				arg0OK := w3 == (0x20<<24) || w2 == (0x20<<24) ||
 					((w3>>24) == 0x41 && (w3&0x00FFFFFF) <= 128) ||
 					((w2>>24) == 0x41 && (w2&0x00FFFFFF) <= 128)
 				if hd == 0 || !arg0OK {
@@ -947,7 +947,7 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 			bounded := (leafKind == 4 && (len(args) == 0 || (int32(args[0]) >= 0 && int32(args[0]) <= 4096))) ||
 				(leafKind == 7 && (len(args) == 0 || (int32(args[0]) >= 0 && int32(args[0]) <= 128))) ||
 				(leafKind == 8 && (len(args) == 0 || (int32(args[0]) >= 0 && int32(args[0]) <= 32)))
-			err = in.eng.CallWithHostBasePrepared(entry, in.serArgs, in.jm.LinMemBase(), in.trap, in.results, in.ctrl, in.v6Dispatch, bounded)
+			err = in.callV6HostLoopPrepared(entry, bounded)
 		}
 		st.LeaveNativeCleanBoundary()
 	} else {
@@ -973,4 +973,16 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 	}
 	in.invocationState.word.Store(0)
 	return out, nil, true
+}
+
+// callV6HostLoopPrepared wraps CallWithHostBasePrepared with the established
+// native sync panic recovery so GC helper traps (gcStructHelperTrap) convert to
+// ordinary Wasm trap errors and never bypass LeaveNativeCleanBoundary or
+// invocation admission cleanup.
+func (in *Instance) callV6HostLoopPrepared(entry uintptr, bounded bool) (err error) {
+	returned := false
+	defer recoverNativeSyncPanicCompletion(&err, &returned)
+	err = in.eng.CallWithHostBasePrepared(entry, in.serArgs, in.jm.LinMemBase(), in.trap, in.results, in.ctrl, in.v6Dispatch, bounded)
+	returned = true
+	return err
 }

@@ -902,6 +902,15 @@ func (c *Compiled) Close() error {
 	if c == nil {
 		return nil
 	}
+	if box := c.v6VariantBox; box != nil {
+		box.mu.Lock()
+		v6Var := box.variant
+		box.variant = nil
+		box.mu.Unlock()
+		if v6Var != nil {
+			_ = v6Var.Close()
+		}
+	}
 	c.ensureCodeCache()
 	cc := c.codeCache
 	cc.mu.Lock()

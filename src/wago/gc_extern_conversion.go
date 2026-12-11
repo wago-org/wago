@@ -48,6 +48,15 @@ type gcExternConversionState struct {
 	closed    bool
 }
 
+func (s *gcExternConversionState) entryRefLocked(e *gcExternConversionEntry) gc.Ref {
+	if e.hasRoot && s.collector != nil {
+		if live := s.collector.GlobalSlot(e.rootSlot); live != gc.Null() {
+			return live
+		}
+	}
+	return e.ref
+}
+
 func newGCExternConversionState(store *referenceStore, collector *gc.Collector) (*gcExternConversionState, error) {
 	if store == nil {
 		return nil, fmt.Errorf("GC extern conversion requires a reference store")
@@ -82,7 +91,7 @@ func (s *gcExternConversionState) anyFromExternLocked(extern uint64) (uint64, er
 		switch entry.kind {
 		case gcExternConversionData:
 			if entry.externWord == extern || entry.publicExternWord == extern {
-				return uint64(entry.ref), nil
+				return uint64(s.entryRefLocked(entry)), nil
 			}
 		case gcExternConversionForeign:
 			if entry.externWord == extern {
@@ -151,7 +160,7 @@ func (s *gcExternConversionState) externFromAnyLocked(anyWord uint64) (uint64, e
 	}
 	for i := range s.entries {
 		entry := &s.entries[i]
-		if entry.kind == gcExternConversionData && entry.ref == ref {
+		if entry.kind == gcExternConversionData && s.entryRefLocked(entry) == ref {
 			return entry.externWord, nil
 		}
 	}
@@ -205,7 +214,7 @@ func (s *gcExternConversionState) internalAnyFromPublic(word uint64) (uint64, er
 	for i := range s.entries {
 		entry := &s.entries[i]
 		if entry.kind == gcExternConversionData && entry.publicAnyWord == word {
-			return uint64(entry.ref), nil
+			return uint64(s.entryRefLocked(entry)), nil
 		}
 	}
 	return s.anyFromExternLocked(word)
@@ -228,7 +237,7 @@ func (s *gcExternConversionState) publicAnyFromInternal(word uint64) (uint64, er
 		if entry.kind == gcExternConversionForeign && entry.anyWord == word {
 			return entry.externWord, nil
 		}
-		if entry.kind == gcExternConversionData && uint64(entry.ref) == word {
+		if entry.kind == gcExternConversionData && uint64(s.entryRefLocked(entry)) == word {
 			return entry.publicAnyWord, nil
 		}
 	}
@@ -237,7 +246,7 @@ func (s *gcExternConversionState) publicAnyFromInternal(word uint64) (uint64, er
 	}
 	for i := range s.entries {
 		entry := &s.entries[i]
-		if entry.kind == gcExternConversionData && uint64(entry.ref) == word {
+		if entry.kind == gcExternConversionData && uint64(s.entryRefLocked(entry)) == word {
 			return entry.publicAnyWord, nil
 		}
 	}

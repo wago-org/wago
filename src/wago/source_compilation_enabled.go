@@ -167,7 +167,7 @@ func compileWithValidatedModuleInner(
 	if err := railshotAdmitSource(wasmBytes, m, requiredByModule); err != nil {
 		return nil, wrapContextError("compile", err)
 	}
-	v6FastGC := buildfeatures.GC != 0 && os.Getenv("WAGO_GC_PROFILE") != "" && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && requiredByModule.IsEnabled(CoreFeatureGC)
+	v6FastGC := buildfeatures.GC != 0 && cfg.gcProfile.IsV6Profile() && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && requiredByModule.IsEnabled(CoreFeatureGC)
 	hasGCOrTypedRef := buildfeatures.GC != 0 && !v6FastGC && (requiredByModule.IsEnabled(CoreFeatureGC) || requiredByModule.IsEnabled(CoreFeatureTypedFunctionReferences))
 	exactI31CoreSource := hasGCOrTypedRef && railshotI31CoreSource(wasmBytes)
 	exactGCRefEqSource := hasGCOrTypedRef && railshotGCRefEqSource(wasmBytes)
@@ -539,7 +539,11 @@ func compileWithValidatedModuleInner(
 		}
 	}
 	if nativeCollectorFrameRootsBuilt {
-		gcFrameRoots = newGCFrameRootPlanWithInstructions(m, exactNativeGCRoots, genericGCExecution, &gcFrameRootDiagnostic, gcOptAnalysis, customInstructions)
+		frameArg3 := genericGCExecution
+		if compiledArchitecture != 4 {
+			frameArg3 = v6FastGC
+		}
+		gcFrameRoots = newGCFrameRootPlanWithInstructions(m, exactNativeGCRoots, frameArg3, &gcFrameRootDiagnostic, gcOptAnalysis, customInstructions)
 	}
 	indexedFunctionRefTest, indexedFunctionRefCast := requirements.indexedFuncRefTest, requirements.indexedFuncRefCast
 	indexedFunctionRefOps := indexedFunctionRefTest || indexedFunctionRefCast
@@ -574,7 +578,7 @@ func compileWithValidatedModuleInner(
 			syncHostSlots = max(syncHostSlots, rv64GenericArrayFixedSlots)
 		}
 	}
-	compileOptions := railshotCompileOptions{BitCountFeatures: bitCountHostFeaturesSupported(), Workers: workers, DeferCodeMapping: true, Optimizations: cfg.optimizations, OptimizationSnapshot: cfg.optimizationSnapshot, OptimizationDeltas: cfg.optimizationDeltas, ElideBoundsChecks: elide, NoBoundsFacts: cfg.noDeferBounds, ImportBindings: dynamicBindings, SyncHostCalls: atomicWaitHelpers || ownedExceptionReferences || foreignFunctionSubtypeHelpers, SyncHostSlots: syncHostSlots, GCTypeSubtypingRefTest: gcFunctionRefTest, GCStructHelpers: gcStructHelpers, GCArrayHelpers: gcArrayHelpers, GCFrameRoots: gcFrameRoots, Interruptible: !wruntime.HostInterruptSupported(), MemoryPressureAt: pressureAt, MemoryPressure: pressure, CustomInstructions: customInstructions, Codegen: codegen.Options{Module: codegen.ModuleInfo{GCTypeDescs: gcMetadata.Descs, GCTypeLayouts: gcMetadata.Layouts}}, Stats: gcCodeStats, SourceMaps: codeProfileEnabled && cfg.codeProfile.IncludeSources(), UnwindMaps: codeProfileEnabled && cfg.codeProfile.IncludeUnwind(), Profile: codeProfileEnabled && cfg.codeProfile != nil}
+	compileOptions := railshotCompileOptions{BitCountFeatures: bitCountHostFeaturesSupported(), Workers: workers, DeferCodeMapping: true, Optimizations: cfg.optimizations, OptimizationSnapshot: cfg.optimizationSnapshot, OptimizationDeltas: cfg.optimizationDeltas, ElideBoundsChecks: elide, NoBoundsFacts: cfg.noDeferBounds, ImportBindings: dynamicBindings, SyncHostCalls: atomicWaitHelpers || ownedExceptionReferences || foreignFunctionSubtypeHelpers, SyncHostSlots: syncHostSlots, GCTypeSubtypingRefTest: gcFunctionRefTest, GCStructHelpers: gcStructHelpers, GCArrayHelpers: gcArrayHelpers, GCV6ABI: v6FastGC, GCFrameRoots: gcFrameRoots, Interruptible: !wruntime.HostInterruptSupported(), MemoryPressureAt: pressureAt, MemoryPressure: pressure, CustomInstructions: customInstructions, Codegen: codegen.Options{Module: codegen.ModuleInfo{GCTypeDescs: gcMetadata.Descs, GCTypeLayouts: gcMetadata.Layouts}}, Stats: gcCodeStats, SourceMaps: codeProfileEnabled && cfg.codeProfile.IncludeSources(), UnwindMaps: codeProfileEnabled && cfg.codeProfile.IncludeUnwind(), Profile: codeProfileEnabled && cfg.codeProfile != nil}
 	setCapturedOptimizationSelection(&compileOptions, cfg)
 	compileOptions.Codegen.Module.GCBodyViews = gcBodyViews
 	railshotConfigureResourceLimits(cfg, &compileOptions)
@@ -988,6 +992,13 @@ func compileWithValidatedModuleInner(
 			return nil, joinPrimary(errors.New("compile: invalid staged data range"), published.Close())
 		}
 		data.Bytes = wasmBytes[int(offset) : int(offset)+len(data.Bytes)]
+	}
+	published.gcV6ABI = v6FastGC
+	if !v6FastGC && buildfeatures.GC != 0 && requiredByModule.IsEnabled(CoreFeatureGC) && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) {
+		published.v6SourceBytes = append([]byte(nil), wasmBytes...)
+		cfgCopy := *cfg
+		published.v6CompileCfg = &cfgCopy
+		published.v6VariantBox = &v6CompiledVariantBox{}
 	}
 	return published, nil
 }

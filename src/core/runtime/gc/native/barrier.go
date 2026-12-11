@@ -109,6 +109,9 @@ func (c *Collector) writeBarrierObjectRange(parent Ref, child Ref, start, end ui
 // store; a one-pass sweep cannot resurrect descendants reclaimed earlier.
 func (c *Collector) WriteBarrierRoot(child Ref) {
 	if c.v6 != nil {
+		if child.IsObj() {
+			c.v6.store.Ctx.DirtyGlobals = 1
+		}
 		return
 	}
 	if !child.IsObj() || !c.validObjectRef(child) {
@@ -131,7 +134,7 @@ func (c *Collector) WriteBarrierRoot(child Ref) {
 // has exact frame-root metadata; frame refs must be supplied through RootSet.
 func (c *Collector) WriteBarrierSlot(kind SlotKind, index uint32, child Ref) {
 	if c.v6 != nil {
-		if kind == SlotGlobal {
+		if kind == SlotGlobal || kind == SlotTable {
 			c.v6.store.Ctx.DirtyGlobals = 1
 		}
 		return

@@ -325,9 +325,7 @@ func (r *Registry) RegisterGroup(canonicalKey string, specs []TypeSpec) (RecGrou
 			for j := 0; j < i; j++ {
 				r.storeDescLocked(ids[j], nil)
 			}
-			for _, id := range ids {
-				r.freeIDs = append(r.freeIDs, id)
-			}
+			r.freeIDs = append(r.freeIDs, ids...)
 			return RecGroupHandle{}, err
 		}
 		descs[i] = d

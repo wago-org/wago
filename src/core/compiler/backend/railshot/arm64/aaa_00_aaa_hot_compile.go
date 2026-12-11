@@ -980,7 +980,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		defer releaseSerialCompileScratch(owner)
 		sc := owner.prepare(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints, immutableTable)
-		sc.v6GCABI = os.Getenv("WAGO_GC_PROFILE") != ""
+		sc.v6GCABI = opts.GCV6ABI
 		sc.mappedOperands = mapOperands
 		releaseStack := sc.mappedOperands
 		if releaseStack {
@@ -2206,6 +2206,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// local area fits exactly in uint32 slots. Construct the type and home
 	// tables together, converting each declared-local run only once.
 	f.v6NonNullLocalMask = 0
+	f.v6ArrayRefLocalMask = 0
 	f.v6NullCheckedLocalMask = 0
 	f.v6FreshNurseryLocalMask = 0
 	f.v6FreshNurseryStackID = nilNodeID
@@ -2229,11 +2230,31 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.v6StructSetFused = false
 	f.v6HasLocalLastGet = false
 	i, slots := 0, 0
+	isArrayRefValType := func(vt wasm.ValType) bool {
+		if vt.Kind() != wasm.ValRef {
+			return false
+		}
+		h := vt.Ref().Heap()
+		if h.Kind() == wasm.HeapDefType {
+			k, ok := h.DefCompKind()
+			return ok && k == wasm.CompArray
+		}
+		if h.Kind() != wasm.HeapTypeIndex {
+			return false
+		}
+		st, ok := f.m.TypeSubType(h.Type().Index)
+		return ok && st.Comp.Kind == wasm.CompArray
+	}
 	for _, param := range ft.Params {
 		typ := mtOf(param)
 		f.localType[i], f.localSlot[i] = typ, uint32(slots)
-		if i < 64 && param.Kind() == wasm.ValRef && !param.Ref().Nullable() {
-			f.v6NonNullLocalMask |= 1 << uint(i)
+		if i < 64 {
+			if param.Kind() == wasm.ValRef && !param.Ref().Nullable() {
+				f.v6NonNullLocalMask |= 1 << uint(i)
+			}
+			if isArrayRefValType(param) {
+				f.v6ArrayRefLocalMask |= 1 << uint(i)
+			}
 		}
 		slots += typ.stackSlots()
 		i++
@@ -2241,12 +2262,16 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	for _, run := range c.Locals.Runs {
 		typ := mtOf(run.Type)
 		nonNull := run.Type.Kind() == wasm.ValRef && !run.Type.Ref().Nullable()
+		arrRef := isArrayRefValType(run.Type)
 		nonNeg := typ == mtI32
 		for k := uint32(0); k < run.Count; k++ {
 			f.localType[i], f.localSlot[i] = typ, uint32(slots)
 			if i < 64 {
 				if nonNull {
 					f.v6NonNullLocalMask |= 1 << uint(i)
+				}
+				if arrRef {
+					f.v6ArrayRefLocalMask |= 1 << uint(i)
 				}
 				if nonNeg {
 					f.v6NonNegMask |= 1 << uint(i)

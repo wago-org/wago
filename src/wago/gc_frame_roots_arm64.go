@@ -12,7 +12,6 @@ package wago
 import (
 	"bytes"
 	"fmt"
-	"os"
 
 	railarm64 "github.com/wago-org/wago/src/core/compiler/backend/railshot/arm64"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -27,7 +26,7 @@ import (
 // supports liveness-exact collector locals, hidden operand spills, direct and
 // recursive calls, direct host re-entry, same-domain foreign calls,
 // mutable/shared GC globals and collector tables, and fixed EH payload roots.
-func newGCFrameRootPlan(m *wasm.Module, exactRoots, _ bool, diagnostic *string, analysis *wasm.ValidatedModuleAnalysis) *shared.GCModuleFrameRootPlan {
+func newGCFrameRootPlan(m *wasm.Module, exactRoots, v6FastLeaf bool, diagnostic *string, analysis *wasm.ValidatedModuleAnalysis) *shared.GCModuleFrameRootPlan {
 	if diagnostic != nil {
 		*diagnostic = ""
 	}
@@ -106,7 +105,6 @@ func newGCFrameRootPlan(m *wasm.Module, exactRoots, _ bool, diagnostic *string, 
 	ehMapIndex := 0
 	livenessScratch := acquireGCFrameLivenessScratch()
 	defer releaseGCFrameLivenessScratch(livenessScratch)
-	v6FastLeaf := os.Getenv("WAGO_GC_PROFILE") != ""
 	analysisValid := analysis != nil && analysis.ValidFor(m)
 	importedFuncs := m.ImportedFuncCount()
 	for function := range m.Code {

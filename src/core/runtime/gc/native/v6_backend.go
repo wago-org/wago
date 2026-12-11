@@ -89,7 +89,10 @@ func newV6Collector(config Config, types []TypeDesc) (*Collector, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = wruntime.RegisterGCGuardCage(eng.Cage.Base())
+	if err := wruntime.RegisterGCGuardCage(eng.Cage.Base()); err != nil {
+		_ = eng.Close()
+		return nil, err
+	}
 	st, err := eng.NewStore(v6cfg)
 	if err != nil {
 		_ = eng.Close()
@@ -443,11 +446,9 @@ func (c *Collector) v6NewStruct(typeID TypeID, fields []Value, checkDef bool, ro
 	}
 	// If fields contains refs, root them across allocation in case Minor GC moves them!
 	var fieldRefs []Ref
-	if fields != nil {
-		for _, fv := range fields {
-			if isCollectorRefKind(fv.Kind) || fv.Ref != 0 {
-				fieldRefs = append(fieldRefs, fv.Ref)
-			}
+	for _, fv := range fields {
+		if isCollectorRefKind(fv.Kind) || fv.Ref != 0 {
+			fieldRefs = append(fieldRefs, fv.Ref)
 		}
 	}
 	var combinedRoots RootSet = roots

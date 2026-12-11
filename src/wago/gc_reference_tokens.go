@@ -278,13 +278,17 @@ func (s *referenceStore) stageGCRefArgument(target *Instance, token uint64, requ
 	if ownerRecord == nil || ownerRecord.resourcesReleased || targetRecord == nil || targetRecord.resourcesReleased || owner.refStore != s || target.refStore != s || owner.gc == nil || owner.gc != target.gc {
 		return gc.Null(), fmt.Errorf("GC reference token belongs to a different collector domain")
 	}
-	if required.Kind != ValueTypeReference || !target.gcRefMatchesValueType(current.ref, required) {
+	liveRef := owner.gc.GlobalSlot(current.slot)
+	if liveRef == gc.Null() {
+		liveRef = current.ref
+	}
+	if required.Kind != ValueTypeReference || !target.gcRefMatchesValueType(liveRef, required) {
 		return gc.Null(), fmt.Errorf("GC reference token does not match the required structural argument type")
 	}
-	if err := targetState.argumentRoots().stage(target.gc, current.ref); err != nil {
+	if err := targetState.argumentRoots().stage(target.gc, liveRef); err != nil {
 		return gc.Null(), fmt.Errorf("root GC reference argument: %w", err)
 	}
-	return current.ref, nil
+	return liveRef, nil
 }
 
 // publishGCRefGlobal authenticates one public token and installs its compact
@@ -324,13 +328,17 @@ func (s *referenceStore) publishGCRefGlobal(target *Instance, token uint64, requ
 	if ownerRecord == nil || ownerRecord.resourcesReleased || targetRecord == nil || targetRecord.resourcesReleased || owner.refStore != s || target.refStore != s || owner.gc == nil || owner.gc != target.gc {
 		return gc.Null(), fmt.Errorf("GC reference token belongs to a different collector domain")
 	}
-	if required.Kind != ValueTypeReference || !target.gcRefMatchesValueType(current.ref, required) {
+	liveRef := owner.gc.GlobalSlot(current.slot)
+	if liveRef == gc.Null() {
+		liveRef = current.ref
+	}
+	if required.Kind != ValueTypeReference || !target.gcRefMatchesValueType(liveRef, required) {
 		return gc.Null(), fmt.Errorf("GC reference token does not match the required structural global type")
 	}
-	if err := target.gc.SetGlobalSlot(slot, current.ref); err != nil {
+	if err := target.gc.SetGlobalSlot(slot, liveRef); err != nil {
 		return gc.Null(), fmt.Errorf("root GC reference global: %w", err)
 	}
-	return current.ref, nil
+	return liveRef, nil
 }
 
 func (in *Instance) rootGCHostArguments(token gcHostActivationToken, dispatch uint32, args []uint64) error {
@@ -437,7 +445,11 @@ func (s *referenceStore) stageGCHostResult(target *Instance, parked gcHostActiva
 	if ownerRecord == nil || ownerRecord.resourcesReleased || targetRecord == nil || targetRecord.resourcesReleased || owner.refStore != s || target.refStore != s || owner.gc == nil || owner.gc != target.gc {
 		return gc.Null(), fmt.Errorf("GC host result token belongs to a different collector domain")
 	}
-	if required.Kind != ValueTypeReference || !target.gcRefMatchesValueType(current.ref, required) {
+	liveRef := owner.gc.GlobalSlot(current.slot)
+	if liveRef == gc.Null() {
+		liveRef = current.ref
+	}
+	if required.Kind != ValueTypeReference || !target.gcRefMatchesValueType(liveRef, required) {
 		return gc.Null(), fmt.Errorf("GC host result token does not match the required structural result type")
 	}
 	// Multiple public roots can park on the same producer control frame. The
@@ -450,10 +462,10 @@ func (s *referenceStore) stageGCHostResult(target *Instance, parked gcHostActiva
 	if int(roots.count) >= len(roots.slots) {
 		return gc.Null(), fmt.Errorf("GC host result count exceeds %d", len(roots.slots))
 	}
-	if err := roots.add(target.gc, current.ref, gc.RootForeignInstance); err != nil {
+	if err := roots.add(target.gc, liveRef, gc.RootForeignInstance); err != nil {
 		return gc.Null(), fmt.Errorf("root GC host result: %w", err)
 	}
-	return current.ref, nil
+	return liveRef, nil
 }
 
 func (in *Instance) clearGCHostResultRoots(token gcHostActivationToken) {

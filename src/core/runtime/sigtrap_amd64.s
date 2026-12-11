@@ -92,7 +92,7 @@ next:
 	// Require saved R12 (gcCageBaseReg, +72 in Linux ucontext) == cageBase
 	// and active linMem in saved RBX (+128).
 	LEAQ	·gcGuardRegions(SB), R10
-	MOVQ	$64, R11
+	MOVQ	$256, R11
 gcscan:
 	MOVQ	0(R10), R9              // cageBase
 	TESTQ	R9, R9

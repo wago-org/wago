@@ -248,7 +248,21 @@ func (e *Engine) Close() error {
 	e.mu.Unlock()
 
 	e.workerWG.Wait()
+	// Drain any stores still queued in workCh whose workers exited on stopCh,
+	// and clear workerScheduled so Store.closeInternal never waits forever.
+	for {
+		select {
+		case s := <-e.workCh:
+			if s != nil {
+				s.workerScheduled.Store(false)
+			}
+		default:
+			goto drained
+		}
+	}
+drained:
 	for _, s := range stores {
+		s.workerScheduled.Store(false)
 		s.closeInternal()
 	}
 	return e.Cage.Close()

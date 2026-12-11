@@ -1830,6 +1830,9 @@ type CompileOptions struct {
 	// helper products selected by src/wago. It is compile-only and never serialized.
 	GCArrayHelpers bool
 
+	// GCV6ABI selects the v6 WasmGC 32-bit WasmRef cage ABI (SLUICE/DREDGE/BUMP).
+	GCV6ABI bool
+
 	// GCFrameRoots is the optional exact single-frame GC root-publication plan.
 	// The backend verifies allocating helper stack shape and records final frame
 	// size. It is absent for ordinary modules and unsupported products.
@@ -2167,7 +2170,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc := owner.prepare(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
 		sc.mappedOperands = shouldMapOperands(totalBody)
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints)
-		sc.v6GCABI = os.Getenv("WAGO_GC_PROFILE") != ""
+		sc.v6GCABI = opts.GCV6ABI
 		sc.amd64Features = opts.AMD64Features
 		sc.guardVectorCache = guardVectorCache
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
@@ -2442,7 +2445,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	pressureAt := shared.PressureThreshold(opts.MemoryPressureAt, codeCap)
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints)
-	v6GCABI := os.Getenv("WAGO_GC_PROFILE") != ""
+	v6GCABI := opts.GCV6ABI
 	var pressureBytes atomic.Int64
 	var pressureOnce sync.Once
 	for i := range states {

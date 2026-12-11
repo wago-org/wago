@@ -881,6 +881,13 @@ func inlineRecursiveLeafFunc(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, in
 	if ifEnd < 5 || insts[ifEnd-1].op != 0x0f {
 		return fn, false
 	}
+	// Soundness: leafExpr is pasted directly into the caller without allocating
+	// fresh zero-initialized callee locals, so reject any local.get/set/tee.
+	for j := 3; j < ifEnd-1; j++ {
+		if insts[j].op == 0x20 || insts[j].op == 0x21 || insts[j].op == 0x22 {
+			return fn, false
+		}
+	}
 	leafExpr := fn.BodyBytes[insts[3].start:insts[ifEnd-1].start]
 
 	// Count self-calls in the remainder of the function (after ifEnd).
@@ -938,10 +945,26 @@ func inlineRecursiveLeafFunc(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, in
 			}
 			leaf1 = append(leaf1, fn.BodyBytes[p:insts[len(insts)-1].start]...)
 
-			// If leaf1 is small (<= 32 bytes), also specialize p == 2 (leaf2)
-			// to eliminate 75% of all recursive calls in divide-and-conquer trees!
+			// If leaf1 is small (<= 32 bytes) and does not access any local outside
+			// sub1Spans (so pasting leaf1 inside p == 2 does not read outer param 0
+			// or stale callee locals), also specialize p == 2 (leaf2) to eliminate
+			// 75% of all recursive calls in divide-and-conquer trees!
+			leaf1UsesLocal := false
+			spanIdx := 0
+			for j := ifEnd + 1; j < len(insts)-1; j++ {
+				if spanIdx < len(sub1Spans) && j >= sub1Spans[spanIdx].start && j <= sub1Spans[spanIdx].end {
+					if j == sub1Spans[spanIdx].end {
+						spanIdx++
+					}
+					continue
+				}
+				if insts[j].op == 0x20 || insts[j].op == 0x21 || insts[j].op == 0x22 {
+					leaf1UsesLocal = true
+					break
+				}
+			}
 			var leaf2 []byte
-			if len(leaf1) <= 32 {
+			if len(leaf1) <= 32 && !leaf1UsesLocal {
 				p = insts[ifEnd+1].start
 				for _, sp := range sub1Spans {
 					leaf2 = append(leaf2, fn.BodyBytes[p:insts[sp.start].start]...)

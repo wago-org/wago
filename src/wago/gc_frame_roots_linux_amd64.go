@@ -11,7 +11,6 @@ package wago
 
 import (
 	"fmt"
-	"os"
 
 	railamd64 "github.com/wago-org/wago/src/core/compiler/backend/railshot/amd64"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -25,7 +24,7 @@ import (
 // arenas for larger configured populations. Dead-at-all-sites locals are
 // removed before variable-sized per-site vectors are emitted. Each function
 // gets independent compile state so workers may populate maps in parallel.
-func newGCFrameRootPlan(m *wasm.Module, exactRoots, _ bool, diagnostic *string, analysis *wasm.ValidatedModuleAnalysis) *shared.GCModuleFrameRootPlan {
+func newGCFrameRootPlan(m *wasm.Module, exactRoots, v6FastLeaf bool, diagnostic *string, analysis *wasm.ValidatedModuleAnalysis) *shared.GCModuleFrameRootPlan {
 	if diagnostic != nil {
 		*diagnostic = ""
 	}
@@ -96,7 +95,6 @@ func newGCFrameRootPlan(m *wasm.Module, exactRoots, _ bool, diagnostic *string, 
 	ehMapIndex := 0
 	livenessScratch := acquireGCFrameLivenessScratch()
 	defer releaseGCFrameLivenessScratch(livenessScratch)
-	v6FastLeaf := os.Getenv("WAGO_GC_PROFILE") != ""
 	analysisValid := analysis != nil && analysis.ValidFor(m)
 	for function := range m.Code {
 		hasFixedRoots := false

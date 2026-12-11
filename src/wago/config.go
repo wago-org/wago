@@ -254,12 +254,13 @@ type RuntimeConfig struct {
 	maxNativeCodeBytes       uint64
 	boundsChecks             BoundsCheckMode
 	boundsChecksSet          bool
-	noDeferBounds            bool   // disable skipping of provably-redundant bounds checks (default: enabled)
-	functionWorkers          int    // function validation/codegen: 0 adaptive; 1 serial; >1 forced maximum
-	nativeStackBytes         uint64 // per-Engine foreign execution stack capacity
-	gcCodeTelemetry          bool   // collect code-neutral per-family WasmGC native byte attribution
-	independentInstances     bool   // allow unrelated instances to execute native code concurrently
-	lazyCompilation          bool   // compile local functions on demand into incremental MAP_JIT Arena B
+	noDeferBounds            bool      // disable skipping of provably-redundant bounds checks (default: enabled)
+	functionWorkers          int       // function validation/codegen: 0 adaptive; 1 serial; >1 forced maximum
+	nativeStackBytes         uint64    // per-Engine foreign execution stack capacity
+	gcCodeTelemetry          bool      // collect code-neutral per-family WasmGC native byte attribution
+	gcProfile                GCProfile // explicit or env-selected GC profile for compile-time ABI selection
+	independentInstances     bool      // allow unrelated instances to execute native code concurrently
+	lazyCompilation          bool      // compile local functions on demand into incremental MAP_JIT Arena B
 	instanceLimits           *runtimeInstanceLimits
 }
 
@@ -327,6 +328,9 @@ func NewRuntimeConfig() *RuntimeConfig {
 		nativeStackBytes:     DefaultNativeStackBytes,
 		independentInstances: true,
 		lazyCompilation:      lazyCompilationSupported && os.Getenv("WAGO_LAZY_COMPILE") != "0",
+	}
+	if p, ok := envGCProfileOverride(); ok {
+		config.gcProfile = p
 	}
 	if optKnobMutated.Load() {
 		config.initializeOptimizationDefaults()
