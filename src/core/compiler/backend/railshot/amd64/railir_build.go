@@ -1395,11 +1395,14 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			return false, 0, 0
 		}
 	}
-	if loops > 0 && calls > 0 {
+	if loops > 0 && (calls > 0 || coldTraps > 0) {
 		return false, 0, 0
 	}
-	if coldTraps > 0 && len(body) > 256 {
-		return false, 0, 0
+	if coldTraps > 0 {
+		if len(body) > 160 {
+			return false, 0, 0
+		}
+		return true, 1, 0
 	}
 	return true, calls, loops
 }
