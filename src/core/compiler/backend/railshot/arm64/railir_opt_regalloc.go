@@ -2530,10 +2530,20 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			if nd.op == irCall || nd.op == irCallIndirect {
 				cgp := ^regMask(0)
 				cfp := ^regMask(0)
-				if nd.op == irCall && int(nd.imm32) < len(calleeClobbers) && calleeClobbers[nd.imm32].valid {
+				tgt := -1
+				if nd.op == irCall {
+					tgt = int(nd.imm32)
+				} else if int64(nd.imm64) >= 0 {
+					tgt = int(int64(nd.imm64))
+				}
+				if tgt >= 0 && tgt < len(calleeClobbers) && calleeClobbers[tgt].valid {
 					var argGP, argFP regMask
 					nGP, nFP := 0, 0
-					for ai := uint16(0); ai < nd.arg1; ai++ {
+					nArgs := nd.arg1
+					if nd.op == irCallIndirect {
+						nArgs--
+					}
+					for ai := uint16(0); ai < nArgs; ai++ {
 						if f.nodes[f.extraArgs[nd.arg0+ai]].typ.isFloat() {
 							argFP = argFP.add(Reg(nFP))
 							nFP++
@@ -2549,8 +2559,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 							argGP = argGP.add(0)
 						}
 					}
-					cgp = calleeClobbers[nd.imm32].gp | argGP
-					cfp = calleeClobbers[nd.imm32].fp | argFP
+					cgp = calleeClobbers[tgt].gp | argGP
+					cfp = calleeClobbers[tgt].fp | argFP
 				}
 				if calleeSavedABI {
 					cgp &^= calleeSavedGP

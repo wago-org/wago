@@ -3062,10 +3062,7 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	e.clobberScratchGP()
 	e.clobberScratchFP()
 
-	monoLocal := -1
-	if skipHome {
-		monoLocal = e.f.immutableTableMonoTarget(nd.imm32, canon)
-	}
+	monoLocal := int(int64(nd.imm64))
 	if monoLocal >= 0 {
 		blOff := a.Bl()
 		e.f.relocs = append(e.f.relocs, callReloc{

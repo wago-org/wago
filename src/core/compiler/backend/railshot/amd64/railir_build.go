@@ -1347,6 +1347,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 	r := wasm.NewReader(body)
 	var imm wasm.InstructionImmediate
 	calls := 0
+	coldTraps := 0
 	loops := 0
 	for r.HasNext() {
 		op, err := r.Byte()
@@ -1366,10 +1367,22 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			}
 			continue
 		case 0x10:
+			if _, err := r.U32(); err != nil {
+				return false, 0, 0
+			}
+			peek := *r
+			if nextOp, err := peek.Byte(); err == nil && nextOp == 0x00 {
+				coldTraps++
+				if coldTraps > 2 {
+					return false, 0, 0
+				}
+				continue
+			}
 			calls++
 			if calls > 1 {
 				return false, 0, 0
 			}
+			continue
 		case 0x02, 0x04:
 			if _, err := r.I64(); err != nil {
 				return false, 0, 0
@@ -1383,6 +1396,9 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 		}
 	}
 	if loops > 0 && calls > 0 {
+		return false, 0, 0
+	}
+	if coldTraps > 0 && len(body) > 256 {
 		return false, 0, 0
 	}
 	return true, calls, loops
@@ -1449,7 +1465,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				for _, lr := range c.Locals.Runs {
 					nLoc += int(lr.Count)
 				}
-				if nLoc <= 16 && len(b.valStack) >= p {
+				if nLoc <= 32 && len(b.valStack) >= p {
 					lTypes := make([]machineType, 0, nLoc)
 					typesOK := true
 					for _, pt := range ft.Params {

@@ -1351,6 +1351,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 	r := wasm.NewReader(body)
 	var imm wasm.InstructionImmediate
 	calls := 0
+	coldTraps := 0
 	loops := 0
 	for r.HasNext() {
 		op, err := r.Byte()
@@ -1370,10 +1371,22 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			}
 			continue
 		case 0x10:
+			if _, err := r.U32(); err != nil {
+				return false, 0, 0
+			}
+			peek := *r
+			if nextOp, err := peek.Byte(); err == nil && nextOp == 0x00 {
+				coldTraps++
+				if coldTraps > 2 {
+					return false, 0, 0
+				}
+				continue
+			}
 			calls++
 			if calls > 1 {
 				return false, 0, 0
 			}
+			continue
 		case 0x02, 0x04:
 			if _, err := r.I64(); err != nil {
 				return false, 0, 0
@@ -1387,6 +1400,9 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 		}
 	}
 	if loops > 0 && calls > 0 {
+		return false, 0, 0
+	}
+	if coldTraps > 0 && len(body) > 256 {
 		return false, 0, 0
 	}
 	return true, calls, loops
@@ -1454,7 +1470,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				for _, lr := range c.Locals.Runs {
 					nLoc += int(lr.Count)
 				}
-				if nLoc <= 24 && len(b.valStack) >= p {
+				if nLoc <= 32 && len(b.valStack) >= p {
 					lTypes := make([]machineType, 0, nLoc)
 					typesOK := true
 					for _, pt := range ft.Params {
@@ -1592,8 +1608,39 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 	if !ok || !sigFitsRegABI(ft) || len(ft.Results) > 1 {
 		return errRailIRFallback
 	}
-	if _, ok := b.m.StructuralTypeKeyChecked(typeIdx); !ok {
+	canon, ok := b.m.StructuralTypeKeyChecked(typeIdx)
+	if !ok {
 		return errRailIRFallback
+	}
+	monoLocal := int64(-1)
+	if b.immutableTable.preparedLocal && b.m.ImportedFuncCount() == 0 {
+		if target, tok := b.m.TypeSubType(typeIdx); tok && target.Final {
+			if b.immutableTable.typed && b.immutableTable.typeKey == canon && b.immutableTable.monomorphicTarget >= 0 {
+				monoLocal = int64(b.immutableTable.monomorphicTarget)
+			} else {
+				found := -1
+				for local := range b.m.Code {
+					if !directPreparedMarked(b.immutableTable.preparedTargets, local) {
+						continue
+					}
+					declared, valid := b.m.FuncTypeIndex(uint32(local))
+					if !valid {
+						found = -1
+						break
+					}
+					cand, valid := b.m.StructuralTypeKeyChecked(declared.Index)
+					if !valid || cand != canon {
+						continue
+					}
+					if found >= 0 && found != local {
+						found = -1
+						break
+					}
+					found = local
+				}
+				monoLocal = int64(found)
+			}
+		}
 	}
 	p := len(ft.Params)
 	if len(b.valStack) < p+1 {
@@ -1620,7 +1667,7 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 		}
 	}
 	id, err := b.addNode(irNode{
-		op: irCallIndirect, typ: resT, arg0: uint16(argStart), arg1: uint16(p + 1), imm32: typeIdx,
+		op: irCallIndirect, typ: resT, arg0: uint16(argStart), arg1: uint16(p + 1), imm32: typeIdx, imm64: uint64(monoLocal),
 	})
 	if err != nil {
 		return err
