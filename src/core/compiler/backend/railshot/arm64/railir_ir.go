@@ -34,8 +34,9 @@ const (
 	irNop irOp = iota
 	irParam    // imm32 = param index
 	irPhi      // arg0 = phi index in fn.phis
-	irCopy     // arg0 = source ValueID (for live-range splitting at loop exits)
-	irHostBase // arg0 = i32 guest addr -> X26 + UXTW(addr) (mtI64, hoisted out of call-free loops)
+	irCopy          // arg0 = source ValueID (for live-range splitting at loop exits)
+	irHostBase      // arg0 = i32 guest addr -> X26 + UXTW(addr) (mtI64, hoisted out of call-free loops)
+	irHostConstBase // imm32 = guest const offset -> X26 + uint64(imm32) (mtI64, hoisted table base)
 	irConstI32 // imm64 = int32 value
 	irConstI64 // imm64 = int64 value
 	irConstF32 // imm64 = float32 bits
@@ -226,8 +227,10 @@ const (
 	irMemI16U  uint8 = 7 // 2B unsigned
 	irMemI32S  uint8 = 8 // 4B signed -> i64
 	irMemI32U  uint8 = 9 // 4B unsigned -> i64
-	// Flag OR'd into irNode.sub when arg0 is already an irHostBase (X26 + UXTW(addr)).
-	irMemHostBaseFlag uint8 = 0x80
+	// Flags OR'd into irNode.sub for hoisted host bases.
+	irMemHostBaseFlag  uint8 = 0x80 // arg0 is irHostBase (X26 + UXTW(addr)), imm32 is disp
+	irMemConstBaseFlag uint8 = 0x40 // arg2 is irHostConstBase (X26 + offset), arg0 is i32 index
+	irMemFlagMask      uint8 = 0xC0
 )
 
 func (op irOp) isPure() bool {

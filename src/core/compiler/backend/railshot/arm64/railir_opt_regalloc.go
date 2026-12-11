@@ -116,8 +116,19 @@ func (f *irFunc) runDCE() {
 			mark(nd.arg0)
 			mark(nd.arg1)
 			mark(nd.arg2)
-		case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irUnreachable, irNop:
-		case irCopy, irHostBase, irLoad, irGlobalSet, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+		case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irUnreachable, irNop:
+		case irLoad:
+			mark(nd.arg0)
+			if nd.sub&irMemConstBaseFlag != 0 {
+				mark(nd.arg2)
+			}
+		case irStore:
+			mark(nd.arg0)
+			mark(nd.arg1)
+			if nd.sub&irMemConstBaseFlag != 0 {
+				mark(nd.arg2)
+			}
+		case irCopy, irHostBase, irGlobalSet, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
 			irI64Clz, irI64Ctz, irI64Popcnt,
 			irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 			irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -191,11 +202,14 @@ func (f *irFunc) runDCE() {
 				countUse(nd.arg0, inLoop)
 				countUse(nd.arg1, inLoop)
 				countUse(nd.arg2, inLoop)
-			case irParam, irGlobalGet, irMemSize, irUnreachable, irNop:
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irUnreachable, irNop:
 			default:
 				countUse(nd.arg0, inLoop)
 				if nd.arg1 != railIRNoVal && nd.op != irLoad && nd.op != irGlobalSet {
 					countUse(nd.arg1, inLoop)
+				}
+				if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0 {
+					countUse(nd.arg2, inLoop)
 				}
 			}
 		}
@@ -369,7 +383,7 @@ func (f *irFunc) runLICM(guardMode bool) {
 					if nd.imm32 == 0 || !isInvariant(nd.arg0) || f.nodes[nd.arg0].op.isConst() {
 						continue
 					}
-					sz := uint32(irMemSizeBytes(nd.sub &^ irMemHostBaseFlag))
+					sz := uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask))
 					if nd.imm32%sz == 0 && nd.imm32/sz <= 4095 {
 						baseUses[nd.arg0]++
 					}
@@ -397,15 +411,72 @@ func (f *irFunc) runLICM(guardMode bool) {
 					}
 					for _, nid := range b.nodes {
 						nd := &f.nodes[nid]
-						if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemHostBaseFlag != 0 || nd.imm32 == 0 {
+						if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemFlagMask != 0 || nd.imm32 == 0 {
 							continue
 						}
 						if hbID, ok := hoistedBase[nd.arg0]; ok {
-							sz := uint32(irMemSizeBytes(nd.sub &^ irMemHostBaseFlag))
+							sz := uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask))
 							if nd.imm32%sz == 0 && nd.imm32/sz <= 4095 {
 								nd.arg0 = hbID
 								nd.sub |= irMemHostBaseFlag
 							}
+						}
+					}
+				}
+			}
+			// Hoist static table bases X_table = X26 + uint64(offset) for loads/stores
+			// with unencodable or large constant offsets (collapsing 5 insns -> 1 LDR/STR!).
+			constOffUses := make(map[uint32]int)
+			for ri := hdrRPO; ri <= endRPO; ri++ {
+				b := &f.blocks[f.rpo[ri]]
+				if b.loopDepth < hdr.loopDepth {
+					continue
+				}
+				for _, nid := range b.nodes {
+					nd := &f.nodes[nid]
+					if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemFlagMask != 0 || nd.imm32 == 0 {
+						continue
+					}
+					if f.nodes[nd.arg0].op.isConst() {
+						continue
+					}
+					sz := uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask))
+					if nd.imm32 > 4095 || nd.imm32%sz != 0 || nd.imm32/sz > 4095 {
+						constOffUses[nd.imm32]++
+					}
+				}
+			}
+			hoistedConst := make(map[uint32]uint16)
+			constCount := 0
+			for off, cnt := range constOffUses {
+				if cnt >= 1 && constCount < 4 && len(f.nodes) < railIRMaxNodes-1 {
+					cbID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: irHostConstBase, typ: mtI64, arg0: railIRNoVal, arg1: railIRNoVal, imm32: off,
+						block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					f.blocks[preID].nodes = append(f.blocks[preID].nodes, cbID)
+					hoistedConst[off] = cbID
+					constCount++
+				}
+			}
+			if constCount > 0 {
+				for ri := hdrRPO; ri <= endRPO; ri++ {
+					b := &f.blocks[f.rpo[ri]]
+					if b.loopDepth < hdr.loopDepth {
+						continue
+					}
+					for _, nid := range b.nodes {
+						nd := &f.nodes[nid]
+						if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemFlagMask != 0 || nd.imm32 == 0 {
+							continue
+						}
+						if f.nodes[nd.arg0].op.isConst() {
+							continue
+						}
+						if cbID, ok := hoistedConst[nd.imm32]; ok {
+							nd.arg2 = cbID
+							nd.sub |= irMemConstBaseFlag
 						}
 					}
 				}
@@ -725,11 +796,14 @@ func (f *irFunc) splitCallFreeLoopExits() {
 					remap(&nd.arg0)
 					remap(&nd.arg1)
 					remap(&nd.arg2)
-				case irParam, irGlobalGet, irMemSize, irUnreachable, irNop:
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irUnreachable, irNop:
 				default:
 					remap(&nd.arg0)
 					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irLoad && nd.op != irGlobalSet {
 						remap(&nd.arg1)
+					}
+					if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0 {
+						remap(&nd.arg2)
 					}
 				}
 			}
@@ -846,8 +920,19 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				markUse(bid, nd.arg0)
 				markUse(bid, nd.arg1)
 				markUse(bid, nd.arg2)
-			case irParam, irGlobalGet, irMemSize, irUnreachable, irNop:
-			case irCopy, irHostBase, irLoad, irGlobalSet, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irUnreachable, irNop:
+			case irLoad:
+				markUse(bid, nd.arg0)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					markUse(bid, nd.arg2)
+				}
+			case irStore:
+				markUse(bid, nd.arg0)
+				markUse(bid, nd.arg1)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					markUse(bid, nd.arg2)
+				}
+			case irCopy, irHostBase, irGlobalSet, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
 				irI64Clz, irI64Ctz, irI64Popcnt,
 				irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 				irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -1011,8 +1096,19 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				extend(nd.arg0, usePos)
 				extend(nd.arg1, usePos)
 				extend(nd.arg2, usePos)
-			case irParam, irGlobalGet, irMemSize, irUnreachable, irNop:
-			case irCopy, irHostBase, irLoad, irGlobalSet, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irUnreachable, irNop:
+			case irLoad:
+				extend(nd.arg0, usePos)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					extend(nd.arg2, usePos)
+				}
+			case irStore:
+				extend(nd.arg0, usePos)
+				extend(nd.arg1, usePos)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					extend(nd.arg2, usePos)
+				}
+			case irCopy, irHostBase, irGlobalSet, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
 				irI64Clz, irI64Ctz, irI64Popcnt,
 				irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 				irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -1112,7 +1208,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				noteUse(nd.arg0, upos)
 				noteUse(nd.arg1, upos)
 				noteUse(nd.arg2, upos)
-			case irParam, irGlobalGet, irMemSize, irUnreachable, irNop,
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irUnreachable, irNop,
 				irConstI32, irConstI64, irConstF32, irConstF64:
 			default:
 				addW(nd.arg0, w)
@@ -1120,6 +1216,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				if nd.arg1 != railIRNoVal && nd.op != irLoad && nd.op != irGlobalSet {
 					addW(nd.arg1, w)
 					noteUse(nd.arg1, upos)
+				}
+				if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0 {
+					addW(nd.arg2, w)
+					noteUse(nd.arg2, upos)
 				}
 			}
 		}

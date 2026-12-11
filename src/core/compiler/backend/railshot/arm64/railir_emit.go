@@ -386,11 +386,14 @@ func (e *irEmitter) computeUsesAndFusions() {
 				inc(nd.arg0)
 				inc(nd.arg1)
 				inc(nd.arg2)
-			case irParam, irGlobalGet, irMemSize, irUnreachable, irNop:
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irUnreachable, irNop:
 			default:
 				inc(nd.arg0)
 				if nd.arg1 != railIRNoVal && nd.op != irLoad && nd.op != irGlobalSet {
 					inc(nd.arg1)
+				}
+				if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0 {
+					inc(nd.arg2)
 				}
 			}
 		}
@@ -707,6 +710,18 @@ func (e *irEmitter) emitNode(nid uint16) {
 		rA := e.loadGP(nd.arg0, X0)
 		d := e.destGP(nd, X0)
 		a.AddExtUXTW(d, linMemReg, rA)
+		e.commitGP(nd, d)
+		return
+
+	case irHostConstBase:
+		d := e.destGP(nd, X0)
+		off := uint64(nd.imm32)
+		if off <= 4095 {
+			a.AddImm64(d, linMemReg, uint32(off))
+		} else {
+			a.MovImm64(X17, off)
+			a.Add64(d, linMemReg, X17)
+		}
 		e.commitGP(nd, d)
 		return
 
@@ -1699,7 +1714,7 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int) (base R
 
 func (e *irEmitter) emitLoad(nd *irNode) {
 	a := e.f.a
-	sub := nd.sub &^ irMemHostBaseFlag
+	sub := nd.sub &^ irMemFlagMask
 	size := irMemSizeBytes(sub)
 	var base Reg
 	var disp int32
@@ -1711,6 +1726,13 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 			e.clobberX16()
 		}
 		disp = int32(nd.imm32)
+	} else if nd.sub&irMemConstBaseFlag != 0 {
+		base = e.loadGP(nd.arg2, X16)
+		if base == X16 {
+			e.clobberX16()
+		}
+		idxReg = e.loadGP(nd.arg0, X0)
+		useIdx = true
 	} else {
 		base, disp, useIdx, idxReg = e.emitMemBase(nd.arg0, nd.imm32, size)
 	}
@@ -1783,7 +1805,7 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 
 func (e *irEmitter) emitStore(nd *irNode) {
 	a := e.f.a
-	sub := nd.sub &^ irMemHostBaseFlag
+	sub := nd.sub &^ irMemFlagMask
 	size := irMemSizeBytes(sub)
 	var base Reg
 	var disp int32
@@ -1795,6 +1817,13 @@ func (e *irEmitter) emitStore(nd *irNode) {
 			e.clobberX16()
 		}
 		disp = int32(nd.imm32)
+	} else if nd.sub&irMemConstBaseFlag != 0 {
+		base = e.loadGP(nd.arg2, X16)
+		if base == X16 {
+			e.clobberX16()
+		}
+		idxReg = e.loadGP(nd.arg0, X0)
+		useIdx = true
 	} else {
 		base, disp, useIdx, idxReg = e.emitMemBase(nd.arg0, nd.imm32, size)
 	}
@@ -2496,8 +2525,9 @@ func tryCompileRailIR(
 		if len(body) < 96 || len(body) > 32768 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
-		// Keep small tight kernels on Level 1 where Wago's NEON loop vectorizers shine.
-		if hasLoop && nLocals < 10 && len(body) < 300 {
+		// Keep small/medium call-free kernels on Level 1 where Wago's NEON loop
+		// vectorizers, scalar unrollers, and 24-reg loop_local_lease shine.
+		if hasLoop && !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 1024 {
 			return nil, nil, 0, errRailIRFallback
 		}
 	} else if hints.flags.has(hintModuleEH) || len(body) > 32768 || nLocals > railIRMaxLocals {
@@ -2647,7 +2677,7 @@ func tryCompileRailIR(
 				totalLoopSpills += blkSpills
 			}
 		}
-		if (hasBigLoopBrTable && maxLoopPhis >= 4) || maxBlockSpills > 8 || (ir.hasAnyCall && totalLoopSpills > 20) {
+		if (hasBigLoopBrTable && maxLoopPhis >= 4) || maxBlockSpills > 24 || (ir.hasAnyCall && totalLoopSpills > 64) {
 			return nil, nil, 0, errRailIRFallback
 		}
 	}
