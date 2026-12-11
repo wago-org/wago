@@ -701,6 +701,13 @@ func (f *fn) trySelectLocalSet(r *wasm.Reader) (bool, error) {
 			_ = r.JumpTo(save)
 			return false, nil
 		}
+		// Preserve local.tee followed by local.get so tryFoldNewtonSqrt can match.
+		if tee {
+			if next, ok := r.Peek(); ok && next == 0x20 {
+				_ = r.JumpTo(save)
+				return false, nil
+			}
+		}
 		f.invalidateLocalWriteFacts(x)
 		f.setFactsForLocal(x, 0)
 		f.realizeLocalRefs(x, f.s.baseOfValentBlock(a))
