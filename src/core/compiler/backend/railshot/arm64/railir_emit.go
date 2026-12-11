@@ -855,6 +855,10 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 				e.f.a.CmpImm32(r0, uint32(imm))
 			} else if imm < 0 && imm >= -4095 {
 				e.f.a.CmnImm32(r0, uint32(-imm))
+			} else if imm > 0 && imm <= 0xFFF000 && (imm&0xFFF) == 0 {
+				e.f.a.CmpImm32LSL12(r0, uint32(imm))
+			} else if imm < 0 && imm >= -0xFFF000 && ((-imm)&0xFFF) == 0 {
+				e.f.a.CmnImm32LSL12(r0, uint32(-imm))
 			} else {
 				r1 := e.loadGP(nd.arg1, X1)
 				e.f.a.CmpReg32(r0, r1)
@@ -873,6 +877,10 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 				e.f.a.CmpImm64(r0, uint32(imm))
 			} else if imm < 0 && imm >= -4095 {
 				e.f.a.CmnImm64(r0, uint32(-imm))
+			} else if imm > 0 && imm <= 0xFFF000 && (imm&0xFFF) == 0 {
+				e.f.a.CmpImm64LSL12(r0, uint32(imm))
+			} else if imm < 0 && imm >= -0xFFF000 && ((-imm)&0xFFF) == 0 {
+				e.f.a.CmnImm64LSL12(r0, uint32(-imm))
 			} else {
 				r1 := e.loadGP(nd.arg1, X1)
 				e.f.a.CmpReg64(r0, r1)
@@ -1080,6 +1088,10 @@ func (e *irEmitter) emitNode(nid uint16) {
 				a.AddImm32(d, r0, uint32(imm))
 			} else if imm < 0 && imm >= -4095 {
 				a.SubImm32(d, r0, uint32(-imm))
+			} else if imm > 0 && imm <= 0xFFF000 && (imm&0xFFF) == 0 {
+				a.AddImm32LSL12(d, r0, uint32(imm))
+			} else if imm < 0 && imm >= -0xFFF000 && ((-imm)&0xFFF) == 0 {
+				a.SubImm32LSL12(d, r0, uint32(-imm))
 			} else {
 				r1 := e.loadGP(nd.arg1, X1)
 				a.Add32(d, r0, r1)
@@ -1103,6 +1115,10 @@ func (e *irEmitter) emitNode(nid uint16) {
 				a.AddImm64(d, r0, uint32(imm))
 			} else if imm < 0 && imm >= -4095 {
 				a.SubImm64(d, r0, uint32(-imm))
+			} else if imm > 0 && imm <= 0xFFF000 && (imm&0xFFF) == 0 {
+				a.AddImm64LSL12(d, r0, uint32(imm))
+			} else if imm < 0 && imm >= -0xFFF000 && ((-imm)&0xFFF) == 0 {
+				a.SubImm64LSL12(d, r0, uint32(-imm))
 			} else {
 				r1 := e.loadGP(nd.arg1, X1)
 				a.Add64(d, r0, r1)
@@ -1133,6 +1149,10 @@ func (e *irEmitter) emitNode(nid uint16) {
 				a.SubImm32(d, r0, uint32(imm))
 			} else if imm < 0 && imm >= -4095 {
 				a.AddImm32(d, r0, uint32(-imm))
+			} else if imm > 0 && imm <= 0xFFF000 && (imm&0xFFF) == 0 {
+				a.SubImm32LSL12(d, r0, uint32(imm))
+			} else if imm < 0 && imm >= -0xFFF000 && ((-imm)&0xFFF) == 0 {
+				a.AddImm32LSL12(d, r0, uint32(-imm))
 			} else {
 				r1 := e.loadGP(nd.arg1, X1)
 				a.Sub32(d, r0, r1)
