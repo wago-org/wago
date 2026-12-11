@@ -3603,7 +3603,7 @@ func tryCompileRailIR(
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
-		isHotAcyclic := !hasLoop && hints.flags.has(hintHasInlineLoopCall) && nLocals >= 10 && len(body) >= 160 && len(body) <= 1536
+		isHotAcyclic := !hasLoop && hints.flags.has(hintHasInlineLoopCall) && nLocals >= 6 && len(body) >= 160 && len(body) <= 8192
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintCallsImport) || hints.hasTailTransfer() {
 			return nil, nil, 0, errRailIRFallback
 		}
