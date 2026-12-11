@@ -10,6 +10,8 @@
 package arm64
 
 import (
+	"math/bits"
+
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -76,10 +78,10 @@ func (f *fn) terminalScalarIf(r *wasm.Reader, params, results int) bool {
 // absent sentinel. A terminal if has an explicit entry snapshot even then.
 func (f *fn) restoreTerminalIfEntry(fr *ctrlFrame) {
 	state := f.frameEntryState(fr)
-	for x := 0; x < f.nLocals; x++ {
-		if _, _, ok := f.pinReg(x); ok {
-			f.locals[x].state = state.get(x)
-		}
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
+		f.locals[x].state = state.get(slot)
 	}
 }
 

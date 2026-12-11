@@ -20,7 +20,7 @@ func inlineOK(f inlineFacts, policy CodegenPolicy) bool {
 		return false
 	case policy.CompactNative:
 		return compactInlineOK(f, policy)
-	case f.hasControlCall, f.calleeCount > 0, !f.regABIIntOnly:
+	case f.hasControlCall, f.calleeCount > 0, !f.regABIFits:
 		return false
 	case f.inlineIntegerTuple(policy):
 		return true
@@ -77,6 +77,7 @@ func inlineTargetBaseFacts(m *wasm.Module, allHints []funcHints, i int) (*wasm.C
 		results:        len(ft.Results),
 		declaredLocals: int(h.localCount) - len(ft.Params),
 		callSites:      int(h.inlineCallSites),
+		regABIFits:     sigFitsRegABI(ft),
 		regABIIntOnly:  sigFitsRegABI(ft) && sigIsIntOnly(ft),
 	}
 	if h.flags.has(hintHasCall) {
@@ -114,44 +115,43 @@ func planInlinedCallees(caller *wasm.Func, targets inlineTargetTable, proveAll b
 	controlDepth, loopDepth := 0, 0
 	var deepControls []bool
 	sawCall, allInline := false, true
+	expandedGrowth := 0
 	for r.HasNext() {
 		op, err := r.Byte()
 		if err != nil {
 			return out, false
 		}
-		if proveAll && allInline {
-			switch op {
-			case 0x02, 0x04:
+		switch op {
+		case 0x02, 0x04:
+			if controlDepth < 64 {
+				controlLoops &^= uint64(1) << controlDepth
+			} else {
+				deepControls = append(deepControls, false)
+			}
+			controlDepth++
+		case 0x03:
+			if controlDepth < 64 {
+				controlLoops |= uint64(1) << controlDepth
+			} else {
+				deepControls = append(deepControls, true)
+			}
+			controlDepth++
+			loopDepth++
+		case 0x0b:
+			if controlDepth != 0 {
+				controlDepth--
+				var wasLoop bool
 				if controlDepth < 64 {
-					controlLoops &^= uint64(1) << controlDepth
+					bit := uint64(1) << controlDepth
+					wasLoop = controlLoops&bit != 0
+					controlLoops &^= bit
 				} else {
-					deepControls = append(deepControls, false)
+					i := controlDepth - 64
+					wasLoop = deepControls[i]
+					deepControls = deepControls[:i]
 				}
-				controlDepth++
-			case 0x03:
-				if controlDepth < 64 {
-					controlLoops |= uint64(1) << controlDepth
-				} else {
-					deepControls = append(deepControls, true)
-				}
-				controlDepth++
-				loopDepth++
-			case 0x0b:
-				if controlDepth != 0 {
-					controlDepth--
-					var wasLoop bool
-					if controlDepth < 64 {
-						bit := uint64(1) << controlDepth
-						wasLoop = controlLoops&bit != 0
-						controlLoops &^= bit
-					} else {
-						i := controlDepth - 64
-						wasLoop = deepControls[i]
-						deepControls = deepControls[:i]
-					}
-					if wasLoop {
-						loopDepth--
-					}
+				if wasLoop {
+					loopDepth--
 				}
 			}
 		}
@@ -221,6 +221,18 @@ func planInlinedCallees(caller *wasm.Func, targets inlineTargetTable, proveAll b
 		}
 		if t == nil {
 			continue
+		}
+		if loopDepth != 0 && t.inlineInLoopIsRegressive() {
+			continue
+		}
+		if t.usesExpandedBudget() {
+			if expandedGrowth+len(t.body) > inlineMaxCallerGrowthBytes {
+				if proveAll {
+					allInline = false
+				}
+				continue
+			}
+			expandedGrowth += len(t.body)
 		}
 		duplicate := false
 		if largeSeen != nil {

@@ -183,7 +183,7 @@ func TestIndexedBaseInterveningInstructions(t *testing.T) {
 		{"movn", func(a *Asm, dst Reg) { a.Movn64(dst, 7, 0) }, true},
 		{"movk", func(a *Asm, dst Reg) { a.Movk64(dst, 7, 0) }, true},
 		{"fmov-to-gpr", func(a *Asm, dst Reg) { a.FmovToGpr(dst, X3, true) }, false},
-		{"ldur", func(a *Asm, dst Reg) { a.Ldur64(dst, X9, -8) }, false},
+		{"ldur", func(a *Asm, dst Reg) { a.Ldur64(dst, X9, -8) }, true},
 		{"ldp-first", func(a *Asm, dst Reg) { a.LdpOffset(dst, X2, X9, 0) }, false},
 		{"ldp-second", func(a *Asm, dst Reg) { a.LdpOffset(X2, dst, X9, 0) }, false},
 		{"ldp-post-base", func(a *Asm, dst Reg) { a.LdpPost(X1, X2, dst, 16) }, false},

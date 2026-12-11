@@ -1192,7 +1192,11 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				if goruntime.GOARCH == "arm64" && localFuncrefsMayEscape {
 					kind = abi.FuncRefEntryCrossInstanceWrapper
 				}
-				if !localFuncrefsMayEscape && internal != c.Entry[li] && (regABIEnabled && funcSigIntRegABI(c.Funcs[li]) || stagedTailRegABI) {
+				localInternalRegABI := regABIEnabled && funcSigIntRegABI(c.Funcs[li])
+				if goruntime.GOARCH == "arm64" {
+					localInternalRegABI = localRegABI
+				}
+				if !localFuncrefsMayEscape && internal != c.Entry[li] && (localInternalRegABI || stagedTailRegABI) {
 					code = uint64(base) + uint64(internal)
 					kind = abi.FuncRefEntryInternal
 				}

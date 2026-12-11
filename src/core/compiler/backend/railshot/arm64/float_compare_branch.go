@@ -108,16 +108,33 @@ func floatZeroCompareCond(op wOp, swapped bool) Cond {
 
 // Reconciliation runs before this final flag producer. No GP scratch is needed.
 func (f *fn) emitFloatCompareFlags(node *elem) Cond {
+	return f.emitFloatCompareFlagsWithKnown(node, floatSelectOperandKey{}, regNone, floatSelectOperandKey{}, regNone)
+}
+
+func (f *fn) emitFloatCompareFlagsWithKnown(node *elem, knownA floatSelectOperandKey, regA Reg, knownB floatSelectOperandKey, regB Reg) Cond {
 	left, right := f.s.arg0(node), f.s.arg1(node)
 	f64 := left.st.typ == mtF64
 	op := node.deferredOp()
+	resolveOperand := func(e *elem) (Reg, bool) {
+		if k := makeFloatSelectOperandKey(e); k.valid {
+			if knownA.valid && k == knownA {
+				f.stats.peep("select-float-operand-dedup")
+				return regA, false
+			}
+			if knownB.valid && k == knownB {
+				f.stats.peep("select-float-operand-dedup")
+				return regB, false
+			}
+		}
+		return f.operandRegF(e)
+	}
 	if isFloatZeroConst(right, f64) || isFloatZeroConst(left, f64) {
 		swapped := !isFloatZeroConst(right, f64)
 		val := left
 		if swapped {
 			val = right
 		}
-		xr, own := f.operandRegF(val)
+		xr, own := resolveOperand(val)
 		f.a.FcmpZero(xr, f64)
 		if own {
 			f.releaseF(xr)
@@ -126,10 +143,10 @@ func (f *fn) emitFloatCompareFlags(node *elem) Cond {
 		f.stats.peep("float-compare-zero")
 		return floatZeroCompareCond(op, swapped)
 	}
-	xa, ownA := f.operandRegF(left)
+	xa, ownA := resolveOperand(left)
 	saved := f.fpinned
 	f.fpinned = saved.add(xa)
-	xb, ownB := f.operandRegF(right)
+	xb, ownB := resolveOperand(right)
 	f.fpinned = saved
 	var cc Cond
 	cmpA, cmpB := xa, xb

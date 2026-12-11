@@ -186,6 +186,12 @@ func compileWithConfigAndInstructions(cfg *RuntimeConfig, wasmBytes []byte, inst
 		return nil, err
 	}
 	compiled, err := compileWithFrontendFeaturesAndInstructions(cfg, wasmBytes, cfg.frontendFeatures(), instructions)
+	if err == nil && compiled != nil && !compiled.gcV6ABI && compiled.requiredFeatures.IsEnabled(CoreFeatureGC) && len(compiled.v6SourceBytes) == 0 && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) {
+		compiled.v6SourceBytes = append([]byte(nil), wasmBytes...)
+		cfgCopy := *cfg
+		compiled.v6CompileCfg = &cfgCopy
+		compiled.v6VariantBox = &v6CompiledVariantBox{}
+	}
 	// TinyGo's conservative collector must not reclaim compiler inputs whose
 	// derived slices and pointers remain in use below this public boundary.
 	// Keep the complete owners live until decoding and code generation finish.

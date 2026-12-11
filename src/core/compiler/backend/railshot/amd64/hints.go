@@ -194,10 +194,12 @@ type funcHintSidecar struct {
 	loopIntConsts   []loopIntConstHintEntry
 }
 
+const maxScoredLocals = 512
+
 func retainedLocalScoreCount(h funcHints) int {
 	n := int(h.localCount)
-	if n > 64 && !h.flags.has(hintIntervalRegionStorage) && !h.hasWideLocalScores() {
-		return 64
+	if n > maxScoredLocals && !h.flags.has(hintIntervalRegionStorage) && !h.hasWideLocalScores() {
+		return maxScoredLocals
 	}
 	return n
 }

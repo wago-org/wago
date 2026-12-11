@@ -232,9 +232,18 @@ type fn struct {
 	// WARP-style per-local storage metadata. localType remains as the compact
 	// type table used by existing lowering; locals holds the assigned register and
 	// call-spill state for each local.
-	locals           []localDef
-	pinnedLocalMask  regMask
-	fpinnedLocalMask regMask
+	locals            []localDef
+	pinnedLocalMask   regMask
+	fpinnedLocalMask  regMask
+	freserved         regMask // V-registers reserved out of transient/NEON allocation (unused callee-saved D8..D14)
+	calleeSavedABI    bool
+	calleeSavedGPMask regMask
+	calleeSavedFPMask regMask
+	calleeSaveGP      regMask
+	calleeSaveFP      regMask
+	calleeSaveBytes   int
+	pinSlotMask       uint64
+	pinnedLocals      [packedLocStateCapacity]uint32
 
 	// Bounded straight-line local intervals. A nonzero last-get offset plus the
 	// score marks eligibility; locals[x].reg exists only while the cache is live.
@@ -458,10 +467,11 @@ type fn struct {
 	// prologue's zeroDeclaredLocals never touches them). localBase is added to every
 	// local index while a splice runs, remapping the callee's locals onto that base;
 	// it is 0 outside a splice.
-	inlineTargets inlineTargetTable
-	inlineBase    map[int]int
-	localBase     int
-	inlineDepth   int
+	inlineTargets       inlineTargetTable
+	inlineBase          map[int]int
+	localBase           int
+	inlineDepth         int
+	inlineExpandedBytes int
 	// Read-only pair splices can read an original caller local directly. The
 	// emitted stack references retain its original index, so setLocal preserves
 	// their get-time values before any subsequent caller mutation.
@@ -584,6 +594,16 @@ type fn struct {
 	frameForwardReg       Reg
 	frameForwardLocal     int
 	frameForwardLocalLive bool
+	frameFwdExtra         [3]frameFwdSlot
+	frameFwdNext          uint8
+	memLoadCache          [4]memLoadCacheEntry
+	memLoadCacheNext      uint8
+	smallFrameSlot        bool
+
+	fpFrameForwardEnd uint32
+	fpFrameForwardOff int32
+	fpFrameForwardReg Reg
+	fpFrameForwardF64 bool
 	// One-entry linear-memory store forwarding window. The value register is
 	// protected in f.pinned until an exact load consumes it or any non-local.get
 	// opcode invalidates it; address identity is deliberately limited to a local.
@@ -672,7 +692,10 @@ type scratch struct {
 	mappedOperands    bool
 	nativeImportFast  bool // isolated guarded variant compilation only
 	taskDirectCalls   bool // the local call graph stays in native code
-	v6GCABI           bool // cached WAGO_GC_PROFILE != "" per module compile
+	v6GCABI           bool
+	calleeSavedGP     regMask
+	calleeSavedFP     regMask
+	forceLargeFrame   bool
 	attemptStage      compileAttemptStage
 	nodeRetainedLimit uint32 // zero uses the serial worker limit
 	scalar            shared.ScalarState
@@ -1276,6 +1299,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	var pressureOnce sync.Once
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints, immutableTable)
 	v6GCABI := opts.GCV6ABI
+	calleeSavedGP, calleeSavedFP := moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 	for i := range states {
 		states[i].scratch = newCompileScratch(stackCap)
 		states[i].scratch.nodeRetainedLimit = uint32(nodeLimit)
@@ -1292,6 +1316,8 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.classifier = classifier
 		states[i].scratch.taskDirectCalls = taskDirectCalls
 		states[i].scratch.v6GCABI = v6GCABI
+		states[i].scratch.calleeSavedGP = calleeSavedGP
+		states[i].scratch.calleeSavedFP = calleeSavedFP
 		states[i].scratch.moduleTypes = moduleTypes
 		states[i].scratch.hostSegmentProofs = opts.HostSegmentProofs
 		states[i].scratch.reserveLocalScratch(localCap)
@@ -1994,8 +2020,7 @@ func (f *fn) pinLeafRegABIIntParams() {
 		if old := f.locals[i].reg; old != regNone {
 			f.pinnedLocalMask = f.pinnedLocalMask.remove(old)
 		}
-		f.locals[i].reg = intArgRegs[gp]
-		f.pinnedLocalMask = f.pinnedLocalMask.add(intArgRegs[gp])
+		f.setLocalPin(i, intArgRegs[gp], false)
 		gp++
 	}
 }

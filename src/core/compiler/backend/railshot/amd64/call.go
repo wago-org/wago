@@ -3166,7 +3166,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 	f.pinned = f.pinned.remove(ref)
 	f.release(ref)
 
-	targetRegABI := (sigFitsRegABI(ft) && sigIsIntOnly(ft)) || (f.stagedTailDescriptors && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft, f.m)))
+	targetRegABI := f.opt(optRegABI) && ((sigFitsRegABI(ft) && sigIsIntOnly(ft)) || (f.stagedTailDescriptors && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft, f.m))))
 	if targetRegABI {
 		// A tagged descriptor points at a same-instance internal entry. Untagged
 		// descriptors name wrapper entries and retain their real home linMem.
@@ -3847,7 +3847,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	// fork; the OOB/null/type checks above are still required and remain on the hot
 	// path. A monomorphic table (single target) collapses to a direct call.
 	directRegisterCall := sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft, f.m))
-	descriptorRegisterCall := (sigFitsRegABI(ft) && sigIsIntOnly(ft)) || (f.stagedTailDescriptors && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft, f.m)))
+	descriptorRegisterCall := f.opt(optRegABI) && ((sigFitsRegABI(ft) && sigIsIntOnly(ft)) || (f.stagedTailDescriptors && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft, f.m))))
 	if immutableTable && f.opt(optRegABI) && tableHint.monomorphicTarget >= 0 && directRegisterCall {
 		f.pinned = f.pinned.remove(idxReg)
 		f.release(idxReg)
@@ -3888,22 +3888,11 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 
 	home := f.allocReg(maskOf(idxReg, code))
 	f.a.Load64(home, idxReg, 24) // entry home linMem base
-	canonical := f.allocReg(maskOf(idxReg, code, home))
-	f.a.Load64(canonical, idxReg, 32) // canonical descriptor pointer
-	f.a.TestSelf(canonical, true)
-	f.trapIf(condE, trapIndirectOOB)
-	targetContext := f.allocReg(maskOf(idxReg, code, home, canonical))
-	f.a.Load64(targetContext, canonical, runtime.FuncRefContextOffset)
-	f.a.TestSelf(targetContext, true)
-	f.trapIf(condE, trapIndirectOOB)
-	f.release(canonical)
-	f.pinned = f.pinned.remove(idxReg)
-	f.release(idxReg)
 	if descriptorRegisterCall {
 		// Local function descriptors may point directly at the internal register-
 		// ABI entry and tag bit 63 of homeLinMem. Split that fast path before the
-		// wrapper/cross-instance lowering; treating the tagged value as a real
-		// linMem pointer faults as soon as the cross-instance path dereferences it.
+		// wrapper/cross-instance lowering and defer canonical/context loads into
+		// the cold wrapper arm.
 		roots := f.rootsBottomToTop()
 		types := make([]machineType, len(roots))
 		for i, root := range roots {
@@ -3912,14 +3901,13 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 				types[i] = root.valueType()
 			}
 		}
-		f.pinned = f.pinned.add(code).add(home).add(targetContext)
+		f.pinned = f.pinned.add(code).add(home).add(idxReg)
 		f.flush()
 		savedLocals := append([]localDef(nil), f.locals...)
-		kind := f.descriptorEntryKind(home, maskOf(code, home, targetContext))
-		f.a.AluRI(cmpDigit, kind, int32(abi.FuncRefInternalTagValue), true)
-		wrapper := f.a.JccPlaceholder(condNE)
-		f.stripDescriptorHomeTags(home)
-		f.pinned = f.pinned.remove(home)
+		// FuncRefInternalHomeTag is bit 63 (sign bit): TEST clears OF, so GE iff SF==0 (bit 63 == 0 -> wrapper).
+		f.a.TestSelf(home, true)
+		wrapper := f.a.JccPlaceholder(condGE)
+		f.pinned = f.pinned.remove(home).remove(idxReg)
 		returnOffset := f.emitRegisterCallVia(ft, -1, -1, code)
 		if recordRoots {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
@@ -3931,9 +3919,18 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		f.a.PatchRel32(wrapper, f.a.Len())
 		f.locals = savedLocals
 		f.setDepthTypes(types)
+		f.pinned = f.pinned.add(code).add(home).add(idxReg)
+		targetContext := idxReg
+		f.a.Load64(targetContext, targetContext, 32)
+		f.a.TestSelf(targetContext, true)
+		f.trapIf(condE, trapIndirectOOB)
+		f.a.Load64(targetContext, targetContext, runtime.FuncRefContextOffset)
+		f.a.TestSelf(targetContext, true)
+		f.trapIf(condE, trapIndirectOOB)
 		f.a.Store64(RBX, -int32(offSpillRegion), code)
 		f.pinned = f.pinned.remove(code)
 		f.release(code)
+		kind := f.descriptorEntryKind(home, maskOf(home, targetContext))
 		f.stripDescriptorHomeTags(home)
 		f.validateWrapperDescriptor(kind, home)
 		f.release(kind)
@@ -3945,6 +3942,17 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		f.a.PatchRel32(done, f.a.Len())
 		return nil
 	}
+	canonical := f.allocReg(maskOf(idxReg, code, home))
+	f.a.Load64(canonical, idxReg, 32) // canonical descriptor pointer
+	f.a.TestSelf(canonical, true)
+	f.trapIf(condE, trapIndirectOOB)
+	targetContext := f.allocReg(maskOf(idxReg, code, home, canonical))
+	f.a.Load64(targetContext, canonical, runtime.FuncRefContextOffset)
+	f.a.TestSelf(targetContext, true)
+	f.trapIf(condE, trapIndirectOOB)
+	f.release(canonical)
+	f.pinned = f.pinned.remove(idxReg)
+	f.release(idxReg)
 
 	// Stash the code ptr in linMem scratch so it survives the call staging.
 	kind := f.descriptorEntryKind(home, maskOf(code, home, targetContext))

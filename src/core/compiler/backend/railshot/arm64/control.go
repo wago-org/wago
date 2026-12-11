@@ -11,6 +11,7 @@ package arm64
 
 import (
 	"fmt"
+	"math/bits"
 	"slices"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -933,16 +934,13 @@ func (f *fn) emitEHCatchRoute(fr *ctrlFrame, clause *ehCatchClause) {
 	if f.makesCalls && !f.usesCalls {
 		f.reloadLocalsForCall()
 	}
-	// Use the same local-indexed snapshot as control-frame merges. Whole-function
-	// pins are only assigned within the range covered by packedLocStates; the
-	// combined GP/FP pin count is not bounded by sixteen.
+	// Use the same pinSlot-indexed snapshot as control-frame merges.
 	var savedState packedLocStates
 	if f.usesCalls {
-		for x := range f.locals {
-			if _, _, ok := f.pinReg(x); !ok {
-				continue
-			}
-			savedState.set(x, f.locals[x].state)
+		for m := f.pinSlotMask; m != 0; m &= m - 1 {
+			slot := bits.TrailingZeros64(m)
+			x := int(f.pinnedLocals[slot])
+			savedState.set(slot, f.locals[x].state)
 			f.locals[x].state = lsMem
 		}
 	}
@@ -950,10 +948,10 @@ func (f *fn) emitEHCatchRoute(fr *ctrlFrame, clause *ehCatchClause) {
 	f.restoreBranchHandlers(int(clause.frame))
 	f.branchJump(target)
 	if f.usesCalls {
-		for x := range f.locals {
-			if _, _, ok := f.pinReg(x); ok {
-				f.locals[x].state = savedState.get(x)
-			}
+		for m := f.pinSlotMask; m != 0; m &= m - 1 {
+			slot := bits.TrailingZeros64(m)
+			x := int(f.pinnedLocals[slot])
+			f.locals[x].state = savedState.get(slot)
 		}
 	}
 }

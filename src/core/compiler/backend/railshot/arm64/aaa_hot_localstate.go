@@ -10,8 +10,47 @@
 package arm64
 
 import (
+	"math/bits"
+
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
+
+func (f *fn) setLocalPin(x int, reg Reg, isFloat bool) {
+	if f.locals[x].pinSlot == unpinnedSlot {
+		slot := bits.TrailingZeros64(^f.pinSlotMask)
+		if slot >= packedLocStateCapacity {
+			panic("arm64: pinned local slots exceed packedLocStateCapacity")
+		}
+		f.pinSlotMask |= uint64(1) << uint(slot)
+		f.pinnedLocals[slot] = uint32(x)
+		f.locals[x].pinSlot = uint8(slot)
+	}
+	f.locals[x].reg = reg
+	f.locals[x].isFloat = isFloat
+	if isFloat {
+		f.fpinnedLocalMask = f.fpinnedLocalMask.add(reg)
+	} else {
+		f.pinnedLocalMask = f.pinnedLocalMask.add(reg)
+	}
+}
+
+func (f *fn) clearLocalPin(x int) {
+	reg := f.locals[x].reg
+	isFloat := f.locals[x].isFloat
+	if slot := f.locals[x].pinSlot; slot != unpinnedSlot {
+		f.pinSlotMask &^= uint64(1) << uint(slot)
+		f.locals[x].pinSlot = unpinnedSlot
+	}
+	f.locals[x].reg = regNone
+	f.locals[x].isFloat = false
+	if reg != regNone {
+		if isFloat {
+			f.fpinnedLocalMask = f.fpinnedLocalMask.remove(reg)
+		} else {
+			f.pinnedLocalMask = f.pinnedLocalMask.remove(reg)
+		}
+	}
+}
 
 func (s packedLocStates) get(index int) locState {
 	if index < 0 || index >= packedLocStateCapacity {
@@ -31,15 +70,15 @@ func (s *packedLocStates) set(index int, state locState) {
 	s.states[word] = s.states[word]&^mask | uint64(state)<<shift
 }
 
-func packLocalStates(locals []localDef) (snapshot packedLocStates) {
-	snapshot.present = len(locals) != 0
-	limit := min(len(locals), packedLocStateCapacity)
-	for base := 0; base < limit; base += 32 {
-		var word uint64
-		for x := min(base+32, limit); x > base; x-- {
-			word = word<<2 | uint64(locals[x-1].state)
-		}
-		snapshot.states[base>>5] = word
+func (f *fn) packLocalStates() (snapshot packedLocStates) {
+	if f.pinSlotMask == 0 {
+		return
+	}
+	snapshot.present = true
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
+		snapshot.set(slot, f.locals[x].state)
 	}
 	return
 }
@@ -69,10 +108,10 @@ func (f *fn) loadLocalReg(x int, reg Reg, isFloat bool) {
 }
 
 func (f *fn) markPinnedLocalsDirty() {
-	for x := range f.locals {
-		if _, _, ok := f.pinReg(x); ok {
-			f.locals[x].state = lsReg
-		}
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
+		f.locals[x].state = lsReg
 	}
 }
 
@@ -82,20 +121,22 @@ func (f *fn) markPinnedLocalsDirty() {
 // preserve the dedicated register. Memory-only pins are reloaded once before
 // the header so the same instruction stream is correct on every iteration.
 func (f *fn) prepareCallFreeLoopEntry() {
-	for x := 0; x < f.nLocals; x++ {
-		reg, isFloat, pinned := f.pinReg(x)
-		if f.locals[x].state == lsConstZero {
-			f.materializeZeroLocal(x, !pinned)
-			continue
+	if f.lazyZero {
+		for x := 0; x < f.nLocals; x++ {
+			if f.locals[x].state == lsConstZero {
+				f.materializeZeroLocal(x, f.locals[x].reg == regNone)
+			}
 		}
-		if !pinned {
-			continue
-		}
-		if f.locals[x].state == lsMem {
-			f.loadLocalReg(x, reg, isFloat)
+	}
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
+		d := f.locals[x]
+		if d.state == lsMem {
+			f.loadLocalReg(x, d.reg, d.isFloat)
 			f.stats.peep("callfree-loop-entry-reload")
 		}
-		if f.locals[x].state == lsReg {
+		if d.state == lsReg {
 			f.stats.peep("callfree-loop-entry-store-elide")
 		}
 		f.locals[x].state = lsReg
@@ -107,9 +148,14 @@ func (f *fn) prepareCallFreeLoopEntry() {
 // follows; the next read recovers lazily. Callers must emit this before a call.
 func (f *fn) spillLocalsForCall() {
 	position, discardDead := f.deadCallLocalPosition()
+	gpClobbers, fpClobbers := ^regMask(0), ^regMask(0)
+	if f.calleeSavedABI {
+		gpClobbers &^= f.calleeSavedGPMask
+		fpClobbers &^= f.calleeSavedFPMask
+	}
 	deadRefMask := f.gcCallDeadRefMask
 	f.gcCallDeadRefMask = 0
-	f.spillLocalsForClobbersAtWithDeadRef(^regMask(0), ^regMask(0), discardDead, position, deadRefMask)
+	f.spillLocalsForClobbersAtWithDeadRef(gpClobbers, fpClobbers, discardDead, position, deadRefMask)
 }
 
 // Loop-free interval candidates retain exact source offsets for every local's
@@ -130,11 +176,11 @@ func (f *fn) spillLocalsForClobbersAtWithDeadRef(gpClobbers, fpClobbers regMask,
 	if f.pinnedLocalMask&gpClobbers == 0 && f.fpinnedLocalMask&fpClobbers == 0 {
 		return
 	}
-	for x := 0; x < f.nLocals; x++ {
-		reg, isFloat, ok := f.pinReg(x)
-		if !ok {
-			continue
-		}
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
+		d := f.locals[x]
+		reg, isFloat := d.reg, d.isFloat
 		if isFloat {
 			if !fpClobbers.has(reg) {
 				continue
@@ -146,10 +192,10 @@ func (f *fn) spillLocalsForClobbersAtWithDeadRef(gpClobbers, fpClobbers regMask,
 			f.storeLocalReg(x, reg, isFloat) // old model: store selected pins; reloaded after the clobber
 			continue
 		}
-		if f.locals[x].state == lsConstZero {
+		if d.state == lsConstZero {
 			continue // a clobbered register does not change the wasm local's zero value
 		}
-		if f.locals[x].state == lsReg { // dirty: write it back unless no source read remains
+		if d.state == lsReg { // dirty: write it back unless no source read remains
 			last := f.intervalLast
 			v6Dead := f.v6HasLocalLastGet && !f.hasLoop && !f.moduleEH && f.inlineDepth == 0 &&
 				f.wasmPC >= f.tracePCBase && x < 64 &&
@@ -175,11 +221,11 @@ func (f *fn) reloadLocalsForClobbers(gpClobbers, fpClobbers regMask) {
 	if f.usesCalls {
 		return
 	}
-	for x := 0; x < f.nLocals; x++ {
-		reg, isFloat, ok := f.pinReg(x)
-		if !ok {
-			continue
-		}
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
+		d := f.locals[x]
+		reg, isFloat := d.reg, d.isFloat
 		if isFloat {
 			if !fpClobbers.has(reg) {
 				continue
@@ -202,22 +248,24 @@ func (f *fn) appendEndSite(sites *[]uint32, site uint32) {
 	*sites = append(*sites, site)
 }
 
-// snapshotLocalStates captures the complete local-state tracker for speculative
-// edge emission. Larger functions decline this edge optimization, including
-// call-free functions with bounded wide pins.
-func (f *fn) snapshotLocalStates() (localStateSnapshot, bool) {
-	var snapshot localStateSnapshot
-	if len(f.locals) > len(snapshot) {
-		return snapshot, false
+// snapshotLocalStates captures the pinned-local state tracker for speculative
+// edge emission. Functions with unmaterialized unpinned lazy-zero locals
+// decline because restoring only pinned slots would not restore unpinned zeros.
+func (f *fn) snapshotLocalStates() (packedLocStates, bool) {
+	if f.lazyZero {
+		for x := 0; x < f.nLocals; x++ {
+			if f.locals[x].pinSlot == unpinnedSlot && f.locals[x].state == lsConstZero {
+				return packedLocStates{}, false
+			}
+		}
 	}
-	for x := range f.locals {
-		snapshot[x] = f.locals[x].state
-	}
-	return snapshot, true
+	return f.packLocalStates(), true
 }
 
-func (f *fn) restoreLocalStates(snapshot localStateSnapshot) {
-	for x := range f.locals {
-		f.locals[x].state = snapshot[x]
+func (f *fn) restoreLocalStates(snapshot packedLocStates) {
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
+		f.locals[x].state = snapshot.get(slot)
 	}
 }

@@ -98,17 +98,26 @@ func (f *fn) ldst(store bool, size int, rt, base Reg, disp int32) {
 }
 
 func (f *fn) ld64(rt, base Reg, disp int32) {
-	if base == SP && f.frameForwardEnd != 0 && f.frameForwardOff == disp && f.forwardFrameLoad(rt, disp) {
+	if base == SP && f.forwardFrameLoad(rt, disp) {
 		return
 	}
 	if uint32(disp) <= 0xfff*8 && disp&7 == 0 {
 		f.a.Load64(rt, base, uint32(disp))
+		if base == SP {
+			f.rememberFrameLoad(disp, rt)
+		}
 		return
 	}
 	f.ldst(false, 8, rt, base, disp)
+	if base == SP {
+		f.rememberFrameLoad(disp, rt)
+	}
 }
 
 func (f *fn) st64(base Reg, disp int32, rt Reg) {
+	if base == SP {
+		f.invalidateFrameForwardOff(disp)
+	}
 	if uint32(disp) <= 0xfff*8 && disp&7 == 0 {
 		f.a.Store64(rt, base, uint32(disp))
 		return
@@ -117,6 +126,10 @@ func (f *fn) st64(base Reg, disp int32, rt Reg) {
 }
 
 func (f *fn) st32(base Reg, disp int32, rt Reg) {
+	if base == SP {
+		f.invalidateFrameForwardOff(disp)
+		f.invalidateFrameForwardOff(disp &^ 7)
+	}
 	if uint32(disp) <= 0xfff*4 && disp&3 == 0 {
 		f.a.Store32(rt, base, uint32(disp))
 		return

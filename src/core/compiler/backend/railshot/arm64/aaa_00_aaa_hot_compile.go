@@ -620,10 +620,11 @@ func resolveBoundedPreparedEntries(m *wasm.Module, candidates []uint64, hints []
 }
 
 func (f *fn) frameHeaderBytes() int {
+	base := frameHdrBytes
 	if f.compactFrameHeader {
-		return 0
+		base = 0
 	}
-	return frameHdrBytes
+	return base + f.calleeSaveBytes
 }
 
 // prepareCompactGCFrameHeader makes the frontend's collector-local offsets
@@ -676,7 +677,7 @@ func (f *fn) elideRegisterOnlyFrame() bool {
 		// Shared register-ABI entry leaves incoming parameters in registers and
 		// declared zeros deferred. Loads/stores (including control agreements)
 		// mark the frame as used; spill accounting alone cannot prove this.
-		if !f.compactFrameHeader || !f.singleRegResult || f.makesCalls || f.scalarFrameUsed || f.maxSpill != 0 ||
+		if !f.compactFrameHeader || !f.singleRegResult || f.makesCalls || f.calleeSaveBytes != 0 || f.scalarFrameUsed || f.maxSpill != 0 ||
 			(!f.preserveCallerPins && !f.opt(optFrameElideRegHomed)) {
 			return false
 		}
@@ -687,7 +688,7 @@ func (f *fn) elideRegisterOnlyFrame() bool {
 
 	voidResult := len(f.ft.Results) == 0
 	registerResult := f.singleRegResult || f.directPairResult || voidResult
-	if f.moduleEH || !registerResult || f.makesCalls || f.maxSpill != 0 || len(f.localType) != f.nLocals {
+	if f.moduleEH || !registerResult || f.makesCalls || f.calleeSaveBytes != 0 || f.maxSpill != 0 || len(f.localType) != f.nLocals {
 		return false
 	}
 	// The frame reserves slots for locals and operand spills. A call-free leaf with
@@ -710,12 +711,33 @@ func (f *fn) elideRegisterOnlyFrame() bool {
 	return true
 }
 
+var errSmallFrameOverflow = errors.New("arm64: small frame slot overflow")
+
 func (f *fn) patchFrameAdjusts() error {
 	size := f.frameSize()
 	if err := f.validateFrameSize(size); err != nil {
 		return err
 	}
 	addSites := append(f.tailFrameSites, f.addRspAt)
+	if f.smallFrameSlot {
+		if size > 4095 {
+			return errSmallFrameOverflow
+		}
+		const nop = 0xD503201F
+		if size == 0 {
+			f.a.PatchU32(f.subRspAt, nop)
+			for _, at := range addSites {
+				f.a.PatchU32(at, nop)
+			}
+		} else {
+			f.a.PatchU32(f.subRspAt, 0xD10003FF|uint32(size)<<10) // SUB SP,SP,#size
+			for _, at := range addSites {
+				f.a.PatchU32(at, 0x910003FF|uint32(size)<<10) // ADD SP,SP,#size
+			}
+			f.stats.peep("small-frame-adjust")
+		}
+		return nil
+	}
 	if diagnosticsEnabled && f.stats != nil {
 		sites := len(addSites) + 1
 		f.stats.NativeSize.FrameAdjustmentBytes += 12 * sites
@@ -981,6 +1003,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc := owner.prepare(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints, immutableTable)
 		sc.v6GCABI = opts.GCV6ABI
+		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 		sc.mappedOperands = mapOperands
 		releaseStack := sc.mappedOperands
 		if releaseStack {
@@ -1516,8 +1539,8 @@ func computeModuleHintsWithGrowCallsScratch(m *wasm.Module, nGlobals, importedFu
 		}
 		intervalStorage := intervalRegionHintStorageEligible(policy.EnabledOption(optIntervalRegionPins), len(m.Code[i].BodyBytes), count, storageModuleEH)
 		scoreCount := count
-		if count > 64 && !intervalStorage {
-			scoreCount = 64
+		if count > maxScoredLocals && !intervalStorage {
+			scoreCount = maxScoredLocals
 		}
 		if scoreCount > int(^uint(0)>>1)-totalScores {
 			return nil, funcHintSidecar{}, nil, fmt.Errorf("function hint locals overflow")
@@ -1721,6 +1744,7 @@ func computeModuleHintsWithGrowCallsScratch(m *wasm.Module, nGlobals, importedFu
 			allHints[i].flags.assign(hintModuleSIMD, moduleSIMD)
 		}
 	}
+	propagateCalleePreservesFP(m, allHints)
 	if buildfeatures.ExceptionHandling != 0 && moduleEH && !storageModuleEH {
 		localScores = compactEHLocalScores(allHints, localScores)
 		localLastGets = nil
@@ -1917,7 +1941,24 @@ func compileFunc(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, funcIdx i
 		gcFrameRoots.AdapterReturnOffset = 0
 	}
 	sc.asm.ReserveBranch19 = false
+	sc.forceLargeFrame = false
 	code, relocs, internalOff, err = compileFuncAttempt(m, gcTypeLayouts, funcIdx, hostAdapter, guardMode, boundsFacts, interruptible, modGlobals, hints, immutableTable, importBindings, syncHostCalls, syncHostSlots, gcTypeSubtypingRefTest, gcStructHelpers, gcArrayHelpers, gcFrameRoots, customInstructions, stats, true, inlineTargets, calleeHints, policy, sc)
+	if errors.Is(err, errSmallFrameOverflow) {
+		sc.forceLargeFrame = true
+		defer func() { sc.forceLargeFrame = false }()
+		if stats != nil {
+			*stats = CodegenStats{FuncIdx: stats.FuncIdx, Name: stats.Name,
+				RecordSources: stats.RecordSources, FunctionAttempts: stats.FunctionAttempts + 1}
+		}
+		if gcFrameRoots != nil && gcFrameRoots.Candidate {
+			gcFrameRoots.Exact = true
+			gcFrameRoots.ResetSafepoints()
+			gcFrameRoots.ResetCallsites()
+			gcFrameRoots.FrameBytes = 0
+			gcFrameRoots.AdapterReturnOffset = 0
+		}
+		code, relocs, internalOff, err = compileFuncAttempt(m, gcTypeLayouts, funcIdx, hostAdapter, guardMode, boundsFacts, interruptible, modGlobals, hints, immutableTable, importBindings, syncHostCalls, syncHostSlots, gcTypeSubtypingRefTest, gcStructHelpers, gcArrayHelpers, gcFrameRoots, customInstructions, stats, true, inlineTargets, calleeHints, policy, sc)
+	}
 	if errors.Is(err, errIndexedReuseTarget) {
 		// An omitted X16 address computation turned out to be a branch target.
 		// Recompile once without indexed-base reuse; keep it off for any
@@ -2062,7 +2103,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	nLocals := hints.nLocals
 
 	sc.reset()
-	sc.asm.DenseIdxDisp = hints.memOpCount() >= 8
+	sc.asm.DenseIdxDisp = true
 	// The encoder accepts only a tiny straight-line window whose instructions
 	// preserve the base, index, and X16. Branches and unknown words terminate the
 	// proof, so check-elided code can use the same local reuse safely.
@@ -2431,6 +2472,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	} else {
 		sc.ensureTargetStack()
 	}
+	f.calleeSavedGPMask = sc.calleeSavedGP
+	f.calleeSavedFPMask = sc.calleeSavedFP
+	f.calleeSavedABI = sc.calleeSavedGP != 0 || sc.calleeSavedFP != 0
 	gpPool := gpPinPoolWithPolicy(sc.gpPinPool[:0], regABI, f.nParams, !hasCall, policy)
 	if f.memLimitReg != regNone {
 		gpPool = withoutReg(gpPool, f.memLimitReg)
@@ -2459,6 +2503,42 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		if !hints.flags.has(hintUsesBulkMem) && len(m.Tables) == 0 {
 			gpPool = append(gpPool, X14)
 		}
+	}
+	if f.calleeSavedABI && f.calleeSavedGPMask != 0 {
+		var reordered [32]Reg
+		rn := 0
+		if hasCall {
+			// Calling functions put all callee-saved GP regs (including X24/X25/X27
+			// when available) first so calling loops keep up to 7-8 GP locals call-safe.
+			for _, r := range gpPool {
+				if f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+			for _, r := range gpPool {
+				if !f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+		} else {
+			// Leaf functions prefer caller-saved GP pins first so they avoid saving
+			// and restoring callee-saved registers in their prologue/epilogue.
+			for _, r := range gpPool {
+				if !f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+			for _, r := range gpPool {
+				if f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+		}
+		gpPool = append(gpPool[:0], reordered[:rn]...)
 	}
 	if policy.EnabledOption(optEntryArgPins) && regABI && !hasCall {
 		gpPool = append(gpPool, X2, X3, X4, X5, X6, X7)
@@ -2583,22 +2663,18 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// bound over the allocatable file after module roles are removed, not a
 	// workload heuristic. The allocator may still use these registers normally;
 	// whole-function pins alone cannot consume them.
-	maxPins := gpPinLimit(f.reserved)
+	pinReserved := f.reserved
+	if f.calleeSavedABI && !hasCall {
+		// Leaf functions reserve unused callee-saved X19..X23 out of transient
+		// allocation after pinning; account for them so >= 4 transient GP regs remain.
+		pinReserved = pinReserved.union(f.calleeSavedGPMask)
+	}
+	maxPins := gpPinLimit(pinReserved)
 	if len(gpPool) > maxPins {
 		gpPool = gpPool[:maxPins]
 	}
-	// Wide local tables begin canonical so their many borrowed values cannot consume
-	// the target-derived transient floor. There is no failed-attempt retry.
 	if !pinLocals {
 		gpPool = nil
-	} else if nLocals > 64 {
-		if !hasCall && hints.flags.has(hintIntervalRegionStorage) && len(hints.localScore) == nLocals && f.opt(optWideReusePins) {
-			if len(gpPool) > 4 {
-				gpPool = gpPool[:4]
-			}
-		} else {
-			gpPool = nil
-		}
 	}
 	// Hot mutable-int globals share the GP pin pool with locals, holding their VALUE
 	// in the register (WARP's model). In call-free functions any loop-accessed global
@@ -2656,7 +2732,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		loopLocalPinSites = 0
 		f.stats.peep("interval-loop-pins-deferred")
 	}
-	f.assignPinnedLocals(hints.localScore, globalHints, gpPool, hasCall, pinLocals, loopLocalPinSites)
+	f.assignPinnedLocals(hints.localScore, globalHints, gpPool, hasCall, pinLocals, loopLocalPinSites, int(hints.callRelocSiteCount()), hints.flags.has(hintHasLoopCall))
 	if f.gcDisableLegacyHandleCast && !f.hasLoop && f.usesCalls && !f.moduleEH && f.nLocals > 0 && f.nLocals <= 64 && len(inlinedCallees) == 0 {
 		f.computeV6LocalLastGet(c.BodyBytes, hints)
 	}
@@ -2711,7 +2787,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// dispatch) but adds register pressure in the deep, memory-bound call graphs
 	// (json-as's TLSF/GC) where it measured as a small regression. Gate it on
 	// !touchesMemory so it only fires where it's a win.
-	f.singleRegResult = regABI && !touchesMemory && len(ft.Results) == 1
+	f.singleRegResult = regABI && len(ft.Results) == 1
 	f.directPairResult = regABI && !policy.CompactNative && !touchesMemory && hints.globalCount == 0 && f.directIntegerPairCandidate(c)
 	if f.singleRegResult {
 		rt := mtOf(ft.Results[0])
@@ -2725,6 +2801,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// caller's own locals only). Extends the frame's local arrays with private
 	// scratch, optionally pinned for bounded pairs; each splice binds/zeroes it.
 	f.reserveInlineLocals(inlinedCallees, inlineTargets)
+	f.computeCalleeSaveArea(hints, gcTypeLayouts)
+	f.smallFrameSlot = !sc.forceLargeFrame && !policy.CompactNative && f.opt(optSmallFrame) &&
+		f.frameHeaderBytes()+8*f.nLocalSlots+f.ehFrameBytes() <= 3072
 	for _, target := range inlinedCallees {
 		if target.tailLoop() {
 			f.noteTailInlineDivConstants(c.BodyBytes)
@@ -2912,9 +2991,7 @@ func gpPinPoolWithPolicy(pool []Reg, regABI bool, nParams int, callFree bool, po
 		// X8 is neither an internal integer argument (X0-X7) nor a fixed-role
 		// backend scratch.
 	}
-	if !regABI || nParams <= 4 {
-		pool = append(pool, X9, X10, X11)
-	}
+	pool = append(pool, X9, X10, X11)
 	pool = append(pool, X15)
 	if !callFree {
 		pool = append(pool, X27)
@@ -2940,18 +3017,19 @@ func gpPinLimit(reserved regMask) int {
 	return available - minTransientGP
 }
 
-func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint, gpPool []Reg, hasCall, pinLocals bool, loopLocalPinSites uint16) {
+func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint, gpPool []Reg, hasCall, pinLocals bool, loopLocalPinSites uint16, callSites int, hasLoopCall bool) {
 	if cap(f.locals) < f.nLocals {
 		f.locals = make([]localDef, f.nLocals)
 	} else {
 		f.locals = f.locals[:f.nLocals]
 	}
+	f.pinSlotMask = 0
 	for i := range f.locals {
 		facts := valueFacts(0)
 		if f.localFactsEnabled && i >= f.nParams && f.localType[i] == mtI32 {
 			facts = factUpper32Zero | factBoolean // declared locals start at zero
 		}
-		f.locals[i] = localDef{reg: regNone, facts: facts, state: lsReg}
+		f.locals[i] = localDef{reg: regNone, facts: facts, state: lsReg, pinSlot: unpinnedSlot}
 	}
 	// Module-pinned globals (installModuleGlobals) already occupy globalReg
 	// entries; keep them and size for whichever view is larger.
@@ -2970,26 +3048,22 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 	gp := gpStorage[:len(gpPool)]
 	gpCount := 0
 	if len(gpPool) != 0 {
-		if f.nLocals > 64 {
-			for i := 0; i < f.nLocals && i < 256; i++ {
-				if (f.localType[i] == mtI32 || f.localType[i] == mtI64) && i < len(f.wideReuseScore) && f.wideReuseScore[i] != 0 {
-					gpCount = insertGPCandidate(gp, gpCount, gpCand{idx: uint32(i), score: f.wideReuseScore[i]})
+		scoreLen := len(scores)
+		for i := 0; i < f.nLocals; i++ {
+			if f.localType[i] == mtI32 || f.localType[i] == mtI64 {
+				var score uint32
+				if i < scoreLen {
+					score = localHotness(scores[i])
 				}
-			}
-		} else {
-			for i := 0; i < f.nLocals; i++ {
-				if f.localType[i] == mtI32 || f.localType[i] == mtI64 {
-					gpCount = insertGPCandidate(gp, gpCount, gpCand{idx: uint32(i), score: localHotness(scores[i])})
+				if i < len(f.wideReuseScore) && f.wideReuseScore[i] > score {
+					score = f.wideReuseScore[i]
 				}
+				gpCount = insertGPCandidate(gp, gpCount, gpCand{idx: uint32(i), score: score})
 			}
 		}
 	}
 	loopMin := uint32(loopWeight(1))
-	// Wide-table reservations are limited to the analyzed locals.
 	for _, gh := range globalHints {
-		if f.nLocals > 64 {
-			continue
-		}
 		g := int(gh.Index)
 		if gh.Score < loopMin || f.isModuleGlobal(g) || hasCall && !gh.Eligible {
 			continue
@@ -3008,6 +3082,9 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 		if (k >= len(pinnedLocalRegs) || f.nLocals > 64) && c.score == 0 {
 			break
 		}
+		if hasCall && f.nLocals > 64 && (callSites >= 16 || hasLoopCall) && c.score < 4 {
+			break
+		}
 		// Direct same-instance calls preserve the ordinary STACK_REG contract, but
 		// each extra caller-saved pin adds publication/reload work at every call.
 		// Admit X15 only when its loop-weighted traffic repays that boundary cost;
@@ -3017,7 +3094,7 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 		if gpPool[k] == X15 && f.gcDisableLegacyHandleCast && f.gcStructHelpers {
 			break // keep X15 free for v6 decoded-struct-base cache and regMerge
 		}
-		if loopLocalPinSites != 0 {
+		if hasCall && loopLocalPinSites != 0 {
 			if (gpPool[k] == X8 || gpPool[k] == X15 || gpPool[k] == X27) && !localLoopPinProfitable(gpPool[k], loopLocalPinSites, c.score) {
 				break
 			}
@@ -3040,8 +3117,9 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 		if c.global {
 			f.globalReg[idx] = gpPool[k]
 			f.stats.addPinnedGlobalValue()
+			f.pinnedLocalMask = f.pinnedLocalMask.add(gpPool[k])
 		} else {
-			f.locals[idx].reg = gpPool[k]
+			f.setLocalPin(idx, gpPool[k], false)
 			f.stats.addPinnedLocal()
 			if f.nLocals > 64 {
 				f.stats.peep("wide-reuse-local-pin")
@@ -3050,14 +3128,13 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 				}
 			}
 		}
-		f.pinnedLocalMask = f.pinnedLocalMask.add(gpPool[k])
 	}
 	// Float and v128 locals share the V pin pool. Call boundaries home vector
 	// locals at full width and recover them lazily after the call.
 	pinV128 := buildfeatures.SIMD != 0 && f.opt(optV128Pins)
 	hotV128Candidates := 0
-	if pinLocals && f.nLocals <= 64 {
-		for i := 0; i < f.nLocals; i++ {
+	if pinLocals {
+		for i := 0; i < f.nLocals && i < len(scores); i++ {
 			if pinV128 && f.localType[i] == mtV128 && localHotness(scores[i]) > 0 {
 				hotV128Candidates++
 			}
@@ -3084,9 +3161,11 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 	} else if hasCall && fpPinLimit > 27 {
 		fpPinLimit = 27
 	}
-	if !pinLocals || f.nLocals > 64 {
-		// Keep very wide signatures canonical so optional V-register pins cannot
-		// consume the transient register floor.
+	callHeavy := hasCall && (callSites >= 16 || hasLoopCall)
+	if callHeavy && fpPinLimit > 16 {
+		fpPinLimit = 16
+	}
+	if !pinLocals {
 		fpPinLimit = 0
 	}
 	var fcStorage [32]uint16 // bounded by the 32-register architectural V file
@@ -3096,23 +3175,59 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 	fc := fcStorage[:fpPinLimit]
 	fcCount := 0
 	if fpPinLimit != 0 {
-		for i := 0; i < f.nLocals; i++ {
+		for i := 0; i < f.nLocals && i < len(scores); i++ {
 			if f.localType[i].isFloat() || (pinV128 && f.localType[i] == mtV128) {
 				fcCount = insertLocalCandidate(fc, fcCount, uint16(i), scores)
 			}
 		}
 	}
+	fpPool := pinnedFLocalRegs
+	if f.calleeSavedABI && !hasCall {
+		fpPool = pinnedFLocalRegsLeaf
+	}
 	usedFP := 0
 	for k, local := range fc[:fcCount] {
 		i := int(local)
-		if deepV128Pins && localHotness(scores[i]) == 0 {
+		hot := localHotness(scores[i])
+		if (deepV128Pins || f.nLocals > 64) && hot == 0 {
 			break
 		}
-		f.locals[i].reg = pinnedFLocalRegs[k]
-		f.locals[i].isFloat = true
-		f.fpinnedLocalMask = f.fpinnedLocalMask.add(pinnedFLocalRegs[k])
+		if callHeavy {
+			minScore := uint32(4)
+			if k >= 8 && (hasLoopCall || f.nLocals > 64) {
+				minScore = loopMin
+			}
+			if hot < minScore {
+				break
+			}
+		}
+		reg := fpPool[usedFP]
+		if f.calleeSavedABI && f.localType[i] == mtV128 && f.calleeSavedFPMask.has(reg) {
+			// Callee-saved FP area saves 64-bit D8..D14; keep 128-bit v128 pins
+			// in caller-saved V-registers.
+			found := false
+			for j := usedFP + 1; j < fpPinLimit; j++ {
+				if !f.calleeSavedFPMask.has(fpPool[j]) && !f.fpinnedLocalMask.has(fpPool[j]) {
+					reg = fpPool[j]
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		} else {
+			for usedFP < fpPinLimit && f.fpinnedLocalMask.has(fpPool[usedFP]) {
+				usedFP++
+			}
+			if usedFP >= fpPinLimit {
+				break
+			}
+			reg = fpPool[usedFP]
+			usedFP++
+		}
+		f.setLocalPin(i, reg, true)
 		f.stats.addPinnedLocal()
-		usedFP++
 	}
 	f.assignPinnedFloatGlobals(globalHints, hasCall, loopMin, usedFP, fpPinLimit)
 }
@@ -3525,9 +3640,14 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, ha
 		a.AddImm64(FP, SP, 0)     // MOV X29, SP
 	}
 	f.subRspAt = a.Len()
-	a.Movz64(X16, 0, 0)
-	a.Movk64(X16, 0, 1)
-	a.SubSPReg(X16)
+	if f.smallFrameSlot {
+		a.SubImm64(SP, SP, 0)
+	} else {
+		a.Movz64(X16, 0, 0)
+		a.Movk64(X16, 0, 1)
+		a.SubSPReg(X16)
+	}
+	f.emitCalleeSavePrologue()
 	// X16 (backend scratch) is the fence scratch: the reg-ABI args occupy X0-X7 at
 	// entry, so an arg register cannot double as scratch here (amd64 used RSI, which
 	// is not one of its arg registers).
@@ -3565,10 +3685,19 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, ha
 			}
 		} else if pr, isFloat, ok := f.pinReg(i); ok && !isFloat {
 			if f.canonicalI32Local(i) {
-				a.MovReg32(intArgRegs[gp], intArgRegs[gp])
+				if pr == intArgRegs[gp] {
+					a.MovReg32(pr, pr)
+				} else if pr >= X8 {
+					// Pinned locals live in X8..X15/X19..X27 (disjoint from incoming
+					// intArgRegs X0..X7), so MOV Wd, Ws both copies and zero-extends
+					// in one instruction instead of MOV W0, W0 + MOV Xd, X0.
+					a.MovReg32(pr, intArgRegs[gp])
+				} else {
+					a.MovReg32(intArgRegs[gp], intArgRegs[gp])
+					moves = append(moves, regMove{dst: pr, src: intArgRegs[gp]})
+				}
 				f.stats.peep("entry-i32-param-canonicalize")
-			}
-			if pr != intArgRegs[gp] {
+			} else if pr != intArgRegs[gp] {
 				moves = append(moves, regMove{dst: pr, src: intArgRegs[gp]})
 			}
 		} else {
@@ -3674,10 +3803,15 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, ha
 		// callers, including when this leaf grew an alias of primary memory.
 		f.ld64(X27, linMemReg, -bdCurBytes)
 	}
+	f.emitCalleeRestoreEpilogue()
 	f.addRspAt = a.Len()
-	a.Movz64(X16, 0, 0) // undo the frame; imm patched after body
-	a.Movk64(X16, 0, 1)
-	a.AddSPReg(X16)
+	if f.smallFrameSlot {
+		a.AddImm64(SP, SP, 0)
+	} else {
+		a.Movz64(X16, 0, 0) // undo the frame; imm patched after body
+		a.Movk64(X16, 0, 1)
+		a.AddSPReg(X16)
+	}
 	if f.makesCalls {
 		a.LdpPost(FP, LR, SP, 16) // restore FP/LR
 	}

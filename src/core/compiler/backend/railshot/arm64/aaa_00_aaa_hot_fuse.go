@@ -125,6 +125,10 @@ func (f *fn) tryMaskedEqzToFlags(node *elem) (Cond, bool) {
 // fused compare so the subsequent branch's moveSlots reads canonical slots and no
 // flag-clobbering flush happens between the CMP and the B.cond.
 func (f *fn) flushBelow(node *elem) int {
+	return f.flushBelowSkipping(node, 0)
+}
+
+func (f *fn) flushBelowSkipping(node *elem, skipMask uint64) int {
 	f.stats.addFlushBelow()
 	f.invalidateGlobalsCache() // a following call would clobber the cached cell-ptr register
 	f.invalidateBoundsCert()   // bounds facts are valid only within a straight-line region
@@ -144,7 +148,7 @@ func (f *fn) flushBelow(node *elem) int {
 		below[i], below[j] = below[j], below[i]
 	}
 	if regallocCheckEnabled {
-		f.checkBeginFlush(below)
+		f.checkBeginFlushMasked(below, skipMask)
 		defer f.checkEndFlush()
 	}
 	// Canonical stores must not overwrite any live prefix, condition or argument
@@ -154,10 +158,14 @@ func (f *fn) flushBelow(node *elem) int {
 	f.stageFlushSpills(belowSlots, below)
 
 	slot := 0
-	for _, id := range below {
+	for i, id := range below {
 		root := f.s.node(id)
 		typ := rootMachineType(root)
 		f.stats.addFlushBelowRoot(root.elemKind() == ekDeferred)
+		if i < 64 && skipMask&(uint64(1)<<uint(i)) != 0 {
+			slot += typ.stackSlots()
+			continue
+		}
 		if root.elemKind() == ekValue && root.st.kind == stSlot && root.st.slotIndex() == slot && root.st.typ == typ {
 			slot += typ.stackSlots()
 			continue
@@ -389,7 +397,7 @@ func (f *fn) brIfSimpleEqz(r *wasm.Reader, top *elem, labelIdx uint32) (bool, er
 	}
 	mark := f.a.Len()
 	canDefer := f.callFreeLoopExit(fi)
-	var saved localStateSnapshot
+	var saved packedLocStates
 	if canDefer {
 		saved, canDefer = f.snapshotLocalStates()
 	}
@@ -464,7 +472,7 @@ func (f *fn) brIfFusedSet(top *elem, labelIdx uint32, setLocal int) error {
 	fr := &f.ctrl[fi]
 	reconcileMark := f.a.Len()
 	canDefer := f.callFreeLoopExit(fi)
-	var saved localStateSnapshot
+	var saved packedLocStates
 	if canDefer {
 		saved, canDefer = f.snapshotLocalStates()
 	}

@@ -20,6 +20,24 @@ package arm64
 
 // Float spill load/store helpers (fld/fst/stF) — scalar S/D via the encoder's
 // FLoadDisp/FStoreDisp (scaled-imm or address-materialized fallback).
-func (f *fn) fld(rt, base Reg, disp int32, f64 bool)     { f.a.FLoadDisp(rt, base, disp, f64) }
-func (f *fn) fst(base Reg, disp int32, rt Reg, f64 bool) { f.a.FStoreDisp(base, disp, rt, f64) }
-func (f *fn) stF(base Reg, disp int32, rt Reg, f64 bool) { f.a.FStoreDisp(base, disp, rt, f64) }
+func (f *fn) fld(rt, base Reg, disp int32, f64 bool) {
+	if base == SP && f.fpFrameForwardEnd != 0 && f.fpFrameForwardOff == disp && f.fpFrameForwardF64 == f64 && f.forwardFPFrameLoad(rt, disp, f64) {
+		return
+	}
+	f.a.FLoadDisp(rt, base, disp, f64)
+	if base == SP {
+		f.rememberFPFrameLoad(rt, disp, f64)
+	}
+}
+func (f *fn) fst(base Reg, disp int32, rt Reg, f64 bool) {
+	if base == SP {
+		f.fpFrameForwardEnd = 0
+	}
+	f.a.FStoreDisp(base, disp, rt, f64)
+}
+func (f *fn) stF(base Reg, disp int32, rt Reg, f64 bool) {
+	if base == SP {
+		f.fpFrameForwardEnd = 0
+	}
+	f.a.FStoreDisp(base, disp, rt, f64)
+}

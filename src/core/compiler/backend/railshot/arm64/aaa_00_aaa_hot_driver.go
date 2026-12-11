@@ -117,8 +117,11 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 			// boundary. Let that condition use the native-word forwarding proof;
 			// the proof is still cleared after lowering this opcode. Any emitted
 			// branch, call, frame store, or carrier write invalidates it first.
-			if op != 0x04 {
-				f.frameForwardEnd = 0
+			keepForConsumer := op == 0x04 || op == 0x0f || (op == 0x0b && len(f.ctrl) == 1)
+			if !keepForConsumer {
+				f.clearFrameForward()
+				f.clearMemLoadCache()
+				f.fpFrameForwardEnd = 0
 			}
 			f.frameForwardLocalLive = false
 			f.wideReciprocalEnd = 0
@@ -170,7 +173,9 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 		}
 		f.wideReciprocalActive = false
 		if !frameForwardSafe {
-			f.frameForwardEnd, f.wideReciprocalEnd = 0, 0
+			f.clearFrameForward()
+			f.clearMemLoadCache()
+			f.fpFrameForwardEnd, f.wideReciprocalEnd = 0, 0
 		}
 		if profileEnabled && f.stats != nil && f.stats.RecordSources {
 			f.switchProfileOrigin(previous)
@@ -908,11 +913,30 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 	}
 
 	f.realizeLocalRefs(x, skipFrom)
+	defer f.invalidateMemLoadKey(uint32(x))
 	if reader != nil && len(f.intervalLast) != 0 {
 		f.activateIntervalLocal(x, reader.Offset(), false)
 	}
 	pr, isFloat, pinned := f.pinReg(x)
 	if pinned && !isFloat {
+		if f.localType[x] == mtI32 && f.canonicalI32Local(x) &&
+			e.elemKind() == ekValue && (e.st.kind == stLocalReg || e.st.kind == stReg || e.st.kind == stGlobReg) {
+			src := e.st.reg
+			if src != pr || !assignedFacts.has(factUpper32Zero) {
+				f.a.MovReg32(pr, src) // single instruction: copy + zero-extend upper 32 bits
+				f.stats.peep("local-i32-mov32")
+			}
+			if e.st.kind == stReg && src != pr {
+				f.release(src)
+			}
+			f.markLocalDirty(x)
+			if tee {
+				f.replaceStorage(e, storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: uint32(x)})
+			} else {
+				f.erase(e)
+			}
+			return
+		}
 		// Register-pinned local: compute/load directly into the local's register.
 		// condenseInto may temporarily mark pr as an owned result for deferred
 		// expressions; clear that ownership because pinned-local registers are not
@@ -997,7 +1021,9 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 	}
 	if f.localType[x].isFloat() {
 		xmm := f.materializeF(e)
-		f.stF(SP, f.localOff(x), xmm, f.localType[x] == mtF64) // helper hides the scaled-offset fallback (§6.1)
+		f64 := f.localType[x] == mtF64
+		f.stF(SP, f.localOff(x), xmm, f64) // helper hides the scaled-offset fallback (§6.1)
+		f.rememberFPFrameStore(x, xmm, f64)
 		f.locals[x].state = lsMem
 		if !tee {
 			f.erase(e)

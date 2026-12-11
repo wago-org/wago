@@ -468,7 +468,7 @@ func TestGPWritesRejectedAndNonEmittingPaths(t *testing.T) {
 		{"PairRange", func(a *Asm) bool { return a.LoadPairIdx(X6, X7, X8, X9, 512, 8) }},
 		{"LoadDispNegative", func(a *Asm) bool { return a.loadDisp(X6, SP, -1, 4, true, true) }},
 		{"LoadDispSize", func(a *Asm) bool { return a.loadDisp(X6, SP, 8, 16, true, true) }},
-		{"LoadDispAlignment", func(a *Asm) bool { return a.loadDisp(X6, SP, 1, 2, true, true) }},
+		{"LoadDispAlignment", func(a *Asm) bool { return a.loadDisp(X6, SP, 257, 2, true, true) }},
 		{"BaseDispImmediate", func(a *Asm) bool { return a.baseDispImmediate(X6, SP, 0x12345) }},
 		{"ScaledSignedRange", func(a *Asm) bool { return a.ldStrScaled(0xB9800000, 2, X6, SP, 1<<16) }},
 	}

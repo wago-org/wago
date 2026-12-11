@@ -194,13 +194,26 @@ func (f *fn) allocReg(avoid regMask) Reg {
 // instead of failing under extreme pressure.
 func (f *fn) allocRegOrNone(avoid regMask) Reg {
 	block := avoid.union(f.pinned).union(f.pinnedLocalMask).union(f.reserved)
+	softAvoid := f.liveCacheRegMask()
+	fallback := regNone
 	for _, r := range gpAlloc {
 		if f.regUser[r] == nilNodeID && !block.has(r) {
-			if r == X15 {
-				f.v6StructBaseLocal = 0
+			if !softAvoid.has(r) {
+				if r == X15 {
+					f.v6StructBaseLocal = 0
+				}
+				return r
 			}
-			return r
+			if fallback == regNone {
+				fallback = r
+			}
 		}
+	}
+	if fallback != regNone {
+		if fallback == X15 {
+			f.v6StructBaseLocal = 0
+		}
+		return fallback
 	}
 	// Regional pins are a cache, not a hard reservation. Under pressure, evict a
 	// non-borrowed cached local before spilling a live operand-stack value.
@@ -367,10 +380,27 @@ func (f *fn) loadMemRef(dst Reg, e *elem) {
 		defer f.switchProfileOrigin(previous)
 	}
 	st := e.st
+	aliasLocal := st.memAliasLocal()
+	if aliasLocal >= 0 && !f.memoryAddr64(0) && !f.threadedMemory0 {
+		if src, ok := f.lookupMemLoadCache(uint32(aliasLocal), st.memDisp(), uint8(st.memSize()), st.memSigned(), st.typ.is64()); ok {
+			if dst != src {
+				if st.typ.is64() {
+					f.a.MovReg64(dst, src)
+				} else {
+					f.a.MovReg32(dst, src)
+				}
+			}
+			f.stats.peep("bb-mem-load-cache")
+			return
+		}
+	}
 	if st.memUXTW() {
 		f.loadLinearIdxUXTW(dst, st.reg, st.memDisp(), st.memSize(), st.memSigned(), st.typ.is64())
 	} else {
 		f.loadLinearIdx(dst, st.reg, st.memDisp(), st.memSize(), st.memSigned(), st.typ.is64())
+	}
+	if aliasLocal >= 0 {
+		f.recordMemLoadCache(uint32(aliasLocal), st.memDisp(), uint8(st.memSize()), st.memSigned(), st.typ.is64(), dst)
 	}
 }
 

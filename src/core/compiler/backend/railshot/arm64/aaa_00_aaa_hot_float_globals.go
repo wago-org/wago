@@ -38,8 +38,20 @@ func (f *fn) assignPinnedFloatGlobals(hints []shared.GlobalHint, hasCall bool, l
 		}
 		count = insertGPCandidate(globals, count, gpCand{global: true, idx: hint.Index, score: hint.Score})
 	}
-	for i, global := range globals[:count] {
-		reg := pinnedFLocalRegs[used+i]
+	fpPool := pinnedFLocalRegs
+	if f.calleeSavedABI {
+		fpPool = pinnedFLocalRegsLeaf
+	}
+	pos := used
+	for _, global := range globals[:count] {
+		for pos < limit && f.fpinnedLocalMask.has(fpPool[pos]) {
+			pos++
+		}
+		if pos >= limit {
+			break
+		}
+		reg := fpPool[pos]
+		pos++
 		f.globalReg[global.idx] = reg | globalRegFloat
 		f.fpinnedLocalMask = f.fpinnedLocalMask.add(reg)
 		f.stats.addPinnedGlobalValue()

@@ -116,6 +116,10 @@ func (f *fn) checkSeed(e *elem) {
 // canonicalization without reseeding after spills, reloads or slot overwrites.
 // Arithmetic definitions are trusted; transfer effects come from the encoders.
 func (f *fn) checkBeginFlush(roots []nodeID) bool {
+	return f.checkBeginFlushMasked(roots, 0)
+}
+
+func (f *fn) checkBeginFlushMasked(roots []nodeID, skipMask uint64) bool {
 	if f.allocationCheck != nil {
 		panic("regalloccheck: nested canonicalization")
 	}
@@ -129,6 +133,13 @@ func (f *fn) checkBeginFlush(roots []nodeID) bool {
 		value := c.state.Seed(regalloccheck.Slot(f.frameForwardOff), 8)
 		c.state.Put(checkReg(source, false), value)
 	}
+	for i := range f.frameFwdExtra {
+		s := f.frameFwdExtra[i]
+		if s.end != 0 && f.verifyFrameForwardSlot(s.end, s.reg, s.off) {
+			value := c.state.Seed(regalloccheck.Slot(s.off), 8)
+			c.state.Put(checkReg(s.reg, false), value)
+		}
+	}
 	for _, id := range roots {
 		f.checkSeed(f.s.node(id))
 	}
@@ -137,9 +148,11 @@ func (f *fn) checkBeginFlush(roots []nodeID) bool {
 		f.checkSeed(e)
 	}
 	slot := 0
-	for _, id := range roots {
+	for i, id := range roots {
 		e := f.s.node(id)
-		c.goals = append(c.goals, allocationGoal{regalloccheck.Slot(f.spillOff(slot)), c.values[e]})
+		if i >= 64 || skipMask&(uint64(1)<<uint(i)) == 0 {
+			c.goals = append(c.goals, allocationGoal{regalloccheck.Slot(f.spillOff(slot)), c.values[e]})
+		}
 		slot += e.st.typ.stackSlots()
 	}
 	// A partial flush must also preserve the condition/argument suffix.
