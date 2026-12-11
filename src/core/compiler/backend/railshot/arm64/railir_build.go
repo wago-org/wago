@@ -1948,6 +1948,47 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 	if err != nil {
 		return err
 	}
+	// Canonicalize constants to RHS for commutative ops and integer comparisons
+	// so tryFoldBinary, GVN, and immediate-operand codegen fire unconditionally.
+	if b.fn.nodes[lhs].op.isConst() && !b.fn.nodes[rhs].op.isConst() {
+		switch bop {
+		case irI32Add, irI32Mul, irI32And, irI32Or, irI32Xor, irI32Eq, irI32Ne,
+			irI64Add, irI64Mul, irI64And, irI64Or, irI64Xor, irI64Eq, irI64Ne:
+			lhs, rhs = rhs, lhs
+		case irI32LtS:
+			bop, lhs, rhs = irI32GtS, rhs, lhs
+		case irI32GtS:
+			bop, lhs, rhs = irI32LtS, rhs, lhs
+		case irI32LeS:
+			bop, lhs, rhs = irI32GeS, rhs, lhs
+		case irI32GeS:
+			bop, lhs, rhs = irI32LeS, rhs, lhs
+		case irI32LtU:
+			bop, lhs, rhs = irI32GtU, rhs, lhs
+		case irI32GtU:
+			bop, lhs, rhs = irI32LtU, rhs, lhs
+		case irI32LeU:
+			bop, lhs, rhs = irI32GeU, rhs, lhs
+		case irI32GeU:
+			bop, lhs, rhs = irI32LeU, rhs, lhs
+		case irI64LtS:
+			bop, lhs, rhs = irI64GtS, rhs, lhs
+		case irI64GtS:
+			bop, lhs, rhs = irI64LtS, rhs, lhs
+		case irI64LeS:
+			bop, lhs, rhs = irI64GeS, rhs, lhs
+		case irI64GeS:
+			bop, lhs, rhs = irI64LeS, rhs, lhs
+		case irI64LtU:
+			bop, lhs, rhs = irI64GtU, rhs, lhs
+		case irI64GtU:
+			bop, lhs, rhs = irI64LtU, rhs, lhs
+		case irI64LeU:
+			bop, lhs, rhs = irI64GeU, rhs, lhs
+		case irI64GeU:
+			bop, lhs, rhs = irI64LeU, rhs, lhs
+		}
+	}
 	// Online constant folding & algebraic simplification.
 	if folded, ok, err := b.tryFoldBinary(bop, btyp, lhs, rhs); err != nil {
 		return err
