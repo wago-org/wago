@@ -1641,7 +1641,12 @@ func (e *irEmitter) emitNode(nid uint16) {
 			r := e.loadFP(nd.arg0, 0)
 			a.FStoreDisp(X16, 0, r, vNd.typ == mtF64)
 		} else {
-			r := e.loadGP(nd.arg0, X0)
+			var r Reg
+			if vNd.op.isConst() && vNd.imm64 == 0 {
+				r = a64.XZR
+			} else {
+				r = e.loadGP(nd.arg0, X0)
+			}
 			if vNd.typ == mtI64 {
 				e.f.st64(X16, 0, r)
 			} else {
@@ -3134,9 +3139,24 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		e.clobberX16()
 		for ni := 0; ni < len(b.nodes); ni++ {
 			nid := b.nodes[ni]
-			if ni+1 < len(b.nodes) && e.tryEmitLoadStorePair(nid, b.nodes[ni+1]) {
-				ni++
+			nd := &ir.nodes[nid]
+			if nd.dead || (nd.op.isConst() && nd.remat) || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 				continue
+			}
+			if nd.op == irLoad || nd.op == irStore {
+				nj := ni + 1
+				for nj < len(b.nodes) {
+					nn := &ir.nodes[b.nodes[nj]]
+					if nn.dead || (nn.op.isConst() && nn.remat) || e.fused[b.nodes[nj]] || nn.op == irParam || nn.op == irPhi || nn.op == irNop {
+						nj++
+						continue
+					}
+					break
+				}
+				if nj < len(b.nodes) && e.tryEmitLoadStorePair(nid, b.nodes[nj]) {
+					ni = nj
+					continue
+				}
 			}
 			e.emitNode(nid)
 		}
