@@ -1304,6 +1304,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 }
 
 func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
+	return errRailIRFallback
 	typeIdx, err := r.U32()
 	if err != nil {
 		return errRailIRFallback

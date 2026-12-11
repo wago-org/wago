@@ -2671,7 +2671,9 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 			fpArgResMask = fpArgResMask.add(target)
 			if root.elemKind() == ekValue && (root.st.kind == stLocalReg || root.st.kind == stGlobReg) {
 				// Borrow pinned float local/global directly into the parallel move
-				// without copying into a temporary V register.
+				// without copying into a temporary V register (pin until moves emit).
+				f.fpinned = f.fpinned.add(root.st.reg)
+				fpPinnedArgs = fpPinnedArgs.add(root.st.reg)
 				fpMoves = append(fpMoves, regMove{dst: target, src: root.st.reg})
 				f.stats.peep("mixed-call-reg-arg")
 			} else if root.isDeferred() || (root.elemKind() == ekValue && (root.st.kind == stReg || root.st.kind == stMemRef)) {
@@ -2696,7 +2698,9 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 			gpArgResMask = gpArgResMask.add(target)
 			if root.elemKind() == ekValue && (root.st.kind == stLocalReg || root.st.kind == stGlobReg) {
 				// Borrow pinned GP local/global directly into the parallel move
-				// without copying into a temporary GP register.
+				// without copying into a temporary GP register (pin until moves emit).
+				f.pinned = f.pinned.add(root.st.reg)
+				gpPinnedArgs = gpPinnedArgs.add(root.st.reg)
 				gpMoves = append(gpMoves, regMove{dst: target, src: root.st.reg})
 				f.stats.peep("mixed-call-reg-arg")
 			} else if root.isDeferred() || (root.elemKind() == ekValue && (root.st.kind == stReg || root.st.kind == stMemRef)) {

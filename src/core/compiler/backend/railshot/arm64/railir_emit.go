@@ -2575,7 +2575,7 @@ func tryCompileRailIR(
 	policy CodegenPolicy,
 	sc *scratch,
 ) ([]byte, []callReloc, int, error) {
-	if !railIREnabled || profileEnabled || interruptible || policy.CompactNative || len(customInstructions) != 0 {
+	if !railIREnabled || os.Getenv("WAGO_RAILIR_DISABLE") == "1" || profileEnabled || interruptible || policy.CompactNative || len(customInstructions) != 0 {
 		return nil, nil, 0, errRailIRFallback
 	}
 	if gcFrameRoots != nil || gcStructHelpers || gcArrayHelpers {

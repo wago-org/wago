@@ -1541,6 +1541,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 							for ai := range active {
 								if active[ai].val == tgt && active[ai].reg == hr {
 									f.nodes[iv.val].physReg = hr
+									// Shrink tgt's interval end to iv.start so a call at iv.start
+									// does not treat dead tgt as live across the call!
+									f.intervals[active[ai].ivIdx].end = iv.start
 									if iv.end > active[ai].end {
 										active[ai].end = iv.end
 									}
@@ -1692,6 +1695,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	if len(f.callSites) > 0 {
 		for ci := range f.callSites {
 			cs := &f.callSites[ci]
+			callNd := &f.nodes[cs.nodeID]
 			for idx := range f.intervals {
 				iv := &f.intervals[idx]
 				if iv.start >= cs.pos {
@@ -1702,6 +1706,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 				r := f.nodes[iv.val].physReg
 				if r == regNone {
+					continue
+				}
+				if callNd.physReg == r && callNd.typ.isFloat() == iv.isFloat {
 					continue
 				}
 				if iv.isFloat {

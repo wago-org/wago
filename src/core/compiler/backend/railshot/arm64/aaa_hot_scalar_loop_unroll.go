@@ -48,8 +48,7 @@ func scalarLoopSources(word uint32) uint32 {
 		return 1 << 5
 	}
 	switch {
-	case word&0x1f800000 == 0x11000000, word&0x1f800000 == 0x12000000,
-		word&0x1f800000 == 0x13000000 && (word>>29)&3 != 1:
+	case word&0x1f800000 == 0x11000000, word&0x1f800000 == 0x12000000:
 		return 1 << 5
 	case word&0x1f200000 == 0x0b000000, scalarLoopExtendedAdd(word),
 		word&0x1f000000 == 0x0a000000, word&0x7fe0fc00 == 0x1ac00800, word&0x7fe00c00 == 0x1a800000:
