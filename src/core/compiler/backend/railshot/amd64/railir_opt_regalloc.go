@@ -2241,6 +2241,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		w := depthWeight(b.loopDepth)
+		if b.isLoopHdr {
+			w *= 4
+		}
 		for _, nid := range b.phis {
 			if !f.nodes[nid].dead {
 				addW(nid, w*2)
@@ -2478,6 +2481,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		// Chaitin-Briggs / Wimmer-Franz spill-cost density in uint64 (no wraparound!).
 		// Dampen very short spans (+64) so 1-use temps do not evict hot loop variables.
 		span := uint64(ivEnd[v] - ivStart[v] + 64)
+		if nd.op == irPhi && span > 256 {
+			span = 256
+		}
 		density := (w * 1024) / span
 		if density == 0 {
 			density = 1

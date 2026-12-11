@@ -1562,16 +1562,10 @@ func (e *irEmitter) emitNode(nid uint16) {
 		r0 := e.loadFP(nd.arg0, 0)
 		r1 := e.loadFP(nd.arg1, 1)
 		d := e.destFP(nd, 0)
-		// scalarFMinMaxInto clobbers its first arg; keep r0/r1 intact if they differ from d.
-		if d == r1 && d != r0 {
-			a.FmovReg(31, r1, f64)
-			a.FmovReg(d, r0, f64)
-			e.f.scalarFMinMaxInto(d, 31, f64, isMax)
+		if isMax {
+			a.Fmax(d, r0, r1, f64)
 		} else {
-			if d != r0 {
-				a.FmovReg(d, r0, f64)
-			}
-			e.f.scalarFMinMaxInto(d, r1, f64, isMax)
+			a.Fmin(d, r0, r1, f64)
 		}
 		e.commitFP(nd, d)
 	case irF32Copysign, irF64Copysign:
