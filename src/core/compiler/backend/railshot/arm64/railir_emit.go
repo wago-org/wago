@@ -526,6 +526,29 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 		e.commitGP(nd, d)
 		return true
 	}
+	// UBFX bitfield extract: ((x >> #amt) & ((1<<w)-1)) -> single UBFX instruction!
+	if (nd.op == irI32And || nd.op == irI64And) && (pn.op == irI32ShrU || pn.op == irI64ShrU) {
+		oNd := &e.ir.nodes[otherID]
+		if (nd.op == irI32And && oNd.op == irConstI32) || (nd.op == irI64And && oNd.op == irConstI64) {
+			mask := oNd.imm64
+			maxBits := uint8(64)
+			if w32 {
+				mask = uint64(uint32(mask))
+				maxBits = 32
+			}
+			if mask != 0 && (mask&(mask+1)) == 0 {
+				_, amt := irShiftKindAndAmt(pn, e.ir.nodes[pn.arg1].imm64, is64)
+				width := uint8(bits.OnesCount64(mask))
+				if amt+width <= maxBits {
+					rShiftBase := e.loadGP(pn.arg0, X1)
+					d := e.destGP(nd, X0)
+					a.Ubfx(d, rShiftBase, amt, width, w32)
+					e.commitGP(nd, d)
+					return true
+				}
+			}
+		}
+	}
 	// Shifted-register ALU: d = other op (shiftBase SHIFT #k)
 	rOther := e.loadGP(otherID, X0)
 	rShiftBase := e.loadGP(pn.arg0, X1)

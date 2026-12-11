@@ -379,6 +379,8 @@ type irFunc struct {
 	raPhiTgt  []uint16
 	raPhiSrc  []uint16
 	raRPOIdx  []int
+	raIdom    []int
+	raHintReg []Reg
 }
 
 type irCallSitePos struct {

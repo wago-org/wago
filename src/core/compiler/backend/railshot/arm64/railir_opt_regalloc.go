@@ -223,6 +223,11 @@ func (f *irFunc) runDCE() {
 			continue
 		}
 		switch nd.op {
+		case irConstI32:
+			v := uint32(nd.imm64)
+			if v > 0xFFFF && ^v > 0xFFFF && (v&(v+1)) != 0 && (v&(v-1)) != 0 {
+				nd.remat = false
+			}
 		case irConstI64:
 			// Multi-word 64-bit constant (needs >= 2 MOVZ/MOVK insns): hoist & allocate,
 			// EXCEPT 0xFFFFFFFF / single-bit / contiguous bitmasks which fold into AND/ORR/EOR imm!
@@ -250,6 +255,67 @@ func (f *irFunc) runLICM(guardMode bool) {
 	}
 	for i, bid := range f.rpo {
 		rpoIdx[bid] = i
+	}
+
+	// Compute exact immediate dominators (Cooper-Harvey-Kennedy over RPO).
+	if cap(f.raIdom) < len(f.blocks) {
+		f.raIdom = make([]int, len(f.blocks))
+	} else {
+		f.raIdom = f.raIdom[:len(f.blocks)]
+	}
+	idom := f.raIdom
+	for i := range idom {
+		idom[i] = -1
+	}
+	if len(f.rpo) > 0 {
+		idom[f.rpo[0]] = int(f.rpo[0])
+		intersect := func(b1, b2 int) int {
+			for b1 != b2 {
+				for rpoIdx[b1] > rpoIdx[b2] {
+					b1 = idom[b1]
+				}
+				for rpoIdx[b2] > rpoIdx[b1] {
+					b2 = idom[b2]
+				}
+			}
+			return b1
+		}
+		for {
+			changed := false
+			for _, bid := range f.rpo[1:] {
+				newIDom := -1
+				for _, p := range f.blocks[bid].preds {
+					if rpoIdx[p] >= 0 && idom[p] >= 0 {
+						if newIDom < 0 {
+							newIDom = int(p)
+						} else {
+							newIDom = intersect(int(p), newIDom)
+						}
+					}
+				}
+				if newIDom >= 0 && idom[bid] != newIDom {
+					idom[bid] = newIDom
+					changed = true
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+	}
+	dominates := func(a, b uint16) bool {
+		cur := int(b)
+		for cur >= 0 {
+			if cur == int(a) {
+				return true
+			}
+			nxt := idom[cur]
+			if nxt == cur {
+				break
+			}
+			cur = nxt
+		}
+		return false
 	}
 
 	for _, hdrID := range f.rpo {
@@ -305,8 +371,7 @@ func (f *irFunc) runLICM(guardMode bool) {
 				return true
 			}
 			defBlk := f.nodes[v].block
-			// Entry block 0 and preID unconditionally dominate preID!
-			return defBlk == 0 || defBlk == preID
+			return defBlk != hdrID && dominates(defBlk, preID)
 		}
 
 		// Hoist invariant pure ops, non-remat constants, and (if read-only loop) invariant loads from hdrID.
@@ -347,17 +412,36 @@ func (f *irFunc) runLICM(guardMode bool) {
 			kept = append(kept, nid)
 		}
 		hdr.nodes = kept
-		// Also hoist non-remat constants from all inner blocks of this loop to preID
-		// (constants are pure and never trap!).
+		// Also hoist non-remat constants and pure invariant ops from all inner blocks
+		// dominated by hdrID to preID (pure ops and constants never trap!).
 		for ri := hdrRPO + 1; ri <= endRPO; ri++ {
-			b := &f.blocks[f.rpo[ri]]
-			if b.loopDepth < hdr.loopDepth {
+			bid := f.rpo[ri]
+			b := &f.blocks[bid]
+			if b.loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
 				continue
 			}
 			bk := b.nodes[:0]
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
-				if !nd.dead && nd.op.isConst() && !nd.remat {
+				if nd.dead {
+					continue
+				}
+				canHoist := false
+				if nd.op.isConst() && !nd.remat {
+					canHoist = true
+				} else if nd.op.isPure() && nd.op != irPhi && nd.op != irParam && nd.op != irCopy && !nd.op.isConst() {
+					switch nd.op {
+					case irSelect:
+						canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1) && isInvariant(nd.arg2)
+					default:
+						if nd.arg1 == railIRNoVal || nd.op == irI32Eqz || nd.op == irI64Eqz {
+							canHoist = isInvariant(nd.arg0)
+						} else {
+							canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1)
+						}
+					}
+				}
+				if canHoist {
 					nd.block = preID
 					f.blocks[preID].nodes = append(f.blocks[preID].nodes, nid)
 					continue
@@ -366,8 +450,9 @@ func (f *irFunc) runLICM(guardMode bool) {
 			}
 			b.nodes = bk
 		}
-		// Hoist loop-invariant host base addresses (X26 + UXTW(addr)) for call-free
-		// loops in guardMode when addr is used with nonzero scaled offset >= 2 times!
+		// Hoist loop-invariant host base addresses (X26 + UXTW(addr)) and static table
+		// bases (X26 + offset) ONLY in call-free loops (a call may execute memory.grow
+		// and relocate X26!).
 		if guardMode && !loopHasCall && f.blocks[preID].term == irTermJump {
 			baseUses := make(map[uint16]int)
 			for ri := hdrRPO; ri <= endRPO; ri++ {
@@ -1225,6 +1310,71 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 	}
 
+	// Build ABI register hints for incoming params (X2..X7 / V2..V7) and call arguments
+	// to eliminate unnecessary entry/call-staging MOV instructions.
+	if cap(f.raHintReg) < nNodes {
+		f.raHintReg = make([]Reg, nNodes)
+	} else {
+		f.raHintReg = f.raHintReg[:nNodes]
+	}
+	hintRegOf := f.raHintReg
+	for i := range hintRegOf {
+		hintRegOf[i] = regNone
+	}
+	gpP, fpP := 0, 0
+	for i := 0; i < nNodes && i < f.nParams; i++ {
+		nd := &f.nodes[i]
+		if nd.op != irParam {
+			break
+		}
+		if nd.typ.isFloat() {
+			if fpP >= 2 && fpP < len(fpArgRegs) {
+				hintRegOf[i] = fpArgRegs[fpP]
+			}
+			fpP++
+		} else {
+			if gpP >= 2 && gpP < len(intArgRegs) {
+				hintRegOf[i] = intArgRegs[gpP]
+			}
+			gpP++
+		}
+	}
+	for _, bid := range f.rpo {
+		for _, nid := range f.blocks[bid].nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || (nd.op != irCall && nd.op != irCallIndirect) {
+				continue
+			}
+			nArgs := nd.arg1
+			if nd.op == irCallIndirect {
+				nArgs--
+			}
+			gpA, fpA := 0, 0
+			for j := uint16(0); j < nArgs; j++ {
+				av := f.extraArgs[nd.arg0+j]
+				if int(av) >= nNodes || f.nodes[av].op.isConst() {
+					if int(av) < nNodes && f.nodes[av].typ.isFloat() {
+						fpA++
+					} else {
+						gpA++
+					}
+					continue
+				}
+				if f.nodes[av].typ.isFloat() {
+					if fpA >= 2 && fpA < len(fpArgRegs) && hintRegOf[av] == regNone {
+						hintRegOf[av] = fpArgRegs[fpA]
+					}
+					fpA++
+				} else {
+					if gpA >= 2 && gpA < len(intArgRegs) && hintRegOf[av] == regNone {
+						hintRegOf[av] = intArgRegs[gpA]
+					}
+					gpA++
+				}
+			}
+		}
+	}
+
 	// Build sorted intervals list and tag call crossings.
 	f.intervals = f.intervals[:0]
 	for v := 0; v < nNodes; v++ {
@@ -1253,7 +1403,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			weight:  density,
 			isFloat: nd.typ.isFloat(),
 			isConst: nd.op.isConst(),
-			hintReg: regNone,
+			hintReg: hintRegOf[v],
 		}
 		for _, cs := range f.callSites {
 			if cs.pos > iv.start && cs.pos < iv.end {
@@ -1422,6 +1572,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					if hr := f.nodes[src].physReg; hr != regNone && !usedMask.has(hr) && (!iv.crossCall || !clob.has(hr)) {
 						pick = hr
 					}
+				}
+			}
+			if pick == regNone && iv.hintReg != regNone && !usedMask.has(iv.hintReg) && (!iv.crossCall || !clob.has(iv.hintReg)) {
+				if isFloat || !excludeGP.has(iv.hintReg) {
+					pick = iv.hintReg
 				}
 			}
 			tryPool := func(pool []Reg) Reg {
