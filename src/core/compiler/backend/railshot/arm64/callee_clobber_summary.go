@@ -23,9 +23,11 @@ var waveClobberSummaryEnabled = os.Getenv("WAGO_ARM64_NO_WAVE_CLOBBERS") != "1"
 // written by a completed Wave-0 leaf function. Callers in Wave 1+ consume this
 // read-only summary deterministically (regardless of worker goroutine count).
 type calleeClobberSummary struct {
-	gp    regMask
-	fp    regMask
-	valid bool
+	gp               regMask
+	fp               regMask
+	writtenGlobals   uint64
+	valid            bool
+	writesHighGlobal bool
 }
 
 // isWave0Leaf reports whether function i belongs to Wave 0 (pure leaf with no
@@ -45,10 +47,10 @@ func isWave0Leaf(h funcHints, isHostAdapter bool) bool {
 // SCC topological waves so callers in wave w > 0 can consume exact transitive
 // GP and FP clobber summaries from callees in strictly earlier waves (< w).
 // Returns nil when only one wave exists or wave summaries are disabled.
-func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bool, inlineTargets inlineTargetTable) (waveGroups [][]int, funcWave []uint32) {
+func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bool, inlineTargets inlineTargetTable) (waveGroups [][]int, funcWave []uint32, ownWrittenGlobals []uint64, ownWritesHigh []bool) {
 	n := len(m.Code)
 	if !waveClobberSummaryEnabled || n <= 1 {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	hasLeaf, hasCaller := false, false
 	for i := 0; i < n; i++ {
@@ -65,14 +67,18 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 		}
 	}
 	if !hasLeaf || !hasCaller {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	imported := m.ImportedFuncCount()
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	edges := make([][]int, n)
+	ownWrittenGlobals = make([]uint64, n)
+	ownWritesHigh = make([]bool, n)
 	for i := 0; i < n; i++ {
 		h := allHints[i]
-		if !h.flags.has(hintHasCall) || h.flags.has(hintHasNonDirectCall|hintCallsImport|hintModuleEH) || h.hasTailTransfer() {
+		needCalls := h.flags.has(hintHasCall) && !h.flags.has(hintHasNonDirectCall|hintCallsImport|hintModuleEH) && !h.hasTailTransfer()
+		needGlobals := h.globalCount > 0
+		if !needCalls && !needGlobals {
 			continue
 		}
 		body := m.Code[i].BodyBytes
@@ -92,30 +98,50 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 				if err != nil {
 					break
 				}
-				local := int(idx) - imported
-				if local >= 0 && local < n {
-					dup := false
-					for _, prev := range callees {
-						if prev == local {
-							dup = true
-							break
+				if needCalls {
+					local := int(idx) - imported
+					if local >= 0 && local < n {
+						dup := false
+						for _, prev := range callees {
+							if prev == local {
+								dup = true
+								break
+							}
 						}
-					}
-					if !dup {
-						callees = append(callees, local)
+						if !dup {
+							callees = append(callees, local)
+						}
 					}
 				}
 				continue
 			}
+			if op == 0x24 { // global.set
+				g, err := r.U32()
+				if err != nil {
+					break
+				}
+				if g < 64 {
+					ownWrittenGlobals[i] |= 1 << g
+				} else {
+					ownWritesHigh[i] = true
+				}
+				continue
+			}
 			if classifier.ClassifyInto(r, op, &imm) != nil {
+				if needGlobals {
+					ownWrittenGlobals[i] = ^uint64(0)
+					ownWritesHigh[i] = true
+				}
 				break
 			}
 		}
-		edges[i] = callees
+		if needCalls {
+			edges[i] = callees
+		}
 	}
 	waves, numWaves := shared.ComputeSCCWaves(n, edges)
 	if numWaves <= 1 {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	// Cap wave count to keep scheduling overhead tiny on pathological chains:
 	// merge waves >= 8 into wave 7 (functions in wave 7 still see waves 0..6!).
@@ -147,17 +173,17 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 		}
 		groups[waves[i]] = append(groups[waves[i]], i)
 	}
-	return groups, waves
+	return groups, waves, ownWrittenGlobals, ownWritesHigh
 }
 
 // recordClobberSummary computes the transitive GP and FP clobber mask for a
 // compiled function i in wave myWave, unioning its own scanned register writes
 // with the verified summaries of all direct internal callees in earlier waves.
-func recordClobberSummary(i int, fnCode []byte, internalOff int, rl []callReloc, h funcHints, calleeClobbers []calleeClobberSummary, myWave uint32, funcWave []uint32) {
-	recordClobberSummaryInto(i, fnCode, internalOff, rl, h, calleeClobbers, calleeClobbers, myWave, funcWave)
+func recordClobberSummary(i int, fnCode []byte, internalOff int, rl []callReloc, h funcHints, ownWG uint64, ownWH bool, calleeClobbers []calleeClobberSummary, myWave uint32, funcWave []uint32) {
+	recordClobberSummaryInto(i, fnCode, internalOff, rl, h, ownWG, ownWH, calleeClobbers, calleeClobbers, myWave, funcWave)
 }
 
-func recordClobberSummaryInto(i int, fnCode []byte, internalOff int, rl []callReloc, h funcHints, readFrom, writeTo []calleeClobberSummary, myWave uint32, funcWave []uint32) {
+func recordClobberSummaryInto(i int, fnCode []byte, internalOff int, rl []callReloc, h funcHints, ownWG uint64, ownWH bool, readFrom, writeTo []calleeClobberSummary, myWave uint32, funcWave []uint32) {
 	if h.flags.has(hintHasNonDirectCall|hintCallsImport|hintModuleEH) || h.hasTailTransfer() || internalOff > len(fnCode) {
 		return
 	}
@@ -165,6 +191,8 @@ func recordClobberSummaryInto(i int, fnCode []byte, internalOff int, rl []callRe
 	if cgp == ^regMask(0) && cfp == ^regMask(0) {
 		return
 	}
+	wg := ownWG
+	wh := ownWH
 	for _, r := range rl {
 		if r.gcObject || r.tail || !r.internal {
 			return
@@ -175,8 +203,12 @@ func recordClobberSummaryInto(i int, fnCode []byte, internalOff int, rl []callRe
 		}
 		cgp |= readFrom[tgt].gp
 		cfp |= readFrom[tgt].fp
+		wg |= readFrom[tgt].writtenGlobals
+		if readFrom[tgt].writesHighGlobal {
+			wh = true
+		}
 	}
-	writeTo[i] = calleeClobberSummary{gp: cgp, fp: cfp, valid: true}
+	writeTo[i] = calleeClobberSummary{gp: cgp, fp: cfp, writtenGlobals: wg, valid: true, writesHighGlobal: wh}
 }
 
 // arm64ScanClobbers scans an emitted AArch64 function body [internalOff:] and

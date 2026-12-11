@@ -1084,7 +1084,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		var wave0Results []serialWave0Result
 		var wave0Code []byte
 		if waveClobberSummaryEnabled && !policy.CompactNative && n > 1 {
-			waveGroups, funcWave := buildModuleSCCWaves(m, allHints, hostAdapters, inlineTargets)
+			waveGroups, funcWave, ownWG, ownWH := buildModuleSCCWaves(m, allHints, hostAdapters, inlineTargets)
 			if len(waveGroups) > 1 {
 				calleeClobbers := make([]calleeClobberSummary, n)
 				wave0Results = make([]serialWave0Result, n)
@@ -1111,7 +1111,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 						if err != nil {
 							return nil, fmt.Errorf("arm64: function %d: %w", i, err)
 						}
-						recordClobberSummary(i, fnCode, internalOff, rl, allHints[i], calleeClobbers, uint32(w), funcWave)
+						recordClobberSummary(i, fnCode, internalOff, rl, allHints[i], ownWG[i], ownWH[i], calleeClobbers, uint32(w), funcWave)
 						start := len(wave0Code)
 						wave0Code = append(wave0Code, fnCode...)
 						var rlCopy []callReloc

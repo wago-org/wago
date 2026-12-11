@@ -800,7 +800,11 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if mt != mtI32 && mt != mtI64 && mt != mtF32 && mt != mtF64 {
 				return errRailIRFallback
 			}
-			id, err := b.addGVNNode(irNode{op: irGlobalGet, typ: mt, imm32: g}, true)
+			var sub uint8
+			if !gt.Mutable {
+				sub = 1 // immutable global: never invalidated by calls or global.set
+			}
+			id, err := b.addGVNNode(irNode{op: irGlobalGet, typ: mt, sub: sub, imm32: g}, gt.Mutable)
 			if err != nil {
 				return err
 			}

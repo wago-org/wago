@@ -526,11 +526,15 @@ func (f *irFunc) runLICM(guardMode bool) {
 				}
 			} else if nd.op == irLoad && !sawEffectOrTrap && loadUnaliased(nd) {
 				canHoist = isInvariant(nd.arg0)
-			} else if nd.op == irGlobalGet && !loopHasCall {
-				if nd.imm32 < 64 {
-					canHoist = (loopWrittenGlobals & (1 << nd.imm32)) == 0
-				} else {
-					canHoist = !loopWritesHighGlobal
+			} else if nd.op == irGlobalGet {
+				if nd.sub == 1 {
+					canHoist = true
+				} else if !loopHasCall {
+					if nd.imm32 < 64 {
+						canHoist = (loopWrittenGlobals & (1 << nd.imm32)) == 0
+					} else {
+						canHoist = !loopWritesHighGlobal
+					}
 				}
 			}
 			if canHoist {

@@ -345,7 +345,7 @@ func (f *irFunc) irKnownLZ32(v uint16) int {
 	return 0
 }
 
-func (f *irFunc) runLICM(guardMode bool) {
+func (f *irFunc) runLICM(guardMode bool, calleeClobbers []calleeClobberSummary) {
 	// Map block ID -> RPO index for dominance/preheader checks.
 	rpoIdx := make([]int, len(f.blocks))
 	for i := range rpoIdx {
@@ -490,8 +490,22 @@ func (f *irFunc) runLICM(guardMode bool) {
 				if nd.dead {
 					continue
 				}
-				if nd.op == irCall || nd.op == irCallIndirect {
+				if nd.op == irCall {
 					loopHasCall = true
+					tgt := int(nd.imm32)
+					if tgt >= 0 && tgt < len(calleeClobbers) && calleeClobbers[tgt].valid {
+						loopWrittenGlobals |= calleeClobbers[tgt].writtenGlobals
+						if calleeClobbers[tgt].writesHighGlobal {
+							loopWritesHighGlobal = true
+						}
+					} else {
+						loopWrittenGlobals = ^uint64(0)
+						loopWritesHighGlobal = true
+					}
+				} else if nd.op == irCallIndirect {
+					loopHasCall = true
+					loopWrittenGlobals = ^uint64(0)
+					loopWritesHighGlobal = true
 				} else if nd.op == irStore {
 					if loopStoreCount < len(loopStores) {
 						loopStores[loopStoreCount] = loopStoreInfo{
@@ -570,8 +584,10 @@ func (f *irFunc) runLICM(guardMode bool) {
 				}
 			} else if nd.op == irLoad && !sawEffectOrTrap && loadUnaliased(nd) {
 				canHoist = isInvariant(nd.arg0)
-			} else if nd.op == irGlobalGet && !loopHasCall {
-				if nd.imm32 < 64 {
+			} else if nd.op == irGlobalGet {
+				if nd.sub == 1 {
+					canHoist = true
+				} else if nd.imm32 < 64 {
 					canHoist = (loopWrittenGlobals & (1 << nd.imm32)) == 0
 				} else {
 					canHoist = !loopWritesHighGlobal

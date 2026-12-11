@@ -1331,9 +1331,11 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	results := make([]funcResult, n)
 	var waveGroups [][]int
 	var funcWave []uint32
+	var ownWG []uint64
+	var ownWH []bool
 	var calleeClobbers []calleeClobberSummary
 	if waveClobberSummaryEnabled && !policy.CompactNative {
-		waveGroups, funcWave = buildModuleSCCWaves(m, allHints, hostAdapters, inlineTargets)
+		waveGroups, funcWave, ownWG, ownWH = buildModuleSCCWaves(m, allHints, hostAdapters, inlineTargets)
 		if len(waveGroups) > 1 {
 			calleeClobbers = make([]calleeClobberSummary, n)
 		}
@@ -1394,7 +1396,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 				continue
 			}
 			if recordClobber {
-				recordClobberSummaryInto(i, fnCode, internalOff, rl, allHints[i], calleeClobbers, waveClobberOut, myWave, funcWave)
+				recordClobberSummaryInto(i, fnCode, internalOff, rl, allHints[i], ownWG[i], ownWH[i], calleeClobbers, waveClobberOut, myWave, funcWave)
 			}
 			start := len(ws.arena)
 			compactStart, compactEnd, ok := compactFuncResultRange(start, len(fnCode))
