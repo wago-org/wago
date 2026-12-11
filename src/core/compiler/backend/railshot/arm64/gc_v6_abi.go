@@ -1414,7 +1414,7 @@ func (f *fn) v6EmitNullCheck(ref Reg, refLocal int, off uint32) {
 	if f.v6IsLocalNonNull(refLocal) {
 		return
 	}
-	if !f.guardMode || off >= 65536 {
+	if !f.guardMode || off+16 > 65536 {
 		f.trapIfZero(ref, true, true, trapNullReference)
 	}
 	f.v6MarkLocalNullChecked(refLocal)

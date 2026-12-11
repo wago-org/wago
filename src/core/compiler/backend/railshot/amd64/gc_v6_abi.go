@@ -169,7 +169,7 @@ func (f *fn) v6StructLayout(typeIndex uint32) (size uint32, ptrFree bool, ok boo
 //	MOV   dst, [addr]
 func (f *fn) emitV6DirectStructGet(typeIndex, fieldIndex, sub uint32) bool {
 	off, sk, ok := f.v6StructFieldOffset(typeIndex, fieldIndex)
-	if !ok || sk == v6types.StorageV128 || off >= 65536 {
+	if !ok || sk == v6types.StorageV128 || uint64(off)+uint64(v6types.StorageSize(sk)) > 65536 {
 		return false
 	}
 	size := int(v6types.StorageSize(sk))
@@ -225,7 +225,7 @@ func (f *fn) emitV6DirectStructGet(typeIndex, fieldIndex, sub uint32) bool {
 // Traced ref fields fall through to v6StructSetShortcut (with SATB + dual-bit card mark).
 func (f *fn) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 	off, sk, ok := f.v6StructFieldOffset(typeIndex, fieldIndex)
-	if !ok || sk == v6types.StorageV128 || off >= 65536 {
+	if !ok || sk == v6types.StorageV128 || uint64(off)+uint64(v6types.StorageSize(sk)) > 65536 {
 		return false
 	}
 	if v6types.IsTracedRef(sk) && !f.v6StructFieldIsI31(typeIndex, fieldIndex) {
@@ -880,7 +880,7 @@ func (f *fn) v6ArrayAllocUniformShortcut(typeIndex uint32) int {
 // dual-bit card mark (0x03). Falls back to Go helper if null or SATB buffer full.
 func (f *fn) v6StructSetShortcut(typeIndex, fieldIndex uint32) int {
 	off, sk, ok := f.v6StructFieldOffset(typeIndex, fieldIndex)
-	if !ok || sk != v6types.StorageGCWord || off >= 65536 {
+	if !ok || sk != v6types.StorageGCWord || uint64(off)+uint64(v6types.StorageSize(sk)) > 65536 {
 		return -1
 	}
 	var fallback []int
