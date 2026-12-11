@@ -1330,38 +1330,51 @@ func (b *irBuilder) skipUnreachableOp(r *wasm.Reader, op byte, inlined bool) err
 	}
 }
 
-// canInlineAcyclicCallee checks whether body is acyclic and contains only ops
-// supported by RailIR inlining, returning (ok, callCount).
-func (b *irBuilder) canInlineAcyclicCallee(body []byte) (bool, int) {
+// canInlineCallee checks whether body contains only ops supported by RailIR
+// inlining, returning (ok, callCount, loopCount).
+func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 	r := wasm.NewReader(body)
 	var imm wasm.InstructionImmediate
 	calls := 0
+	loops := 0
 	for r.HasNext() {
 		op, err := r.Byte()
 		if err != nil {
-			return false, 0
+			return false, 0, 0
 		}
 		switch op {
-		case 0x03, 0x0e, 0x11, 0x12, 0x13, 0x14, 0x15, 0x40, 0xfb, 0xfd, 0xfe:
-			return false, 0
+		case 0x0e, 0x11, 0x12, 0x13, 0x14, 0x15, 0x40, 0xfb, 0xfd, 0xfe:
+			return false, 0, 0
+		case 0x03:
+			loops++
+			if loops > 1 {
+				return false, 0, 0
+			}
+			if _, err := r.I64(); err != nil {
+				return false, 0, 0
+			}
+			continue
 		case 0x10:
 			calls++
 			if calls > 1 {
-				return false, 0
+				return false, 0, 0
 			}
 		case 0x02, 0x04:
 			if _, err := r.I64(); err != nil {
-				return false, 0
+				return false, 0, 0
 			}
 			continue
 		case 0x05, 0x0b, 0x00, 0x01, 0x0f, 0x1a, 0x1b:
 			continue
 		}
 		if b.classifier.ClassifyInto(r, op, &imm) != nil {
-			return false, 0
+			return false, 0, 0
 		}
 	}
-	return true, calls
+	if loops > 0 && calls > 0 {
+		return false, 0, 0
+	}
+	return true, calls, loops
 }
 
 func (b *irBuilder) lowerCall(globalIdx int) error {
@@ -1392,13 +1405,20 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 			maxInlineBytes = 256
 		}
 		if !isRec && len(c.BodyBytes) <= maxInlineBytes {
-			if okInline, calleeCalls := b.canInlineAcyclicCallee(c.BodyBytes); okInline && (calleeCalls == 0 || (b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160)) {
+			okInline, calleeCalls, calleeLoops := b.canInlineCallee(c.BodyBytes)
+			allowThis := okInline && ((calleeLoops == 0 && (calleeCalls == 0 || (b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))) ||
+				(calleeLoops == 1 && calleeCalls == 0 && b.inlineDepth == 0 && b.loopDepth > 0 && b.loopDepth < 200 && len(c.BodyBytes) <= 160))
+			if allowThis {
 				p := len(ft.Params)
 				nLoc := p
 				for _, lr := range c.Locals.Runs {
 					nLoc += int(lr.Count)
 				}
-				if nLoc <= 16 && len(b.valStack) >= p {
+				maxLoc := 16
+				if calleeLoops > 0 {
+					maxLoc = 12
+				}
+				if nLoc <= maxLoc && len(b.valStack) >= p {
 					lTypes := make([]machineType, 0, nLoc)
 					typesOK := true
 					for _, pt := range ft.Params {
@@ -1434,6 +1454,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 						savedDefs := b.curDefs
 						savedTypes := b.localTypes
 						savedCtrl := b.ctrl
+						savedLoopDepth := b.loopDepth
 						newDefs := make([]uint16, nLoc)
 						for i := p - 1; i >= 0; i-- {
 							v, _ := b.popVal()
@@ -1477,6 +1498,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 						b.curDefs = savedDefs
 						b.localTypes = savedTypes
 						b.ctrl = savedCtrl
+						b.loopDepth = savedLoopDepth
 						return err
 					}
 				}
