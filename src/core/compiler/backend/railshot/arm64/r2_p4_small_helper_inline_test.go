@@ -124,7 +124,9 @@ func TestR2P4SmallHelperInlining(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileModuleWith failed: %v", err)
 	}
-	defer cm.CodeImage.Close()
+	if cm.CodeImage != nil {
+		defer cm.CodeImage.Close()
+	}
 
 	countBL := func(fnIdx int) int {
 		start := int(cm.Entry[fnIdx])

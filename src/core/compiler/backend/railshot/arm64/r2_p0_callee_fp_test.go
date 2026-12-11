@@ -84,7 +84,9 @@ func TestR2P0CalleePreservesFPNoSpillReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileModule failed: %v", err)
 	}
-	defer cm.CodeImage.Close()
+	if cm.CodeImage != nil {
+		defer cm.CodeImage.Close()
+	}
 
 	start := cm.Entry[1]
 	end := len(cm.Code)

@@ -242,6 +242,7 @@ type fn struct {
 	calleeSaveGP      regMask
 	calleeSaveFP      regMask
 	calleeSaveBytes   int
+	calleeClobbers    []calleeClobberSummary
 	pinSlotMask       uint64
 	pinnedLocals      [packedLocStateCapacity]uint32
 
@@ -695,6 +696,7 @@ type scratch struct {
 	v6GCABI           bool
 	calleeSavedGP     regMask
 	calleeSavedFP     regMask
+	calleeClobbers    []calleeClobberSummary
 	forceLargeFrame   bool
 	attemptStage      compileAttemptStage
 	nodeRetainedLimit uint32 // zero uses the serial worker limit
@@ -1326,30 +1328,50 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		}
 	}
 	results := make([]funcResult, n)
+	var wave0, wave1 []int
+	var calleeClobbers []calleeClobberSummary
+	if waveClobberSummaryEnabled && !policy.CompactNative {
+		wave0 = make([]int, 0, n/2)
+		wave1 = make([]int, 0, n/2)
+		for i := 0; i < n; i++ {
+			if isWave0Leaf(allHints[i], hostAdapters[i]) {
+				wave0 = append(wave0, i)
+			} else {
+				wave1 = append(wave1, i)
+			}
+		}
+		if len(wave0) > 0 && len(wave1) > 0 {
+			calleeClobbers = make([]calleeClobberSummary, n)
+		} else {
+			wave0, wave1 = nil, nil
+		}
+	}
 	var work struct {
 		next     atomic.Int64
 		failures shared.LowestIndexError
 	}
 	work.failures.Reset(n)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	// Capture the shared context once; each worker still owns its scratch.
-	runWorker := func(workerID int) {
-		defer wg.Done()
-		ws := &states[workerID]
-		defer func() {
-			ws.scratch.finishControlWorker()
-			ws.scratch.finishStackWorker()
-			ws.scratchStats = workerScratchStats(ws.scratch)
-			ws.scratch = nil
-		}()
-		if regallocCheckEnabled {
-			shared.SetSourceContext(&ws.scratch.scalar, codegen.SourceContextFor(opts.Codegen, m))
+	if regallocCheckEnabled {
+		srcCtx := codegen.SourceContextFor(opts.Codegen, m)
+		for workerID := range states {
+			shared.SetSourceContext(&states[workerID].scratch.scalar, srcCtx)
 		}
+	}
+	runWaveWorker := func(workerID int, indices []int, recordClobber bool) {
+		ws := &states[workerID]
 		for {
-			i := int(work.next.Add(1) - 1)
-			if i >= n {
-				return
+			pos := int(work.next.Add(1) - 1)
+			var i int
+			if indices != nil {
+				if pos >= len(indices) {
+					return
+				}
+				i = indices[pos]
+			} else {
+				if pos >= n {
+					return
+				}
+				i = pos
 			}
 			var st *CodegenStats
 			if diagnosticsEnabled && ms != nil {
@@ -1374,6 +1396,10 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 			if err != nil {
 				work.failures.Record(i, err)
 				continue
+			}
+			if recordClobber && internalOff <= len(fnCode) {
+				cgp, cfp := arm64ScanClobbers(fnCode[internalOff:])
+				calleeClobbers[i] = calleeClobberSummary{gp: cgp, fp: cfp, valid: true}
 			}
 			start := len(ws.arena)
 			compactStart, compactEnd, ok := compactFuncResultRange(start, len(fnCode))
@@ -1441,14 +1467,38 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 			}
 		}
 	}
-	if workers == 1 {
-		runWorker(0)
-	} else {
-		for workerID := range states {
-			go runWorker(workerID)
+	runWave := func(indices []int, recordClobber bool) {
+		work.next.Store(0)
+		if workers == 1 {
+			runWaveWorker(0, indices, recordClobber)
+			return
 		}
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for workerID := range states {
+			go func(id int) {
+				defer wg.Done()
+				runWaveWorker(id, indices, recordClobber)
+			}(workerID)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
+	if calleeClobbers != nil {
+		runWave(wave0, true)
+		for workerID := range states {
+			states[workerID].scratch.calleeClobbers = calleeClobbers
+		}
+		runWave(wave1, false)
+	} else {
+		runWave(nil, false)
+	}
+	for workerID := range states {
+		ws := &states[workerID]
+		ws.scratch.finishControlWorker()
+		ws.scratch.finishStackWorker()
+		ws.scratchStats = workerScratchStats(ws.scratch)
+		ws.scratch = nil
+	}
 	if i, err := work.failures.Result(); err != nil {
 		return nil, fmt.Errorf("arm64: function %d: %w", i, err)
 	}

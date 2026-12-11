@@ -370,11 +370,25 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 					preservedBelow[i] = br.st
 					continue
 				}
-				if br.st.kind == stLocalReg && br.st.typ != mtV128 && f.calleeSavedABI {
+				if br.st.kind == stLocalReg && br.st.typ != mtV128 {
 					locIdx := int(br.st.aux)
-					if locIdx != resHint && locIdx < len(f.locals) && f.isCalleeSavedLocalIndex(locIdx) {
-						skipBelowMask |= uint64(1) << uint(i)
-						preservedBelow[i] = br.st
+					if locIdx != resHint && locIdx < len(f.locals) {
+						preserved := f.calleeSavedABI && f.isCalleeSavedLocalIndex(locIdx)
+						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid &&
+							!(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(locIdx))) {
+							d := f.locals[locIdx]
+							if d.reg != regNone {
+								if d.isFloat {
+									preserved = !f.calleeClobbers[localIdx].fp.has(d.reg)
+								} else {
+									preserved = !f.calleeClobbers[localIdx].gp.has(d.reg)
+								}
+							}
+						}
+						if preserved {
+							skipBelowMask |= uint64(1) << uint(i)
+							preservedBelow[i] = br.st
+						}
 					}
 				}
 			}
@@ -391,7 +405,19 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	// resolve all aliases. Lazy reload on the next read — WARP's STACK_REG model.
 	if !preservesPins {
 		f.discardDeadTerminalCallLocals()
-		if localIdx >= 0 && f.directCalleePreservesFP(localIdx) {
+		if localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid {
+			// Wave-0 exact callee clobber summary: spill/invalidate only the
+			// physical GP and FP registers actually written by this leaf callee.
+			f.publishCalleeSavedLocalsForEH()
+			gpClobbers := f.calleeClobbers[localIdx].gp
+			fpClobbers := f.calleeClobbers[localIdx].fp
+			if f.calleeSavedABI {
+				gpClobbers &^= f.calleeSavedGPMask
+				fpClobbers &^= f.calleeSavedFPMask
+			}
+			f.spillLocalsForClobbers(gpClobbers, fpClobbers)
+			f.stats.peep("call-wave-clobber-mask")
+		} else if localIdx >= 0 && f.directCalleePreservesFP(localIdx) {
 			// Callee uses no V8..V31 registers (at most V0..V7 in integer NEON loops).
 			// Spill/invalidate only caller-saved GP pins and V0..V7; preserve V8..V31 FP pins.
 			f.publishCalleeSavedLocalsForEH()

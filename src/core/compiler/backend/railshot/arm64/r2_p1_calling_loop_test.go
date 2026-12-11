@@ -88,7 +88,9 @@ func TestR2P1CallingLoopNoHotBrIfOrReadOnlyRespill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileModule failed: %v", err)
 	}
-	defer cm.CodeImage.Close()
+	if cm.CodeImage != nil {
+		defer cm.CodeImage.Close()
+	}
 
 	// Check func 1: 0 SP stores between loop start and the first conditional
 	// branch (the inner br_if) — proving cold-edge br_if deferral!

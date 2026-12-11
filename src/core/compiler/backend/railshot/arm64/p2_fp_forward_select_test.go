@@ -98,7 +98,9 @@ func TestP2FloatSelectDedupAndFPFrameForward(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileModule failed: %v", err)
 	}
-	defer cm.CodeImage.Close()
+	if cm.CodeImage != nil {
+		defer cm.CodeImage.Close()
+	}
 
 	// Check func 0: at most 1 literal-pool FP load in the internal entry body
 	f0Start := cm.InternalEntry[0]

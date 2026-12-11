@@ -63,7 +63,9 @@ func TestR2P2DirectGlobalAddrAndSingleMov32(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileModuleWith failed: %v", err)
 	}
-	defer cm.CodeImage.Close()
+	if cm.CodeImage != nil {
+		defer cm.CodeImage.Close()
+	}
 
 	start := cm.Entry[0]
 	end := len(cm.Code)

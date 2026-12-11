@@ -1004,6 +1004,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints, immutableTable)
 		sc.v6GCABI = opts.GCV6ABI
 		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
+		sc.calleeClobbers = nil
 		sc.mappedOperands = mapOperands
 		releaseStack := sc.mappedOperands
 		if releaseStack {
@@ -1065,7 +1066,161 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			}
 		}()
 		pressureAt := shared.PressureThreshold(opts.MemoryPressureAt, codeCap)
+		type serialWave0Result struct {
+			valid                 bool
+			start, end            int
+			internalOff           int
+			relocs                []callReloc
+			requiresLSE           bool
+			directPrepared        bool
+			directPreparedLight   bool
+			directPreparedBounded bool
+			gcI31Induction        bool
+			gcReducedBounded      bool
+			gcHelperUses          uint64
+			atomicHelperUses      uint8
+			gcDeadBatchLayout     uint64
+		}
+		var wave0Results []serialWave0Result
+		var wave0Code []byte
+		if waveClobberSummaryEnabled && !policy.CompactNative && n > 1 {
+			hasW0, hasW1 := false, false
+			for i := 0; i < n; i++ {
+				if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) {
+					continue
+				}
+				if isWave0Leaf(allHints[i], hostAdapters[i]) {
+					hasW0 = true
+				} else {
+					hasW1 = true
+				}
+				if hasW0 && hasW1 {
+					break
+				}
+			}
+			if hasW0 && hasW1 {
+				calleeClobbers := make([]calleeClobberSummary, n)
+				wave0Results = make([]serialWave0Result, n)
+				wave0Code = make([]byte, 0, min(codeCap, 64<<10))
+				for i := range m.Code {
+					if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) || !isWave0Leaf(allHints[i], hostAdapters[i]) {
+						continue
+					}
+					var st *CodegenStats
+					if diagnosticsEnabled && ms != nil {
+						st = &CodegenStats{RecordSources: profileEnabled && opts.Profile && opts.SourceMaps, FuncIdx: i, Name: funcDisplayName(m, i, importedFuncs)}
+						ms.Funcs[i] = st
+					}
+					need := asmCapForBody(len(m.Code[i].BodyBytes))
+					if cap(functionScratch) < need {
+						functionScratch = make([]byte, 0, need)
+					}
+					sc.asm.B = functionScratch[:0]
+					hints := hintSidecar.viewAt(allHints[i], i)
+					fnCode, rl, internalOff, err := compileFunc(m, opts.Codegen.Module.GCTypeLayouts, i, hostAdapters[i], guardMode, boundsFacts, opts.Interruptible, modGlobals, &hints, immutableTable, opts.ImportBindings, opts.SyncHostCalls, opts.SyncHostSlots, opts.GCTypeSubtypingRefTest, opts.GCStructHelpers, opts.GCArrayHelpers, opts.GCFrameRoots.Function(i), opts.CustomInstructions, st, inlineTargets, allHints, policy, sc)
+					if err != nil {
+						return nil, fmt.Errorf("arm64: function %d: %w", i, err)
+					}
+					if internalOff <= len(fnCode) {
+						cgp, cfp := arm64ScanClobbers(fnCode[internalOff:])
+						calleeClobbers[i] = calleeClobberSummary{gp: cgp, fp: cfp, valid: true}
+					}
+					start := len(wave0Code)
+					wave0Code = append(wave0Code, fnCode...)
+					var rlCopy []callReloc
+					if len(rl) > 0 {
+						rlCopy = append([]callReloc(nil), rl...)
+					}
+					wave0Results[i] = serialWave0Result{
+						valid:                 true,
+						start:                 start,
+						end:                   len(wave0Code),
+						internalOff:           internalOff,
+						relocs:                rlCopy,
+						requiresLSE:           sc.fnState.requiresLSE,
+						directPrepared:        sc.directPrepared,
+						directPreparedLight:   sc.directPreparedLight,
+						directPreparedBounded: sc.directPreparedBounded,
+						gcI31Induction:        sc.fnState.gcI31Induction,
+						gcReducedBounded:      sc.fnState.gcReducedBounded,
+						gcHelperUses:          sc.fnState.gcHelperUses,
+						atomicHelperUses:      sc.fnState.atomicHelperUses,
+						gcDeadBatchLayout:     sc.fnState.gcDeadBatchLayout,
+					}
+					functionScratch = retainStreamedFunctionScratch(sc.asm, fnCode)
+				}
+				sc.calleeClobbers = calleeClobbers
+			}
+		}
 		for i := range m.Code {
+			if wave0Results != nil && wave0Results[i].valid {
+				w0 := &wave0Results[i]
+				if pad := functionStartPadding(len(codeBuffer.Bytes()), len(m.Code[i].BodyBytes), hostAdapters[i], allHints[i], policy); pad != 0 {
+					if streamingImage {
+						var zero [64]byte
+						for pad > 0 {
+							chunk := min(pad, len(zero))
+							if err := codeBuffer.AppendStreamed(zero[:chunk]); err != nil {
+								return nil, err
+							}
+							pad -= chunk
+						}
+						streamingImage = codeBuffer.StreamingStaging()
+					} else if err := codeBuffer.AppendZeros(pad); err != nil {
+						return nil, fmt.Errorf("arm64: grow code image: %w", err)
+					}
+				}
+				code := codeBuffer.Bytes()
+				entry[i] = len(code)
+				internalEntry[i] = len(code) + w0.internalOff
+				requiresLSE = requiresLSE || w0.requiresLSE
+				if hostAdapters[i] {
+					trapBodyCluster.reset()
+				}
+				if w0.directPrepared {
+					directPrepared = markDirectPrepared(directPrepared, n, i)
+				}
+				if w0.directPreparedLight {
+					directPreparedLight = markDirectPrepared(directPreparedLight, n, i)
+				}
+				gcHelperUses |= w0.gcHelperUses
+				atomicHelperUses |= w0.atomicHelperUses
+				if w0.gcDeadBatchLayout != 0 {
+					if gcDeadBatchLayouts == nil {
+						gcDeadBatchLayouts = make([]uint64, n)
+					}
+					gcDeadBatchLayouts[i] = w0.gcDeadBatchLayout
+				}
+				if w0.gcI31Induction {
+					gcI31Inductions = markDirectPrepared(gcI31Inductions, n, i)
+				}
+				if w0.gcReducedBounded {
+					gcReducedBounded = markDirectPrepared(gcReducedBounded, n, i)
+				}
+				if w0.directPreparedBounded {
+					directPreparedBounded = markDirectPrepared(directPreparedBounded, n, i)
+				}
+				if !relocs.appendFunction(i, w0.relocs) {
+					return nil, fmt.Errorf("arm64: module call relocations exceed 32-bit range")
+				}
+				fnCode := wave0Code[w0.start:w0.end]
+				if streamingImage {
+					if err := codeBuffer.AppendStreamed(fnCode); err != nil {
+						return nil, fmt.Errorf("arm64: write code image: %w", err)
+					}
+					streamingImage = codeBuffer.StreamingStaging()
+				} else {
+					if err := codeBuffer.Append(fnCode); err != nil {
+						return nil, fmt.Errorf("arm64: grow code image: %w", err)
+					}
+					codeBuffer.ReclaimStagingPrefix()
+				}
+				if !pressureDone && opts.MemoryPressure != nil && len(codeBuffer.Bytes()) >= pressureAt {
+					pressureDone = true
+					opts.MemoryPressure()
+				}
+				continue
+			}
 			var st *CodegenStats
 			if diagnosticsEnabled && ms != nil {
 				st = &CodegenStats{RecordSources: profileEnabled && opts.Profile && opts.SourceMaps, FuncIdx: i, Name: funcDisplayName(m, i, importedFuncs)}
@@ -2475,6 +2630,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.calleeSavedGPMask = sc.calleeSavedGP
 	f.calleeSavedFPMask = sc.calleeSavedFP
 	f.calleeSavedABI = sc.calleeSavedGP != 0 || sc.calleeSavedFP != 0
+	f.calleeClobbers = sc.calleeClobbers
 	gpPool := gpPinPoolWithPolicy(sc.gpPinPool[:0], regABI, f.nParams, !hasCall, policy)
 	if f.memLimitReg != regNone {
 		gpPool = withoutReg(gpPool, f.memLimitReg)
@@ -2663,16 +2819,19 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// bound over the allocatable file after module roles are removed, not a
 	// workload heuristic. The allocator may still use these registers normally;
 	// whole-function pins alone cannot consume them.
+	maxTotalPins := gpPinLimit(f.reserved)
 	if f.calleeSavedABI && !hasCall {
 		// Leaf functions reserve unused callee-saved regs out of transient
 		// allocation after pinning, so transient expressions must always have
-		// >= 4 caller-saved GP regs left. Cap caller-saved pins at
-		// gpPinLimit(f.reserved | f.calleeSavedGPMask), while still allowing
-		// hot leaf functions to spill over into callee-saved GP pins on top!
+		// >= 4 caller-saved GP regs left, while never exceeding maxTotalPins
+		// overall (so expression-heavy loops keep enough transient registers).
 		maxCallerPins := gpPinLimit(f.reserved.union(f.calleeSavedGPMask))
 		var filtered [32]Reg
 		fnCount, csUsed := 0, 0
 		for _, r := range gpPool {
+			if fnCount >= maxTotalPins {
+				break
+			}
 			if f.calleeSavedGPMask.has(r) {
 				filtered[fnCount] = r
 				fnCount++
@@ -2683,11 +2842,8 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 			}
 		}
 		gpPool = append(gpPool[:0], filtered[:fnCount]...)
-	} else {
-		maxPins := gpPinLimit(f.reserved)
-		if len(gpPool) > maxPins {
-			gpPool = gpPool[:maxPins]
-		}
+	} else if len(gpPool) > maxTotalPins {
+		gpPool = gpPool[:maxTotalPins]
 	}
 	if !pinLocals {
 		gpPool = nil

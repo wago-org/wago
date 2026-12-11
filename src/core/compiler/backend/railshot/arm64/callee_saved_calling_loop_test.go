@@ -88,7 +88,11 @@ func TestCallingLoopCalleeSavedAndNoCallerSavedBackedgeReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileModuleWith failed: %v", err)
 	}
-	defer cm.CodeImage.Close()
+	if cm.CodeImage != nil {
+		if cm.CodeImage != nil {
+		defer cm.CodeImage.Close()
+	}
+	}
 
 	fStart := cm.Entry[1]
 	fEnd := len(cm.Code)
@@ -177,7 +181,11 @@ func TestCalleeSavedABIActiveWithTailCallAndEH(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileModuleWith failed: %v", err)
 	}
-	defer cm.CodeImage.Close()
+	if cm.CodeImage != nil {
+		if cm.CodeImage != nil {
+		defer cm.CodeImage.Close()
+	}
+	}
 
 	fStart := cm.Entry[1]
 	fEnd := cm.Entry[2]

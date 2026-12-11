@@ -148,14 +148,12 @@ const callFreePinnedFLocalRegs = 17
 
 var pinnedFLocalRegs = []Reg{
 	8, 9, 10, 11, 12, 13, 14,
-	// V16-V23 are caller-saved and have no fixed backend role. Pinned locals are
-	// initialized at entry and the existing STACK_REG call path already spills
-	// every dirty pin. Call-free functions cap this list at 17 pins (leaving 15
-	// expression registers); eligible call-making functions may use all 27
-	// (leaving five); call argument staging spills excess values to frame slots.
-	16, 17, 18, 19, 20, 21, 22, 23,
-	24, 25, 26, 27, 28, 29, 30, 31,
-	4, 5, 6, 7,
+	// Descending V31..V16 keeps calling functions' caller-saved FP pins disjoint
+	// from leaf callees (which allocate V0..V7 and V16..V23 ascending), maximizing
+	// register survival across Wave-0 leaf calls with zero spills or reloads.
+	31, 30, 29, 28, 27, 26, 25, 24,
+	23, 22, 21, 20, 19, 18, 17, 16,
+	7, 6, 5, 4,
 }
 
 // fpAllocRegs is the transient FP/SIMD operand pool. Prefer caller-saved
