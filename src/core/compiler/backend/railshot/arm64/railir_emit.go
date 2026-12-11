@@ -377,6 +377,7 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool) {
 		return
 	}
 	if !isFloat {
+		e.clobberX16()
 		e.clobberScratchGP()
 	}
 	var pending []irParMove
@@ -2413,22 +2414,21 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int, sub uin
 		return X16, 0, false, regNone
 	}
 
+	// Fast path: reuse X16 if it already holds X26 + UXTW(addrVal) from a prior
+	// load/store in this block — even if addrVal is spilled (saves both LDR [SP]
+	// and ADD X16, X26, W_addr, UXTW!).
+	if e.x16BaseVal == addrVal && (irArm64OffEncodable(sub, offset) || (offset == 0 && aNd.physReg == regNone)) {
+		return X16, int32(offset), false, regNone
+	}
+
 	rA := e.loadGP(addrVal, X0)
 	if offset == 0 {
 		return linMemReg, 0, true, rA
 	}
 	if irArm64OffEncodable(sub, offset) {
-		// Reuse X16 if it already holds X26 + UXTW(addrVal) from a prior load/store in this block!
-		if e.x16BaseVal == addrVal && e.x16BaseReg != regNone && e.x16BaseReg == rA {
-			return X16, int32(offset), false, regNone
-		}
 		a.AddExtUXTW(X16, linMemReg, rA)
-		if rA != X0 {
-			e.x16BaseVal = addrVal
-			e.x16BaseReg = rA
-		} else {
-			e.clobberX16()
-		}
+		e.x16BaseVal = addrVal
+		e.x16BaseReg = regNone
 		return X16, int32(offset), false, regNone
 	}
 	e.clobberX16()
@@ -3319,8 +3319,18 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			f.alignCode(4)
 		}
 		b.codeOff = a.Len()
-		e.clobberX16()
-		e.clobberScratchGP()
+		fallthroughOnly := false
+		if ri > 0 && len(b.preds) == 1 && b.preds[0] == ir.rpo[ri-1] {
+			pb := &ir.blocks[ir.rpo[ri-1]]
+			if (pb.term == irTermJump && pb.succ0 == bid) ||
+				(pb.term == irTermBranch && pb.succ0 != pb.succ1 && (pb.succ0 == bid || pb.succ1 == bid)) {
+				fallthroughOnly = true
+			}
+		}
+		if !fallthroughOnly {
+			e.clobberX16()
+			e.clobberScratchGP()
+		}
 		for ni := 0; ni < len(b.nodes); ni++ {
 			nid := b.nodes[ni]
 			nd := &ir.nodes[nid]
