@@ -1408,8 +1408,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 		}
 		if !isRec && len(c.BodyBytes) <= maxInlineBytes {
 			okInline, calleeCalls, calleeLoops := b.canInlineCallee(c.BodyBytes)
-			allowThis := okInline && ((calleeLoops == 0 && (calleeCalls == 0 || (b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))) ||
-				(calleeLoops == 1 && calleeCalls == 0 && b.inlineDepth == 0 && b.loopDepth > 0 && b.loopDepth < 200 && len(c.BodyBytes) <= 160))
+			allowThis := okInline && calleeLoops == 0 && (calleeCalls == 0 || (b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))
 			if allowThis {
 				p := len(ft.Params)
 				nLoc := p

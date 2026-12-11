@@ -31,37 +31,6 @@ func (f *irFunc) computeRPO() {
 			prunedAny = true
 		}
 	}
-	// Identify cold blocks that unconditionally reach irTermTrap (e.g. Rust/Zig
-	// bounds-check panic blocks) so we place them after all hot code and keep
-	// loop bodies contiguous in RPO/I-cache with zero-taken-branch fallthroughs.
-	alwaysTrap := make([]bool, n)
-	for i := 0; i < n; i++ {
-		if f.blocks[i].term == irTermTrap {
-			alwaysTrap[i] = true
-		}
-	}
-	for changed := true; changed; {
-		changed = false
-		for i := 0; i < n; i++ {
-			if alwaysTrap[i] {
-				continue
-			}
-			b := &f.blocks[i]
-			switch b.term {
-			case irTermJump:
-				if b.succ0 != railIRNoBlock && alwaysTrap[b.succ0] {
-					alwaysTrap[i] = true
-					changed = true
-				}
-			case irTermBranch:
-				if b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock && alwaysTrap[b.succ0] && alwaysTrap[b.succ1] {
-					alwaysTrap[i] = true
-					changed = true
-				}
-			}
-		}
-	}
-
 	visited := make([]bool, n)
 	post := make([]uint16, 0, n)
 	type frame struct {
@@ -81,29 +50,12 @@ func (f *irFunc) computeRPO() {
 				next = b.succ0
 			}
 		case irTermBranch:
-			// In postorder DFS, the successor visited SECOND is placed IMMEDIATELY
-			// after `b` in RPO (fallthrough). Visit the colder successor (trap or
-			// lower loopDepth) FIRST so the hotter successor falls through!
-			first, second := b.succ1, b.succ0
-			if b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock {
-				s0Cold := alwaysTrap[b.succ0]
-				s1Cold := alwaysTrap[b.succ1]
-				if s0Cold && !s1Cold {
-					first, second = b.succ0, b.succ1
-				} else if !s0Cold && s1Cold {
-					first, second = b.succ1, b.succ0
-				} else if f.blocks[b.succ0].loopDepth < f.blocks[b.succ1].loopDepth {
-					first, second = b.succ0, b.succ1
-				} else if f.blocks[b.succ1].loopDepth < f.blocks[b.succ0].loopDepth {
-					first, second = b.succ1, b.succ0
-				}
-			}
 			if top.idx == 0 {
 				top.idx = 1
-				next = first
+				next = b.succ1 // visit fallthrough/else second in RPO -> push first
 			} else if top.idx == 1 {
 				top.idx = 2
-				next = second
+				next = b.succ0
 			}
 		case irTermBrTable:
 			if top.idx == 0 {
@@ -125,16 +77,9 @@ func (f *irFunc) computeRPO() {
 		stack = stack[:len(stack)-1]
 	}
 	f.rpo = f.rpo[:0]
-	var coldTraps []uint16
 	for i := len(post) - 1; i >= 0; i-- {
-		bid := post[i]
-		if bid != 0 && alwaysTrap[bid] {
-			coldTraps = append(coldTraps, bid)
-		} else {
-			f.rpo = append(f.rpo, bid)
-		}
+		f.rpo = append(f.rpo, post[i])
 	}
-	f.rpo = append(f.rpo, coldTraps...)
 	if prunedAny {
 		hasEdge := func(p, tgt uint16) bool {
 			if !visited[p] {
