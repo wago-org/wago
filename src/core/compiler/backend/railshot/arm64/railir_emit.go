@@ -3111,7 +3111,7 @@ func tryCompileRailIR(
 				loopBlks++
 				loopNodes += len(b.nodes)
 			}
-			if !hasNested && loopBlks <= 6 && loopNodes <= 256 {
+			if !hasNested && loopBlks <= 2 && loopNodes <= 128 {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}

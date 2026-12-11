@@ -1333,7 +1333,7 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 	if err != nil {
 		return errRailIRFallback
 	}
-	if tableIdx != 0 || !b.immutableTable.preparedLocal || b.importedFuncs != 0 {
+	if tableIdx != 0 || !b.immutableTable.preparedLocal {
 		return errRailIRFallback
 	}
 	if tt, ok := b.m.TableType(0); !ok || tt.Limits.Addr64 {

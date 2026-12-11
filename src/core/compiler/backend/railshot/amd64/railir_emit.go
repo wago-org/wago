@@ -16,6 +16,8 @@ import (
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
+	"github.com/wago-org/wago/src/core/runtime"
+	"github.com/wago-org/wago/src/core/runtime/abi"
 )
 
 func irMemSizeBytes(sub uint8) int {
@@ -1232,6 +1234,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 	case irCall:
 		e.emitCall(nid, nd)
+
+	case irCallIndirect:
+		e.emitCallIndirect(nid, nd)
 	}
 }
 
@@ -1876,6 +1881,90 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 	e.emitCallerRestore(saveGP, saveFP)
 }
 
+func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
+	var saveGP, saveFP regMask
+	if e.ir.callSiteOf != nil {
+		if ci, ok := e.ir.callSiteOf[nid]; ok {
+			saveGP = e.ir.callSites[ci].saveGP
+			saveFP = e.ir.callSites[ci].saveFP
+		}
+	}
+	e.emitCallerSave(saveGP, saveFP)
+	a := e.f.a
+	typeIdx := nd.imm32
+	canon, _ := e.f.m.StructuralTypeKeyChecked(typeIdx)
+	nArgs := nd.arg1 - 1
+	idxVal := e.ir.extraArgs[nd.arg0+nArgs]
+
+	// 1. Load table 0 descriptor into RAX and zero-extended 32-bit index into RCX.
+	e.f.loadTableDescriptor(RAX, 0)
+	rIdx := e.loadGP(idxVal, RCX)
+	a.MovRegReg32(RCX, rIdx)
+
+	// 2. Table bounds check: idx < tbl.len.
+	a.Load32(RDX, RAX, 0)
+	a.AluRR(0x39, RCX, RDX, false)
+	e.f.trapIf(condAE, trapIndirectOOB)
+
+	// 3. Entry pointer: RAX = tbl + (idx << 5).
+	a.ShlImm(RCX, 5, true)
+	a.AluRR(0x01, RAX, RCX, true)
+
+	// 4. Null entry check (must precede signature check per Wasm spec).
+	a.Load64(RDX, RAX, 8)
+	a.TestSelf(RDX, true)
+	e.f.trapIf(condE, trapIndirectOOB)
+
+	// 5. Structural signature check (elided when table 0 is uniformly typed with canon).
+	if th, ok := e.f.immutableTable(0); !(ok && th.typed && th.typeKey == canon) {
+		a.Load64(RCX, RAX, 8+runtime.TableEntrySigKeyOffset)
+		a.MovImm64(RDX, canon)
+		a.AluRR(0x39, RCX, RDX, true)
+		e.f.trapIf(condNE, trapIndirectSig)
+	}
+
+	// 6. Validate internal same-instance home tag.
+	a.Load64(RCX, RAX, 24)
+	a.MovImm64(RDX, abi.FuncRefInternalHomeTag)
+	a.AluRR(0x09, RDX, RBX, true) // RDX = RBX | FuncRefInternalHomeTag
+	a.AluRR(0x39, RCX, RDX, true)
+	e.f.trapIf(condNE, trapTailUnsupported)
+
+	// 7. Stash entry code pointer in XMM0 across integer argument staging
+	// (lowerCallIndirect restricts to sigIsIntOnly, so fpMoves is empty).
+	a.Load64(RDX, RAX, 8)
+	a.MovGprToXmm(0, RDX, true)
+
+	// 8. Stage integer call arguments into intArgRegs (RSI is not an arg reg).
+	var gpMoves []irParMove
+	gpIdx := 0
+	for i := uint16(0); i < nArgs; i++ {
+		argV := e.ir.extraArgs[nd.arg0+i]
+		aNd := &e.ir.nodes[argV]
+		src := e.valLoc(argV)
+		dst := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: aNd.typ}
+		gpMoves = append(gpMoves, irParMove{dst: dst, src: src})
+		gpIdx++
+	}
+	e.emitParallelMoves(gpMoves, false, RAX)
+
+	a.MovXmmToGpr(RSI, 0, true)
+	a.CallReg(RSI)
+
+	if nd.typ != mtNone && !nd.dead {
+		d := e.destGP(nd, RAX)
+		if d != RAX {
+			if nd.typ == mtI64 {
+				a.MovReg64(d, RAX)
+			} else {
+				a.MovRegReg32(d, RAX)
+			}
+		}
+		e.commitGP(nd, d)
+	}
+	e.emitCallerRestore(saveGP, saveFP)
+}
+
 func (e *irEmitter) addColdStub(pred, succ uint16) int {
 	idx := len(e.coldStubs)
 	e.coldStubs = append(e.coldStubs, irColdEdgeStub{pred: pred, succ: succ})
@@ -2455,6 +2544,7 @@ func tryCompileRailIR(
 		calleeSavedABI:    csABI,
 		calleeSavedGPMask: csGP,
 		calleeSavedFPMask: csFP,
+		immutableTables:   immutableTables,
 		traceFuncIdx:      uint32(m.ImportedFuncCount() + funcIdx),
 	}
 	if guardMode || len(m.Memories) == 0 {

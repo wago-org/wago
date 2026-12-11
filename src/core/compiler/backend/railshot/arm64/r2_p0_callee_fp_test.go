@@ -38,8 +38,8 @@ func TestR2P0CalleePreservesFPNoSpillReload(t *testing.T) {
 	// no loop so NEON auto-vectorizers cannot run; tests calleePreservesFP specifically).
 	var helperCode []byte
 	helperCode = append(helperCode, 0x20, 0x00) // local.get 0
-	for i := 0; i < 20; i++ {
-		helperCode = append(helperCode, 0x41, byte(i+3), 0x6c, 0x41, byte(i+7), 0x73) // i32.mul; i32.xor
+	for i := 0; i < 100; i++ {
+		helperCode = append(helperCode, 0x41, byte((i%30)+3), 0x6c, 0x41, byte((i%30)+7), 0x73) // i32.mul; i32.xor
 	}
 	helperCode = append(helperCode, 0x0b)
 
