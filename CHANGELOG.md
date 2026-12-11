@@ -6,6 +6,18 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ## [Unreleased]
 
+## [v0.1.0-beta.17] - 2026-12-10
+
+### Fixed
+
+- Avoid register exhaustion on AMD64 and ARM64 by evicting cached global
+  pointers under pressure. ARM64 can also release its store-forwarding
+  cache when the allocator needs a register.
+  ([#1096](https://github.com/wago-org/wago/pull/1096))
+- Prevent ARM64 compiler panics when merging control flow with pinned locals
+  above index 63. The packed state now covers all 256 eligible local indices.
+  ([#1097](https://github.com/wago-org/wago/pull/1097))
+
 ## [v0.1.0-beta.16] - 2026-12-09
 
 ### Added
@@ -1122,7 +1134,8 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
   incomplete typed-select immediate decoding.
 - Fixed Beta discovery and retracted legacy tagged Canary module versions.
 
-[Unreleased]: https://github.com/wago-org/wago/compare/v0.1.0-beta.16...HEAD
+[Unreleased]: https://github.com/wago-org/wago/compare/v0.1.0-beta.17...HEAD
+[v0.1.0-beta.17]: https://github.com/wago-org/wago/compare/v0.1.0-beta.16...v0.1.0-beta.17
 [v0.1.0-beta.16]: https://github.com/wago-org/wago/compare/ccc1e1cacf9e45f1f8cb75198e7e1a488396ad81...v0.1.0-beta.16
 [v0.1.0-beta.15]: https://github.com/wago-org/wago/compare/v0.1.0-beta.14...v0.1.0-beta.15
 [v0.1.0-beta.14]: https://github.com/wago-org/wago/compare/v0.1.0-beta.13...v0.1.0-beta.14
