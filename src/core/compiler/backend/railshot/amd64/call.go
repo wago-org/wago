@@ -1134,6 +1134,7 @@ func (f *fn) loadCallLocalInt(dst Reg, st storage) {
 // tail target into this already-released frame.
 func (f *fn) emitTailFrameRelease() {
 	f.discardEHHandlersForTail()
+	f.emitCalleeRestoreEpilogue()
 	frameSite := f.a.Len() + 3
 	f.a.AddRsp(0)
 	f.sc.tailFrameSites = append(f.sc.tailFrameSites, frameSite)
@@ -2572,7 +2573,9 @@ func (f *fn) prepareGCFrameCallsite(paramCount int) ([]uint32, bool) {
 		}
 		slot += rootMachineType(root).stackSlots()
 	}
-	offsets = append(offsets, plan.FixedOffsets()...)
+	for _, off := range plan.FixedOffsets() {
+		offsets = append(offsets, off+uint32(f.calleeSaveBytes))
+	}
 	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
 	return offsets, true
 }

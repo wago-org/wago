@@ -40,13 +40,14 @@ var pinnedFLocalRegsLeaf = []Reg{
 var calleeSavedABIEnabled = os.Getenv("WAGO_ARM64_NO_CALLEE_SAVED_ABI") != "1"
 
 func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenPolicy, allHints []funcHints, modGlobals []moduleGlobalPin, guardMode bool) (regMask, regMask) {
-	if !calleeSavedABIEnabled || profileEnabled || opts.GCFrameRoots != nil || len(opts.CustomInstructions) != 0 || opts.Interruptible || policy.CompactNative {
+	if !calleeSavedABIEnabled || profileEnabled || len(opts.CustomInstructions) != 0 || opts.Interruptible || policy.CompactNative {
 		return 0, 0
 	}
 	hasAnyCall := false
+	hasModuleEH := false
 	for i := range allHints {
-		if allHints[i].flags.has(hintModuleEH) || allHints[i].hasTailTransfer() {
-			return 0, 0
+		if allHints[i].flags.has(hintModuleEH) {
+			hasModuleEH = true
 		}
 		if allHints[i].flags.has(hintHasCall | hintHasNonDirectCall) {
 			hasAnyCall = true
@@ -55,7 +56,21 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 	if !hasAnyCall {
 		return 0, 0
 	}
-	gp := calleeSavedGPBaseMask
+	gp := calleeSavedGPBaseMask | 1<<X24 | 1<<X25
+	if guardMode {
+		gp |= 1 << X27
+	}
+	if hasModuleEH {
+		// X22 carries the active exception-handler chain across internal calls.
+		gp = gp.remove(ehReg)
+	}
+	if opts.GCFrameRoots != nil || opts.GCStructHelpers || opts.GCArrayHelpers || opts.GCV6ABI {
+		// WasmGC reserves X19 (cage base), X20 (MutatorCtx), and X27 (and X24 for memSize in explicit bounds).
+		gp = gp &^ (1<<X19 | 1<<X20 | 1<<X27)
+		if !guardMode {
+			gp = gp.remove(X24)
+		}
+	}
 	for _, mg := range modGlobals {
 		gp = gp.remove(mg.reg)
 	}
@@ -70,6 +85,50 @@ func (f *fn) isCalleeSavedLocal(d localDef) bool {
 		return f.calleeSavedFPMask.has(d.reg)
 	}
 	return f.calleeSavedGPMask.has(d.reg)
+}
+
+func (f *fn) isCalleeSavedLocalIndex(x int) bool {
+	if !f.calleeSavedABI || x < 0 || x >= len(f.locals) {
+		return false
+	}
+	d := f.locals[x]
+	if d.reg == regNone {
+		return false
+	}
+	if d.isFloat {
+		return f.calleeSavedFPMask.has(d.reg)
+	}
+	if f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(x)) {
+		return false
+	}
+	return f.calleeSavedGPMask.has(d.reg)
+}
+
+// publishCalleeSavedLocalsForEH writes any dirty callee-saved pinned locals to
+// their frame homes before a call or throw inside an active try_table, so a
+// catch route can reload them after unwinding skips intermediate epilogues.
+// On the normal (non-throwing) return path, the callee still preserves those
+// registers, so their state transitions from lsReg to lsStackReg.
+func (f *fn) publishCalleeSavedLocalsForEH() {
+	if !f.calleeSavedABI || f.ehTryDepth == 0 || f.pinSlotMask == 0 {
+		return
+	}
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
+		if !f.isCalleeSavedLocalIndex(x) {
+			continue
+		}
+		d := f.locals[x]
+		if !f.usesCalls {
+			f.storeLocalReg(x, d.reg, d.isFloat)
+			continue
+		}
+		if d.state == lsReg {
+			f.storeLocalReg(x, d.reg, d.isFloat)
+			f.locals[x].state = lsStackReg
+		}
+	}
 }
 
 func (f *fn) hasSharedMemory() bool {
@@ -90,11 +149,26 @@ func (f *fn) computeCalleeSaveArea(hints *funcHintView, gcTypeLayouts []codegen.
 	}
 	saveGP := f.pinnedLocalMask & f.calleeSavedGPMask
 	saveFP := f.fpinnedLocalMask & f.calleeSavedFPMask
+	if f.memLimitReg != regNone {
+		saveGP |= maskOf(f.memLimitReg) & f.calleeSavedGPMask
+	}
+	if f.trapCellReg != regNone {
+		saveGP |= maskOf(f.trapCellReg) & f.calleeSavedGPMask
+	}
+	if f.cacheImportDispatch {
+		saveGP |= maskOf(X25) & f.calleeSavedGPMask
+	}
+	if f.cacheNativeImportTarget {
+		saveGP |= maskOf(X24) & f.calleeSavedGPMask
+	}
 	// Any function that may enter the Go runtime (host import, GC helper,
 	// shared memory.grow / atomic.wait, or indirect call when imports exist)
-	// can have all X19..X23 / D8..D14 clobbered by Go, so preserve the full set.
+	// can have all callee-saved registers clobbered by Go, and any function with
+	// a try_table catch handler can resume after an unwind skips callees'
+	// epilogues. Preserve the full set so our caller sees its original values.
 	mayCallGo := hints.flags.has(hintCallsImport) ||
-		(hints.flags.has(hintHasNonDirectCall) && (f.m.ImportedFuncCount() > 0 || len(gcTypeLayouts) > 0 || f.hasSharedMemory()))
+		(hints.flags.has(hintHasNonDirectCall) && (f.m.ImportedFuncCount() > 0 || len(gcTypeLayouts) > 0 || f.hasSharedMemory())) ||
+		f.ehTryCap > 0 || f.gcStructHelpers || f.gcArrayHelpers || f.gcFrameRoots != nil
 	if mayCallGo {
 		saveGP = f.calleeSavedGPMask
 		saveFP = f.calleeSavedFPMask
@@ -118,14 +192,10 @@ func (f *fn) calleeSaveBaseOff() int32 {
 	return frameHdrBytes
 }
 
-func (f *fn) emitCalleeSavePrologue() {
-	if f.calleeSaveBytes == 0 {
-		return
-	}
-	off := f.calleeSaveBaseOff()
+func (f *fn) emitCalleeSaveMasksAt(saveGP, saveFP regMask, off int32) {
 	var gp [8]Reg
 	ng := 0
-	for m := f.calleeSaveGP; m != 0; m &= m - 1 {
+	for m := saveGP; m != 0; m &= m - 1 {
 		gp[ng] = Reg(bits.TrailingZeros32(uint32(m)))
 		ng++
 	}
@@ -140,7 +210,7 @@ func (f *fn) emitCalleeSavePrologue() {
 	}
 	var fp [8]Reg
 	nf := 0
-	for m := f.calleeSaveFP; m != 0; m &= m - 1 {
+	for m := saveFP; m != 0; m &= m - 1 {
 		fp[nf] = Reg(bits.TrailingZeros32(uint32(m)))
 		nf++
 	}
@@ -155,14 +225,10 @@ func (f *fn) emitCalleeSavePrologue() {
 	}
 }
 
-func (f *fn) emitCalleeRestoreEpilogue() {
-	if f.calleeSaveBytes == 0 {
-		return
-	}
-	off := f.calleeSaveBaseOff()
+func (f *fn) emitCalleeRestoreMasksAt(saveGP, saveFP regMask, off int32) {
 	var gp [8]Reg
 	ng := 0
-	for m := f.calleeSaveGP; m != 0; m &= m - 1 {
+	for m := saveGP; m != 0; m &= m - 1 {
 		gp[ng] = Reg(bits.TrailingZeros32(uint32(m)))
 		ng++
 	}
@@ -177,7 +243,7 @@ func (f *fn) emitCalleeRestoreEpilogue() {
 	}
 	var fp [8]Reg
 	nf := 0
-	for m := f.calleeSaveFP; m != 0; m &= m - 1 {
+	for m := saveFP; m != 0; m &= m - 1 {
 		fp[nf] = Reg(bits.TrailingZeros32(uint32(m)))
 		nf++
 	}
@@ -190,4 +256,29 @@ func (f *fn) emitCalleeRestoreEpilogue() {
 			off += 8
 		}
 	}
+}
+
+func (f *fn) calleeSavedFullBytes() int32 {
+	if !f.calleeSavedABI {
+		return 0
+	}
+	n := f.calleeSavedGPMask.count() + f.calleeSavedFPMask.count()
+	if n == 0 {
+		return 0
+	}
+	return int32(align16(8 * n))
+}
+
+func (f *fn) emitCalleeSavePrologue() {
+	if f.calleeSaveBytes == 0 {
+		return
+	}
+	f.emitCalleeSaveMasksAt(f.calleeSaveGP, f.calleeSaveFP, f.calleeSaveBaseOff())
+}
+
+func (f *fn) emitCalleeRestoreEpilogue() {
+	if f.calleeSaveBytes == 0 {
+		return
+	}
+	f.emitCalleeRestoreMasksAt(f.calleeSaveGP, f.calleeSaveFP, f.calleeSaveBaseOff())
 }

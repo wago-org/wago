@@ -93,7 +93,7 @@ func (f *fn) reconcileLocals() {
 		slot := bits.TrailingZeros64(m)
 		x := int(f.pinnedLocals[slot])
 		d := f.locals[x]
-		if f.calleeSavedABI && f.isCalleeSavedLocal(d) {
+		if f.calleeSavedABI && f.isCalleeSavedLocalIndex(x) {
 			if d.state == lsMem {
 				f.loadLocalReg(x, d.reg, d.isFloat)
 			}
@@ -130,7 +130,7 @@ func (f *fn) prepareCallingLoopEntry() {
 		slot := bits.TrailingZeros64(m)
 		x := int(f.pinnedLocals[slot])
 		d := f.locals[x]
-		if f.calleeSavedABI && f.isCalleeSavedLocal(d) {
+		if f.calleeSavedABI && f.isCalleeSavedLocalIndex(x) {
 			if d.state == lsMem {
 				f.loadLocalReg(x, d.reg, d.isFloat)
 			}

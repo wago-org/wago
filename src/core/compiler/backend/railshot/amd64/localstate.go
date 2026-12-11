@@ -289,8 +289,12 @@ func (f *fn) materializeGCFrameLocal(index uint32) {
 }
 
 func (f *fn) spillLocalsForCall() {
+	f.publishCalleeSavedLocalsForEH()
 	position, discardDead := f.deadCallLocalPosition()
 	for _, x := range f.pinnedLocals {
+		if f.isCalleeSavedLocalIndex(x) {
+			continue
+		}
 		reg, isFloat := f.locals[x].reg, f.locals[x].isFloat
 		dead := discardDead && (f.intervalLast[x] == 0 || f.intervalLast[x] <= position)
 		// Argument materialization may have reassigned a relinquished pin to a
@@ -380,6 +384,13 @@ func (f *fn) reconcileLocals() {
 		return
 	}
 	for _, x := range f.pinnedLocals {
+		if f.isCalleeSavedLocalIndex(x) {
+			if f.locals[x].state == lsMem {
+				f.loadLocalReg(x, f.locals[x].reg, false)
+			}
+			f.locals[x].state = lsReg
+			continue
+		}
 		switch f.locals[x].state {
 		case lsMem:
 			f.loadLocalReg(x, f.locals[x].reg, f.locals[x].isFloat)

@@ -2205,6 +2205,7 @@ func (f *fn) opTryTable(r *wasm.Reader) error {
 	eh.recordIndex = uint16(f.ehTryDepth)
 	f.ehTryDepth++
 	f.reconcileLocals()
+	f.publishCalleeSavedLocalsForEH()
 	f.flush()
 	for i := range eh.catches {
 		clause := &eh.catches[i]
@@ -2252,6 +2253,7 @@ func (f *fn) opThrow(r *wasm.Reader) error {
 		return fmt.Errorf("bounded exception handling payload stack underflow")
 	}
 	f.reconcileLocals()
+	f.publishCalleeSavedLocalsForEH()
 	f.flush()
 	f.a.MovReg64(R11, RBP)
 	f.a.TestSelf(R11, true)
@@ -2293,6 +2295,7 @@ func (f *fn) opThrowRef() error {
 	}
 	refSlot := slotOfLogicalTypes(types, len(types)-1)
 	f.reconcileLocals()
+	f.publishCalleeSavedLocalsForEH()
 	f.flush()
 	f.a.Load64(R10, RSP, f.spillOff(refSlot))
 	f.a.TestSelf(R10, true)

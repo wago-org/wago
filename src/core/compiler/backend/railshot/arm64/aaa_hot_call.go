@@ -273,7 +273,9 @@ func (f *fn) prepareGCFrameCallsite(paramCount int) ([]uint32, bool) {
 		}
 		slot += rootMachineType(root).stackSlots()
 	}
-	offsets = append(offsets, plan.FixedOffsets()...)
+	for _, off := range plan.FixedOffsets() {
+		offsets = append(offsets, off+uint32(f.calleeSaveBytes))
+	}
 	slices.Sort(offsets)
 	return offsets, true
 }
@@ -370,7 +372,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 				}
 				if br.st.kind == stLocalReg && br.st.typ != mtV128 && f.calleeSavedABI {
 					locIdx := int(br.st.aux)
-					if locIdx != resHint && locIdx < len(f.locals) && f.isCalleeSavedLocal(f.locals[locIdx]) {
+					if locIdx != resHint && locIdx < len(f.locals) && f.isCalleeSavedLocalIndex(locIdx) {
 						skipBelowMask |= uint64(1) << uint(i)
 						preservedBelow[i] = br.st
 					}
@@ -392,6 +394,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 		if localIdx >= 0 && f.directCalleePreservesFP(localIdx) {
 			// Callee uses no V8..V31 registers (at most V0..V7 in integer NEON loops).
 			// Spill/invalidate only caller-saved GP pins and V0..V7; preserve V8..V31 FP pins.
+			f.publishCalleeSavedLocalsForEH()
 			gpClobbers := ^regMask(0)
 			if f.calleeSavedABI {
 				gpClobbers &^= f.calleeSavedGPMask

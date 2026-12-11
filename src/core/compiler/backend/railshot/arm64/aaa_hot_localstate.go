@@ -147,6 +147,7 @@ func (f *fn) prepareCallFreeLoopEntry() {
 // pinned locals clobbered (lsMem) — the WARP save-before-call step. No reload
 // follows; the next read recovers lazily. Callers must emit this before a call.
 func (f *fn) spillLocalsForCall() {
+	f.publishCalleeSavedLocalsForEH()
 	position, discardDead := f.deadCallLocalPosition()
 	gpClobbers, fpClobbers := ^regMask(0), ^regMask(0)
 	if f.calleeSavedABI {
@@ -173,7 +174,7 @@ func (f *fn) spillLocalsForClobbersAt(gpClobbers, fpClobbers regMask, discardDea
 }
 
 func (f *fn) spillLocalsForClobbersAtWithDeadRef(gpClobbers, fpClobbers regMask, discardDead bool, position uint32, deadRefMask uint64) {
-	if f.pinnedLocalMask&gpClobbers == 0 && f.fpinnedLocalMask&fpClobbers == 0 {
+	if f.pinnedLocalMask&gpClobbers == 0 && f.fpinnedLocalMask&fpClobbers == 0 && !f.tracksGCFrameRoots() {
 		return
 	}
 	for m := f.pinSlotMask; m != 0; m &= m - 1 {
@@ -185,7 +186,7 @@ func (f *fn) spillLocalsForClobbersAtWithDeadRef(gpClobbers, fpClobbers regMask,
 			if !fpClobbers.has(reg) {
 				continue
 			}
-		} else if !gpClobbers.has(reg) {
+		} else if !gpClobbers.has(reg) && !(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(x))) {
 			continue
 		}
 		if !f.usesCalls {
@@ -230,7 +231,7 @@ func (f *fn) reloadLocalsForClobbers(gpClobbers, fpClobbers regMask) {
 			if !fpClobbers.has(reg) {
 				continue
 			}
-		} else if !gpClobbers.has(reg) {
+		} else if !gpClobbers.has(reg) && !(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(x))) {
 			continue
 		}
 		f.loadLocalReg(x, reg, isFloat)

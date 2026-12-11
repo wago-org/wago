@@ -631,6 +631,10 @@ type fn struct {
 	gcFrameRoots             *shared.GCFrameRootPlan
 	gcCallsiteIndex          int
 	compactFrameHeader       bool   // register ABI: no wrapper results-pointer header
+	calleeSavedABI           bool
+	calleeSavedGPMask        regMask
+	calleeSaveGP             regMask
+	calleeSaveBytes          int
 	nativeStructAllocType    uint32 // type index + 1 for the next gcStructAllocOne call
 	nativeStructAllocVirtual bool
 	nativeStructAllocDead    bool // next native struct allocation may omit unreachable scalar payload stores
@@ -913,6 +917,7 @@ type scratch struct {
 	mappedOperands        bool   // amortize mapping setup across a nontrivial module
 	taskDirectCalls       bool   // local direct calls cannot yield to a TinyGo task
 	v6GCABI               bool   // cached WAGO_GC_PROFILE != "" per module compile
+	calleeSavedGP         regMask
 	guardVectorCache      bool
 	controlCap            int        // target control frames, reserved with the first fallback
 	asm                   *amd64.Asm // the x86-64 encoder byte buffer
@@ -1607,10 +1612,11 @@ const (
 )
 
 func (f *fn) frameHeaderBytes() int {
+	base := frameHdrBytes
 	if f.compactFrameHeader {
-		return 0
+		base = 0
 	}
-	return frameHdrBytes
+	return base + f.calleeSaveBytes
 }
 
 // prepareCompactGCFrameHeader remaps the frontend's collector-local identities
@@ -1710,7 +1716,7 @@ func (f *fn) frameSize() int {
 func (f *fn) elideRegisterOnlyFrame() bool {
 	voidResult := len(f.ft.Results) == 0
 	registerResult := f.singleRegResult || voidResult
-	if !f.opt(optFrameElide) || !registerResult || f.moduleEH || f.makesCalls || f.usesCalls || f.pinRelinquished || f.moduleGlobalRegionalLease != regNone || f.maxSpill != 0 || len(f.localType) != f.nLocals {
+	if !f.opt(optFrameElide) || !registerResult || f.moduleEH || f.makesCalls || f.usesCalls || f.calleeSaveBytes != 0 || f.pinRelinquished || f.moduleGlobalRegionalLease != regNone || f.maxSpill != 0 || len(f.localType) != f.nLocals {
 		return false
 	}
 	if !f.allLocalsRegisterHomed() {
@@ -2171,6 +2177,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.mappedOperands = shouldMapOperands(totalBody)
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints)
 		sc.v6GCABI = opts.GCV6ABI
+		sc.calleeSavedGP = moduleCalleeSavedGPMask(m, opts, policy, allHints, modGlobals, guardMode)
 		sc.amd64Features = opts.AMD64Features
 		sc.guardVectorCache = guardVectorCache
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
@@ -2446,6 +2453,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints)
 	v6GCABI := opts.GCV6ABI
+	calleeSavedGP := moduleCalleeSavedGPMask(m, opts, policy, allHints, modGlobals, guardMode)
 	var pressureBytes atomic.Int64
 	var pressureOnce sync.Once
 	for i := range states {
@@ -2453,6 +2461,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.mappedOperands = shouldMapOperands(totalBody)
 		states[i].scratch.taskDirectCalls = taskDirectCalls
 		states[i].scratch.v6GCABI = v6GCABI
+		states[i].scratch.calleeSavedGP = calleeSavedGP
 		if regallocCheckEnabled {
 			shared.PrepareSourceWorker(&states[i].scratch.scalar, i, workers)
 		}
@@ -3915,6 +3924,8 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.stagedTailDescriptors = hints.flags.has(hintHasTailCall)
 	f.stats, f.policy, f.gcFrameRoots = stats, policy, gcFrameRoots
 	f.gcV6ABI = sc.v6GCABI
+	f.calleeSavedGPMask = sc.calleeSavedGP
+	f.calleeSavedABI = sc.calleeSavedGP != 0
 	f.moduleEH, f.threadedMemory0 = moduleEH, mt0.Shared
 	f.hasLoop, f.moduleHasSIMD = hints.flags.has(hintHasLoop), moduleHasSIMD
 	f.compactLoopAlign32 = policy.EnabledOption(optCompactLoopAlign32) && len(c.BodyBytes) <= 64
@@ -4369,6 +4380,15 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// caller's own locals only). Extends the frame's local arrays with unpinned
 	// scratch; the splice at each call site binds/zeroes them.
 	f.reserveInlineLocals(inlinedCallees, inlineTargets)
+	f.computeCalleeSaveArea(hints, gcTypeLayouts)
+	if f.gcFrameRoots != nil && f.gcFrameRoots.Candidate {
+		for i := range f.gcFrameRoots.Locals {
+			idx := int(f.gcFrameRoots.Locals[i].Index)
+			if idx >= 0 && idx < f.nLocals {
+				f.gcFrameRoots.Locals[i].Offset = uint32(f.localOff(idx))
+			}
+		}
+	}
 	if uint64(f.nLocalSlots)*8 > uint64(localSlotOffsetMask) {
 		return nil, nil, 0, fmt.Errorf("amd64: local frame %d bytes exceeds packed offset range %d", 8*f.nLocalSlots, localSlotOffsetMask)
 	}
@@ -5042,6 +5062,7 @@ func (f *fn) prologue(localScores []uint32) {
 	a := f.a
 	f.subRspAt = len(a.B) + 3         // SubRsp opcode is 3 bytes (48 81 EC), then imm32
 	a.SubRsp(0)                       // frame; imm32 patched after body
+	f.emitCalleeSavePrologue()
 	a.MovReg64(RBX, RSI)              // linMem → RBX (pinned for the whole function)
 	a.Store64(RSP, frResultsOff, RCX) // results ptr (trap cell ptr lives in basedata)
 	if f.gcV6ABI && (f.gcStructHelpers || f.gcArrayHelpers) {
@@ -5328,6 +5349,7 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter, hasFloatConst, hasSIMD bool, 
 	}
 	f.subRspAt = a.Len() + 3
 	a.SubRsp(0)
+	f.emitCalleeSavePrologue()
 	if f.moduleGlobalRegionalLease != regNone {
 		a.Store64(RSP, f.moduleGlobalRegionalLeaseOff(), f.moduleGlobalRegionalLease)
 	}
@@ -5444,6 +5466,7 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter, hasFloatConst, hasSIMD bool, 
 		a.Load64(R15, RBX, -bdCurBytes)
 	}
 	f.restoreModuleGlobalRegionalLease()
+	f.emitCalleeRestoreEpilogue()
 	f.addRspAt = a.Len() + 3
 	a.AddRsp(0) // undo the frame; imm32 patched after body
 	a.Ret()
@@ -5560,6 +5583,7 @@ func (f *fn) epilogue() {
 		}
 		out += abiValSize(rt)
 	}
+	f.emitCalleeRestoreEpilogue()
 	f.addRspAt = a.Len() + 3
 	a.AddRsp(0) // undo the frame; imm32 patched after body
 	a.Ret()

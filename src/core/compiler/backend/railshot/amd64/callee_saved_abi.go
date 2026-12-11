@@ -1,0 +1,169 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build amd64
+
+package amd64
+
+import (
+	"math/bits"
+	"os"
+
+	"github.com/wago-org/wago/src/core/compiler/codegen"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
+)
+
+const (
+	// Internal Wasm-to-Wasm callee-saved GP register sets on amd64.
+	// R12..R14 and RBP (plus R15 in guard mode) are preserved across internal
+	// Wasm-to-Wasm calls when calleeSavedABI is active for the module.
+	calleeSavedGPBaseMask  regMask = 1<<R12 | 1<<R13 | 1<<R14 | 1<<RBP
+	calleeSavedGPGuardMask regMask = calleeSavedGPBaseMask | 1<<R15
+)
+
+var calleeSavedABIEnabled = os.Getenv("WAGO_AMD64_NO_CALLEE_SAVED_ABI") != "1"
+
+func moduleCalleeSavedGPMask(m *wasm.Module, opts CompileOptions, policy CodegenPolicy, allHints []funcHints, modGlobals []moduleGlobalPin, guardMode bool) regMask {
+	if !calleeSavedABIEnabled || profileEnabled || len(opts.CustomInstructions) != 0 || opts.Interruptible || policy.CompactNative {
+		return 0
+	}
+	hasAnyCall := false
+	hasModuleEH := false
+	for i := range allHints {
+		if allHints[i].flags.has(hintModuleEH) {
+			hasModuleEH = true
+		}
+		if allHints[i].flags.has(hintHasCall) || allHints[i].hasNonDirectCall() {
+			hasAnyCall = true
+		}
+	}
+	if !hasAnyCall {
+		return 0
+	}
+	gp := calleeSavedGPBaseMask
+	if guardMode {
+		gp = calleeSavedGPGuardMask
+	}
+	if hasModuleEH {
+		// RBP carries the active exception-handler chain across internal calls.
+		gp = gp.remove(RBP)
+	}
+	if opts.GCFrameRoots != nil || opts.GCStructHelpers || opts.GCArrayHelpers || opts.GCV6ABI {
+		// WasmGC reserves R12 (cage base), R13 (MutatorCtx), and R14 (Go g).
+		gp = gp &^ (1<<R12 | 1<<R13 | 1<<R14)
+	}
+	for _, mg := range modGlobals {
+		gp = gp.remove(mg.reg)
+	}
+	return gp
+}
+
+func (f *fn) isCalleeSavedLocalIndex(x int) bool {
+	if !f.calleeSavedABI || x < 0 || x >= len(f.locals) {
+		return false
+	}
+	d := f.locals[x]
+	if d.reg == regNone || d.isFloat {
+		return false
+	}
+	if f.gcFrameRoots != nil && f.gcFrameRoots.Candidate && f.gcFrameRoots.TracksLocal(uint32(x)) {
+		return false
+	}
+	return f.calleeSavedGPMask.has(d.reg)
+}
+
+// publishCalleeSavedLocalsForEH writes any dirty callee-saved pinned locals to
+// their frame homes before a call or throw inside an active try_table, so a
+// catch route can reload them after unwinding skips intermediate epilogues.
+func (f *fn) publishCalleeSavedLocalsForEH() {
+	if !f.calleeSavedABI || f.ehTryDepth == 0 || len(f.pinnedLocals) == 0 {
+		return
+	}
+	for _, x := range f.pinnedLocals {
+		if !f.isCalleeSavedLocalIndex(x) {
+			continue
+		}
+		d := f.locals[x]
+		if !f.usesCalls && !f.pinRelinquished {
+			f.storeLocalReg(x, d.reg, false)
+			continue
+		}
+		if d.state == lsReg {
+			f.storeLocalReg(x, d.reg, false)
+			f.locals[x].state = lsStackReg
+		}
+	}
+}
+
+func (f *fn) hasSharedMemory() bool {
+	for i := range f.m.Memories {
+		if f.memoryShared(uint32(i)) {
+			return true
+		}
+	}
+	return false
+}
+
+// computeCalleeSaveArea determines which callee-saved registers this function
+// must preserve in its prologue/epilogue, reserves all remaining callee-saved
+// registers from transient allocation, and sizes the frame save area.
+func (f *fn) computeCalleeSaveArea(hints *funcHintView, gcTypeLayouts []codegen.GCTypeLayout) {
+	if !f.calleeSavedABI {
+		return
+	}
+	saveGP := f.pinnedLocalMask & f.calleeSavedGPMask
+	if f.moduleGlobalRegionalLease != regNone {
+		saveGP |= maskOf(f.moduleGlobalRegionalLease) & f.calleeSavedGPMask
+	}
+	if f.nativeImportTargetCached {
+		saveGP |= maskOf(R15) & f.calleeSavedGPMask
+	}
+	// Any function that may enter Go or catch an unwound exception preserves
+	// the full internal callee-saved GP set for its caller.
+	mayCallGo := (hints.flags.has(hintHasCall) && f.m.ImportedFuncCount() > 0) ||
+		(hints.hasNonDirectCall() && (f.m.ImportedFuncCount() > 0 || len(gcTypeLayouts) > 0 || f.hasSharedMemory())) ||
+		f.ehTryCap > 0 || f.gcStructHelpers || f.gcArrayHelpers || f.gcFrameRoots != nil || f.memSizeRegionalLease
+	if mayCallGo {
+		saveGP = f.calleeSavedGPMask
+	}
+	f.calleeSaveGP = saveGP
+	f.reserved = f.reserved.union(f.calleeSavedGPMask &^ saveGP)
+	if n := saveGP.count(); n > 0 {
+		f.calleeSaveBytes = align16(8 * n)
+	}
+}
+
+func (f *fn) calleeSaveBaseOff() int32 {
+	if f.compactFrameHeader {
+		return 0
+	}
+	return frameHdrBytes
+}
+
+func (f *fn) emitCalleeSavePrologue() {
+	if f.calleeSaveBytes == 0 {
+		return
+	}
+	off := f.calleeSaveBaseOff()
+	for m := f.calleeSaveGP; m != 0; m &= m - 1 {
+		r := Reg(bits.TrailingZeros32(uint32(m)))
+		f.a.Store64(RSP, off, r)
+		off += 8
+	}
+}
+
+func (f *fn) emitCalleeRestoreEpilogue() {
+	if f.calleeSaveBytes == 0 {
+		return
+	}
+	off := f.calleeSaveBaseOff()
+	for m := f.calleeSaveGP; m != 0; m &= m - 1 {
+		r := Reg(bits.TrailingZeros32(uint32(m)))
+		f.a.Load64(r, RSP, off)
+		off += 8
+	}
+}

@@ -2802,6 +2802,14 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// scratch, optionally pinned for bounded pairs; each splice binds/zeroes it.
 	f.reserveInlineLocals(inlinedCallees, inlineTargets)
 	f.computeCalleeSaveArea(hints, gcTypeLayouts)
+	if f.gcFrameRoots != nil && f.gcFrameRoots.Candidate {
+		for i := range f.gcFrameRoots.Locals {
+			idx := int(f.gcFrameRoots.Locals[i].Index)
+			if idx >= 0 && idx < f.nLocals {
+				f.gcFrameRoots.Locals[i].Offset = uint32(f.localOff(idx))
+			}
+		}
+	}
 	f.smallFrameSlot = !sc.forceLargeFrame && !policy.CompactNative && f.opt(optSmallFrame) &&
 		f.frameHeaderBytes()+8*f.nLocalSlots+f.ehFrameBytes() <= 3072
 	for _, target := range inlinedCallees {

@@ -317,6 +317,7 @@ func (f *fn) discardEHHandlersForTail() {
 
 func (f *fn) emitTailFrameRelease() {
 	f.discardEHHandlersForTail()
+	f.emitCalleeRestoreEpilogue()
 	at := f.a.Len()
 	f.tailFrameSites = append(f.tailFrameSites, at)
 	if f.smallFrameSlot {
@@ -593,11 +594,15 @@ func (f *fn) emitTailDynamicImportJump(ft *wasm.CompType, b ImportBinding) error
 	transfer()
 
 	f.patchBranch19(nested, f.a.Len())
-	// [LR, caller linMem, caller context, pad, result0, result1, pad, pad].
-	f.a.SubSP64(64)
+	// [LR, caller linMem, caller context, pad, result0, result1, pad, pad, callee-saved...].
+	csBytes := f.calleeSavedFullBytes()
+	f.a.SubSP64(uint32(64 + csBytes))
 	f.st64(SP, 0, LR)
 	f.st64(SP, 8, linMemReg)
 	f.st64(SP, 16, X12)
+	if csBytes != 0 {
+		f.emitCalleeSaveMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 64)
+	}
 	f.a.LeaSP(X3, 32)
 	trampolineADR := f.a.Adr(LR)
 	f.recordPCRelative(trampolineADR)
@@ -613,6 +618,9 @@ func (f *fn) emitTailDynamicImportJump(ft *wasm.CompType, b ImportBinding) error
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()
 	f.derivePinnedGlobals()
+	if csBytes != 0 {
+		f.emitCalleeRestoreMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 64)
+	}
 	if len(ft.Results) > 0 {
 		if isFloatValType(ft.Results[0]) {
 			f.fld(0, SP, 32, wasm.EqualValType(ft.Results[0], wasm.F64))
@@ -623,7 +631,7 @@ func (f *fn) emitTailDynamicImportJump(ft *wasm.CompType, b ImportBinding) error
 	if len(ft.Results) > 1 {
 		f.ld64(X1, SP, 40)
 	}
-	f.a.AddSP64(64)
+	f.a.AddSP64(uint32(64 + csBytes))
 	f.a.Ret()
 	f.unreachable = true
 	return nil
@@ -850,10 +858,14 @@ func (f *fn) emitTailDescriptorWrapperJump(ft *wasm.CompType) {
 		// through a trampoline that restores it, like a non-tail cross-instance
 		// call; the target still writes our caller's results buffer.
 		f.patchBranch19(foreign, f.a.Len())
-		f.a.SubSP64(32)
+		csBytes := f.calleeSavedFullBytes()
+		f.a.SubSP64(uint32(32 + csBytes))
 		f.st64(SP, 0, LR)
 		f.st64(SP, 8, linMemReg)
 		f.st64(SP, 16, X12)
+		if csBytes != 0 {
+			f.emitCalleeSaveMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 32)
+		}
 		trampolineADR := f.a.Adr(LR)
 		f.recordPCRelative(trampolineADR)
 		transfer()
@@ -868,7 +880,10 @@ func (f *fn) emitTailDescriptorWrapperJump(ft *wasm.CompType) {
 		f.refreshCachedMemoryBoundAfterExternalCall()
 		f.deriveModuleGlobals()
 		f.derivePinnedGlobals()
-		f.a.AddSP64(32)
+		if csBytes != 0 {
+			f.emitCalleeRestoreMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 32)
+		}
+		f.a.AddSP64(uint32(32 + csBytes))
 		f.a.Ret()
 		return
 	}
@@ -886,10 +901,14 @@ func (f *fn) emitTailDescriptorWrapperJump(ft *wasm.CompType) {
 	transfer()
 
 	f.patchBranch19(nested, f.a.Len())
-	f.a.SubSP64(64)
+	csBytes := f.calleeSavedFullBytes()
+	f.a.SubSP64(uint32(64 + csBytes))
 	f.st64(SP, 0, LR)
 	f.st64(SP, 8, linMemReg)
 	f.st64(SP, 16, X12)
+	if csBytes != 0 {
+		f.emitCalleeSaveMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 64)
+	}
 	f.a.LeaSP(X3, 32)
 	trampolineADR := f.a.Adr(LR)
 	f.recordPCRelative(trampolineADR)
@@ -905,6 +924,9 @@ func (f *fn) emitTailDescriptorWrapperJump(ft *wasm.CompType) {
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()
 	f.derivePinnedGlobals()
+	if csBytes != 0 {
+		f.emitCalleeRestoreMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 64)
+	}
 	if len(ft.Results) > 0 {
 		if isFloatValType(ft.Results[0]) {
 			f.fld(0, SP, 32, wasm.EqualValType(ft.Results[0], wasm.F64))
@@ -915,7 +937,7 @@ func (f *fn) emitTailDescriptorWrapperJump(ft *wasm.CompType) {
 	if len(ft.Results) > 1 {
 		f.ld64(X1, SP, 40)
 	}
-	f.a.AddSP64(64)
+	f.a.AddSP64(uint32(64 + csBytes))
 	f.a.Ret()
 }
 
