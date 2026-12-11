@@ -433,25 +433,85 @@ func (e *irEmitter) computeUsesAndFusions() {
 					if (prevEmit == nd.arg1 || prevEmit == nd.arg0) && isConstShift(prevEmit, false) {
 						e.fused[prevEmit] = true
 					} else if nd.op == irI32Add && (prevEmit == nd.arg1 || prevEmit == nd.arg0) && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI32Mul {
-						e.fused[prevEmit] = true
+						pn := &e.ir.nodes[prevEmit]
+						other := nd.arg0
+						if prevEmit == nd.arg0 {
+							other = nd.arg1
+						}
+						nSpill := 0
+						if e.ir.nodes[pn.arg0].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[pn.arg1].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[other].physReg == regNone {
+							nSpill++
+						}
+						if nSpill <= 2 {
+							e.fused[prevEmit] = true
+						}
 					}
 				case irI64Add, irI64And, irI64Or, irI64Xor:
 					if (prevEmit == nd.arg1 || prevEmit == nd.arg0) && isConstShift(prevEmit, true) {
 						e.fused[prevEmit] = true
 					} else if nd.op == irI64Add && (prevEmit == nd.arg1 || prevEmit == nd.arg0) && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI64Mul {
-						e.fused[prevEmit] = true
+						pn := &e.ir.nodes[prevEmit]
+						other := nd.arg0
+						if prevEmit == nd.arg0 {
+							other = nd.arg1
+						}
+						nSpill := 0
+						if e.ir.nodes[pn.arg0].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[pn.arg1].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[other].physReg == regNone {
+							nSpill++
+						}
+						if nSpill <= 2 {
+							e.fused[prevEmit] = true
+						}
 					}
 				case irI32Sub:
 					if prevEmit == nd.arg1 && isConstShift(prevEmit, false) {
 						e.fused[prevEmit] = true
 					} else if prevEmit == nd.arg1 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI32Mul {
-						e.fused[prevEmit] = true
+						pn := &e.ir.nodes[prevEmit]
+						nSpill := 0
+						if e.ir.nodes[pn.arg0].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[pn.arg1].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[nd.arg0].physReg == regNone {
+							nSpill++
+						}
+						if nSpill <= 2 {
+							e.fused[prevEmit] = true
+						}
 					}
 				case irI64Sub:
 					if prevEmit == nd.arg1 && isConstShift(prevEmit, true) {
 						e.fused[prevEmit] = true
 					} else if prevEmit == nd.arg1 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI64Mul {
-						e.fused[prevEmit] = true
+						pn := &e.ir.nodes[prevEmit]
+						nSpill := 0
+						if e.ir.nodes[pn.arg0].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[pn.arg1].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[nd.arg0].physReg == regNone {
+							nSpill++
+						}
+						if nSpill <= 2 {
+							e.fused[prevEmit] = true
+						}
 					}
 				}
 			}
@@ -459,7 +519,8 @@ func (e *irEmitter) computeUsesAndFusions() {
 		}
 		if b.term == irTermBranch && b.termCond != railIRNoVal && prevEmit == b.termCond && !e.fused[prevEmit] {
 			cnd := &e.ir.nodes[b.termCond]
-			if (cnd.op.isCompare() || cnd.op == irI32And) && cnd.block == bid && e.useCount[b.termCond] == 1 {
+			hasFusedOp := (cnd.arg0 != railIRNoVal && e.fused[cnd.arg0]) || (cnd.arg1 != railIRNoVal && e.fused[cnd.arg1])
+			if !hasFusedOp && (cnd.op.isCompare() || cnd.op == irI32And) && cnd.block == bid && e.useCount[b.termCond] == 1 {
 				e.fused[b.termCond] = true
 			}
 		}
@@ -503,13 +564,26 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 	}
 	pn := &e.ir.nodes[shID]
 	if pn.op == irI32Mul || pn.op == irI64Mul {
-		rN := e.loadGP(pn.arg0, X0)
-		rM := e.loadGP(pn.arg1, X1)
-		rA := e.loadGP(otherID, X16)
-		if rA == X16 {
+		scratch := [2]Reg{X16, X17}
+		si := 0
+		loadSafe := func(v uint16) Reg {
+			if e.ir.nodes[v].physReg != regNone {
+				return e.ir.nodes[v].physReg
+			}
+			r := scratch[si]
+			si++
+			if r == X16 {
+				e.clobberX16()
+			}
+			return e.loadGP(v, r)
+		}
+		rN := loadSafe(pn.arg0)
+		rM := loadSafe(pn.arg1)
+		rA := loadSafe(otherID)
+		d := e.destGP(nd, X16)
+		if d == X16 {
 			e.clobberX16()
 		}
-		d := e.destGP(nd, X0)
 		if nd.op == irI32Sub || nd.op == irI64Sub {
 			if is64 {
 				a.Msub64(d, rN, rM, rA)
@@ -540,8 +614,11 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 				_, amt := irShiftKindAndAmt(pn, e.ir.nodes[pn.arg1].imm64, is64)
 				width := uint8(bits.OnesCount64(mask))
 				if amt+width <= maxBits {
-					rShiftBase := e.loadGP(pn.arg0, X1)
-					d := e.destGP(nd, X0)
+					rShiftBase := e.loadGP(pn.arg0, X17)
+					d := e.destGP(nd, X16)
+					if d == X16 {
+						e.clobberX16()
+					}
 					a.Ubfx(d, rShiftBase, amt, width, w32)
 					e.commitGP(nd, d)
 					return true
@@ -550,10 +627,16 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 		}
 	}
 	// Shifted-register ALU: d = other op (shiftBase SHIFT #k)
-	rOther := e.loadGP(otherID, X0)
-	rShiftBase := e.loadGP(pn.arg0, X1)
+	rOther := e.loadGP(otherID, X16)
+	if rOther == X16 {
+		e.clobberX16()
+	}
+	rShiftBase := e.loadGP(pn.arg0, X17)
 	kind, amt := irShiftKindAndAmt(pn, e.ir.nodes[pn.arg1].imm64, is64)
-	d := e.destGP(nd, X0)
+	d := e.destGP(nd, X16)
+	if d == X16 {
+		e.clobberX16()
+	}
 	switch nd.op {
 	case irI32Add, irI64Add:
 		a.AddShiftedReg(d, rOther, rShiftBase, kind, amt, w32)
@@ -2122,8 +2205,9 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	a.CmpReg64(LR, X17)
 	e.f.trapIf(condNE, trapTailUnsupported)
 
-	// 7. Load entry code pointer into X16 (preserved across emitParallelMoves).
-	a.Load64(X16, X16, 8)
+	// 7. Load entry code pointer into LR (preserved across emitParallelMoves,
+	// because loadImmFP uses X16 as scratch).
+	a.Load64(LR, X16, 8)
 
 	// 8. Stage call arguments into X0..X7 / V0..V7.
 	var gpMoves, fpMoves []irParMove
@@ -2145,6 +2229,7 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	e.emitParallelMoves(gpMoves, false)
 	e.emitParallelMoves(fpMoves, true)
 
+	a.MovReg64(X16, LR)
 	a.Blr(X16)
 
 	if nd.typ != mtNone && !nd.dead {

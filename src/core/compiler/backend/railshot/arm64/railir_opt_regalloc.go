@@ -449,8 +449,9 @@ func (f *irFunc) runLICM(guardMode bool) {
 		if guardMode && !loopHasCall && f.blocks[preID].term == irTermJump {
 			baseUses := make(map[uint16]int)
 			for ri := hdrRPO; ri <= endRPO; ri++ {
-				b := &f.blocks[f.rpo[ri]]
-				if b.loopDepth < hdr.loopDepth {
+				bid := f.rpo[ri]
+				b := &f.blocks[bid]
+				if b.loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
 					continue
 				}
 				for _, nid := range b.nodes {
@@ -483,8 +484,9 @@ func (f *irFunc) runLICM(guardMode bool) {
 			}
 			if hoistCount > 0 {
 				for ri := hdrRPO; ri <= endRPO; ri++ {
-					b := &f.blocks[f.rpo[ri]]
-					if b.loopDepth < hdr.loopDepth {
+					bid := f.rpo[ri]
+					b := &f.blocks[bid]
+					if b.loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
 						continue
 					}
 					for _, nid := range b.nodes {
@@ -506,8 +508,9 @@ func (f *irFunc) runLICM(guardMode bool) {
 			// with unencodable or large constant offsets (collapsing 5 insns -> 1 LDR/STR!).
 			constOffUses := make(map[uint32]int)
 			for ri := hdrRPO; ri <= endRPO; ri++ {
-				b := &f.blocks[f.rpo[ri]]
-				if b.loopDepth < hdr.loopDepth {
+				bid := f.rpo[ri]
+				b := &f.blocks[bid]
+				if b.loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
 					continue
 				}
 				for _, nid := range b.nodes {
@@ -540,8 +543,9 @@ func (f *irFunc) runLICM(guardMode bool) {
 			}
 			if constCount > 0 {
 				for ri := hdrRPO; ri <= endRPO; ri++ {
-					b := &f.blocks[f.rpo[ri]]
-					if b.loopDepth < hdr.loopDepth {
+					bid := f.rpo[ri]
+					b := &f.blocks[bid]
+					if b.loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
 						continue
 					}
 					for _, nid := range b.nodes {
