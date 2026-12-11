@@ -1337,6 +1337,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 	r := wasm.NewReader(body)
 	var imm wasm.InstructionImmediate
 	calls := 0
+	coldCalls := 0
 	loops := 0
 	for r.HasNext() {
 		op, err := r.Byte()
@@ -1356,10 +1357,21 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			}
 			continue
 		case 0x10:
+			if b.classifier.ClassifyInto(r, op, &imm) != nil {
+				return false, 0, 0
+			}
+			if nextOp, ok := r.Peek(); ok && nextOp == 0x00 {
+				coldCalls++
+				if coldCalls > 2 {
+					return false, 0, 0
+				}
+				continue
+			}
 			calls++
 			if calls > 1 {
 				return false, 0, 0
 			}
+			continue
 		case 0x02, 0x04:
 			if _, err := r.I64(); err != nil {
 				return false, 0, 0
@@ -1372,8 +1384,11 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			return false, 0, 0
 		}
 	}
-	if loops > 0 && calls > 0 {
+	if loops > 0 && (calls > 0 || coldCalls > 0) {
 		return false, 0, 0
+	}
+	if calls == 0 && coldCalls > 0 {
+		return true, -1, loops
 	}
 	return true, calls, loops
 }
@@ -1413,6 +1428,8 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				okInline = st > 0
 				if st == 2 {
 					calleeCalls = 1
+				} else if st == 3 {
+					calleeCalls = -1
 				}
 			} else {
 				var calleeLoops int
@@ -1425,12 +1442,16 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 						b.inlineCache[localIdx] = -1
 					} else if calleeCalls == 0 {
 						b.inlineCache[localIdx] = 1
+					} else if calleeCalls < 0 {
+						b.inlineCache[localIdx] = 3
 					} else {
 						b.inlineCache[localIdx] = 2
 					}
 				}
 			}
-			allowThis := okInline && (calleeCalls == 0 || (b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))
+			allowThis := okInline && (calleeCalls == 0 ||
+				(calleeCalls < 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 256) ||
+				(b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))
 			if allowThis {
 				p := len(ft.Params)
 				nLoc := p

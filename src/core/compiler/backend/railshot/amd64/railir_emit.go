@@ -815,6 +815,19 @@ func (e *irEmitter) emitNode(nid uint16) {
 		}
 		e.commitGP(nd, d)
 
+	case irI64Umulh:
+		r0 := e.loadGP(nd.arg0, RAX)
+		if r0 != RAX {
+			a.MovReg64(RAX, r0)
+		}
+		r1 := e.loadGP(nd.arg1, RDX)
+		a.Mul(r1, true)
+		d := e.destGP(nd, RDX)
+		if d != RDX {
+			a.MovReg64(d, RDX)
+		}
+		e.commitGP(nd, d)
+
 	case irI32Mul, irI64Mul:
 		w := nd.op == irI64Mul
 		d := e.destGP(nd, RAX)
@@ -2850,6 +2863,7 @@ func tryCompileRailIR(
 		}
 	}
 
+	ir.peepholeUmulh()
 	ir.runDCE()
 	if ir.hasAnyLoop {
 		ir.runLICM(guardMode)

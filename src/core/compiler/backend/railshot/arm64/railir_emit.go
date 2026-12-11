@@ -1162,6 +1162,13 @@ func (e *irEmitter) emitNode(nid uint16) {
 		a.Mul32(d, r0, r1)
 		e.commitGP(nd, d)
 
+	case irI64Umulh:
+		r0 := e.loadGP(nd.arg0, X0)
+		r1 := e.loadGP(nd.arg1, X1)
+		d := e.destGP(nd, X0)
+		a.Umulh(d, r0, r1)
+		e.commitGP(nd, d)
+
 	case irI64Mul:
 		if int(nd.arg0) < len(e.fused) && int(nd.arg1) < len(e.fused) && e.fused[nd.arg0] && e.fused[nd.arg1] {
 			n0 := &e.ir.nodes[nd.arg0]
@@ -3585,6 +3592,7 @@ func tryCompileRailIR(
 			}
 		}
 	}
+	ir.peepholeUmulh()
 	ir.runDCE()
 	if ir.hasAnyLoop {
 		memBelow4GiB := false

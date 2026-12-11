@@ -4292,3 +4292,220 @@ func (f *irFunc) promoteSpilledLoopValues(
 		}
 	}
 }
+
+// peepholeUmulh recognizes LLVM's standard 16-instruction software 64x64->128-bit
+// unsigned multiply idiom (a_hi*b_hi + (a_hi*b_lo)>>32 + (a_lo*b_hi)>>32 + carry>>32)
+// and rewrites the high 64-bit result to a single irI64Umulh(a, b) (and matching
+// low 64-bit reconstruction to irI64Mul(a, b)). Subsequent runDCE deletes all 14
+// intermediate half-product nodes.
+func (f *irFunc) peepholeUmulh() {
+	nNodes := len(f.nodes)
+	if nNodes < 12 {
+		return
+	}
+	isHi32 := func(v uint16) (uint16, bool) {
+		if v == railIRNoVal || int(v) >= nNodes {
+			return 0, false
+		}
+		nd := &f.nodes[v]
+		if nd.op == irI64ShrU && nd.arg1 != railIRNoVal && int(nd.arg1) < nNodes {
+			c := &f.nodes[nd.arg1]
+			if c.op == irConstI64 && (c.imm64&63) == 32 {
+				return nd.arg0, true
+			}
+		}
+		return 0, false
+	}
+	isLo32 := func(v uint16) (uint16, bool) {
+		if v == railIRNoVal || int(v) >= nNodes {
+			return 0, false
+		}
+		nd := &f.nodes[v]
+		if nd.op == irI64And && nd.arg1 != railIRNoVal && int(nd.arg1) < nNodes {
+			c := &f.nodes[nd.arg1]
+			if c.op == irConstI64 && c.imm64 == 0xFFFFFFFF {
+				return nd.arg0, true
+			}
+		}
+		if nd.op == irI64ExtendI32U && nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes {
+			w := &f.nodes[nd.arg0]
+			if w.op == irI32WrapI64 {
+				return w.arg0, true
+			}
+		}
+		return 0, false
+	}
+	isShl32 := func(v uint16) (uint16, bool) {
+		if v == railIRNoVal || int(v) >= nNodes {
+			return 0, false
+		}
+		nd := &f.nodes[v]
+		if nd.op == irI64Shl && nd.arg1 != railIRNoVal && int(nd.arg1) < nNodes {
+			c := &f.nodes[nd.arg1]
+			if c.op == irConstI64 && (c.imm64&63) == 32 {
+				return nd.arg0, true
+			}
+		}
+		return 0, false
+	}
+	matchHalfProd := func(v uint16) (ok bool, hi0 bool, x0 uint16, hi1 bool, x1 uint16) {
+		if v == railIRNoVal || int(v) >= nNodes {
+			return false, false, 0, false, 0
+		}
+		nd := &f.nodes[v]
+		if nd.op != irI64Mul {
+			return false, false, 0, false, 0
+		}
+		if a, y := isHi32(nd.arg0); y {
+			hi0, x0 = true, a
+		} else if a, y := isLo32(nd.arg0); y {
+			hi0, x0 = false, a
+		} else {
+			return false, false, 0, false, 0
+		}
+		if b, y := isHi32(nd.arg1); y {
+			hi1, x1 = true, b
+		} else if b, y := isLo32(nd.arg1); y {
+			hi1, x1 = false, b
+		} else {
+			return false, false, 0, false, 0
+		}
+		return true, hi0, x0, hi1, x1
+	}
+	isProdOf := func(v uint16, wantHiA bool, a uint16, wantHiB bool, b uint16) bool {
+		ok, h0, x0, h1, x1 := matchHalfProd(v)
+		if !ok {
+			return false
+		}
+		return (h0 == wantHiA && x0 == a && h1 == wantHiB && x1 == b) ||
+			(h0 == wantHiB && x0 == b && h1 == wantHiA && x1 == a)
+	}
+	var flattenAdd func(v uint16, out []uint16, maxT int) []uint16
+	flattenAdd = func(v uint16, out []uint16, maxT int) []uint16 {
+		if len(out) >= maxT || v == railIRNoVal || int(v) >= nNodes {
+			return append(out, v)
+		}
+		nd := &f.nodes[v]
+		if nd.op == irI64Add {
+			out = flattenAdd(nd.arg0, out, maxT)
+			if len(out) >= maxT {
+				return out
+			}
+			out = flattenAdd(nd.arg1, out, maxT)
+			return out
+		}
+		return append(out, v)
+	}
+
+	type loMatch struct {
+		pLL, c, a, b uint16
+	}
+	var loMatches []loMatch
+
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		loMatches = loMatches[:0]
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op != irI64Add {
+				continue
+			}
+			var termsBuf [5]uint16
+			terms := flattenAdd(nid, termsBuf[:0], 5)
+			if len(terms) == 4 {
+				pHHIdx := -1
+				var aVal, bVal uint16
+				for i, t := range terms {
+					if ok, h0, x0, h1, x1 := matchHalfProd(t); ok && h0 && h1 {
+						pHHIdx = i
+						aVal, bVal = x0, x1
+						break
+					}
+				}
+				if pHHIdx >= 0 {
+					var pHL, pLH, carry uint16 = railIRNoVal, railIRNoVal, railIRNoVal
+					valid := true
+					for i, t := range terms {
+						if i == pHHIdx {
+							continue
+						}
+						inner, ok := isHi32(t)
+						if !ok {
+							valid = false
+							break
+						}
+						if pHL == railIRNoVal && isProdOf(inner, true, aVal, false, bVal) {
+							pHL = inner
+						} else if pLH == railIRNoVal && isProdOf(inner, false, aVal, true, bVal) {
+							pLH = inner
+						} else if carry == railIRNoVal {
+							carry = inner
+						} else {
+							valid = false
+							break
+						}
+					}
+					if valid && pHL != railIRNoVal && pLH != railIRNoVal && carry != railIRNoVal {
+						var cBuf [4]uint16
+						cTerms := flattenAdd(carry, cBuf[:0], 4)
+						if len(cTerms) == 3 {
+							gotHL, gotLH := false, false
+							pLL := railIRNoVal
+							cOK := true
+							for _, ct := range cTerms {
+								if lo, ok := isLo32(ct); ok {
+									if !gotHL && lo == pHL {
+										gotHL = true
+										continue
+									}
+									if !gotLH && lo == pLH {
+										gotLH = true
+										continue
+									}
+								}
+								if hi, ok := isHi32(ct); ok && pLL == railIRNoVal && isProdOf(hi, false, aVal, false, bVal) {
+									pLL = hi
+									continue
+								}
+								cOK = false
+								break
+							}
+							if cOK && gotHL && gotLH && pLL != railIRNoVal {
+								nd.op = irI64Umulh
+								nd.arg0 = aVal
+								nd.arg1 = bVal
+								loMatches = append(loMatches, loMatch{pLL: pLL, c: carry, a: aVal, b: bVal})
+								continue
+							}
+						}
+					}
+				}
+			}
+		}
+		if len(loMatches) > 0 {
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || (nd.op != irI64Or && nd.op != irI64Add) {
+					continue
+				}
+				lo, okLo := isLo32(nd.arg0)
+				sh, okSh := isShl32(nd.arg1)
+				if !okLo || !okSh {
+					lo, okLo = isLo32(nd.arg1)
+					sh, okSh = isShl32(nd.arg0)
+				}
+				if !okLo || !okSh {
+					continue
+				}
+				for _, lm := range loMatches {
+					if lo == lm.pLL && sh == lm.c {
+						nd.op = irI64Mul
+						nd.arg0 = lm.a
+						nd.arg1 = lm.b
+						break
+					}
+				}
+			}
+		}
+	}
+}

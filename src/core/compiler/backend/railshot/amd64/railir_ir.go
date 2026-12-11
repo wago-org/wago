@@ -80,6 +80,7 @@ const (
 	irI64Add
 	irI64Sub
 	irI64Mul
+	irI64Umulh
 	irI64DivS
 	irI64DivU
 	irI64RemS
