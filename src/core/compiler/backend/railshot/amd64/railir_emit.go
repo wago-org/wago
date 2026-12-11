@@ -334,8 +334,10 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 	if len(moves) == 0 {
 		return
 	}
-	var pending []irParMove
-	var consts []irParMove
+	var pendingBuf [8]irParMove
+	var constsBuf [8]irParMove
+	pending := pendingBuf[:0]
+	consts := constsBuf[:0]
 	for _, m := range moves {
 		if m.dst.equal(m.src) {
 			continue
@@ -2220,7 +2222,10 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 	}
 	e.emitCallerSave(saveGP, saveFP)
 
-	var gpMoves, fpMoves []irParMove
+	var gpMovesBuf [8]irParMove
+	var fpMovesBuf [8]irParMove
+	gpMoves := gpMovesBuf[:0]
+	fpMoves := fpMovesBuf[:0]
 	gpIdx, fpIdx := 0, 0
 	for i := uint16(0); i < nd.arg1; i++ {
 		argV := e.ir.extraArgs[nd.arg0+i]
@@ -2338,7 +2343,8 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	a.MovGprToXmm(0, RDX, true)
 
 	// 8. Stage integer call arguments into intArgRegs (RSI is not an arg reg).
-	var gpMoves []irParMove
+	var gpMovesBuf [8]irParMove
+	gpMoves := gpMovesBuf[:0]
 	gpIdx := 0
 	for i := uint16(0); i < nArgs; i++ {
 		argV := e.ir.extraArgs[nd.arg0+i]
@@ -2857,7 +2863,7 @@ func tryCompileRailIR(
 			}
 			// Keep call-free FP loops (AVX2 float_dot/vector_map/pure_lane auto-vectorizers)
 			// and compact call-free loops on Level 1 where AVX2/SSE2 templates shine.
-			if !hasNested && !loopHasCall && ((loopFPOps >= 2 && loopBlks <= 8) || (!ir.hasAnyCall && loopBlks <= 6 && loopNodes <= 256)) {
+			if !hasNested && !loopHasCall && ((loopFPOps >= 2 && loopBlks <= 4 && len(body) <= 2048) || (!ir.hasAnyCall && len(body) <= 2048 && loopBlks == 1 && loopNodes <= 64)) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}

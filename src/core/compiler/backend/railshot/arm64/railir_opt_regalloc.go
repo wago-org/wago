@@ -337,9 +337,9 @@ func (f *irFunc) runDCE() {
 		}
 		switch nd.op {
 		case irConstI32:
-			// Multi-word 32-bit constant (needs MOVZ + MOVK) used >= 2 times in a loop:
+			// Multi-word 32-bit constant (needs MOVZ + MOVK) used in a loop:
 			// hoist & allocate (falls back to zero-spill remat if evicted!).
-			if constInLoop[i] && constUses[i] >= 2 {
+			if constInLoop[i] {
 				v := uint32(nd.imm64)
 				if v > 0xFFFF && ^v > 0xFFFF && (v&(v+1)) != 0 && (v&(v-1)) != 0 {
 					nd.remat = false
@@ -3369,18 +3369,19 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			// Constants are slightly cheaper to rematerialize than spilling a mutable value.
 			w = (w + 1) / 2
 		} else if nd.op == irHostBase || nd.op == irHostConstBase {
-			// Hoisted host bases are cheap 1-2 op rematerializations; never evict hotter values.
-			w = (w + 3) / 4
+			// Hoisted host bases are cheap 1-2 op rematerializations, but spilling a
+			// heavily-used base pointer causes repeated [sp] reloads; weight at 1/2.
+			w = (w + 1) / 2
 		}
 		if w == 0 {
 			w = 1
 		}
 		// Chaitin-Briggs / Wimmer-Franz spill-cost density in uint64 (no wraparound!).
 		// Dampen very short spans (+64) so 1-use temps do not evict hot loop variables,
-		// and cap span for loop Phis so mutually-exclusive br_table arms cannot crush
-		// hot dispatch-header Phi priority.
+		// and cap span for loop Phis, params, and hoisted bases so long spans do not
+		// crush their priority below single-use temporaries.
 		span := uint64(ivEnd[v] - ivStart[v] + 64)
-		if (nd.op == irPhi || nd.op == irParam) && span > 256 {
+		if (nd.op == irPhi || nd.op == irParam || nd.op == irHostBase || nd.op == irHostConstBase) && span > 256 {
 			span = 256
 		}
 		density := (w * 1024) / span
@@ -4031,7 +4032,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// loop that has unused registers across the entire loop, hoist a single reload
 	// onto the loop entry edge(s) via a self-looping header Phi.
 	if f.hasAnyLoop {
-		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
+		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 	}
 	return nil
 }
@@ -4299,20 +4300,16 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 }
 
 func (f *irFunc) promoteSpilledLoopValues(
-	liveIn, liveOut []uint64, crossToVal []uint16, words int, rpoIdx []int,
+	liveIn, liveOut []uint64, crossToVal []uint16, words int, rpoIdx []int, effDepth []uint8,
 	gpCallerRegs, csGP, fpCallerRegs, csFP []Reg,
 	calleeSavedGP, calleeSavedFP regMask,
 ) {
 	nOrigNodes := len(f.nodes)
 	nBlocks := len(f.blocks)
 
-	// Map call nodeID -> callSite index for fast per-loop clobber lookup.
-	var callSiteByNode map[uint16]int
-	if len(f.callSites) > 0 {
-		callSiteByNode = make(map[uint16]int, len(f.callSites))
-		for ci := range f.callSites {
-			callSiteByNode[f.callSites[ci].nodeID] = ci
-		}
+	var csByNode []int32
+	if len(f.callSites) > 0 && len(f.raCSByNode) >= nOrigNodes {
+		csByNode = f.raCSByNode
 	}
 
 	// Collect loop headers sorted innermost-first (decreasing loopDepth).
@@ -4339,8 +4336,18 @@ func (f *irFunc) promoteSpilledLoopValues(
 
 	inLoop := make([]bool, nBlocks)
 	var loopBlks []uint16
+	var loopCalls []int
+	var liveBuf [64]uint64
+	var loopLive []uint64
+	if words <= len(liveBuf) {
+		loopLive = liveBuf[:words]
+	} else {
+		loopLive = make([]uint64, words)
+	}
 	useCounts := make(map[uint16]int, 16)
 	remap := make(map[uint16]uint16, 8)
+	seenPhiBlk := make([]uint32, nBlocks)
+	var phiEpoch uint32
 
 	for _, he := range hdrs {
 		ri := he.ri
@@ -4402,8 +4409,15 @@ func (f *irFunc) promoteSpilledLoopValues(
 		}
 
 		if reducible {
-			// Compute all registers live or written or clobbered anywhere in loopBlks.
-			var usedGP, usedFP regMask
+			// Compute registers used by values in loopBlks separately from call clobbers.
+			var bodyUsedGP, bodyUsedFP regMask
+			var callClobGP, callClobFP regMask
+			loopCalls = loopCalls[:0]
+			hasUnknownCall := false
+			hotUncondCalls := 0
+			allCallsColdExit := true
+			hdrEff := effDepth[hdrID]
+
 			addValReg := func(v int) {
 				if v >= len(f.nodes) {
 					return
@@ -4411,23 +4425,24 @@ func (f *irFunc) promoteSpilledLoopValues(
 				nd := &f.nodes[v]
 				if nd.physReg != regNone {
 					if nd.typ.isFloat() {
-						usedFP = usedFP.add(nd.physReg)
+						bodyUsedFP = bodyUsedFP.add(nd.physReg)
 					} else {
-						usedGP = usedGP.add(nd.physReg)
+						bodyUsedGP = bodyUsedGP.add(nd.physReg)
 					}
 				} else if nd.remat && !nd.op.isConst() && nd.arg0 != railIRNoVal && int(nd.arg0) < len(f.nodes) {
 					if br := f.nodes[nd.arg0].physReg; br != regNone {
-						usedGP = usedGP.add(br)
+						bodyUsedGP = bodyUsedGP.add(br)
 					}
 				}
+			}
+			for w := 0; w < words; w++ {
+				loopLive[w] = 0
 			}
 			for _, bid := range loopBlks {
 				b := &f.blocks[bid]
 				bo := int(bid) * words
 				for w := 0; w < words; w++ {
-					for m := liveIn[bo+w] | liveOut[bo+w]; m != 0; m &= m - 1 {
-						addValReg(int(crossToVal[w*64+bits.TrailingZeros64(m)]))
-					}
+					loopLive[w] |= liveIn[bo+w] | liveOut[bo+w]
 				}
 				for _, nid := range b.phis {
 					if !f.nodes[nid].dead {
@@ -4441,18 +4456,39 @@ func (f *irFunc) promoteSpilledLoopValues(
 					}
 					addValReg(int(nid))
 					if nd.op == irCall || nd.op == irCallIndirect {
-						if ci, ok := callSiteByNode[nid]; ok {
-							usedGP |= f.callSites[ci].clobGP
-							usedFP |= f.callSites[ci].clobFP
+						ci := -1
+						if int(nid) < len(csByNode) {
+							ci = int(csByNode[nid])
+						}
+						if ci >= 0 {
+							callClobGP |= f.callSites[ci].clobGP
+							callClobFP |= f.callSites[ci].clobFP
+							loopCalls = append(loopCalls, ci)
+							if effDepth[bid] > 0 {
+								allCallsColdExit = false
+							}
+							if bid == hdrID || (len(loopBlks) <= 2 && effDepth[bid] >= hdrEff) {
+								hotUncondCalls++
+							}
 						} else {
-							usedGP = ^regMask(0)
-							usedFP = ^regMask(0)
+							callClobGP = ^regMask(0)
+							callClobFP = ^regMask(0)
+							hasUnknownCall = true
 						}
 					}
 				}
 			}
+			for w := 0; w < words; w++ {
+				for m := loopLive[w]; m != 0; m &= m - 1 {
+					addValReg(int(crossToVal[w*64+bits.TrailingZeros64(m)]))
+				}
+			}
 
-			var freeGP, freeFP []Reg
+			usedGP := bodyUsedGP | callClobGP
+			usedFP := bodyUsedFP | callClobFP
+			var freeGPBuf, freeFPBuf [24]Reg
+			freeGP := freeGPBuf[:0]
+			freeFP := freeFPBuf[:0]
 			for _, r := range gpCallerRegs {
 				if !usedGP.has(r) {
 					freeGP = append(freeGP, r)
@@ -4474,7 +4510,36 @@ func (f *irFunc) promoteSpilledLoopValues(
 				}
 			}
 
-			if len(freeGP) > 0 || len(freeFP) > 0 {
+			// Allow promoting high-use loop-invariant values into body-unused caller-saved
+			// registers when all calls in the loop are cold/conditional (or a single call
+			// with >= 4 uses), saving/restoring only around those rare call sites.
+			var csSaveGPBuf, csSaveFPBuf [16]Reg
+			csSaveGP := csSaveGPBuf[:0]
+			csSaveFP := csSaveFPBuf[:0]
+			minCallSaveUses := 0
+			if len(loopCalls) > 0 && !hasUnknownCall {
+				if allCallsColdExit && len(loopCalls) <= 8 {
+					minCallSaveUses = 1
+				} else if hotUncondCalls == 0 && len(loopCalls) <= 8 {
+					minCallSaveUses = 2
+				} else if len(loopCalls) == 1 {
+					minCallSaveUses = 4
+				}
+			}
+			if minCallSaveUses > 0 {
+				for _, r := range gpCallerRegs {
+					if !bodyUsedGP.has(r) && callClobGP.has(r) {
+						csSaveGP = append(csSaveGP, r)
+					}
+				}
+				for _, r := range fpCallerRegs {
+					if !bodyUsedFP.has(r) && callClobFP.has(r) {
+						csSaveFP = append(csSaveFP, r)
+					}
+				}
+			}
+
+			if len(freeGP) > 0 || len(freeFP) > 0 || len(csSaveGP) > 0 || len(csSaveFP) > 0 {
 				clear(useCounts)
 				noteCand := func(v uint16) {
 					if v == railIRNoVal || int(v) >= nOrigNodes {
@@ -4492,10 +4557,31 @@ func (f *irFunc) promoteSpilledLoopValues(
 					}
 					useCounts[v]++
 				}
+				phiEpoch++
+				var phiBlksBuf [32]uint16
+				phiBlks := phiBlksBuf[:0]
+				markPhiBlk := func(s uint16) {
+					if s != railIRNoBlock && int(s) < nBlocks && len(f.blocks[s].phis) > 0 && seenPhiBlk[s] != phiEpoch {
+						seenPhiBlk[s] = phiEpoch
+						phiBlks = append(phiBlks, s)
+					}
+				}
 				for _, bid := range loopBlks {
 					b := &f.blocks[bid]
 					if b.termCond != railIRNoVal {
 						noteCand(b.termCond)
+					}
+					switch b.term {
+					case irTermJump:
+						markPhiBlk(b.succ0)
+					case irTermBranch:
+						markPhiBlk(b.succ0)
+						markPhiBlk(b.succ1)
+					case irTermBrTable:
+						markPhiBlk(b.succ0)
+						for k := uint32(0); k < b.tableCount; k++ {
+							markPhiBlk(f.tableTargets[b.tableStart+k])
+						}
 					}
 					for _, nid := range b.nodes {
 						nd := &f.nodes[nid]
@@ -4536,15 +4622,17 @@ func (f *irFunc) promoteSpilledLoopValues(
 						}
 					}
 				}
-				for pi := range f.phis {
-					p := &f.phis[pi]
-					if f.nodes[p.valID].dead {
-						continue
-					}
-					for k := uint16(0); k < p.inCount; k++ {
-						inp := f.phiInputs[p.inStart+uint32(k)]
-						if inp.pred != railIRNoBlock && inLoop[inp.pred] {
-							noteCand(inp.val)
+				for _, sbid := range phiBlks {
+					for _, phiNID := range f.blocks[sbid].phis {
+						if f.nodes[phiNID].dead {
+							continue
+						}
+						p := &f.phis[f.nodes[phiNID].arg0]
+						for k := uint16(0); k < p.inCount; k++ {
+							inp := f.phiInputs[p.inStart+uint32(k)]
+							if inp.pred != railIRNoBlock && inLoop[inp.pred] {
+								noteCand(inp.val)
+							}
 						}
 					}
 				}
@@ -4568,21 +4656,31 @@ func (f *irFunc) promoteSpilledLoopValues(
 					clear(remap)
 					origPhiCount := len(f.phis)
 					gpIdx, fpIdx := 0, 0
+					csGPIdx, csFPIdx := 0, 0
 					for _, c := range cands {
 						if len(f.nodes) >= railIRMaxNodes-1 {
 							break
 						}
 						vNd := &f.nodes[c.v]
 						var r Reg = regNone
+						needsCallSave := false
 						if vNd.typ.isFloat() {
 							if fpIdx < len(freeFP) {
 								r = freeFP[fpIdx]
 								fpIdx++
+							} else if csFPIdx < len(csSaveFP) && c.cnt >= minCallSaveUses {
+								r = csSaveFP[csFPIdx]
+								csFPIdx++
+								needsCallSave = true
 							}
 						} else {
 							if gpIdx < len(freeGP) {
 								r = freeGP[gpIdx]
 								gpIdx++
+							} else if csGPIdx < len(csSaveGP) && c.cnt >= minCallSaveUses {
+								r = csSaveGP[csGPIdx]
+								csGPIdx++
+								needsCallSave = true
 							}
 						}
 						if r == regNone {
@@ -4632,6 +4730,33 @@ func (f *irFunc) promoteSpilledLoopValues(
 						} else {
 							if calleeSavedGP.has(r) {
 								f.usedCSGP = f.usedCSGP.add(r)
+							}
+						}
+						if needsCallSave {
+							for _, ci := range loopCalls {
+								cs := &f.callSites[ci]
+								added := false
+								if vNd.typ.isFloat() {
+									if cs.clobFP.has(r) {
+										cs.saveFP = cs.saveFP.add(r)
+										added = true
+									}
+								} else {
+									if cs.clobGP.has(r) {
+										cs.saveGP = cs.saveGP.add(r)
+										added = true
+									}
+								}
+								if added {
+									n := cs.saveGP.count() + cs.saveFP.count()
+									if n > f.callSaveSlots {
+										f.callSaveSlots = n
+									}
+									if f.callSiteOf == nil {
+										f.callSiteOf = make(map[uint16]int, len(f.callSites))
+									}
+									f.callSiteOf[cs.nodeID] = ci
+								}
 							}
 						}
 						remap[c.v] = newID
@@ -4688,15 +4813,21 @@ func (f *irFunc) promoteSpilledLoopValues(
 								}
 							}
 						}
-						for pi := 0; pi < origPhiCount; pi++ {
-							p := &f.phis[pi]
-							if f.nodes[p.valID].dead {
-								continue
-							}
-							for k := uint16(0); k < p.inCount; k++ {
-								inp := &f.phiInputs[p.inStart+uint32(k)]
-								if inp.pred != railIRNoBlock && inLoop[inp.pred] {
-									inp.val = subVal(inp.val)
+						for _, sbid := range phiBlks {
+							for _, phiNID := range f.blocks[sbid].phis {
+								if f.nodes[phiNID].dead {
+									continue
+								}
+								pi := int(f.nodes[phiNID].arg0)
+								if pi >= origPhiCount {
+									continue
+								}
+								p := &f.phis[pi]
+								for k := uint16(0); k < p.inCount; k++ {
+									inp := &f.phiInputs[p.inStart+uint32(k)]
+									if inp.pred != railIRNoBlock && inLoop[inp.pred] {
+										inp.val = subVal(inp.val)
+									}
 								}
 							}
 						}

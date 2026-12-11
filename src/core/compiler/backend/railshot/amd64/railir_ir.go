@@ -468,7 +468,7 @@ func acquireIRFunc() *irFunc {
 }
 
 func releaseIRFunc(f *irFunc) {
-	if cap(f.nodes) <= 16384 {
+	if cap(f.nodes) <= railIRMaxNodes {
 		railIRScratchPool.Put(f)
 	}
 }

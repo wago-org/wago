@@ -105,6 +105,7 @@ type irEmitter struct {
 	modGlobalReg  map[uint32]Reg
 	x16BaseVal     uint16 // ValueID whose X26+UXTW(val) is currently cached in X16
 	x16BaseReg     Reg    // physical reg holding x16BaseVal
+	x16HostBaseVal uint16 // ValueID of spilled/remat irHostBase/irHostConstBase cached in X16
 	x16PageValid   bool   // X16 holds X26 + x16Page (4 KiB aligned)
 	x16Page        uint64
 	x16GlobalValid bool   // X16 holds &globals[x16GlobalIdx]
@@ -127,6 +128,7 @@ func (e *irEmitter) clobberScratchFP() {
 func (e *irEmitter) clobberX16() {
 	e.x16BaseVal = railIRNoVal
 	e.x16BaseReg = regNone
+	e.x16HostBaseVal = railIRNoVal
 	e.x16PageValid = false
 	e.x16GlobalValid = false
 }
@@ -267,8 +269,27 @@ func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
 			e.scratchGPVal[scratch] = v
 			return scratch
 		}
+	} else if scratch == X16 {
+		if e.x16HostBaseVal == v {
+			return X16
+		}
+		if e.scratchGPVal[0] == v {
+			e.clobberX16()
+			e.f.a.MovReg64(X16, X0)
+			e.x16HostBaseVal = v
+			return X16
+		}
+		if e.scratchGPVal[1] == v {
+			e.clobberX16()
+			e.f.a.MovReg64(X16, X1)
+			e.x16HostBaseVal = v
+			return X16
+		}
 	}
 	if nd.op.isConst() {
+		if scratch == X16 {
+			e.clobberX16()
+		}
 		e.loadImmGP(scratch, nd.imm64, nd.typ == mtI64)
 		if scratch == X0 || scratch == X1 {
 			e.scratchGPVal[scratch] = v
@@ -276,15 +297,25 @@ func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
 		return scratch
 	}
 	if nd.remat {
+		if scratch == X16 {
+			e.clobberX16()
+		}
 		e.emitRematAddGP(scratch, nd)
 		if scratch == X0 || scratch == X1 {
 			e.scratchGPVal[scratch] = v
+		} else if scratch == X16 {
+			e.x16HostBaseVal = v
 		}
 		return scratch
+	}
+	if scratch == X16 {
+		e.clobberX16()
 	}
 	e.f.a.Load64(scratch, SP, uint32(e.spillOff(nd.homeSlot)))
 	if scratch == X0 || scratch == X1 {
 		e.scratchGPVal[scratch] = v
+	} else if scratch == X16 {
+		e.x16HostBaseVal = v
 	}
 	return scratch
 }
@@ -414,8 +445,10 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool) {
 	} else {
 		e.clobberScratchFP()
 	}
-	var pending []irParMove
-	var consts []irParMove
+	var pendingBuf [8]irParMove
+	var constsBuf [8]irParMove
+	pending := pendingBuf[:0]
+	consts := constsBuf[:0]
 	for _, m := range moves {
 		if m.dst.equal(m.src) {
 			continue
@@ -472,8 +505,27 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool) {
 			}
 		}
 	}
-	for _, m := range consts {
-		e.emitSingleMove(m.dst, m.src, isFloat)
+	for i, m := range consts {
+		reused := false
+		if m.dst.kind == irLocReg && m.src.imm64 != 0 {
+			for j := 0; j < i; j++ {
+				prev := consts[j]
+				if prev.dst.kind == irLocReg && prev.src.imm64 == m.src.imm64 && prev.src.typ == m.src.typ {
+					if isFloat {
+						e.f.a.FmovReg(m.dst.reg, prev.dst.reg, m.src.typ == mtF64)
+					} else if m.src.typ == mtI64 {
+						e.f.a.MovReg64(m.dst.reg, prev.dst.reg)
+					} else {
+						e.f.a.MovReg32(m.dst.reg, prev.dst.reg)
+					}
+					reused = true
+					break
+				}
+			}
+		}
+		if !reused {
+			e.emitSingleMove(m.dst, m.src, isFloat)
+		}
 	}
 }
 
@@ -2675,9 +2727,6 @@ func (e *irEmitter) tryEmitLoadStorePair(nid1, nid2 uint16) bool {
 		var base Reg
 		if flags == irMemHostBaseFlag {
 			base = e.loadGP(n1.arg0, X16)
-			if base == X16 {
-				e.clobberX16()
-			}
 		} else {
 			if e.x16BaseVal != n1.arg0 {
 				rA := e.loadGP(n1.arg0, X0)
@@ -2763,15 +2812,9 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 	var idxReg Reg
 	if nd.sub&irMemHostBaseFlag != 0 {
 		base = e.loadGP(nd.arg0, X16)
-		if base == X16 {
-			e.clobberX16()
-		}
 		disp = int32(nd.imm32)
 	} else if nd.sub&irMemConstBaseFlag != 0 {
 		base = e.loadGP(nd.arg2, X16)
-		if base == X16 {
-			e.clobberX16()
-		}
 		idxReg = e.loadGP(nd.arg0, X0)
 		useIdx = true
 	} else {
@@ -2870,15 +2913,9 @@ func (e *irEmitter) emitStore(nd *irNode) {
 	var idxReg Reg
 	if nd.sub&irMemHostBaseFlag != 0 {
 		base = e.loadGP(nd.arg0, X16)
-		if base == X16 {
-			e.clobberX16()
-		}
 		disp = int32(nd.imm32)
 	} else if nd.sub&irMemConstBaseFlag != 0 {
 		base = e.loadGP(nd.arg2, X16)
-		if base == X16 {
-			e.clobberX16()
-		}
 		idxReg = e.loadGP(nd.arg0, X0)
 		useIdx = true
 	} else {
@@ -3027,7 +3064,10 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 	}
 	e.emitCallerSave(saveGP, saveFP)
 
-	var gpMoves, fpMoves []irParMove
+	var gpMovesBuf [8]irParMove
+	var fpMovesBuf [8]irParMove
+	gpMoves := gpMovesBuf[:0]
+	fpMoves := fpMovesBuf[:0]
 	gpIdx, fpIdx := 0, 0
 	for i := uint16(0); i < nd.arg1; i++ {
 		argV := e.ir.extraArgs[nd.arg0+i]
@@ -3160,7 +3200,10 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	}
 
 	// 8. Stage call arguments into X0..X7 / V0..V7.
-	var gpMoves, fpMoves []irParMove
+	var gpMovesBuf [8]irParMove
+	var fpMovesBuf [8]irParMove
+	gpMoves := gpMovesBuf[:0]
+	fpMoves := fpMovesBuf[:0]
 	gpIdx, fpIdx := 0, 0
 	for i := uint16(0); i < nArgs; i++ {
 		argV := e.ir.extraArgs[nd.arg0+i]
@@ -3741,9 +3784,11 @@ func tryCompileRailIR(
 	defer releaseIRFunc(ir)
 
 	ir.computeRPO()
-	// Defer simple call-free array/numeric innermost loops to Level 1 where
-	// Wago's NEON SIMD auto-vectorizers and scalar loop unrollers apply.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall {
+	// Defer compact call-free single-block innermost loops (<= 2 KiB functions) to
+	// Level 1 where Wago's NEON SIMD auto-vectorizers (dotLoop, floatMap, byteReduce,
+	// absReduce) apply. Larger or multi-block functions stay on RailIR for LICM,
+	// X_table hoisting, host-ptr IV promotion, and SSA register allocation.
+	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 2048 {
 		if cap(ir.raRPOIdx) < len(ir.blocks) {
 			ir.raRPOIdx = make([]int, len(ir.blocks))
 		} else {
@@ -3785,7 +3830,7 @@ func tryCompileRailIR(
 				loopBlks++
 				loopNodes += len(b.nodes)
 			}
-			if !hasNested && loopBlks <= 6 && loopNodes <= 256 {
+			if !hasNested && loopBlks == 1 && loopNodes <= 64 {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
