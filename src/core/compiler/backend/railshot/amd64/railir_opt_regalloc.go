@@ -857,8 +857,15 @@ func (f *irFunc) reduceLoopMulIVs(
 ) {
 	hdr := &f.blocks[hdrID]
 	pre := &f.blocks[preID]
-	if pre.term != irTermJump || len(hdr.phis) == 0 || len(f.nodes) >= railIRMaxNodes-32 {
+	if pre.term != irTermJump || len(hdr.phis) == 0 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-32 {
 		return
+	}
+	// Only strength-reduce innermost loops so added recurrence Phis never stay
+	// live across a nested inner loop and steal registers from it.
+	for ri := hdrRPO; ri <= endRPO; ri++ {
+		if f.blocks[f.rpo[ri]].loopDepth > hdr.loopDepth {
+			return
+		}
 	}
 	type ivInfo struct {
 		phiID    uint16

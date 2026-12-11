@@ -3861,7 +3861,7 @@ func tryCompileRailIR(
 		hasLoop := hints.flags.has(hintHasLoop)
 		isHotAcyclic := !hasLoop && hints.flags.has(hintHasInlineLoopCall) && len(body) >= 160 &&
 			((nLocals >= 10 && len(body) <= 1536) ||
-				(hints.flags.has(hintHasCall) && nLocals >= 14 && len(body) <= 4096) ||
+				(hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096) ||
 				(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 32 && len(body) <= 8192))
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintCallsImport) || hints.hasTailTransfer() {
 			return nil, nil, 0, errRailIRFallback
@@ -3871,7 +3871,7 @@ func tryCompileRailIR(
 		}
 		// Keep small/medium call-free kernels (< 1024B) on Level 1 where Wago's NEON
 		// loop vectorizers (pureReduce, dotLoop, byteReduceLoop) shine.
-		if hasLoop && !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 1024 {
+		if hasLoop && !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 1024 && nLocals < 16 {
 			return nil, nil, 0, errRailIRFallback
 		}
 	} else if hints.flags.has(hintModuleEH) || len(body) > 65536 || nLocals > railIRMaxLocals {
@@ -3946,7 +3946,7 @@ func tryCompileRailIR(
 				loopBlks++
 				loopNodes += len(b.nodes)
 			}
-			if !hasNested && loopBlks <= 6 && loopNodes <= 256 {
+			if !hasNested && loopBlks <= 6 && loopNodes <= 256 && len(hdr.phis) <= 6 {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
