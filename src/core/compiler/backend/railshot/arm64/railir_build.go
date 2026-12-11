@@ -1422,22 +1422,22 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 		}
 		if !isRec && len(c.BodyBytes) <= maxInlineBytes {
 			var okInline bool
-			var calleeCalls int
+			var calleeCalls, calleeLoops int
 			if localIdx < len(b.inlineCache) && b.inlineCache[localIdx] != 0 {
 				st := b.inlineCache[localIdx]
 				okInline = st > 0
 				if st == 2 {
 					calleeCalls = 1
+				} else if st == 3 {
+					calleeLoops = 1
 				}
 			} else {
-				var calleeLoops int
 				okInline, calleeCalls, calleeLoops = b.canInlineCallee(c.BodyBytes)
-				if calleeLoops != 0 {
-					okInline = false
-				}
 				if localIdx < len(b.inlineCache) {
 					if !okInline {
 						b.inlineCache[localIdx] = -1
+					} else if calleeLoops > 0 {
+						b.inlineCache[localIdx] = 3
 					} else if calleeCalls == 0 {
 						b.inlineCache[localIdx] = 1
 					} else {
@@ -1445,7 +1445,9 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 					}
 				}
 			}
-			allowThis := okInline && (calleeCalls == 0 || (b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))
+			allowThis := okInline && ((calleeCalls == 0 && calleeLoops == 0) ||
+				(calleeLoops > 0 && calleeCalls == 0 && b.inlineDepth == 0 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 256) || len(c.BodyBytes) <= 160)) ||
+				(calleeCalls > 0 && calleeLoops == 0 && b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))
 			if allowThis {
 				p := len(ft.Params)
 				nLoc := p

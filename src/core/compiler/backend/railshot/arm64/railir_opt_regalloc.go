@@ -1230,6 +1230,146 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 	if !guardMode {
 		return
 	}
+	// 1. Entry-block irHostBase promotion for i32 irParam base pointers used >= 4
+	// times with encodable non-zero offsets across the function. When the param has
+	// no other uses, irHostBase replaces its live range with zero net register pressure.
+	if len(f.blocks) > 0 {
+		entry := &f.blocks[0]
+		var paramIDs [8]uint16
+		var memUses [8]int
+		var otherUses [8]int
+		nParams := 0
+		for _, nid := range entry.nodes {
+			nd := &f.nodes[nid]
+			if nd.op == irParam && nd.typ == mtI32 && !nd.dead && nParams < len(paramIDs) {
+				paramIDs[nParams] = nid
+				nParams++
+			}
+		}
+		if nParams > 0 {
+			findParam := func(v uint16) int {
+				for i := 0; i < nParams; i++ {
+					if paramIDs[i] == v {
+						return i
+					}
+				}
+				return -1
+			}
+			for _, bid := range f.rpo {
+				b := &f.blocks[bid]
+				if b.termCond != railIRNoVal {
+					if pi := findParam(b.termCond); pi >= 0 {
+						otherUses[pi]++
+					}
+				}
+				for _, nid := range b.nodes {
+					nd := &f.nodes[nid]
+					if nd.dead || nd.op.isConst() || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
+						continue
+					}
+					switch nd.op {
+					case irLoad:
+						if pi := findParam(nd.arg0); pi >= 0 {
+							if nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 && irArm64OffEncodable(nd.sub, nd.imm32) {
+								memUses[pi]++
+							} else {
+								otherUses[pi]++
+							}
+						}
+					case irStore:
+						if pi := findParam(nd.arg0); pi >= 0 {
+							if nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 && irArm64OffEncodable(nd.sub, nd.imm32) {
+								memUses[pi]++
+							} else {
+								otherUses[pi]++
+							}
+						}
+						if pi := findParam(nd.arg1); pi >= 0 {
+							otherUses[pi]++
+						}
+					case irCall, irCallIndirect:
+						for k := uint16(0); k < nd.arg1; k++ {
+							if pi := findParam(f.extraArgs[nd.arg0+k]); pi >= 0 {
+								otherUses[pi]++
+							}
+						}
+					case irSelect, irMemCopy, irMemFill:
+						if pi := findParam(nd.arg0); pi >= 0 {
+							otherUses[pi]++
+						}
+						if pi := findParam(nd.arg1); pi >= 0 {
+							otherUses[pi]++
+						}
+						if pi := findParam(nd.arg2); pi >= 0 {
+							otherUses[pi]++
+						}
+					default:
+						if pi := findParam(nd.arg0); pi >= 0 {
+							otherUses[pi]++
+						}
+						if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
+							if pi := findParam(nd.arg1); pi >= 0 {
+								otherUses[pi]++
+							}
+						}
+					}
+				}
+			}
+			for pi := range f.phis {
+				p := &f.phis[pi]
+				if f.nodes[p.valID].dead {
+					continue
+				}
+				for k := uint16(0); k < p.inCount; k++ {
+					if idx := findParam(f.phiInputs[p.inStart+uint32(k)].val); idx >= 0 {
+						otherUses[idx]++
+					}
+				}
+			}
+			var promoted [8]uint16
+			nProm := 0
+			for i := 0; i < nParams; i++ {
+				if memUses[i] >= 4 && (!f.hasAnyCall || otherUses[i] == 0) && nProm < 4 && len(f.nodes) < railIRMaxNodes-1 {
+					hbID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: irHostBase, typ: mtI64, arg0: paramIDs[i], arg1: railIRNoVal,
+						block: 0, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					promoted[i] = hbID
+					nProm++
+				}
+			}
+			if nProm > 0 {
+				// Insert new irHostBase nodes right after irParam nodes in entry block 0.
+				insertAt := 0
+				for insertAt < len(entry.nodes) && f.nodes[entry.nodes[insertAt]].op == irParam {
+					insertAt++
+				}
+				newEntry := make([]uint16, 0, len(entry.nodes)+nProm)
+				newEntry = append(newEntry, entry.nodes[:insertAt]...)
+				for i := 0; i < nParams; i++ {
+					if promoted[i] != 0 {
+						newEntry = append(newEntry, promoted[i])
+					}
+				}
+				newEntry = append(newEntry, entry.nodes[insertAt:]...)
+				entry.nodes = newEntry
+				// Rewrite all matching offset loads/stores across the function.
+				for _, bid := range f.rpo {
+					b := &f.blocks[bid]
+					for _, nid := range b.nodes {
+						nd := &f.nodes[nid]
+						if !nd.dead && (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 && irArm64OffEncodable(nd.sub, nd.imm32) {
+							if pi := findParam(nd.arg0); pi >= 0 && promoted[pi] != 0 {
+								nd.arg0 = promoted[pi]
+								nd.sub |= irMemHostBaseFlag
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		if (f.hasAnyLoop && b.loopDepth == 0) || len(b.nodes) < 3 {
