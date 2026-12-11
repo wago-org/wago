@@ -633,7 +633,10 @@ type fn struct {
 	compactFrameHeader       bool // register ABI: no wrapper results-pointer header
 	calleeSavedABI           bool
 	calleeSavedGPMask        regMask
+	calleeSavedFPMask        regMask
 	calleeSaveGP             regMask
+	calleeSaveFP             regMask
+	freserved                regMask
 	calleeSaveBytes          int
 	nativeStructAllocType    uint32 // type index + 1 for the next gcStructAllocOne call
 	nativeStructAllocVirtual bool
@@ -918,6 +921,7 @@ type scratch struct {
 	taskDirectCalls       bool   // local direct calls cannot yield to a TinyGo task
 	v6GCABI               bool   // cached WAGO_GC_PROFILE != "" per module compile
 	calleeSavedGP         regMask
+	calleeSavedFP         regMask
 	guardVectorCache      bool
 	controlCap            int        // target control frames, reserved with the first fallback
 	asm                   *amd64.Asm // the x86-64 encoder byte buffer
@@ -2177,7 +2181,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.mappedOperands = shouldMapOperands(totalBody)
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints)
 		sc.v6GCABI = opts.GCV6ABI
-		sc.calleeSavedGP = moduleCalleeSavedGPMask(m, opts, policy, allHints, modGlobals, guardMode)
+		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 		sc.amd64Features = opts.AMD64Features
 		sc.guardVectorCache = guardVectorCache
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
@@ -2453,7 +2457,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints)
 	v6GCABI := opts.GCV6ABI
-	calleeSavedGP := moduleCalleeSavedGPMask(m, opts, policy, allHints, modGlobals, guardMode)
+	calleeSavedGP, calleeSavedFP := moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 	var pressureBytes atomic.Int64
 	var pressureOnce sync.Once
 	for i := range states {
@@ -2462,6 +2466,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.taskDirectCalls = taskDirectCalls
 		states[i].scratch.v6GCABI = v6GCABI
 		states[i].scratch.calleeSavedGP = calleeSavedGP
+		states[i].scratch.calleeSavedFP = calleeSavedFP
 		if regallocCheckEnabled {
 			shared.PrepareSourceWorker(&states[i].scratch.scalar, i, workers)
 		}
@@ -3936,6 +3941,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.stats, f.policy, f.gcFrameRoots = stats, policy, gcFrameRoots
 	f.gcV6ABI = sc.v6GCABI
 	f.calleeSavedGPMask = sc.calleeSavedGP
+	f.calleeSavedFPMask = sc.calleeSavedFP
 	f.calleeSavedABI = sc.calleeSavedGP != 0
 	f.moduleEH, f.threadedMemory0 = moduleEH, mt0.Shared
 	f.hasLoop, f.moduleHasSIMD = hints.flags.has(hintHasLoop), moduleHasSIMD
@@ -4908,6 +4914,11 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 			}
 		}
 	}
+	fpPinRegs := pinnedFLocalRegs
+	if f.calleeSavedABI && !hasCall && f.calleeSavedFPMask != 0 {
+		// Leaf functions prefer caller-saved XMM registers first to avoid prologue saves.
+		fpPinRegs = []Reg{8, 9, 10, 7, 6, 5, 4, 11, 12, 13, 14, 15}
+	}
 	for k, local := range fc {
 		if k >= fpPinLimit {
 			break
@@ -4919,12 +4930,13 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 			break
 		}
 		i := int(local)
-		if pinnedFLocalRegs[k] < 12 {
+		reg := fpPinRegs[k]
+		if reg < 12 {
 			f.stats.peep("deep-fp-local-pin") // extended XMM8-10/XMM4-7 pin
 		}
-		f.locals[i].reg = pinnedFLocalRegs[k]
+		f.locals[i].reg = reg
 		f.locals[i].isFloat = true
-		f.fpinnedLocalMask = f.fpinnedLocalMask.add(pinnedFLocalRegs[k])
+		f.fpinnedLocalMask = f.fpinnedLocalMask.add(reg)
 		f.stats.addPinnedLocal()
 	}
 	// Record the pinned-local index list so the per-edge/per-call state loops

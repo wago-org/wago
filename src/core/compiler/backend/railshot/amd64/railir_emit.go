@@ -1851,7 +1851,8 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	f.makesCalls = len(ir.callSites) > 0
 	f.compactFrameHeader = true
 	f.calleeSaveGP = ir.usedCSGP
-	if totalCS := ir.usedCSGP.count(); totalCS > 0 {
+	f.calleeSaveFP = ir.usedCSFP
+	if totalCS := ir.usedCSGP.count() + ir.usedCSFP.count(); totalCS > 0 {
 		f.calleeSaveBytes = align16(8 * totalCS)
 	}
 	e.spillBase = int32(f.calleeSaveBytes)
@@ -2139,13 +2140,14 @@ func tryCompileRailIR(
 		}
 	}
 
-	var csGP regMask
+	var csGP, csFP regMask
 	var csABI bool
 	if sc != nil {
 		csGP = sc.calleeSavedGP
+		csFP = sc.calleeSavedFP
 		csABI = csGP != 0
 	}
-	if err := ir.runRegAlloc(csGP, 0, excludeGP, nil, csABI); err != nil {
+	if err := ir.runRegAlloc(csGP, csFP, excludeGP, nil, csABI); err != nil {
 		return nil, nil, 0, err
 	}
 
@@ -2188,7 +2190,7 @@ func tryCompileRailIR(
 				totalLoopSpills += blkSpills
 			}
 		}
-		if (hasBigLoopBrTable && maxLoopPhis >= 4) || maxBlockSpills > 24 || (ir.hasAnyCall && (totalLoopSpills > 64 || ir.numSpillFP > 4)) {
+		if (hasBigLoopBrTable && maxLoopPhis >= 4) || maxBlockSpills > 24 || (ir.hasAnyCall && (totalLoopSpills > 64 || ir.numSpillFP > 12)) {
 			return nil, nil, 0, errRailIRFallback
 		}
 	}
@@ -2206,6 +2208,7 @@ func tryCompileRailIR(
 		memSizeReg:        R15,
 		calleeSavedABI:    csABI,
 		calleeSavedGPMask: csGP,
+		calleeSavedFPMask: csFP,
 		traceFuncIdx:      uint32(m.ImportedFuncCount() + funcIdx),
 	}
 	if guardMode || len(m.Memories) == 0 {

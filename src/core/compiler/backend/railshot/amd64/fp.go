@@ -66,7 +66,7 @@ type floatConstReg struct {
 }
 
 func (f *fn) fconstMask() regMask {
-	var m regMask
+	m := f.freserved
 	for _, c := range f.fconsts {
 		m = m.add(c.reg)
 	}
