@@ -19,9 +19,10 @@ import (
 
 const (
 	// Internal Wasm-to-Wasm callee-saved GP register sets on amd64.
-	// R12..R14 and RBP (plus R15 in guard mode) are preserved across internal
+	// R12..R14 (plus R15 in guard mode) are preserved across internal
 	// Wasm-to-Wasm calls when calleeSavedABI is active for the module.
-	calleeSavedGPBaseMask  regMask = 1<<R12 | 1<<R13 | 1<<R14 | 1<<RBP
+	// RBP is excluded because AMD64 inline/scalar-loop paths use it directly.
+	calleeSavedGPBaseMask  regMask = 1<<R12 | 1<<R13 | 1<<R14
 	calleeSavedGPGuardMask regMask = calleeSavedGPBaseMask | 1<<R15
 )
 
