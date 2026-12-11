@@ -669,7 +669,7 @@ func (f *fn) trySelectLocalSet(r *wasm.Reader) (bool, error) {
 	}
 	x := int(x32) + f.localBase
 	dest, isFloat, pinned := f.pinReg(x)
-	if !pinned || isFloat || x < 0 || x >= len(f.localType) || f.localType[x].isV128() {
+	if !pinned || x < 0 || x >= len(f.localType) || f.localType[x].isV128() {
 		if err := r.JumpTo(save); err != nil {
 			return false, err
 		}
@@ -692,7 +692,97 @@ func (f *fn) trySelectLocalSet(r *wasm.Reader) (bool, error) {
 		return false, nil
 	}
 	at, bt := rootMachineType(a), rootMachineType(b)
-	if at.isFloat() || at.isV128() || bt.isFloat() || bt.isV128() {
+	if at.isV128() || bt.isV128() {
+		_ = r.JumpTo(save)
+		return false, nil
+	}
+	if isFloat {
+		if !at.isFloat() && !bt.isFloat() {
+			_ = r.JumpTo(save)
+			return false, nil
+		}
+		f.invalidateLocalWriteFacts(x)
+		f.setFactsForLocal(x, 0)
+		f.realizeLocalRefs(x, f.s.baseOfValentBlock(a))
+		f64 := f.localType[x] == mtF64
+		if isFusableCondition(cond) {
+			aKey := makeFloatSelectOperandKey(a)
+			bKey := makeFloatSelectOperandKey(b)
+			savedFPinned := f.fpinned
+			aX, aOwned := f.operandRegF(a)
+			f.fpinned = f.fpinned.add(aX)
+			bX, bOwned := f.operandRegF(b)
+			f.fpinned = f.fpinned.add(bX)
+			var cc Cond
+			invert := false
+			cmpNode := cond
+			if f.opt(optSTFlags) {
+				for cmpNode.deferredOp() == opEqz && isFusableCompare(f.s.arg0(cmpNode)) {
+					inner := f.s.arg0(cmpNode)
+					f.erase(cmpNode)
+					f.stats.peep("eqz-fold")
+					cmpNode = inner
+					invert = !invert
+				}
+			}
+			if isFloatCompare(cmpNode.deferredOp()) {
+				cc = f.emitFloatCompareFlagsWithKnown(cmpNode, aKey, aX, bKey, bX)
+				f.erase(cmpNode)
+				f.stats.peep("float-branch-fuse")
+				if invert {
+					cc = invertCond(cc)
+				}
+			} else {
+				cc = f.condenseToFlags(cmpNode)
+				if invert {
+					cc = invertCond(cc)
+				}
+			}
+			f.a.Fcsel(dest, aX, bX, cc, f64)
+			f.fpinned = savedFPinned
+			if aOwned {
+				f.releaseF(aX)
+			}
+			if bOwned && (!aOwned || bX != aX) {
+				f.releaseF(bX)
+			}
+			f.erase(b)
+			f.erase(a)
+		} else {
+			condVal := f.popValue()
+			condReg, condOwned := f.materializeRead(condVal)
+			savedPinned := f.pinned
+			f.pinned = f.pinned.add(condReg)
+			bVal := f.popValue()
+			aVal := f.popValue()
+			savedFPinned := f.fpinned
+			aX, aOwned := f.operandRegF(aVal)
+			f.fpinned = f.fpinned.add(aX)
+			bX, bOwned := f.operandRegF(bVal)
+			f.fpinned = f.fpinned.add(bX)
+			f.a.CmpImm32(condReg, 0)
+			f.a.Fcsel(dest, bX, aX, condE, f64)
+			f.fpinned = savedFPinned
+			f.pinned = savedPinned
+			if aOwned {
+				f.releaseF(aX)
+			}
+			if bOwned && (!aOwned || bX != aX) {
+				f.releaseF(bX)
+			}
+			if condOwned {
+				f.release(condReg)
+			}
+		}
+		f.markLocalDirty(x)
+		if tee {
+			f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: dest, aux: uint32(x)})
+			f.stats.peep("select-float-local-tee-sink")
+		}
+		f.stats.peep("select-float-local-sink")
+		return true, nil
+	}
+	if at.isFloat() || bt.isFloat() {
 		_ = r.JumpTo(save)
 		return false, nil
 	}

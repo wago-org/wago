@@ -570,13 +570,15 @@ func (f *fn) tryShiftedRegisterALU(node, left, right *elem, dest Reg) Reg {
 		}
 	}
 	// Commutative integer operations can use a shift from either operand.
-	// Only swap across a concrete, nontrapping integer value: deferred RHS
-	// arithmetic and memory reads retain the established evaluation order.
-	if !ok && op.commutative() && left.isDeferred() && right.elemKind() == ekValue &&
-		!right.st.typ.isXMM() && right.st.kind != stMemRef && right.st.kind != stFuncRef {
-		// Keep an encodable add immediate in the immediate form. Commuting
-		// it into Rn would materialize a constant and lengthen address chains.
-		if op == opAdd && right.st.kind == stConst {
+	// Swap when the right operand is a concrete, nontrapping integer value, OR
+	// when the left shift's own argument is a concrete, nontrapping integer value
+	// (so evaluating the deferred right subtree first cannot change trap/effect order).
+	if !ok && op.commutative() && left.isDeferred() {
+		canSwap := right.elemKind() == ekValue &&
+			!right.st.typ.isXMM() && right.st.kind != stMemRef && right.st.kind != stFuncRef
+		if canSwap && op == opAdd && right.st.kind == stConst {
+			// Keep an encodable add immediate in the immediate form. Commuting
+			// it into Rn would materialize a constant and lengthen address chains.
 			value := right.st.cval
 			if node.st.typ == mtI32 {
 				value = int64(int32(value))
@@ -585,9 +587,13 @@ func (f *fn) tryShiftedRegisterALU(node, left, right *elem, dest Reg) Reg {
 				return regNone
 			}
 		}
-		shiftArg, kind, count, ok = constShiftOperand(f.s, left, node.st.typ)
-		if ok {
-			left, right = right, left
+		if sArg, sKind, sCount, sOK := constShiftOperand(f.s, left, node.st.typ); sOK {
+			leftPureVal := sArg != nil && sArg.elemKind() == ekValue &&
+				!sArg.st.typ.isXMM() && sArg.st.kind != stMemRef && sArg.st.kind != stFuncRef
+			if canSwap || leftPureVal {
+				shiftArg, kind, count, ok = sArg, sKind, sCount, true
+				left, right = right, left
+			}
 		}
 	}
 	if !ok || shiftArg == nil || ((op == opAdd || op == opSub) && kind == a64.RegShiftROR) {
