@@ -130,21 +130,8 @@ func (f *irFunc) computeRPO() {
 		stack = stack[:len(stack)-1]
 	}
 	f.rpo = f.rpo[:0]
-	if hasTrap {
-		var coldTraps []uint16
-		for i := len(post) - 1; i >= 0; i-- {
-			bid := post[i]
-			if bid != 0 && alwaysTrap[bid] {
-				coldTraps = append(coldTraps, bid)
-			} else {
-				f.rpo = append(f.rpo, bid)
-			}
-		}
-		f.rpo = append(f.rpo, coldTraps...)
-	} else {
-		for i := len(post) - 1; i >= 0; i-- {
-			f.rpo = append(f.rpo, post[i])
-		}
+	for i := len(post) - 1; i >= 0; i-- {
+		f.rpo = append(f.rpo, post[i])
 	}
 	if prunedAny {
 		hasEdge := func(p, tgt uint16) bool {

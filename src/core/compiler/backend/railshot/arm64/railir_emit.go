@@ -3521,6 +3521,7 @@ func tryCompileRailIR(
 		maxLoopSpilledPhis := 0
 		maxInnerBlockSpills := 0
 		totalInnerLoopSpills := 0
+		totalInnerLoopNodes := 0
 		for _, bid := range ir.rpo {
 			b := &ir.blocks[bid]
 			if b.loopDepth > 0 {
@@ -3563,13 +3564,14 @@ func tryCompileRailIR(
 						maxInnerBlockSpills = blkSpills
 					}
 					totalInnerLoopSpills += blkSpills
+					totalInnerLoopNodes += len(b.nodes)
 				}
 			}
 		}
 		if (hasHugeLoopBrTable && (maxLoopSpilledPhis >= 2 || (ir.hasAnyCall && maxLoopPhis >= 6))) ||
 			(hasBigLoopBrTable && (maxLoopSpilledPhis >= 4 || maxLoopPhis >= 16 || (ir.hasAnyCall && maxLoopPhis >= 4))) ||
 			maxInnerBlockSpills > 24 ||
-			(ir.hasAnyCall && totalInnerLoopSpills > 64) ||
+			(ir.hasAnyCall && totalInnerLoopSpills > 64 && totalInnerLoopSpills*10 > totalInnerLoopNodes) ||
 			(!ir.hasAnyLoop && ir.hasAnyCall && ir.numSpillGP+ir.numSpillFP > 8) {
 			return nil, nil, 0, errRailIRFallback
 		}
