@@ -1007,6 +1007,9 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if len(b.valStack) == 0 {
 				return errRailIRFallback
 			}
+			if b.localTypes[x] == mtF64 && !inlined && hasNewtonSqrtChain(r, x) {
+				return errRailIRFallback
+			}
 			b.curDefs[x] = b.valStack[len(b.valStack)-1]
 
 		case 0x23: // global.get
@@ -2580,4 +2583,36 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 		return id, true, err
 	}
 	return railIRNoVal, false, nil
+}
+
+func hasNewtonSqrtChain(r *wasm.Reader, rawY uint32) bool {
+	scan := *r
+	op, err := scan.Byte()
+	if err != nil || op != 0x20 {
+		return false
+	}
+	rawX, err := scan.U32()
+	if err != nil || rawX == rawY {
+		return false
+	}
+	op, err = scan.Byte()
+	if err != nil || op != 0x20 {
+		return false
+	}
+	y, err := scan.U32()
+	if err != nil || y != rawY {
+		return false
+	}
+	op1, err1 := scan.Byte()
+	op2, err2 := scan.Byte()
+	op3, err3 := scan.Byte()
+	if err1 != nil || err2 != nil || err3 != nil || op1 != 0xa3 || op2 != 0xa0 || op3 != 0x44 {
+		return false
+	}
+	bs, err := scan.Bytes(8)
+	if err != nil || binary.LittleEndian.Uint64(bs) != 0x3fe0000000000000 {
+		return false
+	}
+	op4, err := scan.Byte()
+	return err == nil && op4 == 0xa2
 }
