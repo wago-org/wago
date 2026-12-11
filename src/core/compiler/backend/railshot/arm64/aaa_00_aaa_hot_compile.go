@@ -2245,6 +2245,17 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// local runs. Reuse that result.
 	nLocals := hints.nLocals
 
+	if pinLocals && railIREnabled {
+		if rCode, rRelocs, rInternal, rErr := tryCompileRailIR(
+			m, funcIdx, c.BodyBytes, ft, nLocals,
+			hostAdapter, guardMode, interruptible, modGlobals, hints,
+			gcFrameRoots, gcStructHelpers, gcArrayHelpers, customInstructions,
+			inlineTargets, calleeHints, policy, sc,
+		); rErr == nil {
+			return rCode, rRelocs, rInternal, nil
+		}
+	}
+
 	sc.reset()
 	sc.asm.DenseIdxDisp = true
 	// The encoder accepts only a tiny straight-line window whose instructions
