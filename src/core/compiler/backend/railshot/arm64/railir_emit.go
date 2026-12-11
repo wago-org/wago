@@ -2594,6 +2594,7 @@ func (e *irEmitter) tryEmitLoadStorePair(nid1, nid2 uint16) bool {
 	} else {
 		if e.x16BaseVal != n1.arg0 {
 			rA := e.loadGP(n1.arg0, X0)
+			e.clobberX16()
 			a.AddExtUXTW(X16, linMemReg, rA)
 			e.x16BaseVal = n1.arg0
 			e.x16BaseReg = rA
