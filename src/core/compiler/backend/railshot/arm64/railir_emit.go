@@ -3111,7 +3111,7 @@ func tryCompileRailIR(
 				loopBlks++
 				loopNodes += len(b.nodes)
 			}
-			if !hasNested && loopBlks <= 2 && loopNodes <= 128 {
+			if !hasNested && loopBlks <= 6 && loopNodes <= 256 {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
@@ -3122,6 +3122,8 @@ func tryCompileRailIR(
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 		}
+	} else {
+		ir.promoteBlockHostBases(guardMode)
 	}
 
 	var excludeGP regMask

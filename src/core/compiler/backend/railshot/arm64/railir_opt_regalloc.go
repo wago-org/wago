@@ -680,110 +680,10 @@ func (f *irFunc) runLICM(guardMode bool) {
 		}
 	}
 
-	// Intra-block host-base materialization for interleaved non-invariant pointers
-	// (e.g. two induction pointers p, q accessed with offset > 0 in the same loop block).
-	// When accesses to addrV are separated by another pointer or an X16-clobbering op,
-	// emitter's single-entry X16 cache thrashes; promoting X26+UXTW(addrV) to an SSA
-	// irHostBase node keeps both host pointers live in GP registers for the block.
-	if guardMode {
-		for _, bid := range f.rpo {
-			b := &f.blocks[bid]
-			if b.loopDepth == 0 || len(b.nodes) < 3 {
-				continue
-			}
-			type ptrTrack struct {
-				firstIdx    int
-				uses        int
-				interleaved bool
-			}
-			var tracked map[uint16]*ptrTrack
-			curX16 := railIRNoVal
-			for idx, nid := range b.nodes {
-				nd := &f.nodes[nid]
-				if nd.dead {
-					continue
-				}
-				if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 && !f.nodes[nd.arg0].op.isConst() {
-					if irArm64OffEncodable(nd.sub, nd.imm32) {
-						if tracked == nil {
-							tracked = make(map[uint16]*ptrTrack, 4)
-						}
-						pt := tracked[nd.arg0]
-						if pt == nil {
-							tracked[nd.arg0] = &ptrTrack{firstIdx: idx, uses: 1}
-						} else {
-							pt.uses++
-							if curX16 != nd.arg0 {
-								pt.interleaved = true
-							}
-						}
-						curX16 = nd.arg0
-						continue
-					}
-				}
-				// Ops that clobber X16 in the emitter break contiguity.
-				switch nd.op {
-				case irCall, irCallIndirect, irGlobalGet, irGlobalSet, irMemCopy, irMemFill,
-					irI32DivS, irI32DivU, irI32RemS, irI32RemU,
-					irI64DivS, irI64DivU, irI64RemS, irI64RemU:
-					curX16 = railIRNoVal
-				}
-			}
-			if len(tracked) == 0 {
-				continue
-			}
-			// Pick up to 3 interleaved pointers in deterministic block order.
-			type promoteCand struct {
-				addrV    uint16
-				firstIdx int
-				hbID     uint16
-			}
-			var cands []promoteCand
-			for idx, nid := range b.nodes {
-				nd := &f.nodes[nid]
-				if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemFlagMask != 0 || nd.imm32 == 0 {
-					continue
-				}
-				pt := tracked[nd.arg0]
-				if pt != nil && pt.firstIdx == idx && pt.uses >= 2 && pt.interleaved {
-					if len(cands) < 3 && len(f.nodes) < railIRMaxNodes-1 {
-						hbID := uint16(len(f.nodes))
-						f.nodes = append(f.nodes, irNode{
-							op: irHostBase, typ: mtI64, arg0: nd.arg0, arg1: railIRNoVal,
-							block: bid, physReg: regNone, homeSlot: railIRNoSlot,
-						})
-						cands = append(cands, promoteCand{addrV: nd.arg0, firstIdx: idx, hbID: hbID})
-					}
-				}
-			}
-			if len(cands) == 0 {
-				continue
-			}
-			candMap := make(map[uint16]uint16, len(cands))
-			for _, c := range cands {
-				candMap[c.addrV] = c.hbID
-			}
-			newNodes := make([]uint16, 0, len(b.nodes)+len(cands))
-			ci := 0
-			for idx, nid := range b.nodes {
-				if ci < len(cands) && cands[ci].firstIdx == idx {
-					newNodes = append(newNodes, cands[ci].hbID)
-					ci++
-				}
-				nd := &f.nodes[nid]
-				if !nd.dead && (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 {
-					if hbID, ok := candMap[nd.arg0]; ok {
-						if irArm64OffEncodable(nd.sub, nd.imm32) {
-							nd.arg0 = hbID
-							nd.sub |= irMemHostBaseFlag
-						}
-					}
-				}
-				newNodes = append(newNodes, nid)
-			}
-			b.nodes = newNodes
-		}
+	// Intra-block host-base materialization for interleaved non-invariant pointers.
+	f.promoteBlockHostBases(guardMode)
 
+	if guardMode {
 		// Rule E1: Fold i32.shl(idx, log2(size)) into scaled ARM64 [X26, W_idx, UXTW #s]
 		// when offset == 0 and KnownLZ32(idx) >= log2(size) proves zero 32-bit wraparound.
 		foldedScale := false
@@ -832,6 +732,109 @@ func (f *irFunc) runLICM(guardMode bool) {
 // values that are used outside the loop. This breaks their live ranges at the
 // loop exit so they stay in caller-saved registers inside the hot loop instead
 // of being forced into the small callee-saved pool or spilled!
+func (f *irFunc) promoteBlockHostBases(guardMode bool) {
+	if !guardMode {
+		return
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if (f.hasAnyLoop && b.loopDepth == 0) || len(b.nodes) < 3 {
+			continue
+		}
+		type ptrTrack struct {
+			firstIdx    int
+			uses        int
+			interleaved bool
+		}
+		var tracked map[uint16]*ptrTrack
+		curX16 := railIRNoVal
+		for idx, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 && !f.nodes[nd.arg0].op.isConst() {
+				if irArm64OffEncodable(nd.sub, nd.imm32) {
+					if tracked == nil {
+						tracked = make(map[uint16]*ptrTrack, 4)
+					}
+					pt := tracked[nd.arg0]
+					if pt == nil {
+						tracked[nd.arg0] = &ptrTrack{firstIdx: idx, uses: 1}
+					} else {
+						pt.uses++
+						if curX16 != nd.arg0 {
+							pt.interleaved = true
+						}
+					}
+					curX16 = nd.arg0
+					continue
+				}
+			}
+			// Ops that clobber X16 in the emitter break contiguity.
+			switch nd.op {
+			case irCall, irCallIndirect, irGlobalGet, irGlobalSet, irMemCopy, irMemFill,
+				irI32DivS, irI32DivU, irI32RemS, irI32RemU,
+				irI64DivS, irI64DivU, irI64RemS, irI64RemU:
+				curX16 = railIRNoVal
+			}
+		}
+		if len(tracked) == 0 {
+			continue
+		}
+		// Pick up to 4 interleaved pointers in deterministic block order.
+		type promoteCand struct {
+			addrV    uint16
+			firstIdx int
+			hbID     uint16
+		}
+		var cands []promoteCand
+		for idx, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemFlagMask != 0 || nd.imm32 == 0 {
+				continue
+			}
+			pt := tracked[nd.arg0]
+			if pt != nil && pt.firstIdx == idx && pt.uses >= 2 && pt.interleaved {
+				if len(cands) < 4 && len(f.nodes) < railIRMaxNodes-1 {
+					hbID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: irHostBase, typ: mtI64, arg0: nd.arg0, arg1: railIRNoVal,
+						block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					cands = append(cands, promoteCand{addrV: nd.arg0, firstIdx: idx, hbID: hbID})
+				}
+			}
+		}
+		if len(cands) == 0 {
+			continue
+		}
+		candMap := make(map[uint16]uint16, len(cands))
+		for _, c := range cands {
+			candMap[c.addrV] = c.hbID
+		}
+		newNodes := make([]uint16, 0, len(b.nodes)+len(cands))
+		ci := 0
+		for idx, nid := range b.nodes {
+			if ci < len(cands) && cands[ci].firstIdx == idx {
+				newNodes = append(newNodes, cands[ci].hbID)
+				ci++
+			}
+			nd := &f.nodes[nid]
+			if !nd.dead && (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 {
+				if hbID, ok := candMap[nd.arg0]; ok {
+					if irArm64OffEncodable(nd.sub, nd.imm32) {
+						nd.arg0 = hbID
+						nd.sub |= irMemHostBaseFlag
+					}
+				}
+			}
+			newNodes = append(newNodes, nid)
+		}
+		b.nodes = newNodes
+	}
+}
+
 func (f *irFunc) splitCallFreeLoopExits() {
 	if !f.hasAnyCall {
 		return

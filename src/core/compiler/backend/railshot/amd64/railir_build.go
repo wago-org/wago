@@ -914,6 +914,23 @@ func (b *irBuilder) handleEnd() error {
 	b.ctrl = b.ctrl[:idx]
 
 	if fr.kind == 5 { // end of inlined callee (with control flow)
+		if !b.unreachable && len(fr.incoming) == 0 {
+			// Straight-line callee exit (no early returns): stay in b.curBlk so
+			// caller GVN and fusion work seamlessly across the inlined call.
+			var v uint16 = railIRNoVal
+			if fr.resType != mtNone {
+				var err error
+				v, err = b.popVal()
+				if err != nil {
+					return err
+				}
+			}
+			b.valStack = b.valStack[:fr.stackBase]
+			if fr.resType != mtNone {
+				b.pushVal(v)
+			}
+			return nil
+		}
 		b.gvnUnwind(fr.gvnMark)
 		if !b.unreachable {
 			var v uint16 = railIRNoVal
