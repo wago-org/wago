@@ -158,9 +158,9 @@ func (b *irBuilder) memRangesDisjoint(addr1 uint16, off1 uint32, w1 uint8, addr2
 	n1 := &b.fn.nodes[addr1]
 	n2 := &b.fn.nodes[addr2]
 	if n1.op == irConstI32 && n2.op == irConstI32 {
-		s1 := uint64(n1.imm32) + uint64(off1)
+		s1 := uint64(uint32(n1.imm64)) + uint64(off1)
 		e1 := s1 + uint64(w1)
-		s2 := uint64(n2.imm32) + uint64(off2)
+		s2 := uint64(uint32(n2.imm64)) + uint64(off2)
 		e2 := s2 + uint64(w2)
 		return e1 <= s2 || e2 <= s1
 	}

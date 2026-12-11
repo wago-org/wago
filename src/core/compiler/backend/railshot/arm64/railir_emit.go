@@ -419,7 +419,8 @@ func (e *irEmitter) computeUsesAndFusions() {
 				case irI64Add, irI64And, irI64Or, irI64Xor:
 					if (prevEmit == nd.arg1 || prevEmit == nd.arg0) && isConstShift(prevEmit, true) {
 						e.fused[prevEmit] = true
-					} else if nd.op == irI64Add && (prevEmit == nd.arg1 || prevEmit == nd.arg0) && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI64Mul {
+					} else if nd.op == irI64Add && (prevEmit == nd.arg1 || prevEmit == nd.arg0) && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI64Mul &&
+						!e.fused[e.ir.nodes[prevEmit].arg0] && !e.fused[e.ir.nodes[prevEmit].arg1] {
 						pn := &e.ir.nodes[prevEmit]
 						other := nd.arg0
 						if prevEmit == nd.arg0 {
@@ -461,7 +462,8 @@ func (e *irEmitter) computeUsesAndFusions() {
 				case irI64Sub:
 					if prevEmit == nd.arg1 && isConstShift(prevEmit, true) {
 						e.fused[prevEmit] = true
-					} else if prevEmit == nd.arg1 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI64Mul {
+					} else if prevEmit == nd.arg1 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI64Mul &&
+						!e.fused[e.ir.nodes[prevEmit].arg0] && !e.fused[e.ir.nodes[prevEmit].arg1] {
 						pn := &e.ir.nodes[prevEmit]
 						nSpill := 0
 						if e.ir.nodes[pn.arg0].physReg == regNone {
@@ -3439,7 +3441,7 @@ func tryCompileRailIR(
 			}
 		}
 		if (hasHugeLoopBrTable && (maxLoopSpilledPhis >= 2 || (ir.hasAnyCall && maxLoopPhis >= 6))) ||
-			(hasBigLoopBrTable && (maxLoopSpilledPhis >= 4 || maxLoopPhis >= 20 || (ir.hasAnyCall && maxLoopPhis >= 6))) ||
+			(hasBigLoopBrTable && (maxLoopSpilledPhis >= 4 || maxLoopPhis >= 16 || (ir.hasAnyCall && maxLoopPhis >= 4))) ||
 			maxInnerBlockSpills > 24 ||
 			(ir.hasAnyCall && totalInnerLoopSpills > 64) ||
 			(!ir.hasAnyLoop && ir.hasAnyCall && ir.numSpillGP+ir.numSpillFP > 8) {
