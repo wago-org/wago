@@ -61,6 +61,7 @@ type irBuilder struct {
 	classifier     wasm.ModuleInstructionClassifier
 	inlineTargets  inlineTargetTable
 	allowInline    bool
+	inHotCaller    bool
 	calleeClobbers []calleeClobberSummary
 	immutableTable immutableTableHint
 	importedFuncs  int
@@ -303,6 +304,7 @@ func buildRailIR(
 	body []byte,
 	inlineTargets inlineTargetTable,
 	allowInline bool,
+	inHotCaller bool,
 	calleeClobbers []calleeClobberSummary,
 	immutableTable immutableTableHint,
 ) (*irFunc, error) {
@@ -334,6 +336,7 @@ func buildRailIR(
 		classifier:     wasm.NewModuleInstructionClassifier(m, true),
 		inlineTargets:  inlineTargets,
 		allowInline:    allowInline,
+		inHotCaller:    inHotCaller,
 		calleeClobbers: calleeClobbers,
 		immutableTable: immutableTable,
 		importedFuncs:  m.ImportedFuncCount(),
@@ -1181,7 +1184,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 		maxInlineBytes := 160
 		if b.loopDepth >= 2 {
 			maxInlineBytes = 640
-		} else if b.loopDepth > 0 {
+		} else if b.loopDepth > 0 || b.inHotCaller {
 			maxInlineBytes = 512
 		}
 		if !isRec && len(c.BodyBytes) <= maxInlineBytes && b.canInlineAcyclicCallee(c.BodyBytes) {

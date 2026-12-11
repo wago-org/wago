@@ -1638,22 +1638,22 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 		c32 := uint32(bNd.imm64)
 		sc32 := int32(c32)
 		if !signed && c32 >= 2 {
-			magic, shift, add := railcore.MagicU(uint64(c32), 32)
-			if !add && shift < 32 {
-				dividend := e.loadGP(nd.arg0, X0)
-				d := e.destGP(nd, X0)
-				a.MovImm64(X17, magic)
-				a.Umull(X16, dividend, X17)
-				a.LsrImm(X16, X16, uint8(32+shift), false)
-				if wantRem {
-					a.MovImm32(X17, sc32)
-					a.Msub32(d, X16, X17, dividend)
-				} else {
-					a.MovReg32(d, X16)
-				}
-				e.commitGP(nd, d)
-				return
+			// Exact 64-bit wide magic: for all 0 <= n < 2^32 and 2 <= d <= 2^32-1,
+			// UMULH(uint64(n), (^uint64(0)/d)+1) == floor(n / d) in 3 instructions!
+			wideMagic := (^uint64(0) / uint64(c32)) + 1
+			dividend := e.loadGP(nd.arg0, X0)
+			d := e.destGP(nd, X0)
+			a.MovReg32(X16, dividend)
+			a.MovImm64(X17, wideMagic)
+			a.Umulh(X16, X16, X17)
+			if wantRem {
+				a.MovImm32(X17, sc32)
+				a.Msub32(d, X16, X17, dividend)
+			} else {
+				a.MovReg32(d, X16)
 			}
+			e.commitGP(nd, d)
+			return
 		}
 		if signed && (sc32 >= 2 || (sc32 <= -2 && sc32 != -2147483648)) {
 			dividend := e.loadGP(nd.arg0, X0)
@@ -1688,11 +1688,15 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 		}
 	} else if bNd.op == irConstI64 && w && !signed && bNd.imm64 >= 2 {
 		magic, shift, add := railcore.MagicU(bNd.imm64, 64)
-		if !add {
+		if shift < 64 {
 			dividend := e.loadGP(nd.arg0, X0)
 			d := e.destGP(nd, X0)
 			a.MovImm64(X17, magic)
 			a.Umulh(X16, dividend, X17)
+			if add {
+				a.Sub64(X17, dividend, X16)
+				a.AddShiftedReg(X16, X16, X17, a64.RegShiftLSR, 1, false)
+			}
 			if shift > 0 {
 				a.LsrImm(X16, X16, uint8(shift), false)
 			}
@@ -2711,7 +2715,7 @@ func tryCompileRailIR(
 	if sc != nil {
 		calleeClobbers = sc.calleeClobbers
 	}
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), calleeClobbers, immutableTable)
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), hints.flags.has(hintHasInlineLoopCall), calleeClobbers, immutableTable)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -2843,7 +2847,7 @@ func tryCompileRailIR(
 				totalLoopSpills += blkSpills
 			}
 		}
-		if hasHugeLoopBrTable || (hasBigLoopBrTable && maxLoopPhis >= 4) || maxBlockSpills > 24 || (ir.hasAnyCall && totalLoopSpills > 64) {
+		if hasHugeLoopBrTable || (hasBigLoopBrTable && maxLoopPhis >= 4) || maxBlockSpills > 24 || (ir.hasAnyCall && totalLoopSpills > 64) || (!ir.hasAnyLoop && ir.hasAnyCall && ir.numSpillGP+ir.numSpillFP > 8) {
 			return nil, nil, 0, errRailIRFallback
 		}
 	}

@@ -344,7 +344,14 @@ func (f *irFunc) runLICM(guardMode bool) {
 			continue
 		}
 		// Check if loop body has any store, call, or global.set.
-		loopHasStoreOrCall := false
+		type loopStoreInfo struct {
+			base uint16
+			off  uint32
+			sz   uint32
+		}
+		var loopStores [8]loopStoreInfo
+		loopStoreCount := 0
+		loopHasUnknownStore := false
 		loopHasCall := false
 		var loopWrittenGlobals uint64 // bitmask for globals 0..63
 		loopWritesHighGlobal := false
@@ -357,11 +364,18 @@ func (f *irFunc) runLICM(guardMode bool) {
 				}
 				if nd.op == irCall || nd.op == irCallIndirect {
 					loopHasCall = true
-					loopHasStoreOrCall = true
 				} else if nd.op == irStore {
-					loopHasStoreOrCall = true
+					if loopStoreCount < len(loopStores) {
+						loopStores[loopStoreCount] = loopStoreInfo{
+							base: nd.arg0,
+							off:  nd.imm32,
+							sz:   uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask)),
+						}
+						loopStoreCount++
+					} else {
+						loopHasUnknownStore = true
+					}
 				} else if nd.op == irGlobalSet {
-					loopHasStoreOrCall = true
 					if nd.imm32 < 64 {
 						loopWrittenGlobals |= 1 << nd.imm32
 					} else {
@@ -369,6 +383,28 @@ func (f *irFunc) runLICM(guardMode bool) {
 					}
 				}
 			}
+		}
+		loadUnaliased := func(ld *irNode) bool {
+			if loopHasCall || loopHasUnknownStore {
+				return false
+			}
+			if loopStoreCount == 0 {
+				return true
+			}
+			ldStart := uint64(ld.imm32)
+			ldEnd := ldStart + uint64(irMemSizeBytes(ld.sub&^irMemFlagMask))
+			for i := 0; i < loopStoreCount; i++ {
+				st := loopStores[i]
+				if st.base != ld.arg0 {
+					return false
+				}
+				stStart := uint64(st.off)
+				stEnd := stStart + uint64(st.sz)
+				if !(stEnd <= ldStart || ldEnd <= stStart) {
+					return false
+				}
+			}
+			return true
 		}
 		isInvariant := func(v uint16) bool {
 			if v == railIRNoVal {
@@ -402,7 +438,7 @@ func (f *irFunc) runLICM(guardMode bool) {
 						canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1)
 					}
 				}
-			} else if nd.op == irLoad && !loopHasStoreOrCall && !sawEffectOrTrap {
+			} else if nd.op == irLoad && !sawEffectOrTrap && loadUnaliased(nd) {
 				canHoist = isInvariant(nd.arg0)
 			} else if nd.op == irGlobalGet && !loopHasCall {
 				if nd.imm32 < 64 {
