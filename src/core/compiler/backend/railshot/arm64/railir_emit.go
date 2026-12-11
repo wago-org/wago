@@ -2682,11 +2682,11 @@ func tryCompileRailIR(
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
-		isHotAcyclic := !hasLoop && hints.flags.has(hintHasInlineLoopCall) && nLocals >= 10 && len(body) >= 160 && len(body) <= 4096
-		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH) {
+		isHotAcyclic := !hasLoop && hints.flags.has(hintHasInlineLoopCall) && nLocals >= 10 && len(body) >= 160 && len(body) <= 1536
+		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintUsesBulkMem|hintCallsImport) || hints.hasTailTransfer() {
 			return nil, nil, 0, errRailIRFallback
 		}
-		if len(body) < 160 || len(body) > 32768 || nLocals > railIRMaxLocals {
+		if len(body) < 160 || len(body) > 12288 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 		// Keep small/medium call-free kernels on Level 1 where Wago's NEON loop
