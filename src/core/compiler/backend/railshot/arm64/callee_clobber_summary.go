@@ -27,6 +27,7 @@ type calleeClobberSummary struct {
 	fp               regMask
 	writtenGlobals   uint64
 	valid            bool
+	globalsValid     bool
 	writesHighGlobal bool
 }
 
@@ -47,10 +48,10 @@ func isWave0Leaf(h funcHints, isHostAdapter bool) bool {
 // SCC topological waves so callers in wave w > 0 can consume exact transitive
 // GP and FP clobber summaries from callees in strictly earlier waves (< w).
 // Returns nil when only one wave exists or wave summaries are disabled.
-func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bool, inlineTargets inlineTargetTable) (waveGroups [][]int, funcWave []uint32, ownWrittenGlobals []uint64, ownWritesHigh []bool) {
+func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bool, inlineTargets inlineTargetTable) (waveGroups [][]int, funcWave []uint32, initClobbers []calleeClobberSummary) {
 	n := len(m.Code)
 	if !waveClobberSummaryEnabled || n <= 1 {
-		return nil, nil, nil, nil
+		return nil, nil, nil
 	}
 	hasLeaf, hasCaller := false, false
 	for i := 0; i < n; i++ {
@@ -67,13 +68,14 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 		}
 	}
 	if !hasLeaf || !hasCaller {
-		return nil, nil, nil, nil
+		return nil, nil, nil
 	}
 	imported := m.ImportedFuncCount()
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	edges := make([][]int, n)
-	ownWrittenGlobals = make([]uint64, n)
-	ownWritesHigh = make([]bool, n)
+	ownWrittenGlobals := make([]uint64, n)
+	ownWritesHigh := make([]bool, n)
+	scanFailed := make([]bool, n)
 	for i := 0; i < n; i++ {
 		h := allHints[i]
 		needCalls := h.flags.has(hintHasCall) && !h.flags.has(hintHasNonDirectCall|hintCallsImport|hintModuleEH) && !h.hasTailTransfer()
@@ -91,11 +93,13 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 		for r.HasNext() {
 			op, err := r.Byte()
 			if err != nil {
+				scanFailed[i] = true
 				break
 			}
 			if op == 0x10 { // call
 				idx, err := r.U32()
 				if err != nil {
+					scanFailed[i] = true
 					break
 				}
 				if needCalls {
@@ -118,6 +122,7 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 			if op == 0x24 { // global.set
 				g, err := r.U32()
 				if err != nil {
+					scanFailed[i] = true
 					break
 				}
 				if g < 64 {
@@ -128,10 +133,7 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 				continue
 			}
 			if classifier.ClassifyInto(r, op, &imm) != nil {
-				if needGlobals {
-					ownWrittenGlobals[i] = ^uint64(0)
-					ownWritesHigh[i] = true
-				}
+				scanFailed[i] = true
 				break
 			}
 		}
@@ -141,7 +143,40 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 	}
 	waves, numWaves := shared.ComputeSCCWaves(n, edges)
 	if numWaves <= 1 {
-		return nil, nil, nil, nil
+		return nil, nil, nil
+	}
+	// Compute exact transitive writtenGlobals purely from the Wasm call graph
+	// in topological wave order, independent of native instruction scanning.
+	initClobbers = make([]calleeClobberSummary, n)
+	waveLists := make([][]int, numWaves)
+	for i := 0; i < n; i++ {
+		waveLists[waves[i]] = append(waveLists[waves[i]], i)
+	}
+	for w := uint32(0); w < numWaves; w++ {
+		for _, i := range waveLists[w] {
+			h := allHints[i]
+			if scanFailed[i] || h.flags.has(hintHasNonDirectCall|hintCallsImport|hintModuleEH) || h.hasTailTransfer() {
+				continue
+			}
+			wg := ownWrittenGlobals[i]
+			wh := ownWritesHigh[i]
+			ok := true
+			for _, tgt := range edges[i] {
+				if waves[tgt] >= w || !initClobbers[tgt].globalsValid {
+					ok = false
+					break
+				}
+				wg |= initClobbers[tgt].writtenGlobals
+				if initClobbers[tgt].writesHighGlobal {
+					wh = true
+				}
+			}
+			if ok {
+				initClobbers[i].writtenGlobals = wg
+				initClobbers[i].writesHighGlobal = wh
+				initClobbers[i].globalsValid = true
+			}
+		}
 	}
 	// Cap wave count to keep scheduling overhead tiny on pathological chains:
 	// merge waves >= 8 into wave 7 (functions in wave 7 still see waves 0..6!).
@@ -173,17 +208,17 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 		}
 		groups[waves[i]] = append(groups[waves[i]], i)
 	}
-	return groups, waves, ownWrittenGlobals, ownWritesHigh
+	return groups, waves, initClobbers
 }
 
 // recordClobberSummary computes the transitive GP and FP clobber mask for a
 // compiled function i in wave myWave, unioning its own scanned register writes
 // with the verified summaries of all direct internal callees in earlier waves.
-func recordClobberSummary(i int, fnCode []byte, internalOff int, rl []callReloc, h funcHints, ownWG uint64, ownWH bool, calleeClobbers []calleeClobberSummary, myWave uint32, funcWave []uint32) {
-	recordClobberSummaryInto(i, fnCode, internalOff, rl, h, ownWG, ownWH, calleeClobbers, calleeClobbers, myWave, funcWave)
+func recordClobberSummary(i int, fnCode []byte, internalOff int, rl []callReloc, h funcHints, calleeClobbers []calleeClobberSummary, myWave uint32, funcWave []uint32) {
+	recordClobberSummaryInto(i, fnCode, internalOff, rl, h, calleeClobbers, calleeClobbers, myWave, funcWave)
 }
 
-func recordClobberSummaryInto(i int, fnCode []byte, internalOff int, rl []callReloc, h funcHints, ownWG uint64, ownWH bool, readFrom, writeTo []calleeClobberSummary, myWave uint32, funcWave []uint32) {
+func recordClobberSummaryInto(i int, fnCode []byte, internalOff int, rl []callReloc, h funcHints, readFrom, writeTo []calleeClobberSummary, myWave uint32, funcWave []uint32) {
 	if h.flags.has(hintHasNonDirectCall|hintCallsImport|hintModuleEH) || h.hasTailTransfer() || internalOff > len(fnCode) {
 		return
 	}
@@ -191,8 +226,6 @@ func recordClobberSummaryInto(i int, fnCode []byte, internalOff int, rl []callRe
 	if cgp == ^regMask(0) && cfp == ^regMask(0) {
 		return
 	}
-	wg := ownWG
-	wh := ownWH
 	for _, r := range rl {
 		if r.gcObject || r.tail || !r.internal {
 			return
@@ -203,12 +236,12 @@ func recordClobberSummaryInto(i int, fnCode []byte, internalOff int, rl []callRe
 		}
 		cgp |= readFrom[tgt].gp
 		cfp |= readFrom[tgt].fp
-		wg |= readFrom[tgt].writtenGlobals
-		if readFrom[tgt].writesHighGlobal {
-			wh = true
-		}
 	}
-	writeTo[i] = calleeClobberSummary{gp: cgp, fp: cfp, writtenGlobals: wg, valid: true, writesHighGlobal: wh}
+	cur := readFrom[i]
+	cur.gp = cgp
+	cur.fp = cfp
+	cur.valid = true
+	writeTo[i] = cur
 }
 
 // arm64ScanClobbers scans an emitted AArch64 function body [internalOff:] and

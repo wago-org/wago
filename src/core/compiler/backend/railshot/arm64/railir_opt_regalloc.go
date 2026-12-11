@@ -347,7 +347,12 @@ func (f *irFunc) irKnownLZ32(v uint16) int {
 
 func (f *irFunc) runLICM(guardMode bool, calleeClobbers []calleeClobberSummary) {
 	// Map block ID -> RPO index for dominance/preheader checks.
-	rpoIdx := make([]int, len(f.blocks))
+	if cap(f.raRPOIdx) < len(f.blocks) {
+		f.raRPOIdx = make([]int, len(f.blocks))
+	} else {
+		f.raRPOIdx = f.raRPOIdx[:len(f.blocks)]
+	}
+	rpoIdx := f.raRPOIdx
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
@@ -493,7 +498,7 @@ func (f *irFunc) runLICM(guardMode bool, calleeClobbers []calleeClobberSummary) 
 				if nd.op == irCall {
 					loopHasCall = true
 					tgt := int(nd.imm32)
-					if tgt >= 0 && tgt < len(calleeClobbers) && calleeClobbers[tgt].valid {
+					if tgt >= 0 && tgt < len(calleeClobbers) && calleeClobbers[tgt].globalsValid {
 						loopWrittenGlobals |= calleeClobbers[tgt].writtenGlobals
 						if calleeClobbers[tgt].writesHighGlobal {
 							loopWritesHighGlobal = true
@@ -927,7 +932,12 @@ func (f *irFunc) splitCallFreeLoopExits() {
 	if !f.hasAnyCall {
 		return
 	}
-	rpoIdx := make([]int, len(f.blocks))
+	if cap(f.raRPOIdx) < len(f.blocks) {
+		f.raRPOIdx = make([]int, len(f.blocks))
+	} else {
+		f.raRPOIdx = f.raRPOIdx[:len(f.blocks)]
+	}
+	rpoIdx := f.raRPOIdx
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
@@ -1832,6 +1842,30 @@ func (f *irFunc) markPreRegAllocFusions() {
 	}
 
 	// Track per-block call epoch so we never stretch a fusion across an intervening call.
+	isU32Widen := func(v uint16, reqUses uint16) bool {
+		if v == railIRNoVal || int(v) >= n || useCount[v] != reqUses || f.fused[v] {
+			return false
+		}
+		wn := &f.nodes[v]
+		if wn.dead || hasFusedInput(wn) || wn.arg0 == railIRNoVal || f.nodes[wn.arg0].op.isConst() {
+			return false
+		}
+		if wn.op == irI64ExtendI32U {
+			return true
+		}
+		if wn.op == irI64And && wn.arg1 != railIRNoVal && f.nodes[wn.arg1].op == irConstI64 && f.nodes[wn.arg1].imm64 == 0xFFFFFFFF {
+			return true
+		}
+		return false
+	}
+	isS32Widen := func(v uint16, reqUses uint16) bool {
+		if v == railIRNoVal || int(v) >= n || useCount[v] != reqUses || f.fused[v] {
+			return false
+		}
+		wn := &f.nodes[v]
+		return !wn.dead && wn.op == irI64ExtendI32S && !hasFusedInput(wn) && wn.arg0 != railIRNoVal && !f.nodes[wn.arg0].op.isConst()
+	}
+
 	if cap(f.raDefEpoch) < n {
 		f.raDefEpoch = make([]uint16, n)
 	} else {
@@ -1882,6 +1916,20 @@ func (f *irFunc) markPreRegAllocFusions() {
 				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isConstShift(nd.arg1, true) {
 					f.fused[nd.arg1] = true
 				}
+			case irI64Mul:
+				if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal &&
+					f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch &&
+					f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch {
+					if nd.arg0 == nd.arg1 {
+						if isU32Widen(nd.arg0, 2) || isS32Widen(nd.arg0, 2) {
+							f.fused[nd.arg0] = true
+						}
+					} else if (isU32Widen(nd.arg0, 1) && isU32Widen(nd.arg1, 1)) ||
+						(isS32Widen(nd.arg0, 1) && isS32Widen(nd.arg1, 1)) {
+						f.fused[nd.arg0] = true
+						f.fused[nd.arg1] = true
+					}
+				}
 			}
 		}
 		if b.term == irTermBranch && b.termCond != railIRNoVal && int(b.termCond) < n && !f.fused[b.termCond] {
@@ -1896,7 +1944,12 @@ func (f *irFunc) markPreRegAllocFusions() {
 
 func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []calleeClobberSummary, calleeSavedABI bool) error {
 	// 1. Assign linear program positions in RPO order.
-	rpoIdx := make([]int, len(f.blocks))
+	if cap(f.raRPOIdx) < len(f.blocks) {
+		f.raRPOIdx = make([]int, len(f.blocks))
+	} else {
+		f.raRPOIdx = f.raRPOIdx[:len(f.blocks)]
+	}
+	rpoIdx := f.raRPOIdx
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}

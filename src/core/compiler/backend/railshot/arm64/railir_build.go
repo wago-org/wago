@@ -54,6 +54,34 @@ type irGVNEntry struct {
 	val   uint16
 }
 
+type irMemCacheEntry struct {
+	addr  uint16
+	val   uint16
+	off   uint32
+	sub   uint8
+	typ   machineType
+	width uint8
+}
+
+func irMemSubWidth(sub uint8) uint8 {
+	switch sub &^ irMemFlagMask {
+	case irMemI8S, irMemI8U:
+		return 1
+	case irMemI16S, irMemI16U:
+		return 2
+	case irMemI64, irMemF64:
+		return 8
+	default:
+		return 4
+	}
+}
+
+type irGlobalCacheEntry struct {
+	idx uint32
+	val uint16
+	typ machineType
+}
+
 type irBuilder struct {
 	fn             *irFunc
 	m              *wasm.Module
@@ -80,6 +108,113 @@ type irBuilder struct {
 	gvn            [256]irGVNEntry
 	gvnUndo        []irGVNUndo
 	defPool        []uint16 // flat backing pool for frame def snapshots
+	memCache       [8]irMemCacheEntry
+	memCacheBlk    uint16
+	memCacheLen    uint8
+	globalCache    [16]irGlobalCacheEntry
+	globalCacheBlk uint16
+	globalCacheLen uint8
+}
+
+func (b *irBuilder) globalCacheLookup(idx uint32, typ machineType) (uint16, bool) {
+	if b.globalCacheBlk != b.curBlk {
+		return 0, false
+	}
+	for i := int(b.globalCacheLen) - 1; i >= 0; i-- {
+		e := &b.globalCache[i]
+		if e.idx == idx && e.typ == typ {
+			return e.val, true
+		}
+	}
+	return 0, false
+}
+
+func (b *irBuilder) globalCacheSet(idx uint32, val uint16, typ machineType) {
+	if b.globalCacheBlk != b.curBlk {
+		b.globalCacheBlk = b.curBlk
+		b.globalCacheLen = 0
+	}
+	for i := 0; i < int(b.globalCacheLen); i++ {
+		if b.globalCache[i].idx == idx {
+			b.globalCache[i] = irGlobalCacheEntry{idx: idx, val: val, typ: typ}
+			return
+		}
+	}
+	if int(b.globalCacheLen) < len(b.globalCache) {
+		b.globalCache[b.globalCacheLen] = irGlobalCacheEntry{idx: idx, val: val, typ: typ}
+		b.globalCacheLen++
+		return
+	}
+	copy(b.globalCache[:len(b.globalCache)-1], b.globalCache[1:])
+	b.globalCache[len(b.globalCache)-1] = irGlobalCacheEntry{idx: idx, val: val, typ: typ}
+}
+
+func (b *irBuilder) memRangesDisjoint(addr1 uint16, off1 uint32, w1 uint8, addr2 uint16, off2 uint32, w2 uint8) bool {
+	if addr1 == addr2 {
+		s1, e1 := uint64(off1), uint64(off1)+uint64(w1)
+		s2, e2 := uint64(off2), uint64(off2)+uint64(w2)
+		return e1 <= s2 || e2 <= s1
+	}
+	n1 := &b.fn.nodes[addr1]
+	n2 := &b.fn.nodes[addr2]
+	if n1.op == irConstI32 && n2.op == irConstI32 {
+		s1 := uint64(n1.imm32) + uint64(off1)
+		e1 := s1 + uint64(w1)
+		s2 := uint64(n2.imm32) + uint64(off2)
+		e2 := s2 + uint64(w2)
+		return e1 <= s2 || e2 <= s1
+	}
+	return false
+}
+
+func (b *irBuilder) memCacheLookup(addr uint16, off uint32, sub uint8, typ machineType) (uint16, bool) {
+	if b.memCacheBlk != b.curBlk {
+		return 0, false
+	}
+	for i := int(b.memCacheLen) - 1; i >= 0; i-- {
+		e := &b.memCache[i]
+		if e.addr == addr && e.off == off && e.sub == sub && e.typ == typ {
+			return e.val, true
+		}
+	}
+	return 0, false
+}
+
+func (b *irBuilder) memCacheInsert(entry irMemCacheEntry) {
+	if b.memCacheBlk != b.curBlk {
+		b.memCacheBlk = b.curBlk
+		b.memCacheLen = 0
+	}
+	for i := 0; i < int(b.memCacheLen); i++ {
+		e := &b.memCache[i]
+		if e.addr == entry.addr && e.off == entry.off && e.sub == entry.sub && e.typ == entry.typ {
+			*e = entry
+			return
+		}
+	}
+	if int(b.memCacheLen) < len(b.memCache) {
+		b.memCache[b.memCacheLen] = entry
+		b.memCacheLen++
+		return
+	}
+	copy(b.memCache[:len(b.memCache)-1], b.memCache[1:])
+	b.memCache[len(b.memCache)-1] = entry
+}
+
+func (b *irBuilder) memCacheKillOverlapping(addr uint16, off uint32, w uint8) {
+	if b.memCacheBlk != b.curBlk {
+		b.memCacheLen = 0
+		return
+	}
+	out := 0
+	for i := 0; i < int(b.memCacheLen); i++ {
+		e := b.memCache[i]
+		if b.memRangesDisjoint(e.addr, e.off, e.width, addr, off, w) {
+			b.memCache[out] = e
+			out++
+		}
+	}
+	b.memCacheLen = uint8(out)
 }
 
 func (b *irBuilder) gvnSet(idx uint8, entry irGVNEntry) {
@@ -800,6 +935,10 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if mt != mtI32 && mt != mtI64 && mt != mtF32 && mt != mtF64 {
 				return errRailIRFallback
 			}
+			if hit, ok := b.globalCacheLookup(g, mt); ok {
+				b.pushVal(hit)
+				break
+			}
 			var sub uint8
 			if !gt.Mutable {
 				sub = 1 // immutable global: never invalidated by calls or global.set
@@ -808,6 +947,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if err != nil {
 				return err
 			}
+			b.globalCacheSet(g, id, mt)
 			b.pushVal(id)
 
 		case 0x24: // global.set
@@ -823,6 +963,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if _, err := b.addNode(irNode{op: irGlobalSet, typ: mtNone, arg0: v, imm32: g}); err != nil {
 				return err
 			}
+			b.globalCacheSet(g, v, b.fn.nodes[v].typ)
 			if gt, ok := b.globalType(g); ok {
 				mt := mtOf(wasm.GlobalValueType(gt))
 				if mt == mtI32 || mt == mtI64 || mt == mtF32 || mt == mtF64 {
@@ -1353,7 +1494,9 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	b.fn.extraArgs = append(b.fn.extraArgs, b.valStack[len(b.valStack)-p:]...)
 	b.valStack = b.valStack[:len(b.valStack)-p]
 	b.memEpoch++
+	b.memCacheLen = 0
 	b.globalEpoch++
+	b.globalCacheLen = 0
 	b.fn.hasAnyCall = true
 	resT := mtNone
 	if len(ft.Results) == 1 {
@@ -1409,7 +1552,9 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 	b.fn.extraArgs = append(b.fn.extraArgs, idxVal)
 	b.valStack = b.valStack[:len(b.valStack)-p]
 	b.memEpoch++
+	b.memCacheLen = 0
 	b.globalEpoch++
+	b.globalCacheLen = 0
 	b.fn.hasAnyCall = true
 	resT := mtNone
 	if len(ft.Results) == 1 {
@@ -1477,10 +1622,17 @@ func (b *irBuilder) lowerLoad(r *wasm.Reader, op byte) error {
 	default:
 		return errRailIRFallback
 	}
+	if hit, ok := b.memCacheLookup(addr, off, sub, mt); ok {
+		b.pushVal(hit)
+		return nil
+	}
 	id, err := b.addGVNNode(irNode{op: irLoad, typ: mt, sub: sub, arg0: addr, imm32: off}, true)
 	if err != nil {
 		return err
 	}
+	b.memCacheInsert(irMemCacheEntry{
+		addr: addr, val: id, off: off, sub: sub, typ: mt, width: irMemSubWidth(sub),
+	})
 	b.pushVal(id)
 	return nil
 }
@@ -1522,6 +1674,7 @@ func (b *irBuilder) lowerStore(r *wasm.Reader, op byte) error {
 		return errRailIRFallback
 	}
 	b.memEpoch++
+	b.memCacheKillOverlapping(addr, off, irMemSubWidth(sub))
 	_, err = b.addNode(irNode{op: irStore, typ: mtNone, sub: sub, arg0: addr, arg1: val, imm32: off})
 	if err != nil {
 		return err
@@ -1541,6 +1694,9 @@ func (b *irBuilder) lowerStore(r *wasm.Reader, op byte) error {
 		case 0x39:
 			loadTyp = mtF64
 		}
+		b.memCacheInsert(irMemCacheEntry{
+			addr: addr, val: val, off: off, sub: sub, typ: loadTyp, width: irMemSubWidth(sub),
+		})
 		h := uint32(irLoad)*31 ^ uint32(addr)*131 ^ uint32(0)*977 ^ off*17 ^ uint32(sub)*7 ^ b.memEpoch*13
 		b.gvnSet(uint8(h&255), irGVNEntry{
 			block: b.curBlk, epoch: b.memEpoch, op: irLoad, typ: loadTyp, sub: sub,
@@ -1603,6 +1759,7 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 				return err
 			}
 			b.memEpoch++
+			b.memCacheLen = 0
 			return nil
 		}
 		if sub == 11 { // memory.fill
@@ -1626,6 +1783,7 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 				return err
 			}
 			b.memEpoch++
+			b.memCacheLen = 0
 			return nil
 		}
 		return errRailIRFallback

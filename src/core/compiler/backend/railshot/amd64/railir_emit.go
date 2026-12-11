@@ -2890,10 +2890,16 @@ func tryCompileRailIR(
 
 	// Self-measuring Switchyard quality gate on amd64.
 	if !forceAll {
+		maxLoopDepth := uint8(0)
+		for _, bid := range ir.rpo {
+			if d := ir.blocks[bid].loopDepth; d > maxLoopDepth {
+				maxLoopDepth = d
+			}
+		}
 		hasBigLoopBrTable := false
 		maxLoopPhis := 0
-		maxBlockSpills := 0
-		totalLoopSpills := 0
+		maxInnerBlockSpills := 0
+		totalInnerLoopSpills := 0
 		for _, bid := range ir.rpo {
 			b := &ir.blocks[bid]
 			if b.loopDepth > 0 {
@@ -2921,13 +2927,15 @@ func tryCompileRailIR(
 						blkSpills++
 					}
 				}
-				if blkSpills > maxBlockSpills {
-					maxBlockSpills = blkSpills
+				if b.loopDepth == maxLoopDepth {
+					if blkSpills > maxInnerBlockSpills {
+						maxInnerBlockSpills = blkSpills
+					}
+					totalInnerLoopSpills += blkSpills
 				}
-				totalLoopSpills += blkSpills
 			}
 		}
-		if (hasBigLoopBrTable && (maxLoopPhis >= 12 || (ir.hasAnyCall && maxLoopPhis >= 4))) || maxBlockSpills > 24 || (ir.hasAnyCall && (totalLoopSpills > 64 || ir.numSpillFP > 12)) {
+		if (hasBigLoopBrTable && (maxLoopPhis >= 12 || (ir.hasAnyCall && maxLoopPhis >= 4))) || maxInnerBlockSpills > 24 || (ir.hasAnyCall && (totalInnerLoopSpills > 64 || ir.numSpillFP > 12)) {
 			return nil, nil, 0, errRailIRFallback
 		}
 	}

@@ -1034,6 +1034,20 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.commitGP(nd, d)
 
 	case irI64Mul:
+		if int(nd.arg0) < len(e.fused) && int(nd.arg1) < len(e.fused) && e.fused[nd.arg0] && e.fused[nd.arg1] {
+			n0 := &e.ir.nodes[nd.arg0]
+			n1 := &e.ir.nodes[nd.arg1]
+			r0 := e.loadGP(n0.arg0, X0)
+			r1 := e.loadGP(n1.arg0, X1)
+			d := e.destGP(nd, X0)
+			if n0.op == irI64ExtendI32S {
+				a.Smull(d, r0, r1)
+			} else {
+				a.Umull(d, r0, r1)
+			}
+			e.commitGP(nd, d)
+			return
+		}
 		r0 := e.loadGP(nd.arg0, X0)
 		d := e.destGP(nd, X0)
 		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI64 {
@@ -3367,11 +3381,18 @@ func tryCompileRailIR(
 	// 2) Avoid emitting huge functions where global linear scan spills many
 	//    loop-hot values (Level 1's per-loop lease keeps inner loops in regs).
 	if !forceAll {
+		maxLoopDepth := uint8(0)
+		for _, bid := range ir.rpo {
+			if d := ir.blocks[bid].loopDepth; d > maxLoopDepth {
+				maxLoopDepth = d
+			}
+		}
 		hasBigLoopBrTable := false
 		hasHugeLoopBrTable := false
 		maxLoopPhis := 0
-		maxBlockSpills := 0
-		totalLoopSpills := 0
+		maxLoopSpilledPhis := 0
+		maxInnerBlockSpills := 0
+		totalInnerLoopSpills := 0
 		for _, bid := range ir.rpo {
 			b := &ir.blocks[bid]
 			if b.loopDepth > 0 {
@@ -3386,16 +3407,21 @@ func tryCompileRailIR(
 				}
 				if b.isLoopHdr {
 					livePhis := 0
+					spilledPhis := 0
 					for _, pnid := range b.phis {
 						if !ir.nodes[pnid].dead {
 							livePhis++
 							if ir.nodes[pnid].physReg == regNone {
 								blkSpills++
+								spilledPhis++
 							}
 						}
 					}
 					if livePhis > maxLoopPhis {
 						maxLoopPhis = livePhis
+					}
+					if spilledPhis > maxLoopSpilledPhis {
+						maxLoopSpilledPhis = spilledPhis
 					}
 				}
 				for _, nid := range b.nodes {
@@ -3404,13 +3430,19 @@ func tryCompileRailIR(
 						blkSpills++
 					}
 				}
-				if blkSpills > maxBlockSpills {
-					maxBlockSpills = blkSpills
+				if b.loopDepth == maxLoopDepth {
+					if blkSpills > maxInnerBlockSpills {
+						maxInnerBlockSpills = blkSpills
+					}
+					totalInnerLoopSpills += blkSpills
 				}
-				totalLoopSpills += blkSpills
 			}
 		}
-		if hasHugeLoopBrTable || (hasBigLoopBrTable && (maxLoopPhis >= 16 || (ir.hasAnyCall && maxLoopPhis >= 4))) || maxBlockSpills > 24 || (ir.hasAnyCall && totalLoopSpills > 64) || (!ir.hasAnyLoop && ir.hasAnyCall && ir.numSpillGP+ir.numSpillFP > 8) {
+		if (hasHugeLoopBrTable && (maxLoopSpilledPhis >= 2 || (ir.hasAnyCall && maxLoopPhis >= 6))) ||
+			(hasBigLoopBrTable && (maxLoopSpilledPhis >= 4 || maxLoopPhis >= 20 || (ir.hasAnyCall && maxLoopPhis >= 6))) ||
+			maxInnerBlockSpills > 24 ||
+			(ir.hasAnyCall && totalInnerLoopSpills > 64) ||
+			(!ir.hasAnyLoop && ir.hasAnyCall && ir.numSpillGP+ir.numSpillFP > 8) {
 			return nil, nil, 0, errRailIRFallback
 		}
 	}

@@ -304,7 +304,12 @@ func (f *irFunc) runDCE() {
 
 func (f *irFunc) runLICM(guardMode bool) {
 	// Map block ID -> RPO index for dominance/preheader checks.
-	rpoIdx := make([]int, len(f.blocks))
+	if cap(f.raRPOIdx) < len(f.blocks) {
+		f.raRPOIdx = make([]int, len(f.blocks))
+	} else {
+		f.raRPOIdx = f.raRPOIdx[:len(f.blocks)]
+	}
+	rpoIdx := f.raRPOIdx
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
@@ -762,7 +767,12 @@ func (f *irFunc) splitCallFreeLoopExits() {
 	if !f.hasAnyCall {
 		return
 	}
-	rpoIdx := make([]int, len(f.blocks))
+	if cap(f.raRPOIdx) < len(f.blocks) {
+		f.raRPOIdx = make([]int, len(f.blocks))
+	} else {
+		f.raRPOIdx = f.raRPOIdx[:len(f.blocks)]
+	}
+	rpoIdx := f.raRPOIdx
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
@@ -1687,7 +1697,12 @@ func (f *irFunc) markPreRegAllocFusions() {
 
 func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []irCalleeClobber, calleeSavedABI bool) error {
 	// 1. Assign linear program positions in RPO order.
-	rpoIdx := make([]int, len(f.blocks))
+	if cap(f.raRPOIdx) < len(f.blocks) {
+		f.raRPOIdx = make([]int, len(f.blocks))
+	} else {
+		f.raRPOIdx = f.raRPOIdx[:len(f.blocks)]
+	}
+	rpoIdx := f.raRPOIdx
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
