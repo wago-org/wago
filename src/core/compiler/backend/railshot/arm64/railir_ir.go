@@ -397,6 +397,8 @@ type irFunc struct {
 	raCurLive    []uint64
 	raCSByNode   []int32
 	raVisitedBlk []bool
+	raValToCross []uint16
+	raCrossToVal []uint16
 	fused        []bool
 }
 
@@ -459,7 +461,7 @@ func acquireIRFunc() *irFunc {
 }
 
 func releaseIRFunc(f *irFunc) {
-	if cap(f.nodes) <= 8192 {
+	if cap(f.nodes) <= 16384 {
 		railIRScratchPool.Put(f)
 	}
 }

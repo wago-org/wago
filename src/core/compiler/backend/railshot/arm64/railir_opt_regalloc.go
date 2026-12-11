@@ -2566,11 +2566,127 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		pos += 2
 	}
 
-	// 2. Exact backward dataflow liveness over RPO blocks -> conservative live intervals [start, end].
+	// 2. Exact backward dataflow liveness over RPO blocks using CrossID-compressed
+	// bitsets (only values used outside their defining block or as Phi inputs
+	// participate in inter-block dataflow, shrinking bitsets by ~10x).
 	nNodes := len(f.nodes)
 	nBlocks := len(f.blocks)
 	words := (nNodes + 63) / 64
-	bsLen := nBlocks * words
+	if cap(f.raValToCross) < nNodes {
+		f.raValToCross = make([]uint16, nNodes)
+	} else {
+		f.raValToCross = f.raValToCross[:nNodes]
+	}
+	valToCross := f.raValToCross
+	for i := range valToCross {
+		valToCross[i] = railIRNoVal
+	}
+	crossToVal := f.raCrossToVal[:0]
+	addCross := func(v uint16) uint16 {
+		if v == railIRNoVal || int(v) >= nNodes {
+			return railIRNoVal
+		}
+		if c := valToCross[v]; c != railIRNoVal {
+			return c
+		}
+		nd := &f.nodes[v]
+		if nd.dead || !nd.op.hasResult() || (nd.op.isConst() && nd.remat) || rpoIdx[nd.block] < 0 {
+			return railIRNoVal
+		}
+		c := uint16(len(crossToVal))
+		valToCross[v] = c
+		crossToVal = append(crossToVal, v)
+		return c
+	}
+	var scanCrossUse func(bid uint16, v uint16)
+	scanCrossUse = func(bid uint16, v uint16) {
+		if v == railIRNoVal || int(v) >= nNodes {
+			return
+		}
+		if int(v) < len(f.fused) && f.fused[v] {
+			fn := &f.nodes[v]
+			scanCrossUse(bid, fn.arg0)
+			if fn.arg1 != railIRNoVal && fn.op != irI32Eqz && fn.op != irI64Eqz {
+				scanCrossUse(bid, fn.arg1)
+			}
+			return
+		}
+		if f.nodes[v].block != bid {
+			addCross(v)
+		}
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		for _, nid := range b.phis {
+			if f.nodes[nid].dead {
+				continue
+			}
+			p := &f.phis[f.nodes[nid].arg0]
+			for i := uint16(0); i < p.inCount; i++ {
+				inp := f.phiInputs[p.inStart+uint32(i)]
+				if inp.pred != railIRNoBlock && rpoIdx[inp.pred] >= 0 {
+					addCross(inp.val)
+				}
+			}
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() || (int(nid) < len(f.fused) && f.fused[nid]) {
+				continue
+			}
+			switch nd.op {
+			case irCall, irCallIndirect:
+				for i := uint16(0); i < nd.arg1; i++ {
+					scanCrossUse(bid, f.extraArgs[nd.arg0+i])
+				}
+			case irSelect, irMemCopy, irMemFill:
+				scanCrossUse(bid, nd.arg0)
+				scanCrossUse(bid, nd.arg1)
+				scanCrossUse(bid, nd.arg2)
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+			case irLoad:
+				scanCrossUse(bid, nd.arg0)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					scanCrossUse(bid, nd.arg2)
+				}
+			case irStore:
+				scanCrossUse(bid, nd.arg0)
+				scanCrossUse(bid, nd.arg1)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					scanCrossUse(bid, nd.arg2)
+				}
+			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+				irI64Clz, irI64Ctz, irI64Popcnt,
+				irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
+				irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
+				irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+				irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+				irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+				irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
+				irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+				irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
+				irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
+				irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
+				irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64:
+				scanCrossUse(bid, nd.arg0)
+			default:
+				scanCrossUse(bid, nd.arg0)
+				if nd.arg1 != railIRNoVal {
+					scanCrossUse(bid, nd.arg1)
+				}
+			}
+		}
+		if b.termCond != railIRNoVal {
+			scanCrossUse(bid, b.termCond)
+		}
+	}
+	f.raCrossToVal = crossToVal
+	nCross := len(crossToVal)
+	crossWords := (nCross + 63) / 64
+	if crossWords == 0 {
+		crossWords = 1
+	}
+	bsLen := nBlocks * crossWords
 	allocU64 := func(buf *[]uint64, n int) []uint64 {
 		if cap(*buf) < n {
 			*buf = make([]uint64, n)
@@ -2582,21 +2698,21 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	}
 	liveIn := allocU64(&f.raLiveIn, bsLen)
 	liveOut := allocU64(&f.raLiveOut, bsLen)
-	// Per-block gen (use-before-def) and kill (defs in block) sets.
 	blkUse := allocU64(&f.raUse, bsLen)
 	blkDef := allocU64(&f.raDef, bsLen)
-	setBit := func(arr []uint64, bid uint16, v uint16) {
+	for c, v := range crossToVal {
+		db := f.nodes[v].block
+		blkDef[int(db)*crossWords+c/64] |= 1 << (uint(c) & 63)
+	}
+	setCrossBit := func(arr []uint64, bid uint16, v uint16) {
 		if v == railIRNoVal || int(v) >= nNodes {
 			return
 		}
-		nd := &f.nodes[v]
-		if nd.dead || !nd.op.hasResult() || (nd.op.isConst() && nd.remat) || rpoIdx[nd.block] < 0 {
+		c := valToCross[v]
+		if c == railIRNoVal {
 			return
 		}
-		arr[int(bid)*words+int(v)/64] |= 1 << (v & 63)
-	}
-	testBit := func(arr []uint64, bid uint16, v uint16) bool {
-		return arr[int(bid)*words+int(v)/64]&(1<<(v&63)) != 0
+		arr[int(bid)*crossWords+int(c)/64] |= 1 << (c & 63)
 	}
 	var markUse func(bid uint16, v uint16)
 	markUse = func(bid uint16, v uint16) {
@@ -2611,18 +2727,13 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 			return
 		}
-		if !testBit(blkDef, bid, v) {
-			setBit(blkUse, bid, v)
+		if f.nodes[v].block != bid {
+			setCrossBit(blkUse, bid, v)
 		}
 	}
 
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
-		for _, nid := range b.phis {
-			if !f.nodes[nid].dead {
-				setBit(blkDef, bid, nid)
-			}
-		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
 			if nd.dead || nd.op.isConst() || (int(nid) < len(f.fused) && f.fused[nid]) {
@@ -2669,9 +2780,6 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					markUse(bid, nd.arg1)
 				}
 			}
-			if nd.op.hasResult() {
-				setBit(blkDef, bid, nid)
-			}
 		}
 		if b.termCond != railIRNoVal {
 			markUse(bid, b.termCond)
@@ -2689,7 +2797,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			for i := uint16(0); i < p.inCount; i++ {
 				inp := f.phiInputs[p.inStart+uint32(i)]
 				if inp.pred != railIRNoBlock && rpoIdx[inp.pred] >= 0 {
-					setBit(liveOut, inp.pred, inp.val)
+					setCrossBit(liveOut, inp.pred, inp.val)
 				}
 			}
 		}
@@ -2701,13 +2809,13 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		for ri := len(f.rpo) - 1; ri >= 0; ri-- {
 			bid := f.rpo[ri]
 			b := &f.blocks[bid]
-			bo := int(bid) * words
+			bo := int(bid) * crossWords
 			addSucc := func(succ uint16) {
 				if succ == railIRNoBlock || rpoIdx[succ] < 0 {
 					return
 				}
-				so := int(succ) * words
-				for w := 0; w < words; w++ {
+				so := int(succ) * crossWords
+				for w := 0; w < crossWords; w++ {
 					nv := liveOut[bo+w] | liveIn[so+w]
 					if nv != liveOut[bo+w] {
 						liveOut[bo+w] = nv
@@ -2727,7 +2835,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					addSucc(f.tableTargets[b.tableStart+k])
 				}
 			}
-			for w := 0; w < words; w++ {
+			for w := 0; w < crossWords; w++ {
 				inW := blkUse[bo+w] | (liveOut[bo+w] &^ blkDef[bo+w])
 				if inW != liveIn[bo+w] {
 					liveIn[bo+w] = inW
@@ -2794,15 +2902,15 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
-		bo := int(bid) * words
+		bo := int(bid) * crossWords
 		// Any value in liveOut[b] is live through b.endPos; any value in liveIn[b] is live at b.startPos.
-		for w := 0; w < words; w++ {
+		for w := 0; w < crossWords; w++ {
 			for m := liveOut[bo+w]; m != 0; m &= m - 1 {
-				v := uint16(w*64 + bits.TrailingZeros64(m))
+				v := crossToVal[w*64+bits.TrailingZeros64(m)]
 				extend(v, b.endPos)
 			}
 			for m := liveIn[bo+w]; m != 0; m &= m - 1 {
-				v := uint16(w*64 + bits.TrailingZeros64(m))
+				v := crossToVal[w*64+bits.TrailingZeros64(m)]
 				extendStart(v, b.startPos)
 				extend(v, b.startPos)
 			}
@@ -3089,7 +3197,14 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 			visitedBlk[bid] = true
 			b := &f.blocks[bid]
-			copy(curLive, liveOut[int(bid)*words:int(bid)*words+words])
+			clear(curLive)
+			bo := int(bid) * crossWords
+			for w := 0; w < crossWords; w++ {
+				for m := liveOut[bo+w]; m != 0; m &= m - 1 {
+					v := crossToVal[w*64+bits.TrailingZeros64(m)]
+					curLive[int(v)>>6] |= 1 << (v & 63)
+				}
+			}
 			if b.termCond != railIRNoVal {
 				setCur(b.termCond)
 			}
@@ -3394,7 +3509,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						// before iv.start (e.g. i_next = phi_i + 1) and tgt is not live-out of
 						// iv's block. Reuse tgt's register directly!
 						ivBlk := f.nodes[iv.val].block
-						if (liveOut[int(ivBlk)*words+int(tgt>>6)] & (uint64(1) << (tgt & 63))) == 0 {
+						tgtC := valToCross[tgt]
+						if tgtC == railIRNoVal || (liveOut[int(ivBlk)*crossWords+int(tgtC>>6)]&(uint64(1)<<(tgtC&63))) == 0 {
 							for ai := range active {
 								if active[ai].val == tgt && active[ai].reg == hr {
 									f.nodes[iv.val].physReg = hr
@@ -3426,8 +3542,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						// MOVs and avoids consuming an extra register.
 						ivBlk := f.nodes[iv.val].block
 						blk := &f.blocks[ivBlk]
+						tgtC := valToCross[tgt]
 						if iv.start >= blk.startPos && iv.end <= blk.endPos &&
-							(liveOut[int(ivBlk)*words+int(tgt>>6)]&(uint64(1)<<(tgt&63))) == 0 &&
+							(tgtC == railIRNoVal || (liveOut[int(ivBlk)*crossWords+int(tgtC>>6)]&(uint64(1)<<(tgtC&63))) == 0) &&
 							!usedAfterInBlock(ivBlk, iv.start, tgt) {
 							for ai := range active {
 								if active[ai].val == tgt && active[ai].reg == hr && active[ai].end >= iv.end && active[ai].pinnedUntil <= iv.start {
@@ -3784,25 +3901,29 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// linear scan assigns v != p.physReg because p is live across the loop. If
 	// p.physReg is dead after v in b and not needed by any other Phi/successor,
 	// retarget v.physReg = p.physReg directly to eliminate the edge MOV.
-	f.coalesceEdgePhiDefs(liveIn, words, rpoIdx)
+	f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx)
 
 	// Post-regalloc loop-invariant spill promotion: if a globally spilled value
 	// (e.g. evicted by a call or high-pressure block elsewhere) is used inside a
 	// loop that has unused registers across the entire loop, hoist a single reload
 	// onto the loop entry edge(s) via a self-looping header Phi.
 	if f.hasAnyLoop {
-		f.promoteSpilledLoopValues(liveIn, liveOut, words, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
+		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 	}
 	return nil
 }
 
-func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
+func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []uint16, words int, rpoIdx []int) {
 	nNodes := len(f.nodes)
 	testLiveIn := func(bid, v uint16) bool {
 		if bid == railIRNoBlock || rpoIdx[bid] < 0 || v == railIRNoVal || int(v) >= nNodes {
 			return false
 		}
-		return liveIn[int(bid)*words+int(v)/64]&(1<<(v&63)) != 0
+		c := valToCross[v]
+		if c == railIRNoVal {
+			return false
+		}
+		return liveIn[int(bid)*words+int(c)/64]&(1<<(c&63)) != 0
 	}
 	// Collect regs live-in to a block (excluding its own Phis, which are defined at startPos).
 	liveInRegs := func(bid uint16) (gp, fp regMask) {
@@ -3812,7 +3933,7 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
 		bo := int(bid) * words
 		for w := 0; w < words; w++ {
 			for m := liveIn[bo+w]; m != 0; m &= m - 1 {
-				v := w*64 + bits.TrailingZeros64(m)
+				v := int(crossToVal[w*64+bits.TrailingZeros64(m)])
 				if v >= nNodes {
 					continue
 				}
@@ -4055,7 +4176,7 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
 }
 
 func (f *irFunc) promoteSpilledLoopValues(
-	liveIn, liveOut []uint64, words int, rpoIdx []int,
+	liveIn, liveOut []uint64, crossToVal []uint16, words int, rpoIdx []int,
 	gpCallerRegs, csGP, fpCallerRegs, csFP []Reg,
 	calleeSavedGP, calleeSavedFP regMask,
 ) {
@@ -4182,7 +4303,7 @@ func (f *irFunc) promoteSpilledLoopValues(
 				bo := int(bid) * words
 				for w := 0; w < words; w++ {
 					for m := liveIn[bo+w] | liveOut[bo+w]; m != 0; m &= m - 1 {
-						addValReg(w*64 + bits.TrailingZeros64(m))
+						addValReg(int(crossToVal[w*64+bits.TrailingZeros64(m)]))
 					}
 				}
 				for _, nid := range b.phis {
