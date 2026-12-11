@@ -687,6 +687,66 @@ func (f *irFunc) runLICM(guardMode bool) {
 			}
 		}
 	}
+	// Fold guard-mode scaled SIB indexing: Load/Store(RBX + (idx << s) + disp32)
+	// -> [RBX + idx*scale + disp32] whenever KnownLZ32(idx) >= s (so idx<<s never
+	// overflows uint32 and equals uint64(uint32(idx)) << s).
+	if guardMode {
+		foldedScale := false
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemFlagMask != 0 || nd.imm32 > 0x7FFF_FFFF {
+					continue
+				}
+				shNd := &f.nodes[nd.arg0]
+				if shNd.op == irI32Shl && shNd.arg1 != railIRNoVal && f.nodes[shNd.arg1].op == irConstI32 {
+					shift := f.nodes[shNd.arg1].imm64 & 31
+					if shift >= 1 && shift <= 3 {
+						idxV := shNd.arg0
+						if !f.nodes[idxV].op.isConst() && f.irKnownLZ32(idxV) >= int(shift) {
+							nd.arg0 = idxV
+							nd.sub |= uint8(shift) << irMemScaleShift
+							foldedScale = true
+						}
+					}
+				}
+			}
+		}
+		if foldedScale {
+			f.runDCE()
+		}
+	}
+}
+
+func (f *irFunc) irKnownLZ32(v uint16) int {
+	if v == railIRNoVal || int(v) >= len(f.nodes) {
+		return 0
+	}
+	nd := &f.nodes[v]
+	switch nd.op {
+	case irConstI32:
+		return bits.LeadingZeros32(uint32(nd.imm64))
+	case irI32And:
+		if int(nd.arg1) < len(f.nodes) && f.nodes[nd.arg1].op == irConstI32 {
+			return bits.LeadingZeros32(uint32(f.nodes[nd.arg1].imm64))
+		}
+		if int(nd.arg0) < len(f.nodes) && f.nodes[nd.arg0].op == irConstI32 {
+			return bits.LeadingZeros32(uint32(f.nodes[nd.arg0].imm64))
+		}
+	case irI32ShrU:
+		if int(nd.arg1) < len(f.nodes) && f.nodes[nd.arg1].op == irConstI32 {
+			return int(f.nodes[nd.arg1].imm64 & 31)
+		}
+	case irLoad:
+		switch nd.sub &^ irMemFlagMask {
+		case irMemI8U:
+			return 24
+		case irMemI16U:
+			return 16
+		}
+	}
+	return 0
 }
 
 // splitCallFreeLoopExits inserts an irCopy at the unique exit block of any
@@ -2093,7 +2153,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	})
 
 	// 3. Linear-scan allocation for GP and FP banks independently.
-	rawGPCaller := []Reg{RDI, RSI, RBP, R8, R9, R10, R11}
+	rawGPCaller := []Reg{RDI, RSI, RBP, R8, R9, R10, R11, RCX}
 	gpCalleeRegs := []Reg{R12, R13, R14, R15}
 	fpCallerRegs := []Reg{2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
 	fpCalleeRegs := []Reg{12, 13, 14, 15}

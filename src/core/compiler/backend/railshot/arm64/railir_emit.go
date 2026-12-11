@@ -357,6 +357,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 	n := len(e.ir.nodes)
 	e.useCount = make([]int32, n)
 	e.fused = make([]bool, n)
+	copy(e.fused, e.ir.fused)
 	inc := func(v uint16) {
 		if v != railIRNoVal && int(v) < n {
 			e.useCount[v]++
@@ -424,10 +425,13 @@ func (e *irEmitter) computeUsesAndFusions() {
 		prevEmit := railIRNoVal
 		for _, nid := range b.nodes {
 			nd := &e.ir.nodes[nid]
-			if nd.dead || (nd.op.isConst() && nd.remat) || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
+			if nd.dead || (nd.op.isConst() && nd.remat) || nd.op == irParam || nd.op == irPhi || nd.op == irNop || e.fused[nid] {
 				continue
 			}
-			if prevEmit != railIRNoVal && !e.fused[prevEmit] {
+			hasFusedArg := nd.op != irCall && nd.op != irCallIndirect &&
+				((nd.arg0 != railIRNoVal && int(nd.arg0) < n && e.fused[nd.arg0]) ||
+					(nd.arg1 != railIRNoVal && int(nd.arg1) < n && e.fused[nd.arg1]))
+			if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg {
 				switch nd.op {
 				case irSelect:
 					if prevEmit == nd.arg2 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op.isCompare() {
@@ -3321,6 +3325,7 @@ func tryCompileRailIR(
 		csFP = sc.calleeSavedFP
 		csABI = csGP != 0 || csFP != 0
 	}
+	ir.markPreRegAllocFusions()
 	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI); err != nil {
 		return nil, nil, 0, err
 	}
@@ -3364,7 +3369,7 @@ func tryCompileRailIR(
 				}
 				for _, nid := range b.nodes {
 					nd := &ir.nodes[nid]
-					if !nd.dead && !nd.op.isConst() && nd.op.hasResult() && nd.physReg == regNone {
+					if !nd.dead && !nd.op.isConst() && nd.op.hasResult() && nd.physReg == regNone && !(int(nid) < len(ir.fused) && ir.fused[nid]) {
 						blkSpills++
 					}
 				}

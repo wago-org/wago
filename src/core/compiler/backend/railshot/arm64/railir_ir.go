@@ -388,6 +388,7 @@ type irFunc struct {
 	raRPOIdx  []int
 	raIdom    []int
 	raHintReg []Reg
+	fused     []bool
 }
 
 type irCallSitePos struct {
@@ -444,6 +445,7 @@ func acquireIRFunc() *irFunc {
 	f.usedCSFP = 0
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
+	f.fused = f.fused[:0]
 	return f
 }
 

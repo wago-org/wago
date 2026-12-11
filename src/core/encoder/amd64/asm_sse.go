@@ -298,6 +298,12 @@ func (a *Asm) VFMemIdx(op byte, dst, src1, base, index Reg, disp int32, f64 bool
 	a.vex3MemIdx(vexMap0F, vexPP(f64), op, dst, src1, true, base, index, disp)
 }
 
+// VFMemDisp emits scalar AVX arithmetic with a folded base+disp memory operand:
+// dst = src1 <op> [base+disp].
+func (a *Asm) VFMemDisp(op byte, dst, src1, base Reg, disp int32, f64 bool) {
+	a.vex3MemDisp(vexMap0F, vexPP(f64), op, dst, src1, true, base, disp)
+}
+
 // VFPackedMemIdx emits VEX.128 packed arithmetic with an indexed memory operand.
 func (a *Asm) VFPackedMemIdx(op byte, dst, src1, base, index Reg, disp int32, f64 bool) {
 	a.vex3MemIdx(vexMap0F, packedPP(f64), op, dst, src1, true, base, index, disp)
@@ -863,8 +869,15 @@ func (a *Asm) FLoadDisp(xmm, base Reg, disp int32, f64 bool) { a.fmemDisp(0x10, 
 func (a *Asm) FStoreDisp(base Reg, disp int32, xmm Reg, f64 bool) {
 	a.fmemDisp(0x11, xmm, base, disp, f64)
 }
+func (a *Asm) FMemDisp(op byte, xmm, base Reg, disp int32, f64 bool) {
+	a.fmemDisp(op, xmm, base, disp, f64)
+}
 
 func (a *Asm) fmemIdx(op byte, xmm, base, index Reg, disp int32, f64 bool) {
+	a.fmemIdxScaled(op, xmm, base, index, 0, disp, f64)
+}
+
+func (a *Asm) fmemIdxScaled(op byte, xmm, base, index Reg, scale byte, disp int32, f64 bool) {
 	if regallocCheckEnabled {
 		a.regallocGPSSE(sdPrefix(f64), 0, op, xmm, 0, true)
 		a.regallocFPSSE(sdPrefix(f64), 0, op, xmm, 0, true)
@@ -876,17 +889,24 @@ func (a *Asm) fmemIdx(op byte, xmm, base, index Reg, disp int32, f64 bool) {
 		a.emit(a.rex(false, xmm >= 8, index >= 8, base >= 8))
 	}
 	a.emit(0x0F, op)
-	a.sibAddr(xmm, base, index, disp)
+	a.sibAddrScaled(xmm, base, index, scale, disp)
 }
 
 func (a *Asm) FLoadIdx(xmm, base, index Reg, disp int32, f64 bool) {
+	a.FLoadIdxScaled(xmm, base, index, 0, disp, f64)
+}
+
+func (a *Asm) FLoadIdxScaled(xmm, base, index Reg, scale byte, disp int32, f64 bool) {
 	if regallocCheckEnabled {
 		a.regallocKillFP(xmm)
 	}
-	a.fmemIdx(0x10, xmm, base, index, disp, f64)
+	a.fmemIdxScaled(0x10, xmm, base, index, scale, disp, f64)
 }
 func (a *Asm) FStoreIdx(base, index, xmm Reg, disp int32, f64 bool) {
-	a.fmemIdx(0x11, xmm, base, index, disp, f64)
+	a.fmemIdxScaled(0x11, xmm, base, index, 0, disp, f64)
+}
+func (a *Asm) FStoreIdxScaled(base, index, xmm Reg, scale byte, disp int32, f64 bool) {
+	a.fmemIdxScaled(0x11, xmm, base, index, scale, disp, f64)
 }
 
 // SseIdx emits a raw SSE reg, [base+index+disp] instruction. It is used for

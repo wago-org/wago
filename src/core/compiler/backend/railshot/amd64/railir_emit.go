@@ -1106,25 +1106,80 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 	case irF32Add, irF64Add, irF32Sub, irF64Sub, irF32Mul, irF64Mul, irF32Div, irF64Div:
 		f64 := nd.typ == mtF64
-		r0 := e.loadFP(nd.arg0, 0)
-		r1 := e.loadFP(nd.arg1, 1)
-		d := e.destFP(nd, 0)
-		if d == r1 && d != r0 {
-			a.FMov(1, r1, f64)
-			r1 = 1
-		}
-		if d != r0 {
-			a.FMov(d, r0, f64)
-		}
+		var sseOp byte
+		comm := false
 		switch nd.op {
 		case irF32Add, irF64Add:
-			a.FAdd(d, r1, f64)
+			sseOp, comm = 0x58, true
 		case irF32Sub, irF64Sub:
-			a.FSub(d, r1, f64)
+			sseOp = 0x5C
 		case irF32Mul, irF64Mul:
-			a.FMul(d, r1, f64)
+			sseOp, comm = 0x59, true
 		default:
-			a.FDiv(d, r1, f64)
+			sseOp = 0x5E
+		}
+		aNd := &e.ir.nodes[nd.arg0]
+		bNd := &e.ir.nodes[nd.arg1]
+		aSpilled := aNd.physReg == regNone && !aNd.op.isConst() && aNd.homeSlot >= 0
+		bSpilled := bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0
+		d := e.destFP(nd, 0)
+		if e.f.cpuHas(shared.AMD64AVX) {
+			if bSpilled {
+				r0 := e.loadFP(nd.arg0, 0)
+				a.VFMemDisp(sseOp, d, r0, RSP, e.spillOff(bNd.homeSlot), f64)
+			} else if comm && aSpilled {
+				r1 := e.loadFP(nd.arg1, 0)
+				a.VFMemDisp(sseOp, d, r1, RSP, e.spillOff(aNd.homeSlot), f64)
+			} else {
+				r0 := e.loadFP(nd.arg0, 0)
+				r1 := e.loadFP(nd.arg1, 1)
+				switch sseOp {
+				case 0x58:
+					a.VFAdd(d, r0, r1, f64)
+				case 0x5C:
+					a.VFSub(d, r0, r1, f64)
+				case 0x59:
+					a.VFMul(d, r0, r1, f64)
+				default:
+					a.VFDiv(d, r0, r1, f64)
+				}
+			}
+		} else {
+			if bSpilled {
+				r0 := e.loadFP(nd.arg0, 0)
+				if d != r0 {
+					a.FMov(d, r0, f64)
+				}
+				a.FMemDisp(sseOp, d, RSP, e.spillOff(bNd.homeSlot), f64)
+			} else if comm && aSpilled {
+				r1 := e.loadFP(nd.arg1, 0)
+				if d != r1 {
+					a.FMov(d, r1, f64)
+				}
+				a.FMemDisp(sseOp, d, RSP, e.spillOff(aNd.homeSlot), f64)
+			} else {
+				r0 := e.loadFP(nd.arg0, 0)
+				r1 := e.loadFP(nd.arg1, 1)
+				if comm && d == r1 && d != r0 {
+					r0, r1 = r1, r0
+				} else if d == r1 && d != r0 {
+					a.FMov(1, r1, f64)
+					r1 = 1
+				}
+				if d != r0 {
+					a.FMov(d, r0, f64)
+				}
+				switch sseOp {
+				case 0x58:
+					a.FAdd(d, r1, f64)
+				case 0x5C:
+					a.FSub(d, r1, f64)
+				case 0x59:
+					a.FMul(d, r1, f64)
+				default:
+					a.FDiv(d, r1, f64)
+				}
+			}
 		}
 		e.commitFP(nd, d)
 
@@ -1965,13 +2020,14 @@ func (e *irEmitter) emitMemAddr(addrVal uint16, offset uint32, size int) (base R
 func (e *irEmitter) emitLoad(nd *irNode) {
 	a := e.f.a
 	sub := nd.sub &^ irMemFlagMask
+	scale := (nd.sub & irMemScaleMask) >> irMemScaleShift
 	size := irMemSizeBytes(sub)
 	base, idx, disp, hasIdx := e.emitMemAddr(nd.arg0, nd.imm32, size)
 	if sub == irMemF32 || sub == irMemF64 {
 		f64 := sub == irMemF64
 		d := e.destFP(nd, 0)
 		if hasIdx {
-			a.FLoadIdx(d, base, idx, disp, f64)
+			a.FLoadIdxScaled(d, base, idx, scale, disp, f64)
 		} else {
 			a.FLoadDisp(d, base, disp, f64)
 		}
@@ -1984,7 +2040,7 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 	}
 	d := e.destGP(nd, RAX)
 	if hasIdx {
-		a.LoadIdx(d, base, idx, disp, size, signed, wide)
+		a.LoadIdxScaled(d, base, idx, scale, disp, size, signed, wide)
 	} else {
 		// Use LoadIdx with a zeroed index or direct base+disp for 32/64-bit loads.
 		if !signed && size == 4 {
@@ -2002,6 +2058,7 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 func (e *irEmitter) emitStore(nd *irNode) {
 	a := e.f.a
 	sub := nd.sub &^ irMemFlagMask
+	scale := (nd.sub & irMemScaleMask) >> irMemScaleShift
 	size := irMemSizeBytes(sub)
 	if sub == irMemF32 || sub == irMemF64 {
 		f64 := sub == irMemF64
@@ -2009,7 +2066,7 @@ func (e *irEmitter) emitStore(nd *irNode) {
 		v := e.loadFP(nd.arg1, 0)
 		base, idx, disp, hasIdx := e.emitMemAddr(nd.arg0, nd.imm32, size)
 		if hasIdx {
-			a.FStoreIdx(base, idx, v, disp, f64)
+			a.FStoreIdxScaled(base, idx, v, scale, disp, f64)
 		} else {
 			a.FStoreDisp(base, disp, v, f64)
 		}
@@ -2019,25 +2076,27 @@ func (e *irEmitter) emitStore(nd *irNode) {
 	if hasIdx {
 		vNd := &e.ir.nodes[nd.arg1]
 		if (vNd.op == irConstI32 && size <= 4) || (vNd.op == irConstI64 && (size < 8 || (int64(vNd.imm64) >= -0x8000_0000 && int64(vNd.imm64) <= 0x7FFF_FFFF))) {
-			a.StoreImmIdx(base, idx, disp, int32(vNd.imm64), size)
+			a.StoreImmIdxScaled(base, idx, scale, disp, int32(vNd.imm64), size)
 			return
 		}
 	}
-	// Preserve idx in RAX if emitMemAddr returned RAX, load value into RCX if spilled.
-	valScratch := RCX
-	if hasIdx && idx == RCX {
-		valScratch = RDX
+	// Preserve idx in RAX if emitMemAddr returned RAX; use RDX as spill scratch
+	// so RCX remains untouched when dynamically allocated.
+	valScratch := RDX
+	if hasIdx && idx == RDX {
+		valScratch = RCX
 	}
 	v := e.loadGP(nd.arg1, valScratch)
 	if hasIdx {
-		a.StoreIdx(base, idx, v, disp, size)
+		a.StoreIdxScaled(base, idx, v, scale, disp, size)
 	} else if size == 4 {
 		a.Store32(base, disp, v)
 	} else if size == 8 {
 		a.Store64(base, disp, v)
 	} else {
-		a.XorSelf32(RDX)
-		a.StoreIdx(base, RDX, v, disp, size)
+		// !hasIdx guarantees base == RBX, so RAX is free and never aliases v.
+		a.XorSelf32(RAX)
+		a.StoreIdx(base, RAX, v, disp, size)
 	}
 }
 
@@ -2734,6 +2793,48 @@ func tryCompileRailIR(
 	var excludeGP regMask
 	if !guardMode {
 		excludeGP = excludeGP.add(R15)
+		excludeGP = excludeGP.add(RCX)
+	} else {
+		// Unlock RCX as a 12th allocatable GP register whenever no op in this
+		// function requires RCX as an architectural or scratch register.
+		needsRCX := false
+		for _, bid := range ir.rpo {
+			b := &ir.blocks[bid]
+			if b.term == irTermBrTable {
+				needsRCX = true
+				break
+			}
+			for _, nid := range b.nodes {
+				nd := &ir.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				switch nd.op {
+				case irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
+					irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr:
+					if nd.arg1 == railIRNoVal || !ir.nodes[nd.arg1].op.isConst() {
+						needsRCX = true
+					}
+				case irI32DivS, irI32DivU, irI32RemS, irI32RemU,
+					irI64DivS, irI64DivU, irI64RemS, irI64RemU,
+					irMemCopy, irMemFill, irCallIndirect, irSelect, irF64Copysign,
+					irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+					irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
+					irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+					irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U:
+					needsRCX = true
+				}
+				if needsRCX {
+					break
+				}
+			}
+			if needsRCX {
+				break
+			}
+		}
+		if needsRCX {
+			excludeGP = excludeGP.add(RCX)
+		}
 	}
 	var modGlobMap map[uint32]Reg
 	if len(modGlobals) > 0 {

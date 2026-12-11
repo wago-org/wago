@@ -781,6 +781,10 @@ func (a *Asm) CmpImm32Mem(base Reg, disp, imm int32) {
 // size selects 1, 2, 4, or 8 bytes. The 8-byte form sign-extends imm32;
 // callers must establish that this is the intended complete i64 value.
 func (a *Asm) StoreImmIdx(base, index Reg, disp int32, imm int32, size int) {
+	a.StoreImmIdxScaled(base, index, 0, disp, imm, size)
+}
+
+func (a *Asm) StoreImmIdxScaled(base, index Reg, scale byte, disp int32, imm int32, size int) {
 	if size == 2 {
 		a.emit(0x66) // operand-size prefix for 16-bit
 	}
@@ -792,7 +796,7 @@ func (a *Asm) StoreImmIdx(base, index Reg, disp int32, imm int32, size int) {
 		op = 0xC6
 	}
 	a.emit(op)
-	a.sibAddr(RAX, base, index, disp) // reg field = 0 (the /0 digit)
+	a.sibAddrScaled(RAX, base, index, scale, disp) // reg field = 0 (the /0 digit)
 	switch size {
 	case 1:
 		a.emit(byte(imm))
@@ -1339,22 +1343,30 @@ func (a *Asm) Cld() { a.emit(0xFC) } // clear direction flag (increment)
 // sibAddr emits ModRM + SIB and the shortest displacement for a
 // [base + index + disp] operand (scale 1) with the given reg field.
 func (a *Asm) sibAddr(reg, base, index Reg, disp int32) {
+	a.sibAddrScaled(reg, base, index, 0, disp)
+}
+
+func (a *Asm) sibAddrScaled(reg, base, index Reg, scale byte, disp int32) {
 	// SIB index=RSP means no index (R12 remains a real index via REX.X).
 	// Use the ordinary base/displacement form when its encoding is shorter.
-	if index == RSP {
+	if index == RSP && scale == 0 {
 		a.baseAddr(byte(reg), base, disp)
 		return
 	}
 	mod := addrMode(base, disp)
 	a.recordAddress(base, mod)
 	a.emit(
-		mod|((byte(reg)&7)<<3)|0x04,       // ModRM rm=100 (SIB)
-		((byte(index)&7)<<3)|byte(base&7), // SIB scale=0 index base
+		mod|((byte(reg)&7)<<3)|0x04,                        // ModRM rm=100 (SIB)
+		((scale&3)<<6)|((byte(index)&7)<<3)|byte(base&7),   // SIB scale index base
 	)
 	a.emitDisp(mod, disp)
 }
 
 func (a *Asm) LoadIdx(dst, base, index Reg, disp int32, size int, signed, wide bool) {
+	a.LoadIdxScaled(dst, base, index, 0, disp, size, signed, wide)
+}
+
+func (a *Asm) LoadIdxScaled(dst, base, index Reg, scale byte, disp int32, size int, signed, wide bool) {
 	if regallocCheckEnabled {
 		a.regallocGPWrite(regallocGPRegMask(dst))
 	}
@@ -1384,10 +1396,14 @@ func (a *Asm) LoadIdx(dst, base, index Reg, disp int32, size int, signed, wide b
 	if second != 0 {
 		a.B = append(a.B, second)
 	}
-	a.sibAddr(dst, base, index, disp)
+	a.sibAddrScaled(dst, base, index, scale, disp)
 }
 
 func (a *Asm) StoreIdx(base, index, src Reg, disp int32, size int) {
+	a.StoreIdxScaled(base, index, src, 0, disp, size)
+}
+
+func (a *Asm) StoreIdxScaled(base, index, src Reg, scale byte, disp int32, size int) {
 	if size == 2 {
 		a.emit(0x66) // operand-size prefix for 16-bit
 	}
@@ -1402,7 +1418,7 @@ func (a *Asm) StoreIdx(base, index, src Reg, disp int32, size int) {
 		op = 0x88
 	}
 	a.emit(op)
-	a.sibAddr(src, base, index, disp)
+	a.sibAddrScaled(src, base, index, scale, disp)
 }
 
 // LockXaddIdx32 atomically adds src to the 32-bit memory operand and replaces
