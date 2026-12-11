@@ -2266,23 +2266,30 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	e.f.trapIf(condE, trapIndirectOOB)
 
 	// 5. Structural signature check (elided when table 0 is uniformly typed with canon).
-	if th, ok := e.f.immutableTable(0); !(ok && th.typed && th.typeKey == canon) {
+	th, hasImmTbl := e.f.immutableTable(0)
+	skipSig := hasImmTbl && th.typed && th.typeKey == canon
+	skipHome := hasImmTbl && th.local && e.f.m.ImportedFuncCount() == 0
+	if !skipSig {
 		a.Load64(RCX, RAX, 8+runtime.TableEntrySigKeyOffset)
 		a.MovImm64(RDX, canon)
 		a.AluRR(0x39, RCX, RDX, true)
 		e.f.trapIf(condNE, trapIndirectSig)
 	}
 
-	// 6. Validate internal same-instance home tag.
-	a.Load64(RCX, RAX, 24)
-	a.MovImm64(RDX, abi.FuncRefInternalHomeTag)
-	a.AluRR(0x09, RDX, RBX, true) // RDX = RBX | FuncRefInternalHomeTag
-	a.AluRR(0x39, RCX, RDX, true)
-	e.f.trapIf(condNE, trapTailUnsupported)
+	// 6. Validate internal same-instance home tag (elided for immutable local tables).
+	if !skipHome {
+		a.Load64(RCX, RAX, 24)
+		a.MovImm64(RDX, abi.FuncRefInternalHomeTag)
+		a.AluRR(0x09, RDX, RBX, true) // RDX = RBX | FuncRefInternalHomeTag
+		a.AluRR(0x39, RCX, RDX, true)
+		e.f.trapIf(condNE, trapTailUnsupported)
+	}
 
 	// 7. Stash entry code pointer in XMM0 across integer argument staging
 	// (lowerCallIndirect restricts to sigIsIntOnly, so fpMoves is empty).
-	a.Load64(RDX, RAX, 8)
+	if !skipSig || !skipHome {
+		a.Load64(RDX, RAX, 8)
+	}
 	a.MovGprToXmm(0, RDX, true)
 
 	// 8. Stage integer call arguments into intArgRegs (RSI is not an arg reg).
