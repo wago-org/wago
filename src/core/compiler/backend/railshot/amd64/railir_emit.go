@@ -2778,14 +2778,17 @@ func tryCompileRailIR(
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
-		if !hasLoop || hints.flags.has(hintModuleEH|hintHasTailCall) || hints.hasUnsupportedDynamicCall() {
+		isHotAcyclic := !hasLoop && len(body) >= 160 &&
+			((hints.flags.has(hintHasCall) && nLocals >= 14 && len(body) <= 4096) ||
+				(!hints.flags.has(hintHasCall) && !hints.hasNonDirectCall() && nLocals >= 32 && len(body) <= 8192))
+		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintHasTailCall) || hints.hasUnsupportedDynamicCall() {
 			return nil, nil, 0, errRailIRFallback
 		}
-		if len(body) < 160 || len(body) > 65536 || nLocals > railIRMaxLocals {
+		if len(body) < 160 || len(body) > 32768 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 		// Keep small call-free loops on Level 1 where AVX2/SSE2 auto-vectorizers and unrollers shine.
-		if !hints.flags.has(hintHasCall) && !hints.hasNonDirectCall() && len(body) < 1024 {
+		if hasLoop && !hints.flags.has(hintHasCall) && !hints.hasNonDirectCall() && len(body) < 1024 {
 			return nil, nil, 0, errRailIRFallback
 		}
 	} else if hints.flags.has(hintModuleEH) || len(body) > 65536 || nLocals > railIRMaxLocals {
@@ -2808,8 +2811,12 @@ func tryCompileRailIR(
 	if len(immutableTables) > 0 {
 		immTable = immutableTables[0]
 	}
+	var calleeClobbers []irCalleeClobber
+	if sc != nil {
+		calleeClobbers = sc.calleeClobbers
+	}
 	allowInline := sc == nil || sc.policy.EnabledOption(optInline)
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, allowInline, false, nil, immTable)
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, allowInline, false, calleeClobbers, immTable)
 	if err != nil {
 		return nil, nil, 0, err
 	}

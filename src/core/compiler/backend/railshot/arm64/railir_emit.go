@@ -3842,7 +3842,9 @@ func tryCompileRailIR(
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
 		isHotAcyclic := !hasLoop && hints.flags.has(hintHasInlineLoopCall) && len(body) >= 160 &&
-			((nLocals >= 10 && len(body) <= 1536) || (!hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 32 && len(body) <= 8192))
+			((nLocals >= 10 && len(body) <= 1536) ||
+				(hints.flags.has(hintHasCall) && nLocals >= 14 && len(body) <= 4096) ||
+				(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 32 && len(body) <= 8192))
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintCallsImport) || hints.hasTailTransfer() {
 			return nil, nil, 0, errRailIRFallback
 		}
