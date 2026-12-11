@@ -1709,6 +1709,30 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 		if err != nil {
 			return err
 		}
+		if uop == irI32Eqz && b.fn.nodes[a].op == irConstI32 {
+			var res uint64
+			if uint32(b.fn.nodes[a].imm64) == 0 {
+				res = 1
+			}
+			id, err := b.addConst(irConstI32, mtI32, res)
+			if err != nil {
+				return err
+			}
+			b.pushVal(id)
+			return nil
+		}
+		if uop == irI64Eqz && b.fn.nodes[a].op == irConstI64 {
+			var res uint64
+			if b.fn.nodes[a].imm64 == 0 {
+				res = 1
+			}
+			id, err := b.addConst(irConstI32, mtI32, res)
+			if err != nil {
+				return err
+			}
+			b.pushVal(id)
+			return nil
+		}
 		var id uint16
 		if uop.isPure() {
 			id, err = b.addGVNNode(irNode{op: uop, typ: utyp, arg0: a}, false)
@@ -1944,6 +1968,46 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 				res = a >> (c & 31)
 			case irI32ShrS:
 				res = uint32(int32(a) >> (c & 31))
+			case irI32Eq:
+				if a == c {
+					res = 1
+				}
+			case irI32Ne:
+				if a != c {
+					res = 1
+				}
+			case irI32LtS:
+				if int32(a) < int32(c) {
+					res = 1
+				}
+			case irI32LtU:
+				if a < c {
+					res = 1
+				}
+			case irI32GtS:
+				if int32(a) > int32(c) {
+					res = 1
+				}
+			case irI32GtU:
+				if a > c {
+					res = 1
+				}
+			case irI32LeS:
+				if int32(a) <= int32(c) {
+					res = 1
+				}
+			case irI32LeU:
+				if a <= c {
+					res = 1
+				}
+			case irI32GeS:
+				if int32(a) >= int32(c) {
+					res = 1
+				}
+			case irI32GeU:
+				if a >= c {
+					res = 1
+				}
 			default:
 				folded = false
 			}

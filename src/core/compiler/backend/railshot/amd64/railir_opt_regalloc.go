@@ -18,6 +18,19 @@ import (
 
 func (f *irFunc) computeRPO() {
 	n := len(f.blocks)
+	prunedAny := false
+	for i := 0; i < n; i++ {
+		b := &f.blocks[i]
+		if b.term == irTermBranch && b.termCond != railIRNoVal && f.nodes[b.termCond].op == irConstI32 {
+			if uint32(f.nodes[b.termCond].imm64) == 0 {
+				b.succ0 = b.succ1
+			}
+			b.succ1 = railIRNoBlock
+			b.term = irTermJump
+			b.termCond = railIRNoVal
+			prunedAny = true
+		}
+	}
 	visited := make([]bool, n)
 	post := make([]uint16, 0, n)
 	type frame struct {
@@ -66,6 +79,53 @@ func (f *irFunc) computeRPO() {
 	f.rpo = f.rpo[:0]
 	for i := len(post) - 1; i >= 0; i-- {
 		f.rpo = append(f.rpo, post[i])
+	}
+	if prunedAny {
+		hasEdge := func(p, tgt uint16) bool {
+			if !visited[p] {
+				return false
+			}
+			pb := &f.blocks[p]
+			switch pb.term {
+			case irTermJump:
+				return pb.succ0 == tgt
+			case irTermBranch:
+				return pb.succ0 == tgt || pb.succ1 == tgt
+			case irTermBrTable:
+				if pb.succ0 == tgt {
+					return true
+				}
+				for k := uint32(0); k < pb.tableCount; k++ {
+					if f.tableTargets[pb.tableStart+k] == tgt {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			w := 0
+			for _, p := range b.preds {
+				if hasEdge(p, bid) {
+					b.preds[w] = p
+					w++
+				}
+			}
+			b.preds = b.preds[:w]
+			for _, pnid := range b.phis {
+				phi := &f.phis[f.nodes[pnid].arg0]
+				pw := uint16(0)
+				for k := uint16(0); k < phi.inCount; k++ {
+					in := f.phiInputs[phi.inStart+uint32(k)]
+					if hasEdge(in.pred, bid) {
+						f.phiInputs[phi.inStart+uint32(pw)] = in
+						pw++
+					}
+				}
+				phi.inCount = pw
+			}
+		}
 	}
 }
 
