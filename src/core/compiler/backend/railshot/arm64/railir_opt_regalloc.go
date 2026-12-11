@@ -1496,9 +1496,9 @@ func (f *irFunc) unrollCompactLoops() {
 	origRPO := make([]uint16, len(f.rpo))
 	copy(origRPO, f.rpo)
 
-	unrolled := false
+	unrolled := 0
 	for _, hdrID := range origRPO {
-		if len(f.blocks)+2 >= railIRMaxBlocks || len(f.nodes)+40 >= railIRMaxNodes {
+		if unrolled >= 6 || len(f.blocks)+2 >= railIRMaxBlocks || len(f.nodes)+32 >= railIRMaxNodes {
 			break
 		}
 		hdr := &f.blocks[hdrID]
@@ -1538,7 +1538,7 @@ func (f *irFunc) unrollCompactLoops() {
 				break
 			}
 		}
-		if !okBody || liveNodes < 3 || liveNodes > 24 || len(f.nodes)+liveNodes+16 >= railIRMaxNodes {
+		if !okBody || liveNodes < 3 || liveNodes > 16 || len(f.nodes)+liveNodes+16 >= railIRMaxNodes {
 			continue
 		}
 		hasSelfPred, hasEntryPred := false, false
@@ -1600,7 +1600,7 @@ func (f *irFunc) unrollCompactLoops() {
 				}
 			}
 		}
-		for _, bid := range f.rpo {
+		for bid := uint16(0); int(bid) < len(f.blocks); bid++ {
 			if bid == hdrID {
 				continue
 			}
@@ -1814,7 +1814,7 @@ func (f *irFunc) unrollCompactLoops() {
 				}
 				return v
 			}
-			for _, bid := range f.rpo {
+			for bid := uint16(0); int(bid) < len(f.blocks); bid++ {
 				if bid == hdrID || bid == hdr2ID {
 					continue
 				}
@@ -1880,10 +1880,11 @@ func (f *irFunc) unrollCompactLoops() {
 			}
 		}
 
-		unrolled = true
+		unrolled++
+	}
+	if unrolled > 0 {
 		f.computeRPO()
 	}
-	_ = unrolled
 }
 
 func (f *irFunc) splitCallFreeLoopExits() {
