@@ -41,11 +41,11 @@ const inlineSmallBodyBytes = 16
 // leaf candidates. Helpers larger than inlineSmallBodyBytes are bounded per
 // caller by inlineMaxCallerGrowthBytes so code size and compile time stay
 // tightly controlled. Tune via WAGO_INLINE_MAXBYTES for controlled experiments.
-const inlineMaxBodyBytes = 48
+const inlineMaxBodyBytes = 80
 
 // inlineMaxCallerGrowthBytes caps the total encoded Wasm bytes spliced from
 // expanded (> inlineSmallBodyBytes) leaf helpers into any single caller.
-const inlineMaxCallerGrowthBytes = 512
+const inlineMaxCallerGrowthBytes = 1024
 
 // inlineCallSeqBytes is a rough per-call-site machine-code cost for the call
 // sequence an inline removes (arg staging + call + result handling). Used only
@@ -569,19 +569,22 @@ func (t *inlineTarget) inlineInLoopIsRegressive() bool {
 	return int(t.localTypeEnd-t.typeStart) == t.paramCount() && !t.touchesMem && !t.touchesGlob && !t.hasCtrl && !t.integerPairLeaf() && !t.tupleControl && !t.scalarLeaf
 }
 
-// readonlyIntegerScalarBody permits scalar loop inlining only for a small,
-// nontrapping body whose parameter reads can use the caller's existing homes.
+// readonlyIntegerScalarBody permits scalar loop inlining for a bounded,
+// nontrapping scalar (int/float) body whose parameter reads can use the
+// caller's existing homes without frame-slot binding.
 func readonlyIntegerScalarBody(body []byte, classifier wasm.ModuleInstructionClassifier) bool {
-	if len(body) > 16 {
+	if len(body) > 48 {
 		return false
 	}
 	r := wasm.NewReader(body)
 	var imm wasm.InstructionImmediate
 	for r.HasNext() {
 		op, err := r.Byte()
-		pure := op == 0x01 || op == 0x0b || op == 0x1a || op == 0x1b || op == 0x20 || op == 0x41 || op == 0x42 ||
-			op >= 0x45 && op <= 0x5a || op >= 0x67 && op <= 0x8a && !(op >= 0x6d && op <= 0x70 || op >= 0x7f && op <= 0x82) ||
-			op == 0xa7 || op == 0xac || op == 0xad || op >= 0xc0 && op <= 0xc4
+		pure := op == 0x01 || op == 0x0b || op == 0x1a || op == 0x1b || op == 0x20 ||
+			op >= 0x41 && op <= 0x44 ||
+			op >= 0x45 && op <= 0x66 ||
+			op >= 0x67 && op <= 0xa6 && !(op >= 0x6d && op <= 0x70 || op >= 0x7f && op <= 0x82) ||
+			op == 0xa7 || op >= 0xac && op <= 0xc4
 		if err != nil || !pure || classifier.ClassifyInto(r, op, &imm) != nil {
 			return false
 		}
@@ -706,7 +709,10 @@ func (f *fn) forwardReadonlyIntegerParams(t *inlineTarget) bool {
 			return false
 		}
 	}
-	var sources [4]uint32
+	if t.paramCount() > len(f.inlineForward) {
+		return false
+	}
+	var sources [8]uint32
 	localTypes := f.inlineTargets.localTypes(t)
 	e := f.s.back()
 	for i := t.paramCount() - 1; i >= 0; i-- {

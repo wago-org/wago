@@ -476,7 +476,7 @@ type fn struct {
 	// Read-only pair splices can read an original caller local directly. The
 	// emitted stack references retain its original index, so setLocal preserves
 	// their get-time values before any subsequent caller mutation.
-	inlineForward           [4]uint32
+	inlineForward           [8]uint32
 	inlineForwardN          uint32
 	loopLocalParams         loopLocalParamHomes
 	loopLocalLease          loopLocalLease
