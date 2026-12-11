@@ -810,6 +810,19 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 		}
 		var tracked map[uint16]*ptrTrack
 		curX16 := railIRNoVal
+		hasCall := false
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if !nd.dead && (nd.op == irCall || nd.op == irCallIndirect) {
+				hasCall = true
+				break
+			}
+		}
+		if hasCall {
+			// A call may execute memory.grow and relocate linMemReg (X26),
+			// invalidating any cached host pointer X26 + UXTW(addr).
+			continue
+		}
 		for idx, nid := range b.nodes {
 			nd := &f.nodes[nid]
 			if nd.dead {
@@ -1268,10 +1281,39 @@ func (f *irFunc) splitOuterLoopGaps() {
 		if hdr.loopEndBlk != railIRNoBlock && rpoIdx[hdr.loopEndBlk] > endRPO {
 			endRPO = rpoIdx[hdr.loopEndBlk]
 		}
-		if preCount != 1 || preID == railIRNoBlock {
+		if preCount != 1 || preID == railIRNoBlock || f.blocks[preID].term != irTermJump {
 			continue
 		}
-		// Find unique post-loop exit block (all loop exits must target exitBlk).
+		// Compute notDomByHdr (BFS from entry 0 skipping hdrID) so we only
+		// consider blocks strictly dominated by hdrID as members of loop L.
+		clear(notDom)
+		bfsQ = bfsQ[:0]
+		if hdrID != 0 {
+			notDom[0] = true
+			bfsQ = append(bfsQ, 0)
+		}
+		for qi := 0; qi < len(bfsQ); qi++ {
+			b := &f.blocks[bfsQ[qi]]
+			pushS := func(s uint16) {
+				if s != railIRNoBlock && s != hdrID && rpoIdx[s] >= 0 && !notDom[s] {
+					notDom[s] = true
+					bfsQ = append(bfsQ, s)
+				}
+			}
+			switch b.term {
+			case irTermJump:
+				pushS(b.succ0)
+			case irTermBranch:
+				pushS(b.succ0)
+				pushS(b.succ1)
+			case irTermBrTable:
+				pushS(b.succ0)
+				for k := uint32(0); k < b.tableCount; k++ {
+					pushS(f.tableTargets[b.tableStart+k])
+				}
+			}
+		}
+		// Find unique post-loop exit block (all loop exits from hdr-dominated blocks must target exitBlk).
 		var exitBlk uint16 = railIRNoBlock
 		badExit := false
 		checkSucc := func(s uint16) {
@@ -1281,7 +1323,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 			sr := rpoIdx[s]
 			if sr < hdrRPO {
 				badExit = true
-			} else if sr > endRPO {
+			} else if sr > endRPO || notDom[s] {
 				if exitBlk == railIRNoBlock {
 					exitBlk = s
 				} else if exitBlk != s {
@@ -1290,7 +1332,11 @@ func (f *irFunc) splitOuterLoopGaps() {
 			}
 		}
 		for ri := hdrRPO; ri <= endRPO && !badExit; ri++ {
-			b := &f.blocks[f.rpo[ri]]
+			bid := f.rpo[ri]
+			if notDom[bid] {
+				continue
+			}
+			b := &f.blocks[bid]
 			switch b.term {
 			case irTermJump:
 				checkSucc(b.succ0)
@@ -1307,8 +1353,8 @@ func (f *irFunc) splitOuterLoopGaps() {
 		if badExit || exitBlk == railIRNoBlock {
 			continue
 		}
-		// Verify every predecessor of exitBlk is either inside L or equals preID
-		// (e.g. a zero-trip guard), so preID strictly dominates both L and exitBlk.
+		// Verify every predecessor of exitBlk is inside L and dominated by hdrID,
+		// so preID strictly dominates both L and exitBlk.
 		eb := &f.blocks[exitBlk]
 		validPreds := true
 		for _, p := range eb.preds {
@@ -1316,7 +1362,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 			if pr < 0 {
 				continue
 			}
-			if p != preID && (pr < hdrRPO || pr > endRPO) {
+			if pr < hdrRPO || pr > endRPO || notDom[p] {
 				validPreds = false
 				break
 			}
@@ -2825,8 +2871,9 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
 		// by nodes after the current position (starting with b.termCond).
 		// Stop at any call site (cannot move reg across a call without updating saveGP/saveFP).
 		var afterGP, afterFP regMask
-		noteValReg := func(v uint16, skipVal uint16) {
-			if v == railIRNoVal || v == skipVal || int(v) >= nNodes {
+		var noteValReg func(v uint16, depth int)
+		noteValReg = func(v uint16, depth int) {
+			if v == railIRNoVal || int(v) >= nNodes {
 				return
 			}
 			vn := &f.nodes[v]
@@ -2837,9 +2884,18 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
 					afterGP = afterGP.add(vn.physReg)
 				}
 			}
+			// If vn is defined in this block and may be fused into a later consumer
+			// (shift/mul/compare), its operands will actually be read at the consumer!
+			if depth == 0 && vn.block == bid && (vn.op.isCompare() || vn.op == irI32Mul || vn.op == irI64Mul ||
+				(vn.op >= irI32Shl && vn.op <= irI32ShrU) || (vn.op >= irI64Shl && vn.op <= irI64ShrU)) {
+				noteValReg(vn.arg0, 1)
+				if vn.arg1 != railIRNoVal && vn.op != irI32Eqz && vn.op != irI64Eqz {
+					noteValReg(vn.arg1, 1)
+				}
+			}
 		}
 		if b.termCond != railIRNoVal {
-			noteValReg(b.termCond, railIRNoVal)
+			noteValReg(b.termCond, 0)
 		}
 
 		for j := len(b.nodes) - 1; j >= 0; j-- {
@@ -2902,25 +2958,25 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
 			}
 			switch nd.op {
 			case irSelect, irMemCopy, irMemFill:
-				noteValReg(nd.arg0, railIRNoVal)
-				noteValReg(nd.arg1, railIRNoVal)
-				noteValReg(nd.arg2, railIRNoVal)
+				noteValReg(nd.arg0, 0)
+				noteValReg(nd.arg1, 0)
+				noteValReg(nd.arg2, 0)
 			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
 			case irLoad:
-				noteValReg(nd.arg0, railIRNoVal)
+				noteValReg(nd.arg0, 0)
 				if nd.sub&irMemConstBaseFlag != 0 {
-					noteValReg(nd.arg2, railIRNoVal)
+					noteValReg(nd.arg2, 0)
 				}
 			case irStore:
-				noteValReg(nd.arg0, railIRNoVal)
-				noteValReg(nd.arg1, railIRNoVal)
+				noteValReg(nd.arg0, 0)
+				noteValReg(nd.arg1, 0)
 				if nd.sub&irMemConstBaseFlag != 0 {
-					noteValReg(nd.arg2, railIRNoVal)
+					noteValReg(nd.arg2, 0)
 				}
 			default:
-				noteValReg(nd.arg0, railIRNoVal)
+				noteValReg(nd.arg0, 0)
 				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap {
-					noteValReg(nd.arg1, railIRNoVal)
+					noteValReg(nd.arg1, 0)
 				}
 			}
 		}

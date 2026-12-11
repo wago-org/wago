@@ -1065,8 +1065,35 @@ func (f *irFunc) splitOuterLoopGaps() {
 		if hdr.loopEndBlk != railIRNoBlock && rpoIdx[hdr.loopEndBlk] > endRPO {
 			endRPO = rpoIdx[hdr.loopEndBlk]
 		}
-		if preCount != 1 || preID == railIRNoBlock {
+		if preCount != 1 || preID == railIRNoBlock || f.blocks[preID].term != irTermJump {
 			continue
+		}
+		clear(notDom)
+		bfsQ = bfsQ[:0]
+		if hdrID != 0 {
+			notDom[0] = true
+			bfsQ = append(bfsQ, 0)
+		}
+		for qi := 0; qi < len(bfsQ); qi++ {
+			b := &f.blocks[bfsQ[qi]]
+			pushS := func(s uint16) {
+				if s != railIRNoBlock && s != hdrID && rpoIdx[s] >= 0 && !notDom[s] {
+					notDom[s] = true
+					bfsQ = append(bfsQ, s)
+				}
+			}
+			switch b.term {
+			case irTermJump:
+				pushS(b.succ0)
+			case irTermBranch:
+				pushS(b.succ0)
+				pushS(b.succ1)
+			case irTermBrTable:
+				pushS(b.succ0)
+				for k := uint32(0); k < b.tableCount; k++ {
+					pushS(f.tableTargets[b.tableStart+k])
+				}
+			}
 		}
 		var exitBlk uint16 = railIRNoBlock
 		badExit := false
@@ -1077,7 +1104,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 			sr := rpoIdx[s]
 			if sr < hdrRPO {
 				badExit = true
-			} else if sr > endRPO {
+			} else if sr > endRPO || notDom[s] {
 				if exitBlk == railIRNoBlock {
 					exitBlk = s
 				} else if exitBlk != s {
@@ -1086,7 +1113,11 @@ func (f *irFunc) splitOuterLoopGaps() {
 			}
 		}
 		for ri := hdrRPO; ri <= endRPO && !badExit; ri++ {
-			b := &f.blocks[f.rpo[ri]]
+			bid := f.rpo[ri]
+			if notDom[bid] {
+				continue
+			}
+			b := &f.blocks[bid]
 			switch b.term {
 			case irTermJump:
 				checkSucc(b.succ0)
@@ -1110,7 +1141,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 			if pr < 0 {
 				continue
 			}
-			if p != preID && (pr < hdrRPO || pr > endRPO) {
+			if pr < hdrRPO || pr > endRPO || notDom[p] {
 				validPreds = false
 				break
 			}
@@ -2539,7 +2570,8 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
 		}
 
 		var afterGP, afterFP regMask
-		noteValReg := func(v uint16) {
+		var noteValReg func(v uint16, depth int)
+		noteValReg = func(v uint16, depth int) {
 			if v == railIRNoVal || int(v) >= nNodes {
 				return
 			}
@@ -2551,9 +2583,15 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
 					afterGP = afterGP.add(vn.physReg)
 				}
 			}
+			if depth == 0 && vn.block == bid && vn.op.isCompare() {
+				noteValReg(vn.arg0, 1)
+				if vn.arg1 != railIRNoVal && vn.op != irI32Eqz && vn.op != irI64Eqz {
+					noteValReg(vn.arg1, 1)
+				}
+			}
 		}
 		if b.termCond != railIRNoVal {
-			noteValReg(b.termCond)
+			noteValReg(b.termCond, 0)
 		}
 
 		for j := len(b.nodes) - 1; j >= 0; j-- {
@@ -2608,19 +2646,19 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
 			}
 			switch nd.op {
 			case irSelect, irMemCopy, irMemFill:
-				noteValReg(nd.arg0)
-				noteValReg(nd.arg1)
-				noteValReg(nd.arg2)
+				noteValReg(nd.arg0, 0)
+				noteValReg(nd.arg1, 0)
+				noteValReg(nd.arg2, 0)
 			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
 			case irLoad:
-				noteValReg(nd.arg0)
+				noteValReg(nd.arg0, 0)
 			case irStore:
-				noteValReg(nd.arg0)
-				noteValReg(nd.arg1)
+				noteValReg(nd.arg0, 0)
+				noteValReg(nd.arg1, 0)
 			default:
-				noteValReg(nd.arg0)
+				noteValReg(nd.arg0, 0)
 				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap {
-					noteValReg(nd.arg1)
+					noteValReg(nd.arg1, 0)
 				}
 			}
 		}
