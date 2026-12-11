@@ -1018,22 +1018,25 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 
 	// Compute loop-depth-weighted use/def frequency for each value so linear-scan
 	// eviction keeps hot inner-loop values in registers and spills cold outer values.
-	depthWeight := func(d uint8) uint32 {
-		switch d {
-		case 0:
-			return 1
-		case 1:
-			return 100
-		case 2:
-			return 10000
-		default:
-			return 1000000
+	depthWeight := func(d uint8) uint64 {
+		if d > 7 {
+			d = 7
 		}
+		return uint64(1) << (4 * uint(d)) // 1, 16, 256, 4096, 65536, 1M, 16M, 268M (never overflows uint64!)
 	}
-	valWeight := make([]uint32, nNodes)
-	addW := func(v uint16, w uint32) {
+	valWeight := make([]uint64, nNodes)
+	addW := func(v uint16, w uint64) {
 		if v != railIRNoVal && int(v) < nNodes {
 			valWeight[v] += w
+		}
+	}
+	lastRealUse := make([]int32, nNodes)
+	for i := range lastRealUse {
+		lastRealUse[i] = -1
+	}
+	noteUse := func(v uint16, pos int32) {
+		if v != railIRNoVal && int(v) < nNodes && pos > lastRealUse[v] {
+			lastRealUse[v] = pos
 		}
 	}
 	for _, bid := range f.rpo {
@@ -1047,12 +1050,16 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					inp := f.phiInputs[p.inStart+uint32(i)]
 					if inp.pred != railIRNoBlock && rpoIdx[inp.pred] >= 0 {
 						addW(inp.val, depthWeight(f.blocks[inp.pred].loopDepth))
+						if inp.val != nid {
+							noteUse(inp.val, f.blocks[inp.pred].endPos)
+						}
 					}
 				}
 			}
 		}
 		if b.termCond != railIRNoVal {
 			addW(b.termCond, w)
+			noteUse(b.termCond, b.endPos)
 		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
@@ -1060,21 +1067,29 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				continue
 			}
 			addW(nid, w)
+			upos := nd.pos
 			switch nd.op {
 			case irCall, irCallIndirect:
 				for i := uint16(0); i < nd.arg1; i++ {
-					addW(f.extraArgs[nd.arg0+i], w)
+					av := f.extraArgs[nd.arg0+i]
+					addW(av, w)
+					noteUse(av, upos)
 				}
 			case irSelect:
 				addW(nd.arg0, w)
 				addW(nd.arg1, w)
 				addW(nd.arg2, w)
+				noteUse(nd.arg0, upos)
+				noteUse(nd.arg1, upos)
+				noteUse(nd.arg2, upos)
 			case irParam, irGlobalGet, irMemSize, irUnreachable, irNop,
 				irConstI32, irConstI64, irConstF32, irConstF64:
 			default:
 				addW(nd.arg0, w)
+				noteUse(nd.arg0, upos)
 				if nd.arg1 != railIRNoVal && nd.op != irLoad && nd.op != irGlobalSet {
 					addW(nd.arg1, w)
+					noteUse(nd.arg1, upos)
 				}
 			}
 		}
@@ -1095,9 +1110,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		if w == 0 {
 			w = 1
 		}
-		// Chaitin-Briggs / Wimmer-Franz spill-cost density with 100^depth loop weighting!
+		// Chaitin-Briggs / Wimmer-Franz spill-cost density in uint64 (no wraparound!).
 		span := uint64(ivEnd[v] - ivStart[v] + 4)
-		density := uint32((uint64(w) * 1024) / span)
+		density := (w * 1024) / span
 		if density == 0 {
 			density = 1
 		}
@@ -1127,8 +1142,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	})
 
 	// 3. Linear-scan allocation for GP and FP banks independently.
-	rawGPCaller := []Reg{X9, X10, X11, X12, X13, X14, X15, X8, X2, X3, X4, X5, X6, X7, X24, X25, X27}
-	gpCalleeRegs := []Reg{X19, X20, X21, X22, X23}
+	rawGPCaller := []Reg{X9, X10, X11, X12, X13, X14, X15, X8, X2, X3, X4, X5, X6, X7}
+	gpCalleeRegs := []Reg{X19, X20, X21, X22, X23, X24, X25, X27}
 	fpCallerRegs := []Reg{16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 4, 5, 6, 7, 2, 3}
 	fpCalleeRegs := []Reg{8, 9, 10, 11, 12, 13, 14}
 
@@ -1138,18 +1153,25 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			gpCallerRegs = append(gpCallerRegs, r)
 		}
 	}
-	// When calleeSavedABI is inactive, the Go->Wasm trampoline already saves/restores
-	// X19..X23 and D8..D14 at the boundary, so all of them are free caller-saved regs!
+	// Put registers in csGP iff calleeSavedABI && calleeSavedGP.has(r); otherwise
+	// they are free caller-saved regs (saved at the Go->Wasm trampoline boundary).
 	var csGP, csFP []Reg
 	if calleeSavedABI {
 		for _, r := range gpCalleeRegs {
-			if calleeSavedGP.has(r) && !excludeGP.has(r) {
+			if excludeGP.has(r) {
+				continue
+			}
+			if calleeSavedGP.has(r) {
 				csGP = append(csGP, r)
+			} else {
+				gpCallerRegs = append(gpCallerRegs, r)
 			}
 		}
 		for _, r := range fpCalleeRegs {
 			if calleeSavedFP.has(r) {
 				csFP = append(csFP, r)
+			} else {
+				fpCallerRegs = append(fpCallerRegs, r)
 			}
 		}
 	} else {
@@ -1196,7 +1218,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			ivIdx  int
 			val    uint16
 			end    int32
-			weight uint32
+			weight uint64
 			reg    Reg
 		}
 		active := make([]activeItem, 0, 32)
@@ -1227,8 +1249,35 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			pick := regNone
 			// Try bidirectional Phi coalescing hint first.
 			if tgt := phiTargetOf[iv.val]; tgt != railIRNoVal {
-				if hr := f.nodes[tgt].physReg; hr != regNone && !usedMask.has(hr) && (!iv.crossCall || !clob.has(hr)) {
-					pick = hr
+				if hr := f.nodes[tgt].physReg; hr != regNone && (!iv.crossCall || !clob.has(hr)) {
+					if !usedMask.has(hr) {
+						pick = hr
+					} else if f.nodes[tgt].op == irPhi && lastRealUse[tgt] <= iv.start {
+						// Zero-move loop backedge Phi coalescing: tgt's last real use is at or
+						// before iv.start (e.g. i_next = phi_i + 1) and tgt is not live-out of
+						// iv's block. Reuse tgt's register directly!
+						ivBlk := f.nodes[iv.val].block
+						if (liveOut[int(ivBlk)*words+int(tgt>>6)] & (uint64(1) << (tgt & 63))) == 0 {
+							for ai := range active {
+								if active[ai].val == tgt && active[ai].reg == hr {
+									f.nodes[iv.val].physReg = hr
+									if iv.end > active[ai].end {
+										active[ai].end = iv.end
+									}
+									if iv.weight > active[ai].weight {
+										active[ai].weight = iv.weight
+									}
+									active[ai].val = iv.val
+									active[ai].ivIdx = idx
+									pick = hr
+									break
+								}
+							}
+							if pick != regNone {
+								continue
+							}
+						}
+					}
 				}
 			}
 			if pick == regNone {

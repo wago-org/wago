@@ -24,16 +24,22 @@ type irMergeIncoming struct {
 }
 
 type irCtrlFrame struct {
-	kind       uint8 // 0=func, 1=block, 2=loop, 3=if
-	resType    machineType
-	stackBase  int
-	hdrBlk     uint16 // loop header (for loop) or merge block (for block/if/func)
-	elseBlk    uint16 // for if
-	hasElse    bool
-	ifEntryDef []uint16 // snapshot of curDefs at `if` entry
-	loopPhis   []uint16 // phi indices (in fn.phis) created at loop header
-	incoming   []irMergeIncoming
+	kind        uint8 // 0=func, 1=block, 2=loop, 3=if, 4=unreachable, 5=inline
+	resType     machineType
+	stackBase   int
+	hdrBlk      uint16 // loop header (for loop) or merge block (for block/if/func)
+	elseBlk     uint16 // for if
+	hasElse     bool
+	ifEntryDef  []uint16 // snapshot of curDefs at `if` entry
+	loopPhis    []uint16 // phi indices (in fn.phis) created at loop header
+	incoming    []irMergeIncoming
+	gvnMark     int
 	unreachable bool
+}
+
+type irGVNUndo struct {
+	slot uint8
+	prev irGVNEntry
 }
 
 type irGVNEntry struct {
@@ -55,6 +61,7 @@ type irBuilder struct {
 	classifier     wasm.ModuleInstructionClassifier
 	inlineTargets  inlineTargetTable
 	calleeClobbers []calleeClobberSummary
+	immutableTable immutableTableHint
 	importedFuncs  int
 	localTypes     []machineType
 	curBlk         uint16
@@ -67,7 +74,21 @@ type irBuilder struct {
 	inlineDepth    int
 	inliningStack  [4]int // local func indices currently being inlined (prevents recursion)
 	gvn            [256]irGVNEntry
+	gvnUndo        []irGVNUndo
 	defPool        []uint16 // flat backing pool for frame def snapshots
+}
+
+func (b *irBuilder) gvnSet(idx uint8, entry irGVNEntry) {
+	b.gvnUndo = append(b.gvnUndo, irGVNUndo{slot: idx, prev: b.gvn[idx]})
+	b.gvn[idx] = entry
+}
+
+func (b *irBuilder) gvnUnwind(mark int) {
+	for len(b.gvnUndo) > mark {
+		u := b.gvnUndo[len(b.gvnUndo)-1]
+		b.gvnUndo = b.gvnUndo[:len(b.gvnUndo)-1]
+		b.gvn[u.slot] = u.prev
+	}
 }
 
 func (b *irBuilder) snapDefs() []uint16 {
@@ -112,17 +133,18 @@ func (b *irBuilder) addNode(n irNode) (uint16, error) {
 }
 
 func (b *irBuilder) addConst(op irOp, typ machineType, bits uint64) (uint16, error) {
-	// GVN constants within current block.
+	// Dominator-scoped GVN for constants.
 	h := uint32(op)*31 ^ uint32(bits) ^ uint32(bits>>32)*17
-	slot := &b.gvn[h&255]
-	if slot.block == b.curBlk && slot.op == op && slot.typ == typ && b.fn.nodes[slot.val].imm64 == bits {
+	idx := uint8(h & 255)
+	slot := &b.gvn[idx]
+	if slot.block != railIRNoBlock && slot.op == op && slot.typ == typ && b.fn.nodes[slot.val].imm64 == bits {
 		return slot.val, nil
 	}
 	id, err := b.addNode(irNode{op: op, typ: typ, imm64: bits})
 	if err != nil {
 		return railIRNoVal, err
 	}
-	*slot = irGVNEntry{block: b.curBlk, op: op, typ: typ, val: id}
+	b.gvnSet(idx, irGVNEntry{block: b.curBlk, op: op, typ: typ, val: id})
 	return id, nil
 }
 
@@ -132,8 +154,9 @@ func (b *irBuilder) addGVNNode(n irNode, useMemEpoch bool) (uint16, error) {
 		ep = b.memEpoch
 	}
 	h := uint32(n.op)*31 ^ uint32(n.arg0)*131 ^ uint32(n.arg1)*977 ^ n.imm32*17 ^ uint32(n.sub)*7 ^ ep*13
-	slot := &b.gvn[h&255]
-	if slot.block == b.curBlk && slot.epoch == ep && slot.op == n.op && slot.typ == n.typ &&
+	idx := uint8(h & 255)
+	slot := &b.gvn[idx]
+	if slot.block != railIRNoBlock && slot.epoch == ep && slot.op == n.op && slot.typ == n.typ &&
 		slot.sub == n.sub && slot.arg0 == n.arg0 && slot.arg1 == n.arg1 && slot.imm32 == n.imm32 {
 		return slot.val, nil
 	}
@@ -141,10 +164,10 @@ func (b *irBuilder) addGVNNode(n irNode, useMemEpoch bool) (uint16, error) {
 	if err != nil {
 		return railIRNoVal, err
 	}
-	*slot = irGVNEntry{
+	b.gvnSet(idx, irGVNEntry{
 		block: b.curBlk, epoch: ep, op: n.op, typ: n.typ, sub: n.sub,
 		arg0: n.arg0, arg1: n.arg1, imm32: n.imm32, val: id,
-	}
+	})
 	return id, nil
 }
 
@@ -278,6 +301,7 @@ func buildRailIR(
 	body []byte,
 	inlineTargets inlineTargetTable,
 	calleeClobbers []calleeClobberSummary,
+	immutableTable immutableTableHint,
 ) (*irFunc, error) {
 	if len(localTypes) > railIRMaxLocals || len(ft.Results) > 1 {
 		return nil, errRailIRFallback
@@ -307,12 +331,17 @@ func buildRailIR(
 		classifier:     wasm.NewModuleInstructionClassifier(m, true),
 		inlineTargets:  inlineTargets,
 		calleeClobbers: calleeClobbers,
+		immutableTable: immutableTable,
 		importedFuncs:  m.ImportedFuncCount(),
 		localTypes:     localTypes,
 		curDefs:        make([]uint16, len(localTypes)),
 		valStack:       make([]uint16, 0, 64),
 		ctrl:           make([]irCtrlFrame, 0, 32),
+		gvnUndo:        make([]irGVNUndo, 0, 128),
 		defPool:        make([]uint16, 0, len(localTypes)*8),
+	}
+	for i := range b.gvn {
+		b.gvn[i].block = railIRNoBlock
 	}
 
 	entryBlk, err := b.newBlock(0)
@@ -438,7 +467,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				return err
 			}
 			b.ctrl = append(b.ctrl, irCtrlFrame{
-				kind: 1, resType: rt, stackBase: len(b.valStack), hdrBlk: mergeBlk,
+				kind: 1, resType: rt, stackBase: len(b.valStack), hdrBlk: mergeBlk, gvnMark: len(b.gvnUndo),
 			})
 
 		case 0x03: // loop
@@ -451,6 +480,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				return errRailIRFallback
 			}
 			b.loopDepth++
+			b.memEpoch++
 			hdrBlk, err := b.newBlock(b.loopDepth)
 			if err != nil {
 				return err
@@ -475,7 +505,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			}
 			b.ctrl = append(b.ctrl, irCtrlFrame{
 				kind: 2, resType: rt, stackBase: len(b.valStack),
-				hdrBlk: hdrBlk, loopPhis: loopPhis,
+				hdrBlk: hdrBlk, loopPhis: loopPhis, gvnMark: len(b.gvnUndo),
 			})
 
 		case 0x04: // if
@@ -510,7 +540,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			entryDefs := b.snapDefs()
 			b.ctrl = append(b.ctrl, irCtrlFrame{
 				kind: 3, resType: rt, stackBase: len(b.valStack),
-				hdrBlk: mergeBlk, elseBlk: elseBlk, ifEntryDef: entryDefs,
+				hdrBlk: mergeBlk, elseBlk: elseBlk, ifEntryDef: entryDefs, gvnMark: len(b.gvnUndo),
 			})
 			b.curBlk = thenBlk
 
@@ -531,6 +561,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			b.fn.blocks[b.curBlk].succ0 = fr.hdrBlk
 			b.recordBranchTo(len(b.ctrl)-1, b.curBlk, v)
 			fr.hasElse = true
+			b.gvnUnwind(fr.gvnMark)
 			b.valStack = b.valStack[:fr.stackBase]
 			copy(b.curDefs, fr.ifEntryDef)
 			b.curBlk = fr.elseBlk
@@ -677,6 +708,11 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				return errRailIRFallback
 			}
 			if err := b.lowerCall(int(idx)); err != nil {
+				return err
+			}
+
+		case 0x11: // call_indirect
+			if err := b.lowerCallIndirect(r); err != nil {
 				return err
 			}
 
@@ -854,6 +890,7 @@ func (b *irBuilder) handleEnd() error {
 	b.ctrl = b.ctrl[:idx]
 
 	if fr.kind == 5 { // end of inlined callee (with control flow)
+		b.gvnUnwind(fr.gvnMark)
 		if !b.unreachable {
 			var v uint16 = railIRNoVal
 			if fr.resType != mtNone {
@@ -945,6 +982,8 @@ func (b *irBuilder) handleEnd() error {
 	}
 
 	if fr.kind == 2 { // loop end
+		b.gvnUnwind(fr.gvnMark)
+		b.memEpoch++
 		b.loopDepth--
 		b.fn.blocks[fr.hdrBlk].loopEndBlk = b.curBlk
 		if b.unreachable {
@@ -955,6 +994,7 @@ func (b *irBuilder) handleEnd() error {
 	}
 
 	// block (1) or if (3)
+	b.gvnUnwind(fr.gvnMark)
 	if fr.kind == 3 && !fr.hasElse {
 		// Implicit empty else arm from elseBlk -> mergeBlk.
 		b.fn.blocks[fr.elseBlk].term = irTermJump
@@ -1063,6 +1103,7 @@ func (b *irBuilder) skipUnreachableOp(r *wasm.Reader, op byte, inlined bool) err
 			return errRailIRFallback
 		}
 		fr.hasElse = true
+		b.gvnUnwind(fr.gvnMark)
 		b.valStack = b.valStack[:fr.stackBase]
 		copy(b.curDefs, fr.ifEntryDef)
 		b.curBlk = fr.elseBlk
@@ -1096,7 +1137,7 @@ func (b *irBuilder) canInlineAcyclicCallee(body []byte) bool {
 			return false
 		}
 		switch op {
-		case 0x03, 0x0e, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x40, 0xfb, 0xfd, 0xfe:
+		case 0x03, 0x0e, 0x11, 0x12, 0x13, 0x14, 0x15, 0x40, 0xfb, 0xfd, 0xfe:
 			return false
 		case 0x02, 0x04:
 			if _, err := r.I64(); err != nil {
@@ -1122,8 +1163,8 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	if !ok || !sigFitsRegABI(ft) || len(ft.Results) > 1 {
 		return errRailIRFallback
 	}
-	// Zero-copy ValueID inlining for small acyclic local callees (including if/else/block)!
-	if b.inlineDepth < 2 && !b.inlineTargets.empty() && len(b.fn.nodes) < railIRMaxNodes-256 && len(b.fn.blocks) < railIRMaxBlocks-16 {
+	// Zero-copy ValueID inlining for small acyclic local callees (including if/else/block/nested calls)!
+	if b.inlineDepth < 3 && !b.inlineTargets.empty() && len(b.fn.nodes) < railIRMaxNodes-256 && len(b.fn.blocks) < railIRMaxBlocks-16 {
 		c := &b.m.Code[localIdx]
 		isRec := localIdx == b.funcIdx
 		for d := 0; d < b.inlineDepth; d++ {
@@ -1132,7 +1173,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				break
 			}
 		}
-		if !isRec && len(c.BodyBytes) <= 128 && b.canInlineAcyclicCallee(c.BodyBytes) {
+		if !isRec && len(c.BodyBytes) <= 192 && b.canInlineAcyclicCallee(c.BodyBytes) {
 			p := len(ft.Params)
 			nLoc := p
 			for _, lr := range c.Locals.Runs {
@@ -1205,6 +1246,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 						resType:   resT,
 						stackBase: len(b.valStack),
 						hdrBlk:    inlineExitBlk,
+						gvnMark:   len(b.gvnUndo),
 					}}
 					b.inliningStack[b.inlineDepth] = localIdx
 					b.inlineDepth++
@@ -1238,6 +1280,58 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	}
 	id, err := b.addNode(irNode{
 		op: irCall, typ: resT, arg0: uint16(argStart), arg1: uint16(p), imm32: uint32(localIdx),
+	})
+	if err != nil {
+		return err
+	}
+	if resT != mtNone {
+		b.pushVal(id)
+	}
+	return nil
+}
+
+func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
+	typeIdx, err := r.U32()
+	if err != nil {
+		return errRailIRFallback
+	}
+	tableIdx, err := r.U32()
+	if err != nil {
+		return errRailIRFallback
+	}
+	if tableIdx != 0 || !b.immutableTable.preparedLocal || b.importedFuncs != 0 {
+		return errRailIRFallback
+	}
+	ft, ok := b.m.TypeFunc(typeIdx)
+	if !ok || !sigFitsRegABI(ft) || len(ft.Results) > 1 {
+		return errRailIRFallback
+	}
+	if _, ok := b.m.StructuralTypeKeyChecked(typeIdx); !ok {
+		return errRailIRFallback
+	}
+	p := len(ft.Params)
+	if len(b.valStack) < p+1 {
+		return errRailIRFallback
+	}
+	idxVal, err := b.popVal()
+	if err != nil {
+		return err
+	}
+	argStart := len(b.fn.extraArgs)
+	b.fn.extraArgs = append(b.fn.extraArgs, b.valStack[len(b.valStack)-p:]...)
+	b.fn.extraArgs = append(b.fn.extraArgs, idxVal)
+	b.valStack = b.valStack[:len(b.valStack)-p]
+	b.memEpoch++
+	b.fn.hasAnyCall = true
+	resT := mtNone
+	if len(ft.Results) == 1 {
+		resT = mtOf(ft.Results[0])
+		if resT != mtI32 && resT != mtI64 && resT != mtF32 && resT != mtF64 {
+			return errRailIRFallback
+		}
+	}
+	id, err := b.addNode(irNode{
+		op: irCallIndirect, typ: resT, arg0: uint16(argStart), arg1: uint16(p + 1), imm32: typeIdx,
 	})
 	if err != nil {
 		return err
@@ -1360,10 +1454,10 @@ func (b *irBuilder) lowerStore(r *wasm.Reader, op byte) error {
 			loadTyp = mtF64
 		}
 		h := uint32(irLoad)*31 ^ uint32(addr)*131 ^ uint32(0)*977 ^ off*17 ^ uint32(sub)*7 ^ b.memEpoch*13
-		b.gvn[h&255] = irGVNEntry{
+		b.gvnSet(uint8(h&255), irGVNEntry{
 			block: b.curBlk, epoch: b.memEpoch, op: irLoad, typ: loadTyp, sub: sub,
 			arg0: addr, arg1: 0, imm32: off, val: val,
-		}
+		})
 	}
 	return nil
 }

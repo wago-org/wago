@@ -333,7 +333,7 @@ type irInterval struct {
 	val       uint16
 	start     int32
 	end       int32
-	weight    uint32 // loop-depth-weighted spill cost
+	weight    uint64 // loop-depth-weighted spill cost
 	isFloat   bool
 	isConst   bool
 	crossCall bool

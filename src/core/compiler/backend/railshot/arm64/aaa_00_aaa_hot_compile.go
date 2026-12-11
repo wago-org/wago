@@ -2250,7 +2250,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 			m, funcIdx, c.BodyBytes, ft, nLocals,
 			hostAdapter, guardMode, interruptible, modGlobals, hints,
 			gcFrameRoots, gcStructHelpers, gcArrayHelpers, customInstructions,
-			inlineTargets, calleeHints, policy, sc,
+			inlineTargets, calleeHints, immutableTable, policy, sc,
 		); rErr == nil {
 			return rCode, rRelocs, rInternal, nil
 		}

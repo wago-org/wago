@@ -17,6 +17,7 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
+	"github.com/wago-org/wago/src/core/runtime"
 	"github.com/wago-org/wago/src/core/runtime/abi"
 )
 
@@ -1439,6 +1440,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irCall:
 		e.emitCall(nd)
 
+	case irCallIndirect:
+		e.emitCallIndirect(nd)
+
 	case irUnreachable:
 		e.f.trapAlways(trapUnreachable)
 	}
@@ -1859,6 +1863,100 @@ func (e *irEmitter) emitCall(nd *irNode) {
 	}
 }
 
+func (e *irEmitter) emitCallIndirect(nd *irNode) {
+	e.clobberX16()
+	a := e.f.a
+	typeIdx := nd.imm32
+	canon, _ := e.f.m.StructuralTypeKeyChecked(typeIdx)
+	nArgs := nd.arg1 - 1
+	idxVal := e.ir.extraArgs[nd.arg0+nArgs]
+
+	// 1. Load table 0 descriptor into X16 and zero-extended 32-bit index into X17.
+	e.f.loadTableDescriptor(X16, 0)
+	idxNd := &e.ir.nodes[idxVal]
+	if idxNd.physReg != regNone {
+		a.MovReg32(X17, idxNd.physReg)
+	} else if idxNd.op.isConst() {
+		a.MovImm32(X17, int32(idxNd.imm64))
+	} else {
+		a.Load32(X17, SP, uint32(e.spillOff(idxNd.homeSlot)))
+	}
+
+	// 2. Table bounds check (LR is saved in prologue and clobbered by BLR anyway).
+	a.Load32(LR, X16, 0)
+	a.CmpReg32(X17, LR)
+	e.f.trapIf(condAE, trapIndirectOOB)
+
+	// 3. Entry pointer: X16 = tbl + (idx << 5).
+	a.AddShifted(X16, X16, X17, 5, false)
+
+	// 4. Null entry check (must precede signature check per Wasm spec).
+	a.Load64(X17, X16, 8)
+	e.f.trapIfZero(X17, true, true, trapIndirectOOB)
+
+	// 5. Structural signature check (elided when table 0 is uniformly typed with canon).
+	if !(e.f.immutableTableTyped && e.f.immutableTableType == canon) {
+		a.Load64(LR, X16, 8+runtime.TableEntrySigKeyOffset)
+		a.MovImm64(X17, canon)
+		a.CmpReg64(LR, X17)
+		e.f.trapIf(condNE, trapIndirectSig)
+	}
+
+	// 6. Validate internal same-instance home tag.
+	a.Load64(LR, X16, 24)
+	if !a.OrrImm64(X17, linMemReg, abi.FuncRefInternalHomeTag) {
+		a.MovImm64(X17, abi.FuncRefInternalHomeTag)
+		a.Orr64(X17, linMemReg, X17)
+	}
+	a.CmpReg64(LR, X17)
+	e.f.trapIf(condNE, trapTailUnsupported)
+
+	// 7. Load entry code pointer into X16 (preserved across emitParallelMoves).
+	a.Load64(X16, X16, 8)
+
+	// 8. Stage call arguments into X0..X7 / V0..V7.
+	var gpMoves, fpMoves []irParMove
+	gpIdx, fpIdx := 0, 0
+	for i := uint16(0); i < nArgs; i++ {
+		argV := e.ir.extraArgs[nd.arg0+i]
+		aNd := &e.ir.nodes[argV]
+		src := e.valLoc(argV)
+		if aNd.typ.isFloat() {
+			dst := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: aNd.typ}
+			fpMoves = append(fpMoves, irParMove{dst: dst, src: src})
+			fpIdx++
+		} else {
+			dst := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: aNd.typ}
+			gpMoves = append(gpMoves, irParMove{dst: dst, src: src})
+			gpIdx++
+		}
+	}
+	e.emitParallelMoves(gpMoves, false)
+	e.emitParallelMoves(fpMoves, true)
+
+	a.Blr(X16)
+
+	if nd.typ != mtNone && !nd.dead {
+		if nd.typ.isFloat() {
+			d := e.destFP(nd, 0)
+			if d != 0 {
+				a.FmovReg(d, 0, nd.typ == mtF64)
+			}
+			e.commitFP(nd, d)
+		} else {
+			d := e.destGP(nd, X0)
+			if d != X0 {
+				if nd.typ == mtI64 {
+					a.MovReg64(d, X0)
+				} else {
+					a.MovReg32(d, X0)
+				}
+			}
+			e.commitGP(nd, d)
+		}
+	}
+}
+
 func (e *irEmitter) addColdStub(pred, succ uint16) int {
 	idx := len(e.coldStubs)
 	e.coldStubs = append(e.coldStubs, irColdEdgeStub{pred: pred, succ: succ})
@@ -2254,6 +2352,7 @@ func tryCompileRailIR(
 	customInstructions map[uint32]railcore.CustomInstruction,
 	inlineTargets inlineTargetTable,
 	calleeHints []funcHints,
+	immutableTable immutableTableHint,
 	policy CodegenPolicy,
 	sc *scratch,
 ) ([]byte, []callReloc, int, error) {
@@ -2305,13 +2404,57 @@ func tryCompileRailIR(
 	if sc != nil {
 		calleeClobbers = sc.calleeClobbers
 	}
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, calleeClobbers)
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, calleeClobbers, immutableTable)
 	if err != nil {
 		return nil, nil, 0, err
 	}
 	defer releaseIRFunc(ir)
 
 	ir.computeRPO()
+	// Defer simple call-free array/numeric innermost loops to Level 1 where
+	// Wago's NEON SIMD auto-vectorizers and scalar loop unrollers apply.
+	if !forceAll && !ir.hasAnyCall {
+		rpoIdx := make([]int, len(ir.blocks))
+		for i := range rpoIdx {
+			rpoIdx[i] = -1
+		}
+		for i, bid := range ir.rpo {
+			rpoIdx[bid] = i
+		}
+		for ri, bid := range ir.rpo {
+			hdr := &ir.blocks[bid]
+			if !hdr.isLoopHdr {
+				continue
+			}
+			endRPO := ri
+			for _, p := range hdr.preds {
+				if rpoIdx[p] > endRPO {
+					endRPO = rpoIdx[p]
+				}
+			}
+			if hdr.loopEndBlk != railIRNoBlock && rpoIdx[hdr.loopEndBlk] > endRPO {
+				endRPO = rpoIdx[hdr.loopEndBlk]
+			}
+			loopBlks := 0
+			loopNodes := 0
+			hasNested := false
+			for j := ri; j <= endRPO; j++ {
+				b := &ir.blocks[ir.rpo[j]]
+				if b.loopDepth < hdr.loopDepth {
+					continue
+				}
+				if j > ri && b.isLoopHdr {
+					hasNested = true
+					break
+				}
+				loopBlks++
+				loopNodes += len(b.nodes)
+			}
+			if !hasNested && loopBlks <= 4 && loopNodes <= 256 {
+				return nil, nil, 0, errRailIRFallback
+			}
+		}
+	}
 	ir.runDCE()
 	ir.runLICM(guardMode)
 	ir.splitCallFreeLoopExits()
@@ -2403,8 +2546,12 @@ func tryCompileRailIR(
 		calleeSavedABI:    csABI,
 		calleeSavedGPMask: csGP,
 		calleeSavedFPMask: csFP,
-		adapterBacklink:   sc.moduleNeedsAdapterBacklink(calleeHints),
-		traceFuncIdx:      uint32(m.ImportedFuncCount() + funcIdx),
+		adapterBacklink:        sc.moduleNeedsAdapterBacklink(calleeHints),
+		traceFuncIdx:           uint32(m.ImportedFuncCount() + funcIdx),
+		immutableLocalTable:    immutableTable.local,
+		immutablePreparedTable: immutableTable.preparedLocal,
+		immutableTableType:     immutableTable.typeKey,
+		immutableTableTyped:    immutableTable.typed,
 	}
 	if guardMode {
 		f.memSizeReg = regNone

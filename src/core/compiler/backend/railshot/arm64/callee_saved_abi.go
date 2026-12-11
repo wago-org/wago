@@ -56,7 +56,10 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 	if !hasAnyCall {
 		return 0, 0
 	}
-	gp := calleeSavedGPBaseMask
+	gp := calleeSavedGPBaseMask | 1<<X24 | 1<<X25
+	if opts.ElideBoundsChecks {
+		gp = calleeSavedGPGuardMask
+	}
 	if hasModuleEH {
 		// X22 carries the active exception-handler chain across internal calls.
 		gp = gp.remove(ehReg)
