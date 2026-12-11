@@ -382,6 +382,9 @@ func (f *fn) frameColdEdges(fr *ctrlFrame) []coldEdge {
 // backedge by forgetting clean slot guarantees. Keep canonical loop-contained
 // targets; acyclic targets can retain registers without that repeated cost.
 func (f *fn) registerOnlyMergeFor(fr *ctrlFrame) bool {
+	if registerOnlyMergeEnabled && !f.moduleEH && f.gcDisableLegacyHandleCast {
+		return true
+	}
 	return registerOnlyMergeEnabled && !f.moduleEH && (!registerMergeLoopLimitEnabled || fr.kind != cfLoop && fr.has(ctrlAcyclicLocalMerge))
 }
 
@@ -534,6 +537,9 @@ func (f *fn) frameDepthTypesForFrame(fr *ctrlFrame, parameters bool) []machineTy
 // deferred nodes, then rebuilds the stack model as canonical slot entries with
 // all registers freed. v128 values occupy two adjacent 8-byte slots.
 func (f *fn) flush() {
+	f.v6StructBaseLocal = 0
+	f.v6FreshNurseryLocalMask = 0
+	f.v6FreshNurseryStackID = nilNodeID
 	f.stats.addFlush()
 	f.invalidateGlobalsCache() // the cached cell ptr must not span a call/control boundary
 	f.invalidateBoundsCert()   // bounds facts are valid only within a straight-line region
@@ -769,6 +775,26 @@ func (f *fn) popCtrl() {
 	if f.loopLocalParams.depth == uint32(last+1) {
 		f.loopLocalParams = loopLocalParamHomes{}
 	}
+	if f.v6ArrLoopDepth == last+1 {
+		f.reserved = f.reserved.remove(f.v6ArrBaseReg).remove(f.v6ArrLenReg)
+		if f.v6ArrLocal2 >= 0 {
+			f.reserved = f.reserved.remove(f.v6ArrBaseReg2).remove(f.v6ArrLenReg2)
+		}
+		f.v6ArrLoopDepth = 0
+		f.v6ArrLocal = -1
+		f.v6ArrBaseReg = regNone
+		f.v6ArrLenReg = regNone
+		f.v6ArrLocal2 = -1
+		f.v6ArrBaseReg2 = regNone
+		f.v6ArrLenReg2 = regNone
+		f.v6ArrBCEIdxLocal = -1
+		f.v6ArrBCE1 = false
+		f.v6ArrBCE2 = false
+	}
+	if f.v6IfGuardDepth == last+1 {
+		f.v6IfGuardDepth = 0
+	}
+	f.v6PendingArrLen = 0
 	fr := f.ctrl[last]
 	f.ctrl[last] = ctrlFrame{mergeIndex: fr.mergeIndex}
 	f.ctrl = f.ctrl[:last]
@@ -965,6 +991,14 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 			return err
 		}
 	}
+	if kind == cfIf && !f.unreachable && f.gcDisableLegacyHandleCast && f.v6LastCmpDepth != 0 {
+		if top := f.s.back(); top != nil && f.v6LastCmpDepth == int(f.s.id(top))+1 {
+			f.v6IfGuardDepth = len(f.ctrl) + 1
+			f.v6IfGuardIdx = f.v6LastCmpIdx
+			f.v6IfGuardBound = f.v6LastCmpBound
+		}
+		f.v6LastCmpDepth = 0
+	}
 	fr := ctrlFrame{kind: kind, paramN: pN, resultN: rN, controlSite: -1, res0: res0, types: frameTypes}
 	f.setInlineNonzeroPredicate(predicate)
 	if kind == cfLoop && len(f.ctrl) == 1 {
@@ -974,9 +1008,14 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		}
 	}
 	if kind == cfLoop {
+		var keepNonNull uint64
+		if f.gcDisableLegacyHandleCast && !f.unreachable && f.v6NullCheckedLocalMask != 0 {
+			keepNonNull = f.v6LoopPreservesNonNull(r, f.v6NullCheckedLocalMask)
+		}
 		// A loop header is also reached by backedges whose assignment versions
 		// are not represented by the current preheader state.
 		f.clearLocalValueFacts()
+		f.v6NullCheckedLocalMask = keepNonNull
 	}
 
 	fr.set(ctrlEntryUnreachable, f.unreachable)
@@ -1077,11 +1116,21 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		return nil
 	}
 	if kind == cfIf {
+		ifDepth := len(f.ctrl)
+		if f.gcDisableLegacyHandleCast && ifDepth < len(f.v6IfEntryNullChecked) {
+			f.v6IfEntryNullChecked[ifDepth] = f.v6NullCheckedLocalMask
+			f.v6IfEntryStructBase[ifDepth] = 0
+			f.v6IfFalseNonNull[ifDepth] = 0
+		}
 		if !fr.has(ctrlCallFreeRegion) {
 			f.convergeFrameEntryState(&fr) // header snapshot: else entry / cond-false edge state
 		}
 		if isFusableCondition(f.s.back()) {
 			cond := f.s.back()
+			nonNullLocal := f.v6CondNonNullLocal(cond, true)
+			if falseLocal := f.v6CondNonNullLocal(cond, false); falseLocal >= 0 && falseLocal < 64 && ifDepth < len(f.v6IfFalseNonNull) {
+				f.v6IfFalseNonNull[ifDepth] = int8(falseLocal + 1)
+			}
 			f.flushBelow(cond)
 			if f.opt(optZeroBranch) {
 				if creg, cOwned, wide, ok := f.condenseSimpleEqzOperand(cond); ok {
@@ -1097,6 +1146,9 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 						f.release(creg)
 					}
 					f.stats.peep("zero-branch")
+					if f.gcDisableLegacyHandleCast && ifDepth < len(f.v6IfEntryStructBase) {
+						f.v6IfEntryStructBase[ifDepth] = f.v6StructBaseLocal
+					}
 					f.pushCtrl(&fr)
 					return nil
 				}
@@ -1106,7 +1158,13 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 			f.setFrameBaseTypes(&fr, f.currentLogicalTypes()[:fr.height])
 			f.captureGCFrameShape(&fr)
 			fr.controlSite = f.a.Bcond(invertCond(cc)) // to else/end when false
+			if f.gcDisableLegacyHandleCast && ifDepth < len(f.v6IfEntryStructBase) {
+				f.v6IfEntryStructBase[ifDepth] = f.v6StructBaseLocal
+			}
 			f.pushCtrl(&fr)
+			if nonNullLocal >= 0 {
+				f.v6MarkLocalNullChecked(nonNullLocal)
+			}
 			return nil
 		}
 		creg, cOwned := f.materializeRead(f.popValue()) // the test only reads: a pinned local needs no copy
@@ -1152,6 +1210,12 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				// Keep live pins in registers and reload only memory-resident ones.
 				// With no call in the body, every backedge preserves that state.
 				f.prepareCallFreeLoopEntry()
+			} else if f.gcDisableLegacyHandleCast && !f.moduleEH && registerOnlyMergeEnabled && !f.v6LoopHasWasmCall(r) {
+				// v6 GC ops (struct.new/get/set, array.new/get/set) stay in registers
+				// on the 99.95% fast path; keep loop headers in lsReg so modified
+				// pinned locals don't write-through to stack on every iteration.
+				f.prepareCallFreeLoopEntry()
+				f.convergeFrameBranchState(&fr) // records the all-lsReg target
 			} else {
 				// Calling loops keep callee-saved pins in registers (lsReg) and
 				// demote caller-saved pins to lsMem so backedges never reload
@@ -1164,7 +1228,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		if kind == cfLoop {
 			f.settleByteBoundsPhase()
 			if pN == 0 && rN == 0 {
-				if (!recipeFacts.complete || recipeFacts.hasAndOrPopcnt) && f.emitPopcountLoopSummary(r) {
+				if !f.gcStructHelpers && !f.gcArrayHelpers && (!recipeFacts.complete || recipeFacts.hasAndOrPopcnt) && f.emitPopcountLoopSummary(r) {
 					fr.controlSite = f.a.Len()
 					f.pushCtrl(&fr)
 					return nil
@@ -1222,6 +1286,12 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				}
 			}
 			f.beginLoopLocalLease(r, &fr)
+			if f.gcDisableLegacyHandleCast && f.gcArrayHelpers && f.v6ArrLoopDepth == 0 && pN == 0 && rN == 0 {
+				f.tryHoistV6LoopArray(r)
+			}
+			if f.gcDisableLegacyHandleCast && f.gcStructHelpers && f.v6ArrLoopDepth == 0 && f.v6AllocLoopDepth == 0 && pN == 0 && rN == 0 && !f.moduleEH {
+				f.tryHoistV6LoopAlloc(r)
+			}
 			f.preloadScopedLoopConsts(&fr, loopConstCallsPreservePins)
 			f.preloadScopedFloatConsts(r)
 			if !f.alignCountedLoopBody(r, &fr) {
@@ -1254,15 +1324,24 @@ func (f *fn) markEHReferenceResults(fr *ctrlFrame) {
 func (f *fn) opEnd(r *wasm.Reader) error {
 	last := len(f.ctrl) - 1
 	fr := f.ctrl[last]
-	if fr.kind != cfFunc {
-		defer f.clearLocalValueFacts()
+	err := f.opEndInner(r, last, fr)
+	postV6NonNull := f.v6NullCheckedLocalMask
+	if fr.has(ctrlLoopConstScope) {
+		f.releaseScopedLoopConsts(uint8(fr.flags >> 12))
 	}
 	if fr.kind == cfLoop {
-		defer f.releaseScopedFloatConsts(last + 1)
+		f.releaseScopedFloatConsts(last + 1)
 	}
-	if fr.has(ctrlLoopConstScope) {
-		defer f.releaseScopedLoopConsts(uint8(fr.flags >> 12))
+	if fr.kind != cfFunc {
+		f.clearLocalValueFacts()
+		if postV6NonNull != 0 && fr.kind == cfIf && !fr.has(ctrlEntryUnreachable) {
+			f.v6NullCheckedLocalMask = postV6NonNull
+		}
 	}
+	return err
+}
+
+func (f *fn) opEndInner(r *wasm.Reader, last int, fr ctrlFrame) error {
 	if fr.kind == cfLoop && f.linearSumLoopDepth == uint16(last+1) {
 		f.linearSumLoop = 0
 		f.linearSumLoopDepth = 0
@@ -1399,7 +1478,7 @@ func (f *fn) opEnd(r *wasm.Reader) error {
 			if fr.res0.isFloat() {
 				f.fld(mergeFReg, SP, f.spillOff(slot), fr.res0 == mtF64) // passthrough → mergeFReg
 			} else {
-				f.ld64(mergeReg, SP, f.spillOff(slot)) // passthrough value → mergeReg
+				f.ld64(f.frameMergeGPReg(&fr), SP, f.spillOff(slot)) // passthrough value → mergeReg
 			}
 		}
 		// Converge the cond-false edge from the header snapshot into the end state
@@ -1477,7 +1556,7 @@ func (f *fn) opEnd(r *wasm.Reader) error {
 			if fr.res0.isFloat() {
 				result = f.pushFReg(mergeFReg, fr.res0)
 			} else {
-				result = f.pushReg(mergeReg, fr.res0)
+				result = f.pushReg(f.frameMergeGPReg(&fr), fr.res0)
 			}
 			if len(resultGCRoots) != 0 {
 				result.st.setGCRoot(resultGCRoots[0])
@@ -1503,6 +1582,44 @@ func (f *fn) opEnd(r *wasm.Reader) error {
 			f.patchBranch26(skip, f.a.Len())
 		}
 		f.ehTryDepth--
+	}
+	if f.gcDisableLegacyHandleCast && fr.kind == cfIf && !fr.has(ctrlHasElse) && !fr.has(ctrlEntryUnreachable) &&
+		firstEnd == 0 && secondEnd == 0 && len(ends) == 0 && len(coldEdges) == 0 &&
+		last < len(f.v6IfEntryNullChecked) {
+		if !fallthroughReachable {
+			f.v6NullCheckedLocalMask = f.v6IfEntryNullChecked[last]
+			f.v6StructBaseLocal = f.v6IfEntryStructBase[last]
+			if f.v6IfFalseNonNull[last] > 0 {
+				f.v6MarkLocalNullChecked(int(f.v6IfFalseNonNull[last] - 1))
+			}
+		} else {
+			f.v6NullCheckedLocalMask &= f.v6IfEntryNullChecked[last]
+			if f.v6StructBaseLocal != f.v6IfEntryStructBase[last] {
+				f.v6StructBaseLocal = 0
+			}
+		}
+	} else if f.gcDisableLegacyHandleCast && fr.kind == cfIf && fr.has(ctrlHasElse) && !fr.has(ctrlEntryUnreachable) &&
+		secondEnd == 0 && len(ends) == 0 && len(coldEdges) == 0 &&
+		(firstEnd == 0 || !f.v6IfThenUnreachable[last]) && last < len(f.v6IfEntryNullChecked) {
+		if !f.v6IfThenUnreachable[last] && fallthroughReachable {
+			f.v6NullCheckedLocalMask &= f.v6IfThenEndNullChecked[last]
+		} else if !f.v6IfThenUnreachable[last] && !fallthroughReachable {
+			f.v6NullCheckedLocalMask = f.v6IfThenEndNullChecked[last]
+		}
+		// else if thenUnreachable && fallthroughReachable: keep else's f.v6NullCheckedLocalMask
+	} else {
+		f.v6NullCheckedLocalMask = 0
+	}
+	if f.v6AllocLoopDepth == last+1 {
+		if !f.unreachable {
+			f.flushV6HoistedAllocPtr()
+		}
+		f.reserved = f.reserved.remove(X12).remove(X13)
+		if f.v6AllocLoopHasHdr {
+			f.reserved = f.reserved.remove(X8)
+			f.v6AllocLoopHasHdr = false
+		}
+		f.v6AllocLoopDepth = 0
 	}
 	f.finishDotLoop(last + 1)
 	f.finishByteReduceLoop(last + 1)
@@ -1578,14 +1695,22 @@ func (f *fn) opBrWithArithmeticFlags(r *wasm.Reader, conditional bool, arithmeti
 	// per-target and happens after the label frame is resolved.)
 	if conditional && isFusableCondition(f.s.back()) {
 		top := f.s.back()
+		nonNullLocal := f.v6CondNonNullLocal(top, false)
 		idx, err := r.U32()
 		if err != nil {
 			return err
 		}
 		if done, err := f.brIfSimpleEqz(r, top, idx); done || err != nil {
+			if err == nil && nonNullLocal >= 0 {
+				f.v6MarkLocalNullChecked(nonNullLocal)
+			}
 			return err
 		}
-		return f.brIfFused(top, idx)
+		err = f.brIfFused(top, idx)
+		if err == nil && nonNullLocal >= 0 {
+			f.v6MarkLocalNullChecked(nonNullLocal)
+		}
+		return err
 	}
 	var creg Reg
 	cOwned := false

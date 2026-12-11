@@ -624,6 +624,10 @@ type fn struct {
 	gcTypeSubtypingRefTest   bool // typed function tests/casts resolve exact declared type identity after dynamic loads
 	gcStructHelpers          bool // exact staged numeric struct ops use the same parked Go re-entry frame
 	gcArrayHelpers           bool // exact staged numeric array ops use the same parked Go re-entry frame
+	gcV6ABI                  bool // v6 WasmGC cage+MutatorCtx inline ABI (R12=CAGE_BASE, R13=MUTATOR_CTX)
+	v6StructType             uint32
+	v6StructField            uint32
+	v6ArrayType              uint32
 	gcFrameRoots             *shared.GCFrameRootPlan
 	gcCallsiteIndex          int
 	compactFrameHeader       bool   // register ABI: no wrapper results-pointer header
@@ -908,6 +912,7 @@ type scratch struct {
 	stackCap              int    // deferred initial reservation for function-level fallback
 	mappedOperands        bool   // amortize mapping setup across a nontrivial module
 	taskDirectCalls       bool   // local direct calls cannot yield to a TinyGo task
+	v6GCABI               bool   // cached WAGO_GC_PROFILE != "" per module compile
 	guardVectorCache      bool
 	controlCap            int        // target control frames, reserved with the first fallback
 	asm                   *amd64.Asm // the x86-64 encoder byte buffer
@@ -1825,6 +1830,9 @@ type CompileOptions struct {
 	// helper products selected by src/wago. It is compile-only and never serialized.
 	GCArrayHelpers bool
 
+	// GCV6ABI selects the v6 WasmGC 32-bit WasmRef cage ABI (SLUICE/DREDGE/BUMP).
+	GCV6ABI bool
+
 	// GCFrameRoots is the optional exact single-frame GC root-publication plan.
 	// The backend verifies allocating helper stack shape and records final frame
 	// size. It is absent for ordinary modules and unsupported products.
@@ -2060,7 +2068,10 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 	if deferSingleFuncGCResolver {
 		allHints[0].flags.set(hintGCDeferredResolver)
 	}
-	modGlobals := pickModuleGlobals(m, nGlobals, globalScores)
+	var modGlobals []moduleGlobalPin
+	if !opts.GCStructHelpers && !opts.GCArrayHelpers {
+		modGlobals = pickModuleGlobals(m, nGlobals, globalScores)
+	}
 	hostAdapters, err := shared.HostAdapterSet(m)
 	if err != nil {
 		return nil, fmt.Errorf("amd64: host adapter analysis: %w", err)
@@ -2159,6 +2170,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc := owner.prepare(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
 		sc.mappedOperands = shouldMapOperands(totalBody)
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints)
+		sc.v6GCABI = opts.GCV6ABI
 		sc.amd64Features = opts.AMD64Features
 		sc.guardVectorCache = guardVectorCache
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
@@ -2433,12 +2445,14 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	pressureAt := shared.PressureThreshold(opts.MemoryPressureAt, codeCap)
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints)
+	v6GCABI := opts.GCV6ABI
 	var pressureBytes atomic.Int64
 	var pressureOnce sync.Once
 	for i := range states {
 		states[i] = workerState{scratch: newCompileScratch(stackCap), arena: make([]byte, 0, arenaCap)}
 		states[i].scratch.mappedOperands = shouldMapOperands(totalBody)
 		states[i].scratch.taskDirectCalls = taskDirectCalls
+		states[i].scratch.v6GCABI = v6GCABI
 		if regallocCheckEnabled {
 			shared.PrepareSourceWorker(&states[i].scratch.scalar, i, workers)
 		}
@@ -3900,6 +3914,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.immutableTables, f.importBindings = immutableTables, importBindings
 	f.stagedTailDescriptors = hints.flags.has(hintHasTailCall)
 	f.stats, f.policy, f.gcFrameRoots = stats, policy, gcFrameRoots
+	f.gcV6ABI = sc.v6GCABI
 	f.moduleEH, f.threadedMemory0 = moduleEH, mt0.Shared
 	f.hasLoop, f.moduleHasSIMD = hints.flags.has(hintHasLoop), moduleHasSIMD
 	f.compactLoopAlign32 = policy.EnabledOption(optCompactLoopAlign32) && len(c.BodyBytes) <= 64
@@ -4174,6 +4189,14 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		// a mutable basedata slot between concurrent executions.
 		gpPool = withoutReg(gpPool, RBP)
 		f.reserved = f.reserved.add(RBP)
+	}
+	if gcStructHelpers || gcArrayHelpers {
+		// Hard Invariant 1 (R14/g untouched) & Section 4.1 pinned GC regs:
+		// R12 = CAGE_BASE, R13 = MUTATOR_CTX.
+		for _, r := range [...]Reg{R12, R13, R14} {
+			gpPool = withoutReg(gpPool, r)
+			f.reserved = f.reserved.add(r)
+		}
 	}
 	if f.memSizeReg != regNone {
 		gpPool = withoutReg(gpPool, f.memSizeReg) // R15 is the module-wide memBytes cache
@@ -5021,6 +5044,9 @@ func (f *fn) prologue(localScores []uint32) {
 	a.SubRsp(0)                       // frame; imm32 patched after body
 	a.MovReg64(RBX, RSI)              // linMem → RBX (pinned for the whole function)
 	a.Store64(RSP, frResultsOff, RCX) // results ptr (trap cell ptr lives in basedata)
+	if f.gcV6ABI && (f.gcStructHelpers || f.gcArrayHelpers) {
+		f.emitV6LoadPinnedRegs(RAX)
+	}
 	if f.memSizeReg != regNone {
 		// Offset-0 entry: establish the module-wide memBytes cache. Direct wasm→wasm
 		// register-ABI calls skip this (the caller's value is valid by construction).
@@ -5168,6 +5194,9 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter, hasFloatConst, hasSIMD bool, 
 	gp, fp := 0, 0
 	if hostAdapter {
 		a.MovReg64(RBX, RSI) // linMem → RBX: the module-wide invariant the internal entry inherits
+		if f.gcV6ABI && (f.gcStructHelpers || f.gcArrayHelpers) {
+			f.emitV6LoadPinnedRegs(RAX)
+		}
 		if f.memSizeReg != regNone {
 			// Offset-0 entry (from Go, or an indirect call): establish the module-wide
 			// memBytes cache before the internal entry runs (which relies on it).

@@ -280,7 +280,7 @@ func (f *fn) planForwardMergeDeadLocals(r *wasm.Reader, target, source packedLoc
 		if !source.empty() {
 			state = source.get(slot)
 		}
-		if target.get(slot) != lsStackReg || state != lsMem {
+		if (target.get(slot) != lsStackReg && target.get(slot) != lsReg) || state != lsMem {
 			continue
 		}
 		d := f.locals[x]

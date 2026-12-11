@@ -40,6 +40,9 @@ const (
 	GCAllocatorTinyFixedBlock     = gc.AllocatorTinyFixedBlock
 	GCProfileThroughput           = gc.ProfileThroughput
 	GCProfileTiny                 = gc.ProfileTiny
+	GCProfileSluice               = gc.ProfileSluice
+	GCProfileDredge               = gc.ProfileDredge
+	GCProfileBump                 = gc.ProfileBump
 	GCRuntimeGenerational         = gc.RuntimeGenerational
 	GCRuntimeIncrementalMarkSweep = gc.RuntimeIncrementalMarkSweep
 )
@@ -183,6 +186,12 @@ func compileWithConfigAndInstructions(cfg *RuntimeConfig, wasmBytes []byte, inst
 		return nil, err
 	}
 	compiled, err := compileWithFrontendFeaturesAndInstructions(cfg, wasmBytes, cfg.frontendFeatures(), instructions)
+	if err == nil && compiled != nil && !compiled.gcV6ABI && compiled.requiredFeatures.IsEnabled(CoreFeatureGC) && len(compiled.v6SourceBytes) == 0 && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) {
+		compiled.v6SourceBytes = append([]byte(nil), wasmBytes...)
+		cfgCopy := *cfg
+		compiled.v6CompileCfg = &cfgCopy
+		compiled.v6VariantBox = &v6CompiledVariantBox{}
+	}
 	// TinyGo's conservative collector must not reclaim compiler inputs whose
 	// derived slices and pointers remain in use below this public boundary.
 	// Keep the complete owners live until decoding and code generation finish.
@@ -3074,6 +3083,11 @@ func (in *Instance) Invoke(export string, args ...uint64) ([]uint64, error) {
 		return in.invokeEntry(export, args, invocationContextSet{})
 	}
 	if hostFunctionImportsBuilt && in.syncMode {
+		if wasmGCBuilt && in.gc != nil && in.gc.V6Store() != nil && len(in.syncHosts) == 0 && !codeProfileEnabled {
+			if out, err, ok := in.tryInvokeCachedV6GC(export, args); ok {
+				return out, err
+			}
+		}
 		if goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64" {
 			if out, err, ok := in.tryInvokeCachedHostScalar1(export, args); ok {
 				return out, err
@@ -3109,6 +3123,11 @@ func (in *Instance) Invoke(export string, args ...uint64) ([]uint64, error) {
 			if out, err, ok := in.tryInvokeCachedMultiNumeric(export, args); ok {
 				return out, err
 			}
+		}
+	}
+	if in != nil && !in.syncMode && in.gc == nil && in.c != nil && len(in.c.v6LeafNoCalls) > 0 && !codeProfileEnabled {
+		if out, err, ok := in.tryInvokeCachedV6GC(export, args); ok {
+			return out, err
 		}
 	}
 	if in != nil && (!in.syncMode || in.executionFlags.Load()&executionFlagNativeScalarLeaf != 0 && in.c.boundedNativeScalarLeaf()) {

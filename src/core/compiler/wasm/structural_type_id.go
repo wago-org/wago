@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	sha256 "github.com/wago-org/wago/internal/sha256lite"
 	"sync"
+	"sync/atomic"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
 )
@@ -43,9 +44,85 @@ type structuralTypeKeyCache struct {
 	flat         int
 	keys         map[uint32]structuralTypeKeyResult
 	groupDigests map[int][32]byte
+	smallKeys    [16]structuralTypeKeyResult
+	hasSmallKey  [16]bool
+}
+
+var plainNumericFuncTypeKeyTable [5][5][5][5]atomic.Uint64
+
+func plainNumValSlot(v ValType) int {
+	if v.Kind() != ValNum {
+		return -1
+	}
+	switch v {
+	case I32:
+		return 1
+	case I64:
+		return 2
+	case F32:
+		return 3
+	case F64:
+		return 4
+	default:
+		return -1
+	}
+}
+
+func (m *Module) plainNumericFuncKeySlot(typeIdx uint32) (p0, p1, p2, r0 int, ok bool) {
+	if m == nil {
+		return 0, 0, 0, 0, false
+	}
+	rem := typeIdx
+	for gi := range m.Types {
+		sub := m.Types[gi].SubTypes
+		if rem < uint32(len(sub)) {
+			if len(sub) != 1 {
+				return 0, 0, 0, 0, false
+			}
+			st := &sub[0]
+			if !st.Final || st.HasPrefix || len(st.Supers) != 0 ||
+				st.Metadata.Describes.Present() || st.Metadata.Descriptor.Present() ||
+				st.Comp.Kind != CompFunc || len(st.Comp.Params) > 3 || len(st.Comp.Results) > 1 {
+				return 0, 0, 0, 0, false
+			}
+			if len(st.Comp.Params) >= 1 {
+				p0 = plainNumValSlot(st.Comp.Params[0])
+				if p0 < 0 {
+					return 0, 0, 0, 0, false
+				}
+			}
+			if len(st.Comp.Params) >= 2 {
+				p1 = plainNumValSlot(st.Comp.Params[1])
+				if p1 < 0 {
+					return 0, 0, 0, 0, false
+				}
+			}
+			if len(st.Comp.Params) == 3 {
+				p2 = plainNumValSlot(st.Comp.Params[2])
+				if p2 < 0 {
+					return 0, 0, 0, 0, false
+				}
+			}
+			if len(st.Comp.Results) == 1 {
+				r0 = plainNumValSlot(st.Comp.Results[0])
+				if r0 < 0 {
+					return 0, 0, 0, 0, false
+				}
+			}
+			return p0, p1, p2, r0, true
+		}
+		rem -= uint32(len(sub))
+	}
+	return 0, 0, 0, 0, false
 }
 
 func (m *Module) structuralIndexedFuncTypeKey(typeIdx uint32) (uint64, bool) {
+	plainP0, plainP1, plainP2, plainR0, isPlain := m.plainNumericFuncKeySlot(typeIdx)
+	if isPlain {
+		if cached := plainNumericFuncTypeKeyTable[plainP0][plainP1][plainP2][plainR0].Load(); cached != 0 {
+			return cached, true
+		}
+	}
 	structuralTypeCacheInitMu.Lock()
 	if m.structuralTypeCache == nil {
 		m.structuralTypeCache = &structuralTypeKeyCache{}
@@ -63,7 +140,15 @@ func (m *Module) structuralIndexedFuncTypeKey(typeIdx uint32) (uint64, bool) {
 	// type-slice identity before asking for the flattened count: a cache hit
 	// should not re-enter the module type-directory lookup on every query.
 	if cache.owner == owner && cache.groups == len(m.Types) {
-		if result, ok := cache.keys[typeIdx]; ok {
+		if typeIdx < 16 {
+			if cache.hasSmallKey[typeIdx] {
+				res := cache.smallKeys[typeIdx]
+				return res.key, res.ok
+			}
+		} else if result, ok := cache.keys[typeIdx]; ok {
+			if isPlain && result.ok && result.key != 0 {
+				plainNumericFuncTypeKeyTable[plainP0][plainP1][plainP2][plainR0].Store(result.key)
+			}
 			return result.key, result.ok
 		}
 	}
@@ -72,8 +157,17 @@ func (m *Module) structuralIndexedFuncTypeKey(typeIdx uint32) (uint64, bool) {
 		cache.owner, cache.groups, cache.flat = owner, len(m.Types), flat
 		cache.keys = nil
 		cache.groupDigests = nil
+		cache.hasSmallKey = [16]bool{}
 	}
-	if result, ok := cache.keys[typeIdx]; ok {
+	if typeIdx < 16 {
+		if cache.hasSmallKey[typeIdx] {
+			res := cache.smallKeys[typeIdx]
+			return res.key, res.ok
+		}
+	} else if result, ok := cache.keys[typeIdx]; ok {
+		if isPlain && result.ok && result.key != 0 {
+			plainNumericFuncTypeKeyTable[plainP0][plainP1][plainP2][plainR0].Store(result.key)
+		}
 		return result.key, result.ok
 	}
 	// A completed group digest is enough to derive any member key. Avoid
@@ -85,10 +179,18 @@ func (m *Module) structuralIndexedFuncTypeKey(typeIdx uint32) (uint64, bool) {
 			if groupDigest, ok := cache.groupDigests[ref.recGroup]; ok {
 				key := structuralGroupMemberKey(groupDigest, len(m.Types[ref.recGroup].SubTypes), uint32(int(typeIdx)-directory.bases[ref.recGroup]))
 				result := structuralTypeKeyResult{key: key, ok: true}
-				if cache.keys == nil {
-					cache.keys = make(map[uint32]structuralTypeKeyResult)
+				if typeIdx < 16 {
+					cache.smallKeys[typeIdx] = result
+					cache.hasSmallKey[typeIdx] = true
+				} else {
+					if cache.keys == nil {
+						cache.keys = make(map[uint32]structuralTypeKeyResult)
+					}
+					cache.keys[typeIdx] = result
 				}
-				cache.keys[typeIdx] = result
+				if isPlain && result.key != 0 {
+					plainNumericFuncTypeKeyTable[plainP0][plainP1][plainP2][plainR0].Store(result.key)
+				}
 				return result.key, true
 			}
 		}
@@ -96,7 +198,8 @@ func (m *Module) structuralIndexedFuncTypeKey(typeIdx uint32) (uint64, bool) {
 
 	// The serializer emits the compact member digest. Retain its bytes briefly
 	// so the 64-bit key is derived without a second hash pass.
-	canonical := make([]byte, 0, 32)
+	var canonicalBuf [32]byte
+	canonical := canonicalBuf[:0]
 	ok := m.writeStructuralIndexedFuncTypeKey(typeIdx, func(b byte) {
 		canonical = append(canonical, b)
 	}, &cache.groupDigests)
@@ -106,10 +209,18 @@ func (m *Module) structuralIndexedFuncTypeKey(typeIdx uint32) (uint64, bool) {
 	} else if ok {
 		result.ok = false
 	}
-	if cache.keys == nil {
-		cache.keys = make(map[uint32]structuralTypeKeyResult)
+	if typeIdx < 16 {
+		cache.smallKeys[typeIdx] = result
+		cache.hasSmallKey[typeIdx] = true
+	} else {
+		if cache.keys == nil {
+			cache.keys = make(map[uint32]structuralTypeKeyResult)
+		}
+		cache.keys[typeIdx] = result
 	}
-	cache.keys[typeIdx] = result
+	if isPlain && result.ok && result.key != 0 {
+		plainNumericFuncTypeKeyTable[plainP0][plainP1][plainP2][plainR0].Store(result.key)
+	}
 	return result.key, result.ok
 }
 
@@ -178,9 +289,20 @@ func (m *Module) writeStructuralFuncTypeGraph(typeIdx uint32, mix func(byte), gr
 		return false
 	}
 
-	groupBytes := make(map[int][]byte)
-	memberDigests := make(map[uint32][32]byte)
-	visiting := make(map[int]bool)
+	smallGraph := flatCount <= 32 && len(m.Types) <= 32
+	var groupBytes map[int][]byte
+	var memberDigests map[uint32][32]byte
+	var visiting map[int]bool
+	var groupBytesArr [32][]byte
+	var hasGroupBytesArr [32]bool
+	var memberDigestsArr [32][32]byte
+	var hasMemberDigestsArr [32]bool
+	var visitingArr [32]bool
+	if !smallGraph {
+		groupBytes = make(map[int][]byte)
+		memberDigests = make(map[uint32][32]byte)
+		visiting = make(map[int]bool)
+	}
 	var budget structuralEncodingBudget
 
 	var buildGroup func(int) ([]byte, bool)
@@ -234,14 +356,16 @@ func (m *Module) writeStructuralFuncTypeGraph(typeIdx uint32, mix func(byte), gr
 			return true
 		case ValRef:
 			rt := value.Ref()
-			for _, flag := range []bool{rt.Nullable(), rt.Exact()} {
-				b := byte(0)
-				if flag {
-					b = 1
-				}
-				if !budget.appendByte(dst, b) {
-					return false
-				}
+			nb := byte(0)
+			if rt.Nullable() {
+				nb = 1
+			}
+			eb := byte(0)
+			if rt.Exact() {
+				eb = 1
+			}
+			if !budget.appendByte(dst, nb) || !budget.appendByte(dst, eb) {
+				return false
 			}
 			heap := rt.Heap()
 			if !budget.appendByte(dst, byte(heap.Kind())) {
@@ -281,15 +405,27 @@ func (m *Module) writeStructuralFuncTypeGraph(typeIdx uint32, mix func(byte), gr
 	}
 
 	buildGroup = func(group int) ([]byte, bool) {
-		if encoded, ok := groupBytes[group]; ok {
-			return encoded, true
+		if smallGraph {
+			if group < 0 || group >= len(m.Types) || visitingArr[group] {
+				return nil, false
+			}
+			if hasGroupBytesArr[group] {
+				return groupBytesArr[group], true
+			}
+			visitingArr[group] = true
+			defer func() { visitingArr[group] = false }()
+		} else {
+			if encoded, ok := groupBytes[group]; ok {
+				return encoded, true
+			}
+			if group < 0 || group >= len(m.Types) || visiting[group] {
+				return nil, false
+			}
+			visiting[group] = true
+			defer delete(visiting, group)
 		}
-		if group < 0 || group >= len(m.Types) || visiting[group] {
-			return nil, false
-		}
-		visiting[group] = true
-		defer delete(visiting, group)
-		encoded := make([]byte, 0, 128)
+		var encodedBuf [128]byte
+		encoded := encodedBuf[:0]
 		if !budget.appendU32(&encoded, uint32(len(m.Types[group].SubTypes))) {
 			return nil, false
 		}
@@ -316,7 +452,7 @@ func (m *Module) writeStructuralFuncTypeGraph(typeIdx uint32, mix func(byte), gr
 						return nil, false
 					}
 				}
-				for _, metadata := range []OptionalTypeIdx{st.Metadata.Describes, st.Metadata.Descriptor} {
+				for _, metadata := range [2]OptionalTypeIdx{st.Metadata.Describes, st.Metadata.Descriptor} {
 					idx, present := metadata.Get()
 					if !present {
 						if !budget.appendByte(&encoded, 0) {
@@ -371,7 +507,12 @@ func (m *Module) writeStructuralFuncTypeGraph(typeIdx uint32, mix func(byte), gr
 				return nil, false
 			}
 		}
-		groupBytes[group] = encoded
+		if smallGraph {
+			groupBytesArr[group] = encoded
+			hasGroupBytesArr[group] = true
+		} else {
+			groupBytes[group] = encoded
+		}
 		// ensureGroupDigest hashes and publishes these bytes exactly once.
 		return encoded, true
 	}
@@ -398,7 +539,11 @@ func (m *Module) writeStructuralFuncTypeGraph(typeIdx uint32, mix func(byte), gr
 
 	memberDigest = func(index uint32) ([32]byte, bool) {
 		var zero [32]byte
-		if digest, ok := memberDigests[index]; ok {
+		if smallGraph {
+			if uint(index) < uint(flatCount) && hasMemberDigestsArr[index] {
+				return memberDigestsArr[index], true
+			}
+		} else if digest, ok := memberDigests[index]; ok {
 			return digest, true
 		}
 		if uint(index) >= uint(flatCount) {
@@ -411,7 +556,12 @@ func (m *Module) writeStructuralFuncTypeGraph(typeIdx uint32, mix func(byte), gr
 				return zero, false
 			}
 			digest := structuralGroupMemberDigest(groupDigest, len(m.Types[group].SubTypes), index-uint32(directory.bases[group]))
-			memberDigests[index] = digest
+			if smallGraph {
+				memberDigestsArr[index] = digest
+				hasMemberDigestsArr[index] = true
+			} else {
+				memberDigests[index] = digest
+			}
 			return digest, true
 		}
 		var prefix [9]byte
@@ -427,7 +577,12 @@ func (m *Module) writeStructuralFuncTypeGraph(typeIdx uint32, mix func(byte), gr
 		_, _ = h.Write(encoded)
 		var digest [32]byte
 		copy(digest[:], h.Sum(nil))
-		memberDigests[index] = digest
+		if smallGraph {
+			memberDigestsArr[index] = digest
+			hasMemberDigestsArr[index] = true
+		} else {
+			memberDigests[index] = digest
+		}
 		return digest, true
 	}
 

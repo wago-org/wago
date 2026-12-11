@@ -105,14 +105,16 @@ type compilerCompiledOwner struct {
 }
 
 func newCompilerCompiled() *Compiled {
-	owner := &compilerCompiledOwner{}
-	owner.Compiled.nativeContextTrapABI = railshotNativeContextTrapABI()
-	owner.Compiled.nativeTableContextABI = railshotNativeContextTrapABI()
-	owner.Compiled.nativeTableReferenceABI = railshotNativeContextTrapABI()
-	owner.Compiled.codeCache = &owner.state.codeCache
-	owner.Compiled.validateMemo = &owner.state.validateMemo
-	owner.Compiled.memoryDir = &owner.state.memoryDir
-	return &owner.Compiled
+	state := &compilerCompiledState{}
+	c := &Compiled{
+		nativeContextTrapABI:    railshotNativeContextTrapABI(),
+		nativeTableContextABI:   railshotNativeContextTrapABI(),
+		nativeTableReferenceABI: railshotNativeContextTrapABI(),
+		codeCache:               &state.codeCache,
+		validateMemo:            &state.validateMemo,
+		memoryDir:               &state.memoryDir,
+	}
+	return c
 }
 
 // installCompilerCompiledFinalizer installs ownership on a freshly allocated
@@ -599,18 +601,12 @@ func publishCompilerCompiled(c *Compiled) (*Compiled, error) {
 	if indexes != nil {
 		indexes.valueTypeIndex = nil
 	}
-	published := new(Compiled)
-	*published = *c
-	if indexes == nil || indexes.pendingFinalizer == nil {
-		goruntime.SetFinalizer(c, nil)
-		// Keep the finalizer outside the grouped private state.
-		goruntime.SetFinalizer(published, finalizeCompiled)
-	} else {
+	published := c
+	if indexes != nil && indexes.pendingFinalizer != nil {
 		// Retain the canonical owner until a mapping requires a finalizer.
 		// Mapping through another view must register the same owner.
 		indexes.pendingFinalizer = published
 	}
-	*c = Compiled{}
 	snapshot, err := published.freezeExecutionWithNativeData(0, goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64" && goruntime.GOOS == "linux")
 	if err != nil {
 		return nil, joinPrimary(err, published.Close())
@@ -905,6 +901,15 @@ func (c *Compiled) clearCodeViewsLocked() {
 func (c *Compiled) Close() error {
 	if c == nil {
 		return nil
+	}
+	if box := c.v6VariantBox; box != nil {
+		box.mu.Lock()
+		v6Var := box.variant
+		box.variant = nil
+		box.mu.Unlock()
+		if v6Var != nil {
+			_ = v6Var.Close()
+		}
 	}
 	c.ensureCodeCache()
 	cc := c.codeCache

@@ -77,6 +77,9 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 	if n < 8 {
 		return f.validateIndexedReuse(entryOffsets...)
 	}
+	if f.gcDisableLegacyHandleCast && (f.m == nil || f.m.MemCount() == 0) && !f.opaqueFragments && f.a.IndexedReuseCount() == 0 && !compact {
+		return nil
+	}
 	sc := f.scratchState()
 	validateReuse := f.a.IndexedReuseCount() != 0
 	if validateReuse && len(sc.reuseData) != 0 {
@@ -108,32 +111,34 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 	sc.branchTargets = targets
 	threadEligible := f.opt(optTakenZeroBranch) && !f.opaqueFragments && !f.moduleEH && len(f.customInstructions) == 0
 	threadCandidate := false
-	addressEligible := f.opt(optRepeatedNativeAddress) && !f.opaqueFragments && !f.moduleEH && !f.loopInterruptible() && len(f.customInstructions) == 0
+	hasMem := f.m != nil && f.m.MemCount() > 0
+	addressEligible := hasMem && f.opt(optRepeatedNativeAddress) && !f.opaqueFragments && !f.moduleEH && !f.loopInterruptible() && len(f.customInstructions) == 0
 	var addressSites [32]uint32
 	addressSiteN := 0
-	guardedEligible := f.opt(optGuardedBooleanXor) && !f.moduleEH && len(f.customInstructions) == 0 && !f.opaqueFragments
+	gcFastPeep := f.gcDisableLegacyHandleCast && !hasMem && !f.opaqueFragments && f.a.IndexedReuseCount() == 0
+	guardedEligible := !gcFastPeep && f.opt(optGuardedBooleanXor) && !f.moduleEH && len(f.customInstructions) == 0 && !f.opaqueFragments
 	guardedCandidate := false
-	lineageEligible := f.opt(optCsetLineage) && n <= csetLineageFunctionLimit && !f.opaqueFragments && !f.moduleEH && len(f.customInstructions) == 0
+	lineageEligible := !gcFastPeep && f.opt(optCsetLineage) && n <= csetLineageFunctionLimit && !f.opaqueFragments && !f.moduleEH && len(f.customInstructions) == 0
 	lineageCandidate := false
 	firstLineageSet := -1
 	lastLineageCandidate := -1
-	scratchReloadEligible := f.opt(optRepeatedStoreRegion) && f.hasLoop && !f.threadedMemory0 && !f.moduleEH && !f.loopInterruptible() && !f.opaqueFragments && !profileEnabled && len(f.customInstructions) == 0
+	scratchReloadEligible := !gcFastPeep && f.opt(optRepeatedStoreRegion) && f.hasLoop && !f.threadedMemory0 && !f.moduleEH && !f.loopInterruptible() && !f.opaqueFragments && !profileEnabled && len(f.customInstructions) == 0
 	var scratchReloadSites [64]uint32
 	scratchReloadN := 0
 	lastScratchMove, lastScratchMoveAt := uint32(0), -maxScratchConstantReloadDistance-4
-	swapHeadEligible := affineSwapForwardEnabled && f.guardMode && f.hasLoop && !f.threadedMemory0 && !f.memoryAddr64(0) &&
+	swapHeadEligible := hasMem && affineSwapForwardEnabled && f.guardMode && f.hasLoop && !f.threadedMemory0 && !f.memoryAddr64(0) &&
 		!f.opaqueFragments && !compact && !f.moduleEH && !f.tracksGCFrameRoots() && !f.loopInterruptible() && !f.a.ReserveBranch19 &&
 		!profileEnabled && !regallocCheckEnabled && len(f.customInstructions) == 0 && (f.stats == nil || !f.stats.RecordSources)
 	var swapHeadSites [8]int
 	swapHeadN := 0
-	condNegEligible := conditionalNegationEnabled && f.hasLoop && n <= 16<<10 && !f.opaqueFragments && !f.moduleEH &&
+	condNegEligible := !gcFastPeep && conditionalNegationEnabled && f.hasLoop && n <= 16<<10 && !f.opaqueFragments && !f.moduleEH &&
 		!f.tracksGCFrameRoots() && !compact && !profileEnabled && !regallocCheckEnabled &&
 		len(f.customInstructions) == 0 && (f.stats == nil || !f.stats.RecordSources)
 	var condNegSites [16]int
 	condNegN := 0
 	var multiplyCompareSites [16]int
 	multiplyCompareN := 0
-	multiplyCompareEligible := f.hasLoop && !f.opaqueFragments && !f.moduleEH && len(f.customInstructions) == 0
+	multiplyCompareEligible := !gcFastPeep && f.hasLoop && !f.opaqueFragments && !f.moduleEH && len(f.customInstructions) == 0
 	branchPairCandidate := false
 	var storeLoadSites [64]uint32
 	storeLoadN := 0
@@ -141,13 +146,39 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 	exitCompareCandidate, testCompareCandidate := false, false
 	branchFold := f.opt(optBranchFold)
 	storeLoad := f.opt(optStoreLoadFwd)
-	exitCompare := f.opt(optCommonExitCompare) && !f.opaqueFragments && !f.moduleEH && len(f.customInstructions) == 0
-	testCompare := f.opt(optGuardedTestCCMP) && !f.opaqueFragments
+	exitCompare := !gcFastPeep && f.opt(optCommonExitCompare) && !f.opaqueFragments && !f.moduleEH && len(f.customInstructions) == 0
+	testCompare := !gcFastPeep && f.opt(optGuardedTestCCMP) && !f.opaqueFragments
 	b = b[:n:n]
 	// The Darwin scan for loop-free functions omits checks whose eligibility
 	// requires f.hasLoop. Keep all other checks in the same order as the
 	// general scan below so both paths make the same rewrite decisions.
-	if runtime.GOOS == "darwin" && !f.hasLoop {
+	if gcFastPeep {
+		for pc := 0; pc <= len(b)-4; pc += 4 {
+			w := rdWord(b, pc)
+			if storeLoad && !storeLoadOverflow && w&0xbfc003e0 == 0xb90003e0 && pc+8 <= n && rdWord(b, pc+4)&^uint32(31) == (w|1<<22)&^uint32(31) {
+				if storeLoadN == len(storeLoadSites) || uint64(pc) > uint64(^uint32(0)) {
+					storeLoadOverflow = true
+				} else {
+					storeLoadSites[storeLoadN] = uint32(pc)
+					storeLoadN++
+				}
+			}
+			if !compact && isIndirectBranch(w) {
+				return nil
+			}
+			if t, ok := branchTarget(pc, w); ok {
+				sc.hasBranchTargets = true
+				branchTargetAdd(targets, t, n)
+				if branchFold && !branchPairCandidate && w&0xff000010 == 0x54000000 && pc+8 <= n {
+					_, skip := bcondSkipOne(w)
+					branchPairCandidate = skip && rdWord(b, pc+4)&0xfc000000 == 0x14000000
+				}
+				if compact && t == pc+4 && w&0xFC000000 != 0x94000000 {
+					f.recordBranchNext(pc)
+				}
+			}
+		}
+	} else if runtime.GOOS == "darwin" && !f.hasLoop {
 		for pc := 0; pc <= len(b)-4; pc += 4 {
 			w := rdWord(b, pc)
 			// Earlier rewrites cannot introduce frame loads/stores. Record bounded

@@ -51,6 +51,119 @@ func (e *Engine) CallWithHostBase(code uintptr, serArgs []byte, linMemBase uintp
 	return e.callWithHostBase(code, serArgs, linMemBase, trap, results, ctrl, host, nil)
 }
 
+// CallWithHostBasePrepared enters a native function whose ctrl frame and
+// TrapCellPtrOffset were already initialized once on the owning Instance.
+// When bounded is true (finite-work proof), uses enterNativeBounded /
+// resumeNativeBounded to stay on the Go P across short native segments.
+func (e *Engine) CallWithHostBasePrepared(code uintptr, serArgs []byte, linMemBase uintptr, trap, results, ctrl []byte, host HostCall, bounded bool) error {
+	ctrlPtr := slicePtr(ctrl)
+	e.prepareNativeInvocation(serArgs, results)
+	if bounded {
+		enterNativeBounded(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
+	} else {
+		enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
+	}
+	if tc := loadTrap(trap); tc == 0 {
+		goruntime.KeepAlive(serArgs)
+		goruntime.KeepAlive(trap)
+		goruntime.KeepAlive(results)
+		goruntime.KeepAlive(ctrl)
+		goruntime.KeepAlive(e)
+		return nil
+	}
+	return e.finishPreparedHostLoop(serArgs, linMemBase, trap, results, ctrl, ctrlPtr, host, bounded)
+}
+
+func (e *Engine) finishPreparedHostLoop(serArgs []byte, linMemBase uintptr, trap, results, ctrl []byte, ctrlPtr uintptr, host HostCall, bounded bool) error {
+	rootCtrl, rootCtrlPtr := ctrl, ctrlPtr
+	var argBuf, resBuf []uint64
+	useScratch := !e.hostScratchInUse
+	if useScratch {
+		e.hostScratchInUse = true
+		argBuf, resBuf = e.hostArgs[:], e.hostResults[:]
+	} else {
+		var a, r [maxHostArity]uint64
+		argBuf, resBuf = a[:], r[:]
+	}
+	releaseScratch := func() {
+		if useScratch {
+			e.hostScratchInUse = false
+		}
+	}
+	for {
+		switch tc := loadTrap(trap); {
+		case tc == hostCallPending:
+			ctrlPtr = uintptr(binary.LittleEndian.Uint64(trap[8:]))
+			if ctrlPtr == 0 {
+				releaseScratch()
+				return fmt.Errorf("jit: host call did not publish an active control frame")
+			}
+			if ctrlPtr == rootCtrlPtr {
+				ctrl = rootCtrl
+			} else {
+				var err error
+				ctrl, err = e.parkedHostCtrlFrame(ctrlPtr)
+				if err != nil {
+					releaseScratch()
+					return err
+				}
+			}
+			imp := binary.LittleEndian.Uint32(ctrl[hcImportIdx:])
+			raw := binary.LittleEndian.Uint32(ctrl[hcNArgs:])
+			n := int(raw & 0xffff)
+			nres := int(raw >> 16)
+			if n > maxHostArity || nres > maxHostArity {
+				if !wideHostControlForImage {
+					releaseScratch()
+					return hostCtrlFixedArityError(n, nres)
+				}
+				args, wideResults, err := prepareWideHostCall(ctrl, n, nres)
+				if err != nil {
+					releaseScratch()
+					return err
+				}
+				host(ctrlPtr, imp, args, wideResults)
+			} else {
+				for k := 0; k < n; k++ {
+					argBuf[k] = binary.LittleEndian.Uint64(ctrl[hcArgs+k*8:])
+				}
+				for k := 0; k < nres; k++ {
+					resBuf[k] = 0
+				}
+				host(ctrlPtr, imp, argBuf[:n], resBuf[:nres])
+				for k := 0; k < nres; k++ {
+					binary.LittleEndian.PutUint64(ctrl[hcResults+k*8:], resBuf[k])
+				}
+			}
+		case tc != 0:
+			storeTrap(trap, 0)
+			releaseScratch()
+			return trapErrorFromBuffer(TrapCode(tc), trap)
+		default:
+			releaseScratch()
+			goruntime.KeepAlive(serArgs)
+			goruntime.KeepAlive(trap)
+			goruntime.KeepAlive(results)
+			goruntime.KeepAlive(ctrl)
+			goruntime.KeepAlive(e)
+			return nil
+		}
+		clearTrapUnlessInterrupted(trap)
+		if TrapCode(loadTrap(trap)) == TrapInterrupted {
+			storeTrap(trap, 0)
+			releaseScratch()
+			return trapErrorFromBuffer(TrapInterrupted, trap)
+		}
+		stackTop := e.nativeResumeStackTop()
+		prepareHostResume(ctrl, trap, stackTop, e.StackLimit())
+		if bounded {
+			resumeNativeBounded(ctrlPtr, stackTop)
+		} else {
+			resumeNative(ctrlPtr, stackTop)
+		}
+	}
+}
+
 // ScalarHostCall is an optional fixed-slot portal for the common scalar import
 // shapes. rawSlots packs parameter slots in the low 16 bits and result slots in
 // the high 16 bits. Returning handled=false preserves the generic slice path.

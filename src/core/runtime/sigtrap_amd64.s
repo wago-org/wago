@@ -87,6 +87,36 @@ next:
 	ADDQ	$32, R10                // sizeof(guardRegion)
 	DECQ	R11
 	JNZ	scan
+
+	// Check v6 WasmGC 64 KiB null guard page: [cageBase, cageBase + 65536).
+	// Require saved R12 (gcCageBaseReg, +72 in Linux ucontext) == cageBase
+	// and active linMem in saved RBX (+128).
+	LEAQ	·gcGuardRegions(SB), R10
+	MOVQ	$256, R11
+gcscan:
+	MOVQ	0(R10), R9              // cageBase
+	TESTQ	R9, R9
+	JZ	gcnext
+	MOVQ	R8, AX
+	SUBQ	R9, AX                  // AX = faultAddr - cageBase
+	CMPQ	AX, $65536
+	JAE	gcnext                  // outside [0, 64 KiB) null guard page
+	MOVQ	72(R12), AX             // saved R12 (gcCageBaseReg)
+	CMPQ	AX, R9
+	JNE	gcnext                  // not Wasm JIT executing against this cage
+	MOVQ	128(R12), CX            // saved RBX (primary linMem)
+	TESTQ	CX, CX
+	JZ	gcchain
+	MOVQ	-104(CX), AX            // basedata trap-cell pointer
+	TESTQ	AX, AX
+	JZ	gcchain
+	MOVL	$16, R13                // TrapNullReference
+	JMP	settrap
+gcnext:
+	ADDQ	$8, R10
+	DECQ	R11
+	JNZ	gcscan
+gcchain:
 	CMPL	DI, $7                  // SIGBUS=7, SIGSEGV=11 on Linux
 	JE	chainbus
 	MOVQ	·guardOldSEGVHandler(SB), AX

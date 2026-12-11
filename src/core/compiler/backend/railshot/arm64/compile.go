@@ -518,9 +518,57 @@ type fn struct {
 	gcDeadBatchLayout         uint64
 	gcI31Induction            bool
 	gcStructHelpers           bool
+	gcDisableLegacyHandleCast bool
+	v6ArrLoopDepth            int
+	v6AllocLoopDepth          int
+	v6AllocLoopPtrFree        bool
+	v6AllocLoopHasHdr         bool
+	v6AllocLoopTypeIdx        uint32
+	v6ColdBuf                 []byte
+	v6ColdStubs               []v6ColdStub
+	v6LastPFFallbacks         [6]int
+	v6LastPFFallbackN         int
+	v6LastPFCold              bool
+	v6StructSetDstReg         Reg
+	v6StructSetFused          bool
+	v6ArrLocal                int
+	v6ArrBaseReg              Reg
+	v6ArrLenReg               Reg
+	v6ArrLocal2               int
+	v6ArrBaseReg2             Reg
+	v6ArrLenReg2              Reg
+	v6ArrBCEIdxLocal          int
+	v6ArrBCE1                 bool
+	v6ArrBCE2                 bool
+	v6ArrCheckedIdx1          uint64
+	v6ArrCheckedIdx2          uint64
+	v6PendingArrLen           int16
+	v6PendingArrayCopyRef     bool
+	v6ArrLenLocal             [64]int16
+	v6NonNullLocalMask        uint64
+	v6ArrayRefLocalMask       uint64 // locals whose Wasm type is a concrete array reference
+	v6NullCheckedLocalMask    uint64
+	v6FreshNurseryLocalMask   uint64 // locals provably holding a <=8 KiB nursery object allocated since last safepoint/flush
+	v6FreshNurseryStackID     nodeID // stack value provably holding a <=8 KiB nursery object allocated since last safepoint/flush
+	v6IfEntryNullChecked      [32]uint64
+	v6IfEntryStructBase       [32]int
+	v6IfThenEndNullChecked    [32]uint64
+	v6IfThenUnreachable       [32]bool
+	v6IfFalseNonNull          [32]int8
+	v6NonNegMask              uint64
+	v6LastCmpDepth            int
+	v6LastCmpIdx              int
+	v6LastCmpBound            int
+	v6IfGuardDepth            int
+	v6IfGuardIdx              int
+	v6IfGuardBound            int
+	v6StructBaseLocal         int // 1-based local index whose decoded 64-bit cage ptr is cached in X15 (0 = none)
 	gcArrayHelpers            bool
 	gcFrameRoots              *shared.GCFrameRootPlan
 	gcCallsiteIndex           int
+	gcCallDeadRefMask         uint64 // bit x set => GC-ref local x is dead across the pending direct call
+	v6HasLocalLastGet         bool
+	v6LocalLastGet            [64]uint32
 	moduleEH                  bool // reserve the handler register and fixed EH frame area
 	compactFrameHeader        bool // register ABI: no wrapper results-pointer header
 
@@ -644,6 +692,7 @@ type scratch struct {
 	mappedOperands    bool
 	nativeImportFast  bool // isolated guarded variant compilation only
 	taskDirectCalls   bool // the local call graph stays in native code
+	v6GCABI           bool
 	calleeSavedGP     regMask
 	calleeSavedFP     regMask
 	forceLargeFrame   bool
@@ -1103,6 +1152,9 @@ type CompileOptions struct {
 	// GCArrayHelpers independently admits collector-backed array helper lowering.
 	GCArrayHelpers bool
 
+	// GCV6ABI selects the v6 WasmGC 32-bit WasmRef cage ABI (SLUICE/DREDGE/BUMP).
+	GCV6ABI bool
+
 	// GCFrameRoots carries exact arm64 local/hidden-spill safepoints and caller
 	// maps for direct, host, foreign, monomorphic-indirect, and local call_ref
 	// boundaries. Tail/EH and polymorphic/foreign reference calls remain fail-closed.
@@ -1246,6 +1298,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	var pressureBytes atomic.Int64
 	var pressureOnce sync.Once
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints, immutableTable)
+	v6GCABI := opts.GCV6ABI
 	calleeSavedGP, calleeSavedFP := moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 	for i := range states {
 		states[i].scratch = newCompileScratch(stackCap)
@@ -1262,6 +1315,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		}
 		states[i].scratch.classifier = classifier
 		states[i].scratch.taskDirectCalls = taskDirectCalls
+		states[i].scratch.v6GCABI = v6GCABI
 		states[i].scratch.calleeSavedGP = calleeSavedGP
 		states[i].scratch.calleeSavedFP = calleeSavedFP
 		states[i].scratch.moduleTypes = moduleTypes

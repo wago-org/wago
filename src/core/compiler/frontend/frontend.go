@@ -622,33 +622,32 @@ func (p supportPass) types() error {
 		for si := range rt.SubTypes {
 			st := rt.SubTypes[si]
 			typeIndex := flat
-			ctx := fmt.Sprintf("type %d", typeIndex)
 			flat++
 			hasSubtypeMetadata := st.HasPrefix || len(st.Supers) != 0
 			hasDescriptorMetadata := st.Metadata.Describes.Present() || st.Metadata.Descriptor.Present()
 			if hasDescriptorMetadata || (hasSubtypeMetadata && !p.feat.GCTypeSubtypingProducts && !(p.feat.GCStructProducts && st.Comp.Kind == wasm.CompStruct)) {
-				return p.unsupported("gc type", "subtyping metadata (gc disabled)", ctx)
+				return p.unsupported("gc type", "subtyping metadata (gc disabled)", fmt.Sprintf("type %d", typeIndex))
 			}
 			if st.Comp.Kind != wasm.CompFunc {
 				if buildfeatures.GC == 0 {
-					return p.unsupported("gc type", compTypeName(st.Comp.Kind)+" (gc disabled)", ctx)
+					return p.unsupported("gc type", compTypeName(st.Comp.Kind)+" (gc disabled)", fmt.Sprintf("type %d", typeIndex))
 				}
-				if err := p.validateAggregateType(st.Comp, ctx, gi); err != nil {
+				if err := p.validateAggregateType(st.Comp, typeIndex, gi); err != nil {
 					return err
 				}
 				continue
 			}
 			var comp wasm.CompType
 			if !p.m.ResolveTypeFunc(uint32(typeIndex), &comp) {
-				return p.unsupported("gc type", "unresolved function type", ctx)
+				return p.unsupported("gc type", "unresolved function type", fmt.Sprintf("type %d", typeIndex))
 			}
 			if !p.supportedValTypes(comp.Params) {
-				if err := p.valTypes(comp.Params, ctx+" params"); err != nil {
+				if err := p.valTypes(comp.Params, fmt.Sprintf("type %d params", typeIndex)); err != nil {
 					return err
 				}
 			}
 			if !p.supportedValTypes(comp.Results) {
-				if err := p.valTypes(comp.Results, ctx+" results"); err != nil {
+				if err := p.valTypes(comp.Results, fmt.Sprintf("type %d results", typeIndex)); err != nil {
 					return err
 				}
 			}
@@ -1149,10 +1148,21 @@ func (p supportPass) validatedFuncAccepted(localIndex int, fn *wasm.Func) bool {
 		return false
 	}
 	facts := p.validation.Func(localIndex)
-	if uint64(facts.BodyBytes) != uint64(len(fn.BodyBytes)) || facts.Flags&wasm.ValidatedFuncNeedsDetailedAdmission != 0 {
+	if uint64(facts.BodyBytes) != uint64(len(fn.BodyBytes)) {
 		return false
 	}
 	flags := facts.Flags
+	if flags&wasm.ValidatedFuncNeedsDetailedAdmission != 0 {
+		// Fast path: when all Core 3 GC products are enabled and the function has
+		// no EH/Threads/TailCall/SIMD instructions (only validated GC/ref/core ops),
+		// every 0xfb instruction in the validated body is already admitted.
+		gcAllSupported := p.feat.GCStructProducts && p.feat.GCArrayProducts && p.feat.GCI31Products &&
+			p.feat.ReferenceTypes && p.feat.TypedFunctionReferences &&
+			flags&(wasm.ValidatedFuncUsesExceptionHandling|wasm.ValidatedFuncUsesThreads|wasm.ValidatedFuncHasTailCall|wasm.ValidatedFuncUsesSIMD) == 0
+		if !gcAllSupported {
+			return false
+		}
+	}
 	if flags&wasm.ValidatedFuncUsesSignExtension != 0 && !p.feat.SignExtension ||
 		flags&wasm.ValidatedFuncUsesBulkMemory != 0 && !p.feat.BulkMemory ||
 		flags&wasm.ValidatedFuncUsesSaturatingTrunc != 0 && !p.feat.SaturatingTrunc ||

@@ -49,6 +49,7 @@ type railshotCompileOptions struct {
 	GCTypeSubtypingRefTest   bool
 	GCStructHelpers          bool
 	GCArrayHelpers           bool
+	GCV6ABI                  bool
 	GCFrameRoots             *shared.GCModuleFrameRootPlan
 	GeneralI31Source         bool
 	Codegen                  codegen.Options

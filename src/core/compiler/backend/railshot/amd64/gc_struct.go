@@ -82,6 +82,14 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		if !f.gcStructHelpers {
 			return fmt.Errorf("amd64: unsupported staged extern conversion opcode %d without GC helpers", sub)
 		}
+		if f.gcV6ABI {
+			// Hard Invariant 2: unified 32-bit WasmRef encoding across any/extern/exn.
+			if sub == 26 {
+				f.markTopGCReference()
+			}
+			f.stats.peep("gc-v6-extern-convert-noop")
+			return nil
+		}
 		if sub == 26 {
 			return f.callGCStructHelper(gcAnyConvertExtern, []wasm.ValType{wasm.ExternRef}, []wasm.ValType{wasm.AnyRef})
 		}
@@ -147,7 +155,9 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		params = append(params, wasm.I32)
 		result := wasm.RefVal(wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
-		if native {
+		if f.gcV6ABI {
+			f.v6StructType = typeIndex + 1
+		} else if native {
 			f.nativeStructAllocType = typeIndex + 1
 			f.nativeStructAllocVirtual = f.certifiedDeadConstructor(typeIndex, r)
 			f.nativeStructAllocDead = scalarReplacement || f.nativeStructAllocVirtual
@@ -188,8 +198,10 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		if err != nil {
 			return err
 		}
-		if grouped, err := f.tryDeadGCDefaultGroup(r, typeIndex); grouped || err != nil {
-			return err
+		if !f.gcV6ABI {
+			if grouped, err := f.tryDeadGCDefaultGroup(r, typeIndex); grouped || err != nil {
+				return err
+			}
 		}
 		if _, ok := f.stagedStructType(typeIndex); !ok {
 			return fmt.Errorf("amd64: struct.new_default type %d is unavailable", typeIndex)
@@ -203,6 +215,9 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		result := wasm.RefVal(wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
+		if f.gcV6ABI {
+			f.v6StructType = typeIndex + 1
+		}
 		if err := f.callGCStructHelper(gcStructAllocDefault, []wasm.ValType{wasm.I32}, []wasm.ValType{result}); err != nil {
 			return err
 		}
@@ -239,7 +254,11 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		if sub == 2 && f.tryForwardGCFreshStructGet(typeIndex, fieldIndex) {
 			return nil
 		}
-		if f.emitDirectGCStructGet(r, typeIndex, fieldIndex, helper) {
+		if f.gcV6ABI && f.emitV6DirectStructGet(typeIndex, fieldIndex, sub) {
+			f.skipProvedGCFieldResultCast(r, resultType)
+			return nil
+		}
+		if !f.gcV6ABI && f.emitDirectGCStructGet(r, typeIndex, fieldIndex, helper) {
 			f.skipProvedGCFieldResultCast(r, resultType)
 			return nil
 		}
@@ -271,14 +290,19 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		if field.Storage().Packed() {
 			valueType = wasm.I32
 		}
-		if f.emitDirectGCStructSet(typeIndex, fieldIndex) {
+		if f.gcV6ABI && f.emitV6DirectStructSet(typeIndex, fieldIndex) {
+			return nil
+		}
+		if !f.gcV6ABI && f.emitDirectGCStructSet(typeIndex, fieldIndex) {
 			return nil
 		}
 		if field.Storage().Val().Kind() == wasm.ValRef {
-			if layout, final, layoutOK := f.gcStructFieldLayout(typeIndex, fieldIndex); layoutOK && final && layout.CollectorRef && layout.Size == 4 {
-				f.gcOpcodeBarrier = true
-				f.stats.peep("gc-barrier-slow")
-				return f.emitNativeBarrierSafeStructRefSet(typeIndex, fieldIndex, layout.Offset, field.Storage().Val())
+			if !f.gcV6ABI {
+				if layout, final, layoutOK := f.gcStructFieldLayout(typeIndex, fieldIndex); layoutOK && final && layout.CollectorRef && layout.Size == 4 {
+					f.gcOpcodeBarrier = true
+					f.stats.peep("gc-barrier-slow")
+					return f.emitNativeBarrierSafeStructRefSet(typeIndex, fieldIndex, layout.Offset, field.Storage().Val())
+				}
 			}
 			f.gcOpcodeBarrier = true
 			f.stats.peep("gc-barrier-slow")
@@ -286,6 +310,10 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(fieldIndex)})
 		object := wasm.RefVal(wasm.Ref(true, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
+		if f.gcV6ABI {
+			f.v6StructType = typeIndex + 1
+			f.v6StructField = fieldIndex
+		}
 		return f.callGCStructHelper(gcStructSet, []wasm.ValType{object, valueType, wasm.I32, wasm.I32}, nil)
 	default:
 		return fmt.Errorf("amd64: unsupported staged 0xfb opcode %d", sub)
@@ -582,7 +610,10 @@ func (f *fn) emitGCI31Test(sub uint32, r *wasm.Reader) error {
 	if f.gcTypeSubtypingRefTest && heap >= 0 && targetIsFunc {
 		return f.emitDynamicFunctionSubtypeTest(uint32(heap), nullable)
 	}
-	if f.gcStructHelpers && heap >= 0 {
+	if f.gcV6ABI && f.gcStructHelpers && f.emitV6DirectRefTest(heap, nullable) {
+		return nil
+	}
+	if !f.gcV6ABI && f.gcStructHelpers && heap >= 0 {
 		if target, ok := f.stagedGCType(uint32(heap)); ok && (target.Comp.Kind == wasm.CompStruct || target.Comp.Kind == wasm.CompArray) {
 			return f.emitNativeDefinedTest(uint32(heap), nullable)
 		}
@@ -710,23 +741,25 @@ func (f *fn) emitGCI31Cast(sub uint32, r *wasm.Reader) error {
 			f.stats.peep("gc-static-local-cast-elide")
 			return nil
 		}
-		if fused, err := f.tryFuseCastStructGet(uint32(heap), sub == 23, exactTarget, r); fused || err != nil {
-			// The fused read replaces the cast result with a projected value.
-			// Its type is independent of the container's successful cast.
-			f.gcPendingReference = gcReferenceTypeFact{}
-			return err
-		}
-		if fused, err := f.tryFuseFinalCastArrayGet(uint32(heap), sub == 23, r); fused || err != nil {
-			// The fused read replaces the cast result with a projected value.
-			// Its type is independent of the container's successful cast.
-			f.gcPendingReference = gcReferenceTypeFact{}
-			return err
-		}
-		if fused, err := f.tryFuseFinalCastArrayLen(uint32(heap), sub == 23, r); fused || err != nil {
-			// The fused read replaces the cast result with a projected value.
-			// Its type is independent of the container's successful cast.
-			f.gcPendingReference = gcReferenceTypeFact{}
-			return err
+		if !f.gcV6ABI {
+			if fused, err := f.tryFuseCastStructGet(uint32(heap), sub == 23, exactTarget, r); fused || err != nil {
+				// The fused read replaces the cast result with a projected value.
+				// Its type is independent of the container's successful cast.
+				f.gcPendingReference = gcReferenceTypeFact{}
+				return err
+			}
+			if fused, err := f.tryFuseFinalCastArrayGet(uint32(heap), sub == 23, r); fused || err != nil {
+				// The fused read replaces the cast result with a projected value.
+				// Its type is independent of the container's successful cast.
+				f.gcPendingReference = gcReferenceTypeFact{}
+				return err
+			}
+			if fused, err := f.tryFuseFinalCastArrayLen(uint32(heap), sub == 23, r); fused || err != nil {
+				// The fused read replaces the cast result with a projected value.
+				// Its type is independent of the container's successful cast.
+				f.gcPendingReference = gcReferenceTypeFact{}
+				return err
+			}
 		}
 		if reuseResolvedStruct {
 			f.invalidateGCResolvedObject()
@@ -741,20 +774,25 @@ func (f *fn) emitGCI31Cast(sub uint32, r *wasm.Reader) error {
 			f.stats.peep(stat)
 			return nil
 		}
-		if target, ok := f.stagedGCType(uint32(heap)); ok && (target.Comp.Kind == wasm.CompStruct || target.Comp.Kind == wasm.CompArray) {
-			trustStored := finalTarget && sub == 22 && !exactTarget
-			if err := f.emitNativeDefinedCast(uint32(heap), sub == 23, exactTarget, trustStored); err != nil {
-				return err
-			}
-			if sub == 22 {
-				if finalTarget || exactTarget {
-					f.markTopGCReference()
-				}
-				if hasSourceLocal {
-					markGCLocalProvenance(f.s.back(), sourceLocal)
-				}
-			}
+		if f.gcV6ABI && !exactTarget && f.emitV6DirectRefCast(heap, sub == 23) {
 			return nil
+		}
+		if !f.gcV6ABI {
+			if target, ok := f.stagedGCType(uint32(heap)); ok && (target.Comp.Kind == wasm.CompStruct || target.Comp.Kind == wasm.CompArray) {
+				trustStored := finalTarget && sub == 22 && !exactTarget
+				if err := f.emitNativeDefinedCast(uint32(heap), sub == 23, exactTarget, trustStored); err != nil {
+					return err
+				}
+				if sub == 22 {
+					if finalTarget || exactTarget {
+						f.markTopGCReference()
+					}
+					if hasSourceLocal {
+						markGCLocalProvenance(f.s.back(), sourceLocal)
+					}
+				}
+				return nil
+			}
 		}
 	}
 	if f.gcTypeSubtypingRefTest && heap >= 0 {
@@ -764,6 +802,9 @@ func (f *fn) emitGCI31Cast(sub uint32, r *wasm.Reader) error {
 			f.pushReg(value, mtI64)
 			return nil
 		}
+	}
+	if f.gcV6ABI && f.gcStructHelpers && !exactTarget && f.emitV6DirectRefCast(heap, sub == 23) {
+		return nil
 	}
 	if f.gcStructHelpers && (heap == -20 || heap == -15 && sub == 23) {
 		return f.emitNullI31Reference(sub, heap)
@@ -1133,7 +1174,10 @@ func (f *fn) emitGCBranchCast(sub uint32, r *wasm.Reader) error {
 	f.markGCReference(original)
 	copyValue := f.pushReg(copyReg, mtI64) // copied helper operand
 	f.markGCReference(copyValue)
-	if !exactTarget && target >= 0 {
+	if f.gcV6ABI && !exactTarget && f.gcStructHelpers && f.emitV6DirectRefTest(target, flags&2 != 0) {
+		return f.brOnCastResult(depth, sub == 24)
+	}
+	if !f.gcV6ABI && !exactTarget && target >= 0 {
 		if typ, ok := f.stagedGCType(uint32(target)); ok && (typ.Comp.Kind == wasm.CompStruct || typ.Comp.Kind == wasm.CompArray) {
 			if err := f.emitNativeDefinedTest(uint32(target), flags&2 != 0); err != nil {
 				return err

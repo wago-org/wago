@@ -298,6 +298,9 @@ func compileDirectLazy(
 		case wasm.ExternFunc:
 			c.Exports[ex.Name] = int(ex.Index.Index)
 		case wasm.ExternGlobal:
+			if c.GlobalExports == nil {
+				c.GlobalExports = make(map[string]int)
+			}
 			c.GlobalExports[ex.Name] = int(ex.Index.Index)
 		case wasm.ExternMem:
 			if c.memoryDir.exports == nil {

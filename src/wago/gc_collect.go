@@ -54,6 +54,26 @@ func (in *Instance) CollectGC() error {
 	return in.collectGCWithJoint(invocation.isDynamic())
 }
 
+// ResetEpoch invokes the opt-in request-boundary nursery reset on v6 collectors
+// (Section 5.2). Callers should invoke this between requests while no Wasm
+// frames are active.
+func (in *Instance) ResetEpoch() error {
+	if err := in.beginInvocation(); err != nil {
+		return err
+	}
+	defer in.endInvocation()
+	if !nativeCollectorFrameRootsBuilt || in == nil || in.gc == nil {
+		return fmt.Errorf("wago: instance has no live WasmGC collector")
+	}
+	if in.guestStorageBorrowed() {
+		return fmt.Errorf("wago: ResetEpoch is unavailable while guest storage is borrowed: %w", ErrPermissionDenied)
+	}
+	lockedDomain := in.lockGCCollector()
+	defer unlockGCCollector(lockedDomain)
+	in.gc.ResetEpoch()
+	return nil
+}
+
 func (in *Instance) collectGC() error {
 	return in.collectGCWithJoint(in.executionFlags.Load()&executionFlagDynamicGCDomain != 0)
 }

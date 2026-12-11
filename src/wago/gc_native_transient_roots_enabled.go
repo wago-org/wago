@@ -15,6 +15,11 @@ func (r *gcNativeFrameRoots) syncGlobalsBeforeCollection() {
 	if r == nil || r.frameLayout&gcNativeFrameSyncGlobalRoots == 0 || r.owner == nil || r.suspended == nil {
 		return
 	}
+	if r.owner.gc != nil && r.owner.gc.V6Store() != nil {
+		// v6 visits and patches Instance.globalCells directly via Store.VisitRoots.
+		r.frameLayout &^= gcNativeFrameSyncGlobalRoots
+		return
+	}
 	if err := r.owner.syncGenericGCGlobalRootsLocked(r.suspended); err != nil {
 		panic(gcHelperFailure(err))
 	}

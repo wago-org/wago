@@ -49,6 +49,7 @@ type CompileOptions struct {
 	SyncHostCalls            bool
 	SyncHostSlots            int
 	Interruptible            bool
+	GCV6ABI                  bool
 	// ForeignTableCalls requires a runtime that authenticates and retains all
 	// canonical table targets through entry, host resume and cold decoration.
 	// Entries use a synchronous root control frame and full signature transport.

@@ -121,25 +121,32 @@ const (
 // NativeInstanceView adds the immutable module-local to canonical-domain type
 // map needed by generated type checks. Collector points at the shared view above.
 type NativeInstanceView struct {
-	Version        uint32
-	_              uint32
-	Collector      uintptr
-	LocalTypes     uintptr
-	LocalTypeCount uint32
-	IdentityTypes  uint32
+	Version         uint32
+	_               uint32
+	Collector       uintptr
+	LocalTypes      uintptr
+	LocalTypeCount  uint32
+	IdentityTypes   uint32
+	MutatorCtx      uintptr    // v6 shared Railshot ABI MutatorCtx pointer (non-zero iff v6 collector)
+	V6TypeHeaders   uintptr    // v6 precomputed 4-byte HeaderWord table indexed by local typeIndex
+	V6InlineHeaders [16]uint32 // v6 inline HeaderWord cache for local typeIndex 0..15 (avoids 1 dependent load)
 
-	// keepTypes is outside the native ABI prefix. It gives Go's collector a typed
-	// reference to the immutable backing array whose address LocalTypes publishes.
-	keepTypes []TypeID
+	// keepTypes / keepV6Headers are outside the native ABI prefix so Go GC keeps them alive.
+	keepTypes     []TypeID
+	keepV6Headers []uint32
 }
 
 const (
-	NativeInstanceViewVersionOffset        = 0
-	NativeInstanceViewCollectorOffset      = 8
-	NativeInstanceViewLocalTypesOffset     = 16
-	NativeInstanceViewLocalTypeCountOffset = 24
-	NativeInstanceViewIdentityTypesOffset  = 28
-	NativeInstanceViewABISize              = 32
+	NativeInstanceViewVersionOffset         = 0
+	NativeInstanceViewCollectorOffset       = 8
+	NativeInstanceViewLocalTypesOffset      = 16
+	NativeInstanceViewLocalTypeCountOffset  = 24
+	NativeInstanceViewIdentityTypesOffset   = 28
+	NativeInstanceViewMutatorCtxOffset      = 32
+	NativeInstanceViewV6TypeHeadersOffset   = 40
+	NativeInstanceViewV6InlineHeadersOffset = 48
+	NativeInstanceViewV6InlineHeadersCount  = 16
+	NativeInstanceViewABISize               = 112
 )
 
 func sliceData[T any](s []T) uintptr {

@@ -40,6 +40,39 @@ func (v *moduleValidator) funcTypeFromTypeIdx(idx TypeIdx) *CompType {
 // memoized by flat index. The returned pointer is shared and must be treated as
 // read-only. Recursive (in-rec-group) indexes have no flat index and resolve to
 // no subtype here, exactly as subtypeByTypeIdxWithRecGroup did before caching.
+func valTypeHasRecIdx(t ValType) bool {
+	if t.Kind() != ValRef {
+		return false
+	}
+	h := t.Ref().Heap()
+	return h.Kind() == HeapTypeIndex && h.Type().Rec
+}
+
+func compTypeHasRecIdx(ct *CompType) bool {
+	switch ct.Kind {
+	case CompFunc:
+		for _, t := range ct.Params {
+			if valTypeHasRecIdx(t) {
+				return true
+			}
+		}
+		for _, t := range ct.Results {
+			if valTypeHasRecIdx(t) {
+				return true
+			}
+		}
+	case CompStruct:
+		for _, f := range ct.Fields {
+			if !f.Storage().Packed() && valTypeHasRecIdx(f.Storage().Val()) {
+				return true
+			}
+		}
+	case CompArray:
+		return !ct.Array.Storage().Packed() && valTypeHasRecIdx(ct.Array.Storage().Val())
+	}
+	return false
+}
+
 func (v *moduleValidator) resolvedCompType(idx TypeIdx) (*CompType, bool) {
 	if idx.Rec {
 		return nil, false
@@ -50,20 +83,34 @@ func (v *moduleValidator) resolvedCompType(idx TypeIdx) (*CompType, bool) {
 		}
 		return &v.m.Types[idx.Index].SubTypes[0].Comp, true
 	}
-	if e, hit := v.compCache[idx.Index]; hit {
+	if idx.Index < 16 {
+		if v.compCacheMask&(1<<idx.Index) != 0 {
+			e := v.compCacheSmall[idx.Index]
+			return e.ct, e.ok
+		}
+	} else if e, hit := v.compCache[idx.Index]; hit {
 		return e.ct, e.ok
 	}
 	st, recGroup, ok := v.subtypeByTypeIdxWithRecGroup(idx)
 	entry := compCacheEntry{ok: ok}
 	if ok {
-		ct := v.resolveCompTypeRecIndexes(st.Comp, recGroup)
-		entry.ct = &ct
+		if !compTypeHasRecIdx(&st.Comp) {
+			entry.ct = &st.Comp
+		} else {
+			ct := v.resolveCompTypeRecIndexes(st.Comp, recGroup)
+			entry.ct = &ct
+		}
 	}
 	if !v.compCacheFrozen {
-		if v.compCache == nil {
-			v.compCache = make(map[uint32]compCacheEntry)
+		if idx.Index < 16 {
+			v.compCacheSmall[idx.Index] = entry
+			v.compCacheMask |= 1 << idx.Index
+		} else {
+			if v.compCache == nil {
+				v.compCache = make(map[uint32]compCacheEntry)
+			}
+			v.compCache[idx.Index] = entry
 		}
-		v.compCache[idx.Index] = entry
 	}
 	return entry.ct, entry.ok
 }

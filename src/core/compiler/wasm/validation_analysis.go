@@ -83,6 +83,35 @@ func (a *ValidatedModuleAnalysis) ValidatedWithConfig(m *Module, features Valida
 // FuncCount returns the number of local function summaries.
 func (a *ValidatedModuleAnalysis) FuncCount() int { return len(a.funcs) }
 
+// RebindForOptimizedCode returns a copy of a rebound to an optimized shallow
+// copy of the module whose function bodies have been rewritten by semantics-
+// preserving passes (scalar replacement, loop rotation, leaf inlining) that
+// never introduce new call/EH/feature requirements.
+// RebindForOptimizedCodeInPlace updates a in place after optM.Code was rewritten
+// in place by semantics-preserving passes.
+func (a *ValidatedModuleAnalysis) RebindForOptimizedCodeInPlace(optM *Module) {
+	a.module = optM
+	if len(a.funcs) == len(optM.Code) {
+		for i := range a.funcs {
+			a.funcs[i].BodyBytes = uint32(len(optM.Code[i].BodyBytes))
+		}
+	}
+}
+
+func (a *ValidatedModuleAnalysis) RebindForOptimizedCode(optM *Module) ValidatedModuleAnalysis {
+	out := *a
+	out.module = optM
+	if len(a.funcs) == len(optM.Code) {
+		funcs := make([]ValidatedFuncFacts, len(a.funcs))
+		copy(funcs, a.funcs)
+		for i := range funcs {
+			funcs[i].BodyBytes = uint32(len(optM.Code[i].BodyBytes))
+		}
+		out.funcs = funcs
+	}
+	return out
+}
+
 const validatedInstructionPayload ValidatedFuncFlags = 1 << 31
 
 //go:generate go test -run ^TestValidatedInstructionTables$ -args -update-validated-instructions

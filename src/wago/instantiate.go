@@ -92,7 +92,11 @@ func Instantiate(source Instantiable, opts ...any) (*Instance, error) {
 	}
 	switch s := source.(type) {
 	case *Compiled:
-		return instantiateCore(s, instOpts)
+		target, err := s.resolveCompiledForGCProfile(instOpts.GC.Profile)
+		if err != nil {
+			return nil, err
+		}
+		return instantiateCore(target, instOpts)
 	case nil:
 		return nil, errors.New("wago: Instantiate: nil source")
 	default:
@@ -1930,9 +1934,20 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 	}
 	var gcNativeView *gc.NativeInstanceView
 	if nativeCollectorFrameRootsBuilt && collector != nil && c.needsNativeGCABI() {
-		gcNativeView, err = b.prepareNativeGCView()
-		if err != nil {
-			return nil, err
+		if collector.V6Store() != nil {
+			state := b.collectorBuildState()
+			localTypes := make([]gc.TypeID, len(b.c.Types))
+			for local := range localTypes {
+				if domain, ok := state.typeMap.domain(uint32(local)); ok {
+					localTypes[local] = domain
+				}
+			}
+			gcNativeView = gc.BuildV6NativeInstanceView(collector, &v6ZeroCollectorView, localTypes)
+		} else {
+			gcNativeView, err = b.prepareNativeGCView()
+			if err != nil {
+				return nil, err
+			}
 		}
 		jm.SetGCNativeViewPtr(uintptr(unsafe.Pointer(gcNativeView)))
 	}

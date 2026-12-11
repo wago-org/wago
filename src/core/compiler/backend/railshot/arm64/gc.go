@@ -11,7 +11,7 @@ package arm64
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
@@ -60,12 +60,24 @@ const (
 )
 
 func (f *fn) emitFB(r *wasm.Reader) error {
-	before := f.a.Len()
+	if f.stats != nil {
+		before := f.a.Len()
+		sub, err := r.U32()
+		if err != nil {
+			return err
+		}
+		err = f.emitFBInner(sub, r)
+		f.recordGCOpcodeBytes(sub, f.a.Len()-before)
+		return err
+	}
 	sub, err := r.U32()
 	if err != nil {
 		return err
 	}
-	defer func() { f.recordGCOpcodeBytes(sub, f.a.Len()-before) }()
+	return f.emitFBInner(sub, r)
+}
+
+func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 	if sub >= 6 && sub <= 19 {
 		return f.emitGCArray(sub, r)
 	}
@@ -112,6 +124,9 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 			f.pushReg(value, mtI32)
 			return nil
 		}
+		if f.v6TryEmitRefTestDirect(heap, nullable, false) {
+			return nil
+		}
 		if f.gcStructHelpers && (heap == -20 || heap == -15) {
 			return f.emitNullI31Reference(sub, heap)
 		}
@@ -137,6 +152,9 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 			return err
 		}
 		f.materializePendingTraps()
+		if f.v6TryEmitRefCastDirect(heap, sub == 23, exactTarget) {
+			return nil
+		}
 		if f.gcStructHelpers && heap >= 0 {
 			if fused, err := f.tryFuseFinalCastStructGet(uint32(heap), sub == 23, r); fused || err != nil {
 				return err
@@ -208,6 +226,15 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		return f.callGCStructHelper(gcStructRefCast, []wasm.ValType{anyref, wasm.I64, wasm.I32, wasm.I32}, []wasm.ValType{anyref})
 	}
 	if sub == 26 || sub == 27 {
+		if sub == 27 && f.gcDisableLegacyHandleCast {
+			// Hard Invariant 2: unified 32-bit WasmRef encoding across any/extern/exn.
+			// extern.convert_any on a 32-bit v6 anyref emits 0 instructions!
+			if top := f.s.back(); top != nil && top.elemKind() == ekValue && f.tracksGCFrameRoots() {
+				top.st.setGCRoot(true)
+			}
+			f.stats.peep("gc-v6-extern-convert-noop")
+			return nil
+		}
 		if !f.gcStructHelpers {
 			return fmt.Errorf("arm64: extern conversion requires GC helpers")
 		}
@@ -265,7 +292,13 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 			return fmt.Errorf("arm64: struct.new type %d is unavailable", typeIndex)
 		}
 		forward, next, forwardOK := f.tryForwardGCConstructorGet(r, typeIndex, st)
-		params := make([]wasm.ValType, 0, len(st.Comp.Fields)+1)
+		var paramsBuf [16]wasm.ValType
+		var params []wasm.ValType
+		if len(st.Comp.Fields)+1 <= len(paramsBuf) {
+			params = paramsBuf[:0]
+		} else {
+			params = make([]wasm.ValType, 0, len(st.Comp.Fields)+1)
+		}
 		for _, field := range st.Comp.Fields {
 			valueType := field.Storage().Val()
 			if field.Storage().Packed() {
@@ -275,6 +308,15 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		}
 		helper := gcStructAllocOne
 		if forwardOK {
+			if f.gcDisableLegacyHandleCast {
+				for range st.Comp.Fields {
+					f.dropValue()
+				}
+				f.pushForwardedStorage(forward)
+				*r = next
+				f.stats.peep("gc-v6-constructor-get-elide")
+				return nil
+			}
 			if layout, ok := f.gcTypeLayout(typeIndex, wasm.CompStruct); ok && layout.NativeAlloc && layout.PointerFree {
 				// Evaluate every initializer before discarding its payload. The
 				// helper reserves only a dead identity and cannot observe it.
@@ -293,14 +335,51 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		if helper == gcStructAllocOne {
 			f.nativeStructAllocation = typeIndex + 1
 		}
-		if err := f.callGCStructHelper(helper, params, []wasm.ValType{result}); err != nil {
+		fusedSetLocal := -1
+		var fusedSetNext wasm.Reader
+		if f.gcDisableLegacyHandleCast && helper == gcStructAllocOne && !forwardOK {
+			if nextOp, ok := r.Peek(); ok && nextOp == 0x21 {
+				peek := *r
+				_, _ = peek.Byte()
+				if lidx, err := peek.U32(); err == nil && int(lidx) < f.nLocals {
+					if pr, isFloat, ok := f.pinReg(int(lidx)); ok && !isFloat &&
+						!maskOf(X14, X16, X17).has(pr) && f.locals[lidx].state != lsStackReg {
+						fusedSetLocal = int(lidx)
+						fusedSetNext = peek
+						f.v6StructSetDstReg = pr
+						f.v6StructSetFused = false
+					}
+				}
+			}
+		}
+		err = f.callGCStructHelper(helper, params, []wasm.ValType{result})
+		fused := f.v6StructSetFused
+		f.v6StructSetDstReg = regNone
+		f.v6StructSetFused = false
+		if err != nil {
 			return err
+		}
+		if fused && fusedSetLocal >= 0 {
+			*r = fusedSetNext
+			f.locals[fusedSetLocal].state = lsReg
+			f.setFactsForLocal(fusedSetLocal, 0)
+			f.v6MarkLocalNullChecked(fusedSetLocal)
+			if sz, ok := f.v6StructTotalSize(typeIndex); ok && sz <= 8192 {
+				f.v6MarkLocalFreshNursery(fusedSetLocal)
+			}
+			if f.v6StructBaseLocal == fusedSetLocal+1 {
+				f.v6StructBaseLocal = 0
+			}
+			f.stats.peep("gc-v6-struct-new-local-set-fuse")
+			return nil
 		}
 		if forwardOK {
 			f.dropValue()
 			f.pushValue(forward)
 			*r = next
 			f.stats.peep("gc-constructor-get-forward")
+		} else {
+			f.v6MarkTopFreshNurseryStruct(typeIndex)
 		}
 		return nil
 	case 1: // struct.new_default
@@ -313,7 +392,12 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		result := wasm.RefVal(wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
-		return f.callGCStructHelper(gcStructAllocDefault, []wasm.ValType{wasm.I32}, []wasm.ValType{result})
+		f.nativeStructAllocation = typeIndex + 1
+		if err := f.callGCStructHelper(gcStructAllocDefault, []wasm.ValType{wasm.I32}, []wasm.ValType{result}); err != nil {
+			return err
+		}
+		f.v6MarkTopFreshNurseryStruct(typeIndex)
+		return nil
 	case 2, 3, 4:
 		typeIndex, err := r.U32()
 		if err != nil {
@@ -341,6 +425,54 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		} else if field.Storage().Packed() {
 			return fmt.Errorf("arm64: plain struct.get cannot access a packed field")
 		}
+		fusedGetLocal := -1
+		fusedGetReg := regNone
+		fusedGetTee := false
+		var fusedGetNext wasm.Reader
+		if f.gcDisableLegacyHandleCast {
+			mt := mtOf(resultType)
+			if (mt == mtI32 || mt == mtI64) && f.s.back() != nil {
+				if nextOp, ok := r.Peek(); ok && (nextOp == 0x21 || nextOp == 0x22) {
+					peek := *r
+					_, _ = peek.Byte()
+					if lidx, err := peek.U32(); err == nil && int(lidx) < f.nLocals {
+						if pr, isFloat, ok := f.pinReg(int(lidx)); ok && !isFloat && pr != X15 && !f.v6StackHasLocalBelowTop(lidx) {
+							fusedGetLocal = int(lidx)
+							fusedGetReg = pr
+							fusedGetTee = nextOp == 0x22
+							fusedGetNext = peek
+						}
+					}
+				}
+			}
+		}
+		if f.v6TryEmitStructGetDirect(typeIndex, fieldIndex, sub, resultType, fusedGetReg) {
+			if fusedGetLocal >= 0 {
+				*r = fusedGetNext
+				f.locals[fusedGetLocal].state = lsReg
+				f.invalidateLocalWriteFacts(fusedGetLocal)
+				if mtOf(resultType) == mtI32 {
+					f.setFactsForLocal(fusedGetLocal, factUpper32Zero)
+				}
+				if resultType.Kind() == wasm.ValRef && !resultType.Ref().Nullable() {
+					f.v6MarkLocalNullChecked(fusedGetLocal)
+				}
+				if f.v6StructBaseLocal == fusedGetLocal+1 {
+					f.v6StructBaseLocal = 0
+				}
+				if fusedGetTee {
+					st := storage{kind: stLocalReg, reg: fusedGetReg, typ: mtOf(resultType), aux: uint32(fusedGetLocal)}
+					if mtOf(resultType) == mtI32 {
+						st.setValueFacts(factUpper32Zero)
+					}
+					if f.gcFrameLocal(fusedGetLocal) {
+						st.setGCRoot(true)
+					}
+					f.pushValue(st)
+				}
+			}
+			return nil
+		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(fieldIndex)})
 		if helper == gcStructGet {
@@ -365,8 +497,12 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 		if field.Storage().Packed() {
 			valueType = wasm.I32
 		}
+		if f.v6TryEmitStructSetDirect(typeIndex, fieldIndex) {
+			return nil
+		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(fieldIndex)})
+		f.nativeStructType, f.nativeStructField = typeIndex, fieldIndex
 		object := wasm.RefVal(wasm.Ref(true, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
 		return f.callGCStructHelper(gcStructSet, []wasm.ValType{object, valueType, wasm.I32, wasm.I32}, nil)
 	default:
@@ -407,7 +543,7 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		}
 		if forwardOK {
 			f.dropValue()
-			f.pushValue(forward)
+			f.pushForwardedStorage(forward)
 			*r = next
 			f.stats.peep("gc-array-constructor-get-forward")
 		}
@@ -448,7 +584,13 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 			result := wasm.RefVal(wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
 			return f.callGCArrayFixedSpill(typeIndex, count, result)
 		}
-		params := make([]wasm.ValType, 0, int(count)+2)
+		var paramsBuf [16]wasm.ValType
+		var params []wasm.ValType
+		if int(count)+2 <= len(paramsBuf) {
+			params = paramsBuf[:0]
+		} else {
+			params = make([]wasm.ValType, 0, int(count)+2)
+		}
 		for i := uint32(0); i < count; i++ {
 			params = append(params, valueType)
 		}
@@ -456,7 +598,11 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(count)})
 		params = append(params, wasm.I32, wasm.I32)
 		result := wasm.RefVal(wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
-		return f.callGCStructHelper(gcArrayAllocFixed, params, []wasm.ValType{result})
+		if err := f.callGCStructHelper(gcArrayAllocFixed, params, []wasm.ValType{result}); err != nil {
+			return err
+		}
+		f.v6MarkTopFreshNurseryArrayFixed(typeIndex, count)
+		return nil
 	case 9, 10: // array.new_data / array.new_elem
 		typeIndex, err := r.U32()
 		if err != nil {
@@ -506,6 +652,54 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		} else if field.Storage().Packed() {
 			return fmt.Errorf("arm64: plain array.get cannot access packed storage")
 		}
+		fusedArrLocal := -1
+		fusedArrReg := regNone
+		fusedArrTee := false
+		var fusedArrNext wasm.Reader
+		if f.gcDisableLegacyHandleCast {
+			mt := mtOf(resultType)
+			if (mt == mtI32 || mt == mtI64) && f.s.back() != nil {
+				if nextOp, ok := r.Peek(); ok && (nextOp == 0x21 || nextOp == 0x22) {
+					peek := *r
+					_, _ = peek.Byte()
+					if lidx, err := peek.U32(); err == nil && int(lidx) < f.nLocals {
+						if pr, isFloat, ok := f.pinReg(int(lidx)); ok && !isFloat && pr != X15 && !f.v6StackHasLocalBelowTop2(lidx) {
+							fusedArrLocal = int(lidx)
+							fusedArrReg = pr
+							fusedArrTee = nextOp == 0x22
+							fusedArrNext = peek
+						}
+					}
+				}
+			}
+		}
+		if f.v6TryEmitArrayGetDirect(typeIndex, sub, resultType, fusedArrReg) {
+			if fusedArrLocal >= 0 {
+				*r = fusedArrNext
+				f.locals[fusedArrLocal].state = lsReg
+				f.invalidateLocalWriteFacts(fusedArrLocal)
+				if mtOf(resultType) == mtI32 {
+					f.setFactsForLocal(fusedArrLocal, factUpper32Zero)
+				}
+				if resultType.Kind() == wasm.ValRef && !resultType.Ref().Nullable() {
+					f.v6MarkLocalNullChecked(fusedArrLocal)
+				}
+				if f.v6StructBaseLocal == fusedArrLocal+1 {
+					f.v6StructBaseLocal = 0
+				}
+				if fusedArrTee {
+					st := storage{kind: stLocalReg, reg: fusedArrReg, typ: mtOf(resultType), aux: uint32(fusedArrLocal)}
+					if mtOf(resultType) == mtI32 {
+						st.setValueFacts(factUpper32Zero)
+					}
+					if f.gcFrameLocal(fusedArrLocal) {
+						st.setGCRoot(true)
+					}
+					f.pushValue(st)
+				}
+			}
+			return nil
+		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		object := wasm.RefVal(wasm.Ref(true, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
 		return f.callGCStructHelper(helper, []wasm.ValType{object, wasm.I32, wasm.I32}, []wasm.ValType{resultType})
@@ -522,10 +716,16 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if field.Storage().Packed() {
 			valueType = wasm.I32
 		}
+		if f.v6TryEmitArraySetDirect(typeIndex) {
+			return nil
+		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		object := wasm.RefVal(wasm.Ref(true, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
 		return f.callGCStructHelper(gcArraySet, []wasm.ValType{object, wasm.I32, valueType, wasm.I32}, nil)
 	case 15:
+		if f.v6TryEmitArrayLenDirect() {
+			return nil
+		}
 		object := wasm.RefVal(wasm.Ref(true, wasm.AbsHeap(wasm.HeapArray), false))
 		return f.callGCStructHelper(gcArrayLen, []wasm.ValType{object}, []wasm.ValType{wasm.I32})
 	case 16:
@@ -540,6 +740,9 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		valueType := field.Storage().Val()
 		if field.Storage().Packed() {
 			valueType = wasm.I32
+		}
+		if f.v6TryEmitArrayFillDirect(typeIndex) {
+			return nil
 		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		object := wasm.RefVal(wasm.Ref(true, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
@@ -560,11 +763,17 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if _, ok := f.stagedArrayType(srcType); !ok {
 			return fmt.Errorf("arm64: array.copy source is unavailable")
 		}
+		if f.v6TryEmitArrayCopyDirect(dstType, srcType) {
+			return nil
+		}
+		f.v6PendingArrayCopyRef = f.v6IsRefArrayCopy(dstType, srcType)
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(dstType)})
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(srcType)})
 		dst := wasm.RefVal(wasm.Ref(true, wasm.IndexedHeap(wasm.TypeIdx{Index: dstType}), false))
 		src := wasm.RefVal(wasm.Ref(true, wasm.IndexedHeap(wasm.TypeIdx{Index: srcType}), false))
-		return f.callGCStructHelper(gcArrayCopy, []wasm.ValType{dst, wasm.I32, src, wasm.I32, wasm.I32, wasm.I32, wasm.I32}, nil)
+		err = f.callGCStructHelper(gcArrayCopy, []wasm.ValType{dst, wasm.I32, src, wasm.I32, wasm.I32, wasm.I32, wasm.I32}, nil)
+		f.v6PendingArrayCopyRef = false
+		return err
 	case 18, 19:
 		typeIndex, err := r.U32()
 		if err != nil {
@@ -876,12 +1085,29 @@ func (f *fn) emitGCBranchCast(sub uint32, r *wasm.Reader) error {
 	f.a.MovReg64(copyReg, value)
 	f.pushReg(value, mtI64).st.setGCRoot(gcRoot)
 	f.pushReg(copyReg, mtI64).st.setGCRoot(gcRoot)
-	if !exactTarget && target >= 0 {
+	if !exactTarget && target >= 0 && !f.gcDisableLegacyHandleCast {
 		_, isStruct := f.stagedStructType(uint32(target))
 		_, isArray := f.stagedArraySubtype(uint32(target))
 		if isStruct || isArray {
 			f.emitNativeBranchCastTest(uint32(target), flags&2 != 0)
 			return f.brOnCastResult(depth, sub == 24)
+		}
+	}
+	if f.gcDisableLegacyHandleCast && target != -20 && target != -15 {
+		// Check if v6TryEmitRefTestDirect can handle this target inline before flushing.
+		canInline := target == -18 || target == -19 || target == -21 || target == -22
+		if !canInline && target >= 0 && target <= 4095 {
+			if st, ok := f.stagedStructType(uint32(target)); ok && (st.Final || exactTarget) {
+				canInline = true
+			} else if st, ok := f.stagedArraySubtype(uint32(target)); ok && (st.Final || exactTarget) {
+				canInline = true
+			}
+		}
+		if canInline {
+			f.flush()
+			if f.v6TryEmitRefTestDirect(target, flags&2 != 0, exactTarget) {
+				return f.brOnCastResult(depth, sub == 24)
+			}
 		}
 	}
 	if target == -20 || target == -15 { // i31 or none
@@ -1001,9 +1227,7 @@ func (f *fn) recordGCFrameSafepoint(paramCount int) uint32 {
 	}
 	f.materializeGCFrameLocalsAt(siteIndex, false)
 	builder := plan.BeginSafepoint()
-	if !plan.VisitLiveLocals(siteIndex, false, func(root int) {
-		builder.AppendOffset(plan.Locals[root].Offset)
-	}) {
+	if !plan.AppendLiveLocalOffsets(siteIndex, false, &builder) {
 		builder.Abort()
 		plan.Exact = false
 		return id
@@ -1032,7 +1256,7 @@ func (f *fn) recordGCFrameSafepoint(paramCount int) uint32 {
 		plan.Exact = false
 		return id
 	}
-	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
+	slices.Sort(offsets)
 	if !builder.Commit() {
 		builder.Abort()
 		plan.Exact = false

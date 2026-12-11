@@ -102,6 +102,7 @@ const idleValidatorControlBytes = 64 << 10
 var idleValidatorControl struct {
 	claimed atomic.Bool
 	frames  []ctrlFrame
+	fv      funcValidator
 }
 
 type validationSegmentCounts struct {
@@ -216,6 +217,8 @@ type moduleValidator struct {
 	// compTypeFromTypeIdx are called once per block/call/call_indirect, and
 	// re-resolving allocated fresh Params/Results slices plus a CompType each
 	// time; caching returns a shared read-only pointer instead.
+	compCacheSmall  [16]compCacheEntry
+	compCacheMask   uint16
 	compCache       map[uint32]compCacheEntry
 	compCacheFrozen bool
 

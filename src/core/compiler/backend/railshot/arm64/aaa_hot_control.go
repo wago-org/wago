@@ -283,6 +283,13 @@ func (f *fn) placeSingleResult() {
 	f.erase(e)
 }
 
+func (f *fn) frameMergeGPReg(fr *ctrlFrame) Reg {
+	if fr.has(ctrlIfLocalsDie) && !f.pinnedLocalMask.has(X0) && !f.reserved.has(X0) {
+		return X0
+	}
+	return mergeReg
+}
+
 // reconcileMerge1 is the fall-through edge into a regMerge1 block: flush the
 // operands below the result to their canonical slots and produce the single
 // result directly in mergeReg (no slot store for the value itself).
@@ -296,7 +303,7 @@ func (f *fn) reconcileMerge1(fr *ctrlFrame) {
 		}
 		f.releaseF(x)
 	} else {
-		f.condenseInto(top, mergeReg)
+		f.condenseInto(top, f.frameMergeGPReg(fr))
 	}
 	f.erase(top)
 }
@@ -311,7 +318,7 @@ func (f *fn) branchEdgeToMerge1(fr *ctrlFrame, d int) {
 	if fr.res0.isFloat() {
 		f.fld(mergeFReg, SP, f.spillOff(slot), fr.res0 == mtF64)
 	} else {
-		f.ld64(mergeReg, SP, f.spillOff(slot))
+		f.ld64(f.frameMergeGPReg(fr), SP, f.spillOff(slot))
 	}
 }
 
@@ -826,11 +833,13 @@ func (f *fn) trySimpleIfLocalSet(r *wasm.Reader) (bool, error) {
 }
 
 func (f *fn) opElse() error {
+	thenNullChecked := f.v6NullCheckedLocalMask
 	f.clearLocalValueFacts()
 	fr := &f.ctrl[len(f.ctrl)-1]
 	if fr.has(ctrlEntryUnreachable) {
 		return nil
 	}
+	thenUnreachable := f.unreachable
 	if f.unreachable {
 		f.unreachable = false // else edge is reachable (cond-false analogue)
 	} else {
@@ -861,6 +870,16 @@ func (f *fn) opElse() error {
 		f.markPinnedLocalsDirty()
 	} else {
 		f.setLocalsState(f.frameEntryState(fr))
+	}
+	if f.gcDisableLegacyHandleCast && len(f.ctrl)-1 < len(f.v6IfEntryNullChecked) {
+		depth := len(f.ctrl) - 1
+		f.v6IfThenEndNullChecked[depth] = thenNullChecked
+		f.v6IfThenUnreachable[depth] = thenUnreachable
+		f.v6NullCheckedLocalMask = f.v6IfEntryNullChecked[depth]
+		f.v6StructBaseLocal = f.v6IfEntryStructBase[depth]
+		if f.v6IfFalseNonNull[depth] > 0 {
+			f.v6MarkLocalNullChecked(int(f.v6IfFalseNonNull[depth] - 1))
+		}
 	}
 	return nil
 }

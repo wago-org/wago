@@ -39,6 +39,13 @@ func (c *Collector) ReserveDeadArrayAllocationsWithPoll(typeID TypeID, length, c
 	if count == 0 {
 		return nil
 	}
+	if c.v6 != nil {
+		if poll != nil {
+			poll()
+		}
+		c.v6.allocCount += uint64(count)
+		return nil
+	}
 	c.CancelNativeAllocationBatch()
 	alignment := max(d.Align, uint32(8))
 	stride := align(size, alignment)

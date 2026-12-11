@@ -429,6 +429,15 @@ func (p *GCModuleFrameRootPlan) FunctionPending(index int) bool {
 	return p != nil && index >= 0 && index < len(p.functionPlanIndexes) && p.functionPlanIndexes[index] == pendingGCFrameRootPlan
 }
 
+// ClearFunction marks index as a proven non-collecting function (no active-frame
+// map needed), used when scalar replacement eliminates every GC operation from it.
+func (p *GCModuleFrameRootPlan) ClearFunction(index int) {
+	if p == nil || index < 0 || index >= len(p.functionPlanIndexes) {
+		return
+	}
+	p.functionPlanIndexes[index] = 0
+}
+
 // ReserveFunctions reserves the sparse plan arena before any function begins.
 func (p *GCModuleFrameRootPlan) ReserveFunctions(count int) bool {
 	if p == nil || count < 0 || uint64(count) >= uint64(pendingGCFrameRootPlan) || len(p.functions) != 0 || cap(p.functions) != 0 {
@@ -538,6 +547,31 @@ func (p *GCFrameRootPlan) CallLocalLiveAt(site, root int) bool {
 // VisitLiveLocals calls visit with each retained-slice index live at one
 // allocation or call site. It iterates set mask bits, so sparse sites do work
 // proportional to their live population instead of all retained locals.
+// AppendLiveLocalOffsets appends all live local frame offsets at the given site
+// directly to builder without closure overhead. For conservative plans, all
+// tracked locals are live at every site and are appended directly.
+func (p *GCFrameRootPlan) AppendLiveLocalOffsets(site int, call bool, builder *GCFrameSafepointBuilder) bool {
+	if p == nil || builder == nil {
+		return false
+	}
+	siteCount := p.AllocationMaskCount()
+	if call {
+		siteCount = p.CallMaskCount()
+	}
+	if site < 0 || site >= siteCount {
+		return false
+	}
+	if p.Conservative {
+		for i := range p.Locals {
+			builder.AppendOffset(p.Locals[i].Offset)
+		}
+		return true
+	}
+	return p.VisitLiveLocals(site, call, func(root int) {
+		builder.AppendOffset(p.Locals[root].Offset)
+	})
+}
+
 func (p *GCFrameRootPlan) VisitLiveLocals(site int, call bool, visit func(root int)) bool {
 	if p == nil || visit == nil {
 		return false

@@ -17,6 +17,9 @@ func (c *Collector) Verify(roots RootSet) error {
 	if err := c.errIfClosed(); err != nil {
 		return err
 	}
+	if c.v6 != nil {
+		return c.v6Verify(roots)
+	}
 	if c.cfg.Profile == ProfileThroughput && c.throughput.limit != 0 {
 		if err := c.throughput.verify(c.handles); err != nil {
 			return err

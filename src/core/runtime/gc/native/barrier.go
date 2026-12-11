@@ -42,6 +42,9 @@ const (
 // identify the mutated field. It conservatively dirties the complete payload;
 // typed struct/array stores use writeBarrierObjectRange with the exact bytes.
 func (c *Collector) WriteBarrierObject(parent Ref, child Ref) {
+	if c.v6 != nil {
+		return
+	}
 	if !parent.IsObj() || !child.IsObj() || !c.validObjectRef(parent) || !c.validObjectRef(child) {
 		return
 	}
@@ -105,6 +108,12 @@ func (c *Collector) writeBarrierObjectRange(parent Ref, child Ref, start, end ui
 // During sweep, the source graph must have remained in the exact roots until the
 // store; a one-pass sweep cannot resurrect descendants reclaimed earlier.
 func (c *Collector) WriteBarrierRoot(child Ref) {
+	if c.v6 != nil {
+		if child.IsObj() {
+			c.v6.store.Ctx.DirtyGlobals = 1
+		}
+		return
+	}
 	if !child.IsObj() || !c.validObjectRef(child) {
 		return
 	}
@@ -124,6 +133,12 @@ func (c *Collector) WriteBarrierRoot(child Ref) {
 // store young refs. Frame slots are intentionally unsupported until the runtime
 // has exact frame-root metadata; frame refs must be supplied through RootSet.
 func (c *Collector) WriteBarrierSlot(kind SlotKind, index uint32, child Ref) {
+	if c.v6 != nil {
+		if kind == SlotGlobal || kind == SlotTable {
+			c.v6.store.Ctx.DirtyGlobals = 1
+		}
+		return
+	}
 	if !child.IsObj() || !c.validObjectRef(child) {
 		return
 	}
@@ -185,6 +200,9 @@ func (c *Collector) CardMarkArray(array Ref, elementIndex uint32) {
 // destination range before invoking it. Calling this before the writes is not
 // sufficient to preserve newly written nursery refs behind old or large arrays.
 func (c *Collector) BulkWriteBarrier(dst Ref, start, length uint32) {
+	if c.v6 != nil {
+		return
+	}
 	c.PostBulkWriteBarrier(dst, start, length)
 }
 
@@ -192,6 +210,9 @@ func (c *Collector) BulkWriteBarrier(dst Ref, start, length uint32) {
 // write. Callers must invoke it only after the destination range contains the
 // new refs so the remembered-set scan can observe old/large-to-nursery edges.
 func (c *Collector) PostBulkWriteBarrier(dst Ref, start, length uint32) {
+	if c.v6 != nil {
+		return
+	}
 	if !dst.IsObj() || !c.validObjectRef(dst) || length == 0 {
 		return
 	}

@@ -30,6 +30,9 @@ type ArrayPayloadView struct {
 // relocation. Reference arrays must use ArrayGet so write barriers and typed
 // reference semantics cannot be bypassed.
 func (c *Collector) ArrayPayload(ref Ref) (ArrayPayloadView, error) {
+	if c.v6 != nil {
+		return c.v6ArrayPayload(ref)
+	}
 	d, err := c.refDesc(ref)
 	if err != nil {
 		return ArrayPayloadView{}, err

@@ -50,7 +50,7 @@ func (b *instanceBuilder) prepareCollector() error {
 		return nil
 	}
 	gcConfig := b.opts.GC
-	if wasmGCBuilt && b.c.usesGenericGCExecution() && b.c.genericGCFrameRoots() == nil && !(rv64LegacyGCProductsForImage && rv64FixedRootlessGCProduct(b.c)) {
+	if wasmGCBuilt && !gcConfig.Profile.IsV6Profile() && b.c.usesGenericGCExecution() && b.c.genericGCFrameRoots() == nil && !(rv64LegacyGCProductsForImage && rv64FixedRootlessGCProduct(b.c)) {
 		// Generic products outside the validated native root-map slice still do
 		// not publish every native reference at allocating helper safepoints. Keep
 		// them stable and bounded rather than scanning an incomplete frame. The
@@ -100,6 +100,11 @@ func (b *instanceBuilder) prepareCollector() error {
 	if b.opts.store != nil && (!b.opts.store.private || compiledManagedFunctionReachability(b.c)) {
 		if err := b.opts.store.bindFuncrefGCStore(); err != nil {
 			return err
+		}
+	}
+	if gcConfig.Profile == gc.ProfileThroughput {
+		if p, ok := envGCProfileOverride(); ok {
+			gcConfig.Profile = p
 		}
 	}
 	collector, err := gc.NewCollector(gcConfig, descs)

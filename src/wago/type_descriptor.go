@@ -987,16 +987,31 @@ func cloneDefinedTypeDescriptors(in []DefinedTypeDescriptor) []DefinedTypeDescri
 }
 
 func cloneDefinedTypeDescriptorsAndValues(in []DefinedTypeDescriptor, trailingValues []ValueTypeDescriptor) ([]DefinedTypeDescriptor, []ValueTypeDescriptor) {
+	if len(in) == 0 && len(trailingValues) == 0 {
+		return nil, nil
+	}
 	var superCount, valueTypeCount, fieldCount int
 	for i := range in {
 		superCount += len(in[i].Supers)
 		valueTypeCount += len(in[i].Params) + len(in[i].Results)
 		fieldCount += len(in[i].Fields)
 	}
-	supers := packedCloneStorage[uint32]{values: make([]uint32, superCount)}
-	valueTypes := packedCloneStorage[ValueTypeDescriptor]{values: make([]ValueTypeDescriptor, valueTypeCount+len(trailingValues))}
-	fields := packedCloneStorage[FieldTypeDescriptor]{values: make([]FieldTypeDescriptor, fieldCount)}
-	out := make([]DefinedTypeDescriptor, len(in))
+	var supers packedCloneStorage[uint32]
+	if superCount > 0 {
+		supers.values = make([]uint32, superCount)
+	}
+	var valueTypes packedCloneStorage[ValueTypeDescriptor]
+	if valueTypeCount+len(trailingValues) > 0 {
+		valueTypes.values = make([]ValueTypeDescriptor, valueTypeCount+len(trailingValues))
+	}
+	var fields packedCloneStorage[FieldTypeDescriptor]
+	if fieldCount > 0 {
+		fields.values = make([]FieldTypeDescriptor, fieldCount)
+	}
+	var out []DefinedTypeDescriptor
+	if len(in) > 0 {
+		out = make([]DefinedTypeDescriptor, len(in))
+	}
 	for i := range in {
 		out[i] = in[i]
 		out[i].Supers = supers.clone(in[i].Supers)

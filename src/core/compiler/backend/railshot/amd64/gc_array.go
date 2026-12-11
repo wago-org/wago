@@ -79,11 +79,15 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		result := wasm.RefVal(wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
 		helper := uint32(gcArrayAllocUniform)
-		if layout, native := nativeGCArrayLayout(buildfeatures.GC != 0 && f.opt(optGCNativeAlloc), f.m, typeIndex); native {
-			length, bytes, static := nativeGCStaticArraySize(f, layout)
-			if !static || bytes <= uint64(gc.NativeArrayAllocMaxBytes) {
-				f.nativeArrayAlloc = gcArrayAllocStubSite{typeIndex: typeIndex, count: length, mode: gcArrayNativeUniform, dynamic: !static}
-				helper = gcArrayAllocUniformNative
+		if f.gcV6ABI {
+			f.v6ArrayType = typeIndex + 1
+		} else {
+			if layout, native := nativeGCArrayLayout(buildfeatures.GC != 0 && f.opt(optGCNativeAlloc), f.m, typeIndex); native {
+				length, bytes, static := nativeGCStaticArraySize(f, layout)
+				if !static || bytes <= uint64(gc.NativeArrayAllocMaxBytes) {
+					f.nativeArrayAlloc = gcArrayAllocStubSite{typeIndex: typeIndex, count: length, mode: gcArrayNativeUniform, dynamic: !static}
+					helper = gcArrayAllocUniformNative
+				}
 			}
 		}
 		if err := f.callGCStructHelper(helper, []wasm.ValType{valueType, wasm.I32, wasm.I32}, []wasm.ValType{result}); err != nil {
@@ -189,12 +193,14 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		params = append(params, wasm.I32, wasm.I32)
 		result := wasm.RefVal(wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
 		helper := uint32(gcArrayAllocFixed)
-		if layout, native := nativeGCArrayLayout(buildfeatures.GC != 0 && f.opt(optGCNativeAlloc), f.m, typeIndex); native {
-			bytes := uint64(gc.PayloadOffset) + uint64(count)*uint64(layout.elemSize)
-			bytes = (bytes + 7) &^ 7
-			if bytes <= uint64(gc.NativeArrayAllocMaxBytes) {
-				f.nativeArrayAlloc = gcArrayAllocStubSite{typeIndex: typeIndex, count: count, mode: gcArrayNativeFixed}
-				helper = gcArrayAllocFixedNative
+		if !f.gcV6ABI {
+			if layout, native := nativeGCArrayLayout(buildfeatures.GC != 0 && f.opt(optGCNativeAlloc), f.m, typeIndex); native {
+				bytes := uint64(gc.PayloadOffset) + uint64(count)*uint64(layout.elemSize)
+				bytes = (bytes + 7) &^ 7
+				if bytes <= uint64(gc.NativeArrayAllocMaxBytes) {
+					f.nativeArrayAlloc = gcArrayAllocStubSite{typeIndex: typeIndex, count: count, mode: gcArrayNativeFixed}
+					helper = gcArrayAllocFixedNative
+				}
 			}
 		}
 		if err := f.callGCStructHelper(helper, params, []wasm.ValType{result}); err != nil {
@@ -221,7 +227,9 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		result := wasm.RefVal(wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
 		helper := uint32(gcArrayAllocDefault)
-		if layout, native := nativeGCDefaultArrayLayout(buildfeatures.GC != 0 && f.opt(optGCNativeAlloc), f.m, typeIndex); native && (!layout.ref || layout.nullable) {
+		if f.gcV6ABI {
+			f.v6ArrayType = typeIndex + 1
+		} else if layout, native := nativeGCDefaultArrayLayout(buildfeatures.GC != 0 && f.opt(optGCNativeAlloc), f.m, typeIndex); native && (!layout.ref || layout.nullable) {
 			if length, bytes, static := nativeGCStaticArraySize(f, layout); static && bytes <= uint64(gc.NativeLargeArrayAllocMaxBytes) {
 				f.nativeArrayAlloc = gcArrayAllocStubSite{typeIndex: typeIndex, count: length, mode: gcArrayNativeDefault, large: bytes > uint64(gc.NativeArrayAllocMaxBytes)}
 				helper = gcArrayAllocDefaultNative
@@ -262,10 +270,13 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if sub == 11 && f.tryForwardGCFreshArray16Get(typeIndex) {
 			return nil
 		}
-		if f.emitDirectGCArrayGet(typeIndex, helper, 0, 0, false) {
+		if f.gcV6ABI && f.emitV6DirectArrayGet(typeIndex, sub) {
 			return nil
 		}
-		if sub == 11 && field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, field.Storage().Val()) {
+		if !f.gcV6ABI && f.emitDirectGCArrayGet(typeIndex, helper, 0, 0, false) {
+			return nil
+		}
+		if !f.gcV6ABI && sub == 11 && field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, field.Storage().Val()) {
 			if target, ok := f.stagedGCType(typeIndex); ok && target.Final {
 				return f.emitNativeFinalArrayRefGet(typeIndex)
 			}
@@ -290,13 +301,18 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if field.Storage().Packed() {
 			valueType = wasm.I32
 		}
-		if f.emitDirectGCArraySet(typeIndex, 0, 0, false) {
+		if f.gcV6ABI && f.emitV6DirectArraySet(typeIndex) {
 			return nil
 		}
-		if target, found := f.stagedGCType(typeIndex); found && target.Final && field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, field.Storage().Val()) {
-			f.gcOpcodeBarrier = true
-			f.stats.peep("gc-barrier-slow")
-			return f.emitNativeCardSafeArrayRefSet(typeIndex, valueType)
+		if !f.gcV6ABI && f.emitDirectGCArraySet(typeIndex, 0, 0, false) {
+			return nil
+		}
+		if !f.gcV6ABI {
+			if target, found := f.stagedGCType(typeIndex); found && target.Final && field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, field.Storage().Val()) {
+				f.gcOpcodeBarrier = true
+				f.stats.peep("gc-barrier-slow")
+				return f.emitNativeCardSafeArrayRefSet(typeIndex, valueType)
+			}
 		}
 		if field.Storage().Val().Kind() == wasm.ValRef {
 			f.gcOpcodeBarrier = true
@@ -304,10 +320,18 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
 		object := wasm.RefVal(wasm.Ref(true, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIndex}), false))
+		if f.gcV6ABI {
+			f.v6ArrayType = typeIndex + 1
+		}
 		return f.callGCStructHelper(gcArraySet, []wasm.ValType{object, wasm.I32, valueType, wasm.I32}, nil)
 	case 15: // array.len
-		if typeIndex, ok := f.gcArrayLenParameterType(); ok && f.emitDirectGCArrayLen(typeIndex) {
+		if f.gcV6ABI && f.emitV6DirectArrayLen() {
 			return nil
+		}
+		if !f.gcV6ABI {
+			if typeIndex, ok := f.gcArrayLenParameterType(); ok && f.emitDirectGCArrayLen(typeIndex) {
+				return nil
+			}
 		}
 		object := wasm.RefVal(wasm.Ref(true, wasm.AbsHeap(wasm.HeapArray), false))
 		return f.callGCStructHelper(gcArrayLen, []wasm.ValType{object}, []wasm.ValType{wasm.I32})
@@ -325,7 +349,10 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 			valueType = wasm.I32
 		}
 		helper := uint32(gcArrayFill)
-		if f.emitDirectGCArrayFill(typeIndex) || f.emitDynamicGCArrayFill(typeIndex) {
+		if f.gcV6ABI && f.emitV6DirectArrayFill(typeIndex) {
+			return nil
+		}
+		if !f.gcV6ABI && (f.emitDirectGCArrayFill(typeIndex) || f.emitDynamicGCArrayFill(typeIndex)) {
 			return nil
 		}
 		if field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, field.Storage().Val()) {
@@ -390,7 +417,10 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if _, ok := f.stagedArrayType(srcType); !ok {
 			return fmt.Errorf("amd64: array.copy source type %d is unavailable", srcType)
 		}
-		if f.emitDirectGCArrayCopy(dstType, srcType) || f.emitDynamicGCArrayCopy(dstType, srcType) {
+		if f.gcV6ABI && f.emitV6DirectArrayCopy(dstType, srcType) {
+			return nil
+		}
+		if !f.gcV6ABI && (f.emitDirectGCArrayCopy(dstType, srcType) || f.emitDynamicGCArrayCopy(dstType, srcType)) {
 			return nil
 		}
 		if dstField.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, dstField.Storage().Val()) {

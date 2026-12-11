@@ -87,6 +87,12 @@ type Instance struct {
 	// moduleIdentity is an opaque token, not a Compiled pointer. It lets an
 	// instance finish its own lifecycle after its Module wrapper has closed.
 	moduleIdentity ModuleIdentity
+
+	// Cached v6 GC hostLoopActivation and bound dispatch closure to avoid
+	// allocating a 32-byte method-value closure on every tryInvokeCachedV6GC.
+	v6Activation    hostLoopActivation
+	v6Dispatch      func(uintptr, uint32, []uint64, []uint64)
+	v6StackFenceSet bool
 }
 
 // commitGuardedGrowthLocked makes successful private memory.grow effects
@@ -236,6 +242,7 @@ type invokeCache struct {
 	directIntBounded   bool
 	scalarWideMask     uint8 // low bits are scalar widths; mixed direct entries use the tagged FP-bank encoding
 	scalarResultWide   bool
+	v6FastState        uint8 // 0=unchecked, 1=v6 fast-invoke eligible, 2=ineligible
 	hasFuncRefParams   bool
 	hasFuncRefResults  bool
 	boundedNumericHost bool // immutable signature/binding eligibility; entry still checks execution ownership

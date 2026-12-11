@@ -715,6 +715,28 @@ func (a *Asm) StrIdxUXTW(rt, rn, rm Reg, size int) {
 	a.word(0x38204800 | sizeField(size) | r(rm)<<16 | r(rn)<<5 | r(rt))
 }
 
+// LdrIdxUXTWScaled loads rt = [rn + uint32(rm)*size] in a single ARM64
+// scaled zero-extended register-offset instruction (S=1, option=UXTW).
+func (a *Asm) LdrIdxUXTWScaled(rt, rn, rm Reg, size int, signed, wideDest bool) {
+	opc := uint32(1) // load, zero-extend
+	if signed {
+		opc = 3 // sign-extend to 32
+		if wideDest {
+			opc = 2 // sign-extend to 64
+		}
+	}
+	a.word(0x38205800 | sizeField(size) | opc<<22 | r(rm)<<16 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rt, false))
+	}
+}
+
+// StrIdxUXTWScaled stores the low `size` bytes of rt to [rn + uint32(rm)*size]
+// in a single ARM64 scaled zero-extended register-offset instruction (S=1, option=UXTW).
+func (a *Asm) StrIdxUXTWScaled(rt, rn, rm Reg, size int) {
+	a.word(0x38205800 | sizeField(size) | r(rm)<<16 | r(rn)<<5 | r(rt))
+}
+
 // FLdrIdxUXTW loads scalar f32/f64 rt = [rn + uint32(rm)] (unscaled byte offset).
 func (a *Asm) FLdrIdxUXTW(rt, rn, rm Reg, f64 bool) {
 	a.word(fbase(f64, 0xBC604800, 0xFC604800) | r(rm)<<16 | r(rn)<<5 | r(rt))

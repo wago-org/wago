@@ -30,3 +30,7 @@ func enterNative(code, serArgs, linMem, trap, results, stack uintptr) {
 func enterNativeBounded(code, serArgs, linMem, trap, results, stack uintptr) {
 	enterNativeRaw(code, serArgs, linMem, trap, results, stack)
 }
+
+func resumeNativeBounded(ctrl, stack uintptr) {
+	resumeNative(ctrl, stack)
+}

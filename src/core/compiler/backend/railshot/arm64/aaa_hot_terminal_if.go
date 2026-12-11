@@ -21,15 +21,19 @@ func (f *fn) terminalScalarIf(r *wasm.Reader, params, results int) bool {
 	if !f.opt(optMergeNextUse) || f.nLocals > 64 || !f.usesCalls || f.moduleEH || len(f.customInstructions) != 0 || f.inlineDepth != 0 || len(f.ctrl) != 1 || params != 0 || results != 1 || len(f.ft.Results) != 1 || f.depth() != 1 || r.BytesLeft() > 4096 {
 		return false
 	}
-	if f.gcFrameRoots != nil {
+	if f.gcFrameRoots != nil && !f.gcDisableLegacyHandleCast {
 		return false
 	}
+	allowRef := f.gcDisableLegacyHandleCast
+	isGP := func(typ wasm.ValType) bool {
+		return typ == wasm.I32 || typ == wasm.I64 || (allowRef && typ.Kind() == wasm.ValRef)
+	}
 	for _, typ := range f.ft.Params {
-		if typ != wasm.I32 && typ != wasm.I64 {
+		if !isGP(typ) {
 			return false
 		}
 	}
-	if f.ft.Results[0] != wasm.I32 && f.ft.Results[0] != wasm.I64 {
+	if !isGP(f.ft.Results[0]) {
 		return false
 	}
 	index := int(f.traceFuncIdx) - f.importedFunctionCount()
@@ -37,7 +41,7 @@ func (f *fn) terminalScalarIf(r *wasm.Reader, params, results int) bool {
 		return false
 	}
 	for _, run := range f.m.Code[index].Locals.Runs {
-		if run.Type != wasm.I32 && run.Type != wasm.I64 {
+		if !isGP(run.Type) {
 			return false
 		}
 	}
@@ -105,6 +109,7 @@ func (f *fn) discardDeadTerminalCallLocals() {
 		return
 	}
 	var reads uint64
+	depth := 0
 	for r.HasNext() {
 		op, err = r.Byte()
 		if err != nil {
@@ -118,17 +123,33 @@ func (f *fn) discardDeadTerminalCallLocals() {
 			reads |= uint64(1) << local
 			continue
 		}
-		// The admitted integer terminal arm needs only numeric operators, local
+		if depth == 0 && (op == 0x05 || op == 0x0b || op == 0x0f) {
+			break
+		}
+		// The admitted terminal arm needs only numeric/GC/ref operators, local
 		// writes, calls, drops and closing ends. Unknown extensions decline.
-		if !(op == 0x0b || op == 0x10 || op == 0x1a || op == 0x21 || op == 0x22 || op >= 0x41 && op <= 0xc4) {
+		if !(op == 0x0b || op == 0x10 || op == 0x1a || op == 0x21 || op == 0x22 ||
+			(op >= 0x41 && op <= 0xc4) ||
+			(f.gcDisableLegacyHandleCast && (op == 0xfb || (op >= 0xd0 && op <= 0xd4)))) {
 			return
 		}
 		if f.classifier.SkipImmediate(&r, op) != nil {
 			return
 		}
 	}
+	var refMask uint64
+	if f.gcFrameRoots != nil {
+		for _, loc := range f.gcFrameRoots.Locals {
+			if loc.Index < 64 {
+				refMask |= 1 << loc.Index
+			}
+		}
+	}
 	for x := 0; x < f.nLocals; x++ {
 		if reads&(uint64(1)<<x) == 0 && f.locals[x].state == lsReg {
+			if x < 64 && refMask&(1<<uint(x)) != 0 && f.gcCallDeadRefMask&(1<<uint(x)) == 0 {
+				continue // preserve live GC frame root for exact StackMap
+			}
 			f.locals[x].state = lsMem
 			f.stats.peep("terminal-call-local-store-elide")
 		}

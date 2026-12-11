@@ -10,6 +10,7 @@
 package wago
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -166,7 +167,8 @@ func compileWithValidatedModuleInner(
 	if err := railshotAdmitSource(wasmBytes, m, requiredByModule); err != nil {
 		return nil, wrapContextError("compile", err)
 	}
-	hasGCOrTypedRef := buildfeatures.GC != 0 && (requiredByModule.IsEnabled(CoreFeatureGC) || requiredByModule.IsEnabled(CoreFeatureTypedFunctionReferences))
+	v6FastGC := buildfeatures.GC != 0 && cfg.gcProfile.IsV6Profile() && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && requiredByModule.IsEnabled(CoreFeatureGC)
+	hasGCOrTypedRef := buildfeatures.GC != 0 && !v6FastGC && (requiredByModule.IsEnabled(CoreFeatureGC) || requiredByModule.IsEnabled(CoreFeatureTypedFunctionReferences))
 	exactI31CoreSource := hasGCOrTypedRef && railshotI31CoreSource(wasmBytes)
 	exactGCRefEqSource := hasGCOrTypedRef && railshotGCRefEqSource(wasmBytes)
 	exactGCRefTestTableSource := hasGCOrTypedRef && railshotGCRefTestTableSource(wasmBytes)
@@ -219,7 +221,7 @@ func compileWithValidatedModuleInner(
 	exactGCTypeSubtypingRuntimeFinalityCallCastSource := hasGCOrTypedRef && railshotGCTypeSubtypingRuntimeFinalityCallCastSource(wasmBytes)
 	exactGCTypeSubtypingRuntimeTypedTableCallSource := hasGCOrTypedRef && railshotGCTypeSubtypingRuntimeTypedTableCallSource(wasmBytes)
 	exactGCTypeSubtypingNonFlatExportSource := hasGCOrTypedRef && railshotGCTypeSubtypingNonFlatExportSource(wasmBytes)
-	exactGCRootedScalarSource := (hasGCOrTypedRef || requiredByModule.IsEnabled(CoreFeatureReferenceTypes)) && railshotGCRootedScalarSource(wasmBytes)
+	exactGCRootedScalarSource := !v6FastGC && (hasGCOrTypedRef || requiredByModule.IsEnabled(CoreFeatureReferenceTypes)) && railshotGCRootedScalarSource(wasmBytes)
 	exactGCStructGetSource := hasGCOrTypedRef && railshotGCStructGetSource(wasmBytes)
 	exactGCStructMutationSource := hasGCOrTypedRef && railshotGCStructMutationSource(wasmBytes)
 	exactGCStructNullSource := hasGCOrTypedRef && railshotGCStructNullSource(wasmBytes)
@@ -260,145 +262,175 @@ func compileWithValidatedModuleInner(
 	gcArrayProduct := stagedGCArrayProduct(0)
 	gcI31Product := stagedGCI31Product(0)
 	nullReferenceProduct := false
-	metadataOnlyTypes := railshotTypeDeclarationsSource(m) || railshotPrimitiveFunctionGraphSource(m)
-	// Validation already proves whether any GC feature is present. Ordinary
-	// modules cannot contain i31 operations, so avoid the collector-free i31
-	// classifier's repeated body walks for those modules.
-	generalI31Source := buildfeatures.GC != 0 && (compiledArchitecture == 4 && railshotGeneralI31Module(m) || supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && compilerGCProductAnalysisNeeded(requiredByModule) && generalCollectorFreeI31Module(m))
-	if buildfeatures.GC != 0 && features.StructuralTypeProducts && hasStructuralHeapTypes(m) && !metadataOnlyTypes && !exactGCRootedScalarSource {
-		// Structural execution is shape-proven; historical suite hashes no longer
-		// define the product boundary now that Core 3 support is complete.
-		if product, shapeErr := stagedStructuralTypeProductShape(m); shapeErr == nil {
-			if !supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) {
-				return nil, fmt.Errorf("compile: unsupported collector-free structural product staged execution on %s/%s", goruntime.GOOS, goruntime.GOARCH)
+	metadataOnlyTypes := false
+	generalI31Source := false
+	if v6FastGC {
+		// v6 GC (SLUICE / DREDGE) uses one unified generic ABI on complete Core 3
+		// backends, bypassing legacy staged-product recognizers and SHA-256 witnesses.
+		hasArrayType := false
+		for i := range m.Types {
+			for j := range m.Types[i].SubTypes {
+				if m.Types[i].SubTypes[j].Comp.Kind == wasm.CompArray {
+					hasArrayType = true
+					break
+				}
 			}
-			structuralProduct = product
-		}
-	}
-	if buildfeatures.GC != 0 && features.GCTypeSubtypingProducts && requiredByModule.IsEnabled(CoreFeatureGC) && !metadataOnlyTypes && !exactGCRootedScalarSource {
-		// Core 3 type-subtyping execution is no longer tied to hashes of the
-		// historical spec fixtures. The structural classifier remains deliberately
-		// strict because it selects the collector-free function-identity lowering,
-		// but any module with that proven shape receives the same semantics.
-		if product, shapeErr := stagedGCTypeSubtypingProductShape(m); shapeErr == nil {
-			if !supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && !(product == stagedGCTypeSubtypingDeclarations && gcTypeSubtypingDeclarationsSourceVariant != 0 || product == stagedGCTypeSubtypingRecursiveFunctions && gcTypeSubtypingRecursiveFunctionsSourceVariant != 0 || product == stagedGCTypeSubtypingRefFuncGlobals && gcTypeSubtypingRefFuncGlobalsSourceVariant != 0 || product == stagedGCTypeSubtypingRuntimeCallCast && exactGCTypeSubtypingRuntimeCallCastSource || product == stagedGCTypeSubtypingRuntimeFinalityCallCast && exactGCTypeSubtypingRuntimeFinalityCallCastSource || product == stagedGCTypeSubtypingRuntimeTypedTableCall && exactGCTypeSubtypingRuntimeTypedTableCallSource || (product == stagedGCTypeSubtypingRefTestSingle || product == stagedGCTypeSubtypingRefTestMulti || product == stagedGCTypeSubtypingRefTestDirectionFalse) && gcTypeSubtypingRefTestSingleSourceVariant != 0 || (product == stagedGCTypeSubtypingLinkProvider || product == stagedGCTypeSubtypingLinkConsumer) && gcTypeSubtypingLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingFinalityLinkProvider || product == stagedGCTypeSubtypingFinalityLinkConsumer) && gcTypeSubtypingFinalityLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingStructLinkProvider || product == stagedGCTypeSubtypingStructLinkConsumer) && gcTypeSubtypingStructLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingStructProjectionLinkProvider || product == stagedGCTypeSubtypingStructProjectionLinkConsumer) && gcTypeSubtypingStructProjectionLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingStructMismatchLinkProvider || product == stagedGCTypeSubtypingStructMismatchLinkConsumer) && gcTypeSubtypingStructMismatchLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingIndependentStructLinkProvider || product == stagedGCTypeSubtypingIndependentStructLinkConsumer) && gcTypeSubtypingIndependentStructLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingExtendedProjectionLinkProvider || product == stagedGCTypeSubtypingExtendedProjectionLinkConsumer) && gcTypeSubtypingExtendedProjectionLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingDuplicateRecursiveLinkProvider || product == stagedGCTypeSubtypingDuplicateRecursiveLinkConsumer) && gcTypeSubtypingDuplicateRecursiveLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingExtendedRecursiveLinkProvider || product == stagedGCTypeSubtypingExtendedRecursiveLinkConsumer) && gcTypeSubtypingExtendedRecursiveLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingCrossGroupMismatchLinkProvider || product == stagedGCTypeSubtypingCrossGroupMismatchLinkConsumer) && gcTypeSubtypingCrossGroupMismatchLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingTransitiveMismatchLinkProvider || product == stagedGCTypeSubtypingTransitiveMismatchLinkConsumer) && gcTypeSubtypingTransitiveMismatchLinkSourceVariant != 0 || product == stagedGCTypeSubtypingNonFlatExport && exactGCTypeSubtypingNonFlatExportSource) {
-				return nil, fmt.Errorf("compile: unsupported gc/type-subtyping product staged execution on %s/%s", goruntime.GOOS, goruntime.GOARCH)
-			}
-			gcTypeSubtypingProduct = product
-		}
-	}
-	if buildfeatures.GC != 0 && features.GCStructProducts && !metadataOnlyTypes && gcProductAnalysisNeeded(requiredByModule) && gcTypeSubtypingProduct == 0 {
-		product, ok := stagedGCStructExecutionProduct(wasmBytes)
-		if ok && exactGCRootedScalarSource && (product == stagedGCStructDeclarations || product == stagedGCStructBindings) {
-			// A declaration-only source is carried by the complete rooted graph;
-			// it has no legacy helper image to select or authenticate.
-			product, ok = 0, false
-		}
-		exactStructSource := exactGCRefEqSource || exactGCRefTestTableSource || exactGCRefTestConcreteSource || exactGCRefTestAbstractSource || exactGCExternSource || exactGCRefCastAbstractSource || exactGCRefCastConcreteSource || exactGCBrOnCastAbstractSource || exactGCBrOnCastFailAbstractSource || exactGCBrOnCastConcreteSource || exactGCBrOnCastFailConcreteSource || exactGCBrOnCastNullabilitySource || exactGCBrOnCastFailNullabilitySource || exactGCStructGetSource || exactGCStructMutationSource || exactGCStructNullSource || exactGCStructPackedSource || exactGCStructBasicSource || exactGCStructNumericGlobalsSource
-		if ok && exactGCRootedScalarSource && !exactStructSource && moduleUsesGenericGCStructHelpers(m) {
-			// General lowering and retained metadata must use the same helper ABI.
-			// A legacy product without its source witness cannot select old state.
-			product = stagedGCStructGeneric
-		}
-		if ok && exactGCRootedScalarSource && product == stagedGCStructNamedGets && moduleUsesGenericGCStructHelpers(m) {
-			product = stagedGCStructGeneric
-		}
-		// Validation and initializer requirements already prove whether a GC
-		// instruction can occur; avoid rescanning ordinary function bodies.
-		if !ok && requiredByModule.IsEnabled(CoreFeatureGC) && moduleUsesGenericGCStructHelpers(m) {
-			product, ok = stagedGCStructGeneric, true
-		}
-		if ok {
-			if !supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && !(product == stagedGCStructGeneric && exactGCRootedScalarSource) && !(product == stagedGCStructRefEq && exactGCRefEqSource) && !(product == stagedGCStructRefTestTable && exactGCRefTestTableSource) && !(product == stagedGCStructRefTestConcrete && exactGCRefTestConcreteSource) && !(product == stagedGCStructRefTestAbstract && exactGCRefTestAbstractSource) && !(product == stagedGCStructExtern && exactGCExternSource) && !(product == stagedGCStructRefCastAbstract && exactGCRefCastAbstractSource) && !(product == stagedGCStructRefCastConcrete && exactGCRefCastConcreteSource) && !(product == stagedGCStructBrOnCastAbstract && exactGCBrOnCastAbstractSource) && !(product == stagedGCStructBrOnCastFailAbstract && exactGCBrOnCastFailAbstractSource) && !(product == stagedGCStructBrOnCastConcrete && exactGCBrOnCastConcreteSource) && !(product == stagedGCStructBrOnCastFailConcrete && exactGCBrOnCastFailConcreteSource) && !(product == stagedGCStructBrOnCastNullability && exactGCBrOnCastNullabilitySource) && !(product == stagedGCStructBrOnCastFailNullability && exactGCBrOnCastFailNullabilitySource) && !(product == stagedGCStructNumericLocal && (exactGCStructGetSource || exactGCStructMutationSource)) && !(product == stagedGCStructNullDereference && exactGCStructNullSource) && !(product == stagedGCStructPacked && exactGCStructPackedSource) && !(product == stagedGCStructBasic && exactGCStructBasicSource) && !(product == stagedGCStructNumericGlobals && exactGCStructNumericGlobalsSource) {
-				return nil, fmt.Errorf("compile: unsupported collector-backed struct product staged execution on %s/%s", goruntime.GOOS, goruntime.GOARCH)
-			}
-			gcStructProduct = product
-		}
-	}
-	// The exact RV64 basic checkpoint is a backend admission product even when
-	// the caller enabled GC through the narrower i31 configuration surface.
-	// Its wire and decoded witnesses are independently rechecked by railshot.
-	if exactGCStructBasicSource {
-		gcStructProduct = stagedGCStructBasic
-	}
-	if exactGCStructNumericGlobalsSource {
-		gcStructProduct = stagedGCStructNumericGlobals
-	}
-	if buildfeatures.GC != 0 && features.GCArrayProducts && !metadataOnlyTypes && gcProductAnalysisNeeded(requiredByModule) && gcStructProduct != stagedGCStructRefTestAbstract && gcStructProduct != stagedGCStructExtern && gcStructProduct != stagedGCStructRefEq && gcStructProduct != stagedGCStructRefCastAbstract && gcStructProduct != stagedGCStructBrOnCastAbstract && gcStructProduct != stagedGCStructBrOnCastFailAbstract {
-		product, ok := stagedGCArrayExecutionProduct(wasmBytes)
-		if !ok {
-			product, ok = stagedGCArrayOpcodeProduct(m)
-		}
-		// Opcode classification can select an older exact array profile even
-		// for a different module. Fresh rooted admission proves the generic
-		// helper ABI and frame maps for that module; retain exact profiles only
-		// when their independent source proof is present.
-		exactArraySource := exactGCArrayLocalSource || exactGCArrayUniformSource || exactGCArrayFixedLocalSource || exactGCArrayFixedOfficialSource || exactGCArrayDefaultOfficialSource || exactGCArrayPackedDataSource || exactGCArrayReferenceSource || exactGCArrayInitElemSource || exactGCArrayInitDataSource || exactGCArrayFillSource || exactGCArrayCopySource
-		if ok && !exactArraySource && exactGCRootedScalarSource {
-			// Array declarations alone need metadata, not an execution helper.
-			// Include allocating initializers in the opcode proof.
-			if _, usesArrayHelpers := stagedGCArrayOpcodeProduct(m); usesArrayHelpers {
-				product = stagedGCArrayProductGeneric
-			} else {
-				product, ok = 0, false
+			if hasArrayType {
+				break
 			}
 		}
-		if ok {
-			if !supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && !(product == stagedGCArrayProductGeneric && exactGCRootedScalarSource) && !(product == stagedGCArrayProductNumericLocal && exactGCArrayLocalSource) && !(product == stagedGCArrayProductNumericUniform && exactGCArrayUniformSource) && !(product == stagedGCArrayProductNumericFixedLocal && exactGCArrayFixedLocalSource) && !(product == stagedGCArrayProductNumericFixed && exactGCArrayFixedOfficialSource) && !(product == stagedGCArrayProductNumericDefault && exactGCArrayDefaultOfficialSource) && !(product == stagedGCArrayProductPackedData && exactGCArrayPackedDataSource) && !(product == stagedGCArrayProductReferenceElements && exactGCArrayReferenceSource) && !(product == stagedGCArrayProductInitElem && exactGCArrayInitElemSource) && !(product == stagedGCArrayProductInitData && exactGCArrayInitDataSource) && !(product == stagedGCArrayProductBulkFill && exactGCArrayFillSource) && !(product == stagedGCArrayProductBulkCopy && exactGCArrayCopySource) {
-				return nil, fmt.Errorf("compile: unsupported collector-backed array product staged execution on %s/%s", goruntime.GOOS, goruntime.GOARCH)
+		if hasArrayType {
+			gcArrayProduct = stagedGCArrayProductGeneric
+		}
+		if bytes.Contains(wasmBytes, []byte{0xfb, 0x1a}) || bytes.Contains(wasmBytes, []byte{0xfb, 0x1b}) {
+			if moduleUsesGCExternConversion(m) {
+				gcStructProduct = stagedGCStructExtern
 			}
-			gcArrayProduct = product
 		}
-	}
-	if buildfeatures.GC != 0 && features.GCI31Products && gcProductAnalysisNeeded(requiredByModule) && gcStructProduct != stagedGCStructRefTestAbstract && gcStructProduct != stagedGCStructExtern && gcStructProduct != stagedGCStructRefEq && gcStructProduct != stagedGCStructRefCastAbstract && gcStructProduct != stagedGCStructRefCastConcrete && gcStructProduct != stagedGCStructBrOnCastAbstract && gcStructProduct != stagedGCStructBrOnCastFailAbstract {
-		if product, ok := stagedGCI31ExecutionProduct(wasmBytes); ok {
-			if !supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && !exactI31CoreSource {
-				return nil, fmt.Errorf("compile: unsupported i31 product staged execution on %s/%s", goruntime.GOOS, goruntime.GOARCH)
-			}
-			gcI31Product = product
-		}
-	}
-	if buildfeatures.GC != 0 && features.GCI31Products && requiredByModule.IsEnabled(CoreFeatureGC) && gcI31Product == 0 && gcTypeSubtypingProduct == 0 && (!moduleHasGCHeapType(m) || generalI31Source) && !metadataOnlyTypes && !railshotPrimitiveFunctionGraphSource(m) && moduleUsesI31Operations(m) {
-		// Immediate i31 execution is complete and does not require a collector.
-		// Prefer the table/global initializer product when its structural proof
-		// succeeds; otherwise use the general non-allocating i31 lowering.
-		if initErr := validateStagedI31TableInitializer(m); initErr == nil {
-			gcI31Product = stagedGCI31ProductTableGlobalInitializer
-		} else {
-			gcI31Product = stagedGCI31ProductCore
-		}
-	}
-	if buildfeatures.GC != 0 && features.GCI31Products && requiredByModule.IsEnabled(CoreFeatureGC) && exactI31CoreSource && gcI31Product == 0 {
-		gcI31Product = stagedGCI31ProductCore
-	}
-	if buildfeatures.GC != 0 && features.GCStructProducts && gcProductAnalysisNeeded(requiredByModule) && !gcStructProduct.requiresExternConversion() && moduleUsesGCExternConversion(m) && !exactI31CoreSource && !exactGCRootedScalarSource {
-		// Conversion identity is an orthogonal runtime obligation. The extern
-		// product uses the same complete struct/array helpers while additionally
-		// provisioning the bounded anyref/externref identity bridge.
-		gcStructProduct = stagedGCStructExtern
-	}
-	if buildfeatures.GC != 0 && features.GCStructProducts && !metadataOnlyTypes && requiredByModule.IsEnabled(CoreFeatureGC) && moduleHasGCHeapType(m) && gcStructProduct == 0 && structuralProduct == 0 && gcTypeSubtypingProduct == 0 && (gcI31Product == 0 || moduleUsesGenericGCStructHelpers(m)) && !exactGCRefTestTableSource && !exactGCRefTestConcreteSource && !exactGCRefTestAbstractSource && !exactGCExternSource && !exactGCRefCastAbstractSource && !exactGCRefCastConcreteSource && !exactGCBrOnCastAbstractSource && !exactGCBrOnCastFailAbstractSource && !exactGCBrOnCastConcreteSource && !exactGCBrOnCastFailConcreteSource && !exactGCBrOnCastNullabilitySource && !exactGCBrOnCastFailNullabilitySource && !exactGCStructMutationSource && !exactGCStructNullSource && !exactGCStructPackedSource && !exactGCStructBasicSource && !exactGCStructNumericGlobalsSource && !exactGCArrayLocalSource && !exactGCArrayUniformSource && !exactGCArrayFixedLocalSource && !exactGCArrayFixedOfficialSource && !exactGCArrayDefaultOfficialSource && !exactGCArrayPackedDataSource && !exactGCArrayReferenceSource && !exactGCArrayInitElemSource && !exactGCArrayInitDataSource && !exactGCArrayFillSource && !exactGCArrayCopySource {
-		// Generic GC lowering is the complete Core 3 fallback for modules that do
-		// not match a narrower collector-free or specialized product. Product
-		// recognizers select optimizations, not semantic admission boundaries.
-		// The bounded RV64 source witness keeps struct and array helper families
-		// independent. An array-only module must not gain the generic struct
-		// product merely because the complete backends use it as an umbrella.
-		if compiledArchitecture != 4 || !exactGCRootedScalarSource || moduleUsesGenericGCStructHelpers(m) {
+		if gcStructProduct == 0 && (moduleHasGCHeapType(m) || requirements.arm64GCRefTestHelper || bytes.IndexByte(wasmBytes, 0xfb) >= 0) {
 			gcStructProduct = stagedGCStructGeneric
 		}
-	}
-	if wasmGCBuilt && goruntime.GOARCH == "arm64" && !gcStructProduct.requiresHelpers() && requirements.arm64GCRefTestHelper {
-		// ARM64 lowers collector-reference ref.test through the generic checked
-		// helper. Provision the collector and helper dispatch even when a narrower
-		// metadata-only product recognized the module.
-		gcStructProduct = stagedGCStructGeneric
-	}
-	if referenceSignaturesBuilt && features.NullReferenceProducts && !railshotExceptionHandlingSource(m) {
-		if _, shapeErr := stagedNullReferenceProductShape(m); shapeErr == nil {
-			nullReferenceProduct = true
-			if !supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) {
-				return nil, fmt.Errorf("compile: unsupported null-reference product staged execution on %s/%s", goruntime.GOOS, goruntime.GOARCH)
+	} else {
+		metadataOnlyTypes = railshotTypeDeclarationsSource(m) || railshotPrimitiveFunctionGraphSource(m)
+		// Validation already proves whether any GC feature is present. Ordinary
+		// modules cannot contain i31 operations, so avoid the collector-free i31
+		// classifier's repeated body walks for those modules.
+		generalI31Source = buildfeatures.GC != 0 && (compiledArchitecture == 4 && railshotGeneralI31Module(m) || supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && compilerGCProductAnalysisNeeded(requiredByModule) && generalCollectorFreeI31Module(m))
+		if buildfeatures.GC != 0 && features.StructuralTypeProducts && hasStructuralHeapTypes(m) && !metadataOnlyTypes && !exactGCRootedScalarSource {
+			// Structural execution is shape-proven; historical suite hashes no longer
+			// define the product boundary now that Core 3 support is complete.
+			if product, shapeErr := stagedStructuralTypeProductShape(m); shapeErr == nil {
+				if !supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) {
+					return nil, fmt.Errorf("compile: unsupported collector-free structural product staged execution on %s/%s", goruntime.GOOS, goruntime.GOARCH)
+				}
+				structuralProduct = product
+			}
+		}
+		if buildfeatures.GC != 0 && features.GCTypeSubtypingProducts && requiredByModule.IsEnabled(CoreFeatureGC) && !metadataOnlyTypes && !exactGCRootedScalarSource {
+			// Core 3 type-subtyping execution is no longer tied to hashes of the
+			// historical spec fixtures. The structural classifier remains deliberately
+			// strict because it selects the collector-free function-identity lowering,
+			// but any module with that proven shape receives the same semantics.
+			if product, shapeErr := stagedGCTypeSubtypingProductShape(m); shapeErr == nil {
+				if !supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && !(product == stagedGCTypeSubtypingDeclarations && gcTypeSubtypingDeclarationsSourceVariant != 0 || product == stagedGCTypeSubtypingRecursiveFunctions && gcTypeSubtypingRecursiveFunctionsSourceVariant != 0 || product == stagedGCTypeSubtypingRefFuncGlobals && gcTypeSubtypingRefFuncGlobalsSourceVariant != 0 || product == stagedGCTypeSubtypingRuntimeCallCast && exactGCTypeSubtypingRuntimeCallCastSource || product == stagedGCTypeSubtypingRuntimeFinalityCallCast && exactGCTypeSubtypingRuntimeFinalityCallCastSource || product == stagedGCTypeSubtypingRuntimeTypedTableCall && exactGCTypeSubtypingRuntimeTypedTableCallSource || (product == stagedGCTypeSubtypingRefTestSingle || product == stagedGCTypeSubtypingRefTestMulti || product == stagedGCTypeSubtypingRefTestDirectionFalse) && gcTypeSubtypingRefTestSingleSourceVariant != 0 || (product == stagedGCTypeSubtypingLinkProvider || product == stagedGCTypeSubtypingLinkConsumer) && gcTypeSubtypingLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingFinalityLinkProvider || product == stagedGCTypeSubtypingFinalityLinkConsumer) && gcTypeSubtypingFinalityLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingStructLinkProvider || product == stagedGCTypeSubtypingStructLinkConsumer) && gcTypeSubtypingStructLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingStructProjectionLinkProvider || product == stagedGCTypeSubtypingStructProjectionLinkConsumer) && gcTypeSubtypingStructProjectionLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingStructMismatchLinkProvider || product == stagedGCTypeSubtypingStructMismatchLinkConsumer) && gcTypeSubtypingStructMismatchLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingIndependentStructLinkProvider || product == stagedGCTypeSubtypingIndependentStructLinkConsumer) && gcTypeSubtypingIndependentStructLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingExtendedProjectionLinkProvider || product == stagedGCTypeSubtypingExtendedProjectionLinkConsumer) && gcTypeSubtypingExtendedProjectionLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingDuplicateRecursiveLinkProvider || product == stagedGCTypeSubtypingDuplicateRecursiveLinkConsumer) && gcTypeSubtypingDuplicateRecursiveLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingExtendedRecursiveLinkProvider || product == stagedGCTypeSubtypingExtendedRecursiveLinkConsumer) && gcTypeSubtypingExtendedRecursiveLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingCrossGroupMismatchLinkProvider || product == stagedGCTypeSubtypingCrossGroupMismatchLinkConsumer) && gcTypeSubtypingCrossGroupMismatchLinkSourceVariant != 0 || (product == stagedGCTypeSubtypingTransitiveMismatchLinkProvider || product == stagedGCTypeSubtypingTransitiveMismatchLinkConsumer) && gcTypeSubtypingTransitiveMismatchLinkSourceVariant != 0 || product == stagedGCTypeSubtypingNonFlatExport && exactGCTypeSubtypingNonFlatExportSource) {
+					return nil, fmt.Errorf("compile: unsupported gc/type-subtyping product staged execution on %s/%s", goruntime.GOOS, goruntime.GOARCH)
+				}
+				gcTypeSubtypingProduct = product
+			}
+		}
+		if buildfeatures.GC != 0 && features.GCStructProducts && !metadataOnlyTypes && gcProductAnalysisNeeded(requiredByModule) && gcTypeSubtypingProduct == 0 {
+			product, ok := stagedGCStructExecutionProduct(wasmBytes)
+			if ok && exactGCRootedScalarSource && (product == stagedGCStructDeclarations || product == stagedGCStructBindings) {
+				// A declaration-only source is carried by the complete rooted graph;
+				// it has no legacy helper image to select or authenticate.
+				product, ok = 0, false
+			}
+			exactStructSource := exactGCRefEqSource || exactGCRefTestTableSource || exactGCRefTestConcreteSource || exactGCRefTestAbstractSource || exactGCExternSource || exactGCRefCastAbstractSource || exactGCRefCastConcreteSource || exactGCBrOnCastAbstractSource || exactGCBrOnCastFailAbstractSource || exactGCBrOnCastConcreteSource || exactGCBrOnCastFailConcreteSource || exactGCBrOnCastNullabilitySource || exactGCBrOnCastFailNullabilitySource || exactGCStructGetSource || exactGCStructMutationSource || exactGCStructNullSource || exactGCStructPackedSource || exactGCStructBasicSource || exactGCStructNumericGlobalsSource
+			if ok && exactGCRootedScalarSource && !exactStructSource && moduleUsesGenericGCStructHelpers(m) {
+				// General lowering and retained metadata must use the same helper ABI.
+				// A legacy product without its source witness cannot select old state.
+				product = stagedGCStructGeneric
+			}
+			if ok && exactGCRootedScalarSource && product == stagedGCStructNamedGets && moduleUsesGenericGCStructHelpers(m) {
+				product = stagedGCStructGeneric
+			}
+			// Validation and initializer requirements already prove whether a GC
+			// instruction can occur; avoid rescanning ordinary function bodies.
+			if !ok && requiredByModule.IsEnabled(CoreFeatureGC) && moduleUsesGenericGCStructHelpers(m) {
+				product, ok = stagedGCStructGeneric, true
+			}
+			if ok {
+				if !supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && !(product == stagedGCStructGeneric && exactGCRootedScalarSource) && !(product == stagedGCStructRefEq && exactGCRefEqSource) && !(product == stagedGCStructRefTestTable && exactGCRefTestTableSource) && !(product == stagedGCStructRefTestConcrete && exactGCRefTestConcreteSource) && !(product == stagedGCStructRefTestAbstract && exactGCRefTestAbstractSource) && !(product == stagedGCStructExtern && exactGCExternSource) && !(product == stagedGCStructRefCastAbstract && exactGCRefCastAbstractSource) && !(product == stagedGCStructRefCastConcrete && exactGCRefCastConcreteSource) && !(product == stagedGCStructBrOnCastAbstract && exactGCBrOnCastAbstractSource) && !(product == stagedGCStructBrOnCastFailAbstract && exactGCBrOnCastFailAbstractSource) && !(product == stagedGCStructBrOnCastConcrete && exactGCBrOnCastConcreteSource) && !(product == stagedGCStructBrOnCastFailConcrete && exactGCBrOnCastFailConcreteSource) && !(product == stagedGCStructBrOnCastNullability && exactGCBrOnCastNullabilitySource) && !(product == stagedGCStructBrOnCastFailNullability && exactGCBrOnCastFailNullabilitySource) && !(product == stagedGCStructNumericLocal && (exactGCStructGetSource || exactGCStructMutationSource)) && !(product == stagedGCStructNullDereference && exactGCStructNullSource) && !(product == stagedGCStructPacked && exactGCStructPackedSource) && !(product == stagedGCStructBasic && exactGCStructBasicSource) && !(product == stagedGCStructNumericGlobals && exactGCStructNumericGlobalsSource) {
+					return nil, fmt.Errorf("compile: unsupported collector-backed struct product staged execution on %s/%s", goruntime.GOOS, goruntime.GOARCH)
+				}
+				gcStructProduct = product
+			}
+		}
+		// The exact RV64 basic checkpoint is a backend admission product even when
+		// the caller enabled GC through the narrower i31 configuration surface.
+		// Its wire and decoded witnesses are independently rechecked by railshot.
+		if exactGCStructBasicSource {
+			gcStructProduct = stagedGCStructBasic
+		}
+		if exactGCStructNumericGlobalsSource {
+			gcStructProduct = stagedGCStructNumericGlobals
+		}
+		if buildfeatures.GC != 0 && features.GCArrayProducts && !metadataOnlyTypes && gcProductAnalysisNeeded(requiredByModule) && gcStructProduct != stagedGCStructRefTestAbstract && gcStructProduct != stagedGCStructExtern && gcStructProduct != stagedGCStructRefEq && gcStructProduct != stagedGCStructRefCastAbstract && gcStructProduct != stagedGCStructBrOnCastAbstract && gcStructProduct != stagedGCStructBrOnCastFailAbstract {
+			product, ok := stagedGCArrayExecutionProduct(wasmBytes)
+			if !ok {
+				product, ok = stagedGCArrayOpcodeProduct(m)
+			}
+			// Opcode classification can select an older exact array profile even
+			// for a different module. Fresh rooted admission proves the generic
+			// helper ABI and frame maps for that module; retain exact profiles only
+			// when their independent source proof is present.
+			exactArraySource := exactGCArrayLocalSource || exactGCArrayUniformSource || exactGCArrayFixedLocalSource || exactGCArrayFixedOfficialSource || exactGCArrayDefaultOfficialSource || exactGCArrayPackedDataSource || exactGCArrayReferenceSource || exactGCArrayInitElemSource || exactGCArrayInitDataSource || exactGCArrayFillSource || exactGCArrayCopySource
+			if ok && !exactArraySource && exactGCRootedScalarSource {
+				// Array declarations alone need metadata, not an execution helper.
+				// Include allocating initializers in the opcode proof.
+				if _, usesArrayHelpers := stagedGCArrayOpcodeProduct(m); usesArrayHelpers {
+					product = stagedGCArrayProductGeneric
+				} else {
+					product, ok = 0, false
+				}
+			}
+			if ok {
+				if !supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && !(product == stagedGCArrayProductGeneric && exactGCRootedScalarSource) && !(product == stagedGCArrayProductNumericLocal && exactGCArrayLocalSource) && !(product == stagedGCArrayProductNumericUniform && exactGCArrayUniformSource) && !(product == stagedGCArrayProductNumericFixedLocal && exactGCArrayFixedLocalSource) && !(product == stagedGCArrayProductNumericFixed && exactGCArrayFixedOfficialSource) && !(product == stagedGCArrayProductNumericDefault && exactGCArrayDefaultOfficialSource) && !(product == stagedGCArrayProductPackedData && exactGCArrayPackedDataSource) && !(product == stagedGCArrayProductReferenceElements && exactGCArrayReferenceSource) && !(product == stagedGCArrayProductInitElem && exactGCArrayInitElemSource) && !(product == stagedGCArrayProductInitData && exactGCArrayInitDataSource) && !(product == stagedGCArrayProductBulkFill && exactGCArrayFillSource) && !(product == stagedGCArrayProductBulkCopy && exactGCArrayCopySource) {
+					return nil, fmt.Errorf("compile: unsupported collector-backed array product staged execution on %s/%s", goruntime.GOOS, goruntime.GOARCH)
+				}
+				gcArrayProduct = product
+			}
+		}
+		if buildfeatures.GC != 0 && features.GCI31Products && gcProductAnalysisNeeded(requiredByModule) && gcStructProduct != stagedGCStructRefTestAbstract && gcStructProduct != stagedGCStructExtern && gcStructProduct != stagedGCStructRefEq && gcStructProduct != stagedGCStructRefCastAbstract && gcStructProduct != stagedGCStructRefCastConcrete && gcStructProduct != stagedGCStructBrOnCastAbstract && gcStructProduct != stagedGCStructBrOnCastFailAbstract {
+			if product, ok := stagedGCI31ExecutionProduct(wasmBytes); ok {
+				if !supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && !exactI31CoreSource {
+					return nil, fmt.Errorf("compile: unsupported i31 product staged execution on %s/%s", goruntime.GOOS, goruntime.GOARCH)
+				}
+				gcI31Product = product
+			}
+		}
+		if buildfeatures.GC != 0 && features.GCI31Products && requiredByModule.IsEnabled(CoreFeatureGC) && gcI31Product == 0 && gcTypeSubtypingProduct == 0 && (!moduleHasGCHeapType(m) || generalI31Source) && !metadataOnlyTypes && !railshotPrimitiveFunctionGraphSource(m) && moduleUsesI31Operations(m) {
+			// Immediate i31 execution is complete and does not require a collector.
+			// Prefer the table/global initializer product when its structural proof
+			// succeeds; otherwise use the general non-allocating i31 lowering.
+			if initErr := validateStagedI31TableInitializer(m); initErr == nil {
+				gcI31Product = stagedGCI31ProductTableGlobalInitializer
+			} else {
+				gcI31Product = stagedGCI31ProductCore
+			}
+		}
+		if buildfeatures.GC != 0 && features.GCI31Products && requiredByModule.IsEnabled(CoreFeatureGC) && exactI31CoreSource && gcI31Product == 0 {
+			gcI31Product = stagedGCI31ProductCore
+		}
+		if buildfeatures.GC != 0 && features.GCStructProducts && gcProductAnalysisNeeded(requiredByModule) && !gcStructProduct.requiresExternConversion() && moduleUsesGCExternConversion(m) && !exactI31CoreSource && !exactGCRootedScalarSource {
+			// Conversion identity is an orthogonal runtime obligation. The extern
+			// product uses the same complete struct/array helpers while additionally
+			// provisioning the bounded anyref/externref identity bridge.
+			gcStructProduct = stagedGCStructExtern
+		}
+		if buildfeatures.GC != 0 && features.GCStructProducts && !metadataOnlyTypes && requiredByModule.IsEnabled(CoreFeatureGC) && moduleHasGCHeapType(m) && gcStructProduct == 0 && structuralProduct == 0 && gcTypeSubtypingProduct == 0 && (gcI31Product == 0 || moduleUsesGenericGCStructHelpers(m)) && !exactGCRefTestTableSource && !exactGCRefTestConcreteSource && !exactGCRefTestAbstractSource && !exactGCExternSource && !exactGCRefCastAbstractSource && !exactGCRefCastConcreteSource && !exactGCBrOnCastAbstractSource && !exactGCBrOnCastFailAbstractSource && !exactGCBrOnCastConcreteSource && !exactGCBrOnCastFailConcreteSource && !exactGCBrOnCastNullabilitySource && !exactGCBrOnCastFailNullabilitySource && !exactGCStructMutationSource && !exactGCStructNullSource && !exactGCStructPackedSource && !exactGCStructBasicSource && !exactGCStructNumericGlobalsSource && !exactGCArrayLocalSource && !exactGCArrayUniformSource && !exactGCArrayFixedLocalSource && !exactGCArrayFixedOfficialSource && !exactGCArrayDefaultOfficialSource && !exactGCArrayPackedDataSource && !exactGCArrayReferenceSource && !exactGCArrayInitElemSource && !exactGCArrayInitDataSource && !exactGCArrayFillSource && !exactGCArrayCopySource {
+			// Generic GC lowering is the complete Core 3 fallback for modules that do
+			// not match a narrower collector-free or specialized product. Product
+			// recognizers select optimizations, not semantic admission boundaries.
+			// The bounded RV64 source witness keeps struct and array helper families
+			// independent. An array-only module must not gain the generic struct
+			// product merely because the complete backends use it as an umbrella.
+			if compiledArchitecture != 4 || !exactGCRootedScalarSource || moduleUsesGenericGCStructHelpers(m) {
+				gcStructProduct = stagedGCStructGeneric
+			}
+		}
+		if wasmGCBuilt && goruntime.GOARCH == "arm64" && !gcStructProduct.requiresHelpers() && requirements.arm64GCRefTestHelper {
+			// ARM64 lowers collector-reference ref.test through the generic checked
+			// helper. Provision the collector and helper dispatch even when a narrower
+			// metadata-only product recognized the module.
+			gcStructProduct = stagedGCStructGeneric
+		}
+		if referenceSignaturesBuilt && features.NullReferenceProducts && !railshotExceptionHandlingSource(m) {
+			if _, shapeErr := stagedNullReferenceProductShape(m); shapeErr == nil {
+				nullReferenceProduct = true
+				if !supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) {
+					return nil, fmt.Errorf("compile: unsupported null-reference product staged execution on %s/%s", goruntime.GOOS, goruntime.GOARCH)
+				}
 			}
 		}
 	}
@@ -500,8 +532,18 @@ func compileWithValidatedModuleInner(
 	functionEnvironmentFrames := nativeCollectorBuilt && compiledArchitecture == 4 && exactNativeGCRoots && !ownedExceptionReferences && !wasm.ModuleFunctionReferenceStorage(m) && wasm.ModuleFunctionReferenceCarriers(m)
 	var gcFrameRootDiagnostic string
 	var gcFrameRoots *shared.GCModuleFrameRootPlan
+	gcOptAnalysis := &validationAnalysis
+	if v6FastGC && !(codeProfileEnabled && cfg.codeProfile != nil) {
+		if shared.OptimizeWasmGCModuleInPlace(m) {
+			validationAnalysis.RebindForOptimizedCodeInPlace(m)
+		}
+	}
 	if nativeCollectorFrameRootsBuilt {
-		gcFrameRoots = newGCFrameRootPlanWithInstructions(m, exactNativeGCRoots, genericGCExecution, &gcFrameRootDiagnostic, &validationAnalysis, customInstructions)
+		frameArg3 := genericGCExecution
+		if compiledArchitecture != 4 {
+			frameArg3 = v6FastGC
+		}
+		gcFrameRoots = newGCFrameRootPlanWithInstructions(m, exactNativeGCRoots, frameArg3, &gcFrameRootDiagnostic, gcOptAnalysis, customInstructions)
 	}
 	indexedFunctionRefTest, indexedFunctionRefCast := requirements.indexedFuncRefTest, requirements.indexedFuncRefCast
 	indexedFunctionRefOps := indexedFunctionRefTest || indexedFunctionRefCast
@@ -536,7 +578,7 @@ func compileWithValidatedModuleInner(
 			syncHostSlots = max(syncHostSlots, rv64GenericArrayFixedSlots)
 		}
 	}
-	compileOptions := railshotCompileOptions{BitCountFeatures: bitCountHostFeaturesSupported(), Workers: workers, DeferCodeMapping: true, Optimizations: cfg.optimizations, OptimizationSnapshot: cfg.optimizationSnapshot, OptimizationDeltas: cfg.optimizationDeltas, ElideBoundsChecks: elide, NoBoundsFacts: cfg.noDeferBounds, ImportBindings: dynamicBindings, SyncHostCalls: atomicWaitHelpers || ownedExceptionReferences || foreignFunctionSubtypeHelpers, SyncHostSlots: syncHostSlots, GCTypeSubtypingRefTest: gcFunctionRefTest, GCStructHelpers: gcStructHelpers, GCArrayHelpers: gcArrayHelpers, GCFrameRoots: gcFrameRoots, Interruptible: !wruntime.HostInterruptSupported(), MemoryPressureAt: pressureAt, MemoryPressure: pressure, CustomInstructions: customInstructions, Codegen: codegen.Options{Module: codegen.ModuleInfo{GCTypeDescs: gcMetadata.Descs, GCTypeLayouts: gcMetadata.Layouts}}, Stats: gcCodeStats, SourceMaps: codeProfileEnabled && cfg.codeProfile.IncludeSources(), UnwindMaps: codeProfileEnabled && cfg.codeProfile.IncludeUnwind(), Profile: codeProfileEnabled && cfg.codeProfile != nil}
+	compileOptions := railshotCompileOptions{BitCountFeatures: bitCountHostFeaturesSupported(), Workers: workers, DeferCodeMapping: true, Optimizations: cfg.optimizations, OptimizationSnapshot: cfg.optimizationSnapshot, OptimizationDeltas: cfg.optimizationDeltas, ElideBoundsChecks: elide, NoBoundsFacts: cfg.noDeferBounds, ImportBindings: dynamicBindings, SyncHostCalls: atomicWaitHelpers || ownedExceptionReferences || foreignFunctionSubtypeHelpers, SyncHostSlots: syncHostSlots, GCTypeSubtypingRefTest: gcFunctionRefTest, GCStructHelpers: gcStructHelpers, GCArrayHelpers: gcArrayHelpers, GCV6ABI: v6FastGC, GCFrameRoots: gcFrameRoots, Interruptible: !wruntime.HostInterruptSupported(), MemoryPressureAt: pressureAt, MemoryPressure: pressure, CustomInstructions: customInstructions, Codegen: codegen.Options{Module: codegen.ModuleInfo{GCTypeDescs: gcMetadata.Descs, GCTypeLayouts: gcMetadata.Layouts}}, Stats: gcCodeStats, SourceMaps: codeProfileEnabled && cfg.codeProfile.IncludeSources(), UnwindMaps: codeProfileEnabled && cfg.codeProfile.IncludeUnwind(), Profile: codeProfileEnabled && cfg.codeProfile != nil}
 	setCapturedOptimizationSelection(&compileOptions, cfg)
 	compileOptions.Codegen.Module.GCBodyViews = gcBodyViews
 	railshotConfigureResourceLimits(cfg, &compileOptions)
@@ -696,7 +738,7 @@ func compileWithValidatedModuleInner(
 			internalEntry[i] = markDirectPreparedBoundedEntry(internalEntry[i])
 		}
 	}
-	if !useLazy && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && validationAnalysis.ValidFor(m) {
+	if !useLazy && m.MemCount() > 0 && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && validationAnalysis.ValidFor(m) {
 		if _, multipleMemories := m.MemoryType(1); !multipleMemories {
 			grows, ok := growCalls.GrowingFunctions(m, &validationAnalysis)
 			growCalls.Release()
@@ -730,9 +772,8 @@ func compileWithValidatedModuleInner(
 	c.registerABIDisabled = goruntime.GOARCH == "riscv64" || !cfg.optimizations["reg-abi"]
 	c.NumImports = importedFuncs
 	c.Types = types
-	c.Exports = map[string]int{}
+	c.Exports = make(map[string]int, len(m.Exports))
 	c.Names = m.NameSec
-	c.GlobalExports = map[string]int{}
 	c.hasTableExportMetadata = true
 	c.boundsMode = boundsMode
 	c.stagedTable64 = features.Table64 && usesTable64
@@ -754,7 +795,7 @@ func compileWithValidatedModuleInner(
 	c.syncHostSlots = uint16(syncHostSlots)
 	c.hasGCCodeTelemetry = compilerTelemetryEnabled && cfg.gcCodeTelemetry
 	c.core1SegmentPreflight = !features.BulkMemory
-	if cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && boundsMode == BoundsChecksExplicit {
+	if importedFuncs > 0 && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && boundsMode == BoundsChecksExplicit {
 		c.fixedSharedHostSegments = boundedFixedSharedHostSegments(m)
 		c.fixedSharedHostInteger = (goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64") && c.fixedSharedHostSegments && integerHostModuleRegistersFor(m, true)
 	}
@@ -855,6 +896,9 @@ func compileWithValidatedModuleInner(
 	if validGCFrameRoots {
 		compiled.setCompiledGCFrameRoots(gcFrameRoots, cm.GCDeadInductionLayouts)
 	}
+	if len(m.Code) > 0 && len(m.Code) <= 16 {
+		compiled.v6LeafNoCalls = computeV6LeafNoCalls(m)
+	}
 	compiled.setOwnedExceptionReferences(ownedExceptionReferences)
 	// GC/typed-reference admission follows validated source requirements; product
 	// classifiers below select representations and optimized paths. Exception
@@ -948,6 +992,13 @@ func compileWithValidatedModuleInner(
 			return nil, joinPrimary(errors.New("compile: invalid staged data range"), published.Close())
 		}
 		data.Bytes = wasmBytes[int(offset) : int(offset)+len(data.Bytes)]
+	}
+	published.gcV6ABI = v6FastGC
+	if !v6FastGC && buildfeatures.GC != 0 && requiredByModule.IsEnabled(CoreFeatureGC) && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) {
+		published.v6SourceBytes = append([]byte(nil), wasmBytes...)
+		cfgCopy := *cfg
+		published.v6CompileCfg = &cfgCopy
+		published.v6VariantBox = &v6CompiledVariantBox{}
 	}
 	return published, nil
 }

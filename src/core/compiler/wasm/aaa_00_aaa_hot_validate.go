@@ -106,12 +106,14 @@ func (v *moduleValidator) validateFunctions(workers int) error {
 func (v *moduleValidator) validateFunctionsSerial() error {
 	importedFuncs := len(v.importsOfKind(ExternFunc))
 	widths := moduleMemargWidths(v.m)
-	// Keep the reusable operand/control-stack owner in the validating frame.
-	// Besides avoiding one allocation, this makes its lifetime explicit for
-	// TinyGo's conservative collector across allocation-heavy decode steps.
-	fv := funcValidator{moduleValidator: v}
-	if retainIdleValidatorControl && idleValidatorControl.claimed.CompareAndSwap(false, true) {
-		fv.ctrls = idleValidatorControl.frames
+	var fv *funcValidator
+	claimedIdle := retainIdleValidatorControl && idleValidatorControl.claimed.CompareAndSwap(false, true)
+	if claimedIdle {
+		fv = &idleValidatorControl.fv
+		*fv = funcValidator{
+			moduleValidator: v,
+			ctrls:           idleValidatorControl.frames,
+		}
 		idleValidatorControl.frames = nil
 		defer func() {
 			capacity := cap(fv.ctrls)
@@ -119,13 +121,16 @@ func (v *moduleValidator) validateFunctionsSerial() error {
 				clear(fv.ctrls[:capacity])
 				idleValidatorControl.frames = fv.ctrls[:0]
 			}
+			*fv = funcValidator{}
 			idleValidatorControl.claimed.Store(false)
 		}()
+	} else {
+		fv = &funcValidator{moduleValidator: v}
 	}
 	var op directOp
 	var summary validationSegmentCounts
 	for i := range v.m.Code {
-		counts, err := v.validateFunction(&fv, &op, i, importedFuncs, widths)
+		counts, err := v.validateFunction(fv, &op, i, importedFuncs, widths)
 		if err != nil {
 			return err
 		}

@@ -1,0 +1,17 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build darwin && arm64 && !tinygo
+
+package sha256lite
+
+//go:noescape
+func sha256BlockARM64(h *[8]uint32, p *byte, k *[64]uint32)
+
+func (d *digest) block(p []byte) {
+	sha256BlockARM64(&d.h, &p[0], &k256)
+}

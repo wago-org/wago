@@ -2749,6 +2749,13 @@ func (in *Instance) callNativeSyncWithTrapContext(entry uintptr, activeTrap []by
 	// callbacks. Journal it after the admitted body so a later cleanup panic does
 	// not replace an arbitrary host panic, while still completing the release.
 	var cleanup resourceCleanup
+	var v6Held bool
+	if in.gc != nil {
+		if st := in.gc.V6Store(); st != nil && !st.IsNativeHeld() {
+			st.EnterNative()
+			v6Held = true
+		}
+	}
 	cleanup.run(func() {
 		// ARM64 benefits from recovering in the unprepared driver itself. Keep
 		// AMD64's existing boundary: paired measurements regressed its view calls.
@@ -2758,7 +2765,12 @@ func (in *Instance) callNativeSyncWithTrapContext(entry uintptr, activeTrap []by
 			err = in.callNativeSyncAdmitted(entry, activeTrap, waitParent, nil, nil, nil, locked.local)
 		}
 	})
-	cleanup.run(func() { in.unlockNativeEntry(locked) })
+	cleanup.run(func() {
+		if v6Held {
+			in.gc.V6Store().LeaveNative()
+		}
+		in.unlockNativeEntry(locked)
+	})
 	cleanup.finish()
 	return err
 }

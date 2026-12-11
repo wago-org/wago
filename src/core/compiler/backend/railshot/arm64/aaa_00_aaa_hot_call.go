@@ -155,6 +155,58 @@ func sigFitsReferenceResultRegABI(ft *wasm.CompType) bool {
 	return gp < len(intArgRegs) && fp <= len(fpArgRegs)
 }
 
+// sigFitsV6RefRegABI reports whether a function signature containing at least
+// one WasmRef parameter or result can use the ARM64 GP/FP register ABI in v6
+// WasmGC mode (all WasmRefs are 32-bit GP values in X0..X7).
+func sigFitsV6RefRegABI(ft *wasm.CompType) bool {
+	if ft == nil || len(ft.Results) > 1 {
+		return false
+	}
+	hasRef := false
+	gp, fp := 0, 0
+	for _, t := range ft.Params {
+		switch {
+		case isIntValType(t):
+			gp++
+		case t.Kind() == wasm.ValRef:
+			gp++
+			hasRef = true
+		case isFloatValType(t):
+			fp++
+		default:
+			return false
+		}
+	}
+	if gp > len(intArgRegs) || fp > len(fpArgRegs) {
+		return false
+	}
+	if len(ft.Results) == 1 {
+		r := ft.Results[0]
+		if r.Kind() == wasm.ValRef {
+			hasRef = true
+		} else if !isIntValType(r) && !isFloatValType(r) {
+			return false
+		}
+	}
+	return hasRef
+}
+
+// sigIsV6GPOnly reports whether every param and result in ft is a GP value
+// (i32, i64, or any WasmRef) under the v6 WasmGC ABI.
+func sigIsV6GPOnly(ft *wasm.CompType) bool {
+	for _, t := range ft.Params {
+		if !isIntValType(t) && t.Kind() != wasm.ValRef {
+			return false
+		}
+	}
+	for _, t := range ft.Results {
+		if !isIntValType(t) && t.Kind() != wasm.ValRef {
+			return false
+		}
+	}
+	return true
+}
+
 // moduleUsesSyncHostCalls reports whether the module has any returning host
 // import (a function import with results, not bound cross-instance). Such a
 // module routes ALL host calls through the synchronous control frame, so the

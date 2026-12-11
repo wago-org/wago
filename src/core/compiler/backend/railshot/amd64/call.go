@@ -1404,11 +1404,17 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	nativeStructDead := f.nativeStructAllocDead
 	nativeStructVirtual := f.nativeStructAllocVirtual
 	nativeArray := f.nativeArrayAlloc
+	v6StructType := f.v6StructType
+	v6StructField := f.v6StructField
+	v6ArrayType := f.v6ArrayType
 	f.nativeStructAllocType = 0
 	f.nativeStructAllocDead = false
 	f.nativeStructAllocVirtual = false
 	f.nativeStructDirectUsed = false
 	f.nativeArrayAlloc = gcArrayAllocStubSite{}
+	f.v6StructType = 0
+	f.v6StructField = 0
+	f.v6ArrayType = 0
 	p, rN := len(ft.Params), len(ft.Results)
 	notifyIndex := uint32(0)
 	notifyFast := uint32(importIdx) == shared.AtomicWaitDispatchBit|shared.AtomicHelperNotify && buildfeatures.Threads != 0 && f.opt(optAtomicNotifyEmpty) && (p == 3 || p == 4)
@@ -1567,7 +1573,35 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 		f.spillLocalsForCall()
 	}
 	nativeAllocDone := -1
-	if buildfeatures.GC != 0 && nativeStructType != 0 {
+	if buildfeatures.GC != 0 && f.gcV6ABI && internalGCHelper && !wide {
+		helperID, _ := shared.DecodeGCDispatch(uint32(importIdx) &^ gcStructDispatchBit)
+		switch helperID {
+		case gcStructAllocOne:
+			if v6StructType != 0 {
+				nativeAllocDone = f.v6StructAllocShortcut(v6StructType - 1)
+			}
+		case gcStructAllocDefault:
+			if v6StructType != 0 {
+				nativeAllocDone = f.v6StructAllocDefaultShortcut(v6StructType - 1)
+			}
+		case gcArrayAllocDefault:
+			if v6ArrayType != 0 {
+				nativeAllocDone = f.v6ArrayAllocDefaultShortcut(v6ArrayType - 1)
+			}
+		case gcArrayAllocUniform:
+			if v6ArrayType != 0 {
+				nativeAllocDone = f.v6ArrayAllocUniformShortcut(v6ArrayType - 1)
+			}
+		case gcStructSet:
+			if v6StructType != 0 {
+				nativeAllocDone = f.v6StructSetShortcut(v6StructType-1, v6StructField)
+			}
+		case gcArraySet:
+			if v6ArrayType != 0 {
+				nativeAllocDone = f.v6ArraySetShortcut(v6ArrayType - 1)
+			}
+		}
+	} else if buildfeatures.GC != 0 && nativeStructType != 0 {
 		typeIndex := nativeStructType - 1
 		if regallocCheckEnabled {
 			f.checkCallClobber()
@@ -1590,7 +1624,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 		f.stats.call("gcnativearray")
 		nativeAllocDone = f.a.JccPlaceholder(condNE)
 	}
-	if buildfeatures.GC != 0 && gcSharedStubsEnabled && uint32(importIdx) == gcStructDispatchBit|gcArrayLen {
+	if buildfeatures.GC != 0 && !f.gcV6ABI && gcSharedStubsEnabled && uint32(importIdx) == gcStructDispatchBit|gcArrayLen {
 		nativeAllocDone = f.arrayLenShortcut()
 	}
 	if wide {
@@ -1616,6 +1650,9 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	f.a.CallMem(R8, hcTrampoline)
 	if recordRoots {
 		f.gcFrameRoots.RecordCallsite(uint32(len(f.a.B)), 0, rootOffsets)
+	}
+	if f.gcV6ABI && (f.gcStructHelpers || f.gcArrayHelpers) {
+		f.emitV6LoadPinnedRegs(RAX)
 	}
 	if notifyDone >= 0 {
 		f.a.PatchRel32(notifyDone, f.a.Len())

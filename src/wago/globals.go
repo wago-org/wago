@@ -1308,6 +1308,7 @@ type Compiled struct {
 	// Source-only shared host certificates occupy alignment padding before memoryDir.
 	// Codecs discard both; resource-free private bridges do not consume them.
 	fixedSharedHostSegments bool
+	v6LeafNoCalls           []uint8 // compile-only: 1=leaf no calls/parks (CallPrepared), 2=straight-line bounded leaf (CallPreparedBounded)
 	fixedSharedHostInteger  bool
 	memoryDir               *compiledMemoryDirectory
 
@@ -1344,6 +1345,7 @@ type Compiled struct {
 	// compile policy. False preserves legacy hand-built Compiled behavior.
 	registerABIDisabled   bool
 	hasGCCodeTelemetry    bool // occupies existing flag padding
+	gcV6ABI               bool // compiled for v6 32-bit WasmRef cage ABI (SLUICE/DREDGE/BUMP)
 	requiresNotifyPending bool
 	requiresARM64LSE      bool // shares flag padding without growing Compiled
 	requiredFeatures      CoreFeatures
@@ -1352,6 +1354,12 @@ type Compiled struct {
 	GCTypeDescs []gc.TypeDesc // immutable Wasm GC descriptor metadata; per-instance heaps own collection state
 
 	gcCodeTelemetry gc.NativeCodeTelemetry
+
+	// Lazy v6-ABI compiled variant cache for modules compiled without an explicit
+	// v6 profile and later instantiated with GCProfileSluice/Dredge/Bump.
+	v6SourceBytes []byte
+	v6CompileCfg  *RuntimeConfig
+	v6VariantBox  *v6CompiledVariantBox
 
 	// Cached during validateArenaFootprint.
 	maxParamSlots        int

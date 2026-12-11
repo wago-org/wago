@@ -199,6 +199,9 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 	for _, r := range gpAlloc {
 		if f.regUser[r] == nilNodeID && !block.has(r) {
 			if !softAvoid.has(r) {
+				if r == X15 {
+					f.v6StructBaseLocal = 0
+				}
 				return r
 			}
 			if fallback == regNone {
@@ -207,6 +210,9 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 		}
 	}
 	if fallback != regNone {
+		if fallback == X15 {
+			f.v6StructBaseLocal = 0
+		}
 		return fallback
 	}
 	// Regional pins are a cache, not a hard reservation. Under pressure, evict a
