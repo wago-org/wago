@@ -38,7 +38,7 @@ type irCtrlFrame struct {
 }
 
 type irGVNUndo struct {
-	slot uint8
+	slot uint16
 	prev irGVNEntry
 }
 
@@ -105,7 +105,7 @@ type irBuilder struct {
 	inlineDepth    int
 	inlineNodes    int
 	inliningStack  [4]int // local func indices currently being inlined (prevents recursion)
-	gvn            [256]irGVNEntry
+	gvn            [1024]irGVNEntry
 	gvnUndo        []irGVNUndo
 	defPool        []uint16 // flat backing pool for frame def snapshots
 	memCache       [8]irMemCacheEntry
@@ -218,7 +218,7 @@ func (b *irBuilder) memCacheKillOverlapping(addr uint16, off uint32, w uint8) {
 	b.memCacheLen = uint8(out)
 }
 
-func (b *irBuilder) gvnSet(idx uint8, entry irGVNEntry) {
+func (b *irBuilder) gvnSet(idx uint16, entry irGVNEntry) {
 	b.gvnUndo = append(b.gvnUndo, irGVNUndo{slot: idx, prev: b.gvn[idx]})
 	b.gvn[idx] = entry
 }
@@ -275,7 +275,7 @@ func (b *irBuilder) addNode(n irNode) (uint16, error) {
 func (b *irBuilder) addConst(op irOp, typ machineType, bits uint64) (uint16, error) {
 	// Dominator-scoped GVN for constants.
 	h := uint32(op)*31 ^ uint32(bits) ^ uint32(bits>>32)*17
-	idx := uint8(h & 255)
+	idx := uint16(h & 1023)
 	slot := &b.gvn[idx]
 	if slot.block != railIRNoBlock && slot.op == op && slot.typ == typ && b.fn.nodes[slot.val].imm64 == bits {
 		return slot.val, nil
@@ -298,7 +298,7 @@ func (b *irBuilder) addGVNNode(n irNode, useMemEpoch bool) (uint16, error) {
 		}
 	}
 	h := uint32(n.op)*31 ^ uint32(n.arg0)*131 ^ uint32(n.arg1)*977 ^ n.imm32*17 ^ uint32(n.sub)*7 ^ ep*13
-	idx := uint8(h & 255)
+	idx := uint16(h & 1023)
 	slot := &b.gvn[idx]
 	if slot.block != railIRNoBlock && slot.epoch == ep && slot.op == n.op && slot.typ == n.typ &&
 		slot.sub == n.sub && slot.arg0 == n.arg0 && slot.arg1 == n.arg1 && slot.imm32 == n.imm32 {
@@ -979,7 +979,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				mt := mtOf(wasm.GlobalValueType(gt))
 				if mt == mtI32 || mt == mtI64 || mt == mtF32 || mt == mtF64 {
 					h := uint32(irGlobalGet)*31 ^ uint32(0)*131 ^ uint32(0)*977 ^ g*17 ^ uint32(0)*7 ^ b.globalEpoch*13
-					b.gvnSet(uint8(h&255), irGVNEntry{
+					b.gvnSet(uint16(h&1023), irGVNEntry{
 						block: b.curBlk, epoch: b.globalEpoch, op: irGlobalGet, typ: mt,
 						arg0: 0, arg1: 0, imm32: g, val: v,
 					})
@@ -1768,7 +1768,7 @@ func (b *irBuilder) lowerStore(r *wasm.Reader, op byte) error {
 			addr: addr, val: val, off: off, sub: sub, typ: loadTyp, width: irMemSubWidth(sub),
 		})
 		h := uint32(irLoad)*31 ^ uint32(addr)*131 ^ uint32(0)*977 ^ off*17 ^ uint32(sub)*7 ^ b.memEpoch*13
-		b.gvnSet(uint8(h&255), irGVNEntry{
+		b.gvnSet(uint16(h&1023), irGVNEntry{
 			block: b.curBlk, epoch: b.memEpoch, op: irLoad, typ: loadTyp, sub: sub,
 			arg0: addr, arg1: 0, imm32: off, val: val,
 		})

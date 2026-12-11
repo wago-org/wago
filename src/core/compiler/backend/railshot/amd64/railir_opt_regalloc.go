@@ -3016,6 +3016,37 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					}
 				}
 			}
+			// If no non-clobbered victim exists for a hot crossCall value, allow
+			// evicting a much colder caller-saved interval when call-site save/restore
+			// is cheaper than spilling iv.
+			if bestVictim < 0 && iv.crossCall && !allowCallerSave && !iv.isConst && f.nodes[iv.val].op != irHostBase && f.nodes[iv.val].op != irHostConstBase {
+				for ai, a := range active {
+					if a.pinnedUntil > iv.start || !clob.has(a.reg) || a.weight*2 >= iv.weight {
+						continue
+					}
+					var cost uint64
+					for ci, cs := range f.callSites {
+						if csLive[ci*words+int(iv.val)/64]&(1<<(iv.val&63)) != 0 {
+							cMask := cs.clobGP
+							if isFloat {
+								cMask = cs.clobFP
+							}
+							if cMask.has(a.reg) {
+								cost += 2 * depthWeight(cs.loopDepth)
+								if cost >= valWeight[iv.val] {
+									break
+								}
+							}
+						}
+					}
+					if cost < valWeight[iv.val] {
+						if bestVictim < 0 || a.weight < active[bestVictim].weight ||
+							(a.weight == active[bestVictim].weight && a.end > active[bestVictim].end) {
+							bestVictim = ai
+						}
+					}
+				}
+			}
 			if bestVictim >= 0 {
 				vItem := active[bestVictim]
 				reg := vItem.reg
