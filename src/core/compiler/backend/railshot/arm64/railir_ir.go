@@ -20,8 +20,8 @@ var railIREnabled = os.Getenv("WAGO_ARM64_NO_RAILIR") != "1"
 var errRailIRFallback = errors.New("railir: fallback to level 1")
 
 const (
-	railIRMaxNodes  = 4096
-	railIRMaxBlocks = 512
+	railIRMaxNodes  = 8192
+	railIRMaxBlocks = 1024
 	railIRMaxLocals = 256
 	railIRNoVal     = uint16(0xFFFF)
 	railIRNoBlock   = uint16(0xFFFF)
@@ -34,6 +34,8 @@ const (
 	irNop irOp = iota
 	irParam    // imm32 = param index
 	irPhi      // arg0 = phi index in fn.phis
+	irCopy     // arg0 = source ValueID (for live-range splitting at loop exits)
+	irHostBase // arg0 = i32 guest addr -> X26 + UXTW(addr) (mtI64, hoisted out of call-free loops)
 	irConstI32 // imm64 = int32 value
 	irConstI64 // imm64 = int64 value
 	irConstF32 // imm64 = float32 bits
@@ -224,6 +226,8 @@ const (
 	irMemI16U  uint8 = 7 // 2B unsigned
 	irMemI32S  uint8 = 8 // 4B signed -> i64
 	irMemI32U  uint8 = 9 // 4B unsigned -> i64
+	// Flag OR'd into irNode.sub when arg0 is already an irHostBase (X26 + UXTW(addr)).
+	irMemHostBaseFlag uint8 = 0x80
 )
 
 func (op irOp) isPure() bool {

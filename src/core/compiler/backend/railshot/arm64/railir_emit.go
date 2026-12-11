@@ -685,6 +685,19 @@ func (e *irEmitter) emitNode(nid uint16) {
 	}
 	a := e.f.a
 	switch nd.op {
+	case irCopy:
+		dstLoc := e.valLoc(nid)
+		srcLoc := e.valLoc(nd.arg0)
+		e.emitSingleMove(dstLoc, srcLoc, nd.typ.isFloat())
+		return
+
+	case irHostBase:
+		rA := e.loadGP(nd.arg0, X0)
+		d := e.destGP(nd, X0)
+		a.AddExtUXTW(d, linMemReg, rA)
+		e.commitGP(nd, d)
+		return
+
 	case irI32Eqz, irI64Eqz,
 		irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
 		irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU,
@@ -1438,6 +1451,80 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 	signed := nd.op == irI32DivS || nd.op == irI32RemS || nd.op == irI64DivS || nd.op == irI64RemS
 	wantRem := nd.op == irI32RemS || nd.op == irI32RemU || nd.op == irI64RemS || nd.op == irI64RemU
 
+	// Strength-reduce division/remainder by non-zero constant using MagicU / MagicS!
+	if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 && !w {
+		c32 := uint32(bNd.imm64)
+		sc32 := int32(c32)
+		if !signed && c32 >= 2 {
+			magic, shift, add := railcore.MagicU(uint64(c32), 32)
+			if !add && shift < 32 {
+				dividend := e.loadGP(nd.arg0, X0)
+				d := e.destGP(nd, X0)
+				a.MovImm64(X17, magic)
+				a.Umull(X16, dividend, X17)
+				a.LsrImm(X16, X16, uint8(32+shift), false)
+				if wantRem {
+					a.MovImm32(X17, sc32)
+					a.Msub32(d, X16, X17, dividend)
+				} else {
+					a.MovReg32(d, X16)
+				}
+				e.commitGP(nd, d)
+				return
+			}
+		}
+		if signed && (sc32 >= 2 || (sc32 <= -2 && sc32 != -2147483648)) {
+			dividend := e.loadGP(nd.arg0, X0)
+			d := e.destGP(nd, X0)
+			neg := sc32 < 0
+			ad := uint64(sc32)
+			if neg {
+				ad = uint64(-int64(sc32))
+			}
+			magic, shift, addN := railcore.MagicS(ad, 32)
+			a.MovImm64(X17, uint64(magic))
+			a.Smull(X16, dividend, X17)
+			a.AsrImm(X16, X16, 32, false)
+			if addN {
+				a.Add32(X16, X16, dividend)
+			}
+			if shift > 0 {
+				a.AsrImm(X16, X16, uint8(shift), true)
+			}
+			a.AddShiftedReg(X16, X16, X16, a64.RegShiftLSR, 31, true)
+			if neg {
+				a.Sub32(X16, a64.XZR, X16)
+			}
+			if wantRem {
+				a.MovImm32(X17, sc32)
+				a.Msub32(d, X16, X17, dividend)
+			} else {
+				a.MovReg32(d, X16)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+	} else if bNd.op == irConstI64 && w && !signed && bNd.imm64 >= 2 {
+		magic, shift, add := railcore.MagicU(bNd.imm64, 64)
+		if !add {
+			dividend := e.loadGP(nd.arg0, X0)
+			d := e.destGP(nd, X0)
+			a.MovImm64(X17, magic)
+			a.Umulh(X16, dividend, X17)
+			if shift > 0 {
+				a.LsrImm(X16, X16, uint8(shift), false)
+			}
+			if wantRem {
+				a.MovImm64(X17, bNd.imm64)
+				a.Msub64(d, X16, X17, dividend)
+			} else {
+				a.MovReg64(d, X16)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+	}
+
 	dividend := e.loadGP(nd.arg0, X0)
 	divisor := e.loadGP(nd.arg1, X1)
 	d := e.destGP(nd, X16)
@@ -1597,10 +1684,23 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int) (base R
 
 func (e *irEmitter) emitLoad(nd *irNode) {
 	a := e.f.a
-	size := irMemSizeBytes(nd.sub)
-	base, disp, useIdx, idxReg := e.emitMemBase(nd.arg0, nd.imm32, size)
-	if nd.sub == irMemF32 || nd.sub == irMemF64 {
-		f64 := nd.sub == irMemF64
+	sub := nd.sub &^ irMemHostBaseFlag
+	size := irMemSizeBytes(sub)
+	var base Reg
+	var disp int32
+	var useIdx bool
+	var idxReg Reg
+	if nd.sub&irMemHostBaseFlag != 0 {
+		base = e.loadGP(nd.arg0, X16)
+		if base == X16 {
+			e.clobberX16()
+		}
+		disp = int32(nd.imm32)
+	} else {
+		base, disp, useIdx, idxReg = e.emitMemBase(nd.arg0, nd.imm32, size)
+	}
+	if sub == irMemF32 || sub == irMemF64 {
+		f64 := sub == irMemF64
 		d := e.destFP(nd, 0)
 		if useIdx {
 			a.FLdrIdxUXTW(d, base, idxReg, f64)
@@ -1610,8 +1710,8 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 		e.commitFP(nd, d)
 		return
 	}
-	signed, wide := irMemSignedWide(nd.sub)
-	if nd.typ == mtI64 && (nd.sub == irMemI8S || nd.sub == irMemI16S) {
+	signed, wide := irMemSignedWide(sub)
+	if nd.typ == mtI64 && (sub == irMemI8S || sub == irMemI16S) {
 		wide = true
 	}
 	d := e.destGP(nd, X0)
@@ -1668,11 +1768,23 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 
 func (e *irEmitter) emitStore(nd *irNode) {
 	a := e.f.a
-	size := irMemSizeBytes(nd.sub)
-	// Load value before address only if addr doesn't clobber it; use X1/V1 for value.
-	base, disp, useIdx, idxReg := e.emitMemBase(nd.arg0, nd.imm32, size)
-	if nd.sub == irMemF32 || nd.sub == irMemF64 {
-		f64 := nd.sub == irMemF64
+	sub := nd.sub &^ irMemHostBaseFlag
+	size := irMemSizeBytes(sub)
+	var base Reg
+	var disp int32
+	var useIdx bool
+	var idxReg Reg
+	if nd.sub&irMemHostBaseFlag != 0 {
+		base = e.loadGP(nd.arg0, X16)
+		if base == X16 {
+			e.clobberX16()
+		}
+		disp = int32(nd.imm32)
+	} else {
+		base, disp, useIdx, idxReg = e.emitMemBase(nd.arg0, nd.imm32, size)
+	}
+	if sub == irMemF32 || sub == irMemF64 {
+		f64 := sub == irMemF64
 		v := e.loadFP(nd.arg1, 1)
 		if useIdx {
 			a.FStrIdxUXTW(v, base, idxReg, f64)
@@ -1995,10 +2107,53 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	e.emitParallelMoves(pGP, false)
 	e.emitParallelMoves(pFP, true)
 
-	// 4. Emit RPO basic blocks.
+	// 4. Thread empty jump-only blocks (e.g., implicit empty elseBlk of `if` without `else`)
+	// when the target has no Phis, eliminating unnecessary extra unconditional branches!
+	resolveEmpty := func(tgt uint16) uint16 {
+		for steps := 0; steps < 4; steps++ {
+			tb := &ir.blocks[tgt]
+			if tb.term != irTermJump || tb.succ0 == tgt || len(tb.phis) != 0 {
+				break
+			}
+			hasLiveNode := false
+			for _, nid := range tb.nodes {
+				nd := &ir.nodes[nid]
+				if !nd.dead && !(nd.op.isConst() && nd.remat) && nd.op != irParam && nd.op != irPhi && nd.op != irNop {
+					hasLiveNode = true
+					break
+				}
+			}
+			if hasLiveNode || len(ir.blocks[tb.succ0].phis) != 0 {
+				break
+			}
+			tgt = tb.succ0
+		}
+		return tgt
+	}
+	for _, bid := range ir.rpo {
+		b := &ir.blocks[bid]
+		switch b.term {
+		case irTermJump:
+			if len(ir.blocks[b.succ0].phis) == 0 {
+				b.succ0 = resolveEmpty(b.succ0)
+			}
+		case irTermBranch:
+			if len(ir.blocks[b.succ0].phis) == 0 {
+				b.succ0 = resolveEmpty(b.succ0)
+			}
+			if len(ir.blocks[b.succ1].phis) == 0 {
+				b.succ1 = resolveEmpty(b.succ1)
+			}
+		}
+	}
+
+	// 5. Emit RPO basic blocks (aligning hot loop headers to 16 bytes for M-series fetch).
 	e.computeUsesAndFusions()
 	for ri, bid := range ir.rpo {
 		b := &ir.blocks[bid]
+		if b.isLoopHdr {
+			f.alignCode(4)
+		}
 		b.codeOff = a.Len()
 		e.clobberX16()
 		for _, nid := range b.nodes {
@@ -2122,14 +2277,14 @@ func tryCompileRailIR(
 		if !hints.flags.has(hintHasLoop) || hints.flags.has(hintModuleEH) {
 			return nil, nil, 0, errRailIRFallback
 		}
-		if len(body) < 96 || len(body) > 16384 || nLocals > railIRMaxLocals {
+		if len(body) < 96 || len(body) > 32768 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 		// Keep small tight kernels on Level 1 where Wago's NEON loop vectorizers shine.
 		if nLocals < 10 && len(body) < 300 {
 			return nil, nil, 0, errRailIRFallback
 		}
-	} else if hints.flags.has(hintModuleEH) || len(body) > 16384 || nLocals > railIRMaxLocals {
+	} else if hints.flags.has(hintModuleEH) || len(body) > 32768 || nLocals > railIRMaxLocals {
 		return nil, nil, 0, errRailIRFallback
 	}
 
@@ -2158,7 +2313,8 @@ func tryCompileRailIR(
 
 	ir.computeRPO()
 	ir.runDCE()
-	ir.runLICM()
+	ir.runLICM(guardMode)
+	ir.splitCallFreeLoopExits()
 
 	var excludeGP regMask
 	if !guardMode {
@@ -2182,6 +2338,54 @@ func tryCompileRailIR(
 	}
 	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI); err != nil {
 		return nil, nil, 0, err
+	}
+
+	// Self-measuring Switchyard quality gate (general, ISA/allocation-driven):
+	// 1) Avoid emitting giant br_table dispatch loops with heavy Phi edge-move
+	//    overhead where Level 1's fixed-pinned-local dispatch has 0 edge moves.
+	// 2) Avoid emitting huge functions where global linear scan spills many
+	//    loop-hot values (Level 1's per-loop lease keeps inner loops in regs).
+	if !forceAll {
+		hasBigLoopBrTable := false
+		maxLoopPhis := 0
+		maxBlockSpills := 0
+		totalLoopSpills := 0
+		for _, bid := range ir.rpo {
+			b := &ir.blocks[bid]
+			if b.loopDepth > 0 {
+				blkSpills := 0
+				if b.term == irTermBrTable && b.tableCount >= 6 {
+					hasBigLoopBrTable = true
+				}
+				if b.isLoopHdr {
+					livePhis := 0
+					for _, pnid := range b.phis {
+						if !ir.nodes[pnid].dead {
+							livePhis++
+							if ir.nodes[pnid].physReg == regNone {
+								blkSpills++
+							}
+						}
+					}
+					if livePhis > maxLoopPhis {
+						maxLoopPhis = livePhis
+					}
+				}
+				for _, nid := range b.nodes {
+					nd := &ir.nodes[nid]
+					if !nd.dead && !nd.op.isConst() && nd.op.hasResult() && nd.physReg == regNone {
+						blkSpills++
+					}
+				}
+				if blkSpills > maxBlockSpills {
+					maxBlockSpills = blkSpills
+				}
+				totalLoopSpills += blkSpills
+			}
+		}
+		if (hasBigLoopBrTable && maxLoopPhis >= 6) || maxBlockSpills > 8 || (ir.hasAnyCall && totalLoopSpills > 20) {
+			return nil, nil, 0, errRailIRFallback
+		}
 	}
 
 	// Build a minimal fn host for a64.Asm, adapter, trap stubs, and relocs.
