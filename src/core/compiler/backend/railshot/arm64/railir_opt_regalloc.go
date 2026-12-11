@@ -1572,6 +1572,18 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					pick = iv.hintReg
 				}
 			}
+			// Dead-operand register reuse: if arg0 just expired at iv.start, reuse its
+			// register to minimize distinct register footprint and prologue/epilogue saves.
+			if pick == regNone {
+				nd := &f.nodes[iv.val]
+				if nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes && nd.op != irPhi && nd.op != irCall && nd.op != irCallIndirect && nd.op != irParam && !nd.op.isConst() {
+					if a0 := &f.nodes[nd.arg0]; a0.typ.isFloat() == isFloat && a0.physReg != regNone && !usedMask.has(a0.physReg) && (!iv.crossCall || !clob.has(a0.physReg)) {
+						if isFloat || !excludeGP.has(a0.physReg) {
+							pick = a0.physReg
+						}
+					}
+				}
+			}
 			tryPool := func(pool []Reg) Reg {
 				for _, r := range pool {
 					if !usedMask.has(r) && (!iv.crossCall || !clob.has(r)) {

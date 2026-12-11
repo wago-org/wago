@@ -1178,7 +1178,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				break
 			}
 		}
-		maxInlineBytes := 192
+		maxInlineBytes := 160
 		if b.loopDepth >= 2 {
 			maxInlineBytes = 640
 		} else if b.loopDepth > 0 {
