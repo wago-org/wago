@@ -20,8 +20,8 @@ var railIREnabled = os.Getenv("WAGO_ARM64_NO_RAILIR") != "1"
 var errRailIRFallback = errors.New("railir: fallback to level 1")
 
 const (
-	railIRMaxNodes  = 8192
-	railIRMaxBlocks = 1024
+	railIRMaxNodes  = 16384
+	railIRMaxBlocks = 2048
 	railIRMaxLocals = 256
 	railIRNoVal     = uint16(0xFFFF)
 	railIRNoBlock   = uint16(0xFFFF)
@@ -443,7 +443,7 @@ func acquireIRFunc() *irFunc {
 }
 
 func releaseIRFunc(f *irFunc) {
-	if cap(f.nodes) <= railIRMaxNodes*2 {
+	if cap(f.nodes) <= 8192 {
 		railIRScratchPool.Put(f)
 	}
 }
