@@ -35,6 +35,9 @@ func moduleCalleeSavedGPMask(m *wasm.Module, opts CompileOptions, policy Codegen
 	hasAnyCall := false
 	hasModuleEH := false
 	for i := range allHints {
+		if allHints[i].flags.has(hintHasTailCall) || allHints[i].hasUnsupportedDynamicCall() {
+			return 0
+		}
 		if allHints[i].flags.has(hintModuleEH) {
 			hasModuleEH = true
 		}
