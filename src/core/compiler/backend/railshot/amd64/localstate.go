@@ -394,7 +394,7 @@ func (f *fn) reconcileLocals() {
 	for _, x := range f.pinnedLocals {
 		if f.isCalleeSavedLocalIndex(x) {
 			if f.locals[x].state == lsMem {
-				f.loadLocalReg(x, f.locals[x].reg, false)
+				f.loadLocalReg(x, f.locals[x].reg, f.locals[x].isFloat)
 			}
 			f.locals[x].state = lsReg
 			continue
