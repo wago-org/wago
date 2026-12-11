@@ -114,6 +114,7 @@ type irBuilder struct {
 	globalCache    [16]irGlobalCacheEntry
 	globalCacheBlk uint16
 	globalCacheLen uint8
+	inlineCache    [256]int8 // 0=unknown, -1=no, 1=leaf, 2=1-call
 }
 
 func (b *irBuilder) globalCacheLookup(idx uint32, typ machineType) (uint16, bool) {
@@ -1407,19 +1408,38 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 			maxInlineBytes = 512
 		}
 		if !isRec && len(c.BodyBytes) <= maxInlineBytes {
-			okInline, calleeCalls, calleeLoops := b.canInlineCallee(c.BodyBytes)
-			allowThis := okInline && calleeLoops == 0 && (calleeCalls == 0 || (b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))
+			var okInline bool
+			var calleeCalls int
+			if localIdx < len(b.inlineCache) && b.inlineCache[localIdx] != 0 {
+				st := b.inlineCache[localIdx]
+				okInline = st > 0
+				if st == 2 {
+					calleeCalls = 1
+				}
+			} else {
+				var calleeLoops int
+				okInline, calleeCalls, calleeLoops = b.canInlineCallee(c.BodyBytes)
+				if calleeLoops != 0 {
+					okInline = false
+				}
+				if localIdx < len(b.inlineCache) {
+					if !okInline {
+						b.inlineCache[localIdx] = -1
+					} else if calleeCalls == 0 {
+						b.inlineCache[localIdx] = 1
+					} else {
+						b.inlineCache[localIdx] = 2
+					}
+				}
+			}
+			allowThis := okInline && (calleeCalls == 0 || (b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))
 			if allowThis {
 				p := len(ft.Params)
 				nLoc := p
 				for _, lr := range c.Locals.Runs {
 					nLoc += int(lr.Count)
 				}
-				maxLoc := 24
-				if calleeLoops > 0 {
-					maxLoc = 12
-				}
-				if nLoc <= maxLoc && len(b.valStack) >= p {
+				if nLoc <= 24 && len(b.valStack) >= p {
 					lTypes := make([]machineType, 0, nLoc)
 					typesOK := true
 					for _, pt := range ft.Params {
