@@ -3748,6 +3748,87 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 	}
 
+	// High-fanout GEP base promotion: when a depth-0 GP value `base` (e.g. a
+	// struct pointer or shadow-stack pointer) feeds >= 3 long-lived `add/sub(base, imm)`
+	// offsets, extend `base`'s lifetime across its children and boost its weight so
+	// `base` stays in a register while spilled children become zero-slot RematDependent!
+	var gepBaseFanout []uint16
+	var gepBaseMaxEnd []int32
+	var gepBaseWeight []uint64
+	hasHighFanout := false
+	for v := 0; v < nNodes; v++ {
+		if ivStart[v] < 0 || ivEnd[v]-ivStart[v] < 32 {
+			continue
+		}
+		nd := &f.nodes[v]
+		if nd.op != irI32Add && nd.op != irI32Sub && nd.op != irI64Add && nd.op != irI64Sub {
+			continue
+		}
+		if nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal || int(nd.arg0) >= nNodes || int(nd.arg1) >= nNodes {
+			continue
+		}
+		bNd := &f.nodes[nd.arg0]
+		cNd := &f.nodes[nd.arg1]
+		if bNd.dead || ivStart[nd.arg0] < 0 || !cNd.op.isConst() {
+			continue
+		}
+		if !(bNd.op == irParam || (bNd.op != irPhi && f.blocks[bNd.block].loopDepth == 0)) {
+			continue
+		}
+		immOK := false
+		if nd.op == irI32Add || nd.op == irI32Sub {
+			d32 := int32(cNd.imm64)
+			if nd.op == irI32Sub {
+				d32 = -d32
+			}
+			immOK = d32 >= -0xFFFFFF && d32 <= 0xFFFFFF
+		} else {
+			d64 := int64(cNd.imm64)
+			if nd.op == irI64Sub {
+				d64 = -d64
+			}
+			immOK = d64 >= -0xFFFFFF && d64 <= 0xFFFFFF
+		}
+		if !immOK {
+			continue
+		}
+		if gepBaseFanout == nil {
+			gepBaseFanout = make([]uint16, nNodes)
+			gepBaseMaxEnd = make([]int32, nNodes)
+			gepBaseWeight = make([]uint64, nNodes)
+		}
+		base := nd.arg0
+		gepBaseFanout[base]++
+		if ivEnd[v] > gepBaseMaxEnd[base] {
+			gepBaseMaxEnd[base] = ivEnd[v]
+		}
+		gepBaseWeight[base] += valWeight[v]
+		if gepBaseFanout[base] == 3 {
+			hasHighFanout = true
+		}
+	}
+	if hasHighFanout {
+		for base := 0; base < nNodes; base++ {
+			if gepBaseFanout[base] < 3 {
+				continue
+			}
+			if gepBaseMaxEnd[base] > ivEnd[base] {
+				oldEnd := ivEnd[base]
+				ivEnd[base] = gepBaseMaxEnd[base]
+				if len(f.callSites) > 0 {
+					for ci, cs := range f.callSites {
+						if cs.pos > oldEnd && cs.pos < ivEnd[base] {
+							csLive[ci*words+base/64] |= 1 << (uint(base) & 63)
+							valCrossCall[base] = true
+							valClobGP[base] |= cs.clobGP
+						}
+					}
+				}
+			}
+			valWeight[base] += gepBaseWeight[base] / 2
+		}
+	}
+
 	// Build sorted intervals list and tag exact call crossings.
 	f.intervals = f.intervals[:0]
 	for v := 0; v < nNodes; v++ {
@@ -3768,6 +3849,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		} else if nd.op == irHostBase || nd.op == irHostConstBase {
 			// Hoisted host bases are cheap 1-2 op rematerializations; never evict hotter values.
 			w = (w + 3) / 4
+		} else if hasHighFanout && (nd.op == irI32Add || nd.op == irI32Sub || nd.op == irI64Add || nd.op == irI64Sub) &&
+			nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes && gepBaseFanout[nd.arg0] >= 3 &&
+			nd.arg1 != railIRNoVal && int(nd.arg1) < nNodes && f.nodes[nd.arg1].op.isConst() {
+			// Cheap RematDependent GEP off a promoted base; let real loop vars win regs first.
+			w = (w + 3) / 4
 		}
 		if w == 0 {
 			w = 1
@@ -3776,7 +3862,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		// Dampen very short spans (+64) so 1-use temps do not evict hot loop variables,
 		// and cap span for loop Phis and params so long spans do not crush their priority.
 		span := uint64(ivEnd[v] - ivStart[v] + 64)
-		if (nd.op == irPhi || nd.op == irParam) && span > 256 {
+		if (nd.op == irPhi || nd.op == irParam || (hasHighFanout && gepBaseFanout[v] >= 3)) && span > 256 {
 			span = 256
 		}
 		density := (w * 1024) / span
