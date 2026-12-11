@@ -134,9 +134,27 @@ func (e *irEmitter) valLoc(v uint16) irMoveLoc {
 	return irMoveLoc{kind: irLocSlot, slot: nd.homeSlot, typ: nd.typ}
 }
 
+func imm64NeedsLiteral(imm uint64) bool {
+	nz, nf := 0, 0
+	for s := uint(0); s < 64; s += 16 {
+		h := (imm >> s) & 0xFFFF
+		if h != 0 {
+			nz++
+		}
+		if h != 0xFFFF {
+			nf++
+		}
+	}
+	return nz >= 3 && nf >= 3
+}
+
 func (e *irEmitter) loadImmGP(dst Reg, imm uint64, is64 bool) {
 	if is64 {
 		if imm > 0xFFFF && ^imm > 0xFFFF && e.f.a.OrrImm64(dst, a64.XZR, imm) {
+			return
+		}
+		if imm64NeedsLiteral(imm) {
+			e.f.recordFloatLiteral(imm, true, e.f.a.LdrLiteral64(dst))
 			return
 		}
 		e.f.a.MovImm64(dst, imm)
@@ -158,8 +176,7 @@ func (e *irEmitter) loadImmFP(dst Reg, bits uint64, f64 bool) {
 		e.f.a.FmovImm(dst, imm8, f64)
 		return
 	}
-	e.loadImmGP(X17, bits, f64)
-	e.f.a.FmovFromGpr(dst, X17, f64)
+	e.f.recordFloatLiteral(bits, f64, e.f.a.LdrLiteralF(dst, f64))
 }
 
 func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
@@ -2803,30 +2820,46 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	// 3. Entry pointer: X16 = tbl + (idx << 5).
 	a.AddShifted(X16, X16, X17, 5, false)
 
-	// 4. Null entry check (must precede signature check per Wasm spec).
-	a.Load64(X17, X16, 8)
-	e.f.trapIfZero(X17, true, true, trapIndirectOOB)
+	// 4-7. Null check, structural signature check, home-tag check, and code ptr load.
+	skipSig := e.f.immutableTableTyped && e.f.immutableTableType == canon
+	skipHome := e.f.immutableLocalTable && e.f.m.ImportedFuncCount() == 0
+	if skipHome {
+		if skipSig {
+			a.Load64(LR, X16, 8)
+			e.f.trapIfZero(LR, true, true, trapIndirectOOB)
+		} else {
+			// Load entry fnPtr into LR and sigKey into X17 in a single LDP!
+			a.LdpOffset(LR, X17, X16, 8)
+			e.f.trapIfZero(LR, true, true, trapIndirectOOB)
+			e.loadImmGP(X16, canon, true)
+			a.CmpReg64(X17, X16)
+			e.f.trapIf(condNE, trapIndirectSig)
+		}
+	} else {
+		// Null entry check (must precede signature check per Wasm spec).
+		a.Load64(X17, X16, 8)
+		e.f.trapIfZero(X17, true, true, trapIndirectOOB)
 
-	// 5. Structural signature check (elided when table 0 is uniformly typed with canon).
-	if !(e.f.immutableTableTyped && e.f.immutableTableType == canon) {
-		a.Load64(LR, X16, 8+runtime.TableEntrySigKeyOffset)
-		a.MovImm64(X17, canon)
+		// Structural signature check (elided when table 0 is uniformly typed with canon).
+		if !skipSig {
+			a.Load64(LR, X16, 8+runtime.TableEntrySigKeyOffset)
+			e.loadImmGP(X17, canon, true)
+			a.CmpReg64(LR, X17)
+			e.f.trapIf(condNE, trapIndirectSig)
+		}
+
+		// Validate internal same-instance home tag.
+		a.Load64(LR, X16, 24)
+		if !a.OrrImm64(X17, linMemReg, abi.FuncRefInternalHomeTag) {
+			a.MovImm64(X17, abi.FuncRefInternalHomeTag)
+			a.Orr64(X17, linMemReg, X17)
+		}
 		a.CmpReg64(LR, X17)
-		e.f.trapIf(condNE, trapIndirectSig)
-	}
+		e.f.trapIf(condNE, trapTailUnsupported)
 
-	// 6. Validate internal same-instance home tag.
-	a.Load64(LR, X16, 24)
-	if !a.OrrImm64(X17, linMemReg, abi.FuncRefInternalHomeTag) {
-		a.MovImm64(X17, abi.FuncRefInternalHomeTag)
-		a.Orr64(X17, linMemReg, X17)
+		// Load entry code pointer into LR (preserved across emitParallelMoves).
+		a.Load64(LR, X16, 8)
 	}
-	a.CmpReg64(LR, X17)
-	e.f.trapIf(condNE, trapTailUnsupported)
-
-	// 7. Load entry code pointer into LR (preserved across emitParallelMoves,
-	// because loadImmFP uses X16 as scratch).
-	a.Load64(LR, X16, 8)
 
 	// 8. Stage call arguments into X0..X7 / V0..V7.
 	var gpMoves, fpMoves []irParMove
@@ -3287,8 +3320,11 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		a.PatchU32(tp.tableOff+tp.entryIdx*4, uint32(rel))
 	}
 
-	// 8. Trap stubs & host adapter patch.
+	// 8. Trap stubs, literal pool & host adapter patch.
 	f.emitTrapStubs()
+	if err := f.emitFloatConstPool(); err != nil {
+		return 0, errRailIRFallback
+	}
 	if hostAdapter && !cachedAdapter {
 		if !a.PatchBranch26(adapterCall, internalOff) {
 			return 0, errRailIRFallback
