@@ -262,11 +262,12 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 		case dst.kind == irLocSlot && src.kind == irLocReg:
 			a.StoreRsp64(e.spillOff(dst.slot), src.reg)
 		case dst.kind == irLocSlot && src.kind == irLocSlot:
-			a.LoadRsp64(RAX, e.spillOff(src.slot))
-			a.StoreRsp64(e.spillOff(dst.slot), RAX)
+			// Use RDX (not RAX!) so we never clobber emitParallelMoves's tmpReg (RAX)!
+			a.LoadRsp64(RDX, e.spillOff(src.slot))
+			a.StoreRsp64(e.spillOff(dst.slot), RDX)
 		case dst.kind == irLocSlot && src.kind == irLocConst:
-			e.loadImmGP(RAX, src.imm64, src.typ == mtI64)
-			a.StoreRsp64(e.spillOff(dst.slot), RAX)
+			e.loadImmGP(RDX, src.imm64, src.typ == mtI64)
+			a.StoreRsp64(e.spillOff(dst.slot), RDX)
 		}
 		return
 	}
@@ -280,11 +281,12 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 	case dst.kind == irLocSlot && src.kind == irLocReg:
 		a.FStoreDisp(RSP, e.spillOff(dst.slot), src.reg, true)
 	case dst.kind == irLocSlot && src.kind == irLocSlot:
-		a.FLoadDisp(0, RSP, e.spillOff(src.slot), true)
-		a.FStoreDisp(RSP, e.spillOff(dst.slot), 0, true)
+		// Use XMM1 (not XMM0!) so we never clobber emitParallelMoves's tmpReg (XMM0)!
+		a.FLoadDisp(1, RSP, e.spillOff(src.slot), true)
+		a.FStoreDisp(RSP, e.spillOff(dst.slot), 1, true)
 	case dst.kind == irLocSlot && src.kind == irLocConst:
-		e.loadImmFP(0, src.imm64, src.typ == mtF64)
-		a.FStoreDisp(RSP, e.spillOff(dst.slot), 0, true)
+		e.loadImmFP(1, src.imm64, src.typ == mtF64)
+		a.FStoreDisp(RSP, e.spillOff(dst.slot), 1, true)
 	}
 }
 
@@ -1229,6 +1231,32 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 	signed := nd.op == irI32DivS || nd.op == irI32RemS || nd.op == irI64DivS || nd.op == irI64RemS
 	wantRem := nd.op == irI32RemS || nd.op == irI32RemU || nd.op == irI64RemS || nd.op == irI64RemU
 
+	// Strength-reduce 32-bit unsigned division/remainder by constant >= 2 using exact
+	// 64-bit wide magic: MULQ(uint64(n), (^uint64(0)/d)+1) puts floor(n/d) in RDX!
+	if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 && !w && !signed && uint32(bNd.imm64) >= 2 {
+		c32 := uint32(bNd.imm64)
+		wideMagic := (^uint64(0) / uint64(c32)) + 1
+		r0 := e.loadGP(nd.arg0, RAX)
+		a.MovRegReg32(RAX, r0)
+		a.MovImm64(RCX, wideMagic)
+		a.Mul(RCX, true) // RDX = floor(n / c32)
+		d := e.destGP(nd, RAX)
+		if wantRem {
+			a.ImulRRI(RCX, RDX, int32(c32), false)
+			if r0 == RAX {
+				r0 = e.loadGP(nd.arg0, RDX)
+			}
+			if d != r0 {
+				a.MovRegReg32(d, r0)
+			}
+			a.AluRR(0x29, d, RCX, false)
+		} else {
+			a.MovRegReg32(d, RDX)
+		}
+		e.commitGP(nd, d)
+		return
+	}
+
 	r0 := e.loadGP(nd.arg0, RAX)
 	if r0 != RAX {
 		if w {
@@ -1396,10 +1424,11 @@ func (e *irEmitter) emitStore(nd *irNode) {
 	a := e.f.a
 	sub := nd.sub &^ irMemFlagMask
 	size := irMemSizeBytes(sub)
-	base, idx, disp, hasIdx := e.emitMemAddr(nd.arg0, nd.imm32, size)
 	if sub == irMemF32 || sub == irMemF64 {
 		f64 := sub == irMemF64
+		// Load FP value BEFORE emitMemAddr because loadImmFP uses RAX as scratch!
 		v := e.loadFP(nd.arg1, 0)
+		base, idx, disp, hasIdx := e.emitMemAddr(nd.arg0, nd.imm32, size)
 		if hasIdx {
 			a.FStoreIdx(base, idx, v, disp, f64)
 		} else {
@@ -1407,6 +1436,7 @@ func (e *irEmitter) emitStore(nd *irNode) {
 		}
 		return
 	}
+	base, idx, disp, hasIdx := e.emitMemAddr(nd.arg0, nd.imm32, size)
 	// Preserve idx in RAX if emitMemAddr returned RAX, load value into RCX if spilled.
 	valScratch := RCX
 	if hasIdx && idx == RCX {
@@ -2072,7 +2102,7 @@ func tryCompileRailIR(
 				totalLoopSpills += blkSpills
 			}
 		}
-		if (hasBigLoopBrTable && maxLoopPhis >= 4) || maxBlockSpills > 24 || (ir.hasAnyCall && totalLoopSpills > 64) {
+		if (hasBigLoopBrTable && maxLoopPhis >= 4) || maxBlockSpills > 24 || (ir.hasAnyCall && (totalLoopSpills > 64 || ir.numSpillFP > 4)) {
 			return nil, nil, 0, errRailIRFallback
 		}
 	}

@@ -1294,9 +1294,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					inp := f.phiInputs[p.inStart+uint32(i)]
 					if inp.pred != railIRNoBlock && rpoIdx[inp.pred] >= 0 {
 						addW(inp.val, depthWeight(f.blocks[inp.pred].loopDepth))
-						if inp.val != nid {
-							noteUse(inp.val, f.blocks[inp.pred].endPos)
-						}
+						noteUse(inp.val, f.blocks[inp.pred].endPos)
 					}
 				}
 			}
@@ -1587,9 +1585,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 									if iv.end > active[ai].end {
 										active[ai].end = iv.end
 									}
-									if iv.weight > active[ai].weight {
-										active[ai].weight = iv.weight
-									}
+									// Pin coalesced Phi register against eviction: tgt still holds hr,
+									// so evicting iv.val and reassigning hr to another interval would clobber tgt!
+									active[ai].weight = ^uint64(0)
 									active[ai].val = iv.val
 									active[ai].ivIdx = idx
 									pick = hr
