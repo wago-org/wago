@@ -52,7 +52,7 @@ func (f *fn) condense(node *elem, dest Reg) Reg {
 func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 	// Failed selectors leave the parent operation intact; successful ones return.
 	operation := node.deferredOp()
-	if operation == opAnd {
+	if operation == opAnd || operation == opOr {
 		if r := f.tryCompareAndChain(node, dest); r != regNone {
 			return r
 		}

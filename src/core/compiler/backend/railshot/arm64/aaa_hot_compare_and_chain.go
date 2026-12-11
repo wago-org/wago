@@ -56,10 +56,14 @@ func (f *fn) compareAndRead(e *elem, avoid regMask) (Reg, bool) {
 	return f.materializeRead(e)
 }
 
-func (f *fn) emitCompareAndLeaf(node *elem, gate Cond, conditional bool) Cond {
+func (f *fn) emitCompareAndLeaf(node *elem, gate Cond, conditional, isOr bool) Cond {
 	left, right := f.s.arg0(node), f.s.arg1(node)
 	wide := node.st.typ.is64()
 	cc := condOf(node.deferredOp())
+	nzcv := falseNZCV(cc)
+	if isOr {
+		nzcv = falseNZCV(invertCond(cc))
+	}
 
 	// Keep the ordinary comparison's immediate form for the first leaf. Later
 	// leaves use CCMP's five-bit immediate when possible and otherwise obtain a
@@ -68,7 +72,7 @@ func (f *fn) emitCompareAndLeaf(node *elem, gate Cond, conditional bool) Cond {
 		l, ownL := f.compareAndRead(left, f.pinned)
 		f.pinned = f.pinned.add(l)
 		if conditional {
-			f.a.CcmpImm(l, uint8(right.st.cval), falseNZCV(cc), gate, !wide)
+			f.a.CcmpImm(l, uint8(right.st.cval), nzcv, gate, !wide)
 		} else {
 			f.cmpConst(l, right.st, wide)
 		}
@@ -85,7 +89,7 @@ func (f *fn) emitCompareAndLeaf(node *elem, gate Cond, conditional bool) Cond {
 	l, ownL := f.compareAndRead(left, f.pinned)
 	f.pinned = f.pinned.add(l)
 	if conditional {
-		f.a.CcmpReg(l, r, falseNZCV(cc), gate, !wide)
+		f.a.CcmpReg(l, r, nzcv, gate, !wide)
 	} else {
 		f.cmpRR(l, r, wide)
 	}
@@ -99,17 +103,25 @@ func (f *fn) emitCompareAndLeaf(node *elem, gate Cond, conditional bool) Cond {
 	return cc
 }
 
-func (f *fn) emitCompareAndPlan(node *elem, dest Reg, p *compareAndPlan) Reg {
-	cc := f.emitCompareAndLeaf(p.leaves[0], 0, false)
+func (f *fn) emitCompareAndPlan(node *elem, dest Reg, p *compareAndPlan, isOr bool) Reg {
+	cc := f.emitCompareAndLeaf(p.leaves[0], 0, false, isOr)
 	for _, leaf := range p.leaves[1:p.n] {
-		cc = f.emitCompareAndLeaf(leaf, cc, true)
+		gate := cc
+		if isOr {
+			gate = invertCond(cc)
+		}
+		cc = f.emitCompareAndLeaf(leaf, gate, true, isOr)
 	}
 	result := dest
 	if result == regNone {
 		result = f.allocReg(0)
 	}
 	f.a.Cset32(result, cc)
-	f.stats.peep("compare-and-chain")
+	if isOr {
+		f.stats.peep("compare-or-chain")
+	} else {
+		f.stats.peep("compare-and-chain")
+	}
 	f.stats.peep("compare-setcc")
 	f.consumeBlockBelow(node)
 	f.occupy(node, result)

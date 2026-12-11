@@ -29,7 +29,7 @@ func isFusableCompare(e *elem) bool {
 // isFusableCondition also accepts an i32 bitmask consumed for its truth value.
 // local.tee must still use isFusableCompare: its stored value must stay intact.
 func isFusableCondition(e *elem) bool {
-	return isFusableCompare(e) || swarMaskTestEnabled && e != nil && e.isDeferred() && e.deferredOp() == opAnd && e.st.typ == mtI32
+	return isFusableCompare(e) || swarMaskTestEnabled && e != nil && e.isDeferred() && (e.deferredOp() == opAnd || e.deferredOp() == opOr) && e.st.typ == mtI32
 }
 
 func (f *fn) tryMaskedEqzToFlags(node *elem) (Cond, bool) {
@@ -42,10 +42,10 @@ func (f *fn) tryMaskedEqzToFlags(node *elem) (Cond, bool) {
 	} else if masked, condition, ok := f.maskedZeroCompare(node); ok {
 		inner, cc = masked, condition
 		f.stats.peep("masked-zero-compare")
-	} else if node.deferredOp() != opAnd || node.st.typ != mtI32 {
+	} else if (node.deferredOp() != opAnd && node.deferredOp() != opOr) || node.st.typ != mtI32 {
 		return 0, false
 	}
-	if inner == nil || !inner.isDeferred() || inner.deferredOp() != opAnd {
+	if inner == nil || !inner.isDeferred() || (inner.deferredOp() != opAnd && inner.deferredOp() != opOr) {
 		return 0, false
 	}
 	if chainCC, ok := f.tryCompareAndChainToFlags(inner); ok {
@@ -54,6 +54,9 @@ func (f *fn) tryMaskedEqzToFlags(node *elem) (Cond, bool) {
 		}
 		f.consumeBlockBelow(node)
 		return chainCC, true
+	}
+	if inner.deferredOp() != opAnd {
+		return 0, false
 	}
 	left, right := f.s.arg0(inner), f.s.arg1(inner)
 	if left.elemKind() == ekValue && left.st.kind == stConst {
@@ -245,6 +248,13 @@ func (f *fn) condenseToFlags(node *elem) Cond {
 			return invertCond(cc)
 		}
 		return cc
+	}
+	if node.deferredOp() == opOr {
+		r := f.condense(node, regNone)
+		f.a.CmpImm32(r, 0)
+		f.release(r)
+		f.erase(node)
+		return applyInvert(condNE)
 	}
 	if isFloatCompare(node.deferredOp()) {
 		cc := f.emitFloatCompareFlags(node)
