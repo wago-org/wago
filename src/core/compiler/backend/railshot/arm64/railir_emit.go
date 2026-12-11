@@ -135,6 +135,10 @@ func (e *irEmitter) loadImmFP(dst Reg, bits uint64, f64 bool) {
 		e.f.a.FmovFromGpr(dst, a64.XZR, f64)
 		return
 	}
+	if imm8, ok := encodeFPImmediate(bits, f64); ok {
+		e.f.a.FmovImm(dst, imm8, f64)
+		return
+	}
 	if f64 {
 		e.f.a.MovImm64(X17, bits)
 		e.f.a.FmovFromGpr(dst, X17, true)
