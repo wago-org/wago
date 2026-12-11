@@ -2194,6 +2194,109 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int, sub uin
 	return X16, 0, false, regNone
 }
 
+func (e *irEmitter) tryEmitLoadStorePair(nid1, nid2 uint16) bool {
+	if !e.f.guardMode {
+		return false
+	}
+	n1 := &e.ir.nodes[nid1]
+	n2 := &e.ir.nodes[nid2]
+	if n1.dead || n2.dead || e.fused[nid1] || e.fused[nid2] || n1.op != n2.op {
+		return false
+	}
+	if n1.op != irLoad && n1.op != irStore {
+		return false
+	}
+	if n1.sub != n2.sub || n1.arg0 != n2.arg0 {
+		return false
+	}
+	flags := n1.sub & irMemFlagMask
+	if flags != 0 && flags != irMemHostBaseFlag {
+		return false
+	}
+	if flags == 0 && e.ir.nodes[n1.arg0].op.isConst() {
+		return false
+	}
+	sub := n1.sub &^ irMemFlagMask
+	var sz uint32
+	switch sub {
+	case irMemI32, irMemI32U:
+		sz = 4
+	case irMemI64, irMemF64:
+		sz = 8
+	default:
+		return false
+	}
+	if n2.imm32 != n1.imm32+sz || n1.imm32%sz != 0 || n1.imm32 > 63*sz {
+		return false
+	}
+	a := e.f.a
+	if n1.op == irLoad {
+		if n1.physReg == regNone || n2.physReg == regNone || n1.physReg == n2.physReg {
+			return false
+		}
+		var base Reg
+		if flags == irMemHostBaseFlag {
+			base = e.loadGP(n1.arg0, X16)
+			if base == X16 {
+				e.clobberX16()
+			}
+		} else {
+			if e.x16BaseVal != n1.arg0 {
+				rA := e.loadGP(n1.arg0, X0)
+				a.AddExtUXTW(X16, linMemReg, rA)
+				e.x16BaseVal = n1.arg0
+				e.x16BaseReg = rA
+			}
+			base = X16
+		}
+		d1, d2 := n1.physReg, n2.physReg
+		switch sub {
+		case irMemI32, irMemI32U:
+			a.LdpOffset32(d1, d2, base, int32(n1.imm32))
+			e.clobberGP(d1)
+			e.clobberGP(d2)
+		case irMemI64:
+			a.LdpOffset(d1, d2, base, int32(n1.imm32))
+			e.clobberGP(d1)
+			e.clobberGP(d2)
+		case irMemF64:
+			a.LdpD(d1, d2, base, int32(n1.imm32))
+		}
+		return true
+	}
+	// irStore pair.
+	var base Reg
+	if flags == irMemHostBaseFlag {
+		base = e.loadGP(n1.arg0, X16)
+		if base == X16 {
+			e.clobberX16()
+		}
+	} else {
+		if e.x16BaseVal != n1.arg0 {
+			rA := e.loadGP(n1.arg0, X0)
+			a.AddExtUXTW(X16, linMemReg, rA)
+			e.x16BaseVal = n1.arg0
+			e.x16BaseReg = rA
+		}
+		base = X16
+	}
+	switch sub {
+	case irMemI32, irMemI32U:
+		v1 := e.loadGP(n1.arg1, X0)
+		v2 := e.loadGP(n2.arg1, X1)
+		a.StpOffset32(v1, v2, base, int32(n1.imm32))
+	case irMemI64:
+		v1 := e.loadGP(n1.arg1, X0)
+		v2 := e.loadGP(n2.arg1, X1)
+		a.StpOffset(v1, v2, base, int32(n1.imm32))
+	case irMemF64:
+		v1 := e.loadFP(n1.arg1, 0)
+		v2 := e.loadFP(n2.arg1, 1)
+		a.StpD(v1, v2, base, int32(n1.imm32))
+	}
+	return true
+}
+
 func (e *irEmitter) emitLoad(nd *irNode) {
 	a := e.f.a
 	sub := nd.sub &^ irMemFlagMask
@@ -2912,7 +3015,12 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		}
 		b.codeOff = a.Len()
 		e.clobberX16()
-		for _, nid := range b.nodes {
+		for ni := 0; ni < len(b.nodes); ni++ {
+			nid := b.nodes[ni]
+			if ni+1 < len(b.nodes) && e.tryEmitLoadStorePair(nid, b.nodes[ni+1]) {
+				ni++
+				continue
+			}
 			e.emitNode(nid)
 		}
 		e.emitBlockTerminator(ri, bid)

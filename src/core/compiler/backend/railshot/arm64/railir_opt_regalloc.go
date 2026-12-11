@@ -1186,8 +1186,26 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				cgp := ^regMask(0)
 				cfp := ^regMask(0)
 				if nd.op == irCall && int(nd.imm32) < len(calleeClobbers) && calleeClobbers[nd.imm32].valid {
-					cgp = calleeClobbers[nd.imm32].gp | regMask(0xFF) // X0..X7 arg/res
-					cfp = calleeClobbers[nd.imm32].fp | regMask(0xFF) // V0..V7 arg/res
+					var argGP, argFP regMask
+					nGP, nFP := 0, 0
+					for ai := uint16(0); ai < nd.arg1; ai++ {
+						if f.nodes[f.extraArgs[nd.arg0+ai]].typ.isFloat() {
+							argFP = argFP.add(Reg(nFP))
+							nFP++
+						} else {
+							argGP = argGP.add(Reg(nGP))
+							nGP++
+						}
+					}
+					if nd.typ != mtNone {
+						if nd.typ.isFloat() {
+							argFP = argFP.add(0)
+						} else {
+							argGP = argGP.add(0)
+						}
+					}
+					cgp = calleeClobbers[nd.imm32].gp | argGP
+					cfp = calleeClobbers[nd.imm32].fp | argFP
 				}
 				if calleeSavedABI {
 					cgp &^= calleeSavedGP
