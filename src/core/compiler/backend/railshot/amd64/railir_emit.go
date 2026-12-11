@@ -2683,5 +2683,9 @@ func tryCompileRailIR(
 	}
 	code := make([]byte, len(f.a.B))
 	copy(code, f.a.B)
+	if sc != nil {
+		gp, fp := computeAMD64RailIRClobbers(ir, csGP, csFP, csABI, guardMode)
+		sc.lastRailIRClobber = irCalleeClobber{gp: gp, fp: fp, valid: true}
+	}
 	return code, f.relocs, internalOff, nil
 }
