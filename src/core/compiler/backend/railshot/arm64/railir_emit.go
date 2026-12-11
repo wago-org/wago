@@ -1303,7 +1303,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 		r0 := e.loadGP(nd.arg0, X0)
 		d := e.destGP(nd, X0)
 		bNd := &e.ir.nodes[nd.arg1]
-		if bNd.op != irConstI32 || !a.EorImm32(d, r0, uint32(bNd.imm64)) {
+		if bNd.op == irConstI32 && uint32(bNd.imm64) == 0xFFFFFFFF {
+			a.OrnReg(d, a64.XZR, r0, true)
+		} else if bNd.op != irConstI32 || !a.EorImm32(d, r0, uint32(bNd.imm64)) {
 			r1 := e.loadGP(nd.arg1, X1)
 			a.Eor32(d, r0, r1)
 		}
@@ -1316,7 +1318,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 		r0 := e.loadGP(nd.arg0, X0)
 		d := e.destGP(nd, X0)
 		bNd := &e.ir.nodes[nd.arg1]
-		if bNd.op != irConstI64 || !a.EorImm64(d, r0, bNd.imm64) {
+		if bNd.op == irConstI64 && bNd.imm64 == ^uint64(0) {
+			a.OrnReg(d, a64.XZR, r0, false)
+		} else if bNd.op != irConstI64 || !a.EorImm64(d, r0, bNd.imm64) {
 			r1 := e.loadGP(nd.arg1, X1)
 			a.Eor64(d, r0, r1)
 		}
@@ -1755,6 +1759,23 @@ func (e *irEmitter) emitNode(nid uint16) {
 			a.Fcsel(d, rT, rF, cc, nd.typ == mtF64)
 			e.commitFP(nd, d)
 		} else {
+			tNd := &e.ir.nodes[nd.arg0]
+			fNd := &e.ir.nodes[nd.arg1]
+			if tNd.op.isConst() && fNd.op.isConst() &&
+				((tNd.imm64 == 1 && fNd.imm64 == 0) || (tNd.imm64 == 0 && fNd.imm64 == 1)) {
+				csetCC := cc
+				if tNd.imm64 == 0 {
+					csetCC = cc ^ 1
+				}
+				d := e.destGP(nd, X0)
+				if nd.typ == mtI64 {
+					a.Cset64(d, csetCC)
+				} else {
+					a.Cset32(d, csetCC)
+				}
+				e.commitGP(nd, d)
+				return
+			}
 			loadSelGP := func(valID uint16, scratch Reg) Reg {
 				vn := &e.ir.nodes[valID]
 				if vn.op.isConst() && vn.imm64 == 0 {
@@ -3586,7 +3607,7 @@ func tryCompileRailIR(
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintCallsImport) || hints.hasTailTransfer() {
 			return nil, nil, 0, errRailIRFallback
 		}
-		if len(body) < 160 || len(body) > 32768 || nLocals > railIRMaxLocals {
+		if len(body) < 160 || len(body) > 65536 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 		// Keep small/medium call-free kernels (< 1024B) on Level 1 where Wago's NEON
@@ -3594,7 +3615,7 @@ func tryCompileRailIR(
 		if hasLoop && !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 1024 {
 			return nil, nil, 0, errRailIRFallback
 		}
-	} else if hints.flags.has(hintModuleEH) || len(body) > 32768 || nLocals > railIRMaxLocals {
+	} else if hints.flags.has(hintModuleEH) || len(body) > 65536 || nLocals > railIRMaxLocals {
 		return nil, nil, 0, errRailIRFallback
 	}
 

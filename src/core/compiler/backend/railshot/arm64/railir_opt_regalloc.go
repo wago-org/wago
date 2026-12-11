@@ -1230,18 +1230,21 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 	if !guardMode {
 		return
 	}
-	// 1. Entry-block irHostBase promotion for i32 irParam base pointers used >= 4
-	// times with encodable non-zero offsets across the function. When the param has
-	// no other uses, irHostBase replaces its live range with zero net register pressure.
+	// 1. Entry-block irHostBase promotion for i32 base pointers (irParam, shadow-stack
+	// pointer irI32Sub/irI32Add, irGlobalGet, irLoad) used >= 4 times with encodable
+	// non-zero offsets across the function. Rewrites both non-zero and zero-offset uses
+	// so the original i32 pointer dies immediately in block 0 when it has no other uses.
 	if len(f.blocks) > 0 {
 		entry := &f.blocks[0]
-		var paramIDs [8]uint16
-		var memUses [8]int
-		var otherUses [8]int
+		var paramIDs [12]uint16
+		var memUses [12]int
+		var zeroUses [12]int
+		var otherUses [12]int
 		nParams := 0
 		for _, nid := range entry.nodes {
 			nd := &f.nodes[nid]
-			if nd.op == irParam && nd.typ == mtI32 && !nd.dead && nParams < len(paramIDs) {
+			if nd.typ == mtI32 && !nd.dead && nParams < len(paramIDs) &&
+				(nd.op == irParam || nd.op == irI32Sub || nd.op == irI32Add || nd.op == irGlobalGet || nd.op == irLoad) {
 				paramIDs[nParams] = nid
 				nParams++
 			}
@@ -1272,6 +1275,8 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 						if pi := findParam(nd.arg0); pi >= 0 {
 							if nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 && irArm64OffEncodable(nd.sub, nd.imm32) {
 								memUses[pi]++
+							} else if nd.sub&irMemFlagMask == 0 && nd.imm32 == 0 {
+								zeroUses[pi]++
 							} else {
 								otherUses[pi]++
 							}
@@ -1280,6 +1285,8 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 						if pi := findParam(nd.arg0); pi >= 0 {
 							if nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 && irArm64OffEncodable(nd.sub, nd.imm32) {
 								memUses[pi]++
+							} else if nd.sub&irMemFlagMask == 0 && nd.imm32 == 0 {
+								zeroUses[pi]++
 							} else {
 								otherUses[pi]++
 							}
@@ -1326,7 +1333,7 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 					}
 				}
 			}
-			var promoted [8]uint16
+			var promoted [12]uint16
 			nProm := 0
 			for i := 0; i < nParams; i++ {
 				if memUses[i] >= 4 && (!f.hasAnyCall || otherUses[i] == 0) && nProm < 4 && len(f.nodes) < railIRMaxNodes-1 {
@@ -1340,26 +1347,21 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 				}
 			}
 			if nProm > 0 {
-				// Insert new irHostBase nodes right after irParam nodes in entry block 0.
-				insertAt := 0
-				for insertAt < len(entry.nodes) && f.nodes[entry.nodes[insertAt]].op == irParam {
-					insertAt++
-				}
+				// Insert each irHostBase immediately after its defining node in block 0.
 				newEntry := make([]uint16, 0, len(entry.nodes)+nProm)
-				newEntry = append(newEntry, entry.nodes[:insertAt]...)
-				for i := 0; i < nParams; i++ {
-					if promoted[i] != 0 {
-						newEntry = append(newEntry, promoted[i])
+				for _, nid := range entry.nodes {
+					newEntry = append(newEntry, nid)
+					if pi := findParam(nid); pi >= 0 && promoted[pi] != 0 {
+						newEntry = append(newEntry, promoted[pi])
 					}
 				}
-				newEntry = append(newEntry, entry.nodes[insertAt:]...)
 				entry.nodes = newEntry
-				// Rewrite all matching offset loads/stores across the function.
+				// Rewrite all matching offset (and zero-offset) loads/stores across the function.
 				for _, bid := range f.rpo {
 					b := &f.blocks[bid]
 					for _, nid := range b.nodes {
 						nd := &f.nodes[nid]
-						if !nd.dead && (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 && irArm64OffEncodable(nd.sub, nd.imm32) {
+						if !nd.dead && (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && (nd.imm32 == 0 || irArm64OffEncodable(nd.sub, nd.imm32)) {
 							if pi := findParam(nd.arg0); pi >= 0 && promoted[pi] != 0 {
 								nd.arg0 = promoted[pi]
 								nd.sub |= irMemHostBaseFlag
