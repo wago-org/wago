@@ -479,7 +479,8 @@ type fn struct {
 	inlineForward           [8]uint32
 	inlineForwardN          uint32
 	loopLocalParams         loopLocalParamHomes
-	loopLocalLease          loopLocalLease
+	loopLocalLeaseStack     [maxLoopLeaseDepth]loopLocalLease
+	loopLocalLeaseN         uint8
 	inlineTailLoopFrame     int // index+1 of synthetic self-tail loop while inlining
 	inlineWriteVersions     [5]uint32
 	inlineNonzeroPredicates [8]uint32

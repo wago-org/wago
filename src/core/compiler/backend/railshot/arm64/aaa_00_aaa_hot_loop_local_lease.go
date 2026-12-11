@@ -18,7 +18,7 @@ import (
 func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 	var plan loopLocalLease
 	if !loopLocalLeaseEnabled || !temporaryLoopLeaseEnabled || !callFreeLoopRegionEnabled ||
-		len(f.locals) != f.nLocals || f.intervalActive != 0 || f.depth() != 0 || f.loopLocalLease.depth != 0 ||
+		f.intervalActive != 0 || f.depth() != 0 || int(f.loopLocalLeaseN) >= maxLoopLeaseDepth ||
 		f.pureReduce != nil || f.dotLoop != nil || f.byteReduceLoop != nil ||
 		f.loopInterruptible() || f.threadedMemory0 || f.ehTryDepth != 0 || f.preserveCallerPins ||
 		len(f.customInstructions) != 0 ||
@@ -31,6 +31,7 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 		local   uint16
 		refs    uint16
 		isFloat bool
+		written bool
 	}
 	var lowSlots [64]uint8 // cell index plus one; zero is absent
 	count := 0
@@ -59,6 +60,12 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 			if structured {
 				minimumRefs = 3
 			}
+			if plan.hasCall || f.loopLocalLeaseN > 0 {
+				minimumRefs = 5
+				if structured {
+					minimumRefs = 6
+				}
+			}
 			gpCount := 0
 			for gpCount < maxLoopLeaseGP {
 				best := -1
@@ -75,6 +82,7 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 				}
 				plan.local[plan.count] = cells[best].local
 				plan.isFloat[plan.count] = false
+				plan.written[plan.count] = cells[best].written
 				plan.count++
 				gpCount++
 				cells[best].refs = 0
@@ -95,6 +103,7 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 				}
 				plan.local[plan.count] = cells[best].local
 				plan.isFloat[plan.count] = true
+				plan.written[plan.count] = cells[best].written
 				plan.count++
 				fpCount++
 				cells[best].refs = 0
@@ -178,6 +187,13 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 					return plan, false
 				}
 			}
+		case op == 0xfc: // saturating float-to-int truncations
+			var sub uint32
+			sub, err = peek.U32()
+			if err != nil || sub > 7 {
+				return plan, false
+			}
+			continue
 		default:
 			return plan, false
 		}
@@ -185,7 +201,7 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 			return plan, false
 		}
 		if op >= 0x20 && op <= 0x22 {
-			if uint64(x) >= uint64(len(f.localType)) || x > 65535 {
+			if uint64(x) >= uint64(f.nLocals) || uint64(x) >= uint64(len(f.localType)) || x > 65535 {
 				return plan, false
 			}
 			typ := f.localType[x]
@@ -229,6 +245,9 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 				count++
 			}
 			cells[i].refs++
+			if op == 0x21 || op == 0x22 {
+				cells[i].written = true
+			}
 		}
 	}
 	return plan, false
@@ -247,21 +266,30 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 	gpRegs := [...]Reg{X19, X20, X21, X22, X23, X24, X25, X27, X8, X10, X11, X12, X13, X14, X15, X2, X3, X4, X5, X6, X7}
 	fpRegs := [...]Reg{31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 14, 13, 12, 11, 10, 9, 8}
 
+	gpFloor := 6
+	fpFloor := 6
+	if f.loopLocalLeaseN > 0 || plan.hasCall {
+		gpFloor = 8
+		fpFloor = 8
+	}
 	freeGP := 0
 	for _, r := range gpAlloc {
-		if !f.pinned.has(r) && !f.reserved.has(r) && !f.pinnedLocalMask.has(r) && f.regUser[r] == nilNodeID {
+		if !f.pinned.has(r) && !f.reserved.has(r) && !f.pinnedLocalMask.has(r) && f.regUser[r] == nilNodeID && (!plan.hasCall || !plan.callClobGP.has(r)) {
 			freeGP++
 		}
 	}
 	gpBudget := 0
-	if freeGP > 6 {
-		gpBudget = freeGP - 6
+	if freeGP > gpFloor {
+		gpBudget = freeGP - gpFloor
 		if gpBudget > maxLoopLeaseGP {
 			gpBudget = maxLoopLeaseGP
 		}
 	}
 
 	fpBlocked := f.fpinned.union(f.fpinnedLocalMask).union(f.freserved).union(f.fconstMask())
+	if plan.hasCall {
+		fpBlocked = fpBlocked.union(plan.callClobFP)
+	}
 	freeFP := 0
 	for _, r := range fpAllocRegs {
 		if !fpBlocked.has(r) && f.fregUser[r] == nilNodeID {
@@ -269,20 +297,20 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 		}
 	}
 	fpBudget := 0
-	if freeFP > 6 {
-		fpBudget = freeFP - 6
+	if freeFP > fpFloor {
+		fpBudget = freeFP - fpFloor
 		if fpBudget > maxLoopLeaseFP {
 			fpBudget = maxLoopLeaseFP
 		}
 	}
 
 	// Build list of lendable outer pins (Use-Gap Lending: LiveIn(C) \ UsedIn(C)).
-	// Only eligible in usesCalls functions where lsMem lazy recovery is active
-	// and no enclosing control frame already requires the outer pin in a register.
+	// Only eligible in call-free loops of usesCalls functions where lsMem lazy
+	// recovery is active and no enclosing control frame requires the outer pin.
 	var lendGP [maxLoopLeaseGP]uint16
 	var lendFP [maxLoopLeaseFP]uint16
 	nLendGP, nLendFP := 0, 0
-	if f.usesCalls && !f.moduleEH && f.pinSlotMask != 0 {
+	if !plan.hasCall && f.usesCalls && !f.moduleEH && f.pinSlotMask != 0 {
 		for m := f.pinSlotMask; m != 0; m &= m - 1 {
 			slot := bits.TrailingZeros64(m)
 			if plan.usedPinsMask&(1<<uint(slot)) != 0 {
@@ -290,7 +318,7 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 			}
 			outer := int(f.pinnedLocals[slot])
 			d := f.locals[outer]
-			if d.reg == regNone || f.localType[outer] == mtV128 {
+			if d.reg == regNone || d.state == lsConstZero || f.localType[outer] == mtV128 {
 				continue
 			}
 			if f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(outer)) {
@@ -380,6 +408,7 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 			plan.local[out] = plan.local[i]
 			plan.reg[out] = reg
 			plan.isFloat[out] = true
+			plan.written[out] = plan.written[i]
 			plan.lentOuter[out] = lentOuter
 			out++
 		} else {
@@ -391,7 +420,7 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 					if cand == mergeReg && f.regMerge {
 						continue
 					}
-					if f.pinned.has(cand) || f.reserved.has(cand) || f.pinnedLocalMask.has(cand) || f.regUser[cand] != nilNodeID {
+					if f.pinned.has(cand) || f.reserved.has(cand) || f.pinnedLocalMask.has(cand) || f.regUser[cand] != nilNodeID || (plan.hasCall && plan.callClobGP.has(cand)) {
 						continue
 					}
 					reg = cand
@@ -411,6 +440,7 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 			plan.local[out] = plan.local[i]
 			plan.reg[out] = reg
 			plan.isFloat[out] = false
+			plan.written[out] = plan.written[i]
 			plan.lentOuter[out] = lentOuter
 			out++
 		}
@@ -432,21 +462,38 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 			f.stats.peep("use-gap-lend-outer-pin")
 		}
 		zero := f.locals[x].state == lsConstZero
+		if zero {
+			plan.written[i] = true
+		}
 		f.setLocalPin(x, reg, isFloat)
 		if zero {
 			f.materializeZeroLocal(x, false)
+			f.locals[x].state = lsReg
 		} else {
 			f.loadLocalReg(x, reg, isFloat)
+			if plan.written[i] {
+				f.locals[x].state = lsReg
+			} else {
+				f.locals[x].state = lsStackReg
+			}
 		}
-		f.locals[x].state = lsReg
 	}
-	f.loopLocalLease = plan
-	fr.set(ctrlLoopCallFree, true)
-	f.stats.peep("temporary-loop-local-lease")
+	f.loopLocalLeaseStack[f.loopLocalLeaseN] = plan
+	f.loopLocalLeaseN++
+	if !plan.hasCall {
+		fr.set(ctrlLoopCallFree, true)
+		f.stats.peep("temporary-loop-local-lease")
+	} else {
+		f.setFrameEntryState(fr, f.packLocalStates())
+		f.stats.peep("calling-loop-local-lease")
+	}
 }
 
 func (f *fn) finishLoopLocalLease(depth int) {
-	plan := f.loopLocalLease
+	if f.loopLocalLeaseN == 0 {
+		return
+	}
+	plan := f.loopLocalLeaseStack[f.loopLocalLeaseN-1]
 	if plan.depth != uint32(depth) {
 		return
 	}
@@ -454,8 +501,12 @@ func (f *fn) finishLoopLocalLease(depth int) {
 	// exits already published these homes through branch convergence.
 	for i := 0; i < int(plan.count); i++ {
 		x, reg, isFloat := int(plan.local[i]), plan.reg[i], plan.isFloat[i]
-		if !f.unreachable {
-			f.storeLocalReg(x, reg, isFloat)
+		if !f.unreachable && plan.written[i] {
+			if plan.hasCall && f.locals[x].state == lsMem {
+				// Already coherent in memory.
+			} else {
+				f.storeLocalReg(x, reg, isFloat)
+			}
 		}
 		f.clearLocalPin(x)
 		f.locals[x].state = lsMem
@@ -470,7 +521,8 @@ func (f *fn) finishLoopLocalLease(depth int) {
 			f.locals[outer].state = lsMem
 		}
 	}
-	f.loopLocalLease = loopLocalLease{}
+	f.loopLocalLeaseN--
+	f.loopLocalLeaseStack[f.loopLocalLeaseN] = loopLocalLease{}
 }
 
 // Temporary loop pins have source homes at every exit to an enclosing frame.
@@ -478,22 +530,35 @@ func (f *fn) finishLoopLocalLease(depth int) {
 // ordinary branch convergence lets conditional exits move these stores into
 // their existing cold edges, without changing the fallthrough register values.
 func (f *fn) publishTemporaryLoopExit(fr *ctrlFrame) {
-	p := f.loopLocalLease
-	if !p.temporary || p.depth == 0 || int(p.depth) > len(f.ctrl) {
-		return
-	}
-	// The lease remains valid for the loop itself and every nested target.
-	// Publish only when the branch actually leaves the leased region.
-	for i := int(p.depth) - 1; i < len(f.ctrl); i++ {
-		if fr == &f.ctrl[i] {
+	for k := int(f.loopLocalLeaseN) - 1; k >= 0; k-- {
+		p := f.loopLocalLeaseStack[k]
+		if !p.temporary || p.depth == 0 || int(p.depth) > len(f.ctrl) {
+			continue
+		}
+		// The lease remains valid for the loop itself and every nested target.
+		// Publish only when the branch actually leaves the leased region.
+		inside := false
+		for i := int(p.depth) - 1; i < len(f.ctrl); i++ {
+			if fr == &f.ctrl[i] {
+				inside = true
+				break
+			}
+		}
+		if inside {
 			return
 		}
-	}
-	for i := 0; i < int(p.count); i++ {
-		x := int(p.local[i])
-		f.storeLocalReg(x, p.reg[i], p.isFloat[i])
-		// Both locations now hold the source value. Ordinary convergence can
-		// reuse this publication; a cold edge restores the hot state snapshot.
-		f.locals[x].state = lsStackReg
+		for i := 0; i < int(p.count); i++ {
+			if !p.written[i] {
+				continue
+			}
+			x := int(p.local[i])
+			if p.hasCall && f.locals[x].state == lsMem {
+				continue
+			}
+			f.storeLocalReg(x, p.reg[i], p.isFloat[i])
+			// Both locations now hold the source value. Ordinary convergence can
+			// reuse this publication; a cold edge restores the hot state snapshot.
+			f.locals[x].state = lsStackReg
+		}
 	}
 }
