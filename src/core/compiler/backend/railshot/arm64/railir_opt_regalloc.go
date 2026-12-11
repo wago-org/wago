@@ -480,10 +480,13 @@ func (f *irFunc) runLICM(guardMode bool) {
 			b.nodes = bk
 		}
 		// Hoist loop-invariant host base addresses (X26 + UXTW(addr)) and static table
-		// bases (X26 + offset) ONLY in call-free loops (a call may execute memory.grow
-		// and relocate X26!).
+		// bases (X26 + offset) in call-free loops so they never consume scarce
+		// callee-saved registers or trigger call-site saves.
 		if guardMode && !loopHasCall && f.blocks[preID].term == irTermJump {
+			minBaseUses, maxBaseHoist := 2, 4
+			minConstUses, maxConstHoist := 1, 4
 			baseUses := make(map[uint16]int)
+			var baseOrder []uint16
 			for ri := hdrRPO; ri <= endRPO; ri++ {
 				bid := f.rpo[ri]
 				b := &f.blocks[bid]
@@ -500,14 +503,18 @@ func (f *irFunc) runLICM(guardMode bool) {
 					}
 					sz := uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask))
 					if nd.imm32%sz == 0 && nd.imm32/sz <= 4095 {
+						if baseUses[nd.arg0] == 0 {
+							baseOrder = append(baseOrder, nd.arg0)
+						}
 						baseUses[nd.arg0]++
 					}
 				}
 			}
 			hoistedBase := make(map[uint16]uint16)
 			hoistCount := 0
-			for addrV, cnt := range baseUses {
-				if cnt >= 2 && hoistCount < 4 && len(f.nodes) < railIRMaxNodes-1 {
+			for _, addrV := range baseOrder {
+				cnt := baseUses[addrV]
+				if cnt >= minBaseUses && hoistCount < maxBaseHoist && len(f.nodes) < railIRMaxNodes-1 {
 					hbID := uint16(len(f.nodes))
 					f.nodes = append(f.nodes, irNode{
 						op: irHostBase, typ: mtI64, arg0: addrV, arg1: railIRNoVal,
@@ -543,6 +550,7 @@ func (f *irFunc) runLICM(guardMode bool) {
 			// Hoist static table bases X_table = X26 + uint64(offset) for loads/stores
 			// with unencodable or large constant offsets (collapsing 5 insns -> 1 LDR/STR!).
 			constOffUses := make(map[uint32]int)
+			var constOrder []uint32
 			for ri := hdrRPO; ri <= endRPO; ri++ {
 				bid := f.rpo[ri]
 				b := &f.blocks[bid]
@@ -559,14 +567,18 @@ func (f *irFunc) runLICM(guardMode bool) {
 					}
 					sz := uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask))
 					if nd.imm32 > 4095 || nd.imm32%sz != 0 || nd.imm32/sz > 4095 {
+						if constOffUses[nd.imm32] == 0 {
+							constOrder = append(constOrder, nd.imm32)
+						}
 						constOffUses[nd.imm32]++
 					}
 				}
 			}
 			hoistedConst := make(map[uint32]uint16)
 			constCount := 0
-			for off, cnt := range constOffUses {
-				if cnt >= 1 && constCount < 4 && len(f.nodes) < railIRMaxNodes-1 {
+			for _, off := range constOrder {
+				cnt := constOffUses[off]
+				if cnt >= minConstUses && constCount < maxConstHoist && len(f.nodes) < railIRMaxNodes-1 {
 					cbID := uint16(len(f.nodes))
 					f.nodes = append(f.nodes, irNode{
 						op: irHostConstBase, typ: mtI64, arg0: railIRNoVal, arg1: railIRNoVal, imm32: off,
@@ -599,6 +611,113 @@ func (f *irFunc) runLICM(guardMode bool) {
 					}
 				}
 			}
+		}
+	}
+
+	// Intra-block host-base materialization for interleaved non-invariant pointers
+	// (e.g. two induction pointers p, q accessed with offset > 0 in the same loop block).
+	// When accesses to addrV are separated by another pointer or an X16-clobbering op,
+	// emitter's single-entry X16 cache thrashes; promoting X26+UXTW(addrV) to an SSA
+	// irHostBase node keeps both host pointers live in GP registers for the block.
+	if guardMode {
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			if b.loopDepth == 0 || len(b.nodes) < 3 {
+				continue
+			}
+			type ptrTrack struct {
+				firstIdx    int
+				uses        int
+				interleaved bool
+			}
+			var tracked map[uint16]*ptrTrack
+			curX16 := railIRNoVal
+			for idx, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 && !f.nodes[nd.arg0].op.isConst() {
+					sz := uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask))
+					if nd.imm32%sz == 0 && nd.imm32/sz <= 4095 {
+						if tracked == nil {
+							tracked = make(map[uint16]*ptrTrack, 4)
+						}
+						pt := tracked[nd.arg0]
+						if pt == nil {
+							tracked[nd.arg0] = &ptrTrack{firstIdx: idx, uses: 1}
+						} else {
+							pt.uses++
+							if curX16 != nd.arg0 {
+								pt.interleaved = true
+							}
+						}
+						curX16 = nd.arg0
+						continue
+					}
+				}
+				// Ops that clobber X16 in the emitter break contiguity.
+				switch nd.op {
+				case irCall, irCallIndirect, irGlobalGet, irGlobalSet,
+					irI32DivS, irI32DivU, irI32RemS, irI32RemU,
+					irI64DivS, irI64DivU, irI64RemS, irI64RemU:
+					curX16 = railIRNoVal
+				}
+			}
+			if len(tracked) == 0 {
+				continue
+			}
+			// Pick up to 3 interleaved pointers in deterministic block order.
+			type promoteCand struct {
+				addrV    uint16
+				firstIdx int
+				hbID     uint16
+			}
+			var cands []promoteCand
+			for idx, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemFlagMask != 0 || nd.imm32 == 0 {
+					continue
+				}
+				pt := tracked[nd.arg0]
+				if pt != nil && pt.firstIdx == idx && pt.uses >= 2 && pt.interleaved {
+					if len(cands) < 3 && len(f.nodes) < railIRMaxNodes-1 {
+						hbID := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irHostBase, typ: mtI64, arg0: nd.arg0, arg1: railIRNoVal,
+							block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						cands = append(cands, promoteCand{addrV: nd.arg0, firstIdx: idx, hbID: hbID})
+					}
+				}
+			}
+			if len(cands) == 0 {
+				continue
+			}
+			candMap := make(map[uint16]uint16, len(cands))
+			for _, c := range cands {
+				candMap[c.addrV] = c.hbID
+			}
+			newNodes := make([]uint16, 0, len(b.nodes)+len(cands))
+			ci := 0
+			for idx, nid := range b.nodes {
+				if ci < len(cands) && cands[ci].firstIdx == idx {
+					newNodes = append(newNodes, cands[ci].hbID)
+					ci++
+				}
+				nd := &f.nodes[nid]
+				if !nd.dead && (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 {
+					if hbID, ok := candMap[nd.arg0]; ok {
+						sz := uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask))
+						if nd.imm32%sz == 0 && nd.imm32/sz <= 4095 {
+							nd.arg0 = hbID
+							nd.sub |= irMemHostBaseFlag
+						}
+					}
+				}
+				newNodes = append(newNodes, nid)
+			}
+			b.nodes = newNodes
 		}
 	}
 }
@@ -1417,6 +1536,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		if nd.op.isConst() {
 			// Constants are slightly cheaper to rematerialize than spilling a mutable value.
 			w = (w + 1) / 2
+		} else if nd.op == irHostBase || nd.op == irHostConstBase {
+			// Hoisted host bases are cheap 1-2 op rematerializations; never evict hotter values.
+			w = (w + 3) / 4
 		}
 		if w == 0 {
 			w = 1
@@ -1645,7 +1767,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			// in a caller-saved reg and saving/restoring only around crossed calls is
 			// cheaper than spilling iv to [SP] on every use!
 			allowCallerSave := false
-			if pick == regNone && iv.crossCall && !iv.isConst {
+			ivOp := f.nodes[iv.val].op
+			if pick == regNone && iv.crossCall && !iv.isConst && ivOp != irHostBase && ivOp != irHostConstBase {
 				var callSaveCost uint64
 				for _, cs := range f.callSites {
 					if cs.pos > iv.start && cs.pos < iv.end {
@@ -1700,6 +1823,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				if vIV.isConst {
 					// Evicted constant falls back to zero-spill-slot rematerialization!
 					f.nodes[vItem.val].remat = true
+				} else if vNd := &f.nodes[vItem.val]; vNd.op == irHostConstBase || (vNd.op == irHostBase && ivEnd[vNd.arg0] >= vIV.end) {
+					// RematClosed irHostConstBase or RematDependent irHostBase whose input
+					// already outlives it: demote with zero spill slot!
+					vNd.remat = true
 				} else if isFloat {
 					fpSpills = append(fpSpills, shared.HomeHull{HomeID: uint16(len(fpSpillVals)), StartInst: uint32(vIV.start), EndInst: uint32(vIV.end + 1), Width: 8})
 					fpSpillVals = append(fpSpillVals, vItem.val)
@@ -1712,10 +1839,12 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				continue
 			}
 
-			// Spill current interval (or rematerialize if constant).
+			// Spill current interval (or rematerialize if constant / demotable host base).
 			f.nodes[iv.val].physReg = regNone
 			if iv.isConst {
 				f.nodes[iv.val].remat = true
+			} else if nd := &f.nodes[iv.val]; nd.op == irHostConstBase || (nd.op == irHostBase && ivEnd[nd.arg0] >= iv.end) {
+				nd.remat = true
 			} else if isFloat {
 				fpSpills = append(fpSpills, shared.HomeHull{HomeID: uint16(len(fpSpillVals)), StartInst: uint32(iv.start), EndInst: uint32(iv.end + 1), Width: 8})
 				fpSpillVals = append(fpSpillVals, iv.val)
@@ -1728,6 +1857,33 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 
 	allocateBank(false, gpCallerRegs, csGP)
 	allocateBank(true, fpCallerRegs, csFP)
+
+	// Demote any spilled irHostBase / irHostConstBase that was marked remat back to
+	// normal emitMemBase so it emits zero spill-slot loads/stores.
+	hasDemotedHostBase := false
+	for i := range f.nodes {
+		nd := &f.nodes[i]
+		if !nd.dead && nd.remat && (nd.op == irHostBase || nd.op == irHostConstBase) {
+			nd.dead = true
+			hasDemotedHostBase = true
+		}
+	}
+	if hasDemotedHostBase {
+		for i := range f.nodes {
+			nd := &f.nodes[i]
+			if nd.dead || (nd.op != irLoad && nd.op != irStore) {
+				continue
+			}
+			if nd.sub&irMemHostBaseFlag != 0 && f.nodes[nd.arg0].dead {
+				nd.arg0 = f.nodes[nd.arg0].arg0
+				nd.sub &^= irMemHostBaseFlag
+			}
+			if nd.sub&irMemConstBaseFlag != 0 && f.nodes[nd.arg2].dead {
+				nd.arg2 = railIRNoVal
+				nd.sub &^= irMemConstBaseFlag
+			}
+		}
+	}
 
 	// Record live caller-saved registers that must be saved/restored around each call site.
 	if len(f.callSites) > 0 {
