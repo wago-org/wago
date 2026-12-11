@@ -480,10 +480,52 @@ func (e *irEmitter) computeUsesAndFusions() {
 			}
 			prevEmit = nid
 		}
-		if b.term == irTermBranch && b.termCond != railIRNoVal && prevEmit == b.termCond && !e.fused[prevEmit] {
+		if b.term == irTermBranch && b.termCond != railIRNoVal && !e.fused[b.termCond] {
 			cnd := &e.ir.nodes[b.termCond]
 			if cnd.op.isCompare() && !cnd.op.isFloatCompare() && cnd.block == bid && e.useCount[b.termCond] == 1 {
-				e.fused[b.termCond] = true
+				if prevEmit == b.termCond {
+					e.fused[b.termCond] = true
+				} else {
+					cndIdx := -1
+					for idx := len(b.nodes) - 1; idx >= 0; idx-- {
+						if b.nodes[idx] == b.termCond {
+							cndIdx = idx
+							break
+						}
+					}
+					if cndIdx >= 0 {
+						clobbersArg := func(m *irNode, av uint16) bool {
+							if av == railIRNoVal || e.ir.nodes[av].op.isConst() {
+								return false
+							}
+							an := &e.ir.nodes[av]
+							if m.op == irCall || m.op == irCallIndirect {
+								return true
+							}
+							if !m.op.hasResult() {
+								return false
+							}
+							if an.physReg != regNone {
+								return m.physReg == an.physReg && m.typ.isFloat() == an.typ.isFloat()
+							}
+							return an.homeSlot >= 0 && m.homeSlot == an.homeSlot && m.typ.isFloat() == an.typ.isFloat()
+						}
+						safe := true
+						for idx := cndIdx + 1; idx < len(b.nodes); idx++ {
+							mn := &e.ir.nodes[b.nodes[idx]]
+							if mn.dead || (mn.op.isConst() && mn.remat) || mn.op == irParam || mn.op == irPhi || mn.op == irNop || e.fused[b.nodes[idx]] {
+								continue
+							}
+							if clobbersArg(mn, cnd.arg0) || (cnd.op != irI32Eqz && cnd.op != irI64Eqz && clobbersArg(mn, cnd.arg1)) {
+								safe = false
+								break
+							}
+						}
+						if safe {
+							e.fused[b.termCond] = true
+						}
+					}
+				}
 			}
 		}
 	}
