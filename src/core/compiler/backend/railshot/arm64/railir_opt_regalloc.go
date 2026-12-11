@@ -3024,10 +3024,51 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			lastRealUse[v] = pos
 		}
 	}
+	// Compute exact natural-loop effective depth (effDepth[bid]): blocks inside
+	// a loop that can only reach return/trap/outer-exit without ever reaching a
+	// backedge execute at most once per outer iteration, so they get effDepth=0
+	// (or their enclosing loop's depth) instead of inflating cold error values.
+	effDepth := make([]uint8, nBlocks)
+	if f.hasAnyLoop {
+		var stack []uint16
+		for _, hdrID := range f.rpo {
+			hdr := &f.blocks[hdrID]
+			if !hdr.isLoopHdr {
+				continue
+			}
+			d := hdr.loopDepth
+			hdrRPO := rpoIdx[hdrID]
+			stack = stack[:0]
+			for _, p := range hdr.preds {
+				if rpoIdx[p] >= hdrRPO && f.blocks[p].loopDepth >= d {
+					if effDepth[p] < d {
+						effDepth[p] = d
+						stack = append(stack, p)
+					}
+				}
+			}
+			if len(stack) > 0 && effDepth[hdrID] < d {
+				effDepth[hdrID] = d
+			}
+			for len(stack) > 0 {
+				cur := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if cur == hdrID {
+					continue
+				}
+				for _, p := range f.blocks[cur].preds {
+					if rpoIdx[p] >= hdrRPO && f.blocks[p].loopDepth >= d && effDepth[p] < d {
+						effDepth[p] = d
+						stack = append(stack, p)
+					}
+				}
+			}
+		}
+	}
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
-		w := depthWeight(b.loopDepth)
-		if b.isLoopHdr {
+		w := depthWeight(effDepth[bid])
+		if b.isLoopHdr && effDepth[bid] > 0 {
 			// Loop headers execute on every iteration, whereas individual if/else
 			// and br_table arms inside the loop execute on only a fraction.
 			w *= 4
@@ -3039,7 +3080,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				for i := uint16(0); i < p.inCount; i++ {
 					inp := f.phiInputs[p.inStart+uint32(i)]
 					if inp.pred != railIRNoBlock && rpoIdx[inp.pred] >= 0 {
-						addW(inp.val, depthWeight(f.blocks[inp.pred].loopDepth))
+						addW(inp.val, depthWeight(effDepth[inp.pred]))
 						noteUse(inp.val, f.blocks[inp.pred].endPos)
 					}
 				}
