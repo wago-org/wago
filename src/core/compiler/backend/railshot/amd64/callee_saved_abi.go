@@ -39,7 +39,7 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 	hasModuleEH := false
 	hasModuleSIMD := false
 	for i := range allHints {
-		if allHints[i].flags.has(hintHasTailCall) || allHints[i].hasUnsupportedDynamicCall() {
+		if allHints[i].hasUnsupportedDynamicCall() {
 			return 0, 0
 		}
 		if allHints[i].flags.has(hintModuleEH) {

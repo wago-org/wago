@@ -2077,7 +2077,7 @@ func tryCompileRailIR(
 
 	ir.computeRPO()
 	// Defer compact call-free innermost loops to Level 1's SIMD vectorizers/unrollers.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall {
+	if !forceAll && ir.hasAnyLoop {
 		rpoIdx := make([]int, len(ir.blocks))
 		for i := range rpoIdx {
 			rpoIdx[i] = -1
@@ -2099,8 +2099,8 @@ func tryCompileRailIR(
 			if hdr.loopEndBlk != railIRNoBlock && rpoIdx[hdr.loopEndBlk] > endRPO {
 				endRPO = rpoIdx[hdr.loopEndBlk]
 			}
-			loopBlks, loopNodes := 0, 0
-			hasNested := false
+			loopBlks, loopNodes, loopFPOps := 0, 0, 0
+			hasNested, loopHasCall := false, false
 			for j := ri; j <= endRPO; j++ {
 				b := &ir.blocks[ir.rpo[j]]
 				if b.loopDepth < hdr.loopDepth {
@@ -2112,8 +2112,18 @@ func tryCompileRailIR(
 				}
 				loopBlks++
 				loopNodes += len(b.nodes)
+				for _, nid := range b.nodes {
+					op := ir.nodes[nid].op
+					if op == irCall || op == irCallIndirect {
+						loopHasCall = true
+					} else if op >= irF32Add && op <= irF64Sqrt {
+						loopFPOps++
+					}
+				}
 			}
-			if !hasNested && loopBlks <= 6 && loopNodes <= 256 {
+			// Keep call-free FP loops (AVX2 float_dot/vector_map/pure_lane auto-vectorizers)
+			// and compact call-free loops on Level 1 where AVX2/SSE2 templates shine.
+			if !hasNested && !loopHasCall && ((loopFPOps >= 2 && loopBlks <= 8) || (!ir.hasAnyCall && loopBlks <= 6 && loopNodes <= 256)) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
