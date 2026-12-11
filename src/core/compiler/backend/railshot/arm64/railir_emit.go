@@ -72,6 +72,17 @@ type irColdEdgeStub struct {
 	branch int
 }
 
+type irTruncStub struct {
+	br1       int
+	br2       int // -1 if unused
+	resumeOff int
+	xReg      Reg
+	srcF64    bool
+	checkMax  bool
+	minBits   uint64
+	maxBits   uint64
+}
+
 type irTablePatch struct {
 	tableOff int
 	entryIdx int
@@ -89,6 +100,7 @@ type irEmitter struct {
 	fused         []bool
 	branchPatches []irBranchPatch
 	coldStubs     []irColdEdgeStub
+	truncStubs    []irTruncStub
 	tablePatches  []irTablePatch
 	modGlobalReg  map[uint32]Reg
 	x16BaseVal    uint16 // ValueID whose X26+UXTW(val) is currently cached in X16
@@ -1474,6 +1486,38 @@ func (e *irEmitter) emitNode(nid uint16) {
 		signed := nd.op == irI32TruncF32S || nd.op == irI32TruncF64S || nd.op == irI64TruncF32S || nd.op == irI64TruncF64S
 		x := e.loadFP(nd.arg0, 0)
 		minBits, maxBits := truncLimitBits(signed, srcF64, dstWide)
+		if signed {
+			// Fast path: FCVTZS first, then 2 flag checks (CMN #1 + TST #0x7F..FF).
+			// Eliminates 2 FP constant loads, 2 FMOVs, and 2 FCMPs on the hot path!
+			d := e.destGP(nd, X0)
+			a.Fcvtzs(d, x, srcF64, dstWide)
+			if dstWide {
+				a.CmnImm64(d, 1)
+			} else {
+				a.CmnImm32(d, 1)
+			}
+			checkMax := srcF64 && !dstWide // 0x7FFFFFFF is representable in f64
+			brMax := -1
+			if checkMax {
+				brMax = a.Bcond(a64.CondVS)
+			} else {
+				e.f.trapIf(a64.CondVS, trapTruncOverflow)
+			}
+			if dstWide {
+				a.TstImm64(d, 0x7FFFFFFFFFFFFFFF)
+			} else {
+				a.TstImm32(d, 0x7FFFFFFF)
+			}
+			brZeroOrMin := a.Bcond(a64.CondEQ)
+			resumeOff := a.Len()
+			e.truncStubs = append(e.truncStubs, irTruncStub{
+				br1: brZeroOrMin, br2: brMax, resumeOff: resumeOff,
+				xReg: x, srcF64: srcF64, checkMax: checkMax,
+				minBits: minBits, maxBits: maxBits,
+			})
+			e.commitGP(nd, d)
+			return
+		}
 		e.loadImmFP(31, minBits, srcF64)
 		a.Fcmp(x, 31, srcF64)
 		e.f.trapIf(a64.CondLE, trapTruncOverflow)
@@ -1481,11 +1525,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 		a.Fcmp(x, 31, srcF64)
 		e.f.trapIf(a64.CondGE, trapTruncOverflow)
 		d := e.destGP(nd, X0)
-		if signed {
-			a.Fcvtzs(d, x, srcF64, dstWide)
-		} else {
-			a.Fcvtzu(d, x, srcF64, dstWide)
-		}
+		a.Fcvtzu(d, x, srcF64, dstWide)
 		e.commitGP(nd, d)
 
 	case irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
@@ -3185,6 +3225,30 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		st.off = a.Len()
 		e.emitEdgeMoves(st.pred, st.succ)
 		st.branch = a.Branch()
+	}
+
+	// 6b. Cold out-of-line NaN / min-int / max-int checks for signed FCVTZS fast paths.
+	for i := range e.truncStubs {
+		ts := &e.truncStubs[i]
+		stubOff := a.Len()
+		if !a.PatchBranch19(ts.br1, stubOff) {
+			return 0, errRailIRFallback
+		}
+		if ts.br2 >= 0 && !a.PatchBranch19(ts.br2, stubOff) {
+			return 0, errRailIRFallback
+		}
+		e.loadImmFP(31, ts.minBits, ts.srcF64)
+		a.Fcmp(ts.xReg, 31, ts.srcF64)
+		e.f.trapIf(a64.CondLE, trapTruncOverflow)
+		if ts.checkMax {
+			e.loadImmFP(31, ts.maxBits, ts.srcF64)
+			a.Fcmp(ts.xReg, 31, ts.srcF64)
+			e.f.trapIf(a64.CondGE, trapTruncOverflow)
+		}
+		retBr := a.Branch()
+		if !a.PatchBranch26(retBr, ts.resumeOff) {
+			return 0, errRailIRFallback
+		}
 	}
 
 	// 7. Patch all branches and br_table entries.
