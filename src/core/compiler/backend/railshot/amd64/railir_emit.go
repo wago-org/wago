@@ -2116,7 +2116,7 @@ func tryCompileRailIR(
 					op := ir.nodes[nid].op
 					if op == irCall || op == irCallIndirect {
 						loopHasCall = true
-					} else if op >= irF32Add && op <= irF64Sqrt {
+					} else if op >= irF32Abs && op <= irF64Copysign {
 						loopFPOps++
 					}
 				}
