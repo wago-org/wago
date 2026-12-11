@@ -563,6 +563,8 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		} else {
 			a.AluRI(7, r0, int32(bNd.imm64), true)
 		}
+	} else if bNd.physReg == regNone && !bNd.op.isConst() {
+		a.AluRM(0x3B, r0, RSP, e.spillOff(bNd.homeSlot), w)
 	} else {
 		r1 := e.loadGP(nd.arg1, RDX)
 		if w {
@@ -662,6 +664,32 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
+		// Fold spilled [RSP + off] operand directly into ADD reg, [RSP + off].
+		if bNd.physReg == regNone && !bNd.op.isConst() {
+			r0 := e.loadGP(nd.arg0, RAX)
+			if d != r0 {
+				if w {
+					a.MovReg64(d, r0)
+				} else {
+					a.MovRegReg32(d, r0)
+				}
+			}
+			a.AluRM(0x03, d, RSP, e.spillOff(bNd.homeSlot), w)
+			e.commitGP(nd, d)
+			return
+		}
+		if aNd.physReg == regNone && !aNd.op.isConst() && bNd.physReg != regNone {
+			if d != bNd.physReg {
+				if w {
+					a.MovReg64(d, bNd.physReg)
+				} else {
+					a.MovRegReg32(d, bNd.physReg)
+				}
+			}
+			a.AluRM(0x03, d, RSP, e.spillOff(aNd.homeSlot), w)
+			e.commitGP(nd, d)
+			return
+		}
 		r0 := e.loadGP(nd.arg0, RAX)
 		r1 := e.loadGP(nd.arg1, RDX)
 		if d != r0 && d != r1 && aNd.physReg != regNone && bNd.physReg != regNone {
@@ -702,6 +730,19 @@ func (e *irEmitter) emitNode(nid uint16) {
 					a.MovRegReg32(d, r0)
 				}
 			}
+			e.commitGP(nd, d)
+			return
+		}
+		if bNd.physReg == regNone && !bNd.op.isConst() {
+			r0 := e.loadGP(nd.arg0, RAX)
+			if d != r0 {
+				if w {
+					a.MovReg64(d, r0)
+				} else {
+					a.MovRegReg32(d, r0)
+				}
+			}
+			a.AluRM(0x2B, d, RSP, e.spillOff(bNd.homeSlot), w)
 			e.commitGP(nd, d)
 			return
 		}
@@ -752,6 +793,32 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
+		aNd := &e.ir.nodes[nd.arg0]
+		if bNd.physReg == regNone && !bNd.op.isConst() {
+			r0 := e.loadGP(nd.arg0, RAX)
+			if d != r0 {
+				if w {
+					a.MovReg64(d, r0)
+				} else {
+					a.MovRegReg32(d, r0)
+				}
+			}
+			a.ImulRM(d, RSP, e.spillOff(bNd.homeSlot), w)
+			e.commitGP(nd, d)
+			return
+		}
+		if aNd.physReg == regNone && !aNd.op.isConst() && bNd.physReg != regNone {
+			if d != bNd.physReg {
+				if w {
+					a.MovReg64(d, bNd.physReg)
+				} else {
+					a.MovRegReg32(d, bNd.physReg)
+				}
+			}
+			a.ImulRM(d, RSP, e.spillOff(aNd.homeSlot), w)
+			e.commitGP(nd, d)
+			return
+		}
 		r0 := e.loadGP(nd.arg0, RAX)
 		r1 := e.loadGP(nd.arg1, RDX)
 		if d == r0 {
@@ -770,16 +837,17 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 	case irI32And, irI64And, irI32Or, irI64Or, irI32Xor, irI64Xor:
 		w := nd.op == irI64And || nd.op == irI64Or || nd.op == irI64Xor
-		var rrOp, riDigit byte
+		var rrOp, rmOp, riDigit byte
 		switch nd.op {
 		case irI32And, irI64And:
-			rrOp, riDigit = 0x21, 4
+			rrOp, rmOp, riDigit = 0x21, 0x23, 4
 		case irI32Or, irI64Or:
-			rrOp, riDigit = 0x09, 1
+			rrOp, rmOp, riDigit = 0x09, 0x0B, 1
 		default:
-			rrOp, riDigit = 0x31, 6
+			rrOp, rmOp, riDigit = 0x31, 0x33, 6
 		}
 		d := e.destGP(nd, RAX)
+		aNd := &e.ir.nodes[nd.arg0]
 		bNd := &e.ir.nodes[nd.arg1]
 		if (bNd.op == irConstI32 && !w) || (bNd.op == irConstI64 && w && int64(bNd.imm64) >= -0x8000_0000 && int64(bNd.imm64) <= 0x7FFF_FFFF) {
 			r0 := e.loadGP(nd.arg0, RAX)
@@ -791,6 +859,31 @@ func (e *irEmitter) emitNode(nid uint16) {
 				}
 			}
 			a.AluRI(riDigit, d, int32(bNd.imm64), w)
+			e.commitGP(nd, d)
+			return
+		}
+		if bNd.physReg == regNone && !bNd.op.isConst() {
+			r0 := e.loadGP(nd.arg0, RAX)
+			if d != r0 {
+				if w {
+					a.MovReg64(d, r0)
+				} else {
+					a.MovRegReg32(d, r0)
+				}
+			}
+			a.AluRM(rmOp, d, RSP, e.spillOff(bNd.homeSlot), w)
+			e.commitGP(nd, d)
+			return
+		}
+		if aNd.physReg == regNone && !aNd.op.isConst() && bNd.physReg != regNone {
+			if d != bNd.physReg {
+				if w {
+					a.MovReg64(d, bNd.physReg)
+				} else {
+					a.MovRegReg32(d, bNd.physReg)
+				}
+			}
+			a.AluRM(rmOp, d, RSP, e.spillOff(aNd.homeSlot), w)
 			e.commitGP(nd, d)
 			return
 		}
@@ -1824,11 +1917,8 @@ func (e *irEmitter) emitMemAddr(addrVal uint16, offset uint32, size int) (base R
 		return RBX, RAX, 0, true
 	}
 	rA := e.loadGP(addrVal, RAX)
-	// Incoming parameters from Level-1 callers may have dirty upper 32 bits.
-	if aNd.op == irParam || aNd.op == irPhi {
-		a.MovRegReg32(RAX, rA)
-		rA = RAX
-	}
+	// All mtI32 values inside RailIR are guaranteed zero-extended (mtI32 irParams
+	// are canonicalized once in the prologue), so rA can be indexed directly.
 	if offset <= 0x7FFF_FFFF {
 		return RBX, rA, int32(offset), true
 	}
@@ -1892,6 +1982,13 @@ func (e *irEmitter) emitStore(nd *irNode) {
 		return
 	}
 	base, idx, disp, hasIdx := e.emitMemAddr(nd.arg0, nd.imm32, size)
+	if hasIdx {
+		vNd := &e.ir.nodes[nd.arg1]
+		if (vNd.op == irConstI32 && size <= 4) || (vNd.op == irConstI64 && (size < 8 || (int64(vNd.imm64) >= -0x8000_0000 && int64(vNd.imm64) <= 0x7FFF_FFFF))) {
+			a.StoreImmIdx(base, idx, disp, int32(vNd.imm64), size)
+			return
+		}
+	}
 	// Preserve idx in RAX if emitMemAddr returned RAX, load value into RCX if spilled.
 	valScratch := RCX
 	if hasIdx && idx == RCX {
@@ -2349,6 +2446,14 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	}
 	e.emitParallelMoves(pFP, true, 0)
 	e.emitParallelMoves(pGP, false, RAX)
+	// Canonicalize live mtI32 parameter registers once at entry so every mtI32
+	// value (including loop Phis) is guaranteed zero-extended for SIB addressing.
+	for i := 0; i < ir.nParams; i++ {
+		nd := &ir.nodes[i]
+		if !nd.dead && nd.op == irParam && nd.typ == mtI32 && nd.physReg != regNone {
+			a.MovRegReg32(nd.physReg, nd.physReg)
+		}
+	}
 
 	f.emitStackFenceCheck(RBX, RAX)
 	f.entryTrapEnd = a.Len()
