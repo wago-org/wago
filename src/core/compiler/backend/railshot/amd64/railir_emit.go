@@ -421,6 +421,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 	n := len(e.ir.nodes)
 	e.useCount = make([]uint16, n)
 	e.fused = make([]bool, n)
+	copy(e.fused, e.ir.fused)
 	inc := func(v uint16) {
 		if v != railIRNoVal && int(v) < n {
 			e.useCount[v]++
@@ -469,15 +470,18 @@ func (e *irEmitter) computeUsesAndFusions() {
 		prevEmit := railIRNoVal
 		for _, nid := range b.nodes {
 			nd := &e.ir.nodes[nid]
-			if nd.dead || (nd.op.isConst() && nd.remat) || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
+			if nd.dead || (nd.op.isConst() && nd.remat) || nd.op == irParam || nd.op == irPhi || nd.op == irNop || e.fused[nid] {
 				continue
 			}
-			if prevEmit != railIRNoVal && nd.op == irSelect && prevEmit == nd.arg2 && e.useCount[prevEmit] == 1 {
+			hasFusedArg := nd.op != irCall && nd.op != irCallIndirect &&
+				((nd.arg0 != railIRNoVal && int(nd.arg0) < n && e.fused[nd.arg0]) ||
+					(nd.arg1 != railIRNoVal && int(nd.arg1) < n && e.fused[nd.arg1]))
+			if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.op == irSelect && prevEmit == nd.arg2 && e.useCount[prevEmit] == 1 {
 				pn := &e.ir.nodes[prevEmit]
 				if pn.op.isCompare() && !pn.op.isFloatCompare() {
 					e.fused[prevEmit] = true
 				}
-			} else if prevEmit != railIRNoVal && (nd.op == irI32Add || nd.op == irI64Add) && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
+			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && (nd.op == irI32Add || nd.op == irI64Add) && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
 				pn := &e.ir.nodes[prevEmit]
 				wantShl := irI32Shl
 				mask := uint64(31)
@@ -1354,7 +1358,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 		if e.fused[nd.arg2] {
 			cc = e.emitIntCompareToFlags(nd.arg2)
 		} else {
-			rc := e.loadGP(nd.arg2, RCX)
+			rc := e.loadGP(nd.arg2, RAX)
 			a.TestSelf(rc, false)
 			cc = condNE
 		}
@@ -2817,7 +2821,7 @@ func tryCompileRailIR(
 					}
 				case irI32DivS, irI32DivU, irI32RemS, irI32RemU,
 					irI64DivS, irI64DivU, irI64RemS, irI64RemU,
-					irMemCopy, irMemFill, irCallIndirect, irSelect, irF64Copysign,
+					irMemCopy, irMemFill, irCallIndirect, irF64Copysign,
 					irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
 					irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
 					irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
@@ -2854,6 +2858,7 @@ func tryCompileRailIR(
 		csABI = csGP != 0
 		clobbers = sc.calleeClobbers
 	}
+	ir.markPreRegAllocFusions()
 	if err := ir.runRegAlloc(csGP, csFP, excludeGP, clobbers, csABI); err != nil {
 		return nil, nil, 0, err
 	}
@@ -2887,7 +2892,7 @@ func tryCompileRailIR(
 				}
 				for _, nid := range b.nodes {
 					nd := &ir.nodes[nid]
-					if !nd.dead && !nd.op.isConst() && nd.op.hasResult() && nd.physReg == regNone {
+					if !nd.dead && !nd.op.isConst() && nd.op.hasResult() && nd.physReg == regNone && !(int(nid) < len(ir.fused) && ir.fused[nid]) {
 						blkSpills++
 					}
 				}

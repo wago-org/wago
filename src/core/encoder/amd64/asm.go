@@ -1356,8 +1356,8 @@ func (a *Asm) sibAddrScaled(reg, base, index Reg, scale byte, disp int32) {
 	mod := addrMode(base, disp)
 	a.recordAddress(base, mod)
 	a.emit(
-		mod|((byte(reg)&7)<<3)|0x04,                        // ModRM rm=100 (SIB)
-		((scale&3)<<6)|((byte(index)&7)<<3)|byte(base&7),   // SIB scale index base
+		mod|((byte(reg)&7)<<3)|0x04,                      // ModRM rm=100 (SIB)
+		((scale&3)<<6)|((byte(index)&7)<<3)|byte(base&7), // SIB scale index base
 	)
 	a.emitDisp(mod, disp)
 }
