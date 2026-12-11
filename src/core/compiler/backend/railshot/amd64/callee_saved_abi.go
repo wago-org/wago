@@ -25,7 +25,7 @@ const (
 	calleeSavedGPGuardMask regMask = calleeSavedGPBaseMask | 1<<R15
 )
 
-var calleeSavedABIEnabled = os.Getenv("WAGO_AMD64_CALLEE_SAVED_ABI") == "1"
+var calleeSavedABIEnabled = os.Getenv("WAGO_AMD64_CALLEE_SAVED_ABI") != "0"
 
 func moduleCalleeSavedGPMask(m *wasm.Module, opts CompileOptions, policy CodegenPolicy, allHints []funcHints, modGlobals []moduleGlobalPin, guardMode bool) regMask {
 	if !calleeSavedABIEnabled || profileEnabled || len(opts.CustomInstructions) != 0 || opts.Interruptible || policy.CompactNative {
@@ -53,8 +53,7 @@ func moduleCalleeSavedGPMask(m *wasm.Module, opts CompileOptions, policy Codegen
 		gp = gp.remove(RBP)
 	}
 	if opts.GCFrameRoots != nil || opts.GCStructHelpers || opts.GCArrayHelpers || opts.GCV6ABI {
-		// WasmGC reserves R12 (cage base), R13 (MutatorCtx), and R14 (Go g).
-		gp = gp &^ (1<<R12 | 1<<R13 | 1<<R14)
+		return 0
 	}
 	for _, mg := range modGlobals {
 		gp = gp.remove(mg.reg)
