@@ -76,6 +76,58 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 	return gp, fp
 }
 
+// buildAMD64CalleeClobbers builds deterministic read-only clobber summaries for
+// pure integer leaf functions (which are guaranteed to clobber zero XMM registers).
+func buildAMD64CalleeClobbers(m *wasm.Module, allHints []funcHints) []irCalleeClobber {
+	n := len(m.Code)
+	if n == 0 {
+		return nil
+	}
+	var out []irCalleeClobber
+	const allCallerGP = regMask(1<<RAX | 1<<RCX | 1<<RDX | 1<<RSI | 1<<RDI | 1<<RBP | 1<<R8 | 1<<R9 | 1<<R10 | 1<<R11)
+	for i := 0; i < n; i++ {
+		h := allHints[i]
+		if h.flags.has(hintHasCall|hintModuleEH|hintHasSIMD|hintUsesBulkMem|hintHasFloatConst|hintHasLoop|hintHasTailCall) || h.hasNonDirectCall() || h.hasUnsupportedDynamicCall() {
+			continue
+		}
+		ft, ok := m.LocalFuncType(i)
+		if !ok {
+			continue
+		}
+		intOnly := true
+		for _, pt := range ft.Params {
+			if pt != wasm.I32 && pt != wasm.I64 {
+				intOnly = false
+				break
+			}
+		}
+		if intOnly {
+			for _, rt := range ft.Results {
+				if rt != wasm.I32 && rt != wasm.I64 {
+					intOnly = false
+					break
+				}
+			}
+		}
+		if intOnly {
+			for _, lr := range m.Code[i].Locals.Runs {
+				if lr.Type != wasm.I32 && lr.Type != wasm.I64 {
+					intOnly = false
+					break
+				}
+			}
+		}
+		if !intOnly {
+			continue
+		}
+		if out == nil {
+			out = make([]irCalleeClobber, n)
+		}
+		out[i] = irCalleeClobber{gp: allCallerGP, fp: 0, valid: true}
+	}
+	return out
+}
+
 func (f *fn) isCalleeSavedLocalIndex(x int) bool {
 	if !f.calleeSavedABI || x < 0 || x >= len(f.locals) {
 		return false

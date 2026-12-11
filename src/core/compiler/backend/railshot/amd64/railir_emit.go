@@ -2152,12 +2152,14 @@ func tryCompileRailIR(
 
 	var csGP, csFP regMask
 	var csABI bool
+	var clobbers []irCalleeClobber
 	if sc != nil {
 		csGP = sc.calleeSavedGP
 		csFP = sc.calleeSavedFP
 		csABI = csGP != 0
+		clobbers = sc.calleeClobbers
 	}
-	if err := ir.runRegAlloc(csGP, csFP, excludeGP, nil, csABI); err != nil {
+	if err := ir.runRegAlloc(csGP, csFP, excludeGP, clobbers, csABI); err != nil {
 		return nil, nil, 0, err
 	}
 

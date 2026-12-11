@@ -223,6 +223,15 @@ func (f *irFunc) runDCE() {
 			continue
 		}
 		switch nd.op {
+		case irConstI32:
+			// Multi-word 32-bit constant (needs MOVZ + MOVK) used >= 2 times in a loop:
+			// hoist & allocate (falls back to zero-spill remat if evicted!).
+			if constInLoop[i] && constUses[i] >= 2 {
+				v := uint32(nd.imm64)
+				if v > 0xFFFF && ^v > 0xFFFF && (v&(v+1)) != 0 && (v&(v-1)) != 0 {
+					nd.remat = false
+				}
+			}
 		case irConstI64:
 			// Multi-word 64-bit constant (needs >= 2 MOVZ/MOVK insns): hoist & allocate,
 			// EXCEPT 0xFFFFFFFF / single-bit / contiguous bitmasks which fold into AND/ORR/EOR imm!

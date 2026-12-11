@@ -922,6 +922,7 @@ type scratch struct {
 	v6GCABI               bool   // cached WAGO_GC_PROFILE != "" per module compile
 	calleeSavedGP         regMask
 	calleeSavedFP         regMask
+	calleeClobbers        []irCalleeClobber
 	guardVectorCache      bool
 	controlCap            int        // target control frames, reserved with the first fallback
 	asm                   *amd64.Asm // the x86-64 encoder byte buffer
@@ -2182,6 +2183,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints)
 		sc.v6GCABI = opts.GCV6ABI
 		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
+		sc.calleeClobbers = buildAMD64CalleeClobbers(m, allHints)
 		sc.amd64Features = opts.AMD64Features
 		sc.guardVectorCache = guardVectorCache
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
@@ -2458,6 +2460,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints)
 	v6GCABI := opts.GCV6ABI
 	calleeSavedGP, calleeSavedFP := moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
+	calleeClobbers := buildAMD64CalleeClobbers(m, allHints)
 	var pressureBytes atomic.Int64
 	var pressureOnce sync.Once
 	for i := range states {
@@ -2467,6 +2470,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.v6GCABI = v6GCABI
 		states[i].scratch.calleeSavedGP = calleeSavedGP
 		states[i].scratch.calleeSavedFP = calleeSavedFP
+		states[i].scratch.calleeClobbers = calleeClobbers
 		if regallocCheckEnabled {
 			shared.PrepareSourceWorker(&states[i].scratch.scalar, i, workers)
 		}
