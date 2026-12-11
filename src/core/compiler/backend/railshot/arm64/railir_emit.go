@@ -110,8 +110,9 @@ type irEmitter struct {
 	jumpTables     []irJumpTable
 	tablePatches   []irTablePatch
 	modGlobalReg   map[uint32]Reg
-	x16BaseVal     uint16 // ValueID whose X26+UXTW(val) is currently cached in X16
+	x16BaseVal     uint16 // ValueID whose X26+UXTW(val)+x16BasePage is currently cached in X16
 	x16BaseReg     Reg    // physical reg holding x16BaseVal
+	x16BasePage    uint32 // 4 KiB-aligned page offset added to X16 (0 if none)
 	x16HostBaseVal uint16 // ValueID of spilled/remat irHostBase/irHostConstBase cached in X16
 	x16PageValid   bool   // X16 holds X26 + x16Page (4 KiB aligned)
 	x16Page        uint64
@@ -135,6 +136,7 @@ func (e *irEmitter) clobberScratchFP() {
 func (e *irEmitter) clobberX16() {
 	e.x16BaseVal = railIRNoVal
 	e.x16BaseReg = regNone
+	e.x16BasePage = 0
 	e.x16HostBaseVal = railIRNoVal
 	e.x16PageValid = false
 	e.x16GlobalValid = false
@@ -2733,11 +2735,13 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int, sub uin
 		return X16, 0, false, regNone
 	}
 
-	// Fast path: reuse X16 if it already holds X26 + UXTW(addrVal) from a prior
-	// load/store in this block — even if addrVal is spilled (saves both LDR [SP]
-	// and ADD X16, X26, W_addr, UXTW!).
-	if e.x16BaseVal == addrVal && (irArm64OffEncodable(sub, offset) || (offset == 0 && aNd.physReg == regNone)) {
-		return X16, int32(offset), false, regNone
+	// Fast path: reuse X16 if it already holds X26 + UXTW(addrVal) + x16BasePage
+	// from a prior load/store in this block — even if addrVal is spilled!
+	if e.x16BaseVal == addrVal && offset >= e.x16BasePage {
+		rem := offset - e.x16BasePage
+		if irArm64OffEncodable(sub, rem) || (rem == 0 && aNd.physReg == regNone) {
+			return X16, int32(rem), false, regNone
+		}
 	}
 
 	rA := e.loadGP(addrVal, X1)
@@ -2749,12 +2753,26 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int, sub uin
 		a.AddExtUXTW(X16, linMemReg, rA)
 		e.x16BaseVal = addrVal
 		e.x16BaseReg = regNone
+		e.x16BasePage = 0
 		return X16, int32(offset), false, regNone
 	}
 	e.clobberX16()
 	a.AddExtUXTW(X16, linMemReg, rA)
 	if offset <= 4095 {
 		a.AddImm64(X16, X16, offset)
+	} else if offset < (1 << 24) {
+		page := offset &^ 0xFFF
+		rem := offset & 0xFFF
+		a.AddImm64LSL12(X16, X16, page)
+		if irArm64OffEncodable(sub, rem) {
+			e.x16BaseVal = addrVal
+			e.x16BaseReg = regNone
+			e.x16BasePage = page
+			return X16, int32(rem), false, regNone
+		}
+		if rem != 0 {
+			a.AddImm64(X16, X16, rem)
+		}
 	} else {
 		e.clobberGP(X17)
 		a.MovImm64(X17, uint64(offset))

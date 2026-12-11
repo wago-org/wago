@@ -4476,7 +4476,7 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
-		if len(b.nodes) == 0 {
+		if len(b.nodes) == 0 && len(b.phis) == 0 {
 			continue
 		}
 		var targetSucc, otherSucc uint16 = railIRNoBlock, railIRNoBlock
@@ -4518,10 +4518,16 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 					continue
 				}
 				src := &f.nodes[inp.val]
-				if src.dead || src.block != bid || src.physReg == regNone || src.physReg == pnd.physReg {
+				if src.dead || src.block != bid || src.physReg == pnd.physReg {
 					continue
 				}
-				if src.op.isConst() || src.op == irParam || src.op == irPhi || src.op == irCall || src.op == irCallIndirect {
+				if src.physReg == regNone && (src.homeSlot == railIRNoSlot || src.remat) {
+					continue
+				}
+				if src.op.isConst() || src.op == irParam || src.op == irCall || src.op == irCallIndirect {
+					continue
+				}
+				if src.op == irPhi && b.isLoopHdr {
 					continue
 				}
 				if phiSrcMap == nil {
@@ -4610,13 +4616,15 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 			noteValReg(b.termCond, 0)
 		}
 
+		hitBarrier := false
 		for j := len(b.nodes) - 1; j >= 0; j-- {
 			nid := b.nodes[j]
 			nd := &f.nodes[nid]
 			if nd.dead || nd.op.isConst() || (int(nid) < len(f.fused) && f.fused[nid]) {
 				continue
 			}
-			if nd.op == irCall || nd.op == irCallIndirect {
+			if nd.op == irCall || nd.op == irCallIndirect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irMemGrow {
+				hitBarrier = true
 				break
 			}
 			if pnid, ok := phiSrcMap[nid]; ok && !multiFeed[nid] && !testLiveIn(targetSucc, nid) && !testLiveIn(otherSucc, nid) {
@@ -4653,11 +4661,8 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 					}
 				}
 				if !conflict {
-					// Also verify that if b.termCond == nid or a later node in b used nid,
-					// it didn't conflict — wait: we added b.termCond's OLD reg to afterGP,
-					// and any later node in b that used nid added nid's OLD reg (not targetReg!).
-					// So targetReg is genuinely unused after j (except by nid itself if we now assign it!).
 					nd.physReg = targetReg
+					nd.homeSlot = railIRNoSlot
 				}
 			}
 			// Record nid's def reg and operand regs into afterGP/afterFP for earlier nodes.
@@ -4689,6 +4694,68 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 				noteValReg(nd.arg0, 0)
 				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap {
 					noteValReg(nd.arg1, 0)
+				}
+			}
+		}
+		// Coalesce diamond-join Phis in b (including spilled ones!) directly into
+		// targetSucc's Phi register when targetReg is completely untouched across b
+		// and not live-in to b.
+		if !hitBarrier && len(b.phis) > 0 && !b.isLoopHdr {
+			inGP, inFP := liveInRegs(bid)
+			var phiGP, phiFP regMask
+			for _, pid := range b.phis {
+				p := &f.nodes[pid]
+				if !p.dead && p.physReg != regNone {
+					if p.typ.isFloat() {
+						phiFP = phiFP.add(p.physReg)
+					} else {
+						phiGP = phiGP.add(p.physReg)
+					}
+				}
+			}
+			for _, pid := range b.phis {
+				pnid, ok := phiSrcMap[pid]
+				if !ok || multiFeed[pid] || testLiveIn(targetSucc, pid) || testLiveIn(otherSucc, pid) {
+					continue
+				}
+				nd := &f.nodes[pid]
+				targetReg := f.nodes[pnid].physReg
+				isFP := nd.typ.isFloat()
+				conflict := false
+				if isFP {
+					conflict = forbFP.has(targetReg) || afterFP.has(targetReg) || inFP.has(targetReg) || phiFP.has(targetReg)
+				} else {
+					conflict = forbGP.has(targetReg) || afterGP.has(targetReg) || inGP.has(targetReg) || phiGP.has(targetReg)
+				}
+				if !conflict {
+					for _, opn := range sb.phis {
+						if opn == pnid || f.nodes[opn].dead {
+							continue
+						}
+						op := &f.phis[f.nodes[opn].arg0]
+						for i := uint16(0); i < op.inCount; i++ {
+							inp := f.phiInputs[op.inStart+uint32(i)]
+							if inp.pred == bid && inp.val != railIRNoVal && int(inp.val) < nNodes {
+								sn := &f.nodes[inp.val]
+								if sn.physReg == targetReg && sn.typ.isFloat() == isFP {
+									conflict = true
+									break
+								}
+							}
+						}
+						if conflict {
+							break
+						}
+					}
+				}
+				if !conflict {
+					nd.physReg = targetReg
+					nd.homeSlot = railIRNoSlot
+					if isFP {
+						phiFP = phiFP.add(targetReg)
+					} else {
+						phiGP = phiGP.add(targetReg)
+					}
 				}
 			}
 		}
