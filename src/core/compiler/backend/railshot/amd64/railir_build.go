@@ -1170,30 +1170,38 @@ func (b *irBuilder) skipUnreachableOp(r *wasm.Reader, op byte, inlined bool) err
 	}
 }
 
-func (b *irBuilder) canInlineAcyclicCallee(body []byte) bool {
+// canInlineAcyclicCallee checks whether body is acyclic and contains only ops
+// supported by RailIR inlining, returning (ok, callCount).
+func (b *irBuilder) canInlineAcyclicCallee(body []byte) (bool, int) {
 	r := wasm.NewReader(body)
 	var imm wasm.InstructionImmediate
+	calls := 0
 	for r.HasNext() {
 		op, err := r.Byte()
 		if err != nil {
-			return false
+			return false, 0
 		}
 		switch op {
 		case 0x03, 0x0e, 0x11, 0x12, 0x13, 0x14, 0x15, 0x40, 0xfb, 0xfd, 0xfe:
-			return false
+			return false, 0
+		case 0x10:
+			calls++
+			if calls > 1 {
+				return false, 0
+			}
 		case 0x02, 0x04:
 			if _, err := r.I64(); err != nil {
-				return false
+				return false, 0
 			}
 			continue
 		case 0x05, 0x0b, 0x00, 0x01, 0x0f, 0x1a, 0x1b:
 			continue
 		}
 		if b.classifier.ClassifyInto(r, op, &imm) != nil {
-			return false
+			return false, 0
 		}
 	}
-	return true
+	return true, calls
 }
 
 func (b *irBuilder) lowerCall(globalIdx int) error {
@@ -1205,7 +1213,9 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	if !ok || !sigFitsRegABI(ft) || len(ft.Results) > 1 {
 		return errRailIRFallback
 	}
-	// Zero-copy ValueID inlining for small acyclic local callees (including if/else/block/nested calls)!
+	// Zero-copy ValueID inlining for small acyclic local callees.
+	// Leaf callees inline up to 512..640B in loops; callees with 1..2 calls
+	// use a tighter size cap to avoid multiplying call sites and compile time.
 	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < 2048 && len(b.fn.nodes) < railIRMaxNodes-256 && len(b.fn.blocks) < railIRMaxBlocks-16 {
 		c := &b.m.Code[localIdx]
 		isRec := localIdx == b.funcIdx
@@ -1221,92 +1231,94 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 		} else if b.loopDepth > 0 || b.inHotCaller {
 			maxInlineBytes = 512
 		}
-		if !isRec && len(c.BodyBytes) <= maxInlineBytes && b.canInlineAcyclicCallee(c.BodyBytes) {
-			p := len(ft.Params)
-			nLoc := p
-			for _, lr := range c.Locals.Runs {
-				nLoc += int(lr.Count)
-			}
-			if nLoc <= 24 && len(b.valStack) >= p {
-				lTypes := make([]machineType, 0, nLoc)
-				typesOK := true
-				for _, pt := range ft.Params {
-					mt := mtOf(pt)
-					if mt != mtI32 && mt != mtI64 && mt != mtF32 && mt != mtF64 {
-						typesOK = false
-						break
-					}
-					lTypes = append(lTypes, mt)
-				}
+		if !isRec && len(c.BodyBytes) <= maxInlineBytes {
+			if okInline, calleeCalls := b.canInlineAcyclicCallee(c.BodyBytes); okInline && (calleeCalls == 0 || (b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160)) {
+				p := len(ft.Params)
+				nLoc := p
 				for _, lr := range c.Locals.Runs {
-					mt := mtOf(lr.Type)
-					if mt != mtI32 && mt != mtI64 && mt != mtF32 && mt != mtF64 {
-						typesOK = false
-						break
-					}
-					for range lr.Count {
+					nLoc += int(lr.Count)
+				}
+				if nLoc <= 24 && len(b.valStack) >= p {
+					lTypes := make([]machineType, 0, nLoc)
+					typesOK := true
+					for _, pt := range ft.Params {
+						mt := mtOf(pt)
+						if mt != mtI32 && mt != mtI64 && mt != mtF32 && mt != mtF64 {
+							typesOK = false
+							break
+						}
 						lTypes = append(lTypes, mt)
 					}
-				}
-				resT := mtNone
-				if len(ft.Results) == 1 {
-					resT = mtOf(ft.Results[0])
-					if resT != mtI32 && resT != mtI64 && resT != mtF32 && resT != mtF64 {
-						typesOK = false
-					}
-				}
-				if typesOK {
-					inlineExitBlk, err := b.newBlock(b.loopDepth)
-					if err != nil {
-						return err
-					}
-					savedDefs := b.curDefs
-					savedTypes := b.localTypes
-					savedCtrl := b.ctrl
-					newDefs := make([]uint16, nLoc)
-					for i := p - 1; i >= 0; i-- {
-						v, _ := b.popVal()
-						newDefs[i] = v
-					}
-					for i := p; i < nLoc; i++ {
-						var cop irOp
-						switch lTypes[i] {
-						case mtI32:
-							cop = irConstI32
-						case mtI64:
-							cop = irConstI64
-						case mtF32:
-							cop = irConstF32
-						case mtF64:
-							cop = irConstF64
+					for _, lr := range c.Locals.Runs {
+						mt := mtOf(lr.Type)
+						if mt != mtI32 && mt != mtI64 && mt != mtF32 && mt != mtF64 {
+							typesOK = false
+							break
 						}
-						z, err := b.addConst(cop, lTypes[i], 0)
+						for range lr.Count {
+							lTypes = append(lTypes, mt)
+						}
+					}
+					resT := mtNone
+					if len(ft.Results) == 1 {
+						resT = mtOf(ft.Results[0])
+						if resT != mtI32 && resT != mtI64 && resT != mtF32 && resT != mtF64 {
+							typesOK = false
+						}
+					}
+					if typesOK {
+						inlineExitBlk, err := b.newBlock(b.loopDepth)
 						if err != nil {
-							b.curDefs = savedDefs
 							return err
 						}
-						newDefs[i] = z
+						savedDefs := b.curDefs
+						savedTypes := b.localTypes
+						savedCtrl := b.ctrl
+						newDefs := make([]uint16, nLoc)
+						for i := p - 1; i >= 0; i-- {
+							v, _ := b.popVal()
+							newDefs[i] = v
+						}
+						for i := p; i < nLoc; i++ {
+							var cop irOp
+							switch lTypes[i] {
+							case mtI32:
+								cop = irConstI32
+							case mtI64:
+								cop = irConstI64
+							case mtF32:
+								cop = irConstF32
+							case mtF64:
+								cop = irConstF64
+							}
+							z, err := b.addConst(cop, lTypes[i], 0)
+							if err != nil {
+								b.curDefs = savedDefs
+								return err
+							}
+							newDefs[i] = z
+						}
+						b.curDefs = newDefs
+						b.localTypes = lTypes
+						b.ctrl = []irCtrlFrame{{
+							kind:      5,
+							resType:   resT,
+							stackBase: len(b.valStack),
+							hdrBlk:    inlineExitBlk,
+							gvnMark:   len(b.gvnUndo),
+						}}
+						nodesBefore := len(b.fn.nodes)
+						b.inliningStack[b.inlineDepth] = localIdx
+						b.inlineDepth++
+						subR := wasm.NewReader(c.BodyBytes)
+						err = b.lowerStream(subR, true)
+						b.inlineDepth--
+						b.inlineNodes += len(b.fn.nodes) - nodesBefore
+						b.curDefs = savedDefs
+						b.localTypes = savedTypes
+						b.ctrl = savedCtrl
+						return err
 					}
-					b.curDefs = newDefs
-					b.localTypes = lTypes
-					b.ctrl = []irCtrlFrame{{
-						kind:      5,
-						resType:   resT,
-						stackBase: len(b.valStack),
-						hdrBlk:    inlineExitBlk,
-						gvnMark:   len(b.gvnUndo),
-					}}
-					nodesBefore := len(b.fn.nodes)
-					b.inliningStack[b.inlineDepth] = localIdx
-					b.inlineDepth++
-					subR := wasm.NewReader(c.BodyBytes)
-					err = b.lowerStream(subR, true)
-					b.inlineDepth--
-					b.inlineNodes += len(b.fn.nodes) - nodesBefore
-					b.curDefs = savedDefs
-					b.localTypes = savedTypes
-					b.ctrl = savedCtrl
-					return err
 				}
 			}
 		}
