@@ -2219,7 +2219,7 @@ func (f *fn) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) error {
 	if p > 0 {
 		argOff = f.spillOff(int(slotOf[d-p]))
 	}
-	f.spillLocalsForCall()
+	f.spillAllLocalsForCall()
 	f.storeModuleGlobals(RAX) // cross-instance boundary: shared globals must be cell-coherent
 
 	// Args/results buffers as absolute pointers (survive the pushes below).
@@ -4042,7 +4042,7 @@ func (f *fn) emitIndirectCallHomeAware(ft *wasm.CompType, homeReg, targetContext
 	if p > 0 {
 		argOff = f.spillOff(int(slotOf[d-p]))
 	}
-	f.spillLocalsForCall()
+	f.spillAllLocalsForCall()
 	f.a.LeaRsp(RDI, argOff)                 // args = &first arg slot
 	f.a.LeaRsp(RCX, f.spillOff(resultSlot)) // results = &slot top
 
@@ -4163,7 +4163,7 @@ func (f *fn) emitWrapperCall(ft *wasm.CompType, emitCall func()) {
 	// Store dirty pinned locals BEFORE the call-setup writes below: a pinned
 	// local may live in RDI/RSI (clobbered by the setup itself), not just in a
 	// callee-clobbered register. Lazy reload on the next read — WARP's STACK_REG.
-	f.spillLocalsForCall()
+	f.spillAllLocalsForCall()
 	f.a.LeaRsp(RDI, argOff)                 // args = &first arg slot
 	f.a.LeaRsp(RCX, f.spillOff(resultSlot)) // results = &slot top
 	f.a.MovReg64(RSI, RBX)                  // linMem (kept in RBX); trap ptr lives in basedata

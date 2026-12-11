@@ -567,9 +567,8 @@ func (f *fn) convergeEdgeTo(target *[]locState) {
 	// survive internal calls in registers and never need eager join stores.
 	t := *target
 	firstEdge := t == nil
-	regOnlyJoin := !f.moduleEH
 	for i, x := range f.pinnedLocals {
-		regOnly := regOnlyJoin || f.isCalleeSavedLocalIndex(x)
+		regOnly := f.isCalleeSavedLocalIndex(x)
 		if t != nil && t[i] == lsReg {
 			if f.locals[x].state == lsMem {
 				f.loadLocalReg(x, f.locals[x].reg, f.locals[x].isFloat)
