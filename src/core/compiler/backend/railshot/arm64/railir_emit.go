@@ -1798,9 +1798,24 @@ func irMemSignedWide(sub uint8) (signed, wide bool) {
 	}
 }
 
+// irArm64OffEncodable reports whether offset can be encoded in a single ARM64
+// load/store instruction off a host base register (scaled unsigned 12-bit imm,
+// or unscaled signed 9-bit LDUR/STUR for unaligned 32/64-bit integer accesses).
+func irArm64OffEncodable(sub uint8, off uint32) bool {
+	s := sub &^ irMemFlagMask
+	sz := uint32(irMemSizeBytes(s))
+	if off%sz == 0 && off/sz <= 4095 {
+		return true
+	}
+	if (s == irMemI32 || s == irMemI32U || s == irMemI64) && off <= 255 {
+		return true
+	}
+	return false
+}
+
 // emitMemBase computes the host address in X16 (with optional returned disp) and
 // emits explicit bounds check when !guardMode.
-func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int) (base Reg, disp int32, useIdx bool, idxReg Reg) {
+func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int, sub uint8) (base Reg, disp int32, useIdx bool, idxReg Reg) {
 	a := e.f.a
 	aNd := &e.ir.nodes[addrVal]
 	if !e.f.guardMode {
@@ -1848,7 +1863,7 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int) (base R
 	if offset == 0 {
 		return linMemReg, 0, true, rA
 	}
-	if offset%uint32(size) == 0 && offset/uint32(size) <= 4095 {
+	if irArm64OffEncodable(sub, offset) {
 		// Reuse X16 if it already holds X26 + UXTW(addrVal) from a prior load/store in this block!
 		if e.x16BaseVal == addrVal && e.x16BaseReg != regNone && e.x16BaseReg == rA {
 			return X16, int32(offset), false, regNone
@@ -1895,7 +1910,7 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 		idxReg = e.loadGP(nd.arg0, X0)
 		useIdx = true
 	} else {
-		base, disp, useIdx, idxReg = e.emitMemBase(nd.arg0, nd.imm32, size)
+		base, disp, useIdx, idxReg = e.emitMemBase(nd.arg0, nd.imm32, size, sub)
 	}
 	if sub == irMemF32 || sub == irMemF64 {
 		f64 := sub == irMemF64
@@ -1955,9 +1970,17 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 			case 2:
 				a.Ldrh(d, base, uint32(disp))
 			case 4:
-				a.Load32(d, base, uint32(disp))
+				if disp%4 != 0 {
+					a.Ldur32(d, base, disp)
+				} else {
+					a.Load32(d, base, uint32(disp))
+				}
 			default:
-				a.Load64(d, base, uint32(disp))
+				if disp%8 != 0 {
+					a.Ldur64(d, base, disp)
+				} else {
+					a.Load64(d, base, uint32(disp))
+				}
 			}
 		}
 	}
@@ -1986,7 +2009,7 @@ func (e *irEmitter) emitStore(nd *irNode) {
 		idxReg = e.loadGP(nd.arg0, X0)
 		useIdx = true
 	} else {
-		base, disp, useIdx, idxReg = e.emitMemBase(nd.arg0, nd.imm32, size)
+		base, disp, useIdx, idxReg = e.emitMemBase(nd.arg0, nd.imm32, size, sub)
 	}
 	if sub == irMemF32 || sub == irMemF64 {
 		f64 := sub == irMemF64
@@ -2009,9 +2032,17 @@ func (e *irEmitter) emitStore(nd *irNode) {
 	case 2:
 		a.Strh(v, base, uint32(disp))
 	case 4:
-		a.Store32(v, base, uint32(disp))
+		if disp%4 != 0 {
+			a.Stur32(v, base, disp)
+		} else {
+			a.Store32(v, base, uint32(disp))
+		}
 	default:
-		a.Store64(v, base, uint32(disp))
+		if disp%8 != 0 {
+			a.Stur64(v, base, disp)
+		} else {
+			a.Store64(v, base, uint32(disp))
+		}
 	}
 }
 

@@ -501,8 +501,7 @@ func (f *irFunc) runLICM(guardMode bool) {
 					if nd.imm32 == 0 || !isInvariant(nd.arg0) || f.nodes[nd.arg0].op.isConst() {
 						continue
 					}
-					sz := uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask))
-					if nd.imm32%sz == 0 && nd.imm32/sz <= 4095 {
+					if irArm64OffEncodable(nd.sub, nd.imm32) {
 						if baseUses[nd.arg0] == 0 {
 							baseOrder = append(baseOrder, nd.arg0)
 						}
@@ -538,8 +537,7 @@ func (f *irFunc) runLICM(guardMode bool) {
 							continue
 						}
 						if hbID, ok := hoistedBase[nd.arg0]; ok {
-							sz := uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask))
-							if nd.imm32%sz == 0 && nd.imm32/sz <= 4095 {
+							if irArm64OffEncodable(nd.sub, nd.imm32) {
 								nd.arg0 = hbID
 								nd.sub |= irMemHostBaseFlag
 							}
@@ -638,8 +636,7 @@ func (f *irFunc) runLICM(guardMode bool) {
 					continue
 				}
 				if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 && !f.nodes[nd.arg0].op.isConst() {
-					sz := uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask))
-					if nd.imm32%sz == 0 && nd.imm32/sz <= 4095 {
+					if irArm64OffEncodable(nd.sub, nd.imm32) {
 						if tracked == nil {
 							tracked = make(map[uint16]*ptrTrack, 4)
 						}
@@ -708,8 +705,7 @@ func (f *irFunc) runLICM(guardMode bool) {
 				nd := &f.nodes[nid]
 				if !nd.dead && (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && nd.imm32 > 0 {
 					if hbID, ok := candMap[nd.arg0]; ok {
-						sz := uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask))
-						if nd.imm32%sz == 0 && nd.imm32/sz <= 4095 {
+						if irArm64OffEncodable(nd.sub, nd.imm32) {
 							nd.arg0 = hbID
 							nd.sub |= irMemHostBaseFlag
 						}
