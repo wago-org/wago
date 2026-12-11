@@ -14,6 +14,7 @@ import (
 	"math/bits"
 	"os"
 
+	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	"github.com/wago-org/wago/src/core/runtime"
@@ -1555,30 +1556,108 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 	signed := nd.op == irI32DivS || nd.op == irI32RemS || nd.op == irI64DivS || nd.op == irI64RemS
 	wantRem := nd.op == irI32RemS || nd.op == irI32RemU || nd.op == irI64RemS || nd.op == irI64RemU
 
-	// Strength-reduce 32-bit unsigned division/remainder by constant >= 2 using exact
-	// 64-bit wide magic: MULQ(uint64(n), (^uint64(0)/d)+1) puts floor(n/d) in RDX!
-	if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 && !w && !signed && uint32(bNd.imm64) >= 2 {
-		c32 := uint32(bNd.imm64)
-		wideMagic := (^uint64(0) / uint64(c32)) + 1
-		r0 := e.loadGP(nd.arg0, RAX)
-		a.MovRegReg32(RAX, r0)
-		a.MovImm64(RCX, wideMagic)
-		a.Mul(RCX, true) // RDX = floor(n / c32)
-		d := e.destGP(nd, RAX)
-		if wantRem {
-			a.ImulRRI(RCX, RDX, int32(c32), false)
-			if r0 == RAX {
-				r0 = e.loadGP(nd.arg0, RDX)
+	// Strength-reduce constant division/remainder via magic multiply.
+	if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 && !w {
+		if !signed && uint32(bNd.imm64) >= 2 {
+			c32 := uint32(bNd.imm64)
+			wideMagic := (^uint64(0) / uint64(c32)) + 1
+			r0 := e.loadGP(nd.arg0, RAX)
+			a.MovRegReg32(RAX, r0)
+			a.MovImm64(RCX, wideMagic)
+			a.Mul(RCX, true) // RDX = floor(n / c32)
+			d := e.destGP(nd, RAX)
+			if wantRem {
+				a.ImulRRI(RCX, RDX, int32(c32), false)
+				if r0 == RAX {
+					r0 = e.loadGP(nd.arg0, RDX)
+				}
+				if d != r0 {
+					a.MovRegReg32(d, r0)
+				}
+				a.AluRR(0x29, d, RCX, false)
+			} else {
+				a.MovRegReg32(d, RDX)
 			}
-			if d != r0 {
-				a.MovRegReg32(d, r0)
-			}
-			a.AluRR(0x29, d, RCX, false)
-		} else {
-			a.MovRegReg32(d, RDX)
+			e.commitGP(nd, d)
+			return
 		}
-		e.commitGP(nd, d)
-		return
+		sc32 := int32(bNd.imm64)
+		if signed && sc32 != 0 && sc32 != 1 && sc32 != -1 && sc32 != -0x80000000 {
+			r0 := e.loadGP(nd.arg0, RDX)
+			neg := sc32 < 0
+			ad := uint64(sc32)
+			if neg {
+				ad = uint64(-int64(sc32))
+			}
+			magic, shift, addN := railcore.MagicS(ad, 32)
+			a.Movsxd(RAX, r0)
+			a.MovImm64(RCX, uint64(magic))
+			a.IMul(RAX, RCX, true)
+			a.ShiftImm(7, RAX, 32, true)
+			if addN {
+				a.AluRR(0x01, RAX, r0, false)
+			}
+			if shift > 0 {
+				a.ShiftImm(7, RAX, byte(shift), false)
+			}
+			a.MovRegReg32(RCX, RAX)
+			a.ShiftImm(5, RCX, 31, false)
+			a.AluRR(0x01, RAX, RCX, false)
+			if neg {
+				a.Neg(RAX, false)
+			}
+			d := e.destGP(nd, RAX)
+			if wantRem {
+				a.ImulRRI(RCX, RAX, sc32, false)
+				if d != r0 {
+					a.MovRegReg32(d, r0)
+				}
+				a.AluRR(0x29, d, RCX, false)
+			} else if d != RAX {
+				a.MovRegReg32(d, RAX)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+	} else if bNd.op == irConstI64 && w && !signed && bNd.imm64 >= 2 {
+		magic, shift, add := railcore.MagicU(bNd.imm64, 64)
+		if shift < 64 {
+			r0 := e.loadGP(nd.arg0, RAX)
+			if r0 != RAX {
+				a.MovReg64(RAX, r0)
+			}
+			a.MovImm64(RCX, magic)
+			a.Mul(RCX, true) // RDX = umulh(dividend, magic)
+			if add {
+				if r0 == RAX {
+					r0 = e.loadGP(nd.arg0, RAX)
+				} else {
+					a.MovReg64(RAX, r0)
+				}
+				a.AluRR(0x29, RAX, RDX, true)
+				a.ShiftImm(5, RAX, 1, true)
+				a.AluRR(0x01, RDX, RAX, true)
+			}
+			if shift > 0 {
+				a.ShiftImm(5, RDX, byte(shift), true)
+			}
+			d := e.destGP(nd, RAX)
+			if wantRem {
+				a.MovImm64(RCX, bNd.imm64)
+				a.IMul(RCX, RDX, true)
+				if r0 == RAX {
+					r0 = e.loadGP(nd.arg0, RAX)
+				}
+				if d != r0 {
+					a.MovReg64(d, r0)
+				}
+				a.AluRR(0x29, d, RCX, true)
+			} else if d != RDX {
+				a.MovReg64(d, RDX)
+			}
+			e.commitGP(nd, d)
+			return
+		}
 	}
 
 	r0 := e.loadGP(nd.arg0, RAX)
