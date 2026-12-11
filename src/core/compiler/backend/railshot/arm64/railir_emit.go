@@ -3784,11 +3784,9 @@ func tryCompileRailIR(
 	defer releaseIRFunc(ir)
 
 	ir.computeRPO()
-	// Defer compact call-free single-block innermost loops (<= 2 KiB functions) to
-	// Level 1 where Wago's NEON SIMD auto-vectorizers (dotLoop, floatMap, byteReduce,
-	// absReduce) apply. Larger or multi-block functions stay on RailIR for LICM,
-	// X_table hoisting, host-ptr IV promotion, and SSA register allocation.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 2048 {
+	// Defer simple call-free array/numeric innermost loops to Level 1 where
+	// Wago's NEON SIMD auto-vectorizers and scalar loop unrollers apply.
+	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall {
 		if cap(ir.raRPOIdx) < len(ir.blocks) {
 			ir.raRPOIdx = make([]int, len(ir.blocks))
 		} else {
@@ -3830,7 +3828,7 @@ func tryCompileRailIR(
 				loopBlks++
 				loopNodes += len(b.nodes)
 			}
-			if !hasNested && loopBlks == 1 && loopNodes <= 64 {
+			if !hasNested && loopBlks <= 6 && loopNodes <= 256 {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}

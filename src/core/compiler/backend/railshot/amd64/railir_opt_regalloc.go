@@ -2213,28 +2213,31 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			ivEnd[v] = p
 		}
 	}
-	extendStart := func(v uint16, p int32) {
-		if v == railIRNoVal || int(v) >= nNodes || ivStart[v] < 0 {
-			return
-		}
-		if p < ivStart[v] {
-			ivStart[v] = p
-		}
-	}
 
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		bo := int(bid) * crossWords
 		// Any value in liveOut[b] is live through b.endPos; any value in liveIn[b] is live at b.startPos.
+		bEnd := b.endPos
+		bStart := b.startPos
 		for w := 0; w < crossWords; w++ {
+			wBase := w * 64
 			for m := liveOut[bo+w]; m != 0; m &= m - 1 {
-				v := crossToVal[w*64+bits.TrailingZeros64(m)]
-				extend(v, b.endPos)
+				v := crossToVal[wBase+bits.TrailingZeros64(m)]
+				if ivStart[v] >= 0 && bEnd > ivEnd[v] {
+					ivEnd[v] = bEnd
+				}
 			}
 			for m := liveIn[bo+w]; m != 0; m &= m - 1 {
-				v := crossToVal[w*64+bits.TrailingZeros64(m)]
-				extendStart(v, b.startPos)
-				extend(v, b.startPos)
+				v := crossToVal[wBase+bits.TrailingZeros64(m)]
+				if ivStart[v] >= 0 {
+					if bStart < ivStart[v] {
+						ivStart[v] = bStart
+					}
+					if bStart > ivEnd[v] {
+						ivEnd[v] = bStart
+					}
+				}
 			}
 		}
 		if b.termCond != railIRNoVal {
@@ -2621,6 +2624,29 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 	}
 
+	// Pre-compute per-node call-crossing clobber masks by walking sparse set bits of csLive
+	// (O(callSites * livePerCall) instead of O(nNodes * callSites)).
+	var valCrossCall []bool
+	var valClobGP, valClobFP []regMask
+	if len(f.callSites) > 0 {
+		valCrossCall = make([]bool, nNodes)
+		valClobGP = make([]regMask, nNodes)
+		valClobFP = make([]regMask, nNodes)
+		for ci, cs := range f.callSites {
+			base := ci * words
+			cgp, cfp := cs.clobGP, cs.clobFP
+			for w := 0; w < words; w++ {
+				wBase := w * 64
+				for m := csLive[base+w]; m != 0; m &= m - 1 {
+					v := wBase + bits.TrailingZeros64(m)
+					valCrossCall[v] = true
+					valClobGP[v] |= cgp
+					valClobFP[v] |= cfp
+				}
+			}
+		}
+	}
+
 	// Build sorted intervals list and tag exact call crossings.
 	f.intervals = f.intervals[:0]
 	for v := 0; v < nNodes; v++ {
@@ -2639,7 +2665,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		// Chaitin-Briggs / Wimmer-Franz spill-cost density in uint64 (no wraparound!).
 		// Dampen very short spans (+64) so 1-use temps do not evict hot loop variables.
 		span := uint64(ivEnd[v] - ivStart[v] + 64)
-		if (nd.op == irPhi || nd.op == irParam || nd.op == irHostBase || nd.op == irHostConstBase) && span > 256 {
+		if (nd.op == irPhi || nd.op == irParam) && span > 256 {
 			span = 256
 		}
 		density := (w * 1024) / span
@@ -2655,12 +2681,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			isConst: nd.op.isConst(),
 			hintReg: hintRegOf[v],
 		}
-		for ci, cs := range f.callSites {
-			if csLive[ci*words+v/64]&(1<<(uint(v)&63)) != 0 {
-				iv.crossCall = true
-				iv.clobGP |= cs.clobGP
-				iv.clobFP |= cs.clobFP
-			}
+		if len(valCrossCall) > 0 && valCrossCall[v] {
+			iv.crossCall = true
+			iv.clobGP = valClobGP[v]
+			iv.clobFP = valClobFP[v]
 		}
 		f.intervals = append(f.intervals, iv)
 	}
@@ -3084,30 +3108,36 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	allocateBank(false, gpCallerRegs, csGP)
 	allocateBank(true, fpCallerRegs, csFP)
 
-	// Record live caller-saved registers that must be saved/restored around each call site.
+	// Record live caller-saved registers that must be saved/restored around each call site
+	// by walking sparse set bits of csLive (O(callSites * livePerCall)).
 	if len(f.callSites) > 0 {
 		for ci := range f.callSites {
 			cs := &f.callSites[ci]
 			callNd := &f.nodes[cs.nodeID]
-			for idx := range f.intervals {
-				iv := &f.intervals[idx]
-				if csLive[ci*words+int(iv.val)/64]&(1<<(iv.val&63)) == 0 {
-					continue
-				}
-				r := f.nodes[iv.val].physReg
-				if r == regNone {
-					continue
-				}
-				if callNd.physReg == r && callNd.typ.isFloat() == iv.isFloat {
-					continue
-				}
-				if iv.isFloat {
-					if cs.clobFP.has(r) {
-						cs.saveFP = cs.saveFP.add(r)
+			callReg := callNd.physReg
+			callFloat := callNd.typ.isFloat()
+			base := ci * words
+			for w := 0; w < words; w++ {
+				wBase := w * 64
+				for m := csLive[base+w]; m != 0; m &= m - 1 {
+					v := wBase + bits.TrailingZeros64(m)
+					vNd := &f.nodes[v]
+					r := vNd.physReg
+					if r == regNone {
+						continue
 					}
-				} else {
-					if cs.clobGP.has(r) {
-						cs.saveGP = cs.saveGP.add(r)
+					vFloat := vNd.typ.isFloat()
+					if callReg == r && callFloat == vFloat {
+						continue
+					}
+					if vFloat {
+						if cs.clobFP.has(r) {
+							cs.saveFP = cs.saveFP.add(r)
+						}
+					} else {
+						if cs.clobGP.has(r) {
+							cs.saveGP = cs.saveGP.add(r)
+						}
 					}
 				}
 			}
