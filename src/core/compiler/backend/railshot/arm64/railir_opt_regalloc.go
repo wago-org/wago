@@ -774,7 +774,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					cgp &^= calleeSavedGP
 					cfp &^= calleeSavedFP
 				}
-				f.callSites = append(f.callSites, irCallSitePos{pos: pos, clobGP: cgp, clobFP: cfp})
+				f.callSites = append(f.callSites, irCallSitePos{
+					nodeID: nid, loopDepth: b.loopDepth, pos: pos, clobGP: cgp, clobFP: cfp,
+				})
 			}
 			pos += 2
 		}
@@ -1019,10 +1021,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// Compute loop-depth-weighted use/def frequency for each value so linear-scan
 	// eviction keeps hot inner-loop values in registers and spills cold outer values.
 	depthWeight := func(d uint8) uint64 {
-		if d > 7 {
-			d = 7
+		if d > 6 {
+			d = 6
 		}
-		return uint64(1) << (4 * uint(d)) // 1, 16, 256, 4096, 65536, 1M, 16M, 268M (never overflows uint64!)
+		return uint64(1) << (5 * uint(d)) // 1, 32, 1024, 32768, 1M, 33M, 1B (never overflows uint64!)
 	}
 	valWeight := make([]uint64, nNodes)
 	addW := func(v uint16, w uint64) {
@@ -1302,6 +1304,29 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 			}
 
+			// Call-site caller-save: if iv crosses calls (e.g. cold error/alloc branch
+			// or outer call) and all un-clobbered regs are full, check whether keeping iv
+			// in a caller-saved reg and saving/restoring only around crossed calls is
+			// cheaper than spilling iv to [SP] on every use!
+			allowCallerSave := false
+			if pick == regNone && iv.crossCall && !iv.isConst {
+				var callSaveCost uint64
+				for _, cs := range f.callSites {
+					if cs.pos > iv.start && cs.pos < iv.end {
+						callSaveCost += 2 * depthWeight(cs.loopDepth)
+					}
+				}
+				if valWeight[iv.val] > callSaveCost {
+					allowCallerSave = true
+					for _, r := range callerPool {
+						if !usedMask.has(r) {
+							pick = r
+							break
+						}
+					}
+				}
+			}
+
 			if pick != regNone {
 				f.nodes[iv.val].physReg = pick
 				usedMask = usedMask.add(pick)
@@ -1321,7 +1346,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			// Evict lowest-weight compatible active interval (tie-break by furthest end).
 			bestVictim := -1
 			for ai, a := range active {
-				if iv.crossCall && clob.has(a.reg) {
+				if iv.crossCall && !allowCallerSave && clob.has(a.reg) {
 					continue
 				}
 				if a.weight < iv.weight || (a.weight == iv.weight && a.end > iv.end) {
@@ -1367,6 +1392,45 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 
 	allocateBank(false, gpCallerRegs, csGP)
 	allocateBank(true, fpCallerRegs, csFP)
+
+	// Record live caller-saved registers that must be saved/restored around each call site.
+	if len(f.callSites) > 0 {
+		for ci := range f.callSites {
+			cs := &f.callSites[ci]
+			for idx := range f.intervals {
+				iv := &f.intervals[idx]
+				if iv.start >= cs.pos {
+					break
+				}
+				if iv.end <= cs.pos {
+					continue
+				}
+				r := f.nodes[iv.val].physReg
+				if r == regNone {
+					continue
+				}
+				if iv.isFloat {
+					if cs.clobFP.has(r) {
+						cs.saveFP = cs.saveFP.add(r)
+					}
+				} else {
+					if cs.clobGP.has(r) {
+						cs.saveGP = cs.saveGP.add(r)
+					}
+				}
+			}
+			n := cs.saveGP.count() + cs.saveFP.count()
+			if n > 0 {
+				if n > f.callSaveSlots {
+					f.callSaveSlots = n
+				}
+				if f.callSiteOf == nil {
+					f.callSiteOf = make(map[uint16]int, len(f.callSites))
+				}
+				f.callSiteOf[cs.nodeID] = ci
+			}
+		}
+	}
 
 	// Pack spill slots via O(H log H) Switchyard PackHomeHulls!
 	if len(gpSpills) > 0 {

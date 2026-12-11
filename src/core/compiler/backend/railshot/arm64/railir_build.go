@@ -60,6 +60,7 @@ type irBuilder struct {
 	funcIdx        int
 	classifier     wasm.ModuleInstructionClassifier
 	inlineTargets  inlineTargetTable
+	allowInline    bool
 	calleeClobbers []calleeClobberSummary
 	immutableTable immutableTableHint
 	importedFuncs  int
@@ -300,6 +301,7 @@ func buildRailIR(
 	localTypes []machineType,
 	body []byte,
 	inlineTargets inlineTargetTable,
+	allowInline bool,
 	calleeClobbers []calleeClobberSummary,
 	immutableTable immutableTableHint,
 ) (*irFunc, error) {
@@ -330,6 +332,7 @@ func buildRailIR(
 		funcIdx:        funcIdx,
 		classifier:     wasm.NewModuleInstructionClassifier(m, true),
 		inlineTargets:  inlineTargets,
+		allowInline:    allowInline,
 		calleeClobbers: calleeClobbers,
 		immutableTable: immutableTable,
 		importedFuncs:  m.ImportedFuncCount(),
@@ -1164,7 +1167,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 		return errRailIRFallback
 	}
 	// Zero-copy ValueID inlining for small acyclic local callees (including if/else/block/nested calls)!
-	if b.inlineDepth < 3 && !b.inlineTargets.empty() && len(b.fn.nodes) < railIRMaxNodes-256 && len(b.fn.blocks) < railIRMaxBlocks-16 {
+	if b.inlineDepth < 3 && b.allowInline && len(b.fn.nodes) < railIRMaxNodes-256 && len(b.fn.blocks) < railIRMaxBlocks-16 {
 		c := &b.m.Code[localIdx]
 		isRec := localIdx == b.funcIdx
 		for d := 0; d < b.inlineDepth; d++ {
@@ -1173,7 +1176,11 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				break
 			}
 		}
-		if !isRec && len(c.BodyBytes) <= 192 && b.canInlineAcyclicCallee(c.BodyBytes) {
+		maxInlineBytes := 192
+		if b.loopDepth > 0 {
+			maxInlineBytes = 256
+		}
+		if !isRec && len(c.BodyBytes) <= maxInlineBytes && b.canInlineAcyclicCallee(c.BodyBytes) {
 			p := len(ft.Params)
 			nLoc := p
 			for _, lr := range c.Locals.Runs {

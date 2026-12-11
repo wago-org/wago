@@ -11,6 +11,7 @@ package arm64
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"os"
 
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
@@ -82,6 +83,7 @@ type irEmitter struct {
 	f             *fn
 	ir            *irFunc
 	spillBase     int32
+	callSaveBase  int32
 	frameSize     int32
 	useCount      []int32
 	fused         []bool
@@ -1438,10 +1440,10 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.emitStore(nd)
 
 	case irCall:
-		e.emitCall(nd)
+		e.emitCall(nid, nd)
 
 	case irCallIndirect:
-		e.emitCallIndirect(nd)
+		e.emitCallIndirect(nid, nd)
 
 	case irUnreachable:
 		e.f.trapAlways(trapUnreachable)
@@ -1814,8 +1816,101 @@ func (e *irEmitter) emitStore(nd *irNode) {
 	}
 }
 
-func (e *irEmitter) emitCall(nd *irNode) {
+func (e *irEmitter) emitCallerSave(saveGP, saveFP regMask) {
+	if saveGP == 0 && saveFP == 0 {
+		return
+	}
+	a := e.f.a
+	off := e.callSaveBase
+	var gp [32]Reg
+	ng := 0
+	for m := saveGP; m != 0; m &= m - 1 {
+		gp[ng] = Reg(bits.TrailingZeros32(uint32(m)))
+		ng++
+	}
+	for i := 0; i < ng; {
+		if i+1 < ng && off <= 504 {
+			a.StpOffset(gp[i], gp[i+1], SP, off)
+			off += 16
+			i += 2
+		} else {
+			a.Store64(gp[i], SP, uint32(off))
+			off += 8
+			i++
+		}
+	}
+	var fp [32]Reg
+	nf := 0
+	for m := saveFP; m != 0; m &= m - 1 {
+		fp[nf] = Reg(bits.TrailingZeros32(uint32(m)))
+		nf++
+	}
+	for i := 0; i < nf; {
+		if i+1 < nf && off <= 504 {
+			a.StpD(fp[i], fp[i+1], SP, off)
+			off += 16
+			i += 2
+		} else {
+			a.FStoreDisp(SP, off, fp[i], true)
+			off += 8
+			i++
+		}
+	}
+}
+
+func (e *irEmitter) emitCallerRestore(saveGP, saveFP regMask) {
+	if saveGP == 0 && saveFP == 0 {
+		return
+	}
+	a := e.f.a
+	off := e.callSaveBase
+	var gp [32]Reg
+	ng := 0
+	for m := saveGP; m != 0; m &= m - 1 {
+		gp[ng] = Reg(bits.TrailingZeros32(uint32(m)))
+		ng++
+	}
+	for i := 0; i < ng; {
+		if i+1 < ng && off <= 504 {
+			a.LdpOffset(gp[i], gp[i+1], SP, off)
+			off += 16
+			i += 2
+		} else {
+			a.Load64(gp[i], SP, uint32(off))
+			off += 8
+			i++
+		}
+	}
+	var fp [32]Reg
+	nf := 0
+	for m := saveFP; m != 0; m &= m - 1 {
+		fp[nf] = Reg(bits.TrailingZeros32(uint32(m)))
+		nf++
+	}
+	for i := 0; i < nf; {
+		if i+1 < nf && off <= 504 {
+			a.LdpD(fp[i], fp[i+1], SP, off)
+			off += 16
+			i += 2
+		} else {
+			a.FLoadDisp(fp[i], SP, off, true)
+			off += 8
+			i++
+		}
+	}
+}
+
+func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 	e.clobberX16()
+	var saveGP, saveFP regMask
+	if e.ir.callSiteOf != nil {
+		if ci, ok := e.ir.callSiteOf[nid]; ok {
+			saveGP = e.ir.callSites[ci].saveGP
+			saveFP = e.ir.callSites[ci].saveFP
+		}
+	}
+	e.emitCallerSave(saveGP, saveFP)
+
 	var gpMoves, fpMoves []irParMove
 	gpIdx, fpIdx := 0, 0
 	for i := uint16(0); i < nd.arg1; i++ {
@@ -1861,10 +1956,19 @@ func (e *irEmitter) emitCall(nd *irNode) {
 			e.commitGP(nd, d)
 		}
 	}
+	e.emitCallerRestore(saveGP, saveFP)
 }
 
-func (e *irEmitter) emitCallIndirect(nd *irNode) {
+func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	e.clobberX16()
+	var saveGP, saveFP regMask
+	if e.ir.callSiteOf != nil {
+		if ci, ok := e.ir.callSiteOf[nid]; ok {
+			saveGP = e.ir.callSites[ci].saveGP
+			saveFP = e.ir.callSites[ci].saveFP
+		}
+	}
+	e.emitCallerSave(saveGP, saveFP)
 	a := e.f.a
 	typeIdx := nd.imm32
 	canon, _ := e.f.m.StructuralTypeKeyChecked(typeIdx)
@@ -1955,6 +2059,7 @@ func (e *irEmitter) emitCallIndirect(nd *irNode) {
 			e.commitGP(nd, d)
 		}
 	}
+	e.emitCallerRestore(saveGP, saveFP)
 }
 
 func (e *irEmitter) addColdStub(pred, succ uint16) int {
@@ -2157,7 +2262,8 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		f.calleeSaveBytes = align16(8 * totalCS)
 	}
 	e.spillBase = int32(f.calleeSaveBytes)
-	e.frameSize = int32(align16(f.calleeSaveBytes + 8*(ir.numSpillGP+ir.numSpillFP)))
+	e.callSaveBase = int32(align16(f.calleeSaveBytes + 8*(ir.numSpillGP+ir.numSpillFP)))
+	e.frameSize = int32(align16(int(e.callSaveBase) + 8*ir.callSaveSlots))
 	if e.frameSize > 16368 {
 		return 0, errRailIRFallback
 	}
@@ -2404,7 +2510,7 @@ func tryCompileRailIR(
 	if sc != nil {
 		calleeClobbers = sc.calleeClobbers
 	}
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, calleeClobbers, immutableTable)
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), calleeClobbers, immutableTable)
 	if err != nil {
 		return nil, nil, 0, err
 	}

@@ -355,17 +355,23 @@ type irFunc struct {
 	nParams      int
 	nLocals      int
 	resultType   machineType // mtNone for void
-	numSpillGP   int
-	numSpillFP   int
-	usedCSGP     regMask
-	usedCSFP     regMask
-	hasAnyCall   bool
+	numSpillGP    int
+	numSpillFP    int
+	callSaveSlots int
+	callSiteOf    map[uint16]int
+	usedCSGP      regMask
+	usedCSFP      regMask
+	hasAnyCall    bool
 }
 
 type irCallSitePos struct {
-	pos    int32
-	clobGP regMask
-	clobFP regMask
+	nodeID    uint16
+	loopDepth uint8
+	pos       int32
+	clobGP    regMask
+	clobFP    regMask
+	saveGP    regMask
+	saveFP    regMask
 }
 
 var railIRScratchPool = sync.Pool{
@@ -405,6 +411,8 @@ func acquireIRFunc() *irFunc {
 	f.resultType = mtNone
 	f.numSpillGP = 0
 	f.numSpillFP = 0
+	f.callSaveSlots = 0
+	f.callSiteOf = nil
 	f.usedCSGP = 0
 	f.usedCSFP = 0
 	f.hasAnyCall = false
