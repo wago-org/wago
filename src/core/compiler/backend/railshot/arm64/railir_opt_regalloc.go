@@ -3077,6 +3077,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 		}
 	}
+	for ci := range f.callSites {
+		f.callSites[ci].loopDepth = effDepth[f.nodes[f.callSites[ci].nodeID].block]
+	}
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		w := depthWeight(effDepth[bid])
