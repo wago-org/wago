@@ -556,6 +556,20 @@ func (f *irFunc) runLICM(guardMode bool) {
 			return defBlk != hdrID && dominates(defBlk, preID)
 		}
 
+		appendToPreheader := func(nid uint16) {
+			pb := &f.blocks[preID]
+			if pb.term == irTermBranch && pb.termCond != railIRNoVal && len(pb.nodes) > 0 && pb.nodes[len(pb.nodes)-1] == pb.termCond {
+				nd := &f.nodes[nid]
+				if nd.arg0 != pb.termCond && nd.arg1 != pb.termCond && nd.arg2 != pb.termCond {
+					last := pb.nodes[len(pb.nodes)-1]
+					pb.nodes[len(pb.nodes)-1] = nid
+					pb.nodes = append(pb.nodes, last)
+					return
+				}
+			}
+			pb.nodes = append(pb.nodes, nid)
+		}
+
 		// Hoist invariant pure ops, non-remat constants, and (if read-only loop) invariant loads from hdrID.
 		// Hoisting from hdrID alone guarantees unconditional first-iteration execution
 		// (5-part LICM safety without speculating past any branch or trap!).
@@ -595,7 +609,7 @@ func (f *irFunc) runLICM(guardMode bool) {
 			}
 			if canHoist {
 				nd.block = preID
-				f.blocks[preID].nodes = append(f.blocks[preID].nodes, nid)
+				appendToPreheader(nid)
 				continue
 			}
 			if !nd.op.isPure() {
@@ -604,6 +618,60 @@ func (f *irFunc) runLICM(guardMode bool) {
 			kept = append(kept, nid)
 		}
 		hdr.nodes = kept
+		// Also hoist loop-invariant pure ops and unaliased global.get from the
+		// unconditional loop body block when hdr is a while/for loop-exit guard.
+		if hdr.term == irTermBranch {
+			bodyBlk := railIRNoBlock
+			s0In := hdr.succ0 != railIRNoBlock && rpoIdx[hdr.succ0] > hdrRPO && rpoIdx[hdr.succ0] <= endRPO && f.blocks[hdr.succ0].loopDepth >= hdr.loopDepth
+			s1In := hdr.succ1 != railIRNoBlock && rpoIdx[hdr.succ1] > hdrRPO && rpoIdx[hdr.succ1] <= endRPO && f.blocks[hdr.succ1].loopDepth >= hdr.loopDepth
+			if s0In && !s1In && len(f.blocks[hdr.succ0].preds) == 1 {
+				bodyBlk = hdr.succ0
+			} else if s1In && !s0In && len(f.blocks[hdr.succ1].preds) == 1 {
+				bodyBlk = hdr.succ1
+			}
+			if bodyBlk != railIRNoBlock {
+				bb := &f.blocks[bodyBlk]
+				bkept := bb.nodes[:0]
+				bodyHoisted := 0
+				for _, nid := range bb.nodes {
+					nd := &f.nodes[nid]
+					if nd.dead {
+						continue
+					}
+					canHoist := false
+					if bodyHoisted < 8 {
+						if nd.op.isPure() && nd.op != irPhi && nd.op != irParam && !nd.op.isConst() {
+							switch nd.op {
+							case irSelect:
+								canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1) && isInvariant(nd.arg2)
+							default:
+								if nd.arg1 == railIRNoVal || nd.op == irI32Eqz || nd.op == irI64Eqz {
+									canHoist = isInvariant(nd.arg0)
+								} else {
+									canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1)
+								}
+							}
+						} else if nd.op == irGlobalGet {
+							if nd.sub == 1 {
+								canHoist = true
+							} else if nd.imm32 < 64 {
+								canHoist = (loopWrittenGlobals & (1 << nd.imm32)) == 0
+							} else {
+								canHoist = !loopWritesHighGlobal
+							}
+						}
+					}
+					if canHoist {
+						nd.block = preID
+						appendToPreheader(nid)
+						bodyHoisted++
+						continue
+					}
+					bkept = append(bkept, nid)
+				}
+				bb.nodes = bkept
+			}
+		}
 		// Also hoist non-remat constants from all inner blocks dominated by hdrID
 		// to preID (constants are pure and never trap; avoid hoisting arbitrary
 		// cold-arm pure ops that extend live ranges and inflate loop pressure).
@@ -618,7 +686,7 @@ func (f *irFunc) runLICM(guardMode bool) {
 				nd := &f.nodes[nid]
 				if !nd.dead && nd.op.isConst() && !nd.remat {
 					nd.block = preID
-					f.blocks[preID].nodes = append(f.blocks[preID].nodes, nid)
+					appendToPreheader(nid)
 					continue
 				}
 				bk = append(bk, nid)
@@ -2895,6 +2963,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				bNd := &f.nodes[nd.arg0]
 				cNd := &f.nodes[nd.arg1]
 				if !bNd.dead && bNd.physReg != regNone && !phiCoalesced[nd.arg0] &&
+					(bNd.op == irParam || (bNd.op != irPhi && f.blocks[bNd.block].loopDepth == 0)) &&
 					cNd.op.isConst() && finalEnd[nd.arg0] >= finalEnd[v] {
 					immOK := nd.op == irI32Add || nd.op == irI32Sub
 					if !immOK {
@@ -3102,6 +3171,10 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, words int, rpoIdx []int) {
 					afterFP = afterFP.add(vn.physReg)
 				} else {
 					afterGP = afterGP.add(vn.physReg)
+				}
+			} else if vn.remat && !vn.op.isConst() && vn.arg0 != railIRNoVal && int(vn.arg0) < nNodes {
+				if br := f.nodes[vn.arg0].physReg; br != regNone {
+					afterGP = afterGP.add(br)
 				}
 			}
 			if depth == 0 && vn.block == bid && ((int(v) < len(f.fused) && f.fused[v]) || vn.op.isCompare() || vn.op == irI32Shl || vn.op == irI64Shl) {
