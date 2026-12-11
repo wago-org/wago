@@ -73,6 +73,7 @@ type irBuilder struct {
 	unreachable    bool
 	memEpoch       uint32
 	inlineDepth    int
+	inlineNodes    int
 	inliningStack  [4]int // local func indices currently being inlined (prevents recursion)
 	gvn            [256]irGVNEntry
 	gvnUndo        []irGVNUndo
@@ -483,6 +484,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				return errRailIRFallback
 			}
 			b.loopDepth++
+			b.fn.hasAnyLoop = true
 			b.memEpoch++
 			hdrBlk, err := b.newBlock(b.loopDepth)
 			if err != nil {
@@ -1167,7 +1169,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 		return errRailIRFallback
 	}
 	// Zero-copy ValueID inlining for small acyclic local callees (including if/else/block/nested calls)!
-	if b.inlineDepth < 3 && b.allowInline && len(b.fn.nodes) < railIRMaxNodes-256 && len(b.fn.blocks) < railIRMaxBlocks-16 {
+	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < 2048 && len(b.fn.nodes) < railIRMaxNodes-256 && len(b.fn.blocks) < railIRMaxBlocks-16 {
 		c := &b.m.Code[localIdx]
 		isRec := localIdx == b.funcIdx
 		for d := 0; d < b.inlineDepth; d++ {
@@ -1178,7 +1180,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 		}
 		maxInlineBytes := 192
 		if b.loopDepth > 0 {
-			maxInlineBytes = 256
+			maxInlineBytes = 384
 		}
 		if !isRec && len(c.BodyBytes) <= maxInlineBytes && b.canInlineAcyclicCallee(c.BodyBytes) {
 			p := len(ft.Params)
@@ -1186,7 +1188,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 			for _, lr := range c.Locals.Runs {
 				nLoc += int(lr.Count)
 			}
-			if nLoc <= 16 && len(b.valStack) >= p {
+			if nLoc <= 24 && len(b.valStack) >= p {
 				lTypes := make([]machineType, 0, nLoc)
 				typesOK := true
 				for _, pt := range ft.Params {
@@ -1255,11 +1257,13 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 						hdrBlk:    inlineExitBlk,
 						gvnMark:   len(b.gvnUndo),
 					}}
+					nodesBefore := len(b.fn.nodes)
 					b.inliningStack[b.inlineDepth] = localIdx
 					b.inlineDepth++
 					subR := wasm.NewReader(c.BodyBytes)
 					err = b.lowerStream(subR, true)
 					b.inlineDepth--
+					b.inlineNodes += len(b.fn.nodes) - nodesBefore
 					b.curDefs = savedDefs
 					b.localTypes = savedTypes
 					b.ctrl = savedCtrl

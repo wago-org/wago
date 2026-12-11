@@ -362,6 +362,20 @@ type irFunc struct {
 	usedCSGP      regMask
 	usedCSFP      regMask
 	hasAnyCall    bool
+	hasAnyLoop    bool
+
+	// Pooled scratch buffers reused across compilations (zero per-function heap allocs).
+	raLiveIn  []uint64
+	raLiveOut []uint64
+	raDef     []uint64
+	raUse     []uint64
+	raStart   []int32
+	raEnd     []int32
+	raWeight  []uint64
+	raLastUse []int32
+	raPhiTgt  []uint16
+	raPhiSrc  []uint16
+	raRPOIdx  []int
 }
 
 type irCallSitePos struct {
@@ -416,6 +430,7 @@ func acquireIRFunc() *irFunc {
 	f.usedCSGP = 0
 	f.usedCSFP = 0
 	f.hasAnyCall = false
+	f.hasAnyLoop = false
 	return f
 }
 

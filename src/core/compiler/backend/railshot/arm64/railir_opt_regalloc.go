@@ -788,11 +788,21 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	nNodes := len(f.nodes)
 	nBlocks := len(f.blocks)
 	words := (nNodes + 63) / 64
-	liveIn := make([]uint64, nBlocks*words)
-	liveOut := make([]uint64, nBlocks*words)
+	bsLen := nBlocks * words
+	allocU64 := func(buf *[]uint64, n int) []uint64 {
+		if cap(*buf) < n {
+			*buf = make([]uint64, n)
+		} else {
+			*buf = (*buf)[:n]
+			clear(*buf)
+		}
+		return *buf
+	}
+	liveIn := allocU64(&f.raLiveIn, bsLen)
+	liveOut := allocU64(&f.raLiveOut, bsLen)
 	// Per-block gen (use-before-def) and kill (defs in block) sets.
-	blkUse := make([]uint64, nBlocks*words)
-	blkDef := make([]uint64, nBlocks*words)
+	blkUse := allocU64(&f.raUse, bsLen)
+	blkDef := allocU64(&f.raDef, bsLen)
 	setBit := func(arr []uint64, bid uint16, v uint16) {
 		if v == railIRNoVal || int(v) >= nNodes {
 			return
@@ -929,8 +939,15 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	}
 
 	// Build exact conservative live intervals [ivStart, ivEnd].
-	ivStart := make([]int32, nNodes)
-	ivEnd := make([]int32, nNodes)
+	if cap(f.raStart) < nNodes {
+		f.raStart = make([]int32, nNodes)
+		f.raEnd = make([]int32, nNodes)
+	} else {
+		f.raStart = f.raStart[:nNodes]
+		f.raEnd = f.raEnd[:nNodes]
+	}
+	ivStart := f.raStart
+	ivEnd := f.raEnd
 	for i := range f.nodes {
 		nd := &f.nodes[i]
 		if nd.dead || !nd.op.hasResult() || (nd.op.isConst() && nd.remat) || rpoIdx[nd.block] < 0 {
@@ -1026,13 +1043,24 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 		return uint64(1) << (5 * uint(d)) // 1, 32, 1024, 32768, 1M, 33M, 1B (never overflows uint64!)
 	}
-	valWeight := make([]uint64, nNodes)
+	if cap(f.raWeight) < nNodes {
+		f.raWeight = make([]uint64, nNodes)
+	} else {
+		f.raWeight = f.raWeight[:nNodes]
+		clear(f.raWeight)
+	}
+	valWeight := f.raWeight
 	addW := func(v uint16, w uint64) {
 		if v != railIRNoVal && int(v) < nNodes {
 			valWeight[v] += w
 		}
 	}
-	lastRealUse := make([]int32, nNodes)
+	if cap(f.raLastUse) < nNodes {
+		f.raLastUse = make([]int32, nNodes)
+	} else {
+		f.raLastUse = f.raLastUse[:nNodes]
+	}
+	lastRealUse := f.raLastUse
 	for i := range lastRealUse {
 		lastRealUse[i] = -1
 	}
@@ -1188,8 +1216,15 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// Build bidirectional Phi coalescing hints:
 	// - phiTargetOf[src] = phiVal (backedge/merge input -> Phi reg)
 	// - phiSourceOf[phiVal] = first non-const incoming value (Phi -> entry input reg)
-	phiTargetOf := make([]uint16, nNodes)
-	phiSourceOf := make([]uint16, nNodes)
+	if cap(f.raPhiTgt) < nNodes {
+		f.raPhiTgt = make([]uint16, nNodes)
+		f.raPhiSrc = make([]uint16, nNodes)
+	} else {
+		f.raPhiTgt = f.raPhiTgt[:nNodes]
+		f.raPhiSrc = f.raPhiSrc[:nNodes]
+	}
+	phiTargetOf := f.raPhiTgt
+	phiSourceOf := f.raPhiSrc
 	for i := range phiTargetOf {
 		phiTargetOf[i] = railIRNoVal
 		phiSourceOf[i] = railIRNoVal

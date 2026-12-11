@@ -456,7 +456,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 		}
 		if b.term == irTermBranch && b.termCond != railIRNoVal && prevEmit == b.termCond && !e.fused[prevEmit] {
 			cnd := &e.ir.nodes[b.termCond]
-			if cnd.op.isCompare() && cnd.block == bid && e.useCount[b.termCond] == 1 {
+			if (cnd.op.isCompare() || cnd.op == irI32And) && cnd.block == bid && e.useCount[b.termCond] == 1 {
 				e.fused[b.termCond] = true
 			}
 		}
@@ -549,6 +549,15 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 	nd := &e.ir.nodes[v]
 	switch nd.op {
+	case irI32And:
+		r0 := e.loadGP(nd.arg0, X0)
+		bNd := &e.ir.nodes[nd.arg1]
+		if bNd.op == irConstI32 && e.f.a.TstImm32(r0, uint32(bNd.imm64)) {
+			return a64.CondNE
+		}
+		r1 := e.loadGP(nd.arg1, X1)
+		e.f.a.TstReg(r0, r1, true)
+		return a64.CondNE
 	case irI32Eqz:
 		r := e.loadGP(nd.arg0, X0)
 		e.f.a.CmpImm32(r, 0)
@@ -2479,14 +2488,16 @@ func tryCompileRailIR(
 	}
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll {
-		if !hints.flags.has(hintHasLoop) || hints.flags.has(hintModuleEH) {
+		hasLoop := hints.flags.has(hintHasLoop)
+		isHotAcyclic := !hasLoop && hints.flags.has(hintHasInlineLoopCall) && len(body) >= 96 && len(body) <= 8192
+		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH) {
 			return nil, nil, 0, errRailIRFallback
 		}
 		if len(body) < 96 || len(body) > 32768 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 		// Keep small tight kernels on Level 1 where Wago's NEON loop vectorizers shine.
-		if nLocals < 10 && len(body) < 300 {
+		if hasLoop && nLocals < 10 && len(body) < 300 {
 			return nil, nil, 0, errRailIRFallback
 		}
 	} else if hints.flags.has(hintModuleEH) || len(body) > 32768 || nLocals > railIRMaxLocals {
@@ -2519,7 +2530,7 @@ func tryCompileRailIR(
 	ir.computeRPO()
 	// Defer simple call-free array/numeric innermost loops to Level 1 where
 	// Wago's NEON SIMD auto-vectorizers and scalar loop unrollers apply.
-	if !forceAll && !ir.hasAnyCall {
+	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall {
 		rpoIdx := make([]int, len(ir.blocks))
 		for i := range rpoIdx {
 			rpoIdx[i] = -1
@@ -2562,8 +2573,12 @@ func tryCompileRailIR(
 		}
 	}
 	ir.runDCE()
-	ir.runLICM(guardMode)
-	ir.splitCallFreeLoopExits()
+	if ir.hasAnyLoop {
+		ir.runLICM(guardMode)
+		if ir.hasAnyCall {
+			ir.splitCallFreeLoopExits()
+		}
+	}
 
 	var excludeGP regMask
 	if !guardMode {
@@ -2632,7 +2647,7 @@ func tryCompileRailIR(
 				totalLoopSpills += blkSpills
 			}
 		}
-		if (hasBigLoopBrTable && maxLoopPhis >= 6) || maxBlockSpills > 8 || (ir.hasAnyCall && totalLoopSpills > 20) {
+		if (hasBigLoopBrTable && maxLoopPhis >= 4) || maxBlockSpills > 8 || (ir.hasAnyCall && totalLoopSpills > 20) {
 			return nil, nil, 0, errRailIRFallback
 		}
 	}
