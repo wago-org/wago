@@ -486,7 +486,7 @@ func buildRailIR(
 		valStack:       make([]uint16, 0, 64),
 		ctrl:           make([]irCtrlFrame, 0, 32),
 		gvnUndo:        make([]irGVNUndo, 0, 128),
-		defPool:        make([]uint16, 0, len(localTypes)*8),
+		defPool:        irf.raDefPool[:0],
 	}
 	for i := range b.gvn {
 		b.gvn[i].block = railIRNoBlock
@@ -542,9 +542,22 @@ func buildRailIR(
 	})
 
 	r := wasm.NewReader(body)
+	if cap(b.defPool) <= 65536 {
+		irf.raDefPool = b.defPool[:0]
+	} else {
+		irf.raDefPool = nil
+	}
 	if err := b.lowerStream(r, false); err != nil {
+		if cap(b.defPool) <= 65536 {
+			irf.raDefPool = b.defPool[:0]
+		}
 		releaseIRFunc(irf)
 		return nil, err
+	}
+	if cap(b.defPool) <= 65536 {
+		irf.raDefPool = b.defPool[:0]
+	} else {
+		irf.raDefPool = nil
 	}
 	return irf, nil
 }
@@ -1338,7 +1351,6 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 	r := wasm.NewReader(body)
 	var imm wasm.InstructionImmediate
 	calls := 0
-	coldCalls := 0
 	loops := 0
 	for r.HasNext() {
 		op, err := r.Byte()
@@ -1358,23 +1370,10 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			}
 			continue
 		case 0x10:
-			if b.classifier.ClassifyInto(r, op, &imm) != nil {
-				return false, 0, 0
-			}
-			// Cold never-returning panic/bounds-check call (`call $panic; unreachable`):
-			// allow up to 2 cold panics in small loop helpers (capped separately in lowerCall).
-			if nextOp, ok := r.Peek(); ok && nextOp == 0x00 {
-				coldCalls++
-				if coldCalls > 2 {
-					return false, 0, 0
-				}
-				continue
-			}
 			calls++
 			if calls > 1 {
 				return false, 0, 0
 			}
-			continue
 		case 0x02, 0x04:
 			if _, err := r.I64(); err != nil {
 				return false, 0, 0
@@ -1387,12 +1386,8 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			return false, 0, 0
 		}
 	}
-	if loops > 0 && (calls > 0 || coldCalls > 0) {
+	if loops > 0 && calls > 0 {
 		return false, 0, 0
-	}
-	if calls == 0 && coldCalls > 0 {
-		// Encode cold-panic-only callees as calls = -1 so lowerCall caps them at 256B in loops.
-		return true, -1, loops
 	}
 	return true, calls, loops
 }
@@ -1433,8 +1428,6 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				okInline = st > 0
 				if st == 2 {
 					calleeCalls = 1
-				} else if st == 3 {
-					calleeCalls = -1
 				}
 			} else {
 				var calleeLoops int
@@ -1447,16 +1440,12 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 						b.inlineCache[localIdx] = -1
 					} else if calleeCalls == 0 {
 						b.inlineCache[localIdx] = 1
-					} else if calleeCalls < 0 {
-						b.inlineCache[localIdx] = 3
 					} else {
 						b.inlineCache[localIdx] = 2
 					}
 				}
 			}
-			allowThis := okInline && (calleeCalls == 0 ||
-				(calleeCalls < 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 256) ||
-				(b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))
+			allowThis := okInline && (calleeCalls == 0 || (b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))
 			if allowThis {
 				p := len(ft.Params)
 				nLoc := p

@@ -106,12 +106,18 @@ type irEmitter struct {
 	x16BaseVal    uint16 // ValueID whose X26+UXTW(val) is currently cached in X16
 	x16BaseReg    Reg    // physical reg holding x16BaseVal
 	scratchGPVal  [2]uint16
+	scratchFPVal  [2]uint16
 	curEmitNode   uint16
 }
 
 func (e *irEmitter) clobberScratchGP() {
 	e.scratchGPVal[0] = railIRNoVal
 	e.scratchGPVal[1] = railIRNoVal
+}
+
+func (e *irEmitter) clobberScratchFP() {
+	e.scratchFPVal[0] = railIRNoVal
+	e.scratchFPVal[1] = railIRNoVal
 }
 
 func (e *irEmitter) clobberX16() {
@@ -181,6 +187,9 @@ func (e *irEmitter) loadImmGP(dst Reg, imm uint64, is64 bool) {
 }
 
 func (e *irEmitter) loadImmFP(dst Reg, bits uint64, f64 bool) {
+	if dst == 0 || dst == 1 {
+		e.scratchFPVal[dst] = railIRNoVal
+	}
 	if bits == 0 {
 		e.f.a.FmovFromGpr(dst, a64.XZR, f64)
 		return
@@ -289,6 +298,20 @@ func (e *irEmitter) loadFP(v uint16, scratch Reg) Reg {
 		e.loadImmFP(scratch, nd.imm64, nd.typ == mtF64)
 		return scratch
 	}
+	if scratch == 0 || scratch == 1 {
+		if e.scratchFPVal[scratch] == v {
+			return scratch
+		}
+		other := Reg(1) - scratch
+		if e.scratchFPVal[other] == v {
+			e.f.a.FmovReg(scratch, other, true)
+			e.scratchFPVal[scratch] = v
+			return scratch
+		}
+		e.f.a.FLoadDisp(scratch, SP, e.spillOff(nd.homeSlot), true)
+		e.scratchFPVal[scratch] = v
+		return scratch
+	}
 	e.f.a.FLoadDisp(scratch, SP, e.spillOff(nd.homeSlot), true)
 	return scratch
 }
@@ -316,12 +339,18 @@ func (e *irEmitter) destFP(nd *irNode, scratch Reg) Reg {
 	if nd.physReg != regNone {
 		return nd.physReg
 	}
+	if scratch == 0 || scratch == 1 {
+		e.scratchFPVal[scratch] = railIRNoVal
+	}
 	return scratch
 }
 
 func (e *irEmitter) commitFP(nd *irNode, r Reg) {
 	if nd.physReg == regNone && nd.homeSlot >= 0 {
 		e.f.a.FStoreDisp(SP, e.spillOff(nd.homeSlot), r, true)
+		if (r == 0 || r == 1) && e.curEmitNode != railIRNoVal {
+			e.scratchFPVal[r] = e.curEmitNode
+		}
 	}
 }
 
@@ -379,6 +408,8 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool) {
 	if !isFloat {
 		e.clobberX16()
 		e.clobberScratchGP()
+	} else {
+		e.clobberScratchFP()
 	}
 	var pending []irParMove
 	var consts []irParMove
@@ -1890,7 +1921,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 func (e *irEmitter) emitMemCopy(nd *irNode) {
 	e.clobberX16()
 	e.clobberScratchGP()
+	e.clobberScratchFP()
 	defer e.clobberScratchGP()
+	defer e.clobberScratchFP()
 	a := e.f.a
 	rDst := e.loadGP(nd.arg0, X0)
 	a.MovReg32(X0, rDst)
@@ -2866,6 +2899,7 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 	e.emitParallelMoves(gpMoves, false)
 	e.emitParallelMoves(fpMoves, true)
 	e.clobberScratchGP()
+	e.clobberScratchFP()
 
 	blOff := e.f.a.Bl()
 	e.f.relocs = append(e.f.relocs, callReloc{
@@ -2998,6 +3032,7 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	e.emitParallelMoves(gpMoves, false)
 	e.emitParallelMoves(fpMoves, true)
 	e.clobberScratchGP()
+	e.clobberScratchFP()
 
 	a.Blr(LR)
 
@@ -3337,6 +3372,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		if !fallthroughOnly {
 			e.clobberX16()
 			e.clobberScratchGP()
+			e.clobberScratchFP()
 		}
 		for ni := 0; ni < len(b.nodes); ni++ {
 			nid := b.nodes[ni]

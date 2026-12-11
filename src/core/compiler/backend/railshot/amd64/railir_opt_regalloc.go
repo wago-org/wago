@@ -2365,12 +2365,20 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// block backwards from liveOut[bid] (+ termCond).
 	var csLive []uint64
 	if len(f.callSites) > 0 {
-		csLive = make([]uint64, len(f.callSites)*words)
-		csByNode := make(map[uint16]int, len(f.callSites))
-		for ci := range f.callSites {
-			csByNode[f.callSites[ci].nodeID] = ci
+		csLive = allocU64(&f.raCSLive, len(f.callSites)*words)
+		if cap(f.raCSByNode) < nNodes {
+			f.raCSByNode = make([]int32, nNodes)
+		} else {
+			f.raCSByNode = f.raCSByNode[:nNodes]
 		}
-		curLive := make([]uint64, words)
+		csByNode := f.raCSByNode
+		for i := range csByNode {
+			csByNode[i] = -1
+		}
+		for ci := range f.callSites {
+			csByNode[f.callSites[ci].nodeID] = int32(ci)
+		}
+		curLive := allocU64(&f.raCurLive, words)
 		setCur := func(v uint16) {
 			if v == railIRNoVal || int(v) >= nNodes || ivStart[v] < 0 {
 				return
@@ -2383,7 +2391,13 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 			curLive[int(v)/64] &^= 1 << (v & 63)
 		}
-		visitedBlk := make(map[uint16]bool, len(f.callSites))
+		if cap(f.raVisitedBlk) < nBlocks {
+			f.raVisitedBlk = make([]bool, nBlocks)
+		} else {
+			f.raVisitedBlk = f.raVisitedBlk[:nBlocks]
+			clear(f.raVisitedBlk)
+		}
+		visitedBlk := f.raVisitedBlk
 		for ci := range f.callSites {
 			bid := f.nodes[f.callSites[ci].nodeID].block
 			if visitedBlk[bid] {
@@ -2403,8 +2417,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 				clrCur(nid)
 				if nd.op == irCall || nd.op == irCallIndirect {
-					if idx, ok := csByNode[nid]; ok {
-						copy(csLive[idx*words:idx*words+words], curLive)
+					if idx := csByNode[nid]; idx >= 0 {
+						copy(csLive[int(idx)*words:int(idx)*words+words], curLive)
 					}
 					for k := uint16(0); k < nd.arg1; k++ {
 						setCur(f.extraArgs[nd.arg0+k])

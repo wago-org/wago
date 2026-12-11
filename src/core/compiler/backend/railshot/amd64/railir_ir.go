@@ -397,9 +397,14 @@ type irFunc struct {
 	raRPOIdx   []int
 	raIdom     []int
 	raHintReg  []Reg
-	raUseCount []uint16
-	raDefEpoch []uint16
-	fused      []bool
+	raUseCount   []uint16
+	raDefEpoch   []uint16
+	raDefPool    []uint16
+	raCSLive     []uint64
+	raCurLive    []uint64
+	raCSByNode   []int32
+	raVisitedBlk []bool
+	fused        []bool
 }
 
 type irCallSitePos struct {
