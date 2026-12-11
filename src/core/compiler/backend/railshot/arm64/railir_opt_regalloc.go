@@ -138,7 +138,91 @@ func (f *irFunc) runDCE() {
 	}
 
 	for i := range f.nodes {
-		f.nodes[i].dead = !live[i]
+		nd := &f.nodes[i]
+		nd.dead = !live[i]
+		if nd.op.isConst() {
+			nd.remat = true
+		}
+	}
+
+	// Mark multi-word i64 constants and non-zero float constants used inside
+	// loops (or >= 2 times) as register-allocatable (remat=false) so LICM hoists
+	// them out of loops instead of emitting 4x MOVZ/MOVK per iteration!
+	constUses := make([]uint16, n)
+	constInLoop := make([]bool, n)
+	countUse := func(v uint16, inLoop bool) {
+		if v == railIRNoVal || int(v) >= n || !f.nodes[v].op.isConst() {
+			return
+		}
+		constUses[v]++
+		if inLoop {
+			constInLoop[v] = true
+		}
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		inLoop := b.loopDepth > 0
+		if b.termCond != railIRNoVal {
+			countUse(b.termCond, inLoop)
+		}
+		for _, nid := range b.phis {
+			if f.nodes[nid].dead {
+				continue
+			}
+			p := &f.phis[f.nodes[nid].arg0]
+			for i := uint16(0); i < p.inCount; i++ {
+				inp := f.phiInputs[p.inStart+uint32(i)]
+				if inp.pred != railIRNoBlock {
+					countUse(inp.val, f.blocks[inp.pred].loopDepth > 0)
+				}
+			}
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			switch nd.op {
+			case irCall, irCallIndirect:
+				for i := uint16(0); i < nd.arg1; i++ {
+					countUse(f.extraArgs[nd.arg0+i], inLoop)
+				}
+			case irSelect:
+				countUse(nd.arg0, inLoop)
+				countUse(nd.arg1, inLoop)
+				countUse(nd.arg2, inLoop)
+			case irParam, irGlobalGet, irMemSize, irUnreachable, irNop:
+			default:
+				countUse(nd.arg0, inLoop)
+				if nd.arg1 != railIRNoVal && nd.op != irLoad && nd.op != irGlobalSet {
+					countUse(nd.arg1, inLoop)
+				}
+			}
+		}
+	}
+	for i := range f.nodes {
+		nd := &f.nodes[i]
+		if nd.dead || !nd.op.isConst() {
+			continue
+		}
+		if !constInLoop[i] && constUses[i] < 2 {
+			continue
+		}
+		switch nd.op {
+		case irConstI64:
+			// Multi-word 64-bit constant (needs >= 2 MOVZ/MOVK insns): hoist & allocate!
+			if nd.imm64 > 0xFFFF && ^nd.imm64 > 0xFFFF {
+				nd.remat = false
+			}
+		case irConstF32:
+			if (nd.imm64 & 0x7FFFFFFF) != 0 {
+				nd.remat = false
+			}
+		case irConstF64:
+			if (nd.imm64 & 0x7FFFFFFFFFFFFFFF) != 0 {
+				nd.remat = false
+			}
+		}
 	}
 }
 
@@ -209,7 +293,7 @@ func (f *irFunc) runLICM() {
 			return dr >= 0 && dr < hdrRPO
 		}
 
-		// Hoist invariant pure ops and (if read-only loop) invariant loads from hdrID.
+		// Hoist invariant pure ops, non-remat constants, and (if read-only loop) invariant loads from hdrID.
 		// Hoisting from hdrID alone guarantees unconditional first-iteration execution
 		// (5-part LICM safety without speculating past any branch or trap!).
 		kept := hdr.nodes[:0]
@@ -220,7 +304,9 @@ func (f *irFunc) runLICM() {
 				continue
 			}
 			canHoist := false
-			if nd.op.isPure() && nd.op != irPhi && nd.op != irParam && !nd.op.isConst() {
+			if nd.op.isConst() && !nd.remat {
+				canHoist = true
+			} else if nd.op.isPure() && nd.op != irPhi && nd.op != irParam && !nd.op.isConst() {
 				switch nd.op {
 				case irSelect:
 					canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1) && isInvariant(nd.arg2)
@@ -245,6 +331,22 @@ func (f *irFunc) runLICM() {
 			kept = append(kept, nid)
 		}
 		hdr.nodes = kept
+		// Also hoist non-remat constants from all inner blocks of this loop to preID
+		// (constants are pure and never trap!).
+		for ri := hdrRPO + 1; ri <= endRPO; ri++ {
+			b := &f.blocks[f.rpo[ri]]
+			bk := b.nodes[:0]
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if !nd.dead && nd.op.isConst() && !nd.remat {
+					nd.block = preID
+					f.blocks[preID].nodes = append(f.blocks[preID].nodes, nid)
+					continue
+				}
+				bk = append(bk, nid)
+			}
+			b.nodes = bk
+		}
 	}
 }
 
@@ -269,7 +371,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		pos += 2
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
-			if nd.dead || nd.op.isConst() {
+			if nd.dead || (nd.op.isConst() && nd.remat) {
 				nd.pos = pos
 				continue
 			}
@@ -307,7 +409,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			return
 		}
 		nd := &f.nodes[v]
-		if nd.dead || !nd.op.hasResult() || nd.op.isConst() || rpoIdx[nd.block] < 0 {
+		if nd.dead || !nd.op.hasResult() || (nd.op.isConst() && nd.remat) || rpoIdx[nd.block] < 0 {
 			return
 		}
 		arr[int(bid)*words+int(v)/64] |= 1 << (v & 63)
@@ -442,7 +544,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	ivEnd := make([]int32, nNodes)
 	for i := range f.nodes {
 		nd := &f.nodes[i]
-		if nd.dead || !nd.op.hasResult() || nd.op.isConst() || rpoIdx[nd.block] < 0 {
+		if nd.dead || !nd.op.hasResult() || (nd.op.isConst() && nd.remat) || rpoIdx[nd.block] < 0 {
 			ivStart[i] = -1
 			continue
 		}
@@ -527,17 +629,99 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 	}
 
+	// Compute loop-depth-weighted use/def frequency for each value so linear-scan
+	// eviction keeps hot inner-loop values in registers and spills cold outer values.
+	depthWeight := func(d uint8) uint32 {
+		switch d {
+		case 0:
+			return 1
+		case 1:
+			return 16
+		case 2:
+			return 256
+		default:
+			return 4096
+		}
+	}
+	valWeight := make([]uint32, nNodes)
+	addW := func(v uint16, w uint32) {
+		if v != railIRNoVal && int(v) < nNodes {
+			valWeight[v] += w
+		}
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		w := depthWeight(b.loopDepth)
+		for _, nid := range b.phis {
+			if !f.nodes[nid].dead {
+				addW(nid, w*2)
+				p := &f.phis[f.nodes[nid].arg0]
+				for i := uint16(0); i < p.inCount; i++ {
+					inp := f.phiInputs[p.inStart+uint32(i)]
+					if inp.pred != railIRNoBlock && rpoIdx[inp.pred] >= 0 {
+						addW(inp.val, depthWeight(f.blocks[inp.pred].loopDepth))
+					}
+				}
+			}
+		}
+		if b.termCond != railIRNoVal {
+			addW(b.termCond, w)
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || (nd.op.isConst() && nd.remat) {
+				continue
+			}
+			addW(nid, w)
+			switch nd.op {
+			case irCall, irCallIndirect:
+				for i := uint16(0); i < nd.arg1; i++ {
+					addW(f.extraArgs[nd.arg0+i], w)
+				}
+			case irSelect:
+				addW(nd.arg0, w)
+				addW(nd.arg1, w)
+				addW(nd.arg2, w)
+			case irParam, irGlobalGet, irMemSize, irUnreachable, irNop,
+				irConstI32, irConstI64, irConstF32, irConstF64:
+			default:
+				addW(nd.arg0, w)
+				if nd.arg1 != railIRNoVal && nd.op != irLoad && nd.op != irGlobalSet {
+					addW(nd.arg1, w)
+				}
+			}
+		}
+	}
+
 	// Build sorted intervals list and tag call crossings.
 	f.intervals = f.intervals[:0]
 	for v := 0; v < nNodes; v++ {
 		if ivStart[v] < 0 {
 			continue
 		}
+		nd := &f.nodes[v]
+		w := valWeight[v]
+		if nd.op.isConst() {
+			// Constants are slightly cheaper to rematerialize than spilling a mutable value.
+			w = (w + 1) / 2
+		}
+		if w == 0 {
+			w = 1
+		}
+		// Chaitin-Briggs / Wimmer-Franz spill-cost density: weight per unit live-range length
+		// so hot tight inner-loop intervals beat long cold function-spanning intervals!
+		span := uint64(ivEnd[v] - ivStart[v] + 4)
+		density := uint32((uint64(w) * 1024) / span)
+		if density == 0 {
+			density = 1
+		}
 		iv := irInterval{
 			val:     uint16(v),
 			start:   ivStart[v],
 			end:     ivEnd[v],
-			isFloat: f.nodes[v].typ.isFloat(),
+			weight:  density,
+			isFloat: nd.typ.isFloat(),
+			isConst: nd.op.isConst(),
 			hintReg: regNone,
 		}
 		for _, cs := range f.callSites {
@@ -558,34 +742,47 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 
 	// 3. Linear-scan allocation for GP and FP banks independently.
 	rawGPCaller := []Reg{X9, X10, X11, X12, X13, X14, X15, X8, X2, X3, X4, X5, X6, X7, X24, X25, X27}
-	gpCallerRegs := make([]Reg, 0, len(rawGPCaller))
+	gpCalleeRegs := []Reg{X19, X20, X21, X22, X23}
+	fpCallerRegs := []Reg{16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 4, 5, 6, 7, 2, 3}
+	fpCalleeRegs := []Reg{8, 9, 10, 11, 12, 13, 14}
+
+	gpCallerRegs := make([]Reg, 0, len(rawGPCaller)+len(gpCalleeRegs))
 	for _, r := range rawGPCaller {
 		if !excludeGP.has(r) {
 			gpCallerRegs = append(gpCallerRegs, r)
 		}
 	}
-	gpCalleeRegs := []Reg{X19, X20, X21, X22, X23}
-	fpCallerRegs := []Reg{16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 4, 5, 6, 7, 2, 3}
-	fpCalleeRegs := []Reg{8, 9, 10, 11, 12, 13, 14}
-
-	// Filter callee-saved pools to the active module ABI masks.
+	// When calleeSavedABI is inactive, the Go->Wasm trampoline already saves/restores
+	// X19..X23 and D8..D14 at the boundary, so all of them are free caller-saved regs!
 	var csGP, csFP []Reg
-	for _, r := range gpCalleeRegs {
-		if calleeSavedGP.has(r) && !excludeGP.has(r) {
-			csGP = append(csGP, r)
+	if calleeSavedABI {
+		for _, r := range gpCalleeRegs {
+			if calleeSavedGP.has(r) && !excludeGP.has(r) {
+				csGP = append(csGP, r)
+			}
 		}
-	}
-	for _, r := range fpCalleeRegs {
-		if calleeSavedFP.has(r) {
-			csFP = append(csFP, r)
+		for _, r := range fpCalleeRegs {
+			if calleeSavedFP.has(r) {
+				csFP = append(csFP, r)
+			}
 		}
+	} else {
+		for _, r := range gpCalleeRegs {
+			if !excludeGP.has(r) {
+				gpCallerRegs = append(gpCallerRegs, r)
+			}
+		}
+		fpCallerRegs = append(fpCallerRegs, fpCalleeRegs...)
 	}
 
-	// Build Phi coalescing hints: if a value is an input to a Phi (e.g., loop
-	// backedge or merge), hint it toward the Phi's allocated register.
+	// Build bidirectional Phi coalescing hints:
+	// - phiTargetOf[src] = phiVal (backedge/merge input -> Phi reg)
+	// - phiSourceOf[phiVal] = first non-const incoming value (Phi -> entry input reg)
 	phiTargetOf := make([]uint16, nNodes)
+	phiSourceOf := make([]uint16, nNodes)
 	for i := range phiTargetOf {
 		phiTargetOf[i] = railIRNoVal
+		phiSourceOf[i] = railIRNoVal
 	}
 	for pi := range f.phis {
 		p := &f.phis[pi]
@@ -594,8 +791,13 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 		for i := uint16(0); i < p.inCount; i++ {
 			src := f.phiInputs[p.inStart+uint32(i)].val
-			if src != railIRNoVal && int(src) < nNodes && phiTargetOf[src] == railIRNoVal {
-				phiTargetOf[src] = p.valID
+			if src != railIRNoVal && int(src) < nNodes && !f.nodes[src].op.isConst() {
+				if phiTargetOf[src] == railIRNoVal {
+					phiTargetOf[src] = p.valID
+				}
+				if phiSourceOf[p.valID] == railIRNoVal {
+					phiSourceOf[p.valID] = src
+				}
 			}
 		}
 	}
@@ -605,10 +807,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 
 	allocateBank := func(isFloat bool, callerPool, calleePool []Reg) {
 		type activeItem struct {
-			ivIdx int
-			val   uint16
-			end   int32
-			reg   Reg
+			ivIdx  int
+			val    uint16
+			end    int32
+			weight uint32
+			reg    Reg
 		}
 		active := make([]activeItem, 0, 32)
 		var usedMask regMask
@@ -618,10 +821,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			if iv.isFloat != isFloat {
 				continue
 			}
-			// Expire finished intervals.
+			// Expire finished intervals (<= allows dest to reuse dead operand reg & coalesce Phi backedges!).
 			w := 0
 			for _, a := range active {
-				if a.end < iv.start {
+				if a.end <= iv.start {
 					usedMask = usedMask.remove(a.reg)
 					continue
 				}
@@ -636,10 +839,17 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				clob = iv.clobFP
 			}
 			pick := regNone
-			// Try Phi coalescing hint first if the target Phi already has a register.
+			// Try bidirectional Phi coalescing hint first.
 			if tgt := phiTargetOf[iv.val]; tgt != railIRNoVal {
 				if hr := f.nodes[tgt].physReg; hr != regNone && !usedMask.has(hr) && (!iv.crossCall || !clob.has(hr)) {
 					pick = hr
+				}
+			}
+			if pick == regNone {
+				if src := phiSourceOf[iv.val]; src != railIRNoVal {
+					if hr := f.nodes[src].physReg; hr != regNone && !usedMask.has(hr) && (!iv.crossCall || !clob.has(hr)) {
+						pick = hr
+					}
 				}
 			}
 			tryPool := func(pool []Reg) Reg {
@@ -660,7 +870,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			if pick != regNone {
 				f.nodes[iv.val].physReg = pick
 				usedMask = usedMask.add(pick)
-				active = append(active, activeItem{ivIdx: idx, val: iv.val, end: iv.end, reg: pick})
+				active = append(active, activeItem{ivIdx: idx, val: iv.val, end: iv.end, weight: iv.weight, reg: pick})
 				if isFloat {
 					if calleeSavedFP.has(pick) {
 						f.usedCSFP = f.usedCSFP.add(pick)
@@ -673,11 +883,15 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				continue
 			}
 
-			// Spill furthest-ending active interval (Belady heuristic) if compatible.
+			// Evict lowest-weight compatible active interval (tie-break by furthest end).
 			bestVictim := -1
 			for ai, a := range active {
-				if a.end > iv.end && (!iv.crossCall || !clob.has(a.reg)) {
-					if bestVictim < 0 || a.end > active[bestVictim].end {
+				if iv.crossCall && clob.has(a.reg) {
+					continue
+				}
+				if a.weight < iv.weight || (a.weight == iv.weight && a.end > iv.end) {
+					if bestVictim < 0 || a.weight < active[bestVictim].weight ||
+						(a.weight == active[bestVictim].weight && a.end > active[bestVictim].end) {
 						bestVictim = ai
 					}
 				}
@@ -687,21 +901,26 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				reg := vItem.reg
 				f.nodes[vItem.val].physReg = regNone
 				vIV := f.intervals[vItem.ivIdx]
-				if isFloat {
-					fpSpills = append(fpSpills, shared.HomeHull{HomeID: uint16(len(fpSpillVals)), StartInst: uint32(vIV.start), EndInst: uint32(vIV.end), Width: 8})
+				if vIV.isConst {
+					// Evicted constant falls back to zero-spill-slot rematerialization!
+					f.nodes[vItem.val].remat = true
+				} else if isFloat {
+					fpSpills = append(fpSpills, shared.HomeHull{HomeID: uint16(len(fpSpillVals)), StartInst: uint32(vIV.start), EndInst: uint32(vIV.end + 1), Width: 8})
 					fpSpillVals = append(fpSpillVals, vItem.val)
 				} else {
-					gpSpills = append(gpSpills, shared.HomeHull{HomeID: uint16(len(gpSpillVals)), StartInst: uint32(vIV.start), EndInst: uint32(vIV.end), Width: 8})
+					gpSpills = append(gpSpills, shared.HomeHull{HomeID: uint16(len(gpSpillVals)), StartInst: uint32(vIV.start), EndInst: uint32(vIV.end + 1), Width: 8})
 					gpSpillVals = append(gpSpillVals, vItem.val)
 				}
 				f.nodes[iv.val].physReg = reg
-				active[bestVictim] = activeItem{ivIdx: idx, val: iv.val, end: iv.end, reg: reg}
+				active[bestVictim] = activeItem{ivIdx: idx, val: iv.val, end: iv.end, weight: iv.weight, reg: reg}
 				continue
 			}
 
-			// Spill current interval.
+			// Spill current interval (or rematerialize if constant).
 			f.nodes[iv.val].physReg = regNone
-			if isFloat {
+			if iv.isConst {
+				f.nodes[iv.val].remat = true
+			} else if isFloat {
 				fpSpills = append(fpSpills, shared.HomeHull{HomeID: uint16(len(fpSpillVals)), StartInst: uint32(iv.start), EndInst: uint32(iv.end + 1), Width: 8})
 				fpSpillVals = append(fpSpillVals, iv.val)
 			} else {

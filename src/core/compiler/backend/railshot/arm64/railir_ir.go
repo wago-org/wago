@@ -262,6 +262,7 @@ type irNode struct {
 	typ      machineType
 	sub      uint8  // mem kind or flags
 	dead     bool   // marked dead by DCE
+	remat    bool   // true if constant is rematerialized at uses (no reg/slot)
 	arg0     uint16 // ValueID or extraArgs start or phiIdx
 	arg1     uint16 // ValueID or extraArgs count
 	arg2     uint16 // ValueID (for irSelect)
@@ -328,7 +329,9 @@ type irInterval struct {
 	val       uint16
 	start     int32
 	end       int32
+	weight    uint32 // loop-depth-weighted spill cost
 	isFloat   bool
+	isConst   bool
 	crossCall bool
 	clobGP    regMask // union of clobbered GP regs across calls inside [start, end]
 	clobFP    regMask // union of clobbered FP regs across calls inside [start, end]
