@@ -1404,7 +1404,7 @@ func (e *irEmitter) emitMemFill(nd *irNode) {
 				a.MovRegReg32(RAX, rVal)
 				a.AluRI(4, RAX, 0xFF, false)
 				a.MovImm64(RCX, 0x0101010101010101)
-				a.ImulRR(RAX, RCX, true)
+				a.IMul(RAX, RCX, true)
 			}
 			ni := int32(n)
 			switch {
