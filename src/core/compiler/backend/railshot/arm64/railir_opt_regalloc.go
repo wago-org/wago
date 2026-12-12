@@ -4115,7 +4115,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 					liveP++
 				}
 			}
-			if !hasSub && liveP <= 16 && len(f.nodes) < railIRMaxNodes-16 {
+			if !hasSub && liveP <= 10 && len(f.nodes) < railIRMaxNodes-16 {
 				isArm64AddSubImm := func(v int64) bool {
 					if v < 0 {
 						v = -v
@@ -4536,7 +4536,7 @@ func (f *irFunc) promoteLoopMemScalars(
 ) {
 	hdr := &f.blocks[hdrID]
 	pre := &f.blocks[preID]
-	if pre.term != irTermJump || hdr.term != irTermBranch || len(hdr.preds) != 2 || len(hdr.phis) > 16 || len(f.nodes) >= railIRMaxNodes-32 {
+	if pre.term != irTermJump || hdr.term != irTermBranch || len(hdr.preds) != 2 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-32 {
 		return
 	}
 	// Require a single-block loop (hdr -> hdr backedge, hdr -> exitBlk dedicated exit).
@@ -4813,7 +4813,7 @@ func (f *irFunc) reduceLoopMulIVs(
 ) {
 	hdr := &f.blocks[hdrID]
 	pre := &f.blocks[preID]
-	if pre.term != irTermJump || len(hdr.phis) == 0 || len(hdr.phis) > 16 || len(f.nodes) >= railIRMaxNodes-32 {
+	if pre.term != irTermJump || len(hdr.phis) == 0 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-32 {
 		return
 	}
 	// Only strength-reduce innermost loops so added recurrence Phis never stay
@@ -5149,7 +5149,7 @@ func (f *irFunc) reduceLoopMulIVs(
 	// Pattern 1: invBase + ((iv + invOff) << s2)          -> ptr_phi += (step << s2)
 	// Pattern 2: invBase + ((invOff + (iv << s1)) << s2)  -> ptr_phi += (step << (s1+s2))
 	// 100% bit-exact in modular 32/64-bit arithmetic (zero overflow assumption!).
-	if len(hdr.phis) >= 17 || len(f.nodes) >= railIRMaxNodes-24 {
+	if len(hdr.phis) >= 11 || len(f.nodes) >= railIRMaxNodes-24 {
 		return
 	}
 	type addrCand struct {
@@ -5161,7 +5161,7 @@ func (f *irFunc) reduceLoopMulIVs(
 		s2      uint8
 		stride  int64
 	}
-	maxAddrCands := 18 - len(hdr.phis)
+	maxAddrCands := 12 - len(hdr.phis)
 	if maxAddrCands > 3 {
 		maxAddrCands = 3
 	}
@@ -5489,7 +5489,7 @@ func (f *irFunc) promoteLoopHostPtrIVs(
 	var xLimitCache map[uint16]uint16
 	promoted := 0
 	for _, p := range hdr.phis {
-		if promoted >= 6 || len(f.nodes) >= railIRMaxNodes-32 {
+		if promoted >= 4 || len(f.nodes) >= railIRMaxNodes-32 {
 			break
 		}
 		pnd := &f.nodes[p]
