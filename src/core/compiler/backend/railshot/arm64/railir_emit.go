@@ -3503,6 +3503,34 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 				at = a.Cbz32(e.loadGP(cnd.arg0, X1))
 			case irI64Eqz:
 				at = a.Cbz64(e.loadGP(cnd.arg0, X1))
+			case irI32Eq:
+				if e.ir.nodes[cnd.arg1].op == irConstI32 && e.ir.nodes[cnd.arg1].imm64 == 0 {
+					at = a.Cbz32(e.loadGP(cnd.arg0, X1))
+				} else {
+					cc := e.emitCompareToFlags(b.termCond)
+					at = a.Bcond(cc)
+				}
+			case irI32Ne:
+				if e.ir.nodes[cnd.arg1].op == irConstI32 && e.ir.nodes[cnd.arg1].imm64 == 0 {
+					at = a.Cbnz32(e.loadGP(cnd.arg0, X1))
+				} else {
+					cc := e.emitCompareToFlags(b.termCond)
+					at = a.Bcond(cc)
+				}
+			case irI64Eq:
+				if e.ir.nodes[cnd.arg1].op == irConstI64 && e.ir.nodes[cnd.arg1].imm64 == 0 {
+					at = a.Cbz64(e.loadGP(cnd.arg0, X1))
+				} else {
+					cc := e.emitCompareToFlags(b.termCond)
+					at = a.Bcond(cc)
+				}
+			case irI64Ne:
+				if e.ir.nodes[cnd.arg1].op == irConstI64 && e.ir.nodes[cnd.arg1].imm64 == 0 {
+					at = a.Cbnz64(e.loadGP(cnd.arg0, X1))
+				} else {
+					cc := e.emitCompareToFlags(b.termCond)
+					at = a.Bcond(cc)
+				}
 			default:
 				cc := e.emitCompareToFlags(b.termCond)
 				at = a.Bcond(cc)
