@@ -122,7 +122,7 @@ func omit(t reflect.Type, field string) bool {
 			// to the compiler process that backed the source slice.
 			return field == "arena" || field == "nativePayloadSize"
 		case "validateMemo":
-			return field == "execution" || field == "once" || field == "err" || field == "hostThunks" || field == "structuralCallIdentities"
+			return field == "execution" || field == "once" || field == "err" || field == "hostThunks" || field == "structuralCallIdentities" || field == "preallocLazy"
 		case "compiledCacheIndexes":
 			// The generated factory installs its own finalizer. Carrying this
 			// owner pointer would also serialize a cycle back to the input.

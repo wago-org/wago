@@ -294,7 +294,7 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 	if calleeSavedABIEnabled && lazyHasAnyCall && !lazyHasUnsupportedDyn && !profileEnabled && len(opts.CustomInstructions) == 0 && !opts.Interruptible && !policy.CompactNative &&
 		opts.GCFrameRoots == nil && !opts.GCStructHelpers && !opts.GCArrayHelpers && !opts.GCV6ABI {
 		csGP = calleeSavedGPBaseMask
-		if opts.ElideBoundsChecks {
+		if opts.ElideBoundsChecks && !guardVecEligible && (!hasMem0 || !mem0.Shared) {
 			csGP = calleeSavedGPGuardMask
 		}
 		if hasEH {

@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	goruntime "runtime"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
@@ -85,6 +86,23 @@ func (*Compiled) instantiable() {}
 // It accepts InstantiateOptions, Imports, nil, or no second argument. The Imports
 // form keeps older callers source-compatible while the options struct remains the
 // extensible form for newer code.
+var instantiatePathWarmed atomic.Bool
+
+//go:noinline
+func warmBoxedInterfaceSpan(v any) bool {
+	return v != nil
+}
+
+//go:noinline
+func warmFastInstantiatePath() {
+	if instantiatePathWarmed.Swap(true) {
+		return
+	}
+	var zero InstantiateOptions
+	_ = isZeroInstantiateOptions(&zero)
+	_ = warmBoxedInterfaceSpan(zero)
+}
+
 func Instantiate(source Instantiable, opts ...any) (*Instance, error) {
 	if s, ok := source.(*Compiled); ok && s != nil && !codeProfileEnabled && !standaloneBareImage && !standaloneStopsBeforeInstance {
 		defaultOpts := len(opts) == 0

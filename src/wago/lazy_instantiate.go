@@ -768,6 +768,7 @@ func (c *Compiled) computeFastLazyEligibility(memo *validateMemo, s *Compiled) {
 	pre.inst.lazyBacking.Store(&pre.lazy)
 	pre.inst.executionFlags.Store(flags)
 	memo.preallocLazy.Store(pre)
+	warmFastInstantiatePath()
 }
 
 // tryFastLazyInstantiate handles the common direct Runtime.Instantiate(ctx, mod)

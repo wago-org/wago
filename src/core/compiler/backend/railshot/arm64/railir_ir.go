@@ -378,28 +378,28 @@ type irFunc struct {
 	hasAnyLoop    bool
 
 	// Pooled scratch buffers reused across compilations (zero per-function heap allocs).
-	raLiveIn     []uint64
-	raLiveOut    []uint64
-	raDef        []uint64
-	raUse        []uint64
-	raStart      []int32
-	raEnd        []int32
-	raWeight     []uint64
-	raLastUse    []int32
-	raPhiTgt     []uint16
-	raPhiSrc     []uint16
-	raRPOIdx     []int
-	raIdom       []int
-	raDomIn      []int32
-	raDomOut     []int32
-	raDomHead    []int32
-	raDomNext    []int32
-	raDomStack   []int32
-	raDirtyBlk   []bool
-	raNextDirty  []bool
-	raHintReg    []Reg
-	raUseCount   []uint16
-	raDefEpoch   []uint16
+	raLiveIn       []uint64
+	raLiveOut      []uint64
+	raDef          []uint64
+	raUse          []uint64
+	raStart        []int32
+	raEnd          []int32
+	raWeight       []uint64
+	raLastUse      []int32
+	raPhiTgt       []uint16
+	raPhiSrc       []uint16
+	raRPOIdx       []int
+	raIdom         []int
+	raDomIn        []int32
+	raDomOut       []int32
+	raDomHead      []int32
+	raDomNext      []int32
+	raDomStack     []int32
+	raDirtyBlk     []bool
+	raNextDirty    []bool
+	raHintReg      []Reg
+	raUseCount     []uint16
+	raDefEpoch     []uint16
 	raDefPool      []uint16
 	raCurDefs      []uint16
 	raValStack     []uint16
@@ -410,11 +410,11 @@ type irFunc struct {
 	raDCELive      []bool
 	raDCEWork      []uint16
 	raCSLiveVals   []uint16
-	raCSLiveOff  []uint32
-	raCSLiveEnd  []uint32
-	raCurLive    []uint64
-	raCSByNode   []int32
-	raVisitedBlk []bool
+	raCSLiveOff    []uint32
+	raCSLiveEnd    []uint32
+	raCurLive      []uint64
+	raCSByNode     []int32
+	raVisitedBlk   []bool
 	raValToCross   []uint16
 	raCrossToVal   []uint16
 	raDefStart     []uint32

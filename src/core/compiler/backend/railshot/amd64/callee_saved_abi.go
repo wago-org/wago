@@ -31,7 +31,7 @@ const (
 
 var calleeSavedABIEnabled = os.Getenv("WAGO_AMD64_CALLEE_SAVED_ABI") != "0"
 
-func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenPolicy, allHints []funcHints, modGlobals []moduleGlobalPin, guardMode bool) (regMask, regMask) {
+func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenPolicy, allHints []funcHints, modGlobals []moduleGlobalPin, guardMode, guardVectorCache bool) (regMask, regMask) {
 	if !calleeSavedABIEnabled || profileEnabled || len(opts.CustomInstructions) != 0 || opts.Interruptible || policy.CompactNative {
 		return 0, 0
 	}
@@ -56,7 +56,11 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 		return 0, 0
 	}
 	gp := calleeSavedGPBaseMask
-	if guardMode {
+	threadedMem0 := false
+	if mt, ok := m.MemoryType(0); ok && mt.Shared {
+		threadedMem0 = true
+	}
+	if guardMode && !guardVectorCache && !threadedMem0 {
 		gp = calleeSavedGPGuardMask
 	}
 	if hasModuleEH {
@@ -143,6 +147,25 @@ func (f *fn) isCalleeSavedLocalIndex(x int) bool {
 		return f.calleeSavedFPMask.has(d.reg)
 	}
 	return f.calleeSavedGPMask.has(d.reg)
+}
+
+// reconcileWrapperCallLocals restores any callee-saved pinned locals on the
+// cold wrapper/cross-instance arm of a descriptor call diamond so both arms
+// converge with identical register residency at the join label.
+func (f *fn) reconcileWrapperCallLocals(fastLocals []localDef) {
+	if !f.calleeSavedABI || len(f.pinnedLocals) == 0 {
+		return
+	}
+	for _, x := range f.pinnedLocals {
+		if x < 0 || x >= len(fastLocals) || x >= len(f.locals) {
+			continue
+		}
+		fast := fastLocals[x]
+		if (fast.state == lsReg || fast.state == lsStackReg) && f.locals[x].state == lsMem {
+			f.loadLocalReg(x, fast.reg, fast.isFloat)
+			f.locals[x].state = fast.state
+		}
+	}
 }
 
 // publishCalleeSavedLocalsForEH writes any dirty callee-saved pinned locals to

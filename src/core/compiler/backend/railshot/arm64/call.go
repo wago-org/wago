@@ -3130,6 +3130,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		}
 		f.pinned = f.pinned.remove(code)
 		f.release(code)
+		fastLocals := append([]localDef(nil), f.locals...)
 		done := f.a.Branch()
 
 		f.patchBranch19(wrapper, f.a.Len())
@@ -3145,6 +3146,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		f.st64(linMemReg, -int32(offSpillRegion), code)
 		f.release(code)
 		f.emitIndirectCallHomeAware(ft, home, targetContext, rootOffsets, recordRoots)
+		f.reconcileWrapperCallLocals(fastLocals)
 		f.patchBranch26(done, f.a.Len())
 		return nil
 	}

@@ -937,6 +937,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
 		}
 		f.pinned = f.pinned.remove(code)
+		fastLocals := append([]localDef(nil), f.locals...)
 		done := f.a.Branch()
 		f.patchBranch19(wrapper, f.a.Len())
 		f.locals = savedLocals
@@ -955,6 +956,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		f.validateWrapperDescriptor(kind, home)
 		f.release(kind)
 		f.emitIndirectCallHomeAware(ft, home, targetContext, rootOffsets, recordRoots)
+		f.reconcileWrapperCallLocals(fastLocals)
 		f.patchBranch26(done, f.a.Len())
 		return nil
 	}

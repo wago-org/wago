@@ -3195,6 +3195,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		}
 		f.pinned = f.pinned.remove(code)
 		f.release(code)
+		fastLocals := append([]localDef(nil), f.locals...)
 		done := f.a.JmpPlaceholder()
 
 		f.a.PatchRel32(wrapper, f.a.Len())
@@ -3211,6 +3212,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 			f.gcFrameRoots.RecordCallsite(sameReturn, 0, rootOffsets)
 			f.gcFrameRoots.RecordCallsite(crossReturn, 64, rootOffsets)
 		}
+		f.reconcileWrapperCallLocals(fastLocals)
 		f.a.PatchRel32(done, f.a.Len())
 		return nil
 	}
@@ -3917,6 +3919,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		}
 		f.pinned = f.pinned.remove(code)
 		f.release(code)
+		fastLocals := append([]localDef(nil), f.locals...)
 		done := f.a.JmpPlaceholder()
 
 		f.a.PatchRel32(wrapper, f.a.Len())
@@ -3942,6 +3945,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 			f.gcFrameRoots.RecordCallsite(sameReturn, 0, rootOffsets)
 			f.gcFrameRoots.RecordCallsite(crossReturn, 64, rootOffsets)
 		}
+		f.reconcileWrapperCallLocals(fastLocals)
 		f.a.PatchRel32(done, f.a.Len())
 		return nil
 	}

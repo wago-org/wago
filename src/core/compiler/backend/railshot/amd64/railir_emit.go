@@ -2784,13 +2784,12 @@ func tryCompileRailIR(
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
-		isHotAcyclic := !hasLoop && len(body) >= 160 &&
-			((hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 12 && len(body) <= 4096) ||
-				(!hints.flags.has(hintHasCall) && !hints.hasNonDirectCall() && nLocals >= 32 && len(body) <= 8192))
+		isHotAcyclic := !hasLoop && len(body) >= 256 &&
+			hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintHasTailCall) || hints.hasUnsupportedDynamicCall() {
 			return nil, nil, 0, errRailIRFallback
 		}
-		minBody := 160
+		minBody := 256
 		if len(m.Code) >= 64 {
 			minBody = 448
 		}
@@ -2835,7 +2834,12 @@ func tryCompileRailIR(
 	ir.computeRPO()
 	// Defer compact call-free innermost loops (<= 2048B) to Level 1's SIMD vectorizers/unrollers.
 	if !forceAll && ir.hasAnyLoop && len(body) <= 2048 {
-		rpoIdx := make([]int, len(ir.blocks))
+		if cap(ir.raRPOIdx) < len(ir.blocks) {
+			ir.raRPOIdx = make([]int, len(ir.blocks))
+		} else {
+			ir.raRPOIdx = ir.raRPOIdx[:len(ir.blocks)]
+		}
+		rpoIdx := ir.raRPOIdx
 		for i := range rpoIdx {
 			rpoIdx[i] = -1
 		}
@@ -2903,6 +2907,7 @@ func tryCompileRailIR(
 	if ir.hasAnyLoop {
 		if ir.rotateTopTestedLoops(idomValid) {
 			idomValid = false
+			ir.runDCE()
 		}
 		ir.runLICM(guardMode, idomValid)
 		if ir.unrollCountedLoops() {

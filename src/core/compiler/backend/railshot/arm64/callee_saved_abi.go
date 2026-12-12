@@ -222,6 +222,27 @@ func (f *fn) emitCalleeSaveMasksAt(saveGP, saveFP regMask, off int32) {
 	}
 }
 
+// reconcileWrapperCallLocals restores any callee-saved pinned locals on the
+// cold wrapper/cross-instance arm of a descriptor call diamond so both arms
+// converge with identical register residency at the join label.
+func (f *fn) reconcileWrapperCallLocals(fastLocals []localDef) {
+	if !f.calleeSavedABI || f.pinSlotMask == 0 {
+		return
+	}
+	for m := f.pinSlotMask; m != 0; m &= m - 1 {
+		slot := bits.TrailingZeros64(m)
+		x := int(f.pinnedLocals[slot])
+		if x >= len(fastLocals) || x >= len(f.locals) {
+			continue
+		}
+		fast := fastLocals[x]
+		if (fast.state == lsReg || fast.state == lsStackReg) && f.locals[x].state == lsMem {
+			f.loadLocalReg(x, fast.reg, fast.isFloat)
+			f.locals[x].state = fast.state
+		}
+	}
+}
+
 func (f *fn) emitCalleeRestoreMasksAt(saveGP, saveFP regMask, off int32) {
 	var gp [8]Reg
 	ng := 0

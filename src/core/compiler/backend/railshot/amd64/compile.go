@@ -2183,7 +2183,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.mappedOperands = shouldMapOperands(totalBody)
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints)
 		sc.v6GCABI = opts.GCV6ABI
-		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
+		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode, guardVectorCache)
 		sc.calleeClobbers = buildAMD64CalleeClobbers(m, allHints)
 		sc.amd64Features = opts.AMD64Features
 		sc.guardVectorCache = guardVectorCache
@@ -2460,7 +2460,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints)
 	v6GCABI := opts.GCV6ABI
-	calleeSavedGP, calleeSavedFP := moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
+	calleeSavedGP, calleeSavedFP := moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode, guardVectorCache)
 	calleeClobbers := buildAMD64CalleeClobbers(m, allHints)
 	var waveGroups [][]int
 	var funcWave []uint32

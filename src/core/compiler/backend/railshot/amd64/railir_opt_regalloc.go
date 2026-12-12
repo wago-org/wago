@@ -958,6 +958,9 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool) {
 					} else {
 						loopHasUnknownStore = true
 					}
+				} else if nd.op == irMemGrow {
+					loopHasCall = true
+					loopHasUnknownStore = true
 				} else if nd.op == irMemCopy || nd.op == irMemFill {
 					loopHasUnknownStore = true
 				} else if nd.op == irGlobalSet {

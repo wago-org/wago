@@ -200,7 +200,7 @@ func TestFastLazyTableIndirectAndOOBElem(t *testing.T) {
 	oobElemWasm := buildFastLazyTestModule(
 		buildFastLazyTestSection(1, []byte{1, 0x60, 0, 0}),
 		buildFastLazyTestSection(3, []byte{1, 0}),
-		buildFastLazyTestSection(4, []byte{1, 0x70, 0x00, 1}), // table size 1
+		buildFastLazyTestSection(4, []byte{1, 0x70, 0x00, 1}),                // table size 1
 		buildFastLazyTestSection(9, []byte{1, 0x00, 0x41, 0x05, 0x0b, 1, 0}), // offset 5 > 1 (OOB!)
 		buildFastLazyTestCode([]byte{0x0b}),
 	)

@@ -98,32 +98,32 @@ type irJumpTable struct {
 }
 
 type irEmitter struct {
-	f                *fn
-	ir               *irFunc
-	wrapperABI       bool
-	wrapperResPtrOff int32
-	wrapperArgBase   int32
-	wrapperResOff    int32
-	spillBase        int32
-	callSaveBase     int32
-	frameSize        int32
-	useCount       []uint16
-	fused          []bool
-	skipped        []bool
-	branchPatches  []irBranchPatch
-	coldStubs      []irColdEdgeStub
-	truncStubs     []irTruncStub
-	jumpTables     []irJumpTable
-	tablePatches   []irTablePatch
-	modGlobalReg   map[uint32]Reg
-	x16BaseVal     uint16 // ValueID whose X26+UXTW(val)+x16BasePage is currently cached in X16
-	x16BaseReg     Reg    // physical reg holding x16BaseVal
-	x16BasePage    uint32 // 4 KiB-aligned page offset added to X16 (0 if none)
-	x16HostBaseVal uint16 // ValueID of spilled/remat irHostBase/irHostConstBase cached in X16
-	x16PageValid   bool   // X16 holds X26 + x16Page (4 KiB aligned)
-	x16Page        uint64
-	x16GlobalValid bool // X16 holds &globals[x16GlobalIdx]
-	x16GlobalIdx   uint32
+	f                  *fn
+	ir                 *irFunc
+	wrapperABI         bool
+	wrapperResPtrOff   int32
+	wrapperArgBase     int32
+	wrapperResOff      int32
+	spillBase          int32
+	callSaveBase       int32
+	frameSize          int32
+	useCount           []uint16
+	fused              []bool
+	skipped            []bool
+	branchPatches      []irBranchPatch
+	coldStubs          []irColdEdgeStub
+	truncStubs         []irTruncStub
+	jumpTables         []irJumpTable
+	tablePatches       []irTablePatch
+	modGlobalReg       map[uint32]Reg
+	x16BaseVal         uint16 // ValueID whose X26+UXTW(val)+x16BasePage is currently cached in X16
+	x16BaseReg         Reg    // physical reg holding x16BaseVal
+	x16BasePage        uint32 // 4 KiB-aligned page offset added to X16 (0 if none)
+	x16HostBaseVal     uint16 // ValueID of spilled/remat irHostBase/irHostConstBase cached in X16
+	x16PageValid       bool   // X16 holds X26 + x16Page (4 KiB aligned)
+	x16Page            uint64
+	x16GlobalValid     bool // X16 holds &globals[x16GlobalIdx]
+	x16GlobalIdx       uint32
 	scratchGPVal       [2]uint16
 	scratchFPVal       [2]uint16
 	flagsValid         bool
@@ -4800,7 +4800,7 @@ func tryCompileRailIR(
 	// Defer small/medium call-free array-map/stencil kernels (<= 2048B, no br_table)
 	// to Level 1 where Wago's NEON SIMD auto-vectorizers apply. Never defer large
 	// multi-loop solvers (> 2048B) or br_table VMs/parsers that L1 cannot vectorize.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 2048 {
+	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 2048 && len(ir.rpo) <= 16 {
 		hasBrTab := false
 		for _, bid := range ir.rpo {
 			if ir.blocks[bid].term == irTermBrTable {
@@ -4821,6 +4821,8 @@ func tryCompileRailIR(
 			for i, bid := range ir.rpo {
 				rpoIdx[bid] = i
 			}
+			hasSimpleMemLoop := false
+			hasComplexInnerLoop := false
 			for ri, bid := range ir.rpo {
 				hdr := &ir.blocks[bid]
 				if !hdr.isLoopHdr {
@@ -4860,9 +4862,16 @@ func tryCompileRailIR(
 						}
 					}
 				}
-				if !hasNested && loopBlks <= 2 && loopNodes <= 64 && len(hdr.phis) <= 6 && (hasLoad || hasStore) {
-					return nil, nil, 0, errRailIRFallback
+				if !hasNested {
+					if loopBlks <= 2 && loopNodes <= 64 && len(hdr.phis) <= 6 && (hasLoad || hasStore) {
+						hasSimpleMemLoop = true
+					} else {
+						hasComplexInnerLoop = true
+					}
 				}
+			}
+			if hasSimpleMemLoop && !hasComplexInnerLoop {
+				return nil, nil, 0, errRailIRFallback
 			}
 		}
 	}
@@ -4899,6 +4908,7 @@ func tryCompileRailIR(
 	if ir.hasAnyLoop {
 		if ir.rotateTopTestedLoops(idomValid) {
 			idomValid = false
+			ir.runDCE()
 		}
 		memBelow4GiB := false
 		if guardMode {
