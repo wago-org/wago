@@ -1625,6 +1625,14 @@ func (e *irEmitter) emitNode(nid uint16) {
 		a.Mul32(d, r0, r1)
 		e.commitGP(nd, d)
 
+	case irI32Umulh:
+		r0 := e.loadGP(nd.arg0, X1)
+		r1 := e.loadGP(nd.arg1, X17)
+		d := e.destGP(nd, X1)
+		a.Umull(d, r0, r1)
+		a.LsrImm(d, d, 32+nd.sub, false)
+		e.commitGP(nd, d)
+
 	case irI64Umulh:
 		r0 := e.loadGP(nd.arg0, X1)
 		r1 := e.loadGP(nd.arg1, X17)
@@ -1652,15 +1660,15 @@ func (e *irEmitter) emitNode(nid uint16) {
 		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI64 {
 			switch bNd.imm64 {
 			case 3:
-				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, true)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, false)
 				e.commitGP(nd, d)
 				return
 			case 5:
-				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 2, true)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 2, false)
 				e.commitGP(nd, d)
 				return
 			case 9:
-				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 3, true)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 3, false)
 				e.commitGP(nd, d)
 				return
 			}
@@ -2282,7 +2290,6 @@ func (e *irEmitter) emitNode(nid uint16) {
 		}
 		vNd := &e.ir.nodes[nd.arg0]
 		if vNd.typ.isFloat() {
-			r := e.loadFP(nd.arg0, 1)
 			if !e.x16GlobalValid || e.x16GlobalIdx != nd.imm32 {
 				e.clobberX16()
 				e.f.ld64(X16, linMemReg, -int32(abi.GlobalsPtrOffset))
@@ -2290,7 +2297,16 @@ func (e *irEmitter) emitNode(nid uint16) {
 				e.x16GlobalValid = true
 				e.x16GlobalIdx = nd.imm32
 			}
-			a.FStoreDisp(X16, 0, r, vNd.typ == mtF64)
+			if vNd.op.isConst() && vNd.imm64 == 0 {
+				if vNd.typ == mtF64 {
+					e.f.st64(X16, 0, a64.XZR)
+				} else {
+					e.f.st32(X16, 0, a64.XZR)
+				}
+			} else {
+				r := e.loadFP(nd.arg0, 1)
+				a.FStoreDisp(X16, 0, r, vNd.typ == mtF64)
+			}
 		} else {
 			var r Reg
 			if vNd.op.isConst() && vNd.imm64 == 0 {
@@ -3161,6 +3177,153 @@ func (e *irEmitter) tryEmitLoadStorePair(nid1, nid2 uint16) bool {
 	return true
 }
 
+func (e *irEmitter) tryEmitPostIndexLoadStore(b *irBlock, ni int, nid uint16) bool {
+	if !e.f.guardMode {
+		return false
+	}
+	nd := &e.ir.nodes[nid]
+	if nd.dead || e.fused[nid] || (nd.op != irLoad && nd.op != irStore) {
+		return false
+	}
+	if nd.sub&irMemFlagMask != irMemHostBaseFlag || nd.imm32 != 0 || nd.arg0 == railIRNoVal {
+		return false
+	}
+	baseID := nd.arg0
+	baseNode := &e.ir.nodes[baseID]
+	pReg := baseNode.physReg
+	if pReg == regNone || baseNode.remat || pReg == X1 || pReg == X16 || pReg == X17 {
+		return false
+	}
+	sub := nd.sub &^ irMemFlagMask
+	isFloat := sub == irMemF32 || sub == irMemF64
+	size := irMemSizeBytes(sub)
+	if size != 1 && size != 2 && size != 4 && size != 8 {
+		return false
+	}
+	if nd.op == irLoad && !isFloat && nd.physReg == pReg {
+		return false
+	}
+	if nd.op == irStore && !isFloat && e.ir.nodes[nd.arg1].physReg == pReg {
+		return false
+	}
+	usesBase := func(id uint16) bool {
+		if id == railIRNoVal {
+			return false
+		}
+		if id == baseID {
+			return true
+		}
+		un := &e.ir.nodes[id]
+		if un.physReg == pReg {
+			return true
+		}
+		if un.remat {
+			if un.arg0 == baseID || un.arg1 == baseID || un.arg2 == baseID {
+				return true
+			}
+			if un.arg0 != railIRNoVal && e.ir.nodes[un.arg0].physReg == pReg {
+				return true
+			}
+			if un.arg1 != railIRNoVal && e.ir.nodes[un.arg1].physReg == pReg {
+				return true
+			}
+			if un.arg2 != railIRNoVal && e.ir.nodes[un.arg2].physReg == pReg {
+				return true
+			}
+		}
+		return false
+	}
+	knid := railIRNoVal
+	var delta int64
+	limit := ni + 13
+	if limit > len(b.nodes) {
+		limit = len(b.nodes)
+	}
+	for ki := ni + 1; ki < limit; ki++ {
+		cid := b.nodes[ki]
+		cn := &e.ir.nodes[cid]
+		if cn.dead || cn.op == irNop || cn.op == irParam || cn.op == irPhi {
+			continue
+		}
+		if !cn.remat && !e.fused[cid] && cn.physReg == pReg && cn.homeSlot < 0 {
+			if cn.op == irI64Add {
+				if cn.arg0 == baseID && cn.arg1 != railIRNoVal && e.ir.nodes[cn.arg1].op == irConstI64 {
+					d := int64(e.ir.nodes[cn.arg1].imm64)
+					if d >= -256 && d <= 255 && d != 0 {
+						knid = cid
+						delta = d
+						break
+					}
+				} else if cn.arg1 == baseID && cn.arg0 != railIRNoVal && e.ir.nodes[cn.arg0].op == irConstI64 {
+					d := int64(e.ir.nodes[cn.arg0].imm64)
+					if d >= -256 && d <= 255 && d != 0 {
+						knid = cid
+						delta = d
+						break
+					}
+				}
+			} else if cn.op == irI64Sub {
+				if cn.arg0 == baseID && cn.arg1 != railIRNoVal && e.ir.nodes[cn.arg1].op == irConstI64 {
+					d := -int64(e.ir.nodes[cn.arg1].imm64)
+					if d >= -256 && d <= 255 && d != 0 {
+						knid = cid
+						delta = d
+						break
+					}
+				}
+			}
+		}
+		switch cn.op {
+		case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow,
+			irGlobalSet, irSpillGap, irReloadGap, irCopy, irUnreachable:
+			return false
+		}
+		if usesBase(cn.arg0) || usesBase(cn.arg1) || usesBase(cn.arg2) {
+			return false
+		}
+		if !cn.remat && cn.physReg == pReg {
+			return false
+		}
+	}
+	if knid == railIRNoVal {
+		return false
+	}
+	a := e.f.a
+	e.curEmitNode = nid
+	if nd.op == irLoad {
+		if isFloat {
+			d := e.destFP(nd, 1)
+			a.FLdrPost(d, pReg, int32(delta), sub == irMemF64)
+			e.clobberGP(pReg)
+			e.commitFP(nd, d)
+		} else {
+			signed, wide := irMemSignedWide(sub)
+			if nd.typ == mtI64 && (sub == irMemI8S || sub == irMemI16S) {
+				wide = true
+			}
+			d := e.destGP(nd, X1)
+			a.LdrPost(d, pReg, int32(delta), size, signed, wide)
+			e.clobberGP(pReg)
+			e.clobberGP(d)
+			e.commitGP(nd, d)
+		}
+	} else {
+		vn := &e.ir.nodes[nd.arg1]
+		if vn.op.isConst() && vn.imm64 == 0 {
+			a.StrPost(pReg, int32(delta), a64.XZR, size)
+		} else if isFloat {
+			v := e.loadFP(nd.arg1, 1)
+			a.FStrPost(pReg, int32(delta), v, sub == irMemF64)
+		} else {
+			v := e.loadGP(nd.arg1, X1)
+			a.StrPost(pReg, int32(delta), v, size)
+		}
+		e.clobberGP(pReg)
+	}
+	e.fused[knid] = true
+	return true
+}
+
 func (e *irEmitter) emitLoad(nd *irNode) {
 	a := e.f.a
 	sub := nd.sub &^ irMemFlagMask
@@ -3281,18 +3444,20 @@ func (e *irEmitter) emitStore(nd *irNode) {
 		base, disp, useIdx, idxReg = e.emitMemBase(nd.arg0, nd.imm32, size, sub)
 	}
 	if sub == irMemF32 || sub == irMemF64 {
-		f64 := sub == irMemF64
-		v := e.loadFP(nd.arg1, 15)
-		if useIdx {
-			if nd.sub&irMemScaledIdxFlag != 0 {
-				a.FStrIdxUXTWScaled(v, base, idxReg, f64)
+		if vn := &e.ir.nodes[nd.arg1]; !(vn.op.isConst() && vn.imm64 == 0) {
+			f64 := sub == irMemF64
+			v := e.loadFP(nd.arg1, 15)
+			if useIdx {
+				if nd.sub&irMemScaledIdxFlag != 0 {
+					a.FStrIdxUXTWScaled(v, base, idxReg, f64)
+				} else {
+					a.FStrIdxUXTW(v, base, idxReg, f64)
+				}
 			} else {
-				a.FStrIdxUXTW(v, base, idxReg, f64)
+				a.FStoreDisp(base, disp, v, f64)
 			}
-		} else {
-			a.FStoreDisp(base, disp, v, f64)
+			return
 		}
-		return
 	}
 	var v Reg
 	if vn := &e.ir.nodes[nd.arg1]; vn.op.isConst() && vn.imm64 == 0 {
@@ -4188,6 +4353,9 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 					ni = nj
 					continue
 				}
+				if e.tryEmitPostIndexLoadStore(b, ni, nid) {
+					continue
+				}
 			}
 			e.curEmitNode = nid
 			e.emitNode(nid)
@@ -4375,6 +4543,11 @@ func tryCompileRailIR(
 		if len(body) < 160 || len(body) > 98304 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
+		// On large multi-function modules (e.g. Rust/Go), keep tiny low-local cold
+		// helpers on Level 1 where all locals fit in registers at ~3x lower compile cost.
+		if len(m.Code) >= 32 && len(body) < 320 && nLocals < 10 && !hints.flags.has(hintHasInlineLoopCall) {
+			return nil, nil, 0, errRailIRFallback
+		}
 		// Keep tiny call-free kernels (< 640B, or < 1024B on large modules) on Level 1
 		// where Wago's NEON loop vectorizers shine without RailIR compile overhead.
 		callFreeMin := 640
@@ -4419,52 +4592,72 @@ func tryCompileRailIR(
 	}
 
 	ir.computeRPO()
-	// Defer simple call-free array/numeric innermost loops to Level 1 where
-	// Wago's NEON SIMD auto-vectorizers and scalar loop unrollers apply.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall {
-		if cap(ir.raRPOIdx) < len(ir.blocks) {
-			ir.raRPOIdx = make([]int, len(ir.blocks))
-		} else {
-			ir.raRPOIdx = ir.raRPOIdx[:len(ir.blocks)]
-		}
-		rpoIdx := ir.raRPOIdx
-		for i := range rpoIdx {
-			rpoIdx[i] = -1
-		}
-		for i, bid := range ir.rpo {
-			rpoIdx[bid] = i
-		}
-		for ri, bid := range ir.rpo {
-			hdr := &ir.blocks[bid]
-			if !hdr.isLoopHdr {
-				continue
+	// Defer small/medium call-free array-map/stencil kernels (<= 2560B, no br_table)
+	// to Level 1 where Wago's NEON SIMD auto-vectorizers apply. Never defer large
+	// functions (> 2560B) or br_table VMs/parsers that L1 cannot vectorize.
+	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 2560 {
+		hasBrTab := false
+		for _, bid := range ir.rpo {
+			if ir.blocks[bid].term == irTermBrTable {
+				hasBrTab = true
+				break
 			}
-			endRPO := ri
-			for _, p := range hdr.preds {
-				if rpoIdx[p] > endRPO {
-					endRPO = rpoIdx[p]
-				}
+		}
+		if !hasBrTab {
+			if cap(ir.raRPOIdx) < len(ir.blocks) {
+				ir.raRPOIdx = make([]int, len(ir.blocks))
+			} else {
+				ir.raRPOIdx = ir.raRPOIdx[:len(ir.blocks)]
 			}
-			if hdr.loopEndBlk != railIRNoBlock && rpoIdx[hdr.loopEndBlk] > endRPO {
-				endRPO = rpoIdx[hdr.loopEndBlk]
+			rpoIdx := ir.raRPOIdx
+			for i := range rpoIdx {
+				rpoIdx[i] = -1
 			}
-			loopBlks := 0
-			loopNodes := 0
-			hasNested := false
-			for j := ri; j <= endRPO; j++ {
-				b := &ir.blocks[ir.rpo[j]]
-				if b.loopDepth < hdr.loopDepth {
+			for i, bid := range ir.rpo {
+				rpoIdx[bid] = i
+			}
+			for ri, bid := range ir.rpo {
+				hdr := &ir.blocks[bid]
+				if !hdr.isLoopHdr {
 					continue
 				}
-				if j > ri && b.isLoopHdr {
-					hasNested = true
-					break
+				endRPO := ri
+				for _, p := range hdr.preds {
+					if rpoIdx[p] > endRPO {
+						endRPO = rpoIdx[p]
+					}
 				}
-				loopBlks++
-				loopNodes += len(b.nodes)
-			}
-			if !hasNested && loopBlks <= 2 && loopNodes <= 128 && len(hdr.phis) <= 6 {
-				return nil, nil, 0, errRailIRFallback
+				if hdr.loopEndBlk != railIRNoBlock && rpoIdx[hdr.loopEndBlk] > endRPO {
+					endRPO = rpoIdx[hdr.loopEndBlk]
+				}
+				loopBlks := 0
+				loopNodes := 0
+				hasNested := false
+				hasLoad := false
+				hasStore := false
+				for j := ri; j <= endRPO; j++ {
+					b := &ir.blocks[ir.rpo[j]]
+					if b.loopDepth < hdr.loopDepth {
+						continue
+					}
+					if j > ri && b.isLoopHdr {
+						hasNested = true
+						break
+					}
+					loopBlks++
+					loopNodes += len(b.nodes)
+					for _, nid := range b.nodes {
+						op := ir.nodes[nid].op
+						if op == irLoad {
+							hasLoad = true
+						} else if op == irStore {
+							hasStore = true
+						}
+					}
+				}
+				if !hasNested && loopBlks <= 2 && loopNodes <= 64 && len(hdr.phis) <= 6 && hasLoad && hasStore {
+					return nil, nil, 0, errRailIRFallback
+				}
 			}
 		}
 	}
@@ -4505,6 +4698,7 @@ func tryCompileRailIR(
 				memBelow4GiB = true
 			}
 		}
+		ir.lowerLoopConstDivRem()
 		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers, idomValid)
 		ir.unrollCountedLoops()
 		ir.dedupConstants()

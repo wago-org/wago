@@ -1760,6 +1760,112 @@ func (a *Asm) Stur32(rt, rn Reg, off int32) {
 	a.word(0xB8000000 | (uint32(off)&0x1FF)<<12 | r(rn)<<5 | r(rt))
 }
 
+// --- Post-indexed immediate loads/stores (off in -256..255): [rn], #off ---
+
+func (a *Asm) LdrPost(rt, rn Reg, off int32, size int, signed, wide bool) {
+	if off < -256 || off > 255 {
+		panic("arm64: LdrPost displacement out of range")
+	}
+	if regallocCheckEnabled {
+		a.regallocLoad(rt, rn, 0, false, size)
+		a.regallocGPWrites(regallocGPMask(rn, true))
+	}
+	var op uint32
+	switch size {
+	case 1:
+		if !signed {
+			op = 0x38400400
+		} else if wide {
+			op = 0x38800400
+		} else {
+			op = 0x38C00400
+		}
+	case 2:
+		if !signed {
+			op = 0x78400400
+		} else if wide {
+			op = 0x78800400
+		} else {
+			op = 0x78C00400
+		}
+	case 4:
+		if signed && wide {
+			op = 0xB8800400
+		} else {
+			op = 0xB8400400
+		}
+	case 8:
+		op = 0xF8400400
+	default:
+		panic("arm64: invalid LdrPost size")
+	}
+	a.word(op | (uint32(off)&0x1FF)<<12 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rt, false))
+	}
+}
+
+func (a *Asm) StrPost(rn Reg, off int32, rt Reg, size int) {
+	if off < -256 || off > 255 {
+		panic("arm64: StrPost displacement out of range")
+	}
+	if regallocCheckEnabled {
+		a.regallocStore(rn, 0, rt, false, size)
+		a.regallocGPWrites(regallocGPMask(rn, true))
+	}
+	var op uint32
+	switch size {
+	case 1:
+		op = 0x38000400
+	case 2:
+		op = 0x78000400
+	case 4:
+		op = 0xB8000400
+	case 8:
+		op = 0xF8000400
+	default:
+		panic("arm64: invalid StrPost size")
+	}
+	a.word(op | (uint32(off)&0x1FF)<<12 | r(rn)<<5 | r(rt))
+}
+
+func (a *Asm) FLdrPost(rt, rn Reg, off int32, f64 bool) {
+	if off < -256 || off > 255 {
+		panic("arm64: FLdrPost displacement out of range")
+	}
+	sz := 4
+	op := uint32(0xBC400400)
+	if f64 {
+		sz = 8
+		op = 0xFC400400
+	}
+	if regallocCheckEnabled {
+		a.regallocLoad(rt, rn, 0, true, sz)
+		a.regallocGPWrites(regallocGPMask(rn, true))
+	}
+	a.word(op | (uint32(off)&0x1FF)<<12 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(rt))
+	}
+}
+
+func (a *Asm) FStrPost(rn Reg, off int32, rt Reg, f64 bool) {
+	if off < -256 || off > 255 {
+		panic("arm64: FStrPost displacement out of range")
+	}
+	sz := 4
+	op := uint32(0xBC000400)
+	if f64 {
+		sz = 8
+		op = 0xFC000400
+	}
+	if regallocCheckEnabled {
+		a.regallocStore(rn, 0, rt, true, sz)
+		a.regallocGPWrites(regallocGPMask(rn, true))
+	}
+	a.word(op | (uint32(off)&0x1FF)<<12 | r(rn)<<5 | r(rt))
+}
+
 // Nop is the canonical A64 no-op.
 func (a *Asm) Nop() { a.word(0xD503201F) }
 

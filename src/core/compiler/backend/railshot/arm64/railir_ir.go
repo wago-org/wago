@@ -58,6 +58,7 @@ const (
 	irI32Add
 	irI32Sub
 	irI32Mul
+	irI32Umulh // (uint64(uint32(arg0)) * uint64(uint32(arg1))) >> (32 + sub)
 	irI32DivS
 	irI32DivU
 	irI32RemS
