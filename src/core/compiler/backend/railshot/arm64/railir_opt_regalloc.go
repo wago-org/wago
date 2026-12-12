@@ -473,9 +473,16 @@ func (f *irFunc) foldDominatedBranches() {
 		}
 	}
 
-	// Build dominator-tree child linked lists indexed by block ID.
-	firstChild := make([]int32, nBlks)
-	nextSib := make([]int32, nBlks)
+	// Build dominator-tree child linked lists indexed by block ID (stack-backed for <=256 blocks).
+	var firstChildBuf, nextSibBuf [256]int32
+	var firstChild, nextSib []int32
+	if nBlks <= len(firstChildBuf) {
+		firstChild = firstChildBuf[:nBlks]
+		nextSib = nextSibBuf[:nBlks]
+	} else {
+		firstChild = make([]int32, nBlks)
+		nextSib = make([]int32, nBlks)
+	}
 	for i := range firstChild {
 		firstChild[i] = -1
 		nextSib[i] = -1
@@ -1186,11 +1193,17 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 			b.nodes = bk
 		}
 		// Hoist loop-invariant host base addresses (X26 + UXTW(addr)) and static table
-		// bases (X26 + offset) in call-free loops so they never consume scarce
-		// callee-saved registers or trigger call-site saves.
-		if guardMode && !loopHasCall && (f.blocks[preID].term == irTermJump || f.blocks[preID].term == irTermBranch) {
+		// bases (X26 + offset) in guardMode. X26 never relocates on memory.grow in
+		// guardMode; in calling loops use a higher threshold (>=3 uses) so we only
+		// hoist heavily reused struct/table bases (which safely demote to RematDependent
+		// if callee-saved registers are full).
+		if guardMode && (f.blocks[preID].term == irTermJump || f.blocks[preID].term == irTermBranch) {
 			minBaseUses, maxBaseHoist := 2, 4
 			minConstUses, maxConstHoist := 1, 4
+			if loopHasCall {
+				minBaseUses, maxBaseHoist = 3, 2
+				minConstUses, maxConstHoist = 2, 2
+			}
 			baseUses := make(map[uint16]int)
 			var baseOrder []uint16
 			for ri := hdrRPO; ri <= endRPO; ri++ {
@@ -5135,7 +5148,15 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// RematDependent: demote spilled add/sub(reg, const) GEPs whose base register
 	// stays live and preserved across the entire interval, eliminating stack spill
 	// slots and [SP] traffic (e.g. LLVM-hoisted struct-field pointer offsets).
-	if len(gpSpills) > 0 {
+	hasRematCand := false
+	for _, v := range gpSpillVals {
+		op := f.nodes[v].op
+		if op == irI32Add || op == irI32Sub || op == irI64Add || op == irI64Sub {
+			hasRematCand = true
+			break
+		}
+	}
+	if hasRematCand {
 		noRemat := make([]bool, nNodes)
 		for _, bid := range f.rpo {
 			b := &f.blocks[bid]
@@ -5221,7 +5242,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		if nS == 0 {
 			return 0
 		}
-		if nS == 1 || len(f.phis) == 0 {
+		if nS < 4 || len(f.phis) == 0 {
 			slots, totalBytes := shared.PackHomeHulls(spills)
 			for i, s := range slots {
 				f.nodes[spillVals[i]].homeSlot = int16(baseSlot + int(s.Offset/8))

@@ -426,8 +426,15 @@ func (f *irFunc) foldDominatedBranches() {
 		}
 	}
 
-	firstChild := make([]int32, nBlks)
-	nextSib := make([]int32, nBlks)
+	var firstChildBuf, nextSibBuf [256]int32
+	var firstChild, nextSib []int32
+	if nBlks <= len(firstChildBuf) {
+		firstChild = firstChildBuf[:nBlks]
+		nextSib = nextSibBuf[:nBlks]
+	} else {
+		firstChild = make([]int32, nBlks)
+		nextSib = make([]int32, nBlks)
+	}
 	for i := range firstChild {
 		firstChild[i] = -1
 		nextSib[i] = -1
@@ -4248,7 +4255,15 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 
 	// RematDependent: demote spilled add/sub(reg, const) GEPs whose base register
 	// stays live and preserved across the entire interval, rematerializing via 1-insn LEA.
-	if len(gpSpills) > 0 {
+	hasRematCand := false
+	for _, v := range gpSpillVals {
+		op := f.nodes[v].op
+		if op == irI32Add || op == irI32Sub || op == irI64Add || op == irI64Sub {
+			hasRematCand = true
+			break
+		}
+	}
+	if hasRematCand {
 		noRemat := make([]bool, nNodes)
 		for pi := range f.phis {
 			p := &f.phis[pi]
@@ -4343,7 +4358,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		if nS == 0 {
 			return 0
 		}
-		if nS == 1 || len(f.phis) == 0 {
+		if nS < 4 || len(f.phis) == 0 {
 			slots, totalBytes := shared.PackHomeHulls(spills)
 			for i, s := range slots {
 				f.nodes[spillVals[i]].homeSlot = int16(baseSlot + int(s.Offset/8))
