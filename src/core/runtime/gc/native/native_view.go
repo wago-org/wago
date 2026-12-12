@@ -121,32 +121,39 @@ const (
 // NativeInstanceView adds the immutable module-local to canonical-domain type
 // map needed by generated type checks. Collector points at the shared view above.
 type NativeInstanceView struct {
-	Version         uint32
-	_               uint32
-	Collector       uintptr
-	LocalTypes      uintptr
-	LocalTypeCount  uint32
-	IdentityTypes   uint32
-	MutatorCtx      uintptr    // v6 shared Railshot ABI MutatorCtx pointer (non-zero iff v6 collector)
-	V6TypeHeaders   uintptr    // v6 precomputed 4-byte HeaderWord table indexed by local typeIndex
-	V6InlineHeaders [16]uint32 // v6 inline HeaderWord cache for local typeIndex 0..15 (avoids 1 dependent load)
+	Version           uint32
+	_                 uint32
+	Collector         uintptr
+	LocalTypes        uintptr
+	LocalTypeCount    uint32
+	IdentityTypes     uint32
+	MutatorCtx        uintptr    // v6 shared Railshot ABI MutatorCtx pointer (non-zero iff v6 collector)
+	V6TypeHeaders     uintptr    // v6 precomputed 4-byte HeaderWord table indexed by local typeIndex
+	V6InlineHeaders   [16]uint32 // v6 inline HeaderWord cache for local typeIndex 0..15 (avoids 1 dependent load)
+	V6SuperDisplay    uintptr    // v6 flat [V6SuperDisplayLen][16]uint32 supertype table indexed by v6 TypeID
+	V6SuperDisplayLen uint32     // number of rows in V6SuperDisplay
+	_                 uint32
 
-	// keepTypes / keepV6Headers are outside the native ABI prefix so Go GC keeps them alive.
-	keepTypes     []TypeID
-	keepV6Headers []uint32
+	// keepTypes / keepV6Headers / keepV6SuperDisplay are outside the native ABI prefix so Go GC keeps them alive.
+	keepTypes          []TypeID
+	keepV6Headers      []uint32
+	keepV6SuperDisplay [][16]uint32
 }
 
 const (
-	NativeInstanceViewVersionOffset         = 0
-	NativeInstanceViewCollectorOffset       = 8
-	NativeInstanceViewLocalTypesOffset      = 16
-	NativeInstanceViewLocalTypeCountOffset  = 24
-	NativeInstanceViewIdentityTypesOffset   = 28
-	NativeInstanceViewMutatorCtxOffset      = 32
-	NativeInstanceViewV6TypeHeadersOffset   = 40
-	NativeInstanceViewV6InlineHeadersOffset = 48
-	NativeInstanceViewV6InlineHeadersCount  = 16
-	NativeInstanceViewABISize               = 112
+	NativeInstanceViewVersionOffset           = 0
+	NativeInstanceViewCollectorOffset         = 8
+	NativeInstanceViewLocalTypesOffset        = 16
+	NativeInstanceViewLocalTypeCountOffset    = 24
+	NativeInstanceViewIdentityTypesOffset     = 28
+	NativeInstanceViewMutatorCtxOffset        = 32
+	NativeInstanceViewV6TypeHeadersOffset     = 40
+	NativeInstanceViewV6InlineHeadersOffset   = 48
+	NativeInstanceViewV6InlineHeadersCount    = 16
+	NativeInstanceViewV6SuperDisplayOffset    = 112
+	NativeInstanceViewV6SuperDisplayLenOffset = 120
+	NativeInstanceViewV6SuperDisplayMaxDepth  = 16
+	NativeInstanceViewABISize                 = 128
 )
 
 func sliceData[T any](s []T) uintptr {
@@ -247,7 +254,9 @@ func ValidateNativeABI() error {
 		unsafe.Offsetof(instance.Collector) != NativeInstanceViewCollectorOffset ||
 		unsafe.Offsetof(instance.LocalTypes) != NativeInstanceViewLocalTypesOffset ||
 		unsafe.Offsetof(instance.LocalTypeCount) != NativeInstanceViewLocalTypeCountOffset ||
-		unsafe.Offsetof(instance.IdentityTypes) != NativeInstanceViewIdentityTypesOffset {
+		unsafe.Offsetof(instance.IdentityTypes) != NativeInstanceViewIdentityTypesOffset ||
+		unsafe.Offsetof(instance.V6SuperDisplay) != NativeInstanceViewV6SuperDisplayOffset ||
+		unsafe.Offsetof(instance.V6SuperDisplayLen) != NativeInstanceViewV6SuperDisplayLenOffset {
 		return fmt.Errorf("gc: native instance ABI layout mismatch")
 	}
 	return nil

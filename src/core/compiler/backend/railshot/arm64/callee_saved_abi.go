@@ -158,14 +158,18 @@ func (f *fn) computeCalleeSaveArea(hints *funcHintView, gcTypeLayouts []codegen.
 	if f.cacheNativeImportTarget {
 		saveGP |= maskOf(X24) & f.calleeSavedGPMask
 	}
-	// Any function that may enter the Go runtime (host import, GC helper,
+	// Any function that may enter the Go runtime (host import, legacy GC helper,
 	// shared memory.grow / atomic.wait, or indirect call when imports exist)
 	// can have all callee-saved registers clobbered by Go, and any function with
 	// a try_table catch handler can resume after an unwind skips callees'
 	// epilogues. Preserve the full set so our caller sees its original values.
+	// Note: under v6 GC ABI (f.gcDisableLegacyHandleCast), GC helpers go through
+	// the parked host bridge (resume_arm64.s) which preserves X19..X27 and D8..D15,
+	// and inline v6 shortcuts never touch X21/X22/X23/X25 or D8..D14, so v6 GC
+	// functions only need to save the callee-saved registers they actually use.
 	mayCallGo := hints.flags.has(hintCallsImport) ||
-		(hints.flags.has(hintHasNonDirectCall) && (f.m.ImportedFuncCount() > 0 || len(gcTypeLayouts) > 0 || f.hasSharedMemory())) ||
-		f.ehTryCap > 0 || f.gcStructHelpers || f.gcArrayHelpers || f.gcFrameRoots != nil
+		(hints.flags.has(hintHasNonDirectCall) && (f.m.ImportedFuncCount() > 0 || (!f.gcDisableLegacyHandleCast && len(gcTypeLayouts) > 0) || f.hasSharedMemory())) ||
+		f.ehTryCap > 0 || (!f.gcDisableLegacyHandleCast && (f.gcStructHelpers || f.gcArrayHelpers || f.gcFrameRoots != nil))
 	if mayCallGo {
 		saveGP = f.calleeSavedGPMask
 		saveFP = f.calleeSavedFPMask

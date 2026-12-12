@@ -776,6 +776,7 @@ func (f *fn) popCtrl() {
 		f.loopLocalParams = loopLocalParamHomes{}
 	}
 	if f.v6ArrLoopDepth == last+1 {
+		f.regMerge = f.v6ArrSavedRegMerge
 		f.reserved = f.reserved.remove(f.v6ArrBaseReg).remove(f.v6ArrLenReg)
 		if f.v6ArrLocal2 >= 0 {
 			f.reserved = f.reserved.remove(f.v6ArrBaseReg2).remove(f.v6ArrLenReg2)
@@ -1194,6 +1195,9 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				if err := r.JumpTo(afterBindings); err != nil {
 					return err
 				}
+				if f.gcDisableLegacyHandleCast && f.gcArrayHelpers && f.v6ArrLoopDepth == 0 && rN == 0 {
+					f.tryHoistV6LoopArray(r)
+				}
 				f.alignLoopHeader()
 				fr.controlSite = f.a.Len()
 				if f.loopInterruptible() {
@@ -1285,11 +1289,16 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 					}
 				}
 			}
+			if f.gcDisableLegacyHandleCast && (f.gcArrayHelpers || f.gcStructHelpers) && pN == 0 && rN == 0 {
+				if f.tryEmitV6ArrayVecLoop(r, &fr) {
+					return nil
+				}
+			}
 			f.beginLoopLocalLease(r, &fr)
-			if f.gcDisableLegacyHandleCast && f.gcArrayHelpers && f.v6ArrLoopDepth == 0 && pN == 0 && rN == 0 {
+			if f.gcDisableLegacyHandleCast && f.gcArrayHelpers && f.v6ArrLoopDepth == 0 && rN == 0 {
 				f.tryHoistV6LoopArray(r)
 			}
-			if f.gcDisableLegacyHandleCast && f.gcStructHelpers && f.v6ArrLoopDepth == 0 && f.v6AllocLoopDepth == 0 && pN == 0 && rN == 0 && !f.moduleEH {
+			if f.gcDisableLegacyHandleCast && f.gcStructHelpers && (f.v6ArrLoopDepth == 0 || f.v6ArrLocal2 < 0) && f.v6AllocLoopDepth == 0 && rN == 0 && !f.moduleEH {
 				f.tryHoistV6LoopAlloc(r)
 			}
 			f.preloadScopedLoopConsts(&fr, loopConstCallsPreservePins)

@@ -1,0 +1,702 @@
+[
+  {
+    "name": "r001_mb_expr_ast_eval",
+    "file": "r001_mb_expr_ast_eval.wasm",
+    "arg": 12,
+    "compiler": "moonc",
+    "expected": 6862
+  },
+  {
+    "name": "r002_mb_expr_const_fold",
+    "file": "r002_mb_expr_const_fold.wasm",
+    "arg": 11,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": -1448074112
+  },
+  {
+    "name": "r003_mb_json_ast_sum",
+    "file": "r003_mb_json_ast_sum.wasm",
+    "arg": 10,
+    "compiler": "moonc",
+    "expected": 26253
+  },
+  {
+    "name": "r004_mb_sexpr_lisp_eval",
+    "file": "r004_mb_sexpr_lisp_eval.wasm",
+    "arg": 200,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 41900
+  },
+  {
+    "name": "r005_mb_stack_vm_exec",
+    "file": "r005_mb_stack_vm_exec.wasm",
+    "arg": 400,
+    "compiler": "moonc",
+    "expected": -131504
+  },
+  {
+    "name": "r006_mb_reg_vm_bytecode",
+    "file": "r006_mb_reg_vm_bytecode.wasm",
+    "arg": 500,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": -141199151
+  },
+  {
+    "name": "r007_mb_regex_nfa_match",
+    "file": "r007_mb_regex_nfa_match.wasm",
+    "arg": 200,
+    "compiler": "moonc",
+    "expected": 200
+  },
+  {
+    "name": "r008_mb_rd_expr_parser",
+    "file": "r008_mb_rd_expr_parser.wasm",
+    "arg": 150,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 12939
+  },
+  {
+    "name": "r009_mb_trait_shapes_vtable",
+    "file": "r009_mb_trait_shapes_vtable.wasm",
+    "arg": 600,
+    "compiler": "moonc",
+    "expected": 65526
+  },
+  {
+    "name": "r010_mb_trait_filter_pipeline",
+    "file": "r010_mb_trait_filter_pipeline.wasm",
+    "arg": 500,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 40250
+  },
+  {
+    "name": "r011_mb_closures_map_fold",
+    "file": "r011_mb_closures_map_fold.wasm",
+    "arg": 500,
+    "compiler": "moonc",
+    "expected": 878988
+  },
+  {
+    "name": "r012_mb_closure_curried_compose",
+    "file": "r012_mb_closure_curried_compose.wasm",
+    "arg": 400,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 243240
+  },
+  {
+    "name": "r013_mb_cps_fib_trampoline",
+    "file": "r013_mb_cps_fib_trampoline.wasm",
+    "arg": 18,
+    "compiler": "moonc",
+    "expected": 79304
+  },
+  {
+    "name": "r014_mb_generic_option_chain",
+    "file": "r014_mb_generic_option_chain.wasm",
+    "arg": 600,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 405632
+  },
+  {
+    "name": "r015_mb_result_error_pipeline",
+    "file": "r015_mb_result_error_pipeline.wasm",
+    "arg": 600,
+    "compiler": "moonc",
+    "expected": 257301
+  },
+  {
+    "name": "r016_mb_avl_tree",
+    "file": "r016_mb_avl_tree.wasm",
+    "arg": 250,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 121503
+  },
+  {
+    "name": "r017_mb_rb_tree_persist",
+    "file": "r017_mb_rb_tree_persist.wasm",
+    "arg": 250,
+    "compiler": "moonc",
+    "expected": 240217
+  },
+  {
+    "name": "r018_mb_treap_split_merge",
+    "file": "r018_mb_treap_split_merge.wasm",
+    "arg": 250,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 134088
+  },
+  {
+    "name": "r019_mb_splay_tree",
+    "file": "r019_mb_splay_tree.wasm",
+    "arg": 300,
+    "compiler": "moonc",
+    "expected": 58374
+  },
+  {
+    "name": "r020_mb_segment_tree",
+    "file": "r020_mb_segment_tree.wasm",
+    "arg": 256,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 2128768
+  },
+  {
+    "name": "r021_mb_fenwick_bit",
+    "file": "r021_mb_fenwick_bit.wasm",
+    "arg": 512,
+    "compiler": "moonc",
+    "expected": 4124160
+  },
+  {
+    "name": "r022_mb_trie_radix",
+    "file": "r022_mb_trie_radix.wasm",
+    "arg": 300,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 300
+  },
+  {
+    "name": "r023_mb_dijkstra_heap",
+    "file": "r023_mb_dijkstra_heap.wasm",
+    "arg": 120,
+    "compiler": "moonc",
+    "expected": 3534
+  },
+  {
+    "name": "r024_mb_floyd_warshall",
+    "file": "r024_mb_floyd_warshall.wasm",
+    "arg": 28,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 1320
+  },
+  {
+    "name": "r025_mb_kruskal_mst",
+    "file": "r025_mb_kruskal_mst.wasm",
+    "arg": 150,
+    "compiler": "moonc",
+    "expected": 7595
+  },
+  {
+    "name": "r026_mb_toposort_kahn",
+    "file": "r026_mb_toposort_kahn.wasm",
+    "arg": 200,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 1294555236
+  },
+  {
+    "name": "r027_mb_tarjan_scc",
+    "file": "r027_mb_tarjan_scc.wasm",
+    "arg": 150,
+    "compiler": "moonc",
+    "expected": 1
+  },
+  {
+    "name": "r028_mb_hashmap_chaining",
+    "file": "r028_mb_hashmap_chaining.wasm",
+    "arg": 400,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 325768
+  },
+  {
+    "name": "r029_mb_hashmap_open_addr",
+    "file": "r029_mb_hashmap_open_addr.wasm",
+    "arg": 500,
+    "compiler": "moonc",
+    "expected": 2083656
+  },
+  {
+    "name": "r030_mb_lru_cache_dlist",
+    "file": "r030_mb_lru_cache_dlist.wasm",
+    "arg": 400,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 79800
+  },
+  {
+    "name": "r031_mb_persistent_list_ops",
+    "file": "r031_mb_persistent_list_ops.wasm",
+    "arg": 400,
+    "compiler": "moonc",
+    "expected": 39800
+  },
+  {
+    "name": "r032_mb_rose_tree_dfs",
+    "file": "r032_mb_rose_tree_dfs.wasm",
+    "arg": 5,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 543
+  },
+  {
+    "name": "r033_mb_hamt_trie_vec",
+    "file": "r033_mb_hamt_trie_vec.wasm",
+    "arg": 300,
+    "compiler": "moonc",
+    "expected": 168342
+  },
+  {
+    "name": "r034_mb_skip_list",
+    "file": "r034_mb_skip_list.wasm",
+    "arg": 250,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 62421
+  },
+  {
+    "name": "r035_mb_bloom_filter",
+    "file": "r035_mb_bloom_filter.wasm",
+    "arg": 500,
+    "compiler": "moonc",
+    "expected": 187
+  },
+  {
+    "name": "r036_mb_quicksort_array",
+    "file": "r036_mb_quicksort_array.wasm",
+    "arg": 400,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 99254
+  },
+  {
+    "name": "r037_mb_heapsort_array",
+    "file": "r037_mb_heapsort_array.wasm",
+    "arg": 400,
+    "compiler": "moonc",
+    "expected": 65310
+  },
+  {
+    "name": "r038_mb_mergesort_array",
+    "file": "r038_mb_mergesort_array.wasm",
+    "arg": 400,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 65325
+  },
+  {
+    "name": "r039_mb_radix_sort",
+    "file": "r039_mb_radix_sort.wasm",
+    "arg": 500,
+    "compiler": "moonc",
+    "expected": 65458
+  },
+  {
+    "name": "r040_mb_quickselect_kth",
+    "file": "r040_mb_quickselect_kth.wasm",
+    "arg": 500,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 31115
+  },
+  {
+    "name": "r041_mb_kmp_search",
+    "file": "r041_mb_kmp_search.wasm",
+    "arg": 600,
+    "compiler": "moonc",
+    "expected": 0
+  },
+  {
+    "name": "r042_mb_z_algorithm",
+    "file": "r042_mb_z_algorithm.wasm",
+    "arg": 500,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 7750
+  },
+  {
+    "name": "r043_mb_crc32_bytes",
+    "file": "r043_mb_crc32_bytes.wasm",
+    "arg": 512,
+    "compiler": "moonc",
+    "expected": 498099751
+  },
+  {
+    "name": "r044_mb_adler32_bytes",
+    "file": "r044_mb_adler32_bytes.wasm",
+    "arg": 1024,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 61275664
+  },
+  {
+    "name": "r045_mb_chacha20_quarter",
+    "file": "r045_mb_chacha20_quarter.wasm",
+    "arg": 64,
+    "compiler": "moonc",
+    "expected": -1254446883
+  },
+  {
+    "name": "r046_mb_base64_codec",
+    "file": "r046_mb_base64_codec.wasm",
+    "arg": 300,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": -788825307
+  },
+  {
+    "name": "r047_mb_lz77_compress",
+    "file": "r047_mb_lz77_compress.wasm",
+    "arg": 300,
+    "compiler": "moonc",
+    "expected": 749
+  },
+  {
+    "name": "r048_mb_huffman_tree",
+    "file": "r048_mb_huffman_tree.wasm",
+    "arg": 128,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 9152
+  },
+  {
+    "name": "r049_mb_levenshtein_dp",
+    "file": "r049_mb_levenshtein_dp.wasm",
+    "arg": 40,
+    "compiler": "moonc",
+    "expected": 31
+  },
+  {
+    "name": "r050_mb_knapsack_01_dp",
+    "file": "r050_mb_knapsack_01_dp.wasm",
+    "arg": 64,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 461
+  },
+  {
+    "name": "r051_mb_nbody_double_structs",
+    "file": "r051_mb_nbody_double_structs.wasm",
+    "arg": 40,
+    "compiler": "moonc",
+    "expected": 4797
+  },
+  {
+    "name": "r052_mb_ray_sphere_tracer",
+    "file": "r052_mb_ray_sphere_tracer.wasm",
+    "arg": 24,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 1096
+  },
+  {
+    "name": "r053_mb_complex_fft",
+    "file": "r053_mb_complex_fft.wasm",
+    "arg": 64,
+    "compiler": "moonc",
+    "expected": -34
+  },
+  {
+    "name": "r054_mb_game_of_life",
+    "file": "r054_mb_game_of_life.wasm",
+    "arg": 16,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 0
+  },
+  {
+    "name": "r055_mb_nqueens_backtrack",
+    "file": "r055_mb_nqueens_backtrack.wasm",
+    "arg": 8,
+    "compiler": "moonc",
+    "expected": 92
+  },
+  {
+    "name": "r056_mb_mini_richards",
+    "file": "r056_mb_mini_richards.wasm",
+    "arg": 200,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 1726
+  },
+  {
+    "name": "r057_mb_mini_deltablue",
+    "file": "r057_mb_mini_deltablue.wasm",
+    "arg": 200,
+    "compiler": "moonc",
+    "expected": 27475
+  },
+  {
+    "name": "r058_mb_convex_hull_graham",
+    "file": "r058_mb_convex_hull_graham.wasm",
+    "arg": 120,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 9
+  },
+  {
+    "name": "r059_mb_sparse_csr_matvec",
+    "file": "r059_mb_sparse_csr_matvec.wasm",
+    "arg": 200,
+    "compiler": "moonc",
+    "expected": 107536
+  },
+  {
+    "name": "r060_mb_discrete_event_sim",
+    "file": "r060_mb_discrete_event_sim.wasm",
+    "arg": 300,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 37060
+  },
+  {
+    "name": "r061_mb_int64_chain",
+    "file": "r061_mb_int64_chain.wasm",
+    "arg": 400,
+    "compiler": "moonc",
+    "expected": 343347224
+  },
+  {
+    "name": "r062_mb_f64_mat_mul",
+    "file": "r062_mb_f64_mat_mul.wasm",
+    "arg": 16,
+    "compiler": "moonc",
+    "expected": 5760
+  },
+  {
+    "name": "r063_mb_gaussian_elim",
+    "file": "r063_mb_gaussian_elim.wasm",
+    "arg": 14,
+    "compiler": "moonc",
+    "expected": 1897
+  },
+  {
+    "name": "r064_mb_spring_mass_sim",
+    "file": "r064_mb_spring_mass_sim.wasm",
+    "arg": 60,
+    "compiler": "moonc",
+    "expected": 16131
+  },
+  {
+    "name": "r065_mb_mandelbrot_count",
+    "file": "r065_mb_mandelbrot_count.wasm",
+    "arg": 24,
+    "compiler": "moonc",
+    "expected": 203
+  },
+  {
+    "name": "r066_mb_lcs_dp",
+    "file": "r066_mb_lcs_dp.wasm",
+    "arg": 40,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 10
+  },
+  {
+    "name": "r067_mb_matrix_chain_dp",
+    "file": "r067_mb_matrix_chain_dp.wasm",
+    "arg": 20,
+    "compiler": "moonc",
+    "expected": 17193
+  },
+  {
+    "name": "r068_mb_ring_queue_objs",
+    "file": "r068_mb_ring_queue_objs.wasm",
+    "arg": 500,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 351142
+  },
+  {
+    "name": "r069_mb_mutual_rec_even_odd",
+    "file": "r069_mb_mutual_rec_even_odd.wasm",
+    "arg": 400,
+    "compiler": "moonc",
+    "expected": 38608
+  },
+  {
+    "name": "r070_mb_brainfuck_interp",
+    "file": "r070_mb_brainfuck_interp.wasm",
+    "arg": 300,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 900
+  },
+  {
+    "name": "r071_mb_utf8_decoder",
+    "file": "r071_mb_utf8_decoder.wasm",
+    "arg": 500,
+    "compiler": "moonc",
+    "expected": 50780
+  },
+  {
+    "name": "r072_mb_json_lexer",
+    "file": "r072_mb_json_lexer.wasm",
+    "arg": 500,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 813
+  },
+  {
+    "name": "r073_mb_rule110_ca",
+    "file": "r073_mb_rule110_ca.wasm",
+    "arg": 64,
+    "compiler": "moonc",
+    "expected": 41
+  },
+  {
+    "name": "r074_mb_wave_2d_grid",
+    "file": "r074_mb_wave_2d_grid.wasm",
+    "arg": 16,
+    "compiler": "moonc",
+    "expected": 1
+  },
+  {
+    "name": "r075_mb_dpll_sat_small",
+    "file": "r075_mb_dpll_sat_small.wasm",
+    "arg": 50,
+    "compiler": "moonc",
+    "expected": 50
+  },
+  {
+    "name": "r076_mb_interval_tree",
+    "file": "r076_mb_interval_tree.wasm",
+    "arg": 200,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 797
+  },
+  {
+    "name": "r077_mb_kd_tree_2d",
+    "file": "r077_mb_kd_tree_2d.wasm",
+    "arg": 200,
+    "compiler": "moonc",
+    "expected": 85
+  },
+  {
+    "name": "r078_mb_bwt_transform",
+    "file": "r078_mb_bwt_transform.wasm",
+    "arg": 64,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 69727744
+  },
+  {
+    "name": "r079_mb_sha256_rounds",
+    "file": "r079_mb_sha256_rounds.wasm",
+    "arg": 32,
+    "compiler": "moonc",
+    "expected": 579484610
+  },
+  {
+    "name": "r080_mb_siphash_2_4",
+    "file": "r080_mb_siphash_2_4.wasm",
+    "arg": 200,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 1718505931
+  },
+  {
+    "name": "r081_mb_union_find_rank",
+    "file": "r081_mb_union_find_rank.wasm",
+    "arg": 400,
+    "compiler": "moonc",
+    "expected": 23720
+  },
+  {
+    "name": "r082_mb_bellman_ford",
+    "file": "r082_mb_bellman_ford.wasm",
+    "arg": 60,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 88
+  },
+  {
+    "name": "r083_mb_prim_mst",
+    "file": "r083_mb_prim_mst.wasm",
+    "arg": 60,
+    "compiler": "moonc",
+    "expected": 84
+  },
+  {
+    "name": "r084_mb_graph_coloring",
+    "file": "r084_mb_graph_coloring.wasm",
+    "arg": 100,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 242
+  },
+  {
+    "name": "r085_mb_btree_node_split",
+    "file": "r085_mb_btree_node_split.wasm",
+    "arg": 200,
+    "compiler": "moonc",
+    "expected": 93131
+  },
+  {
+    "name": "r086_mb_rope_concat_index",
+    "file": "r086_mb_rope_concat_index.wasm",
+    "arg": 10,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 170
+  },
+  {
+    "name": "r087_mb_two_stack_deque",
+    "file": "r087_mb_two_stack_deque.wasm",
+    "arg": 500,
+    "compiler": "moonc",
+    "expected": 155875
+  },
+  {
+    "name": "r088_mb_dfa_state_machine",
+    "file": "r088_mb_dfa_state_machine.wasm",
+    "arg": 600,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 11396
+  },
+  {
+    "name": "r089_mb_xxhash32_array",
+    "file": "r089_mb_xxhash32_array.wasm",
+    "arg": 512,
+    "compiler": "moonc",
+    "expected": 1675115186
+  },
+  {
+    "name": "r090_mb_rabin_karp_hash",
+    "file": "r090_mb_rabin_karp_hash.wasm",
+    "arg": 500,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 31
+  },
+  {
+    "name": "r091_mb_shellsort_array",
+    "file": "r091_mb_shellsort_array.wasm",
+    "arg": 400,
+    "compiler": "moonc",
+    "expected": 65470
+  },
+  {
+    "name": "r092_mb_counting_sort",
+    "file": "r092_mb_counting_sort.wasm",
+    "arg": 500,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 383
+  },
+  {
+    "name": "r093_mb_binary_search_lb",
+    "file": "r093_mb_binary_search_lb.wasm",
+    "arg": 500,
+    "compiler": "moonc",
+    "expected": 113250
+  },
+  {
+    "name": "r094_mb_rate_limiter_buckets",
+    "file": "r094_mb_rate_limiter_buckets.wasm",
+    "arg": 400,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 400
+  },
+  {
+    "name": "r095_mb_lfu_freq_map",
+    "file": "r095_mb_lfu_freq_map.wasm",
+    "arg": 300,
+    "compiler": "moonc",
+    "expected": 1026
+  },
+  {
+    "name": "r096_mb_matrix_transpose",
+    "file": "r096_mb_matrix_transpose.wasm",
+    "arg": 32,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 49136
+  },
+  {
+    "name": "r097_mb_maze_bfs_grid",
+    "file": "r097_mb_maze_bfs_grid.wasm",
+    "arg": 16,
+    "compiler": "moonc",
+    "expected": 30
+  },
+  {
+    "name": "r098_mb_generic_pair_swap",
+    "file": "r098_mb_generic_pair_swap.wasm",
+    "arg": 500,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 125250
+  },
+  {
+    "name": "r099_mb_trait_visitor_ast",
+    "file": "r099_mb_trait_visitor_ast.wasm",
+    "arg": 10,
+    "compiler": "moonc",
+    "expected": 7168
+  },
+  {
+    "name": "r100_mb_gc_churn_survivor_mix",
+    "file": "r100_mb_gc_churn_survivor_mix.wasm",
+    "arg": 300,
+    "compiler": "moonc+wasm-opt-O3",
+    "expected": 47106
+  }
+]

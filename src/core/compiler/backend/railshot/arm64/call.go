@@ -1345,12 +1345,17 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 			(nativeStructAllocation != 0 && helperID == gcStructAllocDefault && d >= p && p == 1 && len(ft.Results) == 1) ||
 			(nativeArrayHelper == gcArrayAllocDefault && d >= p && p == 2 && len(ft.Results) == 1) ||
 			(nativeArrayHelper == gcArrayAllocUniform && d >= p && p == 3 && len(ft.Results) == 1) ||
+			(helperID == gcArrayAllocFixed && d >= p && p >= 2 && p-2 <= 16 && len(ft.Results) == 1) ||
+			((helperID == gcArrayAllocData || helperID == gcArrayAllocElem) && d >= p && p == 4 && len(ft.Results) == 1) ||
+			((helperID == gcArrayInitData || helperID == gcArrayInitElem) && d >= p && p == 6 && len(ft.Results) == 0) ||
 			(helperID == gcStructSet && p == 4 && len(ft.Results) == 0) ||
 			(helperID == gcArraySet && p == 4 && len(ft.Results) == 0) ||
 			(helperID == gcAnyConvertExtern && d >= p && p == 1 && len(ft.Results) == 1)
 		if canPreFlush {
 			pfScratchMask := regMask(1)<<X12 | regMask(1)<<X13 | regMask(1)<<X14 | regMask(1)<<X16 | regMask(1)<<X17
-			if helperID == gcStructAllocOne || helperID == gcStructAllocDefault || nativeArrayHelper == gcArrayAllocDefault || helperID == gcStructSet || helperID == gcArraySet {
+			if helperID == gcAnyConvertExtern {
+				pfScratchMask = regMask(1)<<X16 | regMask(1)<<X17
+			} else if helperID == gcStructAllocOne || helperID == gcStructAllocDefault || nativeArrayHelper == gcArrayAllocDefault || helperID == gcArrayAllocFixed || helperID == gcStructSet || helperID == gcArraySet {
 				pfScratchMask = regMask(1)<<X14 | regMask(1)<<X16 | regMask(1)<<X17
 			}
 			belowOK := f.pinnedLocalMask.union(f.reserved)&pfScratchMask == 0
@@ -1398,7 +1403,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 			}
 			// Pick a result register for struct.new that does not collide with
 			// any stReg value below it or any pinned/reserved register.
-			if belowOK && (helperID == gcStructAllocOne || helperID == gcStructAllocDefault || nativeArrayHelper == gcArrayAllocDefault || nativeArrayHelper == gcArrayAllocUniform || helperID == gcAnyConvertExtern) {
+			if belowOK && (helperID == gcStructAllocOne || helperID == gcStructAllocDefault || nativeArrayHelper == gcArrayAllocDefault || nativeArrayHelper == gcArrayAllocUniform || helperID == gcArrayAllocFixed || helperID == gcArrayAllocData || helperID == gcArrayAllocElem || helperID == gcAnyConvertExtern) {
 				if helperID == gcStructAllocOne && f.v6StructSetDstReg != regNone && d == p && !pfScratchMask.has(f.v6StructSetDstReg) {
 					preFlushDstReg = f.v6StructSetDstReg
 					v6FusedSet = true
@@ -1491,6 +1496,58 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 				if ok1 && ok2 {
 					preFlushGCDone = f.v6ArrayAllocUniformPreFlushShortcut(nativeArrayType, initArg, lenArg, preFlushDstReg)
 				}
+			} else if belowOK && helperID == gcArrayAllocFixed && f.s.node(roots[d-2]).st.kind == stConst && f.s.node(roots[d-1]).st.kind == stConst {
+				arrType := uint32(f.s.node(roots[d-2]).st.cval)
+				nElems := p - 2
+				var pfArgs [16]v6StructPreFlushArg
+				okAll := true
+				for i := 0; i < nElems; i++ {
+					a, ok := extractPFArg(roots[d-p+i])
+					if !ok {
+						okAll = false
+						break
+					}
+					pfArgs[i] = a
+				}
+				if okAll {
+					preFlushGCDone = f.v6ArrayAllocFixedPreFlushShortcut(arrType, pfArgs[:nElems], preFlushDstReg)
+				}
+			} else if belowOK && helperID == gcArrayAllocData && f.s.node(roots[d-2]).st.kind == stConst && f.s.node(roots[d-1]).st.kind == stConst {
+				arrType := uint32(f.s.node(roots[d-2]).st.cval)
+				segIdx := uint32(f.s.node(roots[d-1]).st.cval)
+				srcArg, ok1 := extractPFArg(roots[d-4])
+				lenArg, ok2 := extractPFArg(roots[d-3])
+				if ok1 && ok2 {
+					preFlushGCDone = f.v6ArrayAllocDataPreFlushShortcut(arrType, segIdx, srcArg, lenArg, preFlushDstReg)
+				}
+			} else if belowOK && helperID == gcArrayAllocElem && f.s.node(roots[d-2]).st.kind == stConst && f.s.node(roots[d-1]).st.kind == stConst {
+				arrType := uint32(f.s.node(roots[d-2]).st.cval)
+				segIdx := uint32(f.s.node(roots[d-1]).st.cval)
+				srcArg, ok1 := extractPFArg(roots[d-4])
+				lenArg, ok2 := extractPFArg(roots[d-3])
+				if ok1 && ok2 {
+					preFlushGCDone = f.v6ArrayAllocElemPreFlushShortcut(arrType, segIdx, srcArg, lenArg, preFlushDstReg)
+				}
+			} else if belowOK && helperID == gcArrayInitData && f.s.node(roots[d-2]).st.kind == stConst && f.s.node(roots[d-1]).st.kind == stConst {
+				arrType := uint32(f.s.node(roots[d-2]).st.cval)
+				segIdx := uint32(f.s.node(roots[d-1]).st.cval)
+				dstArg, ok1 := extractPFArg(roots[d-6])
+				dArg, ok2 := extractPFArg(roots[d-5])
+				sArg, ok3 := extractPFArg(roots[d-4])
+				nArg, ok4 := extractPFArg(roots[d-3])
+				if ok1 && ok2 && ok3 && ok4 {
+					preFlushGCDone = f.v6ArrayInitDataPreFlushShortcut(arrType, segIdx, dstArg, dArg, sArg, nArg)
+				}
+			} else if belowOK && helperID == gcArrayInitElem && f.s.node(roots[d-2]).st.kind == stConst && f.s.node(roots[d-1]).st.kind == stConst {
+				arrType := uint32(f.s.node(roots[d-2]).st.cval)
+				segIdx := uint32(f.s.node(roots[d-1]).st.cval)
+				dstArg, ok1 := extractPFArg(roots[d-6])
+				dArg, ok2 := extractPFArg(roots[d-5])
+				sArg, ok3 := extractPFArg(roots[d-4])
+				nArg, ok4 := extractPFArg(roots[d-3])
+				if ok1 && ok2 && ok3 && ok4 {
+					preFlushGCDone = f.v6ArrayInitElemPreFlushShortcut(arrType, segIdx, dstArg, dArg, sArg, nArg)
+				}
 			} else if belowOK && helperID == gcStructSet {
 				refArg, ok1 := extractPFArg(roots[d-4])
 				valArg, ok2 := extractPFArg(roots[d-3])
@@ -1564,11 +1621,13 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	pfStubOff := 0
 	pfResumePC := 0
 	pfColdRetOff := -1
+	pfFloatSiteStart := 0
 	if pfColdActive {
 		pfResumePC = f.a.Len()
 		pfMainBuf = f.a.B
 		f.a.B = f.v6ColdBuf
 		pfStubOff = f.a.Len()
+		pfFloatSiteStart = len(f.scratchState().floatPoolSites)
 	}
 
 	f.flushV6HoistedAllocPtr()
@@ -1816,7 +1875,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 				backBranch := f.a.Branch()
 				f.v6ColdBuf = f.a.B
 				f.a.B = pfMainBuf
-				f.recordV6ColdStub(pfStubOff, backBranch, pfResumePC, recordRoots, pfColdRetOff, rootOffsets)
+				f.recordV6ColdStub(pfStubOff, backBranch, pfResumePC, recordRoots, pfColdRetOff, rootOffsets, pfFloatSiteStart, len(f.scratchState().floatPoolSites))
 			} else {
 				f.patchBranch26(preFlushGCDone, f.a.Len())
 			}
@@ -1850,7 +1909,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 			backBranch := f.a.Branch()
 			f.v6ColdBuf = f.a.B
 			f.a.B = pfMainBuf
-			f.recordV6ColdStub(pfStubOff, backBranch, pfResumePC, recordRoots, pfColdRetOff, rootOffsets)
+			f.recordV6ColdStub(pfStubOff, backBranch, pfResumePC, recordRoots, pfColdRetOff, rootOffsets, pfFloatSiteStart, len(f.scratchState().floatPoolSites))
 		} else {
 			f.patchBranch26(preFlushGCDone, f.a.Len())
 		}
@@ -2751,11 +2810,10 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 				}
 				if br.st.kind == stLocalReg && br.st.typ != mtV128 {
 					locIdx := int(br.st.aux)
-					if locIdx < len(f.locals) {
+					if locIdx < len(f.locals) && !(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(locIdx))) {
 						d := f.locals[locIdx]
 						preserved := f.calleeSavedABI && f.isCalleeSavedLocalIndex(locIdx)
-						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid &&
-							!(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(locIdx))) && d.reg != regNone {
+						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid && d.reg != regNone {
 							if d.isFloat {
 								preserved = !f.calleeClobbers[localIdx].fp.has(d.reg) && !fpArgResMask.has(d.reg)
 							} else {
@@ -3052,6 +3110,9 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		return fmt.Errorf("call_ref: type %d exceeds bounded native identity", typeIdx)
 	}
 
+	if f.tryEmitV6CallRefPIC(typeIdx, ft, canon) {
+		return nil
+	}
 	f.materializePendingTraps()
 	ref := f.materialize(f.popValue())
 	var rootOffsets []uint32
