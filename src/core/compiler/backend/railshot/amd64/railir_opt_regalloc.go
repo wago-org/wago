@@ -4916,6 +4916,15 @@ func (f *irFunc) promoteSpilledLoopValues(
 						continue
 					}
 					addValReg(int(nid))
+					switch nd.op {
+					case irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
+						irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr:
+						if nd.arg1 != railIRNoVal && int(nd.arg1) < len(f.nodes) && !f.nodes[nd.arg1].op.isConst() {
+							bodyUsedGP = bodyUsedGP.add(RCX)
+						}
+					case irMemCopy, irMemFill, irMemGrow:
+						bodyUsedGP = bodyUsedGP.add(RDI).add(RSI).add(RCX)
+					}
 					if nd.op == irCall || nd.op == irCallIndirect {
 						ci := -1
 						if int(nid) < len(csByNode) {
