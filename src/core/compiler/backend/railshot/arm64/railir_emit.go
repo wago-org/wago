@@ -3986,7 +3986,11 @@ func tryCompileRailIR(
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintCallsImport) || hints.hasTailTransfer() {
 			return nil, nil, 0, errRailIRFallback
 		}
-		if len(body) < 160 || len(body) > 32768 || nLocals > railIRMaxLocals {
+		minBody := 160
+		if len(m.Code) >= 80 {
+			minBody = 320
+		}
+		if len(body) < minBody || len(body) > 32768 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 		// Keep small/medium call-free kernels (< 1024B) on Level 1 where Wago's NEON
@@ -4037,8 +4041,6 @@ func tryCompileRailIR(
 		for i, bid := range ir.rpo {
 			rpoIdx[bid] = i
 		}
-		hasTinyLoop := false
-		hasLargeOrNestedLoop := false
 		for ri, bid := range ir.rpo {
 			hdr := &ir.blocks[bid]
 			if !hdr.isLoopHdr {
@@ -4069,13 +4071,8 @@ func tryCompileRailIR(
 				loopNodes += len(b.nodes)
 			}
 			if !hasNested && loopBlks <= 6 && loopNodes <= 256 && len(hdr.phis) <= 6 {
-				hasTinyLoop = true
-			} else {
-				hasLargeOrNestedLoop = true
+				return nil, nil, 0, errRailIRFallback
 			}
-		}
-		if hasTinyLoop && !hasLargeOrNestedLoop {
-			return nil, nil, 0, errRailIRFallback
 		}
 	}
 	ir.peepholeUmulh()

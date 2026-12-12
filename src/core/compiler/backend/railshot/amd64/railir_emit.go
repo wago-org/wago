@@ -2789,7 +2789,11 @@ func tryCompileRailIR(
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintHasTailCall) || hints.hasUnsupportedDynamicCall() {
 			return nil, nil, 0, errRailIRFallback
 		}
-		if len(body) < 160 || len(body) > 32768 || nLocals > railIRMaxLocals {
+		minBody := 160
+		if len(m.Code) >= 80 {
+			minBody = 320
+		}
+		if len(body) < minBody || len(body) > 32768 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 		// Keep small call-free loops on Level 1 where AVX2/SSE2 auto-vectorizers and unrollers shine.
@@ -2837,8 +2841,6 @@ func tryCompileRailIR(
 		for i, bid := range ir.rpo {
 			rpoIdx[bid] = i
 		}
-		hasTinyLoop := false
-		hasLargeOrNestedLoop := false
 		for ri, bid := range ir.rpo {
 			hdr := &ir.blocks[bid]
 			if !hdr.isLoopHdr {
@@ -2878,13 +2880,8 @@ func tryCompileRailIR(
 			// Keep call-free FP loops (AVX2 float_dot/vector_map/pure_lane auto-vectorizers)
 			// and compact call-free loops on Level 1 where AVX2/SSE2 templates shine.
 			if !hasNested && !loopHasCall && ((loopFPOps >= 2 && loopBlks <= 8) || (!ir.hasAnyCall && loopBlks <= 6 && loopNodes <= 256)) {
-				hasTinyLoop = true
-			} else {
-				hasLargeOrNestedLoop = true
+				return nil, nil, 0, errRailIRFallback
 			}
-		}
-		if hasTinyLoop && !hasLargeOrNestedLoop {
-			return nil, nil, 0, errRailIRFallback
 		}
 	}
 
