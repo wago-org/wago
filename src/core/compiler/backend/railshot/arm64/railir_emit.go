@@ -3990,9 +3990,13 @@ func tryCompileRailIR(
 		if len(body) < minBody || len(body) > 32768 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
-		// Keep small/medium call-free kernels (< 1024B) on Level 1 where Wago's NEON
-		// loop vectorizers (pureReduce, dotLoop, byteReduceLoop) shine.
-		if hasLoop && !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 1024 && nLocals < 16 {
+		// Keep tiny call-free kernels (< 640B, or < 1024B on large modules) on Level 1
+		// where Wago's NEON loop vectorizers shine without RailIR compile overhead.
+		callFreeMin := 640
+		if len(m.Code) >= 64 {
+			callFreeMin = 1024
+		}
+		if hasLoop && !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < callFreeMin && nLocals < 16 {
 			return nil, nil, 0, errRailIRFallback
 		}
 	} else if hints.flags.has(hintModuleEH) || len(body) > 65536 || nLocals > railIRMaxLocals {
@@ -4075,6 +4079,10 @@ func tryCompileRailIR(
 	ir.peepholeUmulh()
 	ir.runDCE()
 	idomValid := ir.foldDominatedBranches()
+	if ir.foldSwitchChainsToBrTable() {
+		idomValid = false
+		ir.runDCE()
+	}
 	if ir.hasAnyLoop {
 		memBelow4GiB := false
 		if guardMode {
