@@ -302,6 +302,13 @@ func (e *irEmitter) emitRematAddGPWithBase(dst, baseReg Reg, nd *irNode) {
 	}
 }
 
+func (e *irEmitter) loadGP2(v uint16, busy Reg) Reg {
+	if busy != X1 {
+		return e.loadGP(v, X1)
+	}
+	return e.loadGP(v, X17)
+}
+
 func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
 	nd := &e.ir.nodes[v]
 	if nd.physReg != regNone {
@@ -942,6 +949,18 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 		e.commitGP(nd, d)
 		return true
 	}
+	// CSINC fusion: add(other, cmp(a, b)) -> cmp a, b; cinc d, other, cc.
+	if nd.op == irI32Add && pn.op.isCompare() {
+		cc := e.emitCompareToFlags(shID)
+		rOther := e.loadGP(otherID, X16)
+		if rOther == X16 {
+			e.clobberX16()
+		}
+		d := e.destGP(nd, X1)
+		a.Csinc32(d, rOther, rOther, cc^1)
+		e.commitGP(nd, d)
+		return true
+	}
 	// UBFX bitfield extract: ((x >> #amt) & ((1<<w)-1)) -> single UBFX instruction!
 	if (nd.op == irI32And || nd.op == irI64And) && (pn.op == irI32ShrU || pn.op == irI64ShrU) {
 		oNd := &e.ir.nodes[otherID]
@@ -1063,7 +1082,7 @@ func (e *irEmitter) emitCondCompareToFlags(v uint16, gateCC a64.Cond, wantTrueIf
 			return cc
 		}
 	}
-	r1 := e.loadGP(nd.arg1, X17)
+	r1 := e.loadGP2(nd.arg1, r0)
 	e.f.a.CcmpReg(r0, r1, nzcv, gateCC, w32)
 	return cc
 }
@@ -1084,7 +1103,7 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 		if bNd.op == irConstI32 && e.f.a.TstImm32(r0, uint32(bNd.imm64)) {
 			return a64.CondNE
 		}
-		r1 := e.loadGP(nd.arg1, X17)
+		r1 := e.loadGP2(nd.arg1, r0)
 		e.f.a.TstReg(r0, r1, true)
 		return a64.CondNE
 	case irI32Eqz:
@@ -1109,11 +1128,11 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 			} else if imm < 0 && imm >= -0xFFF000 && ((-imm)&0xFFF) == 0 {
 				e.f.a.CmnImm32LSL12(r0, uint32(-imm))
 			} else {
-				r1 := e.loadGP(nd.arg1, X17)
+				r1 := e.loadGP2(nd.arg1, r0)
 				e.f.a.CmpReg32(r0, r1)
 			}
 		} else {
-			r1 := e.loadGP(nd.arg1, X17)
+			r1 := e.loadGP2(nd.arg1, r0)
 			e.f.a.CmpReg32(r0, r1)
 		}
 		return irIntCond(nd.op)
@@ -1131,11 +1150,11 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 			} else if imm < 0 && imm >= -0xFFF000 && ((-imm)&0xFFF) == 0 {
 				e.f.a.CmnImm64LSL12(r0, uint32(-imm))
 			} else {
-				r1 := e.loadGP(nd.arg1, X17)
+				r1 := e.loadGP2(nd.arg1, r0)
 				e.f.a.CmpReg64(r0, r1)
 			}
 		} else {
-			r1 := e.loadGP(nd.arg1, X17)
+			r1 := e.loadGP2(nd.arg1, r0)
 			e.f.a.CmpReg64(r0, r1)
 		}
 		return irIntCond(nd.op)
@@ -2615,11 +2634,9 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 	divisor := e.loadGP(nd.arg1, X16)
 	d := e.destGP(nd, X1)
 	e.clobberGP(X17)
-	// Avoid clobbering dividend/divisor before computing remainder/overflow checks.
+	// ARM64 SDIV/UDIV/MSUB read all sources before writing dst, so writing
+	// directly to d is safe even when d == dividend || d == divisor.
 	out := d
-	if out == dividend || out == divisor {
-		out = X16
-	}
 
 	e.f.trapIfZero(divisor, w, true, trapDivZero)
 	switch {
@@ -3083,7 +3100,11 @@ func (e *irEmitter) emitStore(nd *irNode) {
 	if vn := &e.ir.nodes[nd.arg1]; vn.op.isConst() && vn.imm64 == 0 {
 		v = a64.XZR
 	} else {
-		v = e.loadGP(nd.arg1, X17)
+		scratch := X1
+		if base == X1 || (useIdx && idxReg == X1) {
+			scratch = X17
+		}
+		v = e.loadGP(nd.arg1, scratch)
 	}
 	if useIdx {
 		if nd.sub&irMemScaledIdxFlag != 0 {

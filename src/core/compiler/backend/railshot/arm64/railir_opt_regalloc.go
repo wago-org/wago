@@ -3594,7 +3594,17 @@ func (f *irFunc) markPreRegAllocFusions() {
 						markCmpChain(c)
 					}
 				}
-			case irI32Add, irI32And, irI32Or, irI32Xor:
+			case irI32Add:
+				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isConstShift(nd.arg1, false) {
+					f.fused[nd.arg1] = true
+				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isConstShift(nd.arg0, false) {
+					f.fused[nd.arg0] = true
+				} else if isIntCmp(nd.arg1, bid, epoch) && nd.arg0 != railIRNoVal && !f.nodes[nd.arg0].op.isConst() {
+					f.fused[nd.arg1] = true
+				} else if isIntCmp(nd.arg0, bid, epoch) && nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() {
+					f.fused[nd.arg0] = true
+				}
+			case irI32And, irI32Or, irI32Xor:
 				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isConstShift(nd.arg1, false) {
 					f.fused[nd.arg1] = true
 				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isConstShift(nd.arg0, false) {
