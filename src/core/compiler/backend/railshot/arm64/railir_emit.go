@@ -4736,10 +4736,12 @@ func tryCompileRailIR(
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
-		isHotAcyclic := !hasLoop && hints.flags.has(hintHasInlineLoopCall) && len(body) >= 160 &&
-			((nLocals >= 10 && len(body) <= 1536) ||
-				(hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096) ||
-				(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 32 && len(body) <= 8192))
+		isHotAcyclic := !hasLoop && len(body) >= 160 && len(body) <= 8192 &&
+			((hints.flags.has(hintHasInlineLoopCall) &&
+				((nLocals >= 10 && len(body) <= 1536) ||
+					(hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096) ||
+					(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 32 && len(body) <= 8192))) ||
+				(hints.flags.has(hintHasCall|hintHasNonDirectCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 12 && len(body) <= 4096))
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintCallsImport) || hints.hasTailTransfer() {
 			return nil, nil, 0, errRailIRFallback
 		}
@@ -4795,10 +4797,10 @@ func tryCompileRailIR(
 	}
 
 	ir.computeRPO()
-	// Defer small/medium call-free array-map/stencil kernels (<= 4096B, no br_table)
+	// Defer small/medium call-free array-map/stencil kernels (<= 2048B, no br_table)
 	// to Level 1 where Wago's NEON SIMD auto-vectorizers apply. Never defer large
-	// functions (> 4096B) or br_table VMs/parsers that L1 cannot vectorize.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 4096 {
+	// multi-loop solvers (> 2048B) or br_table VMs/parsers that L1 cannot vectorize.
+	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 2048 {
 		hasBrTab := false
 		for _, bid := range ir.rpo {
 			if ir.blocks[bid].term == irTermBrTable {

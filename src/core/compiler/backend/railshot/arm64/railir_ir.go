@@ -400,8 +400,16 @@ type irFunc struct {
 	raHintReg    []Reg
 	raUseCount   []uint16
 	raDefEpoch   []uint16
-	raDefPool    []uint16
-	raCSLiveVals []uint16
+	raDefPool      []uint16
+	raCurDefs      []uint16
+	raValStack     []uint16
+	raCtrl         []irCtrlFrame
+	raGVNUndo      []irGVNUndo
+	raRPOVisited   []bool
+	raRPOPost      []uint16
+	raDCELive      []bool
+	raDCEWork      []uint16
+	raCSLiveVals   []uint16
 	raCSLiveOff  []uint32
 	raCSLiveEnd  []uint32
 	raCurLive    []uint64
@@ -474,6 +482,15 @@ func resetIRFunc(f *irFunc) *irFunc {
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
 	f.fused = f.fused[:0]
+	// Release oversized liveness/callsite buffers after mega-functions so steady-state
+	// pooled scratch stays small and keeps peak compile RSS low.
+	if cap(f.raLiveIn) > 65536 {
+		f.raLiveIn = nil
+		f.raLiveOut = nil
+	}
+	if cap(f.raCSLiveVals) > 65536 {
+		f.raCSLiveVals = nil
+	}
 	return f
 }
 

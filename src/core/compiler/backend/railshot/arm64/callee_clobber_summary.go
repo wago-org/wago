@@ -10,12 +10,46 @@
 package arm64
 
 import (
+	"bytes"
 	"encoding/binary"
 	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
+
+// scanLeafWrittenGlobals returns the exact bitmask of globals (0..63) and
+// whether any global >= 64 is written by a direct-call-free leaf body.
+// Uses SIMD bytes.IndexByte(0x24) as a fast path when no global.set exists.
+func scanLeafWrittenGlobals(body []byte, classifier *wasm.ModuleInstructionClassifier) (written uint64, writesHigh bool, ok bool) {
+	if len(body) == 0 || bytes.IndexByte(body, 0x24) < 0 {
+		return 0, false, true
+	}
+	r := wasm.NewReader(body)
+	var imm wasm.InstructionImmediate
+	for r.HasNext() {
+		op, err := r.Byte()
+		if err != nil {
+			return 0, false, false
+		}
+		if op == 0x24 { // global.set
+			g, err := r.U32()
+			if err != nil {
+				return 0, false, false
+			}
+			if g < 64 {
+				written |= 1 << g
+			} else {
+				writesHigh = true
+			}
+			continue
+		}
+		if classifier.ClassifyInto(r, op, &imm) != nil {
+			return 0, false, false
+		}
+	}
+	return written, writesHigh, true
+}
 
 var waveClobberSummaryEnabled = os.Getenv("WAGO_ARM64_NO_WAVE_CLOBBERS") != "1"
 
@@ -89,6 +123,25 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 			return nil, nil, nil
 		}
 		initClobbers = make([]calleeClobberSummary, n)
+		var classifier wasm.ModuleInstructionClassifier
+		classifierInit := false
+		for _, i := range w0 {
+			body := m.Code[i].BodyBytes
+			if len(body) == 0 || bytes.IndexByte(body, 0x24) < 0 {
+				initClobbers[i].globalsValid = true
+				continue
+			}
+			if !classifierInit {
+				classifier = wasm.NewModuleInstructionClassifier(m, true)
+				classifierInit = true
+			}
+			wg, wh, ok := scanLeafWrittenGlobals(body, &classifier)
+			if ok {
+				initClobbers[i].writtenGlobals = wg
+				initClobbers[i].writesHighGlobal = wh
+				initClobbers[i].globalsValid = true
+			}
+		}
 		return [][]int{w0, w1}, funcWave, initClobbers
 	}
 	imported := m.ImportedFuncCount()
@@ -100,7 +153,7 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 	for i := 0; i < n; i++ {
 		h := allHints[i]
 		needCalls := h.flags.has(hintHasCall) && !h.flags.has(hintHasNonDirectCall|hintCallsImport|hintModuleEH) && !h.hasTailTransfer()
-		needGlobals := h.globalCount > 0
+		needGlobals := bytes.IndexByte(m.Code[i].BodyBytes, 0x24) >= 0
 		if !needCalls && !needGlobals {
 			continue
 		}

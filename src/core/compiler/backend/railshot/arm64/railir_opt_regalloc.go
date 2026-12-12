@@ -76,8 +76,17 @@ func (f *irFunc) computeRPO() {
 		}
 	}
 
-	visited := make([]bool, n)
-	post := make([]uint16, 0, n)
+	if cap(f.raRPOVisited) < n {
+		f.raRPOVisited = make([]bool, n)
+	} else {
+		f.raRPOVisited = f.raRPOVisited[:n]
+		clear(f.raRPOVisited)
+	}
+	visited := f.raRPOVisited
+	if cap(f.raRPOPost) < n {
+		f.raRPOPost = make([]uint16, 0, n)
+	}
+	post := f.raRPOPost[:0]
 	type frame struct {
 		blk uint16
 		idx int
@@ -186,8 +195,17 @@ func (f *irFunc) computeRPO() {
 
 func (f *irFunc) runDCE() {
 	n := len(f.nodes)
-	live := make([]bool, n)
-	work := make([]uint16, 0, n/2)
+	if cap(f.raDCELive) < n {
+		f.raDCELive = make([]bool, n)
+	} else {
+		f.raDCELive = f.raDCELive[:n]
+		clear(f.raDCELive)
+	}
+	live := f.raDCELive
+	if cap(f.raDCEWork) < n/2 {
+		f.raDCEWork = make([]uint16, 0, n/2)
+	}
+	work := f.raDCEWork[:0]
 	mark := func(v uint16) {
 		if v == railIRNoVal || int(v) >= n || live[v] {
 			return

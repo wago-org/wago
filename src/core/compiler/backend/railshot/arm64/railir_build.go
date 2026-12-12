@@ -565,6 +565,12 @@ func buildRailIR(
 	irf.nLocals = len(localTypes)
 	irf.resultType = resType
 
+	if cap(irf.raCurDefs) < len(localTypes) {
+		irf.raCurDefs = make([]uint16, len(localTypes))
+	} else {
+		irf.raCurDefs = irf.raCurDefs[:len(localTypes)]
+		clear(irf.raCurDefs)
+	}
 	b := irBuilder{
 		fn:             irf,
 		m:              m,
@@ -577,10 +583,10 @@ func buildRailIR(
 		immutableTable: immutableTable,
 		importedFuncs:  m.ImportedFuncCount(),
 		localTypes:     localTypes,
-		curDefs:        make([]uint16, len(localTypes)),
-		valStack:       make([]uint16, 0, 64),
-		ctrl:           make([]irCtrlFrame, 0, 32),
-		gvnUndo:        make([]irGVNUndo, 0, 128),
+		curDefs:        irf.raCurDefs,
+		valStack:       irf.raValStack[:0],
+		ctrl:           irf.raCtrl[:0],
+		gvnUndo:        irf.raGVNUndo[:0],
 		defPool:        irf.raDefPool[:0],
 	}
 	for i := range b.gvn {
@@ -655,7 +661,22 @@ func buildRailIR(
 		}
 		return nil, err
 	}
-	if cap(b.defPool) <= 262144 {
+	if cap(b.valStack) <= 4096 {
+		irf.raValStack = b.valStack[:0]
+	} else {
+		irf.raValStack = nil
+	}
+	if cap(b.ctrl) <= 1024 {
+		irf.raCtrl = b.ctrl[:0]
+	} else {
+		irf.raCtrl = nil
+	}
+	if cap(b.gvnUndo) <= 4096 {
+		irf.raGVNUndo = b.gvnUndo[:0]
+	} else {
+		irf.raGVNUndo = nil
+	}
+	if cap(b.defPool) <= 65536 {
 		irf.raDefPool = b.defPool[:0]
 	} else {
 		irf.raDefPool = nil
