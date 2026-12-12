@@ -3979,6 +3979,7 @@ func tryCompileRailIR(
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
 		isHotAcyclic := !hasLoop && hints.flags.has(hintHasInlineLoopCall) && len(body) >= 160 &&
+			(len(m.Code) < 80 || len(body) >= 512) &&
 			((nLocals >= 10 && len(body) <= 1536) ||
 				(hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096) ||
 				(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 32 && len(body) <= 8192))
@@ -4036,6 +4037,8 @@ func tryCompileRailIR(
 		for i, bid := range ir.rpo {
 			rpoIdx[bid] = i
 		}
+		hasTinyLoop := false
+		hasLargeOrNestedLoop := false
 		for ri, bid := range ir.rpo {
 			hdr := &ir.blocks[bid]
 			if !hdr.isLoopHdr {
@@ -4066,8 +4069,13 @@ func tryCompileRailIR(
 				loopNodes += len(b.nodes)
 			}
 			if !hasNested && loopBlks <= 6 && loopNodes <= 256 && len(hdr.phis) <= 6 {
-				return nil, nil, 0, errRailIRFallback
+				hasTinyLoop = true
+			} else {
+				hasLargeOrNestedLoop = true
 			}
+		}
+		if hasTinyLoop && !hasLargeOrNestedLoop {
+			return nil, nil, 0, errRailIRFallback
 		}
 	}
 	ir.peepholeUmulh()
