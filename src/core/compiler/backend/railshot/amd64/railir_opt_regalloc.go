@@ -10,8 +10,9 @@
 package amd64
 
 import (
+	"cmp"
 	"math/bits"
-	"sort"
+	"slices"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 )
@@ -3802,11 +3803,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 		f.intervals = append(f.intervals, iv)
 	}
-	sort.Slice(f.intervals, func(i, j int) bool {
-		if f.intervals[i].start != f.intervals[j].start {
-			return f.intervals[i].start < f.intervals[j].start
+	slices.SortFunc(f.intervals, func(a, b irInterval) int {
+		if c := cmp.Compare(a.start, b.start); c != 0 {
+			return c
 		}
-		return f.intervals[i].end < f.intervals[j].end
+		return cmp.Compare(a.end, b.end)
 	})
 
 	// 3. Linear-scan allocation for GP and FP banks independently.
@@ -4472,6 +4473,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// Post-regalloc loop-invariant spill promotion into unused loop registers.
 	if f.hasAnyLoop {
 		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
+		if f.numSpillGP > 0 || f.numSpillFP > 0 {
+			f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
+		}
 	}
 	return nil
 }
@@ -4805,11 +4809,11 @@ func (f *irFunc) promoteSpilledLoopValues(
 	if len(hdrs) == 0 {
 		return
 	}
-	sort.Slice(hdrs, func(i, j int) bool {
-		if hdrs[i].depth != hdrs[j].depth {
-			return hdrs[i].depth > hdrs[j].depth
+	slices.SortFunc(hdrs, func(a, b loopHdrEntry) int {
+		if c := cmp.Compare(b.depth, a.depth); c != 0 {
+			return c
 		}
-		return hdrs[i].ri < hdrs[j].ri
+		return cmp.Compare(a.ri, b.ri)
 	})
 
 	inLoop := make([]bool, nBlocks)
@@ -5124,11 +5128,11 @@ func (f *irFunc) promoteSpilledLoopValues(
 					for v, cnt := range useCounts {
 						cands = append(cands, cand{v: v, cnt: cnt})
 					}
-					sort.Slice(cands, func(i, j int) bool {
-						if cands[i].cnt != cands[j].cnt {
-							return cands[i].cnt > cands[j].cnt
+					slices.SortFunc(cands, func(a, b cand) int {
+						if c := cmp.Compare(b.cnt, a.cnt); c != 0 {
+							return c
 						}
-						return cands[i].v < cands[j].v
+						return cmp.Compare(a.v, b.v)
 					})
 
 					clear(remap)
@@ -5307,6 +5311,611 @@ func (f *irFunc) promoteSpilledLoopValues(
 				}
 			}
 		}
+
+		for _, bid := range loopBlks {
+			inLoop[bid] = false
+		}
+	}
+}
+
+// lendLoopRegisters implements post-regalloc live-through register lending for
+// innermost loops that still contain spilled Phis or spilled loop-body values.
+func (f *irFunc) lendLoopRegisters(
+	liveIn, liveOut []uint64,
+	valToCross, crossToVal []uint16,
+	words int,
+	rpoIdx []int,
+	gpCallerRegs, csGP, fpCallerRegs, csFP []Reg,
+	calleeSavedGP, calleeSavedFP regMask,
+) {
+	nBlocks := len(f.blocks)
+	nOrigNodes := len(f.nodes)
+	if nBlocks < 3 || len(f.rpo) < 3 || f.numGapSlots >= 240 {
+		return
+	}
+
+	var csByNode []int32
+	if len(f.callSites) > 0 {
+		csByNode = make([]int32, nOrigNodes)
+		for i := range csByNode {
+			csByNode[i] = -1
+		}
+		for i, cs := range f.callSites {
+			if int(cs.nodeID) < nOrigNodes {
+				csByNode[cs.nodeID] = int32(i)
+			}
+		}
+	}
+
+	inLoop := make([]bool, nBlocks)
+	var loopBlks []uint16
+	var exitBlks []uint16
+	exitSeen := make([]uint32, nBlocks)
+	var exitEpoch uint32
+
+	var liveBuf [64]uint64
+	var loopLive []uint64
+	if words <= len(liveBuf) {
+		loopLive = liveBuf[:words]
+	} else {
+		loopLive = make([]uint64, words)
+	}
+
+	isLiveInBlk := func(bid, v uint16) bool {
+		if int(v) >= len(valToCross) {
+			return false
+		}
+		c := valToCross[v]
+		if c == railIRNoVal {
+			return false
+		}
+		return liveIn[int(bid)*words+int(c)/64]&(uint64(1)<<(uint(c)%64)) != 0
+	}
+
+	for ri, hdrID := range f.rpo {
+		hdr := &f.blocks[hdrID]
+		if !hdr.isLoopHdr || f.numGapSlots >= 240 || len(f.nodes) >= railIRMaxNodes-16 {
+			continue
+		}
+		var preID uint16 = railIRNoBlock
+		preCount := 0
+		loopBlks = loopBlks[:0]
+		inLoop[hdrID] = true
+		loopBlks = append(loopBlks, hdrID)
+		for _, p := range hdr.preds {
+			pr := rpoIdx[p]
+			if pr < 0 {
+				continue
+			}
+			if pr >= ri {
+				if !inLoop[p] {
+					inLoop[p] = true
+					loopBlks = append(loopBlks, p)
+				}
+			} else {
+				preID = p
+				preCount++
+			}
+		}
+		if preCount != 1 || preID == railIRNoBlock || f.blocks[preID].term != irTermJump || len(loopBlks) < 1 {
+			for _, bid := range loopBlks {
+				inLoop[bid] = false
+			}
+			continue
+		}
+		for qi := 1; qi < len(loopBlks); qi++ {
+			for _, p := range f.blocks[loopBlks[qi]].preds {
+				if rpoIdx[p] >= 0 && !inLoop[p] {
+					inLoop[p] = true
+					loopBlks = append(loopBlks, p)
+				}
+			}
+		}
+		okLoop := true
+		for _, bid := range loopBlks {
+			if bid == hdrID {
+				continue
+			}
+			if f.blocks[bid].isLoopHdr {
+				okLoop = false
+				break
+			}
+			for _, p := range f.blocks[bid].preds {
+				if rpoIdx[p] >= 0 && !inLoop[p] {
+					okLoop = false
+					break
+				}
+			}
+			if !okLoop {
+				break
+			}
+		}
+		if !okLoop {
+			for _, bid := range loopBlks {
+				inLoop[bid] = false
+			}
+			continue
+		}
+
+		exitEpoch++
+		exitBlks = exitBlks[:0]
+		addExit := func(s uint16) bool {
+			if s == railIRNoBlock || rpoIdx[s] < 0 || inLoop[s] {
+				return true
+			}
+			sb := &f.blocks[s]
+			if sb.term == irTermTrap {
+				return true
+			}
+			if len(sb.preds) != 1 {
+				return false
+			}
+			if exitSeen[s] != exitEpoch {
+				exitSeen[s] = exitEpoch
+				exitBlks = append(exitBlks, s)
+			}
+			return true
+		}
+		for _, bid := range loopBlks {
+			b := &f.blocks[bid]
+			switch b.term {
+			case irTermJump:
+				if !addExit(b.succ0) {
+					okLoop = false
+				}
+			case irTermBranch:
+				if !addExit(b.succ0) || !addExit(b.succ1) {
+					okLoop = false
+				}
+			case irTermBrTable:
+				if !addExit(b.succ0) {
+					okLoop = false
+				}
+				for k := uint32(0); okLoop && k < b.tableCount; k++ {
+					if !addExit(f.tableTargets[b.tableStart+k]) {
+						okLoop = false
+					}
+				}
+			}
+			if !okLoop {
+				break
+			}
+		}
+		if !okLoop || len(exitBlks) == 0 {
+			for _, bid := range loopBlks {
+				inLoop[bid] = false
+			}
+			continue
+		}
+
+		hasSpillInLoop := false
+		for _, pnid := range hdr.phis {
+			pnd := &f.nodes[pnid]
+			if !pnd.dead && pnd.physReg == regNone && pnd.homeSlot != railIRNoSlot {
+				hasSpillInLoop = true
+				break
+			}
+		}
+		if !hasSpillInLoop {
+			for _, bid := range loopBlks {
+				for _, nid := range f.blocks[bid].nodes {
+					nd := &f.nodes[nid]
+					if !nd.dead && !nd.remat && !nd.op.isConst() && nd.physReg == regNone && nd.homeSlot != railIRNoSlot && !(int(nid) < len(f.fused) && f.fused[nid]) {
+						hasSpillInLoop = true
+						break
+					}
+				}
+				if hasSpillInLoop {
+					break
+				}
+			}
+		}
+		if !hasSpillInLoop {
+			for _, bid := range loopBlks {
+				inLoop[bid] = false
+			}
+			continue
+		}
+
+		var exitPhiUsed map[uint16]bool
+		for _, ext := range exitBlks {
+			for _, pnid := range f.blocks[ext].phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				pd := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < pd.inCount; k++ {
+					inp := f.phiInputs[pd.inStart+uint32(k)]
+					if inp.pred != railIRNoBlock && inLoop[inp.pred] && inp.val != railIRNoVal {
+						if exitPhiUsed == nil {
+							exitPhiUsed = make(map[uint16]bool, 8)
+						}
+						exitPhiUsed[inp.val] = true
+					}
+				}
+			}
+		}
+
+		isLiveOutOfLoop := func(v uint16) bool {
+			if exitPhiUsed[v] {
+				return true
+			}
+			for _, ext := range exitBlks {
+				if isLiveInBlk(ext, v) {
+					return true
+				}
+			}
+			return false
+		}
+
+		var touchedGP, touchedFP regMask
+		var callClobGP, callClobFP regMask
+		markValReg := func(v uint16, dstGP, dstFP *regMask) {
+			if v == railIRNoVal || int(v) >= len(f.nodes) {
+				return
+			}
+			nd := &f.nodes[v]
+			if nd.physReg != regNone {
+				if nd.typ.isFloat() {
+					*dstFP = dstFP.add(nd.physReg)
+				} else {
+					*dstGP = dstGP.add(nd.physReg)
+				}
+			} else if nd.remat && !nd.op.isConst() && nd.arg0 != railIRNoVal && int(nd.arg0) < len(f.nodes) {
+				if br := f.nodes[nd.arg0].physReg; br != regNone {
+					*dstGP = dstGP.add(br)
+				}
+			}
+		}
+
+		type bodyCand struct {
+			v        uint16
+			startPos int32
+			endPos   int32
+			isFloat  bool
+		}
+		var spilledPhis []uint16
+		var bodyIdx map[uint16]int
+		var spilledBody []bodyCand
+		minLoopPos := int32(1 << 30)
+		maxLoopPos := int32(0)
+
+		for _, bid := range loopBlks {
+			b := &f.blocks[bid]
+			if b.startPos < minLoopPos {
+				minLoopPos = b.startPos
+			}
+			if b.endPos > maxLoopPos {
+				maxLoopPos = b.endPos
+			}
+		}
+
+		for _, pnid := range hdr.phis {
+			pnd := &f.nodes[pnid]
+			if pnd.dead {
+				continue
+			}
+			markValReg(pnid, &touchedGP, &touchedFP)
+			if pnd.physReg == regNone && pnd.homeSlot != railIRNoSlot && !isLiveOutOfLoop(pnid) {
+				spilledPhis = append(spilledPhis, pnid)
+			}
+		}
+		for _, bid := range loopBlks {
+			b := &f.blocks[bid]
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				markValReg(nid, &touchedGP, &touchedFP)
+				if !nd.remat && !nd.op.isConst() && nd.op != irSpillGap && nd.op != irReloadGap &&
+					nd.physReg == regNone && nd.homeSlot != railIRNoSlot &&
+					!(int(nid) < len(f.fused) && f.fused[nid]) && !isLiveOutOfLoop(nid) {
+					if bodyIdx == nil {
+						bodyIdx = make(map[uint16]int, 16)
+					}
+					bodyIdx[nid] = len(spilledBody)
+					spilledBody = append(spilledBody, bodyCand{
+						v:        nid,
+						startPos: nd.pos,
+						endPos:   nd.pos,
+						isFloat:  nd.typ.isFloat(),
+					})
+				}
+				if nd.op == irMemCopy || nd.op == irMemFill || nd.op == irMemGrow {
+					for _, r := range gpCallerRegs {
+						callClobGP = callClobGP.add(r)
+					}
+					for _, r := range fpCallerRegs {
+						callClobFP = callClobFP.add(r)
+					}
+				} else if nd.op == irCall || nd.op == irCallIndirect {
+					ci := -1
+					if int(nid) < len(csByNode) {
+						ci = int(csByNode[nid])
+					}
+					if ci >= 0 {
+						callClobGP |= f.callSites[ci].clobGP
+						callClobFP |= f.callSites[ci].clobFP
+					} else {
+						callClobGP = ^regMask(0)
+						callClobFP = ^regMask(0)
+					}
+				}
+			}
+		}
+
+		if len(spilledPhis) == 0 && len(spilledBody) == 0 {
+			for _, bid := range loopBlks {
+				inLoop[bid] = false
+			}
+			continue
+		}
+
+		noteUse := func(useBlk uint16, usePos int32, v uint16, crossBlockOnly bool) {
+			if v == railIRNoVal || int(v) >= len(f.nodes) {
+				return
+			}
+			markValReg(v, &touchedGP, &touchedFP)
+			if bodyIdx != nil {
+				if idx, ok := bodyIdx[v]; ok {
+					bc := &spilledBody[idx]
+					if crossBlockOnly || f.nodes[v].block != useBlk {
+						bc.startPos = minLoopPos
+						bc.endPos = maxLoopPos
+					} else if usePos > bc.endPos {
+						bc.endPos = usePos
+					}
+				}
+			}
+		}
+		for _, bid := range loopBlks {
+			b := &f.blocks[bid]
+			if b.termCond != railIRNoVal {
+				noteUse(bid, b.endPos, b.termCond, false)
+			}
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op.isConst() {
+					continue
+				}
+				uPos := nd.pos
+				if int(nid) < len(f.fused) && f.fused[nid] {
+					uPos = b.endPos
+				}
+				switch nd.op {
+				case irCall, irCallIndirect:
+					for k := uint16(0); k < nd.arg1; k++ {
+						noteUse(bid, uPos, f.extraArgs[nd.arg0+k], false)
+					}
+				case irSelect, irMemCopy, irMemFill:
+					noteUse(bid, uPos, nd.arg0, false)
+					noteUse(bid, uPos, nd.arg1, false)
+					noteUse(bid, uPos, nd.arg2, false)
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+				case irLoad:
+					noteUse(bid, uPos, nd.arg0, false)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						noteUse(bid, uPos, nd.arg2, false)
+					}
+				case irStore:
+					noteUse(bid, uPos, nd.arg0, false)
+					noteUse(bid, uPos, nd.arg1, false)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						noteUse(bid, uPos, nd.arg2, false)
+					}
+				default:
+					noteUse(bid, uPos, nd.arg0, false)
+					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
+						noteUse(bid, uPos, nd.arg1, false)
+					}
+				}
+			}
+			for _, pnid := range b.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				pd := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < pd.inCount; k++ {
+					inp := f.phiInputs[pd.inStart+uint32(k)]
+					if inp.pred != railIRNoBlock && inLoop[inp.pred] {
+						noteUse(inp.pred, f.blocks[inp.pred].endPos, inp.val, true)
+					}
+				}
+			}
+		}
+
+		for w := 0; w < words; w++ {
+			loopLive[w] = 0
+		}
+		for _, bid := range loopBlks {
+			bo := int(bid) * words
+			for w := 0; w < words; w++ {
+				loopLive[w] |= liveIn[bo+w] | liveOut[bo+w]
+			}
+		}
+		const regOwnerNone = uint16(0xFFFF)
+		const regOwnerConflict = uint16(0xFFFE)
+		var gpOwner, fpOwner [16]uint16
+		for i := range gpOwner {
+			gpOwner[i] = regOwnerNone
+			fpOwner[i] = regOwnerNone
+		}
+		for w := 0; w < words; w++ {
+			for m := loopLive[w]; m != 0; m &= m - 1 {
+				u := crossToVal[w*64+bits.TrailingZeros64(m)]
+				if int(u) >= len(f.nodes) {
+					continue
+				}
+				und := &f.nodes[u]
+				if und.physReg != regNone && int(und.physReg) < 16 {
+					arr := &gpOwner
+					if und.typ.isFloat() {
+						arr = &fpOwner
+					}
+					if arr[und.physReg] == regOwnerNone {
+						arr[und.physReg] = u
+					} else if arr[und.physReg] != u {
+						arr[und.physReg] = regOwnerConflict
+					}
+				}
+			}
+		}
+
+		type lendCand struct {
+			r     Reg
+			owner uint16
+		}
+		var gpLend, fpLend []lendCand
+		collectLend := func(pool []Reg, touched, clob regMask, owners *[16]uint16, out *[]lendCand) {
+			for _, r := range pool {
+				if touched.has(r) || clob.has(r) || int(r) >= 16 {
+					continue
+				}
+				u := owners[r]
+				if u == regOwnerConflict {
+					continue
+				}
+				if u != regOwnerNone {
+					und := &f.nodes[u]
+					if inLoop[und.block] || und.remat || und.op.isConst() || exitPhiUsed[u] || !isLiveInBlk(hdrID, u) {
+						continue
+					}
+				}
+				*out = append(*out, lendCand{r: r, owner: u})
+			}
+		}
+		collectLend(gpCallerRegs, touchedGP, callClobGP, &gpOwner, &gpLend)
+		collectLend(csGP, touchedGP, callClobGP, &gpOwner, &gpLend)
+		collectLend(fpCallerRegs, touchedFP, callClobFP, &fpOwner, &fpLend)
+		collectLend(csFP, touchedFP, callClobFP, &fpOwner, &fpLend)
+		slices.SortFunc(gpLend, func(a, b lendCand) int {
+			af := a.owner == regOwnerNone
+			bf := b.owner == regOwnerNone
+			if af != bf {
+				if af {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Compare(a.r, b.r)
+		})
+		slices.SortFunc(fpLend, func(a, b lendCand) int {
+			af := a.owner == regOwnerNone
+			bf := b.owner == regOwnerNone
+			if af != bf {
+				if af {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Compare(a.r, b.r)
+		})
+
+		if len(gpLend) == 0 && len(fpLend) == 0 {
+			for _, bid := range loopBlks {
+				inLoop[bid] = false
+			}
+			continue
+		}
+
+		slices.SortFunc(spilledBody, func(a, b bodyCand) int {
+			if c := cmp.Compare(a.startPos, b.startPos); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.endPos, b.endPos)
+		})
+		bodyAssigned := make([]bool, len(spilledBody))
+		phiAssigned := make([]bool, len(spilledPhis))
+
+		applyBank := func(isFloat bool, cands []lendCand, csMask regMask) {
+			for _, lc := range cands {
+				if lc.owner != regOwnerNone && (f.numGapSlots >= 240 || len(f.nodes)+1+len(exitBlks) >= railIRMaxNodes) {
+					break
+				}
+				assignedAny := false
+				for pi, pnid := range spilledPhis {
+					if !phiAssigned[pi] && f.nodes[pnid].typ.isFloat() == isFloat {
+						phiAssigned[pi] = true
+						f.nodes[pnid].physReg = lc.r
+						f.nodes[pnid].homeSlot = railIRNoSlot
+						assignedAny = true
+						break
+					}
+				}
+				if !assignedAny {
+					lastEnd := int32(-1)
+					for bi, bc := range spilledBody {
+						if bodyAssigned[bi] || bc.isFloat != isFloat {
+							continue
+						}
+						if bc.startPos > lastEnd {
+							bodyAssigned[bi] = true
+							f.nodes[bc.v].physReg = lc.r
+							f.nodes[bc.v].homeSlot = railIRNoSlot
+							lastEnd = bc.endPos
+							assignedAny = true
+						}
+					}
+				}
+				if !assignedAny {
+					continue
+				}
+				if csMask.has(lc.r) {
+					if isFloat {
+						f.usedCSFP = f.usedCSFP.add(lc.r)
+					} else {
+						f.usedCSGP = f.usedCSGP.add(lc.r)
+					}
+				}
+				if lc.owner != regOwnerNone {
+					gapSlot := uint32(f.numGapSlots)
+					f.numGapSlots++
+					uTyp := f.nodes[lc.owner].typ
+					spID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op:       irSpillGap,
+						typ:      uTyp,
+						block:    preID,
+						arg0:     lc.owner,
+						arg1:     railIRNoVal,
+						arg2:     railIRNoVal,
+						imm32:    gapSlot,
+						physReg:  regNone,
+						homeSlot: railIRNoSlot,
+						pos:      f.blocks[preID].endPos,
+					})
+					if len(f.fused) > 0 {
+						f.fused = append(f.fused, false)
+					}
+					f.blocks[preID].nodes = append(f.blocks[preID].nodes, spID)
+					for _, ext := range exitBlks {
+						rlID := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op:       irReloadGap,
+							typ:      uTyp,
+							block:    ext,
+							arg0:     railIRNoVal,
+							arg1:     railIRNoVal,
+							arg2:     railIRNoVal,
+							imm32:    gapSlot,
+							physReg:  lc.r,
+							homeSlot: railIRNoSlot,
+							pos:      f.blocks[ext].startPos,
+						})
+						if len(f.fused) > 0 {
+							f.fused = append(f.fused, false)
+						}
+						eb := &f.blocks[ext]
+						eb.nodes = append(eb.nodes, 0)
+						copy(eb.nodes[1:], eb.nodes[:len(eb.nodes)-1])
+						eb.nodes[0] = rlID
+					}
+				}
+			}
+		}
+		applyBank(false, gpLend, calleeSavedGP)
+		applyBank(true, fpLend, calleeSavedFP)
 
 		for _, bid := range loopBlks {
 			inLoop[bid] = false

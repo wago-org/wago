@@ -974,6 +974,14 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				b.pushVal(valTrue)
 				continue
 			}
+			if cnd := &b.fn.nodes[cond]; cnd.op == irConstI32 {
+				if uint32(cnd.imm64) != 0 {
+					b.pushVal(valTrue)
+				} else {
+					b.pushVal(valFalse)
+				}
+				continue
+			}
 			typ := b.fn.nodes[valTrue].typ
 			id, err := b.addNode(irNode{op: irSelect, typ: typ, arg0: valTrue, arg1: valFalse, arg2: cond})
 			if err != nil {
@@ -1470,7 +1478,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			peek := *r
 			if nextOp, err := peek.Byte(); err == nil && nextOp == 0x00 {
 				coldTraps++
-				if coldTraps > 4 {
+				if coldTraps > 2 {
 					return false, 0, 0
 				}
 				continue
@@ -1492,11 +1500,11 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			return false, 0, 0
 		}
 	}
-	if loops > 0 && (calls > 0 || coldTraps > 2) {
+	if loops > 0 && (calls > 0 || coldTraps > 0) {
 		return false, 0, 0
 	}
 	if coldTraps > 0 && calls == 0 && loops == 0 {
-		if len(body) > 256 {
+		if len(body) > 192 {
 			return false, 0, 0
 		}
 		return true, -1, 0
