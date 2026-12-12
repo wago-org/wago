@@ -2880,7 +2880,6 @@ func tryCompileRailIR(
 	idomValid := ir.foldDominatedBranches()
 	if ir.hasAnyLoop {
 		ir.runLICM(guardMode, idomValid)
-		ir.unrollCountedLoops()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()
