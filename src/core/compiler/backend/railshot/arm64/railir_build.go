@@ -385,7 +385,7 @@ func (b *irBuilder) addGVNNode(n irNode, useMemEpoch bool) (uint16, error) {
 }
 
 func (b *irBuilder) createPhi(blk uint16, local uint16, typ machineType, capIn uint16) (phiIdx int, valID uint16, err error) {
-	if len(b.fn.nodes) >= railIRMaxNodes {
+	if len(b.fn.nodes) >= railIRMaxNodes || len(b.fn.phis) >= 65535 {
 		return 0, railIRNoVal, errRailIRFallback
 	}
 	phiIdx = len(b.fn.phis)
@@ -1516,13 +1516,31 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 	return true, calls, loops
 }
 
+func sigFitsRailIRWrapperABI(ft *wasm.CompType) bool {
+	if ft == nil || len(ft.Results) > 1 || len(ft.Params) > 64 {
+		return false
+	}
+	for _, pt := range ft.Params {
+		if !isIntValType(pt) && !isFloatValType(pt) {
+			return false
+		}
+	}
+	for _, rt := range ft.Results {
+		if !isIntValType(rt) && !isFloatValType(rt) {
+			return false
+		}
+	}
+	return true
+}
+
 func (b *irBuilder) lowerCall(globalIdx int) error {
 	localIdx := globalIdx - b.importedFuncs
 	if localIdx < 0 || localIdx >= len(b.m.Code) {
 		return errRailIRFallback // imports fall back to Level 1
 	}
 	ft, ok := b.m.LocalFuncType(localIdx)
-	if !ok || !sigFitsRegABI(ft) || len(ft.Results) > 1 {
+	regABI := ok && sigFitsRegABI(ft) && len(ft.Results) <= 1
+	if !ok || (!regABI && !sigFitsRailIRWrapperABI(ft)) {
 		return errRailIRFallback
 	}
 	// Zero-copy ValueID inlining for small acyclic local callees.
@@ -1672,7 +1690,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	}
 
 	p := len(ft.Params)
-	if len(b.valStack) < p {
+	if len(b.valStack) < p || len(b.fn.extraArgs)+p > 65535 {
 		return errRailIRFallback
 	}
 	argStart := len(b.fn.extraArgs)
@@ -1690,8 +1708,12 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 			return errRailIRFallback
 		}
 	}
+	callSub := uint8(0)
+	if !regABI {
+		callSub = 1
+	}
 	id, err := b.addNode(irNode{
-		op: irCall, typ: resT, arg0: uint16(argStart), arg1: uint16(p), imm32: uint32(localIdx),
+		op: irCall, typ: resT, sub: callSub, arg0: uint16(argStart), arg1: uint16(p), imm32: uint32(localIdx),
 	})
 	if err != nil {
 		return err
@@ -1756,7 +1778,7 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 		}
 	}
 	p := len(ft.Params)
-	if len(b.valStack) < p+1 {
+	if len(b.valStack) < p+1 || len(b.fn.extraArgs)+p+1 > 65535 {
 		return errRailIRFallback
 	}
 	idxVal, err := b.popVal()

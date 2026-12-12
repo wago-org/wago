@@ -98,11 +98,15 @@ type irJumpTable struct {
 }
 
 type irEmitter struct {
-	f              *fn
-	ir             *irFunc
-	spillBase      int32
-	callSaveBase   int32
-	frameSize      int32
+	f                *fn
+	ir               *irFunc
+	wrapperABI       bool
+	wrapperResPtrOff int32
+	wrapperArgBase   int32
+	wrapperResOff    int32
+	spillBase        int32
+	callSaveBase     int32
+	frameSize        int32
 	useCount       []uint16
 	fused          []bool
 	branchPatches  []irBranchPatch
@@ -3226,6 +3230,56 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 	}
 	e.emitCallerSave(saveGP, saveFP)
 
+	if nd.sub == 1 {
+		// Wrapper-ABI direct call (callee has > 8 GP or > 8 FP params):
+		// stage args in [SP + wrapperArgBase], sync module globals, call offset 0,
+		// reload module globals, and load result from [SP + wrapperResOff].
+		a := e.f.a
+		for i := uint16(0); i < nd.arg1; i++ {
+			argV := e.ir.extraArgs[nd.arg0+i]
+			aNd := &e.ir.nodes[argV]
+			off := e.wrapperArgBase + int32(i)*8
+			if aNd.typ.isFloat() {
+				r := e.loadFP(argV, 1)
+				a.FStoreDisp(SP, off, r, aNd.typ == mtF64)
+			} else {
+				r := e.loadGP(argV, X1)
+				e.f.st64(SP, off, r)
+			}
+		}
+		if len(e.modGlobalReg) > 0 {
+			e.f.storeModuleGlobals(X9)
+		}
+		a.LeaSP(X0, e.wrapperArgBase)
+		a.LeaSP(X3, e.wrapperResOff)
+		a.MovReg64(X1, linMemReg)
+		e.clobberScratchGP()
+		e.clobberScratchFP()
+		e.clobberX16()
+		blOff := a.Bl()
+		e.f.relocs = append(e.f.relocs, callReloc{
+			at:       uint32(blOff),
+			target:   nd.imm32,
+			internal: false,
+		})
+		if len(e.modGlobalReg) > 0 {
+			e.f.deriveModuleGlobals()
+		}
+		if nd.typ != mtNone && !nd.dead {
+			if nd.typ.isFloat() {
+				d := e.destFP(nd, 1)
+				a.FLoadDisp(d, SP, e.wrapperResOff, nd.typ == mtF64)
+				e.commitFP(nd, d)
+			} else {
+				d := e.destGP(nd, X0)
+				e.f.ld64(d, SP, e.wrapperResOff)
+				e.commitGP(nd, d)
+			}
+		}
+		e.emitCallerRestore(saveGP, saveFP)
+		return
+	}
+
 	var gpMovesBuf [8]irParMove
 	var fpMovesBuf [8]irParMove
 	gpMoves := gpMovesBuf[:0]
@@ -3642,10 +3696,10 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	np := len(f.ft.Params)
 	rN := len(f.ft.Results)
 
-	// 1. Host adapter (reusing fn's exact adapter template & backlink logic).
+	// 1. Host adapter (for register-ABI functions only; wrapper-ABI functions enter at offset 0).
 	adapterCall := -1
 	cachedAdapter := false
-	if hostAdapter {
+	if hostAdapter && !e.wrapperABI {
 		if f.sc != nil {
 			if template, returnOff, endOff, ok := f.sc.adapterTemplate.lookup(f.ft, f.memSizeReg); ok {
 				a.B = append(a.B, template...)
@@ -3674,6 +3728,22 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	}
 
 	internalOff := a.Len()
+	if e.wrapperABI {
+		internalOff = 0
+	}
+	maxWrapperArgs := 0
+	hasWrapperCall := false
+	for _, bid := range ir.rpo {
+		for _, nid := range ir.blocks[bid].nodes {
+			nd := &ir.nodes[nid]
+			if !nd.dead && nd.op == irCall && nd.sub == 1 {
+				hasWrapperCall = true
+				if int(nd.arg1) > maxWrapperArgs {
+					maxWrapperArgs = int(nd.arg1)
+				}
+			}
+		}
+	}
 	f.makesCalls = len(ir.callSites) > 0
 	f.compactFrameHeader = true
 	f.calleeSaveGP = ir.usedCSGP
@@ -3683,7 +3753,17 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	}
 	e.spillBase = int32(f.calleeSaveBytes)
 	e.callSaveBase = int32(align16(f.calleeSaveBytes + 8*(ir.numSpillGP+ir.numSpillFP+ir.numGapSlots)))
-	e.frameSize = int32(align16(int(e.callSaveBase) + 8*ir.callSaveSlots))
+	nextOff := int(e.callSaveBase) + 8*ir.callSaveSlots
+	if e.wrapperABI {
+		e.wrapperResPtrOff = int32(nextOff)
+		nextOff += 8
+	}
+	if hasWrapperCall {
+		e.wrapperArgBase = int32(align16(nextOff))
+		e.wrapperResOff = e.wrapperArgBase + int32(maxWrapperArgs)*8
+		nextOff = int(e.wrapperResOff) + 8
+	}
+	e.frameSize = int32(align16(nextOff))
 	if e.frameSize > 16368 {
 		return 0, errRailIRFallback
 	}
@@ -3701,35 +3781,74 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			a.SubSPReg(X16)
 		}
 	}
+	if e.wrapperABI {
+		a.MovReg64(linMemReg, X1)
+		f.st64(SP, e.wrapperResPtrOff, X3)
+	}
 	f.emitCalleeSavePrologue()
+	if e.wrapperABI && f.memSizeReg != regNone {
+		f.loadMemoryCache()
+	}
 	f.emitStackFenceCheck(linMemReg, X16)
 	f.entryTrapEnd = a.Len()
-
-	// 3. Move incoming register-ABI parameters into their allocated locations.
-	var pGP, pFP []irParMove
-	gpIdx, fpIdx := 0, 0
-	for i := 0; i < np; i++ {
-		mt := mtOf(f.ft.Params[i])
-		// Find the irParam node for param i (placed at the start of ir.nodes).
-		nid := uint16(i)
-		if int(nid) < len(ir.nodes) && ir.nodes[nid].op == irParam && int(ir.nodes[nid].imm32) == i && !ir.nodes[nid].dead {
-			dst := e.valLoc(nid)
+	if e.wrapperABI {
+		if len(e.modGlobalReg) > 0 {
+			f.deriveModuleGlobals()
+		}
+		// Load incoming wrapper-ABI parameters from [X0 + 8*i] via X16 so loading
+		// a param into X0 never clobbers the serArgs pointer.
+		a.MovReg64(X16, X0)
+		for i := 0; i < np; i++ {
+			nid := uint16(i)
+			if int(nid) >= len(ir.nodes) || ir.nodes[nid].op != irParam || int(ir.nodes[nid].imm32) != i || ir.nodes[nid].dead {
+				continue
+			}
+			nd := &ir.nodes[nid]
+			mt := mtOf(f.ft.Params[i])
+			off := int32(8 * i)
 			if mt.isFloat() {
-				src := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: mt}
-				pFP = append(pFP, irParMove{dst: dst, src: src})
+				if nd.physReg != regNone {
+					a.FLoadDisp(nd.physReg, X16, off, mt == mtF64)
+				} else if nd.homeSlot != railIRNoSlot {
+					a.FLoadDisp(1, X16, off, mt == mtF64)
+					a.FStoreDisp(SP, e.spillOff(nd.homeSlot), 1, mt == mtF64)
+				}
 			} else {
-				src := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: mt}
-				pGP = append(pGP, irParMove{dst: dst, src: src})
+				if nd.physReg != regNone {
+					f.ld64(nd.physReg, X16, off)
+				} else if nd.homeSlot != railIRNoSlot {
+					f.ld64(X1, X16, off)
+					f.st64(SP, e.spillOff(nd.homeSlot), X1)
+				}
 			}
 		}
-		if mt.isFloat() {
-			fpIdx++
-		} else {
-			gpIdx++
+	} else {
+		// 3. Move incoming register-ABI parameters into their allocated locations.
+		var pGP, pFP []irParMove
+		gpIdx, fpIdx := 0, 0
+		for i := 0; i < np; i++ {
+			mt := mtOf(f.ft.Params[i])
+			// Find the irParam node for param i (placed at the start of ir.nodes).
+			nid := uint16(i)
+			if int(nid) < len(ir.nodes) && ir.nodes[nid].op == irParam && int(ir.nodes[nid].imm32) == i && !ir.nodes[nid].dead {
+				dst := e.valLoc(nid)
+				if mt.isFloat() {
+					src := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: mt}
+					pFP = append(pFP, irParMove{dst: dst, src: src})
+				} else {
+					src := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: mt}
+					pGP = append(pGP, irParMove{dst: dst, src: src})
+				}
+			}
+			if mt.isFloat() {
+				fpIdx++
+			} else {
+				gpIdx++
+			}
 		}
+		e.emitParallelMoves(pGP, false)
+		e.emitParallelMoves(pFP, true)
 	}
-	e.emitParallelMoves(pGP, false)
-	e.emitParallelMoves(pFP, true)
 
 	// 4. Thread empty jump-only blocks (e.g., implicit empty elseBlk of `if` without `else`)
 	// when the target has no Phis, eliminating unnecessary extra unconditional branches!
@@ -3823,6 +3942,20 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 
 	// 5. Shared epilogue.
 	epilogueOff := a.Len()
+	if e.wrapperABI {
+		if len(e.modGlobalReg) > 0 {
+			f.storeModuleGlobals(X2)
+		}
+		if rN == 1 {
+			f.ld64(X1, SP, e.wrapperResPtrOff)
+			rt := mtOf(f.ft.Results[0])
+			if rt.isFloat() {
+				a.FStoreDisp(X1, 0, 0, rt == mtF64)
+			} else {
+				f.st64(X1, 0, X0)
+			}
+		}
+	}
 	f.emitCalleeRestoreEpilogue()
 	if e.frameSize > 0 {
 		if e.frameSize <= 4095 {
@@ -3923,7 +4056,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	if err := f.emitFloatConstPool(); err != nil {
 		return 0, errRailIRFallback
 	}
-	if hostAdapter && !cachedAdapter {
+	if hostAdapter && !e.wrapperABI && !cachedAdapter {
 		if !a.PatchBranch26(adapterCall, internalOff) {
 			return 0, errRailIRFallback
 		}
@@ -3963,7 +4096,8 @@ func tryCompileRailIR(
 	if gcFrameRoots != nil || gcStructHelpers || gcArrayHelpers {
 		return nil, nil, 0, errRailIRFallback
 	}
-	if len(ft.Results) > 1 || !sigFitsRegABI(ft) {
+	regABI := sigFitsRegABI(ft) && len(ft.Results) <= 1
+	if len(ft.Results) > 1 || (!regABI && !sigFitsRailIRWrapperABI(ft)) {
 		return nil, nil, 0, errRailIRFallback
 	}
 	if _, hasMem1 := m.MemoryType(1); hasMem1 {
@@ -3987,7 +4121,7 @@ func tryCompileRailIR(
 		if len(m.Code) >= 64 {
 			minBody = 448
 		}
-		if len(body) < minBody || len(body) > 32768 || nLocals > railIRMaxLocals {
+		if len(body) < minBody || len(body) > 98304 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 		// Keep tiny call-free kernels (< 640B, or < 1024B on large modules) on Level 1
@@ -4203,6 +4337,7 @@ func tryCompileRailIR(
 	em := &irEmitter{
 		f:            f,
 		ir:           ir,
+		wrapperABI:   !regABI,
 		modGlobalReg: modGlobMap,
 	}
 	internalOff, err := em.emitFunction(hostAdapter)

@@ -4313,10 +4313,13 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				} else if int64(nd.imm64) >= 0 {
 					tgt = int(int64(nd.imm64))
 				}
-				if tgt >= 0 && tgt < len(calleeClobbers) && calleeClobbers[tgt].valid {
+				if tgt >= 0 && tgt < len(calleeClobbers) && calleeClobbers[tgt].valid && !(nd.op == irCall && nd.sub == 1) {
 					var argGP, argFP regMask
 					nGP, nFP := 0, 0
-					nArgs := nd.arg1
+					if nd.op == irCall && nd.sub == 1 {
+				continue
+			}
+			nArgs := nd.arg1
 					if nd.op == irCallIndirect {
 						nArgs--
 					}
@@ -4973,6 +4976,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				} else {
 					hintRegOf[nid] = X0
 				}
+			}
+			if nd.op == irCall && nd.sub == 1 {
+				continue
 			}
 			nArgs := nd.arg1
 			if nd.op == irCallIndirect {

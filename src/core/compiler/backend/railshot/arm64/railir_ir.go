@@ -20,8 +20,8 @@ var railIREnabled = os.Getenv("WAGO_ARM64_NO_RAILIR") != "1"
 var errRailIRFallback = errors.New("railir: fallback to level 1")
 
 const (
-	railIRMaxNodes  = 32768
-	railIRMaxBlocks = 4096
+	railIRMaxNodes  = 60000
+	railIRMaxBlocks = 8192
 	railIRMaxLocals = 256
 	railIRNoVal     = uint16(0xFFFF)
 	railIRNoBlock   = uint16(0xFFFF)
@@ -461,7 +461,9 @@ func acquireIRFunc() *irFunc {
 }
 
 func releaseIRFunc(f *irFunc) {
-	if cap(f.nodes) <= railIRMaxNodes {
+	// Never retain oversized mega-function arenas (> 16K nodes) in sync.Pool
+	// so peak compile RSS stays tightly bounded.
+	if cap(f.nodes) <= 16384 && cap(f.blocks) <= 2048 {
 		railIRScratchPool.Put(f)
 	}
 }
