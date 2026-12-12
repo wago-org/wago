@@ -160,7 +160,7 @@ func appendInlineTargetEntry(m *wasm.Module, allHints []funcHints, i int, candid
 		hasCtrl:        facts.hasControlFlow,
 		omitStandalone: allowOmitStandalone && policy.CompactNative &&
 			h.inlineCallSites == 1 && h.directCallRefs == 1 && !h.flags.has(hintHasInlineLoopCall),
-		scalarLeaf: facts.regABIIntOnly && facts.params <= 4 && facts.results == 1 && facts.declaredLocals == 0 &&
+		scalarLeaf: facts.regABIFits && facts.params <= 8 && facts.results == 1 && facts.declaredLocals == 0 &&
 			!facts.hasControlFlow && !facts.touchesMem && !facts.touchesGlobal && readonlyIntegerScalarBody(m.Code[i].BodyBytes, classifier),
 		pairLeaf: facts.regABIIntOnly && facts.params <= 4 && facts.results == 2 && facts.declaredLocals == 0 &&
 			facts.calleeCount == 0 && !facts.hasControlFlow && !facts.touchesMem && !facts.touchesGlobal && len(m.Code[i].BodyBytes) <= 16 &&

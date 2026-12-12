@@ -83,11 +83,11 @@ func TestR2P4SmallHelperInlining(t *testing.T) {
 		0x0b, // end
 	}
 
-	// Caller 4: calls helperMem 30 times (> inlineMaxCallerGrowthBytes = 512) ->
+	// Caller 4: calls helperMem 55 times (> inlineMaxCallerGrowthBytes = 1024) ->
 	// must inline up to budget and emit BL for the overflow sites.
 	var callerCapped []byte
 	callerCapped = append(callerCapped, 0x41, 0x00) // i32.const 0
-	for i := 0; i < 30; i++ {
+	for i := 0; i < 55; i++ {
 		callerCapped = append(callerCapped, 0x20, 0x00, 0x10, 0x00, 0x6a) // local.get 0; call 0; i32.add
 	}
 	callerCapped = append(callerCapped, 0x0b)
@@ -124,7 +124,9 @@ func TestR2P4SmallHelperInlining(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileModuleWith failed: %v", err)
 	}
-	defer cm.CodeImage.Close()
+	if cm.CodeImage != nil {
+		defer cm.CodeImage.Close()
+	}
 
 	countBL := func(fnIdx int) int {
 		start := int(cm.Entry[fnIdx])
@@ -148,7 +150,7 @@ func TestR2P4SmallHelperInlining(t *testing.T) {
 	if bls := countBL(3); bls != 0 {
 		t.Fatalf("callerFP emitted %d BL(s), want 0 (helperFP should be statically inlined)", bls)
 	}
-	if bls := countBL(4); bls == 0 || bls >= 30 {
-		t.Fatalf("callerCapped emitted %d BL(s), want 0 < bls < 30 (budget cap should inline prefix and call remainder)", bls)
+	if bls := countBL(4); bls == 0 || bls >= 55 {
+		t.Fatalf("callerCapped emitted %d BL(s), want 0 < bls < 55 (budget cap should inline prefix and call remainder)", bls)
 	}
 }

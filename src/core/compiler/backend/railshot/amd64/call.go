@@ -1134,6 +1134,7 @@ func (f *fn) loadCallLocalInt(dst Reg, st storage) {
 // tail target into this already-released frame.
 func (f *fn) emitTailFrameRelease() {
 	f.discardEHHandlersForTail()
+	f.emitCalleeRestoreEpilogue()
 	frameSite := f.a.Len() + 3
 	f.a.AddRsp(0)
 	f.sc.tailFrameSites = append(f.sc.tailFrameSites, frameSite)
@@ -1519,7 +1520,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	atomicDone := -1
 	if buildfeatures.Threads != 0 && (atomicFast || growFast) {
 		f.materializeGCFrameRootLocalsForCall(importIdx)
-		f.spillLocalsForCall()
+		f.spillAllLocalsForCall()
 		if regallocCheckEnabled {
 			f.checkCallClobber()
 		}
@@ -1570,7 +1571,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	// published. Then store every dirty pinned local and mark it for lazy reload.
 	if !atomicFast && !growFast {
 		f.materializeGCFrameRootLocalsForCall(importIdx)
-		f.spillLocalsForCall()
+		f.spillAllLocalsForCall()
 	}
 	nativeAllocDone := -1
 	if buildfeatures.GC != 0 && f.gcV6ABI && internalGCHelper && !wide {
@@ -1809,7 +1810,7 @@ func (f *fn) callNativeStructDirectSlots(importIdx int, ft *wasm.CompType, typeI
 		ctrlSlot += mt.stackSlots()
 	}
 	f.materializeGCFrameRootLocalsForCall(importIdx)
-	f.spillLocalsForCall()
+	f.spillAllLocalsForCall()
 	f.a.StoreImm32Mem(R8, hcImportIdx, int32(importIdx))
 	f.a.StoreImm32Mem(R8, hcNArgs, int32(paramSlots|resultSlots<<16))
 	if regallocCheckEnabled {
@@ -2218,7 +2219,7 @@ func (f *fn) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) error {
 	if p > 0 {
 		argOff = f.spillOff(int(slotOf[d-p]))
 	}
-	f.spillLocalsForCall()
+	f.spillAllLocalsForCall()
 	f.storeModuleGlobals(RAX) // cross-instance boundary: shared globals must be cell-coherent
 
 	// Args/results buffers as absolute pointers (survive the pushes below).
@@ -2572,7 +2573,9 @@ func (f *fn) prepareGCFrameCallsite(paramCount int) ([]uint32, bool) {
 		}
 		slot += rootMachineType(root).stackSlots()
 	}
-	offsets = append(offsets, plan.FixedOffsets()...)
+	for _, off := range plan.FixedOffsets() {
+		offsets = append(offsets, off+uint32(f.calleeSaveBytes))
+	}
 	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
 	return offsets, true
 }
@@ -3192,6 +3195,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		}
 		f.pinned = f.pinned.remove(code)
 		f.release(code)
+		fastLocals := append([]localDef(nil), f.locals...)
 		done := f.a.JmpPlaceholder()
 
 		f.a.PatchRel32(wrapper, f.a.Len())
@@ -3208,6 +3212,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 			f.gcFrameRoots.RecordCallsite(sameReturn, 0, rootOffsets)
 			f.gcFrameRoots.RecordCallsite(crossReturn, 64, rootOffsets)
 		}
+		f.reconcileWrapperCallLocals(fastLocals)
 		f.a.PatchRel32(done, f.a.Len())
 		return nil
 	}
@@ -3914,6 +3919,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		}
 		f.pinned = f.pinned.remove(code)
 		f.release(code)
+		fastLocals := append([]localDef(nil), f.locals...)
 		done := f.a.JmpPlaceholder()
 
 		f.a.PatchRel32(wrapper, f.a.Len())
@@ -3939,6 +3945,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 			f.gcFrameRoots.RecordCallsite(sameReturn, 0, rootOffsets)
 			f.gcFrameRoots.RecordCallsite(crossReturn, 64, rootOffsets)
 		}
+		f.reconcileWrapperCallLocals(fastLocals)
 		f.a.PatchRel32(done, f.a.Len())
 		return nil
 	}
@@ -4039,7 +4046,7 @@ func (f *fn) emitIndirectCallHomeAware(ft *wasm.CompType, homeReg, targetContext
 	if p > 0 {
 		argOff = f.spillOff(int(slotOf[d-p]))
 	}
-	f.spillLocalsForCall()
+	f.spillAllLocalsForCall()
 	f.a.LeaRsp(RDI, argOff)                 // args = &first arg slot
 	f.a.LeaRsp(RCX, f.spillOff(resultSlot)) // results = &slot top
 
@@ -4160,7 +4167,7 @@ func (f *fn) emitWrapperCall(ft *wasm.CompType, emitCall func()) {
 	// Store dirty pinned locals BEFORE the call-setup writes below: a pinned
 	// local may live in RDI/RSI (clobbered by the setup itself), not just in a
 	// callee-clobbered register. Lazy reload on the next read — WARP's STACK_REG.
-	f.spillLocalsForCall()
+	f.spillAllLocalsForCall()
 	f.a.LeaRsp(RDI, argOff)                 // args = &first arg slot
 	f.a.LeaRsp(RCX, f.spillOff(resultSlot)) // results = &slot top
 	f.a.MovReg64(RSI, RBX)                  // linMem (kept in RBX); trap ptr lives in basedata

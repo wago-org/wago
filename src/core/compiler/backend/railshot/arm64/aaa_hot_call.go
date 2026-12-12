@@ -17,7 +17,6 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	"github.com/wago-org/wago/src/core/runtime"
-	"github.com/wago-org/wago/src/core/runtime/abi"
 )
 
 func (f *fn) compactCallRelocField(value int) uint32 {
@@ -273,7 +272,9 @@ func (f *fn) prepareGCFrameCallsite(paramCount int) ([]uint32, bool) {
 		}
 		slot += rootMachineType(root).stackSlots()
 	}
-	offsets = append(offsets, plan.FixedOffsets()...)
+	for _, off := range plan.FixedOffsets() {
+		offsets = append(offsets, off+uint32(f.calleeSaveBytes))
+	}
 	slices.Sort(offsets)
 	return offsets, true
 }
@@ -368,11 +369,25 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 					preservedBelow[i] = br.st
 					continue
 				}
-				if br.st.kind == stLocalReg && br.st.typ != mtV128 && f.calleeSavedABI {
+				if br.st.kind == stLocalReg && br.st.typ != mtV128 {
 					locIdx := int(br.st.aux)
-					if locIdx != resHint && locIdx < len(f.locals) && f.isCalleeSavedLocal(f.locals[locIdx]) {
-						skipBelowMask |= uint64(1) << uint(i)
-						preservedBelow[i] = br.st
+					if locIdx != resHint && locIdx < len(f.locals) {
+						preserved := f.calleeSavedABI && f.isCalleeSavedLocalIndex(locIdx)
+						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid &&
+							!(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(locIdx))) {
+							d := f.locals[locIdx]
+							if d.reg != regNone {
+								if d.isFloat {
+									preserved = !f.calleeClobbers[localIdx].fp.has(d.reg)
+								} else {
+									preserved = !f.calleeClobbers[localIdx].gp.has(d.reg)
+								}
+							}
+						}
+						if preserved {
+							skipBelowMask |= uint64(1) << uint(i)
+							preservedBelow[i] = br.st
+						}
 					}
 				}
 			}
@@ -389,9 +404,22 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	// resolve all aliases. Lazy reload on the next read — WARP's STACK_REG model.
 	if !preservesPins {
 		f.discardDeadTerminalCallLocals()
-		if localIdx >= 0 && f.directCalleePreservesFP(localIdx) {
+		if localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid {
+			// Wave-0 exact callee clobber summary: spill/invalidate only the
+			// physical GP and FP registers actually written by this leaf callee.
+			f.publishCalleeSavedLocalsForEH()
+			gpClobbers := f.calleeClobbers[localIdx].gp
+			fpClobbers := f.calleeClobbers[localIdx].fp
+			if f.calleeSavedABI {
+				gpClobbers &^= f.calleeSavedGPMask
+				fpClobbers &^= f.calleeSavedFPMask
+			}
+			f.spillLocalsForClobbers(gpClobbers, fpClobbers)
+			f.stats.peep("call-wave-clobber-mask")
+		} else if localIdx >= 0 && f.directCalleePreservesFP(localIdx) {
 			// Callee uses no V8..V31 registers (at most V0..V7 in integer NEON loops).
 			// Spill/invalidate only caller-saved GP pins and V0..V7; preserve V8..V31 FP pins.
+			f.publishCalleeSavedLocalsForEH()
 			gpClobbers := ^regMask(0)
 			if f.calleeSavedABI {
 				gpClobbers &^= f.calleeSavedGPMask
@@ -632,6 +660,41 @@ func (f *fn) directCalleePreservesFP(localIdx int) bool {
 	return f.calleeHints[localIdx].preservesFP()
 }
 
+// immutableTableMonoTarget returns the unique local function index in the
+// private immutable table whose declared structural type matches canon, or -1
+// if 0 or >=2 table entries match.
+func (f *fn) immutableTableMonoTarget(typeIdx uint32, canon uint64) int {
+	if !f.immutablePreparedTable || f.m.ImportedFuncCount() != 0 {
+		return -1
+	}
+	target, ok := f.m.TypeSubType(typeIdx)
+	if !ok || !target.Final {
+		return -1
+	}
+	if f.immutableTableTyped && f.immutableTableType == canon && f.monomorphicTarget >= 0 {
+		return f.monomorphicTarget
+	}
+	found := -1
+	for local := range f.m.Code {
+		if !directPreparedMarked(f.immutablePreparedTargets, local) {
+			continue
+		}
+		declared, valid := f.m.FuncTypeIndex(uint32(local))
+		if !valid {
+			return -1
+		}
+		candidate, valid := f.m.StructuralTypeKeyChecked(declared.Index)
+		if !valid || candidate != canon {
+			continue
+		}
+		if found >= 0 && found != local {
+			return -1
+		}
+		found = local
+	}
+	return found
+}
+
 // immutableTableTypeKeyBits returns the shortest little-endian key prefix that
 // distinguishes this final call type from every other initialized type in the
 // private immutable table. The runtime compares the same structural keys; a
@@ -806,23 +869,9 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	}
 	// A private immutable table with no function imports can only contain this
 	// module's internal entries. The signature check above still protects mixed-
-	// type tables; after it succeeds, validate the prepared descriptor invariant
-	// once on the cold-failure branches and call the selected internal entry
-	// directly through the register ABI. This is the polymorphic counterpart of
-	// the monomorphic direct-call specialization above.
+	// type tables; after it succeeds, call the selected internal entry directly
+	// through the register ABI without redundant home-tag validation.
 	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.m.ImportedFuncCount() == 0 && len(ft.Results) <= 2 && sigFitsRegABI(ft) {
-		home := f.allocReg(maskOf(idxReg, code))
-		f.ld64(home, idxReg, 24)
-		expected := f.allocReg(maskOf(idxReg, code, home))
-		if !f.a.OrrImm64(expected, linMemReg, abi.FuncRefInternalHomeTag) {
-			f.a.MovImm64(expected, abi.FuncRefInternalHomeTag)
-			f.a.Orr64(expected, linMemReg, expected)
-		}
-		f.cmpRR(home, expected, true)
-		f.trapIf(condNE, trapTailUnsupported)
-		f.stats.peep("immutable-local-descriptor-word-check")
-		f.release(expected)
-		f.release(home)
 		f.pinned = f.pinned.remove(idxReg)
 		f.release(idxReg)
 		f.pinned = f.pinned.add(code)
@@ -888,6 +937,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
 		}
 		f.pinned = f.pinned.remove(code)
+		fastLocals := append([]localDef(nil), f.locals...)
 		done := f.a.Branch()
 		f.patchBranch19(wrapper, f.a.Len())
 		f.locals = savedLocals
@@ -906,6 +956,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		f.validateWrapperDescriptor(kind, home)
 		f.release(kind)
 		f.emitIndirectCallHomeAware(ft, home, targetContext, rootOffsets, recordRoots)
+		f.reconcileWrapperCallLocals(fastLocals)
 		f.patchBranch26(done, f.a.Len())
 		return nil
 	}

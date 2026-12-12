@@ -616,33 +616,13 @@ func (f *fn) fbinInto(dst Reg, vop func(dst, s1, s2 Reg, f64 bool), memOp byte, 
 // ordered compare; equal uses bitwise zero fixups, distinct ordered operands use
 // scalar FMIN/FMAX, and unordered propagates a quiet NaN through scalar add.
 func (f *fn) scalarFMinMaxInto(xa, xb Reg, f64, isMax bool) {
-	f.a.Fcmp(xa, xb, f64)
-	jnan := f.a.Bcond(a64.CondVS)  // unordered (NaN): arm64 FCMP sets V on unordered
-	jdist := f.a.Bcond(a64.CondNE) // distinct ordered operands
-
-	// Equal (incl. ±0): combine bitwise so max(-0,+0)=+0 (AND) / min(+0,-0)=-0 (ORR).
-	if isMax {
-		f.a.And16b(xa, xa, xb) // andps/pd analog: max(-0,+0) = +0
-	} else {
-		f.a.Orr16b(xa, xa, xb) // orps/pd analog: min(+0,-0) = -0
-	}
-	jdone := f.a.Branch()
-
-	f.patchBranch19(jdist, f.a.Len())
-	// Distinct ordered operands: scalar FMAX/FMIN give the larger/smaller because
-	// the operands are neither NaN nor equal here.
+	// ARM64 scalar FMIN/FMAX (not FMINNM/FMAXNM) implements exact Wasm semantics:
+	// propagates NaN (quieting sNaN) and orders -0.0 < +0.0 in a single instruction.
 	if isMax {
 		f.a.Fmax(xa, xa, xb, f64)
 	} else {
 		f.a.Fmin(xa, xa, xb, f64)
 	}
-	jdone2 := f.a.Branch()
-
-	f.patchBranch19(jnan, f.a.Len())
-	f.a.Fadd(xa, xa, xb, f64) // NaN + x -> quiet NaN.
-
-	f.patchBranch26(jdone, f.a.Len())
-	f.patchBranch26(jdone2, f.a.Len())
 }
 
 // fminmaxInto lowers scalar wasm min/max through the NaN and signed-zero helper.

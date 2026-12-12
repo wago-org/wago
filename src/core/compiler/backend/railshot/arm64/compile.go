@@ -242,7 +242,9 @@ type fn struct {
 	calleeSaveGP      regMask
 	calleeSaveFP      regMask
 	calleeSaveBytes   int
+	calleeClobbers    []calleeClobberSummary
 	pinSlotMask       uint64
+	hiddenPinSlotMask uint64
 	pinnedLocals      [packedLocStateCapacity]uint32
 
 	// Bounded straight-line local intervals. A nonzero last-get offset plus the
@@ -475,10 +477,11 @@ type fn struct {
 	// Read-only pair splices can read an original caller local directly. The
 	// emitted stack references retain its original index, so setLocal preserves
 	// their get-time values before any subsequent caller mutation.
-	inlineForward           [4]uint32
+	inlineForward           [8]uint32
 	inlineForwardN          uint32
 	loopLocalParams         loopLocalParamHomes
-	loopLocalLease          loopLocalLease
+	loopLocalLeaseStack     [maxLoopLeaseDepth]loopLocalLease
+	loopLocalLeaseN         uint8
 	inlineTailLoopFrame     int // index+1 of synthetic self-tail loop while inlining
 	inlineWriteVersions     [5]uint32
 	inlineNonzeroPredicates [8]uint32
@@ -695,6 +698,8 @@ type scratch struct {
 	v6GCABI           bool
 	calleeSavedGP     regMask
 	calleeSavedFP     regMask
+	calleeClobbers    []calleeClobberSummary
+	codeTailDataBytes int // trailing non-instruction data (jump tables + literal pool) excluded from clobber scan
 	forceLargeFrame   bool
 	attemptStage      compileAttemptStage
 	nodeRetainedLimit uint32 // zero uses the serial worker limit
@@ -713,6 +718,7 @@ type scratch struct {
 	symbolicLoop          *symbolicLoopScratch
 	linearTreePlan        *linearIntegerTree
 	compareAndPlan        *compareAndPlan
+	railIR                *irFunc
 	classifier            wasm.ModuleInstructionClassifier
 	moduleTypes           moduleTypeCache
 	hostSegmentProofs     *shared.HostSegmentProofs
@@ -907,6 +913,10 @@ func (sc *scratch) finishControlWorker() {
 		clear(sc.ctrlRoots[:capacity])
 		sc.ctrlRoots = nil
 		sc.controlRootsDiscarded += capacity
+	}
+	if sc.railIR != nil {
+		releaseIRFunc(sc.railIR)
+		sc.railIR = nil
 	}
 }
 
@@ -1326,30 +1336,45 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		}
 	}
 	results := make([]funcResult, n)
+	var waveGroups [][]int
+	var funcWave []uint32
+	var calleeClobbers []calleeClobberSummary
+	if waveClobberSummaryEnabled && !policy.CompactNative {
+		waveGroups, funcWave, calleeClobbers = buildModuleSCCWaves(m, allHints, hostAdapters, inlineTargets)
+		if len(waveGroups) <= 1 {
+			calleeClobbers = nil
+		}
+	}
 	var work struct {
 		next     atomic.Int64
 		failures shared.LowestIndexError
 	}
 	work.failures.Reset(n)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	// Capture the shared context once; each worker still owns its scratch.
-	runWorker := func(workerID int) {
-		defer wg.Done()
-		ws := &states[workerID]
-		defer func() {
-			ws.scratch.finishControlWorker()
-			ws.scratch.finishStackWorker()
-			ws.scratchStats = workerScratchStats(ws.scratch)
-			ws.scratch = nil
-		}()
-		if regallocCheckEnabled {
-			shared.SetSourceContext(&ws.scratch.scalar, codegen.SourceContextFor(opts.Codegen, m))
+	if regallocCheckEnabled {
+		srcCtx := codegen.SourceContextFor(opts.Codegen, m)
+		for workerID := range states {
+			shared.SetSourceContext(&states[workerID].scratch.scalar, srcCtx)
 		}
+	}
+	var waveClobberOut []calleeClobberSummary
+	if calleeClobbers != nil {
+		waveClobberOut = make([]calleeClobberSummary, n)
+	}
+	runWaveWorker := func(workerID int, indices []int, recordClobber bool, myWave uint32) {
+		ws := &states[workerID]
 		for {
-			i := int(work.next.Add(1) - 1)
-			if i >= n {
-				return
+			pos := int(work.next.Add(1) - 1)
+			var i int
+			if indices != nil {
+				if pos >= len(indices) {
+					return
+				}
+				i = indices[pos]
+			} else {
+				if pos >= n {
+					return
+				}
+				i = pos
 			}
 			var st *CodegenStats
 			if diagnosticsEnabled && ms != nil {
@@ -1374,6 +1399,13 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 			if err != nil {
 				work.failures.Record(i, err)
 				continue
+			}
+			if recordClobber {
+				scanCode := fnCode
+				if tail := ws.scratch.codeTailDataBytes; tail > 0 && len(fnCode)-tail >= internalOff {
+					scanCode = fnCode[:len(fnCode)-tail]
+				}
+				recordClobberSummaryInto(i, scanCode, internalOff, rl, allHints[i], calleeClobbers, waveClobberOut, myWave, funcWave)
 			}
 			start := len(ws.arena)
 			compactStart, compactEnd, ok := compactFuncResultRange(start, len(fnCode))
@@ -1441,14 +1473,62 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 			}
 		}
 	}
-	if workers == 1 {
-		runWorker(0)
-	} else {
-		for workerID := range states {
-			go runWorker(workerID)
+	runWave := func(indices []int, recordClobber bool, myWave uint32) {
+		work.next.Store(0)
+		wCount := workers
+		if indices != nil && len(indices) < wCount {
+			wCount = len(indices)
 		}
+		if wCount <= 1 {
+			runWaveWorker(0, indices, recordClobber, myWave)
+			return
+		}
+		var wg sync.WaitGroup
+		wg.Add(wCount)
+		for workerID := 0; workerID < wCount; workerID++ {
+			go func(id int) {
+				defer wg.Done()
+				runWaveWorker(id, indices, recordClobber, myWave)
+			}(workerID)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
+	if calleeClobbers != nil {
+		for w, grp := range waveGroups {
+			if len(grp) == 0 {
+				continue
+			}
+			// calleeClobbers is strictly read-only during runWave; wave w writes
+			// only into waveClobberOut[i] and commits after wg.Wait() (race-free!).
+			if w > 0 {
+				for workerID := range states {
+					states[workerID].scratch.calleeClobbers = calleeClobbers
+				}
+			}
+			record := w < len(waveGroups)-1
+			runWave(grp, record, uint32(w))
+			if record {
+				for _, idx := range grp {
+					if waveClobberOut[idx].valid {
+						calleeClobbers[idx] = waveClobberOut[idx]
+					}
+				}
+			}
+		}
+	} else {
+		runWave(nil, false, 0)
+	}
+	for workerID := range states {
+		ws := &states[workerID]
+		if ws.scratch.railIR != nil {
+			releaseIRFunc(ws.scratch.railIR)
+			ws.scratch.railIR = nil
+		}
+		ws.scratch.finishControlWorker()
+		ws.scratch.finishStackWorker()
+		ws.scratchStats = workerScratchStats(ws.scratch)
+		ws.scratch = nil
+	}
 	if i, err := work.failures.Result(); err != nil {
 		return nil, fmt.Errorf("arm64: function %d: %w", i, err)
 	}

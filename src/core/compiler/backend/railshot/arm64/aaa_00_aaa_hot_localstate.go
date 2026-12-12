@@ -93,7 +93,7 @@ func (f *fn) reconcileLocals() {
 		slot := bits.TrailingZeros64(m)
 		x := int(f.pinnedLocals[slot])
 		d := f.locals[x]
-		if f.calleeSavedABI && f.isCalleeSavedLocal(d) {
+		if f.calleeSavedABI && f.isCalleeSavedLocalIndex(x) {
 			if d.state == lsMem {
 				f.loadLocalReg(x, d.reg, d.isFloat)
 			}
@@ -130,7 +130,7 @@ func (f *fn) prepareCallingLoopEntry() {
 		slot := bits.TrailingZeros64(m)
 		x := int(f.pinnedLocals[slot])
 		d := f.locals[x]
-		if f.calleeSavedABI && f.isCalleeSavedLocal(d) {
+		if f.calleeSavedABI && f.isCalleeSavedLocalIndex(x) {
 			if d.state == lsMem {
 				f.loadLocalReg(x, d.reg, d.isFloat)
 			}
@@ -200,7 +200,7 @@ func (f *fn) convergeEdgeToWithDead(target *packedLocStates, deadGP, deadFP regM
 			// Callee-saved pins (X19..X23, D8..D14) survive all internal Wasm calls
 			// in registers, so they never need eager [SP] publication on loop
 			// entries, backedges, or control-flow joins.
-			regOnly := registerTarget || f.isCalleeSavedLocal(*local)
+			regOnly := registerTarget || f.isCalleeSavedLocalIndex(x)
 			if local.state == lsReg && (!regOnly || (!firstEdge && target.get(slot) != lsReg)) {
 				f.storeLocalReg(x, local.reg, local.isFloat)
 				local.state = lsStackReg

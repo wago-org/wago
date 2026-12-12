@@ -53,6 +53,8 @@ func TestPortIntEncodings(t *testing.T) {
 		{"umulh x0,x1,x2", func(a *Asm) { a.Umulh(X0, X1, X2) }, 0x9bc27c20},
 		{"smull x0,w1,w2", func(a *Asm) { a.Smull(X0, X1, X2) }, 0x9b227c20},
 		{"umull x0,w1,w2", func(a *Asm) { a.Umull(X0, X1, X2) }, 0x9ba27c20},
+		{"smaddl x0,w1,w2,x3", func(a *Asm) { a.Smaddl(X0, X1, X2, X3) }, 0x9b220c20},
+		{"umaddl x0,w1,w2,x3", func(a *Asm) { a.Umaddl(X0, X1, X2, X3) }, 0x9ba20c20},
 		{"uadalp v0.2d,v1.4s", func(a *Asm) { a.NeonUadalpDfromS(0, 1) }, 0x6ea06820},
 		{"uadalp v31.2d,v30.4s", func(a *Asm) { a.NeonUadalpDfromS(31, 30) }, 0x6ea06bdf},
 		{"ldp q16,q17,[x10]", func(a *Asm) { a.LdpQ(X16, X17, X10, 0) }, 0xad404550},
@@ -482,5 +484,40 @@ func TestAddExtUXTWShiftRejectsInvalidScale(t *testing.T) {
 		if a.AddExtUXTWShift(X0, X1, X2, shift) || len(a.B) != 0 {
 			t.Fatalf("invalid shift %d emitted code", shift)
 		}
+	}
+}
+
+func TestPostIndexLoadStoreEncoding(t *testing.T) {
+	cases := []struct {
+		name string
+		emit func(a *Asm)
+		want uint32
+	}{
+		{"ldrb w3,[x4],#1", func(a *Asm) { a.LdrPost(X3, X4, 1, 1, false, false) }, 0x38401483},
+		{"ldrsb w3,[x4],#-1", func(a *Asm) { a.LdrPost(X3, X4, -1, 1, true, false) }, 0x38dff483},
+		{"ldrsb x3,[x4],#1", func(a *Asm) { a.LdrPost(X3, X4, 1, 1, true, true) }, 0x38801483},
+		{"ldrh w3,[x4],#2", func(a *Asm) { a.LdrPost(X3, X4, 2, 2, false, false) }, 0x78402483},
+		{"ldrsh w3,[x4],#-2", func(a *Asm) { a.LdrPost(X3, X4, -2, 2, true, false) }, 0x78dfe483},
+		{"ldrsh x3,[x4],#2", func(a *Asm) { a.LdrPost(X3, X4, 2, 2, true, true) }, 0x78802483},
+		{"ldr w3,[x4],#4", func(a *Asm) { a.LdrPost(X3, X4, 4, 4, false, false) }, 0xb8404483},
+		{"ldrsw x3,[x4],#-4", func(a *Asm) { a.LdrPost(X3, X4, -4, 4, true, true) }, 0xb89fc483},
+		{"ldr x3,[x4],#8", func(a *Asm) { a.LdrPost(X3, X4, 8, 8, false, true) }, 0xf8408483},
+		{"strb w3,[x4],#1", func(a *Asm) { a.StrPost(X4, 1, X3, 1) }, 0x38001483},
+		{"strh w3,[x4],#-2", func(a *Asm) { a.StrPost(X4, -2, X3, 2) }, 0x781fe483},
+		{"str w3,[x4],#4", func(a *Asm) { a.StrPost(X4, 4, X3, 4) }, 0xb8004483},
+		{"str x3,[x4],#-8", func(a *Asm) { a.StrPost(X4, -8, X3, 8) }, 0xf81f8483},
+		{"ldr s5,[x6],#4", func(a *Asm) { a.FLdrPost(5, X6, 4, false) }, 0xbc4044c5},
+		{"ldr d5,[x6],#-8", func(a *Asm) { a.FLdrPost(5, X6, -8, true) }, 0xfc5f84c5},
+		{"str s5,[x6],#4", func(a *Asm) { a.FStrPost(X6, 4, 5, false) }, 0xbc0044c5},
+		{"str d5,[x6],#-8", func(a *Asm) { a.FStrPost(X6, -8, 5, true) }, 0xfc1f84c5},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var a Asm
+			c.emit(&a)
+			if got := word(&a); got != c.want {
+				t.Errorf("%s: got %#08x, want %#08x", c.name, got, c.want)
+			}
+		})
 	}
 }

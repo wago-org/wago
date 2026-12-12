@@ -85,7 +85,9 @@ func TestP3MultiPhaseLoopLeaseGPAndFP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileModule failed: %v", err)
 	}
-	defer cm.CodeImage.Close()
+	if cm.CodeImage != nil {
+		defer cm.CodeImage.Close()
+	}
 
 	// Find the tightest back-branch loop (phase 2 is much smaller than phase 1!)
 	start := cm.Entry[0]

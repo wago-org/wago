@@ -1312,10 +1312,11 @@ type Compiled struct {
 	fixedSharedHostInteger  bool
 	memoryDir               *compiledMemoryDirectory
 
-	HasStart       bool // module declares a start function to run at instantiate
-	StartLocalFunc int  // its local function index (valid when HasStart && !StartIsImport)
-	StartIsImport  bool // start is an imported function (run its host binding at instantiate)
-	StartImportIdx int  // its imported-function index (valid when HasStart && StartIsImport)
+	HasStart        bool // module declares a start function to run at instantiate
+	startInfallible bool // statically proven trap-free leaf start with zero imports (safe to defer until first use)
+	StartLocalFunc  int  // its local function index (valid when HasStart && !StartIsImport)
+	StartIsImport   bool // start is an imported function (run its host binding at instantiate)
+	StartImportIdx  int  // its imported-function index (valid when HasStart && StartIsImport)
 
 	// boundsMode records how this code was compiled: BoundsChecksSignalsBased
 	// means eligible memory-0 memory32 checks were elided and execution requires
@@ -1484,6 +1485,7 @@ type validateMemo struct {
 	fastLazyEligible       bool
 	fastLazySyncMode       bool
 	fastLazyMaxResultSlots int
+	preallocLazy           atomic.Pointer[preallocLazyInstance]
 	compiledGCFrameRootState
 	rv64RootedReceiptCache
 	structuralCallIdentities atomic.Pointer[structuralCallIdentityCache]

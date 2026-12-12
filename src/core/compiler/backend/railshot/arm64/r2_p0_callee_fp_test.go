@@ -34,12 +34,12 @@ func TestR2P0CalleePreservesFPNoSpillReload(t *testing.T) {
 	}
 	funcSec := []byte{2, 0, 1}
 
-	// func 0: loop-free integer-only helper (> 48B so it is not inlined and has
+	// func 0: loop-free integer-only helper (> inlineMaxBodyBytes so it is not inlined and has
 	// no loop so NEON auto-vectorizers cannot run; tests calleePreservesFP specifically).
 	var helperCode []byte
 	helperCode = append(helperCode, 0x20, 0x00) // local.get 0
-	for i := 0; i < 16; i++ {
-		helperCode = append(helperCode, 0x41, byte(i+3), 0x6c, 0x41, byte(i+7), 0x73) // i32.mul; i32.xor
+	for i := 0; i < 100; i++ {
+		helperCode = append(helperCode, 0x41, byte((i%30)+3), 0x6c, 0x41, byte((i%30)+7), 0x73) // i32.mul; i32.xor
 	}
 	helperCode = append(helperCode, 0x0b)
 
@@ -84,7 +84,9 @@ func TestR2P0CalleePreservesFPNoSpillReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileModule failed: %v", err)
 	}
-	defer cm.CodeImage.Close()
+	if cm.CodeImage != nil {
+		defer cm.CodeImage.Close()
+	}
 
 	start := cm.Entry[1]
 	end := len(cm.Code)

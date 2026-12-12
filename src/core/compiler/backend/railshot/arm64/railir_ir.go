@@ -1,0 +1,514 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build arm64
+
+package arm64
+
+import (
+	"errors"
+	"os"
+	"sync"
+)
+
+var railIREnabled = os.Getenv("WAGO_ARM64_NO_RAILIR") != "1"
+
+var errRailIRFallback = errors.New("railir: fallback to level 1")
+
+const (
+	railIRMaxNodes  = 60000
+	railIRMaxBlocks = 8192
+	railIRMaxLocals = 256
+	railIRNoVal     = uint16(0xFFFF)
+	railIRNoBlock   = uint16(0xFFFF)
+	railIRNoSlot    = int16(-1)
+)
+
+type irOp uint8
+
+const (
+	irNop           irOp = iota
+	irParam              // imm32 = param index
+	irPhi                // arg0 = phi index in fn.phis
+	irCopy               // arg0 = source ValueID (for live-range splitting at loop exits)
+	irHostBase           // arg0 = i32 guest addr -> X26 + UXTW(addr) (mtI64, hoisted out of call-free loops)
+	irHostConstBase      // imm32 = guest const offset -> X26 + uint64(imm32) (mtI64, hoisted table base)
+	irSpillGap           // arg0 = source ValueID -> store to dedicated gap slot imm32 (outer-loop use-gap split)
+	irReloadGap          // imm32 = dedicated gap slot -> load into physReg/homeSlot (outer-loop use-gap split)
+	irConstI32           // imm64 = int32 value
+	irConstI64           // imm64 = int64 value
+	irConstF32           // imm64 = float32 bits
+	irConstF64           // imm64 = float64 bits
+
+	// Integer unary
+	irI32Eqz
+	irI64Eqz
+	irI32Clz
+	irI32Ctz
+	irI32Popcnt
+	irI64Clz
+	irI64Ctz
+	irI64Popcnt
+
+	// Integer binary
+	irI32Add
+	irI32Sub
+	irI32Mul
+	irI32Umulh // (uint64(uint32(arg0)) * uint64(uint32(arg1))) >> (32 + sub)
+	irI32DivS
+	irI32DivU
+	irI32RemS
+	irI32RemU
+	irI32And
+	irI32Or
+	irI32Xor
+	irI32Shl
+	irI32ShrS
+	irI32ShrU
+	irI32Rotl
+	irI32Rotr
+
+	irI64Add
+	irI64Sub
+	irI64Mul
+	irI64Umulh
+	irI64DivS
+	irI64DivU
+	irI64RemS
+	irI64RemU
+	irI64And
+	irI64Or
+	irI64Xor
+	irI64Shl
+	irI64ShrS
+	irI64ShrU
+	irI64Rotl
+	irI64Rotr
+
+	// Integer compares (result mtI32)
+	irI32Eq
+	irI32Ne
+	irI32LtS
+	irI32LtU
+	irI32GtS
+	irI32GtU
+	irI32LeS
+	irI32LeU
+	irI32GeS
+	irI32GeU
+
+	irI64Eq
+	irI64Ne
+	irI64LtS
+	irI64LtU
+	irI64GtS
+	irI64GtU
+	irI64LeS
+	irI64LeU
+	irI64GeS
+	irI64GeU
+
+	// Float unary
+	irF32Abs
+	irF32Neg
+	irF32Ceil
+	irF32Floor
+	irF32Trunc
+	irF32Nearest
+	irF32Sqrt
+
+	irF64Abs
+	irF64Neg
+	irF64Ceil
+	irF64Floor
+	irF64Trunc
+	irF64Nearest
+	irF64Sqrt
+
+	// Float binary
+	irF32Add
+	irF32Sub
+	irF32Mul
+	irF32Div
+	irF32Min
+	irF32Max
+	irF32Copysign
+
+	irF64Add
+	irF64Sub
+	irF64Mul
+	irF64Div
+	irF64Min
+	irF64Max
+	irF64Copysign
+
+	// Float compares (result mtI32)
+	irF32Eq
+	irF32Ne
+	irF32Lt
+	irF32Gt
+	irF32Le
+	irF32Ge
+
+	irF64Eq
+	irF64Ne
+	irF64Lt
+	irF64Gt
+	irF64Le
+	irF64Ge
+
+	// Conversions
+	irI32WrapI64
+	irI64ExtendI32S
+	irI64ExtendI32U
+	irI32Extend8S
+	irI32Extend16S
+	irI64Extend8S
+	irI64Extend16S
+	irI64Extend32S
+	irI32TruncF32S
+	irI32TruncF32U
+	irI32TruncF64S
+	irI32TruncF64U
+	irI64TruncF32S
+	irI64TruncF32U
+	irI64TruncF64S
+	irI64TruncF64U
+	irI32TruncSatF32S
+	irI32TruncSatF32U
+	irI32TruncSatF64S
+	irI32TruncSatF64U
+	irI64TruncSatF32S
+	irI64TruncSatF32U
+	irI64TruncSatF64S
+	irI64TruncSatF64U
+	irF32ConvertI32S
+	irF32ConvertI32U
+	irF32ConvertI64S
+	irF32ConvertI64U
+	irF32DemoteF64
+	irF64ConvertI32S
+	irF64ConvertI32U
+	irF64ConvertI64S
+	irF64ConvertI64U
+	irF64PromoteF32
+	irI32ReinterpretF32
+	irI64ReinterpretF64
+	irF32ReinterpretI32
+	irF64ReinterpretI64
+
+	// Select: arg0=trueVal, arg1=falseVal, arg2=cond
+	irSelect
+
+	// Globals & memory
+	irGlobalGet // imm32 = globalIdx
+	irGlobalSet // arg0 = val, imm32 = globalIdx
+	irMemSize   // result mtI32
+	irMemGrow   // arg0=delta(mtI32), result mtI32
+	irLoad      // arg0 = addr, imm32 = offset, flags = load kind
+	irStore     // arg0 = addr, arg1 = val, imm32 = offset, flags = store kind
+	irMemCopy   // arg0 = dst, arg1 = src, arg2 = count (memory 0)
+	irMemFill   // arg0 = dst, arg1 = val, arg2 = count (memory 0)
+
+	// Calls
+	irCall         // imm32 = localCalleeIdx, arg0 = argStart in extraArgs, arg1 = argCount
+	irCallIndirect // imm32 = typeIdx, arg0 = argStart in extraArgs (last is tableIdx), arg1 = argCount+1, flags = tableIdx
+
+	// Trap
+	irUnreachable
+)
+
+// Load/store sub-kinds encoded in irNode.sub.
+const (
+	irMemI32  uint8 = 0 // 4B
+	irMemI64  uint8 = 1 // 8B
+	irMemF32  uint8 = 2 // 4B float
+	irMemF64  uint8 = 3 // 8B float
+	irMemI8S  uint8 = 4 // 1B signed
+	irMemI8U  uint8 = 5 // 1B unsigned
+	irMemI16S uint8 = 6 // 2B signed
+	irMemI16U uint8 = 7 // 2B unsigned
+	irMemI32S uint8 = 8 // 4B signed -> i64
+	irMemI32U uint8 = 9 // 4B unsigned -> i64
+	// Flags OR'd into irNode.sub for hoisted host bases and scaled indexing.
+	irMemHostBaseFlag  uint8 = 0x80 // arg0 is irHostBase (X26 + UXTW(addr)), imm32 is disp
+	irMemConstBaseFlag uint8 = 0x40 // arg2 is irHostConstBase (X26 + offset), arg0 is i32 index
+	irMemScaledIdxFlag uint8 = 0x20 // arg0 is unshifted index (KnownLZ >= log2(size)), use UXTW #s
+	irMemFlagMask      uint8 = 0xE0
+)
+
+func (op irOp) isPure() bool {
+	switch op {
+	case irGlobalSet, irStore, irMemCopy, irMemFill, irCall, irCallIndirect, irUnreachable,
+		irSpillGap, irReloadGap,
+		irI32DivS, irI32DivU, irI32RemS, irI32RemU,
+		irI64DivS, irI64DivU, irI64RemS, irI64RemU,
+		irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+		irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
+		irLoad, irGlobalGet, irMemSize, irMemGrow:
+		return false
+	default:
+		return true
+	}
+}
+
+func (op irOp) isConst() bool {
+	return op >= irConstI32 && op <= irConstF64
+}
+
+func (op irOp) isCompare() bool {
+	return (op >= irI32Eq && op <= irI64GeU) || (op >= irF32Eq && op <= irF64Ge) || op == irI32Eqz || op == irI64Eqz
+}
+
+func (op irOp) hasResult() bool {
+	switch op {
+	case irNop, irGlobalSet, irStore, irMemCopy, irMemFill, irUnreachable, irSpillGap:
+		return false
+	default:
+		return true
+	}
+}
+
+type irNode struct {
+	op       irOp
+	typ      machineType
+	sub      uint8  // mem kind or flags
+	dead     bool   // marked dead by DCE
+	remat    bool   // true if constant is rematerialized at uses (no reg/slot)
+	arg0     uint16 // ValueID or extraArgs start or phiIdx
+	arg1     uint16 // ValueID or extraArgs count
+	arg2     uint16 // ValueID (for irSelect)
+	block    uint16 // owning block ID
+	imm32    uint32 // offset / globalIdx / calleeIdx / paramIdx
+	imm64    uint64 // constant bits
+	physReg  Reg    // allocated physical register (or regNone if spilled/remat)
+	homeSlot int16  // packed spill slot index (>= 0) or railIRNoSlot
+	pos      int32  // linear program position assigned for regalloc
+}
+
+type irTermKind uint8
+
+const (
+	irTermNone    irTermKind = iota
+	irTermJump               // unconditional jump to succ0
+	irTermBranch             // if cond != 0 -> succ0 else succ1
+	irTermBrTable            // switch cond -> extraTargets[targetStart : targetStart+targetCount], default = succ0
+	irTermReturn             // return val (or railIRNoVal if void)
+	irTermTrap               // unreachable
+)
+
+type irPhiDesc struct {
+	valID   uint16 // node ID of the irPhi node
+	local   uint16 // wasm local index (or 0xFFFF for stack merge)
+	typ     machineType
+	block   uint16
+	inStart uint32 // start in fn.phiInputs
+	inCount uint16
+	inCap   uint16
+}
+
+type irPhiInput struct {
+	pred uint16 // predecessor block ID
+	val  uint16 // incoming ValueID
+}
+
+type irEdgeMove struct {
+	dstVal uint16 // destination Phi ValueID
+	srcVal uint16 // source ValueID
+}
+
+type irBlock struct {
+	id         uint16
+	loopDepth  uint8
+	isLoopHdr  bool
+	loopEndBlk uint16 // for loop headers: last block in loop body (inclusive)
+	idom       uint16
+	preds      []uint16
+	nodes      []uint16 // ordered ValueIDs emitted in this block
+	phis       []uint16 // ordered ValueIDs of irPhi nodes in this block
+	term       irTermKind
+	termCond   uint16 // ValueID for irTermBranch / irTermBrTable / irTermReturn
+	succ0      uint16 // true target / jump target / br_table default
+	succ1      uint16 // false target (for irTermBranch)
+	tableStart uint32 // start in fn.tableTargets
+	tableCount uint32
+	startPos   int32 // linear regalloc start pos
+	endPos     int32 // linear regalloc end pos
+	codeOff    int   // emitted ARM64 byte offset
+}
+
+type irInterval struct {
+	val       uint16
+	start     int32
+	end       int32
+	weight    uint64 // loop-depth-weighted spill cost
+	isFloat   bool
+	isConst   bool
+	crossCall bool
+	clobGP    regMask // union of clobbered GP regs across calls inside [start, end]
+	clobFP    regMask // union of clobbered FP regs across calls inside [start, end]
+	hintReg   Reg
+}
+
+type irFunc struct {
+	nodes         []irNode
+	blocks        []irBlock
+	phis          []irPhiDesc
+	phiInputs     []irPhiInput
+	extraArgs     []uint16
+	tableTargets  []uint16
+	rpo           []uint16 // blocks in RPO order
+	intervals     []irInterval
+	callSites     []irCallSitePos
+	nParams       int
+	nLocals       int
+	resultType    machineType // mtNone for void
+	numSpillGP    int
+	numSpillFP    int
+	numGapSlots   int
+	callSaveSlots int
+	callSiteOf    map[uint16]int
+	usedCSGP      regMask
+	usedCSFP      regMask
+	hasAnyCall    bool
+	hasAnyLoop    bool
+
+	// Pooled scratch buffers reused across compilations (zero per-function heap allocs).
+	raLiveIn       []uint64
+	raLiveOut      []uint64
+	raDef          []uint64
+	raUse          []uint64
+	raStart        []int32
+	raEnd          []int32
+	raWeight       []uint64
+	raLastUse      []int32
+	raPhiTgt       []uint16
+	raPhiSrc       []uint16
+	raRPOIdx       []int
+	raIdom         []int
+	raDomIn        []int32
+	raDomOut       []int32
+	raDomHead      []int32
+	raDomNext      []int32
+	raDomStack     []int32
+	raDirtyBlk     []bool
+	raNextDirty    []bool
+	raHintReg      []Reg
+	raUseCount     []uint16
+	raDefEpoch     []uint16
+	raDefPool      []uint16
+	raCurDefs      []uint16
+	raValStack     []uint16
+	raCtrl         []irCtrlFrame
+	raGVNUndo      []irGVNUndo
+	raRPOVisited   []bool
+	raRPOPost      []uint16
+	raDCELive      []bool
+	raDCEWork      []uint16
+	raCSLiveVals   []uint16
+	raCSLiveOff    []uint32
+	raCSLiveEnd    []uint32
+	raCurLive      []uint64
+	raCSByNode     []int32
+	raVisitedBlk   []bool
+	raValToCross   []uint16
+	raCrossToVal   []uint16
+	raDefStart     []uint32
+	raDefCross     []uint16
+	raDefCursor    []uint32
+	raValCrossCall []bool
+	raValClobGP    []regMask
+	raValClobFP    []regMask
+	raGepFanout    []uint16
+	raGepMaxEnd    []int32
+	raGepWeight    []uint64
+	raPhiCoalesced []bool
+	raNoRemat      []bool
+	raFinalEnd     []int32
+	raSpillIdx     []int32
+	fused          []bool
+}
+
+type irCallSitePos struct {
+	nodeID    uint16
+	loopDepth uint8
+	pos       int32
+	clobGP    regMask
+	clobFP    regMask
+	saveGP    regMask
+	saveFP    regMask
+}
+
+var railIRScratchPool = sync.Pool{
+	New: func() any {
+		return &irFunc{
+			nodes:        make([]irNode, 0, 512),
+			blocks:       make([]irBlock, 0, 64),
+			phis:         make([]irPhiDesc, 0, 64),
+			phiInputs:    make([]irPhiInput, 0, 128),
+			extraArgs:    make([]uint16, 0, 128),
+			tableTargets: make([]uint16, 0, 64),
+			rpo:          make([]uint16, 0, 64),
+			intervals:    make([]irInterval, 0, 512),
+			callSites:    make([]irCallSitePos, 0, 32),
+		}
+	},
+}
+
+func resetIRFunc(f *irFunc) *irFunc {
+	f.nodes = f.nodes[:0]
+	f.blocks = f.blocks[:0]
+	f.phis = f.phis[:0]
+	f.phiInputs = f.phiInputs[:0]
+	f.extraArgs = f.extraArgs[:0]
+	f.tableTargets = f.tableTargets[:0]
+	f.rpo = f.rpo[:0]
+	f.intervals = f.intervals[:0]
+	f.callSites = f.callSites[:0]
+	f.nParams = 0
+	f.nLocals = 0
+	f.resultType = mtNone
+	f.numSpillGP = 0
+	f.numSpillFP = 0
+	f.numGapSlots = 0
+	f.callSaveSlots = 0
+	f.callSiteOf = nil
+	f.usedCSGP = 0
+	f.usedCSFP = 0
+	f.hasAnyCall = false
+	f.hasAnyLoop = false
+	f.fused = f.fused[:0]
+	// Release oversized liveness/callsite buffers after mega-functions so steady-state
+	// pooled scratch stays small and keeps peak compile RSS low.
+	if cap(f.raLiveIn) > 65536 {
+		f.raLiveIn = nil
+		f.raLiveOut = nil
+	}
+	if cap(f.raCSLiveVals) > 65536 {
+		f.raCSLiveVals = nil
+	}
+	return f
+}
+
+func acquireIRFunc() *irFunc {
+	return resetIRFunc(railIRScratchPool.Get().(*irFunc))
+}
+
+func releaseIRFunc(f *irFunc) {
+	// Trim oversized transient buffers before returning to pool so peak compile RSS
+	// stays bounded while normal/large arenas reuse memory without madvise churn.
+	if cap(f.raLiveIn) > 524288 {
+		f.raLiveIn = nil
+		f.raLiveOut = nil
+	}
+	if cap(f.raCSLiveVals) > 262144 {
+		f.raCSLiveVals = nil
+	}
+	if cap(f.nodes) <= 65536 && cap(f.blocks) <= 8192 {
+		railIRScratchPool.Put(f)
+	}
+}

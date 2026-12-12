@@ -222,17 +222,32 @@ func (f *fn) emitSelect() {
 			typ = b.st.typ
 		}
 		f64 := typ == mtF64
-		aX := f.materializeF(a)
+		aX, aOwned := f.operandRegF(a)
 		f.fpinned = f.fpinned.add(aX)
-		bX := f.materializeF(b)
+		bX, bOwned := f.operandRegF(b)
+		f.fpinned = f.fpinned.add(bX)
 		f.pinned = f.pinned.remove(condReg)
+		dest := aX
+		if !aOwned {
+			if bOwned {
+				dest = bX
+			} else {
+				dest = f.allocFReg(0)
+			}
+		}
 		f.stats.peep("select-fcsel")
 		f.a.CmpImm32(condReg, 0)
-		f.a.Fcsel(aX, bX, aX, condE, f64) // cond == 0 → a = b (branchless)
+		f.a.Fcsel(dest, bX, aX, condE, f64) // cond == 0 → dest = b (branchless)
 		f.fpinned = f.fpinned.remove(aX)
-		f.releaseF(bX)
+		f.fpinned = f.fpinned.remove(bX)
+		if aOwned && aX != dest {
+			f.releaseF(aX)
+		}
+		if bOwned && bX != dest {
+			f.releaseF(bX)
+		}
 		f.release(condReg)
-		f.pushFReg(aX, typ)
+		f.pushFReg(dest, typ)
 		return
 	}
 
@@ -293,44 +308,37 @@ func (f *fn) trySelectOnFlags(cond *elem) bool {
 		return true
 	}
 
-	// Materialize nonzero branches into owned registers BEFORE the compare: their
-	// loads clobber flags harmlessly (the CMP comes after and sets them cleanly), and
-	// they are pinned so condensing the compare's operands cannot spill them.
-	aZero := f.opt(optSelectSourceRead) && aRoot.elemKind() == ekValue && aRoot.st.kind == stConst && aRoot.st.cval == 0
-	bZero := f.opt(optSelectSourceRead) && bRoot.elemKind() == ekValue && bRoot.st.kind == stConst && bRoot.st.cval == 0
-	if aZero == bZero {
-		aZero, bZero = false, false
-	}
-	aReg := ZR
-	if !aZero {
-		aReg = f.materialize(aRoot)
+	// Borrow pinned local/global/ZR sources directly when optSelectSourceRead is
+	// enabled, avoiding redundant MOV copies before CSEL. Pin both sources across
+	// condensing the compare condition.
+	savedPinned := f.pinned
+	aReg, ownA := f.selectSinkRead(aRoot)
+	if aReg != ZR {
 		f.pinned = f.pinned.add(aReg)
 	}
-	bReg := ZR
-	if !bZero {
-		bReg = f.materialize(bRoot)
+	bReg, ownB := f.selectSinkRead(bRoot)
+	if bReg != ZR {
 		f.pinned = f.pinned.add(bReg)
 	}
-	dest := aReg
-	if aZero {
-		dest = bReg
-	}
 	cc := f.condenseToFlags(cond) // emits the CMP (last flag-affecting insn), consumes cond
+	dest := regNone
+	if ownA && aReg != ZR {
+		dest = aReg
+	} else if ownB && bReg != ZR {
+		dest = bReg
+	} else {
+		dest = f.allocReg(0)
+	}
 	f.stats.peep("select-flags")
-	f.a.Csel(dest, bReg, aReg, invertCond(cc), w) // cond false → a = b (both sources explicit)
-	if aZero || bZero {
+	f.a.Csel(dest, bReg, aReg, invertCond(cc), w) // cond false → dest = b (both sources explicit)
+	if !ownA || !ownB {
 		f.stats.peep("select-source-read")
 	}
-	if aReg != ZR {
-		f.pinned = f.pinned.remove(aReg)
-	}
-	if bReg != ZR {
-		f.pinned = f.pinned.remove(bReg)
-	}
-	if aReg != ZR && aReg != dest {
+	f.pinned = savedPinned
+	if ownA && aReg != ZR && aReg != dest {
 		f.release(aReg)
 	}
-	if bReg != ZR && bReg != dest {
+	if ownB && bReg != ZR && bReg != dest && (!ownA || bReg != aReg) {
 		f.release(bReg)
 	}
 	f.erase(bRoot)

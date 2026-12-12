@@ -248,7 +248,9 @@ func TestP0WideLocalsPinnedGPAndFP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileModule failed: %v", err)
 	}
-	defer cm.CodeImage.Close()
+	if cm.CodeImage != nil {
+		defer cm.CodeImage.Close()
+	}
 
 	// Verify 0 SP-based loads/stores inside the hot loop of both func 1 (80 locals)
 	// and func 2 (300 locals).

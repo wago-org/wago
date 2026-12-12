@@ -630,7 +630,14 @@ type fn struct {
 	v6ArrayType              uint32
 	gcFrameRoots             *shared.GCFrameRootPlan
 	gcCallsiteIndex          int
-	compactFrameHeader       bool   // register ABI: no wrapper results-pointer header
+	compactFrameHeader       bool // register ABI: no wrapper results-pointer header
+	calleeSavedABI           bool
+	calleeSavedGPMask        regMask
+	calleeSavedFPMask        regMask
+	calleeSaveGP             regMask
+	calleeSaveFP             regMask
+	freserved                regMask
+	calleeSaveBytes          int
 	nativeStructAllocType    uint32 // type index + 1 for the next gcStructAllocOne call
 	nativeStructAllocVirtual bool
 	nativeStructAllocDead    bool // next native struct allocation may omit unreachable scalar payload stores
@@ -913,6 +920,10 @@ type scratch struct {
 	mappedOperands        bool   // amortize mapping setup across a nontrivial module
 	taskDirectCalls       bool   // local direct calls cannot yield to a TinyGo task
 	v6GCABI               bool   // cached WAGO_GC_PROFILE != "" per module compile
+	calleeSavedGP         regMask
+	calleeSavedFP         regMask
+	calleeClobbers        []irCalleeClobber
+	lastRailIRClobber     irCalleeClobber
 	guardVectorCache      bool
 	controlCap            int        // target control frames, reserved with the first fallback
 	asm                   *amd64.Asm // the x86-64 encoder byte buffer
@@ -1607,10 +1618,11 @@ const (
 )
 
 func (f *fn) frameHeaderBytes() int {
+	base := frameHdrBytes
 	if f.compactFrameHeader {
-		return 0
+		base = 0
 	}
-	return frameHdrBytes
+	return base + f.calleeSaveBytes
 }
 
 // prepareCompactGCFrameHeader remaps the frontend's collector-local identities
@@ -1710,7 +1722,7 @@ func (f *fn) frameSize() int {
 func (f *fn) elideRegisterOnlyFrame() bool {
 	voidResult := len(f.ft.Results) == 0
 	registerResult := f.singleRegResult || voidResult
-	if !f.opt(optFrameElide) || !registerResult || f.moduleEH || f.makesCalls || f.usesCalls || f.pinRelinquished || f.moduleGlobalRegionalLease != regNone || f.maxSpill != 0 || len(f.localType) != f.nLocals {
+	if !f.opt(optFrameElide) || !registerResult || f.moduleEH || f.makesCalls || f.usesCalls || f.calleeSaveBytes != 0 || f.pinRelinquished || f.moduleGlobalRegionalLease != regNone || f.maxSpill != 0 || len(f.localType) != f.nLocals {
 		return false
 	}
 	if !f.allLocalsRegisterHomed() {
@@ -2171,6 +2183,8 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.mappedOperands = shouldMapOperands(totalBody)
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints)
 		sc.v6GCABI = opts.GCV6ABI
+		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode, guardVectorCache)
+		sc.calleeClobbers = buildAMD64CalleeClobbers(m, allHints)
 		sc.amd64Features = opts.AMD64Features
 		sc.guardVectorCache = guardVectorCache
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
@@ -2446,6 +2460,21 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints)
 	v6GCABI := opts.GCV6ABI
+	calleeSavedGP, calleeSavedFP := moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode, guardVectorCache)
+	calleeClobbers := buildAMD64CalleeClobbers(m, allHints)
+	var waveGroups [][]int
+	var funcWave []uint32
+	var callsImport []bool
+	if waveClobberSummaryEnabledAMD64 && !policy.CompactNative {
+		waveGroups, funcWave, callsImport = buildModuleSCCWavesAMD64(m, allHints, hostAdapters, inlineTargets)
+		if len(waveGroups) > 1 && calleeClobbers == nil {
+			calleeClobbers = make([]irCalleeClobber, n)
+		}
+	}
+	var waveClobberOut []irCalleeClobber
+	if len(waveGroups) > 1 {
+		waveClobberOut = make([]irCalleeClobber, n)
+	}
 	var pressureBytes atomic.Int64
 	var pressureOnce sync.Once
 	for i := range states {
@@ -2453,6 +2482,9 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.mappedOperands = shouldMapOperands(totalBody)
 		states[i].scratch.taskDirectCalls = taskDirectCalls
 		states[i].scratch.v6GCABI = v6GCABI
+		states[i].scratch.calleeSavedGP = calleeSavedGP
+		states[i].scratch.calleeSavedFP = calleeSavedFP
+		states[i].scratch.calleeClobbers = calleeClobbers
 		if regallocCheckEnabled {
 			shared.PrepareSourceWorker(&states[i].scratch.scalar, i, workers)
 		}
@@ -2473,25 +2505,28 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		failures shared.LowestIndexError
 	}
 	work.failures.Reset(n)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	// Capture the shared context once; each worker still owns its scratch.
-	runWorker := func(workerID int) {
-		defer wg.Done()
-		ws := &states[workerID]
-		defer func() {
-			ws.scratch.finishControlWorker()
-			ws.scratch.finishStackWorker()
-			ws.scratchStats = workerScratchStats(ws.scratch)
-			ws.scratch = nil
-		}()
-		if regallocCheckEnabled {
-			shared.SetSourceContext(&ws.scratch.scalar, codegen.SourceContextFor(opts.Codegen, m))
+	if regallocCheckEnabled {
+		srcCtx := codegen.SourceContextFor(opts.Codegen, m)
+		for workerID := range states {
+			shared.SetSourceContext(&states[workerID].scratch.scalar, srcCtx)
 		}
+	}
+	// Capture the shared context once; each worker still owns its scratch.
+	runWaveWorker := func(workerID int, indices []int, recordClobber bool, myWave uint32) {
+		ws := &states[workerID]
 		for {
-			i := int(work.next.Add(1) - 1)
-			if i >= n {
-				return
+			pos := int(work.next.Add(1) - 1)
+			var i int
+			if indices != nil {
+				if pos >= len(indices) {
+					return
+				}
+				i = indices[pos]
+			} else {
+				if pos >= n {
+					return
+				}
+				i = pos
 			}
 			var st *CodegenStats
 			if diagnosticsEnabled && ms != nil {
@@ -2525,6 +2560,9 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 			if err != nil {
 				work.failures.Record(i, err)
 				continue
+			}
+			if recordClobber {
+				recordAMD64ClobberSummaryInto(i, rl, allHints[i], callsImport[i], ws.scratch.lastRailIRClobber, calleeSavedGP, calleeSavedFP, calleeClobbers, waveClobberOut, myWave, funcWave)
 			}
 			start := len(ws.arena)
 			compactStart, compactEnd, codeOK := compactFuncResultRange(start, len(fnCode))
@@ -2585,10 +2623,48 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 			}
 		}
 	}
-	for workerID := range states {
-		go runWorker(workerID)
+	runWave := func(indices []int, recordClobber bool, myWave uint32) {
+		work.next.Store(0)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for workerID := range states {
+			go func(id int) {
+				defer wg.Done()
+				runWaveWorker(id, indices, recordClobber, myWave)
+			}(workerID)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
+	if len(waveGroups) > 1 {
+		for w, grp := range waveGroups {
+			if len(grp) == 0 {
+				continue
+			}
+			if w > 0 {
+				for workerID := range states {
+					states[workerID].scratch.calleeClobbers = calleeClobbers
+				}
+			}
+			record := w < len(waveGroups)-1
+			runWave(grp, record, uint32(w))
+			if record {
+				for _, idx := range grp {
+					if waveClobberOut[idx].valid {
+						calleeClobbers[idx] = waveClobberOut[idx]
+					}
+				}
+			}
+		}
+	} else {
+		runWave(nil, false, 0)
+	}
+	for workerID := range states {
+		ws := &states[workerID]
+		ws.scratch.finishControlWorker()
+		ws.scratch.finishStackWorker()
+		ws.scratchStats = workerScratchStats(ws.scratch)
+		ws.scratch = nil
+	}
 
 	// Error selection is by function index, never by wall-clock completion order.
 	if i, err := work.failures.Result(); err != nil {
@@ -3782,6 +3858,9 @@ func compileFunc(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, funcIdx i
 		gcFrameRoots.FrameBytes = 0
 		gcFrameRoots.AdapterReturnOffset = 0
 	}
+	if sc != nil {
+		sc.lastRailIRClobber = irCalleeClobber{}
+	}
 	moduleEH := hints.flags.has(hintModuleEH)
 	pinLocals := !moduleEH
 	if !pinLocals {
@@ -3854,6 +3933,17 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// local runs. Reuse that result.
 	nLocals := hints.nLocals
 
+	if pinLocals && railIREnabled {
+		if rCode, rRelocs, rInternal, rErr := tryCompileRailIR(
+			m, funcIdx, c.BodyBytes, ft, nLocals,
+			hostAdapter, guardMode, interruptible, modGlobals, hints,
+			gcFrameRoots, gcStructHelpers, gcArrayHelpers, custom,
+			inlineTargets, immutableTables, sc,
+		); rErr == nil {
+			return rCode, rRelocs, rInternal, nil
+		}
+	}
+
 	sc.reset()
 	if diagnosticsEnabled && stats != nil {
 		sc.asm.EncodingStats = &stats.Encoding
@@ -3915,6 +4005,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.stagedTailDescriptors = hints.flags.has(hintHasTailCall)
 	f.stats, f.policy, f.gcFrameRoots = stats, policy, gcFrameRoots
 	f.gcV6ABI = sc.v6GCABI
+	f.calleeSavedGPMask = sc.calleeSavedGP
+	f.calleeSavedFPMask = sc.calleeSavedFP
+	f.calleeSavedABI = sc.calleeSavedGP != 0
 	f.moduleEH, f.threadedMemory0 = moduleEH, mt0.Shared
 	f.hasLoop, f.moduleHasSIMD = hints.flags.has(hintHasLoop), moduleHasSIMD
 	f.compactLoopAlign32 = policy.EnabledOption(optCompactLoopAlign32) && len(c.BodyBytes) <= 64
@@ -4229,6 +4322,38 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		gpPool = withoutReg(gpPool, mg.reg) // module-pinned global registers
 		f.reserved = f.reserved.add(mg.reg)
 	}
+	if f.calleeSavedABI && f.calleeSavedGPMask != 0 {
+		var reordered [16]Reg
+		rn := 0
+		if hasCall {
+			for _, r := range gpPool {
+				if f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+			for _, r := range gpPool {
+				if !f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+		} else {
+			for _, r := range gpPool {
+				if !f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+			for _, r := range gpPool {
+				if f.calleeSavedGPMask.has(r) {
+					reordered[rn] = r
+					rn++
+				}
+			}
+		}
+		gpPool = append(gpPool[:0], reordered[:rn]...)
+	}
 	// Preserve the established pin budget for ordinary functions. Deep variable-
 	// shift trees reserve a wider transient floor because every active local is
 	// commonly borrowed by the tree; all other functions can relinquish a pin
@@ -4246,6 +4371,22 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	}
 	if hints.hasDeepVariableShift() {
 		maxPins = gpPinLimit(f.reserved, 9)
+	}
+	if f.calleeSavedABI && !hasCall {
+		maxCallerPins := gpPinLimit(f.reserved.union(f.calleeSavedGPMask), numScratchGP)
+		var filtered [16]Reg
+		fnCount, csUsed := 0, 0
+		for _, r := range gpPool {
+			if f.calleeSavedGPMask.has(r) {
+				filtered[fnCount] = r
+				fnCount++
+			} else if csUsed < maxCallerPins {
+				filtered[fnCount] = r
+				fnCount++
+				csUsed++
+			}
+		}
+		gpPool = append(gpPool[:0], filtered[:fnCount]...)
 	}
 	if len(gpPool) > maxPins {
 		gpPool = gpPool[:maxPins]
@@ -4369,6 +4510,15 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// caller's own locals only). Extends the frame's local arrays with unpinned
 	// scratch; the splice at each call site binds/zeroes them.
 	f.reserveInlineLocals(inlinedCallees, inlineTargets)
+	f.computeCalleeSaveArea(hints, gcTypeLayouts)
+	if f.gcFrameRoots != nil && f.gcFrameRoots.Candidate {
+		for i := range f.gcFrameRoots.Locals {
+			idx := int(f.gcFrameRoots.Locals[i].Index)
+			if idx >= 0 && idx < f.nLocals {
+				f.gcFrameRoots.Locals[i].Offset = uint32(f.localOff(idx))
+			}
+		}
+	}
 	if uint64(f.nLocalSlots)*8 > uint64(localSlotOffsetMask) {
 		return nil, nil, 0, fmt.Errorf("amd64: local frame %d bytes exceeds packed offset range %d", 8*f.nLocalSlots, localSlotOffsetMask)
 	}
@@ -4829,6 +4979,11 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 			}
 		}
 	}
+	fpPinRegs := pinnedFLocalRegs
+	if f.calleeSavedABI && !hasCall && f.calleeSavedFPMask != 0 {
+		// Leaf functions prefer caller-saved XMM registers first to avoid prologue saves.
+		fpPinRegs = []Reg{8, 9, 10, 7, 6, 5, 4, 11, 12, 13, 14, 15}
+	}
 	for k, local := range fc {
 		if k >= fpPinLimit {
 			break
@@ -4840,12 +4995,13 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 			break
 		}
 		i := int(local)
-		if pinnedFLocalRegs[k] < 12 {
+		reg := fpPinRegs[k]
+		if reg < 12 {
 			f.stats.peep("deep-fp-local-pin") // extended XMM8-10/XMM4-7 pin
 		}
-		f.locals[i].reg = pinnedFLocalRegs[k]
+		f.locals[i].reg = reg
 		f.locals[i].isFloat = true
-		f.fpinnedLocalMask = f.fpinnedLocalMask.add(pinnedFLocalRegs[k])
+		f.fpinnedLocalMask = f.fpinnedLocalMask.add(reg)
 		f.stats.addPinnedLocal()
 	}
 	// Record the pinned-local index list so the per-edge/per-call state loops
@@ -5040,8 +5196,9 @@ func (f *fn) storePinnedGlobals(dirtyOnly bool) {
 // locals.
 func (f *fn) prologue(localScores []uint32) {
 	a := f.a
-	f.subRspAt = len(a.B) + 3         // SubRsp opcode is 3 bytes (48 81 EC), then imm32
-	a.SubRsp(0)                       // frame; imm32 patched after body
+	f.subRspAt = len(a.B) + 3 // SubRsp opcode is 3 bytes (48 81 EC), then imm32
+	a.SubRsp(0)               // frame; imm32 patched after body
+	f.emitCalleeSavePrologue()
 	a.MovReg64(RBX, RSI)              // linMem → RBX (pinned for the whole function)
 	a.Store64(RSP, frResultsOff, RCX) // results ptr (trap cell ptr lives in basedata)
 	if f.gcV6ABI && (f.gcStructHelpers || f.gcArrayHelpers) {
@@ -5328,6 +5485,7 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter, hasFloatConst, hasSIMD bool, 
 	}
 	f.subRspAt = a.Len() + 3
 	a.SubRsp(0)
+	f.emitCalleeSavePrologue()
 	if f.moduleGlobalRegionalLease != regNone {
 		a.Store64(RSP, f.moduleGlobalRegionalLeaseOff(), f.moduleGlobalRegionalLease)
 	}
@@ -5444,6 +5602,7 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter, hasFloatConst, hasSIMD bool, 
 		a.Load64(R15, RBX, -bdCurBytes)
 	}
 	f.restoreModuleGlobalRegionalLease()
+	f.emitCalleeRestoreEpilogue()
 	f.addRspAt = a.Len() + 3
 	a.AddRsp(0) // undo the frame; imm32 patched after body
 	a.Ret()
@@ -5560,6 +5719,7 @@ func (f *fn) epilogue() {
 		}
 		out += abiValSize(rt)
 	}
+	f.emitCalleeRestoreEpilogue()
 	f.addRspAt = a.Len() + 3
 	a.AddRsp(0) // undo the frame; imm32 patched after body
 	a.Ret()

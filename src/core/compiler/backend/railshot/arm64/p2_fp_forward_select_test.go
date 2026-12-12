@@ -75,7 +75,7 @@ func TestP2FloatSelectDedupAndFPFrameForward(t *testing.T) {
 		}
 	}
 	code2 = append(code2, 0x20, 0x00, 0x20, 0x01, 0x92, 0x21, 30)
-	code2 = append(code2, 0x20, 0x00, 0x20, 0x02, 0x92, 0x21, 31)
+	code2 = append(code2, 0x20, 0x00, 0x20, 0x02, 0x93, 0x21, 31)
 	code2 = append(code2, 0x20, 30, 0x20, 31, 0x20, 30, 0x20, 31, 0x5e, 0x1b, 0x0b)
 
 	var codeSec []byte
@@ -98,7 +98,9 @@ func TestP2FloatSelectDedupAndFPFrameForward(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileModule failed: %v", err)
 	}
-	defer cm.CodeImage.Close()
+	if cm.CodeImage != nil {
+		defer cm.CodeImage.Close()
+	}
 
 	// Check func 0: at most 1 literal-pool FP load in the internal entry body
 	f0Start := cm.InternalEntry[0]

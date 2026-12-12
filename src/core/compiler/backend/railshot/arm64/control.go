@@ -815,6 +815,7 @@ func (f *fn) opThrow(r *wasm.Reader) error {
 		return fmt.Errorf("bounded exception handling payload stack underflow")
 	}
 	f.reconcileLocals()
+	f.publishCalleeSavedLocalsForEH()
 	if f.makesCalls && !f.usesCalls {
 		// Catch routes reload eager pins, including throws within this frame.
 		f.spillLocalsForCall()
@@ -862,6 +863,7 @@ func (f *fn) opThrowRef() error {
 	}
 	refSlot := slotOfLogicalTypes(types, len(types)-1)
 	f.reconcileLocals()
+	f.publishCalleeSavedLocalsForEH()
 	if f.makesCalls && !f.usesCalls {
 		// Catch routes reload eager pins, including throws within this frame.
 		f.spillLocalsForCall()

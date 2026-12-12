@@ -19,6 +19,46 @@ const (
 	CompileStageCount
 )
 
+// TrafficReason classifies every emitted [SP] access and register/frame move
+// in the 9-reason Switchyard traffic ledger.
+type TrafficReason uint8
+
+const (
+	TrafficPressure TrafficReason = iota
+	TrafficFixedConstraint
+	TrafficCallClobber
+	TrafficMergeRepair
+	TrafficLoopTransition
+	TrafficRegionInterface
+	TrafficRootVisibility
+	TrafficExceptionVisibility
+	TrafficFallbackBoundary
+	TrafficReasonCount
+)
+
+// TrafficLedger counts emitted [SP] accesses/moves and total moved bytes by
+// reason (e.g. 2xW=8B, 2xX/D=16B, 2xQ=32B). Pointer-free and zero-allocation.
+type TrafficLedger struct {
+	Ops   [TrafficReasonCount]uint64
+	Bytes [TrafficReasonCount]uint64
+}
+
+// Record adds one traffic event of the given byte width under reason.
+func (l *TrafficLedger) Record(reason TrafficReason, widthBytes uint64) {
+	if reason < TrafficReasonCount {
+		l.Ops[reason]++
+		l.Bytes[reason] += widthBytes
+	}
+}
+
+// Merge accumulates another ledger (e.g. from a parallel worker) into l.
+func (l *TrafficLedger) Merge(other TrafficLedger) {
+	for i := range l.Ops {
+		l.Ops[i] += other.Ops[i]
+		l.Bytes[i] += other.Bytes[i]
+	}
+}
+
 // CompileResourceStats attributes retained compiler metadata, scratch and
 // repeated work. It is populated only when the caller enables ModuleStats.
 // Payload and Go runtime/GC metrics remain separate: callers can pair this
@@ -53,6 +93,8 @@ type CompileResourceStats struct {
 	ControlScratchPeak      uint64
 	ControlScratchRetained  uint64
 	ControlScratchDiscarded uint64
+
+	Traffic TrafficLedger
 }
 
 // WorkerScratchStats is the scalar handoff retained after one parallel compiler
@@ -70,6 +112,8 @@ type WorkerScratchStats struct {
 	ControlPeak      uint64
 	ControlRetained  uint64
 	ControlDiscarded uint64
+
+	Traffic TrafficLedger
 }
 
 // AddWorkerScratch merges one worker's pointer-free scratch snapshot into the
@@ -87,4 +131,5 @@ func (s *CompileResourceStats) AddWorkerScratch(w WorkerScratchStats) {
 	s.ControlScratchPeak += w.ControlPeak
 	s.ControlScratchRetained += w.ControlRetained
 	s.ControlScratchDiscarded += w.ControlDiscarded
+	s.Traffic.Merge(w.Traffic)
 }

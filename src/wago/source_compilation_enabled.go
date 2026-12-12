@@ -642,7 +642,7 @@ func compileWithValidatedModuleInner(
 	useLazy := lazyCompilationEligible(
 		cfg, m, &validationAnalysis, requiredByModule, len(customInstructions),
 		exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers,
-	) && (boundsMode != BoundsChecksSignalsBased || validationAnalysis.Flags()&wasm.ValidatedFuncUsesMemoryGrow == 0)
+	)
 	var hostSegmentProofs *shared.HostSegmentProofs
 	if !useLazy && cfg.optimizations["prepared-bounded-entry"] && len(customInstructions) == 0 && importedFuncs > 0 && importedFuncs <= 64 && len(m.Code) != 0 {
 		hostSegmentProofs = railshotHostSegmentProofs(m, &compileOptions)
@@ -966,6 +966,9 @@ func compileWithValidatedModuleInner(
 		return nil, joinPrimary(fmt.Errorf("compile: %w", err), compiled.Close())
 	}
 	if useLazy {
+		if compiled.HasStart && !compiled.StartIsImport && !compiled.startInfallible {
+			_ = lazyState.ensureCompiled1(compiled.StartLocalFunc)
+		}
 		m.DropPostMetadataRetainedData()
 		lazyState.compactCode(wasmBytes)
 	}

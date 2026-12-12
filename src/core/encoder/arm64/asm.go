@@ -888,6 +888,17 @@ func (a *Asm) putWord(at int, word uint32) {
 	a.B[at+3] = byte(word >> 24)
 }
 
+// LdrLiteral64 emits an LDR Xt, literal with a zero displacement and returns its
+// byte offset. Patch it with PatchLiteral19 once the literal address is known.
+func (a *Asm) LdrLiteral64(rt Reg) int {
+	at := a.Len()
+	a.word(0x58000000 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rt, false))
+	}
+	return at
+}
+
 // LdrLiteralF emits an LDR S/D literal with a zero displacement and returns its
 // byte offset. Patch it with PatchLiteral19 once the literal address is known.
 func (a *Asm) LdrLiteralF(rt Reg, f64 bool) int {

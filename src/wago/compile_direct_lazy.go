@@ -101,8 +101,7 @@ func isDirectLazyCandidate(cfg *RuntimeConfig, m *wasm.Module, analysis *wasm.Va
 		m.UsesCompactImports || len(m.Code) == 0 ||
 		len(m.Imports) != 0 || m.TableCount() != 0 || len(m.Elements) != 0 || m.Start != nil ||
 		m.MemCount() > 1 || m.TagCount() != 0 ||
-		analysis.Flags()&wasm.ValidatedFuncUsesRefFunc != 0 ||
-		(boundsMode == BoundsChecksSignalsBased && analysis.Flags()&wasm.ValidatedFuncUsesMemoryGrow != 0) {
+		analysis.Flags()&wasm.ValidatedFuncUsesRefFunc != 0 {
 		return false
 	}
 	for _, custom := range m.Customs {

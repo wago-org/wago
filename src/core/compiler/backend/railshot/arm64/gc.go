@@ -1248,7 +1248,7 @@ func (f *fn) recordGCFrameSafepoint(paramCount int) uint32 {
 		slot += rootMachineType(root).stackSlots()
 	}
 	for _, off := range plan.FixedOffsets() {
-		builder.AppendOffset(off)
+		builder.AppendOffset(off + uint32(f.calleeSaveBytes))
 	}
 	offsets, ok := builder.Offsets()
 	if !ok {

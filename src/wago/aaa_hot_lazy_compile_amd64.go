@@ -10,7 +10,10 @@
 package wago
 
 import (
+	"fmt"
+
 	railshot "github.com/wago-org/wago/src/core/compiler/backend/railshot/amd64"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -21,6 +24,17 @@ type compiledLazyState struct {
 }
 
 func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis) (*compiledLazyState, error) {
+	features, ok := cachedAMD64CPUFeatures()
+	if !ok {
+		return nil, fmt.Errorf("amd64: CPU capability detection failed")
+	}
+	if !hostSupportsBMI2() {
+		features &^= shared.AMD64BMI2
+	}
+	if !opts.AMD64FeaturesSet {
+		opts.AMD64FeaturesSet = true
+		opts.AMD64Features = selectedAMD64CompileFeatures(features)
+	}
 	lc, err := railshot.NewLazyCompiler(m, opts, analysis)
 	if err != nil || lc == nil {
 		return nil, err

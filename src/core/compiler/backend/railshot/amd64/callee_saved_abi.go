@@ -1,0 +1,276 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build amd64
+
+package amd64
+
+import (
+	"math/bits"
+	"os"
+
+	"github.com/wago-org/wago/src/core/compiler/codegen"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
+)
+
+const (
+	// Internal Wasm-to-Wasm callee-saved GP register sets on amd64.
+	// R12..R14 (plus R15 in guard mode) are preserved across internal
+	// Wasm-to-Wasm calls when calleeSavedABI is active for the module.
+	// RBP is excluded because AMD64 inline/scalar-loop paths use it directly.
+	calleeSavedGPBaseMask  regMask = 1<<R12 | 1<<R13 | 1<<R14
+	calleeSavedGPGuardMask regMask = calleeSavedGPBaseMask | 1<<R15
+	// XMM12..XMM15 are preserved across internal Wasm-to-Wasm calls for scalar
+	// (non-SIMD) modules so hot FP values survive calls without spilling.
+	calleeSavedFPBaseMask regMask = 1<<12 | 1<<13 | 1<<14 | 1<<15
+)
+
+var calleeSavedABIEnabled = os.Getenv("WAGO_AMD64_CALLEE_SAVED_ABI") != "0"
+
+func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenPolicy, allHints []funcHints, modGlobals []moduleGlobalPin, guardMode, guardVectorCache bool) (regMask, regMask) {
+	if !calleeSavedABIEnabled || profileEnabled || len(opts.CustomInstructions) != 0 || opts.Interruptible || policy.CompactNative {
+		return 0, 0
+	}
+	hasAnyCall := false
+	hasModuleEH := false
+	hasModuleSIMD := false
+	for i := range allHints {
+		if allHints[i].hasUnsupportedDynamicCall() {
+			return 0, 0
+		}
+		if allHints[i].flags.has(hintModuleEH) {
+			hasModuleEH = true
+		}
+		if allHints[i].flags.has(hintHasSIMD) {
+			hasModuleSIMD = true
+		}
+		if allHints[i].flags.has(hintHasCall) || allHints[i].hasNonDirectCall() {
+			hasAnyCall = true
+		}
+	}
+	if !hasAnyCall {
+		return 0, 0
+	}
+	gp := calleeSavedGPBaseMask
+	threadedMem0 := false
+	if mt, ok := m.MemoryType(0); ok && mt.Shared {
+		threadedMem0 = true
+	}
+	if guardMode && !guardVectorCache && !threadedMem0 {
+		gp = calleeSavedGPGuardMask
+	}
+	if hasModuleEH {
+		// RBP carries the active exception-handler chain across internal calls.
+		gp = gp.remove(RBP)
+	}
+	if opts.GCFrameRoots != nil || opts.GCStructHelpers || opts.GCArrayHelpers || opts.GCV6ABI {
+		return 0, 0
+	}
+	for _, mg := range modGlobals {
+		gp = gp.remove(mg.reg)
+	}
+	var fp regMask
+	if !hasModuleSIMD {
+		fp = calleeSavedFPBaseMask
+	}
+	return gp, fp
+}
+
+// buildAMD64CalleeClobbers builds deterministic read-only clobber summaries for
+// pure integer leaf functions (which are guaranteed to clobber zero XMM registers).
+func buildAMD64CalleeClobbers(m *wasm.Module, allHints []funcHints) []irCalleeClobber {
+	n := len(m.Code)
+	if n == 0 {
+		return nil
+	}
+	var out []irCalleeClobber
+	const allCallerGP = regMask(1<<RAX | 1<<RCX | 1<<RDX | 1<<RSI | 1<<RDI | 1<<RBP | 1<<R8 | 1<<R9 | 1<<R10 | 1<<R11)
+	for i := 0; i < n; i++ {
+		h := allHints[i]
+		if h.flags.has(hintHasCall|hintModuleEH|hintHasSIMD|hintUsesBulkMem|hintHasFloatConst|hintHasLoop|hintHasTailCall) || h.hasNonDirectCall() || h.hasUnsupportedDynamicCall() {
+			continue
+		}
+		ft, ok := m.LocalFuncType(i)
+		if !ok {
+			continue
+		}
+		intOnly := true
+		for _, pt := range ft.Params {
+			if pt != wasm.I32 && pt != wasm.I64 {
+				intOnly = false
+				break
+			}
+		}
+		if intOnly {
+			for _, rt := range ft.Results {
+				if rt != wasm.I32 && rt != wasm.I64 {
+					intOnly = false
+					break
+				}
+			}
+		}
+		if intOnly {
+			for _, lr := range m.Code[i].Locals.Runs {
+				if lr.Type != wasm.I32 && lr.Type != wasm.I64 {
+					intOnly = false
+					break
+				}
+			}
+		}
+		if !intOnly {
+			continue
+		}
+		if out == nil {
+			out = make([]irCalleeClobber, n)
+		}
+		out[i] = irCalleeClobber{gp: allCallerGP, fp: 0, valid: true}
+	}
+	return out
+}
+
+func (f *fn) isCalleeSavedLocalIndex(x int) bool {
+	if !f.calleeSavedABI || x < 0 || x >= len(f.locals) {
+		return false
+	}
+	d := f.locals[x]
+	if d.reg == regNone {
+		return false
+	}
+	if f.gcFrameRoots != nil && f.gcFrameRoots.Candidate && f.gcFrameRoots.TracksLocal(uint32(x)) {
+		return false
+	}
+	if d.isFloat {
+		return f.calleeSavedFPMask.has(d.reg)
+	}
+	return f.calleeSavedGPMask.has(d.reg)
+}
+
+// reconcileWrapperCallLocals restores any callee-saved pinned locals on the
+// cold wrapper/cross-instance arm of a descriptor call diamond so both arms
+// converge with identical register residency at the join label.
+func (f *fn) reconcileWrapperCallLocals(fastLocals []localDef) {
+	if !f.calleeSavedABI || len(f.pinnedLocals) == 0 {
+		return
+	}
+	for _, x := range f.pinnedLocals {
+		if x < 0 || x >= len(fastLocals) || x >= len(f.locals) {
+			continue
+		}
+		fast := fastLocals[x]
+		if (fast.state == lsReg || fast.state == lsStackReg) && f.locals[x].state == lsMem {
+			f.loadLocalReg(x, fast.reg, fast.isFloat)
+			f.locals[x].state = fast.state
+		}
+	}
+}
+
+// publishCalleeSavedLocalsForEH writes any dirty callee-saved pinned locals to
+// their frame homes before a call or throw inside an active try_table, so a
+// catch route can reload them after unwinding skips intermediate epilogues.
+func (f *fn) publishCalleeSavedLocalsForEH() {
+	if !f.calleeSavedABI || f.ehTryDepth == 0 || len(f.pinnedLocals) == 0 {
+		return
+	}
+	for _, x := range f.pinnedLocals {
+		if !f.isCalleeSavedLocalIndex(x) {
+			continue
+		}
+		d := f.locals[x]
+		if !f.usesCalls && !f.pinRelinquished {
+			f.storeLocalReg(x, d.reg, d.isFloat)
+			continue
+		}
+		if d.state == lsReg {
+			f.storeLocalReg(x, d.reg, d.isFloat)
+			f.locals[x].state = lsStackReg
+		}
+	}
+}
+
+func (f *fn) hasSharedMemory() bool {
+	for i := range f.m.Memories {
+		if f.memoryShared(uint32(i)) {
+			return true
+		}
+	}
+	return false
+}
+
+// computeCalleeSaveArea determines which callee-saved registers this function
+// must preserve in its prologue/epilogue, reserves all remaining callee-saved
+// registers from transient allocation, and sizes the frame save area.
+func (f *fn) computeCalleeSaveArea(hints *funcHintView, gcTypeLayouts []codegen.GCTypeLayout) {
+	if !f.calleeSavedABI {
+		return
+	}
+	saveGP := f.pinnedLocalMask & f.calleeSavedGPMask
+	saveFP := f.fpinnedLocalMask & f.calleeSavedFPMask
+	if f.moduleGlobalRegionalLease != regNone {
+		saveGP |= maskOf(f.moduleGlobalRegionalLease) & f.calleeSavedGPMask
+	}
+	if f.nativeImportTargetCached {
+		saveGP |= maskOf(R15) & f.calleeSavedGPMask
+	}
+	// Any function that may enter Go or catch an unwound exception preserves
+	// the full internal callee-saved GP and FP sets for its caller.
+	mayCallGo := (hints.flags.has(hintHasCall) && f.m.ImportedFuncCount() > 0) ||
+		(hints.hasNonDirectCall() && (f.m.ImportedFuncCount() > 0 || len(gcTypeLayouts) > 0 || f.hasSharedMemory())) ||
+		f.ehTryCap > 0 || f.gcStructHelpers || f.gcArrayHelpers || f.gcFrameRoots != nil || f.memSizeRegionalLease ||
+		len(f.intervalReg) != 0 || f.scalarSummary.Eligible
+	if mayCallGo {
+		saveGP = f.calleeSavedGPMask
+		saveFP = f.calleeSavedFPMask
+	}
+	f.calleeSaveGP = saveGP
+	f.calleeSaveFP = saveFP
+	f.reserved = f.reserved.union(f.calleeSavedGPMask &^ saveGP)
+	f.freserved = f.freserved.union(f.calleeSavedFPMask &^ saveFP)
+	if n := saveGP.count() + saveFP.count(); n > 0 {
+		f.calleeSaveBytes = align16(8 * n)
+	}
+}
+
+func (f *fn) calleeSaveBaseOff() int32 {
+	if f.compactFrameHeader {
+		return 0
+	}
+	return frameHdrBytes
+}
+
+func (f *fn) emitCalleeSavePrologue() {
+	if f.calleeSaveBytes == 0 {
+		return
+	}
+	off := f.calleeSaveBaseOff()
+	for m := f.calleeSaveGP; m != 0; m &= m - 1 {
+		r := Reg(bits.TrailingZeros32(uint32(m)))
+		f.a.Store64(RSP, off, r)
+		off += 8
+	}
+	for m := f.calleeSaveFP; m != 0; m &= m - 1 {
+		r := Reg(bits.TrailingZeros32(uint32(m)))
+		f.a.FStoreDisp(RSP, off, r, true)
+		off += 8
+	}
+}
+
+func (f *fn) emitCalleeRestoreEpilogue() {
+	if f.calleeSaveBytes == 0 {
+		return
+	}
+	off := f.calleeSaveBaseOff()
+	for m := f.calleeSaveGP; m != 0; m &= m - 1 {
+		r := Reg(bits.TrailingZeros32(uint32(m)))
+		f.a.Load64(r, RSP, off)
+		off += 8
+	}
+	for m := f.calleeSaveFP; m != 0; m &= m - 1 {
+		r := Reg(bits.TrailingZeros32(uint32(m)))
+		f.a.FLoadDisp(r, RSP, off, true)
+		off += 8
+	}
+}

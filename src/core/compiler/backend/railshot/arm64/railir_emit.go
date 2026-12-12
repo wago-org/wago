@@ -1,0 +1,5085 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build arm64
+
+package arm64
+
+import (
+	"encoding/binary"
+	"math/bits"
+	"os"
+
+	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
+	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
+	"github.com/wago-org/wago/src/core/runtime"
+	"github.com/wago-org/wago/src/core/runtime/abi"
+)
+
+type irMoveLocKind uint8
+
+const (
+	irLocReg irMoveLocKind = iota
+	irLocSlot
+	irLocConst
+	irLocRemat
+)
+
+type irMoveLoc struct {
+	kind  irMoveLocKind
+	reg   Reg
+	slot  int16
+	imm64 uint64
+	typ   machineType
+}
+
+func (a irMoveLoc) equal(b irMoveLoc) bool {
+	if a.kind != b.kind {
+		return false
+	}
+	switch a.kind {
+	case irLocReg:
+		return a.reg == b.reg
+	case irLocSlot:
+		return a.slot == b.slot
+	default:
+		return a.imm64 == b.imm64 && a.typ == b.typ
+	}
+}
+
+type irParMove struct {
+	dst irMoveLoc
+	src irMoveLoc
+}
+
+type irBranchPatch struct {
+	at      int
+	target  uint16
+	isB19   bool // true = B.cond/CBZ/CBNZ (19-bit), false = B (26-bit)
+	toEpil  bool // true = jump to epilogueOff
+	stubIdx int  // >= 0: jump to coldEdgeStubs[stubIdx].off
+}
+
+type irColdEdgeStub struct {
+	pred   uint16
+	succ   uint16
+	off    int
+	branch int
+}
+
+type irTruncStub struct {
+	br1       int
+	br2       int // -1 if unused
+	resumeOff int
+	xReg      Reg
+	srcF64    bool
+	checkMax  bool
+	minBits   uint64
+	maxBits   uint64
+}
+
+type irTablePatch struct {
+	jtIdx    int
+	entryIdx int
+	target   uint16
+	stubIdx  int
+}
+
+type irJumpTable struct {
+	adrAt      int
+	tableCount uint32
+	tableOff   int
+}
+
+type irEmitter struct {
+	f                  *fn
+	ir                 *irFunc
+	wrapperABI         bool
+	wrapperResPtrOff   int32
+	wrapperArgBase     int32
+	wrapperResOff      int32
+	spillBase          int32
+	callSaveBase       int32
+	frameSize          int32
+	useCount           []uint16
+	fused              []bool
+	skipped            []bool
+	branchPatches      []irBranchPatch
+	coldStubs          []irColdEdgeStub
+	truncStubs         []irTruncStub
+	jumpTables         []irJumpTable
+	tablePatches       []irTablePatch
+	modGlobalReg       map[uint32]Reg
+	x16BaseVal         uint16 // ValueID whose X26+UXTW(val)+x16BasePage is currently cached in X16
+	x16BaseReg         Reg    // physical reg holding x16BaseVal
+	x16BasePage        uint32 // 4 KiB-aligned page offset added to X16 (0 if none)
+	x16HostBaseVal     uint16 // ValueID of spilled/remat irHostBase/irHostConstBase cached in X16
+	x16PageValid       bool   // X16 holds X26 + x16Page (4 KiB aligned)
+	x16Page            uint64
+	x16GlobalValid     bool // X16 holds &globals[x16GlobalIdx]
+	x16GlobalIdx       uint32
+	scratchGPVal       [2]uint16
+	scratchFPVal       [2]uint16
+	flagsValid         bool
+	flagsIs64          bool
+	flagsIsImm         bool
+	flagsLHS           Reg
+	flagsRHS           Reg
+	flagsImm           uint32
+	flagsBoolValid     bool
+	flagsBoolNode      uint16
+	flagsBoolCond      a64.Cond
+	lastFallthroughBlk uint16
+	curEmitNode        uint16
+}
+
+func (e *irEmitter) clobberFlags() {
+	e.flagsValid = false
+	e.flagsBoolValid = false
+}
+
+// irOpPreservesFlags reports whether emitting op leaves ARM64 NZCV flags untouched.
+// Note: compare ops overwrite flags before setting flagsBoolValid themselves, and
+// irSelect only modifies flags when it evaluates a fresh condition (which clears
+// flagsBoolValid via emitCompareToFlags / emitCmpImmCached).
+func irOpPreservesFlags(op irOp, guardMode bool) bool {
+	if op.isCompare() {
+		return true
+	}
+	switch op {
+	case irSelect, irCopy, irNop, irHostBase, irHostConstBase,
+		irConstI32, irConstI64, irConstF32, irConstF64,
+		irI32Add, irI32Sub, irI32Mul, irI32Umulh,
+		irI32And, irI32Or, irI32Xor, irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
+		irI32Clz, irI32Ctz, irI32Popcnt,
+		irI64Add, irI64Sub, irI64Mul,
+		irI64And, irI64Or, irI64Xor, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
+		irI64Clz, irI64Ctz, irI64Popcnt,
+		irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+		irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+		irF32Add, irF32Sub, irF32Mul, irF32Div, irF32Neg, irF32Abs, irF32Sqrt,
+		irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Copysign,
+		irF64Add, irF64Sub, irF64Mul, irF64Div, irF64Neg, irF64Abs, irF64Sqrt,
+		irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Copysign,
+		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
+		irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
+		irF32DemoteF64, irF64PromoteF32,
+		irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64,
+		irGlobalGet, irGlobalSet, irSpillGap, irReloadGap:
+		return true
+	case irLoad, irStore:
+		return guardMode
+	default:
+		return false
+	}
+}
+
+func isCacheableFlagReg(r Reg) bool {
+	return r != regNone && r != X1 && r != X16 && r != X17 && r != a64.XZR && r != SP
+}
+
+func swapIntCond(cc a64.Cond) a64.Cond {
+	switch cc {
+	case a64.CondEQ:
+		return a64.CondEQ
+	case a64.CondNE:
+		return a64.CondNE
+	case a64.CondLT:
+		return a64.CondGT
+	case a64.CondGT:
+		return a64.CondLT
+	case a64.CondLE:
+		return a64.CondGE
+	case a64.CondGE:
+		return a64.CondLE
+	case a64.CondCC:
+		return a64.CondHI
+	case a64.CondHI:
+		return a64.CondCC
+	case a64.CondLS:
+		return a64.CondCS
+	case a64.CondCS:
+		return a64.CondLS
+	default:
+		return cc
+	}
+}
+
+func (e *irEmitter) clobberScratchGP() {
+	e.scratchGPVal[0] = railIRNoVal
+	e.scratchGPVal[1] = railIRNoVal
+}
+
+func (e *irEmitter) clobberScratchFP() {
+	e.scratchFPVal[0] = railIRNoVal
+	e.scratchFPVal[1] = railIRNoVal
+}
+
+func (e *irEmitter) clobberX16() {
+	e.x16BaseVal = railIRNoVal
+	e.x16BaseReg = regNone
+	e.x16BasePage = 0
+	e.x16HostBaseVal = railIRNoVal
+	e.x16PageValid = false
+	e.x16GlobalValid = false
+}
+
+func (e *irEmitter) clobberGP(r Reg) {
+	if r == X16 {
+		e.clobberX16()
+	} else if r == e.x16BaseReg && r != regNone {
+		e.x16BaseVal = railIRNoVal
+		e.x16BaseReg = regNone
+	}
+	if r == X1 {
+		e.scratchGPVal[0] = railIRNoVal
+	} else if r == X17 {
+		e.scratchGPVal[1] = railIRNoVal
+	}
+	if e.flagsValid && (r == e.flagsLHS || (!e.flagsIsImm && r == e.flagsRHS)) {
+		e.flagsValid = false
+	}
+}
+
+func (e *irEmitter) spillOff(slot int16) int32 {
+	return e.spillBase + int32(slot)*8
+}
+
+func (e *irEmitter) valLoc(v uint16) irMoveLoc {
+	nd := &e.ir.nodes[v]
+	if nd.physReg != regNone {
+		return irMoveLoc{kind: irLocReg, reg: nd.physReg, typ: nd.typ}
+	}
+	if nd.op.isConst() {
+		return irMoveLoc{kind: irLocConst, imm64: nd.imm64, typ: nd.typ}
+	}
+	if nd.remat {
+		var baseReg Reg = regNone
+		if nd.arg0 != railIRNoVal && int(nd.arg0) < len(e.ir.nodes) {
+			baseReg = e.ir.nodes[nd.arg0].physReg
+		}
+		return irMoveLoc{kind: irLocRemat, reg: baseReg, imm64: uint64(v), typ: nd.typ}
+	}
+	return irMoveLoc{kind: irLocSlot, slot: nd.homeSlot, typ: nd.typ}
+}
+
+func imm64NeedsLiteral(imm uint64) bool {
+	nz, nf := 0, 0
+	for s := uint(0); s < 64; s += 16 {
+		h := (imm >> s) & 0xFFFF
+		if h != 0 {
+			nz++
+		}
+		if h != 0xFFFF {
+			nf++
+		}
+	}
+	return nz >= 3 && nf >= 3
+}
+
+func (e *irEmitter) loadImmGP(dst Reg, imm uint64, is64 bool) {
+	if dst == X1 {
+		e.scratchGPVal[0] = railIRNoVal
+	} else if dst == X17 {
+		e.scratchGPVal[1] = railIRNoVal
+	} else if dst == X16 {
+		e.clobberX16()
+	}
+	if is64 {
+		if imm > 0xFFFF && ^imm > 0xFFFF && e.f.a.OrrImm64(dst, a64.XZR, imm) {
+			return
+		}
+		if imm64NeedsLiteral(imm) {
+			e.f.recordFloatLiteral(imm, true, e.f.a.LdrLiteral64(dst))
+			return
+		}
+		e.f.a.MovImm64(dst, imm)
+	} else {
+		v := uint32(imm)
+		if v > 0xFFFF && ^v > 0xFFFF && e.f.a.OrrImm32(dst, a64.XZR, v) {
+			return
+		}
+		e.f.a.MovImm32(dst, int32(v))
+	}
+}
+
+func (e *irEmitter) loadImmFP(dst Reg, bits uint64, f64 bool) {
+	if dst == 1 {
+		e.scratchFPVal[0] = railIRNoVal
+	} else if dst == 15 {
+		e.scratchFPVal[1] = railIRNoVal
+	}
+	if bits == 0 {
+		e.f.a.FmovFromGpr(dst, a64.XZR, f64)
+		return
+	}
+	if imm8, ok := encodeFPImmediate(bits, f64); ok {
+		e.f.a.FmovImm(dst, imm8, f64)
+		return
+	}
+	e.f.recordFloatLiteral(bits, f64, e.f.a.LdrLiteralF(dst, f64))
+}
+
+func (e *irEmitter) emitRematAddGP(dst Reg, nd *irNode) {
+	e.emitRematAddGPWithBase(dst, e.ir.nodes[nd.arg0].physReg, nd)
+}
+
+func (e *irEmitter) emitRematAddGPWithBase(dst, baseReg Reg, nd *irNode) {
+	a := e.f.a
+	imm := e.ir.nodes[nd.arg1].imm64
+	if nd.op == irI32Add || nd.op == irI32Sub {
+		delta := int32(imm)
+		if nd.op == irI32Sub {
+			delta = -delta
+		}
+		if delta >= 0 && delta <= 4095 {
+			a.AddImm32(dst, baseReg, uint32(delta))
+		} else if delta >= -4095 && delta < 0 {
+			a.SubImm32(dst, baseReg, uint32(-delta))
+		} else if delta > 0 && delta <= 0xFFFFFF {
+			a.AddImm32LSL12(dst, baseReg, uint32(delta)&0xFFF000)
+			if lo := uint32(delta) & 0xFFF; lo != 0 {
+				a.AddImm32(dst, dst, lo)
+			}
+		} else if delta < 0 && -delta <= 0xFFFFFF {
+			u := uint32(-delta)
+			a.SubImm32LSL12(dst, baseReg, u&0xFFF000)
+			if lo := u & 0xFFF; lo != 0 {
+				a.SubImm32(dst, dst, lo)
+			}
+		} else {
+			tmp := X17
+			if dst == X17 {
+				tmp = X16
+				e.clobberX16()
+			}
+			a.MovImm32(tmp, delta)
+			a.Add32(dst, baseReg, tmp)
+		}
+		return
+	}
+	delta := int64(imm)
+	if nd.op == irI64Sub {
+		delta = -delta
+	}
+	if delta >= 0 && delta <= 4095 {
+		a.AddImm64(dst, baseReg, uint32(delta))
+	} else if delta >= -4095 && delta < 0 {
+		a.SubImm64(dst, baseReg, uint32(-delta))
+	} else if delta > 0 && delta <= 0xFFFFFF {
+		a.AddImm64LSL12(dst, baseReg, uint32(delta)&0xFFF000)
+		if lo := uint32(delta) & 0xFFF; lo != 0 {
+			a.AddImm64(dst, dst, lo)
+		}
+	} else if delta < 0 && -delta <= 0xFFFFFF {
+		u := uint32(-delta)
+		a.SubImm64LSL12(dst, baseReg, u&0xFFF000)
+		if lo := u & 0xFFF; lo != 0 {
+			a.SubImm64(dst, dst, lo)
+		}
+	} else {
+		tmp := X17
+		if dst == X17 {
+			tmp = X16
+			e.clobberX16()
+		}
+		e.loadImmGP(tmp, uint64(delta), true)
+		a.Add64(dst, baseReg, tmp)
+	}
+}
+
+func (e *irEmitter) loadGP2(v uint16, busy Reg) Reg {
+	if busy != X1 {
+		return e.loadGP(v, X1)
+	}
+	return e.loadGP(v, X17)
+}
+
+func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
+	nd := &e.ir.nodes[v]
+	if nd.physReg != regNone {
+		return nd.physReg
+	}
+	if scratch == X1 || scratch == X17 {
+		slot := 0
+		otherSlot := 1
+		otherReg := X17
+		if scratch == X17 {
+			slot = 1
+			otherSlot = 0
+			otherReg = X1
+		}
+		if e.scratchGPVal[slot] == v {
+			return scratch
+		}
+		if e.scratchGPVal[otherSlot] == v {
+			e.f.a.MovReg64(scratch, otherReg)
+			e.scratchGPVal[slot] = v
+			return scratch
+		}
+	} else if scratch == X16 {
+		if e.x16HostBaseVal == v {
+			return X16
+		}
+		if e.scratchGPVal[0] == v {
+			e.clobberX16()
+			e.f.a.MovReg64(X16, X1)
+			e.x16HostBaseVal = v
+			return X16
+		}
+		if e.scratchGPVal[1] == v {
+			e.clobberX16()
+			e.f.a.MovReg64(X16, X17)
+			e.x16HostBaseVal = v
+			return X16
+		}
+	}
+	if nd.op.isConst() {
+		if scratch == X16 {
+			e.clobberX16()
+		}
+		e.loadImmGP(scratch, nd.imm64, nd.typ == mtI64)
+		if scratch == X1 {
+			e.scratchGPVal[0] = v
+		} else if scratch == X17 {
+			e.scratchGPVal[1] = v
+		}
+		return scratch
+	}
+	if nd.remat {
+		if scratch == X16 {
+			e.clobberX16()
+		}
+		e.emitRematAddGP(scratch, nd)
+		if scratch == X1 {
+			e.scratchGPVal[0] = v
+		} else if scratch == X17 {
+			e.scratchGPVal[1] = v
+		} else if scratch == X16 {
+			e.x16HostBaseVal = v
+		}
+		return scratch
+	}
+	if scratch == X16 {
+		e.clobberX16()
+	}
+	e.f.a.Load64(scratch, SP, uint32(e.spillOff(nd.homeSlot)))
+	if scratch == X1 {
+		e.scratchGPVal[0] = v
+	} else if scratch == X17 {
+		e.scratchGPVal[1] = v
+	} else if scratch == X16 {
+		e.x16HostBaseVal = v
+	}
+	return scratch
+}
+
+func (e *irEmitter) loadFP(v uint16, scratch Reg) Reg {
+	nd := &e.ir.nodes[v]
+	if nd.physReg != regNone {
+		return nd.physReg
+	}
+	if scratch == 1 || scratch == 15 {
+		slot := 0
+		otherSlot := 1
+		otherReg := Reg(15)
+		if scratch == 15 {
+			slot = 1
+			otherSlot = 0
+			otherReg = 1
+		}
+		if e.scratchFPVal[slot] == v {
+			return scratch
+		}
+		if e.scratchFPVal[otherSlot] == v {
+			e.f.a.FmovReg(scratch, otherReg, true)
+			e.scratchFPVal[slot] = v
+			return scratch
+		}
+	}
+	if nd.op.isConst() {
+		e.loadImmFP(scratch, nd.imm64, nd.typ == mtF64)
+		if scratch == 1 {
+			e.scratchFPVal[0] = v
+		} else if scratch == 15 {
+			e.scratchFPVal[1] = v
+		}
+		return scratch
+	}
+	e.f.a.FLoadDisp(scratch, SP, e.spillOff(nd.homeSlot), true)
+	if scratch == 1 {
+		e.scratchFPVal[0] = v
+	} else if scratch == 15 {
+		e.scratchFPVal[1] = v
+	}
+	return scratch
+}
+
+func (e *irEmitter) destGP(nd *irNode, scratch Reg) Reg {
+	if nd.physReg != regNone {
+		return nd.physReg
+	}
+	if scratch == X1 {
+		e.scratchGPVal[0] = railIRNoVal
+	} else if scratch == X17 {
+		e.scratchGPVal[1] = railIRNoVal
+	}
+	return scratch
+}
+
+func (e *irEmitter) commitGP(nd *irNode, r Reg) {
+	if nd.physReg == regNone && nd.homeSlot >= 0 {
+		e.f.a.Store64(r, SP, uint32(e.spillOff(nd.homeSlot)))
+		if e.curEmitNode != railIRNoVal {
+			if r == X1 {
+				e.scratchGPVal[0] = e.curEmitNode
+			} else if r == X17 {
+				e.scratchGPVal[1] = e.curEmitNode
+			}
+		}
+	}
+}
+
+func (e *irEmitter) destFP(nd *irNode, scratch Reg) Reg {
+	if nd.physReg != regNone {
+		return nd.physReg
+	}
+	if scratch == 1 {
+		e.scratchFPVal[0] = railIRNoVal
+	} else if scratch == 15 {
+		e.scratchFPVal[1] = railIRNoVal
+	}
+	return scratch
+}
+
+func (e *irEmitter) commitFP(nd *irNode, r Reg) {
+	if nd.physReg == regNone && nd.homeSlot >= 0 {
+		e.f.a.FStoreDisp(SP, e.spillOff(nd.homeSlot), r, true)
+		if e.curEmitNode != railIRNoVal {
+			if r == 1 {
+				e.scratchFPVal[0] = e.curEmitNode
+			} else if r == 15 {
+				e.scratchFPVal[1] = e.curEmitNode
+			}
+		}
+	}
+}
+
+func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
+	if dst.equal(src) {
+		return
+	}
+	if !isFloat {
+		switch {
+		case dst.kind == irLocReg && src.kind == irLocReg:
+			if dst.typ == mtI64 || src.typ == mtI64 {
+				e.f.a.MovReg64(dst.reg, src.reg)
+			} else {
+				e.f.a.MovReg32(dst.reg, src.reg)
+			}
+		case dst.kind == irLocReg && src.kind == irLocSlot:
+			e.f.a.Load64(dst.reg, SP, uint32(e.spillOff(src.slot)))
+		case dst.kind == irLocReg && src.kind == irLocConst:
+			e.loadImmGP(dst.reg, src.imm64, src.typ == mtI64)
+		case dst.kind == irLocReg && src.kind == irLocRemat:
+			e.emitRematMove(dst.reg, src.reg, uint16(src.imm64))
+		case dst.kind == irLocSlot && src.kind == irLocReg:
+			e.f.a.Store64(src.reg, SP, uint32(e.spillOff(dst.slot)))
+		case dst.kind == irLocSlot && src.kind == irLocSlot:
+			e.f.a.Load64(X16, SP, uint32(e.spillOff(src.slot)))
+			e.f.a.Store64(X16, SP, uint32(e.spillOff(dst.slot)))
+		case dst.kind == irLocSlot && src.kind == irLocConst:
+			if src.imm64 == 0 {
+				e.f.a.Store64(a64.XZR, SP, uint32(e.spillOff(dst.slot)))
+			} else {
+				e.loadImmGP(X16, src.imm64, src.typ == mtI64)
+				e.f.a.Store64(X16, SP, uint32(e.spillOff(dst.slot)))
+			}
+		case dst.kind == irLocSlot && src.kind == irLocRemat:
+			e.emitRematMove(X16, src.reg, uint16(src.imm64))
+			e.f.a.Store64(X16, SP, uint32(e.spillOff(dst.slot)))
+		}
+		return
+	}
+	switch {
+	case dst.kind == irLocReg && src.kind == irLocReg:
+		e.f.a.FmovReg(dst.reg, src.reg, true)
+	case dst.kind == irLocReg && src.kind == irLocSlot:
+		e.f.a.FLoadDisp(dst.reg, SP, e.spillOff(src.slot), true)
+	case dst.kind == irLocReg && src.kind == irLocConst:
+		e.loadImmFP(dst.reg, src.imm64, src.typ == mtF64)
+	case dst.kind == irLocSlot && src.kind == irLocReg:
+		e.f.a.FStoreDisp(SP, e.spillOff(dst.slot), src.reg, true)
+	case dst.kind == irLocSlot && src.kind == irLocSlot:
+		e.f.a.FLoadDisp(31, SP, e.spillOff(src.slot), true)
+		e.f.a.FStoreDisp(SP, e.spillOff(dst.slot), 31, true)
+	case dst.kind == irLocSlot && src.kind == irLocConst:
+		e.loadImmFP(31, src.imm64, src.typ == mtF64)
+		e.f.a.FStoreDisp(SP, e.spillOff(dst.slot), 31, true)
+	}
+}
+
+// emitParallelMoves executes a set of simultaneous moves safely in linear time,
+// breaking any reg-to-reg or slot-to-slot cycles with cycleTmp (X17 for GP, V15 for FP).
+func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool) {
+	if len(moves) == 0 {
+		return
+	}
+	if !isFloat {
+		e.clobberX16()
+		e.clobberScratchGP()
+		e.clobberFlags()
+	} else {
+		e.clobberScratchFP()
+	}
+	var pendingBuf [8]irParMove
+	var constsBuf [8]irParMove
+	pending := pendingBuf[:0]
+	consts := constsBuf[:0]
+	for _, m := range moves {
+		if m.dst.equal(m.src) {
+			continue
+		}
+		if m.src.kind == irLocConst {
+			consts = append(consts, m)
+		} else {
+			pending = append(pending, m)
+		}
+	}
+	tmpReg := X17
+	if isFloat {
+		tmpReg = 15 // V15
+	}
+	for len(pending) > 0 {
+		ready := -1
+		for i := range pending {
+			clobbers := false
+			for j := range pending {
+				if i != j && (pending[i].dst.equal(pending[j].src) ||
+					(pending[i].dst.kind == irLocReg && pending[j].src.kind == irLocRemat && pending[j].src.reg == pending[i].dst.reg)) {
+					clobbers = true
+					break
+				}
+			}
+			if !clobbers {
+				ready = i
+				break
+			}
+		}
+		if ready >= 0 {
+			m := pending[ready]
+			e.emitSingleMove(m.dst, m.src, isFloat)
+			pending[ready] = pending[len(pending)-1]
+			pending = pending[:len(pending)-1]
+			continue
+		}
+		// Pure cycle: save pending[0].dst to tmpReg using full 64-bit width so an
+		// i64/f64 value currently held in pending[0].dst is never truncated when
+		// pending[0].dst is overwritten by an i32/f32 destination.
+		m := pending[0]
+		tmpTyp := mtI64
+		if isFloat {
+			tmpTyp = mtF64
+		}
+		tmpLoc := irMoveLoc{kind: irLocReg, reg: tmpReg, typ: tmpTyp}
+		e.emitSingleMove(tmpLoc, m.dst, isFloat)
+		e.emitSingleMove(m.dst, m.src, isFloat)
+		oldDst := m.dst
+		pending[0] = pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		for j := range pending {
+			if pending[j].src.equal(oldDst) {
+				pending[j].src = tmpLoc
+			} else if oldDst.kind == irLocReg && pending[j].src.kind == irLocRemat && pending[j].src.reg == oldDst.reg {
+				pending[j].src.reg = tmpReg
+			}
+		}
+	}
+	for i, m := range consts {
+		reused := false
+		if m.dst.kind == irLocReg && m.src.imm64 != 0 {
+			for j := 0; j < i; j++ {
+				prev := consts[j]
+				if prev.dst.kind == irLocReg && prev.src.imm64 == m.src.imm64 && prev.src.typ == m.src.typ {
+					if isFloat {
+						e.f.a.FmovReg(m.dst.reg, prev.dst.reg, m.src.typ == mtF64)
+					} else if m.src.typ == mtI64 {
+						e.f.a.MovReg64(m.dst.reg, prev.dst.reg)
+					} else {
+						e.f.a.MovReg32(m.dst.reg, prev.dst.reg)
+					}
+					reused = true
+					break
+				}
+			}
+		}
+		if !reused {
+			e.emitSingleMove(m.dst, m.src, isFloat)
+		}
+	}
+}
+
+func (e *irEmitter) emitRematMove(dst, baseReg Reg, v uint16) {
+	nd := &e.ir.nodes[v]
+	switch nd.op {
+	case irHostConstBase:
+		off := uint64(nd.imm32)
+		if off <= 4095 {
+			e.f.a.AddImm64(dst, linMemReg, uint32(off))
+		} else if off < (1 << 24) {
+			e.f.a.AddImm64LSL12(dst, linMemReg, uint32(off)&0xFFF000)
+			if lo := uint32(off) & 0xFFF; lo != 0 {
+				e.f.a.AddImm64(dst, dst, lo)
+			}
+		} else {
+			e.f.a.MovImm64(dst, off)
+			e.f.a.Add64(dst, linMemReg, dst)
+		}
+	case irHostBase:
+		e.f.a.AddExtUXTW(dst, linMemReg, baseReg)
+	default:
+		e.emitRematAddGPWithBase(dst, baseReg, nd)
+	}
+}
+
+func (e *irEmitter) collectEdgeMoves(pred, succ uint16) (gpMoves, fpMoves []irParMove) {
+	sb := &e.ir.blocks[succ]
+	for _, phiNID := range sb.phis {
+		nd := &e.ir.nodes[phiNID]
+		if nd.dead {
+			continue
+		}
+		p := &e.ir.phis[nd.arg0]
+		var srcVal uint16 = railIRNoVal
+		for i := uint16(0); i < p.inCount; i++ {
+			inp := e.ir.phiInputs[p.inStart+uint32(i)]
+			if inp.pred == pred {
+				srcVal = inp.val
+				break
+			}
+		}
+		if srcVal == railIRNoVal || srcVal == phiNID {
+			continue
+		}
+		dstLoc := e.valLoc(phiNID)
+		srcLoc := e.valLoc(srcVal)
+		if dstLoc.equal(srcLoc) {
+			continue
+		}
+		if nd.typ.isFloat() {
+			fpMoves = append(fpMoves, irParMove{dst: dstLoc, src: srcLoc})
+		} else {
+			gpMoves = append(gpMoves, irParMove{dst: dstLoc, src: srcLoc})
+		}
+	}
+	return gpMoves, fpMoves
+}
+
+func (e *irEmitter) emitEdgeMoves(pred, succ uint16) {
+	gp, fp := e.collectEdgeMoves(pred, succ)
+	e.emitParallelMoves(gp, false)
+	e.emitParallelMoves(fp, true)
+}
+
+func (e *irEmitter) computeUsesAndFusions() {
+	n := len(e.ir.nodes)
+	e.useCount = e.ir.raUseCount
+	e.fused = e.ir.fused
+	// Mark immediately-preceding single-use producers fused into their consumers:
+	// 1) compare -> irTermBranch (CMP+B.cond / CBZ / CBNZ)
+	// 2) compare -> irSelect (CMP+CSEL / FCMP+FCSEL)
+	// 3) const-shift -> Add/Sub/And/Or/Xor (ARM64 shifted-register ALU)
+	// 4) mul -> Add/Sub (ARM64 MADD / MSUB)
+	// Because producer is the immediately preceding emitted node in the same block,
+	// its operands are guaranteed live and untouched at the consumer.
+	isConstShift := func(v uint16, is64 bool) bool {
+		if v == railIRNoVal || e.useCount[v] != 1 {
+			return false
+		}
+		sn := &e.ir.nodes[v]
+		if !is64 {
+			return (sn.op == irI32Shl || sn.op == irI32ShrU || sn.op == irI32ShrS) && e.ir.nodes[sn.arg1].op == irConstI32
+		}
+		return (sn.op == irI64Shl || sn.op == irI64ShrU || sn.op == irI64ShrS) && e.ir.nodes[sn.arg1].op == irConstI64
+	}
+	for _, bid := range e.ir.rpo {
+		b := &e.ir.blocks[bid]
+		prevEmit := railIRNoVal
+		for _, nid := range b.nodes {
+			nd := &e.ir.nodes[nid]
+			if nd.dead || nd.remat || nd.op == irParam || nd.op == irPhi || nd.op == irNop || e.fused[nid] {
+				continue
+			}
+			hasFusedArg := nd.op != irCall && nd.op != irCallIndirect &&
+				((nd.arg0 != railIRNoVal && int(nd.arg0) < n && e.fused[nd.arg0]) ||
+					(nd.arg1 != railIRNoVal && int(nd.arg1) < n && e.fused[nd.arg1]))
+			if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg {
+				switch nd.op {
+				case irSelect:
+					if prevEmit == nd.arg2 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op.isCompare() {
+						e.fused[prevEmit] = true
+					}
+				case irI32Add, irI32And, irI32Or, irI32Xor:
+					if (prevEmit == nd.arg1 || prevEmit == nd.arg0) && isConstShift(prevEmit, false) {
+						e.fused[prevEmit] = true
+					} else if nd.op == irI32Add && (prevEmit == nd.arg1 || prevEmit == nd.arg0) && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI32Mul {
+						pn := &e.ir.nodes[prevEmit]
+						other := nd.arg0
+						if prevEmit == nd.arg0 {
+							other = nd.arg1
+						}
+						nSpill := 0
+						if e.ir.nodes[pn.arg0].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[pn.arg1].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[other].physReg == regNone {
+							nSpill++
+						}
+						if nSpill <= 2 {
+							e.fused[prevEmit] = true
+						}
+					}
+				case irI64Add, irI64And, irI64Or, irI64Xor:
+					if (prevEmit == nd.arg1 || prevEmit == nd.arg0) && isConstShift(prevEmit, true) {
+						e.fused[prevEmit] = true
+					} else if nd.op == irI64Add && (prevEmit == nd.arg1 || prevEmit == nd.arg0) && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI64Mul {
+						pn := &e.ir.nodes[prevEmit]
+						m0, m1 := pn.arg0, pn.arg1
+						if e.fused[m0] {
+							m0 = e.ir.nodes[m0].arg0
+						}
+						if e.fused[m1] {
+							m1 = e.ir.nodes[m1].arg0
+						}
+						other := nd.arg0
+						if prevEmit == nd.arg0 {
+							other = nd.arg1
+						}
+						nSpill := 0
+						if e.ir.nodes[m0].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[m1].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[other].physReg == regNone {
+							nSpill++
+						}
+						if nSpill <= 2 {
+							e.fused[prevEmit] = true
+						}
+					}
+				case irI32Sub:
+					if prevEmit == nd.arg1 && isConstShift(prevEmit, false) {
+						e.fused[prevEmit] = true
+					} else if prevEmit == nd.arg1 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI32Mul {
+						pn := &e.ir.nodes[prevEmit]
+						nSpill := 0
+						if e.ir.nodes[pn.arg0].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[pn.arg1].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[nd.arg0].physReg == regNone {
+							nSpill++
+						}
+						if nSpill <= 2 {
+							e.fused[prevEmit] = true
+						}
+					}
+				case irI64Sub:
+					if prevEmit == nd.arg1 && isConstShift(prevEmit, true) {
+						e.fused[prevEmit] = true
+					} else if prevEmit == nd.arg1 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI64Mul &&
+						!e.fused[e.ir.nodes[prevEmit].arg0] && !e.fused[e.ir.nodes[prevEmit].arg1] {
+						pn := &e.ir.nodes[prevEmit]
+						nSpill := 0
+						if e.ir.nodes[pn.arg0].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[pn.arg1].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[nd.arg0].physReg == regNone {
+							nSpill++
+						}
+						if nSpill <= 2 {
+							e.fused[prevEmit] = true
+						}
+					}
+				}
+			}
+			prevEmit = nid
+		}
+		if b.term == irTermBranch && b.termCond != railIRNoVal && !e.fused[b.termCond] {
+			cnd := &e.ir.nodes[b.termCond]
+			hasFusedOp := (cnd.arg0 != railIRNoVal && e.fused[cnd.arg0]) || (cnd.arg1 != railIRNoVal && e.fused[cnd.arg1])
+			if !hasFusedOp && (cnd.op.isCompare() || cnd.op == irI32And) && cnd.block == bid && e.useCount[b.termCond] == 1 {
+				if prevEmit == b.termCond {
+					e.fused[b.termCond] = true
+				} else {
+					// Non-adjacent compare->branch fusion: safe if no intervening op
+					// calls or overwrites cnd.arg0/cnd.arg1's physical reg or spill slot.
+					cndIdx := -1
+					for idx := len(b.nodes) - 1; idx >= 0; idx-- {
+						if b.nodes[idx] == b.termCond {
+							cndIdx = idx
+							break
+						}
+					}
+					if cndIdx >= 0 {
+						clobbersArg := func(m *irNode, av uint16) bool {
+							if av == railIRNoVal || e.ir.nodes[av].op.isConst() {
+								return false
+							}
+							an := &e.ir.nodes[av]
+							if m.op == irCall || m.op == irCallIndirect {
+								return true
+							}
+							if !m.op.hasResult() {
+								return false
+							}
+							if an.physReg != regNone {
+								return m.physReg == an.physReg && m.typ.isFloat() == an.typ.isFloat()
+							}
+							return an.homeSlot >= 0 && m.homeSlot == an.homeSlot && m.typ.isFloat() == an.typ.isFloat()
+						}
+						safe := true
+						for idx := cndIdx + 1; idx < len(b.nodes); idx++ {
+							mn := &e.ir.nodes[b.nodes[idx]]
+							if mn.dead || (mn.op.isConst() && mn.remat) || mn.op == irParam || mn.op == irPhi || mn.op == irNop || e.fused[b.nodes[idx]] {
+								continue
+							}
+							if clobbersArg(mn, cnd.arg0) || (cnd.op != irI32Eqz && cnd.op != irI64Eqz && clobbersArg(mn, cnd.arg1)) {
+								safe = false
+								break
+							}
+						}
+						if safe {
+							e.fused[b.termCond] = true
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func irShiftKindAndAmt(sn *irNode, imm uint64, is64 bool) (a64.RegShift, uint8) {
+	var sh uint8
+	if is64 {
+		sh = uint8(imm & 63)
+	} else {
+		sh = uint8(imm & 31)
+	}
+	switch sn.op {
+	case irI32Shl, irI64Shl:
+		return a64.RegShiftLSL, sh
+	case irI32ShrU, irI64ShrU:
+		return a64.RegShiftLSR, sh
+	default:
+		return a64.RegShiftASR, sh
+	}
+}
+
+// tryEmitFusedALU emits ARM64 shifted-register ALU or MADD/MSUB if either operand
+// is a fused shift or multiply node.
+func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
+	a := e.f.a
+	is64 := nd.typ == mtI64
+	w32 := !is64
+	comm := nd.op != irI32Sub && nd.op != irI64Sub
+
+	shID := railIRNoVal
+	otherID := railIRNoVal
+	if e.fused[nd.arg1] {
+		shID, otherID = nd.arg1, nd.arg0
+	} else if comm && e.fused[nd.arg0] {
+		shID, otherID = nd.arg0, nd.arg1
+	}
+	if shID == railIRNoVal {
+		return false
+	}
+	pn := &e.ir.nodes[shID]
+	if pn.op == irI32Mul || pn.op == irI64Mul {
+		scratch := [2]Reg{X16, X17}
+		si := 0
+		loadSafe := func(v uint16) Reg {
+			if e.ir.nodes[v].physReg != regNone {
+				return e.ir.nodes[v].physReg
+			}
+			r := scratch[si]
+			si++
+			if r == X16 {
+				e.clobberX16()
+			}
+			return e.loadGP(v, r)
+		}
+		m0, m1 := pn.arg0, pn.arg1
+		f0 := is64 && m0 != railIRNoVal && int(m0) < len(e.fused) && e.fused[m0]
+		f1 := is64 && m1 != railIRNoVal && int(m1) < len(e.fused) && e.fused[m1]
+		isS32Mul := f0 && e.ir.nodes[m0].op == irI64ExtendI32S
+		if f0 {
+			m0 = e.ir.nodes[m0].arg0
+		}
+		if f1 {
+			m1 = e.ir.nodes[m1].arg0
+		}
+		rN := loadSafe(m0)
+		rM := loadSafe(m1)
+		rA := loadSafe(otherID)
+		d := e.destGP(nd, X16)
+		if d == X16 {
+			e.clobberX16()
+		}
+		if nd.op == irI32Sub || nd.op == irI64Sub {
+			if is64 {
+				a.Msub64(d, rN, rM, rA)
+			} else {
+				a.Msub32(d, rN, rM, rA)
+			}
+		} else {
+			if is64 {
+				if f0 || f1 {
+					if isS32Mul {
+						a.Smaddl(d, rN, rM, rA)
+					} else {
+						a.Umaddl(d, rN, rM, rA)
+					}
+				} else {
+					a.Madd64(d, rN, rM, rA)
+				}
+			} else {
+				a.Madd32(d, rN, rM, rA)
+			}
+		}
+		e.commitGP(nd, d)
+		return true
+	}
+	// Bitwise-not fusion: d = other &/~|/^ (~x) -> BIC / ORN / EON!
+	if (pn.op == irI32Xor || pn.op == irI64Xor) &&
+		(nd.op == irI32And || nd.op == irI32Or || nd.op == irI32Xor ||
+			nd.op == irI64And || nd.op == irI64Or || nd.op == irI64Xor) {
+		var xID uint16
+		if e.ir.nodes[pn.arg1].op.isConst() {
+			xID = pn.arg0
+		} else {
+			xID = pn.arg1
+		}
+		rOther := e.loadGP(otherID, X16)
+		if rOther == X16 {
+			e.clobberX16()
+		}
+		rNotSrc := e.loadGP(xID, X17)
+		d := e.destGP(nd, X16)
+		if d == X16 {
+			e.clobberX16()
+		}
+		switch nd.op {
+		case irI32And, irI64And:
+			a.BicReg(d, rOther, rNotSrc, w32)
+		case irI32Or, irI64Or:
+			a.OrnReg(d, rOther, rNotSrc, w32)
+		case irI32Xor, irI64Xor:
+			a.EonReg(d, rOther, rNotSrc, w32)
+		}
+		e.commitGP(nd, d)
+		return true
+	}
+	// CSINC fusion: add(other, cmp(a, b)) -> cmp a, b; cinc d, other, cc.
+	if nd.op == irI32Add && pn.op.isCompare() {
+		cc := e.emitCompareToFlags(shID)
+		rOther := e.loadGP(otherID, X16)
+		if rOther == X16 {
+			e.clobberX16()
+		}
+		d := e.destGP(nd, X1)
+		a.Csinc32(d, rOther, rOther, cc^1)
+		e.commitGP(nd, d)
+		return true
+	}
+	// UBFX bitfield extract: ((x >> #amt) & ((1<<w)-1)) -> single UBFX instruction!
+	if (nd.op == irI32And || nd.op == irI64And) && (pn.op == irI32ShrU || pn.op == irI64ShrU) {
+		oNd := &e.ir.nodes[otherID]
+		if (nd.op == irI32And && oNd.op == irConstI32) || (nd.op == irI64And && oNd.op == irConstI64) {
+			mask := oNd.imm64
+			maxBits := uint8(64)
+			if w32 {
+				mask = uint64(uint32(mask))
+				maxBits = 32
+			}
+			if mask != 0 && (mask&(mask+1)) == 0 {
+				_, amt := irShiftKindAndAmt(pn, e.ir.nodes[pn.arg1].imm64, is64)
+				width := uint8(bits.OnesCount64(mask))
+				if amt+width <= maxBits {
+					rShiftBase := e.loadGP(pn.arg0, X17)
+					d := e.destGP(nd, X16)
+					if d == X16 {
+						e.clobberX16()
+					}
+					a.Ubfx(d, rShiftBase, amt, width, w32)
+					e.commitGP(nd, d)
+					return true
+				}
+			}
+		}
+	}
+	// Shifted-register ALU: d = other op (shiftBase SHIFT #k)
+	rOther := e.loadGP(otherID, X16)
+	if rOther == X16 {
+		e.clobberX16()
+	}
+	rShiftBase := e.loadGP(pn.arg0, X17)
+	kind, amt := irShiftKindAndAmt(pn, e.ir.nodes[pn.arg1].imm64, is64)
+	d := e.destGP(nd, X16)
+	if d == X16 {
+		e.clobberX16()
+	}
+	switch nd.op {
+	case irI32Add, irI64Add:
+		a.AddShiftedReg(d, rOther, rShiftBase, kind, amt, w32)
+	case irI32Sub, irI64Sub:
+		a.SubShiftedReg(d, rOther, rShiftBase, kind, amt, w32)
+	case irI32And, irI64And:
+		a.AndShiftedReg(d, rOther, rShiftBase, kind, amt, w32)
+	case irI32Or, irI64Or:
+		a.OrrShiftedReg(d, rOther, rShiftBase, kind, amt, w32)
+	case irI32Xor, irI64Xor:
+		a.EorShiftedReg(d, rOther, rShiftBase, kind, amt, w32)
+	default:
+		return false
+	}
+	e.commitGP(nd, d)
+	return true
+}
+
+func nzcvForCond(cc a64.Cond, wantTrue bool) uint8 {
+	if !wantTrue {
+		cc ^= 1
+	}
+	switch cc {
+	case a64.CondEQ:
+		return 4 // Z=1
+	case a64.CondNE:
+		return 0 // Z=0
+	case a64.CondLT:
+		return 8 // N=1,V=0
+	case a64.CondGE:
+		return 0 // N=0,V=0
+	case a64.CondLE:
+		return 4 // Z=1
+	case a64.CondGT:
+		return 0 // Z=0,N=0,V=0
+	case a64.CondCC:
+		return 0 // C=0
+	case a64.CondCS:
+		return 2 // C=1
+	case a64.CondLS:
+		return 4 // Z=1
+	case a64.CondHI:
+		return 2 // C=1,Z=0
+	default:
+		return 0
+	}
+}
+
+func (e *irEmitter) emitCondCompareToFlags(v uint16, gateCC a64.Cond, wantTrueIfSkipped bool) a64.Cond {
+	e.clobberFlags()
+	nd := &e.ir.nodes[v]
+	var cc a64.Cond
+	w32 := true
+	switch nd.op {
+	case irI32Eqz:
+		cc = a64.CondEQ
+		r0 := e.loadGP(nd.arg0, X1)
+		e.f.a.CcmpImm(r0, 0, nzcvForCond(cc, wantTrueIfSkipped), gateCC, true)
+		return cc
+	case irI64Eqz:
+		cc = a64.CondEQ
+		r0 := e.loadGP(nd.arg0, X1)
+		e.f.a.CcmpImm(r0, 0, nzcvForCond(cc, wantTrueIfSkipped), gateCC, false)
+		return cc
+	case irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU:
+		w32 = false
+		cc = irIntCond(nd.op)
+	default:
+		cc = irIntCond(nd.op)
+	}
+	nzcv := nzcvForCond(cc, wantTrueIfSkipped)
+	r0 := e.loadGP(nd.arg0, X1)
+	bNd := &e.ir.nodes[nd.arg1]
+	if bNd.op.isConst() {
+		if w32 {
+			imm := uint32(bNd.imm64)
+			if imm <= 31 {
+				e.f.a.CcmpImm(r0, uint8(imm), nzcv, gateCC, true)
+				return cc
+			}
+		} else if bNd.imm64 <= 31 {
+			e.f.a.CcmpImm(r0, uint8(bNd.imm64), nzcv, gateCC, false)
+			return cc
+		}
+	}
+	r1 := e.loadGP2(nd.arg1, r0)
+	e.f.a.CcmpReg(r0, r1, nzcv, gateCC, w32)
+	return cc
+}
+
+func (e *irEmitter) emitCmpRegCached(r0, r1 Reg, is64 bool, cc a64.Cond) a64.Cond {
+	if e.flagsValid && e.flagsIs64 == is64 && !e.flagsIsImm {
+		if e.flagsLHS == r0 && e.flagsRHS == r1 {
+			return cc
+		}
+		if e.flagsLHS == r1 && e.flagsRHS == r0 {
+			return swapIntCond(cc)
+		}
+	}
+	if is64 {
+		e.f.a.CmpReg64(r0, r1)
+	} else {
+		e.f.a.CmpReg32(r0, r1)
+	}
+	e.flagsBoolValid = false
+	if isCacheableFlagReg(r0) && isCacheableFlagReg(r1) {
+		e.flagsValid = true
+		e.flagsIs64 = is64
+		e.flagsIsImm = false
+		e.flagsLHS = r0
+		e.flagsRHS = r1
+		e.flagsImm = 0
+	} else {
+		e.flagsValid = false
+	}
+	return cc
+}
+
+func (e *irEmitter) emitCmpImmCached(r0 Reg, imm uint32, is64, lsl12 bool) {
+	if e.flagsValid && e.flagsIs64 == is64 && e.flagsIsImm && e.flagsLHS == r0 && e.flagsImm == imm {
+		return
+	}
+	if is64 {
+		if lsl12 {
+			e.f.a.CmpImm64LSL12(r0, imm)
+		} else {
+			e.f.a.CmpImm64(r0, imm)
+		}
+	} else {
+		if lsl12 {
+			e.f.a.CmpImm32LSL12(r0, imm)
+		} else {
+			e.f.a.CmpImm32(r0, imm)
+		}
+	}
+	e.flagsBoolValid = false
+	if isCacheableFlagReg(r0) {
+		e.flagsValid = true
+		e.flagsIs64 = is64
+		e.flagsIsImm = true
+		e.flagsLHS = r0
+		e.flagsRHS = regNone
+		e.flagsImm = imm
+	} else {
+		e.flagsValid = false
+	}
+}
+
+func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
+	e.flagsBoolValid = false
+	nd := &e.ir.nodes[v]
+	switch nd.op {
+	case irI32Or:
+		cc1 := e.emitCompareToFlags(nd.arg0)
+		return e.emitCondCompareToFlags(nd.arg1, cc1^1, true)
+	case irI32And:
+		if int(nd.arg0) < len(e.fused) && int(nd.arg1) < len(e.fused) && e.fused[nd.arg0] && e.fused[nd.arg1] {
+			cc1 := e.emitCompareToFlags(nd.arg0)
+			return e.emitCondCompareToFlags(nd.arg1, cc1, false)
+		}
+		r0 := e.loadGP(nd.arg0, X1)
+		bNd := &e.ir.nodes[nd.arg1]
+		e.clobberFlags()
+		if bNd.op == irConstI32 && e.f.a.TstImm32(r0, uint32(bNd.imm64)) {
+			return a64.CondNE
+		}
+		r1 := e.loadGP2(nd.arg1, r0)
+		e.f.a.TstReg(r0, r1, true)
+		return a64.CondNE
+	case irI32Eqz:
+		r := e.loadGP(nd.arg0, X1)
+		e.emitCmpImmCached(r, 0, false, false)
+		return a64.CondEQ
+	case irI64Eqz:
+		r := e.loadGP(nd.arg0, X1)
+		e.emitCmpImmCached(r, 0, true, false)
+		return a64.CondEQ
+	case irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU:
+		r0 := e.loadGP(nd.arg0, X1)
+		bNd := &e.ir.nodes[nd.arg1]
+		cc := irIntCond(nd.op)
+		if bNd.op == irConstI32 {
+			imm := int32(bNd.imm64)
+			if imm >= 0 && imm <= 4095 {
+				e.emitCmpImmCached(r0, uint32(imm), false, false)
+				return cc
+			} else if imm < 0 && imm >= -4095 {
+				e.clobberFlags()
+				e.f.a.CmnImm32(r0, uint32(-imm))
+				return cc
+			} else if imm > 0 && imm <= 0xFFF000 && (imm&0xFFF) == 0 {
+				e.emitCmpImmCached(r0, uint32(imm), false, true)
+				return cc
+			} else if imm < 0 && imm >= -0xFFF000 && ((-imm)&0xFFF) == 0 {
+				e.clobberFlags()
+				e.f.a.CmnImm32LSL12(r0, uint32(-imm))
+				return cc
+			}
+			r1 := e.loadGP2(nd.arg1, r0)
+			return e.emitCmpRegCached(r0, r1, false, cc)
+		}
+		r1 := e.loadGP2(nd.arg1, r0)
+		return e.emitCmpRegCached(r0, r1, false, cc)
+	case irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU:
+		r0 := e.loadGP(nd.arg0, X1)
+		bNd := &e.ir.nodes[nd.arg1]
+		cc := irIntCond(nd.op)
+		if bNd.op == irConstI64 {
+			imm := int64(bNd.imm64)
+			if imm >= 0 && imm <= 4095 {
+				e.emitCmpImmCached(r0, uint32(imm), true, false)
+				return cc
+			} else if imm < 0 && imm >= -4095 {
+				e.clobberFlags()
+				e.f.a.CmnImm64(r0, uint32(-imm))
+				return cc
+			} else if imm > 0 && imm <= 0xFFF000 && (imm&0xFFF) == 0 {
+				e.emitCmpImmCached(r0, uint32(imm), true, true)
+				return cc
+			} else if imm < 0 && imm >= -0xFFF000 && ((-imm)&0xFFF) == 0 {
+				e.clobberFlags()
+				e.f.a.CmnImm64LSL12(r0, uint32(-imm))
+				return cc
+			}
+			r1 := e.loadGP2(nd.arg1, r0)
+			return e.emitCmpRegCached(r0, r1, true, cc)
+		}
+		r1 := e.loadGP2(nd.arg1, r0)
+		return e.emitCmpRegCached(r0, r1, true, cc)
+	case irF32Eq, irF32Ne, irF32Lt, irF32Gt, irF32Le, irF32Ge:
+		e.clobberFlags()
+		r0 := e.loadFP(nd.arg0, 1)
+		bNd := &e.ir.nodes[nd.arg1]
+		if bNd.op == irConstF32 && (bNd.imm64&0x7FFFFFFF) == 0 {
+			e.f.a.FcmpZero(r0, false)
+		} else {
+			r1 := e.loadFP(nd.arg1, 15)
+			e.f.a.Fcmp(r0, r1, false)
+		}
+		return irFloatCond(nd.op)
+	case irF64Eq, irF64Ne, irF64Lt, irF64Gt, irF64Le, irF64Ge:
+		e.clobberFlags()
+		r0 := e.loadFP(nd.arg0, 1)
+		bNd := &e.ir.nodes[nd.arg1]
+		if bNd.op == irConstF64 && (bNd.imm64&0x7FFFFFFFFFFFFFFF) == 0 {
+			e.f.a.FcmpZero(r0, true)
+		} else {
+			r1 := e.loadFP(nd.arg1, 15)
+			e.f.a.Fcmp(r0, r1, true)
+		}
+		return irFloatCond(nd.op)
+	default:
+		r := e.loadGP(v, X1)
+		e.emitCmpImmCached(r, 0, false, false)
+		return a64.CondNE
+	}
+}
+
+func irIntCond(op irOp) a64.Cond {
+	switch op {
+	case irI32Eq, irI64Eq:
+		return a64.CondEQ
+	case irI32Ne, irI64Ne:
+		return a64.CondNE
+	case irI32LtS, irI64LtS:
+		return a64.CondLT
+	case irI32LtU, irI64LtU:
+		return a64.CondCC
+	case irI32GtS, irI64GtS:
+		return a64.CondGT
+	case irI32GtU, irI64GtU:
+		return a64.CondHI
+	case irI32LeS, irI64LeS:
+		return a64.CondLE
+	case irI32LeU, irI64LeU:
+		return a64.CondLS
+	case irI32GeS, irI64GeS:
+		return a64.CondGE
+	case irI32GeU, irI64GeU:
+		return a64.CondCS
+	default:
+		return a64.CondNE
+	}
+}
+
+func irFloatCond(op irOp) a64.Cond {
+	switch op {
+	case irF32Eq, irF64Eq:
+		return a64.CondEQ
+	case irF32Ne, irF64Ne:
+		return a64.CondNE
+	case irF32Lt, irF64Lt:
+		return a64.CondMI
+	case irF32Gt, irF64Gt:
+		return a64.CondGT
+	case irF32Le, irF64Le:
+		return a64.CondLS
+	case irF32Ge, irF64Ge:
+		return a64.CondGE
+	default:
+		return a64.CondNE
+	}
+}
+
+func (e *irEmitter) emitNode(nid uint16) {
+	nd := &e.ir.nodes[nid]
+	if nd.dead || nd.op == irParam || nd.op == irPhi || nd.op == irNop || e.fused[nid] {
+		return
+	}
+	if nd.op.isConst() {
+		if nd.remat || nd.physReg == regNone {
+			return
+		}
+		if nd.typ.isFloat() {
+			e.loadImmFP(nd.physReg, nd.imm64, nd.typ == mtF64)
+		} else {
+			e.clobberGP(nd.physReg)
+			e.loadImmGP(nd.physReg, nd.imm64, nd.typ == mtI64)
+		}
+		return
+	}
+	if nd.op.hasResult() && !nd.typ.isFloat() && nd.physReg != regNone {
+		defer e.clobberGP(nd.physReg)
+	}
+	a := e.f.a
+	switch nd.op {
+	case irCopy:
+		dstLoc := e.valLoc(nid)
+		srcLoc := e.valLoc(nd.arg0)
+		e.emitSingleMove(dstLoc, srcLoc, nd.typ.isFloat())
+		return
+
+	case irSpillGap:
+		slot := int16(e.ir.numSpillGP+e.ir.numSpillFP) + int16(nd.imm32)
+		dstLoc := irMoveLoc{kind: irLocSlot, slot: slot, typ: nd.typ}
+		srcLoc := e.valLoc(nd.arg0)
+		e.emitSingleMove(dstLoc, srcLoc, nd.typ.isFloat())
+		return
+
+	case irReloadGap:
+		slot := int16(e.ir.numSpillGP+e.ir.numSpillFP) + int16(nd.imm32)
+		dstLoc := e.valLoc(nid)
+		srcLoc := irMoveLoc{kind: irLocSlot, slot: slot, typ: nd.typ}
+		e.emitSingleMove(dstLoc, srcLoc, nd.typ.isFloat())
+		return
+
+	case irHostBase:
+		rA := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.AddExtUXTW(d, linMemReg, rA)
+		e.commitGP(nd, d)
+		return
+
+	case irHostConstBase:
+		d := e.destGP(nd, X1)
+		off := uint64(nd.imm32)
+		if off <= 4095 {
+			a.AddImm64(d, linMemReg, uint32(off))
+		} else {
+			e.clobberGP(X17)
+			a.MovImm64(X17, off)
+			a.Add64(d, linMemReg, X17)
+		}
+		e.commitGP(nd, d)
+		return
+
+	case irI32Eqz, irI64Eqz,
+		irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
+		irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU,
+		irF32Eq, irF32Ne, irF32Lt, irF32Gt, irF32Le, irF32Ge,
+		irF64Eq, irF64Ne, irF64Lt, irF64Gt, irF64Le, irF64Ge:
+		cc := e.emitCompareToFlags(nid)
+		d := e.destGP(nd, X1)
+		a.Cset32(d, cc)
+		e.commitGP(nd, d)
+		e.flagsBoolValid = true
+		e.flagsBoolNode = nid
+		e.flagsBoolCond = cc
+
+	case irI32Clz:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.Clz(d, r0, true)
+		e.commitGP(nd, d)
+	case irI64Clz:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.Clz(d, r0, false)
+		e.commitGP(nd, d)
+	case irI32Ctz:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.Rbit(d, r0, true)
+		a.Clz(d, d, true)
+		e.commitGP(nd, d)
+	case irI64Ctz:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.Rbit(d, r0, false)
+		a.Clz(d, d, false)
+		e.commitGP(nd, d)
+	case irI32Popcnt:
+		e.clobberX16()
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.MovReg32(X16, r0) // zero upper 32 bits
+		a.FmovFromGpr(31, X16, true)
+		a.Cnt8b(31, 31)
+		a.Addv8b(31, 31)
+		a.FmovToGpr(d, 31, false)
+		e.commitGP(nd, d)
+	case irI64Popcnt:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.FmovFromGpr(31, r0, true)
+		a.Cnt8b(31, 31)
+		a.Addv8b(31, 31)
+		a.FmovToGpr(d, 31, true)
+		e.commitGP(nd, d)
+
+	case irI32Add:
+		if e.tryEmitFusedALU(nd) {
+			return
+		}
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		bNd := &e.ir.nodes[nd.arg1]
+		if bNd.op == irConstI32 {
+			imm := int32(bNd.imm64)
+			if imm >= 0 && imm <= 4095 {
+				a.AddImm32(d, r0, uint32(imm))
+			} else if imm < 0 && imm >= -4095 {
+				a.SubImm32(d, r0, uint32(-imm))
+			} else if imm > 0 && imm <= 0xFFF000 && (imm&0xFFF) == 0 {
+				a.AddImm32LSL12(d, r0, uint32(imm))
+			} else if imm < 0 && imm >= -0xFFF000 && ((-imm)&0xFFF) == 0 {
+				a.SubImm32LSL12(d, r0, uint32(-imm))
+			} else {
+				r1 := e.loadGP(nd.arg1, X17)
+				a.Add32(d, r0, r1)
+			}
+		} else {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Add32(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI64Add:
+		if e.tryEmitFusedALU(nd) {
+			return
+		}
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		bNd := &e.ir.nodes[nd.arg1]
+		if bNd.op == irConstI64 {
+			imm := int64(bNd.imm64)
+			if imm >= 0 && imm <= 4095 {
+				a.AddImm64(d, r0, uint32(imm))
+			} else if imm < 0 && imm >= -4095 {
+				a.SubImm64(d, r0, uint32(-imm))
+			} else if imm > 0 && imm <= 0xFFF000 && (imm&0xFFF) == 0 {
+				a.AddImm64LSL12(d, r0, uint32(imm))
+			} else if imm < 0 && imm >= -0xFFF000 && ((-imm)&0xFFF) == 0 {
+				a.SubImm64LSL12(d, r0, uint32(-imm))
+			} else {
+				r1 := e.loadGP(nd.arg1, X17)
+				a.Add64(d, r0, r1)
+			}
+		} else {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Add64(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI32Sub:
+		if e.fused[nd.arg0] && e.fused[nd.arg1] {
+			cc0 := e.emitCompareToFlags(nd.arg0)
+			d := e.destGP(nd, X1)
+			switch cc0 {
+			case a64.CondGT:
+				a.Csinv(d, a64.XZR, a64.XZR, a64.CondGE, false)
+				a.Csinc(d, d, a64.XZR, a64.CondLE, false)
+			case a64.CondLT:
+				a.Csinv(d, a64.XZR, a64.XZR, a64.CondLE, false)
+				a.Csinc(d, d, a64.XZR, a64.CondGE, false)
+			case a64.CondHI:
+				a.Csinv(d, a64.XZR, a64.XZR, a64.CondCS, false)
+				a.Csinc(d, d, a64.XZR, a64.CondLS, false)
+			case a64.CondCC:
+				a.Csinv(d, a64.XZR, a64.XZR, a64.CondLS, false)
+				a.Csinc(d, d, a64.XZR, a64.CondCS, false)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+		if e.tryEmitFusedALU(nd) {
+			return
+		}
+		if aNd := &e.ir.nodes[nd.arg0]; aNd.op == irConstI32 && uint32(aNd.imm64) == 0 {
+			r1 := e.loadGP(nd.arg1, X17)
+			d := e.destGP(nd, X1)
+			a.Sub32(d, a64.XZR, r1)
+			e.commitGP(nd, d)
+			return
+		}
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		bNd := &e.ir.nodes[nd.arg1]
+		if bNd.op == irConstI32 {
+			imm := int32(bNd.imm64)
+			if imm >= 0 && imm <= 4095 {
+				a.SubImm32(d, r0, uint32(imm))
+			} else if imm < 0 && imm >= -4095 {
+				a.AddImm32(d, r0, uint32(-imm))
+			} else if imm > 0 && imm <= 0xFFF000 && (imm&0xFFF) == 0 {
+				a.SubImm32LSL12(d, r0, uint32(imm))
+			} else if imm < 0 && imm >= -0xFFF000 && ((-imm)&0xFFF) == 0 {
+				a.AddImm32LSL12(d, r0, uint32(-imm))
+			} else {
+				r1 := e.loadGP(nd.arg1, X17)
+				a.Sub32(d, r0, r1)
+			}
+		} else {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Sub32(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI64Sub:
+		if e.tryEmitFusedALU(nd) {
+			return
+		}
+		if aNd := &e.ir.nodes[nd.arg0]; aNd.op == irConstI64 && aNd.imm64 == 0 {
+			r1 := e.loadGP(nd.arg1, X17)
+			d := e.destGP(nd, X1)
+			a.Sub64(d, a64.XZR, r1)
+			e.commitGP(nd, d)
+			return
+		}
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		bNd := &e.ir.nodes[nd.arg1]
+		if bNd.op == irConstI64 {
+			imm := int64(bNd.imm64)
+			if imm >= 0 && imm <= 4095 {
+				a.SubImm64(d, r0, uint32(imm))
+			} else if imm < 0 && imm >= -4095 {
+				a.AddImm64(d, r0, uint32(-imm))
+			} else {
+				r1 := e.loadGP(nd.arg1, X17)
+				a.Sub64(d, r0, r1)
+			}
+		} else {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Sub64(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI32Mul:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 {
+			switch uint32(bNd.imm64) {
+			case 3:
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, true)
+				e.commitGP(nd, d)
+				return
+			case 5:
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 2, true)
+				e.commitGP(nd, d)
+				return
+			case 9:
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 3, true)
+				e.commitGP(nd, d)
+				return
+			}
+		}
+		r1 := e.loadGP(nd.arg1, X17)
+		a.Mul32(d, r0, r1)
+		e.commitGP(nd, d)
+
+	case irI32Umulh:
+		r0 := e.loadGP(nd.arg0, X1)
+		r1 := e.loadGP(nd.arg1, X17)
+		d := e.destGP(nd, X1)
+		a.Umull(d, r0, r1)
+		a.LsrImm(d, d, 32+nd.sub, false)
+		e.commitGP(nd, d)
+
+	case irI64Umulh:
+		r0 := e.loadGP(nd.arg0, X1)
+		r1 := e.loadGP(nd.arg1, X17)
+		d := e.destGP(nd, X1)
+		a.Umulh(d, r0, r1)
+		e.commitGP(nd, d)
+
+	case irI64Mul:
+		f0 := int(nd.arg0) < len(e.fused) && e.fused[nd.arg0]
+		f1 := int(nd.arg1) < len(e.fused) && e.fused[nd.arg1]
+		if f0 || f1 {
+			m0, m1 := nd.arg0, nd.arg1
+			isSigned := f0 && e.ir.nodes[m0].op == irI64ExtendI32S
+			if f0 {
+				m0 = e.ir.nodes[m0].arg0
+			}
+			if f1 {
+				m1 = e.ir.nodes[m1].arg0
+			}
+			r0 := e.loadGP(m0, X1)
+			r1 := e.loadGP(m1, X17)
+			d := e.destGP(nd, X1)
+			if isSigned {
+				a.Smull(d, r0, r1)
+			} else {
+				a.Umull(d, r0, r1)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI64 {
+			switch bNd.imm64 {
+			case 3:
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, false)
+				e.commitGP(nd, d)
+				return
+			case 5:
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 2, false)
+				e.commitGP(nd, d)
+				return
+			case 9:
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 3, false)
+				e.commitGP(nd, d)
+				return
+			}
+		}
+		r1 := e.loadGP(nd.arg1, X17)
+		a.Mul64(d, r0, r1)
+		e.commitGP(nd, d)
+
+	case irI32DivS, irI32DivU, irI32RemS, irI32RemU,
+		irI64DivS, irI64DivU, irI64RemS, irI64RemU:
+		e.emitDivRem(nd)
+
+	case irI32And:
+		if e.tryEmitFusedALU(nd) {
+			return
+		}
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		bNd := &e.ir.nodes[nd.arg1]
+		if bNd.op != irConstI32 || !a.AndImm32(d, r0, uint32(bNd.imm64)) {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.And32(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI64And:
+		if e.tryEmitFusedALU(nd) {
+			return
+		}
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		bNd := &e.ir.nodes[nd.arg1]
+		if bNd.op != irConstI64 || !a.AndImm64(d, r0, bNd.imm64) {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.And64(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI32Or:
+		if e.tryEmitFusedALU(nd) {
+			return
+		}
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		bNd := &e.ir.nodes[nd.arg1]
+		if bNd.op != irConstI32 || !a.OrrImm32(d, r0, uint32(bNd.imm64)) {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Orr32(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI64Or:
+		if e.tryEmitFusedALU(nd) {
+			return
+		}
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		bNd := &e.ir.nodes[nd.arg1]
+		if bNd.op != irConstI64 || !a.OrrImm64(d, r0, bNd.imm64) {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Orr64(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI32Xor:
+		if e.tryEmitFusedALU(nd) {
+			return
+		}
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		bNd := &e.ir.nodes[nd.arg1]
+		if bNd.op == irConstI32 && uint32(bNd.imm64) == 0xFFFFFFFF {
+			a.OrnReg(d, a64.XZR, r0, true)
+		} else if bNd.op != irConstI32 || !a.EorImm32(d, r0, uint32(bNd.imm64)) {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Eor32(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI64Xor:
+		if e.tryEmitFusedALU(nd) {
+			return
+		}
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		bNd := &e.ir.nodes[nd.arg1]
+		if bNd.op == irConstI64 && bNd.imm64 == ^uint64(0) {
+			a.OrnReg(d, a64.XZR, r0, false)
+		} else if bNd.op != irConstI64 || !a.EorImm64(d, r0, bNd.imm64) {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Eor64(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI32Shl:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 {
+			sh := uint8(bNd.imm64 & 31)
+			if sh == 0 {
+				a.MovReg32(d, r0)
+			} else {
+				a.LslImm(d, r0, sh, true)
+			}
+		} else {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Lslv32(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI64Shl:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI64 {
+			sh := uint8(bNd.imm64 & 63)
+			if sh == 0 {
+				a.MovReg64(d, r0)
+			} else {
+				a.LslImm(d, r0, sh, false)
+			}
+		} else {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Lslv64(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI32ShrS:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 {
+			sh := uint8(bNd.imm64 & 31)
+			if sh == 0 {
+				a.MovReg32(d, r0)
+			} else {
+				a.AsrImm(d, r0, sh, true)
+			}
+		} else {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Asrv32(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI64ShrS:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI64 {
+			sh := uint8(bNd.imm64 & 63)
+			if sh == 0 {
+				a.MovReg64(d, r0)
+			} else {
+				a.AsrImm(d, r0, sh, false)
+			}
+		} else {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Asrv64(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI32ShrU:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 {
+			sh := uint8(bNd.imm64 & 31)
+			if sh == 0 {
+				a.MovReg32(d, r0)
+			} else {
+				a.LsrImm(d, r0, sh, true)
+			}
+		} else {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Lsrv32(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI64ShrU:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI64 {
+			sh := uint8(bNd.imm64 & 63)
+			if sh == 0 {
+				a.MovReg64(d, r0)
+			} else {
+				a.LsrImm(d, r0, sh, false)
+			}
+		} else {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Lsrv64(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI32Rotr:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 {
+			sh := uint8(bNd.imm64 & 31)
+			if sh == 0 {
+				a.MovReg32(d, r0)
+			} else {
+				a.RorImm(d, r0, sh, true)
+			}
+		} else {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Rorv32(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI64Rotr:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI64 {
+			sh := uint8(bNd.imm64 & 63)
+			if sh == 0 {
+				a.MovReg64(d, r0)
+			} else {
+				a.RorImm(d, r0, sh, false)
+			}
+		} else {
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Rorv64(d, r0, r1)
+		}
+		e.commitGP(nd, d)
+
+	case irI32Rotl:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 {
+			sh := uint8((-bNd.imm64) & 31)
+			if sh == 0 {
+				a.MovReg32(d, r0)
+			} else {
+				a.RorImm(d, r0, sh, true)
+			}
+		} else {
+			e.clobberX16()
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Sub32(X16, a64.XZR, r1)
+			a.Rorv32(d, r0, X16)
+		}
+		e.commitGP(nd, d)
+
+	case irI64Rotl:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI64 {
+			sh := uint8((-bNd.imm64) & 63)
+			if sh == 0 {
+				a.MovReg64(d, r0)
+			} else {
+				a.RorImm(d, r0, sh, false)
+			}
+		} else {
+			e.clobberX16()
+			r1 := e.loadGP(nd.arg1, X17)
+			a.Sub64(X16, a64.XZR, r1)
+			a.Rorv64(d, r0, X16)
+		}
+		e.commitGP(nd, d)
+
+	// Float unary
+	case irF32Abs, irF64Abs:
+		f64 := nd.op == irF64Abs
+		r0 := e.loadFP(nd.arg0, 1)
+		d := e.destFP(nd, 1)
+		a.NeonFabs(d, r0, f64)
+		e.commitFP(nd, d)
+	case irF32Neg, irF64Neg:
+		f64 := nd.op == irF64Neg
+		r0 := e.loadFP(nd.arg0, 1)
+		d := e.destFP(nd, 1)
+		a.NeonFneg(d, r0, f64)
+		e.commitFP(nd, d)
+	case irF32Ceil, irF64Ceil:
+		f64 := nd.op == irF64Ceil
+		r0 := e.loadFP(nd.arg0, 1)
+		d := e.destFP(nd, 1)
+		a.Frint(d, r0, f64, 'p')
+		e.commitFP(nd, d)
+	case irF32Floor, irF64Floor:
+		f64 := nd.op == irF64Floor
+		r0 := e.loadFP(nd.arg0, 1)
+		d := e.destFP(nd, 1)
+		a.Frint(d, r0, f64, 'm')
+		e.commitFP(nd, d)
+	case irF32Trunc, irF64Trunc:
+		f64 := nd.op == irF64Trunc
+		r0 := e.loadFP(nd.arg0, 1)
+		d := e.destFP(nd, 1)
+		a.Frint(d, r0, f64, 'z')
+		e.commitFP(nd, d)
+	case irF32Nearest, irF64Nearest:
+		f64 := nd.op == irF64Nearest
+		r0 := e.loadFP(nd.arg0, 1)
+		d := e.destFP(nd, 1)
+		a.Frint(d, r0, f64, 'n')
+		e.commitFP(nd, d)
+	case irF32Sqrt, irF64Sqrt:
+		f64 := nd.op == irF64Sqrt
+		r0 := e.loadFP(nd.arg0, 1)
+		d := e.destFP(nd, 1)
+		a.Fsqrt(d, r0, f64)
+		e.commitFP(nd, d)
+
+	// Float binary
+	case irF32Add, irF64Add:
+		f64 := nd.op == irF64Add
+		r0 := e.loadFP(nd.arg0, 1)
+		r1 := e.loadFP(nd.arg1, 15)
+		d := e.destFP(nd, 1)
+		a.Fadd(d, r0, r1, f64)
+		e.commitFP(nd, d)
+	case irF32Sub, irF64Sub:
+		f64 := nd.op == irF64Sub
+		r0 := e.loadFP(nd.arg0, 1)
+		r1 := e.loadFP(nd.arg1, 15)
+		d := e.destFP(nd, 1)
+		a.Fsub(d, r0, r1, f64)
+		e.commitFP(nd, d)
+	case irF32Mul, irF64Mul:
+		f64 := nd.op == irF64Mul
+		r0 := e.loadFP(nd.arg0, 1)
+		r1 := e.loadFP(nd.arg1, 15)
+		d := e.destFP(nd, 1)
+		a.Fmul(d, r0, r1, f64)
+		e.commitFP(nd, d)
+	case irF32Div, irF64Div:
+		f64 := nd.op == irF64Div
+		r0 := e.loadFP(nd.arg0, 1)
+		r1 := e.loadFP(nd.arg1, 15)
+		d := e.destFP(nd, 1)
+		a.Fdiv(d, r0, r1, f64)
+		e.commitFP(nd, d)
+	case irF32Min, irF32Max, irF64Min, irF64Max:
+		f64 := nd.op == irF64Min || nd.op == irF64Max
+		isMax := nd.op == irF32Max || nd.op == irF64Max
+		r0 := e.loadFP(nd.arg0, 1)
+		r1 := e.loadFP(nd.arg1, 15)
+		d := e.destFP(nd, 1)
+		if isMax {
+			a.Fmax(d, r0, r1, f64)
+		} else {
+			a.Fmin(d, r0, r1, f64)
+		}
+		e.commitFP(nd, d)
+	case irF32Copysign, irF64Copysign:
+		f64 := nd.op == irF64Copysign
+		r0 := e.loadFP(nd.arg0, 1)
+		r1 := e.loadFP(nd.arg1, 15)
+		d := e.destFP(nd, 1)
+		if f64 {
+			e.loadImmFP(31, fSignMask64, true)
+		} else {
+			e.loadImmFP(31, uint64(fSignMask32), false)
+		}
+		a.NeonBsl16b(31, r1, r0)
+		if d != 31 {
+			a.FmovReg(d, 31, f64)
+		}
+		e.commitFP(nd, d)
+
+	// Conversions
+	case irI32WrapI64:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.MovReg32(d, r0)
+		e.commitGP(nd, d)
+	case irI64ExtendI32S:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.Sxtw(d, r0)
+		e.commitGP(nd, d)
+	case irI64ExtendI32U:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.MovReg32(d, r0)
+		e.commitGP(nd, d)
+	case irI32Extend8S:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.Sxtb(d, r0, true)
+		e.commitGP(nd, d)
+	case irI32Extend16S:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.Sxth(d, r0, true)
+		e.commitGP(nd, d)
+	case irI64Extend8S:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.Sxtb(d, r0, false)
+		e.commitGP(nd, d)
+	case irI64Extend16S:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.Sxth(d, r0, false)
+		e.commitGP(nd, d)
+	case irI64Extend32S:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.Sxtw(d, r0)
+		e.commitGP(nd, d)
+
+	case irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+		irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U:
+		e.clobberFlags()
+		dstWide := nd.op >= irI64TruncF32S
+		srcF64 := nd.op == irI32TruncF64S || nd.op == irI32TruncF64U || nd.op == irI64TruncF64S || nd.op == irI64TruncF64U
+		signed := nd.op == irI32TruncF32S || nd.op == irI32TruncF64S || nd.op == irI64TruncF32S || nd.op == irI64TruncF64S
+		x := e.loadFP(nd.arg0, 1)
+		minBits, maxBits := truncLimitBits(signed, srcF64, dstWide)
+		if signed {
+			// Fast path: FCVTZS first, then 2 flag checks (CMN #1 + TST #0x7F..FF).
+			// Eliminates 2 FP constant loads, 2 FMOVs, and 2 FCMPs on the hot path!
+			d := e.destGP(nd, X1)
+			a.Fcvtzs(d, x, srcF64, dstWide)
+			if dstWide {
+				a.CmnImm64(d, 1)
+			} else {
+				a.CmnImm32(d, 1)
+			}
+			checkMax := srcF64 && !dstWide // 0x7FFFFFFF is representable in f64
+			brMax := -1
+			if checkMax {
+				brMax = a.Bcond(a64.CondVS)
+			} else {
+				e.f.trapIf(a64.CondVS, trapTruncOverflow)
+			}
+			if dstWide {
+				a.TstImm64(d, 0x7FFFFFFFFFFFFFFF)
+			} else {
+				a.TstImm32(d, 0x7FFFFFFF)
+			}
+			brZeroOrMin := a.Bcond(a64.CondEQ)
+			resumeOff := a.Len()
+			e.truncStubs = append(e.truncStubs, irTruncStub{
+				br1: brZeroOrMin, br2: brMax, resumeOff: resumeOff,
+				xReg: x, srcF64: srcF64, checkMax: checkMax,
+				minBits: minBits, maxBits: maxBits,
+			})
+			e.commitGP(nd, d)
+			return
+		}
+		e.loadImmFP(31, minBits, srcF64)
+		a.Fcmp(x, 31, srcF64)
+		e.f.trapIf(a64.CondLE, trapTruncOverflow)
+		e.loadImmFP(31, maxBits, srcF64)
+		a.Fcmp(x, 31, srcF64)
+		e.f.trapIf(a64.CondGE, trapTruncOverflow)
+		d := e.destGP(nd, X1)
+		a.Fcvtzu(d, x, srcF64, dstWide)
+		e.commitGP(nd, d)
+
+	case irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+		irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U:
+		dstWide := nd.op >= irI64TruncSatF32S
+		srcF64 := nd.op == irI32TruncSatF64S || nd.op == irI32TruncSatF64U || nd.op == irI64TruncSatF64S || nd.op == irI64TruncSatF64U
+		signed := nd.op == irI32TruncSatF32S || nd.op == irI32TruncSatF64S || nd.op == irI64TruncSatF32S || nd.op == irI64TruncSatF64S
+		x := e.loadFP(nd.arg0, 1)
+		d := e.destGP(nd, X1)
+		if signed {
+			a.Fcvtzs(d, x, srcF64, dstWide)
+		} else {
+			a.Fcvtzu(d, x, srcF64, dstWide)
+		}
+		e.commitGP(nd, d)
+
+	case irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
+		irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U:
+		dstF64 := nd.op >= irF64ConvertI32S
+		srcWide := nd.op == irF32ConvertI64S || nd.op == irF32ConvertI64U || nd.op == irF64ConvertI64S || nd.op == irF64ConvertI64U
+		signed := nd.op == irF32ConvertI32S || nd.op == irF32ConvertI64S || nd.op == irF64ConvertI32S || nd.op == irF64ConvertI64S
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destFP(nd, 1)
+		if signed {
+			a.Scvtf(d, r0, dstF64, srcWide)
+		} else {
+			a.Ucvtf(d, r0, dstF64, srcWide)
+		}
+		e.commitFP(nd, d)
+
+	case irF32DemoteF64:
+		r0 := e.loadFP(nd.arg0, 1)
+		d := e.destFP(nd, 1)
+		a.FcvtD2S(d, r0)
+		e.commitFP(nd, d)
+	case irF64PromoteF32:
+		r0 := e.loadFP(nd.arg0, 1)
+		d := e.destFP(nd, 1)
+		a.FcvtS2D(d, r0)
+		e.commitFP(nd, d)
+	case irI32ReinterpretF32:
+		r0 := e.loadFP(nd.arg0, 1)
+		d := e.destGP(nd, X1)
+		a.FmovToGpr(d, r0, false)
+		e.commitGP(nd, d)
+	case irI64ReinterpretF64:
+		r0 := e.loadFP(nd.arg0, 1)
+		d := e.destGP(nd, X1)
+		a.FmovToGpr(d, r0, true)
+		e.commitGP(nd, d)
+	case irF32ReinterpretI32:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destFP(nd, 1)
+		a.FmovFromGpr(d, r0, false)
+		e.commitFP(nd, d)
+	case irF64ReinterpretI64:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destFP(nd, 1)
+		a.FmovFromGpr(d, r0, true)
+		e.commitFP(nd, d)
+
+	case irSelect:
+		cc := a64.CondNE
+		if e.fused[nd.arg2] {
+			cc = e.emitCompareToFlags(nd.arg2)
+		} else if e.flagsBoolValid && e.flagsBoolNode == nd.arg2 {
+			cc = e.flagsBoolCond
+		} else {
+			rC := e.loadGP(nd.arg2, X16)
+			if rC == X16 {
+				e.clobberX16()
+			}
+			e.emitCmpImmCached(rC, 0, false, false)
+		}
+		if nd.typ.isFloat() {
+			rT := e.loadFP(nd.arg0, 1)
+			rF := e.loadFP(nd.arg1, 15)
+			d := e.destFP(nd, 1)
+			a.Fcsel(d, rT, rF, cc, nd.typ == mtF64)
+			e.commitFP(nd, d)
+		} else {
+			tNd := &e.ir.nodes[nd.arg0]
+			fNd := &e.ir.nodes[nd.arg1]
+			if tNd.op.isConst() && fNd.op.isConst() &&
+				((tNd.imm64 == 1 && fNd.imm64 == 0) || (tNd.imm64 == 0 && fNd.imm64 == 1)) {
+				csetCC := cc
+				if tNd.imm64 == 0 {
+					csetCC = cc ^ 1
+				}
+				d := e.destGP(nd, X1)
+				if nd.typ == mtI64 {
+					a.Cset64(d, csetCC)
+				} else {
+					a.Cset32(d, csetCC)
+				}
+				e.commitGP(nd, d)
+				return
+			}
+			loadSelGP := func(valID uint16, scratch Reg) Reg {
+				vn := &e.ir.nodes[valID]
+				if vn.op.isConst() && vn.imm64 == 0 {
+					return a64.XZR
+				}
+				return e.loadGP(valID, scratch)
+			}
+			rT := loadSelGP(nd.arg0, X1)
+			rF := loadSelGP(nd.arg1, X17)
+			d := e.destGP(nd, X1)
+			if nd.typ == mtI64 {
+				a.Csel64(d, rT, rF, cc)
+			} else {
+				a.Csel32(d, rT, rF, cc)
+			}
+			e.commitGP(nd, d)
+		}
+
+	case irGlobalGet:
+		if mr, ok := e.modGlobalReg[nd.imm32]; ok {
+			if nd.typ.isFloat() {
+				d := e.destFP(nd, 1)
+				a.FmovFromGpr(d, mr, nd.typ == mtF64)
+				e.commitFP(nd, d)
+			} else {
+				d := e.destGP(nd, X1)
+				if d != mr {
+					if nd.typ == mtI64 {
+						a.MovReg64(d, mr)
+					} else {
+						a.MovReg32(d, mr)
+					}
+				}
+				e.commitGP(nd, d)
+			}
+			return
+		}
+		if !e.x16GlobalValid || e.x16GlobalIdx != nd.imm32 {
+			e.clobberX16()
+			e.f.ld64(X16, linMemReg, -int32(abi.GlobalsPtrOffset))
+			e.f.ld64(X16, X16, int32(nd.imm32*8))
+			e.x16GlobalValid = true
+			e.x16GlobalIdx = nd.imm32
+		}
+		if nd.typ.isFloat() {
+			d := e.destFP(nd, 1)
+			a.FLoadDisp(d, X16, 0, nd.typ == mtF64)
+			e.commitFP(nd, d)
+		} else {
+			d := e.destGP(nd, X1)
+			if nd.typ == mtI64 {
+				e.f.ld64(d, X16, 0)
+			} else {
+				e.f.ld32(d, X16, 0)
+			}
+			e.commitGP(nd, d)
+		}
+
+	case irGlobalSet:
+		if mr, ok := e.modGlobalReg[nd.imm32]; ok {
+			vNd := &e.ir.nodes[nd.arg0]
+			if vNd.typ.isFloat() {
+				r := e.loadFP(nd.arg0, 1)
+				a.FmovToGpr(mr, r, vNd.typ == mtF64)
+			} else {
+				r := e.loadGP(nd.arg0, X1)
+				if vNd.typ == mtI64 {
+					a.MovReg64(mr, r)
+				} else {
+					a.MovReg32(mr, r)
+				}
+			}
+			return
+		}
+		vNd := &e.ir.nodes[nd.arg0]
+		if vNd.typ.isFloat() {
+			if !e.x16GlobalValid || e.x16GlobalIdx != nd.imm32 {
+				e.clobberX16()
+				e.f.ld64(X16, linMemReg, -int32(abi.GlobalsPtrOffset))
+				e.f.ld64(X16, X16, int32(nd.imm32*8))
+				e.x16GlobalValid = true
+				e.x16GlobalIdx = nd.imm32
+			}
+			if vNd.op.isConst() && vNd.imm64 == 0 {
+				if vNd.typ == mtF64 {
+					e.f.st64(X16, 0, a64.XZR)
+				} else {
+					e.f.st32(X16, 0, a64.XZR)
+				}
+			} else {
+				r := e.loadFP(nd.arg0, 1)
+				a.FStoreDisp(X16, 0, r, vNd.typ == mtF64)
+			}
+		} else {
+			var r Reg
+			if vNd.op.isConst() && vNd.imm64 == 0 {
+				r = a64.XZR
+			} else {
+				r = e.loadGP(nd.arg0, X1)
+			}
+			if !e.x16GlobalValid || e.x16GlobalIdx != nd.imm32 {
+				e.clobberX16()
+				e.f.ld64(X16, linMemReg, -int32(abi.GlobalsPtrOffset))
+				e.f.ld64(X16, X16, int32(nd.imm32*8))
+				e.x16GlobalValid = true
+				e.x16GlobalIdx = nd.imm32
+			}
+			if vNd.typ == mtI64 {
+				e.f.st64(X16, 0, r)
+			} else {
+				e.f.st32(X16, 0, r)
+			}
+		}
+
+	case irMemSize:
+		d := e.destGP(nd, X1)
+		e.f.ld32(d, linMemReg, -int32(bdCurPages))
+		e.commitGP(nd, d)
+
+	case irMemGrow:
+		e.clobberX16()
+		e.clobberFlags()
+		rDelta := e.loadGP(nd.arg0, X0)
+		e.clobberScratchGP()
+		e.f.ld32(X1, linMemReg, -int32(bdCurPages))
+		zeroDelta := a.Cbz32(rDelta)
+		a.Adds32(X16, X1, rDelta)
+		failOverflow := a.Bcond(a64.CondCS)
+		e.f.ld32(X17, linMemReg, -int32(bdMaxPages))
+		a.CmpReg32(X16, X17)
+		failMax := a.Bcond(a64.CondHI)
+		e.f.ld64(X17, linMemReg, -int32(offMemoryDirPtr))
+		noPolicyDir := a.Cbz64(X17)
+		e.f.ld32(X17, X17, abi.MemoryDirPolicyMaxPagesOffset)
+		noPolicy := a.Cbz32(X17)
+		a.CmpReg32(X16, X17)
+		failPolicy := a.Bcond(a64.CondHI)
+		policyDone := a.Len()
+		e.f.patchBranch19(noPolicyDir, policyDone)
+		e.f.patchBranch19(noPolicy, policyDone)
+		e.f.st32(linMemReg, -int32(bdCurPages), X16)
+		a.LslImm64(X16, X16, wasmPageLog)
+		a.SubImm64(X17, linMemReg, uint32(bdCurBytes))
+		a.Store64(X16, X17, 0)
+		e.f.st32(linMemReg, -8, X16)
+		if e.f.memSizeReg != regNone {
+			a.MovReg64(e.f.memSizeReg, X16)
+		}
+		done := a.Branch()
+		failOff := a.Len()
+		e.f.patchBranch19(failOverflow, failOff)
+		e.f.patchBranch19(failMax, failOff)
+		e.f.patchBranch19(failPolicy, failOff)
+		a.MovImm32(X1, -1)
+		endOff := a.Len()
+		e.f.patchBranch19(zeroDelta, endOff)
+		e.f.patchBranch26(done, endOff)
+		d := e.destGP(nd, X1)
+		if d != X1 {
+			a.MovReg32(d, X1)
+		}
+		e.commitGP(nd, d)
+
+	case irLoad:
+		e.emitLoad(nd)
+
+	case irStore:
+		e.emitStore(nd)
+
+	case irMemCopy:
+		e.emitMemCopy(nd)
+
+	case irMemFill:
+		e.emitMemFill(nd)
+
+	case irCall:
+		e.emitCall(nid, nd)
+
+	case irCallIndirect:
+		e.emitCallIndirect(nid, nd)
+
+	case irUnreachable:
+		e.f.trapAlways(trapUnreachable)
+	}
+}
+
+func (e *irEmitter) emitMemCopy(nd *irNode) {
+	e.clobberX16()
+	e.clobberFlags()
+	e.clobberScratchGP()
+	e.clobberScratchFP()
+	defer e.clobberScratchGP()
+	defer e.clobberScratchFP()
+	a := e.f.a
+	rDst := e.loadGP(nd.arg0, X0)
+	a.MovReg32(X0, rDst)
+	rSrc := e.loadGP(nd.arg1, X1)
+	a.MovReg32(X1, rSrc)
+
+	// Fast path: small constant length (<= 64B) unrolled straight-line with
+	// load-all-before-store-all overlap safety and zero loop branches.
+	if cntNd := &e.ir.nodes[nd.arg2]; cntNd.op == irConstI32 {
+		n := uint32(cntNd.imm64)
+		if n <= 64 {
+			e.f.ld64(X17, linMemReg, -int32(bdCurBytes))
+			if n > 0 {
+				a.SubsImm64(X17, X17, n)
+				e.f.trapIf(condB, trapMemOOB)
+			}
+			e.f.cmpRR(X0, X17, true)
+			e.f.trapIf(condA, trapMemOOB)
+			e.f.cmpRR(X1, X17, true)
+			e.f.trapIf(condA, trapMemOOB)
+			if n == 0 {
+				return
+			}
+			a.Add64(X0, X0, linMemReg)
+			a.Add64(X1, X1, linMemReg)
+			ni := int32(n)
+			switch {
+			case n == 1:
+				a.Ldrb(X17, X1, 0)
+				a.Strb(X17, X0, 0)
+			case n == 2:
+				a.Ldrh(X17, X1, 0)
+				a.Strh(X17, X0, 0)
+			case n == 3:
+				a.Ldrh(X16, X1, 0)
+				a.Ldrb(X17, X1, 2)
+				a.Strh(X16, X0, 0)
+				a.Strb(X17, X0, 2)
+			case n == 4:
+				a.Load32(X17, X1, 0)
+				a.Store32(X17, X0, 0)
+			case n < 8:
+				a.Ldur32(X16, X1, 0)
+				a.Ldur32(X17, X1, ni-4)
+				a.Stur32(X16, X0, 0)
+				a.Stur32(X17, X0, ni-4)
+			case n == 8:
+				a.Load64(X17, X1, 0)
+				a.Store64(X17, X0, 0)
+			case n < 16:
+				a.Ldur64(X16, X1, 0)
+				a.Ldur64(X17, X1, ni-8)
+				a.Stur64(X16, X0, 0)
+				a.Stur64(X17, X0, ni-8)
+			case n == 16:
+				a.LdrQ(0, X1, 0)
+				a.StrQ(X0, 0, 0)
+			case n < 32:
+				a.LdrQ(0, X1, 0)
+				a.LdrQ(1, X1, ni-16)
+				a.StrQ(X0, 0, 0)
+				a.StrQ(X0, ni-16, 1)
+			case n == 32:
+				a.LdpQ(0, 1, X1, 0)
+				a.StpQ(0, 1, X0, 0)
+			case n <= 48:
+				a.LdpQ(0, 1, X1, 0)
+				a.LdrQ(31, X1, ni-16)
+				a.StpQ(0, 1, X0, 0)
+				a.StrQ(X0, ni-16, 31)
+			default: // 49..64
+				a.LdpQ(0, 1, X1, 0)
+				a.LdrQ(31, X1, 32)
+				a.Ldur64(X16, X1, ni-16)
+				a.Ldur64(X17, X1, ni-8)
+				a.StpQ(0, 1, X0, 0)
+				a.StrQ(X0, 32, 31)
+				a.Stur64(X16, X0, ni-16)
+				a.Stur64(X17, X0, ni-8)
+			}
+			return
+		}
+	}
+
+	rCnt := e.loadGP(nd.arg2, X16)
+	a.MovReg32(X16, rCnt)
+
+	// Exact Wasm 3.0 bounds check (including count == 0):
+	// memBytes - count >= 0 && dst <= memBytes - count && src <= memBytes - count.
+	e.f.ld64(X17, linMemReg, -int32(bdCurBytes))
+	a.Subs64(X17, X17, X16)
+	e.f.trapIf(condB, trapMemOOB)
+	e.f.cmpRR(X0, X17, true)
+	e.f.trapIf(condA, trapMemOOB)
+	e.f.cmpRR(X1, X17, true)
+	e.f.trapIf(condA, trapMemOOB)
+
+	doneZero := a.Cbz64(X16)
+	a.Sub64(X17, X0, X1)
+	doneSame := a.Cbz64(X17)
+	a.Add64(X0, X0, linMemReg)
+	a.Add64(X1, X1, linMemReg)
+	e.f.cmpRR(X17, X16, true) // (uint64)(dst - src) < count iff src < dst < src+count
+	bwdBr := a.Bcond(condB)
+
+	// Forward copy: 32B Q-pair loop, 8B loop, 1B tail.
+	fwd32 := a.Len()
+	a.CmpImm64(X16, 32)
+	fwd32Done := a.Bcond(condB)
+	a.LdpQ(0, 1, X1, 0)
+	a.StpQ(0, 1, X0, 0)
+	a.AddImm64(X1, X1, 32)
+	a.AddImm64(X0, X0, 32)
+	a.SubImm64(X16, X16, 32)
+	e.f.patchBranch26(a.Branch(), fwd32)
+	e.f.patchBranch19(fwd32Done, a.Len())
+
+	fwd8 := a.Len()
+	a.CmpImm64(X16, 8)
+	fwd8Done := a.Bcond(condB)
+	a.Load64(X17, X1, 0)
+	a.Store64(X17, X0, 0)
+	a.AddImm64(X1, X1, 8)
+	a.AddImm64(X0, X0, 8)
+	a.SubImm64(X16, X16, 8)
+	e.f.patchBranch26(a.Branch(), fwd8)
+	e.f.patchBranch19(fwd8Done, a.Len())
+
+	fwdDone := a.Cbz64(X16)
+	fwd1 := a.Len()
+	a.Ldrb(X17, X1, 0)
+	a.Strb(X17, X0, 0)
+	a.AddImm64(X1, X1, 1)
+	a.AddImm64(X0, X0, 1)
+	a.SubImm64(X16, X16, 1)
+	e.f.patchBranch19(a.Cbnz64(X16), fwd1)
+	fwdEnd := a.Branch()
+
+	// Backward copy (src < dst < src + count): 8B loop, 1B tail.
+	e.f.patchBranch19(bwdBr, a.Len())
+	a.Add64(X0, X0, X16)
+	a.Add64(X1, X1, X16)
+	bwd8 := a.Len()
+	a.CmpImm64(X16, 8)
+	bwd8Done := a.Bcond(condB)
+	a.SubImm64(X1, X1, 8)
+	a.SubImm64(X0, X0, 8)
+	a.Load64(X17, X1, 0)
+	a.Store64(X17, X0, 0)
+	a.SubImm64(X16, X16, 8)
+	e.f.patchBranch26(a.Branch(), bwd8)
+	e.f.patchBranch19(bwd8Done, a.Len())
+
+	bwdDone := a.Cbz64(X16)
+	bwd1 := a.Len()
+	a.SubImm64(X1, X1, 1)
+	a.SubImm64(X0, X0, 1)
+	a.Ldrb(X17, X1, 0)
+	a.Strb(X17, X0, 0)
+	a.SubImm64(X16, X16, 1)
+	e.f.patchBranch19(a.Cbnz64(X16), bwd1)
+
+	endPC := a.Len()
+	e.f.patchBranch19(doneZero, endPC)
+	e.f.patchBranch19(doneSame, endPC)
+	e.f.patchBranch19(fwdDone, endPC)
+	e.f.patchBranch26(fwdEnd, endPC)
+	e.f.patchBranch19(bwdDone, endPC)
+}
+
+func (e *irEmitter) emitMemFill(nd *irNode) {
+	e.clobberX16()
+	e.clobberFlags()
+	e.clobberScratchGP()
+	defer e.clobberScratchGP()
+	a := e.f.a
+	rDst := e.loadGP(nd.arg0, X0)
+	a.MovReg32(X0, rDst)
+
+	valNd := &e.ir.nodes[nd.arg1]
+	isConstVal := valNd.op == irConstI32
+	var constByte uint8
+	if isConstVal {
+		constByte = uint8(valNd.imm64)
+	}
+	prepFillReg := func() Reg {
+		if isConstVal {
+			if constByte == 0 {
+				return a64.XZR
+			}
+			a.MovImm64(X1, uint64(constByte)*0x0101010101010101)
+			return X1
+		}
+		rVal := e.loadGP(nd.arg1, X1)
+		a.AndImm32(X1, rVal, 0xFF)
+		a.MovImm64(X17, 0x0101010101010101)
+		a.Mul64(X1, X1, X17)
+		return X1
+	}
+
+	// Fast path: small constant length (<= 64B) unrolled straight-line.
+	if cntNd := &e.ir.nodes[nd.arg2]; cntNd.op == irConstI32 {
+		n := uint32(cntNd.imm64)
+		if n <= 64 {
+			e.f.ld64(X17, linMemReg, -int32(bdCurBytes))
+			if n > 0 {
+				a.SubsImm64(X17, X17, n)
+				e.f.trapIf(condB, trapMemOOB)
+			}
+			e.f.cmpRR(X0, X17, true)
+			e.f.trapIf(condA, trapMemOOB)
+			if n == 0 {
+				return
+			}
+			fillReg := prepFillReg()
+			a.Add64(X0, X0, linMemReg)
+			ni := int32(n)
+			switch {
+			case n == 1:
+				a.Strb(fillReg, X0, 0)
+			case n == 2:
+				a.Strh(fillReg, X0, 0)
+			case n == 3:
+				a.Strh(fillReg, X0, 0)
+				a.Strb(fillReg, X0, 2)
+			case n == 4:
+				a.Store32(fillReg, X0, 0)
+			case n < 8:
+				a.Stur32(fillReg, X0, 0)
+				a.Stur32(fillReg, X0, ni-4)
+			case n == 8:
+				a.Store64(fillReg, X0, 0)
+			case n < 16:
+				a.Stur64(fillReg, X0, 0)
+				a.Stur64(fillReg, X0, ni-8)
+			default: // 16..64
+				off := int32(0)
+				for ; off+16 <= ni; off += 16 {
+					a.StpOffset(fillReg, fillReg, X0, off)
+				}
+				rem := ni - off
+				if rem > 8 {
+					a.Stur64(fillReg, X0, ni-16)
+					a.Stur64(fillReg, X0, ni-8)
+				} else if rem > 0 {
+					a.Stur64(fillReg, X0, ni-8)
+				}
+			}
+			return
+		}
+	}
+
+	rCnt := e.loadGP(nd.arg2, X16)
+	a.MovReg32(X16, rCnt)
+
+	// Exact Wasm 3.0 bounds check (including count == 0).
+	e.f.ld64(X17, linMemReg, -int32(bdCurBytes))
+	a.Subs64(X17, X17, X16)
+	e.f.trapIf(condB, trapMemOOB)
+	e.f.cmpRR(X0, X17, true)
+	e.f.trapIf(condA, trapMemOOB)
+
+	doneZero := a.Cbz64(X16)
+	fillReg := prepFillReg()
+	a.Add64(X0, X0, linMemReg)
+
+	// 16B STP loop (keeps integer-only functions free of FP clobbers).
+	fill16 := a.Len()
+	a.CmpImm64(X16, 16)
+	fill16Done := a.Bcond(condB)
+	a.StpOffset(fillReg, fillReg, X0, 0)
+	a.AddImm64(X0, X0, 16)
+	a.SubImm64(X16, X16, 16)
+	e.f.patchBranch26(a.Branch(), fill16)
+	e.f.patchBranch19(fill16Done, a.Len())
+
+	// 8B tail.
+	a.CmpImm64(X16, 8)
+	fill8Done := a.Bcond(condB)
+	a.Store64(fillReg, X0, 0)
+	a.AddImm64(X0, X0, 8)
+	a.SubImm64(X16, X16, 8)
+	e.f.patchBranch19(fill8Done, a.Len())
+
+	// 1B tail.
+	fillDone := a.Cbz64(X16)
+	fill1 := a.Len()
+	a.Strb(fillReg, X0, 0)
+	a.AddImm64(X0, X0, 1)
+	a.SubImm64(X16, X16, 1)
+	e.f.patchBranch19(a.Cbnz64(X16), fill1)
+
+	endPC := a.Len()
+	e.f.patchBranch19(doneZero, endPC)
+	e.f.patchBranch19(fillDone, endPC)
+}
+
+func (e *irEmitter) emitDivRem(nd *irNode) {
+	e.clobberX16()
+	e.clobberFlags()
+	e.clobberGP(X17)
+	a := e.f.a
+	w := nd.typ == mtI64
+	signed := nd.op == irI32DivS || nd.op == irI32RemS || nd.op == irI64DivS || nd.op == irI64RemS
+	wantRem := nd.op == irI32RemS || nd.op == irI32RemU || nd.op == irI64RemS || nd.op == irI64RemU
+
+	// Strength-reduce division/remainder by non-zero constant using MagicU / MagicS!
+	if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 && !w {
+		c32 := uint32(bNd.imm64)
+		sc32 := int32(c32)
+		if !signed && c32 >= 2 {
+			dividend := e.loadGP(nd.arg0, X1)
+			d := e.destGP(nd, X1)
+			if magic, shift, add := railcore.MagicU(uint64(c32), 32); !add && shift < 32 {
+				// Compact 32-bit magic via UMULL + LSR (4 insns instead of 7!).
+				a.MovImm32(X17, int32(magic))
+				a.Umull(X16, dividend, X17)
+				if wantRem {
+					a.LsrImm(X16, X16, uint8(32+shift), false)
+					a.MovImm32(X17, sc32)
+					a.Msub32(d, X16, X17, dividend)
+				} else {
+					a.LsrImm(d, X16, uint8(32+shift), false)
+				}
+				e.commitGP(nd, d)
+				return
+			}
+			// Exact 64-bit wide magic fallback when 32-bit magic requires add-overflow handling:
+			// UMULH(uint64(n), (^uint64(0)/d)+1) == floor(n / d).
+			wideMagic := (^uint64(0) / uint64(c32)) + 1
+			a.MovReg32(X16, dividend)
+			a.MovImm64(X17, wideMagic)
+			a.Umulh(X16, X16, X17)
+			if wantRem {
+				a.MovImm32(X17, sc32)
+				a.Msub32(d, X16, X17, dividend)
+			} else {
+				a.MovReg32(d, X16)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+		if signed && (sc32 >= 2 || (sc32 <= -2 && sc32 != -2147483648)) {
+			dividend := e.loadGP(nd.arg0, X1)
+			d := e.destGP(nd, X1)
+			neg := sc32 < 0
+			ad := uint64(sc32)
+			if neg {
+				ad = uint64(-int64(sc32))
+			}
+			magic, shift, addN := railcore.MagicS(ad, 32)
+			a.MovImm64(X17, uint64(magic))
+			a.Smull(X16, dividend, X17)
+			a.AsrImm(X16, X16, 32, false)
+			if addN {
+				a.Add32(X16, X16, dividend)
+			}
+			if shift > 0 {
+				a.AsrImm(X16, X16, uint8(shift), true)
+			}
+			a.AddShiftedReg(X16, X16, X16, a64.RegShiftLSR, 31, true)
+			if neg {
+				a.Sub32(X16, a64.XZR, X16)
+			}
+			if wantRem {
+				a.MovImm32(X17, sc32)
+				a.Msub32(d, X16, X17, dividend)
+			} else {
+				a.MovReg32(d, X16)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+	} else if bNd.op == irConstI64 && w && signed {
+		sc64 := int64(bNd.imm64)
+		if sc64 >= 2 || (sc64 <= -2 && sc64 != -1<<63) {
+			dividend := e.loadGP(nd.arg0, X1)
+			d := e.destGP(nd, X1)
+			neg := sc64 < 0
+			ad := uint64(sc64)
+			if neg {
+				ad = uint64(-sc64)
+			}
+			magic, shift, addN := railcore.MagicS(ad, 64)
+			a.MovImm64(X17, uint64(magic))
+			a.Smulh(X16, dividend, X17)
+			if addN {
+				a.Add64(X16, X16, dividend)
+			}
+			if shift > 0 {
+				a.AsrImm(X16, X16, uint8(shift), false)
+			}
+			a.AddShiftedReg(X16, X16, X16, a64.RegShiftLSR, 63, false)
+			if neg {
+				a.Sub64(X16, a64.XZR, X16)
+			}
+			if wantRem {
+				a.MovImm64(X17, uint64(sc64))
+				a.Msub64(d, X16, X17, dividend)
+			} else {
+				a.MovReg64(d, X16)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+	} else if bNd.op == irConstI64 && w && !signed && bNd.imm64 >= 2 {
+		magic, shift, add := railcore.MagicU(bNd.imm64, 64)
+		if shift < 64 {
+			dividend := e.loadGP(nd.arg0, X1)
+			d := e.destGP(nd, X1)
+			a.MovImm64(X17, magic)
+			a.Umulh(X16, dividend, X17)
+			if add {
+				a.Sub64(X17, dividend, X16)
+				a.AddShiftedReg(X16, X16, X17, a64.RegShiftLSR, 1, false)
+			}
+			if shift > 0 {
+				a.LsrImm(X16, X16, uint8(shift), false)
+			}
+			if wantRem {
+				a.MovImm64(X17, bNd.imm64)
+				a.Msub64(d, X16, X17, dividend)
+			} else {
+				a.MovReg64(d, X16)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+	}
+
+	dividend := e.loadGP(nd.arg0, X1)
+	divisor := e.loadGP(nd.arg1, X16)
+	d := e.destGP(nd, X1)
+	e.clobberGP(X17)
+	// ARM64 SDIV/UDIV/MSUB read all sources before writing dst, so writing
+	// directly to d is safe even when d == dividend || d == divisor.
+	out := d
+
+	e.f.trapIfZero(divisor, w, true, trapDivZero)
+	switch {
+	case signed && !wantRem:
+		e.f.cmpImmS(divisor, -1, w)
+		noOvf := a.Bcond(a64.CondNE)
+		e.f.cmpIntMin(dividend, w)
+		e.f.trapIf(a64.CondEQ, trapDivOverflow)
+		e.f.patchBranch19(noOvf, a.Len())
+		if w {
+			a.Sdiv64(out, dividend, divisor)
+		} else {
+			a.Sdiv32(out, dividend, divisor)
+		}
+	case signed:
+		e.f.cmpImmS(divisor, -1, w)
+		notM1 := a.Bcond(a64.CondNE)
+		a.MovImm64(out, 0)
+		done := a.Branch()
+		e.f.patchBranch19(notM1, a.Len())
+		if w {
+			a.Sdiv64(X17, dividend, divisor)
+			a.Msub64(out, X17, divisor, dividend)
+		} else {
+			a.Sdiv32(X17, dividend, divisor)
+			a.Msub32(out, X17, divisor, dividend)
+		}
+		e.f.patchBranch26(done, a.Len())
+	case !wantRem:
+		if w {
+			a.Udiv64(out, dividend, divisor)
+		} else {
+			a.Udiv32(out, dividend, divisor)
+		}
+	default:
+		if w {
+			a.Udiv64(X17, dividend, divisor)
+			a.Msub64(out, X17, divisor, dividend)
+		} else {
+			a.Udiv32(X17, dividend, divisor)
+			a.Msub32(out, X17, divisor, dividend)
+		}
+	}
+	if out != d {
+		if w {
+			a.MovReg64(d, out)
+		} else {
+			a.MovReg32(d, out)
+		}
+	}
+	e.commitGP(nd, d)
+}
+
+func irMemSizeBytes(sub uint8) int {
+	switch sub {
+	case irMemI8S, irMemI8U:
+		return 1
+	case irMemI16S, irMemI16U:
+		return 2
+	case irMemI32, irMemF32, irMemI32S, irMemI32U:
+		return 4
+	default:
+		return 8
+	}
+}
+
+func irMemSignedWide(sub uint8) (signed, wide bool) {
+	switch sub {
+	case irMemI8S, irMemI16S:
+		return true, false
+	case irMemI32S:
+		return true, true
+	case irMemI64:
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// irArm64OffEncodable reports whether offset can be encoded in a single ARM64
+// load/store instruction off a host base register (scaled unsigned 12-bit imm,
+// or unscaled signed 9-bit LDUR/STUR for unaligned 32/64-bit integer accesses).
+func irArm64OffEncodable(sub uint8, off uint32) bool {
+	s := sub &^ irMemFlagMask
+	sz := uint32(irMemSizeBytes(s))
+	if off%sz == 0 && off/sz <= 4095 {
+		return true
+	}
+	if (s == irMemI32 || s == irMemI32U || s == irMemI64) && off <= 255 {
+		return true
+	}
+	return false
+}
+
+// emitMemBase computes the host address in X16 (with optional returned disp) and
+// emits explicit bounds check when !guardMode.
+func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int, sub uint8) (base Reg, disp int32, useIdx bool, idxReg Reg) {
+	a := e.f.a
+	aNd := &e.ir.nodes[addrVal]
+	if !e.f.guardMode {
+		e.clobberX16()
+		e.clobberFlags()
+		// Explicit 64-bit bounds check: (uint64(uint32(addr)) + offset + size) > memSizeReg
+		if aNd.op == irConstI32 {
+			ea := uint64(uint32(aNd.imm64)) + uint64(offset)
+			a.MovImm64(X16, ea)
+		} else {
+			rA := e.loadGP(addrVal, X1)
+			a.MovReg32(X16, rA)
+			if offset != 0 {
+				if offset <= 4095 {
+					a.AddImm64(X16, X16, offset)
+				} else {
+					e.clobberGP(X17)
+					a.MovImm64(X17, uint64(offset))
+					a.Add64(X16, X16, X17)
+				}
+			}
+		}
+		e.clobberGP(X17)
+		a.AddImm64(X17, X16, uint32(size))
+		if e.f.memSizeReg != regNone {
+			a.CmpReg64(X17, e.f.memSizeReg)
+		} else {
+			e.clobberGP(X1)
+			e.f.ld64(X1, linMemReg, -int32(bdCurBytes))
+			a.CmpReg64(X17, X1)
+		}
+		e.f.trapIf(a64.CondHI, trapMemOOB)
+		a.Add64(X16, linMemReg, X16)
+		return X16, 0, false, regNone
+	}
+
+	// Guard-page mode: zero explicit bounds check!
+	if aNd.op == irConstI32 {
+		ea := uint64(uint32(aNd.imm64)) + uint64(offset)
+		if ea%uint64(size) == 0 && ea/uint64(size) <= 4095 {
+			return linMemReg, int32(ea), false, regNone
+		}
+		if ea < (1 << 24) {
+			page := ea &^ 0xFFF
+			rem := uint32(ea & 0xFFF)
+			if irArm64OffEncodable(sub, rem) {
+				if !e.x16PageValid || e.x16Page != page {
+					e.clobberX16()
+					a.AddImm64LSL12(X16, linMemReg, uint32(page))
+					e.x16PageValid = true
+					e.x16Page = page
+				}
+				return X16, int32(rem), false, regNone
+			}
+		}
+		e.clobberX16()
+		a.MovImm64(X16, ea)
+		a.Add64(X16, linMemReg, X16)
+		return X16, 0, false, regNone
+	}
+
+	// Fast path: reuse X16 if it already holds X26 + UXTW(addrVal) + x16BasePage
+	// from a prior load/store in this block — even if addrVal is spilled!
+	if e.x16BaseVal == addrVal && offset >= e.x16BasePage {
+		rem := offset - e.x16BasePage
+		if irArm64OffEncodable(sub, rem) || (rem == 0 && aNd.physReg == regNone) {
+			return X16, int32(rem), false, regNone
+		}
+	}
+
+	rA := e.loadGP(addrVal, X1)
+	if offset == 0 {
+		return linMemReg, 0, true, rA
+	}
+	if irArm64OffEncodable(sub, offset) {
+		e.clobberX16()
+		a.AddExtUXTW(X16, linMemReg, rA)
+		e.x16BaseVal = addrVal
+		e.x16BaseReg = regNone
+		e.x16BasePage = 0
+		return X16, int32(offset), false, regNone
+	}
+	e.clobberX16()
+	a.AddExtUXTW(X16, linMemReg, rA)
+	if offset <= 4095 {
+		a.AddImm64(X16, X16, offset)
+	} else if offset < (1 << 24) {
+		page := offset &^ 0xFFF
+		rem := offset & 0xFFF
+		a.AddImm64LSL12(X16, X16, page)
+		if irArm64OffEncodable(sub, rem) {
+			e.x16BaseVal = addrVal
+			e.x16BaseReg = regNone
+			e.x16BasePage = page
+			return X16, int32(rem), false, regNone
+		}
+		if rem != 0 {
+			a.AddImm64(X16, X16, rem)
+		}
+	} else {
+		e.clobberGP(X17)
+		a.MovImm64(X17, uint64(offset))
+		a.Add64(X16, X16, X17)
+	}
+	return X16, 0, false, regNone
+}
+
+func (e *irEmitter) tryEmitLoadStorePair(nid1, nid2 uint16) bool {
+	if !e.f.guardMode {
+		return false
+	}
+	n1 := &e.ir.nodes[nid1]
+	n2 := &e.ir.nodes[nid2]
+	if n1.dead || n2.dead || e.fused[nid1] || e.fused[nid2] || n1.op != n2.op {
+		return false
+	}
+	if n1.op != irLoad && n1.op != irStore {
+		return false
+	}
+	if n1.sub != n2.sub || n1.arg0 != n2.arg0 {
+		return false
+	}
+	flags := n1.sub & irMemFlagMask
+	if flags != 0 && flags != irMemHostBaseFlag {
+		return false
+	}
+	if flags == 0 && e.ir.nodes[n1.arg0].op.isConst() {
+		return false
+	}
+	sub := n1.sub &^ irMemFlagMask
+	var sz uint32
+	switch sub {
+	case irMemI32, irMemI32U, irMemF32:
+		sz = 4
+	case irMemI64, irMemF64:
+		sz = 8
+	default:
+		return false
+	}
+	if n1.imm32 == n2.imm32+sz {
+		n1, n2 = n2, n1
+	} else if n2.imm32 != n1.imm32+sz {
+		return false
+	}
+	if n1.imm32%sz != 0 || n1.imm32 > 63*sz {
+		return false
+	}
+	a := e.f.a
+	if n1.op == irLoad {
+		if n1.physReg == regNone || n2.physReg == regNone || n1.physReg == n2.physReg {
+			return false
+		}
+		var base Reg
+		if flags == irMemHostBaseFlag {
+			base = e.loadGP(n1.arg0, X16)
+		} else {
+			if e.x16BaseVal != n1.arg0 {
+				rA := e.loadGP(n1.arg0, X1)
+				e.clobberX16()
+				a.AddExtUXTW(X16, linMemReg, rA)
+				e.x16BaseVal = n1.arg0
+				e.x16BaseReg = rA
+			}
+			base = X16
+		}
+		d1, d2 := n1.physReg, n2.physReg
+		switch sub {
+		case irMemI32, irMemI32U:
+			a.LdpOffset32(d1, d2, base, int32(n1.imm32))
+			e.clobberGP(d1)
+			e.clobberGP(d2)
+		case irMemI64:
+			a.LdpOffset(d1, d2, base, int32(n1.imm32))
+			e.clobberGP(d1)
+			e.clobberGP(d2)
+		case irMemF32:
+			a.LdpS(d1, d2, base, int32(n1.imm32))
+		case irMemF64:
+			a.LdpD(d1, d2, base, int32(n1.imm32))
+		}
+		return true
+	}
+	// irStore pair.
+	var base Reg
+	if flags == irMemHostBaseFlag {
+		base = e.loadGP(n1.arg0, X16)
+	} else {
+		if e.x16BaseVal != n1.arg0 {
+			rA := e.loadGP(n1.arg0, X1)
+			e.clobberX16()
+			a.AddExtUXTW(X16, linMemReg, rA)
+			e.x16BaseVal = n1.arg0
+			e.x16BaseReg = rA
+		}
+		base = X16
+	}
+	loadStoreGP := func(valID uint16, scratch Reg) Reg {
+		vn := &e.ir.nodes[valID]
+		if vn.op.isConst() && vn.imm64 == 0 {
+			return a64.XZR
+		}
+		return e.loadGP(valID, scratch)
+	}
+	switch sub {
+	case irMemI32, irMemI32U:
+		v1 := loadStoreGP(n1.arg1, X1)
+		v2 := v1
+		if n2.arg1 != n1.arg1 {
+			v2 = loadStoreGP(n2.arg1, X17)
+		}
+		a.StpOffset32(v1, v2, base, int32(n1.imm32))
+	case irMemI64:
+		v1 := loadStoreGP(n1.arg1, X1)
+		v2 := v1
+		if n2.arg1 != n1.arg1 {
+			v2 = loadStoreGP(n2.arg1, X17)
+		}
+		a.StpOffset(v1, v2, base, int32(n1.imm32))
+	case irMemF32:
+		v1 := e.loadFP(n1.arg1, 1)
+		v2 := v1
+		if n2.arg1 != n1.arg1 {
+			v2 = e.loadFP(n2.arg1, 15)
+		}
+		a.StpS(v1, v2, base, int32(n1.imm32))
+	case irMemF64:
+		v1 := e.loadFP(n1.arg1, 1)
+		v2 := v1
+		if n2.arg1 != n1.arg1 {
+			v2 = e.loadFP(n2.arg1, 15)
+		}
+		a.StpD(v1, v2, base, int32(n1.imm32))
+	}
+	return true
+}
+
+func (e *irEmitter) isSkipped(id uint16) bool {
+	return int(id) < len(e.skipped) && e.skipped[id]
+}
+
+func (e *irEmitter) markSkipped(id uint16) {
+	if len(e.skipped) == 0 {
+		e.skipped = make([]bool, len(e.ir.nodes))
+	}
+	e.skipped[id] = true
+}
+
+func (e *irEmitter) tryEmitPostIndexLoadStore(b *irBlock, ni int, nid uint16) bool {
+	if !e.f.guardMode {
+		return false
+	}
+	nd := &e.ir.nodes[nid]
+	if nd.dead || e.fused[nid] || e.isSkipped(nid) || (nd.op != irLoad && nd.op != irStore) {
+		return false
+	}
+	if nd.sub&irMemFlagMask != irMemHostBaseFlag || nd.imm32 != 0 || nd.arg0 == railIRNoVal {
+		return false
+	}
+	baseID := nd.arg0
+	baseNode := &e.ir.nodes[baseID]
+	pReg := baseNode.physReg
+	if pReg == regNone || baseNode.remat || pReg == X1 || pReg == X16 || pReg == X17 {
+		return false
+	}
+	sub := nd.sub &^ irMemFlagMask
+	isFloat := sub == irMemF32 || sub == irMemF64
+	size := irMemSizeBytes(sub)
+	if size != 1 && size != 2 && size != 4 && size != 8 {
+		return false
+	}
+	if nd.op == irLoad && !isFloat && nd.physReg == pReg {
+		return false
+	}
+	if nd.op == irStore && !isFloat && e.ir.nodes[nd.arg1].physReg == pReg {
+		return false
+	}
+	usesBase := func(id uint16) bool {
+		if id == railIRNoVal {
+			return false
+		}
+		if id == baseID {
+			return true
+		}
+		un := &e.ir.nodes[id]
+		if un.physReg == pReg {
+			return true
+		}
+		if un.remat {
+			if un.arg0 == baseID || un.arg1 == baseID || un.arg2 == baseID {
+				return true
+			}
+			if un.arg0 != railIRNoVal && e.ir.nodes[un.arg0].physReg == pReg {
+				return true
+			}
+			if un.arg1 != railIRNoVal && e.ir.nodes[un.arg1].physReg == pReg {
+				return true
+			}
+			if un.arg2 != railIRNoVal && e.ir.nodes[un.arg2].physReg == pReg {
+				return true
+			}
+		}
+		return false
+	}
+	knid := railIRNoVal
+	var delta int64
+	limit := ni + 13
+	if limit > len(b.nodes) {
+		limit = len(b.nodes)
+	}
+	for ki := ni + 1; ki < limit; ki++ {
+		cid := b.nodes[ki]
+		cn := &e.ir.nodes[cid]
+		if cn.dead || cn.op == irNop || cn.op == irParam || cn.op == irPhi {
+			continue
+		}
+		if !cn.remat && !e.fused[cid] && !e.isSkipped(cid) && cn.physReg == pReg && cn.homeSlot < 0 {
+			if cn.op == irI64Add {
+				if cn.arg0 == baseID && cn.arg1 != railIRNoVal && e.ir.nodes[cn.arg1].op == irConstI64 {
+					d := int64(e.ir.nodes[cn.arg1].imm64)
+					if d >= -256 && d <= 255 && d != 0 {
+						knid = cid
+						delta = d
+						break
+					}
+				} else if cn.arg1 == baseID && cn.arg0 != railIRNoVal && e.ir.nodes[cn.arg0].op == irConstI64 {
+					d := int64(e.ir.nodes[cn.arg0].imm64)
+					if d >= -256 && d <= 255 && d != 0 {
+						knid = cid
+						delta = d
+						break
+					}
+				}
+			} else if cn.op == irI64Sub {
+				if cn.arg0 == baseID && cn.arg1 != railIRNoVal && e.ir.nodes[cn.arg1].op == irConstI64 {
+					d := -int64(e.ir.nodes[cn.arg1].imm64)
+					if d >= -256 && d <= 255 && d != 0 {
+						knid = cid
+						delta = d
+						break
+					}
+				}
+			}
+		}
+		switch cn.op {
+		case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow,
+			irGlobalSet, irSpillGap, irReloadGap, irCopy, irUnreachable:
+			return false
+		}
+		if usesBase(cn.arg0) || usesBase(cn.arg1) || usesBase(cn.arg2) {
+			return false
+		}
+		if !cn.remat && cn.physReg == pReg {
+			return false
+		}
+	}
+	if knid == railIRNoVal {
+		return false
+	}
+	a := e.f.a
+	e.curEmitNode = nid
+	if nd.op == irLoad {
+		if isFloat {
+			d := e.destFP(nd, 1)
+			a.FLdrPost(d, pReg, int32(delta), sub == irMemF64)
+			e.clobberGP(pReg)
+			e.commitFP(nd, d)
+		} else {
+			signed, wide := irMemSignedWide(sub)
+			if nd.typ == mtI64 && (sub == irMemI8S || sub == irMemI16S) {
+				wide = true
+			}
+			d := e.destGP(nd, X1)
+			a.LdrPost(d, pReg, int32(delta), size, signed, wide)
+			e.clobberGP(pReg)
+			e.clobberGP(d)
+			e.commitGP(nd, d)
+		}
+	} else {
+		vn := &e.ir.nodes[nd.arg1]
+		if vn.op.isConst() && vn.imm64 == 0 {
+			a.StrPost(pReg, int32(delta), a64.XZR, size)
+		} else if isFloat {
+			v := e.loadFP(nd.arg1, 1)
+			a.FStrPost(pReg, int32(delta), v, sub == irMemF64)
+		} else {
+			v := e.loadGP(nd.arg1, X1)
+			a.StrPost(pReg, int32(delta), v, size)
+		}
+		e.clobberGP(pReg)
+	}
+	e.markSkipped(knid)
+	return true
+}
+
+// tryEmitLoadPairLookahead pairs an irLoad at b.nodes[ni] with a same-base
+// adjacent-offset irLoad up to 4 pure ALU nodes later into a single ARM64 LDP.
+func (e *irEmitter) tryEmitLoadPairLookahead(b *irBlock, ni int, nid uint16) bool {
+	if !e.f.guardMode {
+		return false
+	}
+	n1 := &e.ir.nodes[nid]
+	if n1.dead || e.fused[nid] || e.isSkipped(nid) || n1.op != irLoad || n1.physReg == regNone {
+		return false
+	}
+	flags := n1.sub & irMemFlagMask
+	if flags != 0 && flags != irMemHostBaseFlag {
+		return false
+	}
+	baseReg := e.ir.nodes[n1.arg0].physReg
+	var interGP, interFP regMask
+	markNodeReg := func(id uint16) {
+		if id == railIRNoVal || int(id) >= len(e.ir.nodes) {
+			return
+		}
+		un := &e.ir.nodes[id]
+		if un.physReg != regNone {
+			if un.typ.isFloat() {
+				interFP = interFP.add(un.physReg)
+			} else {
+				interGP = interGP.add(un.physReg)
+			}
+		} else if un.remat && !un.op.isConst() {
+			if un.arg0 != railIRNoVal && int(un.arg0) < len(e.ir.nodes) {
+				if br := e.ir.nodes[un.arg0].physReg; br != regNone {
+					interGP = interGP.add(br)
+				}
+			}
+		}
+	}
+	seenLive := 0
+	for nk := ni + 1; nk < len(b.nodes) && seenLive < 5; nk++ {
+		cid := b.nodes[nk]
+		cn := &e.ir.nodes[cid]
+		if cn.dead || cn.op == irParam || cn.op == irPhi || cn.op == irNop {
+			continue
+		}
+		if cn.op == irLoad && !e.fused[cid] && !e.isSkipped(cid) && !cn.remat && cn.sub == n1.sub && cn.arg0 == n1.arg0 && cn.physReg != regNone && cn.physReg != n1.physReg {
+			busy := false
+			if cn.typ.isFloat() {
+				busy = interFP.has(cn.physReg)
+			} else {
+				busy = interGP.has(cn.physReg)
+			}
+			if !busy && e.tryEmitLoadStorePair(nid, cid) {
+				e.markSkipped(cid)
+				return true
+			}
+			return false
+		}
+		if e.isSkipped(cid) {
+			continue
+		}
+		if !cn.op.isPure() {
+			return false
+		}
+		if !cn.remat && baseReg != regNone && cn.physReg == baseReg && !cn.typ.isFloat() {
+			return false
+		}
+		markNodeReg(cid)
+		markNodeReg(cn.arg0)
+		markNodeReg(cn.arg1)
+		markNodeReg(cn.arg2)
+		if !cn.remat && !e.fused[cid] {
+			seenLive++
+		}
+	}
+	return false
+}
+
+func (e *irEmitter) emitLoad(nd *irNode) {
+	a := e.f.a
+	sub := nd.sub &^ irMemFlagMask
+	size := irMemSizeBytes(sub)
+	var base Reg
+	var disp int32
+	var useIdx bool
+	var idxReg Reg
+	if nd.sub&irMemHostBaseFlag != 0 {
+		base = e.loadGP(nd.arg0, X16)
+		disp = int32(nd.imm32)
+	} else if nd.sub&irMemConstBaseFlag != 0 {
+		base = e.loadGP(nd.arg2, X16)
+		idxReg = e.loadGP(nd.arg0, X1)
+		useIdx = true
+	} else {
+		base, disp, useIdx, idxReg = e.emitMemBase(nd.arg0, nd.imm32, size, sub)
+	}
+	if sub == irMemF32 || sub == irMemF64 {
+		f64 := sub == irMemF64
+		d := e.destFP(nd, 1)
+		if useIdx {
+			if nd.sub&irMemScaledIdxFlag != 0 {
+				a.FLdrIdxUXTWScaled(d, base, idxReg, f64)
+			} else {
+				a.FLdrIdxUXTW(d, base, idxReg, f64)
+			}
+		} else {
+			a.FLoadDisp(d, base, disp, f64)
+		}
+		e.commitFP(nd, d)
+		return
+	}
+	signed, wide := irMemSignedWide(sub)
+	if nd.typ == mtI64 && (sub == irMemI8S || sub == irMemI16S) {
+		wide = true
+	}
+	d := e.destGP(nd, X1)
+	if useIdx {
+		if nd.sub&irMemScaledIdxFlag != 0 {
+			a.LdrIdxUXTWScaled(d, base, idxReg, size, signed, wide)
+		} else {
+			a.LdrIdxUXTW(d, base, idxReg, size, signed, wide)
+		}
+	} else if disp == 0 {
+		switch size {
+		case 1:
+			if signed {
+				a.LdrIdx(d, base, a64.XZR, 1, true, wide)
+			} else {
+				a.Ldrb(d, base, 0)
+			}
+		case 2:
+			if signed {
+				a.LdrIdx(d, base, a64.XZR, 2, true, wide)
+			} else {
+				a.Ldrh(d, base, 0)
+			}
+		case 4:
+			if signed {
+				a.LdrIdx(d, base, a64.XZR, 4, true, true)
+			} else {
+				a.Load32(d, base, 0)
+			}
+		default:
+			a.Load64(d, base, 0)
+		}
+	} else {
+		if signed {
+			switch size {
+			case 1:
+				a.LdrsbImm(d, base, uint32(disp), wide)
+			case 2:
+				a.LdrshImm(d, base, uint32(disp), wide)
+			default:
+				a.LdrswImm(d, base, uint32(disp))
+			}
+		} else {
+			switch size {
+			case 1:
+				a.Ldrb(d, base, uint32(disp))
+			case 2:
+				a.Ldrh(d, base, uint32(disp))
+			case 4:
+				if disp%4 != 0 {
+					a.Ldur32(d, base, disp)
+				} else {
+					a.Load32(d, base, uint32(disp))
+				}
+			default:
+				if disp%8 != 0 {
+					a.Ldur64(d, base, disp)
+				} else {
+					a.Load64(d, base, uint32(disp))
+				}
+			}
+		}
+	}
+	e.commitGP(nd, d)
+}
+
+func (e *irEmitter) emitStore(nd *irNode) {
+	a := e.f.a
+	sub := nd.sub &^ irMemFlagMask
+	size := irMemSizeBytes(sub)
+	var base Reg
+	var disp int32
+	var useIdx bool
+	var idxReg Reg
+	if nd.sub&irMemHostBaseFlag != 0 {
+		base = e.loadGP(nd.arg0, X16)
+		disp = int32(nd.imm32)
+	} else if nd.sub&irMemConstBaseFlag != 0 {
+		base = e.loadGP(nd.arg2, X16)
+		idxReg = e.loadGP(nd.arg0, X1)
+		useIdx = true
+	} else {
+		base, disp, useIdx, idxReg = e.emitMemBase(nd.arg0, nd.imm32, size, sub)
+	}
+	if sub == irMemF32 || sub == irMemF64 {
+		if vn := &e.ir.nodes[nd.arg1]; !(vn.op.isConst() && vn.imm64 == 0) {
+			f64 := sub == irMemF64
+			v := e.loadFP(nd.arg1, 15)
+			if useIdx {
+				if nd.sub&irMemScaledIdxFlag != 0 {
+					a.FStrIdxUXTWScaled(v, base, idxReg, f64)
+				} else {
+					a.FStrIdxUXTW(v, base, idxReg, f64)
+				}
+			} else {
+				a.FStoreDisp(base, disp, v, f64)
+			}
+			return
+		}
+	}
+	var v Reg
+	if vn := &e.ir.nodes[nd.arg1]; vn.op.isConst() && vn.imm64 == 0 {
+		v = a64.XZR
+	} else {
+		scratch := X1
+		if base == X1 || (useIdx && idxReg == X1) {
+			scratch = X17
+		}
+		v = e.loadGP(nd.arg1, scratch)
+	}
+	if useIdx {
+		if nd.sub&irMemScaledIdxFlag != 0 {
+			a.StrIdxUXTWScaled(v, base, idxReg, size)
+		} else {
+			a.StrIdxUXTW(v, base, idxReg, size)
+		}
+		return
+	}
+	switch size {
+	case 1:
+		a.Strb(v, base, uint32(disp))
+	case 2:
+		a.Strh(v, base, uint32(disp))
+	case 4:
+		if disp%4 != 0 {
+			a.Stur32(v, base, disp)
+		} else {
+			a.Store32(v, base, uint32(disp))
+		}
+	default:
+		if disp%8 != 0 {
+			a.Stur64(v, base, disp)
+		} else {
+			a.Store64(v, base, uint32(disp))
+		}
+	}
+}
+
+func (e *irEmitter) emitCallerSave(saveGP, saveFP regMask) {
+	if saveGP == 0 && saveFP == 0 {
+		return
+	}
+	a := e.f.a
+	off := e.callSaveBase
+	var gp [32]Reg
+	ng := 0
+	for m := saveGP; m != 0; m &= m - 1 {
+		gp[ng] = Reg(bits.TrailingZeros32(uint32(m)))
+		ng++
+	}
+	for i := 0; i < ng; {
+		if i+1 < ng && off <= 504 {
+			a.StpOffset(gp[i], gp[i+1], SP, off)
+			off += 16
+			i += 2
+		} else {
+			a.Store64(gp[i], SP, uint32(off))
+			off += 8
+			i++
+		}
+	}
+	var fp [32]Reg
+	nf := 0
+	for m := saveFP; m != 0; m &= m - 1 {
+		fp[nf] = Reg(bits.TrailingZeros32(uint32(m)))
+		nf++
+	}
+	for i := 0; i < nf; {
+		if i+1 < nf && off <= 504 {
+			a.StpD(fp[i], fp[i+1], SP, off)
+			off += 16
+			i += 2
+		} else {
+			a.FStoreDisp(SP, off, fp[i], true)
+			off += 8
+			i++
+		}
+	}
+}
+
+func (e *irEmitter) emitCallerRestore(saveGP, saveFP regMask) {
+	if saveGP == 0 && saveFP == 0 {
+		return
+	}
+	a := e.f.a
+	off := e.callSaveBase
+	var gp [32]Reg
+	ng := 0
+	for m := saveGP; m != 0; m &= m - 1 {
+		gp[ng] = Reg(bits.TrailingZeros32(uint32(m)))
+		ng++
+	}
+	for i := 0; i < ng; {
+		if i+1 < ng && off <= 504 {
+			a.LdpOffset(gp[i], gp[i+1], SP, off)
+			off += 16
+			i += 2
+		} else {
+			a.Load64(gp[i], SP, uint32(off))
+			off += 8
+			i++
+		}
+	}
+	var fp [32]Reg
+	nf := 0
+	for m := saveFP; m != 0; m &= m - 1 {
+		fp[nf] = Reg(bits.TrailingZeros32(uint32(m)))
+		nf++
+	}
+	for i := 0; i < nf; {
+		if i+1 < nf && off <= 504 {
+			a.LdpD(fp[i], fp[i+1], SP, off)
+			off += 16
+			i += 2
+		} else {
+			a.FLoadDisp(fp[i], SP, off, true)
+			off += 8
+			i++
+		}
+	}
+}
+
+func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
+	e.clobberX16()
+	e.clobberFlags()
+	var saveGP, saveFP regMask
+	if e.ir.callSiteOf != nil {
+		if ci, ok := e.ir.callSiteOf[nid]; ok {
+			saveGP = e.ir.callSites[ci].saveGP
+			saveFP = e.ir.callSites[ci].saveFP
+		}
+	}
+	e.emitCallerSave(saveGP, saveFP)
+
+	if nd.sub == 1 {
+		// Wrapper-ABI direct call (callee has > 8 GP or > 8 FP params):
+		// stage args in [SP + wrapperArgBase], sync module globals, call offset 0,
+		// reload module globals, and load result from [SP + wrapperResOff].
+		a := e.f.a
+		for i := uint16(0); i < nd.arg1; i++ {
+			argV := e.ir.extraArgs[nd.arg0+i]
+			aNd := &e.ir.nodes[argV]
+			off := e.wrapperArgBase + int32(i)*8
+			if aNd.typ.isFloat() {
+				r := e.loadFP(argV, 1)
+				a.FStoreDisp(SP, off, r, aNd.typ == mtF64)
+			} else {
+				r := e.loadGP(argV, X1)
+				e.f.st64(SP, off, r)
+			}
+		}
+		if len(e.modGlobalReg) > 0 {
+			e.f.storeModuleGlobals(X9)
+		}
+		a.LeaSP(X0, e.wrapperArgBase)
+		a.LeaSP(X3, e.wrapperResOff)
+		a.MovReg64(X1, linMemReg)
+		e.clobberScratchGP()
+		e.clobberScratchFP()
+		e.clobberX16()
+		blOff := a.Bl()
+		e.f.relocs = append(e.f.relocs, callReloc{
+			at:       uint32(blOff),
+			target:   nd.imm32,
+			internal: false,
+		})
+		if len(e.modGlobalReg) > 0 {
+			e.f.deriveModuleGlobals()
+		}
+		if nd.typ != mtNone && !nd.dead {
+			if nd.typ.isFloat() {
+				d := e.destFP(nd, 1)
+				a.FLoadDisp(d, SP, e.wrapperResOff, nd.typ == mtF64)
+				e.commitFP(nd, d)
+			} else {
+				d := e.destGP(nd, X0)
+				e.f.ld64(d, SP, e.wrapperResOff)
+				e.commitGP(nd, d)
+			}
+		}
+		e.emitCallerRestore(saveGP, saveFP)
+		return
+	}
+
+	var gpMovesBuf [8]irParMove
+	var fpMovesBuf [8]irParMove
+	gpMoves := gpMovesBuf[:0]
+	fpMoves := fpMovesBuf[:0]
+	gpIdx, fpIdx := 0, 0
+	for i := uint16(0); i < nd.arg1; i++ {
+		argV := e.ir.extraArgs[nd.arg0+i]
+		aNd := &e.ir.nodes[argV]
+		src := e.valLoc(argV)
+		if aNd.typ.isFloat() {
+			dst := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: aNd.typ}
+			fpMoves = append(fpMoves, irParMove{dst: dst, src: src})
+			fpIdx++
+		} else {
+			dst := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: aNd.typ}
+			gpMoves = append(gpMoves, irParMove{dst: dst, src: src})
+			gpIdx++
+		}
+	}
+	e.emitParallelMoves(gpMoves, false)
+	e.emitParallelMoves(fpMoves, true)
+	e.clobberScratchGP()
+	e.clobberScratchFP()
+
+	blOff := e.f.a.Bl()
+	e.f.relocs = append(e.f.relocs, callReloc{
+		at:       uint32(blOff),
+		target:   nd.imm32,
+		internal: true,
+	})
+
+	if nd.typ != mtNone && !nd.dead {
+		if nd.typ.isFloat() {
+			d := e.destFP(nd, 0)
+			if d != 0 {
+				e.f.a.FmovReg(d, 0, nd.typ == mtF64)
+			}
+			e.commitFP(nd, d)
+		} else {
+			d := e.destGP(nd, X0)
+			if d != X0 {
+				if nd.typ == mtI64 {
+					e.f.a.MovReg64(d, X0)
+				} else {
+					e.f.a.MovReg32(d, X0)
+				}
+			}
+			e.commitGP(nd, d)
+		}
+	}
+	e.emitCallerRestore(saveGP, saveFP)
+}
+
+func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
+	e.clobberX16()
+	e.clobberFlags()
+	var saveGP, saveFP regMask
+	if e.ir.callSiteOf != nil {
+		if ci, ok := e.ir.callSiteOf[nid]; ok {
+			saveGP = e.ir.callSites[ci].saveGP
+			saveFP = e.ir.callSites[ci].saveFP
+		}
+	}
+	e.emitCallerSave(saveGP, saveFP)
+	a := e.f.a
+	typeIdx := nd.imm32
+	canon, _ := e.f.m.StructuralTypeKeyChecked(typeIdx)
+	nArgs := nd.arg1 - 1
+	idxVal := e.ir.extraArgs[nd.arg0+nArgs]
+
+	// 1. Load table 0 descriptor into X16 and zero-extended 32-bit index into X17.
+	e.f.loadTableDescriptor(X16, 0)
+	idxNd := &e.ir.nodes[idxVal]
+	if idxNd.physReg != regNone {
+		a.MovReg32(X17, idxNd.physReg)
+	} else if idxNd.op.isConst() {
+		a.MovImm32(X17, int32(idxNd.imm64))
+	} else {
+		a.Load32(X17, SP, uint32(e.spillOff(idxNd.homeSlot)))
+	}
+
+	// 2. Table bounds check (LR is saved in prologue and clobbered by BLR anyway).
+	a.Load32(LR, X16, 0)
+	a.CmpReg32(X17, LR)
+	e.f.trapIf(condAE, trapIndirectOOB)
+
+	// 3. Entry pointer: X16 = tbl + (idx << 5).
+	a.AddShifted(X16, X16, X17, 5, false)
+
+	// 4-7. Null check, structural signature check, home-tag check, and code ptr load.
+	skipSig := e.f.immutableTableTyped && e.f.immutableTableType == canon
+	skipHome := e.f.immutableLocalTable && e.f.m.ImportedFuncCount() == 0
+	if skipHome {
+		if skipSig {
+			a.Load64(LR, X16, 8)
+			e.f.trapIfZero(LR, true, true, trapIndirectOOB)
+		} else if e.f.immutableTableTypeKeyBits(nd.imm32, canon) == 8 {
+			a.Load64(LR, X16, 8)
+			e.f.trapIfZero(LR, true, true, trapIndirectOOB)
+			a.Ldrb(X17, X16, 8+runtime.TableEntrySigKeyOffset)
+			a.CmpImm32(X17, uint32(canon&0xff))
+			e.f.trapIf(condNE, trapIndirectSig)
+		} else {
+			// Load entry fnPtr into LR and sigKey into X17 in a single LDP!
+			a.LdpOffset(LR, X17, X16, 8)
+			e.f.trapIfZero(LR, true, true, trapIndirectOOB)
+			e.loadImmGP(X16, canon, true)
+			a.CmpReg64(X17, X16)
+			e.f.trapIf(condNE, trapIndirectSig)
+		}
+	} else {
+		// Null entry check (must precede signature check per Wasm spec).
+		a.Load64(X17, X16, 8)
+		e.f.trapIfZero(X17, true, true, trapIndirectOOB)
+
+		// Structural signature check (elided when table 0 is uniformly typed with canon).
+		if !skipSig {
+			a.Load64(LR, X16, 8+runtime.TableEntrySigKeyOffset)
+			e.loadImmGP(X17, canon, true)
+			a.CmpReg64(LR, X17)
+			e.f.trapIf(condNE, trapIndirectSig)
+		}
+
+		// Validate internal same-instance home tag.
+		a.Load64(LR, X16, 24)
+		if !a.OrrImm64(X17, linMemReg, abi.FuncRefInternalHomeTag) {
+			a.MovImm64(X17, abi.FuncRefInternalHomeTag)
+			a.Orr64(X17, linMemReg, X17)
+		}
+		a.CmpReg64(LR, X17)
+		e.f.trapIf(condNE, trapTailUnsupported)
+
+		// Load entry code pointer into LR (preserved across emitParallelMoves).
+		a.Load64(LR, X16, 8)
+	}
+
+	// 8. Stage call arguments into X0..X7 / V0..V7.
+	var gpMovesBuf [8]irParMove
+	var fpMovesBuf [8]irParMove
+	gpMoves := gpMovesBuf[:0]
+	fpMoves := fpMovesBuf[:0]
+	gpIdx, fpIdx := 0, 0
+	for i := uint16(0); i < nArgs; i++ {
+		argV := e.ir.extraArgs[nd.arg0+i]
+		aNd := &e.ir.nodes[argV]
+		src := e.valLoc(argV)
+		if aNd.typ.isFloat() {
+			dst := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: aNd.typ}
+			fpMoves = append(fpMoves, irParMove{dst: dst, src: src})
+			fpIdx++
+		} else {
+			dst := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: aNd.typ}
+			gpMoves = append(gpMoves, irParMove{dst: dst, src: src})
+			gpIdx++
+		}
+	}
+	e.emitParallelMoves(gpMoves, false)
+	e.emitParallelMoves(fpMoves, true)
+	e.clobberScratchGP()
+	e.clobberScratchFP()
+
+	monoLocal := int(int64(nd.imm64))
+	if monoLocal >= 0 {
+		blOff := a.Bl()
+		e.f.relocs = append(e.f.relocs, callReloc{
+			at:       uint32(blOff),
+			target:   uint32(monoLocal),
+			internal: true,
+		})
+	} else {
+		// Avoid BLR X30 (LR): reading and overwriting LR in one indirect call
+		// stalls/corrupts the return-address predictor on ARM64 / Apple Silicon.
+		a.MovReg64(X17, LR)
+		a.Blr(X17)
+	}
+
+	if nd.typ != mtNone && !nd.dead {
+		if nd.typ.isFloat() {
+			d := e.destFP(nd, 0)
+			if d != 0 {
+				a.FmovReg(d, 0, nd.typ == mtF64)
+			}
+			e.commitFP(nd, d)
+		} else {
+			d := e.destGP(nd, X0)
+			if d != X0 {
+				if nd.typ == mtI64 {
+					a.MovReg64(d, X0)
+				} else {
+					a.MovReg32(d, X0)
+				}
+			}
+			e.commitGP(nd, d)
+		}
+	}
+	e.emitCallerRestore(saveGP, saveFP)
+}
+
+func (e *irEmitter) addColdStub(pred, succ uint16) int {
+	idx := len(e.coldStubs)
+	e.coldStubs = append(e.coldStubs, irColdEdgeStub{pred: pred, succ: succ})
+	return idx
+}
+
+func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
+	e.lastFallthroughBlk = railIRNoBlock
+	a := e.f.a
+	b := &e.ir.blocks[bid]
+	nextBlk := railIRNoBlock
+	if ri+1 < len(e.ir.rpo) {
+		nextBlk = e.ir.rpo[ri+1]
+	}
+
+	switch b.term {
+	case irTermJump:
+		e.emitEdgeMoves(bid, b.succ0)
+		if b.succ0 != nextBlk {
+			e.branchPatches = append(e.branchPatches, irBranchPatch{
+				at: a.Branch(), target: b.succ0, isB19: false, stubIdx: -1,
+			})
+		} else {
+			e.lastFallthroughBlk = nextBlk
+		}
+
+	case irTermBranch:
+		tGP, tFP := e.collectEdgeMoves(bid, b.succ0)
+		fGP, fFP := e.collectEdgeMoves(bid, b.succ1)
+		hasTakenMoves := len(tGP)+len(tFP) > 0
+		hasFallMoves := len(fGP)+len(fFP) > 0
+
+		// If succ0 is nextBlk (or a hot loop backedge with taken Phi moves!) and fallthrough
+		// has no moves, invert the branch so taken moves execute inline with zero cold stub!
+		if (b.succ0 == nextBlk || (e.ir.blocks[b.succ0].isLoopHdr && hasTakenMoves)) && !hasFallMoves {
+			var at int
+			if e.fused[b.termCond] {
+				cnd := &e.ir.nodes[b.termCond]
+				switch cnd.op {
+				case irI32Eqz:
+					at = a.Cbnz32(e.loadGP(cnd.arg0, X1))
+				case irI64Eqz:
+					at = a.Cbnz64(e.loadGP(cnd.arg0, X1))
+				case irI32Eq:
+					if e.ir.nodes[cnd.arg1].op == irConstI32 && e.ir.nodes[cnd.arg1].imm64 == 0 {
+						at = a.Cbnz32(e.loadGP(cnd.arg0, X1))
+					} else {
+						cc := e.emitCompareToFlags(b.termCond) ^ 1
+						at = a.Bcond(cc)
+					}
+				case irI32Ne:
+					if e.ir.nodes[cnd.arg1].op == irConstI32 && e.ir.nodes[cnd.arg1].imm64 == 0 {
+						at = a.Cbz32(e.loadGP(cnd.arg0, X1))
+					} else {
+						cc := e.emitCompareToFlags(b.termCond) ^ 1
+						at = a.Bcond(cc)
+					}
+				case irI64Eq:
+					if e.ir.nodes[cnd.arg1].op == irConstI64 && e.ir.nodes[cnd.arg1].imm64 == 0 {
+						at = a.Cbnz64(e.loadGP(cnd.arg0, X1))
+					} else {
+						cc := e.emitCompareToFlags(b.termCond) ^ 1
+						at = a.Bcond(cc)
+					}
+				case irI64Ne:
+					if e.ir.nodes[cnd.arg1].op == irConstI64 && e.ir.nodes[cnd.arg1].imm64 == 0 {
+						at = a.Cbz64(e.loadGP(cnd.arg0, X1))
+					} else {
+						cc := e.emitCompareToFlags(b.termCond) ^ 1
+						at = a.Bcond(cc)
+					}
+				default:
+					cc := e.emitCompareToFlags(b.termCond) ^ 1
+					at = a.Bcond(cc)
+				}
+			} else {
+				rC := e.loadGP(b.termCond, X1)
+				at = a.Cbz32(rC)
+			}
+			e.branchPatches = append(e.branchPatches, irBranchPatch{
+				at: at, target: b.succ1, isB19: true, stubIdx: -1,
+			})
+			e.emitParallelMoves(tGP, false)
+			e.emitParallelMoves(tFP, true)
+			if b.succ0 != nextBlk {
+				e.branchPatches = append(e.branchPatches, irBranchPatch{
+					at: a.Branch(), target: b.succ0, isB19: false, stubIdx: -1,
+				})
+			} else {
+				e.lastFallthroughBlk = nextBlk
+			}
+			return
+		}
+
+		stubIdx := -1
+		if hasTakenMoves {
+			stubIdx = e.addColdStub(bid, b.succ0)
+		}
+		var at int
+		if e.fused[b.termCond] {
+			cnd := &e.ir.nodes[b.termCond]
+			switch cnd.op {
+			case irI32Eqz:
+				at = a.Cbz32(e.loadGP(cnd.arg0, X1))
+			case irI64Eqz:
+				at = a.Cbz64(e.loadGP(cnd.arg0, X1))
+			case irI32Eq:
+				if e.ir.nodes[cnd.arg1].op == irConstI32 && e.ir.nodes[cnd.arg1].imm64 == 0 {
+					at = a.Cbz32(e.loadGP(cnd.arg0, X1))
+				} else {
+					cc := e.emitCompareToFlags(b.termCond)
+					at = a.Bcond(cc)
+				}
+			case irI32Ne:
+				if e.ir.nodes[cnd.arg1].op == irConstI32 && e.ir.nodes[cnd.arg1].imm64 == 0 {
+					at = a.Cbnz32(e.loadGP(cnd.arg0, X1))
+				} else {
+					cc := e.emitCompareToFlags(b.termCond)
+					at = a.Bcond(cc)
+				}
+			case irI64Eq:
+				if e.ir.nodes[cnd.arg1].op == irConstI64 && e.ir.nodes[cnd.arg1].imm64 == 0 {
+					at = a.Cbz64(e.loadGP(cnd.arg0, X1))
+				} else {
+					cc := e.emitCompareToFlags(b.termCond)
+					at = a.Bcond(cc)
+				}
+			case irI64Ne:
+				if e.ir.nodes[cnd.arg1].op == irConstI64 && e.ir.nodes[cnd.arg1].imm64 == 0 {
+					at = a.Cbnz64(e.loadGP(cnd.arg0, X1))
+				} else {
+					cc := e.emitCompareToFlags(b.termCond)
+					at = a.Bcond(cc)
+				}
+			default:
+				cc := e.emitCompareToFlags(b.termCond)
+				at = a.Bcond(cc)
+			}
+		} else {
+			rC := e.loadGP(b.termCond, X1)
+			at = a.Cbnz32(rC)
+		}
+		e.branchPatches = append(e.branchPatches, irBranchPatch{
+			at: at, target: b.succ0, isB19: true, stubIdx: stubIdx,
+		})
+		e.emitParallelMoves(fGP, false)
+		e.emitParallelMoves(fFP, true)
+		if b.succ1 != nextBlk {
+			e.branchPatches = append(e.branchPatches, irBranchPatch{
+				at: a.Branch(), target: b.succ1, isB19: false, stubIdx: -1,
+			})
+		} else {
+			e.lastFallthroughBlk = nextBlk
+		}
+
+	case irTermBrTable:
+		e.clobberFlags()
+		rIdx := e.loadGP(b.termCond, X1)
+		if b.tableCount <= 4095 {
+			a.CmpImm32(rIdx, b.tableCount)
+		} else {
+			a.MovImm32(X16, int32(b.tableCount))
+			a.CmpReg32(rIdx, X16)
+		}
+		defGP, defFP := e.collectEdgeMoves(bid, b.succ0)
+		defStub := -1
+		if len(defGP)+len(defFP) > 0 {
+			defStub = e.addColdStub(bid, b.succ0)
+		}
+		e.branchPatches = append(e.branchPatches, irBranchPatch{
+			at: a.Bcond(a64.CondCS), target: b.succ0, isB19: true, stubIdx: defStub,
+		})
+		adrAt := a.Adr(X16)
+		a.LdrswIdxUXTWShift2(X17, X16, rIdx)
+		a.Add64(X17, X16, X17)
+		a.Br(X17)
+		jtIdx := len(e.jumpTables)
+		e.jumpTables = append(e.jumpTables, irJumpTable{
+			adrAt:      adrAt,
+			tableCount: b.tableCount,
+		})
+		for i := uint32(0); i < b.tableCount; i++ {
+			tgt := e.ir.tableTargets[b.tableStart+i]
+			eGP, eFP := e.collectEdgeMoves(bid, tgt)
+			stIdx := -1
+			if len(eGP)+len(eFP) > 0 {
+				stIdx = e.addColdStub(bid, tgt)
+			}
+			e.tablePatches = append(e.tablePatches, irTablePatch{
+				jtIdx: jtIdx, entryIdx: int(i), target: tgt, stubIdx: stIdx,
+			})
+		}
+
+	case irTermReturn:
+		if b.termCond != railIRNoVal {
+			rNd := &e.ir.nodes[b.termCond]
+			if rNd.typ.isFloat() {
+				r := e.loadFP(b.termCond, 0)
+				if r != 0 {
+					a.FmovReg(0, r, rNd.typ == mtF64)
+				}
+			} else {
+				r := e.loadGP(b.termCond, X0)
+				if r != X0 {
+					if rNd.typ == mtI64 {
+						a.MovReg64(X0, r)
+					} else {
+						a.MovReg32(X0, r)
+					}
+				}
+			}
+		}
+		if nextBlk != railIRNoBlock {
+			e.branchPatches = append(e.branchPatches, irBranchPatch{
+				at: a.Branch(), toEpil: true, stubIdx: -1,
+			})
+		}
+
+	case irTermTrap:
+		e.f.trapAlways(trapUnreachable)
+	}
+}
+
+func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
+	f := e.f
+	a := f.a
+	ir := e.ir
+	np := len(f.ft.Params)
+	rN := len(f.ft.Results)
+
+	// 1. Host adapter (for register-ABI functions only; wrapper-ABI functions enter at offset 0).
+	adapterCall := -1
+	cachedAdapter := false
+	if hostAdapter && !e.wrapperABI {
+		if f.sc != nil {
+			if template, returnOff, endOff, ok := f.sc.adapterTemplate.lookup(f.ft, f.memSizeReg); ok {
+				a.B = append(a.B, template...)
+				adapterCall = returnOff - 4
+				cachedAdapter = true
+				_ = endOff
+			}
+		}
+		if !cachedAdapter {
+			adapterCall = f.emitHostAdapter(np, rN)
+		}
+		if !cachedAdapter {
+			if f.adapterBacklink {
+				log2 := f.policy.InternalAlignLog2
+				if log2 == 0 {
+					log2 = 4
+				}
+				for range alignmentPadding(a.Len()+4, log2) / 4 {
+					a.Nop()
+				}
+				a.B = binary.LittleEndian.AppendUint32(a.B, uint32(a.Len()+4))
+			} else {
+				f.alignCode(f.policy.InternalAlignLog2)
+			}
+		}
+	}
+
+	internalOff := a.Len()
+	if e.wrapperABI {
+		internalOff = 0
+	}
+	maxWrapperArgs := 0
+	hasWrapperCall := false
+	for _, bid := range ir.rpo {
+		for _, nid := range ir.blocks[bid].nodes {
+			nd := &ir.nodes[nid]
+			if !nd.dead && nd.op == irCall && nd.sub == 1 {
+				hasWrapperCall = true
+				if int(nd.arg1) > maxWrapperArgs {
+					maxWrapperArgs = int(nd.arg1)
+				}
+			}
+		}
+	}
+	f.makesCalls = len(ir.callSites) > 0
+	f.compactFrameHeader = true
+	f.calleeSaveGP = ir.usedCSGP
+	f.calleeSaveFP = ir.usedCSFP
+	if totalCS := ir.usedCSGP.count() + ir.usedCSFP.count(); totalCS > 0 {
+		f.calleeSaveBytes = align16(8 * totalCS)
+	}
+	e.spillBase = int32(f.calleeSaveBytes)
+	e.callSaveBase = int32(align16(f.calleeSaveBytes + 8*(ir.numSpillGP+ir.numSpillFP+ir.numGapSlots)))
+	nextOff := int(e.callSaveBase) + 8*ir.callSaveSlots
+	if e.wrapperABI {
+		e.wrapperResPtrOff = int32(nextOff)
+		nextOff += 8
+	}
+	if hasWrapperCall {
+		e.wrapperArgBase = int32(align16(nextOff))
+		e.wrapperResOff = e.wrapperArgBase + int32(maxWrapperArgs)*8
+		nextOff = int(e.wrapperResOff) + 8
+	}
+	e.frameSize = int32(align16(nextOff))
+	if e.frameSize > 16368 {
+		return 0, errRailIRFallback
+	}
+
+	// 2. Prologue.
+	if f.makesCalls {
+		a.StpPre(FP, LR, SP, -16)
+		a.AddImm64(FP, SP, 0)
+	}
+	if e.frameSize > 0 {
+		if e.frameSize <= 4095 {
+			a.SubImm64(SP, SP, uint32(e.frameSize))
+		} else {
+			a.MovImm64(X16, uint64(e.frameSize))
+			a.SubSPReg(X16)
+		}
+	}
+	if e.wrapperABI {
+		a.MovReg64(linMemReg, X1)
+		f.st64(SP, e.wrapperResPtrOff, X3)
+	}
+	f.emitCalleeSavePrologue()
+	if e.wrapperABI && f.memSizeReg != regNone {
+		f.loadMemoryCache()
+	}
+	f.emitStackFenceCheck(linMemReg, X16)
+	f.entryTrapEnd = a.Len()
+	if e.wrapperABI {
+		if len(e.modGlobalReg) > 0 {
+			f.deriveModuleGlobals()
+		}
+		// Load incoming wrapper-ABI parameters from [X0 + 8*i] via X16 so loading
+		// a param into X0 never clobbers the serArgs pointer.
+		a.MovReg64(X16, X0)
+		for i := 0; i < np; i++ {
+			nid := uint16(i)
+			if int(nid) >= len(ir.nodes) || ir.nodes[nid].op != irParam || int(ir.nodes[nid].imm32) != i || ir.nodes[nid].dead {
+				continue
+			}
+			nd := &ir.nodes[nid]
+			mt := mtOf(f.ft.Params[i])
+			off := int32(8 * i)
+			if mt.isFloat() {
+				if nd.physReg != regNone {
+					a.FLoadDisp(nd.physReg, X16, off, mt == mtF64)
+				} else if nd.homeSlot != railIRNoSlot {
+					a.FLoadDisp(1, X16, off, mt == mtF64)
+					a.FStoreDisp(SP, e.spillOff(nd.homeSlot), 1, mt == mtF64)
+				}
+			} else {
+				if nd.physReg != regNone {
+					f.ld64(nd.physReg, X16, off)
+				} else if nd.homeSlot != railIRNoSlot {
+					f.ld64(X1, X16, off)
+					f.st64(SP, e.spillOff(nd.homeSlot), X1)
+				}
+			}
+		}
+	} else {
+		// 3. Move incoming register-ABI parameters into their allocated locations.
+		var pGP, pFP []irParMove
+		gpIdx, fpIdx := 0, 0
+		for i := 0; i < np; i++ {
+			mt := mtOf(f.ft.Params[i])
+			// Find the irParam node for param i (placed at the start of ir.nodes).
+			nid := uint16(i)
+			if int(nid) < len(ir.nodes) && ir.nodes[nid].op == irParam && int(ir.nodes[nid].imm32) == i && !ir.nodes[nid].dead {
+				dst := e.valLoc(nid)
+				if mt.isFloat() {
+					src := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: mt}
+					pFP = append(pFP, irParMove{dst: dst, src: src})
+				} else {
+					src := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: mt}
+					pGP = append(pGP, irParMove{dst: dst, src: src})
+				}
+			}
+			if mt.isFloat() {
+				fpIdx++
+			} else {
+				gpIdx++
+			}
+		}
+		e.emitParallelMoves(pGP, false)
+		e.emitParallelMoves(pFP, true)
+	}
+
+	// 4. Thread empty jump-only blocks (e.g., implicit empty elseBlk of `if` without `else`)
+	// when the target has no Phis, eliminating unnecessary extra unconditional branches!
+	resolveEmpty := func(tgt uint16) uint16 {
+		for steps := 0; steps < 4; steps++ {
+			tb := &ir.blocks[tgt]
+			if tb.term != irTermJump || tb.succ0 == tgt || len(tb.phis) != 0 {
+				break
+			}
+			hasLiveNode := false
+			for _, nid := range tb.nodes {
+				nd := &ir.nodes[nid]
+				if !nd.dead && !(nd.op.isConst() && nd.remat) && nd.op != irParam && nd.op != irPhi && nd.op != irNop {
+					hasLiveNode = true
+					break
+				}
+			}
+			if hasLiveNode || len(ir.blocks[tb.succ0].phis) != 0 {
+				break
+			}
+			tgt = tb.succ0
+		}
+		return tgt
+	}
+	for _, bid := range ir.rpo {
+		b := &ir.blocks[bid]
+		switch b.term {
+		case irTermJump:
+			if len(ir.blocks[b.succ0].phis) == 0 {
+				b.succ0 = resolveEmpty(b.succ0)
+			}
+		case irTermBranch:
+			if len(ir.blocks[b.succ0].phis) == 0 {
+				b.succ0 = resolveEmpty(b.succ0)
+			}
+			if len(ir.blocks[b.succ1].phis) == 0 {
+				b.succ1 = resolveEmpty(b.succ1)
+			}
+		case irTermBrTable:
+			if len(ir.blocks[b.succ0].phis) == 0 {
+				b.succ0 = resolveEmpty(b.succ0)
+			}
+			for i := uint32(0); i < b.tableCount; i++ {
+				t := ir.tableTargets[b.tableStart+i]
+				if len(ir.blocks[t].phis) == 0 {
+					ir.tableTargets[b.tableStart+i] = resolveEmpty(t)
+				}
+			}
+		}
+	}
+	// Drop blocks made unreachable by empty-block jump threading from ir.rpo so
+	// fallthrough detection sees the actual next emitted block (eliminating dead `b +4`).
+	if len(ir.rpo) > 1 {
+		targeted := make([]bool, len(ir.blocks))
+		targeted[ir.rpo[0]] = true
+		for _, bid := range ir.rpo {
+			b := &ir.blocks[bid]
+			switch b.term {
+			case irTermJump:
+				if b.succ0 != railIRNoBlock {
+					targeted[b.succ0] = true
+				}
+			case irTermBranch:
+				if b.succ0 != railIRNoBlock {
+					targeted[b.succ0] = true
+				}
+				if b.succ1 != railIRNoBlock {
+					targeted[b.succ1] = true
+				}
+			case irTermBrTable:
+				if b.succ0 != railIRNoBlock {
+					targeted[b.succ0] = true
+				}
+				for i := uint32(0); i < b.tableCount; i++ {
+					targeted[ir.tableTargets[b.tableStart+i]] = true
+				}
+			}
+		}
+		keptRPO := ir.rpo[:0]
+		for _, bid := range ir.rpo {
+			if targeted[bid] {
+				keptRPO = append(keptRPO, bid)
+			}
+		}
+		ir.rpo = keptRPO
+	}
+
+	// 5. Emit RPO basic blocks (aligning hot loop headers to 16 bytes for M-series fetch).
+	e.computeUsesAndFusions()
+	for ri, bid := range ir.rpo {
+		b := &ir.blocks[bid]
+		if b.isLoopHdr {
+			f.alignCode(4)
+		}
+		b.codeOff = a.Len()
+		fallthroughOnly := false
+		if ri > 0 && len(b.preds) == 1 && b.preds[0] == ir.rpo[ri-1] {
+			pb := &ir.blocks[ir.rpo[ri-1]]
+			if (pb.term == irTermJump && pb.succ0 == bid) ||
+				(pb.term == irTermBranch && pb.succ0 != pb.succ1 && (pb.succ0 == bid || pb.succ1 == bid)) {
+				fallthroughOnly = true
+			}
+		}
+		if !fallthroughOnly {
+			e.clobberX16()
+			e.clobberScratchGP()
+			e.clobberScratchFP()
+			e.clobberFlags()
+		} else if e.lastFallthroughBlk != bid {
+			e.clobberFlags()
+		}
+		scalarLoopOff := e.tryEmitNeonPreLoop(bid)
+		for ni := 0; ni < len(b.nodes); ni++ {
+			nid := b.nodes[ni]
+			nd := &ir.nodes[nid]
+			if nd.dead || nd.remat || e.fused[nid] || e.isSkipped(nid) || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
+				continue
+			}
+			if nd.op == irLoad || nd.op == irStore {
+				nj := ni + 1
+				for nj < len(b.nodes) {
+					nn := &ir.nodes[b.nodes[nj]]
+					if nn.dead || nn.remat || e.fused[b.nodes[nj]] || e.isSkipped(b.nodes[nj]) || nn.op == irParam || nn.op == irPhi || nn.op == irNop {
+						nj++
+						continue
+					}
+					break
+				}
+				e.curEmitNode = railIRNoVal
+				if nj < len(b.nodes) && e.tryEmitLoadStorePair(nid, b.nodes[nj]) {
+					ni = nj
+					continue
+				}
+				if nd.op == irLoad && e.tryEmitLoadPairLookahead(b, ni, nid) {
+					continue
+				}
+				if e.tryEmitPostIndexLoadStore(b, ni, nid) {
+					continue
+				}
+			}
+			e.curEmitNode = nid
+			e.emitNode(nid)
+			if e.flagsBoolValid && !irOpPreservesFlags(nd.op, e.f.guardMode) {
+				e.flagsBoolValid = false
+			}
+		}
+		e.curEmitNode = railIRNoVal
+		bpStart := len(e.branchPatches)
+		e.emitBlockTerminator(ri, bid)
+		if scalarLoopOff >= 0 {
+			keptBP := e.branchPatches[:bpStart]
+			for _, bp := range e.branchPatches[bpStart:] {
+				if bp.target == bid && bp.stubIdx < 0 && !bp.toEpil {
+					ok := false
+					if bp.isB19 {
+						ok = a.PatchBranch19(bp.at, scalarLoopOff)
+					} else {
+						ok = a.PatchBranch26(bp.at, scalarLoopOff)
+					}
+					if !ok {
+						return 0, errRailIRFallback
+					}
+					continue
+				}
+				keptBP = append(keptBP, bp)
+			}
+			e.branchPatches = keptBP
+		}
+	}
+
+	// 5. Shared epilogue.
+	epilogueOff := a.Len()
+	if e.wrapperABI {
+		if len(e.modGlobalReg) > 0 {
+			f.storeModuleGlobals(X2)
+		}
+		if rN == 1 {
+			f.ld64(X1, SP, e.wrapperResPtrOff)
+			rt := mtOf(f.ft.Results[0])
+			if rt.isFloat() {
+				a.FStoreDisp(X1, 0, 0, rt == mtF64)
+			} else {
+				f.st64(X1, 0, X0)
+			}
+		}
+	}
+	f.emitCalleeRestoreEpilogue()
+	if e.frameSize > 0 {
+		if e.frameSize <= 4095 {
+			a.AddImm64(SP, SP, uint32(e.frameSize))
+		} else {
+			a.MovImm64(X16, uint64(e.frameSize))
+			a.AddSPReg(X16)
+		}
+	}
+	if f.makesCalls {
+		a.LdpPost(FP, LR, SP, 16)
+	}
+	a.Ret()
+
+	// 6. Cold edge stubs for conditional branches / br_table entries with Phi moves.
+	for i := range e.coldStubs {
+		st := &e.coldStubs[i]
+		st.off = a.Len()
+		e.emitEdgeMoves(st.pred, st.succ)
+		st.branch = a.Branch()
+	}
+
+	// 6b. Cold out-of-line NaN / min-int / max-int checks for signed FCVTZS fast paths.
+	for i := range e.truncStubs {
+		ts := &e.truncStubs[i]
+		stubOff := a.Len()
+		if !a.PatchBranch19(ts.br1, stubOff) {
+			return 0, errRailIRFallback
+		}
+		if ts.br2 >= 0 && !a.PatchBranch19(ts.br2, stubOff) {
+			return 0, errRailIRFallback
+		}
+		e.loadImmFP(31, ts.minBits, ts.srcF64)
+		a.Fcmp(ts.xReg, 31, ts.srcF64)
+		e.f.trapIf(a64.CondLE, trapTruncOverflow)
+		if ts.checkMax {
+			e.loadImmFP(31, ts.maxBits, ts.srcF64)
+			a.Fcmp(ts.xReg, 31, ts.srcF64)
+			e.f.trapIf(a64.CondGE, trapTruncOverflow)
+		}
+		retBr := a.Branch()
+		if !a.PatchBranch26(retBr, ts.resumeOff) {
+			return 0, errRailIRFallback
+		}
+	}
+
+	// 6c. Trap stubs first so all executable code precedes trailing non-instruction data.
+	f.emitTrapStubs()
+	codeEnd := a.Len()
+
+	// 6d. Out-of-line br_table jump tables (keeps hot dispatch code contiguous in I-cache).
+	for i := range e.jumpTables {
+		jt := &e.jumpTables[i]
+		jt.tableOff = a.Len()
+		if !a.PatchAdr(jt.adrAt, jt.tableOff) {
+			return 0, errRailIRFallback
+		}
+		for k := uint32(0); k < jt.tableCount; k++ {
+			a.B = binary.LittleEndian.AppendUint32(a.B, 0)
+		}
+	}
+
+	// 7. Patch all branches and br_table entries.
+	for _, bp := range e.branchPatches {
+		var tgtOff int
+		switch {
+		case bp.toEpil:
+			tgtOff = epilogueOff
+		case bp.stubIdx >= 0:
+			tgtOff = e.coldStubs[bp.stubIdx].off
+		default:
+			tgtOff = ir.blocks[bp.target].codeOff
+		}
+		if bp.isB19 {
+			if !a.PatchBranch19(bp.at, tgtOff) {
+				return 0, errRailIRFallback
+			}
+		} else {
+			if !a.PatchBranch26(bp.at, tgtOff) {
+				return 0, errRailIRFallback
+			}
+		}
+	}
+	for i := range e.coldStubs {
+		st := &e.coldStubs[i]
+		if !a.PatchBranch26(st.branch, ir.blocks[st.succ].codeOff) {
+			return 0, errRailIRFallback
+		}
+	}
+	for _, tp := range e.tablePatches {
+		tableOff := e.jumpTables[tp.jtIdx].tableOff
+		tgtOff := ir.blocks[tp.target].codeOff
+		if tp.stubIdx >= 0 {
+			tgtOff = e.coldStubs[tp.stubIdx].off
+		}
+		rel := int32(tgtOff - tableOff)
+		a.PatchU32(tableOff+tp.entryIdx*4, uint32(rel))
+	}
+
+	// 8. Literal pool & host adapter patch.
+	if err := f.emitFloatConstPool(); err != nil {
+		return 0, errRailIRFallback
+	}
+	if f.sc != nil {
+		f.sc.codeTailDataBytes = a.Len() - codeEnd
+	}
+	if hostAdapter && !e.wrapperABI && !cachedAdapter {
+		if !a.PatchBranch26(adapterCall, internalOff) {
+			return 0, errRailIRFallback
+		}
+		if f.sc != nil {
+			f.sc.adapterTemplate.observe(f.ft, f.memSizeReg, a.B[:internalOff], f.adapterReturnOff, f.adapterEndOff)
+		}
+	}
+
+	return internalOff, nil
+}
+
+// tryCompileRailIR attempts to compile a hot loop function through Switchyard
+// Level 2 (RailIR SSA + GVN + LICM + Linear-Scan Regalloc + Packed Spill Slots).
+// Returns errRailIRFallback before mutating any emitted code if the function is
+// ineligible or hits any unsupported op / capacity bound.
+func tryCompileRailIR(
+	m *wasm.Module,
+	funcIdx int,
+	body []byte,
+	ft *wasm.CompType,
+	nLocals int,
+	hostAdapter, guardMode, interruptible bool,
+	modGlobals []moduleGlobalPin,
+	hints *funcHintView,
+	gcFrameRoots *shared.GCFrameRootPlan,
+	gcStructHelpers, gcArrayHelpers bool,
+	customInstructions map[uint32]railcore.CustomInstruction,
+	inlineTargets inlineTargetTable,
+	calleeHints []funcHints,
+	immutableTable immutableTableHint,
+	policy CodegenPolicy,
+	sc *scratch,
+) ([]byte, []callReloc, int, error) {
+	if !railIREnabled || os.Getenv("WAGO_RAILIR_DISABLE") == "1" || profileEnabled || interruptible || policy.CompactNative || len(customInstructions) != 0 {
+		return nil, nil, 0, errRailIRFallback
+	}
+	if gcFrameRoots != nil || gcStructHelpers || gcArrayHelpers {
+		return nil, nil, 0, errRailIRFallback
+	}
+	regABI := sigFitsRegABI(ft) && len(ft.Results) <= 1
+	if len(ft.Results) > 1 || (!regABI && !sigFitsRailIRWrapperABI(ft)) {
+		return nil, nil, 0, errRailIRFallback
+	}
+	if _, hasMem1 := m.MemoryType(1); hasMem1 {
+		return nil, nil, 0, errRailIRFallback
+	}
+	if mt0, ok := m.MemoryType(0); ok && (mt0.Limits.Addr64 || mt0.Shared) {
+		return nil, nil, 0, errRailIRFallback
+	}
+	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
+	if !forceAll {
+		hasLoop := hints.flags.has(hintHasLoop)
+		isHotAcyclic := !hasLoop && len(body) >= 160 && len(body) <= 8192 &&
+			((hints.flags.has(hintHasInlineLoopCall) &&
+				((nLocals >= 10 && len(body) <= 1536) ||
+					(hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096) ||
+					(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 32 && len(body) <= 8192))) ||
+				(hints.flags.has(hintHasCall|hintHasNonDirectCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 12 && len(body) <= 4096))
+		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintCallsImport) || hints.hasTailTransfer() {
+			return nil, nil, 0, errRailIRFallback
+		}
+		if len(body) < 160 || len(body) > 98304 || nLocals > railIRMaxLocals {
+			return nil, nil, 0, errRailIRFallback
+		}
+		// On large multi-function modules (e.g. Rust/Go), keep tiny low-local cold
+		// helpers on Level 1 where all locals fit in registers at ~3x lower compile cost.
+		if len(m.Code) >= 32 && len(body) < 320 && nLocals < 10 && !hints.flags.has(hintHasInlineLoopCall) {
+			return nil, nil, 0, errRailIRFallback
+		}
+		// Keep tiny call-free kernels (< 640B, or < 1024B on large modules) on Level 1
+		// where Wago's NEON loop vectorizers shine without RailIR compile overhead.
+		callFreeMin := 640
+		if len(m.Code) >= 64 {
+			callFreeMin = 1024
+		}
+		if hasLoop && !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < callFreeMin && nLocals < 16 {
+			return nil, nil, 0, errRailIRFallback
+		}
+	} else if hints.flags.has(hintModuleEH) || len(body) > 65536 || nLocals > railIRMaxLocals {
+		return nil, nil, 0, errRailIRFallback
+	}
+
+	// Build localTypes slice from params + declared locals in m.Code[funcIdx].
+	c := &m.Code[funcIdx]
+	localTypes := make([]machineType, 0, nLocals)
+	for _, pt := range ft.Params {
+		localTypes = append(localTypes, mtOf(pt))
+	}
+	for _, lr := range c.Locals.Runs {
+		mt := mtOf(lr.Type)
+		for range lr.Count {
+			localTypes = append(localTypes, mt)
+		}
+	}
+
+	var calleeClobbers []calleeClobberSummary
+	var reuseIR *irFunc
+	if sc != nil {
+		calleeClobbers = sc.calleeClobbers
+		if sc.railIR == nil {
+			sc.railIR = acquireIRFunc()
+		}
+		reuseIR = sc.railIR
+	}
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), hints.flags.has(hintHasInlineLoopCall), calleeClobbers, immutableTable, reuseIR)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if reuseIR == nil {
+		defer releaseIRFunc(ir)
+	}
+
+	ir.computeRPO()
+	// Defer small/medium call-free array-map/stencil kernels (<= 3072B, no br_table,
+	// all innermost loops <= 2 blocks) to Level 1 where Wago's NEON SIMD auto-vectorizers
+	// apply. Never defer functions with complex multi-block inner loops (> 2 blocks) or
+	// br_table VMs/parsers that L1 cannot vectorize.
+	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 3072 {
+		hasBrTab := false
+		for _, bid := range ir.rpo {
+			if ir.blocks[bid].term == irTermBrTable {
+				hasBrTab = true
+				break
+			}
+		}
+		if !hasBrTab {
+			if cap(ir.raRPOIdx) < len(ir.blocks) {
+				ir.raRPOIdx = make([]int, len(ir.blocks))
+			} else {
+				ir.raRPOIdx = ir.raRPOIdx[:len(ir.blocks)]
+			}
+			rpoIdx := ir.raRPOIdx
+			for i := range rpoIdx {
+				rpoIdx[i] = -1
+			}
+			for i, bid := range ir.rpo {
+				rpoIdx[bid] = i
+			}
+			hasSimpleMemLoop := false
+			hasComplexInnerLoop := false
+			for ri, bid := range ir.rpo {
+				hdr := &ir.blocks[bid]
+				if !hdr.isLoopHdr {
+					continue
+				}
+				endRPO := ri
+				for _, p := range hdr.preds {
+					if rpoIdx[p] > endRPO {
+						endRPO = rpoIdx[p]
+					}
+				}
+				if hdr.loopEndBlk != railIRNoBlock && rpoIdx[hdr.loopEndBlk] > endRPO {
+					endRPO = rpoIdx[hdr.loopEndBlk]
+				}
+				loopBlks := 0
+				loopNodes := 0
+				hasNested := false
+				hasLoad := false
+				hasStore := false
+				for j := ri; j <= endRPO; j++ {
+					b := &ir.blocks[ir.rpo[j]]
+					if b.loopDepth < hdr.loopDepth {
+						continue
+					}
+					if j > ri && b.isLoopHdr {
+						hasNested = true
+						break
+					}
+					loopBlks++
+					loopNodes += len(b.nodes)
+					for _, nid := range b.nodes {
+						op := ir.nodes[nid].op
+						if op == irLoad {
+							hasLoad = true
+						} else if op == irStore {
+							hasStore = true
+						}
+					}
+				}
+				if !hasNested {
+					if loopBlks <= 2 && loopNodes <= 224 && len(hdr.phis) <= 6 && (hasLoad || hasStore) {
+						hasSimpleMemLoop = true
+					} else {
+						hasComplexInnerLoop = true
+					}
+				}
+			}
+			if hasSimpleMemLoop && !hasComplexInnerLoop {
+				return nil, nil, 0, errRailIRFallback
+			}
+		}
+	}
+	ir.peepholeUmulh()
+	ir.elimRedundantZeroExt()
+	ir.runDCE()
+	idomValid := ir.foldDominatedBranches()
+	switched := ir.foldSwitchChainsToBrTable()
+	if switched {
+		idomValid = false
+		ir.runDCE()
+	}
+	// Keep small/medium call-free loop kernels (< 1024B, < 16 locals) on Level 1
+	// unless they have a jump table / folded switch chain, preserving Level 1's
+	// scalar loop unroller & NEON auto-vectorizers on tight kernels.
+	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) < 1024 && nLocals < 16 && !switched {
+		hasBrTab := false
+		for _, bid := range ir.rpo {
+			if ir.blocks[bid].term == irTermBrTable {
+				hasBrTab = true
+				break
+			}
+		}
+		if !hasBrTab {
+			return nil, nil, 0, errRailIRFallback
+		}
+	}
+	if ir.ifConvertDiamonds() {
+		idomValid = false
+	}
+	if ir.sinkBitmaskSelectChains() {
+		idomValid = false
+	}
+	if ir.hasAnyLoop {
+		if ir.rotateTopTestedLoops(idomValid) {
+			idomValid = false
+			ir.runDCE()
+		}
+		memBelow4GiB := false
+		if guardMode {
+			if mt, ok := m.MemoryType(0); ok && mt.Limits.HasMax && mt.Limits.Max < 65536 {
+				memBelow4GiB = true
+			}
+		}
+		ir.lowerLoopConstDivRem()
+		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers, idomValid)
+		ir.unrollCountedLoops()
+		ir.dedupConstants()
+		ir.runDCE()
+		if ir.hasAnyCall {
+			ir.splitCallFreeLoopExits()
+			ir.splitOuterLoopGaps()
+		}
+	} else {
+		ir.promoteBlockHostBases(guardMode)
+		ir.dedupConstants()
+	}
+
+	var excludeGP regMask
+	if !guardMode {
+		excludeGP = excludeGP.add(X27)
+	}
+	var modGlobMap map[uint32]Reg
+	var roModGlobals map[uint32]Reg
+	if len(modGlobals) > 0 {
+		modGlobMap = make(map[uint32]Reg, len(modGlobals))
+		var funcWrittenGlobals uint64
+		funcWritesHigh := false
+		for _, bid := range ir.rpo {
+			for _, nid := range ir.blocks[bid].nodes {
+				nd := &ir.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				switch nd.op {
+				case irGlobalSet:
+					if nd.imm32 < 64 {
+						funcWrittenGlobals |= 1 << nd.imm32
+					} else {
+						funcWritesHigh = true
+					}
+				case irCall:
+					tgt := int(nd.imm32)
+					if tgt >= 0 && tgt < len(calleeClobbers) && calleeClobbers[tgt].globalsValid {
+						funcWrittenGlobals |= calleeClobbers[tgt].writtenGlobals
+						if calleeClobbers[tgt].writesHighGlobal {
+							funcWritesHigh = true
+						}
+					} else {
+						funcWrittenGlobals = ^uint64(0)
+						funcWritesHigh = true
+					}
+				case irCallIndirect:
+					funcWrittenGlobals = ^uint64(0)
+					funcWritesHigh = true
+				}
+			}
+		}
+		for _, mg := range modGlobals {
+			excludeGP = excludeGP.add(mg.reg)
+			modGlobMap[mg.global] = mg.reg
+			isRO := false
+			if gt, ok := m.GlobalTypeByIndex(mg.global); ok && !gt.Mutable {
+				isRO = true
+			} else if mg.global < 64 {
+				isRO = (funcWrittenGlobals & (1 << mg.global)) == 0
+			} else {
+				isRO = !funcWritesHigh
+			}
+			if isRO {
+				if roModGlobals == nil {
+					roModGlobals = make(map[uint32]Reg, len(modGlobals))
+				}
+				roModGlobals[mg.global] = mg.reg
+			}
+		}
+	}
+
+	var csGP, csFP regMask
+	var csABI bool
+	if sc != nil {
+		csGP = sc.calleeSavedGP
+		csFP = sc.calleeSavedFP
+		csABI = csGP != 0 || csFP != 0
+	}
+	ir.markPreRegAllocFusions()
+	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI, roModGlobals); err != nil {
+		return nil, nil, 0, err
+	}
+
+	// Build a minimal fn host for a64.Asm, adapter, trap stubs, and relocs.
+	sc.reset()
+	sc.asm.DenseIdxDisp = true
+	sc.asm.ReuseIndexedBase = policy.EnabledOption(optIndexedBaseReuse) && !sc.noIndexedReuse
+	sc.asm.DisableLogicalMoveImmediate = !logicalMoveImmediateEnabled ||
+		(!policy.CompactNative && !hints.flags.has(hintHasLoop))
+	sc.asm.AllowSingleNegativeMove32 = policy.EnabledOption(optSingleNegativeMove32)
+	sc.asm.DisableCompactMoveImmediate32 = !compactMoveImmediate32Enabled || !policy.CompactNative
+	sc.codeTailDataBytes = 0
+	sc.asm.Grow(asmCapForBody(len(body)))
+	f := &fn{
+		m:                        m,
+		ft:                       ft,
+		a:                        sc.asm,
+		sc:                       sc,
+		localType:                localTypes,
+		guardMode:                guardMode,
+		policy:                   policy,
+		memSizeReg:               X27,
+		calleeSavedABI:           csABI,
+		calleeSavedGPMask:        csGP,
+		calleeSavedFPMask:        csFP,
+		adapterBacklink:          sc.moduleNeedsAdapterBacklink(calleeHints),
+		traceFuncIdx:             uint32(m.ImportedFuncCount() + funcIdx),
+		immutableLocalTable:      immutableTable.local,
+		immutablePreparedTable:   immutableTable.preparedLocal,
+		immutablePreparedTargets: immutableTable.preparedTargets,
+		immutableTableType:       immutableTable.typeKey,
+		immutableTableTyped:      immutableTable.typed,
+		monomorphicTarget:        immutableTable.monomorphicTarget,
+		calleeHints:              calleeHints,
+	}
+	if guardMode || len(m.Memories) == 0 {
+		f.memSizeReg = regNone
+	}
+	f.installModuleGlobals(modGlobals)
+	em := &irEmitter{
+		f:            f,
+		ir:           ir,
+		wrapperABI:   !regABI,
+		modGlobalReg: modGlobMap,
+	}
+	internalOff, err := em.emitFunction(hostAdapter)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	code := make([]byte, len(f.a.B))
+	copy(code, f.a.B)
+	return code, f.relocs, internalOff, nil
+}
