@@ -465,14 +465,14 @@ func acquireIRFunc() *irFunc {
 func releaseIRFunc(f *irFunc) {
 	// Trim oversized transient buffers before returning to pool so peak compile RSS
 	// stays bounded while normal/large arenas reuse memory without madvise churn.
-	if cap(f.raLiveIn) > 262144 {
+	if cap(f.raLiveIn) > 524288 {
 		f.raLiveIn = nil
 		f.raLiveOut = nil
 	}
-	if cap(f.raCSLiveVals) > 65536 {
+	if cap(f.raCSLiveVals) > 262144 {
 		f.raCSLiveVals = nil
 	}
-	if cap(f.nodes) <= 32768 && cap(f.blocks) <= 4096 {
+	if cap(f.nodes) <= 65536 && cap(f.blocks) <= 8192 {
 		railIRScratchPool.Put(f)
 	}
 }

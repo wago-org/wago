@@ -4464,6 +4464,9 @@ func tryCompileRailIR(
 		}
 	}
 	if ir.hasAnyLoop {
+		if ir.rotateTopTestedLoops(idomValid) {
+			idomValid = false
+		}
 		memBelow4GiB := false
 		if guardMode {
 			if mt, ok := m.MemoryType(0); ok && mt.Limits.HasMax && mt.Limits.Max < 65536 {

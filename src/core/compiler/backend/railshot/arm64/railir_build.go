@@ -312,6 +312,26 @@ func (b *irBuilder) newBlock(loopDepth uint8) (uint16, error) {
 		return railIRNoBlock, errRailIRFallback
 	}
 	id := uint16(len(b.fn.blocks))
+	if int(id) < cap(b.fn.blocks) {
+		b.fn.blocks = b.fn.blocks[:id+1]
+		blk := &b.fn.blocks[id]
+		preds := blk.preds[:0]
+		nodes := blk.nodes[:0]
+		phis := blk.phis[:0]
+		*blk = irBlock{
+			id:         id,
+			preds:      preds,
+			nodes:      nodes,
+			phis:       phis,
+			loopDepth:  loopDepth,
+			loopEndBlk: railIRNoBlock,
+			idom:       railIRNoBlock,
+			termCond:   railIRNoVal,
+			succ0:      railIRNoBlock,
+			succ1:      railIRNoBlock,
+		}
+		return id, nil
+	}
 	b.fn.blocks = append(b.fn.blocks, irBlock{
 		id:         id,
 		loopDepth:  loopDepth,
@@ -611,19 +631,19 @@ func buildRailIR(
 	})
 
 	r := wasm.NewReader(body)
-	if cap(b.defPool) <= 65536 {
+	if cap(b.defPool) <= 262144 {
 		irf.raDefPool = b.defPool[:0]
 	} else {
 		irf.raDefPool = nil
 	}
 	if err := b.lowerStream(r, false); err != nil {
-		if cap(b.defPool) <= 65536 {
+		if cap(b.defPool) <= 262144 {
 			irf.raDefPool = b.defPool[:0]
 		}
 		releaseIRFunc(irf)
 		return nil, err
 	}
-	if cap(b.defPool) <= 65536 {
+	if cap(b.defPool) <= 262144 {
 		irf.raDefPool = b.defPool[:0]
 	} else {
 		irf.raDefPool = nil
