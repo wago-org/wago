@@ -2742,7 +2742,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	loopLocalPinSites := uint16(0)
 	safeColdLocalCalls := f.opt(optColdCallLocalPins) && !hints.flags.has(hintHasNonDirectCall|hintCallsImport) &&
 		(!hints.flags.has(hintHasLoopCall) || localLoopPinsEnabled)
-	safeLoopLocalCalls := safeColdLocalCalls && hints.flags.has(hintHasLoopCall)
+	safeLoopLocalCalls := hasCall && safeColdLocalCalls && hints.flags.has(hintHasLoopCall)
 	safeMemoryCallPins := ((hints.flags.has(hintCallsSelf) && m.ImportedFuncCount() == 0) || safeColdLocalCalls) && len(m.Tables) == 0
 	if safeLoopLocalCalls && safeMemoryCallPins && !(hints.flags.has(hintCallsSelf) && m.ImportedFuncCount() == 0) {
 		loopLocalPinSites = hints.callRelocSiteCount()
@@ -2753,7 +2753,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// of modules with imports and the ordinary call-making pool: imports, indirect
 	// calls, tables and unproven sites have wider fixed-register surfaces. The
 	// assignment gate below charges every known boundary before using it.
-	if loopLocalPinSites != 0 && m.ImportedFuncCount() == 0 && f.opt(optX8Pin) && !f.reserved.has(X8) {
+	if hasCall && loopLocalPinSites != 0 && m.ImportedFuncCount() == 0 && f.opt(optX8Pin) && !f.reserved.has(X8) {
 		gpPool = append(gpPool, X8)
 	}
 	if touchesMemory && hasCall && !safeMemoryCallPins {
