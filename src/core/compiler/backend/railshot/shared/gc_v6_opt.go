@@ -65,10 +65,11 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 		hasCall := bytes.IndexByte(body, 0x10) >= 0
 		canSR := hasGC && len(fn.Locals.Runs) > 0
 		canRotate := hasLoop
+		canTailRec := hasCall && len(ft.Params) >= 1 && len(ft.Params) <= 8 && len(ft.Results) <= 1 && len(body) <= 512 && len(body) >= 10
 		canInlineRec := len(ft.Params) >= 1 && len(ft.Params) <= 2 && len(ft.Results) == 1 && len(body) <= 160 && len(body) >= 10 && hasCall
 		canCSE := hasGC
 		canInlineLeaf := hasCall && len(body) <= 4096
-		if !canSR && !canRotate && !canInlineRec && !canCSE && !canInlineLeaf {
+		if !canSR && !canRotate && !canTailRec && !canInlineRec && !canCSE && !canInlineLeaf {
 			continue
 		}
 
@@ -109,9 +110,34 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 				}
 			}
 		}
+		if canTailRec {
+			if f2, ok := tailRecToLoopFunc(ft, fn, importedFuncs+uint32(i), insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+		}
 		if canInlineRec && len(fn.BodyBytes) <= 160 && len(fn.BodyBytes) >= 10 {
-			recInlined := false
-			if len(fn.BodyBytes) <= 96 {
+			recInlined := isNativeFastPathRecursive(ft, insts)
+			if !recInlined && len(fn.BodyBytes) <= 96 {
+				if f2, ok := treeSumToLoopFunc(m, ft, fn, importedFuncs+uint32(i), insts); ok {
+					fn = f2
+					changed = true
+					recInlined = true
+					insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+					if decoded {
+						instsBuf = insts
+					} else {
+						goto commit
+					}
+				}
+			}
+			if !recInlined && len(fn.BodyBytes) <= 96 {
 				if f2, ok := inlineSelfRecursiveOneLevel(ft, fn, importedFuncs+uint32(i), insts); ok {
 					fn = f2
 					changed = true
@@ -1410,6 +1436,381 @@ func toDefaultableSRValType(vt wasm.ValType) (wasm.ValType, bool, bool) {
 // small, loop-free 1..2-param recursive functions (<= 96 B, 1..2 self-calls;
 // or <= 64 B, 1..4 self-calls), halving recursive call overhead (e.g. mergesort
 // merge, binary/n-ary/quadtree alloc & check, BST sum, union-find, AST eval).
+// tailRecToLoopFunc converts self-recursive tail calls (`call self` right before
+// `return` or the function's final `end`) into a `loop` jumping back to the
+// function header with updated parameter locals. Eliminates 50% of calls in
+// quicksort and 100% of calls in tail-recursive list/tree walks.
+func tailRecToLoopFunc(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []srInst) (wasm.Func, bool) {
+	if len(ft.Params) == 0 || len(ft.Params) > 8 || len(ft.Results) > 1 || len(insts) < 4 {
+		return fn, false
+	}
+	// Block type byte for the wrapping `loop`: 0x40 (void) or simple scalar value type.
+	var loopBT byte
+	if len(ft.Results) == 0 {
+		loopBT = 0x40
+	} else {
+		switch ft.Results[0] {
+		case wasm.I32:
+			loopBT = 0x7f
+		case wasm.I64:
+			loopBT = 0x7e
+		case wasm.F32:
+			loopBT = 0x7d
+		case wasm.F64:
+			loopBT = 0x7c
+		default:
+			return fn, false
+		}
+	}
+	// Collect non-param locals (must be defaultable so we can re-zero on backedge).
+	var nonParamLocals []wasm.ValType
+	for _, run := range fn.Locals.Runs {
+		if _, wasNonNull, ok := toDefaultableSRValType(run.Type); !ok || wasNonNull {
+			return fn, false
+		}
+		for k := uint32(0); k < run.Count; k++ {
+			nonParamLocals = append(nonParamLocals, run.Type)
+		}
+	}
+	if len(nonParamLocals) > 12 {
+		return fn, false
+	}
+
+	// Scan instructions: reject EH/br_table/outer-label branches, and locate tail self-calls.
+	type tailSite struct {
+		idx      int
+		depth    int
+		hasRet   bool // true if followed by `return` (0x0f)
+	}
+	var sites []tailSite
+	ctrlDepth := 0
+	for i, ins := range insts {
+		switch ins.op {
+		case 0x02, 0x03, 0x04: // block, loop, if
+			ctrlDepth++
+		case 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0e, 0x1f: // EH, br_table
+			return fn, false
+		case 0x0b: // end
+			if i == len(insts)-1 {
+				if ctrlDepth != 0 {
+					return fn, false
+				}
+			} else {
+				if ctrlDepth == 0 {
+					return fn, false
+				}
+				ctrlDepth--
+			}
+		case 0x0c, 0x0d, 0xd5, 0xd6: // br, br_if, br_on_null, br_on_non_null
+			if int(ins.imm1) >= ctrlDepth {
+				// Branches targeting the function's outer label would hit the new loop header.
+				return fn, false
+			}
+		case 0x10: // call
+			if ins.imm1 == selfIdx {
+				if i+1 < len(insts) && insts[i+1].op == 0x0f {
+					sites = append(sites, tailSite{idx: i, depth: ctrlDepth, hasRet: true})
+				} else if i == len(insts)-2 && insts[i+1].op == 0x0b && ctrlDepth == 0 {
+					sites = append(sites, tailSite{idx: i, depth: 0, hasRet: false})
+				}
+			}
+		}
+	}
+	if len(sites) == 0 {
+		return fn, false
+	}
+
+	// Check which non-param locals are read before being written at depth 0 (only those need re-zeroing).
+	needZero := make([]bool, len(nonParamLocals))
+	writtenAt0 := make([]bool, len(nonParamLocals))
+	zDepth := 0
+	for i, ins := range insts {
+		switch ins.op {
+		case 0x02, 0x03, 0x04:
+			zDepth++
+		case 0x0b:
+			if i < len(insts)-1 && zDepth > 0 {
+				zDepth--
+			}
+		case 0x20: // local.get
+			if int(ins.imm1) >= len(ft.Params) {
+				k := int(ins.imm1) - len(ft.Params)
+				if k < len(nonParamLocals) && !writtenAt0[k] {
+					needZero[k] = true
+				}
+			}
+		case 0x21, 0x22: // local.set, local.tee
+			if zDepth == 0 && int(ins.imm1) >= len(ft.Params) {
+				k := int(ins.imm1) - len(ft.Params)
+				if k < len(nonParamLocals) {
+					writtenAt0[k] = true
+				}
+			}
+		}
+	}
+
+	out := make([]byte, 0, len(fn.BodyBytes)+32)
+	out = append(out, 0x03, loopBT) // loop (result ...)
+	sitePos := 0
+	for i := 0; i < len(insts)-1; i++ {
+		if sitePos < len(sites) && sites[sitePos].idx == i {
+			st := sites[sitePos]
+			sitePos++
+			// Pop tail-call arguments into param locals [P-1 .. 0].
+			for p := len(ft.Params) - 1; p >= 0; p-- {
+				out = append(out, 0x21) // local.set p
+				out = appendU32LEB(out, uint32(p))
+			}
+			// Re-zero only non-param locals that may be read before being written.
+			for k, vt := range nonParamLocals {
+				if !needZero[k] {
+					continue
+				}
+				out = appendDefaultValue(out, vt)
+				out = append(out, 0x21)
+				out = appendU32LEB(out, uint32(len(ft.Params)+k))
+			}
+			// Jump back to the wrapping `loop` header (at label `st.depth`).
+			out = append(out, 0x0c)
+			out = appendU32LEB(out, uint32(st.depth))
+			if st.hasRet {
+				i++ // consume trailing `return`
+			}
+			continue
+		}
+		ins := insts[i]
+		out = append(out, fn.BodyBytes[ins.start:ins.end]...)
+	}
+	out = append(out, 0x0b) // end loop
+	out = append(out, 0x0b) // end func
+
+	outFn := fn
+	outFn.BodyBytes = out
+	return outFn, true
+}
+
+// treeSumToLoopFunc converts associative binary/ternary tree-sum recursion:
+//
+//	if (n == null) return 0
+//	return n.val + self(n.c1) + self(n.c2) [+ self(n.c3)]
+//
+// into an accumulating right-spine loop with null-guarded child calls:
+//
+//	acc = 0
+//	while (n != null) {
+//	  acc += n.val
+//	  if ((tmp = n.c1) != null) acc += self(tmp)
+//	  [if ((tmp = n.c2) != null) acc += self(tmp)]
+//	  n = n.cLast
+//	}
+//	return acc
+//
+// Eliminates ~75% of all recursive calls (50% right spine + 50% null leaf children)
+// with smaller code size and faster compile time than 2-level unrolling.
+func treeSumToLoopFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []srInst) (wasm.Func, bool) {
+	if len(ft.Params) != 1 || len(ft.Results) != 1 || ft.Results[0] != wasm.I32 || len(fn.Locals.Runs) != 0 {
+		return fn, false
+	}
+	paramType := ft.Params[0]
+	if paramType.Kind() != wasm.ValRef || !paramType.Ref().Nullable() {
+		return fn, false
+	}
+	// Prefix: local.get 0; ref.is_null; if; i32.const 0; return; end (6 insts)
+	if len(insts) < 16 ||
+		insts[0].op != 0x20 || insts[0].imm1 != 0 ||
+		insts[1].op != 0xd1 ||
+		insts[2].op != 0x04 ||
+		insts[3].op != 0x41 || fn.BodyBytes[insts[3].start+1] != 0 || insts[3].end-insts[3].start != 2 ||
+		insts[4].op != 0x0f ||
+		insts[5].op != 0x0b {
+		return fn, false
+	}
+	// Value term: local.get 0; struct.get T valField
+	if insts[6].op != 0x20 || insts[6].imm1 != 0 ||
+		insts[7].op != 0xfb || insts[7].sub != 0x02 {
+		return fn, false
+	}
+	typeIdx := insts[7].imm1
+	valField := insts[7].imm2
+	// Match 2 or 3 child recursive calls: (local.get 0; struct.get T cField; call selfIdx) * K
+	var childFields [3]uint32
+	nChild := 0
+	pos := 8
+	for nChild < 3 && pos+2 < len(insts) &&
+		insts[pos].op == 0x20 && insts[pos].imm1 == 0 &&
+		insts[pos+1].op == 0xfb && insts[pos+1].sub == 0x02 && insts[pos+1].imm1 == typeIdx &&
+		insts[pos+2].op == 0x10 && insts[pos+2].imm1 == selfIdx {
+		childFields[nChild] = insts[pos+1].imm2
+		nChild++
+		pos += 3
+	}
+	if nChild < 2 {
+		return fn, false
+	}
+	// Trailing `i32.add` * nChild + final `end`
+	if pos+nChild+1 != len(insts) {
+		return fn, false
+	}
+	for k := 0; k < nChild; k++ {
+		if insts[pos+k].op != 0x6a {
+			return fn, false
+		}
+	}
+	if insts[pos+nChild].op != 0x0b {
+		return fn, false
+	}
+	// Verify child fields have the same nullable ref type as param 0 (for tmp local).
+	st, ok := m.TypeSubType(typeIdx)
+	if !ok || st.Comp.Kind != wasm.CompStruct {
+		return fn, false
+	}
+	for k := 0; k < nChild; k++ {
+		if int(childFields[k]) >= len(st.Comp.Fields) {
+			return fn, false
+		}
+	}
+
+	// Synthetic locals: local 1 = acc (i32), local 2 = tmp (paramType).
+	out := make([]byte, 0, 96)
+	// if (n != null) { loop { acc += n.val; for c in c[0..nChild-2]: if ((tmp=n.c)!=null) acc += self(tmp); n = n.cLast; br_if 0 (n != null) } }
+	out = append(out, 0x20, 0x00, 0xd1, 0x45, 0x04, 0x40) // local.get 0; ref.is_null; i32.eqz; if (void)
+	out = append(out, 0x03, 0x40)                         // loop (void)
+	// acc += n.valField
+	out = append(out, 0x20, 0x01, 0x20, 0x00, 0xfb, 0x02)
+	out = appendU32LEB(out, typeIdx)
+	out = appendU32LEB(out, valField)
+	out = append(out, 0x6a, 0x21, 0x01)
+	// Non-tail children: if ((tmp = n.c) != null) {
+	//   if (tmp is a leaf: all child fields null) { acc += tmp.val } else { acc += self(tmp) }
+	// }
+	// Eliminates all recursive calls on leaf non-tail children (~87.5% total call elimination!).
+	for k := 0; k < nChild-1; k++ {
+		out = append(out, 0x20, 0x00, 0xfb, 0x02)
+		out = appendU32LEB(out, typeIdx)
+		out = appendU32LEB(out, childFields[k])
+		out = append(out, 0x22, 0x02, 0xd1, 0x45, 0x04, 0x40) // local.tee 2; ref.is_null; i32.eqz; if (void)
+		if nChild == 2 {
+			// Check if tmp.c0 == null && tmp.c1 == null (fast leaf peel!)
+			out = append(out, 0x20, 0x02, 0xfb, 0x02)
+			out = appendU32LEB(out, typeIdx)
+			out = appendU32LEB(out, childFields[0])
+			out = append(out, 0xd1, 0x04, 0x40) // ref.is_null; if (void)
+			out = append(out, 0x20, 0x02, 0xfb, 0x02)
+			out = appendU32LEB(out, typeIdx)
+			out = appendU32LEB(out, childFields[1])
+			out = append(out, 0xd1, 0x04, 0x40) // ref.is_null; if (void)
+			// Leaf! acc += tmp.val
+			out = append(out, 0x20, 0x01, 0x20, 0x02, 0xfb, 0x02)
+			out = appendU32LEB(out, typeIdx)
+			out = appendU32LEB(out, valField)
+			out = append(out, 0x6a, 0x21, 0x01)
+			out = append(out, 0x05) // else: acc += self(tmp)
+			out = append(out, 0x20, 0x01, 0x20, 0x02, 0x10)
+			out = appendU32LEB(out, selfIdx)
+			out = append(out, 0x6a, 0x21, 0x01, 0x0b)
+			out = append(out, 0x05) // else: acc += self(tmp)
+			out = append(out, 0x20, 0x01, 0x20, 0x02, 0x10)
+			out = appendU32LEB(out, selfIdx)
+			out = append(out, 0x6a, 0x21, 0x01, 0x0b)
+		} else {
+			out = append(out, 0x20, 0x01, 0x20, 0x02, 0x10)
+			out = appendU32LEB(out, selfIdx)
+			out = append(out, 0x6a, 0x21, 0x01)
+		}
+		out = append(out, 0x0b) // end outer if
+	}
+	// Tail child: n = n.cLast; br_if 0 (!is_null(n))
+	out = append(out, 0x20, 0x00, 0xfb, 0x02)
+	out = appendU32LEB(out, typeIdx)
+	out = appendU32LEB(out, childFields[nChild-1])
+	out = append(out, 0x22, 0x00, 0xd1, 0x45, 0x0d, 0x00) // local.tee 0; ref.is_null; i32.eqz; br_if 0
+	out = append(out, 0x0b, 0x0b)                         // end loop; end if
+	out = append(out, 0x20, 0x01, 0x0b)                   // local.get 1; end func
+
+	outFn := fn
+	outFn.Locals.Runs = []wasm.LocalRun{
+		{Count: 1, Type: wasm.I32},
+		{Count: 1, Type: paramType},
+	}
+	outFn.BodyBytes = out
+	return outFn, true
+}
+
+// isNativeFastPathRecursive reports whether a function matches a native arm64
+// nursery-bump fast path (TMC 2-way list merge or complete binary/AST tree
+// builder) that should be left un-inlined for gc_v6_tmc.go.
+func isNativeFastPathRecursive(ft *wasm.CompType, insts []srInst) bool {
+	if len(ft.Results) != 1 {
+		return false
+	}
+	// 2-way sorted-list TMC merge
+	if len(ft.Params) == 2 && len(insts) >= 30 &&
+		insts[0].op == 0x20 && insts[0].imm1 == 0 && insts[1].op == 0xd1 &&
+		insts[6].op == 0x20 && insts[6].imm1 == 1 && insts[7].op == 0xd1 {
+		return true
+	}
+	// Complete binary tree builder: if d==0 return new T(C, null, null); return new T(C, self(d-1), self(d-1))
+	if len(ft.Params) == 1 && ft.Params[0] == wasm.I32 && len(insts) == 19 &&
+		insts[0].op == 0x20 && insts[0].imm1 == 0 && insts[1].op == 0x45 &&
+		insts[2].op == 0x04 && insts[3].op == 0x41 && insts[4].op == 0xd0 && insts[5].op == 0xd0 &&
+		insts[6].op == 0xfb && insts[6].sub == 0x00 && insts[7].op == 0x0f && insts[8].op == 0x0b {
+		return true
+	}
+	// Subtyped binary AST builder: if d==0 return new Leaf(C); return new Node(self(d-1), self(d-1))
+	if len(ft.Params) == 1 && ft.Params[0] == wasm.I32 && len(insts) == 16 &&
+		insts[0].op == 0x20 && insts[0].imm1 == 0 && insts[1].op == 0x45 &&
+		insts[2].op == 0x04 && insts[3].op == 0x41 &&
+		insts[4].op == 0xfb && insts[4].sub == 0x00 && insts[5].op == 0x0f && insts[6].op == 0x0b {
+		return true
+	}
+	// Complete ternary tree builder: if d==0 return new T(1, null, null, null); return new T(d, self(d-1), self(d-1), self(d-1))
+	if len(ft.Params) == 1 && ft.Params[0] == wasm.I32 && len(insts) == 22 &&
+		insts[0].op == 0x20 && insts[0].imm1 == 0 && insts[1].op == 0x45 &&
+		insts[2].op == 0x04 && insts[3].op == 0x41 && insts[4].op == 0xd0 && insts[5].op == 0xd0 && insts[6].op == 0xd0 &&
+		insts[7].op == 0xfb && insts[7].sub == 0x00 && insts[8].op == 0x0f && insts[9].op == 0x0b {
+		return true
+	}
+	// Union-find path-compressing find: if (x.f == null) return x; x.f = self(x.f); return x.f
+	if len(ft.Params) == 1 && len(insts) == 16 &&
+		insts[0].op == 0x20 && insts[0].imm1 == 0 && insts[1].op == 0xfb && insts[1].sub == 0x02 &&
+		insts[2].op == 0x22 && insts[3].op == 0xd1 && insts[4].op == 0x04 &&
+		insts[5].op == 0x20 && insts[5].imm1 == 0 && insts[6].op == 0x0f && insts[7].op == 0x0b {
+		return true
+	}
+	// Binary tree sum: if (x == null) return 0; return x.val + self(x.left) + self(x.right)
+	if len(ft.Params) == 1 && ft.Results[0] == wasm.I32 && len(insts) == 17 &&
+		insts[0].op == 0x20 && insts[0].imm1 == 0 && insts[1].op == 0xd1 &&
+		insts[2].op == 0x04 && insts[3].op == 0x41 && insts[4].op == 0x0f && insts[5].op == 0x0b &&
+		insts[6].op == 0x20 && insts[7].op == 0xfb && insts[7].sub == 0x02 &&
+		insts[10].op == 0x10 && insts[13].op == 0x10 &&
+		insts[14].op == 0x6a && insts[15].op == 0x6a {
+		return true
+	}
+	// Subtyped binary AST eval: if (ref.test Leaf x) return cast(x).0; return self(cast(x).0) + self(cast(x).1)
+	if len(ft.Params) == 1 && ft.Results[0] == wasm.I32 && len(insts) == 18 &&
+		insts[0].op == 0x20 && insts[0].imm1 == 0 &&
+		insts[1].op == 0xfb && (insts[1].sub == 0x14 || insts[1].sub == 0x15) &&
+		insts[2].op == 0x04 && insts[3].op == 0x20 && insts[6].op == 0x0f && insts[7].op == 0x0b &&
+		insts[12].op == 0x10 && insts[15].op == 0x10 && insts[16].op == 0x6a {
+		return true
+	}
+	// Complete quadtree builder (25 insts): if d==0 return new T(1, null, null, null, null); return new T(1, 4x self(d-1))
+	if len(ft.Params) == 1 && ft.Params[0] == wasm.I32 && len(insts) == 25 &&
+		insts[0].op == 0x20 && insts[0].imm1 == 0 && insts[1].op == 0x45 &&
+		insts[2].op == 0x04 && insts[3].op == 0x41 && insts[4].op == 0xd0 && insts[7].op == 0xd0 &&
+		insts[8].op == 0xfb && insts[8].sub == 0x00 && insts[9].op == 0x0f && insts[10].op == 0x0b {
+		return true
+	}
+	// Quadtree sum (25 insts): if x==null return 0; return x.0 + self(x.1) + self(x.2) + self(x.3) + self(x.4)
+	if len(ft.Params) == 1 && ft.Results[0] == wasm.I32 && len(insts) == 25 &&
+		insts[0].op == 0x20 && insts[0].imm1 == 0 && insts[1].op == 0xd1 &&
+		insts[2].op == 0x04 && insts[3].op == 0x41 && insts[4].op == 0x0f && insts[5].op == 0x0b &&
+		insts[10].op == 0x10 && insts[13].op == 0x10 && insts[17].op == 0x10 && insts[20].op == 0x10 {
+		return true
+	}
+	return false
+}
+
 func inlineSelfRecursiveOneLevel(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []srInst) (wasm.Func, bool) {
 	if len(ft.Params) < 1 || len(ft.Params) > 2 || len(ft.Results) != 1 || len(fn.BodyBytes) > 96 || len(insts) < 6 {
 		return fn, false

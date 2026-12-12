@@ -3052,6 +3052,9 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		return fmt.Errorf("call_ref: type %d exceeds bounded native identity", typeIdx)
 	}
 
+	if f.tryEmitV6CallRefPIC(typeIdx, ft, canon) {
+		return nil
+	}
 	f.materializePendingTraps()
 	ref := f.materialize(f.popValue())
 	var rootOffsets []uint32

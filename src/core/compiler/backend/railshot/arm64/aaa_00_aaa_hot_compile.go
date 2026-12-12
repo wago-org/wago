@@ -3018,7 +3018,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	}
 
 	if regABI {
-		internalOff, err := f.emitRegABI(c, hostAdapter, hints.localScore, hints.flags.has(hintHasFloatConst), hints)
+		internalOff, err := f.emitRegABI(c, funcIdx, hostAdapter, hints.localScore, hints.flags.has(hintHasFloatConst), hints)
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -3077,6 +3077,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		// Load pinned v6 GC registers (X20 = MUTATOR_CTX, X19 = CAGE_BASE) once
 		// at function entry; hostCallStub preserves X19/X20 across parked calls.
 		f.emitLoadV6GCRegs()
+		f.tryEmitV6TMCMergeFastPath(c, funcIdx, ft, -1)
 	}
 	if err := f.runBody(c); err != nil {
 		return nil, nil, 0, err
@@ -3773,7 +3774,7 @@ func (f *fn) emitHostAdapter(np, rN int) int {
 // the internal entry takes args in GP/V registers and returns numeric results
 // in independent GP/FP banks.
 // Returns the internal entry's offset within the function's code.
-func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, hasFloatConst bool, intConstHints *funcHintView) (int, error) {
+func (f *fn) emitRegABI(c *wasm.Func, funcIdx int, hostAdapter bool, localScores []uint32, hasFloatConst bool, intConstHints *funcHintView) (int, error) {
 	a := f.a
 	np, rN := f.nParams, len(f.ft.Results)
 
@@ -3950,6 +3951,9 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, ha
 		// function, so derive the function-local adjusted limit here rather than in
 		// the host adapter alone.
 		f.a.SubImm64(f.memLimitReg, f.memSizeReg, uint32(f.memLimitExtent))
+	}
+	if (f.gcStructHelpers || f.gcArrayHelpers) && f.gcDisableLegacyHandleCast {
+		f.tryEmitV6TMCMergeFastPath(c, funcIdx, f.ft, internalOff)
 	}
 	if err := f.runBody(c); err != nil {
 		return 0, err
