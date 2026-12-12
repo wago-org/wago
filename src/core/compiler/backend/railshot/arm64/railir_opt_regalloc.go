@@ -1547,6 +1547,32 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 			continue
 		}
 
+		// Reject if any hdr.phi's initVal or nextVal is defined inside hdr.nodes
+		// (since hdr.nodes will be retired/deleted).
+		hdrNodeSet := make(map[uint16]bool, liveHdrNodes)
+		for _, nid := range hdr.nodes {
+			if !f.nodes[nid].dead {
+				hdrNodeSet[nid] = true
+			}
+		}
+		for _, pp := range phiPairs {
+			if hdrNodeSet[pp.initVal] || hdrNodeSet[pp.nextVal] {
+				okPhis = false
+				break
+			}
+		}
+		if !okPhis {
+			continue
+		}
+
+		// Ensure exitID is cleanly outside the loop (either already at pre.loopDepth,
+		// or a pure empty if-merge trampoline inside Wasm `(loop (if ...))`).
+		if exit.loopDepth >= hdr.loopDepth {
+			if exit.isLoopHdr || exit.term != irTermJump || len(exit.nodes) != 0 || exit.succ0 == railIRNoBlock || f.blocks[exit.succ0].loopDepth >= hdr.loopDepth {
+				continue
+			}
+		}
+
 		curNat++
 		natEpoch[hdrID] = curNat
 		natQ = natQ[:0]
@@ -1562,13 +1588,18 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				}
 			}
 		}
-
-		hdrNodeSet := make(map[uint16]bool, liveHdrNodes)
-		for _, nid := range hdr.nodes {
-			if !f.nodes[nid].dead {
-				hdrNodeSet[nid] = true
+		// Compute actual max-RPO block inside the natural loop for body.loopEndBlk.
+		maxNatBlk := latchID
+		maxNatRPO := rpoIdx[latchID]
+		for _, nb := range natQ {
+			if rpoIdx[nb] > maxNatRPO {
+				maxNatRPO = rpoIdx[nb]
+				maxNatBlk = nb
 			}
 		}
+		// Fast check: scan only blocks strictly after hdrID in RPO (since hdrID
+		// dominates every use of hdr.nodes and hdr.phis, no block before hdrRPO
+		// can reference them!).
 		phiNeedsExit := make([]bool, len(phiPairs))
 		badUse := false
 		checkUse := func(useBlk uint16, v uint16) {
@@ -1591,16 +1622,14 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				}
 			}
 		}
-		for _, bid := range f.rpo {
-			if badUse {
-				break
-			}
+		for sri := hdrRPO + 1; sri < len(f.rpo) && !badUse; sri++ {
+			bid := f.rpo[sri]
 			b := &f.blocks[bid]
-			if bid != hdrID && b.termCond != railIRNoVal {
+			if b.termCond != railIRNoVal {
 				checkUse(bid, b.termCond)
 			}
 			for _, pnid := range b.phis {
-				if f.nodes[pnid].dead || bid == hdrID {
+				if f.nodes[pnid].dead {
 					continue
 				}
 				p := &f.phis[f.nodes[pnid].arg0]
@@ -1610,9 +1639,6 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 						checkUse(inp.pred, inp.val)
 					}
 				}
-			}
-			if bid == hdrID {
-				continue
 			}
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
@@ -1647,6 +1673,25 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 					checkUse(bid, nd.arg0)
 					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
 						checkUse(bid, nd.arg1)
+					}
+				}
+			}
+		}
+		// Also check outer loop-header Phis whose predecessor is in [hdrRPO+1..end].
+		for sri := 0; sri < hdrRPO && !badUse; sri++ {
+			b := &f.blocks[f.rpo[sri]]
+			if !b.isLoopHdr {
+				continue
+			}
+			for _, pnid := range b.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				p := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < p.inCount; k++ {
+					inp := f.phiInputs[p.inStart+uint32(k)]
+					if inp.pred != railIRNoBlock && rpoIdx[inp.pred] > hdrRPO {
+						checkUse(inp.pred, inp.val)
 					}
 				}
 			}
@@ -1724,13 +1769,12 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 		hdr.phis = nil
 		body.isLoopHdr = true
 		hdr.isLoopHdr = false
-		if hdr.loopEndBlk == hdrID {
-			body.loopEndBlk = latchID
-		} else {
-			body.loopEndBlk = hdr.loopEndBlk
-		}
+		body.loopEndBlk = maxNatBlk
 		hdr.loopEndBlk = railIRNoBlock
 		hdr.loopDepth = pre.loopDepth
+		if exit.loopDepth >= body.loopDepth {
+			exit.loopDepth = pre.loopDepth
+		}
 		for _, pnid := range body.phis {
 			f.nodes[pnid].block = bodyID
 			p := &f.phis[f.nodes[pnid].arg0]
@@ -6572,22 +6616,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						}
 					}
 					if bestReg != regNone {
-						// Check if evicting a cold non-clobbered active interval is strictly cheaper
-						// than saving/restoring bestReg at every call inside iv!
-						cheaperVictim := false
-						for _, a := range active {
-							if a.pinnedUntil > iv.start || clob.has(a.reg) {
-								continue
-							}
-							if a.weight < bestCost && a.weight < iv.weight {
-								cheaperVictim = true
-								break
-							}
-						}
-						if !cheaperVictim {
-							allowCallerSave = true
-							pick = bestReg
-						}
+						allowCallerSave = true
+						pick = bestReg
 					}
 				}
 			}
