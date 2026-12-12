@@ -430,14 +430,8 @@ var railIRScratchPool = sync.Pool{
 	},
 }
 
-func acquireIRFunc() *irFunc {
-	f := railIRScratchPool.Get().(*irFunc)
+func resetIRFunc(f *irFunc) *irFunc {
 	f.nodes = f.nodes[:0]
-	for i := range f.blocks {
-		f.blocks[i].preds = f.blocks[i].preds[:0]
-		f.blocks[i].nodes = f.blocks[i].nodes[:0]
-		f.blocks[i].phis = f.blocks[i].phis[:0]
-	}
 	f.blocks = f.blocks[:0]
 	f.phis = f.phis[:0]
 	f.phiInputs = f.phiInputs[:0]
@@ -460,6 +454,10 @@ func acquireIRFunc() *irFunc {
 	f.hasAnyLoop = false
 	f.fused = f.fused[:0]
 	return f
+}
+
+func acquireIRFunc() *irFunc {
+	return resetIRFunc(railIRScratchPool.Get().(*irFunc))
 }
 
 func releaseIRFunc(f *irFunc) {

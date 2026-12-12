@@ -717,6 +717,7 @@ type scratch struct {
 	symbolicLoop          *symbolicLoopScratch
 	linearTreePlan        *linearIntegerTree
 	compareAndPlan        *compareAndPlan
+	railIR                *irFunc
 	classifier            wasm.ModuleInstructionClassifier
 	moduleTypes           moduleTypeCache
 	hostSegmentProofs     *shared.HostSegmentProofs

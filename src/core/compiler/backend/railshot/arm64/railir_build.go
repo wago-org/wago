@@ -537,6 +537,7 @@ func buildRailIR(
 	inHotCaller bool,
 	calleeClobbers []calleeClobberSummary,
 	immutableTable immutableTableHint,
+	reuse *irFunc,
 ) (*irFunc, error) {
 	if len(localTypes) > railIRMaxLocals || len(ft.Results) > 1 {
 		return nil, errRailIRFallback
@@ -554,7 +555,12 @@ func buildRailIR(
 		}
 	}
 
-	irf := acquireIRFunc()
+	var irf *irFunc
+	if reuse != nil {
+		irf = resetIRFunc(reuse)
+	} else {
+		irf = acquireIRFunc()
+	}
 	irf.nParams = len(ft.Params)
 	irf.nLocals = len(localTypes)
 	irf.resultType = resType
@@ -583,12 +589,16 @@ func buildRailIR(
 
 	entryBlk, err := b.newBlock(0)
 	if err != nil {
-		releaseIRFunc(irf)
+		if reuse == nil {
+			releaseIRFunc(irf)
+		}
 		return nil, err
 	}
 	exitBlk, err := b.newBlock(0)
 	if err != nil {
-		releaseIRFunc(irf)
+		if reuse == nil {
+			releaseIRFunc(irf)
+		}
 		return nil, err
 	}
 	b.curBlk = entryBlk
@@ -640,7 +650,9 @@ func buildRailIR(
 		if cap(b.defPool) <= 262144 {
 			irf.raDefPool = b.defPool[:0]
 		}
-		releaseIRFunc(irf)
+		if reuse == nil {
+			releaseIRFunc(irf)
+		}
 		return nil, err
 	}
 	if cap(b.defPool) <= 262144 {

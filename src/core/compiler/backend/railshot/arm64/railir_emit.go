@@ -4380,14 +4380,21 @@ func tryCompileRailIR(
 	}
 
 	var calleeClobbers []calleeClobberSummary
+	var reuseIR *irFunc
 	if sc != nil {
 		calleeClobbers = sc.calleeClobbers
+		if sc.railIR == nil {
+			sc.railIR = acquireIRFunc()
+		}
+		reuseIR = sc.railIR
 	}
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), hints.flags.has(hintHasInlineLoopCall), calleeClobbers, immutableTable)
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), hints.flags.has(hintHasInlineLoopCall), calleeClobbers, immutableTable, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	defer releaseIRFunc(ir)
+	if reuseIR == nil {
+		defer releaseIRFunc(ir)
+	}
 
 	ir.computeRPO()
 	// Defer simple call-free array/numeric innermost loops to Level 1 where
@@ -4463,6 +4470,9 @@ func tryCompileRailIR(
 			return nil, nil, 0, errRailIRFallback
 		}
 	}
+	if ir.ifConvertDiamonds() {
+		idomValid = false
+	}
 	if ir.hasAnyLoop {
 		if ir.rotateTopTestedLoops(idomValid) {
 			idomValid = false
@@ -4474,6 +4484,7 @@ func tryCompileRailIR(
 			}
 		}
 		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers, idomValid)
+		ir.runDCE()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()
