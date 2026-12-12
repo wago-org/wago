@@ -699,6 +699,7 @@ type scratch struct {
 	calleeSavedGP     regMask
 	calleeSavedFP     regMask
 	calleeClobbers    []calleeClobberSummary
+	codeTailDataBytes int // trailing non-instruction data (jump tables + literal pool) excluded from clobber scan
 	forceLargeFrame   bool
 	attemptStage      compileAttemptStage
 	nodeRetainedLimit uint32 // zero uses the serial worker limit
@@ -1400,7 +1401,11 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 				continue
 			}
 			if recordClobber {
-				recordClobberSummaryInto(i, fnCode, internalOff, rl, allHints[i], calleeClobbers, waveClobberOut, myWave, funcWave)
+				scanCode := fnCode
+				if tail := ws.scratch.codeTailDataBytes; tail > 0 && len(fnCode)-tail >= internalOff {
+					scanCode = fnCode[:len(fnCode)-tail]
+				}
+				recordClobberSummaryInto(i, scanCode, internalOff, rl, allHints[i], calleeClobbers, waveClobberOut, myWave, funcWave)
 			}
 			start := len(ws.arena)
 			compactStart, compactEnd, ok := compactFuncResultRange(start, len(fnCode))

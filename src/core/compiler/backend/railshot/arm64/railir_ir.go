@@ -390,6 +390,13 @@ type irFunc struct {
 	raPhiSrc     []uint16
 	raRPOIdx     []int
 	raIdom       []int
+	raDomIn      []int32
+	raDomOut     []int32
+	raDomHead    []int32
+	raDomNext    []int32
+	raDomStack   []int32
+	raDirtyBlk   []bool
+	raNextDirty  []bool
 	raHintReg    []Reg
 	raUseCount   []uint16
 	raDefEpoch   []uint16

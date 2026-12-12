@@ -347,6 +347,22 @@ func (a *Asm) Umull(rd, rn, rm Reg) {
 	}
 }
 
+// Smaddl computes Xd = Xa + SignExtend(Wn) * SignExtend(Wm).
+func (a *Asm) Smaddl(rd, rn, rm, ra Reg) {
+	a.word(0x9B200000 | r(rm)<<16 | r(ra)<<10 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
+
+// Umaddl computes Xd = Xa + ZeroExtend(Wn) * ZeroExtend(Wm).
+func (a *Asm) Umaddl(rd, rn, rm, ra Reg) {
+	a.word(0x9BA00000 | r(rm)<<16 | r(ra)<<10 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
+
 // Csel32 is the 32-bit conditional select (Csel64 is in asm.go).
 func (a *Asm) Csel32(rd, rn, rm Reg, c Cond) {
 	a.word(0x1A800000 | r(rm)<<16 | uint32(c)<<12 | r(rn)<<5 | r(rd))

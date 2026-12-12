@@ -1113,7 +1113,11 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 						if err != nil {
 							return nil, fmt.Errorf("arm64: function %d: %w", i, err)
 						}
-						recordClobberSummary(i, fnCode, internalOff, rl, allHints[i], calleeClobbers, uint32(w), funcWave)
+						scanCode := fnCode
+						if tail := sc.codeTailDataBytes; tail > 0 && len(fnCode)-tail >= internalOff {
+							scanCode = fnCode[:len(fnCode)-tail]
+						}
+						recordClobberSummary(i, scanCode, internalOff, rl, allHints[i], calleeClobbers, uint32(w), funcWave)
 						start := len(wave0Code)
 						wave0Code = append(wave0Code, fnCode...)
 						var rlCopy []callReloc
@@ -2271,6 +2275,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	sc.asm.AllowSingleNegativeMove32 = policy.EnabledOption(optSingleNegativeMove32)
 	sc.asm.DisableCompactMoveImmediate32 = !compactMoveImmediate32Enabled ||
 		!policy.CompactNative
+	sc.codeTailDataBytes = 0
 	sc.asm.Grow(asmCapForBody(len(c.BodyBytes)))
 	globalIdx := m.ImportedFuncCount() + funcIdx
 	f := &sc.fnState
@@ -3026,8 +3031,12 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 			}
 		}
 		f.finalizeScalarLoopUnroll(internalOff)
+		codeEndBeforePool := f.a.Len()
 		if err := f.emitFloatConstPool(); err != nil {
 			return nil, nil, 0, err
+		}
+		if f.sc != nil {
+			f.sc.codeTailDataBytes = f.a.Len() - codeEndBeforePool
 		}
 		if regallocCheckEnabled {
 			checkSourceFinishEmission(f)
@@ -3085,8 +3094,12 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.finalizeNativeLoopConsts()
 	f.finalizeAffineBoundsLoops()
 	f.finalizeScalarLoopUnroll()
+	codeEndBeforePool := f.a.Len()
 	if err := f.emitFloatConstPool(); err != nil {
 		return nil, nil, 0, err
+	}
+	if f.sc != nil {
+		f.sc.codeTailDataBytes = f.a.Len() - codeEndBeforePool
 	}
 	if _, err := f.finalizeNativeCode(0); err != nil {
 		return nil, nil, 0, err
