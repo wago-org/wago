@@ -4044,7 +4044,7 @@ func tryCompileRailIR(
 				loopBlks++
 				loopNodes += len(b.nodes)
 			}
-			if !hasNested && loopBlks <= 6 && loopNodes <= 256 && len(hdr.phis) <= 6 {
+			if !hasNested && len(body) < 1536 && loopBlks <= 3 && loopNodes <= 64 && len(hdr.phis) <= 6 {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
@@ -4060,6 +4060,7 @@ func tryCompileRailIR(
 			}
 		}
 		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers, idomValid)
+		ir.unrollCountedLoops()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()

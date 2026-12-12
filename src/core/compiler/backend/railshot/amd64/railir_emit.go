@@ -2869,7 +2869,7 @@ func tryCompileRailIR(
 			}
 			// Keep call-free FP loops (AVX2 float_dot/vector_map/pure_lane auto-vectorizers)
 			// and compact call-free loops on Level 1 where AVX2/SSE2 templates shine.
-			if !hasNested && !loopHasCall && ((loopFPOps >= 2 && loopBlks <= 8) || (!ir.hasAnyCall && loopBlks <= 6 && loopNodes <= 256)) {
+			if !hasNested && !loopHasCall && ((loopFPOps >= 2 && loopBlks <= 8) || (!ir.hasAnyCall && len(body) < 1536 && loopBlks <= 3 && loopNodes <= 64)) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
@@ -2880,6 +2880,7 @@ func tryCompileRailIR(
 	idomValid := ir.foldDominatedBranches()
 	if ir.hasAnyLoop {
 		ir.runLICM(guardMode, idomValid)
+		ir.unrollCountedLoops()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()
