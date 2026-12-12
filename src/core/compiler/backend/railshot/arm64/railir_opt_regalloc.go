@@ -5359,10 +5359,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// loop that has unused registers across the entire loop, hoist a single reload
 	// onto the loop entry edge(s) via a self-looping header Phi.
 	if f.hasAnyLoop {
-		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 		if f.numSpillGP > 0 || f.numSpillFP > 0 {
 			f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 		}
+		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 	}
 	return nil
 }
@@ -6713,6 +6713,9 @@ func (f *irFunc) lendLoopRegisters(
 					continue
 				}
 				if u != regOwnerNone {
+					if hdr.loopDepth > 1 {
+						continue
+					}
 					und := &f.nodes[u]
 					if inLoop[und.block] || und.remat || und.op.isConst() || exitPhiUsed[u] || !isLiveInBlk(hdrID, u) {
 						continue
