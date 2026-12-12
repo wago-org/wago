@@ -393,7 +393,9 @@ type irFunc struct {
 	raUseCount   []uint16
 	raDefEpoch   []uint16
 	raDefPool    []uint16
-	raCSLive     []uint64
+	raCSLiveVals []uint16
+	raCSLiveOff  []uint32
+	raCSLiveEnd  []uint32
 	raCurLive    []uint64
 	raCSByNode   []int32
 	raVisitedBlk []bool
@@ -461,9 +463,16 @@ func acquireIRFunc() *irFunc {
 }
 
 func releaseIRFunc(f *irFunc) {
-	// Never retain oversized mega-function arenas (> 16K nodes) in sync.Pool
-	// so peak compile RSS stays tightly bounded.
-	if cap(f.nodes) <= 16384 && cap(f.blocks) <= 2048 {
+	// Trim oversized transient buffers before returning to pool so peak compile RSS
+	// stays bounded while normal/large arenas reuse memory without madvise churn.
+	if cap(f.raLiveIn) > 262144 {
+		f.raLiveIn = nil
+		f.raLiveOut = nil
+	}
+	if cap(f.raCSLiveVals) > 65536 {
+		f.raCSLiveVals = nil
+	}
+	if cap(f.nodes) <= 32768 && cap(f.blocks) <= 4096 {
 		railIRScratchPool.Put(f)
 	}
 }

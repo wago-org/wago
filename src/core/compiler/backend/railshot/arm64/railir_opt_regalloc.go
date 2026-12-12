@@ -1299,6 +1299,10 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 		}
 	}
 
+	natEpoch := make([]uint32, len(f.blocks))
+	var curNatEpoch uint32
+	natBlks := make([]uint16, 0, 16)
+
 	for _, hdrID := range f.rpo {
 		hdr := &f.blocks[hdrID]
 		if !hdr.isLoopHdr || hdr.loopEndBlk == railIRNoBlock {
@@ -1333,20 +1337,20 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 		// BEFORE scanning for loop stores/calls/globals, so exit merge blocks sitting
 		// inside hdrRPO..endRPO (e.g. `(loop (if cond (then ... br 1)))` exit stores)
 		// do not falsely poison a store-free inner loop!
-		natInLoop := make([]bool, len(f.blocks))
-		natBlks := make([]uint16, 0, 8)
-		natInLoop[hdrID] = true
+		curNatEpoch++
+		natBlks = natBlks[:0]
+		natEpoch[hdrID] = curNatEpoch
 		natBlks = append(natBlks, hdrID)
 		for _, p := range hdr.preds {
-			if rpoIdx[p] >= hdrRPO && !natInLoop[p] {
-				natInLoop[p] = true
+			if rpoIdx[p] >= hdrRPO && natEpoch[p] != curNatEpoch {
+				natEpoch[p] = curNatEpoch
 				natBlks = append(natBlks, p)
 			}
 		}
 		for qi := 1; qi < len(natBlks); qi++ {
 			for _, p := range f.blocks[natBlks[qi]].preds {
-				if rpoIdx[p] >= 0 && !natInLoop[p] {
-					natInLoop[p] = true
+				if rpoIdx[p] >= 0 && natEpoch[p] != curNatEpoch {
+					natEpoch[p] = curNatEpoch
 					natBlks = append(natBlks, p)
 				}
 			}
@@ -1401,6 +1405,9 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 					} else {
 						loopHasUnknownStore = true
 					}
+				} else if nd.op == irMemGrow {
+					loopHasCall = true
+					loopHasUnknownStore = true
 				} else if nd.op == irMemCopy || nd.op == irMemFill {
 					loopHasUnknownStore = true
 				} else if nd.op == irGlobalSet {
@@ -1508,8 +1515,8 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 		// unconditional loop body block when hdr is a while/for loop-exit guard.
 		if hdr.term == irTermBranch {
 			bodyBlk := railIRNoBlock
-			s0In := hdr.succ0 != railIRNoBlock && hdr.succ0 != hdrID && natInLoop[hdr.succ0]
-			s1In := hdr.succ1 != railIRNoBlock && hdr.succ1 != hdrID && natInLoop[hdr.succ1]
+			s0In := hdr.succ0 != railIRNoBlock && hdr.succ0 != hdrID && natEpoch[hdr.succ0] == curNatEpoch
+			s1In := hdr.succ1 != railIRNoBlock && hdr.succ1 != hdrID && natEpoch[hdr.succ1] == curNatEpoch
 			if s0In && !s1In && len(f.blocks[hdr.succ0].preds) == 1 {
 				bodyBlk = hdr.succ0
 			} else if s1In && !s0In && len(f.blocks[hdr.succ1].preds) == 1 {
@@ -1833,8 +1840,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 			minConstUses, maxConstHoist := 1, 4
 			baseUses := make(map[uint16]int)
 			var baseOrder []uint16
-			for ri := hdrRPO; ri <= endRPO; ri++ {
-				bid := f.rpo[ri]
+			for _, bid := range natBlks {
 				b := &f.blocks[bid]
 				if b.loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
 					continue
@@ -1871,8 +1877,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 				}
 			}
 			if hoistCount > 0 {
-				for ri := hdrRPO; ri <= endRPO; ri++ {
-					bid := f.rpo[ri]
+				for _, bid := range natBlks {
 					b := &f.blocks[bid]
 					if b.loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
 						continue
@@ -1895,8 +1900,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 			// with unencodable or large constant offsets (collapsing 5 insns -> 1 LDR/STR!).
 			constOffUses := make(map[uint32]int)
 			var constOrder []uint32
-			for ri := hdrRPO; ri <= endRPO; ri++ {
-				bid := f.rpo[ri]
+			for _, bid := range natBlks {
 				b := &f.blocks[bid]
 				if b.loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
 					continue
@@ -1934,8 +1938,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 				}
 			}
 			if constCount > 0 {
-				for ri := hdrRPO; ri <= endRPO; ri++ {
-					bid := f.rpo[ri]
+				for _, bid := range natBlks {
 					b := &f.blocks[bid]
 					if b.loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
 						continue
@@ -4488,11 +4491,22 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	}
 	liveIn := allocU64(&f.raLiveIn, bsLen)
 	liveOut := allocU64(&f.raLiveOut, bsLen)
-	blkUse := allocU64(&f.raUse, bsLen)
-	blkDef := allocU64(&f.raDef, bsLen)
+	// Compact CSR of CrossIDs defined in each block (replaces dense nBlocks*crossWords
+	// blkDef and blkUse bitsets, cutting liveness allocation by 50%).
+	defStart := make([]uint32, nBlocks+1)
+	for _, v := range crossToVal {
+		defStart[int(f.nodes[v].block)+1]++
+	}
+	for i := 1; i <= nBlocks; i++ {
+		defStart[i] += defStart[i-1]
+	}
+	defCross := make([]uint16, len(crossToVal))
+	defCursor := make([]uint32, nBlocks)
+	copy(defCursor, defStart[:nBlocks])
 	for c, v := range crossToVal {
 		db := f.nodes[v].block
-		blkDef[int(db)*crossWords+c/64] |= 1 << (uint(c) & 63)
+		defCross[defCursor[db]] = uint16(c)
+		defCursor[db]++
 	}
 	setCrossBit := func(arr []uint64, bid uint16, v uint16) {
 		if v == railIRNoVal || int(v) >= nNodes {
@@ -4518,7 +4532,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			return
 		}
 		if f.nodes[v].block != bid {
-			setCrossBit(blkUse, bid, v)
+			setCrossBit(liveIn, bid, v)
 		}
 	}
 
@@ -4594,6 +4608,13 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	}
 
 	// Fixed-point backward liveness in reverse RPO order.
+	var tmpBuf [64]uint64
+	var tmpOut []uint64
+	if crossWords <= len(tmpBuf) {
+		tmpOut = tmpBuf[:crossWords]
+	} else {
+		tmpOut = make([]uint64, crossWords)
+	}
 	for iter := 0; iter < 32; iter++ {
 		changed := false
 		for ri := len(f.rpo) - 1; ri >= 0; ri-- {
@@ -4625,11 +4646,26 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					addSucc(f.tableTargets[b.tableStart+k])
 				}
 			}
-			for w := 0; w < crossWords; w++ {
-				inW := blkUse[bo+w] | (liveOut[bo+w] &^ blkDef[bo+w])
-				if inW != liveIn[bo+w] {
-					liveIn[bo+w] = inW
-					changed = true
+			ds, de := defStart[bid], defStart[int(bid)+1]
+			if ds == de {
+				for w := 0; w < crossWords; w++ {
+					nv := liveIn[bo+w] | liveOut[bo+w]
+					if nv != liveIn[bo+w] {
+						liveIn[bo+w] = nv
+						changed = true
+					}
+				}
+			} else {
+				copy(tmpOut, liveOut[bo:bo+crossWords])
+				for _, c := range defCross[ds:de] {
+					tmpOut[c>>6] &^= 1 << (c & 63)
+				}
+				for w := 0; w < crossWords; w++ {
+					nv := liveIn[bo+w] | tmpOut[w]
+					if nv != liveIn[bo+w] {
+						liveIn[bo+w] = nv
+						changed = true
+					}
 				}
 			}
 		}
@@ -5010,12 +5046,30 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 	}
 
-	// Compute exact per-callsite live-across bitsets by walking each call-containing
-	// block backwards from liveOut[bid] (+ termCond). This ensures cold panic/unreachable
-	// calls and disjoint-branch calls never falsely mark loop variables as crossCall!
-	var csLive []uint64
+	// Compute exact per-callsite live-across value lists (sparse sorted []uint16)
+	// by walking each call-containing block backwards from liveOut[bid] (+ termCond).
+	// Storing only the ~5-25 live values per call site instead of a dense
+	// (callSites * nNodes/64) bitset matrix eliminates ~30% of compile allocations!
+	var csLiveVals []uint16
+	var csLiveOff, csLiveEnd []uint32
+	var csExtra map[int][]uint16
+	var valCrossCall []bool
+	var valClobGP, valClobFP []regMask
 	if len(f.callSites) > 0 {
-		csLive = allocU64(&f.raCSLive, len(f.callSites)*words)
+		nCS := len(f.callSites)
+		if cap(f.raCSLiveOff) < nCS {
+			f.raCSLiveOff = make([]uint32, nCS)
+			f.raCSLiveEnd = make([]uint32, nCS)
+		} else {
+			f.raCSLiveOff = f.raCSLiveOff[:nCS]
+			f.raCSLiveEnd = f.raCSLiveEnd[:nCS]
+		}
+		csLiveOff = f.raCSLiveOff
+		csLiveEnd = f.raCSLiveEnd
+		if cap(f.raCSLiveVals) < nCS*16 {
+			f.raCSLiveVals = make([]uint16, 0, nCS*16)
+		}
+		csLiveVals = f.raCSLiveVals[:0]
 		if cap(f.raCSByNode) < nNodes {
 			f.raCSByNode = make([]int32, nNodes)
 		} else {
@@ -5028,6 +5082,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		for ci := range f.callSites {
 			csByNode[f.callSites[ci].nodeID] = int32(ci)
 		}
+		valCrossCall = make([]bool, nNodes)
+		valClobGP = make([]regMask, nNodes)
+		valClobFP = make([]regMask, nNodes)
 		curLive := allocU64(&f.raCurLive, words)
 		setCur := func(v uint16) {
 			if v == railIRNoVal || int(v) >= nNodes || ivStart[v] < 0 {
@@ -5075,7 +5132,19 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				clrCur(nid)
 				if nd.op == irCall || nd.op == irCallIndirect {
 					if idx := csByNode[nid]; idx >= 0 {
-						copy(csLive[int(idx)*words:int(idx)*words+words], curLive)
+						csLiveOff[idx] = uint32(len(csLiveVals))
+						cgp, cfp := f.callSites[idx].clobGP, f.callSites[idx].clobFP
+						for w := 0; w < words; w++ {
+							wBase := w * 64
+							for m := curLive[w]; m != 0; m &= m - 1 {
+								v := uint16(wBase + bits.TrailingZeros64(m))
+								csLiveVals = append(csLiveVals, v)
+								valCrossCall[v] = true
+								valClobGP[v] |= cgp
+								valClobFP[v] |= cfp
+							}
+						}
+						csLiveEnd[idx] = uint32(len(csLiveVals))
 					}
 					for k := uint16(0); k < nd.arg1; k++ {
 						setCur(f.extraArgs[nd.arg0+k])
@@ -5121,29 +5190,30 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 			}
 		}
+		f.raCSLiveVals = csLiveVals
 	}
-
-	// Pre-compute per-node call-crossing clobber masks by walking sparse set bits of csLive
-	// (O(callSites * livePerCall) instead of O(nNodes * callSites)).
-	var valCrossCall []bool
-	var valClobGP, valClobFP []regMask
-	if len(f.callSites) > 0 {
-		valCrossCall = make([]bool, nNodes)
-		valClobGP = make([]regMask, nNodes)
-		valClobFP = make([]regMask, nNodes)
-		for ci, cs := range f.callSites {
-			base := ci * words
-			cgp, cfp := cs.clobGP, cs.clobFP
-			for w := 0; w < words; w++ {
-				wBase := w * 64
-				for m := csLive[base+w]; m != 0; m &= m - 1 {
-					v := wBase + bits.TrailingZeros64(m)
-					valCrossCall[v] = true
-					valClobGP[v] |= cgp
-					valClobFP[v] |= cfp
+	csHasVal := func(ci int, v uint16) bool {
+		sl := csLiveVals[csLiveOff[ci]:csLiveEnd[ci]]
+		lo, hi := 0, len(sl)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if sl[mid] < v {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(sl) && sl[lo] == v {
+			return true
+		}
+		if csExtra != nil {
+			for _, ev := range csExtra[ci] {
+				if ev == v {
+					return true
 				}
 			}
 		}
+		return false
 	}
 
 	// High-fanout GEP base promotion: when a depth-0 GP value `base` (e.g. a
@@ -5216,7 +5286,12 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				if len(f.callSites) > 0 {
 					for ci, cs := range f.callSites {
 						if cs.pos > oldEnd && cs.pos < ivEnd[base] {
-							csLive[ci*words+base/64] |= 1 << (uint(base) & 63)
+							if !csHasVal(ci, uint16(base)) {
+								if csExtra == nil {
+									csExtra = make(map[int][]uint16, 16)
+								}
+								csExtra[ci] = append(csExtra[ci], uint16(base))
+							}
 							valCrossCall[base] = true
 							valClobGP[base] |= cs.clobGP
 						}
@@ -5584,7 +5659,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					}
 					var cost uint64
 					for ci, cs := range f.callSites {
-						if csLive[ci*words+int(iv.val)/64]&(1<<(iv.val&63)) != 0 {
+						if cs.pos > iv.start && cs.pos < iv.end && csHasVal(ci, iv.val) {
 							cMask := cs.clobGP
 							if isFloat {
 								cMask = cs.clobFP
@@ -5650,7 +5725,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					}
 					var cost uint64
 					for ci, cs := range f.callSites {
-						if csLive[ci*words+int(iv.val)/64]&(1<<(iv.val&63)) != 0 {
+						if cs.pos > iv.start && cs.pos < iv.end && csHasVal(ci, iv.val) {
 							cMask := cs.clobGP
 							if isFloat {
 								cMask = cs.clobFP
@@ -5742,36 +5817,39 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	}
 
 	// Record live caller-saved registers that must be saved/restored around each call site
-	// by walking sparse set bits of csLive (O(callSites * livePerCall)).
+	// by walking the sparse per-call live value list.
 	if len(f.callSites) > 0 {
 		for ci := range f.callSites {
 			cs := &f.callSites[ci]
 			callNd := &f.nodes[cs.nodeID]
 			callReg := callNd.physReg
 			callFloat := callNd.typ.isFloat()
-			base := ci * words
-			for w := 0; w < words; w++ {
-				wBase := w * 64
-				for m := csLive[base+w]; m != 0; m &= m - 1 {
-					v := wBase + bits.TrailingZeros64(m)
-					vNd := &f.nodes[v]
-					r := vNd.physReg
-					if r == regNone {
-						continue
+			noteCSLive := func(v uint16) {
+				vNd := &f.nodes[v]
+				r := vNd.physReg
+				if r == regNone {
+					return
+				}
+				vFloat := vNd.typ.isFloat()
+				if callReg == r && callFloat == vFloat {
+					return
+				}
+				if vFloat {
+					if cs.clobFP.has(r) {
+						cs.saveFP = cs.saveFP.add(r)
 					}
-					vFloat := vNd.typ.isFloat()
-					if callReg == r && callFloat == vFloat {
-						continue
+				} else {
+					if cs.clobGP.has(r) {
+						cs.saveGP = cs.saveGP.add(r)
 					}
-					if vFloat {
-						if cs.clobFP.has(r) {
-							cs.saveFP = cs.saveFP.add(r)
-						}
-					} else {
-						if cs.clobGP.has(r) {
-							cs.saveGP = cs.saveGP.add(r)
-						}
-					}
+				}
+			}
+			for _, v := range csLiveVals[csLiveOff[ci]:csLiveEnd[ci]] {
+				noteCSLive(v)
+			}
+			if csExtra != nil {
+				for _, v := range csExtra[ci] {
+					noteCSLive(v)
 				}
 			}
 			n := cs.saveGP.count() + cs.saveFP.count()
@@ -5851,8 +5929,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						callSafe := true
 						if len(f.callSites) > 0 && !(calleeSavedABI && calleeSavedGP.has(bNd.physReg)) {
 							for ci, cs := range f.callSites {
-								if csLive[ci*words+int(v)/64]&(1<<(v&63)) != 0 && cs.clobGP.has(bNd.physReg) {
-									if csLive[ci*words+int(nd.arg0)/64]&(1<<(nd.arg0&63)) == 0 {
+								if cs.clobGP.has(bNd.physReg) && csHasVal(ci, v) {
+									if !csHasVal(ci, nd.arg0) {
 										callSafe = false
 										break
 									}

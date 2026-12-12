@@ -2561,11 +2561,25 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 		c32 := uint32(bNd.imm64)
 		sc32 := int32(c32)
 		if !signed && c32 >= 2 {
-			// Exact 64-bit wide magic: for all 0 <= n < 2^32 and 2 <= d <= 2^32-1,
-			// UMULH(uint64(n), (^uint64(0)/d)+1) == floor(n / d) in 3 instructions!
-			wideMagic := (^uint64(0) / uint64(c32)) + 1
 			dividend := e.loadGP(nd.arg0, X1)
 			d := e.destGP(nd, X1)
+			if magic, shift, add := railcore.MagicU(uint64(c32), 32); !add && shift < 32 {
+				// Compact 32-bit magic via UMULL + LSR (4 insns instead of 7!).
+				a.MovImm32(X17, int32(magic))
+				a.Umull(X16, dividend, X17)
+				if wantRem {
+					a.LsrImm(X16, X16, uint8(32+shift), false)
+					a.MovImm32(X17, sc32)
+					a.Msub32(d, X16, X17, dividend)
+				} else {
+					a.LsrImm(d, X16, uint8(32+shift), false)
+				}
+				e.commitGP(nd, d)
+				return
+			}
+			// Exact 64-bit wide magic fallback when 32-bit magic requires add-overflow handling:
+			// UMULH(uint64(n), (^uint64(0)/d)+1) == floor(n / d).
+			wideMagic := (^uint64(0) / uint64(c32)) + 1
 			a.MovReg32(X16, dividend)
 			a.MovImm64(X17, wideMagic)
 			a.Umulh(X16, X16, X17)
@@ -2605,6 +2619,38 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 				a.Msub32(d, X16, X17, dividend)
 			} else {
 				a.MovReg32(d, X16)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+	} else if bNd.op == irConstI64 && w && signed {
+		sc64 := int64(bNd.imm64)
+		if sc64 >= 2 || (sc64 <= -2 && sc64 != -1<<63) {
+			dividend := e.loadGP(nd.arg0, X1)
+			d := e.destGP(nd, X1)
+			neg := sc64 < 0
+			ad := uint64(sc64)
+			if neg {
+				ad = uint64(-sc64)
+			}
+			magic, shift, addN := railcore.MagicS(ad, 64)
+			a.MovImm64(X17, uint64(magic))
+			a.Smulh(X16, dividend, X17)
+			if addN {
+				a.Add64(X16, X16, dividend)
+			}
+			if shift > 0 {
+				a.AsrImm(X16, X16, uint8(shift), false)
+			}
+			a.AddShiftedReg(X16, X16, X16, a64.RegShiftLSR, 63, false)
+			if neg {
+				a.Sub64(X16, a64.XZR, X16)
+			}
+			if wantRem {
+				a.MovImm64(X17, uint64(sc64))
+				a.Msub64(d, X16, X17, dividend)
+			} else {
+				a.MovReg64(d, X16)
 			}
 			e.commitGP(nd, d)
 			return
@@ -4110,18 +4156,13 @@ func tryCompileRailIR(
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
 		isHotAcyclic := !hasLoop && hints.flags.has(hintHasInlineLoopCall) && len(body) >= 160 &&
-			(len(m.Code) < 80 || len(body) >= 512) &&
 			((nLocals >= 10 && len(body) <= 1536) ||
 				(hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096) ||
 				(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 32 && len(body) <= 8192))
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintCallsImport) || hints.hasTailTransfer() {
 			return nil, nil, 0, errRailIRFallback
 		}
-		minBody := 160
-		if len(m.Code) >= 64 {
-			minBody = 448
-		}
-		if len(body) < minBody || len(body) > 98304 || nLocals > railIRMaxLocals {
+		if len(body) < 160 || len(body) > 98304 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 		// Keep tiny call-free kernels (< 640B, or < 1024B on large modules) on Level 1
@@ -4213,9 +4254,25 @@ func tryCompileRailIR(
 	ir.peepholeUmulh()
 	ir.runDCE()
 	idomValid := ir.foldDominatedBranches()
-	if ir.foldSwitchChainsToBrTable() {
+	switched := ir.foldSwitchChainsToBrTable()
+	if switched {
 		idomValid = false
 		ir.runDCE()
+	}
+	// Keep small/medium call-free loop kernels (< 1024B, < 16 locals) on Level 1
+	// unless they have a jump table / folded switch chain, preserving Level 1's
+	// scalar loop unroller & NEON auto-vectorizers on tight kernels.
+	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) < 1024 && nLocals < 16 && !switched {
+		hasBrTab := false
+		for _, bid := range ir.rpo {
+			if ir.blocks[bid].term == irTermBrTable {
+				hasBrTab = true
+				break
+			}
+		}
+		if !hasBrTab {
+			return nil, nil, 0, errRailIRFallback
+		}
 	}
 	if ir.hasAnyLoop {
 		memBelow4GiB := false
