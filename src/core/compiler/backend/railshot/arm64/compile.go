@@ -1520,6 +1520,10 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	}
 	for workerID := range states {
 		ws := &states[workerID]
+		if ws.scratch.railIR != nil {
+			releaseIRFunc(ws.scratch.railIR)
+			ws.scratch.railIR = nil
+		}
 		ws.scratch.finishControlWorker()
 		ws.scratch.finishStackWorker()
 		ws.scratchStats = workerScratchStats(ws.scratch)

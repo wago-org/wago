@@ -6359,9 +6359,16 @@ func (f *irFunc) splitCallFreeLoopExits() {
 					}
 				}
 			}
-			invCopy := make(map[uint16]uint16)
+			invOrder := make([]uint16, 0, len(inLoopUses))
 			for v, cnt := range inLoopUses {
-				if cnt >= 2 && len(f.nodes) < railIRMaxNodes-1 {
+				if cnt >= 2 {
+					invOrder = append(invOrder, v)
+				}
+			}
+			slices.Sort(invOrder)
+			invCopy := make(map[uint16]uint16, len(invOrder))
+			for _, v := range invOrder {
+				if len(f.nodes) < railIRMaxNodes-1 {
 					cid := uint16(len(f.nodes))
 					f.nodes = append(f.nodes, irNode{
 						op: irCopy, typ: f.nodes[v].typ, arg0: v, arg1: railIRNoVal,

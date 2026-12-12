@@ -1091,13 +1091,18 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			if len(waveGroups) > 1 {
 				wave0Results = make([]serialWave0Result, n)
 				wave0Code = make([]byte, 0, min(codeCap, 64<<10))
+				waveClobberOut := make([]calleeClobberSummary, n)
 				// Compile all earlier waves (0..len(waveGroups)-2) in topological order,
-				// publishing exact transitive clobber masks for each completed wave.
+				// publishing exact transitive clobber masks after each completed wave
+				// (matching compileModuleParallel byte-for-byte).
 				for w := 0; w < len(waveGroups)-1; w++ {
 					if w > 0 {
 						sc.calleeClobbers = calleeClobbers
 					}
 					for _, i := range waveGroups[w] {
+						if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) {
+							continue
+						}
 						var st *CodegenStats
 						if diagnosticsEnabled && ms != nil {
 							st = &CodegenStats{RecordSources: profileEnabled && opts.Profile && opts.SourceMaps, FuncIdx: i, Name: funcDisplayName(m, i, importedFuncs)}
@@ -1117,7 +1122,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 						if tail := sc.codeTailDataBytes; tail > 0 && len(fnCode)-tail >= internalOff {
 							scanCode = fnCode[:len(fnCode)-tail]
 						}
-						recordClobberSummary(i, scanCode, internalOff, rl, allHints[i], calleeClobbers, uint32(w), funcWave)
+						recordClobberSummaryInto(i, scanCode, internalOff, rl, allHints[i], calleeClobbers, waveClobberOut, uint32(w), funcWave)
 						start := len(wave0Code)
 						wave0Code = append(wave0Code, fnCode...)
 						var rlCopy []callReloc
@@ -1141,6 +1146,11 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 							gcDeadBatchLayout:     sc.fnState.gcDeadBatchLayout,
 						}
 						functionScratch = retainStreamedFunctionScratch(sc.asm, fnCode)
+					}
+					for _, idx := range waveGroups[w] {
+						if waveClobberOut[idx].valid {
+							calleeClobbers[idx] = waveClobberOut[idx]
+						}
 					}
 				}
 				sc.calleeClobbers = calleeClobbers

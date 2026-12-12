@@ -5035,6 +5035,13 @@ func tryCompileRailIR(
 
 	// Build a minimal fn host for a64.Asm, adapter, trap stubs, and relocs.
 	sc.reset()
+	sc.asm.DenseIdxDisp = true
+	sc.asm.ReuseIndexedBase = policy.EnabledOption(optIndexedBaseReuse) && !sc.noIndexedReuse
+	sc.asm.DisableLogicalMoveImmediate = !logicalMoveImmediateEnabled ||
+		(!policy.CompactNative && !hints.flags.has(hintHasLoop))
+	sc.asm.AllowSingleNegativeMove32 = policy.EnabledOption(optSingleNegativeMove32)
+	sc.asm.DisableCompactMoveImmediate32 = !compactMoveImmediate32Enabled || !policy.CompactNative
+	sc.codeTailDataBytes = 0
 	sc.asm.Grow(asmCapForBody(len(body)))
 	f := &fn{
 		m:                        m,

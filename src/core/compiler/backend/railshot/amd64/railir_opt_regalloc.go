@@ -1165,10 +1165,17 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool) {
 					}
 				}
 			}
-			hoistedBase := make(map[uint16]uint16)
-			hoistCount := 0
+			baseOrder := make([]uint16, 0, len(baseUses))
 			for addrV, cnt := range baseUses {
-				if cnt >= 2 && hoistCount < 4 && len(f.nodes) < railIRMaxNodes-1 {
+				if cnt >= 2 {
+					baseOrder = append(baseOrder, addrV)
+				}
+			}
+			slices.Sort(baseOrder)
+			hoistedBase := make(map[uint16]uint16, len(baseOrder))
+			hoistCount := 0
+			for _, addrV := range baseOrder {
+				if hoistCount < 4 && len(f.nodes) < railIRMaxNodes-1 {
 					hbID := uint16(len(f.nodes))
 					f.nodes = append(f.nodes, irNode{
 						op: irHostBase, typ: mtI64, arg0: addrV, arg1: railIRNoVal,
@@ -1224,10 +1231,17 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool) {
 					}
 				}
 			}
-			hoistedConst := make(map[uint32]uint16)
-			constCount := 0
+			constOrder := make([]uint32, 0, len(constOffUses))
 			for off, cnt := range constOffUses {
-				if cnt >= 1 && constCount < 4 && len(f.nodes) < railIRMaxNodes-1 {
+				if cnt >= 1 {
+					constOrder = append(constOrder, off)
+				}
+			}
+			slices.Sort(constOrder)
+			hoistedConst := make(map[uint32]uint16, len(constOrder))
+			constCount := 0
+			for _, off := range constOrder {
+				if constCount < 4 && len(f.nodes) < railIRMaxNodes-1 {
 					cbID := uint16(len(f.nodes))
 					f.nodes = append(f.nodes, irNode{
 						op: irHostConstBase, typ: mtI64, arg0: railIRNoVal, arg1: railIRNoVal, imm32: off,
@@ -2085,9 +2099,16 @@ func (f *irFunc) splitCallFreeLoopExits() {
 					}
 				}
 			}
-			invCopy := make(map[uint16]uint16)
+			invOrder := make([]uint16, 0, len(inLoopUses))
 			for v, cnt := range inLoopUses {
-				if cnt >= 2 && len(f.nodes) < railIRMaxNodes-1 {
+				if cnt >= 2 {
+					invOrder = append(invOrder, v)
+				}
+			}
+			slices.Sort(invOrder)
+			invCopy := make(map[uint16]uint16, len(invOrder))
+			for _, v := range invOrder {
+				if len(f.nodes) < railIRMaxNodes-1 {
 					cid := uint16(len(f.nodes))
 					f.nodes = append(f.nodes, irNode{
 						op: irCopy, typ: f.nodes[v].typ, arg0: v, arg1: railIRNoVal,

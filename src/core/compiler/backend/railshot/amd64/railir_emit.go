@@ -3014,6 +3014,7 @@ func tryCompileRailIR(
 	}
 
 	sc.reset()
+	sc.asm.CompactAccumulatorImmediates = compactAccumulatorImmediatePolicy(sc.policy)
 	sc.asm.Grow(asmCapForBody(len(body)))
 	f := &fn{
 		m:                 m,
