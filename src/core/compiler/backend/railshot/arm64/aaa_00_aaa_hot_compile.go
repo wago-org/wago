@@ -330,6 +330,9 @@ func releaseSerialCompileScratch(owner *compileScratchOwner) {
 		pureLanePlan = owner.scratch.pureLane
 		symbolicPlan = owner.scratch.symbolicLoop
 	}
+	if owner.scratch.railIR != nil {
+		releaseIRFunc(owner.scratch.railIR)
+	}
 	*owner = compileScratchOwner{scratch: scratch{
 		ctrl:            frames,
 		transient:       transient{endsPool: endsPool, tmpRoots: tmpRoots, tmpTypes: tmpTypes, tmpGCOffsets: tmpGCOffsets},

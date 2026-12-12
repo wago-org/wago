@@ -913,6 +913,10 @@ func (sc *scratch) finishControlWorker() {
 		sc.ctrlRoots = nil
 		sc.controlRootsDiscarded += capacity
 	}
+	if sc.railIR != nil {
+		releaseIRFunc(sc.railIR)
+		sc.railIR = nil
+	}
 }
 
 // maxScratchFunctionResults bounds owner-local signature lowering storage.

@@ -1579,7 +1579,11 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	// Leaf callees inline up to 512..640B in loops; callees with 1..2 calls
 	// (e.g. fast-path check + cold panic/grow) use a tighter size cap so we
 	// don't multiply call sites, code size, and compile time.
-	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < 4096 && len(b.fn.nodes) < railIRMaxNodes-1024 && len(b.fn.blocks) < railIRMaxBlocks-16 {
+	maxInlineNodes := 4096
+	if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 {
+		maxInlineNodes = 1536
+	}
+	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < railIRMaxBlocks-16 {
 		c := &b.m.Code[localIdx]
 		isRec := localIdx == b.funcIdx
 		for d := 0; d < b.inlineDepth; d++ {

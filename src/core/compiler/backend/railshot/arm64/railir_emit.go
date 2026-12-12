@@ -269,8 +269,10 @@ func (e *irEmitter) loadImmGP(dst Reg, imm uint64, is64 bool) {
 }
 
 func (e *irEmitter) loadImmFP(dst Reg, bits uint64, f64 bool) {
-	if dst == 0 || dst == 1 {
-		e.scratchFPVal[dst] = railIRNoVal
+	if dst == 1 {
+		e.scratchFPVal[0] = railIRNoVal
+	} else if dst == 15 {
+		e.scratchFPVal[1] = railIRNoVal
 	}
 	if bits == 0 {
 		e.f.a.FmovFromGpr(dst, a64.XZR, f64)
@@ -1517,6 +1519,26 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.commitGP(nd, d)
 
 	case irI32Sub:
+		if e.fused[nd.arg0] && e.fused[nd.arg1] {
+			cc0 := e.emitCompareToFlags(nd.arg0)
+			d := e.destGP(nd, X1)
+			switch cc0 {
+			case a64.CondGT:
+				a.Csinv(d, a64.XZR, a64.XZR, a64.CondGE, false)
+				a.Csinc(d, d, a64.XZR, a64.CondLE, false)
+			case a64.CondLT:
+				a.Csinv(d, a64.XZR, a64.XZR, a64.CondLE, false)
+				a.Csinc(d, d, a64.XZR, a64.CondGE, false)
+			case a64.CondHI:
+				a.Csinv(d, a64.XZR, a64.XZR, a64.CondCS, false)
+				a.Csinc(d, d, a64.XZR, a64.CondLS, false)
+			case a64.CondCC:
+				a.Csinv(d, a64.XZR, a64.XZR, a64.CondLS, false)
+				a.Csinc(d, d, a64.XZR, a64.CondCS, false)
+			}
+			e.commitGP(nd, d)
+			return
+		}
 		if e.tryEmitFusedALU(nd) {
 			return
 		}
@@ -1630,15 +1652,15 @@ func (e *irEmitter) emitNode(nid uint16) {
 		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI64 {
 			switch bNd.imm64 {
 			case 3:
-				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, false)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, true)
 				e.commitGP(nd, d)
 				return
 			case 5:
-				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 2, false)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 2, true)
 				e.commitGP(nd, d)
 				return
 			case 9:
-				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 3, false)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 3, true)
 				e.commitGP(nd, d)
 				return
 			}
@@ -4485,6 +4507,7 @@ func tryCompileRailIR(
 		}
 		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers, idomValid)
 		ir.unrollCountedLoops()
+		ir.dedupConstants()
 		ir.runDCE()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
@@ -4492,6 +4515,7 @@ func tryCompileRailIR(
 		}
 	} else {
 		ir.promoteBlockHostBases(guardMode)
+		ir.dedupConstants()
 	}
 
 	var excludeGP regMask

@@ -399,9 +399,22 @@ type irFunc struct {
 	raCurLive    []uint64
 	raCSByNode   []int32
 	raVisitedBlk []bool
-	raValToCross []uint16
-	raCrossToVal []uint16
-	fused        []bool
+	raValToCross   []uint16
+	raCrossToVal   []uint16
+	raDefStart     []uint32
+	raDefCross     []uint16
+	raDefCursor    []uint32
+	raValCrossCall []bool
+	raValClobGP    []regMask
+	raValClobFP    []regMask
+	raGepFanout    []uint16
+	raGepMaxEnd    []int32
+	raGepWeight    []uint64
+	raPhiCoalesced []bool
+	raNoRemat      []bool
+	raFinalEnd     []int32
+	raSpillIdx     []int32
+	fused          []bool
 }
 
 type irCallSitePos struct {
