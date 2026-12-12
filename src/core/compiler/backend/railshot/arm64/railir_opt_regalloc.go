@@ -3009,7 +3009,7 @@ func (f *irFunc) unrollCountedLoops() bool {
 				}
 			}
 		}
-		if !okBody || liveBody == 0 || len(f.nodes)+len(hdr.nodes)+8 >= railIRMaxNodes {
+		if !okBody || liveBody == 0 || len(f.nodes)+2*len(hdr.nodes)+8 >= railIRMaxNodes {
 			continue
 		}
 
@@ -4115,7 +4115,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 					liveP++
 				}
 			}
-			if !hasSub && liveP <= 10 && len(f.nodes) < railIRMaxNodes-16 {
+			if !hasSub && liveP <= 16 && len(f.nodes) < railIRMaxNodes-16 {
 				isArm64AddSubImm := func(v int64) bool {
 					if v < 0 {
 						v = -v
@@ -4536,7 +4536,7 @@ func (f *irFunc) promoteLoopMemScalars(
 ) {
 	hdr := &f.blocks[hdrID]
 	pre := &f.blocks[preID]
-	if pre.term != irTermJump || hdr.term != irTermBranch || len(hdr.preds) != 2 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-32 {
+	if pre.term != irTermJump || hdr.term != irTermBranch || len(hdr.preds) != 2 || len(hdr.phis) > 16 || len(f.nodes) >= railIRMaxNodes-32 {
 		return
 	}
 	// Require a single-block loop (hdr -> hdr backedge, hdr -> exitBlk dedicated exit).
@@ -4813,7 +4813,7 @@ func (f *irFunc) reduceLoopMulIVs(
 ) {
 	hdr := &f.blocks[hdrID]
 	pre := &f.blocks[preID]
-	if pre.term != irTermJump || len(hdr.phis) == 0 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-32 {
+	if pre.term != irTermJump || len(hdr.phis) == 0 || len(hdr.phis) > 16 || len(f.nodes) >= railIRMaxNodes-32 {
 		return
 	}
 	// Only strength-reduce innermost loops so added recurrence Phis never stay
@@ -5149,7 +5149,7 @@ func (f *irFunc) reduceLoopMulIVs(
 	// Pattern 1: invBase + ((iv + invOff) << s2)          -> ptr_phi += (step << s2)
 	// Pattern 2: invBase + ((invOff + (iv << s1)) << s2)  -> ptr_phi += (step << (s1+s2))
 	// 100% bit-exact in modular 32/64-bit arithmetic (zero overflow assumption!).
-	if len(hdr.phis) >= 11 || len(f.nodes) >= railIRMaxNodes-24 {
+	if len(hdr.phis) >= 17 || len(f.nodes) >= railIRMaxNodes-24 {
 		return
 	}
 	type addrCand struct {
@@ -5161,7 +5161,7 @@ func (f *irFunc) reduceLoopMulIVs(
 		s2      uint8
 		stride  int64
 	}
-	maxAddrCands := 12 - len(hdr.phis)
+	maxAddrCands := 18 - len(hdr.phis)
 	if maxAddrCands > 3 {
 		maxAddrCands = 3
 	}
@@ -5489,7 +5489,7 @@ func (f *irFunc) promoteLoopHostPtrIVs(
 	var xLimitCache map[uint16]uint16
 	promoted := 0
 	for _, p := range hdr.phis {
-		if promoted >= 4 || len(f.nodes) >= railIRMaxNodes-32 {
+		if promoted >= 6 || len(f.nodes) >= railIRMaxNodes-32 {
 			break
 		}
 		pnd := &f.nodes[p]
@@ -7113,6 +7113,28 @@ func (f *irFunc) markPreRegAllocFusions() {
 		}
 	}
 
+	// Belt-and-suspenders: kill any dead 0-use Phis before regalloc so an empty-range
+	// Phi can never collide with a live Phi at a block header.
+	for changed := true; changed; {
+		changed = false
+		for _, bid := range f.rpo {
+			for _, pnid := range f.blocks[bid].phis {
+				if f.nodes[pnid].dead || useCount[pnid] != 0 {
+					continue
+				}
+				f.nodes[pnid].dead = true
+				changed = true
+				p := &f.phis[f.nodes[pnid].arg0]
+				for i := uint16(0); i < p.inCount; i++ {
+					v := f.phiInputs[p.inStart+uint32(i)].val
+					if v != railIRNoVal && int(v) < n && useCount[v] > 0 {
+						useCount[v]--
+					}
+				}
+			}
+		}
+	}
+
 	hasFusedInput := func(nd *irNode) bool {
 		if nd.arg0 != railIRNoVal && int(nd.arg0) < n && f.fused[nd.arg0] {
 			return true
@@ -7134,6 +7156,27 @@ func (f *irFunc) markPreRegAllocFusions() {
 			return (sn.op == irI32Shl || sn.op == irI32ShrU || sn.op == irI32ShrS) && f.nodes[sn.arg1].op == irConstI32
 		}
 		return (sn.op == irI64Shl || sn.op == irI64ShrU || sn.op == irI64ShrS) && f.nodes[sn.arg1].op == irConstI64
+	}
+	isBitNot := func(v uint16, is64 bool) bool {
+		if v == railIRNoVal || int(v) >= n || useCount[v] != 1 || f.fused[v] {
+			return false
+		}
+		sn := &f.nodes[v]
+		if sn.dead || sn.arg0 == railIRNoVal || sn.arg1 == railIRNoVal || hasFusedInput(sn) {
+			return false
+		}
+		if !is64 {
+			if sn.op != irI32Xor {
+				return false
+			}
+			return (f.nodes[sn.arg1].op == irConstI32 && uint32(f.nodes[sn.arg1].imm64) == 0xFFFFFFFF && !f.nodes[sn.arg0].op.isConst()) ||
+				(f.nodes[sn.arg0].op == irConstI32 && uint32(f.nodes[sn.arg0].imm64) == 0xFFFFFFFF && !f.nodes[sn.arg1].op.isConst())
+		}
+		if sn.op != irI64Xor {
+			return false
+		}
+		return (f.nodes[sn.arg1].op == irConstI64 && f.nodes[sn.arg1].imm64 == ^uint64(0) && !f.nodes[sn.arg0].op.isConst()) ||
+			(f.nodes[sn.arg0].op == irConstI64 && f.nodes[sn.arg0].imm64 == ^uint64(0) && !f.nodes[sn.arg1].op.isConst())
 	}
 
 	// Track per-block call epoch so we never stretch a fusion across an intervening call.
@@ -7261,11 +7304,25 @@ func (f *irFunc) markPreRegAllocFusions() {
 					f.fused[nd.arg1] = true
 				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isConstShift(nd.arg0, false) {
 					f.fused[nd.arg0] = true
+				} else if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isBitNot(nd.arg1, false) && nd.arg0 != railIRNoVal && !f.nodes[nd.arg0].op.isConst() {
+					f.fused[nd.arg1] = true
+				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isBitNot(nd.arg0, false) && nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() {
+					f.fused[nd.arg0] = true
 				}
-			case irI64Add, irI64And, irI64Or, irI64Xor:
+			case irI64Add:
 				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isConstShift(nd.arg1, true) {
 					f.fused[nd.arg1] = true
 				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isConstShift(nd.arg0, true) {
+					f.fused[nd.arg0] = true
+				}
+			case irI64And, irI64Or, irI64Xor:
+				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isConstShift(nd.arg1, true) {
+					f.fused[nd.arg1] = true
+				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isConstShift(nd.arg0, true) {
+					f.fused[nd.arg0] = true
+				} else if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isBitNot(nd.arg1, true) && nd.arg0 != railIRNoVal && !f.nodes[nd.arg0].op.isConst() {
+					f.fused[nd.arg1] = true
+				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isBitNot(nd.arg0, true) && nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() {
 					f.fused[nd.arg0] = true
 				}
 			case irI32Sub:
@@ -11999,9 +12056,6 @@ func (f *irFunc) promoteLoopGlobals(
 				for k := uint16(0); k < nd.arg1; k++ {
 					f.extraArgs[nd.arg0+k] = lookupRemap(f.extraArgs[nd.arg0+k])
 				}
-				if nd.op == irCallIndirect {
-					nd.arg2 = lookupRemap(nd.arg2)
-				}
 			case irSelect, irMemCopy, irMemFill:
 				nd.arg0 = lookupRemap(nd.arg0)
 				nd.arg1 = lookupRemap(nd.arg1)
@@ -12261,9 +12315,6 @@ func (f *irFunc) lowerLoopConstDivRem() bool {
 				case irCall, irCallIndirect:
 					for k := uint16(0); k < nd.arg1; k++ {
 						f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
-					}
-					if nd.op == irCallIndirect {
-						nd.arg2 = sub(nd.arg2)
 					}
 				case irSelect, irMemCopy, irMemFill:
 					nd.arg0 = sub(nd.arg0)

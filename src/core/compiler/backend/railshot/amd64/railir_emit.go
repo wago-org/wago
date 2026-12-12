@@ -823,16 +823,28 @@ func (e *irEmitter) emitNode(nid uint16) {
 		}
 		e.commitGP(nd, d)
 
-	case irI64Umulh:
+	case irI32Umulh, irI64Umulh:
+		w := nd.op == irI64Umulh
 		r0 := e.loadGP(nd.arg0, RAX)
 		if r0 != RAX {
-			a.MovReg64(RAX, r0)
+			if w {
+				a.MovReg64(RAX, r0)
+			} else {
+				a.MovRegReg32(RAX, r0)
+			}
 		}
 		r1 := e.loadGP(nd.arg1, RDX)
-		a.Mul(r1, true)
+		a.Mul(r1, w)
+		if nd.sub > 0 {
+			a.ShiftImm(5, RDX, nd.sub, w)
+		}
 		d := e.destGP(nd, RDX)
 		if d != RDX {
-			a.MovReg64(d, RDX)
+			if w {
+				a.MovReg64(d, RDX)
+			} else {
+				a.MovRegReg32(d, RDX)
+			}
 		}
 		e.commitGP(nd, d)
 
@@ -2909,7 +2921,17 @@ func tryCompileRailIR(
 			idomValid = false
 			ir.runDCE()
 		}
+		memBelow4GiB := false
+		if guardMode {
+			if mt, ok := m.MemoryType(0); ok && mt.Limits.HasMax && mt.Limits.Max < 65536 {
+				memBelow4GiB = true
+			}
+		}
+		ir.lowerLoopConstDivRem()
 		ir.runLICM(guardMode, idomValid)
+		if ir.foldSafeAddOffsets(guardMode, memBelow4GiB) {
+			ir.runDCE()
+		}
 		if ir.unrollCountedLoops() {
 			ir.runDCE()
 		}

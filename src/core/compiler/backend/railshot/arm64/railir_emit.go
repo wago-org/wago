@@ -1066,6 +1066,36 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 		e.commitGP(nd, d)
 		return true
 	}
+	// Bitwise-not fusion: d = other &/~|/^ (~x) -> BIC / ORN / EON!
+	if (pn.op == irI32Xor || pn.op == irI64Xor) &&
+		(nd.op == irI32And || nd.op == irI32Or || nd.op == irI32Xor ||
+			nd.op == irI64And || nd.op == irI64Or || nd.op == irI64Xor) {
+		var xID uint16
+		if e.ir.nodes[pn.arg1].op.isConst() {
+			xID = pn.arg0
+		} else {
+			xID = pn.arg1
+		}
+		rOther := e.loadGP(otherID, X16)
+		if rOther == X16 {
+			e.clobberX16()
+		}
+		rNotSrc := e.loadGP(xID, X17)
+		d := e.destGP(nd, X16)
+		if d == X16 {
+			e.clobberX16()
+		}
+		switch nd.op {
+		case irI32And, irI64And:
+			a.BicReg(d, rOther, rNotSrc, w32)
+		case irI32Or, irI64Or:
+			a.OrnReg(d, rOther, rNotSrc, w32)
+		case irI32Xor, irI64Xor:
+			a.EonReg(d, rOther, rNotSrc, w32)
+		}
+		e.commitGP(nd, d)
+		return true
+	}
 	// CSINC fusion: add(other, cmp(a, b)) -> cmp a, b; cinc d, other, cc.
 	if nd.op == irI32Add && pn.op.isCompare() {
 		cc := e.emitCompareToFlags(shID)
@@ -4797,10 +4827,11 @@ func tryCompileRailIR(
 	}
 
 	ir.computeRPO()
-	// Defer small/medium call-free array-map/stencil kernels (<= 2048B, no br_table)
-	// to Level 1 where Wago's NEON SIMD auto-vectorizers apply. Never defer large
-	// multi-loop solvers (> 2048B) or br_table VMs/parsers that L1 cannot vectorize.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 2048 && len(ir.rpo) <= 16 {
+	// Defer small/medium call-free array-map/stencil kernels (<= 3072B, no br_table,
+	// all innermost loops <= 2 blocks) to Level 1 where Wago's NEON SIMD auto-vectorizers
+	// apply. Never defer functions with complex multi-block inner loops (> 2 blocks) or
+	// br_table VMs/parsers that L1 cannot vectorize.
+	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 3072 {
 		hasBrTab := false
 		for _, bid := range ir.rpo {
 			if ir.blocks[bid].term == irTermBrTable {
@@ -4863,7 +4894,7 @@ func tryCompileRailIR(
 					}
 				}
 				if !hasNested {
-					if loopBlks <= 2 && loopNodes <= 64 && len(hdr.phis) <= 6 && (hasLoad || hasStore) {
+					if loopBlks <= 2 && loopNodes <= 224 && len(hdr.phis) <= 6 && (hasLoad || hasStore) {
 						hasSimpleMemLoop = true
 					} else {
 						hasComplexInnerLoop = true

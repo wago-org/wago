@@ -1998,7 +1998,7 @@ func (f *irFunc) unrollCountedLoops() bool {
 				}
 			}
 		}
-		if !okBody || liveBody == 0 || len(f.nodes)+len(hdr.nodes)+8 >= railIRMaxNodes {
+		if !okBody || liveBody == 0 || len(f.nodes)+2*len(hdr.nodes)+8 >= railIRMaxNodes {
 			continue
 		}
 
@@ -2267,9 +2267,6 @@ func (f *irFunc) unrollCountedLoops() bool {
 					case irCall, irCallIndirect:
 						for k := uint16(0); k < nd.arg1; k++ {
 							f.extraArgs[nd.arg0+k] = subOut(f.extraArgs[nd.arg0+k])
-						}
-						if nd.op == irCallIndirect {
-							nd.arg2 = subOut(nd.arg2)
 						}
 					case irSelect, irMemCopy, irMemFill:
 						nd.arg0 = subOut(nd.arg0)
