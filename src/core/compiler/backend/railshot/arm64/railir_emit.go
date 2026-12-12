@@ -2917,9 +2917,6 @@ func (e *irEmitter) tryEmitLoadStorePair(nid1, nid2 uint16) bool {
 	var base Reg
 	if flags == irMemHostBaseFlag {
 		base = e.loadGP(n1.arg0, X16)
-		if base == X16 {
-			e.clobberX16()
-		}
 	} else {
 		if e.x16BaseVal != n1.arg0 {
 			rA := e.loadGP(n1.arg0, X1)

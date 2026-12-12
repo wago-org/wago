@@ -5363,6 +5363,14 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// retarget v.physReg = p.physReg directly to eliminate the edge MOV.
 	f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx)
 
+	// Post-regalloc block-local lifetime-hole register reuse: linear scan models
+	// flat [ivStart, ivEnd] spans without holes, so long-lived outer values can
+	// starve unrelated blocks/loops where they are not even live. Reclaim free
+	// hole registers inside every block with zero spills and zero reloads.
+	if f.numSpillGP > 0 || f.numSpillFP > 0 {
+		f.fillBlockHoleRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
+	}
+
 	// Post-regalloc loop-invariant spill promotion: if a globally spilled value
 	// (e.g. evicted by a call or high-pressure block elsewhere) is used inside a
 	// loop that has unused registers across the entire loop, hoist a single reload
@@ -6254,6 +6262,356 @@ func (f *irFunc) promoteSpilledLoopValues(
 // the loop, u is spilled once in the loop's preheader (irSpillGap) and reloaded
 // once at each non-trapping loop exit (irReloadGap), lending R to the loop's
 // spilled values with zero per-iteration spills.
+func (f *irFunc) fillBlockHoleRegisters(
+	liveIn, liveOut []uint64,
+	valToCross, crossToVal []uint16,
+	words int,
+	gpCallerRegs, csGP, fpCallerRegs, csFP []Reg,
+	calleeSavedGP, calleeSavedFP regMask,
+) {
+	nNodes := len(f.nodes)
+	if nNodes == 0 || len(f.rpo) == 0 {
+		return
+	}
+	var csByNode []int32
+	if len(f.callSites) > 0 {
+		csByNode = make([]int32, nNodes)
+		for i := range csByNode {
+			csByNode[i] = -1
+		}
+		for i, cs := range f.callSites {
+			if int(cs.nodeID) < nNodes {
+				csByNode[cs.nodeID] = int32(i)
+			}
+		}
+	}
+	var allCallerGP, allCallerFP regMask
+	for _, r := range gpCallerRegs {
+		allCallerGP = allCallerGP.add(r)
+	}
+	for _, r := range fpCallerRegs {
+		allCallerFP = allCallerFP.add(r)
+	}
+
+	type regSpan struct {
+		start int32
+		end   int32
+	}
+	type localCand struct {
+		v        uint16
+		startPos int32
+		endPos   int32
+		clobGP   regMask
+		clobFP   regMask
+		isFloat  bool
+	}
+	type blkCall struct {
+		pos    int32
+		clobGP regMask
+		clobFP regMask
+	}
+
+	var gpSpans [32][]regSpan
+	var fpSpans [32][]regSpan
+	var cands []localCand
+	var calls []blkCall
+	var candIdx map[uint16]int
+	var succPhiUsed map[uint16]bool
+	var localRegEnd map[uint16]int32
+
+	isLiveOut := func(bid, v uint16) bool {
+		if int(v) >= len(valToCross) {
+			return false
+		}
+		c := valToCross[v]
+		if c == railIRNoVal {
+			return false
+		}
+		return liveOut[int(bid)*words+int(c)/64]&(uint64(1)<<(uint(c)%64)) != 0
+	}
+
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if len(b.nodes) == 0 {
+			continue
+		}
+		hasSpill := false
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if !nd.dead && !nd.remat && !nd.op.isConst() && nd.op != irSpillGap && nd.op != irReloadGap &&
+				nd.physReg == regNone && nd.homeSlot != railIRNoSlot && !(int(nid) < len(f.fused) && f.fused[nid]) {
+				hasSpill = true
+				break
+			}
+		}
+		if !hasSpill {
+			continue
+		}
+
+		// Mark registers live across block boundaries (liveIn | liveOut | phis | succPhi inputs).
+		var boundGP, boundFP regMask
+		markBoundVal := func(u uint16) {
+			if u == railIRNoVal || int(u) >= nNodes {
+				return
+			}
+			und := &f.nodes[u]
+			if und.physReg != regNone {
+				if und.typ.isFloat() {
+					boundFP = boundFP.add(und.physReg)
+				} else {
+					boundGP = boundGP.add(und.physReg)
+				}
+			} else if und.remat && !und.op.isConst() && und.arg0 != railIRNoVal && int(und.arg0) < nNodes {
+				if br := f.nodes[und.arg0].physReg; br != regNone {
+					boundGP = boundGP.add(br)
+				}
+			}
+		}
+		bo := int(bid) * words
+		for w := 0; w < words; w++ {
+			for m := liveIn[bo+w] | liveOut[bo+w]; m != 0; m &= m - 1 {
+				markBoundVal(crossToVal[w*64+bits.TrailingZeros64(m)])
+			}
+		}
+		for _, pnid := range b.phis {
+			if !f.nodes[pnid].dead {
+				markBoundVal(pnid)
+			}
+		}
+		if succPhiUsed != nil {
+			clear(succPhiUsed)
+		}
+		scanSuccPhis := func(s uint16) {
+			if s == railIRNoBlock || int(s) >= len(f.blocks) {
+				return
+			}
+			for _, pnid := range f.blocks[s].phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				pd := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < pd.inCount; k++ {
+					inp := f.phiInputs[pd.inStart+uint32(k)]
+					if inp.pred == bid && inp.val != railIRNoVal {
+						if succPhiUsed == nil {
+							succPhiUsed = make(map[uint16]bool, 8)
+						}
+						succPhiUsed[inp.val] = true
+						markBoundVal(inp.val)
+					}
+				}
+			}
+		}
+		switch b.term {
+		case irTermJump:
+			scanSuccPhis(b.succ0)
+		case irTermBranch:
+			scanSuccPhis(b.succ0)
+			scanSuccPhis(b.succ1)
+		case irTermBrTable:
+			scanSuccPhis(b.succ0)
+			for k := uint32(0); k < b.tableCount; k++ {
+				scanSuccPhis(f.tableTargets[b.tableStart+k])
+			}
+		}
+
+		// Collect block-local spilled candidates, calls, and block-local register spans.
+		cands = cands[:0]
+		calls = calls[:0]
+		if candIdx != nil {
+			clear(candIdx)
+		}
+		if localRegEnd != nil {
+			clear(localRegEnd)
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			if nd.op == irMemCopy || nd.op == irMemFill || nd.op == irMemGrow {
+				calls = append(calls, blkCall{pos: nd.pos, clobGP: allCallerGP, clobFP: allCallerFP})
+			} else if nd.op == irCall || nd.op == irCallIndirect {
+				var cgp, cfp regMask
+				if int(nid) < len(csByNode) && csByNode[nid] >= 0 {
+					cs := &f.callSites[csByNode[nid]]
+					cgp, cfp = cs.clobGP, cs.clobFP
+				} else {
+					cgp, cfp = ^regMask(0), ^regMask(0)
+				}
+				calls = append(calls, blkCall{pos: nd.pos, clobGP: cgp, clobFP: cfp})
+			}
+			if nd.physReg != regNone {
+				if localRegEnd == nil {
+					localRegEnd = make(map[uint16]int32, 16)
+				}
+				localRegEnd[nid] = nd.pos
+			} else if !nd.remat && !nd.op.isConst() && nd.op != irSpillGap && nd.op != irReloadGap &&
+				nd.homeSlot != railIRNoSlot && !(int(nid) < len(f.fused) && f.fused[nid]) &&
+				!isLiveOut(bid, nid) && !succPhiUsed[nid] {
+				if candIdx == nil {
+					candIdx = make(map[uint16]int, 16)
+				}
+				candIdx[nid] = len(cands)
+				cands = append(cands, localCand{
+					v:        nid,
+					startPos: nd.pos,
+					endPos:   nd.pos,
+					isFloat:  nd.typ.isFloat(),
+				})
+			}
+		}
+		if len(cands) == 0 {
+			continue
+		}
+
+		noteUse := func(usePos int32, v uint16) {
+			if v == railIRNoVal || int(v) >= nNodes {
+				return
+			}
+			vnd := &f.nodes[v]
+			if vnd.remat && !vnd.op.isConst() && vnd.arg0 != railIRNoVal && int(vnd.arg0) < nNodes {
+				if br := f.nodes[vnd.arg0].physReg; br != regNone {
+					boundGP = boundGP.add(br)
+				}
+			}
+			if candIdx != nil {
+				if idx, ok := candIdx[v]; ok && usePos > cands[idx].endPos {
+					cands[idx].endPos = usePos
+				}
+			}
+			if localRegEnd != nil {
+				if cur, ok := localRegEnd[v]; ok && usePos > cur {
+					localRegEnd[v] = usePos
+				}
+			}
+		}
+		if b.termCond != railIRNoVal {
+			noteUse(b.endPos, b.termCond)
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			uPos := nd.pos
+			if int(nid) < len(f.fused) && f.fused[nid] {
+				uPos = b.endPos
+			}
+			switch nd.op {
+			case irCall, irCallIndirect:
+				for k := uint16(0); k < nd.arg1; k++ {
+					noteUse(uPos, f.extraArgs[nd.arg0+k])
+				}
+			case irSelect, irMemCopy, irMemFill:
+				noteUse(uPos, nd.arg0)
+				noteUse(uPos, nd.arg1)
+				noteUse(uPos, nd.arg2)
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+			case irLoad:
+				noteUse(uPos, nd.arg0)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					noteUse(uPos, nd.arg2)
+				}
+			case irStore:
+				noteUse(uPos, nd.arg0)
+				noteUse(uPos, nd.arg1)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					noteUse(uPos, nd.arg2)
+				}
+			default:
+				noteUse(uPos, nd.arg0)
+				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
+					noteUse(uPos, nd.arg1)
+				}
+			}
+		}
+
+		// Record call clobbers strictly inside (startPos, endPos) for each candidate.
+		if len(calls) > 0 {
+			for i := range cands {
+				c := &cands[i]
+				for _, cl := range calls {
+					if cl.pos > c.startPos && cl.pos < c.endPos {
+						c.clobGP |= cl.clobGP
+						c.clobFP |= cl.clobFP
+					}
+				}
+			}
+		}
+
+		// Populate per-register occupied spans inside this block for registers
+		// that are NOT live across the block boundary.
+		for i := range gpSpans {
+			gpSpans[i] = gpSpans[i][:0]
+			fpSpans[i] = fpSpans[i][:0]
+		}
+		for nid, endPos := range localRegEnd {
+			nd := &f.nodes[nid]
+			r := nd.physReg
+			if r == regNone || int(r) >= 32 {
+				continue
+			}
+			if nd.typ.isFloat() {
+				if !boundFP.has(r) {
+					fpSpans[r] = append(fpSpans[r], regSpan{start: nd.pos, end: endPos})
+				}
+			} else {
+				if !boundGP.has(r) {
+					gpSpans[r] = append(gpSpans[r], regSpan{start: nd.pos, end: endPos})
+				}
+			}
+		}
+
+		tryAssign := func(c *localCand, pool []Reg, bound regMask, spans *[32][]regSpan, csMask regMask) bool {
+			clob := c.clobGP
+			if c.isFloat {
+				clob = c.clobFP
+			}
+			for _, r := range pool {
+				if int(r) >= 32 || bound.has(r) || clob.has(r) {
+					continue
+				}
+				conflict := false
+				for _, sp := range spans[r] {
+					if !(c.endPos < sp.start || c.startPos > sp.end) {
+						conflict = true
+						break
+					}
+				}
+				if conflict {
+					continue
+				}
+				f.nodes[c.v].physReg = r
+				f.nodes[c.v].homeSlot = railIRNoSlot
+				spans[r] = append(spans[r], regSpan{start: c.startPos, end: c.endPos})
+				if csMask.has(r) {
+					if c.isFloat {
+						f.usedCSFP = f.usedCSFP.add(r)
+					} else {
+						f.usedCSGP = f.usedCSGP.add(r)
+					}
+				}
+				return true
+			}
+			return false
+		}
+
+		for i := range cands {
+			c := &cands[i]
+			if c.isFloat {
+				if !tryAssign(c, fpCallerRegs, boundFP, &fpSpans, calleeSavedFP) {
+					tryAssign(c, csFP, boundFP, &fpSpans, calleeSavedFP)
+				}
+			} else {
+				if !tryAssign(c, gpCallerRegs, boundGP, &gpSpans, calleeSavedGP) {
+					tryAssign(c, csGP, boundGP, &gpSpans, calleeSavedGP)
+				}
+			}
+		}
+	}
+}
+
 func (f *irFunc) lendLoopRegisters(
 	liveIn, liveOut []uint64,
 	valToCross, crossToVal []uint16,
@@ -6308,10 +6666,9 @@ func (f *irFunc) lendLoopRegisters(
 
 	for ri, hdrID := range f.rpo {
 		hdr := &f.blocks[hdrID]
-		if !hdr.isLoopHdr || f.numGapSlots >= 240 || len(f.nodes) >= railIRMaxNodes-16 {
+		if !hdr.isLoopHdr {
 			continue
 		}
-		// Require a unique jump preheader.
 		var preID uint16 = railIRNoBlock
 		preCount := 0
 		loopBlks = loopBlks[:0]
@@ -6332,7 +6689,7 @@ func (f *irFunc) lendLoopRegisters(
 				preCount++
 			}
 		}
-		if preCount != 1 || preID == railIRNoBlock || f.blocks[preID].term != irTermJump || len(loopBlks) < 1 {
+		if len(loopBlks) < 1 {
 			for _, bid := range loopBlks {
 				inLoop[bid] = false
 			}
@@ -6346,85 +6703,75 @@ func (f *irFunc) lendLoopRegisters(
 				}
 			}
 		}
-		// Require innermost reducible loop (no sub-loops, no side entries).
-		okLoop := true
+		// Require single-entry reducible loop (no side entries).
+		// Sub-loops disable live-through lending (irSpillGap/irReloadGap) but still
+		// allow zero-cost free hole registers (owner == regOwnerNone)!
+		okEntry := true
+		hasSubLoop := false
 		for _, bid := range loopBlks {
 			if bid == hdrID {
 				continue
 			}
 			if f.blocks[bid].isLoopHdr {
-				okLoop = false
-				break
+				hasSubLoop = true
 			}
 			for _, p := range f.blocks[bid].preds {
 				if rpoIdx[p] >= 0 && !inLoop[p] {
-					okLoop = false
+					okEntry = false
 					break
 				}
 			}
-			if !okLoop {
+			if !okEntry {
 				break
 			}
 		}
-		if !okLoop {
+		if !okEntry {
 			for _, bid := range loopBlks {
 				inLoop[bid] = false
 			}
 			continue
 		}
 
-		// Collect non-trapping exit blocks; require every non-trapping exit to
-		// have a single predecessor (non-critical edge) and no br_table exits.
+		// Collect ALL exit blocks; live-through lending requires single-predecessor
+		// non-trapping exits and a unique jump preheader, whereas free hole registers
+		// work with arbitrary exits and sub-loops.
 		exitEpoch++
 		exitBlks = exitBlks[:0]
-		addExit := func(s uint16) bool {
+		allExitsSinglePred := true
+		addExit := func(s uint16) {
 			if s == railIRNoBlock || rpoIdx[s] < 0 || inLoop[s] {
-				return true
+				return
 			}
 			sb := &f.blocks[s]
 			if sb.term == irTermTrap {
-				return true
+				return
 			}
 			if len(sb.preds) != 1 {
-				return false
+				allExitsSinglePred = false
 			}
 			if exitSeen[s] != exitEpoch {
 				exitSeen[s] = exitEpoch
 				exitBlks = append(exitBlks, s)
 			}
-			return true
 		}
 		for _, bid := range loopBlks {
 			b := &f.blocks[bid]
 			switch b.term {
 			case irTermJump:
-				if !addExit(b.succ0) {
-					okLoop = false
-				}
+				addExit(b.succ0)
 			case irTermBranch:
-				if !addExit(b.succ0) || !addExit(b.succ1) {
-					okLoop = false
-				}
+				addExit(b.succ0)
+				addExit(b.succ1)
 			case irTermBrTable:
-				if !addExit(b.succ0) {
-					okLoop = false
-				}
-				for k := uint32(0); okLoop && k < b.tableCount; k++ {
-					if !addExit(f.tableTargets[b.tableStart+k]) {
-						okLoop = false
-					}
+				addExit(b.succ0)
+				for k := uint32(0); k < b.tableCount; k++ {
+					addExit(f.tableTargets[b.tableStart+k])
 				}
 			}
-			if !okLoop {
-				break
-			}
 		}
-		if !okLoop || len(exitBlks) == 0 {
-			for _, bid := range loopBlks {
-				inLoop[bid] = false
-			}
-			continue
-		}
+		canLendLiveThrough := !hasSubLoop && allExitsSinglePred && len(exitBlks) > 0 &&
+			preCount == 1 && preID != railIRNoBlock && f.blocks[preID].term == irTermJump &&
+			hdr.loopDepth == 1 && f.numGapSlots < 240 && len(f.nodes) < railIRMaxNodes-16
 
 		// Quick check: are there any spilled Phis or spilled body nodes inside L?
 		hasSpillInLoop := false
@@ -6703,6 +7050,24 @@ func (f *irFunc) lendLoopRegisters(
 					} else if arr[und.physReg] != u {
 						arr[und.physReg] = regOwnerConflict
 					}
+				} else if und.remat && !und.op.isConst() && und.arg0 != railIRNoVal && int(und.arg0) < len(f.nodes) {
+					if br := f.nodes[und.arg0].physReg; br != regNone && int(br) < 32 {
+						gpOwner[br] = regOwnerConflict
+					}
+				}
+			}
+		}
+		// Mark registers read on loop-entry Phi edges as touched so free hole
+		// registers never collide with entry-edge Phi sources.
+		for _, pnid := range hdr.phis {
+			if f.nodes[pnid].dead {
+				continue
+			}
+			pd := &f.phis[f.nodes[pnid].arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				inp := f.phiInputs[pd.inStart+uint32(k)]
+				if inp.pred != railIRNoBlock && !inLoop[inp.pred] {
+					markValReg(inp.val, &touchedGP, &touchedFP)
 				}
 			}
 		}
@@ -6722,7 +7087,7 @@ func (f *irFunc) lendLoopRegisters(
 					continue
 				}
 				if u != regOwnerNone {
-					if hdr.loopDepth > 1 {
+					if !canLendLiveThrough {
 						continue
 					}
 					und := &f.nodes[u]
