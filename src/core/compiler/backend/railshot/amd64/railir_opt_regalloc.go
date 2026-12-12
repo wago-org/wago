@@ -4924,6 +4924,8 @@ func (f *irFunc) promoteSpilledLoopValues(
 						}
 					case irMemCopy, irMemFill, irMemGrow:
 						bodyUsedGP = bodyUsedGP.add(RDI).add(RSI).add(RCX)
+					case irCallIndirect:
+						bodyUsedGP = bodyUsedGP.add(RCX)
 					}
 					if nd.op == irCall || nd.op == irCallIndirect {
 						ci := -1
