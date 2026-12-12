@@ -1193,17 +1193,11 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 			b.nodes = bk
 		}
 		// Hoist loop-invariant host base addresses (X26 + UXTW(addr)) and static table
-		// bases (X26 + offset) in guardMode. X26 never relocates on memory.grow in
-		// guardMode; in calling loops use a higher threshold (>=3 uses) so we only
-		// hoist heavily reused struct/table bases (which safely demote to RematDependent
-		// if callee-saved registers are full).
-		if guardMode && (f.blocks[preID].term == irTermJump || f.blocks[preID].term == irTermBranch) {
+		// bases (X26 + offset) in call-free loops so they never consume scarce
+		// callee-saved registers or trigger call-site saves.
+		if guardMode && !loopHasCall && (f.blocks[preID].term == irTermJump || f.blocks[preID].term == irTermBranch) {
 			minBaseUses, maxBaseHoist := 2, 4
 			minConstUses, maxConstHoist := 1, 4
-			if loopHasCall {
-				minBaseUses, maxBaseHoist = 3, 2
-				minConstUses, maxConstHoist = 2, 2
-			}
 			baseUses := make(map[uint16]int)
 			var baseOrder []uint16
 			for ri := hdrRPO; ri <= endRPO; ri++ {
