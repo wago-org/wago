@@ -1466,13 +1466,17 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	}
 	runWave := func(indices []int, recordClobber bool, myWave uint32) {
 		work.next.Store(0)
-		if workers == 1 {
+		wCount := workers
+		if indices != nil && len(indices) < wCount {
+			wCount = len(indices)
+		}
+		if wCount <= 1 {
 			runWaveWorker(0, indices, recordClobber, myWave)
 			return
 		}
 		var wg sync.WaitGroup
-		wg.Add(workers)
-		for workerID := range states {
+		wg.Add(wCount)
+		for workerID := 0; workerID < wCount; workerID++ {
 			go func(id int) {
 				defer wg.Done()
 				runWaveWorker(id, indices, recordClobber, myWave)

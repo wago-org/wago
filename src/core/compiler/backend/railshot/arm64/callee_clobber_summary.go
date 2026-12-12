@@ -70,6 +70,27 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 	if !hasLeaf || !hasCaller {
 		return nil, nil, nil
 	}
+	// For larger multi-function modules (n >= 24), use a fast 2-wave partition
+	// (Wave 0 = pure leaves, Wave 1 = all callers) instead of sequentially
+	// re-scanning every bytecode byte and creating 10+ serial Tarjan barriers.
+	if n >= 24 {
+		var w0, w1 []int
+		funcWave = make([]uint32, n)
+		for i := 0; i < n; i++ {
+			if isWave0Leaf(allHints[i], hostAdapters[i]) {
+				w0 = append(w0, i)
+				funcWave[i] = 0
+			} else {
+				w1 = append(w1, i)
+				funcWave[i] = 1
+			}
+		}
+		if len(w0) == 0 || len(w1) == 0 {
+			return nil, nil, nil
+		}
+		initClobbers = make([]calleeClobberSummary, n)
+		return [][]int{w0, w1}, funcWave, initClobbers
+	}
 	imported := m.ImportedFuncCount()
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	edges := make([][]int, n)

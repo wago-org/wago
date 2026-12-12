@@ -4484,6 +4484,7 @@ func tryCompileRailIR(
 			}
 		}
 		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers, idomValid)
+		ir.unrollCountedLoops()
 		ir.runDCE()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()

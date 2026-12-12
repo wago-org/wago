@@ -1579,7 +1579,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	// Leaf callees inline up to 512..640B in loops; callees with 1..2 calls
 	// (e.g. fast-path check + cold panic/grow) use a tighter size cap so we
 	// don't multiply call sites, code size, and compile time.
-	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < 2048 && len(b.fn.nodes) < railIRMaxNodes-256 && len(b.fn.blocks) < railIRMaxBlocks-16 {
+	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < 4096 && len(b.fn.nodes) < railIRMaxNodes-1024 && len(b.fn.blocks) < railIRMaxBlocks-16 {
 		c := &b.m.Code[localIdx]
 		isRec := localIdx == b.funcIdx
 		for d := 0; d < b.inlineDepth; d++ {
@@ -1624,9 +1624,9 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				}
 			}
 			allowThis := okInline && ((calleeCalls == 0 && calleeLoops == 0) ||
-				(calleeCalls < 0 && calleeLoops == 0 && b.inlineDepth < 2 && b.loopDepth > 0 && len(c.BodyBytes) <= 384) ||
+				(calleeCalls < 0 && calleeLoops == 0 && b.inlineDepth < 2 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 512) || (b.inHotCaller && len(c.BodyBytes) <= 256))) ||
 				(calleeLoops > 0 && calleeCalls == 0 && b.inlineDepth == 0 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 256) || len(c.BodyBytes) <= 160)) ||
-				(calleeCalls > 0 && calleeLoops == 0 && b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))
+				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && b.inlineDepth < 2 && (b.loopDepth > 0 || b.inHotCaller) && len(c.BodyBytes) <= 224))
 			if allowThis {
 				p := len(ft.Params)
 				nLoc := p
