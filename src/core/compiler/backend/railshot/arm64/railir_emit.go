@@ -4051,7 +4051,7 @@ func tryCompileRailIR(
 	}
 	ir.peepholeUmulh()
 	ir.runDCE()
-	ir.foldDominatedBranches()
+	idomValid := ir.foldDominatedBranches()
 	if ir.hasAnyLoop {
 		memBelow4GiB := false
 		if guardMode {
@@ -4059,7 +4059,7 @@ func tryCompileRailIR(
 				memBelow4GiB = true
 			}
 		}
-		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers)
+		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers, idomValid)
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()

@@ -400,10 +400,10 @@ func (f *irFunc) irKnownLZ32(v uint16) int {
 // dominator tree and folds implied dominated branches (e.g., redundant bounds
 // checks `i >= len` inside `for i < len` loops), eliminating dead trap/panic
 // calls and unlocking call-free LICM and host-pointer IV promotion.
-func (f *irFunc) foldDominatedBranches() {
+func (f *irFunc) foldDominatedBranches() bool {
 	nBlks := len(f.blocks)
 	if len(f.rpo) < 6 {
-		return
+		return false
 	}
 	nBranch := 0
 	for _, bid := range f.rpo {
@@ -415,7 +415,7 @@ func (f *irFunc) foldDominatedBranches() {
 		}
 	}
 	if nBranch < 2 {
-		return
+		return false
 	}
 	if cap(f.raRPOIdx) < nBlks {
 		f.raRPOIdx = make([]int, nBlks)
@@ -835,67 +835,83 @@ func (f *irFunc) foldDominatedBranches() {
 		}
 		f.hasAnyCall = hasCall
 		f.runDCE()
+		return false
 	}
+	// Convert raIdom from RPO indices to block IDs so runLICM can reuse it directly.
+	idom[f.rpo[0]] = int(f.rpo[0])
+	for i := 1; i < len(f.rpo); i++ {
+		bid := f.rpo[i]
+		if pRPO := idom[bid]; pRPO >= 0 {
+			idom[bid] = int(f.rpo[pRPO])
+		}
+	}
+	return true
 }
 
-func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []calleeClobberSummary) {
-	// Map block ID -> RPO index for dominance/preheader checks.
-	if cap(f.raRPOIdx) < len(f.blocks) {
-		f.raRPOIdx = make([]int, len(f.blocks))
+func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []calleeClobberSummary, idomValid bool) {
+	var rpoIdx, idom []int
+	if idomValid {
+		rpoIdx = f.raRPOIdx
+		idom = f.raIdom
 	} else {
-		f.raRPOIdx = f.raRPOIdx[:len(f.blocks)]
-	}
-	rpoIdx := f.raRPOIdx
-	for i := range rpoIdx {
-		rpoIdx[i] = -1
-	}
-	for i, bid := range f.rpo {
-		rpoIdx[bid] = i
-	}
-
-	// Compute exact immediate dominators (Cooper-Harvey-Kennedy over RPO).
-	if cap(f.raIdom) < len(f.blocks) {
-		f.raIdom = make([]int, len(f.blocks))
-	} else {
-		f.raIdom = f.raIdom[:len(f.blocks)]
-	}
-	idom := f.raIdom
-	for i := range idom {
-		idom[i] = -1
-	}
-	if len(f.rpo) > 0 {
-		idom[f.rpo[0]] = int(f.rpo[0])
-		intersect := func(b1, b2 int) int {
-			for b1 != b2 {
-				for rpoIdx[b1] > rpoIdx[b2] {
-					b1 = idom[b1]
-				}
-				for rpoIdx[b2] > rpoIdx[b1] {
-					b2 = idom[b2]
-				}
-			}
-			return b1
+		// Map block ID -> RPO index for dominance/preheader checks.
+		if cap(f.raRPOIdx) < len(f.blocks) {
+			f.raRPOIdx = make([]int, len(f.blocks))
+		} else {
+			f.raRPOIdx = f.raRPOIdx[:len(f.blocks)]
 		}
-		for {
-			changed := false
-			for _, bid := range f.rpo[1:] {
-				newIDom := -1
-				for _, p := range f.blocks[bid].preds {
-					if rpoIdx[p] >= 0 && idom[p] >= 0 {
-						if newIDom < 0 {
-							newIDom = int(p)
-						} else {
-							newIDom = intersect(int(p), newIDom)
-						}
+		rpoIdx = f.raRPOIdx
+		for i := range rpoIdx {
+			rpoIdx[i] = -1
+		}
+		for i, bid := range f.rpo {
+			rpoIdx[bid] = i
+		}
+
+		// Compute exact immediate dominators (Cooper-Harvey-Kennedy over RPO).
+		if cap(f.raIdom) < len(f.blocks) {
+			f.raIdom = make([]int, len(f.blocks))
+		} else {
+			f.raIdom = f.raIdom[:len(f.blocks)]
+		}
+		idom = f.raIdom
+		for i := range idom {
+			idom[i] = -1
+		}
+		if len(f.rpo) > 0 {
+			idom[f.rpo[0]] = int(f.rpo[0])
+			intersect := func(b1, b2 int) int {
+				for b1 != b2 {
+					for rpoIdx[b1] > rpoIdx[b2] {
+						b1 = idom[b1]
+					}
+					for rpoIdx[b2] > rpoIdx[b1] {
+						b2 = idom[b2]
 					}
 				}
-				if newIDom >= 0 && idom[bid] != newIDom {
-					idom[bid] = newIDom
-					changed = true
-				}
+				return b1
 			}
-			if !changed {
-				break
+			for {
+				changed := false
+				for _, bid := range f.rpo[1:] {
+					newIDom := -1
+					for _, p := range f.blocks[bid].preds {
+						if rpoIdx[p] >= 0 && idom[p] >= 0 {
+							if newIDom < 0 {
+								newIDom = int(p)
+							} else {
+								newIDom = intersect(int(p), newIDom)
+							}
+						}
+					}
+					if newIDom >= 0 && idom[bid] != newIDom {
+						idom[bid] = newIDom
+						changed = true
+					}
+				}
+				if !changed {
+					break
+				}
 			}
 		}
 	}

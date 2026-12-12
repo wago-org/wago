@@ -2877,9 +2877,9 @@ func tryCompileRailIR(
 
 	ir.peepholeUmulh()
 	ir.runDCE()
-	ir.foldDominatedBranches()
+	idomValid := ir.foldDominatedBranches()
 	if ir.hasAnyLoop {
-		ir.runLICM(guardMode)
+		ir.runLICM(guardMode, idomValid)
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()
