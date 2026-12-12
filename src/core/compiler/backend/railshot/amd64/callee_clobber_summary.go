@@ -56,6 +56,28 @@ func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters
 	if !hasLeaf || !hasCaller {
 		return nil, nil, nil
 	}
+	if n >= 24 {
+		var w0, w1 []int
+		funcWave = make([]uint32, n)
+		callsImport = make([]bool, n)
+		for i := 0; i < n; i++ {
+			if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) {
+				continue
+			}
+			if isWave0LeafAMD64(allHints[i]) {
+				w0 = append(w0, i)
+				funcWave[i] = 0
+			} else {
+				w1 = append(w1, i)
+				funcWave[i] = 1
+				callsImport[i] = true
+			}
+		}
+		if len(w0) == 0 || len(w1) == 0 {
+			return nil, nil, nil
+		}
+		return [][]int{w0, w1}, funcWave, callsImport
+	}
 	imported := m.ImportedFuncCount()
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	edges := make([][]int, n)

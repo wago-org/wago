@@ -2785,7 +2785,8 @@ func tryCompileRailIR(
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
 		isHotAcyclic := !hasLoop && len(body) >= 160 &&
-			(hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096)
+			((hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 12 && len(body) <= 4096) ||
+				(!hints.flags.has(hintHasCall) && !hints.hasNonDirectCall() && nLocals >= 32 && len(body) <= 8192))
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintHasTailCall) || hints.hasUnsupportedDynamicCall() {
 			return nil, nil, 0, errRailIRFallback
 		}
@@ -2832,8 +2833,8 @@ func tryCompileRailIR(
 	defer releaseIRFunc(ir)
 
 	ir.computeRPO()
-	// Defer compact call-free innermost loops to Level 1's SIMD vectorizers/unrollers.
-	if !forceAll && ir.hasAnyLoop {
+	// Defer compact call-free innermost loops (<= 2048B) to Level 1's SIMD vectorizers/unrollers.
+	if !forceAll && ir.hasAnyLoop && len(body) <= 2048 {
 		rpoIdx := make([]int, len(ir.blocks))
 		for i := range rpoIdx {
 			rpoIdx[i] = -1
@@ -2886,14 +2887,34 @@ func tryCompileRailIR(
 	}
 
 	ir.peepholeUmulh()
+	ir.elimRedundantZeroExt()
 	ir.runDCE()
 	idomValid := ir.foldDominatedBranches()
+	if ir.foldSwitchChainsToBrTable() {
+		idomValid = false
+		ir.runDCE()
+	}
+	if ir.ifConvertDiamonds() {
+		idomValid = false
+	}
+	if ir.sinkBitmaskSelectChains() {
+		idomValid = false
+	}
 	if ir.hasAnyLoop {
+		if ir.rotateTopTestedLoops(idomValid) {
+			idomValid = false
+		}
 		ir.runLICM(guardMode, idomValid)
+		if ir.unrollCountedLoops() {
+			ir.runDCE()
+		}
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()
 		}
+	}
+	if ir.dedupConstants() {
+		ir.runDCE()
 	}
 
 	var excludeGP regMask

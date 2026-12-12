@@ -468,7 +468,26 @@ func acquireIRFunc() *irFunc {
 }
 
 func releaseIRFunc(f *irFunc) {
-	if cap(f.nodes) <= railIRMaxNodes {
-		railIRScratchPool.Put(f)
+	if cap(f.nodes) > railIRMaxNodes {
+		return
 	}
+	// Release oversized transient bitsets/slices so large functions do not pin
+	// megabytes in the sync.Pool across compilations.
+	const maxPooledWords = 65536
+	if cap(f.raLiveIn) > maxPooledWords {
+		f.raLiveIn = nil
+	}
+	if cap(f.raLiveOut) > maxPooledWords {
+		f.raLiveOut = nil
+	}
+	if cap(f.raDef) > maxPooledWords {
+		f.raDef = nil
+	}
+	if cap(f.raUse) > maxPooledWords {
+		f.raUse = nil
+	}
+	if cap(f.raCSLive) > maxPooledWords {
+		f.raCSLive = nil
+	}
+	railIRScratchPool.Put(f)
 }
