@@ -453,6 +453,12 @@ func (e *irEmitter) emitEdgeMoves(pred, succ uint16) {
 
 func (e *irEmitter) computeUsesAndFusions() {
 	n := len(e.ir.nodes)
+	if len(e.ir.raUseCount) < n {
+		e.ir.raUseCount = append(e.ir.raUseCount, make([]uint16, n-len(e.ir.raUseCount))...)
+	}
+	if len(e.ir.fused) < n {
+		e.ir.fused = append(e.ir.fused, make([]bool, n-len(e.ir.fused))...)
+	}
 	e.useCount = e.ir.raUseCount
 	e.fused = e.ir.fused
 	// Fuse immediately-preceding single-use compare -> branch or compare -> select.
