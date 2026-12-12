@@ -1214,6 +1214,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 		// callee-saved registers or trigger call-site saves.
 		if guardMode && !loopHasCall && (f.blocks[preID].term == irTermJump || f.blocks[preID].term == irTermBranch) {
 			minBaseUses, maxBaseHoist := 2, 4
+			minConstUses, maxConstHoist := 1, 4
 			baseUses := make(map[uint16]int)
 			var baseOrder []uint16
 			for ri := hdrRPO; ri <= endRPO; ri++ {
@@ -1274,20 +1275,8 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 					}
 				}
 			}
-			// Loop-carried memory scalar promotion: promote loop-modified struct
-			// fields / stack slots `[base + off]` into register Phis across single-block
-			// call-free loops when provably unaliased and trap-exact.
-			if !loopHasCall && !loopHasUnknownStore && loopStoreCount > 0 {
-				f.promoteLoopMemScalars(hdrID, preID, hdrRPO, endRPO, dominates, alwaysTraps)
-			}
-		}
-		// Hoist static table bases X_table = X26 + uint64(offset) in guardMode
-		// (RematClosed, 0 spill slots, X26 never relocates in guardMode!).
-		if guardMode && (f.blocks[preID].term == irTermJump || f.blocks[preID].term == irTermBranch) {
-			minConstUses, maxConstHoist := 1, 4
-			if loopHasCall {
-				minConstUses, maxConstHoist = 2, 3
-			}
+			// Hoist static table bases X_table = X26 + uint64(offset) for loads/stores
+			// with unencodable or large constant offsets (collapsing 5 insns -> 1 LDR/STR!).
 			constOffUses := make(map[uint32]int)
 			var constOrder []uint32
 			for ri := hdrRPO; ri <= endRPO; ri++ {
@@ -1349,6 +1338,12 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 						}
 					}
 				}
+			}
+			// Loop-carried memory scalar promotion: promote loop-modified struct
+			// fields / stack slots `[base + off]` into register Phis across single-block
+			// call-free loops when provably unaliased and trap-exact.
+			if !loopHasCall && !loopHasUnknownStore && loopStoreCount > 0 {
+				f.promoteLoopMemScalars(hdrID, preID, hdrRPO, endRPO, dominates, alwaysTraps)
 			}
 		}
 		if f.blocks[preID].term == irTermJump {

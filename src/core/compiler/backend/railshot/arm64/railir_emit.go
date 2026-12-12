@@ -3987,8 +3987,8 @@ func tryCompileRailIR(
 			return nil, nil, 0, errRailIRFallback
 		}
 		minBody := 160
-		if len(m.Code) >= 80 {
-			minBody = 320
+		if len(m.Code) >= 64 {
+			minBody = 448
 		}
 		if len(body) < minBody || len(body) > 32768 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
@@ -4070,7 +4070,7 @@ func tryCompileRailIR(
 				loopBlks++
 				loopNodes += len(b.nodes)
 			}
-			if !hasNested && loopBlks <= 6 && loopNodes <= 256 && len(hdr.phis) <= 6 {
+			if !hasNested && loopBlks <= 2 && loopNodes <= 128 && len(hdr.phis) <= 6 {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
