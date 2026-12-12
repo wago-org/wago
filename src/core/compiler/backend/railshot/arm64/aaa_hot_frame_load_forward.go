@@ -33,6 +33,18 @@ func (f *fn) invalidateFrameForwardOff(off int32) {
 	}
 }
 
+func (f *fn) invalidateFrameForwardReg(reg Reg) {
+	if f.frameForwardEnd != 0 && f.frameForwardReg == reg {
+		f.frameForwardEnd = 0
+		f.frameForwardLocalLive = false
+	}
+	for i := range f.frameFwdExtra {
+		if f.frameFwdExtra[i].end != 0 && f.frameFwdExtra[i].reg == reg {
+			f.frameFwdExtra[i].end = 0
+		}
+	}
+}
+
 func (f *fn) rememberFrameStore(local int, reg Reg) {
 	if f.frameForwardEnd != 0 {
 		// Demote previous primary entry into the 3-slot secondary cache so up to
@@ -153,7 +165,7 @@ func frameForwardWordForOff(w uint32, targetOff int32) (uint32, bool) {
 			return (uint32(1) << (w & 31)) & 0x7fffffff, true
 		}
 		rn := (w >> 5) & 31
-		if rn == uint32(linMemReg) || rn == uint32(X16) {
+		if rn == uint32(linMemReg) {
 			return 0, true
 		}
 		if rn == 31 && targetOff >= 0 {
@@ -170,7 +182,7 @@ func frameForwardWordForOff(w uint32, targetOff int32) (uint32, bool) {
 			return 0, true
 		}
 		rn := (w >> 5) & 31
-		if rn == uint32(linMemReg) || rn == uint32(X16) {
+		if rn == uint32(linMemReg) {
 			return 0, true
 		}
 		if rn == 31 && targetOff >= 0 {
@@ -183,7 +195,7 @@ func frameForwardWordForOff(w uint32, targetOff int32) (uint32, bool) {
 	// Unscaled LDUR/STUR to linear memory (X26/X16) cannot alias SP.
 	if w&0x3b200c00 == 0x38000000 {
 		rn := (w >> 5) & 31
-		if rn == uint32(linMemReg) || rn == uint32(X16) {
+		if rn == uint32(linMemReg) {
 			if w&(1<<22) != 0 && w&(1<<26) == 0 {
 				return (uint32(1) << (w & 31)) & 0x7fffffff, true
 			}
@@ -192,18 +204,18 @@ func frameForwardWordForOff(w uint32, targetOff int32) (uint32, bool) {
 		return 0, false
 	}
 	// Register-offset loads/stores (LDR/STR/LDRB/LDRH/LDRSB/LDRSH/LDRSW/FP).
-	// Loads only write Rt (or FP reg); stores are safe when base is linear memory (X26/X16).
+	// Loads only write Rt (or FP reg); stores are safe only when base is linear memory.
 	if w&0x3b200c00 == 0x38200800 {
 		rn := (w >> 5) & 31
 		isFP := w&(1<<26) != 0
 		opc := (w >> 22) & 3
-		if opc != 0 {
+		if opc != 0 && (!isFP || opc != 2) {
 			if isFP {
 				return 0, true
 			}
 			return (uint32(1) << (w & 31)) & 0x7fffffff, true
 		}
-		if rn == uint32(linMemReg) || rn == uint32(X16) {
+		if rn == uint32(linMemReg) {
 			return 0, true
 		}
 		return 0, false

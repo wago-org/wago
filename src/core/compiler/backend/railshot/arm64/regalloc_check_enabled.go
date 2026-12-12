@@ -128,16 +128,32 @@ func (f *fn) checkBeginFlushMasked(roots []nodeID, skipMask uint64) bool {
 	// The machine-code forwarding proof can retain a frame value in an
 	// otherwise unowned register. Register that proven alias at region entry,
 	// before any transfers are observed, so a forwarded reload has the same
-	// incoming identity as an actual frame load.
-	if source, ok := f.frameForwardSource(f.frameForwardOff); ok {
-		value := c.state.Seed(regalloccheck.Slot(f.frameForwardOff), 8)
-		c.state.Put(checkReg(source, false), value)
+	// incoming identity as an actual frame load. When multiple proven frame
+	// slots share the same source register, alias all of them to one symbolic
+	// value rather than overwriting the register with a fresh identity.
+	var frameFwdRegVal [32]regalloccheck.Value
+	seedFrameForward := func(off int32, reg Reg) {
+		slotLoc := regalloccheck.Slot(off)
+		regLoc := checkReg(reg, false)
+		if int(reg) < len(frameFwdRegVal) && frameFwdRegVal[reg] != nil {
+			c.state.Put(slotLoc, frameFwdRegVal[reg])
+			return
+		}
+		value := c.state.Seed(slotLoc, 8)
+		c.state.Put(regLoc, value)
+		if int(reg) < len(frameFwdRegVal) {
+			frameFwdRegVal[reg] = value
+		}
+	}
+	if f.frameForwardEnd != 0 {
+		if source, ok := f.frameForwardSource(f.frameForwardOff); ok {
+			seedFrameForward(f.frameForwardOff, source)
+		}
 	}
 	for i := range f.frameFwdExtra {
 		s := f.frameFwdExtra[i]
 		if s.end != 0 && f.verifyFrameForwardSlot(s.end, s.reg, s.off) {
-			value := c.state.Seed(regalloccheck.Slot(s.off), 8)
-			c.state.Put(checkReg(s.reg, false), value)
+			seedFrameForward(s.off, s.reg)
 		}
 	}
 	for _, id := range roots {

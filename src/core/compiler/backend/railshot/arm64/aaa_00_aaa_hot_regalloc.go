@@ -155,6 +155,7 @@ func (f *fn) occupy(e *elem, r Reg) {
 	f.regUser[r] = f.s.id(e)
 	if e.isDeferred() {
 		f.s.removePendingDeferred()
+		f.invalidateFrameForwardReg(r)
 	}
 	e.st.kind, e.st.reg = stReg, r
 	e.setElemKind(ekValue)

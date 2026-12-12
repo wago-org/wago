@@ -1958,10 +1958,11 @@ func (f *irFunc) splitCallFreeLoopExits() {
 	if !f.hasAnyCall {
 		return
 	}
-	if cap(f.raRPOIdx) < len(f.blocks) {
-		f.raRPOIdx = make([]int, len(f.blocks))
+	nBlocks := len(f.blocks)
+	if cap(f.raRPOIdx) < nBlocks {
+		f.raRPOIdx = make([]int, nBlocks)
 	} else {
-		f.raRPOIdx = f.raRPOIdx[:len(f.blocks)]
+		f.raRPOIdx = f.raRPOIdx[:nBlocks]
 	}
 	rpoIdx := f.raRPOIdx
 	for i := range rpoIdx {
@@ -1970,6 +1971,8 @@ func (f *irFunc) splitCallFreeLoopExits() {
 	for i, bid := range f.rpo {
 		rpoIdx[bid] = i
 	}
+	notDom := make([]bool, nBlocks)
+	bfsQ := make([]uint16, 0, nBlocks)
 	for _, hdrID := range f.rpo {
 		hdr := &f.blocks[hdrID]
 		if !hdr.isLoopHdr {
@@ -1988,6 +1991,40 @@ func (f *irFunc) splitCallFreeLoopExits() {
 		if hdrRPO <= 0 {
 			continue
 		}
+		// Compute exact dominance by hdrID (blocks reachable from entry without
+		// passing through hdrID). Non-dominated blocks whose RPO index happens to
+		// fall inside [hdrRPO..endRPO] are NOT part of this loop.
+		clear(notDom)
+		bfsQ = bfsQ[:0]
+		if hdrID != 0 {
+			notDom[0] = true
+			bfsQ = append(bfsQ, 0)
+		}
+		for qi := 0; qi < len(bfsQ); qi++ {
+			b := &f.blocks[bfsQ[qi]]
+			pushS := func(s uint16) {
+				if s != railIRNoBlock && s != hdrID && rpoIdx[s] >= 0 && !notDom[s] {
+					notDom[s] = true
+					bfsQ = append(bfsQ, s)
+				}
+			}
+			switch b.term {
+			case irTermJump:
+				pushS(b.succ0)
+			case irTermBranch:
+				pushS(b.succ0)
+				pushS(b.succ1)
+			case irTermBrTable:
+				pushS(b.succ0)
+				for k := uint32(0); k < b.tableCount; k++ {
+					pushS(f.tableTargets[b.tableStart+k])
+				}
+			}
+		}
+		inLoop := func(bid uint16) bool {
+			pr := rpoIdx[bid]
+			return pr >= hdrRPO && pr <= endRPO && !notDom[bid]
+		}
 		// Check if loop body is call-free and find its unique exit block.
 		hasCall := false
 		var exitBlk uint16 = railIRNoBlock
@@ -1996,9 +2033,10 @@ func (f *irFunc) splitCallFreeLoopExits() {
 			if s == railIRNoBlock || rpoIdx[s] < 0 {
 				return
 			}
-			sr := rpoIdx[s]
-			if sr < hdrRPO || sr > endRPO {
-				if exitBlk == railIRNoBlock {
+			if !inLoop(s) {
+				if rpoIdx[s] < hdrRPO {
+					multiExit = true
+				} else if exitBlk == railIRNoBlock {
 					exitBlk = s
 				} else if exitBlk != s {
 					multiExit = true
@@ -2006,7 +2044,11 @@ func (f *irFunc) splitCallFreeLoopExits() {
 			}
 		}
 		for ri := hdrRPO; ri <= endRPO; ri++ {
-			b := &f.blocks[f.rpo[ri]]
+			bid := f.rpo[ri]
+			if notDom[bid] {
+				continue
+			}
+			b := &f.blocks[bid]
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
 				if !nd.dead && (nd.op == irCall || nd.op == irCallIndirect) {
@@ -2033,11 +2075,11 @@ func (f *irFunc) splitCallFreeLoopExits() {
 		if hasCall || multiExit || exitBlk == railIRNoBlock {
 			continue
 		}
-		// Verify exitBlk's predecessors are ALL inside [hdrRPO..endRPO] so exitBlk dominates all post-loop uses!
+		// Verify exitBlk's predecessors are ALL inside inLoop so exitBlk dominates all post-loop uses!
 		eb := &f.blocks[exitBlk]
 		allFromLoop := true
 		for _, p := range eb.preds {
-			if rpoIdx[p] >= 0 && (rpoIdx[p] < hdrRPO || rpoIdx[p] > endRPO) {
+			if rpoIdx[p] >= 0 && !inLoop(p) {
 				allFromLoop = false
 				break
 			}
@@ -2045,19 +2087,19 @@ func (f *irFunc) splitCallFreeLoopExits() {
 		if !allFromLoop {
 			continue
 		}
-		// Part A: If the call-free loop has a unique preheader `preID`, split any
-		// loop-invariant value (defined before hdrRPO) that is used >= 2 times
+		// Part A: If the call-free loop has a unique dominating preheader `preID`,
+		// split any loop-invariant value (defined in entry/preheader) used >= 2 times
 		// inside the loop into a preheader irCopy, so it gets a caller-saved reg
 		// inside the loop even if its outer live range crosses a call!
 		var preID uint16 = railIRNoBlock
 		preCount := 0
 		for _, p := range hdr.preds {
-			if rpoIdx[p] >= 0 && rpoIdx[p] < hdrRPO {
+			if rpoIdx[p] >= 0 && !inLoop(p) {
 				preID = p
 				preCount++
 			}
 		}
-		if preCount == 1 && preID != railIRNoBlock && f.blocks[preID].term == irTermJump {
+		if preCount == 1 && preID != railIRNoBlock && rpoIdx[preID] < hdrRPO && f.blocks[preID].term == irTermJump {
 			inLoopUses := make(map[uint16]int)
 			countInv := func(v uint16) {
 				if v == railIRNoVal || int(v) >= len(f.nodes) {
@@ -2072,7 +2114,11 @@ func (f *irFunc) splitCallFreeLoopExits() {
 				}
 			}
 			for ri := hdrRPO; ri <= endRPO; ri++ {
-				b := &f.blocks[f.rpo[ri]]
+				bid := f.rpo[ri]
+				if notDom[bid] {
+					continue
+				}
+				b := &f.blocks[bid]
 				if b.termCond != railIRNoVal {
 					countInv(b.termCond)
 				}
@@ -2086,15 +2132,21 @@ func (f *irFunc) splitCallFreeLoopExits() {
 						for i := uint16(0); i < nd.arg1; i++ {
 							countInv(f.extraArgs[nd.arg0+i])
 						}
+						if nd.op == irCallIndirect {
+							countInv(nd.arg2)
+						}
 					case irSelect, irMemCopy, irMemFill:
 						countInv(nd.arg0)
 						countInv(nd.arg1)
 						countInv(nd.arg2)
-					case irParam, irGlobalGet, irMemSize, irReloadGap, irUnreachable, irNop:
+					case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
 					default:
 						countInv(nd.arg0)
-						if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irLoad && nd.op != irGlobalSet {
+						if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irLoad && nd.op != irGlobalSet && nd.op != irSpillGap {
 							countInv(nd.arg1)
+						}
+						if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0 {
+							countInv(nd.arg2)
 						}
 					}
 				}
@@ -2125,7 +2177,11 @@ func (f *irFunc) splitCallFreeLoopExits() {
 					}
 				}
 				for ri := hdrRPO; ri <= endRPO; ri++ {
-					b := &f.blocks[f.rpo[ri]]
+					bid := f.rpo[ri]
+					if notDom[bid] {
+						continue
+					}
+					b := &f.blocks[bid]
 					if b.termCond != railIRNoVal {
 						remapInv(&b.termCond)
 					}
@@ -2139,15 +2195,21 @@ func (f *irFunc) splitCallFreeLoopExits() {
 							for i := uint16(0); i < nd.arg1; i++ {
 								remapInv(&f.extraArgs[nd.arg0+i])
 							}
+							if nd.op == irCallIndirect {
+								remapInv(&nd.arg2)
+							}
 						case irSelect, irMemCopy, irMemFill:
 							remapInv(&nd.arg0)
 							remapInv(&nd.arg1)
 							remapInv(&nd.arg2)
-						case irParam, irGlobalGet, irMemSize, irReloadGap, irUnreachable, irNop:
+						case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
 						default:
 							remapInv(&nd.arg0)
-							if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irLoad && nd.op != irGlobalSet {
+							if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irLoad && nd.op != irGlobalSet && nd.op != irSpillGap {
 								remapInv(&nd.arg1)
+							}
+							if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0 {
+								remapInv(&nd.arg2)
 							}
 						}
 					}
@@ -2155,7 +2217,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 			}
 		}
 
-		// Part B: Collect loop-header Phis and loop-body defs that are used outside [hdrRPO..endRPO].
+		// Part B: Collect loop-header Phis and loop-body defs that are used outside inLoop.
 		inLoopDef := make(map[uint16]uint16) // oldVal -> newCopyVal
 		needCopy := make([]uint16, 0, 16)
 		markOutsideUse := func(v uint16) {
@@ -2166,16 +2228,15 @@ func (f *irFunc) splitCallFreeLoopExits() {
 			if nd.dead || nd.op.isConst() || !nd.op.hasResult() {
 				return
 			}
-			dr := rpoIdx[nd.block]
-			if dr >= hdrRPO && dr <= endRPO {
+			if inLoop(nd.block) {
 				if _, ok := inLoopDef[v]; !ok {
 					inLoopDef[v] = railIRNoVal
 					needCopy = append(needCopy, v)
 				}
 			}
 		}
-		for ri, bid := range f.rpo {
-			if ri >= hdrRPO && ri <= endRPO {
+		for _, bid := range f.rpo {
+			if inLoop(bid) {
 				continue
 			}
 			b := &f.blocks[bid]
@@ -2189,7 +2250,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 				p := &f.phis[f.nodes[nid].arg0]
 				for i := uint16(0); i < p.inCount; i++ {
 					inp := f.phiInputs[p.inStart+uint32(i)]
-					if inp.pred != railIRNoBlock && (rpoIdx[inp.pred] < hdrRPO || rpoIdx[inp.pred] > endRPO) {
+					if inp.pred != railIRNoBlock && rpoIdx[inp.pred] >= 0 && !inLoop(inp.pred) {
 						markOutsideUse(inp.val)
 					}
 				}
@@ -2204,15 +2265,21 @@ func (f *irFunc) splitCallFreeLoopExits() {
 					for i := uint16(0); i < nd.arg1; i++ {
 						markOutsideUse(f.extraArgs[nd.arg0+i])
 					}
+					if nd.op == irCallIndirect {
+						markOutsideUse(nd.arg2)
+					}
 				case irSelect, irMemCopy, irMemFill:
 					markOutsideUse(nd.arg0)
 					markOutsideUse(nd.arg1)
 					markOutsideUse(nd.arg2)
-				case irParam, irGlobalGet, irMemSize, irReloadGap, irUnreachable, irNop:
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
 				default:
 					markOutsideUse(nd.arg0)
-					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irLoad && nd.op != irGlobalSet {
+					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irLoad && nd.op != irGlobalSet && nd.op != irSpillGap {
 						markOutsideUse(nd.arg1)
+					}
+					if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0 {
+						markOutsideUse(nd.arg2)
 					}
 				}
 			}
@@ -2238,8 +2305,8 @@ func (f *irFunc) splitCallFreeLoopExits() {
 				*v = c
 			}
 		}
-		for ri, bid := range f.rpo {
-			if ri >= hdrRPO && ri <= endRPO {
+		for _, bid := range f.rpo {
+			if inLoop(bid) {
 				continue
 			}
 			b := &f.blocks[bid]
@@ -2253,7 +2320,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 				p := &f.phis[f.nodes[nid].arg0]
 				for i := uint16(0); i < p.inCount; i++ {
 					inp := &f.phiInputs[p.inStart+uint32(i)]
-					if inp.pred != railIRNoBlock && (rpoIdx[inp.pred] < hdrRPO || rpoIdx[inp.pred] > endRPO) {
+					if inp.pred != railIRNoBlock && rpoIdx[inp.pred] >= 0 && !inLoop(inp.pred) {
 						remap(&inp.val)
 					}
 				}
@@ -2268,6 +2335,9 @@ func (f *irFunc) splitCallFreeLoopExits() {
 					for i := uint16(0); i < nd.arg1; i++ {
 						remap(&f.extraArgs[nd.arg0+i])
 					}
+					if nd.op == irCallIndirect {
+						remap(&nd.arg2)
+					}
 				case irSelect, irMemCopy, irMemFill:
 					remap(&nd.arg0)
 					remap(&nd.arg1)
@@ -2275,7 +2345,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
 				default:
 					remap(&nd.arg0)
-					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irLoad && nd.op != irGlobalSet {
+					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irLoad && nd.op != irGlobalSet && nd.op != irSpillGap {
 						remap(&nd.arg1)
 					}
 					if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0 {
@@ -4878,14 +4948,24 @@ func (f *irFunc) promoteSpilledLoopValues(
 	}
 
 	type loopHdrEntry struct {
-		ri    int
-		bid   uint16
-		depth uint8
+		ri     int
+		endRPO int
+		bid    uint16
+		depth  uint8
 	}
 	var hdrs []loopHdrEntry
 	for ri, bid := range f.rpo {
 		if b := &f.blocks[bid]; b.isLoopHdr {
-			hdrs = append(hdrs, loopHdrEntry{ri: ri, bid: bid, depth: b.loopDepth})
+			endRPO := ri
+			for _, p := range b.preds {
+				if rpoIdx[p] > endRPO {
+					endRPO = rpoIdx[p]
+				}
+			}
+			if b.loopEndBlk != railIRNoBlock && rpoIdx[b.loopEndBlk] > endRPO {
+				endRPO = rpoIdx[b.loopEndBlk]
+			}
+			hdrs = append(hdrs, loopHdrEntry{ri: ri, endRPO: endRPO, bid: bid, depth: b.loopDepth})
 		}
 	}
 	if len(hdrs) == 0 {
@@ -4895,10 +4975,15 @@ func (f *irFunc) promoteSpilledLoopValues(
 		if c := cmp.Compare(b.depth, a.depth); c != 0 {
 			return c
 		}
+		if c := cmp.Compare(a.endRPO-a.ri, b.endRPO-b.ri); c != 0 {
+			return c
+		}
 		return cmp.Compare(a.ri, b.ri)
 	})
 
 	inLoop := make([]bool, nBlocks)
+	promoGP := make([]regMask, nBlocks)
+	promoFP := make([]regMask, nBlocks)
 	var loopBlks []uint16
 	var loopCalls []int
 	var liveBuf [64]uint64
@@ -5002,6 +5087,8 @@ func (f *irFunc) promoteSpilledLoopValues(
 			}
 			for _, bid := range loopBlks {
 				b := &f.blocks[bid]
+				bodyUsedGP |= promoGP[bid]
+				bodyUsedFP |= promoFP[bid]
 				bo := int(bid) * words
 				for w := 0; w < words; w++ {
 					loopLive[w] |= liveIn[bo+w] | liveOut[bo+w]
@@ -5291,9 +5378,15 @@ func (f *irFunc) promoteSpilledLoopValues(
 							if calleeSavedFP.has(r) {
 								f.usedCSFP = f.usedCSFP.add(r)
 							}
+							for _, bid := range loopBlks {
+								promoFP[bid] = promoFP[bid].add(r)
+							}
 						} else {
 							if calleeSavedGP.has(r) {
 								f.usedCSGP = f.usedCSGP.add(r)
+							}
+							for _, bid := range loopBlks {
+								promoGP[bid] = promoGP[bid].add(r)
 							}
 						}
 						if needsCallSave {
