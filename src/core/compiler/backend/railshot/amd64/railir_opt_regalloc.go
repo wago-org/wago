@@ -1383,9 +1383,10 @@ func (f *irFunc) unrollCountedLoops() {
 		if cnd.dead || cnd.block != hdrID {
 			continue
 		}
-		var ivNext, bound uint16
+		var ivNext, bound uint16 = railIRNoVal, railIRNoVal
 		isSigned := false
 		isNe := false
+		isCountdownZero := false
 		okCmp := false
 		switch cnd.op {
 		case irI32LtU:
@@ -1422,36 +1423,75 @@ func (f *irFunc) unrollCountedLoops() {
 			}
 		case irI32Ne:
 			if contOnTrue {
-				ivNext, bound, isNe, okCmp = cnd.arg0, cnd.arg1, true, true
+				if f.nodes[cnd.arg1].op == irConstI32 && uint32(f.nodes[cnd.arg1].imm64) == 0 {
+					ivNext, isCountdownZero, okCmp = cnd.arg0, true, true
+				} else if f.nodes[cnd.arg0].op == irConstI32 && uint32(f.nodes[cnd.arg0].imm64) == 0 {
+					ivNext, isCountdownZero, okCmp = cnd.arg1, true, true
+				} else {
+					ivNext, bound, isNe, okCmp = cnd.arg0, cnd.arg1, true, true
+				}
 			}
 		case irI32Eq:
 			if !contOnTrue {
-				ivNext, bound, isNe, okCmp = cnd.arg0, cnd.arg1, true, true
+				if f.nodes[cnd.arg1].op == irConstI32 && uint32(f.nodes[cnd.arg1].imm64) == 0 {
+					ivNext, isCountdownZero, okCmp = cnd.arg0, true, true
+				} else if f.nodes[cnd.arg0].op == irConstI32 && uint32(f.nodes[cnd.arg0].imm64) == 0 {
+					ivNext, isCountdownZero, okCmp = cnd.arg1, true, true
+				} else {
+					ivNext, bound, isNe, okCmp = cnd.arg0, cnd.arg1, true, true
+				}
+			}
+		case irI32Eqz:
+			if !contOnTrue {
+				ivNext, isCountdownZero, okCmp = cnd.arg0, true, true
+			}
+		case irI32Add, irI32Sub:
+			if contOnTrue {
+				ivNext, isCountdownZero, okCmp = hdr.termCond, true, true
 			}
 		}
-		if !okCmp || ivNext == railIRNoVal || bound == railIRNoVal {
+		if !okCmp || ivNext == railIRNoVal || (!isCountdownZero && bound == railIRNoVal) {
 			continue
 		}
-		if f.nodes[bound].block == hdrID {
+		if !isCountdownZero && f.nodes[bound].block == hdrID {
 			continue
 		}
 		ivNd := &f.nodes[ivNext]
-		if ivNd.dead || ivNd.block != hdrID || ivNd.op != irI32Add {
+		if ivNd.dead || ivNd.block != hdrID {
 			continue
 		}
 		var ivPhi uint16 = railIRNoVal
 		var step uint32
-		if f.nodes[ivNd.arg1].op == irConstI32 {
-			ivPhi = ivNd.arg0
-			step = uint32(f.nodes[ivNd.arg1].imm64)
-		} else if f.nodes[ivNd.arg0].op == irConstI32 {
-			ivPhi = ivNd.arg1
-			step = uint32(f.nodes[ivNd.arg0].imm64)
+		if isCountdownZero {
+			if ivNd.op == irI32Sub && f.nodes[ivNd.arg1].op == irConstI32 && uint32(f.nodes[ivNd.arg1].imm64) == 1 {
+				ivPhi, step = ivNd.arg0, 1
+			} else if ivNd.op == irI32Add {
+				if f.nodes[ivNd.arg1].op == irConstI32 && int32(f.nodes[ivNd.arg1].imm64) == -1 {
+					ivPhi, step = ivNd.arg0, 1
+				} else if f.nodes[ivNd.arg0].op == irConstI32 && int32(f.nodes[ivNd.arg0].imm64) == -1 {
+					ivPhi, step = ivNd.arg1, 1
+				} else {
+					continue
+				}
+			} else {
+				continue
+			}
 		} else {
-			continue
-		}
-		if step == 0 || step > 16 || (isNe && step != 1) {
-			continue
+			if ivNd.op != irI32Add {
+				continue
+			}
+			if f.nodes[ivNd.arg1].op == irConstI32 {
+				ivPhi = ivNd.arg0
+				step = uint32(f.nodes[ivNd.arg1].imm64)
+			} else if f.nodes[ivNd.arg0].op == irConstI32 {
+				ivPhi = ivNd.arg1
+				step = uint32(f.nodes[ivNd.arg0].imm64)
+			} else {
+				continue
+			}
+			if step == 0 || step > 16 || (isNe && (step&(step-1)) != 0) {
+				continue
+			}
 		}
 
 		type phiRec struct {
@@ -1576,27 +1616,49 @@ func (f *irFunc) unrollCountedLoops() {
 			return id
 		}
 
-		maxBound := uint32(0xFFFFFFFF) - step
-		if isSigned {
-			maxBound = uint32(0x7FFFFFFF) - step
-		}
-		c2S := addNode(preID, irNode{op: irConstI32, typ: mtI32, imm64: uint64(2 * step), arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal})
-		cMaxRange := addNode(preID, irNode{op: irConstI32, typ: mtI32, imm64: uint64(maxBound - 2*step), arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal})
-		bSub2S := addNode(preID, irNode{op: irI32Sub, typ: mtI32, arg0: bound, arg1: c2S, arg2: railIRNoVal})
-		inRange := addNode(preID, irNode{op: irI32LeU, typ: mtI32, arg0: bSub2S, arg1: cMaxRange, arg2: railIRNoVal})
-		pre.term = irTermBranch
-		pre.termCond = inRange
-		pre.succ0 = guard2ID
-		pre.succ1 = hdrID
+		var limit uint16
+		if isCountdownZero {
+			c1 := addNode(preID, irNode{op: irConstI32, typ: mtI32, imm64: 1, arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal})
+			initGt1 := addNode(preID, irNode{op: irI32GtU, typ: mtI32, arg0: ivInit, arg1: c1, arg2: railIRNoVal})
+			pre.term = irTermBranch
+			pre.termCond = initGt1
+			pre.succ0 = guard2ID
+			pre.succ1 = hdrID
 
-		f.blocks[guard2ID].preds = append(f.blocks[guard2ID].preds, preID)
-		cS := addNode(guard2ID, irNode{op: irConstI32, typ: mtI32, imm64: uint64(step), arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal})
-		limit := addNode(guard2ID, irNode{op: irI32Sub, typ: mtI32, arg0: bound, arg1: cS, arg2: railIRNoVal})
-		initOk := addNode(guard2ID, irNode{op: irI32LtU, typ: mtI32, arg0: ivInit, arg1: limit, arg2: railIRNoVal})
-		f.blocks[guard2ID].term = irTermBranch
-		f.blocks[guard2ID].termCond = initOk
-		f.blocks[guard2ID].succ0 = hdr2ID
-		f.blocks[guard2ID].succ1 = hdrID
+			f.blocks[guard2ID].preds = append(f.blocks[guard2ID].preds, preID)
+			limit = c1
+			f.blocks[guard2ID].term = irTermJump
+			f.blocks[guard2ID].succ0 = hdr2ID
+		} else {
+			maxBound := uint32(0xFFFFFFFF) - step
+			if isSigned {
+				maxBound = uint32(0x7FFFFFFF) - step
+			}
+			c2S := addNode(preID, irNode{op: irConstI32, typ: mtI32, imm64: uint64(2 * step), arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal})
+			cMaxRange := addNode(preID, irNode{op: irConstI32, typ: mtI32, imm64: uint64(maxBound - 2*step), arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal})
+			bSub2S := addNode(preID, irNode{op: irI32Sub, typ: mtI32, arg0: bound, arg1: c2S, arg2: railIRNoVal})
+			inRange := addNode(preID, irNode{op: irI32LeU, typ: mtI32, arg0: bSub2S, arg1: cMaxRange, arg2: railIRNoVal})
+			pre.term = irTermBranch
+			pre.termCond = inRange
+			pre.succ0 = guard2ID
+			pre.succ1 = hdrID
+
+			f.blocks[guard2ID].preds = append(f.blocks[guard2ID].preds, preID)
+			cS := addNode(guard2ID, irNode{op: irConstI32, typ: mtI32, imm64: uint64(step), arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal})
+			limit = addNode(guard2ID, irNode{op: irI32Sub, typ: mtI32, arg0: bound, arg1: cS, arg2: railIRNoVal})
+			initOk := addNode(guard2ID, irNode{op: irI32LtU, typ: mtI32, arg0: ivInit, arg1: limit, arg2: railIRNoVal})
+			if isNe && step > 1 {
+				diff := addNode(guard2ID, irNode{op: irI32Sub, typ: mtI32, arg0: bound, arg1: ivInit, arg2: railIRNoVal})
+				cMask := addNode(guard2ID, irNode{op: irConstI32, typ: mtI32, imm64: uint64(step - 1), arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal})
+				rem := addNode(guard2ID, irNode{op: irI32And, typ: mtI32, arg0: diff, arg1: cMask, arg2: railIRNoVal})
+				aligned := addNode(guard2ID, irNode{op: irI32Eqz, typ: mtI32, arg0: rem, arg1: railIRNoVal, arg2: railIRNoVal})
+				initOk = addNode(guard2ID, irNode{op: irI32And, typ: mtI32, arg0: initOk, arg1: aligned, arg2: railIRNoVal})
+			}
+			f.blocks[guard2ID].term = irTermBranch
+			f.blocks[guard2ID].termCond = initOk
+			f.blocks[guard2ID].succ0 = hdr2ID
+			f.blocks[guard2ID].succ1 = hdrID
+		}
 
 		f.blocks[hdr2ID].preds = append(f.blocks[hdr2ID].preds, guard2ID, hdr2ID)
 		iter1Map := make(map[uint16]uint16, len(phis)+liveNodes)
@@ -1631,7 +1693,7 @@ func (f *irFunc) unrollCountedLoops() {
 				return v
 			}
 			for _, nid := range hdr.nodes {
-				if skipCond && nid == hdr.termCond {
+				if skipCond && nid == hdr.termCond && nid != ivNext {
 					continue
 				}
 				src := f.nodes[nid]
@@ -1693,20 +1755,40 @@ func (f *irFunc) unrollCountedLoops() {
 			f.phiInputs[hdr2PhiInputs[i]].val = bv
 		}
 		iv2 := iter2Map[ivNext]
-		cmp2 := addNode(hdr2ID, irNode{op: irI32LtU, typ: mtI32, arg0: iv2, arg1: limit, arg2: railIRNoVal})
-		f.blocks[hdr2ID].term = irTermBranch
-		f.blocks[hdr2ID].termCond = cmp2
-		f.blocks[hdr2ID].succ0 = hdr2ID
-		f.blocks[hdr2ID].succ1 = remChkID
+		var cmp2, hasRem uint16
+		if isCountdownZero {
+			cmp2 = addNode(hdr2ID, irNode{op: irI32GtU, typ: mtI32, arg0: iv2, arg1: limit, arg2: railIRNoVal})
+			f.blocks[hdr2ID].term = irTermBranch
+			f.blocks[hdr2ID].termCond = cmp2
+			f.blocks[hdr2ID].succ0 = hdr2ID
+			f.blocks[hdr2ID].succ1 = remChkID
 
-		f.blocks[remChkID].preds = append(f.blocks[remChkID].preds, hdr2ID)
-		hasRem := addNode(remChkID, irNode{op: irI32LtU, typ: mtI32, arg0: iv2, arg1: bound, arg2: railIRNoVal})
-		f.blocks[remChkID].term = irTermBranch
-		f.blocks[remChkID].termCond = hasRem
-		f.blocks[remChkID].succ0 = hdrID
-		f.blocks[remChkID].succ1 = exitBlk
+			f.blocks[remChkID].preds = append(f.blocks[remChkID].preds, hdr2ID)
+			hasRem = iv2
+			f.blocks[remChkID].term = irTermBranch
+			f.blocks[remChkID].termCond = hasRem
+			f.blocks[remChkID].succ0 = hdrID
+			f.blocks[remChkID].succ1 = exitBlk
+		} else {
+			cmp2 = addNode(hdr2ID, irNode{op: irI32LtU, typ: mtI32, arg0: iv2, arg1: limit, arg2: railIRNoVal})
+			f.blocks[hdr2ID].term = irTermBranch
+			f.blocks[hdr2ID].termCond = cmp2
+			f.blocks[hdr2ID].succ0 = hdr2ID
+			f.blocks[hdr2ID].succ1 = remChkID
 
-		hdr.preds = append(hdr.preds, guard2ID, remChkID)
+			f.blocks[remChkID].preds = append(f.blocks[remChkID].preds, hdr2ID)
+			hasRem = addNode(remChkID, irNode{op: irI32LtU, typ: mtI32, arg0: iv2, arg1: bound, arg2: railIRNoVal})
+			f.blocks[remChkID].term = irTermBranch
+			f.blocks[remChkID].termCond = hasRem
+			f.blocks[remChkID].succ0 = hdrID
+			f.blocks[remChkID].succ1 = exitBlk
+		}
+
+		if isCountdownZero {
+			hdr.preds = append(hdr.preds, remChkID)
+		} else {
+			hdr.preds = append(hdr.preds, guard2ID, remChkID)
+		}
 		for _, pr := range phis {
 			pd := &f.phis[f.nodes[pr.phiID].arg0]
 			remVal := pr.backVal
@@ -1714,14 +1796,24 @@ func (f *irFunc) unrollCountedLoops() {
 				remVal = nv
 			}
 			newStart := uint32(len(f.phiInputs))
-			f.phiInputs = append(f.phiInputs,
-				irPhiInput{pred: preID, val: pr.initVal},
-				irPhiInput{pred: guard2ID, val: pr.initVal},
-				irPhiInput{pred: remChkID, val: remVal},
-				irPhiInput{pred: hdrID, val: pr.backVal},
-			)
-			pd.inStart = newStart
-			pd.inCount = 4
+			if isCountdownZero {
+				f.phiInputs = append(f.phiInputs,
+					irPhiInput{pred: preID, val: pr.initVal},
+					irPhiInput{pred: remChkID, val: remVal},
+					irPhiInput{pred: hdrID, val: pr.backVal},
+				)
+				pd.inStart = newStart
+				pd.inCount = 3
+			} else {
+				f.phiInputs = append(f.phiInputs,
+					irPhiInput{pred: preID, val: pr.initVal},
+					irPhiInput{pred: guard2ID, val: pr.initVal},
+					irPhiInput{pred: remChkID, val: remVal},
+					irPhiInput{pred: hdrID, val: pr.backVal},
+				)
+				pd.inStart = newStart
+				pd.inCount = 4
+			}
 		}
 
 		eb := &f.blocks[exitBlk]
