@@ -355,7 +355,19 @@ func (f *irFunc) runDCE() {
 
 func (f *irFunc) foldDominatedBranches() {
 	nBlks := len(f.blocks)
-	if len(f.rpo) < 3 {
+	if len(f.rpo) < 6 {
+		return
+	}
+	nBranch := 0
+	for _, bid := range f.rpo {
+		if f.blocks[bid].term == irTermBranch && f.blocks[bid].succ0 != f.blocks[bid].succ1 {
+			nBranch++
+			if nBranch >= 2 {
+				break
+			}
+		}
+	}
+	if nBranch < 2 {
 		return
 	}
 	if cap(f.raRPOIdx) < nBlks {
@@ -3738,10 +3750,6 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		if nd.op.isConst() {
 			// Constants are slightly cheaper to rematerialize than spilling a mutable value.
 			w = (w + 1) / 2
-		} else if hasHighFanout && (nd.op == irI32Add || nd.op == irI32Sub || nd.op == irI64Add || nd.op == irI64Sub) &&
-			nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes && gepBaseFanout[nd.arg0] >= 3 &&
-			nd.arg1 != railIRNoVal && int(nd.arg1) < nNodes && f.nodes[nd.arg1].op.isConst() {
-			w = (w + 3) / 4
 		}
 		if w == 0 {
 			w = 1
@@ -4328,21 +4336,105 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		gpSpillVals = gpSpillVals[:w]
 	}
 
-	// Pack spill slots via O(H log H) Switchyard PackHomeHulls!
-	if len(gpSpills) > 0 {
-		slots, totalBytes := shared.PackHomeHulls(gpSpills)
-		f.numSpillGP = int(totalBytes / 8)
-		for i, s := range slots {
-			f.nodes[gpSpillVals[i]].homeSlot = int16(s.Offset / 8)
+	// Pack spill slots via O(H log H) Switchyard PackHomeHulls, coalescing
+	// non-overlapping spilled Phi/input HomeHulls first to eliminate [RSP]->[RSP] copies!
+	packCoalesced := func(spills []shared.HomeHull, spillVals []uint16, baseSlot int) int {
+		nS := len(spills)
+		if nS == 0 {
+			return 0
 		}
-	}
-	if len(fpSpills) > 0 {
-		slots, totalBytes := shared.PackHomeHulls(fpSpills)
-		f.numSpillFP = int(totalBytes / 8)
-		for i, s := range slots {
-			f.nodes[fpSpillVals[i]].homeSlot = int16(f.numSpillGP + int(s.Offset/8))
+		if nS == 1 || len(f.phis) == 0 {
+			slots, totalBytes := shared.PackHomeHulls(spills)
+			for i, s := range slots {
+				f.nodes[spillVals[i]].homeSlot = int16(baseSlot + int(s.Offset/8))
+			}
+			return int(totalBytes / 8)
 		}
+		spillIdx := make([]int32, nNodes)
+		for i := range spillIdx {
+			spillIdx[i] = -1
+		}
+		parent := make([]int32, nS)
+		hStart := make([]uint32, nS)
+		hEnd := make([]uint32, nS)
+		for i := 0; i < nS; i++ {
+			spillIdx[spillVals[i]] = int32(i)
+			parent[i] = int32(i)
+			hStart[i] = spills[i].StartInst
+			hEnd[i] = spills[i].EndInst
+		}
+		find := func(x int32) int32 {
+			for parent[x] != x {
+				parent[x] = parent[parent[x]]
+				x = parent[x]
+			}
+			return x
+		}
+		mergedAny := false
+		for pi := range f.phis {
+			p := &f.phis[pi]
+			if f.nodes[p.valID].dead {
+				continue
+			}
+			psi := spillIdx[p.valID]
+			if psi < 0 {
+				continue
+			}
+			for k := uint16(0); k < p.inCount; k++ {
+				v := f.phiInputs[p.inStart+uint32(k)].val
+				if v == railIRNoVal || int(v) >= nNodes {
+					continue
+				}
+				vsi := spillIdx[v]
+				if vsi < 0 {
+					continue
+				}
+				rp, rv := find(psi), find(vsi)
+				if rp == rv {
+					continue
+				}
+				if hEnd[rp] <= hStart[rv] || hEnd[rv] <= hStart[rp] {
+					parent[rv] = rp
+					if hStart[rv] < hStart[rp] {
+						hStart[rp] = hStart[rv]
+					}
+					if hEnd[rv] > hEnd[rp] {
+						hEnd[rp] = hEnd[rv]
+					}
+					mergedAny = true
+				}
+			}
+		}
+		if !mergedAny {
+			slots, totalBytes := shared.PackHomeHulls(spills)
+			for i, s := range slots {
+				f.nodes[spillVals[i]].homeSlot = int16(baseSlot + int(s.Offset/8))
+			}
+			return int(totalBytes / 8)
+		}
+		rootMap := make([]int32, nS)
+		mergedHulls := make([]shared.HomeHull, 0, nS)
+		for i := 0; i < nS; i++ {
+			if parent[i] == int32(i) {
+				rootMap[i] = int32(len(mergedHulls))
+				mergedHulls = append(mergedHulls, shared.HomeHull{
+					HomeID:    uint16(len(mergedHulls)),
+					StartInst: hStart[i],
+					EndInst:   hEnd[i],
+					Width:     8,
+				})
+			}
+		}
+		slots, totalBytes := shared.PackHomeHulls(mergedHulls)
+		for i := 0; i < nS; i++ {
+			r := find(int32(i))
+			s := slots[rootMap[r]]
+			f.nodes[spillVals[i]].homeSlot = int16(baseSlot + int(s.Offset/8))
+		}
+		return int(totalBytes / 8)
 	}
+	f.numSpillGP = packCoalesced(gpSpills, gpSpillVals, 0)
+	f.numSpillFP = packCoalesced(fpSpills, fpSpillVals, f.numSpillGP)
 
 	// Post-regalloc backedge/merge Phi-def coalescing to eliminate edge MOVs.
 	f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx)

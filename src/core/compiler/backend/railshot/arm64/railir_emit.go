@@ -28,6 +28,7 @@ const (
 	irLocReg irMoveLocKind = iota
 	irLocSlot
 	irLocConst
+	irLocRemat
 )
 
 type irMoveLoc struct {
@@ -168,6 +169,13 @@ func (e *irEmitter) valLoc(v uint16) irMoveLoc {
 	if nd.op.isConst() {
 		return irMoveLoc{kind: irLocConst, imm64: nd.imm64, typ: nd.typ}
 	}
+	if nd.remat {
+		var baseReg Reg = regNone
+		if nd.arg0 != railIRNoVal && int(nd.arg0) < len(e.ir.nodes) {
+			baseReg = e.ir.nodes[nd.arg0].physReg
+		}
+		return irMoveLoc{kind: irLocRemat, reg: baseReg, imm64: uint64(v), typ: nd.typ}
+	}
 	return irMoveLoc{kind: irLocSlot, slot: nd.homeSlot, typ: nd.typ}
 }
 
@@ -227,8 +235,11 @@ func (e *irEmitter) loadImmFP(dst Reg, bits uint64, f64 bool) {
 }
 
 func (e *irEmitter) emitRematAddGP(dst Reg, nd *irNode) {
+	e.emitRematAddGPWithBase(dst, e.ir.nodes[nd.arg0].physReg, nd)
+}
+
+func (e *irEmitter) emitRematAddGPWithBase(dst, baseReg Reg, nd *irNode) {
 	a := e.f.a
-	baseReg := e.ir.nodes[nd.arg0].physReg
 	imm := e.ir.nodes[nd.arg1].imm64
 	if nd.op == irI32Add || nd.op == irI32Sub {
 		delta := int32(imm)
@@ -477,6 +488,8 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 			e.f.a.Load64(dst.reg, SP, uint32(e.spillOff(src.slot)))
 		case dst.kind == irLocReg && src.kind == irLocConst:
 			e.loadImmGP(dst.reg, src.imm64, src.typ == mtI64)
+		case dst.kind == irLocReg && src.kind == irLocRemat:
+			e.emitRematMove(dst.reg, src.reg, uint16(src.imm64))
 		case dst.kind == irLocSlot && src.kind == irLocReg:
 			e.f.a.Store64(src.reg, SP, uint32(e.spillOff(dst.slot)))
 		case dst.kind == irLocSlot && src.kind == irLocSlot:
@@ -489,6 +502,9 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 				e.loadImmGP(X16, src.imm64, src.typ == mtI64)
 				e.f.a.Store64(X16, SP, uint32(e.spillOff(dst.slot)))
 			}
+		case dst.kind == irLocSlot && src.kind == irLocRemat:
+			e.emitRematMove(X16, src.reg, uint16(src.imm64))
+			e.f.a.Store64(X16, SP, uint32(e.spillOff(dst.slot)))
 		}
 		return
 	}
@@ -545,7 +561,8 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool) {
 		for i := range pending {
 			clobbers := false
 			for j := range pending {
-				if i != j && pending[i].dst.equal(pending[j].src) {
+				if i != j && (pending[i].dst.equal(pending[j].src) ||
+					(pending[i].dst.kind == irLocReg && pending[j].src.kind == irLocRemat && pending[j].src.reg == pending[i].dst.reg)) {
 					clobbers = true
 					break
 				}
@@ -579,6 +596,8 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool) {
 		for j := range pending {
 			if pending[j].src.equal(oldDst) {
 				pending[j].src = tmpLoc
+			} else if oldDst.kind == irLocReg && pending[j].src.kind == irLocRemat && pending[j].src.reg == oldDst.reg {
+				pending[j].src.reg = tmpReg
 			}
 		}
 	}
@@ -603,6 +622,29 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool) {
 		if !reused {
 			e.emitSingleMove(m.dst, m.src, isFloat)
 		}
+	}
+}
+
+func (e *irEmitter) emitRematMove(dst, baseReg Reg, v uint16) {
+	nd := &e.ir.nodes[v]
+	switch nd.op {
+	case irHostConstBase:
+		off := uint64(nd.imm32)
+		if off <= 4095 {
+			e.f.a.AddImm64(dst, linMemReg, uint32(off))
+		} else if off < (1 << 24) {
+			e.f.a.AddImm64LSL12(dst, linMemReg, uint32(off)&0xFFF000)
+			if lo := uint32(off) & 0xFFF; lo != 0 {
+				e.f.a.AddImm64(dst, dst, lo)
+			}
+		} else {
+			e.f.a.MovImm64(dst, off)
+			e.f.a.Add64(dst, linMemReg, dst)
+		}
+	case irHostBase:
+		e.f.a.AddExtUXTW(dst, linMemReg, baseReg)
+	default:
+		e.emitRematAddGPWithBase(dst, baseReg, nd)
 	}
 }
 
