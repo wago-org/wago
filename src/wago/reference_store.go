@@ -2438,6 +2438,11 @@ func (in *Instance) FuncRefMatchesFunction(ref FuncRef, index uint32) bool {
 	if in == nil || ref.token == 0 {
 		return false
 	}
+	if in.hasLazyBacking() {
+		if err := in.ensureMaterialized(); err != nil {
+			return false
+		}
+	}
 	if railshotNativeContextTrapABI() {
 		return railshotFuncRefMatchesFunction(in, ref, index)
 	}

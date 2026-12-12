@@ -42,6 +42,7 @@ type Instance struct {
 	hostCall        resolvedHostCall                    // optional specialized/injected host dispatcher
 	pluginState     atomic.Pointer[instancePluginState] // allocated only after privileged instance services activate
 	closeState      atomic.Pointer[instanceCloseState]  // allocated on first Close; independent of privileged services
+	lazyBacking     atomic.Pointer[lazyInstanceBacking] // non-nil while native backing is deferred until first use
 	globals         []byte                              // pointer table handed to JIT code
 	globalCells     []*Global
 	table           *Table        // lazily created importer-owned local export-handle chain

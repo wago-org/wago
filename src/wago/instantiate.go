@@ -86,6 +86,73 @@ func (*Compiled) instantiable() {}
 // form keeps older callers source-compatible while the options struct remains the
 // extensible form for newer code.
 func Instantiate(source Instantiable, opts ...any) (*Instance, error) {
+	if s, ok := source.(*Compiled); ok && s != nil && !codeProfileEnabled && !standaloneBareImage && !standaloneStopsBeforeInstance {
+		defaultOpts := len(opts) == 0
+		if !defaultOpts && len(opts) == 1 {
+			switch v := opts[0].(type) {
+			case nil:
+				defaultOpts = true
+			case InstantiateOptions:
+				defaultOpts = isZeroInstantiateOptions(&v)
+			case *InstantiateOptions:
+				defaultOpts = v == nil || isZeroInstantiateOptions(v)
+			case *Imports:
+				defaultOpts = v == nil
+			}
+		}
+		if defaultOpts && !s.requiredFeatures.IsEnabled(CoreFeatureGC) {
+			if memo := s.loadValidateMemo(); memo != nil && memo.fastLazyEligible {
+				if indexes := s.loadCompileIndexes(); indexes == nil || indexes.sealCode == nil {
+					if cc := s.loadCodeCache(); cc != nil {
+						cc.mu.Lock()
+						if cc.closed {
+							cc.mu.Unlock()
+							return nil, errors.New("compiled module is closed")
+						}
+						cc.refs++
+						cc.mu.Unlock()
+						if pre := memo.preallocLazy.Swap(nil); pre != nil {
+							goruntime.KeepAlive(s)
+							return &pre.inst, nil
+						}
+						// Second+ instantiation on same *Compiled: allocate combined struct.
+						snapshot := memo.executionView()
+						var pair struct {
+							inst Instance
+							lazy lazyInstanceBacking
+						}
+						in := &pair.inst
+						lb := &pair.lazy
+						in.c = snapshot
+						in.ownsMem = true
+						in.syncMode = memo.fastLazySyncMode
+						if guardedGrowthForImage && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" &&
+							snapshot.boundsMode == BoundsChecksSignalsBased && snapshot.HasMemory && snapshot.MemMaxPages > snapshot.MemMinPages {
+							in.guardCommitPages = snapshot.MemMinPages + 1
+						}
+						if maxResultSlots := memo.fastLazyMaxResultSlots; maxResultSlots > 0 {
+							if maxResultSlots <= len(in.resultInline) {
+								in.resultVals = in.resultInline[:maxResultSlots:maxResultSlots]
+							} else {
+								in.resultVals = make([]uint64, maxResultSlots)
+							}
+						}
+						flags := executionFlagLazyBacking
+						if snapshot.independentInstances {
+							flags |= executionFlagIndependent
+						}
+						lb.mappingOwner = s
+						lb.opts.memoryLimitPages = memo.memoryLimitPages
+						lb.opts.maxInstanceMetadataBytes = memo.maxInstanceMetadataBytes
+						in.lazyBacking.Store(lb)
+						in.executionFlags.Store(flags)
+						goruntime.KeepAlive(s)
+						return in, nil
+					}
+				}
+			}
+		}
+	}
 	instOpts, err := instantiateArgs(opts)
 	if err != nil {
 		return nil, err
@@ -102,6 +169,18 @@ func Instantiate(source Instantiable, opts ...any) (*Instance, error) {
 	default:
 		return nil, fmt.Errorf("wago: Instantiate: unsupported source %T", source)
 	}
+}
+
+func isZeroInstantiateOptions(opts *InstantiateOptions) bool {
+	return opts.Imports == nil && len(opts.resolvedImports) == 0 &&
+		opts.GC == (GCConfig{}) &&
+		opts.MaxCompiledMetadataBytes == 0 && opts.InvokeCacheSlots == 0 &&
+		opts.store == nil && opts.startContext == nil && opts.runtime == nil &&
+		!opts.forceSyncHost && opts.afterCreate == nil && opts.beforeStoreRegister == nil &&
+		opts.pluginGC == nil && opts.pluginGCImports == nil &&
+		!opts.hasExecutionPolicy && opts.origin == InstantiateDirect &&
+		opts.memoryLimitPages == 0 && opts.maxInstanceMetadataBytes == 0 &&
+		opts.nativeStackBytes == 0 && opts.moduleIdentity == (ModuleIdentity{})
 }
 
 func instantiateArgs(args []any) (InstantiateOptions, error) {
@@ -171,6 +250,77 @@ func instantiateCore(c *Compiled, opts InstantiateOptions) (*Instance, error) {
 }
 
 func instantiateCoreWithModuleLease(c, mappingOwner *Compiled, opts InstantiateOptions, moduleUse moduleUseLease) (result *Instance, resultErr error) {
+	// Zero-loop fast path for top-level wago.Instantiate(compiled) on
+	// compiler-trusted, import-free, start-free modules whose lazy eligibility
+	// was precomputed at compile publication time.
+	if c != nil && mappingOwner != nil &&
+		!codeProfileEnabled && !standaloneBareImage && !standaloneStopsBeforeInstance &&
+		opts.Imports == nil && len(opts.resolvedImports) == 0 &&
+		!opts.forceSyncHost && opts.afterCreate == nil && opts.beforeStoreRegister == nil &&
+		opts.pluginGC == nil && opts.pluginGCImports == nil &&
+		opts.MaxCompiledMetadataBytes == 0 && opts.maxInstanceMetadataBytes == 0 &&
+		opts.memoryLimitPages == 0 && opts.nativeStackBytes == 0 &&
+		opts.InvokeCacheSlots == 0 && opts.startContext == nil &&
+		opts.runtime == nil && moduleUse.release == nil {
+		if memo := c.loadValidateMemo(); memo != nil && memo.fastLazyEligible {
+			if snapshot := memo.executionView(); snapshot != nil {
+				if indexes := mappingOwner.loadCompileIndexes(); indexes == nil || indexes.sealCode == nil {
+					if err := mappingOwner.retainCodeRef(); err != nil {
+						return nil, err
+					}
+					if !opts.hasExecutionPolicy {
+						opts.memoryLimitPages = memo.memoryLimitPages
+						opts.maxInstanceMetadataBytes = memo.maxInstanceMetadataBytes
+					}
+					var in *Instance
+					var lb *lazyInstanceBacking
+					if pre := memo.preallocLazy.Swap(nil); pre != nil {
+						in = &pre.inst
+						lb = &pre.lazy
+					} else {
+						var pair struct {
+							inst Instance
+							lazy lazyInstanceBacking
+						}
+						in = &pair.inst
+						lb = &pair.lazy
+					}
+					in.c = snapshot
+					in.ownsMem = true
+					in.syncMode = memo.fastLazySyncMode
+					in.moduleIdentity = opts.moduleIdentity
+					if guardedGrowthForImage && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" &&
+						snapshot.boundsMode == BoundsChecksSignalsBased && snapshot.HasMemory && snapshot.MemMaxPages > snapshot.MemMinPages {
+						in.guardCommitPages = snapshot.MemMinPages + 1
+					}
+					if maxResultSlots := memo.fastLazyMaxResultSlots; maxResultSlots > 0 {
+						if maxResultSlots <= len(in.resultInline) {
+							in.resultVals = in.resultInline[:maxResultSlots:maxResultSlots]
+						} else {
+							in.resultVals = make([]uint64, maxResultSlots)
+						}
+					}
+					flags := executionFlagLazyBacking
+					independentInstances := snapshot.independentInstances
+					if opts.hasExecutionPolicy {
+						independentInstances = opts.independentInstances
+					}
+					if independentInstances {
+						flags |= executionFlagIndependent
+					}
+					lb.mappingOwner = mappingOwner
+					lb.opts = opts
+					in.lazyBacking.Store(lb)
+					in.executionFlags.Store(flags)
+					if opts.origin != InstantiateDirect {
+						in.ensurePluginState().origin = opts.origin
+					}
+					goruntime.KeepAlive(c)
+					return in, nil
+				}
+			}
+		}
+	}
 	// Keep the deferred argument typed to avoid retaining its reflection metadata.
 	defer func(compiled *Compiled) { goruntime.KeepAlive(compiled) }(c)
 	// Keep validation, native linking, public lookup, and teardown on one binding set.
@@ -2167,6 +2317,20 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			}
 			in.refStore = opts.store
 		}
+		if startFunctionForImage && localStartForImage && c.HasStart && !c.StartIsImport {
+			if c.StartLocalFunc < 0 || c.StartLocalFunc >= len(c.Entry) {
+				target.jm, target.memory, target.ar, target.eng, target.base = nil, nil, nil, nil, 0
+				return nil, fmt.Errorf("start function index %d out of range", c.StartLocalFunc)
+			}
+			startEntry := base + uintptr(c.Entry[c.StartLocalFunc])
+			// Caller is inside ensureMaterialized() holding lb.mu, so no other goroutine
+			// can enter in.eng until clearLazyBacking() runs. Do NOT call lockInvocation()
+			// here because Invoke() acquires invocationGate before beginInvocation().
+			if startErr := in.invokeVoidEntry(opts.startContext, startEntry, in.constructionReservationSnapshot()); startErr != nil {
+				target.jm, target.memory, target.ar, target.eng, target.base = nil, nil, nil, nil, 0
+				return nil, wrapContextError("start function trapped", startErr)
+			}
+		}
 		b.success = true
 		return in, nil
 	}
@@ -2293,7 +2457,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			return nil, err
 		}
 	}
-	if startFunctionForImage && opts.runtime == nil && c.HasStart && !directConstruction {
+	if startFunctionForImage && opts.runtime == nil && c.HasStart && !directConstruction && target == nil {
 		// Only transfer direct-start cleanup after reference-store and conversion
 		// ownership is established. Callbacks can close this instance, so keep its
 		// resources alive until start execution and construction have unwound.
@@ -2436,10 +2600,12 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			// acquired first, matching Invoke and prepared-call lock ordering.
 			nativeStartReturned = false
 			startErr := func() error {
-				if err := in.beginInvocation(); err != nil {
-					return err
+				if target == nil {
+					if err := in.beginInvocation(); err != nil {
+						return err
+					}
+					defer in.endInvocation()
 				}
-				defer in.endInvocation()
 				state := in.lockInvocation(0)
 				defer state.unlockInvocation()
 				return in.invokeVoidEntry(opts.startContext, startEntry, in.constructionReservationSnapshot())

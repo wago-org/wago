@@ -393,6 +393,7 @@ func compileModuleMetadata(c *Compiled, constExprCtx *constExprCompileContext, f
 			c.StartImportIdx = int(*m.Start)
 		} else {
 			c.StartLocalFunc = int(*m.Start) - importedFuncs // validated local & () -> ()
+			c.startInfallible = isStartFunctionInfallible(m, c.StartLocalFunc)
 		}
 	}
 	// Function descriptors back every executable funcref table. Table 0 keeps the
