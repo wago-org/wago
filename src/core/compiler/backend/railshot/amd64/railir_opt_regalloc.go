@@ -4986,7 +4986,7 @@ func (f *irFunc) promoteSpilledLoopValues(
 			csSaveGP := csSaveGPBuf[:0]
 			csSaveFP := csSaveFPBuf[:0]
 			minCallSaveUses := 0
-			if len(loopCalls) > 0 && !hasUnknownCall {
+			if false && len(loopCalls) > 0 && !hasUnknownCall {
 				if allCallsColdExit && len(loopCalls) <= 8 {
 					minCallSaveUses = 1
 				} else if hotUncondCalls == 0 && len(loopCalls) <= 8 {

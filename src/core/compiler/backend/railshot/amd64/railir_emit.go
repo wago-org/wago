@@ -2779,8 +2779,7 @@ func tryCompileRailIR(
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
 		isHotAcyclic := !hasLoop && len(body) >= 160 &&
-			((hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096) ||
-				(!hints.flags.has(hintHasCall) && !hints.hasNonDirectCall() && nLocals >= 32 && len(body) <= 8192))
+			(hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096)
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintHasTailCall) || hints.hasUnsupportedDynamicCall() {
 			return nil, nil, 0, errRailIRFallback
 		}
