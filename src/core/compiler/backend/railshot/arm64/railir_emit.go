@@ -4099,10 +4099,50 @@ func tryCompileRailIR(
 	var roModGlobals map[uint32]Reg
 	if len(modGlobals) > 0 {
 		modGlobMap = make(map[uint32]Reg, len(modGlobals))
+		var funcWrittenGlobals uint64
+		funcWritesHigh := false
+		for _, bid := range ir.rpo {
+			for _, nid := range ir.blocks[bid].nodes {
+				nd := &ir.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				switch nd.op {
+				case irGlobalSet:
+					if nd.imm32 < 64 {
+						funcWrittenGlobals |= 1 << nd.imm32
+					} else {
+						funcWritesHigh = true
+					}
+				case irCall:
+					tgt := int(nd.imm32)
+					if tgt >= 0 && tgt < len(calleeClobbers) && calleeClobbers[tgt].globalsValid {
+						funcWrittenGlobals |= calleeClobbers[tgt].writtenGlobals
+						if calleeClobbers[tgt].writesHighGlobal {
+							funcWritesHigh = true
+						}
+					} else {
+						funcWrittenGlobals = ^uint64(0)
+						funcWritesHigh = true
+					}
+				case irCallIndirect:
+					funcWrittenGlobals = ^uint64(0)
+					funcWritesHigh = true
+				}
+			}
+		}
 		for _, mg := range modGlobals {
 			excludeGP = excludeGP.add(mg.reg)
 			modGlobMap[mg.global] = mg.reg
+			isRO := false
 			if gt, ok := m.GlobalTypeByIndex(mg.global); ok && !gt.Mutable {
+				isRO = true
+			} else if mg.global < 64 {
+				isRO = (funcWrittenGlobals & (1 << mg.global)) == 0
+			} else {
+				isRO = !funcWritesHigh
+			}
+			if isRO {
 				if roModGlobals == nil {
 					roModGlobals = make(map[uint32]Reg, len(modGlobals))
 				}

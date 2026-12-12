@@ -982,6 +982,29 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 		if preCount != 1 || preID == railIRNoBlock {
 			continue
 		}
+		// Compute exact natural loop membership (blocks reaching a backedge of hdrID)
+		// BEFORE scanning for loop stores/calls/globals, so exit merge blocks sitting
+		// inside hdrRPO..endRPO (e.g. `(loop (if cond (then ... br 1)))` exit stores)
+		// do not falsely poison a store-free inner loop!
+		natInLoop := make([]bool, len(f.blocks))
+		natBlks := make([]uint16, 0, 8)
+		natInLoop[hdrID] = true
+		natBlks = append(natBlks, hdrID)
+		for _, p := range hdr.preds {
+			if rpoIdx[p] >= hdrRPO && !natInLoop[p] {
+				natInLoop[p] = true
+				natBlks = append(natBlks, p)
+			}
+		}
+		for qi := 1; qi < len(natBlks); qi++ {
+			for _, p := range f.blocks[natBlks[qi]].preds {
+				if rpoIdx[p] >= 0 && !natInLoop[p] {
+					natInLoop[p] = true
+					natBlks = append(natBlks, p)
+				}
+			}
+		}
+
 		// Check if loop body has any store, call, or global.set.
 		type loopStoreInfo struct {
 			base uint16
@@ -994,8 +1017,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 		loopHasCall := false
 		var loopWrittenGlobals uint64 // bitmask for globals 0..63
 		loopWritesHighGlobal := false
-		for ri := hdrRPO; ri <= endRPO; ri++ {
-			bid := f.rpo[ri]
+		for _, bid := range natBlks {
 			b := &f.blocks[bid]
 			if alwaysTraps[bid] {
 				continue
@@ -1127,28 +1149,132 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 				appendToPreheader(nid)
 				continue
 			}
-			if !nd.op.isPure() {
+			if !nd.op.isPure() && nd.op != irLoad && nd.op != irGlobalGet {
 				sawEffectOrTrap = true
 			}
 			kept = append(kept, nid)
 		}
 		hdr.nodes = kept
-		// Also hoist loop-invariant pure ops and unaliased global.get from the
-		// unconditional loop body block when hdr is a while/for loop-exit guard
-		// (`if (i >= n) break; body: ...`). Pure ops & global.get never trap.
+
+		// Also hoist loop-invariant pure ops, unaliased global.get, and (when iteration 0
+		// is statically proven to enter bodyBlk before any trap) unaliased loads from the
+		// unconditional loop body block when hdr is a while/for loop-exit guard.
 		if hdr.term == irTermBranch {
 			bodyBlk := railIRNoBlock
-			s0In := hdr.succ0 != railIRNoBlock && rpoIdx[hdr.succ0] > hdrRPO && rpoIdx[hdr.succ0] <= endRPO && f.blocks[hdr.succ0].loopDepth >= hdr.loopDepth
-			s1In := hdr.succ1 != railIRNoBlock && rpoIdx[hdr.succ1] > hdrRPO && rpoIdx[hdr.succ1] <= endRPO && f.blocks[hdr.succ1].loopDepth >= hdr.loopDepth
+			s0In := hdr.succ0 != railIRNoBlock && hdr.succ0 != hdrID && natInLoop[hdr.succ0]
+			s1In := hdr.succ1 != railIRNoBlock && hdr.succ1 != hdrID && natInLoop[hdr.succ1]
 			if s0In && !s1In && len(f.blocks[hdr.succ0].preds) == 1 {
 				bodyBlk = hdr.succ0
 			} else if s1In && !s0In && len(f.blocks[hdr.succ1].preds) == 1 {
 				bodyBlk = hdr.succ1
 			}
+			guaranteedFirstTrip := false
+			if bodyBlk != railIRNoBlock && !sawEffectOrTrap && hdr.termCond != railIRNoVal && int(hdr.termCond) < len(f.nodes) {
+				evalEntryConst := func(v uint16) (uint64, bool) {
+					if v == railIRNoVal || int(v) >= len(f.nodes) {
+						return 0, false
+					}
+					vn := &f.nodes[v]
+					if vn.op.isConst() {
+						return vn.imm64, true
+					}
+					if vn.op == irPhi && vn.block == hdrID {
+						pd := &f.phis[vn.arg0]
+						for k := uint16(0); k < pd.inCount; k++ {
+							inp := f.phiInputs[pd.inStart+uint32(k)]
+							if inp.pred == preID && inp.val != railIRNoVal && int(inp.val) < len(f.nodes) && f.nodes[inp.val].op.isConst() {
+								return f.nodes[inp.val].imm64, true
+							}
+						}
+					}
+					return 0, false
+				}
+				cnd := &f.nodes[hdr.termCond]
+				condTrue, condKnown := false, false
+				switch cnd.op {
+				case irI32Eqz:
+					if a, ok := evalEntryConst(cnd.arg0); ok {
+						condTrue, condKnown = uint32(a) == 0, true
+					}
+				case irI64Eqz:
+					if a, ok := evalEntryConst(cnd.arg0); ok {
+						condTrue, condKnown = a == 0, true
+					}
+				case irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU:
+					a, okA := evalEntryConst(cnd.arg0)
+					b, okB := evalEntryConst(cnd.arg1)
+					if okA && okB {
+						condKnown = true
+						au, bu := uint32(a), uint32(b)
+						as, bs := int32(au), int32(bu)
+						switch cnd.op {
+						case irI32Eq:
+							condTrue = au == bu
+						case irI32Ne:
+							condTrue = au != bu
+						case irI32LtS:
+							condTrue = as < bs
+						case irI32LtU:
+							condTrue = au < bu
+						case irI32GtS:
+							condTrue = as > bs
+						case irI32GtU:
+							condTrue = au > bu
+						case irI32LeS:
+							condTrue = as <= bs
+						case irI32LeU:
+							condTrue = au <= bu
+						case irI32GeS:
+							condTrue = as >= bs
+						case irI32GeU:
+							condTrue = au >= bu
+						}
+					}
+				case irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU:
+					a, okA := evalEntryConst(cnd.arg0)
+					b, okB := evalEntryConst(cnd.arg1)
+					if okA && okB {
+						condKnown = true
+						as, bs := int64(a), int64(b)
+						switch cnd.op {
+						case irI64Eq:
+							condTrue = a == b
+						case irI64Ne:
+							condTrue = a != b
+						case irI64LtS:
+							condTrue = as < bs
+						case irI64LtU:
+							condTrue = a < b
+						case irI64GtS:
+							condTrue = as > bs
+						case irI64GtU:
+							condTrue = a > b
+						case irI64LeS:
+							condTrue = as <= bs
+						case irI64LeU:
+							condTrue = a <= b
+						case irI64GeS:
+							condTrue = as >= bs
+						case irI64GeU:
+							condTrue = a >= b
+						}
+					}
+				}
+				if condKnown {
+					firstTarget := hdr.succ1
+					if condTrue {
+						firstTarget = hdr.succ0
+					}
+					if firstTarget == bodyBlk {
+						guaranteedFirstTrip = true
+					}
+				}
+			}
 			if bodyBlk != railIRNoBlock {
 				bb := &f.blocks[bodyBlk]
 				bkept := bb.nodes[:0]
 				bodyHoisted := 0
+				sawBodyEffectOrTrap := false
 				for _, nid := range bb.nodes {
 					nd := &f.nodes[nid]
 					if nd.dead {
@@ -1175,6 +1301,8 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 							} else {
 								canHoist = !loopWritesHighGlobal
 							}
+						} else if nd.op == irLoad && guaranteedFirstTrip && !sawBodyEffectOrTrap && loadUnaliased(nd) {
+							canHoist = isInvariant(nd.arg0)
 						}
 					}
 					if canHoist {
@@ -1182,6 +1310,9 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 						appendToPreheader(nid)
 						bodyHoisted++
 						continue
+					}
+					if !nd.op.isPure() && nd.op != irLoad && nd.op != irGlobalGet {
+						sawBodyEffectOrTrap = true
 					}
 					bkept = append(bkept, nid)
 				}
