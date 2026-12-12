@@ -523,6 +523,7 @@ type fn struct {
 	gcStructHelpers           bool
 	gcDisableLegacyHandleCast bool
 	v6ArrLoopDepth            int
+	v6ArrSavedRegMerge        bool
 	v6AllocLoopDepth          int
 	v6AllocLoopPtrFree        bool
 	v6AllocLoopHasHdr         bool

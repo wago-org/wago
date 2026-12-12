@@ -371,10 +371,9 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 				}
 				if br.st.kind == stLocalReg && br.st.typ != mtV128 {
 					locIdx := int(br.st.aux)
-					if locIdx != resHint && locIdx < len(f.locals) {
+					if locIdx != resHint && locIdx < len(f.locals) && !(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(locIdx))) {
 						preserved := f.calleeSavedABI && f.isCalleeSavedLocalIndex(locIdx)
-						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid &&
-							!(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(locIdx))) {
+						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid {
 							d := f.locals[locIdx]
 							if d.reg != regNone {
 								if d.isFloat {

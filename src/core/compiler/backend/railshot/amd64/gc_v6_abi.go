@@ -67,7 +67,9 @@ func gcStorageToV6Storage(k gc.StorageKind) (v6types.StorageKind, bool) {
 		return v6types.StorageI32, true
 	case gc.StorageF32:
 		return v6types.StorageF32, true
-	case gc.StorageI64, gc.StorageF64, gc.StorageFuncRef, gc.StorageFuncRefNull, gc.StorageExternRef, gc.StorageExternRefNull:
+	case gc.StorageF64:
+		return v6types.StorageF64, true
+	case gc.StorageI64, gc.StorageFuncRef, gc.StorageFuncRefNull, gc.StorageExternRef, gc.StorageExternRefNull:
 		return v6types.StorageI64, true
 	case gc.StorageV128:
 		return v6types.StorageV128, true
@@ -983,20 +985,51 @@ func (f *fn) v6ArraySetShortcut(typeIndex uint32) int {
 	return done
 }
 
+func (f *fn) v6TypeSuperDepth(typeIndex uint32) (depth int, isFinal bool, ok bool) {
+	if f.m == nil {
+		return 0, false, false
+	}
+	st, ok := f.m.TypeSubType(typeIndex)
+	if !ok || (st.Comp.Kind != wasm.CompStruct && st.Comp.Kind != wasm.CompArray) {
+		return 0, false, false
+	}
+	isFinal = st.Final
+	cur := st
+	for len(cur.Supers) > 0 && depth < gc.NativeInstanceViewV6SuperDisplayMaxDepth {
+		depth++
+		next, nok := f.m.TypeSubType(cur.Supers[0].Index)
+		if !nok {
+			return 0, false, false
+		}
+		cur = next
+	}
+	if len(cur.Supers) > 0 {
+		return gc.NativeInstanceViewV6SuperDisplayMaxDepth, isFinal, true
+	}
+	return depth, isFinal, true
+}
+
 // emitV6DirectRefTest lowers v6 ref.test / ref.test null in registers for
-// abstract types (i31, none, struct, array, eq, any) and final concrete
-// struct/array types (comparing 24-bit TypeID in [R12 + ref*4] >> 8).
+// abstract types (i31, none, struct, array, eq, any) and concrete struct/array
+// types (final or non-final up to supertype depth 15 via V6SuperDisplay).
 func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
-	isFinalConcrete := false
+	isConcrete := false
+	needSubtype := false
+	targetDepth := 0
 	if heap >= 0 {
 		if uint32(heap) > 4095 {
 			return false
 		}
-		target, ok := f.stagedGCType(uint32(heap))
-		if !ok || !target.Final || (target.Comp.Kind != wasm.CompStruct && target.Comp.Kind != wasm.CompArray) {
+		depth, isFinal, ok := f.v6TypeSuperDepth(uint32(heap))
+		if !ok {
 			return false
 		}
-		isFinalConcrete = true
+		if !isFinal && depth >= gc.NativeInstanceViewV6SuperDisplayMaxDepth {
+			return false
+		}
+		isConcrete = true
+		needSubtype = !isFinal
+		targetDepth = depth
 	} else if heap != -20 && heap != -15 && heap != -21 && heap != -22 && heap != -18 {
 		return false
 	}
@@ -1070,22 +1103,53 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 	f.a.LeaScaled(tmp, gcCageBaseReg, ref, 2, 0)
 	f.a.Load32(tmp, tmp, 0)
 
-	if isFinalConcrete {
+	if isConcrete {
 		// Compare 24-bit TypeID: (header >> 8) == (wantHeader >> 8).
 		f.a.ShiftImm(5, tmp, 8, false)
-		hdrReg := f.allocReg(maskOf(ref) | maskOf(res) | maskOf(tmp))
-		f.a.Load64(hdrReg, RBX, -int32(abi.GCNativeViewPtrOffset))
+		viewReg := f.allocReg(maskOf(ref) | maskOf(res) | maskOf(tmp))
+		f.a.Load64(viewReg, RBX, -int32(abi.GCNativeViewPtrOffset))
 		typeIndex := uint32(heap)
-		if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
-			f.a.Load32(hdrReg, hdrReg, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+		if !needSubtype {
+			if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+				f.a.Load32(viewReg, viewReg, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+			} else {
+				f.a.Load64(viewReg, viewReg, gc.NativeInstanceViewV6TypeHeadersOffset)
+				f.a.Load32(viewReg, viewReg, int32(typeIndex*4))
+			}
+			f.a.ShiftImm(5, viewReg, 8, false)
+			f.a.Cmp32(tmp, viewReg)
+			f.a.SetccReg(condE, res)
+			f.release(viewReg)
 		} else {
-			f.a.Load64(hdrReg, hdrReg, gc.NativeInstanceViewV6TypeHeadersOffset)
-			f.a.Load32(hdrReg, hdrReg, int32(typeIndex*4))
+			hdrReg := f.allocReg(maskOf(ref) | maskOf(res) | maskOf(tmp) | maskOf(viewReg))
+			if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+				f.a.Load32(hdrReg, viewReg, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+			} else {
+				f.a.Load64(hdrReg, viewReg, gc.NativeInstanceViewV6TypeHeadersOffset)
+				f.a.Load32(hdrReg, hdrReg, int32(typeIndex*4))
+			}
+			f.a.ShiftImm(5, hdrReg, 8, false)
+			f.a.Cmp32(tmp, hdrReg)
+			exactHit := f.a.JccPlaceholder(condE)
+			// Subtype display check: tmp = objTypeID, hdrReg = targetTypeID, viewReg = view.
+			lenReg := f.allocReg(maskOf(ref) | maskOf(res) | maskOf(tmp) | maskOf(viewReg) | maskOf(hdrReg))
+			f.a.Load32(lenReg, viewReg, gc.NativeInstanceViewV6SuperDisplayLenOffset)
+			f.a.Cmp32(tmp, lenReg)
+			doneSites = append(doneSites, f.a.JccPlaceholder(condAE))
+			f.a.Load64(viewReg, viewReg, gc.NativeInstanceViewV6SuperDisplayOffset)
+			f.a.ShiftImm(4, tmp, 6, true) // objTypeID * 64
+			f.a.Add64(viewReg, tmp)
+			f.a.Load32(tmp, viewReg, int32(targetDepth*4))
+			f.a.Cmp32(tmp, hdrReg)
+			f.a.SetccReg(condE, res)
+			subDone := f.a.JmpPlaceholder()
+			f.a.PatchRel32(exactHit, f.a.Len())
+			f.a.MovImm32(res, 1)
+			f.a.PatchRel32(subDone, f.a.Len())
+			f.release(lenReg)
+			f.release(hdrReg)
+			f.release(viewReg)
 		}
-		f.a.ShiftImm(5, hdrReg, 8, false)
-		f.a.Cmp32(tmp, hdrReg)
-		f.a.SetccReg(condE, res)
-		f.release(hdrReg)
 	} else {
 		// Abstract struct (-21) vs array (-22): check HeaderFlagIsArray bit.
 		f.a.TestImm8(tmp, byte(v6types.HeaderFlagIsArray))
@@ -1114,18 +1178,26 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 }
 
 // emitV6DirectRefCast lowers v6 ref.cast / ref.cast null in registers for
-// abstract types (i31, none, struct, array, any) and final concrete struct/array types.
+// abstract types (i31, none, struct, array, any) and concrete struct/array types
+// (final or non-final up to supertype depth 15 via V6SuperDisplay).
 func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
-	isFinalConcrete := false
+	isConcrete := false
+	needSubtype := false
+	targetDepth := 0
 	if heap >= 0 {
 		if uint32(heap) > 4095 {
 			return false
 		}
-		target, ok := f.stagedGCType(uint32(heap))
-		if !ok || !target.Final || (target.Comp.Kind != wasm.CompStruct && target.Comp.Kind != wasm.CompArray) {
+		depth, isFinal, ok := f.v6TypeSuperDepth(uint32(heap))
+		if !ok {
 			return false
 		}
-		isFinalConcrete = true
+		if !isFinal && depth >= gc.NativeInstanceViewV6SuperDisplayMaxDepth {
+			return false
+		}
+		isConcrete = true
+		needSubtype = !isFinal
+		targetDepth = depth
 	} else if heap != -20 && heap != -15 && heap != -21 && heap != -22 && heap != -18 {
 		return false
 	}
@@ -1196,21 +1268,48 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 	f.a.LeaScaled(tmp, gcCageBaseReg, ref, 2, 0)
 	f.a.Load32(tmp, tmp, 0)
 
-	if isFinalConcrete {
+	if isConcrete {
 		f.a.ShiftImm(5, tmp, 8, false)
-		hdrReg := f.allocReg(maskOf(ref) | maskOf(tmp))
-		f.a.Load64(hdrReg, RBX, -int32(abi.GCNativeViewPtrOffset))
+		viewReg := f.allocReg(maskOf(ref) | maskOf(tmp))
+		f.a.Load64(viewReg, RBX, -int32(abi.GCNativeViewPtrOffset))
 		typeIndex := uint32(heap)
-		if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
-			f.a.Load32(hdrReg, hdrReg, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+		if !needSubtype {
+			if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+				f.a.Load32(viewReg, viewReg, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+			} else {
+				f.a.Load64(viewReg, viewReg, gc.NativeInstanceViewV6TypeHeadersOffset)
+				f.a.Load32(viewReg, viewReg, int32(typeIndex*4))
+			}
+			f.a.ShiftImm(5, viewReg, 8, false)
+			f.a.Cmp32(tmp, viewReg)
+			f.trapIf(condNE, trapCastFailure)
+			f.release(viewReg)
 		} else {
-			f.a.Load64(hdrReg, hdrReg, gc.NativeInstanceViewV6TypeHeadersOffset)
-			f.a.Load32(hdrReg, hdrReg, int32(typeIndex*4))
+			hdrReg := f.allocReg(maskOf(ref) | maskOf(tmp) | maskOf(viewReg))
+			if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+				f.a.Load32(hdrReg, viewReg, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+			} else {
+				f.a.Load64(hdrReg, viewReg, gc.NativeInstanceViewV6TypeHeadersOffset)
+				f.a.Load32(hdrReg, hdrReg, int32(typeIndex*4))
+			}
+			f.a.ShiftImm(5, hdrReg, 8, false)
+			f.a.Cmp32(tmp, hdrReg)
+			exactHit := f.a.JccPlaceholder(condE)
+			lenReg := f.allocReg(maskOf(ref) | maskOf(tmp) | maskOf(viewReg) | maskOf(hdrReg))
+			f.a.Load32(lenReg, viewReg, gc.NativeInstanceViewV6SuperDisplayLenOffset)
+			f.a.Cmp32(tmp, lenReg)
+			f.trapIf(condAE, trapCastFailure)
+			f.a.Load64(viewReg, viewReg, gc.NativeInstanceViewV6SuperDisplayOffset)
+			f.a.ShiftImm(4, tmp, 6, true) // objTypeID * 64
+			f.a.Add64(viewReg, tmp)
+			f.a.Load32(tmp, viewReg, int32(targetDepth*4))
+			f.a.Cmp32(tmp, hdrReg)
+			f.trapIf(condNE, trapCastFailure)
+			f.a.PatchRel32(exactHit, f.a.Len())
+			f.release(lenReg)
+			f.release(hdrReg)
+			f.release(viewReg)
 		}
-		f.a.ShiftImm(5, hdrReg, 8, false)
-		f.a.Cmp32(tmp, hdrReg)
-		f.trapIf(condNE, trapCastFailure)
-		f.release(hdrReg)
 	} else {
 		f.a.TestImm8(tmp, byte(v6types.HeaderFlagIsArray))
 		if heap == -21 {

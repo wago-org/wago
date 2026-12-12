@@ -280,18 +280,65 @@ func (c *Collector) V6TypeHeaderWord(domainID TypeID) uint32 {
 	return desc.HeaderWord
 }
 
+// buildV6SuperDisplay builds a flat [maxID+1][16]uint32 supertype lookup table
+// indexed by canonical v6 TypeID, enabling O(1) zero-park inline ref.test /
+// ref.cast / br_on_cast checks for non-final types up to depth 15. Returns nil
+// when no registered type has subtypes (zero memory overhead).
+func (c *Collector) buildV6SuperDisplay() [][16]uint32 {
+	if c == nil || c.v6 == nil || len(c.v6.typeMap) == 0 {
+		return nil
+	}
+	var maxID v6types.TypeID
+	hasSubtype := false
+	for _, v6ID := range c.v6.typeMap {
+		if v6ID > maxID {
+			maxID = v6ID
+		}
+		if desc := c.v6.engine.Registry.Lookup(v6ID); desc != nil && (desc.SuperDepth > 0 || !desc.IsFinal()) {
+			hasSubtype = true
+		}
+	}
+	if !hasSubtype || maxID == 0 {
+		return nil
+	}
+	table := make([][16]uint32, int(maxID)+1)
+	for _, v6ID := range c.v6.typeMap {
+		desc := c.v6.engine.Registry.Lookup(v6ID)
+		if desc == nil {
+			continue
+		}
+		row := &table[v6ID]
+		for d := 0; d < v6types.SuperDisplayLen && d < 16; d++ {
+			row[d] = uint32(desc.SuperDisplay[d])
+		}
+		for i, sid := range desc.SuperOverflow {
+			d := v6types.SuperDisplayLen + i
+			if d >= 16 {
+				break
+			}
+			row[d] = uint32(sid)
+		}
+	}
+	return table
+}
+
 // BuildV6NativeInstanceView constructs the NativeInstanceView for a v6 Store
-// with MutatorCtx and precomputed per-local-type 4-byte HeaderWords.
+// with MutatorCtx, precomputed per-local-type 4-byte HeaderWords, and the flat
+// V6SuperDisplay table for inline non-final subtype checks.
 func BuildV6NativeInstanceView(c *Collector, zeroCollector *NativeCollectorView, localToDomain []TypeID) *NativeInstanceView {
 	headers := make([]uint32, len(localToDomain))
 	for i, did := range localToDomain {
 		headers[i] = c.V6TypeHeaderWord(did)
 	}
+	superDisplay := c.buildV6SuperDisplay()
 	view := &NativeInstanceView{
-		Collector:     uintptr(unsafe.Pointer(zeroCollector)),
-		MutatorCtx:    uintptr(unsafe.Pointer(c.MutatorCtx())),
-		V6TypeHeaders: sliceData(headers),
-		keepV6Headers: headers,
+		Collector:          uintptr(unsafe.Pointer(zeroCollector)),
+		MutatorCtx:         uintptr(unsafe.Pointer(c.MutatorCtx())),
+		V6TypeHeaders:      sliceData(headers),
+		V6SuperDisplay:     sliceData(superDisplay),
+		V6SuperDisplayLen:  uint32(len(superDisplay)),
+		keepV6Headers:      headers,
+		keepV6SuperDisplay: superDisplay,
 	}
 	copy(view.V6InlineHeaders[:], headers)
 	if ctx := c.MutatorCtx(); ctx != nil {
@@ -566,9 +613,7 @@ func (c *Collector) v6NewArray(typeID TypeID, length uint32, initVal *Value, fix
 					c.v6.store.MarkLOSInitializedCards(outRef, v6types.ArrayPayloadOffset, v6types.ArrayPayloadOffset+uintptr(length)*4)
 				}
 			} else {
-				for i := uint32(0); i < length; i++ {
-					_ = c.v6WriteElem(addr, d.Elem, v6Desc.ElemSize, i, iv)
-				}
+				v6FillScalarSlice(addr, d.Elem, v6Desc.ElemSize, 0, length, iv.Bits)
 			}
 		} else if fixed != nil && length > 0 {
 			if isCollectorRefKind(d.Elem) {
@@ -686,6 +731,58 @@ func (c *Collector) v6ArraySet(ref Ref, index uint32, v Value) error {
 	return c.v6WriteElem(addr, d.Elem, v6Desc.ElemSize, index, v)
 }
 
+func v6FillScalarSlice(addr uintptr, kind StorageKind, elemSize, start, length uint32, bits uint64) {
+	if length == 0 {
+		return
+	}
+	basePtr := cage.Ptr(addr + v6types.ArrayPayloadOffset + uintptr(start)*uintptr(elemSize))
+	switch kind {
+	case StorageI8:
+		b := unsafe.Slice((*byte)(basePtr), int(length))
+		bv := byte(bits)
+		if bv == 0 {
+			clear(b)
+		} else {
+			b[0] = bv
+			for n := 1; n < len(b); n *= 2 {
+				copy(b[n:], b[:n])
+			}
+		}
+	case StorageI16:
+		s := unsafe.Slice((*uint16)(basePtr), int(length))
+		sv := uint16(bits)
+		if sv == 0 {
+			clear(s)
+		} else {
+			s[0] = sv
+			for n := 1; n < len(s); n *= 2 {
+				copy(s[n:], s[:n])
+			}
+		}
+	case StorageI32, StorageF32:
+		s := unsafe.Slice((*uint32)(basePtr), int(length))
+		sv := uint32(bits)
+		if sv == 0 {
+			clear(s)
+		} else {
+			s[0] = sv
+			for n := 1; n < len(s); n *= 2 {
+				copy(s[n:], s[:n])
+			}
+		}
+	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
+		s := unsafe.Slice((*uint64)(basePtr), int(length))
+		if bits == 0 {
+			clear(s)
+		} else {
+			s[0] = bits
+			for n := 1; n < len(s); n *= 2 {
+				copy(s[n:], s[:n])
+			}
+		}
+	}
+}
+
 func (c *Collector) v6ArrayFill(ref Ref, start uint32, v Value, length uint32) error {
 	d, v6Desc, addr, err := c.v6LookupDesc(ref)
 	if err != nil {
@@ -711,9 +808,13 @@ func (c *Collector) v6ArrayFill(ref Ref, start uint32, v Value, length uint32) e
 		}
 		return c.v6.store.ArrayFillRef(v6types.WasmRef(ref), start, v6types.WasmRef(v.Ref), length)
 	}
-	for i := uint32(0); i < length; i++ {
-		_ = c.v6WriteElem(addr, d.Elem, v6Desc.ElemSize, start+i, v)
+	if d.Elem == StorageV128 {
+		for i := uint32(0); i < length; i++ {
+			_ = c.v6WriteElem(addr, d.Elem, v6Desc.ElemSize, start+i, v)
+		}
+		return nil
 	}
+	v6FillScalarSlice(addr, d.Elem, v6Desc.ElemSize, start, length, v.Bits)
 	return nil
 }
 

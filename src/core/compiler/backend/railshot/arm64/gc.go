@@ -1097,11 +1097,7 @@ func (f *fn) emitGCBranchCast(sub uint32, r *wasm.Reader) error {
 		// Check if v6TryEmitRefTestDirect can handle this target inline before flushing.
 		canInline := target == -18 || target == -19 || target == -21 || target == -22
 		if !canInline && target >= 0 && target <= 4095 {
-			if st, ok := f.stagedStructType(uint32(target)); ok && (st.Final || exactTarget) {
-				canInline = true
-			} else if st, ok := f.stagedArraySubtype(uint32(target)); ok && (st.Final || exactTarget) {
-				canInline = true
-			}
+			canInline = f.v6CanInlineConcreteTypeCheck(uint32(target), exactTarget)
 		}
 		if canInline {
 			f.flush()

@@ -1,0 +1,702 @@
+[
+  {
+    "name": "s001_subtype_depth_4",
+    "file": "s001_subtype_depth_4.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": 80800
+  },
+  {
+    "name": "s002_subtype_depth_6",
+    "file": "s002_subtype_depth_6.wasm",
+    "arg": 400,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 81400
+  },
+  {
+    "name": "s003_subtype_depth_8",
+    "file": "s003_subtype_depth_8.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": 82000
+  },
+  {
+    "name": "s004_subtype_depth_10",
+    "file": "s004_subtype_depth_10.wasm",
+    "arg": 400,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 82600
+  },
+  {
+    "name": "s005_subtype_depth_12",
+    "file": "s005_subtype_depth_12.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": 83200
+  },
+  {
+    "name": "s006_br_on_cast_dispatch",
+    "file": "s006_br_on_cast_dispatch.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 156875
+  },
+  {
+    "name": "s007_rec_mutual_struct_graph",
+    "file": "s007_rec_mutual_struct_graph.wasm",
+    "arg": 300,
+    "compiler": "wat",
+    "expected": 135450
+  },
+  {
+    "name": "s008_rec_tree_array_kids",
+    "file": "s008_rec_tree_array_kids.wasm",
+    "arg": 6,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 1272
+  },
+  {
+    "name": "s009_rec_closure_env",
+    "file": "s009_rec_closure_env.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 253936
+  },
+  {
+    "name": "s010_rec_large_group_10",
+    "file": "s010_rec_large_group_10.wasm",
+    "arg": 400,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 399000
+  },
+  {
+    "name": "s011_packed_struct_i8_i16",
+    "file": "s011_packed_struct_i8_i16.wasm",
+    "arg": 600,
+    "compiler": "wat",
+    "expected": 20956392
+  },
+  {
+    "name": "s012_array_new_init_data_i8",
+    "file": "s012_array_new_init_data_i8.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": -512000
+  },
+  {
+    "name": "s013_array_copy_fill_i16",
+    "file": "s013_array_copy_fill_i16.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": -226156
+  },
+  {
+    "name": "s014_array_new_fixed_mixed",
+    "file": "s014_array_new_fixed_mixed.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 252000
+  },
+  {
+    "name": "s015_mixed_align_f64_i64_ref",
+    "file": "s015_mixed_align_f64_i64_ref.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 249500
+  },
+  {
+    "name": "s016_f32_array_dot_saxpy",
+    "file": "s016_f32_array_dot_saxpy.wasm",
+    "arg": 512,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 5760
+  },
+  {
+    "name": "s017_f64_array_norm",
+    "file": "s017_f64_array_norm.wasm",
+    "arg": 512,
+    "compiler": "wat",
+    "expected": 47
+  },
+  {
+    "name": "s018_br_on_null_non_null",
+    "file": "s018_br_on_null_non_null.wasm",
+    "arg": 600,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 179700
+  },
+  {
+    "name": "s019_abstract_ref_test_matrix",
+    "file": "s019_abstract_ref_test_matrix.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 5875
+  },
+  {
+    "name": "s020_ref_eq_identity",
+    "file": "s020_ref_eq_identity.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 375
+  },
+  {
+    "name": "s021_extern_any_roundtrip",
+    "file": "s021_extern_any_roundtrip.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 124750
+  },
+  {
+    "name": "s022_extern_table_roundtrip",
+    "file": "s022_extern_table_roundtrip.wasm",
+    "arg": 400,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 79800
+  },
+  {
+    "name": "s023_array_new_init_elem",
+    "file": "s023_array_new_init_elem.wasm",
+    "arg": 300,
+    "compiler": "wat",
+    "expected": 15000
+  },
+  {
+    "name": "s024_table_grow_fill_copy_gc",
+    "file": "s024_table_grow_fill_copy_gc.wasm",
+    "arg": 200,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 19900
+  },
+  {
+    "name": "s025_return_call_ref_dispatch",
+    "file": "s025_return_call_ref_dispatch.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 58904
+  },
+  {
+    "name": "s026_los_i32_array_16k",
+    "file": "s026_los_i32_array_16k.wasm",
+    "arg": 4096,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 92272640
+  },
+  {
+    "name": "s027_los_ref_array_cards",
+    "file": "s027_los_ref_array_cards.wasm",
+    "arg": 2500,
+    "compiler": "wat",
+    "expected": 3123750
+  },
+  {
+    "name": "s028_los_i8_copy_fill",
+    "file": "s028_los_i8_copy_fill.wasm",
+    "arg": 12000,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 92000
+  },
+  {
+    "name": "s029_gc_tenured_mutation_storm",
+    "file": "s029_gc_tenured_mutation_storm.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": 79800
+  },
+  {
+    "name": "s030_gc_array_copy_ref_barriers",
+    "file": "s030_gc_array_copy_ref_barriers.wasm",
+    "arg": 300,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 44850
+  },
+  {
+    "name": "s031_struct_chain_f2",
+    "file": "s031_struct_chain_f2.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 250000
+  },
+  {
+    "name": "s032_noptr_struct_arr_f3",
+    "file": "s032_noptr_struct_arr_f3.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 499000
+  },
+  {
+    "name": "s033_struct_chain_f4",
+    "file": "s033_struct_chain_f4.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 251000
+  },
+  {
+    "name": "s034_noptr_struct_arr_f5",
+    "file": "s034_noptr_struct_arr_f5.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 748500
+  },
+  {
+    "name": "s035_struct_chain_f6",
+    "file": "s035_struct_chain_f6.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 252000
+  },
+  {
+    "name": "s036_noptr_struct_arr_f7",
+    "file": "s036_noptr_struct_arr_f7.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 998000
+  },
+  {
+    "name": "s037_struct_chain_f2",
+    "file": "s037_struct_chain_f2.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 250000
+  },
+  {
+    "name": "s038_noptr_struct_arr_f3",
+    "file": "s038_noptr_struct_arr_f3.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 499000
+  },
+  {
+    "name": "s039_struct_chain_f4",
+    "file": "s039_struct_chain_f4.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 251000
+  },
+  {
+    "name": "s040_noptr_struct_arr_f5",
+    "file": "s040_noptr_struct_arr_f5.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 748500
+  },
+  {
+    "name": "s041_arr_i8_xor_reduce",
+    "file": "s041_arr_i8_xor_reduce.wasm",
+    "arg": 1024,
+    "compiler": "wat",
+    "expected": 0
+  },
+  {
+    "name": "s042_arr_i8_signed_max",
+    "file": "s042_arr_i8_signed_max.wasm",
+    "arg": 1024,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": -512
+  },
+  {
+    "name": "s043_arr_i16_signed_sum",
+    "file": "s043_arr_i16_signed_sum.wasm",
+    "arg": 1024,
+    "compiler": "wat",
+    "expected": 8907264
+  },
+  {
+    "name": "s044_arr_i16_unsigned_xor",
+    "file": "s044_arr_i16_unsigned_xor.wasm",
+    "arg": 1024,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 23552
+  },
+  {
+    "name": "s045_arr_i32_stride2_sum",
+    "file": "s045_arr_i32_stride2_sum.wasm",
+    "arg": 1024,
+    "compiler": "wat",
+    "expected": 11004416
+  },
+  {
+    "name": "s046_arr_i32_horner_poly",
+    "file": "s046_arr_i32_horner_poly.wasm",
+    "arg": 1024,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 12052992
+  },
+  {
+    "name": "s047_arr_i32_diff_abs",
+    "file": "s047_arr_i32_diff_abs.wasm",
+    "arg": 1024,
+    "compiler": "wat",
+    "expected": 13101568
+  },
+  {
+    "name": "s048_arr_i32_histogram_64",
+    "file": "s048_arr_i32_histogram_64.wasm",
+    "arg": 1024,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 14150144
+  },
+  {
+    "name": "s049_arr_i32_reverse_inplace",
+    "file": "s049_arr_i32_reverse_inplace.wasm",
+    "arg": 1024,
+    "compiler": "wat",
+    "expected": 15198720
+  },
+  {
+    "name": "s050_arr_i32_rotate_copy",
+    "file": "s050_arr_i32_rotate_copy.wasm",
+    "arg": 1024,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 16247296
+  },
+  {
+    "name": "s051_arr_i64_prefix_xor",
+    "file": "s051_arr_i64_prefix_xor.wasm",
+    "arg": 512,
+    "compiler": "wat",
+    "expected": 3072
+  },
+  {
+    "name": "s052_arr_i64_dot_product",
+    "file": "s052_arr_i64_dot_product.wasm",
+    "arg": 512,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 1831424
+  },
+  {
+    "name": "s053_arr_f32_prefix_sum",
+    "file": "s053_arr_f32_prefix_sum.wasm",
+    "arg": 512,
+    "compiler": "wat",
+    "expected": 7936
+  },
+  {
+    "name": "s054_arr_f64_saxpy_sum",
+    "file": "s054_arr_f64_saxpy_sum.wasm",
+    "arg": 512,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 19840
+  },
+  {
+    "name": "s055_arr_i31_signed_neg_sum",
+    "file": "s055_arr_i31_signed_neg_sum.wasm",
+    "arg": 512,
+    "compiler": "wat",
+    "expected": -130816
+  },
+  {
+    "name": "s056_callref_poly_2way_0",
+    "file": "s056_callref_poly_2way_0.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 314250
+  },
+  {
+    "name": "s057_callref_poly_3way_1",
+    "file": "s057_callref_poly_3way_1.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 378077
+  },
+  {
+    "name": "s058_callref_poly_4way_2",
+    "file": "s058_callref_poly_4way_2.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 443000
+  },
+  {
+    "name": "s059_callref_poly_5way_3",
+    "file": "s059_callref_poly_5way_3.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 507500
+  },
+  {
+    "name": "s060_callref_poly_6way_4",
+    "file": "s060_callref_poly_6way_4.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 570056
+  },
+  {
+    "name": "s061_callref_poly_2way_5",
+    "file": "s061_callref_poly_2way_5.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 314250
+  },
+  {
+    "name": "s062_callref_poly_3way_6",
+    "file": "s062_callref_poly_3way_6.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 378077
+  },
+  {
+    "name": "s063_callref_poly_4way_7",
+    "file": "s063_callref_poly_4way_7.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 443000
+  },
+  {
+    "name": "s064_callref_poly_5way_8",
+    "file": "s064_callref_poly_5way_8.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 507500
+  },
+  {
+    "name": "s065_callref_poly_6way_9",
+    "file": "s065_callref_poly_6way_9.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 570056
+  },
+  {
+    "name": "s066_callref_poly_2way_10",
+    "file": "s066_callref_poly_2way_10.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 314250
+  },
+  {
+    "name": "s067_callref_poly_3way_11",
+    "file": "s067_callref_poly_3way_11.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 378077
+  },
+  {
+    "name": "s068_callref_poly_4way_12",
+    "file": "s068_callref_poly_4way_12.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 443000
+  },
+  {
+    "name": "s069_callref_poly_5way_13",
+    "file": "s069_callref_poly_5way_13.wasm",
+    "arg": 500,
+    "compiler": "wat",
+    "expected": 507500
+  },
+  {
+    "name": "s070_callref_poly_6way_14",
+    "file": "s070_callref_poly_6way_14.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 570056
+  },
+  {
+    "name": "s071_hetero_anyref_v0",
+    "file": "s071_hetero_anyref_v0.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": 120000
+  },
+  {
+    "name": "s072_hetero_anyref_v1",
+    "file": "s072_hetero_anyref_v1.wasm",
+    "arg": 400,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 140200
+  },
+  {
+    "name": "s073_hetero_anyref_v2",
+    "file": "s073_hetero_anyref_v2.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": 120400
+  },
+  {
+    "name": "s074_hetero_anyref_v3",
+    "file": "s074_hetero_anyref_v3.wasm",
+    "arg": 400,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 140600
+  },
+  {
+    "name": "s075_hetero_anyref_v4",
+    "file": "s075_hetero_anyref_v4.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": 120800
+  },
+  {
+    "name": "s076_hetero_anyref_v5",
+    "file": "s076_hetero_anyref_v5.wasm",
+    "arg": 400,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 141000
+  },
+  {
+    "name": "s077_hetero_anyref_v6",
+    "file": "s077_hetero_anyref_v6.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": 121200
+  },
+  {
+    "name": "s078_hetero_anyref_v7",
+    "file": "s078_hetero_anyref_v7.wasm",
+    "arg": 400,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 141400
+  },
+  {
+    "name": "s079_hetero_anyref_v8",
+    "file": "s079_hetero_anyref_v8.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": 121600
+  },
+  {
+    "name": "s080_hetero_anyref_v9",
+    "file": "s080_hetero_anyref_v9.wasm",
+    "arg": 400,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 141800
+  },
+  {
+    "name": "s081_hetero_anyref_v10",
+    "file": "s081_hetero_anyref_v10.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": 122000
+  },
+  {
+    "name": "s082_hetero_anyref_v11",
+    "file": "s082_hetero_anyref_v11.wasm",
+    "arg": 400,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 142200
+  },
+  {
+    "name": "s083_hetero_anyref_v12",
+    "file": "s083_hetero_anyref_v12.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": 122400
+  },
+  {
+    "name": "s084_hetero_anyref_v13",
+    "file": "s084_hetero_anyref_v13.wasm",
+    "arg": 400,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 142600
+  },
+  {
+    "name": "s085_hetero_anyref_v14",
+    "file": "s085_hetero_anyref_v14.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": 122800
+  },
+  {
+    "name": "s086_gc_gen_win16_v0",
+    "file": "s086_gc_gen_win16_v0.wasm",
+    "arg": 300,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 40186
+  },
+  {
+    "name": "s087_gc_gen_win32_v1",
+    "file": "s087_gc_gen_win32_v1.wasm",
+    "arg": 320,
+    "compiler": "wat",
+    "expected": 41328
+  },
+  {
+    "name": "s088_gc_gen_win64_v2",
+    "file": "s088_gc_gen_win64_v2.wasm",
+    "arg": 340,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 37950
+  },
+  {
+    "name": "s089_gc_gen_win128_v3",
+    "file": "s089_gc_gen_win128_v3.wasm",
+    "arg": 360,
+    "compiler": "wat",
+    "expected": 26796
+  },
+  {
+    "name": "s090_gc_gen_win16_v4",
+    "file": "s090_gc_gen_win16_v4.wasm",
+    "arg": 380,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 66066
+  },
+  {
+    "name": "s091_gc_gen_win32_v5",
+    "file": "s091_gc_gen_win32_v5.wasm",
+    "arg": 400,
+    "compiler": "wat",
+    "expected": 67528
+  },
+  {
+    "name": "s092_gc_gen_win64_v6",
+    "file": "s092_gc_gen_win64_v6.wasm",
+    "arg": 420,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 63190
+  },
+  {
+    "name": "s093_gc_gen_win128_v7",
+    "file": "s093_gc_gen_win128_v7.wasm",
+    "arg": 440,
+    "compiler": "wat",
+    "expected": 48516
+  },
+  {
+    "name": "s094_gc_gen_win16_v8",
+    "file": "s094_gc_gen_win16_v8.wasm",
+    "arg": 460,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 98346
+  },
+  {
+    "name": "s095_gc_gen_win32_v9",
+    "file": "s095_gc_gen_win32_v9.wasm",
+    "arg": 480,
+    "compiler": "wat",
+    "expected": 100128
+  },
+  {
+    "name": "s096_gc_gen_win64_v10",
+    "file": "s096_gc_gen_win64_v10.wasm",
+    "arg": 500,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 94830
+  },
+  {
+    "name": "s097_gc_gen_win128_v11",
+    "file": "s097_gc_gen_win128_v11.wasm",
+    "arg": 520,
+    "compiler": "wat",
+    "expected": 76636
+  },
+  {
+    "name": "s098_gc_gen_win16_v12",
+    "file": "s098_gc_gen_win16_v12.wasm",
+    "arg": 540,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 137026
+  },
+  {
+    "name": "s099_gc_gen_win32_v13",
+    "file": "s099_gc_gen_win32_v13.wasm",
+    "arg": 560,
+    "compiler": "wat",
+    "expected": 139128
+  },
+  {
+    "name": "s100_gc_gen_win64_v14",
+    "file": "s100_gc_gen_win64_v14.wasm",
+    "arg": 580,
+    "compiler": "wat+wasm-opt-O3",
+    "expected": 132870
+  }
+]
