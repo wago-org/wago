@@ -3180,9 +3180,7 @@ type v6ColdStub struct {
 
 func (f *fn) finishV6PreFlush(fallback []int) int {
 	if len(f.a.B)+len(f.v6ColdBuf) < 512*1024 && len(fallback) <= len(f.v6LastPFFallbacks) {
-		for i, site := range fallback {
-			f.v6LastPFFallbacks[i] = site
-		}
+		copy(f.v6LastPFFallbacks[:], fallback)
 		f.v6LastPFFallbackN = len(fallback)
 		f.v6LastPFCold = true
 		return f.a.Len()

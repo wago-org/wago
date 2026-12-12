@@ -10,9 +10,9 @@
 package arm64
 
 import (
+	v6types "github.com/wago-org/wago/internal/gc/types"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	"github.com/wago-org/wago/src/core/runtime"
-	v6types "github.com/wago-org/wago/internal/gc/types"
 )
 
 type v6PICInst struct {

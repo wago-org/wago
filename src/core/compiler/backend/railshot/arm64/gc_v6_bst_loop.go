@@ -10,17 +10,17 @@
 package arm64
 
 import (
-	"github.com/wago-org/wago/src/core/compiler/wasm"
 	v6types "github.com/wago-org/wago/internal/gc/types"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 type v6BSTDescentPlan struct {
-	curLocal  int
-	keyLocal  int
-	keyOff    uint32
-	leftOff   uint32
-	rightOff  uint32
-	stopOnEq  bool
+	curLocal int
+	keyLocal int
+	keyOff   uint32
+	leftOff  uint32
+	rightOff uint32
+	stopOnEq bool
 }
 
 // tryEmitV6BSTDescentPrefix recognizes a BST descent loop (either insert-only or
@@ -226,7 +226,8 @@ func (f *fn) matchV6BSTDescentLoop(r *wasm.Reader) (v6BSTDescentPlan, bool) {
 }
 
 // matchBSTChildBranch matches:
-//   local.get cur; struct.get T childField; [local.tee tmp]; ref.is_null; if (void) { <flat leaf body> } else { (local.get tmp | local.get cur; struct.get T childField); local.set cur; br loopDepth } end
+//
+//	local.get cur; struct.get T childField; [local.tee tmp]; ref.is_null; if (void) { <flat leaf body> } else { (local.get tmp | local.get cur; struct.get T childField); local.set cur; br loopDepth } end
 func matchBSTChildBranch(sr *wasm.Reader, curLoc, typeIdx, loopBrDepth uint32) (uint32, bool) {
 	if b, err := sr.Byte(); err != nil || b != 0x20 {
 		return 0, false

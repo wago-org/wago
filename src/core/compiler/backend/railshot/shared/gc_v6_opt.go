@@ -1478,9 +1478,9 @@ func tailRecToLoopFunc(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []
 
 	// Scan instructions: reject EH/br_table/outer-label branches, and locate tail self-calls.
 	type tailSite struct {
-		idx      int
-		depth    int
-		hasRet   bool // true if followed by `return` (0x0f)
+		idx    int
+		depth  int
+		hasRet bool // true if followed by `return` (0x0f)
 	}
 	var sites []tailSite
 	ctrlDepth := 0

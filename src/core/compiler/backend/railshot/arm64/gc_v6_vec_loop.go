@@ -10,11 +10,11 @@
 package arm64
 
 import (
+	v6gc "github.com/wago-org/wago/internal/gc"
+	v6types "github.com/wago-org/wago/internal/gc/types"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 	"github.com/wago-org/wago/src/core/runtime/gc"
-	v6gc "github.com/wago-org/wago/internal/gc"
-	v6types "github.com/wago-org/wago/internal/gc/types"
 )
 
 // v6VecLoopKind identifies a recognized counted WasmGC primitive-array loop
@@ -24,18 +24,18 @@ import (
 type v6VecLoopKind uint8
 
 const (
-	v6VecNone v6VecLoopKind = iota
-	v6VecSum                // acc += arr[i] (i8_s/u, i16_s/u, i32, i64)
-	v6VecAffineFill         // arr[i] = ((i * mul + add0) & mask) + add1 (or i64(i))
-	v6VecDot                // acc += a[i] * b[i] (i32, i64)
-	v6VecFIR3               // acc += (arr[i]<<1) + arr[i+1] + arr[i-1] (i16_s)
-	v6VecByteHash           // acc = (acc ^ arr[i]) * K (i8_u)
-	v6VecPrefixSumI32       // arr[i] = arr[i] + arr[i-1] (i32)
-	v6VecJaggedDotI32       // acc += rowA[k] * matB[k][j] (i32)
-	v6VecConsWalk           // while (cur != null) { acc = acc*K + cur.f0; cur = cur.f1 }
-	v6VecConsBuild4x        // for (i; i < lim (or <= lim); i++) head = new Cons(i, head)
-	v6VecConsReverse        // while (cur != null) { out = new Cons(cur.f0, out); cur = cur.f1 }
-	v6VecScanI32            // while (arr[i] < pivot) i++  OR  while (arr[j] > pivot) j--
+	v6VecNone         v6VecLoopKind = iota
+	v6VecSum                        // acc += arr[i] (i8_s/u, i16_s/u, i32, i64)
+	v6VecAffineFill                 // arr[i] = ((i * mul + add0) & mask) + add1 (or i64(i))
+	v6VecDot                        // acc += a[i] * b[i] (i32, i64)
+	v6VecFIR3                       // acc += (arr[i]<<1) + arr[i+1] + arr[i-1] (i16_s)
+	v6VecByteHash                   // acc = (acc ^ arr[i]) * K (i8_u)
+	v6VecPrefixSumI32               // arr[i] = arr[i] + arr[i-1] (i32)
+	v6VecJaggedDotI32               // acc += rowA[k] * matB[k][j] (i32)
+	v6VecConsWalk                   // while (cur != null) { acc = acc*K + cur.f0; cur = cur.f1 }
+	v6VecConsBuild4x                // for (i; i < lim (or <= lim); i++) head = new Cons(i, head)
+	v6VecConsReverse                // while (cur != null) { out = new Cons(cur.f0, out); cur = cur.f1 }
+	v6VecScanI32                    // while (arr[i] < pivot) i++  OR  while (arr[j] > pivot) j--
 )
 
 type v6VecLoopPlan struct {
@@ -48,9 +48,9 @@ type v6VecLoopPlan struct {
 	idxLocal   int
 	accLocal   int // acc for reductions / out for ConsReverse
 	limitLocal int
-	limitSub   int32 // limit is (limitLocal - limitSub), e.g. 0 or 1
-	limitIncl  bool  // true for i <= limit (e.g. cons build 1..n)
-	scanDesc   bool  // true for arr[j] > pivot, j-- (false for arr[i] < pivot, i++)
+	limitSub   int32  // limit is (limitLocal - limitSub), e.g. 0 or 1
+	limitIncl  bool   // true for i <= limit (e.g. cons build 1..n)
+	scanDesc   bool   // true for arr[j] > pivot, j-- (false for arr[i] < pivot, i++)
 	typeIndex  uint32 // struct type index for cons walk / cons build / cons reverse
 	walkMul    int32  // 1 for sum, K for Horner hash acc = acc*K + val
 	// Affine fill parameters: val = ((i * mul + add0) & mask) + add1 (plus optional baseLocA*baseLocB)
@@ -198,18 +198,13 @@ func (f *fn) matchV6ArrayVecLoop(r *wasm.Reader) (v6VecLoopPlan, bool) {
 	sr := *r
 	var buf [48]v6MiniInst
 	n := 0
-	depth := 0
 	for sr.HasNext() && n < len(buf) {
 		op, err := sr.Byte()
 		if err != nil {
 			return zero, false
 		}
 		if op == 0x0b { // end
-			if depth == 0 {
-				break
-			}
-			depth--
-			return zero, false // bail on nested blocks inside inner loop
+			break
 		}
 		switch op {
 		case 0x02, 0x03, 0x04, 0x05, 0x10, 0x11, 0x0f, 0x0c, 0x0e: // block, loop, if, else, call, call_indirect, return, br, br_table
@@ -1853,7 +1848,7 @@ func (f *fn) emitV6VecJaggedDotI32Prefix(p v6VecLoopPlan) {
 	bail[nb] = f.a.Bcond(condAE)
 	nb++
 	f.a.AddShifted(X16, X16, col, 2, false)
-	f.ld32(X16, X16, 8) // rowB0[j]
+	f.ld32(X16, X16, 8)  // rowB0[j]
 	f.ld32(X17, ptrA, 0) // rowA[k]
 	f.a.Madd32(acc, X17, X16, acc)
 	f.a.AddImm32(idx, idx, 1)
@@ -1868,7 +1863,7 @@ func (f *fn) emitV6VecJaggedDotI32Prefix(p v6VecLoopPlan) {
 	bail[nb] = f.a.Bcond(condAE)
 	nb++
 	f.a.AddShifted(X16, X16, col, 2, false)
-	f.ld32(X16, X16, 8) // rowB1[j]
+	f.ld32(X16, X16, 8)  // rowB1[j]
 	f.ld32(X17, ptrA, 4) // rowA[k+1]
 	f.a.Madd32(acc, X17, X16, acc)
 	f.a.AddImm32(idx, idx, 1)
@@ -2385,7 +2380,8 @@ func (f *fn) emitV6VecConsReversePrefix(p v6VecLoopPlan) {
 }
 
 // matchV6TopTestedScanI32 matches quicksort's top-tested scan loop directly:
-//   loop { local.get arr; local.get i; array.get T; local.get piv; (ge_s|le_s); eqz; if (void) { i = i +/- 1; br 1 } }
+//
+//	loop { local.get arr; local.get i; array.get T; local.get piv; (ge_s|le_s); eqz; if (void) { i = i +/- 1; br 1 } }
 func (f *fn) matchV6TopTestedScanI32(r *wasm.Reader) (v6VecLoopPlan, bool) {
 	var zero v6VecLoopPlan
 	sr := *r

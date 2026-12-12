@@ -10,9 +10,9 @@
 package arm64
 
 import (
-	"github.com/wago-org/wago/src/core/compiler/wasm"
 	v6gc "github.com/wago-org/wago/internal/gc"
 	v6types "github.com/wago-org/wago/internal/gc/types"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 // v6TMCMergePlan describes a recognized Tail-Modulo-Cons 2-way sorted-list merge:
@@ -569,7 +569,7 @@ func (f *fn) tryEmitV6CompleteTreeAllocFastPath(body []byte, selfGlobalIdx uint3
 	f.a.MovImm32(cnt, 1)
 	f.a.Lslv32(cnt, cnt, d) // cnt = leafCount = 1 << d
 	f.a.Add32(X16, cnt, cnt)
-	f.a.SubImm32(X16, X16, 1)             // X16 = totalNodes
+	f.a.SubImm32(X16, X16, 1)               // X16 = totalNodes
 	f.a.AddShifted(X17, ptr, X16, 4, false) // X17 = ptr + totalNodes*16
 	f.cmpRR(X17, limitPtr, true)
 	fbNursery := f.a.Bcond(condA)

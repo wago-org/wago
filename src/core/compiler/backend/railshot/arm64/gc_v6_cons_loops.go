@@ -10,9 +10,9 @@
 package arm64
 
 import (
-	"github.com/wago-org/wago/src/core/compiler/wasm"
 	v6gc "github.com/wago-org/wago/internal/gc"
 	v6types "github.com/wago-org/wago/internal/gc/types"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 // tryEmitV6ConsSplitPrefix recognizes an alternating linked-list split loop
@@ -1810,7 +1810,10 @@ func (f *fn) tryEmitV6LargeStructWalkPrefix(r *wasm.Reader) bool {
 	if err != nil {
 		return false
 	}
-	if !expectB(0x6a) || !expectB(0x6a) || !expectU(0x21, accLoc) {
+	if !expectB(0x6a) {
+		return false
+	}
+	if !expectB(0x6a) || !expectU(0x21, accLoc) {
 		return false
 	}
 	// local.get cur; struct.get T fNext; local.tee cur; ref.is_null; i32.eqz; br_if 0; end
@@ -4108,7 +4111,10 @@ func (f *fn) tryEmitV6I31TaggedArrayFillPrefix(r *wasm.Reader) bool {
 	if err != nil || arrLoc == idxLoc {
 		return false
 	}
-	if !expectU(0x20, idxLoc) || !expectU(0x20, idxLoc) || !expectU(0xfb, 0x1c) || !expectU(0xfb, 0x0e) {
+	if !expectU(0x20, idxLoc) {
+		return false
+	}
+	if !expectU(0x20, idxLoc) || !expectU(0xfb, 0x1c) || !expectU(0xfb, 0x0e) {
 		return false
 	}
 	arrType, err := sr.U32()
@@ -4263,4 +4269,3 @@ func (f *fn) tryEmitV6I31TaggedArrayFillPrefix(r *wasm.Reader) bool {
 	f.stats.peep("gc-v6-i31-tagged-fill")
 	return true
 }
-
