@@ -3868,32 +3868,11 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		}
 		return nil
 	}
-	// Ordinary local integer descriptors publish internal entries for at most
-	// two results. Disabled register ABI, wider results, and other signatures
-	// retain wrapper entries and must use the home-aware dispatch below.
-	if immutableTable && f.opt(optRegABI) && sigIsIntOnly(ft) && len(ft.Results) <= 2 && descriptorRegisterCall {
-		home := f.allocReg(maskOf(idxReg, code))
-		f.a.Load64(home, idxReg, 8+runtime.TableEntryHomeLinMemOffset)
-		kind := f.descriptorEntryKind(home, maskOf(idxReg, code, home))
-		f.stripDescriptorHomeTags(home)
-		f.a.AluRI(cmpDigit, kind, int32(abi.FuncRefInternalTagValue), true)
-		f.trapIf(condNE, trapTailUnsupported)
-		f.a.Cmp64(home, RBX)
-		f.trapIf(condNE, trapTailUnsupported)
-		f.release(kind)
-		f.release(home)
-		f.pinned = f.pinned.remove(idxReg)
-		f.release(idxReg)
-		f.pinned = f.pinned.add(code)
-		f.stats.peep("immutable-local-call-indirect")
-		returnOffset := f.emitRegisterCallVia(ft, -1, -1, code)
-		if recordRoots {
-			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
-		}
-		f.pinned = f.pinned.remove(code)
-		f.release(code)
-		return nil
-	}
+	// Ordinary local integer descriptors may publish either FuncRefEntryInternal
+	// or FuncRefEntryLocalWrapper (when local funcrefs may escape through exports
+	// or globals). Always dispatch through descriptorRegisterCall below so both
+	// internal fast-path entries and local wrapper entries work without trapping.
+	_ = immutableTable
 
 	home := f.allocReg(maskOf(idxReg, code))
 	f.a.Load64(home, idxReg, 24) // entry home linMem base
