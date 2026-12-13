@@ -488,7 +488,7 @@ func ComputeClosedWorldTagSubtypes(m *wasm.Module) *ClosedWorldTagMap {
 		}
 	}
 	for i := range m.Tables {
-		if !scanBody(m.Tables[i].Init.BodyBytes) {
+		if m.Tables[i].Init != nil && !scanBody(m.Tables[i].Init.BodyBytes) {
 			return nil
 		}
 	}

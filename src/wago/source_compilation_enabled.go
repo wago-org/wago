@@ -534,7 +534,7 @@ func compileWithValidatedModuleInner(
 	var gcFrameRoots *shared.GCModuleFrameRootPlan
 	gcOptAnalysis := &validationAnalysis
 	gcOptChanged := false
-	if (v6FastGC || (buildfeatures.GC != 0 && (requiredByModule.IsEnabled(CoreFeatureGC) || len(m.Code) <= 64) && cfg.features.IsEnabled(CoreFeatureGC) && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH))) && !(codeProfileEnabled && cfg.codeProfile != nil) {
+	if buildfeatures.GC != 0 && requiredByModule.IsEnabled(CoreFeatureGC) && cfg.features.IsEnabled(CoreFeatureGC) && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && !(codeProfileEnabled && cfg.codeProfile != nil) {
 		origTypeCount := len(m.Types)
 		if shared.OptimizeWasmGCModuleInPlace(m) {
 			validationAnalysis.RebindForOptimizedCodeInPlace(m)

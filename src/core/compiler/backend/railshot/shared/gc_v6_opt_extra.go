@@ -4163,6 +4163,8 @@ func elideGuardedBoundsChecksFunc(ft *wasm.CompType, fn wasm.Func, insts []srIns
 
 	if nonNeg != 0 {
 		var gstack [32]uint64
+		var scopeWritten [32]uint64
+		var elseWritten [32]uint64
 		gdepth := 0
 		var curGuarded uint64
 		for k := 0; k < len(insts); k++ {
@@ -4171,6 +4173,11 @@ func elideGuardedBoundsChecksFunc(ft *wasm.CompType, fn wasm.Func, insts []srIns
 			case 0x02, 0x03, 0x04:
 				if gdepth < len(gstack) {
 					gstack[gdepth] = curGuarded
+					scopeWritten[gdepth] = 0
+					elseWritten[gdepth] = 0
+				} else {
+					scopeWritten[len(scopeWritten)-1] = ^uint64(0)
+					curGuarded = 0
 				}
 				gdepth++
 				if in.op == 0x03 {
@@ -4183,13 +4190,24 @@ func elideGuardedBoundsChecksFunc(ft *wasm.CompType, fn wasm.Func, insts []srIns
 				}
 			case 0x05:
 				if gdepth > 0 && gdepth-1 < len(gstack) {
-					curGuarded = gstack[gdepth-1]
+					d := gdepth - 1
+					elseWritten[d] = scopeWritten[d]
+					scopeWritten[d] = 0
+					curGuarded = gstack[d]
+				} else {
+					curGuarded = 0
 				}
 			case 0x0b:
 				if gdepth > 0 {
 					gdepth--
 					if gdepth < len(gstack) {
-						curGuarded = gstack[gdepth]
+						totalW := elseWritten[gdepth] | scopeWritten[gdepth]
+						curGuarded = gstack[gdepth] &^ totalW
+						if gdepth > 0 && gdepth-1 < len(scopeWritten) {
+							scopeWritten[gdepth-1] |= totalW
+						}
+					} else {
+						curGuarded = 0
 					}
 				}
 			case 0x0d:
@@ -4198,24 +4216,29 @@ func elideGuardedBoundsChecksFunc(ft *wasm.CompType, fn wasm.Func, insts []srIns
 				}
 			case 0x21, 0x22:
 				L := in.imm1
-				if L < 64 && nonNeg&(1<<L) != 0 {
-					wasGuarded := curGuarded&(1<<L) != 0
-					curGuarded &^= 1 << L
-					safe := false
-					if k >= 1 {
-						if cv, ok := readI32Const(insts[k-1]); ok && cv >= 0 {
-							safe = true
-						}
+				if L < 64 {
+					if gdepth > 0 && gdepth-1 < len(scopeWritten) {
+						scopeWritten[gdepth-1] |= 1 << L
 					}
-					if !safe && wasGuarded && k >= 3 &&
-						insts[k-1].op == 0x6a &&
-						insts[k-3].op == 0x20 && insts[k-3].imm1 == L {
-						if cv, ok := readI32Const(insts[k-2]); ok && cv == 1 {
-							safe = true
+					if nonNeg&(1<<L) != 0 {
+						wasGuarded := curGuarded&(1<<L) != 0
+						curGuarded &^= 1 << L
+						safe := false
+						if k >= 1 {
+							if cv, ok := readI32Const(insts[k-1]); ok && cv >= 0 {
+								safe = true
+							}
 						}
-					}
-					if !safe {
-						nonNeg &^= 1 << L
+						if !safe && wasGuarded && k >= 3 &&
+							insts[k-1].op == 0x6a &&
+							insts[k-3].op == 0x20 && insts[k-3].imm1 == L {
+							if cv, ok := readI32Const(insts[k-2]); ok && cv == 1 {
+								safe = true
+							}
+						}
+						if !safe {
+							nonNeg &^= 1 << L
+						}
 					}
 				}
 			}

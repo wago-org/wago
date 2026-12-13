@@ -291,4 +291,94 @@ func TestV6BugHuntRegressions(t *testing.T) {
 			})
 		}
 	})
+
+	// 6. REVIEW.md W3: ComputeClosedWorldTagSubtypes must tolerate tables with nil Init.
+	t.Run("ClosedWorldTagSubtypesNilTableInit", func(t *testing.T) {
+		// type 0: (sub (struct (field i32)))
+		// type 1: (sub final 0 (struct (field i32) (field i32)))
+		// type 2: (func (result i32))
+		typeSec := bhSec(1, 3,
+			0x50, 0, 0x5f, 1, 0x7f, 0x00,
+			0x4f, 1, 0, 0x5f, 2, 0x7f, 0x00, 0x7f, 0x00,
+			0x60, 0, 1, 0x7f,
+		)
+		funcSec := bhSec(3, 1, 2)
+		// table 0: (table 1 funcref) with NO init expr (m.Tables[0].Init == nil)
+		tableSec := bhSec(4, 1, 0x70, 0x00, 1)
+		expSec := bhSec(7, 1, 3, 'r', 'u', 'n', 0, 0)
+		// struct.new 1 (7, 42); struct.get 0 0
+		body := []byte{0x41, 7, 0x41, 42, 0xfb, 0x00, 1, 0xfb, 0x02, 0, 0}
+		codeSec := bhSec(10, append([]byte{1}, bhFuncBody([]byte{0}, body)...)...)
+		mod := bhMod(typeSec, funcSec, tableSec, expSec, codeSec)
+		for _, prof := range reviewTestProfiles() {
+			t.Run(prof.name, func(t *testing.T) {
+				c, inst := reviewInstantiate(t, mod, prof.profile, gcFeats)
+				defer c.Close()
+				defer inst.Close()
+				res, err := inst.Invoke("run")
+				if err != nil {
+					t.Fatalf("invoke failed: %v", err)
+				}
+				if got := int32(res[0]); got != 7 {
+					t.Fatalf("got %d, want 7", got)
+				}
+			})
+		}
+	})
+
+	// 7. REVIEW.md N1b: elideGuardedBoundsChecksFunc must drop pre-block guards for
+	// locals incremented inside a plain block so a second increment cannot overflow
+	// to INT_MIN and bypass the unsigned bounds check.
+	t.Run("BCEBlockWriteDropsGuard", func(t *testing.T) {
+		// type 0: (struct (field (mut i32)))
+		// type 1: (func (param $len i32) (result i32))
+		typeSec := bhSec(1, 2,
+			0x5f, 1, 0x7f, 0x01,
+			0x60, 1, 0x7f, 1, 0x7f,
+		)
+		funcSec := bhSec(3, 1, 1)
+		expSec := bhSec(7, 1, 3, 'r', 'u', 'n', 0, 0)
+		// locals: 1=$i (i32), 2=$b (ref null 0)
+		// $b = struct.new 0 (0)
+		// $i = 2147483646 (0x7ffffffe -> SLEB: fe ff ff ff 07)
+		// block $exit
+		//   br_if $exit (i32.ge_s $i $len)
+		//   block
+		//     $i = i32.add $i 1
+		//   end
+		//   $i = i32.add $i 1
+		//   br_if $exit (i32.ge_s $i $len)
+		//   if (i32.ge_u $i $len) { unreachable }
+		//   return i32.add $i (struct.get 0 0 $b)
+		// end
+		// i32.const -1
+		body := []byte{
+			0x41, 0, 0xfb, 0x00, 0, 0x21, 2,
+			0x41, 0xfe, 0xff, 0xff, 0xff, 0x07, 0x21, 1,
+			0x02, 0x40,
+			0x20, 1, 0x20, 0, 0x4e, 0x0d, 0,
+			0x02, 0x40,
+			0x20, 1, 0x41, 1, 0x6a, 0x21, 1,
+			0x0b,
+			0x20, 1, 0x41, 1, 0x6a, 0x21, 1,
+			0x20, 1, 0x20, 0, 0x4e, 0x0d, 0,
+			0x20, 1, 0x20, 0, 0x4f, 0x04, 0x40, 0x00, 0x0b,
+			0x20, 1, 0x20, 2, 0xfb, 0x02, 0, 0, 0x6a, 0x0f,
+			0x0b,
+			0x41, 0x7f,
+		}
+		codeSec := bhSec(10, append([]byte{1}, bhFuncBody([]byte{2, 1, 0x7f, 1, 0x63, 0}, body)...)...)
+		mod := bhMod(typeSec, funcSec, expSec, codeSec)
+		for _, prof := range reviewTestProfiles() {
+			t.Run(prof.name, func(t *testing.T) {
+				c, inst := reviewInstantiate(t, mod, prof.profile, gcFeats)
+				defer c.Close()
+				defer inst.Close()
+				res, err := inst.Invoke("run", 2147483647)
+				if err == nil {
+					t.Fatalf("expected unreachable trap on overflowed index, got %d", int32(res[0]))
+				}
+			})
+		}
+	})
 }
