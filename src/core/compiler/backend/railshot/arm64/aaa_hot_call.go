@@ -851,30 +851,6 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		}
 	}
 
-	// Self-contained module fast path: when no foreign funcref can ever enter
-	// this module's tables, every non-null entry with a regABI signature is
-	// guaranteed to be a same-module internal entry — skip home/wrapper checks
-	// and f.flush() completely.
-	if f.opt(optRegABI) && !f.moduleEH && len(ft.Results) <= 2 && sigFitsRegABI(ft) && f.moduleHasOnlyLocalFuncRefs() {
-		f.pinned = f.pinned.remove(idxReg)
-		f.release(idxReg)
-		f.pinned = f.pinned.add(code)
-		f.stats.peep("local-only-call-indirect")
-		preservesPins := f.ehTryDepth == 0 && f.fpinnedLocalMask == 0 && f.allLocalFunctionsOfTypePreservePins(typeIdx)
-		var returnOffset uint32
-		if sigIsIntOnly(ft) {
-			returnOffset = f.emitRegisterCallVia(ft, -1, preservesPins, -1, code)
-		} else {
-			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
-		}
-		if recordRoots {
-			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
-		}
-		f.pinned = f.pinned.remove(code)
-		f.release(code)
-		return nil
-	}
-
 	// With one private local immutable table and no function imports, every non-null
 	// entry is necessarily a same-module internal entry. Avoid loading its home pointer,
 	// testing the internal-entry tag, emitting the wrapper/cross-instance path, and
