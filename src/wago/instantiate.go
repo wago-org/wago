@@ -1358,7 +1358,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				}
 				code, home = uint64(base)+uint64(c.Entry[li]), selfLinMem
 				kind = abi.FuncRefEntryLocalWrapper
-				if localFuncrefsMayEscape {
+				if goruntime.GOARCH == "arm64" && localFuncrefsMayEscape {
 					kind = abi.FuncRefEntryCrossInstanceWrapper
 				}
 				localInternalRegABI := regABIEnabled && funcSigIntRegABI(c.Funcs[li])
