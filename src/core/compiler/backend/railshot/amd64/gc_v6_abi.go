@@ -1035,13 +1035,12 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 	}
 
 	ref := f.materialize(f.popValue())
-	f.a.MovRegReg32(ref, ref) // zero-extend 32-bit WasmRef
 	res := f.allocReg(maskOf(ref))
 
 	switch {
 	case heap == -15: // none
 		if nullable {
-			f.a.TestSelf(ref, false)
+			f.a.TestSelf(ref, true)
 			f.a.SetccReg(condE, res)
 		} else {
 			f.a.Xor32(res, res)
@@ -1055,7 +1054,7 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 		if nullable {
 			f.a.MovImm32(res, 1)
 		} else {
-			f.a.TestSelf(ref, false)
+			f.a.TestSelf(ref, true)
 			f.a.SetccReg(condNE, res)
 		}
 		f.release(ref)
@@ -1063,16 +1062,21 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 		f.stats.peep("gc-v6-ref-test-direct")
 		return true
 
-	case heap == -20: // i31: (ref & 1) != 0 (or ref == 0 if nullable)
+	case heap == -20: // i31: upper 32 bits == 0 && (ref & 1) != 0 (or ref == 0 if nullable)
+		tmp := f.allocReg(maskOf(ref) | maskOf(res))
 		f.a.MovRegReg32(res, ref)
 		f.a.AluRI(4, res, 1, false)
+		f.a.MovReg64(tmp, ref)
+		f.a.ShiftImm(5, tmp, 32, true)
+		f.a.TestSelf(tmp, false)
+		f.a.SetccReg(condE, tmp)
+		f.a.And32(res, tmp)
 		if nullable {
-			tmp := f.allocReg(maskOf(ref) | maskOf(res))
-			f.a.TestSelf(ref, false)
+			f.a.TestSelf(ref, true)
 			f.a.SetccReg(condE, tmp)
 			f.a.Or32(res, tmp)
-			f.release(tmp)
 		}
+		f.release(tmp)
 		f.release(ref)
 		f.pushReg(res, mtI32)
 		f.stats.peep("gc-v6-ref-test-direct")
@@ -1084,9 +1088,15 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 	f.a.Xor32(res, res)
 	var doneSites []int
 
-	// Null check.
-	f.a.TestSelf(ref, false)
+	// Null check (full 64-bit).
+	f.a.TestSelf(ref, true)
 	isNull := f.a.JccPlaceholder(condE)
+
+	// Reject 64-bit host externref handles (non-zero upper 32 bits).
+	f.a.MovReg64(tmp, ref)
+	f.a.ShiftImm(5, tmp, 32, true)
+	f.a.TestSelf(tmp, false)
+	doneSites = append(doneSites, f.a.JccPlaceholder(condNE))
 
 	// Reject i31 ((ref & 1) != 0).
 	f.a.TestImm8(ref, 1)
@@ -1203,12 +1213,11 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 	}
 
 	ref := f.materialize(f.popValue())
-	f.a.MovRegReg32(ref, ref)
 
 	switch {
 	case heap == -18: // any
 		if !nullable {
-			f.a.TestSelf(ref, false)
+			f.a.TestSelf(ref, true)
 			f.trapIf(condE, trapCastFailure)
 		}
 		f.pushReg(ref, mtI64)
@@ -1218,7 +1227,7 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 
 	case heap == -15: // none
 		if nullable {
-			f.a.TestSelf(ref, false)
+			f.a.TestSelf(ref, true)
 			f.trapIf(condNE, trapCastFailure)
 		} else {
 			f.trapAlways(trapCastFailure)
@@ -1230,12 +1239,18 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 
 	case heap == -20: // i31
 		doneNull := -1
-		f.a.TestSelf(ref, false)
+		f.a.TestSelf(ref, true)
 		if nullable {
 			doneNull = f.a.JccPlaceholder(condE)
 		} else {
 			f.trapIf(condE, trapCastFailure)
 		}
+		tmp := f.allocReg(maskOf(ref))
+		f.a.MovReg64(tmp, ref)
+		f.a.ShiftImm(5, tmp, 32, true)
+		f.a.TestSelf(tmp, false)
+		f.trapIf(condNE, trapCastFailure)
+		f.release(tmp)
 		f.a.TestImm8(ref, 1)
 		f.trapIf(condE, trapCastFailure)
 		if doneNull >= 0 {
@@ -1249,16 +1264,22 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 
 	// Concrete final struct/array OR abstract struct (-21) / array (-22).
 	doneNull := -1
-	f.a.TestSelf(ref, false)
+	f.a.TestSelf(ref, true)
 	if nullable {
 		doneNull = f.a.JccPlaceholder(condE)
 	} else {
 		f.trapIf(condE, trapCastFailure)
 	}
+	tmp := f.allocReg(maskOf(ref))
+	// Reject 64-bit host externref handles (non-zero upper 32 bits).
+	f.a.MovReg64(tmp, ref)
+	f.a.ShiftImm(5, tmp, 32, true)
+	f.a.TestSelf(tmp, false)
+	f.trapIf(condNE, trapCastFailure)
+
 	f.a.TestImm8(ref, 1)
 	f.trapIf(condNE, trapCastFailure)
 
-	tmp := f.allocReg(maskOf(ref))
 	f.a.MovRegReg32(tmp, ref)
 	f.a.AluRI(5, tmp, int32(v6types.HeapRefMin), false)
 	heapRange := uint32(v6types.ExternValBase - v6types.HeapRefMin)
