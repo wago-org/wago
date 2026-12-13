@@ -56,10 +56,10 @@ func loadCorpus200(t *testing.T) []corpus200Entry {
 	return all
 }
 
-// TestV6Corpus200Correctness verifies all 100 real-compiler (MoonBit + Binaryen)
+// TestGCCorpus200Correctness verifies all 100 real-compiler (MoonBit + Binaryen)
 // and 100 diverse synthetic WasmGC modules against V8's ground-truth outputs
 // across SLUICE, DREDGE (concurrent), and BUMP.
-func TestV6Corpus200Correctness(t *testing.T) {
+func TestGCCorpus200Correctness(t *testing.T) {
 	entries := loadCorpus200(t)
 	cfg := NewRuntimeConfig().WithFeatures(
 		CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences |
@@ -122,9 +122,9 @@ func TestV6Corpus200Correctness(t *testing.T) {
 	}
 }
 
-// TestV6Corpus200Scorecard benchmarks all 200 modules (100 real-compiler + 100 synthetic)
+// TestGCCorpus200Scorecard benchmarks all 200 modules (100 real-compiler + 100 synthetic)
 // when WAGO_CORPUS200_SCORECARD=1 is set.
-func TestV6Corpus200Scorecard(t *testing.T) {
+func TestGCCorpus200Scorecard(t *testing.T) {
 	if os.Getenv("WAGO_CORPUS200_SCORECARD") != "1" {
 		t.Skip("set WAGO_CORPUS200_SCORECARD=1 to run 200-workload WasmGC scorecard")
 	}

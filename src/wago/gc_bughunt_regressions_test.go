@@ -52,7 +52,7 @@ func bhFuncBody(locals []byte, body []byte) []byte {
 	return append(out, fb...)
 }
 
-func TestV6BugHuntRegressions(t *testing.T) {
+func TestGCBugHuntRegressions(t *testing.T) {
 	gcFeats := CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences |
 		CoreFeatureTailCall | CoreFeatureBulkMemoryOperations | CoreFeatureSIMD
 

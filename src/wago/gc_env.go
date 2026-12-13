@@ -58,7 +58,7 @@ func (c *Compiled) resolveCompiledForGCProfile(profile GCProfile) (*Compiled, er
 		return c, nil
 	}
 	if !wantV6 && c.gcV6ABI {
-		return nil, fmt.Errorf("wago: module was compiled for v6 GC ABI; instantiate with GCProfileSluice, GCProfileDredge, or GCProfileBump")
+		return nil, fmt.Errorf("wago: module was compiled for cage GC ABI; instantiate with GCProfileSluice, GCProfileDredge, or GCProfileBump")
 	}
 	// wantV6 && !c.gcV6ABI
 	if len(c.v6SourceBytes) == 0 || c.v6CompileCfg == nil || c.v6VariantBox == nil {

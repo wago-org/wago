@@ -48,7 +48,7 @@ func reviewInstantiate(t *testing.T, wasmBytes []byte, profile GCProfile, feats 
 	return compiled, inst
 }
 
-func TestV6ReviewRegressions(t *testing.T) {
+func TestGCReviewRegressions(t *testing.T) {
 	gcFeats := CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences | CoreFeatureTailCall | CoreFeatureMultiMemory
 
 	// #1B: Host-injected externref in exported mutable global must fail ref.test/ref.cast cleanly without SIGSEGV.

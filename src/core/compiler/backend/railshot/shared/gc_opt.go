@@ -2254,7 +2254,7 @@ func treeSumToLoopFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, selfIdx 
 
 // isNativeFastPathRecursive reports whether a function matches a native arm64
 // nursery-bump fast path (TMC 2-way list merge or complete binary/AST tree
-// builder) that should be left un-inlined for gc_v6_tmc.go.
+// builder) that should be left un-inlined for gc_tmc.go.
 func isNativeFastPathRecursive(ft *wasm.CompType, insts []srInst) bool {
 	if len(ft.Results) != 1 {
 		return false
