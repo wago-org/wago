@@ -78,7 +78,7 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 		for _, run := range fn.Locals.Runs {
 			nDeclLocals += int(run.Count)
 		}
-		canCoalesce := nDeclLocals >= 8
+		canCoalesce := nDeclLocals >= 8 && nDeclLocals <= 256
 		hasBitOr := bytes.IndexByte(body, 0x72) >= 0 || bytes.IndexByte(body, 0x84) >= 0
 		if !canSR && !canRotate && !canTailRec && !canInlineRec && !canCSE && !canInlineLeaf && !canCoalesce && !hasCallRef && !hasBitOr {
 			continue
@@ -524,7 +524,7 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 				}
 			}
 		}
-		if canCoalesce || changed {
+		if canCoalesce || (changed && nDeclLocals <= 256) {
 			if f2, ok := coalesceWasmGCLocalsFunc(ft, fn, insts); ok {
 				fn = f2
 				changed = true
