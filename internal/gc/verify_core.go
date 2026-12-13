@@ -49,10 +49,11 @@ func (s *Store) VerifyHeap(phase string) {
 			return
 		}
 		if types.IsExternVal(ref) {
-			if s.externTab == nil {
+			et := s.externTab.Load()
+			if et == nil {
 				panic(fmt.Sprintf("gcverify [%s]: dangling ExternVal ref %#x (%s)", phase, ref, context))
 			}
-			if _, ok := s.externTab.Get(ref); !ok {
+			if _, ok := et.Get(ref); !ok {
 				panic(fmt.Sprintf("gcverify [%s]: dangling ExternVal ref %#x (%s)", phase, ref, context))
 			}
 			return
@@ -167,7 +168,8 @@ func (s *Store) verifyBeforeFinalPause() {
 			return
 		}
 		if types.IsExternVal(ref) {
-			if s.externTab == nil || !s.externTab.IsMarked(ref) {
+			et := s.externTab.Load()
+			if et == nil || !et.IsMarked(ref) {
 				panic(fmt.Sprintf("gcverify [before Final Pause]: reachable ExternVal %#x is unmarked (%s)", ref, ctx))
 			}
 			return

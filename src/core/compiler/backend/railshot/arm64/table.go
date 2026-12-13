@@ -207,6 +207,9 @@ func (f *fn) tableInit(r *wasm.Reader) error {
 	f.ld64(X14, X14, disp)
 	f.entryArrayAddr(X10, X14, externref)
 	f.shiftImm(shLSL, X11, entryStrideShift(externref), true)
+	if f.gcDisableLegacyHandleCast && externref {
+		f.emitV6TableBulkBarrier(X9, X11, true)
+	}
 	f.copyFwdLoop(X9, X10, X11) // was RepMovsb — forward byte copy (§4f)
 	f.setDepth(d - 3)
 	return nil
@@ -254,7 +257,11 @@ func (f *fn) tableCopy(r *wasm.Reader) error {
 	f.tableRangeEnd(X13, X10, X11, f.tableAddr64(srcTableIdx))
 	f.trapTableUnlessLE(X13, X12)
 	f.typedTableEntryAddr(X10, X14, srcTableIdx)
-	f.shiftImm(shLSL, X11, entryStrideShift(f.tableIsExternref(dstTableIdx)), true)
+	externref := f.tableIsExternref(dstTableIdx)
+	f.shiftImm(shLSL, X11, entryStrideShift(externref), true)
+	if f.gcDisableLegacyHandleCast && externref {
+		f.emitV6TableBulkBarrier(X9, X11, true)
+	}
 	f.cmpRR(X9, X10, true)
 	fwd := f.a.Bcond(condBE) // dst <= src → a forward copy cannot overwrite unread source
 	f.leaScaled(X13, X10, X11, 0, 0, true)
@@ -333,6 +340,9 @@ func (f *fn) externrefTableFill(tableIdx uint32) error {
 	f.ld64(X9, SP, f.spillOff(dstArg.st.slotIndex()))
 	f.canonicalizeTableOperand(X9, tableIdx)
 	f.typedTableEntryAddr(X9, X14, tableIdx)
+	if f.gcDisableLegacyHandleCast {
+		f.emitV6TableBulkBarrier(X9, X11, false)
+	}
 	f.fillExternrefEntries(X9, X11, X12)
 	f.setDepth(d - 3)
 	return nil
@@ -443,6 +453,9 @@ func (f *fn) externrefTableGrow(tableIdx uint32) error {
 	dst := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old).add(nw))
 	f.a.MovReg32(dst, old)
 	f.typedTableEntryAddr(dst, tbl, tableIdx)
+	if f.gcDisableLegacyHandleCast {
+		f.emitV6MarkDirtyGlobals()
+	}
 	f.fillExternrefEntries(dst, delta, ref)
 	f.st32(tbl, 0, nw)
 	f.pinned = f.pinned.remove(nw).remove(old).remove(tbl)
@@ -509,7 +522,7 @@ func (f *fn) tableSet(r *wasm.Reader) error {
 		return err
 	}
 	f.materializePendingTraps()
-	if f.gcStructHelpers && f.tableIsGCObjectRef(tableIdx) {
+	if (f.gcStructHelpers && f.tableIsGCObjectRef(tableIdx)) || (f.gcDisableLegacyHandleCast && f.tableIsExternref(tableIdx)) {
 		if f.gcDisableLegacyHandleCast && f.tableIsExternref(tableIdx) {
 			ref := f.materialize(f.popValue())
 			f.pinned = f.pinned.add(ref)

@@ -1254,7 +1254,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		if !localFuncrefsMayEscape {
 			localFuncrefsMayEscape = len(c.tableExports) != 0
 		}
-		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape {
+		if !localFuncrefsMayEscape {
 			for i := range c.memoryDir.exceptionTags() {
 				typeIdx := c.memoryDir.exceptionTags()[i].TypeIndex
 				if uint64(typeIdx) >= uint64(len(c.Types)) || c.Types[typeIdx].Kind != CompositeTypeFunction {
@@ -1272,10 +1272,10 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			}
 		}
 		isV6GC := c.gcV6ABI || opts.GC.Profile.IsV6Profile()
-		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape && !(isV6GC && c.tableCount() == 0) {
+		if !localFuncrefsMayEscape && !(isV6GC && c.tableCount() == 0) {
 			localFuncrefsMayEscape = c.dynamicFuncrefEscape
 		}
-		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape {
+		if !localFuncrefsMayEscape {
 			for i := range c.importFuncSigs {
 				for _, param := range c.importFuncSigs[i].Params {
 					if mayCarryFuncref(param) {
@@ -1294,7 +1294,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				}
 			}
 		}
-		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape {
+		if !localFuncrefsMayEscape {
 			for i := range c.GlobalImports {
 				if mayCarryFuncref(c.GlobalImports[i].Type) {
 					localFuncrefsMayEscape = true
@@ -1302,7 +1302,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				}
 			}
 		}
-		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape {
+		if !localFuncrefsMayEscape {
 			for _, globalIdx := range c.GlobalExports {
 				if globalIdx >= 0 && globalIdx < len(c.Globals) && mayCarryFuncref(c.Globals[globalIdx].Type) {
 					localFuncrefsMayEscape = true
@@ -1310,14 +1310,14 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				}
 			}
 		}
-		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape {
+		if !localFuncrefsMayEscape {
 			for _, fidx := range c.Exports {
 				local := fidx - c.NumImports
 				if local < 0 || local >= len(c.Funcs) {
 					continue
 				}
 				for _, param := range c.Funcs[local].Params {
-					if param == ValAnyRef {
+					if mayCarryFuncref(param) {
 						localFuncrefsMayEscape = true
 						break
 					}
@@ -1358,7 +1358,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				}
 				code, home = uint64(base)+uint64(c.Entry[li]), selfLinMem
 				kind = abi.FuncRefEntryLocalWrapper
-				if goruntime.GOARCH == "arm64" && localFuncrefsMayEscape {
+				if localFuncrefsMayEscape {
 					kind = abi.FuncRefEntryCrossInstanceWrapper
 				}
 				localInternalRegABI := regABIEnabled && funcSigIntRegABI(c.Funcs[li])

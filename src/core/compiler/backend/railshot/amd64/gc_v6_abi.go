@@ -1509,10 +1509,13 @@ func (f *fn) emitV6DirectArrayCopy(dstType, srcType uint32) bool {
 
 	tmp := f.allocReg(maskOf(dstReg) | maskOf(srcReg) | maskOf(dReg) | maskOf(sReg) | maskOf(nReg))
 	lenReg := f.allocReg(maskOf(dstReg) | maskOf(srcReg) | maskOf(dReg) | maskOf(sReg) | maskOf(nReg) | maskOf(tmp))
+	// Dereference both dst and src lengths BEFORE any OOB bounds check so that in
+	// guardMode a null src traps with trapNullReference even when d+n > dstLen.
+	f.a.Load32(lenReg, dstReg, v6types.ArrayLengthOffset)
+	f.a.Load32(tmp, srcReg, v6types.ArrayLengthOffset)
 	// Check d+n <= dstLen.
 	f.a.MovReg64(tmp, dReg)
 	f.a.Add64(tmp, nReg)
-	f.a.Load32(lenReg, dstReg, v6types.ArrayLengthOffset)
 	f.a.Cmp64(tmp, lenReg)
 	f.trapIf(condA, trapBuiltin)
 
@@ -1573,4 +1576,216 @@ func (f *fn) emitV6DirectArrayCopy(dstType, srcType uint32) bool {
 	f.release(nReg)
 	f.stats.peep("gc-v6-array-copy-direct")
 	return true
+}
+
+// emitV6MarkDirtyGlobals sets MutatorCtx.DirtyGlobals = 1 (required for
+// ResetEpoch fast-path soundness whenever a root table/global slot may receive
+// a nursery reference). Clobbers no GPRs (only flags).
+func (f *fn) emitV6MarkDirtyGlobals() {
+	f.a.TestSelf(gcMutatorCtxReg, true)
+	skip := f.a.JccPlaceholder(condE)
+	f.a.StoreImm32Mem(gcMutatorCtxReg, int32(v6gc.CtxOffDirtyGlobals), 1)
+	f.a.PatchRel32(skip, f.a.Len())
+}
+
+// emitV6SATBFlushAllRegs saves all caller-saved GPRs (RAX, RCX, RDX, RSI, RDI,
+// R8..R11) and all 16 128-bit XMM registers (XMM0..XMM15), invokes gcSATBFlush
+// via hcTrampoline (which preserves RBX/RBP/R12..R15 and triggers no GC), and
+// restores all saved registers.
+func (f *fn) emitV6SATBFlushAllRegs() {
+	const frameBytes = 336 // 9*8 (GPRs) + 8 pad + 16*16 (XMM0..15) = 336 (16B aligned)
+	f.a.AluRI(5, RSP, frameBytes, true)
+	f.a.Store64(RSP, 0, RAX)
+	f.a.Store64(RSP, 8, RCX)
+	f.a.Store64(RSP, 16, RDX)
+	f.a.Store64(RSP, 24, RSI)
+	f.a.Store64(RSP, 32, RDI)
+	f.a.Store64(RSP, 40, R8)
+	f.a.Store64(RSP, 48, R9)
+	f.a.Store64(RSP, 56, R10)
+	f.a.Store64(RSP, 64, R11)
+	for x := Reg(0); x < 16; x++ {
+		f.a.MovdquStoreDisp(RSP, int32(80+x*16), x)
+	}
+	f.a.Load64(R8, RBX, -int32(offCustomCtx))
+	f.a.StoreImm32Mem(R8, hcImportIdx, int32(gcStructDispatchBit|43)) // gcSATBFlush = 43
+	f.a.StoreImm32Mem(R8, hcNArgs, 0)
+	f.a.CallMem(R8, hcTrampoline)
+	for x := Reg(0); x < 16; x++ {
+		f.a.MovdquLoadDisp(x, RSP, int32(80+x*16))
+	}
+	f.a.Load64(R11, RSP, 64)
+	f.a.Load64(R10, RSP, 56)
+	f.a.Load64(R9, RSP, 48)
+	f.a.Load64(R8, RSP, 40)
+	f.a.Load64(RDI, RSP, 32)
+	f.a.Load64(RSI, RSP, 24)
+	f.a.Load64(RDX, RSP, 16)
+	f.a.Load64(RCX, RSP, 8)
+	f.a.Load64(RAX, RSP, 0)
+	f.a.AluRI(0, RSP, frameBytes, true)
+}
+
+// emitV6GlobalSetBarrier implements Hard Invariant 6 for global.set and
+// table.set of any/extern/exn on AMD64: sets MutatorCtx.DirtyGlobals = 1 and,
+// if MarkActive != 0, appends oldVal from [cell] to the SATB buffer (flushing
+// via gcSATBFlush if full). Preserves all GPRs and XMMs.
+func (f *fn) emitV6GlobalSetBarrier(cell Reg) {
+	f.a.TestSelf(gcMutatorCtxReg, true)
+	skipAll := f.a.JccPlaceholder(condE)
+	f.a.StoreImm32Mem(gcMutatorCtxReg, int32(v6gc.CtxOffDirtyGlobals), 1)
+	f.a.CmpImm32Mem(gcMutatorCtxReg, int32(v6gc.CtxOffMarkActive), 0)
+	skipSATB := f.a.JccPlaceholder(condE)
+
+	f.a.AluRI(5, RSP, 32, true)
+	f.a.Store64(RSP, 0, RAX)
+	f.a.Store64(RSP, 8, RCX)
+	f.a.Store64(RSP, 16, RDX)
+
+	f.a.Load64(RAX, cell, 0)
+	f.a.TestSelf(RAX, true)
+	skipNull := f.a.JccPlaceholder(condE)
+	// Skip 64-bit host externref tokens / funcref descriptors (upper 32 bits != 0).
+	f.a.MovReg64(RCX, RAX)
+	f.a.ShiftImm(5, RCX, 32, true)
+	f.a.TestSelf(RCX, true)
+	skipHighBits := f.a.JccPlaceholder(condNE)
+	f.a.Load64(RCX, gcMutatorCtxReg, int32(v6gc.CtxOffSATBCur))
+	f.a.Load64(RDX, gcMutatorCtxReg, int32(v6gc.CtxOffSATBEnd))
+	f.a.TestSelf(RCX, true)
+	needFlushZero := f.a.JccPlaceholder(condE)
+	f.a.Cmp64(RCX, RDX)
+	haveSpace := f.a.JccPlaceholder(condB)
+
+	f.a.PatchRel32(needFlushZero, f.a.Len())
+	f.emitV6SATBFlushAllRegs()
+	f.a.Load64(RCX, gcMutatorCtxReg, int32(v6gc.CtxOffSATBCur))
+	f.a.Load64(RDX, gcMutatorCtxReg, int32(v6gc.CtxOffSATBEnd))
+	f.a.TestSelf(RCX, true)
+	skipStillNoBuf := f.a.JccPlaceholder(condE)
+	f.a.Cmp64(RCX, RDX)
+	skipStillFull := f.a.JccPlaceholder(condAE)
+
+	f.a.PatchRel32(haveSpace, f.a.Len())
+	f.a.Store32(RCX, 0, RAX)
+	f.a.AluRI(0, RCX, 4, true)
+	f.a.Store64(gcMutatorCtxReg, int32(v6gc.CtxOffSATBCur), RCX)
+
+	doneSATB := f.a.Len()
+	f.a.PatchRel32(skipNull, doneSATB)
+	f.a.PatchRel32(skipHighBits, doneSATB)
+	f.a.PatchRel32(skipStillNoBuf, doneSATB)
+	f.a.PatchRel32(skipStillFull, doneSATB)
+	f.a.Load64(RDX, RSP, 16)
+	f.a.Load64(RCX, RSP, 8)
+	f.a.Load64(RAX, RSP, 0)
+	f.a.AluRI(0, RSP, 32, true)
+
+	done := f.a.Len()
+	f.a.PatchRel32(skipAll, done)
+	f.a.PatchRel32(skipSATB, done)
+}
+
+// emitV6TableBulkBarrier sets MutatorCtx.DirtyGlobals = 1 and, if MarkActive != 0,
+// logs every non-zero 32-bit ref in the 8-byte-strided table slot range
+// [dstReg, dstReg + countReg*(1 or 8)) to SATB. Preserves all GPRs and XMMs.
+func (f *fn) emitV6TableBulkBarrier(dstReg, countReg Reg, countIsBytes bool) {
+	f.a.TestSelf(gcMutatorCtxReg, true)
+	skipAll := f.a.JccPlaceholder(condE)
+	f.a.StoreImm32Mem(gcMutatorCtxReg, int32(v6gc.CtxOffDirtyGlobals), 1)
+	f.a.CmpImm32Mem(gcMutatorCtxReg, int32(v6gc.CtxOffMarkActive), 0)
+	skipSATB := f.a.JccPlaceholder(condE)
+	f.a.TestSelf(countReg, true)
+	skipEmpty := f.a.JccPlaceholder(condE)
+
+	f.a.AluRI(5, RSP, 48, true)
+	f.a.Store64(RSP, 0, RAX)
+	f.a.Store64(RSP, 8, RCX)
+	f.a.Store64(RSP, 16, RDX)
+	f.a.Store64(RSP, 24, RSI)
+	f.a.Store64(RSP, 32, R8)
+	// Compute R8 = curPtr (dstReg), RDX = endPtr.
+	if countIsBytes {
+		f.a.LeaScaled(RDX, dstReg, countReg, 0, 0)
+	} else {
+		f.a.LeaScaled(RDX, dstReg, countReg, 3, 0)
+	}
+	f.a.MovReg64(R8, dstReg)
+
+	loopHead := f.a.Len()
+	f.a.Load64(RAX, R8, 0)
+	f.a.TestSelf(RAX, true)
+	skipZero := f.a.JccPlaceholder(condE)
+	// Skip 64-bit host externref tokens (upper 32 bits != 0).
+	f.a.MovReg64(RCX, RAX)
+	f.a.ShiftImm(5, RCX, 32, true)
+	f.a.TestSelf(RCX, true)
+	skipHigh := f.a.JccPlaceholder(condNE)
+	f.a.Load64(RCX, gcMutatorCtxReg, int32(v6gc.CtxOffSATBCur))
+	f.a.Load64(RSI, gcMutatorCtxReg, int32(v6gc.CtxOffSATBEnd))
+	f.a.TestSelf(RCX, true)
+	needFlushZero := f.a.JccPlaceholder(condE)
+	f.a.Cmp64(RCX, RSI)
+	haveSpace := f.a.JccPlaceholder(condB)
+
+	f.a.PatchRel32(needFlushZero, f.a.Len())
+	f.emitV6SATBFlushAllRegs()
+	f.a.Load64(RCX, gcMutatorCtxReg, int32(v6gc.CtxOffSATBCur))
+	f.a.Load64(RSI, gcMutatorCtxReg, int32(v6gc.CtxOffSATBEnd))
+	f.a.TestSelf(RCX, true)
+	skipStillNoBuf := f.a.JccPlaceholder(condE)
+	f.a.Cmp64(RCX, RSI)
+	skipStillFull := f.a.JccPlaceholder(condAE)
+
+	f.a.PatchRel32(haveSpace, f.a.Len())
+	f.a.Store32(RCX, 0, RAX)
+	f.a.AluRI(0, RCX, 4, true)
+	f.a.Store64(gcMutatorCtxReg, int32(v6gc.CtxOffSATBCur), RCX)
+
+	nextSlot := f.a.Len()
+	f.a.PatchRel32(skipZero, nextSlot)
+	f.a.PatchRel32(skipHigh, nextSlot)
+	f.a.PatchRel32(skipStillNoBuf, nextSlot)
+	f.a.PatchRel32(skipStillFull, nextSlot)
+	f.a.AluRI(0, R8, 8, true)
+	f.a.Cmp64(R8, RDX)
+	f.a.PatchRel32(f.a.JccPlaceholder(condB), loopHead)
+
+	f.a.Load64(R8, RSP, 32)
+	f.a.Load64(RSI, RSP, 24)
+	f.a.Load64(RDX, RSP, 16)
+	f.a.Load64(RCX, RSP, 8)
+	f.a.Load64(RAX, RSP, 0)
+	f.a.AluRI(0, RSP, 48, true)
+
+	done := f.a.Len()
+	f.a.PatchRel32(skipAll, done)
+	f.a.PatchRel32(skipSATB, done)
+	f.a.PatchRel32(skipEmpty, done)
+}
+
+func v6ValTypeNeedsGlobalBarrier(m *wasm.Module, vt wasm.ValType) bool {
+	if vt.Kind() != wasm.ValRef {
+		return false
+	}
+	ht := vt.Ref().Heap()
+	switch ht.Kind() {
+	case wasm.HeapAbs:
+		a := ht.Abs()
+		return a != wasm.HeapFunc && a != wasm.HeapNoFunc
+	case wasm.HeapTypeIndex:
+		if m != nil {
+			if st, ok := m.TypeSubType(ht.Type().Index); ok && st.Comp.Kind == wasm.CompFunc {
+				return false
+			}
+		}
+		return true
+	case wasm.HeapDefType:
+		if k, ok := ht.DefCompKind(); ok && k == wasm.CompFunc {
+			return false
+		}
+		return true
+	default:
+		return true
+	}
 }

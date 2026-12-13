@@ -432,22 +432,45 @@ func outlineV6NoGCLoopSuffix(m *wasm.Module, fnIdx int, importedFuncs uint32, no
 	}
 
 	// Compute live-in locals (written before cutIdx or param, and used in suffix)
-	// and suffix-only locals (used only in suffix).
+	// and suffix-only locals (used only in suffix). Track both any-write and
+	// depth-0 unconditional write so non-defaultable locals conditionally written
+	// before cutIdx are never read uninitialized at the callsite.
 	var writtenBefore [64]bool
+	var writtenUncond [64]bool
 	for p := 0; p < len(ft.Params); p++ {
 		writtenBefore[p] = true
+		writtenUncond[p] = true
 	}
-	for idx := 0; idx < cutIdx; idx++ {
-		in := insts[idx]
-		if (in.op == 0x21 || in.op == 0x22) && int(in.imm1) < nLocals {
-			writtenBefore[in.imm1] = true
+	{
+		d := 0
+		for idx := 0; idx < cutIdx; idx++ {
+			in := insts[idx]
+			switch in.op {
+			case 0x02, 0x03, 0x04, 0x06, 0x1f:
+				d++
+			case 0x0b:
+				if d > 0 {
+					d--
+				}
+			case 0x21, 0x22:
+				if int(in.imm1) < nLocals {
+					writtenBefore[in.imm1] = true
+					if d == 0 {
+						writtenUncond[in.imm1] = true
+					}
+				}
+			}
 		}
 	}
 	var usedInSuffix [64]bool
+	var writtenInSuffix [64]bool
 	for idx := cutIdx; idx < endIdx; idx++ {
 		in := insts[idx]
 		if (in.op == 0x20 || in.op == 0x21 || in.op == 0x22) && int(in.imm1) < nLocals {
 			usedInSuffix[in.imm1] = true
+			if in.op == 0x21 || in.op == 0x22 {
+				writtenInSuffix[in.imm1] = true
+			}
 		}
 	}
 
@@ -512,15 +535,20 @@ func outlineV6NoGCLoopSuffix(m *wasm.Module, fnIdx int, importedFuncs uint32, no
 		}
 		vt := localTypes[x]
 		if writtenBefore[x] {
+			// A non-defaultable (non-null ref) local that was only conditionally
+			// written before cutIdx cannot be unconditionally local.get'd at the callsite.
+			if !writtenUncond[x] && vt.Kind() == wasm.ValRef && !vt.Ref().Nullable() {
+				return false
+			}
 			if vt.Kind() == wasm.ValNum && (vt.Num() == wasm.NumF32 || vt.Num() == wasm.NumF64) {
 				fpParams++
 			} else {
 				gpParams++
 			}
-			// If a nullable ref local is provably non-null at cutIdx, pass it as
-			// non-null ref to the helper (caller emits a single ref.as_non_null)
-			// so RailIR-GC knows it is non-null throughout the helper!
-			if nonNullAtCut[x] && vt.Kind() == wasm.ValRef && vt.Ref().Nullable() && !vt.Ref().Exact() {
+			// If a nullable ref local is provably non-null at cutIdx AND never
+			// written in the suffix, pass it as non-null ref to the helper (caller
+			// emits a single ref.as_non_null) so RailIR-GC knows it is non-null.
+			if nonNullAtCut[x] && !writtenInSuffix[x] && vt.Kind() == wasm.ValRef && vt.Ref().Nullable() && !vt.Ref().Exact() {
 				vt = wasm.RefVal(wasm.Ref(false, vt.Ref().Heap(), false))
 				liveInPromotedNN[len(liveIn)] = true
 			}

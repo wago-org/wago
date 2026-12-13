@@ -306,7 +306,7 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 				}
 			}
 			if !recInlined && len(fn.BodyBytes) <= 96 {
-				if f2, ok := inlineSelfRecursiveOneLevel(ft, fn, importedFuncs+uint32(i), insts); ok {
+				if f2, ok := inlineSelfRecursiveOneLevel(m, ft, fn, importedFuncs+uint32(i), insts); ok {
 					fn = f2
 					changed = true
 					recInlined = true
@@ -319,7 +319,7 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 				}
 			}
 			if !recInlined && len(ft.Params) == 1 {
-				if f2, ok := inlineRecursiveLeafFunc(ft, fn, importedFuncs+uint32(i), insts); ok {
+				if f2, ok := inlineRecursiveLeafFunc(m, ft, fn, importedFuncs+uint32(i), insts); ok {
 					fn = f2
 					changed = true
 					recInlined = true
@@ -853,7 +853,7 @@ func scalarReplaceFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, insts []
 					continue
 				}
 				op := insts[j].op
-				if op <= 0x10 || (jr.kind == srFieldGet && jr.cand == rw.cand) {
+				if op <= 0x15 || op == 0xd5 || op == 0xd6 || (op == 0xfb && (insts[j].sub == 24 || insts[j].sub == 25)) || (jr.kind == srFieldGet && jr.cand == rw.cand) {
 					break
 				}
 			}
@@ -1228,12 +1228,19 @@ func invertI32Cmp(op byte) (byte, bool) {
 //
 // Eliminates ~50% of all recursive calls in divide-and-conquer / tree functions
 // (e.g. BinaryTrees make_tree & check_tree, list traversals).
-func inlineRecursiveLeafFunc(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []srInst) (wasm.Func, bool) {
+func inlineRecursiveLeafFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []srInst) (wasm.Func, bool) {
 	if len(ft.Params) != 1 || len(ft.Results) != 1 || len(fn.BodyBytes) > 160 || len(fn.BodyBytes) < 10 || len(insts) < 8 {
 		return fn, false
 	}
-	paramType := ft.Params[0]
-	resultType := ft.Results[0]
+	ownerTypeIdx := uint32(0)
+	if selfIdx >= uint32(m.ImportedFuncCount()) {
+		li := int(selfIdx) - m.ImportedFuncCount()
+		if li >= 0 && li < len(m.FuncTypes) {
+			ownerTypeIdx = m.FuncTypes[li].Index
+		}
+	}
+	paramType := resolveRecValType(m, ownerTypeIdx, ft.Params[0])
+	resultType := resolveRecValType(m, ownerTypeIdx, ft.Results[0])
 	// Match prologue leaf guard:
 	//   [0] local.get 0
 	//   [1] i32.eqz (0x45) OR ref.is_null (0xd1)
@@ -1297,24 +1304,76 @@ func inlineRecursiveLeafFunc(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, in
 		type sub1Span struct{ start, end int }
 		var sub1Spans []sub1Span
 		teeMutated := false
-		for j := ifEnd + 1; j < len(insts); j++ {
-			if insts[j].op == 0x10 && insts[j].imm1 == selfIdx {
-				if !teeMutated && j >= ifEnd+4 &&
-					insts[j-3].op == 0x20 && insts[j-3].imm1 == 0 &&
-					insts[j-2].op == 0x41 && len(fn.BodyBytes[insts[j-2].start:insts[j-2].end]) == 2 && fn.BodyBytes[insts[j-2].start+1] == 1 &&
-					insts[j-1].op == 0x6b { // i32.sub
-					sub1Spans = append(sub1Spans, sub1Span{j - 3, j})
-				} else if !teeMutated && j >= ifEnd+5 &&
-					insts[j-4].op == 0x20 && insts[j-4].imm1 == 0 &&
-					insts[j-3].op == 0x41 && len(fn.BodyBytes[insts[j-3].start:insts[j-3].end]) == 2 && fn.BodyBytes[insts[j-3].start+1] == 1 &&
-					insts[j-2].op == 0x6b &&
-					insts[j-1].op == 0x22 && insts[j-1].imm1 == 0 { // i32.sub; local.tee 0
-					sub1Spans = append(sub1Spans, sub1Span{j - 4, j})
-					teeMutated = true
-				} else if teeMutated && j >= ifEnd+2 &&
-					insts[j-1].op == 0x20 && insts[j-1].imm1 == 0 { // local.get 0 (already decremented by local.tee 0)
-					sub1Spans = append(sub1Spans, sub1Span{j - 1, j})
-				} else {
+		ctrlDepth := 0
+		for j := ifEnd + 1; j < len(insts)-1; j++ {
+			ins := insts[j]
+			switch ins.op {
+			case 0x02, 0x03, 0x04, 0x06, 0x1f:
+				ctrlDepth++
+			case 0x0b:
+				if ctrlDepth > 0 {
+					ctrlDepth--
+				}
+			case 0x0c, 0x0d, 0xd5, 0xd6:
+				// Branch targeting outer function label would hit the new `if (p==1/2)` block.
+				if int(ins.imm1) >= ctrlDepth {
+					allSub1 = false
+				}
+			case 0x0e: // br_table: conservatively decline
+				allSub1 = false
+			case 0xfb:
+				if ins.sub == 24 || ins.sub == 25 {
+					allSub1 = false
+				}
+			case 0x21: // local.set 0 mutates param 0
+				if ins.imm1 == 0 {
+					allSub1 = false
+				}
+			case 0x22: // local.tee 0 only allowed as part of a recognized sub1Span
+				if ins.imm1 == 0 {
+					isSpanTee := j+1 < len(insts) && insts[j+1].op == 0x10 && insts[j+1].imm1 == selfIdx
+					if !isSpanTee {
+						allSub1 = false
+					}
+				}
+			case 0x10:
+				if ins.imm1 == selfIdx {
+					if !teeMutated && j >= ifEnd+4 &&
+						insts[j-3].op == 0x20 && insts[j-3].imm1 == 0 &&
+						insts[j-2].op == 0x41 && len(fn.BodyBytes[insts[j-2].start:insts[j-2].end]) == 2 && fn.BodyBytes[insts[j-2].start+1] == 1 &&
+						insts[j-1].op == 0x6b { // i32.sub
+						sub1Spans = append(sub1Spans, sub1Span{j - 3, j})
+					} else if !teeMutated && j >= ifEnd+5 &&
+						insts[j-4].op == 0x20 && insts[j-4].imm1 == 0 &&
+						insts[j-3].op == 0x41 && len(fn.BodyBytes[insts[j-3].start:insts[j-3].end]) == 2 && fn.BodyBytes[insts[j-3].start+1] == 1 &&
+						insts[j-2].op == 0x6b &&
+						insts[j-1].op == 0x22 && insts[j-1].imm1 == 0 { // i32.sub; local.tee 0
+						sub1Spans = append(sub1Spans, sub1Span{j - 4, j})
+						teeMutated = true
+					} else if teeMutated && j >= ifEnd+2 &&
+						insts[j-1].op == 0x20 && insts[j-1].imm1 == 0 { // local.get 0 (already decremented by local.tee 0)
+						sub1Spans = append(sub1Spans, sub1Span{j - 1, j})
+					} else {
+						allSub1 = false
+					}
+				}
+			}
+			if !allSub1 {
+				break
+			}
+		}
+		if allSub1 && teeMutated {
+			// If local.tee 0 was stripped by sub1Spans, any read of local 0 outside
+			// sub1Spans after the tee would read the un-decremented value.
+			spanIdx := 0
+			for j := ifEnd + 1; j < len(insts)-1; j++ {
+				if spanIdx < len(sub1Spans) && j >= sub1Spans[spanIdx].start && j <= sub1Spans[spanIdx].end {
+					if j == sub1Spans[spanIdx].end {
+						spanIdx++
+					}
+					continue
+				}
+				if insts[j].op == 0x20 && insts[j].imm1 == 0 {
 					allSub1 = false
 					break
 				}
@@ -1948,6 +2007,10 @@ func tailRecToLoopFunc(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []
 				// Branches targeting the function's outer label would hit the new loop header.
 				return fn, false
 			}
+		case 0xfb:
+			if ins.sub == 24 || ins.sub == 25 { // br_on_cast / br_on_cast_fail
+				return fn, false
+			}
 		case 0x10: // call
 			if ins.imm1 == selfIdx {
 				if i+1 < len(insts) && insts[i+1].op == 0x0f {
@@ -2057,7 +2120,14 @@ func treeSumToLoopFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, selfIdx 
 	if len(ft.Params) != 1 || len(ft.Results) != 1 || ft.Results[0] != wasm.I32 || len(fn.Locals.Runs) != 0 {
 		return fn, false
 	}
-	paramType := ft.Params[0]
+	ownerTypeIdx := uint32(0)
+	if selfIdx >= uint32(m.ImportedFuncCount()) {
+		li := int(selfIdx) - m.ImportedFuncCount()
+		if li >= 0 && li < len(m.FuncTypes) {
+			ownerTypeIdx = m.FuncTypes[li].Index
+		}
+	}
+	paramType := resolveRecValType(m, ownerTypeIdx, ft.Params[0])
 	if paramType.Kind() != wasm.ValRef || !paramType.Ref().Nullable() {
 		return fn, false
 	}
@@ -2257,14 +2327,21 @@ func isNativeFastPathRecursive(ft *wasm.CompType, insts []srInst) bool {
 	return false
 }
 
-func inlineSelfRecursiveOneLevel(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []srInst) (wasm.Func, bool) {
+func inlineSelfRecursiveOneLevel(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []srInst) (wasm.Func, bool) {
 	if len(ft.Params) < 1 || len(ft.Params) > 2 || len(ft.Results) != 1 || len(fn.BodyBytes) > 96 || len(insts) < 6 {
 		return fn, false
+	}
+	ownerTypeIdx := uint32(0)
+	if selfIdx >= uint32(m.ImportedFuncCount()) {
+		li := int(selfIdx) - m.ImportedFuncCount()
+		if li >= 0 && li < len(m.FuncTypes) {
+			ownerTypeIdx = m.FuncTypes[li].Index
+		}
 	}
 	var cloneLocalTypes []wasm.ValType
 	var nonNullLocalMask uint64
 	for p, pt := range ft.Params {
-		dt, wasNonNull, ok := toDefaultableSRValType(pt)
+		dt, wasNonNull, ok := toDefaultableSRValType(resolveRecValType(m, ownerTypeIdx, pt))
 		if !ok {
 			return fn, false
 		}
@@ -2273,7 +2350,7 @@ func inlineSelfRecursiveOneLevel(ft *wasm.CompType, fn wasm.Func, selfIdx uint32
 		}
 		cloneLocalTypes = append(cloneLocalTypes, dt)
 	}
-	resCloneType, resWasNonNull, ok := toDefaultableSRValType(ft.Results[0])
+	resCloneType, resWasNonNull, ok := toDefaultableSRValType(resolveRecValType(m, ownerTypeIdx, ft.Results[0]))
 	if !ok {
 		return fn, false
 	}
@@ -2514,11 +2591,15 @@ func inlineDirectLeafCallsFunc(m *wasm.Module, callerFT *wasm.CompType, fn wasm.
 			continue
 		}
 		base := nextLocal
+		calleeOwnerTypeIdx := uint32(0)
+		if calleeLocalIdx >= 0 && calleeLocalIdx < len(m.FuncTypes) {
+			calleeOwnerTypeIdx = m.FuncTypes[calleeLocalIdx].Index
+		}
 		var nnMask uint64
 		for pIdx, pt := range calleeFT.Params {
-			locType := pt
-			if pt.Kind() == wasm.ValRef && !pt.Ref().Nullable() {
-				locType = wasm.RefVal(wasm.Ref(true, pt.Ref().Heap(), pt.Ref().Exact()))
+			locType := resolveRecValType(m, calleeOwnerTypeIdx, pt)
+			if locType.Kind() == wasm.ValRef && !locType.Ref().Nullable() {
+				locType = wasm.RefVal(wasm.Ref(true, locType.Ref().Heap(), locType.Ref().Exact()))
 				if pIdx < 64 {
 					nnMask |= 1 << uint(pIdx)
 				}

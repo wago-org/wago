@@ -4986,6 +4986,9 @@ func (in *Instance) marshalPublicReferenceArgs(subject string, values []uint64, 
 					if err != nil {
 						return fmt.Errorf("%s: invalid anyref token for argument %d: %w", subject, i, err)
 					}
+					if public := in.existingPublicGCState(); public != nil {
+						public.argumentRoots().setLastArgSlot(uint32(slot))
+					}
 					bits = uint64(internal)
 				}
 			} else if bits != 0 {

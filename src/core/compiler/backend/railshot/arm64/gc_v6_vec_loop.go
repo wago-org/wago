@@ -629,7 +629,8 @@ func (f *fn) matchV6FIR3Body(body []v6MiniInst, idxLoc, limLoc int, limSub int32
 	}
 	accLoc := int(body[0].imm1)
 	arrLoc := int(body[1].imm1)
-	if accLoc == arrLoc || accLoc == idxLoc || accLoc == limLoc || arrLoc == idxLoc || arrLoc == limLoc {
+	if accLoc == arrLoc || accLoc == idxLoc || accLoc == limLoc || arrLoc == idxLoc || arrLoc == limLoc ||
+		(firTmp >= 0 && (firTmp == accLoc || firTmp == limLoc || firTmp == arrLoc || firTmp == idxLoc)) {
 		return zero, false
 	}
 	return v6VecLoopPlan{
@@ -2080,13 +2081,14 @@ func (f *fn) emitV6VecConsBuild4xPrefix(p v6VecLoopPlan) {
 	skip[ns] = f.a.Cbz32(hdr)
 	ns++
 	// rem = lim - idx (if <=) or lim - idx - 1 (if <); must have rem >= 4 so 1..4 tail stays for scalar loop.
-	f.a.Sub32(chunks, lim, idx)
+	// Use 64-bit sign-extended diff so lim - idx cannot wrap in 32-bit signed arithmetic.
+	f.a.Sxtw(chunks, lim)
+	f.a.Sxtw(X16, idx)
+	f.a.Sub64(chunks, chunks, X16)
 	if !p.limitIncl {
-		f.a.SubsImm32(chunks, chunks, 1)
-		skip[ns] = f.a.Bcond(condL)
-		ns++
+		f.a.SubImm64(chunks, chunks, 1)
 	}
-	f.a.CmpImm32(chunks, 4)
+	f.a.CmpImm64(chunks, 4)
 	skip[ns] = f.a.Bcond(condL)
 	ns++
 	// Load nursery AllocPtr & AllocLimit; verify at least 64 bytes available.
@@ -2096,7 +2098,7 @@ func (f *fn) emitV6VecConsBuild4xPrefix(p v6VecLoopPlan) {
 	skip[ns] = f.a.Bcond(condA)
 	ns++
 
-	f.a.LsrImm32(chunks, chunks, 2)
+	f.a.LsrImm(chunks, chunks, 2, false)
 	// Compute initial WasmRef = (ptr - CAGE_BASE) >> 2 ONCE!
 	f.a.Sub64(ref, ptr, gcCageBaseReg)
 	f.a.LsrImm(ref, ref, 2, false)

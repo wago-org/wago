@@ -214,9 +214,13 @@ func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 		}
 	}
 	var countedHelperState [64]int8 // 0=unchecked, 1=depth1 counted, 2=depth2 counted, -1=not
-	isCountedHelper := func(li int) int {
+	isCountedHelper := func(li int) (int, int) {
 		if li < 0 || li >= len(m.Code) || li >= len(countedHelperState) {
-			return 0
+			return 0, 0
+		}
+		ft, ok := m.LocalFuncType(li)
+		if !ok {
+			return 0, 0
 		}
 		if countedHelperState[li] == 0 {
 			countedHelperState[li] = -1 // break any mutual recursion
@@ -229,9 +233,9 @@ func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 			}
 		}
 		if countedHelperState[li] > 0 {
-			return int(countedHelperState[li])
+			return int(countedHelperState[li]), len(ft.Params)
 		}
-		return 0
+		return 0, 0
 	}
 	out := make([]uint8, len(m.Code))
 	for i := range m.Exports {
@@ -324,6 +328,18 @@ func fastReadI32(body []byte, i int) (int32, int, bool) {
 	return 0, i, false
 }
 
+// fastSkipHeapType skips an encoded Wasm heaptype immediate, including
+// custom-descriptors exact heap types (0x62 <typeidx>).
+func fastSkipHeapType(body []byte, pos int) (int, bool) {
+	if pos >= len(body) {
+		return pos, false
+	}
+	if body[pos] == 0x62 {
+		return fastSkipLEB(body, pos+1)
+	}
+	return fastSkipLEB(body, pos)
+}
+
 func wasmBodyIsLoopCallFree(body []byte) bool {
 	if len(body) == 0 || len(body) > 512 {
 		return false
@@ -342,8 +358,12 @@ func wasmBodyIsLoopCallFree(body []byte) bool {
 			0x40,             // memory.grow
 			0xFC, 0xFD, 0xFE: // misc/simd/threads
 			return false
-		case 0x02, 0x04, 0x0C, 0x0D, 0x20, 0x21, 0x22, 0x23, 0x24, 0x3F, 0x41, 0x42, 0xD0, 0xD2:
+		case 0x02, 0x04, 0x0C, 0x0D, 0x20, 0x21, 0x22, 0x23, 0x24, 0x3F, 0x41, 0x42, 0xD2:
 			if i, ok = fastSkipLEB(body, i); !ok {
+				return false
+			}
+		case 0xD0: // ref.null <heaptype>
+			if i, ok = fastSkipHeapType(body, i); !ok {
 				return false
 			}
 		case 0x0E: // br_table
@@ -374,8 +394,12 @@ func wasmBodyIsLoopCallFree(body []byte) bool {
 				return false
 			}
 			switch sub {
-			case 0, 1, 6, 7, 11, 12, 13, 14, 16, 20, 21, 22, 23:
+			case 0, 1, 6, 7, 11, 12, 13, 14, 16:
 				if i, ok = fastSkipLEB(body, i); !ok {
+					return false
+				}
+			case 20, 21, 22, 23: // ref.test / ref.cast <heaptype>
+				if i, ok = fastSkipHeapType(body, i); !ok {
 					return false
 				}
 			case 2, 3, 4, 5, 8, 9, 10, 17, 18, 19:
@@ -391,10 +415,10 @@ func wasmBodyIsLoopCallFree(body []byte) bool {
 				if i, ok = fastSkipLEB(body, i); !ok {
 					return false
 				}
-				if i, ok = fastSkipLEB(body, i); !ok {
+				if i, ok = fastSkipHeapType(body, i); !ok {
 					return false
 				}
-				if i, ok = fastSkipLEB(body, i); !ok {
+				if i, ok = fastSkipHeapType(body, i); !ok {
 					return false
 				}
 			default:
@@ -420,7 +444,7 @@ func wasmBodyIsLoopCallFree(body []byte) bool {
 	return true
 }
 
-func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree func(int) bool, isTypeLoopFree func(uint32) bool, isCountedHelper func(int) int) uint8 {
+func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree func(int) bool, isTypeLoopFree func(uint32) bool, isCountedHelper func(int) (int, int)) uint8 {
 	if len(body) == 0 {
 		return 0
 	}
@@ -448,6 +472,7 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 		topExitIdx    int
 		topExitOK     bool
 		topExitConst  bool
+		writtenMask   uint64 // locals overwritten by non-inc/non-dec writes inside this loop
 	}
 	var loops [3]loopTrack
 	nLoops := 0
@@ -477,10 +502,15 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 			if isLoopFree != nil && isLoopFree(tli) {
 				// loop-free call-free helper: allowed anywhere
 			} else if nLoops == 0 && isCountedHelper != nil {
-				hd := isCountedHelper(tli)
-				arg0OK := w3 == (0x20<<24) || w2 == (0x20<<24) ||
-					((w3>>24) == 0x41 && (w3&0x00FFFFFF) <= 128) ||
-					((w2>>24) == 0x41 && (w2&0x00FFFFFF) <= 128)
+				hd, arity := isCountedHelper(tli)
+				isSmallBoundVal := func(w uint32) bool {
+					return w == (0x20<<24) || ((w>>24) == 0x41 && (w&0x00C00000) == 0 && (w&0x00FFFFFF) <= 128)
+				}
+				isSinglePush := func(w uint32) bool {
+					return (w>>24) == 0x20 || (w>>24) == 0x41
+				}
+				arg0OK := (arity == 1 && isSmallBoundVal(w3)) ||
+					(arity == 2 && isSmallBoundVal(w2) && isSinglePush(w3))
 				if hd == 0 || !arg0OK {
 					return 0
 				}
@@ -504,10 +534,10 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 			if isTypeLoopFree == nil || !isTypeLoopFree(typeIdx) {
 				return 0
 			}
-			if hasGCTable {
-				hasParkingGC = true
-				hasAnyGC = true
-			}
+			// A funcref call_indirect target can allocate or touch GC heap even when
+			// the module has no GC-object tables, so treat it like call/call_ref.
+			hasParkingGC = true
+			hasAnyGC = true
 			winImm = typeIdx
 		case 0x14: // call_ref: bounded if every function of this type in the module is loop-free & call-free
 			var typeIdx uint32
@@ -573,7 +603,7 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 			case 15, 27, 28, 29, 30: // array.len, extern.convert_any, ref.i31, i31.get_s/u
 			case 20, 21, 22, 23: // ref.test / ref.test_null / ref.cast / ref.cast_null
 				hasParkingGC = true
-				if i, ok = fastSkipLEB(body, i); !ok {
+				if i, ok = fastSkipHeapType(body, i); !ok {
 					return 0
 				}
 			case 17, 18, 26: // array.copy, array.fill, any.convert_extern
@@ -600,10 +630,10 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 				if lbl, i, ok = fastReadU32(body, i); !ok {
 					return 0
 				}
-				if i, ok = fastSkipLEB(body, i); !ok {
+				if i, ok = fastSkipHeapType(body, i); !ok {
 					return 0
 				}
-				if i, ok = fastSkipLEB(body, i); !ok {
+				if i, ok = fastSkipHeapType(body, i); !ok {
 					return 0
 				}
 				for k := 0; k < nLoops; k++ {
@@ -695,9 +725,9 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 				lt := loops[nLoops-1]
 				nLoops--
 				upOK := !lt.backedgeDec && lt.branchInLoop == 1 && lt.backedgeOK && lt.incCount == 1 && lt.incLocal == lt.backedgeIdx &&
-					lt.backedgeIdx > 0 && lt.backedgeIdx < 64 && negInitMask&(1<<lt.backedgeIdx) == 0
+					lt.backedgeIdx > 0 && lt.backedgeIdx < 64 && negInitMask&(1<<lt.backedgeIdx) == 0 && lt.writtenMask&(1<<lt.backedgeIdx) == 0
 				downOK := lt.backedgeDec && lt.branchInLoop == 1 && lt.backedgeOK && lt.decCount == 1 && lt.decLocal == lt.backedgeIdx &&
-					lt.backedgeIdx > 0 && lt.backedgeIdx < 64 && boundedLocalMask&(1<<lt.backedgeIdx) != 0
+					lt.backedgeIdx > 0 && lt.backedgeIdx < 64 && boundedLocalMask&(1<<lt.backedgeIdx) != 0 && lt.writtenMask&(1<<lt.backedgeIdx) == 0
 				if upOK || downOK {
 					countedLoopCount++
 					if nLoops > 0 && !lt.constBound {
@@ -759,11 +789,11 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 					w2Const := (w2>>24) == 0x41 && (w2&0x00800000) == 0 && (w2&0x00FFFFFF) <= 4096
 					w1Bound := ((w1>>24) == 0x20 && (w1&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w1&0x00FFFFFF)) != 0) || w1Const
 					w2Bound := ((w2>>24) == 0x20 && (w2&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w2&0x00FFFFFF)) != 0) || w2Const
-					if ((w1>>24) == 0x20 || (w1>>24) == 0x22) && w2Bound && (cmpOp == 0x4e || cmpOp == 0x4f || cmpOp == 0x4a || cmpOp == 0x46) {
+					if ((w1>>24) == 0x20 || (w1>>24) == 0x22) && w2Bound && (cmpOp == 0x4e || cmpOp == 0x4f || cmpOp == 0x4a) {
 						lt.topExitIdx = int(w1 & 0x00FFFFFF)
 						lt.topExitOK = true
 						lt.topExitConst = w2Const && (w2&0x00FFFFFF) <= 32
-					} else if w1Bound && ((w2>>24) == 0x20 || (w2>>24) == 0x22) && (cmpOp == 0x4c || cmpOp == 0x4d || cmpOp == 0x48 || cmpOp == 0x46) {
+					} else if w1Bound && ((w2>>24) == 0x20 || (w2>>24) == 0x22) && (cmpOp == 0x4c || cmpOp == 0x4d || cmpOp == 0x48) {
 						lt.topExitIdx = int(w2 & 0x00FFFFFF)
 						lt.topExitOK = true
 						lt.topExitConst = w1Const && (w1&0x00FFFFFF) <= 32
@@ -806,7 +836,7 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 				inInnerDec := false
 				if nLoops > 0 {
 					lt := &loops[nLoops-1]
-					stepOK := (w2>>24) == 0x41 && (w2&0x00800000) == 0 && (w2&0x00FFFFFF) >= 1
+					stepOK := (w2>>24) == 0x41 && (w2&0x00C00000) == 0 && (w2&0x00FFFFFF) >= 1
 					atLoopLevel := lt.relDepth == 1 || (lt.relDepth == 2 && lt.topGuardOK)
 					if atLoopLevel && w1 == (0x20<<24|imm) && stepOK && (w3>>24) == 0x6a {
 						lt.incLocal = int(imm)
@@ -823,11 +853,13 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 						// Record tmp = src + K for subsequent `src = tmp`
 						lt.aliasTmp = int(imm)
 						lt.aliasSrc = int(w1 & 0x00FFFFFF)
+						lt.writtenMask |= 1 << imm
 					} else if atLoopLevel && w1 == (0x20<<24|imm) && stepOK && (w3>>24) == 0x6b {
 						lt.decLocal = int(imm)
 						lt.decCount++
 						inInnerDec = true
 					} else {
+						lt.writtenMask |= 1 << imm
 						if int(imm) == lt.aliasTmp || int(imm) == lt.aliasSrc {
 							lt.aliasTmp = -1
 							lt.aliasSrc = -1
@@ -842,6 +874,7 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 						}
 					}
 					for k := 0; k < nLoops-1; k++ {
+						loops[k].writtenMask |= 1 << imm
 						if int(imm) == loops[k].incLocal {
 							loops[k].incCount += 2
 						}
@@ -851,23 +884,24 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 					}
 				}
 				if !inInnerInc && !inInnerDec {
-					if (w3>>24) != 0x41 || (w3&0x00800000) != 0 {
-						negInitMask |= 1 << imm
-					} else {
+					// Only mark init safe when constant is in [0, 4096] (no 0x00C00000 flags).
+					if nLoops == 0 && (w3>>24) == 0x41 && (w3&0x00C00000) == 0 {
 						negInitMask &^= 1 << imm
+					} else {
+						negInitMask |= 1 << imm
 					}
 				}
 				// Track locals bounded by <= max(param0, 4096) for loop bounds.
 				isBoundedVal := false
 				if nLoops == 0 {
-					if (w3>>24) == 0x41 && (w3&0x00800000) == 0 && (w3&0x00FFFFFF) <= 4096 {
+					if (w3>>24) == 0x41 && (w3&0x00C00000) == 0 && (w3&0x00FFFFFF) <= 4096 {
 						isBoundedVal = true
 					} else if (w3>>24) == 0x20 && (w3&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w3&0x00FFFFFF)) != 0 {
 						isBoundedVal = true
-					} else if ((w3>>24) == 0x6b || (w3>>24) == 0x75 || (w3>>24) == 0x76 || (w3>>24) == 0x6d || (w3>>24) == 0x6e) &&
+					} else if ((w3>>24) == 0x75 || (w3>>24) == 0x76 || (w3>>24) == 0x6d || (w3>>24) == 0x6e) &&
 						(w1>>24) == 0x20 && (w1&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w1&0x00FFFFFF)) != 0 &&
-						(w2>>24) == 0x41 && (w2&0x00800000) == 0 && (w2&0x00FFFFFF) >= 1 {
-						// boundedLocal - K, boundedLocal >> K, boundedLocal / K
+						(w2>>24) == 0x41 && (w2&0x00C00000) == 0 && (w2&0x00FFFFFF) >= 1 {
+						// boundedLocal >> K, boundedLocal / K (never underflows below 0)
 						isBoundedVal = true
 					}
 				}
@@ -907,7 +941,7 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 				b := body[i]
 				i++
 				if b == 0x63 || b == 0x64 {
-					if i, ok = fastSkipLEB(body, i); !ok {
+					if i, ok = fastSkipHeapType(body, i); !ok {
 						return 0
 					}
 				}
@@ -919,13 +953,17 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 			}
 			if v < 0 {
 				winImm = 0x00800000
-			} else if v > 0x007FFFFF {
-				winImm = 0x007FFFFF
+			} else if v > 4096 {
+				winImm = 0x00400000
 			} else {
 				winImm = uint32(v)
 			}
-		case 0x42, 0xD0, 0xD2: // i64.const, ref.null, ref.func
+		case 0x42, 0xD2: // i64.const, ref.func
 			if i, ok = fastSkipLEB(body, i); !ok {
+				return 0
+			}
+		case 0xD0: // ref.null <heaptype>
+			if i, ok = fastSkipHeapType(body, i); !ok {
 				return 0
 			}
 		case 0x43: // f32.const
@@ -958,6 +996,9 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 		w3 = (uint32(op) << 24) | (winImm & 0x00FFFFFF)
 	}
 	if loopCount == 0 {
+		if maxNest >= 2 {
+			return 7
+		}
 		if hasParkingGC {
 			return 4
 		}

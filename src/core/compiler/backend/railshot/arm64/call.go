@@ -3180,7 +3180,7 @@ func (f *fn) moduleHasOnlyLocalFuncRefs() bool {
 // with a regABI signature is guaranteed to use FuncRefEntryInternal (matching
 // instantiate.go's !localFuncrefsMayEscape && eager compile invariant).
 func (f *fn) moduleFuncrefsStrictlyInternal() bool {
-	if f.sc == nil || f.sc.lazyCompile || f.gcStructHelpers || f.gcArrayHelpers || f.moduleEH || !f.moduleHasOnlyLocalFuncRefs() {
+	if f.sc == nil || f.sc.lazyCompile || !f.gcDisableLegacyHandleCast || len(f.m.Tables) != 0 || f.gcStructHelpers || f.gcArrayHelpers || f.moduleEH || !f.moduleHasOnlyLocalFuncRefs() {
 		return false
 	}
 	for _, exp := range f.m.Exports {
@@ -3331,6 +3331,10 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		kind := f.descriptorEntryKind(home, maskOf(ref, code, home))
 		f.cmpImm(kind, uint32(abi.FuncRefInternalTagValue), true)
 		wrapper := f.a.Bcond(condNE)
+		// Defense in depth: verify the internal descriptor's home matches this instance.
+		f.a.AndImm64(X16, home, ^uint64(abi.FuncRefHomeTagMask))
+		f.cmpRR(X16, linMemReg, true)
+		wrapperForeign := f.a.Bcond(condNE)
 		f.pinned = f.pinned.remove(ref).remove(home)
 		f.release(ref)
 		f.release(home)
@@ -3365,6 +3369,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		done := f.a.Branch()
 
 		f.patchBranch19(wrapper, f.a.Len())
+		f.patchBranch19(wrapperForeign, f.a.Len())
 		f.locals = savedLocals
 		f.setDepthTypesWithGCRoots(types, gcRoots)
 		targetContext := f.allocReg(maskOf(ref, code, home, kind))

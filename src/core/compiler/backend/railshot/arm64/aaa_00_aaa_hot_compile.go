@@ -2820,7 +2820,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		gpPool = withoutReg(gpPool, ehReg)
 		f.reserved = f.reserved.add(ehReg)
 	}
-	if f.gcStructHelpers || f.gcArrayHelpers {
+	if f.gcStructHelpers || f.gcArrayHelpers || f.gcDisableLegacyHandleCast {
 		// Hard Invariant 1 (X18/X27/X28 untouched) & Section 4.1 pinned GC regs:
 		// X19 = CAGE_BASE, X20 = MUTATOR_CTX. Also remove X15 from gpPool so
 		// v6 decoded-struct-base caching stays free without aborting later pins (X8/X7/X6).
@@ -3263,11 +3263,13 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	if buildfeatures.SIMD != 0 && (hints.hasVectorConstCandidates()) {
 		f.preloadV128Consts(c.BodyBytes)
 	}
-	if (f.gcStructHelpers || f.gcArrayHelpers) && f.gcDisableLegacyHandleCast {
+	if f.gcDisableLegacyHandleCast {
 		// Load pinned v6 GC registers (X20 = MUTATOR_CTX, X19 = CAGE_BASE) once
 		// at function entry; hostCallStub preserves X19/X20 across parked calls.
 		f.emitLoadV6GCRegs()
-		f.tryEmitV6TMCMergeFastPath(c, funcIdx, ft, -1)
+		if f.gcStructHelpers || f.gcArrayHelpers {
+			f.tryEmitV6TMCMergeFastPath(c, funcIdx, ft, -1)
+		}
 	}
 	if err := f.runBody(c); err != nil {
 		return nil, nil, 0, err
@@ -3911,7 +3913,7 @@ func (f *fn) emitHostAdapter(np, rN int) int {
 		f.loadMemoryCache()
 	}
 	f.deriveModuleGlobals() // offset-0 entry: cells → module-pinned registers
-	if (f.gcStructHelpers || f.gcArrayHelpers) && f.gcDisableLegacyHandleCast {
+	if f.gcDisableLegacyHandleCast {
 		// Load pinned v6 GC registers (X20 = MUTATOR_CTX, X19 = CAGE_BASE) once
 		// at the Go→Wasm adapter entry; internal calls and hostCallStub preserve X19/X20.
 		f.emitLoadV6GCRegs()

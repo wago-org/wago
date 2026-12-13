@@ -160,6 +160,19 @@ func (r *gcNativeFrameRoots) rangeChain(fn func(gc.RootSlot) bool, sink gc.RootR
 						callerFrameBias = 0
 						goto lookupCallsite
 					}
+					if owner != nil && owner.refStore != nil && owner.refStore.ownsGCCollector(owner.gc) {
+						if foreign := owner.refStore.gcFrameOwner(callerLR, owner.gc); foreign != nil {
+							owner = foreign
+							plan := foreign.c.genericGCFrameRoots()
+							codeBase, codeBytes = foreign.base, uintptr(len(foreign.c.code))
+							adapterReturnOffsets, callsites = plan.adapterReturnOffsets, plan.callsites
+							rel = uint32(callerLR - codeBase)
+							base = adapterBase
+							frameBytes = 16
+							callerFrameBias = 0
+							goto lookupCallsite
+						}
+					}
 				}
 			}
 			return true

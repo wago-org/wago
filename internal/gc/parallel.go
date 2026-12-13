@@ -101,8 +101,8 @@ func (p *parallelMarkState) enqueueLOS(workerIdx int, los *cage.LOSHeader) {
 func (p *parallelMarkState) markRef(workerIdx int, ref types.WasmRef) {
 	s := p.s
 	if types.IsExternVal(ref) {
-		if s.externTab != nil {
-			s.externTab.Mark(ref)
+		if et := s.externTab.Load(); et != nil {
+			et.Mark(ref)
 		}
 		return
 	}

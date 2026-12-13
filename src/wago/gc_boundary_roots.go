@@ -12,10 +12,12 @@ import gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 // gcArgumentRoots keeps incoming references live until the native invocation
 // takes ownership. It reuses the same collector slots across calls.
 type gcArgumentRoots struct {
-	count uint32
-	made  uint32
-	slots [gcPublicSlotLimit]uint32
-	extra []uint32
+	count         uint32
+	made          uint32
+	slots         [gcPublicSlotLimit]uint32
+	argSlots      [gcPublicSlotLimit]uint32
+	extra         []uint32
+	extraArgSlots []uint32
 }
 
 func (r *gcArgumentRoots) slot(index uint32) uint32 {
@@ -23,6 +25,50 @@ func (r *gcArgumentRoots) slot(index uint32) uint32 {
 		return r.slots[index]
 	}
 	return r.extra[index-gcPublicSlotLimit]
+}
+
+func (r *gcArgumentRoots) setLastArgSlot(argSlot uint32) {
+	if r.count == 0 {
+		return
+	}
+	idx := r.count - 1
+	if idx < gcPublicSlotLimit {
+		r.argSlots[idx] = argSlot
+		return
+	}
+	ex := int(idx - gcPublicSlotLimit)
+	for len(r.extraArgSlots) <= ex {
+		r.extraArgSlots = append(r.extraArgSlots, 0)
+	}
+	r.extraArgSlots[ex] = argSlot
+}
+
+func (r *gcArgumentRoots) refreshSerArgs(collector *gc.Collector, serArgs []byte) {
+	if r == nil || r.count == 0 || collector == nil {
+		return
+	}
+	for i := uint32(0); i < r.count; i++ {
+		var argSlot uint32
+		if i < gcPublicSlotLimit {
+			argSlot = r.argSlots[i]
+		} else if ex := int(i - gcPublicSlotLimit); ex < len(r.extraArgSlots) {
+			argSlot = r.extraArgSlots[ex]
+		} else {
+			continue
+		}
+		off := int(argSlot) * 8
+		if off+8 <= len(serArgs) {
+			live := collector.GlobalSlot(r.slot(i))
+			serArgs[off+0] = byte(live)
+			serArgs[off+1] = byte(live >> 8)
+			serArgs[off+2] = byte(live >> 16)
+			serArgs[off+3] = byte(live >> 24)
+			serArgs[off+4] = 0
+			serArgs[off+5] = 0
+			serArgs[off+6] = 0
+			serArgs[off+7] = 0
+		}
+	}
 }
 
 func (r *gcArgumentRoots) stage(collector *gc.Collector, ref gc.Ref) error {

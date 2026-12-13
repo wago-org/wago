@@ -1606,6 +1606,10 @@ func inlineMutualTailCallFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, i
 				if int(pi.imm1) >= depth {
 					eligible = false
 				}
+			case 0xfb:
+				if pi.sub == 24 || pi.sub == 25 { // br_on_cast / br_on_cast_fail
+					eligible = false
+				}
 			case 0x12:
 				if pi.imm1 == selfIdx {
 					callsBack = true
@@ -1933,9 +1937,16 @@ func hoistLoopInvariantStructGetFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.
 						aliased = true
 						break
 					}
-					// In WasmGC, two distinct final struct types cannot alias.
+					// In WasmGC, two final struct types can still alias if they are
+					// iso-recursively structurally identical (e.g. duplicate types).
 					wst, wok := m.TypeSubType(wf.typeIdx)
 					if !wok || !st.Final || !wst.Final {
+						aliased = true
+						break
+					}
+					k1, ok1 := m.StructuralTypeKeyChecked(tidx)
+					k2, ok2 := m.StructuralTypeKeyChecked(wf.typeIdx)
+					if !ok1 || !ok2 || k1 == k2 {
 						aliased = true
 						break
 					}
@@ -2258,33 +2269,52 @@ func sinkArraySetOperandsFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, i
 		if i+5 < len(insts) && insts[i].op == 0x20 && insts[i+1].op == 0x20 && nextLocal < 60 {
 			locA := insts[i].imm1
 			locI := insts[i+1].imm1
-			// Scan a condition sequence (up to 16 pure/read-only ops) leading to `if (result T)`.
+			// Scan a condition sequence (up to 16 pure/read-only ops) leading to `if (result T)`,
+			// tracking exact stack height so it never dips below 0 (consuming $A/$I) and ends at +1.
 			ifIdx := -1
 			condOK := true
+			condHeight := 0
 			for k := i + 2; k < len(insts) && k <= i+18; k++ {
 				op := insts[k].op
 				if op == 0x04 {
-					ifIdx = k
+					if condHeight == 1 {
+						ifIdx = k
+					} else {
+						condOK = false
+					}
 					break
 				}
+				var pops, pushes int
 				switch op {
-				case 0x20, 0x41, 0x42, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
-					0x6a, 0x6b, 0x6c, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76:
+				case 0x20, 0x41, 0x42:
+					pops, pushes = 0, 1
+				case 0x45:
+					pops, pushes = 1, 1
 				case 0x22: // local.tee to a local other than locA/locI
 					if insts[k].imm1 == locA || insts[k].imm1 == locI {
 						condOK = false
 					}
+					pops, pushes = 1, 1
+				case 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+					0x6a, 0x6b, 0x6c, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76:
+					pops, pushes = 2, 1
 				case 0xfb:
-					if !(insts[k].sub == 2 || insts[k].sub == 3 || insts[k].sub == 4 ||
-						insts[k].sub == 11 || insts[k].sub == 12 || insts[k].sub == 13 || insts[k].sub == 15) {
+					switch insts[k].sub {
+					case 2, 3, 4, 15:
+						pops, pushes = 1, 1
+					case 11, 12, 13:
+						pops, pushes = 2, 1
+					default:
 						condOK = false
 					}
 				default:
 					condOK = false
 				}
-				if !condOK {
+				if !condOK || condHeight < pops {
+					condOK = false
 					break
 				}
+				condHeight = condHeight - pops + pushes
 			}
 			if condOK && ifIdx > i+2 && insts[ifIdx].end <= insts[ifIdx].start+3 {
 				if vt, wasNN, ok := parseBTValType(body[insts[ifIdx].start+1 : insts[ifIdx].end]); ok {
@@ -3322,9 +3352,25 @@ func moduleStructTypeMutated(m *wasm.Module, tidx uint32) bool {
 			return true
 		}
 		scratch = ins
+		targetKey, targetKeyOK := m.StructuralTypeKeyChecked(tidx)
+		targetST, targetSTOK := m.TypeSubType(tidx)
 		for _, in := range ins {
-			if in.op == 0xfb && in.sub == 5 && in.imm1 == tidx {
-				return true
+			if in.op == 0xfb && in.sub == 5 {
+				if in.imm1 == tidx {
+					return true
+				}
+				if !targetKeyOK || !targetSTOK {
+					return true
+				}
+				wKey, wKeyOK := m.StructuralTypeKeyChecked(in.imm1)
+				if !wKeyOK || wKey == targetKey {
+					return true
+				}
+				// A write through a supertype of tidx can also mutate tidx instances.
+				wst, wstOK := m.TypeSubType(in.imm1)
+				if !wstOK || !wst.Final || !targetST.Final {
+					return true
+				}
 			}
 		}
 	}
@@ -3372,33 +3418,33 @@ func elideDeadClosureAllocFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, 
 	dropSink := make(map[int]int) // startIdx -> separate sink index (`local.set $dead` / `drop`) to skip
 
 	// Simple stack-delta helper for straight-line ops between `local.tee/get $L` and its dead sink.
-	opDelta := func(in srInst) (int, bool) {
+	opEffect := func(in srInst) (pops, pushes int, ok bool) {
 		op := in.op
 		switch {
 		case op == 0x20 || op == 0x23 || (op >= 0x41 && op <= 0x44) || op == 0xd0 || op == 0xd2:
-			return 1, true
+			return 0, 1, true
 		case op == 0x1a || op == 0x21 || op == 0x24:
-			return -1, true
+			return 1, 0, true
 		case op == 0x22 || op == 0xd1 || op == 0xd4 || op == 0x45 || op == 0x50 ||
 			(op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7b) ||
 			(op >= 0x8b && op <= 0x91) || (op >= 0x99 && op <= 0x9f) ||
 			(op >= 0xa7 && op <= 0xc4):
-			return 0, true
+			return 1, 1, true
 		case (op >= 0x46 && op <= 0x4f) || (op >= 0x51 && op <= 0x66) ||
 			(op >= 0x6a && op <= 0x78) || (op >= 0x7c && op <= 0x8a) ||
 			(op >= 0x92 && op <= 0x98) || (op >= 0xa0 && op <= 0xa6) || op == 0xd3:
-			return -1, true
+			return 2, 1, true
 		case op == 0x1b: // select
-			return -2, true
+			return 3, 1, true
 		case op == 0xfb:
 			switch in.sub {
 			case 2, 3, 4, 15, 20, 21, 22, 23, 26, 27, 28, 29, 30:
-				return 0, true
+				return 1, 1, true
 			case 11, 12, 13:
-				return -1, true
+				return 2, 1, true
 			}
 		}
-		return 0, false
+		return 0, 0, false
 	}
 
 	for i := 0; i < len(insts); i++ {
@@ -3512,22 +3558,18 @@ func elideDeadClosureAllocFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, 
 			depth := 1
 			sink := -1
 			for k := endGet + 1; k < len(insts) && k <= endGet+24; k++ {
-				delta, ok := opDelta(insts[k])
+				pops, pushes, ok := opEffect(insts[k])
 				if !ok {
 					break
 				}
-				if depth == 1 && delta == 0 {
-					// A depth-preserving op at depth==1 (e.g. struct.get, local.tee, unary op)
-					// consumes the value of $L, so it is NOT a dead pass-through!
-					break
-				}
-				depth += delta
-				if depth == 0 {
-					if insts[k].op == 0x1a || (insts[k].op == 0x21 && localReads[insts[k].imm1] == 0) {
+				if depth-pops < 1 {
+					if depth == 1 && pops == 1 && pushes == 0 &&
+						(insts[k].op == 0x1a || (insts[k].op == 0x21 && localReads[insts[k].imm1] == 0)) {
 						sink = k
 					}
 					break
 				}
+				depth = depth - pops + pushes
 			}
 			if sink >= 0 {
 				dropSpan[i] = endGet
@@ -3560,20 +3602,18 @@ func elideDeadClosureAllocFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, 
 						continue
 					}
 				}
-				delta, ok := opDelta(insts[k])
+				pops, pushes, ok := opEffect(insts[k])
 				if !ok {
 					break
 				}
-				depth += delta
-				if depth == 0 {
-					if insts[k].op == 0x1a || (insts[k].op == 0x21 && insts[k].imm1 >= paramCount && localReads[insts[k].imm1] == 0) {
+				if depth-pops < 1 {
+					if depth == 1 && pops == 1 && pushes == 0 &&
+						(insts[k].op == 0x1a || (insts[k].op == 0x21 && insts[k].imm1 >= paramCount && localReads[insts[k].imm1] == 0)) {
 						sink = k
 					}
 					break
 				}
-				if depth < 0 {
-					break
-				}
+				depth = depth - pops + pushes
 			}
 			if sink < 0 {
 				allDefsRemovable = false
@@ -4133,7 +4173,10 @@ func elideGuardedBoundsChecksFunc(ft *wasm.CompType, fn wasm.Func, insts []srIns
 					gstack[gdepth] = curGuarded
 				}
 				gdepth++
-				if in.op == 0x04 {
+				if in.op == 0x03 {
+					// A loop backedge can re-enter with an unguarded index value.
+					curGuarded = 0
+				} else if in.op == 0x04 {
 					if idx, _, ok := matchGuard(k); ok && idx < 64 {
 						curGuarded |= 1 << idx
 					}
@@ -4395,30 +4438,47 @@ func inlineColdGuardedFastPathFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Fu
 			continue
 		}
 
-		// 1. Scan read-only preamble until the first `if (void)` (0x04 0x40).
+		// 1. Scan read-only preamble until the first `if (void)` (0x04 0x40),
+		// tracking exact stack height so the preamble leaves exactly 1 condition value.
 		ifIdx := -1
 		preOK := true
+		preHeight := 0
 		for k := 0; k < len(cInsts)-1 && k < 24; k++ {
 			ci := cInsts[k]
 			if ci.op == 0x04 && ci.end == ci.start+2 && callee.BodyBytes[ci.start+1] == 0x40 {
-				ifIdx = k
+				if preHeight == 1 {
+					ifIdx = k
+				} else {
+					preOK = false
+				}
 				break
 			}
+			var pops, pushes int
 			switch ci.op {
-			case 0x20, 0x21, 0x22, 0x41, 0x42, 0xd1, 0xd4,
-				0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
-				0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a,
+			case 0x20, 0x41, 0x42:
+				pops, pushes = 0, 1
+			case 0x21:
+				pops, pushes = 1, 0
+			case 0x22, 0xd1, 0xd4, 0x45, 0x50:
+				pops, pushes = 1, 1
+			case 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+				0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a,
 				0x6a, 0x6b, 0x6c, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78:
+				pops, pushes = 2, 1
 			case 0xfb:
-				if ci.sub != 2 && ci.sub != 3 && ci.sub != 4 && ci.sub != 15 {
+				if ci.sub == 2 || ci.sub == 3 || ci.sub == 4 || ci.sub == 15 {
+					pops, pushes = 1, 1
+				} else {
 					preOK = false
 				}
 			default:
 				preOK = false
 			}
-			if !preOK {
+			if !preOK || preHeight < pops {
+				preOK = false
 				break
 			}
+			preHeight = preHeight - pops + pushes
 		}
 		if !preOK || ifIdx < 2 {
 			cands[ins.imm1] = nil
@@ -4643,8 +4703,8 @@ func inlineColdGuardedFastPathFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Fu
 				out = append(out, si.op)
 				out = appendULEB32(out, mapped)
 				// If original local was non-null ref param/local stored in nullable caller local,
-				// append ref.as_non_null on local.get!
-				if si.op == 0x20 && si.imm1 < 64 && c.nonNullMsk&(1<<si.imm1) != 0 {
+				// append ref.as_non_null on local.get AND local.tee!
+				if (si.op == 0x20 || si.op == 0x22) && si.imm1 < 64 && c.nonNullMsk&(1<<si.imm1) != 0 {
 					out = append(out, 0xd4)
 				}
 			default:
@@ -4733,7 +4793,14 @@ func inlineRecursiveBaseCaseFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func
 			dst = append(dst, b|0x80)
 		}
 	}
-	resVT := ft.Results[0]
+	ownerTypeIdx := uint32(0)
+	if selfIdx >= uint32(m.ImportedFuncCount()) {
+		li := int(selfIdx) - m.ImportedFuncCount()
+		if li >= 0 && li < len(m.FuncTypes) {
+			ownerTypeIdx = m.FuncTypes[li].Index
+		}
+	}
+	resVT := resolveRecValType(m, ownerTypeIdx, ft.Results[0])
 	var resBT []byte
 	switch resVT {
 	case wasm.I32:
@@ -4916,9 +4983,9 @@ func inlineRecursiveBaseCaseFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func
 		if pt == wasm.V128 {
 			return fn, false
 		}
-		locVT := pt
-		if pt.Kind() == wasm.ValRef && !pt.Ref().Nullable() {
-			locVT = wasm.RefVal(wasm.Ref(true, pt.Ref().Heap(), pt.Ref().Exact()))
+		locVT := resolveRecValType(m, ownerTypeIdx, pt)
+		if locVT.Kind() == wasm.ValRef && !locVT.Ref().Nullable() {
+			locVT = wasm.RefVal(wasm.Ref(true, locVT.Ref().Heap(), locVT.Ref().Exact()))
 			argNonNull[p] = true
 		}
 		argLocs[p] = nextLocal

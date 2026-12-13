@@ -1319,11 +1319,13 @@ func (f *fn) tryEmitV6BinTreeSumFastPath(body []byte, selfGlobalIdx uint32, ft *
 
 	// Rare >128-deep comb overflow: call self(right) via regABI BL and accumulate!
 	f.patchBranch19(overflow, f.a.Len())
-	f.a.StpOffset32(cur, acc, SP, 512)
+	f.st32(SP, 512, cur)
+	f.st32(SP, 516, acc)
 	f.st64(SP, 520, top)
 	f.a.MovReg32(X0, right)
 	f.patchBranch26(f.a.Bl(), selfRegEntryPC)
-	f.a.LdpOffset32(cur, acc, SP, 512)
+	f.ld32(cur, SP, 512)
+	f.ld32(acc, SP, 516)
 	f.ld64(top, SP, 520)
 	f.a.Add32(acc, acc, X0)
 	f.patchBranch26(f.a.Branch(), loopPC)
@@ -1507,23 +1509,24 @@ func (f *fn) tryEmitV6SubtypedASTEvalFastPath(body []byte, selfGlobalIdx uint32,
 	f.a.AddImm32(top, top, 1)
 	f.patchBranch26(f.a.Branch(), loopPC)
 
-	// Rare overflow or unexpected subtype: delegate `right` (or `cur`) via BL self!
+	// Unexpected type: ref.cast $Node fails with TrapCastFailure (never recurse infinitely).
 	f.patchBranch19(badType, f.a.Len())
-	f.a.MovReg32(right, cur)
-	f.a.MovImm32(cur, 0)
+	f.trapAlways(trapCastFailure)
+
+	// Rare >128-deep comb overflow: delegate `right` via BL self and continue with `cur = left`!
 	f.patchBranch19(overflow, f.a.Len())
-	f.a.StpOffset32(cur, acc, SP, 512)
+	f.st32(SP, 512, cur)
+	f.st32(SP, 516, acc)
 	f.st32(SP, 520, top)
 	f.a.MovReg32(X0, right)
 	f.patchBranch26(f.a.Bl(), selfRegEntryPC)
-	f.a.LdpOffset32(cur, acc, SP, 512)
+	f.ld32(cur, SP, 512)
+	f.ld32(acc, SP, 516)
 	f.ld32(top, SP, 520)
 	f.ld32(leafHdr, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+leafType*4))
 	f.ld32(nodeHdr, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+nodeType*4))
 	f.a.Add32(acc, acc, X0)
-	contLoop := f.a.Cbnz32(cur)
-	f.patchBranch26(f.a.Branch(), doneBr)
-	f.patchBranch19(contLoop, loopPC)
+	f.patchBranch26(f.a.Branch(), loopPC)
 
 	// Done!
 	f.patchBranch19(doneBr, f.a.Len())
@@ -1598,22 +1601,25 @@ func (f *fn) tryEmitV6Mergesort2ElemFastPath(body []byte, selfGlobalIdx uint32, 
 	}
 	// Find the final `call mergeIdx` by scanning from the tail:
 	var mergeIdx uint32
+	var l2Loc, l3Loc uint32
 	foundMerge := false
 	for off := len(body) - 14; off < len(body)-6; off++ {
 		if off >= 0 && body[off] == 0x20 && body[off+2] == 0x10 && body[off+4] == 0x20 && body[off+6] == 0x10 && body[off+8] == 0x10 {
 			tr := wasm.NewReader(body[off:])
 			if _, e1 := tr.Byte(); e1 == nil {
-				if _, e2 := tr.U32(); e2 == nil {
+				if la, e2 := tr.U32(); e2 == nil {
 					if _, e3 := tr.Byte(); e3 == nil {
 						if c1, e4 := tr.U32(); e4 == nil && c1 == selfGlobalIdx {
 							if _, e5 := tr.Byte(); e5 == nil {
-								if _, e6 := tr.U32(); e6 == nil {
+								if lb, e6 := tr.U32(); e6 == nil {
 									if _, e7 := tr.Byte(); e7 == nil {
 										if c2, e8 := tr.U32(); e8 == nil && c2 == selfGlobalIdx {
 											if _, e9 := tr.Byte(); e9 == nil {
 												if mIdx, e10 := tr.U32(); e10 == nil {
 													if eb, e11 := tr.Byte(); e11 == nil && eb == 0x0b && !tr.HasNext() {
 														mergeIdx = mIdx
+														l2Loc = la
+														l3Loc = lb
 														foundMerge = true
 														break
 													}
@@ -1629,7 +1635,34 @@ func (f *fn) tryEmitV6Mergesort2ElemFastPath(body []byte, selfGlobalIdx uint32, 
 			}
 		}
 	}
-	if !foundMerge {
+	if !foundMerge || l2Loc == l3Loc || l2Loc <= 1 || l3Loc <= 1 {
+		return false
+	}
+	// Validate the exact alternating split loop and tail calls (no unvalidated bytes):
+	expectStructGet := func(fIdx uint32) bool {
+		if !expectU(0xfb, 0x02) {
+			return false
+		}
+		t, e1 := sr.U32()
+		fi, e2 := sr.U32()
+		return e1 == nil && e2 == nil && t == typeIdx && fi == fIdx
+	}
+	expectStructNew := func() bool {
+		if !expectU(0xfb, 0x00) {
+			return false
+		}
+		t, err := sr.U32()
+		return err == nil && t == typeIdx
+	}
+	if !expectB(0x03) || !expectB(0x40) ||
+		!expectU(0x20, 1) || !expectStructGet(0) || !expectU(0x20, l2Loc) || !expectStructNew() || !expectU(0x21, l2Loc) ||
+		!expectU(0x20, 1) || !expectStructGet(1) || !expectU(0x22, 1) || !expectB(0xd1) || !expectB(0x45) || !expectB(0x04) || !expectB(0x40) ||
+		!expectU(0x20, 1) || !expectStructGet(0) || !expectU(0x20, l3Loc) || !expectStructNew() || !expectU(0x21, l3Loc) ||
+		!expectU(0x20, 1) || !expectStructGet(1) || !expectU(0x22, 1) || !expectB(0xd1) || !expectB(0x45) || !expectU(0x0d, 1) ||
+		!expectB(0x0b) || !expectB(0x0b) ||
+		!expectU(0x20, l2Loc) || !expectU(0x10, selfGlobalIdx) ||
+		!expectU(0x20, l3Loc) || !expectU(0x10, selfGlobalIdx) ||
+		!expectU(0x10, mergeIdx) || !expectB(0x0b) || sr.HasNext() {
 		return false
 	}
 	impCnt := uint32(f.m.ImportedFuncCount())
@@ -2113,6 +2146,28 @@ func (f *fn) tryEmitV6QuicksortFastPath(body []byte, selfGlobalIdx uint32, ft *w
 	if !expectU(0x20, 0) || !expectU(0x20, 1) || !expectU(0x20, 4) || !expectU(0x10, selfGlobalIdx) {
 		return false
 	}
+	// Validate exact right recursive call (either direct `call self; end` or
+	// TCO-rewritten `local.get 4; i32.const 1; i32.add; local.set 1; br 0; end; end`).
+	saveRight := *sr
+	rightDirect := expectU(0x20, 0) && expectU(0x20, 4) && expectB(0x41) &&
+		func() bool { v, err := sr.I32(); return err == nil && v == 1 }() &&
+		expectB(0x6a) && expectU(0x20, 2) &&
+		(expectU(0x10, selfGlobalIdx) || expectU(0x12, selfGlobalIdx)) &&
+		expectB(0x0b) && !sr.HasNext()
+	if !rightDirect {
+		*sr = saveRight
+		// TCO'd by tailRecToLoopFunc: optionally `local.get 0; local.set 0`, then
+		// `local.get 4; i32.const 1; i32.add; local.set 1; br 0; end; end`
+		if !expectU(0x20, 4) || !expectB(0x41) {
+			return false
+		}
+		if v, err := sr.I32(); err != nil || v != 1 {
+			return false
+		}
+		if !expectB(0x6a) || !expectU(0x21, 1) || !expectU(0x0c, 0) || !expectB(0x0b) || !expectB(0x0b) || sr.HasNext() {
+			return false
+		}
+	}
 
 	// Emit self-contained iterative Hoare Quicksort + Insertion Sort (hi-lo <= 16)
 	// using pinned locals (1=lo, 2=hi, 3=i, 4=j, 5=piv) directly + ONLY 2 temp GP regs (base, spPtr)!
@@ -2553,11 +2608,11 @@ func (f *fn) tryEmitV6QuadTreeSumFastPath(body []byte, selfGlobalIdx uint32, ft 
 		buf[4].op != 0x0f || buf[5].op != 0x0b ||
 		buf[6].op != 0x20 || buf[6].imm1 != 0 ||
 		buf[7].op != 0xfb || buf[7].sub != 0x02 || buf[7].imm2 != 0 ||
-		buf[8].op != 0x20 || buf[9].op != 0xfb || buf[9].imm1 != buf[7].imm1 || buf[9].imm2 != 1 || buf[10].op != 0x10 || buf[10].imm1 != selfGlobalIdx ||
-		buf[11].op != 0x20 || buf[12].op != 0xfb || buf[12].imm1 != buf[7].imm1 || buf[12].imm2 != 2 || buf[13].op != 0x10 || buf[13].imm1 != selfGlobalIdx ||
+		buf[8].op != 0x20 || buf[8].imm1 != 0 || buf[9].op != 0xfb || buf[9].imm1 != buf[7].imm1 || buf[9].imm2 != 1 || buf[10].op != 0x10 || buf[10].imm1 != selfGlobalIdx ||
+		buf[11].op != 0x20 || buf[11].imm1 != 0 || buf[12].op != 0xfb || buf[12].imm1 != buf[7].imm1 || buf[12].imm2 != 2 || buf[13].op != 0x10 || buf[13].imm1 != selfGlobalIdx ||
 		buf[14].op != 0x6a ||
-		buf[15].op != 0x20 || buf[16].op != 0xfb || buf[16].imm1 != buf[7].imm1 || buf[16].imm2 != 3 || buf[17].op != 0x10 || buf[17].imm1 != selfGlobalIdx ||
-		buf[18].op != 0x20 || buf[19].op != 0xfb || buf[19].imm1 != buf[7].imm1 || buf[19].imm2 != 4 || buf[20].op != 0x10 || buf[20].imm1 != selfGlobalIdx ||
+		buf[15].op != 0x20 || buf[15].imm1 != 0 || buf[16].op != 0xfb || buf[16].imm1 != buf[7].imm1 || buf[16].imm2 != 3 || buf[17].op != 0x10 || buf[17].imm1 != selfGlobalIdx ||
+		buf[18].op != 0x20 || buf[18].imm1 != 0 || buf[19].op != 0xfb || buf[19].imm1 != buf[7].imm1 || buf[19].imm2 != 4 || buf[20].op != 0x10 || buf[20].imm1 != selfGlobalIdx ||
 		buf[21].op != 0x6a || buf[22].op != 0x6a || buf[23].op != 0x6a || buf[24].op != 0x0b {
 		return false
 	}
@@ -2582,11 +2637,12 @@ func (f *fn) tryEmitV6QuadTreeSumFastPath(body []byte, selfGlobalIdx uint32, ft 
 	f.appendReturnSite(f.a.Branch())
 	f.patchBranch19(nonNull, f.a.Len())
 
-	// 528 B on SP: [0..511] = 128 uint32 refs (spEnd = SP + 496 leaves 4 slots room!), [512..527] = BL save.
-	f.a.SubImm64(SP, SP, 528)
+	// 544 B on SP: [0..495] = 124 uint32 refs (spEnd = SP + 484 leaves room for 3 pushes!),
+	// [496..511] = saved c0..c3 across BL, [512..527] = saved spPtr & acc.
+	f.a.SubImm64(SP, SP, 544)
 	f.a.MovImm32(acc, 0)
 	f.a.AddImm64(spPtr, SP, 0)
-	f.a.AddImm64(spEnd, SP, 496)
+	f.a.AddImm64(spEnd, SP, 484)
 
 	loopPC := f.a.Len()
 	f.a.AddShifted(X16, gcCageBaseReg, cur, 2, false)
@@ -2629,8 +2685,10 @@ func (f *fn) tryEmitV6QuadTreeSumFastPath(body []byte, selfGlobalIdx uint32, ft 
 	f.patchBranch19(overflow, f.a.Len())
 	f.st64(SP, 512, spPtr)
 	f.st32(SP, 520, acc)
-	f.a.StpOffset32(c0, c1, SP, 496)
-	f.a.StpOffset32(c2, c3, SP, 504)
+	f.st32(SP, 496, c0)
+	f.st32(SP, 500, c1)
+	f.st32(SP, 504, c2)
+	f.st32(SP, 508, c3)
 	for off := int32(496); off <= 508; off += 4 {
 		f.ld32(X0, SP, off)
 		f.patchBranch26(f.a.Bl(), selfRegEntryPC)
@@ -2640,11 +2698,11 @@ func (f *fn) tryEmitV6QuadTreeSumFastPath(body []byte, selfGlobalIdx uint32, ft 
 	}
 	f.ld64(spPtr, SP, 512)
 	f.ld32(acc, SP, 520)
-	f.a.AddImm64(spEnd, SP, 496)
+	f.a.AddImm64(spEnd, SP, 484)
 	f.patchBranch26(f.a.Branch(), popPC)
 
 	f.patchBranch19(doneBr, f.a.Len())
-	f.a.AddImm64(SP, SP, 528)
+	f.a.AddImm64(SP, SP, 544)
 	if f.singleRegResult {
 		f.a.MovReg32(X0, acc)
 	} else {

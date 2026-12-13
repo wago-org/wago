@@ -426,7 +426,24 @@ func (b *irBuilder) recordProvenBoundsCheck(idx, arrLen uint16) {
 	})
 }
 
-func (b *irBuilder) concreteHeapRefKind(vt wasm.ValType) uint8 {
+// resolveRecTypeIdx maps a rec-group-local TypeIdx (Rec: true) relative to
+// ownerTypeIdx into its flattened module-global type index.
+func (b *irBuilder) resolveRecTypeIdx(ownerTypeIdx uint32, tidx wasm.TypeIdx) uint32 {
+	if !tidx.Rec || b.m == nil {
+		return tidx.Index
+	}
+	var base uint32
+	for _, g := range b.m.Types {
+		n := uint32(len(g.SubTypes))
+		if ownerTypeIdx < base+n {
+			return base + tidx.Index
+		}
+		base += n
+	}
+	return tidx.Index
+}
+
+func (b *irBuilder) concreteHeapRefKind(ownerTypeIdx uint32, vt wasm.ValType) uint8 {
 	if vt.Kind() != wasm.ValRef {
 		return 0
 	}
@@ -439,7 +456,8 @@ func (b *irBuilder) concreteHeapRefKind(vt wasm.ValType) uint8 {
 		isHeap = a == wasm.HeapStruct || a == wasm.HeapArray
 	case wasm.HeapTypeIndex:
 		if b.m != nil {
-			if st, ok := b.m.TypeSubType(ht.Type().Index); ok && (st.Comp.Kind == wasm.CompStruct || st.Comp.Kind == wasm.CompArray) {
+			flatIdx := b.resolveRecTypeIdx(ownerTypeIdx, ht.Type())
+			if st, ok := b.m.TypeSubType(flatIdx); ok && (st.Comp.Kind == wasm.CompStruct || st.Comp.Kind == wasm.CompArray) {
 				isHeap = true
 			}
 		}
@@ -457,7 +475,7 @@ func (b *irBuilder) concreteHeapRefKind(vt wasm.ValType) uint8 {
 	return 1
 }
 
-func (b *irBuilder) isTracedWasmRef(vt wasm.ValType) bool {
+func (b *irBuilder) isTracedWasmRef(ownerTypeIdx uint32, vt wasm.ValType) bool {
 	if vt.Kind() != wasm.ValRef {
 		return false
 	}
@@ -468,13 +486,66 @@ func (b *irBuilder) isTracedWasmRef(vt wasm.ValType) bool {
 		return a != wasm.HeapFunc && a != wasm.HeapNoFunc
 	case wasm.HeapTypeIndex:
 		if b.m != nil {
-			if st, ok := b.m.TypeSubType(ht.Type().Index); ok && st.Comp.Kind == wasm.CompFunc {
+			flatIdx := b.resolveRecTypeIdx(ownerTypeIdx, ht.Type())
+			if st, ok := b.m.TypeSubType(flatIdx); ok && st.Comp.Kind == wasm.CompFunc {
 				return false
 			}
 		}
 		return true
+	case wasm.HeapDefType:
+		if k, ok := ht.DefCompKind(); ok && k == wasm.CompFunc {
+			return false
+		}
+		return true
 	default:
 		return true
+	}
+}
+
+// propagateGCRefFlags computes the fixed point of irNode.isGCRef across phis,
+// selects, copies, and ref.as_non_null so loop-carried or stack-merged GC refs
+// are always rooted even when backedge phi inputs are appended after uses.
+func (b *irBuilder) propagateGCRefFlags() {
+	if !b.v6AllocMode {
+		return
+	}
+	nodes := b.fn.nodes
+	changed := true
+	for changed {
+		changed = false
+		for i := range b.fn.phis {
+			p := &b.fn.phis[i]
+			if nodes[p.valID].isGCRef {
+				continue
+			}
+			for k := uint16(0); k < p.inCount; k++ {
+				v := b.fn.phiInputs[p.inStart+uint32(k)].val
+				if v != railIRNoVal && int(v) < len(nodes) && nodes[v].isGCRef {
+					nodes[p.valID].isGCRef = true
+					changed = true
+					break
+				}
+			}
+		}
+		for i := range nodes {
+			nd := &nodes[i]
+			if nd.isGCRef {
+				continue
+			}
+			switch nd.op {
+			case irGCV6AsNonNull, irCopy:
+				if nd.arg0 != railIRNoVal && int(nd.arg0) < len(nodes) && nodes[nd.arg0].isGCRef {
+					nd.isGCRef = true
+					changed = true
+				}
+			case irSelect:
+				if (nd.arg0 != railIRNoVal && int(nd.arg0) < len(nodes) && nodes[nd.arg0].isGCRef) ||
+					(nd.arg1 != railIRNoVal && int(nd.arg1) < len(nodes) && nodes[nd.arg1].isGCRef) {
+					nd.isGCRef = true
+					changed = true
+				}
+			}
+		}
 	}
 }
 
@@ -711,14 +782,18 @@ func buildRailIR(
 
 	// Build localIsGCRef when v6AllocMode is active so exact GC stackmaps can
 	// root every live traced WasmRef across struct.new / allocating calls.
+	fnOwnerTypeIdx := uint32(0)
+	if funcIdx >= 0 && funcIdx < len(m.FuncTypes) {
+		fnOwnerTypeIdx = m.FuncTypes[funcIdx].Index
+	}
 	if v6AllocMode {
 		b.localIsGCRef = make([]bool, len(localTypes))
 		for i, pt := range ft.Params {
-			b.localIsGCRef[i] = b.isTracedWasmRef(pt)
+			b.localIsGCRef[i] = b.isTracedWasmRef(fnOwnerTypeIdx, pt)
 		}
 		li := len(ft.Params)
 		for _, lr := range m.Code[funcIdx].Locals.Runs {
-			isGC := b.isTracedWasmRef(lr.Type)
+			isGC := b.isTracedWasmRef(fnOwnerTypeIdx, lr.Type)
 			for k := uint32(0); k < lr.Count && li < len(b.localIsGCRef); k++ {
 				b.localIsGCRef[li] = isGC
 				li++
@@ -732,7 +807,7 @@ func buildRailIR(
 			b.nonNullParams |= 1 << uint(i)
 		}
 		isGC := i < len(b.localIsGCRef) && b.localIsGCRef[i]
-		rk := b.concreteHeapRefKind(ft.Params[i])
+		rk := b.concreteHeapRefKind(fnOwnerTypeIdx, ft.Params[i])
 		id, err := b.addNode(irNode{op: irParam, typ: localTypes[i], imm32: uint32(i), isGCRef: isGC, refKind: rk})
 		if err != nil {
 			releaseIRFunc(irf)
@@ -784,6 +859,7 @@ func buildRailIR(
 		}
 		return nil, err
 	}
+	b.propagateGCRefFlags()
 	if cap(b.valStack) <= 4096 {
 		irf.raValStack = b.valStack[:0]
 	} else {
@@ -813,7 +889,14 @@ func (b *irBuilder) decodeLoopBlockType(r *wasm.Reader) (params [4]machineType, 
 			if _, err := r.Byte(); err != nil {
 				return params, 0, mtNone, errRailIRFallback
 			}
-			if _, err := r.I64(); err != nil {
+			if exact, ok := r.Peek(); ok && exact == 0x62 {
+				if _, err := r.Byte(); err != nil {
+					return params, 0, mtNone, errRailIRFallback
+				}
+				if _, err := r.U32(); err != nil {
+					return params, 0, mtNone, errRailIRFallback
+				}
+			} else if _, err := r.I64(); err != nil {
 				return params, 0, mtNone, errRailIRFallback
 			}
 			return params, 0, mtI64, nil
@@ -1386,7 +1469,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if !gt.Mutable {
 				sub = 1 // immutable global: never invalidated by calls or global.set
 			}
-			id, err := b.addGVNNode(irNode{op: irGlobalGet, typ: mt, sub: sub, imm32: g, isGCRef: b.v6AllocMode && b.isTracedWasmRef(gt.Type), refKind: b.concreteHeapRefKind(gt.Type)}, gt.Mutable)
+			id, err := b.addGVNNode(irNode{op: irGlobalGet, typ: mt, sub: sub, imm32: g, isGCRef: b.v6AllocMode && b.isTracedWasmRef(0, gt.Type), refKind: b.concreteHeapRefKind(0, gt.Type)}, gt.Mutable)
 			if err != nil {
 				return err
 			}
@@ -2283,12 +2366,16 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	if !regABI {
 		callSub = 1
 	}
+	calleeOwnerTypeIdx := uint32(0)
+	if localIdx >= 0 && localIdx < len(b.m.FuncTypes) {
+		calleeOwnerTypeIdx = b.m.FuncTypes[localIdx].Index
+	}
 	id, err := b.addNode(irNode{
 		op: irCall, typ: resT, sub: callSub, arg0: uint16(argStart), arg1: uint16(p), imm32: uint32(localIdx),
-		isGCRef: b.v6AllocMode && len(ft.Results) == 1 && b.isTracedWasmRef(ft.Results[0]),
+		isGCRef: b.v6AllocMode && len(ft.Results) == 1 && b.isTracedWasmRef(calleeOwnerTypeIdx, ft.Results[0]),
 		refKind: func() uint8 {
 			if len(ft.Results) == 1 {
-				return b.concreteHeapRefKind(ft.Results[0])
+				return b.concreteHeapRefKind(calleeOwnerTypeIdx, ft.Results[0])
 			}
 			return 0
 		}(),
@@ -2481,10 +2568,10 @@ func (b *irBuilder) lowerCallRef(r *wasm.Reader) error {
 		op: irCallIndirect, typ: resT, sub: 1,
 		arg0: uint16(argStart), arg1: uint16(p + 1),
 		imm32: typeIdx, imm64: ^uint64(0),
-		isGCRef: b.v6AllocMode && len(ft.Results) == 1 && b.isTracedWasmRef(ft.Results[0]),
+		isGCRef: b.v6AllocMode && len(ft.Results) == 1 && b.isTracedWasmRef(typeIdx, ft.Results[0]),
 		refKind: func() uint8 {
 			if len(ft.Results) == 1 {
-				return b.concreteHeapRefKind(ft.Results[0])
+				return b.concreteHeapRefKind(typeIdx, ft.Results[0])
 			}
 			return 0
 		}(),
@@ -3503,13 +3590,16 @@ func (b *irBuilder) v6ConcreteCastType(heap int64, exactTarget bool) (typeIdx ui
 		return typeIdx, false, 0, true
 	}
 	cur := st
+	curIdx := typeIdx
 	d := 0
 	for len(cur.Supers) > 0 && d < 16 {
-		next, nok := b.m.TypeSubType(cur.Supers[0].Index)
+		nextIdx := b.resolveRecTypeIdx(curIdx, cur.Supers[0])
+		next, nok := b.m.TypeSubType(nextIdx)
 		if !nok {
 			return 0, false, 0, false
 		}
 		cur = next
+		curIdx = nextIdx
 		d++
 	}
 	if d >= 16 {
@@ -3790,7 +3880,7 @@ func (b *irBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			f := st.Comp.Fields[fieldIdx]
 			isConstField = f.Mut() == wasm.Const
 			if !f.Storage().Packed() {
-				fieldRK = b.concreteHeapRefKind(f.Storage().Val())
+				fieldRK = b.concreteHeapRefKind(typeIdx, f.Storage().Val())
 			}
 		}
 		getSub := memKind

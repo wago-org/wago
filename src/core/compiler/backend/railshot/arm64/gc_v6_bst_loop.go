@@ -103,7 +103,7 @@ func (f *fn) matchV6BSTDescentLoop(r *wasm.Reader) (v6BSTDescentPlan, bool) {
 	keyTmp := int(-1)
 	if nextOp == 0x22 {
 		kt, err := sr.U32()
-		if err != nil {
+		if err != nil || kt == keyLoc || kt == curLoc {
 			return zero, false
 		}
 		keyTmp = int(kt)
@@ -393,9 +393,10 @@ func (f *fn) emitV6BSTDescentPrefix(p v6BSTDescentPlan) {
 	f.recoverLocal(p.curLocal)
 	f.recoverLocal(p.keyLocal)
 
-	// Try to allocate 1 temp GP reg for branchless LDP + CSEL when left & right are adjacent.
+	// Try to allocate 1 temp GP reg for branchless LDP + CSEL when left & right are adjacent
+	// and leftOff fits in ARM64 32-bit LDP signed 7-bit scaled offset (<= 252).
 	var gp [1]Reg
-	branchless := p.rightOff == p.leftOff+4 && f.v6VecAllocGP(gp[:])
+	branchless := p.rightOff == p.leftOff+4 && p.leftOff <= 252 && f.v6VecAllocGP(gp[:])
 	if branchless {
 		defer f.v6VecReleaseGP(gp[:])
 	}

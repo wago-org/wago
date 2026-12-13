@@ -229,6 +229,21 @@ func (f *fn) collectV6PICCands(typeIdx uint32, ft *wasm.CompType, canon uint64) 
 }
 
 func (f *fn) emitV6PICDispatch(cands []v6PICCand, baseReg Reg, argRegs []Reg, resReg Reg, missTrap uint32) {
+	// Pre-allocate all temporary GP registers UNCONDITIONALLY BEFORE the branch
+	// chain so no candidate branch can emit a conditional spill/eviction that
+	// corrupts sibling branches' register/local state.
+	var scratch [4]Reg
+	for i := range scratch {
+		scratch[i] = f.allocReg(0)
+		f.pinned = f.pinned.add(scratch[i])
+	}
+	defer func() {
+		for i := len(scratch) - 1; i >= 0; i-- {
+			f.pinned = f.pinned.remove(scratch[i])
+			f.release(scratch[i])
+		}
+	}()
+
 	var doneBranches [8]int
 	nDone := 0
 	for ci := range cands {
@@ -242,7 +257,7 @@ func (f *fn) emitV6PICDispatch(cands []v6PICCand, baseReg Reg, argRegs []Reg, re
 		}
 		nextBranch := f.a.Bcond(condNE)
 
-		if !f.emitV6PICLeafBody(c.insts, argRegs, resReg) {
+		if !f.emitV6PICLeafBody(c.insts, argRegs, resReg, scratch[:]) {
 			f.trapAlways(missTrap)
 		}
 		doneBranches[nDone] = f.a.Branch()
@@ -443,7 +458,19 @@ func (f *fn) parseV6PICLeafBody(body []byte, nParams int) ([]v6PICInst, bool) {
 				return nil, false
 			}
 			off, kind, ok := f.v6StructFieldOffset(tidx, fidx)
-			if !ok || off >= 65536 || (kind != v6types.StorageI32 && kind != v6types.StorageI64) {
+			if !ok {
+				return nil, false
+			}
+			// Ensure offset is directly encodable by a single ARM64 LDR W/X imm12.
+			if kind == v6types.StorageI32 {
+				if off > 0xfff*4 || off%4 != 0 {
+					return nil, false
+				}
+			} else if kind == v6types.StorageI64 {
+				if off > 0xfff*8 || off%8 != 0 {
+					return nil, false
+				}
+			} else {
 				return nil, false
 			}
 			out[n] = v6PICInst{op: op, sub: sub, imm1: tidx, imm2: fidx}
@@ -463,23 +490,33 @@ func (f *fn) parseV6PICLeafBody(body []byte, nParams int) ([]v6PICInst, bool) {
 	return res, true
 }
 
-func (f *fn) emitV6PICLeafBody(insts []v6PICInst, argRegs []Reg, resReg Reg) bool {
+func (f *fn) emitV6PICLeafBody(insts []v6PICInst, argRegs []Reg, resReg Reg, scratch []Reg) bool {
 	// Tiny expression stack of depth <= 4 tracking both registers and deferred constants.
 	var stk [4]Reg
 	var stkOwned [4]bool
 	var stkIsConst [4]bool
 	var stkConst [4]int64
 	sp := 0
+	var usedScratch uint8
 	releaseIf := func(r Reg, owned bool) {
-		if owned {
-			f.pinned = f.pinned.remove(r)
-			f.release(r)
+		if !owned {
+			return
+		}
+		for i, sr := range scratch {
+			if sr == r {
+				usedScratch &^= 1 << uint(i)
+				return
+			}
 		}
 	}
 	allocTmp := func() Reg {
-		r := f.allocReg(0)
-		f.pinned = f.pinned.add(r)
-		return r
+		for i, sr := range scratch {
+			if usedScratch&(1<<uint(i)) == 0 {
+				usedScratch |= 1 << uint(i)
+				return sr
+			}
+		}
+		panic("v6 PIC leaf exceeded 4 pre-allocated scratch regs")
 	}
 	popReg := func(wide bool) (Reg, bool) {
 		sp--
@@ -536,6 +573,9 @@ func (f *fn) emitV6PICLeafBody(insts []v6PICInst, argRegs []Reg, resReg Reg) boo
 					dst = allocTmp()
 					owned = true
 				}
+			}
+			if !f.guardMode {
+				f.trapIfZero(ref, true, true, trapNullReference)
 			}
 			f.a.AddShifted(X16, gcCageBaseReg, ref, 2, false)
 			if kind == v6types.StorageI64 {

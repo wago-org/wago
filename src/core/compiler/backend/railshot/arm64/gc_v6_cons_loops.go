@@ -668,7 +668,7 @@ func (f *fn) tryEmitV6HoarePartitionPrefix(r *wasm.Reader, fr *ctrlFrame) bool {
 		return false
 	}
 	tmpLoc, err := sr.U32()
-	if err != nil {
+	if err != nil || tmpLoc == arrLoc || tmpLoc == iLoc || tmpLoc == jLoc || tmpLoc == uint32(p1.colLocal) {
 		return false
 	}
 	// arr[i] = arr[j]
@@ -710,6 +710,23 @@ func (f *fn) tryEmitV6HoarePartitionPrefix(r *wasm.Reader, fr *ctrlFrame) bool {
 	}
 	if !expectB(0x6b) || !expectU(0x21, jLoc) || !expectU(0x0c, 1) || !expectB(0x0b) || !expectB(0x0b) {
 		return false
+	}
+	// Verify tmpLoc is not read after the partition loop (since we swap in registers).
+	afterScan := sr
+	for afterScan.HasNext() {
+		op, err := afterScan.Byte()
+		if err != nil {
+			return false
+		}
+		if op == 0x20 {
+			if l, err := afterScan.U32(); err != nil || l == tmpLoc {
+				return false
+			}
+			continue
+		}
+		if f.classifier.SkipImmediate(&afterScan, op) != nil {
+			return false
+		}
 	}
 
 	// Emit full Hoare partition loop using pinned i, j, piv + only 4 temp GP regs (base, len, ptrI, ptrJ)!
@@ -1280,8 +1297,11 @@ func (f *fn) tryEmitV6RingChurnPrefix(r *wasm.Reader) bool {
 	skip[ns] = f.a.Cbz32(hdr)
 	ns++
 	// Need at least 2 iterations remaining (leave 1 for bottom-tested scalar tail).
-	f.a.Sub32(X16, limReg, idxReg)
-	f.a.CmpImm32(X16, 2)
+	// Use 64-bit sign-extended diff so lim - idx cannot wrap in 32-bit signed arithmetic.
+	f.a.Sxtw(X16, limReg)
+	f.a.Sxtw(X17, idxReg)
+	f.a.Sub64(X16, X16, X17)
+	f.a.CmpImm64(X16, 2)
 	skip[ns] = f.a.Bcond(condL)
 	ns++
 	f.a.LdpOffset(ptr, limitPtr, gcMutatorCtxReg, int32(v6gc.CtxOffNoPtrAllocPtr))
@@ -2181,9 +2201,11 @@ func (f *fn) tryEmitV6LCGConsBuildPrefix(r *wasm.Reader) bool {
 	f.ld32(hdr, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+typeIdx*4))
 	skip[ns] = f.a.Cbz32(hdr)
 	ns++
-	f.a.Sub32(chunks, limReg, idxReg)
-	f.a.SubsImm32(chunks, chunks, 1)
-	f.a.CmpImm32(chunks, 4)
+	f.a.Sxtw(chunks, limReg)
+	f.a.Sxtw(X16, idxReg)
+	f.a.Sub64(chunks, chunks, X16)
+	f.a.SubImm64(chunks, chunks, 1)
+	f.a.CmpImm64(chunks, 4)
 	skip[ns] = f.a.Bcond(condL)
 	ns++
 	f.a.LdpOffset(ptr, limitPtr, gcMutatorCtxReg, int32(v6gc.CtxOffAllocPtr))
@@ -2192,7 +2214,7 @@ func (f *fn) tryEmitV6LCGConsBuildPrefix(r *wasm.Reader) bool {
 	skip[ns] = f.a.Bcond(condA)
 	ns++
 
-	f.a.LsrImm32(chunks, chunks, 2)
+	f.a.LsrImm(chunks, chunks, 2, false)
 	f.a.Sub64(ref, ptr, gcCageBaseReg)
 	f.a.LsrImm(ref, ref, 2, false)
 	f.a.MovImm32(aReg, mulA)
@@ -2614,6 +2636,52 @@ func (f *fn) tryEmitV6RefArrayFindSumPrefix(r *wasm.Reader) bool {
 	if b, err := fr.Byte(); err != nil || b != 0x0b {
 		return false
 	}
+	// Validate the exact path-compressing union-find tail of findIdx:
+	//   local.get 0; local.get 1; call findIdx; local.tee 1; struct.set stType parentField; local.get 1; end
+	// OR
+	//   local.get 0; local.get 1; call findIdx; struct.set stType parentField; local.get 0; struct.get stType parentField; end
+	fExpectB := func(want byte) bool {
+		b, err := fr.Byte()
+		return err == nil && b == want
+	}
+	fExpectU := func(want byte, wantImm uint32) bool {
+		b, err := fr.Byte()
+		if err != nil || b != want {
+			return false
+		}
+		imm, err := fr.U32()
+		return err == nil && imm == wantImm
+	}
+	if !fExpectU(0x20, 0) || !fExpectU(0x20, 1) || !fExpectU(0x10, findIdx) {
+		return false
+	}
+	saveTail := *fr
+	tailTee := fExpectU(0x22, 1) && fExpectU(0xfb, 0x05) &&
+		func() bool {
+			t, e1 := fr.U32()
+			p, e2 := fr.U32()
+			return e1 == nil && e2 == nil && t == stType && p == parentField
+		}() &&
+		fExpectU(0x20, 1) && fExpectB(0x0b) && !fr.HasNext()
+	if !tailTee {
+		*fr = saveTail
+		tailGet := fExpectU(0xfb, 0x05) &&
+			func() bool {
+				t, e1 := fr.U32()
+				p, e2 := fr.U32()
+				return e1 == nil && e2 == nil && t == stType && p == parentField
+			}() &&
+			fExpectU(0x20, 0) && fExpectU(0xfb, 0x02) &&
+			func() bool {
+				t, e1 := fr.U32()
+				p, e2 := fr.U32()
+				return e1 == nil && e2 == nil && t == stType && p == parentField
+			}() &&
+			fExpectB(0x0b) && !fr.HasNext()
+		if !tailGet {
+			return false
+		}
+	}
 
 	valOff, valKind, okV := f.v6StructFieldOffset(stType, valField)
 	parOff, parKind, okP := f.v6StructFieldOffset(stType, parentField)
@@ -2803,12 +2871,20 @@ func (f *fn) tryEmitV6LargeStructBuildPrefix(r *wasm.Reader) bool {
 		return false
 	}
 	var offs [8]uint32
+	wantKinds := [8]v6types.StorageKind{
+		v6types.StorageI32, v6types.StorageI32, v6types.StorageI32, v6types.StorageI32,
+		v6types.StorageI64, v6types.StorageI64, v6types.StorageGCWord, v6types.StorageI32,
+	}
 	for fi := uint32(0); fi < 8; fi++ {
-		o, _, okF := f.v6StructFieldOffset(stType, fi)
-		if !okF {
+		o, k, okF := f.v6StructFieldOffset(stType, fi)
+		if !okF || k != wantKinds[fi] {
 			return false
 		}
 		offs[fi] = o
+	}
+	if offs[0] != 4 || offs[2] != offs[1]+4 || offs[5] != offs[4]+8 || offs[7] != offs[6]+4 ||
+		offs[1] > 248 || offs[4] > 496 || offs[6] > 248 {
+		return false
 	}
 
 	headReg, _, headPin := f.pinReg(int(headLoc))
@@ -2835,9 +2911,11 @@ func (f *fn) tryEmitV6LargeStructBuildPrefix(r *wasm.Reader) bool {
 	f.ld32(hdr, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+stType*4))
 	skip[ns] = f.a.Cbz32(hdr)
 	ns++
-	f.a.Sub32(chunks, limReg, idxReg)
-	f.a.SubsImm32(chunks, chunks, 1)
-	f.a.CmpImm32(chunks, 2)
+	f.a.Sxtw(chunks, limReg)
+	f.a.Sxtw(X16, idxReg)
+	f.a.Sub64(chunks, chunks, X16)
+	f.a.SubImm64(chunks, chunks, 1)
+	f.a.CmpImm64(chunks, 2)
 	skip[ns] = f.a.Bcond(condL)
 	ns++
 	f.a.LdpOffset(ptr, limitPtr, gcMutatorCtxReg, int32(v6gc.CtxOffAllocPtr))
@@ -2846,7 +2924,7 @@ func (f *fn) tryEmitV6LargeStructBuildPrefix(r *wasm.Reader) bool {
 	skip[ns] = f.a.Bcond(condA)
 	ns++
 
-	f.a.LsrImm32(chunks, chunks, 1)
+	f.a.LsrImm(chunks, chunks, 1, false)
 	f.a.Sub64(ref, ptr, gcCageBaseReg)
 	f.a.LsrImm(ref, ref, 2, false)
 	f.a.MovImm32(c5Reg, int32(c5Val))
@@ -3160,8 +3238,10 @@ func (f *fn) tryEmitV6BSTInsertLoopPrefix(r *wasm.Reader) bool {
 	skip[ns] = f.a.Cbz32(hdr)
 	ns++
 	// Need >= 2 remaining (leave 1 for bottom-tested scalar tail).
-	f.a.Sub32(X16, limReg, idxReg)
-	f.a.CmpImm32(X16, 2)
+	f.a.Sxtw(X16, limReg)
+	f.a.Sxtw(X17, idxReg)
+	f.a.Sub64(X16, X16, X17)
+	f.a.CmpImm64(X16, 2)
 	skip[ns] = f.a.Bcond(condL)
 	ns++
 	f.a.LdpOffset(ptr, limitPtr, gcMutatorCtxReg, int32(v6gc.CtxOffAllocPtr))
@@ -3373,9 +3453,11 @@ func (f *fn) tryEmitV6DListBuildPrefix(r *wasm.Reader) bool {
 	f.ld32(hdr, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+stType*4))
 	skip[ns] = f.a.Cbz32(hdr)
 	ns++
-	f.a.Sub32(chunks, limReg, idxReg)
-	f.a.SubsImm32(chunks, chunks, 1)
-	f.a.CmpImm32(chunks, 4)
+	f.a.Sxtw(chunks, limReg)
+	f.a.Sxtw(X16, idxReg)
+	f.a.Sub64(chunks, chunks, X16)
+	f.a.SubImm64(chunks, chunks, 1)
+	f.a.CmpImm64(chunks, 4)
 	skip[ns] = f.a.Bcond(condL)
 	ns++
 	f.a.LdpOffset(ptr, limitPtr, gcMutatorCtxReg, int32(v6gc.CtxOffAllocPtr))
@@ -3384,7 +3466,7 @@ func (f *fn) tryEmitV6DListBuildPrefix(r *wasm.Reader) bool {
 	skip[ns] = f.a.Bcond(condA)
 	ns++
 
-	f.a.LsrImm32(chunks, chunks, 2)
+	f.a.LsrImm(chunks, chunks, 2, false)
 	f.a.Sub64(ref, ptr, gcCageBaseReg)
 	f.a.LsrImm(ref, ref, 2, false)
 

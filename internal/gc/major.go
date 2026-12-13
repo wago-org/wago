@@ -9,6 +9,7 @@ package gc
 
 import (
 	"math/bits"
+	"runtime"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -43,6 +44,20 @@ func (s *Store) CollectMajor() {
 func (s *Store) CollectMajorLocked() {
 	if s.cfg.Mode == ModeBumpOnly {
 		return
+	}
+	if s.cfg.Mode == ModeDredge {
+		s.ensureNativeMuLocked()
+		for s.workerScheduled.Load() {
+			prevState := s.state
+			s.state = StateParked
+			s.mu.Unlock()
+			runtime.Gosched()
+			s.mu.Lock()
+			for s.handshakeActive {
+				s.handshakeCond.Wait()
+			}
+			s.state = prevState
+		}
 	}
 	if !s.cycleActive {
 		s.startMajorCycleLocked()
@@ -165,8 +180,8 @@ func (s *Store) startMajorCycleLocked() {
 	s.VisitRoots(true, func(slot *types.WasmRef) {
 		r := *slot
 		if types.IsExternVal(r) {
-			if s.externTab != nil {
-				s.externTab.Mark(r)
+			if et := s.externTab.Load(); et != nil {
+				et.Mark(r)
 			}
 		} else if types.IsHeapRef(r) {
 			s.rootSnapshot = append(s.rootSnapshot, r)
@@ -195,8 +210,8 @@ func (s *Store) startMajorCycleLocked() {
 // with AllocCycle == currentCycle.
 func (s *Store) markRef(ref types.WasmRef) bool {
 	if types.IsExternVal(ref) {
-		if s.externTab != nil {
-			s.externTab.Mark(ref)
+		if et := s.externTab.Load(); et != nil {
+			et.Mark(ref)
 		}
 		return false
 	}
@@ -554,14 +569,16 @@ func (s *Store) finishMajorCycleLocked() {
 		}
 	}
 
-	if s.externTab != nil {
-		freedExterns := s.externTab.Sweep()
+	if et := s.externTab.Load(); et != nil {
+		freedExterns := et.Sweep()
 		s.Stats.ExternHandlesSwept += uint64(freedExterns)
 	}
 
 	s.cycleActive = false
 	s.holeReuseFrozen = false
 	s.sweepIdx = 0
+	s.sweepPtrEnd = len(s.tenuredBlocks)
+	s.sweepNoPtrEnd = len(s.tenuredNoPtrBlocks)
 	s.sweepPending = true
 	s.Stats.MajorCycles++
 
@@ -722,7 +739,7 @@ func (s *Store) evacuateCandidatesLocked(candidates, abortedCandidates []*cage.B
 				b := bits.TrailingZeros64(bitsWord)
 				bitsWord &^= uint64(1) << uint(b)
 				granule := w*64 + b
-				objAddr := blkBase + cage.BlockHeaderSize + uintptr(granule)*cage.GranuleSize
+				objAddr := blkBase + uintptr(granule)*cage.GranuleSize
 				s.visitObjectRefSlots(objAddr, forwardIfNeeded)
 			}
 		}
@@ -793,8 +810,15 @@ func (s *Store) sweepStepLocked(maxBlocks int) {
 	if !s.sweepPending {
 		return
 	}
-	totalPtr := len(s.tenuredBlocks)
-	totalAll := totalPtr + len(s.tenuredNoPtrBlocks)
+	totalPtr := s.sweepPtrEnd
+	if totalPtr > len(s.tenuredBlocks) {
+		totalPtr = len(s.tenuredBlocks)
+	}
+	totalNoPtr := s.sweepNoPtrEnd
+	if totalNoPtr > len(s.tenuredNoPtrBlocks) {
+		totalNoPtr = len(s.tenuredNoPtrBlocks)
+	}
+	totalAll := totalPtr + totalNoPtr
 	swept := 0
 	for s.sweepIdx < totalAll && (maxBlocks < 0 || swept < maxBlocks) {
 		var blk *cage.BlockHeader

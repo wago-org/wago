@@ -318,6 +318,12 @@ func ComputeClosedWorldTagSubtypes(m *wasm.Module) *ClosedWorldTagMap {
 				if h < 0 {
 					h = 0
 				}
+				if op == 0x03 && pN > 0 {
+					// Loop parameters can receive non-constant values on backedges.
+					for s := h; s < len(stk); s++ {
+						stk[s].isConst = false
+					}
+				}
 				ctrl = append(ctrl, ctrlSlot{height: h, resN: rN})
 			case op == 0x05: // else
 				if len(ctrl) > 0 {
@@ -475,9 +481,14 @@ func ComputeClosedWorldTagSubtypes(m *wasm.Module) *ClosedWorldTagMap {
 		return true
 	}
 
-	// Scan global initializers, element segment initializers, and all function bodies.
+	// Scan global initializers, table initializers, element segment initializers, and all function bodies.
 	for i := range m.Globals {
 		if !scanBody(m.Globals[i].Init.BodyBytes) {
+			return nil
+		}
+	}
+	for i := range m.Tables {
+		if !scanBody(m.Tables[i].Init.BodyBytes) {
 			return nil
 		}
 	}

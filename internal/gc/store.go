@@ -57,9 +57,10 @@ type Store struct {
 	closed             atomic.Bool
 
 	// Host handle tables (Section 3.5). externTab is lazily allocated on first
-	// NewExternVal so cold-start Store RSS stays minimal (~3 KiB/Store).
+	// NewExternVal so cold-start Store RSS stays minimal (~3 KiB/Store). Stored
+	// atomically so concurrent DREDGE markers can observe lazy initialization.
 	RootTable roots.WasmRootTable
-	externTab *roots.ExternValTable
+	externTab atomic.Pointer[roots.ExternValTable]
 
 	// Registered root sources (globals, tables, segments, active Wasm stacks).
 	globalRoots  []*types.WasmRef // mutable ref globals
@@ -142,7 +143,11 @@ type Store struct {
 	quarantineEmpty []*cage.BlockHeader
 
 	// Incremental sweep state (SLUICE) / concurrent sweep output (DREDGE).
+	// sweepPtrEnd / sweepNoPtrEnd snapshot slice lengths at cycle end so
+	// mid-sweep tenuredBlocks growth never shifts sweepIdx backwards.
 	sweepIdx          int
+	sweepPtrEnd       int
+	sweepNoPtrEnd     int
 	sweepPending      bool
 	reusableFromSweep chan *cage.BlockHeader
 
@@ -176,10 +181,12 @@ func newStore(e *Engine, id uint32, cfg Config) *Store {
 }
 
 func (s *Store) ensureExternTab() *roots.ExternValTable {
-	if s.externTab == nil {
-		s.externTab = &roots.ExternValTable{}
+	if et := s.externTab.Load(); et != nil {
+		return et
 	}
-	return s.externTab
+	et := &roots.ExternValTable{}
+	s.externTab.Store(et)
+	return et
 }
 
 func (s *Store) ensureSATBQueue() *satbQueue {
@@ -395,6 +402,10 @@ func (s *Store) LeaveRunning() {
 // blocked inside a Go host import (Section 3.7).
 func (s *Store) ParkForHostCall() {
 	s.state = StateParked
+	if s.nativeFastUnlocked {
+		s.nativeFastUnlocked = false
+		return
+	}
 	s.mu.Unlock()
 }
 
@@ -542,10 +553,11 @@ func (s *Store) NewExternVal(val any) types.WasmRef {
 
 // GetExternVal retrieves the Go value for an ExternVal WasmRef.
 func (s *Store) GetExternVal(ref types.WasmRef) (any, bool) {
-	if s.externTab == nil {
+	et := s.externTab.Load()
+	if et == nil {
 		return nil, false
 	}
-	return s.externTab.Get(ref)
+	return et.Get(ref)
 }
 
 // --- SATB Helpers ---
@@ -791,7 +803,10 @@ func (s *Store) AllocArray(typeID types.TypeID, length uint32) (types.WasmRef, e
 	if desc == nil || !desc.IsArray() {
 		return types.NullRef, cage.ErrInvalidSize
 	}
-	size := desc.ObjectSize(length)
+	size, ok := desc.ObjectSizeChecked(length)
+	if !ok {
+		return types.NullRef, cage.ErrInvalidSize
+	}
 	return s.allocObject(desc, size, length, false)
 }
 
@@ -803,7 +818,10 @@ func (s *Store) AllocPretenuredArray(typeID types.TypeID, length uint32) (types.
 	if desc == nil || !desc.IsArray() {
 		return types.NullRef, cage.ErrInvalidSize
 	}
-	size := desc.ObjectSize(length)
+	size, ok := desc.ObjectSizeChecked(length)
+	if !ok {
+		return types.NullRef, cage.ErrInvalidSize
+	}
 	return s.allocObject(desc, size, length, true)
 }
 
