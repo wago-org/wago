@@ -10,7 +10,7 @@
 package arm64
 
 func (f *fn) tracksGCFrameRoots() bool {
-	return f.gcFrameRoots != nil && f.gcFrameRoots.Candidate
+	return f.gcFrameRoots != nil && f.gcFrameRoots.Candidate && !f.v6NoGC
 }
 
 func (f *fn) gcFrameLocal(index int) bool {

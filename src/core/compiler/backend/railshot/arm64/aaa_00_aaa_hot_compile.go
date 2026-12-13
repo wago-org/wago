@@ -1006,6 +1006,11 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc := owner.prepare(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints, immutableTable)
 		sc.v6GCABI = opts.GCV6ABI
+		if sc.v6GCABI && opts.GCFrameRoots != nil {
+			sc.v6FuncNoGC = computeV6FuncNoGC(m, opts.Codegen.Module.GCTypeLayouts)
+		} else {
+			sc.v6FuncNoGC = nil
+		}
 		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 		sc.calleeClobbers = nil
 		sc.mappedOperands = mapOperands
@@ -2309,6 +2314,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.loopMemory = hints.hasLoopMemory()
 	f.gcStructHelpers, f.gcArrayHelpers, f.gcFrameRoots = gcStructHelpers, gcArrayHelpers, gcFrameRoots
 	f.gcDisableLegacyHandleCast = sc.v6GCABI
+	f.v6NoGC = sc.v6GCABI && funcIdx >= 0 && funcIdx < len(sc.v6FuncNoGC) && sc.v6FuncNoGC[funcIdx]
 	f.moduleEH = hints.flags.has(hintModuleEH)
 	f.regMerge = policy.EnabledOption(optRegMerge)
 	f.globalCellReg, f.memSizeReg, f.memLimitReg, f.trapCellReg = regNone, regNone, regNone, regNone
@@ -2419,7 +2425,11 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// tables together, converting each declared-local run only once.
 	f.v6NonNullLocalMask = 0
 	f.v6ArrayRefLocalMask = 0
+	f.v6HeapRefLocalMask = 0
 	f.v6NullCheckedLocalMask = 0
+	f.v6NotI31LocalMask = 0
+	f.v6NonNullStackID = nilNodeID
+	f.v6StructBaseStackID = nilNodeID
 	f.v6FreshNurseryLocalMask = 0
 	f.v6FreshNurseryStackID = nilNodeID
 	f.v6NonNegMask = 0
@@ -2457,6 +2467,20 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		st, ok := f.m.TypeSubType(h.Type().Index)
 		return ok && st.Comp.Kind == wasm.CompArray
 	}
+	isHeapRefValType := func(vt wasm.ValType) bool {
+		if vt.Kind() != wasm.ValRef {
+			return false
+		}
+		h := vt.Ref().Heap()
+		if h.Kind() == wasm.HeapAbs {
+			return h.Abs() == wasm.HeapStruct || h.Abs() == wasm.HeapArray
+		}
+		if h.Kind() != wasm.HeapTypeIndex || f.m == nil {
+			return false
+		}
+		st, ok := f.m.TypeSubType(h.Type().Index)
+		return ok && (st.Comp.Kind == wasm.CompStruct || st.Comp.Kind == wasm.CompArray)
+	}
 	for _, param := range ft.Params {
 		typ := mtOf(param)
 		f.localType[i], f.localSlot[i] = typ, uint32(slots)
@@ -2467,6 +2491,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 			if isArrayRefValType(param) {
 				f.v6ArrayRefLocalMask |= 1 << uint(i)
 			}
+			if isHeapRefValType(param) {
+				f.v6HeapRefLocalMask |= 1 << uint(i)
+			}
 		}
 		slots += typ.stackSlots()
 		i++
@@ -2475,6 +2502,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		typ := mtOf(run.Type)
 		nonNull := run.Type.Kind() == wasm.ValRef && !run.Type.Ref().Nullable()
 		arrRef := isArrayRefValType(run.Type)
+		heapRef := isHeapRefValType(run.Type)
 		nonNeg := typ == mtI32
 		for k := uint32(0); k < run.Count; k++ {
 			f.localType[i], f.localSlot[i] = typ, uint32(slots)
@@ -2484,6 +2512,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 				}
 				if arrRef {
 					f.v6ArrayRefLocalMask |= 1 << uint(i)
+				}
+				if heapRef {
+					f.v6HeapRefLocalMask |= 1 << uint(i)
 				}
 				if nonNeg {
 					f.v6NonNegMask |= 1 << uint(i)
@@ -3062,6 +3093,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		return f.a.B, f.relocs, internalOff, nil
 	}
 
+	f.tryEmitV6EarlyExitGuard(ft, c.BodyBytes, regABI)
 	f.prologue(hints.localScore)
 	f.preloadLoopIntConsts(hints)
 	if buildfeatures.TailCall != 0 {
@@ -3604,11 +3636,12 @@ func (f *fn) zeroDeclaredLocals(localScores []uint32) {
 	if !f.lazyZero {
 		a := f.a
 		pairZeros := f.opt(optEntryZeroPairs)
-		entryInitElision := f.opt(optEntryInitElision) && (f.gcFrameRoots == nil || !f.gcFrameRoots.Candidate)
+		entryInitElision := f.opt(optEntryInitElision)
+		gcCandidate := f.gcFrameRoots != nil && f.gcFrameRoots.Candidate
 		pendingZero := int32(-1)
 		// AArch64 has a zero register (XZR): store it directly, no scratch to clear.
 		for i := f.nParams; i < f.nLocals; i++ {
-			if entryInitElision && i < 64 && localScores[i]&localScoreEntryInitialized != 0 {
+			if entryInitElision && i < 64 && localScores[i]&localScoreEntryInitialized != 0 && (!gcCandidate || !f.gcFrameRoots.TracksLocal(uint32(i))) {
 				if pairZeros {
 					pendingZero = f.flushDeclaredZeroSlot(pendingZero)
 				}

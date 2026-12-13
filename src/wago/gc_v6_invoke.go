@@ -31,7 +31,7 @@ func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 		return nil
 	}
 	imported := uint32(m.ImportedFuncCount())
-	var loopFreeState [32]int8 // 0=unchecked, 1=loop+call free, -1=not
+	var loopFreeState [64]int8 // 0=unchecked, 1=loop+call free, -1=not
 	isLoopFree := func(li int) bool {
 		if li < 0 || li >= len(m.Code) || li >= len(loopFreeState) {
 			return false
@@ -45,29 +45,166 @@ func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 		}
 		return loopFreeState[li] == 1
 	}
-	isTypeLoopFree := func(typeIdx uint32) bool {
-		if imported > 0 {
-			return false
+	// Collect local functions that can ever be referenced as a funcref (declared
+	// in Elements, Globals, or Tables) so closed-world call_indirect / call_ref
+	// checks ignore unreferenced driver functions like `run`.
+	var refFuncsBuilt bool
+	var refFuncsAll bool
+	var refFuncs [64]bool
+	ensureRefFuncs := func() {
+		if refFuncsBuilt {
+			return
 		}
-		found := false
-		for li, ftIdx := range m.FuncTypes {
-			if ftIdx.Index == typeIdx {
-				found = true
-				if !isLoopFree(li) {
+		refFuncsBuilt = true
+		nFuncs := len(m.FuncTypes)
+		if nFuncs > len(refFuncs) {
+			refFuncsAll = true
+			return
+		}
+		markExpr := func(e wasm.Expr) bool {
+			if len(e.BodyBytes) == 0 && len(e.Instrs) == 0 {
+				return true
+			}
+			if len(e.Instrs) != 0 {
+				for _, in := range e.Instrs {
+					if in.Kind == wasm.InstrRefFunc && int(in.Index) < nFuncs {
+						refFuncs[in.Index] = true
+					}
+				}
+				return true
+			}
+			sr := wasm.NewReader(e.BodyBytes)
+			for sr.HasNext() {
+				op, err := sr.Byte()
+				if err != nil {
 					return false
 				}
+				switch op {
+				case 0x0b:
+					return true
+				case 0xd2:
+					idx, err := sr.U32()
+					if err != nil {
+						return false
+					}
+					if int(idx) < nFuncs {
+						refFuncs[idx] = true
+					}
+				case 0xd0, 0x42:
+					if _, err := sr.I64(); err != nil {
+						return false
+					}
+				case 0x23:
+					if _, err := sr.U32(); err != nil {
+						return false
+					}
+				case 0x41:
+					if _, err := sr.I32(); err != nil {
+						return false
+					}
+				case 0x43:
+					if _, err := sr.Bytes(4); err != nil {
+						return false
+					}
+				case 0x44:
+					if _, err := sr.Bytes(8); err != nil {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+			return true
+		}
+		for _, el := range m.Elements {
+			if el.Kind.Kind == wasm.ElemFuncs {
+				for _, fi := range el.Kind.Funcs {
+					if int(fi) < nFuncs {
+						refFuncs[fi] = true
+					}
+				}
+			} else {
+				for _, ex := range el.Kind.Exprs {
+					if !markExpr(ex) {
+						refFuncsAll = true
+						return
+					}
+				}
+			}
+		}
+		for _, g := range m.Globals {
+			if !markExpr(g.Init) {
+				refFuncsAll = true
+				return
+			}
+		}
+		for _, t := range m.Tables {
+			if t.Init != nil && !markExpr(*t.Init) {
+				refFuncsAll = true
+				return
+			}
+		}
+	}
+	isTypeLoopFree := func(typeIdx uint32) bool {
+		if imported > 0 || m.ImportedTableCount() > 0 || m.ImportedGlobalCount() > 0 {
+			return false
+		}
+		for _, exp := range m.Exports {
+			if exp.Index.Kind != wasm.ExternFunc {
+				continue
+			}
+			eIdx := int(exp.Index.Index)
+			if eIdx < len(m.FuncTypes) {
+				if eft, ok := m.TypeFunc(m.FuncTypes[eIdx].Index); ok {
+					for _, pt := range eft.Params {
+						if pt.Kind() == wasm.ValRef {
+							return false
+						}
+					}
+				}
+			}
+		}
+		wantKey, ok := m.StructuralTypeKeyChecked(typeIdx)
+		if !ok {
+			return false
+		}
+		if st, ok := m.TypeSubType(typeIdx); ok && !st.Final {
+			if subs, _ := m.FunctionSubtypeTypeIndexes(typeIdx); len(subs) > 0 {
+				return false
+			}
+		}
+		ensureRefFuncs()
+		found := false
+		for li, ftIdx := range m.FuncTypes {
+			if !refFuncsAll && !refFuncs[li] {
+				continue
+			}
+			k, ok := m.StructuralTypeKeyChecked(ftIdx.Index)
+			if !ok || k != wantKey {
+				continue
+			}
+			found = true
+			if !isLoopFree(li) {
+				return false
 			}
 		}
 		return found
 	}
-	var countedHelperState [32]int8 // 0=unchecked, 1=depth1 counted, 2=depth2 counted, -1=not
+	hasGCTable := false
+	for _, tb := range m.Tables {
+		if tb.Type.Ref.Heap().Kind() != wasm.HeapAbs || tb.Type.Ref.Heap().Abs() != wasm.HeapFunc {
+			hasGCTable = true
+			break
+		}
+	}
+	var countedHelperState [64]int8 // 0=unchecked, 1=depth1 counted, 2=depth2 counted, -1=not
 	isCountedHelper := func(li int) int {
 		if li < 0 || li >= len(m.Code) || li >= len(countedHelperState) {
 			return 0
 		}
 		if countedHelperState[li] == 0 {
 			countedHelperState[li] = -1 // break any mutual recursion
-			k := wasmBodyLeafKind(m.Code[li].BodyBytes, imported, isLoopFree, isTypeLoopFree, nil)
+			k := wasmBodyLeafKind(m.Code[li].BodyBytes, imported, hasGCTable, isLoopFree, isTypeLoopFree, nil)
 			switch k {
 			case 2, 3, 4, 5, 6:
 				countedHelperState[li] = 1
@@ -91,7 +228,7 @@ func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 		}
 		li := int(fidx - imported)
 		if li < len(m.Code) && out[li] == 0 {
-			out[li] = wasmBodyLeafKind(m.Code[li].BodyBytes, imported, isLoopFree, isTypeLoopFree, isCountedHelper)
+			out[li] = wasmBodyLeafKind(m.Code[li].BodyBytes, imported, hasGCTable, isLoopFree, isTypeLoopFree, isCountedHelper)
 		}
 	}
 	return out
@@ -267,7 +404,7 @@ func wasmBodyIsLoopCallFree(body []byte) bool {
 	return true
 }
 
-func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, isTypeLoopFree func(uint32) bool, isCountedHelper func(int) int) uint8 {
+func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree func(int) bool, isTypeLoopFree func(uint32) bool, isCountedHelper func(int) int) uint8 {
 	if len(body) == 0 {
 		return 0
 	}
@@ -340,6 +477,22 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 			hasParkingGC = true
 			hasAnyGC = true
 			winImm = target
+		case 0x11: // call_indirect: bounded if closed-world and every matching target is loop-free
+			var typeIdx uint32
+			if typeIdx, i, ok = fastReadU32(body, i); !ok {
+				return 0
+			}
+			if i, ok = fastSkipLEB(body, i); !ok { // tableIdx
+				return 0
+			}
+			if isTypeLoopFree == nil || !isTypeLoopFree(typeIdx) {
+				return 0
+			}
+			if hasGCTable {
+				hasParkingGC = true
+				hasAnyGC = true
+			}
+			winImm = typeIdx
 		case 0x14: // call_ref: bounded if every function of this type in the module is loop-free & call-free
 			var typeIdx uint32
 			if typeIdx, i, ok = fastReadU32(body, i); !ok {
@@ -351,12 +504,24 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 			hasParkingGC = true
 			hasAnyGC = true
 			winImm = typeIdx
+		case 0x25, 0x26: // table.get / table.set (O(1), no loops)
+			if i, ok = fastSkipLEB(body, i); !ok {
+				return 0
+			}
+			if hasGCTable {
+				hasParkingGC = true
+				hasAnyGC = true
+			}
+		case 0xFC: // misc: allow trunc_sat_* (subcodes 0..7) which are 1-instruction scalar ops
+			var sub uint32
+			if sub, i, ok = fastReadU32(body, i); !ok || sub > 7 {
+				return 0
+			}
 		case 0x06, 0x07, 0x08, 0x09, 0x0A, // throw / try / catch
-			0x11, 0x12, 0x13, 0x15, // call_indirect / return_call* / return_call_ref
+			0x12, 0x13, 0x15, // return_call* / return_call_ref
 			0x1F,       // try_table
-			0x25, 0x26, // table.get / table.set
-			0x40,             // memory.grow
-			0xFC, 0xFD, 0xFE: // misc / simd / threads
+			0x40,       // memory.grow
+			0xFD, 0xFE: // simd / threads
 			return 0
 		case 0xFB: // v6 GC ops
 			hasAnyGC = true
@@ -715,7 +880,22 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 			}
 			winImm = cnt
 		case 0x1C: // select t*
-			return 0
+			var cnt uint32
+			if cnt, i, ok = fastReadU32(body, i); !ok {
+				return 0
+			}
+			for j := uint32(0); j < cnt; j++ {
+				if i >= n {
+					return 0
+				}
+				b := body[i]
+				i++
+				if b == 0x63 || b == 0x64 {
+					if i, ok = fastSkipLEB(body, i); !ok {
+						return 0
+					}
+				}
+			}
 		case 0x41: // i32.const
 			var v int32
 			if v, i, ok = fastReadI32(body, i); !ok {
@@ -975,14 +1155,22 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 	return out, nil, true
 }
 
-// callV6HostLoopPrepared wraps CallWithHostBasePrepared with the established
-// native sync panic recovery so GC helper traps (gcStructHelperTrap) convert to
-// ordinary Wasm trap errors and never bypass LeaveNativeCleanBoundary or
-// invocation admission cleanup.
-func (in *Instance) callV6HostLoopPrepared(entry uintptr, bounded bool) (err error) {
+// callV6HostLoopPrepared executes the prepared native entry directly with zero
+// defer overhead on the common tc==0 fast path, and wraps host-callback / trap
+// completion with recoverNativeSyncPanicCompletion so GC helper traps
+// (gcStructHelperTrap) convert to ordinary Wasm trap errors and never bypass
+// LeaveNativeCleanBoundary or invocation admission cleanup.
+func (in *Instance) callV6HostLoopPrepared(entry uintptr, bounded bool) error {
+	if ok, err := in.eng.CallWithHostBasePreparedFast(entry, in.serArgs, in.jm.LinMemBase(), in.trap, in.results, bounded); ok {
+		return err
+	}
+	return in.finishV6HostLoopPrepared(bounded)
+}
+
+func (in *Instance) finishV6HostLoopPrepared(bounded bool) (err error) {
 	returned := false
 	defer recoverNativeSyncPanicCompletion(&err, &returned)
-	err = in.eng.CallWithHostBasePrepared(entry, in.serArgs, in.jm.LinMemBase(), in.trap, in.results, in.ctrl, in.v6Dispatch, bounded)
+	err = in.eng.FinishHostBasePrepared(in.serArgs, in.jm.LinMemBase(), in.trap, in.results, in.ctrl, in.v6Dispatch, bounded)
 	returned = true
 	return err
 }

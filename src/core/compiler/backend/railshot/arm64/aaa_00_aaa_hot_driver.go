@@ -129,6 +129,7 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 		f.prepareStoreForward(op)
 		if (op <= 0x15 && op != 0x04) || op == 0x1f {
 			f.v6StructBaseLocal = 0
+			f.v6StructBaseStackID = nilNodeID
 		}
 		switch op {
 		case 0x00: // unreachable
@@ -235,6 +236,7 @@ func (f *fn) completeIntegerRun(r *wasm.Reader) {
 func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 	if op <= 0x15 || op == 0x1f {
 		f.v6StructBaseLocal = 0
+		f.v6StructBaseStackID = nilNodeID
 	}
 	switch op {
 	case 0x08: // throw
@@ -362,6 +364,7 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 		written := int(x) + f.localBase
 		if written+1 == f.v6StructBaseLocal {
 			f.v6StructBaseLocal = 0
+			f.v6StructBaseStackID = nilNodeID
 		}
 		if f.gcDisableLegacyHandleCast && written >= 0 && written < 64 {
 			if f.v6IfGuardDepth != 0 && (written == f.v6IfGuardIdx || written == f.v6IfGuardBound) {
@@ -592,7 +595,7 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 		if buildfeatures.TypedFunctionReferences == 0 {
 			return fmt.Errorf("arm64: opcode 0x%02x is disabled in this build", op)
 		}
-		f.refAsNonNull()
+		f.refAsNonNull(r)
 	case 0xd5: // br_on_null
 		if buildfeatures.TypedFunctionReferences == 0 {
 			return fmt.Errorf("arm64: opcode 0x%02x is disabled in this build", op)

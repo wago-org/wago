@@ -1037,19 +1037,20 @@ func (f *fn) brOnNull(r *wasm.Reader) error {
 	ref := f.materialize(value)
 	idx, err := r.U32()
 	if err != nil {
+		f.release(ref)
 		return err
 	}
 	fi := f.sourceLabelFrame(idx)
 	if fi < 0 {
+		f.release(ref)
 		return errBadLabel
 	}
 	fr := &f.ctrl[fi]
+	f.pinned = f.pinned.add(ref)
 	f.convergeBranchLocals(fr)
 	d := f.depth()
 	f.flush()
-	refSlot := f.allocSpillSlot()
-	f.st64(SP, f.spillOff(refSlot), ref)
-	f.release(ref)
+	f.pinned = f.pinned.remove(ref)
 	over := f.zeroBranch(ref, true, false)
 	if fr.has(ctrlRegMerge1) {
 		f.branchEdgeToMerge1(fr, d)
@@ -1059,9 +1060,11 @@ func (f *fn) brOnNull(r *wasm.Reader) error {
 	f.restoreBranchHandlers(fi)
 	f.branchJump(fr)
 	f.patchBranch19(over, f.a.Len())
-	fallthroughRef := f.allocReg(0)
-	f.ld64(fallthroughRef, SP, f.spillOff(refSlot))
-	f.pushReg(fallthroughRef, mtI64).st.setGCRoot(gcRoot)
+	e := f.pushReg(ref, mtI64)
+	e.st.setGCRoot(gcRoot)
+	if f.gcDisableLegacyHandleCast {
+		f.v6NonNullStackID = f.s.id(e)
+	}
 	return nil
 }
 
@@ -1069,16 +1072,31 @@ func (f *fn) brOnNonNull(r *wasm.Reader) error {
 	value := f.popValue()
 	gcRoot := value.st.hasGCRoot()
 	ref := f.materialize(value)
-	f.pushReg(ref, mtI64).st.setGCRoot(gcRoot)
 	idx, err := r.U32()
 	if err != nil {
+		f.release(ref)
 		return err
 	}
 	fi := f.sourceLabelFrame(idx)
 	if fi < 0 {
+		f.release(ref)
 		return errBadLabel
 	}
 	fr := &f.ctrl[fi]
+	if fr.has(ctrlRegMerge1) && fr.branchArity() == 1 {
+		f.pinned = f.pinned.add(ref)
+		f.convergeBranchLocals(fr)
+		f.flush()
+		f.pinned = f.pinned.remove(ref)
+		over := f.zeroBranch(ref, true, true)
+		f.a.MovReg64(mergeReg, ref)
+		f.restoreBranchHandlers(fi)
+		f.branchJump(fr)
+		f.patchBranch19(over, f.a.Len())
+		f.release(ref)
+		return nil
+	}
+	f.pushReg(ref, mtI64).st.setGCRoot(gcRoot)
 	f.convergeBranchLocals(fr)
 	allTypes := append([]machineType(nil), f.currentLogicalTypes()...)
 	d := len(allTypes)

@@ -522,6 +522,7 @@ type fn struct {
 	gcI31Induction            bool
 	gcStructHelpers           bool
 	gcDisableLegacyHandleCast bool
+	v6NoGC                    bool // v6-only: function and transitive callees never allocate or enter GC helpers
 	v6ArrLoopDepth            int
 	v6ArrSavedRegMerge        bool
 	v6AllocLoopDepth          int
@@ -551,14 +552,19 @@ type fn struct {
 	v6ArrLenLocal             [64]int16
 	v6NonNullLocalMask        uint64
 	v6ArrayRefLocalMask       uint64 // locals whose Wasm type is a concrete array reference
+	v6HeapRefLocalMask        uint64 // locals whose Wasm type is a concrete struct/array reference (never i31/extern)
 	v6NullCheckedLocalMask    uint64
+	v6NotI31LocalMask         uint64 // locals provably not i31 (e.g. else-arm of ref.test (ref i31))
+	v6NonNullStackID          nodeID // stack value provably non-null (e.g. non-null ref.cast result)
 	v6FreshNurseryLocalMask   uint64 // locals provably holding a <=8 KiB nursery object allocated since last safepoint/flush
 	v6FreshNurseryStackID     nodeID // stack value provably holding a <=8 KiB nursery object allocated since last safepoint/flush
 	v6IfEntryNullChecked      [32]uint64
+	v6IfEntryNotI31           [32]uint64
 	v6IfEntryStructBase       [32]int
 	v6IfThenEndNullChecked    [32]uint64
 	v6IfThenUnreachable       [32]bool
 	v6IfFalseNonNull          [32]int8
+	v6IfFalseNotI31           [32]int8
 	v6NonNegMask              uint64
 	v6LastCmpDepth            int
 	v6LastCmpIdx              int
@@ -566,7 +572,18 @@ type fn struct {
 	v6IfGuardDepth            int
 	v6IfGuardIdx              int
 	v6IfGuardBound            int
-	v6StructBaseLocal         int // 1-based local index whose decoded 64-bit cage ptr is cached in X15 (0 = none)
+	v6StructBaseLocal         int    // 1-based local index whose decoded 64-bit cage ptr is cached in X15 (0 = none)
+	v6StructBaseStackID       nodeID // stack value whose decoded 64-bit cage ptr is cached in X15 (nilNodeID = none)
+	v6LastRefTestNode         nodeID
+	v6LastRefTestLocal        int32 // 1-based local index tested by v6LastRefTestNode (0 = none)
+	v6LastRefTestHeap         int64
+	v6LastRefTestNullable     bool
+	v6LastRefTestExact        bool
+	v6LastRefTestX15          bool
+	v6ProvenTypeLocal         int32 // 1-based local index whose ref.test succeeded on current then-arm (0 = none)
+	v6ProvenTypeHeap          int64
+	v6ProvenTypeNullable      bool
+	v6ProvenTypeExact         bool
 	gcArrayHelpers            bool
 	gcFrameRoots              *shared.GCFrameRootPlan
 	gcCallsiteIndex           int
@@ -697,6 +714,7 @@ type scratch struct {
 	nativeImportFast  bool // isolated guarded variant compilation only
 	taskDirectCalls   bool // the local call graph stays in native code
 	v6GCABI           bool
+	v6FuncNoGC        []bool
 	calleeSavedGP     regMask
 	calleeSavedFP     regMask
 	calleeClobbers    []calleeClobberSummary
@@ -1310,6 +1328,10 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	var pressureOnce sync.Once
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints, immutableTable)
 	v6GCABI := opts.GCV6ABI
+	var v6FuncNoGC []bool
+	if v6GCABI && opts.GCFrameRoots != nil {
+		v6FuncNoGC = computeV6FuncNoGC(m, opts.Codegen.Module.GCTypeLayouts)
+	}
 	calleeSavedGP, calleeSavedFP := moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 	for i := range states {
 		states[i].scratch = newCompileScratch(stackCap)
@@ -1327,6 +1349,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.classifier = classifier
 		states[i].scratch.taskDirectCalls = taskDirectCalls
 		states[i].scratch.v6GCABI = v6GCABI
+		states[i].scratch.v6FuncNoGC = v6FuncNoGC
 		states[i].scratch.calleeSavedGP = calleeSavedGP
 		states[i].scratch.calleeSavedFP = calleeSavedFP
 		states[i].scratch.moduleTypes = moduleTypes

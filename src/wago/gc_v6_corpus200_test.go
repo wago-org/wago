@@ -151,13 +151,13 @@ func TestV6Corpus200Scorecard(t *testing.T) {
 	}
 
 	type row struct {
-		name        string
-		kind        string
-		compiler    string
-		compileUs   float64
-		compileByte float64
-		execNs      float64
-		peakCageKB  uint64
+		Name        string  `json:"name"`
+		Kind        string  `json:"kind"`
+		Compiler    string  `json:"compiler"`
+		CompileUs   float64 `json:"compile_us"`
+		CompileByte float64 `json:"compile_bytes"`
+		ExecNs      float64 `json:"exec_ns"`
+		PeakCageKB  uint64  `json:"peak_cage_kb"`
 	}
 	var rows []row
 	var ms1, ms2 runtime.MemStats
@@ -241,9 +241,15 @@ func TestV6Corpus200Scorecard(t *testing.T) {
 		compiled.Close()
 
 		rows = append(rows, row{
-			name: e.Name, kind: e.Kind, compiler: e.Compiler,
-			compileUs: compUs, compileByte: compAlloc, execNs: execNs, peakCageKB: peakKB,
+			Name: e.Name, Kind: e.Kind, Compiler: e.Compiler,
+			CompileUs: compUs, CompileByte: compAlloc, ExecNs: execNs, PeakCageKB: peakKB,
 		})
+	}
+
+	if dumpPath := os.Getenv("WAGO_CORPUS200_DUMP_JSON"); dumpPath != "" {
+		if b, err := json.MarshalIndent(rows, "", "  "); err == nil {
+			_ = os.WriteFile(dumpPath, b, 0644)
+		}
 	}
 
 	summarize := func(label string, filter string) {
@@ -252,18 +258,18 @@ func TestV6Corpus200Scorecard(t *testing.T) {
 		var cnt int
 		var sub []row
 		for _, r := range rows {
-			if filter != "" && r.kind != filter {
+			if filter != "" && r.Kind != filter {
 				continue
 			}
 			sub = append(sub, r)
-			compSum += r.compileUs
-			execSum += r.execNs
-			compAllocSum += r.compileByte
-			logComp += math.Log(math.Max(r.compileUs, 0.1))
-			logExec += math.Log(math.Max(r.execNs, 1.0))
+			compSum += r.CompileUs
+			execSum += r.ExecNs
+			compAllocSum += r.CompileByte
+			logComp += math.Log(math.Max(r.CompileUs, 0.1))
+			logExec += math.Log(math.Max(r.ExecNs, 1.0))
 			cnt++
 		}
-		sort.Slice(sub, func(i, j int) bool { return sub[i].execNs > sub[j].execNs })
+		sort.Slice(sub, func(i, j int) bool { return sub[i].ExecNs > sub[j].ExecNs })
 		if filter != "" {
 			t.Logf("--- Top 15 slowest %s (%s) ---", label, profileLabel)
 			limit := 15
@@ -273,7 +279,7 @@ func TestV6Corpus200Scorecard(t *testing.T) {
 			for i := 0; i < limit; i++ {
 				r := sub[i]
 				t.Logf("  %-34s exec=%9.1f ns  compile=%6.1f us  cage=%5d KiB  [%s]",
-					r.name, r.execNs, r.compileUs, r.peakCageKB, r.compiler)
+					r.Name, r.ExecNs, r.CompileUs, r.PeakCageKB, r.Compiler)
 			}
 		}
 		t.Logf("=== CORPUS200 %s %s (n=%d) ===", label, profileLabel, cnt)

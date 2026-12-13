@@ -1120,8 +1120,10 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		ifDepth := len(f.ctrl)
 		if f.gcDisableLegacyHandleCast && ifDepth < len(f.v6IfEntryNullChecked) {
 			f.v6IfEntryNullChecked[ifDepth] = f.v6NullCheckedLocalMask
+			f.v6IfEntryNotI31[ifDepth] = f.v6NotI31LocalMask
 			f.v6IfEntryStructBase[ifDepth] = 0
 			f.v6IfFalseNonNull[ifDepth] = 0
+			f.v6IfFalseNotI31[ifDepth] = 0
 		}
 		if !fr.has(ctrlCallFreeRegion) {
 			f.convergeFrameEntryState(&fr) // header snapshot: else entry / cond-false edge state
@@ -1168,6 +1170,18 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 			}
 			return nil
 		}
+		var provenLocal int32
+		var provenHeap int64
+		var provenNullable, provenExact, provenX15 bool
+		if f.gcDisableLegacyHandleCast && f.v6LastRefTestLocal != 0 && f.s.back() != nil && f.s.id(f.s.back()) == f.v6LastRefTestNode {
+			provenLocal = f.v6LastRefTestLocal
+			provenHeap = f.v6LastRefTestHeap
+			provenNullable = f.v6LastRefTestNullable
+			provenExact = f.v6LastRefTestExact
+			provenX15 = f.v6LastRefTestX15
+		}
+		f.v6LastRefTestLocal = 0
+		f.v6LastRefTestX15 = false
 		creg, cOwned := f.materializeRead(f.popValue()) // the test only reads: a pinned local needs no copy
 		fr.height = f.depth() - pN
 		f.setFrameBaseTypes(&fr, f.currentLogicalTypes()[:fr.height])
@@ -1182,6 +1196,25 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		}
 		if cOwned {
 			f.release(creg)
+		}
+		if f.gcDisableLegacyHandleCast && ifDepth < len(f.v6IfEntryStructBase) {
+			f.v6IfEntryStructBase[ifDepth] = f.v6StructBaseLocal
+		}
+		if provenLocal != 0 {
+			f.v6ProvenTypeLocal = provenLocal
+			f.v6ProvenTypeHeap = provenHeap
+			f.v6ProvenTypeNullable = provenNullable
+			f.v6ProvenTypeExact = provenExact
+			if !provenNullable {
+				f.v6MarkLocalNullChecked(int(provenLocal - 1))
+			}
+			if provenHeap == -20 && !provenNullable && provenLocal <= 64 && ifDepth < len(f.v6IfFalseNotI31) {
+				f.v6IfFalseNotI31[ifDepth] = int8(provenLocal)
+			}
+			if provenX15 && !(f.pinned.union(f.pinnedLocalMask).union(f.reserved)).has(X15) && f.regUser[X15] == nilNodeID {
+				f.v6StructBaseLocal = int(provenLocal)
+				f.v6StructBaseStackID = nilNodeID
+			}
 		}
 	} else {
 		fr.height = f.depth() - pN
@@ -1619,6 +1652,7 @@ func (f *fn) opEndInner(r *wasm.Reader, last int, fr ctrlFrame) error {
 	} else {
 		f.v6NullCheckedLocalMask = 0
 	}
+	f.v6NotI31LocalMask = 0
 	if f.v6AllocLoopDepth == last+1 {
 		if !f.unreachable {
 			f.flushV6HoistedAllocPtr()
@@ -1678,11 +1712,27 @@ func (f *fn) branchToFrame(fi int, after ...*wasm.Reader) {
 	}
 	f.convergeBranchLocals(fr)
 	a, d := fr.branchArity(), f.depth()
-	f.flush()
-	if fr.has(ctrlRegMerge1) {
-		f.branchEdgeToMerge1(fr, d)
+	if fr.has(ctrlRegMerge1) && d > 0 && f.s.back() != nil && !fr.res0.isFloat() {
+		f.recordGCBranchResults(fr, 1)
+		top := f.popValue()
+		r, owned := f.materializeRead(top)
+		mreg := f.frameMergeGPReg(fr)
+		if r != mreg {
+			f.a.MovReg64(mreg, r)
+		}
+		if owned {
+			f.release(r)
+		}
+		f.pinned = f.pinned.add(mreg)
+		f.flush()
+		f.pinned = f.pinned.remove(mreg)
 	} else {
-		f.moveBranchValues(fr, d, a)
+		f.flush()
+		if fr.has(ctrlRegMerge1) {
+			f.branchEdgeToMerge1(fr, d)
+		} else {
+			f.moveBranchValues(fr, d, a)
+		}
 	}
 	f.restoreBranchHandlers(fi)
 	f.branchJump(fr, after...)

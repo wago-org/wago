@@ -152,6 +152,9 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 			return err
 		}
 		f.materializePendingTraps()
+		if f.v6TryEmitRefCastStructGetDirect(heap, sub == 23, exactTarget, r) {
+			return nil
+		}
 		if f.v6TryEmitRefCastDirect(heap, sub == 23, exactTarget) {
 			return nil
 		}
@@ -226,9 +229,10 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 		return f.callGCStructHelper(gcStructRefCast, []wasm.ValType{anyref, wasm.I64, wasm.I32, wasm.I32}, []wasm.ValType{anyref})
 	}
 	if sub == 26 || sub == 27 {
-		if sub == 27 && f.gcDisableLegacyHandleCast {
+		if f.gcDisableLegacyHandleCast && (sub == 27 || f.moduleHasOnlyLocalFuncRefs()) {
 			// Hard Invariant 2: unified 32-bit WasmRef encoding across any/extern/exn.
-			// extern.convert_any on a 32-bit v6 anyref emits 0 instructions!
+			// extern.convert_any (and any.convert_extern in closed-world modules where
+			// no 64-bit host externref can enter) emits 0 instructions!
 			if top := f.s.back(); top != nil && top.elemKind() == ekValue && f.tracksGCFrameRoots() {
 				top.st.setGCRoot(true)
 			}
@@ -369,7 +373,12 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 			}
 			if f.v6StructBaseLocal == fusedSetLocal+1 {
 				f.v6StructBaseLocal = 0
+				f.v6StructBaseStackID = nilNodeID
 			}
+			f.v6ProvenTypeLocal = int32(fusedSetLocal + 1)
+			f.v6ProvenTypeHeap = int64(typeIndex)
+			f.v6ProvenTypeNullable = false
+			f.v6ProvenTypeExact = true
 			f.stats.peep("gc-v6-struct-new-local-set-fuse")
 			return nil
 		}
@@ -1100,7 +1109,6 @@ func (f *fn) emitGCBranchCast(sub uint32, r *wasm.Reader) error {
 			canInline = f.v6CanInlineConcreteTypeCheck(uint32(target), exactTarget)
 		}
 		if canInline {
-			f.flush()
 			if f.v6TryEmitRefTestDirect(target, flags&2 != 0, exactTarget) {
 				return f.brOnCastResult(depth, sub == 24)
 			}

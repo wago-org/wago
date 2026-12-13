@@ -241,6 +241,21 @@ func (c *Collector) v6Close() {
 	c.v6 = nil
 }
 
+// v6MarkDirtyIfNursery sets MutatorCtx.DirtyGlobals = 1 only when child is a
+// heap reference pointing into a Nursery chunk. Pretenured/tenured objects,
+// null, i31, and extern handles cannot create tenured->nursery edges, so
+// skipping DirtyGlobals preserves O(1) LeaveNativeCleanBoundary fast resets.
+func (c *Collector) v6MarkDirtyIfNursery(child Ref) {
+	r := v6types.WasmRef(child)
+	if !v6types.IsHeapRef(r) {
+		return
+	}
+	cg := c.v6.store.Engine.Cage
+	if cage.EntryKind(cg.LookupAddr(cg.RefToAddr(r))) == cage.ChunkNursery {
+		c.v6.store.Ctx.DirtyGlobals = 1
+	}
+}
+
 // ResetEpoch invokes the v6 Store's opt-in request-boundary ResetEpoch()
 // (Section 5.2). On legacy profiles this is a no-op.
 func (c *Collector) ResetEpoch() {

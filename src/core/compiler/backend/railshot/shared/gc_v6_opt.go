@@ -46,6 +46,7 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 		return m, false
 	}
 	importedFuncs := uint32(m.ImportedFuncCount())
+	uniqueCallRef := computeClosedWorldUniqueCallRefTargets(m)
 	var cloned []wasm.Func
 	bufPtr := srInstPool.Get().(*[]srInst)
 	instsBuf := *bufPtr
@@ -62,14 +63,20 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 		body := fn.BodyBytes
 		hasGC := bytes.IndexByte(body, 0xfb) >= 0
 		hasLoop := bytes.IndexByte(body, 0x03) >= 0
-		hasCall := bytes.IndexByte(body, 0x10) >= 0
+		hasCall := bytes.IndexByte(body, 0x10) >= 0 || bytes.IndexByte(body, 0x12) >= 0
+		hasCallRef := len(uniqueCallRef) > 0 && (bytes.IndexByte(body, 0x14) >= 0 || bytes.IndexByte(body, 0x15) >= 0)
 		canSR := hasGC && len(fn.Locals.Runs) > 0
 		canRotate := hasLoop
 		canTailRec := hasCall && len(ft.Params) >= 1 && len(ft.Params) <= 8 && len(ft.Results) <= 1 && len(body) <= 512 && len(body) >= 10
 		canInlineRec := len(ft.Params) >= 1 && len(ft.Params) <= 2 && len(ft.Results) == 1 && len(body) <= 160 && len(body) >= 10 && hasCall
 		canCSE := hasGC
 		canInlineLeaf := hasCall && len(body) <= 4096
-		if !canSR && !canRotate && !canTailRec && !canInlineRec && !canCSE && !canInlineLeaf {
+		nDeclLocals := 0
+		for _, run := range fn.Locals.Runs {
+			nDeclLocals += int(run.Count)
+		}
+		canCoalesce := nDeclLocals >= 8
+		if !canSR && !canRotate && !canTailRec && !canInlineRec && !canCSE && !canInlineLeaf && !canCoalesce && !hasCallRef {
 			continue
 		}
 
@@ -82,6 +89,53 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 			continue
 		}
 
+		if hasCallRef {
+			if f2, ok := devirtualizeCallRefFunc(fn, insts, uniqueCallRef); ok {
+				fn = f2
+				changed = true
+				hasCall = true
+				canInlineLeaf = len(fn.BodyBytes) <= 4096
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+		}
+
+		if hasGC {
+			if f2, ok := elideExternAnyRoundtripFunc(fn, insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+			if f2, ok := scalarReplaceLocalBoxesFunc(m, ft, fn, insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+			if f2, ok := sinkArraySetOperandsFunc(m, ft, fn, insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+		}
 		if canSR {
 			if f2, ok := scalarReplaceFunc(m, ft, fn, insts); ok {
 				fn = f2
@@ -95,6 +149,52 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 			}
 		}
 		if canRotate {
+			if f2, ok := elimLoopParamsFunc(m, ft, fn, insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+			if f2, ok := elimBlockResultLoopBackedgeFunc(fn, insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+			for pass := 0; pass < 3; pass++ {
+				f2, ok := fuseShortCircuitAndIfFunc(fn, insts)
+				if !ok {
+					break
+				}
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+			if hasGC {
+				if f2, ok := hoistLoopInvariantStructGetFunc(m, ft, fn, insts); ok {
+					fn = f2
+					changed = true
+					insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+					if decoded {
+						instsBuf = insts
+					} else {
+						goto commit
+					}
+				}
+			}
 			for pass := 0; pass < 4; pass++ {
 				f2, ok := rotateTopTestedLoopsFunc(fn, insts)
 				if !ok {
@@ -109,8 +209,42 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 					goto commit
 				}
 			}
+			if hasGC {
+				if f2, ok := hoistLoopInvariantStructGetFunc(m, ft, fn, insts); ok {
+					fn = f2
+					changed = true
+					insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+					if decoded {
+						instsBuf = insts
+					} else {
+						goto commit
+					}
+				}
+			}
 		}
 		if canTailRec {
+			if bytes.IndexByte(fn.BodyBytes, 0x10) >= 0 {
+				if f2, ok := optimizeTailPositionCallsFunc(m, ft, fn, importedFuncs, insts); ok {
+					fn = f2
+					changed = true
+					insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+					if decoded {
+						instsBuf = insts
+					} else {
+						goto commit
+					}
+				}
+			}
+			if f2, ok := inlineMutualTailCallFunc(m, ft, fn, importedFuncs, importedFuncs+uint32(i), insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
 			if f2, ok := tailRecToLoopFunc(ft, fn, importedFuncs+uint32(i), insts); ok {
 				fn = f2
 				changed = true
@@ -174,6 +308,41 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 					goto commit
 				}
 			}
+			if bytes.IndexByte(fn.BodyBytes, 0x10) >= 0 {
+				if f2, ok := inlineStructuredHelpersFunc(m, ft, fn, importedFuncs, importedFuncs+uint32(i), insts); ok {
+					fn = f2
+					changed = true
+					insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+					if decoded {
+						instsBuf = insts
+					} else {
+						goto commit
+					}
+					if hasGC && bytes.IndexByte(fn.BodyBytes, 0x03) >= 0 {
+						if f3, ok := hoistLoopInvariantStructGetFunc(m, ft, fn, insts); ok {
+							fn = f3
+							insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+							if decoded {
+								instsBuf = insts
+							} else {
+								goto commit
+							}
+						}
+					}
+				}
+			}
+		}
+		if hasCall && bytes.IndexByte(fn.BodyBytes, 0x10) >= 0 {
+			if f2, ok := optimizeTailPositionCallsFunc(m, ft, fn, importedFuncs, insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
 		}
 		if canCSE && bytes.IndexByte(fn.BodyBytes, 0xfb) >= 0 {
 			if bytes.IndexByte(fn.BodyBytes, 0xd1) >= 0 {
@@ -189,6 +358,18 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 				}
 			}
 			if f2, ok := cseImmutableStructGetFunc(m, ft, fn, insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+		}
+		if canCoalesce || changed {
+			if f2, ok := coalesceWasmGCLocalsFunc(ft, fn, insts); ok {
 				fn = f2
 				changed = true
 			}
@@ -717,6 +898,12 @@ func rotateTopTestedLoopsFunc(fn wasm.Func, insts []srInst) (wasm.Func, bool) {
 								bodyOK = false
 							}
 						}
+					case 0x0e, 0xd5, 0xd6:
+						bodyOK = false
+					case 0xfb:
+						if insts[j].sub == 24 || insts[j].sub == 25 {
+							bodyOK = false
+						}
 					}
 					if ifEnd >= 0 || !bodyOK {
 						break
@@ -782,6 +969,12 @@ func rotateTopTestedLoopsFunc(fn wasm.Func, insts []srInst) (wasm.Func, bool) {
 					if !(depth == 0 && op == 0x0c && insts[j].imm1 == 0 && j+1 < len(insts) && insts[j+1].op == 0x0b) {
 						bodyOK = false
 					}
+				}
+			case 0x0e, 0xd5, 0xd6:
+				bodyOK = false
+			case 0xfb:
+				if insts[j].sub == 24 || insts[j].sub == 25 {
+					bodyOK = false
 				}
 			}
 			if loopEnd >= 0 || !bodyOK {
@@ -1331,12 +1524,48 @@ func decodeSRInstsInto(body []byte, out []srInst) ([]srInst, bool) {
 					return nil, false
 				}
 			}
-		case 0x0c, 0x0d, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24, 0xd2:
+		case 0x0c, 0x0d, 0x10, 0x12, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x3f, 0x40, 0xd2, 0xd5, 0xd6:
 			v, err := r.U32()
 			if err != nil {
 				return nil, false
 			}
 			imm1 = v
+		case 0x0e: // br_table: vec(labelidx) + default labelidx
+			cnt, err := r.U32()
+			if err != nil || cnt > 4096 {
+				return nil, false
+			}
+			for k := uint32(0); k <= cnt; k++ {
+				if _, err := r.U32(); err != nil {
+					return nil, false
+				}
+			}
+		case 0x11, 0x13: // call_indirect, return_call_indirect: typeidx + tableidx
+			v1, err := r.U32()
+			if err != nil {
+				return nil, false
+			}
+			v2, err := r.U32()
+			if err != nil {
+				return nil, false
+			}
+			imm1, imm2 = v1, v2
+		case 0x1c: // typed select: vec(valtype)
+			cnt, err := r.U32()
+			if err != nil || cnt > 16 {
+				return nil, false
+			}
+			for k := uint32(0); k < cnt; k++ {
+				vt, err := r.Byte()
+				if err != nil {
+					return nil, false
+				}
+				if vt == 0x63 || vt == 0x64 {
+					if _, err := r.S33(); err != nil {
+						return nil, false
+					}
+				}
+			}
 		case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
 			0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
 			0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e:
@@ -1373,13 +1602,13 @@ func decodeSRInstsInto(body []byte, out []srInst) ([]srInst, bool) {
 			}
 			sub = s
 			switch sub {
-			case 0, 1, 6, 7, 11, 12, 13, 14:
+			case 0, 1, 6, 7, 11, 12, 13, 14, 16:
 				v, err := r.U32()
 				if err != nil {
 					return nil, false
 				}
 				imm1 = v
-			case 2, 3, 4, 5:
+			case 2, 3, 4, 5, 8, 9, 10, 17, 18, 19:
 				v1, err := r.U32()
 				if err != nil {
 					return nil, false
@@ -1392,6 +1621,43 @@ func decodeSRInstsInto(body []byte, out []srInst) ([]srInst, bool) {
 			case 15, 26, 27, 28, 29, 30:
 			case 20, 21, 22, 23: // ref.test / ref.test_null / ref.cast / ref.cast_null
 				if _, err := r.S33(); err != nil {
+					return nil, false
+				}
+			case 24, 25: // br_on_cast / br_on_cast_fail: flags byte + labelidx + ht1 + ht2
+				if _, err := r.Byte(); err != nil {
+					return nil, false
+				}
+				lbl, err := r.U32()
+				if err != nil {
+					return nil, false
+				}
+				imm1 = lbl
+				if _, err := r.S33(); err != nil {
+					return nil, false
+				}
+				if _, err := r.S33(); err != nil {
+					return nil, false
+				}
+			default:
+				return nil, false
+			}
+		case 0xfc: // saturating float-to-int & bulk memory/table ops
+			s, err := r.U32()
+			if err != nil {
+				return nil, false
+			}
+			sub = s
+			switch {
+			case sub <= 7: // i32/i64.trunc_sat_f32/f64_s/u (no immediates)
+			case sub == 9 || sub == 11 || sub == 13 || sub == 15 || sub == 16 || sub == 17:
+				if _, err := r.U32(); err != nil {
+					return nil, false
+				}
+			case sub == 8 || sub == 10 || sub == 12 || sub == 14:
+				if _, err := r.U32(); err != nil {
+					return nil, false
+				}
+				if _, err := r.U32(); err != nil {
 					return nil, false
 				}
 			default:
@@ -1513,6 +1779,10 @@ func tailRecToLoopFunc(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []
 				} else if i == len(insts)-2 && insts[i+1].op == 0x0b && ctrlDepth == 0 {
 					sites = append(sites, tailSite{idx: i, depth: 0, hasRet: false})
 				}
+			}
+		case 0x12: // return_call
+			if ins.imm1 == selfIdx {
+				sites = append(sites, tailSite{idx: i, depth: ctrlDepth, hasRet: false})
 			}
 		}
 	}
@@ -1873,6 +2143,10 @@ func inlineSelfRecursiveOneLevel(ft *wasm.CompType, fn wasm.Func, selfIdx uint32
 			if int(ins.imm1) >= ctrlDepth {
 				return fn, false
 			}
+		case 0xfb:
+			if ins.sub == 24 || ins.sub == 25 {
+				return fn, false
+			}
 		case 0x10: // call
 			if ins.imm1 == selfIdx {
 				selfCalls++
@@ -1883,7 +2157,7 @@ func inlineSelfRecursiveOneLevel(ft *wasm.CompType, fn wasm.Func, selfIdx uint32
 	if len(fn.BodyBytes) <= 64 {
 		maxCalls = 4
 	}
-	if selfCalls < 1 || selfCalls > maxCalls {
+	if selfCalls < 1 || selfCalls > maxCalls || len(fn.BodyBytes)*selfCalls > 512 {
 		return fn, false
 	}
 
@@ -2045,7 +2319,7 @@ func inlineDirectLeafCallsFunc(m *wasm.Module, callerFT *wasm.CompType, fn wasm.
 			switch ci.op {
 			case 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0b,
 				0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
-				0x18, 0x19, 0x1f:
+				0x18, 0x19, 0x1f, 0xd5, 0xd6:
 				pureLeaf = false
 			case 0xfb:
 				if ci.sub == 24 || ci.sub == 25 { // br_on_cast / br_on_cast_fail

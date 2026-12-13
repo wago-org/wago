@@ -55,6 +55,33 @@ func (e *Engine) CallWithHostBase(code uintptr, serArgs []byte, linMemBase uintp
 // TrapCellPtrOffset were already initialized once on the owning Instance.
 // When bounded is true (finite-work proof), uses enterNativeBounded /
 // resumeNativeBounded to stay on the Go P across short native segments.
+// CallWithHostBasePreparedFast executes the initial native entry and returns
+// (true, nil) immediately when no trap or host callback occurred (zero defer
+// overhead in callers). Otherwise it returns (false, nil) so the caller can
+// complete via FinishHostBasePrepared under panic recovery.
+func (e *Engine) CallWithHostBasePreparedFast(code uintptr, serArgs []byte, linMemBase uintptr, trap, results []byte, bounded bool) (bool, error) {
+	e.prepareNativeInvocation(serArgs, results)
+	if bounded {
+		enterNativeBounded(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
+	} else {
+		enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
+	}
+	if tc := loadTrap(trap); tc == 0 {
+		goruntime.KeepAlive(serArgs)
+		goruntime.KeepAlive(trap)
+		goruntime.KeepAlive(results)
+		goruntime.KeepAlive(e)
+		return true, nil
+	}
+	return false, nil
+}
+
+// FinishHostBasePrepared completes a trap or host-callback loop after
+// CallWithHostBasePreparedFast returned false.
+func (e *Engine) FinishHostBasePrepared(serArgs []byte, linMemBase uintptr, trap, results, ctrl []byte, host HostCall, bounded bool) error {
+	return e.finishPreparedHostLoop(serArgs, linMemBase, trap, results, ctrl, slicePtr(ctrl), host, bounded)
+}
+
 func (e *Engine) CallWithHostBasePrepared(code uintptr, serArgs []byte, linMemBase uintptr, trap, results, ctrl []byte, host HostCall, bounded bool) error {
 	ctrlPtr := slicePtr(ctrl)
 	e.prepareNativeInvocation(serArgs, results)

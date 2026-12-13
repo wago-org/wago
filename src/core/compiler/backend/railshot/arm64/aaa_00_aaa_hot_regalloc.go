@@ -202,6 +202,7 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 			if !softAvoid.has(r) {
 				if r == X15 {
 					f.v6StructBaseLocal = 0
+					f.v6StructBaseStackID = nilNodeID
 				}
 				return r
 			}
@@ -213,6 +214,7 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 	if fallback != regNone {
 		if fallback == X15 {
 			f.v6StructBaseLocal = 0
+			f.v6StructBaseStackID = nilNodeID
 		}
 		return fallback
 	}

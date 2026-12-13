@@ -510,6 +510,21 @@ func (f *fn) tableSet(r *wasm.Reader) error {
 	}
 	f.materializePendingTraps()
 	if f.gcStructHelpers && f.tableIsGCObjectRef(tableIdx) {
+		if f.gcDisableLegacyHandleCast && f.tableIsExternref(tableIdx) {
+			ref := f.materialize(f.popValue())
+			f.pinned = f.pinned.add(ref)
+			entry, tbl := f.checkedTableEntryAddr(f.materialize(f.popValue()), tableIdx)
+			f.pinned = f.pinned.add(entry)
+			f.emitV6GlobalSetBarrier(entry)
+			f.st64(entry, 0, ref)
+			f.pinned = f.pinned.remove(entry)
+			f.pinned = f.pinned.remove(ref)
+			f.release(entry)
+			f.release(tbl)
+			f.release(ref)
+			f.stats.peep("gc-v6-inline-table-set")
+			return nil
+		}
 		tt, ok := f.m.TableType(tableIdx)
 		if !ok {
 			return fmt.Errorf("arm64: GC table.set table %d type is unavailable", tableIdx)
@@ -568,8 +583,35 @@ func (f *fn) refFunc(r *wasm.Reader) error {
 	return nil
 }
 
-func (f *fn) refAsNonNull() {
+func (f *fn) refAsNonNull(r *wasm.Reader) {
 	f.materializePendingTraps()
+	// Under v6 GC with hardware 64 KiB null guard page, if ref.as_non_null is
+	// immediately followed by struct.get* (offset+16 <= 65536) or array.len,
+	// the very next instruction dereferences the cage object directly and faults
+	// to TrapNullReference on null with zero intervening side effects.
+	if f.gcDisableLegacyHandleCast && f.guardMode && r != nil {
+		peek := *r
+		if op, err := peek.Byte(); err == nil && op == 0xfb {
+			if sub, err := peek.U32(); err == nil {
+				elide := false
+				if sub == 15 { // array.len (reads offset 4 < 65536)
+					elide = true
+				} else if sub == 2 || sub == 3 || sub == 4 { // struct.get / get_s / get_u
+					if tidx, err := peek.U32(); err == nil {
+						if fidx, err := peek.U32(); err == nil {
+							if off, _, ok := f.v6StructFieldOffset(tidx, fidx); ok && off+16 <= 65536 {
+								elide = true
+							}
+						}
+					}
+				}
+				if elide {
+					f.stats.peep("gc-v6-ref-as-non-null-guard-elide")
+					return
+				}
+			}
+		}
+	}
 	value := f.popValue()
 	if f.gcDisableLegacyHandleCast && value.elemKind() == ekValue &&
 		(value.st.kind == stLocalReg || value.st.kind == stLocalRef) &&
@@ -581,7 +623,11 @@ func (f *fn) refAsNonNull() {
 	root := value.st.hasGCRoot()
 	ref := f.materialize(value)
 	f.trapIfZero(ref, true, true, trapNullReference)
-	f.pushReg(ref, mtI64).st.setGCRoot(root)
+	e := f.pushReg(ref, mtI64)
+	e.st.setGCRoot(root)
+	if f.gcDisableLegacyHandleCast {
+		f.v6NonNullStackID = f.s.id(e)
+	}
 }
 
 func (f *fn) refEq() {

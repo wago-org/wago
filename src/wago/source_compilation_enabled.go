@@ -533,9 +533,11 @@ func compileWithValidatedModuleInner(
 	var gcFrameRootDiagnostic string
 	var gcFrameRoots *shared.GCModuleFrameRootPlan
 	gcOptAnalysis := &validationAnalysis
-	if v6FastGC && !(codeProfileEnabled && cfg.codeProfile != nil) {
+	gcOptChanged := false
+	if (v6FastGC || (buildfeatures.GC != 0 && cfg.gcProfile.IsV6Profile() && cfg.features.IsEnabled(CoreFeatureGC) && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH))) && !(codeProfileEnabled && cfg.codeProfile != nil) {
 		if shared.OptimizeWasmGCModuleInPlace(m) {
 			validationAnalysis.RebindForOptimizedCodeInPlace(m)
+			gcOptChanged = true
 		}
 	}
 	if nativeCollectorFrameRootsBuilt {
@@ -639,7 +641,7 @@ func compileWithValidatedModuleInner(
 	railshotConfigureGCTypeSubtypingTransitiveMismatchLink(gcTypeSubtypingTransitiveMismatchLinkSourceVariant, &compileOptions)
 	railshotConfigureGCTypeSubtypingNonFlatExport(exactGCTypeSubtypingNonFlatExportSource, &compileOptions)
 	railshotConfigureGCTypeSubtypingRefFuncGlobals(gcTypeSubtypingRefFuncGlobalsSourceVariant, &compileOptions)
-	useLazy := lazyCompilationEligible(
+	useLazy := !gcOptChanged && lazyCompilationEligible(
 		cfg, m, &validationAnalysis, requiredByModule, len(customInstructions),
 		exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers,
 	)

@@ -292,6 +292,7 @@ func (f *fn) emitRegisterCall(localIdx int, ft *wasm.CompType, resHint int, pres
 // indirect BLR. Explicit operands avoid allocating a closure at every wasm call.
 func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins bool, localIdx int, indirect Reg) uint32 {
 	f.v6StructBaseLocal = 0
+	f.v6StructBaseStackID = nilNodeID
 	if indirect != regNone {
 		// Argument staging owns X0-X7, including a target selected under pressure.
 		f.a.MovReg64(X17, indirect)
@@ -354,7 +355,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	var skipBelowMask uint64
 	var preservedBelow [8]storage
 	if p > 0 {
-		if !f.tracksGCFrameRoots() && f.ehTryDepth == 0 {
+		if f.ehTryDepth == 0 {
 			nBelow := d - p
 			if nBelow > len(preservedBelow) {
 				nBelow = len(preservedBelow)
@@ -364,7 +365,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 				if br.elemKind() != ekValue {
 					continue
 				}
-				if br.st.kind == stConst && br.st.typ != mtV128 {
+				if br.st.kind == stConst && br.st.typ != mtV128 && !br.st.hasGCRoot() {
 					skipBelowMask |= uint64(1) << uint(i)
 					preservedBelow[i] = br.st
 					continue
@@ -789,6 +790,10 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		return fmt.Errorf("call_indirect: type %d exceeds bounded native identity", typeIdx)
 	}
 
+	if f.tryEmitV6CallIndirectPIC(typeIdx, tableIdx, ft, canon) {
+		return nil
+	}
+
 	f.materializePendingTraps()
 	idxReg := f.materialize(f.popValue())
 	var rootOffsets []uint32
@@ -822,7 +827,16 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	f.ld64(code, idxReg, 8)                         // entry code ptr (offset-0 entry)
 	f.trapIfZero(code, true, true, trapIndirectOOB) // null entry
 
-	if f.gcTypeSubtypingRefTest {
+	typedTableMatches := false
+	if tt, ok := f.m.TableType(tableIdx); ok && tt.Ref.Heap().Kind() == wasm.HeapTypeIndex {
+		tblTypeIdx := tt.Ref.Heap().Type().Index
+		if tblTypeIdx == typeIdx {
+			typedTableMatches = true
+		}
+	}
+	if typedTableMatches {
+		f.stats.peep("typed-table-type-check-elide")
+	} else if f.gcTypeSubtypingRefTest {
 		f.pinned = f.pinned.add(code)
 		identity := f.allocReg(maskOf(idxReg, code))
 		f.ld64(identity, idxReg, 8+runtime.TableEntryRefSlotOffset)
@@ -835,6 +849,30 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		if tableIdx != 0 || !f.emitImmutableTableTypeCheck(idxReg, 8+runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(idxReg, code)) {
 			f.checkCallType(idxReg, 8+runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(idxReg, code))
 		}
+	}
+
+	// Self-contained module fast path: when no foreign funcref can ever enter
+	// this module's tables, every non-null entry with a regABI signature is
+	// guaranteed to be a same-module internal entry — skip home/wrapper checks
+	// and f.flush() completely.
+	if f.opt(optRegABI) && !f.moduleEH && len(ft.Results) <= 2 && sigFitsRegABI(ft) && f.moduleHasOnlyLocalFuncRefs() {
+		f.pinned = f.pinned.remove(idxReg)
+		f.release(idxReg)
+		f.pinned = f.pinned.add(code)
+		f.stats.peep("local-only-call-indirect")
+		preservesPins := f.ehTryDepth == 0 && f.fpinnedLocalMask == 0 && f.allLocalFunctionsOfTypePreservePins(typeIdx)
+		var returnOffset uint32
+		if sigIsIntOnly(ft) {
+			returnOffset = f.emitRegisterCallVia(ft, -1, preservesPins, -1, code)
+		} else {
+			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
+		}
+		if recordRoots {
+			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
+		}
+		f.pinned = f.pinned.remove(code)
+		f.release(code)
+		return nil
 	}
 
 	// With one private local immutable table and no function imports, every non-null

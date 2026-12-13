@@ -876,9 +876,15 @@ func (f *fn) opElse() error {
 		f.v6IfThenEndNullChecked[depth] = thenNullChecked
 		f.v6IfThenUnreachable[depth] = thenUnreachable
 		f.v6NullCheckedLocalMask = f.v6IfEntryNullChecked[depth]
+		f.v6NotI31LocalMask = f.v6IfEntryNotI31[depth]
 		f.v6StructBaseLocal = f.v6IfEntryStructBase[depth]
+		f.v6ProvenTypeLocal = 0
+		f.v6LastRefTestLocal = 0
 		if f.v6IfFalseNonNull[depth] > 0 {
 			f.v6MarkLocalNullChecked(int(f.v6IfFalseNonNull[depth] - 1))
+		}
+		if f.v6IfFalseNotI31[depth] > 0 {
+			f.v6NotI31LocalMask |= 1 << uint(f.v6IfFalseNotI31[depth]-1)
 		}
 	}
 	return nil
@@ -1126,7 +1132,7 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 		fi := len(f.ctrl) - 1 - int(lbl)
 		fr := &f.ctrl[fi]
 		emptyEdgeOK := !regResidentBrTable || fr.has(ctrlCallFreeRegion) || f.frameBranchState(fr).empty()
-		if emptyEdgeOK && f.opt(optBranchFold) && !f.moduleEH && f.gcFrameRoots == nil && len(f.gcTypeLayouts) == 0 && len(f.customInstructions) == 0 &&
+		if emptyEdgeOK && f.opt(optBranchFold) && !f.moduleEH && (!f.gcStructHelpers || f.gcDisableLegacyHandleCast) && len(f.customInstructions) == 0 &&
 			(fr.kind == cfBlock || fr.kind == cfIf) && fr.branchArity() == 0 && !fr.has(ctrlRegMerge1) {
 			// Reconciliation above made every local and operand canonical (or the
 			// register-resident case accepts the current state with 0 stores). An

@@ -160,11 +160,10 @@ func (c Config) Normalize() Config {
 		}
 	}
 	if c.NurseryBlocks <= 0 {
-		if c.Mode == ModeDredge {
-			c.NurseryBlocks = 32 // 1 MiB (demand-paged from 64 KiB): matches V8 young-gen, zero minor-GC stalls on alloc-heavy loops
-		} else {
-			c.NurseryBlocks = 8 // 256 KiB (ultra-low RSS, L1/L2-cache resident)
-		}
+		// 1 MiB demand-paged nursery (starts at 64 KiB; ResetEpoch trims excess
+		// blocks back to the warm pool): matches V8 young-gen and eliminates
+		// minor-GC stalls on allocation-heavy workloads without inflating idle RSS.
+		c.NurseryBlocks = 32
 	}
 	if c.MajorTriggerBytes == 0 {
 		if c.Mode == ModeDredge {

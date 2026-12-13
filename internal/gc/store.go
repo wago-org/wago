@@ -998,7 +998,12 @@ func (s *Store) allocLOSObject(desc *types.TypeDesc, size, arrayLen uint32) (typ
 	}
 	s.losList = append(s.losList, hdr)
 	addr := cage.LOSObjectAddr(hdr)
-	s.initObjectAt(addr, desc, size, arrayLen, true, false)
+	// Cage.AllocLOS already zeroed [hdr, hdr+LOSObjectOffset+size); write
+	// the immutable 4-byte header (and array length) directly without re-zeroing.
+	*(*uint32)(cage.Ptr(addr)) = desc.HeaderWord
+	if desc.IsArray() {
+		*(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset)) = arrayLen
+	}
 	s.tenuredLiveBytes += uint64(size)
 	s.Stats.BytesAllocated += uint64(size)
 	return s.Engine.Cage.AddrToRef(addr), nil
