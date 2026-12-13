@@ -107,6 +107,12 @@ func (f *fn) liveCacheRegMask() regMask {
 	if f.frameForwardEnd != 0 {
 		m = m.add(f.frameForwardReg)
 	}
+	if f.v6StructBaseLocal != 0 || f.v6StructBaseStackID != nilNodeID {
+		m = m.add(X15)
+	}
+	if f.v6StructBase2Local != 0 {
+		m = m.add(X14)
+	}
 	for i := range f.frameFwdExtra {
 		if f.frameFwdExtra[i].end != 0 {
 			m = m.add(f.frameFwdExtra[i].reg)

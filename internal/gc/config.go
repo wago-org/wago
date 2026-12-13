@@ -258,7 +258,7 @@ type MutatorCtx struct {
 	Poll          uint32     // 64: inline poll word (1-load safepoint check)
 	MarkActive    uint32     // 68: 1 while SATB logging is active (written only in safepoints)
 	DirtyGlobals  uint32     // 72: set on global.set of any/extern/exn
-	_             uint32     // 76: alignment padding
+	BarrierFlags  uint32     // 76: bit 0 = HasTenured (any tenured/LOS exists), bit 1 = MarkActive
 	CardTableBase uintptr    // 80: precomputed CageBase - CardTableSize
 	InlineHeaders [16]uint32 // 88: single-instance cached HeaderWords (zeroed if >1 view)
 }
@@ -276,6 +276,7 @@ const (
 	CtxOffPoll           = 64
 	CtxOffMarkActive     = 68
 	CtxOffDirtyGlobals   = 72
+	CtxOffBarrierFlags   = 76
 	CtxOffCardTableBase  = 80
 	CtxOffInlineHeaders  = 88
 	CtxInlineHeaderCount = 16
@@ -295,6 +296,7 @@ var (
 	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.Poll) - CtxOffPoll]struct{}{}
 	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.MarkActive) - CtxOffMarkActive]struct{}{}
 	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.DirtyGlobals) - CtxOffDirtyGlobals]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.BarrierFlags) - CtxOffBarrierFlags]struct{}{}
 	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.CardTableBase) - CtxOffCardTableBase]struct{}{}
 	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.InlineHeaders) - CtxOffInlineHeaders]struct{}{}
 	_ [0]struct{} = [unsafe.Sizeof(MutatorCtx{}) - CtxSize]struct{}{}

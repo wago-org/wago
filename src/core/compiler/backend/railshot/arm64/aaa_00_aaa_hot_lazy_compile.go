@@ -806,6 +806,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		if fIdx >= 0 && fIdx < len(lc.hostAdapters) {
 			needAdapter = lc.hostAdapters[fIdx] || lc.tableTargetsQueued || moduleHasTailCall
 		}
+		sc.lazyCompile = true
 		fnCode, rl, internalOff, err := compileFunc(
 			lc.m, lc.opts.Codegen.Module.GCTypeLayouts, fIdx,
 			needAdapter,

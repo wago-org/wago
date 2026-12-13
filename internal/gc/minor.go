@@ -201,25 +201,33 @@ func (s *Store) minorGC() {
 	s.Ctx.DirtyGlobals = 0
 	s.RootTable.NurseryRootCount = 0
 
-	// 4. Adaptive DREDGE nursery growth under sustained Minor GC churn:
-	//    if a default-configured DREDGE Store triggers repeated Minor GCs, double
-	//    the demand-paged nursery ceiling up to 16 MiB (512 blocks) so churn-heavy
-	//    persistent workloads amortize Minor GC pauses without bloating small Stores.
-	if s.cfg.Mode == ModeDredge && !s.cfg.nurseryExplicit && s.cfg.NurseryBlocks < adaptiveMaxNurseryBlocks {
-		s.minorGCsSinceGrow++
-		if s.minorGCsSinceGrow >= 4 {
-			s.minorGCsSinceGrow = 0
-			next := s.cfg.NurseryBlocks * 2
-			if next > adaptiveMaxNurseryBlocks {
-				next = adaptiveMaxNurseryBlocks
-			}
-			s.cfg.NurseryBlocks = next
-			s.nurseryAdapted.Store(true)
-			if s.nurserySlabChunks > 0 && s.nurserySlabChunks < uint32(next) {
-				s.nurseryWantGrow = true
-			}
-			if s.nurseryNoPtrSlabChunks > 0 && s.nurseryNoPtrSlabChunks < uint32(next) {
-				s.nurseryNoPtrWantGrow = true
+	// 4. Adaptive nursery growth under sustained Minor GC churn:
+	//    if a default-configured Store triggers repeated Minor GCs, double the
+	//    demand-paged nursery ceiling (up to 16 MiB for DREDGE, 4 MiB for SLUICE)
+	//    so churn-heavy workloads amortize Minor GC pauses without bloating small Stores.
+	if (s.cfg.Mode == ModeDredge || s.cfg.Mode == ModeSluice) && !s.cfg.nurseryExplicit {
+		maxBlocks := adaptiveMaxNurseryBlocks
+		threshold := uint32(4)
+		if s.cfg.Mode == ModeSluice {
+			maxBlocks = 128 // 4 MiB ceiling for SLUICE
+			threshold = 2
+		}
+		if s.cfg.NurseryBlocks < maxBlocks {
+			s.minorGCsSinceGrow++
+			if s.minorGCsSinceGrow >= threshold {
+				s.minorGCsSinceGrow = 0
+				next := s.cfg.NurseryBlocks * 2
+				if next > maxBlocks {
+					next = maxBlocks
+				}
+				s.cfg.NurseryBlocks = next
+				s.nurseryAdapted.Store(true)
+				if s.nurserySlabChunks > 0 && s.nurserySlabChunks < uint32(next) {
+					s.nurseryWantGrow = true
+				}
+				if s.nurseryNoPtrSlabChunks > 0 && s.nurseryNoPtrSlabChunks < uint32(next) {
+					s.nurseryNoPtrWantGrow = true
+				}
 			}
 		}
 	}

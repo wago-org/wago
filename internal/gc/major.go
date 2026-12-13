@@ -186,6 +186,7 @@ func (s *Store) startMajorCycleLocked() {
 
 	// 6. Set MarkActive = 1 with release semantics.
 	atomic.StoreUint32(&s.Ctx.MarkActive, 1)
+	s.setBarrierMarkActive(true)
 }
 
 // markRef implements Section 5.4 steps 1–3 for a single WasmRef.
@@ -476,6 +477,7 @@ func (s *Store) runConcurrentCycle() {
 func (s *Store) finishMajorCycleLocked() {
 	// MarkActive = 0, but cycleActive remains true until Final Pause finishes!
 	atomic.StoreUint32(&s.Ctx.MarkActive, 0)
+	s.setBarrierMarkActive(false)
 	s.verifyBeforeFinalPause()
 
 	// Step 1: Minor GC FIRST while cycleActive == true, so all promotions go

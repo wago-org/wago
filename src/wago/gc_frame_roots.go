@@ -64,7 +64,6 @@ func gcFrameBodyNeedsRootPlanWithClassifier(m *wasm.Module, body []byte, classif
 	if m == nil {
 		return true
 	}
-	importedFunctions, functions := uint64(m.ImportedFuncCount()), uint64(m.FuncCount())
 	r := wasm.NewReader(body)
 	for r.HasNext() {
 		op, err := r.Byte()
@@ -77,12 +76,8 @@ func gcFrameBodyNeedsRootPlanWithClassifier(m *wasm.Module, body []byte, classif
 		}
 		switch imm.Kind {
 		case wasm.InstrCall, wasm.InstrCallIndirect, wasm.InstrCallRef,
-			wasm.InstrReturnCallIndirect, wasm.InstrReturnCallRef:
+			wasm.InstrReturnCall, wasm.InstrReturnCallIndirect, wasm.InstrReturnCallRef:
 			return true
-		case wasm.InstrReturnCall:
-			if uint64(imm.Index) < importedFunctions || uint64(imm.Index) >= functions {
-				return true
-			}
 		}
 		if gcFrameInstructionMayAllocate(op, imm) || compiledArchitecture == 4 && wasm.OpaqueStorageMutation(m, imm.Kind, imm.Index, imm.Index2) {
 			return true

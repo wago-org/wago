@@ -296,10 +296,49 @@ func (f *fn) releaseFrameBaseTypes(fr *ctrlFrame) {
 	f.controlBaseTypeN = uint8(start)
 }
 
+func (f *fn) recordV6BlockEdge(fr *ctrlFrame, nullMask uint64, baseLocal int, provLocal int32, provHeap int64) {
+	if !f.gcDisableLegacyHandleCast || fr.kind != cfBlock {
+		return
+	}
+	fi := -1
+	for i := len(f.ctrl) - 1; i >= 0; i-- {
+		if &f.ctrl[i] == fr {
+			fi = i
+			break
+		}
+	}
+	if fi < 0 || fi >= len(f.v6IfEntryNullChecked) {
+		return
+	}
+	bit := uint32(1) << uint(fi)
+	if f.v6BlockEdgeMask&bit == 0 {
+		f.v6BlockEdgeMask |= bit
+		f.v6IfEntryNullChecked[fi] = nullMask
+		f.v6IfEntryStructBase[fi] = baseLocal
+		f.v6BlockProvenLocal[fi] = provLocal
+		f.v6BlockProvenHeap[fi] = provHeap
+	} else {
+		f.v6IfEntryNullChecked[fi] &= nullMask
+		if f.v6IfEntryStructBase[fi] != baseLocal {
+			f.v6IfEntryStructBase[fi] = 0
+		}
+		if f.v6BlockProvenLocal[fi] != provLocal || f.v6BlockProvenHeap[fi] != provHeap {
+			f.v6BlockProvenLocal[fi] = 0
+		}
+	}
+}
+
 func (f *fn) appendFrameEnd(fr *ctrlFrame, site int, conditional bool) {
 	if fr.kind == cfLoop {
 		panic("arm64: forward end site on loop frame")
 	}
+	provLocal := int32(0)
+	provHeap := int64(0)
+	if f.v6ProvenTypeLocal != 0 && !f.v6ProvenTypeNullable && f.v6ProvenTypeExact {
+		provLocal = f.v6ProvenTypeLocal
+		provHeap = f.v6ProvenTypeHeap
+	}
+	f.recordV6BlockEdge(fr, f.v6NullCheckedLocalMask, f.v6StructBaseLocal, provLocal, provHeap)
 	cold := f.ensureCtrlMerge(fr)
 	packed := f.packFrameEndSite(site, conditional)
 	if packed == 0 {
@@ -538,6 +577,7 @@ func (f *fn) frameDepthTypesForFrame(fr *ctrlFrame, parameters bool) []machineTy
 // all registers freed. v128 values occupy two adjacent 8-byte slots.
 func (f *fn) flush() {
 	f.v6StructBaseLocal = 0
+	f.v6StructBase2Local = 0
 	f.v6FreshNurseryLocalMask = 0
 	f.v6FreshNurseryStackID = nilNodeID
 	f.stats.addFlush()
@@ -1001,6 +1041,15 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		f.v6LastCmpDepth = 0
 	}
 	fr := ctrlFrame{kind: kind, paramN: pN, resultN: rN, controlSite: -1, res0: res0, types: frameTypes}
+	if f.gcDisableLegacyHandleCast && kind == cfBlock {
+		if depth := len(f.ctrl); depth < len(f.v6IfEntryNullChecked) {
+			f.v6BlockEdgeMask &^= uint32(1) << uint(depth)
+			f.v6IfEntryNullChecked[depth] = 0
+			f.v6IfEntryStructBase[depth] = 0
+			f.v6BlockProvenLocal[depth] = 0
+			f.v6BlockProvenHeap[depth] = 0
+		}
+	}
 	f.setInlineNonzeroPredicate(predicate)
 	if kind == cfLoop && len(f.ctrl) == 1 {
 		f.rootLoopRangeLocal, f.rootLoopRangeMinimum, f.rootLoopRangeMaximum = 0, 0, 0
@@ -1020,7 +1069,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 	}
 
 	fr.set(ctrlEntryUnreachable, f.unreachable)
-	if kind == cfIf && !f.unreachable && f.terminalScalarIf(r, pN, rN) {
+	if (kind == cfIf || kind == cfBlock) && !f.unreachable && f.terminalScalarIf(r, kind, pN, rN) {
 		fr.set(ctrlIfLocalsDie, true)
 		f.stats.peep("terminal-if-local-stores-elide")
 	}
@@ -1124,12 +1173,15 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 			f.v6IfEntryStructBase[ifDepth] = 0
 			f.v6IfFalseNonNull[ifDepth] = 0
 			f.v6IfFalseNotI31[ifDepth] = 0
+			f.v6IfElseProvenLocal[ifDepth] = 0
+			f.v6IfElseProvenHeap[ifDepth] = 0
 		}
 		if !fr.has(ctrlCallFreeRegion) {
 			f.convergeFrameEntryState(&fr) // header snapshot: else entry / cond-false edge state
 		}
 		if isFusableCondition(f.s.back()) {
 			cond := f.s.back()
+			tagLocal, tagThenSub, hasTagThen, tagElseSub, hasTagElse := f.v6CondTagProven(cond)
 			nonNullLocal := f.v6CondNonNullLocal(cond, true)
 			if falseLocal := f.v6CondNonNullLocal(cond, false); falseLocal >= 0 && falseLocal < 64 && ifDepth < len(f.v6IfFalseNonNull) {
 				f.v6IfFalseNonNull[ifDepth] = int8(falseLocal + 1)
@@ -1151,8 +1203,18 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 					f.stats.peep("zero-branch")
 					if f.gcDisableLegacyHandleCast && ifDepth < len(f.v6IfEntryStructBase) {
 						f.v6IfEntryStructBase[ifDepth] = f.v6StructBaseLocal
+						if hasTagElse && tagLocal != 0 {
+							f.v6IfElseProvenLocal[ifDepth] = tagLocal
+							f.v6IfElseProvenHeap[ifDepth] = int64(tagElseSub)
+						}
 					}
 					f.pushCtrl(&fr)
+					if hasTagThen && tagLocal != 0 {
+						f.v6ProvenTypeLocal = tagLocal
+						f.v6ProvenTypeHeap = int64(tagThenSub)
+						f.v6ProvenTypeNullable = false
+						f.v6ProvenTypeExact = true
+					}
 					return nil
 				}
 			}
@@ -1163,22 +1225,45 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 			fr.controlSite = f.a.Bcond(invertCond(cc)) // to else/end when false
 			if f.gcDisableLegacyHandleCast && ifDepth < len(f.v6IfEntryStructBase) {
 				f.v6IfEntryStructBase[ifDepth] = f.v6StructBaseLocal
+				if hasTagElse && tagLocal != 0 {
+					f.v6IfElseProvenLocal[ifDepth] = tagLocal
+					f.v6IfElseProvenHeap[ifDepth] = int64(tagElseSub)
+				}
 			}
 			f.pushCtrl(&fr)
 			if nonNullLocal >= 0 {
 				f.v6MarkLocalNullChecked(nonNullLocal)
+			}
+			if hasTagThen && tagLocal != 0 {
+				f.v6ProvenTypeLocal = tagLocal
+				f.v6ProvenTypeHeap = int64(tagThenSub)
+				f.v6ProvenTypeNullable = false
+				f.v6ProvenTypeExact = true
 			}
 			return nil
 		}
 		var provenLocal int32
 		var provenHeap int64
 		var provenNullable, provenExact, provenX15 bool
+		var directTagElseLocal int32
+		var directTagElseHeap int64
 		if f.gcDisableLegacyHandleCast && f.v6LastRefTestLocal != 0 && f.s.back() != nil && f.s.id(f.s.back()) == f.v6LastRefTestNode {
 			provenLocal = f.v6LastRefTestLocal
 			provenHeap = f.v6LastRefTestHeap
 			provenNullable = f.v6LastRefTestNullable
 			provenExact = f.v6LastRefTestExact
 			provenX15 = f.v6LastRefTestX15
+		} else if tl, thenSub, hasThen, elseSub, hasElse := f.v6CondTagProven(f.s.back()); tl != 0 {
+			if hasThen {
+				provenLocal = tl
+				provenHeap = int64(thenSub)
+				provenNullable = false
+				provenExact = true
+			}
+			if hasElse {
+				directTagElseLocal = tl
+				directTagElseHeap = int64(elseSub)
+			}
 		}
 		f.v6LastRefTestLocal = 0
 		f.v6LastRefTestX15 = false
@@ -1186,7 +1271,14 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		fr.height = f.depth() - pN
 		f.setFrameBaseTypes(&fr, f.currentLogicalTypes()[:fr.height])
 		f.captureGCFrameShape(&fr)
+		savedIfBase := 0
+		if f.gcDisableLegacyHandleCast && f.depth() == 0 && f.v6StructBaseLocal != 0 && creg != X15 && !f.pinnedLocalMask.has(X15) {
+			savedIfBase = f.v6StructBaseLocal
+		}
 		f.flush()
+		if savedIfBase != 0 {
+			f.v6StructBaseLocal = savedIfBase
+		}
 		if f.opt(optZeroBranch) {
 			fr.controlSite = f.a.Cbz32(creg) // false edge; flags are dead at this control edge
 			f.stats.peep("zero-branch")
@@ -1199,6 +1291,10 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		}
 		if f.gcDisableLegacyHandleCast && ifDepth < len(f.v6IfEntryStructBase) {
 			f.v6IfEntryStructBase[ifDepth] = f.v6StructBaseLocal
+			if directTagElseLocal != 0 {
+				f.v6IfElseProvenLocal[ifDepth] = directTagElseLocal
+				f.v6IfElseProvenHeap[ifDepth] = directTagElseHeap
+			}
 		}
 		if provenLocal != 0 {
 			f.v6ProvenTypeLocal = provenLocal
@@ -1220,6 +1316,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		fr.height = f.depth() - pN
 		f.setFrameBaseTypes(&fr, f.currentLogicalTypes()[:fr.height])
 		f.captureGCFrameShape(&fr)
+		savedFreshNursery := f.v6FreshNurseryLocalMask
 		if kind == cfLoop {
 			if homes, afterBindings, ok := f.planLoopLocalParams(r, &fr, signature); ok {
 				f.materializePendingTraps()
@@ -1227,6 +1324,9 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				f.flush()
 				if err := r.JumpTo(afterBindings); err != nil {
 					return err
+				}
+				if savedFreshNursery != 0 && f.gcDisableLegacyHandleCast && !f.loopInterruptible() {
+					f.v6FreshNurseryLocalMask = f.v6PreserveFreshNurseryAcrossLoop(r, savedFreshNursery)
 				}
 				if f.gcDisableLegacyHandleCast && f.gcArrayHelpers && f.v6ArrLoopDepth == 0 && rN == 0 {
 					f.tryHoistV6LoopArray(r)
@@ -1327,13 +1427,16 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 					return nil
 				}
 			}
-			f.beginLoopLocalLease(r, &fr)
+			if savedFreshNursery != 0 && f.gcDisableLegacyHandleCast && !f.loopInterruptible() {
+				f.v6FreshNurseryLocalMask = f.v6PreserveFreshNurseryAcrossLoop(r, savedFreshNursery)
+			}
 			if f.gcDisableLegacyHandleCast && f.gcArrayHelpers && f.v6ArrLoopDepth == 0 && rN == 0 {
 				f.tryHoistV6LoopArray(r)
 			}
 			if f.gcDisableLegacyHandleCast && f.gcStructHelpers && (f.v6ArrLoopDepth == 0 || f.v6ArrLocal2 < 0) && f.v6AllocLoopDepth == 0 && rN == 0 && !f.moduleEH {
 				f.tryHoistV6LoopAlloc(r)
 			}
+			f.beginLoopLocalLease(r, &fr)
 			f.preloadScopedLoopConsts(&fr, loopConstCallsPreservePins)
 			f.preloadScopedFloatConsts(r)
 			if !f.alignCountedLoopBody(r, &fr) {
@@ -1368,6 +1471,10 @@ func (f *fn) opEnd(r *wasm.Reader) error {
 	fr := f.ctrl[last]
 	err := f.opEndInner(r, last, fr)
 	postV6NonNull := f.v6NullCheckedLocalMask
+	postProvenLocal := f.v6ProvenTypeLocal
+	postProvenHeap := f.v6ProvenTypeHeap
+	postProvenNullable := f.v6ProvenTypeNullable
+	postProvenExact := f.v6ProvenTypeExact
 	if fr.has(ctrlLoopConstScope) {
 		f.releaseScopedLoopConsts(uint8(fr.flags >> 12))
 	}
@@ -1376,8 +1483,14 @@ func (f *fn) opEnd(r *wasm.Reader) error {
 	}
 	if fr.kind != cfFunc {
 		f.clearLocalValueFacts()
-		if postV6NonNull != 0 && fr.kind == cfIf && !fr.has(ctrlEntryUnreachable) {
+		if postV6NonNull != 0 && (fr.kind == cfIf || fr.kind == cfBlock) && !fr.has(ctrlEntryUnreachable) {
 			f.v6NullCheckedLocalMask = postV6NonNull
+		}
+		if postProvenLocal != 0 && (fr.kind == cfIf || fr.kind == cfBlock) && !fr.has(ctrlEntryUnreachable) {
+			f.v6ProvenTypeLocal = postProvenLocal
+			f.v6ProvenTypeHeap = postProvenHeap
+			f.v6ProvenTypeNullable = postProvenNullable
+			f.v6ProvenTypeExact = postProvenExact
 		}
 	}
 	return err
@@ -1634,6 +1747,12 @@ func (f *fn) opEndInner(r *wasm.Reader, last int, fr ctrlFrame) error {
 			if f.v6IfFalseNonNull[last] > 0 {
 				f.v6MarkLocalNullChecked(int(f.v6IfFalseNonNull[last] - 1))
 			}
+			if f.v6IfElseProvenLocal[last] != 0 {
+				f.v6ProvenTypeLocal = f.v6IfElseProvenLocal[last]
+				f.v6ProvenTypeHeap = f.v6IfElseProvenHeap[last]
+				f.v6ProvenTypeNullable = false
+				f.v6ProvenTypeExact = true
+			}
 		} else {
 			f.v6NullCheckedLocalMask &= f.v6IfEntryNullChecked[last]
 			if f.v6StructBaseLocal != f.v6IfEntryStructBase[last] {
@@ -1649,9 +1768,37 @@ func (f *fn) opEndInner(r *wasm.Reader, last int, fr ctrlFrame) error {
 			f.v6NullCheckedLocalMask = f.v6IfThenEndNullChecked[last]
 		}
 		// else if thenUnreachable && fallthroughReachable: keep else's f.v6NullCheckedLocalMask
+	} else if f.gcDisableLegacyHandleCast && fr.kind == cfBlock && !fr.has(ctrlEntryUnreachable) && last < len(f.v6IfEntryNullChecked) {
+		if f.v6BlockEdgeMask&(uint32(1)<<uint(last)) != 0 {
+			if !fallthroughReachable {
+				f.v6NullCheckedLocalMask = f.v6IfEntryNullChecked[last]
+				f.v6StructBaseLocal = f.v6IfEntryStructBase[last]
+				if f.v6BlockProvenLocal[last] != 0 {
+					f.v6ProvenTypeLocal = f.v6BlockProvenLocal[last]
+					f.v6ProvenTypeHeap = f.v6BlockProvenHeap[last]
+					f.v6ProvenTypeNullable = false
+					f.v6ProvenTypeExact = true
+				}
+			} else {
+				f.v6NullCheckedLocalMask &= f.v6IfEntryNullChecked[last]
+				if f.v6StructBaseLocal != f.v6IfEntryStructBase[last] {
+					f.v6StructBaseLocal = 0
+				}
+				if f.v6ProvenTypeLocal != f.v6BlockProvenLocal[last] || f.v6ProvenTypeHeap != f.v6BlockProvenHeap[last] {
+					f.v6ProvenTypeLocal = 0
+				}
+			}
+		} else if !fallthroughReachable {
+			f.v6NullCheckedLocalMask = 0
+			f.v6StructBaseLocal = 0
+			f.v6ProvenTypeLocal = 0
+		}
 	} else {
 		f.v6NullCheckedLocalMask = 0
+		f.v6StructBaseLocal = 0
+		f.v6ProvenTypeLocal = 0
 	}
+	f.v6StructBase2Local = 0
 	f.v6NotI31LocalMask = 0
 	if f.v6AllocLoopDepth == last+1 {
 		if !f.unreachable {

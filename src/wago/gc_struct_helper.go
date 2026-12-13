@@ -36,6 +36,7 @@ const (
 	gcStructReserveDead              = 15
 	gcStructReserveDeadNative        = 40 // dead reservation followed by native batch preparation
 	gcStructReserveDeadBatch         = 42
+	gcSATBFlush                      = 43 // flush local SATB write-barrier buffer (no GC / no root move)
 )
 
 func (in *Instance) gcObjectTypeMatches(actual gc.TypeID, want uint32) bool {
@@ -379,6 +380,10 @@ func (in *Instance) dispatchGCStructHelperLocked(helper uint32, args, results []
 			panic(gcHelperTrap(coreruntime.TrapCastFailure))
 		}
 		results[0] = uint64(length)
+	case helper == gcSATBFlush:
+		if st := in.gc.V6Store(); st != nil {
+			st.FlushSATBLocal()
+		}
 	case gcHelperMaskForImage&(1<<gcStructSet) != 0 && helper == gcStructSet:
 		if len(args) < 4 {
 			panic(gcHelperFailuref("gc struct set helper arity = %d, want at least 4", len(args)))

@@ -160,11 +160,18 @@ func (f *fn) gcFramePrefixRoots(roots []nodeID, n int) []bool {
 // callees use the fast register ABI (args/result in registers); others go
 // through the wrapper (sp-buffer) ABI.
 func (f *fn) callInternal(localIdx int, ft *wasm.CompType, resHint int) error {
+	calleeNoGC := f.gcDisableLegacyHandleCast && localIdx >= 0 && localIdx < len(f.v6FuncNoGC) && f.v6FuncNoGC[localIdx]
 	var rootOffsets []uint32
 	var recordRoots bool
 	if buildfeatures.GC != 0 {
-		rootOffsets, recordRoots = f.prepareGCFrameCallsite(len(ft.Params))
-		defer func() { f.gcCallDeadRefMask = 0 }()
+		if calleeNoGC {
+			if f.gcFrameRoots != nil && f.gcFrameRoots.Candidate {
+				f.gcCallsiteIndex++
+			}
+		} else {
+			rootOffsets, recordRoots = f.prepareGCFrameCallsite(len(ft.Params))
+			defer func() { f.gcCallDeadRefMask = 0 }()
+		}
 	}
 	relocBase := len(f.relocs)
 	finishRoots := func() {
@@ -177,6 +184,7 @@ func (f *fn) callInternal(localIdx int, ft *wasm.CompType, resHint int) error {
 		}
 		f.gcFrameRoots.RecordCallsite(uint32(f.relocs[relocBase].at+4), 0, rootOffsets)
 	}
+	f.flushV6HoistedAllocPtr()
 	if f.opt(optRegABI) && (stagedTailRegisterABI(ft, f.stagedTailDescriptors) || (f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft))) {
 		if sigIsIntOnly(ft) || (f.gcDisableLegacyHandleCast && sigIsV6GPOnly(ft)) {
 			f.stats.call(callKindRegisterABI)
@@ -192,6 +200,8 @@ func (f *fn) callInternal(localIdx int, ft *wasm.CompType, resHint int) error {
 			f.emitMixedRegisterCall(localIdx, ft)
 		}
 		finishRoots()
+		f.reloadV6HoistedAllocPtr()
+		f.reloadV6HoistedArrays()
 		return nil
 	}
 	f.stats.call(callKindWrapper)
@@ -203,6 +213,8 @@ func (f *fn) callInternal(localIdx int, ft *wasm.CompType, resHint int) error {
 		f.relocs = append(f.relocs, f.newCallReloc(site, localIdx, false))
 	})
 	finishRoots()
+	f.reloadV6HoistedAllocPtr()
+	f.reloadV6HoistedArrays()
 	return nil
 }
 
@@ -292,6 +304,7 @@ func (f *fn) emitRegisterCall(localIdx int, ft *wasm.CompType, resHint int, pres
 // indirect BLR. Explicit operands avoid allocating a closure at every wasm call.
 func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins bool, localIdx int, indirect Reg) uint32 {
 	f.v6StructBaseLocal = 0
+	f.v6StructBase2Local = 0
 	f.v6StructBaseStackID = nilNodeID
 	if indirect != regNone {
 		// Argument staging owns X0-X7, including a target selected under pressure.
@@ -351,6 +364,11 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 		} else {
 			deferred = append(deferred, deferredArg{target: intArgRegs[i], root: argRoots[i]})
 		}
+	}
+	calleeNoGC := f.gcDisableLegacyHandleCast && localIdx >= 0 && localIdx < len(f.v6FuncNoGC) && f.v6FuncNoGC[localIdx]
+	savedNoGC := f.v6NoGC
+	if calleeNoGC {
+		f.v6NoGC = true
 	}
 	var skipBelowMask uint64
 	var preservedBelow [8]storage
@@ -430,6 +448,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 			f.spillLocalsForCall()
 		}
 	}
+	f.v6NoGC = savedNoGC
 
 	// Unpin the owned source registers, then resolve the parallel move into targets.
 	for _, m := range moves {

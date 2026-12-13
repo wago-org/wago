@@ -14,12 +14,15 @@ import (
 	"math/bits"
 	"os"
 
+	v6gc "github.com/wago-org/wago/internal/gc"
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+	"github.com/wago-org/wago/src/core/compiler/codegen"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 	"github.com/wago-org/wago/src/core/runtime"
 	"github.com/wago-org/wago/src/core/runtime/abi"
+	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 )
 
 type irMoveLocKind uint8
@@ -84,6 +87,50 @@ type irTruncStub struct {
 	maxBits   uint64
 }
 
+type irRefBarrierStub struct {
+	branchAt  int
+	resumeOff int
+	baseID    uint16
+	idxID     uint16 // railIRNoVal unless fused array.set
+	valID     uint16
+	disp      int32
+}
+
+type irStructAllocStub struct {
+	brLimit    int
+	brHdr      int
+	resumeOff  int
+	typeIdx    uint32
+	pos        int32
+	blk        uint16
+	dstReg     Reg
+	dstSlot    int16
+	zeroFields bool
+}
+
+type irArrayAllocStub struct {
+	brDirect    int // >= 0 for unconditional B (dynamic/large len); -1 for conditional fast path
+	brLen       int // >= 0 for dynamic len > 16 fast-path check; -1 if unused
+	brLimit     int // -1 if brDirect >= 0
+	brHdr       int // -1 if brDirect >= 0
+	resumeOff   int
+	typeIdx     uint32
+	pos         int32
+	blk         uint16
+	dstReg      Reg
+	dstSlot     int16
+	lenIsConst  bool
+	lenConst    uint32
+	lenReg      Reg
+	lenSlot     int16
+	hasInit     bool
+	initIsConst bool
+	initIsFloat bool
+	initConst   uint64
+	initReg     Reg
+	initSlot    int16
+}
+
 type irTablePatch struct {
 	jtIdx    int
 	entryIdx int
@@ -106,13 +153,19 @@ type irEmitter struct {
 	wrapperResOff      int32
 	spillBase          int32
 	callSaveBase       int32
+	coldSaveBase       int32
 	frameSize          int32
 	useCount           []uint16
 	fused              []bool
+	flagsOnly          []bool
 	skipped            []bool
 	branchPatches      []irBranchPatch
 	coldStubs          []irColdEdgeStub
 	truncStubs         []irTruncStub
+	refBarrierStubs    []irRefBarrierStub
+	structAllocStubs   []irStructAllocStub
+	arrayAllocStubs    []irArrayAllocStub
+	x16DecodeVal       uint16 // ValueID whose Decode(val) is currently cached in X16 (railIRNoVal if none)
 	jumpTables         []irJumpTable
 	tablePatches       []irTablePatch
 	modGlobalReg       map[uint32]Reg
@@ -175,6 +228,8 @@ func irOpPreservesFlags(op irOp, guardMode bool) bool {
 		return true
 	case irLoad, irStore:
 		return guardMode
+	case irGCV6Decode, irGCV6ArrayLen, irGCV6StructGet, irGCV6StructSet, irGCV6ArrayLoad, irGCV6ElemAddr:
+		return true
 	default:
 		return false
 	}
@@ -228,6 +283,7 @@ func (e *irEmitter) clobberX16() {
 	e.x16HostBaseVal = railIRNoVal
 	e.x16PageValid = false
 	e.x16GlobalValid = false
+	e.x16DecodeVal = railIRNoVal
 }
 
 func (e *irEmitter) clobberGP(r Reg) {
@@ -825,6 +881,24 @@ func (e *irEmitter) computeUsesAndFusions() {
 					if prevEmit == nd.arg2 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op.isCompare() {
 						e.fused[prevEmit] = true
 					}
+				case irGCV6StructSet:
+					if prevEmit == nd.arg0 && nd.imm32 == 0 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irGCV6ElemAddr {
+						pn := &e.ir.nodes[prevEmit]
+						sub := nd.sub &^ irMemFlagMask
+						nSpill := 0
+						if e.ir.nodes[pn.arg0].physReg == regNone {
+							nSpill++
+						}
+						if e.ir.nodes[pn.arg1].physReg == regNone {
+							nSpill++
+						}
+						if sub != irMemF32 && sub != irMemF64 && e.ir.nodes[nd.arg1].physReg == regNone && !(e.ir.nodes[nd.arg1].op.isConst() && e.ir.nodes[nd.arg1].imm64 == 0) {
+							nSpill++
+						}
+						if nSpill <= 2 {
+							e.fused[prevEmit] = true
+						}
+					}
 				case irI32Add, irI32And, irI32Or, irI32Xor:
 					if (prevEmit == nd.arg1 || prevEmit == nd.arg0) && isConstShift(prevEmit, false) {
 						e.fused[prevEmit] = true
@@ -973,6 +1047,47 @@ func (e *irEmitter) computeUsesAndFusions() {
 						}
 					}
 				}
+			}
+		}
+		// Flag-only compare elision: if a non-fused compare in this block is used
+		// exclusively as the condition (arg2) of one or more irSelects in the same
+		// block, and all intervening emitted nodes preserve NZCV flags without
+		// starting a new compare/select condition, skip materializing CSET.
+		for idx, nid := range b.nodes {
+			nd := &e.ir.nodes[nid]
+			if nd.dead || e.fused[nid] || !nd.op.isCompare() || e.useCount[nid] == 0 {
+				continue
+			}
+			usesFound := 0
+			ok := true
+			for j := idx + 1; j < len(b.nodes); j++ {
+				mid := b.nodes[j]
+				mn := &e.ir.nodes[mid]
+				if mn.dead || (mn.op.isConst() && mn.remat) || mn.op == irParam || mn.op == irPhi || mn.op == irNop || e.fused[mid] {
+					continue
+				}
+				if mn.op == irSelect {
+					if mn.arg2 == nid && mn.arg0 != nid && mn.arg1 != nid {
+						usesFound++
+						if usesFound == int(e.useCount[nid]) {
+							break
+						}
+						continue
+					}
+					ok = false
+					break
+				}
+				if mn.op.isCompare() || !irOpPreservesFlags(mn.op, e.f.guardMode) ||
+					(mn.op == irGCV6StructSet && mn.sub&irMemRefBarrierFlag != 0) {
+					ok = false
+					break
+				}
+			}
+			if ok && usesFound == int(e.useCount[nid]) {
+				if e.flagsOnly == nil {
+					e.flagsOnly = make([]bool, n)
+				}
+				e.flagsOnly[nid] = true
 			}
 		}
 	}
@@ -1520,9 +1635,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 		irF32Eq, irF32Ne, irF32Lt, irF32Gt, irF32Le, irF32Ge,
 		irF64Eq, irF64Ne, irF64Lt, irF64Gt, irF64Le, irF64Ge:
 		cc := e.emitCompareToFlags(nid)
-		d := e.destGP(nd, X1)
-		a.Cset32(d, cc)
-		e.commitGP(nd, d)
+		if e.flagsOnly == nil || !e.flagsOnly[nid] {
+			d := e.destGP(nd, X1)
+			a.Cset32(d, cc)
+			e.commitGP(nd, d)
+		}
 		e.flagsBoolValid = true
 		e.flagsBoolNode = nid
 		e.flagsBoolCond = cc
@@ -2511,7 +2628,1391 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 	case irUnreachable:
 		e.f.trapAlways(trapUnreachable)
+
+	case irGCV6Decode:
+		d := e.destGP(nd, X1)
+		if e.x16DecodeVal != railIRNoVal && e.x16DecodeVal == nd.arg0 {
+			a.MovReg64(d, X16)
+		} else {
+			rRef := e.loadGP(nd.arg0, X16)
+			a.AddShifted(d, gcCageBaseReg, rRef, 2, false)
+		}
+		e.commitGP(nd, d)
+
+	case irGCV6AsNonNull:
+		rRef := e.loadGP(nd.arg0, X16)
+		if nd.sub == 0 {
+			e.f.trapIfZero(rRef, true, true, trapNullReference)
+		}
+		d := e.destGP(nd, X1)
+		if d != rRef {
+			a.MovReg64(d, rRef)
+		}
+		e.commitGP(nd, d)
+
+	case irGCV6ArrayLen:
+		rAddr := e.loadGP(nd.arg0, X16)
+		d := e.destGP(nd, X1)
+		e.f.ld32(d, rAddr, 4)
+		e.commitGP(nd, d)
+
+	case irGCV6BoundsCheck:
+		e.clobberFlags()
+		rIdx := e.loadGP(nd.arg0, X16)
+		rLen := e.loadGP(nd.arg1, X17)
+		e.f.cmpRR(rIdx, rLen, false)
+		e.f.trapIf(condAE, trapCastFailure)
+
+	case irGCV6StructGet:
+		e.emitGCV6StructGet(nd)
+
+	case irGCV6StructSet:
+		e.emitGCV6StructSet(nd)
+
+	case irGCV6ArrayLoad:
+		e.emitGCV6ArrayLoad(nd)
+
+	case irGCV6ElemAddr:
+		e.emitGCV6ElemAddr(nd)
+
+	case irGCV6StructAlloc:
+		e.emitGCV6StructAlloc(nid, nd)
+
+	case irGCV6ArrayAlloc:
+		e.emitGCV6ArrayAlloc(nid, nd)
+
+	case irGCV6RefFunc:
+		d := e.destGP(nd, X1)
+		e.f.ld64(d, linMemReg, -int32(offFuncRefDescPtr))
+		e.f.trapIfZero(d, true, true, trapIndirectOOB)
+		e.f.leaDisp(d, d, int32((nd.imm32+1)*runtime.FuncRefDescBytes), true)
+		e.commitGP(nd, d)
+
+	case irGCV6RefTest:
+		e.clobberFlags()
+		rRef := e.loadGP(nd.arg0, X16)
+		d := e.destGP(nd, X1)
+		e.clobberX16()
+		e.clobberScratchGP()
+		nullable := nd.sub&1 != 0
+		nonFinal := nd.sub&2 != 0
+		depth := int32((nd.sub >> 2) & 15)
+		skipTagChecks := nd.sub&64 != 0
+		skipNullCheck := nd.sub&128 != 0
+		typeIdx := nd.imm32
+		if d == rRef {
+			a.MovReg64(X16, rRef)
+			rRef = X16
+		}
+		isNull := -1
+		if !skipNullCheck {
+			isNull = a.Cbz64(rRef)
+		}
+		failI31, failExt := -1, -1
+		if !skipTagChecks {
+			a.TstImm32(rRef, 1)
+			failI31 = a.Bcond(a64.CondNE)
+			a.LsrImm(X17, rRef, 28, false)
+			a.CmpImm64(X17, 15)
+			failExt = a.Bcond(condAE)
+		}
+		a.AddShifted(X16, gcCageBaseReg, rRef, 2, false)
+		e.f.ld32(X16, X16, 0)
+		e.emitV6LoadExpectedHeaderInline(X17, typeIdx)
+		e.f.cmpRR(X16, X17, false)
+		var done int
+		if !nonFinal {
+			a.Cset32(d, a64.CondEQ)
+			if isNull < 0 && failI31 < 0 {
+				e.commitGP(nd, d)
+				break
+			}
+			done = a.Branch()
+		} else {
+			exactHit := a.Bcond(a64.CondEQ)
+			a.LsrImm(X16, X16, 8, false)
+			e.f.a.SubImm64(X17, linMemReg, uint32(abi.GCNativeViewPtrOffset))
+			e.f.ld64(X17, X17, 0)
+			e.f.ld32(d, X17, gc.NativeInstanceViewV6SuperDisplayLenOffset)
+			e.f.cmpRR(X16, d, false)
+			failOOB := a.Bcond(condAE)
+			e.f.ld64(X17, X17, gc.NativeInstanceViewV6SuperDisplayOffset)
+			a.AddShifted(X17, X17, X16, 6, false)
+			e.f.ld32(X16, X17, depth*4)
+			e.emitV6LoadExpectedHeaderInline(X17, typeIdx)
+			a.LsrImm(X17, X17, 8, false)
+			e.f.cmpRR(X16, X17, false)
+			a.Cset32(d, a64.CondEQ)
+			doneSub := a.Branch()
+			a.PatchBranch19(exactHit, a.Len())
+			a.MovImm32(d, 1)
+			done = a.Branch()
+			a.PatchBranch19(failOOB, a.Len())
+			a.MovImm32(d, 0)
+			doneOOB := a.Branch()
+			doneFail := -1
+			if failI31 >= 0 || (isNull >= 0 && !nullable) {
+				failLbl := a.Len()
+				if failI31 >= 0 {
+					a.PatchBranch19(failI31, failLbl)
+					a.PatchBranch19(failExt, failLbl)
+				}
+				if isNull >= 0 && !nullable {
+					a.PatchBranch19(isNull, failLbl)
+				}
+				a.MovImm32(d, 0)
+				if isNull >= 0 && nullable {
+					doneFail = a.Branch()
+				}
+			}
+			if isNull >= 0 && nullable {
+				a.PatchBranch19(isNull, a.Len())
+				a.MovImm32(d, 1)
+			}
+			end := a.Len()
+			a.PatchBranch26(done, end)
+			a.PatchBranch26(doneSub, end)
+			a.PatchBranch26(doneOOB, end)
+			if doneFail >= 0 {
+				a.PatchBranch26(doneFail, end)
+			}
+			e.commitGP(nd, d)
+			break
+		}
+
+		doneFail := -1
+		if failI31 >= 0 || (isNull >= 0 && !nullable) {
+			failLbl := a.Len()
+			if failI31 >= 0 {
+				a.PatchBranch19(failI31, failLbl)
+				a.PatchBranch19(failExt, failLbl)
+			}
+			if isNull >= 0 && !nullable {
+				a.PatchBranch19(isNull, failLbl)
+			}
+			a.MovImm32(d, 0)
+			if isNull >= 0 && nullable {
+				doneFail = a.Branch()
+			}
+		}
+		if isNull >= 0 && nullable {
+			a.PatchBranch19(isNull, a.Len())
+			a.MovImm32(d, 1)
+		}
+		end := a.Len()
+		a.PatchBranch26(done, end)
+		if doneFail >= 0 {
+			a.PatchBranch26(doneFail, end)
+		}
+		e.commitGP(nd, d)
+
+	case irGCV6RefCast:
+		e.clobberFlags()
+		rRef := e.loadGP(nd.arg0, X16)
+		d := e.destGP(nd, X1)
+		e.clobberX16()
+		e.clobberScratchGP()
+		nullable := nd.sub&1 != 0
+		nonFinal := nd.sub&2 != 0
+		depth := int32((nd.sub >> 2) & 15)
+		skipTagChecks := nd.sub&64 != 0
+		skipNullCheck := nd.sub&128 != 0
+		typeIdx := nd.imm32
+		if d != rRef {
+			a.MovReg64(d, rRef)
+		}
+		passNull := -1
+		if !skipNullCheck {
+			if nullable {
+				passNull = a.Cbz64(d)
+			} else {
+				e.f.trapIfZero(d, true, true, trapCastFailure)
+			}
+		}
+		if !skipTagChecks {
+			a.TstImm32(d, 1)
+			e.f.trapIf(a64.CondNE, trapCastFailure)
+			a.LsrImm(X17, d, 28, false)
+			a.CmpImm64(X17, 15)
+			e.f.trapIf(condAE, trapCastFailure)
+		}
+		a.AddShifted(X16, gcCageBaseReg, d, 2, false)
+		e.f.ld32(X16, X16, 0)
+		e.emitV6LoadExpectedHeaderInline(X17, typeIdx)
+		e.f.cmpRR(X16, X17, false)
+		if !nonFinal {
+			e.f.trapIf(a64.CondNE, trapCastFailure)
+		} else {
+			exactHit := a.Bcond(a64.CondEQ)
+			a.LsrImm(X16, X16, 8, false)
+			e.f.a.SubImm64(X17, linMemReg, uint32(abi.GCNativeViewPtrOffset))
+			e.f.ld64(X17, X17, 0)
+			e.f.ld64(X17, X17, gc.NativeInstanceViewV6SuperDisplayOffset)
+			a.AddShifted(X17, X17, X16, 6, false)
+			e.f.ld32(X16, X17, depth*4)
+			e.emitV6LoadExpectedHeaderInline(X17, typeIdx)
+			a.LsrImm(X17, X17, 8, false)
+			e.f.cmpRR(X16, X17, false)
+			e.f.trapIf(a64.CondNE, trapCastFailure)
+			a.PatchBranch19(exactHit, a.Len())
+		}
+		if passNull >= 0 {
+			a.PatchBranch19(passNull, a.Len())
+		}
+		e.commitGP(nd, d)
 	}
+}
+
+func (e *irEmitter) emitV6LoadExpectedHeaderInline(dst Reg, typeIndex uint32) {
+	if typeIndex < v6gc.CtxInlineHeaderCount {
+		e.f.ld32(dst, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders)+int32(typeIndex*4))
+		haveHdr := e.f.a.Cbnz32(dst)
+		e.f.a.SubImm64(dst, linMemReg, uint32(abi.GCNativeViewPtrOffset))
+		e.f.ld64(dst, dst, 0)
+		e.f.ld32(dst, dst, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+		e.f.a.PatchBranch19(haveHdr, e.f.a.Len())
+		return
+	}
+	e.f.a.SubImm64(dst, linMemReg, uint32(abi.GCNativeViewPtrOffset))
+	e.f.ld64(dst, dst, 0)
+	if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+		e.f.ld32(dst, dst, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+	} else {
+		e.f.ld64(dst, dst, gc.NativeInstanceViewV6TypeHeadersOffset)
+		e.f.ld32(dst, dst, int32(typeIndex*4))
+	}
+}
+
+func (e *irEmitter) emitGCV6StructGet(nd *irNode) {
+	a := e.f.a
+	sub := nd.sub &^ irMemFlagMask
+	size := irMemSizeBytes(sub)
+	disp := int32(nd.imm32)
+	base := e.loadGP(nd.arg0, X16)
+	if disp < 0 || disp > 4095*int32(size) || (size > 1 && disp%int32(size) != 0 && (disp < -256 || disp > 255)) {
+		e.clobberX16()
+		if disp <= 4095 {
+			a.AddImm64(X16, base, uint32(disp))
+		} else {
+			a.MovImm64(X17, uint64(disp))
+			a.Add64(X16, base, X17)
+		}
+		base = X16
+		disp = 0
+	}
+	if sub == irMemF32 || sub == irMemF64 {
+		f64 := sub == irMemF64
+		d := e.destFP(nd, 1)
+		a.FLoadDisp(d, base, disp, f64)
+		e.commitFP(nd, d)
+		return
+	}
+	signed, wide := irMemSignedWide(sub)
+	d := e.destGP(nd, X1)
+	if signed {
+		switch size {
+		case 1:
+			a.LdrsbImm(d, base, uint32(disp), wide)
+		case 2:
+			a.LdrshImm(d, base, uint32(disp), wide)
+		default:
+			a.LdrswImm(d, base, uint32(disp))
+		}
+	} else {
+		switch size {
+		case 1:
+			a.Ldrb(d, base, uint32(disp))
+		case 2:
+			a.Ldrh(d, base, uint32(disp))
+		case 4:
+			if disp%4 != 0 {
+				a.Ldur32(d, base, disp)
+			} else {
+				a.Load32(d, base, uint32(disp))
+			}
+		default:
+			if disp%8 != 0 {
+				a.Ldur64(d, base, disp)
+			} else {
+				a.Load64(d, base, uint32(disp))
+			}
+		}
+	}
+	e.commitGP(nd, d)
+}
+
+func (e *irEmitter) emitGCV6StructSet(nd *irNode) {
+	a := e.f.a
+	sub := nd.sub &^ irMemFlagMask
+	size := irMemSizeBytes(sub)
+	needsBarrier := nd.sub&irMemRefBarrierFlag != 0
+	if needsBarrier {
+		e.clobberFlags()
+		e.clobberX16()
+		isNullStore := e.ir.nodes[nd.arg1].op.isConst() && e.ir.nodes[nd.arg1].imm64 == 0
+		if isNullStore {
+			// Storing ref.null can never create an old->young or candidate edge;
+			// only MarkActive (SATB oldVal logging) requires the cold barrier stub.
+			e.f.ld32(X16, gcMutatorCtxReg, v6gc.CtxOffMarkActive)
+		} else {
+			e.f.ld32(X16, gcMutatorCtxReg, v6gc.CtxOffBarrierFlags)
+		}
+		brAt := a.Cbnz32(X16)
+		fusedIdx := nd.imm32 == 0 && int(nd.arg0) < len(e.fused) && e.fused[nd.arg0] && e.ir.nodes[nd.arg0].op == irGCV6ElemAddr
+		var stubBase, stubIdx uint16 = nd.arg0, railIRNoVal
+		if fusedIdx {
+			pn := &e.ir.nodes[nd.arg0]
+			stubBase, stubIdx = pn.arg0, pn.arg1
+			e.emitGCV6RefStoreIndexed(pn.arg0, pn.arg1, nd.arg1)
+		} else {
+			e.emitGCV6RefStoreDisp(nd.arg0, int32(nd.imm32), nd.arg1)
+		}
+		e.refBarrierStubs = append(e.refBarrierStubs, irRefBarrierStub{
+			branchAt:  brAt,
+			resumeOff: a.Len(),
+			baseID:    stubBase,
+			idxID:     stubIdx,
+			valID:     nd.arg1,
+			disp:      int32(nd.imm32),
+		})
+		return
+	}
+	if nd.imm32 == 0 && int(nd.arg0) < len(e.fused) && e.fused[nd.arg0] && e.ir.nodes[nd.arg0].op == irGCV6ElemAddr {
+		pn := &e.ir.nodes[nd.arg0]
+		if sub == irMemF32 || sub == irMemF64 {
+			base := e.loadGP(pn.arg0, X16)
+			idxReg := e.loadGP(pn.arg1, X17)
+			v := e.loadFP(nd.arg1, 15)
+			a.FStrIdxUXTWScaled(v, base, idxReg, sub == irMemF64)
+			return
+		}
+		scratchUsed := false
+		allocScratch := func() Reg {
+			if !scratchUsed {
+				scratchUsed = true
+				return X16
+			}
+			return X17
+		}
+		loadReg := func(id uint16) Reg {
+			if r := e.ir.nodes[id].physReg; r != regNone {
+				return r
+			}
+			return e.loadGP(id, allocScratch())
+		}
+		base := loadReg(pn.arg0)
+		idxReg := loadReg(pn.arg1)
+		var v Reg
+		if vn := &e.ir.nodes[nd.arg1]; vn.op.isConst() && vn.imm64 == 0 {
+			v = a64.XZR
+		} else {
+			v = loadReg(nd.arg1)
+		}
+		a.StrIdxUXTWScaled(v, base, idxReg, size)
+		return
+	}
+	disp := int32(nd.imm32)
+	base := e.loadGP(nd.arg0, X16)
+	if disp < 0 || disp > 4095*int32(size) || (size > 1 && disp%int32(size) != 0 && (disp < -256 || disp > 255)) {
+		e.clobberX16()
+		if disp <= 4095 {
+			a.AddImm64(X16, base, uint32(disp))
+		} else {
+			a.MovImm64(X17, uint64(disp))
+			a.Add64(X16, base, X17)
+		}
+		base = X16
+		disp = 0
+	}
+	if sub == irMemF32 || sub == irMemF64 {
+		f64 := sub == irMemF64
+		v := e.loadFP(nd.arg1, 15)
+		a.FStoreDisp(base, disp, v, f64)
+		return
+	}
+	var v Reg
+	if vn := &e.ir.nodes[nd.arg1]; vn.op.isConst() && vn.imm64 == 0 {
+		v = a64.XZR
+	} else {
+		v = e.loadGP(nd.arg1, X17)
+	}
+	switch size {
+	case 1:
+		a.Strb(v, base, uint32(disp))
+	case 2:
+		a.Strh(v, base, uint32(disp))
+	case 4:
+		if disp%4 != 0 {
+			a.Stur32(v, base, disp)
+		} else {
+			a.Store32(v, base, uint32(disp))
+		}
+	default:
+		if disp%8 != 0 {
+			a.Stur64(v, base, disp)
+		} else {
+			a.Store64(v, base, uint32(disp))
+		}
+	}
+}
+
+func (e *irEmitter) emitGCV6RefStoreIndexed(baseID, idxID, valID uint16) {
+	a := e.f.a
+	scratchUsed := false
+	allocScratch := func() Reg {
+		if !scratchUsed {
+			scratchUsed = true
+			return X16
+		}
+		return X17
+	}
+	loadReg := func(id uint16) Reg {
+		if r := e.ir.nodes[id].physReg; r != regNone {
+			return r
+		}
+		return e.loadGP(id, allocScratch())
+	}
+	base := loadReg(baseID)
+	idxReg := loadReg(idxID)
+	var v Reg
+	if vn := &e.ir.nodes[valID]; vn.op.isConst() && vn.imm64 == 0 {
+		v = a64.XZR
+	} else {
+		v = loadReg(valID)
+	}
+	a.StrIdxUXTWScaled(v, base, idxReg, 4)
+}
+
+func (e *irEmitter) emitGCV6RefStoreDisp(baseID uint16, disp int32, valID uint16) {
+	a := e.f.a
+	base := e.loadGP(baseID, X16)
+	if disp < 0 || disp > 4095*4 || (disp%4 != 0 && (disp < -256 || disp > 255)) {
+		e.clobberX16()
+		if disp <= 4095 {
+			a.AddImm64(X16, base, uint32(disp))
+		} else {
+			a.MovImm64(X17, uint64(disp))
+			a.Add64(X16, base, X17)
+		}
+		base = X16
+		disp = 0
+	}
+	var v Reg
+	if vn := &e.ir.nodes[valID]; vn.op.isConst() && vn.imm64 == 0 {
+		v = a64.XZR
+	} else {
+		v = e.loadGP(valID, X17)
+	}
+	if disp%4 != 0 {
+		a.Stur32(v, base, disp)
+	} else {
+		a.Store32(v, base, uint32(disp))
+	}
+}
+
+func coldGPRegOff(r Reg) int32 {
+	if r <= X15 {
+		return int32(r) * 8
+	}
+	if r >= X21 && r <= X25 {
+		return 128 + int32(r-X21)*8
+	}
+	return -1
+}
+
+func (e *irEmitter) emitV6LoadAllocHeader(dst Reg, typeIndex uint32) {
+	if typeIndex < v6gc.CtxInlineHeaderCount {
+		e.f.ld32(dst, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders)+int32(typeIndex*4))
+		return
+	}
+	// Do NOT use e.f.ld64(dst, linMemReg, -280): negative offsets < -256 clobber X16!
+	e.f.a.SubImm64(dst, linMemReg, uint32(abi.GCNativeViewPtrOffset))
+	e.f.ld64(dst, dst, 0)
+	if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+		e.f.ld32(dst, dst, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+		return
+	}
+	e.f.ld64(dst, dst, gc.NativeInstanceViewV6TypeHeadersOffset)
+	e.f.ld32(dst, dst, int32(typeIndex*4))
+}
+
+func (e *irEmitter) emitGCV6StructAlloc(nid uint16, nd *irNode) {
+	a := e.f.a
+	e.clobberFlags()
+	e.clobberX16()
+	e.clobberScratchGP()
+	typeIdx := nd.imm32
+	objSize := uint32(nd.imm64)
+	zeroFields := nd.sub&1 != 0
+	ptrFree := nd.sub&2 != 0
+	allocPtrOff := int32(v6gc.CtxOffAllocPtr)
+	if ptrFree {
+		allocPtrOff = int32(v6gc.CtxOffNoPtrAllocPtr)
+	}
+	// Use two separate 8-byte LDRs instead of a 16-byte LDP so a tight
+	// allocation loop's 8-byte STR to AllocPtr forwards in 1 cycle on Apple
+	// Silicon without a partial-overlap LDP store-forwarding stall.
+	e.f.ld64(X16, gcMutatorCtxReg, allocPtrOff)
+	e.f.ld64(X17, gcMutatorCtxReg, allocPtrOff+8)
+	var brLimit, brHdr int
+	d := e.destGP(nd, X1)
+	if nd.physReg != regNone {
+		// Compute newPtr in d (dead before this def), keeping objAddr in X16.
+		a.AddImm64(d, X16, objSize)
+		e.f.cmpRR(d, X17, true)
+		brLimit = a.Bcond(condA)
+		e.emitV6LoadAllocHeader(X17, typeIdx)
+		brHdr = a.Cbz32(X17)
+		e.f.st64(gcMutatorCtxReg, allocPtrOff, d)
+		e.f.st32(X16, 0, X17)
+	} else {
+		a.AddImm64(X16, X16, objSize)
+		e.f.cmpRR(X16, X17, true)
+		brLimit = a.Bcond(condA)
+		e.emitV6LoadAllocHeader(X17, typeIdx)
+		brHdr = a.Cbz32(X17)
+		e.f.st64(gcMutatorCtxReg, allocPtrOff, X16)
+		a.SubImm64(X16, X16, objSize)
+		e.f.st32(X16, 0, X17)
+	}
+	if zeroFields && objSize > 4 {
+		e.f.st32(X16, 4, a64.XZR)
+		for zoff := uint32(8); zoff < objSize; zoff += 8 {
+			if zoff+8 < objSize && zoff <= 504 {
+				a.StpOffset(a64.XZR, a64.XZR, X16, int32(zoff))
+				zoff += 8
+			} else {
+				e.f.st64(X16, int32(zoff), a64.XZR)
+			}
+		}
+	}
+	a.Sub64(d, X16, gcCageBaseReg)
+	a.LsrImm(d, d, 2, true)
+	e.commitGP(nd, d)
+	e.x16DecodeVal = nid
+	e.structAllocStubs = append(e.structAllocStubs, irStructAllocStub{
+		brLimit:    brLimit,
+		brHdr:      brHdr,
+		resumeOff:  a.Len(),
+		typeIdx:    typeIdx,
+		pos:        nd.pos,
+		blk:        nd.block,
+		dstReg:     nd.physReg,
+		dstSlot:    nd.homeSlot,
+		zeroFields: zeroFields,
+	})
+}
+
+func (e *irEmitter) emitGCV6ArrayAlloc(nid uint16, nd *irNode) {
+	a := e.f.a
+	e.clobberFlags()
+	e.clobberX16()
+	e.clobberScratchGP()
+	typeIdx := nd.imm32
+	elemSize := uint32(nd.imm64)
+	zeroElems := nd.sub&1 != 0
+	ptrFree := nd.sub&2 != 0
+	hasInit := nd.sub&4 != 0
+	lenNd := &e.ir.nodes[nd.arg0]
+	var initNd *irNode
+	if hasInit {
+		initNd = &e.ir.nodes[nd.arg1]
+	}
+	if lenNd.op.isConst() && (!hasInit || !initNd.typ.isFloat()) {
+		initIsZero := zeroElems || (hasInit && initNd.op.isConst() && initNd.imm64 == 0)
+		nElems := uint32(lenNd.imm64)
+		objSize := (8 + uint64(nElems)*uint64(elemSize) + 7) &^ 7
+		if objSize <= 256 {
+			allocPtrOff := int32(v6gc.CtxOffAllocPtr)
+			if ptrFree {
+				allocPtrOff = int32(v6gc.CtxOffNoPtrAllocPtr)
+			}
+			e.f.ld64(X16, gcMutatorCtxReg, allocPtrOff)
+			e.f.ld64(X17, gcMutatorCtxReg, allocPtrOff+8)
+			var brLimit, brHdr int
+			d := e.destGP(nd, X1)
+			// Only use d as a scratch for newPtr when d does not alias initNd.physReg.
+			canUseD := nd.physReg != regNone && (!hasInit || initIsZero || initNd.op.isConst() || initNd.physReg != nd.physReg)
+			if canUseD {
+				a.AddImm64(d, X16, uint32(objSize))
+				e.f.cmpRR(d, X17, true)
+				brLimit = a.Bcond(condA)
+				e.emitV6LoadAllocHeader(X17, typeIdx)
+				brHdr = a.Cbz32(X17)
+				e.f.st64(gcMutatorCtxReg, allocPtrOff, d)
+				e.f.st32(X16, 0, X17)
+			} else {
+				a.AddImm64(X16, X16, uint32(objSize))
+				e.f.cmpRR(X16, X17, true)
+				brLimit = a.Bcond(condA)
+				e.emitV6LoadAllocHeader(X17, typeIdx)
+				brHdr = a.Cbz32(X17)
+				e.f.st64(gcMutatorCtxReg, allocPtrOff, X16)
+				a.SubImm64(X16, X16, uint32(objSize))
+				e.f.st32(X16, 0, X17)
+			}
+			if nElems == 0 {
+				e.f.st32(X16, 4, a64.XZR)
+			} else {
+				a.MovImm64(X17, uint64(nElems))
+				e.f.st32(X16, 4, X17)
+			}
+			if initIsZero && objSize > 8 {
+				for zoff := uint32(8); zoff < uint32(objSize); zoff += 8 {
+					if zoff+8 < uint32(objSize) && zoff <= 504 {
+						a.StpOffset(a64.XZR, a64.XZR, X16, int32(zoff))
+						zoff += 8
+					} else {
+						e.f.st64(X16, int32(zoff), a64.XZR)
+					}
+				}
+			} else if hasInit && nElems > 0 {
+				var valR Reg
+				if initNd.op.isConst() {
+					a.MovImm64(X17, initNd.imm64)
+					valR = X17
+				} else {
+					valR = e.loadGP(nd.arg1, X17)
+				}
+				if elemSize == 4 && nElems >= 2 {
+					// Replicate 32-bit value into both halves of X17 and store 2/4 elems per store.
+					a.MovReg32(X17, valR)
+					a.OrrShiftedReg(X17, X17, X17, a64.RegShiftLSL, 32, false)
+					ei := uint32(0)
+					for ; ei+4 <= nElems; ei += 4 {
+						a.StpOffset(X17, X17, X16, int32(8+ei*4))
+					}
+					for ; ei+2 <= nElems; ei += 2 {
+						e.f.st64(X16, int32(8+ei*4), X17)
+					}
+					if ei < nElems {
+						a.Store32(X17, X16, 8+ei*4)
+					}
+				} else if elemSize == 8 && nElems >= 2 {
+					ei := uint32(0)
+					for ; ei+2 <= nElems; ei += 2 {
+						a.StpOffset(valR, valR, X16, int32(8+ei*8))
+					}
+					if ei < nElems {
+						a.Store64(valR, X16, 8+ei*8)
+					}
+				} else {
+					for ei := uint32(0); ei < nElems; ei++ {
+						off := 8 + ei*elemSize
+						switch elemSize {
+						case 1:
+							a.Strb(valR, X16, off)
+						case 2:
+							a.Strh(valR, X16, off)
+						case 4:
+							a.Store32(valR, X16, off)
+						case 8:
+							a.Store64(valR, X16, off)
+						}
+					}
+				}
+			}
+			a.Sub64(d, X16, gcCageBaseReg)
+			a.LsrImm(d, d, 2, true)
+			e.commitGP(nd, d)
+			e.x16DecodeVal = nid
+			st := irArrayAllocStub{
+				brDirect:   -1,
+				brLen:      -1,
+				brLimit:    brLimit,
+				brHdr:      brHdr,
+				resumeOff:  a.Len(),
+				typeIdx:    typeIdx,
+				pos:        nd.pos,
+				blk:        nd.block,
+				dstReg:     nd.physReg,
+				dstSlot:    nd.homeSlot,
+				lenIsConst: true,
+				lenConst:   nElems,
+				hasInit:    hasInit,
+			}
+			if hasInit {
+				st.initIsConst = initNd.op.isConst()
+				st.initIsFloat = initNd.typ.isFloat()
+				st.initConst = initNd.imm64
+				st.initReg = initNd.physReg
+				st.initSlot = initNd.homeSlot
+			}
+			e.arrayAllocStubs = append(e.arrayAllocStubs, st)
+			return
+		}
+	}
+	// Dynamic small-array (len <= 16) inline nursery bump-alloc fast path
+	// (works even when lenNd.physReg == nd.physReg!).
+	if nd.physReg != regNone && lenNd.physReg != regNone &&
+		(!hasInit || (!initNd.typ.isFloat() && initNd.physReg != nd.physReg &&
+			(initNd.physReg != regNone || (initNd.op.isConst() && initNd.imm64 == 0)))) {
+		d := nd.physReg
+		lenR := lenNd.physReg
+		allocPtrOff := int32(v6gc.CtxOffAllocPtr)
+		if ptrFree {
+			allocPtrOff = int32(v6gc.CtxOffNoPtrAllocPtr)
+		}
+		var shift uint8
+		switch elemSize {
+		case 2:
+			shift = 1
+		case 4:
+			shift = 2
+		case 8:
+			shift = 3
+		}
+		a.CmpImm32(lenR, 16)
+		brLen := a.Bcond(condA)
+		e.f.ld64(X16, gcMutatorCtxReg, allocPtrOff)
+		e.f.ld64(X17, gcMutatorCtxReg, allocPtrOff+8)
+		a.Sub64(X17, X17, X16) // remaining = AllocLimit - AllocPtr
+		if shift == 0 {
+			a.MovReg32(X16, lenR)
+		} else {
+			a.LslImm(X16, lenR, shift, false)
+		}
+		a.AddImm64(X16, X16, 15)
+		a.AndImm64(X16, X16, ^uint64(7)) // X16 = objSize (8..136)
+		e.f.cmpRR(X16, X17, true)
+		brLimit := a.Bcond(condA)
+		e.emitV6LoadAllocHeader(X17, typeIdx)
+		brHdr := a.Cbz32(X17)
+		// Allocation is now guaranteed to succeed; safe to overwrite lenR (even if lenR == d).
+		e.f.ld64(X17, gcMutatorCtxReg, allocPtrOff) // X17 = objAddr
+		a.Add64(X16, X17, X16)                      // X16 = newPtr
+		e.f.st32(X17, 4, lenR)                      // obj.len = len (lenR now dead!)
+		e.emitV6LoadAllocHeader(d, typeIdx)
+		e.f.st64(gcMutatorCtxReg, allocPtrOff, X16)
+		e.f.st32(X17, 0, d) // obj.header = hdr
+		if zeroElems || hasInit {
+			a.AddImm64(d, X17, 8) // d = cur = objAddr + 8
+			e.f.cmpRR(d, X16, true)
+			brDone := a.Bcond(condAE)
+			loopTop := a.Len()
+			if zeroElems || (hasInit && initNd.op.isConst() && initNd.imm64 == 0) {
+				e.f.st64(d, 0, a64.XZR)
+				a.AddImm64(d, d, 8)
+			} else {
+				valR := initNd.physReg
+				switch elemSize {
+				case 1:
+					a.Strb(valR, d, 0)
+				case 2:
+					a.Strh(valR, d, 0)
+				case 4:
+					a.Store32(valR, d, 0)
+				case 8:
+					a.Store64(valR, d, 0)
+				}
+				a.AddImm64(d, d, elemSize)
+			}
+			e.f.cmpRR(d, X16, true)
+			brLoop := a.Bcond(condB)
+			a.PatchBranch19(brLoop, loopTop)
+			a.PatchBranch19(brDone, a.Len())
+		}
+		a.MovReg64(X16, X17) // X16 = objAddr for x16DecodeVal
+		a.Sub64(d, X16, gcCageBaseReg)
+		a.LsrImm(d, d, 2, true)
+		e.commitGP(nd, d)
+		e.x16DecodeVal = nid
+		st := irArrayAllocStub{
+			brDirect:  -1,
+			brLen:     brLen,
+			brLimit:   brLimit,
+			brHdr:     brHdr,
+			resumeOff: a.Len(),
+			typeIdx:   typeIdx,
+			pos:       nd.pos,
+			blk:       nd.block,
+			dstReg:    nd.physReg,
+			dstSlot:   nd.homeSlot,
+			lenReg:    lenNd.physReg,
+			lenSlot:   lenNd.homeSlot,
+			hasInit:   hasInit,
+		}
+		if hasInit {
+			st.initIsConst = initNd.op.isConst()
+			st.initIsFloat = initNd.typ.isFloat()
+			st.initConst = initNd.imm64
+			st.initReg = initNd.physReg
+			st.initSlot = initNd.homeSlot
+		}
+		e.arrayAllocStubs = append(e.arrayAllocStubs, st)
+		return
+	}
+	// Dynamic, uniform non-zero, or large (> 256B) array allocation: branch directly to cold stub.
+	brDirect := a.Branch()
+	st := irArrayAllocStub{
+		brDirect:   brDirect,
+		brLen:      -1,
+		brLimit:    -1,
+		brHdr:      -1,
+		resumeOff:  a.Len(),
+		typeIdx:    typeIdx,
+		pos:        nd.pos,
+		blk:        nd.block,
+		dstReg:     nd.physReg,
+		dstSlot:    nd.homeSlot,
+		lenIsConst: lenNd.op.isConst(),
+		lenConst:   uint32(lenNd.imm64),
+		lenReg:     lenNd.physReg,
+		lenSlot:    lenNd.homeSlot,
+		hasInit:    hasInit,
+	}
+	if hasInit {
+		st.initIsConst = initNd.op.isConst()
+		st.initIsFloat = initNd.typ.isFloat()
+		st.initConst = initNd.imm64
+		st.initReg = initNd.physReg
+		st.initSlot = initNd.homeSlot
+	}
+	e.arrayAllocStubs = append(e.arrayAllocStubs, st)
+}
+
+func (f *irFunc) ensureIdomForGC() {
+	nBlocks := len(f.blocks)
+	if nBlocks == 0 || len(f.rpo) == 0 {
+		return
+	}
+	if cap(f.raRPOIdx) < nBlocks {
+		f.raRPOIdx = make([]int, nBlocks)
+	} else {
+		f.raRPOIdx = f.raRPOIdx[:nBlocks]
+	}
+	rpoIdx := f.raRPOIdx
+	for i := range rpoIdx {
+		rpoIdx[i] = -1
+	}
+	for i, bid := range f.rpo {
+		rpoIdx[bid] = i
+	}
+	if cap(f.raIdom) < nBlocks {
+		f.raIdom = make([]int, nBlocks)
+	} else {
+		f.raIdom = f.raIdom[:nBlocks]
+	}
+	idom := f.raIdom
+	for i := range idom {
+		idom[i] = -1
+	}
+	idom[f.rpo[0]] = 0
+	intersect := func(b1, b2 int) int {
+		for b1 != b2 {
+			for b1 > b2 {
+				b1 = idom[f.rpo[b1]]
+			}
+			for b2 > b1 {
+				b2 = idom[f.rpo[b2]]
+			}
+		}
+		return b1
+	}
+	changed := true
+	for changed {
+		changed = false
+		for _, bid := range f.rpo[1:] {
+			newIdom := -1
+			for _, p := range f.blocks[bid].preds {
+				pi := rpoIdx[p]
+				if pi >= 0 && idom[p] >= 0 {
+					if newIdom < 0 {
+						newIdom = pi
+					} else {
+						newIdom = intersect(pi, newIdom)
+					}
+				}
+			}
+			if newIdom >= 0 && idom[bid] != newIdom {
+				idom[bid] = newIdom
+				changed = true
+			}
+		}
+	}
+	// Convert RPO indices to block IDs for O(depth) dominatesBlock checks.
+	idom[f.rpo[0]] = int(f.rpo[0])
+	for _, bid := range f.rpo[1:] {
+		if pRPO := idom[bid]; pRPO >= 0 {
+			idom[bid] = int(f.rpo[pRPO])
+		}
+	}
+}
+
+func (f *irFunc) dominatesBlock(dom, blk uint16) bool {
+	if dom == blk {
+		return true
+	}
+	if int(blk) >= len(f.raIdom) {
+		return false
+	}
+	cur := int(blk)
+	for cur >= 0 {
+		if cur == int(dom) {
+			return true
+		}
+		next := f.raIdom[cur]
+		if next == cur || next < 0 {
+			return false
+		}
+		cur = next
+	}
+	return false
+}
+
+func (e *irEmitter) collectGCRootsAtPos(blk uint16, pos int32, regToOff *[32]int32) []uint32 {
+	var offs []uint32
+	for _, iv := range e.ir.intervals {
+		if iv.start >= pos || iv.end <= pos {
+			continue
+		}
+		vn := &e.ir.nodes[iv.val]
+		if !vn.isGCRef || vn.remat || vn.dead {
+			continue
+		}
+		// Linear-scan intervals span RPO holes across sibling branches; a value
+		// is only defined (and therefore a valid GC root) if its defining block
+		// dominates the current safepoint/callsite block.
+		if !e.ir.dominatesBlock(vn.block, blk) {
+			continue
+		}
+		var off int32 = -1
+		if vn.physReg != regNone {
+			off = regToOff[vn.physReg]
+		} else if vn.homeSlot != railIRNoSlot {
+			off = e.spillOff(vn.homeSlot)
+		}
+		if off >= 0 {
+			dup := false
+			for _, ex := range offs {
+				if ex == uint32(off) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				offs = append(offs, uint32(off))
+			}
+		}
+	}
+	// Sort ascending for RecordCallsite.
+	for i := 1; i < len(offs); i++ {
+		k := offs[i]
+		j := i - 1
+		for j >= 0 && offs[j] > k {
+			offs[j+1] = offs[j]
+			j--
+		}
+		offs[j+1] = k
+	}
+	return offs
+}
+
+func (e *irEmitter) recordGCCallsite(blk uint16, pos int32, saveGP regMask) {
+	if !e.ir.hasGCAlloc || e.f.gcFrameRoots == nil || !e.f.gcFrameRoots.Candidate {
+		return
+	}
+	var callRegMap [32]int32
+	for i := range callRegMap {
+		callRegMap[i] = -1
+	}
+	k := int32(0)
+	for m := saveGP; m != 0; m &= m - 1 {
+		r := Reg(bits.TrailingZeros32(uint32(m)))
+		callRegMap[r] = e.callSaveBase + k*8
+		k++
+	}
+	roots := e.collectGCRootsAtPos(blk, pos, &callRegMap)
+	e.f.gcFrameRoots.RecordCallsite(uint32(e.f.a.Len()), 0, roots)
+}
+
+func (e *irEmitter) emitV6StructAllocStubs() error {
+	if len(e.structAllocStubs) == 0 {
+		return nil
+	}
+	a := e.f.a
+	e.clobberX16()
+	var coldRegMap [32]int32
+	for i := range coldRegMap {
+		coldRegMap[i] = -1
+	}
+	for r := X0; r <= X15; r++ {
+		coldRegMap[r] = e.coldSaveBase + coldGPRegOff(r)
+	}
+	for r := X21; r <= X25; r++ {
+		coldRegMap[r] = e.coldSaveBase + coldGPRegOff(r)
+	}
+	for i := range e.structAllocStubs {
+		st := &e.structAllocStubs[i]
+		stubStart := a.Len()
+		if !a.PatchBranch19(st.brLimit, stubStart) || !a.PatchBranch19(st.brHdr, stubStart) {
+			return errRailIRFallback
+		}
+		// Save all live GP (X0..X15, X21..X25) and FP (V0..V7) into coldSaveBase.
+		for r := X0; r <= X15; r++ {
+			e.f.st64(SP, e.coldSaveBase+coldGPRegOff(r), r)
+		}
+		for r := X21; r <= X25; r++ {
+			e.f.st64(SP, e.coldSaveBase+coldGPRegOff(r), r)
+		}
+		for vr := Reg(0); vr < 8; vr++ {
+			a.FStoreDisp(SP, e.coldSaveBase+168+int32(vr)*8, vr, true)
+		}
+		// Call gcStructAllocDefault (struct.new_default) or gcStructReserveDead
+		// (struct.new, which skips defaultability checks and initializes all
+		// fields immediately on return) via the synchronous host bridge.
+		safepoint := uint32(0)
+		if e.f.gcFrameRoots != nil && e.f.gcFrameRoots.Candidate {
+			roots := e.collectGCRootsAtPos(st.blk, st.pos, &coldRegMap)
+			id := e.f.gcFrameRoots.SafepointBase + uint32(e.f.gcFrameRoots.SafepointCount()+1)
+			if id == 0 || id > shared.GCSafepointIDMax || !e.f.gcFrameRoots.AppendSafepoint(roots) {
+				return errRailIRFallback
+			}
+			safepoint = id
+		}
+		helper := gcStructReserveDead
+		if st.zeroFields {
+			helper = gcStructAllocDefault
+		}
+		payload, ok := shared.EncodeGCDispatch(helper, safepoint)
+		if !ok {
+			return errRailIRFallback
+		}
+		e.f.gcHelperUses |= shared.GCHelperUseBit(helper)
+		e.f.ld64(X11, linMemReg, -int32(offCustomCtx))
+		a.MovImm64(X16, uint64(st.typeIdx))
+		e.f.st64(X11, hcArgs, X16)
+		a.MovImm64(X16, uint64(gcStructDispatchBit|payload))
+		e.f.st32(X11, hcImportIdx, X16)
+		a.MovImm64(X16, uint64(1|(1<<16)))
+		e.f.st32(X11, hcNArgs, X16)
+		e.f.ld64(X16, X11, hcTrampoline)
+		a.Blr(X16)
+		// Load allocated WasmRef result into destination slot/register save slot.
+		e.f.ld64(X11, linMemReg, -int32(offCustomCtx))
+		e.f.ld64(X0, X11, hcResults)
+		if st.dstReg != regNone {
+			e.f.st64(SP, e.coldSaveBase+coldGPRegOff(st.dstReg), X0)
+		} else if st.dstSlot != railIRNoSlot {
+			e.f.st64(SP, e.spillOff(st.dstSlot), X0)
+		}
+		// Reload all FP and GP regs (getting relocated WasmRefs if GC ran!),
+		// and populate X16 with Decode(newRef) so an immediately following
+		// irGCV6Decode can reuse X16 on both fast and cold paths.
+		a.AddShifted(X16, gcCageBaseReg, X0, 2, false)
+		for vr := Reg(0); vr < 8; vr++ {
+			a.FLoadDisp(vr, SP, e.coldSaveBase+168+int32(vr)*8, true)
+		}
+		for r := X21; r <= X25; r++ {
+			e.f.ld64(r, SP, e.coldSaveBase+coldGPRegOff(r))
+		}
+		for r := X0; r <= X15; r++ {
+			e.f.ld64(r, SP, e.coldSaveBase+coldGPRegOff(r))
+		}
+		retBr := a.Branch()
+		if !a.PatchBranch26(retBr, st.resumeOff) {
+			return errRailIRFallback
+		}
+	}
+	return nil
+}
+
+func (e *irEmitter) emitV6ArrayAllocStubs() error {
+	if len(e.arrayAllocStubs) == 0 {
+		return nil
+	}
+	a := e.f.a
+	e.clobberX16()
+	var coldRegMap [32]int32
+	for i := range coldRegMap {
+		coldRegMap[i] = -1
+	}
+	for r := X0; r <= X15; r++ {
+		coldRegMap[r] = e.coldSaveBase + coldGPRegOff(r)
+	}
+	for r := X21; r <= X25; r++ {
+		coldRegMap[r] = e.coldSaveBase + coldGPRegOff(r)
+	}
+	for i := range e.arrayAllocStubs {
+		st := &e.arrayAllocStubs[i]
+		stubStart := a.Len()
+		if st.brDirect >= 0 {
+			if !a.PatchBranch26(st.brDirect, stubStart) {
+				return errRailIRFallback
+			}
+		} else {
+			if st.brLen >= 0 && !a.PatchBranch19(st.brLen, stubStart) {
+				return errRailIRFallback
+			}
+			if !a.PatchBranch19(st.brLimit, stubStart) || !a.PatchBranch19(st.brHdr, stubStart) {
+				return errRailIRFallback
+			}
+		}
+		for r := X0; r <= X15; r++ {
+			e.f.st64(SP, e.coldSaveBase+coldGPRegOff(r), r)
+		}
+		for r := X21; r <= X25; r++ {
+			e.f.st64(SP, e.coldSaveBase+coldGPRegOff(r), r)
+		}
+		for vr := Reg(0); vr < 8; vr++ {
+			a.FStoreDisp(SP, e.coldSaveBase+168+int32(vr)*8, vr, true)
+		}
+		safepoint := uint32(0)
+		if e.f.gcFrameRoots != nil && e.f.gcFrameRoots.Candidate {
+			roots := e.collectGCRootsAtPos(st.blk, st.pos, &coldRegMap)
+			id := e.f.gcFrameRoots.SafepointBase + uint32(e.f.gcFrameRoots.SafepointCount()+1)
+			if id == 0 || id > shared.GCSafepointIDMax || !e.f.gcFrameRoots.AppendSafepoint(roots) {
+				return errRailIRFallback
+			}
+			safepoint = id
+		}
+		helper := gcArrayAllocDefault
+		if st.hasInit {
+			helper = gcArrayAllocUniform
+		}
+		payload, ok := shared.EncodeGCDispatch(helper, safepoint)
+		if !ok {
+			return errRailIRFallback
+		}
+		e.f.gcHelperUses |= shared.GCHelperUseBit(helper)
+		e.f.ld64(X11, linMemReg, -int32(offCustomCtx))
+		argOff := int32(hcArgs)
+		if st.hasInit {
+			if st.initIsConst {
+				a.MovImm64(X16, st.initConst)
+			} else if st.initIsFloat {
+				if st.initReg != regNone {
+					if st.initReg >= 8 {
+						return errRailIRFallback
+					}
+					e.f.ld64(X16, SP, e.coldSaveBase+168+int32(st.initReg)*8)
+				} else if st.initSlot != railIRNoSlot {
+					e.f.ld64(X16, SP, e.spillOff(st.initSlot))
+				} else {
+					return errRailIRFallback
+				}
+			} else if st.initReg != regNone {
+				e.f.ld64(X16, SP, e.coldSaveBase+coldGPRegOff(st.initReg))
+			} else if st.initSlot != railIRNoSlot {
+				e.f.ld64(X16, SP, e.spillOff(st.initSlot))
+			} else {
+				return errRailIRFallback
+			}
+			e.f.st64(X11, argOff, X16)
+			argOff += 8
+		}
+		if st.lenIsConst {
+			a.MovImm64(X16, uint64(st.lenConst))
+		} else if st.lenReg != regNone {
+			e.f.ld32(X16, SP, e.coldSaveBase+coldGPRegOff(st.lenReg))
+		} else if st.lenSlot != railIRNoSlot {
+			e.f.ld32(X16, SP, e.spillOff(st.lenSlot))
+		} else {
+			return errRailIRFallback
+		}
+		e.f.st64(X11, argOff, X16)
+		argOff += 8
+		a.MovImm64(X16, uint64(st.typeIdx))
+		e.f.st64(X11, argOff, X16)
+		a.MovImm64(X16, uint64(gcStructDispatchBit|payload))
+		e.f.st32(X11, hcImportIdx, X16)
+		nArgs := uint64(2)
+		if st.hasInit {
+			nArgs = 3
+		}
+		a.MovImm64(X16, nArgs|(1<<16))
+		e.f.st32(X11, hcNArgs, X16)
+		e.f.ld64(X16, X11, hcTrampoline)
+		a.Blr(X16)
+		e.f.ld64(X11, linMemReg, -int32(offCustomCtx))
+		e.f.ld64(X0, X11, hcResults)
+		if st.dstReg != regNone {
+			e.f.st64(SP, e.coldSaveBase+coldGPRegOff(st.dstReg), X0)
+		} else if st.dstSlot != railIRNoSlot {
+			e.f.st64(SP, e.spillOff(st.dstSlot), X0)
+		}
+		a.AddShifted(X16, gcCageBaseReg, X0, 2, false)
+		for vr := Reg(0); vr < 8; vr++ {
+			a.FLoadDisp(vr, SP, e.coldSaveBase+168+int32(vr)*8, true)
+		}
+		for r := X21; r <= X25; r++ {
+			e.f.ld64(r, SP, e.coldSaveBase+coldGPRegOff(r))
+		}
+		for r := X0; r <= X15; r++ {
+			e.f.ld64(r, SP, e.coldSaveBase+coldGPRegOff(r))
+		}
+		retBr := a.Branch()
+		if !a.PatchBranch26(retBr, st.resumeOff) {
+			return errRailIRFallback
+		}
+	}
+	return nil
+}
+
+// emitV6RefBarrierStubs emits out-of-line Yuasa SATB + dual-bit card-mark
+// write-barrier stubs for traced-ref irGCV6StructSet nodes, plus a single
+// shared satbFlushStub calling gcSATBFlush when the local SATB buffer is full.
+func (e *irEmitter) emitV6RefBarrierStubs() error {
+	if len(e.refBarrierStubs) == 0 {
+		return nil
+	}
+	a := e.f.a
+	e.clobberX16()
+
+	// Emit shared satbFlushStub first so every cold stub can BL to it.
+	// Preserves all live RailIR GP (X0..X15, X29, X30) and FP (V0..V7) regs;
+	// hcTrampoline preserves ARM64 callee-saved regs (X19..X28).
+	flushStubOff := a.Len()
+	a.SubImm64(SP, SP, 208)
+	a.StpOffset(X0, X1, SP, 0)
+	a.StpOffset(X2, X3, SP, 16)
+	a.StpOffset(X4, X5, SP, 32)
+	a.StpOffset(X6, X7, SP, 48)
+	a.StpOffset(X8, X9, SP, 64)
+	a.StpOffset(X10, X11, SP, 80)
+	a.StpOffset(X12, X13, SP, 96)
+	a.StpOffset(X14, X15, SP, 112)
+	a.StpOffset(a64.FP, a64.LR, SP, 128)
+	for vr := Reg(0); vr < 8; vr++ {
+		a.FStoreDisp(SP, int32(144+vr*8), vr, true)
+	}
+	e.f.ld64(X11, linMemReg, -int32(offCustomCtx))
+	a.MovImm64(X16, uint64(gcStructDispatchBit|gcSATBFlush))
+	e.f.st32(X11, hcImportIdx, X16)
+	e.f.st32(X11, hcNArgs, a64.XZR)
+	e.f.ld64(X16, X11, hcTrampoline)
+	a.Blr(X16)
+	for vr := Reg(0); vr < 8; vr++ {
+		a.FLoadDisp(vr, SP, int32(144+vr*8), true)
+	}
+	a.LdpOffset(X0, X1, SP, 0)
+	a.LdpOffset(X2, X3, SP, 16)
+	a.LdpOffset(X4, X5, SP, 32)
+	a.LdpOffset(X6, X7, SP, 48)
+	a.LdpOffset(X8, X9, SP, 64)
+	a.LdpOffset(X10, X11, SP, 80)
+	a.LdpOffset(X12, X13, SP, 96)
+	a.LdpOffset(X14, X15, SP, 112)
+	a.LdpOffset(a64.FP, a64.LR, SP, 128)
+	a.AddImm64(SP, SP, 208)
+	a.Ret()
+
+	for i := range e.refBarrierStubs {
+		st := &e.refBarrierStubs[i]
+		e.clobberX16()
+		if !a.PatchBranch19(st.branchAt, a.Len()) {
+			return errRailIRFallback
+		}
+		// X16 holds BarrierFlags (bit 1 = MarkActive) or MarkActive (bit 0 = 1) when isNullStore.
+		isNullVal := e.ir.nodes[st.valID].op.isConst() && e.ir.nodes[st.valID].imm64 == 0
+		var skipSATB int
+		if !isNullVal {
+			a.TstImm32(X16, 2)
+			skipSATB = a.Bcond(a64.CondEQ)
+		} else {
+			skipSATB = -1
+		}
+		a.LdpOffset(X16, X17, gcMutatorCtxReg, v6gc.CtxOffSATBCur)
+		e.f.cmpRR(X16, X17, true)
+		hasRoom := a.Bcond(condB)
+		blSite := a.Bl()
+		if !a.PatchBranch26(blSite, flushStubOff) {
+			return errRailIRFallback
+		}
+		a.PatchBranch19(hasRoom, a.Len())
+		// Load oldVal into X17 (X16 is free as scratch for slotAddr computation).
+		if st.idxID != railIRNoVal {
+			rBase := e.loadGP(st.baseID, X16)
+			rIdx := e.loadGP(st.idxID, X17)
+			a.LdrIdxUXTWScaled(X17, rBase, rIdx, 4, false, false)
+		} else {
+			rBase := e.loadGP(st.baseID, X16)
+			disp := st.disp
+			if disp < 0 || disp > 4095*4 || (disp%4 != 0 && (disp < -256 || disp > 255)) {
+				if disp <= 4095 {
+					a.AddImm64(X16, rBase, uint32(disp))
+				} else {
+					a.MovImm64(X17, uint64(disp))
+					a.Add64(X16, rBase, X17)
+				}
+				rBase = X16
+				disp = 0
+			}
+			e.f.ld32(X17, rBase, disp)
+		}
+		e.f.ld64(X16, gcMutatorCtxReg, v6gc.CtxOffSATBCur)
+		e.f.st32(X16, 0, X17)
+		a.AddImm64(X16, X16, 4)
+		e.f.st64(gcMutatorCtxReg, v6gc.CtxOffSATBCur, X16)
+
+		if skipSATB >= 0 {
+			a.PatchBranch19(skipSATB, a.Len())
+		}
+		// Store newVal to slot.
+		if st.idxID != railIRNoVal {
+			e.emitGCV6RefStoreIndexed(st.baseID, st.idxID, st.valID)
+			// Compute slotAddr = base + uint32(idx)*4 into X16.
+			rBase := e.loadGP(st.baseID, X16)
+			rIdx := e.loadGP(st.idxID, X17)
+			a.MovReg32(X17, rIdx)
+			a.AddShifted(X16, rBase, X17, 2, false)
+		} else {
+			e.emitGCV6RefStoreDisp(st.baseID, st.disp, st.valID)
+			rBase := e.loadGP(st.baseID, X16)
+			if st.disp == 0 {
+				if rBase != X16 {
+					a.MovReg64(X16, rBase)
+				}
+			} else if st.disp <= 4095 {
+				a.AddImm64(X16, rBase, uint32(st.disp))
+			} else {
+				a.MovImm64(X17, uint64(st.disp))
+				a.Add64(X16, rBase, X17)
+			}
+		}
+		// Dual-bit card mark: cardTable[(slotAddr - CAGE_BASE) >> 9] = 0x03.
+		a.Sub64(X16, X16, gcCageBaseReg)
+		a.LsrImm(X16, X16, 9, true)
+		e.f.ld64(X17, gcMutatorCtxReg, int32(v6gc.CtxOffCardTableBase))
+		a.Add64(X16, X17, X16)
+		a.MovImm32(X17, 3)
+		a.Strb(X17, X16, 0)
+
+		retBr := a.Branch()
+		if !a.PatchBranch26(retBr, st.resumeOff) {
+			return errRailIRFallback
+		}
+	}
+	return nil
+}
+
+func (e *irEmitter) emitGCV6ArrayLoad(nd *irNode) {
+	a := e.f.a
+	sub := nd.sub &^ irMemFlagMask
+	size := irMemSizeBytes(sub)
+	base := e.loadGP(nd.arg0, X16)
+	idxReg := e.loadGP(nd.arg1, X17)
+	if sub == irMemF32 || sub == irMemF64 {
+		f64 := sub == irMemF64
+		d := e.destFP(nd, 1)
+		a.FLdrIdxUXTWScaled(d, base, idxReg, f64)
+		e.commitFP(nd, d)
+		return
+	}
+	signed, wide := irMemSignedWide(sub)
+	d := e.destGP(nd, X1)
+	a.LdrIdxUXTWScaled(d, base, idxReg, size, signed, wide)
+	e.commitGP(nd, d)
+}
+
+func (e *irEmitter) emitGCV6ElemAddr(nd *irNode) {
+	a := e.f.a
+	base := e.loadGP(nd.arg0, X16)
+	idxReg := e.loadGP(nd.arg1, X17)
+	d := e.destGP(nd, X1)
+	a.MovReg32(X17, idxReg) // zero-extend i32 index to 64-bit
+	a.AddShifted(d, base, X17, nd.sub, false)
+	e.commitGP(nd, d)
 }
 
 func (e *irEmitter) emitMemCopy(nd *irNode) {
@@ -3825,6 +5326,7 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 			target:   nd.imm32,
 			internal: false,
 		})
+		e.recordGCCallsite(nd.block, nd.pos, saveGP)
 		if len(e.modGlobalReg) > 0 {
 			e.f.deriveModuleGlobals()
 		}
@@ -3873,6 +5375,7 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 		target:   nd.imm32,
 		internal: true,
 	})
+	e.recordGCCallsite(nd.block, nd.pos, saveGP)
 
 	if nd.typ != mtNone && !nd.dead {
 		if nd.typ.isFloat() {
@@ -3913,70 +5416,121 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	nArgs := nd.arg1 - 1
 	idxVal := e.ir.extraArgs[nd.arg0+nArgs]
 
-	// 1. Load table 0 descriptor into X16 and zero-extended 32-bit index into X17.
-	e.f.loadTableDescriptor(X16, 0)
-	idxNd := &e.ir.nodes[idxVal]
-	if idxNd.physReg != regNone {
-		a.MovReg32(X17, idxNd.physReg)
-	} else if idxNd.op.isConst() {
-		a.MovImm32(X17, int32(idxNd.imm64))
+	if nd.sub == 1 || nd.sub == 2 {
+		// call_ref (v6 strictly internal funcref): idxVal holds the TableEntry* (0 = null).
+		rRef := e.loadGP(idxVal, X16)
+		e.f.trapIfZero(rRef, true, true, trapIndirectOOB)
+		e.f.ld64(LR, rRef, runtime.TableEntryCodePtrOffset)
+		e.f.trapIfZero(LR, true, true, trapIndirectOOB)
+		if nd.sub == 2 {
+			// Wrapper-ABI call_ref: stage args in e.wrapperArgBase, call Entry(X0=&args, X1=linMem, X3=&res).
+			for i := uint16(0); i < nArgs; i++ {
+				argV := e.ir.extraArgs[nd.arg0+i]
+				aNd := &e.ir.nodes[argV]
+				off := e.wrapperArgBase + int32(i)*8
+				if aNd.typ.isFloat() {
+					r := e.loadFP(argV, 1)
+					a.FStoreDisp(SP, off, r, aNd.typ == mtF64)
+				} else {
+					r := e.loadGP(argV, X1)
+					e.f.st64(SP, off, r)
+				}
+			}
+			if len(e.modGlobalReg) > 0 {
+				e.f.storeModuleGlobals(X9)
+			}
+			a.LeaSP(X0, e.wrapperArgBase)
+			a.LeaSP(X3, e.wrapperResOff)
+			a.MovReg64(X1, linMemReg)
+			e.clobberScratchGP()
+			e.clobberScratchFP()
+			e.clobberX16()
+			a.MovReg64(X17, LR)
+			a.Blr(X17)
+			e.recordGCCallsite(nd.block, nd.pos, saveGP)
+			if len(e.modGlobalReg) > 0 {
+				e.f.deriveModuleGlobals()
+			}
+			if nd.typ != mtNone && !nd.dead {
+				if nd.typ.isFloat() {
+					d := e.destFP(nd, 1)
+					a.FLoadDisp(d, SP, e.wrapperResOff, nd.typ == mtF64)
+					e.commitFP(nd, d)
+				} else {
+					d := e.destGP(nd, X1)
+					e.f.ld64(d, SP, e.wrapperResOff)
+					e.commitGP(nd, d)
+				}
+			}
+			e.emitCallerRestore(saveGP, saveFP)
+			return
+		}
 	} else {
-		a.Load32(X17, SP, uint32(e.spillOff(idxNd.homeSlot)))
-	}
-
-	// 2. Table bounds check (LR is saved in prologue and clobbered by BLR anyway).
-	a.Load32(LR, X16, 0)
-	a.CmpReg32(X17, LR)
-	e.f.trapIf(condAE, trapIndirectOOB)
-
-	// 3. Entry pointer: X16 = tbl + (idx << 5).
-	a.AddShifted(X16, X16, X17, 5, false)
-
-	// 4-7. Null check, structural signature check, home-tag check, and code ptr load.
-	skipSig := e.f.immutableTableTyped && e.f.immutableTableType == canon
-	skipHome := e.f.immutableLocalTable && e.f.m.ImportedFuncCount() == 0
-	if skipHome {
-		if skipSig {
-			a.Load64(LR, X16, 8)
-			e.f.trapIfZero(LR, true, true, trapIndirectOOB)
-		} else if e.f.immutableTableTypeKeyBits(nd.imm32, canon) == 8 {
-			a.Load64(LR, X16, 8)
-			e.f.trapIfZero(LR, true, true, trapIndirectOOB)
-			a.Ldrb(X17, X16, 8+runtime.TableEntrySigKeyOffset)
-			a.CmpImm32(X17, uint32(canon&0xff))
-			e.f.trapIf(condNE, trapIndirectSig)
+		// 1. Load table 0 descriptor into X16 and zero-extended 32-bit index into X17.
+		e.f.loadTableDescriptor(X16, 0)
+		idxNd := &e.ir.nodes[idxVal]
+		if idxNd.physReg != regNone {
+			a.MovReg32(X17, idxNd.physReg)
+		} else if idxNd.op.isConst() {
+			a.MovImm32(X17, int32(idxNd.imm64))
 		} else {
-			// Load entry fnPtr into LR and sigKey into X17 in a single LDP!
-			a.LdpOffset(LR, X17, X16, 8)
-			e.f.trapIfZero(LR, true, true, trapIndirectOOB)
-			e.loadImmGP(X16, canon, true)
-			a.CmpReg64(X17, X16)
-			e.f.trapIf(condNE, trapIndirectSig)
+			a.Load32(X17, SP, uint32(e.spillOff(idxNd.homeSlot)))
 		}
-	} else {
-		// Null entry check (must precede signature check per Wasm spec).
-		a.Load64(X17, X16, 8)
-		e.f.trapIfZero(X17, true, true, trapIndirectOOB)
 
-		// Structural signature check (elided when table 0 is uniformly typed with canon).
-		if !skipSig {
-			a.Load64(LR, X16, 8+runtime.TableEntrySigKeyOffset)
-			e.loadImmGP(X17, canon, true)
+		// 2. Table bounds check (LR is saved in prologue and clobbered by BLR anyway).
+		a.Load32(LR, X16, 0)
+		a.CmpReg32(X17, LR)
+		e.f.trapIf(condAE, trapIndirectOOB)
+
+		// 3. Entry pointer: X16 = tbl + (idx << 5).
+		a.AddShifted(X16, X16, X17, 5, false)
+
+		// 4-7. Null check, structural signature check, home-tag check, and code ptr load.
+		skipSig := e.f.immutableTableTyped && e.f.immutableTableType == canon
+		skipHome := e.f.immutableLocalTable && e.f.m.ImportedFuncCount() == 0
+		if skipHome {
+			if skipSig {
+				a.Load64(LR, X16, 8)
+				e.f.trapIfZero(LR, true, true, trapIndirectOOB)
+			} else if e.f.immutableTableTypeKeyBits(nd.imm32, canon) == 8 {
+				a.Load64(LR, X16, 8)
+				e.f.trapIfZero(LR, true, true, trapIndirectOOB)
+				a.Ldrb(X17, X16, 8+runtime.TableEntrySigKeyOffset)
+				a.CmpImm32(X17, uint32(canon&0xff))
+				e.f.trapIf(condNE, trapIndirectSig)
+			} else {
+				// Load entry fnPtr into LR and sigKey into X17 in a single LDP!
+				a.LdpOffset(LR, X17, X16, 8)
+				e.f.trapIfZero(LR, true, true, trapIndirectOOB)
+				e.loadImmGP(X16, canon, true)
+				a.CmpReg64(X17, X16)
+				e.f.trapIf(condNE, trapIndirectSig)
+			}
+		} else {
+			// Null entry check (must precede signature check per Wasm spec).
+			a.Load64(X17, X16, 8)
+			e.f.trapIfZero(X17, true, true, trapIndirectOOB)
+
+			// Structural signature check (elided when table 0 is uniformly typed with canon).
+			if !skipSig {
+				a.Load64(LR, X16, 8+runtime.TableEntrySigKeyOffset)
+				e.loadImmGP(X17, canon, true)
+				a.CmpReg64(LR, X17)
+				e.f.trapIf(condNE, trapIndirectSig)
+			}
+
+			// Validate internal same-instance home tag.
+			a.Load64(LR, X16, 24)
+			if !a.OrrImm64(X17, linMemReg, abi.FuncRefInternalHomeTag) {
+				a.MovImm64(X17, abi.FuncRefInternalHomeTag)
+				a.Orr64(X17, linMemReg, X17)
+			}
 			a.CmpReg64(LR, X17)
-			e.f.trapIf(condNE, trapIndirectSig)
-		}
+			e.f.trapIf(condNE, trapTailUnsupported)
 
-		// Validate internal same-instance home tag.
-		a.Load64(LR, X16, 24)
-		if !a.OrrImm64(X17, linMemReg, abi.FuncRefInternalHomeTag) {
-			a.MovImm64(X17, abi.FuncRefInternalHomeTag)
-			a.Orr64(X17, linMemReg, X17)
+			// Load entry code pointer into LR (preserved across emitParallelMoves).
+			a.Load64(LR, X16, 8)
 		}
-		a.CmpReg64(LR, X17)
-		e.f.trapIf(condNE, trapTailUnsupported)
-
-		// Load entry code pointer into LR (preserved across emitParallelMoves).
-		a.Load64(LR, X16, 8)
 	}
 
 	// 8. Stage call arguments into X0..X7 / V0..V7.
@@ -4018,6 +5572,7 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 		a.MovReg64(X17, LR)
 		a.Blr(X17)
 	}
+	e.recordGCCallsite(nd.block, nd.pos, saveGP)
 
 	if nd.typ != mtNone && !nd.dead {
 		if nd.typ.isFloat() {
@@ -4116,6 +5671,8 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 					cc := e.emitCompareToFlags(b.termCond) ^ 1
 					at = a.Bcond(cc)
 				}
+			} else if e.flagsBoolValid && e.flagsBoolNode == b.termCond {
+				at = a.Bcond(e.flagsBoolCond ^ 1)
 			} else {
 				rC := e.loadGP(b.termCond, X1)
 				at = a.Cbz32(rC)
@@ -4179,6 +5736,8 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 				cc := e.emitCompareToFlags(b.termCond)
 				at = a.Bcond(cc)
 			}
+		} else if e.flagsBoolValid && e.flagsBoolNode == b.termCond {
+			at = a.Bcond(e.flagsBoolCond)
 		} else {
 			rC := e.loadGP(b.termCond, X1)
 			at = a.Cbnz32(rC)
@@ -4264,7 +5823,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 	}
 }
 
-func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
+func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 	f := e.f
 	a := f.a
 	ir := e.ir
@@ -4311,15 +5870,19 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	for _, bid := range ir.rpo {
 		for _, nid := range ir.blocks[bid].nodes {
 			nd := &ir.nodes[nid]
-			if !nd.dead && nd.op == irCall && nd.sub == 1 {
+			if !nd.dead && ((nd.op == irCall && nd.sub == 1) || (nd.op == irCallIndirect && nd.sub == 2)) {
 				hasWrapperCall = true
-				if int(nd.arg1) > maxWrapperArgs {
-					maxWrapperArgs = int(nd.arg1)
+				nA := int(nd.arg1)
+				if nd.op == irCallIndirect {
+					nA--
+				}
+				if nA > maxWrapperArgs {
+					maxWrapperArgs = nA
 				}
 			}
 		}
 	}
-	f.makesCalls = len(ir.callSites) > 0
+	f.makesCalls = len(ir.callSites) > 0 || ir.hasGCAlloc
 	f.compactFrameHeader = true
 	f.calleeSaveGP = ir.usedCSGP
 	f.calleeSaveFP = ir.usedCSFP
@@ -4338,12 +5901,38 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		e.wrapperResOff = e.wrapperArgBase + int32(maxWrapperArgs)*8
 		nextOff = int(e.wrapperResOff) + 8
 	}
+	if ir.hasGCAlloc {
+		e.coldSaveBase = int32(align16(nextOff))
+		nextOff = int(e.coldSaveBase) + 240
+	}
+	if f.gcFrameRoots != nil && ir.hasGCAlloc {
+		if minLocalBytes := len(f.gcFrameRoots.Locals) * 8; minLocalBytes > nextOff {
+			nextOff = minLocalBytes
+		}
+	}
 	e.frameSize = int32(align16(nextOff))
 	if e.frameSize > 16368 {
 		return 0, errRailIRFallback
 	}
+	if f.gcFrameRoots != nil && ir.hasGCAlloc {
+		if e.frameSize < 8 {
+			e.frameSize = 16
+		}
+		f.gcFrameRoots.FrameBytes = uint32(e.frameSize)
+		for i := range f.gcFrameRoots.Locals {
+			flags := f.gcFrameRoots.Locals[i].Offset & (shared.GCFrameExternRefRootFlag | shared.GCFrameFuncRefRootFlag)
+			f.gcFrameRoots.Locals[i].Offset = flags | uint32(i*8)
+		}
+		if adapterCall >= 0 {
+			f.gcFrameRoots.AdapterReturnOffset = uint32(adapterCall + 4)
+		}
+	}
 
 	// 2. Prologue.
+	if f.gcDisableLegacyHandleCast && !e.wrapperABI && f.makesCalls {
+		f.singleRegResult = len(f.ft.Results) == 1
+		f.tryEmitV6EarlyExitGuard(f.ft, body, true)
+	}
 	if f.makesCalls {
 		a.StpPre(FP, LR, SP, -16)
 		a.AddImm64(FP, SP, 0)
@@ -4369,6 +5958,9 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	if e.wrapperABI {
 		if len(e.modGlobalReg) > 0 {
 			f.deriveModuleGlobals()
+		}
+		if f.gcDisableLegacyHandleCast && (f.gcStructHelpers || f.gcArrayHelpers) {
+			f.emitLoadV6GCRegs()
 		}
 		// Load incoming wrapper-ABI parameters from [X0 + 8*i] via X16 so loading
 		// a param into X0 never clobbers the serArgs pointer.
@@ -4656,6 +6248,29 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		}
 	}
 
+	// 6b2. Out-of-line traced-ref write-barrier stubs (Yuasa SATB + dual-bit card mark).
+	if err := e.emitV6RefBarrierStubs(); err != nil {
+		return 0, err
+	}
+	// 6b3. Out-of-line slow-alloc stubs for irGCV6StructAlloc & irGCV6ArrayAlloc (with exact GC stackmaps).
+	if err := e.emitV6StructAllocStubs(); err != nil {
+		return 0, err
+	}
+	if err := e.emitV6ArrayAllocStubs(); err != nil {
+		return 0, err
+	}
+	if f.gcFrameRoots != nil && f.gcFrameRoots.Candidate && ir.hasGCAlloc {
+		want := f.gcFrameRoots.AllocationMaskCount()
+		if f.gcFrameRoots.SafepointCount() > want {
+			return 0, errRailIRFallback
+		}
+		for f.gcFrameRoots.SafepointCount() < want {
+			if !f.gcFrameRoots.AppendSafepoint(nil) {
+				return 0, errRailIRFallback
+			}
+		}
+	}
+
 	// 6c. Trap stubs first so all executable code precedes trailing non-instruction data.
 	f.emitTrapStubs()
 	codeEnd := a.Len()
@@ -4734,6 +6349,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 // ineligible or hits any unsupported op / capacity bound.
 func tryCompileRailIR(
 	m *wasm.Module,
+	gcTypeLayouts []codegen.GCTypeLayout,
 	funcIdx int,
 	body []byte,
 	ft *wasm.CompType,
@@ -4753,10 +6369,35 @@ func tryCompileRailIR(
 	if !railIREnabled || os.Getenv("WAGO_RAILIR_DISABLE") == "1" || profileEnabled || interruptible || policy.CompactNative || len(customInstructions) != 0 {
 		return nil, nil, 0, errRailIRFallback
 	}
-	if gcFrameRoots != nil || gcStructHelpers || gcArrayHelpers {
+	hasGCType := false
+	for i := range gcTypeLayouts {
+		if t := gcTypeLayouts[i].Type; t != nil && (t.Comp.Kind == wasm.CompStruct || t.Comp.Kind == wasm.CompArray) {
+			hasGCType = true
+			break
+		}
+	}
+	v6GCMode := sc != nil && sc.v6GCABI && (gcStructHelpers || gcArrayHelpers) && hasGCType
+	v6NoGC := v6GCMode && sc.v6FuncNoGC != nil && funcIdx >= 0 && funcIdx < len(sc.v6FuncNoGC) && sc.v6FuncNoGC[funcIdx]
+	v6ReadOnly := v6NoGC && sc.v6FuncReadOnly != nil && funcIdx >= 0 && funcIdx < len(sc.v6FuncReadOnly) && sc.v6FuncReadOnly[funcIdx]
+	v6AllocMode := v6GCMode && !v6NoGC && !hints.flags.has(hintModuleEH|hintCallsImport) && !hints.hasTailTransfer() && (hints.flags.has(hintHasLoop) || hints.flags.has(hintHasCall))
+	if gcFrameRoots != nil && !v6NoGC && !v6AllocMode {
 		return nil, nil, 0, errRailIRFallback
 	}
-	regABI := sigFitsRegABI(ft) && len(ft.Results) <= 1
+	if (gcStructHelpers || gcArrayHelpers) && !v6GCMode {
+		return nil, nil, 0, errRailIRFallback
+	}
+	if v6GCMode {
+		if hints.flags.has(hintModuleEH|hintCallsImport) || hints.hasTailTransfer() {
+			return nil, nil, 0, errRailIRFallback
+		}
+		if !hints.flags.has(hintHasLoop) && (!v6NoGC && !v6AllocMode || (!hints.flags.has(hintHasCall) && len(body) < 64)) {
+			return nil, nil, 0, errRailIRFallback
+		}
+		if !v6NoGC && !v6AllocMode && hints.flags.has(hintHasCall|hintHasNonDirectCall) {
+			return nil, nil, 0, errRailIRFallback
+		}
+	}
+	regABI := (sigFitsRegABI(ft) || (v6GCMode && sigFitsV6RefRegABI(ft))) && len(ft.Results) <= 1
 	if len(ft.Results) > 1 || (!regABI && !sigFitsRailIRWrapperABI(ft)) {
 		return nil, nil, 0, errRailIRFallback
 	}
@@ -4767,7 +6408,7 @@ func tryCompileRailIR(
 		return nil, nil, 0, errRailIRFallback
 	}
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
-	if !forceAll {
+	if !forceAll && !v6GCMode {
 		hasLoop := hints.flags.has(hintHasLoop)
 		isHotAcyclic := !hasLoop && len(body) >= 160 && len(body) <= 8192 &&
 			((hints.flags.has(hintHasInlineLoopCall) &&
@@ -4793,6 +6434,10 @@ func tryCompileRailIR(
 			callFreeMin = 1024
 		}
 		if hasLoop && !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < callFreeMin && nLocals < 16 {
+			return nil, nil, 0, errRailIRFallback
+		}
+	} else if v6GCMode {
+		if len(body) < 48 || len(body) > 98304 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 	} else if hints.flags.has(hintModuleEH) || len(body) > 65536 || nLocals > railIRMaxLocals {
@@ -4821,20 +6466,52 @@ func tryCompileRailIR(
 		}
 		reuseIR = sc.railIR
 	}
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), hints.flags.has(hintHasInlineLoopCall), calleeClobbers, immutableTable, reuseIR)
+	lazyCompile := sc != nil && sc.lazyCompile
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), hints.flags.has(hintHasInlineLoopCall), calleeClobbers, immutableTable, gcTypeLayouts, v6GCMode, v6AllocMode, lazyCompile, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err
+	}
+	if v6AllocMode && ir.hasAnyCall {
+		ir.hasGCAlloc = true
 	}
 	if reuseIR == nil {
 		defer releaseIRFunc(ir)
 	}
 
 	ir.computeRPO()
+	// Defer flat call-free single-array kernels (e.g. array.new_default + tight
+	// primitive array loop, <= 512B, no structs) to Level 1 where Wago's NEON
+	// SIMD array vectorizer (tryEmitV6ArrayVecLoop) applies, and defer small
+	// pure call-free struct-allocating loops (<= 260B, no arrays) to Level 1
+	// where v6AllocLoopDepth register-hoists AllocPtr/AllocLimit.
+	if !forceAll && v6AllocMode && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 512 {
+		hasArrAlloc, hasStructAlloc, hasStruct, hasArray := false, false, false, false
+		for i := range ir.nodes {
+			switch ir.nodes[i].op {
+			case irGCV6ArrayAlloc:
+				hasArrAlloc = true
+				hasArray = true
+			case irGCV6StructAlloc:
+				hasStructAlloc = true
+				hasStruct = true
+			case irGCV6StructGet:
+				hasStruct = true
+			case irGCV6ArrayLen, irGCV6ArrayLoad, irGCV6ElemAddr, irGCV6BoundsCheck:
+				hasArray = true
+			}
+		}
+		if hasArrAlloc && !hasStruct {
+			return nil, nil, 0, errRailIRFallback
+		}
+		if len(body) <= 260 && hasStructAlloc && !hasArray {
+			return nil, nil, 0, errRailIRFallback
+		}
+	}
 	// Defer small/medium call-free array-map/stencil kernels (<= 3072B, no br_table,
 	// all innermost loops <= 2 blocks) to Level 1 where Wago's NEON SIMD auto-vectorizers
 	// apply. Never defer functions with complex multi-block inner loops (> 2 blocks) or
 	// br_table VMs/parsers that L1 cannot vectorize.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 3072 {
+	if !forceAll && !v6GCMode && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 3072 {
 		hasBrTab := false
 		for _, bid := range ir.rpo {
 			if ir.blocks[bid].term == irTermBrTable {
@@ -4919,17 +6596,26 @@ func tryCompileRailIR(
 		ir.runDCE()
 	}
 	// Keep small/medium call-free loop kernels (< 1024B, < 16 locals) on Level 1
-	// unless they have a jump table / folded switch chain, preserving Level 1's
-	// scalar loop unroller & NEON auto-vectorizers on tight kernels.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) < 1024 && nLocals < 16 && !switched {
+	// unless they have a jump table / folded switch chain or are pure-integer
+	// multi-branch state machines (>= 8 blocks, no linear memory) where RailIR's
+	// diamond if-conversion (CSEL) beats Level 1's branched lowering.
+	if !forceAll && !v6GCMode && ir.hasAnyLoop && !ir.hasAnyCall && len(body) < 1024 && nLocals < 16 && !switched {
 		hasBrTab := false
+		hasMem := false
 		for _, bid := range ir.rpo {
-			if ir.blocks[bid].term == irTermBrTable {
+			b := &ir.blocks[bid]
+			if b.term == irTermBrTable {
 				hasBrTab = true
 				break
 			}
+			for _, nid := range b.nodes {
+				op := ir.nodes[nid].op
+				if op == irLoad || op == irStore {
+					hasMem = true
+				}
+			}
 		}
-		if !hasBrTab {
+		if !hasBrTab && (hasMem || len(ir.rpo) < 8) {
 			return nil, nil, 0, errRailIRFallback
 		}
 	}
@@ -4951,7 +6637,10 @@ func tryCompileRailIR(
 			}
 		}
 		ir.lowerLoopConstDivRem()
-		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers, idomValid)
+		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers, idomValid, v6ReadOnly)
+		if v6GCMode {
+			ir.elimGCV6BoundsChecks()
+		}
 		ir.unrollCountedLoops()
 		ir.dedupConstants()
 		ir.runDCE()
@@ -4967,6 +6656,10 @@ func tryCompileRailIR(
 	var excludeGP regMask
 	if !guardMode {
 		excludeGP = excludeGP.add(X27)
+	}
+	if v6GCMode {
+		// Hard Invariant 1 + v6 pinned GC regs: X19=CAGE_BASE, X20=MUTATOR_CTX, X24, X27.
+		excludeGP = excludeGP.add(X19).add(X20).add(X24).add(X27)
 	}
 	var modGlobMap map[uint32]Reg
 	var roModGlobals map[uint32]Reg
@@ -5047,26 +6740,36 @@ func tryCompileRailIR(
 	sc.codeTailDataBytes = 0
 	sc.asm.Grow(asmCapForBody(len(body)))
 	f := &fn{
-		m:                        m,
-		ft:                       ft,
-		a:                        sc.asm,
-		sc:                       sc,
-		localType:                localTypes,
-		guardMode:                guardMode,
-		policy:                   policy,
-		memSizeReg:               X27,
-		calleeSavedABI:           csABI,
-		calleeSavedGPMask:        csGP,
-		calleeSavedFPMask:        csFP,
-		adapterBacklink:          sc.moduleNeedsAdapterBacklink(calleeHints),
-		traceFuncIdx:             uint32(m.ImportedFuncCount() + funcIdx),
-		immutableLocalTable:      immutableTable.local,
-		immutablePreparedTable:   immutableTable.preparedLocal,
-		immutablePreparedTargets: immutableTable.preparedTargets,
-		immutableTableType:       immutableTable.typeKey,
-		immutableTableTyped:      immutableTable.typed,
-		monomorphicTarget:        immutableTable.monomorphicTarget,
-		calleeHints:              calleeHints,
+		m:                         m,
+		ft:                        ft,
+		a:                         sc.asm,
+		sc:                        sc,
+		localType:                 localTypes,
+		guardMode:                 guardMode,
+		policy:                    policy,
+		memSizeReg:                X27,
+		calleeSavedABI:            csABI,
+		calleeSavedGPMask:         csGP,
+		calleeSavedFPMask:         csFP,
+		adapterBacklink:           sc.moduleNeedsAdapterBacklink(calleeHints),
+		traceFuncIdx:              uint32(m.ImportedFuncCount() + funcIdx),
+		immutableLocalTable:       immutableTable.local,
+		immutablePreparedTable:    immutableTable.preparedLocal,
+		immutablePreparedTargets:  immutableTable.preparedTargets,
+		immutableTableType:        immutableTable.typeKey,
+		immutableTableTyped:       immutableTable.typed,
+		monomorphicTarget:         immutableTable.monomorphicTarget,
+		gcStructHelpers:           gcStructHelpers,
+		gcArrayHelpers:            gcArrayHelpers,
+		gcTypeLayouts:             gcTypeLayouts,
+		gcDisableLegacyHandleCast: v6GCMode,
+		gcFrameRoots:              gcFrameRoots,
+		calleeHints:               calleeHints,
+	}
+	if !ir.hasGCAlloc {
+		f.gcFrameRoots = nil
+	} else {
+		ir.ensureIdomForGC()
 	}
 	if guardMode || len(m.Memories) == 0 {
 		f.memSizeReg = regNone
@@ -5077,10 +6780,21 @@ func tryCompileRailIR(
 		ir:           ir,
 		wrapperABI:   !regABI,
 		modGlobalReg: modGlobMap,
+		x16DecodeVal: railIRNoVal,
 	}
-	internalOff, err := em.emitFunction(hostAdapter)
+	internalOff, err := em.emitFunction(hostAdapter, body)
 	if err != nil {
+		if f.gcFrameRoots != nil {
+			f.gcFrameRoots.Exact = true
+			f.gcFrameRoots.ResetSafepoints()
+			f.gcFrameRoots.ResetCallsites()
+			f.gcFrameRoots.FrameBytes = 0
+			f.gcFrameRoots.AdapterReturnOffset = 0
+		}
 		return nil, nil, 0, err
+	}
+	if sc != nil {
+		sc.fnState.gcHelperUses |= f.gcHelperUses
 	}
 	code := make([]byte, len(f.a.B))
 	copy(code, f.a.B)

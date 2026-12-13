@@ -100,6 +100,29 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 		}
 	}
 
+	// `0 - x` → `SUB dst, ZR, x` (NEG, 1 instruction instead of MOV #0 + SUB).
+	if operation == opSub && left.elemKind() == ekValue && left.st.kind == stConst && left.st.cval == 0 {
+		rr, rOwned := f.materializeRead(right)
+		dst := dest
+		if dst == regNone {
+			if rOwned {
+				dst = rr
+			} else {
+				f.pinned = f.pinned.add(rr)
+				dst = f.allocReg(0)
+				f.pinned = f.pinned.remove(rr)
+			}
+		}
+		f.aluRR3(opSub, dst, ZR, rr, w)
+		if rOwned && dst != rr {
+			f.release(rr)
+		}
+		f.consumeBlockBelow(node)
+		f.occupy(node, dst)
+		f.stats.peep("neg-zero-sub")
+		return dst
+	}
+
 	// Prefer the exact extended-register cover before the generic three-operand
 	// local sink. Both accept a borrowed destination source, but UXTW folds the
 	// conversion too and therefore emits one instruction instead of two.

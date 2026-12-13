@@ -50,7 +50,9 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 	var cloned []wasm.Func
 	bufPtr := srInstPool.Get().(*[]srInst)
 	instsBuf := *bufPtr
-	for i := range m.Code {
+	// Process functions bottom-up so leaf/stdlib helpers (typically at higher
+	// indices in MoonBit/Dart/OCaml modules) are optimized before callers inline them.
+	for i := len(m.Code) - 1; i >= 0; i-- {
 		ft, ok := m.LocalFuncType(i)
 		if !ok {
 			continue
@@ -60,6 +62,7 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 			continue
 		}
 		changed := false
+		recInlined := false
 		body := fn.BodyBytes
 		hasGC := bytes.IndexByte(body, 0xfb) >= 0
 		hasLoop := bytes.IndexByte(body, 0x03) >= 0
@@ -76,7 +79,8 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 			nDeclLocals += int(run.Count)
 		}
 		canCoalesce := nDeclLocals >= 8
-		if !canSR && !canRotate && !canTailRec && !canInlineRec && !canCSE && !canInlineLeaf && !canCoalesce && !hasCallRef {
+		hasBitOr := bytes.IndexByte(body, 0x72) >= 0 || bytes.IndexByte(body, 0x84) >= 0
+		if !canSR && !canRotate && !canTailRec && !canInlineRec && !canCSE && !canInlineLeaf && !canCoalesce && !hasCallRef && !hasBitOr {
 			continue
 		}
 
@@ -148,6 +152,22 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 				}
 			}
 		}
+		if !canRotate && bytes.IndexByte(fn.BodyBytes, 0x05) >= 0 {
+			for pass := 0; pass < 3; pass++ {
+				f2, ok := fuseShortCircuitAndIfFunc(fn, insts)
+				if !ok {
+					break
+				}
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+		}
 		if canRotate {
 			if f2, ok := elimLoopParamsFunc(m, ft, fn, insts); ok {
 				fn = f2
@@ -193,6 +213,20 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 					} else {
 						goto commit
 					}
+				}
+			}
+			for pass := 0; pass < 3; pass++ {
+				f2, ok := simplifyMoonBitLoopWrapperFunc(fn, insts)
+				if !ok {
+					break
+				}
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
 				}
 			}
 			for pass := 0; pass < 4; pass++ {
@@ -257,7 +291,7 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 			}
 		}
 		if canInlineRec && len(fn.BodyBytes) <= 160 && len(fn.BodyBytes) >= 10 {
-			recInlined := isNativeFastPathRecursive(ft, insts)
+			recInlined = isNativeFastPathRecursive(ft, insts)
 			if !recInlined && len(fn.BodyBytes) <= 96 {
 				if f2, ok := treeSumToLoopFunc(m, ft, fn, importedFuncs+uint32(i), insts); ok {
 					fn = f2
@@ -288,12 +322,25 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 				if f2, ok := inlineRecursiveLeafFunc(ft, fn, importedFuncs+uint32(i), insts); ok {
 					fn = f2
 					changed = true
+					recInlined = true
 					insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
 					if decoded {
 						instsBuf = insts
 					} else {
 						goto commit
 					}
+				}
+			}
+		}
+		if hasCall && !recInlined && len(ft.Params) >= 1 && len(ft.Params) <= 3 && len(ft.Results) == 1 && len(fn.BodyBytes) <= 1024 && bytes.IndexByte(fn.BodyBytes, 0x10) >= 0 {
+			if f2, ok := inlineRecursiveBaseCaseFunc(m, ft, fn, importedFuncs+uint32(i), insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
 				}
 			}
 		}
@@ -330,6 +377,115 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 						}
 					}
 				}
+			}
+			if hasGC && bytes.IndexByte(fn.BodyBytes, 0x10) >= 0 {
+				if f2, ok := inlineColdGuardedFastPathFunc(m, ft, fn, importedFuncs, importedFuncs+uint32(i), insts); ok {
+					fn = f2
+					changed = true
+					insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+					if decoded {
+						instsBuf = insts
+					} else {
+						goto commit
+					}
+					if bytes.IndexByte(fn.BodyBytes, 0x03) >= 0 {
+						if f3, ok := hoistLoopInvariantStructGetFunc(m, ft, fn, insts); ok {
+							fn = f3
+							insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+							if decoded {
+								instsBuf = insts
+							} else {
+								goto commit
+							}
+						}
+					}
+				}
+			}
+		}
+		if hasGC && bytes.IndexByte(fn.BodyBytes, 0x00) >= 0 {
+			if f2, ok := elideGuardedBoundsChecksFunc(ft, fn, insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+		}
+		if hasGC && bytes.IndexByte(fn.BodyBytes, 0x14) >= 0 && bytes.IndexByte(fn.BodyBytes, 0xd2) >= 0 {
+			if f2, ok := devirtualizeLocalClosureCallRefFunc(m, ft, fn, insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+				// Inline newly devirtualized direct calls (e.g. Result::bind / Option::map closures).
+				if bytes.IndexByte(fn.BodyBytes, 0x10) >= 0 {
+					if f3, ok := inlineStructuredHelpersFunc(m, ft, fn, importedFuncs, importedFuncs+uint32(i), insts); ok {
+						fn = f3
+						insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+						if decoded {
+							instsBuf = insts
+						} else {
+							goto commit
+						}
+					}
+				}
+			}
+		}
+		if hasGC && bytes.IndexByte(fn.BodyBytes, 0xd4) >= 0 {
+			if f2, ok := elideDeadClosureAllocFunc(m, ft, fn, insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+		}
+		if bytes.IndexByte(fn.BodyBytes, 0x72) >= 0 || bytes.IndexByte(fn.BodyBytes, 0x84) >= 0 {
+			if f2, ok := fuseRotateShiftsFunc(fn, insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+		}
+		if bytes.IndexByte(fn.BodyBytes, 0x05) >= 0 {
+			if f2, ok := fuseMinMaxSelectFunc(ft, fn, insts); ok {
+				fn = f2
+				changed = true
+				insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+				if decoded {
+					instsBuf = insts
+				} else {
+					goto commit
+				}
+			}
+		}
+		for pass := 0; pass < 2 && bytes.IndexByte(fn.BodyBytes, 0x05) >= 0; pass++ {
+			f2, ok := ifElseToSelectFunc(ft, fn, insts)
+			if !ok {
+				break
+			}
+			fn = f2
+			changed = true
+			insts, decoded = decodeSRInstsInto(fn.BodyBytes, instsBuf[:0])
+			if decoded {
+				instsBuf = insts
+			} else {
+				goto commit
 			}
 		}
 		if hasCall && bytes.IndexByte(fn.BodyBytes, 0x10) >= 0 {
@@ -391,6 +547,17 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 			copy(cloned, m.Code)
 		}
 		cloned[i] = fn
+	}
+	if inPlace {
+		origN := len(m.Code)
+		noGCFuncs := computeOptNoGCFuncs(m, importedFuncs, instsBuf[:0])
+		for i := 0; i < origN; i++ {
+			if outlineV6NoGCLoopSuffix(m, i, importedFuncs, noGCFuncs, instsBuf[:0]) {
+				if cloned == nil {
+					cloned = m.Code
+				}
+			}
+		}
 	}
 	*bufPtr = instsBuf[:0]
 	srInstPool.Put(bufPtr)
@@ -655,7 +822,7 @@ func scalarReplaceFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, insts []
 				continue
 			}
 			cands[i].fieldLocals[fi] = nextLocal
-			newRuns = append(newRuns, wasm.LocalRun{Count: 1, Type: fld.Storage().Val()})
+			newRuns = append(newRuns, wasm.LocalRun{Count: 1, Type: resolveRecValType(m, cands[i].typeIdx, fld.Storage().Val())})
 			nextLocal++
 		}
 	}
@@ -694,7 +861,7 @@ func scalarReplaceFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, insts []
 				if c.fieldReadMask&(1<<uint(fi)) == 0 || overwrittenMask&(1<<uint(fi)) != 0 {
 					continue
 				}
-				out = appendDefaultValue(out, fld.Storage().Val())
+				out = appendDefaultValue(out, resolveRecValType(m, c.typeIdx, fld.Storage().Val()))
 				out = append(out, 0x21)
 				out = appendU32LEB(out, c.fieldLocals[fi])
 			}
@@ -1332,7 +1499,7 @@ func cseStructGetNullBranchFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func,
 		if !ok || st.Comp.Kind != wasm.CompStruct || int(fieldIdx) >= len(st.Comp.Fields) {
 			continue
 		}
-		fvt := st.Comp.Fields[fieldIdx].Storage().Val()
+		fvt := resolveRecValType(m, typeIdx, st.Comp.Fields[fieldIdx].Storage().Val())
 		if fvt.Kind() != wasm.ValRef || !fvt.Ref().Nullable() {
 			continue
 		}
@@ -1569,16 +1736,25 @@ func decodeSRInstsInto(body []byte, out []srInst) ([]srInst, bool) {
 		case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
 			0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
 			0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e:
-			if _, err := r.U32(); err != nil {
+			align, err := r.U32()
+			if err != nil {
 				return nil, false
 			}
-			if _, err := r.U32(); err != nil {
+			if align&0x40 != 0 {
+				// Multi-memory memarg: bit 6 indicates an explicit memory index.
+				if _, err := r.U32(); err != nil {
+					return nil, false
+				}
+			}
+			if _, err := r.U64(); err != nil {
 				return nil, false
 			}
 		case 0x41:
-			if _, err := r.I32(); err != nil {
+			v, err := r.I32()
+			if err != nil {
 				return nil, false
 			}
+			imm1 = uint32(v)
 		case 0x42:
 			if _, err := r.I64(); err != nil {
 				return nil, false
@@ -2399,6 +2575,29 @@ func inlineDirectLeafCallsFunc(m *wasm.Module, callerFT *wasm.CompType, fn wasm.
 	return outFn, true
 }
 
+// resolveRecValType converts a recursive-group-local TypeIdx (Rec: true) inside
+// vt into its flattened module-global TypeIdx (Rec: false) relative to ownerTypeIdx.
+// Declared function locals (fn.Locals.Runs) must always use module-global TypeIdx.
+func resolveRecValType(m *wasm.Module, ownerTypeIdx uint32, vt wasm.ValType) wasm.ValType {
+	if vt.Kind() != wasm.ValRef {
+		return vt
+	}
+	rt := vt.Ref()
+	if rt.Heap().Kind() != wasm.HeapTypeIndex || !rt.Heap().Type().Rec {
+		return vt
+	}
+	var base uint32
+	for _, g := range m.Types {
+		n := uint32(len(g.SubTypes))
+		if ownerTypeIdx < base+n {
+			globalIdx := base + rt.Heap().Type().Index
+			return wasm.RefVal(wasm.Ref(rt.Nullable(), wasm.IndexedHeap(wasm.TypeIdx{Index: globalIdx, Rec: false}), rt.Exact()))
+		}
+		base += n
+	}
+	return vt
+}
+
 // cseImmutableStructGetFunc eliminates redundant (local.get $x; struct.get $T $f)
 // loads on immutable (const) struct fields when the first load dominates later
 // loads with no intervening write to $x or control-flow join. Tees the first load
@@ -2442,18 +2641,17 @@ func cseImmutableStructGetFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, 
 			continue
 		}
 		field := st.Comp.Fields[fieldIdx]
-		if field.Mut() != wasm.Const {
-			continue
-		}
+		isConst := field.Mut() == wasm.Const
 		var valType wasm.ValType
 		if field.Storage().Packed() {
 			valType = wasm.I32
 		} else {
-			valType = field.Storage().Val()
+			valType = resolveRecValType(m, typeIdx, field.Storage().Val())
 		}
 
 		// Scan forward within the dominated region (depth >= 0, stopping at else at depth 0,
 		// end at depth < 0, loop at depth 0, or any write to localIdx).
+		// For mutable fields, also stop at any call or struct.set to the same fieldIdx.
 		depth := 0
 		var replaces []int
 		for j := i + 2; j < len(insts); j++ {
@@ -2483,6 +2681,12 @@ func cseImmutableStructGetFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, 
 			if (ins.op == 0x21 || ins.op == 0x22) && ins.imm1 == localIdx {
 				break
 			}
+			if !isConst {
+				if ins.op == 0x10 || ins.op == 0x11 || ins.op == 0x14 ||
+					(ins.op == 0xfb && ins.sub == 5 && ins.imm2 == fieldIdx) {
+					break
+				}
+			}
 			if j+1 < len(insts) && !claimed[j] &&
 				ins.op == 0x20 && ins.imm1 == localIdx &&
 				insts[j+1].op == 0xfb && insts[j+1].sub == getSub &&
@@ -2491,7 +2695,7 @@ func cseImmutableStructGetFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, 
 				j++ // skip paired struct.get
 			}
 		}
-		if len(replaces) == 0 || nextLocal >= 12 {
+		if len(replaces) == 0 || len(plans) >= 4 || nextLocal >= 60 {
 			continue
 		}
 		tmpLocal := nextLocal

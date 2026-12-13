@@ -57,6 +57,7 @@ func (fr *ctrlFrame) appendParameterTypes(dst []machineType) []machineType {
 }
 
 func (f *fn) appendFrameColdEdge(fr *ctrlFrame, edge coldEdge) {
+	f.recordV6BlockEdge(fr, f.v6NullCheckedLocalMask, 0, 0, 0)
 	cold := f.ensureCtrlExtra(fr)
 	cold.coldEdges = append(cold.coldEdges, edge)
 }
@@ -284,7 +285,7 @@ func (f *fn) placeSingleResult() {
 }
 
 func (f *fn) frameMergeGPReg(fr *ctrlFrame) Reg {
-	if fr.has(ctrlIfLocalsDie) && !f.pinnedLocalMask.has(X0) && !f.reserved.has(X0) {
+	if f.frameLocalsDie(fr) && !f.pinnedLocalMask.has(X0) && !f.reserved.has(X0) {
 		return X0
 	}
 	return mergeReg
@@ -878,7 +879,15 @@ func (f *fn) opElse() error {
 		f.v6NullCheckedLocalMask = f.v6IfEntryNullChecked[depth]
 		f.v6NotI31LocalMask = f.v6IfEntryNotI31[depth]
 		f.v6StructBaseLocal = f.v6IfEntryStructBase[depth]
-		f.v6ProvenTypeLocal = 0
+		f.v6StructBase2Local = 0
+		if f.v6IfElseProvenLocal[depth] != 0 {
+			f.v6ProvenTypeLocal = f.v6IfElseProvenLocal[depth]
+			f.v6ProvenTypeHeap = f.v6IfElseProvenHeap[depth]
+			f.v6ProvenTypeNullable = false
+			f.v6ProvenTypeExact = true
+		} else {
+			f.v6ProvenTypeLocal = 0
+		}
 		f.v6LastRefTestLocal = 0
 		if f.v6IfFalseNonNull[depth] > 0 {
 			f.v6MarkLocalNullChecked(int(f.v6IfFalseNonNull[depth] - 1))
@@ -929,6 +938,12 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 	} else {
 		f.reconcileLocals() // eager: one state (all lsStackReg) satisfies every target
 	}
+	brTagLocal := int32(0)
+	brTagBase := uint32(0)
+	if f.gcDisableLegacyHandleCast && f.sc != nil && f.sc.v6TagMap != nil && f.v6NodeIsLastTag(f.s.back()) {
+		brTagLocal = f.v6LastTagLocal
+		brTagBase = f.v6LastTagBase
+	}
 	ireg, iOwned := f.materializeRead(f.popValue())
 	n, err := r.U32()
 	if err != nil {
@@ -960,6 +975,10 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 		return err
 	}
 	d := f.depth()
+	brStructBase := 0
+	if f.gcDisableLegacyHandleCast && d == 0 && f.v6StructBaseLocal != 0 && ireg != X15 && !f.pinnedLocalMask.has(X15) {
+		brStructBase = f.v6StructBaseLocal
+	}
 	if iOwned {
 		f.pinned = f.pinned.add(ireg) // survive the flush
 	}
@@ -967,6 +986,35 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 	var savedLocals packedLocStates
 	if regResidentBrTable {
 		savedLocals = f.packLocalStates()
+	}
+	// Precompute per-target proven concrete subtype for closed-world ADT br_table dispatch.
+	var brTableProvenSub [32]int64 // 0 = none, subTypeIdx+1 = proven concrete subtype
+	if brTagLocal != 0 {
+		tm := f.sc.v6TagMap
+		var seenMask uint32
+		recordTarget := func(lbl uint32, sub uint32, ok bool) {
+			fi := f.sourceLabelFrame(lbl)
+			if fi < 0 || fi >= 32 || f.ctrl[fi].kind != cfBlock {
+				return
+			}
+			bit := uint32(1) << uint(fi)
+			want := int64(0)
+			if ok {
+				want = int64(sub) + 1
+			}
+			if seenMask&bit == 0 {
+				seenMask |= bit
+				brTableProvenSub[fi] = want
+			} else if brTableProvenSub[fi] != want {
+				brTableProvenSub[fi] = 0
+			}
+		}
+		for k, lbl := range labels {
+			sub, ok := tm.LookupEq(brTagBase, int32(k))
+			recordTarget(lbl, sub, ok)
+		}
+		defSub, defOK := tm.LookupBrTableDefault(brTagBase, len(labels))
+		recordTarget(def, defSub, defOK)
 	}
 	// After the flush + reconcile, per-case edge code (converge / slot moves /
 	// merge-reg load) uses only fixed scratch and pinned registers and mutates no
@@ -988,7 +1036,27 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 			f.moveBranchValues(fr, d, fr.branchArity())
 		}
 		f.restoreBranchHandlers(fi)
-		f.branchJump(fr)
+		savedProvLocal := f.v6ProvenTypeLocal
+		savedProvHeap := f.v6ProvenTypeHeap
+		savedProvNull := f.v6ProvenTypeNullable
+		savedProvExact := f.v6ProvenTypeExact
+		if brTagLocal != 0 && fi >= 0 && fi < 32 && brTableProvenSub[fi] > 0 {
+			f.v6ProvenTypeLocal = brTagLocal
+			f.v6ProvenTypeHeap = brTableProvenSub[fi] - 1
+			f.v6ProvenTypeNullable = false
+			f.v6ProvenTypeExact = true
+		}
+		if brStructBase != 0 && fr.branchArity() == 0 && !fr.has(ctrlRegMerge1) && f.branchHandlerRecord(fi) < 0 {
+			f.v6StructBaseLocal = brStructBase
+			f.branchJump(fr)
+			f.v6StructBaseLocal = 0
+		} else {
+			f.branchJump(fr)
+		}
+		f.v6ProvenTypeLocal = savedProvLocal
+		f.v6ProvenTypeHeap = savedProvHeap
+		f.v6ProvenTypeNullable = savedProvNull
+		f.v6ProvenTypeExact = savedProvExact
 	}
 	if f.tryBranchTableRuns(labels, def, ireg, emitCase) {
 		return nil
@@ -1145,6 +1213,22 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 				f.convergeBranchLocals(fr)
 			}
 			f.moveBranchValues(fr, d, 0)
+			savedProvLocal := f.v6ProvenTypeLocal
+			savedProvHeap := f.v6ProvenTypeHeap
+			savedProvNull := f.v6ProvenTypeNullable
+			savedProvExact := f.v6ProvenTypeExact
+			savedStructBase := f.v6StructBaseLocal
+			if brTagLocal != 0 && fi >= 0 && fi < 32 && brTableProvenSub[fi] > 0 {
+				f.v6ProvenTypeLocal = brTagLocal
+				f.v6ProvenTypeHeap = brTableProvenSub[fi] - 1
+				f.v6ProvenTypeNullable = false
+				f.v6ProvenTypeExact = true
+			}
+			if brStructBase != 0 && f.branchHandlerRecord(fi) < 0 {
+				f.v6StructBaseLocal = brStructBase
+			} else {
+				f.v6StructBaseLocal = 0
+			}
 			if i == 0 {
 				f.appendFrameEnd(fr, f.zeroBranch(ireg, false, true), true)
 				fr.set(ctrlEndReachable, true)
@@ -1152,6 +1236,11 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 				f.a.CmpImm32(ireg, uint32(i))
 				f.condBranchJump(fr, condE)
 			}
+			f.v6ProvenTypeLocal = savedProvLocal
+			f.v6ProvenTypeHeap = savedProvHeap
+			f.v6ProvenTypeNullable = savedProvNull
+			f.v6ProvenTypeExact = savedProvExact
+			f.v6StructBaseLocal = savedStructBase
 			f.stats.peep("br-table-empty-edge")
 			continue
 		}

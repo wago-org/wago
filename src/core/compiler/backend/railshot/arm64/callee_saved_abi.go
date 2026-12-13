@@ -65,7 +65,6 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 		gp = gp.remove(ehReg)
 	}
 	if opts.GCFrameRoots != nil || opts.GCStructHelpers || opts.GCArrayHelpers || opts.GCV6ABI {
-		// WasmGC reserves X19 (cage base), X20 (MutatorCtx), X24, and X27 (Hard Invariant 1).
 		gp = gp &^ (1<<X19 | 1<<X20 | 1<<X24 | 1<<X27)
 	}
 	for _, mg := range modGlobals {

@@ -129,7 +129,7 @@ type NativeInstanceView struct {
 	IdentityTypes     uint32
 	MutatorCtx        uintptr    // v6 shared Railshot ABI MutatorCtx pointer (non-zero iff v6 collector)
 	V6TypeHeaders     uintptr    // v6 precomputed 4-byte HeaderWord table indexed by local typeIndex
-	V6InlineHeaders   [16]uint32 // v6 inline HeaderWord cache for local typeIndex 0..15 (avoids 1 dependent load)
+	V6InlineHeaders   [64]uint32 // v6 inline HeaderWord cache for local typeIndex 0..63 (avoids 1 dependent load)
 	V6SuperDisplay    uintptr    // v6 flat [V6SuperDisplayLen][16]uint32 supertype table indexed by v6 TypeID
 	V6SuperDisplayLen uint32     // number of rows in V6SuperDisplay
 	_                 uint32
@@ -149,11 +149,11 @@ const (
 	NativeInstanceViewMutatorCtxOffset        = 32
 	NativeInstanceViewV6TypeHeadersOffset     = 40
 	NativeInstanceViewV6InlineHeadersOffset   = 48
-	NativeInstanceViewV6InlineHeadersCount    = 16
-	NativeInstanceViewV6SuperDisplayOffset    = 112
-	NativeInstanceViewV6SuperDisplayLenOffset = 120
+	NativeInstanceViewV6InlineHeadersCount    = 64
+	NativeInstanceViewV6SuperDisplayOffset    = 304
+	NativeInstanceViewV6SuperDisplayLenOffset = 312
 	NativeInstanceViewV6SuperDisplayMaxDepth  = 16
-	NativeInstanceViewABISize                 = 128
+	NativeInstanceViewABISize                 = 320
 )
 
 func sliceData[T any](s []T) uintptr {

@@ -1271,7 +1271,8 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				}
 			}
 		}
-		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape {
+		isV6GC := c.gcV6ABI || opts.GC.Profile.IsV6Profile()
+		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape && !(isV6GC && c.tableCount() == 0) {
 			localFuncrefsMayEscape = c.dynamicFuncrefEscape
 		}
 		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape {
@@ -1362,7 +1363,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				}
 				localInternalRegABI := regABIEnabled && funcSigIntRegABI(c.Funcs[li])
 				if goruntime.GOARCH == "arm64" {
-					localInternalRegABI = localRegABI
+					localInternalRegABI = localRegABI || (regABIEnabled && isV6GC && c.tableCount() == 0 && funcSigV6RefRegABI(c.Funcs[li]))
 				}
 				if !localFuncrefsMayEscape && internal != c.Entry[li] && (localInternalRegABI || stagedTailRegABI) {
 					code = uint64(base) + uint64(internal)
@@ -2790,6 +2791,34 @@ func funcSigLocalRegABI(sig FuncSig) bool {
 		}
 		mixed := preparedDirectFloatSupported && len(sig.Results) <= 4 && resGP > 0 && resFP > 0 && resGP <= 2 && resFP <= 2
 		return allInt || allFloat || mixed
+	}
+	return true
+}
+
+func funcSigV6RefRegABI(sig FuncSig) bool {
+	if len(sig.Results) > 1 {
+		return false
+	}
+	gp, fp := 0, 0
+	for _, t := range sig.Params {
+		switch t {
+		case ValI32, ValI64, ValFuncRef, ValExternRef, ValAnyRef, ValExnRef, ValI31Ref:
+			gp++
+		case ValF32, ValF64:
+			fp++
+		default:
+			return false
+		}
+	}
+	if gp > 8 || fp > 8 {
+		return false
+	}
+	for _, t := range sig.Results {
+		switch t {
+		case ValI32, ValI64, ValF32, ValF64, ValFuncRef, ValExternRef, ValAnyRef, ValExnRef, ValI31Ref:
+		default:
+			return false
+		}
 	}
 	return true
 }

@@ -186,6 +186,15 @@ func (f *fn) collectV6PICCands(typeIdx uint32, ft *wasm.CompType, canon uint64) 
 			}
 		}
 	}
+	if !allReferenced {
+		// In the Wasm spec, exported functions are implicitly in C.refs and may
+		// be referenced by `ref.func` in code bodies without an elem/global/table decl.
+		for _, exp := range f.m.Exports {
+			if exp.Index.Kind == wasm.ExternFunc && int(exp.Index.Index) < nFuncs {
+				refFuncs[exp.Index.Index] = true
+			}
+		}
+	}
 
 	nCands := 0
 	for localIdx, fTypeIdx := range f.m.FuncTypes {

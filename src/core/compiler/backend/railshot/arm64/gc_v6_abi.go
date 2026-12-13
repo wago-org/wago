@@ -345,7 +345,8 @@ func (f *fn) emitV6PreFlushSATB(baseReg Reg, off int32, fallback *[]int) {
 		mainBuf := f.a.B
 		f.a.B = f.v6ColdBuf
 		satbStubOff := f.a.Len()
-		f.a.LdpOffset(X16, X17, gcMutatorCtxReg, v6gc.CtxOffSATBCur)
+		f.ld64(X16, gcMutatorCtxReg, v6gc.CtxOffSATBCur)
+		f.ld64(X17, gcMutatorCtxReg, v6gc.CtxOffSATBCur+8)
 		f.cmpRR(X16, X17, true)
 		satbFull := f.a.Bcond(condAE)
 		f.ld32(X17, baseReg, off)
@@ -372,7 +373,8 @@ func (f *fn) emitV6PreFlushSATB(baseReg Reg, off int32, fallback *[]int) {
 	}
 	f.ld32(X17, gcMutatorCtxReg, v6gc.CtxOffMarkActive)
 	skipSATB := f.a.Cbz32(X17)
-	f.a.LdpOffset(X16, X17, gcMutatorCtxReg, v6gc.CtxOffSATBCur)
+	f.ld64(X16, gcMutatorCtxReg, v6gc.CtxOffSATBCur)
+	f.ld64(X17, gcMutatorCtxReg, v6gc.CtxOffSATBCur+8)
 	f.cmpRR(X16, X17, true)
 	*fallback = append(*fallback, f.a.Bcond(condAE))
 	f.ld32(X17, baseReg, off)
@@ -444,9 +446,12 @@ func (f *fn) v6StructSetPreFlushShortcut(typeIndex, fieldIndex uint32, refArg, v
 	}
 
 	x15Free := !(f.pinned.union(f.pinnedLocalMask).union(f.reserved)).has(X15) && f.regUser[X15] == nilNodeID
+	x14Free := !(f.pinned.union(f.pinnedLocalMask).union(f.reserved)).has(X14) && f.regUser[X14] == nilNodeID
 	var baseReg Reg
 	if x15Free && refArg.localIdx > 0 && f.v6StructBaseLocal == refArg.localIdx {
 		baseReg = X15
+	} else if x14Free && refArg.localIdx > 0 && f.v6StructBase2Local == refArg.localIdx {
+		baseReg = X14
 	} else {
 		refReg := loadArg(X16, refArg, 4)
 		if refReg == ZR {
@@ -455,18 +460,113 @@ func (f *fn) v6StructSetPreFlushShortcut(typeIndex, fieldIndex uint32, refArg, v
 		if !refArg.nonNull {
 			fallback = append(fallback, f.a.Cbz32(refReg))
 		}
-		baseReg = X14
-		f.a.AddShifted(X14, gcCageBaseReg, refReg, 2, false)
+		if x15Free && !v6types.IsTracedRef(sk) && refArg.localIdx > 0 && len(fallback) == 0 && refReg != X15 && !(valArg.kind == 1 && valArg.reg == X15) && (f.v6StructBaseLocal == 0 || !x14Free) {
+			baseReg = X15
+			f.a.AddShifted(X15, gcCageBaseReg, refReg, 2, false)
+			f.v6StructBaseLocal = refArg.localIdx
+			f.v6StructBaseStackID = nilNodeID
+		} else {
+			baseReg = X14
+			f.a.AddShifted(X14, gcCageBaseReg, refReg, 2, false)
+			if x14Free && refArg.localIdx > 0 && len(fallback) == 0 && refReg != X14 && !(valArg.kind == 1 && valArg.reg == X14) {
+				f.v6StructBase2Local = refArg.localIdx
+			} else {
+				f.v6StructBase2Local = 0
+			}
+		}
 	}
 	if v6types.IsTracedRef(sk) {
-		f.emitV6PreFlushSATB(baseReg, int32(off), &fallback)
+		isFreshNursery := refArg.localIdx > 0 && f.v6IsLocalFreshNursery(refArg.localIdx-1)
+		skipCard := isFreshNursery || (valArg.kind == 0 && (valArg.constVal == 0 || (valArg.constVal&1) == 1))
+		if isFreshNursery {
+			valReg := loadArg(X17, valArg, 4)
+			f.st32(baseReg, int32(off), valReg)
+		} else if !skipCard && len(f.a.B)+len(f.v6ColdBuf) < 512*1024-96 && len(fallback) <= len(f.v6LastPFFallbacks) {
+			// Fast 3-instruction nursery-only path: when BarrierFlags == 0 (no tenured/LOS
+			// objects exist and MarkActive == 0), skip SATB and card-table store completely.
+			// When BarrierFlags != 0, execute SATB (if bit 1) + store + card mark out-of-line
+			// in v6ColdBuf with zero spills and zero Go calls (unless SATB chunk is full).
+			f.ld32(X17, gcMutatorCtxReg, v6gc.CtxOffBarrierFlags)
+			barrierSite := f.a.Cbnz32(X17)
+			valReg := loadArg(X17, valArg, 4)
+			f.st32(baseReg, int32(off), valReg)
+			resumePC := f.a.Len()
 
-		valReg := loadArg(X17, valArg, 4)
-		f.st32(baseReg, int32(off), valReg)
-		// Null and unboxed i31ref constants can never reference nursery or EvacCandidate objects.
-		if !(valArg.kind == 0 && (valArg.constVal == 0 || (valArg.constVal&1) == 1)) {
-			f.a.AddImm64(X14, baseReg, off)
-			f.emitV6CardMark(X14)
+			mainBuf := f.a.B
+			f.a.B = f.v6ColdBuf
+			stubOff := f.a.Len()
+			f.a.TbzTo(X17, 1, 9) // skip 8-insn SATB body if MarkActive (bit 1) == 0
+			f.ld64(X16, gcMutatorCtxReg, v6gc.CtxOffSATBCur)
+			f.ld64(X17, gcMutatorCtxReg, v6gc.CtxOffSATBCur+8)
+			f.cmpRR(X16, X17, true)
+			satbFull := f.a.Bcond(condAE)
+			f.ld32(X17, baseReg, int32(off))
+			f.st32(X16, 0, X17)
+			f.a.AddImm64(X16, X16, 4)
+			f.st64(gcMutatorCtxReg, v6gc.CtxOffSATBCur, X16)
+			coldValReg := loadArg(X17, valArg, 4)
+			f.st32(baseReg, int32(off), coldValReg)
+			if off%4 == 0 && refArg.kind == 1 && refArg.reg != X16 && refArg.reg != X17 {
+				if off == 0 {
+					f.a.LsrImm(X16, refArg.reg, 7, false)
+				} else {
+					f.a.AddImm64(X16, refArg.reg, off>>2)
+					f.a.LsrImm(X16, X16, 7, false)
+				}
+				f.ld64(X17, gcMutatorCtxReg, int32(v6gc.CtxOffCardTableBase))
+				f.a.MovImm32(X14, int32(cage.CardBothDirty))
+				f.a.StrIdxUXTW(X14, X17, X16, 1)
+			} else {
+				f.a.AddImm64(X14, baseReg, off)
+				f.emitV6CardMark(X14)
+			}
+			// Cold path clobbered X14 for card mark; restore X14 if a pinned local is cached there.
+			if f.v6StructBase2Local > 0 && f.v6StructBase2Local-1 < f.nLocals {
+				if d := f.locals[f.v6StructBase2Local-1]; d.reg != regNone && (d.state == lsReg || d.state == lsStackReg) {
+					f.a.AddShifted(X14, gcCageBaseReg, d.reg, 2, false)
+				} else {
+					f.v6StructBase2Local = 0
+				}
+			}
+			backBranch := f.a.Branch()
+			f.patchBranch19(satbFull, f.a.Len())
+			f.v6ColdBuf = f.a.B
+			f.a.B = mainBuf
+			var fbs [6]int
+			fbs[0] = barrierSite
+			f.v6ColdStubs = append(f.v6ColdStubs, v6ColdStub{
+				fallbacks:  fbs,
+				nFallbacks: 1,
+				stubOff:    stubOff,
+				backBranch: backBranch,
+				resumePC:   resumePC,
+				retOff:     -1,
+			})
+		} else {
+			f.emitV6PreFlushSATB(baseReg, int32(off), &fallback)
+
+			valReg := loadArg(X17, valArg, 4)
+			f.st32(baseReg, int32(off), valReg)
+			// Null and unboxed i31ref constants can never reference nursery or EvacCandidate objects.
+			if !skipCard {
+				f.v6StructBase2Local = 0
+				if off%4 == 0 && refArg.kind == 1 && refArg.reg != X16 && refArg.reg != X17 {
+					// ((objRef << 2) + off) >> 9 == (objRef + (off >> 2)) >> 7:
+					// breaks serial dependency on baseReg and saves 1 instruction.
+					if off == 0 {
+						f.a.LsrImm(X16, refArg.reg, 7, false)
+					} else {
+						f.a.AddImm64(X16, refArg.reg, off>>2)
+						f.a.LsrImm(X16, X16, 7, false)
+					}
+					f.ld64(X17, gcMutatorCtxReg, int32(v6gc.CtxOffCardTableBase))
+					f.a.MovImm32(X14, int32(cage.CardBothDirty))
+					f.a.StrIdxUXTW(X14, X17, X16, 1)
+				} else {
+					f.a.AddImm64(X14, baseReg, off)
+					f.emitV6CardMark(X14)
+				}
+			}
 		}
 	} else {
 		valReg := loadArg(X17, valArg, size)
@@ -488,6 +588,7 @@ func (f *fn) v6StructSetPreFlushShortcut(typeIndex, fieldIndex uint32, refArg, v
 // spillLocalsForClobbers, and the Go helper completely while preserving bounds
 // checking, SATB oldVal logging, and the dual-bit card mark (Invariant 6).
 func (f *fn) v6ArraySetPreFlushShortcut(typeIndex uint32, refArg, idxArg, valArg v6StructPreFlushArg) int {
+	f.v6StructBase2Local = 0
 	layout, ok := f.gcTypeLayout(typeIndex, wasm.CompArray)
 	if !ok {
 		return -1
@@ -546,19 +647,26 @@ func (f *fn) v6ArraySetPreFlushShortcut(typeIndex uint32, refArg, idxArg, valArg
 		}
 	}
 	if hoistedBase != regNone {
-		idxReg := loadArg(X16, idxArg)
-		idxLocal := idxArg.localIdx - 1
-		alreadyChecked := idxLocal >= 0 && idxLocal < 64 && (*hoistedCheckedMask&(1<<uint(idxLocal))) != 0
-		if !(hoistedBCE && idxLocal >= 0 && idxLocal == f.v6ArrBCEIdxLocal) && !alreadyChecked {
-			f.cmpRR(idxReg, hoistedLen, false)
-			fallback = append(fallback, f.a.Bcond(condAE))
-			if idxLocal >= 0 && idxLocal < 64 {
-				*hoistedCheckedMask |= 1 << uint(idxLocal)
+		if idxArg.kind == 0 && idxArg.constVal <= 0xFFF {
+			f.a.CmpImm32(hoistedLen, uint32(idxArg.constVal))
+			fallback = append(fallback, f.a.Bcond(condBE)) // len <= K <=> K >= len
+			if idxArg.constVal <= 1020 {
+				f.a.AddImm64(X14, hoistedBase, uint32(idxArg.constVal)*4)
+			} else {
+				f.a.MovImm32(X16, int32(idxArg.constVal))
+				f.a.AddExtUXTWShift(X14, hoistedBase, X16, 2)
 			}
-		}
-		if idxArg.kind == 0 && idxArg.constVal <= 1020 {
-			f.a.AddImm64(X14, hoistedBase, uint32(idxArg.constVal)*4)
 		} else {
+			idxReg := loadArg(X16, idxArg)
+			idxLocal := idxArg.localIdx - 1
+			alreadyChecked := idxLocal >= 0 && idxLocal < 64 && (*hoistedCheckedMask&(1<<uint(idxLocal))) != 0
+			if !(hoistedBCE && idxLocal >= 0 && idxLocal == f.v6ArrBCEIdxLocal) && !alreadyChecked {
+				f.cmpRR(idxReg, hoistedLen, false)
+				fallback = append(fallback, f.a.Bcond(condAE))
+				if idxLocal >= 0 && idxLocal < 64 {
+					*hoistedCheckedMask |= 1 << uint(idxLocal)
+				}
+			}
 			f.a.AddExtUXTWShift(X14, hoistedBase, idxReg, 2)
 		}
 	} else {
@@ -585,11 +693,14 @@ func (f *fn) v6ArraySetPreFlushShortcut(typeIndex uint32, refArg, idxArg, valArg
 		}
 	}
 
-	// Out-of-line Yuasa SATB barrier when MarkActive != 0.
-	f.emitV6PreFlushSATB(X14, 0, &fallback)
-
-	valReg := loadArg(X17, valArg)
-	f.st32(X14, 0, valReg)
+	isFreshNursery := refArg.localIdx > 0 && f.v6IsLocalFreshNursery(refArg.localIdx-1)
+	if isFreshNursery {
+		valReg := loadArg(X17, valArg)
+		f.st32(X14, 0, valReg)
+		done := f.finishV6PreFlush(fallback)
+		f.stats.peep("gc-v6-array-set-preflush-fresh")
+		return done
+	}
 	skipCard := valArg.kind == 0 && (valArg.constVal == 0 || (valArg.constVal&1) == 1)
 	mayBeI31 := false
 	if !skipCard {
@@ -608,12 +719,59 @@ func (f *fn) v6ArraySetPreFlushShortcut(typeIndex uint32, refArg, idxArg, valArg
 			}
 		}
 	}
-	if !skipCard {
-		if mayBeI31 && valReg != ZR {
-			// Unboxed i31ref (low bit 1) never points to nursery/EvacCandidate objects.
-			f.a.TbnzTo(valReg, 0, 6)
+	if !skipCard && len(f.a.B)+len(f.v6ColdBuf) < 512*1024-96 && len(fallback) <= len(f.v6LastPFFallbacks) {
+		// Fast 3-instruction nursery-only path: when BarrierFlags == 0, skip SATB + card mark.
+		f.ld32(X17, gcMutatorCtxReg, v6gc.CtxOffBarrierFlags)
+		barrierSite := f.a.Cbnz32(X17)
+		valReg := loadArg(X17, valArg)
+		f.st32(X14, 0, valReg)
+		resumePC := f.a.Len()
+
+		mainBuf := f.a.B
+		f.a.B = f.v6ColdBuf
+		stubOff := f.a.Len()
+		f.a.TbzTo(X17, 1, 9) // skip 8-insn SATB body if MarkActive (bit 1) == 0
+		f.ld64(X16, gcMutatorCtxReg, v6gc.CtxOffSATBCur)
+		f.ld64(X17, gcMutatorCtxReg, v6gc.CtxOffSATBCur+8)
+		f.cmpRR(X16, X17, true)
+		satbFull := f.a.Bcond(condAE)
+		f.ld32(X17, X14, 0)
+		f.st32(X16, 0, X17)
+		f.a.AddImm64(X16, X16, 4)
+		f.st64(gcMutatorCtxReg, v6gc.CtxOffSATBCur, X16)
+		coldValReg := loadArg(X17, valArg)
+		f.st32(X14, 0, coldValReg)
+		if mayBeI31 && coldValReg != ZR {
+			f.a.TbnzTo(coldValReg, 0, 6)
 		}
 		f.emitV6CardMark(X14)
+		backBranch := f.a.Branch()
+		f.patchBranch19(satbFull, f.a.Len())
+		f.v6ColdBuf = f.a.B
+		f.a.B = mainBuf
+		var fbs [6]int
+		fbs[0] = barrierSite
+		f.v6ColdStubs = append(f.v6ColdStubs, v6ColdStub{
+			fallbacks:  fbs,
+			nFallbacks: 1,
+			stubOff:    stubOff,
+			backBranch: backBranch,
+			resumePC:   resumePC,
+			retOff:     -1,
+		})
+	} else {
+		// Out-of-line Yuasa SATB barrier when MarkActive != 0.
+		f.emitV6PreFlushSATB(X14, 0, &fallback)
+
+		valReg := loadArg(X17, valArg)
+		f.st32(X14, 0, valReg)
+		if !skipCard {
+			if mayBeI31 && valReg != ZR {
+				// Unboxed i31ref (low bit 1) never points to nursery/EvacCandidate objects.
+				f.a.TbnzTo(valReg, 0, 6)
+			}
+			f.emitV6CardMark(X14)
+		}
 	}
 
 	done := f.finishV6PreFlush(fallback)
@@ -698,6 +856,51 @@ func (f *fn) v6CanInlineConcreteTypeCheck(typeIndex uint32, exactTarget bool) bo
 	return ok && (isFinal || exactTarget || depth < gc.NativeInstanceViewV6SuperDisplayMaxDepth)
 }
 
+// emitV6LoadExpectedHeader loads the 4-byte expected v6 HeaderWord for typeIndex
+// into dst. For typeIndex < CtxInlineHeaderCount, the hot path is 2 straight-line
+// instructions (LDR + not-taken CBZ) with the multi-instance NativeInstanceView
+// fallback placed out-of-line in f.v6ColdBuf.
+func (f *fn) emitV6LoadExpectedHeader(dst Reg, typeIndex uint32) {
+	if typeIndex < v6gc.CtxInlineHeaderCount {
+		f.ld32(dst, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders)+int32(typeIndex*4))
+		if len(f.a.B)+len(f.v6ColdBuf) < 512*1024-64 {
+			missSite := f.a.Cbz32(dst)
+			resumePC := f.a.Len()
+			mainBuf := f.a.B
+			f.a.B = f.v6ColdBuf
+			stubOff := f.a.Len()
+			f.ld64(dst, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+			f.ld32(dst, dst, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+			backBranch := f.a.Branch()
+			f.v6ColdBuf = f.a.B
+			f.a.B = mainBuf
+			var fbs [6]int
+			fbs[0] = missSite
+			f.v6ColdStubs = append(f.v6ColdStubs, v6ColdStub{
+				fallbacks:  fbs,
+				nFallbacks: 1,
+				stubOff:    stubOff,
+				backBranch: backBranch,
+				resumePC:   resumePC,
+				retOff:     -1,
+			})
+			return
+		}
+		haveHdr := f.a.Cbnz32(dst)
+		f.ld64(dst, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+		f.ld32(dst, dst, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+		f.patchBranch19(haveHdr, f.a.Len())
+		return
+	}
+	f.ld64(dst, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+	if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+		f.ld32(dst, dst, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+	} else {
+		f.ld64(dst, dst, gc.NativeInstanceViewV6TypeHeadersOffset)
+		f.ld32(dst, dst, int32(typeIndex*4))
+	}
+}
+
 // v6TryEmitRefTestDirect lowers ref.test / ref.test_null directly in registers
 // (zero flush, zero Go park) for abstract heap types (any, eq, struct, array),
 // concrete final/exact types, and non-final concrete struct/array types up to
@@ -778,21 +981,7 @@ func (f *fn) v6TryEmitRefTestDirect(heap int64, nullable, exactTarget bool) bool
 		if !needSubtype {
 			f.a.AddShifted(baseReg, gcCageBaseReg, src, 2, false)
 			f.ld32(X16, baseReg, 0)
-			if typeIndex < 16 {
-				f.ld32(X17, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders)+int32(typeIndex*4))
-				haveHdr := f.a.Cbnz32(X17)
-				f.ld64(X17, linMemReg, -int32(abi.GCNativeViewPtrOffset))
-				f.ld32(X17, X17, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
-				f.patchBranch19(haveHdr, f.a.Len())
-			} else {
-				f.ld64(X17, linMemReg, -int32(abi.GCNativeViewPtrOffset))
-				if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
-					f.ld32(X17, X17, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
-				} else {
-					f.ld64(X17, X17, gc.NativeInstanceViewV6TypeHeadersOffset)
-					f.ld32(X17, X17, int32(typeIndex*4))
-				}
-			}
+			f.emitV6LoadExpectedHeader(X17, typeIndex)
 			f.cmpRR(X16, X17, false)
 			f.a.Cset32(dst, condE)
 			if preZeroed {
@@ -1138,21 +1327,7 @@ func (f *fn) v6TryEmitRefCastStructGetDirect(heap int64, nullable, exactTarget b
 
 	// Verify exact header at [baseReg, #0].
 	f.ld32(X16, baseReg, 0)
-	if typeIndex < 16 {
-		f.ld32(X17, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders)+int32(typeIndex*4))
-		haveHdr := f.a.Cbnz32(X17)
-		f.ld64(X17, linMemReg, -int32(abi.GCNativeViewPtrOffset))
-		f.ld32(X17, X17, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
-		f.patchBranch19(haveHdr, f.a.Len())
-	} else {
-		f.ld64(X17, linMemReg, -int32(abi.GCNativeViewPtrOffset))
-		if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
-			f.ld32(X17, X17, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
-		} else {
-			f.ld64(X17, X17, gc.NativeInstanceViewV6TypeHeadersOffset)
-			f.ld32(X17, X17, int32(typeIndex*4))
-		}
-	}
+	f.emitV6LoadExpectedHeader(X17, typeIndex)
 	f.cmpRR(X16, X17, false)
 	f.trapIf(condNE, trapCastFailure)
 
@@ -1193,6 +1368,9 @@ func (f *fn) v6TryEmitRefCastStructGetDirect(heap int64, nullable, exactTarget b
 		if v6types.IsTracedRef(sk) {
 			e.st.setGCRoot(true)
 		}
+		if resultType.Kind() == wasm.ValRef && !resultType.Ref().Nullable() {
+			f.v6NonNullStackID = f.s.id(e)
+		}
 	}
 
 	if srcLocal >= 0 {
@@ -1227,6 +1405,11 @@ func (f *fn) v6TryEmitRefCastDirect(heap int64, nullable, exactTarget bool) bool
 	// guarding the current if-then arm, the cast is guaranteed to succeed (0 insns).
 	if f.v6ProvenTypeLocal != 0 && f.v6TopLocalIdx() == int(f.v6ProvenTypeLocal-1) &&
 		heap == f.v6ProvenTypeHeap && (!f.v6ProvenTypeNullable || nullable) && (f.v6ProvenTypeExact || !exactTarget) {
+		if !nullable {
+			if top := f.s.back(); top != nil {
+				f.v6NonNullStackID = f.s.id(top)
+			}
+		}
 		f.stats.peep("gc-v6-ref-cast-proven-elide")
 		return true
 	}
@@ -1290,21 +1473,7 @@ func (f *fn) v6TryEmitRefCastDirect(heap int64, nullable, exactTarget bool) bool
 		}
 		f.ld32(X16, baseReg, 0)
 		if !needSubtype {
-			if typeIndex < 16 {
-				f.ld32(X17, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders)+int32(typeIndex*4))
-				haveHdr := f.a.Cbnz32(X17)
-				f.ld64(X17, linMemReg, -int32(abi.GCNativeViewPtrOffset))
-				f.ld32(X17, X17, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
-				f.patchBranch19(haveHdr, f.a.Len())
-			} else {
-				f.ld64(X17, linMemReg, -int32(abi.GCNativeViewPtrOffset))
-				if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
-					f.ld32(X17, X17, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
-				} else {
-					f.ld64(X17, X17, gc.NativeInstanceViewV6TypeHeadersOffset)
-					f.ld32(X17, X17, int32(typeIndex*4))
-				}
-			}
+			f.emitV6LoadExpectedHeader(X17, typeIndex)
 			f.cmpRR(X16, X17, false)
 			f.trapIf(condNE, trapCastFailure)
 			if doneNull >= 0 {
@@ -1628,7 +1797,8 @@ func (f *fn) emitV6GlobalSetBarrier(cell Reg) {
 	// If MarkActive != 0, log oldVal into local SATB buffer (bounded by SATBEnd).
 	f.ld32(X16, gcMutatorCtxReg, v6gc.CtxOffMarkActive)
 	skipSATB := f.a.Cbz32(X16)
-	f.a.LdpOffset(X17, X16, gcMutatorCtxReg, v6gc.CtxOffSATBCur)
+	f.ld64(X17, gcMutatorCtxReg, v6gc.CtxOffSATBCur)
+	f.ld64(X16, gcMutatorCtxReg, v6gc.CtxOffSATBCur+8)
 	skipNoBuf := f.a.Cbz64(X17)
 	f.cmpRR(X17, X16, true)
 	skipFull := f.a.Bcond(condAE)
@@ -1721,14 +1891,21 @@ func (f *fn) v6TryEmitStructGetDirect(typeIndex, fieldIndex, sub uint32, resultT
 			(top.st.typ == mtI32 || top.st.typ == mtI64) {
 			localIdx = int(top.st.aux)
 		}
+		x14Free := !(f.pinned.union(f.pinnedLocalMask).union(f.reserved)).has(X14) && f.regUser[X14] == nilNodeID
 		stackCached := top != nil && f.v6StructBaseStackID != nilNodeID && f.s.id(top) == f.v6StructBaseStackID
+		hitBase := regNone
 		if x15Free && ((localIdx >= 0 && f.v6StructBaseLocal == localIdx+1) || stackCached) {
+			hitBase = X15
+		} else if x14Free && localIdx >= 0 && f.v6StructBase2Local == localIdx+1 {
+			hitBase = X14
+		}
+		if hitBase != regNone {
 			popped := f.popValue()
 			if popped.elemKind() == ekValue && popped.st.kind == stReg {
 				f.release(popped.st.reg)
 			}
 			fdst := f.allocFReg(0)
-			f.a.FLoadDisp(fdst, X15, int32(off), mt == mtF64)
+			f.a.FLoadDisp(fdst, hitBase, int32(off), mt == mtF64)
 			f.pushFReg(fdst, mt)
 			f.stats.peep("gc-v6-struct-get-fp-cached")
 			return true
@@ -1739,7 +1916,10 @@ func (f *fn) v6TryEmitStructGetDirect(typeIndex, fieldIndex, sub uint32, resultT
 			f.v6EmitNullCheck(ref, localIdx, off)
 		}
 		baseReg := X16
-		if x15Free && localIdx >= 0 && ref != X15 {
+		if x14Free && f.v6StructBaseLocal != 0 && localIdx >= 0 && ref != X14 {
+			baseReg = X14
+			f.v6StructBase2Local = localIdx + 1
+		} else if x15Free && localIdx >= 0 && ref != X15 {
 			baseReg = X15
 			f.v6StructBaseLocal = localIdx + 1
 			f.v6StructBaseStackID = nilNodeID
@@ -1771,6 +1951,7 @@ func (f *fn) v6TryEmitStructGetDirect(typeIndex, fieldIndex, sub uint32, resultT
 		}
 	}
 	x15Free := !(f.pinned.union(f.pinnedLocalMask).union(f.reserved)).has(X15) && f.regUser[X15] == nilNodeID
+	x14Free := !(f.pinned.union(f.pinnedLocalMask).union(f.reserved)).has(X14) && f.regUser[X14] == nilNodeID
 	top := f.s.back()
 	stackNonNull := top != nil && f.v6NonNullStackID != nilNodeID && f.s.id(top) == f.v6NonNullStackID
 	localIdx := -1
@@ -1779,11 +1960,17 @@ func (f *fn) v6TryEmitStructGetDirect(typeIndex, fieldIndex, sub uint32, resultT
 		(top.st.typ == mtI32 || top.st.typ == mtI64) {
 		localIdx = int(top.st.aux)
 	}
-	// Per-basic-block decoded struct base cache in X15: if we already null-checked
-	// and cage-decoded this exact local (or just ref.cast'd this stack value) with
-	// no intervening write/branch/call, emit a single LDR directly from [X15, #off]!
+	// Per-basic-block 2-entry decoded struct base cache in X15 + X14: if we already
+	// null-checked and cage-decoded this exact local (or just ref.cast'd this stack
+	// value) with no intervening write/branch/call, emit a single LDR directly!
 	stackCached := top != nil && f.v6StructBaseStackID != nilNodeID && f.s.id(top) == f.v6StructBaseStackID
+	hitBase := regNone
 	if x15Free && ((localIdx >= 0 && f.v6StructBaseLocal == localIdx+1) || stackCached) {
+		hitBase = X15
+	} else if x14Free && localIdx >= 0 && f.v6StructBase2Local == localIdx+1 {
+		hitBase = X14
+	}
+	if hitBase != regNone {
 		popped := f.popValue()
 		var reusedReg Reg = regNone
 		if popped.elemKind() == ekValue && popped.st.kind == stReg {
@@ -1793,26 +1980,35 @@ func (f *fn) v6TryEmitStructGetDirect(typeIndex, fieldIndex, sub uint32, resultT
 			if reusedReg != regNone {
 				f.release(reusedReg)
 			}
-			emitLoad(fusedDstReg, X15)
+			emitLoad(fusedDstReg, hitBase)
 			f.stats.peep("gc-v6-struct-get-cached-fused")
 			return true
 		}
 		var dstReg Reg
-		if reusedReg != regNone && reusedReg != X15 {
+		if reusedReg != regNone && reusedReg != hitBase {
 			dstReg = reusedReg
 		} else {
 			if reusedReg != regNone {
 				f.release(reusedReg)
 			}
-			dstReg = f.allocReg(maskOf(X15))
+			dstReg = f.allocReg(maskOf(X15, X14))
 		}
-		emitLoad(dstReg, X15)
+		emitLoad(dstReg, hitBase)
 		e := f.pushReg(dstReg, mt)
 		if mt == mtI32 {
 			e.st.setValueFacts(factUpper32Zero)
 		}
 		if v6types.IsTracedRef(sk) {
 			e.st.setGCRoot(true)
+		}
+		if resultType.Kind() == wasm.ValRef && !resultType.Ref().Nullable() {
+			f.v6NonNullStackID = f.s.id(e)
+		}
+		if fieldIndex == 0 && localIdx >= 0 && f.sc != nil && f.sc.v6TagMap != nil && f.sc.v6TagMap.HasBase(typeIndex) {
+			f.v6LastTagNode = f.s.id(e)
+			f.v6LastTagLocal = int32(localIdx + 1)
+			f.v6LastTagTmpLocal = 0
+			f.v6LastTagBase = typeIndex
 		}
 		f.stats.peep("gc-v6-struct-get-cached")
 		return true
@@ -1826,7 +2022,7 @@ func (f *fn) v6TryEmitStructGetDirect(typeIndex, fieldIndex, sub uint32, resultT
 		if fusedDstReg != regNone {
 			dstReg = fusedDstReg
 		} else {
-			dstReg = f.allocReg(maskOf(srcReg, X15))
+			dstReg = f.allocReg(maskOf(srcReg, X15, X14))
 		}
 	} else {
 		srcReg = f.materialize(f.popValue())
@@ -1841,7 +2037,10 @@ func (f *fn) v6TryEmitStructGetDirect(typeIndex, fieldIndex, sub uint32, resultT
 		f.v6EmitNullCheck(srcReg, localIdx, off)
 	}
 	baseReg := X16
-	if x15Free && localIdx >= 0 && srcReg != X15 && dstReg != X15 {
+	if x14Free && f.v6StructBaseLocal != 0 && localIdx >= 0 && srcReg != X14 && dstReg != X14 {
+		baseReg = X14
+		f.v6StructBase2Local = localIdx + 1
+	} else if x15Free && localIdx >= 0 && srcReg != X15 && dstReg != X15 {
 		baseReg = X15
 		f.v6StructBaseLocal = localIdx + 1
 		f.v6StructBaseStackID = nilNodeID
@@ -1863,8 +2062,80 @@ func (f *fn) v6TryEmitStructGetDirect(typeIndex, fieldIndex, sub uint32, resultT
 	if v6types.IsTracedRef(sk) {
 		e.st.setGCRoot(true)
 	}
+	if resultType.Kind() == wasm.ValRef && !resultType.Ref().Nullable() {
+		f.v6NonNullStackID = f.s.id(e)
+	}
+	if fieldIndex == 0 && localIdx >= 0 && f.sc != nil && f.sc.v6TagMap != nil && f.sc.v6TagMap.HasBase(typeIndex) {
+		f.v6LastTagNode = f.s.id(e)
+		f.v6LastTagLocal = int32(localIdx + 1)
+		f.v6LastTagTmpLocal = 0
+		f.v6LastTagBase = typeIndex
+	}
 	f.stats.peep("gc-v6-struct-get-direct")
 	return true
+}
+
+func (f *fn) v6NodeIsLastTag(e *elem) bool {
+	if !f.gcDisableLegacyHandleCast || f.v6LastTagLocal == 0 || e == nil {
+		return false
+	}
+	if f.v6LastTagNode != nilNodeID && f.s.id(e) == f.v6LastTagNode {
+		return true
+	}
+	return f.v6LastTagTmpLocal != 0 && e.elemKind() == ekValue &&
+		(e.st.kind == stLocalReg || e.st.kind == stLocalRef) &&
+		int32(e.st.aux+1) == f.v6LastTagTmpLocal
+}
+
+// v6CondTagProven checks whether cond is a tag equality/inequality test against
+// a closed-world ADT field-0 tag, returning the proven concrete subtype for the
+// then-arm and/or else-arm.
+func (f *fn) v6CondTagProven(cond *elem) (tagLocal int32, thenSub uint32, hasThen bool, elseSub uint32, hasElse bool) {
+	if !f.gcDisableLegacyHandleCast || f.v6LastTagLocal == 0 || cond == nil || f.sc == nil || f.sc.v6TagMap == nil {
+		return 0, 0, false, 0, false
+	}
+	tm := f.sc.v6TagMap
+	base := f.v6LastTagBase
+	tagLocal = f.v6LastTagLocal
+	if cond.elemKind() == ekDeferred {
+		switch cond.deferredOp() {
+		case opEqz:
+			if f.v6NodeIsLastTag(f.s.arg0(cond)) {
+				thenSub, hasThen = tm.LookupEq(base, 0)
+				elseSub, hasElse = tm.LookupNe(base, 0)
+				return
+			}
+		case opEq, opNe:
+			a0, a1 := f.s.arg0(cond), f.s.arg1(cond)
+			var k int32
+			matched := false
+			if f.v6NodeIsLastTag(a0) && a1 != nil && a1.elemKind() == ekValue && a1.st.kind == stConst {
+				k = int32(a1.st.cval)
+				matched = true
+			} else if f.v6NodeIsLastTag(a1) && a0 != nil && a0.elemKind() == ekValue && a0.st.kind == stConst {
+				k = int32(a0.st.cval)
+				matched = true
+			}
+			if matched {
+				if cond.deferredOp() == opEq {
+					thenSub, hasThen = tm.LookupEq(base, k)
+					elseSub, hasElse = tm.LookupNe(base, k)
+				} else {
+					thenSub, hasThen = tm.LookupNe(base, k)
+					elseSub, hasElse = tm.LookupEq(base, k)
+				}
+				return
+			}
+		}
+		return 0, 0, false, 0, false
+	}
+	if f.v6NodeIsLastTag(cond) {
+		// Direct `if` on tag: then-arm has tag != 0, else-arm has tag == 0.
+		thenSub, hasThen = tm.LookupNe(base, 0)
+		elseSub, hasElse = tm.LookupEq(base, 0)
+		return
+	}
+	return 0, 0, false, 0, false
 }
 
 // v6TryEmitStructSetDirect lowers scalar/untraced struct.set directly in emitFB
@@ -1924,12 +2195,19 @@ func (f *fn) v6TryEmitStructSetDirect(typeIndex, fieldIndex uint32) bool {
 	}
 	refLocal := f.v6TopLocalIdx()
 	x15Free := !(f.pinned.union(f.pinnedLocalMask).union(f.reserved)).has(X15) && f.regUser[X15] == nilNodeID
+	x14Free := !(f.pinned.union(f.pinnedLocalMask).union(f.reserved)).has(X14) && f.regUser[X14] == nilNodeID
 	var baseReg Reg
 	var ref Reg
 	var refOwned bool
 	if x15Free && refLocal >= 0 && f.v6StructBaseLocal == refLocal+1 {
 		f.popValue()
 		baseReg = X15
+		if valOwned {
+			f.pinned = f.pinned.remove(val)
+		}
+	} else if x14Free && refLocal >= 0 && f.v6StructBase2Local == refLocal+1 {
+		f.popValue()
+		baseReg = X14
 		if valOwned {
 			f.pinned = f.pinned.remove(val)
 		}
@@ -1940,7 +2218,10 @@ func (f *fn) v6TryEmitStructSetDirect(typeIndex, fieldIndex uint32) bool {
 		}
 		f.v6EmitNullCheck(ref, refLocal, off)
 		baseReg = X16
-		if x15Free && refLocal >= 0 && ref != X15 && val != X15 {
+		if x14Free && f.v6StructBaseLocal != 0 && refLocal >= 0 && ref != X14 && val != X14 {
+			baseReg = X14
+			f.v6StructBase2Local = refLocal + 1
+		} else if x15Free && refLocal >= 0 && ref != X15 && val != X15 {
 			baseReg = X15
 			f.v6StructBaseLocal = refLocal + 1
 			f.v6StructBaseStackID = nilNodeID
@@ -2029,9 +2310,13 @@ func (f *fn) v6TryEmitArrayLenDirect() bool {
 	if !f.gcDisableLegacyHandleCast {
 		return false
 	}
+	top := f.s.back()
+	stackNonNull := top != nil && f.v6NonNullStackID != nilNodeID && f.s.id(top) == f.v6NonNullStackID
 	refLocal := f.v6TopLocalIdx()
 	ref := f.materialize(f.popValue())
-	f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
+	if !stackNonNull {
+		f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
+	}
 	f.a.AddShifted(X16, gcCageBaseReg, ref, 2, false)
 	f.ld32(ref, X16, v6types.ArrayLengthOffset)
 	f.pushReg(ref, mtI32).st.setValueFacts(factUpper32Zero)
@@ -2132,9 +2417,102 @@ func (f *fn) v6TryEmitArrayGetDirect(typeIndex, sub uint32, resultType wasm.ValT
 	}
 	idxNode := f.s.back()
 	idxLocal := -1
-	if idxNode != nil && idxNode.elemKind() == ekValue &&
-		(idxNode.st.kind == stLocalRef || idxNode.st.kind == stLocalReg) {
-		idxLocal = int(idxNode.st.aux)
+	idxConst := int64(-1)
+	if idxNode != nil && idxNode.elemKind() == ekValue {
+		if idxNode.st.kind == stLocalRef || idxNode.st.kind == stLocalReg {
+			idxLocal = int(idxNode.st.aux)
+		} else if idxNode.st.kind == stConst && (size == 4 || size == 8) {
+			c := int64(uint32(idxNode.st.cval))
+			if c >= 0 && c <= 0xFFF && v6types.ArrayPayloadOffset+uint32(c)*size <= 16380 {
+				idxConst = c
+			}
+		}
+	}
+	if idxConst >= 0 {
+		// Constant-index fast path: skip MOV Widx, #K and ADD X16, X16, #8.
+		f.popValue()
+		emitConstLoad := func(dst, base Reg, byteOff int32) {
+			if size == 4 {
+				f.ld32(dst, base, byteOff)
+			} else {
+				f.ld64(dst, base, byteOff)
+			}
+		}
+		if f.v6ArrLoopDepth != 0 {
+			refNode := f.s.back()
+			if refNode != nil && refNode.elemKind() == ekValue &&
+				(refNode.st.kind == stLocalRef || refNode.st.kind == stLocalReg) {
+				lidx := int(refNode.st.aux)
+				baseReg, lenReg := regNone, regNone
+				if lidx == f.v6ArrLocal {
+					baseReg, lenReg = f.v6ArrBaseReg, f.v6ArrLenReg
+				} else if lidx == f.v6ArrLocal2 {
+					baseReg, lenReg = f.v6ArrBaseReg2, f.v6ArrLenReg2
+				}
+				if baseReg != regNone {
+					f.popValue()
+					f.a.CmpImm32(lenReg, uint32(idxConst))
+					f.trapIf(condBE, trapCastFailure) // len <= K <=> K >= len
+					byteOff := int32(uint32(idxConst) * size)
+					if fusedDstReg != regNone {
+						emitConstLoad(fusedDstReg, baseReg, byteOff)
+						f.stats.peep("gc-v6-array-get-hoisted-const-fused")
+						return true
+					}
+					dst := f.allocReg(0)
+					emitConstLoad(dst, baseReg, byteOff)
+					e := f.pushReg(dst, mt)
+					if mt == mtI32 {
+						e.st.setValueFacts(factUpper32Zero)
+					}
+					if v6types.IsTracedRef(sk) && !f.v6ArrayElemIsI31(typeIndex) {
+						e.st.setGCRoot(true)
+					}
+					if resultType.Kind() == wasm.ValRef && !resultType.Ref().Nullable() {
+						f.v6NonNullStackID = f.s.id(e)
+					}
+					f.stats.peep("gc-v6-array-get-hoisted-const")
+					return true
+				}
+			}
+		}
+		top := f.s.back()
+		stackNonNull := top != nil && f.v6NonNullStackID != nilNodeID && f.s.id(top) == f.v6NonNullStackID
+		refLocal := f.v6TopLocalIdx()
+		ref, refOwned := f.materializeRead(f.popValue())
+		if !stackNonNull {
+			f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
+		}
+		f.a.AddShifted(X16, gcCageBaseReg, ref, 2, false)
+		f.ld32(X17, X16, v6types.ArrayLengthOffset)
+		f.a.CmpImm32(X17, uint32(idxConst))
+		f.trapIf(condBE, trapCastFailure) // len <= K <=> K >= len
+		byteOff := int32(v6types.ArrayPayloadOffset + uint32(idxConst)*size)
+		if fusedDstReg != regNone {
+			emitConstLoad(fusedDstReg, X16, byteOff)
+			if refOwned {
+				f.release(ref)
+			}
+			f.stats.peep("gc-v6-array-get-direct-const-fused")
+			return true
+		}
+		dst := ref
+		if !refOwned {
+			dst = f.allocReg(0)
+		}
+		emitConstLoad(dst, X16, byteOff)
+		e := f.pushReg(dst, mt)
+		if mt == mtI32 {
+			e.st.setValueFacts(factUpper32Zero)
+		}
+		if v6types.IsTracedRef(sk) && !f.v6ArrayElemIsI31(typeIndex) {
+			e.st.setGCRoot(true)
+		}
+		if resultType.Kind() == wasm.ValRef && !resultType.Ref().Nullable() {
+			f.v6NonNullStackID = f.s.id(e)
+		}
+		f.stats.peep("gc-v6-array-get-direct-const")
+		return true
 	}
 	idx, idxOwned := f.materializeRead(f.popValue())
 	if f.v6ArrLoopDepth != 0 {
@@ -2185,6 +2563,9 @@ func (f *fn) v6TryEmitArrayGetDirect(typeIndex, sub uint32, resultType wasm.ValT
 				if v6types.IsTracedRef(sk) && !f.v6ArrayElemIsI31(typeIndex) {
 					e.st.setGCRoot(true)
 				}
+				if resultType.Kind() == wasm.ValRef && !resultType.Ref().Nullable() {
+					f.v6NonNullStackID = f.s.id(e)
+				}
 				f.stats.peep("gc-v6-array-get-hoisted")
 				return true
 			}
@@ -2193,12 +2574,16 @@ func (f *fn) v6TryEmitArrayGetDirect(typeIndex, sub uint32, resultType wasm.ValT
 	if idxOwned {
 		f.pinned = f.pinned.add(idx)
 	}
+	top := f.s.back()
+	stackNonNull := top != nil && f.v6NonNullStackID != nilNodeID && f.s.id(top) == f.v6NonNullStackID
 	refLocal := f.v6TopLocalIdx()
 	ref, refOwned := f.materializeRead(f.popValue())
 	if idxOwned {
 		f.pinned = f.pinned.remove(idx)
 	}
-	f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
+	if !stackNonNull {
+		f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
+	}
 	// 1-instruction 64-bit cage decode: X16 = CAGE_BASE + (ref << 2)
 	f.a.AddShifted(X16, gcCageBaseReg, ref, 2, false)
 	// Bounds check: uint32(idx) < uint32(len)
@@ -2346,6 +2731,68 @@ func (f *fn) v6TryEmitArraySetDirect(typeIndex uint32) bool {
 		(idxNode.st.kind == stLocalRef || idxNode.st.kind == stLocalReg) {
 		idxLocal = int(idxNode.st.aux)
 	}
+	// Constant-index fast path for 32/64-bit elements: skips MOV Widx,#K and ADD X16,X16,X17.
+	if idxNode != nil && idxNode.elemKind() == ekValue && idxNode.st.kind == stConst &&
+		(size == 4 || size == 8) && uint32(idxNode.st.cval) <= 0xFFF &&
+		v6types.ArrayPayloadOffset+uint32(idxNode.st.cval)*size <= 16380 {
+		idxConst := uint32(idxNode.st.cval)
+		f.popValue()
+		emitConstStore := func(base Reg, byteOff int32) {
+			if size == 8 {
+				f.st64(base, byteOff, val)
+			} else {
+				f.st32(base, byteOff, val)
+			}
+		}
+		if f.v6ArrLoopDepth != 0 {
+			refNode := f.s.back()
+			if refNode != nil && refNode.elemKind() == ekValue &&
+				(refNode.st.kind == stLocalRef || refNode.st.kind == stLocalReg) {
+				lidx := int(refNode.st.aux)
+				baseReg, lenReg := regNone, regNone
+				if lidx == f.v6ArrLocal {
+					baseReg, lenReg = f.v6ArrBaseReg, f.v6ArrLenReg
+				} else if lidx == f.v6ArrLocal2 {
+					baseReg, lenReg = f.v6ArrBaseReg2, f.v6ArrLenReg2
+				}
+				if baseReg != regNone {
+					f.popValue()
+					f.a.CmpImm32(lenReg, idxConst)
+					f.trapIf(condBE, trapCastFailure) // len <= K <=> K >= len
+					emitConstStore(baseReg, int32(idxConst*size))
+					if valOwned {
+						f.pinned = f.pinned.remove(val)
+						f.release(val)
+					}
+					f.stats.peep("gc-v6-array-set-hoisted-const")
+					return true
+				}
+			}
+		}
+		top := f.s.back()
+		stackNonNull := top != nil && f.v6NonNullStackID != nilNodeID && f.s.id(top) == f.v6NonNullStackID
+		refLocal := f.v6TopLocalIdx()
+		ref, refOwned := f.materializeRead(f.popValue())
+		if valOwned {
+			f.pinned = f.pinned.remove(val)
+		}
+		if !stackNonNull {
+			f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
+		}
+		f.a.AddShifted(X16, gcCageBaseReg, ref, 2, false)
+		f.ld32(X17, X16, v6types.ArrayLengthOffset)
+		f.a.CmpImm32(X17, idxConst)
+		f.trapIf(condBE, trapCastFailure) // len <= K <=> K >= len
+		emitConstStore(X16, int32(v6types.ArrayPayloadOffset+idxConst*size))
+		if valOwned {
+			f.release(val)
+		}
+		if refOwned {
+			f.release(ref)
+		}
+		f.stats.peep("gc-v6-array-set-direct-const")
+		return true
+	}
 	idx, idxOwned := f.materializeRead(f.popValue())
 	if idxOwned {
 		f.pinned = f.pinned.add(idx)
@@ -2405,22 +2852,8 @@ func (f *fn) v6TryEmitArraySetDirect(typeIndex uint32) bool {
 	f.ld32(X17, X16, v6types.ArrayLengthOffset)
 	f.cmpRR(idx, X17, false)
 	f.trapIf(condAE, trapCastFailure)
-	f.a.MovReg32(X17, idx)
-	if shift > 0 {
-		f.a.AddShifted(X16, X16, X17, shift, false)
-	} else {
-		f.a.Add64(X16, X16, X17)
-	}
-	switch size {
-	case 1:
-		f.a.Strb(val, X16, v6types.ArrayPayloadOffset)
-	case 2:
-		f.a.Strh(val, X16, v6types.ArrayPayloadOffset)
-	case 4:
-		f.st32(X16, v6types.ArrayPayloadOffset, val)
-	case 8:
-		f.st64(X16, v6types.ArrayPayloadOffset, val)
-	}
+	f.a.AddImm64(X16, X16, v6types.ArrayPayloadOffset)
+	f.a.StrIdxUXTWScaled(val, X16, idx, int(size))
 	if valOwned {
 		f.release(val)
 	}
@@ -3295,6 +3728,11 @@ func (f *fn) tryEmitV6EarlyExitGuard(ft *wasm.CompType, body []byte, regABI bool
 	}
 
 	r := wasm.NewReader(body)
+	if resMT == mtI32 && f.gcDisableLegacyHandleCast {
+		if f.tryEmitV6ADTTag0EarlyExit(ft, body) {
+			return
+		}
+	}
 	op0, err := r.Byte()
 	if err != nil || op0 != 0x20 { // local.get P0
 		return
@@ -3317,6 +3755,10 @@ func (f *fn) tryEmitV6EarlyExitGuard(ft *wasm.CompType, body []byte, regABI bool
 
 	op1, err := r.Byte()
 	if err != nil {
+		return
+	}
+	if op1 == 0xfb && p0Wide && resMT == mtI32 && f.gcDisableLegacyHandleCast {
+		f.tryEmitV6EmptyLoopLeafGuard(ft, p0, p0Reg, r)
 		return
 	}
 	switch op1 {
@@ -3394,6 +3836,17 @@ func (f *fn) tryEmitV6EarlyExitGuard(ft *wasm.CompType, body []byte, regABI bool
 	}
 	isVoidIf := bt == 0x40
 	isResultIf := (bt == 0x7f && resMT == mtI32) || (bt == 0x7e && resMT == mtI64)
+	if !isVoidIf && !isResultIf && resMT == mtI64 {
+		switch bt {
+		case 0x63, 0x64: // (ref null ht) / (ref ht)
+			if _, err := r.S33(); err != nil {
+				return
+			}
+			isResultIf = true
+		case 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73: // abstract ref types
+			isResultIf = true
+		}
+	}
 	if !isVoidIf && !isResultIf {
 		return
 	}
@@ -3464,10 +3917,72 @@ func (f *fn) tryEmitV6EarlyExitGuard(ft *wasm.CompType, body []byte, regABI bool
 			}
 			switch op {
 			case 0x02, 0x03, 0x04:
-				if _, err := r.I64(); err != nil {
+				nb, ok := r.Peek()
+				if !ok {
+					return
+				}
+				if nb == 0x63 || nb == 0x64 {
+					_, _ = r.Byte()
+					if _, err := r.S33(); err != nil {
+						return
+					}
+				} else if _, err := r.S33(); err != nil {
 					return
 				}
 				depth++
+			case 0xfb: // GC immediates
+				sub, err := r.U32()
+				if err != nil {
+					return
+				}
+				switch sub {
+				case 0, 1, 6, 7, 11, 12, 13, 14:
+					if _, err := r.U32(); err != nil {
+						return
+					}
+				case 2, 3, 4, 5, 8, 9, 10, 17, 18, 19:
+					if _, err := r.U32(); err != nil {
+						return
+					}
+					if _, err := r.U32(); err != nil {
+						return
+					}
+				case 15, 16, 26, 27, 28, 29, 30:
+					// 0 immediates (16 = array.fill has 1 imm, handle below)
+					if sub == 16 {
+						if _, err := r.U32(); err != nil {
+							return
+						}
+					}
+				case 20, 21, 22, 23:
+					if _, err := r.S33(); err != nil {
+						return
+					}
+				case 24, 25:
+					if _, err := r.Byte(); err != nil {
+						return
+					}
+					if _, err := r.U32(); err != nil {
+						return
+					}
+					if _, err := r.S33(); err != nil {
+						return
+					}
+					if _, err := r.S33(); err != nil {
+						return
+					}
+				default:
+					return
+				}
+			case 0xd0: // ref.null ht
+				if _, err := r.S33(); err != nil {
+					return
+				}
+			case 0xd5, 0xd6: // br_on_null / br_on_non_null
+				if _, err := r.U32(); err != nil {
+					return
+				}
+			case 0xd1, 0xd3, 0xd4: // ref.is_null, ref.eq, ref.as_non_null
 			case 0x0b:
 				depth--
 				if depth == 0 {
@@ -3523,6 +4038,923 @@ matched:
 	f.stats.peep("gc-v6-early-exit-guard")
 }
 
+// tryEmitV6EmptyLoopLeafGuard shrink-wraps recursive tree/graph traversal
+// functions that immediately load a scalar base value and a child-collection
+// struct from parameter P0 and loop while `arr.len > 0` before returning the
+// scalar value (e.g. rose-tree DFS). For leaf nodes (`arr.len <= 0`), it
+// returns in 9 instructions with zero stack frame or callee-saved spills.
+func (f *fn) tryEmitV6EmptyLoopLeafGuard(ft *wasm.CompType, p0 uint32, p0Reg Reg, r *wasm.Reader) {
+	// We already consumed: `local.get p0; 0xfb`.
+	sub1, err := r.U32()
+	if err != nil || sub1 != 2 { // struct.get
+		return
+	}
+	nodeType, err := r.U32()
+	if err != nil {
+		return
+	}
+	valField, err := r.U32()
+	if err != nil {
+		return
+	}
+	valOff, valSK, ok := f.v6StructFieldOffset(nodeType, valField)
+	if !ok || valSK != v6types.StorageI32 || valOff >= 4096 {
+		return
+	}
+	op, err := r.Byte()
+	if err != nil || op != 0x21 { // local.set $sum
+		return
+	}
+	sumLoc, err := r.U32()
+	if err != nil {
+		return
+	}
+	// Next: `local.get p0; struct.get nodeType arrField; local.set $arr`
+	if op, err = r.Byte(); err != nil || op != 0x20 {
+		return
+	}
+	if p0b, err := r.U32(); err != nil || p0b != p0 {
+		return
+	}
+	if op, err = r.Byte(); err != nil || op != 0xfb {
+		return
+	}
+	if sub2, err := r.U32(); err != nil || sub2 != 2 {
+		return
+	}
+	if nodeType2, err := r.U32(); err != nil || nodeType2 != nodeType {
+		return
+	}
+	arrField, err := r.U32()
+	if err != nil {
+		return
+	}
+	arrOff, arrSK, ok := f.v6StructFieldOffset(nodeType, arrField)
+	if !ok || !v6types.IsTracedRef(arrSK) || arrOff >= 4096 {
+		return
+	}
+	if op, err = r.Byte(); err != nil || op != 0x21 {
+		return
+	}
+	arrLoc, err := r.U32()
+	if err != nil {
+		return
+	}
+	// Next: `loop(void); [block(void)]*; local.get $arr; [ref.as_non_null]; [local.tee $a2];
+	// struct.get $Arr $lenField; local.get $i; i32.gt_s; if(void)`
+	if op, err = r.Byte(); err != nil || op != 0x03 { // loop
+		return
+	}
+	if bt, err := r.Byte(); err != nil || bt != 0x40 {
+		return
+	}
+	nBlocks := 0
+	for {
+		b, ok := r.Peek()
+		if !ok {
+			return
+		}
+		if b == 0x02 { // block
+			_, _ = r.Byte()
+			if bt, err := r.Byte(); err != nil || bt != 0x40 {
+				return
+			}
+			nBlocks++
+			if nBlocks > 4 {
+				return
+			}
+			continue
+		}
+		break
+	}
+	if op, err = r.Byte(); err != nil || op != 0x20 {
+		return
+	}
+	if l, err := r.U32(); err != nil || l != arrLoc {
+		return
+	}
+	if b, ok := r.Peek(); ok && b == 0xd4 { // optional ref.as_non_null
+		_, _ = r.Byte()
+	}
+	if b, ok := r.Peek(); ok && b == 0x22 { // optional local.tee
+		_, _ = r.Byte()
+		if _, err := r.U32(); err != nil {
+			return
+		}
+	}
+	if op, err = r.Byte(); err != nil || op != 0xfb {
+		return
+	}
+	if sub3, err := r.U32(); err != nil || sub3 != 2 {
+		return
+	}
+	arrType, err := r.U32()
+	if err != nil {
+		return
+	}
+	lenField, err := r.U32()
+	if err != nil {
+		return
+	}
+	lenOff, lenSK, ok := f.v6StructFieldOffset(arrType, lenField)
+	if !ok || lenSK != v6types.StorageI32 || lenOff >= 4096 {
+		return
+	}
+	if op, err = r.Byte(); err != nil || op != 0x20 {
+		return
+	}
+	idxLoc, err := r.U32()
+	if err != nil || int(idxLoc) < len(ft.Params) || idxLoc == sumLoc || idxLoc == arrLoc {
+		return // idxLoc must be a non-param local (initialized to 0 on entry!)
+	}
+	if op, err = r.Byte(); err != nil || op != 0x4a { // i32.gt_s (arr.len > 0)
+		return
+	}
+	if op, err = r.Byte(); err != nil || op != 0x04 { // if
+		return
+	}
+	if bt, err := r.Byte(); err != nil || bt != 0x40 {
+		return
+	}
+
+	// Skip the `if(void)` body to find its matching `end` (0x0b), then verify
+	// the fall-through exits the loop cleanly and returns `local.get $sum; end`.
+	depth := 1
+	for depth > 0 {
+		b, err := r.Byte()
+		if err != nil {
+			return
+		}
+		switch b {
+		case 0x00, 0x01, 0x0f, 0x1a, 0x1b, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+			0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a,
+			0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+			0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
+			0xd1, 0xd3, 0xd4:
+		case 0x05: // else: disallow else branch so false path definitely falls through
+			if depth == 1 {
+				return
+			}
+		case 0x02, 0x03, 0x04:
+			nb, ok := r.Peek()
+			if !ok {
+				return
+			}
+			if nb == 0x63 || nb == 0x64 {
+				_, _ = r.Byte()
+				if _, err := r.S33(); err != nil {
+					return
+				}
+			} else if _, err := r.S33(); err != nil {
+				return
+			}
+			depth++
+		case 0x0b:
+			depth--
+		case 0x0c, 0x0d, 0x10, 0x12, 0x20, 0x21, 0x22, 0x23, 0x24, 0xd2, 0xd5, 0xd6:
+			if _, err := r.U32(); err != nil {
+				return
+			}
+		case 0x41:
+			if _, err := r.I32(); err != nil {
+				return
+			}
+		case 0x42:
+			if _, err := r.I64(); err != nil {
+				return
+			}
+		case 0xd0:
+			if _, err := r.S33(); err != nil {
+				return
+			}
+		case 0xfb:
+			sub, err := r.U32()
+			if err != nil {
+				return
+			}
+			switch sub {
+			case 0, 1, 6, 7, 11, 12, 13, 14, 16:
+				if _, err := r.U32(); err != nil {
+					return
+				}
+			case 2, 3, 4, 5, 8, 9, 10, 17, 18, 19:
+				if _, err := r.U32(); err != nil {
+					return
+				}
+				if _, err := r.U32(); err != nil {
+					return
+				}
+			case 15, 26, 27, 28, 29, 30:
+			case 20, 21, 22, 23:
+				if _, err := r.S33(); err != nil {
+					return
+				}
+			case 24, 25:
+				if _, err := r.Byte(); err != nil {
+					return
+				}
+				if _, err := r.U32(); err != nil {
+					return
+				}
+				if _, err := r.S33(); err != nil {
+					return
+				}
+				if _, err := r.S33(); err != nil {
+					return
+				}
+			default:
+				return
+			}
+		default:
+			return
+		}
+	}
+
+	// After the `if` ends, allow `br <k>` (breaking out of blocks, NOT looping back to loop!)
+	// and `end`s closing the `nBlocks` blocks + 1 `loop`, followed by `local.get $sum; end`.
+	openBlocks := nBlocks
+	loopOpen := true
+	for openBlocks > 0 || loopOpen {
+		b, err := r.Byte()
+		if err != nil {
+			return
+		}
+		switch b {
+		case 0x0c: // br target
+			tgt, err := r.U32()
+			if err != nil || int(tgt) >= openBlocks {
+				return // target == openBlocks would branch back to loop header!
+			}
+		case 0x0b: // end
+			if openBlocks > 0 {
+				openBlocks--
+			} else {
+				loopOpen = false
+			}
+		default:
+			return
+		}
+	}
+	if op, err = r.Byte(); err != nil || op != 0x20 {
+		return
+	}
+	if retLoc, err := r.U32(); err != nil || retLoc != sumLoc {
+		return
+	}
+	if r.BytesLeft() != 1 {
+		return
+	}
+	if last, err := r.Byte(); err != nil || last != 0x0b {
+		return
+	}
+
+	// Emit leaf fast path BEFORE prologue (touches only X15, X16, X17; X0..X7 untouched on slow fallthrough):
+	//   cbz wP0, slow
+	//   add x15, x19, xP0, lsl #2
+	//   ldr w16, [x15, #arrOff]
+	//   cbz w16, slow
+	//   add x16, x19, x16, lsl #2
+	//   ldr w17, [x16, #lenOff]
+	//   cmp w17, #0
+	//   b.gt slow
+	//   ldr w0, [x15, #valOff]
+	//   ret
+	s0 := f.a.Cbz32(p0Reg)
+	f.a.AddShifted(X15, gcCageBaseReg, p0Reg, 2, false)
+	f.ld32(X16, X15, int32(arrOff))
+	s1 := f.a.Cbz32(X16)
+	f.a.AddShifted(X16, gcCageBaseReg, X16, 2, false)
+	f.ld32(X17, X16, int32(lenOff))
+	f.a.CmpImm32(X17, 0)
+	s2 := f.a.Bcond(condG)
+	f.ld32(X0, X15, int32(valOff))
+	f.a.Ret()
+	slow := f.a.Len()
+	f.patchBranch19(s0, slow)
+	f.patchBranch19(s1, slow)
+	f.patchBranch19(s2, slow)
+	f.stats.peep("gc-v6-empty-loop-leaf-guard")
+}
+
+// tryEmitV6ADTTag0EarlyExit shrink-wraps MoonBit-style recursive ADT dispatch
+// functions whose tag-0 arm immediately returns an i32 constant or a struct
+// field of parameter P0 (either via `if (p0.tag == 0) { ... } else { ... }` or
+// via `br_table` on `p0.tag`). For leaf ADT nodes (typically 50%+ of calls),
+// this bypasses the entire prologue/epilogue and returns in 8-10 instructions
+// with zero stack traffic.
+func (f *fn) tryEmitV6ADTTag0EarlyExit(ft *wasm.CompType, body []byte) bool {
+	if len(ft.Params) == 0 || len(body) < 12 {
+		return false
+	}
+	// Helper to skip a blocktype (0x40, valtype, ref+ht, or s33 type index).
+	skipBT := func(r *wasm.Reader) bool {
+		nb, ok := r.Peek()
+		if !ok {
+			return false
+		}
+		if nb == 0x63 || nb == 0x64 {
+			_, _ = r.Byte()
+			_, err := r.S33()
+			return err == nil
+		}
+		_, err := r.S33()
+		return err == nil
+	}
+	// Helper to skip a single instruction in a body-tail scan.
+	skipOne := func(r *wasm.Reader, depth *int) bool {
+		b, err := r.Byte()
+		if err != nil {
+			return false
+		}
+		switch b {
+		case 0x00, 0x01, 0x05, 0x0f, 0x1a, 0x1b,
+			0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+			0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a,
+			0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+			0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+			0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
+			0xd1, 0xd3, 0xd4:
+			return true
+		case 0x02, 0x03, 0x04:
+			if !skipBT(r) {
+				return false
+			}
+			*depth++
+			return true
+		case 0x0b:
+			*depth--
+			return true
+		case 0x0c, 0x0d, 0x10, 0x12, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0xd2, 0xd5, 0xd6:
+			_, err := r.U32()
+			return err == nil
+		case 0x0e: // br_table
+			n, err := r.U32()
+			if err != nil || n > 256 {
+				return false
+			}
+			for k := uint32(0); k <= n; k++ {
+				if _, err := r.U32(); err != nil {
+					return false
+				}
+			}
+			return true
+		case 0x41:
+			_, err := r.I32()
+			return err == nil
+		case 0x42:
+			_, err := r.I64()
+			return err == nil
+		case 0x43:
+			_, err := r.Bytes(4)
+			return err == nil
+		case 0x44:
+			_, err := r.Bytes(8)
+			return err == nil
+		case 0xd0:
+			_, err := r.S33()
+			return err == nil
+		case 0xfb:
+			sub, err := r.U32()
+			if err != nil {
+				return false
+			}
+			switch sub {
+			case 0, 1, 6, 7, 11, 12, 13, 14, 16:
+				_, err := r.U32()
+				return err == nil
+			case 2, 3, 4, 5, 8, 9, 10, 17, 18, 19:
+				if _, err := r.U32(); err != nil {
+					return false
+				}
+				_, err := r.U32()
+				return err == nil
+			case 15, 26, 27, 28, 29, 30:
+				return true
+			case 20, 21, 22, 23:
+				_, err := r.S33()
+				return err == nil
+			case 24, 25:
+				if _, err := r.Byte(); err != nil {
+					return false
+				}
+				if _, err := r.U32(); err != nil {
+					return false
+				}
+				if _, err := r.S33(); err != nil {
+					return false
+				}
+				_, err := r.S33()
+				return err == nil
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+
+	// Track simple local aliases to parameters at function entry.
+	var aliasParam [64]int8
+	for i := range aliasParam {
+		aliasParam[i] = -1
+	}
+	for i := 0; i < len(ft.Params) && i < 64; i++ {
+		if mtOf(ft.Params[i]) == mtI64 {
+			aliasParam[i] = int8(i)
+		}
+	}
+
+	// Emit helper for the tag-0 fast path.
+	emitTag0 := func(p0Reg Reg, tagOff uint32, hasCast bool, castType uint32, isConst bool, retConst int32, valOff uint32) bool {
+		if hasCast && castType >= 16 {
+			return false
+		}
+		var slows [4]int
+		nSlow := 0
+		slows[nSlow] = f.a.Cbz32(p0Reg)
+		nSlow++
+		f.a.AddShifted(X15, gcCageBaseReg, p0Reg, 2, false)
+		f.ld32(X16, X15, int32(tagOff))
+		slows[nSlow] = f.a.Cbnz32(X16)
+		nSlow++
+		if hasCast {
+			f.ld32(X16, X15, 0)
+			f.ld32(X17, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+castType*4))
+			f.cmpRR(X16, X17, false) // if expected==0 (uncached), header is non-zero so B.NE also falls through!
+			slows[nSlow] = f.a.Bcond(condNE)
+			nSlow++
+		}
+		if isConst {
+			f.a.MovImm32(X0, retConst)
+		} else {
+			f.ld32(X0, X15, int32(valOff))
+		}
+		f.a.Ret()
+		slow := f.a.Len()
+		for i := 0; i < nSlow; i++ {
+			f.patchBranch19(slows[i], slow)
+		}
+		f.stats.peep("gc-v6-adt-tag0-early-exit")
+		return true
+	}
+
+	// --- Shape A: `local.get P0; [ref.as_non_null;] struct.get $Base $tagF; [local.tee $t;]
+	// (i32.eqz | i32.const 0; i32.eq); if (result i32) { <const or field> } else { ... } end; end`
+	{
+		r := wasm.NewReader(body)
+		op, err := r.Byte()
+		if err == nil && op == 0x20 {
+			if p0, err := r.U32(); err == nil && p0 < 64 && aliasParam[p0] >= 0 {
+				if b, ok := r.Peek(); ok && b == 0xd4 {
+					_, _ = r.Byte()
+				}
+				if op, err := r.Byte(); err == nil && op == 0xfb {
+					if sub, err := r.U32(); err == nil && sub == 2 {
+						baseType, err1 := r.U32()
+						tagField, err2 := r.U32()
+						if err1 == nil && err2 == nil {
+							tagOff, tagSK, okOff := f.v6StructFieldOffset(baseType, tagField)
+							if okOff && tagSK == v6types.StorageI32 && tagOff < 4096 {
+								if b, ok := r.Peek(); ok && b == 0x22 { // optional local.tee
+									_, _ = r.Byte()
+									_, _ = r.U32()
+								}
+								condOK := false
+								if op, err := r.Byte(); err == nil {
+									if op == 0x45 { // i32.eqz
+										condOK = true
+									} else if op == 0x41 {
+										if cv, err := r.I32(); err == nil && cv == 0 {
+											if eqOp, err := r.Byte(); err == nil && eqOp == 0x46 { // i32.eq
+												condOK = true
+											}
+										}
+									}
+								}
+								if condOK {
+									if ifOp, err := r.Byte(); err == nil && ifOp == 0x04 {
+										if bt, err := r.Byte(); err == nil && bt == 0x7f { // if (result i32)
+											// Parse then-branch: i32.const C; else
+											if tOp, err := r.Byte(); err == nil && tOp == 0x41 {
+												if cv, err := r.I32(); err == nil {
+													if eOp, err := r.Byte(); err == nil && eOp == 0x05 { // else
+														// Verify matching `end` of `if` is followed ONLY by function `end`.
+														depth := 1
+														okTail := true
+														for depth > 0 {
+															if !skipOne(r, &depth) {
+																okTail = false
+																break
+															}
+														}
+														if okTail && r.BytesLeft() == 1 {
+															if last, err := r.Byte(); err == nil && last == 0x0b {
+																return emitTag0(Reg(aliasParam[p0]), tagOff, false, 0, true, cv, 0)
+															}
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// --- Shape B: MoonBit ADT `br_table` on `p0.tag` where arm 0 returns a constant or `p0.(Sub).field`.
+	// Allow a short entry preamble of param copies / `struct.get p0 tag; local.set $tag` /
+	// enclosing `block`/`loop` wrappers, followed by `br_table [0, ...]; end; <arm0>; br $tgt`.
+	{
+		r := wasm.NewReader(body)
+		tagLoaded := false
+		tagLocal := uint32(0xFFFFFFFF)
+		tagParam := int8(-1)
+		tagOff := uint32(0)
+		// Stack of open control frames at the point of br_table (0 = outermost func).
+		// We track depth; if arm 0 does `br $tgt`, then `exitDepth = openFrames - 1 - tgt`
+		// is the frame depth we land at (0 = function exit, or a block whose end is followed only by `end`s!).
+		openFrames := 0
+		var frameIsLoop [16]bool
+		var pendingGet [4]int8 // tiny value stack for `local.get P0; local.get P1; local.set L1; local.set L0`
+		pgN := 0
+
+		foundTable := false
+		for step := 0; step < 32; step++ {
+			b, ok := r.Peek()
+			if !ok {
+				return false
+			}
+			switch b {
+			case 0x02, 0x03: // block, loop
+				if pgN != 0 || openFrames >= len(frameIsLoop) {
+					return false
+				}
+				_, _ = r.Byte()
+				if !skipBT(r) {
+					return false
+				}
+				frameIsLoop[openFrames] = (b == 0x03)
+				openFrames++
+			case 0x20: // local.get L
+				_, _ = r.Byte()
+				loc, err := r.U32()
+				if err != nil {
+					return false
+				}
+				if tagLoaded && loc == tagLocal {
+					// Next must be br_table (0x0e).
+					nb, ok := r.Peek()
+					if !ok || nb != 0x0e {
+						return false
+					}
+					foundTable = true
+				} else if loc < 64 && aliasParam[loc] >= 0 && pgN < len(pendingGet) {
+					pendingGet[pgN] = aliasParam[loc]
+					pgN++
+				} else {
+					return false
+				}
+			case 0x21: // local.set L (param copy)
+				if pgN == 0 {
+					return false
+				}
+				_, _ = r.Byte()
+				loc, err := r.U32()
+				if err != nil {
+					return false
+				}
+				pgN--
+				if loc < 64 {
+					aliasParam[loc] = pendingGet[pgN]
+				}
+			case 0x22: // local.tee L (alias copy, keeps value on stack)
+				if pgN == 0 {
+					return false
+				}
+				_, _ = r.Byte()
+				loc, err := r.U32()
+				if err != nil {
+					return false
+				}
+				if loc < 64 {
+					aliasParam[loc] = pendingGet[pgN-1]
+				}
+			case 0xd4: // ref.as_non_null
+				if pgN == 0 {
+					return false
+				}
+				_, _ = r.Byte()
+			case 0xfb: // struct.get $Base $tagF
+				if pgN != 1 || tagLoaded {
+					return false
+				}
+				_, _ = r.Byte()
+				sub, err := r.U32()
+				if err != nil || sub != 2 {
+					return false
+				}
+				baseType, err1 := r.U32()
+				tagField, err2 := r.U32()
+				if err1 != nil || err2 != nil {
+					return false
+				}
+				off, sk, okOff := f.v6StructFieldOffset(baseType, tagField)
+				if !okOff || sk != v6types.StorageI32 || off >= 4096 {
+					return false
+				}
+				tagLoaded = true
+				tagParam = pendingGet[0]
+				tagOff = off
+				pgN = 0
+				nb, ok := r.Peek()
+				if !ok {
+					return false
+				}
+				if nb == 0x21 { // local.set $tag
+					_, _ = r.Byte()
+					loc, err := r.U32()
+					if err != nil {
+						return false
+					}
+					tagLocal = loc
+				} else if nb == 0x0e {
+					foundTable = true
+				} else {
+					return false
+				}
+			default:
+				return false
+			}
+			if foundTable {
+				break
+			}
+		}
+		if !foundTable || !tagLoaded || tagParam < 0 || openFrames < 2 {
+			return false
+		}
+		// Consume `br_table`: verify labels[0] == 0 (arm 0 immediately follows `end`).
+		op, err := r.Byte()
+		if err != nil || op != 0x0e {
+			return false
+		}
+		nLbl, err := r.U32()
+		if err != nil || nLbl == 0 || nLbl > 64 {
+			return false
+		}
+		lbl0, err := r.U32()
+		if err != nil || lbl0 != 0 {
+			return false
+		}
+		for k := uint32(1); k <= nLbl; k++ {
+			if _, err := r.U32(); err != nil {
+				return false
+			}
+		}
+		// Next byte must be `end` (0x0b) closing the innermost block -> start of arm 0!
+		if op, err := r.Byte(); err != nil || op != 0x0b {
+			return false
+		}
+		openFrames--
+
+		// Parse arm 0 body:
+		//   Option 1: `i32.const C; br $tgt`
+		//   Option 2: `local.get $p0alias; [ref.cast $Sub;] [local.tee $tmp;] struct.get $Sub $valF; br $tgt`
+		isConst := false
+		var retConst int32
+		hasCast := false
+		var castType uint32
+		var valOff uint32
+
+		aOp, err := r.Byte()
+		if err != nil {
+			return false
+		}
+		if aOp == 0x41 { // i32.const C
+			cv, err := r.I32()
+			if err != nil {
+				return false
+			}
+			isConst = true
+			retConst = cv
+		} else if aOp == 0x20 { // local.get $p0alias
+			loc, err := r.U32()
+			if err != nil || loc >= 64 || aliasParam[loc] != tagParam {
+				return false
+			}
+			// Optional `ref.cast` (`0xfb 22` or `0xfb 23`) then `struct.get` (`0xfb 2`).
+			for {
+				op2, err := r.Byte()
+				if err != nil {
+					return false
+				}
+				if op2 == 0xd4 { // ref.as_non_null
+					continue
+				}
+				if op2 == 0x22 { // local.tee
+					if _, err := r.U32(); err != nil {
+						return false
+					}
+					continue
+				}
+				if op2 != 0xfb {
+					return false
+				}
+				sub, err := r.U32()
+				if err != nil {
+					return false
+				}
+				if (sub == 22 || sub == 23) && !hasCast { // ref.cast / ref.cast_null
+					ht, err := r.S33()
+					if err != nil || ht < 0 {
+						return false
+					}
+					hasCast = true
+					castType = uint32(ht)
+					continue
+				}
+				if sub == 2 { // struct.get $Sub $valF
+					tidx, err1 := r.U32()
+					fidx, err2 := r.U32()
+					if err1 != nil || err2 != nil {
+						return false
+					}
+					off, sk, okOff := f.v6StructFieldOffset(tidx, fidx)
+					if !okOff || sk != v6types.StorageI32 || off >= 4096 {
+						return false
+					}
+					valOff = off
+					break
+				}
+				return false
+			}
+		} else {
+			return false
+		}
+
+		// Must be followed by `br $tgt` (0x0c) exiting a non-loop block whose end
+		// is followed ONLY by `end`s until the function end!
+		brOp, err := r.Byte()
+		if err != nil || brOp != 0x0c {
+			return false
+		}
+		tgt, err := r.U32()
+		if err != nil || int(tgt) >= openFrames {
+			return false
+		}
+		targetFrame := openFrames - 1 - int(tgt)
+		if frameIsLoop[targetFrame] {
+			return false // branching to a loop header does not return!
+		}
+		// Scan from current position until `depth` drops to `targetFrame`, then
+		// follow any trailing `br <non-loop>` / `end` chain until the function end!
+		depth := openFrames
+		for {
+			for depth > targetFrame {
+				if !skipOne(r, &depth) {
+					return false
+				}
+			}
+			if targetFrame == 0 {
+				if r.BytesLeft() != 1 {
+					return false
+				}
+				last, err := r.Byte()
+				if err != nil || last != 0x0b {
+					return false
+				}
+				break
+			}
+			nb, ok := r.Peek()
+			if !ok {
+				return false
+			}
+			if nb == 0x0b { // end closing an outer frame
+				_, _ = r.Byte()
+				depth--
+				targetFrame--
+				continue
+			}
+			if nb == 0x0c { // br <k> exiting to an outer non-loop frame
+				_, _ = r.Byte()
+				k, err := r.U32()
+				if err != nil || int(k) >= depth {
+					return false
+				}
+				nextTarget := depth - 1 - int(k)
+				if frameIsLoop[nextTarget] {
+					return false
+				}
+				targetFrame = nextTarget
+				continue
+			}
+			return false
+		}
+		return emitTag0(Reg(tagParam), tagOff, hasCast, castType, isConst, retConst, valOff)
+	}
+}
+
+// v6PreserveFreshNurseryAcrossLoop scans a loop body starting at r and returns
+// the subset of mask (locals proven to hold a fresh nursery object on entry)
+// that remain unmodified and cannot be promoted (no calls, no allocations, no
+// safepoints inside the loop).
+func (f *fn) v6PreserveFreshNurseryAcrossLoop(r *wasm.Reader, mask uint64) uint64 {
+	if mask == 0 {
+		return 0
+	}
+	scan := *r
+	depth := 1
+	for depth > 0 && mask != 0 {
+		b, err := scan.Byte()
+		if err != nil {
+			return 0
+		}
+		switch b {
+		case 0x00, 0x01, 0x05, 0x0f, 0x1a, 0x1b,
+			0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+			0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a,
+			0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+			0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+			0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
+			0xd1, 0xd3, 0xd4:
+		case 0x02, 0x03, 0x04:
+			nb, ok := scan.Peek()
+			if !ok {
+				return 0
+			}
+			if nb == 0x63 || nb == 0x64 {
+				_, _ = scan.Byte()
+				if _, err := scan.S33(); err != nil {
+					return 0
+				}
+			} else if _, err := scan.S33(); err != nil {
+				return 0
+			}
+			depth++
+		case 0x0b:
+			depth--
+		case 0x0c, 0x0d, 0x20, 0x23, 0x24, 0xd2, 0xd5, 0xd6:
+			if _, err := scan.U32(); err != nil {
+				return 0
+			}
+		case 0x21, 0x22: // local.set / local.tee
+			loc, err := scan.U32()
+			if err != nil {
+				return 0
+			}
+			if loc < 64 {
+				mask &^= 1 << loc
+			}
+		case 0x41:
+			if _, err := scan.I32(); err != nil {
+				return 0
+			}
+		case 0x42:
+			if _, err := scan.I64(); err != nil {
+				return 0
+			}
+		case 0xd0:
+			if _, err := scan.S33(); err != nil {
+				return 0
+			}
+		case 0xfb:
+			sub, err := scan.U32()
+			if err != nil {
+				return 0
+			}
+			switch sub {
+			case 2, 3, 4, 5: // struct.get* / struct.set
+				if _, err := scan.U32(); err != nil {
+					return 0
+				}
+				if _, err := scan.U32(); err != nil {
+					return 0
+				}
+			case 11, 12, 13, 14, 16: // array.get* / array.set / array.fill
+				if _, err := scan.U32(); err != nil {
+					return 0
+				}
+			case 15, 26, 27, 28, 29, 30: // array.len / i31 / extern<->any
+			case 20, 21, 22, 23: // ref.test / ref.cast
+				if _, err := scan.S33(); err != nil {
+					return 0
+				}
+			default:
+				// Any allocation (0,1,6,7,8,9,10,17,18,19) or br_on_cast -> conservative bailout.
+				return 0
+			}
+		default:
+			// Calls (0x10..0x15), br_table, memory/table ops, etc. -> conservative bailout.
+			return 0
+		}
+	}
+	return mask
+}
+
 // tryHoistV6LoopArray scans a call-free, allocation-free loop body for an
 // unconditionally accessed, loop-invariant array local. If found and X14/X15
 // are free, it hoists the null check, cage decode (+8 payload base in X14),
@@ -3532,9 +4964,6 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 		return
 	}
 	busy := f.pinned | f.reserved | f.pinnedLocalMask
-	if busy.has(X14) || busy.has(X13) {
-		return
-	}
 	if f.localBase != 0 || f.moduleEH || len(f.customInstructions) != 0 {
 		return
 	}
@@ -3560,13 +4989,13 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 	scan := *r
 	depth := 0
 	var written [64]bool
-	candLocal := -1
-	candLocal2 := -1
+	var arrCount [64]uint16
+	var arrUncond [64]bool
+	var arrInInner [64]bool
 	seenBranch := false
 	hasNestedLoop := false
 	innerOtherArray := false
-	uncondAccess := false
-	uncondAccess2 := false
+	hasTracedSet := false
 	prevLocalGet := -1
 	for scan.HasNext() {
 		op, err := scan.Byte()
@@ -3637,13 +5066,17 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 			}
 			seenBranch = true
 			pushBW(op, lbl)
-		case 0x10: // direct call: allow cold terminating trap call (`call $panic; unreachable`)
+		case 0x10: // direct call: allow cold terminating trap call (`call $panic; unreachable`), or guarded cold call (`depth > 1`, e.g. `if (len == cap) call $Array::push`) since opCall reloads hoisted arrays after BL.
 			if _, err := scan.U32(); err != nil {
 				return
 			}
 			if nextOp, ok := scan.Peek(); ok && nextOp == 0x00 {
 				// Terminating trap call can never return to the loop, so the hoisted
 				// raw pointer cannot be observed across a GC.
+				seenBranch = true
+				prevLocalGet = -1
+				pushBW(op, 0)
+			} else if depth > 1 && f.m != nil && f.m.ImportedFuncCount() == 0 {
 				seenBranch = true
 				prevLocalGet = -1
 				pushBW(op, 0)
@@ -3708,6 +5141,34 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 				return
 			}
 			pushBW(op, 0)
+		case 0x0e: // br_table (pure control transfer, no GC)
+			cnt, err := scan.U32()
+			if err != nil {
+				return
+			}
+			for j := uint32(0); j <= cnt; j++ {
+				if _, err := scan.U32(); err != nil {
+					return
+				}
+			}
+			seenBranch = true
+			bceOK = false
+			prevLocalGet = -1
+			pushBW(op, 0)
+		case 0xd0: // ref.null <heaptype>
+			if _, err := scan.S33(); err != nil {
+				return
+			}
+			prevLocalGet = -1
+			pushBW(op, 0)
+		case 0xd5, 0xd6: // br_on_null / br_on_non_null
+			if _, err := scan.U32(); err != nil {
+				return
+			}
+			seenBranch = true
+			bceOK = false
+			prevLocalGet = -1
+			pushBW(op, 0)
 		case 0xd4: // ref.as_non_null preserves the reference identity of prevLocalGet
 			pushBW(op, 0)
 		case 0x00, 0x01, 0x1a, 0x1b, 0xd1, 0xd3: // unreachable, nop, drop, select, ref.is_null, ref.eq
@@ -3733,24 +5194,22 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 						return
 					}
 					sk, ok := gcStorageToV6Storage(layout.ElemLayout.Storage)
-					if !ok || (v6types.IsTracedRef(sk) && !f.v6ArrayElemIsI31(typeIdx)) || sk == v6types.StorageV128 {
-						return // non-direct array.set calls callHostSync and clobbers X14/X15
+					if !ok || sk == v6types.StorageV128 {
+						return
+					}
+					if v6types.IsTracedRef(sk) && !f.v6ArrayElemIsI31(typeIdx) {
+						hasTracedSet = true
 					}
 				}
 				if prevLocalGet >= 0 && prevLocalGet < len(written) {
-					if candLocal < 0 {
-						candLocal = prevLocalGet
-					} else if candLocal2 < 0 && prevLocalGet != candLocal {
-						candLocal2 = prevLocalGet
-					}
-					if depth > 0 && (written[prevLocalGet] || (prevLocalGet != candLocal && prevLocalGet != candLocal2)) {
-						innerOtherArray = true
-					}
+					arrCount[prevLocalGet]++
 					if !seenBranch && depth == 0 {
-						if candLocal == prevLocalGet {
-							uncondAccess = true
-						} else if candLocal2 == prevLocalGet {
-							uncondAccess2 = true
+						arrUncond[prevLocalGet] = true
+					}
+					if depth > 0 {
+						arrInInner[prevLocalGet] = true
+						if written[prevLocalGet] {
+							innerOtherArray = true
 						}
 					}
 				} else if depth > 0 && sub != 14 {
@@ -3767,7 +5226,7 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 					return
 				}
 				prevLocalGet = -1
-			case 5: // struct.set (only safe to hoist if direct scalar/i31, never traced ref)
+			case 5: // struct.set (traced sets use X14 as scratch and reload hoisted arrays on cold SATB stub)
 				typeIdx, err := scan.U32()
 				if err != nil {
 					return
@@ -3777,9 +5236,27 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 					return
 				}
 				_, sk, ok := f.v6StructFieldOffset(typeIdx, fieldIdx)
-				if !ok || (v6types.IsTracedRef(sk) && !f.v6StructFieldIsI31(typeIdx, fieldIdx)) || sk == v6types.StorageV128 {
+				if !ok || sk == v6types.StorageV128 {
 					return
 				}
+				if v6types.IsTracedRef(sk) && !f.v6StructFieldIsI31(typeIdx, fieldIdx) {
+					hasTracedSet = true
+				}
+			case 20, 21, 22, 23: // ref.test / ref.test_null / ref.cast / ref.cast_null (direct inline, no GC)
+				ht, err := scan.S33()
+				if err != nil {
+					return
+				}
+				if ht >= 0 {
+					tidx := uint32(ht)
+					depth, isFinal, ok := f.v6TypeSuperDepth(tidx)
+					if !ok || tidx > 4095 || (!isFinal && depth >= gc.NativeInstanceViewV6SuperDisplayMaxDepth) {
+						return
+					}
+				}
+				prevLocalGet = -1
+			case 26, 27: // any.convert_extern, extern.convert_any (0-insn no-op)
+				prevLocalGet = -1
 			case 28, 29, 30: // ref.i31, i31.get_s, i31.get_u (pure register ops, no GC)
 			default:
 				// Any allocation or bulk GC op may trigger GC -> cannot hoist raw ptr!
@@ -3799,48 +5276,91 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 		}
 	}
 doneScan:
-	if hasNestedLoop && (innerOtherArray || (candLocal >= 0 && written[candLocal]) || (candLocal2 >= 0 && written[candLocal2])) {
-		return
-	}
+	// Rank eligible invariant array locals by access count descending (breaking ties
+	// by BCE eligibility), picking up to 2 hottest arrays for hoisting.
 	nnMask := f.v6NonNullLocalMask | f.v6NullCheckedLocalMask
-	nonNull1 := candLocal >= 0 && candLocal < 64 && (nnMask&(1<<uint(candLocal)) != 0 || f.v6ArrLenLocal[candLocal] != 0)
-	nonNull2 := candLocal2 >= 0 && candLocal2 < 64 && (nnMask&(1<<uint(candLocal2)) != 0 || f.v6ArrLenLocal[candLocal2] != 0)
-	ok1 := candLocal >= 0 && (uncondAccess || nonNull1) && !written[candLocal]
-	ok2 := candLocal2 >= 0 && (uncondAccess2 || nonNull2) && !written[candLocal2]
-	if !ok1 {
-		if ok2 {
-			candLocal = candLocal2
-			candLocal2 = -1
-			ok2 = false
-		} else {
-			return
+	candLocal, candLocal2 := -1, -1
+	var bestCnt1, bestCnt2 uint16
+	var bestBCE1, bestBCE2 bool
+	eligibleCount := 0
+	for l := 0; l < 64; l++ {
+		cnt := arrCount[l]
+		if cnt == 0 || written[l] {
+			continue
+		}
+		nonNull := nnMask&(1<<uint(l)) != 0 || f.v6ArrLenLocal[l] != 0
+		if !arrUncond[l] && !nonNull {
+			continue
+		}
+		eligibleCount++
+		isBCE := bceOK && bceSawBackedge && bceIncCount == 1 && !written[bceCandBound] && f.v6ArrLenLocal[l] == int16(bceCandBound)+1
+		if candLocal < 0 || cnt > bestCnt1 || (cnt == bestCnt1 && isBCE && !bestBCE1) {
+			candLocal2, bestCnt2, bestBCE2 = candLocal, bestCnt1, bestBCE1
+			candLocal, bestCnt1, bestBCE1 = l, cnt, isBCE
+		} else if candLocal2 < 0 || cnt > bestCnt2 || (cnt == bestCnt2 && isBCE && !bestBCE2) {
+			candLocal2, bestCnt2, bestBCE2 = l, cnt, isBCE
 		}
 	}
-	// Emit hoisted null check (skipped for non-nullable ref locals), cage decode (+8 payload base in X14), and len in X13!
-	// Using X13 instead of X15 keeps X15 free for Railshot's regMerge (block (result T)) and struct-base cache.
+	if candLocal < 0 {
+		return
+	}
+	if hasNestedLoop {
+		if innerOtherArray {
+			return
+		}
+		for l := 0; l < 64; l++ {
+			if arrInInner[l] && l != candLocal && l != candLocal2 {
+				return
+			}
+		}
+	}
+	ok2 := candLocal2 >= 0
+	// Pick (base1, len1): prefer X14/X13 when there are no traced sets (keeps X15 free
+	// for regMerge and struct-base cache). When traced sets are present (or X14/X13 are
+	// occupied, e.g. by an enclosing alloc-hoisted loop), pick two free regs outside
+	// pfScratchMask (X14/X16/X17), preferring non-X12/X13 so alloc hoisting still fires.
+	base1, len1 := regNone, regNone
+	if !hasTracedSet && !busy.has(X14) && !busy.has(X13) {
+		base1, len1 = X14, X13
+	} else {
+		for _, r := range [...]Reg{X11, X10, X9, X8, X7, X6, X5, X4, X12, X13} {
+			if !busy.has(r) {
+				if base1 == regNone {
+					base1 = r
+				} else {
+					len1 = r
+					break
+				}
+			}
+		}
+	}
+	if base1 == regNone || len1 == regNone {
+		return
+	}
 	f.recoverLocal(candLocal)
 	if pr, _, ok := f.pinReg(candLocal); ok {
-		f.a.MovReg64(X14, pr)
+		f.a.MovReg64(base1, pr)
 	} else {
-		f.ld64(X14, SP, f.localOff(candLocal))
+		f.ld64(base1, SP, f.localOff(candLocal))
 	}
 	if candLocal >= 64 || f.v6NonNullLocalMask&(1<<uint(candLocal)) == 0 {
-		f.trapIfZero(X14, true, true, trapNullReference)
+		f.trapIfZero(base1, true, true, trapNullReference)
 	}
-	f.a.AddShifted(X14, gcCageBaseReg, X14, 2, false)
-	f.ld32(X13, X14, v6types.ArrayLengthOffset)
-	f.a.AddImm64(X14, X14, v6types.ArrayPayloadOffset)
+	f.a.AddShifted(base1, gcCageBaseReg, base1, 2, false)
+	f.ld32(len1, base1, v6types.ArrayLengthOffset)
+	f.a.AddImm64(base1, base1, v6types.ArrayPayloadOffset)
 
-	f.reserved = f.reserved.add(X14).add(X13)
+	f.reserved = f.reserved.add(base1).add(len1)
+	busy = busy.add(base1).add(len1)
 	f.v6ArrLocal = candLocal
-	f.v6ArrBaseReg = X14
-	f.v6ArrLenReg = X13
+	f.v6ArrBaseReg = base1
+	f.v6ArrLenReg = len1
 	f.v6ArrLocal2 = -1
 	f.v6ArrBaseReg2 = regNone
 	f.v6ArrLenReg2 = regNone
 	if ok2 {
 		base2, len2 := regNone, regNone
-		for _, r := range [...]Reg{X12, X11, X7, X6, X5, X4} {
+		for _, r := range [...]Reg{X12, X11, X10, X9, X8, X7, X6, X5, X4} {
 			if !busy.has(r) {
 				if base2 == regNone {
 					base2 = r
@@ -3885,6 +5405,234 @@ doneScan:
 	f.v6ArrSavedRegMerge = f.regMerge
 	f.v6ArrLoopDepth = len(f.ctrl) + 1
 	f.stats.peep("gc-v6-loop-array-hoist")
+}
+
+// tryHoistV6LeafArray hoists a heavily accessed (>= 3 uses) unmodified array
+// parameter's payload base and length at entry to a loop-free, call-free v6
+// function (e.g. ChaCha20 quarter_round), eliminating repeated cage decodes,
+// length loads, and duplicate bounds checks via v6ArrCheckedIdx1.
+func (f *fn) tryHoistV6LeafArray(body []byte) {
+	if len(body) == 0 || f.nParams == 0 {
+		return
+	}
+	busy := f.pinned | f.reserved | f.pinnedLocalMask
+	scan := wasm.NewReader(body)
+	var written [64]bool
+	var arrCount [64]uint16
+	var arrUncond [64]bool
+	seenBranch := false
+	hasTracedSet := false
+	prevLocalGet := -1
+	depth := 0
+	for scan.HasNext() {
+		op, err := scan.Byte()
+		if err != nil {
+			return
+		}
+		switch op {
+		case 0x02, 0x04: // block, if
+			if _, err := scan.I64(); err != nil {
+				return
+			}
+			seenBranch = true
+			depth++
+		case 0x03, 0x1f: // loop, try_table
+			return
+		case 0x05: // else
+			seenBranch = true
+		case 0x0b: // end
+			if depth == 0 {
+				goto doneLeafScan
+			}
+			depth--
+		case 0x0c, 0x0d, 0x0f: // br, br_if, return
+			if op != 0x0f {
+				if _, err := scan.U32(); err != nil {
+					return
+				}
+			}
+			seenBranch = true
+		case 0x10: // allow cold terminating `call $panic; unreachable` or guarded cold call (`depth > 1`) since opCall flushes/reloads hoisted alloc ptr around BL.
+			if _, err := scan.U32(); err != nil {
+				return
+			}
+			if nextOp, ok := scan.Peek(); ok && nextOp == 0x00 {
+				seenBranch = true
+				prevLocalGet = -1
+			} else if depth > 1 && f.m != nil && f.m.ImportedFuncCount() == 0 {
+				seenBranch = true
+				prevLocalGet = -1
+			} else {
+				return
+			}
+		case 0x11, 0x12, 0x13, 0x14, 0x15:
+			return
+		case 0x20: // local.get
+			idx, err := scan.U32()
+			if err != nil {
+				return
+			}
+			if int(idx) < f.nParams && idx < 64 && f.v6ArrayRefLocalMask&(1<<idx) != 0 {
+				prevLocalGet = int(idx)
+			}
+		case 0x21, 0x22: // local.set, local.tee
+			idx, err := scan.U32()
+			if err != nil {
+				return
+			}
+			if int(idx) < len(written) {
+				written[idx] = true
+			}
+			if idx < 64 && f.v6ArrayRefLocalMask&(1<<idx) != 0 {
+				prevLocalGet = -1
+			}
+		case 0x23, 0x24:
+			if _, err := scan.U32(); err != nil {
+				return
+			}
+			prevLocalGet = -1
+		case 0x41:
+			if _, err := scan.I32(); err != nil {
+				return
+			}
+		case 0x42:
+			if _, err := scan.I64(); err != nil {
+				return
+			}
+		case 0x43:
+			if _, err := scan.Bytes(4); err != nil {
+				return
+			}
+		case 0x44:
+			if _, err := scan.Bytes(8); err != nil {
+				return
+			}
+		case 0xd4: // ref.as_non_null
+		case 0x00, 0x01, 0x1a, 0x1b, 0xd1, 0xd3:
+			prevLocalGet = -1
+		case 0xfb:
+			sub, err := scan.U32()
+			if err != nil {
+				return
+			}
+			switch sub {
+			case 11, 12, 13, 14: // array.get* / array.set
+				typeIdx, err := scan.U32()
+				if err != nil {
+					return
+				}
+				if sub == 14 {
+					layout, ok := f.gcTypeLayout(typeIdx, wasm.CompArray)
+					if !ok {
+						return
+					}
+					sk, ok := gcStorageToV6Storage(layout.ElemLayout.Storage)
+					if !ok || sk == v6types.StorageV128 {
+						return
+					}
+					if v6types.IsTracedRef(sk) && !f.v6ArrayElemIsI31(typeIdx) {
+						hasTracedSet = true
+					}
+				}
+				if prevLocalGet >= 0 && prevLocalGet < len(written) {
+					arrCount[prevLocalGet]++
+					if !seenBranch && depth == 0 {
+						arrUncond[prevLocalGet] = true
+					}
+				}
+				prevLocalGet = -1
+			case 15, 26, 27, 28, 29, 30:
+				prevLocalGet = -1
+			case 2, 3, 4:
+				if _, err := scan.U32(); err != nil {
+					return
+				}
+				if _, err := scan.U32(); err != nil {
+					return
+				}
+				prevLocalGet = -1
+			case 5:
+				typeIdx, err := scan.U32()
+				if err != nil {
+					return
+				}
+				fieldIdx, err := scan.U32()
+				if err != nil {
+					return
+				}
+				_, sk, ok := f.v6StructFieldOffset(typeIdx, fieldIdx)
+				if !ok || sk == v6types.StorageV128 {
+					return
+				}
+				if v6types.IsTracedRef(sk) && !f.v6StructFieldIsI31(typeIdx, fieldIdx) {
+					hasTracedSet = true
+				}
+			default:
+				return
+			}
+		default:
+			if op < 0x45 || op > 0xc4 {
+				return
+			}
+		}
+	}
+doneLeafScan:
+	best := -1
+	var bestCnt uint16 = 2 // require >= 3 accesses to amortize hoist
+	for l := 0; l < f.nParams && l < 64; l++ {
+		if arrCount[l] > bestCnt && !written[l] && (arrUncond[l] || f.v6NonNullLocalMask&(1<<uint(l)) != 0) {
+			best = l
+			bestCnt = arrCount[l]
+		}
+	}
+	if best < 0 {
+		return
+	}
+	base1, len1 := regNone, regNone
+	if !hasTracedSet && !busy.has(X14) && !busy.has(X13) {
+		base1, len1 = X14, X13
+	} else {
+		for _, r := range [...]Reg{X11, X10, X9, X8, X7, X6, X5, X4, X12, X13} {
+			if !busy.has(r) {
+				if base1 == regNone {
+					base1 = r
+				} else {
+					len1 = r
+					break
+				}
+			}
+		}
+	}
+	if base1 == regNone || len1 == regNone {
+		return
+	}
+	if pr, _, ok := f.pinReg(best); ok {
+		f.a.MovReg64(base1, pr)
+	} else {
+		f.ld64(base1, SP, f.localOff(best))
+	}
+	if best >= 64 || f.v6NonNullLocalMask&(1<<uint(best)) == 0 {
+		f.trapIfZero(base1, true, true, trapNullReference)
+	}
+	f.a.AddShifted(base1, gcCageBaseReg, base1, 2, false)
+	f.ld32(len1, base1, v6types.ArrayLengthOffset)
+	f.a.AddImm64(base1, base1, v6types.ArrayPayloadOffset)
+
+	f.reserved = f.reserved.add(base1).add(len1)
+	f.v6ArrLocal = best
+	f.v6ArrBaseReg = base1
+	f.v6ArrLenReg = len1
+	f.v6ArrLocal2 = -1
+	f.v6ArrBaseReg2 = regNone
+	f.v6ArrLenReg2 = regNone
+	f.v6ArrBCEIdxLocal = -1
+	f.v6ArrBCE1 = false
+	f.v6ArrBCE2 = false
+	f.v6ArrCheckedIdx1 = 0
+	f.v6ArrCheckedIdx2 = 0
+	f.v6ArrSavedRegMerge = f.regMerge
+	f.v6ArrLoopDepth = 1
+	f.stats.peep("gc-v6-leaf-array-hoist")
 }
 
 // v6LoopPreservesNonNull returns the subset of entryMask locals that remain
@@ -4182,13 +5930,36 @@ func (f *fn) tryHoistV6LoopAlloc(r *wasm.Reader) {
 					foundAlloc = true
 					allocPtrFree = pf
 					allocTypeIdx = typeIdx
-				} else {
-					if allocPtrFree != pf {
-						return // mixed nursery kinds
-					}
-					if allocTypeIdx != typeIdx {
-						singleType = false
-					}
+				} else if allocPtrFree == pf && allocTypeIdx != typeIdx {
+					singleType = false
+				}
+			case 7: // array.new_default
+				typeIdx, err := scan.U32()
+				if err != nil {
+					return
+				}
+				if typeIdx > 4095 {
+					return
+				}
+				layout, ok := f.gcTypeLayout(typeIdx, wasm.CompArray)
+				if !ok {
+					return
+				}
+				sk, ok := gcStorageToV6Storage(layout.ElemLayout.Storage)
+				if !ok || sk == v6types.StorageV128 {
+					return
+				}
+				elemSize := v6types.StorageSize(sk)
+				if elemSize != 1 && elemSize != 2 && elemSize != 4 && elemSize != 8 {
+					return
+				}
+				pf := !v6types.IsTracedRef(sk) || f.v6ArrayElemIsI31(typeIdx)
+				if !foundAlloc {
+					foundAlloc = true
+					allocPtrFree = pf
+					allocTypeIdx = typeIdx
+				} else if allocPtrFree == pf && allocTypeIdx != typeIdx {
+					singleType = false
 				}
 			case 8: // array.new_fixed
 				typeIdx, err := scan.U32()
@@ -4223,13 +5994,8 @@ func (f *fn) tryHoistV6LoopAlloc(r *wasm.Reader) {
 					foundAlloc = true
 					allocPtrFree = pf
 					allocTypeIdx = typeIdx
-				} else {
-					if allocPtrFree != pf {
-						return // mixed nursery kinds
-					}
-					if allocTypeIdx != typeIdx {
-						singleType = false
-					}
+				} else if allocPtrFree == pf && allocTypeIdx != typeIdx {
+					singleType = false
 				}
 			case 2, 3, 4, 5: // struct.get* / struct.set
 				if _, err := scan.U32(); err != nil {
@@ -4339,7 +6105,8 @@ done:
 	if allocPtrFree {
 		ptrOff = int32(v6gc.CtxOffNoPtrAllocPtr)
 	}
-	f.a.LdpOffset(X12, X13, gcMutatorCtxReg, ptrOff)
+	f.ld64(X12, gcMutatorCtxReg, ptrOff)
+	f.ld64(X13, gcMutatorCtxReg, ptrOff+8)
 	f.reserved = f.reserved.add(X12).add(X13)
 	f.v6AllocLoopDepth = releaseDepth
 	f.v6AllocLoopPtrFree = allocPtrFree
@@ -4433,6 +6200,9 @@ func (f *fn) emitLoadV6HoistedHeader() {
 		f.ld64(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset))
 		f.ld32(X8, X16, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
 		f.patchBranch19(okHdr, f.a.Len())
+	} else if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+		f.ld64(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+		f.ld32(X8, X16, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
 	} else {
 		f.ld64(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset))
 		f.ld64(X16, X16, gc.NativeInstanceViewV6TypeHeadersOffset)
@@ -4459,10 +6229,32 @@ func (f *fn) reloadV6HoistedAllocPtr() {
 	if f.v6AllocLoopPtrFree {
 		ptrOff = int32(v6gc.CtxOffNoPtrAllocPtr)
 	}
-	f.a.LdpOffset(X12, X13, gcMutatorCtxReg, ptrOff)
+	f.ld64(X12, gcMutatorCtxReg, ptrOff)
+	f.ld64(X13, gcMutatorCtxReg, ptrOff+8)
 	if f.v6AllocLoopHasHdr {
 		f.emitLoadV6HoistedHeader()
 	}
+}
+
+func (f *fn) reloadV6HoistedArrays() {
+	if f.v6ArrLoopDepth == 0 {
+		return
+	}
+	reloadOne := func(lidx int, baseReg, lenReg Reg) {
+		if lidx < 0 || baseReg == regNone || lenReg == regNone {
+			return
+		}
+		if pr, _, ok := f.pinReg(lidx); ok && (f.locals[lidx].state == lsReg || f.locals[lidx].state == lsStackReg) {
+			f.a.AddShifted(baseReg, gcCageBaseReg, pr, 2, false)
+		} else {
+			f.ld32(baseReg, SP, f.localOff(lidx))
+			f.a.AddShifted(baseReg, gcCageBaseReg, baseReg, 2, false)
+		}
+		f.ld32(lenReg, baseReg, v6types.ArrayLengthOffset)
+		f.a.AddImm64(baseReg, baseReg, v6types.ArrayPayloadOffset)
+	}
+	reloadOne(f.v6ArrLocal, f.v6ArrBaseReg, f.v6ArrLenReg)
+	reloadOne(f.v6ArrLocal2, f.v6ArrBaseReg2, f.v6ArrLenReg2)
 }
 
 // v6ArrayAllocShortcut emits the v6 inline bump-pointer nursery allocator for
@@ -4528,7 +6320,8 @@ func (f *fn) v6ArrayAllocShortcut(helper, typeIndex uint32, argSlot int) int {
 	if ptrFree {
 		ptrOff = int32(v6gc.CtxOffNoPtrAllocPtr)
 	}
-	f.a.LdpOffset(X10, X16, gcMutatorCtxReg, ptrOff)
+	f.ld64(X10, gcMutatorCtxReg, ptrOff)
+	f.ld64(X16, gcMutatorCtxReg, ptrOff+8)
 	f.a.Add64(X17, X10, X13)
 	f.cmpRR(X17, X16, true)
 	fallback = append(fallback, f.a.Bcond(condA))
@@ -4614,6 +6407,7 @@ func (f *fn) v6ArrayAllocShortcut(helper, typeIndex uint32, argSlot int) int {
 // bump-pointer allocator for array.new_default using only pfScratchMask
 // registers (X14, X16, X17) and dstReg.
 func (f *fn) v6ArrayAllocDefaultPreFlushShortcut(typeIndex uint32, lenArg v6StructPreFlushArg, dstReg Reg) int {
+	f.v6StructBase2Local = 0
 	if typeIndex > 4095 {
 		return -1
 	}
@@ -4653,55 +6447,94 @@ func (f *fn) v6ArrayAllocDefaultPreFlushShortcut(typeIndex uint32, lenArg v6Stru
 		ptrOff = int32(v6gc.CtxOffNoPtrAllocPtr)
 	}
 
+	hoisted := f.v6AllocLoopDepth != 0 && f.v6AllocLoopPtrFree == ptrFree
 	constSmall := lenArg.kind == 0 && uint64(uint32(lenArg.constVal)) <= maxLen
 	if constSmall {
 		cLen := uint32(lenArg.constVal)
 		totalBytes := (v6types.ArrayPayloadOffset + cLen*elemSize + 7) &^ 7
-		f.a.LdpOffset(X14, X16, gcMutatorCtxReg, ptrOff)
-		if totalBytes <= 4095 {
-			f.a.AddImm64(X17, X14, totalBytes)
+		objReg := X14
+		hdrReg := X16
+		if hoisted {
+			objReg = X12
+			if totalBytes <= 4095 {
+				f.a.AddImm64(X17, X12, totalBytes)
+			} else {
+				f.a.MovImm64(X17, uint64(totalBytes))
+				f.a.Add64(X17, X12, X17)
+			}
+			f.cmpRR(X17, X13, true)
+			cold(f.a.Bcond(condA))
+			if f.v6AllocLoopHasHdr && f.v6AllocLoopTypeIdx == typeIndex {
+				hdrReg = X8
+			} else if typeIndex < v6gc.CtxInlineHeaderCount {
+				f.ld32(X16, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+typeIndex*4))
+				cold(f.a.Cbz32(X16))
+			} else if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+				f.ld64(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+				f.ld32(X16, X16, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+			} else {
+				f.ld64(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+				f.ld64(X16, X16, gc.NativeInstanceViewV6TypeHeadersOffset)
+				f.ld32(X16, X16, int32(typeIndex*4))
+			}
 		} else {
-			f.a.MovImm64(X17, uint64(totalBytes))
-			f.a.Add64(X17, X14, X17)
-		}
-		f.cmpRR(X17, X16, true)
-		cold(f.a.Bcond(condA))
+			f.ld64(X14, gcMutatorCtxReg, ptrOff)
+			f.ld64(X16, gcMutatorCtxReg, ptrOff+8)
+			if totalBytes <= 4095 {
+				f.a.AddImm64(X17, X14, totalBytes)
+			} else {
+				f.a.MovImm64(X17, uint64(totalBytes))
+				f.a.Add64(X17, X14, X17)
+			}
+			f.cmpRR(X17, X16, true)
+			cold(f.a.Bcond(condA))
 
-		// Load 4-byte HeaderWord into X16.
-		if typeIndex < v6gc.CtxInlineHeaderCount {
-			f.ld32(X16, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+typeIndex*4))
-			cold(f.a.Cbz32(X16))
-		} else {
-			f.ld64(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset))
-			f.ld64(X16, X16, gc.NativeInstanceViewV6TypeHeadersOffset)
-			f.ld32(X16, X16, int32(typeIndex*4))
+			// Load 4-byte HeaderWord into X16.
+			if typeIndex < v6gc.CtxInlineHeaderCount {
+				f.ld32(X16, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+typeIndex*4))
+				cold(f.a.Cbz32(X16))
+			} else if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+				f.ld64(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+				f.ld32(X16, X16, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+			} else {
+				f.ld64(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+				f.ld64(X16, X16, gc.NativeInstanceViewV6TypeHeadersOffset)
+				f.ld32(X16, X16, int32(typeIndex*4))
+			}
+			// Commit bump cursor.
+			f.st64(gcMutatorCtxReg, ptrOff, X17)
 		}
 
-		// Commit bump cursor & write HeaderWord + Length in one STP.
-		f.st64(gcMutatorCtxReg, ptrOff, X17)
+		// Write HeaderWord + Length in one STP.
 		if cLen == 0 {
-			f.a.StpOffset32(X16, ZR, X14, 0)
+			f.a.StpOffset32(hdrReg, ZR, objReg, 0)
 		} else {
 			f.a.MovImm32(dstReg, int32(cLen))
-			f.a.StpOffset32(X16, dstReg, X14, 0)
+			f.a.StpOffset32(hdrReg, dstReg, objReg, 0)
 		}
 
-		// Encode WasmRef = (X14 - CAGE_BASE) >> 2 into dstReg.
-		f.a.Sub64(dstReg, X14, gcCageBaseReg)
+		// Encode WasmRef = (objReg - CAGE_BASE) >> 2 into dstReg.
+		f.a.Sub64(dstReg, objReg, gcCageBaseReg)
 		f.a.LsrImm(dstReg, dstReg, 2, false)
 
 		payloadBytes := totalBytes - v6types.ArrayPayloadOffset
 		if payloadBytes <= 64 {
 			off := int32(v6types.ArrayPayloadOffset)
 			for rem := payloadBytes; rem >= 16; rem -= 16 {
-				f.a.StpOffset(ZR, ZR, X14, off)
+				f.a.StpOffset(ZR, ZR, objReg, off)
 				off += 16
 			}
 			if payloadBytes&8 != 0 {
-				f.st64(X14, off, ZR)
+				f.st64(objReg, off, ZR)
+			}
+			if hoisted {
+				f.a.MovReg64(X12, X17)
 			}
 		} else {
-			f.a.AddImm64(X14, X14, v6types.ArrayPayloadOffset)
+			f.a.AddImm64(X14, objReg, v6types.ArrayPayloadOffset)
+			if hoisted {
+				f.a.MovReg64(X12, X17)
+			}
 			f.a.SubImm64(X16, X17, 64)
 			f.cmpRR(X14, X16, true)
 			skip64 := f.a.Bcond(condA)
@@ -4766,33 +6599,61 @@ func (f *fn) v6ArrayAllocDefaultPreFlushShortcut(typeIndex uint32, lenArg v6Stru
 	f.a.LsrImm(X17, X17, 3, false)
 	f.a.LslImm(X17, X17, 3, false)
 
-	// Bump-pointer check: X14 = AllocPtr, X16 = AllocLimit, X17 = newPtr.
-	f.a.LdpOffset(X14, X16, gcMutatorCtxReg, ptrOff)
-	f.a.Add64(X17, X14, X17)
-	f.cmpRR(X17, X16, true)
-	cold(f.a.Bcond(condA))
-
-	// Load 4-byte HeaderWord into X16.
-	if typeIndex < v6gc.CtxInlineHeaderCount {
-		f.ld32(X16, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+typeIndex*4))
-		cold(f.a.Cbz32(X16))
+	objReg := X14
+	hdrReg := X16
+	if hoisted {
+		objReg = X12
+		f.a.Add64(X17, X12, X17)
+		f.cmpRR(X17, X13, true)
+		cold(f.a.Bcond(condA))
+		if f.v6AllocLoopHasHdr && f.v6AllocLoopTypeIdx == typeIndex {
+			hdrReg = X8
+		} else if typeIndex < v6gc.CtxInlineHeaderCount {
+			f.ld32(X16, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+typeIndex*4))
+			cold(f.a.Cbz32(X16))
+		} else if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+			f.ld64(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+			f.ld32(X16, X16, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+		} else {
+			f.ld64(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+			f.ld64(X16, X16, gc.NativeInstanceViewV6TypeHeadersOffset)
+			f.ld32(X16, X16, int32(typeIndex*4))
+		}
 	} else {
-		f.ld64(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset))
-		f.ld64(X16, X16, gc.NativeInstanceViewV6TypeHeadersOffset)
-		f.ld32(X16, X16, int32(typeIndex*4))
+		// Bump-pointer check: X14 = AllocPtr, X16 = AllocLimit, X17 = newPtr.
+		f.ld64(X14, gcMutatorCtxReg, ptrOff)
+		f.ld64(X16, gcMutatorCtxReg, ptrOff+8)
+		f.a.Add64(X17, X14, X17)
+		f.cmpRR(X17, X16, true)
+		cold(f.a.Bcond(condA))
+
+		// Load 4-byte HeaderWord into X16.
+		if typeIndex < v6gc.CtxInlineHeaderCount {
+			f.ld32(X16, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+typeIndex*4))
+			cold(f.a.Cbz32(X16))
+		} else if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+			f.ld64(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+			f.ld32(X16, X16, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+		} else {
+			f.ld64(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+			f.ld64(X16, X16, gc.NativeInstanceViewV6TypeHeadersOffset)
+			f.ld32(X16, X16, int32(typeIndex*4))
+		}
+
+		// Commit bump cursor.
+		f.st64(gcMutatorCtxReg, ptrOff, X17)
 	}
+	f.a.StpOffset32(hdrReg, dstReg, objReg, 0)
 
-	// Commit bump cursor & write HeaderWord + Length.
-	f.st64(gcMutatorCtxReg, ptrOff, X17)
-	f.st32(X14, 0, X16)
-	f.st32(X14, v6types.ArrayLengthOffset, dstReg)
-
-	// Encode WasmRef = (X14 - CAGE_BASE) >> 2 into dstReg before zeroing payload.
-	f.a.Sub64(dstReg, X14, gcCageBaseReg)
+	// Encode WasmRef = (objReg - CAGE_BASE) >> 2 into dstReg before zeroing payload.
+	f.a.Sub64(dstReg, objReg, gcCageBaseReg)
 	f.a.LsrImm(dstReg, dstReg, 2, false)
 
-	// Zero payload starting at X14 + 8 up to X17 (64B unrolled STP + 16B loop + 8B tail).
-	f.a.AddImm64(X14, X14, v6types.ArrayPayloadOffset)
+	// Zero payload starting at objReg + 8 up to X17 (64B unrolled STP + 16B loop + 8B tail).
+	f.a.AddImm64(X14, objReg, v6types.ArrayPayloadOffset)
+	if hoisted {
+		f.a.MovReg64(X12, X17)
+	}
 	f.a.SubImm64(X16, X17, 64)
 	f.cmpRR(X14, X16, true)
 	skip64 := f.a.Bcond(condA)
@@ -4878,7 +6739,8 @@ func (f *fn) v6ArrayAllocUniformPreFlushShortcut(typeIndex uint32, initArg, lenA
 		cLen := uint32(lenArg.constVal)
 		totalBytes := (v6types.ArrayPayloadOffset + cLen*elemSize + 7) &^ 7
 		constPayloadBytes = totalBytes - v6types.ArrayPayloadOffset
-		f.a.LdpOffset(X14, X16, gcMutatorCtxReg, ptrOff)
+		f.ld64(X14, gcMutatorCtxReg, ptrOff)
+		f.ld64(X16, gcMutatorCtxReg, ptrOff+8)
 		if totalBytes <= 4095 {
 			f.a.AddImm64(X17, X14, totalBytes)
 		} else {
@@ -4938,7 +6800,8 @@ func (f *fn) v6ArrayAllocUniformPreFlushShortcut(typeIndex uint32, initArg, lenA
 		f.a.LsrImm(X13, X13, 3, false)
 		f.a.LslImm(X13, X13, 3, false)
 
-		f.a.LdpOffset(X14, X16, gcMutatorCtxReg, ptrOff)
+		f.ld64(X14, gcMutatorCtxReg, ptrOff)
+		f.ld64(X16, gcMutatorCtxReg, ptrOff+8)
 		f.a.Add64(X17, X14, X13)
 		f.cmpRR(X17, X16, true)
 		cold(f.a.Bcond(condA))
@@ -5121,6 +6984,9 @@ func (f *fn) v6ArrayAllocFixedPreFlushShortcut(typeIndex uint32, args []v6Struct
 		} else if typeIndex < v6gc.CtxInlineHeaderCount {
 			f.ld32(X16, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+typeIndex*4))
 			fallback = append(fallback, f.a.Cbz32(X16))
+		} else if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+			f.ld64(X14, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+			f.ld32(X16, X14, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
 		} else {
 			f.ld64(X14, linMemReg, -int32(abi.GCNativeViewPtrOffset))
 			f.ld64(X14, X14, gc.NativeInstanceViewV6TypeHeadersOffset)
@@ -5128,7 +6994,8 @@ func (f *fn) v6ArrayAllocFixedPreFlushShortcut(typeIndex uint32, args []v6Struct
 		}
 	} else {
 		fallback = append(fallback, f.a.Cbz64(gcMutatorCtxReg))
-		f.a.LdpOffset(X14, X16, gcMutatorCtxReg, ptrOff)
+		f.ld64(X14, gcMutatorCtxReg, ptrOff)
+		f.ld64(X16, gcMutatorCtxReg, ptrOff+8)
 		f.a.AddImm64(X17, X14, totalSize)
 		f.cmpRR(X17, X16, true)
 		fallback = append(fallback, f.a.Bcond(condA))
@@ -5137,6 +7004,10 @@ func (f *fn) v6ArrayAllocFixedPreFlushShortcut(typeIndex uint32, args []v6Struct
 			f.ld32(X16, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+typeIndex*4))
 			fallback = append(fallback, f.a.Cbz32(X16))
 			f.st64(gcMutatorCtxReg, ptrOff, X17)
+		} else if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+			f.st64(gcMutatorCtxReg, ptrOff, X17)
+			f.ld64(X17, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+			f.ld32(X16, X17, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
 		} else {
 			f.st64(gcMutatorCtxReg, ptrOff, X17)
 			f.ld64(X17, linMemReg, -int32(abi.GCNativeViewPtrOffset))
@@ -5343,7 +7214,8 @@ func (f *fn) v6ArrayAllocDataPreFlushShortcut(typeIndex, segIndex uint32, srcArg
 	f.a.AddImm64(dstReg, X14, v6types.ArrayPayloadOffset+7)
 	f.a.LsrImm(dstReg, dstReg, 3, false)
 	f.a.LslImm(dstReg, dstReg, 3, false)
-	f.a.LdpOffset(X16, X17, gcMutatorCtxReg, int32(v6gc.CtxOffNoPtrAllocPtr))
+	f.ld64(X16, gcMutatorCtxReg, int32(v6gc.CtxOffNoPtrAllocPtr))
+	f.ld64(X17, gcMutatorCtxReg, int32(v6gc.CtxOffNoPtrAllocPtr)+8)
 	f.a.Add64(dstReg, X16, dstReg)
 	f.cmpRR(dstReg, X17, true)
 	cold(f.a.Bcond(condA))
@@ -5497,7 +7369,8 @@ func (f *fn) v6ArrayAllocElemPreFlushShortcut(typeIndex, segIndex uint32, srcArg
 	f.a.AddImm64(dstReg, X14, v6types.ArrayPayloadOffset+7)
 	f.a.LsrImm(dstReg, dstReg, 3, false)
 	f.a.LslImm(dstReg, dstReg, 3, false)
-	f.a.LdpOffset(X16, X17, gcMutatorCtxReg, int32(v6gc.CtxOffAllocPtr))
+	f.ld64(X16, gcMutatorCtxReg, int32(v6gc.CtxOffAllocPtr))
+	f.ld64(X17, gcMutatorCtxReg, int32(v6gc.CtxOffAllocPtr)+8)
 	f.a.Add64(dstReg, X16, dstReg)
 	f.cmpRR(dstReg, X17, true)
 	cold(f.a.Bcond(condA))
@@ -5629,119 +7502,92 @@ func (f *fn) v6ArrayInitElemPreFlushShortcut(typeIndex, segIndex uint32, dstArg,
 	return done
 }
 
-// computeV6LocalLastGet records the final bytecode offset of local.get for
-// each local in a loop-free calling v6 GC function, enabling dead non-ref
-// local spill elision before calls without enabling full interval pinning.
-func (f *fn) computeV6LocalLastGet(body []byte, hints *funcHintView) {
-	if len(hints.localLastGet) == f.nLocals {
-		copy(f.v6LocalLastGet[:f.nLocals], hints.localLastGet)
-		if f.gcFrameRoots != nil {
-			for _, loc := range f.gcFrameRoots.Locals {
-				if int(loc.Index) < f.nLocals {
-					f.v6LocalLastGet[loc.Index] = ^uint32(0)
-				}
-			}
-		}
-		f.v6HasLocalLastGet = true
+type v6LiveEntry struct {
+	off  uint32
+	live uint64
+}
+
+// computeV6LocalLastGet records the exact backward-liveness bitmask after every
+// call and end in a loop-free calling v6 GC function, enabling dead local spill
+// and merge-reload elision without enabling full interval pinning.
+func (f *fn) computeV6LocalLastGet(body []byte, _ *funcHintView) {
+	f.v6LiveAtPC = f.v6LiveAtPC[:0]
+	if f.nLocals <= 0 || f.nLocals > 64 || len(body) == 0 {
 		return
 	}
-	clear(f.v6LocalLastGet[:f.nLocals])
+	var conservativeMask uint64
+	if f.gcFrameRoots != nil && f.gcFrameRoots.Conservative {
+		for _, loc := range f.gcFrameRoots.Locals {
+			if int(loc.Index) < f.nLocals {
+				conservativeMask |= 1 << loc.Index
+			}
+		}
+	}
+	// Decode body once using f.classifier (handles all WasmGC/ref blocktypes & ops).
+	type liveOp struct {
+		off      uint32
+		op       byte
+		imm      uint32 // local index or branch label
+		tabStart uint32 // for br_table
+		tabCount uint32
+	}
+	var opsBuf [128]liveOp
+	ops := opsBuf[:0]
+	var brBuf [32]uint32
+	brTargets := brBuf[:0]
 	scan := wasm.NewReader(body)
+	var clsImm wasm.InstructionImmediate
 	for scan.HasNext() {
+		off := uint32(scan.Offset())
 		op, err := scan.Byte()
 		if err != nil {
 			return
 		}
 		switch op {
-		case 0x02, 0x04: // block, if
-			if _, err := scan.I64(); err != nil {
-				return
-			}
-		case 0x03, 0x1F: // loop, try_table -> decline
+		case 0x03, 0x06, 0x1F: // loop, try, try_table -> decline
 			return
-		case 0x00, 0x01, 0x05, 0x0B, 0x0F, 0x1A, 0x1B, 0xD1, 0xD4:
-		case 0x0C, 0x0D, 0x10, 0x12, 0x14, 0x15, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xD2, 0xD5, 0xD6:
-			if _, err := scan.U32(); err != nil {
+		case 0x02, 0x04, 0x05, 0x0B, 0x00, 0x0F, 0x10, 0x12, 0x13, 0x15:
+			if err := f.classifier.ClassifyInto(scan, op, &clsImm); err != nil {
 				return
 			}
+			ops = append(ops, liveOp{off: off, op: op})
+		case 0x0C, 0x0D, 0xD5, 0xD6: // br, br_if, br_on_null, br_on_non_null
+			lbl, err := scan.U32()
+			if err != nil {
+				return
+			}
+			ops = append(ops, liveOp{off: off, op: op, imm: lbl})
 		case 0x0E: // br_table
 			cnt, err := scan.U32()
 			if err != nil {
 				return
 			}
+			tStart := uint32(len(brTargets))
 			for j := uint32(0); j <= cnt; j++ {
-				if _, err := scan.U32(); err != nil {
+				lbl, err := scan.U32()
+				if err != nil {
 					return
 				}
+				brTargets = append(brTargets, lbl)
 			}
-		case 0x11, 0x13: // call_indirect, return_call_indirect
-			if _, err := scan.U32(); err != nil {
-				return
-			}
-			if _, err := scan.U32(); err != nil {
-				return
-			}
-		case 0x1C: // select t*
-			cnt, err := scan.U32()
-			if err != nil {
-				return
-			}
-			for j := uint32(0); j < cnt; j++ {
-				if _, err := scan.I64(); err != nil {
-					return
-				}
-			}
-		case 0x20: // local.get
+			ops = append(ops, liveOp{off: off, op: op, tabStart: tStart, tabCount: cnt + 1})
+		case 0x20, 0x21, 0x22: // local.get, local.set, local.tee
 			idx, err := scan.U32()
 			if err != nil {
 				return
 			}
-			if int(idx) < f.nLocals {
-				f.v6LocalLastGet[idx] = uint32(scan.Offset())
-			}
-		case 0x3F, 0x40: // memory.size / grow
-			if _, err := scan.U32(); err != nil {
-				return
-			}
-		case 0x41:
-			if _, err := scan.I32(); err != nil {
-				return
-			}
-		case 0x42, 0xD0:
-			if _, err := scan.I64(); err != nil {
-				return
-			}
-		case 0x43:
-			if _, err := scan.Bytes(4); err != nil {
-				return
-			}
-		case 0x44:
-			if _, err := scan.Bytes(8); err != nil {
-				return
-			}
+			ops = append(ops, liveOp{off: off, op: op, imm: idx})
 		case 0xFB:
 			sub, err := scan.U32()
 			if err != nil {
 				return
 			}
-			switch sub {
-			case 0, 1, 6, 7, 11, 12, 13, 14, 20, 21, 22, 23:
-				if _, err := scan.U32(); err != nil {
-					return
-				}
-			case 2, 3, 4, 5, 8, 9, 10, 16, 17, 18, 19:
-				if _, err := scan.U32(); err != nil {
-					return
-				}
-				if _, err := scan.U32(); err != nil {
-					return
-				}
-			case 15, 26, 27, 28, 29, 30:
-			case 24, 25: // br_on_cast / br_on_cast_fail
+			if sub == 24 || sub == 25 { // br_on_cast / br_on_cast_fail
 				if _, err := scan.Byte(); err != nil {
 					return
 				}
-				if _, err := scan.U32(); err != nil {
+				lbl, err := scan.U32()
+				if err != nil {
 					return
 				}
 				if _, err := scan.I64(); err != nil {
@@ -5750,31 +7596,150 @@ func (f *fn) computeV6LocalLastGet(body []byte, hints *funcHintView) {
 				if _, err := scan.I64(); err != nil {
 					return
 				}
-			default:
-				return
+				ops = append(ops, liveOp{off: off, op: 0x0D, imm: lbl}) // conditional branch to lbl
+			} else {
+				// Re-skip other 0xFB subop immediates safely.
+				switch sub {
+				case 0, 1, 6, 7, 11, 12, 13, 14:
+					if _, err := scan.U32(); err != nil {
+						return
+					}
+				case 2, 3, 4, 5, 8, 9, 10, 16, 17, 18, 19:
+					if _, err := scan.U32(); err != nil {
+						return
+					}
+					if _, err := scan.U32(); err != nil {
+						return
+					}
+				case 20, 21, 22, 23:
+					if b, ok := scan.Peek(); ok && b == 0x62 {
+						_, _ = scan.Byte()
+					}
+					if _, err := scan.I64(); err != nil {
+						return
+					}
+				case 15, 26, 27, 28, 29, 30:
+				default:
+					return
+				}
 			}
 		default:
-			if op >= 0x28 && op <= 0x3E { // mem loads/stores
-				if _, err := scan.U32(); err != nil {
-					return
-				}
-				if _, err := scan.U32(); err != nil {
-					return
-				}
-			} else if op >= 0x45 && op <= 0xC4 {
-			} else {
+			if err := f.classifier.ClassifyInto(scan, op, &clsImm); err != nil {
 				return
 			}
 		}
 	}
-	if f.gcFrameRoots != nil {
-		for _, loc := range f.gcFrameRoots.Locals {
-			if int(loc.Index) < f.nLocals {
-				f.v6LocalLastGet[loc.Index] = ^uint32(0)
+	if len(ops) == 0 {
+		return
+	}
+
+	// Single O(N) backward pass over the loop-free structured Wasm body.
+	type liveFrame struct {
+		afterLive uint64
+		elseLive  uint64
+		hasElse   bool
+	}
+	var ctrlBuf [16]liveFrame
+	ctrl := ctrlBuf[:0]
+	var live uint64
+	for i := len(ops) - 1; i >= 0; i-- {
+		o := ops[i]
+		switch o.op {
+		case 0x0B: // end
+			f.v6LiveAtPC = append(f.v6LiveAtPC, v6LiveEntry{off: o.off, live: live | conservativeMask})
+			ctrl = append(ctrl, liveFrame{afterLive: live})
+		case 0x05: // else
+			if len(ctrl) == 0 {
+				f.v6LiveAtPC = f.v6LiveAtPC[:0]
+				return
+			}
+			top := &ctrl[len(ctrl)-1]
+			top.elseLive = live
+			top.hasElse = true
+			live = top.afterLive
+		case 0x04: // if
+			if len(ctrl) == 0 {
+				f.v6LiveAtPC = f.v6LiveAtPC[:0]
+				return
+			}
+			top := ctrl[len(ctrl)-1]
+			ctrl = ctrl[:len(ctrl)-1]
+			if top.hasElse {
+				live |= top.elseLive
+			} else {
+				live |= top.afterLive
+			}
+		case 0x02: // block
+			if len(ctrl) == 0 {
+				f.v6LiveAtPC = f.v6LiveAtPC[:0]
+				return
+			}
+			ctrl = ctrl[:len(ctrl)-1]
+		case 0x00, 0x0F, 0x12, 0x13, 0x15: // unreachable, return, return_call*
+			live = 0
+		case 0x0C: // br L
+			idx := len(ctrl) - 1 - int(o.imm)
+			if idx < 0 {
+				f.v6LiveAtPC = f.v6LiveAtPC[:0]
+				return
+			}
+			live = ctrl[idx].afterLive
+		case 0x0D, 0xD5, 0xD6: // br_if, br_on_null, br_on_non_null, br_on_cast*
+			idx := len(ctrl) - 1 - int(o.imm)
+			if idx < 0 {
+				f.v6LiveAtPC = f.v6LiveAtPC[:0]
+				return
+			}
+			live |= ctrl[idx].afterLive
+		case 0x0E: // br_table
+			var u uint64
+			for j := uint32(0); j < o.tabCount; j++ {
+				idx := len(ctrl) - 1 - int(brTargets[o.tabStart+j])
+				if idx < 0 {
+					f.v6LiveAtPC = f.v6LiveAtPC[:0]
+					return
+				}
+				u |= ctrl[idx].afterLive
+			}
+			live = u
+		case 0x10: // call
+			f.v6LiveAtPC = append(f.v6LiveAtPC, v6LiveEntry{off: o.off, live: live | conservativeMask})
+		case 0x20: // local.get
+			if o.imm < 64 {
+				live |= 1 << o.imm
+			}
+		case 0x21, 0x22: // local.set, local.tee
+			if o.imm < 64 {
+				live &^= 1 << o.imm
 			}
 		}
 	}
 	f.v6HasLocalLastGet = true
+}
+
+func (f *fn) v6IsLocalDeadAtCurPC(x int) bool {
+	if !f.v6HasLocalLastGet || f.hasLoop || f.moduleEH || f.inlineDepth != 0 || f.wasmPC < f.tracePCBase || x < 0 || x >= 64 {
+		return false
+	}
+	off := uint32(f.wasmPC - f.tracePCBase)
+	entries := f.v6LiveAtPC
+	if len(entries) > 0 {
+		// entries is sorted descending by off (produced by backward pass).
+		lo, hi := 0, len(entries)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if entries[mid].off > off {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(entries) && entries[lo].off == off {
+			return entries[lo].live&(1<<uint(x)) == 0
+		}
+		return false
+	}
+	return f.v6LocalLastGet[x] == 0 || f.v6LocalLastGet[x] <= off
 }
 
 // v6StructAllocDefaultShortcut emits the v6 inline bump-pointer nursery
@@ -5799,7 +7764,8 @@ func (f *fn) v6StructAllocDefaultShortcut(typeIndex uint32) int {
 	if ptrFree {
 		ptrOff, limOff = int32(v6gc.CtxOffNoPtrAllocPtr), int32(v6gc.CtxOffNoPtrLimit)
 	}
-	f.a.LdpOffset(X10, X16, gcMutatorCtxReg, ptrOff)
+	f.ld64(X10, gcMutatorCtxReg, ptrOff)
+	f.ld64(X16, gcMutatorCtxReg, ptrOff+8)
 	f.a.AddImm64(X17, X10, size)
 	f.cmpRR(X17, X16, true)
 	cold(f.a.Bcond(condA))
@@ -5864,7 +7830,8 @@ func (f *fn) v6StructAllocDefaultPreFlushShortcut(typeIndex uint32, dstReg Reg) 
 	if ptrFree {
 		ptrOff = int32(v6gc.CtxOffNoPtrAllocPtr)
 	}
-	f.a.LdpOffset(X14, X16, gcMutatorCtxReg, ptrOff)
+	f.ld64(X14, gcMutatorCtxReg, ptrOff)
+	f.ld64(X16, gcMutatorCtxReg, ptrOff+8)
 	f.a.AddImm64(X17, X14, size)
 	f.cmpRR(X17, X16, true)
 	fallback = append(fallback, f.a.Bcond(condA))
@@ -5952,13 +7919,17 @@ func (f *fn) v6StructAllocPreFlushShortcut(typeIndex uint32, args []v6StructPreF
 		} else if typeIndex < v6gc.CtxInlineHeaderCount {
 			f.ld32(X16, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+typeIndex*4))
 			fallback = append(fallback, f.a.Cbz32(X16))
+		} else if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+			f.ld64(X14, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+			f.ld32(X16, X14, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
 		} else {
 			f.ld64(X14, linMemReg, -int32(abi.GCNativeViewPtrOffset))
 			f.ld64(X14, X14, gc.NativeInstanceViewV6TypeHeadersOffset)
 			f.ld32(X16, X14, int32(typeIndex*4))
 		}
 	} else {
-		f.a.LdpOffset(X14, X16, gcMutatorCtxReg, ptrOff)
+		f.ld64(X14, gcMutatorCtxReg, ptrOff)
+		f.ld64(X16, gcMutatorCtxReg, ptrOff+8)
 		f.a.AddImm64(X17, X14, size)
 		f.cmpRR(X17, X16, true)
 		fallback = append(fallback, f.a.Bcond(condA))
@@ -5967,6 +7938,10 @@ func (f *fn) v6StructAllocPreFlushShortcut(typeIndex uint32, args []v6StructPreF
 			f.ld32(X16, gcMutatorCtxReg, int32(v6gc.CtxOffInlineHeaders+typeIndex*4))
 			fallback = append(fallback, f.a.Cbz32(X16))
 			f.st64(gcMutatorCtxReg, ptrOff, X17)
+		} else if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+			f.st64(gcMutatorCtxReg, ptrOff, X17)
+			f.ld64(X17, linMemReg, -int32(abi.GCNativeViewPtrOffset))
+			f.ld32(X16, X17, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
 		} else {
 			f.st64(gcMutatorCtxReg, ptrOff, X17)
 			f.ld64(X17, linMemReg, -int32(abi.GCNativeViewPtrOffset))
@@ -6145,7 +8120,8 @@ func (f *fn) v6StructAllocOneShortcut(typeIndex uint32, argSlot int, argHints []
 	if ptrFree {
 		ptrOff, limOff = int32(v6gc.CtxOffNoPtrAllocPtr), int32(v6gc.CtxOffNoPtrLimit)
 	}
-	f.a.LdpOffset(X10, X16, gcMutatorCtxReg, ptrOff)
+	f.ld64(X10, gcMutatorCtxReg, ptrOff)
+	f.ld64(X16, gcMutatorCtxReg, ptrOff+8)
 	f.a.AddImm64(X17, X10, size)
 	f.cmpRR(X17, X16, true)
 	fallback = append(fallback, f.a.Bcond(condA))
@@ -6228,13 +8204,14 @@ func (f *fn) v6StructAllocOneShortcut(typeIndex uint32, argSlot int, argHints []
 // Such functions can safely hold GC-reference locals in callee-saved GP
 // registers across calls, skip GC frame-root spills/reloads, and unlock
 // br_table branch vectors and loop local leasing.
-func computeV6FuncNoGC(m *wasm.Module, layouts []codegen.GCTypeLayout) []bool {
+func computeV6FuncNoGC(m *wasm.Module, layouts []codegen.GCTypeLayout) ([]bool, []bool) {
 	n := len(m.Code)
 	if n == 0 {
-		return nil
+		return nil, nil
 	}
 	importedFuncs := uint32(m.ImportedFuncCount())
 	canGC := make([]bool, n)
+	mutates := make([]bool, n)
 	edges := make([][]int, n)
 
 	isInlineStructField := func(typeIdx, fieldIdx uint32, isSet bool) bool {
@@ -6258,9 +8235,6 @@ func computeV6FuncNoGC(m *wasm.Module, layouts []codegen.GCTypeLayout) []bool {
 				if off >= 16380 || (sz == 1 && off >= 4096) || (sz == 2 && off >= 8190) {
 					return false
 				}
-				if isSet && v6types.IsTracedRef(sk) {
-					return false
-				}
 				return true
 			}
 			off += sz
@@ -6277,9 +8251,6 @@ func computeV6FuncNoGC(m *wasm.Module, layouts []codegen.GCTypeLayout) []bool {
 		}
 		sk, ok := gcStorageToV6Storage(lay.ElemLayout.Storage)
 		if !ok || sk == v6types.StorageV128 {
-			return false
-		}
-		if isSet && v6types.IsTracedRef(sk) {
 			return false
 		}
 		return true
@@ -6360,13 +8331,21 @@ func computeV6FuncNoGC(m *wasm.Module, layouts []codegen.GCTypeLayout) []bool {
 				}
 			case 0x1C: // select t* (conservative)
 				canGC[i] = true
-			case 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x3F, 0xD0, 0xD2:
+			case 0x20, 0x21, 0x22, 0x23, 0x25, 0x3F, 0xD0, 0xD2:
+				if _, err := r.U32(); err != nil {
+					canGC[i] = true
+				}
+			case 0x24: // global.set
+				mutates[i] = true
 				if _, err := r.U32(); err != nil {
 					canGC[i] = true
 				}
 			case 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F,
 				0x30, 0x31, 0x32, 0x33, 0x34, 0x35,
 				0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E:
+				if op >= 0x36 {
+					mutates[i] = true
+				}
 				align, err := r.U32()
 				if err != nil {
 					canGC[i] = true
@@ -6411,6 +8390,7 @@ func computeV6FuncNoGC(m *wasm.Module, layouts []codegen.GCTypeLayout) []bool {
 						canGC[i] = true
 					}
 				case 5: // struct.set (pointer-free only)
+					mutates[i] = true
 					tidx, err1 := r.U32()
 					fidx, err2 := r.U32()
 					if err1 != nil || err2 != nil || !isInlineStructField(tidx, fidx, true) {
@@ -6422,6 +8402,7 @@ func computeV6FuncNoGC(m *wasm.Module, layouts []codegen.GCTypeLayout) []bool {
 						canGC[i] = true
 					}
 				case 14: // array.set (pointer-free only)
+					mutates[i] = true
 					tidx, err1 := r.U32()
 					if err1 != nil || !isInlineArrayElem(tidx, true) {
 						canGC[i] = true
@@ -6457,26 +8438,38 @@ func computeV6FuncNoGC(m *wasm.Module, layouts []codegen.GCTypeLayout) []bool {
 		}
 	}
 
-	// Fixed-point propagation: if i calls j and canGC[j], then canGC[i].
+	// Fixed-point propagation: if i calls j and canGC[j] (or mutates[j]), propagate to i.
+	for i := 0; i < n; i++ {
+		if canGC[i] {
+			mutates[i] = true
+		}
+	}
 	for changed := true; changed; {
 		changed = false
 		for i := 0; i < n; i++ {
-			if canGC[i] {
+			if canGC[i] && mutates[i] {
 				continue
 			}
 			for _, callee := range edges[i] {
-				if canGC[callee] {
+				if canGC[callee] && !canGC[i] {
 					canGC[i] = true
+					mutates[i] = true
 					changed = true
 					break
+				}
+				if mutates[callee] && !mutates[i] {
+					mutates[i] = true
+					changed = true
 				}
 			}
 		}
 	}
 
 	noGC := make([]bool, n)
+	readOnly := make([]bool, n)
 	for i := 0; i < n; i++ {
 		noGC[i] = !canGC[i]
+		readOnly[i] = !canGC[i] && !mutates[i]
 	}
-	return noGC
+	return noGC, readOnly
 }

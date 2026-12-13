@@ -144,21 +144,37 @@ func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 				return
 			}
 		}
+		// Exported functions are implicitly in C.refs and can be referenced by
+		// `ref.func` in code bodies without an element/global/table declaration.
+		for _, exp := range m.Exports {
+			if exp.Index.Kind == wasm.ExternFunc && int(exp.Index.Index) < nFuncs {
+				refFuncs[exp.Index.Index] = true
+			}
+		}
 	}
 	isTypeLoopFree := func(typeIdx uint32) bool {
 		if imported > 0 || m.ImportedTableCount() > 0 || m.ImportedGlobalCount() > 0 {
 			return false
 		}
 		for _, exp := range m.Exports {
-			if exp.Index.Kind != wasm.ExternFunc {
-				continue
-			}
-			eIdx := int(exp.Index.Index)
-			if eIdx < len(m.FuncTypes) {
-				if eft, ok := m.TypeFunc(m.FuncTypes[eIdx].Index); ok {
-					for _, pt := range eft.Params {
-						if pt.Kind() == wasm.ValRef {
-							return false
+			switch exp.Index.Kind {
+			case wasm.ExternTable:
+				return false
+			case wasm.ExternGlobal:
+				if gIdx := int(exp.Index.Index); gIdx < len(m.Globals) {
+					gt := m.Globals[gIdx].Type
+					if gt.Mutable && gt.Type.Kind() == wasm.ValRef {
+						return false
+					}
+				}
+			case wasm.ExternFunc:
+				eIdx := int(exp.Index.Index)
+				if eIdx < len(m.FuncTypes) {
+					if eft, ok := m.TypeFunc(m.FuncTypes[eIdx].Index); ok {
+						for _, pt := range eft.Params {
+							if pt.Kind() == wasm.ValRef {
+								return false
+							}
 						}
 					}
 				}

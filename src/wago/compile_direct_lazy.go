@@ -435,8 +435,8 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		}
 		narrowFrontendFeatures(&features, requirements.features)
 		boundsMode := effectiveCompileBoundsMode(cfg.boundsChecks, m)
-		skipDirectLazyForGCOpt := buildfeatures.GC != 0 && cfg.gcProfile.IsV6Profile() && cfg.features.IsEnabled(CoreFeatureGC) &&
-			validationAnalysis.Flags()&wasm.ValidatedFuncHasDirectCall != 0 && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH)
+		skipDirectLazyForGCOpt := buildfeatures.GC != 0 && (requirements.features.IsEnabled(CoreFeatureGC) || len(m.Code) <= 64) && cfg.features.IsEnabled(CoreFeatureGC) &&
+			validationAnalysis.Flags()&(wasm.ValidatedFuncHasDirectCall|wasm.ValidatedFuncHasLoop) != 0 && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH)
 		if !skipDirectLazyForGCOpt && isDirectLazyCandidate(cfg, m, &validationAnalysis, requirements.features, features, boundsMode) {
 			if compiled, handled, err := compileDirectLazy(cfg, wasmBytes, m, &validationAnalysis, &requirements, features, workers, boundsMode); handled {
 				return compiled, err

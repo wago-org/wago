@@ -341,6 +341,28 @@ func (s *Store) LeaveNativeCleanBoundary() {
 					s.Ctx.NoPtrAllocPtr = cage.BlockPayloadStart(s.curNurseryNoPtr)
 				}
 			} else {
+				// If a single request spilled across multiple nursery blocks,
+				// promote directly to a contiguous nursery slab sized to fit so
+				// subsequent requests take the O(1) in-place rewind with zero
+				// allocNurserySlow / warmPool churn.
+				if s.nurserySlabChunks == 0 && len(s.nurseryBlocks) > 1 {
+					target := uint32(min(maxNurserySlabChunks, max(2, len(s.nurseryBlocks))))
+					if start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, target); err == nil {
+						s.nurserySlabStart = start
+						s.nurserySlabEnd = end
+						s.nurserySlabChunk = chunk
+						s.nurserySlabChunks = target
+					}
+				}
+				if s.nurseryNoPtrSlabChunks == 0 && len(s.nurseryNoPtrBlocks) > 1 {
+					target := uint32(min(maxNurserySlabChunks, max(2, len(s.nurseryNoPtrBlocks))))
+					if start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, target); err == nil {
+						s.nurseryNoPtrSlabStart = start
+						s.nurseryNoPtrSlabEnd = end
+						s.nurseryNoPtrSlabChunk = chunk
+						s.nurseryNoPtrSlabChunks = target
+					}
+				}
 				s.resetNurseryLocked()
 			}
 			s.verifyIfEnabled("after LeaveNativeCleanBoundary")
@@ -612,7 +634,37 @@ func (s *Store) WriteGlobalRef(globalSlot *types.WasmRef, newVal types.WasmRef) 
 
 // --- Warm Pool & Decay ---
 
+func (s *Store) setBarrierHasTenured() {
+	if atomic.LoadUint32(&s.Ctx.BarrierFlags)&1 != 0 {
+		return
+	}
+	for {
+		old := atomic.LoadUint32(&s.Ctx.BarrierFlags)
+		if old&1 != 0 || atomic.CompareAndSwapUint32(&s.Ctx.BarrierFlags, old, old|1) {
+			return
+		}
+	}
+}
+
+func (s *Store) setBarrierMarkActive(active bool) {
+	for {
+		old := atomic.LoadUint32(&s.Ctx.BarrierFlags)
+		var next uint32
+		if active {
+			next = old | 2
+		} else {
+			next = old &^ 2
+		}
+		if old == next || atomic.CompareAndSwapUint32(&s.Ctx.BarrierFlags, old, next) {
+			return
+		}
+	}
+}
+
 func (s *Store) allocBlockFromWarmOrCage(allocCycle uint64, kind cage.ChunkKind) (*cage.BlockHeader, error) {
+	if kind != cage.ChunkNursery {
+		s.setBarrierHasTenured()
+	}
 	if n := len(s.warmPool); n > 0 {
 		hdr := s.warmPool[n-1]
 		s.warmPool = s.warmPool[:n-1]
@@ -997,6 +1049,7 @@ func (s *Store) allocLOSObject(desc *types.TypeDesc, size, arrayLen uint32) (typ
 		return types.NullRef, err
 	}
 	s.losList = append(s.losList, hdr)
+	s.setBarrierHasTenured()
 	addr := cage.LOSObjectAddr(hdr)
 	// Cage.AllocLOS already zeroed [hdr, hdr+LOSObjectOffset+size); write
 	// the immutable 4-byte header (and array length) directly without re-zeroing.

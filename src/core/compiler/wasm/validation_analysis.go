@@ -91,6 +91,14 @@ func (a *ValidatedModuleAnalysis) FuncCount() int { return len(a.funcs) }
 // in place by semantics-preserving passes.
 func (a *ValidatedModuleAnalysis) RebindForOptimizedCodeInPlace(optM *Module) {
 	a.module = optM
+	if len(optM.Code) > len(a.funcs) {
+		for i := len(a.funcs); i < len(optM.Code); i++ {
+			a.funcs = append(a.funcs, ValidatedFuncFacts{
+				BodyBytes: uint32(len(optM.Code[i].BodyBytes)),
+				Flags:     ValidatedFuncHasLoop,
+			})
+		}
+	}
 	if len(a.funcs) == len(optM.Code) {
 		for i := range a.funcs {
 			a.funcs[i].BodyBytes = uint32(len(optM.Code[i].BodyBytes))

@@ -23,6 +23,7 @@ import (
 const (
 	gcStructReserveDeadNative  uint32 = 40
 	gcStructReserveDeadBatch   uint32 = 42
+	gcSATBFlush                uint32 = 43
 	gcArrayReserveDeadBatch    uint32 = 43
 	gcStructDispatchBit        uint32 = 1 << 30
 	gcStructAllocDefault       uint32 = 1
@@ -39,6 +40,7 @@ const (
 	gcStructFinalCastGet       uint32 = 12
 	gcStructFinalCastArrayLen  uint32 = 13
 	gcFuncRefTest              uint32 = 14
+	gcStructReserveDead        uint32 = 15
 	gcArrayAllocDefault        uint32 = 16
 	gcArrayGet                 uint32 = 17
 	gcArrayGetS                uint32 = 18
@@ -229,10 +231,11 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 		return f.callGCStructHelper(gcStructRefCast, []wasm.ValType{anyref, wasm.I64, wasm.I32, wasm.I32}, []wasm.ValType{anyref})
 	}
 	if sub == 26 || sub == 27 {
-		if f.gcDisableLegacyHandleCast && (sub == 27 || f.moduleHasOnlyLocalFuncRefs()) {
+		if f.gcDisableLegacyHandleCast && sub == 27 {
 			// Hard Invariant 2: unified 32-bit WasmRef encoding across any/extern/exn.
-			// extern.convert_any (and any.convert_extern in closed-world modules where
-			// no 64-bit host externref can enter) emits 0 instructions!
+			// extern.convert_any emits 0 instructions; any.convert_extern uses the
+			// 2-instruction v6AnyConvertExternPreFlushShortcut so 64-bit host/const-expr
+			// externref handles still fall back to the Go helper safely.
 			if top := f.s.back(); top != nil && top.elemKind() == ekValue && f.tracksGCFrameRoots() {
 				top.st.setGCRoot(true)
 			}
@@ -375,6 +378,9 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 				f.v6StructBaseLocal = 0
 				f.v6StructBaseStackID = nilNodeID
 			}
+			if f.v6StructBase2Local == fusedSetLocal+1 {
+				f.v6StructBase2Local = 0
+			}
 			f.v6ProvenTypeLocal = int32(fusedSetLocal + 1)
 			f.v6ProvenTypeHeap = int64(typeIndex)
 			f.v6ProvenTypeNullable = false
@@ -468,6 +474,9 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 				}
 				if f.v6StructBaseLocal == fusedGetLocal+1 {
 					f.v6StructBaseLocal = 0
+				}
+				if f.v6StructBase2Local == fusedGetLocal+1 {
+					f.v6StructBase2Local = 0
 				}
 				if fusedGetTee {
 					st := storage{kind: stLocalReg, reg: fusedGetReg, typ: mtOf(resultType), aux: uint32(fusedGetLocal)}
@@ -695,6 +704,9 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 				}
 				if f.v6StructBaseLocal == fusedArrLocal+1 {
 					f.v6StructBaseLocal = 0
+				}
+				if f.v6StructBase2Local == fusedArrLocal+1 {
+					f.v6StructBase2Local = 0
 				}
 				if fusedArrTee {
 					st := storage{kind: stLocalReg, reg: fusedArrReg, typ: mtOf(resultType), aux: uint32(fusedArrLocal)}
