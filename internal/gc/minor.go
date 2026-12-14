@@ -44,6 +44,11 @@ func (s *Store) ResetEpoch() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cfg.Mode == ModeBumpOnly {
+		if s.canFastResetEpochLocked() {
+			s.Stats.EpochResetsFast++
+			s.resetBumpLocked()
+			s.verifyIfEnabled("after ResetEpoch bump fast path")
+		}
 		return
 	}
 	if s.cfg.Mode == ModeSluice || s.cfg.Mode == ModeDredge {
@@ -63,7 +68,22 @@ func (s *Store) canFastResetEpochLocked() bool {
 	if s.Ctx.DirtyGlobals != 0 || s.RootTable.NurseryRootCount != 0 {
 		return false
 	}
+	if s.Ctx.BarrierFlags == 0 {
+		return true
+	}
 	c := s.Engine.Cage
+	if s.cfg.Mode == ModeBumpOnly {
+		for _, sl := range s.bumpPinnedPtrSlabs {
+			if hasAnyMinorDirtyCard(c.RangeCards(sl.pinnedStart, sl.pinnedEnd)) {
+				return false
+			}
+		}
+		if s.nurserySlabChunks > 0 && s.bumpFloor > s.nurserySlabStart {
+			if hasAnyMinorDirtyCard(c.RangeCards(s.nurserySlabStart, s.bumpFloor)) {
+				return false
+			}
+		}
+	}
 	// Check LOS extents first (usually few, e.g. large root/table arrays) so
 	// dirty persistent roots fail fast without scanning all tenured blocks.
 	for _, los := range s.losList {

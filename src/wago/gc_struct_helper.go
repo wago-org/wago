@@ -139,7 +139,11 @@ func (in *Instance) dispatchGCStructHelperLocked(helper uint32, args, results []
 		if cursor != len(args)-1 {
 			panic(gcHelperFailuref("gc struct type %d initializer uses %d slots, args = %d", typeID, cursor, len(args)))
 		}
-		ref, err := in.gc.NewStructWordsPrevalidatedWithRootScratch(in.requireGCDomainType(typeID), args[:len(args)-1], frameRoots, state.structInitializerScratch())
+		var initScratch *gc.InitializerWordRootScratch
+		if state != nil {
+			initScratch = state.structInitializerScratch()
+		}
+		ref, err := in.gc.NewStructWordsPrevalidatedWithRootScratch(in.requireGCDomainType(typeID), args[:len(args)-1], frameRoots, initScratch)
 		if err != nil {
 			panic(gcHelperFailure(err))
 		}

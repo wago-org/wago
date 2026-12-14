@@ -74,8 +74,43 @@ func (s *Store) VerifyHeap(phase string) {
 		switch kind {
 		case cage.ChunkNursery, cage.ChunkTenured, cage.ChunkTenuredNoPtr:
 			if kind == cage.ChunkNursery {
+				if phase == "after minorGC" || phase == "after Final Pause" || phase == "after ResetEpoch fast path" || (phase == "after LeaveNativeCleanBoundary" && s.cfg.Mode != ModeBumpOnly) {
+					panic(fmt.Sprintf("gcverify [%s]: dangling nursery ref %#x (chunk %d) survived empty-nursery phase (%s)", phase, ref, chunkIdx, context))
+				}
 				inSlab := (s.nurserySlabChunks > 0 && chunkIdx >= s.nurserySlabChunk && chunkIdx < s.nurserySlabChunk+s.nurserySlabChunks) ||
 					(s.nurseryNoPtrSlabChunks > 0 && chunkIdx >= s.nurseryNoPtrSlabChunk && chunkIdx < s.nurseryNoPtrSlabChunk+s.nurseryNoPtrSlabChunks)
+				if !inSlab {
+					for _, sl := range s.bumpSlabs {
+						if chunkIdx >= sl.chunk && chunkIdx < sl.chunk+sl.chunks {
+							inSlab = true
+							break
+						}
+					}
+				}
+				if !inSlab {
+					for _, sl := range s.bumpNoPtrSlabs {
+						if chunkIdx >= sl.chunk && chunkIdx < sl.chunk+sl.chunks {
+							inSlab = true
+							break
+						}
+					}
+				}
+				if !inSlab {
+					for _, sl := range s.bumpPinnedPtrSlabs {
+						if chunkIdx >= sl.chunk && chunkIdx < sl.chunk+sl.chunks {
+							inSlab = true
+							break
+						}
+					}
+				}
+				if !inSlab {
+					for _, sl := range s.bumpPinnedNoPtrSlabs {
+						if chunkIdx >= sl.chunk && chunkIdx < sl.chunk+sl.chunks {
+							inSlab = true
+							break
+						}
+					}
+				}
 				if inSlab {
 					if (addr & (cage.GranuleSize - 1)) != 0 {
 						panic(fmt.Sprintf("gcverify [%s]: ref %#x has misaligned offset in nursery slab chunk %d (%s)", phase, ref, chunkIdx, context))

@@ -781,6 +781,13 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			}
 		}()
 	}
+	// Pretenure all instantiation-time constant-expression allocations (globals,
+	// tables, passive element segments; Section 3.6) so startup objects live in
+	// tenured space and never dirty the nursery before the first invocation.
+	if collector != nil {
+		collector.SetPretenureAlloc(true)
+		defer collector.SetPretenureAlloc(false)
+	}
 	var eng *runtime.Engine
 	if functionCodeForImage {
 		stackBytes := opts.nativeStackBytes
@@ -2325,6 +2332,9 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		}
 	}
 	if target != nil {
+		if collector != nil {
+			collector.SetPretenureAlloc(false)
+		}
 		if initErr != nil {
 			target.jm, target.memory, target.ar, target.eng, target.base = nil, nil, nil, nil, 0
 			return nil, initErr
@@ -2349,6 +2359,9 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				target.jm, target.memory, target.ar, target.eng, target.base = nil, nil, nil, nil, 0
 				return nil, wrapContextError("start function trapped", startErr)
 			}
+		}
+		if in.gc != nil && !collectorShared {
+			in.gc.CheckpointBumpInit()
 		}
 		b.success = true
 		return in, nil
@@ -2452,6 +2465,9 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			return nil, err
 		}
 		externConstruction.close()
+	}
+	if collector != nil {
+		collector.SetPretenureAlloc(false)
 	}
 	if finishGCDomainConstruction != nil {
 		finishGCDomainConstruction()
@@ -2580,6 +2596,9 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 					if startErr != nil {
 						return nil, fmt.Errorf("start function %q: %w", displayKey, startErr)
 					}
+					if in.gc != nil && !collectorShared {
+						in.gc.CheckpointBumpInit()
+					}
 					b.success = true
 					return in, nil
 				}
@@ -2644,6 +2663,9 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		}
 	}
 
+	if in.gc != nil && !collectorShared {
+		in.gc.CheckpointBumpInit()
+	}
 	b.success = true
 	return in, nil
 }

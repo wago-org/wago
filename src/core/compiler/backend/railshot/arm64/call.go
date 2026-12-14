@@ -3258,6 +3258,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 	}
 
 	if f.tryEmitV6CallRefPIC(typeIdx, ft, canon) {
+		f.consumeGCFrameCallsite()
 		return nil
 	}
 	f.materializePendingTraps()

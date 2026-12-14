@@ -269,6 +269,22 @@ func (c *Collector) v6MarkDirtyIfNursery(child Ref) {
 	}
 }
 
+// SetPretenureAlloc toggles instantiation-time pretenured allocation (Section 3.6).
+func (c *Collector) SetPretenureAlloc(enabled bool) {
+	if c == nil || c.v6 == nil {
+		return
+	}
+	c.v6.store.SetPretenureAlloc(enabled)
+}
+
+// CheckpointBumpInit pins instantiation-time bump-arena allocations (e.g. from (start)).
+func (c *Collector) CheckpointBumpInit() {
+	if c == nil || c.v6 == nil {
+		return
+	}
+	c.v6.store.CheckpointBumpInit()
+}
+
 // ResetEpoch invokes the v6 Store's opt-in request-boundary ResetEpoch()
 // (Section 5.2). On legacy profiles this is a no-op.
 func (c *Collector) ResetEpoch() {
@@ -394,6 +410,9 @@ func (c *Collector) v6Stats() Stats {
 }
 
 func (c *Collector) v6BeginRoots(roots RootSet, tempRefs []Ref) (prevRoots RootSet, prevTemps []Ref, alreadyHeld bool) {
+	if c.v6.store.Mode() == v6gc.ModeBumpOnly {
+		return nil, nil, true
+	}
 	alreadyHeld = c.v6.store.IsNativeHeld()
 	// Install activeRoots/activeTempRefs under rootsMu BEFORE EnterRunning() so
 	// any concurrent DREDGE handshake running while EnterRunning() waits still
@@ -412,6 +431,9 @@ func (c *Collector) v6BeginRoots(roots RootSet, tempRefs []Ref) (prevRoots RootS
 }
 
 func (c *Collector) v6EndRoots(prevRoots RootSet, prevTemps []Ref, alreadyHeld bool) {
+	if c.v6.store.Mode() == v6gc.ModeBumpOnly {
+		return
+	}
 	c.v6.rootsMu.Lock()
 	c.v6.activeRoots = prevRoots
 	c.v6.activeTempRefs = prevTemps
@@ -642,7 +664,13 @@ func (c *Collector) v6NewArray(typeID TypeID, length uint32, initVal *Value, fix
 
 	v6ID := c.v6.typeMap[typeID]
 	prevR, prevT, held := c.v6BeginRoots(roots, tempRefs)
-	outRef, allocErr := c.v6.store.AllocArray(v6ID, length)
+	var outRef v6types.WasmRef
+	var allocErr error
+	if length > 0 && (initVal != nil || (fixed != nil && len(fixed) == int(length))) {
+		outRef, allocErr = c.v6.store.AllocArrayRaw(v6ID, length)
+	} else {
+		outRef, allocErr = c.v6.store.AllocArray(v6ID, length)
+	}
 	if allocErr == nil {
 		c.v6.allocCount++
 		v6Desc := c.v6.engine.Registry.Lookup(v6ID)
@@ -650,11 +678,20 @@ func (c *Collector) v6NewArray(typeID TypeID, length uint32, initVal *Value, fix
 		if initVal != nil && length > 0 {
 			iv := *initVal
 			if isCollectorRefKind(d.Elem) {
-				iv.Ref = tempRefs[0]
-				if err := c.v6.store.ArrayFillRef(outRef, 0, v6types.WasmRef(iv.Ref), length); err != nil {
-					allocErr = err
-				} else if v6Desc.ObjectSize(length) > cage.MaxSmallObject && v6types.IsHeapRef(v6types.WasmRef(iv.Ref)) {
-					c.v6.store.MarkLOSInitializedCards(outRef, v6types.ArrayPayloadOffset, v6types.ArrayPayloadOffset+uintptr(length)*4)
+				wr := v6types.WasmRef(tempRefs[0])
+				base := addr + v6types.ArrayPayloadOffset
+				slots := unsafe.Slice((*v6types.WasmRef)(cage.Ptr(base)), length)
+				for i := range slots {
+					slots[i] = wr
+				}
+				if c.v6.store.Ctx.BarrierFlags != 0 && v6types.IsHeapRef(wr) && !c.v6.store.IsNurseryRef(outRef) {
+					if !c.v6.store.PretenureAlloc() || c.v6.store.CycleActive() || c.v6.store.IsNurseryRef(wr) {
+						if v6Desc.ObjectSize(length) > cage.MaxSmallObject {
+							c.v6.store.MarkLOSInitializedCards(outRef, v6types.ArrayPayloadOffset, v6types.ArrayPayloadOffset+uintptr(length)*4)
+						} else {
+							c.v6.store.MarkRangeCards(base, base+uintptr(length)*4)
+						}
+					}
 				}
 			} else if d.Elem == StorageV128 {
 				for i := uint32(0); i < length; i++ {
@@ -667,12 +704,33 @@ func (c *Collector) v6NewArray(typeID TypeID, length uint32, initVal *Value, fix
 			}
 		} else if fixed != nil && length > 0 {
 			if isCollectorRefKind(d.Elem) {
+				base := addr + v6types.ArrayPayloadOffset
+				slots := unsafe.Slice((*v6types.WasmRef)(cage.Ptr(base)), length)
+				hasHeapRef := false
 				for i := uint32(0); i < length; i++ {
-					slotAddr := addr + v6types.ArrayPayloadOffset + uintptr(i)*4
-					c.v6.store.WriteRefSlot(slotAddr, v6types.WasmRef(tempRefs[i]))
+					wr := v6types.WasmRef(tempRefs[i])
+					slots[i] = wr
+					if v6types.IsHeapRef(wr) {
+						hasHeapRef = true
+					}
 				}
-				if v6Desc.ObjectSize(length) > cage.MaxSmallObject {
-					c.v6.store.MarkLOSInitializedCards(outRef, v6types.ArrayPayloadOffset, v6types.ArrayPayloadOffset+uintptr(length)*4)
+				if c.v6.store.Ctx.BarrierFlags != 0 && hasHeapRef && !c.v6.store.IsNurseryRef(outRef) {
+					needCards := !c.v6.store.PretenureAlloc() || c.v6.store.CycleActive()
+					if !needCards {
+						for _, tr := range tempRefs[:length] {
+							if c.v6.store.IsNurseryRef(v6types.WasmRef(tr)) {
+								needCards = true
+								break
+							}
+						}
+					}
+					if needCards {
+						if v6Desc.ObjectSize(length) > cage.MaxSmallObject {
+							c.v6.store.MarkLOSInitializedCards(outRef, v6types.ArrayPayloadOffset, v6types.ArrayPayloadOffset+uintptr(length)*4)
+						} else {
+							c.v6.store.MarkRangeCards(base, base+uintptr(length)*4)
+						}
+					}
 				}
 			} else {
 				for i := uint32(0); i < length; i++ {
@@ -1005,7 +1063,13 @@ func (c *Collector) v6NewArrayDataWithRoots(typeID TypeID, length uint32, data [
 	}
 	v6ID := c.v6.typeMap[typeID]
 	prevR, prevT, held := c.v6BeginRoots(roots, nil)
-	outRef, allocErr := c.v6.store.AllocArray(v6ID, length)
+	var outRef v6types.WasmRef
+	var allocErr error
+	if byteLen > 0 {
+		outRef, allocErr = c.v6.store.AllocArrayRaw(v6ID, length)
+	} else {
+		outRef, allocErr = c.v6.store.AllocArray(v6ID, length)
+	}
 	if allocErr == nil {
 		c.v6.allocCount++
 		if byteLen > 0 {
@@ -1028,6 +1092,71 @@ func (c *Collector) v6NewStructWords(typeID TypeID, words []uint64, roots RootSe
 	d := &c.types[typeID]
 	if d.Kind != KindStruct {
 		return Null(), errors.New("gc: type is not struct")
+	}
+
+	// Fast single-pass path for ModeBumpOnly (no moving GC, no SATB/card barriers
+	// needed on brand-new bump objects, no payload pre-zeroing).
+	if c.v6.store.Mode() == v6gc.ModeBumpOnly && !c.v6.store.PretenureAlloc() {
+		cursor := 0
+		for _, f := range d.Fields {
+			switch f.Kind {
+			case StorageV128:
+				if cursor+2 > len(words) {
+					return Null(), errors.New("gc: insufficient struct words for v128")
+				}
+				cursor += 2
+			case StorageRef:
+				if cursor >= len(words) {
+					return Null(), errors.New("gc: insufficient struct words")
+				}
+				if Ref(uint32(words[cursor])).IsNull() {
+					return Null(), errors.New("gc: cannot store null in non-null ref slot")
+				}
+				cursor++
+			default:
+				if cursor >= len(words) {
+					return Null(), errors.New("gc: insufficient struct words")
+				}
+				cursor++
+			}
+		}
+		v6ID := c.v6.typeMap[typeID]
+		outRef, allocErr := c.v6.store.AllocStructRaw(v6ID)
+		if allocErr != nil {
+			return Null(), allocErr
+		}
+		c.v6.allocCount++
+		addr := c.v6.engine.Cage.RefToAddr(outRef)
+		v6Desc := c.v6.engine.Registry.Lookup(v6ID)
+		wCursor := 0
+		for i, f := range d.Fields {
+			slotAddr := addr + uintptr(v6Desc.Fields[i].Offset)
+			switch f.Kind {
+			case StorageI8:
+				*(*byte)(cage.Ptr(slotAddr)) = byte(words[wCursor])
+				wCursor++
+			case StorageI16:
+				*(*uint16)(cage.Ptr(slotAddr)) = uint16(words[wCursor])
+				wCursor++
+			case StorageI32, StorageF32:
+				*(*uint32)(cage.Ptr(slotAddr)) = uint32(words[wCursor])
+				wCursor++
+			case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
+				*(*uint64)(cage.Ptr(slotAddr)) = words[wCursor]
+				wCursor++
+			case StorageV128:
+				*(*uint64)(cage.Ptr(slotAddr)) = words[wCursor]
+				*(*uint64)(cage.Ptr(slotAddr + 8)) = words[wCursor+1]
+				wCursor += 2
+			case StorageRef, StorageRefNull:
+				*(*v6types.WasmRef)(cage.Ptr(slotAddr)) = v6types.WasmRef(uint32(words[wCursor]))
+				wCursor++
+			}
+		}
+		if v6Desc.Size > cage.MaxSmallObject && !v6Desc.IsPointerFree() {
+			c.v6.store.MarkLOSInitializedCards(outRef, v6types.ObjectHeaderSize, uintptr(v6Desc.Size))
+		}
+		return Ref(outRef), nil
 	}
 
 	// Collect any traced ref arguments directly into c.v6.tempRefBuf (zero Go

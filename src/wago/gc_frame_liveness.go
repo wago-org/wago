@@ -1023,7 +1023,15 @@ func gcFrameFastCountConservativeSites(body []byte) (allocationN, callN int, ok 
 		i++
 		var stepOK bool
 		switch op {
-		case 0x02, 0x03, 0x04, 0x0C, 0x0D, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x3F, 0x40, 0x41, 0x42, 0xD0, 0xD2, 0xD5, 0xD6:
+		case 0x02, 0x03, 0x04: // block, loop, if: blocktype may be 0x63/0x64 <heaptype>
+			if i, stepOK = fastSkipBlockType(body, i); !stepOK {
+				return 0, 0, false
+			}
+		case 0xD0: // ref.null <heaptype>
+			if i, stepOK = fastSkipHeapType(body, i); !stepOK {
+				return 0, 0, false
+			}
+		case 0x0C, 0x0D, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x3F, 0x40, 0x41, 0x42, 0xD2, 0xD5, 0xD6:
 			if i, stepOK = fastSkipLEB(body, i); !stepOK {
 				return 0, 0, false
 			}
@@ -1087,8 +1095,12 @@ func gcFrameFastCountConservativeSites(body []byte) (allocationN, callN int, ok 
 				if i, stepOK = fastSkipLEB(body, i); !stepOK {
 					return 0, 0, false
 				}
-			case 11, 12, 13, 14, 18, 20, 21, 22, 23: // array.get*, array.set, array.fill, ref.test*, ref.cast*
+			case 11, 12, 13, 14, 18: // array.get*, array.set, array.fill
 				if i, stepOK = fastSkipLEB(body, i); !stepOK {
+					return 0, 0, false
+				}
+			case 20, 21, 22, 23: // ref.test*, ref.cast* <heaptype>
+				if i, stepOK = fastSkipHeapType(body, i); !stepOK {
 					return 0, 0, false
 				}
 			case 15, 26, 27, 28, 29, 30: // array.len, extern/any convert, i31

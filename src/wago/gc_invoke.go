@@ -340,6 +340,18 @@ func fastSkipHeapType(body []byte, pos int) (int, bool) {
 	return fastSkipLEB(body, pos)
 }
 
+// fastSkipBlockType skips an encoded Wasm blocktype immediate, including
+// typed-reference result types (0x63/0x64 <heaptype>).
+func fastSkipBlockType(body []byte, pos int) (int, bool) {
+	if pos >= len(body) {
+		return pos, false
+	}
+	if body[pos] == 0x63 || body[pos] == 0x64 {
+		return fastSkipHeapType(body, pos+1)
+	}
+	return fastSkipLEB(body, pos)
+}
+
 func wasmBodyIsLoopCallFree(body []byte) bool {
 	if len(body) == 0 || len(body) > 512 {
 		return false
@@ -358,7 +370,11 @@ func wasmBodyIsLoopCallFree(body []byte) bool {
 			0x40,             // memory.grow
 			0xFC, 0xFD, 0xFE: // misc/simd/threads
 			return false
-		case 0x02, 0x04, 0x0C, 0x0D, 0x20, 0x21, 0x22, 0x23, 0x24, 0x3F, 0x41, 0x42, 0xD2:
+		case 0x02, 0x04:
+			if i, ok = fastSkipBlockType(body, i); !ok {
+				return false
+			}
+		case 0x0C, 0x0D, 0x20, 0x21, 0x22, 0x23, 0x24, 0x3F, 0x41, 0x42, 0xD2:
 			if i, ok = fastSkipLEB(body, i); !ok {
 				return false
 			}
@@ -657,7 +673,7 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 			}
 			winImm = lbl
 		case 0x03: // loop
-			if i, ok = fastSkipLEB(body, i); !ok {
+			if i, ok = fastSkipBlockType(body, i); !ok {
 				return 0
 			}
 			loopCount++
@@ -683,7 +699,7 @@ func wasmBodyLeafKind(body []byte, imported uint32, hasGCTable bool, isLoopFree 
 				tooDeep = true
 			}
 		case 0x02, 0x04: // block / if
-			if i, ok = fastSkipLEB(body, i); !ok {
+			if i, ok = fastSkipBlockType(body, i); !ok {
 				return 0
 			}
 			if op == 0x04 && nLoops > 0 && loops[nLoops-1].relDepth == 1 {

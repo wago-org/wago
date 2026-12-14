@@ -810,6 +810,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	}
 
 	if f.tryEmitV6CallIndirectPIC(typeIdx, tableIdx, ft, canon) {
+		f.consumeGCFrameCallsite()
 		return nil
 	}
 

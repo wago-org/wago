@@ -457,7 +457,7 @@ func (in *Instance) dispatchGCArrayHelperLocked(helper uint32, args, results []u
 		}
 		var ref gc.Ref
 		var err error
-		if goruntime.GOARCH == "amd64" {
+		if goruntime.GOARCH == "amd64" || in.gc.V6Store() != nil {
 			ref, err = in.gc.NewArrayDataWithRoots(in.requireGCDomainType(typeID), length, data[:segmentLen], source, frameRoots)
 		} else {
 			ref, err = in.gc.NewArrayDefaultWithRoots(in.requireGCDomainType(typeID), length, frameRoots)
@@ -481,7 +481,11 @@ func (in *Instance) dispatchGCArrayHelperLocked(helper uint32, args, results []u
 		}
 		length := uint32(args[valueSlots])
 		value := in.gcArrayStoredValue(typeID, args[:valueSlots])
-		ref, err := in.gc.NewArrayWithRootScratch(in.requireGCDomainType(typeID), length, value, frameRoots, state.arrayInitializerScratch())
+		var initScratch *gc.ArrayInitializerRootScratch
+		if state != nil {
+			initScratch = state.arrayInitializerScratch()
+		}
+		ref, err := in.gc.NewArrayWithRootScratch(in.requireGCDomainType(typeID), length, value, frameRoots, initScratch)
 		if err != nil {
 			in.gcPanicArrayError(err)
 		}

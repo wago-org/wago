@@ -324,6 +324,17 @@ func (c *Cage) ExtentCards(startIdx, numChunks uint32) []byte {
 	return unsafe.Slice((*byte)(Ptr(ptr)), int(numChunks)*CardsPerChunk)
 }
 
+// RangeCards returns the card bytes covering [startAddr, endAddr) where both
+// addresses lie within committed chunks.
+func (c *Cage) RangeCards(startAddr, endAddr uintptr) []byte {
+	if endAddr <= startAddr {
+		return nil
+	}
+	first := c.CardAddr(startAddr)
+	last := c.CardAddr(endAddr - 1)
+	return unsafe.Slice((*byte)(Ptr(first)), int(last-first+1))
+}
+
 // LoadChunkEntry performs an acquire load of chunkMap[idx].
 func (c *Cage) LoadChunkEntry(idx uint32) uint64 {
 	return c.chunkMap[idx].Load()

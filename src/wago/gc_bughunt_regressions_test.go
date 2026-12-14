@@ -508,4 +508,203 @@ func TestGCBugHuntRegressions(t *testing.T) {
 			})
 		}
 	})
+
+	// 11. Fast BUMP: const-expr pretenuring + (start) checkpointing + pinned
+	// mutation escape guard + large inline bump arrays.
+	t.Run("BumpInitConstExprAndStartCheckpoint", func(t *testing.T) {
+		// Types:
+		//   0: (struct (field (mut i32)) (field (mut (ref null 0))))
+		//   1: (array (mut i32))
+		//   2: (func) -> ()                     [start]
+		//   3: (func (param i32) (result i32))  [work: allocates garbage + 16 KiB array, reads globals]
+		//   4: (func (param i32) (result i32))  [escape: mutates global1.field1 = struct.new 0 (arg, null)]
+		//   5: (func (result i32))              [check: reads global1.field1.field0]
+		typeSec := bhSec(1,
+			6,
+			0x5f, 2, 0x7f, 1, 0x63, 0, 1, // type 0: struct (mut i32, mut (ref null 0))
+			0x5e, 0x7f, 1, // type 1: array (mut i32)
+			0x60, 0, 0, // type 2: () -> ()
+			0x60, 1, 0x7f, 1, 0x7f, // type 3: (i32) -> i32
+			0x60, 1, 0x7f, 1, 0x7f, // type 4: (i32) -> i32
+			0x60, 0, 1, 0x7f, // type 5: () -> i32
+		)
+		funcSec := bhSec(3, 4, 2, 3, 4, 5)
+		// Global 0: immutable const-expr (ref 1) = array.new_fixed 1 0
+		// Global 1: mutable (ref null 0) = ref.null 0 (initialized by start func 0)
+		globalSec := bhSec(6,
+			2,
+			0x64, 1, 0, 0xfb, 0x08, 1, 0, 0x0b, // global 0: const (ref 1) array.new_fixed 1 0
+			0x63, 0, 1, 0xd0, 0, 0x0b, // global 1: mut (ref null 0) ref.null 0
+		)
+		expSec := bhSec(7,
+			3,
+			4, 'w', 'o', 'r', 'k', 0x00, 1,
+			6, 'e', 's', 'c', 'a', 'p', 'e', 0x00, 2,
+			5, 'c', 'h', 'e', 'c', 'k', 0x00, 3,
+		)
+		startSec := bhSec(8, 0)
+
+		// func 0 (start): global.set 1 (struct.new 0 (i32.const 42) (ref.null 0))
+		startBody := []byte{
+			0x41, 42, 0xd0, 0, 0xfb, 0x00, 0,
+			0x24, 1,
+		}
+		// func 1 (work): allocate 4096-elem i32 array (16 KiB) + n structs, return arr[0] + global0.len + global1.0
+		workBody := []byte{
+			0x41, 7, 0x41, 0x80, 0x20, 0xfb, 0x06, 1, 0x21, 1, // arr = array.new 1 (7, 4096)
+			0x03, 0x40, // loop
+			0x20, 2, 0x20, 0, 0x48, // i < n
+			0x04, 0x40,
+			0x20, 2, 0xd0, 0, 0xfb, 0x00, 0, 0x1a, // drop (struct.new 0 (i, null))
+			0x20, 2, 0x41, 1, 0x6a, 0x21, 2, // i++
+			0x0c, 1,
+			0x0b,
+			0x0b,
+			0x20, 1, 0x41, 0, 0xfb, 0x0b, 1, // arr[0] (= 7)
+			0x23, 0, 0xfb, 0x0f, // array.len global0 (= 0)
+			0x6a,
+			0x23, 1, 0xd4, 0xfb, 0x02, 0, 0, // global1.0 (= 42)
+			0x6a,
+		}
+		// func 2 (escape): global1.1 = struct.new 0 (arg, null); return arg
+		escapeBody := []byte{
+			0x23, 1, 0xd4,
+			0x20, 0, 0xd0, 0, 0xfb, 0x00, 0,
+			0xfb, 0x05, 0, 1, // struct.set 0 1
+			0x20, 0,
+		}
+		// func 3 (check): return global1.1.0
+		checkBody := []byte{
+			0x23, 1, 0xd4,
+			0xfb, 0x02, 0, 1, // field 1
+			0xd4,
+			0xfb, 0x02, 0, 0, // field 0
+		}
+		var codePayload []byte
+		codePayload = append(codePayload, 4)
+		codePayload = append(codePayload, bhFuncBody([]byte{0}, startBody)...)
+		codePayload = append(codePayload, bhFuncBody([]byte{2, 1, 0x63, 1, 1, 0x7f}, workBody)...)
+		codePayload = append(codePayload, bhFuncBody([]byte{0}, escapeBody)...)
+		codePayload = append(codePayload, bhFuncBody([]byte{0}, checkBody)...)
+		codeSec := bhSec(10, codePayload...)
+		mod := bhMod(typeSec, funcSec, globalSec, expSec, startSec, codeSec)
+
+		cfg := NewRuntimeConfig().WithFeatures(gcFeats)
+		c, err := Compile(cfg, mod)
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		defer c.Close()
+		inst, err := Instantiate(c, InstantiateOptions{
+			GC: GCConfig{Profile: GCProfileBump},
+		})
+		if err != nil {
+			t.Fatalf("instantiate: %v", err)
+		}
+		defer inst.Close()
+
+		st := inst.gc.V6Store()
+		// 1. Run 40 clean work iterations: CheckpointBumpInit should allow O(1)
+		// rewinds with flat committed chunks and intact global1.
+		for iter := 0; iter < 40; iter++ {
+			res, err := inst.Invoke("work", 6000)
+			if err != nil {
+				t.Fatalf("work iter %d: %v", iter, err)
+			}
+			if got := int32(res[0]); got != 49 {
+				t.Fatalf("work iter %d: got %d, want 49", iter, got)
+			}
+		}
+		if st.Stats.EpochResetsFast < 39 {
+			t.Fatalf("expected >= 39 fast bump resets after CheckpointBumpInit (iter 0 populates invoke cache), got %d", st.Stats.EpochResetsFast)
+		}
+		resetsBeforeSteady := st.Stats.EpochResetsFast
+		chunksClean := st.Engine.Cage.CommittedChunks()
+		for iter := 0; iter < 40; iter++ {
+			res, err := inst.Invoke("work", 6000)
+			if err != nil || int32(res[0]) != 49 {
+				t.Fatalf("work steady iter %d: res=%v err=%v", iter, res, err)
+			}
+		}
+		if got := st.Stats.EpochResetsFast - resetsBeforeSteady; got != 40 {
+			t.Fatalf("expected 40 fast bump resets across 40 steady iterations, got %d", got)
+		}
+		if got := st.Engine.Cage.CommittedChunks(); got != chunksClean {
+			t.Fatalf("expected flat committed chunks on steady clean bump loop: got %d, want %d", got, chunksClean)
+		}
+
+		// 2. Escape a fresh struct into global1.field1 (pinned by CheckpointBumpInit).
+		if res, err := inst.Invoke("escape", 98765); err != nil || int32(res[0]) != 98765 {
+			t.Fatalf("escape: res=%v err=%v", res, err)
+		}
+		// 3. Allocate heavy garbage across 40 more work calls; escaped node must
+		// NOT be overwritten because pinned card became dirty (zero fast resets)!
+		resetsAfterEscape := st.Stats.EpochResetsFast
+		for iter := 0; iter < 40; iter++ {
+			if res, err := inst.Invoke("work", 6000); err != nil || int32(res[0]) != 49 {
+				t.Fatalf("post-escape work iter %d: res=%v err=%v", iter, res, err)
+			}
+		}
+		if got := st.Stats.EpochResetsFast - resetsAfterEscape; got != 0 {
+			t.Fatalf("expected 0 fast bump resets after mutating pinned start global, got %d", got)
+		}
+		res, err := inst.Invoke("check")
+		if err != nil {
+			t.Fatalf("check: %v", err)
+		}
+		if got := int32(res[0]); got != 98765 {
+			t.Fatalf("escaped node in pinned start global was corrupted: got %d, want 98765", got)
+		}
+	})
+
+	// 12. Typed-ref blocktype (0x64 0x11 where typeIdx 17 == opcode 0x11
+	// call_indirect) must not miscount call sites in gcFrameFastCountConservativeSites
+	// and must retain exact GC frame-root admission under tiny nurseries.
+	t.Run("TypedRefBlockType17RootAdmission", func(t *testing.T) {
+		// Define 18 types so type 17 is (struct (field i32)) and type 0..16 are dummy structs.
+		var typePayload []byte
+		typePayload = append(typePayload, 19) // 18 structs + 1 func
+		for i := 0; i < 18; i++ {
+			typePayload = append(typePayload, 0x5f, 1, 0x7f, 0) // struct (field i32)
+		}
+		typePayload = append(typePayload, 0x60, 1, 0x7f, 1, 0x7f) // type 18: (i32) -> i32
+		typeSec := bhSec(1, typePayload...)
+		funcSec := bhSec(3, 1, 18)
+		expSec := bhSec(7, 1, 3, 'r', 'u', 'n', 0x00, 0)
+		// Body: if (result (ref 17)) { struct.new 17 (arg) } else { struct.new 17 (99) }; struct.get 17 0
+		body := []byte{
+			0x20, 0,
+			0x04, 0x64, 17, // if (result (ref 17)) -> 0x64 0x11!
+			0x20, 0, 0xfb, 0x00, 17,
+			0x05,
+			0x41, 99, 0xfb, 0x00, 17,
+			0x0b,
+			0xfb, 0x02, 17, 0,
+		}
+		codeSec := bhSec(10, append([]byte{1}, bhFuncBody([]byte{0}, body)...)...)
+		mod := bhMod(typeSec, funcSec, expSec, codeSec)
+
+		cfg := NewRuntimeConfig().WithFeatures(gcFeats)
+		cfg.gcProfile = GCProfileSluice
+		c, err := Compile(cfg, mod)
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		defer c.Close()
+		adm := c.GCNativeRootAdmission()
+		if !adm.Exact {
+			t.Fatalf("expected exact root admission for if (result (ref 17)), got %+v", adm)
+		}
+		inst, err := Instantiate(c, InstantiateOptions{
+			GC: GCConfig{Profile: GCProfileSluice, NurseryBytes: 32768},
+		})
+		if err != nil {
+			t.Fatalf("instantiate: %v", err)
+		}
+		defer inst.Close()
+		res, err := inst.Invoke("run", 7)
+		if err != nil || int32(res[0]) != 7 {
+			t.Fatalf("run(7): res=%v err=%v", res, err)
+		}
+	})
 }

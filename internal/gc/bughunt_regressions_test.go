@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wago-org/wago/internal/gc/cage"
 	"github.com/wago-org/wago/internal/gc/types"
 )
 
@@ -249,4 +250,199 @@ func TestBugHuntDredgeLazyExternTabAndCollectMajorLockedRace(t *testing.T) {
 	_ = s.ArraySetRef(roots[0], 0, types.NullRef)
 	s.CollectMajorLocked()
 	s.LeaveRunning()
+}
+
+// TestBumpFastSlabRewindAndCheckpoint verifies ModeBumpOnly's contiguous slab
+// growth, inline large bump allocations (> 8192 B), O(1) clean-boundary rewind
+// with overflow consolidation, pretenured const-expr allocation, and
+// CheckpointBumpInit() card-isolated pinning & mutation-escape soundness.
+func TestBumpFastSlabRewindAndCheckpoint(t *testing.T) {
+	cfg := Config{Mode: ModeBumpOnly}
+	eng, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	wt := registerWorkloadTypes(t, eng.Registry)
+	noPtrArr, err := eng.Registry.RegisterSingle(types.TypeSpec{
+		Kind:        types.KindArray,
+		ElemStorage: types.StorageI32,
+		ElemMutable: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeType, err := eng.Registry.RegisterSingle(types.TypeSpec{
+		Kind: types.KindStruct,
+		Fields: []types.FieldSpec{
+			{Storage: types.StorageI32, Mutable: true},
+			{Storage: types.StorageGCWord, Mutable: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := eng.NewStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// 1. Pretenured const-expr allocation (pointer-free + pointer-bearing) must
+	// not set DirtyGlobals or dirty tenured cards.
+	var pretenuredGlobal types.WasmRef
+	s.RegisterGlobalRoot(&pretenuredGlobal)
+	s.SetPretenureAlloc(true)
+	preArr, err := s.AllocArray(noPtrArr.ID, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.IsNurseryRef(preArr) {
+		t.Fatalf("expected pretenured pointer-free array, got nursery ref")
+	}
+	if s.Ctx.BarrierFlags != 0 {
+		t.Fatalf("pointer-free pretenured array should not set BarrierFlags, got %d", s.Ctx.BarrierFlags)
+	}
+	preInner, err := s.AllocStruct(nodeType.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preOuter, err := s.AllocStruct(nodeType.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StructSetRef(preOuter, nodeType.Fields[1].Offset, preInner); err != nil {
+		t.Fatal(err)
+	}
+	pretenuredGlobal = preOuter
+	s.SetPretenureAlloc(false)
+	if !s.canFastResetEpochLocked() {
+		t.Fatalf("pretenured const-expr init should leave store clean for fast reset")
+	}
+
+	// 2. Large non-pretenured bump objects (> 8192 B) stay inline in bump slabs
+	// without allocating LOS extents, and overflow consolidates on clean reset.
+	s.EnterNative()
+	bigNoPtr, err := s.AllocArrayRaw(noPtrArr.ID, 16384) // 64 KiB + header
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.IsNurseryRef(bigNoPtr) {
+		t.Fatalf("expected large bump array to allocate inline in bump slab")
+	}
+	if len(s.losList) != 0 {
+		t.Fatalf("expected zero LOS extents for 64 KiB inline bump array, got %d", len(s.losList))
+	}
+	// Overflow ptr slab across > 64 KiB of temporary structs.
+	for i := 0; i < 6000; i++ {
+		if _, err := s.AllocStruct(nodeType.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(s.bumpSlabs) == 0 {
+		t.Fatalf("expected ptr bump slab overflow before clean boundary reset")
+	}
+	s.LeaveNativeCleanBoundary()
+	if len(s.bumpSlabs) != 0 || s.Ctx.AllocPtr != s.bumpFloor {
+		t.Fatalf("expected clean reset to consolidate overflow slabs and rewind AllocPtr (bumpSlabs=%d)", len(s.bumpSlabs))
+	}
+	chunksAfterConsolidate := eng.Cage.CommittedChunks()
+	for iter := 0; iter < 10; iter++ {
+		s.EnterNative()
+		for i := 0; i < 6000; i++ {
+			if _, err := s.AllocStruct(nodeType.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.LeaveNativeCleanBoundary()
+	}
+	if got := eng.Cage.CommittedChunks(); got != chunksAfterConsolidate {
+		t.Fatalf("expected flat committed chunks across clean iterations: got %d, want %d", got, chunksAfterConsolidate)
+	}
+
+	// 3. CheckpointBumpInit: simulate (start) allocating a mutable struct in the
+	// bump slab and storing it into a global, then running clean requests (even
+	// overflowing the slab!) followed by a mutating request that escapes a new
+	// ephemeral node into the pinned struct.
+	var startGlobal types.WasmRef
+	s.RegisterGlobalRoot(&startGlobal)
+	s.EnterNative()
+	pinnedNode, err := s.AllocStruct(nodeType.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinnedAddr := eng.Cage.RefToAddr(pinnedNode)
+	*(*uint32)(cage.Ptr(pinnedAddr + uintptr(nodeType.Fields[0].Offset))) = 0x12345678
+	s.WriteGlobalRef(&startGlobal, pinnedNode)
+	s.LeaveNative()
+
+	s.CheckpointBumpInit()
+	if s.Ctx.DirtyGlobals != 0 {
+		t.Fatalf("CheckpointBumpInit should clear DirtyGlobals")
+	}
+	if s.bumpFloor%cage.CardSize != 0 {
+		t.Fatalf("CheckpointBumpInit should card-align bumpFloor, got %#x", s.bumpFloor)
+	}
+	if !s.canFastResetEpochLocked() {
+		t.Fatalf("store should be clean immediately after CheckpointBumpInit")
+	}
+
+	// Clean request that overflows the slab containing pinnedNode -> moves pinned
+	// slab into bumpPinnedPtrSlabs while still rewinding ephemeral allocations.
+	resetsBefore := s.Stats.EpochResetsFast
+	s.EnterNative()
+	for i := 0; i < 30000; i++ {
+		r, err := s.AllocStruct(nodeType.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.StructSetRef(r, nodeType.Fields[1].Offset, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.LeaveNativeCleanBoundary()
+	if s.Stats.EpochResetsFast != resetsBefore+1 {
+		t.Fatalf("clean request after CheckpointBumpInit should fast-reset")
+	}
+	if got := *(*uint32)(cage.Ptr(eng.Cage.RefToAddr(startGlobal) + uintptr(nodeType.Fields[0].Offset))); got != 0x12345678 {
+		t.Fatalf("pinned start node clobbered: got %#x, want 0x12345678", got)
+	}
+	s.VerifyHeap("after clean overflow post-checkpoint")
+
+	// Escaping request: mutate pinnedNode.field1 = ephemeralChild. Because
+	// pinnedNode sits in a pinned card-tracked region, rewind MUST be blocked!
+	s.EnterNative()
+	ephemeralChild, err := s.AllocStruct(nodeType.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childAddr := eng.Cage.RefToAddr(ephemeralChild)
+	*(*uint32)(cage.Ptr(childAddr + uintptr(nodeType.Fields[0].Offset))) = 0xCAFEBABE
+	if err := s.StructSetRef(startGlobal, nodeType.Fields[1].Offset, ephemeralChild); err != nil {
+		t.Fatal(err)
+	}
+	resetsBeforeEscape := s.Stats.EpochResetsFast
+	s.LeaveNativeCleanBoundary()
+	if s.Stats.EpochResetsFast != resetsBeforeEscape {
+		t.Fatalf("mutation of pinned bump node MUST block fast rewind!")
+	}
+
+	// Subsequent heavy allocations must NOT overwrite ephemeralChild.
+	s.EnterNative()
+	for i := 0; i < 20000; i++ {
+		if _, err := s.AllocStruct(wt.nodeType.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.LeaveNativeCleanBoundary()
+	gotChild, err := s.StructGetRef(startGlobal, nodeType.Fields[1].Offset)
+	if err != nil || gotChild != ephemeralChild {
+		t.Fatalf("escaped child ref corrupted: got %#x err=%v, want %#x", gotChild, err, ephemeralChild)
+	}
+	if got := *(*uint32)(cage.Ptr(eng.Cage.RefToAddr(gotChild) + uintptr(nodeType.Fields[0].Offset))); got != 0xCAFEBABE {
+		t.Fatalf("escaped child payload overwritten: got %#x, want 0xCAFEBABE", got)
+	}
+	s.VerifyHeap("after escape into pinned bump node")
 }
