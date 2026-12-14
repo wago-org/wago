@@ -17,12 +17,8 @@ import (
 
 // A root scalar if immediately followed by the function end has no later local
 // reads on either path. Bound the scan and decline inline, EH and custom bodies.
-func (f *fn) terminalScalarIf(r *wasm.Reader, kind ctrlKind, params, results int) bool {
-	wantDepth := 1
-	if kind == cfBlock {
-		wantDepth = 0
-	}
-	if !f.opt(optMergeNextUse) || f.nLocals > 64 || !f.usesCalls || f.moduleEH || len(f.customInstructions) != 0 || f.inlineDepth != 0 || len(f.ctrl) < 1 || params != 0 || results != 1 || len(f.ft.Results) != 1 || f.depth() != wantDepth || r.BytesLeft() > 4096 {
+func (f *fn) terminalScalarIf(r *wasm.Reader, params, results int) bool {
+	if !f.opt(optMergeNextUse) || f.nLocals > 64 || !f.usesCalls || f.moduleEH || len(f.customInstructions) != 0 || f.inlineDepth != 0 || len(f.ctrl) != 1 || params != 0 || results != 1 || len(f.ft.Results) != 1 || f.depth() != 1 || r.BytesLeft() > 4096 {
 		return false
 	}
 	if f.gcFrameRoots != nil && !f.gcDisableLegacyHandleCast {
@@ -69,37 +65,8 @@ func (f *fn) terminalScalarIf(r *wasm.Reader, kind ctrlKind, params, results int
 			depth++
 		case 0x0b:
 			if depth == 0 {
-				if nb, ok := copy.Peek(); ok {
-					if nb == 0x0f {
-						return true
-					}
-					if nb == 0x0c { // `br <lbl>` targeting an already-terminal enclosing frame
-						_, _ = copy.Byte()
-						if lbl, err := copy.U32(); err == nil {
-							fi := len(f.ctrl) - 1 - int(lbl)
-							if fi >= 0 && fi < len(f.ctrl) && (f.ctrl[fi].kind == cfFunc || f.frameLocalsDie(&f.ctrl[fi])) {
-								return true
-							}
-						}
-						return false
-					}
-				}
-				for i := 1; i < len(f.ctrl); i++ {
-					outer := &f.ctrl[i]
-					if outer.resultN != results || outer.height != 0 || (outer.kind != cfBlock && outer.kind != cfLoop && outer.kind != cfIf) {
-						return false
-					}
-				}
-				if copy.BytesLeft() != len(f.ctrl) {
-					return false
-				}
-				for i := 0; i < len(f.ctrl); i++ {
-					next, err := copy.Byte()
-					if err != nil || next != 0x0b {
-						return false
-					}
-				}
-				return !copy.HasNext()
+				next, err := copy.Byte()
+				return err == nil && next == 0x0b && !copy.HasNext()
 			}
 			depth--
 		}

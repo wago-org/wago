@@ -201,7 +201,6 @@ func (f *fn) callInternal(localIdx int, ft *wasm.CompType, resHint int) error {
 		}
 		finishRoots()
 		f.reloadV6HoistedAllocPtr()
-		f.reloadV6HoistedArrays()
 		return nil
 	}
 	f.stats.call(callKindWrapper)
@@ -214,7 +213,6 @@ func (f *fn) callInternal(localIdx int, ft *wasm.CompType, resHint int) error {
 	})
 	finishRoots()
 	f.reloadV6HoistedAllocPtr()
-	f.reloadV6HoistedArrays()
 	return nil
 }
 
@@ -304,8 +302,6 @@ func (f *fn) emitRegisterCall(localIdx int, ft *wasm.CompType, resHint int, pres
 // indirect BLR. Explicit operands avoid allocating a closure at every wasm call.
 func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins bool, localIdx int, indirect Reg) uint32 {
 	f.v6StructBaseLocal = 0
-	f.v6StructBase2Local = 0
-	f.v6StructBaseStackID = nilNodeID
 	if indirect != regNone {
 		// Argument staging owns X0-X7, including a target selected under pressure.
 		f.a.MovReg64(X17, indirect)
@@ -807,11 +803,6 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	canon, ok := f.m.StructuralTypeKeyChecked(typeIdx)
 	if !ok {
 		return fmt.Errorf("call_indirect: type %d exceeds bounded native identity", typeIdx)
-	}
-
-	if f.tryEmitV6CallIndirectPIC(typeIdx, tableIdx, ft, canon) {
-		f.consumeGCFrameCallsite()
-		return nil
 	}
 
 	f.materializePendingTraps()

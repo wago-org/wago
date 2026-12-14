@@ -292,7 +292,7 @@ func TestGCBugHuntRegressions(t *testing.T) {
 		}
 	})
 
-	// 6. REVIEW.md W3: ComputeClosedWorldTagSubtypes must tolerate tables with nil Init.
+	// 6. Closed-world GC compilation must tolerate tables with nil Init.
 	t.Run("ClosedWorldTagSubtypesNilTableInit", func(t *testing.T) {
 		// type 0: (sub (struct (field i32)))
 		// type 1: (sub final 0 (struct (field i32) (field i32)))
@@ -326,9 +326,9 @@ func TestGCBugHuntRegressions(t *testing.T) {
 		}
 	})
 
-	// 7. REVIEW.md N1b: elideGuardedBoundsChecksFunc must drop pre-block guards for
-	// locals incremented inside a plain block so a second increment cannot overflow
-	// to INT_MIN and bypass the unsigned bounds check.
+	// 7. Bounds-check elimination must not assume pre-block guards survive
+	// locals incremented inside a plain block (where a second increment overflows
+	// to INT_MIN and must still fail the unsigned bounds check).
 	t.Run("BCEBlockWriteDropsGuard", func(t *testing.T) {
 		// type 0: (struct (field (mut i32)))
 		// type 1: (func (param $len i32) (result i32))

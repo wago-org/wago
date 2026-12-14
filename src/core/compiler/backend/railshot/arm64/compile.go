@@ -524,7 +524,6 @@ type fn struct {
 	gcDisableLegacyHandleCast bool
 	v6NoGC                    bool   // v6-only: function and transitive callees never allocate or enter GC helpers
 	v6FuncNoGC                []bool // v6-only: per-local-function transitive no-GC table from sc.v6FuncNoGC
-	v6LiveAcrossCallMask      uint64 // v6-only: locals live across at least one non-panic call
 	v6ArrLoopDepth            int
 	v6ArrSavedRegMerge        bool
 	v6AllocLoopDepth          int
@@ -563,7 +562,6 @@ type fn struct {
 	v6IfEntryNullChecked      [32]uint64
 	v6IfEntryNotI31           [32]uint64
 	v6IfEntryStructBase       [32]int
-	v6BlockEdgeMask           uint32 // bit i set when cfBlock at depth i has >=1 incoming branch edge
 	v6IfThenEndNullChecked    [32]uint64
 	v6IfThenUnreachable       [32]bool
 	v6IfFalseNonNull          [32]int8
@@ -575,9 +573,7 @@ type fn struct {
 	v6IfGuardDepth            int
 	v6IfGuardIdx              int
 	v6IfGuardBound            int
-	v6StructBaseLocal         int    // 1-based local index whose decoded 64-bit cage ptr is cached in X15 (0 = none)
-	v6StructBase2Local        int    // 1-based local index whose decoded 64-bit cage ptr is cached in X14 (0 = none, basic-block only)
-	v6StructBaseStackID       nodeID // stack value whose decoded 64-bit cage ptr is cached in X15 (nilNodeID = none)
+	v6StructBaseLocal         int // 1-based local index whose decoded 64-bit cage ptr is cached in X15 (0 = none)
 	v6LastRefTestNode         nodeID
 	v6LastRefTestLocal        int32 // 1-based local index tested by v6LastRefTestNode (0 = none)
 	v6LastRefTestHeap         int64
@@ -588,14 +584,6 @@ type fn struct {
 	v6ProvenTypeHeap          int64
 	v6ProvenTypeNullable      bool
 	v6ProvenTypeExact         bool
-	v6LastTagNode             nodeID
-	v6LastTagLocal            int32  // 1-based local index whose field-0 ADT tag was just read
-	v6LastTagTmpLocal         int32  // 1-based temp local holding that tag via local.tee/set
-	v6LastTagBase             uint32 // base struct type index in v6TagMap
-	v6IfElseProvenLocal       [32]int32
-	v6IfElseProvenHeap        [32]int64
-	v6BlockProvenLocal        [32]int32
-	v6BlockProvenHeap         [32]int64
 	gcArrayHelpers            bool
 	gcFrameRoots              *shared.GCFrameRootPlan
 	gcCallsiteIndex           int
@@ -730,7 +718,6 @@ type scratch struct {
 	lazyCompile       bool
 	v6FuncNoGC        []bool
 	v6FuncReadOnly    []bool
-	v6TagMap          *shared.ClosedWorldTagMap
 	calleeSavedGP     regMask
 	calleeSavedFP     regMask
 	calleeClobbers    []calleeClobberSummary
@@ -1346,12 +1333,8 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	v6GCABI := opts.GCV6ABI
 	var v6FuncNoGC []bool
 	var v6FuncReadOnly []bool
-	var v6TagMap *shared.ClosedWorldTagMap
-	if v6GCABI {
-		if opts.GCFrameRoots != nil {
-			v6FuncNoGC, v6FuncReadOnly = computeV6FuncNoGC(m, opts.Codegen.Module.GCTypeLayouts)
-		}
-		v6TagMap = shared.ComputeClosedWorldTagSubtypes(m)
+	if v6GCABI && opts.GCFrameRoots != nil {
+		v6FuncNoGC, v6FuncReadOnly = computeV6FuncNoGC(m, opts.Codegen.Module.GCTypeLayouts)
 	}
 	calleeSavedGP, calleeSavedFP := moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 	for i := range states {
@@ -1372,7 +1355,6 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.v6GCABI = v6GCABI
 		states[i].scratch.v6FuncNoGC = v6FuncNoGC
 		states[i].scratch.v6FuncReadOnly = v6FuncReadOnly
-		states[i].scratch.v6TagMap = v6TagMap
 		states[i].scratch.calleeSavedGP = calleeSavedGP
 		states[i].scratch.calleeSavedFP = calleeSavedFP
 		states[i].scratch.moduleTypes = moduleTypes

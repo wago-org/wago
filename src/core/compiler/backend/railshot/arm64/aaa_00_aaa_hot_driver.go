@@ -129,10 +129,6 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 		f.prepareStoreForward(op)
 		if (op <= 0x15 && op != 0x04) || op == 0x1f {
 			f.v6StructBaseLocal = 0
-			f.v6StructBaseStackID = nilNodeID
-		}
-		if op <= 0x15 || op == 0x1f {
-			f.v6StructBase2Local = 0
 		}
 		switch op {
 		case 0x00: // unreachable
@@ -239,8 +235,6 @@ func (f *fn) completeIntegerRun(r *wasm.Reader) {
 func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 	if op <= 0x15 || op == 0x1f {
 		f.v6StructBaseLocal = 0
-		f.v6StructBase2Local = 0
-		f.v6StructBaseStackID = nilNodeID
 	}
 	switch op {
 	case 0x08: // throw
@@ -366,33 +360,19 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 			return err
 		}
 		written := int(x) + f.localBase
-		topHadX15 := false
 		topHadNonNull := false
-		topWasTag := false
 		if f.gcDisableLegacyHandleCast {
 			if top := f.s.back(); top != nil && top.elemKind() == ekValue {
 				topID := f.s.id(top)
-				if f.v6StructBaseStackID != nilNodeID && topID == f.v6StructBaseStackID {
-					topHadX15 = true
-				} else if (top.st.kind == stLocalReg || top.st.kind == stLocalRef) && f.v6StructBaseLocal == int(top.st.aux)+1 {
-					topHadX15 = true
-				}
 				if f.v6NonNullStackID != nilNodeID && topID == f.v6NonNullStackID {
 					topHadNonNull = true
 				} else if (top.st.kind == stLocalReg || top.st.kind == stLocalRef) && f.v6IsLocalNonNull(int(top.st.aux)) {
 					topHadNonNull = true
 				}
-				if f.v6LastTagLocal != 0 && f.v6LastTagNode != nilNodeID && topID == f.v6LastTagNode && int32(written+1) != f.v6LastTagLocal {
-					topWasTag = true
-				}
 			}
 		}
 		if written+1 == f.v6StructBaseLocal {
 			f.v6StructBaseLocal = 0
-			f.v6StructBaseStackID = nilNodeID
-		}
-		if written+1 == f.v6StructBase2Local {
-			f.v6StructBase2Local = 0
 		}
 		if f.gcDisableLegacyHandleCast && written >= 0 && written < 64 {
 			if f.v6IfGuardDepth != 0 && (written == f.v6IfGuardIdx || written == f.v6IfGuardBound) {
@@ -438,17 +418,8 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 			}
 		}
 		f.setLocal(r, int(x)+f.localBase, op == 0x22) // localBase remaps an inlined callee's locals; 0 otherwise
-		if f.gcDisableLegacyHandleCast {
-			if topHadNonNull && written >= 0 && written < 64 {
-				f.v6MarkLocalNullChecked(written)
-			}
-			if topHadX15 && !(f.pinned.union(f.pinnedLocalMask).union(f.reserved)).has(X15) && f.regUser[X15] == nilNodeID {
-				f.v6StructBaseLocal = written + 1
-				f.v6StructBaseStackID = nilNodeID
-			}
-			if topWasTag {
-				f.v6LastTagTmpLocal = int32(written + 1)
-			}
+		if f.gcDisableLegacyHandleCast && topHadNonNull && written >= 0 && written < 64 {
+			f.v6MarkLocalNullChecked(written)
 		}
 	case 0x23: // global.get
 		return f.globalGet(r)

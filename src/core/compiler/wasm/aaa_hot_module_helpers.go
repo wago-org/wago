@@ -106,25 +106,6 @@ func (m *Module) TypeFunc(typeIdx uint32) (*CompType, bool) {
 	return m.typeFunc(TypeIdx{Index: typeIdx})
 }
 
-// AppendFuncType appends a final standalone function type to m.Types, clears
-// cached type directories, and returns its flattened TypeIdx.
-func (m *Module) AppendFuncType(params, results []ValType) TypeIdx {
-	idx := uint32(m.flattenedTypeCount())
-	m.Types = append(m.Types, RecType{
-		SubTypes: []SubType{{
-			Final: true,
-			Comp: CompType{
-				Kind:    CompFunc,
-				Params:  params,
-				Results: results,
-			},
-		}},
-	})
-	m.typeIndexDirectory = nil
-	m.structuralTypeCache = nil
-	return TypeIdx{Index: idx}
-}
-
 // GlobalTypeByIndex returns the declared type for a wasm global index.
 func (m *Module) GlobalTypeByIndex(idx uint32) (GlobalType, bool) {
 	if m == nil {

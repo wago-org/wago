@@ -10,5 +10,5 @@
 package arm64
 
 func (f *fn) frameLocalsDie(fr *ctrlFrame) bool {
-	return (fr.kind == cfIf || fr.kind == cfBlock) && fr.has(ctrlIfLocalsDie)
+	return fr.kind == cfIf && fr.has(ctrlIfLocalsDie)
 }

@@ -6115,10 +6115,6 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 	}
 
 	// 2. Prologue.
-	if f.gcDisableLegacyHandleCast && !e.wrapperABI && f.makesCalls {
-		f.singleRegResult = len(f.ft.Results) == 1
-		f.tryEmitV6EarlyExitGuard(f.ft, body, true)
-	}
 	if f.makesCalls {
 		a.StpPre(FP, LR, SP, -16)
 		a.AddImm64(FP, SP, 0)
@@ -6665,31 +6661,19 @@ func tryCompileRailIR(
 	}
 
 	ir.computeRPO()
-	// Defer flat call-free single-array kernels (e.g. array.new_default + tight
-	// primitive array loop, <= 512B, no structs) to Level 1 where Wago's NEON
-	// SIMD array vectorizer (tryEmitV6ArrayVecLoop) applies, and defer small
-	// pure call-free struct-allocating loops (<= 260B, no arrays) to Level 1
-	// where v6AllocLoopDepth register-hoists AllocPtr/AllocLimit.
-	if !forceAll && v6AllocMode && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 512 {
-		hasArrAlloc, hasStructAlloc, hasStruct, hasArray := false, false, false, false
+	// Defer small pure call-free struct-allocating loops (<= 260B, no arrays)
+	// to Level 1 where v6AllocLoopDepth register-hoists AllocPtr/AllocLimit.
+	if !forceAll && v6AllocMode && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 260 {
+		hasStructAlloc, hasArray := false, false
 		for i := range ir.nodes {
 			switch ir.nodes[i].op {
-			case irGCV6ArrayAlloc:
-				hasArrAlloc = true
-				hasArray = true
 			case irGCV6StructAlloc:
 				hasStructAlloc = true
-				hasStruct = true
-			case irGCV6StructGet:
-				hasStruct = true
-			case irGCV6ArrayLen, irGCV6ArrayLoad, irGCV6ElemAddr, irGCV6BoundsCheck:
+			case irGCV6ArrayAlloc, irGCV6ArrayLen, irGCV6ArrayLoad, irGCV6ElemAddr, irGCV6BoundsCheck:
 				hasArray = true
 			}
 		}
-		if hasArrAlloc && !hasStruct {
-			return nil, nil, 0, errRailIRFallback
-		}
-		if len(body) <= 260 && hasStructAlloc && !hasArray {
+		if hasStructAlloc && !hasArray {
 			return nil, nil, 0, errRailIRFallback
 		}
 	}

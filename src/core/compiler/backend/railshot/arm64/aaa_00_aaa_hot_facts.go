@@ -97,11 +97,6 @@ func (f *fn) setFactsForLocal(x int, facts valueFacts) {
 	if int32(x+1) == f.v6LastRefTestLocal {
 		f.v6LastRefTestLocal = 0
 	}
-	if int32(x+1) == f.v6LastTagLocal || int32(x+1) == f.v6LastTagTmpLocal {
-		f.v6LastTagLocal = 0
-		f.v6LastTagTmpLocal = 0
-		f.v6LastTagNode = nilNodeID
-	}
 	if f.localFactsEnabled && uint(x) < uint(len(f.locals)) {
 		f.locals[x].facts = facts&valueFactMask&^factNonZero | f.localFactEpoch
 	}
@@ -117,14 +112,10 @@ func (f *fn) clearLocalValueFacts() {
 	f.v6FreshNurseryLocalMask = 0
 	f.v6FreshNurseryStackID = nilNodeID
 	f.v6NonNullStackID = nilNodeID
-	f.v6StructBaseStackID = nilNodeID
 	f.v6ArrCheckedIdx1 = 0
 	f.v6ArrCheckedIdx2 = 0
 	f.v6ProvenTypeLocal = 0
 	f.v6LastRefTestLocal = 0
-	f.v6LastTagLocal = 0
-	f.v6LastTagTmpLocal = 0
-	f.v6LastTagNode = nilNodeID
 	if !f.localFactsEnabled {
 		return
 	}

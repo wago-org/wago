@@ -12,9 +12,7 @@ package arm64
 import (
 	"math/bits"
 
-	v6types "github.com/wago-org/wago/internal/gc/types"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
-	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 )
 
 func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
@@ -119,11 +117,6 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 		switch op {
 		case 0x02, 0x03, 0x04: // block, loop, if
 			structured = true
-			if b, ok := peek.Peek(); ok && (b == 0x63 || b == 0x64) {
-				if _, err := peek.Byte(); err != nil {
-					return plan, false
-				}
-			}
 			if _, err := peek.I64(); err != nil {
 				return plan, false
 			}
@@ -205,109 +198,6 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 				return plan, false
 			}
 			continue
-		case f.gcDisableLegacyHandleCast && op == 0xd0: // ref.null <heaptype>
-			if b, ok := peek.Peek(); ok && b == 0x62 {
-				if _, err = peek.Byte(); err != nil {
-					return plan, false
-				}
-			}
-			_, err = peek.I64()
-		case f.gcDisableLegacyHandleCast && (op == 0xd1 || op == 0xd3 || op == 0xd4): // ref.is_null, ref.eq, ref.as_non_null
-			continue
-		case f.gcDisableLegacyHandleCast && (op == 0xd5 || op == 0xd6): // br_on_null, br_on_non_null
-			var label uint32
-			label, err = peek.U32()
-			if err != nil {
-				return plan, false
-			}
-			if int(label) == depth {
-				hasBackedge = true
-			} else if int(label) > depth {
-				plan.hasEarlyExit = true
-			}
-			continue
-		case f.gcDisableLegacyHandleCast && op == 0xfb:
-			// Admit ONLY v6 GC ops proven to lower strictly inline without
-			// callGCStructHelper / callHostSync (which would clobber leased
-			// caller-saved registers without backedge reload!).
-			var sub uint32
-			sub, err = peek.U32()
-			if err != nil {
-				return plan, false
-			}
-			switch sub {
-			case 2, 3, 4, 5: // struct.get, get_s, get_u, set
-				tidx, err1 := peek.U32()
-				if err1 != nil {
-					return plan, false
-				}
-				fidx, err2 := peek.U32()
-				if err2 != nil {
-					return plan, false
-				}
-				off, sk, ok := f.v6StructFieldOffset(tidx, fidx)
-				if !ok || sk == v6types.StorageV128 || off >= 16380 || (sub == 5 && v6types.IsTracedRef(sk)) {
-					return plan, false
-				}
-			case 11, 12, 13, 14: // array.get, get_s, get_u, set
-				tidx, err1 := peek.U32()
-				if err1 != nil {
-					return plan, false
-				}
-				layout, ok := f.gcTypeLayout(tidx, wasm.CompArray)
-				if !ok {
-					return plan, false
-				}
-				sk, ok := gcStorageToV6Storage(layout.ElemLayout.Storage)
-				if !ok || sk == v6types.StorageV128 || (sub == 14 && v6types.IsTracedRef(sk)) {
-					return plan, false
-				}
-			case 15, 26, 27, 28, 29, 30: // array.len, any/extern convert, i31 ops (always inline)
-			case 20, 21, 22, 23: // ref.test[_null], ref.cast[_null]
-				exact := false
-				if b, ok := peek.Peek(); ok && b == 0x62 {
-					exact = true
-					if _, err = peek.Byte(); err != nil {
-						return plan, false
-					}
-				}
-				heap, err1 := peek.I64()
-				if err1 != nil {
-					return plan, false
-				}
-				if heap >= 0 {
-					tidx := uint32(heap)
-					st, ok := f.m.TypeSubType(tidx)
-					if !ok || (st.Comp.Kind != wasm.CompStruct && st.Comp.Kind != wasm.CompArray) || tidx > 4095 {
-						return plan, false
-					}
-					if !st.Final && !exact {
-						// Verify supertype depth fits in V6SuperDisplay.
-						cur := st
-						d := 0
-						for len(cur.Supers) > 0 && d < gc.NativeInstanceViewV6SuperDisplayMaxDepth {
-							next, nok := f.m.TypeSubType(cur.Supers[0].Index)
-							if !nok {
-								return plan, false
-							}
-							cur = next
-							d++
-						}
-						if d >= gc.NativeInstanceViewV6SuperDisplayMaxDepth {
-							return plan, false
-						}
-					}
-				} else {
-					switch heap {
-					case -20, -19, -18, -17, -16, -15, -14, -13:
-					default:
-						return plan, false
-					}
-				}
-			default:
-				return plan, false
-			}
-			continue
 		default:
 			return plan, false
 		}
@@ -323,8 +213,8 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 			if !isFloat && typ != mtI32 && typ != mtI64 {
 				return plan, false
 			}
-			if !f.gcDisableLegacyHandleCast && f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(x) {
-				// Never lease a GC-root local into a temporary loop register under legacy GC.
+			if f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(x) {
+				// Never lease a GC-root local into a temporary loop register.
 				if f.locals[x].reg != regNone && f.locals[x].pinSlot != unpinnedSlot {
 					plan.usedPinsMask |= 1 << f.locals[x].pinSlot
 				}
@@ -368,7 +258,7 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 }
 
 func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
-	if fr.paramN != 0 || fr.resultN > 1 {
+	if fr.paramN != 0 || fr.resultN != 0 {
 		return
 	}
 	plan, ok := f.planLoopLocalLease(r)
@@ -441,7 +331,7 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 		}
 		return false
 	}
-	if !plan.hasCall && !plan.hasEarlyExit && fr.resultN == 0 && !f.moduleEH && f.pinSlotMask != 0 {
+	if !plan.hasCall && !plan.hasEarlyExit && !f.moduleEH && f.pinSlotMask != 0 {
 		for m := f.pinSlotMask; m != 0; m &= m - 1 {
 			slot := bits.TrailingZeros64(m)
 			if plan.usedPinsMask&(1<<uint(slot)) != 0 {
@@ -498,7 +388,7 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 			if fpBudget > 0 {
 				for gpOrFp := fpIdx; gpOrFp < len(fpRegs); gpOrFp++ {
 					cand := fpRegs[gpOrFp]
-					if cand == mergeFReg && (f.regMerge || fr.resultN != 0) {
+					if cand == mergeFReg && f.regMerge {
 						continue
 					}
 					if fpBlocked.has(cand) || f.fregUser[cand] != nilNodeID {
@@ -531,11 +421,10 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 			if gpBudget > 0 {
 				for k := gpIdx; k < len(gpRegs); k++ {
 					cand := gpRegs[k]
-					if cand == mergeReg && (f.regMerge || fr.resultN != 0) {
+					if cand == mergeReg && f.regMerge {
 						continue
 					}
 					if f.pinned.has(cand) || f.reserved.has(cand) || f.pinnedLocalMask.has(cand) || f.regUser[cand] != nilNodeID ||
-						(f.gcDisableLegacyHandleCast && (cand == X14 || cand == X15)) ||
 						(plan.hasCall && plan.callClobGP.has(cand)) ||
 						(f.calleeSavedABI && f.calleeSavedGPMask.has(cand) && !f.calleeSaveGP.has(cand)) {
 						continue

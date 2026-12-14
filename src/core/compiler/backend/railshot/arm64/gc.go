@@ -154,9 +154,6 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 			return err
 		}
 		f.materializePendingTraps()
-		if f.v6TryEmitRefCastStructGetDirect(heap, sub == 23, exactTarget, r) {
-			return nil
-		}
 		if f.v6TryEmitRefCastDirect(heap, sub == 23, exactTarget) {
 			return nil
 		}
@@ -376,10 +373,6 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 			}
 			if f.v6StructBaseLocal == fusedSetLocal+1 {
 				f.v6StructBaseLocal = 0
-				f.v6StructBaseStackID = nilNodeID
-			}
-			if f.v6StructBase2Local == fusedSetLocal+1 {
-				f.v6StructBase2Local = 0
 			}
 			f.v6ProvenTypeLocal = int32(fusedSetLocal + 1)
 			f.v6ProvenTypeHeap = int64(typeIndex)
@@ -474,9 +467,6 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 				}
 				if f.v6StructBaseLocal == fusedGetLocal+1 {
 					f.v6StructBaseLocal = 0
-				}
-				if f.v6StructBase2Local == fusedGetLocal+1 {
-					f.v6StructBase2Local = 0
 				}
 				if fusedGetTee {
 					st := storage{kind: stLocalReg, reg: fusedGetReg, typ: mtOf(resultType), aux: uint32(fusedGetLocal)}
@@ -704,9 +694,6 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 				}
 				if f.v6StructBaseLocal == fusedArrLocal+1 {
 					f.v6StructBaseLocal = 0
-				}
-				if f.v6StructBase2Local == fusedArrLocal+1 {
-					f.v6StructBase2Local = 0
 				}
 				if fusedArrTee {
 					st := storage{kind: stLocalReg, reg: fusedArrReg, typ: mtOf(resultType), aux: uint32(fusedArrLocal)}

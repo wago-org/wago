@@ -637,7 +637,6 @@ func (f *fn) memoryCopy(r *wasm.Reader) error {
 	if filled {
 		// Source and destination checks still precede every copy write. The
 		// proven uniform source removes only the redundant source reads.
-		f.v6StructBase2Local = 0
 		f.a.MovImm64(X14, uint64(fillByte)*0x0101010101010101)
 		f.fillLoop(dst, X14, count)
 		f.setDepth(d - 3)
@@ -790,8 +789,7 @@ func (f *fn) memoryFill(r *wasm.Reader) error {
 	countArg := f.s.back()
 	valueArg := f.s.prev(countArg)
 	dstArg := f.s.prev(valueArg)
-	f.ld64(X9, SP, f.spillOff(dstArg.st.slotIndex())) // dst offset
-	f.v6StructBase2Local = 0
+	f.ld64(X9, SP, f.spillOff(dstArg.st.slotIndex()))    // dst offset
 	f.ld64(X14, SP, f.spillOff(valueArg.st.slotIndex())) // fill byte (low 8 bits)
 	f.ld64(X11, SP, f.spillOff(countArg.st.slotIndex())) // n
 	if !f.memoryAddr64(memoryIndex) {
