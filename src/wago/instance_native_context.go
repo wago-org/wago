@@ -458,6 +458,18 @@ func (in *Instance) prepareThreadedExecution(threadedControl, collectorShared bo
 		sharedMemory = c.memoryDef(i).Shared
 	}
 	if !sharedMemory {
+		if !atomicBlockingWaitRuntimeBuilt {
+			return
+		}
+		foreignWait := tableImportsForImage && c.tableImportCount() != 0
+		for i := 0; !foreignWait && i < len(c.Imports); i++ {
+			if exp, ok := in.imports[c.functionImportBindingKey(i)].(*InstanceExport); ok && exp != nil && exp.inst != nil && exp.inst.needsAtomicWaitContext() {
+				foreignWait = true
+			}
+		}
+		if foreignWait {
+			in.executionFlags.Store(in.executionFlags.Load() | executionFlagForeignNativeCalls)
+		}
 		return
 	}
 	flags := in.executionFlags.Load() | executionFlagThreadedMemory

@@ -599,6 +599,8 @@ func run(command *exec.Cmd, started func()) (int, error) {
 	for {
 		select {
 		case <-parentExited:
+			_ = childLifetime.Close()
+			_ = signalProcessIdentity(directChild, syscall.SIGTERM)
 			return stopChild(syscall.SIGTERM)
 		case result := <-exited:
 			if cleanupErr := cleanup(); cleanupErr != nil {

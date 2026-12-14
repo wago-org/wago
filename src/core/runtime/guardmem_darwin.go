@@ -76,6 +76,7 @@ func NewJobMemoryGuarded(linBytes, maxBytes int) (*JobMemory, error) {
 }
 
 func (j *JobMemory) putGuardedSizeCaches(linBytes, maxBytes int) {
+	j.hostCommitted.Store(uint64(linBytes))
 	j.putU32(offActualLinMemByteSize, uint32(linBytes))
 	j.putU64(offActualLinMemByteSize64, uint64(linBytes))
 	j.putU32(offLinMemWasmSize, uint32(linBytes/wasmPageBytes))
@@ -364,8 +365,11 @@ func (e *Engine) CallGuarded(code uintptr, serArgs []byte, linMemBase uintptr, t
 	if err := validateTrapBuffer(trap); err != nil {
 		return err
 	}
-	clearTrapUnlessInterrupted(trap)
+	interrupted := clearTrapUnlessInterrupted(trap)
 	j.putU64(abi.TrapCellPtrOffset, uint64(slicePtr(trap)))
+	if interrupted {
+		return trapErrorFromBuffer(TrapInterrupted, trap)
+	}
 	e.enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results))
 	goruntime.KeepAlive(serArgs)
 	goruntime.KeepAlive(trap)

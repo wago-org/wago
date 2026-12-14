@@ -97,6 +97,10 @@ func (in *Instance) ExportedTag(name string) (*Tag, error) {
 	if in == nil || in.c == nil || in.c.memoryDir == nil {
 		return nil, fmt.Errorf("instance has no exported tag %q", name)
 	}
+	if err := in.beginInvocation(); err != nil {
+		return nil, err
+	}
+	defer in.endInvocation()
 	index, ok := in.c.memoryDir.exceptionTagExports()[name]
 	if !ok || index < 0 || index >= len(in.c.memoryDir.exceptionTags()) {
 		return nil, fmt.Errorf("no exported tag %q", name)

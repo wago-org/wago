@@ -25,6 +25,7 @@ typedef struct {
 	uintptr_t trap;
 	pthread_t tid;
 	uintptr_t active;
+	uint32_t acked;
 } wago_interrupt_slot;
 
 #define WAGO_MAX_EXEC_RANGES 4096
@@ -52,7 +53,7 @@ static void wago_interrupt_signal(int sig, siginfo_t *info, void *opaque) {
 	int in_code = 0;
 	for (int i = 0; i < WAGO_MAX_EXEC_RANGES; i++) {
 		uintptr_t s = __atomic_load_n(&wago_exec_ranges[i].start, __ATOMIC_ACQUIRE);
-		if (s && pc >= s && pc < wago_exec_ranges[i].end) {
+		if (s > 1 && pc >= s && pc < wago_exec_ranges[i].end) {
 			in_code = 1;
 			break;
 		}
@@ -68,8 +69,14 @@ static void wago_interrupt_signal(int sig, siginfo_t *info, void *opaque) {
 	if (cell == NULL) {
 		return;
 	}
-	if (__atomic_load_n(cell, __ATOMIC_ACQUIRE) != 6) {
+	if (__atomic_load_n(cell, __ATOMIC_ACQUIRE) != 12) {
 		return;
+	}
+	uintptr_t trap_addr = (uintptr_t)cell;
+	for (int i = 0; i < WAGO_MAX_INTERRUPT_SLOTS; i++) {
+		if (__atomic_load_n(&wago_interrupt_slots[i].trap, __ATOMIC_ACQUIRE) == trap_addr) {
+			__atomic_store_n(&wago_interrupt_slots[i].acked, 1, __ATOMIC_RELEASE);
+		}
 	}
 	state->__x[9] = owner;
 	__darwin_arm_thread_state64_set_pc_fptr(*state, &wago_interrupt_exit);
@@ -90,10 +97,14 @@ static int wago_ensure_interrupt_handler(void) {
 }
 
 static int wago_register_exec_range(uintptr_t start, uintptr_t end) {
+	if (start <= 1) {
+		return -1;
+	}
 	for (int i = 0; i < WAGO_MAX_EXEC_RANGES; i++) {
 		uintptr_t expected = 0;
-		if (__atomic_compare_exchange_n(&wago_exec_ranges[i].start, &expected, start, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+		if (__atomic_compare_exchange_n(&wago_exec_ranges[i].start, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
 			wago_exec_ranges[i].end = end;
+			__atomic_store_n(&wago_exec_ranges[i].start, start, __ATOMIC_RELEASE);
 			return 0;
 		}
 	}
@@ -123,6 +134,7 @@ static int wago_begin_interrupt_slot(uintptr_t trap) {
 
 static void wago_enter_interrupt_slot(int idx) {
 	if (idx < 0 || idx >= WAGO_MAX_INTERRUPT_SLOTS) return;
+	__atomic_store_n(&wago_interrupt_slots[idx].acked, 0, __ATOMIC_RELAXED);
 	wago_interrupt_slots[idx].tid = pthread_self();
 	__atomic_store_n(&wago_interrupt_slots[idx].active, 1, __ATOMIC_RELEASE);
 }
@@ -136,6 +148,16 @@ static void wago_close_interrupt_slot(int idx) {
 	if (idx < 0 || idx >= WAGO_MAX_INTERRUPT_SLOTS) return;
 	__atomic_store_n(&wago_interrupt_slots[idx].active, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&wago_interrupt_slots[idx].trap, 0, __ATOMIC_RELEASE);
+}
+
+static int wago_interrupt_trap_acked(uintptr_t trap) {
+	for (int i = 0; i < WAGO_MAX_INTERRUPT_SLOTS; i++) {
+		if (__atomic_load_n(&wago_interrupt_slots[i].trap, __ATOMIC_ACQUIRE) == trap &&
+		    __atomic_load_n(&wago_interrupt_slots[i].acked, __ATOMIC_ACQUIRE) != 0) {
+			return 1;
+		}
+	}
+	return 0;
 }
 
 static int wago_signal_interrupt_trap(uintptr_t trap) {
@@ -225,15 +247,14 @@ func RequestInterrupt(trap []byte) {
 	C.wago_signal_interrupt_trap(C.uintptr_t(uintptr(unsafe.Pointer(&trap[0]))))
 }
 
+const _ = uint(TrapInterrupted-12) + uint(12-TrapInterrupted)
+
 func RequestInterruptAsync(trap []byte) func() {
 	if len(trap) < 4 {
 		return func() {}
 	}
 	storeTrap(trap, uint32(TrapInterrupted))
 	trapPtr := uintptr(unsafe.Pointer(&trap[0]))
-	if C.wago_signal_interrupt_trap(C.uintptr_t(trapPtr)) != 0 {
-		return func() {}
-	}
 	done := make(chan struct{})
 	stopped := make(chan struct{})
 	var stopOnce sync.Once
@@ -242,7 +263,8 @@ func RequestInterruptAsync(trap []byte) func() {
 		retry := time.NewTicker(50 * time.Microsecond)
 		defer retry.Stop()
 		for {
-			if C.wago_signal_interrupt_trap(C.uintptr_t(trapPtr)) != 0 {
+			C.wago_signal_interrupt_trap(C.uintptr_t(trapPtr))
+			if C.wago_interrupt_trap_acked(C.uintptr_t(trapPtr)) != 0 {
 				return
 			}
 			select {

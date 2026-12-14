@@ -86,6 +86,7 @@ linmem_loop:
 	B	reader_release
 linmem_match:
 	MOVD	-104(R11), R10             // active trap pointer
+	CBZ	R10, reader_release
 	MOVD	$·interruptRequests(SB), R9
 	MOVD	$64, R12
 request_loop:

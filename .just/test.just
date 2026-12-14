@@ -64,7 +64,7 @@ semantic-corpus:
 
 # Run bounded fuzzing gates.
 fuzz duration=env('FUZZTIME', '5s'):
-    go test -tags=wago_regalloccheck ./src/core/runtime/gc/native -run '^$' -fuzz '^FuzzStructCardDifferential$' -fuzztime='{{ duration }}' -parallel=2
+    go test -tags=wago_regalloccheck ./src/core/compiler/frontend -run '^$' -fuzz '^FuzzLowerGCTypeDescs$' -fuzztime='{{ duration }}' -parallel=2
     go test -tags=wago_regalloccheck ./tests/support/regressioncorpus -run '^$' -fuzz '^FuzzValidateRelativePathAndRustScannerDoNotPanic$' -fuzztime='{{ duration }}'
     go test -tags=wago_regalloccheck ./tests/tools/regression-corpus -run '^$' -fuzz '^FuzzNormalizeWABTJSONDoesNotPanic$' -fuzztime='{{ duration }}'
     go test -tags=wago_regalloccheck ./src/wago -run '^$' -fuzz '^FuzzSpecTrapMatchingDoesNotPanic$' -fuzztime='{{ duration }}'

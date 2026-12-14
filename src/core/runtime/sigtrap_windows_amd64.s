@@ -78,6 +78,39 @@ next:
 	ADDQ	$32, R10
 	DECQ	R11
 	JNZ	scan
+
+	// Check v6 WasmGC 64 KiB null guard page: [cageBase, cageBase + 65536).
+	// Require CONTEXT.R12 (+216, gcCageBaseReg) == cageBase and CONTEXT.Rbx (+144) != 0.
+	LEAQ	·gcGuardRegionsOverflow(SB), DX
+	LEAQ	·gcGuardRegions(SB), R10
+	MOVQ	$256, R11
+gcscan:
+	MOVQ	0(R10), R9
+	TESTQ	R9, R9
+	JZ	gcnext
+	MOVQ	R14, AX
+	SUBQ	R9, AX
+	CMPQ	AX, $65536
+	JAE	gcnext
+	MOVQ	216(R15), AX            // CONTEXT.R12 (gcCageBaseReg)
+	CMPQ	AX, R9
+	JNE	gcnext
+	MOVQ	144(R15), AX            // CONTEXT.Rbx (primary linMem)
+	TESTQ	AX, AX
+	JZ	search
+	MOVL	$16, CX                 // TrapNullReference
+	JMP	settrap
+gcnext:
+	ADDQ	$8, R10
+	DECQ	R11
+	JNZ	gcscan
+	MOVQ	(DX), DX                // next overflow *gcGuardSegment
+	TESTQ	DX, DX
+	JZ	search
+	LEAQ	8(DX), R10              // &seg.entries[0]
+	MOVQ	$256, R11
+	JMP	gcscan
+
 search:
 	XORL	AX, AX
 done:

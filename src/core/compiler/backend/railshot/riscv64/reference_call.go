@@ -299,7 +299,8 @@ func (f *integerEmitter) tableReferenceForSubtype(slot int, wide bool, table uin
 	} else {
 		f.a.Ld(enc.X6, enc.X25, -abi.TableDirPtrOffset)
 		f.trap(trapIndirectBounds, f.a.BranchLong(enc.EQ, enc.X6, enc.Zero))
-		f.a.Ld(enc.X6, enc.X6, int32(table*8))
+		base, off := f.addressAt(enc.X6, int32(table*8), enc.Scratch1)
+		f.a.Ld(enc.X6, base, off)
 	}
 	f.trap(trapIndirectBounds, f.a.BranchLong(enc.EQ, enc.X6, enc.Zero))
 	f.a.Lwu(enc.X7, enc.X6, 0)

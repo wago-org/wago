@@ -529,15 +529,23 @@ func (m *Memory) validateLimits(min, max uint64, hasMax, addr64, shared bool) er
 	if sharedKnown {
 		providerShared = s.has(memoryStateDeclaredShared)
 	}
-	providerMax, providerHasMax := s.declaredLimits()
-	actualMin, actualMax := uint64(m.jm.CurrentPages()), uint64(m.jm.MaxPages())
-	s.mu.Unlock()
 	if sharedKnown && shared != providerShared {
+		s.mu.Unlock()
 		return fmt.Errorf("memory shared type mismatch: provider shared=%t, import shared=%t", providerShared, shared)
 	}
 	if shared && !providerShared {
+		s.mu.Unlock()
 		return fmt.Errorf("import requires shared memory, but provider is not shared")
 	}
+	// Pin host-created NewSharedMemory to the first importer's sharedness so
+	// shared and unshared importers cannot concurrently alias basedata slots.
+	if !sharedKnown && s.has(memoryStateWasmShared) {
+		s.set(memoryStateDeclaredShared, shared)
+		s.set(memoryStateWasmTypeKnown, true)
+	}
+	providerMax, providerHasMax := s.declaredLimits()
+	actualMin, actualMax := uint64(m.jm.CurrentPages()), uint64(m.jm.MaxPages())
+	s.mu.Unlock()
 	if limitsKnown && providerAddr64 != addr64 {
 		providerBits, importBits := 32, 32
 		if providerAddr64 {

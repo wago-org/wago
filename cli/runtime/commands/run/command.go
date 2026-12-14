@@ -177,6 +177,7 @@ func (cmd implementation) Run(ctx *command.Ctx) {
 	}
 	type invocation struct {
 		export  string
+		params  []wago.ValType
 		values  []uint64
 		results []wago.ValType
 	}
@@ -202,30 +203,42 @@ func (cmd implementation) Run(ctx *command.Ctx) {
 			fatal("%v", err)
 		}
 		invocations = append(invocations, invocation{
-			export: export, values: values, results: results,
+			export: export, params: params, values: values, results: results,
 		})
 		arguments = arguments[count:]
 	}
+	handleGuestExit := func(err error) {
+		var exit *wago.ExitError
+		if !errors.As(err, &exit) {
+			return
+		}
+		teardownErr := finish()
+		// A zero-code guest exit is success only when teardown also
+		// succeeds; otherwise os.Exit(0) would hide plugin Stop errors.
+		if exit.Code == 0 && teardownErr != nil {
+			ui.Fatal("run: teardown: %v", teardownErr)
+		}
+		os.Exit(int(exit.Code))
+	}
 	instance, err = instantiate(runtime, module, gc, configuredGC)
 	if err != nil {
+		handleGuestExit(err)
 		fatal("%v", friendlyInstantiationError(err))
 	}
 	for _, invocation := range invocations {
-		result, err := instance.Invoke(invocation.export, invocation.values...)
+		typedArgs := make([]wago.Value, len(invocation.values))
+		for i, bits := range invocation.values {
+			typedArgs[i] = wago.ValueOf(invocation.params[i], bits)
+		}
+		//lint:ignore SA1019 InvokeValues is required to dispatch Runtime invoke hooks.
+		typedResults, err := instance.InvokeValues(context.Background(), invocation.export, typedArgs...)
 		if err != nil {
-			if invocation.export == "_start" {
-				var exit *wago.ExitError
-				if errors.As(err, &exit) {
-					teardownErr := finish()
-					// A zero-code guest exit is success only when teardown also
-					// succeeds; otherwise os.Exit(0) would hide plugin Stop errors.
-					if exit.Code == 0 && teardownErr != nil {
-						ui.Fatal("run: teardown: %v", teardownErr)
-					}
-					os.Exit(int(exit.Code))
-				}
-			}
+			handleGuestExit(err)
 			fatal("%s %s", ui.Red("trap:"), trapReason(err))
+		}
+		result := make([]uint64, len(typedResults))
+		for i, value := range typedResults {
+			result[i] = value.Bits()
 		}
 		if output := format(result, invocation.results); output != "" {
 			fmt.Println(output)

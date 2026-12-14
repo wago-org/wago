@@ -214,7 +214,8 @@ func (f *fn) rewindOperandsAtBoundary() {
 }
 
 // moveSlots copies n canonical slots from [fromBase, fromBase+n) to
-// [toBase, toBase+n). Runs only right after flush, so X0 is free as scratch.
+// [toBase, toBase+n). Uses reserved backend scratch X17 so live allocatable GP
+// registers (such as X0 holding a branch condition or table index) survive.
 func (f *fn) moveSlots(fromBase, toBase, n int) {
 	if regallocCheckEnabled {
 		done := f.checkBeginSlots(fromBase, toBase, n)
@@ -225,8 +226,8 @@ func (f *fn) moveSlots(fromBase, toBase, n int) {
 		return
 	}
 	for i := 0; i < n; i++ {
-		f.ld64(X16, SP, f.spillOff(fromBase+i))
-		f.st64(SP, f.spillOff(toBase+i), X16)
+		f.ld64(X17, SP, f.spillOff(fromBase+i))
+		f.st64(SP, f.spillOff(toBase+i), X17)
 	}
 }
 

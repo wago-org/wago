@@ -18,19 +18,14 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
-	"os"
 
 	wago "github.com/wago-org/wago"
 )
 
-func loadGuest() ([]byte, error) {
-	wasm, err := os.ReadFile("examples/23-public-api/guest.wasm")
-	if os.IsNotExist(err) {
-		return os.ReadFile("guest.wasm") // Package tests run in this directory.
-	}
-	return wasm, err
-}
+//go:embed guest.wasm
+var guestWasm []byte
 
 func main() {
 	if err := run(context.Background()); err != nil {
@@ -39,10 +34,7 @@ func main() {
 }
 
 func run(ctx context.Context) error {
-	wasm, err := loadGuest()
-	if err != nil {
-		return err
-	}
+	wasm := guestWasm
 
 	add := func(a, b int32) int32 { return a + b }
 	imports := wago.NewImports()

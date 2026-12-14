@@ -1121,6 +1121,21 @@ func (f *fn) memLoad(r *wasm.Reader, size int, signed, wide bool) error {
 }
 
 // memStore lowers a scalar store of `size` bytes.
+// avoidRCXForDeferredBelow relocates a popped operand out of RCX when the
+// remaining address/destination operand on the stack is deferred and could
+// lower a variable shift (which claims RCX via spillIfUsed).
+func (f *fn) avoidRCXForDeferredBelow(reg Reg, owned bool) (Reg, bool) {
+	if reg != RCX || f.s.back() == nil || !f.s.back().isDeferred() {
+		return reg, owned
+	}
+	safe := f.allocReg(maskOf(RCX))
+	f.a.MovReg64(safe, reg)
+	if owned {
+		f.release(reg)
+	}
+	return safe, true
+}
+
 func (f *fn) memStore(r *wasm.Reader, size int) error {
 	memoryIndex, off, err := f.readMemArg(r)
 	if err != nil {
@@ -1129,7 +1144,7 @@ func (f *fn) memStore(r *wasm.Reader, size int) error {
 	if f.usesIndexedMemory(memoryIndex) {
 		f.materializePendingLoads()
 		f.invalidateStoreForward()
-		value := f.materialize(f.popValue())
+		value, _ := f.avoidRCXForDeferredBelow(f.materialize(f.popValue()), true)
 		f.pinned = f.pinned.add(value)
 		base, ea, disp := f.indexedMemAddr(memoryIndex, off, size)
 		f.a.StoreIdx(base, ea, value, disp, size)
@@ -1142,7 +1157,7 @@ func (f *fn) memStore(r *wasm.Reader, size int) error {
 	if f.memoryAddr64(0) {
 		f.materializePendingLoads()
 		f.invalidateStoreForward()
-		value := f.materialize(f.popValue())
+		value, _ := f.avoidRCXForDeferredBelow(f.materialize(f.popValue()), true)
 		f.pinned = f.pinned.add(value)
 		ea, eaOwned, _, disp := f.memAddr64(off, size)
 		f.a.StoreIdx(RBX, ea, value, disp, size)
@@ -1232,6 +1247,7 @@ func (f *fn) memStore(r *wasm.Reader, size int) error {
 	value := f.popValue()
 	vtyp := value.st.typ
 	vreg, vOwned := f.materializeRead(value)
+	vreg, vOwned = f.avoidRCXForDeferredBelow(vreg, vOwned)
 	f.pinned = f.pinned.add(vreg)
 	var read regallocReadMask
 	if regallocCheckEnabled {
@@ -1502,7 +1518,7 @@ func (f *fn) memoryInitConst(dataIdx uint32, n int) {
 	f.materializePendingLoads()
 	f.erase(f.s.back())
 	callerPins := f.pinned
-	src := f.materialize(f.popValue())
+	src, _ := f.avoidRCXForDeferredBelow(f.materialize(f.popValue()), true)
 	f.pinned = f.pinned.add(src)
 	dst := f.materialize(f.popValue())
 	f.pinned = f.pinned.add(dst)
@@ -2050,24 +2066,29 @@ func (f *fn) memoryGrow(r *wasm.Reader) error {
 	delta := f.materialize(f.popValue())
 	f.pinned = f.pinned.add(delta)
 	memory64 := f.memoryAddr64(memoryIndex)
-	failDelta := -1
-	if memory64 {
-		high := f.allocReg(maskOf(delta))
-		f.a.MovReg64(high, delta)
-		f.a.ShiftImm(5, high, 32, true)
-		f.a.TestSelf(high, true)
-		failDelta = f.a.JccPlaceholder(condNE)
-		f.release(high)
-	}
+	// Allocate all scratch registers before any conditional branch so spills
+	// or pinned-local relinquishments execute unconditionally on all paths.
 	res := f.allocReg(maskOf(delta))
 	base := RBX
-	dir := regNone
+	dir := f.allocReg(maskOf(delta).add(res))
 	entry := int32(0)
+	avoid := maskOf(delta).add(res).add(dir)
 	if memoryIndex != 0 {
-		dir = f.allocReg(maskOf(delta).add(res))
+		base = f.allocReg(avoid)
+		avoid = avoid.add(base)
+	}
+	nw := f.allocReg(avoid)
+	mx := f.allocReg(avoid.add(nw))
+	failDelta := -1
+	if memory64 {
+		f.a.MovReg64(nw, delta)
+		f.a.ShiftImm(5, nw, 32, true)
+		f.a.TestSelf(nw, true)
+		failDelta = f.a.JccPlaceholder(condNE)
+	}
+	if memoryIndex != 0 {
 		f.a.Load64(dir, RBX, -offMemoryDirPtr)
 		entry = int32(memoryIndex) * abi.MemoryDirEntryBytes
-		base = f.allocReg(maskOf(delta).add(res).add(dir))
 		f.a.Load64(base, dir, entry)
 	}
 	f.a.Load32(res, base, -bdCurPages) // old pages — the success result
@@ -2076,21 +2097,14 @@ func (f *fn) memoryGrow(r *wasm.Reader) error {
 	// as a cheap size query by generated runtimes.
 	f.a.TestSelf(delta, false)
 	zeroDelta := f.a.JccPlaceholder(condE)
-	avoid := maskOf(delta).add(res).add(base)
-	if dir != regNone {
-		avoid = avoid.add(dir)
-	}
-	nw := f.allocReg(avoid)
 	f.a.MovRegReg32(nw, res)
 	f.a.Add32(nw, delta) // new = old + delta; CF on u32 overflow
 	failOverflow := f.a.JccPlaceholder(condB)
-	mx := f.allocReg(avoid.add(nw))
 	f.a.Load32(mx, base, -bdMaxPages)
 	f.a.Cmp32(nw, mx)
 	failMax := f.a.JccPlaceholder(condA) // new > declared/runtime max
 	noPolicyDir := -1
 	if memoryIndex == 0 {
-		dir = f.allocReg(avoid.add(nw).add(mx))
 		f.a.Load64(dir, RBX, -offMemoryDirPtr)
 		f.a.TestSelf(dir, true)
 		noPolicyDir = f.a.JccPlaceholder(condE)
@@ -2267,17 +2281,27 @@ func (f *fn) memoryFillConst(n int, memoryIndex uint32) {
 	f.stats.peep("memfill-unroll")
 	f.materializePendingLoads() // pending loads must read pre-fill memory
 	f.erase(f.s.back())         // n (const)
-	valElem := f.popValue()
 	pat := regNone
-	if n > 0 {
+	if n == 0 {
+		f.dropValue()
+	} else {
+		valElem := f.popValue()
 		if valElem.st.kind == stConst {
 			b := uint64(valElem.st.cval) & 0xFF
-			pat = f.allocReg(0)
+			avoid := regMask(0)
+			if f.s.back() != nil && f.s.back().isDeferred() {
+				avoid = maskOf(RCX)
+			}
+			pat = f.allocReg(avoid)
 			f.a.MovImm64(pat, b*0x0101010101010101)
 		} else {
 			v := f.materialize(valElem)  // owned: the low-byte mask below mutates it
 			f.a.AluRI(4, v, 0xFF, false) // v &= 0xFF (only AL matters, like rep stosb)
-			pat = f.allocReg(maskOf(v))
+			avoid := maskOf(v)
+			if f.s.back() != nil && f.s.back().isDeferred() {
+				avoid = avoid.add(RCX)
+			}
+			pat = f.allocReg(avoid)
 			f.a.MovImm64(pat, 0x0101010101010101)
 			f.a.IMul(pat, v, true) // replicate the byte across all 8 lanes
 			f.release(v)
@@ -2321,6 +2345,7 @@ func (f *fn) memoryCopyConst(n int, dstMemory, srcMemory uint32) {
 	f.erase(f.s.back()) // n (const)
 	srcMinimum := f.minimumMemoryAccess(srcMemory, 0, n)
 	src, srcOwned := f.materializeRead(f.popValue())
+	src, srcOwned = f.avoidRCXForDeferredBelow(src, srcOwned)
 	f.pinned = f.pinned.add(src)
 	dstMinimum := f.minimumMemoryAccess(dstMemory, 0, n)
 	dst, dstOwned := f.materializeRead(f.popValue())

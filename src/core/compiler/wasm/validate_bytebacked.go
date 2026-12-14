@@ -432,7 +432,9 @@ func (v *funcValidator) directElemRefType(index uint32) (RefType, error) {
 	}
 	e := &v.direct.elements[index]
 	switch e.kind {
-	case ElemFuncs, ElemFuncExprs:
+	case ElemFuncs:
+		return Ref(false, AbsHeap(HeapFunc), false), nil
+	case ElemFuncExprs:
 		return FuncRef.Ref(), nil
 	case ElemTypedExprs:
 		return e.ref, nil

@@ -147,12 +147,15 @@ func (in *Instance) closeOnce() error {
 	}
 	activeInvocations := previousInvocations & instanceInvocationCount
 	in.lifeMu.Lock()
-	if functionCodeForImage && activeInvocations != 0 && len(in.trap) >= 4 {
+	if functionCodeForImage && activeInvocations != 0 && in.invocationState.Load()&instanceInvocationCount != 0 && len(in.trap) >= 4 {
 		// Host re-entry swaps the trap slice under lifeMu, so Close observes one
 		// complete active slice header before requesting interruption.
 		in.closeState.Load().interruptStop = runtime.RequestInterruptAsync(in.trap)
 	}
 	in.lifeMu.Unlock()
+	if in.invocationState.Load()&instanceInvocationCount == 0 {
+		in.stopCloseInterrupt()
+	}
 
 	if pluginRuntimeBuilt {
 		in.prepareInstanceCloseHooks(appendStep)
@@ -328,6 +331,7 @@ func (in *Instance) endInvocation() {
 			continue
 		}
 		if next == instanceInvocationClosed {
+			in.stopCloseInterrupt()
 			if closeState := in.closeState.Load(); closeState != nil {
 				closeState.signalQuiesced()
 			}
@@ -611,14 +615,24 @@ func (in *Instance) constructionReservationSnapshot() pluginReservation {
 	return reservation
 }
 
+func (in *Instance) stopCloseInterrupt() {
+	in.lifeMu.Lock()
+	var stop func()
+	if state := in.closeState.Load(); state != nil && state.interruptStop != nil {
+		stop = state.interruptStop
+		state.interruptStop = nil
+	}
+	in.lifeMu.Unlock()
+	if stop != nil {
+		stop()
+	}
+}
+
 // releaseResources performs the physical teardown after tryFinalize has claimed
 // it by setting resourcesClosed under lifeMu.
 func (in *Instance) releaseResources(cleanup *resourceCleanup) {
 	if in.clearLazyBacking() {
-		if state := in.closeState.Load(); state != nil && state.interruptStop != nil {
-			state.interruptStop()
-			state.interruptStop = nil
-		}
+		in.stopCloseInterrupt()
 		in.c.releaseCode()
 		if in.rt != nil {
 			in.rt.detachInstance(in)
@@ -630,10 +644,7 @@ func (in *Instance) releaseResources(cleanup *resourceCleanup) {
 		span := in.beginProfileLifecycle("physical-release")
 		defer finishProfileBoundary(span, nil)
 	}
-	if state := in.closeState.Load(); state != nil && state.interruptStop != nil {
-		state.interruptStop()
-		state.interruptStop = nil
-	}
+	in.stopCloseInterrupt()
 	// Every imported raw-pointer dependency remains attached until physical
 	// release. A table/global/token or downstream function importer may keep this
 	// instance's native code and context callable after logical Close.

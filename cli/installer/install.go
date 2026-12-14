@@ -154,6 +154,7 @@ func (i *installer) run() error {
 		fmt.Fprintln(i.out, "Cancelled.")
 		return nil
 	}
+	i.pathInitiallyReady = pathContains(i.binDir)
 	i.installLocation()
 	if i.dryRun {
 		i.plan()
@@ -305,20 +306,25 @@ func (i *installer) detail(label, value string) {
 }
 
 func (i *installer) begin(label string) {
+	if i.progressActive {
+		i.stopProgress()
+	}
 	if stderrIsConsole() {
-		i.progressStop = make(chan struct{})
-		i.progressDone = make(chan struct{})
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		i.progressStop = stop
+		i.progressDone = done
 		i.progressActive = true
 		s := colors()
 		go func() {
-			defer close(i.progressDone)
+			defer close(done)
 			ticker := time.NewTicker(80 * time.Millisecond)
 			defer ticker.Stop()
 			for index := 0; ; index++ {
 				clearProgressLine()
 				fmt.Fprintf(i.out, "%s%s%s %s", s.dim, spinnerFrames[index%len(spinnerFrames)], s.reset, label)
 				select {
-				case <-i.progressStop:
+				case <-stop:
 					clearProgressLine()
 					return
 				case <-ticker.C:

@@ -833,7 +833,13 @@ func (f *fn) opThrow(r *wasm.Reader) error {
 	// throws take the ordinary trap path, which already does this.
 	f.storeGlobalPins(X16, true)
 	f.ld64(X16, linMemReg, -int32(offEHTagDirPtr))
-	f.ld64(X16, X16, int32(tag*8))
+	if tag <= 4095 {
+		f.ld64(X16, X16, int32(tag*8))
+	} else {
+		f.a.MovImm64(X17, uint64(tag)*8)
+		f.a.Add64(X16, X16, X17)
+		f.ld64(X16, X16, 0)
+	}
 	f.st64(ehReg, ehTagOff, X16)
 	base := len(types) - len(ft.Params)
 	var gcLanes uint32
@@ -967,9 +973,7 @@ func (f *fn) emitEHHandler(fr *ctrlFrame) {
 	eh := f.ensureFrameEH(fr)
 	recordOff := f.ehRecordOff(int(eh.recordIndex))
 	handlerPos := f.a.Len()
-	if !f.a.PatchAdr(int(eh.targetSite), handlerPos) {
-		panic("arm64: exception handler ADR out of range")
-	}
+	f.patchAdr(int(eh.targetSite), handlerPos)
 	// A handler jump bypasses the normal cross-instance call continuation. Restore
 	// every per-instance basedata pointer before dispatch so tag matching and the
 	// catch continuation observe the owner, even when caller and callee share Memory.
@@ -991,9 +995,15 @@ func (f *fn) emitEHHandler(fr *ctrlFrame) {
 			dispatchN = i + 1
 			break
 		}
-		f.ld64(X16, ehReg, ehTagOff)
 		f.ld64(X17, linMemReg, -int32(offEHTagDirPtr))
-		f.ld64(X17, X17, int32(clause.tag*8))
+		if clause.tag <= 4095 {
+			f.ld64(X17, X17, int32(clause.tag*8))
+		} else {
+			f.a.MovImm64(X16, uint64(clause.tag)*8)
+			f.a.Add64(X17, X17, X16)
+			f.ld64(X17, X17, 0)
+		}
+		f.ld64(X16, ehReg, ehTagOff)
 		f.cmpRR(X16, X17, true)
 		clause.matchSite = uint32(f.a.Bcond(condE))
 	}

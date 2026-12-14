@@ -433,6 +433,7 @@ func (c *Cage) AllocBlock(storeID uint32, allocCycle uint64, kind ChunkKind) (*B
 		idx = c.nextChunk
 		c.nextChunk += n
 		if err := c.ensureCardPagesLocked(idx, n); err != nil {
+			c.nextChunk -= n
 			c.mu.Unlock()
 			return nil, err
 		}
@@ -440,6 +441,15 @@ func (c *Cage) AllocBlock(storeID uint32, allocCycle uint64, kind ChunkKind) (*B
 
 		batchAddr := c.ChunkAddr(idx)
 		if err := commitVirtual(batchAddr, uintptr(n)*ChunkSize); err != nil {
+			c.mu.Lock()
+			if c.nextChunk == idx+n {
+				c.nextChunk = idx
+			} else {
+				for k := uint32(0); k < n; k++ {
+					c.decommitted = append(c.decommitted, idx+k)
+				}
+			}
+			c.mu.Unlock()
 			return nil, err
 		}
 		c.committedCnt.Add(int64(n))
@@ -461,6 +471,11 @@ func (c *Cage) AllocBlock(storeID uint32, allocCycle uint64, kind ChunkKind) (*B
 		return hdr, nil
 	}
 	if err := c.ensureCardPagesLocked(idx, 1); err != nil {
+		if needCommit {
+			c.decommitted = append(c.decommitted, idx)
+		} else {
+			c.freeSingle = append(c.freeSingle, idx)
+		}
 		c.mu.Unlock()
 		return nil, err
 	}
@@ -469,6 +484,9 @@ func (c *Cage) AllocBlock(storeID uint32, allocCycle uint64, kind ChunkKind) (*B
 	addr := c.ChunkAddr(idx)
 	if needCommit {
 		if err := commitVirtual(addr, ChunkSize); err != nil {
+			c.mu.Lock()
+			c.decommitted = append(c.decommitted, idx)
+			c.mu.Unlock()
 			return nil, err
 		}
 		c.committedCnt.Add(1)
@@ -569,6 +587,11 @@ func (c *Cage) AllocLOS(storeID uint32, allocCycle uint64, objectBytes uint32, p
 		c.nextChunk += numChunks
 	}
 	if err := c.ensureCardPagesLocked(startIdx, numChunks); err != nil {
+		if !found {
+			c.nextChunk -= numChunks
+		} else {
+			c.freeExtents = append(c.freeExtents, extent{start: startIdx, count: numChunks})
+		}
 		c.mu.Unlock()
 		return nil, err
 	}
@@ -577,6 +600,13 @@ func (c *Cage) AllocLOS(storeID uint32, allocCycle uint64, objectBytes uint32, p
 	addr := c.ChunkAddr(startIdx)
 	if !fromWarm {
 		if err := commitVirtual(addr, uintptr(numChunks)*ChunkSize); err != nil {
+			c.mu.Lock()
+			if !found && c.nextChunk == startIdx+numChunks {
+				c.nextChunk = startIdx
+			} else {
+				c.freeExtents = append(c.freeExtents, extent{start: startIdx, count: numChunks})
+			}
+			c.mu.Unlock()
 			return nil, err
 		}
 		c.committedCnt.Add(int64(numChunks))
@@ -634,6 +664,11 @@ func (c *Cage) AllocNurserySlab(allocCycle uint64, numChunks uint32) (start, end
 		c.nextChunk += numChunks
 	}
 	if err := c.ensureCardPagesLocked(startIdx, numChunks); err != nil {
+		if !found {
+			c.nextChunk -= numChunks
+		} else {
+			c.freeExtents = append(c.freeExtents, extent{start: startIdx, count: numChunks})
+		}
 		c.mu.Unlock()
 		return 0, 0, 0, err
 	}
@@ -642,6 +677,13 @@ func (c *Cage) AllocNurserySlab(allocCycle uint64, numChunks uint32) (start, end
 	addr := c.ChunkAddr(startIdx)
 	sizeBytes := uintptr(numChunks) * ChunkSize
 	if err := commitVirtual(addr, sizeBytes); err != nil {
+		c.mu.Lock()
+		if !found && c.nextChunk == startIdx+numChunks {
+			c.nextChunk = startIdx
+		} else {
+			c.freeExtents = append(c.freeExtents, extent{start: startIdx, count: numChunks})
+		}
+		c.mu.Unlock()
 		return 0, 0, 0, err
 	}
 	c.committedCnt.Add(int64(numChunks))

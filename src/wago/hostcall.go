@@ -35,7 +35,7 @@ type HostModule interface {
 type sameInvocationReentryKey struct{}
 
 func sameInvocationReentryAllowed(ctx context.Context) bool {
-	if ctx == nil {
+	if ctx == nil || ctx == context.Background() || ctx == context.TODO() {
 		return false
 	}
 	scope, _ := ctx.Value(sameInvocationReentryKey{}).(*SameInvocationReentryScope)

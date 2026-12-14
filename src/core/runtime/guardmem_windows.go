@@ -26,7 +26,7 @@ const (
 	pageNoAccess     = 0x01
 )
 
-var guardReserveBytes = uintptr(roundUpPage(int(uintptr(basedataSize) + maxLinMemBytes + offsetGuardBytes)))
+var guardReserveBytes = uintptr(roundUpPage(int(uintptr(wasmPageBytes) + maxLinMemBytes + offsetGuardBytes)))
 
 func NewJobMemoryGuarded(linBytes, maxBytes int) (*JobMemory, error) {
 	if err := validateGuardedJobMemorySizes(linBytes, maxBytes); err != nil {
@@ -62,6 +62,7 @@ func NewJobMemoryGuarded(linBytes, maxBytes int) (*JobMemory, error) {
 }
 
 func (j *JobMemory) putGuardedSizeCaches(linBytes, maxBytes int) {
+	j.hostCommitted.Store(uint64(linBytes))
 	j.putU32(offActualLinMemByteSize, uint32(linBytes))
 	j.putU64(offActualLinMemByteSize64, uint64(linBytes))
 	j.putU32(offLinMemWasmSize, uint32(linBytes/wasmPageBytes))
@@ -146,11 +147,14 @@ func (j *JobMemory) rearmGuarded(linBytes, maxBytes int) error {
 	j.linLen = linBytes
 	clear(j.mem[:j.linOff])
 	j.putGuardedSizeCaches(linBytes, maxBytes)
+	j.SetGuardOwner(j.reserveBase + uintptr(j.linOff))
 	return nil
 }
 
 func growGuardedHostView(j *JobMemory, logicalBytes int) error {
-	committed := len(j.mem) - j.linOff
+	j.hostViewMu.Lock()
+	defer j.hostViewMu.Unlock()
+	committed := int(j.hostCommitted.Load())
 	if logicalBytes <= committed {
 		return nil
 	}
@@ -160,7 +164,7 @@ func growGuardedHostView(j *JobMemory, logicalBytes int) error {
 	if ptr != addr {
 		return fmt.Errorf("guard VirtualAlloc host view: %w", callErr)
 	}
-	j.mem = unsafe.Slice((*byte)(offHeapPointer(j.reserveBase)), j.linOff+logicalBytes)
+	j.hostCommitted.Store(uint64(logicalBytes))
 	return nil
 }
 
@@ -243,8 +247,11 @@ func (e *Engine) CallGuarded(code uintptr, serArgs []byte, linMemBase uintptr, t
 	if err := validateTrapBuffer(trap); err != nil {
 		return err
 	}
-	clearTrapUnlessInterrupted(trap)
+	interrupted := clearTrapUnlessInterrupted(trap)
 	j.putU64(abi.TrapCellPtrOffset, uint64(slicePtr(trap)))
+	if interrupted {
+		return trapErrorFromBuffer(TrapInterrupted, trap)
+	}
 	enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
 	goruntime.KeepAlive(serArgs)
 	goruntime.KeepAlive(trap)

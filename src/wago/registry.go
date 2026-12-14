@@ -124,7 +124,9 @@ func (r *Registrar) GuestCapability(cap Capability, opts ...CapabilityOption) er
 	}
 	spec := capabilitySpec{cap: cap}
 	for _, opt := range opts {
-		opt(&spec)
+		if opt != nil {
+			opt(&spec)
+		}
 	}
 	r.caps = append(r.caps, spec)
 	return nil

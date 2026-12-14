@@ -356,7 +356,9 @@ func (v *funcValidator) elemRefType(index uint32) (RefType, error) {
 	}
 	e := &v.m.Elements[index]
 	switch e.Kind.Kind {
-	case ElemFuncs, ElemFuncExprs:
+	case ElemFuncs:
+		return Ref(false, AbsHeap(HeapFunc), false), nil
+	case ElemFuncExprs:
 		return FuncRef.Ref(), nil
 	case ElemTypedExprs:
 		return e.Kind.Ref, nil

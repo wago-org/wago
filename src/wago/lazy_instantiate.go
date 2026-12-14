@@ -555,6 +555,7 @@ func (b *instanceBuilder) tryLazyInstantiate(mappingOwner *Compiled) (*Instance,
 	if c.allowsIndependentInstanceExecution(imports, independentInstances) {
 		in.executionFlags.Store(executionFlagIndependent)
 	}
+	opts.startContext = nil
 	in.setLazyBacking(&lazyInstanceBacking{
 		mappingOwner: mappingOwner,
 		opts:         opts,
@@ -870,7 +871,7 @@ func (rt *Runtime) tryFastLazyInstantiate(ctx context.Context, mod *Module) (*In
 
 	lb.mappingOwner = mappingOwner
 	lb.opts = rt.cfg.instanceExecutionOptions(mod.independentInstances)
-	lb.opts.startContext = ctx
+	lb.opts.startContext = nil
 	lb.opts.ownedImports = true
 	lb.opts.store = rt.references()
 	lb.opts.runtime = rt

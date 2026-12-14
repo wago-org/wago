@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wago-org/wago/cli/internal/automation"
 	managerprogress "github.com/wago-org/wago/cli/manager/internal/progress"
 	"github.com/wago-org/wago/internal/actionartifact"
 	"github.com/wago-org/wago/internal/wagopaths"
@@ -435,6 +436,12 @@ func resolveRunnerVersionContext(ctx context.Context, ver string, progress *mana
 		progress.Begin("resolving release")
 	}
 	if ver == "canary" {
+		if err := automation.RequireOnline("canary artifact discovery"); err != nil {
+			if progress != nil {
+				progress.Fail("offline")
+			}
+			return "", false, err
+		}
 		sha, canaryErr := latestCanaryCommit(ctx, actionartifact.Config{
 			CatalogURL: actionsArtifactCatalog(),
 			Repository: "wago-org/wago",
@@ -507,6 +514,9 @@ func installRunnerPayloadContext(ctx context.Context, ref string, profile wagopa
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
+		if automation.Offline() {
+			return err
+		}
 		return buildRunnerSource(ctx, ref, profile, build, dest, progress)
 	}
 	if !sourceOnly {
@@ -570,6 +580,9 @@ func installManagerPayloadContext(ctx context.Context, resolved, dest string, so
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
+		}
+		if automation.Offline() {
+			return err
 		}
 		return buildManagerSource(ctx, resolved, dest, progress)
 	}

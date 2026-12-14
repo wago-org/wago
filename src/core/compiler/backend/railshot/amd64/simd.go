@@ -623,10 +623,9 @@ func (f *fn) forwardV128Local(x int, immediateSIMD bool) bool {
 			continue
 		}
 		facts := e.st.valueFacts()
-		if immediateSIMD {
-			// The following SIMD opcode consumes this top-of-stack read before
-			// the older tee value can be released. Model it as a borrowed local
-			// register so three-operand instructions read it in place.
+		if immediateSIMD && e == f.s.back() && f.freeFReg(0) != regNone {
+			// Only borrow as stLocalReg when at least one XMM register is free so
+			// the next SIMD consumer cannot evict e before reading the alias.
 			f.pushValue(storage{kind: stLocalReg, typ: mtV128, reg: e.st.reg, aux: uint32(x), meta: uint8(facts)})
 			f.stats.peep("simd-local-forward")
 			return true
@@ -2507,7 +2506,7 @@ func (f *fn) v128LoadExtend(r *wasm.Reader, sub uint32) error {
 		return err
 	}
 	base, ea, disp, baseOwned, eaOwned := f.simdMemAddr(memoryIndex, off, 8)
-	t := f.allocReg(0)
+	t := f.allocReg(maskOf(base, ea))
 	f.a.LoadIdx(t, base, ea, disp, 8, false, true)
 	f.releaseSIMDMemAddr(base, ea, baseOwned, eaOwned)
 	x := f.allocFReg(0)
@@ -2572,7 +2571,7 @@ func (f *fn) v128LoadSplat(r *wasm.Reader, sub uint32) error {
 	}
 	size := simdLoadSplatSize(sub)
 	base, ea, disp, baseOwned, eaOwned := f.simdMemAddr(memoryIndex, off, size)
-	t := f.allocReg(0)
+	t := f.allocReg(maskOf(base, ea))
 	f.a.LoadIdx(t, base, ea, disp, size, false, size == 8)
 	f.releaseSIMDMemAddr(base, ea, baseOwned, eaOwned)
 	x := f.v128SplatScalar(t, size)
@@ -2598,7 +2597,7 @@ func (f *fn) v128LoadZero(r *wasm.Reader, sub uint32) error {
 	}
 	size := simdLoadZeroSize(sub)
 	base, ea, disp, baseOwned, eaOwned := f.simdMemAddr(memoryIndex, off, size)
-	t := f.allocReg(0)
+	t := f.allocReg(maskOf(base, ea))
 	f.a.LoadIdx(t, base, ea, disp, size, false, size == 8)
 	f.releaseSIMDMemAddr(base, ea, baseOwned, eaOwned)
 	x := f.allocFReg(0)
@@ -2659,7 +2658,7 @@ func (f *fn) v128LoadLane(r *wasm.Reader, sub uint32) error {
 	x := f.materializeV128(v)
 	f.fpinned = f.fpinned.add(x)
 	base, ea, disp, baseOwned, eaOwned := f.simdMemAddr(memoryIndex, off, size)
-	t := f.allocReg(0)
+	t := f.allocReg(maskOf(base, ea))
 	f.a.LoadIdx(t, base, ea, disp, size, false, size == 8)
 	f.releaseSIMDMemAddr(base, ea, baseOwned, eaOwned)
 	f.fpinned = f.fpinned.remove(x)
@@ -2694,7 +2693,7 @@ func (f *fn) v128StoreLane(r *wasm.Reader, sub uint32) error {
 	x := f.materializeV128(v)
 	f.fpinned = f.fpinned.add(x)
 	base, ea, disp, baseOwned, eaOwned := f.simdMemAddr(memoryIndex, off, size)
-	t := f.allocReg(0)
+	t := f.allocReg(maskOf(base, ea))
 	switch size {
 	case 1:
 		f.emitPextrLane(t, x, lane, 1)

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build (((linux || darwin || windows) && (amd64 || arm64)) || (linux && riscv64 && !tinygo && !wago_target_tinygo)) && !(darwin && arm64 && !tinygo && !wago_target_tinygo)
+//go:build (((linux || darwin || windows) && (amd64 || arm64)) || (linux && riscv64 && !tinygo && !wago_target_tinygo)) && !(darwin && arm64 && !tinygo && !wago_target_tinygo && !wago_standalone_no_plugins)
 
 package runtime
 

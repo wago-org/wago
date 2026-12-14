@@ -584,10 +584,10 @@ func (f *fn) emitConstFillLoop(source *wasm.Reader) {
 				}
 			} else {
 				if typ == mtF64 {
-					f.a.LdrD(vFill, SP, f.localOff(p.valLocal))
+					f.a.FLoadDisp(vFill, SP, f.localOff(p.valLocal), true)
 					f.a.NeonDupD(vFill, vFill)
 				} else {
-					f.a.LdrS(vFill, SP, f.localOff(p.valLocal))
+					f.a.FLoadDisp(vFill, SP, f.localOff(p.valLocal), false)
 					f.a.NeonDupS(vFill, vFill)
 				}
 			}

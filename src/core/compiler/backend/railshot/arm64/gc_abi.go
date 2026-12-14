@@ -1840,7 +1840,8 @@ func (f *fn) v6StackHasLocalBelowTop(lidx uint32) bool {
 	}
 	for id := f.s.baseOfValentBlock(top).prev; id != sentinelNodeID; id = f.s.node(id).prev {
 		n := f.s.node(id)
-		if (n.st.kind == stLocalReg || n.st.kind == stLocalRef) && n.st.aux == lidx {
+		if ((n.st.kind == stLocalReg || n.st.kind == stLocalRef) && n.st.aux == lidx) ||
+			(n.st.kind == stMemRef && (n.st.memBorrow() == int(lidx) || n.st.memAliasLocal() == int(lidx))) {
 			return true
 		}
 	}
@@ -1860,7 +1861,8 @@ func (f *fn) v6StackHasLocalBelowTop2(lidx uint32) bool {
 	}
 	for id := f.s.baseOfValentBlock(f.s.node(prev)).prev; id != sentinelNodeID; id = f.s.node(id).prev {
 		n := f.s.node(id)
-		if (n.st.kind == stLocalReg || n.st.kind == stLocalRef) && n.st.aux == lidx {
+		if ((n.st.kind == stLocalReg || n.st.kind == stLocalRef) && n.st.aux == lidx) ||
+			(n.st.kind == stMemRef && (n.st.memBorrow() == int(lidx) || n.st.memAliasLocal() == int(lidx))) {
 			return true
 		}
 	}
@@ -3398,12 +3400,7 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 		}
 		switch op {
 		case 0x02, 0x03, 0x04: // block, loop, if
-			if nb, ok := scan.Peek(); ok && (nb == 0x63 || nb == 0x64) {
-				_, _ = scan.Byte()
-				if _, _, err := scan.RefHeapType(); err != nil {
-					return
-				}
-			} else if _, err := scan.I64(); err != nil {
+			if f.classifier.SkipImmediate(&scan, op) != nil {
 				return
 			}
 			if op == 0x03 {

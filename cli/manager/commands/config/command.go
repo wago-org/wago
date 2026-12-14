@@ -58,6 +58,9 @@ func Command(environment interface {
 			},
 		},
 		Run: func(ctx *command.Ctx) {
+			if len(ctx.Args) != 0 {
+				ui.Usage("config: unexpected argument %q (put flags after the subcommand)", ctx.Args[0])
+			}
 			request := options.Request{Action: options.Interactive, Experimental: ctx.Bool("experimental")}
 			if err := options.ApplyScope(ctx, &request); err != nil {
 				ui.Usage("config: %v", err)

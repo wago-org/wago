@@ -446,11 +446,17 @@ func (f *fn) tableGrow(r *wasm.Reader) error {
 	ref := f.materialize(f.popValue())
 	f.pinned = f.pinned.add(ref)
 	valSlot := f.allocSpillSlots(runtime.TableEntryBytes / 8)
-	tbl := f.allocReg(maskOf(delta).add(ref))
+	// Snapshot the descriptor and allocate scratch registers before any
+	// conditional branch so spills/relinquishments run unconditionally.
+	f.snapshotFuncrefDescriptor(ref, valSlot)
+	f.pinned = f.pinned.remove(ref)
+	f.release(ref)
+	tbl := f.allocReg(maskOf(delta))
 	f.loadTableDescriptor(tbl, tableIdx)
-	old := f.allocReg(maskOf(delta).add(ref).add(tbl))
+	old := f.allocReg(maskOf(delta).add(tbl))
 	f.a.Load32(old, tbl, 0)
-	nw := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old))
+	nw := f.allocReg(maskOf(delta).add(tbl).add(old))
+	max := f.allocReg(maskOf(delta).add(tbl).add(old).add(nw))
 	addr64 := f.tableAddr64(tableIdx)
 	if addr64 {
 		f.a.MovReg64(nw, old)
@@ -460,7 +466,6 @@ func (f *fn) tableGrow(r *wasm.Reader) error {
 		f.a.Add32(nw, delta)
 	}
 	failOverflow := f.a.JccPlaceholder(condB)
-	max := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old).add(nw))
 	f.a.Load32(max, tbl, 4)
 	if addr64 {
 		f.a.Cmp64(nw, max)
@@ -468,16 +473,11 @@ func (f *fn) tableGrow(r *wasm.Reader) error {
 		f.a.Cmp32(nw, max)
 	}
 	failMax := f.a.JccPlaceholder(condA)
-	f.release(max)
 	// table.grow keeps the descriptor pointer, old length, and new length live
-	// across descriptor snapshotting and the fill loop. Those helpers allocate
-	// scratch registers internally, so protect these fixed live temporaries just
-	// like table.fill protects its destination/count registers.
+	// across the fill loop. Reuse max as dst so no register allocation occurs
+	// after failOverflow/failMax.
 	f.pinned = f.pinned.add(tbl).add(old).add(nw)
-	f.snapshotFuncrefDescriptor(ref, valSlot)
-	f.pinned = f.pinned.remove(ref)
-	f.release(ref)
-	dst := f.allocReg(maskOf(delta).add(tbl).add(old).add(nw))
+	dst := max
 	f.a.MovRegReg32(dst, old)
 	f.tableEntryAddr(dst, tbl)
 	f.fillTableEntries(dst, delta, valSlot, vec)
@@ -519,6 +519,7 @@ func (f *fn) externrefTableGrow(tableIdx uint32) error {
 	old := f.allocReg(maskOf(delta).add(ref).add(tbl))
 	f.a.Load32(old, tbl, 0)
 	nw := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old))
+	max := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old).add(nw))
 	addr64 := f.tableAddr64(tableIdx)
 	if addr64 {
 		f.a.MovReg64(nw, old)
@@ -528,7 +529,6 @@ func (f *fn) externrefTableGrow(tableIdx uint32) error {
 		f.a.Add32(nw, delta)
 	}
 	failOverflow := f.a.JccPlaceholder(condB)
-	max := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old).add(nw))
 	f.a.Load32(max, tbl, 4)
 	if addr64 {
 		f.a.Cmp64(nw, max)
@@ -536,9 +536,8 @@ func (f *fn) externrefTableGrow(tableIdx uint32) error {
 		f.a.Cmp32(nw, max)
 	}
 	failMax := f.a.JccPlaceholder(condA)
-	f.release(max)
 	f.pinned = f.pinned.add(tbl).add(old).add(nw)
-	dst := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old).add(nw))
+	dst := max
 	f.a.MovRegReg32(dst, old)
 	f.typedTableEntryAddr(dst, tbl, tableIdx)
 	if f.gcV6ABI {
@@ -613,7 +612,7 @@ func (f *fn) tableSet(r *wasm.Reader) error {
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(tableIdx)})
 		return f.callGCStructHelper(gcStructTableSet, []wasm.ValType{indexType, wasm.RefVal(tt.Ref), wasm.I32}, nil)
 	}
-	ref := f.materialize(f.popValue())
+	ref, _ := f.avoidRCXForDeferredBelow(f.materialize(f.popValue()), true)
 	f.pinned = f.pinned.add(ref)
 	entry, tbl := f.checkedTableEntryAddr(f.materialize(f.popValue()), tableIdx)
 	f.pinned = f.pinned.add(entry)
@@ -736,6 +735,7 @@ func (f *fn) snapshotFuncrefDescriptor(ref Reg, slot int) {
 }
 
 func (f *fn) fillTableEntries(dst, count Reg, slot int, vec Reg) {
+	tmp := f.allocReg(maskOf(dst).add(count))
 	f.a.TestSelf(count, true)
 	done := f.a.JccPlaceholder(condE)
 	finished := -1
@@ -755,12 +755,10 @@ func (f *fn) fillTableEntries(dst, count Reg, slot int, vec Reg) {
 		f.a.PatchRel32(scalar, f.a.Len())
 	}
 	scalarLoop := f.a.Len()
-	tmp := f.allocReg(maskOf(dst).add(count))
 	for i, off := 0, int32(0); off < runtime.TableEntryBytes; i, off = i+1, off+8 {
 		f.a.Load64(tmp, RSP, f.spillOff(slot+i))
 		f.a.Store64(dst, off, tmp)
 	}
-	f.release(tmp)
 	f.a.LeaDisp(dst, dst, runtime.TableEntryBytes)
 	f.unitAdjust(count, true, false)
 	f.a.PatchRel32(f.a.JccPlaceholder(condNE), scalarLoop)
@@ -768,6 +766,7 @@ func (f *fn) fillTableEntries(dst, count Reg, slot int, vec Reg) {
 		f.a.PatchRel32(finished, f.a.Len())
 	}
 	f.a.PatchRel32(done, f.a.Len())
+	f.release(tmp)
 }
 
 func (f *fn) fillExternrefEntries(dst, count, ref Reg) {

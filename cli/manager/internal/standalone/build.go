@@ -82,6 +82,13 @@ var (
 func DefaultOutput(input string, target Target) string {
 	extension := filepath.Ext(input)
 	output := strings.TrimSuffix(input, extension)
+	base := filepath.Base(input)
+	if extension == base || output == "" || strings.HasSuffix(output, string(filepath.Separator)) {
+		output = input
+		if target.OS != "windows" {
+			output += ".out"
+		}
+	}
 	if target.OS == "windows" {
 		output += ".exe"
 	}
@@ -137,6 +144,18 @@ func Build(request Request) (Result, error) {
 	if filepath.Clean(input) == filepath.Clean(output) {
 		return Result{}, fmt.Errorf("output path must differ from input")
 	}
+	inInfo, err := os.Stat(input)
+	if err != nil {
+		return Result{}, err
+	}
+	if outInfo, outErr := os.Stat(output); outErr == nil {
+		if outInfo.IsDir() {
+			return Result{}, fmt.Errorf("output path %q is a directory", request.Output)
+		}
+		if os.SameFile(inInfo, outInfo) {
+			return Result{}, fmt.Errorf("output path must differ from input")
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(output), 0o755); err != nil {
 		return Result{}, err
 	}
@@ -164,7 +183,8 @@ func Build(request Request) (Result, error) {
 	if err := os.WriteFile(mainPath, mainSource(inputs.Build.ProviderImports, selections, request, generateModule), 0o644); err != nil {
 		return Result{}, err
 	}
-	environment := append(os.Environ(),
+	environment := envWithOverrides(os.Environ(),
+		"GOWORK=off",
 		"CGO_ENABLED=0",
 		"GOOS="+request.Target.OS,
 		"GOARCH="+request.Target.Arch,
@@ -418,4 +438,23 @@ func stripTinyGo(dir string, environment []string, verbose bool, output string, 
 	default:
 		return fmt.Errorf("TinyGo stripping is not supported for target %s", target)
 	}
+}
+
+func envWithOverrides(base []string, overrides ...string) []string {
+	drop := make(map[string]struct{}, len(overrides))
+	for _, entry := range overrides {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			drop[key] = struct{}{}
+		}
+	}
+	env := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			if _, skip := drop[key]; skip {
+				continue
+			}
+		}
+		env = append(env, entry)
+	}
+	return append(env, overrides...)
 }

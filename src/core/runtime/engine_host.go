@@ -357,7 +357,9 @@ func (e *Engine) CallWithHostBaseScalarExpanded(code uintptr, serArgs []byte, li
 	if err := InitHostCtrlFrame(ctrl); err != nil {
 		return err
 	}
-	clearTrapUnlessInterrupted(trap)
+	if clearTrapUnlessInterrupted(trap) {
+		return trapErrorFromBuffer(TrapInterrupted, trap)
+	}
 	storeOffHeapU64(linMemBase-abi.TrapCellPtrOffset, uint64(slicePtr(trap)))
 	ctrlPtr := slicePtr(ctrl)
 	var callErr error
@@ -387,7 +389,9 @@ func (e *Engine) callWithHostBase(code uintptr, serArgs []byte, linMemBase uintp
 	if err := InitHostCtrlFrame(ctrl); err != nil {
 		return err
 	}
-	clearTrapUnlessInterrupted(trap)
+	if clearTrapUnlessInterrupted(trap) {
+		return trapErrorFromBuffer(TrapInterrupted, trap)
+	}
 	storeOffHeapU64(linMemBase-abi.TrapCellPtrOffset, uint64(slicePtr(trap)))
 	ctrlPtr := slicePtr(ctrl)
 	var callErr error

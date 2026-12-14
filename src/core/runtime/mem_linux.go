@@ -10,12 +10,13 @@
 package runtime
 
 import (
+	"os"
 	"sync"
 	"syscall"
 	"unsafe"
 )
 
-const pageSize = 4096
+var pageSize = os.Getpagesize()
 
 // madviseDontNeed drops the physical pages backing b (a private anonymous
 // mapping), so the range reads back as zero on next access without being

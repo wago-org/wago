@@ -182,7 +182,7 @@ run:
 			// Fold their flags without reading the instruction table.
 			flags |= ValidatedFuncTouchesMemory | ValidatedFuncUsesNonAtomicMemory
 			position = immediateEnd
-		case opcode >= 0x45 && opcode <= 0xc4:
+		case opcode >= 0x45 && opcode <= lastDirectNumericOpcode:
 			offset := int(opcode-0x45) * 2
 			word := binary.LittleEndian.Uint16([]byte(validatedScalarEffects)[offset : offset+2])
 			operands := int(word >> 6 & 3)

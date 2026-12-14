@@ -38,6 +38,7 @@ TEXT ·guardSigHandler(SB), NOSPLIT|NOFRAME, $0-0
 	MOVQ	SI, R13
 	MOVQ	DX, R14
 	MOVQ	24(SI), R8              // fault address
+	LEAQ	·guardRegionsOverflow(SB), DX
 	LEAQ	·guardRegions(SB), R10
 	MOVQ	$256, R11
 scan:
@@ -107,6 +108,47 @@ next:
 	ADDQ	$32, R10
 	DECQ	R11
 	JNZ	scan
+	MOVQ	(DX), DX                // next overflow *guardRegionSegment
+	TESTQ	DX, DX
+	JZ	gcguard
+	LEAQ	8(DX), R10              // &seg.entries[0]
+	MOVQ	$256, R11
+	JMP	scan
+
+gcguard:
+	// Check v6 WasmGC 64 KiB null guard page: [cageBase, cageBase + 65536).
+	// Require saved R12 (gcCageBaseReg, mcontext64.ss.r12 = +112) == cageBase
+	// and active linMem in saved RBX (+24).
+	LEAQ	·gcGuardRegionsOverflow(SB), DX
+	LEAQ	·gcGuardRegions(SB), R10
+	MOVQ	$256, R11
+gcscan:
+	MOVQ	0(R10), R9
+	TESTQ	R9, R9
+	JZ	gcnext
+	MOVQ	R8, AX
+	SUBQ	R9, AX
+	CMPQ	AX, $65536
+	JAE	gcnext
+	MOVQ	48(R14), R15            // ucontext.uc_mcontext
+	MOVQ	112(R15), AX            // saved R12 (gcCageBaseReg)
+	CMPQ	AX, R9
+	JNE	gcnext
+	MOVQ	24(R15), AX             // saved RBX (primary linMem)
+	TESTQ	AX, AX
+	JZ	chain
+	MOVL	$16, CX                 // TrapNullReference
+	JMP	settrap
+gcnext:
+	ADDQ	$8, R10
+	DECQ	R11
+	JNZ	gcscan
+	MOVQ	(DX), DX                // next overflow *gcGuardSegment
+	TESTQ	DX, DX
+	JZ	chain
+	LEAQ	8(DX), R10              // &seg.entries[0]
+	MOVQ	$256, R11
+	JMP	gcscan
 
 chain:
 	MOVQ	R12, DI

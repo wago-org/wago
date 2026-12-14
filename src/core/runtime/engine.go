@@ -154,10 +154,12 @@ func (e *Engine) StackTop() uintptr {
 	if e == nil || len(e.stack) == 0 {
 		return 0
 	}
-	if e.stackTop != 0 {
-		return e.stackTop
+	base := uintptr(unsafe.Pointer(&e.stack[0]))
+	usable := uintptr(len(e.stack))
+	if engineActivationReserveBytes > 0 && e.stackTop != 0 && usable > engineActivationReserveBytes {
+		return (base + usable - engineActivationReserveBytes) &^ 15
 	}
-	return uintptr(unsafe.Pointer(&e.stack[0])) + uintptr(len(e.stack))
+	return base + usable
 }
 
 // NativeStackRange returns an alias within the usable owned foreign stack.
@@ -168,11 +170,12 @@ func (e *Engine) NativeStackRange(address uintptr, size int) []byte {
 		return nil
 	}
 	base := slicePtr(e.stack)
-	if address < base || address-base < stackFenceMargin || address-base > uintptr(len(e.stack)) {
+	usable := e.StackTop() - base
+	if address < base || address-base < stackFenceMargin || address-base > usable {
 		return nil
 	}
 	offset := address - base
-	if uintptr(size) > uintptr(len(e.stack))-offset {
+	if uintptr(size) > usable-offset {
 		return nil
 	}
 	start := int(offset)
@@ -202,11 +205,14 @@ func (e *Engine) Call(code uintptr, serArgs, linMem, trap, results []byte) error
 		return errIncompleteTrapBuffer
 	}
 	if len(linMem) != 0 {
-		clearTrapUnlessInterrupted(trap)
+		interrupted := clearTrapUnlessInterrupted(trap)
 		base := unsafe.Pointer(&linMem[0])
 		*(*uint64)(unsafe.Add(base, -int(abi.TrapCellPtrOffset))) = uint64(slicePtr(trap))
 		if buildfeatures.StandaloneExceptionHandling {
 			*(*uint64)(unsafe.Add(base, -int(abi.EHHandlerPtrOffset))) = 0
+		}
+		if interrupted {
+			return trapErrorFromBuffer(TrapInterrupted, trap)
 		}
 	}
 	e.prepareNativeInvocation(serArgs, results)
@@ -279,11 +285,11 @@ func validateTrapBuffer(trap []byte) error {
 }
 
 // clearTrapUnlessInterrupted clears a stale non-interrupt trap. A concurrent
-// close interruption wins the CAS reset and remains visible at the first
-// generated safepoint.
-func clearTrapUnlessInterrupted(trap []byte) {
+// close/context interruption wins the CAS reset and returns true so callers
+// can abort before entering native code.
+func clearTrapUnlessInterrupted(trap []byte) bool {
 	if len(trap) < 4 {
-		return
+		return false
 	}
 	cell := (*uint32)(unsafe.Pointer(&trap[0]))
 	for {
@@ -291,7 +297,8 @@ func clearTrapUnlessInterrupted(trap []byte) {
 		// A zero or TrapInterrupted cell needs no store over trap[0:4], so a
 		// concurrent close/cancellation interruption remains visible. Always
 		// clear stale trap payload bytes (TrapInterrupted carries no payload).
-		if old == 0 || TrapCode(old) == TrapInterrupted || atomic.CompareAndSwapUint32(cell, old, 0) {
+		interrupted := TrapCode(old) == TrapInterrupted
+		if old == 0 || interrupted || atomic.CompareAndSwapUint32(cell, old, 0) {
 			if len(trap) >= TrapBufferBytes {
 				if goruntime.GOARCH == "riscv64" {
 					clear(trap[8:24])
@@ -299,7 +306,7 @@ func clearTrapUnlessInterrupted(trap []byte) {
 					clear(trap[16:24])
 				}
 			}
-			return
+			return interrupted
 		}
 	}
 }

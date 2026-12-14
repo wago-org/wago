@@ -887,7 +887,7 @@ func (in *Instance) tableDescriptor(index int) []byte {
 // Imports returns a sealed caller-owned snapshot of the imports this instance
 // was created with. Lookup retrieves imported objects by exact module and name.
 func (in *Instance) Imports() *Imports {
-	if in.imports == nil {
+	if in == nil || in.imports == nil {
 		return nil
 	}
 	imports := NewImports()

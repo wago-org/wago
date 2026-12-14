@@ -100,7 +100,9 @@ func registerExecutableCode(mem []byte) error {
 	bucket := executableCodeBucket(start)
 	checkDuplicate := executableCodeBucketCounts[bucket] != 0
 	limit := int(atomic.LoadUint32(&darwinExecutableCodeRangeLimit))
-	firstHole := -1
+	var holeSeg *darwinExecCodeSegment
+	holeIdx := -1
+	holeLimit := 0
 	for i := 0; i < limit; i++ {
 		r := &darwinExecutableCodeRanges[i]
 		registered := atomic.LoadUintptr(&r.start)
@@ -110,71 +112,82 @@ func registerExecutableCode(mem []byte) error {
 			}
 			return nil
 		}
-		if registered == 0 && firstHole < 0 {
-			firstHole = i
+		if registered == 0 && holeIdx < 0 {
+			holeIdx = i
+			holeLimit = limit
 			if !checkDuplicate {
 				break
 			}
 		}
 	}
-	if firstHole < 0 {
-		if limit < len(darwinExecutableCodeRanges) {
-			firstHole = limit
-		} else {
-			// Base table is full; search/append overflow segments.
-			for _, seg := range darwinExecCodeSegments {
-				segLimit := int(atomic.LoadUint32(&seg.limit))
-				hole := -1
-				for i := 0; i < segLimit; i++ {
-					r := &seg.entries[i]
-					reg := atomic.LoadUintptr(&r.start)
-					if checkDuplicate && reg == start {
-						if atomic.LoadUintptr(&r.end) != end {
-							return fmt.Errorf("executable code range changed for mapping")
-						}
-						return nil
+	if holeIdx < 0 && limit < len(darwinExecutableCodeRanges) {
+		holeIdx = limit
+		holeLimit = limit
+	}
+	// When checking duplicates (or when the base table is full), also scan all
+	// overflow segments before inserting into any hole so an existing entry in a
+	// later segment is never duplicated.
+	if checkDuplicate || holeIdx < 0 {
+		for _, seg := range darwinExecCodeSegments {
+			segLimit := int(atomic.LoadUint32(&seg.limit))
+			for i := 0; i < segLimit; i++ {
+				r := &seg.entries[i]
+				reg := atomic.LoadUintptr(&r.start)
+				if checkDuplicate && reg == start {
+					if atomic.LoadUintptr(&r.end) != end {
+						return fmt.Errorf("executable code range changed for mapping")
 					}
-					if reg == 0 && hole < 0 {
-						hole = i
-						if !checkDuplicate {
-							break
-						}
-					}
-				}
-				if hole < 0 && segLimit < len(seg.entries) {
-					hole = segLimit
-				}
-				if hole >= 0 {
-					r := &seg.entries[hole]
-					atomic.StoreUintptr(&r.end, end)
-					atomic.StoreUintptr(&r.start, start)
-					if hole == segLimit {
-						atomic.StoreUint32(&seg.limit, uint32(segLimit+1))
-					}
-					executableCodeBucketCounts[bucket]++
 					return nil
 				}
+				if reg == 0 && holeIdx < 0 {
+					holeSeg = seg
+					holeIdx = i
+					holeLimit = segLimit
+					if !checkDuplicate {
+						break
+					}
+				}
 			}
-			seg := new(darwinExecCodeSegment)
-			seg.entries[0] = darwinExecutableCodeRange{start: start, end: end}
-			seg.limit = 1
-			segPtr := uintptr(unsafe.Pointer(seg))
-			if n := len(darwinExecCodeSegments); n == 0 {
-				darwinExecCodeSegments = append(darwinExecCodeSegments, seg)
-				atomic.StoreUintptr(&darwinExecCodeOverflow, segPtr)
-			} else {
-				prev := darwinExecCodeSegments[n-1]
-				darwinExecCodeSegments = append(darwinExecCodeSegments, seg)
-				atomic.StoreUintptr(&prev.next, segPtr)
+			if holeIdx < 0 && segLimit < len(seg.entries) {
+				holeSeg = seg
+				holeIdx = segLimit
+				holeLimit = segLimit
 			}
-			executableCodeBucketCounts[bucket]++
-			return nil
+			if !checkDuplicate && holeIdx >= 0 {
+				break
+			}
 		}
 	}
-	r := &darwinExecutableCodeRanges[firstHole]
+	if holeIdx < 0 {
+		seg := new(darwinExecCodeSegment)
+		seg.entries[0] = darwinExecutableCodeRange{start: start, end: end}
+		seg.limit = 1
+		segPtr := uintptr(unsafe.Pointer(seg))
+		if n := len(darwinExecCodeSegments); n == 0 {
+			darwinExecCodeSegments = append(darwinExecCodeSegments, seg)
+			atomic.StoreUintptr(&darwinExecCodeOverflow, segPtr)
+		} else {
+			prev := darwinExecCodeSegments[n-1]
+			darwinExecCodeSegments = append(darwinExecCodeSegments, seg)
+			atomic.StoreUintptr(&prev.next, segPtr)
+		}
+		executableCodeBucketCounts[bucket]++
+		return nil
+	}
+	if holeSeg != nil {
+		r := &holeSeg.entries[holeIdx]
+		atomic.StoreUintptr(&r.end, end)
+		atomic.StoreUintptr(&r.start, start)
+		if holeIdx == holeLimit {
+			atomic.StoreUint32(&holeSeg.limit, uint32(holeLimit+1))
+		}
+		executableCodeBucketCounts[bucket]++
+		return nil
+	}
+	r := &darwinExecutableCodeRanges[holeIdx]
 	atomic.StoreUintptr(&r.end, end)
 	atomic.StoreUintptr(&r.start, start)
-	if firstHole == limit {
+	if holeIdx == limit {
 		atomic.StoreUint32(&darwinExecutableCodeRangeLimit, uint32(limit+1))
 	}
 	executableCodeBucketCounts[bucket]++

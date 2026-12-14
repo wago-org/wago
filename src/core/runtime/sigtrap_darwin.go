@@ -48,6 +48,10 @@ var (
 	guardTrapExitHandlerJumpPC uintptr
 	guardOldSEGVHandler        uintptr
 	guardOldBUSHandler         uintptr
+	//lint:ignore U1000 referenced from sigtrap_darwin_arm64.s and continuation_darwin_arm64.go
+	resumeTriggerPage uintptr
+	//lint:ignore U1000 referenced from sigtrap_darwin_arm64.s and continuation_darwin_arm64.go
+	resumeTriggerPC uintptr
 )
 
 // installDarwinSignalHandlers installs one process-wide handler for the two

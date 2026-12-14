@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build darwin && arm64 && !tinygo && !wago_target_tinygo
+//go:build darwin && arm64 && !tinygo && !wago_target_tinygo && !wago_standalone_no_plugins
 
 package runtime
 
@@ -106,11 +106,12 @@ const (
 )
 
 // Variables read by sigtrap_darwin_arm64.s and continuation_darwin_arm64.s.
+// resumeTriggerPage and resumeTriggerPC live in sigtrap_darwin.go so
+// sigtrap_darwin_arm64.s links cleanly when wago_standalone_no_plugins omits
+// the SIGURG scheduler.
 //
 //lint:ignore U1000 referenced from assembly
 var (
-	resumeTriggerPage uintptr
-	resumeTriggerPC   uintptr
 	resumeTriggerMem  []byte
 	resumeTriggerOnce sync.Once
 	resumeTriggerErr  error

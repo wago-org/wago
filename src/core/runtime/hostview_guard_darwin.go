@@ -9,18 +9,22 @@
 
 package runtime
 
-import "syscall"
+import (
+	"syscall"
+	"unsafe"
+)
 
 func growGuardedHostView(j *JobMemory, logicalBytes int) error {
-	committed := len(j.mem) - j.linOff
+	j.hostViewMu.Lock()
+	defer j.hostViewMu.Unlock()
+	committed := int(j.hostCommitted.Load())
 	if logicalBytes <= committed {
 		return nil
 	}
-	end := j.linOff + logicalBytes
-	full := j.mem[:end]
-	if err := syscall.Mprotect(full[j.linOff+committed:end], syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+	region := unsafe.Slice((*byte)(offHeapPointer(j.reserveBase+uintptr(j.linOff+committed))), logicalBytes-committed)
+	if err := syscall.Mprotect(region, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
 		return err
 	}
-	j.mem = full
+	j.hostCommitted.Store(uint64(logicalBytes))
 	return nil
 }

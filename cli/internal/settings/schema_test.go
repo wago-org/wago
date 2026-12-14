@@ -69,3 +69,27 @@ func TestProjectSchemaIsGeneratedFromRegistrations(t *testing.T) {
 		t.Fatal("schema.json is stale; run go generate ./cli/internal/settings")
 	}
 }
+
+func TestManifestValidationCoversEveryLocalSetting(t *testing.T) {
+	features := map[string]any{}
+	optimizations := map[string]any{}
+	for _, setting := range allKnownBoolean() {
+		switch {
+		case len(setting.Key) > len("features.") && setting.Key[:len("features.")] == "features.":
+			features[setting.Key[len("features."):]] = true
+		case len(setting.Key) > len("optimizations.") && setting.Key[:len("optimizations.")] == "optimizations.":
+			optimizations[setting.Key[len("optimizations."):]] = true
+		}
+	}
+	manifest := map[string]any{
+		"$schema": project.SchemaURI,
+		"plugins": map[string]any{},
+		"settings": map[string]any{
+			"features":      features,
+			"optimizations": optimizations,
+		},
+	}
+	if err := project.ValidateManifest(manifest); err != nil {
+		t.Fatalf("ValidateManifest rejected registered local settings: %v", err)
+	}
+}

@@ -254,10 +254,23 @@ func (f *fn) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 	}
 	mt := v6ValMachineType(vt)
 
+	valNode := f.s.back()
+	objNode := f.s.prev(f.s.baseOfValentBlock(valNode))
+	if objNode.isDeferred() {
+		f.materialize(objNode)
+	}
+	if valNode.isDeferred() {
+		if mt.isFloat() {
+			f.materializeF(valNode)
+		} else {
+			f.materialize(valNode)
+		}
+	}
 	valElem := f.popValue()
 	objElem := f.popValue()
 	if mt.isFloat() {
 		fval := f.materializeF(valElem)
+		f.fpinned = f.fpinned.add(fval)
 		ref := f.materialize(objElem)
 		f.a.MovRegReg32(ref, ref)
 		if !f.gcNullGuardElide() {
@@ -269,6 +282,7 @@ func (f *fn) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 		f.release(ref)
 		f.a.FStoreDisp(addr, 0, fval, mt == mtF64)
 		f.release(addr)
+		f.fpinned = f.fpinned.remove(fval)
 		f.releaseF(fval)
 	} else {
 		val := f.materialize(valElem)
@@ -341,6 +355,14 @@ func (f *fn) emitV6DirectArrayGet(typeIndex, sub uint32) bool {
 	mt := v6ValMachineType(vt)
 	isTraced := v6types.IsTracedRef(sk)
 
+	idxNode := f.s.back()
+	objNode := f.s.prev(f.s.baseOfValentBlock(idxNode))
+	if objNode.isDeferred() {
+		f.materialize(objNode)
+	}
+	if idxNode.isDeferred() {
+		f.materialize(idxNode)
+	}
 	idxElem := f.popValue()
 	objElem := f.popValue()
 	idx := f.materialize(idxElem)
@@ -440,12 +462,29 @@ func (f *fn) emitV6DirectArraySet(typeIndex uint32) bool {
 		scale = 3
 	}
 
+	valNode := f.s.back()
+	idxNode := f.s.prev(f.s.baseOfValentBlock(valNode))
+	objNode := f.s.prev(f.s.baseOfValentBlock(idxNode))
+	if objNode.isDeferred() {
+		f.materialize(objNode)
+	}
+	if idxNode.isDeferred() {
+		f.materialize(idxNode)
+	}
+	if valNode.isDeferred() {
+		if mt.isFloat() {
+			f.materializeF(valNode)
+		} else {
+			f.materialize(valNode)
+		}
+	}
 	valElem := f.popValue()
 	idxElem := f.popValue()
 	objElem := f.popValue()
 
 	if mt.isFloat() {
 		fval := f.materializeF(valElem)
+		f.fpinned = f.fpinned.add(fval)
 		idx := f.materialize(idxElem)
 		f.pinned |= maskOf(idx)
 		ref := f.materialize(objElem)
@@ -468,6 +507,7 @@ func (f *fn) emitV6DirectArraySet(typeIndex uint32) bool {
 		f.release(idx)
 		f.a.FStoreDisp(base, 0, fval, mt == mtF64)
 		f.release(base)
+		f.fpinned = f.fpinned.remove(fval)
 		f.releaseF(fval)
 	} else {
 		val := f.materialize(valElem)

@@ -76,6 +76,35 @@ next:
 	ADD	$32, R23
 	SUB	$1, R24
 	CBNZ	R24, scan
+
+	// Check v6 WasmGC 64 KiB null guard page: [cageBase, cageBase + 65536).
+	// Require CONTEXT.X[19] (+160, gcCageBaseReg) == cageBase and CONTEXT.X[26] (+216) != 0.
+	MOVD	$·gcGuardRegionsOverflow(SB), R4
+	MOVD	$·gcGuardRegions(SB), R23
+	MOVD	$256, R24
+gcscan:
+	LDAR	(R23), R1
+	CBZ	R1, gcnext
+	SUB	R1, R21, R2
+	CMP	$65536, R2
+	BHS	gcnext
+	MOVD	160(R22), R2            // CONTEXT.X[19] (gcCageBaseReg)
+	CMP	R1, R2
+	BNE	gcnext
+	MOVD	216(R22), R1            // CONTEXT.X[26] (primary linMem)
+	CBZ	R1, search
+	MOVW	$16, R2                 // TrapNullReference
+	B	settrap
+gcnext:
+	ADD	$8, R23
+	SUB	$1, R24
+	CBNZ	R24, gcscan
+	LDAR	(R4), R4                // next overflow *gcGuardSegment
+	CBZ	R4, search
+	ADD	$8, R4, R23             // &seg.entries[0]
+	MOVD	$256, R24
+	B	gcscan
+
 search:
 	MOVD	$0, R0
 done:

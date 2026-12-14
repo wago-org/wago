@@ -416,6 +416,9 @@ func renewInterruptCookie() error {
 }
 
 func acquireInterruptRequest(trapPtr uintptr) *interruptRequest {
+	if trapPtr == 0 {
+		return nil
+	}
 	interruptRequestMu.Lock()
 	defer interruptRequestMu.Unlock()
 	start := int((trapPtr >> 4) & (maxInterruptRequests - 1))
@@ -513,7 +516,7 @@ func RequestInterruptAsync(trap []byte) func() {
 		}()
 		retry := time.NewTicker(50 * time.Microsecond)
 		defer retry.Stop()
-		for attempt := 0; attempt < 256; attempt++ {
+		for {
 			// A queued delivery must retain its authenticated token until the
 			// retry owner finishes. Reacquiring every tick invalidates signals
 			// that the kernel has queued but has not delivered yet.

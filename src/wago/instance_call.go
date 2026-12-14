@@ -379,8 +379,18 @@ type TableFunctionReference struct {
 	results []ValType
 }
 
-func (f *TableFunctionReference) ParamTypes() []ValType  { return append([]ValType(nil), f.params...) }
-func (f *TableFunctionReference) ResultTypes() []ValType { return append([]ValType(nil), f.results...) }
+func (f *TableFunctionReference) ParamTypes() []ValType {
+	if f == nil {
+		return nil
+	}
+	return append([]ValType(nil), f.params...)
+}
+func (f *TableFunctionReference) ResultTypes() []ValType {
+	if f == nil {
+		return nil
+	}
+	return append([]ValType(nil), f.results...)
+}
 
 // HasParkedCaller reports whether caller identifies a live native activation
 // of the function's owning instance. It does not keep the callback alive.

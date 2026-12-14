@@ -32,7 +32,7 @@ func executeDirectImage(compiled *wago.Compiled, config *wago.RuntimeConfig, exp
 		return err
 	}
 	defer func() { err = errors.Join(err, compiled.Close()) }()
-	invoke, values, results, err := invocationArguments(image, export, args)
+	invoke, _, values, results, err := invocationArguments(image, export, args)
 	if err != nil {
 		return err
 	}

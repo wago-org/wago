@@ -21,6 +21,7 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 - Fix WasmGC collector, ABI, and optimizer soundness issues across ARM64, AMD64, and shared passes (concurrent sweep/evacuation card clearing, SATB barrier register preservation, `table.fill`/`table.grow`/`array.new_elem` barriers, closed-world externref/funcref checks, multi-memory memarg decoding, `rec`-group-local type resolution, and typed-reference `0x63`/`0x64` blocktype decoding in GC root-map/leaf scanners).
 - Enforce full-footprint 64 KiB hardware null-guard bounds (`offset + access_width <= 65536`) in ARM64 and AMD64 WasmGC fast paths, and formalize SATB/card-mark separation and `base + delta` derived pointer re-derivation.
+- Fix soundness, concurrency, signal/guard-page, public Go API, and CLI/manager/standalone bugs across compiler backends (ARM64/AMD64/RISC-V 64), runtime scheduler/overflow registries, WasmGC fast paths, and CLI commands (`wago run`, `wago compile`, `wago init`, `wago cache`, `wago version`, `wago module`, `wago config`).
 
 ## [v0.1.0-beta.17] - 2026-12-10
 

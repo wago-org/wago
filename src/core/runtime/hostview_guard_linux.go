@@ -11,11 +11,12 @@ package runtime
 
 import (
 	"syscall"
-	"unsafe"
 )
 
 func growGuardedHostView(j *JobMemory, logicalBytes int) error {
-	committed := len(j.mem) - j.linOff
+	j.hostViewMu.Lock()
+	defer j.hostViewMu.Unlock()
+	committed := int(j.hostCommitted.Load())
 	if logicalBytes <= committed {
 		return nil
 	}
@@ -24,6 +25,6 @@ func growGuardedHostView(j *JobMemory, logicalBytes int) error {
 	if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, start, length, syscall.PROT_READ|syscall.PROT_WRITE); errno != 0 {
 		return errno
 	}
-	j.mem = unsafe.Slice(&j.mem[0], j.linOff+logicalBytes)
+	j.hostCommitted.Store(uint64(logicalBytes))
 	return nil
 }

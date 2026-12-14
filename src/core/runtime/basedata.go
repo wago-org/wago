@@ -66,9 +66,11 @@ type JobMemory struct {
 	// Guard-page mode (NewJobMemoryGuarded): the full PROT_NONE reservation that
 	// must be unmapped on Close and that the SIGSEGV handler range-checks. Zero in
 	// the classic exactly-sized RW layout.
-	reserveBase uintptr
-	reserveLen  uintptr
-	retainedEnd int // rounded extent of pages kept warm on the last release
+	reserveBase   uintptr
+	reserveLen    uintptr
+	retainedEnd   int           // rounded extent of pages kept warm on the last release
+	hostCommitted atomic.Uint64 // guard-page committed linear-memory bytes visible to host
+	hostViewMu    sync.Mutex    // serializes growGuardedHostView on concurrent HostBytesChecked
 }
 
 const (
@@ -342,10 +344,13 @@ func (j *JobMemory) LinearMemory() []byte {
 // range and extends j.mem's stable-base view before returning it.
 func (j *JobMemory) HostBytesChecked() ([]byte, error) {
 	n := j.curBytes()
-	if j.reserveBase != 0 && j.linOff+n > len(j.mem) {
-		if err := growGuardedHostView(j, n); err != nil {
-			return nil, err
+	if j.reserveBase != 0 {
+		if uint64(n) > j.hostCommitted.Load() {
+			if err := growGuardedHostView(j, n); err != nil {
+				return nil, err
+			}
 		}
+		return unsafe.Slice((*byte)(offHeapPointer(j.reserveBase+uintptr(j.linOff))), n), nil
 	}
 	return j.mem[j.linOff : j.linOff+n : j.linOff+n], nil
 }

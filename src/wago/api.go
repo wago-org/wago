@@ -3494,7 +3494,7 @@ func invocationContextSetFor(ctx context.Context) (contexts invocationContextSet
 	contexts.callback = ctx
 	if ctx.Done() != nil {
 		contexts.interrupt = ctx
-	} else {
+	} else if !sameInvocationReentryAllowed(ctx) {
 		contexts.callback = nil
 	}
 	return contexts
@@ -3522,7 +3522,7 @@ func (in *Instance) InvokeContext(ctx context.Context, export string, args ...ui
 			return nil, err
 		}
 		// A context without Done cannot interrupt native execution.
-		if ctx.Done() == nil {
+		if ctx.Done() == nil && !sameInvocationReentryAllowed(ctx) {
 			return in.Invoke(export, args...)
 		}
 	} else {
@@ -5332,10 +5332,16 @@ func sameExportName(a, b string) bool {
 // per-local-function entry offsets, for external profilers (e.g. writing a
 // /tmp/perf-<pid>.map JIT symbol map). Debug/introspection use only.
 func (in *Instance) CodeBase() (base uintptr, entries []int) {
-	if in != nil && in.hasLazyBacking() {
+	if in == nil {
+		return 0, nil
+	}
+	if in.hasLazyBacking() {
 		if in.beginInvocation() == nil {
 			defer in.endInvocation()
 		}
+	}
+	if in.c == nil {
+		return in.base, nil
 	}
 	// Copy the entry table so callers cannot mutate the compiled module's
 	// (potentially shared) state through the returned slice.
