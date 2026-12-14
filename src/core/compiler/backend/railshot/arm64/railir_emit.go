@@ -1077,7 +1077,10 @@ func (e *irEmitter) computeUsesAndFusions() {
 					ok = false
 					break
 				}
-				if mn.op.isCompare() || !irOpPreservesFlags(mn.op, e.f.guardMode) ||
+				fusedCmp := (mn.op == irI32Add || mn.op == irI32Sub) &&
+					((mn.arg0 != railIRNoVal && int(mn.arg0) < len(e.fused) && e.fused[mn.arg0] && e.ir.nodes[mn.arg0].op.isCompare()) ||
+						(mn.arg1 != railIRNoVal && int(mn.arg1) < len(e.fused) && e.fused[mn.arg1] && e.ir.nodes[mn.arg1].op.isCompare()))
+				if mn.op.isCompare() || fusedCmp || !irOpPreservesFlags(mn.op, e.f.guardMode) ||
 					(mn.op == irGCV6StructSet && mn.sub&irMemRefBarrierFlag != 0) {
 					ok = false
 					break
@@ -2888,7 +2891,16 @@ func (e *irEmitter) emitV6LoadExpectedHeaderInline(dst Reg, typeIndex uint32) {
 		e.f.ld32(dst, dst, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
 	} else {
 		e.f.ld64(dst, dst, gc.NativeInstanceViewV6TypeHeadersOffset)
-		e.f.ld32(dst, dst, int32(typeIndex*4))
+		off := uint64(typeIndex) * 4
+		for off > 16380 {
+			chunk := off &^ uint64(0xFFF)
+			if chunk > 0xFFF000 {
+				chunk = 0xFFF000
+			}
+			e.f.a.AddImm64LSL12(dst, dst, uint32(chunk))
+			off -= chunk
+		}
+		e.f.ld32(dst, dst, int32(off))
 	}
 }
 
@@ -2898,13 +2910,16 @@ func (e *irEmitter) emitGCV6StructGet(nd *irNode) {
 	size := irMemSizeBytes(sub)
 	disp := int32(nd.imm32)
 	base := e.loadGP(nd.arg0, X16)
-	if disp < 0 || disp > 4095*int32(size) || (size > 1 && disp%int32(size) != 0 && (disp < -256 || disp > 255)) {
+	signed, wide := irMemSignedWide(sub)
+	needsUnscaled := size > 1 && disp%int32(size) != 0
+	canUseUnscaled := !signed && (size == 4 || size == 8) && sub != irMemF32 && sub != irMemF64 && disp >= -256 && disp <= 255
+	if disp < 0 || disp > 4095*int32(size) || (needsUnscaled && !canUseUnscaled) {
 		e.clobberX16()
 		if disp >= 0 && disp <= 4095 {
 			a.AddImm64(X16, base, uint32(disp))
 		} else {
 			e.clobberScratchGP()
-			a.MovImm64(X17, uint64(disp))
+			a.MovImm64(X17, uint64(nd.imm32))
 			a.Add64(X16, base, X17)
 		}
 		base = X16
@@ -2917,7 +2932,6 @@ func (e *irEmitter) emitGCV6StructGet(nd *irNode) {
 		e.commitFP(nd, d)
 		return
 	}
-	signed, wide := irMemSignedWide(sub)
 	d := e.destGP(nd, X1)
 	if signed {
 		switch size {
@@ -2985,6 +2999,9 @@ func (e *irEmitter) emitGCV6StructSet(nd *irNode) {
 			valID:     nd.arg1,
 			disp:      int32(nd.imm32),
 		})
+		// Cold barrier stub clobbers X16/X17 before branching back to resumeOff.
+		e.clobberX16()
+		e.clobberScratchGP()
 		return
 	}
 	if nd.imm32 == 0 && int(nd.arg0) < len(e.fused) && e.fused[nd.arg0] && e.ir.nodes[nd.arg0].op == irGCV6ElemAddr {
@@ -3039,13 +3056,15 @@ func (e *irEmitter) emitGCV6StructSet(nd *irNode) {
 	}
 	disp := int32(nd.imm32)
 	base := e.loadGP(nd.arg0, X16)
-	if disp < 0 || disp > 4095*int32(size) || (size > 1 && disp%int32(size) != 0 && (disp < -256 || disp > 255)) {
+	needsUnscaled := size > 1 && disp%int32(size) != 0
+	canUseUnscaled := (size == 4 || size == 8) && sub != irMemF32 && sub != irMemF64 && disp >= -256 && disp <= 255
+	if disp < 0 || disp > 4095*int32(size) || (needsUnscaled && !canUseUnscaled) {
 		e.clobberX16()
 		if disp >= 0 && disp <= 4095 {
 			a.AddImm64(X16, base, uint32(disp))
 		} else {
 			e.clobberScratchGP()
-			a.MovImm64(X17, uint64(disp))
+			a.MovImm64(X17, uint64(nd.imm32))
 			a.Add64(X16, base, X17)
 		}
 		base = X16
@@ -3167,7 +3186,16 @@ func (e *irEmitter) emitV6LoadAllocHeader(dst Reg, typeIndex uint32) {
 		return
 	}
 	e.f.ld64(dst, dst, gc.NativeInstanceViewV6TypeHeadersOffset)
-	e.f.ld32(dst, dst, int32(typeIndex*4))
+	off := uint64(typeIndex) * 4
+	for off > 16380 {
+		chunk := off &^ uint64(0xFFF)
+		if chunk > 0xFFF000 {
+			chunk = 0xFFF000
+		}
+		e.f.a.AddImm64LSL12(dst, dst, uint32(chunk))
+		off -= chunk
+	}
+	e.f.ld32(dst, dst, int32(off))
 }
 
 func (e *irEmitter) emitGCV6StructAlloc(nid uint16, nd *irNode) {
@@ -3221,8 +3249,10 @@ func (e *irEmitter) emitGCV6StructAlloc(nid uint16, nd *irNode) {
 		}
 	}
 	a.Sub64(d, X16, gcCageBaseReg)
-	a.LsrImm(d, d, 2, true)
+	a.LsrImm(d, d, 2, false)
 	e.commitGP(nd, d)
+	// Cold alloc stub writes spilled results to homeSlot without populating X1/X17.
+	e.clobberScratchGP()
 	e.x16DecodeVal = nid
 	e.structAllocStubs = append(e.structAllocStubs, irStructAllocStub{
 		brLimit:    brLimit,
@@ -3348,8 +3378,9 @@ func (e *irEmitter) emitGCV6ArrayAlloc(nid uint16, nd *irNode) {
 				}
 			}
 			a.Sub64(d, X16, gcCageBaseReg)
-			a.LsrImm(d, d, 2, true)
+			a.LsrImm(d, d, 2, false)
 			e.commitGP(nd, d)
+			e.clobberScratchGP()
 			e.x16DecodeVal = nid
 			st := irArrayAllocStub{
 				brDirect:   -1,
@@ -3449,8 +3480,9 @@ func (e *irEmitter) emitGCV6ArrayAlloc(nid uint16, nd *irNode) {
 		}
 		a.MovReg64(X16, X17) // X16 = objAddr for x16DecodeVal
 		a.Sub64(d, X16, gcCageBaseReg)
-		a.LsrImm(d, d, 2, true)
+		a.LsrImm(d, d, 2, false)
 		e.commitGP(nd, d)
+		e.clobberScratchGP()
 		e.x16DecodeVal = nid
 		st := irArrayAllocStub{
 			brDirect:  -1,
@@ -4081,6 +4113,7 @@ func (e *irEmitter) emitV6RefBarrierStubs() error {
 	for i := range e.refBarrierStubs {
 		st := &e.refBarrierStubs[i]
 		e.clobberX16()
+		e.clobberScratchGP()
 		if !a.PatchBranch19(st.branchAt, a.Len()) {
 			return errRailIRFallback
 		}
@@ -4101,6 +4134,8 @@ func (e *irEmitter) emitV6RefBarrierStubs() error {
 			return errRailIRFallback
 		}
 		a.PatchBranch19(hasRoom, a.Len())
+		e.clobberX16()
+		e.clobberScratchGP()
 		// Load oldVal into X17 (X16 is free as scratch for slotAddr computation).
 		if st.idxID != railIRNoVal {
 			rBase := e.loadGP(st.baseID, X16)
@@ -4129,9 +4164,14 @@ func (e *irEmitter) emitV6RefBarrierStubs() error {
 		if skipSATB >= 0 {
 			a.PatchBranch19(skipSATB, a.Len())
 		}
+		// Both paths arrive here with unknown X16/X17 contents.
+		e.clobberX16()
+		e.clobberScratchGP()
 		// Store newVal to slot.
 		if st.idxID != railIRNoVal {
 			e.emitGCV6RefStoreIndexed(st.baseID, st.idxID, st.valID)
+			e.clobberX16()
+			e.clobberScratchGP()
 			// Compute slotAddr = base + uint32(idx)*4 into X16.
 			rBase := e.loadGP(st.baseID, X16)
 			rIdx := e.loadGP(st.idxID, X17)
@@ -4139,12 +4179,14 @@ func (e *irEmitter) emitV6RefBarrierStubs() error {
 			a.AddShifted(X16, rBase, X17, 2, false)
 		} else {
 			e.emitGCV6RefStoreDisp(st.baseID, st.disp, st.valID)
+			e.clobberX16()
+			e.clobberScratchGP()
 			rBase := e.loadGP(st.baseID, X16)
 			if st.disp == 0 {
 				if rBase != X16 {
 					a.MovReg64(X16, rBase)
 				}
-			} else if st.disp <= 4095 {
+			} else if st.disp >= 0 && st.disp <= 4095 {
 				a.AddImm64(X16, rBase, uint32(st.disp))
 			} else {
 				a.MovImm64(X17, uint64(st.disp))
@@ -4153,11 +4195,13 @@ func (e *irEmitter) emitV6RefBarrierStubs() error {
 		}
 		// Dual-bit card mark: cardTable[(slotAddr - CAGE_BASE) >> 9] = 0x03.
 		a.Sub64(X16, X16, gcCageBaseReg)
-		a.LsrImm(X16, X16, 9, true)
+		a.LsrImm(X16, X16, 9, false)
 		e.f.ld64(X17, gcMutatorCtxReg, int32(v6gc.CtxOffCardTableBase))
 		a.Add64(X16, X17, X16)
 		a.MovImm32(X17, 3)
 		a.Strb(X17, X16, 0)
+		e.clobberX16()
+		e.clobberScratchGP()
 
 		retBr := a.Branch()
 		if !a.PatchBranch26(retBr, st.resumeOff) {
@@ -6559,6 +6603,9 @@ func tryCompileRailIR(
 		}
 	}
 	v6GCMode := sc != nil && sc.v6GCABI && (gcStructHelpers || gcArrayHelpers) && hasGCType
+	if v6GCMode && (!guardMode || !runtime.GCGuardPageSupported) {
+		return nil, nil, 0, errRailIRFallback
+	}
 	v6NoGC := v6GCMode && sc.v6FuncNoGC != nil && funcIdx >= 0 && funcIdx < len(sc.v6FuncNoGC) && sc.v6FuncNoGC[funcIdx]
 	v6ReadOnly := v6NoGC && sc.v6FuncReadOnly != nil && funcIdx >= 0 && funcIdx < len(sc.v6FuncReadOnly) && sc.v6FuncReadOnly[funcIdx]
 	v6AllocMode := v6GCMode && !v6NoGC && !hints.flags.has(hintModuleEH|hintCallsImport) && !hints.hasTailTransfer() && (hints.flags.has(hintHasLoop) || hints.flags.has(hintHasCall))
@@ -6579,7 +6626,7 @@ func tryCompileRailIR(
 			return nil, nil, 0, errRailIRFallback
 		}
 	}
-	regABI := (sigFitsRegABI(ft) || (v6GCMode && sigFitsV6RefRegABI(ft))) && len(ft.Results) <= 1
+	regABI := policy.EnabledOption(optRegABI) && (sigFitsRegABI(ft) || (v6GCMode && sigFitsV6RefRegABI(ft))) && len(ft.Results) <= 1
 	if len(ft.Results) > 1 || (!regABI && !sigFitsRailIRWrapperABI(ft)) {
 		return nil, nil, 0, errRailIRFallback
 	}
@@ -6937,12 +6984,18 @@ func tryCompileRailIR(
 		calleeHints:               calleeHints,
 	}
 	if !ir.hasGCAlloc {
+		if gcFrameRoots != nil && gcFrameRoots.Candidate && gcFrameRoots.AllocationMaskCount() > 0 {
+			return nil, nil, 0, errRailIRFallback
+		}
 		f.gcFrameRoots = nil
 	} else {
 		ir.ensureIdomForGC()
 	}
 	if guardMode || len(m.Memories) == 0 {
 		f.memSizeReg = regNone
+	} else if gcStructHelpers || gcArrayHelpers {
+		// Match Level 1: never write X27 (Go's reserved R27 register) when GC helpers are active.
+		f.memSizeReg = X24
 	}
 	f.installModuleGlobals(modGlobals)
 	em := &irEmitter{

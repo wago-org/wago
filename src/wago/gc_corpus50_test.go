@@ -80,6 +80,7 @@ func TestGCCorpus50Correctness(t *testing.T) {
 func TestGCCorpus50Scorecard(t *testing.T) {
 	if os.Getenv("WAGO_CORPUS50_SCORECARD") != "1" {
 		t.Skip("set WAGO_CORPUS50_SCORECARD=1 to run 50-workload EPOCH scorecard")
+		return
 	}
 	dir, entries := loadCorpus50(t)
 	profile := GCProfileSluice

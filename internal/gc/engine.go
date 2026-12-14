@@ -271,9 +271,6 @@ drained:
 // NewStore creates a new Store sub-allocated from e.Cage with the given config.
 func (e *Engine) NewStore(cfg Config) (*Store, error) {
 	cfg = cfg.Normalize()
-	if cfg.Mode == ModeDredge {
-		e.ensureWorkerPool()
-	}
 	id := e.nextStoreID.Add(1)
 	s := newStore(e, id, cfg)
 	e.mu.Lock()
@@ -281,6 +278,9 @@ func (e *Engine) NewStore(cfg Config) (*Store, error) {
 		e.mu.Unlock()
 		s.closeInternal()
 		return nil, cage.ErrCageExhausted
+	}
+	if cfg.Mode == ModeDredge {
+		e.ensureWorkerPool()
 	}
 	e.stores[id] = s
 	e.mu.Unlock()

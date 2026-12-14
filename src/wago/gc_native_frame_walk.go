@@ -145,14 +145,21 @@ func (r *gcNativeFrameRoots) rangeChain(fn func(gc.RootSlot) bool, sink gc.RootR
 			adapterIndex = sort.Search(len(adapterReturnOffsets), func(i int) bool { return adapterReturnOffsets[i] >= rel })
 		}
 		if adapterIndex < len(adapterReturnOffsets) && adapterReturnOffsets[adapterIndex] == rel {
-			// On ARM64, a register-ABI host adapter pushes 16 bytes (STP LR, X3, [SP, #-16]!).
-			// If this adapter was invoked via an internal wrapper call (e.g. call_ref),
-			// its saved LR at returnBase+0 points back into Wasm code and must be walked!
-			if (r.frameLayout&gcNativeFrameLayoutMask) == gcNativeFrameLayoutARM64 &&
+			// A register-ABI host adapter pushes a 16-byte frame:
+			//   - ARM64: STP LR, X3, [SP, #-16]! -> callerLR at adapterBase + 0
+			//   - AMD64: PUSH RCX; CALL internal -> [savedRCX (8B), callerRetPC (8B)] at adapterBase + 8
+			// If this adapter was invoked via an internal wrapper call (e.g. call_ref/call_indirect),
+			// its caller return PC points back into Wasm code and must be walked!
+			layout := r.frameLayout & gcNativeFrameLayoutMask
+			if (layout == gcNativeFrameLayoutARM64 || layout == gcNativeFrameLayoutAMD64) &&
 				base <= ^uintptr(0)-uintptr(frameBytes)-callerFrameBias-16 {
 				adapterBase := base + uintptr(frameBytes) + callerFrameBias
 				if stackTop == 0 || adapterBase+16 <= stackTop {
-					callerLR := uintptr(nativeGCFrameWord(adapterBase))
+					callerRetOff := uintptr(0)
+					if layout == gcNativeFrameLayoutAMD64 {
+						callerRetOff = 8
+					}
+					callerLR := uintptr(nativeGCFrameWord(adapterBase + callerRetOff))
 					if callerLR >= codeBase && callerLR-codeBase < codeBytes {
 						rel = uint32(callerLR - codeBase)
 						base = adapterBase

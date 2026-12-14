@@ -996,7 +996,7 @@ func (f *irFunc) foldDominatedBranches() bool {
 		for _, bid := range f.rpo {
 			for _, nid := range f.blocks[bid].nodes {
 				nd := &f.nodes[nid]
-				if !nd.dead && (nd.op == irCall || nd.op == irCallIndirect) {
+				if !nd.dead && (nd.op == irCall || nd.op == irCallIndirect || nd.op == irGCV6StructAlloc || nd.op == irGCV6ArrayAlloc) {
 					hasCall = true
 					break
 				}
@@ -2860,6 +2860,8 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 					block:    exitID,
 					physReg:  regNone,
 					homeSlot: railIRNoSlot,
+					isGCRef:  f.nodes[pp.phiID].isGCRef,
+					refKind:  f.nodes[pp.phiID].refKind,
 				})
 				f.phis = append(f.phis, irPhiDesc{
 					valID:   exID,
@@ -3761,7 +3763,8 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 			if nd.op.isConst() && !nd.remat {
 				canHoist = true
 			} else if nd.op.isPure() && nd.op != irPhi && nd.op != irParam && !nd.op.isConst() {
-				if loopHasGCAlloc && (nd.op == irGCV6Decode || nd.op == irGCV6ElemAddr || (nd.op == irI64Add && nd.arg0 != railIRNoVal && f.nodes[nd.arg0].op == irGCV6Decode)) {
+				if loopHasGCAlloc && (nd.op == irGCV6Decode || nd.op == irGCV6ElemAddr ||
+					(nd.op == irI64Add && ((nd.arg0 != railIRNoVal && f.nodes[nd.arg0].op == irGCV6Decode) || (nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irGCV6Decode)))) {
 					// Never hoist raw decoded cage pointers across GC allocations.
 				} else {
 					switch nd.op {
@@ -3931,7 +3934,8 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 					canHoist := false
 					if bodyHoisted < 8 {
 						if nd.op.isPure() && nd.op != irPhi && nd.op != irParam && !nd.op.isConst() {
-							if loopHasGCAlloc && (nd.op == irGCV6Decode || nd.op == irGCV6ElemAddr || (nd.op == irI64Add && nd.arg0 != railIRNoVal && f.nodes[nd.arg0].op == irGCV6Decode)) {
+							if loopHasGCAlloc && (nd.op == irGCV6Decode || nd.op == irGCV6ElemAddr ||
+								(nd.op == irI64Add && ((nd.arg0 != railIRNoVal && f.nodes[nd.arg0].op == irGCV6Decode) || (nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irGCV6Decode)))) {
 								// Never hoist raw decoded cage pointers across GC allocations.
 							} else {
 								switch nd.op {
@@ -6173,7 +6177,7 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 			hasCall := false
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
-				if !nd.dead && (nd.op == irCall || nd.op == irCallIndirect) {
+				if !nd.dead && (nd.op == irCall || nd.op == irCallIndirect || nd.op == irGCV6StructAlloc || nd.op == irGCV6ArrayAlloc) {
 					hasCall = true
 					break
 				}
@@ -6367,7 +6371,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 			b := &f.blocks[bid]
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
-				if !nd.dead && (nd.op == irCall || nd.op == irCallIndirect) {
+				if !nd.dead && (nd.op == irCall || nd.op == irCallIndirect || nd.op == irGCV6StructAlloc || nd.op == irGCV6ArrayAlloc) {
 					hasCall = true
 					break
 				}
@@ -6481,6 +6485,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 					f.nodes = append(f.nodes, irNode{
 						op: irCopy, typ: f.nodes[v].typ, arg0: v, arg1: railIRNoVal,
 						block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+						isGCRef: f.nodes[v].isGCRef, refKind: f.nodes[v].refKind,
 					})
 					f.blocks[preID].nodes = append(f.blocks[preID].nodes, cid)
 					invCopy[v] = cid
@@ -6610,6 +6615,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 			f.nodes = append(f.nodes, irNode{
 				op: irCopy, typ: f.nodes[v].typ, arg0: v, arg1: railIRNoVal,
 				block: exitBlk, physReg: regNone, homeSlot: railIRNoSlot,
+				isGCRef: f.nodes[v].isGCRef, refKind: f.nodes[v].refKind,
 			})
 			inLoopDef[v] = cid
 			copies = append(copies, cid)
@@ -12907,8 +12913,6 @@ func (f *irFunc) elimGCV6BoundsChecks() {
 			if int32(nd.imm64) >= 0 {
 				nonNeg[i] = true
 			}
-		case irGCV6ArrayLen:
-			nonNeg[i] = true
 		case irLoad, irGCV6StructGet, irGCV6ArrayLoad:
 			sub := nd.sub &^ irMemFlagMask
 			if sub == irMemI8U || sub == irMemI16U {
@@ -12928,29 +12932,20 @@ func (f *irFunc) elimGCV6BoundsChecks() {
 
 	// Step 1b: Proven non-negative loop induction phis:
 	//   phi(preheader: nonNeg, backedge: phi + step) with 1 <= step <= 0x3fffffff
-	//   where the loop exits when phi >=s bound (or continues only when phi <s bound)
-	//   and bound is a WasmGC array length (including outlined length-alias params
-	//   used as arg1 of irGCV6BoundsCheck) or const <= 0x3fffffff (so phi + step
-	//   cannot overflow int32 to negative).
-	isArrLenVal := make([]bool, nNodes)
-	for i := range f.nodes {
-		nd := &f.nodes[i]
-		if !nd.dead && nd.op == irGCV6BoundsCheck && nd.arg1 != railIRNoVal && int(nd.arg1) < nNodes {
-			isArrLenVal[nd.arg1] = true
-		}
-	}
-	isSmallNonNegBound := func(v uint16) bool {
+	//   where the loop continues only when phi <s bound (or phi+step <s bound when
+	//   preVal + step cannot overflow int32) and bound + (step - 1) <= 0x7fffffff.
+	//   Note: when step == 1, ANY signed i32 bound guarantees phi <= 0x7ffffffe so
+	//   phi + 1 <= 0x7fffffff can never overflow int32.
+	isSmallUnsignedLoad := func(v uint16) bool {
 		if v == railIRNoVal || int(v) >= nNodes {
 			return false
 		}
-		if isArrLenVal[v] {
-			return true
-		}
 		nd := &f.nodes[v]
-		if nd.op == irGCV6ArrayLen {
-			return true
+		if nd.op == irLoad || nd.op == irGCV6StructGet || nd.op == irGCV6ArrayLoad {
+			sub := nd.sub &^ irMemFlagMask
+			return sub == irMemI8U || sub == irMemI16U
 		}
-		return nd.op == irConstI32 && int32(nd.imm64) >= 0 && int32(nd.imm64) <= 0x3fffffff
+		return false
 	}
 	for pi := range f.phis {
 		pd := &f.phis[pi]
@@ -12991,18 +12986,55 @@ func (f *irFunc) elimGCV6BoundsChecks() {
 			continue
 		}
 		// Ensure preVal + step cannot overflow int32 on iteration 1 if guarded by backVal <s bound.
-		preSmall := isSmallNonNegBound(preVal)
+		preSmall := false
+		if pn := &f.nodes[preVal]; pn.op == irConstI32 {
+			c := int64(int32(pn.imm64))
+			preSmall = c >= 0 && c+int64(step) <= 0x7fffffff
+		} else if isSmallUnsignedLoad(preVal) && step <= 0x7fff0000 {
+			preSmall = true
+		}
+		// Ensure bound - 1 + step cannot overflow int32.
+		boundSafeForStep := func(v uint16) bool {
+			if v == railIRNoVal || int(v) >= nNodes {
+				return false
+			}
+			if step == 1 {
+				// Signed comparison `<s bound` implies LHS <= 0x7ffffffe, so LHS + 1 <= 0x7fffffff.
+				return true
+			}
+			nd := &f.nodes[v]
+			if nd.op == irConstI32 {
+				return int64(int32(nd.imm64))+int64(step-1) <= 0x7fffffff
+			}
+			return isSmallUnsignedLoad(v) && step <= 0x7fff0000
+		}
+		// Ensure bound - 1 + 2*step cannot overflow int32 so even on an exiting
+		// iteration after a taken `phi <s bound` backedge, `backVal = phi + step`
+		// stays non-negative.
+		boundSafeForTwoSteps := func(v uint16) bool {
+			if v == railIRNoVal || int(v) >= nNodes {
+				return false
+			}
+			nd := &f.nodes[v]
+			if nd.op == irConstI32 {
+				return int64(int32(nd.imm64))-1+2*int64(step) <= 0x7fffffff
+			}
+			return isSmallUnsignedLoad(v) && step <= 0x3fff0000
+		}
 		// Check if backBlk (bottom-tested loop) or hdr (top-tested loop) guards
 		// the backedge with `phi <s bound` or `phi + step <s bound`.
-		guarded := false
-		checkGuard := func(blk *irBlock, loopSucc uint16) bool {
-			if blk.term != irTermBranch || blk.termCond == railIRNoVal {
-				return false
+		// Return (okPhi, okBack) separately: `phi <s bound` proves the backedge
+		// input stays non-negative (so phi >= 0), but on the exiting iteration
+		// `phi + step` can still wrap to negative unless preSmall && bound - 1 + 2*step <= 0x7fffffff.
+		guardedPhi, guardedBack := false, false
+		checkGuard := func(blk *irBlock, loopSucc uint16) (bool, bool) {
+			if blk.term != irTermBranch || blk.termCond == railIRNoVal || blk.succ0 == blk.succ1 {
+				return false, false
 			}
 			cn := &f.nodes[blk.termCond]
 			isTrueEdge := blk.succ0 == loopSucc
 			if !isTrueEdge && blk.succ1 != loopSucc {
-				return false
+				return false, false
 			}
 			op := cn.op
 			a0, a1 := cn.arg0, cn.arg1
@@ -13011,37 +13043,58 @@ func (f *irFunc) elimGCV6BoundsChecks() {
 				op, a0, a1 = cn.op, cn.arg0, cn.arg1
 				isTrueEdge = !isTrueEdge
 			}
-			matchLHS := func(x uint16) bool {
-				return x == pd.valID || (x == backVal && preSmall)
+			evalBound := func(lhs, bound uint16) (bool, bool) {
+				if !boundSafeForStep(bound) {
+					return false, false
+				}
+				if lhs == backVal && preSmall {
+					// On iter 0, preSmall proves 0 <= preVal + step <= 0x7fffffff;
+					// on iter k >= 1, previous taken backedge proved phi <s bound,
+					// so boundSafeForStep proves 0 <= phi + step <= 0x7fffffff even
+					// on the exiting iteration.
+					return true, true
+				}
+				if lhs == pd.valID {
+					return true, preSmall && boundSafeForTwoSteps(bound)
+				}
+				return false, false
 			}
 			if isTrueEdge {
-				if op == irI32LtS && matchLHS(a0) && isSmallNonNegBound(a1) {
-					return true
+				if op == irI32LtS {
+					return evalBound(a0, a1)
 				}
-				if op == irI32GtS && matchLHS(a1) && isSmallNonNegBound(a0) {
-					return true
+				if op == irI32GtS {
+					return evalBound(a1, a0)
 				}
 			} else {
-				if op == irI32GeS && matchLHS(a0) && isSmallNonNegBound(a1) {
-					return true
+				if op == irI32GeS {
+					return evalBound(a0, a1)
 				}
-				if op == irI32LeS && matchLHS(a1) && isSmallNonNegBound(a0) {
-					return true
+				if op == irI32LeS {
+					return evalBound(a1, a0)
 				}
 			}
-			return false
+			return false, false
 		}
-		if checkGuard(&f.blocks[backBlk], pd.block) {
-			guarded = true
+		if okP, okB := checkGuard(&f.blocks[backBlk], pd.block); okP {
+			guardedPhi, guardedBack = okP, okB
 		} else if hdr.term == irTermBranch {
-			if hdr.succ0 != railIRNoBlock && dominates(hdr.succ0, backBlk) && checkGuard(hdr, hdr.succ0) {
-				guarded = true
-			} else if hdr.succ1 != railIRNoBlock && dominates(hdr.succ1, backBlk) && checkGuard(hdr, hdr.succ1) {
-				guarded = true
+			if hdr.succ0 != railIRNoBlock && len(f.blocks[hdr.succ0].preds) == 1 && dominates(hdr.succ0, backBlk) {
+				if okP, okB := checkGuard(hdr, hdr.succ0); okP {
+					guardedPhi, guardedBack = okP, okB
+				}
+			}
+			if !guardedPhi && hdr.succ1 != railIRNoBlock && len(f.blocks[hdr.succ1].preds) == 1 && dominates(hdr.succ1, backBlk) {
+				if okP, okB := checkGuard(hdr, hdr.succ1); okP {
+					guardedPhi, guardedBack = okP, okB
+				}
 			}
 		}
-		if guarded {
+		if guardedPhi {
 			nonNeg[pd.valID] = true
+			if guardedBack {
+				nonNeg[backVal] = true
+			}
 		}
 	}
 
@@ -13151,7 +13204,7 @@ func (f *irFunc) elimGCV6BoundsChecks() {
 		if preVal == railIRNoVal || backVal == railIRNoVal || !nonNeg[preVal] {
 			continue
 		}
-		bIdx, arrLen := edgeBound(backBlk, pd.block, false)
+		bIdx, arrLen := edgeBound(backBlk, pd.block, true)
 		if bIdx != backVal || arrLen == railIRNoVal {
 			continue
 		}

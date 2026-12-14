@@ -573,20 +573,24 @@ func (in *Instance) setGlobalValueNoLease(name string, v Value, roots *globalVal
 			if storeErr != nil {
 				return fmt.Errorf("global %q collector reference store: %w", name, storeErr)
 			}
-			var publishErr error
-			ref, publishErr = store.publishGCRefGlobal(in, bits, exact, slot)
-			if publishErr != nil {
+			if _, publishErr := store.publishGCRefGlobal(in, bits, exact, slot, cell, g.Type); publishErr != nil {
 				return fmt.Errorf("global %q: %w", name, publishErr)
 			}
-			writeGlobalObject(cell, g.Type, uint64(ref))
 			return nil
 		}
 		lockedDomain := in.lockGCCollector()
+		v6Held := in.gc.V6EnterRunning()
 		if err := in.gc.SetGlobalSlot(slot, ref); err != nil {
+			in.gc.V6LeaveRunning(v6Held)
 			unlockGCCollector(lockedDomain)
 			return fmt.Errorf("global %q collector root: %w", name, err)
 		}
+		oldBits := readGlobalObject(cell, g.Type)
+		if oldRef := gc.Ref(uint32(oldBits)); oldBits == uint64(oldRef) {
+			in.gc.V6LogSATBRoot(oldRef)
+		}
 		writeGlobalObject(cell, g.Type, uint64(ref))
+		in.gc.V6LeaveRunning(v6Held)
 		unlockGCCollector(lockedDomain)
 		return nil
 	}

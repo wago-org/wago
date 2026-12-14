@@ -446,3 +446,435 @@ func TestBumpFastSlabRewindAndCheckpoint(t *testing.T) {
 	}
 	s.VerifyHeap("after escape into pinned bump node")
 }
+
+func TestBugHuntNonDredgeEnterParkLeaveNative(t *testing.T) {
+	modes := []struct {
+		name string
+		mode CollectorMode
+	}{
+		{"STW", ModeSTW},
+		{"Sluice", ModeSluice},
+		{"Dredge", ModeDredge},
+		{"Bump", ModeBumpOnly},
+	}
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{Mode: tc.mode, NurseryBlocks: 1, VerifyAfterCollect: true}
+			eng, err := NewEngine(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer eng.Close()
+			s, err := eng.NewStore(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+
+			if s.IsNativeHeld() {
+				t.Fatalf("expected IsNativeHeld=false initially")
+			}
+			s.EnterNative()
+			if !s.IsNativeHeld() {
+				t.Fatalf("expected IsNativeHeld=true after EnterNative")
+			}
+			s.ParkForHostCall()
+			if s.IsNativeHeld() {
+				t.Fatalf("expected IsNativeHeld=false while parked for host call")
+			}
+			s.UnparkFromHostCall()
+			if !s.IsNativeHeld() {
+				t.Fatalf("expected IsNativeHeld=true after UnparkFromHostCall")
+			}
+			s.LeaveNative()
+			if s.IsNativeHeld() {
+				t.Fatalf("expected IsNativeHeld=false after LeaveNative")
+			}
+		})
+	}
+}
+
+func TestBugHuntTableGrowRefNurseryInitVal(t *testing.T) {
+	for _, mode := range []CollectorMode{ModeSluice, ModeDredge} {
+		cfg := Config{
+			Mode:               mode,
+			NurseryBlocks:      1,
+			ForceMajorOnMinor:  true,
+			VerifyAfterCollect: true,
+		}
+		eng, err := NewEngine(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wt := registerWorkloadTypes(t, eng.Registry)
+		s, err := eng.NewStore(cfg)
+		if err != nil {
+			eng.Close()
+			t.Fatal(err)
+		}
+		var tbl types.WasmRef
+		s.RegisterGlobalRoot(&tbl)
+		tbl, err = s.AllocPretenuredArray(wt.refArrType.ID, 4)
+		if err != nil {
+			s.Close()
+			eng.Close()
+			t.Fatal(err)
+		}
+		// Allocate nursery initVal, grow table multiple times (triggering minor/major GC
+		// while initVal is live in the nursery), and verify every new slot points to the
+		// live relocated object with its payload intact.
+		for round := 0; round < 20; round++ {
+			initVal, err := s.AllocStruct(wt.nodeType.ID)
+			if err != nil {
+				s.Close()
+				eng.Close()
+				t.Fatal(err)
+			}
+			want := types.WasmRef(((round + 100) << 1) | 1)
+			if err := s.StructSetRef(initVal, wt.nodeType.Fields[2].Offset, want); err != nil {
+				s.Close()
+				eng.Close()
+				t.Fatal(err)
+			}
+			oldLen, err := s.TableGrowRef(&tbl, wt.refArrType.ID, 32, initVal, 1024)
+			if err != nil || oldLen < 0 {
+				s.Close()
+				eng.Close()
+				t.Fatalf("round %d TableGrowRef failed: oldLen=%d err=%v", round, oldLen, err)
+			}
+			s.MinorGC()
+			got, err := s.ArrayGetRef(tbl, uint32(oldLen)+15)
+			if err != nil || got == types.NullRef {
+				s.Close()
+				eng.Close()
+				t.Fatalf("round %d slot %d invalid: ref=%#x err=%v", round, oldLen+15, got, err)
+			}
+			gotTag, err := s.StructGetRef(got, wt.nodeType.Fields[2].Offset)
+			if err != nil || gotTag != want {
+				s.Close()
+				eng.Close()
+				t.Fatalf("round %d relocated initVal payload mismatch: got=%#x want=%#x err=%v", round, gotTag, want, err)
+			}
+		}
+		s.VerifyHeap("after TableGrowRef nursery initVal stress")
+		s.Close()
+		eng.Close()
+	}
+}
+
+func TestBugHuntLOSLiveBytesAfterSweep(t *testing.T) {
+	cfg := Config{
+		Mode:               ModeSluice,
+		NurseryBlocks:      1,
+		VerifyAfterCollect: true,
+	}
+	eng, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	wt := registerWorkloadTypes(t, eng.Registry)
+	s, err := eng.NewStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	var rootLOS types.WasmRef
+	s.RegisterGlobalRoot(&rootLOS)
+	// Allocate a 64 KiB LOS byte array (> MaxSmallObject = 8192 B).
+	arr, err := s.AllocArray(wt.byteArrType.ID, 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootLOS = arr
+	s.CollectMajor()
+	s.mu.Lock()
+	s.finishAllSweepLocked()
+	liveEst := s.tenuredLiveBytes
+	s.mu.Unlock()
+	if liveEst < 65536 {
+		t.Fatalf("tenuredLiveBytes dropped LOS after sweep: got %d, want >= 65536", liveEst)
+	}
+	s.VerifyHeap("after LOS sweep live estimate")
+}
+
+func TestBugHuntMultiCheckpointBumpPinnedEnd(t *testing.T) {
+	cfg := Config{
+		Mode:               ModeBumpOnly,
+		NurseryBlocks:      1,
+		VerifyAfterCollect: true,
+	}
+	eng, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	wt := registerWorkloadTypes(t, eng.Registry)
+	s, err := eng.NewStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	var g1, g2 types.WasmRef
+	s.RegisterGlobalRoot(&g1)
+	s.RegisterGlobalRoot(&g2)
+
+	// Checkpoint 1: pin a small struct near start of slab 0.
+	s.EnterNative()
+	n1, err := s.AllocStruct(wt.nodeType.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.WriteGlobalRef(&g1, n1)
+	s.LeaveNative()
+	s.CheckpointBumpInit()
+
+	// Allocate another struct later in slab 0, overflow into slab 1, and call
+	// CheckpointBumpInit again: slab 0's pinnedEnd MUST expand to full slab bounds
+	// so mutating n2 later blocks fast rewind.
+	s.EnterNative()
+	for i := 0; i < 40; i++ {
+		if _, err := s.AllocStruct(wt.nodeType.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n2, err := s.AllocStruct(wt.nodeType.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.WriteGlobalRef(&g2, n2)
+	for i := 0; i < 3000; i++ {
+		if _, err := s.AllocStruct(wt.nodeType.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.LeaveNative()
+	s.CheckpointBumpInit()
+
+	// Now allocate an ephemeral child and store it into n2 (which was above
+	// Checkpoint 1's pinnedEnd in slab 0!).
+	s.EnterNative()
+	child, err := s.AllocStruct(wt.nodeType.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTag := types.WasmRef((4321 << 1) | 1)
+	if err := s.StructSetRef(child, wt.nodeType.Fields[2].Offset, wantTag); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StructSetRef(g2, wt.nodeType.Fields[1].Offset, child); err != nil {
+		t.Fatal(err)
+	}
+	resetsBefore := s.Stats.EpochResetsFast
+	s.LeaveNativeCleanBoundary()
+	if s.Stats.EpochResetsFast != resetsBefore {
+		t.Fatalf("mutation of second-checkpoint pinned struct must block fast rewind")
+	}
+
+	// Overwrite nursery space with heavy allocations and verify child survived intact.
+	s.EnterNative()
+	for i := 0; i < 4000; i++ {
+		if _, err := s.AllocStruct(wt.nodeType.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.LeaveNativeCleanBoundary()
+	gotChild, err := s.StructGetRef(g2, wt.nodeType.Fields[1].Offset)
+	if err != nil || gotChild != child {
+		t.Fatalf("escaped child ref lost: got=%#x want=%#x err=%v", gotChild, child, err)
+	}
+	gotTag, err := s.StructGetRef(gotChild, wt.nodeType.Fields[2].Offset)
+	if err != nil || gotTag != wantTag {
+		t.Fatalf("escaped child payload clobbered: got=%#x want=%#x err=%v", gotTag, wantTag, err)
+	}
+	s.VerifyHeap("after multi-checkpoint pinned bump escape")
+}
+
+// TestBugHuntEvacuatedBlockQuarantinedUntilSweep verifies that evacuated
+// candidate blocks are quarantined until Sweep clears dead AllocBits across all
+// pre-existing blocks (Invariant 10), so an intervening minorGC on an unswept
+// block with a dead pointer into the evacuated block never corrupts a reused
+// nursery block.
+func TestBugHuntEvacuatedBlockQuarantinedUntilSweep(t *testing.T) {
+	cfg := Config{Mode: ModeSluice, NurseryBlocks: 1, VerifyAfterCollect: true}
+	eng, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	wt := registerWorkloadTypes(t, eng.Registry)
+	s, err := eng.NewStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	s.EnterRunning()
+	// Allocate a live object in block E (to become EvacCandidate) and a dead + live
+	// pair sharing a card in a distinct block B.
+	var rootE, rootL types.WasmRef
+	s.RegisterGlobalRoot(&rootE)
+	s.RegisterGlobalRoot(&rootL)
+
+	rE, err := s.AllocStruct(wt.nodeType.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootE = rE
+	s.minorGC() // promotes rE into tenured block E
+
+	// Fill remaining space in block E so subsequent promotions go to a fresh block B.
+	fillRoots := make([]types.WasmRef, 0, 2000)
+	for i := 0; i < 1400; i++ {
+		r, err := s.AllocStruct(wt.nodeType.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fillRoots = append(fillRoots, r)
+	}
+	for i := range fillRoots {
+		s.RegisterGlobalRoot(&fillRoots[i])
+	}
+	s.minorGC()
+	// Drop fillRoots so block E is sparse; now promote live L and dead D into a new block B.
+	for i := range fillRoots {
+		fillRoots[i] = types.NullRef
+	}
+	rD, err := s.AllocStruct(wt.nodeType.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rL, err := s.AllocStruct(wt.nodeType.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.StructSetRef(rD, wt.nodeType.Fields[1].Offset, rootE)
+	var tmpDead = rD
+	s.RegisterGlobalRoot(&tmpDead)
+	rootL = rL
+	s.minorGC() // promotes rD and rL into block B while rD -> rE
+	tmpDead = types.NullRef
+
+	// Run a major cycle that evacuates block E while leaving sweep pending!
+	s.startMajorCycleLocked()
+	blkE := s.Engine.Cage.BlockAt(s.Engine.Cage.AddrToChunk(s.Engine.Cage.RefToAddr(rootE)))
+	blkB := s.Engine.Cage.BlockAt(s.Engine.Cage.AddrToChunk(s.Engine.Cage.RefToAddr(rootL)))
+	if blkE != blkB {
+		blkE.IsEvacCandidate = 1
+		blkE.EvacAbort = 0
+		s.evacCandidates = append(s.evacCandidates[:0], blkE)
+	}
+	s.drainMarkWorkLocked(1 << 30)
+	s.finishMajorCycleLocked()
+
+	if blkE != blkB {
+		// Evacuated block E must be quarantined (NOT in warmPool yet while sweepPending).
+		for _, wb := range s.warmPool {
+			if wb == blkE {
+				s.LeaveRunning()
+				t.Fatalf("evacuated block %d returned to warmPool before Sweep cleared dead AllocBits!", blkE.ChunkIdx)
+			}
+		}
+		if len(s.quarantineEvac) == 0 {
+			s.LeaveRunning()
+			t.Fatalf("expected evacuated block in quarantineEvac before sweep completes")
+		}
+	}
+
+	// Dirty block B's card (which still has dead object D with stale AllocBit=1
+	// pointing at evacuated block E) and run minorGC before Sweep finishes!
+	child, err := s.AllocStruct(wt.nodeType.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.StructSetRef(rootL, wt.nodeType.Fields[1].Offset, child)
+	s.minorGC()
+
+	// Now finish sweep and confirm quarantineEvac is cleanly drained.
+	s.finishAllSweepLocked()
+	if len(s.quarantineEvac) != 0 {
+		s.LeaveRunning()
+		t.Fatalf("quarantineEvac not drained after sweep: len=%d", len(s.quarantineEvac))
+	}
+	s.VerifyHeap("after quarantined evacuation sweep")
+	s.LeaveRunning()
+}
+
+// TestBugHuntTableGrowRefExternValRooted verifies that TableGrowRef roots an
+// ExternVal initVal across AllocPretenuredArray when a major cycle fires.
+func TestBugHuntTableGrowRefExternValRooted(t *testing.T) {
+	cfg := Config{Mode: ModeSTW, MajorTriggerBytes: 4096, VerifyAfterCollect: true}
+	eng, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	wt := registerWorkloadTypes(t, eng.Registry)
+	s, err := eng.NewStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	s.EnterRunning()
+	tbl, err := s.AllocPretenuredArray(wt.refArrType.ID, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.RegisterTableRoot(&tbl)
+	// Push tenuredLiveBytes over MajorTriggerBytes so LOS TableGrowRef triggers major GC.
+	s.tenuredLiveBytes = 64 * 1024
+	ext := s.NewExternVal("table-grow-extern")
+	oldLen, err := s.TableGrowRef(&tbl, wt.refArrType.ID, 3000, ext, 10000)
+	if err != nil || oldLen != 4 {
+		s.LeaveRunning()
+		t.Fatalf("TableGrowRef failed: oldLen=%d err=%v", oldLen, err)
+	}
+	got, err := s.ArrayGetRef(tbl, 4)
+	if err != nil || got != ext {
+		s.LeaveRunning()
+		t.Fatalf("table[4] = %#x (err=%v), want %#x", got, err, ext)
+	}
+	v, alive := s.GetExternVal(got)
+	if !alive || v != "table-grow-extern" {
+		s.LeaveRunning()
+		t.Fatalf("ExternVal swept during TableGrowRef! got (%v, %v)", v, alive)
+	}
+	s.VerifyHeap("after TableGrowRef ExternVal")
+	s.LeaveRunning()
+}
+
+// TestBugHuntBumpLeaveNativeCleanBoundaryClearsNativeHeld verifies that
+// LeaveNativeCleanBoundary (ModeBumpOnly) and LeaveRunning clear nativeHeld.
+func TestBugHuntBumpLeaveNativeCleanBoundaryClearsNativeHeld(t *testing.T) {
+	cfg := Config{Mode: ModeBumpOnly}
+	eng, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	s, err := eng.NewStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	s.EnterNative()
+	if !s.IsNativeHeld() {
+		t.Fatalf("expected IsNativeHeld() == true after EnterNative")
+	}
+	s.LeaveNativeCleanBoundary()
+	if s.IsNativeHeld() {
+		t.Fatalf("expected IsNativeHeld() == false after ModeBumpOnly LeaveNativeCleanBoundary")
+	}
+	s.EnterRunning()
+	s.UnparkFromHostCall()
+	s.LeaveRunning()
+	if s.IsNativeHeld() {
+		t.Fatalf("expected IsNativeHeld() == false after LeaveRunning")
+	}
+}

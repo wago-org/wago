@@ -230,6 +230,12 @@ func (c *Collector) v6AddTypes(added []TypeDesc) error {
 	}
 	c.types = combined
 	if err := c.v6RegisterTypesLocked(oldCount, c.types); err != nil {
+		for i := oldCount; i < len(c.v6.typeMap); i++ {
+			if vid := c.v6.typeMap[i]; vid != 0 && vid != v6types.InvalidTypeID {
+				delete(c.v6.revTypeMap, vid)
+			}
+		}
+		c.v6.typeMap = c.v6.typeMap[:oldCount]
 		c.types = c.types[:oldCount]
 		return err
 	}
@@ -335,6 +341,9 @@ func (c *Collector) buildV6SuperDisplay() [][16]uint32 {
 	var maxID v6types.TypeID
 	hasSubtype := false
 	for _, v6ID := range c.v6.typeMap {
+		if v6ID == 0 || v6ID == v6types.InvalidTypeID {
+			continue
+		}
 		if v6ID > maxID {
 			maxID = v6ID
 		}
@@ -347,6 +356,9 @@ func (c *Collector) buildV6SuperDisplay() [][16]uint32 {
 	}
 	table := make([][16]uint32, int(maxID)+1)
 	for _, v6ID := range c.v6.typeMap {
+		if v6ID == 0 || v6ID == v6types.InvalidTypeID {
+			continue
+		}
 		desc := c.v6.engine.Registry.Lookup(v6ID)
 		if desc == nil {
 			continue
@@ -409,23 +421,37 @@ func (c *Collector) v6Stats() Stats {
 	}
 }
 
+func (c *Collector) v6EnterDredge() bool {
+	if c != nil && c.v6 != nil && c.v6.store.Mode() == v6gc.ModeDredge && !c.v6.store.IsNativeHeld() {
+		c.v6.store.EnterRunning()
+		return true
+	}
+	return false
+}
+
+func (c *Collector) v6LeaveDredge(locked bool) {
+	if locked {
+		c.v6.store.LeaveRunning()
+	}
+}
+
 func (c *Collector) v6BeginRoots(roots RootSet, tempRefs []Ref) (prevRoots RootSet, prevTemps []Ref, alreadyHeld bool) {
 	if c.v6.store.Mode() == v6gc.ModeBumpOnly {
 		return nil, nil, true
 	}
 	alreadyHeld = c.v6.store.IsNativeHeld()
-	// Install activeRoots/activeTempRefs under rootsMu BEFORE EnterRunning() so
-	// any concurrent DREDGE handshake running while EnterRunning() waits still
-	// visits and relocates these roots.
+	// Acquire EnterRunning() BEFORE installing activeRoots/activeTempRefs when
+	// not already held so an in-flight DREDGE handshake past VisitRoots cannot
+	// see half-installed or unforwarded transient roots (eliminates TOCTOU).
+	if !alreadyHeld {
+		c.v6.store.EnterRunning()
+	}
 	c.v6.rootsMu.Lock()
 	prevRoots = c.v6.activeRoots
 	prevTemps = c.v6.activeTempRefs
 	c.v6.activeRoots = roots
 	c.v6.activeTempRefs = tempRefs
 	c.v6.rootsMu.Unlock()
-	if !alreadyHeld {
-		c.v6.store.EnterRunning()
-	}
 	c.v6.store.CheckSafepoint()
 	return prevRoots, prevTemps, alreadyHeld
 }
@@ -458,6 +484,9 @@ func (c *Collector) v6LookupDesc(r Ref) (*TypeDesc, *v6types.TypeDesc, uintptr, 
 		return nil, nil, 0, errors.New("gc: ref is not object")
 	}
 	addr := c.v6.engine.Cage.RefToAddr(wr)
+	if cage.EntryKind(c.v6.engine.Cage.LookupAddr(addr)) == cage.ChunkFree {
+		return nil, nil, 0, errors.New("gc: invalid object ref")
+	}
 	hdr := *(*uint32)(cage.Ptr(addr))
 	if hdr == 0 || v6types.IsForwarded(hdr) {
 		return nil, nil, 0, errors.New("gc: invalid object ref")
@@ -472,6 +501,107 @@ func (c *Collector) v6LookupDesc(r Ref) (*TypeDesc, *v6types.TypeDesc, uintptr, 
 		return nil, nil, 0, errors.New("gc: unmapped v6 type id")
 	}
 	return &c.types[nativeID], v6Desc, addr, nil
+}
+
+// V6ExternValFromToken interns a 64-bit host externref token into the cage
+// Store's 32-bit ExternValTable (>= 0xF000_0000), reusing cached when it still
+// maps to the exact same token and touching its mark bit during active SATB.
+func (c *Collector) V6ExternValFromToken(token uint64, cached uint32) (uint32, bool) {
+	if c == nil || c.v6 == nil || c.closed {
+		return 0, false
+	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
+	s := c.v6.store
+	if cached != 0 && v6types.IsExternVal(v6types.WasmRef(cached)) {
+		if v, ok := s.GetExternVal(v6types.WasmRef(cached)); ok && v == token {
+			s.TouchExternVal(v6types.WasmRef(cached))
+			return cached, true
+		}
+	}
+	return uint32(s.NewExternVal(token)), true
+}
+
+// V6TokenFromExternVal recovers the 64-bit host externref token stored behind a
+// 32-bit ExternValTable WasmRef (>= 0xF000_0000).
+func (c *Collector) V6TokenFromExternVal(ref uint32) (uint64, bool) {
+	if c == nil || c.v6 == nil || c.closed {
+		return 0, false
+	}
+	wr := v6types.WasmRef(ref)
+	if !v6types.IsExternVal(wr) {
+		return 0, false
+	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
+	v, ok := c.v6.store.GetExternVal(wr)
+	if !ok {
+		return 0, false
+	}
+	tok, ok := v.(uint64)
+	return tok, ok
+}
+
+// V6ValidExternVal reports whether r is a live 32-bit ExternValTable handle.
+func (c *Collector) V6ValidExternVal(r Ref) bool {
+	if c == nil || c.v6 == nil || c.closed {
+		return false
+	}
+	wr := v6types.WasmRef(r)
+	if !v6types.IsExternVal(wr) {
+		return false
+	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
+	_, ok := c.v6.store.GetExternVal(wr)
+	return ok
+}
+
+// V6IsExternValRef reports whether r falls in the ExternValTable encoding range.
+func (c *Collector) V6IsExternValRef(r Ref) bool {
+	return c != nil && c.v6 != nil && v6types.IsExternVal(v6types.WasmRef(r))
+}
+
+func (c *Collector) v6CardMarkArray(array Ref, elementIndex uint32) {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
+	d, v6d, addr, err := c.v6LookupDesc(array)
+	if err != nil || d.Kind != KindArray || !d.ArrayElementsAreRefs() {
+		return
+	}
+	arrLen := *(*uint32)(cage.Ptr(addr + v6types.ArrayLengthOffset))
+	if elementIndex >= arrLen {
+		return
+	}
+	slotAddr := addr + uintptr(v6types.ArrayPayloadOffset) + uintptr(elementIndex)*uintptr(v6d.ElemSize)
+	c.v6.store.MarkSlotCard(slotAddr)
+}
+
+// V6LogSATBRoot sets DirtyGlobals = 1 and logs oldRef into the Yuasa SATB
+// buffer when concurrent/incremental marking is active (Invariant 6).
+func (c *Collector) V6LogSATBRoot(oldRef Ref) {
+	if c == nil || c.v6 == nil || c.closed {
+		return
+	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
+	s := c.v6.store
+	s.Ctx.DirtyGlobals = 1
+	wr := v6types.WasmRef(oldRef)
+	if wr != 0 {
+		s.LogSATB(wr)
+	}
+}
+
+// V6EnterRunning acquires the v6 Store lock if not already held by this mutator.
+func (c *Collector) V6EnterRunning() bool {
+	if c == nil || c.v6 == nil || c.closed {
+		return false
+	}
+	return c.v6EnterDredge()
+}
+
+// V6LeaveRunning releases the v6 Store lock acquired by V6EnterRunning.
+func (c *Collector) V6LeaveRunning(acquired bool) {
+	if c == nil || c.v6 == nil {
+		return
+	}
+	c.v6LeaveDredge(acquired)
 }
 
 func (c *Collector) v6WriteField(addr uintptr, f FieldDesc, v6Off uint32, v Value) error {
@@ -600,6 +730,7 @@ func (c *Collector) v6NewStruct(typeID TypeID, fields []Value, checkDef bool, ro
 }
 
 func (c *Collector) v6StructGet(ref Ref, fieldIndex int) (Value, error) {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, v6Desc, addr, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return Value{}, err
@@ -611,10 +742,7 @@ func (c *Collector) v6StructGet(ref Ref, fieldIndex int) (Value, error) {
 }
 
 func (c *Collector) v6StructSet(ref Ref, fieldIndex int, v Value) error {
-	if !c.v6.store.IsNativeHeld() {
-		c.v6.store.EnterRunning()
-		defer c.v6.store.LeaveRunning()
-	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, v6Desc, addr, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return err
@@ -795,6 +923,7 @@ func (c *Collector) v6ReadElem(addr uintptr, kind StorageKind, elemSize, index u
 }
 
 func (c *Collector) v6ArrayLen(ref Ref) (uint32, error) {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, _, addr, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return 0, err
@@ -806,6 +935,7 @@ func (c *Collector) v6ArrayLen(ref Ref) (uint32, error) {
 }
 
 func (c *Collector) v6ArrayGet(ref Ref, index uint32) (Value, error) {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, v6Desc, addr, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return Value{}, err
@@ -821,10 +951,7 @@ func (c *Collector) v6ArrayGet(ref Ref, index uint32) (Value, error) {
 }
 
 func (c *Collector) v6ArraySet(ref Ref, index uint32, v Value) error {
-	if !c.v6.store.IsNativeHeld() {
-		c.v6.store.EnterRunning()
-		defer c.v6.store.LeaveRunning()
-	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, v6Desc, addr, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return err
@@ -892,10 +1019,7 @@ func v6FillScalarSlice(addr uintptr, kind StorageKind, elemSize, start, length u
 }
 
 func (c *Collector) v6ArrayFill(ref Ref, start uint32, v Value, length uint32) error {
-	if !c.v6.store.IsNativeHeld() {
-		c.v6.store.EnterRunning()
-		defer c.v6.store.LeaveRunning()
-	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, v6Desc, addr, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return err
@@ -927,10 +1051,7 @@ func (c *Collector) v6ArrayFill(ref Ref, start uint32, v Value, length uint32) e
 }
 
 func (c *Collector) v6ArrayCopy(dst Ref, dstStart uint32, src Ref, srcStart uint32, length uint32) error {
-	if !c.v6.store.IsNativeHeld() {
-		c.v6.store.EnterRunning()
-		defer c.v6.store.LeaveRunning()
-	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	dstD, dstV6, dstAddr, err := c.v6LookupDesc(dst)
 	if err != nil {
 		return err
@@ -964,10 +1085,7 @@ func (c *Collector) v6ArrayCopy(dst Ref, dstStart uint32, src Ref, srcStart uint
 }
 
 func (c *Collector) v6ArrayInitData(dst Ref, dstStart uint32, data []byte, srcStart uint32, length uint32) error {
-	if !c.v6.store.IsNativeHeld() {
-		c.v6.store.EnterRunning()
-		defer c.v6.store.LeaveRunning()
-	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, v6Desc, addr, err := c.v6LookupDesc(dst)
 	if err != nil {
 		return err
@@ -993,10 +1111,7 @@ func (c *Collector) v6ArrayInitData(dst Ref, dstStart uint32, data []byte, srcSt
 }
 
 func (c *Collector) v6ArrayInitWords(dst Ref, dstStart uint32, words []uint64) error {
-	if !c.v6.store.IsNativeHeld() {
-		c.v6.store.EnterRunning()
-		defer c.v6.store.LeaveRunning()
-	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, v6Desc, addr, err := c.v6LookupDesc(dst)
 	if err != nil {
 		return err
@@ -1023,6 +1138,7 @@ func (c *Collector) v6ArrayInitWords(dst Ref, dstStart uint32, words []uint64) e
 }
 
 func (c *Collector) v6ArrayPayload(ref Ref) (ArrayPayloadView, error) {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, v6Desc, addr, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return ArrayPayloadView{}, err

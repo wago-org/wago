@@ -14,3 +14,7 @@ import gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 func (*gcNativeFrameRoots) rangeTransientRoots(func(gc.RootSlot) bool, gc.RootRefSink) bool {
 	return true
 }
+
+func (*gcNativeFrameRoots) rangeSuspendedRoots(*Instance, *gcPublicState, func(gc.RootSlot) bool, gc.RootRefSink) bool {
+	return true
+}

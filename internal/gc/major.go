@@ -583,7 +583,7 @@ func (s *Store) finishMajorCycleLocked() {
 	s.Stats.MajorCycles++
 
 	// Update pacing trigger for next major cycle.
-	s.recomputeTenuredLiveEstimateLocked()
+	s.recomputeTenuredLiveEstimateLocked(false)
 	nextTrigger := uint64(float64(s.tenuredLiveBytes) * s.cfg.MajorGrowthFactor)
 	if nextTrigger < s.cfg.MajorTriggerBytes {
 		nextTrigger = s.cfg.MajorTriggerBytes
@@ -746,13 +746,13 @@ func (s *Store) evacuateCandidatesLocked(candidates, abortedCandidates []*cage.B
 	}
 
 	// Step 6 (evacuated block removal): remove evacuated candidates from
-	// tenuredBlocks and return them to the warm pool.
-	nowNano := time.Now().UnixNano()
+	// tenuredBlocks and quarantine them until Sweep finishes clearing dead
+	// AllocBits across every pre-existing block (Invariant 10).
 	kept := s.tenuredBlocks[:0]
 	for _, blk := range s.tenuredBlocks {
 		if blk.IsEvacCandidate != 0 {
 			blk.IsEvacCandidate = 0
-			s.returnBlockToWarmPool(blk, nowNano)
+			s.quarantineEvac = append(s.quarantineEvac, blk)
 			s.Stats.EvacuatedBlocks++
 		} else {
 			kept = append(kept, blk)
@@ -963,6 +963,13 @@ func (s *Store) releaseQuarantineAndSweepLOSLocked() {
 		s.tenuredNoPtrBlocks = keptNoPtr
 		s.quarantineEmpty = s.quarantineEmpty[:0]
 	}
+	if len(s.quarantineEvac) > 0 {
+		nowNano := time.Now().UnixNano()
+		for _, b := range s.quarantineEvac {
+			s.returnBlockToWarmPool(b, nowNano)
+		}
+		s.quarantineEvac = s.quarantineEvac[:0]
+	}
 
 	// Sweep pre-existing LOS extents (skip AllocCycle == currentCycle, Invariant 10).
 	c := s.Engine.Cage
@@ -987,10 +994,10 @@ func (s *Store) releaseQuarantineAndSweepLOSLocked() {
 		}
 	}
 	s.losList = keptLOS
-	s.recomputeTenuredLiveEstimateLocked()
+	s.recomputeTenuredLiveEstimateLocked(true)
 }
 
-func (s *Store) recomputeTenuredLiveEstimateLocked() {
+func (s *Store) recomputeTenuredLiveEstimateLocked(swept bool) {
 	var total uint64
 	c := s.Engine.Cage
 	markedLines := func(b *cage.BlockHeader) uint64 {
@@ -999,22 +1006,23 @@ func (s *Store) recomputeTenuredLiveEstimateLocked() {
 			bits.OnesCount64(b.LineMarks[2]) +
 			bits.OnesCount64(b.LineMarks[3]))
 	}
-	for _, b := range s.tenuredBlocks {
+	blockLiveBytes := func(b *cage.BlockHeader) uint64 {
 		if cage.EntryAllocCycle(c.LoadChunkEntry(b.ChunkIdx)) == s.currentCycle {
-			total += cage.UsableBlockSize
-		} else {
-			total += markedLines(b) * cage.LineSize
+			return cage.UsableBlockSize
 		}
+		if swept {
+			return uint64(b.OccupiedLines) * cage.LineSize
+		}
+		return markedLines(b) * cage.LineSize
+	}
+	for _, b := range s.tenuredBlocks {
+		total += blockLiveBytes(b)
 	}
 	for _, b := range s.tenuredNoPtrBlocks {
-		if cage.EntryAllocCycle(c.LoadChunkEntry(b.ChunkIdx)) == s.currentCycle {
-			total += cage.UsableBlockSize
-		} else {
-			total += markedLines(b) * cage.LineSize
-		}
+		total += blockLiveBytes(b)
 	}
 	for _, l := range s.losList {
-		if l.Marked != 0 || cage.EntryAllocCycle(c.LoadChunkEntry(l.ChunkIdx)) == s.currentCycle {
+		if swept || l.Marked != 0 || cage.EntryAllocCycle(c.LoadChunkEntry(l.ChunkIdx)) == s.currentCycle {
 			total += uint64(l.ObjectBytes)
 		}
 	}

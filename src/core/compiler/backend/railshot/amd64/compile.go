@@ -2081,7 +2081,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		allHints[0].flags.set(hintGCDeferredResolver)
 	}
 	var modGlobals []moduleGlobalPin
-	if !opts.GCStructHelpers && !opts.GCArrayHelpers {
+	if !opts.GCStructHelpers && !opts.GCArrayHelpers && !opts.GCV6ABI {
 		modGlobals = pickModuleGlobals(m, nGlobals, globalScores)
 	}
 	hostAdapters, err := shared.HostAdapterSet(m)
@@ -4283,7 +4283,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		gpPool = withoutReg(gpPool, RBP)
 		f.reserved = f.reserved.add(RBP)
 	}
-	if gcStructHelpers || gcArrayHelpers {
+	if f.gcV6ABI || gcStructHelpers || gcArrayHelpers {
 		// Hard Invariant 1 (R14/g untouched) & Section 4.1 pinned GC regs:
 		// R12 = CAGE_BASE, R13 = MUTATOR_CTX.
 		for _, r := range [...]Reg{R12, R13, R14} {
@@ -5201,7 +5201,7 @@ func (f *fn) prologue(localScores []uint32) {
 	f.emitCalleeSavePrologue()
 	a.MovReg64(RBX, RSI)              // linMem → RBX (pinned for the whole function)
 	a.Store64(RSP, frResultsOff, RCX) // results ptr (trap cell ptr lives in basedata)
-	if f.gcV6ABI && (f.gcStructHelpers || f.gcArrayHelpers) {
+	if f.gcV6ABI {
 		f.emitV6LoadPinnedRegs(RAX)
 	}
 	if f.memSizeReg != regNone {
@@ -5351,7 +5351,7 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter, hasFloatConst, hasSIMD bool, 
 	gp, fp := 0, 0
 	if hostAdapter {
 		a.MovReg64(RBX, RSI) // linMem → RBX: the module-wide invariant the internal entry inherits
-		if f.gcV6ABI && (f.gcStructHelpers || f.gcArrayHelpers) {
+		if f.gcV6ABI {
 			f.emitV6LoadPinnedRegs(RAX)
 		}
 		if f.memSizeReg != regNone {

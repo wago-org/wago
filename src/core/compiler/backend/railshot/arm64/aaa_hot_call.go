@@ -302,6 +302,7 @@ func (f *fn) emitRegisterCall(localIdx int, ft *wasm.CompType, resHint int, pres
 // indirect BLR. Explicit operands avoid allocating a closure at every wasm call.
 func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins bool, localIdx int, indirect Reg) uint32 {
 	f.v6StructBaseLocal = 0
+	f.v6LastRefTestX15 = false
 	if indirect != regNone {
 		// Argument staging owns X0-X7, including a target selected under pressure.
 		f.a.MovReg64(X17, indirect)
@@ -366,6 +367,13 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	if calleeNoGC {
 		f.v6NoGC = true
 	}
+	var argResGP regMask
+	for i := 0; i < p && i < len(intArgRegs); i++ {
+		argResGP = argResGP.add(intArgRegs[i])
+	}
+	for i := 0; i < len(ft.Results) && i < len(intArgRegs); i++ {
+		argResGP = argResGP.add(intArgRegs[i])
+	}
 	var skipBelowMask uint64
 	var preservedBelow [8]storage
 	if p > 0 {
@@ -394,7 +402,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 								if d.isFloat {
 									preserved = !f.calleeClobbers[localIdx].fp.has(d.reg)
 								} else {
-									preserved = !f.calleeClobbers[localIdx].gp.has(d.reg)
+									preserved = !(f.calleeClobbers[localIdx].gp.union(argResGP)).has(d.reg)
 								}
 							}
 						}
@@ -420,9 +428,10 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 		f.discardDeadTerminalCallLocals()
 		if localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid {
 			// Wave-0 exact callee clobber summary: spill/invalidate only the
-			// physical GP and FP registers actually written by this leaf callee.
+			// physical GP and FP registers actually written by this leaf callee
+			// or by argument staging / return values.
 			f.publishCalleeSavedLocalsForEH()
-			gpClobbers := f.calleeClobbers[localIdx].gp
+			gpClobbers := f.calleeClobbers[localIdx].gp.union(argResGP)
 			fpClobbers := f.calleeClobbers[localIdx].fp
 			if f.calleeSavedABI {
 				gpClobbers &^= f.calleeSavedGPMask
@@ -648,7 +657,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 // directCalleePreservesPins returns the module-precomputed leaf classification
 // for one direct target. This is compile-time only; execution stays a plain BL.
 func (f *fn) directCalleePreservesPins(localIdx int) bool {
-	if f.ehTryDepth != 0 {
+	if f.ehTryDepth != 0 || f.pinnedLocalMask&regMask(0xff) != 0 {
 		return false
 	}
 	if localIdx < 0 || localIdx >= len(f.calleeHints) {

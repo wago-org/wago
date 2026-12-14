@@ -91,9 +91,12 @@ type Instance struct {
 
 	// Cached v6 GC hostLoopActivation and bound dispatch closure to avoid
 	// allocating a 32-byte method-value closure on every tryInvokeCachedV6GC.
-	v6Activation    hostLoopActivation
-	v6Dispatch      func(uintptr, uint32, []uint64, []uint64)
-	v6StackFenceSet bool
+	v6Activation      hostLoopActivation
+	v6Dispatch        func(uintptr, uint32, []uint64, []uint64)
+	v6StackFenceSet   bool
+	v6RootsDetached   atomic.Bool
+	v6PendingResTypes []ValType // non-nil while bridging ref return values across LeaveNative
+	v6PendingCaptured bool      // true when this invocation actually captured refs into Store.pendingResultRoots
 }
 
 // commitGuardedGrowthLocked makes successful private memory.grow effects

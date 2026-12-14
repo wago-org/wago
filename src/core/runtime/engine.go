@@ -215,7 +215,9 @@ func (e *Engine) Call(code uintptr, serArgs, linMem, trap, results []byte) error
 	goruntime.KeepAlive(unsafe.SliceData(results))
 	goruntime.KeepAlive(e)
 	if tc := TrapCode(loadTrap(trap)); tc != TrapNone {
-		return trapErrorFromBuffer(tc, trap)
+		err := trapErrorFromBuffer(tc, trap)
+		clearTrapUnlessInterrupted(trap)
+		return err
 	}
 	return nil
 }
@@ -236,8 +238,9 @@ func (e *Engine) CallPrepared(code uintptr, serArgs []byte, linMemBase uintptr, 
 	goruntime.KeepAlive(unsafe.SliceData(results))
 	goruntime.KeepAlive(e)
 	if tc := TrapCode(loadTrap(trap)); tc != TrapNone {
-		storeTrap(trap, 0)
-		return trapErrorFromBuffer(tc, trap)
+		err := trapErrorFromBuffer(tc, trap)
+		clearTrapUnlessInterrupted(trap)
+		return err
 	}
 	return nil
 }
@@ -255,8 +258,9 @@ func (e *Engine) CallPreparedBounded(code uintptr, serArgs []byte, linMemBase ui
 	goruntime.KeepAlive(unsafe.SliceData(results))
 	goruntime.KeepAlive(e)
 	if tc := TrapCode(loadTrap(trap)); tc != TrapNone {
-		storeTrap(trap, 0)
-		return trapErrorFromBuffer(tc, trap)
+		err := trapErrorFromBuffer(tc, trap)
+		clearTrapUnlessInterrupted(trap)
+		return err
 	}
 	return nil
 }
@@ -280,9 +284,13 @@ func clearTrapUnlessInterrupted(trap []byte) {
 	cell := (*uint32)(unsafe.Pointer(&trap[0]))
 	for {
 		old := atomic.LoadUint32(cell)
+		if TrapCode(old) == TrapInterrupted {
+			// Never overwrite an active close/cancellation interruption or its metadata.
+			return
+		}
 		// A zero cell needs no write. A concurrent interruption remains visible
 		// because this fast path never stores over it.
-		if old == 0 || TrapCode(old) == TrapInterrupted || atomic.CompareAndSwapUint32(cell, old, 0) {
+		if old == 0 || atomic.CompareAndSwapUint32(cell, old, 0) {
 			if len(trap) >= TrapBufferBytes {
 				if goruntime.GOARCH == "riscv64" {
 					clear(trap[8:24])

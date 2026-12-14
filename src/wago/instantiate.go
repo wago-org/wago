@@ -784,10 +784,13 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 	// Pretenure all instantiation-time constant-expression allocations (globals,
 	// tables, passive element segments; Section 3.6) so startup objects live in
 	// tenured space and never dirty the nursery before the first invocation.
+	pretenureActive := false
 	if collectorRuntimeForImage && collector != nil {
 		collector.SetPretenureAlloc(true)
+		pretenureActive = true
 		defer func() {
-			if collectorRuntimeForImage {
+			if collectorRuntimeForImage && pretenureActive {
+				pretenureActive = false
 				collector.SetPretenureAlloc(false)
 			}
 		}()
@@ -1249,7 +1252,9 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				binary.LittleEndian.PutUint32(funcRefTypeIDs[4*fidx:], typeID)
 			}
 		}
-		mayCarryFuncref := func(t ValType) bool { return t == ValFuncRef || t == ValAnyRef }
+		mayCarryFuncref := func(t ValType) bool {
+			return t == ValFuncRef || t == ValAnyRef || t == ValExternRef || t == ValExnRef
+		}
 		localFuncrefsMayEscape := c.tableImport != ""
 		if !localFuncrefsMayEscape {
 			for i := range c.extraTables {
@@ -1282,7 +1287,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				}
 			}
 		}
-		isV6GC := c.gcV6ABI || opts.GC.Profile.IsV6Profile()
+		isV6GC := c.gcV6ABI
 		if !localFuncrefsMayEscape && !(isV6GC && c.tableCount() == 0) {
 			localFuncrefsMayEscape = c.dynamicFuncrefEscape
 		}
@@ -1295,7 +1300,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 					}
 				}
 				for _, result := range c.importFuncSigs[i].Results {
-					if result == ValAnyRef {
+					if mayCarryFuncref(result) {
 						localFuncrefsMayEscape = true
 						break
 					}
@@ -2336,7 +2341,8 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		}
 	}
 	if target != nil {
-		if collectorRuntimeForImage && collector != nil {
+		if collectorRuntimeForImage && collector != nil && pretenureActive {
+			pretenureActive = false
 			collector.SetPretenureAlloc(false)
 		}
 		if initErr != nil {
@@ -2470,7 +2476,8 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		}
 		externConstruction.close()
 	}
-	if collectorRuntimeForImage && collector != nil {
+	if collectorRuntimeForImage && collector != nil && pretenureActive {
+		pretenureActive = false
 		collector.SetPretenureAlloc(false)
 	}
 	if finishGCDomainConstruction != nil {

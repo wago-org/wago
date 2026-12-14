@@ -2781,7 +2781,7 @@ func tryCompileRailIR(
 	if sc != nil && sc.policy.CompactNative {
 		return nil, nil, 0, errRailIRFallback
 	}
-	if gcFrameRoots != nil || gcStructHelpers || gcArrayHelpers {
+	if gcFrameRoots != nil || gcStructHelpers || gcArrayHelpers || (sc != nil && sc.v6GCABI) {
 		return nil, nil, 0, errRailIRFallback
 	}
 	if !sigFitsRegABI(ft) || len(ft.Results) > 1 {

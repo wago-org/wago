@@ -1088,14 +1088,14 @@ func gcFrameFastCountConservativeSites(body []byte) (allocationN, callN int, ok 
 					return 0, 0, false
 				}
 				allocationN++
-			case 2, 3, 4, 5, 17: // struct.get*, struct.set, array.copy
+			case 2, 3, 4, 5, 17, 18, 19: // struct.get*, struct.set, array.copy, array.init_data, array.init_elem
 				if i, stepOK = fastSkipLEB(body, i); !stepOK {
 					return 0, 0, false
 				}
 				if i, stepOK = fastSkipLEB(body, i); !stepOK {
 					return 0, 0, false
 				}
-			case 11, 12, 13, 14, 18: // array.get*, array.set, array.fill
+			case 11, 12, 13, 14, 16: // array.get*, array.set, array.fill
 				if i, stepOK = fastSkipLEB(body, i); !stepOK {
 					return 0, 0, false
 				}

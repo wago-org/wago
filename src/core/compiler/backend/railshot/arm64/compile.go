@@ -535,6 +535,7 @@ type fn struct {
 	v6LastPFFallbacks         [6]int
 	v6LastPFFallbackN         int
 	v6LastPFCold              bool
+	v6ForceColdNextPF         bool
 	v6StructSetDstReg         Reg
 	v6StructSetFused          bool
 	v6ArrLocal                int

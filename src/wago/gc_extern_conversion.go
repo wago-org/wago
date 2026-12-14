@@ -50,7 +50,7 @@ type gcExternConversionState struct {
 
 func (s *gcExternConversionState) entryRefLocked(e *gcExternConversionEntry) gc.Ref {
 	if e.hasRoot && s.collector != nil {
-		if live := s.collector.GlobalSlot(e.rootSlot); live != gc.Null() {
+		if live := s.collector.TableSlot(e.rootSlot); live != gc.Null() {
 			return live
 		}
 	}
@@ -83,9 +83,6 @@ func (s *gcExternConversionState) anyFromExternLocked(extern uint64) (uint64, er
 	if extern == 0 {
 		return 0, nil
 	}
-	if s.collector != nil && s.collector.V6Store() != nil && extern>>32 == 0 {
-		return extern, nil
-	}
 	for i := range s.entries {
 		entry := &s.entries[i]
 		switch entry.kind {
@@ -95,6 +92,13 @@ func (s *gcExternConversionState) anyFromExternLocked(extern uint64) (uint64, er
 			}
 		case gcExternConversionForeign:
 			if entry.externWord == extern {
+				if s.collector != nil && s.collector.V6Store() != nil {
+					wr, ok := s.collector.V6ExternValFromToken(extern, uint32(entry.anyWord))
+					if !ok {
+						return 0, fmt.Errorf("GC extern conversion collector is unavailable")
+					}
+					entry.anyWord = uint64(wr)
+				}
 				return entry.anyWord, nil
 			}
 		}
@@ -102,9 +106,19 @@ func (s *gcExternConversionState) anyFromExternLocked(extern uint64) (uint64, er
 	if _, ok := s.store.resolveExternref(extern); !ok {
 		return 0, fmt.Errorf("invalid or foreign externref token")
 	}
-	anyWord, err := s.newOpaqueWordLocked(extern)
-	if err != nil {
-		return 0, err
+	var anyWord uint64
+	if s.collector != nil && s.collector.V6Store() != nil {
+		wr, ok := s.collector.V6ExternValFromToken(extern, 0)
+		if !ok {
+			return 0, fmt.Errorf("GC extern conversion collector is unavailable")
+		}
+		anyWord = uint64(wr)
+	} else {
+		var err error
+		anyWord, err = s.newOpaqueWordLocked(extern)
+		if err != nil {
+			return 0, err
+		}
 	}
 	for i := range s.entries {
 		if s.entries[i].kind == 0 {
@@ -136,6 +150,13 @@ func (s *gcExternConversionState) externFromAnyLocked(anyWord uint64) (uint64, e
 	}
 	if !nativeCollectorBuilt {
 		return 0, fmt.Errorf("GC extern conversion state is unavailable")
+	}
+	if s.collector != nil && anyWord>>32 == 0 && s.collector.V6IsExternValRef(gc.Ref(uint32(anyWord))) {
+		tok, ok := s.collector.V6TokenFromExternVal(uint32(anyWord))
+		if !ok {
+			return 0, fmt.Errorf("invalid externval anyref word %#x", anyWord)
+		}
+		return tok, nil
 	}
 	for i := range s.entries {
 		entry := &s.entries[i]
@@ -199,12 +220,7 @@ func (s *gcExternConversionState) externFromAnyLocked(anyWord uint64) (uint64, e
 	return externWord, nil
 }
 
-func (s *gcExternConversionState) internalAnyFromPublic(word uint64) (uint64, error) {
-	if s == nil {
-		return 0, fmt.Errorf("GC extern conversion state is unavailable")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *gcExternConversionState) internalAnyFromPublicLocked(word uint64) (uint64, error) {
 	if s.closed {
 		return 0, fmt.Errorf("GC extern conversion state is closed")
 	}
@@ -220,17 +236,70 @@ func (s *gcExternConversionState) internalAnyFromPublic(word uint64) (uint64, er
 	return s.anyFromExternLocked(word)
 }
 
-func (s *gcExternConversionState) publicAnyFromInternal(word uint64) (uint64, error) {
+func (s *gcExternConversionState) internalAnyFromPublic(word uint64) (uint64, error) {
 	if s == nil {
 		return 0, fmt.Errorf("GC extern conversion state is unavailable")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.internalAnyFromPublicLocked(word)
+}
+
+// stageExternConversionAnyArgument resolves a public anyref token on a
+// staged-extern-conversion instance and roots any non-null, non-i31 WasmRef
+// (heap ref or ExternVal handle) in argumentRoots under the strict lock order
+// nativeMu -> domain -> public.mu -> conversion.mu -> Store.mu so concurrent
+// DREDGE cycles relocate and refresh in.serArgs cleanly before native entry.
+func (in *Instance) stageExternConversionAnyArgument(conversion *gcExternConversionState, word uint64, argSlot uint32) (uint64, error) {
+	if conversion == nil {
+		return 0, fmt.Errorf("GC extern conversion state is unavailable")
+	}
+	if word == 0 {
+		return 0, nil
+	}
+	if in == nil || in.gc == nil || in.gc.V6Store() == nil {
+		return conversion.internalAnyFromPublic(word)
+	}
+	unlockNative := in.lockInstanceNativeStateForHostAccess()
+	defer unlockNative()
+	lockedDomain := in.lockGCCollector()
+	defer unlockGCCollector(lockedDomain)
+	public := in.publicGCState()
+	public.mu.Lock()
+	defer public.mu.Unlock()
+	conversion.mu.Lock()
+	defer conversion.mu.Unlock()
+	v6Held := in.gc.V6EnterRunning()
+	defer in.gc.V6LeaveRunning(v6Held)
+	internal, err := conversion.internalAnyFromPublicLocked(word)
+	if err != nil {
+		return 0, err
+	}
+	if internal != 0 {
+		ref := gc.Ref(uint32(internal))
+		if uint64(ref) == internal && !ref.IsI31() {
+			if err := public.argumentRoots().stage(in.gc, ref); err != nil {
+				return 0, fmt.Errorf("root converted anyref argument: %w", err)
+			}
+			public.argumentRoots().setLastArgSlot(argSlot)
+		}
+	}
+	return internal, nil
+}
+
+func (s *gcExternConversionState) publicAnyFromInternalLocked(word uint64) (uint64, error) {
 	if s.closed {
 		return 0, fmt.Errorf("GC extern conversion state is closed")
 	}
 	if word == 0 {
 		return 0, nil
+	}
+	if s.collector != nil && word>>32 == 0 && s.collector.V6IsExternValRef(gc.Ref(uint32(word))) {
+		tok, ok := s.collector.V6TokenFromExternVal(uint32(word))
+		if !ok {
+			return 0, fmt.Errorf("invalid externval anyref word %#x", word)
+		}
+		return tok, nil
 	}
 	for i := range s.entries {
 		entry := &s.entries[i]
@@ -253,6 +322,42 @@ func (s *gcExternConversionState) publicAnyFromInternal(word uint64) (uint64, er
 	return 0, fmt.Errorf("GC public anyref conversion identity is unavailable")
 }
 
+func (s *gcExternConversionState) publicAnyFromInternal(word uint64) (uint64, error) {
+	if s == nil {
+		return 0, fmt.Errorf("GC extern conversion state is unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.publicAnyFromInternalLocked(word)
+}
+
+// publicAnyFromPending converts a returned internal anyref while holding
+// nativeMu -> domain -> conversion.mu -> Store.mu in strict lock order and
+// refreshing from Store.pendingResultRoots when captured across LeaveNative.
+func (s *gcExternConversionState) publicAnyFromPending(in *Instance, pendingIdx int, word uint64) (uint64, error) {
+	if s == nil {
+		return 0, fmt.Errorf("GC extern conversion state is unavailable")
+	}
+	if in != nil && in.gc != nil && in.gc.V6Store() != nil {
+		unlockNative := in.lockNativeExecutionMuOnly()
+		defer unlockNative()
+		lockedDomain := in.lockGCCollector()
+		defer unlockGCCollector(lockedDomain)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v6Held := in != nil && in.gc != nil && in.gc.V6EnterRunning()
+	if in != nil && in.gc != nil {
+		defer in.gc.V6LeaveRunning(v6Held)
+	}
+	if in != nil && pendingIdx >= 0 {
+		if live, ok := in.pendingV6ResultRefLocked(pendingIdx); ok {
+			word = uint64(live)
+		}
+	}
+	return s.publicAnyFromInternalLocked(word)
+}
+
 func (s *gcExternConversionState) internalExternFromPublic(word uint64) (uint64, error) {
 	if s == nil {
 		return 0, fmt.Errorf("GC extern conversion state is unavailable")
@@ -264,9 +369,6 @@ func (s *gcExternConversionState) internalExternFromPublic(word uint64) (uint64,
 	}
 	if word == 0 {
 		return 0, nil
-	}
-	if s.collector != nil && s.collector.V6Store() != nil && word>>32 == 0 {
-		return word, nil
 	}
 	for i := range s.entries {
 		entry := &s.entries[i]
@@ -292,9 +394,6 @@ func (s *gcExternConversionState) publicExternFromInternal(word uint64) (uint64,
 	if word == 0 {
 		return 0, nil
 	}
-	if s.collector != nil && s.collector.V6Store() != nil && word>>32 == 0 {
-		return word, nil
-	}
 	for i := range s.entries {
 		entry := &s.entries[i]
 		if entry.kind == gcExternConversionData && entry.externWord == word {
@@ -315,6 +414,9 @@ func (s *gcExternConversionState) isForeignAny(anyWord uint64) (bool, error) {
 	defer s.mu.Unlock()
 	if s.closed {
 		return false, fmt.Errorf("GC extern conversion state is closed")
+	}
+	if s.collector != nil && anyWord>>32 == 0 && s.collector.V6IsExternValRef(gc.Ref(uint32(anyWord))) {
+		return s.collector.V6ValidExternVal(gc.Ref(uint32(anyWord))), nil
 	}
 	for i := range s.entries {
 		entry := &s.entries[i]

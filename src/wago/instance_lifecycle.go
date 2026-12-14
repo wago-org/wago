@@ -640,6 +640,21 @@ func (in *Instance) releaseResources(cleanup *resourceCleanup) {
 	if compiledArchitecture == 4 && nativeTailForImage {
 		cleanup.run(func() { railshotReleaseNativeTail(in) })
 	}
+	if collectorRuntimeForImage && in.gc != nil {
+		if st := in.gc.V6Store(); st != nil {
+			// Detach our Store.VisitRoots callback BEFORE detaching imported
+			// tables, dropping staged GC roots, or unmapping any arenas, serialized
+			// with sibling instances (nativeMu + domain) and DREDGE handshakes
+			// (Store.EnterRunning).
+			unlockNative := in.lockInstanceNativeStateForHostAccess()
+			lockedDomain := in.lockGCCollector()
+			v6Held := in.gc.V6EnterRunning()
+			in.v6RootsDetached.Store(true)
+			in.gc.V6LeaveRunning(v6Held)
+			unlockGCCollector(lockedDomain)
+			unlockNative()
+		}
+	}
 	if moduleImportsBuilt {
 		cleanup.run(func() { detachImportedFunctions(in) })
 		if referenceStoreForImage {
@@ -671,6 +686,11 @@ func (in *Instance) releaseResources(cleanup *resourceCleanup) {
 				in.gc.Close()
 			}
 		}
+		// Hold nativeMu -> domain -> state.mu around dropStagedGCObjectRoots /
+		// Close so shared store-owned v6 collectors uphold strict lock order and
+		// never race with sibling mutators on IsNativeHeld() or TableSlots.
+		unlockNative := in.lockInstanceNativeStateForHostAccess()
+		lockedDomain := in.lockGCCollector()
 		if state := in.existingPublicGCState(); state != nil {
 			state.mu.Lock()
 			closeCollector()
@@ -678,6 +698,8 @@ func (in *Instance) releaseResources(cleanup *resourceCleanup) {
 		} else {
 			closeCollector()
 		}
+		unlockGCCollector(lockedDomain)
+		unlockNative()
 	}
 	// These containers consume their root units before producer callbacks run.
 	// A nested physical callback must not interrupt our remaining native teardown.

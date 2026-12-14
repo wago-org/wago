@@ -621,6 +621,11 @@ func (f *fn) restoreEHInstanceContext(recordOff int32) {
 	// registers are free here, because call-free local pins may remain live.
 	f.leaDisp(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset), true)
 	f.st64(X16, 0, X17)
+	if f.gcDisableLegacyHandleCast {
+		// Reload pinned MUTATOR_CTX (X20) and CAGE_BASE (X19) so cross-instance
+		// catch handlers never execute with a foreign instance's or non-GC callee's values.
+		f.emitLoadV6GCRegs()
+	}
 	// The activation-specific value wins over the mutable native image.
 	f.ld64(X17, SP, frEHCustomCtxOff)
 	f.st64(linMemReg, -offCustomCtx, X17)
@@ -1084,12 +1089,15 @@ func (f *fn) brOnNonNull(r *wasm.Reader) error {
 	}
 	fr := &f.ctrl[fi]
 	if fr.has(ctrlRegMerge1) && fr.branchArity() == 1 {
+		if gcRoot && f.tracksGCFrameRoots() {
+			f.setFrameResultGCRoot(fr, 0)
+		}
 		f.pinned = f.pinned.add(ref)
 		f.convergeBranchLocals(fr)
 		f.flush()
 		f.pinned = f.pinned.remove(ref)
 		over := f.zeroBranch(ref, true, true)
-		f.a.MovReg64(mergeReg, ref)
+		f.a.MovReg64(f.frameMergeGPReg(fr), ref)
 		f.restoreBranchHandlers(fi)
 		f.branchJump(fr)
 		f.patchBranch19(over, f.a.Len())
@@ -1131,9 +1139,11 @@ func (f *fn) brOnCastResult(idx uint32, branchOnMatch bool) error {
 		return errBadLabel
 	}
 	fr := &f.ctrl[fi]
+	f.pinned = f.pinned.add(matched)
 	f.convergeBranchLocals(fr)
 	d := f.depth()
 	f.flush()
+	f.pinned = f.pinned.remove(matched)
 	if owned {
 		f.release(matched)
 	}

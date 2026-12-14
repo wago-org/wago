@@ -128,7 +128,9 @@ func (f *fn) rewindOperandsAtBoundary() {
 	s := f.s
 	s.rewindPending = false
 	if f.guardedNonzeroDivisor != nilNodeID || f.pinned != 0 || f.fpinned != 0 ||
-		f.inlineDepth != 0 || len(f.customInstructions) != 0 {
+		f.inlineDepth != 0 || len(f.customInstructions) != 0 ||
+		f.v6NonNullStackID != nilNodeID || f.v6FreshNurseryStackID != nilNodeID ||
+		f.v6LastRefTestLocal != 0 || f.v6LastCmpDepth != 0 {
 		return
 	}
 	// Copy only the live physical schedule. Deferred children must belong to
@@ -223,8 +225,8 @@ func (f *fn) moveSlots(fromBase, toBase, n int) {
 		return
 	}
 	for i := 0; i < n; i++ {
-		f.ld64(X0, SP, f.spillOff(fromBase+i))
-		f.st64(SP, f.spillOff(toBase+i), X0)
+		f.ld64(X16, SP, f.spillOff(fromBase+i))
+		f.st64(SP, f.spillOff(toBase+i), X16)
 	}
 }
 
@@ -880,6 +882,8 @@ func (f *fn) opElse() error {
 		f.v6StructBaseLocal = f.v6IfEntryStructBase[depth]
 		f.v6ProvenTypeLocal = 0
 		f.v6LastRefTestLocal = 0
+		f.v6LastRefTestX15 = false
+		f.v6IfGuardDepth = 0
 		if f.v6IfFalseNonNull[depth] > 0 {
 			f.v6MarkLocalNullChecked(int(f.v6IfFalseNonNull[depth] - 1))
 		}

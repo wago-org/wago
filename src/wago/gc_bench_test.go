@@ -438,6 +438,7 @@ func BenchmarkGCCompile(b *testing.B) {
 func TestGCCompileAndRSSReport(t *testing.T) {
 	if os.Getenv("WAGO_RUN_RSS_REPORT") != "1" {
 		t.Skip("set WAGO_RUN_RSS_REPORT=1 to run compile-time & RSS report")
+		return
 	}
 	readRSSKiB := func() int64 {
 		out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(os.Getpid())).Output()

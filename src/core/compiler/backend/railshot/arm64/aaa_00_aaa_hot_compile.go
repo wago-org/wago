@@ -2434,6 +2434,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.v6NotI31LocalMask = 0
 	f.v6NonNullStackID = nilNodeID
 	f.v6StructBaseLocal = 0
+	f.v6LastRefTestNode = nilNodeID
+	f.v6LastRefTestLocal = 0
+	f.v6LastRefTestX15 = false
 	f.v6FreshNurseryLocalMask = 0
 	f.v6FreshNurseryStackID = nilNodeID
 	f.v6NonNegMask = 0
@@ -2452,6 +2455,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.v6ColdStubs = f.v6ColdStubs[:0]
 	f.v6LastPFFallbackN = 0
 	f.v6LastPFCold = false
+	f.v6ForceColdNextPF = false
 	f.v6StructSetDstReg = regNone
 	f.v6StructSetFused = false
 	f.v6HasLocalLastGet = false

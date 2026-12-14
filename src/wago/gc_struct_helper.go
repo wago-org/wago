@@ -577,6 +577,9 @@ func (in *Instance) gcStructValueKnown(typeID, fieldID uint32, kind gc.StorageKi
 		}
 		return value
 	}
+	if bits>>32 != 0 && in.gc != nil && in.gc.V6Store() != nil {
+		panic(gcHelperFailuref("gc struct reference word %#x exceeds 32-bit WasmRef encoding for field %d:%d", bits, typeID, fieldID))
+	}
 	ref := gc.Ref(uint32(bits))
 	if ref.IsNull() {
 		if !want.Ref.Nullable {

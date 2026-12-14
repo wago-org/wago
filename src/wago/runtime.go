@@ -1276,11 +1276,16 @@ func instantiateCoreWithModuleUse(mod *Module, opts InstantiateOptions) (*Instan
 	if !mod.beginUse() {
 		return nil, fmt.Errorf("wago: Instantiate: module is closed")
 	}
-	mappingOwner := mod.c
-	if mod.compiledView != nil {
+	compiledForProfile, resolveErr := mod.c.resolveCompiledForGCProfile(opts.GC.Profile)
+	if resolveErr != nil {
+		mod.endUse()
+		return nil, fmt.Errorf("wago: Instantiate: %w", resolveErr)
+	}
+	mappingOwner := compiledForProfile
+	if compiledForProfile == mod.c && mod.compiledView != nil {
 		mappingOwner = mod.compiledView
 	}
-	inst, err := instantiateCoreWithModuleLease(mod.c, mappingOwner, opts, moduleUseLease{owner: mod, release: (*Module).endUse})
+	inst, err := instantiateCoreWithModuleLease(compiledForProfile, mappingOwner, opts, moduleUseLease{owner: mod, release: (*Module).endUse})
 	// The compiled module owns metadata and backing slices consumed throughout
 	// instantiation. TinyGo needs an explicit final use to keep that owner rooted.
 	goruntime.KeepAlive(mod)

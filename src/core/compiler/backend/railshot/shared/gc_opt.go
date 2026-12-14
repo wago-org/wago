@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"sync"
 
+	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -113,7 +114,7 @@ func optimizeWasmGCModule(m *wasm.Module, inPlace bool) (*wasm.Module, bool) {
 		}
 		if canRotate {
 			for pass := 0; pass < 4; pass++ {
-				f2, ok := rotateTopTestedLoopsFunc(fn, insts)
+				f2, ok := rotateTopTestedLoopsFunc(m, fn, insts)
 				if !ok {
 					break
 				}
@@ -615,6 +616,9 @@ func propagateSingleUseSyntheticLocals(body []byte, cands []srCandidate) ([]byte
 			continue
 		}
 		src := insts[i-1].imm1
+		if orig, ok := replaceGet[i-1]; ok {
+			src = orig
+		}
 		// Find the single `local.get f` before any control flow or write to src.
 		for j := i + 1; j < len(insts) && j <= i+8; j++ {
 			ins := insts[j]
@@ -669,7 +673,7 @@ func propagateSingleUseSyntheticLocals(body []byte, cands []srCandidate) ([]byte
 //	    br_if 0
 //	  end
 //	end
-func rotateTopTestedLoopsFunc(fn wasm.Func, insts []srInst) (wasm.Func, bool) {
+func rotateTopTestedLoopsFunc(m *wasm.Module, fn wasm.Func, insts []srInst) (wasm.Func, bool) {
 	if len(fn.BodyBytes) < 14 || len(insts) < 8 {
 		return fn, false
 	}
@@ -746,6 +750,12 @@ func rotateTopTestedLoopsFunc(fn wasm.Func, insts []srInst) (wasm.Func, bool) {
 				}
 				if bodyOK && ifEnd >= bodyStartIdx+1 && ifEnd+1 < len(insts) &&
 					insts[ifEnd-1].op == 0x0c && insts[ifEnd-1].imm1 == 1 && insts[ifEnd+1].op == 0x0b {
+					// Soundness: removing the trailing unconditional `br 1` is only valid
+					// when the loop body leaves net stack height 0 (no extra values discarded
+					// by stack-polymorphic `br`).
+					if h, ok := gcOptExactStackEffect(m, fn.BodyBytes, insts[bodyStartIdx:ifEnd-1], true); !ok || h != 0 {
+						continue
+					}
 					if !changed {
 						out = make([]byte, 0, len(fn.BodyBytes)+16)
 						changed = true
@@ -821,6 +831,11 @@ func rotateTopTestedLoopsFunc(fn wasm.Func, insts []srInst) (wasm.Func, bool) {
 		}
 		// Must have trailing `br 0` at loopEnd-1 and block `end` at loopEnd+1.
 		if insts[loopEnd-1].op != 0x0c || insts[loopEnd-1].imm1 != 0 || insts[loopEnd+1].op != 0x0b {
+			continue
+		}
+		// Soundness: removing the trailing unconditional `br 0` is only valid when
+		// the loop body leaves net stack height 0 (no extra values discarded by `br`).
+		if h, ok := gcOptExactStackEffect(m, fn.BodyBytes, insts[i+6:loopEnd-1], true); !ok || h != 0 {
 			continue
 		}
 
@@ -932,8 +947,19 @@ func inlineRecursiveLeafFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, se
 			ifEnd = j
 			break
 		}
-		if op == 0x02 || op == 0x03 || op == 0x04 || op == 0x05 || op == 0x0c || op == 0x0d || op == 0x10 {
+		switch op {
+		case 0x00, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+			0x0c, 0x0d, 0x0e, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x1f, 0xd5, 0xd6:
 			return fn, false
+		case 0x0f:
+			// Only a final `return` directly before `end` is allowed.
+			if j+1 >= len(insts) || insts[j+1].op != 0x0b {
+				return fn, false
+			}
+		case 0xfb:
+			if insts[j].sub == 24 || insts[j].sub == 25 {
+				return fn, false
+			}
 		}
 		if (op == 0x20 || op == 0x21 || op == 0x22) && insts[j].imm1 == 0 {
 			return fn, false
@@ -943,11 +969,16 @@ func inlineRecursiveLeafFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, se
 		return fn, false
 	}
 	// Soundness: leafExpr is pasted directly into the caller without allocating
-	// fresh zero-initialized callee locals, so reject any local.get/set/tee.
+	// fresh zero-initialized callee locals, so reject any local.get/set/tee, and
+	// verify leafExpr produces net stack height == 1 (removing `return` must not
+	// leak extra values discarded by stack-polymorphic `return`).
 	for j := 3; j < ifEnd-1; j++ {
 		if insts[j].op == 0x20 || insts[j].op == 0x21 || insts[j].op == 0x22 {
 			return fn, false
 		}
+	}
+	if h, ok := gcOptExactStackEffect(m, fn.BodyBytes, insts[3:ifEnd-1], false); !ok || h != 1 {
+		return fn, false
 	}
 	leafExpr := fn.BodyBytes[insts[3].start:insts[ifEnd-1].start]
 
@@ -1011,11 +1042,11 @@ func inlineRecursiveLeafFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, se
 						insts[j-2].op == 0x41 && len(fn.BodyBytes[insts[j-2].start:insts[j-2].end]) == 2 && fn.BodyBytes[insts[j-2].start+1] == 1 &&
 						insts[j-1].op == 0x6b { // i32.sub
 						sub1Spans = append(sub1Spans, sub1Span{j - 3, j})
-					} else if !teeMutated && j >= ifEnd+5 &&
+					} else if !teeMutated && ctrlDepth == 0 && j >= ifEnd+5 &&
 						insts[j-4].op == 0x20 && insts[j-4].imm1 == 0 &&
 						insts[j-3].op == 0x41 && len(fn.BodyBytes[insts[j-3].start:insts[j-3].end]) == 2 && fn.BodyBytes[insts[j-3].start+1] == 1 &&
 						insts[j-2].op == 0x6b &&
-						insts[j-1].op == 0x22 && insts[j-1].imm1 == 0 { // i32.sub; local.tee 0
+						insts[j-1].op == 0x22 && insts[j-1].imm1 == 0 { // i32.sub; local.tee 0 (strictly dominating at ctrlDepth == 0)
 						sub1Spans = append(sub1Spans, sub1Span{j - 4, j})
 						teeMutated = true
 					} else if teeMutated && j >= ifEnd+2 &&
@@ -1062,7 +1093,7 @@ func inlineRecursiveLeafFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, se
 			// sub1Spans (so pasting leaf1 inside p == 2 does not read outer param 0
 			// or stale callee locals), also specialize p == 2 (leaf2) to eliminate
 			// 75% of all recursive calls in divide-and-conquer trees!
-			leaf1UsesLocal := false
+			leaf1UnsafeForInline := false
 			spanIdx := 0
 			for j := ifEnd + 1; j < len(insts)-1; j++ {
 				if spanIdx < len(sub1Spans) && j >= sub1Spans[spanIdx].start && j <= sub1Spans[spanIdx].end {
@@ -1071,13 +1102,15 @@ func inlineRecursiveLeafFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, se
 					}
 					continue
 				}
-				if insts[j].op == 0x20 || insts[j].op == 0x21 || insts[j].op == 0x22 {
-					leaf1UsesLocal = true
+				op := insts[j].op
+				if op == 0x20 || op == 0x21 || op == 0x22 ||
+					op == 0x0f || op == 0x12 || op == 0x13 || op == 0x15 {
+					leaf1UnsafeForInline = true
 					break
 				}
 			}
 			var leaf2 []byte
-			if len(leaf1) <= 32 && !leaf1UsesLocal {
+			if len(leaf1) <= 32 && !leaf1UnsafeForInline {
 				p = insts[ifEnd+1].start
 				for _, sp := range sub1Spans {
 					leaf2 = append(leaf2, fn.BodyBytes[p:insts[sp.start].start]...)
@@ -1344,13 +1377,214 @@ func appendDefaultValue(out []byte, vt wasm.ValType) []byte {
 	case vt.Kind() == wasm.ValRef:
 		out = append(out, 0xd0)
 		rt := vt.Ref()
+		if rt.Exact() {
+			out = append(out, 0x62)
+		}
 		if rt.Heap().Kind() == wasm.HeapTypeIndex {
 			return appendS33LEB(out, int64(rt.Heap().Type().Index))
 		}
-		return appendS33LEB(out, int64(rt.Heap().Abs()))
+		// wasm.AbsHeapType stores the single-byte signed-LEB128 opcode byte (e.g.
+		// 0x6E for anyref). Emit it verbatim rather than encoding as positive s33.
+		return append(out, byte(rt.Heap().Abs()))
 	default:
 		return append(out, 0x41, 0x00)
 	}
+}
+
+// gcOptBlockTypeArity decodes the (params, results) arity of a blocktype byte
+// sequence starting at body[off:]. Returns ok=false on unrecognized encodings.
+func gcOptBlockTypeArity(m *wasm.Module, body []byte, off int) (params, results int, ok bool) {
+	if off >= len(body) {
+		return 0, 0, false
+	}
+	b := body[off]
+	switch b {
+	case 0x40:
+		return 0, 0, true
+	case 0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x70, 0x6f, 0x6e, 0x6d, 0x6c, 0x6b, 0x6a, 0x69, 0x68, 0x67, 0x66, 0x65:
+		return 0, 1, true
+	case 0x63, 0x64:
+		return 0, 1, true
+	}
+	// Non-negative s33 type index.
+	var val int64
+	var shift uint
+	pos := off
+	for {
+		if pos >= len(body) || shift >= 35 {
+			return 0, 0, false
+		}
+		by := body[pos]
+		pos++
+		val |= int64(by&0x7f) << shift
+		shift += 7
+		if by&0x80 == 0 {
+			if by&0x40 != 0 {
+				return 0, 0, false
+			}
+			break
+		}
+	}
+	if m == nil {
+		return 0, 0, false
+	}
+	st, found := m.TypeSubType(uint32(val))
+	if !found || st.Comp.Kind != wasm.CompFunc {
+		return 0, 0, false
+	}
+	return len(st.Comp.Params), len(st.Comp.Results), true
+}
+
+// gcOptExactStackEffect computes the exact non-polymorphic net operand-stack
+// height change of insts[0..len(insts)-1], failing closed (ok=false) if any
+// depth-0 stack-polymorphic or unrecognized instruction occurs or if stack
+// height ever drops below 0. When allowControl is true, structured block/loop/if
+// subtrees at depth 0 are accounted by their validated blocktype arity.
+func gcOptExactStackEffect(m *wasm.Module, body []byte, insts []srInst, allowControl bool) (int, bool) {
+	h := 0
+	for j := 0; j < len(insts); j++ {
+		ins := insts[j]
+		op := ins.op
+		var pops, pushes int
+		switch op {
+		case 0x01: // nop
+		case 0x02, 0x03, 0x04: // block, loop, if
+			if !allowControl {
+				return 0, false
+			}
+			bp, br, ok := gcOptBlockTypeArity(m, body, ins.start+1)
+			if !ok {
+				return 0, false
+			}
+			if op == 0x04 {
+				bp++ // i32 condition
+			}
+			h -= bp
+			if h < 0 {
+				return 0, false
+			}
+			h += br
+			// Skip validated structured body to its matching end.
+			depth := 1
+			for depth > 0 {
+				j++
+				if j >= len(insts) {
+					return 0, false
+				}
+				switch insts[j].op {
+				case 0x02, 0x03, 0x04, 0x1f:
+					depth++
+				case 0x0b:
+					depth--
+				}
+			}
+			continue
+		case 0x00, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x12, 0x13, 0x15, 0x1f:
+			return 0, false
+		case 0x0d: // br_if at depth 0 (only pops condition if not taken, wait: fail-closed)
+			return 0, false
+		case 0x10: // call
+			if m == nil {
+				return 0, false
+			}
+			ft, ok := m.FuncSignature(ins.imm1)
+			if !ok {
+				return 0, false
+			}
+			pops, pushes = len(ft.Params), len(ft.Results)
+		case 0x11, 0x14: // call_indirect, call_ref
+			if m == nil {
+				return 0, false
+			}
+			st, ok := m.TypeSubType(ins.imm1)
+			if !ok || st.Comp.Kind != wasm.CompFunc {
+				return 0, false
+			}
+			pops, pushes = len(st.Comp.Params)+1, len(st.Comp.Results)
+		case 0x1a: // drop
+			pops, pushes = 1, 0
+		case 0x1b, 0x1c: // select
+			pops, pushes = 3, 1
+		case 0x20, 0x23, 0x3f, 0x41, 0x42, 0x43, 0x44, 0xd0, 0xd2: // local.get, global.get, mem.size, const, ref.null, ref.func
+			pops, pushes = 0, 1
+		case 0x21, 0x24: // local.set, global.set
+			pops, pushes = 1, 0
+		case 0x22, 0x25, 0x40, 0xd1, 0xd4, 0x45, 0x50: // local.tee, table.get, mem.grow, ref.is_null, ref.as_non_null, eqz
+			pops, pushes = 1, 1
+		case 0x26: // table.set
+			pops, pushes = 2, 0
+		case 0xd3: // ref.eq
+			pops, pushes = 2, 1
+		case 0xfb:
+			switch ins.sub {
+			case 0: // struct.new
+				if m == nil {
+					return 0, false
+				}
+				st, ok := m.TypeSubType(ins.imm1)
+				if !ok || st.Comp.Kind != wasm.CompStruct {
+					return 0, false
+				}
+				pops, pushes = len(st.Comp.Fields), 1
+			case 1: // struct.new_default
+				pops, pushes = 0, 1
+			case 2, 3, 4, 7, 15, 20, 21, 22, 23, 26, 27, 28, 29, 30:
+				pops, pushes = 1, 1
+			case 5: // struct.set
+				pops, pushes = 2, 0
+			case 6, 9, 10, 11, 12, 13: // array.new, new_data/elem, array.get*
+				pops, pushes = 2, 1
+			case 8: // array.new_fixed
+				pops, pushes = int(ins.imm2), 1
+			case 14: // array.set
+				pops, pushes = 3, 0
+			case 16, 18, 19: // array.fill, array.init_data/elem
+				pops, pushes = 4, 0
+			case 17: // array.copy
+				pops, pushes = 5, 0
+			default:
+				return 0, false
+			}
+		case 0xfc:
+			switch ins.sub {
+			case 0, 1, 2, 3, 4, 5, 6, 7: // saturating trunc
+				pops, pushes = 1, 1
+			case 8, 10, 11, 12, 14, 17: // mem/table bulk 3-arg ops
+				pops, pushes = 3, 0
+			case 9, 13: // data.drop, elem.drop
+				pops, pushes = 0, 0
+			case 15: // table.grow
+				pops, pushes = 2, 1
+			case 16: // table.size
+				pops, pushes = 0, 1
+			default:
+				return 0, false
+			}
+		default:
+			switch {
+			case op >= 0x28 && op <= 0x35: // loads
+				pops, pushes = 1, 1
+			case op >= 0x36 && op <= 0x3e: // stores
+				pops, pushes = 2, 0
+			case (op >= 0x46 && op <= 0x4f) || (op >= 0x51 && op <= 0x66) ||
+				(op >= 0x6a && op <= 0x78) || (op >= 0x7c && op <= 0x8a) ||
+				(op >= 0x92 && op <= 0x98) || (op >= 0xa0 && op <= 0xa6): // binary numeric
+				pops, pushes = 2, 1
+			case (op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7b) ||
+				(op >= 0x8b && op <= 0x91) || (op >= 0x99 && op <= 0x9f) ||
+				(op >= 0xa7 && op <= 0xc4): // unary numeric & conversions
+				pops, pushes = 1, 1
+			default:
+				return 0, false
+			}
+		}
+		h -= pops
+		if h < 0 {
+			return 0, false
+		}
+		h += pushes
+	}
+	return h, true
 }
 
 func appendU32LEB(out []byte, v uint32) []byte {
@@ -1378,6 +1612,16 @@ func appendS33LEB(out []byte, v int64) []byte {
 	}
 }
 
+func skipSRHeapType(r *wasm.Reader) bool {
+	if b, ok := r.Peek(); ok && b == 0x62 {
+		if _, err := r.Byte(); err != nil {
+			return false
+		}
+	}
+	_, err := r.S33()
+	return err == nil
+}
+
 func decodeSRInstsInto(body []byte, out []srInst) ([]srInst, bool) {
 	r := wasm.ReaderFrom(body)
 	for r.HasNext() {
@@ -1398,7 +1642,7 @@ func decodeSRInstsInto(body []byte, out []srInst) ([]srInst, bool) {
 			case 0x40, 0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x70, 0x6f, 0x6e, 0x6d, 0x6c, 0x6b, 0x6a, 0x69, 0x68:
 				// Single-byte void, numeric, or abstract heap-ref blocktype.
 			case 0x63, 0x64: // (ref null ht) / (ref ht)
-				if _, err := r.S33(); err != nil {
+				if !skipSRHeapType(&r) {
 					return nil, false
 				}
 			default:
@@ -1455,7 +1699,7 @@ func decodeSRInstsInto(body []byte, out []srInst) ([]srInst, bool) {
 					return nil, false
 				}
 				if vt == 0x63 || vt == 0x64 {
-					if _, err := r.S33(); err != nil {
+					if !skipSRHeapType(&r) {
 						return nil, false
 					}
 				}
@@ -1495,7 +1739,7 @@ func decodeSRInstsInto(body []byte, out []srInst) ([]srInst, bool) {
 				return nil, false
 			}
 		case 0xd0:
-			if _, err := r.S33(); err != nil {
+			if !skipSRHeapType(&r) {
 				return nil, false
 			}
 		case 0xfb:
@@ -1523,7 +1767,7 @@ func decodeSRInstsInto(body []byte, out []srInst) ([]srInst, bool) {
 				imm1, imm2 = v1, v2
 			case 15, 26, 27, 28, 29, 30:
 			case 20, 21, 22, 23: // ref.test / ref.test_null / ref.cast / ref.cast_null
-				if _, err := r.S33(); err != nil {
+				if !skipSRHeapType(&r) {
 					return nil, false
 				}
 			case 24, 25: // br_on_cast / br_on_cast_fail: flags byte + labelidx + ht1 + ht2
@@ -1535,10 +1779,10 @@ func decodeSRInstsInto(body []byte, out []srInst) ([]srInst, bool) {
 					return nil, false
 				}
 				imm1 = lbl
-				if _, err := r.S33(); err != nil {
+				if !skipSRHeapType(&r) {
 					return nil, false
 				}
-				if _, err := r.S33(); err != nil {
+				if !skipSRHeapType(&r) {
 					return nil, false
 				}
 			default:
@@ -1770,6 +2014,9 @@ func tailRecToLoopFunc(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []
 // that sit in strict tail position into `return_call $callee` (0x12) when the
 // callee is a local function with matching signature and the caller has no EH.
 func optimizeTailPositionCallsFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, importedFuncs uint32, insts []srInst) (wasm.Func, bool) {
+	if buildfeatures.TailCall == 0 {
+		return fn, false
+	}
 	if len(insts) < 2 || len(ft.Params) == 0 || len(ft.Params) > 4 || len(ft.Results) != 1 {
 		return fn, false
 	}
@@ -1784,10 +2031,17 @@ func optimizeTailPositionCallsFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Fu
 	if !isScalarInt(ft.Results[0]) {
 		return fn, false
 	}
+	hasCondExit := false
 	for _, in := range insts {
 		if in.op == 0x06 || in.op == 0x1f { // try, try_table
 			return fn, false
 		}
+		if in.op == 0x04 || in.op == 0x0d || in.op == 0x0e || in.op == 0xd5 || in.op == 0xd6 {
+			hasCondExit = true
+		}
+	}
+	if !hasCondExit {
+		return fn, false
 	}
 
 	isTailPos := func(k int) bool {
@@ -1976,6 +2230,9 @@ func computeClosedWorldUniqueCallRefTargets(m *wasm.Module) map[uint32]uint32 {
 			return nil
 		}
 		fKey, fKeyOK := m.StructuralTypeKeyChecked(fTypeIdx)
+		if !fKeyOK {
+			return nil
+		}
 		for tidx := uint32(0); tidx < totalTypes; tidx++ {
 			tst, ok := m.TypeSubType(tidx)
 			if !ok || tst.Comp.Kind != wasm.CompFunc {
@@ -1987,8 +2244,12 @@ func computeClosedWorldUniqueCallRefTargets(m *wasm.Module) map[uint32]uint32 {
 				}
 			}
 			match := tidx == fTypeIdx
-			if !match && fKeyOK {
-				if tKey, ok := m.StructuralTypeKeyChecked(tidx); ok && tKey == fKey {
+			if !match {
+				tKey, tKeyOK := m.StructuralTypeKeyChecked(tidx)
+				if !tKeyOK {
+					return nil
+				}
+				if tKey == fKey {
 					match = true
 				}
 			}
@@ -2524,10 +2785,10 @@ func cseImmutableStructGetFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, 
 		return fn, false
 	}
 
-	teeAt := make(map[int]uint32, len(plans))
+	teeAt := make(map[int]csePlan, len(plans))
 	repAt := make(map[int]csePlan, len(plans)*2)
 	for _, p := range plans {
-		teeAt[p.firstGetIdx] = p.tmpLocal
+		teeAt[p.firstGetIdx] = p
 		for _, r := range p.replaces {
 			repAt[r] = p
 		}
@@ -2545,9 +2806,12 @@ func cseImmutableStructGetFunc(m *wasm.Module, ft *wasm.CompType, fn wasm.Func, 
 			continue
 		}
 		out = append(out, fn.BodyBytes[insts[i].start:insts[i].end]...)
-		if tmp, ok := teeAt[i]; ok {
+		if p, ok := teeAt[i]; ok {
 			out = append(out, 0x22) // local.tee tmpLocal
-			out = appendU32LEB(out, tmp)
+			out = appendU32LEB(out, p.tmpLocal)
+			if p.nonNullRef {
+				out = append(out, 0xd4) // preserve non-null type on stack after widening local.tee
+			}
 		}
 	}
 

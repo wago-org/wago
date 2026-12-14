@@ -62,7 +62,7 @@ func (c *Compiled) resolveCompiledForGCProfile(profile GCProfile) (*Compiled, er
 	}
 	// wantV6 && !c.gcV6ABI
 	if len(c.v6SourceBytes) == 0 || c.v6CompileCfg == nil || c.v6VariantBox == nil {
-		return c, nil
+		return nil, fmt.Errorf("wago: module was compiled without cage GC ABI and source bytes are unavailable; recompile with GCProfileSluice, GCProfileDredge, or GCProfileBump")
 	}
 	c.v6VariantBox.mu.Lock()
 	defer c.v6VariantBox.mu.Unlock()

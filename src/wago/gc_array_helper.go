@@ -808,6 +808,9 @@ func (in *Instance) gcArrayRefValue(typeID uint32, bits uint64) gc.Value {
 	if int(typeID) >= len(in.c.Types) || in.c.Types[typeID].Kind != CompositeTypeArray || in.c.Types[typeID].Array.Storage.Value.Kind != ValueTypeReference {
 		panic(gcHelperFailuref("gc array type %d has no reference element descriptor", typeID))
 	}
+	if bits>>32 != 0 && in.gc != nil && in.gc.V6Store() != nil {
+		panic(gcHelperFailuref("gc array reference word %#x exceeds 32-bit WasmRef encoding for type %d", bits, typeID))
+	}
 	ref := gc.Ref(uint32(bits))
 	want := in.c.Types[typeID].Array.Storage.Value
 	if ref.IsNull() {

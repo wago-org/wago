@@ -122,6 +122,7 @@ type irBuilder struct {
 	unreachable    bool
 	memEpoch       uint32
 	globalEpoch    uint32
+	gcEpoch        uint32
 	inlineDepth    int
 	inlineNodes    int
 	inliningStack  [4]int // local func indices currently being inlined (prevents recursion)
@@ -389,7 +390,10 @@ func (b *irBuilder) addConst(op irOp, typ machineType, bits uint64) (uint16, err
 
 func (b *irBuilder) addGVNNode(n irNode, useMemEpoch bool) (uint16, error) {
 	ep := uint32(0)
-	if useMemEpoch {
+	if n.op == irGCV6Decode || n.op == irGCV6ElemAddr ||
+		(n.op == irI64Add && ((n.arg0 != railIRNoVal && b.fn.nodes[n.arg0].op == irGCV6Decode) || (n.arg1 != railIRNoVal && b.fn.nodes[n.arg1].op == irGCV6Decode))) {
+		ep = b.gcEpoch
+	} else if useMemEpoch {
 		if n.op == irGlobalGet {
 			ep = b.globalEpoch
 		} else {
@@ -658,6 +662,11 @@ func (b *irBuilder) scanLoopWrittenLocals(r *wasm.Reader) ([]uint16, bool) {
 					if _, err := peek.Byte(); err != nil {
 						return nil, false
 					}
+					if _, _, err := peek.RefHeapType(); err != nil {
+						return nil, false
+					}
+					depth++
+					continue
 				}
 			}
 			if _, err := peek.I64(); err != nil {
@@ -953,7 +962,7 @@ func (b *irBuilder) decodeBlockType(r *wasm.Reader) (machineType, error) {
 			if _, err := r.Byte(); err != nil {
 				return mtNone, errRailIRFallback
 			}
-			if _, err := r.I64(); err != nil {
+			if _, _, err := r.RefHeapType(); err != nil {
 				return mtNone, errRailIRFallback
 			}
 			return mtI64, nil
@@ -1055,6 +1064,9 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			b.fn.hasAnyLoop = true
 			b.memEpoch++
 			b.globalEpoch++
+			if b.v6AllocMode {
+				b.gcEpoch++
+			}
 			hdrBlk, err := b.newBlock(b.loopDepth)
 			if err != nil {
 				return err
@@ -1380,7 +1392,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 					return errRailIRFallback
 				}
 				if vt == 0x63 || vt == 0x64 {
-					if _, err := r.I64(); err != nil {
+					if _, _, err := r.RefHeapType(); err != nil {
 						return errRailIRFallback
 					}
 				}
@@ -1590,7 +1602,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if !b.v6GCMode {
 				return errRailIRFallback
 			}
-			if _, err := r.I64(); err != nil {
+			if _, _, err := r.RefHeapType(); err != nil {
 				return errRailIRFallback
 			}
 			id, err := b.addConst(irConstI64, mtI64, 0)
@@ -1931,6 +1943,9 @@ func (b *irBuilder) handleEnd() error {
 		b.gvnUnwind(fr.gvnMark)
 		b.memEpoch++
 		b.globalEpoch++
+		if b.v6AllocMode {
+			b.gcEpoch++
+		}
 		b.loopDepth--
 		b.fn.blocks[fr.hdrBlk].loopEndBlk = b.curBlk
 		if b.unreachable {
@@ -2121,7 +2136,14 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			if loops > 1 {
 				return false, 0, 0
 			}
-			if _, err := r.I64(); err != nil {
+			if next, ok := r.Peek(); ok && (next == 0x63 || next == 0x64) {
+				if _, err := r.Byte(); err != nil {
+					return false, 0, 0
+				}
+				if _, _, err := r.RefHeapType(); err != nil {
+					return false, 0, 0
+				}
+			} else if _, err := r.I64(); err != nil {
 				return false, 0, 0
 			}
 			continue
@@ -2143,7 +2165,14 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			}
 			continue
 		case 0x02, 0x04:
-			if _, err := r.I64(); err != nil {
+			if next, ok := r.Peek(); ok && (next == 0x63 || next == 0x64) {
+				if _, err := r.Byte(); err != nil {
+					return false, 0, 0
+				}
+				if _, _, err := r.RefHeapType(); err != nil {
+					return false, 0, 0
+				}
+			} else if _, err := r.I64(); err != nil {
 				return false, 0, 0
 			}
 			continue
@@ -2290,8 +2319,28 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 						}
 						savedDefs := b.curDefs
 						savedTypes := b.localTypes
+						savedLocalIsGCRef := b.localIsGCRef
 						savedCtrl := b.ctrl
 						savedLoopDepth := b.loopDepth
+						var newLocalIsGCRef []bool
+						if b.v6AllocMode {
+							calleeOwnerTypeIdx := uint32(0)
+							if localIdx >= 0 && localIdx < len(b.m.FuncTypes) {
+								calleeOwnerTypeIdx = b.m.FuncTypes[localIdx].Index
+							}
+							newLocalIsGCRef = make([]bool, nLoc)
+							for i, pt := range ft.Params {
+								newLocalIsGCRef[i] = b.isTracedWasmRef(calleeOwnerTypeIdx, pt)
+							}
+							li := len(ft.Params)
+							for _, lr := range c.Locals.Runs {
+								isGC := b.isTracedWasmRef(calleeOwnerTypeIdx, lr.Type)
+								for k := uint32(0); k < lr.Count && li < nLoc; k++ {
+									newLocalIsGCRef[li] = isGC
+									li++
+								}
+							}
+						}
 						newDefs := make([]uint16, nLoc)
 						for i := p - 1; i >= 0; i-- {
 							v, _ := b.popVal()
@@ -2312,12 +2361,15 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 							z, err := b.addConst(cop, lTypes[i], 0)
 							if err != nil {
 								b.curDefs = savedDefs
+								b.localTypes = savedTypes
+								b.localIsGCRef = savedLocalIsGCRef
 								return err
 							}
 							newDefs[i] = z
 						}
 						b.curDefs = newDefs
 						b.localTypes = lTypes
+						b.localIsGCRef = newLocalIsGCRef
 						b.ctrl = []irCtrlFrame{{
 							kind:      5,
 							resType:   resT,
@@ -2334,6 +2386,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 						b.inlineNodes += len(b.fn.nodes) - nodesBefore
 						b.curDefs = savedDefs
 						b.localTypes = savedTypes
+						b.localIsGCRef = savedLocalIsGCRef
 						b.ctrl = savedCtrl
 						b.loopDepth = savedLoopDepth
 						return err
@@ -2385,11 +2438,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	}
 	if b.v6AllocMode {
 		// Callee may trigger GC and relocate heap objects; invalidate cached irGCV6Decode.
-		for gi := range b.gvn {
-			if b.gvn[gi].op == irGCV6Decode || b.gvn[gi].op == irI64Add {
-				b.gvn[gi].block = railIRNoBlock
-			}
-		}
+		b.gcEpoch++
 	}
 	if resT != mtNone {
 		b.pushVal(id)
@@ -2467,6 +2516,9 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 	b.globalEpoch++
 	b.globalCacheLen = 0
 	b.fn.hasAnyCall = true
+	if b.v6AllocMode {
+		b.gcEpoch++
+	}
 	resT := mtNone
 	if len(ft.Results) == 1 {
 		resT = mtOf(ft.Results[0])
@@ -2476,6 +2528,13 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 	}
 	id, err := b.addNode(irNode{
 		op: irCallIndirect, typ: resT, arg0: uint16(argStart), arg1: uint16(p + 1), imm32: typeIdx, imm64: uint64(monoLocal),
+		isGCRef: b.v6AllocMode && len(ft.Results) == 1 && b.isTracedWasmRef(typeIdx, ft.Results[0]),
+		refKind: func() uint8 {
+			if len(ft.Results) == 1 {
+				return b.concreteHeapRefKind(typeIdx, ft.Results[0])
+			}
+			return 0
+		}(),
 	})
 	if err != nil {
 		return err
@@ -2487,7 +2546,7 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 }
 
 func (b *irBuilder) moduleOnlyInternalFuncRefs() bool {
-	if b.m == nil || b.lazyCompile || len(b.m.Imports) != 0 {
+	if b.m == nil || b.lazyCompile || len(b.m.Imports) != 0 || len(b.m.Tags) != 0 || b.m.ImportedTagCount() != 0 {
 		return false
 	}
 	for _, exp := range b.m.Exports {
@@ -2549,10 +2608,8 @@ func (b *irBuilder) lowerCallRef(r *wasm.Reader) error {
 	b.globalEpoch++
 	b.globalCacheLen = 0
 	b.fn.hasAnyCall = true
-	for gi := range b.gvn {
-		if b.gvn[gi].op == irGCV6Decode || b.gvn[gi].op == irI64Add {
-			b.gvn[gi].block = railIRNoBlock
-		}
+	if b.v6AllocMode {
+		b.gcEpoch++
 	}
 	resT := mtNone
 	if len(ft.Results) == 1 {
@@ -3687,11 +3744,7 @@ func (b *irBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		}
 		b.fn.hasGCAlloc = true
 		b.memEpoch++
-		for gi := range b.gvn {
-			if b.gvn[gi].op == irGCV6Decode || b.gvn[gi].op == irI64Add {
-				b.gvn[gi].block = railIRNoBlock
-			}
-		}
+		b.gcEpoch++
 		if sub == 0 && nFields > 0 {
 			addr, err := b.addNode(irNode{op: irGCV6Decode, typ: mtI64, arg0: refID, arg1: railIRNoVal})
 			if err != nil {
@@ -3769,11 +3822,7 @@ func (b *irBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			}
 			b.memEpoch++
 			b.memCacheLen = 0
-			for gi := range b.gvn {
-				if b.gvn[gi].op == irGCV6Decode || b.gvn[gi].op == irI64Add {
-					b.gvn[gi].block = railIRNoBlock
-				}
-			}
+			b.gcEpoch++
 			b.fn.hasGCAlloc = true
 			id, err := b.addNode(irNode{
 				op: irGCV6ArrayAlloc, typ: mtI64, sub: allocSub,
@@ -3831,11 +3880,7 @@ func (b *irBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		}
 		b.memEpoch++
 		b.memCacheLen = 0
-		for gi := range b.gvn {
-			if b.gvn[gi].op == irGCV6Decode || b.gvn[gi].op == irI64Add {
-				b.gvn[gi].block = railIRNoBlock
-			}
-		}
+		b.gcEpoch++
 		b.fn.hasGCAlloc = true
 		id, err := b.addNode(irNode{
 			op: irGCV6ArrayAlloc, typ: mtI64, sub: allocSub,
@@ -3859,11 +3904,11 @@ func (b *irBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			return errRailIRFallback
 		}
 		off, sk, ok := b.v6StructFieldLayout(typeIdx, fieldIdx)
-		if !ok || off >= 65536 {
+		if !ok {
 			return errRailIRFallback
 		}
 		memKind, resMT, _, ok := v6StorageToIRMem(sk, sub == 3)
-		if !ok {
+		if !ok || uint64(off)+uint64(irMemSizeBytes(memKind&^irMemFlagMask)) > 65536 {
 			return errRailIRFallback
 		}
 		ref, err := b.popVal()
@@ -3904,12 +3949,12 @@ func (b *irBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			return errRailIRFallback
 		}
 		off, sk, ok := b.v6StructFieldLayout(typeIdx, fieldIdx)
-		if !ok || off >= 65536 {
+		if !ok {
 			return errRailIRFallback
 		}
 		needsBarrier := v6types.IsTracedRef(sk) && !b.v6StructFieldIsI31(typeIdx, fieldIdx)
 		memKind, _, _, ok := v6StorageToIRMem(sk, false)
-		if !ok {
+		if !ok || uint64(off)+uint64(irMemSizeBytes(memKind&^irMemFlagMask)) > 65536 {
 			return errRailIRFallback
 		}
 		if memKind == irMemI32U {
@@ -3978,7 +4023,7 @@ func (b *irBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		if idxNd := &b.fn.nodes[idx]; idxNd.op == irConstI32 {
 			elemSize := uint64(irMemSizeBytes(memKind))
 			off := 8 + uint64(uint32(idxNd.imm64))*elemSize
-			if off < 65536 {
+			if off+elemSize <= 65536 {
 				id, err := b.addNode(irNode{op: irGCV6StructGet, typ: resMT, sub: memKind, arg0: addr, arg1: railIRNoVal, imm32: uint32(off), isGCRef: v6types.IsTracedRef(sk)})
 				if err != nil {
 					return err
@@ -4055,7 +4100,7 @@ func (b *irBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		if idxNd := &b.fn.nodes[idx]; idxNd.op == irConstI32 {
 			elemSize := uint64(irMemSizeBytes(memKind &^ irMemFlagMask))
 			off := 8 + uint64(uint32(idxNd.imm64))*elemSize
-			if off < 65536 {
+			if off+elemSize <= 65536 {
 				if _, err := b.addNode(irNode{op: irGCV6StructSet, typ: mtNone, sub: memKind, arg0: addr, arg1: val, imm32: uint32(off)}); err != nil {
 					return err
 				}
@@ -4245,27 +4290,32 @@ func (b *irBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		b.pushVal(ref)
 		return nil
 
-	case 27: // extern.convert_any (0-insn unified WasmRef no-op)
-		return nil
-
-	case 28: // ref.i31: ((uint64(uint32(v)) << 1) | 1)
+	case 28: // ref.i31: zero-extended 32-bit ((uint32(v) << 1) | 1)
 		v, err := b.popVal()
 		if err != nil {
 			return err
 		}
-		ext, err := b.addGVNNode(irNode{op: irI64ExtendI32U, typ: mtI64, arg0: v, arg1: railIRNoVal}, false)
+		if vn := &b.fn.nodes[v]; vn.op == irConstI32 {
+			res, err := b.addConst(irConstI64, mtI64, uint64((uint32(vn.imm64)<<1)|1))
+			if err != nil {
+				return err
+			}
+			b.pushVal(res)
+			return nil
+		}
+		one, err := b.addConst(irConstI32, mtI32, 1)
 		if err != nil {
 			return err
 		}
-		one, err := b.addConst(irConstI64, mtI64, 1)
+		shl, err := b.addGVNNode(irNode{op: irI32Shl, typ: mtI32, arg0: v, arg1: one}, false)
 		if err != nil {
 			return err
 		}
-		shl, err := b.addGVNNode(irNode{op: irI64Shl, typ: mtI64, arg0: ext, arg1: one}, false)
+		tagged, err := b.addGVNNode(irNode{op: irI32Or, typ: mtI32, arg0: shl, arg1: one}, false)
 		if err != nil {
 			return err
 		}
-		res, err := b.addGVNNode(irNode{op: irI64Or, typ: mtI64, arg0: shl, arg1: one}, false)
+		res, err := b.addGVNNode(irNode{op: irI64ExtendI32U, typ: mtI64, arg0: tagged, arg1: railIRNoVal}, false)
 		if err != nil {
 			return err
 		}

@@ -538,6 +538,7 @@ func (f *fn) frameDepthTypesForFrame(fr *ctrlFrame, parameters bool) []machineTy
 // all registers freed. v128 values occupy two adjacent 8-byte slots.
 func (f *fn) flush() {
 	f.v6StructBaseLocal = 0
+	f.v6LastRefTestX15 = false
 	f.v6FreshNurseryLocalMask = 0
 	f.v6FreshNurseryStackID = nilNodeID
 	f.stats.addFlush()
@@ -1178,7 +1179,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 			provenHeap = f.v6LastRefTestHeap
 			provenNullable = f.v6LastRefTestNullable
 			provenExact = f.v6LastRefTestExact
-			provenX15 = f.v6LastRefTestX15
+			provenX15 = f.v6LastRefTestX15 && f.depth() == 1
 		}
 		f.v6LastRefTestLocal = 0
 		f.v6LastRefTestX15 = false
@@ -1218,7 +1219,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 			if provenHeap == -20 && !provenNullable && provenLocal <= 64 && ifDepth < len(f.v6IfFalseNotI31) {
 				f.v6IfFalseNotI31[ifDepth] = int8(provenLocal)
 			}
-			if provenX15 && !(f.pinned.union(f.pinnedLocalMask).union(f.reserved)).has(X15) && f.regUser[X15] == nilNodeID {
+			if provenX15 && creg != X15 && !(f.pinned.union(f.pinnedLocalMask).union(f.reserved)).has(X15) && f.regUser[X15] == nilNodeID {
 				f.v6StructBaseLocal = int(provenLocal)
 			}
 		}
@@ -1657,11 +1658,18 @@ func (f *fn) opEndInner(r *wasm.Reader, last int, fr ctrlFrame) error {
 			f.v6NullCheckedLocalMask = f.v6IfThenEndNullChecked[last]
 		}
 		// else if thenUnreachable && fallthroughReachable: keep else's f.v6NullCheckedLocalMask
+		f.v6StructBaseLocal = 0
+		f.v6ProvenTypeLocal = 0
 	} else {
 		f.v6NullCheckedLocalMask = 0
 		f.v6StructBaseLocal = 0
 		f.v6ProvenTypeLocal = 0
 	}
+	if fr.has(ctrlRegMerge1) && !fr.res0.isFloat() && f.frameMergeGPReg(&fr) == X15 {
+		f.v6StructBaseLocal = 0
+	}
+	f.v6ProvenTypeLocal = 0
+	f.v6LastRefTestX15 = false
 	f.v6NotI31LocalMask = 0
 	if f.v6AllocLoopDepth == last+1 {
 		if !f.unreachable {
@@ -1724,18 +1732,14 @@ func (f *fn) branchToFrame(fi int, after ...*wasm.Reader) {
 	a, d := fr.branchArity(), f.depth()
 	if fr.has(ctrlRegMerge1) && d > 0 && f.s.back() != nil && !fr.res0.isFloat() {
 		f.recordGCBranchResults(fr, 1)
-		top := f.popValue()
-		r, owned := f.materializeRead(top)
-		mreg := f.frameMergeGPReg(fr)
-		if r != mreg {
-			f.a.MovReg64(mreg, r)
-		}
-		if owned {
-			f.release(r)
-		}
-		f.pinned = f.pinned.add(mreg)
-		f.flush()
-		f.pinned = f.pinned.remove(mreg)
+		top := f.s.back()
+		f.flushBelow(top)
+		f.condenseInto(top, f.frameMergeGPReg(fr))
+		f.erase(top)
+		f.v6StructBaseLocal = 0
+		f.v6LastRefTestX15 = false
+		f.v6FreshNurseryLocalMask = 0
+		f.v6FreshNurseryStackID = nilNodeID
 	} else {
 		f.flush()
 		if fr.has(ctrlRegMerge1) {

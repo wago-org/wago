@@ -77,8 +77,18 @@ func (s *Store) VerifyHeap(phase string) {
 				if phase == "after minorGC" || phase == "after Final Pause" || phase == "after ResetEpoch fast path" || (phase == "after LeaveNativeCleanBoundary" && s.cfg.Mode != ModeBumpOnly) {
 					panic(fmt.Sprintf("gcverify [%s]: dangling nursery ref %#x (chunk %d) survived empty-nursery phase (%s)", phase, ref, chunkIdx, context))
 				}
-				inSlab := (s.nurserySlabChunks > 0 && chunkIdx >= s.nurserySlabChunk && chunkIdx < s.nurserySlabChunk+s.nurserySlabChunks) ||
-					(s.nurseryNoPtrSlabChunks > 0 && chunkIdx >= s.nurseryNoPtrSlabChunk && chunkIdx < s.nurseryNoPtrSlabChunk+s.nurseryNoPtrSlabChunks)
+				inSlab := false
+				if s.nurserySlabChunks > 0 && chunkIdx >= s.nurserySlabChunk && chunkIdx < s.nurserySlabChunk+s.nurserySlabChunks {
+					if addr < s.nurserySlabStart || addr >= s.Ctx.AllocPtr {
+						panic(fmt.Sprintf("gcverify [%s]: dangling ref %#x in unwound/unallocated active ptr nursery slab [%#x..%#x) (%s)", phase, ref, s.nurserySlabStart, s.Ctx.AllocPtr, context))
+					}
+					inSlab = true
+				} else if s.nurseryNoPtrSlabChunks > 0 && chunkIdx >= s.nurseryNoPtrSlabChunk && chunkIdx < s.nurseryNoPtrSlabChunk+s.nurseryNoPtrSlabChunks {
+					if addr < s.nurseryNoPtrSlabStart || addr >= s.Ctx.NoPtrAllocPtr {
+						panic(fmt.Sprintf("gcverify [%s]: dangling ref %#x in unwound/unallocated active noPtr nursery slab [%#x..%#x) (%s)", phase, ref, s.nurseryNoPtrSlabStart, s.Ctx.NoPtrAllocPtr, context))
+					}
+					inSlab = true
+				}
 				if !inSlab {
 					for _, sl := range s.bumpSlabs {
 						if chunkIdx >= sl.chunk && chunkIdx < sl.chunk+sl.chunks {

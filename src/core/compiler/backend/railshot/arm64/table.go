@@ -69,12 +69,15 @@ func (f *fn) tableEntryAddr(dst, tbl Reg) {
 // 8-byte compact-reference table. Funcref descriptors remain 32 bytes.
 func (f *fn) tableIsExternref(tableIdx uint32) bool {
 	tt, ok := f.m.TableType(tableIdx)
-	if !ok || tt.Ref.Exact() {
-		return ok && wasm.EqualValType(wasm.RefVal(tt.Ref), wasm.ExternRef)
+	if !ok {
+		return false
 	}
 	if tt.Ref.Heap().Kind() == wasm.HeapTypeIndex {
-		sub, ok := f.stagedStructType(tt.Ref.Heap().Type().Index)
+		sub, ok := f.m.TypeSubType(tt.Ref.Heap().Type().Index)
 		return ok && (sub.Comp.Kind == wasm.CompStruct || sub.Comp.Kind == wasm.CompArray)
+	}
+	if tt.Ref.Exact() {
+		return wasm.EqualValType(wasm.RefVal(tt.Ref), wasm.ExternRef)
 	}
 	if tt.Ref.Heap().Kind() != wasm.HeapAbs {
 		return false
@@ -99,14 +102,14 @@ func (f *fn) tableIsGCFrameRef(tableIdx uint32) bool {
 
 func (f *fn) tableIsGCObjectRef(tableIdx uint32) bool {
 	tt, ok := f.m.TableType(tableIdx)
-	if !ok || tt.Ref.Exact() {
+	if !ok {
 		return false
 	}
 	if tt.Ref.Heap().Kind() == wasm.HeapTypeIndex {
-		sub, ok := f.stagedStructType(tt.Ref.Heap().Type().Index)
+		sub, ok := f.m.TypeSubType(tt.Ref.Heap().Type().Index)
 		return ok && (sub.Comp.Kind == wasm.CompStruct || sub.Comp.Kind == wasm.CompArray)
 	}
-	if tt.Ref.Heap().Kind() != wasm.HeapAbs {
+	if tt.Ref.Exact() || tt.Ref.Heap().Kind() != wasm.HeapAbs {
 		return false
 	}
 	switch tt.Ref.Heap().Abs() {

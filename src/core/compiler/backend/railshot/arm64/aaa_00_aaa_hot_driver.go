@@ -129,6 +129,7 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 		f.prepareStoreForward(op)
 		if (op <= 0x15 && op != 0x04) || op == 0x1f {
 			f.v6StructBaseLocal = 0
+			f.v6LastRefTestX15 = false
 		}
 		switch op {
 		case 0x00: // unreachable
@@ -235,6 +236,7 @@ func (f *fn) completeIntegerRun(r *wasm.Reader) {
 func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 	if op <= 0x15 || op == 0x1f {
 		f.v6StructBaseLocal = 0
+		f.v6LastRefTestX15 = false
 	}
 	switch op {
 	case 0x08: // throw
@@ -882,8 +884,20 @@ func (f *fn) trySelectLocalSet(r *wasm.Reader) (bool, error) {
 // condensing a deferred node first. The returned elem's storage is live.
 func (f *fn) popValue() *elem {
 	e := f.s.back()
-	if f.v6FreshNurseryStackID != nilNodeID && f.s.id(e) == f.v6FreshNurseryStackID {
+	id := f.s.id(e)
+	if f.v6FreshNurseryStackID != nilNodeID && id == f.v6FreshNurseryStackID {
 		f.v6FreshNurseryStackID = nilNodeID
+	}
+	if f.v6NonNullStackID != nilNodeID && id == f.v6NonNullStackID {
+		f.v6NonNullStackID = nilNodeID
+	}
+	if f.v6LastRefTestLocal != 0 && id == f.v6LastRefTestNode {
+		f.v6LastRefTestNode = nilNodeID
+		f.v6LastRefTestLocal = 0
+		f.v6LastRefTestX15 = false
+	}
+	if f.v6LastCmpDepth != 0 && f.v6LastCmpDepth == int(id)+1 {
+		f.v6LastCmpDepth = 0
 	}
 	if e.isDeferred() {
 		f.condense(e, regNone)

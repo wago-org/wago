@@ -592,6 +592,7 @@ func (c *Collector) newRootSlot(kind SlotKind, slots *[]Ref, initial Ref) (uint3
 	if err := c.errIfClosed(); err != nil {
 		return 0, err
 	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	if err := c.validateStoredRef(initial, true); err != nil {
 		return 0, err
 	}
@@ -643,6 +644,7 @@ func (c *Collector) SetGlobalSlot(i uint32, r Ref) error {
 	if err := c.errIfClosed(); err != nil {
 		return err
 	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	if !slotIndexOK(i, len(c.globalSlots)) {
 		return errRange
 	}
@@ -670,6 +672,7 @@ func (c *Collector) SetGlobalSlot(i uint32, r Ref) error {
 // null; use CheckedGlobalSlot when the caller must distinguish null from an
 // out-of-range slot.
 func (c *Collector) GlobalSlot(i uint32) Ref {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	if !slotIndexOK(i, len(c.globalSlots)) {
 		return Null()
 	}
@@ -680,6 +683,7 @@ func (c *Collector) CheckedGlobalSlot(i uint32) (Ref, error) {
 	if err := c.errIfClosed(); err != nil {
 		return Null(), err
 	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	if !slotIndexOK(i, len(c.globalSlots)) {
 		return Null(), errRange
 	}
@@ -712,6 +716,7 @@ func (c *Collector) SetTableSlot(i uint32, r Ref) error {
 	if err := c.errIfClosed(); err != nil {
 		return err
 	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	if !slotIndexOK(i, len(c.tableSlots)) {
 		return errRange
 	}
@@ -735,6 +740,7 @@ func (c *Collector) SetTableSlot(i uint32, r Ref) error {
 // use CheckedTableSlot when the caller must distinguish null from an out-of-range
 // slot.
 func (c *Collector) TableSlot(i uint32) Ref {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	if !slotIndexOK(i, len(c.tableSlots)) {
 		return Null()
 	}
@@ -745,6 +751,7 @@ func (c *Collector) CheckedTableSlot(i uint32) (Ref, error) {
 	if err := c.errIfClosed(); err != nil {
 		return Null(), err
 	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	if !slotIndexOK(i, len(c.tableSlots)) {
 		return Null(), errRange
 	}

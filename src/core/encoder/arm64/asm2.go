@@ -1970,6 +1970,17 @@ func (a *Asm) TbnzTo(rt Reg, bit uint8, deltaWords int32) {
 	a.word((b5 << 31) | 0x37000000 | (b40 << 19) | ((uint32(deltaWords) & 0x3FFF) << 5) | r(rt))
 }
 
+// PatchBranch14 patches a TBZ/TBNZ instruction at byte offset site to jump to target.
+func (a *Asm) PatchBranch14(site, target int) {
+	delta := (target - site) >> 2
+	w := uint32(a.B[site]) | uint32(a.B[site+1])<<8 | uint32(a.B[site+2])<<16 | uint32(a.B[site+3])<<24
+	w = (w &^ (0x3FFF << 5)) | ((uint32(delta) & 0x3FFF) << 5)
+	a.B[site] = byte(w)
+	a.B[site+1] = byte(w >> 8)
+	a.B[site+2] = byte(w >> 16)
+	a.B[site+3] = byte(w >> 24)
+}
+
 // NeonMov16b copies a full 128-bit vector: MOV Vd.16b, Vn.16b (ORR Vd,Vn,Vn).
 func (a *Asm) NeonMov16b(dst, src Reg) {
 	if regallocCheckEnabled {

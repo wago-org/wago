@@ -1181,6 +1181,7 @@ func (f *fn) syncHostLoadV128(dst, base Reg, disp int32) {
 // their cells.
 func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	f.v6StructBaseLocal = 0
+	f.v6LastRefTestX15 = false
 	nativeDeadStructType := f.nativeDeadStructType
 	f.nativeDeadStructType = 0
 	nativeDeadArrayBatchBytes := f.nativeDeadArrayBatchBytes
@@ -1218,6 +1219,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	recordRoots := false
 	if buildfeatures.GC != 0 && !internalGC {
 		rootOffsets, recordRoots = f.prepareGCFrameCallsite(p)
+		defer func() { f.gcCallDeadRefMask = 0 }()
 	}
 	paramSlots := funcTypeSlots(ft.Params)
 	resultSlots := funcTypeSlots(ft.Results)
@@ -1291,7 +1293,17 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 		len(ft.Params) == 1 && ft.Params[0] == wasm.I32 &&
 		len(ft.Results) == 1 && ft.Results[0] == wasm.I32
 	if preserveHostGPPins {
-		hostGPClobbers &^= hostCallPreservedGP
+		preserve := hostCallPreservedGP
+		if f.tracksGCFrameRoots() {
+			for x := 0; x < f.nLocals; x++ {
+				if f.gcFrameLocal(x) {
+					if reg, isFloat, ok := f.pinReg(x); ok && !isFloat {
+						preserve = preserve.remove(reg)
+					}
+				}
+			}
+		}
+		hostGPClobbers &^= preserve
 	} else if internalGC && f.gcDisableLegacyHandleCast && f.tracksGCFrameRoots() {
 		// Preserve non-GC integer locals in callee-saved registers across v6 GC
 		// helpers, but ALWAYS spill GC-reference locals so gcHelperRoots sees
@@ -1385,6 +1397,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 				f.pinned = 0
 			}
 			var belowRegMask regMask
+			mayAlloc := arm64GCHelperMayAllocate(helperID) || arm64GCHelperMayAllocate(nativeArrayHelper)
 			for i := 0; i < d-p; i++ {
 				node := f.s.node(roots[i])
 				if node.elemKind() != ekValue {
@@ -1393,7 +1406,14 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 				}
 				st := node.st
 				switch st.kind {
-				case stConst, stSlot, stLocalRef, stLocalReg, stGlobalRef:
+				case stConst, stSlot:
+				case stLocalRef, stLocalReg, stGlobalRef:
+					// Allocating slow paths flush below-args to spill slots (and relocate
+					// those spill slots, not a dead local's home slot), so restorePreFlushStack
+					// must not re-materialize a GC root from an un-relocated local/global ref.
+					if mayAlloc && st.hasGCRoot() {
+						belowOK = false
+					}
 				case stReg:
 					if st.typ == mtF32 || st.typ == mtF64 {
 						// Pre-flush shortcuts never touch FP registers.
@@ -1560,7 +1580,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 					savedBelow[i] = f.s.node(roots[i]).st
 					savedBelowSlots[i] = slotOf[i]
 				}
-				if f.usesCalls && f.nLocals > 0 {
+				if f.nLocals > 0 {
 					if f.nLocals <= len(savedLocalStatesBuf) {
 						savedLocalStates = savedLocalStatesBuf[:f.nLocals]
 					} else {
@@ -1790,7 +1810,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 		}
 		// 2. Reload any pinned locals that were in registers before preFlushGCDone
 		//    and clobbered by the slow path so both paths match the pre-call register state.
-		if f.usesCalls && len(savedLocalStates) == f.nLocals {
+		if len(savedLocalStates) == f.nLocals {
 			for x := 0; x < f.nLocals; x++ {
 				if (savedLocalStates[x] == lsReg || savedLocalStates[x] == lsStackReg) && f.locals[x].state == lsMem {
 					if reg, isFloat, ok := f.pinReg(x); ok {
@@ -2359,6 +2379,7 @@ func (f *fn) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) error {
 	var recordRoots bool
 	if buildfeatures.GC != 0 {
 		rootOffsets, recordRoots = f.prepareGCFrameCallsite(len(ft.Params))
+		defer func() { f.gcCallDeadRefMask = 0 }()
 	}
 	kind := callKindCrossInstance
 	if b.Dynamic {
@@ -2668,6 +2689,7 @@ func (f *fn) canonicalizeFlushSpills(slot int, roots []nodeID) {
 
 func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompType) uint32 {
 	f.v6StructBaseLocal = 0
+	f.v6LastRefTestX15 = false
 	if indirect != regNone {
 		// GP argument staging owns X0-X7. Preserve a descriptor target selected in
 		// that bank before parallel moves and deferred loads overwrite it.
@@ -3120,7 +3142,7 @@ func (f *fn) moduleHasOnlyLocalFuncRefs() bool {
 // with a regABI signature is guaranteed to use FuncRefEntryInternal (matching
 // instantiate.go's !localFuncrefsMayEscape && eager compile invariant).
 func (f *fn) moduleFuncrefsStrictlyInternal() bool {
-	if f.sc == nil || f.sc.lazyCompile || !f.gcDisableLegacyHandleCast || len(f.m.Tables) != 0 || f.gcStructHelpers || f.gcArrayHelpers || f.moduleEH || !f.moduleHasOnlyLocalFuncRefs() {
+	if f.sc == nil || f.sc.lazyCompile || !f.gcDisableLegacyHandleCast || len(f.m.Tables) != 0 || f.gcStructHelpers || f.gcArrayHelpers || f.moduleEH || len(f.m.Tags) != 0 || f.m.ImportedTagCount() != 0 || !f.moduleHasOnlyLocalFuncRefs() {
 		return false
 	}
 	for _, exp := range f.m.Exports {
@@ -3203,6 +3225,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 	var recordRoots bool
 	if buildfeatures.GC != 0 {
 		rootOffsets, recordRoots = f.prepareGCFrameCallsite(len(ft.Params))
+		defer func() { f.gcCallDeadRefMask = 0 }()
 	}
 	f.pinned = f.pinned.add(ref)
 	f.trapIfZero(ref, true, true, trapIndirectOOB)
@@ -3225,7 +3248,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		f.release(ref)
 		f.pinned = f.pinned.add(code)
 		f.stats.peep("local-only-call-ref")
-		preservesPins := f.ehTryDepth == 0 && f.fpinnedLocalMask == 0 && f.allLocalFunctionsOfTypePreservePins(typeIdx)
+		preservesPins := f.ehTryDepth == 0 && !recordRoots && f.fpinnedLocalMask == 0 && f.pinnedLocalMask&regMask(0xff) == 0 && f.allLocalFunctionsOfTypePreservePins(typeIdx)
 		var returnOffset uint32
 		if sigIsIntOnly(ft) || (v6RegCall && sigIsV6GPOnly(ft)) {
 			returnOffset = f.emitRegisterCallVia(ft, -1, preservesPins, -1, code)

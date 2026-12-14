@@ -1652,7 +1652,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	if recordRoots {
 		f.gcFrameRoots.RecordCallsite(uint32(len(f.a.B)), 0, rootOffsets)
 	}
-	if f.gcV6ABI && (f.gcStructHelpers || f.gcArrayHelpers) {
+	if f.gcV6ABI {
 		f.emitV6LoadPinnedRegs(RAX)
 	}
 	if notifyDone >= 0 {
@@ -3181,6 +3181,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 				types[i] = root.valueType()
 			}
 		}
+		rootGCRoots := f.gcFramePrefixRoots(roots, len(roots))
 		f.pinned = f.pinned.add(code).add(home).add(targetContext)
 		f.flush()
 		savedLocals := append([]localDef(nil), f.locals...)
@@ -3203,7 +3204,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		f.a.PatchRel32(wrapper, f.a.Len())
 		f.a.PatchRel32(wrapperForeign, f.a.Len())
 		f.locals = savedLocals
-		f.setDepthTypes(types)
+		f.setDepthTypesWithGCRoots(types, rootGCRoots)
 		f.pinned = f.pinned.add(code).add(home).add(targetContext)
 		f.stripDescriptorHomeTags(home)
 		f.validateWrapperDescriptor(kind, home)
@@ -3889,6 +3890,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 				types[i] = root.valueType()
 			}
 		}
+		rootGCRoots := f.gcFramePrefixRoots(roots, len(roots))
 		f.pinned = f.pinned.add(code).add(home).add(idxReg)
 		f.flush()
 		savedLocals := append([]localDef(nil), f.locals...)
@@ -3913,7 +3915,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		f.a.PatchRel32(wrapper, f.a.Len())
 		f.a.PatchRel32(wrapperForeign, f.a.Len())
 		f.locals = savedLocals
-		f.setDepthTypes(types)
+		f.setDepthTypesWithGCRoots(types, rootGCRoots)
 		f.pinned = f.pinned.add(code).add(home).add(idxReg)
 		targetContext := idxReg
 		f.a.Load64(targetContext, targetContext, 32)

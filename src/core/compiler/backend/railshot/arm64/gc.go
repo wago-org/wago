@@ -228,17 +228,6 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 		return f.callGCStructHelper(gcStructRefCast, []wasm.ValType{anyref, wasm.I64, wasm.I32, wasm.I32}, []wasm.ValType{anyref})
 	}
 	if sub == 26 || sub == 27 {
-		if f.gcDisableLegacyHandleCast && sub == 27 {
-			// Hard Invariant 2: unified 32-bit WasmRef encoding across any/extern/exn.
-			// extern.convert_any emits 0 instructions; any.convert_extern uses the
-			// 2-instruction v6AnyConvertExternPreFlushShortcut so 64-bit host/const-expr
-			// externref handles still fall back to the Go helper safely.
-			if top := f.s.back(); top != nil && top.elemKind() == ekValue && f.tracksGCFrameRoots() {
-				top.st.setGCRoot(true)
-			}
-			f.stats.peep("gc-v6-extern-convert-noop")
-			return nil
-		}
 		if !f.gcStructHelpers {
 			return fmt.Errorf("arm64: extern conversion requires GC helpers")
 		}
@@ -459,9 +448,25 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 				*r = fusedGetNext
 				f.locals[fusedGetLocal].state = lsReg
 				f.invalidateLocalWriteFacts(fusedGetLocal)
+				var facts valueFacts
 				if mtOf(resultType) == mtI32 {
-					f.setFactsForLocal(fusedGetLocal, factUpper32Zero)
+					facts = factUpper32Zero
 				}
+				f.setFactsForLocal(fusedGetLocal, facts)
+				if fusedGetLocal < 64 {
+					if f.v6IfGuardDepth != 0 && (fusedGetLocal == f.v6IfGuardIdx || fusedGetLocal == f.v6IfGuardBound) {
+						f.v6IfGuardDepth = 0
+					}
+					for j := range f.v6ArrLenLocal {
+						if f.v6ArrLenLocal[j] == int16(fusedGetLocal)+1 {
+							f.v6ArrLenLocal[j] = 0
+						}
+					}
+					f.v6ArrLenLocal[fusedGetLocal] = 0
+					f.v6NonNegMask &^= 1 << uint(fusedGetLocal)
+					f.localWritten |= 1 << uint(fusedGetLocal)
+				}
+				f.v6PendingArrLen = 0
 				if resultType.Kind() == wasm.ValRef && !resultType.Ref().Nullable() {
 					f.v6MarkLocalNullChecked(fusedGetLocal)
 				}
@@ -470,8 +475,8 @@ func (f *fn) emitFBInner(sub uint32, r *wasm.Reader) error {
 				}
 				if fusedGetTee {
 					st := storage{kind: stLocalReg, reg: fusedGetReg, typ: mtOf(resultType), aux: uint32(fusedGetLocal)}
-					if mtOf(resultType) == mtI32 {
-						st.setValueFacts(factUpper32Zero)
+					if facts != 0 {
+						st.setValueFacts(facts)
 					}
 					if f.gcFrameLocal(fusedGetLocal) {
 						st.setGCRoot(true)
@@ -686,9 +691,25 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 				*r = fusedArrNext
 				f.locals[fusedArrLocal].state = lsReg
 				f.invalidateLocalWriteFacts(fusedArrLocal)
+				var facts valueFacts
 				if mtOf(resultType) == mtI32 {
-					f.setFactsForLocal(fusedArrLocal, factUpper32Zero)
+					facts = factUpper32Zero
 				}
+				f.setFactsForLocal(fusedArrLocal, facts)
+				if fusedArrLocal < 64 {
+					if f.v6IfGuardDepth != 0 && (fusedArrLocal == f.v6IfGuardIdx || fusedArrLocal == f.v6IfGuardBound) {
+						f.v6IfGuardDepth = 0
+					}
+					for j := range f.v6ArrLenLocal {
+						if f.v6ArrLenLocal[j] == int16(fusedArrLocal)+1 {
+							f.v6ArrLenLocal[j] = 0
+						}
+					}
+					f.v6ArrLenLocal[fusedArrLocal] = 0
+					f.v6NonNegMask &^= 1 << uint(fusedArrLocal)
+					f.localWritten |= 1 << uint(fusedArrLocal)
+				}
+				f.v6PendingArrLen = 0
 				if resultType.Kind() == wasm.ValRef && !resultType.Ref().Nullable() {
 					f.v6MarkLocalNullChecked(fusedArrLocal)
 				}
@@ -697,8 +718,8 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 				}
 				if fusedArrTee {
 					st := storage{kind: stLocalReg, reg: fusedArrReg, typ: mtOf(resultType), aux: uint32(fusedArrLocal)}
-					if mtOf(resultType) == mtI32 {
-						st.setValueFacts(factUpper32Zero)
+					if facts != 0 {
+						st.setValueFacts(facts)
 					}
 					if f.gcFrameLocal(fusedArrLocal) {
 						st.setGCRoot(true)
@@ -1305,7 +1326,7 @@ func arm64GCFrameRefType(m *wasm.Module, t wasm.ValType) bool {
 
 func arm64GCHelperMayAllocate(helper uint32) bool {
 	switch helper {
-	case gcStructAllocDefault, gcStructAllocOne, gcStructReserveDeadNative, gcStructReserveDeadBatch, gcArrayReserveDeadBatch,
+	case gcStructAllocDefault, gcStructAllocOne, gcStructReserveDead, gcStructReserveDeadNative, gcStructReserveDeadBatch, gcArrayReserveDeadBatch,
 		gcArrayAllocDefault, gcArrayAllocFixed, gcArrayAllocUniform,
 		gcArrayAllocData, gcArrayAllocElem, gcArrayAllocFixedV128Spill:
 		return true

@@ -172,6 +172,10 @@ func (c *Collector) WriteBarrierSlot(kind SlotKind, index uint32, child Ref) {
 	}
 }
 func (c *Collector) CardMarkArray(array Ref, elementIndex uint32) {
+	if c.v6 != nil {
+		c.v6CardMarkArray(array, elementIndex)
+		return
+	}
 	c.objectEdgesMutated(array)
 	if c.cfg.Profile == ProfileTiny || !array.IsObj() || !c.validObjectRef(array) {
 		return
