@@ -81,6 +81,8 @@ linmem_loop:
 	JMP	reader_release
 linmem_match:
 	MOVQ	-104(R11), R10              // active trap pointer
+	TESTQ	R10, R10
+	JZ	reader_release
 	LEAQ	·interruptRequests(SB), R9
 	MOVQ	$64, R12
 request_loop:

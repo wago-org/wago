@@ -12,6 +12,7 @@ package cache
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -183,7 +184,7 @@ func openDirAt(parent *os.File, name string) (*os.File, error) {
 func removeOpenDir(dir *os.File) (int64, error) {
 	var total int64
 	for pass := 0; pass < 8; pass++ {
-		if _, err := unix.Seek(int(dir.Fd()), 0, 0); err != nil {
+		if _, err := dir.Seek(0, io.SeekStart); err != nil {
 			return total, err
 		}
 		entries, err := dir.ReadDir(-1)

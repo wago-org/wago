@@ -9,6 +9,7 @@
 package imports
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -29,7 +30,7 @@ func Command() *command.Cmd {
 
 func run(c *command.Ctx) {
 	rt, mod := runtimemodule.Compile(c.One("<file>"))
-	defer rt.Close()
+	defer func() { _ = rt.CloseContext(context.Background()) }()
 	defer mod.Close()
 	imports := mod.Imports()
 	if automation.JSON() {

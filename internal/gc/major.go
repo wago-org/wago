@@ -165,8 +165,8 @@ func (s *Store) startMajorCycleLocked() {
 	s.VisitRoots(true, func(slot *types.WasmRef) {
 		r := *slot
 		if types.IsExternVal(r) {
-			if s.externTab != nil {
-				s.externTab.Mark(r)
+			if tab := s.externTab.Load(); tab != nil {
+				tab.Mark(r)
 			}
 		} else if types.IsHeapRef(r) {
 			s.rootSnapshot = append(s.rootSnapshot, r)
@@ -194,8 +194,8 @@ func (s *Store) startMajorCycleLocked() {
 // with AllocCycle == currentCycle.
 func (s *Store) markRef(ref types.WasmRef) bool {
 	if types.IsExternVal(ref) {
-		if s.externTab != nil {
-			s.externTab.Mark(ref)
+		if tab := s.externTab.Load(); tab != nil {
+			tab.Mark(ref)
 		}
 		return false
 	}
@@ -552,8 +552,8 @@ func (s *Store) finishMajorCycleLocked() {
 		}
 	}
 
-	if s.externTab != nil {
-		freedExterns := s.externTab.Sweep()
+	if tab := s.externTab.Load(); tab != nil {
+		freedExterns := tab.Sweep()
 		s.Stats.ExternHandlesSwept += uint64(freedExterns)
 	}
 
@@ -714,13 +714,13 @@ func (s *Store) evacuateCandidatesLocked(candidates, abortedCandidates []*cage.B
 	// outgoing edges to moved candidates were skipped by recordIncoming).
 	for _, blk := range abortedCandidates {
 		blkBase := uintptr(unsafe.Pointer(blk))
-		for w := 0; w < cage.BitmapWords; w++ {
+		for w := cage.FirstUsableGran >> 6; w < cage.BitmapWords; w++ {
 			bitsWord := blk.MarkBits[w]
 			for bitsWord != 0 {
 				b := bits.TrailingZeros64(bitsWord)
 				bitsWord &^= uint64(1) << uint(b)
 				granule := w*64 + b
-				objAddr := blkBase + cage.BlockHeaderSize + uintptr(granule)*cage.GranuleSize
+				objAddr := blkBase + uintptr(granule)<<cage.GranuleShift
 				s.visitObjectRefSlots(objAddr, forwardIfNeeded)
 			}
 		}

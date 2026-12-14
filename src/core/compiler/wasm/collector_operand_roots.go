@@ -50,6 +50,10 @@ func ExternReferenceType(typ ValType) bool {
 }
 
 func FunctionReferenceType(m *Module, typ ValType) bool {
+	return functionReferenceTypeInRecGroup(m, -1, typ)
+}
+
+func functionReferenceTypeInRecGroup(m *Module, recGroup int, typ ValType) bool {
 	if typ.Kind() != ValRef {
 		return false
 	}
@@ -57,10 +61,21 @@ func FunctionReferenceType(m *Module, typ ValType) bool {
 	if heap.Kind() == HeapAbs {
 		return heap.Abs() == HeapFunc || heap.Abs() == HeapNoFunc
 	}
-	if heap.Kind() != HeapTypeIndex || heap.Type().Rec {
+	if heap.Kind() != HeapTypeIndex {
 		return false
 	}
-	sub, ok := m.TypeSubType(heap.Type().Index)
+	idx := heap.Type()
+	if idx.Rec {
+		if m == nil || recGroup < 0 || recGroup >= len(m.Types) {
+			return false
+		}
+		subs := m.Types[recGroup].SubTypes
+		if uint64(idx.Index) >= uint64(len(subs)) {
+			return false
+		}
+		return subs[idx.Index].Comp.Kind == CompFunc
+	}
+	sub, ok := m.TypeSubType(idx.Index)
 	return ok && sub.Comp.Kind == CompFunc
 }
 
@@ -68,18 +83,18 @@ func ModuleFunctionReferenceStorage(m *Module) bool {
 	if m == nil {
 		return false
 	}
-	field := func(value FieldType) bool {
+	field := func(recGroup int, value FieldType) bool {
 		storage := value.Storage()
-		return !storage.Packed() && FunctionReferenceType(m, storage.Val())
+		return !storage.Packed() && functionReferenceTypeInRecGroup(m, recGroup, storage.Val())
 	}
-	for _, group := range m.Types {
+	for recGroup, group := range m.Types {
 		for _, sub := range group.SubTypes {
-			if sub.Comp.Kind == CompArray && field(sub.Comp.Array) {
+			if sub.Comp.Kind == CompArray && field(recGroup, sub.Comp.Array) {
 				return true
 			}
 			if sub.Comp.Kind == CompStruct {
 				for _, value := range sub.Comp.Fields {
-					if field(value) {
+					if field(recGroup, value) {
 						return true
 					}
 				}
@@ -99,13 +114,13 @@ func ModuleFunctionReferenceCarriers(m *Module) bool {
 	if ModuleFunctionReferenceStorage(m) {
 		return true
 	}
-	signature := func(ft *CompType) bool {
+	signature := func(recGroup int, ft *CompType) bool {
 		if ft == nil {
 			return false
 		}
 		for _, values := range [][]ValType{ft.Params, ft.Results} {
 			for _, value := range values {
-				if FunctionReferenceType(m, value) {
+				if functionReferenceTypeInRecGroup(m, recGroup, value) {
 					return true
 				}
 			}
@@ -116,8 +131,8 @@ func ModuleFunctionReferenceCarriers(m *Module) bool {
 		im := &m.Imports[i]
 		switch im.Type.Kind {
 		case ExternFunc:
-			ft, ok := m.ImportFuncType(i)
-			if ok && signature(ft) {
+			st, recGroup, ok := m.subtypeByTypeIdxWithRecGroup(im.Type.FuncType())
+			if ok && st.Comp.Kind == CompFunc && signature(recGroup, &st.Comp) {
 				return true
 			}
 		case ExternTable:
@@ -141,11 +156,12 @@ func ModuleFunctionReferenceCarriers(m *Module) bool {
 		}
 	}
 	classifier := NewModuleInstructionClassifier(m, true)
-	imports := m.ImportedFuncCount()
 	for i := range m.Code {
-		ft, ok := m.FuncSignature(uint32(imports + i))
-		if ok && signature(ft) {
-			return true
+		if i < len(m.FuncTypes) {
+			st, recGroup, ok := m.subtypeByTypeIdxWithRecGroup(m.FuncTypes[i])
+			if ok && st.Comp.Kind == CompFunc && signature(recGroup, &st.Comp) {
+				return true
+			}
 		}
 		for _, run := range m.Code[i].Locals.Runs {
 			if run.Count != 0 && FunctionReferenceType(m, run.Type) {
@@ -177,39 +193,39 @@ func ModuleFunctionReferenceCarriers(m *Module) bool {
 }
 
 func FunctionStorageMutation(m *Module, kind InstrKind, typeIndex, fieldIndex uint32) bool {
-	value, ok := mutableReferenceStorage(m, kind, typeIndex, fieldIndex)
-	return ok && FunctionReferenceType(m, value)
+	value, recGroup, ok := mutableReferenceStorage(m, kind, typeIndex, fieldIndex)
+	return ok && functionReferenceTypeInRecGroup(m, recGroup, value)
 }
 func ExternStorageMutation(m *Module, kind InstrKind, typeIndex, fieldIndex uint32) bool {
-	value, ok := mutableReferenceStorage(m, kind, typeIndex, fieldIndex)
+	value, _, ok := mutableReferenceStorage(m, kind, typeIndex, fieldIndex)
 	return ok && ExternReferenceType(value)
 }
-func mutableReferenceStorage(m *Module, kind InstrKind, typeIndex, fieldIndex uint32) (ValType, bool) {
+func mutableReferenceStorage(m *Module, kind InstrKind, typeIndex, fieldIndex uint32) (ValType, int, bool) {
 	if m == nil {
-		return ValType{}, false
+		return ValType{}, -1, false
 	}
 	switch kind {
 	case InstrStructSet, InstrArraySet, InstrArrayFill, InstrArrayInitElem:
 	default:
-		return ValType{}, false
+		return ValType{}, -1, false
 	}
-	sub, ok := m.TypeSubType(typeIndex)
+	sub, recGroup, ok := m.subtypeByTypeIdxWithRecGroup(TypeIdx{Index: typeIndex})
 	if !ok {
-		return ValType{}, false
+		return ValType{}, -1, false
 	}
 	var field FieldType
 	if kind == InstrStructSet {
 		if sub.Comp.Kind != CompStruct || uint64(fieldIndex) >= uint64(len(sub.Comp.Fields)) {
-			return ValType{}, false
+			return ValType{}, -1, false
 		}
 		field = sub.Comp.Fields[fieldIndex]
 	} else {
 		if sub.Comp.Kind != CompArray {
-			return ValType{}, false
+			return ValType{}, -1, false
 		}
 		field = sub.Comp.Array
 	}
-	return field.Storage().Val(), field.Mut() == Var && !field.Storage().Packed()
+	return field.Storage().Val(), recGroup, field.Mut() == Var && !field.Storage().Packed()
 }
 
 // Opaque storage can acquire a traced lifetime anchor at a native helper.

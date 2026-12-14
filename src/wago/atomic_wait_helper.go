@@ -39,9 +39,13 @@ func setAtomicWaitHelperPanicError(value any, err *error) bool {
 type atomicWaitInvocationContext struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
+	prev   *atomicWaitInvocationContext
 }
 
-var atomicWaitInvocationContexts sync.Map // *Instance -> *atomicWaitInvocationContext
+var (
+	atomicWaitInvocationMu       sync.Mutex
+	atomicWaitInvocationContexts sync.Map // *Instance -> *atomicWaitInvocationContext
+)
 
 func (in *Instance) needsAtomicWaitContext() bool {
 	return in != nil && in.c != nil && (in.c.usesAtomicWaitHelpers() || in.executionFlags.Load()&executionFlagForeignNativeCalls != 0)
@@ -56,7 +60,12 @@ func (in *Instance) publishAtomicWaitContext(parent context.Context) func() {
 	}
 	ctx, cancel := context.WithCancelCause(parent)
 	state := &atomicWaitInvocationContext{ctx: ctx, cancel: cancel}
+	atomicWaitInvocationMu.Lock()
+	if prev, ok := atomicWaitInvocationContexts.Load(in); ok {
+		state.prev = prev.(*atomicWaitInvocationContext)
+	}
 	atomicWaitInvocationContexts.Store(in, state)
+	atomicWaitInvocationMu.Unlock()
 	// Close can publish the invocation gate immediately before this entry is
 	// installed. Checking after Store closes that missed-cancellation window;
 	// the opposite ordering is caught by cancelAtomicWaitContext's map lookup.
@@ -64,10 +73,22 @@ func (in *Instance) publishAtomicWaitContext(parent context.Context) func() {
 		cancel(errAtomicWaitInstanceClosed)
 	}
 	return func() {
-		// Threaded Invoke owns the instance invocation mutex until this cleanup,
-		// so no later context for the same instance can be published concurrently.
-		// Delete keeps this path compatible with TinyGo's sync.Map subset.
-		atomicWaitInvocationContexts.Delete(in)
+		atomicWaitInvocationMu.Lock()
+		if cur, ok := atomicWaitInvocationContexts.Load(in); ok && cur == state {
+			if state.prev != nil {
+				atomicWaitInvocationContexts.Store(in, state.prev)
+			} else {
+				atomicWaitInvocationContexts.Delete(in)
+			}
+		} else if ok {
+			for node := cur.(*atomicWaitInvocationContext); node != nil; node = node.prev {
+				if node.prev == state {
+					node.prev = state.prev
+					break
+				}
+			}
+		}
+		atomicWaitInvocationMu.Unlock()
 		cancel(context.Canceled)
 	}
 }
@@ -76,8 +97,14 @@ func cancelAtomicWaitContext(in *Instance) {
 	if !atomicBlockingWaitRuntimeBuilt {
 		return
 	}
+	atomicWaitInvocationMu.Lock()
+	var head *atomicWaitInvocationContext
 	if state, ok := atomicWaitInvocationContexts.Load(in); ok {
-		state.(*atomicWaitInvocationContext).cancel(errAtomicWaitInstanceClosed)
+		head = state.(*atomicWaitInvocationContext)
+	}
+	atomicWaitInvocationMu.Unlock()
+	for node := head; node != nil; node = node.prev {
+		node.cancel(errAtomicWaitInstanceClosed)
 	}
 }
 

@@ -32,6 +32,9 @@ func (rt *Runtime) clearPluginDefinitions() { rt.plugins = nil }
 
 // Plugins returns immutable definitions in dependency-resolved activation order.
 func (rt *Runtime) Plugins() []PluginDefinition {
+	if rt == nil {
+		return nil
+	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	out := make([]PluginDefinition, len(rt.plugins))
@@ -115,6 +118,9 @@ func (rt *Runtime) writableImportsLocked() {
 // callable slotHostFunc binding; this is an inspection surface, not an authority
 // escape into the low-level instantiator.
 func (rt *Runtime) ProvidedImports() []ImportSpec {
+	if rt == nil {
+		return nil
+	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	specs := make([]ImportSpec, 0, len(rt.importMeta))

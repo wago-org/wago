@@ -160,6 +160,19 @@ func (d *TypeDesc) ObjectSize(length uint32) uint32 {
 	return d.Size
 }
 
+// ObjectSizeChecked returns the 8-byte-aligned byte size of an instance,
+// returning false if the array byte length would overflow uint32.
+func (d *TypeDesc) ObjectSizeChecked(length uint32) (uint32, bool) {
+	if !d.IsArray() {
+		return d.Size, true
+	}
+	total := uint64(ArrayPayloadOffset) + uint64(length)*uint64(d.ElemSize)
+	if total > uint64(^uint32(0)-7) {
+		return 0, false
+	}
+	return Align8(uint32(total)), true
+}
+
 // IsSubtypeOf checks whether d is a subtype of target (including d.ID == target.ID)
 // using the O(1) SuperDisplay[6] + overflow slice.
 func (d *TypeDesc) IsSubtypeOf(target *TypeDesc) bool {

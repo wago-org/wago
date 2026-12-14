@@ -15,19 +15,6 @@ import (
 	"sort"
 )
 
-// PluginSelection is the authority-bearing handoff from a strict lockfile to
-// the explicitly linked provider catalog. It intentionally has no ordering
-// overrides; dependencies and Contracts determine the complete plan.
-type PluginSelection struct {
-	ID               string            `json:"id"`
-	DefinitionDigest string            `json:"definitionDigest"`
-	Direct           bool              `json:"direct"`
-	Dependencies     map[string]string `json:"dependencies"`
-	Grants           []AuthorityGrant  `json:"grants"`
-	Contracts        []ContractBinding `json:"contracts"`
-	Config           json.RawMessage   `json:"config"`
-}
-
 func PluginSelections(dir string) ([]PluginSelection, error) {
 	var selections []PluginSelection
 	// The manifest and lock are one committed metadata snapshot. Established

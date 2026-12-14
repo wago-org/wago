@@ -1723,20 +1723,54 @@ func (a *Asm) Grow(n int) {
 }
 
 // FLoadDisp / FStoreDisp are amd64-legacy names for scalar-FP spill load/store;
-// on arm64 they are LDR/STR St/Dt with a scaled-imm offset.
+// on arm64 they emit LDR/STR St/Dt with a scaled-imm offset, falling back to
+// LDUR/STUR or address materialization in X16 for out-of-range displacements.
 func (a *Asm) FLoadDisp(rt, base Reg, disp int32, f64 bool) {
-	if f64 {
-		a.LdrD(rt, base, disp)
-	} else {
-		a.LdrS(rt, base, disp)
+	if regallocCheckEnabled {
+		size := 4
+		if f64 {
+			size = 8
+		}
+		a.regallocLoad(rt, base, disp, true, size)
 	}
+	scaledOp, unscaledOp, shift := uint32(0xBD400000), uint32(0xBC400000), uint(2)
+	if f64 {
+		scaledOp, unscaledOp, shift = 0xFD400000, 0xFC400000, 3
+	}
+	if a.ldStrScaled(scaledOp, shift, rt, base, uint32(disp)) {
+		return
+	}
+	if disp >= -256 && disp <= 255 {
+		a.word(unscaledOp | (uint32(disp)&0x1ff)<<12 | r(base)<<5 | r(rt))
+		if regallocCheckEnabled {
+			a.regallocFPWrites(uint32(1) << r(rt))
+		}
+		return
+	}
+	a.materializeBaseDisp(X16, base, disp)
+	a.ldStrScaled(scaledOp, shift, rt, X16, 0)
 }
 func (a *Asm) FStoreDisp(base Reg, disp int32, rt Reg, f64 bool) {
-	if f64 {
-		a.StrD(base, disp, rt)
-	} else {
-		a.StrS(base, disp, rt)
+	if regallocCheckEnabled {
+		size := 4
+		if f64 {
+			size = 8
+		}
+		a.regallocStore(base, disp, rt, true, size)
 	}
+	scaledOp, unscaledOp, shift := uint32(0xBD000000), uint32(0xBC000000), uint(2)
+	if f64 {
+		scaledOp, unscaledOp, shift = 0xFD000000, 0xFC000000, 3
+	}
+	if a.ldStrScaled(scaledOp, shift, rt, base, uint32(disp)) {
+		return
+	}
+	if disp >= -256 && disp <= 255 {
+		a.word(unscaledOp | (uint32(disp)&0x1ff)<<12 | r(base)<<5 | r(rt))
+		return
+	}
+	a.materializeBaseDisp(X16, base, disp)
+	a.ldStrScaled(scaledOp, shift, rt, X16, 0)
 }
 
 // --- Unscaled signed-offset loads/stores (LDUR/STUR, off in -256..255) ---

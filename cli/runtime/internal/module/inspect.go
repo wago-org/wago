@@ -21,18 +21,18 @@ func Compile(file string) (*wago.Runtime, *wago.Module) {
 	rt := wago.NewRuntime()
 	if set := runtimeplugin.PluginSet(); len(set.Selections) != 0 {
 		if err := rt.LoadPlugins(context.Background(), set); err != nil {
-			rt.Close()
+			_ = rt.CloseContext(context.Background())
 			ui.Fatal("plugins: %v", err)
 		}
 	}
 	src, err := modulefile.Read(file)
 	if err != nil {
-		rt.Close()
+		_ = rt.CloseContext(context.Background())
 		ui.Fatal("%v", err)
 	}
 	mod, err := rt.Compile(src)
 	if err != nil {
-		rt.Close()
+		_ = rt.CloseContext(context.Background())
 		ui.Fatal("compile: %v", err)
 	}
 	return rt, mod

@@ -2138,6 +2138,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 	var in *Instance
 	if target != nil {
 		in = target
+		in.lifeMu.Lock()
 		in.eng = eng
 		in.jm = jm
 		in.memory = memObj
@@ -2159,6 +2160,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		in.results = results
 		in.trap = trap
 		in.nativeContext = nativeContextPtr
+		in.lifeMu.Unlock()
 	} else {
 		in = &Instance{
 			c: c, eng: eng, jm: jm, memory: memObj, ownsMem: ownsMem, ar: ar, base: base, hostEvents: hostEvents, imports: imports, hostLog: hostLog, syncMode: syncMode, ctrl: ctrl, syncHosts: syncHosts, globals: globals, globalCells: globalCells, tableDescPtr: tableDescPtr, tableDescLen: len(tableDesc), funcRefDescs: funcRefDescs, passiveDataDesc: passiveDataDesc, thunkMem: thunkMem, gc: collector,

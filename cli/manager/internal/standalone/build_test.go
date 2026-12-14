@@ -2892,3 +2892,36 @@ func TestBuildStandaloneStagedGCExternConversion(t *testing.T) {
 		})
 	}
 }
+
+func TestDefaultOutputHandlesDotfilesAndBuildRejectsDirOrSameFile(t *testing.T) {
+	if got := DefaultOutput(".wasm", Target{OS: "linux", Arch: "amd64"}); got != ".wasm.out" {
+		t.Fatalf("DefaultOutput(.wasm, linux) = %q, want .wasm.out", got)
+	}
+	if got := DefaultOutput(".wasm", Target{OS: "windows", Arch: "amd64"}); got != ".wasm.exe" {
+		t.Fatalf("DefaultOutput(.wasm, windows) = %q, want .wasm.exe", got)
+	}
+	if got := DefaultOutput(filepath.Join("dir", ".wasm"), Target{OS: "darwin", Arch: "arm64"}); got != filepath.Join("dir", ".wasm.out") {
+		t.Fatalf("DefaultOutput(dir/.wasm, darwin) = %q", got)
+	}
+
+	dir := t.TempDir()
+	input := filepath.Join(dir, "app.wasm")
+	if err := os.WriteFile(input, emptyStartModule(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(dir, "existing-dir")
+	if err := os.Mkdir(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	host := Target{OS: runtime.GOOS, Arch: runtime.GOARCH}
+	if _, err := Build(Request{Input: input, Output: outDir, Target: host}); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("existing dir output error = %v, want directory error", err)
+	}
+
+	link := filepath.Join(dir, "alias")
+	if err := os.Symlink(input, link); err == nil {
+		if _, err := Build(Request{Input: input, Output: link, Target: host}); err == nil || !strings.Contains(err.Error(), "differ from input") {
+			t.Fatalf("symlink output error = %v, want differ from input", err)
+		}
+	}
+}

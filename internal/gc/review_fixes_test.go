@@ -10,6 +10,9 @@ package gc
 import (
 	"testing"
 	"time"
+
+	"github.com/wago-org/wago/internal/gc/cage"
+	"github.com/wago-org/wago/internal/gc/types"
 )
 
 func TestEngineCloseWithQueuedStoresDoesNotDeadlock(t *testing.T) {
@@ -111,4 +114,104 @@ func TestMixedAbortedAndEvacuatedCandidates(t *testing.T) {
 		t.Fatalf("aborted candidate outgoing ref = %#x (err=%v), want %#x", gotB, err, liveB)
 	}
 	s.LeaveRunning()
+}
+
+func TestAbortedCandidateForwardsDistinctEvacuatedBlock(t *testing.T) {
+	cfg := Config{
+		Mode:               ModeSluice,
+		VerifyAfterCollect: true,
+	}
+	eng, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	wt := registerWorkloadTypes(t, eng.Registry)
+	s, err := eng.NewStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	s.EnterRunning()
+	defer s.LeaveRunning()
+
+	// Allocate refA directly into its own tenured block, then fill/rotate to ensure
+	// refB lands in a distinct tenured block.
+	objA, err := s.AllocPretenuredStruct(wt.nodeType.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hA := s.PushRoot(objA)
+	blkA := s.Engine.Cage.BlockAt(s.Engine.Cage.AddrToChunk(s.Engine.Cage.RefToAddr(objA)))
+
+	// Force a fresh tenured block for objB by resetting the hole cursor.
+	s.holeBlock = nil
+	s.holeCursor = 0
+	s.holeLimit = 0
+	s.partialBlocks = nil
+	objB, err := s.AllocPretenuredStruct(wt.nodeType.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hB := s.PushRoot(objB)
+	blkB := s.Engine.Cage.BlockAt(s.Engine.Cage.AddrToChunk(s.Engine.Cage.RefToAddr(objB)))
+	if blkA == blkB {
+		t.Fatalf("expected distinct tenured blocks, both in chunk %d", blkA.ChunkIdx)
+	}
+	if err := s.StructSetRef(objA, wt.nodeType.Fields[1].Offset, objB); err != nil {
+		t.Fatal(err)
+	}
+
+	s.startMajorCycleLocked()
+	blkA.IsEvacCandidate = 1
+	blkA.EvacAbort = 1
+	blkB.IsEvacCandidate = 1
+	blkB.EvacAbort = 0
+	s.evacCandidates = append(s.evacCandidates[:0], blkA, blkB)
+	s.drainMarkWorkLocked(1 << 30)
+	s.finishMajorCycleLocked()
+
+	liveA, _ := s.RootTable.Get(hA)
+	liveB, _ := s.RootTable.Get(hB)
+	if liveA != objA {
+		t.Fatalf("aborted candidate object moved: got %#x want %#x", liveA, objA)
+	}
+	if liveB == objB {
+		t.Fatalf("evacuated candidate object did not move: still %#x", liveB)
+	}
+	gotB, err := s.StructGetRef(liveA, wt.nodeType.Fields[1].Offset)
+	if err != nil || gotB != liveB {
+		t.Fatalf("aborted candidate outgoing ref = %#x (err=%v), want %#x", gotB, err, liveB)
+	}
+}
+
+func TestAllocArrayOverflowRejected(t *testing.T) {
+	cfg := Config{Mode: ModeSluice}
+	eng, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	wt := registerWorkloadTypes(t, eng.Registry)
+	arrDesc := wt.refArrType
+	s, err := eng.NewStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	s.EnterRunning()
+	defer s.LeaveRunning()
+
+	for _, length := range []uint32{0x4000_0000, 0x7FFF_FFFF, 0xFFFF_FFFF} {
+		if ref, err := s.AllocArray(arrDesc.ID, length); err != cage.ErrInvalidSize || ref != types.NullRef {
+			t.Fatalf("AllocArray(%#x) = (%#x, %v), want (NullRef, ErrInvalidSize)", length, ref, err)
+		}
+		if ref, err := s.AllocPretenuredArray(arrDesc.ID, length); err != cage.ErrInvalidSize || ref != types.NullRef {
+			t.Fatalf("AllocPretenuredArray(%#x) = (%#x, %v), want (NullRef, ErrInvalidSize)", length, ref, err)
+		}
+	}
 }

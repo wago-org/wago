@@ -839,7 +839,7 @@ func (fn *WasmFunc) callScalarHostPrepared() error {
 		restoreInvocationContext := bindHostInvocationParent(in, nil)
 		defer restoreInvocationContext.restore()
 	}
-	if atomicBlockingWaitRuntimeBuilt && in.c.usesAtomicWaitHelpers() {
+	if atomicBlockingWaitRuntimeBuilt && in.needsAtomicWaitContext() {
 		//lint:ignore SA1012 nil selects the helper's background context only when atomic waits are present.
 		stopWaitContext := in.publishAtomicWaitContext(nil)
 		defer stopWaitContext()

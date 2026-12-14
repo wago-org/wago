@@ -370,10 +370,16 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 			pending = pending[:len(pending)-1]
 			continue
 		}
-		// Pure cycle: on GP reg-to-reg, XCHG64 breaks any cycle with ZERO scratch register!
+		// Pure cycle: swap two registers in-place without clobbering tmpReg.
 		m := pending[0]
-		if !isFloat && m.dst.kind == irLocReg && m.src.kind == irLocReg {
-			e.f.a.Xchg64(m.dst.reg, m.src.reg)
+		if m.dst.kind == irLocReg && m.src.kind == irLocReg {
+			if !isFloat {
+				e.f.a.Xchg64(m.dst.reg, m.src.reg)
+			} else {
+				e.f.a.MovXmmToGpr(RAX, m.dst.reg, true)
+				e.f.a.FMov(m.dst.reg, m.src.reg, true)
+				e.f.a.MovGprToXmm(m.src.reg, RAX, true)
+			}
 			oldDst, oldSrc := m.dst, m.src
 			pending[0] = pending[len(pending)-1]
 			pending = pending[:len(pending)-1]
@@ -1092,6 +1098,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 		r0 := e.loadGP(nd.arg0, RAX)
 		d := e.destGP(nd, RAX)
 		a.Popcnt(d, r0, w)
+		a.BitCountState |= shared.BitCountPOPCNT << 4
 		e.commitGP(nd, d)
 
 	case irI32Eqz, irI64Eqz,
@@ -1917,20 +1924,31 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 			if neg {
 				ad = uint64(-int64(sc32))
 			}
-			magic, shift, addN := railcore.MagicS(ad, 32)
-			a.Movsxd(RAX, r0)
-			a.MovImm64(RCX, uint64(magic))
-			a.IMul(RAX, RCX, true)
-			a.ShiftImm(7, RAX, 32, true)
-			if addN {
+			if ad&(ad-1) == 0 {
+				sh := byte(bits.TrailingZeros64(ad))
+				a.MovRegReg32(RAX, r0)
+				a.ShiftImm(7, RAX, 31, false)
+				if sh < 32 {
+					a.ShiftImm(5, RAX, 32-sh, false)
+				}
 				a.AluRR(0x01, RAX, r0, false)
+				a.ShiftImm(7, RAX, sh, false)
+			} else {
+				magic, shift, addN := railcore.MagicS(ad, 32)
+				a.Movsxd(RAX, r0)
+				a.MovImm64(RCX, uint64(magic))
+				a.IMul(RAX, RCX, true)
+				a.ShiftImm(7, RAX, 32, true)
+				if addN {
+					a.AluRR(0x01, RAX, r0, false)
+				}
+				if shift > 0 {
+					a.ShiftImm(7, RAX, byte(shift), false)
+				}
+				a.MovRegReg32(RCX, RAX)
+				a.ShiftImm(5, RCX, 31, false)
+				a.AluRR(0x01, RAX, RCX, false)
 			}
-			if shift > 0 {
-				a.ShiftImm(7, RAX, byte(shift), false)
-			}
-			a.MovRegReg32(RCX, RAX)
-			a.ShiftImm(5, RCX, 31, false)
-			a.AluRR(0x01, RAX, RCX, false)
 			if neg {
 				a.Neg(RAX, false)
 			}
@@ -2842,6 +2860,28 @@ func tryCompileRailIR(
 		return nil, nil, 0, err
 	}
 	defer releaseIRFunc(ir)
+
+	features := shared.AMD64ModernBaseline | shared.AMD64BMI2
+	if sc != nil {
+		features = sc.amd64Features
+	}
+	if !features.Has(shared.AMD64POPCNT) || !features.Has(shared.AMD64SSE41) {
+		hasPopcnt := features.Has(shared.AMD64POPCNT)
+		hasSSE41 := features.Has(shared.AMD64SSE41)
+		for i := range ir.nodes {
+			switch ir.nodes[i].op {
+			case irI32Popcnt, irI64Popcnt:
+				if !hasPopcnt {
+					return nil, nil, 0, errRailIRFallback
+				}
+			case irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest,
+				irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest:
+				if !hasSSE41 {
+					return nil, nil, 0, errRailIRFallback
+				}
+			}
+		}
+	}
 
 	ir.computeRPO()
 	// Defer compact call-free innermost loops (<= 2048B) to Level 1's SIMD vectorizers/unrollers.

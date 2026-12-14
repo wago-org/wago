@@ -100,6 +100,7 @@ func NewJobMemoryGuarded(linBytes, maxBytes int) (*JobMemory, error) {
 // commits on demand) up to the complete 65,536-page memory32 limit. The u64
 // byte-size cache represents the 4-GiB boundary exactly.
 func (j *JobMemory) putGuardedSizeCaches(linBytes, maxBytes int) {
+	j.hostCommitted.Store(uint64(linBytes))
 	j.putU32(offActualLinMemByteSize, uint32(linBytes))
 	j.putU64(offActualLinMemByteSize64, uint64(linBytes))
 	j.putU32(offLinMemWasmSize, uint32(linBytes/wasmPageBytes))

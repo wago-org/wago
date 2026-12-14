@@ -1435,7 +1435,7 @@ func (f *irFunc) promoteLoopMemScalars(
 		cEnd := cStart + cSz
 
 		ok := true
-		for idx, nid := range hdr.nodes {
+		for _, nid := range hdr.nodes {
 			nd := &f.nodes[nid]
 			if nd.dead {
 				continue
@@ -1446,11 +1446,7 @@ func (f *irFunc) promoteLoopMemScalars(
 			if isMatch {
 				continue
 			}
-			if idx < c.firstIdx && mayTrapOther(nd.op) {
-				ok = false
-				break
-			}
-			if idx > c.firstSt && mayTrapOther(nd.op) {
+			if mayTrapOther(nd.op) {
 				ok = false
 				break
 			}
@@ -6068,6 +6064,9 @@ func (f *irFunc) lendLoopRegisters(
 					}
 					f.blocks[preID].nodes = append(f.blocks[preID].nodes, spID)
 					for _, ext := range exitBlks {
+						if !isLiveInBlk(ext, lc.owner) {
+							continue
+						}
 						rlID := uint16(len(f.nodes))
 						f.nodes = append(f.nodes, irNode{
 							op:       irReloadGap,

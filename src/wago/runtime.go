@@ -191,7 +191,9 @@ func WithImportOverridePolicy(p ImportOverridePolicy) RuntimeOption {
 func NewRuntime(opts ...RuntimeOption) *Runtime {
 	rt := &Runtime{}
 	for _, opt := range opts {
-		opt(rt)
+		if opt != nil {
+			opt(rt)
+		}
 	}
 	if rt.cfg == nil {
 		rt.cfg = NewRuntimeConfig()
@@ -1144,7 +1146,9 @@ func (rt *Runtime) validatePluginImportOverrides(overrides resolvedImports, exac
 func applyInstantiateOptions(opts []InstantiateOption) instantiateConfig {
 	var cfg instantiateConfig
 	for _, opt := range opts {
-		opt(&cfg)
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 	return cfg
 }
@@ -1291,6 +1295,9 @@ func instantiateCoreWithModuleUse(mod *Module, opts InstantiateOptions) (*Instan
 // Capabilities returns the capabilities declared by registered plugins,
 // sorted.
 func (rt *Runtime) Capabilities() []Capability {
+	if rt == nil {
+		return nil
+	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	caps := append([]Capability(nil), rt.capOrder...)

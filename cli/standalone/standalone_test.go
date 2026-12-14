@@ -436,3 +436,77 @@ func TestRuntimeConfigBakedDefaultsDoNotAllocateMore(t *testing.T) {
 		t.Fatalf("baked default features allocate %g times, want at most %g", after, before)
 	}
 }
+
+type invokeHookTestPlugin struct {
+	beforeExport string
+	beforeArgs   []wago.Value
+	afterExport  string
+	afterResults []wago.Value
+}
+
+func (p *invokeHookTestPlugin) Register(registrar *wago.Registrar) error {
+	before, err := registrar.InstanceInvokeInterceptor()
+	if err != nil {
+		return err
+	}
+	if err := before.Before(func(req wago.InvocationRequest) error {
+		p.beforeExport = req.Export
+		p.beforeArgs = append([]wago.Value(nil), req.Args...)
+		return nil
+	}); err != nil {
+		return err
+	}
+	after, err := registrar.InstanceInvokeObserver()
+	if err != nil {
+		return err
+	}
+	return after.After(func(ev wago.InvocationEvent) {
+		p.afterExport = ev.Export
+		p.afterResults = append([]wago.Value(nil), ev.Results...)
+	})
+}
+
+func TestRunInvokesPluginInvokeHooks(t *testing.T) {
+	// (module (func (export "add") (param i32 i32) (result i32)
+	//   local.get 0 local.get 1 i32.add))
+	addModule := []byte{
+		0x00, 'a', 's', 'm', 1, 0, 0, 0,
+		1, 7, 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+		3, 2, 1, 0,
+		7, 7, 1, 3, 'a', 'd', 'd', 0, 0,
+		10, 9, 1, 7, 0, 0x20, 0, 0x20, 1, 0x6a, 0x0b,
+	}
+	hookPlugin := &invokeHookTestPlugin{}
+	definition := wago.PluginDefinition{
+		ID: "example.com/cli/standalone-invoke-hooks", Version: "1.0.0",
+		Provenance: wago.PluginProvenance{Repository: "https://example.com/cli/standalone-invoke-hooks", License: "MIT"},
+		Authorities: []wago.AuthorityRequest{
+			{Name: wago.AuthorityInstanceInvokeIntercept, Mode: wago.AuthorityRequired, Reason: "intercept calls"},
+			{Name: wago.AuthorityInstanceInvokeObserve, Mode: wago.AuthorityRequired, Reason: "observe calls"},
+		},
+	}
+	digest, err := wago.DefinitionDigest(definition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := wago.PluginSet{
+		Providers: []wago.PluginProvider{{Definition: definition, New: func() wago.Plugin { return hookPlugin }}},
+		Selections: []wago.PluginSelection{{
+			ID: definition.ID, DefinitionDigest: digest, Direct: true,
+			Dependencies: map[string]string{},
+			Grants: []wago.AuthorityGrant{
+				{Name: wago.AuthorityInstanceInvokeIntercept},
+				{Name: wago.AuthorityInstanceInvokeObserve},
+			},
+		}},
+	}
+	if code := Run(addModule, set, Options{Invoke: "add", DeferBoundsChecks: true}, []string{"add", "20", "22"}); code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+	if hookPlugin.beforeExport != "add" || len(hookPlugin.beforeArgs) != 2 || hookPlugin.beforeArgs[0].I32() != 20 || hookPlugin.beforeArgs[1].I32() != 22 {
+		t.Fatalf("before hook = (%q, %v)", hookPlugin.beforeExport, hookPlugin.beforeArgs)
+	}
+	if hookPlugin.afterExport != "add" || len(hookPlugin.afterResults) != 1 || hookPlugin.afterResults[0].I32() != 42 {
+		t.Fatalf("after hook = (%q, %v)", hookPlugin.afterExport, hookPlugin.afterResults)
+	}
+}

@@ -419,6 +419,9 @@ func (m *Module) moduleIdentity() ModuleIdentity {
 
 // Compiled returns the underlying low-level compiled module.
 func (m *Module) Compiled() *Compiled {
+	if m == nil {
+		return nil
+	}
 	if m.compiledView != nil {
 		return m.compiledView
 	}
@@ -426,21 +429,37 @@ func (m *Module) Compiled() *Compiled {
 }
 
 // Exports returns the module's exported function names, sorted.
-func (m *Module) Exports() []string { return m.c.ExportedFunctions() }
+func (m *Module) Exports() []string {
+	if m == nil || m.c == nil {
+		return nil
+	}
+	return m.c.ExportedFunctions()
+}
 
 // HasFunctionExport reports whether the module exports a function with name.
 func (m *Module) HasFunctionExport(name string) bool {
+	if m == nil || m.c == nil {
+		return false
+	}
 	_, ok := m.c.executionView().Exports[name]
 	return ok
 }
 
 // Imports returns caller-owned snapshots of the module's declared imports with
 // plugin-derived metadata. Mutating the result does not affect the Module.
-func (m *Module) Imports() []ImportSpec { return cloneImportSpecs(m.imports) }
+func (m *Module) Imports() []ImportSpec {
+	if m == nil {
+		return nil
+	}
+	return cloneImportSpecs(m.imports)
+}
 
 // RequiredCapabilities returns the capabilities the module's function imports
 // require, deduplicated in first-seen order.
 func (m *Module) RequiredCapabilities() []Capability {
+	if m == nil {
+		return nil
+	}
 	return append([]Capability(nil), m.reqCaps...)
 }
 

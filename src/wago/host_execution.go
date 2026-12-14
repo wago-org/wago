@@ -1614,15 +1614,23 @@ func (in *Instance) prepareHostReentryState() (func(), error) {
 			in.lifeMu.Unlock()
 			panic(invalidHostReference{err: fmt.Errorf("wago: restoring inactive host re-entry")})
 		}
-		// Close may race after the nested trap cell is installed. The nested
-		// activation can consume that interrupt while unwinding; carry the close
-		// request back to the parked outer activation before it resumes.
+		// Close may race after the nested trap cell is installed. Stop any async
+		// interrupt goroutine targeting state.allocatedArena BEFORE releasing
+		// the arena, then carry the close request back to the outer trap cell.
 		propagateCloseInterrupt := in.isLogicallyClosed()
+		var stopNestedInterrupt func()
+		if cs := in.closeState.Load(); cs != nil && cs.interruptStop != nil {
+			stopNestedInterrupt = cs.interruptStop
+			cs.interruptStop = nil
+		}
 		state.invocationBinding.restore()
 		unregisterHostControl(in)
 		installHostActivation(in, pluginState, state.outer)
 		pluginState.hostReentryState = state.parent
 		state.active = false
+		if stopNestedInterrupt != nil {
+			stopNestedInterrupt()
+		}
 		if err := coreruntime.ReleaseEngine(state.allocatedEngine); err != nil {
 			in.lifeMu.Unlock()
 			panic(invalidHostReference{err: fmt.Errorf("release host re-entry engine: %w", err)})
@@ -1630,6 +1638,11 @@ func (in *Instance) prepareHostReentryState() (func(), error) {
 		if err := coreruntime.ReleaseArena(state.allocatedArena); err != nil {
 			in.lifeMu.Unlock()
 			panic(invalidHostReference{err: fmt.Errorf("release host re-entry arena: %w", err)})
+		}
+		if propagateCloseInterrupt && functionCodeForImage && in.invocationState.Load()&instanceInvocationCount != 0 && len(state.outer.trap) >= 4 {
+			if cs := in.closeState.Load(); cs != nil && cs.interruptStop == nil {
+				cs.interruptStop = coreruntime.RequestInterruptAsync(state.outer.trap)
+			}
 		}
 		in.lifeMu.Unlock()
 		if propagateCloseInterrupt {

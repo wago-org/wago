@@ -515,7 +515,7 @@ func (f *fn) emitFloatDotLoop(source *wasm.Reader) {
 	if reg, _, pin := f.pinReg(p.accLocal); pin {
 		f.a.FmovReg(acc, reg, true)
 	} else {
-		f.a.LdrD(acc, SP, f.localOff(p.accLocal))
+		f.a.FLoadDisp(acc, SP, f.localOff(p.accLocal), true)
 	}
 
 	f.a.MovReg32(remElem, doneElem)
@@ -557,7 +557,7 @@ func (f *fn) emitFloatDotLoop(source *wasm.Reader) {
 		f.a.FmovReg(reg, acc, true)
 		f.markLocalDirty(p.accLocal)
 	} else {
-		f.a.StrD(SP, f.localOff(p.accLocal), acc)
+		f.a.FStoreDisp(SP, f.localOff(p.accLocal), acc, true)
 		f.locals[p.accLocal].state = lsMem
 	}
 	publish32 := func(local int, val Reg) {

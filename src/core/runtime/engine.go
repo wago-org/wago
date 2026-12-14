@@ -198,11 +198,14 @@ func (e *Engine) Call(code uintptr, serArgs, linMem, trap, results []byte) error
 		return errIncompleteTrapBuffer
 	}
 	if len(linMem) != 0 {
-		clearTrapUnlessInterrupted(trap)
+		interrupted := clearTrapUnlessInterrupted(trap)
 		base := unsafe.Pointer(&linMem[0])
 		*(*uint64)(unsafe.Add(base, -int(abi.TrapCellPtrOffset))) = uint64(slicePtr(trap))
 		if buildfeatures.StandaloneExceptionHandling {
 			*(*uint64)(unsafe.Add(base, -int(abi.EHHandlerPtrOffset))) = 0
+		}
+		if interrupted {
+			return trapErrorFromBuffer(TrapInterrupted, trap)
 		}
 	}
 	e.prepareNativeInvocation(serArgs, results)
@@ -271,18 +274,19 @@ func validateTrapBuffer(trap []byte) error {
 }
 
 // clearTrapUnlessInterrupted clears a stale non-interrupt trap. A concurrent
-// close interruption wins the CAS reset and remains visible at the first
-// generated safepoint.
-func clearTrapUnlessInterrupted(trap []byte) {
+// close/context interruption wins the CAS reset and returns true so callers
+// can abort before entering native code.
+func clearTrapUnlessInterrupted(trap []byte) bool {
 	if len(trap) < 4 {
-		return
+		return false
 	}
 	cell := (*uint32)(unsafe.Pointer(&trap[0]))
 	for {
 		old := atomic.LoadUint32(cell)
 		// A zero cell needs no write. A concurrent interruption remains visible
 		// because this fast path never stores over it.
-		if old == 0 || TrapCode(old) == TrapInterrupted || atomic.CompareAndSwapUint32(cell, old, 0) {
+		interrupted := TrapCode(old) == TrapInterrupted
+		if old == 0 || interrupted || atomic.CompareAndSwapUint32(cell, old, 0) {
 			if len(trap) >= TrapBufferBytes {
 				if goruntime.GOARCH == "riscv64" {
 					clear(trap[8:24])
@@ -290,7 +294,7 @@ func clearTrapUnlessInterrupted(trap []byte) {
 					clear(trap[16:24])
 				}
 			}
-			return
+			return interrupted
 		}
 	}
 }

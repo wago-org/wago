@@ -183,7 +183,7 @@ func Prune(dirs wagopaths.Dirs, olderThan time.Duration) (Result, error) {
 	}
 	localEntries, _ := os.ReadDir(LocalBuildDir())
 	for _, entry := range localEntries {
-		if entry.Name() != dirs.Version && oldEntry(LocalBuildDir(), entry, cutoff) {
+		if entry.Name() != dirs.Version && !installed[entry.Name()] && oldEntry(LocalBuildDir(), entry, cutoff) {
 			candidates = append(candidates, filepath.Join(LocalBuildDir(), entry.Name()))
 		}
 	}

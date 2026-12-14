@@ -1077,11 +1077,19 @@ func (f *fn) condenseDivRem(node *elem, dest Reg) Reg {
 	}
 	f.pinned = f.pinned.add(RAX)
 	f.pinned = f.pinned.add(RDX)
-	if divisor == RAX || divisor == RDX {
-		safe := f.allocReg(0) // avoids the (re-)pinned RAX/RDX
+	if divisor == RAX || divisor == RDX || (divisor == RCX && left.isDeferred()) {
+		avoid := regMask(0)
+		if left.isDeferred() {
+			avoid = maskOf(RCX)
+		}
+		safe := f.allocReg(avoid) // avoids pinned RAX/RDX and RCX when left may shift
 		f.a.MovReg64(safe, divisor)
+		if divisorOwned {
+			f.release(divisor)
+		}
 		f.occupy(right, safe)
 		divisor = safe
+		divisorOwned = true
 	}
 	f.pinned = f.pinned.add(divisor)
 

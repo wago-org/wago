@@ -101,6 +101,9 @@ func (r *CompilerTypeRegistrar) Define(spec CustomTypeSpec) (CustomType, error) 
 	if r == nil || r.reg == nil {
 		return CustomType{}, fmt.Errorf("wago: nil compiler registry")
 	}
+	if err := r.reg.ensureOpen(); err != nil {
+		return CustomType{}, err
+	}
 	namespace := spec.Name
 	for i := 0; i < len(namespace); i++ {
 		if namespace[i] == '/' {
@@ -190,6 +193,9 @@ func resolveInstructionLowerings(m *wasm.Module, registered pluginInstructions) 
 func (r *CompilerInstructionRegistrar) Define(spec InstructionSpec) error {
 	if r == nil || r.reg == nil {
 		return fmt.Errorf("wago: nil compiler instruction registrar")
+	}
+	if err := r.reg.ensureOpen(); err != nil {
+		return err
 	}
 	if _, ok := r.modules[spec.Module]; !ok {
 		return newPluginDiagnostic(PluginError{Plugin: r.reg.definition.ID, Phase: PluginPhaseAuthorize, Authority: AuthorityCompilerInstructionDefine, Path: "scope.modules", Err: fmt.Errorf("module %q is outside the grant: %w", spec.Module, ErrPermissionDenied)})

@@ -2769,6 +2769,13 @@ func inspectRVPureLaneLoop(source *wasm.Reader, nlocals int, locals, localRefs [
 			valid[i] = valid[v.a] && valid[v.b] && valid[v.c]
 		}
 	}
+	// Reject any trapping i32 div/rem whose divisor is not proven strictly positive,
+	// even if its result is overwritten before loop exit (dead in the DAG).
+	for i := p.locals; i < p.n; i++ {
+		if op := p.nodes[i].op; op >= 0x6d && op <= 0x70 && !valid[i] {
+			return nil, false
+		}
+	}
 
 	// 5. Classify accumulators.
 	var peelAdd func(x, local int, terms *[]int) bool
@@ -3076,7 +3083,7 @@ func emitRVPureLaneLoop(source *wasm.Reader, nlocals int, locals, localRefs []bo
 			dec(int(nd.b))
 		}
 	}
-	if simMax > evalPoolN {
+	if simMax > evalPoolN || nOrder > 120 {
 		return false
 	}
 

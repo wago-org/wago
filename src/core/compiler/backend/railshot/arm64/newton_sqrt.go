@@ -205,7 +205,7 @@ func (f *fn) tryFoldNewtonSqrt(r *wasm.Reader, yLocal int) bool {
 		if f.locals[xLocal].state == lsConstZero {
 			f.a.FmovFromGpr(dX, a64.ZR, true)
 		} else {
-			f.a.LdrD(dX, SP, f.localOff(xLocal))
+			f.a.FLoadDisp(dX, SP, f.localOff(xLocal), true)
 		}
 	}
 
@@ -290,7 +290,7 @@ func (f *fn) tryFoldNewtonSqrt(r *wasm.Reader, yLocal int) bool {
 		}
 		f.markLocalDirty(yLocal)
 	} else {
-		f.a.StrD(SP, f.localOff(yLocal), dY)
+		f.a.FStoreDisp(SP, f.localOff(yLocal), dY, true)
 		f.locals[yLocal].state = lsMem
 	}
 

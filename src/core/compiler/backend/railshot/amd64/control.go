@@ -2942,12 +2942,12 @@ func (f *fn) brOnCastResult(idx uint32, branchOnMatch bool) error {
 	if !f.usesCalls {
 		f.convergeBranchLocals(fr)
 	}
+	f.flushBelow(f.s.back())
 	matched, owned := f.materializeRead(f.popValue())
 	if f.usesCalls {
 		f.convergeBranchLocals(fr)
 	}
 	d := f.depth()
-	f.flush()
 	f.a.TestSelf(matched, false)
 	if owned {
 		f.release(matched)

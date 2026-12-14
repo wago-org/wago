@@ -140,7 +140,7 @@ func executeCompiled(compiled *wago.Compiled, plugins wago.PluginSet, options Op
 	if err != nil {
 		return err
 	}
-	return executeCompiledModule(runtime, compiled, options.Invoke, args)
+	return executeCompiledModuleWithHooks(runtime, compiled, options.Invoke, args)
 }
 
 func executeCompiledModule(runtime *wago.Runtime, compiled *wago.Compiled, invoke string, args []string) (err error) {
@@ -151,6 +151,16 @@ func executeCompiledModule(runtime *wago.Runtime, compiled *wago.Compiled, invok
 		return err
 	}
 	return executeModule(runtime, module, invoke, args)
+}
+
+func executeCompiledModuleWithHooks(runtime *wago.Runtime, compiled *wago.Compiled, invoke string, args []string) (err error) {
+	defer finishRuntime(runtime, &err)
+	module, err := runtime.AdoptModule(compiled)
+	if err != nil {
+		_ = compiled.Close()
+		return err
+	}
+	return executeModuleWithHooks(runtime, module, invoke, args)
 }
 
 func loadRuntime(plugins wago.PluginSet, options Options, args []string) (*wago.Runtime, error) {
@@ -184,7 +194,7 @@ func executeModule(runtime *wago.Runtime, module *wago.Module, export string, ar
 	// Preserve teardown failures in the returned command status. The defer order
 	// closes the instance before its module and the outer caller closes Runtime.
 	defer finishModule(module, &err)
-	invoke, values, results, err := invocationArguments(module.Compiled(), export, args)
+	invoke, _, values, results, err := invocationArguments(module.Compiled(), export, args)
 	if err != nil {
 		return err
 	}
@@ -199,21 +209,37 @@ func executeModule(runtime *wago.Runtime, module *wago.Module, export string, ar
 	return invokeStandaloneInstance(instance, invoke, values, results)
 }
 
-func invocationArguments(compiled *wago.Compiled, export string, args []string) (string, []uint64, []wago.ValType, error) {
+func executeModuleWithHooks(runtime *wago.Runtime, module *wago.Module, export string, args []string) (err error) {
+	defer finishModule(module, &err)
+	invoke, params, values, results, err := invocationArguments(module.Compiled(), export, args)
+	if err != nil {
+		return err
+	}
+	if buildfeatures.StandaloneUnboundFunctionImport != "" {
+		return unboundFunctionImportError(buildfeatures.StandaloneUnboundFunctionImport)
+	}
+	instance, err := runtime.Instantiate(context.Background(), module)
+	if buildfeatures.StandaloneUnboundStorageDiagnostic != "" || buildfeatures.StandaloneUnboundTagImport != "" || err != nil {
+		return err
+	}
+	return invokeStandaloneInstanceWithHooks(instance, invoke, params, values, results)
+}
+
+func invocationArguments(compiled *wago.Compiled, export string, args []string) (string, []wago.ValType, []uint64, []wago.ValType, error) {
 	var err error
 	invoke := buildfeatures.StandaloneInvokeExport
 	var params, results []wago.ValType
 	if !buildfeatures.StandaloneHasSignature {
 		invoke, err = wasmcall.ResolveExport(compiled, export)
 		if err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, nil, err
 		}
 		params, results, err = compiled.Signature(invoke)
 		if err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, nil, err
 		}
 		if err := wasmcall.ValidateSignature(params, results); err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, nil, err
 		}
 	}
 	values := []uint64(nil)
@@ -228,13 +254,13 @@ func invocationArguments(compiled *wago.Compiled, export string, args []string) 
 		case len(buildfeatures.StandaloneParameterTypes) != 0:
 			values, err = wasmcall.ParseScalarArgs(callArgs, []byte(buildfeatures.StandaloneParameterTypes))
 		case len(callArgs) != 0:
-			return "", nil, nil, fmt.Errorf("expected 0 arg(s), got %d", len(callArgs))
+			return "", nil, nil, nil, fmt.Errorf("expected 0 arg(s), got %d", len(callArgs))
 		}
 		if err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, nil, err
 		}
 	}
-	return invoke, values, results, nil
+	return invoke, params, values, results, nil
 }
 
 func invokeStandaloneInstance(instance *wago.Instance, invoke string, values []uint64, results []wago.ValType) (err error) {
@@ -242,6 +268,30 @@ func invokeStandaloneInstance(instance *wago.Instance, invoke string, values []u
 	result, err := instance.Invoke(invoke, values...)
 	if err != nil {
 		return err
+	}
+	printStandaloneResults(invoke, result, results)
+	return nil
+}
+
+func invokeStandaloneInstanceWithHooks(instance *wago.Instance, invoke string, params []wago.ValType, values []uint64, results []wago.ValType) (err error) {
+	defer finishInstance(instance, &err)
+	typedArgs := make([]wago.Value, len(values))
+	for i, bits := range values {
+		var typ wago.ValType
+		if buildfeatures.StandaloneHasSignature {
+			typ = wago.ValType(buildfeatures.StandaloneParameterTypes[i])
+		} else {
+			typ = params[i]
+		}
+		typedArgs[i] = wago.ValueOf(typ, bits)
+	}
+	typedResults, err := instance.InvokeValues(context.Background(), invoke, typedArgs...)
+	if err != nil {
+		return err
+	}
+	result := make([]uint64, len(typedResults))
+	for i, value := range typedResults {
+		result[i] = value.Bits()
 	}
 	printStandaloneResults(invoke, result, results)
 	return nil

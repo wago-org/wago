@@ -110,9 +110,10 @@ func (r *Reader) Peek() (byte, bool) {
 }
 
 func (r *Reader) Bytes(n int) ([]byte, error) {
-	old := r.pos
-	if err := r.Step(n); err != nil {
-		return nil, err
+	if n < 0 || n > len(r.data)-r.pos {
+		return nil, readerError(ErrIndexOutOfBounds, r.pos)
 	}
+	old := r.pos
+	r.pos += n
 	return r.data[old:r.pos], nil
 }

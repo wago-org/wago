@@ -538,3 +538,16 @@ func TestWordAccessRejectsUnemittedCapacity(t *testing.T) {
 		}
 	}
 }
+
+func TestFLoadStoreDispOutOfRangeFallback(t *testing.T) {
+	for _, f64 := range []bool{false, true} {
+		for _, disp := range []int32{-256, -8, 2, 16384, 32768, 200000} {
+			var a Asm
+			a.FLoadDisp(X0, SP, disp, f64)
+			a.FStoreDisp(SP, disp, X0, f64)
+			if len(a.B) == 0 || len(a.B)%4 != 0 {
+				t.Fatalf("f64=%v disp=%d: encoded %d bytes", f64, disp, len(a.B))
+			}
+		}
+	}
+}

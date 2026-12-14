@@ -659,10 +659,10 @@ func (f *fn) returnCallRef(r *wasm.Reader) error {
 	if err != nil {
 		return err
 	}
-	return f.returnCallRefType(typeIdx)
+	return f.returnCallRefType(typeIdx, false)
 }
 
-func (f *fn) returnCallRefType(typeIdx uint32) error {
+func (f *fn) returnCallRefType(typeIdx uint32, checkSig bool) error {
 	// The target null/type checks are later observable traps.
 	f.materializePendingTraps()
 	ft, ok := f.m.TypeFunc(typeIdx)
@@ -714,8 +714,8 @@ func (f *fn) returnCallRefType(typeIdx uint32) error {
 	f.trapIfZero(code, true, true, trapIndirectOOB)
 	// Per the Wasm typed-function-references / WasmGC spec, call_ref is statically
 	// typed by validation and only traps on null funcref; skip the redundant dynamic
-	// signature-hash check under v6 GC ABI.
-	if !f.gcDisableLegacyHandleCast {
+	// signature-hash check under v6 GC ABI unless delegated from return_call_indirect.
+	if checkSig || !f.gcDisableLegacyHandleCast {
 		f.checkCallType(ref, runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(ref, code))
 	}
 	home := f.allocReg(maskOf(ref, code))
@@ -988,7 +988,7 @@ func (f *fn) returnCallIndirect(r *wasm.Reader) error {
 		f.release(tbl)
 		f.pinned = f.pinned.remove(idx)
 		f.pushReg(idx, mtI64)
-		return f.returnCallRefType(typeIdx)
+		return f.returnCallRefType(typeIdx, true)
 	}
 	canon, ok := f.m.StructuralTypeKeyChecked(typeIdx)
 	if !ok {
@@ -1372,6 +1372,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 				f.pinned = 0
 			}
 			var belowRegMask regMask
+			var canonSlot uint32
 			for i := 0; i < d-p; i++ {
 				node := f.s.node(roots[i])
 				if node.elemKind() != ekValue {
@@ -1380,7 +1381,11 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 				}
 				st := node.st
 				switch st.kind {
-				case stConst, stSlot, stLocalRef, stLocalReg:
+				case stConst, stLocalRef, stLocalReg:
+				case stSlot:
+					if st.aux != canonSlot {
+						belowOK = false
+					}
 				case stReg:
 					if st.typ == mtF32 || st.typ == mtF64 {
 						// Pre-flush shortcuts never touch FP registers.
@@ -1391,6 +1396,11 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 					}
 				default:
 					belowOK = false
+				}
+				if st.typ.isV128() {
+					canonSlot += 2
+				} else {
+					canonSlot++
 				}
 				if !belowOK {
 					break

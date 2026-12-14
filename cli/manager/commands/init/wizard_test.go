@@ -261,6 +261,58 @@ func TestPluginManifestExplicitEditsDoNotMutateExistingPackage(t *testing.T) {
 	}
 }
 
+func TestPluginSetupYesPreservesInferredAndExistingFields(t *testing.T) {
+	dir := t.TempDir()
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(previous) })
+
+	manifest := map[string]any{
+		"package": map[string]any{
+			"module": "github.com/acme/clock", "version": "1.2.3", "name": "Clock",
+			"description": "Original description.", "license": "MIT",
+			"repository": "https://github.com/acme/clock", "stability": "stable",
+			"authors": []any{map[string]any{"name": "A. Maintainer", "email": "a@example.com"}},
+		},
+	}
+	if err := project.Write(dir, manifest); err != nil {
+		t.Fatal(err)
+	}
+	ctx := command.NewContext(nil, map[string]string{
+		"description": "Only description changed.",
+	}, map[string]bool{"plugin": true, "yes": true})
+	if _, err := run(ctx, strings.NewReader(""), &bytes.Buffer{}, false); err != nil {
+		t.Fatalf("init --plugin --yes failed: %v", err)
+	}
+	saved, err := project.Read(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := saved["package"].(map[string]any)
+	for key, want := range map[string]any{
+		"module":      "github.com/acme/clock",
+		"version":     "1.2.3",
+		"name":        "Clock",
+		"description": "Only description changed.",
+		"license":     "MIT",
+		"repository":  "https://github.com/acme/clock",
+		"stability":   "stable",
+	} {
+		if pkg[key] != want {
+			t.Errorf("package.%s = %#v, want %#v", key, pkg[key], want)
+		}
+	}
+	wantAuthors := []any{map[string]any{"name": "A. Maintainer", "email": "a@example.com"}}
+	if !reflect.DeepEqual(pkg["authors"], wantAuthors) {
+		t.Errorf("package.authors = %#v, want %#v", pkg["authors"], wantAuthors)
+	}
+}
+
 func TestPluginManifestRejectsRelativePluginID(t *testing.T) {
 	_, _, err := pluginManifest(answers{
 		name: "Clock", description: "Clock imports.", module: "github.com/acme/clock", version: "1.0.0",

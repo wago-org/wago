@@ -75,6 +75,9 @@ func (m *InstanceManager) activate(rt *Runtime) {
 }
 
 func (m *InstanceManager) caller(caller HostModule) (*Instance, error) {
+	if m == nil {
+		return nil, fmt.Errorf("wago: nil instance manager")
+	}
 	h, ok := resolveHostCaller(caller)
 	if !ok || !h.valid() || h.in == nil || h.in.rt != m.rt {
 		return nil, fmt.Errorf("wago: managed operation requires an active caller: %w", ErrPermissionDenied)
@@ -110,6 +113,9 @@ func (m *InstanceManager) CallerIdentity(caller HostModule) (InstanceIdentity, e
 // WatchCaller returns a channel signaled when caller's synchronous authority
 // expires. The cancel function must be called when the watcher is no longer used.
 func (m *InstanceManager) WatchCaller(caller HostModule) (<-chan struct{}, func(), error) {
+	if m == nil {
+		return nil, nil, fmt.Errorf("wago: nil instance manager")
+	}
 	h, ok := resolveHostCaller(caller)
 	if !ok || !h.valid() || h.in == nil || h.in.rt != m.rt {
 		return nil, nil, fmt.Errorf("wago: managed operation requires an active caller: %w", ErrPermissionDenied)
@@ -351,8 +357,14 @@ func validateVoidTableEntry(in *Instance, index uint32) error {
 // InvokeVoidTable invokes a validated () -> () table entry on this managed
 // instance. Calls on one instance must be serialized by the owning plugin.
 func (m *ManagedInstance) InvokeVoidTable(ctx context.Context, index uint32) error {
+	if m == nil {
+		return fmt.Errorf("wago: managed instance is closed")
+	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	m.mu.Lock()
 	in, manager := m.value, m.manager
@@ -364,7 +376,10 @@ func (m *ManagedInstance) InvokeVoidTable(ctx context.Context, index uint32) err
 		return fmt.Errorf("wago: managed instance invocation: %w", err)
 	}
 	defer in.endInvocation()
-	state := in.lockInvocation(0)
+	state, err := in.lockInvocationContext(ctx, 0)
+	if err != nil {
+		return err
+	}
 	defer state.unlockInvocation()
 	if err := validateVoidTableEntry(in, index); err != nil {
 		return err

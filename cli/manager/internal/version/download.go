@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/wago-org/wago/cli/internal/automation"
 	managerprogress "github.com/wago-org/wago/cli/manager/internal/progress"
 	"github.com/wago-org/wago/internal/actionartifact"
 	"github.com/wago-org/wago/internal/atomicfile"
@@ -263,6 +264,9 @@ func canaryArtifactReference(ref string) (tag, commit string, ok bool) {
 }
 
 func downloadCanaryArtifactContext(ctx context.Context, ref, asset, dest string, progress *managerprogress.Progress) error {
+	if err := automation.RequireOnline("canary artifact download"); err != nil {
+		return err
+	}
 	tag, commit, ok := canaryArtifactReference(ref)
 	if !ok {
 		return errors.New("version does not identify a canary workflow artifact")

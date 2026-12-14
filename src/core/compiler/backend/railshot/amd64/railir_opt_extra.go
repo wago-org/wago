@@ -1020,8 +1020,8 @@ func (f *irFunc) sinkBitmaskSelectChains() bool {
 			irPhiInput{pred: chainID, val: lastSel},
 		)
 		phiIdx := uint16(len(f.phis))
-		f.phis = append(f.phis, irPhiDesc{inStart: phiInStart, inCount: 2})
 		resPhiID := uint16(len(f.nodes))
+		f.phis = append(f.phis, irPhiDesc{valID: resPhiID, block: mergeID, inStart: phiInStart, inCount: 2})
 		f.nodes = append(f.nodes, irNode{op: irPhi, typ: mtI32, block: mergeID, arg0: phiIdx, physReg: regNone, homeSlot: -1})
 
 		f.blocks = append(f.blocks,

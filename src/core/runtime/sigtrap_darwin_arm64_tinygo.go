@@ -21,6 +21,7 @@ typedef struct {
 } wago_guard_region;
 
 static wago_guard_region *wago_regions;
+static const uintptr_t *wago_gc_regions;
 static struct sigaction wago_guard_action, wago_previous_segv, wago_previous_bus;
 
 // Restore the native entry frame recorded by enterNative and jump directly to
@@ -74,6 +75,23 @@ static void wago_guard_signal(int sig, siginfo_t *info, void *opaque) {
 		__darwin_arm_thread_state64_set_pc_fptr(*state, &wago_guard_exit);
 		return;
 	}
+	if (wago_gc_regions != NULL && owner != 0) {
+		uintptr_t cage_reg = state->__x[19];
+		for (int i = 0; i < 256; i++) {
+			uintptr_t cage = __atomic_load_n(&wago_gc_regions[i], __ATOMIC_ACQUIRE);
+			if (cage == 0 || address < cage || address - cage >= 65536 || cage_reg != cage) {
+				continue;
+			}
+			uint32_t *cell = *(uint32_t **)(owner - 104);
+			if (cell == NULL) {
+				break;
+			}
+			*cell = 16; // TrapNullReference
+			state->__x[9] = owner;
+			__darwin_arm_thread_state64_set_pc_fptr(*state, &wago_guard_exit);
+			return;
+		}
+	}
 	const struct sigaction *previous = sig == SIGBUS ? &wago_previous_bus : &wago_previous_segv;
 	if (previous->sa_flags & SA_SIGINFO) {
 		previous->sa_sigaction(sig, info, opaque);
@@ -93,7 +111,7 @@ static void wago_guard_signal(int sig, siginfo_t *info, void *opaque) {
 	}
 }
 
-static int wago_install_guard(void *regions) {
+static int wago_install_guard(void *regions, void *gc_regions) {
 	wago_guard_action.sa_sigaction = wago_guard_signal;
 	wago_guard_action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
 	sigfillset(&wago_guard_action.sa_mask);
@@ -106,6 +124,7 @@ static int wago_install_guard(void *regions) {
 		return EINVAL;
 	}
 	wago_regions = regions;
+	wago_gc_regions = gc_regions;
 	if (sigaction(SIGSEGV, &wago_guard_action, NULL)) {
 		return errno;
 	}
@@ -149,7 +168,7 @@ const (
 )
 
 func installDarwinSignalHandlers() error {
-	if errno := C.wago_install_guard(unsafe.Pointer(&guardRegions[0])); errno != 0 {
+	if errno := C.wago_install_guard(unsafe.Pointer(&guardRegions[0]), unsafe.Pointer(&gcGuardRegions[0])); errno != 0 {
 		return fmt.Errorf("install TinyGo Darwin guard handler: %w", syscall.Errno(errno))
 	}
 	return nil

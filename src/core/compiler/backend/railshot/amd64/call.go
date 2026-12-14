@@ -912,10 +912,15 @@ func (f *fn) emitTailDynamicImportJump(ft *wasm.CompType, b ImportBinding) {
 	f.a.JmpReg(R9)
 
 	f.a.PatchRel32(nested, f.a.Len())
-	// [trampoline, caller linmem, caller context, result0, result1, pad]. The
-	// 48-byte allocation preserves wrapper-entry stack alignment; after RET pops
-	// the trampoline, adding 40 reaches the original caller return address.
-	f.a.SubRsp(48)
+	// [trampoline, caller linmem, caller context, results..., pad]. Preserves
+	// wrapper-entry 16-byte stack alignment; after RET pops trampoline, adding
+	// frameBytes-8 reaches the original caller return address.
+	resSlots := len(ft.Results)
+	if resSlots < 2 {
+		resSlots = 2
+	}
+	frameBytes := int32((24 + resSlots*8 + 15) &^ 15)
+	f.a.SubRsp(frameBytes)
 	trampolineSite := f.a.LeaRipPlaceholder(RAX)
 	f.a.Store64(RSP, 0, RAX)
 	f.a.Store64(RSP, 8, RBX)
@@ -932,18 +937,24 @@ func (f *fn) emitTailDynamicImportJump(ft *wasm.CompType, b ImportBinding) {
 	f.copyInstanceContext(RBX, R10)
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()
-	if len(ft.Results) > 0 {
-		if isFloatValType(ft.Results[0]) {
-			f.a.FLoadDisp(0, RSP, 16, wasm.EqualValType(ft.Results[0], wasm.F64))
+	f.emitTailTrampolineLoadResults(ft, 16)
+	f.a.AddRsp(frameBytes - 8)
+	f.a.Ret()
+}
+
+func (f *fn) emitTailTrampolineLoadResults(ft *wasm.CompType, baseDisp int32) {
+	gpRegs := [...]Reg{RAX, RDX, RCX, R8, R9, R10, R11, RDI}
+	gp, fp := 0, 0
+	for i, typ := range ft.Results {
+		off := baseDisp + int32(i*8)
+		if mtOf(typ).isFloat() {
+			f.a.FLoadDisp(Reg(fp), RSP, off, mtOf(typ) == mtF64)
+			fp++
 		} else {
-			f.a.Load64(RAX, RSP, 16)
+			f.a.Load64(gpRegs[gp], RSP, off)
+			gp++
 		}
 	}
-	if len(ft.Results) > 1 {
-		f.a.Load64(RDX, RSP, 24)
-	}
-	f.a.AddRsp(40)
-	f.a.Ret()
 }
 
 func (f *fn) emitTailCrossDirectJump(ft *wasm.CompType, b ImportBinding) {
@@ -986,7 +997,12 @@ func (f *fn) emitTailCrossDirectJump(ft *wasm.CompType, b ImportBinding) {
 	f.a.JmpReg(RAX)
 
 	f.a.PatchRel32(nested, f.a.Len())
-	f.a.SubRsp(32)
+	resSlots := len(ft.Results)
+	if resSlots < 2 {
+		resSlots = 2
+	}
+	frameBytes := int32((16 + resSlots*8 + 15) &^ 15)
+	f.a.SubRsp(frameBytes)
 	trampolineSite := f.a.LeaRipPlaceholder(RAX)
 	f.a.Store64(RSP, 0, RAX)
 	f.a.Store64(RSP, 8, RBX)
@@ -1001,17 +1017,8 @@ func (f *fn) emitTailCrossDirectJump(ft *wasm.CompType, b ImportBinding) {
 	f.a.Load64(RBX, RSP, 0)
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()
-	if len(ft.Results) > 0 {
-		if isFloatValType(ft.Results[0]) {
-			f.a.FLoadDisp(0, RSP, 8, wasm.EqualValType(ft.Results[0], wasm.F64))
-		} else {
-			f.a.Load64(RAX, RSP, 8)
-		}
-	}
-	if len(ft.Results) > 1 {
-		f.a.Load64(RDX, RSP, 16)
-	}
-	f.a.AddRsp(24)
+	f.emitTailTrampolineLoadResults(ft, 8)
+	f.a.AddRsp(frameBytes - 8)
 	f.a.Ret()
 }
 
@@ -3520,16 +3527,48 @@ func (f *fn) emitTailHostWrapperJump(ft *wasm.CompType) {
 		f.a.Store64(RDI, int32(i*8), RAX)
 		srcSlot += mtOf(ft.Params[i]).stackSlots()
 	}
-	// GC-reference descriptor tails use the wrapper ABI: the current frame owns
-	// the result pointer at frResultsOff. Preserve that pointer before discarding
-	// the frame so the host thunk writes directly to the root or caller buffer.
-	f.a.Load64(RCX, RSP, frResultsOff)
 	f.a.MovReg64(RSI, RBX)
 	f.a.Load64(R11, RBX, -int32(offFuncRefDescPtr))
 	f.a.Load64(R11, R11, runtime.FuncRefContextOffset)
 	f.a.Load64(R11, R11, runtime.InstanceContextTailCodeOffset)
 	f.emitTailFrameRelease()
+
+	// Register-ABI callers have no frResultsOff slot; distinguish the root
+	// wrapper adapter (saved results pointer at [RSP+8]) from a nested
+	// register-ABI caller (needs a stack result buffer + return trampoline).
+	f.a.Load64(RAX, RSP, 0)
+	leaSite := f.a.LeaRipPlaceholder(RDX)
+	f.a.PatchRel32(leaSite, f.adapterReturnOff)
+	if f.policy.CompactNative {
+		f.adapterReturnReferenced = true
+	}
+	f.a.Cmp64(RAX, RDX)
+	nested := f.a.JccPlaceholder(condNE)
+	f.a.Load64(RCX, RSP, 8)
+	f.a.AddRsp(16)
 	f.a.JmpReg(R11)
+
+	f.a.PatchRel32(nested, f.a.Len())
+	resSlots := len(ft.Results)
+	if resSlots < 2 {
+		resSlots = 2
+	}
+	frameBytes := int32((16 + resSlots*8 + 15) &^ 15)
+	f.a.SubRsp(frameBytes)
+	trampolineSite := f.a.LeaRipPlaceholder(RAX)
+	f.a.Store64(RSP, 0, RAX)
+	f.a.Store64(RSP, 8, RBX)
+	f.a.LeaDisp(RCX, RSP, 16)
+	f.a.JmpReg(R11)
+
+	trampoline := f.a.Len()
+	f.a.PatchRel32(trampolineSite, trampoline)
+	f.a.Load64(RBX, RSP, 0)
+	f.refreshCachedMemoryBoundAfterExternalCall()
+	f.deriveModuleGlobals()
+	f.emitTailTrampolineLoadResults(ft, 8)
+	f.a.AddRsp(frameBytes - 8)
+	f.a.Ret()
 }
 
 // emitTailCrossWrapperJump transfers a register-ABI activation to a retained
@@ -3594,7 +3633,12 @@ func (f *fn) emitTailCrossWrapperJump(ft *wasm.CompType) {
 	f.a.JmpReg(RAX)
 
 	f.a.PatchRel32(nested, f.a.Len())
-	f.a.SubRsp(48)
+	resSlots := len(ft.Results)
+	if resSlots < 2 {
+		resSlots = 2
+	}
+	frameBytes := int32((24 + resSlots*8 + 15) &^ 15)
+	f.a.SubRsp(frameBytes)
 	trampolineSite := f.a.LeaRipPlaceholder(RAX)
 	f.a.Store64(RSP, 0, RAX)
 	f.a.Store64(RSP, 8, RBX)
@@ -3614,18 +3658,8 @@ func (f *fn) emitTailCrossWrapperJump(ft *wasm.CompType) {
 	f.copyInstanceContext(RBX, R10)
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()
-	if len(ft.Results) > 0 {
-		if mtOf(ft.Results[0]).isFloat() {
-			f.a.Load64(RAX, RSP, 16)
-			f.a.MovGprToXmm(0, RAX, true)
-		} else {
-			f.a.Load64(RAX, RSP, 16)
-		}
-	}
-	if len(ft.Results) > 1 {
-		f.a.Load64(RDX, RSP, 24)
-	}
-	f.a.AddRsp(40)
+	f.emitTailTrampolineLoadResults(ft, 16)
+	f.a.AddRsp(frameBytes - 8)
 	f.a.Ret()
 }
 

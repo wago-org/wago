@@ -457,7 +457,7 @@ func (commandEnvironment) runnerExitCode(err error) (int, bool) {
 	// cmd.Run returns a direct ExitError only after the runtime starts. Refresh
 	// failures may wrap a Go-tool ExitError and must retain their diagnostic.
 	if exitErr, ok := err.(*exec.ExitError); ok {
-		return exitErr.ExitCode(), true
+		return exitCodeFromExitError(exitErr), true
 	}
 	return 0, false
 }

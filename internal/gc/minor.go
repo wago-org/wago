@@ -214,6 +214,7 @@ func (s *Store) minorGC() {
 				next = adaptiveMaxNurseryBlocks
 			}
 			s.cfg.NurseryBlocks = next
+			s.ensureNativeMuLocked()
 			s.nurseryAdapted.Store(true)
 			if s.nurserySlabChunks > 0 && s.nurserySlabChunks < uint32(next) {
 				s.nurseryWantGrow = true

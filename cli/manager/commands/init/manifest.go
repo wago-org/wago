@@ -25,11 +25,13 @@ var (
 )
 
 func pluginManifest(values answers, existing map[string]any) (map[string]any, int, error) {
-	values.name = strings.TrimSpace(defaultValue(values.name, inferDefaults(existing).name))
+	defaults := inferDefaults(existing)
+	existingPackage, _ := existing["package"].(map[string]any)
+	values.name = strings.TrimSpace(defaultValue(values.name, defaults.name))
 	if values.name == "" || len(values.name) > 100 {
 		return nil, 0, fmt.Errorf("name must contain 1 to 100 characters")
 	}
-	values.description = strings.TrimSpace(values.description)
+	values.description = strings.TrimSpace(defaultValue(values.description, defaults.description))
 	if values.description == "" || len(values.description) > 500 {
 		return nil, 0, fmt.Errorf("description must contain 1 to 500 characters")
 	}
@@ -38,29 +40,28 @@ func pluginManifest(values answers, existing map[string]any) (map[string]any, in
 		return nil, 0, err
 	}
 	fields := map[string]any{"plugins": plugins}
-	values.module = strings.TrimSpace(values.module)
+	values.module = strings.TrimSpace(defaultValue(values.module, defaults.module))
 	if !validModule(values.module) {
 		return nil, 0, fmt.Errorf("plugin packages need a valid --module such as github.com/acme/wago-plugin")
 	}
-	values.version = strings.TrimSpace(defaultValue(values.version, "0.0.0"))
+	values.version = strings.TrimSpace(defaultValue(values.version, defaultValue(defaults.version, "0.0.0")))
 	if _, err := semver.Parse(values.version); err != nil {
 		return nil, 0, fmt.Errorf("version %q is not semantic", values.version)
 	}
-	values.license = strings.TrimSpace(values.license)
+	values.license = strings.TrimSpace(defaultValue(values.license, defaults.license))
 	if values.license == "" {
 		return nil, 0, fmt.Errorf("plugin packages need an SPDX license")
 	}
-	values.repository = strings.TrimSpace(defaultValue(values.repository, repositoryForModule(values.module)))
+	values.repository = strings.TrimSpace(defaultValue(values.repository, defaultValue(manifestString(existingPackage, "repository", ""), repositoryForModule(values.module))))
 	if !validHTTPSURL(values.repository) {
 		return nil, 0, fmt.Errorf("plugin packages need a public HTTPS repository")
 	}
-	stability := strings.ToLower(strings.TrimSpace(defaultValue(values.stability, "experimental")))
+	stability := strings.ToLower(strings.TrimSpace(defaultValue(values.stability, defaultValue(defaults.stability, "experimental"))))
 	if stability != "experimental" && stability != "stable" && stability != "deprecated" {
 		return nil, 0, fmt.Errorf("stability must be experimental, stable, or deprecated")
 	}
 	// Retain metadata that setup does not replace, including compatibility
 	// constraints and subpackages that the wizard does not expose.
-	existingPackage, _ := existing["package"].(map[string]any)
 	pkg := make(map[string]any, len(existingPackage))
 	for key, value := range existingPackage {
 		pkg[key] = value
@@ -89,7 +90,7 @@ func pluginManifest(values answers, existing map[string]any) (map[string]any, in
 		}
 		pkg["tags"] = tags
 	}
-	if author := strings.TrimSpace(values.author); author != "" {
+	if author := strings.TrimSpace(defaultValue(values.author, defaults.author)); author != "" {
 		// Accepting the inferred first author must not discard contact details
 		// or additional authors. A different name explicitly replaces the list.
 		if author != firstAuthor(pkg["authors"]) {

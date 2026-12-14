@@ -70,11 +70,10 @@ func (in *Instance) NewExternRef(value any) (ExternRef, error) {
 	if in == nil {
 		return ExternRef{}, fmt.Errorf("wago: nil instance")
 	}
-	if in.hasLazyBacking() {
-		if err := in.ensureMaterialized(); err != nil {
-			return ExternRef{}, err
-		}
+	if err := in.beginInvocation(); err != nil {
+		return ExternRef{}, err
 	}
+	defer in.endInvocation()
 	store, err := in.referenceStoreForBoundary()
 	if err != nil {
 		return ExternRef{}, err
@@ -93,13 +92,19 @@ func (in *Instance) ExternRefValue(ref ExternRef) (any, bool) {
 	if ref.IsNull() {
 		return nil, true
 	}
-	if in != nil && in.hasLazyBacking() {
-		_ = in.ensureMaterialized()
-	}
-	if in == nil || in.refStore == nil || in.rt != nil && in.rt.isClosed() {
+	if in == nil || in.rt != nil && in.rt.isClosed() {
 		return nil, false
 	}
-	return in.refStore.resolveExternref(ref.token)
+	in.lifeMu.Lock()
+	store := in.refStore
+	in.lifeMu.Unlock()
+	if store == nil && in.rt != nil {
+		store = in.rt.references()
+	}
+	if store == nil {
+		return nil, false
+	}
+	return store.resolveExternref(ref.token)
 }
 
 // ReleaseExternRef releases an externref from this instance's compatible store.
@@ -108,13 +113,19 @@ func (in *Instance) ReleaseExternRef(ref ExternRef) bool {
 	if ref.IsNull() {
 		return true
 	}
-	if in != nil && in.hasLazyBacking() {
-		_ = in.ensureMaterialized()
-	}
-	if in == nil || in.refStore == nil || in.rt != nil && in.rt.isClosed() {
+	if in == nil || in.rt != nil && in.rt.isClosed() {
 		return false
 	}
-	return in.refStore.releaseExternref(ref.token)
+	in.lifeMu.Lock()
+	store := in.refStore
+	in.lifeMu.Unlock()
+	if store == nil && in.rt != nil {
+		store = in.rt.references()
+	}
+	if store == nil {
+		return false
+	}
+	return store.releaseExternref(ref.token)
 }
 
 func (in *Instance) validExternrefToken(token uint64) bool {

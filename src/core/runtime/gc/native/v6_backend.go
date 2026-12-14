@@ -95,6 +95,7 @@ func newV6Collector(config Config, types []TypeDesc) (*Collector, error) {
 	}
 	st, err := eng.NewStore(v6cfg)
 	if err != nil {
+		wruntime.UnregisterGCGuardCage(eng.Cage.Base())
 		_ = eng.Close()
 		return nil, err
 	}
@@ -504,16 +505,16 @@ func (c *Collector) v6StructGet(ref Ref, fieldIndex int) (Value, error) {
 }
 
 func (c *Collector) v6StructSet(ref Ref, fieldIndex int, v Value) error {
+	if !c.v6.store.IsNativeHeld() {
+		c.v6.store.EnterRunning()
+		defer c.v6.store.LeaveRunning()
+	}
 	d, v6Desc, addr, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return err
 	}
 	if d.Kind != KindStruct || fieldIndex < 0 || fieldIndex >= len(d.Fields) {
 		return errors.New("gc: invalid struct field")
-	}
-	if !c.v6.store.IsNativeHeld() {
-		c.v6.store.EnterRunning()
-		defer c.v6.store.LeaveRunning()
 	}
 	return c.v6WriteField(addr, d.Fields[fieldIndex], v6Desc.Fields[fieldIndex].Offset, v)
 }
@@ -668,6 +669,10 @@ func (c *Collector) v6ArrayGet(ref Ref, index uint32) (Value, error) {
 }
 
 func (c *Collector) v6ArraySet(ref Ref, index uint32, v Value) error {
+	if !c.v6.store.IsNativeHeld() {
+		c.v6.store.EnterRunning()
+		defer c.v6.store.LeaveRunning()
+	}
 	d, v6Desc, addr, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return err
@@ -679,14 +684,14 @@ func (c *Collector) v6ArraySet(ref Ref, index uint32, v Value) error {
 	if index >= length {
 		return errors.New("gc: index out of range")
 	}
-	if !c.v6.store.IsNativeHeld() {
-		c.v6.store.EnterRunning()
-		defer c.v6.store.LeaveRunning()
-	}
 	return c.v6WriteElem(addr, d.Elem, v6Desc.ElemSize, index, v)
 }
 
 func (c *Collector) v6ArrayFill(ref Ref, start uint32, v Value, length uint32) error {
+	if !c.v6.store.IsNativeHeld() {
+		c.v6.store.EnterRunning()
+		defer c.v6.store.LeaveRunning()
+	}
 	d, v6Desc, addr, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return err
@@ -701,10 +706,6 @@ func (c *Collector) v6ArrayFill(ref Ref, start uint32, v Value, length uint32) e
 	if length == 0 {
 		return nil
 	}
-	if !c.v6.store.IsNativeHeld() {
-		c.v6.store.EnterRunning()
-		defer c.v6.store.LeaveRunning()
-	}
 	if isCollectorRefKind(d.Elem) {
 		if v.Ref.IsNull() && d.Elem == StorageRef {
 			return errors.New("gc: cannot store null in non-null ref slot")
@@ -718,6 +719,10 @@ func (c *Collector) v6ArrayFill(ref Ref, start uint32, v Value, length uint32) e
 }
 
 func (c *Collector) v6ArrayCopy(dst Ref, dstStart uint32, src Ref, srcStart uint32, length uint32) error {
+	if !c.v6.store.IsNativeHeld() {
+		c.v6.store.EnterRunning()
+		defer c.v6.store.LeaveRunning()
+	}
 	dstD, dstV6, dstAddr, err := c.v6LookupDesc(dst)
 	if err != nil {
 		return err
@@ -737,10 +742,6 @@ func (c *Collector) v6ArrayCopy(dst Ref, dstStart uint32, src Ref, srcStart uint
 	if length == 0 {
 		return nil
 	}
-	if !c.v6.store.IsNativeHeld() {
-		c.v6.store.EnterRunning()
-		defer c.v6.store.LeaveRunning()
-	}
 	if isCollectorRefKind(dstD.Elem) && isCollectorRefKind(srcD.Elem) {
 		return c.v6.store.ArrayCopyRef(v6types.WasmRef(dst), dstStart, v6types.WasmRef(src), srcStart, length)
 	}
@@ -755,6 +756,10 @@ func (c *Collector) v6ArrayCopy(dst Ref, dstStart uint32, src Ref, srcStart uint
 }
 
 func (c *Collector) v6ArrayInitData(dst Ref, dstStart uint32, data []byte, srcStart uint32, length uint32) error {
+	if !c.v6.store.IsNativeHeld() {
+		c.v6.store.EnterRunning()
+		defer c.v6.store.LeaveRunning()
+	}
 	d, v6Desc, addr, err := c.v6LookupDesc(dst)
 	if err != nil {
 		return err
@@ -780,6 +785,10 @@ func (c *Collector) v6ArrayInitData(dst Ref, dstStart uint32, data []byte, srcSt
 }
 
 func (c *Collector) v6ArrayInitWords(dst Ref, dstStart uint32, words []uint64) error {
+	if !c.v6.store.IsNativeHeld() {
+		c.v6.store.EnterRunning()
+		defer c.v6.store.LeaveRunning()
+	}
 	d, v6Desc, addr, err := c.v6LookupDesc(dst)
 	if err != nil {
 		return err
@@ -790,10 +799,6 @@ func (c *Collector) v6ArrayInitWords(dst Ref, dstStart uint32, words []uint64) e
 	arrLen := *(*uint32)(cage.Ptr(addr + v6types.ArrayLengthOffset))
 	if uint64(dstStart)+uint64(len(words)) > uint64(arrLen) {
 		return errors.New("gc: index out of range")
-	}
-	if !c.v6.store.IsNativeHeld() {
-		c.v6.store.EnterRunning()
-		defer c.v6.store.LeaveRunning()
 	}
 	for i, w := range words {
 		var v Value
@@ -848,16 +853,22 @@ func (c *Collector) v6NewArrayDataWithRoots(typeID TypeID, length uint32, data [
 	if end > uint64(len(data)) {
 		return Null(), errors.New("gc: data source out of range")
 	}
-	r, err := c.v6NewArray(typeID, length, nil, nil, false, roots)
-	if err != nil {
-		return Null(), err
+	v6ID := c.v6.typeMap[typeID]
+	prevR, prevT, held := c.v6BeginRoots(roots, nil)
+	outRef, allocErr := c.v6.store.AllocArray(v6ID, length)
+	if allocErr == nil {
+		c.v6.allocCount++
+		if byteLen > 0 {
+			addr := c.v6.engine.Cage.RefToAddr(outRef)
+			dst := unsafe.Slice((*byte)(cage.Ptr(addr+v6types.ArrayPayloadOffset)), int(byteLen))
+			copy(dst, data[uint64(source):end])
+		}
 	}
-	if byteLen > 0 {
-		addr := c.v6.engine.Cage.RefToAddr(v6types.WasmRef(r))
-		dst := unsafe.Slice((*byte)(cage.Ptr(addr+v6types.ArrayPayloadOffset)), int(byteLen))
-		copy(dst, data[uint64(source):end])
+	c.v6EndRoots(prevR, prevT, held)
+	if allocErr != nil {
+		return Null(), allocErr
 	}
-	return r, nil
+	return Ref(outRef), nil
 }
 
 func (c *Collector) v6NewStructWords(typeID TypeID, words []uint64, roots RootSet) (Ref, error) {

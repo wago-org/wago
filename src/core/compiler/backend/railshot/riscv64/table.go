@@ -2820,7 +2820,8 @@ func (f *integerEmitter) ownedIndirectTargetAtKeys(keys []uint64, tableIndex uin
 	} else {
 		f.a.Ld(enc.X6, enc.X25, -abi.TableDirPtrOffset)
 		f.trap(trapIndirectBounds, f.a.BranchLong(enc.EQ, enc.X6, enc.Zero))
-		f.a.Ld(enc.X6, enc.X6, int32(tableIndex*8))
+		base, off := f.addressAt(enc.X6, int32(tableIndex*8), enc.Scratch1)
+		f.a.Ld(enc.X6, base, off)
 	}
 	f.trap(trapIndirectBounds, f.a.BranchLong(enc.EQ, enc.X6, enc.Zero))
 	f.a.Lwu(enc.X7, enc.X6, 0)
@@ -2881,7 +2882,8 @@ func (f *integerEmitter) privateTableDescriptor(dst enc.Reg, index uint32) {
 	}
 	f.a.Ld(dst, enc.X25, -abi.TableDirPtrOffset)
 	f.trap(trapTableBounds, f.a.BranchLong(enc.EQ, dst, enc.Zero))
-	f.a.Ld(dst, dst, int32(index*8))
+	base, off := f.addressAt(dst, int32(index*8), enc.Scratch1)
+	f.a.Ld(dst, base, off)
 	f.trap(trapTableBounds, f.a.BranchLong(enc.EQ, dst, enc.Zero))
 }
 

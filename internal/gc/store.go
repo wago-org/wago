@@ -59,7 +59,7 @@ type Store struct {
 	// Host handle tables (Section 3.5). externTab is lazily allocated on first
 	// NewExternVal so cold-start Store RSS stays minimal (~3 KiB/Store).
 	RootTable roots.WasmRootTable
-	externTab *roots.ExternValTable
+	externTab atomic.Pointer[roots.ExternValTable]
 
 	// Registered root sources (globals, tables, segments, active Wasm stacks).
 	globalRoots  []*types.WasmRef // mutable ref globals
@@ -176,10 +176,12 @@ func newStore(e *Engine, id uint32, cfg Config) *Store {
 }
 
 func (s *Store) ensureExternTab() *roots.ExternValTable {
-	if s.externTab == nil {
-		s.externTab = &roots.ExternValTable{}
+	if tab := s.externTab.Load(); tab != nil {
+		return tab
 	}
-	return s.externTab
+	tab := &roots.ExternValTable{}
+	s.externTab.Store(tab)
+	return tab
 }
 
 func (s *Store) ensureSATBQueue() *satbQueue {
@@ -373,12 +375,18 @@ func (s *Store) LeaveRunning() {
 // blocked inside a Go host import (Section 3.7).
 func (s *Store) ParkForHostCall() {
 	s.state = StateParked
-	s.mu.Unlock()
+	if !s.nativeFastUnlocked {
+		s.mu.Unlock()
+	}
 }
 
 // UnparkFromHostCall re-acquires Store.mu after a Go host import returns,
 // waits if a handshake is in progress, and transitions back to StateRunning.
 func (s *Store) UnparkFromHostCall() {
+	if s.nativeFastUnlocked {
+		s.state = StateRunning
+		return
+	}
 	s.mu.Lock()
 	for s.handshakeActive {
 		s.handshakeCond.Wait()
@@ -393,6 +401,7 @@ func (s *Store) CheckSafepoint() {
 	if atomic.LoadUint32(&s.Ctx.Poll) == 0 {
 		return
 	}
+	s.ensureNativeMuLocked()
 	// Release s.mu and yield briefly so a concurrent DREDGE worker completing
 	// a microsecond-scale handshake avoids an OS condvar park/unpark round-trip.
 	s.state = StateParked
@@ -520,10 +529,11 @@ func (s *Store) NewExternVal(val any) types.WasmRef {
 
 // GetExternVal retrieves the Go value for an ExternVal WasmRef.
 func (s *Store) GetExternVal(ref types.WasmRef) (any, bool) {
-	if s.externTab == nil {
+	tab := s.externTab.Load()
+	if tab == nil {
 		return nil, false
 	}
-	return s.externTab.Get(ref)
+	return tab.Get(ref)
 }
 
 // --- SATB Helpers ---
@@ -739,7 +749,10 @@ func (s *Store) AllocArray(typeID types.TypeID, length uint32) (types.WasmRef, e
 	if desc == nil || !desc.IsArray() {
 		return types.NullRef, cage.ErrInvalidSize
 	}
-	size := desc.ObjectSize(length)
+	size, ok := desc.ObjectSizeChecked(length)
+	if !ok {
+		return types.NullRef, cage.ErrInvalidSize
+	}
 	return s.allocObject(desc, size, length, false)
 }
 
@@ -751,7 +764,10 @@ func (s *Store) AllocPretenuredArray(typeID types.TypeID, length uint32) (types.
 	if desc == nil || !desc.IsArray() {
 		return types.NullRef, cage.ErrInvalidSize
 	}
-	size := desc.ObjectSize(length)
+	size, ok := desc.ObjectSizeChecked(length)
+	if !ok {
+		return types.NullRef, cage.ErrInvalidSize
+	}
 	return s.allocObject(desc, size, length, true)
 }
 
@@ -1141,12 +1157,23 @@ func (s *Store) TableGrowRef(tableSlot *types.WasmRef, typeID types.TypeID, delt
 		return int32(oldLen), nil
 	}
 	newLen := uint32(newLen64)
+	var initHandle roots.RootHandle
+	initRooted := types.IsHeapRef(initVal)
+	if initRooted {
+		initHandle = s.PushRoot(initVal)
+		defer s.PopRoot(initHandle)
+	}
 	newRef, err := s.AllocPretenuredArray(typeID, newLen)
 	if err != nil {
 		return -1, err
 	}
-	// Re-read oldRef from *tableSlot in case AllocPretenuredArray triggered GC.
+	// Re-read oldRef and initVal in case AllocPretenuredArray triggered GC.
 	oldRef = *tableSlot
+	if initRooted {
+		if updated, ok := s.RootTable.Get(initHandle); ok {
+			initVal = updated
+		}
+	}
 	if oldLen > 0 && types.IsHeapRef(oldRef) {
 		if err := s.ArrayCopyRef(newRef, 0, oldRef, 0, oldLen); err != nil {
 			return -1, err

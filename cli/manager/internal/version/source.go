@@ -96,7 +96,7 @@ func buildRunnerFromSourceContext(ctx context.Context, ref string, profile wagop
 			args = append(args, "-tags", tags)
 		}
 		args = append(args, "-o", tempRunner, "./cli/wago")
-		output, buildErr := runSourceCommand(ctx, source, nil, "tinygo", args...)
+		output, buildErr := runSourceCommand(ctx, source, sourceCommandEnv(), "tinygo", args...)
 		if buildErr != nil && ctx.Err() == nil {
 			// Read the ceiling from TinyGo so newer releases work without Wago changes.
 			if match := tinyGoVersionRange.FindSubmatch(output); match != nil && goversion.Compare(string(match[2]), "go"+string(match[1])) > 0 {
@@ -104,7 +104,7 @@ func buildRunnerFromSourceContext(ctx context.Context, ref string, profile wagop
 				if progress != nil {
 					progress.Begin("retrying TinyGo build with " + toolchain)
 				}
-				env := append(os.Environ(), "GOTOOLCHAIN="+toolchain)
+				env := sourceCommandEnv("GOTOOLCHAIN=" + toolchain)
 				output, buildErr = runSourceCommand(ctx, source, env, "tinygo", args...)
 				if buildErr != nil {
 					buildErr = fmt.Errorf("retry with %s: %w", toolchain, buildErr)
@@ -129,7 +129,7 @@ func buildRunnerFromSourceContext(ctx context.Context, ref string, profile wagop
 		args = append(args, "-tags", tags)
 	}
 	args = append(args, "-o", tempRunner, "./cli/wago")
-	output, err := runSourceCommand(ctx, source, append(os.Environ(), "CGO_ENABLED=0"), "go", args...)
+	output, err := runSourceCommand(ctx, source, sourceCommandEnv("CGO_ENABLED=0"), "go", args...)
 	if err != nil {
 		if progress != nil {
 			progress.Fail("source build failed")
@@ -167,7 +167,7 @@ func buildManagerFromSourceContext(ctx context.Context, ref, dest string, progre
 		"-ldflags", "-s -w -X main.version=" + stamp,
 		"-o", tempManager, "./cli/wago",
 	}
-	output, err := runSourceCommand(ctx, source, append(os.Environ(), "CGO_ENABLED=0"), "go", args...)
+	output, err := runSourceCommand(ctx, source, sourceCommandEnv("CGO_ENABLED=0"), "go", args...)
 	if err != nil {
 		if progress != nil {
 			progress.Fail("manager source build failed")
@@ -178,6 +178,29 @@ func buildManagerFromSourceContext(ctx context.Context, ref, dest string, progre
 		return commandFailure("go build", err, output)
 	}
 	return finishSourceBuild(tempManager, dest, progress, "built Wago with Go")
+}
+
+func sourceCommandEnv(overrides ...string) []string {
+	all := make([]string, 0, len(overrides)+1)
+	all = append(all, "GOWORK=off")
+	all = append(all, overrides...)
+	drop := make(map[string]struct{}, len(all))
+	for _, entry := range all {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			drop[key] = struct{}{}
+		}
+	}
+	base := os.Environ()
+	env := make([]string, 0, len(base)+len(all))
+	for _, entry := range base {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			if _, skip := drop[key]; skip {
+				continue
+			}
+		}
+		env = append(env, entry)
+	}
+	return append(env, all...)
 }
 
 func checkoutWagoSourceContext(ctx context.Context, ref string, progress *managerprogress.Progress) (temp, source, stamp string, err error) {

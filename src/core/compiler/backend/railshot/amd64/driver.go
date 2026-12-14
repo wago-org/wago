@@ -361,8 +361,18 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 			}
 		}
 		if buildfeatures.SIMD != 0 && f.localType[x] == mtV128 {
-			next, _ := r.Peek()
-			if f.forwardV128Local(int(x), next == 0xfd) {
+			immediateSIMD := false
+			if next, ok := r.Peek(); ok && next == 0xfd {
+				probe := *r
+				_, _ = probe.Byte()
+				if sub, err := probe.U32(); err == nil {
+					// Exclude v128 producers (loads, const, splat, load_lane, load_zero)
+					// that push a new v128 without consuming the forwarded top-of-stack.
+					isProducer := sub <= 10 || sub == 12 || (sub >= 15 && sub <= 20) || (sub >= 84 && sub <= 87) || sub == 92 || sub == 93
+					immediateSIMD = !isProducer
+				}
+			}
+			if f.forwardV128Local(int(x), immediateSIMD) {
 				break
 			}
 		}

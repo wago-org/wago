@@ -9,6 +9,7 @@
 package exports
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -48,7 +49,7 @@ func Command() *command.Cmd {
 
 func run(c *command.Ctx) {
 	rt, mod := runtimemodule.Compile(c.One("<file>"))
-	defer rt.Close()
+	defer func() { _ = rt.CloseContext(context.Background()) }()
 	defer mod.Close()
 	reports := BuildReport(mod.Metadata())
 	if automation.JSON() {

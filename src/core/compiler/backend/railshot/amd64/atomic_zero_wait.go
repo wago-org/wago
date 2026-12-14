@@ -17,6 +17,7 @@ func (f *fn) atomicZeroWait(d railshared.Atomic) error {
 	f.materializePendingLoads()
 	f.invalidateStoreForward()
 	f.dropValue() // proven literal zero timeout
+	f.prepareAtomicOperands(2)
 	expected, owned := f.materializeRead(f.popValue())
 	f.pinned = f.pinned.add(expected)
 	// Preserve alignment-before-bounds traps, including offsets that cross u32.

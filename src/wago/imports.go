@@ -60,6 +60,9 @@ func (im *Imports) Lookup(module, name string) (any, bool) {
 	}
 	im.mu.Lock()
 	defer im.mu.Unlock()
+	if im.bindings == nil {
+		im.bindings = make(resolvedImports)
+	}
 	key := importBindingMapKey(module, name)
 	value, ok := im.bindings[key]
 	return value, ok
@@ -71,6 +74,9 @@ func (im *Imports) add(module, name string, value any) bool {
 	if im.sealed {
 		im.record(fmt.Errorf("wago: import %q.%q: collection is sealed", module, name))
 		return false
+	}
+	if im.bindings == nil {
+		im.bindings = make(resolvedImports)
 	}
 	key := importBindingMapKey(module, name)
 	if _, ok := im.bindings[key]; ok {
@@ -152,6 +158,8 @@ func (im *Imports) snapshot() (resolvedImports, error) {
 			if event, ok := imp.fn.(I32HostEvent); ok {
 				if event == nil {
 					im.record(fmt.Errorf("wago: import %q.%q: deferred host callback is nil", imp.module, imp.name))
+				} else if len(imp.params) != 1 || imp.params[0] != ValI32 || len(imp.results) != 0 {
+					im.record(fmt.Errorf("wago: import %q.%q: declared signature %v -> %v does not match I32Event signature [i32] -> []", imp.module, imp.name, imp.params, imp.results))
 				}
 				continue
 			}

@@ -108,6 +108,33 @@ next:
 	DECQ	R11
 	JNZ	scan
 
+	// Check v6 WasmGC 64 KiB null guard page: [cageBase, cageBase + 65536).
+	// Require saved R12 (gcCageBaseReg, mcontext64.ss.r12 = +112) == cageBase
+	// and active linMem in saved RBX (+24).
+	LEAQ	·gcGuardRegions(SB), R10
+	MOVQ	$256, R11
+gcscan:
+	MOVQ	0(R10), R9
+	TESTQ	R9, R9
+	JZ	gcnext
+	MOVQ	R8, AX
+	SUBQ	R9, AX
+	CMPQ	AX, $65536
+	JAE	gcnext
+	MOVQ	48(R14), R15            // ucontext.uc_mcontext
+	MOVQ	112(R15), AX            // saved R12 (gcCageBaseReg)
+	CMPQ	AX, R9
+	JNE	gcnext
+	MOVQ	24(R15), AX             // saved RBX (primary linMem)
+	TESTQ	AX, AX
+	JZ	chain
+	MOVL	$16, CX                 // TrapNullReference
+	JMP	settrap
+gcnext:
+	ADDQ	$8, R10
+	DECQ	R11
+	JNZ	gcscan
+
 chain:
 	MOVQ	R12, DI
 	MOVQ	R13, SI

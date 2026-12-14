@@ -90,6 +90,9 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 		if err != nil {
 			return err
 		}
+		if op != 0x21 {
+			f.v6PendingArrLen = 0
+		}
 		f.branchHintUnlikely = false
 		if op == 0x0d {
 			off := f.branchHintLocalDecl + uint32(r.Offset()-1)
@@ -378,8 +381,12 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 				f.v6ArrLenLocal[written] = 0
 			}
 			f.v6PendingArrLen = 0
-			if top := f.s.back(); top != nil && top.elemKind() == ekValue && top.st.kind == stConst && int32(top.st.cval) >= 0 {
-				f.v6NonNegMask |= 1 << uint(written)
+			if len(f.ctrl) == 1 {
+				if top := f.s.back(); top != nil && top.elemKind() == ekValue && top.st.kind == stConst && int32(top.st.cval) >= 0 {
+					f.v6NonNegMask |= 1 << uint(written)
+				} else {
+					f.v6NonNegMask &^= 1 << uint(written)
+				}
 			} else {
 				f.v6NonNegMask &^= 1 << uint(written)
 			}

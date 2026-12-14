@@ -2352,6 +2352,7 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 	candLocal := -1
 	candLocal2 := -1
 	seenBranch := false
+	seenArrayAccess := false
 	hasNestedLoop := false
 	innerOtherArray := false
 	uncondAccess := false
@@ -2364,7 +2365,7 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 		}
 		switch op {
 		case 0x02, 0x03, 0x04: // block, loop, if
-			if _, err := scan.I64(); err != nil {
+			if f.classifier.SkipImmediate(&scan, op) != nil {
 				return
 			}
 			if op == 0x03 {
@@ -2395,7 +2396,7 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 					return
 				}
 			}
-			if !seenBranch && depth == 0 && op == 0x0d && lbl == 1 && !bceOK &&
+			if !seenBranch && !seenArrayAccess && depth == 0 && op == 0x0d && lbl == 1 && !bceOK &&
 				len(f.ctrl) > 0 && f.ctrl[len(f.ctrl)-1].kind == cfBlock {
 				// Top-exiting counted loop: block { loop { br_if 1 (idx >= bound); ...; idx += 1; br 0 } }
 				cmpOp := byte(bw3 >> 24)
@@ -2495,6 +2496,7 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 				if err != nil {
 					return
 				}
+				seenArrayAccess = true
 				if bceIncCount > 0 {
 					bceOK = false // array access after idx += 1 could read idx == bound!
 				}
@@ -2559,10 +2561,22 @@ func (f *fn) tryHoistV6LoopArray(r *wasm.Reader) {
 			pushBW(op, sub)
 		default:
 			if op >= 0x45 && op <= 0xc4 {
-				// numeric op, no immediates
+				// numeric op, no immediates; trapping div/rem/trunc can trap before later accesses
+				if (op >= 0x6d && op <= 0x70) || (op >= 0x7f && op <= 0x82) || (op >= 0xa8 && op <= 0xaf) {
+					seenBranch = true
+				}
 				pushBW(op, 0)
-			} else if op == 0x00 || op == 0x01 || op == 0x1a || op == 0x1b {
-				// nop/unreachable/drop/select
+			} else if op == 0x01 {
+				// nop
+				pushBW(op, 0)
+			} else if op == 0x00 {
+				// unreachable
+				seenBranch = true
+				prevLocalGet = -1
+				pushBW(op, 0)
+			} else if op == 0x1a || op == 0x1b {
+				// drop/select alter stack positions, invalidating prevLocalGet
+				prevLocalGet = -1
 				pushBW(op, 0)
 			} else {
 				return
@@ -2817,7 +2831,7 @@ func (f *fn) v6LoopHasWasmCall(r *wasm.Reader) bool {
 		}
 		switch op {
 		case 0x02, 0x03, 0x04:
-			if _, err := scan.I64(); err != nil {
+			if f.classifier.SkipImmediate(&scan, op) != nil {
 				return true
 			}
 			depth++
@@ -2867,7 +2881,7 @@ func (f *fn) tryHoistV6LoopAlloc(r *wasm.Reader) {
 		}
 		switch op {
 		case 0x02, 0x03, 0x04: // block, loop, if
-			if _, err := scan.I64(); err != nil {
+			if f.classifier.SkipImmediate(&scan, op) != nil {
 				return
 			}
 			depth++

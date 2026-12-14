@@ -265,6 +265,52 @@ func TestPruneKeepsInstalledAndCurrentCaches(t *testing.T) {
 	}
 }
 
+func TestPruneKeepsLocalBuildCacheForInstalledVersions(t *testing.T) {
+	root := t.TempDir()
+	prev, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(prev) })
+
+	dirs := wagopaths.Dirs{
+		Cache:    filepath.Join(root, "cache", "v2.0.0"),
+		Versions: filepath.Join(root, "versions"),
+		Version:  "v2.0.0",
+	}
+	if err := os.MkdirAll(filepath.Join(dirs.Versions, "v1.0.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	for _, name := range []string{"v2.0.0", "v1.0.0", "v0.9.0"} {
+		dir := filepath.Join(LocalBuildDir(), name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(dir, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := Prune(dirs, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Removed != 1 {
+		t.Fatalf("removed = %d, want 1", result.Removed)
+	}
+	for _, keep := range []string{"v2.0.0", "v1.0.0"} {
+		if _, err := os.Stat(filepath.Join(LocalBuildDir(), keep)); err != nil {
+			t.Fatalf("local build cache for %s was pruned: %v", keep, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(LocalBuildDir(), "v0.9.0")); !os.IsNotExist(err) {
+		t.Fatalf("unused local build cache still exists: %v", err)
+	}
+}
+
 func TestFormatBytes(t *testing.T) {
 	for value, want := range map[int64]string{0: "0 B", 1024: "1.0 KiB", 1024 * 1024: "1.0 MiB"} {
 		if got := FormatBytes(value); got != want {

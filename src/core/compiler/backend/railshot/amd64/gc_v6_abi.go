@@ -245,10 +245,23 @@ func (f *fn) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 	}
 	mt := v6ValMachineType(vt)
 
+	valNode := f.s.back()
+	objNode := f.s.prev(f.s.baseOfValentBlock(valNode))
+	if objNode.isDeferred() {
+		f.materialize(objNode)
+	}
+	if valNode.isDeferred() {
+		if mt.isFloat() {
+			f.materializeF(valNode)
+		} else {
+			f.materialize(valNode)
+		}
+	}
 	valElem := f.popValue()
 	objElem := f.popValue()
 	if mt.isFloat() {
 		fval := f.materializeF(valElem)
+		f.fpinned = f.fpinned.add(fval)
 		ref := f.materialize(objElem)
 		f.a.MovRegReg32(ref, ref)
 		if !f.guardMode {
@@ -260,6 +273,7 @@ func (f *fn) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 		f.release(ref)
 		f.a.FStoreDisp(addr, 0, fval, mt == mtF64)
 		f.release(addr)
+		f.fpinned = f.fpinned.remove(fval)
 		f.releaseF(fval)
 	} else {
 		val := f.materialize(valElem)
@@ -332,6 +346,14 @@ func (f *fn) emitV6DirectArrayGet(typeIndex, sub uint32) bool {
 	mt := v6ValMachineType(vt)
 	isTraced := v6types.IsTracedRef(sk)
 
+	idxNode := f.s.back()
+	objNode := f.s.prev(f.s.baseOfValentBlock(idxNode))
+	if objNode.isDeferred() {
+		f.materialize(objNode)
+	}
+	if idxNode.isDeferred() {
+		f.materialize(idxNode)
+	}
 	idxElem := f.popValue()
 	objElem := f.popValue()
 	idx := f.materialize(idxElem)
@@ -431,12 +453,29 @@ func (f *fn) emitV6DirectArraySet(typeIndex uint32) bool {
 		scale = 3
 	}
 
+	valNode := f.s.back()
+	idxNode := f.s.prev(f.s.baseOfValentBlock(valNode))
+	objNode := f.s.prev(f.s.baseOfValentBlock(idxNode))
+	if objNode.isDeferred() {
+		f.materialize(objNode)
+	}
+	if idxNode.isDeferred() {
+		f.materialize(idxNode)
+	}
+	if valNode.isDeferred() {
+		if mt.isFloat() {
+			f.materializeF(valNode)
+		} else {
+			f.materialize(valNode)
+		}
+	}
 	valElem := f.popValue()
 	idxElem := f.popValue()
 	objElem := f.popValue()
 
 	if mt.isFloat() {
 		fval := f.materializeF(valElem)
+		f.fpinned = f.fpinned.add(fval)
 		idx := f.materialize(idxElem)
 		f.pinned |= maskOf(idx)
 		ref := f.materialize(objElem)
@@ -459,6 +498,7 @@ func (f *fn) emitV6DirectArraySet(typeIndex uint32) bool {
 		f.release(idx)
 		f.a.FStoreDisp(base, 0, fval, mt == mtF64)
 		f.release(base)
+		f.fpinned = f.fpinned.remove(fval)
 		f.releaseF(fval)
 	} else {
 		val := f.materialize(valElem)
@@ -1048,6 +1088,10 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 
 	// Concrete final struct/array OR abstract struct (-21) / array (-22).
 	tmp := f.allocReg(maskOf(ref) | maskOf(res))
+	var hdrReg Reg = regNone
+	if isFinalConcrete {
+		hdrReg = f.allocReg(maskOf(ref) | maskOf(res) | maskOf(tmp))
+	}
 	f.a.Xor32(res, res)
 	var doneSites []int
 
@@ -1073,7 +1117,6 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 	if isFinalConcrete {
 		// Compare 24-bit TypeID: (header >> 8) == (wantHeader >> 8).
 		f.a.ShiftImm(5, tmp, 8, false)
-		hdrReg := f.allocReg(maskOf(ref) | maskOf(res) | maskOf(tmp))
 		f.a.Load64(hdrReg, RBX, -int32(abi.GCNativeViewPtrOffset))
 		typeIndex := uint32(heap)
 		if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
@@ -1085,7 +1128,6 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 		f.a.ShiftImm(5, hdrReg, 8, false)
 		f.a.Cmp32(tmp, hdrReg)
 		f.a.SetccReg(condE, res)
-		f.release(hdrReg)
 	} else {
 		// Abstract struct (-21) vs array (-22): check HeaderFlagIsArray bit.
 		f.a.TestImm8(tmp, byte(v6types.HeaderFlagIsArray))
@@ -1105,6 +1147,9 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 	f.a.PatchRel32(doneNonNull, end)
 	for _, s := range doneSites {
 		f.a.PatchRel32(s, end)
+	}
+	if hdrReg != regNone {
+		f.release(hdrReg)
 	}
 	f.release(tmp)
 	f.release(ref)
@@ -1176,6 +1221,13 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 	}
 
 	// Concrete final struct/array OR abstract struct (-21) / array (-22).
+	// Allocate scratch registers before the nullable fast-exit branch so any
+	// spill/relinquish stores execute unconditionally on both paths.
+	tmp := f.allocReg(maskOf(ref))
+	var hdrReg Reg = regNone
+	if isFinalConcrete {
+		hdrReg = f.allocReg(maskOf(ref) | maskOf(tmp))
+	}
 	doneNull := -1
 	f.a.TestSelf(ref, false)
 	if nullable {
@@ -1186,7 +1238,6 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 	f.a.TestImm8(ref, 1)
 	f.trapIf(condNE, trapCastFailure)
 
-	tmp := f.allocReg(maskOf(ref))
 	f.a.MovRegReg32(tmp, ref)
 	f.a.AluRI(5, tmp, int32(v6types.HeapRefMin), false)
 	heapRange := uint32(v6types.ExternValBase - v6types.HeapRefMin)
@@ -1198,7 +1249,6 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 
 	if isFinalConcrete {
 		f.a.ShiftImm(5, tmp, 8, false)
-		hdrReg := f.allocReg(maskOf(ref) | maskOf(tmp))
 		f.a.Load64(hdrReg, RBX, -int32(abi.GCNativeViewPtrOffset))
 		typeIndex := uint32(heap)
 		if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
@@ -1210,7 +1260,6 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 		f.a.ShiftImm(5, hdrReg, 8, false)
 		f.a.Cmp32(tmp, hdrReg)
 		f.trapIf(condNE, trapCastFailure)
-		f.release(hdrReg)
 	} else {
 		f.a.TestImm8(tmp, byte(v6types.HeaderFlagIsArray))
 		if heap == -21 {
@@ -1219,10 +1268,13 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 			f.trapIf(condE, trapCastFailure)
 		}
 	}
-	f.release(tmp)
 	if doneNull >= 0 {
 		f.a.PatchRel32(doneNull, f.a.Len())
 	}
+	if hdrReg != regNone {
+		f.release(hdrReg)
+	}
+	f.release(tmp)
 	f.pushReg(ref, mtI64)
 	f.markTopGCReference()
 	f.stats.peep("gc-v6-ref-cast-direct")

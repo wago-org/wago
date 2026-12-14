@@ -854,7 +854,7 @@ func (f *fn) privateZeroFill(memory uint32) bool {
 		return false
 	}
 	count := f.s.back()
-	value := f.s.prev(count)
+	value := f.s.prev(f.s.baseOfValentBlock(count))
 	if value.elemKind() != ekValue || value.st.kind != stConst || byte(value.st.cval) != 0 {
 		return false
 	}

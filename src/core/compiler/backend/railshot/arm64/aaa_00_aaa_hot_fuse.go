@@ -183,7 +183,7 @@ func (f *fn) flushBelowSkipping(node *elem, skipMask uint64) int {
 		}
 		if root.elemKind() == ekValue && (root.st.kind == stLocalReg || root.st.kind == stGlobReg) {
 			if root.st.typ.isFloat() {
-				f.a.StrD(SP, f.spillOff(slot), root.st.reg)
+				f.fst(SP, f.spillOff(slot), root.st.reg, true)
 			} else {
 				f.st64(SP, f.spillOff(slot), root.st.reg)
 			}
@@ -193,7 +193,7 @@ func (f *fn) flushBelowSkipping(node *elem, skipMask uint64) int {
 		}
 		if root.elemKind() == ekValue && typ.isFloat() {
 			x := f.materializeF(root)
-			f.a.StrD(SP, f.spillOff(slot), x)
+			f.fst(SP, f.spillOff(slot), x, true)
 			f.releaseF(x)
 			f.replaceStorage(root, storage{kind: stSlot, typ: typ, aux: uint32(slot)})
 			slot++
