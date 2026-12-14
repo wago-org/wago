@@ -20,6 +20,7 @@ TEXT ·guardSigHandler(SB), NOSPLIT|NOFRAME, $0-0
 	MOVD	16(R1), R8              // R8 = siginfo->si_addr (fault address)
 	MOVD	$·guardRegions(SB), R10 // R10 = &guardRegions[0]
 	MOVD	$256, R11               // R11 = slots left (maxGuardRegions)
+	MOVD	$·guardRegionsOverflow(SB), R6
 scan:
 	LDAR	(R10), R9               // acquire region.start publication
 	CBZ	R9, next                // free slot
@@ -73,11 +74,18 @@ next:
 	ADD	$32, R10
 	SUB	$1, R11
 	CBNZ	R11, scan
+	LDAR	(R6), R6
+	CBZ	R6, checkGCGuard
+	ADD	$8, R6, R10
+	MOVD	$256, R11
+	B	scan
 
+checkGCGuard:
 	// Check v6 WasmGC 64 KiB null guard page: [cageBase, cageBase + 65536).
 	// Linux arm64 sigcontext.regs[19] = 176 + 8 + 19*8 = +336.
 	MOVD	$·gcGuardRegions(SB), R10
 	MOVD	$256, R11
+	MOVD	$·gcGuardRegionsOverflow(SB), R6
 gcscan:
 	LDAR	(R10), R9               // acquire cageBase publication
 	CBZ	R9, gcnext
@@ -97,6 +105,11 @@ gcnext:
 	ADD	$8, R10
 	SUB	$1, R11
 	CBNZ	R11, gcscan
+	LDAR	(R6), R6
+	CBZ	R6, gcchain
+	ADD	$8, R6, R10
+	MOVD	$256, R11
+	B	gcscan
 gcchain:
 	CMPW	$7, R0                  // SIGBUS=7, SIGSEGV=11 on Linux
 	BEQ	chainbus

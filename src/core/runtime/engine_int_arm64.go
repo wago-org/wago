@@ -40,14 +40,14 @@ func (*Engine) EnterPreparedIntCallBounded(call *PreparedIntCall, a0, a1, a2, a3
 }
 
 func (e *Engine) EnterPreparedInt(code, linMemBase uintptr, a0, a1, a2, a3 uint64) (uint64, error) {
-	return uint64(enterNativeInt(code, linMemBase, uintptr(a0), uintptr(a1), uintptr(a2), uintptr(a3), e.stackTop)), nil
+	return uint64(e.enterNativeInt(code, linMemBase, uintptr(a0), uintptr(a1), uintptr(a2), uintptr(a3))), nil
 }
 
 // EnterPreparedIntLight uses the compiler's caller-clobber-only proof to avoid
 // saving untouched callee-saved registers. The scheduler transition and the
 // Go SP/X26/FP/LR preservation remain identical in contract to EnterPreparedInt.
 func (e *Engine) EnterPreparedIntLight(code, linMemBase uintptr, a0, a1, a2, a3 uint64) (uint64, error) {
-	return uint64(enterNativeIntLight(code, linMemBase, uintptr(a0), uintptr(a1), uintptr(a2), uintptr(a3), e.stackTop)), nil
+	return uint64(e.enterNativeIntLight(code, linMemBase, uintptr(a0), uintptr(a1), uintptr(a2), uintptr(a3))), nil
 }
 
 // EnterPreparedIntBounded is reserved for compiler-proven straight-line leaves:

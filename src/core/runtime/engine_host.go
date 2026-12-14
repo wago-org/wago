@@ -61,7 +61,7 @@ func (e *Engine) CallWithHostBasePrepared(code uintptr, serArgs []byte, linMemBa
 	if bounded {
 		enterNativeBounded(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
 	} else {
-		enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
+		e.enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results))
 	}
 	if tc := loadTrap(trap); tc == 0 {
 		goruntime.KeepAlive(serArgs)
@@ -159,7 +159,7 @@ func (e *Engine) finishPreparedHostLoop(serArgs []byte, linMemBase uintptr, trap
 		if bounded {
 			resumeNativeBounded(ctrlPtr, stackTop)
 		} else {
-			resumeNative(ctrlPtr, stackTop)
+			e.resumeNative(ctrlPtr, stackTop)
 		}
 	}
 }
@@ -434,7 +434,7 @@ func (e *Engine) callWithHostLoop(code uintptr, serArgs []byte, linMemBase uintp
 	for first := true; ; first = false {
 		if first {
 			e.prepareNativeInvocation(serArgs, results)
-			enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
+			e.enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results))
 		} else {
 			clearTrapUnlessInterrupted(trap)
 			if TrapCode(loadTrap(trap)) == TrapInterrupted {
@@ -442,7 +442,7 @@ func (e *Engine) callWithHostLoop(code uintptr, serArgs []byte, linMemBase uintp
 			}
 			stackTop := e.nativeResumeStackTop()
 			prepareHostResume(ctrl, trap, stackTop, e.StackLimit())
-			resumeNative(ctrlPtr, stackTop)
+			e.resumeNative(ctrlPtr, stackTop)
 		}
 		switch tc := loadTrap(trap); {
 		case tc == hostCallPending:
@@ -521,7 +521,7 @@ func (e *Engine) callWithHostLoopExpanded(code uintptr, serArgs []byte, linMemBa
 	for first := true; ; first = false {
 		if first {
 			e.prepareNativeInvocation(serArgs, results)
-			enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
+			e.enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results))
 		} else {
 			clearTrapUnlessInterrupted(trap) // clear host-pending, but preserve concurrent Close interruption
 			if TrapCode(loadTrap(trap)) == TrapInterrupted {
@@ -529,7 +529,7 @@ func (e *Engine) callWithHostLoopExpanded(code uintptr, serArgs []byte, linMemBa
 			}
 			stackTop := e.nativeResumeStackTop()
 			prepareHostResume(ctrl, trap, stackTop, e.StackLimit())
-			resumeNative(ctrlPtr, stackTop)
+			e.resumeNative(ctrlPtr, stackTop)
 		}
 		switch tc := loadTrap(trap); {
 		case tc == hostCallPending:
