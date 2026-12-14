@@ -36,6 +36,7 @@ const (
 	gcStructReserveDead              = 15
 	gcStructReserveDeadNative        = 40 // dead reservation followed by native batch preparation
 	gcStructReserveDeadBatch         = 42
+	gcSATBFlush                      = 44 // flush local SATB write-barrier buffer (no GC / no root move)
 )
 
 func (in *Instance) gcObjectTypeMatches(actual gc.TypeID, want uint32) bool {
@@ -138,7 +139,11 @@ func (in *Instance) dispatchGCStructHelperLocked(helper uint32, args, results []
 		if cursor != len(args)-1 {
 			panic(gcHelperFailuref("gc struct type %d initializer uses %d slots, args = %d", typeID, cursor, len(args)))
 		}
-		ref, err := in.gc.NewStructWordsPrevalidatedWithRootScratch(in.requireGCDomainType(typeID), args[:len(args)-1], frameRoots, state.structInitializerScratch())
+		var initScratch *gc.InitializerWordRootScratch
+		if state != nil {
+			initScratch = state.structInitializerScratch()
+		}
+		ref, err := in.gc.NewStructWordsPrevalidatedWithRootScratch(in.requireGCDomainType(typeID), args[:len(args)-1], frameRoots, initScratch)
 		if err != nil {
 			panic(gcHelperFailure(err))
 		}
@@ -379,6 +384,10 @@ func (in *Instance) dispatchGCStructHelperLocked(helper uint32, args, results []
 			panic(gcHelperTrap(coreruntime.TrapCastFailure))
 		}
 		results[0] = uint64(length)
+	case helper == gcSATBFlush:
+		if st := in.gc.V6Store(); st != nil {
+			st.FlushSATBLocal()
+		}
 	case gcHelperMaskForImage&(1<<gcStructSet) != 0 && helper == gcStructSet:
 		if len(args) < 4 {
 			panic(gcHelperFailuref("gc struct set helper arity = %d, want at least 4", len(args)))
@@ -567,6 +576,9 @@ func (in *Instance) gcStructValueKnown(typeID, fieldID uint32, kind gc.StorageKi
 			value.BitsHi = words[1]
 		}
 		return value
+	}
+	if bits>>32 != 0 && in.gc != nil && in.gc.V6Store() != nil {
+		panic(gcHelperFailuref("gc struct reference word %#x exceeds 32-bit WasmRef encoding for field %d:%d", bits, typeID, fieldID))
 	}
 	ref := gc.Ref(uint32(bits))
 	if ref.IsNull() {

@@ -101,8 +101,8 @@ func (p *parallelMarkState) enqueueLOS(workerIdx int, los *cage.LOSHeader) {
 func (p *parallelMarkState) markRef(workerIdx int, ref types.WasmRef) {
 	s := p.s
 	if types.IsExternVal(ref) {
-		if tab := s.externTab.Load(); tab != nil {
-			tab.Mark(ref)
+		if et := s.externTab.Load(); et != nil {
+			et.Mark(ref)
 		}
 		return
 	}
@@ -291,7 +291,9 @@ func (p *parallelMarkState) scanBlock(workerIdx int, blk *cage.BlockHeader, loca
 		if blk.ScanState.CompareAndSwap(scanStateScanning, scanStateIdle) {
 			return
 		}
-		blk.ScanState.Store(scanStateScanning)
+		// Swap provides acquire+release ordering (SWPALW on arm64) so subsequent
+		// plain SIMD/SWAR loads of MarkBits cannot hoist before the state store.
+		blk.ScanState.Swap(scanStateScanning)
 	}
 }
 
@@ -444,7 +446,9 @@ func (p *parallelMarkState) worker(workerIdx int) {
 		spins = 0
 
 		if blk != nil {
-			blk.ScanState.Store(scanStateScanning)
+			// Swap provides acquire+release ordering (SWPALW on arm64) so subsequent
+			// plain SIMD/SWAR loads of MarkBits cannot hoist before the state store.
+			blk.ScanState.Swap(scanStateScanning)
 			p.scanBlock(workerIdx, blk, &dq.incoming)
 		} else if los != nil {
 			if los.Scanned == 0 {

@@ -109,7 +109,8 @@ func omit(t reflect.Type, field string) bool {
 	if t.PkgPath() == implementation {
 		switch t.Name() {
 		case "Compiled":
-			return field == "customInstructions" || field == "gcCodeTelemetry" || field == "hasGCCodeTelemetry"
+			return field == "customInstructions" || field == "gcCodeTelemetry" || field == "hasGCCodeTelemetry" ||
+				field == "v6SourceBytes" || field == "v6CompileCfg" || field == "v6VariantBox"
 		case "compilerCodeStage":
 			// Compiled.code already contains the logical image. The original
 			// mapping would become a heap slice that cannot be unmapped.

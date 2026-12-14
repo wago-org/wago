@@ -249,6 +249,9 @@ func (c *Collector) CheckArrayAllocation(typeID TypeID, length uint32) error {
 	if err != nil {
 		return err
 	}
+	if c.v6 != nil {
+		return nil
+	}
 	if c.cfg.Profile == ProfileTiny {
 		if uint64(size) > uint64(len(c.tiny.mem)) {
 			return errTinyHeapExhausted
@@ -572,6 +575,7 @@ func (c *Collector) newArrayDefaultWithRoots(typeID TypeID, length uint32, roots
 // Null, i31, stale, forged, or closed-collector references reject.
 func (c *Collector) ObjectType(ref Ref) (TypeID, error) {
 	if c.v6 != nil {
+		defer c.v6LeaveDredge(c.v6EnterDredge())
 		d, _, _, err := c.v6LookupDesc(ref)
 		if err != nil {
 			return 0, err
@@ -603,6 +607,7 @@ func (c *Collector) ArrayLen(ref Ref) (uint32, error) {
 // the compact object handle once. exact is valid for final required types.
 func (c *Collector) ArrayLenTyped(ref Ref, required TypeID, exact bool) (length uint32, actual TypeID, matched bool, err error) {
 	if c.v6 != nil {
+		defer c.v6LeaveDredge(c.v6EnterDredge())
 		d, _, _, err := c.v6LookupDesc(ref)
 		if err != nil {
 			return 0, 0, false, err
@@ -653,6 +658,7 @@ func (c *Collector) StructGet(ref Ref, field uint32) (Value, error) {
 // diagnostics when matched is false.
 func (c *Collector) StructGetTyped(ref Ref, required TypeID, exact bool, field uint32) (value Value, actual TypeID, matched bool, err error) {
 	if c.v6 != nil {
+		defer c.v6LeaveDredge(c.v6EnterDredge())
 		d, _, _, err := c.v6LookupDesc(ref)
 		if err != nil {
 			return Value{}, 0, false, err
@@ -774,6 +780,7 @@ func (c *Collector) StructSet(ref Ref, field uint32, value Value) error {
 // resolved descriptor.
 func (c *Collector) StructSetTyped(ref Ref, required TypeID, exact bool, field uint32, value Value) (actual TypeID, matched bool, err error) {
 	if c.v6 != nil {
+		defer c.v6LeaveDredge(c.v6EnterDredge())
 		d, _, _, err := c.v6LookupDesc(ref)
 		if err != nil {
 			return 0, false, err
@@ -863,6 +870,7 @@ func (c *Collector) ArrayGet(ref Ref, index uint32) (Value, error) {
 // load after one compact-handle resolution.
 func (c *Collector) ArrayGetTyped(ref Ref, required TypeID, exact bool, index uint32) (value Value, actual TypeID, matched bool, err error) {
 	if c.v6 != nil {
+		defer c.v6LeaveDredge(c.v6EnterDredge())
 		d, _, _, err := c.v6LookupDesc(ref)
 		if err != nil {
 			return Value{}, 0, false, err
@@ -952,6 +960,7 @@ func (c *Collector) ArraySetDeferredBarrier(ref Ref, index uint32, value Value) 
 // validation and write-barrier behavior through storeArrayValue.
 func (c *Collector) ArraySetTyped(ref Ref, required TypeID, exact bool, index uint32, value Value) (actual TypeID, matched bool, err error) {
 	if c.v6 != nil {
+		defer c.v6LeaveDredge(c.v6EnterDredge())
 		d, _, _, err := c.v6LookupDesc(ref)
 		if err != nil {
 			return 0, false, err

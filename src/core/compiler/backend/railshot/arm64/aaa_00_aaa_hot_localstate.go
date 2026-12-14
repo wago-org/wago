@@ -250,6 +250,9 @@ func (f *fn) convergeEdgeToWithDead(target *packedLocStates, deadGP, deadFP regM
 			if isFloat {
 				dead = deadFP.has(reg)
 			}
+			if !dead && f.v6IsLocalDeadAtCurPC(x) {
+				dead = true
+			}
 			if dead {
 				t.set(slot, lsMem)
 				f.stats.peep("merge-dead-reload")

@@ -2059,6 +2059,9 @@ func (f *fn) restoreEHInstanceContext(recordOff int32) {
 	// The activation-specific value wins over the mutable native image.
 	f.a.Load64(RAX, RSP, frEHCustomCtxOff)
 	f.a.Store64(RBX, -offCustomCtx, RAX)
+	if f.gcV6ABI {
+		f.emitV6LoadPinnedRegs(RAX)
+	}
 }
 
 func exceptionPayloadMachineType(typ wasm.ValType) (machineType, bool) {

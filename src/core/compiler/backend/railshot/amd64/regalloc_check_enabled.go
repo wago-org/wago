@@ -387,6 +387,18 @@ func (f *fn) checkObserveFPWrites() {
 	})
 }
 
+func (f *fn) checkPauseSaveRestore(body func()) {
+	if f.a == nil {
+		body()
+		return
+	}
+	prevGP := f.a.ObserveGPWrites(nil)
+	prevFP := f.a.ObserveFPWrites(nil)
+	body()
+	f.a.ObserveGPWrites(prevGP)
+	f.a.ObserveFPWrites(prevFP)
+}
+
 func (f *fn) checkObserveGPWrites() {
 	if f.gpObserverActive || f.a == nil {
 		return

@@ -155,6 +155,12 @@ func (c *Collector) refTest(r Ref, target RefTestTarget, canonical *TypeCanonica
 			return false, nil
 		}
 	}
+	if c.V6IsExternValRef(r) {
+		if !c.V6ValidExternVal(r) {
+			return false, errors.New("gc: invalid externval ref")
+		}
+		return target.Kind == RefTestAny, nil
+	}
 	// Abstract object tests need only a live handle. Do not read the object
 	// header or its descriptor when the target has no indexed heap type.
 	switch target.Kind {
@@ -168,6 +174,7 @@ func (c *Collector) refTest(r Ref, target RefTestTarget, canonical *TypeCanonica
 	var dynamic *TypeDesc
 	var flags uint32
 	if c.v6 != nil {
+		defer c.v6LeaveDredge(c.v6EnterDredge())
 		d, _, _, v6err := c.v6LookupDesc(r)
 		if v6err != nil {
 			return false, v6err

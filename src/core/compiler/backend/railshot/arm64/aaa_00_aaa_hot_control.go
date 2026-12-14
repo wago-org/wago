@@ -538,6 +538,7 @@ func (f *fn) frameDepthTypesForFrame(fr *ctrlFrame, parameters bool) []machineTy
 // all registers freed. v128 values occupy two adjacent 8-byte slots.
 func (f *fn) flush() {
 	f.v6StructBaseLocal = 0
+	f.v6LastRefTestX15 = false
 	f.v6FreshNurseryLocalMask = 0
 	f.v6FreshNurseryStackID = nilNodeID
 	f.stats.addFlush()
@@ -776,6 +777,7 @@ func (f *fn) popCtrl() {
 		f.loopLocalParams = loopLocalParamHomes{}
 	}
 	if f.v6ArrLoopDepth == last+1 {
+		f.regMerge = f.v6ArrSavedRegMerge
 		f.reserved = f.reserved.remove(f.v6ArrBaseReg).remove(f.v6ArrLenReg)
 		if f.v6ArrLocal2 >= 0 {
 			f.reserved = f.reserved.remove(f.v6ArrBaseReg2).remove(f.v6ArrLenReg2)
@@ -1119,8 +1121,10 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		ifDepth := len(f.ctrl)
 		if f.gcDisableLegacyHandleCast && ifDepth < len(f.v6IfEntryNullChecked) {
 			f.v6IfEntryNullChecked[ifDepth] = f.v6NullCheckedLocalMask
+			f.v6IfEntryNotI31[ifDepth] = f.v6NotI31LocalMask
 			f.v6IfEntryStructBase[ifDepth] = 0
 			f.v6IfFalseNonNull[ifDepth] = 0
+			f.v6IfFalseNotI31[ifDepth] = 0
 		}
 		if !fr.has(ctrlCallFreeRegion) {
 			f.convergeFrameEntryState(&fr) // header snapshot: else entry / cond-false edge state
@@ -1167,11 +1171,30 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 			}
 			return nil
 		}
+		var provenLocal int32
+		var provenHeap int64
+		var provenNullable, provenExact, provenX15 bool
+		if f.gcDisableLegacyHandleCast && f.v6LastRefTestLocal != 0 && f.s.back() != nil && f.s.id(f.s.back()) == f.v6LastRefTestNode {
+			provenLocal = f.v6LastRefTestLocal
+			provenHeap = f.v6LastRefTestHeap
+			provenNullable = f.v6LastRefTestNullable
+			provenExact = f.v6LastRefTestExact
+			provenX15 = f.v6LastRefTestX15 && f.depth() == 1
+		}
+		f.v6LastRefTestLocal = 0
+		f.v6LastRefTestX15 = false
 		creg, cOwned := f.materializeRead(f.popValue()) // the test only reads: a pinned local needs no copy
 		fr.height = f.depth() - pN
 		f.setFrameBaseTypes(&fr, f.currentLogicalTypes()[:fr.height])
 		f.captureGCFrameShape(&fr)
+		savedIfBase := 0
+		if f.gcDisableLegacyHandleCast && f.depth() == 0 && f.v6StructBaseLocal != 0 && creg != X15 && !f.pinnedLocalMask.has(X15) {
+			savedIfBase = f.v6StructBaseLocal
+		}
 		f.flush()
+		if savedIfBase != 0 {
+			f.v6StructBaseLocal = savedIfBase
+		}
 		if f.opt(optZeroBranch) {
 			fr.controlSite = f.a.Cbz32(creg) // false edge; flags are dead at this control edge
 			f.stats.peep("zero-branch")
@@ -1182,10 +1205,29 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		if cOwned {
 			f.release(creg)
 		}
+		if f.gcDisableLegacyHandleCast && ifDepth < len(f.v6IfEntryStructBase) {
+			f.v6IfEntryStructBase[ifDepth] = f.v6StructBaseLocal
+		}
+		if provenLocal != 0 {
+			f.v6ProvenTypeLocal = provenLocal
+			f.v6ProvenTypeHeap = provenHeap
+			f.v6ProvenTypeNullable = provenNullable
+			f.v6ProvenTypeExact = provenExact
+			if !provenNullable {
+				f.v6MarkLocalNullChecked(int(provenLocal - 1))
+			}
+			if provenHeap == -20 && !provenNullable && provenLocal <= 64 && ifDepth < len(f.v6IfFalseNotI31) {
+				f.v6IfFalseNotI31[ifDepth] = int8(provenLocal)
+			}
+			if provenX15 && creg != X15 && !(f.pinned.union(f.pinnedLocalMask).union(f.reserved)).has(X15) && f.regUser[X15] == nilNodeID {
+				f.v6StructBaseLocal = int(provenLocal)
+			}
+		}
 	} else {
 		fr.height = f.depth() - pN
 		f.setFrameBaseTypes(&fr, f.currentLogicalTypes()[:fr.height])
 		f.captureGCFrameShape(&fr)
+		savedFreshNursery := f.v6FreshNurseryLocalMask
 		if kind == cfLoop {
 			if homes, afterBindings, ok := f.planLoopLocalParams(r, &fr, signature); ok {
 				f.materializePendingTraps()
@@ -1193,6 +1235,12 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 				f.flush()
 				if err := r.JumpTo(afterBindings); err != nil {
 					return err
+				}
+				if savedFreshNursery != 0 && f.gcDisableLegacyHandleCast && !f.loopInterruptible() {
+					f.v6FreshNurseryLocalMask = f.v6PreserveFreshNurseryAcrossLoop(r, savedFreshNursery)
+				}
+				if f.gcDisableLegacyHandleCast && f.gcArrayHelpers && f.v6ArrLoopDepth == 0 && rN == 0 {
+					f.tryHoistV6LoopArray(r)
 				}
 				f.alignLoopHeader()
 				fr.controlSite = f.a.Len()
@@ -1285,13 +1333,16 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 					}
 				}
 			}
-			f.beginLoopLocalLease(r, &fr)
-			if f.gcDisableLegacyHandleCast && f.gcArrayHelpers && f.v6ArrLoopDepth == 0 && pN == 0 && rN == 0 {
+			if savedFreshNursery != 0 && f.gcDisableLegacyHandleCast && !f.loopInterruptible() {
+				f.v6FreshNurseryLocalMask = f.v6PreserveFreshNurseryAcrossLoop(r, savedFreshNursery)
+			}
+			if f.gcDisableLegacyHandleCast && f.gcArrayHelpers && f.v6ArrLoopDepth == 0 && rN == 0 {
 				f.tryHoistV6LoopArray(r)
 			}
-			if f.gcDisableLegacyHandleCast && f.gcStructHelpers && f.v6ArrLoopDepth == 0 && f.v6AllocLoopDepth == 0 && pN == 0 && rN == 0 && !f.moduleEH {
+			if f.gcDisableLegacyHandleCast && f.gcStructHelpers && (f.v6ArrLoopDepth == 0 || f.v6ArrLocal2 < 0) && f.v6AllocLoopDepth == 0 && rN == 0 && !f.moduleEH {
 				f.tryHoistV6LoopAlloc(r)
 			}
+			f.beginLoopLocalLease(r, &fr)
 			f.preloadScopedLoopConsts(&fr, loopConstCallsPreservePins)
 			f.preloadScopedFloatConsts(r)
 			if !f.alignCountedLoopBody(r, &fr) {
@@ -1607,9 +1658,19 @@ func (f *fn) opEndInner(r *wasm.Reader, last int, fr ctrlFrame) error {
 			f.v6NullCheckedLocalMask = f.v6IfThenEndNullChecked[last]
 		}
 		// else if thenUnreachable && fallthroughReachable: keep else's f.v6NullCheckedLocalMask
+		f.v6StructBaseLocal = 0
+		f.v6ProvenTypeLocal = 0
 	} else {
 		f.v6NullCheckedLocalMask = 0
+		f.v6StructBaseLocal = 0
+		f.v6ProvenTypeLocal = 0
 	}
+	if fr.has(ctrlRegMerge1) && !fr.res0.isFloat() && f.frameMergeGPReg(&fr) == X15 {
+		f.v6StructBaseLocal = 0
+	}
+	f.v6ProvenTypeLocal = 0
+	f.v6LastRefTestX15 = false
+	f.v6NotI31LocalMask = 0
 	if f.v6AllocLoopDepth == last+1 {
 		if !f.unreachable {
 			f.flushV6HoistedAllocPtr()
@@ -1669,11 +1730,23 @@ func (f *fn) branchToFrame(fi int, after ...*wasm.Reader) {
 	}
 	f.convergeBranchLocals(fr)
 	a, d := fr.branchArity(), f.depth()
-	f.flush()
-	if fr.has(ctrlRegMerge1) {
-		f.branchEdgeToMerge1(fr, d)
+	if fr.has(ctrlRegMerge1) && d > 0 && f.s.back() != nil && !fr.res0.isFloat() {
+		f.recordGCBranchResults(fr, 1)
+		top := f.s.back()
+		f.flushBelow(top)
+		f.condenseInto(top, f.frameMergeGPReg(fr))
+		f.erase(top)
+		f.v6StructBaseLocal = 0
+		f.v6LastRefTestX15 = false
+		f.v6FreshNurseryLocalMask = 0
+		f.v6FreshNurseryStackID = nilNodeID
 	} else {
-		f.moveBranchValues(fr, d, a)
+		f.flush()
+		if fr.has(ctrlRegMerge1) {
+			f.branchEdgeToMerge1(fr, d)
+		} else {
+			f.moveBranchValues(fr, d, a)
+		}
 	}
 	f.restoreBranchHandlers(fi)
 	f.branchJump(fr, after...)

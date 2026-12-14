@@ -54,3 +54,4 @@ func (*fn) checkProtectLocalPins() regallocReadMask { return regallocReadMask{} 
 
 //lint:ignore U1000 zero-state counterpart of the opt-in checked local-pin output hook
 func (*fn) checkAllowLocalPinWrite(regallocReadMask, int) {}
+func (*fn) checkPauseSaveRestore(body func())             { body() }

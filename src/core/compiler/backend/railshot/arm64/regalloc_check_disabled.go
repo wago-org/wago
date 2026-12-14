@@ -54,3 +54,4 @@ type regallocReadMask struct{}
 func checkProtectRead(*fn, Reg, bool, bool) regallocReadMask { return regallocReadMask{} }
 func checkRestoreRead(*fn, regallocReadMask)                 {}
 func checkGlobalCell(*fn)                                    {}
+func (*fn) checkPauseSaveRestore(body func())                { body() }

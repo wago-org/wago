@@ -1659,7 +1659,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	if recordRoots {
 		f.gcFrameRoots.RecordCallsite(uint32(len(f.a.B)), 0, rootOffsets)
 	}
-	if f.gcV6ABI && (f.gcStructHelpers || f.gcArrayHelpers) {
+	if f.gcV6ABI {
 		f.emitV6LoadPinnedRegs(RAX)
 	}
 	if notifyDone >= 0 {
@@ -3188,6 +3188,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 				types[i] = root.valueType()
 			}
 		}
+		rootGCRoots := f.gcFramePrefixRoots(roots, len(roots))
 		f.pinned = f.pinned.add(code).add(home).add(targetContext)
 		f.flush()
 		savedLocals := append([]localDef(nil), f.locals...)
@@ -3195,7 +3196,9 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		f.a.AluRI(cmpDigit, kind, int32(abi.FuncRefInternalTagValue), true)
 		wrapper := f.a.JccPlaceholder(condNE)
 		f.stripDescriptorHomeTags(home)
-		f.pinned = f.pinned.remove(home)
+		f.a.Cmp64(home, RBX)
+		wrapperForeign := f.a.JccPlaceholder(condNE)
+		f.pinned = f.pinned.remove(home).remove(targetContext)
 		returnOffset := f.emitRegisterCallVia(ft, -1, -1, code)
 		if recordRoots {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
@@ -3206,13 +3209,15 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		done := f.a.JmpPlaceholder()
 
 		f.a.PatchRel32(wrapper, f.a.Len())
+		f.a.PatchRel32(wrapperForeign, f.a.Len())
 		f.locals = savedLocals
-		f.setDepthTypes(types)
+		f.setDepthTypesWithGCRoots(types, rootGCRoots)
+		f.pinned = f.pinned.add(code).add(home).add(targetContext)
 		f.stripDescriptorHomeTags(home)
 		f.validateWrapperDescriptor(kind, home)
 		f.release(kind)
 		f.a.Store64(RBX, -int32(offSpillRegion), code)
-		f.pinned = f.pinned.remove(code)
+		f.pinned = f.pinned.remove(code).remove(home).remove(targetContext)
 		f.release(code)
 		sameReturn, crossReturn := f.emitIndirectCallHomeAware(ft, home, targetContext)
 		if recordRoots {
@@ -3898,32 +3903,11 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		}
 		return nil
 	}
-	// Ordinary local integer descriptors publish internal entries for at most
-	// two results. Disabled register ABI, wider results, and other signatures
-	// retain wrapper entries and must use the home-aware dispatch below.
-	if immutableTable && f.opt(optRegABI) && sigIsIntOnly(ft) && len(ft.Results) <= 2 && descriptorRegisterCall {
-		home := f.allocReg(maskOf(idxReg, code))
-		f.a.Load64(home, idxReg, 8+runtime.TableEntryHomeLinMemOffset)
-		kind := f.descriptorEntryKind(home, maskOf(idxReg, code, home))
-		f.stripDescriptorHomeTags(home)
-		f.a.AluRI(cmpDigit, kind, int32(abi.FuncRefInternalTagValue), true)
-		f.trapIf(condNE, trapTailUnsupported)
-		f.a.Cmp64(home, RBX)
-		f.trapIf(condNE, trapTailUnsupported)
-		f.release(kind)
-		f.release(home)
-		f.pinned = f.pinned.remove(idxReg)
-		f.release(idxReg)
-		f.pinned = f.pinned.add(code)
-		f.stats.peep("immutable-local-call-indirect")
-		returnOffset := f.emitRegisterCallVia(ft, -1, -1, code)
-		if recordRoots {
-			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
-		}
-		f.pinned = f.pinned.remove(code)
-		f.release(code)
-		return nil
-	}
+	// Ordinary local integer descriptors may publish either FuncRefEntryInternal
+	// or FuncRefEntryLocalWrapper (when local funcrefs may escape through exports
+	// or globals). Always dispatch through descriptorRegisterCall below so both
+	// internal fast-path entries and local wrapper entries work without trapping.
+	_ = immutableTable
 
 	home := f.allocReg(maskOf(idxReg, code))
 	f.a.Load64(home, idxReg, 24) // entry home linMem base
@@ -3940,12 +3924,18 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 				types[i] = root.valueType()
 			}
 		}
+		rootGCRoots := f.gcFramePrefixRoots(roots, len(roots))
 		f.pinned = f.pinned.add(code).add(home).add(idxReg)
 		f.flush()
 		savedLocals := append([]localDef(nil), f.locals...)
-		// FuncRefInternalHomeTag is bit 63 (sign bit): TEST clears OF, so GE iff SF==0 (bit 63 == 0 -> wrapper).
-		f.a.TestSelf(home, true)
-		wrapper := f.a.JccPlaceholder(condGE)
+		kind := f.descriptorEntryKind(home, maskOf(code, home, idxReg))
+		f.a.AluRI(cmpDigit, kind, int32(abi.FuncRefInternalTagValue), true)
+		wrapper := f.a.JccPlaceholder(condNE)
+		f.a.MovReg64(kind, home)
+		f.stripDescriptorHomeTags(kind)
+		f.a.Cmp64(kind, RBX)
+		wrapperForeign := f.a.JccPlaceholder(condNE)
+		f.release(kind)
 		f.pinned = f.pinned.remove(home).remove(idxReg)
 		returnOffset := f.emitRegisterCallVia(ft, -1, -1, code)
 		if recordRoots {
@@ -3957,8 +3947,9 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		done := f.a.JmpPlaceholder()
 
 		f.a.PatchRel32(wrapper, f.a.Len())
+		f.a.PatchRel32(wrapperForeign, f.a.Len())
 		f.locals = savedLocals
-		f.setDepthTypes(types)
+		f.setDepthTypesWithGCRoots(types, rootGCRoots)
 		f.pinned = f.pinned.add(code).add(home).add(idxReg)
 		targetContext := idxReg
 		f.a.Load64(targetContext, targetContext, 32)
@@ -3970,10 +3961,11 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		f.a.Store64(RBX, -int32(offSpillRegion), code)
 		f.pinned = f.pinned.remove(code)
 		f.release(code)
-		kind := f.descriptorEntryKind(home, maskOf(home, targetContext))
+		kindW := f.descriptorEntryKind(home, maskOf(home, targetContext))
 		f.stripDescriptorHomeTags(home)
-		f.validateWrapperDescriptor(kind, home)
-		f.release(kind)
+		f.validateWrapperDescriptor(kindW, home)
+		f.release(kindW)
+		f.pinned = f.pinned.remove(home).remove(targetContext)
 		sameReturn, crossReturn := f.emitIndirectCallHomeAware(ft, home, targetContext)
 		if recordRoots {
 			f.gcFrameRoots.RecordCallsite(sameReturn, 0, rootOffsets)

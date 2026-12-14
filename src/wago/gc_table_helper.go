@@ -92,6 +92,8 @@ func (in *Instance) dispatchCollectorTableSetLocked(args []uint64) {
 	if word != uint64(ref) {
 		panic(gcHelperFailuref("generic GC table set contains non-compact reference %#x", word))
 	}
+	oldBits := binary.LittleEndian.Uint64(descriptor[8+index*8:])
+	in.gc.V6LogSATBRoot(gc.Ref(uint32(oldBits)))
 	binary.LittleEndian.PutUint64(descriptor[8+index*8:], word)
 	in.gc.WriteBarrierRoot(ref)
 }
@@ -109,7 +111,9 @@ func (in *Instance) dispatchCollectorTableOpsLocked(helper uint32, args, results
 		}
 		ref := in.gcRootedTableReference(args[1], exact)
 		for i := uint64(0); i < count; i++ {
-			binary.LittleEndian.PutUint64(descriptor[8+(start+i)*8:], uint64(ref))
+			off := 8 + (start+i)*8
+			in.gc.V6LogSATBRoot(gc.Ref(uint32(binary.LittleEndian.Uint64(descriptor[off:]))))
+			binary.LittleEndian.PutUint64(descriptor[off:], uint64(ref))
 		}
 		in.gc.WriteBarrierRoot(ref)
 	case gcTableGrowForImage && helper == gcTableGrow:

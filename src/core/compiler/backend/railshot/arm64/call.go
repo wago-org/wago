@@ -1181,6 +1181,7 @@ func (f *fn) syncHostLoadV128(dst, base Reg, disp int32) {
 // their cells.
 func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	f.v6StructBaseLocal = 0
+	f.v6LastRefTestX15 = false
 	nativeDeadStructType := f.nativeDeadStructType
 	f.nativeDeadStructType = 0
 	nativeDeadArrayBatchBytes := f.nativeDeadArrayBatchBytes
@@ -1218,6 +1219,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	recordRoots := false
 	if buildfeatures.GC != 0 && !internalGC {
 		rootOffsets, recordRoots = f.prepareGCFrameCallsite(p)
+		defer func() { f.gcCallDeadRefMask = 0 }()
 	}
 	paramSlots := funcTypeSlots(ft.Params)
 	resultSlots := funcTypeSlots(ft.Results)
@@ -1291,7 +1293,17 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 		len(ft.Params) == 1 && ft.Params[0] == wasm.I32 &&
 		len(ft.Results) == 1 && ft.Results[0] == wasm.I32
 	if preserveHostGPPins {
-		hostGPClobbers &^= hostCallPreservedGP
+		preserve := hostCallPreservedGP
+		if f.tracksGCFrameRoots() {
+			for x := 0; x < f.nLocals; x++ {
+				if f.gcFrameLocal(x) {
+					if reg, isFloat, ok := f.pinReg(x); ok && !isFloat {
+						preserve = preserve.remove(reg)
+					}
+				}
+			}
+		}
+		hostGPClobbers &^= preserve
 	} else if internalGC && f.gcDisableLegacyHandleCast && f.tracksGCFrameRoots() {
 		// Preserve non-GC integer locals in callee-saved registers across v6 GC
 		// helpers, but ALWAYS spill GC-reference locals so gcHelperRoots sees
@@ -1331,6 +1343,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	preFlushDstReg := X0
 	v6FusedSet := false
 	var savedNullChecked uint64
+	savedStructBase := 0
 	f.v6LastPFCold = false
 	f.v6LastPFFallbackN = 0
 	var savedBelowBuf [8]storage
@@ -1345,12 +1358,15 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 			(nativeStructAllocation != 0 && helperID == gcStructAllocDefault && d >= p && p == 1 && len(ft.Results) == 1) ||
 			(nativeArrayHelper == gcArrayAllocDefault && d >= p && p == 2 && len(ft.Results) == 1) ||
 			(nativeArrayHelper == gcArrayAllocUniform && d >= p && p == 3 && len(ft.Results) == 1) ||
+			(helperID == gcArrayAllocFixed && d >= p && p >= 2 && p-2 <= 16 && len(ft.Results) == 1) ||
 			(helperID == gcStructSet && p == 4 && len(ft.Results) == 0) ||
 			(helperID == gcArraySet && p == 4 && len(ft.Results) == 0) ||
-			(helperID == gcAnyConvertExtern && d >= p && p == 1 && len(ft.Results) == 1)
+			((helperID == gcAnyConvertExtern || helperID == gcExternConvertAny) && d >= p && p == 1 && len(ft.Results) == 1)
 		if canPreFlush {
 			pfScratchMask := regMask(1)<<X12 | regMask(1)<<X13 | regMask(1)<<X14 | regMask(1)<<X16 | regMask(1)<<X17
-			if helperID == gcStructAllocOne || helperID == gcStructAllocDefault || nativeArrayHelper == gcArrayAllocDefault || helperID == gcStructSet || helperID == gcArraySet {
+			if helperID == gcAnyConvertExtern || helperID == gcExternConvertAny {
+				pfScratchMask = regMask(1)<<X16 | regMask(1)<<X17
+			} else if helperID == gcStructAllocOne || helperID == gcStructAllocDefault || nativeArrayHelper == gcArrayAllocDefault || helperID == gcArrayAllocFixed || helperID == gcStructSet || helperID == gcArraySet {
 				pfScratchMask = regMask(1)<<X14 | regMask(1)<<X16 | regMask(1)<<X17
 			}
 			belowOK := f.pinnedLocalMask.union(f.reserved)&pfScratchMask == 0
@@ -1367,12 +1383,22 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 					}
 					if node.elemKind() == ekDeferred || node.st.kind == stMemRef {
 						f.materializeByType(node)
+					} else if node.elemKind() == ekValue && node.st.kind == stReg &&
+						(node.st.typ == mtI32 || node.st.typ == mtI64) && pfScratchMask.has(node.st.reg) {
+						if dst := f.allocRegOrNone(pfScratchMask); dst != regNone {
+							old := node.st.reg
+							f.a.MovReg64(dst, old)
+							f.regUser[old] = nilNodeID
+							f.regUser[dst] = roots[i]
+							node.st.reg = dst
+						}
 					}
 				}
 				f.pinned = 0
 			}
 			var belowRegMask regMask
 			var canonSlot uint32
+			mayAlloc := arm64GCHelperMayAllocate(helperID) || arm64GCHelperMayAllocate(nativeArrayHelper)
 			for i := 0; i < d-p; i++ {
 				node := f.s.node(roots[i])
 				if node.elemKind() != ekValue {
@@ -1381,9 +1407,16 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 				}
 				st := node.st
 				switch st.kind {
-				case stConst, stLocalRef, stLocalReg:
+				case stConst:
 				case stSlot:
 					if st.aux != canonSlot {
+						belowOK = false
+					}
+				case stLocalRef, stLocalReg, stGlobalRef:
+					// Allocating slow paths flush below-args to spill slots (and relocate
+					// those spill slots, not a dead local's home slot), so restorePreFlushStack
+					// must not re-materialize a GC root from an un-relocated local/global ref.
+					if mayAlloc && st.hasGCRoot() {
 						belowOK = false
 					}
 				case stReg:
@@ -1408,7 +1441,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 			}
 			// Pick a result register for struct.new that does not collide with
 			// any stReg value below it or any pinned/reserved register.
-			if belowOK && (helperID == gcStructAllocOne || helperID == gcStructAllocDefault || nativeArrayHelper == gcArrayAllocDefault || nativeArrayHelper == gcArrayAllocUniform || helperID == gcAnyConvertExtern) {
+			if belowOK && (helperID == gcStructAllocOne || helperID == gcStructAllocDefault || nativeArrayHelper == gcArrayAllocDefault || nativeArrayHelper == gcArrayAllocUniform || helperID == gcArrayAllocFixed || helperID == gcAnyConvertExtern || helperID == gcExternConvertAny) {
 				if helperID == gcStructAllocOne && f.v6StructSetDstReg != regNone && d == p && !pfScratchMask.has(f.v6StructSetDstReg) {
 					preFlushDstReg = f.v6StructSetDstReg
 					v6FusedSet = true
@@ -1444,7 +1477,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 						return v6StructPreFlushArg{}, false
 					}
 					nn := st.aux < 64 && (f.v6NonNullLocalMask|f.v6NullCheckedLocalMask)&(1<<st.aux) != 0
-					return v6StructPreFlushArg{kind: 1, reg: st.reg, nonNull: nn}, true
+					return v6StructPreFlushArg{kind: 1, reg: st.reg, nonNull: nn, localIdx: int(st.aux) + 1}, true
 				case stReg:
 					if st.typ == mtF32 || st.typ == mtF64 {
 						return v6StructPreFlushArg{kind: 5, reg: st.reg}, true
@@ -1452,7 +1485,8 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 					if (st.typ != mtI32 && st.typ != mtI64) || pfScratchMask.has(st.reg) {
 						return v6StructPreFlushArg{}, false
 					}
-					return v6StructPreFlushArg{kind: 1, reg: st.reg}, true
+					nn := f.v6NonNullStackID != nilNodeID && id == f.v6NonNullStackID
+					return v6StructPreFlushArg{kind: 1, reg: st.reg, nonNull: nn}, true
 				case stSlot:
 					if st.typ != mtI32 && st.typ != mtI64 && st.typ != mtF32 && st.typ != mtF64 {
 						return v6StructPreFlushArg{}, false
@@ -1463,7 +1497,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 						return v6StructPreFlushArg{}, false
 					}
 					nn := st.aux < 64 && (f.v6NonNullLocalMask|f.v6NullCheckedLocalMask)&(1<<st.aux) != 0
-					return v6StructPreFlushArg{kind: 3, slot: int(st.aux), nonNull: nn}, true
+					return v6StructPreFlushArg{kind: 3, slot: int(st.aux), nonNull: nn, localIdx: int(st.aux) + 1}, true
 				case stGlobalRef:
 					if (st.typ != mtI32 && st.typ != mtI64) || st.aux > 4095 {
 						return v6StructPreFlushArg{}, false
@@ -1501,13 +1535,29 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 				if ok1 && ok2 {
 					preFlushGCDone = f.v6ArrayAllocUniformPreFlushShortcut(nativeArrayType, initArg, lenArg, preFlushDstReg)
 				}
+			} else if belowOK && helperID == gcArrayAllocFixed && f.s.node(roots[d-2]).st.kind == stConst && f.s.node(roots[d-1]).st.kind == stConst {
+				arrType := uint32(f.s.node(roots[d-2]).st.cval)
+				nElems := p - 2
+				var pfArgs [16]v6StructPreFlushArg
+				okAll := true
+				for i := 0; i < nElems; i++ {
+					a, ok := extractPFArg(roots[d-p+i])
+					if !ok {
+						okAll = false
+						break
+					}
+					pfArgs[i] = a
+				}
+				if okAll {
+					preFlushGCDone = f.v6ArrayAllocFixedPreFlushShortcut(arrType, pfArgs[:nElems], preFlushDstReg)
+				}
 			} else if belowOK && helperID == gcStructSet {
 				refArg, ok1 := extractPFArg(roots[d-4])
 				valArg, ok2 := extractPFArg(roots[d-3])
 				if ok1 && ok2 {
 					preFlushGCDone = f.v6StructSetPreFlushShortcut(f.nativeStructType, f.nativeStructField, refArg, valArg)
 				}
-			} else if belowOK && helperID == gcAnyConvertExtern {
+			} else if belowOK && (helperID == gcAnyConvertExtern || helperID == gcExternConvertAny) {
 				refArg, ok1 := extractPFArg(roots[d-1])
 				if ok1 {
 					preFlushGCDone = f.v6AnyConvertExternPreFlushShortcut(refArg, preFlushDstReg)
@@ -1523,6 +1573,11 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 			}
 			if preFlushGCDone >= 0 {
 				savedNullChecked = f.v6NullCheckedLocalMask
+				if helperID == gcStructSet && f.v6StructBaseLocal > 0 && f.v6StructBaseLocal-1 < f.nLocals {
+					if d := f.locals[f.v6StructBaseLocal-1]; d.reg != regNone && (d.state == lsReg || d.state == lsStackReg) {
+						savedStructBase = f.v6StructBaseLocal
+					}
+				}
 				nBelow := d - p
 				if nBelow <= len(savedBelowBuf) {
 					savedBelow = savedBelowBuf[:nBelow]
@@ -1535,7 +1590,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 					savedBelow[i] = f.s.node(roots[i]).st
 					savedBelowSlots[i] = slotOf[i]
 				}
-				if f.usesCalls && f.nLocals > 0 {
+				if f.nLocals > 0 {
 					if f.nLocals <= len(savedLocalStatesBuf) {
 						savedLocalStates = savedLocalStatesBuf[:f.nLocals]
 					} else {
@@ -1574,11 +1629,13 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 	pfStubOff := 0
 	pfResumePC := 0
 	pfColdRetOff := -1
+	pfFloatSiteStart := 0
 	if pfColdActive {
 		pfResumePC = f.a.Len()
 		pfMainBuf = f.a.B
 		f.a.B = f.v6ColdBuf
 		pfStubOff = f.a.Len()
+		pfFloatSiteStart = len(f.scratchState().floatPoolSites)
 	}
 
 	f.flushV6HoistedAllocPtr()
@@ -1763,7 +1820,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 		}
 		// 2. Reload any pinned locals that were in registers before preFlushGCDone
 		//    and clobbered by the slow path so both paths match the pre-call register state.
-		if f.usesCalls && len(savedLocalStates) == f.nLocals {
+		if len(savedLocalStates) == f.nLocals {
 			for x := 0; x < f.nLocals; x++ {
 				if (savedLocalStates[x] == lsReg || savedLocalStates[x] == lsStackReg) && f.locals[x].state == lsMem {
 					if reg, isFloat, ok := f.pinReg(x); ok {
@@ -1826,7 +1883,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 				backBranch := f.a.Branch()
 				f.v6ColdBuf = f.a.B
 				f.a.B = pfMainBuf
-				f.recordV6ColdStub(pfStubOff, backBranch, pfResumePC, recordRoots, pfColdRetOff, rootOffsets)
+				f.recordV6ColdStub(pfStubOff, backBranch, pfResumePC, recordRoots, pfColdRetOff, rootOffsets, pfFloatSiteStart, len(f.scratchState().floatPoolSites))
 			} else {
 				f.patchBranch26(preFlushGCDone, f.a.Len())
 			}
@@ -1856,15 +1913,21 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 		f.reloadLocalsForClobbers(hostGPClobbers, hostFPClobbers)
 		f.derivePinnedGlobals()
 		restorePreFlushSlow()
+		if savedStructBase > 0 {
+			f.a.AddShifted(X15, gcCageBaseReg, f.locals[savedStructBase-1].reg, 2, false)
+		}
 		if pfColdActive {
 			backBranch := f.a.Branch()
 			f.v6ColdBuf = f.a.B
 			f.a.B = pfMainBuf
-			f.recordV6ColdStub(pfStubOff, backBranch, pfResumePC, recordRoots, pfColdRetOff, rootOffsets)
+			f.recordV6ColdStub(pfStubOff, backBranch, pfResumePC, recordRoots, pfColdRetOff, rootOffsets, pfFloatSiteStart, len(f.scratchState().floatPoolSites))
 		} else {
 			f.patchBranch26(preFlushGCDone, f.a.Len())
 		}
 		restorePreFlushStack()
+		if savedStructBase > 0 {
+			f.v6StructBaseLocal = savedStructBase
+		}
 		return nil
 	}
 	f.reloadV6HoistedAllocPtr()
@@ -2326,6 +2389,7 @@ func (f *fn) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) error {
 	var recordRoots bool
 	if buildfeatures.GC != 0 {
 		rootOffsets, recordRoots = f.prepareGCFrameCallsite(len(ft.Params))
+		defer func() { f.gcCallDeadRefMask = 0 }()
 	}
 	kind := callKindCrossInstance
 	if b.Dynamic {
@@ -2635,6 +2699,7 @@ func (f *fn) canonicalizeFlushSpills(slot int, roots []nodeID) {
 
 func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompType) uint32 {
 	f.v6StructBaseLocal = 0
+	f.v6LastRefTestX15 = false
 	if indirect != regNone {
 		// GP argument staging owns X0-X7. Preserve a descriptor target selected in
 		// that bank before parallel moves and deferred loads overwrite it.
@@ -2761,11 +2826,10 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 				}
 				if br.st.kind == stLocalReg && br.st.typ != mtV128 {
 					locIdx := int(br.st.aux)
-					if locIdx < len(f.locals) {
+					if locIdx < len(f.locals) && !(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(locIdx))) {
 						d := f.locals[locIdx]
 						preserved := f.calleeSavedABI && f.isCalleeSavedLocalIndex(locIdx)
-						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid &&
-							!(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(locIdx))) && d.reg != regNone {
+						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid && d.reg != regNone {
 							if d.isFloat {
 								preserved = !f.calleeClobbers[localIdx].fp.has(d.reg) && !fpArgResMask.has(d.reg)
 							} else {
@@ -3047,6 +3111,109 @@ func (f *fn) checkCallType(entry Reg, offset int32, key uint64, typeIdx uint32, 
 	}
 }
 
+// moduleHasOnlyLocalFuncRefs reports whether no foreign reference (funcref or
+// host externref/anyref) can ever enter this module via imports or exports
+// (no imported funcs/tables/globals, no exported function taking a reference
+// parameter, no exported mutable reference global, and no exported reference table).
+func (f *fn) moduleHasOnlyLocalFuncRefs() bool {
+	if f.m.ImportedFuncCount() != 0 || f.m.ImportedTableCount() != 0 || f.m.ImportedGlobalCount() != 0 {
+		return false
+	}
+	for _, exp := range f.m.Exports {
+		switch exp.Index.Kind {
+		case wasm.ExternFunc:
+			eIdx := int(exp.Index.Index)
+			if eIdx >= len(f.m.FuncTypes) {
+				continue
+			}
+			if eft, ok := f.m.TypeFunc(f.m.FuncTypes[eIdx].Index); ok {
+				for _, pt := range eft.Params {
+					if pt.Kind() == wasm.ValRef {
+						return false
+					}
+				}
+			}
+		case wasm.ExternGlobal:
+			gIdx := int(exp.Index.Index)
+			if gIdx < len(f.m.Globals) {
+				gt := f.m.Globals[gIdx].Type
+				if gt.Mutable && gt.Type.Kind() == wasm.ValRef {
+					return false
+				}
+			}
+		case wasm.ExternTable:
+			return false
+		}
+	}
+	return true
+}
+
+// moduleFuncrefsStrictlyInternal reports whether every local funcref descriptor
+// with a regABI signature is guaranteed to use FuncRefEntryInternal (matching
+// instantiate.go's !localFuncrefsMayEscape && eager compile invariant).
+func (f *fn) moduleFuncrefsStrictlyInternal() bool {
+	if f.sc == nil || f.sc.lazyCompile || !f.gcDisableLegacyHandleCast || len(f.m.Tables) != 0 || f.gcStructHelpers || f.gcArrayHelpers || f.moduleEH || len(f.m.Tags) != 0 || f.m.ImportedTagCount() != 0 || !f.moduleHasOnlyLocalFuncRefs() {
+		return false
+	}
+	for _, exp := range f.m.Exports {
+		switch exp.Index.Kind {
+		case wasm.ExternGlobal:
+			gIdx := int(exp.Index.Index)
+			if gIdx < len(f.m.Globals) && f.m.Globals[gIdx].Type.Type.Kind() == wasm.ValRef {
+				return false
+			}
+		case wasm.ExternFunc:
+			eIdx := int(exp.Index.Index)
+			if eIdx < len(f.m.FuncTypes) {
+				if eft, ok := f.m.TypeFunc(f.m.FuncTypes[eIdx].Index); ok {
+					for _, rt := range eft.Results {
+						if rt.Kind() == wasm.ValRef {
+							return false
+						}
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (f *fn) allLocalFunctionsOfTypePreservePins(typeIdx uint32) bool {
+	if len(f.calleeHints) == 0 {
+		return false
+	}
+	key, ok := f.m.StructuralTypeKeyChecked(typeIdx)
+	if !ok {
+		return false
+	}
+	accepted := []uint64{key}
+	if target, subtype := f.m.TypeSubType(typeIdx); subtype && !target.Final {
+		subtypes, _ := f.m.FunctionSubtypeTypeIndexes(typeIdx)
+		for _, subtypeIdx := range subtypes {
+			if candidate, valid := f.m.StructuralTypeKeyChecked(subtypeIdx); valid && candidate != key {
+				accepted = append(accepted, candidate)
+			}
+		}
+	}
+	impN := f.m.ImportedFuncCount()
+	for target := range f.calleeHints {
+		declared, valid := f.m.FuncTypeIndex(uint32(impN + target))
+		if !valid {
+			return false
+		}
+		candidate, valid := f.m.StructuralTypeKeyChecked(declared.Index)
+		if !valid {
+			return false
+		}
+		for _, acceptedKey := range accepted {
+			if candidate == acceptedKey && !f.calleeHints[target].flags.has(hintPreservesCallerPins) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (f *fn) callRef(r *wasm.Reader) error {
 	f.stats.call("ref")
 	typeIdx, err := r.U32()
@@ -3068,6 +3235,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 	var recordRoots bool
 	if buildfeatures.GC != 0 {
 		rootOffsets, recordRoots = f.prepareGCFrameCallsite(len(ft.Params))
+		defer func() { f.gcCallDeadRefMask = 0 }()
 	}
 	f.pinned = f.pinned.add(ref)
 	f.trapIfZero(ref, true, true, trapIndirectOOB)
@@ -3080,10 +3248,33 @@ func (f *fn) callRef(r *wasm.Reader) error {
 	if !f.gcDisableLegacyHandleCast {
 		f.checkCallType(ref, runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(ref, code))
 	}
+	v6RegCall := f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft)
+	// Eager self-contained v6 module fast path: every non-null funcref with a
+	// regABI signature is statically guaranteed to be FuncRefEntryInternal
+	// (no lazy stubs, no escaping funcrefs), so skip home load and wrapper diamond.
+	if !f.moduleEH && f.opt(optRegABI) && len(ft.Results) <= 2 &&
+		(sigFitsRegABI(ft) || v6RegCall) && f.moduleFuncrefsStrictlyInternal() {
+		f.pinned = f.pinned.remove(ref)
+		f.release(ref)
+		f.pinned = f.pinned.add(code)
+		f.stats.peep("local-only-call-ref")
+		preservesPins := f.ehTryDepth == 0 && !recordRoots && f.fpinnedLocalMask == 0 && f.pinnedLocalMask&regMask(0xff) == 0 && f.allLocalFunctionsOfTypePreservePins(typeIdx)
+		var returnOffset uint32
+		if sigIsIntOnly(ft) || (v6RegCall && sigIsV6GPOnly(ft)) {
+			returnOffset = f.emitRegisterCallVia(ft, -1, preservesPins, -1, code)
+		} else {
+			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
+		}
+		if recordRoots {
+			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
+		}
+		f.pinned = f.pinned.remove(code)
+		f.release(code)
+		return nil
+	}
 	home := f.allocReg(maskOf(ref, code))
 	f.ld64(home, ref, runtime.TableEntryHomeLinMemOffset)
 
-	v6RegCall := f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft)
 	if (f.opt(optRegABI) && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft))) || v6RegCall {
 		roots := f.rootsBottomToTop()
 		types := make([]machineType, len(roots))
@@ -3093,7 +3284,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		}
 		var preservedArgRegs [8]Reg
 		pCount := len(ft.Params)
-		canForwardArgs := v6RegCall && pCount > 0 && pCount <= len(preservedArgRegs) && len(roots) >= pCount
+		canForwardArgs := false
 		for i, id := range roots {
 			root := f.s.node(id)
 			types[i] = rootMachineType(root)
@@ -3110,6 +3301,10 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		kind := f.descriptorEntryKind(home, maskOf(ref, code, home))
 		f.cmpImm(kind, uint32(abi.FuncRefInternalTagValue), true)
 		wrapper := f.a.Bcond(condNE)
+		// Defense in depth: verify the internal descriptor's home matches this instance.
+		f.a.AndImm64(X16, home, ^uint64(abi.FuncRefHomeTagMask))
+		f.cmpRR(X16, linMemReg, true)
+		wrapperForeign := f.a.Bcond(condNE)
 		f.pinned = f.pinned.remove(ref).remove(home)
 		f.release(ref)
 		f.release(home)
@@ -3144,6 +3339,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		done := f.a.Branch()
 
 		f.patchBranch19(wrapper, f.a.Len())
+		f.patchBranch19(wrapperForeign, f.a.Len())
 		f.locals = savedLocals
 		f.setDepthTypesWithGCRoots(types, gcRoots)
 		targetContext := f.allocReg(maskOf(ref, code, home, kind))

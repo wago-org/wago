@@ -263,6 +263,7 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 		tableType, tableTyped := immutableLocalTableTypeWithPolicy(m, 0, policy)
 		hint := immutableTableHint{
 			local:             true,
+			internalEntries:   !shared.LocalFuncRefsMayEscape(m),
 			typeKey:           tableType,
 			typed:             tableTyped,
 			monomorphicTarget: -1,

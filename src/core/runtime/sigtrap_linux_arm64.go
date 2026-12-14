@@ -44,8 +44,22 @@ type guardRegion struct {
 
 const maxGuardRegions = 256
 
+type guardRegionSegment struct {
+	next    uintptr
+	entries [maxGuardRegions]guardRegion
+}
+
+const (
+	_ = uint(unsafe.Offsetof(guardRegionSegment{}.next) - 0)
+	_ = uint(0 - unsafe.Offsetof(guardRegionSegment{}.next))
+	_ = uint(unsafe.Offsetof(guardRegionSegment{}.entries) - 8)
+	_ = uint(8 - unsafe.Offsetof(guardRegionSegment{}.entries))
+)
+
 var (
 	guardRegions               [maxGuardRegions]guardRegion
+	guardRegionsOverflow       uintptr
+	guardRegionSegments        []*guardRegionSegment
 	guardRegionMu              sync.Mutex
 	guardTrapExitHandlerJumpPC uintptr
 	guardOldSEGVHandler        uintptr
@@ -69,7 +83,34 @@ func registerGuardRegion(start, end, linMem uintptr) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("guard region table full (%d)", maxGuardRegions)
+	for _, seg := range guardRegionSegments {
+		for i := range seg.entries {
+			if seg.entries[i].start == 0 {
+				seg.entries[i].linMem = linMem
+				seg.entries[i].ownerLinMem = linMem
+				seg.entries[i].end = end
+				atomic.StoreUintptr(&seg.entries[i].start, start)
+				return nil
+			}
+		}
+	}
+	seg := new(guardRegionSegment)
+	seg.entries[0] = guardRegion{
+		start:       start,
+		end:         end,
+		linMem:      linMem,
+		ownerLinMem: linMem,
+	}
+	segPtr := uintptr(unsafe.Pointer(seg))
+	if n := len(guardRegionSegments); n == 0 {
+		guardRegionSegments = append(guardRegionSegments, seg)
+		atomic.StoreUintptr(&guardRegionsOverflow, segPtr)
+	} else {
+		prev := guardRegionSegments[n-1]
+		guardRegionSegments = append(guardRegionSegments, seg)
+		atomic.StoreUintptr(&prev.next, segPtr)
+	}
+	return nil
 }
 
 func setGuardRegionOwner(start, ownerLinMem uintptr) {
@@ -79,6 +120,14 @@ func setGuardRegionOwner(start, ownerLinMem uintptr) {
 		if guardRegions[i].start == start {
 			atomic.StoreUintptr(&guardRegions[i].ownerLinMem, ownerLinMem)
 			return
+		}
+	}
+	for _, seg := range guardRegionSegments {
+		for i := range seg.entries {
+			if seg.entries[i].start == start {
+				atomic.StoreUintptr(&seg.entries[i].ownerLinMem, ownerLinMem)
+				return
+			}
 		}
 	}
 }
@@ -95,6 +144,17 @@ func unregisterGuardRegion(start uintptr) {
 			guardRegions[i].linMem = 0
 			guardRegions[i].ownerLinMem = 0
 			return
+		}
+	}
+	for _, seg := range guardRegionSegments {
+		for i := range seg.entries {
+			if seg.entries[i].start == start {
+				atomic.StoreUintptr(&seg.entries[i].start, 0)
+				seg.entries[i].end = 0
+				seg.entries[i].linMem = 0
+				seg.entries[i].ownerLinMem = 0
+				return
+			}
 		}
 	}
 }
@@ -216,7 +276,9 @@ func (e *Engine) CallGuarded(code uintptr, serArgs []byte, linMemBase uintptr, t
 	goruntime.KeepAlive(j)
 	goruntime.KeepAlive(e)
 	if tc := TrapCode(loadTrap(trap)); tc != TrapNone {
-		return trapErrorFromBuffer(tc, trap)
+		err := trapErrorFromBuffer(tc, trap)
+		clearTrapUnlessInterrupted(trap)
+		return err
 	}
 	return nil
 }

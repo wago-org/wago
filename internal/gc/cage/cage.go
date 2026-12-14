@@ -217,14 +217,16 @@ type Cage struct {
 	chunkMapSize uintptr
 	chunkMap     []atomic.Uint64
 
-	mu           sync.Mutex
-	nextChunk    uint32   // bump cursor in [HeapStartChunk, HeapEndChunk)
-	freeSingle   []uint32 // recycled committed 1-chunk indices (warm)
-	decommitted  []uint32 // recycled decommitted 1-chunk indices
-	freeExtents  []extent // recycled multi-chunk LOS virtual ranges (decommitted)
-	cardCommit   []uint64 // bitset of committed card-table pages (1 bit per 64 KiB card page)
-	committedCnt atomic.Int64
-	closed       atomic.Bool
+	mu              sync.Mutex
+	nextChunk       uint32   // bump cursor in [HeapStartChunk, HeapEndChunk)
+	freeSingle      []uint32 // recycled committed 1-chunk indices (warm)
+	decommitted     []uint32 // recycled decommitted 1-chunk indices
+	warmExtents     []extent // recycled committed multi-chunk LOS ranges (warm, <= 16 chunks total)
+	warmExtentTotal uint32
+	freeExtents     []extent // recycled multi-chunk LOS virtual ranges (decommitted)
+	cardCommit      []uint64 // bitset of committed card-table pages (1 bit per 64 KiB card page)
+	committedCnt    atomic.Int64
+	closed          atomic.Bool
 }
 
 type extent struct {
@@ -320,6 +322,17 @@ func (c *Cage) ChunkCards(idx uint32) []byte {
 func (c *Cage) ExtentCards(startIdx, numChunks uint32) []byte {
 	ptr := c.cardBase + uintptr(startIdx)*CardsPerChunk
 	return unsafe.Slice((*byte)(Ptr(ptr)), int(numChunks)*CardsPerChunk)
+}
+
+// RangeCards returns the card bytes covering [startAddr, endAddr) where both
+// addresses lie within committed chunks.
+func (c *Cage) RangeCards(startAddr, endAddr uintptr) []byte {
+	if endAddr <= startAddr {
+		return nil
+	}
+	first := c.CardAddr(startAddr)
+	last := c.CardAddr(endAddr - 1)
+	return unsafe.Slice((*byte)(Ptr(first)), int(last-first+1))
 }
 
 // LoadChunkEntry performs an acquire load of chunkMap[idx].
@@ -537,18 +550,32 @@ func (c *Cage) AllocLOS(storeID uint32, allocCycle uint64, objectBytes uint32, p
 	c.mu.Lock()
 	var startIdx uint32
 	found := false
-	for i, ex := range c.freeExtents {
-		if ex.count >= numChunks {
+	fromWarm := false
+	for i, ex := range c.warmExtents {
+		if ex.count == numChunks {
 			startIdx = ex.start
-			if ex.count == numChunks {
-				c.freeExtents[i] = c.freeExtents[len(c.freeExtents)-1]
-				c.freeExtents = c.freeExtents[:len(c.freeExtents)-1]
-			} else {
-				c.freeExtents[i].start += numChunks
-				c.freeExtents[i].count -= numChunks
-			}
+			c.warmExtents[i] = c.warmExtents[len(c.warmExtents)-1]
+			c.warmExtents = c.warmExtents[:len(c.warmExtents)-1]
+			c.warmExtentTotal -= numChunks
 			found = true
+			fromWarm = true
 			break
+		}
+	}
+	if !found {
+		for i, ex := range c.freeExtents {
+			if ex.count >= numChunks {
+				startIdx = ex.start
+				if ex.count == numChunks {
+					c.freeExtents[i] = c.freeExtents[len(c.freeExtents)-1]
+					c.freeExtents = c.freeExtents[:len(c.freeExtents)-1]
+				} else {
+					c.freeExtents[i].start += numChunks
+					c.freeExtents[i].count -= numChunks
+				}
+				found = true
+				break
+			}
 		}
 	}
 	if !found {
@@ -571,17 +598,19 @@ func (c *Cage) AllocLOS(storeID uint32, allocCycle uint64, objectBytes uint32, p
 	c.mu.Unlock()
 
 	addr := c.ChunkAddr(startIdx)
-	if err := commitVirtual(addr, uintptr(numChunks)*ChunkSize); err != nil {
-		c.mu.Lock()
-		if !found && c.nextChunk == startIdx+numChunks {
-			c.nextChunk = startIdx
-		} else {
-			c.freeExtents = append(c.freeExtents, extent{start: startIdx, count: numChunks})
+	if !fromWarm {
+		if err := commitVirtual(addr, uintptr(numChunks)*ChunkSize); err != nil {
+			c.mu.Lock()
+			if !found && c.nextChunk == startIdx+numChunks {
+				c.nextChunk = startIdx
+			} else {
+				c.freeExtents = append(c.freeExtents, extent{start: startIdx, count: numChunks})
+			}
+			c.mu.Unlock()
+			return nil, err
 		}
-		c.mu.Unlock()
-		return nil, err
+		c.committedCnt.Add(int64(numChunks))
 	}
-	c.committedCnt.Add(int64(numChunks))
 
 	// Zero the header + object bytes (freshly committed OS pages are zeroed,
 	// but recycled/decommitted pages on some OSes might retain contents under
@@ -687,7 +716,9 @@ func (c *Cage) FreeNurserySlab(startIdx, numChunks uint32) {
 	c.mu.Unlock()
 }
 
-// FreeLOS decommits a LOS extent and recycles its virtual range.
+// FreeLOS recycles a LOS extent into the warm cache (avoiding MADV_DONTNEED
+// and kernel page-fault storms on repeated large allocations) up to 512 KiB,
+// decommitting larger or excess extents immediately.
 func (c *Cage) FreeLOS(hdr *LOSHeader) {
 	if hdr == nil {
 		return
@@ -697,6 +728,17 @@ func (c *Cage) FreeLOS(hdr *LOSHeader) {
 	for i := uint32(0); i < numChunks; i++ {
 		c.chunkMap[startIdx+i].Store(EncodeChunkEntry(0, ChunkFree, 0))
 	}
+
+	const maxWarmLOSChunks = 16 // 512 KiB warm LOS ceiling
+	c.mu.Lock()
+	if numChunks <= 8 && c.warmExtentTotal+numChunks <= maxWarmLOSChunks {
+		c.warmExtents = append(c.warmExtents, extent{start: startIdx, count: numChunks})
+		c.warmExtentTotal += numChunks
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+
 	_ = decommitVirtual(c.ChunkAddr(startIdx), uintptr(numChunks)*ChunkSize)
 	c.committedCnt.Add(-int64(numChunks))
 

@@ -57,22 +57,47 @@ func (in *Instance) dispatchGCHelperParkedOnStack(ctrl uintptr, helper, safepoin
 	if in == nil || (in.gc == nil && !functionSubtypeTest) {
 		panic(gcHelperFailuref("collector helper %d has no live collector", helper))
 	}
-	defer drainGCMetadataReclaims(in.gc)
 	if functionSubtypeTest {
+		defer drainGCMetadataReclaims(in.gc)
 		in.dispatchGCFunctionRefTest(in, args, results)
 		return
+	}
+	if helper == gcSATBFlush {
+		if st := in.gc.V6Store(); st != nil {
+			st.FlushSATBLocal()
+		}
+		return
+	}
+
+	isBump := in.gc.Profile() == gc.ProfileBump
+	if !isBump {
+		defer drainGCMetadataReclaims(in.gc)
 	}
 
 	// Externref table helpers share the collector lock and parked roots with GC
 	// helpers. Their implementation is available independently of Wasm GC.
-	lockedDomain := in.lockGCCollector()
-	defer unlockGCCollector(lockedDomain)
+	var lockedDomain *gcStoreDomain
+	if !isBump || in.refStore != nil {
+		lockedDomain = in.lockGCCollector()
+		if lockedDomain != nil {
+			defer unlockGCCollector(lockedDomain)
+		}
+	}
 	var state *gcPublicState
 	var frameRoots gc.RootSet = gc.EmptyRoots{}
 	externConversion := gcHelperMaskForImage&(1<<gcAnyConvertExtern) != 0 && helper == gcAnyConvertExtern ||
 		gcHelperMaskForImage&(1<<gcExternConvertAny) != 0 && helper == gcExternConvertAny
 	compactConversion := gcCompactExternDispatchForImage && externConversion && in.c.compactExternFrameRoots()
-	if (wasmGCBuilt && (gcHelperMayAllocate(helper) || compactConversion || managedAggregateHelpersForImage != 0 && in.managedFunctionAggregateMayAllocate(helper, args))) ||
+	if isBump {
+		needsState := helper == gcArrayAllocFixed || helper == gcArrayAllocFixedNative ||
+			helper == gcArrayAllocFixedV128Spill ||
+			(managedAggregateHelpersForImage != 0 && in.managedFunctionAggregateMayAllocate(helper, args))
+		if needsState {
+			state = in.publicGCState()
+			state.mu.Lock()
+			defer state.mu.Unlock()
+		}
+	} else if (wasmGCBuilt && (gcHelperMayAllocate(helper) || compactConversion || managedAggregateHelpersForImage != 0 && in.managedFunctionAggregateMayAllocate(helper, args))) ||
 		compactTableAllocationForImage && in.compactExternPersistentMayAllocate(helper, args) {
 		// Cancel reservations before Go allocation or a collecting fallback.
 		in.gc.CancelNativeAllocationBatch()

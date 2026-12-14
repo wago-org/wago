@@ -234,10 +234,12 @@ func (e *Engine) CallGuarded(code uintptr, serArgs []byte, linMemBase uintptr, t
 	goruntime.KeepAlive(j)
 	goruntime.KeepAlive(e)
 	if tc := TrapCode(loadTrap(trap)); tc != TrapNone {
+		err := trapErrorFromBuffer(tc, trap)
+		clearTrapUnlessInterrupted(trap)
 		if buildfeatures.StandaloneExceptionHandling {
 			j.ClearEHHandler()
 		}
-		return trapErrorFromBuffer(tc, trap)
+		return err
 	}
 	return nil
 }

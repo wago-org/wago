@@ -60,6 +60,12 @@ func (fn *WasmFunc) callGCPrepared() (err error) {
 	}
 	defer in.unlockNativeEntry(locked)
 	defer in.recoverBoundedNativeSyncPanic(&err)
+	if in.gc != nil {
+		if st := in.gc.V6Store(); st != nil && !st.IsNativeHeld() {
+			st.EnterNative()
+			defer st.LeaveNative()
+		}
+	}
 	if hasHostInvocationBindings() {
 		restore := bindHostInvocationParent(in, nil)
 		defer restore.restore()

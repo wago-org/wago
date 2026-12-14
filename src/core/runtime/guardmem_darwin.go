@@ -227,26 +227,69 @@ const (
 
 const maxGuardRegions = 256
 
-var (
-	guardRegions  [maxGuardRegions]guardRegion
-	guardRegionMu sync.Mutex
+type guardRegionSegment struct {
+	next    uintptr // offset 0: atomic *guardRegionSegment
+	entries [maxGuardRegions]guardRegion
+}
+
+const (
+	_ = uint(unsafe.Offsetof(guardRegionSegment{}.next) - 0)
+	_ = uint(0 - unsafe.Offsetof(guardRegionSegment{}.next))
+	_ = uint(unsafe.Offsetof(guardRegionSegment{}.entries) - 8)
+	_ = uint(8 - unsafe.Offsetof(guardRegionSegment{}.entries))
 )
+
+var (
+	guardRegions         [maxGuardRegions]guardRegion
+	guardRegionsOverflow uintptr               // atomic pointer to first overflow *guardRegionSegment
+	guardRegionSegments  []*guardRegionSegment // Go-rooted slice keeping overflow segments alive
+	guardRegionFree      []int                 // O(1) free-list of global slot IDs
+	guardRegionNext      int                   // next never-used global slot ID
+	guardRegionMu        sync.Mutex
+)
+
+func guardRegionSlotPtr(id int) *guardRegion {
+	segIdx, idx := id/maxGuardRegions, id%maxGuardRegions
+	if segIdx == 0 {
+		return &guardRegions[idx]
+	}
+	return &guardRegionSegments[segIdx-1].entries[idx]
+}
 
 func registerGuardRegion(start, end, linMem uintptr) error {
 	guardRegionMu.Lock()
 	defer guardRegionMu.Unlock()
-	for i := range guardRegions {
-		if guardRegions[i].start == 0 {
-			guardRegions[i].linMem = linMem
-			guardRegions[i].ownerLinMem = linMem
-			guardRegions[i].end = end
-			// Publish last; the signal handler acquire-loads start before it
-			// consumes the rest of the entry.
-			atomic.StoreUintptr(&guardRegions[i].start, start)
-			return nil
+
+	var r *guardRegion
+	if n := len(guardRegionFree); n > 0 {
+		id := guardRegionFree[n-1]
+		guardRegionFree = guardRegionFree[:n-1]
+		r = guardRegionSlotPtr(id)
+	} else {
+		id := guardRegionNext
+		segIdx := id / maxGuardRegions
+		if segIdx > len(guardRegionSegments) {
+			seg := new(guardRegionSegment)
+			segPtr := uintptr(unsafe.Pointer(seg))
+			if n := len(guardRegionSegments); n == 0 {
+				guardRegionSegments = append(guardRegionSegments, seg)
+				atomic.StoreUintptr(&guardRegionsOverflow, segPtr)
+			} else {
+				prev := guardRegionSegments[n-1]
+				guardRegionSegments = append(guardRegionSegments, seg)
+				atomic.StoreUintptr(&prev.next, segPtr)
+			}
 		}
+		guardRegionNext++
+		r = guardRegionSlotPtr(id)
 	}
-	return fmt.Errorf("guard region table full (%d)", maxGuardRegions)
+	r.linMem = linMem
+	r.ownerLinMem = linMem
+	r.end = end
+	// Publish last; the signal handler acquire-loads start before it
+	// consumes the rest of the entry.
+	atomic.StoreUintptr(&r.start, start)
+	return nil
 }
 
 func setGuardRegionOwner(start, ownerLinMem uintptr) {
@@ -256,6 +299,14 @@ func setGuardRegionOwner(start, ownerLinMem uintptr) {
 		if guardRegions[i].start == start {
 			atomic.StoreUintptr(&guardRegions[i].ownerLinMem, ownerLinMem)
 			return
+		}
+	}
+	for _, seg := range guardRegionSegments {
+		for i := range seg.entries {
+			if seg.entries[i].start == start {
+				atomic.StoreUintptr(&seg.entries[i].ownerLinMem, ownerLinMem)
+				return
+			}
 		}
 	}
 }
@@ -271,7 +322,20 @@ func unregisterGuardRegion(start uintptr) {
 			guardRegions[i].end = 0
 			guardRegions[i].linMem = 0
 			guardRegions[i].ownerLinMem = 0
+			guardRegionFree = append(guardRegionFree, i)
 			return
+		}
+	}
+	for sIdx, seg := range guardRegionSegments {
+		for i := range seg.entries {
+			if seg.entries[i].start == start {
+				atomic.StoreUintptr(&seg.entries[i].start, 0)
+				seg.entries[i].end = 0
+				seg.entries[i].linMem = 0
+				seg.entries[i].ownerLinMem = 0
+				guardRegionFree = append(guardRegionFree, (sIdx+1)*maxGuardRegions+i)
+				return
+			}
 		}
 	}
 }
@@ -306,14 +370,16 @@ func (e *Engine) CallGuarded(code uintptr, serArgs []byte, linMemBase uintptr, t
 	if interrupted {
 		return trapErrorFromBuffer(TrapInterrupted, trap)
 	}
-	enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
+	e.enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results))
 	goruntime.KeepAlive(serArgs)
 	goruntime.KeepAlive(trap)
 	goruntime.KeepAlive(results)
 	goruntime.KeepAlive(j)
 	goruntime.KeepAlive(e)
 	if tc := TrapCode(loadTrap(trap)); tc != TrapNone {
-		return trapErrorFromBuffer(tc, trap)
+		err := trapErrorFromBuffer(tc, trap)
+		clearTrapUnlessInterrupted(trap)
+		return err
 	}
 	return nil
 }

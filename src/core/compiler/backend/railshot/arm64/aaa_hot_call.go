@@ -160,11 +160,18 @@ func (f *fn) gcFramePrefixRoots(roots []nodeID, n int) []bool {
 // callees use the fast register ABI (args/result in registers); others go
 // through the wrapper (sp-buffer) ABI.
 func (f *fn) callInternal(localIdx int, ft *wasm.CompType, resHint int) error {
+	calleeNoGC := f.gcDisableLegacyHandleCast && localIdx >= 0 && localIdx < len(f.v6FuncNoGC) && f.v6FuncNoGC[localIdx]
 	var rootOffsets []uint32
 	var recordRoots bool
 	if buildfeatures.GC != 0 {
-		rootOffsets, recordRoots = f.prepareGCFrameCallsite(len(ft.Params))
-		defer func() { f.gcCallDeadRefMask = 0 }()
+		if calleeNoGC {
+			if f.gcFrameRoots != nil && f.gcFrameRoots.Candidate {
+				f.gcCallsiteIndex++
+			}
+		} else {
+			rootOffsets, recordRoots = f.prepareGCFrameCallsite(len(ft.Params))
+			defer func() { f.gcCallDeadRefMask = 0 }()
+		}
 	}
 	relocBase := len(f.relocs)
 	finishRoots := func() {
@@ -177,6 +184,7 @@ func (f *fn) callInternal(localIdx int, ft *wasm.CompType, resHint int) error {
 		}
 		f.gcFrameRoots.RecordCallsite(uint32(f.relocs[relocBase].at+4), 0, rootOffsets)
 	}
+	f.flushV6HoistedAllocPtr()
 	if f.opt(optRegABI) && (stagedTailRegisterABI(ft, f.stagedTailDescriptors) || (f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft))) {
 		if sigIsIntOnly(ft) || (f.gcDisableLegacyHandleCast && sigIsV6GPOnly(ft)) {
 			f.stats.call(callKindRegisterABI)
@@ -192,6 +200,7 @@ func (f *fn) callInternal(localIdx int, ft *wasm.CompType, resHint int) error {
 			f.emitMixedRegisterCall(localIdx, ft)
 		}
 		finishRoots()
+		f.reloadV6HoistedAllocPtr()
 		return nil
 	}
 	f.stats.call(callKindWrapper)
@@ -203,6 +212,7 @@ func (f *fn) callInternal(localIdx int, ft *wasm.CompType, resHint int) error {
 		f.relocs = append(f.relocs, f.newCallReloc(site, localIdx, false))
 	})
 	finishRoots()
+	f.reloadV6HoistedAllocPtr()
 	return nil
 }
 
@@ -292,6 +302,7 @@ func (f *fn) emitRegisterCall(localIdx int, ft *wasm.CompType, resHint int, pres
 // indirect BLR. Explicit operands avoid allocating a closure at every wasm call.
 func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins bool, localIdx int, indirect Reg) uint32 {
 	f.v6StructBaseLocal = 0
+	f.v6LastRefTestX15 = false
 	if indirect != regNone {
 		// Argument staging owns X0-X7, including a target selected under pressure.
 		f.a.MovReg64(X17, indirect)
@@ -351,10 +362,22 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 			deferred = append(deferred, deferredArg{target: intArgRegs[i], root: argRoots[i]})
 		}
 	}
+	calleeNoGC := f.gcDisableLegacyHandleCast && localIdx >= 0 && localIdx < len(f.v6FuncNoGC) && f.v6FuncNoGC[localIdx]
+	savedNoGC := f.v6NoGC
+	if calleeNoGC {
+		f.v6NoGC = true
+	}
+	var argResGP regMask
+	for i := 0; i < p && i < len(intArgRegs); i++ {
+		argResGP = argResGP.add(intArgRegs[i])
+	}
+	for i := 0; i < len(ft.Results) && i < len(intArgRegs); i++ {
+		argResGP = argResGP.add(intArgRegs[i])
+	}
 	var skipBelowMask uint64
 	var preservedBelow [8]storage
 	if p > 0 {
-		if !f.tracksGCFrameRoots() && f.ehTryDepth == 0 {
+		if f.ehTryDepth == 0 {
 			nBelow := d - p
 			if nBelow > len(preservedBelow) {
 				nBelow = len(preservedBelow)
@@ -364,23 +387,22 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 				if br.elemKind() != ekValue {
 					continue
 				}
-				if br.st.kind == stConst && br.st.typ != mtV128 {
+				if br.st.kind == stConst && br.st.typ != mtV128 && !br.st.hasGCRoot() {
 					skipBelowMask |= uint64(1) << uint(i)
 					preservedBelow[i] = br.st
 					continue
 				}
 				if br.st.kind == stLocalReg && br.st.typ != mtV128 {
 					locIdx := int(br.st.aux)
-					if locIdx != resHint && locIdx < len(f.locals) {
+					if locIdx != resHint && locIdx < len(f.locals) && !(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(locIdx))) {
 						preserved := f.calleeSavedABI && f.isCalleeSavedLocalIndex(locIdx)
-						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid &&
-							!(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(locIdx))) {
+						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid {
 							d := f.locals[locIdx]
 							if d.reg != regNone {
 								if d.isFloat {
 									preserved = !f.calleeClobbers[localIdx].fp.has(d.reg)
 								} else {
-									preserved = !f.calleeClobbers[localIdx].gp.has(d.reg)
+									preserved = !(f.calleeClobbers[localIdx].gp.union(argResGP)).has(d.reg)
 								}
 							}
 						}
@@ -406,9 +428,10 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 		f.discardDeadTerminalCallLocals()
 		if localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid {
 			// Wave-0 exact callee clobber summary: spill/invalidate only the
-			// physical GP and FP registers actually written by this leaf callee.
+			// physical GP and FP registers actually written by this leaf callee
+			// or by argument staging / return values.
 			f.publishCalleeSavedLocalsForEH()
-			gpClobbers := f.calleeClobbers[localIdx].gp
+			gpClobbers := f.calleeClobbers[localIdx].gp.union(argResGP)
 			fpClobbers := f.calleeClobbers[localIdx].fp
 			if f.calleeSavedABI {
 				gpClobbers &^= f.calleeSavedGPMask
@@ -430,6 +453,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 			f.spillLocalsForCall()
 		}
 	}
+	f.v6NoGC = savedNoGC
 
 	// Unpin the owned source registers, then resolve the parallel move into targets.
 	for _, m := range moves {
@@ -633,7 +657,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 // directCalleePreservesPins returns the module-precomputed leaf classification
 // for one direct target. This is compile-time only; execution stays a plain BL.
 func (f *fn) directCalleePreservesPins(localIdx int) bool {
-	if f.ehTryDepth != 0 {
+	if f.ehTryDepth != 0 || f.pinnedLocalMask&regMask(0xff) != 0 {
 		return false
 	}
 	if localIdx < 0 || localIdx >= len(f.calleeHints) {
@@ -823,7 +847,16 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	f.ld64(code, idxReg, 8)                         // entry code ptr (offset-0 entry)
 	f.trapIfZero(code, true, true, trapIndirectOOB) // null entry
 
-	if f.gcTypeSubtypingRefTest {
+	typedTableMatches := false
+	if tt, ok := f.m.TableType(tableIdx); ok && tt.Ref.Heap().Kind() == wasm.HeapTypeIndex {
+		tblTypeIdx := tt.Ref.Heap().Type().Index
+		if tblTypeIdx == typeIdx {
+			typedTableMatches = true
+		}
+	}
+	if typedTableMatches {
+		f.stats.peep("typed-table-type-check-elide")
+	} else if f.gcTypeSubtypingRefTest {
 		f.pinned = f.pinned.add(code)
 		identity := f.allocReg(maskOf(idxReg, code))
 		f.ld64(identity, idxReg, 8+runtime.TableEntryRefSlotOffset)
@@ -867,11 +900,12 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		}
 		return nil
 	}
-	// A private immutable table with no function imports can only contain this
-	// module's internal entries. The signature check above still protects mixed-
-	// type tables; after it succeeds, call the selected internal entry directly
-	// through the register ABI without redundant home-tag validation.
-	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.m.ImportedFuncCount() == 0 && len(ft.Results) <= 2 && sigFitsRegABI(ft) {
+	// A private immutable table with no function imports and no escaping local
+	// funcrefs can only contain this module's internal entries. The signature
+	// check above still protects mixed-type tables; after it succeeds, call the
+	// selected internal entry directly through the register ABI without
+	// redundant home-tag validation.
+	if tableIdx == 0 && f.opt(optRegABI) && f.immutableInternalEntries && f.m.ImportedFuncCount() == 0 && len(ft.Results) <= 2 && sigFitsRegABI(ft) {
 		f.pinned = f.pinned.remove(idxReg)
 		f.release(idxReg)
 		f.pinned = f.pinned.add(code)

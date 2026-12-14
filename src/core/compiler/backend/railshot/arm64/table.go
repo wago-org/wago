@@ -69,12 +69,15 @@ func (f *fn) tableEntryAddr(dst, tbl Reg) {
 // 8-byte compact-reference table. Funcref descriptors remain 32 bytes.
 func (f *fn) tableIsExternref(tableIdx uint32) bool {
 	tt, ok := f.m.TableType(tableIdx)
-	if !ok || tt.Ref.Exact() {
-		return ok && wasm.EqualValType(wasm.RefVal(tt.Ref), wasm.ExternRef)
+	if !ok {
+		return false
 	}
 	if tt.Ref.Heap().Kind() == wasm.HeapTypeIndex {
-		sub, ok := f.stagedStructType(tt.Ref.Heap().Type().Index)
+		sub, ok := f.m.TypeSubType(tt.Ref.Heap().Type().Index)
 		return ok && (sub.Comp.Kind == wasm.CompStruct || sub.Comp.Kind == wasm.CompArray)
+	}
+	if tt.Ref.Exact() {
+		return wasm.EqualValType(wasm.RefVal(tt.Ref), wasm.ExternRef)
 	}
 	if tt.Ref.Heap().Kind() != wasm.HeapAbs {
 		return false
@@ -99,14 +102,14 @@ func (f *fn) tableIsGCFrameRef(tableIdx uint32) bool {
 
 func (f *fn) tableIsGCObjectRef(tableIdx uint32) bool {
 	tt, ok := f.m.TableType(tableIdx)
-	if !ok || tt.Ref.Exact() {
+	if !ok {
 		return false
 	}
 	if tt.Ref.Heap().Kind() == wasm.HeapTypeIndex {
-		sub, ok := f.stagedStructType(tt.Ref.Heap().Type().Index)
+		sub, ok := f.m.TypeSubType(tt.Ref.Heap().Type().Index)
 		return ok && (sub.Comp.Kind == wasm.CompStruct || sub.Comp.Kind == wasm.CompArray)
 	}
-	if tt.Ref.Heap().Kind() != wasm.HeapAbs {
+	if tt.Ref.Exact() || tt.Ref.Heap().Kind() != wasm.HeapAbs {
 		return false
 	}
 	switch tt.Ref.Heap().Abs() {
@@ -207,6 +210,9 @@ func (f *fn) tableInit(r *wasm.Reader) error {
 	f.ld64(X14, X14, disp)
 	f.entryArrayAddr(X10, X14, externref)
 	f.shiftImm(shLSL, X11, entryStrideShift(externref), true)
+	if f.gcDisableLegacyHandleCast && externref {
+		f.emitV6TableBulkBarrier(X9, X11, true)
+	}
 	f.copyFwdLoop(X9, X10, X11) // was RepMovsb — forward byte copy (§4f)
 	f.setDepth(d - 3)
 	return nil
@@ -254,7 +260,11 @@ func (f *fn) tableCopy(r *wasm.Reader) error {
 	f.tableRangeEnd(X13, X10, X11, f.tableAddr64(srcTableIdx))
 	f.trapTableUnlessLE(X13, X12)
 	f.typedTableEntryAddr(X10, X14, srcTableIdx)
-	f.shiftImm(shLSL, X11, entryStrideShift(f.tableIsExternref(dstTableIdx)), true)
+	externref := f.tableIsExternref(dstTableIdx)
+	f.shiftImm(shLSL, X11, entryStrideShift(externref), true)
+	if f.gcDisableLegacyHandleCast && externref {
+		f.emitV6TableBulkBarrier(X9, X11, true)
+	}
 	f.cmpRR(X9, X10, true)
 	fwd := f.a.Bcond(condBE) // dst <= src → a forward copy cannot overwrite unread source
 	f.leaScaled(X13, X10, X11, 0, 0, true)
@@ -333,6 +343,9 @@ func (f *fn) externrefTableFill(tableIdx uint32) error {
 	f.ld64(X9, SP, f.spillOff(dstArg.st.slotIndex()))
 	f.canonicalizeTableOperand(X9, tableIdx)
 	f.typedTableEntryAddr(X9, X14, tableIdx)
+	if f.gcDisableLegacyHandleCast {
+		f.emitV6TableBulkBarrier(X9, X11, false)
+	}
 	f.fillExternrefEntries(X9, X11, X12)
 	f.setDepth(d - 3)
 	return nil
@@ -443,6 +456,9 @@ func (f *fn) externrefTableGrow(tableIdx uint32) error {
 	dst := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old).add(nw))
 	f.a.MovReg32(dst, old)
 	f.typedTableEntryAddr(dst, tbl, tableIdx)
+	if f.gcDisableLegacyHandleCast {
+		f.emitV6MarkDirtyGlobals()
+	}
 	f.fillExternrefEntries(dst, delta, ref)
 	f.st32(tbl, 0, nw)
 	f.pinned = f.pinned.remove(nw).remove(old).remove(tbl)
@@ -509,7 +525,22 @@ func (f *fn) tableSet(r *wasm.Reader) error {
 		return err
 	}
 	f.materializePendingTraps()
-	if f.gcStructHelpers && f.tableIsGCObjectRef(tableIdx) {
+	if (f.gcStructHelpers && f.tableIsGCObjectRef(tableIdx)) || (f.gcDisableLegacyHandleCast && f.tableIsExternref(tableIdx)) {
+		if f.gcDisableLegacyHandleCast && f.tableIsExternref(tableIdx) {
+			ref := f.materialize(f.popValue())
+			f.pinned = f.pinned.add(ref)
+			entry, tbl := f.checkedTableEntryAddr(f.materialize(f.popValue()), tableIdx)
+			f.pinned = f.pinned.add(entry)
+			f.emitV6GlobalSetBarrier(entry)
+			f.st64(entry, 0, ref)
+			f.pinned = f.pinned.remove(entry)
+			f.pinned = f.pinned.remove(ref)
+			f.release(entry)
+			f.release(tbl)
+			f.release(ref)
+			f.stats.peep("gc-v6-inline-table-set")
+			return nil
+		}
 		tt, ok := f.m.TableType(tableIdx)
 		if !ok {
 			return fmt.Errorf("arm64: GC table.set table %d type is unavailable", tableIdx)
@@ -568,8 +599,35 @@ func (f *fn) refFunc(r *wasm.Reader) error {
 	return nil
 }
 
-func (f *fn) refAsNonNull() {
+func (f *fn) refAsNonNull(r *wasm.Reader) {
 	f.materializePendingTraps()
+	// Under v6 GC with hardware 64 KiB null guard page, if ref.as_non_null is
+	// immediately followed by struct.get* (offset+16 <= 65536) or array.len,
+	// the very next instruction dereferences the cage object directly and faults
+	// to TrapNullReference on null with zero intervening side effects.
+	if f.gcDisableLegacyHandleCast && f.guardMode && r != nil {
+		peek := *r
+		if op, err := peek.Byte(); err == nil && op == 0xfb {
+			if sub, err := peek.U32(); err == nil {
+				elide := false
+				if sub == 15 { // array.len (reads offset 4 < 65536)
+					elide = true
+				} else if sub == 2 || sub == 3 || sub == 4 { // struct.get / get_s / get_u
+					if tidx, err := peek.U32(); err == nil {
+						if fidx, err := peek.U32(); err == nil {
+							if off, _, ok := f.v6StructFieldOffset(tidx, fidx); ok && off+16 <= 65536 {
+								elide = true
+							}
+						}
+					}
+				}
+				if elide {
+					f.stats.peep("gc-v6-ref-as-non-null-guard-elide")
+					return
+				}
+			}
+		}
+	}
 	value := f.popValue()
 	if f.gcDisableLegacyHandleCast && value.elemKind() == ekValue &&
 		(value.st.kind == stLocalReg || value.st.kind == stLocalRef) &&
@@ -581,7 +639,11 @@ func (f *fn) refAsNonNull() {
 	root := value.st.hasGCRoot()
 	ref := f.materialize(value)
 	f.trapIfZero(ref, true, true, trapNullReference)
-	f.pushReg(ref, mtI64).st.setGCRoot(root)
+	e := f.pushReg(ref, mtI64)
+	e.st.setGCRoot(root)
+	if f.gcDisableLegacyHandleCast {
+		f.v6NonNullStackID = f.s.id(e)
+	}
 }
 
 func (f *fn) refEq() {

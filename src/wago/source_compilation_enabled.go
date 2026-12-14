@@ -479,6 +479,13 @@ func compileWithValidatedModuleInner(
 	if err := frontend.RejectUnsupportedWithFeaturesFactsAndValidation(m, features, moduleFacts, &validationAnalysis); err != nil {
 		return nil, wrapContextError("compile", err)
 	}
+	gcOptChanged := false
+	if buildfeatures.GC != 0 && requiredByModule.IsEnabled(CoreFeatureGC) && cfg.features.IsEnabled(CoreFeatureGC) && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && !(codeProfileEnabled && cfg.codeProfile != nil) {
+		if shared.OptimizeWasmGCModuleInPlace(m) {
+			validationAnalysis.RebindForOptimizedCodeInPlace(m)
+			gcOptChanged = true
+		}
+	}
 	var gcBodyViews map[uint32]codegen.GCBodyView
 	if usePrivateGCView {
 		optionView, viewErr := buildGCOptionBodyViewWithLocalLimit(m, cfg.maxFunctionLocals)
@@ -517,9 +524,12 @@ func compileWithValidatedModuleInner(
 		dynamicBindings[i] = railshotImportBinding{Dynamic: true, ImportIndex: uint32(i), EHTransfer: features.ExceptionHandling}
 	}
 	pressureAt, pressure := compileMemoryPressure(len(wasmBytes))
-	genericGCExecution := gcStructProduct == stagedGCStructGeneric || gcArrayProduct == stagedGCArrayProductNewData || gcArrayProduct == stagedGCArrayProductNewElem || gcArrayProduct == stagedGCArrayProductGeneric
+	genericGCExecution := gcStructProduct == stagedGCStructGeneric || (v6FastGC && gcStructProduct == stagedGCStructExtern) || gcArrayProduct == stagedGCArrayProductNewData || gcArrayProduct == stagedGCArrayProductNewElem || gcArrayProduct == stagedGCArrayProductGeneric
 	collectorReferenceCallBoundary := nativeCollectorFrameRootsBuilt && moduleHasCollectorReferenceCallBoundary(m)
 	gcAllocationSites := nativeCollectorFrameRootsBuilt && moduleHasGCAllocationSitesWithValidation(m, &validationAnalysis)
+	if gcOptChanged && nativeCollectorFrameRootsBuilt {
+		gcAllocationSites = moduleHasGCAllocationSites(m)
+	}
 	// These exact source products retain their bounded persistent-root proof and
 	// fixed artifact image. Generic collector calls use frame-root maps.
 	boundedPersistentGCRoots := exactGCRefTestAbstractSource || exactGCExternSource || exactGCRefCastAbstractSource || exactGCBrOnCastAbstractSource || exactGCBrOnCastFailAbstractSource ||
@@ -533,11 +543,6 @@ func compileWithValidatedModuleInner(
 	var gcFrameRootDiagnostic string
 	var gcFrameRoots *shared.GCModuleFrameRootPlan
 	gcOptAnalysis := &validationAnalysis
-	if v6FastGC && !(codeProfileEnabled && cfg.codeProfile != nil) {
-		if shared.OptimizeWasmGCModuleInPlace(m) {
-			validationAnalysis.RebindForOptimizedCodeInPlace(m)
-		}
-	}
 	if nativeCollectorFrameRootsBuilt {
 		frameArg3 := genericGCExecution
 		if compiledArchitecture != 4 {
@@ -639,7 +644,7 @@ func compileWithValidatedModuleInner(
 	railshotConfigureGCTypeSubtypingTransitiveMismatchLink(gcTypeSubtypingTransitiveMismatchLinkSourceVariant, &compileOptions)
 	railshotConfigureGCTypeSubtypingNonFlatExport(exactGCTypeSubtypingNonFlatExportSource, &compileOptions)
 	railshotConfigureGCTypeSubtypingRefFuncGlobals(gcTypeSubtypingRefFuncGlobalsSourceVariant, &compileOptions)
-	useLazy := lazyCompilationEligible(
+	useLazy := !gcOptChanged && lazyCompilationEligible(
 		cfg, m, &validationAnalysis, requiredByModule, len(customInstructions),
 		exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers,
 	)
@@ -972,9 +977,19 @@ func compileWithValidatedModuleInner(
 		m.DropPostMetadataRetainedData()
 		lazyState.compactCode(wasmBytes)
 	}
+	compiled.gcV6ABI = v6FastGC
+	if !v6FastGC && buildfeatures.GC != 0 && requiredByModule.IsEnabled(CoreFeatureGC) && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) {
+		compiled.v6SourceBytes = append([]byte(nil), wasmBytes...)
+		cfgCopy := *cfg
+		compiled.v6CompileCfg = &cfgCopy
+		compiled.v6VariantBox = &v6CompiledVariantBox{}
+	}
 	published, err := publishCompilerCompiled(compiled)
-	if err != nil || staged == nil {
+	if err != nil {
 		return published, err
+	}
+	if staged == nil {
+		return published, nil
 	}
 	// The compiler snapshot already owns its copy. Rebase the compatibility
 	// view to the caller's original source before closing the temporary mapping.
@@ -995,13 +1010,6 @@ func compileWithValidatedModuleInner(
 			return nil, joinPrimary(errors.New("compile: invalid staged data range"), published.Close())
 		}
 		data.Bytes = wasmBytes[int(offset) : int(offset)+len(data.Bytes)]
-	}
-	published.gcV6ABI = v6FastGC
-	if !v6FastGC && buildfeatures.GC != 0 && requiredByModule.IsEnabled(CoreFeatureGC) && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) {
-		published.v6SourceBytes = append([]byte(nil), wasmBytes...)
-		cfgCopy := *cfg
-		published.v6CompileCfg = &cfgCopy
-		published.v6VariantBox = &v6CompiledVariantBox{}
 	}
 	return published, nil
 }

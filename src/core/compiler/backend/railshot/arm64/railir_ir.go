@@ -220,6 +220,21 @@ const (
 
 	// Trap
 	irUnreachable
+
+	// v6 WasmGC non-allocating ops (zero GC safepoints, X19 = CAGE_BASE)
+	irGCV6Decode      // arg0 = ref (mtI64) -> CAGE_BASE + (ref << 2), pure!
+	irGCV6AsNonNull   // arg0 = ref (mtI64) -> traps null if 0, returns ref
+	irGCV6ArrayLen    // arg0 = decodedAddr (mtI64) -> LDR W, [addr, #4] (mtI32)
+	irGCV6BoundsCheck // arg0 = idx (mtI32), arg1 = len (mtI32) -> CMP idx, len; B.HS trap
+	irGCV6StructGet   // arg0 = decodedAddr (mtI64), imm32 = byteOff, sub = irMemKind
+	irGCV6StructSet   // arg0 = addr (mtI64), arg1 = val, imm32 = byteOff, sub = irMemKind
+	irGCV6ArrayLoad   // arg0 = payloadAddr (mtI64), arg1 = idx (mtI32), sub = irMemKind
+	irGCV6ElemAddr    // arg0 = payloadAddr (mtI64), arg1 = idx (mtI32), sub = shift -> pure!
+	irGCV6RefTest     // arg0 = ref (mtI64), imm32 = typeIdx, sub = bit0:nullable -> mtI32 (pure!)
+	irGCV6RefCast     // arg0 = ref (mtI64), imm32 = typeIdx, sub = bit0:nullable -> mtI64 (traps cast fail)
+	irGCV6StructAlloc // imm32 = typeIdx, sub = bit0:zeroFields | bit1:ptrFree -> mtI64 WasmRef (nursery bump + cold slow)
+	irGCV6ArrayAlloc  // arg0 = len (mtI32), imm32 = typeIdx, imm64 = elemSize, sub = bit0:zeroElems | bit1:ptrFree | bit2:uniformInit -> mtI64 WasmRef
+	irGCV6RefFunc     // imm32 = funcIdx -> mtI64 TableEntry* (pure, untraced)
 )
 
 // Load/store sub-kinds encoded in irNode.sub.
@@ -235,10 +250,11 @@ const (
 	irMemI32S uint8 = 8 // 4B signed -> i64
 	irMemI32U uint8 = 9 // 4B unsigned -> i64
 	// Flags OR'd into irNode.sub for hoisted host bases and scaled indexing.
-	irMemHostBaseFlag  uint8 = 0x80 // arg0 is irHostBase (X26 + UXTW(addr)), imm32 is disp
-	irMemConstBaseFlag uint8 = 0x40 // arg2 is irHostConstBase (X26 + offset), arg0 is i32 index
-	irMemScaledIdxFlag uint8 = 0x20 // arg0 is unshifted index (KnownLZ >= log2(size)), use UXTW #s
-	irMemFlagMask      uint8 = 0xE0
+	irMemHostBaseFlag   uint8 = 0x80 // arg0 is irHostBase (X26 + UXTW(addr)), imm32 is disp
+	irMemConstBaseFlag  uint8 = 0x40 // arg2 is irHostConstBase (X26 + offset), arg0 is i32 index
+	irMemScaledIdxFlag  uint8 = 0x20 // arg0 is unshifted index (KnownLZ >= log2(size)), use UXTW #s
+	irMemRefBarrierFlag uint8 = 0x20 // irGCV6StructSet stores a traced WasmRef (emit SATB + dual-bit card barrier)
+	irMemFlagMask       uint8 = 0xE0
 )
 
 func (op irOp) isPure() bool {
@@ -249,7 +265,8 @@ func (op irOp) isPure() bool {
 		irI64DivS, irI64DivU, irI64RemS, irI64RemU,
 		irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
 		irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
-		irLoad, irGlobalGet, irMemSize, irMemGrow:
+		irLoad, irGlobalGet, irMemSize, irMemGrow,
+		irGCV6AsNonNull, irGCV6ArrayLen, irGCV6BoundsCheck, irGCV6StructGet, irGCV6StructSet, irGCV6ArrayLoad, irGCV6RefCast, irGCV6StructAlloc, irGCV6ArrayAlloc:
 		return false
 	default:
 		return true
@@ -266,7 +283,7 @@ func (op irOp) isCompare() bool {
 
 func (op irOp) hasResult() bool {
 	switch op {
-	case irNop, irGlobalSet, irStore, irMemCopy, irMemFill, irUnreachable, irSpillGap:
+	case irNop, irGlobalSet, irStore, irMemCopy, irMemFill, irUnreachable, irSpillGap, irGCV6StructSet, irGCV6BoundsCheck:
 		return false
 	default:
 		return true
@@ -279,6 +296,7 @@ type irNode struct {
 	sub      uint8  // mem kind or flags
 	dead     bool   // marked dead by DCE
 	remat    bool   // true if constant is rematerialized at uses (no reg/slot)
+	isGCRef  bool   // true if value holds a traced WasmGC WasmRef (for exact stackmaps)
 	arg0     uint16 // ValueID or extraArgs start or phiIdx
 	arg1     uint16 // ValueID or extraArgs count
 	arg2     uint16 // ValueID (for irSelect)
@@ -286,6 +304,7 @@ type irNode struct {
 	imm32    uint32 // offset / globalIdx / calleeIdx / paramIdx
 	imm64    uint64 // constant bits
 	physReg  Reg    // allocated physical register (or regNone if spilled/remat)
+	refKind  uint8  // 0=unknown, 1=nullable concrete struct/array ref, 2=non-null concrete struct/array ref
 	homeSlot int16  // packed spill slot index (>= 0) or railIRNoSlot
 	pos      int32  // linear program position assigned for regalloc
 }
@@ -376,6 +395,8 @@ type irFunc struct {
 	usedCSFP      regMask
 	hasAnyCall    bool
 	hasAnyLoop    bool
+	hasGCAlloc    bool
+	nonNullParams uint64
 
 	// Pooled scratch buffers reused across compilations (zero per-function heap allocs).
 	raLiveIn       []uint64
@@ -481,6 +502,8 @@ func resetIRFunc(f *irFunc) *irFunc {
 	f.usedCSFP = 0
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
+	f.hasGCAlloc = false
+	f.nonNullParams = 0
 	f.fused = f.fused[:0]
 	// Release oversized liveness/callsite buffers after mega-functions so steady-state
 	// pooled scratch stays small and keeps peak compile RSS low.

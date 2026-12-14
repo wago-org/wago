@@ -722,7 +722,8 @@ func (fn *WasmFunc) invokeGeneralAdmittedBody(args []uint64, argumentOwners *rai
 	}
 	if referenceSignaturesBuilt && fn.hasReferenceParams {
 		if collectorObjectTokensBuilt {
-			defer in.clearGCRefArgumentRoots()
+			argRootScope := in.beginGCRefArgumentRoots()
+			defer in.endGCRefArgumentRoots(argRootScope)
 		}
 		var err error
 		if *argumentOwners, err = railshotBeginPublicFuncrefArguments(in); err != nil {
@@ -736,6 +737,19 @@ func (fn *WasmFunc) invokeGeneralAdmittedBody(args []uint64, argumentOwners *rai
 	}
 	if len(in.hostLog) > 0 {
 		binary.LittleEndian.PutUint32(in.hostLog, 0)
+	}
+	if referenceSignaturesBuilt && fn.hasReferenceResults && in.gc != nil && in.gc.V6Store() != nil {
+		prevPendingResTypes := in.v6PendingResTypes
+		prevPendingCaptured := in.v6PendingCaptured
+		in.v6PendingResTypes = fn.resultTypes
+		in.v6PendingCaptured = false
+		defer func() {
+			if in.v6PendingCaptured {
+				in.clearV6PendingResultRoots()
+			}
+			in.v6PendingResTypes = prevPendingResTypes
+			in.v6PendingCaptured = prevPendingCaptured
+		}()
 	}
 	var executionErr error
 	if syncHostControlForImage && in.syncMode {

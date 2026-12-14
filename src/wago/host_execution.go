@@ -561,6 +561,13 @@ func (a *hostLoopActivation) dispatchParkedHost(active *Instance, ctrl uintptr, 
 		suspension := leaseOwner.suspendGCInvocation(id)
 		gcSuspension = &suspension
 	}
+	var v6ParkedActive, v6ParkedRoot bool
+	if collectorRuntimeForImage {
+		v6ParkedActive = active.parkV6ForHostCall()
+		if root != nil && root != active && root.gc != active.gc {
+			v6ParkedRoot = root.parkV6ForHostCall()
+		}
+	}
 	if localMu != nil {
 		localMu.Unlock()
 	} else {
@@ -606,7 +613,12 @@ func (a *hostLoopActivation) dispatchParkedHost(active *Instance, ctrl uintptr, 
 		} else {
 			nativeExecutionMu.Lock()
 		}
-		if nativeCollectorFrameRootsBuilt && foreignHostControlForImage {
+		if collectorRuntimeForImage && v6ParkedRoot {
+			root.unparkV6StoreOnly()
+		}
+		if collectorRuntimeForImage && v6ParkedActive {
+			active.unparkV6FromHostCall(activation, results)
+		} else if nativeCollectorFrameRootsBuilt && foreignHostControlForImage {
 			active.clearGCHostResultRoots(activation)
 		}
 		// Reuse only private, non-collector context with no intervening native
@@ -720,12 +732,27 @@ func (a *hostLoopActivation) dispatchSharedAtomicWait(active *Instance, ctrl uin
 		suspension := leaseOwner.suspendGCInvocation(a.context(active).id)
 		gcSuspension = &suspension
 	}
+	var v6ParkedActive, v6ParkedRoot bool
+	if collectorRuntimeForImage {
+		v6ParkedActive = active.parkV6ForHostCall()
+		if a.root != nil && a.root != active && a.root.gc != active.gc {
+			v6ParkedRoot = a.root.parkV6ForHostCall()
+		}
+	}
 	nativeExecutionMu.Unlock()
 	defer func() {
 		if nativeCollectorFrameRootsBuilt && gcSuspension != nil {
 			gcSuspension.resume()
 		}
 		nativeExecutionMu.Lock()
+		if collectorRuntimeForImage {
+			if v6ParkedRoot {
+				a.root.unparkV6StoreOnly()
+			}
+			if v6ParkedActive {
+				active.unparkV6StoreOnly()
+			}
+		}
 		nativeExecutionEpoch++
 		if err := active.bindNativeContext(); err != nil {
 			panic(invalidHostReference{err: err})

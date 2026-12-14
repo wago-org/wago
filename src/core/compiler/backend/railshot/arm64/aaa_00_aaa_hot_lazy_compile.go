@@ -188,6 +188,7 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 		}
 		hint.preparedTargets, hint.preparedLocal = immutablePreparedTableTargets(m, hint)
 		if hint.preparedLocal {
+			hint.internalEntries = !shared.LocalFuncRefsMayEscape(m)
 			hint.monomorphicTarget = immutableLocalTableTarget(m)
 		}
 		immTable = hint
@@ -806,6 +807,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		if fIdx >= 0 && fIdx < len(lc.hostAdapters) {
 			needAdapter = lc.hostAdapters[fIdx] || lc.tableTargetsQueued || moduleHasTailCall
 		}
+		sc.lazyCompile = true
 		fnCode, rl, internalOff, err := compileFunc(
 			lc.m, lc.opts.Codegen.Module.GCTypeLayouts, fIdx,
 			needAdapter,

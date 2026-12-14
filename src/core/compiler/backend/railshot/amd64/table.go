@@ -64,13 +64,16 @@ func (f *fn) tableEntryAddr(dst, tbl Reg) {
 // descriptors remain 32 bytes.
 func (f *fn) tableIsExternref(tableIdx uint32) bool {
 	tt, ok := f.m.TableType(tableIdx)
-	if !ok || tt.Ref.Exact() {
-		return ok && wasm.EqualValType(wasm.RefVal(tt.Ref), wasm.ExternRef)
+	if !ok {
+		return false
 	}
 	heap := tt.Ref.Heap()
 	if heap.Kind() == wasm.HeapTypeIndex {
-		sub, ok := f.stagedStructType(heap.Type().Index)
+		sub, ok := f.stagedGCType(heap.Type().Index)
 		return ok && (sub.Comp.Kind == wasm.CompStruct || sub.Comp.Kind == wasm.CompArray)
+	}
+	if tt.Ref.Exact() {
+		return wasm.EqualValType(wasm.RefVal(tt.Ref), wasm.ExternRef)
 	}
 	if heap.Kind() != wasm.HeapAbs {
 		return false
@@ -105,13 +108,16 @@ func (f *fn) tableIsCompactNonGCRef(tableIdx uint32) bool {
 
 func (f *fn) tableIsGCObjectRef(tableIdx uint32) bool {
 	tt, ok := f.m.TableType(tableIdx)
-	if !ok || tt.Ref.Exact() {
+	if !ok {
 		return false
 	}
 	heap := tt.Ref.Heap()
 	if heap.Kind() == wasm.HeapTypeIndex {
-		sub, ok := f.stagedStructType(heap.Type().Index)
+		sub, ok := f.stagedGCType(heap.Type().Index)
 		return ok && (sub.Comp.Kind == wasm.CompStruct || sub.Comp.Kind == wasm.CompArray)
+	}
+	if tt.Ref.Exact() {
+		return false
 	}
 	if heap.Kind() != wasm.HeapAbs {
 		return false
@@ -234,6 +240,9 @@ func (f *fn) tableInit(r *wasm.Reader) error {
 	f.a.Load64(R8, R8, disp)
 	f.entryArrayAddr(RSI, R8, externref)
 	f.a.ShiftImm(4, RCX, entryStrideShift(externref), true)
+	if f.gcV6ABI && externref {
+		f.emitV6TableBulkBarrier(RDI, RCX, true)
+	}
 	f.a.RepMovsb()
 	f.setDepth(d - 3)
 	return nil
@@ -312,6 +321,9 @@ func (f *fn) tableCopy(r *wasm.Reader) error {
 	externref := f.tableIsExternref(dstTableIdx)
 	f.typedTableEntryAddr(RSI, R8, srcTableIdx)
 	f.a.ShiftImm(4, RCX, entryStrideShift(externref), true)
+	if f.gcV6ABI && externref {
+		f.emitV6TableBulkBarrier(RDI, RCX, true)
+	}
 	f.a.Cmp64(RDI, RSI)
 	fwd := f.a.JccPlaceholder(condBE)
 	f.a.LeaScaled(RDX, RSI, RCX, 0, 0)
@@ -409,6 +421,9 @@ func (f *fn) externrefTableFill(tableIdx uint32) error {
 		f.a.MovRegReg32(RDI, RDI)
 	}
 	f.typedTableEntryAddr(RDI, R8, tableIdx)
+	if f.gcV6ABI {
+		f.emitV6TableBulkBarrier(RDI, RCX, false)
+	}
 	f.fillExternrefEntries(RDI, RCX, RAX)
 	f.setDepth(d - 3)
 	return nil
@@ -525,6 +540,9 @@ func (f *fn) externrefTableGrow(tableIdx uint32) error {
 	dst := max
 	f.a.MovRegReg32(dst, old)
 	f.typedTableEntryAddr(dst, tbl, tableIdx)
+	if f.gcV6ABI {
+		f.emitV6MarkDirtyGlobals()
+	}
 	f.fillExternrefEntries(dst, delta, ref)
 	f.a.Store32(tbl, 0, nw)
 	f.pinned = f.pinned.remove(nw).remove(old).remove(tbl)
@@ -599,6 +617,9 @@ func (f *fn) tableSet(r *wasm.Reader) error {
 	entry, tbl := f.checkedTableEntryAddr(f.materialize(f.popValue()), tableIdx)
 	f.pinned = f.pinned.add(entry)
 	if f.tableIsExternref(tableIdx) {
+		if f.gcV6ABI {
+			f.emitV6GlobalSetBarrier(entry)
+		}
 		f.a.Store64(entry, 0, ref)
 	} else {
 		f.copyFuncrefToEntry(ref, entry)

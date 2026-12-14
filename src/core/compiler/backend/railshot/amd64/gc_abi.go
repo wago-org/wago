@@ -10,13 +10,20 @@
 package amd64
 
 import (
+	"math/bits"
+
 	v6gc "github.com/wago-org/wago/internal/gc"
 	"github.com/wago-org/wago/internal/gc/cage"
 	v6types "github.com/wago-org/wago/internal/gc/types"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
+	coreruntime "github.com/wago-org/wago/src/core/runtime"
 	"github.com/wago-org/wago/src/core/runtime/abi"
 	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 )
+
+func (f *fn) gcNullGuardElide() bool {
+	return f.guardMode && coreruntime.GCGuardPageSupported
+}
 
 // Section 4.1 pinned amd64 GC registers (Hard Invariant 1: R14/g untouched).
 const (
@@ -67,7 +74,9 @@ func gcStorageToV6Storage(k gc.StorageKind) (v6types.StorageKind, bool) {
 		return v6types.StorageI32, true
 	case gc.StorageF32:
 		return v6types.StorageF32, true
-	case gc.StorageI64, gc.StorageF64, gc.StorageFuncRef, gc.StorageFuncRefNull, gc.StorageExternRef, gc.StorageExternRefNull:
+	case gc.StorageF64:
+		return v6types.StorageF64, true
+	case gc.StorageI64, gc.StorageFuncRef, gc.StorageFuncRefNull, gc.StorageExternRef, gc.StorageExternRefNull:
 		return v6types.StorageI64, true
 	case gc.StorageV128:
 		return v6types.StorageV128, true
@@ -191,7 +200,7 @@ func (f *fn) emitV6DirectStructGet(typeIndex, fieldIndex, sub uint32) bool {
 	ref := f.materialize(objElem)
 	// Zero-extend 32-bit WasmRef and check null (elided in guardMode when off < 64 KiB).
 	f.a.MovRegReg32(ref, ref)
-	if !f.guardMode {
+	if !f.gcNullGuardElide() {
 		f.a.TestSelf(ref, false)
 		f.trapIf(condE, trapNullReference)
 	}
@@ -264,7 +273,7 @@ func (f *fn) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 		f.fpinned = f.fpinned.add(fval)
 		ref := f.materialize(objElem)
 		f.a.MovRegReg32(ref, ref)
-		if !f.guardMode {
+		if !f.gcNullGuardElide() {
 			f.a.TestSelf(ref, false)
 			f.trapIf(condE, trapNullReference)
 		}
@@ -280,7 +289,7 @@ func (f *fn) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 		f.pinned |= maskOf(val)
 		ref := f.materialize(objElem)
 		f.a.MovRegReg32(ref, ref)
-		if !f.guardMode {
+		if !f.gcNullGuardElide() {
 			f.a.TestSelf(ref, false)
 			f.trapIf(condE, trapNullReference)
 		}
@@ -305,7 +314,7 @@ func (f *fn) emitV6DirectArrayLen() bool {
 	objElem := f.popValue()
 	ref := f.materialize(objElem)
 	f.a.MovRegReg32(ref, ref)
-	if !f.guardMode {
+	if !f.gcNullGuardElide() {
 		f.a.TestSelf(ref, false)
 		f.trapIf(condE, trapNullReference)
 	}
@@ -360,7 +369,7 @@ func (f *fn) emitV6DirectArrayGet(typeIndex, sub uint32) bool {
 	f.pinned |= maskOf(idx)
 	ref := f.materialize(objElem)
 	f.a.MovRegReg32(ref, ref)
-	if !f.guardMode {
+	if !f.gcNullGuardElide() {
 		f.a.TestSelf(ref, false)
 		f.trapIf(condE, trapNullReference)
 	}
@@ -480,7 +489,7 @@ func (f *fn) emitV6DirectArraySet(typeIndex uint32) bool {
 		f.pinned |= maskOf(idx)
 		ref := f.materialize(objElem)
 		f.a.MovRegReg32(ref, ref)
-		if !f.guardMode {
+		if !f.gcNullGuardElide() {
 			f.a.TestSelf(ref, false)
 			f.trapIf(condE, trapNullReference)
 		}
@@ -507,7 +516,7 @@ func (f *fn) emitV6DirectArraySet(typeIndex uint32) bool {
 		f.pinned |= maskOf(idx)
 		ref := f.materialize(objElem)
 		f.a.MovRegReg32(ref, ref)
-		if !f.guardMode {
+		if !f.gcNullGuardElide() {
 			f.a.TestSelf(ref, false)
 			f.trapIf(condE, trapNullReference)
 		}
@@ -1023,32 +1032,80 @@ func (f *fn) v6ArraySetShortcut(typeIndex uint32) int {
 	return done
 }
 
+func resolveV6SuperTypeIdx(m *wasm.Module, ownerFlatIdx uint32, idx wasm.TypeIdx) uint32 {
+	if !idx.Rec {
+		return idx.Index
+	}
+	base := uint32(0)
+	for i := range m.Types {
+		n := uint32(len(m.Types[i].SubTypes))
+		if ownerFlatIdx < base+n {
+			return base + idx.Index
+		}
+		base += n
+	}
+	return idx.Index
+}
+
+func (f *fn) v6TypeSuperDepth(typeIndex uint32) (depth int, isFinal bool, ok bool) {
+	if f.m == nil {
+		return 0, false, false
+	}
+	st, ok := f.m.TypeSubType(typeIndex)
+	if !ok || (st.Comp.Kind != wasm.CompStruct && st.Comp.Kind != wasm.CompArray) {
+		return 0, false, false
+	}
+	isFinal = st.Final
+	curIdx := typeIndex
+	cur := st
+	for len(cur.Supers) > 0 && depth < gc.NativeInstanceViewV6SuperDisplayMaxDepth {
+		depth++
+		nextIdx := resolveV6SuperTypeIdx(f.m, curIdx, cur.Supers[0])
+		next, nok := f.m.TypeSubType(nextIdx)
+		if !nok {
+			return 0, false, false
+		}
+		curIdx = nextIdx
+		cur = next
+	}
+	if len(cur.Supers) > 0 {
+		return gc.NativeInstanceViewV6SuperDisplayMaxDepth, isFinal, true
+	}
+	return depth, isFinal, true
+}
+
 // emitV6DirectRefTest lowers v6 ref.test / ref.test null in registers for
-// abstract types (i31, none, struct, array, eq, any) and final concrete
-// struct/array types (comparing 24-bit TypeID in [R12 + ref*4] >> 8).
+// abstract types (i31, none, struct, array, eq, any) and concrete struct/array
+// types (final or non-final up to supertype depth 15 via V6SuperDisplay).
 func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
-	isFinalConcrete := false
+	isConcrete := false
+	needSubtype := false
+	targetDepth := 0
 	if heap >= 0 {
 		if uint32(heap) > 4095 {
 			return false
 		}
-		target, ok := f.stagedGCType(uint32(heap))
-		if !ok || !target.Final || (target.Comp.Kind != wasm.CompStruct && target.Comp.Kind != wasm.CompArray) {
+		depth, isFinal, ok := f.v6TypeSuperDepth(uint32(heap))
+		if !ok {
 			return false
 		}
-		isFinalConcrete = true
+		if !isFinal && depth >= gc.NativeInstanceViewV6SuperDisplayMaxDepth {
+			return false
+		}
+		isConcrete = true
+		needSubtype = !isFinal
+		targetDepth = depth
 	} else if heap != -20 && heap != -15 && heap != -21 && heap != -22 && heap != -18 {
 		return false
 	}
 
 	ref := f.materialize(f.popValue())
-	f.a.MovRegReg32(ref, ref) // zero-extend 32-bit WasmRef
 	res := f.allocReg(maskOf(ref))
 
 	switch {
 	case heap == -15: // none
 		if nullable {
-			f.a.TestSelf(ref, false)
+			f.a.TestSelf(ref, true)
 			f.a.SetccReg(condE, res)
 		} else {
 			f.a.Xor32(res, res)
@@ -1062,7 +1119,7 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 		if nullable {
 			f.a.MovImm32(res, 1)
 		} else {
-			f.a.TestSelf(ref, false)
+			f.a.TestSelf(ref, true)
 			f.a.SetccReg(condNE, res)
 		}
 		f.release(ref)
@@ -1070,34 +1127,50 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 		f.stats.peep("gc-v6-ref-test-direct")
 		return true
 
-	case heap == -20: // i31: (ref & 1) != 0 (or ref == 0 if nullable)
+	case heap == -20: // i31: upper 32 bits == 0 && (ref & 1) != 0 (or ref == 0 if nullable)
+		tmp := f.allocReg(maskOf(ref) | maskOf(res))
 		f.a.MovRegReg32(res, ref)
 		f.a.AluRI(4, res, 1, false)
+		f.a.MovReg64(tmp, ref)
+		f.a.ShiftImm(5, tmp, 32, true)
+		f.a.TestSelf(tmp, false)
+		f.a.SetccReg(condE, tmp)
+		f.a.And32(res, tmp)
 		if nullable {
-			tmp := f.allocReg(maskOf(ref) | maskOf(res))
-			f.a.TestSelf(ref, false)
+			f.a.TestSelf(ref, true)
 			f.a.SetccReg(condE, tmp)
 			f.a.Or32(res, tmp)
-			f.release(tmp)
 		}
+		f.release(tmp)
 		f.release(ref)
 		f.pushReg(res, mtI32)
 		f.stats.peep("gc-v6-ref-test-direct")
 		return true
 	}
 
-	// Concrete final struct/array OR abstract struct (-21) / array (-22).
+	// Concrete final/non-final struct/array OR abstract struct (-21) / array (-22).
+	// Allocate ALL scratch registers BEFORE emitting any conditional jump so
+	// regalloc evictions/spills always dominate every post-join path.
 	tmp := f.allocReg(maskOf(ref) | maskOf(res))
-	var hdrReg Reg = regNone
-	if isFinalConcrete {
-		hdrReg = f.allocReg(maskOf(ref) | maskOf(res) | maskOf(tmp))
+	var viewReg, hdrReg Reg
+	if isConcrete {
+		viewReg = f.allocReg(maskOf(ref) | maskOf(res) | maskOf(tmp))
+		if needSubtype {
+			hdrReg = f.allocReg(maskOf(ref) | maskOf(res) | maskOf(tmp) | maskOf(viewReg))
+		}
 	}
 	f.a.Xor32(res, res)
 	var doneSites []int
 
-	// Null check.
-	f.a.TestSelf(ref, false)
+	// Null check (full 64-bit).
+	f.a.TestSelf(ref, true)
 	isNull := f.a.JccPlaceholder(condE)
+
+	// Reject 64-bit host externref handles (non-zero upper 32 bits).
+	f.a.MovReg64(tmp, ref)
+	f.a.ShiftImm(5, tmp, 32, true)
+	f.a.TestSelf(tmp, false)
+	doneSites = append(doneSites, f.a.JccPlaceholder(condNE))
 
 	// Reject i31 ((ref & 1) != 0).
 	f.a.TestImm8(ref, 1)
@@ -1114,20 +1187,48 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 	f.a.LeaScaled(tmp, gcCageBaseReg, ref, 2, 0)
 	f.a.Load32(tmp, tmp, 0)
 
-	if isFinalConcrete {
+	if isConcrete {
 		// Compare 24-bit TypeID: (header >> 8) == (wantHeader >> 8).
 		f.a.ShiftImm(5, tmp, 8, false)
-		f.a.Load64(hdrReg, RBX, -int32(abi.GCNativeViewPtrOffset))
+		f.a.Load64(viewReg, RBX, -int32(abi.GCNativeViewPtrOffset))
 		typeIndex := uint32(heap)
-		if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
-			f.a.Load32(hdrReg, hdrReg, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+		if !needSubtype {
+			if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+				f.a.Load32(viewReg, viewReg, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+			} else {
+				f.a.Load64(viewReg, viewReg, gc.NativeInstanceViewV6TypeHeadersOffset)
+				f.a.Load32(viewReg, viewReg, int32(typeIndex*4))
+			}
+			f.a.ShiftImm(5, viewReg, 8, false)
+			f.a.Cmp32(tmp, viewReg)
+			f.a.SetccReg(condE, res)
 		} else {
-			f.a.Load64(hdrReg, hdrReg, gc.NativeInstanceViewV6TypeHeadersOffset)
-			f.a.Load32(hdrReg, hdrReg, int32(typeIndex*4))
+			if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+				f.a.Load32(hdrReg, viewReg, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+			} else {
+				f.a.Load64(hdrReg, viewReg, gc.NativeInstanceViewV6TypeHeadersOffset)
+				f.a.Load32(hdrReg, hdrReg, int32(typeIndex*4))
+			}
+			f.a.ShiftImm(5, hdrReg, 8, false)
+			f.a.Cmp32(tmp, hdrReg)
+			exactHit := f.a.JccPlaceholder(condE)
+			// Subtype display check: tmp = objTypeID, hdrReg = targetTypeID, viewReg = view.
+			// Reuse res temporarily for len load, then MOV res, 0 (flag-preserving!) before JAE.
+			f.a.Load32(res, viewReg, gc.NativeInstanceViewV6SuperDisplayLenOffset)
+			f.a.Cmp32(tmp, res)
+			f.a.MovImm32(res, 0)
+			doneSites = append(doneSites, f.a.JccPlaceholder(condAE))
+			f.a.Load64(viewReg, viewReg, gc.NativeInstanceViewV6SuperDisplayOffset)
+			f.a.ShiftImm(4, tmp, 6, true) // objTypeID * 64
+			f.a.Add64(viewReg, tmp)
+			f.a.Load32(tmp, viewReg, int32(targetDepth*4))
+			f.a.Cmp32(tmp, hdrReg)
+			f.a.SetccReg(condE, res)
+			subDone := f.a.JmpPlaceholder()
+			f.a.PatchRel32(exactHit, f.a.Len())
+			f.a.MovImm32(res, 1)
+			f.a.PatchRel32(subDone, f.a.Len())
 		}
-		f.a.ShiftImm(5, hdrReg, 8, false)
-		f.a.Cmp32(tmp, hdrReg)
-		f.a.SetccReg(condE, res)
 	} else {
 		// Abstract struct (-21) vs array (-22): check HeaderFlagIsArray bit.
 		f.a.TestImm8(tmp, byte(v6types.HeaderFlagIsArray))
@@ -1148,8 +1249,11 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 	for _, s := range doneSites {
 		f.a.PatchRel32(s, end)
 	}
-	if hdrReg != regNone {
-		f.release(hdrReg)
+	if isConcrete {
+		if needSubtype {
+			f.release(hdrReg)
+		}
+		f.release(viewReg)
 	}
 	f.release(tmp)
 	f.release(ref)
@@ -1159,29 +1263,36 @@ func (f *fn) emitV6DirectRefTest(heap int64, nullable bool) bool {
 }
 
 // emitV6DirectRefCast lowers v6 ref.cast / ref.cast null in registers for
-// abstract types (i31, none, struct, array, any) and final concrete struct/array types.
+// abstract types (i31, none, struct, array, any) and concrete struct/array types
+// (final or non-final up to supertype depth 15 via V6SuperDisplay).
 func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
-	isFinalConcrete := false
+	isConcrete := false
+	needSubtype := false
+	targetDepth := 0
 	if heap >= 0 {
 		if uint32(heap) > 4095 {
 			return false
 		}
-		target, ok := f.stagedGCType(uint32(heap))
-		if !ok || !target.Final || (target.Comp.Kind != wasm.CompStruct && target.Comp.Kind != wasm.CompArray) {
+		depth, isFinal, ok := f.v6TypeSuperDepth(uint32(heap))
+		if !ok {
 			return false
 		}
-		isFinalConcrete = true
+		if !isFinal && depth >= gc.NativeInstanceViewV6SuperDisplayMaxDepth {
+			return false
+		}
+		isConcrete = true
+		needSubtype = !isFinal
+		targetDepth = depth
 	} else if heap != -20 && heap != -15 && heap != -21 && heap != -22 && heap != -18 {
 		return false
 	}
 
 	ref := f.materialize(f.popValue())
-	f.a.MovRegReg32(ref, ref)
 
 	switch {
 	case heap == -18: // any
 		if !nullable {
-			f.a.TestSelf(ref, false)
+			f.a.TestSelf(ref, true)
 			f.trapIf(condE, trapCastFailure)
 		}
 		f.pushReg(ref, mtI64)
@@ -1191,7 +1302,7 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 
 	case heap == -15: // none
 		if nullable {
-			f.a.TestSelf(ref, false)
+			f.a.TestSelf(ref, true)
 			f.trapIf(condNE, trapCastFailure)
 		} else {
 			f.trapAlways(trapCastFailure)
@@ -1202,39 +1313,54 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 		return true
 
 	case heap == -20: // i31
+		tmp := f.allocReg(maskOf(ref))
 		doneNull := -1
-		f.a.TestSelf(ref, false)
+		f.a.TestSelf(ref, true)
 		if nullable {
 			doneNull = f.a.JccPlaceholder(condE)
 		} else {
 			f.trapIf(condE, trapCastFailure)
 		}
+		f.a.MovReg64(tmp, ref)
+		f.a.ShiftImm(5, tmp, 32, true)
+		f.a.TestSelf(tmp, false)
+		f.trapIf(condNE, trapCastFailure)
 		f.a.TestImm8(ref, 1)
 		f.trapIf(condE, trapCastFailure)
 		if doneNull >= 0 {
 			f.a.PatchRel32(doneNull, f.a.Len())
 		}
+		f.release(tmp)
 		f.pushReg(ref, mtI64)
 		f.markTopGCReference()
 		f.stats.peep("gc-v6-ref-cast-direct")
 		return true
 	}
 
-	// Concrete final struct/array OR abstract struct (-21) / array (-22).
-	// Allocate scratch registers before the nullable fast-exit branch so any
-	// spill/relinquish stores execute unconditionally on both paths.
+	// Concrete final/non-final struct/array OR abstract struct (-21) / array (-22).
+	// Allocate ALL scratch registers BEFORE emitting any conditional jump.
 	tmp := f.allocReg(maskOf(ref))
-	var hdrReg Reg = regNone
-	if isFinalConcrete {
-		hdrReg = f.allocReg(maskOf(ref) | maskOf(tmp))
+	var viewReg, hdrReg, lenReg Reg
+	if isConcrete {
+		viewReg = f.allocReg(maskOf(ref) | maskOf(tmp))
+		if needSubtype {
+			hdrReg = f.allocReg(maskOf(ref) | maskOf(tmp) | maskOf(viewReg))
+			lenReg = f.allocReg(maskOf(ref) | maskOf(tmp) | maskOf(viewReg) | maskOf(hdrReg))
+		}
 	}
 	doneNull := -1
-	f.a.TestSelf(ref, false)
+	f.a.TestSelf(ref, true)
 	if nullable {
 		doneNull = f.a.JccPlaceholder(condE)
 	} else {
 		f.trapIf(condE, trapCastFailure)
 	}
+	// Reject 64-bit host externref handles (non-zero upper 32 bits).
+	f.a.MovReg64(tmp, ref)
+	f.a.ShiftImm(5, tmp, 32, true)
+	f.a.TestSelf(tmp, false)
+	f.trapIf(condNE, trapCastFailure)
+
 	f.a.TestImm8(ref, 1)
 	f.trapIf(condNE, trapCastFailure)
 
@@ -1247,19 +1373,41 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 	f.a.LeaScaled(tmp, gcCageBaseReg, ref, 2, 0)
 	f.a.Load32(tmp, tmp, 0)
 
-	if isFinalConcrete {
+	if isConcrete {
 		f.a.ShiftImm(5, tmp, 8, false)
-		f.a.Load64(hdrReg, RBX, -int32(abi.GCNativeViewPtrOffset))
+		f.a.Load64(viewReg, RBX, -int32(abi.GCNativeViewPtrOffset))
 		typeIndex := uint32(heap)
-		if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
-			f.a.Load32(hdrReg, hdrReg, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+		if !needSubtype {
+			if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+				f.a.Load32(viewReg, viewReg, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+			} else {
+				f.a.Load64(viewReg, viewReg, gc.NativeInstanceViewV6TypeHeadersOffset)
+				f.a.Load32(viewReg, viewReg, int32(typeIndex*4))
+			}
+			f.a.ShiftImm(5, viewReg, 8, false)
+			f.a.Cmp32(tmp, viewReg)
+			f.trapIf(condNE, trapCastFailure)
 		} else {
-			f.a.Load64(hdrReg, hdrReg, gc.NativeInstanceViewV6TypeHeadersOffset)
-			f.a.Load32(hdrReg, hdrReg, int32(typeIndex*4))
+			if typeIndex < gc.NativeInstanceViewV6InlineHeadersCount {
+				f.a.Load32(hdrReg, viewReg, int32(gc.NativeInstanceViewV6InlineHeadersOffset+typeIndex*4))
+			} else {
+				f.a.Load64(hdrReg, viewReg, gc.NativeInstanceViewV6TypeHeadersOffset)
+				f.a.Load32(hdrReg, hdrReg, int32(typeIndex*4))
+			}
+			f.a.ShiftImm(5, hdrReg, 8, false)
+			f.a.Cmp32(tmp, hdrReg)
+			exactHit := f.a.JccPlaceholder(condE)
+			f.a.Load32(lenReg, viewReg, gc.NativeInstanceViewV6SuperDisplayLenOffset)
+			f.a.Cmp32(tmp, lenReg)
+			f.trapIf(condAE, trapCastFailure)
+			f.a.Load64(viewReg, viewReg, gc.NativeInstanceViewV6SuperDisplayOffset)
+			f.a.ShiftImm(4, tmp, 6, true) // objTypeID * 64
+			f.a.Add64(viewReg, tmp)
+			f.a.Load32(tmp, viewReg, int32(targetDepth*4))
+			f.a.Cmp32(tmp, hdrReg)
+			f.trapIf(condNE, trapCastFailure)
+			f.a.PatchRel32(exactHit, f.a.Len())
 		}
-		f.a.ShiftImm(5, hdrReg, 8, false)
-		f.a.Cmp32(tmp, hdrReg)
-		f.trapIf(condNE, trapCastFailure)
 	} else {
 		f.a.TestImm8(tmp, byte(v6types.HeaderFlagIsArray))
 		if heap == -21 {
@@ -1271,8 +1419,12 @@ func (f *fn) emitV6DirectRefCast(heap int64, nullable bool) bool {
 	if doneNull >= 0 {
 		f.a.PatchRel32(doneNull, f.a.Len())
 	}
-	if hdrReg != regNone {
-		f.release(hdrReg)
+	if isConcrete {
+		if needSubtype {
+			f.release(lenReg)
+			f.release(hdrReg)
+		}
+		f.release(viewReg)
 	}
 	f.release(tmp)
 	f.pushReg(ref, mtI64)
@@ -1326,7 +1478,7 @@ func (f *fn) emitV6DirectArrayFill(typeIndex uint32) bool {
 	f.pinned |= maskOf(arrReg)
 
 	f.a.MovRegReg32(arrReg, arrReg)
-	if !f.guardMode {
+	if !f.gcNullGuardElide() {
 		f.a.TestSelf(arrReg, false)
 		f.trapIf(condE, trapNullReference)
 	}
@@ -1404,31 +1556,50 @@ func (f *fn) emitV6DirectArrayCopy(dstType, srcType uint32) bool {
 		return false
 	}
 
-	// Stack args: dst, d (dstOff), src, s (srcOff), n (count).
-	nElem := f.popValue()
-	sElem := f.popValue()
-	srcElem := f.popValue()
-	dElem := f.popValue()
-	dstElem := f.popValue()
+	// Decline if any of the top 5 operands is a deferred expression (e.g.
+	// div/rem/shift needing fixed RAX/RDX/RCX via condense) or deferred mem load,
+	// so popValue() below never invokes condense while earlier operands are pinned.
+	cur := f.s.back()
+	for k := 0; k < 5; k++ {
+		if cur == nil || cur == f.s.head || cur.elemKind() != ekValue || cur.st.kind == stMemRef {
+			return false
+		}
+		cur = f.s.prev(cur)
+	}
 
-	nReg := f.materialize(nElem)
+	// Ensure at least 6 unpinned allocatable GPRs are available (5 operands + 1
+	// scratch) without evicting pinned locals, lsConstZero pins, value-pinned
+	// globals, or borrowed regional interval locals.
+	var availMask regMask
+	for _, r := range gpAlloc {
+		availMask |= maskOf(r)
+	}
+	availMask &^= f.reserved | f.pinned | f.pinnedLocalMask
+	if bits.OnesCount32(uint32(availMask)) < 6 {
+		return false
+	}
+
+	// Stack args: dst, d (dstOff), src, s (srcOff), n (count).
+	// Pop and materialize one operand at a time so remaining operands stay on
+	// f.s (preserving any stLocalReg/stMemRef borrow tracking) until consumed.
+	nReg := f.materialize(f.popValue())
 	f.pinned |= maskOf(nReg)
-	sReg := f.materialize(sElem)
+	sReg := f.materialize(f.popValue())
 	f.pinned |= maskOf(sReg)
-	srcReg := f.materialize(srcElem)
+	srcReg := f.materialize(f.popValue())
 	f.pinned |= maskOf(srcReg)
-	dReg := f.materialize(dElem)
+	dReg := f.materialize(f.popValue())
 	f.pinned |= maskOf(dReg)
-	dstReg := f.materialize(dstElem)
+	dstReg := f.materialize(f.popValue())
 	f.pinned |= maskOf(dstReg)
 
 	f.a.MovRegReg32(dstReg, dstReg)
-	if !f.guardMode {
+	if !f.gcNullGuardElide() {
 		f.a.TestSelf(dstReg, false)
 		f.trapIf(condE, trapNullReference)
 	}
 	f.a.MovRegReg32(srcReg, srcReg)
-	if !f.guardMode {
+	if !f.gcNullGuardElide() {
 		f.a.TestSelf(srcReg, false)
 		f.trapIf(condE, trapNullReference)
 	}
@@ -1440,21 +1611,25 @@ func (f *fn) emitV6DirectArrayCopy(dstType, srcType uint32) bool {
 	f.a.LeaScaled(srcReg, gcCageBaseReg, srcReg, 2, 0)
 
 	tmp := f.allocReg(maskOf(dstReg) | maskOf(srcReg) | maskOf(dReg) | maskOf(sReg) | maskOf(nReg))
-	lenReg := f.allocReg(maskOf(dstReg) | maskOf(srcReg) | maskOf(dReg) | maskOf(sReg) | maskOf(nReg) | maskOf(tmp))
-	// Check d+n <= dstLen.
-	f.a.MovReg64(tmp, dReg)
-	f.a.Add64(tmp, nReg)
-	f.a.Load32(lenReg, dstReg, v6types.ArrayLengthOffset)
-	f.a.Cmp64(tmp, lenReg)
+	// Dereference both dst and src lengths BEFORE any OOB bounds check so that in
+	// guardMode a null src traps with trapNullReference even when d+n > dstLen.
+	// Use a single scratch reg (tmp) with overflow-free subtraction checks.
+	f.a.Load32(tmp, dstReg, v6types.ArrayLengthOffset)
+	f.a.Load32(tmp, srcReg, v6types.ArrayLengthOffset)
+	// Check n <= srcLen && s <= srcLen - n.
+	f.a.Cmp64(nReg, tmp)
+	f.trapIf(condA, trapBuiltin)
+	f.a.Sub32(tmp, nReg)
+	f.a.Cmp64(sReg, tmp)
 	f.trapIf(condA, trapBuiltin)
 
-	// Check s+n <= srcLen.
-	f.a.MovReg64(tmp, sReg)
-	f.a.Add64(tmp, nReg)
-	f.a.Load32(lenReg, srcReg, v6types.ArrayLengthOffset)
-	f.a.Cmp64(tmp, lenReg)
+	// Check n <= dstLen && d <= dstLen - n.
+	f.a.Load32(tmp, dstReg, v6types.ArrayLengthOffset)
+	f.a.Cmp64(nReg, tmp)
 	f.trapIf(condA, trapBuiltin)
-	f.release(lenReg)
+	f.a.Sub32(tmp, nReg)
+	f.a.Cmp64(dReg, tmp)
+	f.trapIf(condA, trapBuiltin)
 
 	f.a.TestSelf(nReg, true)
 	doneEmpty := f.a.JccPlaceholder(condE)
@@ -1505,4 +1680,222 @@ func (f *fn) emitV6DirectArrayCopy(dstType, srcType uint32) bool {
 	f.release(nReg)
 	f.stats.peep("gc-v6-array-copy-direct")
 	return true
+}
+
+// emitV6MarkDirtyGlobals sets MutatorCtx.DirtyGlobals = 1 (required for
+// ResetEpoch fast-path soundness whenever a root table/global slot may receive
+// a nursery reference). Clobbers no GPRs (only flags).
+func (f *fn) emitV6MarkDirtyGlobals() {
+	f.a.TestSelf(gcMutatorCtxReg, true)
+	skip := f.a.JccPlaceholder(condE)
+	f.a.StoreImm32Mem(gcMutatorCtxReg, int32(v6gc.CtxOffDirtyGlobals), 1)
+	f.a.PatchRel32(skip, f.a.Len())
+}
+
+// emitV6SATBFlushAllRegs saves all caller-saved GPRs (RAX, RCX, RDX, RSI, RDI,
+// R8..R11) and all 16 128-bit XMM registers (XMM0..XMM15), invokes gcSATBFlush
+// via hcTrampoline (which preserves RBX/RBP/R12..R15 and triggers no GC), and
+// restores all saved registers.
+func (f *fn) emitV6SATBFlushAllRegs() {
+	f.checkPauseSaveRestore(func() {
+		const frameBytes = 336 // 9*8 (GPRs) + 8 pad + 16*16 (XMM0..15) = 336 (16B aligned)
+		f.a.AluRI(5, RSP, frameBytes, true)
+		f.a.Store64(RSP, 0, RAX)
+		f.a.Store64(RSP, 8, RCX)
+		f.a.Store64(RSP, 16, RDX)
+		f.a.Store64(RSP, 24, RSI)
+		f.a.Store64(RSP, 32, RDI)
+		f.a.Store64(RSP, 40, R8)
+		f.a.Store64(RSP, 48, R9)
+		f.a.Store64(RSP, 56, R10)
+		f.a.Store64(RSP, 64, R11)
+		for x := Reg(0); x < 16; x++ {
+			f.a.MovdquStoreDisp(RSP, 80+int32(x)*16, x)
+		}
+		f.a.Load64(R8, RBX, -int32(offCustomCtx))
+		f.a.StoreImm32Mem(R8, hcImportIdx, int32(gcStructDispatchBit|gcSATBFlush))
+		f.a.StoreImm32Mem(R8, hcNArgs, 0)
+		f.a.CallMem(R8, hcTrampoline)
+		for x := Reg(0); x < 16; x++ {
+			f.a.MovdquLoadDisp(x, RSP, 80+int32(x)*16)
+		}
+		f.a.Load64(R11, RSP, 64)
+		f.a.Load64(R10, RSP, 56)
+		f.a.Load64(R9, RSP, 48)
+		f.a.Load64(R8, RSP, 40)
+		f.a.Load64(RDI, RSP, 32)
+		f.a.Load64(RSI, RSP, 24)
+		f.a.Load64(RDX, RSP, 16)
+		f.a.Load64(RCX, RSP, 8)
+		f.a.Load64(RAX, RSP, 0)
+		f.a.AluRI(0, RSP, frameBytes, true)
+	})
+}
+
+// emitV6GlobalSetBarrier implements Hard Invariant 6 for global.set and
+// table.set of any/extern/exn on AMD64: sets MutatorCtx.DirtyGlobals = 1 and,
+// if MarkActive != 0, appends oldVal from [cell] to the SATB buffer (flushing
+// via gcSATBFlush if full). Preserves all GPRs and XMMs.
+func (f *fn) emitV6GlobalSetBarrier(cell Reg) {
+	f.a.TestSelf(gcMutatorCtxReg, true)
+	skipAll := f.a.JccPlaceholder(condE)
+	f.a.StoreImm32Mem(gcMutatorCtxReg, int32(v6gc.CtxOffDirtyGlobals), 1)
+	f.a.CmpImm32Mem(gcMutatorCtxReg, int32(v6gc.CtxOffMarkActive), 0)
+	skipSATB := f.a.JccPlaceholder(condE)
+
+	f.checkPauseSaveRestore(func() {
+		f.a.AluRI(5, RSP, 32, true)
+		f.a.Store64(RSP, 0, RAX)
+		f.a.Store64(RSP, 8, RCX)
+		f.a.Store64(RSP, 16, RDX)
+
+		f.a.Load64(RAX, cell, 0)
+		f.a.TestSelf(RAX, true)
+		skipNull := f.a.JccPlaceholder(condE)
+		// Skip 64-bit host externref tokens / funcref descriptors (upper 32 bits != 0).
+		f.a.MovReg64(RCX, RAX)
+		f.a.ShiftImm(5, RCX, 32, true)
+		f.a.TestSelf(RCX, true)
+		skipHighBits := f.a.JccPlaceholder(condNE)
+		f.a.Load64(RCX, gcMutatorCtxReg, int32(v6gc.CtxOffSATBCur))
+		f.a.Load64(RDX, gcMutatorCtxReg, int32(v6gc.CtxOffSATBEnd))
+		f.a.TestSelf(RCX, true)
+		needFlushZero := f.a.JccPlaceholder(condE)
+		f.a.Cmp64(RCX, RDX)
+		haveSpace := f.a.JccPlaceholder(condB)
+
+		f.a.PatchRel32(needFlushZero, f.a.Len())
+		f.emitV6SATBFlushAllRegs()
+		f.a.Load64(RCX, gcMutatorCtxReg, int32(v6gc.CtxOffSATBCur))
+		f.a.Load64(RDX, gcMutatorCtxReg, int32(v6gc.CtxOffSATBEnd))
+		f.a.TestSelf(RCX, true)
+		skipStillNoBuf := f.a.JccPlaceholder(condE)
+		f.a.Cmp64(RCX, RDX)
+		skipStillFull := f.a.JccPlaceholder(condAE)
+
+		f.a.PatchRel32(haveSpace, f.a.Len())
+		f.a.Store32(RCX, 0, RAX)
+		f.a.AluRI(0, RCX, 4, true)
+		f.a.Store64(gcMutatorCtxReg, int32(v6gc.CtxOffSATBCur), RCX)
+
+		doneSATB := f.a.Len()
+		f.a.PatchRel32(skipNull, doneSATB)
+		f.a.PatchRel32(skipHighBits, doneSATB)
+		f.a.PatchRel32(skipStillNoBuf, doneSATB)
+		f.a.PatchRel32(skipStillFull, doneSATB)
+		f.a.Load64(RDX, RSP, 16)
+		f.a.Load64(RCX, RSP, 8)
+		f.a.Load64(RAX, RSP, 0)
+		f.a.AluRI(0, RSP, 32, true)
+	})
+
+	done := f.a.Len()
+	f.a.PatchRel32(skipAll, done)
+	f.a.PatchRel32(skipSATB, done)
+}
+
+// emitV6TableBulkBarrier sets MutatorCtx.DirtyGlobals = 1 and, if MarkActive != 0,
+// logs every non-zero 32-bit ref in the 8-byte-strided table slot range
+// [dstReg, dstReg + countReg*(1 or 8)) to SATB. Preserves all GPRs and XMMs.
+func (f *fn) emitV6TableBulkBarrier(dstReg, countReg Reg, countIsBytes bool) {
+	f.a.TestSelf(gcMutatorCtxReg, true)
+	skipAll := f.a.JccPlaceholder(condE)
+	f.a.StoreImm32Mem(gcMutatorCtxReg, int32(v6gc.CtxOffDirtyGlobals), 1)
+	f.a.CmpImm32Mem(gcMutatorCtxReg, int32(v6gc.CtxOffMarkActive), 0)
+	skipSATB := f.a.JccPlaceholder(condE)
+	f.a.TestSelf(countReg, true)
+	skipEmpty := f.a.JccPlaceholder(condE)
+
+	f.checkPauseSaveRestore(func() {
+		f.a.AluRI(5, RSP, 48, true)
+		f.a.Store64(RSP, 0, RAX)
+		f.a.Store64(RSP, 8, RCX)
+		f.a.Store64(RSP, 16, RDX)
+		f.a.Store64(RSP, 24, RSI)
+		f.a.Store64(RSP, 32, R8)
+		// Compute R8 = curPtr (dstReg), RDX = endPtr.
+		if countIsBytes {
+			f.a.LeaScaled(RDX, dstReg, countReg, 0, 0)
+		} else {
+			f.a.LeaScaled(RDX, dstReg, countReg, 3, 0)
+		}
+		f.a.MovReg64(R8, dstReg)
+
+		loopHead := f.a.Len()
+		f.a.Load64(RAX, R8, 0)
+		f.a.TestSelf(RAX, true)
+		skipZero := f.a.JccPlaceholder(condE)
+		// Skip 64-bit host externref tokens (upper 32 bits != 0).
+		f.a.MovReg64(RCX, RAX)
+		f.a.ShiftImm(5, RCX, 32, true)
+		f.a.TestSelf(RCX, true)
+		skipHigh := f.a.JccPlaceholder(condNE)
+		f.a.Load64(RCX, gcMutatorCtxReg, int32(v6gc.CtxOffSATBCur))
+		f.a.Load64(RSI, gcMutatorCtxReg, int32(v6gc.CtxOffSATBEnd))
+		f.a.TestSelf(RCX, true)
+		needFlushZero := f.a.JccPlaceholder(condE)
+		f.a.Cmp64(RCX, RSI)
+		haveSpace := f.a.JccPlaceholder(condB)
+
+		f.a.PatchRel32(needFlushZero, f.a.Len())
+		f.emitV6SATBFlushAllRegs()
+		f.a.Load64(RCX, gcMutatorCtxReg, int32(v6gc.CtxOffSATBCur))
+		f.a.Load64(RSI, gcMutatorCtxReg, int32(v6gc.CtxOffSATBEnd))
+		f.a.TestSelf(RCX, true)
+		skipStillNoBuf := f.a.JccPlaceholder(condE)
+		f.a.Cmp64(RCX, RSI)
+		skipStillFull := f.a.JccPlaceholder(condAE)
+
+		f.a.PatchRel32(haveSpace, f.a.Len())
+		f.a.Store32(RCX, 0, RAX)
+		f.a.AluRI(0, RCX, 4, true)
+		f.a.Store64(gcMutatorCtxReg, int32(v6gc.CtxOffSATBCur), RCX)
+
+		nextSlot := f.a.Len()
+		f.a.PatchRel32(skipZero, nextSlot)
+		f.a.PatchRel32(skipHigh, nextSlot)
+		f.a.PatchRel32(skipStillNoBuf, nextSlot)
+		f.a.PatchRel32(skipStillFull, nextSlot)
+		f.a.AluRI(0, R8, 8, true)
+		f.a.Cmp64(R8, RDX)
+		f.a.PatchRel32(f.a.JccPlaceholder(condB), loopHead)
+
+		f.a.Load64(R8, RSP, 32)
+		f.a.Load64(RSI, RSP, 24)
+		f.a.Load64(RDX, RSP, 16)
+		f.a.Load64(RCX, RSP, 8)
+		f.a.Load64(RAX, RSP, 0)
+		f.a.AluRI(0, RSP, 48, true)
+	})
+
+	done := f.a.Len()
+	f.a.PatchRel32(skipAll, done)
+	f.a.PatchRel32(skipSATB, done)
+	f.a.PatchRel32(skipEmpty, done)
+}
+
+func v6ValTypeNeedsGlobalBarrier(m *wasm.Module, vt wasm.ValType) bool {
+	if vt.Kind() != wasm.ValRef {
+		return false
+	}
+	ht := vt.Ref().Heap()
+	switch ht.Kind() {
+	case wasm.HeapAbs:
+		a := ht.Abs()
+		return a != wasm.HeapFunc && a != wasm.HeapNoFunc
+	case wasm.HeapTypeIndex:
+		if m != nil {
+			if st, ok := m.TypeSubType(ht.Type().Index); ok && st.Comp.Kind == wasm.CompFunc {
+				return false
+			}
+		}
+		return true
+	case wasm.HeapDefType:
+		if k, ok := ht.DefCompKind(); ok && k == wasm.CompFunc {
+			return false
+		}
+		return true
+	default:
+		return true
+	}
 }

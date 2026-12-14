@@ -70,12 +70,13 @@ func NewEngineWithStackBytes(stackBytes uint64) (*Engine, error) {
 		return nil, err
 	}
 	preferSmallStackPages(st)
-	top := uintptr(unsafe.Pointer(&st[0])) + uintptr(len(st))
+	top := uintptr(unsafe.Pointer(&st[0])) + uintptr(len(st)) - engineActivationReserveBytes
 	top &^= 15 // 16-byte align (page-aligned already, but be explicit)
 	e := &Engine{stack: st, stackTop: top}
 	if err := e.initNativeEntry(); err != nil {
 		return nil, errors.Join(err, munmap(st))
 	}
+	e.registerNativeActivation()
 	return e, nil
 }
 
@@ -153,6 +154,9 @@ func (e *Engine) StackTop() uintptr {
 	if e == nil || len(e.stack) == 0 {
 		return 0
 	}
+	if e.stackTop != 0 {
+		return e.stackTop
+	}
 	return uintptr(unsafe.Pointer(&e.stack[0])) + uintptr(len(e.stack))
 }
 
@@ -209,7 +213,7 @@ func (e *Engine) Call(code uintptr, serArgs, linMem, trap, results []byte) error
 		}
 	}
 	e.prepareNativeInvocation(serArgs, results)
-	enterNative(code, slicePtr(serArgs), slicePtr(linMem), slicePtr(trap), slicePtr(results), e.stackTop)
+	e.enterNative(code, slicePtr(serArgs), slicePtr(linMem), slicePtr(trap), slicePtr(results))
 	// Keep the backing stores alive across native entry without boxing slice
 	// headers into interfaces in TinyGo builds.
 	goruntime.KeepAlive(unsafe.SliceData(serArgs))
@@ -218,7 +222,9 @@ func (e *Engine) Call(code uintptr, serArgs, linMem, trap, results []byte) error
 	goruntime.KeepAlive(unsafe.SliceData(results))
 	goruntime.KeepAlive(e)
 	if tc := TrapCode(loadTrap(trap)); tc != TrapNone {
-		return trapErrorFromBuffer(tc, trap)
+		err := trapErrorFromBuffer(tc, trap)
+		clearTrapUnlessInterrupted(trap)
+		return err
 	}
 	return nil
 }
@@ -233,14 +239,15 @@ func (e *Engine) CallPrepared(code uintptr, serArgs []byte, linMemBase uintptr, 
 		return err
 	}
 	e.prepareNativeInvocation(serArgs, results)
-	enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
+	e.enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results))
 	goruntime.KeepAlive(unsafe.SliceData(serArgs))
 	goruntime.KeepAlive(unsafe.SliceData(trap))
 	goruntime.KeepAlive(unsafe.SliceData(results))
 	goruntime.KeepAlive(e)
 	if tc := TrapCode(loadTrap(trap)); tc != TrapNone {
-		storeTrap(trap, 0)
-		return trapErrorFromBuffer(tc, trap)
+		err := trapErrorFromBuffer(tc, trap)
+		clearTrapUnlessInterrupted(trap)
+		return err
 	}
 	return nil
 }
@@ -258,8 +265,9 @@ func (e *Engine) CallPreparedBounded(code uintptr, serArgs []byte, linMemBase ui
 	goruntime.KeepAlive(unsafe.SliceData(results))
 	goruntime.KeepAlive(e)
 	if tc := TrapCode(loadTrap(trap)); tc != TrapNone {
-		storeTrap(trap, 0)
-		return trapErrorFromBuffer(tc, trap)
+		err := trapErrorFromBuffer(tc, trap)
+		clearTrapUnlessInterrupted(trap)
+		return err
 	}
 	return nil
 }
@@ -283,8 +291,9 @@ func clearTrapUnlessInterrupted(trap []byte) bool {
 	cell := (*uint32)(unsafe.Pointer(&trap[0]))
 	for {
 		old := atomic.LoadUint32(cell)
-		// A zero cell needs no write. A concurrent interruption remains visible
-		// because this fast path never stores over it.
+		// A zero or TrapInterrupted cell needs no store over trap[0:4], so a
+		// concurrent close/cancellation interruption remains visible. Always
+		// clear stale trap payload bytes (TrapInterrupted carries no payload).
 		interrupted := TrapCode(old) == TrapInterrupted
 		if old == 0 || interrupted || atomic.CompareAndSwapUint32(cell, old, 0) {
 			if len(trap) >= TrapBufferBytes {
@@ -302,6 +311,7 @@ func clearTrapUnlessInterrupted(trap []byte) bool {
 func (e *Engine) Close() error {
 	e.preparedScalarHost = nil
 	preparedErr := e.preparedInt.close()
+	e.unregisterNativeActivation()
 	stackErr := closeOwnedMapping(&e.stack, 0, 0)
 	if stackErr == nil {
 		e.stackTop = 0

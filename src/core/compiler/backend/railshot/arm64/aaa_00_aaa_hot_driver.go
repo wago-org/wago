@@ -132,6 +132,7 @@ func (f *fn) bodyLoop(r *wasm.Reader, minCtrl int) error {
 		f.prepareStoreForward(op)
 		if (op <= 0x15 && op != 0x04) || op == 0x1f {
 			f.v6StructBaseLocal = 0
+			f.v6LastRefTestX15 = false
 		}
 		switch op {
 		case 0x00: // unreachable
@@ -238,6 +239,7 @@ func (f *fn) completeIntegerRun(r *wasm.Reader) {
 func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 	if op <= 0x15 || op == 0x1f {
 		f.v6StructBaseLocal = 0
+		f.v6LastRefTestX15 = false
 	}
 	switch op {
 	case 0x08: // throw
@@ -363,6 +365,17 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 			return err
 		}
 		written := int(x) + f.localBase
+		topHadNonNull := false
+		if f.gcDisableLegacyHandleCast {
+			if top := f.s.back(); top != nil && top.elemKind() == ekValue {
+				topID := f.s.id(top)
+				if f.v6NonNullStackID != nilNodeID && topID == f.v6NonNullStackID {
+					topHadNonNull = true
+				} else if (top.st.kind == stLocalReg || top.st.kind == stLocalRef) && f.v6IsLocalNonNull(int(top.st.aux)) {
+					topHadNonNull = true
+				}
+			}
+		}
 		if written+1 == f.v6StructBaseLocal {
 			f.v6StructBaseLocal = 0
 		}
@@ -414,6 +427,9 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 			}
 		}
 		f.setLocal(r, int(x)+f.localBase, op == 0x22) // localBase remaps an inlined callee's locals; 0 otherwise
+		if f.gcDisableLegacyHandleCast && topHadNonNull && written >= 0 && written < 64 {
+			f.v6MarkLocalNullChecked(written)
+		}
 	case 0x23: // global.get
 		return f.globalGet(r)
 	case 0x24: // global.set
@@ -599,7 +615,7 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 		if buildfeatures.TypedFunctionReferences == 0 {
 			return fmt.Errorf("arm64: opcode 0x%02x is disabled in this build", op)
 		}
-		f.refAsNonNull()
+		f.refAsNonNull(r)
 	case 0xd5: // br_on_null
 		if buildfeatures.TypedFunctionReferences == 0 {
 			return fmt.Errorf("arm64: opcode 0x%02x is disabled in this build", op)
@@ -875,8 +891,20 @@ func (f *fn) trySelectLocalSet(r *wasm.Reader) (bool, error) {
 // condensing a deferred node first. The returned elem's storage is live.
 func (f *fn) popValue() *elem {
 	e := f.s.back()
-	if f.v6FreshNurseryStackID != nilNodeID && f.s.id(e) == f.v6FreshNurseryStackID {
+	id := f.s.id(e)
+	if f.v6FreshNurseryStackID != nilNodeID && id == f.v6FreshNurseryStackID {
 		f.v6FreshNurseryStackID = nilNodeID
+	}
+	if f.v6NonNullStackID != nilNodeID && id == f.v6NonNullStackID {
+		f.v6NonNullStackID = nilNodeID
+	}
+	if f.v6LastRefTestLocal != 0 && id == f.v6LastRefTestNode {
+		f.v6LastRefTestNode = nilNodeID
+		f.v6LastRefTestLocal = 0
+		f.v6LastRefTestX15 = false
+	}
+	if f.v6LastCmpDepth != 0 && f.v6LastCmpDepth == int(id)+1 {
+		f.v6LastCmpDepth = 0
 	}
 	if e.isDeferred() {
 		f.condense(e, regNone)

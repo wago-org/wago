@@ -781,6 +781,20 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			}
 		}()
 	}
+	// Pretenure all instantiation-time constant-expression allocations (globals,
+	// tables, passive element segments; Section 3.6) so startup objects live in
+	// tenured space and never dirty the nursery before the first invocation.
+	pretenureActive := false
+	if collectorRuntimeForImage && collector != nil {
+		collector.SetPretenureAlloc(true)
+		pretenureActive = true
+		defer func() {
+			if collectorRuntimeForImage && pretenureActive {
+				pretenureActive = false
+				collector.SetPretenureAlloc(false)
+			}
+		}()
+	}
 	var eng *runtime.Engine
 	if functionCodeForImage {
 		stackBytes := opts.nativeStackBytes
@@ -1238,7 +1252,9 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				binary.LittleEndian.PutUint32(funcRefTypeIDs[4*fidx:], typeID)
 			}
 		}
-		mayCarryFuncref := func(t ValType) bool { return t == ValFuncRef || t == ValAnyRef }
+		mayCarryFuncref := func(t ValType) bool {
+			return t == ValFuncRef || t == ValAnyRef || t == ValExternRef || t == ValExnRef
+		}
 		localFuncrefsMayEscape := c.tableImport != ""
 		if !localFuncrefsMayEscape {
 			for i := range c.extraTables {
@@ -1254,7 +1270,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		if !localFuncrefsMayEscape {
 			localFuncrefsMayEscape = len(c.tableExports) != 0
 		}
-		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape {
+		if !localFuncrefsMayEscape {
 			for i := range c.memoryDir.exceptionTags() {
 				typeIdx := c.memoryDir.exceptionTags()[i].TypeIndex
 				if uint64(typeIdx) >= uint64(len(c.Types)) || c.Types[typeIdx].Kind != CompositeTypeFunction {
@@ -1271,10 +1287,11 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				}
 			}
 		}
-		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape {
+		isV6GC := c.gcV6ABI
+		if !localFuncrefsMayEscape && !(isV6GC && c.tableCount() == 0) {
 			localFuncrefsMayEscape = c.dynamicFuncrefEscape
 		}
-		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape {
+		if !localFuncrefsMayEscape {
 			for i := range c.importFuncSigs {
 				for _, param := range c.importFuncSigs[i].Params {
 					if mayCarryFuncref(param) {
@@ -1283,7 +1300,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 					}
 				}
 				for _, result := range c.importFuncSigs[i].Results {
-					if result == ValAnyRef {
+					if mayCarryFuncref(result) {
 						localFuncrefsMayEscape = true
 						break
 					}
@@ -1293,7 +1310,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				}
 			}
 		}
-		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape {
+		if !localFuncrefsMayEscape {
 			for i := range c.GlobalImports {
 				if mayCarryFuncref(c.GlobalImports[i].Type) {
 					localFuncrefsMayEscape = true
@@ -1301,7 +1318,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				}
 			}
 		}
-		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape {
+		if !localFuncrefsMayEscape {
 			for _, globalIdx := range c.GlobalExports {
 				if globalIdx >= 0 && globalIdx < len(c.Globals) && mayCarryFuncref(c.Globals[globalIdx].Type) {
 					localFuncrefsMayEscape = true
@@ -1309,14 +1326,14 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				}
 			}
 		}
-		if goruntime.GOARCH == "arm64" && !localFuncrefsMayEscape {
+		if !localFuncrefsMayEscape {
 			for _, fidx := range c.Exports {
 				local := fidx - c.NumImports
 				if local < 0 || local >= len(c.Funcs) {
 					continue
 				}
 				for _, param := range c.Funcs[local].Params {
-					if param == ValAnyRef {
+					if mayCarryFuncref(param) {
 						localFuncrefsMayEscape = true
 						break
 					}
@@ -1362,7 +1379,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				}
 				localInternalRegABI := regABIEnabled && funcSigIntRegABI(c.Funcs[li])
 				if goruntime.GOARCH == "arm64" {
-					localInternalRegABI = localRegABI
+					localInternalRegABI = localRegABI || (regABIEnabled && isV6GC && c.tableCount() == 0 && funcSigV6RefRegABI(c.Funcs[li]))
 				}
 				if !localFuncrefsMayEscape && internal != c.Entry[li] && (localInternalRegABI || stagedTailRegABI) {
 					code = uint64(base) + uint64(internal)
@@ -2326,6 +2343,10 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		}
 	}
 	if target != nil {
+		if collectorRuntimeForImage && collector != nil && pretenureActive {
+			pretenureActive = false
+			collector.SetPretenureAlloc(false)
+		}
 		if initErr != nil {
 			target.jm, target.memory, target.ar, target.eng, target.base = nil, nil, nil, nil, 0
 			return nil, initErr
@@ -2350,6 +2371,9 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				target.jm, target.memory, target.ar, target.eng, target.base = nil, nil, nil, nil, 0
 				return nil, wrapContextError("start function trapped", startErr)
 			}
+		}
+		if collectorRuntimeForImage && in.gc != nil && !collectorShared {
+			in.gc.CheckpointBumpInit()
 		}
 		b.success = true
 		return in, nil
@@ -2453,6 +2477,10 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			return nil, err
 		}
 		externConstruction.close()
+	}
+	if collectorRuntimeForImage && collector != nil && pretenureActive {
+		pretenureActive = false
+		collector.SetPretenureAlloc(false)
 	}
 	if finishGCDomainConstruction != nil {
 		finishGCDomainConstruction()
@@ -2581,6 +2609,9 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 					if startErr != nil {
 						return nil, fmt.Errorf("start function %q: %w", displayKey, startErr)
 					}
+					if collectorRuntimeForImage && in.gc != nil && !collectorShared {
+						in.gc.CheckpointBumpInit()
+					}
 					b.success = true
 					return in, nil
 				}
@@ -2645,6 +2676,9 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		}
 	}
 
+	if collectorRuntimeForImage && in.gc != nil && !collectorShared {
+		in.gc.CheckpointBumpInit()
+	}
 	b.success = true
 	return in, nil
 }
@@ -2792,6 +2826,34 @@ func funcSigLocalRegABI(sig FuncSig) bool {
 		}
 		mixed := preparedDirectFloatSupported && len(sig.Results) <= 4 && resGP > 0 && resFP > 0 && resGP <= 2 && resFP <= 2
 		return allInt || allFloat || mixed
+	}
+	return true
+}
+
+func funcSigV6RefRegABI(sig FuncSig) bool {
+	if len(sig.Results) > 1 {
+		return false
+	}
+	gp, fp := 0, 0
+	for _, t := range sig.Params {
+		switch t {
+		case ValI32, ValI64, ValFuncRef, ValExternRef, ValAnyRef, ValExnRef, ValI31Ref:
+			gp++
+		case ValF32, ValF64:
+			fp++
+		default:
+			return false
+		}
+	}
+	if gp > 8 || fp > 8 {
+		return false
+	}
+	for _, t := range sig.Results {
+		switch t {
+		case ValI32, ValI64, ValF32, ValF64, ValFuncRef, ValExternRef, ValAnyRef, ValExnRef, ValI31Ref:
+		default:
+			return false
+		}
 	}
 	return true
 }

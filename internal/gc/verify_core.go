@@ -49,11 +49,11 @@ func (s *Store) VerifyHeap(phase string) {
 			return
 		}
 		if types.IsExternVal(ref) {
-			tab := s.externTab.Load()
-			if tab == nil {
+			et := s.externTab.Load()
+			if et == nil {
 				panic(fmt.Sprintf("gcverify [%s]: dangling ExternVal ref %#x (%s)", phase, ref, context))
 			}
-			if _, ok := tab.Get(ref); !ok {
+			if _, ok := et.Get(ref); !ok {
 				panic(fmt.Sprintf("gcverify [%s]: dangling ExternVal ref %#x (%s)", phase, ref, context))
 			}
 			return
@@ -74,8 +74,53 @@ func (s *Store) VerifyHeap(phase string) {
 		switch kind {
 		case cage.ChunkNursery, cage.ChunkTenured, cage.ChunkTenuredNoPtr:
 			if kind == cage.ChunkNursery {
-				inSlab := (s.nurserySlabChunks > 0 && chunkIdx >= s.nurserySlabChunk && chunkIdx < s.nurserySlabChunk+s.nurserySlabChunks) ||
-					(s.nurseryNoPtrSlabChunks > 0 && chunkIdx >= s.nurseryNoPtrSlabChunk && chunkIdx < s.nurseryNoPtrSlabChunk+s.nurseryNoPtrSlabChunks)
+				if phase == "after minorGC" || phase == "after Final Pause" || phase == "after ResetEpoch fast path" || (phase == "after LeaveNativeCleanBoundary" && s.cfg.Mode != ModeBumpOnly) {
+					panic(fmt.Sprintf("gcverify [%s]: dangling nursery ref %#x (chunk %d) survived empty-nursery phase (%s)", phase, ref, chunkIdx, context))
+				}
+				inSlab := false
+				if s.nurserySlabChunks > 0 && chunkIdx >= s.nurserySlabChunk && chunkIdx < s.nurserySlabChunk+s.nurserySlabChunks {
+					if addr < s.nurserySlabStart || addr >= s.Ctx.AllocPtr {
+						panic(fmt.Sprintf("gcverify [%s]: dangling ref %#x in unwound/unallocated active ptr nursery slab [%#x..%#x) (%s)", phase, ref, s.nurserySlabStart, s.Ctx.AllocPtr, context))
+					}
+					inSlab = true
+				} else if s.nurseryNoPtrSlabChunks > 0 && chunkIdx >= s.nurseryNoPtrSlabChunk && chunkIdx < s.nurseryNoPtrSlabChunk+s.nurseryNoPtrSlabChunks {
+					if addr < s.nurseryNoPtrSlabStart || addr >= s.Ctx.NoPtrAllocPtr {
+						panic(fmt.Sprintf("gcverify [%s]: dangling ref %#x in unwound/unallocated active noPtr nursery slab [%#x..%#x) (%s)", phase, ref, s.nurseryNoPtrSlabStart, s.Ctx.NoPtrAllocPtr, context))
+					}
+					inSlab = true
+				}
+				if !inSlab {
+					for _, sl := range s.bumpSlabs {
+						if chunkIdx >= sl.chunk && chunkIdx < sl.chunk+sl.chunks {
+							inSlab = true
+							break
+						}
+					}
+				}
+				if !inSlab {
+					for _, sl := range s.bumpNoPtrSlabs {
+						if chunkIdx >= sl.chunk && chunkIdx < sl.chunk+sl.chunks {
+							inSlab = true
+							break
+						}
+					}
+				}
+				if !inSlab {
+					for _, sl := range s.bumpPinnedPtrSlabs {
+						if chunkIdx >= sl.chunk && chunkIdx < sl.chunk+sl.chunks {
+							inSlab = true
+							break
+						}
+					}
+				}
+				if !inSlab {
+					for _, sl := range s.bumpPinnedNoPtrSlabs {
+						if chunkIdx >= sl.chunk && chunkIdx < sl.chunk+sl.chunks {
+							inSlab = true
+							break
+						}
+					}
+				}
 				if inSlab {
 					if (addr & (cage.GranuleSize - 1)) != 0 {
 						panic(fmt.Sprintf("gcverify [%s]: ref %#x has misaligned offset in nursery slab chunk %d (%s)", phase, ref, chunkIdx, context))
@@ -168,8 +213,8 @@ func (s *Store) verifyBeforeFinalPause() {
 			return
 		}
 		if types.IsExternVal(ref) {
-			tab := s.externTab.Load()
-			if tab == nil || !tab.IsMarked(ref) {
+			et := s.externTab.Load()
+			if et == nil || !et.IsMarked(ref) {
 				panic(fmt.Sprintf("gcverify [before Final Pause]: reachable ExternVal %#x is unmarked (%s)", ref, ctx))
 			}
 			return

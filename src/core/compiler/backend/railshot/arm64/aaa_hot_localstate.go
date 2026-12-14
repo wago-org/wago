@@ -198,9 +198,7 @@ func (f *fn) spillLocalsForClobbersAtWithDeadRef(gpClobbers, fpClobbers regMask,
 		}
 		if d.state == lsReg { // dirty: write it back unless no source read remains
 			last := f.intervalLast
-			v6Dead := f.v6HasLocalLastGet && !f.hasLoop && !f.moduleEH && f.inlineDepth == 0 &&
-				f.wasmPC >= f.tracePCBase && x < 64 &&
-				(f.v6LocalLastGet[x] == 0 || f.v6LocalLastGet[x] <= uint32(f.wasmPC-f.tracePCBase))
+			v6Dead := f.v6IsLocalDeadAtCurPC(x)
 			if (x < 64 && deadRefMask&(1<<uint(x)) != 0) || (discardDead && (last[x] == 0 || last[x] <= position)) || v6Dead {
 				f.stats.peep("dead-call-local-store")
 			} else {
