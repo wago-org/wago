@@ -52,7 +52,7 @@ func (e *Engine) callWithHostLoopView(code uintptr, serArgs []byte, linMemBase u
 	for first := true; ; first = false {
 		if first {
 			e.prepareNativeInvocation(serArgs, results)
-			enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
+			e.enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results))
 		} else {
 			clearTrapUnlessInterrupted(trap)
 			if TrapCode(loadTrap(trap)) == TrapInterrupted {
@@ -60,7 +60,7 @@ func (e *Engine) callWithHostLoopView(code uintptr, serArgs []byte, linMemBase u
 			}
 			stackTop := e.nativeResumeStackTop()
 			prepareHostResume(ctrl, trap, stackTop, e.StackLimit())
-			resumeNative(ctrlPtr, stackTop)
+			e.resumeNative(ctrlPtr, stackTop)
 		}
 		switch tc := loadTrap(trap); {
 		case tc == hostCallPending:

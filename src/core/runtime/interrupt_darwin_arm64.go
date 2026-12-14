@@ -39,6 +39,22 @@ type darwinExecutableCodeRange struct {
 	end   uintptr
 }
 
+type darwinExecCodeSegment struct {
+	next    uintptr // offset 0: atomic *darwinExecCodeSegment
+	limit   uint32  // offset 8: atomic high-water count in entries
+	_pad    uint32
+	entries [maxDarwinExecutableCodeRanges]darwinExecutableCodeRange // offset 16
+}
+
+const (
+	_ = uint(unsafe.Offsetof(darwinExecCodeSegment{}.next) - 0)
+	_ = uint(0 - unsafe.Offsetof(darwinExecCodeSegment{}.next))
+	_ = uint(unsafe.Offsetof(darwinExecCodeSegment{}.limit) - 8)
+	_ = uint(8 - unsafe.Offsetof(darwinExecCodeSegment{}.limit))
+	_ = uint(unsafe.Offsetof(darwinExecCodeSegment{}.entries) - 16)
+	_ = uint(16 - unsafe.Offsetof(darwinExecCodeSegment{}.entries))
+)
+
 type darwinARMThreadState64 struct {
 	X     [29]uint64
 	FP    uint64
@@ -54,6 +70,8 @@ var (
 	// A zero count proves that this bucket has no live range.
 	executableCodeBucketCounts     [executableCodeBucketCount]uint16
 	darwinExecutableCodeRangeLimit uint32
+	darwinExecCodeOverflow         uintptr // atomic pointer to first overflow *darwinExecCodeSegment
+	darwinExecCodeSegments         []*darwinExecCodeSegment
 	darwinExecutableCodeMu         sync.Mutex
 	darwinInterruptMu              sync.Mutex
 	darwinInterruptLandingPC       = addrDarwinNativeInterruptTrap()
@@ -100,10 +118,58 @@ func registerExecutableCode(mem []byte) error {
 		}
 	}
 	if firstHole < 0 {
-		if limit == len(darwinExecutableCodeRanges) {
-			return fmt.Errorf("executable code range table full (%d)", maxDarwinExecutableCodeRanges)
+		if limit < len(darwinExecutableCodeRanges) {
+			firstHole = limit
+		} else {
+			// Base table is full; search/append overflow segments.
+			for _, seg := range darwinExecCodeSegments {
+				segLimit := int(atomic.LoadUint32(&seg.limit))
+				hole := -1
+				for i := 0; i < segLimit; i++ {
+					r := &seg.entries[i]
+					reg := atomic.LoadUintptr(&r.start)
+					if checkDuplicate && reg == start {
+						if atomic.LoadUintptr(&r.end) != end {
+							return fmt.Errorf("executable code range changed for mapping")
+						}
+						return nil
+					}
+					if reg == 0 && hole < 0 {
+						hole = i
+						if !checkDuplicate {
+							break
+						}
+					}
+				}
+				if hole < 0 && segLimit < len(seg.entries) {
+					hole = segLimit
+				}
+				if hole >= 0 {
+					r := &seg.entries[hole]
+					atomic.StoreUintptr(&r.end, end)
+					atomic.StoreUintptr(&r.start, start)
+					if hole == segLimit {
+						atomic.StoreUint32(&seg.limit, uint32(segLimit+1))
+					}
+					executableCodeBucketCounts[bucket]++
+					return nil
+				}
+			}
+			seg := new(darwinExecCodeSegment)
+			seg.entries[0] = darwinExecutableCodeRange{start: start, end: end}
+			seg.limit = 1
+			segPtr := uintptr(unsafe.Pointer(seg))
+			if n := len(darwinExecCodeSegments); n == 0 {
+				darwinExecCodeSegments = append(darwinExecCodeSegments, seg)
+				atomic.StoreUintptr(&darwinExecCodeOverflow, segPtr)
+			} else {
+				prev := darwinExecCodeSegments[n-1]
+				darwinExecCodeSegments = append(darwinExecCodeSegments, seg)
+				atomic.StoreUintptr(&prev.next, segPtr)
+			}
+			executableCodeBucketCounts[bucket]++
+			return nil
 		}
-		firstHole = limit
 	}
 	r := &darwinExecutableCodeRanges[firstHole]
 	atomic.StoreUintptr(&r.end, end)
@@ -141,6 +207,23 @@ func unregisterExecutableCode(mem []byte) {
 		atomic.StoreUint32(&darwinExecutableCodeRangeLimit, uint32(limit))
 		return
 	}
+	for _, seg := range darwinExecCodeSegments {
+		segLimit := int(atomic.LoadUint32(&seg.limit))
+		for i := 0; i < segLimit; i++ {
+			r := &seg.entries[i]
+			if atomic.LoadUintptr(&r.start) != start {
+				continue
+			}
+			atomic.StoreUintptr(&r.start, 0)
+			atomic.StoreUintptr(&r.end, 0)
+			executableCodeBucketCounts[executableCodeBucket(start)]--
+			for segLimit > 0 && atomic.LoadUintptr(&seg.entries[segLimit-1].start) == 0 {
+				segLimit--
+			}
+			atomic.StoreUint32(&seg.limit, uint32(segLimit))
+			return
+		}
+	}
 }
 
 func darwinGeneratedPC(pc uintptr) bool {
@@ -154,6 +237,18 @@ func darwinGeneratedPC(pc uintptr) bool {
 		if start != 0 && pc >= start && pc < atomic.LoadUintptr(&r.end) {
 			return true
 		}
+	}
+	for segPtr := atomic.LoadUintptr(&darwinExecCodeOverflow); segPtr != 0; {
+		seg := (*darwinExecCodeSegment)(offHeapPointer(segPtr))
+		segLimit := int(atomic.LoadUint32(&seg.limit))
+		for i := 0; i < segLimit; i++ {
+			r := &seg.entries[i]
+			start := atomic.LoadUintptr(&r.start)
+			if start != 0 && pc >= start && pc < atomic.LoadUintptr(&r.end) {
+				return true
+			}
+		}
+		segPtr = atomic.LoadUintptr(&seg.next)
 	}
 	return false
 }

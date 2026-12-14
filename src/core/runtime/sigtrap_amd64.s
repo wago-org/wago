@@ -25,6 +25,7 @@ TEXT ·guardSigHandler(SB), NOSPLIT|NOFRAME, $0-0
 	MOVQ	16(SI), R8              // R8 = siginfo->si_addr (fault address)
 	LEAQ	·guardRegions(SB), R10  // R10 = &guardRegions[0]
 	MOVQ	$256, R11               // R11 = slots left (maxGuardRegions)
+	LEAQ	·guardRegionsOverflow(SB), CX
 scan:
 	MOVQ	0(R10), R9              // region.start
 	TESTQ	R9, R9
@@ -87,12 +88,20 @@ next:
 	ADDQ	$32, R10                // sizeof(guardRegion)
 	DECQ	R11
 	JNZ	scan
+	MOVQ	0(CX), CX               // next overflow *guardRegionSegment
+	TESTQ	CX, CX
+	JZ	checkGCGuard
+	LEAQ	8(CX), R10              // &seg.entries[0]
+	MOVQ	$256, R11
+	JMP	scan
 
+checkGCGuard:
 	// Check v6 WasmGC 64 KiB null guard page: [cageBase, cageBase + 65536).
 	// Require saved R12 (gcCageBaseReg, +72 in Linux ucontext) == cageBase
 	// and active linMem in saved RBX (+128).
 	LEAQ	·gcGuardRegions(SB), R10
 	MOVQ	$256, R11
+	LEAQ	·gcGuardRegionsOverflow(SB), CX
 gcscan:
 	MOVQ	0(R10), R9              // cageBase
 	TESTQ	R9, R9
@@ -116,6 +125,12 @@ gcnext:
 	ADDQ	$8, R10
 	DECQ	R11
 	JNZ	gcscan
+	MOVQ	0(CX), CX               // next overflow *gcGuardSegment
+	TESTQ	CX, CX
+	JZ	gcchain
+	LEAQ	8(CX), R10              // &seg.entries[0]
+	MOVQ	$256, R11
+	JMP	gcscan
 gcchain:
 	CMPL	DI, $7                  // SIGBUS=7, SIGSEGV=11 on Linux
 	JE	chainbus

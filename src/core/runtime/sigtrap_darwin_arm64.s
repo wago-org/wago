@@ -30,8 +30,17 @@ TEXT ·guardSigHandler(SB), NOSPLIT|NOFRAME, $0-0
 	MOVD	R1, R4
 	MOVD	R2, R5
 	MOVD	24(R1), R8              // R8 = fault address
+
+	// Fast check for full-context continuation resume trigger page.
+	MOVD	·resumeTriggerPage(SB), R9
+	CBZ	R9, normalGuard
+	CMP	R9, R8
+	BEQ	handleResumeFull
+
+normalGuard:
 	MOVD	$·guardRegions(SB), R10 // R10 = &guardRegions[0]
 	MOVD	$256, R11               // R11 = slots remaining
+	MOVD	$·guardRegionsOverflow(SB), R6
 scan:
 	LDAR	(R10), R9               // acquire region.start publication
 	CBZ	R9, next
@@ -90,11 +99,18 @@ next:
 	ADD	$32, R10
 	SUB	$1, R11
 	CBNZ	R11, scan
+	LDAR	(R6), R6                // acquire next overflow *guardRegionSegment
+	CBZ	R6, checkGCGuard
+	ADD	$8, R6, R10             // &seg.entries[0]
+	MOVD	$256, R11
+	B	scan
 
+checkGCGuard:
 	// Check v6 WasmGC 64 KiB null guard page: [cageBase, cageBase + 65536).
 	// Require saved X19 (gcCageBaseReg) == cageBase and active linMem in X26.
 	MOVD	$·gcGuardRegions(SB), R10
 	MOVD	$256, R11
+	MOVD	$·gcGuardRegionsOverflow(SB), R6
 gcscan:
 	LDAR	(R10), R9               // acquire cageBase publication
 	CBZ	R9, gcnext
@@ -113,6 +129,67 @@ gcnext:
 	ADD	$8, R10
 	SUB	$1, R11
 	CBNZ	R11, gcscan
+	LDAR	(R6), R6                // acquire next overflow *gcGuardSegment
+	CBZ	R6, chain
+	ADD	$8, R6, R10             // &seg.entries[0]
+	MOVD	$256, R11
+	B	gcscan
+
+handleResumeFull:
+	MOVD	48(R2), R14             // ucontext.uc_mcontext
+	MOVD	272(R14), R9            // saved PC
+	AND	$0x0000ffffffffffff, R9
+	MOVD	·resumeTriggerPC(SB), R10
+	CMP	R10, R9
+	BNE	normalGuard
+	MOVD	104(R14), R11           // saved X11 = *nativeActivation
+	CBZ	R11, normalGuard
+
+	// Copy X0..X27 (28 qwords = 14 pairs) from act.cont.X[0] (+64) to mcontext.ss.x[0] (+16).
+	ADD	$64, R11, R9
+	ADD	$16, R14, R10
+	MOVD	$14, R12
+resumeCopyGPR:
+	LDP.P	16(R9), (R13, R15)
+	STP.P	(R13, R15), 16(R10)
+	SUB	$1, R12
+	CBNZ	R12, resumeCopyGPR
+
+	// Skip X28 (mcontext.ss.x[28] at +240) so current Go g is preserved.
+	// Copy FP (X29), LR (X30), SP, PC.
+	LDP	296(R11), (R13, R15)
+	STP	(R13, R15), 248(R14)
+	LDP	312(R11), (R13, R15)
+	STP	(R13, R15), 264(R14)
+
+	// Copy CPSR and set NO_PTRAUTH flag for restored PC.
+	MOVWU	328(R11), R13
+	MOVW	R13, 280(R14)
+	MOVWU	284(R14), R13
+	ORR	$1, R13
+	MOVW	R13, 284(R14)
+
+	// Copy V0..V31 (512 bytes = 32 pairs) from act.cont.V (+352) to mcontext.ns.v (+288).
+	ADD	$352, R11, R9
+	ADD	$288, R14, R10
+	MOVD	$32, R12
+resumeCopyVec:
+	LDP.P	16(R9), (R13, R15)
+	STP.P	(R13, R15), 16(R10)
+	SUB	$1, R12
+	CBNZ	R12, resumeCopyVec
+
+	// Copy FPSR (+332 -> +800) and FPCR (+336 -> +804).
+	MOVWU	332(R11), R13
+	MOVW	R13, 800(R14)
+	MOVWU	336(R11), R13
+	MOVW	R13, 804(R14)
+
+	// Publish act.state = actStateNative (1) before returning into guest code.
+	MOVW	$1, R13
+	ADD	$32, R11, R10
+	STLRW	R13, (R10)
+	RET
 
 chain:
 	// SIGBUS is 10 and SIGSEGV is 11 on Darwin. Preserve R0/R1/R2 so the old
