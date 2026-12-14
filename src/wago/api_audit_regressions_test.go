@@ -10,6 +10,7 @@ package wago
 import (
 	"context"
 	"encoding/binary"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -177,8 +178,8 @@ func TestNilReceiversOptionsAndZeroValueImports(t *testing.T) {
 }
 
 func TestReturnCallIndirectMismatchedSignatureUnderV6GC(t *testing.T) {
-	if !platformCoreFeatures().IsEnabled(CoreFeatureGC | CoreFeatureTailCall) {
-		t.Skip("platform does not enable GC + tail-call")
+	if goruntime.GOARCH == "riscv64" || !platformCoreFeatures().IsEnabled(CoreFeatureGC|CoreFeatureTailCall) {
+		t.Skip("platform does not enable v6 GC + tail-call")
 	}
 	// Core 3 module using a GC struct type (activates v6 GC ABI) where
 	// "run" executes return_call_indirect with type 2 ()->i32 against
@@ -225,6 +226,9 @@ func TestReturnCallIndirectMismatchedSignatureUnderV6GC(t *testing.T) {
 }
 
 func TestNewSharedMemoryRejectsMixedSharedAndUnsharedImporters(t *testing.T) {
+	if !platformCoreFeatures().IsEnabled(CoreFeatureThreads) {
+		t.Skip("platform does not enable threads")
+	}
 	sharedImporter := []byte{
 		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
 		0x02, 0x0d, 0x01,

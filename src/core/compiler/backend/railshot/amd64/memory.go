@@ -2280,7 +2280,7 @@ func (f *fn) memoryFillConst(n int, memoryIndex uint32) {
 	}
 	f.stats.peep("memfill-unroll")
 	f.materializePendingLoads() // pending loads must read pre-fill memory
-	f.erase(f.s.back()) // n (const)
+	f.erase(f.s.back())         // n (const)
 	pat := regNone
 	if n == 0 {
 		f.dropValue()

@@ -207,7 +207,10 @@ func TestBaselineCPUFanOutThreads(t *testing.T) {
 		t.Fatalf("compile: %v", err)
 	}
 
-	const iters = int64(30_000_000) // ~10-20ms per guest on Apple Silicon
+	iters := int64(30_000_000) // ~10-20ms per guest on Apple Silicon
+	if goruntime.GOARCH == "riscv64" {
+		iters = 1_500_000 // keep 1/8/32/64 fan-out well inside the 15s watchdog on in-order RV64 runners
+	}
 	for _, n := range []int{1, 8, 32, 64} {
 		instances := make([]*Instance, n)
 		for i := 0; i < n; i++ {

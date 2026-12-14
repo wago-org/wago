@@ -463,9 +463,7 @@ func releaseInterruptRequest(request *interruptRequest, trapPtr uintptr) {
 	interruptRequestMu.Lock()
 	defer interruptRequestMu.Unlock()
 	if atomic.AddUint32(&request.refs, ^uint32(0)) == 0 {
-		if atomic.CompareAndSwapUintptr(&request.trap, trapPtr, 0) {
-			atomic.StoreUint64(&request.token, 0)
-		}
+		atomic.CompareAndSwapUintptr(&request.trap, trapPtr, 0)
 	}
 }
 
