@@ -161,6 +161,7 @@ func main() {
 		panic(err)
 	}
 
+	//lint:ignore SA1019 InvokeValues is required to dispatch Runtime invoke hooks.
 	if _, err := inst.InvokeValues(ctx, "add", wago.ValueI32(20), wago.ValueI32(22)); err != nil {
 		panic(err)
 	}

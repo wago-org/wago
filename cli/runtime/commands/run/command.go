@@ -230,6 +230,7 @@ func (cmd implementation) Run(ctx *command.Ctx) {
 		for i, bits := range invocation.values {
 			typedArgs[i] = wago.ValueOf(invocation.params[i], bits)
 		}
+		//lint:ignore SA1019 InvokeValues is required to dispatch Runtime invoke hooks.
 		typedResults, err := instance.InvokeValues(context.Background(), invocation.export, typedArgs...)
 		if err != nil {
 			handleGuestExit(err)

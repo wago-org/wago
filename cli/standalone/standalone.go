@@ -285,6 +285,7 @@ func invokeStandaloneInstanceWithHooks(instance *wago.Instance, invoke string, p
 		}
 		typedArgs[i] = wago.ValueOf(typ, bits)
 	}
+	//lint:ignore SA1019 InvokeValues is required to dispatch Runtime invoke hooks.
 	typedResults, err := instance.InvokeValues(context.Background(), invoke, typedArgs...)
 	if err != nil {
 		return err
