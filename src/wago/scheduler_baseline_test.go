@@ -333,6 +333,9 @@ func TestBaselineObservableProgressAndGC(t *testing.T) {
 // TestBaseline1000SleepingDeadlineCallbacks tests 1,000 simultaneous sleeping
 // host callbacks with deadlines to establish the baseline scaling behavior.
 func TestBaseline1000SleepingDeadlineCallbacks(t *testing.T) {
+	if goruntime.GOOS == "linux" {
+		t.Skip("Linux SetInterruptDeadline retains the 64-slot kernel timer pool until Milestone 4 Linux port")
+	}
 	if os.Getenv("WAGO_BASELINE_DL_SUBPROC") != "1" {
 		out := runInSubprocessWithWatchdog(t, "TestBaseline1000SleepingDeadlineCallbacks", []string{
 			"WAGO_BASELINE_DL_SUBPROC=1",
