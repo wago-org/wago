@@ -312,6 +312,7 @@ type fn struct {
 	// is a local ref.func that can use the prepared internal register ABI.
 	immutableLocalTable      bool
 	immutablePreparedTable   bool
+	immutableInternalEntries bool
 	immutablePreparedTargets []uint64
 	immutableTableType       uint64
 	immutableTableTyped      bool
@@ -1269,7 +1270,7 @@ func taskModuleCallsStayNative(m *wasm.Module, hints []funcHints, table immutabl
 // Keep the full proof workspace out of the ordinary module compiler's stack.
 // Only prospective self-tail physical leaves need this state.
 func proveSelfTailCallerPins(m *wasm.Module, ft *wasm.CompType, i int, opts *CompileOptions, h funcHints, policy CodegenPolicy, classifier wasm.ModuleInstructionClassifier, immutableTable immutableTableHint) bool {
-	proof := fn{m: m, ft: ft, traceFuncIdx: uint32(i + m.ImportedFuncCount()), policy: policy, classifier: classifier, interruptible: opts.Interruptible, moduleEH: h.flags.has(hintModuleEH), gcFrameRoots: opts.GCFrameRoots.Function(i), customInstructions: opts.CustomInstructions, immutableLocalTable: immutableTable.local, immutablePreparedTable: immutableTable.preparedLocal, immutableTableTyped: immutableTable.typed, immutableTableType: immutableTable.typeKey, monomorphicTarget: immutableTable.monomorphicTarget}
+	proof := fn{m: m, ft: ft, traceFuncIdx: uint32(i + m.ImportedFuncCount()), policy: policy, classifier: classifier, interruptible: opts.Interruptible, moduleEH: h.flags.has(hintModuleEH), gcFrameRoots: opts.GCFrameRoots.Function(i), customInstructions: opts.CustomInstructions, immutableLocalTable: immutableTable.local, immutablePreparedTable: immutableTable.preparedLocal, immutableInternalEntries: immutableTable.internalEntries, immutableTableTyped: immutableTable.typed, immutableTableType: immutableTable.typeKey, monomorphicTarget: immutableTable.monomorphicTarget}
 	return proof.onlySelfTailTransfers(m.Code[i].BodyBytes)
 }
 

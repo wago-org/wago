@@ -5713,7 +5713,7 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 
 		// 4-7. Null check, structural signature check, home-tag check, and code ptr load.
 		skipSig := e.f.immutableTableTyped && e.f.immutableTableType == canon
-		skipHome := e.f.immutableLocalTable && e.f.m.ImportedFuncCount() == 0
+		skipHome := e.f.immutableInternalEntries && e.f.m.ImportedFuncCount() == 0
 		if skipHome {
 			if skipSig {
 				a.Load64(LR, X16, 8)
@@ -6972,6 +6972,7 @@ func tryCompileRailIR(
 		traceFuncIdx:              uint32(m.ImportedFuncCount() + funcIdx),
 		immutableLocalTable:       immutableTable.local,
 		immutablePreparedTable:    immutableTable.preparedLocal,
+		immutableInternalEntries:  immutableTable.internalEntries,
 		immutablePreparedTargets:  immutableTable.preparedTargets,
 		immutableTableType:        immutableTable.typeKey,
 		immutableTableTyped:       immutableTable.typed,

@@ -284,13 +284,10 @@ func clearTrapUnlessInterrupted(trap []byte) {
 	cell := (*uint32)(unsafe.Pointer(&trap[0]))
 	for {
 		old := atomic.LoadUint32(cell)
-		if TrapCode(old) == TrapInterrupted {
-			// Never overwrite an active close/cancellation interruption or its metadata.
-			return
-		}
-		// A zero cell needs no write. A concurrent interruption remains visible
-		// because this fast path never stores over it.
-		if old == 0 || atomic.CompareAndSwapUint32(cell, old, 0) {
+		// A zero or TrapInterrupted cell needs no store over trap[0:4], so a
+		// concurrent close/cancellation interruption remains visible. Always
+		// clear stale trap payload bytes (TrapInterrupted carries no payload).
+		if old == 0 || TrapCode(old) == TrapInterrupted || atomic.CompareAndSwapUint32(cell, old, 0) {
 			if len(trap) >= TrapBufferBytes {
 				if goruntime.GOARCH == "riscv64" {
 					clear(trap[8:24])

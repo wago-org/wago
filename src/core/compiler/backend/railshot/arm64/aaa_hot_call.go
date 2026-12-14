@@ -900,11 +900,12 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		}
 		return nil
 	}
-	// A private immutable table with no function imports can only contain this
-	// module's internal entries. The signature check above still protects mixed-
-	// type tables; after it succeeds, call the selected internal entry directly
-	// through the register ABI without redundant home-tag validation.
-	if tableIdx == 0 && f.opt(optRegABI) && f.immutablePreparedTable && f.m.ImportedFuncCount() == 0 && len(ft.Results) <= 2 && sigFitsRegABI(ft) {
+	// A private immutable table with no function imports and no escaping local
+	// funcrefs can only contain this module's internal entries. The signature
+	// check above still protects mixed-type tables; after it succeeds, call the
+	// selected internal entry directly through the register ABI without
+	// redundant home-tag validation.
+	if tableIdx == 0 && f.opt(optRegABI) && f.immutableInternalEntries && f.m.ImportedFuncCount() == 0 && len(ft.Results) <= 2 && sigFitsRegABI(ft) {
 		f.pinned = f.pinned.remove(idxReg)
 		f.release(idxReg)
 		f.pinned = f.pinned.add(code)

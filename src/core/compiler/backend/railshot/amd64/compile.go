@@ -3598,12 +3598,14 @@ func computeImmutableTableHints(m *wasm.Module, hints []funcHints, policy Codege
 			}
 		}
 	}
+	mayEscape := shared.LocalFuncRefsMayEscape(m)
 	for i := range out {
 		h := &out[i]
 		if !h.local {
 			*h = immutableTableHint{}
 			continue
 		}
+		h.internalEntries = !mayEscape
 		h.typed = h.proofState&immutableTypeBlocked == 0 && h.proofState&immutableTypeSeen != 0
 		if !h.typed {
 			h.typeKey = 0

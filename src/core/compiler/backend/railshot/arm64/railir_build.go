@@ -2499,6 +2499,9 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 			}
 		}
 	}
+	if monoLocal < 0 && !b.immutableTable.internalEntries {
+		return errRailIRFallback
+	}
 	p := len(ft.Params)
 	if len(b.valStack) < p+1 || len(b.fn.extraArgs)+p+1 > 65535 {
 		return errRailIRFallback

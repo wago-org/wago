@@ -2761,4 +2761,108 @@ func TestGCBugHuntRegressions(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("PrivateImmutableTableWithEscapingRefExport", func(t *testing.T) {
+		// Regression: when a module has a private immutable non-monomorphic table 0
+		// AND exports a reference-typed function (making localFuncrefsMayEscape=true
+		// at instantiation time), table 0 holds wrapper-ABI entries rather than
+		// FuncRefEntryInternal. Both L1 and RailIR call_indirect must dispatch via
+		// the home-tag check instead of calling the wrapper entry with register ABI.
+		typeSec := bhSec(1, 3,
+			0x60, 2, 0x7f, 0x7f, 1, 0x7f, // type 0: (i32, i32) -> i32
+			0x60, 0, 1, 0x6f, // type 1: () -> externref
+			0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, // type 2: (i32, i32, i32) -> i32
+		)
+		funcSec := bhSec(3, 4, 0, 0, 1, 2)
+		tableSec := bhSec(4, 1, 0x70, 0x00, 2) // private immutable funcref table[2]
+		expSec := bhSec(7, 2,
+			7, 'g', 'e', 't', '_', 'e', 'x', 't', 0, 2,
+			8, 'd', 'i', 's', 'p', 'a', 't', 'c', 'h', 0, 3,
+		)
+		elemSec := bhSec(9, 1, 0x00, 0x41, 0, 0x0b, 2, 0, 1) // active table 0 @ 0: [func 0, func 1]
+		codeSec := bhSec(10, append(append(append(append([]byte{4},
+			bhFuncBody([]byte{0}, []byte{0x20, 0, 0x20, 1, 0x6a})...), // func 0: a + b
+			bhFuncBody([]byte{0}, []byte{0x20, 0, 0x20, 1, 0x6b})...), // func 1: a - b
+			bhFuncBody([]byte{0}, []byte{0xd0, 0x6f})...), // func 2: ref.null extern
+			bhFuncBody([]byte{0}, []byte{0x20, 0, 0x20, 1, 0x20, 2, 0x11, 0, 0})..., // func 3: call_indirect
+		)...)
+		mod := bhMod(typeSec, funcSec, tableSec, expSec, elemSec, codeSec)
+
+		cfg := NewRuntimeConfig().WithFeatures(gcFeats)
+		c, err := Compile(cfg, mod)
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		defer c.Close()
+		inst, err := Instantiate(c)
+		if err != nil {
+			t.Fatalf("instantiate: %v", err)
+		}
+		defer inst.Close()
+		r0, err := inst.Invoke("dispatch", 10, 3, 0)
+		if err != nil || len(r0) != 1 || r0[0] != 13 {
+			t.Fatalf("dispatch(10,3,0): got %v err=%v want 13", r0, err)
+		}
+		r1, err := inst.Invoke("dispatch", 10, 3, 1)
+		if err != nil || len(r1) != 1 || r1[0] != 7 {
+			t.Fatalf("dispatch(10,3,1): got %v err=%v want 7", r1, err)
+		}
+	})
+
+	t.Run("BranchToFrameRegMerge1FuncRef", func(t *testing.T) {
+		// Regression: condenseInto must materialize stFuncRef operands when a
+		// branch edge or fallthrough merges a ref.func into a ctrlRegMerge1 block.
+		typeSec := bhSec(1, 2,
+			0x60, 1, 0x7f, 1, 0x7f, // type 0: (i32) -> i32
+			0x60, 2, 0x7f, 0x7f, 1, 0x7f, // type 1: (i32, i32) -> i32
+		)
+		funcSec := bhSec(3, 3, 0, 0, 1)
+		expSec := bhSec(7, 1, 3, 'r', 'u', 'n', 0, 2)
+		elemSec := bhSec(9, 1, 0x03, 0x00, 2, 0, 1) // declarative funcref [0, 1]
+		runBody := []byte{
+			0x20, 1, // local.get 1 (arg for call_ref)
+			0x02, 0x70, // block (result funcref)
+			0x20, 0, // local.get 0 (selector)
+			0x04, 0x40, // if
+			0xd2, 0, // ref.func 0
+			0x0c, 1, // br 1 (branchToFrame ctrlRegMerge1 with stFuncRef)
+			0x0b,    // end if
+			0xd2, 1, // ref.func 1
+			0x0c, 0, // br 0 (branchToFrame ctrlRegMerge1 with stFuncRef)
+			0x0b,          // end block
+			0xfb, 0x16, 0, // ref.cast (ref 0)
+			0x14, 0, // call_ref 0
+		}
+		codeSec := bhSec(10, append(append(append([]byte{3},
+			bhFuncBody([]byte{0}, []byte{0x20, 0, 0x41, 10, 0x6a})...),
+			bhFuncBody([]byte{0}, []byte{0x20, 0, 0x41, 20, 0x6a})...),
+			bhFuncBody([]byte{0}, runBody)...,
+		)...)
+		mod := bhMod(typeSec, funcSec, expSec, elemSec, codeSec)
+
+		cfg := NewRuntimeConfig().WithFeatures(gcFeats)
+		c, err := Compile(cfg, mod)
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		defer c.Close()
+		for _, prof := range []GCProfile{GCProfileSluice, GCProfileDredge, GCProfileBump} {
+			inst, err := Instantiate(c, InstantiateOptions{
+				GC: GCConfig{Profile: prof, VerifyAfterCollect: true},
+			})
+			if err != nil {
+				t.Fatalf("instantiate %v: %v", prof, err)
+			}
+			r1, err := inst.Invoke("run", 1, 5)
+			if err != nil || len(r1) != 1 || r1[0] != 15 {
+				inst.Close()
+				t.Fatalf("profile=%v run(1,5): got %v err=%v want 15", prof, r1, err)
+			}
+			r0, err := inst.Invoke("run", 0, 5)
+			inst.Close()
+			if err != nil || len(r0) != 1 || r0[0] != 25 {
+				t.Fatalf("profile=%v run(0,5): got %v err=%v want 25", prof, r0, err)
+			}
+		}
+	})
 }

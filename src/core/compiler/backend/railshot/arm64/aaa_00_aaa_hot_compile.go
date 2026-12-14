@@ -2018,6 +2018,7 @@ func computeImmutableTableHint(m *wasm.Module, allHints []funcHints, policy Code
 		}
 		hint.preparedTargets, hint.preparedLocal = immutablePreparedTableTargets(m, hint)
 		if hint.preparedLocal {
+			hint.internalEntries = !shared.LocalFuncRefsMayEscape(m)
 			hint.monomorphicTarget = immutableLocalTableTarget(m)
 		}
 		return hint
@@ -2322,7 +2323,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.moduleEH = hints.flags.has(hintModuleEH)
 	f.regMerge = policy.EnabledOption(optRegMerge)
 	f.globalCellReg, f.memSizeReg, f.memLimitReg, f.trapCellReg = regNone, regNone, regNone, regNone
-	f.immutableLocalTable, f.immutablePreparedTable, f.immutableTableType, f.immutableTableTyped = immutableTable.local, immutableTable.preparedLocal, immutableTable.typeKey, immutableTable.typed
+	f.immutableLocalTable, f.immutablePreparedTable, f.immutableInternalEntries, f.immutableTableType, f.immutableTableTyped = immutableTable.local, immutableTable.preparedLocal, immutableTable.internalEntries, immutableTable.typeKey, immutableTable.typed
 	f.immutablePreparedTargets = immutableTable.preparedTargets
 	f.monomorphicTarget = immutableTable.monomorphicTarget
 	f.importBindings = importBindings

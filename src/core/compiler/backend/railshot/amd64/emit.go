@@ -13,6 +13,7 @@ import (
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/encoder/amd64"
+	"github.com/wago-org/wago/src/core/runtime"
 )
 
 // The condense engine: materialize a deferred-action valent block into machine
@@ -1179,6 +1180,11 @@ func (f *fn) condenseInto(e *elem, dest Reg) {
 		}
 	case stConst:
 		f.loadConst(dest, e.st)
+	case stFuncRef:
+		f.a.Load64(dest, RBX, -int32(offFuncRefDescPtr))
+		f.a.TestSelf(dest, true)
+		f.trapIf(condE, trapIndirectOOB)
+		f.a.LeaDisp(dest, dest, int32((e.st.aux+1)*runtime.FuncRefDescBytes))
 	case stSlot:
 		if f.opt(optCanonicalI32) && e.st.typ == mtI32 {
 			f.a.Load32(dest, RSP, f.spillOff(e.st.slotIndex()))

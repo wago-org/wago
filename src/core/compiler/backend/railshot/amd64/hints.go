@@ -366,7 +366,8 @@ func markGlobalEligible(accum *shared.GlobalHintAccumulator, idx uint32) {
 }
 
 type immutableTableHint struct {
-	local bool
+	local           bool
+	internalEntries bool
 	// Temporary proof fields occupy existing padding and are cleared before publication.
 	proofState        uint8
 	lastType          uint32
