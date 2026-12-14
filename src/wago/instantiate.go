@@ -784,9 +784,13 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 	// Pretenure all instantiation-time constant-expression allocations (globals,
 	// tables, passive element segments; Section 3.6) so startup objects live in
 	// tenured space and never dirty the nursery before the first invocation.
-	if collector != nil {
+	if collectorRuntimeForImage && collector != nil {
 		collector.SetPretenureAlloc(true)
-		defer collector.SetPretenureAlloc(false)
+		defer func() {
+			if collectorRuntimeForImage {
+				collector.SetPretenureAlloc(false)
+			}
+		}()
 	}
 	var eng *runtime.Engine
 	if functionCodeForImage {
@@ -2332,7 +2336,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		}
 	}
 	if target != nil {
-		if collector != nil {
+		if collectorRuntimeForImage && collector != nil {
 			collector.SetPretenureAlloc(false)
 		}
 		if initErr != nil {
@@ -2360,7 +2364,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				return nil, wrapContextError("start function trapped", startErr)
 			}
 		}
-		if in.gc != nil && !collectorShared {
+		if collectorRuntimeForImage && in.gc != nil && !collectorShared {
 			in.gc.CheckpointBumpInit()
 		}
 		b.success = true
@@ -2466,7 +2470,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		}
 		externConstruction.close()
 	}
-	if collector != nil {
+	if collectorRuntimeForImage && collector != nil {
 		collector.SetPretenureAlloc(false)
 	}
 	if finishGCDomainConstruction != nil {
@@ -2596,7 +2600,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 					if startErr != nil {
 						return nil, fmt.Errorf("start function %q: %w", displayKey, startErr)
 					}
-					if in.gc != nil && !collectorShared {
+					if collectorRuntimeForImage && in.gc != nil && !collectorShared {
 						in.gc.CheckpointBumpInit()
 					}
 					b.success = true
@@ -2663,7 +2667,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		}
 	}
 
-	if in.gc != nil && !collectorShared {
+	if collectorRuntimeForImage && in.gc != nil && !collectorShared {
 		in.gc.CheckpointBumpInit()
 	}
 	b.success = true
