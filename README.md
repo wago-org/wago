@@ -35,7 +35,7 @@ machine code.
 
 ## Why Wago?
 
-* **Fast and lightweight.** Using a few *megabits* of ram, we compile _7x quicker_ and execute _2.2x faster_ than wazero.
+* **Fast and lightweight.** Using a few *megabits* of ram, we compile _27.1x quicker_ and execute _2.2x faster_ than wazero.
 * **Pure Go.** Embed Wago without CGO while keeping straightforward Go builds and cross-compilation.
 * **Wasm 3.0+** We pass the [official WebAssembly test suites](https://github.com/WebAssembly/testsuite), millions of fuzzes, and many real-world corpora.
 * **Extensible by design.** WASI, Component Model, and other host capabilities live outside the core runtime as plugins and don't bloat.
