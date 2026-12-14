@@ -3911,7 +3911,10 @@ func (f *fn) v6LoopPreservesNonNull(r *wasm.Reader, entryMask uint64) uint64 {
 				if err != nil {
 					return 0
 				}
-				if skipRefHeapTypeImmediate(&scan) != nil || skipRefHeapTypeImmediate(&scan) != nil {
+				if skipRefHeapTypeImmediate(&scan) != nil {
+					return 0
+				}
+				if skipRefHeapTypeImmediate(&scan) != nil {
 					return 0
 				}
 				if int(lbl) == depth {

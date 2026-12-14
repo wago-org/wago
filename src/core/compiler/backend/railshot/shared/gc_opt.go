@@ -1766,20 +1766,6 @@ func tailRecToLoopFunc(ft *wasm.CompType, fn wasm.Func, selfIdx uint32, insts []
 	return outFn, true
 }
 
-// treeSumToLoopFunc converts associative binary/ternary tree-sum recursion:
-//
-//	if (n == null) return 0
-//	return n.val + self(n.c1) + self(n.c2) [+ self(n.c3)]
-//
-// into an accumulating right-spine loop with null-guarded child calls:
-//
-//	acc = 0
-//	while (n != null) {
-//	  acc += n.val
-//	  if ((tmp = n.c1) != null) acc += self(tmp)
-//	  [if ((tmp = n.c2) != null) acc += self(tmp)]
-//	  n = n.cLast
-//	}
 // optimizeTailPositionCallsFunc rewrites direct calls (`call $callee`, 0x10)
 // that sit in strict tail position into `return_call $callee` (0x12) when the
 // callee is a local function with matching signature and the caller has no EH.

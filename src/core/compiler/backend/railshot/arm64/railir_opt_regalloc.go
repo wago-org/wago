@@ -12671,10 +12671,7 @@ func (f *irFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 		}
 		gcReachStamp++
 		stamp := gcReachStamp
-		gcReachWork = gcReachWork[:0]
-		for _, p := range f.blocks[useBlk].preds {
-			gcReachWork = append(gcReachWork, p)
-		}
+		gcReachWork = append(gcReachWork[:0], f.blocks[useBlk].preds...)
 		for len(gcReachWork) > 0 {
 			cur := gcReachWork[len(gcReachWork)-1]
 			gcReachWork = gcReachWork[:len(gcReachWork)-1]
@@ -12689,9 +12686,7 @@ func (f *irFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 			if blkGCCount[cur] != 0 {
 				return false
 			}
-			for _, p := range f.blocks[cur].preds {
-				gcReachWork = append(gcReachWork, p)
-			}
+			gcReachWork = append(gcReachWork, f.blocks[cur].preds...)
 		}
 		return true
 	}
