@@ -1822,7 +1822,7 @@ func (f *fn) emitV6SATBFlushAllRegs() {
 		f.a.StpOffset(X14, X15, SP, 112)
 		f.a.StpOffset(FP, LR, SP, 128)
 		for vr := Reg(0); vr < 32; vr++ {
-			f.a.StrQ(SP, int32(144+vr*16), vr)
+			f.a.StrQ(SP, 144+int32(vr)*16, vr)
 		}
 		f.ld64(X11, linMemReg, -int32(offCustomCtx))
 		f.a.MovImm64(X16, uint64(gcStructDispatchBit|gcSATBFlush))
@@ -1831,7 +1831,7 @@ func (f *fn) emitV6SATBFlushAllRegs() {
 		f.ld64(X16, X11, hcTrampoline)
 		f.a.Blr(X16)
 		for vr := Reg(0); vr < 32; vr++ {
-			f.a.LdrQ(vr, SP, int32(144+vr*16))
+			f.a.LdrQ(vr, SP, 144+int32(vr)*16)
 		}
 		f.a.LdpOffset(X0, X1, SP, 0)
 		f.a.LdpOffset(X2, X3, SP, 16)

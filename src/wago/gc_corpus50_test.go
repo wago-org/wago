@@ -84,9 +84,13 @@ func TestGCCorpus50Scorecard(t *testing.T) {
 	dir, entries := loadCorpus50(t)
 	profile := GCProfileSluice
 	profileLabel := "SLUICE"
-	if os.Getenv("WAGO_GC_PROFILE") == "dredge" {
+	switch os.Getenv("WAGO_GC_PROFILE") {
+	case "dredge":
 		profile = GCProfileDredge
 		profileLabel = "DREDGE"
+	case "bump":
+		profile = GCProfileBump
+		profileLabel = "BUMP"
 	}
 	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences | CoreFeatureSignExtensionOps)
 

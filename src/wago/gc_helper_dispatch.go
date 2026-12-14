@@ -62,6 +62,12 @@ func (in *Instance) dispatchGCHelperParkedOnStack(ctrl uintptr, helper, safepoin
 		in.dispatchGCFunctionRefTest(in, args, results)
 		return
 	}
+	if helper == gcSATBFlush {
+		if st := in.gc.V6Store(); st != nil {
+			st.FlushSATBLocal()
+		}
+		return
+	}
 
 	// Externref table helpers share the collector lock and parked roots with GC
 	// helpers. Their implementation is available independently of Wasm GC.

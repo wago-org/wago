@@ -23,7 +23,7 @@ import (
 const (
 	gcStructReserveDeadNative  uint32 = 40
 	gcStructReserveDeadBatch   uint32 = 42
-	gcSATBFlush                uint32 = 43
+	gcSATBFlush                uint32 = 44
 	gcArrayReserveDeadBatch    uint32 = 43
 	gcStructDispatchBit        uint32 = 1 << 30
 	gcStructAllocDefault       uint32 = 1

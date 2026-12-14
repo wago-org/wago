@@ -36,7 +36,7 @@ const (
 	gcStructReserveDead              = 15
 	gcStructReserveDeadNative        = 40 // dead reservation followed by native batch preparation
 	gcStructReserveDeadBatch         = 42
-	gcSATBFlush                      = 43 // flush local SATB write-barrier buffer (no GC / no root move)
+	gcSATBFlush                      = 44 // flush local SATB write-barrier buffer (no GC / no root move)
 )
 
 func (in *Instance) gcObjectTypeMatches(actual gc.TypeID, want uint32) bool {

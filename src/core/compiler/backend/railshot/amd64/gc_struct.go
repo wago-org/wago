@@ -43,6 +43,7 @@ const (
 	gcStructReserveDeadNative        = 40 // dead reservation followed by native batch preparation
 	gcStructReserveDeadBatch         = 42
 	gcArrayReserveDeadBatch          = 43
+	gcSATBFlush                      = 44
 )
 
 func (f *fn) emitFB(r *wasm.Reader) error {

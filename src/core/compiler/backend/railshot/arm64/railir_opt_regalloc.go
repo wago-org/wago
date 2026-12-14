@@ -6979,7 +6979,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 				return
 			}
 			nd := &f.nodes[v]
-			if nd.dead || nd.op.isConst() || !nd.op.hasResult() || nd.op == irHostConstBase {
+			if nd.dead || nd.op.isConst() || !nd.op.hasResult() || nd.op == irHostConstBase || (f.hasGCAlloc && nd.isGCRef) {
 				return
 			}
 			vr := rpoIdx[nd.block]
@@ -10783,7 +10783,11 @@ func (f *irFunc) fillBlockHoleRegisters(
 				c := &cands[i]
 				for _, cl := range calls {
 					if cl.pos > c.startPos && cl.pos < c.endPos {
-						c.clobGP |= cl.clobGP
+						if f.hasGCAlloc && f.nodes[c.v].isGCRef {
+							c.clobGP = ^regMask(0)
+						} else {
+							c.clobGP |= cl.clobGP
+						}
 						c.clobFP |= cl.clobFP
 					}
 				}
@@ -11302,7 +11306,9 @@ func (f *irFunc) lendLoopRegisters(
 					if und.typ.isFloat() {
 						arr = &fpOwner
 					}
-					if arr[und.physReg] == regOwnerNone {
+					if f.hasGCAlloc && und.isGCRef {
+						arr[und.physReg] = regOwnerConflict
+					} else if arr[und.physReg] == regOwnerNone {
 						arr[und.physReg] = u
 					} else if arr[und.physReg] != u {
 						arr[und.physReg] = regOwnerConflict
@@ -11407,7 +11413,7 @@ func (f *irFunc) lendLoopRegisters(
 				// First try assigning a spilled header Phi of this bank.
 				assignedAny := false
 				for pi, pnid := range spilledPhis {
-					if !phiAssigned[pi] && f.nodes[pnid].typ.isFloat() == isFloat {
+					if !phiAssigned[pi] && f.nodes[pnid].typ.isFloat() == isFloat && !(f.hasGCAlloc && callClobGP != 0 && f.nodes[pnid].isGCRef) {
 						phiAssigned[pi] = true
 						f.nodes[pnid].physReg = lc.r
 						f.nodes[pnid].homeSlot = railIRNoSlot
@@ -11420,7 +11426,7 @@ func (f *irFunc) lendLoopRegisters(
 				if !assignedAny {
 					lastEnd := int32(-1)
 					for bi, bc := range spilledBody {
-						if bodyAssigned[bi] || bc.isFloat != isFloat {
+						if bodyAssigned[bi] || bc.isFloat != isFloat || (f.hasGCAlloc && callClobGP != 0 && f.nodes[bc.v].isGCRef) {
 							continue
 						}
 						if bc.startPos > lastEnd {

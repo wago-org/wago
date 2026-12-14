@@ -3596,20 +3596,127 @@ func (f *irFunc) dominatesBlock(dom, blk uint16) bool {
 }
 
 func (e *irEmitter) collectGCRootsAtPos(blk uint16, pos int32, regToOff *[32]int32) []uint32 {
+	f := e.ir
+	nNodes := len(f.nodes)
+	crossWords := (len(f.raCrossToVal) + 63) / 64
+	if crossWords == 0 {
+		crossWords = 1
+	}
+	bo := int(blk) * crossWords
+	hasLiveSets := bo+crossWords <= len(f.raLiveIn) && bo+crossWords <= len(f.raLiveOut) && len(f.raValToCross) >= nNodes
+
+	isLiveOut := func(v uint16) bool {
+		if !hasLiveSets || int(v) >= nNodes {
+			return false
+		}
+		c := f.raValToCross[v]
+		if c == railIRNoVal {
+			return false
+		}
+		return f.raLiveOut[bo+int(c>>6)]&(uint64(1)<<(c&63)) != 0
+	}
+
+	isFused := func(v uint16) bool {
+		return (int(v) < len(f.fused) && f.fused[v]) || (int(v) < len(e.fused) && e.fused[v])
+	}
+
+	var nodeUsesVal func(v, target uint16) bool
+	nodeUsesVal = func(v, target uint16) bool {
+		if v == railIRNoVal || int(v) >= nNodes {
+			return false
+		}
+		if v == target {
+			return true
+		}
+		if isFused(v) {
+			fn := &f.nodes[v]
+			if nodeUsesVal(fn.arg0, target) {
+				return true
+			}
+			if fn.arg1 != railIRNoVal && fn.op != irI32Eqz && fn.op != irI64Eqz && nodeUsesVal(fn.arg1, target) {
+				return true
+			}
+			if fn.arg2 != railIRNoVal && (fn.op == irSelect || fn.op == irMemCopy || fn.op == irMemFill || ((fn.op == irLoad || fn.op == irStore) && fn.sub&irMemConstBaseFlag != 0)) && nodeUsesVal(fn.arg2, target) {
+				return true
+			}
+		}
+		return false
+	}
+
+	b := &f.blocks[blk]
+	usedAfterInBlock := func(target uint16) bool {
+		if b.termCond != railIRNoVal && nodeUsesVal(b.termCond, target) {
+			return true
+		}
+		for j := len(b.nodes) - 1; j >= 0; j-- {
+			nid := b.nodes[j]
+			nd := &f.nodes[nid]
+			if nd.pos <= pos {
+				break
+			}
+			if nd.dead || nd.op.isConst() || isFused(nid) {
+				continue
+			}
+			switch nd.op {
+			case irCall, irCallIndirect:
+				for k := uint16(0); k < nd.arg1; k++ {
+					if nodeUsesVal(f.extraArgs[nd.arg0+k], target) {
+						return true
+					}
+				}
+			case irSelect, irMemCopy, irMemFill:
+				if nodeUsesVal(nd.arg0, target) || nodeUsesVal(nd.arg1, target) || nodeUsesVal(nd.arg2, target) {
+					return true
+				}
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irGCV6StructAlloc, irGCV6RefFunc:
+			case irLoad:
+				if nodeUsesVal(nd.arg0, target) || (nd.sub&irMemConstBaseFlag != 0 && nodeUsesVal(nd.arg2, target)) {
+					return true
+				}
+			case irStore:
+				if nodeUsesVal(nd.arg0, target) || nodeUsesVal(nd.arg1, target) || (nd.sub&irMemConstBaseFlag != 0 && nodeUsesVal(nd.arg2, target)) {
+					return true
+				}
+			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+				irI64Clz, irI64Ctz, irI64Popcnt,
+				irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
+				irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
+				irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+				irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+				irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+				irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
+				irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+				irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
+				irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
+				irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
+				irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64,
+				irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6RefCast:
+				if nodeUsesVal(nd.arg0, target) {
+					return true
+				}
+			default:
+				if nodeUsesVal(nd.arg0, target) {
+					return true
+				}
+				if nd.arg1 != railIRNoVal && nodeUsesVal(nd.arg1, target) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
 	var offs []uint32
-	for _, iv := range e.ir.intervals {
-		if iv.start >= pos || iv.end <= pos {
-			continue
+	consider := func(v uint16) {
+		if int(v) >= nNodes {
+			return
 		}
-		vn := &e.ir.nodes[iv.val]
+		vn := &f.nodes[v]
 		if !vn.isGCRef || vn.remat || vn.dead {
-			continue
+			return
 		}
-		// Linear-scan intervals span RPO holes across sibling branches; a value
-		// is only defined (and therefore a valid GC root) if its defining block
-		// dominates the current safepoint/callsite block.
-		if !e.ir.dominatesBlock(vn.block, blk) {
-			continue
+		if !isLiveOut(v) && !usedAfterInBlock(v) {
+			return
 		}
 		var off int32 = -1
 		if vn.physReg != regNone {
@@ -3618,18 +3725,39 @@ func (e *irEmitter) collectGCRootsAtPos(blk uint16, pos int32, regToOff *[32]int
 			off = e.spillOff(vn.homeSlot)
 		}
 		if off >= 0 {
-			dup := false
 			for _, ex := range offs {
 				if ex == uint32(off) {
-					dup = true
-					break
+					return
 				}
 			}
-			if !dup {
-				offs = append(offs, uint32(off))
+			offs = append(offs, uint32(off))
+		}
+	}
+
+	// Exact set of values available before pos in blk:
+	// 1) cross-block values live into blk,
+	// 2) Phis defined at blk entry,
+	// 3) block-local nodes defined strictly before pos in blk.
+	if hasLiveSets {
+		for w := 0; w < crossWords; w++ {
+			for m := f.raLiveIn[bo+w]; m != 0; m &= m - 1 {
+				c := w*64 + bits.TrailingZeros64(m)
+				if c < len(f.raCrossToVal) {
+					consider(f.raCrossToVal[c])
+				}
 			}
 		}
 	}
+	for _, pnid := range b.phis {
+		consider(pnid)
+	}
+	for _, nid := range b.nodes {
+		if f.nodes[nid].pos >= pos {
+			break
+		}
+		consider(nid)
+	}
+
 	// Sort ascending for RecordCallsite.
 	for i := 1; i < len(offs); i++ {
 		k := offs[i]
@@ -3921,10 +4049,10 @@ func (e *irEmitter) emitV6RefBarrierStubs() error {
 	a.StpOffset(X14, X15, SP, 112)
 	a.StpOffset(a64.FP, a64.LR, SP, 128)
 	for vr := Reg(0); vr < 8; vr++ {
-		a.FStoreDisp(SP, int32(144+vr*8), vr, true)
+		a.FStoreDisp(SP, 144+int32(vr)*8, vr, true)
 	}
 	for vr := Reg(16); vr < 32; vr++ {
-		a.FStoreDisp(SP, int32(208+(vr-16)*8), vr, true)
+		a.FStoreDisp(SP, 208+int32(vr-16)*8, vr, true)
 	}
 	e.f.ld64(X11, linMemReg, -int32(offCustomCtx))
 	a.MovImm64(X16, uint64(gcStructDispatchBit|gcSATBFlush))
@@ -3933,10 +4061,10 @@ func (e *irEmitter) emitV6RefBarrierStubs() error {
 	e.f.ld64(X16, X11, hcTrampoline)
 	a.Blr(X16)
 	for vr := Reg(0); vr < 8; vr++ {
-		a.FLoadDisp(vr, SP, int32(144+vr*8), true)
+		a.FLoadDisp(vr, SP, 144+int32(vr)*8, true)
 	}
 	for vr := Reg(16); vr < 32; vr++ {
-		a.FLoadDisp(vr, SP, int32(208+(vr-16)*8), true)
+		a.FLoadDisp(vr, SP, 208+int32(vr-16)*8, true)
 	}
 	a.LdpOffset(X0, X1, SP, 0)
 	a.LdpOffset(X2, X3, SP, 16)

@@ -381,4 +381,131 @@ func TestGCBugHuntRegressions(t *testing.T) {
 			})
 		}
 	})
+
+	// 8. RailIR-GC exact liveness at allocation safepoints: a ref param dead in
+	// the `then` branch (live only in `else`) must not be listed in the `then`
+	// branch's `struct.new` safepoint map, even when regalloc coalesces the
+	// branch result into the dead param's register.
+	t.Run("RailIRDeadRefHoleSafepoint", func(t *testing.T) {
+		// type 0: (struct (field i32) (field (mut (ref null 0))) (field (mut (ref null 0))))
+		// type 1: (func (param (ref null 0) i32) (result (ref 0)))
+		// type 2: (func (param i32) (result i32))
+		typeSec := bhSec(1, 3,
+			0x5f, 3, 0x7f, 0x00, 0x63, 0, 0x01, 0x63, 0, 0x01,
+			0x60, 2, 0x63, 0, 0x7f, 1, 0x64, 0,
+			0x60, 1, 0x7f, 1, 0x7f,
+		)
+		funcSec := bhSec(3, 2, 1, 2)
+		expSec := bhSec(7, 1, 3, 'r', 'u', 'n', 0, 1)
+		// func 0 ($ins): if (ref.is_null $p0) { struct.new 0 ($p1, null, null) } else { ... recursive insert ... }
+		insBody := []byte{
+			0x20, 0, 0xd1, // local.get 0; ref.is_null
+			0x04, 0x64, 0, // if (result (ref 0))
+			0x20, 1, 0xd0, 0, 0xd0, 0, 0xfb, 0x00, 0, // struct.new 0 (p1, null, null)
+			0x05,                   // else
+			0x20, 0, 0xd4, 0x22, 2, // local.get 0; ref.as_non_null; local.tee 2
+			0x20, 2, 0xfb, 0x02, 0, 1, // local.get 2; struct.get 0 1
+			0x20, 1, 0x10, 0, // local.get 1; call 0
+			0xfb, 0x05, 0, 1, // struct.set 0 1
+			0x20, 2, // local.get 2
+			0x0b, // end
+		}
+		// func 1 ($run): insert $n elements into a chain, forcing multiple 32 KiB nursery refills
+		runBody := []byte{
+			0x03, 0x40, // loop
+			0x20, 1, 0x20, 0, 0x48, // i < n
+			0x04, 0x40, // if
+			0x20, 2, 0x20, 1, 0x10, 0, 0x21, 2, // root = ins(root, i)
+			0x20, 1, 0x41, 1, 0x6a, 0x21, 1, // i++
+			0x0c, 1, // br loop
+			0x0b,                            // end if
+			0x0b,                            // end loop
+			0x20, 2, 0xd4, 0xfb, 0x02, 0, 0, // root.0
+		}
+		codeSec := bhSec(10, append(append([]byte{2},
+			bhFuncBody([]byte{1, 1, 0x64, 0}, insBody)...),
+			bhFuncBody([]byte{2, 1, 0x7f, 1, 0x63, 0}, runBody)...)...)
+		mod := bhMod(typeSec, funcSec, expSec, codeSec)
+		for _, prof := range reviewTestProfiles() {
+			t.Run(prof.name, func(t *testing.T) {
+				c, inst := reviewInstantiate(t, mod, prof.profile, gcFeats)
+				defer c.Close()
+				defer inst.Close()
+				// 2000 nodes * 24 B = 48 KiB > 32 KiB chunk (forces brLimit cold alloc)
+				for iter := 0; iter < 5; iter++ {
+					res, err := inst.Invoke("run", 200)
+					if err != nil {
+						t.Fatalf("iter %d failed: %v", iter, err)
+					}
+					if int32(res[0]) != 0 {
+						t.Fatalf("iter %d: got %d, want 0", iter, int32(res[0]))
+					}
+				}
+			})
+		}
+	})
+
+	// 9. SATB flush helper ID (44) must not collide with gcArrayReserveDeadBatch (43)
+	// and must flush the local SATB buffer without requesting an allocation safepoint
+	// when >1024 ref writes occur during an active incremental/concurrent major cycle.
+	t.Run("SATBFlushDuringMajorCycle", func(t *testing.T) {
+		// type 0: (struct (field (mut (ref null 0))) (field i32))
+		// type 1: (array (mut (ref null 0)))
+		// type 2: (func (param i32) (result i32))
+		typeSec := bhSec(1, 3,
+			0x5f, 2, 0x63, 0, 0x01, 0x7f, 0x00,
+			0x5e, 0x63, 0, 0x01,
+			0x60, 1, 0x7f, 1, 0x7f,
+		)
+		funcSec := bhSec(3, 1, 2)
+		expSec := bhSec(7, 1, 3, 'r', 'u', 'n', 0, 0)
+		// Retain a 2048-elem ref array in local 1, churn allocations to trigger major
+		// GC while overwriting all 2048 ref slots repeatedly (>2048 SATB entries).
+		// locals: 0=n(i32), 1=arr(ref null 1), 2=i(i32), 3=tmp(ref null 0), 4=acc(i32)
+		body := []byte{
+			0xd0, 0, 0x41, 0x80, 0x10, 0xfb, 0x06, 1, 0x21, 1, // arr = array.new 1 (null, 2048)
+			0x03, 0x40, // loop
+			0x20, 2, 0x20, 0, 0x48, // i < n
+			0x04, 0x40, // if
+			0x20, 3, 0x20, 2, 0xfb, 0x00, 0, 0x21, 3, // tmp = struct.new 0 (tmp, i)
+			0x20, 1, 0x20, 2, 0x41, 0xff, 0x0f, 0x71, 0x20, 3, 0xfb, 0x0e, 1, // array.set 1 arr (i & 2047) tmp
+			0x20, 3, 0x20, 3, 0xfb, 0x05, 0, 0, // struct.set 0 0 tmp tmp (triggers SATB barrier)
+			0x20, 2, 0x41, 1, 0x6a, 0x21, 2, // i++
+			0x0c, 1, // br loop
+			0x0b,                                                    // end if
+			0x0b,                                                    // end loop
+			0x20, 1, 0x41, 0, 0xfb, 0x0b, 1, 0xd4, 0xfb, 0x02, 0, 1, // arr[0].1
+		}
+		codeSec := bhSec(10, append([]byte{1}, bhFuncBody([]byte{4, 1, 0x63, 1, 1, 0x7f, 1, 0x63, 0, 1, 0x7f}, body)...)...)
+		mod := bhMod(typeSec, funcSec, expSec, codeSec)
+		for _, prof := range reviewTestProfiles() {
+			t.Run(prof.name, func(t *testing.T) {
+				cfg := NewRuntimeConfig().WithFeatures(gcFeats)
+				c, err := Compile(cfg, mod)
+				if err != nil {
+					t.Fatalf("compile: %v", err)
+				}
+				defer c.Close()
+				inst, err := Instantiate(c, InstantiateOptions{
+					GC: GCConfig{
+						Profile:      prof.profile,
+						NurseryBytes: 32768,
+					},
+				})
+				if err != nil {
+					t.Fatalf("instantiate: %v", err)
+				}
+				defer inst.Close()
+				// 120000 iterations * 16 B = ~1.9 MiB retained/churn -> triggers major GC + multiple SATB flushes
+				res, err := inst.Invoke("run", 120000)
+				if err != nil {
+					t.Fatalf("invoke failed: %v", err)
+				}
+				// Last write to slot 0 is i = (119999 / 2048) * 2048 = 58 * 2048 = 118784
+				if got := int32(res[0]); got != 118784 {
+					t.Fatalf("got %d, want 118784", got)
+				}
+			})
+		}
+	})
 }

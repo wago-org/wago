@@ -1606,14 +1606,14 @@ func (f *fn) emitV6SATBFlushAllRegs() {
 		f.a.Store64(RSP, 56, R10)
 		f.a.Store64(RSP, 64, R11)
 		for x := Reg(0); x < 16; x++ {
-			f.a.MovdquStoreDisp(RSP, int32(80+x*16), x)
+			f.a.MovdquStoreDisp(RSP, 80+int32(x)*16, x)
 		}
 		f.a.Load64(R8, RBX, -int32(offCustomCtx))
-		f.a.StoreImm32Mem(R8, hcImportIdx, int32(gcStructDispatchBit|43)) // gcSATBFlush = 43
+		f.a.StoreImm32Mem(R8, hcImportIdx, int32(gcStructDispatchBit|gcSATBFlush))
 		f.a.StoreImm32Mem(R8, hcNArgs, 0)
 		f.a.CallMem(R8, hcTrampoline)
 		for x := Reg(0); x < 16; x++ {
-			f.a.MovdquLoadDisp(x, RSP, int32(80+x*16))
+			f.a.MovdquLoadDisp(x, RSP, 80+int32(x)*16)
 		}
 		f.a.Load64(R11, RSP, 64)
 		f.a.Load64(R10, RSP, 56)
