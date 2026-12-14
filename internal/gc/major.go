@@ -9,6 +9,7 @@ package gc
 
 import (
 	"math/bits"
+	"runtime"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -43,6 +44,20 @@ func (s *Store) CollectMajor() {
 func (s *Store) CollectMajorLocked() {
 	if s.cfg.Mode == ModeBumpOnly {
 		return
+	}
+	if s.cfg.Mode == ModeDredge {
+		s.ensureNativeMuLocked()
+		for s.workerScheduled.Load() {
+			prevState := s.state
+			s.state = StateParked
+			s.mu.Unlock()
+			runtime.Gosched()
+			s.mu.Lock()
+			for s.handshakeActive {
+				s.handshakeCond.Wait()
+			}
+			s.state = prevState
+		}
 	}
 	if !s.cycleActive {
 		s.startMajorCycleLocked()
@@ -165,8 +180,8 @@ func (s *Store) startMajorCycleLocked() {
 	s.VisitRoots(true, func(slot *types.WasmRef) {
 		r := *slot
 		if types.IsExternVal(r) {
-			if s.externTab != nil {
-				s.externTab.Mark(r)
+			if et := s.externTab.Load(); et != nil {
+				et.Mark(r)
 			}
 		} else if types.IsHeapRef(r) {
 			s.rootSnapshot = append(s.rootSnapshot, r)
@@ -186,6 +201,7 @@ func (s *Store) startMajorCycleLocked() {
 
 	// 6. Set MarkActive = 1 with release semantics.
 	atomic.StoreUint32(&s.Ctx.MarkActive, 1)
+	s.setBarrierMarkActive(true)
 }
 
 // markRef implements Section 5.4 steps 1–3 for a single WasmRef.
@@ -194,8 +210,8 @@ func (s *Store) startMajorCycleLocked() {
 // with AllocCycle == currentCycle.
 func (s *Store) markRef(ref types.WasmRef) bool {
 	if types.IsExternVal(ref) {
-		if s.externTab != nil {
-			s.externTab.Mark(ref)
+		if et := s.externTab.Load(); et != nil {
+			et.Mark(ref)
 		}
 		return false
 	}
@@ -476,6 +492,7 @@ func (s *Store) runConcurrentCycle() {
 func (s *Store) finishMajorCycleLocked() {
 	// MarkActive = 0, but cycleActive remains true until Final Pause finishes!
 	atomic.StoreUint32(&s.Ctx.MarkActive, 0)
+	s.setBarrierMarkActive(false)
 	s.verifyBeforeFinalPause()
 
 	// Step 1: Minor GC FIRST while cycleActive == true, so all promotions go
@@ -552,19 +569,21 @@ func (s *Store) finishMajorCycleLocked() {
 		}
 	}
 
-	if s.externTab != nil {
-		freedExterns := s.externTab.Sweep()
+	if et := s.externTab.Load(); et != nil {
+		freedExterns := et.Sweep()
 		s.Stats.ExternHandlesSwept += uint64(freedExterns)
 	}
 
 	s.cycleActive = false
 	s.holeReuseFrozen = false
 	s.sweepIdx = 0
+	s.sweepPtrEnd = len(s.tenuredBlocks)
+	s.sweepNoPtrEnd = len(s.tenuredNoPtrBlocks)
 	s.sweepPending = true
 	s.Stats.MajorCycles++
 
 	// Update pacing trigger for next major cycle.
-	s.recomputeTenuredLiveEstimateLocked()
+	s.recomputeTenuredLiveEstimateLocked(false)
 	nextTrigger := uint64(float64(s.tenuredLiveBytes) * s.cfg.MajorGrowthFactor)
 	if nextTrigger < s.cfg.MajorTriggerBytes {
 		nextTrigger = s.cfg.MajorTriggerBytes
@@ -720,20 +739,20 @@ func (s *Store) evacuateCandidatesLocked(candidates, abortedCandidates []*cage.B
 				b := bits.TrailingZeros64(bitsWord)
 				bitsWord &^= uint64(1) << uint(b)
 				granule := w*64 + b
-				objAddr := blkBase + cage.BlockHeaderSize + uintptr(granule)*cage.GranuleSize
+				objAddr := blkBase + uintptr(granule)*cage.GranuleSize
 				s.visitObjectRefSlots(objAddr, forwardIfNeeded)
 			}
 		}
 	}
 
 	// Step 6 (evacuated block removal): remove evacuated candidates from
-	// tenuredBlocks and return them to the warm pool.
-	nowNano := time.Now().UnixNano()
+	// tenuredBlocks and quarantine them until Sweep finishes clearing dead
+	// AllocBits across every pre-existing block (Invariant 10).
 	kept := s.tenuredBlocks[:0]
 	for _, blk := range s.tenuredBlocks {
 		if blk.IsEvacCandidate != 0 {
 			blk.IsEvacCandidate = 0
-			s.returnBlockToWarmPool(blk, nowNano)
+			s.quarantineEvac = append(s.quarantineEvac, blk)
 			s.Stats.EvacuatedBlocks++
 		} else {
 			kept = append(kept, blk)
@@ -791,8 +810,15 @@ func (s *Store) sweepStepLocked(maxBlocks int) {
 	if !s.sweepPending {
 		return
 	}
-	totalPtr := len(s.tenuredBlocks)
-	totalAll := totalPtr + len(s.tenuredNoPtrBlocks)
+	totalPtr := s.sweepPtrEnd
+	if totalPtr > len(s.tenuredBlocks) {
+		totalPtr = len(s.tenuredBlocks)
+	}
+	totalNoPtr := s.sweepNoPtrEnd
+	if totalNoPtr > len(s.tenuredNoPtrBlocks) {
+		totalNoPtr = len(s.tenuredNoPtrBlocks)
+	}
+	totalAll := totalPtr + totalNoPtr
 	swept := 0
 	for s.sweepIdx < totalAll && (maxBlocks < 0 || swept < maxBlocks) {
 		var blk *cage.BlockHeader
@@ -937,6 +963,13 @@ func (s *Store) releaseQuarantineAndSweepLOSLocked() {
 		s.tenuredNoPtrBlocks = keptNoPtr
 		s.quarantineEmpty = s.quarantineEmpty[:0]
 	}
+	if len(s.quarantineEvac) > 0 {
+		nowNano := time.Now().UnixNano()
+		for _, b := range s.quarantineEvac {
+			s.returnBlockToWarmPool(b, nowNano)
+		}
+		s.quarantineEvac = s.quarantineEvac[:0]
+	}
 
 	// Sweep pre-existing LOS extents (skip AllocCycle == currentCycle, Invariant 10).
 	c := s.Engine.Cage
@@ -961,10 +994,10 @@ func (s *Store) releaseQuarantineAndSweepLOSLocked() {
 		}
 	}
 	s.losList = keptLOS
-	s.recomputeTenuredLiveEstimateLocked()
+	s.recomputeTenuredLiveEstimateLocked(true)
 }
 
-func (s *Store) recomputeTenuredLiveEstimateLocked() {
+func (s *Store) recomputeTenuredLiveEstimateLocked(swept bool) {
 	var total uint64
 	c := s.Engine.Cage
 	markedLines := func(b *cage.BlockHeader) uint64 {
@@ -973,22 +1006,23 @@ func (s *Store) recomputeTenuredLiveEstimateLocked() {
 			bits.OnesCount64(b.LineMarks[2]) +
 			bits.OnesCount64(b.LineMarks[3]))
 	}
-	for _, b := range s.tenuredBlocks {
+	blockLiveBytes := func(b *cage.BlockHeader) uint64 {
 		if cage.EntryAllocCycle(c.LoadChunkEntry(b.ChunkIdx)) == s.currentCycle {
-			total += cage.UsableBlockSize
-		} else {
-			total += markedLines(b) * cage.LineSize
+			return cage.UsableBlockSize
 		}
+		if swept {
+			return uint64(b.OccupiedLines) * cage.LineSize
+		}
+		return markedLines(b) * cage.LineSize
+	}
+	for _, b := range s.tenuredBlocks {
+		total += blockLiveBytes(b)
 	}
 	for _, b := range s.tenuredNoPtrBlocks {
-		if cage.EntryAllocCycle(c.LoadChunkEntry(b.ChunkIdx)) == s.currentCycle {
-			total += cage.UsableBlockSize
-		} else {
-			total += markedLines(b) * cage.LineSize
-		}
+		total += blockLiveBytes(b)
 	}
 	for _, l := range s.losList {
-		if l.Marked != 0 || cage.EntryAllocCycle(c.LoadChunkEntry(l.ChunkIdx)) == s.currentCycle {
+		if swept || l.Marked != 0 || cage.EntryAllocCycle(c.LoadChunkEntry(l.ChunkIdx)) == s.currentCycle {
 			total += uint64(l.ObjectBytes)
 		}
 	}

@@ -41,7 +41,7 @@ func loadCorpus50(t *testing.T) (string, []corpus50Entry) {
 	return dir, entries
 }
 
-func TestV6Corpus50Correctness(t *testing.T) {
+func TestGCCorpus50Correctness(t *testing.T) {
 	dir, entries := loadCorpus50(t)
 	profile := GCProfileSluice
 	if os.Getenv("WAGO_GC_PROFILE") == "dredge" {
@@ -77,16 +77,21 @@ func TestV6Corpus50Correctness(t *testing.T) {
 	}
 }
 
-func TestV6Corpus50Scorecard(t *testing.T) {
+func TestGCCorpus50Scorecard(t *testing.T) {
 	if os.Getenv("WAGO_CORPUS50_SCORECARD") != "1" {
 		t.Skip("set WAGO_CORPUS50_SCORECARD=1 to run 50-workload EPOCH scorecard")
+		return
 	}
 	dir, entries := loadCorpus50(t)
 	profile := GCProfileSluice
 	profileLabel := "SLUICE"
-	if os.Getenv("WAGO_GC_PROFILE") == "dredge" {
+	switch os.Getenv("WAGO_GC_PROFILE") {
+	case "dredge":
 		profile = GCProfileDredge
 		profileLabel = "DREDGE"
+	case "bump":
+		profile = GCProfileBump
+		profileLabel = "BUMP"
 	}
 	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences | CoreFeatureSignExtensionOps)
 
@@ -269,7 +274,7 @@ func TestV6Corpus50Scorecard(t *testing.T) {
 		float64(peakCageSumB)/(1024.0*float64(count)), float64(peakCageSumB)/(1024.0*1024.0))
 }
 
-func BenchmarkV6Corpus50Compile(b *testing.B) {
+func BenchmarkGCCorpus50Compile(b *testing.B) {
 	dir := filepath.Join("..", "..", "tests", "corpus", "wasmgc", "corpus50")
 	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 	if err != nil {

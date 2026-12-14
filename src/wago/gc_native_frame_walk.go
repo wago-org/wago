@@ -145,11 +145,49 @@ func (r *gcNativeFrameRoots) rangeChain(fn func(gc.RootSlot) bool, sink gc.RootR
 			adapterIndex = sort.Search(len(adapterReturnOffsets), func(i int) bool { return adapterReturnOffsets[i] >= rel })
 		}
 		if adapterIndex < len(adapterReturnOffsets) && adapterReturnOffsets[adapterIndex] == rel {
+			// A register-ABI host adapter pushes a 16-byte frame:
+			//   - ARM64: STP LR, X3, [SP, #-16]! -> callerLR at adapterBase + 0
+			//   - AMD64: PUSH RCX; CALL internal -> [savedRCX (8B), callerRetPC (8B)] at adapterBase + 8
+			// If this adapter was invoked via an internal wrapper call (e.g. call_ref/call_indirect),
+			// its caller return PC points back into Wasm code and must be walked!
+			layout := r.frameLayout & gcNativeFrameLayoutMask
+			if (layout == gcNativeFrameLayoutARM64 || layout == gcNativeFrameLayoutAMD64) &&
+				base <= ^uintptr(0)-uintptr(frameBytes)-callerFrameBias-16 {
+				adapterBase := base + uintptr(frameBytes) + callerFrameBias
+				if stackTop == 0 || adapterBase+16 <= stackTop {
+					callerRetOff := uintptr(0)
+					if layout == gcNativeFrameLayoutAMD64 {
+						callerRetOff = 8
+					}
+					callerLR := uintptr(nativeGCFrameWord(adapterBase + callerRetOff))
+					if callerLR >= codeBase && callerLR-codeBase < codeBytes {
+						rel = uint32(callerLR - codeBase)
+						base = adapterBase
+						frameBytes = 16
+						callerFrameBias = 0
+						goto lookupCallsite
+					}
+					if owner != nil && owner.refStore != nil && owner.refStore.ownsGCCollector(owner.gc) {
+						if foreign := owner.refStore.gcFrameOwner(callerLR, owner.gc); foreign != nil {
+							owner = foreign
+							plan := foreign.c.genericGCFrameRoots()
+							codeBase, codeBytes = foreign.base, uintptr(len(foreign.c.code))
+							adapterReturnOffsets, callsites = plan.adapterReturnOffsets, plan.callsites
+							rel = uint32(callerLR - codeBase)
+							base = adapterBase
+							frameBytes = 16
+							callerFrameBias = 0
+							goto lookupCallsite
+						}
+					}
+				}
+			}
 			return true
 		}
 		if base > ^uintptr(0)-uintptr(frameBytes)-callerFrameBias {
 			panic(gcHelperFailuref("generic GC caller frame address overflows"))
 		}
+	lookupCallsite:
 		returnBase := base + uintptr(frameBytes) + callerFrameBias
 		// Tiny sorted tables beat binary-search setup; larger tables retain
 		// logarithmic lookup. The measured crossover is between 8 and 16.

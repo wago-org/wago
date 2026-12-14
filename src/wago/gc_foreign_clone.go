@@ -109,6 +109,14 @@ func cloneForeignGCGraph(target *Instance, objects []gcCloneObject, root gcClone
 	state := target.publicGCState()
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	// Hold Store.mu across the entire foreign-graph reconstruction, field
+	// population, and permanent result-root publication so concurrent DREDGE
+	// handshakes cannot collect or move transient refs[] between allocations.
+	var v6Held bool
+	if target.gc != nil {
+		v6Held = target.gc.V6EnterRunning()
+		defer target.gc.V6LeaveRunning(v6Held)
+	}
 	ref, localType, err := restoreForeignGCGraphLocked(target, state, objects, root)
 	if err != nil {
 		return GCRef{}, err
@@ -137,6 +145,13 @@ func captureForeignGCGraph(source *Instance, token uint64, target *Instance) ([]
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	// Hold Store.mu across the entire foreign-graph traversal so concurrent
+	// DREDGE evacuation handshakes cannot relocate refs sitting in queue/ids.
+	var v6Held bool
+	if source.gc != nil {
+		v6Held = source.gc.V6EnterRunning()
+		defer source.gc.V6LeaveRunning(v6Held)
+	}
 	source.refStore.mu.Lock()
 	entry, ok := source.refStore.objectTokensLocked()[token]
 	_, registered := source.refStore.instances[source]

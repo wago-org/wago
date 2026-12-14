@@ -244,6 +244,7 @@ func (c *Collector) refDesc(r Ref) (TypeDesc, error) {
 
 func (c *Collector) refDescPtr(r Ref) (*TypeDesc, error) {
 	if c.v6 != nil {
+		defer c.v6LeaveDredge(c.v6EnterDredge())
 		d, _, _, err := c.v6LookupDesc(r)
 		return d, err
 	}
@@ -271,6 +272,7 @@ func (c *Collector) refDescPtrBytes(r Ref) (*TypeDesc, []byte, error) {
 }
 func (c *Collector) validObjectRef(r Ref) bool {
 	if c.v6 != nil {
+		defer c.v6LeaveDredge(c.v6EnterDredge())
 		_, _, _, err := c.v6LookupDesc(r)
 		return err == nil
 	}
@@ -289,6 +291,12 @@ func (c *Collector) validateStoredRef(r Ref, nullable bool) error {
 		return errors.New("gc: cannot store null in non-null ref slot")
 	}
 	if r.IsI31() {
+		return nil
+	}
+	if c.V6IsExternValRef(r) {
+		if !c.V6ValidExternVal(r) {
+			return errors.New("gc: invalid externval ref")
+		}
 		return nil
 	}
 	if !c.validObjectRef(r) {

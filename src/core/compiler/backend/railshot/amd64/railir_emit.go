@@ -2336,7 +2336,7 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	// 5. Structural signature check (elided when table 0 is uniformly typed with canon).
 	th, hasImmTbl := e.f.immutableTable(0)
 	skipSig := hasImmTbl && th.typed && th.typeKey == canon
-	skipHome := hasImmTbl && th.local && e.f.m.ImportedFuncCount() == 0
+	skipHome := hasImmTbl && th.internalEntries && e.f.m.ImportedFuncCount() == 0
 	if !skipSig {
 		a.Load64(RCX, RAX, 8+runtime.TableEntrySigKeyOffset)
 		a.MovImm64(RDX, canon)
@@ -2781,7 +2781,7 @@ func tryCompileRailIR(
 	if sc != nil && sc.policy.CompactNative {
 		return nil, nil, 0, errRailIRFallback
 	}
-	if gcFrameRoots != nil || gcStructHelpers || gcArrayHelpers {
+	if gcFrameRoots != nil || gcStructHelpers || gcArrayHelpers || (sc != nil && sc.v6GCABI) {
 		return nil, nil, 0, errRailIRFallback
 	}
 	if !sigFitsRegABI(ft) || len(ft.Results) > 1 {

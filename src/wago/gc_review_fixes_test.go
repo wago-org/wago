@@ -16,7 +16,7 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
-func TestV6RecursiveLeafInlinerPreservesFactorialAndLocals(t *testing.T) {
+func TestGCRecursiveLeafInlinerPreservesFactorialAndLocals(t *testing.T) {
 	// Build a Wasm module with factorial(n) declaring 6 extra i32 locals
 	// (so it falls through inlineSelfRecursiveOneLevel to inlineRecursiveLeafFunc):
 	//   if (n == 0) return 1
@@ -76,7 +76,7 @@ func TestV6RecursiveLeafInlinerPreservesFactorialAndLocals(t *testing.T) {
 	}
 }
 
-func TestV6CachedInvokeTrapRecoveryAndCleanup(t *testing.T) {
+func TestGCCachedInvokeTrapRecoveryAndCleanup(t *testing.T) {
 	// Module with (type 0 (struct (field (mut i32)))) and func "run"(i32)->i32:
 	// when arg == 0, dereferences ref.null 0 via struct.get 0 0 (must trap as error,
 	// never panic, and leave instance usable for subsequent calls).

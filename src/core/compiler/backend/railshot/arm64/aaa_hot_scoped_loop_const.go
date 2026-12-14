@@ -41,7 +41,7 @@ func (f *fn) consumeScopedLoopCall(op byte, r *wasm.Reader) (bool, error) {
 		return false, err
 	}
 	ft, ok := f.m.TypeFunc(typeIdx)
-	if !ok || tableIdx != 0 || !f.opt(optRegABI) || !f.immutablePreparedTable ||
+	if !ok || tableIdx != 0 || !f.opt(optRegABI) || !f.immutableInternalEntries ||
 		f.m.ImportedFuncCount() != 0 || len(ft.Results) > 2 || !sigFitsRegABI(ft) ||
 		!sigIsIntOnly(ft) || f.ehTryDepth != 0 || f.fpinnedLocalMask != 0 {
 		return false, nil

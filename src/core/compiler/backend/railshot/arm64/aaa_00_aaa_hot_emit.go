@@ -11,6 +11,7 @@ package arm64
 
 import (
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
+	"github.com/wago-org/wago/src/core/runtime"
 )
 
 // condense emits the deferred node's value into a register. dest is a target
@@ -1191,6 +1192,10 @@ func (f *fn) condenseInto(e *elem, dest Reg) {
 		}
 	case stConst:
 		f.loadConst(dest, e.st)
+	case stFuncRef:
+		f.ld64(dest, linMemReg, -int32(offFuncRefDescPtr))
+		f.trapIfZero(dest, true, true, trapIndirectOOB)
+		f.leaDisp(dest, dest, int32((e.st.index()+1)*runtime.FuncRefDescBytes), true)
 	case stSlot:
 		f.ld64(dest, SP, f.spillOff(e.st.slotIndex()))
 	case stLocalRef:

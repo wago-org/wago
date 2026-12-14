@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build (darwin && arm64 && !tinygo && !wago_target_tinygo) || (linux && amd64 && !tinygo && !wago_target_tinygo && !wago_no_guardpage) || (wago_guardpage && ((linux && (amd64 || arm64)) || (darwin && arm64)))
+//go:build (darwin && arm64 && !tinygo && !wago_target_tinygo) || (linux && amd64 && (wago_guardpage || (!tinygo && !wago_target_tinygo && !wago_no_guardpage))) || (linux && arm64 && wago_guardpage)
 
 package runtime
 
@@ -14,6 +14,10 @@ import (
 	"sync"
 	"sync/atomic"
 )
+
+// GCGuardPageSupported reports whether this build installs the signal handler
+// that converts 64 KiB GC null-guard-page faults into TrapNullReference.
+const GCGuardPageSupported = true
 
 const (
 	maxGCGuardCages = 256

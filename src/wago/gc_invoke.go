@@ -31,7 +31,7 @@ func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 		return nil
 	}
 	imported := uint32(m.ImportedFuncCount())
-	var loopFreeState [32]int8 // 0=unchecked, 1=loop+call free, -1=not
+	var loopFreeState [64]int8 // 0=unchecked, 1=loop+call free, -1=not
 	isLoopFree := func(li int) bool {
 		if li < 0 || li >= len(m.Code) || li >= len(loopFreeState) {
 			return false
@@ -45,29 +45,213 @@ func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 		}
 		return loopFreeState[li] == 1
 	}
-	isTypeLoopFree := func(typeIdx uint32) bool {
-		if imported > 0 {
-			return false
+	// Collect local functions that can ever be referenced as a funcref (declared
+	// in Elements, Globals, or Tables) so closed-world call_indirect / call_ref
+	// checks ignore unreferenced driver functions like `run`.
+	var refFuncsBuilt bool
+	var refFuncsAll bool
+	var refFuncs [64]bool
+	ensureRefFuncs := func() {
+		if refFuncsBuilt {
+			return
 		}
-		found := false
-		for li, ftIdx := range m.FuncTypes {
-			if ftIdx.Index == typeIdx {
-				found = true
-				if !isLoopFree(li) {
+		refFuncsBuilt = true
+		nFuncs := len(m.FuncTypes)
+		if nFuncs > len(refFuncs) {
+			refFuncsAll = true
+			return
+		}
+		markExpr := func(e wasm.Expr) bool {
+			if len(e.BodyBytes) == 0 && len(e.Instrs) == 0 {
+				return true
+			}
+			if len(e.Instrs) != 0 {
+				for _, in := range e.Instrs {
+					if in.Kind == wasm.InstrRefFunc && int(in.Index) < nFuncs {
+						refFuncs[in.Index] = true
+					}
+				}
+				return true
+			}
+			sr := wasm.NewReader(e.BodyBytes)
+			for sr.HasNext() {
+				op, err := sr.Byte()
+				if err != nil {
 					return false
 				}
+				switch op {
+				case 0x0b:
+					return true
+				case 0xd2:
+					idx, err := sr.U32()
+					if err != nil {
+						return false
+					}
+					if int(idx) < nFuncs {
+						refFuncs[idx] = true
+					}
+				case 0xd0:
+					if b, ok := sr.Peek(); ok && b == 0x62 {
+						if _, err := sr.Byte(); err != nil {
+							return false
+						}
+					}
+					if _, err := sr.S33(); err != nil {
+						return false
+					}
+				case 0x42:
+					if _, err := sr.I64(); err != nil {
+						return false
+					}
+				case 0x23:
+					if _, err := sr.U32(); err != nil {
+						return false
+					}
+				case 0x41:
+					if _, err := sr.I32(); err != nil {
+						return false
+					}
+				case 0x43:
+					if _, err := sr.Bytes(4); err != nil {
+						return false
+					}
+				case 0x44:
+					if _, err := sr.Bytes(8); err != nil {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+			return true
+		}
+		for _, el := range m.Elements {
+			if el.Kind.Kind == wasm.ElemFuncs {
+				for _, fi := range el.Kind.Funcs {
+					if int(fi) < nFuncs {
+						refFuncs[fi] = true
+					}
+				}
+			} else {
+				for _, ex := range el.Kind.Exprs {
+					if !markExpr(ex) {
+						refFuncsAll = true
+						return
+					}
+				}
+			}
+		}
+		for _, g := range m.Globals {
+			if !markExpr(g.Init) {
+				refFuncsAll = true
+				return
+			}
+		}
+		for _, t := range m.Tables {
+			if t.Init != nil && !markExpr(*t.Init) {
+				refFuncsAll = true
+				return
+			}
+		}
+		// Exported functions are implicitly in C.refs and can be referenced by
+		// `ref.func` in code bodies without an element/global/table declaration.
+		for _, exp := range m.Exports {
+			if exp.Index.Kind == wasm.ExternFunc && int(exp.Index.Index) < nFuncs {
+				refFuncs[exp.Index.Index] = true
+			}
+		}
+	}
+	isTypeLoopFree := func(typeIdx uint32) bool {
+		if imported > 0 || m.ImportedTableCount() > 0 || m.ImportedGlobalCount() > 0 {
+			return false
+		}
+		for _, exp := range m.Exports {
+			switch exp.Index.Kind {
+			case wasm.ExternTable:
+				return false
+			case wasm.ExternGlobal:
+				if gIdx := int(exp.Index.Index); gIdx < len(m.Globals) {
+					gt := m.Globals[gIdx].Type
+					if gt.Mutable && gt.Type.Kind() == wasm.ValRef {
+						return false
+					}
+				}
+			case wasm.ExternFunc:
+				eIdx := int(exp.Index.Index)
+				if eIdx < len(m.FuncTypes) {
+					if eft, ok := m.TypeFunc(m.FuncTypes[eIdx].Index); ok {
+						for _, pt := range eft.Params {
+							if pt.Kind() == wasm.ValRef {
+								return false
+							}
+						}
+					}
+				}
+			}
+		}
+		wantKey, ok := m.StructuralTypeKeyChecked(typeIdx)
+		if !ok {
+			return false
+		}
+		if st, ok := m.TypeSubType(typeIdx); ok && !st.Final {
+			if subs, _ := m.FunctionSubtypeTypeIndexes(typeIdx); len(subs) > 0 {
+				return false
+			}
+		}
+		ensureRefFuncs()
+		found := false
+		for li, ftIdx := range m.FuncTypes {
+			if !refFuncsAll && !refFuncs[li] {
+				continue
+			}
+			k, ok := m.StructuralTypeKeyChecked(ftIdx.Index)
+			if !ok || k != wantKey {
+				continue
+			}
+			found = true
+			if !isLoopFree(li) {
+				return false
 			}
 		}
 		return found
 	}
-	var countedHelperState [32]int8 // 0=unchecked, 1=depth1 counted, 2=depth2 counted, -1=not
-	isCountedHelper := func(li int) int {
+	hasGCTable := false
+	for _, tb := range m.Tables {
+		if tb.Type.Ref.Heap().Kind() != wasm.HeapAbs || tb.Type.Ref.Heap().Abs() != wasm.HeapFunc {
+			hasGCTable = true
+			break
+		}
+	}
+	hasMutableGCGlobal := false
+	for _, g := range m.Globals {
+		if g.Type.Mutable && g.Type.Type.Kind() == wasm.ValRef {
+			hasMutableGCGlobal = true
+			break
+		}
+	}
+	if !hasMutableGCGlobal {
+		for _, imp := range m.Imports {
+			if imp.Type.Kind == wasm.ExternGlobal {
+				gt := imp.Type.GlobalType()
+				if gt.Mutable && gt.Type.Kind() == wasm.ValRef {
+					hasMutableGCGlobal = true
+					break
+				}
+			}
+		}
+	}
+	var countedHelperState [64]int8 // 0=unchecked, 1=depth1 counted, 2=depth2 counted, -1=not
+	isCountedHelper := func(li int) (int, int) {
 		if li < 0 || li >= len(m.Code) || li >= len(countedHelperState) {
-			return 0
+			return 0, 0
+		}
+		ft, ok := m.LocalFuncType(li)
+		if !ok {
+			return 0, 0
 		}
 		if countedHelperState[li] == 0 {
 			countedHelperState[li] = -1 // break any mutual recursion
-			k := wasmBodyLeafKind(m.Code[li].BodyBytes, imported, isLoopFree, isTypeLoopFree, nil)
+			k := wasmBodyLeafKind(m.Code[li].BodyBytes, imported, len(ft.Params), hasGCTable, hasMutableGCGlobal, isLoopFree, isTypeLoopFree, nil)
 			switch k {
 			case 2, 3, 4, 5, 6:
 				countedHelperState[li] = 1
@@ -76,9 +260,9 @@ func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 			}
 		}
 		if countedHelperState[li] > 0 {
-			return int(countedHelperState[li])
+			return int(countedHelperState[li]), len(ft.Params)
 		}
-		return 0
+		return 0, 0
 	}
 	out := make([]uint8, len(m.Code))
 	for i := range m.Exports {
@@ -91,7 +275,11 @@ func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 		}
 		li := int(fidx - imported)
 		if li < len(m.Code) && out[li] == 0 {
-			out[li] = wasmBodyLeafKind(m.Code[li].BodyBytes, imported, isLoopFree, isTypeLoopFree, isCountedHelper)
+			paramCount := 0
+			if ft, ok := m.LocalFuncType(li); ok {
+				paramCount = len(ft.Params)
+			}
+			out[li] = wasmBodyLeafKind(m.Code[li].BodyBytes, imported, paramCount, hasGCTable, hasMutableGCGlobal, isLoopFree, isTypeLoopFree, isCountedHelper)
 		}
 	}
 	return out
@@ -171,6 +359,30 @@ func fastReadI32(body []byte, i int) (int32, int, bool) {
 	return 0, i, false
 }
 
+// fastSkipHeapType skips an encoded Wasm heaptype immediate, including
+// custom-descriptors exact heap types (0x62 <typeidx>).
+func fastSkipHeapType(body []byte, pos int) (int, bool) {
+	if pos >= len(body) {
+		return pos, false
+	}
+	if body[pos] == 0x62 {
+		return fastSkipLEB(body, pos+1)
+	}
+	return fastSkipLEB(body, pos)
+}
+
+// fastSkipBlockType skips an encoded Wasm blocktype immediate, including
+// typed-reference result types (0x63/0x64 <heaptype>).
+func fastSkipBlockType(body []byte, pos int) (int, bool) {
+	if pos >= len(body) {
+		return pos, false
+	}
+	if body[pos] == 0x63 || body[pos] == 0x64 {
+		return fastSkipHeapType(body, pos+1)
+	}
+	return fastSkipLEB(body, pos)
+}
+
 func wasmBodyIsLoopCallFree(body []byte) bool {
 	if len(body) == 0 || len(body) > 512 {
 		return false
@@ -189,8 +401,16 @@ func wasmBodyIsLoopCallFree(body []byte) bool {
 			0x40,             // memory.grow
 			0xFC, 0xFD, 0xFE: // misc/simd/threads
 			return false
-		case 0x02, 0x04, 0x0C, 0x0D, 0x20, 0x21, 0x22, 0x23, 0x24, 0x3F, 0x41, 0x42, 0xD0, 0xD2:
+		case 0x02, 0x04:
+			if i, ok = fastSkipBlockType(body, i); !ok {
+				return false
+			}
+		case 0x0C, 0x0D, 0x20, 0x21, 0x22, 0x23, 0x24, 0x3F, 0x41, 0x42, 0xD2, 0xD5, 0xD6:
 			if i, ok = fastSkipLEB(body, i); !ok {
+				return false
+			}
+		case 0xD0: // ref.null <heaptype>
+			if i, ok = fastSkipHeapType(body, i); !ok {
 				return false
 			}
 		case 0x0E: // br_table
@@ -221,8 +441,12 @@ func wasmBodyIsLoopCallFree(body []byte) bool {
 				return false
 			}
 			switch sub {
-			case 0, 1, 6, 7, 11, 12, 13, 14, 16, 20, 21, 22, 23:
+			case 0, 1, 6, 7, 11, 12, 13, 14, 16:
 				if i, ok = fastSkipLEB(body, i); !ok {
+					return false
+				}
+			case 20, 21, 22, 23: // ref.test / ref.cast <heaptype>
+				if i, ok = fastSkipHeapType(body, i); !ok {
 					return false
 				}
 			case 2, 3, 4, 5, 8, 9, 10, 17, 18, 19:
@@ -238,10 +462,10 @@ func wasmBodyIsLoopCallFree(body []byte) bool {
 				if i, ok = fastSkipLEB(body, i); !ok {
 					return false
 				}
-				if i, ok = fastSkipLEB(body, i); !ok {
+				if i, ok = fastSkipHeapType(body, i); !ok {
 					return false
 				}
-				if i, ok = fastSkipLEB(body, i); !ok {
+				if i, ok = fastSkipHeapType(body, i); !ok {
 					return false
 				}
 			default:
@@ -267,7 +491,7 @@ func wasmBodyIsLoopCallFree(body []byte) bool {
 	return true
 }
 
-func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, isTypeLoopFree func(uint32) bool, isCountedHelper func(int) int) uint8 {
+func wasmBodyLeafKind(body []byte, imported uint32, paramCount int, hasGCTable, hasMutableGCGlobal bool, isLoopFree func(int) bool, isTypeLoopFree func(uint32) bool, isCountedHelper func(int) (int, int)) uint8 {
 	if len(body) == 0 {
 		return 0
 	}
@@ -276,33 +500,41 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 	loopCount := 0
 	countedLoopCount := 0
 	type loopTrack struct {
-		relDepth      int
-		branchInLoop  int
-		incLocal      int
-		incCount      int
-		decLocal      int
-		decCount      int
-		aliasTmp      int
-		aliasSrc      int
-		backedgeIdx   int
-		backedgeOK    bool
-		backedgeDec   bool
-		constBound    bool
-		topGuardIdx   int
-		topGuardOK    bool
-		topGuardDec   bool
-		topGuardConst bool
-		topExitIdx    int
-		topExitOK     bool
-		topExitConst  bool
+		relDepth       int
+		branchInLoop   int
+		incLocal       int
+		incCount       int
+		decLocal       int
+		decCount       int
+		aliasTmp       int
+		aliasSrc       int
+		backedgeIdx    int
+		backedgeOK     bool
+		backedgeDec    bool
+		backedgeSawInc bool
+		backedgeSawDec bool
+		constBound     bool
+		topGuardIdx    int
+		topGuardOK     bool
+		topGuardDec    bool
+		topGuardConst  bool
+		topExitIdx     int
+		topExitOK      bool
+		topExitConst   bool
+		writtenMask    uint64 // locals overwritten by non-inc/non-dec writes inside this loop
 	}
 	var loops [3]loopTrack
 	nLoops := 0
+	ctrlDepth := 0
 	maxNest := 0
 	innerAllConst := true
 	tooDeep := false
 	param0Written := false
 	var negInitMask uint64
+	// Non-zero parameters (1..paramCount-1) are caller-supplied and may be negative.
+	for p := 1; p < paramCount && p < 64; p++ {
+		negInitMask |= 1 << uint(p)
+	}
 	var boundedLocalMask uint64 = 1 // bit 0 = param0
 	var w0, w1, w2, w3 uint32       // sliding window of last 4 opcodes/imms: (op << 24) | imm
 	i, n := 0, len(body)
@@ -324,10 +556,15 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 			if isLoopFree != nil && isLoopFree(tli) {
 				// loop-free call-free helper: allowed anywhere
 			} else if nLoops == 0 && isCountedHelper != nil {
-				hd := isCountedHelper(tli)
-				arg0OK := w3 == (0x20<<24) || w2 == (0x20<<24) ||
-					((w3>>24) == 0x41 && (w3&0x00FFFFFF) <= 128) ||
-					((w2>>24) == 0x41 && (w2&0x00FFFFFF) <= 128)
+				hd, arity := isCountedHelper(tli)
+				isSmallBoundVal := func(w uint32) bool {
+					return (!param0Written && w == (0x20<<24)) || ((w>>24) == 0x41 && (w&0x00C00000) == 0 && (w&0x00FFFFFF) <= 128)
+				}
+				isSinglePush := func(w uint32) bool {
+					return (w>>24) == 0x20 || (w>>24) == 0x41
+				}
+				arg0OK := (arity == 1 && isSmallBoundVal(w3)) ||
+					(arity == 2 && isSmallBoundVal(w2) && isSinglePush(w3))
 				if hd == 0 || !arg0OK {
 					return 0
 				}
@@ -340,6 +577,22 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 			hasParkingGC = true
 			hasAnyGC = true
 			winImm = target
+		case 0x11: // call_indirect: bounded if closed-world and every matching target is loop-free
+			var typeIdx uint32
+			if typeIdx, i, ok = fastReadU32(body, i); !ok {
+				return 0
+			}
+			if i, ok = fastSkipLEB(body, i); !ok { // tableIdx
+				return 0
+			}
+			if isTypeLoopFree == nil || !isTypeLoopFree(typeIdx) {
+				return 0
+			}
+			// A funcref call_indirect target can allocate or touch GC heap even when
+			// the module has no GC-object tables, so treat it like call/call_ref.
+			hasParkingGC = true
+			hasAnyGC = true
+			winImm = typeIdx
 		case 0x14: // call_ref: bounded if every function of this type in the module is loop-free & call-free
 			var typeIdx uint32
 			if typeIdx, i, ok = fastReadU32(body, i); !ok {
@@ -351,12 +604,24 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 			hasParkingGC = true
 			hasAnyGC = true
 			winImm = typeIdx
+		case 0x25, 0x26: // table.get / table.set (O(1), no loops)
+			if i, ok = fastSkipLEB(body, i); !ok {
+				return 0
+			}
+			if hasGCTable {
+				hasParkingGC = true
+				hasAnyGC = true
+			}
+		case 0xFC: // misc: allow trunc_sat_* (subcodes 0..7) which are 1-instruction scalar ops
+			var sub uint32
+			if sub, i, ok = fastReadU32(body, i); !ok || sub > 7 {
+				return 0
+			}
 		case 0x06, 0x07, 0x08, 0x09, 0x0A, // throw / try / catch
-			0x11, 0x12, 0x13, 0x15, // call_indirect / return_call* / return_call_ref
+			0x12, 0x13, 0x15, // return_call* / return_call_ref
 			0x1F,       // try_table
-			0x25, 0x26, // table.get / table.set
-			0x40,             // memory.grow
-			0xFC, 0xFD, 0xFE: // misc / simd / threads
+			0x40,       // memory.grow
+			0xFD, 0xFE: // simd / threads
 			return 0
 		case 0xFB: // v6 GC ops
 			hasAnyGC = true
@@ -365,12 +630,12 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 				return 0
 			}
 			switch sub {
-			case 0, 1, 6, 7, 14: // struct.new, struct.new_default, array.new, array.new_default, array.set
+			case 0, 1, 6, 7, 14, 16: // struct.new, struct.new_default, array.new, array.new_default, array.set, array.fill
 				hasParkingGC = true
 				if i, ok = fastSkipLEB(body, i); !ok {
 					return 0
 				}
-			case 5, 8, 9, 10, 16, 19: // struct.set, array.new_fixed/data/elem, array.init_data/elem
+			case 5, 8, 9, 10, 17, 18, 19: // struct.set, array.new_fixed/data/elem, array.copy, array.init_data/elem
 				hasParkingGC = true
 				if i, ok = fastSkipLEB(body, i); !ok {
 					return 0
@@ -378,37 +643,27 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 				if i, ok = fastSkipLEB(body, i); !ok {
 					return 0
 				}
-			case 2, 3, 4: // struct.get / get_s / get_u
+			case 2, 3, 4: // struct.get / get_s / get_u (v128 / >64KiB offsets park in Go helper)
+				hasParkingGC = true
 				if i, ok = fastSkipLEB(body, i); !ok {
 					return 0
 				}
 				if i, ok = fastSkipLEB(body, i); !ok {
 					return 0
 				}
-			case 11, 12, 13: // array.get / get_s / get_u
+			case 11, 12, 13: // array.get / get_s / get_u (v128 arrays park in Go helper)
+				hasParkingGC = true
 				if i, ok = fastSkipLEB(body, i); !ok {
 					return 0
 				}
-			case 15, 27, 28, 29, 30: // array.len, extern.convert_any, ref.i31, i31.get_s/u
+			case 15, 28, 29, 30: // array.len, ref.i31, i31.get_s/u
 			case 20, 21, 22, 23: // ref.test / ref.test_null / ref.cast / ref.cast_null
 				hasParkingGC = true
-				if i, ok = fastSkipLEB(body, i); !ok {
+				if i, ok = fastSkipHeapType(body, i); !ok {
 					return 0
 				}
-			case 17, 18, 26: // array.copy, array.fill, any.convert_extern
+			case 26, 27: // any.convert_extern, extern.convert_any
 				hasParkingGC = true
-				if sub == 17 {
-					if i, ok = fastSkipLEB(body, i); !ok {
-						return 0
-					}
-					if i, ok = fastSkipLEB(body, i); !ok {
-						return 0
-					}
-				} else if sub == 18 {
-					if i, ok = fastSkipLEB(body, i); !ok {
-						return 0
-					}
-				}
 			case 24, 25: // br_on_cast / br_on_cast_fail
 				hasParkingGC = true
 				if i >= n {
@@ -419,10 +674,10 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 				if lbl, i, ok = fastReadU32(body, i); !ok {
 					return 0
 				}
-				if i, ok = fastSkipLEB(body, i); !ok {
+				if i, ok = fastSkipHeapType(body, i); !ok {
 					return 0
 				}
-				if i, ok = fastSkipLEB(body, i); !ok {
+				if i, ok = fastSkipHeapType(body, i); !ok {
 					return 0
 				}
 				for k := 0; k < nLoops; k++ {
@@ -446,9 +701,10 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 			}
 			winImm = lbl
 		case 0x03: // loop
-			if i, ok = fastSkipLEB(body, i); !ok {
+			if i, ok = fastSkipBlockType(body, i); !ok {
 				return 0
 			}
+			ctrlDepth++
 			loopCount++
 			for k := 0; k < nLoops; k++ {
 				loops[k].relDepth++
@@ -472,9 +728,10 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 				tooDeep = true
 			}
 		case 0x02, 0x04: // block / if
-			if i, ok = fastSkipLEB(body, i); !ok {
+			if i, ok = fastSkipBlockType(body, i); !ok {
 				return 0
 			}
+			ctrlDepth++
 			if op == 0x04 && nLoops > 0 && loops[nLoops-1].relDepth == 1 {
 				lt := &loops[nLoops-1]
 				w1Const := (w1>>24) == 0x41 && (w1&0x00800000) == 0 && (w1&0x00FFFFFF) <= 4096
@@ -506,17 +763,24 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 			for k := 0; k < nLoops; k++ {
 				loops[k].relDepth++
 			}
+		case 0x05: // else: exits the top-guard `then` arm
+			if nLoops > 0 && loops[nLoops-1].relDepth == 2 {
+				loops[nLoops-1].topGuardOK = false
+			}
 		case 0x0b: // end
+			if ctrlDepth > 0 {
+				ctrlDepth--
+			}
 			for k := 0; k < nLoops; k++ {
 				loops[k].relDepth--
 			}
 			if nLoops > 0 && loops[nLoops-1].relDepth == 0 {
 				lt := loops[nLoops-1]
 				nLoops--
-				upOK := !lt.backedgeDec && lt.branchInLoop == 1 && lt.backedgeOK && lt.incCount == 1 && lt.incLocal == lt.backedgeIdx &&
-					lt.backedgeIdx > 0 && lt.backedgeIdx < 64 && negInitMask&(1<<lt.backedgeIdx) == 0
-				downOK := lt.backedgeDec && lt.branchInLoop == 1 && lt.backedgeOK && lt.decCount == 1 && lt.decLocal == lt.backedgeIdx &&
-					lt.backedgeIdx > 0 && lt.backedgeIdx < 64 && boundedLocalMask&(1<<lt.backedgeIdx) != 0
+				upOK := !lt.backedgeDec && lt.branchInLoop == 1 && lt.backedgeOK && lt.backedgeSawInc && lt.incCount == 1 && lt.incLocal == lt.backedgeIdx &&
+					lt.backedgeIdx > 0 && lt.backedgeIdx < 64 && negInitMask&(1<<lt.backedgeIdx) == 0 && lt.writtenMask&(1<<lt.backedgeIdx) == 0
+				downOK := lt.backedgeDec && lt.branchInLoop == 1 && lt.backedgeOK && lt.backedgeSawDec && lt.decCount == 1 && lt.decLocal == lt.backedgeIdx &&
+					lt.backedgeIdx > 0 && lt.backedgeIdx < 64 && boundedLocalMask&(1<<lt.backedgeIdx) != 0 && lt.writtenMask&(1<<lt.backedgeIdx) == 0
 				if upOK || downOK {
 					countedLoopCount++
 					if nLoops > 0 && !lt.constBound {
@@ -543,20 +807,24 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 					if w1Bound && ((w2>>24) == 0x20 || (w2>>24) == 0x22) && (cmpOp == 0x4a || cmpOp == 0x4b || cmpOp == 0x4e) {
 						lt.backedgeIdx = int(w2 & 0x00FFFFFF)
 						lt.backedgeOK = true
+						lt.backedgeSawInc = lt.incCount == 1 && lt.incLocal == lt.backedgeIdx
 						lt.constBound = w1Const && (w1&0x00FFFFFF) <= 32
 					} else if ((w1>>24) == 0x20 || (w1>>24) == 0x22) && w2Bound && (cmpOp == 0x48 || cmpOp == 0x49 || cmpOp == 0x4c) {
 						lt.backedgeIdx = int(w1 & 0x00FFFFFF)
 						lt.backedgeOK = true
+						lt.backedgeSawInc = lt.incCount == 1 && lt.incLocal == lt.backedgeIdx
 						lt.constBound = w2Const && (w2&0x00FFFFFF) <= 32
 					} else if w0Bound && ((w1>>24) == 0x20 || (w1>>24) == 0x22) && ((w2>>24) == 0x4c || (w2>>24) == 0x4d) && cmpOp == 0x45 {
 						// Rotated top-tested loop: !(bound <= i) => bound > i
 						lt.backedgeIdx = int(w1 & 0x00FFFFFF)
 						lt.backedgeOK = true
+						lt.backedgeSawInc = lt.incCount == 1 && lt.incLocal == lt.backedgeIdx
 						lt.constBound = w0Const && (w0&0x00FFFFFF) <= 32
 					} else if ((w0>>24) == 0x20 || (w0>>24) == 0x22) && w1Bound && ((w2>>24) == 0x4e || (w2>>24) == 0x4f) && cmpOp == 0x45 {
 						// Rotated top-tested loop: !(i >= bound) => i < bound
 						lt.backedgeIdx = int(w0 & 0x00FFFFFF)
 						lt.backedgeOK = true
+						lt.backedgeSawInc = lt.incCount == 1 && lt.incLocal == lt.backedgeIdx
 						lt.constBound = w1Const && (w1&0x00FFFFFF) <= 32
 					} else if ((w0>>24) == 0x20 || (w0>>24) == 0x22) && (w0&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w0&0x00FFFFFF)) != 0 &&
 						(w1>>24) == 0x41 && (w1&0x00FFFFFF) == 0 && (w2>>24) == 0x4c && cmpOp == 0x45 {
@@ -564,12 +832,14 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 						lt.backedgeIdx = int(w0 & 0x00FFFFFF)
 						lt.backedgeOK = true
 						lt.backedgeDec = true
+						lt.backedgeSawDec = lt.decCount == 1 && lt.decLocal == lt.backedgeIdx
 					} else if ((w1>>24) == 0x20 || (w1>>24) == 0x22) && (w1&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w1&0x00FFFFFF)) != 0 &&
 						(w2>>24) == 0x41 && (w2&0x00FFFFFF) == 0 && cmpOp == 0x4a {
 						// Countdown loop: i > 0
 						lt.backedgeIdx = int(w1 & 0x00FFFFFF)
 						lt.backedgeOK = true
 						lt.backedgeDec = true
+						lt.backedgeSawDec = lt.decCount == 1 && lt.decLocal == lt.backedgeIdx
 					}
 				} else if lt.relDepth == 1 && op == 0x0D && lbl == 1 && lt.branchInLoop == 0 && !lt.topExitOK {
 					// block { loop { br_if 1 (i >= bound); ...; i += 1; br 0 } }
@@ -578,11 +848,11 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 					w2Const := (w2>>24) == 0x41 && (w2&0x00800000) == 0 && (w2&0x00FFFFFF) <= 4096
 					w1Bound := ((w1>>24) == 0x20 && (w1&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w1&0x00FFFFFF)) != 0) || w1Const
 					w2Bound := ((w2>>24) == 0x20 && (w2&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w2&0x00FFFFFF)) != 0) || w2Const
-					if ((w1>>24) == 0x20 || (w1>>24) == 0x22) && w2Bound && (cmpOp == 0x4e || cmpOp == 0x4f || cmpOp == 0x4a || cmpOp == 0x46) {
+					if ((w1>>24) == 0x20 || (w1>>24) == 0x22) && w2Bound && (cmpOp == 0x4e || cmpOp == 0x4f || cmpOp == 0x4a) {
 						lt.topExitIdx = int(w1 & 0x00FFFFFF)
 						lt.topExitOK = true
 						lt.topExitConst = w2Const && (w2&0x00FFFFFF) <= 32
-					} else if w1Bound && ((w2>>24) == 0x20 || (w2>>24) == 0x22) && (cmpOp == 0x4c || cmpOp == 0x4d || cmpOp == 0x48 || cmpOp == 0x46) {
+					} else if w1Bound && ((w2>>24) == 0x20 || (w2>>24) == 0x22) && (cmpOp == 0x4c || cmpOp == 0x4d || cmpOp == 0x48) {
 						lt.topExitIdx = int(w2 & 0x00FFFFFF)
 						lt.topExitOK = true
 						lt.topExitConst = w1Const && (w1&0x00FFFFFF) <= 32
@@ -591,12 +861,15 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 					lt.branchInLoop++
 					lt.backedgeIdx = lt.topExitIdx
 					lt.backedgeOK = true
+					lt.backedgeSawInc = lt.incCount == 1 && lt.incLocal == lt.backedgeIdx
 					lt.constBound = lt.topExitConst
 				} else if lt.relDepth == 2 && op == 0x0C && lbl == 1 && lt.topGuardOK {
 					lt.branchInLoop++
 					lt.backedgeIdx = lt.topGuardIdx
 					lt.backedgeOK = true
 					lt.backedgeDec = lt.topGuardDec
+					lt.backedgeSawInc = lt.incCount == 1 && lt.incLocal == lt.backedgeIdx
+					lt.backedgeSawDec = lt.decCount == 1 && lt.decLocal == lt.backedgeIdx
 					lt.constBound = lt.topGuardConst
 				} else if int(lbl) == lt.relDepth-1 {
 					lt.branchInLoop += 2
@@ -611,6 +884,10 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 		case 0x20, 0x21, 0x22, 0x23, 0x24, 0x3F: // local.*, global.*, memory.size
 			if op == 0x23 || op == 0x24 {
 				hasAnyGC = true
+				if op == 0x24 && hasMutableGCGlobal {
+					// global.set on a GC-ref global can park into gcSATBFlush during DREDGE marking.
+					hasParkingGC = true
+				}
 			}
 			var imm uint32
 			if imm, i, ok = fastReadU32(body, i); !ok {
@@ -625,7 +902,7 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 				inInnerDec := false
 				if nLoops > 0 {
 					lt := &loops[nLoops-1]
-					stepOK := (w2>>24) == 0x41 && (w2&0x00800000) == 0 && (w2&0x00FFFFFF) >= 1
+					stepOK := (w2>>24) == 0x41 && (w2&0x00C00000) == 0 && (w2&0x00FFFFFF) >= 1
 					atLoopLevel := lt.relDepth == 1 || (lt.relDepth == 2 && lt.topGuardOK)
 					if atLoopLevel && w1 == (0x20<<24|imm) && stepOK && (w3>>24) == 0x6a {
 						lt.incLocal = int(imm)
@@ -642,11 +919,13 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 						// Record tmp = src + K for subsequent `src = tmp`
 						lt.aliasTmp = int(imm)
 						lt.aliasSrc = int(w1 & 0x00FFFFFF)
+						lt.writtenMask |= 1 << imm
 					} else if atLoopLevel && w1 == (0x20<<24|imm) && stepOK && (w3>>24) == 0x6b {
 						lt.decLocal = int(imm)
 						lt.decCount++
 						inInnerDec = true
 					} else {
+						lt.writtenMask |= 1 << imm
 						if int(imm) == lt.aliasTmp || int(imm) == lt.aliasSrc {
 							lt.aliasTmp = -1
 							lt.aliasSrc = -1
@@ -661,6 +940,7 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 						}
 					}
 					for k := 0; k < nLoops-1; k++ {
+						loops[k].writtenMask |= 1 << imm
 						if int(imm) == loops[k].incLocal {
 							loops[k].incCount += 2
 						}
@@ -670,23 +950,27 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 					}
 				}
 				if !inInnerInc && !inInnerDec {
-					if (w3>>24) != 0x41 || (w3&0x00800000) != 0 {
-						negInitMask |= 1 << imm
-					} else {
+					// Only mark init safe when unconditionally executed before loops (ctrlDepth == 0).
+					if ctrlDepth == 0 && (w3>>24) == 0x41 && (w3&0x00C00000) == 0 {
 						negInitMask &^= 1 << imm
+					} else {
+						negInitMask |= 1 << imm
 					}
 				}
 				// Track locals bounded by <= max(param0, 4096) for loop bounds.
 				isBoundedVal := false
-				if nLoops == 0 {
-					if (w3>>24) == 0x41 && (w3&0x00800000) == 0 && (w3&0x00FFFFFF) <= 4096 {
+				if ctrlDepth == 0 {
+					if (w3>>24) == 0x41 && (w3&0x00C00000) == 0 && (w3&0x00FFFFFF) <= 4096 {
 						isBoundedVal = true
 					} else if (w3>>24) == 0x20 && (w3&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w3&0x00FFFFFF)) != 0 {
-						isBoundedVal = true
-					} else if ((w3>>24) == 0x6b || (w3>>24) == 0x75 || (w3>>24) == 0x76 || (w3>>24) == 0x6d || (w3>>24) == 0x6e) &&
+						if (w3&0x00FFFFFF) != 0 || !param0Written {
+							isBoundedVal = true
+						}
+					} else if ((w3>>24) == 0x75 || (w3>>24) == 0x76 || (w3>>24) == 0x6d || (w3>>24) == 0x6e) &&
 						(w1>>24) == 0x20 && (w1&0x00FFFFFF) < 64 && boundedLocalMask&(1<<(w1&0x00FFFFFF)) != 0 &&
-						(w2>>24) == 0x41 && (w2&0x00800000) == 0 && (w2&0x00FFFFFF) >= 1 {
-						// boundedLocal - K, boundedLocal >> K, boundedLocal / K
+						((w1&0x00FFFFFF) != 0 || !param0Written) &&
+						(w2>>24) == 0x41 && (w2&0x00C00000) == 0 && (w2&0x00FFFFFF) >= 1 {
+						// boundedLocal >> K, boundedLocal / K (never underflows below 0)
 						isBoundedVal = true
 					}
 				}
@@ -715,7 +999,22 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 			}
 			winImm = cnt
 		case 0x1C: // select t*
-			return 0
+			var cnt uint32
+			if cnt, i, ok = fastReadU32(body, i); !ok {
+				return 0
+			}
+			for j := uint32(0); j < cnt; j++ {
+				if i >= n {
+					return 0
+				}
+				b := body[i]
+				i++
+				if b == 0x63 || b == 0x64 {
+					if i, ok = fastSkipHeapType(body, i); !ok {
+						return 0
+					}
+				}
+			}
 		case 0x41: // i32.const
 			var v int32
 			if v, i, ok = fastReadI32(body, i); !ok {
@@ -723,13 +1022,17 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 			}
 			if v < 0 {
 				winImm = 0x00800000
-			} else if v > 0x007FFFFF {
-				winImm = 0x007FFFFF
+			} else if v > 4096 {
+				winImm = 0x00400000
 			} else {
 				winImm = uint32(v)
 			}
-		case 0x42, 0xD0, 0xD2: // i64.const, ref.null, ref.func
+		case 0x42, 0xD2: // i64.const, ref.func
 			if i, ok = fastSkipLEB(body, i); !ok {
+				return 0
+			}
+		case 0xD0: // ref.null <heaptype>
+			if i, ok = fastSkipHeapType(body, i); !ok {
 				return 0
 			}
 		case 0x43: // f32.const
@@ -762,6 +1065,12 @@ func wasmBodyLeafKind(body []byte, imported uint32, isLoopFree func(int) bool, i
 		w3 = (uint32(op) << 24) | (winImm & 0x00FFFFFF)
 	}
 	if loopCount == 0 {
+		if maxNest >= 2 {
+			if param0Written {
+				return 0
+			}
+			return 7
+		}
 		if hasParkingGC {
 			return 4
 		}
@@ -817,10 +1126,14 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 		return nil, nil, false
 	}
 	state := in.pluginState.Load()
-	if state == nil || state.invokeMu.state.shared != &in.invocationState.word || state.guestStorageBorrow.Load() != 0 {
+	if state == nil || state.invokeMu.state.shared != &in.invocationState.word {
 		return nil, nil, false
 	}
 	if !in.invocationState.word.CompareAndSwap(0, instanceFastAdmission) {
+		return nil, nil, false
+	}
+	if state.guestStorageBorrow.Load() != 0 || !in.preparedFastStateValid() {
+		in.endFastInvocation(state)
 		return nil, nil, false
 	}
 
@@ -829,7 +1142,7 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 		ic = in.findInvokeCache(export)
 	}
 	if ic == nil || !ic.valid || ic.v6FastState == 2 || len(args) != int(ic.paramSlots) {
-		in.invocationState.word.Store(0)
+		in.endFastInvocation(state)
 		return nil, nil, false
 	}
 	if ic.v6FastState == 0 {
@@ -837,7 +1150,7 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 			ic.paramSlots > 4 || ic.resultSlots > 1 ||
 			ic.hasFuncRefParams || ic.hasFuncRefResults {
 			ic.v6FastState = 2
-			in.invocationState.word.Store(0)
+			in.endFastInvocation(state)
 			return nil, nil, false
 		}
 		sig := in.c.Funcs[ic.li]
@@ -846,7 +1159,7 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 			len(in.serArgs) < int(ic.paramSlots)*8 || len(in.results) < int(ic.resultSlots)*8 ||
 			(hasV6GC && len(in.ctrl) < runtime.HostCtrlFrameBytes) || len(in.trap) < 4 {
 			ic.v6FastState = 2
-			in.invocationState.word.Store(0)
+			in.endFastInvocation(state)
 			return nil, nil, false
 		}
 		var wideMask uint8
@@ -855,7 +1168,7 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 				wideMask |= 1 << uint(i)
 			} else if pt != ValI32 && pt != ValF32 {
 				ic.v6FastState = 2
-				in.invocationState.word.Store(0)
+				in.endFastInvocation(state)
 				return nil, nil, false
 			}
 		}
@@ -865,7 +1178,7 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 				resWide = true
 			} else if rt != ValI32 && rt != ValF32 {
 				ic.v6FastState = 2
-				in.invocationState.word.Store(0)
+				in.endFastInvocation(state)
 				return nil, nil, false
 			}
 		}
@@ -880,11 +1193,11 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 	}
 	pureNoGC := leafKind == 5 || (leafKind == 6 && (len(args) == 0 || (int32(args[0]) >= 0 && int32(args[0]) <= 4096)))
 	if hasV6GC && !hasGCFrameRoots && !pureNoGC {
-		in.invocationState.word.Store(0)
+		in.endFastInvocation(state)
 		return nil, nil, false
 	}
 	if !hasV6GC && leafKind != 2 && leafKind != 5 && !((leafKind == 3 || leafKind == 6) && len(args) >= 1 && int32(args[0]) >= 0 && int32(args[0]) <= 4096) {
-		in.invocationState.word.Store(0)
+		in.endFastInvocation(state)
 		return nil, nil, false
 	}
 
@@ -926,7 +1239,7 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 			if in.v6Dispatch == nil {
 				if err := runtime.InitHostCtrlFrame(in.ctrl); err != nil {
 					st.LeaveNative()
-					in.invocationState.word.Store(0)
+					in.endFastInvocation(state)
 					return nil, err, true
 				}
 				in.jm.SetCustomCtx(uintptr(unsafe.Pointer(&in.ctrl[0])))
@@ -958,7 +1271,7 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 
 	if err != nil {
 		err = in.decorateTrap(err)
-		in.invocationState.word.Store(0)
+		in.endFastInvocation(state)
 		return nil, err, true
 	}
 
@@ -971,18 +1284,26 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 			out[0] = uint64(binary.LittleEndian.Uint32(in.results))
 		}
 	}
-	in.invocationState.word.Store(0)
+	in.endFastInvocation(state)
 	return out, nil, true
 }
 
-// callV6HostLoopPrepared wraps CallWithHostBasePrepared with the established
-// native sync panic recovery so GC helper traps (gcStructHelperTrap) convert to
-// ordinary Wasm trap errors and never bypass LeaveNativeCleanBoundary or
-// invocation admission cleanup.
-func (in *Instance) callV6HostLoopPrepared(entry uintptr, bounded bool) (err error) {
+// callV6HostLoopPrepared executes the prepared native entry directly with zero
+// defer overhead on the common tc==0 fast path, and wraps host-callback / trap
+// completion with recoverNativeSyncPanicCompletion so GC helper traps
+// (gcStructHelperTrap) convert to ordinary Wasm trap errors and never bypass
+// LeaveNativeCleanBoundary or invocation admission cleanup.
+func (in *Instance) callV6HostLoopPrepared(entry uintptr, bounded bool) error {
+	if ok, err := in.eng.CallWithHostBasePreparedFast(entry, in.serArgs, in.jm.LinMemBase(), in.trap, in.results, bounded); ok {
+		return err
+	}
+	return in.finishV6HostLoopPrepared(bounded)
+}
+
+func (in *Instance) finishV6HostLoopPrepared(bounded bool) (err error) {
 	returned := false
 	defer recoverNativeSyncPanicCompletion(&err, &returned)
-	err = in.eng.CallWithHostBasePrepared(entry, in.serArgs, in.jm.LinMemBase(), in.trap, in.results, in.ctrl, in.v6Dispatch, bounded)
+	err = in.eng.FinishHostBasePrepared(in.serArgs, in.jm.LinMemBase(), in.trap, in.results, in.ctrl, in.v6Dispatch, bounded)
 	returned = true
 	return err
 }

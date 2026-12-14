@@ -1006,6 +1006,12 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc := owner.prepare(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints, immutableTable)
 		sc.v6GCABI = opts.GCV6ABI
+		if sc.v6GCABI && opts.GCFrameRoots != nil {
+			sc.v6FuncNoGC, sc.v6FuncReadOnly = computeV6FuncNoGC(m, opts.Codegen.Module.GCTypeLayouts)
+		} else {
+			sc.v6FuncNoGC = nil
+			sc.v6FuncReadOnly = nil
+		}
 		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 		sc.calleeClobbers = nil
 		sc.mappedOperands = mapOperands
@@ -2012,6 +2018,7 @@ func computeImmutableTableHint(m *wasm.Module, allHints []funcHints, policy Code
 		}
 		hint.preparedTargets, hint.preparedLocal = immutablePreparedTableTargets(m, hint)
 		if hint.preparedLocal {
+			hint.internalEntries = !shared.LocalFuncRefsMayEscape(m)
 			hint.monomorphicTarget = immutableLocalTableTarget(m)
 		}
 		return hint
@@ -2263,7 +2270,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 
 	if pinLocals && railIREnabled {
 		if rCode, rRelocs, rInternal, rErr := tryCompileRailIR(
-			m, funcIdx, c.BodyBytes, ft, nLocals,
+			m, gcTypeLayouts, funcIdx, c.BodyBytes, ft, nLocals,
 			hostAdapter, guardMode, interruptible, modGlobals, hints,
 			gcFrameRoots, gcStructHelpers, gcArrayHelpers, customInstructions,
 			inlineTargets, calleeHints, immutableTable, policy, sc,
@@ -2309,10 +2316,14 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.loopMemory = hints.hasLoopMemory()
 	f.gcStructHelpers, f.gcArrayHelpers, f.gcFrameRoots = gcStructHelpers, gcArrayHelpers, gcFrameRoots
 	f.gcDisableLegacyHandleCast = sc.v6GCABI
+	f.v6NoGC = sc.v6GCABI && funcIdx >= 0 && funcIdx < len(sc.v6FuncNoGC) && sc.v6FuncNoGC[funcIdx]
+	if sc.v6GCABI {
+		f.v6FuncNoGC = sc.v6FuncNoGC
+	}
 	f.moduleEH = hints.flags.has(hintModuleEH)
 	f.regMerge = policy.EnabledOption(optRegMerge)
 	f.globalCellReg, f.memSizeReg, f.memLimitReg, f.trapCellReg = regNone, regNone, regNone, regNone
-	f.immutableLocalTable, f.immutablePreparedTable, f.immutableTableType, f.immutableTableTyped = immutableTable.local, immutableTable.preparedLocal, immutableTable.typeKey, immutableTable.typed
+	f.immutableLocalTable, f.immutablePreparedTable, f.immutableInternalEntries, f.immutableTableType, f.immutableTableTyped = immutableTable.local, immutableTable.preparedLocal, immutableTable.internalEntries, immutableTable.typeKey, immutableTable.typed
 	f.immutablePreparedTargets = immutableTable.preparedTargets
 	f.monomorphicTarget = immutableTable.monomorphicTarget
 	f.importBindings = importBindings
@@ -2419,7 +2430,14 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// tables together, converting each declared-local run only once.
 	f.v6NonNullLocalMask = 0
 	f.v6ArrayRefLocalMask = 0
+	f.v6HeapRefLocalMask = 0
 	f.v6NullCheckedLocalMask = 0
+	f.v6NotI31LocalMask = 0
+	f.v6NonNullStackID = nilNodeID
+	f.v6StructBaseLocal = 0
+	f.v6LastRefTestNode = nilNodeID
+	f.v6LastRefTestLocal = 0
+	f.v6LastRefTestX15 = false
 	f.v6FreshNurseryLocalMask = 0
 	f.v6FreshNurseryStackID = nilNodeID
 	f.v6NonNegMask = 0
@@ -2438,6 +2456,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.v6ColdStubs = f.v6ColdStubs[:0]
 	f.v6LastPFFallbackN = 0
 	f.v6LastPFCold = false
+	f.v6ForceColdNextPF = false
 	f.v6StructSetDstReg = regNone
 	f.v6StructSetFused = false
 	f.v6HasLocalLastGet = false
@@ -2457,6 +2476,20 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		st, ok := f.m.TypeSubType(h.Type().Index)
 		return ok && st.Comp.Kind == wasm.CompArray
 	}
+	isHeapRefValType := func(vt wasm.ValType) bool {
+		if vt.Kind() != wasm.ValRef {
+			return false
+		}
+		h := vt.Ref().Heap()
+		if h.Kind() == wasm.HeapAbs {
+			return h.Abs() == wasm.HeapStruct || h.Abs() == wasm.HeapArray
+		}
+		if h.Kind() != wasm.HeapTypeIndex || f.m == nil {
+			return false
+		}
+		st, ok := f.m.TypeSubType(h.Type().Index)
+		return ok && (st.Comp.Kind == wasm.CompStruct || st.Comp.Kind == wasm.CompArray)
+	}
 	for _, param := range ft.Params {
 		typ := mtOf(param)
 		f.localType[i], f.localSlot[i] = typ, uint32(slots)
@@ -2467,6 +2500,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 			if isArrayRefValType(param) {
 				f.v6ArrayRefLocalMask |= 1 << uint(i)
 			}
+			if isHeapRefValType(param) {
+				f.v6HeapRefLocalMask |= 1 << uint(i)
+			}
 		}
 		slots += typ.stackSlots()
 		i++
@@ -2475,6 +2511,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		typ := mtOf(run.Type)
 		nonNull := run.Type.Kind() == wasm.ValRef && !run.Type.Ref().Nullable()
 		arrRef := isArrayRefValType(run.Type)
+		heapRef := isHeapRefValType(run.Type)
 		nonNeg := typ == mtI32
 		for k := uint32(0); k < run.Count; k++ {
 			f.localType[i], f.localSlot[i] = typ, uint32(slots)
@@ -2484,6 +2521,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 				}
 				if arrRef {
 					f.v6ArrayRefLocalMask |= 1 << uint(i)
+				}
+				if heapRef {
+					f.v6HeapRefLocalMask |= 1 << uint(i)
 				}
 				if nonNeg {
 					f.v6NonNegMask |= 1 << uint(i)
@@ -2657,12 +2697,16 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		gpPool = withoutReg(gpPool, ehReg)
 		f.reserved = f.reserved.add(ehReg)
 	}
-	if f.gcStructHelpers || f.gcArrayHelpers {
+	if f.gcStructHelpers || f.gcArrayHelpers || f.gcDisableLegacyHandleCast {
 		// Hard Invariant 1 (X18/X27/X28 untouched) & Section 4.1 pinned GC regs:
-		// X19 = CAGE_BASE, X20 = MUTATOR_CTX.
+		// X19 = CAGE_BASE, X20 = MUTATOR_CTX. Also remove X15 from gpPool so
+		// v6 decoded-struct-base caching stays free without aborting later pins (X8/X7/X6).
 		for _, r := range [...]Reg{X19, X20, X27} {
 			gpPool = withoutReg(gpPool, r)
 			f.reserved = f.reserved.add(r)
+		}
+		if f.gcDisableLegacyHandleCast && f.gcStructHelpers {
+			gpPool = withoutReg(gpPool, X15)
 		}
 	}
 	if policy.EnabledOption(optLeafScratchPins) && !hasCall {
@@ -2755,6 +2799,28 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// assignment gate below charges every known boundary before using it.
 	if hasCall && loopLocalPinSites != 0 && m.ImportedFuncCount() == 0 && f.opt(optX8Pin) && !f.reserved.has(X8) {
 		gpPool = append(gpPool, X8)
+	}
+	// v6 WasmGC reserves X19 (CAGE_BASE), X20 (MUTATOR_CTX), and X27 (Go reserved),
+	// shrinking the call-making GP pin pool from 10 down to 7 registers. Replenish
+	// with X8, X7, X6 as STACK_REG-managed caller-saved pins when the function has
+	// no linear memory, no imports, no EH, and <= 6 params so hot loop variables
+	// (like VM pc/stack/prog) stay in registers instead of spilling to the stack.
+	if f.gcDisableLegacyHandleCast && hasCall && regABI && !touchesMemory && !f.moduleEH && m.ImportedFuncCount() == 0 && f.nParams <= 6 && !hints.flags.has(hintCallsImport) {
+		for _, r := range [...]Reg{X8, X7, X6} {
+			if f.reserved.has(r) {
+				continue
+			}
+			present := false
+			for _, g := range gpPool {
+				if g == r {
+					present = true
+					break
+				}
+			}
+			if !present {
+				gpPool = append(gpPool, r)
+			}
+		}
 	}
 	if touchesMemory && hasCall && !safeMemoryCallPins {
 		gpPool = callSafePinPool(gpPool)
@@ -2921,9 +2987,6 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		f.stats.peep("interval-loop-pins-deferred")
 	}
 	f.assignPinnedLocals(hints.localScore, globalHints, gpPool, hasCall, pinLocals, loopLocalPinSites, int(hints.callRelocSiteCount()), hints.flags.has(hintHasLoopCall))
-	if f.gcDisableLegacyHandleCast && !f.hasLoop && f.usesCalls && !f.moduleEH && f.nLocals > 0 && f.nLocals <= 64 && len(inlinedCallees) == 0 {
-		f.computeV6LocalLastGet(c.BodyBytes, hints)
-	}
 	if f.intervalControl {
 		f.intervalRegLimit = f.currentIntervalRegLimit()
 	}
@@ -2966,6 +3029,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		f.scopedConstHints = scopedConstHintsFrom(hints)
 	}
 	f.usesCalls = hasCall && policy.EnabledOption(optStackReg)
+	if f.gcDisableLegacyHandleCast && !f.hasLoop && f.usesCalls && !f.moduleEH && f.nLocals > 0 && f.nLocals <= 64 {
+		f.computeV6LocalLastGet(c.BodyBytes, hints)
+	}
 	// A call-free leaf extends the deepest checked stack by exactly one frame; the
 	// fence's 256 KiB margin (runtime stackFenceMargin) absorbs that when the frame
 	// is provably small. frameSize isn't known until after the body, so bound it:
@@ -3073,7 +3139,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	if buildfeatures.SIMD != 0 && (hints.hasVectorConstCandidates()) {
 		f.preloadV128Consts(c.BodyBytes)
 	}
-	if (f.gcStructHelpers || f.gcArrayHelpers) && f.gcDisableLegacyHandleCast {
+	if f.gcDisableLegacyHandleCast {
 		// Load pinned v6 GC registers (X20 = MUTATOR_CTX, X19 = CAGE_BASE) once
 		// at function entry; hostCallStub preserves X19/X20 across parked calls.
 		f.emitLoadV6GCRegs()
@@ -3296,11 +3362,8 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 		// X8 and X27 have a higher threshold because they are opportunistic pins
 		// that increase pressure around call setup. This uses the generic hint
 		// scores and relocation count, rather than recognizing source shapes.
-		if gpPool[k] == X15 && f.gcDisableLegacyHandleCast && f.gcStructHelpers {
-			break // keep X15 free for v6 decoded-struct-base cache and regMerge
-		}
 		if hasCall && loopLocalPinSites != 0 {
-			if (gpPool[k] == X8 || gpPool[k] == X15 || gpPool[k] == X27) && !localLoopPinProfitable(gpPool[k], loopLocalPinSites, c.score) {
+			if (gpPool[k] == X8 || gpPool[k] == X15 || gpPool[k] == X27) && !(f.gcDisableLegacyHandleCast && !c.global && c.idx < 64) && !localLoopPinProfitable(gpPool[k], loopLocalPinSites, c.score) {
 				break
 			}
 		}
@@ -3603,11 +3666,12 @@ func (f *fn) zeroDeclaredLocals(localScores []uint32) {
 	if !f.lazyZero {
 		a := f.a
 		pairZeros := f.opt(optEntryZeroPairs)
-		entryInitElision := f.opt(optEntryInitElision) && (f.gcFrameRoots == nil || !f.gcFrameRoots.Candidate)
+		entryInitElision := f.opt(optEntryInitElision)
+		gcCandidate := f.tracksGCFrameRoots()
 		pendingZero := int32(-1)
 		// AArch64 has a zero register (XZR): store it directly, no scratch to clear.
 		for i := f.nParams; i < f.nLocals; i++ {
-			if entryInitElision && i < 64 && localScores[i]&localScoreEntryInitialized != 0 {
+			if entryInitElision && i < 64 && localScores[i]&localScoreEntryInitialized != 0 && (!gcCandidate || !f.gcFrameRoots.TracksLocal(uint32(i)) || !f.gcFrameRoots.Conservative) {
 				if pairZeros {
 					pendingZero = f.flushDeclaredZeroSlot(pendingZero)
 				}
@@ -3685,7 +3749,7 @@ func (f *fn) emitHostAdapter(np, rN int) int {
 		f.loadMemoryCache()
 	}
 	f.deriveModuleGlobals() // offset-0 entry: cells → module-pinned registers
-	if (f.gcStructHelpers || f.gcArrayHelpers) && f.gcDisableLegacyHandleCast {
+	if f.gcDisableLegacyHandleCast {
 		// Load pinned v6 GC registers (X20 = MUTATOR_CTX, X19 = CAGE_BASE) once
 		// at the Go→Wasm adapter entry; internal calls and hostCallStub preserve X19/X20.
 		f.emitLoadV6GCRegs()

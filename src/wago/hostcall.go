@@ -2698,13 +2698,41 @@ func (in *Instance) translateHostReferenceResults(activation gcHostActivationTok
 			if !collectorObjectTokensBuilt {
 				return fmt.Errorf("GC reference result %d: invalid GC host result token", i)
 			}
-			resolved, err := in.refStore.stageGCHostResult(in, activation, bits, required)
+			resolved, err := in.refStore.stageGCHostResult(in, activation, bits, required, uint8(slot))
 			if err != nil {
 				return fmt.Errorf("GC reference result %d: %w", i, err)
 			}
 			values[slot] = uint64(resolved)
 		}
 		slot++
+	}
+	// Refresh any staged GC host result words from their rooted GlobalSlots for
+	// legacy collectors; v6 refreshes results inside unparkV6FromHostCall after
+	// reacquiring nativeMu -> domain -> parkedState.mu -> Store.mu.
+	if collectorObjectTokensBuilt && in.gc != nil && in.gc.V6Store() == nil {
+		if parkedState, act := gcHostActivationRootState(activation); parkedState != nil {
+			parkedState.mu.Lock()
+			roots := &parkedState.ensureParkedRoots(act).results
+			if roots.count > 0 {
+				resIdx := uint8(0)
+				rSlot := 0
+				for _, typ := range types {
+					if typ == ValV128 {
+						rSlot += 2
+						continue
+					}
+					if (typ == ValAnyRef || typ == ValExnRef) && values[rSlot] != 0 {
+						ref := gc.Ref(uint32(values[rSlot]))
+						if !(uint64(ref) == values[rSlot] && ref.IsI31()) && resIdx < roots.count {
+							values[rSlot] = uint64(in.gc.GlobalSlot(roots.slots[resIdx]))
+							resIdx++
+						}
+					}
+					rSlot++
+				}
+			}
+			parkedState.mu.Unlock()
+		}
 	}
 	return nil
 }
@@ -2751,9 +2779,19 @@ func (in *Instance) callNativeSyncWithTrapContext(entry uintptr, activeTrap []by
 	var cleanup resourceCleanup
 	var v6Held bool
 	if in.gc != nil {
+		// Lock public.mu BEFORE st.EnterNative() (Store.mu) to uphold the global
+		// lock hierarchy nativeMu -> domain -> public.mu -> Store.mu everywhere.
+		public := in.existingPublicGCState()
+		if public != nil {
+			public.mu.Lock()
+		}
 		if st := in.gc.V6Store(); st != nil && !st.IsNativeHeld() {
 			st.EnterNative()
 			v6Held = true
+		}
+		if public != nil {
+			public.argumentRoots().refreshSerArgs(in.gc, in.serArgs)
+			public.mu.Unlock()
 		}
 	}
 	cleanup.run(func() {
@@ -2767,6 +2805,9 @@ func (in *Instance) callNativeSyncWithTrapContext(entry uintptr, activeTrap []by
 	})
 	cleanup.run(func() {
 		if v6Held {
+			if err == nil && !cleanup.panicked {
+				in.captureV6PendingResultRootsLocked()
+			}
 			in.gc.V6Store().LeaveNative()
 		}
 		in.unlockNativeEntry(locked)

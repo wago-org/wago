@@ -202,6 +202,7 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 			if !softAvoid.has(r) {
 				if r == X15 {
 					f.v6StructBaseLocal = 0
+					f.v6LastRefTestX15 = false
 				}
 				return r
 			}
@@ -213,12 +214,17 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 	if fallback != regNone {
 		if fallback == X15 {
 			f.v6StructBaseLocal = 0
+			f.v6LastRefTestX15 = false
 		}
 		return fallback
 	}
 	// Regional pins are a cache, not a hard reservation. Under pressure, evict a
 	// non-borrowed cached local before spilling a live operand-stack value.
 	if r := f.evictIntervalLocal(avoid); r != regNone {
+		if r == X15 {
+			f.v6StructBaseLocal = 0
+			f.v6LastRefTestX15 = false
+		}
 		return r
 	}
 	// Spill a victim: the deepest (bottom-most) stack value in a register — it is
@@ -227,6 +233,10 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 		if e.elemKind() == ekValue && e.st.kind == stReg && !e.st.typ.isXMM() && !block.has(e.st.reg) {
 			r := e.st.reg
 			f.spill(e)
+			if r == X15 {
+				f.v6StructBaseLocal = 0
+				f.v6LastRefTestX15 = false
+			}
 			return r
 		}
 	}

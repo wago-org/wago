@@ -8,6 +8,10 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Changed
 
+- Optimize WasmGC compilation and execution across Railshot shared passes and ARM64/AMD64 backends for `SLUICE`, `DREDGE`, and `BUMP` collectors:
+  - Enable `RailIR` SSA lowering for `struct.new*`, constant-length `array.new*`, callee-saved register allocation (`X21..X25`, `V8..V15`) across non-GC-ref intervals, direct register-ABI `call_ref`, statically-typed `ref.cast`/`ref.test` elision, SSA bounds/null-check elimination, LICM/CSE of GC metadata, and constant-index array folding.
+  - Add shared WasmGC bytecode optimizations (closed-world `call_ref` devirtualization, tail-call promotion, and tail-recursion-to-loop lowering) gated strictly to modules requiring `CoreFeatureGC`.
+  - Accelerate `BUMP` (`GCProfileBump`) while keeping it a pure bump allocator: geometrically growing contiguous bump slabs (`64 KiB` → `8 MiB`), inline large bump allocations (`<= 4 MiB`), instantiation-time const-expr pretenuring + post-`(start)` card-aligned high-water checkpointing (`CheckpointBumpInit`) enabling O(1) L1-hot clean-boundary rewinds, single-pass raw array/struct initialization, and zero-lock/zero-defer `BUMP` helper dispatch.
 - Implement the Switchyard register allocation and regional optimization architecture across ARM64 and AMD64:
   - Lift module-wide internal callee-saved ABI exclusions for tail calls (`return_call*`), exception handling (`try_table`), and WasmGC non-reference scalars, expanding ARM64 callee-saved GP capacity (`X19..X25`, plus `X27` in guard mode) and adding internal callee-saved GP support on AMD64 (`RBP`, `R12..R14`, plus `R15` in guard mode).
   - Add architecture-neutral Switchyard `MachineEnv`, `RegOwner`, declarative `RecipeHeader` + encoder write audit, `HomeHull` $O(H \log H)$ spill-slot packer, `railverify`, 9-reason `TrafficLedger`, Tarjan SCC wave analysis, 3-class loop residency planner, and Level-2 `RailIR` with phase-overlaid `91.25 / 395.50 / 891.00 KiB` arenas, deterministic blocking `1.25 MiB` `ArenaPool`, and offline-calibrated critical-path admission controller.
@@ -15,6 +19,7 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Fixed
 
+- Fix WasmGC collector, ABI, and optimizer soundness issues across ARM64, AMD64, and shared passes (concurrent sweep/evacuation card clearing, SATB barrier register preservation, `table.fill`/`table.grow`/`array.new_elem` barriers, closed-world externref/funcref checks, multi-memory memarg decoding, `rec`-group-local type resolution, and typed-reference `0x63`/`0x64` blocktype decoding in GC root-map/leaf scanners).
 - Enforce full-footprint 64 KiB hardware null-guard bounds (`offset + access_width <= 65536`) in ARM64 and AMD64 WasmGC fast paths, and formalize SATB/card-mark separation and `base + delta` derived pointer re-derivation.
 
 ## [v0.1.0-beta.17] - 2026-12-10

@@ -51,6 +51,33 @@ func (e *Engine) CallWithHostBase(code uintptr, serArgs []byte, linMemBase uintp
 	return e.callWithHostBase(code, serArgs, linMemBase, trap, results, ctrl, host, nil)
 }
 
+// CallWithHostBasePreparedFast executes the initial native entry and returns
+// (true, nil) immediately when no trap or host callback occurred (zero defer
+// overhead in callers). Otherwise it returns (false, nil) so the caller can
+// complete via FinishHostBasePrepared under panic recovery.
+func (e *Engine) CallWithHostBasePreparedFast(code uintptr, serArgs []byte, linMemBase uintptr, trap, results []byte, bounded bool) (bool, error) {
+	e.prepareNativeInvocation(serArgs, results)
+	if bounded {
+		enterNativeBounded(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
+	} else {
+		enterNative(code, slicePtr(serArgs), linMemBase, slicePtr(trap), slicePtr(results), e.stackTop)
+	}
+	if tc := loadTrap(trap); tc == 0 {
+		goruntime.KeepAlive(serArgs)
+		goruntime.KeepAlive(trap)
+		goruntime.KeepAlive(results)
+		goruntime.KeepAlive(e)
+		return true, nil
+	}
+	return false, nil
+}
+
+// FinishHostBasePrepared completes a trap or host-callback loop after
+// CallWithHostBasePreparedFast returned false.
+func (e *Engine) FinishHostBasePrepared(serArgs []byte, linMemBase uintptr, trap, results, ctrl []byte, host HostCall, bounded bool) error {
+	return e.finishPreparedHostLoop(serArgs, linMemBase, trap, results, ctrl, slicePtr(ctrl), host, bounded)
+}
+
 // CallWithHostBasePrepared enters a native function whose ctrl frame and
 // TrapCellPtrOffset were already initialized once on the owning Instance.
 // When bounded is true (finite-work proof), uses enterNativeBounded /
@@ -81,15 +108,14 @@ func (e *Engine) finishPreparedHostLoop(serArgs []byte, linMemBase uintptr, trap
 	if useScratch {
 		e.hostScratchInUse = true
 		argBuf, resBuf = e.hostArgs[:], e.hostResults[:]
+		defer func() {
+			e.hostScratchInUse = false
+		}()
 	} else {
 		var a, r [maxHostArity]uint64
 		argBuf, resBuf = a[:], r[:]
 	}
-	releaseScratch := func() {
-		if useScratch {
-			e.hostScratchInUse = false
-		}
-	}
+	releaseScratch := func() {}
 	for {
 		switch tc := loadTrap(trap); {
 		case tc == hostCallPending:
@@ -122,6 +148,12 @@ func (e *Engine) finishPreparedHostLoop(serArgs []byte, linMemBase uintptr, trap
 					releaseScratch()
 					return err
 				}
+				clearTrapUnlessInterrupted(trap)
+				if TrapCode(loadTrap(trap)) == TrapInterrupted {
+					err := trapErrorFromBuffer(TrapInterrupted, trap)
+					releaseScratch()
+					return err
+				}
 				host(ctrlPtr, imp, args, wideResults)
 			} else {
 				for k := 0; k < n; k++ {
@@ -130,15 +162,22 @@ func (e *Engine) finishPreparedHostLoop(serArgs []byte, linMemBase uintptr, trap
 				for k := 0; k < nres; k++ {
 					resBuf[k] = 0
 				}
+				// Clear hostCallPending without overwriting a concurrent TrapInterrupted.
+				clearTrapUnlessInterrupted(trap)
+				if TrapCode(loadTrap(trap)) == TrapInterrupted {
+					releaseScratch()
+					return trapErrorFromBuffer(TrapInterrupted, trap)
+				}
 				host(ctrlPtr, imp, argBuf[:n], resBuf[:nres])
 				for k := 0; k < nres; k++ {
 					binary.LittleEndian.PutUint64(ctrl[hcResults+k*8:], resBuf[k])
 				}
 			}
 		case tc != 0:
-			storeTrap(trap, 0)
+			err := trapErrorFromBuffer(TrapCode(tc), trap)
+			clearTrapUnlessInterrupted(trap)
 			releaseScratch()
-			return trapErrorFromBuffer(TrapCode(tc), trap)
+			return err
 		default:
 			releaseScratch()
 			goruntime.KeepAlive(serArgs)
@@ -150,7 +189,6 @@ func (e *Engine) finishPreparedHostLoop(serArgs []byte, linMemBase uintptr, trap
 		}
 		clearTrapUnlessInterrupted(trap)
 		if TrapCode(loadTrap(trap)) == TrapInterrupted {
-			storeTrap(trap, 0)
 			releaseScratch()
 			return trapErrorFromBuffer(TrapInterrupted, trap)
 		}
@@ -471,6 +509,10 @@ func (e *Engine) callWithHostLoop(code uintptr, serArgs []byte, linMemBase uintp
 				if err != nil {
 					return err
 				}
+				clearTrapUnlessInterrupted(trap)
+				if TrapCode(loadTrap(trap)) == TrapInterrupted {
+					return trapErrorFromBuffer(TrapInterrupted, trap)
+				}
 				host(ctrlPtr, imp, args, wideResults)
 				continue
 			}
@@ -493,12 +535,18 @@ func (e *Engine) callWithHostLoop(code uintptr, serArgs []byte, linMemBase uintp
 			for k := 0; k < nres; k++ {
 				resBuf[k] = 0
 			}
+			clearTrapUnlessInterrupted(trap)
+			if TrapCode(loadTrap(trap)) == TrapInterrupted {
+				return trapErrorFromBuffer(TrapInterrupted, trap)
+			}
 			host(ctrlPtr, imp, argBuf[:n], resBuf[:nres])
 			for k := 0; k < nres; k++ {
 				binary.LittleEndian.PutUint64(ctrl[hcResults+k*8:], resBuf[k])
 			}
 		case tc != 0:
-			return trapErrorFromBuffer(TrapCode(tc), trap)
+			err := trapErrorFromBuffer(TrapCode(tc), trap)
+			clearTrapUnlessInterrupted(trap)
+			return err
 		default:
 			return nil
 		}
@@ -563,6 +611,10 @@ func (e *Engine) callWithHostLoopExpanded(code uintptr, serArgs []byte, linMemBa
 				if err != nil {
 					return err
 				}
+				clearTrapUnlessInterrupted(trap)
+				if TrapCode(loadTrap(trap)) == TrapInterrupted {
+					return trapErrorFromBuffer(TrapInterrupted, trap)
+				}
 				host(ctrlPtr, imp, args, wideResults)
 				continue
 			}
@@ -601,13 +653,19 @@ func (e *Engine) callWithHostLoopExpanded(code uintptr, serArgs []byte, linMemBa
 			for k := 0; k < nres; k++ {
 				resBuf[k] = 0
 			}
+			clearTrapUnlessInterrupted(trap)
+			if TrapCode(loadTrap(trap)) == TrapInterrupted {
+				return trapErrorFromBuffer(TrapInterrupted, trap)
+			}
 			host(ctrlPtr, imp, argBuf[:n], resBuf[:nres])
 			for k := 0; k < nres; k++ {
 				binary.LittleEndian.PutUint64(ctrl[hcResults+k*8:], resBuf[k])
 			}
 			// loop: resumeNative continues native code after the host call
 		case tc != 0:
-			return trapErrorFromBuffer(TrapCode(tc), trap)
+			err := trapErrorFromBuffer(TrapCode(tc), trap)
+			clearTrapUnlessInterrupted(trap)
+			return err
 		default:
 			return nil
 		}

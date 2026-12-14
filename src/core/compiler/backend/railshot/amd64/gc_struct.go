@@ -43,6 +43,7 @@ const (
 	gcStructReserveDeadNative        = 40 // dead reservation followed by native batch preparation
 	gcStructReserveDeadBatch         = 42
 	gcArrayReserveDeadBatch          = 43
+	gcSATBFlush                      = 44
 )
 
 func (f *fn) emitFB(r *wasm.Reader) error {
@@ -81,14 +82,6 @@ func (f *fn) emitFB(r *wasm.Reader) error {
 	if sub == 26 || sub == 27 {
 		if !f.gcStructHelpers {
 			return fmt.Errorf("amd64: unsupported staged extern conversion opcode %d without GC helpers", sub)
-		}
-		if f.gcV6ABI {
-			// Hard Invariant 2: unified 32-bit WasmRef encoding across any/extern/exn.
-			if sub == 26 {
-				f.markTopGCReference()
-			}
-			f.stats.peep("gc-v6-extern-convert-noop")
-			return nil
 		}
 		if sub == 26 {
 			return f.callGCStructHelper(gcAnyConvertExtern, []wasm.ValType{wasm.ExternRef}, []wasm.ValType{wasm.AnyRef})

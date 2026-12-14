@@ -41,7 +41,9 @@ func (in *Instance) dispatchCollectorTableBulkHelperLocked(helper uint32, args [
 		}
 		for i := uint64(0); i < count; i++ {
 			ref := in.gcRootedTableReference(in.gcRootedTableElementBits(entries, source+i), exact)
-			binary.LittleEndian.PutUint64(descriptor[8+(destination+i)*8:], uint64(ref))
+			off := 8 + (destination+i)*8
+			in.gc.V6LogSATBRoot(gc.Ref(uint32(binary.LittleEndian.Uint64(descriptor[off:]))))
+			binary.LittleEndian.PutUint64(descriptor[off:], uint64(ref))
 			in.gc.WriteBarrierRoot(ref)
 		}
 	case gcTableElemDropForImage && helper == gcTableElemDrop:
@@ -72,6 +74,9 @@ func (in *Instance) dispatchCollectorTableBulkHelperLocked(helper uint32, args [
 		}
 		destinationBytes := destination[8+destinationStart*8 : 8+(destinationStart+count)*8]
 		sourceBytes := source[8+sourceStart*8 : 8+(sourceStart+count)*8]
+		for i := uint64(0); i < count; i++ {
+			in.gc.V6LogSATBRoot(gc.Ref(uint32(binary.LittleEndian.Uint64(destinationBytes[i*8:]))))
+		}
 		copy(destinationBytes, sourceBytes)
 		for i := uint64(0); i < count; i++ {
 			in.gc.WriteBarrierRoot(gc.Ref(uint32(binary.LittleEndian.Uint64(destinationBytes[i*8:]))))

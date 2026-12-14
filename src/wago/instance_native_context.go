@@ -546,12 +546,39 @@ func (in *Instance) lockInstanceNativeStateForHostAccess() func() {
 	return in.acquireInstanceNativeStateForHostAccess().Unlock
 }
 
+// lockNativeExecutionMuOnly serializes with native execution on the same
+// instance/shared mutex without revoking the private cached GC entry or
+// invalidating the bound native context (used by post-invoke global-root sync).
+func (in *Instance) lockNativeExecutionMuOnly() func() {
+	if in.usesIndependentExecution() {
+		mu := in.independentNativeExecutionMu()
+		mu.Lock()
+		if in.usesIndependentExecution() {
+			return mu.Unlock
+		}
+		mu.Unlock()
+	}
+	mu := &nativeExecutionMu
+	if in != nil && in.usesPrivateThreadedExecution() {
+		mu = &in.memoryDir.nativeMu
+	}
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (in *Instance) acquireInstanceNativeStateForHostAccess() *sync.Mutex {
 	in.revokePrivateGCEntry()
-	mu := &nativeExecutionMu
 	if in.usesIndependentExecution() {
-		mu = in.independentNativeExecutionMu()
-	} else if in != nil && in.usesPrivateThreadedExecution() {
+		mu := in.independentNativeExecutionMu()
+		mu.Lock()
+		if in.usesIndependentExecution() {
+			in.invalidateNativeContext()
+			return mu
+		}
+		mu.Unlock()
+	}
+	mu := &nativeExecutionMu
+	if in != nil && in.usesPrivateThreadedExecution() {
 		mu = &in.memoryDir.nativeMu
 	}
 	mu.Lock()

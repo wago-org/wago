@@ -12,10 +12,14 @@ import gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 // gcArgumentRoots keeps incoming references live until the native invocation
 // takes ownership. It reuses the same collector slots across calls.
 type gcArgumentRoots struct {
-	count uint32
-	made  uint32
-	slots [gcPublicSlotLimit]uint32
-	extra []uint32
+	count          uint32
+	made           uint32
+	refreshBase    uint32
+	pendingRefresh bool
+	slots          [gcPublicSlotLimit]uint32
+	argSlots       [gcPublicSlotLimit]uint32
+	extra          []uint32
+	extraArgSlots  []uint32
 }
 
 func (r *gcArgumentRoots) slot(index uint32) uint32 {
@@ -23,6 +27,61 @@ func (r *gcArgumentRoots) slot(index uint32) uint32 {
 		return r.slots[index]
 	}
 	return r.extra[index-gcPublicSlotLimit]
+}
+
+func (r *gcArgumentRoots) beginScope() (prevBase uint32, prevPending bool, prevCount uint32) {
+	prevBase = r.refreshBase
+	prevPending = r.pendingRefresh
+	prevCount = r.count
+	r.refreshBase = r.count
+	r.pendingRefresh = false
+	return prevBase, prevPending, prevCount
+}
+
+func (r *gcArgumentRoots) setLastArgSlot(argSlot uint32) {
+	if r.count == 0 {
+		return
+	}
+	idx := r.count - 1
+	if idx < gcPublicSlotLimit {
+		r.argSlots[idx] = argSlot
+	} else {
+		ex := int(idx - gcPublicSlotLimit)
+		for len(r.extraArgSlots) <= ex {
+			r.extraArgSlots = append(r.extraArgSlots, 0)
+		}
+		r.extraArgSlots[ex] = argSlot
+	}
+	r.pendingRefresh = true
+}
+
+func (r *gcArgumentRoots) refreshSerArgs(collector *gc.Collector, serArgs []byte) {
+	if r == nil || !r.pendingRefresh || r.count <= r.refreshBase || collector == nil {
+		return
+	}
+	for i := r.refreshBase; i < r.count; i++ {
+		var argSlot uint32
+		if i < gcPublicSlotLimit {
+			argSlot = r.argSlots[i]
+		} else if ex := int(i - gcPublicSlotLimit); ex < len(r.extraArgSlots) {
+			argSlot = r.extraArgSlots[ex]
+		} else {
+			continue
+		}
+		off := int(argSlot) * 8
+		if off+8 <= len(serArgs) {
+			live := collector.GlobalSlot(r.slot(i))
+			serArgs[off+0] = byte(live)
+			serArgs[off+1] = byte(live >> 8)
+			serArgs[off+2] = byte(live >> 16)
+			serArgs[off+3] = byte(live >> 24)
+			serArgs[off+4] = 0
+			serArgs[off+5] = 0
+			serArgs[off+6] = 0
+			serArgs[off+7] = 0
+		}
+	}
+	r.pendingRefresh = false
 }
 
 func (r *gcArgumentRoots) stage(collector *gc.Collector, ref gc.Ref) error {
@@ -44,13 +103,19 @@ func (r *gcArgumentRoots) stage(collector *gc.Collector, ref gc.Ref) error {
 	return nil
 }
 
-func (r *gcArgumentRoots) clear(collector *gc.Collector) {
-	for i := uint32(0); i < r.count; i++ {
+func (r *gcArgumentRoots) clearFrom(collector *gc.Collector, prevBase uint32, prevPending bool, prevCount uint32) {
+	for i := prevCount; i < r.count; i++ {
 		if err := collector.SetGlobalSlot(r.slot(i), gc.Null()); err != nil {
 			panic(gcHelperFailuref("clear GC reference argument root %d: %w", i, err))
 		}
 	}
-	r.count = 0
+	r.count = prevCount
+	r.refreshBase = prevBase
+	r.pendingRefresh = prevPending
+}
+
+func (r *gcArgumentRoots) clear(collector *gc.Collector) {
+	r.clearFrom(collector, 0, false, 0)
 }
 
 // gcCloneRoot holds the reconstructed graph through public token publication.

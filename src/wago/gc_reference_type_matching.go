@@ -33,6 +33,9 @@ func (in *Instance) gcRefMatchesValueType(ref gc.Ref, required ValueTypeDescript
 	if in.gc == nil {
 		return false
 	}
+	if in.gc.V6IsExternValRef(ref) {
+		return in.gc.V6ValidExternVal(ref) && !required.Ref.Heap.Defined && required.Ref.Heap.Abstract == AbstractHeapAny
+	}
 	if matched, handled := ownedExceptionReferenceMatches(in.gc, ref, required); handled {
 		return matched
 	}

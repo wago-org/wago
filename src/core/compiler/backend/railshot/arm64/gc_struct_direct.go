@@ -25,13 +25,17 @@ func (f *fn) structScalarShortcut(typeIndex, fieldIndex uint32, argSlot int) int
 	if !field.DirectAccess || (field.Size != 4 && field.Size != 8) {
 		return -1
 	}
+	fieldOff := uint64(gc.PayloadOffset) + uint64(field.Offset)
+	if fieldOff%uint64(field.Size) != 0 || fieldOff/uint64(field.Size) > 0xfff {
+		return -1
+	}
 	var fallback [8]int
 	n := 0
 	f.exactGCObject(typeIndex, argSlot, false, func(site int) {
 		fallback[n] = site
 		n++
 	})
-	offset := int32(gc.PayloadOffset + field.Offset)
+	offset := int32(fieldOff)
 	if field.Size == 4 {
 		f.ld32(X16, X10, offset)
 	} else {

@@ -621,6 +621,11 @@ func (f *fn) restoreEHInstanceContext(recordOff int32) {
 	// registers are free here, because call-free local pins may remain live.
 	f.leaDisp(X16, linMemReg, -int32(abi.GCNativeViewPtrOffset), true)
 	f.st64(X16, 0, X17)
+	if f.gcDisableLegacyHandleCast {
+		// Reload pinned MUTATOR_CTX (X20) and CAGE_BASE (X19) so cross-instance
+		// catch handlers never execute with a foreign instance's or non-GC callee's values.
+		f.emitLoadV6GCRegs()
+	}
 	// The activation-specific value wins over the mutable native image.
 	f.ld64(X17, SP, frEHCustomCtxOff)
 	f.st64(linMemReg, -offCustomCtx, X17)
@@ -1037,19 +1042,20 @@ func (f *fn) brOnNull(r *wasm.Reader) error {
 	ref := f.materialize(value)
 	idx, err := r.U32()
 	if err != nil {
+		f.release(ref)
 		return err
 	}
 	fi := f.sourceLabelFrame(idx)
 	if fi < 0 {
+		f.release(ref)
 		return errBadLabel
 	}
 	fr := &f.ctrl[fi]
+	f.pinned = f.pinned.add(ref)
 	f.convergeBranchLocals(fr)
 	d := f.depth()
 	f.flush()
-	refSlot := f.allocSpillSlot()
-	f.st64(SP, f.spillOff(refSlot), ref)
-	f.release(ref)
+	f.pinned = f.pinned.remove(ref)
 	over := f.zeroBranch(ref, true, false)
 	if fr.has(ctrlRegMerge1) {
 		f.branchEdgeToMerge1(fr, d)
@@ -1059,9 +1065,11 @@ func (f *fn) brOnNull(r *wasm.Reader) error {
 	f.restoreBranchHandlers(fi)
 	f.branchJump(fr)
 	f.patchBranch19(over, f.a.Len())
-	fallthroughRef := f.allocReg(0)
-	f.ld64(fallthroughRef, SP, f.spillOff(refSlot))
-	f.pushReg(fallthroughRef, mtI64).st.setGCRoot(gcRoot)
+	e := f.pushReg(ref, mtI64)
+	e.st.setGCRoot(gcRoot)
+	if f.gcDisableLegacyHandleCast {
+		f.v6NonNullStackID = f.s.id(e)
+	}
 	return nil
 }
 
@@ -1069,16 +1077,34 @@ func (f *fn) brOnNonNull(r *wasm.Reader) error {
 	value := f.popValue()
 	gcRoot := value.st.hasGCRoot()
 	ref := f.materialize(value)
-	f.pushReg(ref, mtI64).st.setGCRoot(gcRoot)
 	idx, err := r.U32()
 	if err != nil {
+		f.release(ref)
 		return err
 	}
 	fi := f.sourceLabelFrame(idx)
 	if fi < 0 {
+		f.release(ref)
 		return errBadLabel
 	}
 	fr := &f.ctrl[fi]
+	if fr.has(ctrlRegMerge1) && fr.branchArity() == 1 {
+		if gcRoot && f.tracksGCFrameRoots() {
+			f.setFrameResultGCRoot(fr, 0)
+		}
+		f.pinned = f.pinned.add(ref)
+		f.convergeBranchLocals(fr)
+		f.flush()
+		f.pinned = f.pinned.remove(ref)
+		over := f.zeroBranch(ref, true, true)
+		f.a.MovReg64(f.frameMergeGPReg(fr), ref)
+		f.restoreBranchHandlers(fi)
+		f.branchJump(fr)
+		f.patchBranch19(over, f.a.Len())
+		f.release(ref)
+		return nil
+	}
+	f.pushReg(ref, mtI64).st.setGCRoot(gcRoot)
 	f.convergeBranchLocals(fr)
 	allTypes := append([]machineType(nil), f.currentLogicalTypes()...)
 	d := len(allTypes)
@@ -1113,9 +1139,11 @@ func (f *fn) brOnCastResult(idx uint32, branchOnMatch bool) error {
 		return errBadLabel
 	}
 	fr := &f.ctrl[fi]
+	f.pinned = f.pinned.add(matched)
 	f.convergeBranchLocals(fr)
 	d := f.depth()
 	f.flush()
+	f.pinned = f.pinned.remove(matched)
 	if owned {
 		f.release(matched)
 	}

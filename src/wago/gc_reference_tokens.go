@@ -15,7 +15,11 @@ import (
 )
 
 func (s *referenceStore) issueGCRef(source *Instance, ref gc.Ref, required ValueTypeDescriptor) (uint64, error) {
-	return s.issueGCRefMode(source, ref, required, false)
+	return s.issueGCRefModePending(source, -1, ref, required, false)
+}
+
+func (s *referenceStore) issuePendingGCRef(source *Instance, pendingIdx int, ref gc.Ref, required ValueTypeDescriptor) (uint64, error) {
+	return s.issueGCRefModePending(source, pendingIdx, ref, required, false)
 }
 
 // Callback arguments may originate in a logically closed native producer held
@@ -25,34 +29,34 @@ func (s *referenceStore) issueCallbackGCRef(caller instanceHostModule, ref gc.Re
 	if caller.scope == nil || caller.generation == 0 || !caller.valid() || caller.in == nil || caller.in.refStore != s {
 		return 0, fmt.Errorf("GC callback reference is outside its active host scope")
 	}
-	return s.issueGCRefMode(caller.in, ref, required, true)
+	return s.issueGCRefModePending(caller.in, -1, ref, required, true)
 }
 
-func (s *referenceStore) issueGCRefMode(source *Instance, ref gc.Ref, required ValueTypeDescriptor, retained bool) (uint64, error) {
-	if !collectorObjectTokensBuilt || source == nil || ref.IsNull() || !ref.IsObj() {
+func (s *referenceStore) issueGCRefModePending(source *Instance, pendingIdx int, ref gc.Ref, required ValueTypeDescriptor, retained bool) (uint64, error) {
+	if !collectorObjectTokensBuilt || source == nil || (pendingIdx < 0 && (ref.IsNull() || !ref.IsObj())) {
 		return 0, fmt.Errorf("invalid non-null GC result")
 	}
 	if source.c == nil {
 		return 0, fmt.Errorf("public GC result ownership is outside exact collector execution")
 	}
-	unlockNative := lockNativeExecutionForHostAccess()
+	unlockNative := source.lockInstanceNativeStateForHostAccess()
 	defer unlockNative()
 	lockedDomain := source.lockGCCollector()
 	defer unlockGCCollector(lockedDomain)
 	state := source.publicGCState()
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	return s.issueGCRefLockedMode(source, state, ref, required, retained)
+	return s.issueGCRefLockedModePending(source, state, pendingIdx, ref, required, retained)
 }
 
 // issueGCRefLocked publishes a retained public token while the caller holds
 // native execution, the collector domain, and state.mu, in that order.
 func (s *referenceStore) issueGCRefLocked(source *Instance, state *gcPublicState, ref gc.Ref, required ValueTypeDescriptor) (uint64, error) {
-	return s.issueGCRefLockedMode(source, state, ref, required, false)
+	return s.issueGCRefLockedModePending(source, state, -1, ref, required, false)
 }
 
-func (s *referenceStore) issueGCRefLockedMode(source *Instance, state *gcPublicState, ref gc.Ref, required ValueTypeDescriptor, retained bool) (uint64, error) {
-	if !collectorObjectTokensBuilt || source == nil || ref.IsNull() || !ref.IsObj() {
+func (s *referenceStore) issueGCRefLockedModePending(source *Instance, state *gcPublicState, pendingIdx int, ref gc.Ref, required ValueTypeDescriptor, retained bool) (uint64, error) {
+	if !collectorObjectTokensBuilt || source == nil {
 		return 0, fmt.Errorf("invalid non-null GC result")
 	}
 	if source.c == nil {
@@ -76,32 +80,6 @@ func (s *referenceStore) issueGCRefLockedMode(source *Instance, state *gcPublicS
 	if source.gc == nil {
 		return 0, fmt.Errorf("public GC result has no live collector")
 	}
-	typeID, err := source.gc.ObjectType(ref)
-	if err != nil {
-		return 0, fmt.Errorf("public GC result object %#x: %w", uint32(ref), err)
-	}
-	localType, ok := source.gcLocalType(typeID)
-	exact, ownedException := ownedExceptionExactValueType(source.gc, ref, typeID)
-	if !ownedException {
-		if !ok || int(localType) >= len(source.c.Types) {
-			return 0, fmt.Errorf("public GC result canonical type %d has no producer-local identity", typeID)
-		}
-		kind := source.c.Types[localType].Kind
-		if legacyStruct && kind != CompositeTypeStruct {
-			return 0, fmt.Errorf("public GC result type %d is not a struct", typeID)
-		}
-		if admittedArray && !generic && kind != CompositeTypeArray {
-			return 0, fmt.Errorf("public GC result type %d is not an array", typeID)
-		}
-		if generic && kind != CompositeTypeStruct && kind != CompositeTypeArray {
-			return 0, fmt.Errorf("public GC result type %d is not a struct or array", typeID)
-		}
-		exact = ValueTypeDescriptor{Kind: ValueTypeReference, Ref: ReferenceTypeDescriptor{Exact: true, Heap: HeapTypeDescriptor{Defined: true, TypeIndex: localType}}}
-	}
-	if required.Kind != ValueTypeReference || !source.gcRefMatchesValueType(ref, required) {
-		return 0, fmt.Errorf("public GC result type %d does not match its exact structural result type", localType)
-	}
-
 	s.mu.Lock()
 	_, registered := s.instances[source]
 	s.mu.Unlock()
@@ -115,7 +93,53 @@ func (s *referenceStore) issueGCRefLockedMode(source *Instance, state *gcPublicS
 		}
 	}()
 
+	// Hold Store.mu across reading the relocated pending result ref, type
+	// validation, and rooting into slots so DREDGE cannot collect or move ref
+	// between checks (strictly ordered after nativeMu -> domain -> state.mu).
+	v6Held := source.gc.V6EnterRunning()
+	if pendingIdx >= 0 {
+		if live, ok := source.pendingV6ResultRefLocked(pendingIdx); ok {
+			ref = live
+		}
+	}
+	if ref.IsNull() || !ref.IsObj() {
+		source.gc.V6LeaveRunning(v6Held)
+		return 0, fmt.Errorf("invalid non-null GC result")
+	}
+	typeID, err := source.gc.ObjectType(ref)
+	if err != nil {
+		source.gc.V6LeaveRunning(v6Held)
+		return 0, fmt.Errorf("public GC result object %#x: %w", uint32(ref), err)
+	}
+	localType, ok := source.gcLocalType(typeID)
+	exact, ownedException := ownedExceptionExactValueType(source.gc, ref, typeID)
+	if !ownedException {
+		if !ok || int(localType) >= len(source.c.Types) {
+			source.gc.V6LeaveRunning(v6Held)
+			return 0, fmt.Errorf("public GC result canonical type %d has no producer-local identity", typeID)
+		}
+		kind := source.c.Types[localType].Kind
+		if legacyStruct && kind != CompositeTypeStruct {
+			source.gc.V6LeaveRunning(v6Held)
+			return 0, fmt.Errorf("public GC result type %d is not a struct", typeID)
+		}
+		if admittedArray && !generic && kind != CompositeTypeArray {
+			source.gc.V6LeaveRunning(v6Held)
+			return 0, fmt.Errorf("public GC result type %d is not an array", typeID)
+		}
+		if generic && kind != CompositeTypeStruct && kind != CompositeTypeArray {
+			source.gc.V6LeaveRunning(v6Held)
+			return 0, fmt.Errorf("public GC result type %d is not a struct or array", typeID)
+		}
+		exact = ValueTypeDescriptor{Kind: ValueTypeReference, Ref: ReferenceTypeDescriptor{Exact: true, Heap: HeapTypeDescriptor{Defined: true, TypeIndex: localType}}}
+	}
+	if required.Kind != ValueTypeReference || !source.gcRefMatchesValueType(ref, required) {
+		source.gc.V6LeaveRunning(v6Held)
+		return 0, fmt.Errorf("public GC result type %d does not match its exact structural result type", localType)
+	}
+
 	slot, err := slots.root(source.gc, ref, ownerIndex)
+	source.gc.V6LeaveRunning(v6Held)
 	if err != nil {
 		return 0, fmt.Errorf("root public GC result: %w", err)
 	}
@@ -163,15 +187,22 @@ func (s *referenceStore) releaseGCRef(source *Instance, token uint64) error {
 	if state == nil {
 		return fmt.Errorf("GC reference token owner state is unavailable")
 	}
-	unlockNative := lockNativeExecutionForHostAccess()
+	unlockNative := source.lockInstanceNativeStateForHostAccess()
 	lockedDomain := source.lockGCCollector()
 	state.mu.Lock()
+	var v6Held bool
+	if source.gc != nil {
+		v6Held = source.gc.V6EnterRunning()
+	}
 	s.mu.Lock()
 	entry, ok = s.objectTokensLocked()[token]
 	ownerIndex := entry.ownerIndex
 	slots := state.resultSlots()
 	if !ok || entry.owner != source || slots == nil || slots.resultTokenCount == 0 || !slots.matches(ownerIndex, token, entry.slot) {
 		s.mu.Unlock()
+		if source.gc != nil {
+			source.gc.V6LeaveRunning(v6Held)
+		}
 		state.mu.Unlock()
 		unlockGCCollector(lockedDomain)
 		unlockNative()
@@ -186,6 +217,7 @@ func (s *referenceStore) releaseGCRef(source *Instance, token uint64) error {
 	}
 	if err := source.gc.SetGlobalSlot(entry.slot, gc.Null()); err != nil {
 		s.mu.Unlock()
+		source.gc.V6LeaveRunning(v6Held)
 		state.mu.Unlock()
 		unlockGCCollector(lockedDomain)
 		unlockNative()
@@ -194,6 +226,7 @@ func (s *referenceStore) releaseGCRef(source *Instance, token uint64) error {
 	delete(s.objectTokensLocked(), token)
 	slots.clear(ownerIndex)
 	s.mu.Unlock()
+	source.gc.V6LeaveRunning(v6Held)
 	state.mu.Unlock()
 	unlockGCCollector(lockedDomain)
 	unlockNative()
@@ -247,7 +280,7 @@ func (s *referenceStore) stageGCRefArgument(target *Instance, token uint64, requ
 	if !collectorObjectTokensBuilt || s == nil || target == nil || target.gc == nil || target.c == nil || token == 0 {
 		return gc.Null(), fmt.Errorf("invalid GC reference token")
 	}
-	unlockNative := lockNativeExecutionForHostAccess()
+	unlockNative := target.lockInstanceNativeStateForHostAccess()
 	defer unlockNative()
 	lockedDomain := target.lockGCCollector()
 	defer unlockGCCollector(lockedDomain)
@@ -278,6 +311,8 @@ func (s *referenceStore) stageGCRefArgument(target *Instance, token uint64, requ
 	if ownerRecord == nil || ownerRecord.resourcesReleased || targetRecord == nil || targetRecord.resourcesReleased || owner.refStore != s || target.refStore != s || owner.gc == nil || owner.gc != target.gc {
 		return gc.Null(), fmt.Errorf("GC reference token belongs to a different collector domain")
 	}
+	v6Held := target.gc.V6EnterRunning()
+	defer target.gc.V6LeaveRunning(v6Held)
 	liveRef := owner.gc.GlobalSlot(current.slot)
 	if liveRef == gc.Null() {
 		liveRef = current.ref
@@ -295,7 +330,7 @@ func (s *referenceStore) stageGCRefArgument(target *Instance, token uint64, requ
 // reference into an existing checked global-root slot. The caller holds native
 // execution, which prevents token retirement between authentication and the
 // subsequent native-cell write.
-func (s *referenceStore) publishGCRefGlobal(target *Instance, token uint64, required ValueTypeDescriptor, slot uint32) (gc.Ref, error) {
+func (s *referenceStore) publishGCRefGlobal(target *Instance, token uint64, required ValueTypeDescriptor, slot uint32, cell *Global, typ ValType) (gc.Ref, error) {
 	if !collectorObjectTokensBuilt || s == nil || target == nil || target.gc == nil || target.c == nil || token == 0 {
 		return gc.Null(), fmt.Errorf("invalid GC reference token")
 	}
@@ -328,6 +363,8 @@ func (s *referenceStore) publishGCRefGlobal(target *Instance, token uint64, requ
 	if ownerRecord == nil || ownerRecord.resourcesReleased || targetRecord == nil || targetRecord.resourcesReleased || owner.refStore != s || target.refStore != s || owner.gc == nil || owner.gc != target.gc {
 		return gc.Null(), fmt.Errorf("GC reference token belongs to a different collector domain")
 	}
+	v6Held := target.gc.V6EnterRunning()
+	defer target.gc.V6LeaveRunning(v6Held)
 	liveRef := owner.gc.GlobalSlot(current.slot)
 	if liveRef == gc.Null() {
 		liveRef = current.ref
@@ -337,6 +374,13 @@ func (s *referenceStore) publishGCRefGlobal(target *Instance, token uint64, requ
 	}
 	if err := target.gc.SetGlobalSlot(slot, liveRef); err != nil {
 		return gc.Null(), fmt.Errorf("root GC reference global: %w", err)
+	}
+	if cell != nil {
+		oldBits := readGlobalObject(cell, typ)
+		if oldRef := gc.Ref(uint32(oldBits)); oldBits == uint64(oldRef) {
+			target.gc.V6LogSATBRoot(oldRef)
+		}
+		writeGlobalObject(cell, typ, uint64(liveRef))
 	}
 	return liveRef, nil
 }
@@ -409,12 +453,12 @@ func (in *Instance) rootGCHostArguments(token gcHostActivationToken, dispatch ui
 	return nil
 }
 
-func (s *referenceStore) stageGCHostResult(target *Instance, parked gcHostActivationToken, token uint64, required ValueTypeDescriptor) (gc.Ref, error) {
+func (s *referenceStore) stageGCHostResult(target *Instance, parked gcHostActivationToken, token uint64, required ValueTypeDescriptor, resultSlot uint8) (gc.Ref, error) {
 	parkedState, activation := gcHostActivationRootState(parked)
 	if !collectorObjectTokensBuilt || s == nil || target == nil || target.gc == nil || target.c == nil || parkedState == nil || token == 0 {
 		return gc.Null(), fmt.Errorf("invalid GC host result token")
 	}
-	unlockNative := lockNativeExecutionForHostAccess()
+	unlockNative := target.lockInstanceNativeStateForHostAccess()
 	defer unlockNative()
 	lockedDomain := target.lockGCCollector()
 	defer unlockGCCollector(lockedDomain)
@@ -445,6 +489,8 @@ func (s *referenceStore) stageGCHostResult(target *Instance, parked gcHostActiva
 	if ownerRecord == nil || ownerRecord.resourcesReleased || targetRecord == nil || targetRecord.resourcesReleased || owner.refStore != s || target.refStore != s || owner.gc == nil || owner.gc != target.gc {
 		return gc.Null(), fmt.Errorf("GC host result token belongs to a different collector domain")
 	}
+	v6Held := target.gc.V6EnterRunning()
+	defer target.gc.V6LeaveRunning(v6Held)
 	liveRef := owner.gc.GlobalSlot(current.slot)
 	if liveRef == gc.Null() {
 		liveRef = current.ref
@@ -465,6 +511,7 @@ func (s *referenceStore) stageGCHostResult(target *Instance, parked gcHostActiva
 	if err := roots.add(target.gc, liveRef, gc.RootForeignInstance); err != nil {
 		return gc.Null(), fmt.Errorf("root GC host result: %w", err)
 	}
+	roots.setLastResultIdx(resultSlot)
 	return liveRef, nil
 }
 
@@ -492,7 +539,28 @@ func (in *Instance) clearGCHostResultRoots(token gcHostActivationToken) {
 	}
 }
 
-func (in *Instance) clearGCRefArgumentRoots() {
+type gcArgRootScope struct {
+	prevBase    uint32
+	prevCount   uint32
+	prevPending bool
+	active      bool
+}
+
+func (in *Instance) beginGCRefArgumentRoots() gcArgRootScope {
+	if !collectorObjectTokensBuilt {
+		return gcArgRootScope{}
+	}
+	state := in.existingPublicGCState()
+	if state == nil || in.gc == nil {
+		return gcArgRootScope{}
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	prevBase, prevPending, prevCount := state.argumentRoots().beginScope()
+	return gcArgRootScope{prevBase: prevBase, prevCount: prevCount, prevPending: prevPending, active: true}
+}
+
+func (in *Instance) endGCRefArgumentRoots(scope gcArgRootScope) {
 	if !collectorObjectTokensBuilt {
 		return
 	}
@@ -500,13 +568,17 @@ func (in *Instance) clearGCRefArgumentRoots() {
 	if state == nil || in.gc == nil {
 		return
 	}
-	unlockNative := lockNativeExecutionForHostAccess()
+	unlockNative := in.lockInstanceNativeStateForHostAccess()
 	defer unlockNative()
 	lockedDomain := in.lockGCCollector()
 	defer unlockGCCollector(lockedDomain)
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	state.argumentRoots().clear(in.gc)
+	if !scope.active {
+		state.argumentRoots().clear(in.gc)
+		return
+	}
+	state.argumentRoots().clearFrom(in.gc, scope.prevBase, scope.prevPending, scope.prevCount)
 }
 
 // ReleaseGCRef releases one non-null GC result token issued by this producer.

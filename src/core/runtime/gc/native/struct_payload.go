@@ -13,6 +13,9 @@ import "fmt"
 // must prevent collection and relocation until the view is no longer used.
 // Writes through this view are forbidden: reference writes need barriers.
 func (c *Collector) StructPayloadReadOnly(ref Ref, expected TypeID) ([]byte, error) {
+	if c.v6 != nil {
+		return nil, fmt.Errorf("gc: StructPayloadReadOnly is unsupported on cage collector")
+	}
 	d, err := c.refDesc(ref)
 	if err != nil {
 		return nil, err

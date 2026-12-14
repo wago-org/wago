@@ -20,9 +20,10 @@ type parkedHostRoots struct {
 }
 
 type parkedHostRootSlots struct {
-	slots [coreruntime.MaxHostArity]uint32
-	made  uint8
-	count uint8
+	slots     [coreruntime.MaxHostArity]uint32
+	resultIdx [coreruntime.MaxHostArity]uint8
+	made      uint8
+	count     uint8
 }
 
 // Callers check the arity before adding a root and hold the collector lock.
@@ -37,8 +38,15 @@ func (r *parkedHostRootSlots) add(collector *gc.Collector, ref gc.Ref, class gc.
 	} else if err := collector.SetGlobalSlot(r.slots[r.count], ref); err != nil {
 		return err
 	}
+	r.resultIdx[r.count] = 0xff
 	r.count++
 	return nil
+}
+
+func (r *parkedHostRootSlots) setLastResultIdx(idx uint8) {
+	if r.count > 0 {
+		r.resultIdx[r.count-1] = idx
+	}
 }
 
 func (r *parkedHostRootSlots) clear(collector *gc.Collector) (uint8, error) {

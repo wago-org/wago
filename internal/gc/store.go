@@ -50,22 +50,26 @@ type Store struct {
 	state              StoreState
 	handshakeCond      *sync.Cond
 	handshakeActive    bool
-	nativeHeld         bool // true while native Wasm execution is active (mutator-only)
-	nativeFastUnlocked bool // true while ModeDredge EnterNative skipped s.mu (no active worker/decay)
+	nativeHeld         atomic.Bool // true while mutator owns Store execution (EnterNative/EnterRunning/Unpark)
+	nativeFastUnlocked bool        // true while ModeDredge EnterNative skipped s.mu (no active worker/decay)
+	muHeldByMutator    bool        // true while mutator holds s.mu via EnterRunning/EnterNative/Unpark
 	workerScheduled    atomic.Bool
 	warmPoolLen        atomic.Int32
 	closed             atomic.Bool
 
 	// Host handle tables (Section 3.5). externTab is lazily allocated on first
-	// NewExternVal so cold-start Store RSS stays minimal (~3 KiB/Store).
+	// NewExternVal so cold-start Store RSS stays minimal (~3 KiB/Store). Stored
+	// atomically so concurrent DREDGE markers can observe lazy initialization.
 	RootTable roots.WasmRootTable
-	externTab *roots.ExternValTable
+	externTab atomic.Pointer[roots.ExternValTable]
 
 	// Registered root sources (globals, tables, segments, active Wasm stacks).
-	globalRoots  []*types.WasmRef // mutable ref globals
-	tableRoots   []*types.WasmRef // instance table backing-array WasmRefs
-	segmentRoots []*types.WasmRef // passive ref segment WasmRefs (pretenured, immutable)
-	extraRoots   []RootSource     // Wasm stack walkers / custom root sources
+	globalRoots        []*types.WasmRef // mutable ref globals
+	tableRoots         []*types.WasmRef // instance table backing-array WasmRefs
+	segmentRoots       []*types.WasmRef // passive ref segment WasmRefs (pretenured, immutable)
+	extraRootsMu       sync.Mutex
+	extraRoots         atomic.Pointer[[]RootSource] // COW slice of Wasm stack walkers / custom root sources
+	pendingResultRoots []types.WasmRef              // raw WasmRef return values bridged across LeaveNative -> issueGCRef
 
 	// Nursery blocks (Kind == ChunkNursery) and contiguous nursery slabs.
 	nurseryBlocks          []*cage.BlockHeader
@@ -80,6 +84,13 @@ type Store struct {
 	nurseryNoPtrSlabEnd    uintptr
 	nurseryNoPtrSlabChunk  uint32
 	nurseryNoPtrSlabChunks uint32
+	bumpFloor              uintptr    // pinned floor inside current ptr bump slab (>= nurserySlabStart)
+	bumpNoPtrFloor         uintptr    // pinned floor inside current no-ptr bump slab (>= nurseryNoPtrSlabStart)
+	bumpSlabs              []bumpSlab // ephemeral overflow slabs for ModeBumpOnly (ptr-bearing)
+	bumpNoPtrSlabs         []bumpSlab // ephemeral overflow slabs for ModeBumpOnly (ptr-free)
+	bumpPinnedPtrSlabs     []bumpSlab // permanently pinned ptr-bearing bump slabs (freed on Close)
+	bumpPinnedNoPtrSlabs   []bumpSlab // permanently pinned ptr-free bump slabs (freed on Close)
+	pretenureAlloc         bool       // instantiation-time const-expr pretenuring (Section 3.6)
 	nurseryWantGrow        bool
 	nurseryNoPtrWantGrow   bool
 	minorGCsSinceGrow      uint32      // DREDGE adaptive nursery growth counter
@@ -140,9 +151,14 @@ type Store struct {
 	incomingByChunk map[uint32][]uintptr // Go-heap-rooted IncomingSlots per candidate ChunkIdx
 	incomingTotal   int
 	quarantineEmpty []*cage.BlockHeader
+	quarantineEvac  []*cage.BlockHeader
 
 	// Incremental sweep state (SLUICE) / concurrent sweep output (DREDGE).
+	// sweepPtrEnd / sweepNoPtrEnd snapshot slice lengths at cycle end so
+	// mid-sweep tenuredBlocks growth never shifts sweepIdx backwards.
 	sweepIdx          int
+	sweepPtrEnd       int
+	sweepNoPtrEnd     int
 	sweepPending      bool
 	reusableFromSweep chan *cage.BlockHeader
 
@@ -176,10 +192,12 @@ func newStore(e *Engine, id uint32, cfg Config) *Store {
 }
 
 func (s *Store) ensureExternTab() *roots.ExternValTable {
-	if s.externTab == nil {
-		s.externTab = &roots.ExternValTable{}
+	if et := s.externTab.Load(); et != nil {
+		return et
 	}
-	return s.externTab
+	et := &roots.ExternValTable{}
+	s.externTab.Store(et)
+	return et
 }
 
 func (s *Store) ensureSATBQueue() *satbQueue {
@@ -220,7 +238,25 @@ func (s *Store) closeInternal() {
 		s.nurseryNoPtrSlabStart, s.nurseryNoPtrSlabEnd = 0, 0
 		s.nurseryNoPtrSlabChunk, s.nurseryNoPtrSlabChunks = 0, 0
 	}
-	decommitted := make(map[*cage.BlockHeader]struct{}, len(s.tenuredBlocks)+len(s.warmPool)+len(s.quarantineEmpty))
+	for _, sl := range s.bumpSlabs {
+		c.FreeNurserySlab(sl.chunk, sl.chunks)
+	}
+	for _, sl := range s.bumpNoPtrSlabs {
+		c.FreeNurserySlab(sl.chunk, sl.chunks)
+	}
+	for _, sl := range s.bumpPinnedPtrSlabs {
+		c.FreeNurserySlab(sl.chunk, sl.chunks)
+	}
+	for _, sl := range s.bumpPinnedNoPtrSlabs {
+		c.FreeNurserySlab(sl.chunk, sl.chunks)
+	}
+	s.bumpSlabs = nil
+	s.bumpNoPtrSlabs = nil
+	s.bumpPinnedPtrSlabs = nil
+	s.bumpPinnedNoPtrSlabs = nil
+	s.bumpFloor = 0
+	s.bumpNoPtrFloor = 0
+	decommitted := make(map[*cage.BlockHeader]struct{}, len(s.tenuredBlocks)+len(s.warmPool)+len(s.quarantineEmpty)+len(s.quarantineEvac))
 	decommitOnce := func(b *cage.BlockHeader) {
 		if b == nil {
 			return
@@ -249,6 +285,9 @@ func (s *Store) closeInternal() {
 	for _, b := range s.quarantineEmpty {
 		decommitOnce(b)
 	}
+	for _, b := range s.quarantineEvac {
+		decommitOnce(b)
+	}
 	for _, l := range s.losList {
 		c.FreeLOS(l)
 	}
@@ -261,11 +300,91 @@ func (s *Store) closeInternal() {
 	s.warmPool = nil
 	s.warmPoolLen.Store(0)
 	s.quarantineEmpty = nil
+	s.quarantineEvac = nil
 	s.losList = nil
 }
 
 // Mode returns the Store's configured CollectorMode.
 func (s *Store) Mode() CollectorMode { return s.cfg.Mode }
+
+// SetPretenureAlloc toggles instantiation-time pretenured allocation (Section 3.6)
+// so constant-expression globals, tables, and passive segments allocate directly
+// into tenured space instead of dirtying the nursery.
+func (s *Store) SetPretenureAlloc(enabled bool) { s.pretenureAlloc = enabled }
+
+// PretenureAlloc reports whether instantiation-time pretenuring is active.
+func (s *Store) PretenureAlloc() bool { return s.pretenureAlloc }
+
+// CheckpointBumpInit pins any objects allocated during module instantiation
+// (such as a (start) function that initializes module globals) as permanent
+// bump-arena storage so subsequent clean invocations rewind to the post-init
+// high-water mark in O(1) without leaking cold pages.
+func (s *Store) CheckpointBumpInit() {
+	if s.cfg.Mode != ModeBumpOnly {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.canFastResetEpochLocked() {
+		if s.nurserySlabChunks > 0 || s.nurseryNoPtrSlabChunks > 0 {
+			s.resetBumpLocked()
+		}
+		return
+	}
+	if s.RootTable.NurseryRootCount != 0 {
+		return
+	}
+	c := s.Engine.Cage
+	if len(s.bumpSlabs) > 0 {
+		for _, sl := range s.bumpSlabs {
+			start := c.ChunkAddr(sl.chunk)
+			sl.pinnedStart = start
+			sl.pinnedEnd = start + uintptr(sl.chunks)*cage.ChunkSize
+			s.bumpPinnedPtrSlabs = append(s.bumpPinnedPtrSlabs, sl)
+		}
+		s.bumpSlabs = s.bumpSlabs[:0]
+	}
+	if len(s.bumpNoPtrSlabs) > 0 {
+		s.bumpPinnedNoPtrSlabs = append(s.bumpPinnedNoPtrSlabs, s.bumpNoPtrSlabs...)
+		s.bumpNoPtrSlabs = s.bumpNoPtrSlabs[:0]
+	}
+	if s.nurserySlabChunks > 0 && s.Ctx.AllocPtr > s.bumpFloor {
+		// Align bumpFloor up to a 512-byte card boundary so pinned objects
+		// (< bumpFloor) never share a card with future ephemeral allocations.
+		rounded := (s.Ctx.AllocPtr + cage.CardSize - 1) &^ (cage.CardSize - 1)
+		if rounded > s.nurserySlabEnd {
+			rounded = s.nurserySlabEnd
+		}
+		s.bumpFloor = rounded
+		s.Ctx.AllocPtr = rounded
+	}
+	if s.nurseryNoPtrSlabChunks > 0 && s.Ctx.NoPtrAllocPtr > s.bumpNoPtrFloor {
+		s.bumpNoPtrFloor = s.Ctx.NoPtrAllocPtr
+	}
+	hasPinnedPtr := len(s.bumpPinnedPtrSlabs) > 0 || (s.nurserySlabChunks > 0 && s.bumpFloor > s.nurserySlabStart)
+	if hasPinnedPtr {
+		s.setBarrierHasTenured()
+		for i := range s.bumpPinnedPtrSlabs {
+			sl := &s.bumpPinnedPtrSlabs[i]
+			sl.pinnedStart = c.ChunkAddr(sl.chunk)
+			sl.pinnedEnd = sl.pinnedStart + uintptr(sl.chunks)*cage.ChunkSize
+			clear(c.RangeCards(sl.pinnedStart, sl.pinnedEnd))
+		}
+		if s.nurserySlabChunks > 0 && s.bumpFloor > s.nurserySlabStart {
+			clear(c.RangeCards(s.nurserySlabStart, s.bumpFloor))
+		}
+	}
+	for _, los := range s.losList {
+		if los.PointerFree == 0 {
+			clear(c.ExtentCards(los.ChunkIdx, los.NumChunks))
+		}
+	}
+	for _, blk := range s.tenuredBlocks {
+		clear(c.ChunkCards(blk.ChunkIdx))
+	}
+	s.Ctx.DirtyGlobals = 0
+	s.verifyIfEnabled("after CheckpointBumpInit")
+}
 
 // Stats returns a snapshot of Store statistics.
 func (s *Store) TenuredLiveBytes() uint64 { return s.tenuredLiveBytes }
@@ -276,16 +395,16 @@ func (s *Store) TenuredLiveBytes() uint64 { return s.tenuredLiveBytes }
 func (s *Store) EnterNative() {
 	if s.cfg.Mode != ModeDredge {
 		s.state = StateRunning
+		s.nativeHeld.Store(true)
 		return
 	}
 	if !s.workerScheduled.Load() && s.warmPoolLen.Load() <= int32(s.cfg.WarmFloorBlocks) && !s.nurseryAdapted.Load() {
 		s.state = StateRunning
-		s.nativeHeld = true
 		s.nativeFastUnlocked = true
+		s.nativeHeld.Store(true)
 		return
 	}
 	s.EnterRunning()
-	s.nativeHeld = true
 	s.nativeFastUnlocked = false
 }
 
@@ -294,6 +413,7 @@ func (s *Store) EnterNative() {
 func (s *Store) ensureNativeMuLocked() {
 	if s.nativeFastUnlocked {
 		s.mu.Lock()
+		s.muHeldByMutator = true
 		s.nativeFastUnlocked = false
 	}
 }
@@ -301,12 +421,13 @@ func (s *Store) ensureNativeMuLocked() {
 // LeaveNative releases Store.mu after a native Wasm invocation exits.
 func (s *Store) LeaveNative() {
 	if s.cfg.Mode != ModeDredge {
+		s.nativeHeld.Store(false)
 		s.state = StateIdle
 		return
 	}
-	s.nativeHeld = false
 	if s.nativeFastUnlocked {
 		s.nativeFastUnlocked = false
+		s.nativeHeld.Store(false)
 		s.state = StateIdle
 		return
 	}
@@ -319,6 +440,25 @@ func (s *Store) LeaveNative() {
 // or host root references the nursery (verified by canFastResetEpochLocked,
 // Section 5.2), it performs an O(1) nursery reset before releasing the lock.
 func (s *Store) LeaveNativeCleanBoundary() {
+	if s.cfg.Mode == ModeBumpOnly {
+		if (s.nurserySlabChunks > 0 || s.nurseryNoPtrSlabChunks > 0) && s.canFastResetEpochLocked() {
+			s.Stats.EpochResetsFast++
+			if len(s.bumpSlabs) == 0 && len(s.bumpNoPtrSlabs) == 0 {
+				if s.nurserySlabChunks > 0 {
+					s.Ctx.AllocPtr = s.bumpFloor
+				}
+				if s.nurseryNoPtrSlabChunks > 0 {
+					s.Ctx.NoPtrAllocPtr = s.bumpNoPtrFloor
+				}
+			} else {
+				s.resetBumpLocked()
+			}
+			s.verifyIfEnabled("after LeaveNativeCleanBoundary")
+		}
+		s.nativeHeld.Store(false)
+		s.state = StateIdle
+		return
+	}
 	if (s.cfg.Mode == ModeSluice || s.cfg.Mode == ModeDredge) && !s.cycleActive {
 		hasNursery := len(s.nurseryBlocks) > 0 || len(s.nurseryNoPtrBlocks) > 0 || s.nurserySlabChunks > 0 || s.nurseryNoPtrSlabChunks > 0
 		if hasNursery && s.canFastResetEpochLocked() {
@@ -341,6 +481,28 @@ func (s *Store) LeaveNativeCleanBoundary() {
 					s.Ctx.NoPtrAllocPtr = cage.BlockPayloadStart(s.curNurseryNoPtr)
 				}
 			} else {
+				// If a single request spilled across multiple nursery blocks,
+				// promote directly to a contiguous nursery slab sized to fit so
+				// subsequent requests take the O(1) in-place rewind with zero
+				// allocNurserySlow / warmPool churn.
+				if s.nurserySlabChunks == 0 && len(s.nurseryBlocks) > 1 {
+					target := uint32(min(maxNurserySlabChunks, max(2, len(s.nurseryBlocks))))
+					if start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, target); err == nil {
+						s.nurserySlabStart = start
+						s.nurserySlabEnd = end
+						s.nurserySlabChunk = chunk
+						s.nurserySlabChunks = target
+					}
+				}
+				if s.nurseryNoPtrSlabChunks == 0 && len(s.nurseryNoPtrBlocks) > 1 {
+					target := uint32(min(maxNurserySlabChunks, max(2, len(s.nurseryNoPtrBlocks))))
+					if start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, target); err == nil {
+						s.nurseryNoPtrSlabStart = start
+						s.nurseryNoPtrSlabEnd = end
+						s.nurseryNoPtrSlabChunk = chunk
+						s.nurseryNoPtrSlabChunks = target
+					}
+				}
 				s.resetNurseryLocked()
 			}
 			s.verifyIfEnabled("after LeaveNativeCleanBoundary")
@@ -349,9 +511,12 @@ func (s *Store) LeaveNativeCleanBoundary() {
 	s.LeaveNative()
 }
 
-// IsNativeHeld reports whether the current mutator invocation already holds
-// Store.mu via EnterNative.
-func (s *Store) IsNativeHeld() bool { return s.nativeHeld }
+// IsNativeHeld reports whether the current mutator already owns the Store
+// execution lock (via EnterNative, EnterRunning, or lock-free ModeDredge fast
+// entry). Returns false while Parked in a host callback.
+func (s *Store) IsNativeHeld() bool {
+	return s.nativeHeld.Load()
+}
 
 // EnterRunning acquires Store.mu and transitions the Store into StateRunning.
 func (s *Store) EnterRunning() {
@@ -359,11 +524,15 @@ func (s *Store) EnterRunning() {
 	for s.handshakeActive {
 		s.handshakeCond.Wait()
 	}
+	s.muHeldByMutator = true
 	s.state = StateRunning
+	s.nativeHeld.Store(true)
 }
 
 // LeaveRunning transitions the Store back to StateIdle and releases Store.mu.
 func (s *Store) LeaveRunning() {
+	s.nativeHeld.Store(false)
+	s.muHeldByMutator = false
 	s.state = StateIdle
 	s.mu.Unlock()
 }
@@ -373,17 +542,33 @@ func (s *Store) LeaveRunning() {
 // blocked inside a Go host import (Section 3.7).
 func (s *Store) ParkForHostCall() {
 	s.state = StateParked
+	s.nativeHeld.Store(false)
+	if s.cfg.Mode != ModeDredge {
+		return
+	}
+	if s.nativeFastUnlocked {
+		s.nativeFastUnlocked = false
+		return
+	}
+	s.muHeldByMutator = false
 	s.mu.Unlock()
 }
 
 // UnparkFromHostCall re-acquires Store.mu after a Go host import returns,
 // waits if a handshake is in progress, and transitions back to StateRunning.
 func (s *Store) UnparkFromHostCall() {
+	if s.cfg.Mode != ModeDredge {
+		s.state = StateRunning
+		s.nativeHeld.Store(true)
+		return
+	}
 	s.mu.Lock()
 	for s.handshakeActive {
 		s.handshakeCond.Wait()
 	}
+	s.muHeldByMutator = true
 	s.state = StateRunning
+	s.nativeHeld.Store(true)
 }
 
 // CheckSafepoint is called by the mutator when MutatorCtx.Poll != 0.
@@ -450,14 +635,48 @@ func (s *Store) RegisterSegmentRoot(slot *types.WasmRef) {
 	s.segmentRoots = append(s.segmentRoots, slot)
 }
 
-// RegisterRootSource adds a dynamic root walker (e.g., active Wasm stack).
+// RegisterRootSource adds a dynamic root walker (e.g., active Wasm stack)
+// using copy-on-write publication so concurrent VisitRoots never races.
 func (s *Store) RegisterRootSource(src RootSource) {
-	s.extraRoots = append(s.extraRoots, src)
+	s.extraRootsMu.Lock()
+	var next []RootSource
+	if cur := s.extraRoots.Load(); cur != nil {
+		next = make([]RootSource, len(*cur)+1)
+		copy(next, *cur)
+		next[len(*cur)] = src
+	} else {
+		next = []RootSource{src}
+	}
+	s.extraRoots.Store(&next)
+	s.extraRootsMu.Unlock()
 }
 
 // ClearRootSources removes all dynamic root sources.
 func (s *Store) ClearRootSources() {
-	s.extraRoots = s.extraRoots[:0]
+	s.extraRootsMu.Lock()
+	s.extraRoots.Store(nil)
+	s.extraRootsMu.Unlock()
+}
+
+// SetPendingResultRoots installs raw WasmRef return values onto Store.VisitRoots
+// before releasing Store.mu so concurrent DREDGE cycles mark and relocate them
+// until the host boundary translates them into permanent GCRef tokens.
+func (s *Store) SetPendingResultRoots(refs []types.WasmRef) {
+	s.pendingResultRoots = append(s.pendingResultRoots[:0], refs...)
+}
+
+// GetPendingResultRoot returns the current (possibly GC-relocated) pending result ref,
+// and false if no pending result root was captured at index i.
+func (s *Store) GetPendingResultRoot(i int) (types.WasmRef, bool) {
+	if i < 0 || i >= len(s.pendingResultRoots) {
+		return types.NullRef, false
+	}
+	return s.pendingResultRoots[i], true
+}
+
+// ClearPendingResultRoots drops the temporary pending result roots after egress translation.
+func (s *Store) ClearPendingResultRoots() {
+	s.pendingResultRoots = s.pendingResultRoots[:0]
 }
 
 // VisitRoots is the SINGLE canonical root iterator (Invariant 7) covering
@@ -465,15 +684,20 @@ func (s *Store) ClearRootSources() {
 // reference element segments. If includeImmutableSegments is false (Minor GC),
 // pretenured immutable segments are skipped for young refs (Section 5.1).
 func (s *Store) VisitRoots(includeImmutableSegments bool, fn func(slot *types.WasmRef)) {
-	for _, src := range s.extraRoots {
-		if src != nil {
-			src(fn)
+	if p := s.extraRoots.Load(); p != nil {
+		for _, src := range *p {
+			if src != nil {
+				src(fn)
+			}
 		}
 	}
 	for _, g := range s.globalRoots {
 		if g != nil {
 			fn(g)
 		}
+	}
+	for i := range s.pendingResultRoots {
+		fn(&s.pendingResultRoots[i])
 	}
 	s.RootTable.Visit(fn)
 	for _, t := range s.tableRoots {
@@ -520,10 +744,22 @@ func (s *Store) NewExternVal(val any) types.WasmRef {
 
 // GetExternVal retrieves the Go value for an ExternVal WasmRef.
 func (s *Store) GetExternVal(ref types.WasmRef) (any, bool) {
-	if s.externTab == nil {
+	et := s.externTab.Load()
+	if et == nil {
 		return nil, false
 	}
-	return s.externTab.Get(ref)
+	return et.Get(ref)
+}
+
+// TouchExternVal marks an existing ExternValTable handle if SATB marking is
+// active (required whenever deduplicating or re-issuing a live handle during a
+// major cycle).
+func (s *Store) TouchExternVal(ref types.WasmRef) {
+	if s.Ctx.MarkActive != 0 {
+		if et := s.externTab.Load(); et != nil {
+			et.Mark(ref)
+		}
+	}
 }
 
 // --- SATB Helpers ---
@@ -590,6 +826,9 @@ func (s *Store) MarkRangeCards(startAddr, endAddr uintptr) {
 	}
 }
 
+// CycleActive reports whether a major GC cycle is currently active.
+func (s *Store) CycleActive() bool { return s.cycleActive }
+
 // WriteRefSlot performs the full write barrier (SATB oldVal + store + dual-bit
 // card mark) for any heap slot write (struct.set, array.set, table.set, host API).
 func (s *Store) WriteRefSlot(slotAddr uintptr, newVal types.WasmRef) {
@@ -598,7 +837,9 @@ func (s *Store) WriteRefSlot(slotAddr uintptr, newVal types.WasmRef) {
 		s.LogSATB(*slot)
 	}
 	*slot = newVal
-	s.MarkSlotCard(slotAddr)
+	if s.Ctx.BarrierFlags != 0 && (!s.pretenureAlloc || s.cycleActive || s.IsNurseryRef(newVal)) {
+		s.MarkSlotCard(slotAddr)
+	}
 }
 
 // WriteGlobalRef performs the global.set barrier (SATB oldVal + store + DirtyGlobals=1).
@@ -612,7 +853,37 @@ func (s *Store) WriteGlobalRef(globalSlot *types.WasmRef, newVal types.WasmRef) 
 
 // --- Warm Pool & Decay ---
 
+func (s *Store) setBarrierHasTenured() {
+	if atomic.LoadUint32(&s.Ctx.BarrierFlags)&1 != 0 {
+		return
+	}
+	for {
+		old := atomic.LoadUint32(&s.Ctx.BarrierFlags)
+		if old&1 != 0 || atomic.CompareAndSwapUint32(&s.Ctx.BarrierFlags, old, old|1) {
+			return
+		}
+	}
+}
+
+func (s *Store) setBarrierMarkActive(active bool) {
+	for {
+		old := atomic.LoadUint32(&s.Ctx.BarrierFlags)
+		var next uint32
+		if active {
+			next = old | 2
+		} else {
+			next = old &^ 2
+		}
+		if old == next || atomic.CompareAndSwapUint32(&s.Ctx.BarrierFlags, old, next) {
+			return
+		}
+	}
+}
+
 func (s *Store) allocBlockFromWarmOrCage(allocCycle uint64, kind cage.ChunkKind) (*cage.BlockHeader, error) {
+	if kind == cage.ChunkTenured {
+		s.setBarrierHasTenured()
+	}
 	if n := len(s.warmPool); n > 0 {
 		hdr := s.warmPool[n-1]
 		s.warmPool = s.warmPool[:n-1]
@@ -733,14 +1004,43 @@ func (s *Store) AllocStruct(typeID types.TypeID) (types.WasmRef, error) {
 	return s.allocObject(desc, desc.Size, 0, false)
 }
 
+// AllocStructRaw allocates a struct (or exception package) of typeID without
+// zeroing its field payload (only the 4-byte header is initialized). Callers
+// must initialize every field before any GC.
+func (s *Store) AllocStructRaw(typeID types.TypeID) (types.WasmRef, error) {
+	desc := s.Engine.Registry.Lookup(typeID)
+	if desc == nil {
+		return types.NullRef, cage.ErrInvalidSize
+	}
+	return s.allocObjectRaw(desc, desc.Size, 0, false, false)
+}
+
 // AllocArray allocates a zero-initialized array of typeID with length elements.
 func (s *Store) AllocArray(typeID types.TypeID, length uint32) (types.WasmRef, error) {
 	desc := s.Engine.Registry.Lookup(typeID)
 	if desc == nil || !desc.IsArray() {
 		return types.NullRef, cage.ErrInvalidSize
 	}
-	size := desc.ObjectSize(length)
+	size, ok := desc.ObjectSizeChecked(length)
+	if !ok {
+		return types.NullRef, cage.ErrInvalidSize
+	}
 	return s.allocObject(desc, size, length, false)
+}
+
+// AllocArrayRaw allocates an array of typeID with length elements without
+// zeroing the element payload (header, length, and trailing alignment padding
+// are initialized). Callers must overwrite all length elements before any GC.
+func (s *Store) AllocArrayRaw(typeID types.TypeID, length uint32) (types.WasmRef, error) {
+	desc := s.Engine.Registry.Lookup(typeID)
+	if desc == nil || !desc.IsArray() {
+		return types.NullRef, cage.ErrInvalidSize
+	}
+	size, ok := desc.ObjectSizeChecked(length)
+	if !ok {
+		return types.NullRef, cage.ErrInvalidSize
+	}
+	return s.allocObjectRaw(desc, size, length, false, false)
 }
 
 // AllocPretenuredArray allocates a pretenured array directly into tenured space
@@ -751,7 +1051,10 @@ func (s *Store) AllocPretenuredArray(typeID types.TypeID, length uint32) (types.
 	if desc == nil || !desc.IsArray() {
 		return types.NullRef, cage.ErrInvalidSize
 	}
-	size := desc.ObjectSize(length)
+	size, ok := desc.ObjectSizeChecked(length)
+	if !ok {
+		return types.NullRef, cage.ErrInvalidSize
+	}
 	return s.allocObject(desc, size, length, true)
 }
 
@@ -765,7 +1068,26 @@ func (s *Store) AllocPretenuredStruct(typeID types.TypeID) (types.WasmRef, error
 	return s.allocObject(desc, desc.Size, 0, true)
 }
 
+type bumpSlab struct {
+	chunk       uint32
+	chunks      uint32
+	pinnedStart uintptr // pinned card range start (bumpPinnedPtrSlabs only)
+	pinnedEnd   uintptr // pinned card range end (bumpPinnedPtrSlabs only)
+}
+
+const (
+	maxBumpSlabChunks  = 256     // 8 MiB max single contiguous bump slab
+	maxBumpInlineBytes = 4 << 20 // 4 MiB max bump-inline object in ModeBumpOnly
+)
+
 func (s *Store) allocObject(desc *types.TypeDesc, size, arrayLen uint32, pretenured bool) (types.WasmRef, error) {
+	return s.allocObjectRaw(desc, size, arrayLen, pretenured, true)
+}
+
+func (s *Store) allocObjectRaw(desc *types.TypeDesc, size, arrayLen uint32, pretenured, zeroPayload bool) (types.WasmRef, error) {
+	if s.pretenureAlloc {
+		pretenured = true
+	}
 	ptrFree := desc.IsPointerFree()
 	size = types.Align8(size)
 
@@ -775,7 +1097,9 @@ func (s *Store) allocObject(desc *types.TypeDesc, size, arrayLen uint32, pretenu
 	}
 
 	// Large Object Space (> 8192 B): direct allocation in 32 KiB-aligned LOS extent.
-	if size > cage.MaxSmallObject {
+	// ModeBumpOnly allocates non-pretenured objects up to 4 MiB directly from its
+	// contiguous bump slab to avoid LOS mprotect/header/barrier overhead.
+	if size > cage.MaxSmallObject && (pretenured || s.cfg.Mode != ModeBumpOnly || size > maxBumpInlineBytes) {
 		return s.allocLOSObject(desc, size, arrayLen)
 	}
 
@@ -784,7 +1108,7 @@ func (s *Store) allocObject(desc *types.TypeDesc, size, arrayLen uint32, pretenu
 		return s.allocTenuredSmall(desc, size, arrayLen)
 	}
 
-	// Fast bump in nursery.
+	// Fast bump in nursery / bump arena.
 	var addr uintptr
 	if ptrFree {
 		lim := atomic.LoadUintptr(&s.Ctx.NoPtrLimit)
@@ -802,15 +1126,158 @@ func (s *Store) allocObject(desc *types.TypeDesc, size, arrayLen uint32, pretenu
 
 	if addr == 0 {
 		var err error
-		addr, err = s.allocNurserySlow(size, ptrFree)
+		if s.cfg.Mode == ModeBumpOnly {
+			addr, err = s.allocBumpSlow(size, ptrFree)
+		} else {
+			addr, err = s.allocNurserySlow(size, ptrFree)
+		}
 		if err != nil {
 			return types.NullRef, err
 		}
 	}
 
-	s.initObjectAt(addr, desc, size, arrayLen, false, true)
+	if zeroPayload {
+		s.initObjectAt(addr, desc, size, arrayLen, false, true)
+	} else {
+		*(*uint32)(cage.Ptr(addr)) = desc.HeaderWord
+		if desc.IsArray() {
+			*(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset)) = arrayLen
+			payloadEnd := types.ArrayPayloadOffset + uintptr(arrayLen)*uintptr(desc.ElemSize)
+			for p := payloadEnd; p < uintptr(size); p++ {
+				*(*byte)(cage.Ptr(addr + p)) = 0
+			}
+		}
+	}
 	s.Stats.BytesAllocated += uint64(size)
 	return s.Engine.Cage.AddrToRef(addr), nil
+}
+
+// allocBumpSlow grows ModeBumpOnly's contiguous bump arena geometrically
+// (64 KiB -> 128 KiB -> ... -> 8 MiB) without per-block metadata headers or GC.
+func (s *Store) allocBumpSlow(size uint32, ptrFree bool) (uintptr, error) {
+	need := uint32((uint64(size) + cage.ChunkSize - 1) >> cage.ChunkShift)
+	if need == 0 {
+		need = 1
+	}
+	var curChunks uint32
+	if ptrFree {
+		curChunks = s.nurseryNoPtrSlabChunks
+	} else {
+		curChunks = s.nurserySlabChunks
+	}
+	var n uint32
+	if curChunks == 0 {
+		n = 2 // 64 KiB initial demand-paged bump slab
+		if s.cfg.nurseryExplicit && s.cfg.NurseryBlocks > 0 {
+			n = uint32(min(maxBumpSlabChunks, s.cfg.NurseryBlocks))
+		}
+	} else {
+		n = min(uint32(maxBumpSlabChunks), curChunks*2)
+	}
+	if n < need {
+		n = need
+	}
+	start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, n)
+	if err != nil {
+		return 0, err
+	}
+	if curChunks > 0 {
+		if ptrFree {
+			if s.bumpNoPtrFloor > s.nurseryNoPtrSlabStart {
+				s.bumpPinnedNoPtrSlabs = append(s.bumpPinnedNoPtrSlabs, bumpSlab{chunk: s.nurseryNoPtrSlabChunk, chunks: curChunks})
+			} else {
+				s.bumpNoPtrSlabs = append(s.bumpNoPtrSlabs, bumpSlab{chunk: s.nurseryNoPtrSlabChunk, chunks: curChunks})
+			}
+		} else {
+			if s.bumpFloor > s.nurserySlabStart {
+				s.bumpPinnedPtrSlabs = append(s.bumpPinnedPtrSlabs, bumpSlab{
+					chunk:       s.nurserySlabChunk,
+					chunks:      curChunks,
+					pinnedStart: s.nurserySlabStart,
+					pinnedEnd:   s.bumpFloor,
+				})
+			} else {
+				s.bumpSlabs = append(s.bumpSlabs, bumpSlab{chunk: s.nurserySlabChunk, chunks: curChunks})
+			}
+		}
+	}
+	if ptrFree {
+		s.nurseryNoPtrSlabStart = start
+		s.nurseryNoPtrSlabEnd = end
+		s.nurseryNoPtrSlabChunk = chunk
+		s.nurseryNoPtrSlabChunks = n
+		s.bumpNoPtrFloor = start
+		s.Ctx.NoPtrAllocPtr = start + uintptr(size)
+		atomic.StoreUintptr(&s.Ctx.NoPtrLimit, end)
+	} else {
+		s.nurserySlabStart = start
+		s.nurserySlabEnd = end
+		s.nurserySlabChunk = chunk
+		s.nurserySlabChunks = n
+		s.bumpFloor = start
+		s.Ctx.AllocPtr = start + uintptr(size)
+		atomic.StoreUintptr(&s.Ctx.AllocLimit, end)
+	}
+	return start, nil
+}
+
+// resetBumpLocked rewinds ModeBumpOnly's bump arena at a clean request boundary.
+// If the prior request spilled into overflow slabs, it consolidates into one
+// warm contiguous slab (up to 8 MiB) so subsequent requests run with zero traps.
+func (s *Store) resetBumpLocked() {
+	c := s.Engine.Cage
+	if s.nurserySlabChunks > 0 {
+		if len(s.bumpSlabs) > 0 {
+			total := s.nurserySlabChunks
+			for _, sl := range s.bumpSlabs {
+				total += sl.chunks
+			}
+			target := min(uint32(maxBumpSlabChunks), total)
+			oldChunk, oldChunks := s.nurserySlabChunk, s.nurserySlabChunks
+			if target > oldChunks && s.bumpFloor == s.nurserySlabStart {
+				if start, end, chunk, err := c.AllocNurserySlab(s.currentCycle, target); err == nil {
+					c.FreeNurserySlab(oldChunk, oldChunks)
+					s.nurserySlabStart = start
+					s.nurserySlabEnd = end
+					s.nurserySlabChunk = chunk
+					s.nurserySlabChunks = target
+					s.bumpFloor = start
+				}
+			}
+			for _, sl := range s.bumpSlabs {
+				c.FreeNurserySlab(sl.chunk, sl.chunks)
+			}
+			s.bumpSlabs = s.bumpSlabs[:0]
+		}
+		s.Ctx.AllocPtr = s.bumpFloor
+		atomic.StoreUintptr(&s.Ctx.AllocLimit, s.nurserySlabEnd)
+	}
+	if s.nurseryNoPtrSlabChunks > 0 {
+		if len(s.bumpNoPtrSlabs) > 0 {
+			total := s.nurseryNoPtrSlabChunks
+			for _, sl := range s.bumpNoPtrSlabs {
+				total += sl.chunks
+			}
+			target := min(uint32(maxBumpSlabChunks), total)
+			oldChunk, oldChunks := s.nurseryNoPtrSlabChunk, s.nurseryNoPtrSlabChunks
+			if target > oldChunks && s.bumpNoPtrFloor == s.nurseryNoPtrSlabStart {
+				if start, end, chunk, err := c.AllocNurserySlab(s.currentCycle, target); err == nil {
+					c.FreeNurserySlab(oldChunk, oldChunks)
+					s.nurseryNoPtrSlabStart = start
+					s.nurseryNoPtrSlabEnd = end
+					s.nurseryNoPtrSlabChunk = chunk
+					s.nurseryNoPtrSlabChunks = target
+					s.bumpNoPtrFloor = start
+				}
+			}
+			for _, sl := range s.bumpNoPtrSlabs {
+				c.FreeNurserySlab(sl.chunk, sl.chunks)
+			}
+			s.bumpNoPtrSlabs = s.bumpNoPtrSlabs[:0]
+		}
+		s.Ctx.NoPtrAllocPtr = s.bumpNoPtrFloor
+		atomic.StoreUintptr(&s.Ctx.NoPtrLimit, s.nurseryNoPtrSlabEnd)
+	}
 }
 
 func (s *Store) initObjectAt(addr uintptr, desc *types.TypeDesc, size, arrayLen uint32, isLOS, isNursery bool) {
@@ -873,6 +1340,9 @@ func (s *Store) allocNurserySlow(size uint32, ptrFree bool) (uintptr, error) {
 		} else {
 			s.maybeStartMajorCycle(false)
 		}
+		if atomic.LoadUint32(&s.Ctx.Poll) != 0 {
+			s.CheckSafepoint()
+		}
 		// Fast path: resetNurseryLocked retained the contiguous slab (or 1 empty block).
 		if ptrFree {
 			lim := atomic.LoadUintptr(&s.Ctx.NoPtrLimit)
@@ -888,6 +1358,13 @@ func (s *Store) allocNurserySlow(size uint32, ptrFree bool) (uintptr, error) {
 				s.Ctx.AllocPtr = addr + uintptr(size)
 				return addr, nil
 			}
+		}
+	}
+	storeNurseryLimit := func(dst *uintptr, end uintptr) {
+		if atomic.LoadUint32(&s.Ctx.Poll) != 0 {
+			atomic.StoreUintptr(dst, 0)
+		} else {
+			atomic.StoreUintptr(dst, end)
 		}
 	}
 	// Claim an initial 2-chunk (64 KiB) contiguous nursery slab for the first
@@ -912,7 +1389,7 @@ func (s *Store) allocNurserySlow(size uint32, ptrFree bool) (uintptr, error) {
 				s.nurseryNoPtrSlabChunks = n
 				s.curNurseryNoPtr = nil
 				s.Ctx.NoPtrAllocPtr = start + uintptr(size)
-				atomic.StoreUintptr(&s.Ctx.NoPtrLimit, end)
+				storeNurseryLimit(&s.Ctx.NoPtrLimit, end)
 				return start, nil
 			}
 			maxSlab := uint32(min(maxNurserySlabChunks, s.cfg.NurseryBlocks))
@@ -935,7 +1412,7 @@ func (s *Store) allocNurserySlow(size uint32, ptrFree bool) (uintptr, error) {
 				s.nurserySlabChunks = n
 				s.curNursery = nil
 				s.Ctx.AllocPtr = start + uintptr(size)
-				atomic.StoreUintptr(&s.Ctx.AllocLimit, end)
+				storeNurseryLimit(&s.Ctx.AllocLimit, end)
 				return start, nil
 			}
 			maxSlab := uint32(min(maxNurserySlabChunks, s.cfg.NurseryBlocks))
@@ -954,12 +1431,12 @@ func (s *Store) allocNurserySlow(size uint32, ptrFree bool) (uintptr, error) {
 		s.nurseryNoPtrBlocks = append(s.nurseryNoPtrBlocks, blk)
 		s.curNurseryNoPtr = blk
 		s.Ctx.NoPtrAllocPtr = start + uintptr(size)
-		atomic.StoreUintptr(&s.Ctx.NoPtrLimit, end)
+		storeNurseryLimit(&s.Ctx.NoPtrLimit, end)
 	} else {
 		s.nurseryBlocks = append(s.nurseryBlocks, blk)
 		s.curNursery = blk
 		s.Ctx.AllocPtr = start + uintptr(size)
-		atomic.StoreUintptr(&s.Ctx.AllocLimit, end)
+		storeNurseryLimit(&s.Ctx.AllocLimit, end)
 	}
 	return start, nil
 }
@@ -997,8 +1474,16 @@ func (s *Store) allocLOSObject(desc *types.TypeDesc, size, arrayLen uint32) (typ
 		return types.NullRef, err
 	}
 	s.losList = append(s.losList, hdr)
+	if !desc.IsPointerFree() {
+		s.setBarrierHasTenured()
+	}
 	addr := cage.LOSObjectAddr(hdr)
-	s.initObjectAt(addr, desc, size, arrayLen, true, false)
+	// Cage.AllocLOS already zeroed [hdr, hdr+LOSObjectOffset+size); write
+	// the immutable 4-byte header (and array length) directly without re-zeroing.
+	*(*uint32)(cage.Ptr(addr)) = desc.HeaderWord
+	if desc.IsArray() {
+		*(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset)) = arrayLen
+	}
 	s.tenuredLiveBytes += uint64(size)
 	s.Stats.BytesAllocated += uint64(size)
 	return s.Engine.Cage.AddrToRef(addr), nil
@@ -1085,7 +1570,9 @@ func (s *Store) ArrayFillRef(dstRef types.WasmRef, dstOff uint32, val types.Wasm
 	for i := range slots {
 		slots[i] = val
 	}
-	s.MarkRangeCards(base, base+uintptr(count)*4)
+	if s.Ctx.BarrierFlags != 0 {
+		s.MarkRangeCards(base, base+uintptr(count)*4)
+	}
 	return nil
 }
 
@@ -1116,7 +1603,9 @@ func (s *Store) ArrayCopyRef(dstRef types.WasmRef, dstOff uint32, srcRef types.W
 		}
 	}
 	copy(dstSlots, srcSlots)
-	s.MarkRangeCards(dstBase, dstBase+uintptr(count)*4)
+	if s.Ctx.BarrierFlags != 0 {
+		s.MarkRangeCards(dstBase, dstBase+uintptr(count)*4)
+	}
 	return nil
 }
 
@@ -1141,7 +1630,18 @@ func (s *Store) TableGrowRef(tableSlot *types.WasmRef, typeID types.TypeID, delt
 		return int32(oldLen), nil
 	}
 	newLen := uint32(newLen64)
+	var initHandle roots.RootHandle
+	hasInitRoot := types.IsHeapRef(initVal) || types.IsExternVal(initVal)
+	if hasInitRoot {
+		initHandle = s.PushRoot(initVal)
+	}
 	newRef, err := s.AllocPretenuredArray(typeID, newLen)
+	if hasInitRoot {
+		if updated, ok := s.RootTable.Get(initHandle); ok {
+			initVal = updated
+		}
+		s.PopRoot(initHandle)
+	}
 	if err != nil {
 		return -1, err
 	}

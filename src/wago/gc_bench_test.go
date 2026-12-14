@@ -23,7 +23,7 @@ import (
 	v6gc "github.com/wago-org/wago/internal/gc"
 )
 
-func BenchmarkV6vsLegacyEphemeral(b *testing.B) {
+func BenchmarkCageVsLegacyEphemeral(b *testing.B) {
 	wasmBytes := buildV6TestModule()
 	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences)
 	compiled, err := Compile(cfg, wasmBytes)
@@ -65,7 +65,7 @@ func BenchmarkV6vsLegacyEphemeral(b *testing.B) {
 	}
 }
 
-func BenchmarkV6vsLegacyPersistentList(b *testing.B) {
+func BenchmarkCageVsLegacyPersistentList(b *testing.B) {
 	wasmBytes := buildV6TestModule()
 	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences)
 	compiled, err := Compile(cfg, wasmBytes)
@@ -105,7 +105,7 @@ func BenchmarkV6vsLegacyPersistentList(b *testing.B) {
 	}
 }
 
-func BenchmarkV6ColdStart1000Stores(b *testing.B) {
+func BenchmarkGCColdStart1000Stores(b *testing.B) {
 	eng, err := v6gc.NewEngine(v6gc.Config{Mode: v6gc.ModeSluice})
 	if err != nil {
 		b.Fatal(err)
@@ -291,7 +291,7 @@ func buildV6ArrayModule() []byte {
 	return out
 }
 
-func BenchmarkV6BinaryTrees(b *testing.B) {
+func BenchmarkGCBinaryTrees(b *testing.B) {
 	wasmBytes := buildV6BinaryTreeModule()
 	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences)
 	compiled, err := Compile(cfg, wasmBytes)
@@ -325,7 +325,7 @@ func BenchmarkV6BinaryTrees(b *testing.B) {
 	}
 }
 
-func BenchmarkV6ArraySum(b *testing.B) {
+func BenchmarkGCArraySum(b *testing.B) {
 	wasmBytes := buildV6ArrayModule()
 	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences)
 	compiled, err := Compile(cfg, wasmBytes)
@@ -401,19 +401,19 @@ func benchmarkV6CorpusFile(b *testing.B, file, export string, arg, wantVal uint6
 	}
 }
 
-func BenchmarkV6CorpusBST(b *testing.B) {
+func BenchmarkGCCorpusBST(b *testing.B) {
 	benchmarkV6CorpusFile(b, "splay_tree.wasm", "bench_bst", 256, 8630406)
 }
 
-func BenchmarkV6CorpusClosureMap(b *testing.B) {
+func BenchmarkGCCorpusClosureMap(b *testing.B) {
 	benchmarkV6CorpusFile(b, "closure_map.wasm", "bench_closure_map", 1000, 1502500)
 }
 
-func BenchmarkV6CorpusByteArrayHash(b *testing.B) {
+func BenchmarkGCCorpusByteArrayHash(b *testing.B) {
 	benchmarkV6CorpusFile(b, "byte_array_hash.wasm", "bench_byte_hash", 2048, 918388165)
 }
 
-func BenchmarkV6Compile(b *testing.B) {
+func BenchmarkGCCompile(b *testing.B) {
 	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences)
 	bstBytes, _ := os.ReadFile("../../tests/corpus/wasmgc/bench/splay_tree.wasm")
 	for _, tc := range []struct {
@@ -435,9 +435,10 @@ func BenchmarkV6Compile(b *testing.B) {
 	}
 }
 
-func TestV6CompileAndRSSReport(t *testing.T) {
+func TestGCCompileAndRSSReport(t *testing.T) {
 	if os.Getenv("WAGO_RUN_RSS_REPORT") != "1" {
 		t.Skip("set WAGO_RUN_RSS_REPORT=1 to run compile-time & RSS report")
+		return
 	}
 	readRSSKiB := func() int64 {
 		out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(os.Getpid())).Output()
@@ -709,7 +710,7 @@ func buildV6PersistentRetainedHeapModule() []byte {
 	return mod
 }
 
-func BenchmarkV6PersistentRetainedHeap(b *testing.B) {
+func BenchmarkGCPersistentRetainedHeap(b *testing.B) {
 	wasmBytes := buildV6PersistentRetainedHeapModule()
 	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences)
 	compiled, err := Compile(cfg, wasmBytes)
@@ -751,7 +752,7 @@ func BenchmarkV6PersistentRetainedHeap(b *testing.B) {
 	}
 }
 
-func BenchmarkV6PersistentLargeRetainedHeap(b *testing.B) {
+func BenchmarkGCPersistentLargeRetainedHeap(b *testing.B) {
 	wasmBytes := buildV6PersistentRetainedHeapModule()
 	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences)
 	compiled, err := Compile(cfg, wasmBytes)

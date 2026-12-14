@@ -187,10 +187,17 @@ func compileWithConfigAndInstructions(cfg *RuntimeConfig, wasmBytes []byte, inst
 	}
 	compiled, err := compileWithFrontendFeaturesAndInstructions(cfg, wasmBytes, cfg.frontendFeatures(), instructions)
 	if err == nil && compiled != nil && !compiled.gcV6ABI && compiled.requiredFeatures.IsEnabled(CoreFeatureGC) && len(compiled.v6SourceBytes) == 0 && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) {
-		compiled.v6SourceBytes = append([]byte(nil), wasmBytes...)
+		srcCopy := append([]byte(nil), wasmBytes...)
 		cfgCopy := *cfg
+		box := &v6CompiledVariantBox{}
+		compiled.v6SourceBytes = srcCopy
 		compiled.v6CompileCfg = &cfgCopy
-		compiled.v6VariantBox = &v6CompiledVariantBox{}
+		compiled.v6VariantBox = box
+		if view := compiled.executionView(); view != nil && view != compiled {
+			view.v6SourceBytes = srcCopy
+			view.v6CompileCfg = &cfgCopy
+			view.v6VariantBox = box
+		}
 	}
 	// TinyGo's conservative collector must not reclaim compiler inputs whose
 	// derived slices and pointers remain in use below this public boundary.
@@ -3967,7 +3974,8 @@ func (in *Instance) invokeWithTokenAdmittedBody(export string, args []uint64, co
 	}
 	if exportReferenceInvocationForImage && ic.hasFuncRefParams {
 		if collectorObjectTokensBuilt {
-			defer in.clearGCRefArgumentRoots()
+			argRootScope := in.beginGCRefArgumentRoots()
+			defer in.endGCRefArgumentRoots(argRootScope)
 		}
 		var err error
 		if *argumentOwners, err = railshotBeginPublicFuncrefArguments(in); err != nil {
@@ -3993,6 +4001,19 @@ func (in *Instance) invokeWithTokenAdmittedBody(export string, args []uint64, co
 			return nil, err
 		}
 		defer stopCancel()
+	}
+	if exportReferenceInvocationForImage && ic.hasFuncRefResults && in.gc != nil && in.gc.V6Store() != nil {
+		prevPendingResTypes := in.v6PendingResTypes
+		prevPendingCaptured := in.v6PendingCaptured
+		in.v6PendingResTypes = in.c.Funcs[li].Results
+		in.v6PendingCaptured = false
+		defer func() {
+			if in.v6PendingCaptured {
+				in.clearV6PendingResultRoots()
+			}
+			in.v6PendingResTypes = prevPendingResTypes
+			in.v6PendingCaptured = prevPendingCaptured
+		}()
 	}
 	var executionErr error
 	if syncHostControlForImage && in.syncMode {
@@ -4149,7 +4170,8 @@ func (in *Instance) invokeAttachedLocalContextBody(li int, args []uint64, contex
 	}
 	if referenceSignaturesBuilt && hasReferenceValType(sig.Params) {
 		if collectorObjectTokensBuilt {
-			defer in.clearGCRefArgumentRoots()
+			argRootScope := in.beginGCRefArgumentRoots()
+			defer in.endGCRefArgumentRoots(argRootScope)
 		}
 		var err error
 		if *argumentOwners, err = railshotBeginPublicFuncrefArguments(in); err != nil {
@@ -4181,6 +4203,19 @@ func (in *Instance) invokeAttachedLocalContextBody(li int, args []uint64, contex
 			return nil, err
 		}
 		defer stopCancel()
+	}
+	if referenceSignaturesBuilt && hasReferenceValType(sig.Results) && in.gc != nil && in.gc.V6Store() != nil {
+		prevPendingResTypes := in.v6PendingResTypes
+		prevPendingCaptured := in.v6PendingCaptured
+		in.v6PendingResTypes = sig.Results
+		in.v6PendingCaptured = false
+		defer func() {
+			if in.v6PendingCaptured {
+				in.clearV6PendingResultRoots()
+			}
+			in.v6PendingResTypes = prevPendingResTypes
+			in.v6PendingCaptured = prevPendingCaptured
+		}()
 	}
 	var executionErr error
 	if syncHostControlForImage && in.syncMode {
@@ -4961,7 +4996,7 @@ func (in *Instance) marshalPublicReferenceArgs(subject string, values []uint64, 
 				if conversion == nil {
 					return fmt.Errorf("%s: anyref conversion state is unavailable for argument %d", subject, i)
 				}
-				internal, err := conversion.internalAnyFromPublic(bits)
+				internal, err := in.stageExternConversionAnyArgument(conversion, bits, uint32(slot))
 				if err != nil {
 					return fmt.Errorf("%s: invalid anyref token for argument %d: %w", subject, i, err)
 				}
@@ -4985,6 +5020,11 @@ func (in *Instance) marshalPublicReferenceArgs(subject string, values []uint64, 
 					}
 					if err != nil {
 						return fmt.Errorf("%s: invalid anyref token for argument %d: %w", subject, i, err)
+					}
+					if public := in.existingPublicGCState(); public != nil {
+						public.mu.Lock()
+						public.argumentRoots().setLastArgSlot(uint32(slot))
+						public.mu.Unlock()
 					}
 					bits = uint64(internal)
 				}
@@ -5148,6 +5188,15 @@ func (in *Instance) translatePublicReferenceResultsMode(subject string, values [
 			}
 		}
 		if collectorObjectTokensBuilt && (wasmGCBuilt && typ == ValAnyRef || typ == ValExnRef && in.c.needsOwnedExceptionReferences()) {
+			pendingIdx := -1
+			if in.v6PendingCaptured && len(in.v6PendingResTypes) > 0 {
+				pendingIdx = 0
+				for k := 0; k < i; k++ {
+					if types[k] == ValAnyRef || types[k] == ValExnRef {
+						pendingIdx++
+					}
+				}
+			}
 			required, ok := exactReferenceType(exact, i, typ)
 			if !ok {
 				clear(values)
@@ -5164,7 +5213,7 @@ func (in *Instance) translatePublicReferenceResultsMode(subject string, values [
 					clear(values)
 					return fmt.Errorf("%s: anyref conversion state is unavailable for result %d", subject, i)
 				}
-				public, err := conversion.publicAnyFromInternal(values[slot])
+				public, err := conversion.publicAnyFromPending(in, pendingIdx, values[slot])
 				if err != nil {
 					clear(values)
 					return fmt.Errorf("%s: own non-null anyref result %d: %w", subject, i, err)
@@ -5200,7 +5249,7 @@ func (in *Instance) translatePublicReferenceResultsMode(subject string, values [
 					clear(values)
 					return fmt.Errorf("%s: own non-null anyref result %d: %w", subject, i, err)
 				}
-				token, err := store.issueGCRef(in, ref, required)
+				token, err := store.issuePendingGCRef(in, pendingIdx, ref, required)
 				if err != nil {
 					clear(values)
 					return fmt.Errorf("%s: own non-null anyref result %d: %w", subject, i, err)

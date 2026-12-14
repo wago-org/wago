@@ -160,11 +160,10 @@ func (c Config) Normalize() Config {
 		}
 	}
 	if c.NurseryBlocks <= 0 {
-		if c.Mode == ModeDredge {
-			c.NurseryBlocks = 32 // 1 MiB (demand-paged from 64 KiB): matches V8 young-gen, zero minor-GC stalls on alloc-heavy loops
-		} else {
-			c.NurseryBlocks = 8 // 256 KiB (ultra-low RSS, L1/L2-cache resident)
-		}
+		// 1 MiB demand-paged nursery (starts at 64 KiB; ResetEpoch trims excess
+		// blocks back to the warm pool): matches V8 young-gen and eliminates
+		// minor-GC stalls on allocation-heavy workloads without inflating idle RSS.
+		c.NurseryBlocks = 32
 	}
 	if c.MajorTriggerBytes == 0 {
 		if c.Mode == ModeDredge {
@@ -259,7 +258,7 @@ type MutatorCtx struct {
 	Poll          uint32     // 64: inline poll word (1-load safepoint check)
 	MarkActive    uint32     // 68: 1 while SATB logging is active (written only in safepoints)
 	DirtyGlobals  uint32     // 72: set on global.set of any/extern/exn
-	_             uint32     // 76: alignment padding
+	BarrierFlags  uint32     // 76: bit 0 = HasTenured (any tenured/LOS exists), bit 1 = MarkActive
 	CardTableBase uintptr    // 80: precomputed CageBase - CardTableSize
 	InlineHeaders [16]uint32 // 88: single-instance cached HeaderWords (zeroed if >1 view)
 }
@@ -277,6 +276,7 @@ const (
 	CtxOffPoll           = 64
 	CtxOffMarkActive     = 68
 	CtxOffDirtyGlobals   = 72
+	CtxOffBarrierFlags   = 76
 	CtxOffCardTableBase  = 80
 	CtxOffInlineHeaders  = 88
 	CtxInlineHeaderCount = 16
@@ -296,6 +296,7 @@ var (
 	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.Poll) - CtxOffPoll]struct{}{}
 	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.MarkActive) - CtxOffMarkActive]struct{}{}
 	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.DirtyGlobals) - CtxOffDirtyGlobals]struct{}{}
+	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.BarrierFlags) - CtxOffBarrierFlags]struct{}{}
 	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.CardTableBase) - CtxOffCardTableBase]struct{}{}
 	_ [0]struct{} = [unsafe.Offsetof(MutatorCtx{}.InlineHeaders) - CtxOffInlineHeaders]struct{}{}
 	_ [0]struct{} = [unsafe.Sizeof(MutatorCtx{}) - CtxSize]struct{}{}

@@ -14,10 +14,10 @@ import (
 	"testing"
 )
 
-// TestV6CollectorsEndToEndAndResetEpoch verifies real WasmGC execution on
+// TestGCCollectorsEndToEndAndResetEpoch verifies real WasmGC execution on
 // GCProfileSluice and GCProfileDredge, including struct allocation/mutation,
 // array access, CollectGC(), and opt-in ResetEpoch().
-func TestV6CollectorsEndToEndAndResetEpoch(t *testing.T) {
+func TestGCCollectorsEndToEndAndResetEpoch(t *testing.T) {
 	// WasmGC module:
 	// (type $node (struct (field (mut i32)) (field (mut (ref null $node)))))
 	// (global $head (mut (ref null $node)) (ref.null $node))
@@ -89,7 +89,7 @@ func TestV6CollectorsEndToEndAndResetEpoch(t *testing.T) {
 	}
 }
 
-func TestV6BinaryTreesGCStats(t *testing.T) {
+func TestGCBinaryTreesGCStats(t *testing.T) {
 	wasmBytes := buildV6BinaryTreeModule()
 	cfg := NewRuntimeConfig().WithFeatures(CoreFeatureGC | CoreFeatureReferenceTypes | CoreFeatureTypedFunctionReferences)
 	compiled, err := Compile(cfg, wasmBytes)
@@ -117,7 +117,7 @@ func TestV6BinaryTreesGCStats(t *testing.T) {
 	t.Logf("after CollectGC: %+v", st2)
 }
 
-func TestV6CorpusClosureMapGCStats(t *testing.T) {
+func TestGCCorpusClosureMapGCStats(t *testing.T) {
 	wasmBytes, err := os.ReadFile("../../tests/corpus/wasmgc/bench/closure_map.wasm")
 	if err != nil {
 		t.Skip(err)

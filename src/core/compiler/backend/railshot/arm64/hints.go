@@ -159,6 +159,7 @@ func (s funcHintSidecar) view(h funcHints) funcHintView {
 type immutableTableHint struct {
 	local             bool
 	preparedLocal     bool
+	internalEntries   bool
 	preparedTargets   []uint64
 	typeKey           uint64
 	typed             bool

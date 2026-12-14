@@ -457,7 +457,7 @@ func (in *Instance) dispatchGCArrayHelperLocked(helper uint32, args, results []u
 		}
 		var ref gc.Ref
 		var err error
-		if goruntime.GOARCH == "amd64" {
+		if goruntime.GOARCH == "amd64" || in.gc.V6Store() != nil {
 			ref, err = in.gc.NewArrayDataWithRoots(in.requireGCDomainType(typeID), length, data[:segmentLen], source, frameRoots)
 		} else {
 			ref, err = in.gc.NewArrayDefaultWithRoots(in.requireGCDomainType(typeID), length, frameRoots)
@@ -481,7 +481,11 @@ func (in *Instance) dispatchGCArrayHelperLocked(helper uint32, args, results []u
 		}
 		length := uint32(args[valueSlots])
 		value := in.gcArrayStoredValue(typeID, args[:valueSlots])
-		ref, err := in.gc.NewArrayWithRootScratch(in.requireGCDomainType(typeID), length, value, frameRoots, state.arrayInitializerScratch())
+		var initScratch *gc.ArrayInitializerRootScratch
+		if state != nil {
+			initScratch = state.arrayInitializerScratch()
+		}
+		ref, err := in.gc.NewArrayWithRootScratch(in.requireGCDomainType(typeID), length, value, frameRoots, initScratch)
 		if err != nil {
 			in.gcPanicArrayError(err)
 		}
@@ -803,6 +807,9 @@ func (in *Instance) gcArrayValue(typeID uint32, words []uint64) gc.Value {
 func (in *Instance) gcArrayRefValue(typeID uint32, bits uint64) gc.Value {
 	if int(typeID) >= len(in.c.Types) || in.c.Types[typeID].Kind != CompositeTypeArray || in.c.Types[typeID].Array.Storage.Value.Kind != ValueTypeReference {
 		panic(gcHelperFailuref("gc array type %d has no reference element descriptor", typeID))
+	}
+	if bits>>32 != 0 && in.gc != nil && in.gc.V6Store() != nil {
+		panic(gcHelperFailuref("gc array reference word %#x exceeds 32-bit WasmRef encoding for type %d", bits, typeID))
 	}
 	ref := gc.Ref(uint32(bits))
 	want := in.c.Types[typeID].Array.Storage.Value

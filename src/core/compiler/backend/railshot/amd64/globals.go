@@ -219,6 +219,9 @@ func (f *fn) globalSetIndex(x uint32) error {
 	cell := f.globalCellPtr(x) // cached, pinned (rg excluded)
 	switch {
 	case wasm.EqualValType(gtv, wasm.I64) || gtv.Kind() == wasm.ValRef:
+		if f.gcV6ABI && v6ValTypeNeedsGlobalBarrier(f.m, gtv) {
+			f.emitV6GlobalSetBarrier(cell)
+		}
 		f.a.Store64(cell, 0, rg)
 	case wasm.EqualValType(gtv, wasm.I32):
 		f.a.Store32(cell, 0, rg)
