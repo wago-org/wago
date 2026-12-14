@@ -6,10 +6,6 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ## [Unreleased]
 
-### Added
-
-- Add 200-module real-compiler (MoonBit WasmGC) and synthetic WasmGC correctness & benchmark corpus (`tests/corpus/wasmgc/corpus200`).
-
 ### Changed
 
 - Optimize WasmGC compilation and execution across Railshot shared passes and ARM64/AMD64 backends for `SLUICE`, `DREDGE`, and `BUMP` collectors:
