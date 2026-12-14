@@ -23,12 +23,10 @@
 // into act.cont, publish actStateYielded, and redirect mcontext.pc to
 // sigurgYieldLandPC with X9 = active X26 (linMem).
 TEXT ·sigurgYieldHandler(SB), NOSPLIT|NOFRAME, $0-0
-	// Extract stripped interrupted PC, guest SP, and active X26 (linMem) from mcontext64.
+	// Extract stripped interrupted PC and guest SP from mcontext64.
 	MOVD	48(R2), R14             // ucontext.uc_mcontext
 	MOVD	272(R14), R8            // mcontext.ss.pc
 	AND	$0x0000ffffffffffff, R8
-	MOVD	224(R14), R12           // mcontext.ss.x[26] = linMem
-	CBZ	R12, sigurgTailChain
 	MOVD	264(R14), R7            // mcontext.ss.sp = foreign stack SP
 	CBZ	R7, sigurgTailChain
 
@@ -84,9 +82,8 @@ sigurgSlotLoop:
 	MOVD	8(R11), R13             // act.foreignTop
 	CMP	R13, R7
 	BHS	sigurgSlotNext          // sp >= foreignTop
-	MOVD	56(R11), R13            // act.linMem
-	CMP	R12, R13                // verify X26 == act.linMem (basedata -24/-32 valid)
-	BNE	sigurgNoMatch
+	MOVD	56(R11), R12            // act.linMem (entry/resume trampoline basedata; X26 may differ in cross-instance calls)
+	CBZ	R12, sigurgNoMatch
 	ADD	$32, R11, R15
 	LDARW	(R15), R13              // act.state
 	CMPW	$1, R13                 // actStateNative == 1
@@ -234,8 +231,6 @@ TEXT ·sigusr2TestYieldHandler(SB), NOSPLIT|NOFRAME, $0-0
 	MOVD	48(R2), R14             // ucontext.uc_mcontext
 	MOVD	272(R14), R8
 	AND	$0x0000ffffffffffff, R8
-	MOVD	224(R14), R12           // X26 = linMem
-	CBZ	R12, usr2Done
 	MOVD	264(R14), R7            // guest SP
 	CBZ	R7, usr2Done
 
@@ -287,9 +282,8 @@ usr2SlotLoop:
 	MOVD	8(R11), R13             // act.foreignTop
 	CMP	R13, R7
 	BHS	usr2SlotNext
-	MOVD	56(R11), R13            // act.linMem
-	CMP	R12, R13
-	BNE	usr2DecReaders
+	MOVD	56(R11), R12            // act.linMem
+	CBZ	R12, usr2DecReaders
 	ADD	$32, R11, R15
 	LDARW	(R15), R13
 	CMPW	$1, R13

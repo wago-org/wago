@@ -1019,7 +1019,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 									return false
 								}
 								an := &e.ir.nodes[av]
-								if m.op == irCall || m.op == irCallIndirect {
+								if m.op == irCall || m.op == irCallIndirect || m.op == irGCV6StructAlloc || m.op == irGCV6ArrayAlloc {
 									return true
 								}
 								if !m.op.hasResult() {
@@ -6696,7 +6696,7 @@ func tryCompileRailIR(
 		reuseIR = sc.railIR
 	}
 	lazyCompile := sc != nil && sc.lazyCompile
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), hints.flags.has(hintHasInlineLoopCall), calleeClobbers, immutableTable, gcTypeLayouts, v6GCMode, v6AllocMode, lazyCompile, reuseIR)
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), policy.EnabledOption(optRegABI), hints.flags.has(hintHasInlineLoopCall), calleeClobbers, immutableTable, gcTypeLayouts, v6GCMode, v6AllocMode, lazyCompile, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err
 	}

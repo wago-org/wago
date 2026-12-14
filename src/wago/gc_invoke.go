@@ -222,6 +222,17 @@ func computeV6LeafNoCalls(m *wasm.Module) []uint8 {
 			break
 		}
 	}
+	if !hasGCTable {
+		for _, imp := range m.Imports {
+			if imp.Type.Kind == wasm.ExternTable {
+				tt := imp.Type.TableType()
+				if tt.Ref.Heap().Kind() != wasm.HeapAbs || tt.Ref.Heap().Abs() != wasm.HeapFunc {
+					hasGCTable = true
+					break
+				}
+			}
+		}
+	}
 	hasMutableGCGlobal := false
 	for _, g := range m.Globals {
 		if g.Type.Mutable && g.Type.Type.Kind() == wasm.ValRef {
@@ -1132,7 +1143,7 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 	if !in.invocationState.word.CompareAndSwap(0, instanceFastAdmission) {
 		return nil, nil, false
 	}
-	if state.guestStorageBorrow.Load() != 0 || !in.preparedFastStateValid() {
+	if state.guestStorageBorrow.Load() != 0 || !in.usesIndependentExecution() || !in.preparedFastStateValid() || in.memoryDir != nil || in.threadedMemoryZero {
 		in.endFastInvocation(state)
 		return nil, nil, false
 	}

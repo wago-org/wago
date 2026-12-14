@@ -81,6 +81,7 @@ next:
 
 	// Check v6 WasmGC 64 KiB null guard page: [cageBase, cageBase + 65536).
 	// Require CONTEXT.R12 (+216, gcCageBaseReg) == cageBase and CONTEXT.Rbx (+144) != 0.
+	LEAQ	·gcGuardRegionsOverflow(SB), DX
 	LEAQ	·gcGuardRegions(SB), R10
 	MOVQ	$256, R11
 gcscan:
@@ -103,6 +104,12 @@ gcnext:
 	ADDQ	$8, R10
 	DECQ	R11
 	JNZ	gcscan
+	MOVQ	(DX), DX                // next overflow *gcGuardSegment
+	TESTQ	DX, DX
+	JZ	search
+	LEAQ	8(DX), R10              // &seg.entries[0]
+	MOVQ	$256, R11
+	JMP	gcscan
 
 search:
 	XORL	AX, AX

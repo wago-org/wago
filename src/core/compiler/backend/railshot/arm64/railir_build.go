@@ -103,6 +103,7 @@ type irBuilder struct {
 	classifier     wasm.ModuleInstructionClassifier
 	inlineTargets  inlineTargetTable
 	allowInline    bool
+	regABIEnabled  bool
 	inHotCaller    bool
 	calleeClobbers []calleeClobberSummary
 	immutableTable immutableTableHint
@@ -706,6 +707,7 @@ func buildRailIR(
 	body []byte,
 	inlineTargets inlineTargetTable,
 	allowInline bool,
+	regABIEnabled bool,
 	inHotCaller bool,
 	calleeClobbers []calleeClobberSummary,
 	immutableTable immutableTableHint,
@@ -754,6 +756,7 @@ func buildRailIR(
 		classifier:     wasm.NewModuleInstructionClassifier(m, true),
 		inlineTargets:  inlineTargets,
 		allowInline:    allowInline,
+		regABIEnabled:  regABIEnabled,
 		inHotCaller:    inHotCaller,
 		calleeClobbers: calleeClobbers,
 		immutableTable: immutableTable,
@@ -2218,7 +2221,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 		return errRailIRFallback // imports fall back to Level 1
 	}
 	ft, ok := b.m.LocalFuncType(localIdx)
-	regABI := ok && (sigFitsRegABI(ft) || (b.v6GCMode && sigFitsV6RefRegABI(ft))) && len(ft.Results) <= 1
+	regABI := b.regABIEnabled && ok && (sigFitsRegABI(ft) || (b.v6GCMode && sigFitsV6RefRegABI(ft))) && len(ft.Results) <= 1
 	if !ok || (!regABI && !sigFitsRailIRWrapperABI(ft)) {
 		return errRailIRFallback
 	}
@@ -2583,7 +2586,7 @@ func (b *irBuilder) moduleOnlyInternalFuncRefs() bool {
 }
 
 func (b *irBuilder) lowerCallRef(r *wasm.Reader) error {
-	if !b.v6GCMode || len(b.m.Tables) != 0 || b.lazyCompile || !b.moduleOnlyInternalFuncRefs() {
+	if !b.v6GCMode || !b.regABIEnabled || len(b.m.Tables) != 0 || b.lazyCompile || !b.moduleOnlyInternalFuncRefs() {
 		return errRailIRFallback
 	}
 	typeIdx, err := r.U32()

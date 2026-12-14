@@ -306,6 +306,12 @@ func (fn *WasmFunc) invokePrivateGCScalarSlow(arg uint64, state *instancePluginS
 	if !fn.privateGCNativeContextValid(state) {
 		err = fn.callGCPrepared()
 	} else {
+		if in.gc != nil {
+			if st := in.gc.V6Store(); st != nil && !st.IsNativeHeld() {
+				st.EnterNative()
+				defer st.LeaveNative()
+			}
+		}
 		activation := hostLoopActivation{root: in, ctrl: offHeapSlicePtr(in.ctrl), state: state}
 		mask := ^uint32((shared.GCDispatchPayloadMask &^ shared.GCHelperIDMask) | 1)
 		err = fn.hostPrepared.CallBoundedHelper(runtimebridge.GrantHostScalarCall(), mask, gcStructDispatchBit|gcStructReserveDeadBatch, activation.dispatch)

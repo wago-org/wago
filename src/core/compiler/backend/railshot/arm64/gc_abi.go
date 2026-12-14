@@ -1840,7 +1840,8 @@ func (f *fn) v6StackHasLocalBelowTop(lidx uint32) bool {
 	}
 	for id := f.s.baseOfValentBlock(top).prev; id != sentinelNodeID; id = f.s.node(id).prev {
 		n := f.s.node(id)
-		if (n.st.kind == stLocalReg || n.st.kind == stLocalRef) && n.st.aux == lidx {
+		if ((n.st.kind == stLocalReg || n.st.kind == stLocalRef) && n.st.aux == lidx) ||
+			(n.st.kind == stMemRef && (n.st.memBorrow() == int(lidx) || n.st.memAliasLocal() == int(lidx))) {
 			return true
 		}
 	}
@@ -1860,7 +1861,8 @@ func (f *fn) v6StackHasLocalBelowTop2(lidx uint32) bool {
 	}
 	for id := f.s.baseOfValentBlock(f.s.node(prev)).prev; id != sentinelNodeID; id = f.s.node(id).prev {
 		n := f.s.node(id)
-		if (n.st.kind == stLocalReg || n.st.kind == stLocalRef) && n.st.aux == lidx {
+		if ((n.st.kind == stLocalReg || n.st.kind == stLocalRef) && n.st.aux == lidx) ||
+			(n.st.kind == stMemRef && (n.st.memBorrow() == int(lidx) || n.st.memAliasLocal() == int(lidx))) {
 			return true
 		}
 	}

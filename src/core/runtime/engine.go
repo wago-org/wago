@@ -154,10 +154,12 @@ func (e *Engine) StackTop() uintptr {
 	if e == nil || len(e.stack) == 0 {
 		return 0
 	}
-	if e.stackTop != 0 {
-		return e.stackTop
+	base := uintptr(unsafe.Pointer(&e.stack[0]))
+	usable := uintptr(len(e.stack))
+	if engineActivationReserveBytes > 0 && e.stackTop != 0 && usable > engineActivationReserveBytes {
+		return (base + usable - engineActivationReserveBytes) &^ 15
 	}
-	return uintptr(unsafe.Pointer(&e.stack[0])) + uintptr(len(e.stack))
+	return base + usable
 }
 
 // NativeStackRange returns an alias within the usable owned foreign stack.
@@ -168,11 +170,12 @@ func (e *Engine) NativeStackRange(address uintptr, size int) []byte {
 		return nil
 	}
 	base := slicePtr(e.stack)
-	if address < base || address-base < stackFenceMargin || address-base > uintptr(len(e.stack)) {
+	usable := e.StackTop() - base
+	if address < base || address-base < stackFenceMargin || address-base > usable {
 		return nil
 	}
 	offset := address - base
-	if uintptr(size) > uintptr(len(e.stack))-offset {
+	if uintptr(size) > usable-offset {
 		return nil
 	}
 	start := int(offset)

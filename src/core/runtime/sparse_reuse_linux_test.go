@@ -39,7 +39,7 @@ func TestReclaimSparseLinearPagesPreservesZeroOnReuse(t *testing.T) {
 
 func TestReleaseSparseSmallLinearMemoryDoesNotPopulatePages(t *testing.T) {
 	const memoryBytes = 5 * 65536
-	if syscall.Getpagesize() != pageSize {
+	if syscall.Getpagesize() != 4096 {
 		t.Skip("requires 4 KiB base pages")
 	}
 	j, err := NewJobMemoryGrowable(memoryBytes, memoryBytes)
@@ -52,7 +52,7 @@ func TestReleaseSparseSmallLinearMemoryDoesNotPopulatePages(t *testing.T) {
 		t.Fatal(err)
 	}
 	used := roundUpPage(basedataSize + memoryBytes)
-	var resident [(basedataSize + memoryBytes + pageSize - 1) / pageSize]byte
+	resident := make([]byte, (basedataSize+memoryBytes+pageSize-1)/pageSize)
 	_, _, errno := syscall.Syscall(syscall.SYS_MINCORE,
 		uintptr(unsafe.Pointer(unsafe.SliceData(j.mem))), uintptr(used),
 		uintptr(unsafe.Pointer(&resident[0])))
@@ -73,7 +73,7 @@ func TestReleaseSparseSmallLinearMemoryDoesNotPopulatePages(t *testing.T) {
 
 func TestReleaseTwoPageLinearMemoryKeepsPagesWarm(t *testing.T) {
 	const memoryBytes = 2 * 65536
-	if syscall.Getpagesize() != pageSize {
+	if syscall.Getpagesize() != 4096 {
 		t.Skip("requires 4 KiB base pages")
 	}
 	j, err := NewJobMemoryGrowable(memoryBytes, memoryBytes)
@@ -88,7 +88,7 @@ func TestReleaseTwoPageLinearMemoryKeepsPagesWarm(t *testing.T) {
 	}
 
 	used := roundUpPage(basedataSize + memoryBytes)
-	var resident [(basedataSize + memoryBytes + pageSize - 1) / pageSize]byte
+	resident := make([]byte, (basedataSize+memoryBytes+pageSize-1)/pageSize)
 	if !linearPageResidency(j.mem[:used], resident[:]) {
 		t.Fatal("mincore failed")
 	}
@@ -103,7 +103,7 @@ func TestReleaseTwoPageLinearMemoryKeepsPagesWarm(t *testing.T) {
 }
 
 func TestReleaseGrownLinearMemoryRetainsOnlyBoundedTail(t *testing.T) {
-	if syscall.Getpagesize() != pageSize {
+	if syscall.Getpagesize() != 4096 {
 		t.Skip("requires 4 KiB base pages")
 	}
 	const logical = 19 * 65536
@@ -142,7 +142,7 @@ func TestReleaseGrownLinearMemoryRetainsOnlyBoundedTail(t *testing.T) {
 }
 
 func TestReleaseAfterSmallerReuseDropsThePreviousTail(t *testing.T) {
-	if syscall.Getpagesize() != pageSize {
+	if syscall.Getpagesize() != 4096 {
 		t.Skip("requires 4 KiB base pages")
 	}
 	const previous = 19 * 65536
