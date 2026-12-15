@@ -3056,6 +3056,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// scratch, optionally pinned for bounded pairs; each splice binds/zeroes it.
 	f.reserveInlineLocals(inlinedCallees, inlineTargets)
 	f.computeCalleeSaveArea(hints, gcTypeLayouts)
+	if len(f.intervalLast) != 0 {
+		f.intervalRegLimit = f.currentIntervalRegLimit()
+	}
 	if f.gcFrameRoots != nil && f.gcFrameRoots.Candidate {
 		for i := range f.gcFrameRoots.Locals {
 			idx := int(f.gcFrameRoots.Locals[i].Index)

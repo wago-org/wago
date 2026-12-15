@@ -331,7 +331,7 @@ func (f *fn) evictIntervalLocalBelow(avoid regMask, scoreLimit int) Reg {
 	bestNext, bestDead := uint32(0), false
 	borrowed := f.intervalBorrowedRegs()
 	for reg, x := range f.intervalOwner {
-		if x < 0 || avoid.has(Reg(reg)) || f.pinned.has(Reg(reg)) || borrowed.has(Reg(reg)) {
+		if x < 0 || avoid.has(Reg(reg)) || f.reserved.has(Reg(reg)) || f.pinned.has(Reg(reg)) || borrowed.has(Reg(reg)) {
 			continue
 		}
 		score := int(localHotness(f.intervalScore[x]))
