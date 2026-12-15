@@ -330,14 +330,12 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 			f.occupy(node, dest)
 			return dest
 		}
-		if left.elemKind() == ekValue && left.st.kind == stReg {
-			dest = left.st.reg // in-place accumulate (no mov)
-		} else {
-			dest = f.allocReg(0)
-		}
+		dest = f.materialize(left)
+		f.pinned = f.pinned.add(dest)
+	} else {
+		f.pinned = f.pinned.add(dest)
+		f.condenseInto(left, dest)
 	}
-	f.pinned = f.pinned.add(dest)
-	f.condenseInto(left, dest)
 	if operation == opMul {
 		f.applyMul(dest, right, w)
 	} else {
@@ -983,17 +981,19 @@ func (f *fn) condenseShift(node *elem, dest Reg) Reg {
 			return dest
 		}
 
-		if dest == regNone {
-			dest = f.allocReg(0)
-		}
-		f.pinned = f.pinned.add(dest)
-		f.condenseInto(left, dest)
 		mask := int64(31)
 		if w {
 			mask = 63
 		}
-		f.shiftImm(digit, dest, byte(right.st.cval&mask), w)
-		f.pinned = f.pinned.remove(dest)
+		if dest == regNone {
+			dest = f.materialize(left)
+			f.shiftImm(digit, dest, byte(right.st.cval&mask), w)
+		} else {
+			f.pinned = f.pinned.add(dest)
+			f.condenseInto(left, dest)
+			f.shiftImm(digit, dest, byte(right.st.cval&mask), w)
+			f.pinned = f.pinned.remove(dest)
+		}
 		f.consumeBlockBelow(node)
 		f.occupy(node, dest)
 		return dest

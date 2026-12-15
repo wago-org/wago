@@ -62,10 +62,12 @@ func (f *fn) tryAssociativeTree(node *elem, dest Reg) Reg {
 		return regNone
 	}
 	aliasCopy := regNone
+	savedReserved := f.reserved
 	if repeatedAlias {
 		aliasCopy = f.allocReg(maskOf(dest))
 		f.moveInt(aliasCopy, dest, node.valueType())
 		f.pinned = f.pinned.add(aliasCopy)
+		f.reserved = f.reserved.add(aliasCopy)
 		f.s.replaceAssociativeAliasLeaves(node, node.deferredOp(), node.valueType(), first, dest, aliasCopy)
 	}
 
@@ -78,13 +80,15 @@ func (f *fn) tryAssociativeTree(node *elem, dest Reg) Reg {
 			dest = f.allocReg(0)
 		}
 	}
+	savedPinned := f.pinned
 	f.pinned = f.pinned.add(dest)
 	f.condenseInto(first, dest)
 	// A nested condense targeting dest removes its own pin before returning;
-	// restore the accumulator pin before materializing another leaf.
-	f.pinned = f.pinned.add(dest)
+	// restore the accumulator and alias-copy pins before materializing another leaf.
+	f.pinned = f.pinned.union(savedPinned).add(dest)
 	f.applyAssociativeLeaves(node, node.deferredOp(), node.valueType(), first, dest)
-	f.pinned = f.pinned.remove(dest)
+	f.pinned = savedPinned
+	f.reserved = savedReserved
 	if aliasCopy != regNone {
 		f.pinned = f.pinned.remove(aliasCopy)
 		f.stats.peep("assoc-tree-dest-repeat")
@@ -318,4 +322,11 @@ func (f *fn) applyAssociativeLeaves(e *elem, op wOp, typ machineType, first *ele
 		f.pinned = f.pinned.union(protected)
 	}
 	f.applyALU(aluTable[op], dest, e, typ.is64())
+	if e.isValue() && e.st.kind == stReg {
+		// applyALU already released e.st.reg; clear the consumed register
+		// marker so later leaves' allocReg spill scans cannot spill this
+		// already-consumed node instead of the register's new live owner.
+		e.st.kind = stConst
+		e.st.reg = regNone
+	}
 }

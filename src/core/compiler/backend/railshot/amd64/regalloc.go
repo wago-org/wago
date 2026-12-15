@@ -158,7 +158,7 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 	// Spill a victim: the deepest (bottom-most) stack value in a register — it is
 	// used furthest in the future, WARP's spill heuristic approximated by depth.
 	for e := f.s.firstUnspilled(); e != f.s.head; e = f.s.next(e) {
-		if e.isValue() && e.st.kind == stReg && !e.st.typ.isXMM() && !block.has(e.st.reg) {
+		if e.isValue() && e.st.kind == stReg && !e.st.typ.isXMM() && !block.has(e.st.reg) && f.regUser[e.st.reg] == e {
 			r := e.st.reg
 			f.spill(e)
 			return r
@@ -361,7 +361,12 @@ func (f *fn) materialize(e *elem) Reg {
 		return r
 	case stSlot:
 		f.stats.addReload()
+		oldFloor := f.spillFloor
+		if end := e.st.slotIndex() + e.st.typ.stackSlots(); end > f.spillFloor {
+			f.spillFloor = end
+		}
 		r := f.allocReg(0)
+		f.spillFloor = oldFloor
 		before := f.a.Len()
 		if f.opt(optCanonicalI32) && e.st.typ == mtI32 {
 			f.a.Load32(r, RSP, f.spillOff(e.st.slotIndex()))

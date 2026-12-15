@@ -2784,8 +2784,14 @@ func (c *Compiled) needsPublicFuncrefHostReentry() bool {
 	return false
 }
 
+// localRegABIMaxGPRegs matches len(intArgRegs) in the amd64/arm64 Railshot
+// backends. Internal Wasm-to-Wasm register-ABI calls always use up to 8 GP
+// argument registers, even on builds (such as TinyGo) where host-to-Wasm
+// preparedDirectWideMaxArgs is smaller.
+const localRegABIMaxGPRegs = 8
+
 func funcSigLocalRegABI(sig FuncSig) bool {
-	if len(sig.Results) > preparedDirectWideMaxArgs && !(preparedDirectFloatSupported && len(sig.Results) <= 8 && preparedDirectFloatSignature(sig)) ||
+	if len(sig.Results) > localRegABIMaxGPRegs && !(preparedDirectFloatSupported && len(sig.Results) <= 8 && preparedDirectFloatSignature(sig)) ||
 		len(sig.Results) > 2 && !preparedDirectWideSupported {
 		return false
 	}
@@ -2800,7 +2806,7 @@ func funcSigLocalRegABI(sig FuncSig) bool {
 			return false
 		}
 	}
-	if gp > preparedDirectWideMaxArgs || fp > 8 {
+	if gp > localRegABIMaxGPRegs || fp > 8 {
 		return false
 	}
 	for _, t := range sig.Results {

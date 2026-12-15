@@ -1075,7 +1075,13 @@ func (f *fn) setLocal(reader *wasm.Reader, x int, tee bool) {
 		// allocator scratch registers.
 		addressScope := f.shiftedALUAddress
 		f.shiftedALUAddress = addressScope || f.localBase == 0 && uint(x) < 64 && f.shiftedALUAddressLocals&(uint64(1)<<uint(x)) != 0
+		// The destination is a hard reservation until the assignment commits.
+		// Nested lowering may clear expression-local pins, so keep this lease
+		// in f.reserved so interval-region eviction cannot reclaim pr mid-tree.
+		savedReserved := f.reserved
+		f.reserved = f.reserved.add(pr)
 		f.condenseInto(e, pr)
+		f.reserved = savedReserved
 		f.shiftedALUAddress = addressScope
 		f.canonicalizeI32LocalAssignment(x, pr, assignedFacts)
 		f.release(pr)

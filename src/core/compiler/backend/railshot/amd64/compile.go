@@ -5514,12 +5514,25 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter, hasFloatConst, hasSIMD bool, 
 		}
 		gp, fp = 0, 0
 	}
+	type fpParamMove struct {
+		src  Reg
+		dst  Reg
+		is64 bool
+	}
+	var fpMoves [8]fpParamMove
+	nFPMoves := 0
+	var fpWritten regMask
 	for i := 0; i < np; i++ {
 		mt := f.localType[i]
 		if mt.isFloat() {
 			src := fpArgRegs[fp]
 			if pr, isFloat, ok := f.pinReg(i); ok && isFloat {
-				a.FMov(pr, src, mt == mtF64)
+				if pr != src {
+					fpMoves[nFPMoves] = fpParamMove{src: src, dst: pr, is64: mt == mtF64}
+					nFPMoves++
+				} else {
+					fpWritten = fpWritten.add(pr)
+				}
 			} else {
 				f.storeFrameFloat(f.localAddr(i), src, mt == mtF64)
 			}
@@ -5533,6 +5546,50 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter, hasFloatConst, hasSIMD bool, 
 		}
 		if !mt.isFloat() {
 			gp++
+		}
+	}
+	// Resolve pinned FP param register moves in parallel so assigning XMM4..XMM7
+	// as extended FP local pins cannot clobber incoming fpArgRegs[4..7].
+	for nFPMoves > 0 {
+		progressed := false
+		for i := 0; i < nFPMoves; {
+			dst := fpMoves[i].dst
+			blocked := false
+			for j := 0; j < nFPMoves; j++ {
+				if j != i && fpMoves[j].src == dst {
+					blocked = true
+					break
+				}
+			}
+			if blocked {
+				i++
+				continue
+			}
+			a.FMov(dst, fpMoves[i].src, fpMoves[i].is64)
+			fpWritten = fpWritten.add(dst)
+			fpMoves[i] = fpMoves[nFPMoves-1]
+			nFPMoves--
+			progressed = true
+		}
+		if !progressed {
+			// All remaining moves form disjoint cycles among fpArgRegs (XMM0..XMM7).
+			var busy regMask
+			busy = fpWritten
+			for j := 0; j < nFPMoves; j++ {
+				busy = busy.add(fpMoves[j].src).add(fpMoves[j].dst)
+			}
+			if f.calleeSavedABI {
+				busy = busy.union(f.calleeSavedFPMask &^ f.calleeSaveFP)
+			}
+			scratch := regNone
+			for r := Reg(0); r < 16; r++ {
+				if !busy.has(r) {
+					scratch = r
+					break
+				}
+			}
+			a.FMov(scratch, fpMoves[0].src, true)
+			fpMoves[0].src = scratch
 		}
 	}
 	f.selfTailEntry = f.a.Len()

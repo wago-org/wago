@@ -93,7 +93,7 @@ func (f *fn) allocFReg(avoid regMask) Reg {
 	}
 	block := avoid.union(f.fpinned).union(f.fpinnedLocalMask).union(f.fconstMask()).union(f.v128ConstMask())
 	for e := f.s.firstUnspilled(); e != f.s.head; e = f.s.next(e) {
-		if e.isValue() && e.st.kind == stReg && e.st.typ.isXMM() && !block.has(e.st.reg) {
+		if e.isValue() && e.st.kind == stReg && e.st.typ.isXMM() && !block.has(e.st.reg) && f.fregUser[e.st.reg] == e {
 			r := e.st.reg
 			if profileEnabled {
 				f.recordProfileFPressure(avoid, "fp-pressure-spill")
@@ -210,7 +210,12 @@ func (f *fn) materializeF(e *elem) Reg {
 		f.occupyF(e, x)
 		return x
 	case stSlot:
+		oldFloor := f.spillFloor
+		if end := e.st.slotIndex() + e.st.typ.stackSlots(); end > f.spillFloor {
+			f.spillFloor = end
+		}
 		x := f.allocFReg(0)
+		f.spillFloor = oldFloor
 		before := f.a.Len()
 		f.a.FLoadDisp(x, RSP, f.spillOff(e.st.slotIndex()), true) // 8B; f32 uses the low 4
 		if profileEnabled {
@@ -469,6 +474,9 @@ func (f *fn) foldFloatMem(e *elem, f64 bool) bool {
 func fMemCommutable(memOp byte) bool { return memOp == 0x58 || memOp == 0x59 }
 
 func (f *fn) fbin(memOp byte, f64 bool) {
+	oldFloor := f.spillFloor
+	f.spillFloor = f.curSpillSlot()
+	defer func() { f.spillFloor = oldFloor }()
 	b := f.popValue()
 	a := f.popValue()
 	if commuteFMemEnabled && fMemCommutable(memOp) && f.foldFloatMem(a, f64) && !f.foldFloatMem(b, f64) {
@@ -514,6 +522,9 @@ func (f *fn) fbin(memOp byte, f64 bool) {
 }
 
 func (f *fn) fbinInto(dst Reg, memOp byte, f64 bool) {
+	oldFloor := f.spillFloor
+	f.spillFloor = f.curSpillSlot()
+	defer func() { f.spillFloor = oldFloor }()
 	b := f.popValue()
 	a := f.popValue()
 	if hi, lo, ok := f.constantFloatDivision(memOp, f64, b); ok {
@@ -658,11 +669,16 @@ func (f *fn) scalarFMinMaxInto(xa, xb Reg, f64, isMax bool) {
 
 // fminmax lowers scalar wasm min/max through the shared lane helper used by SIMD.
 func (f *fn) fminmax(f64, isMax bool) {
+	oldFloor := f.spillFloor
+	if floor := f.curSpillSlot(); floor > f.spillFloor {
+		f.spillFloor = floor
+	}
 	b := f.popValue()
 	a := f.popValue()
 	xa := f.materializeF(a)
 	f.fpinned = f.fpinned.add(xa)
 	xb, xbOwned := f.operandRegF(b) // read-only: compared and combined into xa
+	f.spillFloor = oldFloor
 	f.fpinned = f.fpinned.remove(xa)
 	f.scalarFMinMaxInto(xa, xb, f64, isMax)
 	if xbOwned {
@@ -744,6 +760,10 @@ func (f *fn) fround(f64 bool, mode byte) {
 // Select the form that can reuse an owned operand. The VEX three-operand
 // sequence also reads pinned float locals directly instead of copying both.
 func (f *fn) fcopysignInto(dst Reg, f64 bool) Reg {
+	oldFloor := f.spillFloor
+	if floor := f.curSpillSlot(); floor > f.spillFloor {
+		f.spillFloor = floor
+	}
 	b := f.popValue()
 	a := f.popValue()
 	saved := f.fpinned
@@ -753,6 +773,7 @@ func (f *fn) fcopysignInto(dst Reg, f64 bool) Reg {
 	xa, xaOwned := f.operandRegF(a)
 	f.fpinned = f.fpinned.add(xa)
 	xb, xbOwned := f.operandRegF(b)
+	f.spillFloor = oldFloor
 	f.fpinned = f.fpinned.add(xb)
 
 	// The last XOR must read an original operand that the destination did
@@ -823,12 +844,17 @@ func (f *fn) fcopysign(f64 bool) {
 
 // fcmp lowers a NaN-correct float comparison to a 0/1 i32 result.
 func (f *fn) fcmp(kind wOp, f64 bool) {
+	oldFloor := f.spillFloor
+	if floor := f.curSpillSlot(); floor > f.spillFloor {
+		f.spillFloor = floor
+	}
 	b := f.popValue()
 	a := f.popValue()
 	xa, xaOwned := f.operandRegF(a) // read-only: only compared
 	saved := f.fpinned
 	f.fpinned = saved.add(xa)
 	xb, xbOwned := f.operandRegF(b) // read-only: only compared
+	f.spillFloor = oldFloor
 	f.fpinned = f.fpinned.add(xb)
 	dst := f.allocReg(0)
 	f.emitFCmpSetcc(kind, xa, xb, f64, dst)
