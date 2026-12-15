@@ -914,6 +914,17 @@ func (a *Asm) LdrLiteralF(rt Reg, f64 bool) int {
 	return at
 }
 
+// LdrLiteralQ emits an LDR Qt literal with a zero displacement and returns its
+// byte offset. Patch it with PatchLiteral19 once the literal address is known.
+func (a *Asm) LdrLiteralQ(rt Reg) int {
+	at := a.Len()
+	a.word(0x9C000000 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(rt))
+	}
+	return at
+}
+
 // PatchLiteral19 fills the signed, word-scaled imm19 field of an LDR literal.
 // Returns false if target is unaligned or outside the +/-1 MiB range.
 func (a *Asm) PatchLiteral19(at, target int) bool {

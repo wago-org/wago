@@ -35,14 +35,17 @@ func (f *irFunc) computeRPO() {
 			prunedAny = true
 		}
 	}
-	// Identify cold blocks that unconditionally reach irTermTrap (e.g. Rust/Zig
-	// bounds-check panic blocks) so we place them after all hot code and keep
-	// hot paths contiguous with zero-taken-branch fallthroughs.
+	// Identify cold blocks that unconditionally trap or exit an enclosing loop,
+	// and blocks that contain calls, so RPO places loop-interior hot paths
+	// contiguously as zero-taken-branch fallthroughs and sinks exits/cold calls.
 	hasTrap := false
+	hasLoop := false
 	for i := 0; i < n; i++ {
 		if f.blocks[i].term == irTermTrap {
 			hasTrap = true
-			break
+		}
+		if f.blocks[i].loopDepth > 0 {
+			hasLoop = true
 		}
 	}
 	var alwaysTrap []bool
@@ -71,6 +74,75 @@ func (f *irFunc) computeRPO() {
 						alwaysTrap[i] = true
 						changed = true
 					}
+				}
+			}
+		}
+	}
+	var alwaysExits []bool
+	var blkHasCall []bool
+	if hasLoop {
+		alwaysExits = make([]bool, n)
+		blkHasCall = make([]bool, n)
+		for i := 0; i < n; i++ {
+			b := &f.blocks[i]
+			if b.term == irTermReturn || b.term == irTermTrap {
+				alwaysExits[i] = true
+			}
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				switch nd.op {
+				case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow:
+					blkHasCall[i] = true
+				}
+				if blkHasCall[i] {
+					break
+				}
+			}
+		}
+		for changed := true; changed; {
+			changed = false
+			for i := 0; i < n; i++ {
+				if alwaysExits[i] {
+					continue
+				}
+				b := &f.blocks[i]
+				if b.loopDepth == 0 {
+					continue
+				}
+				switch b.term {
+				case irTermJump:
+					if b.succ0 != railIRNoBlock && (alwaysExits[b.succ0] || f.blocks[b.succ0].loopDepth < b.loopDepth) {
+						alwaysExits[i] = true
+						changed = true
+					}
+				case irTermBranch:
+					if b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock {
+						e0 := alwaysExits[b.succ0] || f.blocks[b.succ0].loopDepth < b.loopDepth
+						e1 := alwaysExits[b.succ1] || f.blocks[b.succ1].loopDepth < b.loopDepth
+						if e0 && e1 {
+							alwaysExits[i] = true
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		// Propagate blkHasCall backwards across single-successor jump blocks within the
+		// same loop so a cold multi-block escape path leading into a call is sunk.
+		for changed := true; changed; {
+			changed = false
+			for i := range f.blocks {
+				b := &f.blocks[i]
+				if blkHasCall[i] || b.isLoopHdr || b.loopDepth == 0 {
+					continue
+				}
+				if b.term == irTermJump && b.succ0 != railIRNoBlock &&
+					f.blocks[b.succ0].loopDepth == b.loopDepth && blkHasCall[b.succ0] {
+					blkHasCall[i] = true
+					changed = true
 				}
 			}
 		}
@@ -105,12 +177,36 @@ func (f *irFunc) computeRPO() {
 			}
 		case irTermBranch:
 			first, second := b.succ1, b.succ0
-			if hasTrap && b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock {
-				s0Cold := alwaysTrap[b.succ0]
-				s1Cold := alwaysTrap[b.succ1]
-				if s0Cold && !s1Cold {
+			if b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock {
+				coldScore := func(s uint16) int {
+					if hasTrap && alwaysTrap[s] {
+						return 5
+					}
+					sb := &f.blocks[s]
+					if b.loopDepth > 0 {
+						if sb.loopDepth < b.loopDepth || alwaysExits[s] {
+							return 4
+						}
+						if blkHasCall[s] {
+							return 3
+						}
+						// Prefer direct backedge latches (jump or rotated branch latch) as
+						// fallthrough over multi-block side paths.
+						isBack := sb.isLoopHdr ||
+							(len(sb.nodes) <= 4 && ((sb.term == irTermJump && sb.succ0 != railIRNoBlock && f.blocks[sb.succ0].isLoopHdr) ||
+								(sb.term == irTermBranch && ((sb.succ0 != railIRNoBlock && f.blocks[sb.succ0].isLoopHdr) ||
+									(sb.succ1 != railIRNoBlock && f.blocks[sb.succ1].isLoopHdr)))))
+						if !isBack {
+							return 1
+						}
+					}
+					return 0
+				}
+				c0 := coldScore(b.succ0)
+				c1 := coldScore(b.succ1)
+				if c0 > c1 {
 					first, second = b.succ0, b.succ1
-				} else if !s0Cold && s1Cold {
+				} else if c1 > c0 {
 					first, second = b.succ1, b.succ0
 				}
 			}
@@ -245,11 +341,11 @@ func (f *irFunc) runDCE() {
 			for i := uint16(0); i < nd.arg1; i++ {
 				mark(f.extraArgs[nd.arg0+i])
 			}
-		case irSelect, irMemCopy, irMemFill:
+		case irSelect, irMemCopy, irMemFill, irV128Ternary:
 			mark(nd.arg0)
 			mark(nd.arg1)
 			mark(nd.arg2)
-		case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+		case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 		case irLoad:
 			mark(nd.arg0)
 			if nd.sub&irMemConstBaseFlag != 0 {
@@ -273,7 +369,7 @@ func (f *irFunc) runDCE() {
 			irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
 			irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 			irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
-			irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64:
+			irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary:
 			mark(nd.arg0)
 		default:
 			mark(nd.arg0)
@@ -331,11 +427,11 @@ func (f *irFunc) runDCE() {
 				for i := uint16(0); i < nd.arg1; i++ {
 					countUse(f.extraArgs[nd.arg0+i], inLoop)
 				}
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				countUse(nd.arg0, inLoop)
 				countUse(nd.arg1, inLoop)
 				countUse(nd.arg2, inLoop)
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 			default:
 				countUse(nd.arg0, inLoop)
 				if nd.arg1 != railIRNoVal && nd.op != irLoad && nd.op != irGlobalSet && nd.op != irSpillGap {
@@ -715,7 +811,7 @@ func (f *irFunc) foldDominatedBranches() bool {
 		neg := false
 		if nd.op == irI32Eqz && nd.arg0 != railIRNoVal && int(nd.arg0) < len(f.nodes) {
 			inner := &f.nodes[nd.arg0]
-			if inner.op.isCompare() && !inner.typ.isFloat() {
+			if inner.op.isCompare() && !irIsFPBank(inner.typ) {
 				nd = inner
 				neg = true
 			}
@@ -1736,11 +1832,11 @@ func (f *irFunc) sinkBitmaskSelectChains() bool {
 				for k := uint16(0); k < nd.arg1; k++ {
 					addUse(f.extraArgs[nd.arg0+k])
 				}
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				addUse(nd.arg0)
 				addUse(nd.arg1)
 				addUse(nd.arg2)
-			case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+			case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 			case irLoad:
 				addUse(nd.arg0)
 				if nd.sub&irMemConstBaseFlag != 0 {
@@ -2150,11 +2246,11 @@ func (f *irFunc) sinkBitmaskSelectChains() bool {
 					for k := uint16(0); k < nd.arg1; k++ {
 						f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
 					}
-				case irSelect, irMemCopy, irMemFill:
+				case irSelect, irMemCopy, irMemFill, irV128Ternary:
 					nd.arg0 = sub(nd.arg0)
 					nd.arg1 = sub(nd.arg1)
 					nd.arg2 = sub(nd.arg2)
-				case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+				case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 				case irLoad:
 					nd.arg0 = sub(nd.arg0)
 					if nd.sub&irMemConstBaseFlag != 0 {
@@ -2661,11 +2757,11 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 						if nd.op == irCallIndirect {
 							checkUse(bid, nd.arg2)
 						}
-					case irSelect, irMemCopy, irMemFill:
+					case irSelect, irMemCopy, irMemFill, irV128Ternary:
 						checkUse(bid, nd.arg0)
 						checkUse(bid, nd.arg1)
 						checkUse(bid, nd.arg2)
-					case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+					case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 					case irLoad:
 						checkUse(bid, nd.arg0)
 						if nd.sub&irMemConstBaseFlag != 0 {
@@ -2898,11 +2994,11 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 								if nd.op == irCallIndirect {
 									nd.arg2 = subEx(nd.arg2)
 								}
-							case irSelect, irMemCopy, irMemFill:
+							case irSelect, irMemCopy, irMemFill, irV128Ternary:
 								nd.arg0 = subEx(nd.arg0)
 								nd.arg1 = subEx(nd.arg1)
 								nd.arg2 = subEx(nd.arg2)
-							case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+							case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 							case irLoad:
 								nd.arg0 = subEx(nd.arg0)
 								if nd.sub&irMemConstBaseFlag != 0 {
@@ -3183,7 +3279,7 @@ func (f *irFunc) unrollCountedLoops() bool {
 				c.arg0 = mapV(c.arg0)
 				c.arg1 = mapV(c.arg1)
 				c.arg2 = mapV(c.arg2)
-			case irGlobalGet, irMemSize, irHostConstBase:
+			case irGlobalGet, irMemSize, irHostConstBase, irConstV128:
 			case irLoad:
 				c.arg0 = mapV(c.arg0)
 				if c.sub&irMemConstBaseFlag != 0 {
@@ -3284,11 +3380,11 @@ func (f *irFunc) unrollCountedLoops() bool {
 						if nd.op == irCallIndirect {
 							nd.arg2 = subOut(nd.arg2)
 						}
-					case irSelect, irMemCopy, irMemFill:
+					case irSelect, irMemCopy, irMemFill, irV128Ternary:
 						nd.arg0 = subOut(nd.arg0)
 						nd.arg1 = subOut(nd.arg1)
 						nd.arg2 = subOut(nd.arg2)
-					case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+					case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 					case irLoad:
 						nd.arg0 = subOut(nd.arg0)
 						if nd.sub&irMemConstBaseFlag != 0 {
@@ -3768,7 +3864,9 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 					// Never hoist raw decoded cage pointers across GC allocations.
 				} else {
 					switch nd.op {
-					case irSelect:
+					case irConstV128:
+						canHoist = true
+					case irSelect, irV128Ternary:
 						canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1) && isInvariant(nd.arg2)
 					default:
 						if nd.arg1 == railIRNoVal || nd.op == irI32Eqz || nd.op == irI64Eqz {
@@ -3939,7 +4037,9 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 								// Never hoist raw decoded cage pointers across GC allocations.
 							} else {
 								switch nd.op {
-								case irSelect:
+								case irConstV128:
+									canHoist = true
+								case irSelect, irV128Ternary:
 									canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1) && isInvariant(nd.arg2)
 								default:
 									if nd.arg1 == railIRNoVal || nd.op == irI32Eqz || nd.op == irI64Eqz {
@@ -3995,7 +4095,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 				nd := &f.nodes[nid]
 				hoistInner := false
 				if !nd.dead {
-					if nd.op.isConst() && !nd.remat {
+					if (nd.op.isConst() && !nd.remat) || nd.op == irConstV128 {
 						hoistInner = true
 					} else if !loopHasGCAlloc && nd.op == irGCV6Decode && isInvariant(nd.arg0) {
 						hoistInner = true
@@ -4119,11 +4219,11 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 									for k := uint16(0); k < nd.arg1; k++ {
 										f.extraArgs[nd.arg0+k] = subG(f.extraArgs[nd.arg0+k])
 									}
-								case irSelect, irMemCopy, irMemFill:
+								case irSelect, irMemCopy, irMemFill, irV128Ternary:
 									nd.arg0 = subG(nd.arg0)
 									nd.arg1 = subG(nd.arg1)
 									nd.arg2 = subG(nd.arg2)
-								case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+								case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 								case irLoad:
 									nd.arg0 = subG(nd.arg0)
 									if nd.sub&irMemConstBaseFlag != 0 {
@@ -4310,7 +4410,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 			liveGPPhis, liveFPPhis := 0, 0
 			for _, pnid := range hdr.phis {
 				if !f.nodes[pnid].dead {
-					if f.nodes[pnid].typ.isFloat() {
+					if irIsFPBank(f.nodes[pnid].typ) {
 						liveFPPhis++
 					} else {
 						liveGPPhis++
@@ -4628,7 +4728,7 @@ func (f *irFunc) promoteLoopMemScalars(
 	}
 	isFullWordSub := func(sub uint8) bool {
 		s := sub &^ irMemFlagMask
-		return s == irMemI32 || s == irMemI64 || s == irMemF32 || s == irMemF64
+		return s == irMemI32 || s == irMemI64 || s == irMemF32 || s == irMemF64 || s == irMemV128
 	}
 	mayTrapOther := func(op irOp) bool {
 		return !op.isPure()
@@ -4826,11 +4926,11 @@ func (f *irFunc) promoteLoopMemScalars(
 				for k := uint16(0); k < nd.arg1; k++ {
 					f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
 				}
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				nd.arg0 = sub(nd.arg0)
 				nd.arg1 = sub(nd.arg1)
 				nd.arg2 = sub(nd.arg2)
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 			case irLoad:
 				nd.arg0 = sub(nd.arg0)
 				if nd.sub&irMemConstBaseFlag != 0 {
@@ -5169,11 +5269,11 @@ func (f *irFunc) reduceLoopMulIVs(
 					for k := uint16(0); k < nd.arg1; k++ {
 						f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
 					}
-				case irSelect, irMemCopy, irMemFill:
+				case irSelect, irMemCopy, irMemFill, irV128Ternary:
 					nd.arg0 = sub(nd.arg0)
 					nd.arg1 = sub(nd.arg1)
 					nd.arg2 = sub(nd.arg2)
-				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 				case irLoad:
 					nd.arg0 = sub(nd.arg0)
 					if nd.sub&irMemConstBaseFlag != 0 {
@@ -5482,11 +5582,11 @@ func (f *irFunc) reduceLoopMulIVs(
 				if nd.op == irCallIndirect {
 					nd.arg2 = subA(nd.arg2)
 				}
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				nd.arg0 = subA(nd.arg0)
 				nd.arg1 = subA(nd.arg1)
 				nd.arg2 = subA(nd.arg2)
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 			case irLoad:
 				nd.arg0 = subA(nd.arg0)
 				if nd.sub&irMemConstBaseFlag != 0 {
@@ -5726,14 +5826,14 @@ func (f *irFunc) promoteLoopHostPtrIVs(
 							usesPNext = true
 						}
 					}
-				case irSelect, irMemCopy, irMemFill:
+				case irSelect, irMemCopy, irMemFill, irV128Ternary:
 					if nd.arg0 == p || nd.arg1 == p || nd.arg2 == p {
 						usesP = true
 					}
 					if nd.arg0 == pNext || nd.arg1 == pNext || nd.arg2 == pNext {
 						usesPNext = true
 					}
-				case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+				case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 				default:
 					if nd.arg0 == p {
 						usesP = true
@@ -5895,9 +5995,9 @@ func (f *irFunc) promoteLoopHostPtrIVs(
 							if nd.op == irCallIndirect && nd.arg2 == aid {
 								usesA = true
 							}
-						case irSelect, irMemCopy, irMemFill:
+						case irSelect, irMemCopy, irMemFill, irV128Ternary:
 							usesA = nd.arg0 == aid || nd.arg1 == aid || nd.arg2 == aid
-						case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+						case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 						default:
 							if nd.arg0 == aid {
 								usesA = true
@@ -6089,7 +6189,7 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 								otherUses[pi]++
 							}
 						}
-					case irSelect, irMemCopy, irMemFill:
+					case irSelect, irMemCopy, irMemFill, irV128Ternary:
 						if pi := findParam(nd.arg0); pi >= 0 {
 							otherUses[pi]++
 						}
@@ -6455,11 +6555,11 @@ func (f *irFunc) splitCallFreeLoopExits() {
 						if nd.op == irCallIndirect {
 							countInv(nd.arg2)
 						}
-					case irSelect, irMemCopy, irMemFill:
+					case irSelect, irMemCopy, irMemFill, irV128Ternary:
 						countInv(nd.arg0)
 						countInv(nd.arg1)
 						countInv(nd.arg2)
-					case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+					case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 					default:
 						countInv(nd.arg0)
 						if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irLoad && nd.op != irGlobalSet && nd.op != irSpillGap {
@@ -6519,11 +6619,11 @@ func (f *irFunc) splitCallFreeLoopExits() {
 							if nd.op == irCallIndirect {
 								remapInv(&nd.arg2)
 							}
-						case irSelect, irMemCopy, irMemFill:
+						case irSelect, irMemCopy, irMemFill, irV128Ternary:
 							remapInv(&nd.arg0)
 							remapInv(&nd.arg1)
 							remapInv(&nd.arg2)
-						case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+						case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 						default:
 							remapInv(&nd.arg0)
 							if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irLoad && nd.op != irGlobalSet && nd.op != irSpillGap {
@@ -6589,11 +6689,11 @@ func (f *irFunc) splitCallFreeLoopExits() {
 					if nd.op == irCallIndirect {
 						markOutsideUse(nd.arg2)
 					}
-				case irSelect, irMemCopy, irMemFill:
+				case irSelect, irMemCopy, irMemFill, irV128Ternary:
 					markOutsideUse(nd.arg0)
 					markOutsideUse(nd.arg1)
 					markOutsideUse(nd.arg2)
-				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 				default:
 					markOutsideUse(nd.arg0)
 					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irLoad && nd.op != irGlobalSet && nd.op != irSpillGap {
@@ -6660,11 +6760,11 @@ func (f *irFunc) splitCallFreeLoopExits() {
 					if nd.op == irCallIndirect {
 						remap(&nd.arg2)
 					}
-				case irSelect, irMemCopy, irMemFill:
+				case irSelect, irMemCopy, irMemFill, irV128Ternary:
 					remap(&nd.arg0)
 					remap(&nd.arg1)
 					remap(&nd.arg2)
-				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 				default:
 					remap(&nd.arg0)
 					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irLoad && nd.op != irGlobalSet && nd.op != irSpillGap {
@@ -6908,7 +7008,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 				nd := &f.nodes[v]
 				if !nd.dead && !nd.op.isConst() && nd.op.hasResult() && rpoIdx[nd.block] >= 0 && rpoIdx[nd.block] <= preRPO {
 					usedOuterEpoch[v] = curNodeEpoch
-					if nd.typ.isFloat() {
+					if irIsFPBank(nd.typ) {
 						usedOuterFP++
 					} else {
 						usedOuterGP++
@@ -6927,7 +7027,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 				}
 				inLoopEpoch[nid] = curNodeEpoch
 				if ri == hdrRPO {
-					if f.nodes[nid].typ.isFloat() {
+					if irIsFPBank(f.nodes[nid].typ) {
 						loopFPPhis++
 					} else {
 						loopGPPhis++
@@ -6951,11 +7051,11 @@ func (f *irFunc) splitOuterLoopGaps() {
 					for i := uint16(0); i < nd.arg1; i++ {
 						markInLoop(f.extraArgs[nd.arg0+i])
 					}
-				case irSelect, irMemCopy, irMemFill:
+				case irSelect, irMemCopy, irMemFill, irV128Ternary:
 					markInLoop(nd.arg0)
 					markInLoop(nd.arg1)
 					markInLoop(nd.arg2)
-				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 				case irLoad:
 					markInLoop(nd.arg0)
 					if nd.sub&irMemConstBaseFlag != 0 {
@@ -7015,11 +7115,11 @@ func (f *irFunc) splitOuterLoopGaps() {
 					for i := uint16(0); i < nd.arg1; i++ {
 						noteReachUse(domExit, f.extraArgs[nd.arg0+i])
 					}
-				case irSelect, irMemCopy, irMemFill:
+				case irSelect, irMemCopy, irMemFill, irV128Ternary:
 					noteReachUse(domExit, nd.arg0)
 					noteReachUse(domExit, nd.arg1)
 					noteReachUse(domExit, nd.arg2)
-				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 				case irLoad:
 					noteReachUse(domExit, nd.arg0)
 					if nd.sub&irMemConstBaseFlag != 0 {
@@ -7059,7 +7159,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 		var gpCands, fpCands []uint16
 		for _, v := range candList {
 			if blockedEpoch[v] != curNodeEpoch {
-				if f.nodes[v].typ.isFloat() {
+				if irIsFPBank(f.nodes[v].typ) {
 					fpCands = append(fpCands, v)
 				} else {
 					gpCands = append(gpCands, v)
@@ -7129,11 +7229,11 @@ func (f *irFunc) splitOuterLoopGaps() {
 					for i := uint16(0); i < nd.arg1; i++ {
 						remap(&f.extraArgs[nd.arg0+i])
 					}
-				case irSelect, irMemCopy, irMemFill:
+				case irSelect, irMemCopy, irMemFill, irV128Ternary:
 					remap(&nd.arg0)
 					remap(&nd.arg1)
 					remap(&nd.arg2)
-				case irParam, irGlobalGet, irMemSize, irHostConstBase, irUnreachable, irNop:
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irUnreachable, irNop:
 				case irLoad:
 					remap(&nd.arg0)
 					if nd.sub&irMemConstBaseFlag != 0 {
@@ -7217,7 +7317,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 						useCount[v]++
 					}
 				}
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				if nd.arg0 != railIRNoVal && int(nd.arg0) < n {
 					useCount[nd.arg0]++
 				}
@@ -7227,7 +7327,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 				if nd.arg2 != railIRNoVal && int(nd.arg2) < n {
 					useCount[nd.arg2]++
 				}
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 			case irLoad:
 				if nd.arg0 != railIRNoVal && int(nd.arg0) < n {
 					useCount[nd.arg0]++
@@ -7446,6 +7546,26 @@ func (f *irFunc) markPreRegAllocFusions() {
 					f.fused[nd.arg0] = true
 				}
 			case irI32And, irI32Or, irI32Xor:
+				if nd.op == irI32Or && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && nd.arg0 != nd.arg1 &&
+					f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch &&
+					f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch &&
+					isConstShift(nd.arg0, false) && isConstShift(nd.arg1, false) {
+					s0, s1 := &f.nodes[nd.arg0], &f.nodes[nd.arg1]
+					sh0, sh1 := uint8(s0.imm64), uint8(s1.imm64)
+					if s0.arg1 != railIRNoVal {
+						sh0 = uint8(f.nodes[s0.arg1].imm64) & 31
+					}
+					if s1.arg1 != railIRNoVal {
+						sh1 = uint8(f.nodes[s1.arg1].imm64) & 31
+					}
+					if sh0 != 0 && sh1 != 0 && uint32(sh0)+uint32(sh1) == 32 &&
+						((s0.op == irI32Shl && s1.op == irI32ShrU) || (s0.op == irI32ShrU && s1.op == irI32Shl)) &&
+						!f.nodes[s0.arg0].op.isConst() && !f.nodes[s1.arg0].op.isConst() {
+						f.fused[nd.arg0] = true
+						f.fused[nd.arg1] = true
+						break
+					}
+				}
 				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isConstShift(nd.arg1, false) {
 					f.fused[nd.arg1] = true
 				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isConstShift(nd.arg0, false) {
@@ -7462,6 +7582,21 @@ func (f *irFunc) markPreRegAllocFusions() {
 					f.fused[nd.arg0] = true
 				}
 			case irI64And, irI64Or, irI64Xor:
+				if nd.op == irI64Or && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && nd.arg0 != nd.arg1 &&
+					f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch &&
+					f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch &&
+					isConstShift(nd.arg0, true) && isConstShift(nd.arg1, true) {
+					s0, s1 := &f.nodes[nd.arg0], &f.nodes[nd.arg1]
+					sh0 := uint8(f.nodes[s0.arg1].imm64) & 63
+					sh1 := uint8(f.nodes[s1.arg1].imm64) & 63
+					if sh0 != 0 && sh1 != 0 && uint32(sh0)+uint32(sh1) == 64 &&
+						((s0.op == irI64Shl && s1.op == irI64ShrU) || (s0.op == irI64ShrU && s1.op == irI64Shl)) &&
+						!f.nodes[s0.arg0].op.isConst() && !f.nodes[s1.arg0].op.isConst() {
+						f.fused[nd.arg0] = true
+						f.fused[nd.arg1] = true
+						break
+					}
+				}
 				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isConstShift(nd.arg1, true) {
 					f.fused[nd.arg1] = true
 				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isConstShift(nd.arg0, true) {
@@ -7580,7 +7715,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						nArgs--
 					}
 					for ai := uint16(0); ai < nArgs; ai++ {
-						if f.nodes[f.extraArgs[nd.arg0+ai]].typ.isFloat() {
+						if irIsFPBank(f.nodes[f.extraArgs[nd.arg0+ai]].typ) {
 							argFP = argFP.add(Reg(nFP))
 							nFP++
 						} else {
@@ -7589,7 +7724,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						}
 					}
 					if nd.typ != mtNone {
-						if nd.typ.isFloat() {
+						if irIsFPBank(nd.typ) {
 							argFP = argFP.add(0)
 						} else {
 							argGP = argGP.add(0)
@@ -7600,7 +7735,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 				if calleeSavedABI {
 					cgp &^= calleeSavedGP
-					cfp &^= calleeSavedFP
+					if !f.hasV128 {
+						cfp &^= calleeSavedFP
+					}
 				}
 				f.callSites = append(f.callSites, irCallSitePos{
 					nodeID: nid, loopDepth: b.loopDepth, pos: pos, clobGP: cgp, clobFP: cfp,
@@ -7685,11 +7822,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				for i := uint16(0); i < nd.arg1; i++ {
 					scanCrossUse(bid, f.extraArgs[nd.arg0+i])
 				}
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				scanCrossUse(bid, nd.arg0)
 				scanCrossUse(bid, nd.arg1)
 				scanCrossUse(bid, nd.arg2)
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 			case irLoad:
 				scanCrossUse(bid, nd.arg0)
 				if nd.sub&irMemConstBaseFlag != 0 {
@@ -7713,7 +7850,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
 				irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 				irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
-				irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64:
+				irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary:
 				scanCrossUse(bid, nd.arg0)
 			default:
 				scanCrossUse(bid, nd.arg0)
@@ -7817,11 +7954,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				for i := uint16(0); i < nd.arg1; i++ {
 					markUse(bid, f.extraArgs[nd.arg0+i])
 				}
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				markUse(bid, nd.arg0)
 				markUse(bid, nd.arg1)
 				markUse(bid, nd.arg2)
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 			case irLoad:
 				markUse(bid, nd.arg0)
 				if nd.sub&irMemConstBaseFlag != 0 {
@@ -7845,7 +7982,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
 				irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 				irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
-				irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64:
+				irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary:
 				markUse(bid, nd.arg0)
 			default:
 				markUse(bid, nd.arg0)
@@ -8066,11 +8203,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				for i := uint16(0); i < nd.arg1; i++ {
 					extend(f.extraArgs[nd.arg0+i], usePos)
 				}
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				extend(nd.arg0, usePos)
 				extend(nd.arg1, usePos)
 				extend(nd.arg2, usePos)
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 			case irLoad:
 				extend(nd.arg0, usePos)
 				if nd.sub&irMemConstBaseFlag != 0 {
@@ -8094,7 +8231,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
 				irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 				irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
-				irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64:
+				irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary:
 				extend(nd.arg0, usePos)
 			default:
 				extend(nd.arg0, usePos)
@@ -8247,14 +8384,14 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					addW(av, w)
 					noteUse(av, upos)
 				}
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				addW(nd.arg0, w)
 				addW(nd.arg1, w)
 				addW(nd.arg2, w)
 				noteUse(nd.arg0, upos)
 				noteUse(nd.arg1, upos)
 				noteUse(nd.arg2, upos)
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop,
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop,
 				irConstI32, irConstI64, irConstF32, irConstF64:
 			default:
 				addW(nd.arg0, w)
@@ -8288,7 +8425,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		if nd.op != irParam {
 			break
 		}
-		if nd.typ.isFloat() {
+		if irIsFPBank(nd.typ) {
 			if (fpP >= 2 || (fpP == 0 && !hasBulkOrGrow)) && fpP < len(fpArgRegs) {
 				hintRegOf[i] = fpArgRegs[fpP]
 			}
@@ -8305,7 +8442,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		if !hasBulkOrGrow && b.term == irTermReturn && b.termCond != railIRNoVal && int(b.termCond) < nNodes {
 			rn := &f.nodes[b.termCond]
 			if !rn.dead && !rn.op.isConst() && hintRegOf[b.termCond] == regNone {
-				if rn.typ.isFloat() {
+				if irIsFPBank(rn.typ) {
 					hintRegOf[b.termCond] = 0
 				} else {
 					hintRegOf[b.termCond] = X0
@@ -8318,7 +8455,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				continue
 			}
 			if !hasBulkOrGrow && nd.typ != mtNone && hintRegOf[nid] == regNone {
-				if nd.typ.isFloat() {
+				if irIsFPBank(nd.typ) {
 					hintRegOf[nid] = 0
 				} else {
 					hintRegOf[nid] = X0
@@ -8335,14 +8472,14 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			for j := uint16(0); j < nArgs; j++ {
 				av := f.extraArgs[nd.arg0+j]
 				if int(av) >= nNodes || f.nodes[av].op.isConst() {
-					if int(av) < nNodes && f.nodes[av].typ.isFloat() {
+					if int(av) < nNodes && irIsFPBank(f.nodes[av].typ) {
 						fpA++
 					} else {
 						gpA++
 					}
 					continue
 				}
-				if f.nodes[av].typ.isFloat() {
+				if irIsFPBank(f.nodes[av].typ) {
 					if (fpA >= 2 || (fpA == 0 && !hasBulkOrGrow)) && fpA < len(fpArgRegs) && hintRegOf[av] == regNone {
 						hintRegOf[av] = fpArgRegs[fpA]
 					}
@@ -8481,11 +8618,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					continue
 				}
 				switch nd.op {
-				case irSelect, irMemCopy, irMemFill:
+				case irSelect, irMemCopy, irMemFill, irV128Ternary:
 					setCur(nd.arg0)
 					setCur(nd.arg1)
 					setCur(nd.arg2)
-				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 				case irLoad:
 					setCur(nd.arg0)
 					if nd.sub&irMemConstBaseFlag != 0 {
@@ -8509,7 +8646,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
 					irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 					irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
-					irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64:
+					irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary:
 					setCur(nd.arg0)
 				default:
 					setCur(nd.arg0)
@@ -8656,7 +8793,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			continue
 		}
 		nd := &f.nodes[v]
-		if nd.op == irGlobalGet && !nd.typ.isFloat() && len(roModGlobals) > 0 {
+		if nd.op == irGlobalGet && !irIsFPBank(nd.typ) && len(roModGlobals) > 0 {
 			if mr, ok := roModGlobals[nd.imm32]; ok {
 				nd.physReg = mr
 				continue
@@ -8689,7 +8826,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			start:   ivStart[v],
 			end:     ivEnd[v],
 			weight:  density,
-			isFloat: nd.typ.isFloat(),
+			isFloat: irIsFPBank(nd.typ),
 			isConst: nd.op.isConst(),
 			hintReg: hintRegOf[v],
 		}
@@ -8847,11 +8984,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					if nd.op == irCallIndirect {
 						markNoDemote(nd.arg2)
 					}
-				case irSelect, irMemCopy, irMemFill:
+				case irSelect, irMemCopy, irMemFill, irV128Ternary:
 					markNoDemote(nd.arg0)
 					markNoDemote(nd.arg1)
 					markNoDemote(nd.arg2)
-				case irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable:
+				case irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable:
 				default:
 					markNoDemote(nd.arg0)
 					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
@@ -8927,11 +9064,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 							return true
 						}
 					}
-				case irSelect, irMemCopy, irMemFill:
+				case irSelect, irMemCopy, irMemFill, irV128Ternary:
 					if nodeUsesVal(nd.arg0, target) || nodeUsesVal(nd.arg1, target) || nodeUsesVal(nd.arg2, target) {
 						return true
 					}
-				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 				case irLoad:
 					if nodeUsesVal(nd.arg0, target) || (nd.sub&irMemConstBaseFlag != 0 && nodeUsesVal(nd.arg2, target)) {
 						return true
@@ -9058,7 +9195,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			if pick == regNone {
 				nd := &f.nodes[iv.val]
 				if nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes && nd.op != irPhi && nd.op != irCall && nd.op != irCallIndirect && nd.op != irParam && !nd.op.isConst() {
-					if a0 := &f.nodes[nd.arg0]; a0.typ.isFloat() == isFloat && a0.physReg != regNone && !usedMask.has(a0.physReg) && (!iv.crossCall || !clob.has(a0.physReg)) && !(noCallee && calleeSavedGP.has(a0.physReg)) {
+					if a0 := &f.nodes[nd.arg0]; irIsFPBank(a0.typ) == isFloat && a0.physReg != regNone && !usedMask.has(a0.physReg) && (!iv.crossCall || !clob.has(a0.physReg)) && !(noCallee && calleeSavedGP.has(a0.physReg)) {
 						if isFloat || !excludeGP.has(a0.physReg) {
 							pick = a0.physReg
 						}
@@ -9300,14 +9437,14 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			cs := &f.callSites[ci]
 			callNd := &f.nodes[cs.nodeID]
 			callReg := callNd.physReg
-			callFloat := callNd.typ.isFloat()
+			callFloat := irIsFPBank(callNd.typ)
 			noteCSLive := func(v uint16) {
 				vNd := &f.nodes[v]
 				r := vNd.physReg
 				if r == regNone {
 					return
 				}
-				vFloat := vNd.typ.isFloat()
+				vFloat := irIsFPBank(vNd.typ)
 				if callReg == r && callFloat == vFloat {
 					return
 				}
@@ -9330,6 +9467,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 			}
 			n := cs.saveGP.count() + cs.saveFP.count()
+			if f.hasV128 && cs.saveFP != 0 {
+				n = cs.saveGP.count() + 1 + 2*cs.saveFP.count()
+			}
 			if n > 0 {
 				if n > f.callSaveSlots {
 					f.callSaveSlots = n
@@ -9634,7 +9774,7 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 				}
 				nd := &f.nodes[v]
 				if nd.physReg != regNone {
-					if nd.typ.isFloat() {
+					if irIsFPBank(nd.typ) {
 						fp = fp.add(nd.physReg)
 					} else {
 						gp = gp.add(nd.physReg)
@@ -9740,7 +9880,7 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 					if inp.pred == bid && inp.val != railIRNoVal && int(inp.val) < nNodes {
 						sn := &f.nodes[inp.val]
 						if sn.physReg != regNone {
-							if sn.typ.isFloat() {
+							if irIsFPBank(sn.typ) {
 								forbFP = forbFP.add(sn.physReg)
 							} else {
 								forbGP = forbGP.add(sn.physReg)
@@ -9767,7 +9907,7 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 			}
 			vn := &f.nodes[v]
 			if vn.physReg != regNone {
-				if vn.typ.isFloat() {
+				if irIsFPBank(vn.typ) {
 					afterFP = afterFP.add(vn.physReg)
 				} else {
 					afterGP = afterGP.add(vn.physReg)
@@ -9804,7 +9944,7 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 			}
 			if pnid, ok := phiSrcMap[nid]; ok && !multiFeed[nid] && !testLiveIn(targetSucc, nid) && !testLiveIn(otherSucc, nid) {
 				targetReg := f.nodes[pnid].physReg
-				isFP := nd.typ.isFloat()
+				isFP := irIsFPBank(nd.typ)
 				// Check targetReg is not forbidden at exit, not touched by any later
 				// instruction in b, and not read by any OTHER Phi in targetSucc from bid.
 				conflict := false
@@ -9824,7 +9964,7 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 							inp := f.phiInputs[op.inStart+uint32(i)]
 							if inp.pred == bid && inp.val != railIRNoVal && int(inp.val) < nNodes {
 								sn := &f.nodes[inp.val]
-								if sn.physReg == targetReg && sn.typ.isFloat() == isFP {
+								if sn.physReg == targetReg && irIsFPBank(sn.typ) == isFP {
 									conflict = true
 									break
 								}
@@ -9842,18 +9982,18 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 			}
 			// Record nid's def reg and operand regs into afterGP/afterFP for earlier nodes.
 			if nd.physReg != regNone {
-				if nd.typ.isFloat() {
+				if irIsFPBank(nd.typ) {
 					afterFP = afterFP.add(nd.physReg)
 				} else {
 					afterGP = afterGP.add(nd.physReg)
 				}
 			}
 			switch nd.op {
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				noteValReg(nd.arg0, 0)
 				noteValReg(nd.arg1, 0)
 				noteValReg(nd.arg2, 0)
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 			case irLoad:
 				noteValReg(nd.arg0, 0)
 				if nd.sub&irMemConstBaseFlag != 0 {
@@ -9881,7 +10021,7 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 			for _, pid := range b.phis {
 				p := &f.nodes[pid]
 				if !p.dead && p.physReg != regNone {
-					if p.typ.isFloat() {
+					if irIsFPBank(p.typ) {
 						phiFP = phiFP.add(p.physReg)
 					} else {
 						phiGP = phiGP.add(p.physReg)
@@ -9895,7 +10035,7 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 				}
 				nd := &f.nodes[pid]
 				targetReg := f.nodes[pnid].physReg
-				isFP := nd.typ.isFloat()
+				isFP := irIsFPBank(nd.typ)
 				conflict := false
 				if isFP {
 					conflict = forbFP.has(targetReg) || afterFP.has(targetReg) || inFP.has(targetReg) || phiFP.has(targetReg)
@@ -9912,7 +10052,7 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 							inp := f.phiInputs[op.inStart+uint32(i)]
 							if inp.pred == bid && inp.val != railIRNoVal && int(inp.val) < nNodes {
 								sn := &f.nodes[inp.val]
-								if sn.physReg == targetReg && sn.typ.isFloat() == isFP {
+								if sn.physReg == targetReg && irIsFPBank(sn.typ) == isFP {
 									conflict = true
 									break
 								}
@@ -10083,7 +10223,7 @@ func (f *irFunc) promoteSpilledLoopValues(
 				}
 				nd := &f.nodes[v]
 				if nd.physReg != regNone {
-					if nd.typ.isFloat() {
+					if irIsFPBank(nd.typ) {
 						bodyUsedFP = bodyUsedFP.add(nd.physReg)
 					} else {
 						bodyUsedGP = bodyUsedGP.add(nd.physReg)
@@ -10254,11 +10394,11 @@ func (f *irFunc) promoteSpilledLoopValues(
 							for k := uint16(0); k < nd.arg1; k++ {
 								noteCand(f.extraArgs[nd.arg0+k])
 							}
-						case irSelect, irMemCopy, irMemFill:
+						case irSelect, irMemCopy, irMemFill, irV128Ternary:
 							noteCand(nd.arg0)
 							noteCand(nd.arg1)
 							noteCand(nd.arg2)
-						case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+						case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 						case irLoad:
 							noteCand(nd.arg0)
 							if nd.sub&irMemConstBaseFlag != 0 {
@@ -10325,7 +10465,7 @@ func (f *irFunc) promoteSpilledLoopValues(
 						vNd := &f.nodes[c.v]
 						var r Reg = regNone
 						needsCallSave := false
-						if vNd.typ.isFloat() {
+						if irIsFPBank(vNd.typ) {
 							if fpIdx < len(freeFP) {
 								r = freeFP[fpIdx]
 								fpIdx++
@@ -10387,7 +10527,7 @@ func (f *irFunc) promoteSpilledLoopValues(
 							f.fused = append(f.fused, false)
 						}
 						hdr.phis = append(hdr.phis, newID)
-						if vNd.typ.isFloat() {
+						if irIsFPBank(vNd.typ) {
 							if calleeSavedFP.has(r) {
 								f.usedCSFP = f.usedCSFP.add(r)
 							}
@@ -10406,7 +10546,7 @@ func (f *irFunc) promoteSpilledLoopValues(
 							for _, ci := range loopCalls {
 								cs := &f.callSites[ci]
 								added := false
-								if vNd.typ.isFloat() {
+								if irIsFPBank(vNd.typ) {
 									if cs.clobFP.has(r) {
 										cs.saveFP = cs.saveFP.add(r)
 										added = true
@@ -10419,6 +10559,9 @@ func (f *irFunc) promoteSpilledLoopValues(
 								}
 								if added {
 									n := cs.saveGP.count() + cs.saveFP.count()
+									if f.hasV128 && cs.saveFP != 0 {
+										n = cs.saveGP.count() + 1 + 2*cs.saveFP.count()
+									}
 									if n > f.callSaveSlots {
 										f.callSaveSlots = n
 									}
@@ -10454,11 +10597,11 @@ func (f *irFunc) promoteSpilledLoopValues(
 									for k := uint16(0); k < nd.arg1; k++ {
 										f.extraArgs[nd.arg0+k] = subVal(f.extraArgs[nd.arg0+k])
 									}
-								case irSelect, irMemCopy, irMemFill:
+								case irSelect, irMemCopy, irMemFill, irV128Ternary:
 									nd.arg0 = subVal(nd.arg0)
 									nd.arg1 = subVal(nd.arg1)
 									nd.arg2 = subVal(nd.arg2)
-								case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+								case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 								case irLoad:
 									nd.arg0 = subVal(nd.arg0)
 									if nd.sub&irMemConstBaseFlag != 0 {
@@ -10612,7 +10755,7 @@ func (f *irFunc) fillBlockHoleRegisters(
 			}
 			und := &f.nodes[u]
 			if und.physReg != regNone {
-				if und.typ.isFloat() {
+				if irIsFPBank(und.typ) {
 					boundFP = boundFP.add(und.physReg)
 				} else {
 					boundGP = boundGP.add(und.physReg)
@@ -10713,7 +10856,7 @@ func (f *irFunc) fillBlockHoleRegisters(
 					v:        nid,
 					startPos: nd.pos,
 					endPos:   nd.pos,
-					isFloat:  nd.typ.isFloat(),
+					isFloat:  irIsFPBank(nd.typ),
 				})
 			}
 		}
@@ -10759,11 +10902,11 @@ func (f *irFunc) fillBlockHoleRegisters(
 				for k := uint16(0); k < nd.arg1; k++ {
 					noteUse(uPos, f.extraArgs[nd.arg0+k])
 				}
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				noteUse(uPos, nd.arg0)
 				noteUse(uPos, nd.arg1)
 				noteUse(uPos, nd.arg2)
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 			case irLoad:
 				noteUse(uPos, nd.arg0)
 				if nd.sub&irMemConstBaseFlag != 0 {
@@ -10812,7 +10955,7 @@ func (f *irFunc) fillBlockHoleRegisters(
 			if r == regNone || int(r) >= 32 {
 				continue
 			}
-			if nd.typ.isFloat() {
+			if irIsFPBank(nd.typ) {
 				if !boundFP.has(r) {
 					fpSpans[r] = append(fpSpans[r], regSpan{start: nd.pos, end: endPos})
 				}
@@ -11111,7 +11254,7 @@ func (f *irFunc) lendLoopRegisters(
 			}
 			nd := &f.nodes[v]
 			if nd.physReg != regNone {
-				if nd.typ.isFloat() {
+				if irIsFPBank(nd.typ) {
 					*dstFP = dstFP.add(nd.physReg)
 				} else {
 					*dstGP = dstGP.add(nd.physReg)
@@ -11175,7 +11318,7 @@ func (f *irFunc) lendLoopRegisters(
 						v:        nid,
 						startPos: nd.pos,
 						endPos:   nd.pos,
-						isFloat:  nd.typ.isFloat(),
+						isFloat:  irIsFPBank(nd.typ),
 					})
 				}
 				if nd.op == irMemCopy || nd.op == irMemFill || nd.op == irMemGrow {
@@ -11245,11 +11388,11 @@ func (f *irFunc) lendLoopRegisters(
 					for k := uint16(0); k < nd.arg1; k++ {
 						noteUse(bid, uPos, f.extraArgs[nd.arg0+k], false)
 					}
-				case irSelect, irMemCopy, irMemFill:
+				case irSelect, irMemCopy, irMemFill, irV128Ternary:
 					noteUse(bid, uPos, nd.arg0, false)
 					noteUse(bid, uPos, nd.arg1, false)
 					noteUse(bid, uPos, nd.arg2, false)
-				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 				case irLoad:
 					noteUse(bid, uPos, nd.arg0, false)
 					if nd.sub&irMemConstBaseFlag != 0 {
@@ -11309,7 +11452,7 @@ func (f *irFunc) lendLoopRegisters(
 				und := &f.nodes[u]
 				if und.physReg != regNone && int(und.physReg) < 32 {
 					arr := &gpOwner
-					if und.typ.isFloat() {
+					if irIsFPBank(und.typ) {
 						arr = &fpOwner
 					}
 					if f.hasGCAlloc && und.isGCRef {
@@ -11419,7 +11562,7 @@ func (f *irFunc) lendLoopRegisters(
 				// First try assigning a spilled header Phi of this bank.
 				assignedAny := false
 				for pi, pnid := range spilledPhis {
-					if !phiAssigned[pi] && f.nodes[pnid].typ.isFloat() == isFloat && !(f.hasGCAlloc && callClobGP != 0 && f.nodes[pnid].isGCRef) {
+					if !phiAssigned[pi] && irIsFPBank(f.nodes[pnid].typ) == isFloat && !(f.hasGCAlloc && callClobGP != 0 && f.nodes[pnid].isGCRef) {
 						phiAssigned[pi] = true
 						f.nodes[pnid].physReg = lc.r
 						f.nodes[pnid].homeSlot = railIRNoSlot
@@ -11593,11 +11736,11 @@ func (f *irFunc) elimRedundantZeroExt() {
 				for k := uint16(0); k < nd.arg1; k++ {
 					f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
 				}
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				nd.arg0 = sub(nd.arg0)
 				nd.arg1 = sub(nd.arg1)
 				nd.arg2 = sub(nd.arg2)
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi:
 			case irLoad:
 				nd.arg0 = sub(nd.arg0)
 				if nd.sub&irMemConstBaseFlag != 0 {
@@ -11943,7 +12086,7 @@ func (f *irFunc) dedupConstants() bool {
 				for k := uint16(0); k < nd.arg1; k++ {
 					f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
 				}
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				nd.arg0 = sub(nd.arg0)
 				nd.arg1 = sub(nd.arg1)
 				nd.arg2 = sub(nd.arg2)
@@ -11952,7 +12095,7 @@ func (f *irFunc) dedupConstants() bool {
 			case irStore:
 				nd.arg0 = sub(nd.arg0)
 				nd.arg1 = sub(nd.arg1)
-			case irGlobalGet, irMemSize, irHostConstBase:
+			case irGlobalGet, irMemSize, irHostConstBase, irConstV128:
 			default:
 				nd.arg0 = sub(nd.arg0)
 				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
@@ -12106,7 +12249,7 @@ func (f *irFunc) promoteLoopGlobals(
 		if st.gets == 0 || st.sets == 0 {
 			continue
 		}
-		if st.typ.isFloat() {
+		if irIsFPBank(st.typ) {
 			if fpPromoted >= 6 {
 				continue
 			}
@@ -12208,7 +12351,7 @@ func (f *irFunc) promoteLoopGlobals(
 		for k, bp := range backPreds {
 			f.phiInputs[inStart+1+uint32(k)].val = blkOut[posInBody(bp)]
 		}
-		if st.typ.isFloat() {
+		if irIsFPBank(st.typ) {
 			fpPromoted++
 		} else {
 			gpPromoted++
@@ -12235,7 +12378,7 @@ func (f *irFunc) promoteLoopGlobals(
 				for k := uint16(0); k < nd.arg1; k++ {
 					f.extraArgs[nd.arg0+k] = lookupRemap(f.extraArgs[nd.arg0+k])
 				}
-			case irSelect, irMemCopy, irMemFill:
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
 				nd.arg0 = lookupRemap(nd.arg0)
 				nd.arg1 = lookupRemap(nd.arg1)
 				nd.arg2 = lookupRemap(nd.arg2)
@@ -12250,7 +12393,7 @@ func (f *irFunc) promoteLoopGlobals(
 				if nd.sub&irMemConstBaseFlag != 0 {
 					nd.arg2 = lookupRemap(nd.arg2)
 				}
-			case irGlobalGet, irMemSize, irHostConstBase:
+			case irGlobalGet, irMemSize, irHostConstBase, irConstV128:
 			default:
 				nd.arg0 = lookupRemap(nd.arg0)
 				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
@@ -12495,7 +12638,7 @@ func (f *irFunc) lowerLoopConstDivRem() bool {
 					for k := uint16(0); k < nd.arg1; k++ {
 						f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
 					}
-				case irSelect, irMemCopy, irMemFill:
+				case irSelect, irMemCopy, irMemFill, irV128Ternary:
 					nd.arg0 = sub(nd.arg0)
 					nd.arg1 = sub(nd.arg1)
 					nd.arg2 = sub(nd.arg2)
@@ -12504,7 +12647,7 @@ func (f *irFunc) lowerLoopConstDivRem() bool {
 				case irStore:
 					nd.arg0 = sub(nd.arg0)
 					nd.arg1 = sub(nd.arg1)
-				case irGlobalGet, irMemSize, irHostConstBase:
+				case irGlobalGet, irMemSize, irHostConstBase, irConstV128:
 				default:
 					nd.arg0 = sub(nd.arg0)
 					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
@@ -12733,7 +12876,7 @@ func (f *irFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 				if nd.arg1 != railIRNoVal && nd.op != irPhi && nd.op != irCall && nd.op != irCallIndirect {
 					nd.arg1 = resolve(nd.arg1)
 				}
-				if nd.arg2 != railIRNoVal && (nd.op == irSelect || nd.op == irMemCopy || nd.op == irMemFill || ((nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0)) {
+				if nd.arg2 != railIRNoVal && (nd.op == irSelect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irV128Ternary || ((nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0)) {
 					nd.arg2 = resolve(nd.arg2)
 				}
 			}

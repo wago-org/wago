@@ -249,6 +249,14 @@ func (a *Asm) RorImm(rd, rn Reg, sh uint8, w bool) {
 	}
 }
 
+// Extr is EXTR rd, rn, rm, #sh = ((rn << (W - sh)) | (rm >> sh)).
+func (a *Asm) Extr(rd, rn, rm Reg, sh uint8, w bool) {
+	a.word(wbase(w, 0x13800000, 0x93C00000) | r(rm)<<16 | (uint32(sh)&0x3F)<<10 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
+
 // Variable rotate right.
 func (a *Asm) Rorv32(rd, rn, rm Reg) {
 	a.word(0x1AC02C00 | r(rm)<<16 | r(rn)<<5 | r(rd))
@@ -998,8 +1006,10 @@ func (a *Asm) ldStrQIndexed(indexed uint32, rt, base Reg, disp int32) {
 // modifying the base. off is a signed byte offset, aligned to 16 bytes, in
 // [-1024, 1008]. Keep the explicit validation here: silently truncating the
 // scaled imm7 would turn a compiler mistake into a wrong-address access.
-func (a *Asm) LdpQ(rt, rt2, rn Reg, off int32) { a.pairQ(0xAD400000, rt, rt2, rn, off) }
-func (a *Asm) StpQ(rt, rt2, rn Reg, off int32) { a.pairQ(0xAD000000, rt, rt2, rn, off) }
+func (a *Asm) LdpQ(rt, rt2, rn Reg, off int32)  { a.pairQ(0xAD400000, rt, rt2, rn, off) }
+func (a *Asm) StpQ(rt, rt2, rn Reg, off int32)  { a.pairQ(0xAD000000, rt, rt2, rn, off) }
+func (a *Asm) LdnpQ(rt, rt2, rn Reg, off int32) { a.pairQ(0xAC400000, rt, rt2, rn, off) }
+func (a *Asm) StnpQ(rt, rt2, rn Reg, off int32) { a.pairQ(0xAC000000, rt, rt2, rn, off) }
 
 func (a *Asm) pairQ(base uint32, rt, rt2, rn Reg, off int32) {
 	if off < -1024 || off > 1008 || off&15 != 0 {
@@ -1707,6 +1717,25 @@ func (a *Asm) StrQIdx(rn, rm, rt Reg, disp int32) {
 	a.word(0x3CA06800 | r(XZR)<<16 | r(X16)<<5 | r(rt))
 }
 
+func (a *Asm) LdrQIdxUXTW(rt, rn, rm Reg) {
+	a.word(0x3CE04800 | r(rm)<<16 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(rt))
+	}
+}
+func (a *Asm) LdrQIdxUXTWScaled(rt, rn, rm Reg) {
+	a.word(0x3CE05800 | r(rm)<<16 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(rt))
+	}
+}
+func (a *Asm) StrQIdxUXTW(rt, rn, rm Reg) {
+	a.word(0x3CA04800 | r(rm)<<16 | r(rn)<<5 | r(rt))
+}
+func (a *Asm) StrQIdxUXTWScaled(rt, rn, rm Reg) {
+	a.word(0x3CA05800 | r(rm)<<16 | r(rn)<<5 | r(rt))
+}
+
 // LeaSP computes rd = SP + signed off; large offsets can clobber X16.
 func (a *Asm) LeaSP(rd Reg, off int32) {
 	a.materializeBaseDisp(rd, SP, off)
@@ -2157,15 +2186,18 @@ func (a *Asm) neon3(base uint32, bytes int, dst, n, m Reg) {
 
 }
 
-func (a *Asm) NeonAddB(dst, n, m Reg)  { a.neon3(0x4E208400, 1, dst, n, m) }
-func (a *Asm) NeonAddH(dst, n, m Reg)  { a.neon3(0x4E208400, 2, dst, n, m) }
-func (a *Asm) NeonAddS(dst, n, m Reg)  { a.neon3(0x4E208400, 4, dst, n, m) }
-func (a *Asm) NeonAddpS(dst, n, m Reg) { a.neon3(0x4E20BC00, 4, dst, n, m) }
-func (a *Asm) NeonAddD(dst, n, m Reg)  { a.neon3(0x4E208400, 8, dst, n, m) }
-func (a *Asm) NeonSubB(dst, n, m Reg)  { a.neon3(0x6E208400, 1, dst, n, m) }
-func (a *Asm) NeonSubH(dst, n, m Reg)  { a.neon3(0x6E208400, 2, dst, n, m) }
-func (a *Asm) NeonSubS(dst, n, m Reg)  { a.neon3(0x6E208400, 4, dst, n, m) }
-func (a *Asm) NeonSubD(dst, n, m Reg)  { a.neon3(0x6E208400, 8, dst, n, m) }
+func (a *Asm) NeonAddB(dst, n, m Reg)   { a.neon3(0x4E208400, 1, dst, n, m) }
+func (a *Asm) NeonAddH(dst, n, m Reg)   { a.neon3(0x4E208400, 2, dst, n, m) }
+func (a *Asm) NeonAddS(dst, n, m Reg)   { a.neon3(0x4E208400, 4, dst, n, m) }
+func (a *Asm) NeonAddpB(dst, n, m Reg)  { a.neon3(0x4E20BC00, 1, dst, n, m) }
+func (a *Asm) NeonAddpH(dst, n, m Reg)  { a.neon3(0x4E20BC00, 2, dst, n, m) }
+func (a *Asm) NeonAddpS(dst, n, m Reg)  { a.neon3(0x4E20BC00, 4, dst, n, m) }
+func (a *Asm) NeonUmaxpS(dst, n, m Reg) { a.neon3(0x6E20A400, 4, dst, n, m) }
+func (a *Asm) NeonAddD(dst, n, m Reg)   { a.neon3(0x4E208400, 8, dst, n, m) }
+func (a *Asm) NeonSubB(dst, n, m Reg)   { a.neon3(0x6E208400, 1, dst, n, m) }
+func (a *Asm) NeonSubH(dst, n, m Reg)   { a.neon3(0x6E208400, 2, dst, n, m) }
+func (a *Asm) NeonSubS(dst, n, m Reg)   { a.neon3(0x6E208400, 4, dst, n, m) }
+func (a *Asm) NeonSubD(dst, n, m Reg)   { a.neon3(0x6E208400, 8, dst, n, m) }
 
 func (a *Asm) NeonSqaddB(dst, n, m Reg) { a.neon3(0x4E200C00, 1, dst, n, m) }
 func (a *Asm) NeonSqaddH(dst, n, m Reg) { a.neon3(0x4E200C00, 2, dst, n, m) }
@@ -2180,6 +2212,12 @@ func (a *Asm) NeonCmeqB(dst, n, m Reg) { a.neon3(0x6E208C00, 1, dst, n, m) }
 func (a *Asm) NeonCmeqH(dst, n, m Reg) { a.neon3(0x6E208C00, 2, dst, n, m) }
 func (a *Asm) NeonCmeqS(dst, n, m Reg) { a.neon3(0x6E208C00, 4, dst, n, m) }
 func (a *Asm) NeonCmeqD(dst, n, m Reg) { a.neon3(0x6E208C00, 8, dst, n, m) }
+func (a *Asm) NeonCmeqZero(dst, n Reg, bytes int) {
+	a.word(0x4E209800 | neonSize(bytes)<<22 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
 func (a *Asm) NeonCmgtB(dst, n, m Reg) { a.neon3(0x4E203400, 1, dst, n, m) }
 func (a *Asm) NeonCmgtH(dst, n, m Reg) { a.neon3(0x4E203400, 2, dst, n, m) }
 func (a *Asm) NeonCmgtS(dst, n, m Reg) { a.neon3(0x4E203400, 4, dst, n, m) }
@@ -2733,6 +2771,30 @@ func (a *Asm) NeonDupGprD(dst, src Reg) {
 // NeonMoviB broadcasts an eight-bit immediate to all sixteen byte lanes.
 func (a *Asm) NeonMoviB(dst Reg, imm uint8) {
 	a.word(0x4F00E400 | uint32(imm&0xe0)<<11 | uint32(imm&0x1f)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
+
+// NeonMoviH broadcasts an 8-bit immediate (optionally shifted left by 8) to all eight 16-bit lanes.
+func (a *Asm) NeonMoviH(dst Reg, imm uint8, lsl8 bool) {
+	base := uint32(0x4F008400)
+	if lsl8 {
+		base = 0x4F00A400
+	}
+	a.word(base | uint32(imm&0xe0)<<11 | uint32(imm&0x1f)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
+
+// NeonMvniH broadcasts the bitwise NOT of an 8-bit immediate (optionally shifted left by 8) to all eight 16-bit lanes.
+func (a *Asm) NeonMvniH(dst Reg, imm uint8, lsl8 bool) {
+	base := uint32(0x6F008400)
+	if lsl8 {
+		base = 0x6F00A400
+	}
+	a.word(base | uint32(imm&0xe0)<<11 | uint32(imm&0x1f)<<5 | r(dst))
 	if regallocCheckEnabled {
 		a.regallocFPWrites(uint32(1) << r(dst))
 	}

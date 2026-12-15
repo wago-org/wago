@@ -22,10 +22,42 @@ func (f *fn) emitFloatConstPool() error {
 		return nil
 	}
 	poolStart := f.a.Len()
-	if poolStart&7 != 0 {
+	hasV128 := false
+	for _, c := range f.scratchState().floatPool {
+		if c.v128 {
+			hasV128 = true
+			break
+		}
+	}
+	if hasV128 {
+		for f.a.Len()&15 != 0 {
+			f.a.B = append(f.a.B, 0, 0, 0, 0)
+		}
+		for _, c := range f.scratchState().floatPool {
+			if !c.v128 {
+				continue
+			}
+			off := f.a.Len()
+			var raw [16]byte
+			binary.LittleEndian.PutUint64(raw[0:8], c.bits)
+			binary.LittleEndian.PutUint64(raw[8:16], c.hiBits)
+			f.a.B = append(f.a.B, raw[:]...)
+			for head := c.head; head != 0; {
+				s := f.scratchState().floatPoolSites[head-1]
+				if !f.a.PatchLiteral19(int(s.off), off) {
+					return fmt.Errorf("arm64: v128 literal at %d is out of range from load at %d", off, s.off)
+				}
+				head = s.next
+			}
+		}
+	}
+	if f.a.Len()&7 != 0 {
 		f.a.B = append(f.a.B, 0, 0, 0, 0)
 	}
 	for _, c := range f.scratchState().floatPool {
+		if c.v128 {
+			continue
+		}
 		off := f.a.Len()
 		var raw [8]byte
 		binary.LittleEndian.PutUint64(raw[:], c.bits)

@@ -23,9 +23,11 @@ var floatMemoryBorrowEnabled = true
 var floatLiteralPoolEnabled = true
 
 type floatPoolConst struct {
-	bits uint64
-	head uint32 // floatPoolSites index + 1; zero ends the list
-	f64  bool
+	bits   uint64
+	hiBits uint64
+	head   uint32 // floatPoolSites index + 1; zero ends the list
+	f64    bool
+	v128   bool
 }
 
 type floatPoolSite struct {
@@ -452,7 +454,7 @@ func (f *fn) recordFloatLiteral(bits uint64, f64 bool, site int) {
 	}
 	for i := range f.scratchState().floatPool {
 		c := &f.scratchState().floatPool[i]
-		if c.bits == bits && c.f64 == f64 {
+		if !c.v128 && c.bits == bits && c.f64 == f64 {
 			f.scratchState().floatPoolSites = append(f.scratchState().floatPoolSites, floatPoolSite{off: uint32(site), next: c.head})
 			c.head = uint32(len(f.scratchState().floatPoolSites))
 			f.recordPCRelative(site)
@@ -461,6 +463,21 @@ func (f *fn) recordFloatLiteral(bits uint64, f64 bool, site int) {
 	}
 	f.scratchState().floatPoolSites = append(f.scratchState().floatPoolSites, floatPoolSite{off: uint32(site)})
 	f.scratchState().floatPool = append(f.scratchState().floatPool, floatPoolConst{bits: bits, head: uint32(len(f.scratchState().floatPoolSites)), f64: f64})
+	f.recordPCRelative(site)
+}
+
+func (f *fn) recordV128Literal(lo, hi uint64, site int) {
+	for i := range f.scratchState().floatPool {
+		c := &f.scratchState().floatPool[i]
+		if c.v128 && c.bits == lo && c.hiBits == hi {
+			f.scratchState().floatPoolSites = append(f.scratchState().floatPoolSites, floatPoolSite{off: uint32(site), next: c.head})
+			c.head = uint32(len(f.scratchState().floatPoolSites))
+			f.recordPCRelative(site)
+			return
+		}
+	}
+	f.scratchState().floatPoolSites = append(f.scratchState().floatPoolSites, floatPoolSite{off: uint32(site)})
+	f.scratchState().floatPool = append(f.scratchState().floatPool, floatPoolConst{bits: lo, hiBits: hi, head: uint32(len(f.scratchState().floatPoolSites)), v128: true})
 	f.recordPCRelative(site)
 }
 

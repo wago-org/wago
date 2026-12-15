@@ -12,6 +12,9 @@ package arm64
 func (f *fn) scalarLoopFloatLiteral(site int) (uint64, bool, bool) {
 	sc := f.scratchState()
 	for _, c := range sc.floatPool {
+		if c.v128 {
+			continue
+		}
 		for head := c.head; head != 0; {
 			s := sc.floatPoolSites[head-1]
 			if int(s.off) == site {

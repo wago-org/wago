@@ -21,7 +21,7 @@ import (
 // scalarOff so the existing scalar loop handles the remaining 1..VL tail
 // iterations with 100% exact Wasm semantics. Returns -1 when not applicable.
 func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
-	if !e.f.guardMode {
+	if !e.f.guardMode || e.ir.hasV128 {
 		return -1
 	}
 	b := &e.ir.blocks[bid]

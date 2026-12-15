@@ -406,8 +406,8 @@ func arm64ScanClobbersWithBL(code []byte, allowDirectBL bool) (gp, fp regMask) {
 				}
 				continue
 			}
-			// Load/Store Register Pair (bits 29:27 = xx0, bits 25:23 = 001/010/011)
-			if (w>>27)&0x7 == 0x5 && (op2 == 1 || op2 == 2 || op2 == 3) {
+			// Load/Store Register Pair (non-temporal/pre/offset/post: bits 29:27 = 101, bits 25:23 = 000..011)
+			if (w>>27)&0x7 == 0x5 && op2 <= 3 {
 				isLoad := (w>>22)&1 != 0
 				if isLoad {
 					if isSIMD {
