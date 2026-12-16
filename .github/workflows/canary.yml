@@ -122,7 +122,7 @@ jobs:
         run: |
           parent=$(git rev-parse "$SOURCE_SHA^1" 2>/dev/null || true)
           native=true
-          if [ -n "$parent" ]; then
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && [ -n "$parent" ]; then
             native=false
             while IFS= read -r path; do
               case "$path" in
