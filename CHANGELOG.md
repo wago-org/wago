@@ -6,26 +6,43 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ## [Unreleased]
 
+## [v0.1.0-beta.18] - 2026-12-15
+
 ### Added
 
-- Gate optional AMD64 (`sse`, `bitcount`, `bmi`, `avx`, `fma`, `avx2`, `avx512`) and ARM64 (`lse`, `pmull`) CPU feature families behind host detection, `wago config` (`cpu.*`), CLI flags (`--cpu-baseline`, `--cpu-<family>`, `--no-cpu-<family>` on `wago run` and `wago compile`), `RuntimeConfig` methods, and build tags (`wago_cpu_baseline`, `wago_no_cpu_<family>`), with runtime CPU requirement validation for compiled/standalone artifacts.
+- Gate optional AMD64 (`sse`, `bitcount`, `bmi`, `avx`, `fma`, `avx2`, `avx512`) and ARM64 (`lse`, `pmull`) CPU feature families behind host detection, `wago config` (`cpu.*`), CLI flags (`--cpu-baseline`, `--cpu-<family>`, `--no-cpu-<family>` on `wago run` and `wago compile`), `RuntimeConfig` methods, and build tags (`wago_cpu_baseline`, `wago_no_cpu_<family>`), with runtime CPU requirement validation for compiled and standalone artifacts.
+  ([#1107](https://github.com/wago-org/wago/pull/1107))
+- Re-implement WasmGC with a shared Railshot GC ABI, uniform 32-bit `WasmRef` object layout, 16 GiB virtual cage with a 64 KiB null guard page, and store-selectable collectors: `GCProfileBump` (pure bump allocator for short-lived workloads), `GCProfileSluice` (zero-thread copying nursery with stack-pooled locality), and `GCProfileDredge` (concurrent background collector for long-lived workloads).
+  ([#1095](https://github.com/wago-org/wago/pull/1095))
+- Add a P-retaining `SIGURG` scheduler with full-context ARM64 continuation on `darwin/arm64` to prevent OS thread proliferation under high CPU fan-out while keeping guest loops poll-free, and replace fixed 256/4096 mapping registry limits with growable append-only overflow segments on `darwin/arm64`, `linux/amd64`, and `linux/arm64`.
+  ([#1103](https://github.com/wago-org/wago/pull/1103))
 
 ### Changed
 
+- Add general-purpose ARM64 RailIR and runtime optimizations: full Wasm `v128` (`0xfd`) lowering in RailIR, software-pipelined streaming `memory.copy`/`memory.fill` using `LDNP`/`STNP`, inline local-global storage and private-global SSA promotion, NEON `i8x16.bitmask` tree reductions, hardware `PMULL` prefix-XOR, and loop layout/unrolling and scalar/flag-fusion passes.
+  ([#1106](https://github.com/wago-org/wago/pull/1106))
 - Optimize WasmGC compilation and execution across Railshot shared passes and ARM64/AMD64 backends for `SLUICE`, `DREDGE`, and `BUMP` collectors:
   - Enable `RailIR` SSA lowering for `struct.new*`, constant-length `array.new*`, callee-saved register allocation (`X21..X25`, `V8..V15`) across non-GC-ref intervals, direct register-ABI `call_ref`, statically-typed `ref.cast`/`ref.test` elision, SSA bounds/null-check elimination, LICM/CSE of GC metadata, and constant-index array folding.
   - Add shared WasmGC bytecode optimizations (closed-world `call_ref` devirtualization, tail-call promotion, and tail-recursion-to-loop lowering) gated strictly to modules requiring `CoreFeatureGC`.
   - Accelerate `BUMP` (`GCProfileBump`) while keeping it a pure bump allocator: geometrically growing contiguous bump slabs (`64 KiB` → `8 MiB`), inline large bump allocations (`<= 4 MiB`), instantiation-time const-expr pretenuring + post-`(start)` card-aligned high-water checkpointing (`CheckpointBumpInit`) enabling O(1) L1-hot clean-boundary rewinds, single-pass raw array/struct initialization, and zero-lock/zero-defer `BUMP` helper dispatch.
-- Implement the Switchyard register allocation and regional optimization architecture across ARM64 and AMD64:
+  ([#1101](https://github.com/wago-org/wago/pull/1101))
+- Implement the Switchyard register allocation, regional optimization, and zero-syscall lazy instantiation architecture across ARM64 and AMD64:
   - Lift module-wide internal callee-saved ABI exclusions for tail calls (`return_call*`), exception handling (`try_table`), and WasmGC non-reference scalars, expanding ARM64 callee-saved GP capacity (`X19..X25`, plus `X27` in guard mode) and adding internal callee-saved GP support on AMD64 (`RBP`, `R12..R14`, plus `R15` in guard mode).
   - Add architecture-neutral Switchyard `MachineEnv`, `RegOwner`, declarative `RecipeHeader` + encoder write audit, `HomeHull` $O(H \log H)$ spill-slot packer, `railverify`, 9-reason `TrafficLedger`, Tarjan SCC wave analysis, 3-class loop residency planner, and Level-2 `RailIR` with phase-overlaid `91.25 / 395.50 / 891.00 KiB` arenas, deterministic blocking `1.25 MiB` `ArenaPool`, and offline-calibrated critical-path admission controller.
   - Enable Use-Gap Lending and EH/WasmGC-safe call-free loop leasing on ARM64 and register-only control-flow merges on AMD64.
+  ([#1099](https://github.com/wago-org/wago/pull/1099))
+- Add general-purpose Railshot codegen optimizations across ARM64 and AMD64, including callee-saved ABI/FP summaries, basic-block memory load caching, frame load forwarding, and improved loop-local leasing.
+  ([#1098](https://github.com/wago-org/wago/pull/1098))
 
 ### Fixed
 
-- Fix WasmGC collector, ABI, and optimizer soundness issues across ARM64, AMD64, and shared passes (concurrent sweep/evacuation card clearing, SATB barrier register preservation, `table.fill`/`table.grow`/`array.new_elem` barriers, closed-world externref/funcref checks, multi-memory memarg decoding, `rec`-group-local type resolution, and typed-reference `0x63`/`0x64` blocktype decoding in GC root-map/leaf scanners).
-- Enforce full-footprint 64 KiB hardware null-guard bounds (`offset + access_width <= 65536`) in ARM64 and AMD64 WasmGC fast paths, and formalize SATB/card-mark separation and `base + delta` derived pointer re-derivation.
+- Fix ARM64 RailIR miscompilations in `flagsOnly` fused `select` branch terminators, hole-aware inner-loop Phi coalescing with dependent rematerialization, and scaled-load host-base demotion.
+- Fix ARM64 and AMD64 register-allocation, prologue move-ordering, and spill-slot lifetime bugs, and decouple `funcSigLocalRegABI` from the TinyGo host prepared-entry argument cap so wide-parameter `call_indirect` table descriptors match the internal register ABI.
+  ([#1105](https://github.com/wago-org/wago/pull/1105))
 - Fix soundness, concurrency, signal/guard-page, public Go API, and CLI/manager/standalone bugs across compiler backends (ARM64/AMD64/RISC-V 64), runtime scheduler/overflow registries, WasmGC fast paths, and CLI commands (`wago run`, `wago compile`, `wago init`, `wago cache`, `wago version`, `wago module`, `wago config`).
+  ([#1104](https://github.com/wago-org/wago/pull/1104))
+- Fix WasmGC collector, ABI, and optimizer soundness issues across ARM64, AMD64, and shared passes (concurrent sweep/evacuation card clearing, SATB barrier register preservation, `table.fill`/`table.grow`/`array.new_elem` barriers, closed-world externref/funcref checks, multi-memory memarg decoding, `rec`-group-local type resolution, and typed-reference `0x63`/`0x64` blocktype decoding in GC root-map/leaf scanners), and enforce full-footprint 64 KiB hardware null-guard bounds (`offset + access_width <= 65536`) with formalized SATB/card-mark separation and `base + delta` derived pointer re-derivation.
+  ([#1101](https://github.com/wago-org/wago/pull/1101))
 
 ## [v0.1.0-beta.17] - 2026-12-10
 
@@ -1155,7 +1172,8 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
   incomplete typed-select immediate decoding.
 - Fixed Beta discovery and retracted legacy tagged Canary module versions.
 
-[Unreleased]: https://github.com/wago-org/wago/compare/v0.1.0-beta.17...HEAD
+[Unreleased]: https://github.com/wago-org/wago/compare/v0.1.0-beta.18...HEAD
+[v0.1.0-beta.18]: https://github.com/wago-org/wago/compare/v0.1.0-beta.17...v0.1.0-beta.18
 [v0.1.0-beta.17]: https://github.com/wago-org/wago/compare/v0.1.0-beta.16...v0.1.0-beta.17
 [v0.1.0-beta.16]: https://github.com/wago-org/wago/compare/ccc1e1cacf9e45f1f8cb75198e7e1a488396ad81...v0.1.0-beta.16
 [v0.1.0-beta.15]: https://github.com/wago-org/wago/compare/v0.1.0-beta.14...v0.1.0-beta.15

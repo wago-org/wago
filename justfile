@@ -42,7 +42,7 @@ ci:
     scripts/ci-local.sh
 
 # Dispatch the guarded GitHub Actions release workflow for an exact main commit.
-# The workflow performs CI qualification, stress testing, builds, and publication.
+# The workflow verifies CI qualification and prebuilt canary artifacts, then tags and publishes the release.
 release version source_sha='':
     #!/usr/bin/env bash
     set -euo pipefail

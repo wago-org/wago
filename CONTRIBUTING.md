@@ -3,7 +3,7 @@
 Thank you for helping with wago! Please keep each
 change small, tested, and easy to review.
 
-I'd reccomend starting with [README.md](README.md)
+I'd recommend starting with [README.md](README.md)
 
 ## Before You Start
 

@@ -28,9 +28,10 @@ artifact. If that is unavailable, it tries the Actions API with
 `WAGO_GITHUB_TOKEN`, `GH_TOKEN`, or `GITHUB_TOKEN`. If both transports fail, or
 the archive is expired or invalid, installation builds the exact commit source
 with the requested `go` or `tinygo` executable from `PATH`. Beta and stable
-releases are dispatched through
-`release.yml` with an exact full commit SHA that already passed main CI; those
-releases build, smoke-test, checksum, and publish the platform asset set.
+releases are dispatched through `release.yml` with an exact full commit SHA
+that already passed main CI and canary builds; `release.yml` verifies CI
+qualification and the prebuilt canary artifacts, tags the commit, and publishes
+the platform asset set without rebuilding.
 
 ## Release notes
 
