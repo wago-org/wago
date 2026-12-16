@@ -24,8 +24,9 @@ func TestRegisteredBooleanSettingOwnsValueAccess(t *testing.T) {
 func TestSchemaNamesComeFromRegisteredSettings(t *testing.T) {
 	names := SchemaNames()
 	want := len(allKnownBoolean()) + len(project.RetiredOptimizationNames())
-	if len(names["features"])+len(names["optimizations"]) != want {
-		t.Fatalf("schema names = %d, active plus retired v1 settings = %d", len(names["features"])+len(names["optimizations"]), want)
+	got := len(names["features"]) + len(names["optimizations"]) + len(names["cpu"])
+	if got != want {
+		t.Fatalf("schema names = %d, active plus retired v1 settings = %d", got, want)
 	}
 }
 

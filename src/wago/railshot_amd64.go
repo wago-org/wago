@@ -35,6 +35,21 @@ func railshotSetOptKnob(name string, on bool) bool { return railshot.SetOptKnob(
 
 func railshotEnableStaging(*railshotCompileOptions) {}
 
+func railshotConfigureCPUFeatures(cfg *RuntimeConfig, opts *railshotCompileOptions) error {
+	features, ok := cachedAMD64CPUFeatures()
+	if !ok {
+		return fmt.Errorf("amd64: CPU capability detection failed")
+	}
+	if !hostSupportsBMI2() {
+		features &^= shared.AMD64BMI2
+	}
+	selected := resolveAMD64CompileFeatures(cfg, features)
+	opts.AMD64FeaturesSet = true
+	opts.AMD64Features = selected
+	opts.BitCountFeatures &= selected.BitCountCapabilities()
+	return nil
+}
+
 func railshotCompileModuleWith(m *wasm.Module, opts railshotCompileOptions) (*railshotCompiledModule, error) {
 	opts.MapDeferredCode = compilerCodeStaging
 	features, ok := cachedAMD64CPUFeatures()

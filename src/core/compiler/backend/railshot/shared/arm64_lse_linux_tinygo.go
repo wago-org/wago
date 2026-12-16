@@ -15,37 +15,46 @@ import (
 	"os"
 )
 
-var arm64LSEAvailable = func() bool {
+var arm64AuxvFeatures = func() (lse, pmull bool) {
 	auxv, err := os.Open("/proc/self/auxv")
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer auxv.Close()
-	return arm64AuxvSupportsLSE(auxv)
-}()
+	return arm64AuxvCPUFeatures(auxv)
+}
 
-func arm64AuxvSupportsLSE(auxv io.Reader) bool {
+var arm64LSEAvailable, arm64PMULLAvailable = arm64AuxvFeatures()
+
+func arm64AuxvCPUFeatures(auxv io.Reader) (lse, pmull bool) {
 	const (
 		atNull       = 0
 		atHWCAP      = 16
+		hwcapPMULL   = 1 << 4
 		hwcapAtomics = 1 << 8
 	)
 	var entry [16]byte
 	for {
 		if _, err := io.ReadFull(auxv, entry[:]); err != nil {
-			return false
+			return false, false
 		}
 		switch binary.LittleEndian.Uint64(entry[:8]) {
 		case atNull:
-			return false
+			return false, false
 		case atHWCAP:
-			return binary.LittleEndian.Uint64(entry[8:])&hwcapAtomics != 0
+			hwcap := binary.LittleEndian.Uint64(entry[8:])
+			return hwcap&hwcapAtomics != 0, hwcap&hwcapPMULL != 0
 		}
 	}
+}
+
+func arm64AuxvSupportsLSE(auxv io.Reader) bool {
+	lse, _ := arm64AuxvCPUFeatures(auxv)
+	return lse
 }
 
 // ARM64SupportsLSE reports native acquire/release single-instruction atomics.
 func ARM64SupportsLSE() bool { return arm64LSEAvailable }
 
 // ARM64SupportsPMULL reports native 64x64->128 polynomial multiply (PMULL).
-func ARM64SupportsPMULL() bool { return false }
+func ARM64SupportsPMULL() bool { return arm64PMULLAvailable }

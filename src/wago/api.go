@@ -1881,6 +1881,9 @@ func (c *Compiled) validate() error {
 	if c == nil {
 		return errors.New("compiled module is nil")
 	}
+	if err := validateCompiledCPUFeatures(c); err != nil {
+		return err
+	}
 	if err := railshotValidateCompiled(c); err != nil {
 		return err
 	}

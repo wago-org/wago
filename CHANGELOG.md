@@ -6,6 +6,10 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ## [Unreleased]
 
+### Added
+
+- Gate optional AMD64 (`sse`, `bitcount`, `bmi`, `avx`, `fma`, `avx2`, `avx512`) and ARM64 (`lse`, `pmull`) CPU feature families behind host detection, `wago config` (`cpu.*`), CLI flags (`--cpu-baseline`, `--cpu-<family>`, `--no-cpu-<family>` on `wago run` and `wago compile`), `RuntimeConfig` methods, and build tags (`wago_cpu_baseline`, `wago_no_cpu_<family>`), with runtime CPU requirement validation for compiled/standalone artifacts.
+
 ### Changed
 
 - Optimize WasmGC compilation and execution across Railshot shared passes and ARM64/AMD64 backends for `SLUICE`, `DREDGE`, and `BUMP` collectors:

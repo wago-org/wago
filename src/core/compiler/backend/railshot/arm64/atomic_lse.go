@@ -17,8 +17,15 @@ import (
 
 var atomicLSEEnabled = true
 
+func (f *fn) cpuHas(features shared.ARM64Features) bool {
+	if f == nil || f.sc == nil {
+		return shared.ARM64HostFeatures().Has(features)
+	}
+	return f.sc.arm64Features.Has(features)
+}
+
 func (f *fn) useAtomicLSE() bool {
-	return buildfeatures.Threads != 0 && f.opt(optAtomicLSE) && shared.ARM64SupportsLSE()
+	return buildfeatures.Threads != 0 && f.opt(optAtomicLSE) && f.cpuHas(shared.ARM64LSE)
 }
 
 func (f *fn) atomicRMWLSE(d shared.Atomic, value, old, addr Reg) {
@@ -61,4 +68,5 @@ func (f *fn) atomicRMWLSE(d shared.Atomic, value, old, addr Reg) {
 		f.release(src)
 	}
 	f.requiresLSE = true
+	f.usedARM64Features |= shared.ARM64LSE
 }

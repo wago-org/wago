@@ -32,6 +32,7 @@ type localLayer struct {
 	Build         *BuildProfile   `json:"build,omitempty"`
 	Features      map[string]bool `json:"features,omitempty"`
 	Optimizations map[string]bool `json:"optimizations,omitempty"`
+	CPU           map[string]bool `json:"cpu,omitempty"`
 	Runtime       *runtimeLayer   `json:"runtime,omitempty"`
 }
 
@@ -201,7 +202,7 @@ func (target *Target) Save() error {
 func sameConfig(left, right Config) bool {
 	return left.Version == right.Version && left.Runtime == right.Runtime &&
 		maps.Equal(left.Features, right.Features) && maps.Equal(left.Optimizations, right.Optimizations) &&
-		sameBuildProfile(left.Build, right.Build)
+		maps.Equal(left.CPU, right.CPU) && sameBuildProfile(left.Build, right.Build)
 }
 
 // matches compares a snapshot with the current validated manifest settings.
@@ -215,8 +216,9 @@ func (layer localLayer) matches(value any) bool {
 	}
 	features, _ := current["features"].(map[string]any)
 	optimizations, _ := current["optimizations"].(map[string]any)
+	cpu, _ := current["cpu"].(map[string]any)
 	equalBool := func(value any, expected bool) bool { return value == expected }
-	if !maps.EqualFunc(features, layer.Features, equalBool) || !maps.EqualFunc(optimizations, layer.Optimizations, equalBool) {
+	if !maps.EqualFunc(features, layer.Features, equalBool) || !maps.EqualFunc(optimizations, layer.Optimizations, equalBool) || !maps.EqualFunc(cpu, layer.CPU, equalBool) {
 		return false
 	}
 	runtime, _ := current["runtime"].(map[string]any)
@@ -265,6 +267,9 @@ func validateLayer(layer localLayer) error {
 	if err := validateLocalOptimizationValues(layer.Optimizations); err != nil {
 		return err
 	}
+	if err := ValidateCPUFeatureValues(layer.CPU); err != nil {
+		return err
+	}
 	if layer.Runtime != nil && layer.Runtime.Parallel != nil {
 		if err := ValidateParallel(*layer.Runtime.Parallel); err != nil {
 			return err
@@ -304,6 +309,10 @@ func applyLayer(config *Config, layer localLayer) {
 		}
 		setting.SetValue(config, value)
 	}
+	for name, value := range layer.CPU {
+		setting, _ := Lookup("cpu." + name)
+		setting.SetValue(config, value)
+	}
 	if layer.Runtime == nil {
 		return
 	}
@@ -321,12 +330,18 @@ func diffLayer(config, base Config) localLayer {
 		value := setting.Value(config)
 		if value != setting.Value(base) {
 			name := setting.Name()
-			if setting.kind == featureSettingKind {
+			switch setting.kind {
+			case featureSettingKind:
 				if layer.Features == nil {
 					layer.Features = map[string]bool{}
 				}
 				layer.Features[name] = value
-			} else {
+			case cpuSettingKind:
+				if layer.CPU == nil {
+					layer.CPU = map[string]bool{}
+				}
+				layer.CPU[name] = value
+			default:
 				if layer.Optimizations == nil {
 					layer.Optimizations = map[string]bool{}
 				}
@@ -349,7 +364,7 @@ func diffLayer(config, base Config) localLayer {
 }
 
 func layerEmpty(layer localLayer) bool {
-	return layer.Build.empty() && len(layer.Features) == 0 && len(layer.Optimizations) == 0 &&
+	return layer.Build.empty() && len(layer.Features) == 0 && len(layer.Optimizations) == 0 && len(layer.CPU) == 0 &&
 		(layer.Runtime == nil || (layer.Runtime.Parallel == nil && layer.Runtime.DeferredBoundsChecking == nil))
 }
 
@@ -363,6 +378,10 @@ func cloneConfig(config Config) Config {
 	clone.Optimizations = make(map[string]bool, len(config.Optimizations))
 	for name, value := range config.Optimizations {
 		clone.Optimizations[name] = value
+	}
+	clone.CPU = make(map[string]bool, len(config.CPU))
+	for name, value := range config.CPU {
+		clone.CPU[name] = value
 	}
 	return clone
 }

@@ -197,6 +197,7 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 	if opts.AMD64Features&^shared.AMD64KnownFeatures != 0 {
 		return nil, fmt.Errorf("amd64: unknown CPU features")
 	}
+	opts.AMD64Features = opts.AMD64Features.Normalize()
 	if opts.AMD64FeaturesSet {
 		var allowed uint8
 		if opts.AMD64Features.Has(shared.AMD64BMI1) {

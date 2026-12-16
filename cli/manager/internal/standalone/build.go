@@ -63,6 +63,8 @@ type Request struct {
 	DeferredBoundsChecking bool
 	FunctionWorkers        int
 	Optimizations          map[string]bool
+	CPUBaseline            bool
+	CPUFeatures            map[string]bool
 	Target                 Target
 	Verbose                bool
 	KeepSymbols            bool
@@ -372,7 +374,7 @@ func mainSource(providerImports []string, selections []byte, request Request, mo
 		}
 		source.WriteString("\treturn wago.PluginSet{Providers: providers, Selections: selections}\n}\n\n")
 	}
-	fmt.Fprintf(&source, "var options = standalone.Options{Invoke: %q, Core: %d, DeferBoundsChecks: %t, FunctionWorkers: %d, Features: %d, FeaturesSet: %t", request.Invoke, request.Core, request.DeferredBoundsChecking, request.FunctionWorkers, request.Features, request.FeaturesSet)
+	fmt.Fprintf(&source, "var options = standalone.Options{Invoke: %q, Core: %d, DeferBoundsChecks: %t, FunctionWorkers: %d, Features: %d, FeaturesSet: %t, CPUBaseline: %t", request.Invoke, request.Core, request.DeferredBoundsChecking, request.FunctionWorkers, request.Features, request.FeaturesSet, request.CPUBaseline)
 	if mode != launchWithoutPlugins && len(request.Optimizations) != 0 {
 		source.WriteString(", OptimizationKnobs: map[string]bool{")
 		names := make([]string, 0, len(request.Optimizations))
@@ -382,6 +384,18 @@ func mainSource(providerImports []string, selections []byte, request Request, mo
 		sort.Strings(names)
 		for _, name := range names {
 			fmt.Fprintf(&source, "%q: %t, ", name, request.Optimizations[name])
+		}
+		source.WriteString("}")
+	}
+	if mode == generateModule && len(request.CPUFeatures) != 0 {
+		source.WriteString(", CPUFeatures: map[string]bool{")
+		names := make([]string, 0, len(request.CPUFeatures))
+		for name := range request.CPUFeatures {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			fmt.Fprintf(&source, "%q: %t, ", name, request.CPUFeatures[name])
 		}
 		source.WriteString("}")
 	}

@@ -1379,6 +1379,7 @@ type Compiled struct {
 	codeCache             *compiledCodeCache
 	customInstructions    map[uint32]railshot.CustomInstruction
 	requiredAMD64Features shared.AMD64Features
+	requiredARM64Features shared.ARM64Features
 	syncHostSlots         uint16
 	// independentInstances allows instances without cross-instance Wasm imports
 	// to use instance-local native execution leases. It is intentionally not
@@ -1468,6 +1469,35 @@ func (c *Compiled) RequiresAVX2() bool {
 // RequiresAVX512 reports whether compilation selected an AVX-512 plugin lowering.
 func (c *Compiled) RequiresAVX512() bool {
 	return c != nil && c.requiredAMD64Features.Has(shared.AMD64AVX512)
+}
+
+// RequiresARM64LSE reports whether compilation selected ARMv8.1 LSE atomics.
+func (c *Compiled) RequiresARM64LSE() bool {
+	return c != nil && (c.requiresARM64LSE || c.requiredARM64Features.Has(shared.ARM64LSE))
+}
+
+// RequiresARM64PMULL reports whether compilation selected ARM64 PMULL instructions.
+func (c *Compiled) RequiresARM64PMULL() bool {
+	return c != nil && c.requiredARM64Features.Has(shared.ARM64PMULL)
+}
+
+// RequiredCPUFeatures reports a human-readable summary of optional CPU features
+// emitted in this compiled module ("sse2" / "armv8.0" when baseline-only).
+func (c *Compiled) RequiredCPUFeatures() string {
+	if c == nil {
+		return ""
+	}
+	if c.requiredAMD64Features != 0 {
+		return c.requiredAMD64Features.String()
+	}
+	armReq := c.requiredARM64Features
+	if c.requiresARM64LSE {
+		armReq |= shared.ARM64LSE
+	}
+	if armReq != 0 {
+		return armReq.String()
+	}
+	return "baseline"
 }
 
 type validateMemo struct {

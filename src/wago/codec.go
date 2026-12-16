@@ -71,6 +71,7 @@ const (
 	compiledGCExecutionGenericStruct       uint64 = 1 << 62
 	compiledGCExecutionGenericArray        uint64 = 1 << 63
 	compiledCPUFeatureARM64LSE             uint64 = 1 << 52
+	compiledCPUFeatureARM64PMULL           uint64 = 1 << 53
 	compiledCPUFeatures                    uint64 = 0xfffff << 32
 	compiledGCExecutionMask                       = compiledGCExecutionI31Product | compiledGCExecutionDynamicFuncRefTest | compiledGCExecutionGenericStruct | compiledGCExecutionGenericArray
 )
@@ -273,8 +274,11 @@ func compiledMetadataBytes(c *Compiled, checkRoots bool) ([]byte, error) {
 	if c.requiresNotifyPending {
 		required |= compiledNotifyPendingExecution
 	}
-	if c.requiresARM64LSE {
+	if c.requiresARM64LSE || c.requiredARM64Features.Has(shared.ARM64LSE) {
 		required |= compiledCPUFeatureARM64LSE
+	}
+	if c.requiredARM64Features.Has(shared.ARM64PMULL) {
+		required |= compiledCPUFeatureARM64PMULL
 	}
 	required |= uint64(c.requiredAMD64Features) << 32
 	if c.needsFuncRefContextHeader {

@@ -36,6 +36,8 @@ func railshotCurrentOptKnobSnapshot() railshotOptimizationSnapshot {
 }
 func railshotSetOptKnob(name string, on bool) bool { return railshot.SetOptKnob(name, on) }
 
+func railshotConfigureCPUFeatures(*RuntimeConfig, *railshotCompileOptions) error { return nil }
+
 func railshotCompileValidatedModuleWith(m *wasm.Module, options railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, features wasm.ValidationFeatures) (*railshotCompiledModule, error) {
 	options.Validation = analysis
 	if codegen.SourceChecks {

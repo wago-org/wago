@@ -39,12 +39,14 @@ func Command(environment Environment) *command.Cmd {
 	flags = append(flags, watchFlags()...)
 	flags = append(flags,
 		command.Flag{Name: "core", Arg: "<version>", Help: "WebAssembly core feature set: 2 | 3 (default: best supported)"},
+		command.Flag{Name: cpuBaselineFlag, Bool: true, Help: "use only baseline CPU features (SSE2 on amd64; ARMv8.0+NEON on arm64)"},
 		command.Flag{Name: "native-stack", Arg: "<size>", Help: "native execution stack capacity in bytes or KiB, MiB, GiB"},
 	)
 	flags = append(flags, gcFlags()...)
 	flags = append(flags, ParallelFlag())
 	flags = append(flags, environment.ProfileFlags()...)
-	knobs := append(DeferredBoundsCheckingFlags(), OptimizationFlags()...)
+	knobs := append(DeferredBoundsCheckingFlags(), CPUFeatureFlags()...)
+	knobs = append(knobs, OptimizationFlags()...)
 	parserFlags := append(append([]command.Flag(nil), flags...), knobs...)
 	implementation := implementation{environment: environment}
 	return &command.Cmd{
@@ -91,9 +93,14 @@ func (cmd implementation) Run(ctx *command.Ctx) {
 	if err != nil {
 		ui.Usage("run: %v", err)
 	}
+	cpuFeatures, err := CPUFeatureOverrides(ctx)
+	if err != nil {
+		ui.Usage("run: %v", err)
+	}
 	selection, err := settings.ResolveCompilation(settings.CompilationRequest{
 		Arch: runtime.GOARCH, Core: ctx.Str("core"), Parallel: ctx.Str("parallel"),
 		DeferredBoundsChecking: deferredBoundsChecking, Optimizations: optimizations,
+		CPUBaseline: ctx.Bool(cpuBaselineFlag), CPUFeatures: cpuFeatures,
 	})
 	if err != nil {
 		if settings.IsCompilationSettingsError(err) {

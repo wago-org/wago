@@ -9,10 +9,6 @@
 
 package arm64
 
-import (
-	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
-)
-
 // threadConstBranchEdges threads incoming edges P -> M directly to M.succ0/succ1
 // when M has no side-effecting nodes, branches on its sole live Phi (used ONLY as
 // M.termCond), and that Phi's incoming value from P is a constant i32 (and the
@@ -2907,8 +2903,8 @@ func (f *irFunc) forwardLocalGlobals() {
 // 32-bit 5-stage (`{1,2,4,8,16}`) XOR-prefix-sum chains in any shift order
 // and replaces the final XOR with irPrefixXor (ARM64 PMULL by ~0) when
 // FEAT_PMULL is available on the host CPU.
-func (f *irFunc) peepholePrefixXor() {
-	if !shared.ARM64SupportsPMULL() {
+func (f *irFunc) peepholePrefixXor(allowPMULL bool) {
+	if !allowPMULL {
 		return
 	}
 	nNodes := len(f.nodes)

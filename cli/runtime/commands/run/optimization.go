@@ -14,7 +14,10 @@ import (
 	"github.com/wago-org/wago/cli/internal/settings"
 )
 
-const deferredBoundsCheckingFlag = "deferred-bounds-checking"
+const (
+	deferredBoundsCheckingFlag = "deferred-bounds-checking"
+	cpuBaselineFlag            = "cpu-baseline"
+)
 
 // DeferredBoundsCheckingFlags exposes the runtime-configured bounds-check
 // optimization with the same paired boolean surface as backend knobs.
@@ -85,6 +88,47 @@ func OptimizationOverrides(ctx *command.Ctx) (map[string]bool, error) {
 			overrides[knob.Name()] = true
 		} else if off {
 			overrides[knob.Name()] = false
+		}
+	}
+	return overrides, nil
+}
+
+// CPUFeatureFlags exposes optional CPU feature family toggles for the current
+// architecture as --cpu-<name>/--no-cpu-<name>.
+func CPUFeatureFlags() []command.Flag {
+	families := settings.CPUFeatures()
+	configured, hasConfig, _ := settings.LoadConfigured()
+	flags := make([]command.Flag, 0, len(families)*2)
+	for _, family := range families {
+		state := "off"
+		on := family.Default
+		if hasConfig {
+			on = family.Value(configured)
+		}
+		if on {
+			state = "on"
+		}
+		flags = append(flags,
+			command.Flag{Name: "cpu-" + family.Name(), Bool: true, Help: fmt.Sprintf("(default: %s) %s", state, family.Description)},
+			command.Flag{Name: "no-cpu-" + family.Name(), Bool: true},
+		)
+	}
+	return flags
+}
+
+// CPUFeatureOverrides returns explicit --cpu-<name>/--no-cpu-<name> overrides.
+func CPUFeatureOverrides(ctx *command.Ctx) (map[string]bool, error) {
+	overrides := map[string]bool{}
+	for _, family := range settings.CPUFeatures() {
+		flagName := "cpu-" + family.Name()
+		on, off := ctx.Bool(flagName), ctx.Bool("no-"+flagName)
+		if on && off {
+			return nil, fmt.Errorf("conflicting --%s and --no-%s", flagName, flagName)
+		}
+		if on {
+			overrides[family.Name()] = true
+		} else if off {
+			overrides[family.Name()] = false
 		}
 	}
 	return overrides, nil

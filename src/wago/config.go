@@ -240,6 +240,8 @@ type RuntimeConfig struct {
 	railshotState            railshotRuntimeConfigState
 	codeProfile              *CodeProfile
 	features                 CoreFeatures
+	cpuBaseline              bool
+	cpuFeatures              map[string]bool
 	optimizations            map[string]bool
 	optimizationSnapshot     railshotOptimizationSnapshot
 	defaultSelection         railshotOptimizationSelection
@@ -918,6 +920,9 @@ func (c *RuntimeConfig) Validate() error {
 	if err := c.validateNativeStack(); err != nil {
 		return err
 	}
+	if err := c.validateCPUFeatures(); err != nil {
+		return err
+	}
 	if enabled, present := c.optimizations["stack-fence"]; present && !enabled {
 		return fmt.Errorf("wago: stack-fence is required for bounded native execution")
 	}
@@ -952,6 +957,9 @@ func ValidateStandaloneExecutionConfig(c *RuntimeConfig) error {
 		return err
 	}
 	if err := c.validateNativeStack(); err != nil {
+		return err
+	}
+	if err := c.validateCPUFeatures(); err != nil {
 		return err
 	}
 	return c.validateExecutionPlatform()

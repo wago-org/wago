@@ -11,6 +11,7 @@ package wago
 
 import (
 	railshot "github.com/wago-org/wago/src/core/compiler/backend/railshot/arm64"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	encoderarm64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
@@ -36,9 +37,19 @@ func railshotEnableStaging(opts *railshotCompileOptions) {
 	opts.MapOperandScratch = compilerCodeStaging
 }
 
+func railshotConfigureCPUFeatures(cfg *RuntimeConfig, opts *railshotCompileOptions) error {
+	opts.ARM64FeaturesSet = true
+	opts.ARM64Features = resolveARM64CompileFeatures(cfg, shared.ARM64HostFeatures())
+	return nil
+}
+
 func railshotCompileModuleWith(m *wasm.Module, opts railshotCompileOptions) (*railshotCompiledModule, error) {
 	opts.MapDeferredCode = compilerCodeStaging
 	opts.MapOperandScratch = compilerCodeStaging
+	if !opts.ARM64FeaturesSet {
+		opts.ARM64FeaturesSet = true
+		opts.ARM64Features = selectedARM64CompileFeatures(shared.ARM64HostFeatures())
+	}
 	return railshot.CompileModuleWith(m, opts)
 }
 
