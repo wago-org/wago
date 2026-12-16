@@ -20,7 +20,7 @@ func (f *irFunc) threadConstBranchEdges() bool {
 	// Count non-termCond uses of every node so we never bypass a Phi whose value
 	// is still referenced outside M.termCond.
 	nNodes := len(f.nodes)
-	otherUses := make([]uint16, nNodes)
+	otherUses := irArenaMake[uint16](f.arena, nNodes)
 	addUse := func(v uint16) {
 		if v != railIRNoVal && int(v) < nNodes {
 			otherUses[v]++
@@ -230,7 +230,7 @@ func (f *irFunc) mergeSinglePredBlocks() bool {
 		}
 		return false
 	}
-	deadBlk := make([]bool, len(f.blocks))
+	deadBlk := irArenaMake[bool](f.arena, len(f.blocks))
 	var mergedInto []uint16
 	changed := false
 	for _, aID := range f.rpo {
@@ -328,7 +328,7 @@ func (f *irFunc) mergeSinglePredBlocks() bool {
 			}
 			if f.hasAnyLoop {
 				if mergedInto == nil {
-					mergedInto = make([]uint16, len(f.blocks))
+					mergedInto = irArenaMake[uint16](f.arena, len(f.blocks))
 					for i := range mergedInto {
 						mergedInto[i] = railIRNoBlock
 					}
@@ -926,11 +926,21 @@ func (f *irFunc) sinkColdExitPureNodes() bool {
 	// increase live-out register pressure (at most 1 non-constant operand).
 	nonConstArgs := func(nd *irNode) int {
 		cnt := 0
-		f.forEachNodeArg(nd, func(v uint16) {
-			if v != railIRNoVal && int(v) < nNodes && !f.nodes[v].op.isConst() {
-				cnt++
+		args, n, extra := f.nodeArgs(nd)
+		if extra != nil {
+			for _, v := range extra {
+				if v != railIRNoVal && int(v) < nNodes && !f.nodes[v].op.isConst() {
+					cnt++
+				}
 			}
-		})
+		} else {
+			for i := 0; i < n; i++ {
+				v := args[i]
+				if v != railIRNoVal && int(v) < nNodes && !f.nodes[v].op.isConst() {
+					cnt++
+				}
+			}
+		}
 		return cnt
 	}
 	isColdReturnExit := func(eb *irBlock) bool {
@@ -961,7 +971,7 @@ func (f *irFunc) sinkColdExitPureNodes() bool {
 	changed := false
 	// Run up to 4 rounds (stopping immediately when converged) so chained exit-only ops sink together.
 	const multiUse uint16 = 0xFFFE
-	useBlk := make([]uint16, nNodes)
+	useBlk := irArenaMake[uint16](f.arena, nNodes)
 	for round := 0; round < 4; round++ {
 		for i := range useBlk {
 			useBlk[i] = railIRNoBlock
@@ -995,7 +1005,16 @@ func (f *irFunc) sinkColdExitPureNodes() bool {
 				if nd.dead || nd.op.isConst() {
 					continue
 				}
-				f.forEachNodeArg(nd, func(v uint16) { markUse(v, bid) })
+				args, n, extra := f.nodeArgs(nd)
+				if extra != nil {
+					for _, v := range extra {
+						markUse(v, bid)
+					}
+				} else {
+					for i := 0; i < n; i++ {
+						markUse(args[i], bid)
+					}
+				}
 			}
 		}
 
@@ -1083,14 +1102,14 @@ type loopExistPhiPatch struct {
 }
 
 func (f *irFunc) buildRPOIndex() ([]int, []uint16) {
-	rpoIdx := make([]int, len(f.blocks))
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, len(f.blocks))
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
 	for i, bid := range f.rpo {
 		rpoIdx[bid] = i
 	}
-	rpoSnap := make([]uint16, len(f.rpo))
+	rpoSnap := irArenaMakeNoZero[uint16](f.tmpArena, len(f.rpo))
 	copy(rpoSnap, f.rpo)
 	return rpoIdx, rpoSnap
 }
@@ -1229,7 +1248,16 @@ func (f *irFunc) collectLoopDirectUses(lp smallInnerLoop, isInLoopDef func(uint1
 			if nd.dead || nd.op.isConst() {
 				continue
 			}
-			f.forEachNodeArg(nd, func(v uint16) { addDirectUse(v, bid) })
+			args, n, extra := f.nodeArgs(nd)
+			if extra != nil {
+				for _, v := range extra {
+					addDirectUse(v, bid)
+				}
+			} else {
+				for i := 0; i < n; i++ {
+					addDirectUse(args[i], bid)
+				}
+			}
 		}
 	}
 	return directUseBlks
@@ -1500,6 +1528,8 @@ func (f *irFunc) unrollPredicatedBitScanLoops(groupSizes []int) bool {
 		return false
 	}
 	nNodes := len(f.nodes)
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
 	rpoIdx, rpoSnap := f.buildRPOIndex()
 	changedAny := false
 
@@ -2041,6 +2071,8 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 	if factor < 2 || len(f.blocks) < 2 || len(f.rpo) < 2 || len(f.nodes) >= railIRMaxNodes-128 {
 		return false
 	}
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
 	rpoIdx, rpoSnap := f.buildRPOIndex()
 	var inLoopEpoch []uint32
 	var loopEpoch uint32
@@ -2106,9 +2138,16 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 		}
 
 		if cap(inLoopEpoch) < len(f.nodes) {
-			inLoopEpoch = make([]uint32, len(f.nodes))
+			inLoopEpoch = irArenaMake[uint32](f.tmpArena, len(f.nodes)+256)
+			loopEpoch = 0
 		} else {
+			prevLen := len(inLoopEpoch)
 			inLoopEpoch = inLoopEpoch[:len(f.nodes)]
+			if loopEpoch == 0 {
+				clear(inLoopEpoch)
+			} else if len(inLoopEpoch) > prevLen {
+				clear(inLoopEpoch[prevLen:])
+			}
 		}
 		loopEpoch++
 		var inLoopDefList []uint16
@@ -2147,8 +2186,11 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 			if exitBlk == 0 {
 				return false
 			}
-			vis := make([]bool, len(f.blocks))
-			q := []uint16{0}
+			vMark := f.tmpArena.Mark()
+			vis := irArenaMake[bool](f.tmpArena, len(f.blocks))
+			q := irArenaCap[uint16](f.tmpArena, len(f.blocks))
+			defer f.tmpArena.Rewind(vMark)
+			q = append(q, 0)
 			vis[0] = true
 			for len(q) > 0 {
 				cur := q[0]
@@ -2200,55 +2242,74 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 			continue
 		}
 
-		origHNodes := make([]uint16, len(f.blocks[hdrID].nodes))
+		origHNodes := irArenaMakeNoZero[uint16](f.tmpArena, len(f.blocks[hdrID].nodes))
 		copy(origHNodes, f.blocks[hdrID].nodes)
 		var origB1Nodes []uint16
 		if lp.b1ID != railIRNoBlock {
-			origB1Nodes = make([]uint16, len(f.blocks[lp.b1ID].nodes))
+			origB1Nodes = irArenaMakeNoZero[uint16](f.tmpArena, len(f.blocks[lp.b1ID].nodes))
 			copy(origB1Nodes, f.blocks[lp.b1ID].nodes)
 		}
 		existPatches := f.collectLoopExistPhiPatches(lp)
 
-		curVal := make(map[uint16]uint16, len(inLoopDefList))
+		origN := len(f.nodes)
+		uMapMark := f.tmpArena.Mark()
+		curValArr := irArenaMakeNoZero[uint16](f.tmpArena, origN)
+		curValEpoch := irArenaMake[uint32](f.tmpArena, origN)
+		const curEp uint32 = 1
 		for _, v := range inLoopDefList {
-			curVal[v] = v
+			if int(v) < origN {
+				curValEpoch[v] = curEp
+				curValArr[v] = v
+			}
 		}
 		curOf := func(v uint16) uint16 {
-			if nv, ok := curVal[v]; ok {
-				return nv
+			if int(v) < origN && curValEpoch[v] == curEp {
+				return curValArr[v]
 			}
 			return v
 		}
+		cloneValArr := irArenaMakeNoZero[uint16](f.tmpArena, origN)
+		cloneEpoch := irArenaMake[uint32](f.tmpArena, origN)
+		var curCloneEp uint32
 		prevLatch := lp.latchID
 		clonedBlks := make(map[uint16]bool, (effFactor-1)*len(loopBlks))
 
 		for k := 1; k < effFactor; k++ {
 			hkID := uint16(len(f.blocks))
+			hkPreds := irArenaCap[uint16](f.arena, 2)
+			hkPreds = append(hkPreds, prevLatch)
+			hkNodes := irArenaCap[uint16](f.arena, max(8, len(origHNodes)))
 			f.blocks = append(f.blocks, irBlock{
 				id: hkID, loopDepth: f.blocks[hdrID].loopDepth,
 				loopEndBlk: railIRNoBlock, succ0: railIRNoBlock, succ1: railIRNoBlock,
-				termCond: railIRNoVal, preds: []uint16{prevLatch},
+				termCond: railIRNoVal, preds: hkPreds, nodes: hkNodes,
 			})
 			clonedBlks[hkID] = true
 
 			b1kID := railIRNoBlock
 			if lp.b1ID != railIRNoBlock {
 				b1kID = uint16(len(f.blocks))
+				b1Preds := irArenaCap[uint16](f.arena, 2)
+				b1Preds = append(b1Preds, hkID)
+				b1Nodes := irArenaCap[uint16](f.arena, max(8, len(origB1Nodes)))
 				f.blocks = append(f.blocks, irBlock{
 					id: b1kID, loopDepth: f.blocks[hdrID].loopDepth,
 					loopEndBlk: railIRNoBlock, succ0: railIRNoBlock, succ1: railIRNoBlock,
-					termCond: railIRNoVal, preds: []uint16{hkID},
+					termCond: railIRNoVal, preds: b1Preds, nodes: b1Nodes,
 				})
 				clonedBlks[b1kID] = true
 			}
 
-			cloneMap := make(map[uint16]uint16, len(phis)+totalNodes)
+			curCloneEp++
 			for _, up := range phis {
-				cloneMap[up.phiID] = curOf(up.backVal)
+				if int(up.phiID) < origN {
+					cloneEpoch[up.phiID] = curCloneEp
+					cloneValArr[up.phiID] = curOf(up.backVal)
+				}
 			}
 			mapV := func(v uint16) uint16 {
-				if nv, ok := cloneMap[v]; ok {
-					return nv
+				if int(v) < origN && cloneEpoch[v] == curCloneEp {
+					return cloneValArr[v]
 				}
 				return v
 			}
@@ -2259,16 +2320,22 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 						continue
 					}
 					if orig.op.isConst() && !cloneConsts {
-						cloneMap[nid] = nid
+						if int(nid) < origN {
+							cloneEpoch[nid] = curCloneEp
+							cloneValArr[nid] = nid
+						}
 						continue
 					}
 					c := orig
 					c.block, c.physReg, c.homeSlot = dstBlk, regNone, railIRNoSlot
-					f.remapNodeArgs(&c, mapV)
 					newID := uint16(len(f.nodes))
 					f.nodes = append(f.nodes, c)
+					f.remapNodeArgs(&f.nodes[newID], mapV)
 					f.blocks[dstBlk].nodes = append(f.blocks[dstBlk].nodes, newID)
-					cloneMap[nid] = newID
+					if int(nid) < origN {
+						cloneEpoch[nid] = curCloneEp
+						cloneValArr[nid] = newID
+					}
 				}
 			}
 
@@ -2329,14 +2396,16 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 			}
 
 			for _, v := range inLoopDefList {
-				if nv, ok := cloneMap[v]; ok {
-					curVal[v] = nv
+				if int(v) < origN && cloneEpoch[v] == curCloneEp {
+					curValEpoch[v] = curEp
+					curValArr[v] = cloneValArr[v]
 				}
 			}
 			prevLatch = latchK
 		}
 
 		f.finalizeUnrolledLoop(lp, prevLatch, phis, curOf, existPatches, false, newExitPhis, clonedBlks)
+		f.tmpArena.Rewind(uMapMark)
 		unrolledAny = true
 	}
 	if unrolledAny {
@@ -2370,7 +2439,9 @@ func (f *irFunc) scheduleTermCondEarly() {
 		}
 		return true
 	}
-	inCone := make([]uint32, nNodes)
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	inCone := irArenaMake[uint32](f.tmpArena, nNodes)
 	var epoch uint32
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
@@ -2533,16 +2604,16 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 		return false
 	}
 	nBlks := len(f.blocks)
-	inRPO := make([]bool, nBlks)
+	inRPO := irArenaMake[bool](f.arena, nBlks)
 	for _, bid := range f.rpo {
 		inRPO[bid] = true
 	}
-	hasSet := make([]bool, nBlks)
-	defIn := make([]bool, nBlks)
-	defOut := make([]bool, nBlks)
-	lastDef := make([]uint16, nBlks)
-	inVal := make([]uint16, nBlks)
-	usedRec := make([]bool, nBlks)
+	hasSet := irArenaMake[bool](f.arena, nBlks)
+	defIn := irArenaMake[bool](f.arena, nBlks)
+	defOut := irArenaMake[bool](f.arena, nBlks)
+	lastDef := irArenaMake[uint16](f.arena, nBlks)
+	inVal := irArenaMake[uint16](f.arena, nBlks)
+	usedRec := irArenaMake[bool](f.arena, nBlks)
 	var remap map[uint16]uint16
 	promoted := false
 
@@ -3033,7 +3104,7 @@ func (f *irFunc) peepholeDeMorgan() {
 	if !hasNot {
 		return
 	}
-	useCount := make([]uint16, nNodes)
+	useCount := irArenaMake[uint16](f.arena, nNodes)
 	inc := func(v uint16) {
 		if v != railIRNoVal && int(v) < nNodes {
 			useCount[v]++
@@ -3056,7 +3127,16 @@ func (f *irFunc) peepholeDeMorgan() {
 			if nd.dead || nd.op.isConst() {
 				continue
 			}
-			f.forEachNodeArg(nd, inc)
+			args, n, extra := f.nodeArgs(nd)
+			if extra != nil {
+				for _, v := range extra {
+					inc(v)
+				}
+			} else {
+				for i := 0; i < n; i++ {
+					inc(args[i])
+				}
+			}
 		}
 	}
 
@@ -3417,14 +3497,19 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 						if nd.dead || nd.op.isConst() {
 							continue
 						}
-						found := false
-						f.forEachNodeArg(nd, func(a uint16) {
-							if a == val {
-								found = true
+						args, n, extra := f.nodeArgs(nd)
+						if extra != nil {
+							for _, a := range extra {
+								if a == val {
+									return true
+								}
 							}
-						})
-						if found {
-							return true
+						} else {
+							for i := 0; i < n; i++ {
+								if args[i] == val {
+									return true
+								}
+							}
 						}
 					}
 					if bid == mID {

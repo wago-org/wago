@@ -13,6 +13,8 @@ import (
 	"errors"
 	"os"
 	"sync"
+
+	coreruntime "github.com/wago-org/wago/src/core/runtime"
 )
 
 var railIREnabled = os.Getenv("WAGO_AMD64_NO_RAILIR") != "1"
@@ -408,6 +410,30 @@ type irFunc struct {
 	raValToCross []uint16
 	raCrossToVal []uint16
 	fused        []bool
+
+	// Additional pooled scratch for RPO, DCE, and emitter.
+	raAlwaysTrap    []bool
+	raRPOVisited    []bool
+	raRPOPost       []uint16
+	raRPOStack      []irRPOFrame
+	raDCELive       []bool
+	raDCEWork       []uint16
+	raConstUses     []uint16
+	raConstInLoop   []bool
+	emBranchPatches []irBranchPatch
+	emTablePatches  []irTablePatch
+	emColdStubs     []irColdEdgeStub
+	emGPMoves0      []irParMove
+	emFPMoves0      []irParMove
+
+	arena    *coreruntime.ScratchArena
+	tmpArena *coreruntime.ScratchArena
+	builder  *irBuilder
+}
+
+type irRPOFrame struct {
+	blk uint16
+	idx int
 }
 
 type irCallSitePos struct {
@@ -423,35 +449,95 @@ type irCallSitePos struct {
 var railIRScratchPool = sync.Pool{
 	New: func() any {
 		return &irFunc{
-			nodes:        make([]irNode, 0, 512),
-			blocks:       make([]irBlock, 0, 64),
-			phis:         make([]irPhiDesc, 0, 64),
-			phiInputs:    make([]irPhiInput, 0, 128),
-			extraArgs:    make([]uint16, 0, 128),
-			tableTargets: make([]uint16, 0, 64),
-			rpo:          make([]uint16, 0, 64),
-			intervals:    make([]irInterval, 0, 512),
-			callSites:    make([]irCallSitePos, 0, 32),
+			blocks: make([]irBlock, 0, 64),
 		}
 	},
 }
 
+var railIRFastSlot struct {
+	mu sync.Mutex
+	f  *irFunc
+}
+
+func clearIRArenaSlices(f *irFunc) {
+	if cap(f.blocks) > 0 {
+		allBlks := f.blocks[:cap(f.blocks)]
+		for i := range allBlks {
+			allBlks[i].preds = nil
+			allBlks[i].nodes = nil
+			allBlks[i].phis = nil
+		}
+	}
+	f.nodes = nil
+	f.phis = nil
+	f.phiInputs = nil
+	f.extraArgs = nil
+	f.tableTargets = nil
+	f.rpo = nil
+	f.intervals = nil
+	f.callSites = nil
+	f.raLiveIn = nil
+	f.raLiveOut = nil
+	f.raDef = nil
+	f.raUse = nil
+	f.raStart = nil
+	f.raEnd = nil
+	f.raWeight = nil
+	f.raLastUse = nil
+	f.raPhiTgt = nil
+	f.raPhiSrc = nil
+	f.raRPOIdx = nil
+	f.raIdom = nil
+	f.raHintReg = nil
+	f.raUseCount = nil
+	f.raDefEpoch = nil
+	f.raDefPool = nil
+	f.raCSLive = nil
+	f.raCurLive = nil
+	f.raCSByNode = nil
+	f.raVisitedBlk = nil
+	f.raValToCross = nil
+	f.raCrossToVal = nil
+	f.fused = nil
+	f.raAlwaysTrap = nil
+	f.raRPOVisited = nil
+	f.raRPOPost = nil
+	f.raRPOStack = nil
+	f.raDCELive = nil
+	f.raDCEWork = nil
+	f.raConstUses = nil
+	f.raConstInLoop = nil
+	f.emBranchPatches = nil
+	f.emTablePatches = nil
+	f.emColdStubs = nil
+	f.emGPMoves0 = nil
+	f.emFPMoves0 = nil
+}
+
 func acquireIRFunc() *irFunc {
-	f := railIRScratchPool.Get().(*irFunc)
-	f.nodes = f.nodes[:0]
+	railIRFastSlot.mu.Lock()
+	f := railIRFastSlot.f
+	railIRFastSlot.f = nil
+	railIRFastSlot.mu.Unlock()
+	if f == nil {
+		f = railIRScratchPool.Get().(*irFunc)
+	}
+	clearIRArenaSlices(f)
+	if f.arena == nil || f.tmpArena == nil {
+		if f.arena != nil || f.tmpArena != nil {
+			releaseIRPair(f.arena, f.tmpArena)
+		}
+		f.arena, f.tmpArena = acquireIRPair()
+	} else {
+		f.arena.Reset()
+		f.tmpArena.Reset()
+	}
 	for i := range f.blocks {
 		f.blocks[i].preds = f.blocks[i].preds[:0]
 		f.blocks[i].nodes = f.blocks[i].nodes[:0]
 		f.blocks[i].phis = f.blocks[i].phis[:0]
 	}
 	f.blocks = f.blocks[:0]
-	f.phis = f.phis[:0]
-	f.phiInputs = f.phiInputs[:0]
-	f.extraArgs = f.extraArgs[:0]
-	f.tableTargets = f.tableTargets[:0]
-	f.rpo = f.rpo[:0]
-	f.intervals = f.intervals[:0]
-	f.callSites = f.callSites[:0]
 	f.nParams = 0
 	f.nLocals = 0
 	f.resultType = mtNone
@@ -464,31 +550,27 @@ func acquireIRFunc() *irFunc {
 	f.usedCSFP = 0
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
-	f.fused = f.fused[:0]
 	return f
 }
 
 func releaseIRFunc(f *irFunc) {
-	if cap(f.nodes) > railIRMaxNodes {
+	clearIRArenaSlices(f)
+	if f.arena != nil || f.tmpArena != nil {
+		releaseIRPair(f.arena, f.tmpArena)
+		f.arena = nil
+		f.tmpArena = nil
+	}
+	f.callSiteOf = nil
+	f.blocks = f.blocks[:0]
+	if cap(f.blocks) > 1024 {
+		f.blocks = nil
+	}
+	railIRFastSlot.mu.Lock()
+	if railIRFastSlot.f == nil {
+		railIRFastSlot.f = f
+		railIRFastSlot.mu.Unlock()
 		return
 	}
-	// Release oversized transient bitsets/slices so large functions do not pin
-	// megabytes in the sync.Pool across compilations.
-	const maxPooledWords = 65536
-	if cap(f.raLiveIn) > maxPooledWords {
-		f.raLiveIn = nil
-	}
-	if cap(f.raLiveOut) > maxPooledWords {
-		f.raLiveOut = nil
-	}
-	if cap(f.raDef) > maxPooledWords {
-		f.raDef = nil
-	}
-	if cap(f.raUse) > maxPooledWords {
-		f.raUse = nil
-	}
-	if cap(f.raCSLive) > maxPooledWords {
-		f.raCSLive = nil
-	}
+	railIRFastSlot.mu.Unlock()
 	railIRScratchPool.Put(f)
 }

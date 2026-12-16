@@ -302,6 +302,12 @@ func (b *irBuilder) gvnUnwind(mark int) {
 
 func (b *irBuilder) snapDefs() []uint16 {
 	n := len(b.curDefs)
+	if n == 0 {
+		return nil
+	}
+	if len(b.defPool)+n > cap(b.defPool) {
+		b.defPool = irArenaCap[uint16](b.fn.tmpArena, max(4096, n*64))
+	}
 	start := len(b.defPool)
 	b.defPool = append(b.defPool, b.curDefs...)
 	return b.defPool[start : start+n]
@@ -312,8 +318,12 @@ func (b *irBuilder) newBlock(loopDepth uint8) (uint16, error) {
 		return railIRNoBlock, errRailIRFallback
 	}
 	id := uint16(len(b.fn.blocks))
+	preds := irArenaCap[uint16](b.fn.arena, 2)
+	nodes := irArenaCap[uint16](b.fn.arena, 8)
 	b.fn.blocks = append(b.fn.blocks, irBlock{
 		id:         id,
+		preds:      preds,
+		nodes:      nodes,
 		loopDepth:  loopDepth,
 		loopEndBlk: railIRNoBlock,
 		idom:       railIRNoBlock,
@@ -539,7 +549,27 @@ func buildRailIR(
 	irf.nLocals = len(localTypes)
 	irf.resultType = resType
 
-	b := irBuilder{
+	a := irf.arena
+	estNodes := max(128, len(body))
+	if estNodes > railIRMaxNodes {
+		estNodes = railIRMaxNodes
+	}
+	irf.nodes = irArenaCap[irNode](a, estNodes)
+	irf.phis = irArenaCap[irPhiDesc](a, max(32, estNodes/2))
+	irf.phiInputs = irArenaCap[irPhiInput](a, max(64, estNodes))
+	irf.extraArgs = irArenaCap[uint16](a, max(64, estNodes/2))
+	irf.tableTargets = irArenaCap[uint16](a, 64)
+	irf.rpo = irArenaCap[uint16](a, max(32, estNodes/4))
+	irf.callSites = irArenaCap[irCallSitePos](a, 64)
+	buildMark := irf.tmpArena.Mark()
+	defer irf.tmpArena.Rewind(buildMark)
+	irf.raDefPool = irArenaCap[uint16](irf.tmpArena, max(1024, len(localTypes)*32))
+
+	if irf.builder == nil {
+		irf.builder = &irBuilder{}
+	}
+	b := irf.builder
+	*b = irBuilder{
 		fn:             irf,
 		m:              m,
 		funcIdx:        funcIdx,
@@ -551,11 +581,11 @@ func buildRailIR(
 		immutableTable: immutableTable,
 		importedFuncs:  m.ImportedFuncCount(),
 		localTypes:     localTypes,
-		curDefs:        make([]uint16, len(localTypes)),
-		valStack:       make([]uint16, 0, 64),
+		curDefs:        irArenaMake[uint16](irf.tmpArena, len(localTypes)),
+		valStack:       irArenaCap[uint16](irf.tmpArena, 64),
 		ctrl:           make([]irCtrlFrame, 0, 32),
-		gvnUndo:        make([]irGVNUndo, 0, 128),
-		defPool:        irf.raDefPool[:0],
+		gvnUndo:        irArenaCap[irGVNUndo](irf.tmpArena, 128),
+		defPool:        irf.raDefPool,
 	}
 	for i := range b.gvn {
 		b.gvn[i].block = railIRNoBlock

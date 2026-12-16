@@ -799,8 +799,12 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		// for large functions/batches, avoiding Go-heap churn; small batches use
 		// a tiny slice without paying an mmap(4 MiB) syscall.
 		asmNeed := asmCapForBody(len(lc.m.Code[fIdx].BodyBytes))
+		var arenaBuf []byte
+		arenaStart := 0
 		if scratchArena != nil {
+			arenaStart = scratchArena.Mark()
 			if buf := scratchArena.AllocAligned(asmNeed, 16); buf != nil {
+				arenaBuf = buf
 				sc.asm.B = buf[:0]
 			} else {
 				sc.asm.B = make([]byte, 0, asmNeed)
@@ -829,6 +833,14 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		)
 		if err != nil {
 			return fmt.Errorf("arm64: lazy function %d: %w", fIdx, err)
+		}
+		if arenaBuf != nil {
+			if len(fnCode) > 0 && &fnCode[0] == &arenaBuf[0] && len(fnCode) <= len(arenaBuf) {
+				bufStart := (arenaStart + 15) &^ 15
+				scratchArena.Rewind(bufStart + len(fnCode))
+			} else {
+				scratchArena.Rewind(arenaStart)
+			}
 		}
 		if useWaveClobbers && bi < leafCount {
 			scanCode := fnCode
@@ -883,6 +895,12 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		}
 		// 16-byte align each function inside the slab.
 		totalEmitBytes += (len(fnCode) + 15) &^ 15
+	}
+	// Release RailIR off-heap arenas before faulting MAP_JIT pages in PublishBatchAtOffset
+	// so peak RSS does not stack RailIR scratch pages on top of newly faulted JIT pages.
+	if sc.railIR != nil {
+		releaseIRFunc(sc.railIR)
+		sc.railIR = nil
 	}
 
 	if lc.importedFuncs == 0 && (anyComplexBounded || lc.boundedSafe != nil) {

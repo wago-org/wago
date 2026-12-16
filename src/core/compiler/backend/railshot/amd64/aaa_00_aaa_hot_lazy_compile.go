@@ -848,8 +848,12 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		}
 
 		asmNeed := asmTailCapacityAMD64(bodyLen, lc.policy)
+		var arenaBuf []byte
+		arenaStart := 0
 		if scratchArena != nil {
+			arenaStart = scratchArena.Mark()
 			if buf := scratchArena.AllocAligned(asmNeed, 16); buf != nil {
+				arenaBuf = buf
 				sc.asm.B = buf[:0]
 			} else {
 				sc.asm.B = make([]byte, 0, asmNeed)
@@ -879,6 +883,14 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		)
 		if err != nil {
 			return fmt.Errorf("amd64: lazy function %d: %w", fIdx, err)
+		}
+		if arenaBuf != nil {
+			if len(fnCode) > 0 && &fnCode[0] == &arenaBuf[0] && len(fnCode) <= len(arenaBuf) {
+				bufStart := (arenaStart + 15) &^ 15
+				scratchArena.Rewind(bufStart + len(fnCode))
+			} else {
+				scratchArena.Rewind(arenaStart)
+			}
 		}
 		if useWaveClobbers && bi < leafCount {
 			recordAMD64ClobberSummaryInto(fIdx, rl, calleeHints[fIdx], false, sc.lastRailIRClobber, lc.calleeSavedGP, lc.calleeSavedFP, lc.calleeClobbers, lc.calleeClobbers, 0, lc.funcWave)
