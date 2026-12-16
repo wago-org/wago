@@ -2295,8 +2295,16 @@ func (f *irFunc) sinkBitmaskSelectChains() bool {
 			irPhiInput{pred: chainID, val: lastSel},
 		)
 		phiIdx := uint16(len(f.phis))
-		f.phis = append(f.phis, irPhiDesc{inStart: phiInStart, inCount: 2})
 		resPhiID := uint16(len(f.nodes))
+		f.phis = append(f.phis, irPhiDesc{
+			valID:   resPhiID,
+			local:   0xFFFF,
+			typ:     mtI32,
+			block:   mergeID,
+			inStart: phiInStart,
+			inCount: 2,
+			inCap:   2,
+		})
 		f.nodes = append(f.nodes, irNode{op: irPhi, typ: mtI32, block: mergeID, arg0: phiIdx, physReg: regNone, homeSlot: -1})
 
 		f.blocks = append(f.blocks,
@@ -5701,7 +5709,15 @@ func (f *irFunc) reduceLoopMulIVs(
 			op: irPhi, typ: c.iv.typ, arg0: phiIdx, arg1: railIRNoVal, arg2: railIRNoVal,
 			block: hdrID, physReg: regNone, homeSlot: railIRNoSlot,
 		})
-		f.phis = append(f.phis, irPhiDesc{valID: aPhi, block: hdrID, inStart: inStart, inCount: 2})
+		f.phis = append(f.phis, irPhiDesc{
+			valID:   aPhi,
+			local:   0xFFFF,
+			typ:     c.iv.typ,
+			block:   hdrID,
+			inStart: inStart,
+			inCount: 2,
+			inCap:   2,
+		})
 		hdr.phis = append(hdr.phis, aPhi)
 
 		f.nodes = append(f.nodes, irNode{
@@ -7969,6 +7985,12 @@ func (f *irFunc) markPreRegAllocFusions() {
 func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []calleeClobberSummary, calleeSavedABI bool, roModGlobals map[uint32]Reg) error {
 	raTmpMark := f.tmpArena.Mark()
 	defer f.tmpArena.Rewind(raTmpMark)
+	// Ensure every node (including ones synthesized by IR opt passes) starts
+	// with unallocated register and spill slot sentinels.
+	for i := range f.nodes {
+		f.nodes[i].physReg = regNone
+		f.nodes[i].homeSlot = railIRNoSlot
+	}
 	// 1. Assign linear program positions in RPO order.
 	if cap(f.raRPOIdx) < len(f.blocks) {
 		f.raRPOIdx = irArenaMake[int](f.arena, len(f.blocks))
@@ -10546,13 +10568,18 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 					afterGP = afterGP.add(br)
 				}
 			}
-			// If vn is defined in this block and may be fused into a later consumer
-			// (shift/mul/compare), its operands will actually be read at the consumer!
-			if depth == 0 && vn.block == bid && ((int(v) < len(f.fused) && f.fused[v]) || vn.op.isCompare() || vn.op == irI32Mul || vn.op == irI64Mul ||
-				(vn.op >= irI32Shl && vn.op <= irI32ShrU) || (vn.op >= irI64Shl && vn.op <= irI64ShrU)) {
-				noteValReg(vn.arg0, 1)
+			// If vn is defined in this block and fused (or may be fused into a later
+			// consumer), recurse through the fused tree so all leaf operands read at
+			// the consumer are protected in afterGP/afterFP (including irSelect.arg2
+			// and nested fused compares/compare chains).
+			if depth < 8 && vn.block == bid && ((int(v) < len(f.fused) && f.fused[v]) || (depth == 0 && (vn.op.isCompare() || vn.op == irI32Mul || vn.op == irI64Mul ||
+				(vn.op >= irI32Shl && vn.op <= irI32ShrU) || (vn.op >= irI64Shl && vn.op <= irI64ShrU)))) {
+				noteValReg(vn.arg0, depth+1)
 				if vn.arg1 != railIRNoVal && vn.op != irI32Eqz && vn.op != irI64Eqz {
-					noteValReg(vn.arg1, 1)
+					noteValReg(vn.arg1, depth+1)
+				}
+				if vn.op == irSelect && vn.arg2 != railIRNoVal {
+					noteValReg(vn.arg2, depth+1)
 				}
 			}
 		}

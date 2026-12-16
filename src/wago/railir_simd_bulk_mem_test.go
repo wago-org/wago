@@ -1590,3 +1590,160 @@ func TestRailIRSemiDiamondFlagsOnlyAndHoleRemat(t *testing.T) {
 		t.Fatalf("hole_remat(skip): got %d, want 1", wago.AsI32(gotSkip[0]))
 	}
 }
+
+// TestRailIRUnrollExitPhiAndFusedSelectRetargetRegressions exercises two RailIR
+// ARM64 codegen regressions:
+//  1. finalizeUnrolledLoop synthesized exit Phis with zeroed irPhiDesc.valID /
+//     block / typ / inCap, causing regalloc passes that inspect f.nodes[p.valID]
+//     to ignore the new exit Phi or confuse it with node 0.
+//  2. runRegAlloc's backward Phi-source retargeting (noteValReg) stopped at
+//     depth 1 and did not recurse into irSelect.arg2, allowing a Phi-feeding
+//     irSelect to overwrite cond or operands of a nested fused compare in
+//     b.termCond = irSelect(fusedCmp, 0, cond).
+func TestRailIRUnrollExitPhiAndFusedSelectRetargetRegressions(t *testing.T) {
+	t.Setenv("WAGO_RAILIR_FORCE_ALL", "1")
+
+	typeSec := []byte{
+		2,
+		0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, // type 0: (i32, i32, i32) -> i32
+		0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // type 1: (i32, i32, i32, i32) -> i32
+	}
+	funcSec := []byte{2, 0, 1}
+	memSec := []byte{1, 0x00, 1}
+	exportSec := []byte{
+		2,
+		15, 'u', 'n', 'r', 'o', 'l', 'l', '_', 'e', 'x', 'i', 't', '_', 'p', 'h', 'i', 0x00, 0,
+		26, 's', 'e', 'm', 'i', '_', 'f', 'u', 's', 'e', 'd', '_', 's', 'e', 'l', 'e', 'c', 't', '_', 'r', 'e', 't', 'a', 'r', 'g', 'e', 't', 0x00, 1,
+	}
+
+	// func 0: unroll_exit_phi(ptr, limit, target) -> i32
+	// Small 2-block inner loop that scans bytes in memory until either i >= limit
+	// or mem[ptr+i] == target, returning the matched index (or -1) via an escaping
+	// value computed inside the unrolled latch block.
+	// locals: 3=i(i32), 4=res(i32), 5=b(i32)
+	var f0 []byte
+	f0 = appendI32Const(f0, -1)
+	f0 = append(f0, 0x21, 4)    // res = -1
+	f0 = append(f0, 0x02, 0x40) // block $done
+	f0 = append(f0, 0x03, 0x40) // loop $lp
+	// header check: if i >= limit -> br $done
+	f0 = append(f0, 0x20, 3, 0x20, 1, 0x4f, 0x0d, 0x01) // i >=u limit -> br $done
+	// body: b = load8_u(ptr + i)
+	f0 = append(f0, 0x20, 0, 0x20, 3, 0x6a, 0x2d, 0x00, 0x00, 0x21, 5)
+	// res = select(i, res, b == target)
+	f0 = append(f0, 0x20, 3, 0x20, 4, 0x20, 5, 0x20, 2, 0x46, 0x1b, 0x21, 4)
+	// i = i + 1
+	f0 = append(f0, 0x20, 3)
+	f0 = appendI32Const(f0, 1)
+	f0 = append(f0, 0x6a, 0x21, 3)
+	// continue while b != target
+	f0 = append(f0, 0x20, 5, 0x20, 2, 0x47, 0x0d, 0x00)
+	f0 = append(f0, 0x0b)          // end loop
+	f0 = append(f0, 0x0b)          // end block $done
+	f0 = append(f0, 0x20, 4, 0x0b) // return res
+
+	// func 1: semi_fused_select_retarget(a, b, c, iters) -> i32
+	// Multi-pred merge inside a loop with a semi-diamond (jumpIsTrue=false,
+	// exitIsBTrue=true) whose combined terminator is select(bCond, 0, cond) while
+	// a live merge Phi receives select(vT, vF, cond).
+	// locals: 4=acc(i32), 5=i(i32)
+	var f1 []byte
+	f1 = append(f1, 0x02, 0x40) // block $early
+	f1 = append(f1, 0x03, 0x40) // loop $lp
+	f1 = append(f1, 0x02, 0x40) // block $merge
+	// 3rd pred into $merge: if (c == 99) { acc = acc + 7; br $merge }
+	f1 = append(f1, 0x20, 2)
+	f1 = appendI32Const(f1, 99)
+	f1 = append(f1, 0x46, 0x04, 0x40) // if c == 99
+	f1 = append(f1, 0x20, 4)
+	f1 = appendI32Const(f1, 7)
+	f1 = append(f1, 0x6a, 0x21, 4)
+	f1 = append(f1, 0x0c, 0x01) // br $merge
+	f1 = append(f1, 0x0b)       // end if
+	// head: if (a < b) -> branchArm, else -> jumpArm
+	f1 = append(f1, 0x20, 0, 0x20, 1, 0x48, 0x04, 0x40) // if a <s b
+	// branchArm: if (b == c) -> br $early, else acc = acc + 3; br $merge (via trampoline)
+	f1 = append(f1, 0x20, 1, 0x20, 2, 0x46, 0x0d, 0x03) // if b == c -> br $early
+	f1 = append(f1, 0x20, 4)
+	f1 = appendI32Const(f1, 3)
+	f1 = append(f1, 0x6a, 0x21, 4)
+	f1 = append(f1, 0x05) // else (jumpArm)
+	f1 = append(f1, 0x20, 4)
+	f1 = appendI32Const(f1, 11)
+	f1 = append(f1, 0x6a, 0x21, 4)
+	f1 = append(f1, 0x0b) // end if -> $merge
+	f1 = append(f1, 0x0b) // end block $merge
+	// i++; if i < iters -> br $lp
+	f1 = append(f1, 0x20, 5)
+	f1 = appendI32Const(f1, 1)
+	f1 = append(f1, 0x6a, 0x22, 5, 0x20, 3, 0x48, 0x0d, 0x00)
+	f1 = append(f1, 0x0b)          // end loop
+	f1 = append(f1, 0x20, 4, 0x0f) // return acc
+	f1 = append(f1, 0x0b)          // end block $early
+	f1 = appendI32Const(f1, -777)
+	f1 = append(f1, 0x0b)
+
+	var codeSec []byte
+	codeSec = encodeLEBU32(codeSec, 2)
+	codeSec = append(codeSec, encodeWasmFunc([][2]uint32{{3, 0x7f}}, f0)...)
+	codeSec = append(codeSec, encodeWasmFunc([][2]uint32{{2, 0x7f}}, f1)...)
+
+	var mod []byte
+	mod = append(mod, 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
+	mod = append(mod, encodeWasmSection(1, typeSec)...)
+	mod = append(mod, encodeWasmSection(3, funcSec)...)
+	mod = append(mod, encodeWasmSection(5, memSec)...)
+	mod = append(mod, encodeWasmSection(7, exportSec)...)
+	mod = append(mod, encodeWasmSection(10, codeSec)...)
+
+	cm, err := wago.Compile(mod)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	defer cm.Close()
+	ins, err := wago.Instantiate(cm, wago.InstantiateOptions{})
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	defer ins.Close()
+
+	mem := ins.Memory().UnsafeBytes()
+	for i := 0; i < 64; i++ {
+		mem[128+i] = byte(i + 1)
+	}
+	for _, tc := range []struct {
+		limit, target, want int32
+	}{
+		{32, 1, 0},   // exit on unrolled lane 0
+		{32, 2, 1},   // exit on unrolled lane 1
+		{32, 3, 2},   // exit on unrolled lane 2
+		{32, 4, 3},   // exit on unrolled lane 3
+		{32, 19, 18}, // exit after several unrolled iterations
+		{32, 99, -1}, // not found
+	} {
+		got, err := ins.Invoke("unroll_exit_phi", wago.I32(128), wago.I32(tc.limit), wago.I32(tc.target))
+		if err != nil {
+			t.Fatalf("unroll_exit_phi(%d,%d): %v", tc.limit, tc.target, err)
+		}
+		if wago.AsI32(got[0]) != tc.want {
+			t.Fatalf("unroll_exit_phi(%d,%d): got %d, want %d", tc.limit, tc.target, wago.AsI32(got[0]), tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		a, b, c, iters, want int32
+	}{
+		{1, 5, 5, 4, -777}, // a < b && b == c -> early exit
+		{1, 5, 2, 4, 12},   // a < b && b != c -> +3 * 4
+		{9, 5, 5, 4, 44},   // a >= b && b == c -> must NOT exit! +11 * 4
+		{1, 5, 99, 4, 28},  // c == 99 -> +7 * 4
+	} {
+		got, err := ins.Invoke("semi_fused_select_retarget", wago.I32(tc.a), wago.I32(tc.b), wago.I32(tc.c), wago.I32(tc.iters))
+		if err != nil {
+			t.Fatalf("semi_fused_select_retarget(%d,%d,%d,%d): %v", tc.a, tc.b, tc.c, tc.iters, err)
+		}
+		if wago.AsI32(got[0]) != tc.want {
+			t.Fatalf("semi_fused_select_retarget(%d,%d,%d,%d): got %d, want %d", tc.a, tc.b, tc.c, tc.iters, wago.AsI32(got[0]), tc.want)
+		}
+	}
+}

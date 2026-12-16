@@ -4906,10 +4906,13 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 					afterGP = afterGP.add(br)
 				}
 			}
-			if depth == 0 && vn.block == bid && ((int(v) < len(f.fused) && f.fused[v]) || vn.op.isCompare() || vn.op == irI32Shl || vn.op == irI64Shl) {
-				noteValReg(vn.arg0, 1)
+			if depth < 8 && vn.block == bid && ((int(v) < len(f.fused) && f.fused[v]) || (depth == 0 && (vn.op.isCompare() || vn.op == irI32Shl || vn.op == irI64Shl))) {
+				noteValReg(vn.arg0, depth+1)
 				if vn.arg1 != railIRNoVal && vn.op != irI32Eqz && vn.op != irI64Eqz {
-					noteValReg(vn.arg1, 1)
+					noteValReg(vn.arg1, depth+1)
+				}
+				if vn.op == irSelect && vn.arg2 != railIRNoVal {
+					noteValReg(vn.arg2, depth+1)
 				}
 			}
 		}
