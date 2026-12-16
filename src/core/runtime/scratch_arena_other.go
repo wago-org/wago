@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build (!darwin && !linux) || tinygo
+//go:build !((darwin && ((amd64 && !tinygo) || arm64)) || (linux && (amd64 || arm64 || (riscv64 && !tinygo && !wago_target_tinygo))))
 
 package runtime
 
@@ -72,6 +72,19 @@ func (a *ScratchArena) Capacity() int {
 func (a *ScratchArena) Reset() {
 	if a != nil {
 		a.off = 0
+	}
+}
+
+func (a *ScratchArena) Mark() int {
+	if a == nil {
+		return 0
+	}
+	return a.off
+}
+
+func (a *ScratchArena) Rewind(mark int) {
+	if a != nil && mark >= 0 && mark <= a.off {
+		a.off = mark
 	}
 }
 

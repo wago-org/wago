@@ -13,6 +13,8 @@ import (
 	"errors"
 	"os"
 	"sync"
+
+	coreruntime "github.com/wago-org/wago/src/core/runtime"
 )
 
 var railIREnabled = os.Getenv("WAGO_ARM64_NO_RAILIR") != "1"
@@ -378,14 +380,175 @@ func (f *irFunc) visitNodeArgs(nd *irNode, fn func(*uint16)) {
 	}
 }
 
+// nodeArgs returns the ValueID operands of non-const, non-phi node nd without
+// allocating closures or escaping stack buffers. For calls it returns extra;
+// otherwise it returns up to 3 operands by value in args[:n].
+func (f *irFunc) nodeArgs(nd *irNode) (args [3]uint16, n int, extra []uint16) {
+	switch nd.op {
+	case irCall, irCallIndirect:
+		return args, 0, f.extraArgs[nd.arg0 : nd.arg0+nd.arg1]
+	case irSelect, irMemCopy, irMemFill, irV128Ternary:
+		args[0] = nd.arg0
+		args[1] = nd.arg1
+		args[2] = nd.arg2
+		return args, 3, nil
+	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc:
+		return args, 0, nil
+	case irLoad:
+		args[0] = nd.arg0
+		if nd.sub&irMemConstBaseFlag != 0 {
+			args[1] = nd.arg2
+			return args, 2, nil
+		}
+		return args, 1, nil
+	case irStore:
+		args[0] = nd.arg0
+		args[1] = nd.arg1
+		if nd.sub&irMemConstBaseFlag != 0 {
+			args[2] = nd.arg2
+			return args, 3, nil
+		}
+		return args, 2, nil
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
+		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
+		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
+		irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+		irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+		irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+		irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
+		irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+		irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
+		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
+		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
+		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary,
+		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6RefCast, irGCV6ArrayAlloc:
+		args[0] = nd.arg0
+		return args, 1, nil
+	case irGCV6StructAlloc:
+		if nd.arg0 != railIRNoVal {
+			args[n] = nd.arg0
+			n++
+		}
+		if nd.arg1 != railIRNoVal {
+			args[n] = nd.arg1
+			n++
+		}
+		return args, n, nil
+	default:
+		args[0] = nd.arg0
+		if nd.arg1 != railIRNoVal {
+			args[1] = nd.arg1
+			return args, 2, nil
+		}
+		return args, 1, nil
+	}
+}
+
 // forEachNodeArg invokes fn on every ValueID operand referenced by non-const, non-phi node nd.
 func (f *irFunc) forEachNodeArg(nd *irNode, fn func(uint16)) {
-	f.visitNodeArgs(nd, func(p *uint16) { fn(*p) })
+	switch nd.op {
+	case irCall, irCallIndirect:
+		for k := uint16(0); k < nd.arg1; k++ {
+			fn(f.extraArgs[nd.arg0+k])
+		}
+	case irSelect, irMemCopy, irMemFill, irV128Ternary:
+		fn(nd.arg0)
+		fn(nd.arg1)
+		fn(nd.arg2)
+	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc:
+	case irLoad:
+		fn(nd.arg0)
+		if nd.sub&irMemConstBaseFlag != 0 {
+			fn(nd.arg2)
+		}
+	case irStore:
+		fn(nd.arg0)
+		fn(nd.arg1)
+		if nd.sub&irMemConstBaseFlag != 0 {
+			fn(nd.arg2)
+		}
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
+		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
+		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
+		irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+		irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+		irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+		irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
+		irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+		irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
+		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
+		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
+		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary,
+		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6RefCast, irGCV6ArrayAlloc:
+		fn(nd.arg0)
+	case irGCV6StructAlloc:
+		if nd.arg0 != railIRNoVal {
+			fn(nd.arg0)
+		}
+		if nd.arg1 != railIRNoVal {
+			fn(nd.arg1)
+		}
+	default:
+		fn(nd.arg0)
+		if nd.arg1 != railIRNoVal {
+			fn(nd.arg1)
+		}
+	}
 }
 
 // remapNodeArgs rewrites every ValueID operand of non-const, non-phi node nd via fn.
 func (f *irFunc) remapNodeArgs(nd *irNode, fn func(uint16) uint16) {
-	f.visitNodeArgs(nd, func(p *uint16) { *p = fn(*p) })
+	switch nd.op {
+	case irCall, irCallIndirect:
+		for k := uint16(0); k < nd.arg1; k++ {
+			f.extraArgs[nd.arg0+k] = fn(f.extraArgs[nd.arg0+k])
+		}
+	case irSelect, irMemCopy, irMemFill, irV128Ternary:
+		nd.arg0 = fn(nd.arg0)
+		nd.arg1 = fn(nd.arg1)
+		nd.arg2 = fn(nd.arg2)
+	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc:
+	case irLoad:
+		nd.arg0 = fn(nd.arg0)
+		if nd.sub&irMemConstBaseFlag != 0 {
+			nd.arg2 = fn(nd.arg2)
+		}
+	case irStore:
+		nd.arg0 = fn(nd.arg0)
+		nd.arg1 = fn(nd.arg1)
+		if nd.sub&irMemConstBaseFlag != 0 {
+			nd.arg2 = fn(nd.arg2)
+		}
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
+		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
+		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
+		irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+		irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+		irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+		irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
+		irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+		irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
+		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
+		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
+		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary,
+		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6RefCast, irGCV6ArrayAlloc:
+		nd.arg0 = fn(nd.arg0)
+	case irGCV6StructAlloc:
+		if nd.arg0 != railIRNoVal {
+			nd.arg0 = fn(nd.arg0)
+		}
+		if nd.arg1 != railIRNoVal {
+			nd.arg1 = fn(nd.arg1)
+		}
+	default:
+		nd.arg0 = fn(nd.arg0)
+		if nd.arg1 != railIRNoVal {
+			nd.arg1 = fn(nd.arg1)
+		}
+	}
 }
 
 type irNode struct {
@@ -552,6 +715,39 @@ type irFunc struct {
 	raFinalEnd     []int32
 	raSpillIdx     []int32
 	fused          []bool
+
+	// Additional pooled scratch for RPO, DCE, LICM, unrolling, and emitter.
+	raAlwaysTrap     []bool
+	raAlwaysExits    []bool
+	raBlkHasCall     []bool
+	raSinkTermSet    []bool
+	raRPOStack       []irRPOFrame
+	raColdSinkTerm   []uint16
+	raColdSinkJump   []uint16
+	raConstUses      []uint16
+	raConstInLoop    []bool
+	raInLoopEpoch    []uint32
+	raUsedOuterEpoch []uint32
+	raCandEpoch      []uint32
+	raBlockedEpoch   []uint32
+	raReachEpoch     []uint32
+	emBranchPatches  []irBranchPatch
+	emTablePatches   []irTablePatch
+	emColdStubs      []irColdEdgeStub
+	emJumpTables     []irJumpTable
+	emGPMoves0       []irParMove
+	emFPMoves0       []irParMove
+	emGPMoves1       []irParMove
+	emFPMoves1       []irParMove
+
+	arena    *coreruntime.ScratchArena
+	tmpArena *coreruntime.ScratchArena
+	builder  *irBuilder
+}
+
+type irRPOFrame struct {
+	blk uint16
+	idx int
 }
 
 type irCallSitePos struct {
@@ -567,29 +763,123 @@ type irCallSitePos struct {
 var railIRScratchPool = sync.Pool{
 	New: func() any {
 		return &irFunc{
-			nodes:        make([]irNode, 0, 512),
-			blocks:       make([]irBlock, 0, 64),
-			phis:         make([]irPhiDesc, 0, 64),
-			phiInputs:    make([]irPhiInput, 0, 128),
-			extraArgs:    make([]uint16, 0, 128),
-			tableTargets: make([]uint16, 0, 64),
-			rpo:          make([]uint16, 0, 64),
-			intervals:    make([]irInterval, 0, 512),
-			callSites:    make([]irCallSitePos, 0, 32),
+			blocks: make([]irBlock, 0, 64),
 		}
 	},
 }
 
+var railIRFastSlot struct {
+	mu sync.Mutex
+	f  *irFunc
+}
+
+func clearIRArenaSlices(f *irFunc) {
+	if cap(f.blocks) > 0 {
+		allBlks := f.blocks[:cap(f.blocks)]
+		for i := range allBlks {
+			allBlks[i].preds = nil
+			allBlks[i].nodes = nil
+			allBlks[i].phis = nil
+		}
+	}
+	f.nodes = nil
+	f.phis = nil
+	f.phiInputs = nil
+	f.extraArgs = nil
+	f.tableTargets = nil
+	f.rpo = nil
+	f.intervals = nil
+	f.callSites = nil
+	f.v128Consts = nil
+	f.raLiveIn = nil
+	f.raLiveOut = nil
+	f.raDef = nil
+	f.raUse = nil
+	f.raStart = nil
+	f.raEnd = nil
+	f.raWeight = nil
+	f.raLastUse = nil
+	f.raPhiTgt = nil
+	f.raPhiSrc = nil
+	f.raRPOIdx = nil
+	f.raIdom = nil
+	f.raDomIn = nil
+	f.raDomOut = nil
+	f.raDomHead = nil
+	f.raDomNext = nil
+	f.raDomStack = nil
+	f.raDirtyBlk = nil
+	f.raNextDirty = nil
+	f.raHintReg = nil
+	f.raUseCount = nil
+	f.raDefEpoch = nil
+	f.raDefPool = nil
+	f.raCurDefs = nil
+	f.raValStack = nil
+	f.raGVNUndo = nil
+	f.raRPOVisited = nil
+	f.raRPOPost = nil
+	f.raDCELive = nil
+	f.raDCEWork = nil
+	f.raCSLiveVals = nil
+	f.raCSLiveOff = nil
+	f.raCSLiveEnd = nil
+	f.raCurLive = nil
+	f.raCSByNode = nil
+	f.raVisitedBlk = nil
+	f.raValToCross = nil
+	f.raCrossToVal = nil
+	f.raDefStart = nil
+	f.raDefCross = nil
+	f.raDefCursor = nil
+	f.raValCrossCall = nil
+	f.raValClobGP = nil
+	f.raValClobFP = nil
+	f.raGepFanout = nil
+	f.raGepMaxEnd = nil
+	f.raGepWeight = nil
+	f.raPhiCoalesced = nil
+	f.raNoRemat = nil
+	f.raFinalEnd = nil
+	f.raSpillIdx = nil
+	f.fused = nil
+	f.raAlwaysTrap = nil
+	f.raAlwaysExits = nil
+	f.raBlkHasCall = nil
+	f.raSinkTermSet = nil
+	f.raRPOStack = nil
+	f.raColdSinkTerm = nil
+	f.raColdSinkJump = nil
+	f.raConstUses = nil
+	f.raConstInLoop = nil
+	f.raInLoopEpoch = nil
+	f.raUsedOuterEpoch = nil
+	f.raCandEpoch = nil
+	f.raBlockedEpoch = nil
+	f.raReachEpoch = nil
+	f.emBranchPatches = nil
+	f.emTablePatches = nil
+	f.emColdStubs = nil
+	f.emJumpTables = nil
+	f.emGPMoves0 = nil
+	f.emFPMoves0 = nil
+	f.emGPMoves1 = nil
+	f.emFPMoves1 = nil
+}
+
 func resetIRFunc(f *irFunc) *irFunc {
-	f.nodes = f.nodes[:0]
+	clearIRArenaSlices(f)
+	if f.arena == nil || f.tmpArena == nil {
+		if f.arena != nil || f.tmpArena != nil {
+			releaseIRPair(f.arena, f.tmpArena)
+		}
+		f.arena, f.tmpArena = acquireIRPair()
+	} else {
+		f.arena.Reset()
+		f.tmpArena.Reset()
+	}
 	f.blocks = f.blocks[:0]
-	f.phis = f.phis[:0]
-	f.phiInputs = f.phiInputs[:0]
-	f.extraArgs = f.extraArgs[:0]
-	f.tableTargets = f.tableTargets[:0]
-	f.rpo = f.rpo[:0]
-	f.intervals = f.intervals[:0]
-	f.callSites = f.callSites[:0]
+	f.raCtrl = f.raCtrl[:0]
 	f.nParams = 0
 	f.nLocals = 0
 	f.resultType = mtNone
@@ -605,35 +895,54 @@ func resetIRFunc(f *irFunc) *irFunc {
 	f.hasGCAlloc = false
 	f.hasV128 = false
 	f.nonNullParams = 0
-	f.v128Consts = f.v128Consts[:0]
-	f.fused = f.fused[:0]
-	// Release oversized liveness/callsite buffers after mega-functions so steady-state
-	// pooled scratch stays small and keeps peak compile RSS low.
-	if cap(f.raLiveIn) > 65536 {
-		f.raLiveIn = nil
-		f.raLiveOut = nil
-	}
-	if cap(f.raCSLiveVals) > 65536 {
-		f.raCSLiveVals = nil
-	}
 	return f
 }
 
 func acquireIRFunc() *irFunc {
-	return resetIRFunc(railIRScratchPool.Get().(*irFunc))
+	railIRFastSlot.mu.Lock()
+	f := railIRFastSlot.f
+	railIRFastSlot.f = nil
+	railIRFastSlot.mu.Unlock()
+	if f == nil {
+		f = railIRScratchPool.Get().(*irFunc)
+	}
+	return resetIRFunc(f)
 }
 
 func releaseIRFunc(f *irFunc) {
-	// Trim oversized transient buffers before returning to pool so peak compile RSS
-	// stays bounded while normal/large arenas reuse memory without madvise churn.
-	if cap(f.raLiveIn) > 524288 {
-		f.raLiveIn = nil
-		f.raLiveOut = nil
+	clearIRArenaSlices(f)
+	if f.arena != nil || f.tmpArena != nil {
+		releaseIRPair(f.arena, f.tmpArena)
+		f.arena = nil
+		f.tmpArena = nil
 	}
-	if cap(f.raCSLiveVals) > 262144 {
-		f.raCSLiveVals = nil
+	f.callSiteOf = nil
+	if f.builder != nil {
+		*f.builder = irBuilder{}
 	}
-	if cap(f.nodes) <= 65536 && cap(f.blocks) <= 8192 {
-		railIRScratchPool.Put(f)
+	f.blocks = f.blocks[:0]
+	if cap(f.raCtrl) > 256 {
+		f.raCtrl = nil
+	} else {
+		allCtrl := f.raCtrl[:cap(f.raCtrl)]
+		for i := range allCtrl {
+			allCtrl[i].ifEntryDef = nil
+			if cap(allCtrl[i].incoming) > 0 {
+				clear(allCtrl[i].incoming[:cap(allCtrl[i].incoming)])
+				allCtrl[i].incoming = allCtrl[i].incoming[:0]
+			}
+		}
+		f.raCtrl = f.raCtrl[:0]
 	}
+	if cap(f.blocks) > 1024 {
+		f.blocks = nil
+	}
+	railIRFastSlot.mu.Lock()
+	if railIRFastSlot.f == nil {
+		railIRFastSlot.f = f
+		railIRFastSlot.mu.Unlock()
+		return
+	}
+	railIRFastSlot.mu.Unlock()
+	railIRScratchPool.Put(f)
 }

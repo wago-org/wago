@@ -33,6 +33,10 @@ func madviseDontNeed(b []byte) error {
 	return nil
 }
 
+func madviseFreeReusable(b []byte) error {
+	return madviseDontNeed(b)
+}
+
 func roundUpPage(n int) int {
 	if n <= 0 {
 		return pageSize

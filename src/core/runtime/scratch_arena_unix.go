@@ -5,16 +5,11 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build (darwin || linux) && !tinygo
+//go:build (darwin && ((amd64 && !tinygo) || arm64)) || (linux && (amd64 || arm64 || (riscv64 && !tinygo && !wago_target_tinygo)))
 
 package runtime
 
-import (
-	"fmt"
-	"runtime"
-	"syscall"
-	"unsafe"
-)
+import "fmt"
 
 // ScratchArena is Railshot v2's off-heap Arena A: a zero-Go-pointer bump
 // allocator over anonymous mmap memory. Reset is O(1) between functions and
@@ -97,6 +92,21 @@ func (a *ScratchArena) Reset() {
 	a.off = 0
 }
 
+// Mark returns the current bump offset for a subsequent Rewind.
+func (a *ScratchArena) Mark() int {
+	if a == nil {
+		return 0
+	}
+	return a.off
+}
+
+// Rewind restores the bump pointer to an earlier Mark without syscalls.
+func (a *ScratchArena) Rewind(mark int) {
+	if a != nil && mark >= 0 && mark <= a.off {
+		a.off = mark
+	}
+}
+
 // Reclaim resets the arena and returns all touched physical pages to the OS.
 // On Darwin this uses MADV_FREE_REUSABLE; on Linux MADV_DONTNEED.
 func (a *ScratchArena) Reclaim() {
@@ -112,16 +122,7 @@ func (a *ScratchArena) Reclaim() {
 		end = len(a.mem)
 	}
 	if end > 0 {
-		var advice uintptr
-		if runtime.GOOS == "darwin" {
-			advice = 7 // MADV_FREE_REUSABLE
-		} else {
-			advice = syscall.MADV_DONTNEED
-		}
-		_, _, _ = syscall.Syscall(syscall.SYS_MADVISE,
-			uintptr(unsafe.Pointer(&a.mem[0])),
-			uintptr(end),
-			advice)
+		_ = madviseFreeReusable(a.mem[:end])
 	}
 	a.highWater = 0
 }

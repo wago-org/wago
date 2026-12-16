@@ -320,9 +320,31 @@ func (b *irBuilder) gvnUnwind(mark int) {
 
 func (b *irBuilder) snapDefs() []uint16 {
 	n := len(b.curDefs)
+	if n == 0 {
+		return nil
+	}
+	if len(b.defPool)+n > cap(b.defPool) {
+		b.defPool = irArenaCap[uint16](b.fn.tmpArena, max(4096, n*64))
+	}
 	start := len(b.defPool)
 	b.defPool = append(b.defPool, b.curDefs...)
 	return b.defPool[start : start+n]
+}
+
+func (b *irBuilder) pushCtrl(fr irCtrlFrame) {
+	if len(b.ctrl) < cap(b.ctrl) {
+		b.ctrl = b.ctrl[:len(b.ctrl)+1]
+		prev := &b.ctrl[len(b.ctrl)-1]
+		if fr.incoming == nil {
+			fr.incoming = prev.incoming[:0]
+		}
+		if fr.loopPhis == nil {
+			fr.loopPhis = prev.loopPhis[:0]
+		}
+		*prev = fr
+		return
+	}
+	b.ctrl = append(b.ctrl, fr)
 }
 
 func (b *irBuilder) newBlock(loopDepth uint8) (uint16, error) {
@@ -330,17 +352,14 @@ func (b *irBuilder) newBlock(loopDepth uint8) (uint16, error) {
 		return railIRNoBlock, errRailIRFallback
 	}
 	id := uint16(len(b.fn.blocks))
+	preds := irArenaCap[uint16](b.fn.arena, 2)
+	nodes := irArenaCap[uint16](b.fn.arena, 8)
 	if int(id) < cap(b.fn.blocks) {
 		b.fn.blocks = b.fn.blocks[:id+1]
-		blk := &b.fn.blocks[id]
-		preds := blk.preds[:0]
-		nodes := blk.nodes[:0]
-		phis := blk.phis[:0]
-		*blk = irBlock{
+		b.fn.blocks[id] = irBlock{
 			id:         id,
 			preds:      preds,
 			nodes:      nodes,
-			phis:       phis,
 			loopDepth:  loopDepth,
 			loopEndBlk: railIRNoBlock,
 			idom:       railIRNoBlock,
@@ -352,6 +371,8 @@ func (b *irBuilder) newBlock(loopDepth uint8) (uint16, error) {
 	}
 	b.fn.blocks = append(b.fn.blocks, irBlock{
 		id:         id,
+		preds:      preds,
+		nodes:      nodes,
 		loopDepth:  loopDepth,
 		loopEndBlk: railIRNoBlock,
 		idom:       railIRNoBlock,
@@ -751,17 +772,40 @@ func buildRailIR(
 	} else {
 		irf = acquireIRFunc()
 	}
+	succeeded := false
+	defer func() {
+		if !succeeded && reuse == nil {
+			releaseIRFunc(irf)
+		}
+	}()
 	irf.nParams = len(ft.Params)
 	irf.nLocals = len(localTypes)
 	irf.resultType = resType
 
-	if cap(irf.raCurDefs) < len(localTypes) {
-		irf.raCurDefs = make([]uint16, len(localTypes))
-	} else {
-		irf.raCurDefs = irf.raCurDefs[:len(localTypes)]
-		clear(irf.raCurDefs)
+	a := irf.arena
+	estNodes := max(128, len(body))
+	if estNodes > railIRMaxNodes {
+		estNodes = railIRMaxNodes
 	}
-	b := irBuilder{
+	irf.nodes = irArenaCap[irNode](a, estNodes)
+	irf.phis = irArenaCap[irPhiDesc](a, max(32, estNodes/2))
+	irf.phiInputs = irArenaCap[irPhiInput](a, max(64, estNodes))
+	irf.extraArgs = irArenaCap[uint16](a, max(64, estNodes/2))
+	irf.tableTargets = irArenaCap[uint16](a, 64)
+	irf.rpo = irArenaCap[uint16](a, max(32, estNodes/4))
+	irf.callSites = irArenaCap[irCallSitePos](a, 64)
+	buildMark := irf.tmpArena.Mark()
+	defer irf.tmpArena.Rewind(buildMark)
+	irf.raCurDefs = irArenaMake[uint16](irf.tmpArena, len(localTypes))
+	irf.raValStack = irArenaCap[uint16](irf.tmpArena, 128)
+	irf.raGVNUndo = irArenaCap[irGVNUndo](irf.tmpArena, 256)
+	irf.raDefPool = irArenaCap[uint16](irf.tmpArena, max(1024, len(localTypes)*32))
+
+	if irf.builder == nil {
+		irf.builder = &irBuilder{}
+	}
+	b := irf.builder
+	*b = irBuilder{
 		fn:             irf,
 		m:              m,
 		funcIdx:        funcIdx,
@@ -779,27 +823,28 @@ func buildRailIR(
 		importedFuncs:  m.ImportedFuncCount(),
 		localTypes:     localTypes,
 		curDefs:        irf.raCurDefs,
-		valStack:       irf.raValStack[:0],
+		valStack:       irf.raValStack,
 		ctrl:           irf.raCtrl[:0],
-		gvnUndo:        irf.raGVNUndo[:0],
-		defPool:        irf.raDefPool[:0],
+		gvnUndo:        irf.raGVNUndo,
+		defPool:        irf.raDefPool,
 	}
+	defer func() {
+		if cap(b.ctrl) <= 1024 {
+			irf.raCtrl = b.ctrl[:0]
+		} else {
+			irf.raCtrl = nil
+		}
+	}()
 	for i := range b.gvn {
 		b.gvn[i].block = railIRNoBlock
 	}
 
 	entryBlk, err := b.newBlock(0)
 	if err != nil {
-		if reuse == nil {
-			releaseIRFunc(irf)
-		}
 		return nil, err
 	}
 	exitBlk, err := b.newBlock(0)
 	if err != nil {
-		if reuse == nil {
-			releaseIRFunc(irf)
-		}
 		return nil, err
 	}
 	b.curBlk = entryBlk
@@ -834,7 +879,6 @@ func buildRailIR(
 		rk := b.concreteHeapRefKind(fnOwnerTypeIdx, ft.Params[i])
 		id, err := b.addNode(irNode{op: irParam, typ: localTypes[i], imm32: uint32(i), isGCRef: isGC, refKind: rk})
 		if err != nil {
-			releaseIRFunc(irf)
 			return nil, err
 		}
 		b.curDefs[i] = id
@@ -844,7 +888,6 @@ func buildRailIR(
 		if localTypes[i] == mtV128 {
 			id, err := b.addConstV128(0, 0)
 			if err != nil {
-				releaseIRFunc(irf)
 				return nil, err
 			}
 			b.curDefs[i] = id
@@ -863,14 +906,13 @@ func buildRailIR(
 		}
 		id, err := b.addConst(cop, localTypes[i], 0)
 		if err != nil {
-			releaseIRFunc(irf)
 			return nil, err
 		}
 		b.curDefs[i] = id
 	}
 
 	// Push function frame (targets exitBlk).
-	b.ctrl = append(b.ctrl, irCtrlFrame{
+	b.pushCtrl(irCtrlFrame{
 		kind:      0,
 		resType:   resType,
 		stackBase: 0,
@@ -878,41 +920,15 @@ func buildRailIR(
 	})
 
 	r := wasm.NewReader(body)
-	if cap(b.defPool) <= 262144 {
-		irf.raDefPool = b.defPool[:0]
-	} else {
-		irf.raDefPool = nil
-	}
 	if err := b.lowerStream(r, false); err != nil {
-		if cap(b.defPool) <= 262144 {
-			irf.raDefPool = b.defPool[:0]
-		}
-		if reuse == nil {
-			releaseIRFunc(irf)
-		}
 		return nil, err
 	}
 	b.propagateGCRefFlags()
-	if cap(b.valStack) <= 4096 {
-		irf.raValStack = b.valStack[:0]
-	} else {
-		irf.raValStack = nil
-	}
-	if cap(b.ctrl) <= 1024 {
-		irf.raCtrl = b.ctrl[:0]
-	} else {
-		irf.raCtrl = nil
-	}
-	if cap(b.gvnUndo) <= 4096 {
-		irf.raGVNUndo = b.gvnUndo[:0]
-	} else {
-		irf.raGVNUndo = nil
-	}
-	if cap(b.defPool) <= 65536 {
-		irf.raDefPool = b.defPool[:0]
-	} else {
-		irf.raDefPool = nil
-	}
+	irf.raCurDefs = nil
+	irf.raValStack = nil
+	irf.raGVNUndo = nil
+	irf.raDefPool = nil
+	succeeded = true
 	return irf, nil
 }
 
@@ -1075,7 +1091,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if err != nil {
 				return err
 			}
-			b.ctrl = append(b.ctrl, irCtrlFrame{
+			b.pushCtrl(irCtrlFrame{
 				kind: 1, resType: rt, stackBase: len(b.valStack), hdrBlk: mergeBlk, gvnMark: len(b.gvnUndo),
 			})
 
@@ -1139,7 +1155,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				paramPhis[j] = uint16(pi)
 				b.pushVal(vid)
 			}
-			b.ctrl = append(b.ctrl, irCtrlFrame{
+			b.pushCtrl(irCtrlFrame{
 				kind: 2, resType: rt, stackBase: stackBase,
 				hdrBlk: hdrBlk, loopPhis: loopPhis, paramPhis: paramPhis, paramCount: nParams,
 				gvnMark: len(b.gvnUndo),
@@ -1176,7 +1192,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 
 			entryDefs := b.snapDefs()
 			hasSnap := b.pushIfCacheSnap(entryBlk)
-			b.ctrl = append(b.ctrl, irCtrlFrame{
+			b.pushCtrl(irCtrlFrame{
 				kind: 3, resType: rt, stackBase: len(b.valStack),
 				hdrBlk: mergeBlk, elseBlk: elseBlk, ifEntryDef: entryDefs, gvnMark: len(b.gvnUndo),
 				hasCacheSnap: hasSnap,
@@ -2108,14 +2124,14 @@ func (b *irBuilder) skipUnreachableOp(r *wasm.Reader, op byte, inlined bool) err
 		if err != nil {
 			return err
 		}
-		b.ctrl = append(b.ctrl, irCtrlFrame{kind: 4, resType: rt, stackBase: len(b.valStack), unreachable: true})
+		b.pushCtrl(irCtrlFrame{kind: 4, resType: rt, stackBase: len(b.valStack), unreachable: true})
 		return nil
 	case 0x03: // nested loop
 		_, _, rt, err := b.decodeLoopBlockType(r)
 		if err != nil {
 			return err
 		}
-		b.ctrl = append(b.ctrl, irCtrlFrame{kind: 4, resType: rt, stackBase: len(b.valStack), unreachable: true})
+		b.pushCtrl(irCtrlFrame{kind: 4, resType: rt, stackBase: len(b.valStack), unreachable: true})
 		return nil
 	case 0x05: // else
 		fr := &b.ctrl[len(b.ctrl)-1]
@@ -2324,7 +2340,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 					nLoc += int(lr.Count)
 				}
 				if nLoc <= 32 && len(b.valStack) >= p {
-					lTypes := make([]machineType, 0, nLoc)
+					lTypes := irArenaCap[machineType](b.fn.tmpArena, nLoc)
 					typesOK := true
 					for _, pt := range ft.Params {
 						mt := mtOf(pt)

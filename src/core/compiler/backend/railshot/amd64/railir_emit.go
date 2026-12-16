@@ -114,6 +114,8 @@ type irEmitter struct {
 	branchPatches []irBranchPatch
 	tablePatches  []irTablePatch
 	coldStubs     []irColdEdgeStub
+	gpMoves0      []irParMove
+	fpMoves0      []irParMove
 	useCount      []uint16
 	fused         []bool
 }
@@ -414,6 +416,8 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 }
 
 func (e *irEmitter) collectEdgeMoves(pred, succ uint16) (gpMoves, fpMoves []irParMove) {
+	gpMoves = e.gpMoves0[:0]
+	fpMoves = e.fpMoves0[:0]
 	sb := &e.ir.blocks[succ]
 	for _, phiNID := range sb.phis {
 		nd := &e.ir.nodes[phiNID]
@@ -443,6 +447,8 @@ func (e *irEmitter) collectEdgeMoves(pred, succ uint16) (gpMoves, fpMoves []irPa
 			gpMoves = append(gpMoves, irParMove{dst: dstLoc, src: srcLoc})
 		}
 	}
+	e.gpMoves0 = gpMoves
+	e.fpMoves0 = fpMoves
 	return
 }
 
@@ -3056,7 +3062,13 @@ func tryCompileRailIR(
 	sc.reset()
 	sc.asm.CompactAccumulatorImmediates = compactAccumulatorImmediatePolicy(sc.policy)
 	sc.asm.Grow(asmCapForBody(len(body)))
-	f := &fn{
+	var f *fn
+	if sc != nil {
+		f = &sc.fnState
+	} else {
+		f = &fn{}
+	}
+	*f = fn{
 		m:                 m,
 		ft:                ft,
 		a:                 sc.asm,
@@ -3075,20 +3087,25 @@ func tryCompileRailIR(
 		f.memSizeReg = regNone
 	}
 	f.installModuleGlobals(modGlobals)
-	em := &irEmitter{
-		f:            f,
-		ir:           ir,
-		modGlobalReg: modGlobMap,
+	emMark := ir.tmpArena.Mark()
+	defer ir.tmpArena.Rewind(emMark)
+	em := irEmitter{
+		f:             f,
+		ir:            ir,
+		modGlobalReg:  modGlobMap,
+		branchPatches: irArenaCap[irBranchPatch](ir.tmpArena, max(32, len(ir.rpo))),
+		tablePatches:  irArenaCap[irTablePatch](ir.tmpArena, max(64, len(ir.tableTargets))),
+		coldStubs:     irArenaCap[irColdEdgeStub](ir.tmpArena, 16),
+		gpMoves0:      irArenaCap[irParMove](ir.tmpArena, 16),
+		fpMoves0:      irArenaCap[irParMove](ir.tmpArena, 16),
 	}
 	internalOff, err := em.emitFunction(hostAdapter)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	code := make([]byte, len(f.a.B))
-	copy(code, f.a.B)
 	if sc != nil {
 		gp, fp := computeAMD64RailIRClobbers(ir, csGP, csFP, csABI, guardMode)
 		sc.lastRailIRClobber = irCalleeClobber{gp: gp, fp: fp, valid: true}
 	}
-	return code, f.relocs, internalOff, nil
+	return f.a.B, f.relocs, internalOff, nil
 }

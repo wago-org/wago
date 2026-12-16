@@ -168,6 +168,10 @@ type irEmitter struct {
 	x16DecodeVal       uint16 // ValueID whose Decode(val) is currently cached in X16 (railIRNoVal if none)
 	jumpTables         []irJumpTable
 	tablePatches       []irTablePatch
+	gpMoves0           []irParMove
+	fpMoves0           []irParMove
+	gpMoves1           []irParMove
+	fpMoves1           []irParMove
 	modGlobalReg       map[uint32]Reg
 	x16BaseVal         uint16 // ValueID whose X26+UXTW(val)+x16BasePage is currently cached in X16
 	x16BaseReg         Reg    // physical reg holding x16BaseVal
@@ -733,10 +737,10 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool) {
 	} else {
 		e.clobberScratchFP()
 	}
-	var pendingBuf [8]irParMove
-	var constsBuf [8]irParMove
-	pending := pendingBuf[:0]
-	consts := constsBuf[:0]
+	pmMark := e.ir.tmpArena.Mark()
+	defer e.ir.tmpArena.Rewind(pmMark)
+	pending := irArenaCap[irParMove](e.ir.tmpArena, len(moves))
+	consts := irArenaCap[irParMove](e.ir.tmpArena, len(moves))
 	for _, m := range moves {
 		if m.dst.equal(m.src) {
 			continue
@@ -847,7 +851,7 @@ func (e *irEmitter) emitRematMove(dst, baseReg Reg, v uint16) {
 	}
 }
 
-func (e *irEmitter) collectEdgeMoves(pred, succ uint16) (gpMoves, fpMoves []irParMove) {
+func (e *irEmitter) collectEdgeMovesInto(pred, succ uint16, gpMoves, fpMoves []irParMove) ([]irParMove, []irParMove) {
 	sb := &e.ir.blocks[succ]
 	for _, phiNID := range sb.phis {
 		nd := &e.ir.nodes[phiNID]
@@ -880,10 +884,15 @@ func (e *irEmitter) collectEdgeMoves(pred, succ uint16) (gpMoves, fpMoves []irPa
 	return gpMoves, fpMoves
 }
 
+func (e *irEmitter) collectEdgeMoves(pred, succ uint16) ([]irParMove, []irParMove) {
+	e.gpMoves0, e.fpMoves0 = e.collectEdgeMovesInto(pred, succ, e.gpMoves0[:0], e.fpMoves0[:0])
+	return e.gpMoves0, e.fpMoves0
+}
+
 func (e *irEmitter) emitEdgeMoves(pred, succ uint16) {
-	gp, fp := e.collectEdgeMoves(pred, succ)
-	e.emitParallelMoves(gp, false)
-	e.emitParallelMoves(fp, true)
+	e.gpMoves0, e.fpMoves0 = e.collectEdgeMovesInto(pred, succ, e.gpMoves0[:0], e.fpMoves0[:0])
+	e.emitParallelMoves(e.gpMoves0, false)
+	e.emitParallelMoves(e.fpMoves0, true)
 }
 
 func (e *irEmitter) computeUsesAndFusions() {
@@ -1145,7 +1154,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 			}
 			if ok && usesFound == int(e.useCount[nid]) {
 				if e.flagsOnly == nil {
-					e.flagsOnly = make([]bool, n)
+					e.flagsOnly = irArenaMake[bool](e.ir.tmpArena, n)
 				}
 				e.flagsOnly[nid] = true
 			}
@@ -4516,7 +4525,7 @@ func (f *irFunc) ensureIdomForGC() {
 		return
 	}
 	if cap(f.raRPOIdx) < nBlocks {
-		f.raRPOIdx = make([]int, nBlocks)
+		f.raRPOIdx = irArenaMake[int](f.arena, nBlocks)
 	} else {
 		f.raRPOIdx = f.raRPOIdx[:nBlocks]
 	}
@@ -4528,7 +4537,7 @@ func (f *irFunc) ensureIdomForGC() {
 		rpoIdx[bid] = i
 	}
 	if cap(f.raIdom) < nBlocks {
-		f.raIdom = make([]int, nBlocks)
+		f.raIdom = irArenaMake[int](f.arena, nBlocks)
 	} else {
 		f.raIdom = f.raIdom[:nBlocks]
 	}
@@ -6495,7 +6504,7 @@ func (e *irEmitter) isSkipped(id uint16) bool {
 
 func (e *irEmitter) markSkipped(id uint16) {
 	if len(e.skipped) == 0 {
-		e.skipped = make([]bool, len(e.ir.nodes))
+		e.skipped = irArenaMake[bool](e.ir.tmpArena, len(e.ir.nodes))
 	}
 	e.skipped[id] = true
 }
@@ -7087,10 +7096,10 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 		return
 	}
 
-	var gpMovesBuf [8]irParMove
-	var fpMovesBuf [8]irParMove
-	gpMoves := gpMovesBuf[:0]
-	fpMoves := fpMovesBuf[:0]
+	callMark := e.ir.tmpArena.Mark()
+	defer e.ir.tmpArena.Rewind(callMark)
+	gpMoves := irArenaCap[irParMove](e.ir.tmpArena, int(nd.arg1))
+	fpMoves := irArenaCap[irParMove](e.ir.tmpArena, int(nd.arg1))
 	gpIdx, fpIdx := 0, 0
 	for i := uint16(0); i < nd.arg1; i++ {
 		argV := e.ir.extraArgs[nd.arg0+i]
@@ -7276,10 +7285,10 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	}
 
 	// 8. Stage call arguments into X0..X7 / V0..V7.
-	var gpMovesBuf [8]irParMove
-	var fpMovesBuf [8]irParMove
-	gpMoves := gpMovesBuf[:0]
-	fpMoves := fpMovesBuf[:0]
+	ciMark := e.ir.tmpArena.Mark()
+	defer e.ir.tmpArena.Rewind(ciMark)
+	gpMoves := irArenaCap[irParMove](e.ir.tmpArena, int(nArgs))
+	fpMoves := irArenaCap[irParMove](e.ir.tmpArena, int(nArgs))
 	gpIdx, fpIdx := 0, 0
 	for i := uint16(0); i < nArgs; i++ {
 		argV := e.ir.extraArgs[nd.arg0+i]
@@ -7365,8 +7374,10 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		}
 
 	case irTermBranch:
-		tGP, tFP := e.collectEdgeMoves(bid, b.succ0)
-		fGP, fFP := e.collectEdgeMoves(bid, b.succ1)
+		e.gpMoves0, e.fpMoves0 = e.collectEdgeMovesInto(bid, b.succ0, e.gpMoves0[:0], e.fpMoves0[:0])
+		e.gpMoves1, e.fpMoves1 = e.collectEdgeMovesInto(bid, b.succ1, e.gpMoves1[:0], e.fpMoves1[:0])
+		tGP, tFP := e.gpMoves0, e.fpMoves0
+		fGP, fFP := e.gpMoves1, e.fpMoves1
 		hasTakenMoves := len(tGP)+len(tFP) > 0
 		hasFallMoves := len(fGP)+len(fFP) > 0
 
@@ -7547,7 +7558,8 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 			a.MovImm32(X16, int32(b.tableCount))
 			a.CmpReg32(rIdx, X16)
 		}
-		defGP, defFP := e.collectEdgeMoves(bid, b.succ0)
+		e.gpMoves0, e.fpMoves0 = e.collectEdgeMovesInto(bid, b.succ0, e.gpMoves0[:0], e.fpMoves0[:0])
+		defGP, defFP := e.gpMoves0, e.fpMoves0
 		defStub := -1
 		if len(defGP)+len(defFP) > 0 {
 			defStub = e.addColdStub(bid, b.succ0)
@@ -7566,7 +7578,8 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		})
 		for i := uint32(0); i < b.tableCount; i++ {
 			tgt := e.ir.tableTargets[b.tableStart+i]
-			eGP, eFP := e.collectEdgeMoves(bid, tgt)
+			e.gpMoves0, e.fpMoves0 = e.collectEdgeMovesInto(bid, tgt, e.gpMoves0[:0], e.fpMoves0[:0])
+			eGP, eFP := e.gpMoves0, e.fpMoves0
 			stIdx := -1
 			if len(eGP)+len(eFP) > 0 {
 				stIdx = e.addColdStub(bid, tgt)
@@ -7856,7 +7869,9 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 	// Drop blocks made unreachable by empty-block jump threading from ir.rpo so
 	// fallthrough detection sees the actual next emitted block (eliminating dead `b +4`).
 	if len(ir.rpo) > 1 {
-		targeted := make([]bool, len(ir.blocks))
+		tMark := ir.tmpArena.Mark()
+		targeted := irArenaMake[bool](ir.tmpArena, len(ir.blocks))
+		defer ir.tmpArena.Rewind(tMark)
 		targeted[ir.rpo[0]] = true
 		for _, bid := range ir.rpo {
 			b := &ir.blocks[bid]
@@ -8311,7 +8326,7 @@ func tryCompileRailIR(
 		}
 		if !hasBrTab {
 			if cap(ir.raRPOIdx) < len(ir.blocks) {
-				ir.raRPOIdx = make([]int, len(ir.blocks))
+				ir.raRPOIdx = irArenaMake[int](ir.arena, len(ir.blocks))
 			} else {
 				ir.raRPOIdx = ir.raRPOIdx[:len(ir.blocks)]
 			}
@@ -8546,7 +8561,17 @@ func tryCompileRailIR(
 	sc.asm.DisableCompactMoveImmediate32 = !compactMoveImmediate32Enabled || !policy.CompactNative
 	sc.codeTailDataBytes = 0
 	sc.asm.Grow(asmCapForBody(len(body)))
-	f := &fn{
+	var prevGCHelperUses uint64
+	prevUsedARM64Features := shared.ARM64Features(0)
+	var f *fn
+	if sc != nil {
+		prevGCHelperUses = sc.fnState.gcHelperUses
+		prevUsedARM64Features = sc.fnState.usedARM64Features
+		f = &sc.fnState
+	} else {
+		f = &fn{}
+	}
+	*f = fn{
 		m:                         m,
 		ft:                        ft,
 		a:                         sc.asm,
@@ -8576,6 +8601,10 @@ func tryCompileRailIR(
 	}
 	if !ir.hasGCAlloc {
 		if gcFrameRoots != nil && gcFrameRoots.Candidate && gcFrameRoots.AllocationMaskCount() > 0 {
+			if sc != nil {
+				sc.fnState.gcHelperUses = prevGCHelperUses
+				sc.fnState.usedARM64Features = prevUsedARM64Features
+			}
 			return nil, nil, 0, errRailIRFallback
 		}
 		f.gcFrameRoots = nil
@@ -8589,12 +8618,22 @@ func tryCompileRailIR(
 		f.memSizeReg = X24
 	}
 	f.installModuleGlobals(modGlobals)
-	em := &irEmitter{
-		f:            f,
-		ir:           ir,
-		wrapperABI:   !regABI,
-		modGlobalReg: modGlobMap,
-		x16DecodeVal: railIRNoVal,
+	emMark := ir.tmpArena.Mark()
+	defer ir.tmpArena.Rewind(emMark)
+	em := irEmitter{
+		f:             f,
+		ir:            ir,
+		wrapperABI:    !regABI,
+		modGlobalReg:  modGlobMap,
+		x16DecodeVal:  railIRNoVal,
+		branchPatches: irArenaCap[irBranchPatch](ir.tmpArena, max(32, len(ir.rpo))),
+		tablePatches:  irArenaCap[irTablePatch](ir.tmpArena, max(64, len(ir.tableTargets))),
+		coldStubs:     irArenaCap[irColdEdgeStub](ir.tmpArena, 16),
+		jumpTables:    irArenaCap[irJumpTable](ir.tmpArena, 8),
+		gpMoves0:      irArenaCap[irParMove](ir.tmpArena, 16),
+		fpMoves0:      irArenaCap[irParMove](ir.tmpArena, 16),
+		gpMoves1:      irArenaCap[irParMove](ir.tmpArena, 16),
+		fpMoves1:      irArenaCap[irParMove](ir.tmpArena, 16),
 	}
 	internalOff, err := em.emitFunction(hostAdapter, body)
 	if err != nil {
@@ -8605,13 +8644,15 @@ func tryCompileRailIR(
 			f.gcFrameRoots.FrameBytes = 0
 			f.gcFrameRoots.AdapterReturnOffset = 0
 		}
+		if sc != nil {
+			sc.fnState.gcHelperUses = prevGCHelperUses
+			sc.fnState.usedARM64Features = prevUsedARM64Features
+		}
 		return nil, nil, 0, err
 	}
 	if sc != nil {
-		sc.fnState.gcHelperUses |= f.gcHelperUses
-		sc.fnState.usedARM64Features |= f.usedARM64Features
+		f.gcHelperUses |= prevGCHelperUses
+		f.usedARM64Features |= prevUsedARM64Features
 	}
-	code := make([]byte, len(f.a.B))
-	copy(code, f.a.B)
-	return code, f.relocs, internalOff, nil
+	return f.a.B, f.relocs, internalOff, nil
 }
