@@ -545,6 +545,12 @@ func buildRailIR(
 	}
 
 	irf := acquireIRFunc()
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			releaseIRFunc(irf)
+		}
+	}()
 	irf.nParams = len(ft.Params)
 	irf.nLocals = len(localTypes)
 	irf.resultType = resType
@@ -593,12 +599,10 @@ func buildRailIR(
 
 	entryBlk, err := b.newBlock(0)
 	if err != nil {
-		releaseIRFunc(irf)
 		return nil, err
 	}
 	exitBlk, err := b.newBlock(0)
 	if err != nil {
-		releaseIRFunc(irf)
 		return nil, err
 	}
 	b.curBlk = entryBlk
@@ -607,7 +611,6 @@ func buildRailIR(
 	for i := 0; i < len(ft.Params); i++ {
 		id, err := b.addNode(irNode{op: irParam, typ: localTypes[i], imm32: uint32(i)})
 		if err != nil {
-			releaseIRFunc(irf)
 			return nil, err
 		}
 		b.curDefs[i] = id
@@ -626,7 +629,6 @@ func buildRailIR(
 		}
 		id, err := b.addConst(cop, localTypes[i], 0)
 		if err != nil {
-			releaseIRFunc(irf)
 			return nil, err
 		}
 		b.curDefs[i] = id
@@ -642,19 +644,10 @@ func buildRailIR(
 
 	r := wasm.NewReader(body)
 	if err := b.lowerStream(r, false); err != nil {
-		if cap(b.defPool) <= 65536 {
-			irf.raDefPool = b.defPool[:0]
-		} else {
-			irf.raDefPool = nil
-		}
-		releaseIRFunc(irf)
 		return nil, err
 	}
-	if cap(b.defPool) <= 65536 {
-		irf.raDefPool = b.defPool[:0]
-	} else {
-		irf.raDefPool = nil
-	}
+	irf.raDefPool = nil
+	succeeded = true
 	return irf, nil
 }
 

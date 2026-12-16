@@ -3508,22 +3508,29 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 		}
 	}
-	if !denseLiveness && f.hasAnyLoop {
+	if !denseLiveness {
 		type loopSpan struct {
 			startPos int32
 			endPos   int32
 		}
-		var spans []loopSpan
+		spanMark := f.tmpArena.Mark()
+		spans := irArenaCap[loopSpan](f.tmpArena, 64)
 		for ri, bid := range f.rpo {
 			b := &f.blocks[bid]
-			if !b.isLoopHdr {
-				continue
+			maxRPO := -1
+			if b.isLoopHdr {
+				maxRPO = ri
+				if b.loopEndBlk != railIRNoBlock && int(b.loopEndBlk) < len(rpoIdx) && rpoIdx[b.loopEndBlk] > maxRPO {
+					maxRPO = rpoIdx[b.loopEndBlk]
+				}
 			}
-			maxRPO := ri
 			for _, p := range b.preds {
-				if rp := rpoIdx[p]; rp > maxRPO {
+				if rp := rpoIdx[p]; rp >= ri && rp > maxRPO {
 					maxRPO = rp
 				}
+			}
+			if maxRPO < ri {
+				continue
 			}
 			endP := f.blocks[f.rpo[maxRPO]].endPos
 			if endP > b.startPos {
@@ -3537,6 +3544,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 			}
 		}
+		f.tmpArena.Rewind(spanMark)
 	}
 
 	// Compute loop-depth-weighted use/def frequency for each value so linear-scan

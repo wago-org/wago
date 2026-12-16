@@ -8636,14 +8636,6 @@ func tryCompileRailIR(
 		fpMoves1:      irArenaCap[irParMove](ir.tmpArena, 16),
 	}
 	internalOff, err := em.emitFunction(hostAdapter, body)
-	ir.emBranchPatches = em.branchPatches[:0]
-	ir.emTablePatches = em.tablePatches[:0]
-	ir.emColdStubs = em.coldStubs[:0]
-	ir.emJumpTables = em.jumpTables[:0]
-	ir.emGPMoves0 = em.gpMoves0[:0]
-	ir.emFPMoves0 = em.fpMoves0[:0]
-	ir.emGPMoves1 = em.gpMoves1[:0]
-	ir.emFPMoves1 = em.fpMoves1[:0]
 	if err != nil {
 		if f.gcFrameRoots != nil {
 			f.gcFrameRoots.Exact = true

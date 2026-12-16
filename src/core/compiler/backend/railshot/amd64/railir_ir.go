@@ -561,6 +561,9 @@ func releaseIRFunc(f *irFunc) {
 		f.tmpArena = nil
 	}
 	f.callSiteOf = nil
+	if f.builder != nil {
+		*f.builder = irBuilder{}
+	}
 	f.blocks = f.blocks[:0]
 	if cap(f.blocks) > 1024 {
 		f.blocks = nil

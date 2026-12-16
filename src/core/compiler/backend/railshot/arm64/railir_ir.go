@@ -917,10 +917,21 @@ func releaseIRFunc(f *irFunc) {
 		f.tmpArena = nil
 	}
 	f.callSiteOf = nil
+	if f.builder != nil {
+		*f.builder = irBuilder{}
+	}
 	f.blocks = f.blocks[:0]
 	if cap(f.raCtrl) > 256 {
 		f.raCtrl = nil
 	} else {
+		allCtrl := f.raCtrl[:cap(f.raCtrl)]
+		for i := range allCtrl {
+			allCtrl[i].ifEntryDef = nil
+			if cap(allCtrl[i].incoming) > 0 {
+				clear(allCtrl[i].incoming[:cap(allCtrl[i].incoming)])
+				allCtrl[i].incoming = allCtrl[i].incoming[:0]
+			}
+		}
 		f.raCtrl = f.raCtrl[:0]
 	}
 	if cap(f.blocks) > 1024 {

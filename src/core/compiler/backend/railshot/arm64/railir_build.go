@@ -772,6 +772,12 @@ func buildRailIR(
 	} else {
 		irf = acquireIRFunc()
 	}
+	succeeded := false
+	defer func() {
+		if !succeeded && reuse == nil {
+			releaseIRFunc(irf)
+		}
+	}()
 	irf.nParams = len(ft.Params)
 	irf.nLocals = len(localTypes)
 	irf.resultType = resType
@@ -835,16 +841,10 @@ func buildRailIR(
 
 	entryBlk, err := b.newBlock(0)
 	if err != nil {
-		if reuse == nil {
-			releaseIRFunc(irf)
-		}
 		return nil, err
 	}
 	exitBlk, err := b.newBlock(0)
 	if err != nil {
-		if reuse == nil {
-			releaseIRFunc(irf)
-		}
 		return nil, err
 	}
 	b.curBlk = entryBlk
@@ -879,7 +879,6 @@ func buildRailIR(
 		rk := b.concreteHeapRefKind(fnOwnerTypeIdx, ft.Params[i])
 		id, err := b.addNode(irNode{op: irParam, typ: localTypes[i], imm32: uint32(i), isGCRef: isGC, refKind: rk})
 		if err != nil {
-			releaseIRFunc(irf)
 			return nil, err
 		}
 		b.curDefs[i] = id
@@ -889,7 +888,6 @@ func buildRailIR(
 		if localTypes[i] == mtV128 {
 			id, err := b.addConstV128(0, 0)
 			if err != nil {
-				releaseIRFunc(irf)
 				return nil, err
 			}
 			b.curDefs[i] = id
@@ -908,7 +906,6 @@ func buildRailIR(
 		}
 		id, err := b.addConst(cop, localTypes[i], 0)
 		if err != nil {
-			releaseIRFunc(irf)
 			return nil, err
 		}
 		b.curDefs[i] = id
@@ -923,41 +920,15 @@ func buildRailIR(
 	})
 
 	r := wasm.NewReader(body)
-	if cap(b.defPool) <= 262144 {
-		irf.raDefPool = b.defPool[:0]
-	} else {
-		irf.raDefPool = nil
-	}
 	if err := b.lowerStream(r, false); err != nil {
-		if cap(b.defPool) <= 262144 {
-			irf.raDefPool = b.defPool[:0]
-		}
-		if reuse == nil {
-			releaseIRFunc(irf)
-		}
 		return nil, err
 	}
 	b.propagateGCRefFlags()
-	if cap(b.valStack) <= 4096 {
-		irf.raValStack = b.valStack[:0]
-	} else {
-		irf.raValStack = nil
-	}
-	if cap(b.ctrl) <= 1024 {
-		irf.raCtrl = b.ctrl[:0]
-	} else {
-		irf.raCtrl = nil
-	}
-	if cap(b.gvnUndo) <= 4096 {
-		irf.raGVNUndo = b.gvnUndo[:0]
-	} else {
-		irf.raGVNUndo = nil
-	}
-	if cap(b.defPool) <= 65536 {
-		irf.raDefPool = b.defPool[:0]
-	} else {
-		irf.raDefPool = nil
-	}
+	irf.raCurDefs = nil
+	irf.raValStack = nil
+	irf.raGVNUndo = nil
+	irf.raDefPool = nil
+	succeeded = true
 	return irf, nil
 }
 
