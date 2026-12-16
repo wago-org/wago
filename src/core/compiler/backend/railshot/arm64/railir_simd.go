@@ -747,6 +747,18 @@ func (e *irEmitter) emitV128Unary(nid uint16, nd *irNode) {
 	a := e.f.a
 	sub := nd.imm32
 
+	// 2-way i8x16.bitmask reduction: (p01) -> i32
+	if sub == irV128SubBitmaskReduce32 {
+		r01 := e.loadFP(nd.arg0, 1)
+		e.clobberScratchFP()
+		a.NeonAddpB(31, r01, r01)
+		a.NeonAddpB(31, 31, 31)
+		d := e.destGP(nd, X1)
+		a.FmovToGpr(d, 31, false)
+		e.commitGP(nd, d)
+		return
+	}
+
 	// Conditions (any_true / all_true)
 	if irIsV128CondOp(nd) {
 		cc := e.emitV128CondToFlags(nid)
@@ -893,9 +905,356 @@ func (e *irEmitter) emitV128Unary(nid uint16, nd *irNode) {
 	}
 }
 
+// Internal RailIR v128 sub-opcodes (above Wasm 0xfd range) for multi-vector
+// NEON bitmask tree reductions (2x -> i32 in 6 insns, 4x -> i64 in 9 insns).
+const (
+	irV128SubBitmaskPair     uint32 = 0x1001 // irV128Ternary(v0, v1, pow2) -> mtV128: addp.16b(mask(v0), mask(v1))
+	irV128SubBitmaskReduce64 uint32 = 0x1002 // irV128Binary(p01, p23) -> mtI64: 2x addp.16b + fmov xD, d31
+	irV128SubBitmaskReduce32 uint32 = 0x1003 // irV128Unary(p01) -> mtI32: 2x addp.16b + fmov wD, s31
+)
+
+// peepholeSIMDBitmask applies general NEON bitmask optimizations before DCE/LICM:
+//  1. Multi-way i8x16.bitmask tree reductions:
+//     - 4-way -> i64: or/add/xor of ext(bm(v0)), ext(bm(v1))<<16, ext(bm(v2))<<32, ext(bm(v3))<<48
+//     - 2-way -> i32: or/add/xor of bm(v0), bm(v1)<<16
+//  2. Boolean-only compare-mask bitmask:
+//     if a bitmask on a known compare-mask vector (lanes 0x00/0xFF) is only tested
+//     against zero (branch cond, eqz, ==0, !=0, select cond), rewrite it to v128.any_true
+//     which fuses to umaxp.4s + fmov + cbz/cbnz (3 insns instead of 6).
+func (f *irFunc) peepholeSIMDBitmask() {
+	if !f.hasV128 {
+		return
+	}
+	nNodes := len(f.nodes)
+
+	// Unwrap optional i64.extend_i32_u / i64.extend_i32_s and match i8x16.bitmask (irV128Binary, sub=100).
+	matchBM8 := func(v uint16, allowExtend bool) (uint16, bool) {
+		if v == railIRNoVal || int(v) >= nNodes {
+			return 0, false
+		}
+		nd := &f.nodes[v]
+		if nd.dead {
+			return 0, false
+		}
+		if allowExtend && (nd.op == irI64ExtendI32U || nd.op == irI64ExtendI32S) {
+			v = nd.arg0
+			if v == railIRNoVal || int(v) >= nNodes {
+				return 0, false
+			}
+			nd = &f.nodes[v]
+			if nd.dead {
+				return 0, false
+			}
+		}
+		if nd.op == irV128Binary && nd.imm32 == 100 && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+			return v, true
+		}
+		return 0, false
+	}
+
+	isCombine64 := func(op irOp) bool {
+		return op == irI64Or || op == irI64Add || op == irI64Xor
+	}
+	isCombine32 := func(op irOp) bool {
+		return op == irI32Or || op == irI32Add || op == irI32Xor
+	}
+
+	var flatten64 func(v uint16, out []uint16, maxT int) []uint16
+	flatten64 = func(v uint16, out []uint16, maxT int) []uint16 {
+		if len(out) >= maxT || v == railIRNoVal || int(v) >= nNodes {
+			return append(out, v)
+		}
+		nd := &f.nodes[v]
+		if !nd.dead && isCombine64(nd.op) {
+			out = flatten64(nd.arg0, out, maxT)
+			if len(out) >= maxT {
+				return out
+			}
+			return flatten64(nd.arg1, out, maxT)
+		}
+		return append(out, v)
+	}
+
+	needSshr := func(bmID uint16) uint8 {
+		if f.nodes[bmID].sub == 0 {
+			return 1
+		}
+		return 0
+	}
+
+	// Pass 1a: 4-way i8x16.bitmask -> i64 tree reduction.
+	// Pass 1b: 2-way i8x16.bitmask -> i32 pair reduction.
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		for ni := 0; ni < len(b.nodes); ni++ {
+			nid := b.nodes[ni]
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			if isCombine64(nd.op) {
+				var termsBuf [5]uint16
+				terms := flatten64(nid, termsBuf[:0], 5)
+				if len(terms) != 4 {
+					continue
+				}
+				var bm [4]uint16
+				var seen uint8
+				ok := true
+				for _, t := range terms {
+					if t == railIRNoVal || int(t) >= len(f.nodes) {
+						ok = false
+						break
+					}
+					tn := &f.nodes[t]
+					if tn.dead {
+						ok = false
+						break
+					}
+					var shift uint64
+					inner := t
+					if tn.op == irI64Shl && tn.arg1 != railIRNoVal && int(tn.arg1) < len(f.nodes) {
+						cn := &f.nodes[tn.arg1]
+						if cn.op == irConstI64 {
+							shift = cn.imm64 & 63
+							inner = tn.arg0
+						}
+					}
+					if shift != 0 && shift != 16 && shift != 32 && shift != 48 {
+						ok = false
+						break
+					}
+					slot := shift >> 4
+					if seen&(1<<slot) != 0 {
+						ok = false
+						break
+					}
+					bmID, isBM := matchBM8(inner, true)
+					if !isBM {
+						ok = false
+						break
+					}
+					seen |= 1 << slot
+					bm[slot] = bmID
+				}
+				if !ok || seen != 0x0f || len(f.nodes)+2 >= int(railIRNoVal) {
+					continue
+				}
+				pow2 := f.nodes[bm[0]].arg1
+				p01ID := uint16(len(f.nodes))
+				f.nodes = append(f.nodes, irNode{
+					op:    irV128Ternary,
+					typ:   mtV128,
+					sub:   needSshr(bm[0]) | (needSshr(bm[1]) << 1),
+					imm32: irV128SubBitmaskPair,
+					arg0:  f.nodes[bm[0]].arg0,
+					arg1:  f.nodes[bm[1]].arg0,
+					arg2:  pow2,
+					block: bid,
+				})
+				p23ID := uint16(len(f.nodes))
+				f.nodes = append(f.nodes, irNode{
+					op:    irV128Ternary,
+					typ:   mtV128,
+					sub:   needSshr(bm[2]) | (needSshr(bm[3]) << 1),
+					imm32: irV128SubBitmaskPair,
+					arg0:  f.nodes[bm[2]].arg0,
+					arg1:  f.nodes[bm[3]].arg0,
+					arg2:  pow2,
+					block: bid,
+				})
+				// Rewrite nid in-place to irV128SubBitmaskReduce64(p01, p23).
+				nd = &f.nodes[nid]
+				nd.op = irV128Binary
+				nd.typ = mtI64
+				nd.sub = 0
+				nd.imm32 = irV128SubBitmaskReduce64
+				nd.arg0 = p01ID
+				nd.arg1 = p23ID
+				nd.arg2 = railIRNoVal
+				// Insert p01ID, p23ID immediately before nid in b.nodes.
+				b.nodes = append(b.nodes, 0, 0)
+				copy(b.nodes[ni+2:], b.nodes[ni:len(b.nodes)-2])
+				b.nodes[ni] = p01ID
+				b.nodes[ni+1] = p23ID
+				ni += 2
+			} else if isCombine32(nd.op) && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && len(f.nodes)+1 < int(railIRNoVal) {
+				matchPair32 := func(loCand, hiCand uint16) (uint16, uint16, bool) {
+					bm0, ok0 := matchBM8(loCand, false)
+					if !ok0 || int(hiCand) >= len(f.nodes) {
+						return 0, 0, false
+					}
+					hn := &f.nodes[hiCand]
+					if hn.dead || hn.op != irI32Shl || hn.arg1 == railIRNoVal || int(hn.arg1) >= len(f.nodes) {
+						return 0, 0, false
+					}
+					cn := &f.nodes[hn.arg1]
+					if cn.op != irConstI32 || (cn.imm64&31) != 16 {
+						return 0, 0, false
+					}
+					bm1, ok1 := matchBM8(hn.arg0, false)
+					if !ok1 {
+						return 0, 0, false
+					}
+					return bm0, bm1, true
+				}
+				bm0, bm1, matched := matchPair32(nd.arg0, nd.arg1)
+				if !matched {
+					bm0, bm1, matched = matchPair32(nd.arg1, nd.arg0)
+				}
+				if !matched {
+					continue
+				}
+				pow2 := f.nodes[bm0].arg1
+				p01ID := uint16(len(f.nodes))
+				f.nodes = append(f.nodes, irNode{
+					op:    irV128Ternary,
+					typ:   mtV128,
+					sub:   needSshr(bm0) | (needSshr(bm1) << 1),
+					imm32: irV128SubBitmaskPair,
+					arg0:  f.nodes[bm0].arg0,
+					arg1:  f.nodes[bm1].arg0,
+					arg2:  pow2,
+					block: bid,
+				})
+				nd = &f.nodes[nid]
+				nd.op = irV128Unary
+				nd.typ = mtI32
+				nd.sub = 0
+				nd.imm32 = irV128SubBitmaskReduce32
+				nd.arg0 = p01ID
+				nd.arg1 = railIRNoVal
+				nd.arg2 = railIRNoVal
+				b.nodes = append(b.nodes, 0)
+				copy(b.nodes[ni+1:], b.nodes[ni:len(b.nodes)-1])
+				b.nodes[ni] = p01ID
+				ni++
+			}
+		}
+	}
+
+	// Pass 2: Rewrite compare-mask bitmask nodes whose ONLY uses are zero/non-zero tests
+	// into v128.any_true (which fuses directly to umaxp.4s + fmov + cbz/cbnz).
+	nCur := len(f.nodes)
+	var candCount int
+	for i := 0; i < nCur; i++ {
+		nd := &f.nodes[i]
+		if !nd.dead && nd.op == irV128Binary && (nd.imm32 == 100 || nd.imm32 == 132 || nd.imm32 == 164) && nd.sub == 1 {
+			candCount++
+		}
+	}
+	if candCount == 0 {
+		return
+	}
+	// bit 0: has any use; bit 1: has a non-boolean-zero use (disqualified).
+	useFlags := make([]uint8, nCur)
+	markUse := func(v uint16, boolOnly bool) {
+		if v == railIRNoVal || int(v) >= nCur {
+			return
+		}
+		useFlags[v] |= 1
+		if !boolOnly {
+			useFlags[v] |= 2
+		}
+	}
+	isConstZero32 := func(v uint16) bool {
+		return v != railIRNoVal && int(v) < nCur && f.nodes[v].op == irConstI32 && f.nodes[v].imm64 == 0
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		for _, pnid := range b.phis {
+			if f.nodes[pnid].dead {
+				continue
+			}
+			p := &f.phis[f.nodes[pnid].arg0]
+			for i := uint16(0); i < p.inCount; i++ {
+				markUse(f.phiInputs[p.inStart+uint32(i)].val, false)
+			}
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			switch nd.op {
+			case irI32Eqz:
+				markUse(nd.arg0, true)
+			case irI32Eq, irI32Ne:
+				if isConstZero32(nd.arg1) {
+					markUse(nd.arg0, true)
+				} else if isConstZero32(nd.arg0) {
+					markUse(nd.arg1, true)
+				} else {
+					markUse(nd.arg0, false)
+					markUse(nd.arg1, false)
+				}
+			case irSelect:
+				markUse(nd.arg0, false)
+				markUse(nd.arg1, false)
+				markUse(nd.arg2, true)
+			case irCall, irCallIndirect:
+				for i := uint16(0); i < nd.arg1; i++ {
+					markUse(f.extraArgs[nd.arg0+i], false)
+				}
+			case irMemCopy, irMemFill, irV128Ternary:
+				markUse(nd.arg0, false)
+				markUse(nd.arg1, false)
+				markUse(nd.arg2, false)
+			case irLoad:
+				markUse(nd.arg0, false)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					markUse(nd.arg2, false)
+				}
+			case irStore:
+				markUse(nd.arg0, false)
+				markUse(nd.arg1, false)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					markUse(nd.arg2, false)
+				}
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
+			default:
+				markUse(nd.arg0, false)
+				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap {
+					markUse(nd.arg1, false)
+				}
+			}
+		}
+		if b.termCond != railIRNoVal {
+			markUse(b.termCond, b.term == irTermBranch)
+		}
+	}
+	for i := 0; i < nCur; i++ {
+		if useFlags[i] != 1 {
+			continue
+		}
+		nd := &f.nodes[i]
+		if !nd.dead && nd.op == irV128Binary && (nd.imm32 == 100 || nd.imm32 == 132 || nd.imm32 == 164) && nd.sub == 1 {
+			nd.op = irV128Unary
+			nd.typ = mtI32
+			nd.sub = 0
+			nd.imm32 = 83 // v128.any_true
+			nd.arg1 = railIRNoVal
+			nd.arg2 = railIRNoVal
+		}
+	}
+}
+
 func (e *irEmitter) emitV128Binary(nd *irNode) {
 	a := e.f.a
 	sub := nd.imm32
+
+	// 4-way i8x16.bitmask reduction: (p01, p23) -> i64
+	if sub == irV128SubBitmaskReduce64 {
+		r01 := e.loadFP(nd.arg0, 1)
+		r23 := e.loadFP(nd.arg1, 15)
+		e.clobberScratchFP()
+		a.NeonAddpB(31, r01, r23)
+		a.NeonAddpB(31, 31, 31)
+		d := e.destGP(nd, X1)
+		a.FmovToGpr(d, 31, true)
+		e.commitGP(nd, d)
+		return
+	}
 
 	// bitmask (i8x16, i16x8, i32x4) with hoisted pow2 mask in arg1
 	if sub == 100 || sub == 132 || sub == 164 {
@@ -1297,6 +1656,53 @@ func (e *irEmitter) emitV128Shift(nd *irNode) {
 
 func (e *irEmitter) emitV128Ternary(nd *irNode) {
 	a := e.f.a
+	if nd.imm32 == irV128SubBitmaskPair {
+		rA := e.loadFP(nd.arg0, 1)
+		rB := e.loadFP(nd.arg1, 15)
+		mNd := &e.ir.nodes[nd.arg2]
+		if mNd.physReg != regNone {
+			rM := mNd.physReg
+			d := e.destFP(nd, 1)
+			e.clobberScratchFP()
+			if nd.sub&2 != 0 {
+				a.NeonSshrB(31, rB, 7)
+				a.NeonAnd16b(31, 31, rM)
+			} else {
+				a.NeonAnd16b(31, rB, rM)
+			}
+			if nd.sub&1 != 0 {
+				tA := d
+				if tA == rM {
+					tA = 15
+				}
+				a.NeonSshrB(tA, rA, 7)
+				a.NeonAnd16b(d, tA, rM)
+			} else {
+				a.NeonAnd16b(d, rA, rM)
+			}
+			a.NeonAddpB(d, d, 31)
+			e.commitFP(nd, d)
+			return
+		}
+		a.LdrQ(31, SP, e.spillOff(mNd.homeSlot))
+		e.clobberScratchFP()
+		if nd.sub&1 != 0 {
+			a.NeonSshrB(1, rA, 7)
+			a.NeonAnd16b(1, 1, 31)
+		} else {
+			a.NeonAnd16b(1, rA, 31)
+		}
+		if nd.sub&2 != 0 {
+			a.NeonSshrB(15, rB, 7)
+			a.NeonAnd16b(15, 15, 31)
+		} else {
+			a.NeonAnd16b(15, rB, 31)
+		}
+		d := e.destFP(nd, 1)
+		a.NeonAddpB(d, 1, 15)
+		e.commitFP(nd, d)
+		return
+	}
 	if nd.imm32 != 82 { // v128.bitselect
 		return
 	}

@@ -11,4 +11,5 @@ package shared
 
 import "golang.org/x/sys/cpu"
 
-func ARM64SupportsLSE() bool { return cpu.ARM64.HasATOMICS }
+func ARM64SupportsLSE() bool   { return cpu.ARM64.HasATOMICS }
+func ARM64SupportsPMULL() bool { return cpu.ARM64.HasPMULL }

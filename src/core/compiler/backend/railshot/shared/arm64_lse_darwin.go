@@ -19,5 +19,13 @@ var arm64LSEAvailable = func() bool {
 	return err == nil && value == 1
 }()
 
+var arm64PMULLAvailable = func() bool {
+	value, err := unix.SysctlUint32("hw.optional.arm.FEAT_PMULL")
+	return err == nil && value == 1
+}()
+
 // ARM64SupportsLSE reports native acquire/release single-instruction atomics.
 func ARM64SupportsLSE() bool { return arm64LSEAvailable }
+
+// ARM64SupportsPMULL reports native 64x64->128 polynomial multiply (PMULL).
+func ARM64SupportsPMULL() bool { return arm64PMULLAvailable }

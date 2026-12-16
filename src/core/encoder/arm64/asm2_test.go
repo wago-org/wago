@@ -72,6 +72,7 @@ func TestPortIntEncodings(t *testing.T) {
 		{"addp v3.16b,v4.16b,v5.16b", func(a *Asm) { a.NeonAddpB(3, 4, 5) }, 0x4e25bc83},
 		{"addp v3.8h,v4.8h,v5.8h", func(a *Asm) { a.NeonAddpH(3, 4, 5) }, 0x4e65bc83},
 		{"umaxp v15.4s,v4.4s,v4.4s", func(a *Asm) { a.NeonUmaxpS(15, 4, 4) }, 0x6ea4a48f},
+		{"pmull v31.1q,v31.1d,v15.1d", func(a *Asm) { a.NeonPmull1Q(31, 31, 15) }, 0x0eefe3ff},
 		{"cmeq v3.16b,v4.16b,#0", func(a *Asm) { a.NeonCmeqZero(3, 4, 1) }, 0x4e209883},
 		{"cmeq v3.8h,v4.8h,#0", func(a *Asm) { a.NeonCmeqZero(3, 4, 2) }, 0x4e609883},
 		{"cmeq v3.4s,v4.4s,#0", func(a *Asm) { a.NeonCmeqZero(3, 4, 4) }, 0x4ea09883},

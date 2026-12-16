@@ -46,3 +46,6 @@ func arm64AuxvSupportsLSE(auxv io.Reader) bool {
 
 // ARM64SupportsLSE reports native acquire/release single-instruction atomics.
 func ARM64SupportsLSE() bool { return arm64LSEAvailable }
+
+// ARM64SupportsPMULL reports native 64x64->128 polynomial multiply (PMULL).
+func ARM64SupportsPMULL() bool { return false }
