@@ -1423,3 +1423,170 @@ func TestRailIRGeneralizedOptimizations(t *testing.T) {
 		}
 	}
 }
+
+// TestRailIRSemiDiamondFlagsOnlyAndHoleRemat guards two RailIR ARM64 correctness
+// regressions caught by the application corpus:
+//  1. A compare consumed by both a materialized irSelect and a fused
+//     irSelect(fusedCmp, 0, cond) branch terminator must not be marked flagsOnly
+//     because emitting fusedCmp clobbers NZCV before loading cond.
+//  2. Hole-aware inner-loop Phi coalescing must mark the donor value as
+//     phiCoalesced so RematDependent cannot rematerialize a spilled add(donor, k)
+//     from the donor's clobbered register inside the inner loop.
+func TestRailIRSemiDiamondFlagsOnlyAndHoleRemat(t *testing.T) {
+	// Types:
+	// 0: (i32, i32, i32) -> (i32)  semi_flagsonly
+	// 1: (i32, i32) -> (i32)       hole_remat
+	var typeSec []byte
+	typeSec = encodeLEBU32(typeSec, 2)
+	typeSec = append(typeSec, 0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f)
+	typeSec = append(typeSec, 0x60, 2, 0x7f, 0x7f, 1, 0x7f)
+
+	var funcSec []byte
+	funcSec = encodeLEBU32(funcSec, 2)
+	funcSec = append(funcSec, 0, 1)
+
+	var memSec []byte
+	memSec = encodeLEBU32(memSec, 1)
+	memSec = append(memSec, 0x00)
+	memSec = encodeLEBU32(memSec, 1)
+
+	var exportSec []byte
+	exportSec = encodeLEBU32(exportSec, 3)
+	exportSec = append(exportSec, encodeWasmExport("memory", 0x02, 0)...)
+	exportSec = append(exportSec, encodeWasmExport("semi_flagsonly", 0x00, 0)...)
+	exportSec = append(exportSec, encodeWasmExport("hole_remat", 0x00, 1)...)
+
+	// func 0: semi_flagsonly(flag, val, iters) -> i32
+	// Loops `iters` times; each iteration has a semi-diamond:
+	//   if (flag == 0) { if (val == 6) return 999; acc = 6; } else { acc = acc; }
+	// With padding to pass RailIR size threshold, semi-diamond produces
+	// acc = select(6, acc, flag==0) and termCond = select(val==6, 0, flag==0).
+	// locals: 3=acc(i32), 4=i(i32)
+	var f0 []byte
+	// Pad body >= 80 bytes with v128.const+drop so RailIR always compiles f0.
+	for range 2 {
+		f0 = appendV128Const(f0, [16]byte{})
+		f0 = append(f0, 0x1a)
+	}
+	f0 = appendI32Const(f0, 42)
+	f0 = append(f0, 0x21, 3)    // acc = 42
+	f0 = append(f0, 0x02, 0x40) // block $exit
+	f0 = append(f0, 0x03, 0x40) // loop $L
+	// Load memory[0] to keep loop non-trivial and prevent trivial folding.
+	f0 = append(f0, 0x20, 0, 0x45) // flag == 0
+	f0 = append(f0, 0x04, 0x40)    // if (flag == 0)
+	f0 = append(f0, 0x20, 1)
+	f0 = appendI32Const(f0, 6)
+	f0 = append(f0, 0x46, 0x0d, 0x02) // if (val == 6) br $exit (depth 2: if=0, loop=1, block=2)
+	f0 = appendI32Const(f0, 6)
+	f0 = append(f0, 0x21, 3) // acc = 6
+	f0 = append(f0, 0x0b)    // end if
+	// Update val and flag slightly from memory so loop isn't constant-folded.
+	f0 = append(f0, 0x20, 4)
+	f0 = appendI32Const(f0, 1)
+	f0 = append(f0, 0x6a, 0x22, 4, 0x20, 2, 0x49, 0x0d, 0x00) // ++i <u iters
+	f0 = append(f0, 0x0b)                                     // end loop
+	f0 = append(f0, 0x20, 3, 0x0f)                            // return acc
+	f0 = append(f0, 0x0b)                                     // end block $exit
+	f0 = appendI32Const(f0, 999)
+	f0 = append(f0, 0x0b)
+
+	// func 1: hole_remat(base, count) -> i32
+	// Creates 24 live GEPs `base + k*4` so several spill into RematDependent candidates,
+	// branches around an inner loop whose Phi starts from `base` (dead inside the inner
+	// loop while `base` is still live on the skipped-loop path), and dereferences the
+	// spilled GEPs inside the inner loop.
+	// locals: 2..25 = 24 i32 GEPs, 26 = p(i32), 27 = sum(i32), 28 = n(i32)
+	var f1 []byte
+	for k := int32(0); k < 24; k++ {
+		f1 = append(f1, 0x20, 0)
+		f1 = appendI32Const(f1, k*4)
+		f1 = append(f1, 0x6a, 0x21, byte(2+k))
+	}
+	f1 = append(f1, 0x20, 1, 0x04, 0x40) // if (count != 0)
+	f1 = append(f1, 0x20, 0, 0x21, 26)   // p = base
+	f1 = append(f1, 0x20, 1, 0x21, 28)   // n = count
+	f1 = append(f1, 0x03, 0x40)          // loop
+	// Modify p (which may borrow base's register in the live-range hole!).
+	f1 = append(f1, 0x20, 26)
+	f1 = appendI32Const(f1, 1000000)
+	f1 = append(f1, 0x6a, 0x21, 26) // p += 1000000 (OOB if confused with base!)
+	// Read all 24 GEPs and accumulate into sum.
+	for k := 0; k < 24; k++ {
+		f1 = append(f1, 0x20, 27, 0x20, byte(2+k), 0x28, 0x02, 0x00, 0x6a, 0x21, 27)
+	}
+	f1 = append(f1, 0x20, 28)
+	f1 = appendI32Const(f1, 1)
+	f1 = append(f1, 0x6b, 0x22, 28, 0x0d, 0x00) // --n != 0
+	f1 = append(f1, 0x0b)                       // end loop
+	f1 = append(f1, 0x20, 27, 0x0f)             // return sum
+	f1 = append(f1, 0x0b)                       // end if
+	// Skipped-loop path uses `base` so `base`'s linear interval spans past the inner loop.
+	f1 = append(f1, 0x20, 0, 0x28, 0x02, 0x00, 0x0b)
+
+	var codeSec []byte
+	codeSec = encodeLEBU32(codeSec, 2)
+	codeSec = append(codeSec, encodeWasmFunc([][2]uint32{{2, 0x7f}}, f0)...)
+	codeSec = append(codeSec, encodeWasmFunc([][2]uint32{{27, 0x7f}}, f1)...)
+
+	var mod []byte
+	mod = append(mod, 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
+	mod = append(mod, encodeWasmSection(1, typeSec)...)
+	mod = append(mod, encodeWasmSection(3, funcSec)...)
+	mod = append(mod, encodeWasmSection(5, memSec)...)
+	mod = append(mod, encodeWasmSection(7, exportSec)...)
+	mod = append(mod, encodeWasmSection(10, codeSec)...)
+
+	cm, err := wago.Compile(mod)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	defer cm.Close()
+	ins, err := wago.Instantiate(cm, wago.InstantiateOptions{})
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	defer ins.Close()
+
+	// 1. semi_flagsonly: test all (flag, val) combinations.
+	for _, tc := range []struct {
+		flag, val, iters, want int32
+	}{
+		{0, 6, 3, 999}, // flag==0 && val==6 -> early exit 999
+		{0, 5, 3, 6},   // flag==0 && val!=6 -> acc becomes 6
+		{1, 6, 3, 42},  // flag!=0 && val==6 -> must NOT exit! acc stays 42
+		{1, 5, 3, 42},  // flag!=0 && val!=6 -> acc stays 42
+	} {
+		got, err := ins.Invoke("semi_flagsonly", wago.I32(tc.flag), wago.I32(tc.val), wago.I32(tc.iters))
+		if err != nil {
+			t.Fatalf("semi_flagsonly(%d,%d,%d): %v", tc.flag, tc.val, tc.iters, err)
+		}
+		if wago.AsI32(got[0]) != tc.want {
+			t.Fatalf("semi_flagsonly(%d,%d,%d): got %d, want %d", tc.flag, tc.val, tc.iters, wago.AsI32(got[0]), tc.want)
+		}
+	}
+
+	// 2. hole_remat: write 1..24 at base=256 and verify both loop and skipped-loop paths.
+	mem := ins.Memory().UnsafeBytes()
+	const base = 256
+	wantPerIter := int32(0)
+	for k := 0; k < 24; k++ {
+		v := uint32(k + 1)
+		binary.LittleEndian.PutUint32(mem[base+k*4:], v)
+		wantPerIter += int32(v)
+	}
+	gotLoop, err := ins.Invoke("hole_remat", wago.I32(base), wago.I32(4))
+	if err != nil {
+		t.Fatalf("hole_remat(loop): %v", err)
+	}
+	if wago.AsI32(gotLoop[0]) != wantPerIter*4 {
+		t.Fatalf("hole_remat(loop): got %d, want %d", wago.AsI32(gotLoop[0]), wantPerIter*4)
+	}
+	gotSkip, err := ins.Invoke("hole_remat", wago.I32(base), wago.I32(0))
+	if err != nil {
+		t.Fatalf("hole_remat(skip): %v", err)
+	}
+	if wago.AsI32(gotSkip[0]) != 1 {
+		t.Fatalf("hole_remat(skip): got %d, want 1", wago.AsI32(gotSkip[0]))
+	}
+}

@@ -1137,7 +1137,8 @@ func (e *irEmitter) computeUsesAndFusions() {
 					if e.ir.nodes[tc].op == irI32Eqz && e.ir.nodes[tc].arg0 != railIRNoVal && int(e.ir.nodes[tc].arg0) < len(e.fused) && e.fused[e.ir.nodes[tc].arg0] {
 						tc = e.ir.nodes[tc].arg0
 					}
-					if sn := &e.ir.nodes[tc]; sn.op == irSelect && sn.arg2 == nid && sn.arg0 != nid && sn.arg1 != nid {
+					if sn := &e.ir.nodes[tc]; sn.op == irSelect && sn.arg2 == nid && sn.arg0 != nid && sn.arg1 != nid &&
+						!(sn.arg0 != railIRNoVal && int(sn.arg0) < len(e.fused) && e.fused[sn.arg0]) {
 						usesFound++
 					}
 				}

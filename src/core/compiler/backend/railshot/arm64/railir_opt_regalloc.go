@@ -8563,6 +8563,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			if fn.arg1 != railIRNoVal && fn.op != irI32Eqz && fn.op != irI64Eqz {
 				addW(fn.arg1, w)
 			}
+			if fn.op == irSelect && fn.arg2 != railIRNoVal {
+				addW(fn.arg2, w)
+			}
 			return
 		}
 		valWeight[v] += w
@@ -8586,6 +8589,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			noteUse(fn.arg0, pos)
 			if fn.arg1 != railIRNoVal && fn.op != irI32Eqz && fn.op != irI64Eqz {
 				noteUse(fn.arg1, pos)
+			}
+			if fn.op == irSelect && fn.arg2 != railIRNoVal {
+				noteUse(fn.arg2, pos)
 			}
 			return
 		}
@@ -9321,9 +9327,17 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 				switch nd.op {
 				case irLoad:
-					// Direct arg0/arg2 host-base uses are rewritten by hasDemotedHostBase.
+					// Direct arg0 irHostBase and arg2 irHostConstBase uses are rewritten by
+					// hasDemotedHostBase, but arg2 irHostBase (scaled/indexed loads) cannot
+					// drop its dynamic base into nd.imm32.
+					if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes && f.nodes[nd.arg2].op == irHostBase {
+						markNoDemote(nd.arg2)
+					}
 				case irStore:
 					markNoDemote(nd.arg1)
+					if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes && f.nodes[nd.arg2].op == irHostBase {
+						markNoDemote(nd.arg2)
+					}
 				case irCall, irCallIndirect:
 					for k := uint16(0); k < nd.arg1; k++ {
 						markNoDemote(f.extraArgs[nd.arg0+k])
@@ -9352,6 +9366,15 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			for k := uint16(0); k < p.inCount; k++ {
 				markNoDemote(f.phiInputs[p.inStart+uint32(k)].val)
 			}
+		}
+	}
+	var hostBaseDemoted map[uint16]bool
+	noteHostDemoted := func(v uint16) {
+		if nd := &f.nodes[v]; nd.op == irHostBase && nd.arg0 != railIRNoVal {
+			if hostBaseDemoted == nil {
+				hostBaseDemoted = make(map[uint16]bool, 4)
+			}
+			hostBaseDemoted[nd.arg0] = true
 		}
 	}
 	canDemoteHost := func(val uint16, vIV *irInterval) bool {
@@ -9388,6 +9411,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					return true
 				}
 				if fn.arg1 != railIRNoVal && fn.op != irI32Eqz && fn.op != irI64Eqz && nodeUsesVal(fn.arg1, target) {
+					return true
+				}
+				if fn.op == irSelect && fn.arg2 != railIRNoVal && nodeUsesVal(fn.arg2, target) {
 					return true
 				}
 			}
@@ -9576,7 +9602,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 							if hdrBlk.isLoopHdr && hdrBlk.loopEndBlk != railIRNoBlock && int(hdrBlk.loopEndBlk) < len(f.blocks) {
 								loopEndPos := f.blocks[hdrBlk.loopEndBlk].endPos
 								srcC := valToCross[src]
-								if loopEndPos >= iv.end && srcC != railIRNoVal {
+								if loopEndPos >= iv.end && srcC != railIRNoVal && !hostBaseDemoted[src] {
 									holeSafe := true
 									for _, otherPhi := range hdrBlk.phis {
 										if otherPhi == iv.val || f.nodes[otherPhi].dead || f.nodes[otherPhi].op != irPhi {
@@ -9621,6 +9647,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 												active[ai].holePhiPlus1 = iv.val + 1
 												active[ai].holeCurVal = iv.val
 												phiCoalesced[iv.val] = true
+												phiCoalesced[src] = true
 												pick = hr
 												break
 											}
@@ -9833,6 +9860,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					// RematClosed irHostConstBase or RematDependent irHostBase whose input
 					// already outlives it without intervening call/coalesce clobber: demote with zero spill slot!
 					f.nodes[vItem.val].remat = true
+					noteHostDemoted(vItem.val)
 				} else if isFloat {
 					fpSpills = append(fpSpills, shared.HomeHull{HomeID: uint16(len(fpSpillVals)), StartInst: uint32(vIV.start), EndInst: uint32(vIV.end + 1), Width: 8})
 					fpSpillVals = append(fpSpillVals, vItem.val)
@@ -9851,6 +9879,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				f.nodes[iv.val].remat = true
 			} else if canDemoteHost(iv.val, iv) {
 				f.nodes[iv.val].remat = true
+				noteHostDemoted(iv.val)
 			} else if isFloat {
 				fpSpills = append(fpSpills, shared.HomeHull{HomeID: uint16(len(fpSpillVals)), StartInst: uint32(iv.start), EndInst: uint32(iv.end + 1), Width: 8})
 				fpSpillVals = append(fpSpillVals, iv.val)
@@ -9884,7 +9913,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				nd.arg0 = f.nodes[nd.arg0].arg0
 				nd.sub &^= irMemHostBaseFlag
 			}
-			if nd.sub&irMemConstBaseFlag != 0 && f.nodes[nd.arg2].dead {
+			if nd.sub&irMemConstBaseFlag != 0 && f.nodes[nd.arg2].dead && f.nodes[nd.arg2].op == irHostConstBase {
 				nd.arg2 = railIRNoVal
 				nd.sub &^= irMemConstBaseFlag
 			}

@@ -3335,6 +3335,7 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 		condID := head.termCond
 		bCondID := bb.termCond
 		mutuallyExclusive := false
+		mutExInnerCond := uint16(railIRNoVal)
 		isEqConst := func(v uint16) (uint16, uint64, bool, bool) {
 			if v == railIRNoVal || int(v) >= len(f.nodes) {
 				return 0, 0, false, false
@@ -3372,6 +3373,7 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 						vf := &f.nodes[bcn.arg1]
 						if vf.op == irConstI32 && ((!effExitIsBTrue && vf.imm64 != 0) || (effExitIsBTrue && vf.imm64 == 0)) {
 							mutuallyExclusive = true
+							mutExInnerCond = bcn.arg2
 						}
 					}
 				}
@@ -3401,17 +3403,43 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 		reorderedInPlace := make([]bool, len(mBlk.phis))
 		if mutuallyExclusive && jumpIsTrue && len(f.nodes)+len(mBlk.phis)+4 < int(railIRNoVal) {
 			onlyTwoPredsPreview := len(mBlk.preds) == 2 && !mBlk.isLoopHdr
-			usedInBB := func(val uint16) bool {
+			usedOutsideMPhi := func(val uint16) bool {
 				if bCondID == val {
 					return true
 				}
-				for _, nid := range bb.nodes {
-					nd := &f.nodes[nid]
-					if nd.dead || nd.op.isConst() {
+				for _, bid := range f.rpo {
+					b := &f.blocks[bid]
+					if b.termCond == val {
+						return true
+					}
+					for _, nid := range b.nodes {
+						nd := &f.nodes[nid]
+						if nd.dead || nd.op.isConst() {
+							continue
+						}
+						found := false
+						f.forEachNodeArg(nd, func(a uint16) {
+							if a == val {
+								found = true
+							}
+						})
+						if found {
+							return true
+						}
+					}
+					if bid == mID {
 						continue
 					}
-					if nd.arg0 == val || nd.arg1 == val || nd.arg2 == val {
-						return true
+					for _, pnid := range b.phis {
+						if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
+							continue
+						}
+						p := &f.phis[f.nodes[pnid].arg0]
+						for k := uint16(0); k < p.inCount; k++ {
+							if f.phiInputs[p.inStart+uint32(k)].val == val {
+								return true
+							}
+						}
 					}
 				}
 				return false
@@ -3434,8 +3462,9 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 				if vT != railIRNoVal && vF != railIRNoVal && int(vF) < len(f.nodes) {
 					vfn := &f.nodes[vF]
 					if !vfn.dead && vfn.block == branchArm && vfn.op == irSelect &&
+						vfn.arg2 == mutExInnerCond &&
 						vfn.arg1 != railIRNoVal && int(vfn.arg1) < len(f.nodes) &&
-						f.nodes[vfn.arg1].block != branchArm && !usedInBB(vF) {
+						f.nodes[vfn.arg1].block != branchArm && !usedOutsideMPhi(vF) {
 						// Associative recurrence delta extraction (i32 and i64):
 						// When `vT = x + K1`, `vInnerT = x + K2`, `vBase = x` (mutually exclusive
 						// headCond & innerCond), factor out `x` into `x + select(K2, select(K1, 0, headCond), innerCond)`
