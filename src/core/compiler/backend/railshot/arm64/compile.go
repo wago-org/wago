@@ -729,6 +729,7 @@ type scratch struct {
 	nodeRetainedLimit uint32 // zero uses the serial worker limit
 	scalar            shared.ScalarState
 
+	privateGlobalOwner    []int32
 	stack                 *stack      // the valent-block operand stack
 	stackCap              int         // deferred initial reservation for function-level fallback
 	controlCap            int         // target control frames, reserved with the first fallback
@@ -1359,6 +1360,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.v6FuncReadOnly = v6FuncReadOnly
 		states[i].scratch.calleeSavedGP = calleeSavedGP
 		states[i].scratch.calleeSavedFP = calleeSavedFP
+		states[i].scratch.privateGlobalOwner = hintSidecar.privateGlobalOwner
 		states[i].scratch.moduleTypes = moduleTypes
 		states[i].scratch.hostSegmentProofs = opts.HostSegmentProofs
 		states[i].scratch.reserveLocalScratch(localCap)

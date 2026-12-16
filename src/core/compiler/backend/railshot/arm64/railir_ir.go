@@ -53,6 +53,7 @@ const (
 	irI64Clz
 	irI64Ctz
 	irI64Popcnt
+	irPrefixXor // 32-bit / 64-bit inclusive prefix-XOR: PMULL(x, ~0ULL) when FEAT_PMULL available
 
 	// Integer binary
 	irI32Add
@@ -235,20 +236,39 @@ const (
 	irGCV6StructAlloc // imm32 = typeIdx, sub = bit0:zeroFields | bit1:ptrFree -> mtI64 WasmRef (nursery bump + cold slow)
 	irGCV6ArrayAlloc  // arg0 = len (mtI32), imm32 = typeIdx, imm64 = elemSize, sub = bit0:zeroElems | bit1:ptrFree | bit2:uniformInit -> mtI64 WasmRef
 	irGCV6RefFunc     // imm32 = funcIdx -> mtI64 TableEntry* (pure, untraced)
+
+	// Wasm v128 SIMD ops (all pure, result in mtV128 or scalar bank)
+	irConstV128   // imm32 = index into fn.v128Consts ([2]uint64), typ = mtV128 (0 args)
+	irV128Unary   // arg0, imm32 = Wasm 0xfd sub-opcode, sub = lane (for extract_lane) (1 arg)
+	irV128Binary  // arg0, arg1, imm32 = Wasm 0xfd sub-opcode, sub = lane or flags (2 args)
+	irV128Ternary // arg0, arg1, arg2, imm32 = Wasm 0xfd sub-opcode (3 args)
 )
 
 // Load/store sub-kinds encoded in irNode.sub.
 const (
-	irMemI32  uint8 = 0 // 4B
-	irMemI64  uint8 = 1 // 8B
-	irMemF32  uint8 = 2 // 4B float
-	irMemF64  uint8 = 3 // 8B float
-	irMemI8S  uint8 = 4 // 1B signed
-	irMemI8U  uint8 = 5 // 1B unsigned
-	irMemI16S uint8 = 6 // 2B signed
-	irMemI16U uint8 = 7 // 2B unsigned
-	irMemI32S uint8 = 8 // 4B signed -> i64
-	irMemI32U uint8 = 9 // 4B unsigned -> i64
+	irMemI32             uint8 = 0  // 4B
+	irMemI64             uint8 = 1  // 8B
+	irMemF32             uint8 = 2  // 4B float
+	irMemF64             uint8 = 3  // 8B float
+	irMemI8S             uint8 = 4  // 1B signed
+	irMemI8U             uint8 = 5  // 1B unsigned
+	irMemI16S            uint8 = 6  // 2B signed
+	irMemI16U            uint8 = 7  // 2B unsigned
+	irMemI32S            uint8 = 8  // 4B signed -> i64
+	irMemI32U            uint8 = 9  // 4B unsigned -> i64
+	irMemV128            uint8 = 10 // 16B v128.load / v128.store
+	irMemV128Load8x8S    uint8 = 11 // 8B -> i16x8 signed extend
+	irMemV128Load8x8U    uint8 = 12 // 8B -> i16x8 unsigned extend
+	irMemV128Load16x4S   uint8 = 13 // 8B -> i32x4 signed extend
+	irMemV128Load16x4U   uint8 = 14 // 8B -> i32x4 unsigned extend
+	irMemV128Load32x2S   uint8 = 15 // 8B -> i64x2 signed extend
+	irMemV128Load32x2U   uint8 = 16 // 8B -> i64x2 unsigned extend
+	irMemV128Load8Splat  uint8 = 17 // 1B -> v128 splat
+	irMemV128Load16Splat uint8 = 18 // 2B -> v128 splat
+	irMemV128Load32Splat uint8 = 19 // 4B -> v128 splat
+	irMemV128Load64Splat uint8 = 20 // 8B -> v128 splat
+	irMemV128Load32Zero  uint8 = 21 // 4B -> v128 zero-ext
+	irMemV128Load64Zero  uint8 = 22 // 8B -> v128 zero-ext
 	// Flags OR'd into irNode.sub for hoisted host bases and scaled indexing.
 	irMemHostBaseFlag   uint8 = 0x80 // arg0 is irHostBase (X26 + UXTW(addr)), imm32 is disp
 	irMemConstBaseFlag  uint8 = 0x40 // arg2 is irHostConstBase (X26 + offset), arg0 is i32 index
@@ -256,6 +276,21 @@ const (
 	irMemRefBarrierFlag uint8 = 0x20 // irGCV6StructSet stores a traced WasmRef (emit SATB + dual-bit card barrier)
 	irMemFlagMask       uint8 = 0xE0
 )
+
+func irIsFPBank(t machineType) bool {
+	return t == mtF32 || t == mtF64 || t == mtV128
+}
+
+func irIsV128CondOp(nd *irNode) bool {
+	if nd.op != irV128Unary {
+		return false
+	}
+	switch nd.imm32 {
+	case 83, 99, 131, 163, 195: // v128.any_true, i8x16/i16x8/i32x4/i64x2.all_true
+		return true
+	}
+	return false
+}
 
 func (op irOp) isPure() bool {
 	switch op {
@@ -288,6 +323,69 @@ func (op irOp) hasResult() bool {
 	default:
 		return true
 	}
+}
+
+// visitNodeArgs invokes fn on a pointer to every ValueID operand of non-const, non-phi node nd.
+func (f *irFunc) visitNodeArgs(nd *irNode, fn func(*uint16)) {
+	switch nd.op {
+	case irCall, irCallIndirect:
+		for k := uint16(0); k < nd.arg1; k++ {
+			fn(&f.extraArgs[nd.arg0+k])
+		}
+	case irSelect, irMemCopy, irMemFill, irV128Ternary:
+		fn(&nd.arg0)
+		fn(&nd.arg1)
+		fn(&nd.arg2)
+	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc:
+	case irLoad:
+		fn(&nd.arg0)
+		if nd.sub&irMemConstBaseFlag != 0 {
+			fn(&nd.arg2)
+		}
+	case irStore:
+		fn(&nd.arg0)
+		fn(&nd.arg1)
+		if nd.sub&irMemConstBaseFlag != 0 {
+			fn(&nd.arg2)
+		}
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
+		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
+		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
+		irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+		irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+		irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+		irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
+		irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+		irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
+		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
+		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
+		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary,
+		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6RefCast, irGCV6ArrayAlloc:
+		fn(&nd.arg0)
+	case irGCV6StructAlloc:
+		if nd.arg0 != railIRNoVal {
+			fn(&nd.arg0)
+		}
+		if nd.arg1 != railIRNoVal {
+			fn(&nd.arg1)
+		}
+	default:
+		fn(&nd.arg0)
+		if nd.arg1 != railIRNoVal {
+			fn(&nd.arg1)
+		}
+	}
+}
+
+// forEachNodeArg invokes fn on every ValueID operand referenced by non-const, non-phi node nd.
+func (f *irFunc) forEachNodeArg(nd *irNode, fn func(uint16)) {
+	f.visitNodeArgs(nd, func(p *uint16) { fn(*p) })
+}
+
+// remapNodeArgs rewrites every ValueID operand of non-const, non-phi node nd via fn.
+func (f *irFunc) remapNodeArgs(nd *irNode, fn func(uint16) uint16) {
+	f.visitNodeArgs(nd, func(p *uint16) { *p = fn(*p) })
 }
 
 type irNode struct {
@@ -396,7 +494,9 @@ type irFunc struct {
 	hasAnyCall    bool
 	hasAnyLoop    bool
 	hasGCAlloc    bool
+	hasV128       bool
 	nonNullParams uint64
+	v128Consts    [][2]uint64
 
 	// Pooled scratch buffers reused across compilations (zero per-function heap allocs).
 	raLiveIn       []uint64
@@ -503,7 +603,9 @@ func resetIRFunc(f *irFunc) *irFunc {
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
 	f.hasGCAlloc = false
+	f.hasV128 = false
 	f.nonNullParams = 0
+	f.v128Consts = f.v128Consts[:0]
 	f.fused = f.fused[:0]
 	// Release oversized liveness/callsite buffers after mega-functions so steady-state
 	// pooled scratch stays small and keeps peak compile RSS low.

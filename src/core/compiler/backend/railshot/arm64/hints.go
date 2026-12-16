@@ -147,6 +147,7 @@ type funcHintSidecar struct {
 	localEventMeta         []uint32 // ordered localStart, packed event summary pairs
 	residencyShadow        []shared.ResidencyShadowEntry
 	loopIntConsts          []loopIntConstHintEntry
+	privateGlobalOwner     []int32 // per-global sole local funcIdx owner (-1 unused, -2 shared/imported/exported)
 	localLastGetRangeCount uint32
 }
 

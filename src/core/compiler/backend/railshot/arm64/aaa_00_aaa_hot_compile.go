@@ -1014,6 +1014,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		}
 		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 		sc.calleeClobbers = nil
+		sc.privateGlobalOwner = hintSidecar.privateGlobalOwner
 		sc.mappedOperands = mapOperands
 		releaseStack := sc.mappedOperands
 		if releaseStack {
@@ -1917,6 +1918,7 @@ func computeModuleHintsWithGrowCallsScratch(m *wasm.Module, nGlobals, importedFu
 		residencyShadow = nil
 		intervalRangeAt = 0
 	}
+	privateGlobalOwner := computePrivateGlobalOwners(m, nGlobals, allHints, sparseGlobals)
 	return allHints, funcHintSidecar{
 		localScore:             localScores,
 		localLastGet:           localLastGets,
@@ -1924,8 +1926,64 @@ func computeModuleHintsWithGrowCallsScratch(m *wasm.Module, nGlobals, importedFu
 		residencyShadow:        residencyShadow,
 		loopIntConsts:          loopIntConsts,
 		sparseGlobals:          sparseGlobals,
+		privateGlobalOwner:     privateGlobalOwner,
 		localLastGetRangeCount: uint32(intervalRangeAt / 2),
 	}, agg, nil
+}
+
+// computePrivateGlobalOwners identifies non-imported, non-exported mutable scalar
+// globals referenced by at most one local function in the module. Returns a slice
+// indexed by global index: local funcIdx if uniquely owned, -1 if unused, -2 if
+// shared across multiple functions, imported, exported, immutable, or non-scalar.
+func computePrivateGlobalOwners(m *wasm.Module, nGlobals int, allHints []funcHints, sparseGlobals []shared.GlobalHint) []int32 {
+	if nGlobals <= 0 || len(allHints) == 0 || len(sparseGlobals) == 0 {
+		return nil
+	}
+	owner := make([]int32, nGlobals)
+	for i := range owner {
+		owner[i] = -1
+	}
+	importedGlobals := m.ImportedGlobalCount()
+	for g := 0; g < nGlobals; g++ {
+		if g < importedGlobals {
+			owner[g] = -2
+			continue
+		}
+		gt, ok := m.GlobalTypeByIndex(uint32(g))
+		if !ok || !gt.Mutable {
+			owner[g] = -2
+			continue
+		}
+		switch mtOf(wasm.GlobalValueType(gt)) {
+		case mtI32, mtI64, mtF32, mtF64:
+		default:
+			owner[g] = -2
+		}
+	}
+	for _, ex := range m.Exports {
+		if ex.Index.Kind == wasm.ExternGlobal && int(ex.Index.Index) < nGlobals {
+			owner[ex.Index.Index] = -2
+		}
+	}
+	for fnIdx := range allHints {
+		s := allHints[fnIdx].globalStart
+		c := allHints[fnIdx].globalCount
+		if c == 0 {
+			continue
+		}
+		for _, gh := range sparseGlobals[s : s+c] {
+			g := int(gh.Index)
+			if g < 0 || g >= nGlobals || owner[g] == -2 {
+				continue
+			}
+			if owner[g] == -1 {
+				owner[g] = int32(fnIdx)
+			} else if owner[g] != int32(fnIdx) {
+				owner[g] = -2
+			}
+		}
+	}
+	return owner
 }
 
 const (

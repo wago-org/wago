@@ -290,6 +290,31 @@ func (f *fn) buildV128Const(x Reg, lo, hi uint64) {
 		f.stats.peep("v128-const-splat")
 		return
 	}
+	if laneBytes == 2 {
+		h := uint16(v)
+		switch {
+		case h&0xFF00 == 0:
+			f.a.NeonMoviH(x, uint8(h), false)
+			f.stats.peep("v128-const-splat")
+			return
+		case h&0x00FF == 0:
+			f.a.NeonMoviH(x, uint8(h>>8), true)
+			f.stats.peep("v128-const-splat")
+			return
+		case (^h)&0xFF00 == 0:
+			f.a.NeonMvniH(x, uint8(^h), false)
+			f.stats.peep("v128-const-splat")
+			return
+		case (^h)&0x00FF == 0:
+			f.a.NeonMvniH(x, uint8((^h)>>8), true)
+			f.stats.peep("v128-const-splat")
+			return
+		}
+	}
+	if f.floatLiteralPool && !f.suppressFloatLiteral {
+		f.recordV128Literal(lo, hi, f.a.LdrLiteralQ(x))
+		return
+	}
 	t := f.allocReg(0)
 	if laneBytes != 0 {
 		f.a.MovImm64(t, v)

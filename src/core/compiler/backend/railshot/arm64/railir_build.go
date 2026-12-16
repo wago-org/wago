@@ -79,12 +79,18 @@ type irMemCacheEntry struct {
 
 func irMemSubWidth(sub uint8) uint8 {
 	switch sub &^ irMemFlagMask {
-	case irMemI8S, irMemI8U:
+	case irMemI8S, irMemI8U, irMemV128Load8Splat:
 		return 1
-	case irMemI16S, irMemI16U:
+	case irMemI16S, irMemI16U, irMemV128Load16Splat:
 		return 2
-	case irMemI64, irMemF64:
+	case irMemI64, irMemF64,
+		irMemV128Load8x8S, irMemV128Load8x8U,
+		irMemV128Load16x4S, irMemV128Load16x4U,
+		irMemV128Load32x2S, irMemV128Load32x2U,
+		irMemV128Load64Splat, irMemV128Load64Zero:
 		return 8
+	case irMemV128:
+		return 16
 	default:
 		return 4
 	}
@@ -720,9 +726,15 @@ func buildRailIR(
 	if len(localTypes) > railIRMaxLocals || len(ft.Results) > 1 {
 		return nil, errRailIRFallback
 	}
-	for _, t := range localTypes {
-		if t != mtI32 && t != mtI64 && t != mtF32 && t != mtF64 {
-			return nil, errRailIRFallback
+	for i, t := range localTypes {
+		if i < len(ft.Params) {
+			if t != mtI32 && t != mtI64 && t != mtF32 && t != mtF64 {
+				return nil, errRailIRFallback
+			}
+		} else {
+			if t != mtI32 && t != mtI64 && t != mtF32 && t != mtF64 && t != mtV128 {
+				return nil, errRailIRFallback
+			}
 		}
 	}
 	resType := mtNone
@@ -829,6 +841,15 @@ func buildRailIR(
 	}
 	irf.nonNullParams = b.nonNullParams
 	for i := len(ft.Params); i < len(localTypes); i++ {
+		if localTypes[i] == mtV128 {
+			id, err := b.addConstV128(0, 0)
+			if err != nil {
+				releaseIRFunc(irf)
+				return nil, err
+			}
+			b.curDefs[i] = id
+			continue
+		}
 		var cop irOp
 		switch localTypes[i] {
 		case mtI32:
@@ -929,6 +950,9 @@ func (b *irBuilder) decodeLoopBlockType(r *wasm.Reader) (params [4]machineType, 
 		return params, 0, mtF32, nil
 	case -4: // f64 (0x7c)
 		return params, 0, mtF64, nil
+	case -5: // v128 (0x7b)
+		b.fn.hasV128 = true
+		return params, 0, mtV128, nil
 	default:
 		if b.v6GCMode && bt >= -22 && bt <= -16 {
 			return params, 0, mtI64, nil
@@ -940,16 +964,22 @@ func (b *irBuilder) decodeLoopBlockType(r *wasm.Reader) (params [4]machineType, 
 			}
 			for i, pt := range ft.Params {
 				t := mtOf(pt)
-				if t != mtI32 && t != mtI64 && t != mtF32 && t != mtF64 {
+				if t != mtI32 && t != mtI64 && t != mtF32 && t != mtF64 && t != mtV128 {
 					return params, 0, mtNone, errRailIRFallback
+				}
+				if t == mtV128 {
+					b.fn.hasV128 = true
 				}
 				params[i] = t
 			}
 			nParams = uint8(len(ft.Params))
 			if len(ft.Results) == 1 {
 				t := mtOf(ft.Results[0])
-				if t != mtI32 && t != mtI64 && t != mtF32 && t != mtF64 {
+				if t != mtI32 && t != mtI64 && t != mtF32 && t != mtF64 && t != mtV128 {
 					return params, 0, mtNone, errRailIRFallback
+				}
+				if t == mtV128 {
+					b.fn.hasV128 = true
 				}
 				res = t
 			}
@@ -986,6 +1016,9 @@ func (b *irBuilder) decodeBlockType(r *wasm.Reader) (machineType, error) {
 		return mtF32, nil
 	case -4: // f64 (0x7c)
 		return mtF64, nil
+	case -5: // v128 (0x7b)
+		b.fn.hasV128 = true
+		return mtV128, nil
 	default:
 		if b.v6GCMode && bt >= -22 && bt <= -16 {
 			// Abstract reference valtypes (0x6a..0x70): arrayref..funcref -> mtI64.
@@ -1000,7 +1033,10 @@ func (b *irBuilder) decodeBlockType(r *wasm.Reader) (machineType, error) {
 				return mtNone, nil
 			}
 			t := mtOf(ft.Results[0])
-			if t == mtI32 || t == mtI64 || t == mtF32 || t == mtF64 {
+			if t == mtI32 || t == mtI64 || t == mtF32 || t == mtF64 || t == mtV128 {
+				if t == mtV128 {
+					b.fn.hasV128 = true
+				}
 				return t, nil
 			}
 		}
@@ -2300,7 +2336,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 					}
 					for _, lr := range c.Locals.Runs {
 						mt := mtOf(lr.Type)
-						if mt != mtI32 && mt != mtI64 && mt != mtF32 && mt != mtF64 {
+						if mt != mtI32 && mt != mtI64 && mt != mtF32 && mt != mtF64 && mt != mtV128 {
 							typesOK = false
 							break
 						}
@@ -2350,6 +2386,17 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 							newDefs[i] = v
 						}
 						for i := p; i < nLoc; i++ {
+							if lTypes[i] == mtV128 {
+								z, err := b.addConstV128(0, 0)
+								if err != nil {
+									b.curDefs = savedDefs
+									b.localTypes = savedTypes
+									b.localIsGCRef = savedLocalIsGCRef
+									return err
+								}
+								newDefs[i] = z
+								continue
+							}
 							var cop irOp
 							switch lTypes[i] {
 							case mtI32:
@@ -2780,6 +2827,9 @@ func (b *irBuilder) lowerStore(r *wasm.Reader, op byte) error {
 }
 
 func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
+	if op == 0xfd {
+		return b.lowerSIMD(r)
+	}
 	// 0xFC prefix: saturating float-to-int truncations (0x00..0x07) and
 	// bulk memory ops memory.copy (0x0a) / memory.fill (0x0b) on memory 0.
 	if op == 0xfc {
@@ -3876,7 +3926,7 @@ func (b *irBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			if err != nil {
 				return err
 			}
-			if b.fn.nodes[iv].typ.isFloat() {
+			if irIsFPBank(b.fn.nodes[iv].typ) {
 				return errRailIRFallback
 			}
 			initVal = iv

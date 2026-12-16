@@ -1645,10 +1645,23 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 	runtimeGCExecution := nativeCollectorBuilt && c.needsRuntimeGCCollectorDomain()
 	if globalsForImage && len(c.Globals) > 0 {
 		globalCells = make([]*Global, len(c.Globals))
-		globals = ar.Alloc(8 * len(c.Globals))
+		nImportGlobals := 0
+		if globalImportsForImage {
+			nImportGlobals = len(importGlobals)
+		}
+		localCellBytes := 0
+		for i := nImportGlobals; i < len(c.Globals); i++ {
+			localCellBytes += globalCellSize(c.Globals[i].Type)
+		}
+		ptrTableBytes := 8 * len(c.Globals)
+		globalsSlab := ar.Alloc(ptrTableBytes + localCellBytes)
+		globals = globalsSlab[:ptrTableBytes]
+		localCellOff := ptrTableBytes
 		// One heap allocation backs every module-local global cell (a *Global into
 		// this slab) instead of one allocation per global; imported globals keep
-		// their own cached *Global.
+		// their own cached *Global. Module-local cells sit contiguously right after
+		// the pointer table so JIT code can address them at a compile-time constant
+		// offset from GlobalsPtr without double indirection.
 		localCells := make([]Global, len(c.Globals))
 		// Wasm global indexes are stored in order in a pointer table: imported
 		// global objects first, followed by module-local cells initialized from
@@ -1724,7 +1737,9 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 					bits = value
 				}
 				cell = &localCells[i]
-				cell.Type, cell.Mutable, cell.cell = g.Type, g.Mutable, ar.Alloc(globalCellSize(g.Type))
+				cellSz := globalCellSize(g.Type)
+				cell.Type, cell.Mutable, cell.cell = g.Type, g.Mutable, globalsSlab[localCellOff:localCellOff+cellSz:localCellOff+cellSz]
+				localCellOff += cellSz
 				writeGlobalObject(cell, g.Type, bits)
 				if buildfeatures.SIMD != 0 && g.Type == ValV128 {
 					writeGlobalObjectV128(cell, vec)

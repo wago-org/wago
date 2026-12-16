@@ -10,3 +10,5 @@
 package shared
 
 func ARM64SupportsLSE() bool { return false }
+
+func ARM64SupportsPMULL() bool { return false }
