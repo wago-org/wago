@@ -1306,8 +1306,11 @@ func (f *irFunc) finalizeUnrolledLoop(
 			hdr.preds[i] = lastLatch
 		}
 	}
-	if hdr.loopEndBlk == lp.latchID {
-		hdr.loopEndBlk = lastLatch
+	for bi := range f.blocks {
+		le := f.blocks[bi].loopEndBlk
+		if le == lp.latchID || (lp.b1ID != railIRNoBlock && le == lp.hdrID) {
+			f.blocks[bi].loopEndBlk = lastLatch
+		}
 	}
 	for _, up := range phis {
 		p := &f.phis[f.nodes[up.phiID].arg0]
@@ -1345,8 +1348,16 @@ func (f *irFunc) finalizeUnrolledLoop(
 		inStart := uint32(len(f.phiInputs))
 		f.phiInputs = append(f.phiInputs, np.inputs...)
 		phiIdx := uint16(len(f.phis))
-		f.phis = append(f.phis, irPhiDesc{inStart: inStart, inCount: uint16(len(np.inputs))})
 		phiNID := uint16(len(f.nodes))
+		f.phis = append(f.phis, irPhiDesc{
+			valID:   phiNID,
+			local:   0xFFFF,
+			typ:     f.nodes[np.origVal].typ,
+			block:   np.exitBlk,
+			inStart: inStart,
+			inCount: uint16(len(np.inputs)),
+			inCap:   uint16(len(np.inputs)),
+		})
 		f.nodes = append(f.nodes, irNode{
 			op: irPhi, typ: f.nodes[np.origVal].typ, arg0: phiIdx, block: np.exitBlk,
 			physReg: regNone, homeSlot: railIRNoSlot,
@@ -2055,10 +2066,9 @@ func (f *irFunc) unrollPredicatedBitScanLoops(groupSizes []int) bool {
 		if lp.b1ID != railIRNoBlock {
 			f.blocks[lp.b1ID].preds = nil
 		}
-		changedAny = true
-	}
-	if changedAny {
 		f.computeRPO()
+		rpoIdx, _ = f.buildRPOIndex()
+		changedAny = true
 	}
 	return changedAny
 }
@@ -2406,10 +2416,9 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 
 		f.finalizeUnrolledLoop(lp, prevLatch, phis, curOf, existPatches, false, newExitPhis, clonedBlks)
 		f.tmpArena.Rewind(uMapMark)
-		unrolledAny = true
-	}
-	if unrolledAny {
 		f.computeRPO()
+		rpoIdx, _ = f.buildRPOIndex()
+		unrolledAny = true
 	}
 	return unrolledAny
 }
@@ -2755,7 +2764,7 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			}
 			phiIdx := uint16(len(f.phis))
 			phiNodeID := uint16(len(f.nodes))
-			f.phis = append(f.phis, irPhiDesc{valID: phiNodeID})
+			f.phis = append(f.phis, irPhiDesc{valID: phiNodeID, local: 0xFFFF, typ: gTyp, block: bid})
 			f.nodes = append(f.nodes, irNode{
 				op: irPhi, typ: gTyp, arg0: phiIdx, arg1: railIRNoVal, arg2: railIRNoVal, block: bid,
 			})
@@ -2787,6 +2796,7 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			f.phiInputs = append(f.phiInputs, inputs...)
 			f.phis[phiIdx].inStart = start
 			f.phis[phiIdx].inCount = uint16(len(inputs))
+			f.phis[phiIdx].inCap = uint16(len(inputs))
 			f.blocks[bid].phis = append(f.blocks[bid].phis, phiNodeID)
 			return phiNodeID
 		}
@@ -3680,6 +3690,16 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 			}
 		}
 		bb.nodes = bb.nodes[:0]
+		for ti := 0; ti < nTramps; ti++ {
+			tb := &f.blocks[tramps[ti]]
+			for _, nid := range tb.nodes {
+				if !f.nodes[nid].dead {
+					f.nodes[nid].block = headID
+					head.nodes = append(head.nodes, nid)
+				}
+			}
+			tb.nodes = tb.nodes[:0]
+		}
 
 		// 2. Combine jumpArm and branchPredInM inputs for each live Phi in mBlk.
 		onlyTwoPreds := len(mBlk.preds) == 2 && !mBlk.isLoopHdr
