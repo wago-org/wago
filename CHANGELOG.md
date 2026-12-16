@@ -6,7 +6,7 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ## [Unreleased]
 
-## [v0.1.0-beta.18] - 2026-12-15
+## [v0.1.0-beta.18] - 2026-12-16
 
 ### Added
 
@@ -19,6 +19,8 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Changed
 
+- Slash peak RSS on Big Go and TinyGo via off-heap RailIR arenas, TinyGo `ScratchArena`, and sparse mega-function liveness.
+  ([#1108](https://github.com/wago-org/wago/pull/1108))
 - Add general-purpose ARM64 RailIR and runtime optimizations: full Wasm `v128` (`0xfd`) lowering in RailIR, software-pipelined streaming `memory.copy`/`memory.fill` using `LDNP`/`STNP`, inline local-global storage and private-global SSA promotion, NEON `i8x16.bitmask` tree reductions, hardware `PMULL` prefix-XOR, and loop layout/unrolling and scalar/flag-fusion passes.
   ([#1106](https://github.com/wago-org/wago/pull/1106))
 - Optimize WasmGC compilation and execution across Railshot shared passes and ARM64/AMD64 backends for `SLUICE`, `DREDGE`, and `BUMP` collectors:
@@ -36,6 +38,8 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Fixed
 
+- Fix RailIR exit Phi metadata (`irPhiDesc.valID`/`block`/`typ`/`inCap`), backward Phi-source retargeting recursion (`noteValReg`) for fused `select` branch terminators on ARM64 and AMD64, and loop unrolling / semi-diamond trampoline invariants.
+  ([#1109](https://github.com/wago-org/wago/pull/1109))
 - Fix ARM64 RailIR miscompilations in `flagsOnly` fused `select` branch terminators, hole-aware inner-loop Phi coalescing with dependent rematerialization, and scaled-load host-base demotion.
 - Fix ARM64 and AMD64 register-allocation, prologue move-ordering, and spill-slot lifetime bugs, and decouple `funcSigLocalRegABI` from the TinyGo host prepared-entry argument cap so wide-parameter `call_indirect` table descriptors match the internal register ABI.
   ([#1105](https://github.com/wago-org/wago/pull/1105))
