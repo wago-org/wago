@@ -35,7 +35,6 @@ func TestMainSourceBakesCPUFeatureOptions(t *testing.T) {
 func TestBuildStandaloneWithBaselineCPUFeatures(t *testing.T) {
 	dir := t.TempDir()
 	input := filepath.Join(dir, "add.wasm")
-	output := filepath.Join(dir, "add-bin")
 	module := wasmtest.Module(
 		wasmtest.Section(1, wasmtest.Vec([]byte{0x60, 2, 0x7f, 0x7f, 1, 0x7f})),
 		wasmtest.Section(3, wasmtest.Vec([]byte{0})),
@@ -47,7 +46,6 @@ func TestBuildStandaloneWithBaselineCPUFeatures(t *testing.T) {
 	}
 	result, err := Build(Request{
 		Input:       input,
-		Output:      output,
 		Invoke:      "add",
 		CPUBaseline: true,
 		BuildTags:   []string{"wago_cpu_baseline"},
