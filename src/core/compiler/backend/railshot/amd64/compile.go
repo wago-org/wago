@@ -1994,6 +1994,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 	if opts.AMD64Features&^shared.AMD64KnownFeatures != 0 {
 		return nil, fmt.Errorf("amd64: unknown CPU features")
 	}
+	opts.AMD64Features = opts.AMD64Features.Normalize()
 	// Bit-count selection already has fallback coverage; do not allow the old
 	// selection field to override an explicitly restricted capability profile.
 	if opts.AMD64FeaturesSet {

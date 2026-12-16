@@ -32,6 +32,8 @@ type Options struct {
 	DeferBoundsChecks bool
 	FunctionWorkers   int
 	OptimizationKnobs map[string]bool
+	CPUBaseline       bool
+	CPUFeatures       map[string]bool
 }
 
 // ImageOptions configures execution of a generated image. Compilation settings
@@ -316,6 +318,12 @@ func runtimeConfig(options Options) (*wago.RuntimeConfig, error) {
 	config := wago.NewRuntimeConfig().WithDeferBoundsChecks(options.DeferBoundsChecks).WithFunctionWorkers(options.FunctionWorkers)
 	if len(options.OptimizationKnobs) != 0 {
 		config = config.WithOptimizations(options.OptimizationKnobs)
+	}
+	if options.CPUBaseline {
+		config = config.WithBaselineCPUFeatures()
+	}
+	if len(options.CPUFeatures) != 0 {
+		config = config.WithCPUFeatures(options.CPUFeatures)
 	}
 	config, err := selectExecutionFeatures(config, options.Core, options.Features, options.FeaturesSet)
 	if err != nil {

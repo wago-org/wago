@@ -22,7 +22,7 @@ func GenerateSchema(source []byte) ([]byte, error) {
 	}
 	result := append([]byte(nil), source...)
 	names := SchemaNames()
-	for _, section := range []string{"features", "optimizations"} {
+	for _, section := range []string{"features", "optimizations", "cpu"} {
 		pattern := regexp.MustCompile(`(?s)("` + section + `"\s*:\s*\{.*?"propertyNames"\s*:\s*\{\s*"enum"\s*:\s*)\[[^]]*\]`)
 		match := pattern.FindSubmatchIndex(result)
 		if match == nil {

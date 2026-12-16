@@ -242,6 +242,24 @@
           },
           "additionalProperties": { "type": "boolean" }
         },
+        "cpu": {
+          "type": "object",
+          "description": "Optional CPU ISA feature family toggles (enabled only when supported by the host CPU).",
+          "propertyNames": {
+            "enum": [
+              "avx",
+              "avx2",
+              "avx512",
+              "bitcount",
+              "bmi",
+              "fma",
+              "lse",
+              "pmull",
+              "sse"
+            ]
+          },
+          "additionalProperties": { "type": "boolean" }
+        },
         "build": {
           "type": "object",
           "description": "Compile-time WebAssembly feature profile.",

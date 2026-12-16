@@ -78,6 +78,7 @@ func (commandEnvironment) Compile(options compilecmd.Options) {
 	selection, err := settings.ResolveCompilation(settings.CompilationRequest{
 		Arch: target.Arch, Core: options.Core, Parallel: options.Parallel,
 		DeferredBoundsChecking: options.DeferredBoundsChecking, Optimizations: options.Optimizations,
+		CPUBaseline: options.CPUBaseline, CPUFeatures: options.CPUFeatures,
 	})
 	if err != nil {
 		fatal("compile: %v", err)
@@ -94,6 +95,7 @@ func (commandEnvironment) Compile(options compilecmd.Options) {
 	if err != nil {
 		fatal("compile: %v", err)
 	}
+	tags = append(tags, selection.CPUBuildTags(target.Arch)...)
 	if automation.DryRun() {
 		var core any = selection.Core
 		if selection.Core == 0 {
@@ -115,6 +117,12 @@ func (commandEnvironment) Compile(options compilecmd.Options) {
 		if len(selection.Optimizations) != 0 {
 			plan["optimizations"] = selection.Optimizations
 		}
+		if selection.CPUBaseline {
+			plan["cpuBaseline"] = true
+		}
+		if len(selection.CPUFeatures) != 0 {
+			plan["cpuFeatures"] = selection.CPUFeatures
+		}
 		automation.PrintPlan("build standalone executable", plan)
 		return
 	}
@@ -127,6 +135,7 @@ func (commandEnvironment) Compile(options compilecmd.Options) {
 	result, err := managerstandalone.Build(managerstandalone.Request{
 		Input: options.Input, Output: output, Target: target, Invoke: options.Invoke, Core: selection.Core, Verbose: options.Verbose,
 		DeferredBoundsChecking: selection.DeferredBoundsChecking, FunctionWorkers: selection.FunctionWorkers, Optimizations: selection.Optimizations,
+		CPUBaseline: selection.CPUBaseline, CPUFeatures: selection.CPUFeatures,
 		Features: features & builtFeatures, FeaturesSet: true, BuildTags: tags, TinyGo: options.TinyGo,
 	})
 	if err != nil {

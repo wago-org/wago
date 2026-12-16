@@ -799,6 +799,12 @@ func nativeFrameStackFenceHeadroom(makesCalls bool) int {
 // inline linear-memory bounds check, relying on a guard-page mapping + SIGSEGV
 // handler (the caller must back memory with runtime guard pages).
 func CompileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule, error) {
+	if !opts.ARM64FeaturesSet {
+		opts.ARM64Features = shared.ARM64HostFeatures()
+	}
+	if opts.ARM64Features&^shared.ARM64KnownFeatures != 0 {
+		return nil, fmt.Errorf("arm64: unknown CPU feature mask %#x", opts.ARM64Features)
+	}
 	if !diagnosticsEnabled && (opts.Stats != nil || opts.CollectInlineReport) {
 		return nil, fmt.Errorf("compiler diagnostics require -tags=wago_codegenstats or wago_profile")
 	}
@@ -996,6 +1002,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	moduleTypes := buildModuleTypeCache(m, totalBody)
 	mapOperands := opts.MapOperandScratch && shouldMapOperands(totalBody)
 	requiresLSE := false
+	var usedARM64Features shared.ARM64Features
 	if workers <= 1 {
 		relocs := newCallRelocTable(n, relocCap)
 		// Keep the serial compiler as a distinct fast path: one reusable scratch,
@@ -1005,6 +1012,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		defer releaseSerialCompileScratch(owner)
 		sc := owner.prepare(serialStackArenaCap(m, allHints, inlineTargets, expandedLowering))
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints, immutableTable)
+		sc.arm64Features = opts.ARM64Features
 		sc.v6GCABI = opts.GCV6ABI
 		if sc.v6GCABI && opts.GCFrameRoots != nil {
 			sc.v6FuncNoGC, sc.v6FuncReadOnly = computeV6FuncNoGC(m, opts.Codegen.Module.GCTypeLayouts)
@@ -1082,6 +1090,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			internalOff           int
 			relocs                []callReloc
 			requiresLSE           bool
+			usedARM64Features     shared.ARM64Features
 			directPrepared        bool
 			directPreparedLight   bool
 			directPreparedBounded bool
@@ -1143,6 +1152,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 							internalOff:           internalOff,
 							relocs:                rlCopy,
 							requiresLSE:           sc.fnState.requiresLSE,
+							usedARM64Features:     sc.fnState.usedARM64Features,
 							directPrepared:        sc.directPrepared,
 							directPreparedLight:   sc.directPreparedLight,
 							directPreparedBounded: sc.directPreparedBounded,
@@ -1185,6 +1195,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 				entry[i] = len(code)
 				internalEntry[i] = len(code) + w0.internalOff
 				requiresLSE = requiresLSE || w0.requiresLSE
+				usedARM64Features |= w0.usedARM64Features
 				if hostAdapters[i] {
 					trapBodyCluster.reset()
 				}
@@ -1306,6 +1317,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 				return nil, fmt.Errorf("arm64: function %d: %w", i, err)
 			}
 			requiresLSE = requiresLSE || sc.fnState.requiresLSE
+			usedARM64Features |= sc.fnState.usedARM64Features
 			internalEntry[i] = len(code) + internalOff
 			if adapterTails != nil && sc.fnState.adapterReturnOff != 0 {
 				if info := sc.fnState.adapterTailInfo(); info.returnOff != 0 {
@@ -1442,16 +1454,19 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		if diagnosticsEnabled && explainEnabled && ms != nil {
 			fmt.Fprint(os.Stderr, ms.String())
 		}
+		if requiresLSE {
+			usedARM64Features |= shared.ARM64LSE
+		}
 		if opts.DeferCodeMapping && !codeBuffer.IsStaging() {
 			code, err = codeBuffer.TakeHeap()
 			if err != nil {
 				return nil, fmt.Errorf("arm64: transfer heap code image: %w", err)
 			}
-			return &a64.CompiledModule{GCHelperUses: gcHelperUses, AtomicHelperUses: atomicHelperUses, GCDeadInductionLayouts: gcDeadBatchLayouts, GCI31Inductions: gcI31Inductions, RequiresARM64LSE: requiresLSE, Code: code, Entry: entry, InternalEntry: internalEntry, DirectPrepared: directPrepared, DirectPreparedLight: directPreparedLight, DirectPreparedBounded: directPreparedBounded, PreparedIsolatedTables: immutableTable.local}, nil
+			return &a64.CompiledModule{GCHelperUses: gcHelperUses, AtomicHelperUses: atomicHelperUses, GCDeadInductionLayouts: gcDeadBatchLayouts, GCI31Inductions: gcI31Inductions, RequiredARM64Features: uint32(usedARM64Features), RequiresARM64LSE: requiresLSE, Code: code, Entry: entry, InternalEntry: internalEntry, DirectPrepared: directPrepared, DirectPreparedLight: directPreparedLight, DirectPreparedBounded: directPreparedBounded, PreparedIsolatedTables: immutableTable.local}, nil
 		}
 		// Keep the pages touched by relocation resident for the first call.
 		keepCodeBuffer = true
-		return &a64.CompiledModule{GCHelperUses: gcHelperUses, AtomicHelperUses: atomicHelperUses, GCDeadInductionLayouts: gcDeadBatchLayouts, GCI31Inductions: gcI31Inductions, RequiresARM64LSE: requiresLSE, Code: code, CodeImage: codeBuffer, Entry: entry, InternalEntry: internalEntry, DirectPrepared: directPrepared, DirectPreparedLight: directPreparedLight, DirectPreparedBounded: directPreparedBounded, PreparedIsolatedTables: immutableTable.local}, nil
+		return &a64.CompiledModule{GCHelperUses: gcHelperUses, AtomicHelperUses: atomicHelperUses, GCDeadInductionLayouts: gcDeadBatchLayouts, GCI31Inductions: gcI31Inductions, RequiredARM64Features: uint32(usedARM64Features), RequiresARM64LSE: requiresLSE, Code: code, CodeImage: codeBuffer, Entry: entry, InternalEntry: internalEntry, DirectPrepared: directPrepared, DirectPreparedLight: directPreparedLight, DirectPreparedBounded: directPreparedBounded, PreparedIsolatedTables: immutableTable.local}, nil
 	}
 
 	return compileModuleParallel(m, opts, workers, codeCap, entry, internalEntry, allHints, hintSidecar, immutableTable, modGlobals, hostAdapters, inlineTargets, moduleTypes, policy, ms, guardMode, boundsFacts, importedFuncs, mapOperands)
@@ -2327,6 +2342,8 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	nLocals := hints.nLocals
 
 	if pinLocals && railIREnabled {
+		sc.fnState.requiresLSE = false
+		sc.fnState.usedARM64Features = 0
 		if rCode, rRelocs, rInternal, rErr := tryCompileRailIR(
 			m, gcTypeLayouts, funcIdx, c.BodyBytes, ft, nLocals,
 			hostAdapter, guardMode, interruptible, modGlobals, hints,

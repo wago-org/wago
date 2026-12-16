@@ -40,6 +40,23 @@ func TestCommandCarriesRuntimeKnobOverrides(t *testing.T) {
 	}
 }
 
+func TestCommandCarriesCPUFeatureOverrides(t *testing.T) {
+	environment := &testEnvironment{}
+	Command(environment).Run(command.NewContext(
+		[]string{"app.wasm"}, nil,
+		map[string]bool{"cpu-baseline": true, "cpu-avx2": true, "no-cpu-lse": true},
+	))
+	if !environment.options.CPUBaseline {
+		t.Fatal("expected CPUBaseline=true")
+	}
+	if !environment.options.CPUFeatures["avx2"] {
+		t.Fatalf("expected avx2=true, got %#v", environment.options.CPUFeatures)
+	}
+	if enabled, ok := environment.options.CPUFeatures["lse"]; !ok || enabled {
+		t.Fatalf("expected lse=false, got %#v", environment.options.CPUFeatures)
+	}
+}
+
 func TestCommandExposesEveryTargetOptimizationKnob(t *testing.T) {
 	command := Command(&testEnvironment{})
 	have := map[string]bool{}

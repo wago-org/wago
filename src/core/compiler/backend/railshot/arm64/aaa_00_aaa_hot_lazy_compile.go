@@ -47,9 +47,10 @@ type LazyCompiler struct {
 	jitArena *coreruntime.JITArena
 
 	// Lock-free publication state read by invocation fast paths.
-	compiled      []atomic.Uint32
-	compiledCount atomic.Int32
-	requiresLSE   atomic.Bool
+	compiled          []atomic.Uint32
+	compiledCount     atomic.Int32
+	requiresLSE       atomic.Bool
+	usedARM64Features atomic.Uint32
 
 	// Mutex-guarded compilation, reachability, and batch-analysis state.
 	mu                  sync.Mutex
@@ -119,6 +120,12 @@ func releaseLazyScratchArena(a *coreruntime.ScratchArena) {
 // NewLazyCompiler initializes a lazy ARM64 compiler for a validated module.
 // Zero machine code is emitted and zero RX pages are faulted.
 func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.ValidatedModuleAnalysis) (*LazyCompiler, error) {
+	if !opts.ARM64FeaturesSet {
+		opts.ARM64Features = shared.ARM64HostFeatures()
+	}
+	if opts.ARM64Features&^shared.ARM64KnownFeatures != 0 {
+		return nil, fmt.Errorf("arm64: unknown CPU feature mask %#x", opts.ARM64Features)
+	}
 	if opts.SyncHostSlots == 0 {
 		opts.SyncHostSlots = coreruntime.MaxHostArity
 	}
@@ -808,6 +815,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			needAdapter = lc.hostAdapters[fIdx] || lc.tableTargetsQueued || moduleHasTailCall
 		}
 		sc.lazyCompile = true
+		sc.arm64Features = lc.opts.ARM64Features
 		fnCode, rl, internalOff, err := compileFunc(
 			lc.m, lc.opts.Codegen.Module.GCTypeLayouts, fIdx,
 			needAdapter,
@@ -831,6 +839,16 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		}
 		if sc.fnState.requiresLSE {
 			lc.requiresLSE.Store(true)
+			sc.fnState.usedARM64Features |= shared.ARM64LSE
+		}
+		if sc.fnState.usedARM64Features != 0 {
+			for {
+				old := lc.usedARM64Features.Load()
+				if old&uint32(sc.fnState.usedARM64Features) == uint32(sc.fnState.usedARM64Features) ||
+					lc.usedARM64Features.CompareAndSwap(old, old|uint32(sc.fnState.usedARM64Features)) {
+					break
+				}
+			}
 		}
 		if sc.directPrepared {
 			lc.directPrepared = markDirectPrepared(lc.directPrepared, n, fIdx)

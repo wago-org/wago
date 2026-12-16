@@ -26,6 +26,7 @@ type (
 	AuthorityScope                  = impl.AuthorityScope
 	Bits                            = impl.Bits
 	BoundsCheckMode                 = impl.BoundsCheckMode
+	CPUFeatureInfo                  = impl.CPUFeatureInfo
 	Caller                          = impl.Caller
 	CallerHostCallFunc              = impl.CallerHostCallFunc
 	CallerInvoker                   = impl.CallerInvoker
@@ -416,6 +417,12 @@ func AsI64(b uint64) int64 { return impl.AsI64(b) }
 func BitsFromUint32(width int32, value uint32) (Bits, error) {
 	return impl.BitsFromUint32(width, value)
 }
+
+func CPUFeatureInfoByName(name string) (CPUFeatureInfo, bool) { return impl.CPUFeatureInfoByName(name) }
+
+func CPUFeatureInfos() []CPUFeatureInfo { return impl.CPUFeatureInfos() }
+
+func CPUFeatureInfosForArch(arch string) []CPUFeatureInfo { return impl.CPUFeatureInfosForArch(arch) }
 
 func CanonicalPluginDefinition(def PluginDefinition) (PluginDefinition, error) {
 	return impl.CanonicalPluginDefinition(def)

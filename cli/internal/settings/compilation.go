@@ -10,6 +10,8 @@ package settings
 import (
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/wago-org/wago"
 	internalparallel "github.com/wago-org/wago/cli/internal/parallel"
@@ -23,6 +25,8 @@ type CompilationRequest struct {
 	Parallel               string
 	DeferredBoundsChecking *bool
 	Optimizations          map[string]bool
+	CPUBaseline            bool
+	CPUFeatures            map[string]bool
 }
 
 // CompilationSelection is the immutable, architecture-filtered result of
@@ -34,6 +38,8 @@ type CompilationSelection struct {
 	DeferredBoundsChecking bool
 	Features               map[string]bool
 	Optimizations          map[string]bool
+	CPUBaseline            bool
+	CPUFeatures            map[string]bool
 }
 
 // CompilationSettingsError distinguishes an unreadable settings source from
@@ -100,6 +106,24 @@ func ResolveCompilationFrom(config Config, configured bool, request CompilationR
 		}
 		optimizations[name] = enabled
 	}
+	supportedCPU := make(map[string]BoolSetting)
+	for _, setting := range CPUFeaturesForArch(request.Arch) {
+		supportedCPU[setting.Name()] = setting
+	}
+	cpuFeatures := make(map[string]bool, len(supportedCPU))
+	if configured && !request.CPUBaseline {
+		for name, enabled := range config.CPU {
+			if _, ok := supportedCPU[name]; ok {
+				cpuFeatures[name] = enabled
+			}
+		}
+	}
+	for name, enabled := range request.CPUFeatures {
+		if _, ok := supportedCPU[name]; !ok {
+			return CompilationSelection{}, fmt.Errorf("CPU feature family %q is unavailable on %s", name, request.Arch)
+		}
+		cpuFeatures[name] = enabled
+	}
 	// An explicit release profile replaces stored feature defaults.
 	features := map[string]bool{}
 	if configured && core == 0 {
@@ -109,7 +133,7 @@ func ResolveCompilationFrom(config Config, configured bool, request CompilationR
 	}
 	return CompilationSelection{
 		Core: core, FunctionWorkers: workers, DeferredBoundsChecking: deferred, Build: config.Build.clone(),
-		Features: features, Optimizations: optimizations,
+		Features: features, Optimizations: optimizations, CPUBaseline: request.CPUBaseline, CPUFeatures: cpuFeatures,
 	}, nil
 }
 
@@ -120,7 +144,37 @@ func (selection CompilationSelection) RuntimeConfig() *wago.RuntimeConfig {
 		WithDeferBoundsChecks(selection.DeferredBoundsChecking).
 		WithFunctionWorkers(selection.FunctionWorkers).
 		WithOptimizations(selection.Optimizations)
+	if selection.CPUBaseline {
+		config = config.WithBaselineCPUFeatures()
+	}
+	if len(selection.CPUFeatures) != 0 {
+		config = config.WithCPUFeatures(selection.CPUFeatures)
+	}
 	return config.WithCoreFeatures(selection.CoreFeatures())
+}
+
+// CPUBuildTags returns Go/TinyGo build tags matching disabled CPU feature
+// families for standalone compilation on arch.
+func (selection CompilationSelection) CPUBuildTags(arch string) []string {
+	families := CPUFeaturesForArch(arch)
+	if len(families) == 0 {
+		return nil
+	}
+	var disabled []string
+	for _, family := range families {
+		enabled := !selection.CPUBaseline
+		if explicit, ok := selection.CPUFeatures[family.Name()]; ok {
+			enabled = explicit
+		}
+		if !enabled {
+			disabled = append(disabled, "wago_no_cpu_"+strings.ReplaceAll(family.Name(), "-", "_"))
+		}
+	}
+	if len(disabled) == len(families) {
+		return []string{"wago_cpu_baseline"}
+	}
+	sort.Strings(disabled)
+	return disabled
 }
 
 // CoreFeatures resolves the selected feature settings to a self-contained mask.

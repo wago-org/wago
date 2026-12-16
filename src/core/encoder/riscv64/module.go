@@ -45,6 +45,7 @@ type CompiledModule struct {
 	DirectPrepared, DirectPreparedLight, DirectPreparedBounded []uint64
 	PreparedIsolatedTables                                     bool
 	RequiredAMD64Features                                      uint32
+	RequiredARM64Features                                      uint32
 	RequiresBMI2, RequiresAVX2, RequiresAVX512                 bool
 	RequiresBitCount                                           uint8
 }

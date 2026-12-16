@@ -2471,6 +2471,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 		a.NeonMoviB(15, 0xFF)
 		a.FmovFromGpr(31, r0, is64)
 		a.NeonPmull1Q(31, 31, 15)
+		e.f.usedARM64Features |= shared.ARM64PMULL
 		a.FmovToGpr(d, 31, is64)
 		e.commitGP(nd, d)
 
@@ -8376,7 +8377,11 @@ func tryCompileRailIR(
 	}
 	ir.peepholeUmulh()
 	ir.peepholeDeMorgan()
-	ir.peepholePrefixXor()
+	allowPMULL := shared.ARM64SupportsPMULL()
+	if sc != nil {
+		allowPMULL = sc.arm64Features.Has(shared.ARM64PMULL)
+	}
+	ir.peepholePrefixXor(allowPMULL)
 	ir.peepholeSIMDBitmask()
 	ir.elimRedundantZeroExt()
 	ir.runDCE()
@@ -8603,6 +8608,7 @@ func tryCompileRailIR(
 	}
 	if sc != nil {
 		sc.fnState.gcHelperUses |= f.gcHelperUses
+		sc.fnState.usedARM64Features |= f.usedARM64Features
 	}
 	code := make([]byte, len(f.a.B))
 	copy(code, f.a.B)

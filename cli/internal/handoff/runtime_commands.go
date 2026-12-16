@@ -29,6 +29,7 @@ func RuntimeCommands() []*command.Cmd {
 	runFlags = append(runFlags, runtimeWatchFlags()...)
 	runFlags = append(runFlags,
 		command.Flag{Name: "core", Arg: "<version>", Help: "WebAssembly core feature set: 2 | 3 (default: best supported)"},
+		command.Flag{Name: "cpu-baseline", Bool: true, Help: "use only baseline CPU features (SSE2 on amd64; ARMv8.0+NEON on arm64)"},
 		command.Flag{Name: "native-stack", Arg: "<size>", Help: "native execution stack capacity in bytes or KiB, MiB, GiB"},
 		command.Flag{Name: "gc-heap", Arg: "<size>", Help: "throughput GC heap capacity in bytes or KiB, MiB, GiB"},
 		command.Flag{Name: "gc-nursery", Arg: "<size>", Help: "throughput GC nursery capacity in bytes or KiB, MiB, GiB"},
@@ -61,6 +62,13 @@ func runtimeCompilationKnobs() []command.Flag {
 		deferred = configured.Runtime.DeferredBoundsChecking
 	}
 	flags := pairedRuntimeFlag("deferred-bounds-checking", deferred, "skip provably redundant explicit bounds checks")
+	for _, family := range settings.CPUFeaturesForArch(runtime.GOARCH) {
+		on := family.Default
+		if hasConfig {
+			on = family.Value(configured)
+		}
+		flags = append(flags, pairedRuntimeFlag("cpu-"+family.Name(), on, family.Description)...)
+	}
 	for _, knob := range settings.OptimizationsForArch(runtime.GOARCH) {
 		on := knob.Default
 		if hasConfig {

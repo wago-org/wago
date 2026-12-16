@@ -36,6 +36,8 @@ func Interactive(config, reset settings.Config, scope string, startExperimental 
 		switch selected {
 		case "features":
 			update = chooseBooleans("WebAssembly features", settings.Features(), &config)
+		case "cpu":
+			update = chooseCPUFeatures(&config)
 		case "runtime":
 			update, err = chooseRuntime(&config)
 		case "optimizations":
@@ -94,6 +96,15 @@ func Print(w io.Writer, config settings.Config, includeExperimental bool, scope,
 		}
 	}
 	fmt.Fprintln(w)
+	fmt.Fprintln(w, ui.Bold("CPU features"))
+	for _, setting := range settings.CPUFeatures() {
+		value := onOff(setting.Value(config))
+		if !setting.Supported {
+			value += " (unsupported by host CPU)"
+		}
+		printSetting(w, setting.Name(), value, setting.Key, overridden)
+	}
+	fmt.Fprintln(w)
 	fmt.Fprintln(w, ui.Bold("Compiler optimizations"))
 	for _, setting := range settings.StableOptimizations() {
 		printSetting(w, setting.Name(), onOff(setting.Value(config)), setting.Key, overridden)
@@ -139,6 +150,7 @@ func rootItems(config settings.Config, scope string) []tui.Item {
 	}
 	return []tui.Item{
 		{Label: "WebAssembly features", Meta: fmt.Sprintf("%d enabled", enabledCount(config.Features)), Value: "features", Description: "accepted module features"},
+		{Label: "CPU features", Meta: fmt.Sprintf("%d enabled", enabledSettings(config, settings.CPUFeatures())), Value: "cpu", Description: "optional ISA families (enabled only if supported)"},
 		{Label: "Runtime defaults", Meta: parallelLabel(config.Runtime.Parallel), Value: "runtime", Description: "parallelism and bounds checks"},
 		{Label: "Optimizations", Meta: fmt.Sprintf("%d enabled", enabledSettings(config, settings.StableOptimizations())), Value: "optimizations", Description: "stable compiler defaults"},
 		{Label: "Experimental preview", Meta: fmt.Sprintf("%d available", availableExperimental()), Value: "experimental", Description: "opt-in and planned features"},
@@ -152,6 +164,31 @@ func chooseBooleans(title string, catalog []settings.BoolSetting, config *settin
 		items = append(items, tui.SelectItem{Label: setting.Label, Description: setting.Description, On: setting.Value(*config)})
 	}
 	selector := &tui.MultiSelect{Title: title, Items: items, Prompt: "↑/↓ move · space toggle · a all · enter/→ save · ←/esc back"}
+	submitted, cancelled := tui.Run(selector)
+	if !submitted || cancelled {
+		return false
+	}
+	changed := false
+	for index, setting := range catalog {
+		if setting.Value(*config) != selector.Items[index].On {
+			setting.SetValue(config, selector.Items[index].On)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func chooseCPUFeatures(config *settings.Config) bool {
+	catalog := settings.CPUFeatures()
+	items := make([]tui.SelectItem, 0, len(catalog))
+	for _, setting := range catalog {
+		description := setting.Description
+		if !setting.Supported {
+			description += " · unsupported by host CPU"
+		}
+		items = append(items, tui.SelectItem{Label: setting.Label, Description: description, On: setting.Value(*config)})
+	}
+	selector := &tui.MultiSelect{Title: "CPU features", Items: items, Prompt: "↑/↓ move · space toggle · a all · enter/→ save · ←/esc back"}
 	submitted, cancelled := tui.Run(selector)
 	if !submitted || cancelled {
 		return false

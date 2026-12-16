@@ -117,6 +117,7 @@ func (f *fn) atomicCmpxchg(d railshared.Atomic) error {
 		}
 		f.a.CasAL(old, replacement, addr, int(d.Size))
 		f.requiresLSE = true
+		f.usedARM64Features |= railshared.ARM64LSE
 	} else {
 		status := f.allocReg(maskOf(addr, replacement, expected, compare, old))
 		loop := f.a.Len()

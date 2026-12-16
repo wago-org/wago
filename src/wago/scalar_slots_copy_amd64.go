@@ -18,7 +18,7 @@ var narrowScalarAVX2Supported = detectNarrowScalarAVX2()
 
 func detectNarrowScalarAVX2() bool {
 	features, ok := cachedAMD64CPUFeatures()
-	return ok && features.Has(shared.AMD64AVX|shared.AMD64AVX2)
+	return ok && selectedAMD64CompileFeatures(features).Has(shared.AMD64AVX|shared.AMD64AVX2)
 }
 
 func copyNarrowScalarSlots(dst, src []uint64, n int) {

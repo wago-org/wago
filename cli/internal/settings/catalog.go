@@ -29,6 +29,7 @@ type BoolSetting struct {
 	Default      bool   `json:"default"`
 	Experimental bool   `json:"experimental"`
 	Available    bool   `json:"available"`
+	Supported    bool   `json:"supported,omitempty"`
 	kind         boolSettingKind
 	name         string
 }
@@ -38,6 +39,7 @@ type boolSettingKind uint8
 const (
 	featureSettingKind boolSettingKind = iota + 1
 	optimizationSettingKind
+	cpuSettingKind
 )
 
 // Name returns the setting name without its canonical section prefix.
@@ -45,19 +47,38 @@ func (setting BoolSetting) Name() string { return setting.name }
 
 // Value reads this setting from config without exposing its storage section.
 func (setting BoolSetting) Value(config Config) bool {
-	if setting.kind == featureSettingKind {
+	switch setting.kind {
+	case featureSettingKind:
 		return config.Features[setting.name]
+	case cpuSettingKind:
+		if value, ok := config.CPU[setting.name]; ok {
+			return value
+		}
+		return setting.Default
+	default:
+		return config.Optimizations[setting.name]
 	}
-	return config.Optimizations[setting.name]
 }
 
 // SetValue writes this setting to config without exposing its storage section.
 func (setting BoolSetting) SetValue(config *Config, enabled bool) {
-	if setting.kind == featureSettingKind {
+	switch setting.kind {
+	case featureSettingKind:
+		if config.Features == nil {
+			config.Features = map[string]bool{}
+		}
 		config.Features[setting.name] = enabled
-		return
+	case cpuSettingKind:
+		if config.CPU == nil {
+			config.CPU = map[string]bool{}
+		}
+		config.CPU[setting.name] = enabled
+	default:
+		if config.Optimizations == nil {
+			config.Optimizations = map[string]bool{}
+		}
+		config.Optimizations[setting.name] = enabled
 	}
-	config.Optimizations[setting.name] = enabled
 }
 
 func Features() []BoolSetting {
@@ -94,6 +115,27 @@ func OptimizationCatalog() []BoolSetting {
 	return result
 }
 
+func CPUFeatures() []BoolSetting { return CPUFeaturesForArch(runtime.GOARCH) }
+
+func CPUFeaturesForArch(arch string) []BoolSetting {
+	infos := wago.CPUFeatureInfosForArch(arch)
+	result := make([]BoolSetting, len(infos))
+	for index, info := range infos {
+		result[index] = cpuFeatureSetting(info)
+	}
+	return result
+}
+
+// CPUFeatureCatalog returns every registered CPU feature family once.
+func CPUFeatureCatalog() []BoolSetting {
+	infos := wago.CPUFeatureInfos()
+	result := make([]BoolSetting, len(infos))
+	for index, info := range infos {
+		result[index] = cpuFeatureSetting(info)
+	}
+	return result
+}
+
 func Experimental() []BoolSetting {
 	var result []BoolSetting
 	for _, feature := range wago.FeatureInfos() {
@@ -121,6 +163,7 @@ func StableOptimizations() []BoolSetting {
 
 func AllBoolean() []BoolSetting {
 	items := append(allFeatures(), Optimizations()...)
+	items = append(items, CPUFeatures()...)
 	sort.Slice(items, func(i, j int) bool { return items[i].Key < items[j].Key })
 	return items
 }
@@ -164,7 +207,8 @@ func allKnownBoolean() []BoolSetting {
 }
 
 var knownBoolean = sync.OnceValue(func() []BoolSetting {
-	return append(allFeatures(), OptimizationCatalog()...)
+	items := append(allFeatures(), OptimizationCatalog()...)
+	return append(items, CPUFeatureCatalog()...)
 })
 
 type settingIndex struct {
@@ -181,7 +225,11 @@ var knownIndex = sync.OnceValue(func() settingIndex {
 		if _, seen := index.byKey[setting.Key]; !seen {
 			index.byKey[setting.Key] = position
 		}
-		for _, short := range []string{strings.TrimPrefix(setting.Key, "features."), strings.TrimPrefix(setting.Key, "optimizations.")} {
+		for _, short := range []string{
+			strings.TrimPrefix(setting.Key, "features."),
+			strings.TrimPrefix(setting.Key, "optimizations."),
+			strings.TrimPrefix(setting.Key, "cpu."),
+		} {
 			if short == setting.Key {
 				continue
 			}
@@ -211,12 +259,24 @@ func optimizationSetting(info wago.OptKnobInfo) BoolSetting {
 	}
 }
 
+func cpuFeatureSetting(info wago.CPUFeatureInfo) BoolSetting {
+	return BoolSetting{
+		Key: "cpu." + info.Name, Label: info.Label, Description: info.Description,
+		Default: info.Default, Available: true, Supported: info.Supported,
+		kind: cpuSettingKind, name: info.Name,
+	}
+}
+
 func validateValues(kind boolSettingKind, values map[string]bool) error {
 	prefix := "features."
 	label := "feature"
-	if kind == optimizationSettingKind {
+	switch kind {
+	case optimizationSettingKind:
 		prefix = "optimizations."
 		label = "optimization"
+	case cpuSettingKind:
+		prefix = "cpu."
+		label = "CPU feature"
 	}
 	seen := make(map[string]string, len(values))
 	for name, enabled := range values {
@@ -254,13 +314,20 @@ func ValidateOptimizationValues(values map[string]bool) error {
 	return validateValues(optimizationSettingKind, values)
 }
 
+func ValidateCPUFeatureValues(values map[string]bool) error {
+	return validateValues(cpuSettingKind, values)
+}
+
 // SchemaNames returns registered setting names grouped by manifest section.
 func SchemaNames() map[string][]string {
-	result := map[string][]string{"features": {}, "optimizations": {}}
+	result := map[string][]string{"features": {}, "optimizations": {}, "cpu": {}}
 	for _, setting := range allKnownBoolean() {
 		section := "optimizations"
-		if setting.kind == featureSettingKind {
+		switch setting.kind {
+		case featureSettingKind:
 			section = "features"
+		case cpuSettingKind:
+			section = "cpu"
 		}
 		result[section] = append(result[section], setting.name)
 	}

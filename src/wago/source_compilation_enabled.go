@@ -585,6 +585,9 @@ func compileWithValidatedModuleInner(
 	}
 	compileOptions := railshotCompileOptions{BitCountFeatures: bitCountHostFeaturesSupported(), Workers: workers, DeferCodeMapping: true, Optimizations: cfg.optimizations, OptimizationSnapshot: cfg.optimizationSnapshot, OptimizationDeltas: cfg.optimizationDeltas, ElideBoundsChecks: elide, NoBoundsFacts: cfg.noDeferBounds, ImportBindings: dynamicBindings, SyncHostCalls: atomicWaitHelpers || ownedExceptionReferences || foreignFunctionSubtypeHelpers, SyncHostSlots: syncHostSlots, GCTypeSubtypingRefTest: gcFunctionRefTest, GCStructHelpers: gcStructHelpers, GCArrayHelpers: gcArrayHelpers, GCV6ABI: v6FastGC, GCFrameRoots: gcFrameRoots, Interruptible: !wruntime.HostInterruptSupported(), MemoryPressureAt: pressureAt, MemoryPressure: pressure, CustomInstructions: customInstructions, Codegen: codegen.Options{Module: codegen.ModuleInfo{GCTypeDescs: gcMetadata.Descs, GCTypeLayouts: gcMetadata.Layouts}}, Stats: gcCodeStats, SourceMaps: codeProfileEnabled && cfg.codeProfile.IncludeSources(), UnwindMaps: codeProfileEnabled && cfg.codeProfile.IncludeUnwind(), Profile: codeProfileEnabled && cfg.codeProfile != nil}
 	setCapturedOptimizationSelection(&compileOptions, cfg)
+	if err := railshotConfigureCPUFeatures(cfg, &compileOptions); err != nil {
+		return nil, wrapContextError("compile", err)
+	}
 	compileOptions.Codegen.Module.GCBodyViews = gcBodyViews
 	railshotConfigureResourceLimits(cfg, &compileOptions)
 	railshotConfigureI31Core(exactI31CoreSource, &compileOptions)
@@ -797,6 +800,7 @@ func compileWithValidatedModuleInner(
 	c.requiresNotifyPending = cm.AtomicHelperUses&shared.AtomicHelperUsesNotifyPending != 0
 	c.requiresARM64LSE = cm.RequiresARM64LSE
 	c.requiredAMD64Features = shared.AMD64Features(cm.RequiredAMD64Features)
+	c.requiredARM64Features = shared.ARM64Features(cm.RequiredARM64Features)
 	c.syncHostSlots = uint16(syncHostSlots)
 	c.hasGCCodeTelemetry = compilerTelemetryEnabled && cfg.gcCodeTelemetry
 	c.core1SegmentPreflight = !features.BulkMemory

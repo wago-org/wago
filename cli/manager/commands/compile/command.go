@@ -17,7 +17,10 @@ import (
 	"github.com/wago-org/wago/cli/internal/ui"
 )
 
-const deferredBoundsCheckingFlag = "deferred-bounds-checking"
+const (
+	deferredBoundsCheckingFlag = "deferred-bounds-checking"
+	cpuBaselineFlag            = "cpu-baseline"
+)
 
 type Options struct {
 	Input, Output, Target, Invoke string
@@ -25,6 +28,8 @@ type Options struct {
 	Parallel                      string
 	DeferredBoundsChecking        *bool
 	Optimizations                 map[string]bool
+	CPUBaseline                   bool
+	CPUFeatures                   map[string]bool
 	Global, Local, Bare           bool
 	Verbose, TinyGo               bool
 }
@@ -40,6 +45,7 @@ func Command(environment Environment) *command.Cmd {
 		{Name: "target", Arg: "<os/arch>", Help: "native target platform (default: current platform)"},
 		{Name: "invoke", Short: "e", Arg: "<name>", Help: "exported function to call"},
 		{Name: "core", Arg: "<version>", Help: "WebAssembly core feature set: 2 | 3 (default: best supported)"},
+		{Name: cpuBaselineFlag, Bool: true, Help: "use only baseline CPU features (SSE2 on amd64; ARMv8.0+NEON on arm64)"},
 		internalparallel.Flag(),
 		{Name: "global", Short: "g", Bool: true, Help: "include shared user-wide plugins"},
 		{Name: "local", Bool: true, Help: "include this project's plugins"},
@@ -66,10 +72,11 @@ func Command(environment Environment) *command.Cmd {
 			if len(context.Args) != 1 {
 				ui.Usage("compile: need exactly one <file>")
 			}
-			deferred, optimizations := compileKnobOverrides(context)
+			deferred, optimizations, cpuFeatures := compileKnobOverrides(context)
 			environment.Compile(Options{
 				Input: context.Args[0], Output: context.Str("output"), Target: context.Str("target"), Invoke: context.Str("invoke"),
 				Core: context.Str("core"), Parallel: context.Str("parallel"), DeferredBoundsChecking: deferred, Optimizations: optimizations,
+				CPUBaseline: context.Bool(cpuBaselineFlag), CPUFeatures: cpuFeatures,
 				Global: context.Bool("global"), Local: context.Bool("local"), Bare: context.Bool("bare"),
 				Verbose: context.Bool("verbose"), TinyGo: context.Bool("tinygo"),
 			})
@@ -92,6 +99,13 @@ func compileKnobFlags() []command.Flag {
 		}
 		flags = append(flags, pairedFlag(name, on, knob.Description)...)
 	}
+	for _, family := range settings.CPUFeatureCatalog() {
+		on := family.Default
+		if hasConfig {
+			on = family.Value(configured)
+		}
+		flags = append(flags, pairedFlag("cpu-"+family.Name(), on, family.Description)...)
+	}
 	return flags
 }
 
@@ -106,7 +120,7 @@ func pairedFlag(name string, on bool, description string) []command.Flag {
 	}
 }
 
-func compileKnobOverrides(context *command.Ctx) (*bool, map[string]bool) {
+func compileKnobOverrides(context *command.Ctx) (*bool, map[string]bool, map[string]bool) {
 	var deferred *bool
 	if value, set := pairedOverride(context, deferredBoundsCheckingFlag); set {
 		deferred = &value
@@ -118,7 +132,17 @@ func compileKnobOverrides(context *command.Ctx) (*bool, map[string]bool) {
 			overrides[name] = value
 		}
 	}
-	return deferred, overrides
+	var cpuOverrides map[string]bool
+	for _, family := range settings.CPUFeatureCatalog() {
+		name := family.Name()
+		if value, set := pairedOverride(context, "cpu-"+name); set {
+			if cpuOverrides == nil {
+				cpuOverrides = map[string]bool{}
+			}
+			cpuOverrides[name] = value
+		}
+	}
+	return deferred, overrides, cpuOverrides
 }
 
 func pairedOverride(context *command.Ctx, name string) (bool, bool) {

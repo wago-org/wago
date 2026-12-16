@@ -11,6 +11,7 @@ package wago
 
 import (
 	railshot "github.com/wago-org/wago/src/core/compiler/backend/railshot/arm64"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -21,6 +22,10 @@ type compiledLazyState struct {
 }
 
 func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis) (*compiledLazyState, error) {
+	if !opts.ARM64FeaturesSet {
+		opts.ARM64FeaturesSet = true
+		opts.ARM64Features = selectedARM64CompileFeatures(shared.ARM64HostFeatures())
+	}
 	lc, err := railshot.NewLazyCompiler(m, opts, analysis)
 	if err != nil {
 		return nil, err

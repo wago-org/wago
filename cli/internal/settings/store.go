@@ -32,6 +32,7 @@ type Config struct {
 	Version       int             `json:"version"`
 	Features      map[string]bool `json:"features"`
 	Optimizations map[string]bool `json:"optimizations"`
+	CPU           map[string]bool `json:"cpu,omitempty"`
 	Runtime       RuntimeDefaults `json:"runtime"`
 	Build         *BuildProfile   `json:"build,omitempty"`
 }
@@ -46,6 +47,7 @@ type storedConfig struct {
 	Version       int             `json:"version"`
 	Features      map[string]bool `json:"features"`
 	Optimizations map[string]bool `json:"optimizations"`
+	CPU           map[string]bool `json:"cpu"`
 	Runtime       struct {
 		Parallel               string `json:"parallel"`
 		DeferredBoundsChecking *bool  `json:"deferredBoundsChecking"`
@@ -54,13 +56,16 @@ type storedConfig struct {
 
 func Default() Config {
 	config := Config{
-		Version: Version, Features: map[string]bool{}, Optimizations: map[string]bool{},
+		Version: Version, Features: map[string]bool{}, Optimizations: map[string]bool{}, CPU: map[string]bool{},
 		Runtime: RuntimeDefaults{Parallel: "1", DeferredBoundsChecking: true},
 	}
 	for _, setting := range Features() {
 		setting.SetValue(&config, setting.Default)
 	}
 	for _, setting := range Optimizations() {
+		setting.SetValue(&config, setting.Default)
+	}
+	for _, setting := range CPUFeatures() {
 		setting.SetValue(&config, setting.Default)
 	}
 	return config
@@ -152,6 +157,17 @@ func LoadFile(path string) (Config, error) {
 			setting.SetValue(&config, value)
 		}
 	}
+	cpuNames := make(map[string]string, len(stored.CPU))
+	for name, value := range stored.CPU {
+		setting, ok := Lookup("cpu." + name)
+		if !ok || setting.kind != cpuSettingKind {
+			return Config{}, fmt.Errorf("unknown CPU feature setting %q for %s", name, filepath.Base(path))
+		}
+		if err := recordCanonicalSetting(cpuNames, setting.Key, name, "CPU feature"); err != nil {
+			return Config{}, err
+		}
+		setting.SetValue(&config, value)
+	}
 	if stored.Runtime.Parallel != "" {
 		if err := ValidateParallel(stored.Runtime.Parallel); err != nil {
 			return Config{}, err
@@ -205,6 +221,9 @@ func Validate(config Config) error {
 		return err
 	}
 	if err := ValidateOptimizationValues(config.Optimizations); err != nil {
+		return err
+	}
+	if err := ValidateCPUFeatureValues(config.CPU); err != nil {
 		return err
 	}
 	return nil

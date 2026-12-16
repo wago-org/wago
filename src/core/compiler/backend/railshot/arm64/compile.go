@@ -188,6 +188,7 @@ type fn struct {
 	cacheNativeImportTarget bool
 	nativeImportRouter      int
 	requiresLSE             bool // selected optional instructions in this function
+	usedARM64Features       shared.ARM64Features
 	scalarSummary           shared.ScalarSummary
 	dotLoop                 *dotLoopState
 	byteReduceLoop          *byteReduceState
@@ -718,6 +719,7 @@ type scratch struct {
 	taskDirectCalls   bool // the local call graph stays in native code
 	v6GCABI           bool
 	lazyCompile       bool
+	arm64Features     shared.ARM64Features
 	v6FuncNoGC        []bool
 	v6FuncReadOnly    []bool
 	calleeSavedGP     regMask
@@ -995,20 +997,21 @@ type workerState struct {
 // identify its owned bytes after the worker pool joins. relocStart/relocEnd name
 // the function's records in its worker's append-only relocation arena.
 type funcResult struct {
-	worker           uint32
-	start            uint32
-	end              uint32
-	relocStart       uint32
-	relocEnd         uint32
-	bodyBytes        uint32
-	internalOff      uint32
-	adapterOff       uint32 // shared-adapter call or adapter-tail return offset
-	adapterEnd       uint32
-	trapBody         sharedTrapBodyInfo
-	requiresLSE      bool
-	layoutFlags      uint8
-	extraLayout      uint8
-	gcReducedBounded bool
+	worker            uint32
+	start             uint32
+	end               uint32
+	relocStart        uint32
+	relocEnd          uint32
+	bodyBytes         uint32
+	internalOff       uint32
+	adapterOff        uint32 // shared-adapter call or adapter-tail return offset
+	adapterEnd        uint32
+	trapBody          sharedTrapBodyInfo
+	requiresLSE       bool
+	usedARM64Features shared.ARM64Features
+	layoutFlags       uint8
+	extraLayout       uint8
+	gcReducedBounded  bool
 }
 
 func compactFuncResultRange(start, size int) (uint32, uint32, bool) {
@@ -1107,6 +1110,11 @@ type CompileOptions struct {
 	// Profile records finalized code regions without changing emitted bytes. Requires Stats.
 	Profile          bool
 	BitCountFeatures uint8 // unused on arm64; keeps the public compile contract uniform
+	// ARM64Features selects optional ISA extensions at compile time. An explicit
+	// zero mask selects baseline ARMv8.0 + NEON. ARM64FeaturesSet preserves host
+	// auto-detection when direct callers omit the field.
+	ARM64Features    shared.ARM64Features
+	ARM64FeaturesSet bool
 	// Optimizations is the complete selection for this compilation. nil uses the
 	// backend's environment-derived process defaults.
 	Optimizations map[string]bool
@@ -1301,6 +1309,7 @@ func parallelOperandLimits(workers int, mapped bool) (int, uint64, bool) {
 func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap int, entry, internalEntry []int, allHints []funcHints, hintSidecar funcHintSidecar, immutableTable immutableTableHint, modGlobals []moduleGlobalPin, hostAdapters []bool, inlineTargets inlineTargetTable, moduleTypes moduleTypeCache, policy CodegenPolicy, ms *ModuleStats, guardMode, boundsFacts bool, importedFuncs int, mappedOperands bool) (*a64.CompiledModule, error) {
 	workers, nodeLimit, mappedOperands := parallelOperandLimits(workers, mappedOperands)
 	requiresLSE := false
+	var usedARM64Features shared.ARM64Features
 	n := len(m.Code)
 	if diagnosticsEnabled && ms != nil {
 		for i := range m.Code {
@@ -1356,6 +1365,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.classifier = classifier
 		states[i].scratch.taskDirectCalls = taskDirectCalls
 		states[i].scratch.v6GCABI = v6GCABI
+		states[i].scratch.arm64Features = opts.ARM64Features
 		states[i].scratch.v6FuncNoGC = v6FuncNoGC
 		states[i].scratch.v6FuncReadOnly = v6FuncReadOnly
 		states[i].scratch.calleeSavedGP = calleeSavedGP
@@ -1485,7 +1495,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 				}
 				ws.gcDeadBatchLayouts[i] = layout
 			}
-			result := funcResult{gcReducedBounded: ws.scratch.fnState.gcReducedBounded, requiresLSE: ws.scratch.fnState.requiresLSE, worker: uint32(workerID), start: compactStart, end: compactEnd, relocStart: compactRelocStart, relocEnd: compactRelocEnd, bodyBytes: bodyBytes, layoutFlags: layoutFlags, internalOff: compactInternalOff, extraLayout: functionExtraLayout(allHints[i], policy)}
+			result := funcResult{gcReducedBounded: ws.scratch.fnState.gcReducedBounded, requiresLSE: ws.scratch.fnState.requiresLSE, usedARM64Features: ws.scratch.fnState.usedARM64Features, worker: uint32(workerID), start: compactStart, end: compactEnd, relocStart: compactRelocStart, relocEnd: compactRelocEnd, bodyBytes: bodyBytes, layoutFlags: layoutFlags, internalOff: compactInternalOff, extraLayout: functionExtraLayout(allHints[i], policy)}
 			if policy.CompactNative {
 				if policy.EnabledOption(optSharedAdapters) {
 					info := ws.scratch.fnState.sharedAdapterInfo()
@@ -1602,6 +1612,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	for i := range results {
 		r := &results[i]
 		requiresLSE = requiresLSE || r.requiresLSE
+		usedARM64Features |= r.usedARM64Features
 		if r.layoutFlags&layoutOmitted != 0 {
 			continue
 		}
@@ -1693,7 +1704,10 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	if diagnosticsEnabled && explainEnabled && ms != nil {
 		fmt.Fprint(os.Stderr, ms.String())
 	}
-	return &a64.CompiledModule{GCHelperUses: gcHelperUses, AtomicHelperUses: atomicHelperUses, GCDeadInductionLayouts: gcDeadBatchLayouts, GCI31Inductions: gcI31Inductions, RequiresARM64LSE: requiresLSE, Code: code, Entry: entry, InternalEntry: internalEntry, DirectPrepared: directPrepared, DirectPreparedLight: directPreparedLight, DirectPreparedBounded: directPreparedBounded, PreparedIsolatedTables: immutableTable.local}, nil
+	if requiresLSE {
+		usedARM64Features |= shared.ARM64LSE
+	}
+	return &a64.CompiledModule{GCHelperUses: gcHelperUses, AtomicHelperUses: atomicHelperUses, GCDeadInductionLayouts: gcDeadBatchLayouts, GCI31Inductions: gcI31Inductions, RequiredARM64Features: uint32(usedARM64Features), RequiresARM64LSE: requiresLSE, Code: code, Entry: entry, InternalEntry: internalEntry, DirectPrepared: directPrepared, DirectPreparedLight: directPreparedLight, DirectPreparedBounded: directPreparedBounded, PreparedIsolatedTables: immutableTable.local}, nil
 }
 
 func patchCallRelocs(code []byte, entry, internalEntry []int, relocs *callRelocTable, diagnostics ...*ModuleStats) error {
