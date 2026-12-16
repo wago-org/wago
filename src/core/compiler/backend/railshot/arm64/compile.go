@@ -713,23 +713,23 @@ const (
 // the next function runs — so reset-and-reuse replaces per-function allocation.
 // Compile is sequential, so a single scratch is shared safely.
 type scratch struct {
-	mappedOperands     bool
-	nativeImportFast   bool // isolated guarded variant compilation only
-	taskDirectCalls    bool // the local call graph stays in native code
-	v6GCABI            bool
-	lazyCompile        bool
-	v6FuncNoGC         []bool
-	v6FuncReadOnly     []bool
-	calleeSavedGP      regMask
-	calleeSavedFP      regMask
-	calleeClobbers     []calleeClobberSummary
-	privateGlobalOwner []int32
-	codeTailDataBytes  int // trailing non-instruction data (jump tables + literal pool) excluded from clobber scan
-	forceLargeFrame    bool
-	attemptStage       compileAttemptStage
-	nodeRetainedLimit  uint32 // zero uses the serial worker limit
-	scalar             shared.ScalarState
+	mappedOperands    bool
+	nativeImportFast  bool // isolated guarded variant compilation only
+	taskDirectCalls   bool // the local call graph stays in native code
+	v6GCABI           bool
+	lazyCompile       bool
+	v6FuncNoGC        []bool
+	v6FuncReadOnly    []bool
+	calleeSavedGP     regMask
+	calleeSavedFP     regMask
+	calleeClobbers    []calleeClobberSummary
+	codeTailDataBytes int // trailing non-instruction data (jump tables + literal pool) excluded from clobber scan
+	forceLargeFrame   bool
+	attemptStage      compileAttemptStage
+	nodeRetainedLimit uint32 // zero uses the serial worker limit
+	scalar            shared.ScalarState
 
+	privateGlobalOwner    []int32
 	stack                 *stack      // the valent-block operand stack
 	stackCap              int         // deferred initial reservation for function-level fallback
 	controlCap            int         // target control frames, reserved with the first fallback

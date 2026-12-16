@@ -145,55 +145,55 @@ type irJumpTable struct {
 }
 
 type irEmitter struct {
-	f                   *fn
-	ir                  *irFunc
-	wrapperABI          bool
-	wrapperResPtrOff    int32
-	wrapperArgBase      int32
-	wrapperResOff       int32
-	spillBase           int32
-	callSaveBase        int32
-	coldSaveBase        int32
-	frameSize           int32
-	useCount            []uint16
-	fused               []bool
-	flagsOnly           []bool
-	skipped             []bool
-	branchPatches       []irBranchPatch
-	coldStubs           []irColdEdgeStub
-	truncStubs          []irTruncStub
-	refBarrierStubs     []irRefBarrierStub
-	structAllocStubs    []irStructAllocStub
-	arrayAllocStubs     []irArrayAllocStub
-	x16DecodeVal        uint16 // ValueID whose Decode(val) is currently cached in X16 (railIRNoVal if none)
-	jumpTables          []irJumpTable
-	tablePatches        []irTablePatch
-	modGlobalReg        map[uint32]Reg
-	x16BaseVal          uint16 // ValueID whose X26+UXTW(val)+x16BasePage is currently cached in X16
-	x16BaseReg          Reg    // physical reg holding x16BaseVal
-	x16BasePage         uint32 // 4 KiB-aligned page offset added to X16 (0 if none)
-	x16HostBaseVal      uint16 // ValueID of spilled/remat irHostBase/irHostConstBase cached in X16
-	x16PageValid        bool   // X16 holds X26 + x16Page (4 KiB aligned)
-	x16Page             uint64
-	x16GlobalValid      bool // X16 holds &globals[x16GlobalIdx]
-	x16GlobalIdx        uint32
-	x16GlobalsBaseValid bool // X16 holds GlobalsPtr ([x26, #-GlobalsPtrOffset])
-	scalarLoopHdr       uint16
-	scalarLoopBody      uint16
-	scalarLoopOff       int
-	scratchGPVal        [2]uint16
-	scratchFPVal        [2]uint16
-	flagsValid          bool
-	flagsIs64           bool
-	flagsIsImm          bool
-	flagsLHS            Reg
-	flagsRHS            Reg
-	flagsImm            uint32
-	flagsBoolValid      bool
-	flagsBoolNode       uint16
-	flagsBoolCond       a64.Cond
-	lastFallthroughBlk  uint16
-	curEmitNode         uint16
+	f                  *fn
+	ir                 *irFunc
+	wrapperABI         bool
+	wrapperResPtrOff   int32
+	wrapperArgBase     int32
+	wrapperResOff      int32
+	spillBase          int32
+	callSaveBase       int32
+	coldSaveBase       int32
+	frameSize          int32
+	useCount           []uint16
+	fused              []bool
+	flagsOnly          []bool
+	skipped            []bool
+	branchPatches      []irBranchPatch
+	coldStubs          []irColdEdgeStub
+	truncStubs         []irTruncStub
+	refBarrierStubs    []irRefBarrierStub
+	structAllocStubs   []irStructAllocStub
+	arrayAllocStubs    []irArrayAllocStub
+	x16DecodeVal       uint16 // ValueID whose Decode(val) is currently cached in X16 (railIRNoVal if none)
+	jumpTables         []irJumpTable
+	tablePatches       []irTablePatch
+	modGlobalReg       map[uint32]Reg
+	x16BaseVal         uint16 // ValueID whose X26+UXTW(val)+x16BasePage is currently cached in X16
+	x16BaseReg         Reg    // physical reg holding x16BaseVal
+	x16BasePage        uint32 // 4 KiB-aligned page offset added to X16 (0 if none)
+	x16HostBaseVal     uint16 // ValueID of spilled/remat irHostBase/irHostConstBase cached in X16
+	x16PageValid       bool   // X16 holds X26 + x16Page (4 KiB aligned)
+	x16Page            uint64
+	x16GlobalValid     bool // X16 holds &globals[x16GlobalIdx]
+	x16GlobalIdx       uint32
+	x16GlobalsValid    bool // X16 holds GlobalsPtr ([x26, #-GlobalsPtrOffset])
+	scalarLoopHdr      uint16
+	scalarLoopBody     uint16
+	scalarLoopOff      int
+	scratchGPVal       [2]uint16
+	scratchFPVal       [2]uint16
+	flagsValid         bool
+	flagsIs64          bool
+	flagsIsImm         bool
+	flagsLHS           Reg
+	flagsRHS           Reg
+	flagsImm           uint32
+	flagsBoolValid     bool
+	flagsBoolNode      uint16
+	flagsBoolCond      a64.Cond
+	lastFallthroughBlk uint16
+	curEmitNode        uint16
 }
 
 func (e *irEmitter) clobberFlags() {
@@ -287,7 +287,7 @@ func (e *irEmitter) clobberX16() {
 	e.x16HostBaseVal = railIRNoVal
 	e.x16PageValid = false
 	e.x16GlobalValid = false
-	e.x16GlobalsBaseValid = false
+	e.x16GlobalsValid = false
 	e.x16DecodeVal = railIRNoVal
 }
 
@@ -3398,10 +3398,10 @@ func (e *irEmitter) emitNode(nid uint16) {
 			return
 		}
 		if directOff, ok := irLocalGlobalCellOffset(e.f.m, nd.imm32); ok {
-			if !e.x16GlobalsBaseValid {
+			if !e.x16GlobalsValid {
 				e.clobberX16()
 				e.f.ld64(X16, linMemReg, -int32(abi.GlobalsPtrOffset))
-				e.x16GlobalsBaseValid = true
+				e.x16GlobalsValid = true
 			}
 			if nd.typ.isFloat() {
 				d := e.destFP(nd, 1)
@@ -3458,10 +3458,10 @@ func (e *irEmitter) emitNode(nid uint16) {
 		vNd := &e.ir.nodes[nd.arg0]
 		if directOff, ok := irLocalGlobalCellOffset(e.f.m, nd.imm32); ok {
 			if vNd.typ.isFloat() {
-				if !e.x16GlobalsBaseValid {
+				if !e.x16GlobalsValid {
 					e.clobberX16()
 					e.f.ld64(X16, linMemReg, -int32(abi.GlobalsPtrOffset))
-					e.x16GlobalsBaseValid = true
+					e.x16GlobalsValid = true
 				}
 				if vNd.op.isConst() && vNd.imm64 == 0 {
 					if vNd.typ == mtF64 {
@@ -3480,10 +3480,10 @@ func (e *irEmitter) emitNode(nid uint16) {
 				} else {
 					r = e.loadGP(nd.arg0, X1)
 				}
-				if !e.x16GlobalsBaseValid {
+				if !e.x16GlobalsValid {
 					e.clobberX16()
 					e.f.ld64(X16, linMemReg, -int32(abi.GlobalsPtrOffset))
-					e.x16GlobalsBaseValid = true
+					e.x16GlobalsValid = true
 				}
 				if vNd.typ == mtI64 {
 					e.f.st64(X16, directOff, r)

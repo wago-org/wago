@@ -23,10 +23,11 @@ var floatMemoryBorrowEnabled = true
 var floatLiteralPoolEnabled = true
 
 type floatPoolConst struct {
-	bits   uint64
+	bits uint64
+	head uint32 // floatPoolSites index + 1; zero ends the list
+	f64  bool
+
 	hiBits uint64
-	head   uint32 // floatPoolSites index + 1; zero ends the list
-	f64    bool
 	v128   bool
 }
 

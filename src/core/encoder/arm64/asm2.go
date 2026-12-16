@@ -1006,8 +1006,9 @@ func (a *Asm) ldStrQIndexed(indexed uint32, rt, base Reg, disp int32) {
 // modifying the base. off is a signed byte offset, aligned to 16 bytes, in
 // [-1024, 1008]. Keep the explicit validation here: silently truncating the
 // scaled imm7 would turn a compiler mistake into a wrong-address access.
-func (a *Asm) LdpQ(rt, rt2, rn Reg, off int32)  { a.pairQ(0xAD400000, rt, rt2, rn, off) }
-func (a *Asm) StpQ(rt, rt2, rn Reg, off int32)  { a.pairQ(0xAD000000, rt, rt2, rn, off) }
+func (a *Asm) LdpQ(rt, rt2, rn Reg, off int32) { a.pairQ(0xAD400000, rt, rt2, rn, off) }
+func (a *Asm) StpQ(rt, rt2, rn Reg, off int32) { a.pairQ(0xAD000000, rt, rt2, rn, off) }
+
 func (a *Asm) LdnpQ(rt, rt2, rn Reg, off int32) { a.pairQ(0xAC400000, rt, rt2, rn, off) }
 func (a *Asm) StnpQ(rt, rt2, rn Reg, off int32) { a.pairQ(0xAC000000, rt, rt2, rn, off) }
 
@@ -2186,21 +2187,22 @@ func (a *Asm) neon3(base uint32, bytes int, dst, n, m Reg) {
 
 }
 
-func (a *Asm) NeonAddB(dst, n, m Reg)   { a.neon3(0x4E208400, 1, dst, n, m) }
-func (a *Asm) NeonAddH(dst, n, m Reg)   { a.neon3(0x4E208400, 2, dst, n, m) }
-func (a *Asm) NeonAddS(dst, n, m Reg)   { a.neon3(0x4E208400, 4, dst, n, m) }
+func (a *Asm) NeonAddB(dst, n, m Reg)  { a.neon3(0x4E208400, 1, dst, n, m) }
+func (a *Asm) NeonAddH(dst, n, m Reg)  { a.neon3(0x4E208400, 2, dst, n, m) }
+func (a *Asm) NeonAddS(dst, n, m Reg)  { a.neon3(0x4E208400, 4, dst, n, m) }
+func (a *Asm) NeonAddpS(dst, n, m Reg) { a.neon3(0x4E20BC00, 4, dst, n, m) }
+func (a *Asm) NeonAddD(dst, n, m Reg)  { a.neon3(0x4E208400, 8, dst, n, m) }
+func (a *Asm) NeonSubB(dst, n, m Reg)  { a.neon3(0x6E208400, 1, dst, n, m) }
+func (a *Asm) NeonSubH(dst, n, m Reg)  { a.neon3(0x6E208400, 2, dst, n, m) }
+func (a *Asm) NeonSubS(dst, n, m Reg)  { a.neon3(0x6E208400, 4, dst, n, m) }
+func (a *Asm) NeonSubD(dst, n, m Reg)  { a.neon3(0x6E208400, 8, dst, n, m) }
+
 func (a *Asm) NeonAddpB(dst, n, m Reg)  { a.neon3(0x4E20BC00, 1, dst, n, m) }
 func (a *Asm) NeonAddpH(dst, n, m Reg)  { a.neon3(0x4E20BC00, 2, dst, n, m) }
-func (a *Asm) NeonAddpS(dst, n, m Reg)  { a.neon3(0x4E20BC00, 4, dst, n, m) }
 func (a *Asm) NeonUmaxpS(dst, n, m Reg) { a.neon3(0x6E20A400, 4, dst, n, m) }
 
 // NeonPmull1Q encodes `PMULL Vd.1Q, Vn.1D, Vm.1D` (64x64->128 carryless polynomial multiply, FEAT_PMULL).
 func (a *Asm) NeonPmull1Q(dst, n, m Reg) { a.neon3(0x0E20E000, 8, dst, n, m) }
-func (a *Asm) NeonAddD(dst, n, m Reg)    { a.neon3(0x4E208400, 8, dst, n, m) }
-func (a *Asm) NeonSubB(dst, n, m Reg)    { a.neon3(0x6E208400, 1, dst, n, m) }
-func (a *Asm) NeonSubH(dst, n, m Reg)    { a.neon3(0x6E208400, 2, dst, n, m) }
-func (a *Asm) NeonSubS(dst, n, m Reg)    { a.neon3(0x6E208400, 4, dst, n, m) }
-func (a *Asm) NeonSubD(dst, n, m Reg)    { a.neon3(0x6E208400, 8, dst, n, m) }
 
 func (a *Asm) NeonSqaddB(dst, n, m Reg) { a.neon3(0x4E200C00, 1, dst, n, m) }
 func (a *Asm) NeonSqaddH(dst, n, m Reg) { a.neon3(0x4E200C00, 2, dst, n, m) }
