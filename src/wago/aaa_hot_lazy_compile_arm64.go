@@ -78,6 +78,7 @@ func newDeferredCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, a
 	return initDeferredCompiledLazyState(new(compiledLazyState), m, opts, analysis, isolatedTbl, nil)
 }
 
+//go:noinline
 func (s *compiledLazyState) ensureCompiler() (*railshot.LazyCompiler, error) {
 	if s == nil {
 		return nil, nil
@@ -86,11 +87,12 @@ func (s *compiledLazyState) ensureCompiler() (*railshot.LazyCompiler, error) {
 		return lc, nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if lc := s.compilerPtr.Load(); lc != nil {
+		s.mu.Unlock()
 		return lc, nil
 	}
 	if s.closed {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("arm64: lazy compiler closed")
 	}
 	opts := s.opts
@@ -100,11 +102,13 @@ func (s *compiledLazyState) ensureCompiler() (*railshot.LazyCompiler, error) {
 	}
 	lc, err := railshot.NewLazyCompilerWithEntries(s.m, opts, s.analysis, s.entry, s.internal)
 	if err != nil {
+		s.mu.Unlock()
 		return nil, err
 	}
 	s.m = nil
 	s.analysis = nil
 	s.compilerPtr.Store(lc)
+	s.mu.Unlock()
 	return lc, nil
 }
 

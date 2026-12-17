@@ -30,7 +30,7 @@ func compactDataModule(count int) []byte {
 }
 
 func TestCompilerCompactDataMatchesOrdinaryDecode(t *testing.T) {
-	for _, count := range []int{4095, 4096, 5000} {
+	for _, count := range []int{7, 8, 5000} {
 		data := compactDataModule(count)
 		ordinary, err := wasm.DecodeModuleForValidationWithFeatures(data, wasm.ValidationFeatures{})
 		if err != nil {
@@ -41,7 +41,7 @@ func TestCompilerCompactDataMatchesOrdinaryDecode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if compact.NumDataSegments() != count || (compact.Data == nil) != (count >= 4096) {
+		if compact.NumDataSegments() != count || (compact.Data == nil) != (count >= 8) {
 			t.Fatalf("count %d: segments=%d, compact=%t", count, compact.NumDataSegments(), compact.Data == nil)
 		}
 		for i := range count {

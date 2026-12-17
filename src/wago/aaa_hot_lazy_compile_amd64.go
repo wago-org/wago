@@ -82,6 +82,7 @@ func newDeferredCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, a
 	return initDeferredCompiledLazyState(new(compiledLazyState), m, opts, analysis, isolatedTbl, nil)
 }
 
+//go:noinline
 func (s *compiledLazyState) ensureCompiler() (*railshot.LazyCompiler, error) {
 	if s == nil {
 		return nil, nil

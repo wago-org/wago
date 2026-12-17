@@ -34,6 +34,8 @@ func (t *fastValidateModuleTables) release() {
 	t.funcSigsHeap = nil
 }
 
+func acquireFastValidateTables() *fastValidateModuleTables { return nil }
+
 func encodeFastScalarSig(ft *CompType) uint64 {
 	if len(ft.Params) > 16 || len(ft.Results) > 1 {
 		return 0

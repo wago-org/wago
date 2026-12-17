@@ -475,6 +475,7 @@ func (lc *LazyCompiler) ensureReachable(roots []int, isStart bool) (int, error) 
 	return len(batch), nil
 }
 
+//go:noinline
 func (lc *LazyCompiler) isNoreturnFuncLocked(fIdx int) bool {
 	body := lc.compact.bodyBytes(lc.m, fIdx)
 	if len(body) < 2 || body[len(body)-2] != 0x00 || body[len(body)-1] != 0x0b {
@@ -514,6 +515,7 @@ func (lc *LazyCompiler) isNoreturnFuncLocked(fIdx int) bool {
 	return true
 }
 
+//go:noinline
 func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) []bool {
 	n := len(lc.m.Code)
 	if startLocalIdx < 0 || startLocalIdx >= n {

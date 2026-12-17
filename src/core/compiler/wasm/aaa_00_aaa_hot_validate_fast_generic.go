@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build (!arm64 && !amd64) || tinygo
+//go:build !arm64 && !amd64 && !tinygo
 
 package wasm
 
@@ -15,6 +15,8 @@ type fastValidateModuleTables struct {
 }
 
 func (t *fastValidateModuleTables) release() {}
+
+func acquireFastValidateTables() *fastValidateModuleTables { return nil }
 
 func (v *moduleValidator) prepareFastValidateTables(t *fastValidateModuleTables) {
 	if properties, ok := v.memoryProperties(0); ok {

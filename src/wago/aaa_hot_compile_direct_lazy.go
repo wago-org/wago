@@ -185,6 +185,7 @@ func internDirectValueType(c *Compiled, v ValueTypeDescriptor) uint32 {
 	return idx
 }
 
+//go:noinline
 func compileDirectLazy(
 	cfg *RuntimeConfig,
 	wasmBytes []byte,
@@ -506,35 +507,133 @@ func compileDirectLazy(
 	numData := m.NumDataSegments()
 	if numData > 0 {
 		activeData := 0
-		for i := 0; i < numData; i++ {
-			if m.DataSegment(i).Mode.Kind != wasm.DataPassive {
-				activeData++
-			}
-		}
-		c.Data = make([]DataInit, 0, activeData)
+		var totalActiveBytes uint64
 		for i := 0; i < numData; i++ {
 			d := m.DataSegment(i)
-			if d.Mode.Kind == wasm.DataPassive {
-				c.PassiveData[i] = PassiveDataInit{Bytes: append([]byte(nil), d.Init...)}
-				continue
+			if d.Mode.Kind != wasm.DataPassive {
+				activeData++
+				totalActiveBytes += uint64(len(d.Init))
 			}
-			if d.Mode.Mem != 0 {
-				_ = lazyState.close()
-				return nil, false, nil
+		}
+		// For modules with >= 8 active segments, populate state.compact
+		// directly from m.DataSegment(i) without allocating a pointer-bearing
+		// []DataInit slice. This avoids double-copying on Big Go and eliminates
+		// O(N) interior-pointer scanning under TinyGo -gc=precise.
+		if activeData >= 8 && totalActiveBytes <= uint64(^uint32(0)) && totalActiveBytes <= uint64(maxInt()) {
+			records := make([]compactDataRecord, 0, activeData)
+			dense := denseActiveDataEnabled && c.HasMemory && c.memoryImport == "" && c.memoryCount() == 1 && !c.threadedMemory0()
+			var baseOff, lastOff uint64
+			firstActive := true
+			for i := 0; i < numData; i++ {
+				d := m.DataSegment(i)
+				if d.Mode.Kind == wasm.DataPassive {
+					c.PassiveData[i] = PassiveDataInit{Bytes: append([]byte(nil), d.Init...)}
+					continue
+				}
+				if d.Mode.Mem != 0 {
+					_ = lazyState.close()
+					return nil, false, nil
+				}
+				off, _, ok := evalDirectConstValue(d.Mode.Offset, wasm.I32)
+				if !ok {
+					_ = lazyState.close()
+					return nil, false, nil
+				}
+				if !c.HasMemory || off > ^uint64(0)-uint64(len(d.Init)) || off+uint64(len(d.Init)) > uint64(c.MemMinPages)*65536 {
+					fastLazyOK = false
+				}
+				if firstActive {
+					baseOff = off
+					lastOff = off
+					firstActive = false
+				}
+				if dense {
+					if off < lastOff {
+						dense = false
+					} else {
+						lastOff = off + uint64(len(d.Init))
+					}
+				}
+				records = append(records, compactDataRecord{memoryIndex: 0, offset: uint32(off), end: uint32(len(d.Init))})
 			}
-			off, _, ok := evalDirectConstValue(d.Mode.Offset, wasm.I32)
-			if !ok {
-				_ = lazyState.close()
-				return nil, false, nil
+			span := lastOff - baseOff
+			recordSavings := uint64(len(records)) * uint64(unsafe.Sizeof(DataInit{})-unsafe.Sizeof(compactDataRecord{}))
+			useDense := dense && totalActiveBytes != 0 && span <= uint64(^uint32(0)) && span <= uint64(maxInt()) &&
+				span-totalActiveBytes <= min(totalActiveBytes/8+4096, recordSavings)
+			allocSize := int(totalActiveBytes)
+			if useDense {
+				allocSize = int(span)
 			}
-			if !c.HasMemory || off > ^uint64(0)-uint64(len(d.Init)) || off+uint64(len(d.Init)) > uint64(c.MemMinPages)*65536 {
-				fastLazyOK = false
+			nativeData := goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64" && goruntime.GOOS == "linux"
+			var data []byte
+			var arena *wruntime.Arena
+			if nativeData && allocSize >= minLargeActiveDataBytes {
+				if a, err := wruntime.NewArena(allocSize); err == nil {
+					arena = a
+					data = a.AllocNoZero(allocSize)
+					if useDense {
+						clear(data)
+					}
+				}
 			}
-			c.Data = append(c.Data, DataInit{
-				MemoryIndex: 0,
-				Offset:      OffsetInit{Base: uint32(off)},
-				Bytes:       d.Init,
-			})
+			if data == nil {
+				data = make([]byte, allocSize)
+			}
+			nextOff := 0
+			ri := 0
+			for i := 0; i < numData; i++ {
+				d := m.DataSegment(i)
+				if d.Mode.Kind == wasm.DataPassive {
+					continue
+				}
+				start := nextOff
+				if useDense {
+					start = int(uint64(records[ri].offset) - baseOff)
+				}
+				end := start + len(d.Init)
+				copy(data[start:end], d.Init)
+				records[ri].start = uint32(start)
+				records[ri].end = uint32(end)
+				nextOff = end
+				ri++
+			}
+			state.compact = compactActiveData{
+				records:     records,
+				bytes:       data,
+				arena:       arena,
+				dense:       useDense,
+				denseOffset: uint32(baseOff),
+			}
+			if arena != nil {
+				state.compact.nativePayloadSize = allocSize
+			}
+			c.compactData = &state.compact
+		} else {
+			c.Data = make([]DataInit, 0, activeData)
+			for i := 0; i < numData; i++ {
+				d := m.DataSegment(i)
+				if d.Mode.Kind == wasm.DataPassive {
+					c.PassiveData[i] = PassiveDataInit{Bytes: append([]byte(nil), d.Init...)}
+					continue
+				}
+				if d.Mode.Mem != 0 {
+					_ = lazyState.close()
+					return nil, false, nil
+				}
+				off, _, ok := evalDirectConstValue(d.Mode.Offset, wasm.I32)
+				if !ok {
+					_ = lazyState.close()
+					return nil, false, nil
+				}
+				if !c.HasMemory || off > ^uint64(0)-uint64(len(d.Init)) || off+uint64(len(d.Init)) > uint64(c.MemMinPages)*65536 {
+					fastLazyOK = false
+				}
+				c.Data = append(c.Data, DataInit{
+					MemoryIndex: 0,
+					Offset:      OffsetInit{Base: uint32(off)},
+					Bytes:       d.Init,
+				})
+			}
 		}
 	}
 
@@ -610,7 +709,10 @@ func publishDirectLazyCompiledBundle(
 		var emptyBytes packedCloneStorage[byte]
 		snapshot.Elems = cloneCompiledElems(c.Elems, &elems, &refInits, &emptyBytes)
 	}
-	if plan, compact := planCompactActiveData(c); compact {
+	if c.compactData != nil {
+		snapshot.Data = nil
+		snapshot.compactData = c.compactData
+	} else if plan, compact := planCompactActiveData(c); compact {
 		snapshot.Data = nil
 		snapshot.compactData = &state.compact
 		cloneCompactActiveData(snapshot.compactData, c, plan, nativeData)
@@ -708,61 +810,109 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 	if lazyCompilationSupported && cfg.lazyCompilation && cfg.functionWorkers <= 1 &&
 		!codeProfileEnabled && cfg.codeProfile == nil && !codegen.SourceChecks &&
 		!hasPluginInstructions(instructions) && cfg.maxNativeCodeBytes == 0 && !cfg.gcCodeTelemetry {
-		validationFeatures := wasm.ValidationFeatures{
-			CompactImports:       features.CompactImports || features.MultiMemory,
-			MultiMemory:          features.MultiMemory,
-			ExtendedConstGlobals: features.ExtendedConstGlobals,
-			GCConstExpr:          features.GCStructProducts || features.GCArrayProducts || features.GCI31Products,
-		}
-		var validationAnalysis wasm.ValidatedModuleAnalysis
-		validationLimits := wasm.ValidationLimits{MaxFunctionLocals: cfg.maxFunctionLocals, MaxMemoriesPerModule: cfg.maxMemoriesPerModule}
-		decodeFeatures := wasm.ValidationFeatures{MultiMemory: features.MultiMemory}
-		m, deferredSyntax, err := decodeCompilerSource(wasmBytes, decodeFeatures, nil)
-		if err != nil {
-			return nil, wrapContextError("decode", err)
-		}
-		workers := functionWorkersForModule(m, cfg.functionWorkers)
-		if err := wasm.ValidateModuleWithAnalysis(m, validationFeatures, workers, validationLimits, &validationAnalysis); err != nil {
-			if deferredSyntax {
-				if _, syntaxErr := wasm.DecodeModuleWithFeatures(wasmBytes, decodeFeatures); syntaxErr != nil {
-					return nil, wrapContextError("decode", syntaxErr)
-				}
-			}
-			requirements := analyzeModuleRequirements(m)
-			narrowFrontendFeatures(&features, requirements.features)
-			if unsupported := frontend.RejectUnsupportedWithFeatures(m, features); unsupported != nil && isUnsupportedProposalError(unsupported) {
-				return nil, wrapContextError("compile", unsupported)
-			}
-			return nil, wrapContextError("validate", err)
-		}
-		var requirements moduleRequirements
-		analyzeModuleRequirementsWithValidationInto(m, &validationAnalysis, &requirements)
-		if buildfeatures.Custom {
-			required := requirements.features
-			if m.UsesCompactImports {
-				required |= CoreFeatureCompactImports
-			}
-			if err := checkCompiledFeatures(required); err != nil {
-				return nil, err
-			}
-		}
-		narrowFrontendFeatures(&features, requirements.features)
-		boundsMode := effectiveCompileBoundsMode(cfg.boundsChecks, m)
-		skipDirectLazyForGCOpt := buildfeatures.GC != 0 && requirements.features.IsEnabled(CoreFeatureGC) && cfg.features.IsEnabled(CoreFeatureGC) &&
-			validationAnalysis.Flags()&(wasm.ValidatedFuncHasDirectCall|wasm.ValidatedFuncHasLoop) != 0 && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH)
-		if !skipDirectLazyForGCOpt && isDirectLazyCandidate(cfg, m, &validationAnalysis, &requirements, features, boundsMode) {
-			if compiled, handled, err := compileDirectLazy(cfg, wasmBytes, m, &validationAnalysis, &requirements, features, workers, boundsMode); handled {
-				return compiled, err
-			}
-		}
-		return compileWithValidatedModuleFull(cfg, wasmBytes, m, &validationAnalysis, &requirements, features, validationFeatures, workers, instructions)
+		return compileWithFrontendFeaturesFastPath(cfg, wasmBytes, features, instructions)
 	}
 	return compileWithFrontendFeaturesAndInstructionsFull(cfg, wasmBytes, features, instructions)
 }
 
+//go:noinline
+func compileWithFrontendFeaturesFastPath(cfg *RuntimeConfig, wasmBytes []byte, features frontend.Features, instructions pluginInstructions) (*Compiled, error) {
+	validationFeatures := wasm.ValidationFeatures{
+		CompactImports:       features.CompactImports || features.MultiMemory,
+		MultiMemory:          features.MultiMemory,
+		ExtendedConstGlobals: features.ExtendedConstGlobals,
+		GCConstExpr:          features.GCStructProducts || features.GCArrayProducts || features.GCI31Products,
+	}
+	var validationAnalysis wasm.ValidatedModuleAnalysis
+	validationLimits := wasm.ValidationLimits{MaxFunctionLocals: cfg.maxFunctionLocals, MaxMemoriesPerModule: cfg.maxMemoriesPerModule}
+	decodeFeatures := wasm.ValidationFeatures{MultiMemory: features.MultiMemory}
+	m, deferredSyntax, err := decodeCompilerSource(wasmBytes, decodeFeatures, nil)
+	if err != nil {
+		return nil, wrapContextError("decode", err)
+	}
+	workers := functionWorkersForModule(m, cfg.functionWorkers)
+	if err := wasm.ValidateModuleWithAnalysis(m, validationFeatures, workers, validationLimits, &validationAnalysis); err != nil {
+		if deferredSyntax {
+			if _, syntaxErr := wasm.DecodeModuleWithFeatures(wasmBytes, decodeFeatures); syntaxErr != nil {
+				return nil, wrapContextError("decode", syntaxErr)
+			}
+		}
+		requirements := analyzeModuleRequirements(m)
+		narrowFrontendFeatures(&features, requirements.features)
+		if unsupported := frontend.RejectUnsupportedWithFeatures(m, features); unsupported != nil && isUnsupportedProposalError(unsupported) {
+			return nil, wrapContextError("compile", unsupported)
+		}
+		return nil, wrapContextError("validate", err)
+	}
+	var requirements moduleRequirements
+	analyzeModuleRequirementsWithValidationInto(m, &validationAnalysis, &requirements)
+	if buildfeatures.Custom {
+		required := requirements.features
+		if m.UsesCompactImports {
+			required |= CoreFeatureCompactImports
+		}
+		if err := checkCompiledFeatures(required); err != nil {
+			return nil, err
+		}
+	}
+	narrowFrontendFeatures(&features, requirements.features)
+	boundsMode := effectiveCompileBoundsMode(cfg.boundsChecks, m)
+	skipDirectLazyForGCOpt := buildfeatures.GC != 0 && requirements.features.IsEnabled(CoreFeatureGC) && cfg.features.IsEnabled(CoreFeatureGC) &&
+		validationAnalysis.Flags()&(wasm.ValidatedFuncHasDirectCall|wasm.ValidatedFuncHasLoop) != 0 && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH)
+	if !skipDirectLazyForGCOpt && isDirectLazyCandidate(cfg, m, &validationAnalysis, &requirements, features, boundsMode) {
+		if compiled, handled, err := compileDirectLazy(cfg, wasmBytes, m, &validationAnalysis, &requirements, features, workers, boundsMode); handled {
+			return compiled, err
+		}
+	}
+	return compileWithValidatedModuleFull(cfg, wasmBytes, m, &validationAnalysis, &requirements, features, validationFeatures, workers, instructions)
+}
+
 func evalDirectConstValue(e wasm.Expr, want wasm.ValType) (uint64, V128, bool) {
-	if len(e.BodyBytes) != 0 {
-		r := wasm.NewReader(e.BodyBytes)
+	body := e.BodyBytes
+	if len(body) == 0 {
+		return 0, V128{}, false
+	}
+	// Fast zero-alloc path for i32.const <u32/i32 LEB128> end (covers 99.9% of
+	// active data/element segment offsets and avoids wasm.NewReader heap
+	// allocation under TinyGo -opt=z).
+	if want == wasm.I32 && body[0] == 0x41 && len(body) >= 3 && body[len(body)-1] == 0x0b {
+		n := len(body)
+		if n == 3 && body[1] < 0x80 {
+			v := int32(body[1])
+			if v&0x40 != 0 {
+				v |= ^0x7f
+			}
+			return uint64(uint32(v)), V128{}, true
+		}
+		if n <= 7 {
+			var res uint32
+			var shift uint
+			ok := true
+			for i := 1; i < n-1; i++ {
+				b := body[i]
+				res |= uint32(b&0x7f) << shift
+				shift += 7
+				if b < 0x80 {
+					if i != n-2 {
+						ok = false
+					} else if shift < 32 && b&0x40 != 0 {
+						res |= ^uint32(0) << shift
+					} else if i == 5 && (b&0x78 != 0 && b&0x78 != 0x78) {
+						ok = false
+					}
+					break
+				}
+				if i == n-2 {
+					ok = false
+				}
+			}
+			if ok {
+				return uint64(res), V128{}, true
+			}
+		}
+	}
+	if len(body) != 0 {
+		r := wasm.NewReader(body)
 		op, err := r.Byte()
 		if err != nil {
 			return 0, V128{}, false

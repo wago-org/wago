@@ -45,6 +45,7 @@ func analyzeModuleRequirementsWithValidation(m *wasm.Module, analysis *wasm.Vali
 	return req
 }
 
+//go:noinline
 func analyzeModuleRequirementsWithValidationInto(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis, dst *moduleRequirements) {
 	if m == nil {
 		*dst = moduleRequirements{}

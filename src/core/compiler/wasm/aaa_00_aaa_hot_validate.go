@@ -130,25 +130,25 @@ func (v *moduleValidator) validateFunctionsSerial() error {
 		scratch.addrEff = 0
 		fastTables = &idleValidatorControl.fastTables
 	} else {
-		fv = &funcValidator{moduleValidator: v}
-		var localScratch scalarRunScratch
-		var localFastTables fastValidateModuleTables
-		scratch = &localScratch
-		fastTables = &localFastTables
+		fastTables = acquireFastValidateTables()
 	}
 	var op directOp
-	v.prepareFastValidateTables(fastTables)
-	if properties, ok := v.memoryProperties(0); ok {
-		scratch.hasAddr = true
-		scratch.addrEff = effectI32
-		if properties&externTypeAddr64 != 0 {
-			scratch.addrEff = effectI64
+	if fastTables != nil {
+		v.prepareFastValidateTables(fastTables)
+	}
+	if scratch != nil {
+		if properties, ok := v.memoryProperties(0); ok {
+			scratch.hasAddr = true
+			scratch.addrEff = effectI32
+			if properties&externTypeAddr64 != 0 {
+				scratch.addrEff = effectI64
+			}
 		}
 	}
 	var summary validationSegmentCounts
 	var valErr error
 	for i := range v.m.Code {
-		counts, err := v.validateFunctionWithScratch(fv, &op, scratch, fastTables, i, importedFuncs, widths)
+		counts, err := v.validateFunctionWithScratch(&fv, &op, &scratch, fastTables, i, importedFuncs, widths)
 		if err != nil {
 			valErr = err
 			break
@@ -164,6 +164,8 @@ func (v *moduleValidator) validateFunctionsSerial() error {
 		*fv = funcValidator{}
 		fastTables.release()
 		idleValidatorControl.claimed.Store(false)
+	} else if fastTables != nil {
+		fastTables.release()
 	}
 	if valErr != nil {
 		return valErr
@@ -184,10 +186,11 @@ func (v *moduleValidator) validateFunction(fv *funcValidator, op *directOp, loca
 			scratch.addrEff = effectI64
 		}
 	}
-	return v.validateFunctionWithScratch(fv, op, &scratch, nil, localIndex, importedFuncs, widths)
+	sptr := &scratch
+	return v.validateFunctionWithScratch(&fv, op, &sptr, nil, localIndex, importedFuncs, widths)
 }
 
-func (v *moduleValidator) validateFunctionWithScratch(fv *funcValidator, op *directOp, scratch *scalarRunScratch, fastTables *fastValidateModuleTables, localIndex, importedFuncs int, widths memargWidths) (counts validationSegmentCounts, err error) {
+func (v *moduleValidator) validateFunctionWithScratch(fvp **funcValidator, op *directOp, scratchp **scalarRunScratch, fastTables *fastValidateModuleTables, localIndex, importedFuncs int, widths memargWidths) (counts validationSegmentCounts, err error) {
 	fn := &v.m.Code[localIndex]
 	abs := importedFuncs + localIndex
 	ft, ok := v.funcType(uint32(abs))
@@ -198,12 +201,29 @@ func (v *moduleValidator) validateFunctionWithScratch(fv *funcValidator, op *dir
 		v.analysis.funcs[localIndex] = ValidatedFuncFacts{BodyBytes: saturatingUint32(len(fn.BodyBytes))}
 	}
 	if len(fn.BodyBytes) != 0 && fastTables != nil {
-		if flags, ok := v.tryValidateFuncFast(fn, ft, scratch, fastTables); ok {
+		if flags, ok := v.tryValidateFuncFast(fn, ft, *scratchp, fastTables); ok {
 			if v.analysis != nil {
 				v.analysis.funcs[localIndex].Flags = flags
 			}
 			return counts, nil
 		}
+	}
+	fv := *fvp
+	if fv == nil {
+		fv = &funcValidator{moduleValidator: v}
+		*fvp = fv
+	}
+	scratch := *scratchp
+	if scratch == nil {
+		scratch = new(scalarRunScratch)
+		if properties, ok := v.memoryProperties(0); ok {
+			scratch.hasAddr = true
+			scratch.addrEff = effectI32
+			if properties&externTypeAddr64 != 0 {
+				scratch.addrEff = effectI64
+			}
+		}
+		*scratchp = scratch
 	}
 	fv.beginFunc(abs)
 	if len(fn.BodyBytes) != 0 {

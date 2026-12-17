@@ -55,7 +55,33 @@ func compileWithValidatedModuleFull(
 			}
 		}
 	}
-	return compileWithValidatedModuleInner(cfg, wasmBytes, m, *validationAnalysis, *requirements, features, validationFeatures, validationLimits, workers, instructions, usePrivateGCView, nil, wasmBytes)
+	return compileWithValidatedModuleInner(cfg, wasmBytes, m, validationAnalysis, requirements, features, validationFeatures, validationLimits, workers, instructions, usePrivateGCView, nil, wasmBytes)
+}
+
+//go:noinline
+func classifyFullCompileValidationError(
+	m *wasm.Module,
+	wasmBytes []byte,
+	decodeFeatures wasm.ValidationFeatures,
+	features frontend.Features,
+	deferredSyntax bool,
+	valErr error,
+) error {
+	if deferredSyntax {
+		if _, syntaxErr := wasm.DecodeModuleWithFeatures(wasmBytes, decodeFeatures); syntaxErr != nil {
+			return wrapContextError("decode", syntaxErr)
+		}
+	}
+	// Proposal-aware decoding can expose a structurally unsupported module to
+	// validation before the validator has complete proposal subtyping rules.
+	// Compile must still fail clearly as unsupported rather than mislabeling a
+	// valid proposal module as an ordinary core type error.
+	requirements := analyzeModuleRequirements(m)
+	narrowFrontendFeatures(&features, requirements.features)
+	if unsupported := frontend.RejectUnsupportedWithFeatures(m, features); unsupported != nil && isUnsupportedProposalError(unsupported) {
+		return wrapContextError("compile", unsupported)
+	}
+	return wrapContextError("validate", valErr)
 }
 
 func compileWithFrontendFeaturesAndInstructionsFull(cfg *RuntimeConfig, wasmBytes []byte, features frontend.Features, instructions pluginInstructions) (*Compiled, error) {
@@ -116,25 +142,11 @@ func compileWithFrontendFeaturesAndInstructionsFull(cfg *RuntimeConfig, wasmByte
 			}
 		}
 	}
-	initialValidationErr := wasm.ValidateModuleWithAnalysis(m, validationFeatures, workers, validationLimits, &validationAnalysis)
-	if err := initialValidationErr; err != nil {
-		if deferredSyntax {
-			if _, syntaxErr := wasm.DecodeModuleWithFeatures(wasmBytes, decodeFeatures); syntaxErr != nil {
-				return nil, wrapContextError("decode", syntaxErr)
-			}
-		}
-		// Proposal-aware decoding can expose a structurally unsupported module to
-		// validation before the validator has complete proposal subtyping rules.
-		// Compile must still fail clearly as unsupported rather than mislabeling a
-		// valid proposal module as an ordinary core type error.
-		requirements := analyzeModuleRequirements(m)
-		narrowFrontendFeatures(&features, requirements.features)
-		if unsupported := frontend.RejectUnsupportedWithFeatures(m, features); unsupported != nil && isUnsupportedProposalError(unsupported) {
-			return nil, wrapContextError("compile", unsupported)
-		}
-		return nil, wrapContextError("validate", err)
+	if err := wasm.ValidateModuleWithAnalysis(m, validationFeatures, workers, validationLimits, &validationAnalysis); err != nil {
+		return nil, classifyFullCompileValidationError(m, wasmBytes, decodeFeatures, features, deferredSyntax, err)
 	}
-	requirements := analyzeModuleRequirementsWithValidation(m, &validationAnalysis)
+	var requirements moduleRequirements
+	analyzeModuleRequirementsWithValidationInto(m, &validationAnalysis, &requirements)
 	if buildfeatures.Custom {
 		required := requirements.features
 		if m.UsesCompactImports {
@@ -144,15 +156,15 @@ func compileWithFrontendFeaturesAndInstructionsFull(cfg *RuntimeConfig, wasmByte
 			return nil, err
 		}
 	}
-	return compileWithValidatedModuleInner(cfg, wasmBytes, m, validationAnalysis, requirements, features, validationFeatures, validationLimits, workers, instructions, usePrivateGCView, staged, source)
+	return compileWithValidatedModuleInner(cfg, wasmBytes, m, &validationAnalysis, &requirements, features, validationFeatures, validationLimits, workers, instructions, usePrivateGCView, staged, source)
 }
 
 func compileWithValidatedModuleInner(
 	cfg *RuntimeConfig,
 	wasmBytes []byte,
 	m *wasm.Module,
-	validationAnalysis wasm.ValidatedModuleAnalysis,
-	requirements moduleRequirements,
+	validationAnalysis *wasm.ValidatedModuleAnalysis,
+	requirements *moduleRequirements,
 	features frontend.Features,
 	validationFeatures wasm.ValidationFeatures,
 	validationLimits wasm.ValidationLimits,
@@ -241,7 +253,7 @@ func compileWithValidatedModuleInner(
 	exactGCArrayCopySource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayCopySource(wasmBytes)
 	narrowFrontendFeatures(&features, requiredByModule)
 	if buildfeatures.Threads != 0 && requiredByModule.IsEnabled(CoreFeatureThreads) {
-		if err := validateThreadedExecutionBoundary(m, cfg.boundsChecks, &validationAnalysis); err != nil {
+		if err := validateThreadedExecutionBoundary(m, cfg.boundsChecks, validationAnalysis); err != nil {
 			return nil, wrapContextError("compile", err)
 		}
 	}
@@ -476,7 +488,7 @@ func compileWithValidatedModuleInner(
 		}
 	}
 	moduleFacts := requirements.moduleFacts
-	if err := frontend.RejectUnsupportedWithFeaturesFactsAndValidation(m, features, moduleFacts, &validationAnalysis); err != nil {
+	if err := frontend.RejectUnsupportedWithFeaturesFactsAndValidation(m, features, moduleFacts, validationAnalysis); err != nil {
 		return nil, wrapContextError("compile", err)
 	}
 	gcOptChanged := false
@@ -493,11 +505,13 @@ func compileWithValidatedModuleInner(
 			return nil, wrapContextError("private GC view", viewErr)
 		}
 		if optionView != nil {
-			m, validationAnalysis, err = optionView.applyEdits(m, &validationAnalysis, validationFeatures, workers, validationLimits)
+			var updatedAnalysis wasm.ValidatedModuleAnalysis
+			m, updatedAnalysis, err = optionView.applyEdits(m, validationAnalysis, validationFeatures, workers, validationLimits)
+			*validationAnalysis = updatedAnalysis
 			if err != nil {
 				return nil, wrapContextError("private GC validation", err)
 			}
-			requirements = analyzeModuleRequirementsWithValidation(m, &validationAnalysis)
+			analyzeModuleRequirementsWithValidationInto(m, validationAnalysis, requirements)
 			gcBodyViews = optionView.metadata()
 		}
 	}
@@ -526,7 +540,7 @@ func compileWithValidatedModuleInner(
 	pressureAt, pressure := compileMemoryPressure(len(wasmBytes))
 	genericGCExecution := gcStructProduct == stagedGCStructGeneric || (v6FastGC && gcStructProduct == stagedGCStructExtern) || gcArrayProduct == stagedGCArrayProductNewData || gcArrayProduct == stagedGCArrayProductNewElem || gcArrayProduct == stagedGCArrayProductGeneric
 	collectorReferenceCallBoundary := nativeCollectorFrameRootsBuilt && moduleHasCollectorReferenceCallBoundary(m)
-	gcAllocationSites := nativeCollectorFrameRootsBuilt && moduleHasGCAllocationSitesWithValidation(m, &validationAnalysis)
+	gcAllocationSites := nativeCollectorFrameRootsBuilt && moduleHasGCAllocationSitesWithValidation(m, validationAnalysis)
 	if gcOptChanged && nativeCollectorFrameRootsBuilt {
 		gcAllocationSites = moduleHasGCAllocationSites(m)
 	}
@@ -542,7 +556,7 @@ func compileWithValidatedModuleInner(
 	functionEnvironmentFrames := nativeCollectorBuilt && compiledArchitecture == 4 && exactNativeGCRoots && !ownedExceptionReferences && !wasm.ModuleFunctionReferenceStorage(m) && wasm.ModuleFunctionReferenceCarriers(m)
 	var gcFrameRootDiagnostic string
 	var gcFrameRoots *shared.GCModuleFrameRootPlan
-	gcOptAnalysis := &validationAnalysis
+	gcOptAnalysis := validationAnalysis
 	if nativeCollectorFrameRootsBuilt {
 		frameArg3 := genericGCExecution
 		if compiledArchitecture != 4 {
@@ -552,7 +566,7 @@ func compileWithValidatedModuleInner(
 	}
 	indexedFunctionRefTest, indexedFunctionRefCast := requirements.indexedFuncRefTest, requirements.indexedFuncRefCast
 	indexedFunctionRefOps := indexedFunctionRefTest || indexedFunctionRefCast
-	foreignFunctionSubtypeHelpers := railshotFunctionSubtypeHelpers(m, &validationAnalysis)
+	foreignFunctionSubtypeHelpers := railshotFunctionSubtypeHelpers(m, validationAnalysis)
 	dynamicFuncRefTest := foreignFunctionSubtypeHelpers || indexedFunctionRefTest && !gcTypeSubtypingProduct.usesRefTest() && !gcTypeSubtypingProduct.usesRuntimeFunctionIdentity()
 	if compiledArchitecture == 4 && metadataOnlyTypes && !foreignFunctionSubtypeHelpers {
 		// Collector-free RV64 function tests/casts compare canonical descriptor
@@ -648,7 +662,7 @@ func compileWithValidatedModuleInner(
 	railshotConfigureGCTypeSubtypingNonFlatExport(exactGCTypeSubtypingNonFlatExportSource, &compileOptions)
 	railshotConfigureGCTypeSubtypingRefFuncGlobals(gcTypeSubtypingRefFuncGlobalsSourceVariant, &compileOptions)
 	useLazy := !gcOptChanged && lazyCompilationEligible(
-		cfg, m, &validationAnalysis, requiredByModule, len(customInstructions),
+		cfg, m, validationAnalysis, requiredByModule, len(customInstructions),
 		exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers,
 	)
 	var hostSegmentProofs *shared.HostSegmentProofs
@@ -666,7 +680,7 @@ func compileWithValidatedModuleInner(
 	var lazyState *compiledLazyState
 	var cm *railshotCompiledModule
 	if useLazy {
-		lazyState, err = newCompiledLazyState(m, compileOptions, &validationAnalysis)
+		lazyState, err = newCompiledLazyState(m, compileOptions, validationAnalysis)
 		if err != nil {
 			return nil, wrapContextError("compile", err)
 		}
@@ -683,7 +697,7 @@ func compileWithValidatedModuleInner(
 	}
 	if !useLazy {
 		railshotEnableStaging(&compileOptions)
-		cm, err = compileValidatedModuleEager(m, compileOptions, &validationAnalysis, validationFeatures)
+		cm, err = compileValidatedModuleEager(m, compileOptions, validationAnalysis, validationFeatures)
 		if err != nil {
 			return nil, wrapContextError("compile", err)
 		}
@@ -748,10 +762,10 @@ func compileWithValidatedModuleInner(
 	}
 	if !useLazy && m.MemCount() > 0 && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && validationAnalysis.ValidFor(m) {
 		if _, multipleMemories := m.MemoryType(1); !multipleMemories {
-			grows, ok := growCalls.GrowingFunctions(m, &validationAnalysis)
+			grows, ok := growCalls.GrowingFunctions(m, validationAnalysis)
 			growCalls.Release()
 			if !ok {
-				grows = guardedMemoryGrowFunctions(m, &validationAnalysis, growCallCapacity)
+				grows = guardedMemoryGrowFunctions(m, validationAnalysis, growCallCapacity)
 			}
 			for i, growsMemory := range grows {
 				if growsMemory {
@@ -795,7 +809,7 @@ func compileWithValidatedModuleInner(
 	c.GCTypeDescs = gcDescs
 	c.requiredFeatures = requiredByModule
 	c.dynamicImports = importedFuncs > 0
-	c.dynamicFuncrefEscape = referenceSignaturesBuilt && moduleDynamicFuncrefEscapeWithValidation(m, &validationAnalysis)
+	c.dynamicFuncrefEscape = referenceSignaturesBuilt && moduleDynamicFuncrefEscapeWithValidation(m, validationAnalysis)
 	c.customInstructions = customInstructions
 	c.requiresNotifyPending = cm.AtomicHelperUses&shared.AtomicHelperUsesNotifyPending != 0
 	c.requiresARM64LSE = cm.RequiresARM64LSE
@@ -834,7 +848,7 @@ func compileWithValidatedModuleInner(
 		}
 	}
 
-	if err := compileModuleMetadata(c, constExprCtx, features, &requirements, unsafeDirectTailImports, gcArrayProduct, gcTypeSubtypingProduct, indexedFunctionRefOps); err != nil {
+	if err := compileModuleMetadata(c, constExprCtx, features, requirements, unsafeDirectTailImports, gcArrayProduct, gcTypeSubtypingProduct, indexedFunctionRefOps); err != nil {
 		return nil, err
 	}
 	if lazyState != nil {
