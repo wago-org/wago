@@ -344,7 +344,14 @@ load_leb_slow:
 	CMP	R1, R16
 	BHI	fail
 	MOVBU	5(R0), R13
-	TBNZ	$7, R13, fail
+	TBZ	$7, R13, load_leb_ok
+	// 5th byte of unsigned u32 LEB128: must be < 0x10 (4 bits)
+	ADD	$7, R0, R16
+	CMP	R1, R16
+	BHI	fail
+	MOVBU	6(R0), R13
+	CMP	$0x10, R13
+	BHS	fail
 load_leb_ok:
 	LSR	$3, R14, R14
 	MOVB	R14, (R4)(R15)
@@ -396,7 +403,14 @@ store_leb_slow:
 	CMP	R1, R16
 	BHI	fail
 	MOVBU	5(R0), R13
-	TBNZ	$7, R13, fail
+	TBZ	$7, R13, store_leb_ok
+	// 5th byte of unsigned u32 LEB128: must be < 0x10 (4 bits)
+	ADD	$7, R0, R16
+	CMP	R1, R16
+	BHI	fail
+	MOVBU	6(R0), R13
+	CMP	$0x10, R13
+	BHS	fail
 store_leb_ok:
 	MOVD	R15, R5
 	ORR	$1, R8, R8
@@ -611,7 +625,8 @@ op_global:
 	CMP	R1, R16
 	BHI	fail
 	MOVBU	1(R0), R14		// gidx
-	TBNZ	$7, R14, fail		// 1-byte LEB only (< 128)
+	TBNZ	$7, R14, global_leb2
+global_idx_ok:
 	LDP	48(R19), (R23, R24)	// globalsPtr, globalsLen
 	CMP	R24, R14
 	BHS	fail
@@ -627,6 +642,15 @@ op_global:
 	ORR	$16, R8, R8		// TouchesGlobal
 	MOVD	R16, R0
 	B	loop
+global_leb2:
+	ADD	$3, R0, R16
+	CMP	R1, R16
+	BHI	fail
+	MOVBU	2(R0), R15
+	TBNZ	$7, R15, fail
+	AND	$0x7f, R14, R14
+	ORR	R15<<7, R14, R14
+	B	global_idx_ok
 op_global_set:
 	TBZ	$3, R15, fail		// must be mutable
 	CMP	R6, R5

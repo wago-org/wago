@@ -17,7 +17,24 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	wruntime "github.com/wago-org/wago/src/core/runtime"
 	goruntime "runtime"
+	"sync/atomic"
+	"unsafe"
 )
+
+// directLazyState coalesces the per-module runtime structs for direct-lazy
+// compilation into a single heap allocation so cold starts touch one mspan
+// size class instead of six. snapshot is placed first so runtime.SetFinalizer
+// on &state.snapshot targets offset 0 of the allocation.
+type directLazyState struct {
+	snapshot  Compiled
+	codeCache compiledCodeCache
+	memo      validateMemo
+	memoryDir compiledMemoryDirectory
+	pre       preallocLazyInstance
+	indexes   compiledCacheIndexes
+	compact   compactActiveData
+	memDef    [1]memoryDef
+}
 
 func directValDesc(t wasm.ValType) (ValueTypeDescriptor, ValType, bool) {
 	switch t {
@@ -36,24 +53,24 @@ func directValDesc(t wasm.ValType) (ValueTypeDescriptor, ValType, bool) {
 	}
 }
 
-func directTypeDescriptors(m *wasm.Module) ([]DefinedTypeDescriptor, bool) {
+func directTypeDescriptorsPair(m *wasm.Module) ([]DefinedTypeDescriptor, []DefinedTypeDescriptor, bool) {
 	n := len(m.Types)
 	if n == 0 {
-		return nil, true
+		return nil, nil, true
 	}
 	totalVal := 0
 	for i := range m.Types {
 		if len(m.Types[i].SubTypes) != 1 {
-			return nil, false
+			return nil, nil, false
 		}
 		st := &m.Types[i].SubTypes[0]
 		if !st.Final || len(st.Supers) != 0 || st.Comp.Kind != wasm.CompFunc {
-			return nil, false
+			return nil, nil, false
 		}
 		totalVal += len(st.Comp.Params) + len(st.Comp.Results)
 	}
-	out := make([]DefinedTypeDescriptor, n)
-	vals := make([]ValueTypeDescriptor, totalVal)
+	out := make([]DefinedTypeDescriptor, 2*n)
+	vals := make([]ValueTypeDescriptor, 2*totalVal)
 	at := 0
 	for i := range m.Types {
 		ft := &m.Types[i].SubTypes[0].Comp
@@ -61,18 +78,20 @@ func directTypeDescriptors(m *wasm.Module) ([]DefinedTypeDescriptor, bool) {
 		for _, p := range ft.Params {
 			d, _, ok := directValDesc(p)
 			if !ok {
-				return nil, false
+				return nil, nil, false
 			}
 			vals[at] = d
+			vals[totalVal+at] = d
 			at++
 		}
 		rStart := at
 		for _, r := range ft.Results {
 			d, _, ok := directValDesc(r)
 			if !ok {
-				return nil, false
+				return nil, nil, false
 			}
 			vals[at] = d
+			vals[totalVal+at] = d
 			at++
 		}
 		out[i] = DefinedTypeDescriptor{
@@ -82,8 +101,15 @@ func directTypeDescriptors(m *wasm.Module) ([]DefinedTypeDescriptor, bool) {
 			Params:   vals[pStart:rStart:rStart],
 			Results:  vals[rStart:at:at],
 		}
+		out[n+i] = DefinedTypeDescriptor{
+			RecGroup: uint32(i),
+			Final:    true,
+			Kind:     CompositeTypeFunction,
+			Params:   vals[totalVal+pStart : totalVal+rStart : totalVal+rStart],
+			Results:  vals[totalVal+rStart : totalVal+at : totalVal+at],
+		}
 	}
-	return out, true
+	return out[:n:n], out[n : 2*n : 2*n], true
 }
 
 // isDirectLazyCandidate reports whether m can use the compact direct lazy
@@ -166,7 +192,7 @@ func compileDirectLazy(
 	workers int,
 	boundsMode BoundsCheckMode,
 ) (*Compiled, bool, error) {
-	types, ok := directTypeDescriptors(m)
+	types, snapTypes, ok := directTypeDescriptorsPair(m)
 	if !ok {
 		return nil, false, nil
 	}
@@ -211,8 +237,18 @@ func compileDirectLazy(
 		return nil, false, nil
 	}
 	lazyEntry, lazyInternal := lazyState.entrySlices()
-	c := newCompilerCompiled()
-	c.ensureCompileIndexes().lazy = lazyState
+	state := new(directLazyState)
+	trapABI := railshotNativeContextTrapABI()
+	c := &Compiled{
+		nativeContextTrapABI:    trapABI,
+		nativeTableContextABI:   trapABI,
+		nativeTableReferenceABI: trapABI,
+		codeCache:               &state.codeCache,
+		validateMemo:            &state.memo,
+		memoryDir:               &state.memoryDir,
+	}
+	state.indexes.lazy = lazyState
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&state.memo.compileIndexes)), unsafe.Pointer(&state.indexes))
 	c.Entry = lazyEntry
 	c.InternalEntry = lazyInternal
 	c.preparedIsolatedTables = lazyState.preparedIsolatedTables()
@@ -229,14 +265,14 @@ func compileDirectLazy(
 	c.requiredFeatures = requirements.features
 	c.core1SegmentPreflight = !features.BulkMemory
 	c.codeCache.setNativeStackBytes(cfg.nativeStackBytes)
-	if c.validateMemo != nil {
-		c.validateMemo.memoryLimitPages = cfg.maxMemoryPages
-		c.validateMemo.maxInstanceMetadataBytes = cfg.maxInstanceMetadataBytes
-		c.validateMemo.snapshotLimit = cfg.maxCompiledMetadataBytes
-	}
+	state.memo.memoryLimitPages = cfg.maxMemoryPages
+	state.memo.maxInstanceMetadataBytes = cfg.maxInstanceMetadataBytes
+	state.memo.snapshotLimit = cfg.maxCompiledMetadataBytes
 	c.memoryDir.exactExports = true
 
-	// Build Funcs and FuncTypeID directly from already-validated types.
+	// Build Funcs and FuncTypeID directly from already-validated types using
+	// doubled backing slices so the frozen snapshot shares no mutable slice cap.
+	nFuncs := len(m.FuncTypes)
 	funcABIValueCount := 0
 	for _, typeIndex := range m.FuncTypes {
 		if typeIndex.Rec || uint64(typeIndex.Index) >= uint64(len(types)) {
@@ -246,10 +282,14 @@ func compileDirectLazy(
 		sig := &types[typeIndex.Index]
 		funcABIValueCount += len(sig.Params) + len(sig.Results)
 	}
-	c.Funcs = make([]FuncSig, len(m.FuncTypes))
-	funcABIValues := make([]ValType, funcABIValueCount)
+	allFuncs := make([]FuncSig, 2*nFuncs)
+	c.Funcs = allFuncs[:nFuncs:nFuncs]
+	snapFuncs := allFuncs[nFuncs : 2*nFuncs : 2*nFuncs]
+	funcABIValues := make([]ValType, 2*funcABIValueCount)
 	funcABIAt := 0
-	c.FuncTypeID = make([]uint64, len(m.FuncTypes))
+	allTypeIDs := make([]uint64, 2*nFuncs)
+	c.FuncTypeID = allTypeIDs[:nFuncs:nFuncs]
+	snapTypeIDs := allTypeIDs[nFuncs : 2*nFuncs : 2*nFuncs]
 	var typeKeys compiledFuncTypeKeyCache
 	maxParams, maxResults := 0, 0
 	for li, typeIndex := range m.FuncTypes {
@@ -259,6 +299,7 @@ func compileDirectLazy(
 		for j, p := range sig.Params {
 			vt := ValType(p.Kind)
 			funcABIValues[funcABIAt+j] = vt
+			funcABIValues[funcABIValueCount+funcABIAt+j] = vt
 			if vt == ValV128 {
 				pSlots += 2
 			} else {
@@ -273,6 +314,7 @@ func compileDirectLazy(
 		for j, r := range sig.Results {
 			vt := ValType(r.Kind)
 			funcABIValues[pEnd+j] = vt
+			funcABIValues[funcABIValueCount+pEnd+j] = vt
 			if vt == ValV128 {
 				rSlots += 2
 			} else {
@@ -288,6 +330,12 @@ func compileDirectLazy(
 			TypeIndex:    typeIndex.Index,
 			HasTypeIndex: true,
 		}
+		snapFuncs[li] = FuncSig{
+			Params:       funcABIValues[funcABIValueCount+funcABIAt : funcABIValueCount+pEnd : funcABIValueCount+pEnd],
+			Results:      funcABIValues[funcABIValueCount+pEnd : funcABIValueCount+rEnd : funcABIValueCount+rEnd],
+			TypeIndex:    typeIndex.Index,
+			HasTypeIndex: true,
+		}
 		funcABIAt = rEnd
 		key, ok := typeKeys.key(m, typeIndex.Index)
 		if !ok {
@@ -295,13 +343,18 @@ func compileDirectLazy(
 			return nil, false, nil
 		}
 		c.FuncTypeID[li] = key
+		snapTypeIDs[li] = key
 	}
 	c.maxParamSlots = maxParams
 	c.maxResultSlots = maxResults
 
 	// Globals (i32/i64/f32/f64/v128 constant initializers).
+	var snapGlobals []GlobalDef
 	if len(m.Globals) != 0 {
-		c.Globals = make([]GlobalDef, len(m.Globals))
+		nGlob := len(m.Globals)
+		allGlobals := make([]GlobalDef, 2*nGlob)
+		c.Globals = allGlobals[:nGlob:nGlob]
+		snapGlobals = allGlobals[nGlob : 2*nGlob : 2*nGlob]
 		for i := range m.Globals {
 			gDesc, abiType, ok := directValDesc(m.Globals[i].Type.Type)
 			if !ok {
@@ -313,7 +366,7 @@ func compileDirectLazy(
 				_ = lazyState.close()
 				return nil, false, nil
 			}
-			c.Globals[i] = GlobalDef{
+			gd := GlobalDef{
 				Type:           abiType,
 				ValueTypeIndex: internDirectValueType(c, gDesc),
 				HasValueType:   true,
@@ -321,6 +374,8 @@ func compileDirectLazy(
 				Bits:           bits,
 				V128:           v128,
 			}
+			c.Globals[i] = gd
+			snapGlobals[i] = gd
 		}
 	}
 
@@ -414,7 +469,8 @@ func compileDirectLazy(
 	// Memory 0.
 	if len(m.Memories) == 1 {
 		def := memoryDefFromWasm(m.Memories[0])
-		c.memoryDir.defs = []memoryDef{def}
+		state.memDef[0] = def
+		c.memoryDir.defs = state.memDef[:1:1]
 		c.HasMemory = true
 		if def.Min <= uint64(^uint32(0)) {
 			c.MemMinPages = uint32(def.Min)
@@ -484,7 +540,7 @@ func compileDirectLazy(
 	m.DropPostMetadataRetainedData()
 	lazyState.compactCode(wasmBytes)
 	if cfg.maxCompiledMetadataBytes == 0 && len(wasmBytes) < 4<<20 {
-		published, err := publishDirectLazyCompiled(c, fastLazyOK)
+		published, err := publishDirectLazyCompiledBundle(c, state, snapTypes, snapFuncs, snapTypeIDs, snapGlobals, fastLazyOK)
 		return published, true, err
 	}
 	published, err := publishCompilerCompiled(c)

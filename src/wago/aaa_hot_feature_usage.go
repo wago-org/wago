@@ -45,11 +45,12 @@ func analyzeModuleRequirementsWithValidation(m *wasm.Module, analysis *wasm.Vali
 	programmaticCode := false
 	elemStateCount, dataStateCount := 0, 0
 	tableCount, memCount := m.TableCount(), m.MemCount()
+	factBools := make([]bool, 2*tableCount+2*memCount)
 	moduleFacts := &frontend.ModuleFacts{
-		TableGrowUsed:  make([]bool, tableCount),
-		TableExported:  make([]bool, tableCount),
-		MemoryGrowUsed: make([]bool, memCount),
-		MemoryExported: make([]bool, memCount),
+		TableGrowUsed:  factBools[0:tableCount:tableCount],
+		TableExported:  factBools[tableCount : 2*tableCount : 2*tableCount],
+		MemoryGrowUsed: factBools[2*tableCount : 2*tableCount+memCount : 2*tableCount+memCount],
+		MemoryExported: factBools[2*tableCount+memCount : 2*tableCount+2*memCount : 2*tableCount+2*memCount],
 	}
 	atomicWaitHelpers := false
 	indexedFuncRefTest, indexedFuncRefCast := false, false

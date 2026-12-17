@@ -15,7 +15,7 @@ import "unsafe"
 // lookup tables for validateFuncFastAsm without internal self-pointers so
 // stack instances never escape to the heap.
 type fastValidateModuleTables struct {
-	globalsBuf    [128]uint8
+	globalsBuf    [256]uint8
 	globalsLen    int
 	typeSigBuf    [64]uint64
 	typeSigsHeap  []uint64
@@ -82,14 +82,19 @@ func (v *moduleValidator) prepareFastValidateTables(t *fastValidateModuleTables)
 		}
 	}
 
-	v.ensureTypeIndex()
-	if !v.plainFunctionTypes {
+	numTypes := len(v.m.Types)
+	plainTypes := true
+	for i := 0; i < numTypes; i++ {
+		if len(v.m.Types[i].SubTypes) != 1 || v.m.Types[i].SubTypes[0].Comp.Kind != CompFunc {
+			plainTypes = false
+			break
+		}
+	}
+	if !plainTypes {
 		t.typeSigsLen = 0
 		t.funcSigsLen = 0
 		return
 	}
-
-	numTypes := len(v.m.Types)
 	t.typeSigsLen = numTypes
 	var typeSigs []uint64
 	if numTypes <= len(t.typeSigBuf) {

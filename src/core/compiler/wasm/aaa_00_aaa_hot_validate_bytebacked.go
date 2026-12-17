@@ -855,29 +855,119 @@ func decodePendingCodeSection(r *reader, reuse []Func) ([]Func, error) {
 	packBodies := runtime.Compiler == "tinygo" && count >= 64 && r.left() >= 4*bodyChunkSize
 	var bodyChunk []byte
 	sub := reader{budget: r.budget}
-	localRuns := compilerLocalRuns{hint: min(capacity, 32)}
+	localRuns := compilerLocalRuns{hint: min(max(capacity, 1), 64)}
+	data := r.data
+	nData := len(data)
+	localRunWidth := uint64(unsafe.Sizeof(LocalRun{}))
 	for i := uint32(0); i < count; i++ {
-		size, err := r.u32()
-		if err != nil {
+		var size int
+		pos := r.pos
+		if pos < nData {
+			b0 := data[pos]
+			if b0 < 0x80 {
+				size = int(b0)
+				r.pos = pos + 1
+			} else if pos+1 < nData && data[pos+1] < 0x80 {
+				size = int(b0&0x7f) | int(data[pos+1])<<7
+				r.pos = pos + 2
+			} else {
+				u, err := r.u32()
+				if err != nil {
+					return nil, err
+				}
+				size = int(u)
+			}
+		} else {
+			u, err := r.u32()
+			if err != nil {
+				return nil, err
+			}
+			size = int(u)
+		}
+		if size < 0 || size > nData-r.pos {
+			_, err := r.bytes(size)
 			return nil, err
 		}
-		body, err := r.bytes(int(size))
-		if err != nil {
-			return nil, err
-		}
-		start := r.off() - len(body)
-		sub.reset(body)
-		locals, err := localRuns.decode(&sub)
-		if err != nil {
-			return nil, rebaseDecodeError(err, start)
-		}
-		declarations := sub.off()
-		if !sub.has() {
-			return nil, &DecodeError{Code: ErrSectionSizeMismatch, Offset: start + sub.off()}
-		}
-		expression, err := sub.bytes(sub.left())
-		if err != nil {
-			return nil, err
+		start := r.pos
+		body := data[start : start+size]
+		r.pos = start + size
+
+		// Fast path: 0 local runs (body[0] == 0) or small 1-byte scalar runs.
+		var locals Locals
+		var declarations int
+		var expression []byte
+		if size >= 2 && body[0] == 0 {
+			declarations = 1
+			expression = body[1:]
+		} else if size >= 4 && body[0] > 0 && body[0] <= 8 && int(body[0])*2+1 < size &&
+			r.budget != nil && uint64(body[0])*localRunWidth <= r.budget.remaining {
+			nRuns := int(body[0])
+			fastOK := true
+			for k := 0; k < nRuns; k++ {
+				if body[1+2*k] >= 0x80 {
+					fastOK = false
+					break
+				}
+				vt := body[2+2*k]
+				if vt < 0x7c || vt > 0x7f {
+					fastOK = false
+					break
+				}
+			}
+			if fastOK {
+				r.budget.remaining -= uint64(nRuns) * localRunWidth
+				if nRuns > len(localRuns.free) {
+					localRuns.free = make([]LocalRun, max(localRuns.hint, nRuns))
+				}
+				runs := localRuns.free[:0:nRuns]
+				for k := 0; k < nRuns; k++ {
+					cnt := uint32(body[1+2*k])
+					var vt ValType
+					switch body[2+2*k] {
+					case 0x7f:
+						vt = I32
+					case 0x7e:
+						vt = I64
+					case 0x7d:
+						vt = F32
+					case 0x7c:
+						vt = F64
+					}
+					if n := len(runs); n != 0 && runs[n-1].Type == vt {
+						runs[n-1].Count += cnt
+					} else {
+						runs = append(runs, LocalRun{Count: cnt, Type: vt})
+					}
+				}
+				localRuns.free = localRuns.free[len(runs):]
+				locals = Locals{Runs: runs[:len(runs):len(runs)]}
+				declarations = 1 + 2*nRuns
+				expression = body[declarations:]
+			} else {
+				sub.reset(body)
+				var err error
+				locals, err = localRuns.decode(&sub)
+				if err != nil {
+					return nil, rebaseDecodeError(err, start)
+				}
+				declarations = sub.off()
+				if !sub.has() {
+					return nil, &DecodeError{Code: ErrSectionSizeMismatch, Offset: start + sub.off()}
+				}
+				expression = body[declarations:]
+			}
+		} else {
+			sub.reset(body)
+			var err error
+			locals, err = localRuns.decode(&sub)
+			if err != nil {
+				return nil, rebaseDecodeError(err, start)
+			}
+			declarations = sub.off()
+			if !sub.has() {
+				return nil, &DecodeError{Code: ErrSectionSizeMismatch, Offset: start + sub.off()}
+			}
+			expression = body[declarations:]
 		}
 		if packBodies && len(expression) <= bodyChunkSize {
 			if len(bodyChunk) < len(expression) {
