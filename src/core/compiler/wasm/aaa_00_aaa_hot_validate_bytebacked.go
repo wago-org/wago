@@ -280,7 +280,7 @@ func (v *moduleValidator) validateConstExprDirectWithGlobalLimit(e directConstEx
 	}
 }
 
-func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, widths memargWidths, multiMemory bool, segmentCounts *validationSegmentCounts, op *directOp) error {
+func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, widths memargWidths, multiMemory bool, segmentCounts *validationSegmentCounts, op *directOp, scratch *scalarRunScratch) error {
 	widths.multiMemory = multiMemory
 	v.localParams = ft.Params
 	v.localRuns = body.locals.Runs
@@ -293,31 +293,31 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 		return v.verr(ErrInvalidLimitRange, "parameter and local count exceeds configured limit")
 	}
 	v.prepareLocalLookup()
+	facts := v.analysisFacts()
 	for _, run := range body.locals.Runs {
+		if eff := scalarLocalEffect(run.Type); eff != effectNone {
+			if eff == effectV128 && facts != nil {
+				facts.Flags |= ValidatedFuncUsesSIMD
+			}
+			continue
+		}
 		if err := v.validateValType(run.Type); err != nil {
 			return err
+		}
+		if facts != nil && run.Type.Kind() == ValRef {
+			facts.Flags |= ValidatedFuncNeedsDetailedRequirements
 		}
 	}
 	v.resetLocalInitialization()
 	v.pushCtrl(ctrlFunc, nil, ft.Results)
 	v.rd.reset(body.body)
 	r := &v.rd
-	facts := v.analysisFacts()
 	var scalarLocals []effectValue
-	var address ValType
-	if len(body.body) >= 32 {
-		var localStorage [128]effectValue
-		localLimit := uint64(32)
-		if len(body.body) >= 128 {
-			localLimit = uint64(len(localStorage))
-		}
-		scalarLocals = v.scalarRunLocals(localStorage[:min(localLimit, v.localCount)])
-		if properties, ok := v.memoryProperties(0); ok {
-			address = I32
-			if properties&externTypeAddr64 != 0 {
-				address = I64
-			}
-		}
+	var address effectValue
+	if scratch != nil && len(body.body) >= 8 {
+		localLimit := uint64(len(scratch.localBuf))
+		scalarLocals = v.scalarRunLocals(scratch.localBuf[:min(localLimit, v.localCount)])
+		address = scratch.addrEff
 	}
 	if facts != nil {
 		for {
@@ -330,7 +330,10 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 			// Immediate-free scalar operations need neither a decoded instruction
 			// payload nor the general control/memory dispatcher.
 			if scalarLocals != nil {
-				v.stepScalarRun(r, scalarLocals, address, facts)
+				v.stepScalarRunWithBuf(r, scalarLocals, address, facts, &scratch.sbuf)
+				if len(v.ctrls) == 0 {
+					continue
+				}
 			}
 			if r.pos < len(r.data) {
 				opcode := r.data[r.pos]
@@ -408,7 +411,10 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 			return nil
 		}
 		if scalarLocals != nil {
-			v.stepScalarRun(r, scalarLocals, address, facts)
+			v.stepScalarRunWithBuf(r, scalarLocals, address, facts, &scratch.sbuf)
+			if len(v.ctrls) == 0 {
+				continue
+			}
 		}
 		if r.pos < len(r.data) {
 			opcode := r.data[r.pos]
@@ -771,8 +777,10 @@ func (s *CompilerDecodeScratch) decodeForValidationMode(data []byte, features Va
 		return nil, err
 	}
 	dm.populateCodeBodies()
-	if err = validateBranchHints(&dm.m); err != nil {
-		return nil, err
+	if len(dm.m.Customs) != 0 {
+		if err = validateBranchHints(&dm.m); err != nil {
+			return nil, err
+		}
 	}
 	return &dm.m, nil
 }

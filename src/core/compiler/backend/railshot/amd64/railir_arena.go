@@ -76,9 +76,18 @@ func releaseIRPair(main, tmp *coreruntime.ScratchArena) {
 // irArenaMake allocates a zeroed slice of n pointer-free T elements from the
 // off-heap ScratchArena, falling back to the Go heap if the arena is exhausted.
 func irArenaMake[T any](a *coreruntime.ScratchArena, n int) []T {
-	s := irArenaMakeNoZero[T](a, n)
-	clear(s)
-	return s
+	if n <= 0 {
+		return nil
+	}
+	var zero T
+	elemSize := int(unsafe.Sizeof(zero))
+	align := int(unsafe.Alignof(zero))
+	if a != nil && elemSize > 0 && n <= (1<<30)/elemSize {
+		if buf := a.AllocAlignedZeroed(n*elemSize, align); buf != nil {
+			return unsafe.Slice((*T)(unsafe.Pointer(&buf[0])), n)
+		}
+	}
+	return make([]T, n)
 }
 
 // irArenaMakeNoZero allocates an unzeroed slice of n pointer-free T elements

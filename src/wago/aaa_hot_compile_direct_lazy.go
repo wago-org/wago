@@ -92,17 +92,40 @@ func directTypeDescriptors(m *wasm.Module) ([]DefinedTypeDescriptor, bool) {
 // mutable-globals, etc.) and only excludes structural features that require
 // the cold full-staging compiler (GC, EH, Threads, MultiMemory, Memory64,
 // Table64, imports, tables, elements, start, or guard-paged memory.grow).
-func isDirectLazyCandidate(cfg *RuntimeConfig, m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis, required CoreFeatures, features frontend.Features, boundsMode BoundsCheckMode) bool {
+func isDirectLazyCandidate(cfg *RuntimeConfig, m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis, requirements *moduleRequirements, features frontend.Features, boundsMode BoundsCheckMode) bool {
+	required := requirements.features
 	const coldFeatures = CoreFeatureGC | CoreFeatureTypedFunctionReferences | CoreFeatureExceptionHandling |
 		CoreFeatureThreads | CoreFeatureMultiMemory | CoreFeatureMemory64 | CoreFeatureTable64 | CoreFeatureReferenceTypes
 	if compiledArchitecture == 4 || required&coldFeatures != 0 || required&^cfg.features != 0 ||
 		(required.IsEnabled(CoreFeatureSIMD) && !features.SIMD) ||
 		(required.IsEnabled(CoreFeatureTailCall) && !features.TailCalls) ||
 		m.UsesCompactImports || len(m.Code) == 0 ||
-		len(m.Imports) != 0 || m.TableCount() != 0 || len(m.Elements) != 0 || m.Start != nil ||
+		len(m.Imports) != 0 || m.TableCount() > 1 ||
 		m.MemCount() > 1 || m.TagCount() != 0 ||
 		analysis.Flags()&wasm.ValidatedFuncUsesRefFunc != 0 {
 		return false
+	}
+	if len(m.Tables) == 1 {
+		tt := m.Tables[0].Type
+		if m.Tables[0].Init != nil || tt.Limits.Addr64 || tt.Ref != wasm.FuncRef.Ref() || tt.Limits.Min > 1<<20 || (tt.Limits.HasMax && tt.Limits.Max > uint64(maxInt())) {
+			return false
+		}
+		for i := range m.Exports {
+			if m.Exports[i].Index.Kind == wasm.ExternTable {
+				return false
+			}
+		}
+	}
+	if len(m.Elements) != 0 {
+		if requirements.elemStateCount != 0 {
+			return false
+		}
+		for i := range m.Elements {
+			e := &m.Elements[i]
+			if e.Mode.Kind != wasm.ElemActive || e.Mode.Table != 0 || e.Kind.Kind != wasm.ElemFuncs {
+				return false
+			}
+		}
 	}
 	for _, custom := range m.Customs {
 		if custom.Name == "metadata.code.branch_hint" {
@@ -167,29 +190,36 @@ func compileDirectLazy(
 	if compiledArchitecture == 4 || requirements.features.IsEnabled(CoreFeatureTailCall) {
 		railshotConfigureNativeTail(requirements.features, cfg, &compileOptions)
 	}
-	lazyState, err := newCompiledLazyState(m, compileOptions, validationAnalysis)
-	if err != nil {
-		return nil, true, wrapContextError("compile", err)
+	var lazyState *compiledLazyState
+	var err error
+	totalBody := 0
+	for i := range m.Code {
+		totalBody += len(m.Code[i].BodyBytes)
+	}
+	canDefer := (m.Start == nil || isStartFunctionInfallible(m, int(*m.Start))) && (len(wasmBytes) < 256<<10 || totalBody*2 >= len(wasmBytes))
+	if canDefer {
+		isolatedTbl := len(m.Tables) == 1 && (cfg.optimizations == nil || cfg.optimizations["immutable-table"]) &&
+			validationAnalysis.Flags()&wasm.ValidatedFuncUsesBulkMemory == 0
+		lazyState = newDeferredCompiledLazyState(m, compileOptions, validationAnalysis, isolatedTbl)
+	} else {
+		lazyState, err = newCompiledLazyState(m, compileOptions, validationAnalysis)
+		if err != nil {
+			return nil, true, wrapContextError("compile", err)
+		}
 	}
 	if lazyState == nil {
 		return nil, false, nil
 	}
-	keepLazy := false
-	defer func() {
-		if !keepLazy {
-			_ = lazyState.close()
-		}
-	}()
 	lazyEntry, lazyInternal := lazyState.entrySlices()
 	c := newCompilerCompiled()
 	c.ensureCompileIndexes().lazy = lazyState
 	c.Entry = lazyEntry
 	c.InternalEntry = lazyInternal
+	c.preparedIsolatedTables = lazyState.preparedIsolatedTables()
 	c.registerABIDisabled = goruntime.GOARCH == "riscv64" || (cfg.optimizations != nil && !cfg.optimizations["reg-abi"])
 	c.Types = types
 	c.Exports = make(map[string]int, len(m.Exports))
 	c.Names = m.NameSec
-	c.GlobalExports = make(map[string]int)
 	c.hasTableExportMetadata = true
 	c.boundsMode = boundsMode
 	c.independentInstances = cfg.independentInstances
@@ -210,6 +240,7 @@ func compileDirectLazy(
 	funcABIValueCount := 0
 	for _, typeIndex := range m.FuncTypes {
 		if typeIndex.Rec || uint64(typeIndex.Index) >= uint64(len(types)) {
+			_ = lazyState.close()
 			return nil, false, nil
 		}
 		sig := &types[typeIndex.Index]
@@ -260,6 +291,7 @@ func compileDirectLazy(
 		funcABIAt = rEnd
 		key, ok := typeKeys.key(m, typeIndex.Index)
 		if !ok {
+			_ = lazyState.close()
 			return nil, false, nil
 		}
 		c.FuncTypeID[li] = key
@@ -273,10 +305,12 @@ func compileDirectLazy(
 		for i := range m.Globals {
 			gDesc, abiType, ok := directValDesc(m.Globals[i].Type.Type)
 			if !ok {
+				_ = lazyState.close()
 				return nil, false, nil
 			}
 			bits, v128, ok := evalDirectConstValue(m.Globals[i].Init, m.Globals[i].Type.Type)
 			if !ok {
+				_ = lazyState.close()
 				return nil, false, nil
 			}
 			c.Globals[i] = GlobalDef{
@@ -307,7 +341,73 @@ func compileDirectLazy(
 			}
 			c.memoryDir.exports[ex.Name] = int(ex.Index.Index)
 		default:
+			_ = lazyState.close()
 			return nil, false, nil
+		}
+	}
+
+	// Table 0 (local non-exported funcref table).
+	if len(m.Tables) == 1 {
+		tt := m.Tables[0].Type
+		c.HasTable = true
+		c.TableSize = int(tt.Limits.Min)
+		c.TableType = ValFuncRef
+		c.TableValueTypeIndex = internDirectValueType(c, ValueTypeDescriptor{
+			Kind: ValueTypeReference,
+			Ref:  ReferenceTypeDescriptor{Nullable: true, Heap: HeapTypeDescriptor{Abstract: AbstractHeapFunc}},
+		})
+		c.TableHasValueType = true
+		c.TableHasMax = tt.Limits.HasMax
+		c.TableMax = tt.Limits.Min
+		if tt.Limits.HasMax {
+			c.TableMax = tt.Limits.Max
+		}
+		c.NeedsFuncRefDescs = true
+	}
+
+	// Active funcref element segments targeting table 0.
+	fastLazyOK := !c.HasStart || c.startInfallible
+	if len(m.Elements) != 0 {
+		c.Elems = make([]ElemInit, 0, len(m.Elements))
+		tableMin := uint64(c.TableSize)
+		totalFuncs := uint64(len(c.Funcs))
+		for i := range m.Elements {
+			e := &m.Elements[i]
+			off, _, ok := evalDirectConstValue(e.Mode.Offset, wasm.I32)
+			if !ok {
+				_ = lazyState.close()
+				return nil, false, nil
+			}
+			var values []RefInit
+			if len(e.Kind.Funcs) != 0 {
+				values = make([]RefInit, len(e.Kind.Funcs))
+				for j, fidx := range e.Kind.Funcs {
+					values[j] = RefInit{FuncIndex: uint32(fidx)}
+					if uint64(fidx) >= totalFuncs {
+						fastLazyOK = false
+					}
+				}
+			}
+			if !c.HasTable || off+uint64(len(values)) > tableMin {
+				fastLazyOK = false
+			}
+			c.Elems = append(c.Elems, ElemInit{
+				TableIndex: 0,
+				RefType:    ValFuncRef,
+				Mode:       ElemModeActive,
+				Offset:     OffsetInit{Base: uint32(off)},
+				Values:     values,
+			})
+		}
+	}
+
+	// Local start function.
+	if m.Start != nil {
+		c.HasStart = true
+		c.StartLocalFunc = int(*m.Start)
+		c.startInfallible = isStartFunctionInfallible(m, c.StartLocalFunc)
+		if !c.startInfallible {
+			fastLazyOK = false
 		}
 	}
 
@@ -351,11 +451,16 @@ func compileDirectLazy(
 				continue
 			}
 			if d.Mode.Mem != 0 {
+				_ = lazyState.close()
 				return nil, false, nil
 			}
 			off, _, ok := evalDirectConstValue(d.Mode.Offset, wasm.I32)
 			if !ok {
+				_ = lazyState.close()
 				return nil, false, nil
+			}
+			if !c.HasMemory || off > ^uint64(0)-uint64(len(d.Init)) || off+uint64(len(d.Init)) > uint64(c.MemMinPages)*65536 {
+				fastLazyOK = false
 			}
 			c.Data = append(c.Data, DataInit{
 				MemoryIndex: 0,
@@ -365,6 +470,9 @@ func compileDirectLazy(
 		}
 	}
 
+	if c.HasStart && !c.StartIsImport && !c.startInfallible {
+		_ = lazyState.ensureCompiledStart(c.StartLocalFunc)
+	}
 	lazyState.trimAfterMetadata(m)
 	if guardPageBuilt && cfg.boundsChecks == BoundsChecksSignalsBased {
 		c.codeCache.flags |= compiledCacheGuardMemory
@@ -373,9 +481,12 @@ func compileDirectLazy(
 		c.codeCache.stagedFeatures |= CoreFeatureTailCall
 	}
 	installCompilerCompiledFinalizer(c)
-	keepLazy = true
 	m.DropPostMetadataRetainedData()
 	lazyState.compactCode(wasmBytes)
+	if cfg.maxCompiledMetadataBytes == 0 && len(wasmBytes) < 4<<20 {
+		published, err := publishDirectLazyCompiled(c, fastLazyOK)
+		return published, true, err
+	}
 	published, err := publishCompilerCompiled(c)
 	return published, true, err
 }
@@ -437,7 +548,7 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 		boundsMode := effectiveCompileBoundsMode(cfg.boundsChecks, m)
 		skipDirectLazyForGCOpt := buildfeatures.GC != 0 && requirements.features.IsEnabled(CoreFeatureGC) && cfg.features.IsEnabled(CoreFeatureGC) &&
 			validationAnalysis.Flags()&(wasm.ValidatedFuncHasDirectCall|wasm.ValidatedFuncHasLoop) != 0 && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH)
-		if !skipDirectLazyForGCOpt && isDirectLazyCandidate(cfg, m, &validationAnalysis, requirements.features, features, boundsMode) {
+		if !skipDirectLazyForGCOpt && isDirectLazyCandidate(cfg, m, &validationAnalysis, &requirements, features, boundsMode) {
 			if compiled, handled, err := compileDirectLazy(cfg, wasmBytes, m, &validationAnalysis, &requirements, features, workers, boundsMode); handled {
 				return compiled, err
 			}

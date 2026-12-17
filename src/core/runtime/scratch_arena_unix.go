@@ -9,15 +9,19 @@
 
 package runtime
 
-import "fmt"
+import (
+	"fmt"
+	goruntime "runtime"
+)
 
 // ScratchArena is Railshot v2's off-heap Arena A: a zero-Go-pointer bump
 // allocator over anonymous mmap memory. Reset is O(1) between functions and
 // Reclaim returns physical pages to the OS after compile bursts.
 type ScratchArena struct {
-	mem       []byte
-	off       int
-	highWater int
+	mem        []byte
+	off        int
+	highWater  int
+	dirtyWater int
 }
 
 // NewScratchArena reserves an off-heap scratch arena of at least capacity bytes.
@@ -57,7 +61,32 @@ func (a *ScratchArena) AllocAligned(n, align int) []byte {
 	if end > a.highWater {
 		a.highWater = end
 	}
+	if end > a.dirtyWater {
+		a.dirtyWater = end
+	}
 	return a.mem[start:end:end]
+}
+
+// AllocAlignedZeroed reserves n zeroed bytes aligned to align. Bytes beyond
+// dirtyWater are freshly mapped zero pages from the OS and need no clearing.
+func (a *ScratchArena) AllocAlignedZeroed(n, align int) []byte {
+	if a == nil || n < 0 {
+		return nil
+	}
+	prevDirty := a.dirtyWater
+	buf := a.AllocAligned(n, align)
+	if buf == nil {
+		return nil
+	}
+	start := a.off - n
+	if start < prevDirty {
+		zeroEnd := n
+		if prevDirty-start < zeroEnd {
+			zeroEnd = prevDirty - start
+		}
+		clear(buf[:zeroEnd])
+	}
+	return buf
 }
 
 // Used returns the current bump offset in bytes.
@@ -125,6 +154,9 @@ func (a *ScratchArena) Reclaim() {
 		_ = madviseFreeReusable(a.mem[:end])
 	}
 	a.highWater = 0
+	if goruntime.GOOS == "linux" {
+		a.dirtyWater = 0
+	}
 }
 
 // Close unmaps the scratch arena and releases all virtual and physical memory.
@@ -136,5 +168,6 @@ func (a *ScratchArena) Close() error {
 	a.mem = nil
 	a.off = 0
 	a.highWater = 0
+	a.dirtyWater = 0
 	return munmap(mem)
 }

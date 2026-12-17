@@ -920,6 +920,7 @@ type scratch struct {
 	mappedOperands        bool   // amortize mapping setup across a nontrivial module
 	taskDirectCalls       bool   // local direct calls cannot yield to a TinyGo task
 	v6GCABI               bool   // cached WAGO_GC_PROFILE != "" per module compile
+	skipRailIR            bool
 	calleeSavedGP         regMask
 	calleeSavedFP         regMask
 	calleeClobbers        []irCalleeClobber
@@ -3936,7 +3937,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// local runs. Reuse that result.
 	nLocals := hints.nLocals
 
-	if pinLocals && railIREnabled {
+	if pinLocals && railIREnabled && !sc.skipRailIR {
 		if rCode, rRelocs, rInternal, rErr := tryCompileRailIR(
 			m, funcIdx, c.BodyBytes, ft, nLocals,
 			hostAdapter, guardMode, interruptible, modGlobals, hints,

@@ -120,6 +120,12 @@ func releaseLazyScratchArena(a *coreruntime.ScratchArena) {
 // NewLazyCompiler initializes a lazy ARM64 compiler for a validated module.
 // Zero machine code is emitted and zero RX pages are faulted.
 func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.ValidatedModuleAnalysis) (*LazyCompiler, error) {
+	return NewLazyCompilerWithEntries(m, opts, analysis, nil, nil)
+}
+
+// NewLazyCompilerWithEntries initializes a lazy ARM64 compiler using pre-allocated
+// entry and internalEntry slices when provided.
+func NewLazyCompilerWithEntries(m *wasm.Module, opts CompileOptions, analysis *wasm.ValidatedModuleAnalysis, entry, internalEntry []int) (*LazyCompiler, error) {
 	if !opts.ARM64FeaturesSet {
 		opts.ARM64Features = shared.ARM64HostFeatures()
 	}
@@ -227,7 +233,9 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 		}
 		csFP = calleeSavedFPMask
 	}
-	entry, internalEntry := shared.ModuleEntries(n)
+	if len(entry) != n || len(internalEntry) != n {
+		entry, internalEntry = shared.ModuleEntries(n)
+	}
 	return &LazyCompiler{
 		m:               m,
 		numFuncs:        n,
@@ -326,6 +334,18 @@ func (lc *LazyCompiler) RequiresLSE() bool {
 // in a single incremental MAP_JIT batch. Returns the number of newly compiled
 // functions.
 func (lc *LazyCompiler) EnsureReachable(roots ...int) (int, error) {
+	return lc.ensureReachable(roots, false)
+}
+
+// EnsureReachableStart compiles a module's start function and its reachable
+// callees. Strictly start-only functions (unreachable from exports or tables)
+// skip RailIR SSA/regalloc in favor of the single-pass compiler so one-shot
+// initialization compiles rapidly without affecting steady-state execution.
+func (lc *LazyCompiler) EnsureReachableStart(startLocalIdx int) (int, error) {
+	return lc.ensureReachable([]int{startLocalIdx}, true)
+}
+
+func (lc *LazyCompiler) ensureReachable(roots []int, isStart bool) (int, error) {
 	if lc == nil || len(roots) == 0 {
 		return 0, nil
 	}
@@ -381,10 +401,89 @@ func (lc *LazyCompiler) EnsureReachable(roots ...int) (int, error) {
 		return 0, err
 	}
 
-	if err := lc.compileAndPublishBatchLocked(batch); err != nil {
+	var skipRailIR []bool
+	if isStart && len(roots) == 1 {
+		skipRailIR = lc.startOnlySkipSetLocked(roots[0], batch)
+	}
+	if err := lc.compileAndPublishBatchLocked(batch, skipRailIR); err != nil {
 		return 0, err
 	}
 	return len(batch), nil
+}
+
+func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) []bool {
+	n := len(lc.m.Code)
+	if startLocalIdx < 0 || startLocalIdx >= n {
+		return nil
+	}
+	exportReachable := make([]bool, n)
+	queue := make([]int, 0, len(lc.m.Exports)+8)
+	mark := func(localIdx int) {
+		if localIdx >= 0 && localIdx < n && !exportReachable[localIdx] {
+			exportReachable[localIdx] = true
+			queue = append(queue, localIdx)
+		}
+	}
+	for i := range lc.m.Exports {
+		if lc.m.Exports[i].Index.Kind == wasm.ExternFunc {
+			localIdx := int(lc.m.Exports[i].Index.Index) - lc.importedFuncs
+			if localIdx != startLocalIdx {
+				mark(localIdx)
+			}
+		}
+	}
+	for i := range lc.m.Elements {
+		e := &lc.m.Elements[i]
+		if e.Kind.Kind != wasm.ElemFuncs {
+			return nil
+		}
+		for _, fidx := range e.Kind.Funcs {
+			mark(int(fidx) - lc.importedFuncs)
+		}
+	}
+	if n <= 256 {
+		hasAnalysis := lc.analysis != nil && lc.analysis.ValidFor(lc.m)
+		const directCallMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasTailCall
+		var imm wasm.InstructionImmediate
+		for head := 0; head < len(queue); head++ {
+			fIdx := queue[head]
+			if hasAnalysis && lc.analysis.Func(fIdx).Flags&directCallMask == 0 {
+				continue
+			}
+			body := lc.m.Code[fIdx].BodyBytes
+			if len(body) == 0 {
+				continue
+			}
+			r := wasm.NewReader(body)
+			for r.HasNext() {
+				op, err := r.Byte()
+				if err != nil || lc.classifier.ClassifyInto(r, op, &imm) != nil {
+					break
+				}
+				if imm.Kind == wasm.InstrCall || imm.Kind == wasm.InstrReturnCall {
+					mark(int(imm.Index) - lc.importedFuncs)
+				}
+			}
+		}
+		skip := make([]bool, n)
+		anySkip := false
+		for _, fIdx := range batch {
+			if !exportReachable[fIdx] {
+				skip[fIdx] = true
+				anySkip = true
+			}
+		}
+		if !anySkip {
+			return nil
+		}
+		return skip
+	}
+	if exportReachable[startLocalIdx] {
+		return nil
+	}
+	skip := make([]bool, n)
+	skip[startLocalIdx] = true
+	return skip
 }
 
 func (lc *LazyCompiler) collectReachableUncompiledLocked(roots []int) []int {
@@ -506,7 +605,7 @@ type lazyCompiledFunc struct {
 	directPreparedBounded bool
 }
 
-func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
+func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []bool) error {
 	owner := takeSerialCompileScratch()
 	defer releaseSerialCompileScratch(owner)
 
@@ -544,6 +643,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		sc.calleeSavedGP = 0
 		sc.calleeSavedFP = 0
 		sc.calleeClobbers = nil
+		sc.skipRailIR = false
 		if sc.railIR != nil {
 			releaseIRFunc(sc.railIR)
 			sc.railIR = nil
@@ -819,6 +919,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			needAdapter = lc.hostAdapters[fIdx] || lc.tableTargetsQueued || moduleHasTailCall
 		}
 		sc.lazyCompile = true
+		sc.skipRailIR = skipRailIR != nil && skipRailIR[fIdx]
 		sc.arm64Features = lc.opts.ARM64Features
 		fnCode, rl, internalOff, err := compileFunc(
 			lc.m, lc.opts.Codegen.Module.GCTypeLayouts, fIdx,

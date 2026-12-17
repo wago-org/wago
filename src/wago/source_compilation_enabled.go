@@ -976,7 +976,7 @@ func compileWithValidatedModuleInner(
 	}
 	if useLazy {
 		if compiled.HasStart && !compiled.StartIsImport && !compiled.startInfallible {
-			_ = lazyState.ensureCompiled1(compiled.StartLocalFunc)
+			_ = lazyState.ensureCompiledStart(compiled.StartLocalFunc)
 		}
 		m.DropPostMetadataRetainedData()
 		lazyState.compactCode(wasmBytes)

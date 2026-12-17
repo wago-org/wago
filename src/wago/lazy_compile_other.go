@@ -18,6 +18,9 @@ type compiledLazyState struct{}
 func newCompiledLazyState(*wasm.Module, railshotCompileOptions, *wasm.ValidatedModuleAnalysis) (*compiledLazyState, error) {
 	return nil, nil
 }
+func newDeferredCompiledLazyState(*wasm.Module, railshotCompileOptions, *wasm.ValidatedModuleAnalysis, bool) *compiledLazyState {
+	return nil
+}
 
 func (*compiledLazyState) preparedIsolatedTables() bool { return false }
 
@@ -28,5 +31,6 @@ func (*compiledLazyState) reserveBase() (uintptr, error)  { return 0, nil }
 func (*compiledLazyState) usedBytes() int                 { return 0 }
 func (*compiledLazyState) ensureCompiled(...int) error    { return nil }
 func (*compiledLazyState) ensureCompiled1(int) error      { return nil }
+func (*compiledLazyState) ensureCompiledStart(int) error  { return nil }
 func (*compiledLazyState) compiledCount() int             { return 0 }
 func (*compiledLazyState) close() error                   { return nil }

@@ -100,9 +100,11 @@ const idleValidatorControlBytes = 64 << 10
 // validations proceed with their own buffers. The idle frames hold no slices
 // into a previous module.
 var idleValidatorControl struct {
-	claimed atomic.Bool
-	frames  []ctrlFrame
-	fv      funcValidator
+	claimed    atomic.Bool
+	frames     []ctrlFrame
+	fv         funcValidator
+	scratch    scalarRunScratch
+	fastTables fastValidateModuleTables
 }
 
 type validationSegmentCounts struct {
