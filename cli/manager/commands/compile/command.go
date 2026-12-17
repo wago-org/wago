@@ -52,7 +52,7 @@ func Command(environment Environment) *command.Cmd {
 		{Name: "ape-os", Arg: "<list>", Help: "comma-separated OSes for --ape (windows, darwin, linux, bios; or: default, unix, all)"},
 		{Name: "ape-arch", Arg: "<list>", Help: "comma-separated arches for --ape (amd64, arm64, riscv64; or: default, all)"},
 		{Name: "ape-targets", Arg: "<list>", Help: "explicit comma-separated os/arch targets for --ape (mutually exclusive with --ape-os/--ape-arch)"},
-		{Name: "ape-compress", Arg: "<mode>", Help: "compression for --ape Unix payloads: gzip (default) | none"},
+		{Name: "ape-compress", Arg: "<mode>", Help: "compression for --ape Unix payloads: zstd (default) | gzip | none"},
 		{Name: "invoke", Short: "e", Arg: "<name>", Help: "exported function to call"},
 		{Name: "core", Arg: "<version>", Help: "WebAssembly core feature set: 2 | 3 (default: best supported)"},
 		{Name: cpuBaselineFlag, Bool: true, Help: "use only baseline CPU features (SSE2 on amd64; ARMv8.0+NEON on arm64)"},

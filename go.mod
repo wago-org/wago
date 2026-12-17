@@ -7,6 +7,8 @@ require (
 	golang.org/x/sys v0.30.0
 )
 
+require github.com/klauspost/compress v1.18.0 // indirect
+
 // Local development checkout for apgo until github.com/JairusSW/apgo is published.
 replace github.com/JairusSW/apgo => ../../Go/apgo
 
