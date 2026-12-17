@@ -411,6 +411,45 @@ func (lc *LazyCompiler) ensureReachable(roots []int, isStart bool) (int, error) 
 	return len(batch), nil
 }
 
+func (lc *LazyCompiler) isNoreturnFuncLocked(fIdx int) bool {
+	body := lc.compact.bodyBytes(lc.m, fIdx)
+	if len(body) < 2 || body[len(body)-2] != 0x00 || body[len(body)-1] != 0x0b {
+		return false
+	}
+	r := wasm.NewReader(body)
+	var imm wasm.InstructionImmediate
+	depth := 0
+	for r.HasNext() {
+		op, err := r.Byte()
+		if err != nil {
+			return false
+		}
+		if op == 0x0b {
+			depth--
+			continue
+		}
+		if op == 0x05 {
+			continue
+		}
+		if lc.classifier.ClassifyInto(r, op, &imm) != nil {
+			return false
+		}
+		switch imm.Kind {
+		case wasm.InstrBlock, wasm.InstrLoop, wasm.InstrIf:
+			depth++
+		case wasm.InstrReturn, wasm.InstrReturnCall, wasm.InstrReturnCallIndirect, wasm.InstrReturnCallRef:
+			return false
+		case wasm.InstrBr, wasm.InstrBrIf:
+			if int(imm.Index) >= depth {
+				return false
+			}
+		case wasm.InstrBrTable:
+			return false
+		}
+	}
+	return true
+}
+
 func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) []bool {
 	n := len(lc.m.Code)
 	if startLocalIdx < 0 || startLocalIdx >= n {
@@ -432,43 +471,62 @@ func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) [
 			}
 		}
 	}
-	for i := range lc.m.Elements {
-		e := &lc.m.Elements[i]
-		if e.Kind.Kind != wasm.ElemFuncs {
-			return nil
-		}
-		for _, fidx := range e.Kind.Funcs {
-			mark(int(fidx) - lc.importedFuncs)
-		}
-	}
 	if n <= 256 {
+		noreturn := make([]bool, n)
+		for i := 0; i < n; i++ {
+			noreturn[i] = lc.isNoreturnFuncLocked(i)
+		}
 		hasAnalysis := lc.analysis != nil && lc.analysis.ValidFor(lc.m)
-		const directCallMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasTailCall
+		const callMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasTailCall | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasCallRef
 		var imm wasm.InstructionImmediate
+		elemsQueued := false
 		for head := 0; head < len(queue); head++ {
 			fIdx := queue[head]
-			if hasAnalysis && lc.analysis.Func(fIdx).Flags&directCallMask == 0 {
+			if noreturn[fIdx] {
 				continue
 			}
-			body := lc.m.Code[fIdx].BodyBytes
+			if hasAnalysis && lc.analysis.Func(fIdx).Flags&callMask == 0 {
+				continue
+			}
+			body := lc.compact.bodyBytes(lc.m, fIdx)
 			if len(body) == 0 {
 				continue
 			}
 			r := wasm.NewReader(body)
 			for r.HasNext() {
 				op, err := r.Byte()
-				if err != nil || lc.classifier.ClassifyInto(r, op, &imm) != nil {
+				if err != nil {
 					break
 				}
-				if imm.Kind == wasm.InstrCall || imm.Kind == wasm.InstrReturnCall {
+				if op == 0x0b || op == 0x05 {
+					continue
+				}
+				if lc.classifier.ClassifyInto(r, op, &imm) != nil {
+					break
+				}
+				switch imm.Kind {
+				case wasm.InstrCall, wasm.InstrReturnCall:
 					mark(int(imm.Index) - lc.importedFuncs)
+				case wasm.InstrCallIndirect, wasm.InstrReturnCallIndirect, wasm.InstrCallRef, wasm.InstrReturnCallRef:
+					if !elemsQueued {
+						elemsQueued = true
+						for i := range lc.m.Elements {
+							e := &lc.m.Elements[i]
+							if e.Kind.Kind != wasm.ElemFuncs {
+								return nil
+							}
+							for _, fidx := range e.Kind.Funcs {
+								mark(int(fidx) - lc.importedFuncs)
+							}
+						}
+					}
 				}
 			}
 		}
 		skip := make([]bool, n)
 		anySkip := false
 		for _, fIdx := range batch {
-			if !exportReachable[fIdx] {
+			if !exportReachable[fIdx] || noreturn[fIdx] {
 				skip[fIdx] = true
 				anySkip = true
 			}
