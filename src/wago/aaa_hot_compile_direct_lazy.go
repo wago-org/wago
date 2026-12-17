@@ -33,6 +33,8 @@ type directLazyState struct {
 	pre       preallocLazyInstance
 	indexes   compiledCacheIndexes
 	compact   compactActiveData
+	lazyState compiledLazyState
+	entryBuf  [16]int
 	memDef    [1]memoryDef
 }
 
@@ -216,6 +218,7 @@ func compileDirectLazy(
 	if compiledArchitecture == 4 || requirements.features.IsEnabled(CoreFeatureTailCall) {
 		railshotConfigureNativeTail(requirements.features, cfg, &compileOptions)
 	}
+	state := new(directLazyState)
 	var lazyState *compiledLazyState
 	var err error
 	totalBody := 0
@@ -226,7 +229,7 @@ func compileDirectLazy(
 	if canDefer {
 		isolatedTbl := len(m.Tables) == 1 && (cfg.optimizations == nil || cfg.optimizations["immutable-table"]) &&
 			validationAnalysis.Flags()&wasm.ValidatedFuncUsesBulkMemory == 0
-		lazyState = newDeferredCompiledLazyState(m, compileOptions, validationAnalysis, isolatedTbl)
+		lazyState = initDeferredCompiledLazyState(&state.lazyState, m, compileOptions, validationAnalysis, isolatedTbl, state.entryBuf[:])
 	} else {
 		lazyState, err = newCompiledLazyState(m, compileOptions, validationAnalysis)
 		if err != nil {
@@ -237,7 +240,6 @@ func compileDirectLazy(
 		return nil, false, nil
 	}
 	lazyEntry, lazyInternal := lazyState.entrySlices()
-	state := new(directLazyState)
 	trapABI := railshotNativeContextTrapABI()
 	c := &Compiled{
 		nativeContextTrapABI:    trapABI,
@@ -391,10 +393,19 @@ func compileDirectLazy(
 			}
 			c.GlobalExports[ex.Name] = int(ex.Index.Index)
 		case wasm.ExternMem:
-			if c.memoryDir.exports == nil {
-				c.memoryDir.exports = make(map[string]int, 1)
+			if c.memoryDir.exports == nil && !c.memoryDir.hasSingleExport && ex.Index.Index == 0 {
+				c.memoryDir.singleExportName = ex.Name
+				c.memoryDir.hasSingleExport = true
+			} else {
+				if c.memoryDir.exports == nil {
+					c.memoryDir.exports = make(map[string]int, 2)
+					if c.memoryDir.hasSingleExport {
+						c.memoryDir.exports[c.memoryDir.singleExportName] = 0
+						c.memoryDir.hasSingleExport = false
+					}
+				}
+				c.memoryDir.exports[ex.Name] = int(ex.Index.Index)
 			}
-			c.memoryDir.exports[ex.Name] = int(ex.Index.Index)
 		default:
 			_ = lazyState.close()
 			return nil, false, nil
@@ -590,7 +601,8 @@ func compileWithFrontendFeaturesAndInstructions(cfg *RuntimeConfig, wasmBytes []
 			}
 			return nil, wrapContextError("validate", err)
 		}
-		requirements := analyzeModuleRequirementsWithValidation(m, &validationAnalysis)
+		var requirements moduleRequirements
+		analyzeModuleRequirementsWithValidationInto(m, &validationAnalysis, &requirements)
 		if buildfeatures.Custom {
 			required := requirements.features
 			if m.UsesCompactImports {

@@ -2575,7 +2575,13 @@ func (c *Compiled) memoryExportMap() map[string]int {
 	if c == nil || c.memoryDir == nil {
 		return nil
 	}
-	return c.memoryDir.exports
+	if c.memoryDir.exports != nil {
+		return c.memoryDir.exports
+	}
+	if c.memoryDir.hasSingleExport {
+		return map[string]int{c.memoryDir.singleExportName: 0}
+	}
+	return nil
 }
 
 func (c *Compiled) hasExactMemoryExports() bool {

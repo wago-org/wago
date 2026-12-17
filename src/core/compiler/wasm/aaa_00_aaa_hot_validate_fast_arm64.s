@@ -104,6 +104,15 @@ branch_table:
 	B	op_call			// 16: scalarClsCall
 	B	op_misc			// 17: scalarClsMisc
 
+// Threaded dispatch macro for handlers that never set topUnreach (R22==0).
+#define DISPATCH_NEXT \
+	CMP	R1, R0; \
+	BHS	fail; \
+	MOVBU	(R0), R13; \
+	MOVBU	(R11)(R13), R14; \
+	ADD	R14<<2, R12, R15; \
+	JMP	(R15)
+
 op_local_get:
 	ADD	$2, R0, R16
 	CMP	R1, R16
@@ -119,7 +128,7 @@ local_get_idx_ok:
 	MOVB	R14, (R4)(R5)
 	ADD	$1, R5, R5
 	MOVD	R16, R0
-	B	loop
+	DISPATCH_NEXT
 local_get_leb2:
 	ADD	$3, R0, R16
 	CMP	R1, R16
@@ -148,7 +157,7 @@ local_set_idx_ok:
 	BNE	fail
 	MOVD	R15, R5
 	MOVD	R16, R0
-	B	loop
+	DISPATCH_NEXT
 local_set_leb2:
 	ADD	$3, R0, R16
 	CMP	R1, R16
@@ -176,7 +185,7 @@ local_tee_idx_ok:
 	CMP	R14, R17
 	BNE	fail
 	MOVD	R16, R0
-	B	loop
+	DISPATCH_NEXT
 local_tee_leb2:
 	ADD	$3, R0, R16
 	CMP	R1, R16
@@ -199,7 +208,7 @@ op_const_i32:
 	MOVB	R14, (R4)(R5)
 	ADD	$1, R5, R5
 	MOVD	R16, R0
-	B	loop
+	DISPATCH_NEXT
 
 const_i32_leb_slow:
 	ADD	$3, R0, R16
@@ -286,7 +295,7 @@ op_binary:
 	MOVB	R15, (R4)(R16)
 	SUB	$1, R5, R5
 	ADD	$1, R0, R0
-	B	loop
+	DISPATCH_NEXT
 
 op_unary:
 	CMP	R6, R5
@@ -303,7 +312,7 @@ op_unary:
 	ORR	$2, R8, R8
 unary_no_sext:
 	ADD	$1, R0, R0
-	B	loop
+	DISPATCH_NEXT
 
 op_load:
 	CBZ	R7, fail
@@ -327,7 +336,7 @@ op_load:
 	MOVB	R14, (R4)(R15)
 	ORR	$1, R8, R8
 	MOVD	R16, R0
-	B	loop
+	DISPATCH_NEXT
 
 load_leb_slow:
 	ADD	$4, R0, R16
@@ -386,7 +395,7 @@ op_store:
 	MOVD	R15, R5
 	ORR	$1, R8, R8
 	MOVD	R16, R0
-	B	loop
+	DISPATCH_NEXT
 
 store_leb_slow:
 	ADD	$4, R0, R16
@@ -482,7 +491,7 @@ br_if_ok:
 	MOVD	R14, R5			// sp--
 	ORR	$4, R8, R8		// HasControl
 	MOVD	R16, R0
-	B	loop
+	DISPATCH_NEXT
 
 op_block:
 	ADD	$2, R0, R16
@@ -711,11 +720,11 @@ call_params_done:
 	MOVB	R15, (R4)(R17)
 	ADD	$1, R17, R5
 	MOVD	R16, R0
-	B	loop
+	DISPATCH_NEXT
 call_void:
 	MOVD	R17, R5
 	MOVD	R16, R0
-	B	loop
+	DISPATCH_NEXT
 
 op_misc:
 	CMP	$0x01, R13		// nop

@@ -56,7 +56,9 @@ func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures,
 	// Keep the top-level cursor in this frame. TinyGo's conservative collector
 	// can otherwise lose the heap-allocated reader while its backing slice is
 	// still being consumed across allocation-heavy section decoding.
-	r := reader{budget: newDecodeBudget(limits)}
+	var budget decodeBudget
+	initDecodeBudget(&budget, limits)
+	r := reader{budget: &budget}
 	r.reset(data)
 	magic, err := r.bytes(4)
 	if err != nil {
@@ -855,7 +857,7 @@ func decodePendingCodeSection(r *reader, reuse []Func) ([]Func, error) {
 	packBodies := runtime.Compiler == "tinygo" && count >= 64 && r.left() >= 4*bodyChunkSize
 	var bodyChunk []byte
 	sub := reader{budget: r.budget}
-	localRuns := compilerLocalRuns{hint: min(max(capacity, 1), 64)}
+	localRuns := compilerLocalRuns{hint: min(max(capacity, 1), 16)}
 	data := r.data
 	nData := len(data)
 	localRunWidth := uint64(unsafe.Sizeof(LocalRun{}))

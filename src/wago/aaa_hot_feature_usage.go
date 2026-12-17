@@ -18,6 +18,8 @@ type moduleRequirements struct {
 	elemStateCount       int
 	dataStateCount       int
 	moduleFacts          *frontend.ModuleFacts
+	factsStorage         frontend.ModuleFacts
+	factBools            [4]bool
 	atomicWaitHelpers    bool
 	indexedFuncRefTest   bool
 	indexedFuncRefCast   bool
@@ -38,20 +40,34 @@ func analyzeModuleRequirements(m *wasm.Module) moduleRequirements {
 }
 
 func analyzeModuleRequirementsWithValidation(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis) moduleRequirements {
+	var req moduleRequirements
+	analyzeModuleRequirementsWithValidationInto(m, analysis, &req)
+	return req
+}
+
+func analyzeModuleRequirementsWithValidationInto(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis, dst *moduleRequirements) {
 	if m == nil {
-		return moduleRequirements{}
+		*dst = moduleRequirements{}
+		return
 	}
 	var out CoreFeatures
 	programmaticCode := false
 	elemStateCount, dataStateCount := 0, 0
 	tableCount, memCount := m.TableCount(), m.MemCount()
-	factBools := make([]bool, 2*tableCount+2*memCount)
-	moduleFacts := &frontend.ModuleFacts{
+	var factBools []bool
+	if 2*tableCount+2*memCount <= len(dst.factBools) {
+		factBools = dst.factBools[:2*tableCount+2*memCount]
+		clear(factBools)
+	} else {
+		factBools = make([]bool, 2*tableCount+2*memCount)
+	}
+	dst.factsStorage = frontend.ModuleFacts{
 		TableGrowUsed:  factBools[0:tableCount:tableCount],
 		TableExported:  factBools[tableCount : 2*tableCount : 2*tableCount],
 		MemoryGrowUsed: factBools[2*tableCount : 2*tableCount+memCount : 2*tableCount+memCount],
 		MemoryExported: factBools[2*tableCount+memCount : 2*tableCount+2*memCount : 2*tableCount+2*memCount],
 	}
+	moduleFacts := &dst.factsStorage
 	atomicWaitHelpers := false
 	indexedFuncRefTest, indexedFuncRefCast := false, false
 	arm64GCRefTestHelper := false
@@ -264,16 +280,14 @@ func analyzeModuleRequirementsWithValidation(m *wasm.Module, analysis *wasm.Vali
 			break
 		}
 	}
-	return moduleRequirements{
-		features:             out,
-		elemStateCount:       elemStateCount,
-		dataStateCount:       dataStateCount,
-		moduleFacts:          moduleFacts,
-		atomicWaitHelpers:    atomicWaitHelpers || sharedMemoryGrowth,
-		indexedFuncRefTest:   indexedFuncRefTest,
-		indexedFuncRefCast:   indexedFuncRefCast,
-		arm64GCRefTestHelper: arm64GCRefTestHelper,
-	}
+	dst.features = out
+	dst.elemStateCount = elemStateCount
+	dst.dataStateCount = dataStateCount
+	dst.moduleFacts = moduleFacts
+	dst.atomicWaitHelpers = atomicWaitHelpers || sharedMemoryGrowth
+	dst.indexedFuncRefTest = indexedFuncRefTest
+	dst.indexedFuncRefCast = indexedFuncRefCast
+	dst.arm64GCRefTestHelper = arm64GCRefTestHelper
 }
 
 func requiredFeaturesForValidatedFlags(flags wasm.ValidatedFuncFlags) CoreFeatures {

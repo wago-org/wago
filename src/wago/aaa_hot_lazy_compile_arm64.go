@@ -55,17 +55,27 @@ func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis 
 // newDeferredCompiledLazyState creates a lazy compilation handle without
 // faulting backend codegen packages during Compile. The underlying LazyCompiler
 // is initialized on first compilation or code-base materialization.
-func newDeferredCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, isolatedTbl bool) *compiledLazyState {
+func initDeferredCompiledLazyState(dst *compiledLazyState, m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, isolatedTbl bool, entryBuf []int) *compiledLazyState {
 	n := len(m.Code)
-	entries := make([]int, 2*n)
-	return &compiledLazyState{
+	var entries []int
+	if 2*n <= len(entryBuf) {
+		entries = entryBuf[:2*n]
+	} else {
+		entries = make([]int, 2*n)
+	}
+	*dst = compiledLazyState{
 		m:           m,
 		opts:        opts,
 		analysis:    analysis,
 		entry:       entries[:n:n],
-		internal:    entries[n:],
+		internal:    entries[n : 2*n : 2*n],
 		isolatedTbl: isolatedTbl,
 	}
+	return dst
+}
+
+func newDeferredCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, isolatedTbl bool) *compiledLazyState {
+	return initDeferredCompiledLazyState(new(compiledLazyState), m, opts, analysis, isolatedTbl, nil)
 }
 
 func (s *compiledLazyState) ensureCompiler() (*railshot.LazyCompiler, error) {
