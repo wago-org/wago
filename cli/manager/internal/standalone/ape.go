@@ -9,7 +9,6 @@ package standalone
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -19,14 +18,15 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
-	"github.com/JairusSW/gape/ape"
-	gapebuilder "github.com/JairusSW/gape/builder"
 	"github.com/wago-org/wago"
 	managerplugin "github.com/wago-org/wago/cli/manager/internal/plugin"
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/internal/wagopaths"
 )
+
+const gapeInstallPkg = "github.com/JairusSW/gape/cmd/gape@latest"
 
 // DefaultAPETargets returns the default multi-platform target matrix for APE
 // standalone executables.
@@ -65,26 +65,203 @@ func ResolveAPETargets(osSpec, archSpec, targetsSpec string, tinygo bool) ([]Tar
 			{OS: "darwin", Arch: "arm64"},
 		}, true, nil
 	}
-	sel, err := gapebuilder.ResolveTargets(osSpec, archSpec, targetsSpec)
+	if targetsSpec != "" {
+		return parseExplicitAPETargets(targetsSpec)
+	}
+
+	oses, bios, err := parseAPEOSList(osSpec)
 	if err != nil {
 		return nil, false, err
 	}
-	targets := make([]Target, 0, len(sel.Targets))
-	for _, t := range sel.Targets {
-		wt, err := ParseTarget(t.String())
-		if err != nil {
-			// When preset "all" / "unix" was passed to --ape-os, filter to Wago-supported OSes cleanly.
-			if strings.EqualFold(osSpec, "all") || strings.EqualFold(osSpec, "unix") {
+	arches, err := parseAPEArchList(archSpec)
+	if err != nil {
+		return nil, false, err
+	}
+	isPresetOS := strings.EqualFold(osSpec, "all") || strings.EqualFold(osSpec, "unix") || strings.EqualFold(osSpec, "default") || osSpec == ""
+	isPresetArch := strings.EqualFold(archSpec, "all") || strings.EqualFold(archSpec, "default") || archSpec == ""
+
+	seen := map[Target]bool{}
+	var targets []Target
+	for _, osName := range oses {
+		for _, archName := range arches {
+			// In os x arch matrix selection, Windows uses windows/amd64 PE32+ at offset 0
+			// (which runs natively on x64 and via Prism on ARM64 Windows).
+			if osName == "windows" && archName != "amd64" {
 				continue
 			}
-			return nil, false, fmt.Errorf("APE target %s is not supported by Wago: %w", t, err)
+			t, parseErr := ParseTarget(osName + "/" + archName)
+			if parseErr != nil {
+				if isPresetOS || isPresetArch {
+					continue
+				}
+				return nil, false, fmt.Errorf("APE target %s/%s is not supported by Wago: %w", osName, archName, parseErr)
+			}
+			if !seen[t] {
+				seen[t] = true
+				targets = append(targets, t)
+			}
 		}
-		targets = append(targets, wt)
 	}
-	if len(targets) == 0 && !sel.BIOS {
+	if len(targets) == 0 && !bios {
 		return nil, false, fmt.Errorf("APE target selection produced no Wago-supported targets")
 	}
-	return targets, sel.BIOS, nil
+	return targets, bios, nil
+}
+
+func parseExplicitAPETargets(spec string) ([]Target, bool, error) {
+	switch strings.ToLower(strings.TrimSpace(spec)) {
+	case "default":
+		return DefaultAPETargets(), false, nil
+	case "unix":
+		return []Target{
+			{OS: "linux", Arch: "amd64"},
+			{OS: "linux", Arch: "arm64"},
+			{OS: "darwin", Arch: "amd64"},
+			{OS: "darwin", Arch: "arm64"},
+		}, false, nil
+	}
+	seen := map[Target]bool{}
+	var targets []Target
+	bios := false
+	for _, raw := range strings.Split(spec, ",") {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			continue
+		}
+		if strings.EqualFold(tok, "bios") {
+			bios = true
+			continue
+		}
+		t, err := ParseTarget(tok)
+		if err != nil {
+			return nil, false, fmt.Errorf("APE target %s is not supported by Wago: %w", tok, err)
+		}
+		if !seen[t] {
+			seen[t] = true
+			targets = append(targets, t)
+		}
+	}
+	if len(targets) == 0 && !bios {
+		return nil, false, fmt.Errorf("APE target selection produced no Wago-supported targets")
+	}
+	return targets, bios, nil
+}
+
+func parseAPEOSList(spec string) ([]string, bool, error) {
+	switch strings.ToLower(strings.TrimSpace(spec)) {
+	case "", "default":
+		return []string{"windows", "linux", "darwin"}, false, nil
+	case "unix":
+		return []string{"linux", "darwin"}, false, nil
+	case "all":
+		return []string{"windows", "linux", "darwin"}, true, nil
+	}
+	var oses []string
+	seen := map[string]bool{}
+	bios := false
+	for _, raw := range strings.Split(spec, ",") {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == "" {
+			continue
+		}
+		switch tok {
+		case "bios":
+			bios = true
+		case "windows", "linux", "darwin":
+			if !seen[tok] {
+				seen[tok] = true
+				oses = append(oses, tok)
+			}
+		case "freebsd", "netbsd", "openbsd":
+			return nil, false, fmt.Errorf("APE OS %q is not supported by Wago (supported: windows, darwin, linux, bios)", tok)
+		default:
+			return nil, false, fmt.Errorf("unknown APE OS %q (supported: windows, darwin, linux, bios)", tok)
+		}
+	}
+	return oses, bios, nil
+}
+
+func parseAPEArchList(spec string) ([]string, error) {
+	switch strings.ToLower(strings.TrimSpace(spec)) {
+	case "", "default":
+		return []string{"amd64", "arm64"}, nil
+	case "all":
+		return []string{"amd64", "arm64", "riscv64"}, nil
+	}
+	var arches []string
+	seen := map[string]bool{}
+	for _, raw := range strings.Split(spec, ",") {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == "" {
+			continue
+		}
+		switch tok {
+		case "x86_64", "x64":
+			tok = "amd64"
+		case "aarch64":
+			tok = "arm64"
+		}
+		switch tok {
+		case "amd64", "arm64", "riscv64":
+			if !seen[tok] {
+				seen[tok] = true
+				arches = append(arches, tok)
+			}
+		default:
+			return nil, fmt.Errorf("unknown APE arch %q (supported: amd64, arm64, riscv64)", tok)
+		}
+	}
+	return arches, nil
+}
+
+func parseAPECompression(spec string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(spec)) {
+	case "", "zstd":
+		return "zstd", nil
+	case "gzip", "none":
+		return strings.ToLower(strings.TrimSpace(spec)), nil
+	default:
+		return "", fmt.Errorf("unsupported APE compression %q (supported: zstd, gzip, none)", spec)
+	}
+}
+
+func resolveGapeCommand() ([]string, bool, error) {
+	if explicit := strings.TrimSpace(os.Getenv("WAGO_GAPE_BIN")); explicit != "" {
+		return []string{explicit}, false, nil
+	}
+	if path, err := findTool("gape"); err == nil {
+		return []string{path}, false, nil
+	}
+	// Check `go env GOBIN` and `go env GOPATH`/bin in case `go install github.com/JairusSW/gape/cmd/gape@latest`
+	// was run without adding Go's bin directory to PATH.
+	exeName := "gape"
+	if runtime.GOOS == "windows" {
+		exeName = "gape.exe"
+	}
+	for _, envKey := range []string{"GOBIN", "GOPATH"} {
+		out, err := exec.Command("go", "env", envKey).Output()
+		if err != nil {
+			continue
+		}
+		for _, entry := range filepath.SplitList(strings.TrimSpace(string(out))) {
+			if entry == "" {
+				continue
+			}
+			candidate := filepath.Join(entry, exeName)
+			if envKey == "GOPATH" {
+				candidate = filepath.Join(entry, "bin", exeName)
+			}
+			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+				return []string{candidate}, false, nil
+			}
+		}
+	}
+	if os.Getenv("WAGO_NO_AUTO_GAPE") != "1" {
+		if goPath, err := findTool("go"); err == nil {
+			return []string{goPath, "run", gapeInstallPkg}, true, nil
+		}
+	}
+	return nil, false, fmt.Errorf("gape is required for APE builds; install it with: go install %s", gapeInstallPkg)
 }
 
 // ParseAPETargets parses a comma-separated list (or preset: default, unix, all)
@@ -135,11 +312,15 @@ func buildAPE(request Request, source []byte) (Result, error) {
 			targets = DefaultAPETargets()
 		}
 	}
-	comp, err := ape.ParseCompression(request.APECompression)
+	comp, err := parseAPECompression(request.APECompression)
 	if err != nil {
 		return Result{}, err
 	}
 	if err := requireToolchain("go"); err != nil {
+		return Result{}, err
+	}
+	gapeCmd, usedGoRun, err := resolveGapeCommand()
+	if err != nil {
 		return Result{}, err
 	}
 	if request.TinyGo {
@@ -296,29 +477,82 @@ func buildAPE(request Request, source []byte) (Result, error) {
 		}
 	}
 
-	apeTargets := make([]ape.Target, 0, len(targets))
-	for _, target := range targets {
-		apeTargets = append(apeTargets, ape.Target{OS: target.OS, Arch: target.Arch})
+	binDir := filepath.Join(buildDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return Result{}, err
 	}
 
-	targetDir := func(t ape.Target) (string, error) {
-		plan, ok := archPlans[t.Arch]
-		if !ok {
-			return "", fmt.Errorf("missing build plan for arch %s", t.Arch)
-		}
-		return plan.dir, nil
+	builtPaths := make([]string, len(targets))
+	buildErrs := make([]error, len(targets))
+	sem := make(chan struct{}, max(1, min(runtime.GOMAXPROCS(0), len(targets))))
+	var wg sync.WaitGroup
+	for idx, target := range targets {
+		wg.Add(1)
+		go func(i int, t Target) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			plan, ok := archPlans[t.Arch]
+			if !ok {
+				buildErrs[i] = fmt.Errorf("missing build plan for arch %s", t.Arch)
+				return
+			}
+			binPath := filepath.Join(binDir, t.OS+"-"+t.Arch)
+			if t.OS == "windows" {
+				binPath += ".exe"
+			}
+			tEnv := envWithOverrides(os.Environ(), append([]string{
+				"CGO_ENABLED=0",
+				"GOOS=" + t.OS,
+				"GOARCH=" + t.Arch,
+			}, baseEnv...)...)
+			if request.TinyGo {
+				args := []string{"build", "-scheduler=tasks", "-opt=z", "-gc=conservative"}
+				if !request.KeepSymbols {
+					args = append(args, "-no-debug")
+				}
+				args = append(args, wagopaths.TinyGoTargetFlags(t.OS, t.Arch)...)
+				if len(plan.tags) != 0 {
+					args = append(args, "-tags="+strings.Join(plan.tags, ","))
+				}
+				args = append(args, "-o", binPath, ".")
+				cmd := exec.Command("tinygo", args...)
+				cmd.Dir = plan.dir
+				cmd.Env = tEnv
+				if request.Verbose {
+					cmd.Stdout = os.Stdout
+					cmd.Stderr = os.Stderr
+					if err := cmd.Run(); err != nil {
+						buildErrs[i] = fmt.Errorf("tinygo build %s: %w", t, err)
+						return
+					}
+				} else if out, err := cmd.CombinedOutput(); err != nil {
+					buildErrs[i] = fmt.Errorf("tinygo build %s: %w\n%s", t, err, bytes.TrimSpace(out))
+					return
+				}
+			} else {
+				args := []string{"build", "-trimpath"}
+				if !request.KeepSymbols {
+					args = append(args, "-ldflags=-s -w")
+				}
+				if len(plan.tags) != 0 {
+					args = append(args, "-tags="+strings.Join(plan.tags, ","))
+				}
+				args = append(args, "-o", binPath, ".")
+				if err := runGo(plan.dir, tEnv, request.Verbose, args...); err != nil {
+					buildErrs[i] = fmt.Errorf("go build %s: %w", t, err)
+					return
+				}
+			}
+			builtPaths[i] = binPath
+		}(idx, target)
 	}
-	targetFlags := func(t ape.Target) ([]string, error) {
-		plan := archPlans[t.Arch]
-		var flags []string
-		if request.TinyGo {
-			flags = append(flags, "-scheduler=tasks", "-opt=z", "-gc=conservative")
-			flags = append(flags, wagopaths.TinyGoTargetFlags(t.OS, t.Arch)...)
+	wg.Wait()
+	for _, berr := range buildErrs {
+		if berr != nil {
+			return Result{}, berr
 		}
-		if len(plan.tags) != 0 {
-			flags = append(flags, "-tags="+strings.Join(plan.tags, ","))
-		}
-		return flags, nil
 	}
 
 	metadata := map[string]string{
@@ -340,25 +574,39 @@ func buildAPE(request Request, source []byte) (Result, error) {
 		metadata["toolchain"] = "tinygo"
 	}
 
-	_, err = gapebuilder.Build(context.Background(), gapebuilder.Options{
-		Dir:         buildDir,
-		Packages:    []string{"."},
-		Output:      output,
-		Targets:     apeTargets,
-		TinyGo:      request.TinyGo,
-		Env:         baseEnv,
-		KeepSymbols: request.KeepSymbols,
-		Verbose:     request.Verbose,
-		TargetDir:   targetDir,
-		TargetFlags: targetFlags,
-		PackOptions: ape.Options{
-			Compression: comp,
-			BIOS:        request.APEBIOS,
-			Metadata:    metadata,
-		},
-	})
-	if err != nil {
-		return Result{}, err
+	packArgs := append([]string{}, gapeCmd[1:]...)
+	packArgs = append(packArgs, "pack", "-o", output, "--compress", comp)
+	if request.APEBIOS {
+		packArgs = append(packArgs, "--bios")
+	}
+	metaKeys := make([]string, 0, len(metadata))
+	for k := range metadata {
+		metaKeys = append(metaKeys, k)
+	}
+	sort.Strings(metaKeys)
+	for _, k := range metaKeys {
+		packArgs = append(packArgs, "--metadata", k+"="+metadata[k])
+	}
+	for i, t := range targets {
+		packArgs = append(packArgs, "--target", t.String()+"="+builtPaths[i])
+	}
+
+	packCmd := exec.Command(gapeCmd[0], packArgs...)
+	packCmd.Env = envWithOverrides(os.Environ(), baseEnv...)
+	if request.Verbose {
+		packCmd.Stdout = os.Stdout
+		packCmd.Stderr = os.Stderr
+		if err := packCmd.Run(); err != nil {
+			if usedGoRun {
+				return Result{}, fmt.Errorf("gape pack failed (%w); install gape with: go install %s", err, gapeInstallPkg)
+			}
+			return Result{}, fmt.Errorf("gape pack: %w", err)
+		}
+	} else if packOut, err := packCmd.CombinedOutput(); err != nil {
+		if usedGoRun {
+			return Result{}, fmt.Errorf("gape pack failed (%w); install gape with: go install %s\n%s", err, gapeInstallPkg, bytes.TrimSpace(packOut))
+		}
+		return Result{}, fmt.Errorf("gape pack: %w\n%s", err, bytes.TrimSpace(packOut))
 	}
 
 	return Result{

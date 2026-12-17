@@ -75,6 +75,8 @@ mkdir -p "$test_root/release" "$test_root/manifest"
 for name in \
   wago-linux-amd64 \
   wago-linux-amd64.sha256 \
+  wago-installer.com \
+  wago-installer.com.sha256 \
   wago-installer-linux-amd64 \
   wago-installer-linux-amd64.sha256 \
   wago-runtime-standard-normal-linux-amd64 \

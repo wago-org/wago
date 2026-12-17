@@ -13,7 +13,7 @@ else
     managers[${#managers[@]}]="$manager"
   done < <(
       find . -maxdepth 1 -type f -name 'wago-*' \
-        ! -name 'wago-runtime-*' ! -name 'wago-installer-*' ! -name '*.sha256' \
+        ! -name 'wago-runtime-*' ! -name 'wago-installer-*' ! -name 'wago-installer.*' ! -name '*.sha256' \
         -print | sed 's|^\./||' | sort
     )
 fi
@@ -70,5 +70,21 @@ for manager in "${managers[@]}"; do
     fi
   done
 done
+
+if [[ "${REQUIRE_INSTALLER_APE:-0}" == "1" || -e "wago-installer.com" || -e "wago-installer.com.sha256" ]]; then
+  if [[ ! -s "wago-installer.com" ]]; then
+    echo "missing release asset: wago-installer.com" >&2
+    exit 1
+  fi
+  if [[ ! -s "wago-installer.com.sha256" ]]; then
+    echo "missing release checksum: wago-installer.com.sha256" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum --check "wago-installer.com.sha256"
+  else
+    shasum -a 256 --check "wago-installer.com.sha256"
+  fi
+fi
 
 printf 'verified %d platform set(s): installer + CLI + complete Normal runtimes and supported Tiny runtimes\n' "${#managers[@]}"

@@ -217,21 +217,26 @@ if ! resolve_release; then
 	unavailable "$@"
 fi
 downloaded=""
+installer_bin=""
 for tag in $tags; do
-	url="$release_download_base/download/$tag/$asset"
-	rm -f "$tmp/installer" "$tmp/installer.sha256"
-	if ! download "$url" "$tmp/installer" || ! download "$url.sha256" "$tmp/installer.sha256"; then
-		continue
-	fi
-	if ! verify_checksum "$tmp/installer" "$tmp/installer.sha256"; then
-		die "the downloaded installer could not be verified; try again when the release service is available"
-	fi
-	downloaded=1
-	break
+	for candidate in "wago-installer.com" "$asset"; do
+		url="$release_download_base/download/$tag/$candidate"
+		target_file="$tmp/$candidate"
+		rm -f "$target_file" "$target_file.sha256"
+		if ! download "$url" "$target_file" || ! download "$url.sha256" "$target_file.sha256"; then
+			continue
+		fi
+		if ! verify_checksum "$target_file" "$target_file.sha256"; then
+			die "the downloaded installer could not be verified; try again when the release service is available"
+		fi
+		installer_bin="$target_file"
+		downloaded=1
+		break 2
+	done
 done
 if [ -z "$downloaded" ]; then
 	unavailable "$@"
 fi
-chmod +x "$tmp/installer"
-run_installer "$tmp/installer" "$@"
+chmod +x "$installer_bin"
+run_installer "$installer_bin" "$@"
 start_refreshed_shell

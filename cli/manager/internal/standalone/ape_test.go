@@ -9,6 +9,7 @@ package standalone
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,10 +17,37 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/JairusSW/gape/ape"
 	"github.com/wago-org/wago"
 	"github.com/wago-org/wago/tests/support/wasmtest"
 )
+
+type gapeInspectManifest struct {
+	HasWindowsPE bool              `json:"has_windows_pe"`
+	Entries      []json.RawMessage `json:"entries"`
+	Metadata     map[string]string `json:"metadata"`
+}
+
+func verifyAndInspectAPE(t *testing.T, path string) gapeInspectManifest {
+	t.Helper()
+	gapeCmd, _, err := resolveGapeCommand()
+	if err != nil {
+		t.Fatalf("resolveGapeCommand: %v", err)
+	}
+	verifyArgs := append(append([]string{}, gapeCmd[1:]...), "verify", path)
+	if out, err := exec.Command(gapeCmd[0], verifyArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("gape verify(%s): %v\n%s", path, err, out)
+	}
+	inspectArgs := append(append([]string{}, gapeCmd[1:]...), "inspect", "--json", path)
+	inspectOut, err := exec.Command(gapeCmd[0], inspectArgs...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("gape inspect --json(%s): %v\n%s", path, err, inspectOut)
+	}
+	var manifest gapeInspectManifest
+	if err := json.Unmarshal(inspectOut, &manifest); err != nil {
+		t.Fatalf("decode gape inspect output: %v\n%s", err, inspectOut)
+	}
+	return manifest
+}
 
 func TestParseAPETargetsAndDefaultAPEOutput(t *testing.T) {
 	defaults, err := ParseAPETargets("")
@@ -133,10 +161,7 @@ func TestBuildAPEFullMatrixAndExecute(t *testing.T) {
 		t.Fatalf("res.APETargets = %v, want 5", res.APETargets)
 	}
 
-	manifest, err := ape.Verify(output)
-	if err != nil {
-		t.Fatalf("ape.Verify(%s): %v", output, err)
-	}
+	manifest := verifyAndInspectAPE(t, output)
 	if !manifest.HasWindowsPE || len(manifest.Entries) != 5 {
 		t.Fatalf("unexpected APE manifest: %+v", manifest)
 	}
@@ -281,9 +306,7 @@ func TestBuildAPESIMDModuleAndExecute(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Build SIMD APE: %v", err)
 	}
-	if _, err := ape.Verify(output); err != nil {
-		t.Fatalf("Verify SIMD APE: %v", err)
-	}
+	_ = verifyAndInspectAPE(t, output)
 	if runtime.GOOS != "windows" {
 		cmd := exec.Command("/bin/sh", output)
 		cmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+filepath.Join(t.TempDir(), "cache"))

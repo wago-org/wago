@@ -138,8 +138,11 @@ try {
     } else {
         [void][IO.Directory]::CreateDirectory($temporaryDirectory)
         $architecture = Get-WagoArchitecture
-        $asset = "wago-installer-windows-$architecture"
-        $installer = Join-Path $temporaryDirectory "installer.exe"
+        $candidates = @(
+            @{ Asset = "wago-installer.com"; File = (Join-Path $temporaryDirectory "wago-installer.com") },
+            @{ Asset = "wago-installer-windows-$architecture"; File = (Join-Path $temporaryDirectory "installer.exe") }
+        )
+        $installer = $null
         $checksum = Join-Path $temporaryDirectory "installer.sha256"
         $downloaded = $false
         $downloadError = $null
@@ -150,27 +153,31 @@ try {
         } catch {
             $downloadError = $_.Exception.Message
         }
-        foreach ($tag in $downloadTags) {
+        :tagLoop foreach ($tag in $downloadTags) {
             if (-not $tag) {
                 continue
             }
-            $url = "$releaseDownloadBase/download/$tag/$asset"
-            try {
-                Invoke-WebRequest $url -OutFile $installer -UseBasicParsing
-                Invoke-WebRequest "$url.sha256" -OutFile $checksum -UseBasicParsing
-            } catch {
-                $downloadError = $_.Exception.Message
-                Remove-Item -LiteralPath $installer, $checksum -Force -ErrorAction SilentlyContinue
-                continue
-            }
+            foreach ($candidate in $candidates) {
+                $candidateFile = $candidate.File
+                $url = "$releaseDownloadBase/download/$tag/$($candidate.Asset)"
+                try {
+                    Invoke-WebRequest $url -OutFile $candidateFile -UseBasicParsing
+                    Invoke-WebRequest "$url.sha256" -OutFile $checksum -UseBasicParsing
+                } catch {
+                    $downloadError = $_.Exception.Message
+                    Remove-Item -LiteralPath $candidateFile, $checksum -Force -ErrorAction SilentlyContinue
+                    continue
+                }
 
-            $expectedHash = ((Get-Content -LiteralPath $checksum -Raw) -split '\s+')[0]
-            $actualHash = Get-WagoSHA256 $installer
-            if ($expectedHash -notmatch '^[0-9a-fA-F]{64}$' -or $actualHash -ne $expectedHash) {
-                throw "wago: the downloaded installer could not be verified; try again when the release service is available"
+                $expectedHash = ((Get-Content -LiteralPath $checksum -Raw) -split '\s+')[0]
+                $actualHash = Get-WagoSHA256 $candidateFile
+                if ($expectedHash -notmatch '^[0-9a-fA-F]{64}$' -or $actualHash -ne $expectedHash) {
+                    throw "wago: the downloaded installer could not be verified; try again when the release service is available"
+                }
+                $installer = $candidateFile
+                $downloaded = $true
+                break tagLoop
             }
-            $downloaded = $true
-            break
         }
 
         if (-not $downloaded) {

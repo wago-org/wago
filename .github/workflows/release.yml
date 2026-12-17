@@ -181,7 +181,7 @@ jobs:
             qualification/ci-qualification.json "${{ github.repository }}" \
             "$SOURCE_SHA" "$CI_RUN_ID" "$CI_RUN_ATTEMPT"
 
-          for target in linux-amd64 linux-arm64 linux-riscv64 darwin-amd64 darwin-arm64 windows-amd64 windows-arm64; do
+          for target in linux-amd64 linux-arm64 linux-riscv64 darwin-amd64 darwin-arm64 windows-amd64 windows-arm64 installer-ape; do
             stamp="release/build-version-${target}.txt"
             if [ ! -f "$stamp" ]; then
               echo "::error::missing prebuilt artifact for target $target"
@@ -194,7 +194,7 @@ jobs:
             fi
           done
 
-          scripts/verify-channel-assets.sh release
+          REQUIRE_INSTALLER_APE=1 scripts/verify-channel-assets.sh release
           scripts/release-qualification.sh create-release \
             release "$VERSION" "$SOURCE_SHA" "$CI_RUN_ID" "$CI_RUN_ATTEMPT" \
             qualification/ci-qualification.json \

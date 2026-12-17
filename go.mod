@@ -2,15 +2,7 @@ module github.com/wago-org/wago
 
 go 1.22
 
-require (
-	github.com/JairusSW/gape v0.1.0
-	golang.org/x/sys v0.30.0
-)
-
-require github.com/klauspost/compress v1.18.0 // indirect
-
-// Local development checkout for gape until github.com/JairusSW/gape is published.
-replace github.com/JairusSW/gape => ../../Go/gape
+require golang.org/x/sys v0.30.0
 
 retract (
 	// Canary tags are discontinued. Use commit hashes for development builds.
