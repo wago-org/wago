@@ -29,16 +29,14 @@ type gapeInspectManifest struct {
 
 func verifyAndInspectAPE(t *testing.T, path string) gapeInspectManifest {
 	t.Helper()
-	gapeCmd, _, err := resolveGapeCommand()
+	gapeBin, err := resolveGapeBinary()
 	if err != nil {
-		t.Fatalf("resolveGapeCommand: %v", err)
+		t.Fatalf("resolveGapeBinary: %v", err)
 	}
-	verifyArgs := append(append([]string{}, gapeCmd[1:]...), "verify", path)
-	if out, err := exec.Command(gapeCmd[0], verifyArgs...).CombinedOutput(); err != nil {
+	if out, err := exec.Command(gapeBin, "verify", path).CombinedOutput(); err != nil {
 		t.Fatalf("gape verify(%s): %v\n%s", path, err, out)
 	}
-	inspectArgs := append(append([]string{}, gapeCmd[1:]...), "inspect", "--json", path)
-	inspectOut, err := exec.Command(gapeCmd[0], inspectArgs...).CombinedOutput()
+	inspectOut, err := exec.Command(gapeBin, "inspect", "--json", path).CombinedOutput()
 	if err != nil {
 		t.Fatalf("gape inspect --json(%s): %v\n%s", path, err, inspectOut)
 	}

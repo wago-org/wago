@@ -47,7 +47,7 @@ func Command(environment Environment) *command.Cmd {
 	knobs := compileKnobFlags()
 	flags := []command.Flag{
 		{Name: "output", Short: "o", Arg: "<file>", Help: "output executable path"},
-		{Name: "target", Arg: "<os/arch|ape>", Help: "native target platform or 'ape' for Actually Portable Executable (default: current platform)"},
+		{Name: "target", Arg: "<os/arch|ape>", Help: "native target platform or 'ape'/'gape' for Actually Portable Executable (default: current platform)"},
 		{Name: "ape", Bool: true, Help: "build an Actually Portable Executable (.com) that runs across platforms"},
 		{Name: "ape-os", Arg: "<list>", Help: "comma-separated OSes for --ape (windows, darwin, linux, bios; or: default, unix, all)"},
 		{Name: "ape-arch", Arg: "<list>", Help: "comma-separated arches for --ape (amd64, arm64, riscv64; or: default, all)"},

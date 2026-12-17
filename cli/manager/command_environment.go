@@ -18,6 +18,7 @@ import (
 	"github.com/wago-org/wago/cli/internal/automation"
 	"github.com/wago-org/wago/cli/internal/project"
 	"github.com/wago-org/wago/cli/internal/settings"
+	"github.com/wago-org/wago/cli/internal/tui"
 	"github.com/wago-org/wago/cli/internal/ui"
 	authlogin "github.com/wago-org/wago/cli/manager/commands/auth/login"
 	cacheclean "github.com/wago-org/wago/cli/manager/commands/cache/clean"
@@ -68,9 +69,10 @@ func (commandEnvironment) Compile(options compilecmd.Options) {
 		fatal("compile: %v", err)
 	}
 	targetTrimmed := strings.TrimSpace(options.Target)
-	isAPE := options.APE || strings.EqualFold(targetTrimmed, "ape")
+	targetIsAPE := strings.EqualFold(targetTrimmed, "ape") || strings.EqualFold(targetTrimmed, "gape")
+	isAPE := options.APE || targetIsAPE
 	if isAPE {
-		if targetTrimmed != "" && !strings.EqualFold(targetTrimmed, "ape") {
+		if targetTrimmed != "" && !targetIsAPE {
 			fatal("compile: --ape cannot be combined with --target %s; use --ape-targets instead", targetTrimmed)
 		}
 		compileAPE(options)
@@ -275,7 +277,7 @@ func compileAPE(options compilecmd.Options) {
 		}
 		compression := options.APECompression
 		if compression == "" {
-			compression = "gzip"
+			compression = "zstd"
 		}
 		plan := map[string]any{
 			"input": options.Input, "output": output, "format": "ape", "targets": targetStrings,
@@ -301,6 +303,10 @@ func compileAPE(options compilecmd.Options) {
 		return
 	}
 
+	if err := ensureGapeInstalled(options.Verbose); err != nil {
+		fatal("compile: %v", err)
+	}
+
 	progress := managerprogress.NewProgress(os.Stderr)
 	if options.Verbose {
 		progress.DisableAnimation()
@@ -322,6 +328,48 @@ func compileAPE(options compilecmd.Options) {
 	}
 	progress.Finish("Built APE standalone executable")
 	fmt.Printf("\n%s\n", displayPath(result.Output))
+}
+
+var (
+	findGapeTool     = managerstandalone.FindGape
+	installGapeTool  = managerstandalone.InstallGape
+	gapeStdinIsTTY   = tui.StdinIsTTY
+	promptInstallGape = func() bool {
+		p := gapeInstallPicker()
+		submitted, cancelled := tui.Run(p)
+		return submitted && !cancelled && p.Selected() == "yes"
+	}
+)
+
+func gapeInstallPicker() *tui.Picker {
+	return tui.NewPicker("gape is required for APE builds. Install it now?", []tui.Item{
+		{Label: "Yes", Value: "yes", Description: "go install " + managerstandalone.GapeInstallPackage},
+		{Label: "No", Value: "no"},
+	})
+}
+
+func ensureGapeInstalled(verbose bool) error {
+	if _, ok := findGapeTool(); ok {
+		return nil
+	}
+	if automation.NoInput() || automation.JSON() || !gapeStdinIsTTY() {
+		return fmt.Errorf("gape is not installed; install it with: go install %s", managerstandalone.GapeInstallPackage)
+	}
+	if !promptInstallGape() {
+		return fmt.Errorf("gape is required for APE builds; install it anytime with: go install %s", managerstandalone.GapeInstallPackage)
+	}
+	progress := managerprogress.NewProgress(os.Stderr)
+	if verbose {
+		progress.DisableAnimation()
+	}
+	progress.Title("Installing gape")
+	progress.Begin("Running go install " + managerstandalone.GapeInstallPackage)
+	if _, err := installGapeTool(verbose); err != nil {
+		progress.Fail("Failed to install gape")
+		return err
+	}
+	progress.Finish("Installed gape")
+	return nil
 }
 
 func (e commandEnvironment) Status() {
