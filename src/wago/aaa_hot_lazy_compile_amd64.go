@@ -59,7 +59,11 @@ func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis 
 	return s, nil
 }
 
-func initDeferredCompiledLazyState(dst *compiledLazyState, m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, isolatedTbl bool, entryBuf []int) *compiledLazyState {
+func initDeferredCompiledLazyState(dst *compiledLazyState, m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, entryBuf []int) (*compiledLazyState, error) {
+	isolatedTbl, err := railshot.ResolvePreparedIsolatedTables(m, opts, analysis)
+	if err != nil {
+		return nil, err
+	}
 	n := len(m.Code)
 	var entries []int
 	if 2*n <= len(entryBuf) {
@@ -75,11 +79,7 @@ func initDeferredCompiledLazyState(dst *compiledLazyState, m *wasm.Module, opts 
 		internal:    entries[n : 2*n : 2*n],
 		isolatedTbl: isolatedTbl,
 	}
-	return dst
-}
-
-func newDeferredCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, isolatedTbl bool) *compiledLazyState {
-	return initDeferredCompiledLazyState(new(compiledLazyState), m, opts, analysis, isolatedTbl, nil)
+	return dst, nil
 }
 
 //go:noinline

@@ -229,9 +229,10 @@ func compileDirectLazy(
 	}
 	canDefer := (m.Start == nil || isStartFunctionInfallible(m, int(*m.Start))) && (len(wasmBytes) < 256<<10 || totalBody*2 >= len(wasmBytes))
 	if canDefer {
-		isolatedTbl := len(m.Tables) == 1 && (cfg.optimizations == nil || cfg.optimizations["immutable-table"]) &&
-			validationAnalysis.Flags()&wasm.ValidatedFuncUsesBulkMemory == 0
-		lazyState = initDeferredCompiledLazyState(&state.lazyState, m, compileOptions, validationAnalysis, isolatedTbl, state.entryBuf[:])
+		lazyState, err = initDeferredCompiledLazyState(&state.lazyState, m, compileOptions, validationAnalysis, state.entryBuf[:])
+		if err != nil {
+			return nil, true, wrapContextError("compile", err)
+		}
 	} else {
 		lazyState, err = newCompiledLazyState(m, compileOptions, validationAnalysis)
 		if err != nil {

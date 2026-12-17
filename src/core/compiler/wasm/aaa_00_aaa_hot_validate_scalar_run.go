@@ -540,13 +540,10 @@ run:
 				break run
 			}
 			var ft *CompType
-			if len(v.importIndexes[ExternFunc]) == 0 && int(fidx) < len(v.m.FuncTypes) {
+			if v.plainFunctionTypes && len(v.importIndexes[ExternFunc]) == 0 && int(fidx) < len(v.m.FuncTypes) {
 				ti := v.m.FuncTypes[fidx]
-				if !ti.Rec && int(ti.Index) < len(v.m.Types) && len(v.m.Types[ti.Index].SubTypes) == 1 {
-					c := &v.m.Types[ti.Index].SubTypes[0].Comp
-					if c.Kind == CompFunc {
-						ft = c
-					}
+				if !ti.Rec && int(ti.Index) < len(v.m.Types) {
+					ft = &v.m.Types[ti.Index].SubTypes[0].Comp
 				}
 			}
 			if ft == nil {

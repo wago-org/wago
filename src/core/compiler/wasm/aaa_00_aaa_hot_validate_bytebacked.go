@@ -779,7 +779,7 @@ func (s *CompilerDecodeScratch) decodeForValidationMode(data []byte, features Va
 		return nil, err
 	}
 	dm.populateCodeBodies()
-	if len(dm.m.Customs) != 0 {
+	if len(dm.m.BranchHints) != 0 {
 		if err = validateBranchHints(&dm.m); err != nil {
 			return nil, err
 		}

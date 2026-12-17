@@ -31,13 +31,8 @@ func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis 
 	return &compiledLazyState{compiler: lc}, nil
 }
 
-func initDeferredCompiledLazyState(_ *compiledLazyState, m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, isolatedTbl bool, _ []int) *compiledLazyState {
-	return newDeferredCompiledLazyState(m, opts, analysis, isolatedTbl)
-}
-
-func newDeferredCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, _ bool) *compiledLazyState {
-	s, _ := newCompiledLazyState(m, opts, analysis)
-	return s
+func initDeferredCompiledLazyState(_ *compiledLazyState, m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, _ []int) (*compiledLazyState, error) {
+	return newCompiledLazyState(m, opts, analysis)
 }
 
 func (s *compiledLazyState) preparedIsolatedTables() bool {

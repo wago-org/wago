@@ -279,6 +279,25 @@ func (lc *LazyCompiler) PreparedIsolatedTables() bool {
 	return lc != nil && lc.immutableTable.local
 }
 
+// ResolvePreparedIsolatedTables reports whether NewLazyCompiler would mark
+// table 0 as a local, unexported, immutable table for the given options.
+func ResolvePreparedIsolatedTables(m *wasm.Module, opts CompileOptions, analysis *wasm.ValidatedModuleAnalysis) (bool, error) {
+	if analysis == nil || !analysis.ValidFor(m) ||
+		m.ImportedTableCount() != 0 || m.ImportedFuncCount() != 0 || len(m.Tables) != 1 || moduleExportsTable(m) ||
+		analysis.Flags()&(wasm.ValidatedFuncUsesReferenceTypes|wasm.ValidatedFuncUsesTableGrow|wasm.ValidatedFuncUsesBulkMemory) != 0 {
+		return false, nil
+	}
+	selection, err := resolveSelection(opts)
+	if err != nil {
+		return false, err
+	}
+	policy := shared.DefaultCodegenPolicy(selection)
+	if !nativeCompactionDisabled && opts.CompactNative {
+		policy = shared.CompactCodegenPolicy(selection)
+	}
+	return policy.EnabledOption(optImmutableTable), nil
+}
+
 // ReserveBase reserves the contiguous MAP_JIT slab (0 physical RSS until written)
 // and returns its fixed base address.
 func (lc *LazyCompiler) ReserveBase() (uintptr, error) {
@@ -414,48 +433,71 @@ func (lc *LazyCompiler) ensureReachable(roots []int, isStart bool) (int, error) 
 //go:noinline
 func (lc *LazyCompiler) isNoreturnFuncLocked(fIdx int) bool {
 	body := lc.compact.bodyBytes(lc.m, fIdx)
-	if len(body) < 2 || body[len(body)-2] != 0x00 || body[len(body)-1] != 0x0b {
+	if len(body) < 2 || body[len(body)-1] != 0x0b {
 		return false
 	}
 	r := wasm.NewReader(body)
 	var imm wasm.InstructionImmediate
 	depth := 0
+	lastTopUnreachable := false
 	for r.HasNext() {
 		op, err := r.Byte()
 		if err != nil {
 			return false
 		}
 		if op == 0x0b {
+			if depth == 0 {
+				return !r.HasNext() && lastTopUnreachable
+			}
 			depth--
+			if depth == 0 {
+				lastTopUnreachable = false
+			}
 			continue
 		}
 		if op == 0x05 {
+			if depth == 0 {
+				return false
+			}
 			continue
 		}
 		if lc.classifier.ClassifyInto(r, op, &imm) != nil {
 			return false
 		}
+		if depth == 0 {
+			lastTopUnreachable = op == 0x00
+		}
 		switch imm.Kind {
 		case wasm.InstrBlock, wasm.InstrLoop, wasm.InstrIf:
 			depth++
-		case wasm.InstrReturn, wasm.InstrReturnCall, wasm.InstrReturnCallIndirect, wasm.InstrReturnCallRef:
+		case wasm.InstrTryTable:
 			return false
-		case wasm.InstrBr, wasm.InstrBrIf:
+		case wasm.InstrReturn, wasm.InstrReturnCall, wasm.InstrReturnCallIndirect, wasm.InstrReturnCallRef, wasm.InstrBrTable:
+			return false
+		case wasm.InstrBr, wasm.InstrBrIf, wasm.InstrBrOnNull, wasm.InstrBrOnNonNull, wasm.InstrBrOnCast, wasm.InstrBrOnCastFail:
 			if int(imm.Index) >= depth {
 				return false
 			}
-		case wasm.InstrBrTable:
-			return false
 		}
 	}
-	return true
+	return false
 }
 
 //go:noinline
 func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) []bool {
 	n := len(lc.m.Code)
-	if startLocalIdx < 0 || startLocalIdx >= n {
+	if startLocalIdx < 0 || startLocalIdx >= n || n > 256 {
 		return nil
+	}
+	for i := range lc.m.Globals {
+		if wasm.GlobalValueType(lc.m.Globals[i].Type).Kind() == wasm.ValRef {
+			return nil
+		}
+	}
+	for i := range lc.m.Tables {
+		if lc.m.Tables[i].Init != nil {
+			return nil
+		}
 	}
 	exportReachable := make([]bool, n)
 	queue := make([]int, 0, len(lc.m.Exports)+8)
@@ -467,82 +509,66 @@ func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) [
 	}
 	for i := range lc.m.Exports {
 		if lc.m.Exports[i].Index.Kind == wasm.ExternFunc {
-			localIdx := int(lc.m.Exports[i].Index.Index) - lc.importedFuncs
-			if localIdx != startLocalIdx {
-				mark(localIdx)
-			}
+			mark(int(lc.m.Exports[i].Index.Index) - lc.importedFuncs)
 		}
 	}
-	if n <= 256 {
-		noreturn := make([]bool, n)
-		for i := 0; i < n; i++ {
-			noreturn[i] = lc.isNoreturnFuncLocked(i)
-		}
-		hasAnalysis := lc.analysis != nil && lc.analysis.ValidFor(lc.m)
-		const callMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasTailCall | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasCallRef
-		var imm wasm.InstructionImmediate
-		elemsQueued := false
-		for head := 0; head < len(queue); head++ {
-			fIdx := queue[head]
-			if noreturn[fIdx] {
-				continue
-			}
-			if hasAnalysis && lc.analysis.Func(fIdx).Flags&callMask == 0 {
-				continue
-			}
-			body := lc.compact.bodyBytes(lc.m, fIdx)
-			if len(body) == 0 {
-				continue
-			}
-			r := wasm.NewReader(body)
-			for r.HasNext() {
-				op, err := r.Byte()
-				if err != nil {
-					break
-				}
-				if op == 0x0b || op == 0x05 {
-					continue
-				}
-				if lc.classifier.ClassifyInto(r, op, &imm) != nil {
-					break
-				}
-				switch imm.Kind {
-				case wasm.InstrCall, wasm.InstrReturnCall:
-					mark(int(imm.Index) - lc.importedFuncs)
-				case wasm.InstrCallIndirect, wasm.InstrReturnCallIndirect, wasm.InstrCallRef, wasm.InstrReturnCallRef:
-					if !elemsQueued {
-						elemsQueued = true
-						for i := range lc.m.Elements {
-							e := &lc.m.Elements[i]
-							if e.Kind.Kind != wasm.ElemFuncs {
-								return nil
-							}
-							for _, fidx := range e.Kind.Funcs {
-								mark(int(fidx) - lc.importedFuncs)
-							}
-						}
-					}
-				}
-			}
-		}
-		skip := make([]bool, n)
-		anySkip := false
-		for _, fIdx := range batch {
-			if !exportReachable[fIdx] || noreturn[fIdx] {
-				skip[fIdx] = true
-				anySkip = true
-			}
-		}
-		if !anySkip {
+	for i := range lc.m.Elements {
+		e := &lc.m.Elements[i]
+		if e.Kind.Kind != wasm.ElemFuncs {
 			return nil
 		}
-		return skip
+		for _, fidx := range e.Kind.Funcs {
+			mark(int(fidx) - lc.importedFuncs)
+		}
 	}
-	if exportReachable[startLocalIdx] {
-		return nil
+	noreturn := make([]bool, n)
+	for i := 0; i < n; i++ {
+		noreturn[i] = lc.isNoreturnFuncLocked(i)
+	}
+	hasAnalysis := lc.analysis != nil && lc.analysis.ValidFor(lc.m)
+	const callMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasTailCall | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasCallRef | wasm.ValidatedFuncUsesRefFunc
+	var imm wasm.InstructionImmediate
+	for head := 0; head < len(queue); head++ {
+		fIdx := queue[head]
+		if noreturn[fIdx] {
+			continue
+		}
+		if hasAnalysis && lc.analysis.Func(fIdx).Flags&callMask == 0 {
+			continue
+		}
+		body := lc.compact.bodyBytes(lc.m, fIdx)
+		if len(body) == 0 {
+			continue
+		}
+		r := wasm.NewReader(body)
+		for r.HasNext() {
+			op, err := r.Byte()
+			if err != nil {
+				return nil
+			}
+			if op == 0x0b || op == 0x05 {
+				continue
+			}
+			if lc.classifier.ClassifyInto(r, op, &imm) != nil {
+				return nil
+			}
+			switch imm.Kind {
+			case wasm.InstrCall, wasm.InstrReturnCall, wasm.InstrRefFunc:
+				mark(int(imm.Index) - lc.importedFuncs)
+			}
+		}
 	}
 	skip := make([]bool, n)
-	skip[startLocalIdx] = true
+	anySkip := false
+	for _, fIdx := range batch {
+		if !exportReachable[fIdx] || noreturn[fIdx] {
+			skip[fIdx] = true
+			anySkip = true
+		}
+	}
+	if !anySkip {
+		return nil
+	}
 	return skip
 }
 

@@ -18,12 +18,8 @@ type compiledLazyState struct{}
 func newCompiledLazyState(*wasm.Module, railshotCompileOptions, *wasm.ValidatedModuleAnalysis) (*compiledLazyState, error) {
 	return nil, nil
 }
-func initDeferredCompiledLazyState(*compiledLazyState, *wasm.Module, railshotCompileOptions, *wasm.ValidatedModuleAnalysis, bool, []int) *compiledLazyState {
-	return nil
-}
-
-func newDeferredCompiledLazyState(*wasm.Module, railshotCompileOptions, *wasm.ValidatedModuleAnalysis, bool) *compiledLazyState {
-	return nil
+func initDeferredCompiledLazyState(*compiledLazyState, *wasm.Module, railshotCompileOptions, *wasm.ValidatedModuleAnalysis, []int) (*compiledLazyState, error) {
+	return nil, nil
 }
 
 func (*compiledLazyState) preparedIsolatedTables() bool { return false }
