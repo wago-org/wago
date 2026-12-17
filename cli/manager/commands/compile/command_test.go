@@ -107,3 +107,37 @@ func TestCommandAcceptsRunParallelForms(t *testing.T) {
 		}
 	}
 }
+
+func TestCommandAcceptsAPEFlags(t *testing.T) {
+	environment := &testEnvironment{}
+	Command(environment).Dispatch("wago compile", []string{
+		"--ape", "--ape-targets", "linux/amd64,darwin/arm64,windows/amd64",
+		"--ape-compress", "none", "-o", "app.com", "app.wasm",
+	})
+	if !environment.options.APE {
+		t.Fatal("expected APE=true")
+	}
+	if environment.options.APETargets != "linux/amd64,darwin/arm64,windows/amd64" {
+		t.Fatalf("APETargets = %q", environment.options.APETargets)
+	}
+	if environment.options.APECompression != "none" {
+		t.Fatalf("APECompression = %q", environment.options.APECompression)
+	}
+	if environment.options.Output != "app.com" {
+		t.Fatalf("Output = %q", environment.options.Output)
+	}
+}
+
+func TestCommandAcceptsTargetAPE(t *testing.T) {
+	environment := &testEnvironment{}
+	Command(environment).Dispatch("wago compile", []string{"--target", "ape", "--ape-os", "windows,linux,darwin,bios", "--ape-arch", "amd64,arm64", "app.wasm"})
+	if environment.options.Target != "ape" {
+		t.Fatalf("Target = %q, want ape", environment.options.Target)
+	}
+	if environment.options.APEOS != "windows,linux,darwin,bios" {
+		t.Fatalf("APEOS = %q", environment.options.APEOS)
+	}
+	if environment.options.APEArch != "amd64,arm64" {
+		t.Fatalf("APEArch = %q", environment.options.APEArch)
+	}
+}

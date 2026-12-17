@@ -82,6 +82,13 @@ Build a standalone executable:
 wago compile fib.wasm -o fib
 ./fib 30
 ```
+
+Or build an [Actually Portable Executable (APE)](https://jart.dev/ape.html) that runs natively across Windows, Linux, and macOS (amd64 & arm64):
+
+```sh
+wago compile --ape fib.wasm -o fib.com
+./fib.com 30
+```
 > [!NOTE]
 > If you have any questions or want to invest in the community, please join our [Discord](https://wago.sh/discord)
 

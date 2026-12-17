@@ -67,6 +67,27 @@ func (commandEnvironment) Compile(options compilecmd.Options) {
 	if err := managerplugin.Select(options.Global, options.Local, options.Bare); err != nil {
 		fatal("compile: %v", err)
 	}
+	targetTrimmed := strings.TrimSpace(options.Target)
+	isAPE := options.APE || strings.EqualFold(targetTrimmed, "ape")
+	if isAPE {
+		if targetTrimmed != "" && !strings.EqualFold(targetTrimmed, "ape") {
+			fatal("compile: --ape cannot be combined with --target %s; use --ape-targets instead", targetTrimmed)
+		}
+		compileAPE(options)
+		return
+	}
+	if options.APEOS != "" {
+		fatal("compile: --ape-os requires --ape (or --target ape)")
+	}
+	if options.APEArch != "" {
+		fatal("compile: --ape-arch requires --ape (or --target ape)")
+	}
+	if options.APETargets != "" {
+		fatal("compile: --ape-targets requires --ape (or --target ape)")
+	}
+	if options.APECompression != "" {
+		fatal("compile: --ape-compress requires --ape (or --target ape)")
+	}
 	target, err := managerstandalone.ParseTarget(options.Target)
 	if err != nil {
 		fatal("compile: %v", err)
@@ -143,6 +164,163 @@ func (commandEnvironment) Compile(options compilecmd.Options) {
 		fatal("compile: %v", err)
 	}
 	progress.Finish("Built standalone executable")
+	fmt.Printf("\n%s\n", displayPath(result.Output))
+}
+
+func compileAPE(options compilecmd.Options) {
+	apeTargets, apeBIOS, err := managerstandalone.ResolveAPETargets(options.APEOS, options.APEArch, options.APETargets, options.TinyGo)
+	if err != nil {
+		fatal("compile: %v", err)
+	}
+	output := options.Output
+	if output == "" {
+		output = managerstandalone.DefaultAPEOutput(options.Input)
+	}
+
+	// Collect unique target architectures and resolve compilation settings per arch.
+	archOrder := make([]string, 0, 3)
+	archSeen := map[string]bool{}
+	for _, t := range apeTargets {
+		if !archSeen[t.Arch] {
+			archSeen[t.Arch] = true
+			archOrder = append(archOrder, t.Arch)
+		}
+	}
+
+	// Validate explicit optimization and CPU feature overrides against the union of target architectures.
+	validOptAny := map[string]bool{}
+	validCPUAny := map[string]bool{}
+	optByArch := map[string]map[string]bool{}
+	cpuByArch := map[string]map[string]bool{}
+	for _, arch := range archOrder {
+		optByArch[arch] = map[string]bool{}
+		for _, s := range settings.OptimizationsForArch(arch) {
+			optByArch[arch][s.Name()] = true
+			validOptAny[s.Name()] = true
+		}
+		cpuByArch[arch] = map[string]bool{}
+		for _, s := range settings.CPUFeaturesForArch(arch) {
+			cpuByArch[arch][s.Name()] = true
+			validCPUAny[s.Name()] = true
+		}
+	}
+	for name := range options.Optimizations {
+		if !validOptAny[name] {
+			fatal("compile: optimization %q is unavailable on APE targets (%s)", name, strings.Join(archOrder, ", "))
+		}
+	}
+	for name := range options.CPUFeatures {
+		if !validCPUAny[name] {
+			fatal("compile: CPU feature family %q is unavailable on APE targets (%s)", name, strings.Join(archOrder, ", "))
+		}
+	}
+
+	targetBuildTags := make(map[string][]string, len(archOrder))
+	targetOpts := make(map[string]map[string]bool, len(archOrder))
+	targetCPUs := make(map[string]map[string]bool, len(archOrder))
+	var firstSelection settings.CompilationSelection
+	var baseTags []string
+
+	for i, arch := range archOrder {
+		archOptOverrides := map[string]bool{}
+		for name, on := range options.Optimizations {
+			if optByArch[arch][name] {
+				archOptOverrides[name] = on
+			}
+		}
+		archCPUOverrides := map[string]bool{}
+		for name, on := range options.CPUFeatures {
+			if cpuByArch[arch][name] {
+				archCPUOverrides[name] = on
+			}
+		}
+		sel, err := settings.ResolveCompilation(settings.CompilationRequest{
+			Arch: arch, Core: options.Core, Parallel: options.Parallel,
+			DeferredBoundsChecking: options.DeferredBoundsChecking, Optimizations: archOptOverrides,
+			CPUBaseline: options.CPUBaseline, CPUFeatures: archCPUOverrides,
+		})
+		if err != nil {
+			fatal("compile: %v", err)
+		}
+		tags, err := sel.Build.Tags()
+		if err != nil {
+			fatal("compile: %v", err)
+		}
+		if i == 0 {
+			firstSelection = sel
+			baseTags = append([]string(nil), tags...)
+		}
+		targetBuildTags[arch] = append(tags, sel.CPUBuildTags(arch)...)
+		targetOpts[arch] = sel.Optimizations
+		targetCPUs[arch] = sel.CPUFeatures
+	}
+
+	features := firstSelection.CoreFeatures()
+	builtFeatures, err := firstSelection.Build.FeaturesMask()
+	if err != nil {
+		fatal("compile: %v", err)
+	}
+	if missing := features &^ builtFeatures; firstSelection.Core != 0 && missing != 0 {
+		fatal("compile: core %d requires features excluded by the build profile: %s", firstSelection.Core, missing)
+	}
+
+	if automation.DryRun() {
+		var core any = firstSelection.Core
+		if firstSelection.Core == 0 {
+			core = "auto"
+		}
+		targetStrings := make([]string, len(apeTargets))
+		for i, t := range apeTargets {
+			targetStrings[i] = t.String()
+		}
+		compression := options.APECompression
+		if compression == "" {
+			compression = "gzip"
+		}
+		plan := map[string]any{
+			"input": options.Input, "output": output, "format": "ape", "targets": targetStrings,
+			"compression": compression, "core": core,
+			"functionWorkers": firstSelection.FunctionWorkers, "deferredBoundsChecking": firstSelection.DeferredBoundsChecking,
+		}
+		if len(baseTags) != 0 {
+			plan["buildTags"] = baseTags
+		}
+		if apeBIOS {
+			plan["bios"] = true
+		}
+		if options.TinyGo {
+			plan["toolchain"] = "tinygo"
+		}
+		if options.Invoke != "" {
+			plan["invoke"] = options.Invoke
+		}
+		if firstSelection.CPUBaseline {
+			plan["cpuBaseline"] = true
+		}
+		automation.PrintPlan("build APE standalone executable", plan)
+		return
+	}
+
+	progress := managerprogress.NewProgress(os.Stderr)
+	if options.Verbose {
+		progress.DisableAnimation()
+	}
+	progress.Title("Compiling " + filepath.Base(options.Input))
+	progress.Begin(fmt.Sprintf("Building APE (%d targets)", len(apeTargets)))
+	result, err := managerstandalone.Build(managerstandalone.Request{
+		Input: options.Input, Output: output, Invoke: options.Invoke, Core: firstSelection.Core, Verbose: options.Verbose,
+		DeferredBoundsChecking: firstSelection.DeferredBoundsChecking, FunctionWorkers: firstSelection.FunctionWorkers,
+		CPUBaseline: firstSelection.CPUBaseline,
+		Features:    features & builtFeatures, FeaturesSet: true,
+		BuildTags: baseTags, TargetBuildTags: targetBuildTags,
+		TargetOptimizations: targetOpts, TargetCPUFeatures: targetCPUs,
+		APE: true, APETargets: apeTargets, APEBIOS: apeBIOS, APECompression: options.APECompression, TinyGo: options.TinyGo,
+	})
+	if err != nil {
+		progress.Fail("APE standalone build failed")
+		fatal("compile: %v", err)
+	}
+	progress.Finish("Built APE standalone executable")
 	fmt.Printf("\n%s\n", displayPath(result.Output))
 }
 
