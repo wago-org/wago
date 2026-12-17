@@ -18,6 +18,8 @@ type moduleRequirements struct {
 	elemStateCount       int
 	dataStateCount       int
 	moduleFacts          *frontend.ModuleFacts
+	factsStorage         frontend.ModuleFacts
+	factBools            [4]bool
 	atomicWaitHelpers    bool
 	indexedFuncRefTest   bool
 	indexedFuncRefCast   bool
@@ -38,19 +40,38 @@ func analyzeModuleRequirements(m *wasm.Module) moduleRequirements {
 }
 
 func analyzeModuleRequirementsWithValidation(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis) moduleRequirements {
+	var req moduleRequirements
+	analyzeModuleRequirementsWithValidationInto(m, analysis, &req)
+	return req
+}
+
+//go:noinline
+func analyzeModuleRequirementsWithValidationInto(m *wasm.Module, analysis *wasm.ValidatedModuleAnalysis, dst *moduleRequirements) {
 	if m == nil {
-		return moduleRequirements{}
+		*dst = moduleRequirements{}
+		return
 	}
 	var out CoreFeatures
 	programmaticCode := false
 	elemStateCount, dataStateCount := 0, 0
-	moduleFacts := frontend.NewModuleFacts(m.TableCount(), m.MemCount())
+	tableCount, memCount := m.TableCount(), m.MemCount()
+	var factBools []bool
+	if 2*tableCount+2*memCount <= len(dst.factBools) {
+		factBools = dst.factBools[:2*tableCount+2*memCount]
+		clear(factBools)
+	} else {
+		factBools = make([]bool, 2*tableCount+2*memCount)
+	}
+	dst.factsStorage = frontend.ModuleFacts{
+		TableGrowUsed:  factBools[0:tableCount:tableCount],
+		TableExported:  factBools[tableCount : 2*tableCount : 2*tableCount],
+		MemoryGrowUsed: factBools[2*tableCount : 2*tableCount+memCount : 2*tableCount+memCount],
+		MemoryExported: factBools[2*tableCount+memCount : 2*tableCount+2*memCount : 2*tableCount+2*memCount],
+	}
+	moduleFacts := &dst.factsStorage
 	atomicWaitHelpers := false
 	indexedFuncRefTest, indexedFuncRefCast := false, false
 	arm64GCRefTestHelper := false
-	if buildfeatures.SIMD != 0 && frontend.ModuleNonCodeRequiresSIMD(m) {
-		out |= CoreFeatureSIMD
-	}
 	if m.TagCount() != 0 {
 		out |= CoreFeatureExceptionHandling
 	}
@@ -176,46 +197,75 @@ func analyzeModuleRequirementsWithValidation(m *wasm.Module, analysis *wasm.Vali
 			dataStateCount = i + 1
 		}
 	}
-	bodyClassifier := wasm.NewModuleInstructionClassifier(m, true)
+	var bodyClassifier wasm.ModuleInstructionClassifier
+	bodyClassifierReady := false
 	validatedBodies := analysis.ValidFor(m)
 	if validatedBodies {
 		elemStateCount = max(elemStateCount, int(analysis.ElemStateCount()))
 		dataStateCount = max(dataStateCount, int(analysis.DataStateCount()))
 	}
-	for functionIndex, fn := range m.Code {
-		for _, local := range fn.Locals.Runs {
-			out |= requiredFeaturesForValType(local.Type)
-		}
-		if validatedBodies && len(fn.BodyBytes) != 0 && analysis.Func(functionIndex).BodyBytes == uint32(len(fn.BodyBytes)) {
-			bodyFacts := analysis.Func(functionIndex)
-			out |= requiredFeaturesForValidatedFlags(bodyFacts.Flags)
-			if bodyFacts.Flags&wasm.ValidatedFuncUsesRefFunc != 0 {
-				moduleFacts.UsesRefFunc = true
-			}
-			if bodyFacts.Flags&wasm.ValidatedFuncHasCallRef != 0 {
-				moduleFacts.UsesCallRef = true
-			}
-			if bodyFacts.Flags&wasm.ValidatedFuncUsesAtomicWait != 0 {
-				atomicWaitHelpers = true
-			}
-			needsExactScan := bodyFacts.Flags&wasm.ValidatedFuncNeedsDetailedRequirements != 0 ||
-				(bodyFacts.Flags&wasm.ValidatedFuncUsesTableGrow != 0 && len(moduleFacts.TableGrowUsed) > 1) ||
-				(bodyFacts.Flags&wasm.ValidatedFuncUsesMemoryGrow != 0 && len(moduleFacts.MemoryGrowUsed) > 1)
-			if !needsExactScan {
-				if bodyFacts.Flags&wasm.ValidatedFuncUsesTableGrow != 0 && len(moduleFacts.TableGrowUsed) == 1 {
-					moduleFacts.TableGrowUsed[0] = true
-				}
-				if bodyFacts.Flags&wasm.ValidatedFuncUsesMemoryGrow != 0 && len(moduleFacts.MemoryGrowUsed) == 1 {
-					moduleFacts.MemoryGrowUsed[0] = true
-				}
-				continue
+	allFastValidated := validatedBodies && len(m.Code) != 0 &&
+		analysis.Flags()&(wasm.ValidatedFuncNeedsDetailedRequirements|wasm.ValidatedFuncUsesTableGrow|wasm.ValidatedFuncUsesMemoryGrow) == 0
+	if allFastValidated {
+		for i := range m.Code {
+			if len(m.Code[i].BodyBytes) == 0 || analysis.Func(i).BodyBytes != uint32(len(m.Code[i].BodyBytes)) {
+				allFastValidated = false
+				break
 			}
 		}
-		if len(fn.BodyBytes) != 0 {
-			out |= requiredFeaturesAndSegmentCountsForBodyBytes(fn.BodyBytes, &elemStateCount, &dataStateCount, moduleFacts, &atomicWaitHelpers, m, &indexedFuncRefTest, &indexedFuncRefCast, &arm64GCRefTestHelper, &bodyClassifier)
-		} else if len(fn.Body.Instrs) != 0 {
-			programmaticCode = true
-			instrsModuleRequirements(fn.Body.Instrs, &elemStateCount, &dataStateCount, moduleFacts, &atomicWaitHelpers)
+	}
+	if allFastValidated {
+		allFlags := analysis.Flags()
+		out |= requiredFeaturesForValidatedFlags(allFlags)
+		if allFlags&wasm.ValidatedFuncUsesRefFunc != 0 {
+			moduleFacts.UsesRefFunc = true
+		}
+		if allFlags&wasm.ValidatedFuncHasCallRef != 0 {
+			moduleFacts.UsesCallRef = true
+		}
+		if allFlags&wasm.ValidatedFuncUsesAtomicWait != 0 {
+			atomicWaitHelpers = true
+		}
+	} else {
+		for functionIndex, fn := range m.Code {
+			for _, local := range fn.Locals.Runs {
+				out |= requiredFeaturesForValType(local.Type)
+			}
+			if validatedBodies && len(fn.BodyBytes) != 0 && analysis.Func(functionIndex).BodyBytes == uint32(len(fn.BodyBytes)) {
+				bodyFacts := analysis.Func(functionIndex)
+				out |= requiredFeaturesForValidatedFlags(bodyFacts.Flags)
+				if bodyFacts.Flags&wasm.ValidatedFuncUsesRefFunc != 0 {
+					moduleFacts.UsesRefFunc = true
+				}
+				if bodyFacts.Flags&wasm.ValidatedFuncHasCallRef != 0 {
+					moduleFacts.UsesCallRef = true
+				}
+				if bodyFacts.Flags&wasm.ValidatedFuncUsesAtomicWait != 0 {
+					atomicWaitHelpers = true
+				}
+				needsExactScan := bodyFacts.Flags&wasm.ValidatedFuncNeedsDetailedRequirements != 0 ||
+					(bodyFacts.Flags&wasm.ValidatedFuncUsesTableGrow != 0 && len(moduleFacts.TableGrowUsed) > 1) ||
+					(bodyFacts.Flags&wasm.ValidatedFuncUsesMemoryGrow != 0 && len(moduleFacts.MemoryGrowUsed) > 1)
+				if !needsExactScan {
+					if bodyFacts.Flags&wasm.ValidatedFuncUsesTableGrow != 0 && len(moduleFacts.TableGrowUsed) == 1 {
+						moduleFacts.TableGrowUsed[0] = true
+					}
+					if bodyFacts.Flags&wasm.ValidatedFuncUsesMemoryGrow != 0 && len(moduleFacts.MemoryGrowUsed) == 1 {
+						moduleFacts.MemoryGrowUsed[0] = true
+					}
+					continue
+				}
+			}
+			if len(fn.BodyBytes) != 0 {
+				if !bodyClassifierReady {
+					bodyClassifier = wasm.NewModuleInstructionClassifier(m, true)
+					bodyClassifierReady = true
+				}
+				out |= requiredFeaturesAndSegmentCountsForBodyBytes(fn.BodyBytes, &elemStateCount, &dataStateCount, moduleFacts, &atomicWaitHelpers, m, &indexedFuncRefTest, &indexedFuncRefCast, &arm64GCRefTestHelper, &bodyClassifier)
+			} else if len(fn.Body.Instrs) != 0 {
+				programmaticCode = true
+				instrsModuleRequirements(fn.Body.Instrs, &elemStateCount, &dataStateCount, moduleFacts, &atomicWaitHelpers)
+			}
 		}
 	}
 	if buildfeatures.SIMD != 0 && programmaticCode && frontend.ModuleRequiresSIMD(m) {
@@ -231,16 +281,14 @@ func analyzeModuleRequirementsWithValidation(m *wasm.Module, analysis *wasm.Vali
 			break
 		}
 	}
-	return moduleRequirements{
-		features:             out,
-		elemStateCount:       elemStateCount,
-		dataStateCount:       dataStateCount,
-		moduleFacts:          moduleFacts,
-		atomicWaitHelpers:    atomicWaitHelpers || sharedMemoryGrowth,
-		indexedFuncRefTest:   indexedFuncRefTest,
-		indexedFuncRefCast:   indexedFuncRefCast,
-		arm64GCRefTestHelper: arm64GCRefTestHelper,
-	}
+	dst.features = out
+	dst.elemStateCount = elemStateCount
+	dst.dataStateCount = dataStateCount
+	dst.moduleFacts = moduleFacts
+	dst.atomicWaitHelpers = atomicWaitHelpers || sharedMemoryGrowth
+	dst.indexedFuncRefTest = indexedFuncRefTest
+	dst.indexedFuncRefCast = indexedFuncRefCast
+	dst.arm64GCRefTestHelper = arm64GCRefTestHelper
 }
 
 func requiredFeaturesForValidatedFlags(flags wasm.ValidatedFuncFlags) CoreFeatures {
@@ -299,6 +347,32 @@ func analyzeConstExprRequirements(expr wasm.Expr, importedGlobals int) (CoreFeat
 }
 
 func analyzeConstExprBytes(body []byte, importedGlobals int) (CoreFeatures, bool) {
+	n := len(body)
+	if n >= 3 && body[n-1] == 0x0b {
+		switch body[0] {
+		case 0x41, 0x42: // i32.const / i64.const <leb> end
+			if n <= 12 && body[n-2] < 0x80 {
+				allCont := true
+				for i := 1; i < n-2; i++ {
+					if body[i] < 0x80 {
+						allCont = false
+						break
+					}
+				}
+				if allCont {
+					return 0, false
+				}
+			}
+		case 0x43: // f32.const <4 bytes> end
+			if n == 6 {
+				return 0, false
+			}
+		case 0x44: // f64.const <8 bytes> end
+			if n == 10 {
+				return 0, false
+			}
+		}
+	}
 	r := wasm.ReaderFrom(body)
 	var out CoreFeatures
 	var imm wasm.InstructionImmediate

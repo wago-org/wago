@@ -719,6 +719,7 @@ type scratch struct {
 	taskDirectCalls   bool // the local call graph stays in native code
 	v6GCABI           bool
 	lazyCompile       bool
+	skipRailIR        bool
 	arm64Features     shared.ARM64Features
 	v6FuncNoGC        []bool
 	v6FuncReadOnly    []bool

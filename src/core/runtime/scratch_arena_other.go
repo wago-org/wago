@@ -14,9 +14,10 @@ import "fmt"
 // ScratchArena is the portable fallback for Arena A on platforms without
 // direct Unix mmap+madvise reclaim.
 type ScratchArena struct {
-	mem       []byte
-	off       int
-	highWater int
+	mem        []byte
+	off        int
+	highWater  int
+	dirtyWater int
 }
 
 func NewScratchArena(capacity int) (*ScratchArena, error) {
@@ -45,7 +46,30 @@ func (a *ScratchArena) AllocAligned(n, align int) []byte {
 	if end > a.highWater {
 		a.highWater = end
 	}
+	if end > a.dirtyWater {
+		a.dirtyWater = end
+	}
 	return a.mem[start:end:end]
+}
+
+func (a *ScratchArena) AllocAlignedZeroed(n, align int) []byte {
+	if a == nil || n < 0 {
+		return nil
+	}
+	prevDirty := a.dirtyWater
+	buf := a.AllocAligned(n, align)
+	if buf == nil {
+		return nil
+	}
+	start := a.off - n
+	if start < prevDirty {
+		zeroEnd := n
+		if prevDirty-start < zeroEnd {
+			zeroEnd = prevDirty - start
+		}
+		clear(buf[:zeroEnd])
+	}
+	return buf
 }
 
 func (a *ScratchArena) Used() int {
@@ -100,6 +124,7 @@ func (a *ScratchArena) Close() error {
 		a.mem = nil
 		a.off = 0
 		a.highWater = 0
+		a.dirtyWater = 0
 	}
 	return nil
 }

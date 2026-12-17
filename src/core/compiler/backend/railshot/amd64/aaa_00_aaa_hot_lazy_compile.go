@@ -191,6 +191,12 @@ func releaseLazyScratchArena(a *coreruntime.ScratchArena) {
 // NewLazyCompiler initializes a lazy AMD64 compiler for a validated module.
 // Zero machine code is emitted and zero executable pages are faulted.
 func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.ValidatedModuleAnalysis) (*LazyCompiler, error) {
+	return NewLazyCompilerWithEntries(m, opts, analysis, nil, nil)
+}
+
+// NewLazyCompilerWithEntries initializes a lazy AMD64 compiler using pre-allocated
+// entry and internalEntry slices when provided.
+func NewLazyCompilerWithEntries(m *wasm.Module, opts CompileOptions, analysis *wasm.ValidatedModuleAnalysis, entry, internalEntry []int) (*LazyCompiler, error) {
 	if !opts.AMD64FeaturesSet {
 		opts.AMD64Features = shared.AMD64ModernBaseline | shared.AMD64BMI2
 	}
@@ -306,7 +312,9 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 			csFP = calleeSavedFPBaseMask
 		}
 	}
-	entry, internalEntry := shared.ModuleEntries(n)
+	if len(entry) != n || len(internalEntry) != n {
+		entry, internalEntry = shared.ModuleEntries(n)
+	}
 	return &LazyCompiler{
 		m:                m,
 		numFuncs:         n,
@@ -347,6 +355,25 @@ func (lc *LazyCompiler) CompactCode(wasmBytes []byte) {
 // PreparedIsolatedTables reports whether table 0 is statically proven local and immutable.
 func (lc *LazyCompiler) PreparedIsolatedTables() bool {
 	return lc != nil && len(lc.immutableTables) > 0 && lc.immutableTables[0].local
+}
+
+// ResolvePreparedIsolatedTables reports whether NewLazyCompiler would mark
+// table 0 as a local, unexported, immutable table for the given options.
+func ResolvePreparedIsolatedTables(m *wasm.Module, opts CompileOptions, analysis *wasm.ValidatedModuleAnalysis) (bool, error) {
+	if analysis == nil || !analysis.ValidFor(m) ||
+		m.ImportedTableCount() != 0 || m.ImportedFuncCount() != 0 || len(m.Tables) != 1 || moduleExportsTable(m, 0) ||
+		analysis.Flags()&(wasm.ValidatedFuncUsesReferenceTypes|wasm.ValidatedFuncUsesTableGrow|wasm.ValidatedFuncUsesBulkMemory) != 0 {
+		return false, nil
+	}
+	selection, err := resolveSelection(opts)
+	if err != nil {
+		return false, err
+	}
+	policy := shared.DefaultCodegenPolicy(selection)
+	if !nativeCompactionDisabled && opts.CompactNative {
+		policy = shared.CompactCodegenPolicy(selection)
+	}
+	return policy.EnabledOption(optImmutableTable), nil
 }
 
 // ReserveBase reserves the contiguous slab and returns its fixed base address.
@@ -391,6 +418,18 @@ func (lc *LazyCompiler) EntrySlices() (entry, internal []int) {
 // EnsureReachable compiles all uncompiled local functions reachable from roots
 // in a single incremental batch.
 func (lc *LazyCompiler) EnsureReachable(roots ...int) (int, error) {
+	return lc.ensureReachable(roots, false)
+}
+
+// EnsureReachableStart compiles a module's start function and its reachable
+// callees. Strictly start-only functions (unreachable from exports or tables)
+// skip RailIR SSA/regalloc in favor of the single-pass compiler so one-shot
+// initialization compiles rapidly without affecting steady-state execution.
+func (lc *LazyCompiler) EnsureReachableStart(startLocalIdx int) (int, error) {
+	return lc.ensureReachable([]int{startLocalIdx}, true)
+}
+
+func (lc *LazyCompiler) ensureReachable(roots []int, isStart bool) (int, error) {
 	if lc == nil || len(roots) == 0 {
 		return 0, nil
 	}
@@ -445,10 +484,156 @@ func (lc *LazyCompiler) EnsureReachable(roots ...int) (int, error) {
 	if err := lc.compact.materializeBatch(lc.m, lc.numFuncs, batch); err != nil {
 		return 0, err
 	}
-	if err := lc.compileAndPublishBatchLocked(batch); err != nil {
+	var skipRailIR []bool
+	if isStart && len(roots) == 1 {
+		skipRailIR = lc.startOnlySkipSetLocked(roots[0], batch)
+	}
+	if err := lc.compileAndPublishBatchLocked(batch, skipRailIR); err != nil {
 		return 0, err
 	}
 	return len(batch), nil
+}
+
+//go:noinline
+func (lc *LazyCompiler) isNoreturnFuncLocked(fIdx int) bool {
+	body := lc.compact.bodyBytes(lc.m, fIdx)
+	if len(body) < 2 || body[len(body)-1] != 0x0b {
+		return false
+	}
+	r := wasm.NewReader(body)
+	var imm wasm.InstructionImmediate
+	depth := 0
+	lastTopUnreachable := false
+	for r.HasNext() {
+		op, err := r.Byte()
+		if err != nil {
+			return false
+		}
+		if op == 0x0b {
+			if depth == 0 {
+				return !r.HasNext() && lastTopUnreachable
+			}
+			depth--
+			if depth == 0 {
+				lastTopUnreachable = false
+			}
+			continue
+		}
+		if op == 0x05 {
+			if depth == 0 {
+				return false
+			}
+			continue
+		}
+		if lc.classifier.ClassifyInto(r, op, &imm) != nil {
+			return false
+		}
+		if depth == 0 {
+			lastTopUnreachable = op == 0x00
+		}
+		switch imm.Kind {
+		case wasm.InstrBlock, wasm.InstrLoop, wasm.InstrIf:
+			depth++
+		case wasm.InstrTryTable:
+			return false
+		case wasm.InstrReturn, wasm.InstrReturnCall, wasm.InstrReturnCallIndirect, wasm.InstrReturnCallRef, wasm.InstrBrTable:
+			return false
+		case wasm.InstrBr, wasm.InstrBrIf, wasm.InstrBrOnNull, wasm.InstrBrOnNonNull, wasm.InstrBrOnCast, wasm.InstrBrOnCastFail:
+			if int(imm.Index) >= depth {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+//go:noinline
+func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) []bool {
+	n := len(lc.m.Code)
+	if startLocalIdx < 0 || startLocalIdx >= n || n > 256 {
+		return nil
+	}
+	for i := range lc.m.Globals {
+		if wasm.GlobalValueType(lc.m.Globals[i].Type).Kind() == wasm.ValRef {
+			return nil
+		}
+	}
+	for i := range lc.m.Tables {
+		if lc.m.Tables[i].Init != nil {
+			return nil
+		}
+	}
+	exportReachable := make([]bool, n)
+	queue := make([]int, 0, len(lc.m.Exports)+8)
+	mark := func(localIdx int) {
+		if localIdx >= 0 && localIdx < n && !exportReachable[localIdx] {
+			exportReachable[localIdx] = true
+			queue = append(queue, localIdx)
+		}
+	}
+	for i := range lc.m.Exports {
+		if lc.m.Exports[i].Index.Kind == wasm.ExternFunc {
+			mark(int(lc.m.Exports[i].Index.Index) - lc.importedFuncs)
+		}
+	}
+	for i := range lc.m.Elements {
+		e := &lc.m.Elements[i]
+		if e.Kind.Kind != wasm.ElemFuncs {
+			return nil
+		}
+		for _, fidx := range e.Kind.Funcs {
+			mark(int(fidx) - lc.importedFuncs)
+		}
+	}
+	noreturn := make([]bool, n)
+	for i := 0; i < n; i++ {
+		noreturn[i] = lc.isNoreturnFuncLocked(i)
+	}
+	hasAnalysis := lc.analysis != nil && lc.analysis.ValidFor(lc.m)
+	const callMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasTailCall | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasCallRef | wasm.ValidatedFuncUsesRefFunc
+	var imm wasm.InstructionImmediate
+	for head := 0; head < len(queue); head++ {
+		fIdx := queue[head]
+		if noreturn[fIdx] {
+			continue
+		}
+		if hasAnalysis && lc.analysis.Func(fIdx).Flags&callMask == 0 {
+			continue
+		}
+		body := lc.compact.bodyBytes(lc.m, fIdx)
+		if len(body) == 0 {
+			continue
+		}
+		r := wasm.NewReader(body)
+		for r.HasNext() {
+			op, err := r.Byte()
+			if err != nil {
+				return nil
+			}
+			if op == 0x0b || op == 0x05 {
+				continue
+			}
+			if lc.classifier.ClassifyInto(r, op, &imm) != nil {
+				return nil
+			}
+			switch imm.Kind {
+			case wasm.InstrCall, wasm.InstrReturnCall, wasm.InstrRefFunc:
+				mark(int(imm.Index) - lc.importedFuncs)
+			}
+		}
+	}
+	skip := make([]bool, n)
+	anySkip := false
+	for _, fIdx := range batch {
+		if !exportReachable[fIdx] || noreturn[fIdx] {
+			skip[fIdx] = true
+			anySkip = true
+		}
+	}
+	if !anySkip {
+		return nil
+	}
+	return skip
 }
 
 func (lc *LazyCompiler) collectReachableUncompiledLocked(roots []int) []int {
@@ -569,7 +754,7 @@ type lazyCompiledFunc struct {
 	directPreparedBounded bool
 }
 
-func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
+func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []bool) error {
 	n := len(lc.m.Code)
 	maxBody := 0
 	for _, fIdx := range batch {
@@ -603,6 +788,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	defer func() {
 		sc.calleeSavedGP = 0
 		sc.calleeSavedFP = 0
+		sc.skipRailIR = false
 		sc.calleeClobbers = nil
 		sc.lastRailIRClobber = irCalleeClobber{}
 	}()
@@ -871,6 +1057,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		if fIdx >= 0 && fIdx < len(lc.hostAdapters) {
 			needAdapter = lc.hostAdapters[fIdx] || lc.tableTargetsQueued || moduleHasTailCall
 		}
+		sc.skipRailIR = skipRailIR != nil && skipRailIR[fIdx]
 		fnCode, rl, internalOff, err := compileFunc(
 			lc.m, lc.opts.Codegen.Module.GCTypeLayouts, fIdx,
 			needAdapter, lc.guardMode, lc.boundsFacts, lc.opts.Interruptible, lc.moduleHasSIMD,

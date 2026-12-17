@@ -10,6 +10,10 @@
 package wago
 
 import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+
 	railshot "github.com/wago-org/wago/src/core/compiler/backend/railshot/arm64"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
@@ -18,7 +22,15 @@ import (
 const lazyCompilationSupported = true
 
 type compiledLazyState struct {
-	compiler *railshot.LazyCompiler
+	compilerPtr atomic.Pointer[railshot.LazyCompiler]
+	mu          sync.Mutex
+	m           *wasm.Module
+	opts        railshotCompileOptions
+	analysis    *wasm.ValidatedModuleAnalysis
+	entry       []int
+	internal    []int
+	isolatedTbl bool
+	closed      bool
 }
 
 func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis) (*compiledLazyState, error) {
@@ -30,18 +42,87 @@ func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis 
 	if err != nil {
 		return nil, err
 	}
-	return &compiledLazyState{compiler: lc}, nil
+	entry, internal := lc.EntrySlices()
+	s := &compiledLazyState{
+		entry:       entry,
+		internal:    internal,
+		isolatedTbl: lc.PreparedIsolatedTables(),
+	}
+	s.compilerPtr.Store(lc)
+	return s, nil
+}
+
+// initDeferredCompiledLazyState creates a lazy compilation handle without
+// faulting backend codegen packages during Compile. The underlying LazyCompiler
+// is initialized on first compilation or code-base materialization.
+func initDeferredCompiledLazyState(dst *compiledLazyState, m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, entryBuf []int) (*compiledLazyState, error) {
+	isolatedTbl, err := railshot.ResolvePreparedIsolatedTables(m, opts, analysis)
+	if err != nil {
+		return nil, err
+	}
+	n := len(m.Code)
+	var entries []int
+	if 2*n <= len(entryBuf) {
+		entries = entryBuf[:2*n]
+	} else {
+		entries = make([]int, 2*n)
+	}
+	*dst = compiledLazyState{
+		m:           m,
+		opts:        opts,
+		analysis:    analysis,
+		entry:       entries[:n:n],
+		internal:    entries[n : 2*n : 2*n],
+		isolatedTbl: isolatedTbl,
+	}
+	return dst, nil
+}
+
+//go:noinline
+func (s *compiledLazyState) ensureCompiler() (*railshot.LazyCompiler, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if lc := s.compilerPtr.Load(); lc != nil {
+		return lc, nil
+	}
+	s.mu.Lock()
+	if lc := s.compilerPtr.Load(); lc != nil {
+		s.mu.Unlock()
+		return lc, nil
+	}
+	if s.closed {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("arm64: lazy compiler closed")
+	}
+	opts := s.opts
+	if !opts.ARM64FeaturesSet {
+		opts.ARM64FeaturesSet = true
+		opts.ARM64Features = selectedARM64CompileFeatures(shared.ARM64HostFeatures())
+	}
+	lc, err := railshot.NewLazyCompilerWithEntries(s.m, opts, s.analysis, s.entry, s.internal)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.m = nil
+	s.analysis = nil
+	s.compilerPtr.Store(lc)
+	s.mu.Unlock()
+	return lc, nil
 }
 
 func (s *compiledLazyState) preparedIsolatedTables() bool {
-	return s != nil && s.compiler != nil && s.compiler.PreparedIsolatedTables()
+	return s != nil && s.isolatedTbl
 }
 
 func (s *compiledLazyState) compactCode(wasmBytes []byte) {
-	if s == nil || s.compiler == nil {
+	if s == nil {
 		return
 	}
-	s.compiler.CompactCode(wasmBytes)
+	if lc := s.compilerPtr.Load(); lc != nil {
+		lc.CompactCode(wasmBytes)
+	}
 }
 
 func (s *compiledLazyState) trimAfterMetadata(m *wasm.Module) {
@@ -57,54 +138,98 @@ func (s *compiledLazyState) trimAfterMetadata(m *wasm.Module) {
 }
 
 func (s *compiledLazyState) entrySlices() (entry, internal []int) {
-	if s == nil || s.compiler == nil {
+	if s == nil {
 		return nil, nil
 	}
-	return s.compiler.EntrySlices()
+	return s.entry, s.internal
 }
 
 func (s *compiledLazyState) reserveBase() (uintptr, error) {
-	if s == nil || s.compiler == nil {
-		return 0, nil
+	lc, err := s.ensureCompiler()
+	if err != nil || lc == nil {
+		return 0, err
 	}
-	return s.compiler.ReserveBase()
+	return lc.ReserveBase()
 }
 
 func (s *compiledLazyState) usedBytes() int {
-	if s == nil || s.compiler == nil {
+	if s == nil {
 		return 0
 	}
-	return s.compiler.UsedBytes()
+	if lc := s.compilerPtr.Load(); lc != nil {
+		return lc.UsedBytes()
+	}
+	return 0
 }
 
 func (s *compiledLazyState) ensureCompiled(roots ...int) error {
-	if s == nil || s.compiler == nil || len(roots) == 0 {
+	if s == nil || len(roots) == 0 {
 		return nil
 	}
-	_, err := s.compiler.EnsureReachable(roots...)
+	lc, err := s.ensureCompiler()
+	if err != nil || lc == nil {
+		return err
+	}
+	_, err = lc.EnsureReachable(roots...)
 	return err
 }
 
 func (s *compiledLazyState) ensureCompiled1(localIdx int) error {
-	if s == nil || s.compiler == nil || s.compiler.IsCompiled(localIdx) {
+	if s == nil {
 		return nil
 	}
-	_, err := s.compiler.EnsureReachable(localIdx)
+	if lc := s.compilerPtr.Load(); lc != nil {
+		if lc.IsCompiled(localIdx) {
+			return nil
+		}
+		_, err := lc.EnsureReachable(localIdx)
+		return err
+	}
+	lc, err := s.ensureCompiler()
+	if err != nil || lc == nil {
+		return err
+	}
+	_, err = lc.EnsureReachable(localIdx)
+	return err
+}
+
+func (s *compiledLazyState) ensureCompiledStart(localIdx int) error {
+	if s == nil {
+		return nil
+	}
+	lc, err := s.ensureCompiler()
+	if err != nil || lc == nil {
+		return err
+	}
+	if lc.IsCompiled(localIdx) {
+		return nil
+	}
+	_, err = lc.EnsureReachableStart(localIdx)
 	return err
 }
 
 func (s *compiledLazyState) compiledCount() int {
-	if s == nil || s.compiler == nil {
+	if s == nil {
 		return 0
 	}
-	return s.compiler.CompiledCount()
+	if lc := s.compilerPtr.Load(); lc != nil {
+		return lc.CompiledCount()
+	}
+	return 0
 }
 
 func (s *compiledLazyState) close() error {
-	if s == nil || s.compiler == nil {
+	if s == nil {
 		return nil
 	}
-	err := s.compiler.Close()
-	s.compiler = nil
-	return err
+	s.mu.Lock()
+	s.closed = true
+	s.m = nil
+	s.analysis = nil
+	lc := s.compilerPtr.Swap(nil)
+	s.mu.Unlock()
+	if lc == nil {
+		return nil
+	}
+	return lc.Close()
 }

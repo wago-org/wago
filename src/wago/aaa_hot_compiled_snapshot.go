@@ -9,13 +9,108 @@ package wago
 
 import (
 	"fmt"
+	goruntime "runtime"
 	"slices"
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
+	"github.com/wago-org/wago/src/core/runtime"
 	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 )
+
+// publishCompilerCompiled freezes the execution view of a freshly compiled
+// module before returning it to the caller, then hands out the canonical
+// ownership.
+func publishCompilerCompiled(c *Compiled) (*Compiled, error) {
+	indexes := c.loadCompileIndexes()
+	if indexes != nil {
+		indexes.valueTypeIndex = nil
+	}
+	published := c
+	if indexes != nil && indexes.pendingFinalizer != nil {
+		indexes.pendingFinalizer = published
+	}
+	snapshot, err := published.freezeExecutionWithNativeData(0, goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64" && goruntime.GOOS == "linux")
+	if err != nil {
+		return nil, joinPrimary(err, published.Close())
+	}
+	if memo := published.loadValidateMemo(); memo != nil {
+		memo.compilerTrusted = true
+		published.computeFastLazyEligibility(memo, snapshot)
+	}
+	if snapshot.compactData != nil && snapshot.compactData.arena != nil && indexes != nil && indexes.pendingFinalizer != nil {
+		indexes.pendingFinalizer = nil
+		goruntime.SetFinalizer(published, finalizeCompiled)
+	}
+	return published, nil
+}
+
+// publishDirectLazyCompiled is the lock-free, defer-free publication fast path
+// for freshly constructed direct-lazy modules whose metadata is well under the
+// default snapshot limit.
+func publishDirectLazyCompiled(c *Compiled, fastLazyOK bool) (*Compiled, error) {
+	indexes := c.loadCompileIndexes()
+	if indexes != nil {
+		indexes.valueTypeIndex = nil
+		if indexes.pendingFinalizer != nil {
+			indexes.pendingFinalizer = c
+		}
+	}
+	c.ensureCodeCache()
+	memo := c.loadValidateMemo()
+	if memo == nil {
+		memo = &validateMemo{}
+		atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&c.validateMemo)), unsafe.Pointer(memo))
+	}
+	nativeData := goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64" && goruntime.GOOS == "linux"
+	snapshot := cloneCompiledMetadataWithDataPolicy(c, true, nativeData)
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&memo.execution)), unsafe.Pointer(snapshot))
+	memo.compilerTrusted = true
+	if fastLazyOK && !codeProfileEnabled && functionCodeForImage && jobMemoryForImage && memoriesForImage && arenaForImage &&
+		!standaloneBareImage && !standaloneStopsBeforeInstance && buildfeatures.StandaloneUnboundTagImport == "" &&
+		memo.memoryLimitPages == 0 && memo.maxInstanceMetadataBytes == 0 {
+		if _, err1 := runtime.SlotBytes(snapshot.maxParamSlots); err1 == nil {
+			if _, err2 := runtime.SlotBytes(snapshot.maxResultSlots); err2 == nil {
+				maxResultSlots := snapshot.maxResultSlots
+				memo.fastLazyMaxResultSlots = maxResultSlots
+				memo.fastLazyEligible = true
+				memo.fastLazySyncMode = false
+				pre := &preallocLazyInstance{}
+				pre.inst.c = snapshot
+				pre.inst.ownsMem = true
+				if guardedGrowthForImage && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" &&
+					snapshot.boundsMode == BoundsChecksSignalsBased && snapshot.HasMemory && snapshot.MemMaxPages > snapshot.MemMinPages {
+					pre.inst.guardCommitPages = snapshot.MemMinPages + 1
+				}
+				if maxResultSlots > 0 {
+					if maxResultSlots <= len(pre.inst.resultInline) {
+						pre.inst.resultVals = pre.inst.resultInline[:maxResultSlots:maxResultSlots]
+					} else {
+						pre.inst.resultVals = make([]uint64, maxResultSlots)
+					}
+				}
+				flags := executionFlagLazyBacking
+				if snapshot.independentInstances {
+					flags |= executionFlagIndependent
+				}
+				pre.lazy.mappingOwner = c
+				pre.inst.lazyBacking.Store(&pre.lazy)
+				pre.inst.executionFlags.Store(flags)
+				memo.preallocLazy.Store(pre)
+				warmFastInstantiatePath()
+			}
+		}
+	} else if fastLazyOK {
+		c.computeFastLazyEligibility(memo, snapshot)
+	}
+	if snapshot.compactData != nil && snapshot.compactData.arena != nil && indexes != nil && indexes.pendingFinalizer != nil {
+		indexes.pendingFinalizer = nil
+		goruntime.SetFinalizer(c, finalizeCompiled)
+	}
+	return c, nil
+}
 
 // freezeExecution captures metadata before compiler/loader publication, or on
 // the first use of a hand-built Compiled. Code ownership and validation are

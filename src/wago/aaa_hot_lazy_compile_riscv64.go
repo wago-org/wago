@@ -31,6 +31,10 @@ func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis 
 	return &compiledLazyState{compiler: lc}, nil
 }
 
+func initDeferredCompiledLazyState(_ *compiledLazyState, m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, _ []int) (*compiledLazyState, error) {
+	return newCompiledLazyState(m, opts, analysis)
+}
+
 func (s *compiledLazyState) preparedIsolatedTables() bool {
 	return s != nil && s.compiler != nil && s.compiler.PreparedIsolatedTables()
 }
@@ -94,6 +98,10 @@ func (s *compiledLazyState) ensureCompiled1(localIdx int) error {
 	}
 	_, err := s.compiler.EnsureReachable(localIdx)
 	return err
+}
+
+func (s *compiledLazyState) ensureCompiledStart(localIdx int) error {
+	return s.ensureCompiled1(localIdx)
 }
 
 func (s *compiledLazyState) isCompiled(localIdx int) bool {

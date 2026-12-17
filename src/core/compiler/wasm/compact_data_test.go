@@ -3,6 +3,7 @@ package wasm_test
 import (
 	"bytes"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
@@ -30,7 +31,11 @@ func compactDataModule(count int) []byte {
 }
 
 func TestCompilerCompactDataMatchesOrdinaryDecode(t *testing.T) {
-	for _, count := range []int{4095, 4096, 5000} {
+	threshold := 8
+	if runtime.GOARCH == "riscv64" {
+		threshold = 4096
+	}
+	for _, count := range []int{threshold - 1, threshold, 5000} {
 		data := compactDataModule(count)
 		ordinary, err := wasm.DecodeModuleForValidationWithFeatures(data, wasm.ValidationFeatures{})
 		if err != nil {
@@ -41,7 +46,7 @@ func TestCompilerCompactDataMatchesOrdinaryDecode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if compact.NumDataSegments() != count || (compact.Data == nil) != (count >= 4096) {
+		if compact.NumDataSegments() != count || (compact.Data == nil) != (count >= threshold) {
 			t.Fatalf("count %d: segments=%d, compact=%t", count, compact.NumDataSegments(), compact.Data == nil)
 		}
 		for i := range count {

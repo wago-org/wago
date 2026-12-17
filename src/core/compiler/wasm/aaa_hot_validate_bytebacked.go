@@ -8,6 +8,8 @@
 package wasm
 
 import (
+	"runtime"
+
 	"github.com/wago-org/wago/internal/buildfeatures"
 )
 
@@ -128,13 +130,17 @@ func decodeDirectDataSectionInto(dm *directModule, r *reader, storage *CompilerD
 	if uint64(n) > uint64(r.left()/2) {
 		return &DecodeError{Code: ErrIndexOutOfBounds, Offset: r.off()}
 	}
-	if compactData && storage != nil && n >= 4096 && uint64(len(r.data)) <= uint64(^uint32(0)) {
-		if uint64(cap(storage.compactData)) >= uint64(n) {
+	useCompactData := compactData && uint64(len(r.data)) <= uint64(^uint32(0)) &&
+		((runtime.GOARCH != "riscv64" && n >= 8) || (storage != nil && n >= 4096))
+	if useCompactData {
+		if storage != nil && uint64(cap(storage.compactData)) >= uint64(n) {
 			dm.m.compactData = storage.compactData[:n]
 		} else {
 			dm.m.compactData = make([]compactDataRecord, n)
 		}
-		storage.compactData = dm.m.compactData
+		if storage != nil {
+			storage.compactData = dm.m.compactData
+		}
 		dm.m.compactDataBytes = r.data
 		for i := range dm.m.compactData {
 			var rec compactDataRecord

@@ -16,7 +16,7 @@ func DefaultDecodeLimits() DecodeLimits {
 	return DecodeLimits{MaxTypes: 100000, MaxMetadataBytes: 256 << 20}
 }
 
-func newDecodeBudget(limits DecodeLimits) *decodeBudget {
+func initDecodeBudget(b *decodeBudget, limits DecodeLimits) {
 	defaults := DefaultDecodeLimits()
 	if limits.MaxTypes == 0 {
 		limits.MaxTypes = defaults.MaxTypes
@@ -24,7 +24,14 @@ func newDecodeBudget(limits DecodeLimits) *decodeBudget {
 	if limits.MaxMetadataBytes == 0 {
 		limits.MaxMetadataBytes = defaults.MaxMetadataBytes
 	}
-	return &decodeBudget{remaining: limits.MaxMetadataBytes, limits: limits}
+	b.remaining = limits.MaxMetadataBytes
+	b.limits = limits
+}
+
+func newDecodeBudget(limits DecodeLimits) *decodeBudget {
+	b := new(decodeBudget)
+	initDecodeBudget(b, limits)
+	return b
 }
 
 func (r *reader) reserve(count, width uint64) error {

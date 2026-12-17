@@ -442,7 +442,8 @@ func rv64RootedActiveDataDigest(c *Compiled) ([32]byte, bool) {
 // exact public namespace used by the fresh generic rooted-GC profile. Names are
 // sorted so the receipt is independent of Go map iteration order.
 func rv64RootedMemoryExportDigest(c *Compiled) ([32]byte, bool) {
-	if c == nil || c.memoryDir == nil || len(c.memoryDir.defs) > rv64RootedMaxMemories || !c.memoryDir.exactExports || len(c.memoryDir.exports) > rv64MaxModuleExports || len(c.Exports)+len(c.memoryDir.exports) > rv64MaxModuleExports {
+	memExports := c.memoryExportMap()
+	if c == nil || c.memoryDir == nil || len(c.memoryDir.defs) > rv64RootedMaxMemories || !c.memoryDir.exactExports || len(memExports) > rv64MaxModuleExports || len(c.Exports)+len(memExports) > rv64MaxModuleExports {
 		return [32]byte{}, false
 	}
 	h := sha256.New()
@@ -494,10 +495,10 @@ func rv64RootedMemoryExportDigest(c *Compiled) ([32]byte, bool) {
 	if imports != len(memoryEnds) {
 		return [32]byte{}, false
 	}
-	binary.LittleEndian.PutUint32(word[:4], uint32(len(c.memoryDir.exports)))
+	binary.LittleEndian.PutUint32(word[:4], uint32(len(memExports)))
 	_, _ = h.Write(word[:4])
-	for _, name := range sortedKeys(c.memoryDir.exports) {
-		index := c.memoryDir.exports[name]
+	for _, name := range sortedKeys(memExports) {
+		index := memExports[name]
 		if index < 0 || index >= len(c.memoryDir.defs) || uint64(len(name)) > remaining {
 			return [32]byte{}, false
 		}

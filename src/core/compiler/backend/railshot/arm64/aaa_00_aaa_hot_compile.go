@@ -2341,7 +2341,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// local runs. Reuse that result.
 	nLocals := hints.nLocals
 
-	if pinLocals && railIREnabled {
+	if pinLocals && railIREnabled && !sc.skipRailIR {
 		sc.fnState.requiresLSE = false
 		sc.fnState.usedARM64Features = 0
 		if rCode, rRelocs, rInternal, rErr := tryCompileRailIR(

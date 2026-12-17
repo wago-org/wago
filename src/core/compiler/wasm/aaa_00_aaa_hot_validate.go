@@ -46,17 +46,18 @@ func validateModuleWithWorkersFeaturesAndLimitsAnalysis(m *Module, direct *direc
 	m.invalidateTypeAnalysisCaches()
 	if analysis != nil {
 		analysis.reset(m)
-		defer func() {
-			if err != nil {
-				*analysis = ValidatedModuleAnalysis{}
-			}
-		}()
 	}
 	limits = normalizedValidationLimits(limits)
 	if limits.MaxFunctionLocals > MaximumFunctionLocals {
+		if analysis != nil {
+			*analysis = ValidatedModuleAnalysis{}
+		}
 		return &ValidationError{Code: ErrInvalidLimitRange, Func: -1, Detail: "configured function local limit exceeds 65535"}
 	}
 	if limits.MaxMemoriesPerModule > MaximumMemoriesPerModule {
+		if analysis != nil {
+			*analysis = ValidatedModuleAnalysis{}
+		}
 		return &ValidationError{Code: ErrInvalidLimitRange, Func: -1, Detail: "configured memory count limit exceeds 4096"}
 	}
 	// Keep the serial validation owner in this frame. TinyGo's conservative
@@ -76,12 +77,19 @@ func validateModuleWithWorkersFeaturesAndLimitsAnalysis(m *Module, direct *direc
 	// for this count would build a second directory just to read one length.
 	v.analysisFuncBase = len(v.importIndexes[ExternFunc])
 	if err := v.validateModule(); err != nil {
+		if analysis != nil {
+			*analysis = ValidatedModuleAnalysis{}
+		}
 		runtime.KeepAlive(m)
 		runtime.KeepAlive(direct)
 		return err
 	}
 	err = v.validateFunctions(workers)
-	if err == nil && analysis != nil {
+	if err != nil {
+		if analysis != nil {
+			*analysis = ValidatedModuleAnalysis{}
+		}
+	} else if analysis != nil {
 		analysis.features, analysis.limits = features, limits
 		analysis.finish()
 	}
@@ -107,6 +115,8 @@ func (v *moduleValidator) validateFunctionsSerial() error {
 	importedFuncs := len(v.importsOfKind(ExternFunc))
 	widths := moduleMemargWidths(v.m)
 	var fv *funcValidator
+	var scratch *scalarRunScratch
+	var fastTables *fastValidateModuleTables
 	claimedIdle := retainIdleValidatorControl && idleValidatorControl.claimed.CompareAndSwap(false, true)
 	if claimedIdle {
 		fv = &idleValidatorControl.fv
@@ -115,26 +125,50 @@ func (v *moduleValidator) validateFunctionsSerial() error {
 			ctrls:           idleValidatorControl.frames,
 		}
 		idleValidatorControl.frames = nil
-		defer func() {
-			capacity := cap(fv.ctrls)
-			if capacity > len(fv.ctrlBuf) && capacity <= idleValidatorControlBytes/int(unsafe.Sizeof(ctrlFrame{})) {
-				clear(fv.ctrls[:capacity])
-				idleValidatorControl.frames = fv.ctrls[:0]
-			}
-			*fv = funcValidator{}
-			idleValidatorControl.claimed.Store(false)
-		}()
+		scratch = &idleValidatorControl.scratch
+		scratch.hasAddr = false
+		scratch.addrEff = 0
+		fastTables = &idleValidatorControl.fastTables
 	} else {
-		fv = &funcValidator{moduleValidator: v}
+		fastTables = acquireFastValidateTables()
 	}
 	var op directOp
+	if fastTables != nil {
+		v.prepareFastValidateTables(fastTables)
+	}
+	if scratch != nil {
+		if properties, ok := v.memoryProperties(0); ok {
+			scratch.hasAddr = true
+			scratch.addrEff = effectI32
+			if properties&externTypeAddr64 != 0 {
+				scratch.addrEff = effectI64
+			}
+		}
+	}
 	var summary validationSegmentCounts
+	var valErr error
 	for i := range v.m.Code {
-		counts, err := v.validateFunction(fv, &op, i, importedFuncs, widths)
+		counts, err := v.validateFunctionWithScratch(&fv, &op, &scratch, fastTables, i, importedFuncs, widths)
 		if err != nil {
-			return err
+			valErr = err
+			break
 		}
 		summary.merge(counts)
+	}
+	if claimedIdle {
+		capacity := cap(fv.ctrls)
+		if capacity > len(fv.ctrlBuf) && capacity <= idleValidatorControlBytes/int(unsafe.Sizeof(ctrlFrame{})) {
+			clear(fv.ctrls[:capacity])
+			idleValidatorControl.frames = fv.ctrls[:0]
+		}
+		*fv = funcValidator{}
+		fastTables.release()
+		idleValidatorControl.claimed.Store(false)
+	} else if fastTables != nil {
+		fastTables.release()
+	}
+	if valErr != nil {
+		return valErr
 	}
 	if v.analysis != nil {
 		v.analysis.elemStateCount = summary.elem
@@ -144,6 +178,19 @@ func (v *moduleValidator) validateFunctionsSerial() error {
 }
 
 func (v *moduleValidator) validateFunction(fv *funcValidator, op *directOp, localIndex, importedFuncs int, widths memargWidths) (counts validationSegmentCounts, err error) {
+	var scratch scalarRunScratch
+	if properties, ok := v.memoryProperties(0); ok {
+		scratch.hasAddr = true
+		scratch.addrEff = effectI32
+		if properties&externTypeAddr64 != 0 {
+			scratch.addrEff = effectI64
+		}
+	}
+	sptr := &scratch
+	return v.validateFunctionWithScratch(&fv, op, &sptr, nil, localIndex, importedFuncs, widths)
+}
+
+func (v *moduleValidator) validateFunctionWithScratch(fvp **funcValidator, op *directOp, scratchp **scalarRunScratch, fastTables *fastValidateModuleTables, localIndex, importedFuncs int, widths memargWidths) (counts validationSegmentCounts, err error) {
 	fn := &v.m.Code[localIndex]
 	abs := importedFuncs + localIndex
 	ft, ok := v.funcType(uint32(abs))
@@ -153,9 +200,34 @@ func (v *moduleValidator) validateFunction(fv *funcValidator, op *directOp, loca
 	if v.analysis != nil {
 		v.analysis.funcs[localIndex] = ValidatedFuncFacts{BodyBytes: saturatingUint32(len(fn.BodyBytes))}
 	}
+	if len(fn.BodyBytes) != 0 && fastTables != nil {
+		if flags, ok := v.tryValidateFuncFast(fn, ft, *scratchp, fastTables); ok {
+			if v.analysis != nil {
+				v.analysis.funcs[localIndex].Flags = flags
+			}
+			return counts, nil
+		}
+	}
+	fv := *fvp
+	if fv == nil {
+		fv = &funcValidator{moduleValidator: v}
+		*fvp = fv
+	}
+	scratch := *scratchp
+	if scratch == nil {
+		scratch = new(scalarRunScratch)
+		if properties, ok := v.memoryProperties(0); ok {
+			scratch.hasAddr = true
+			scratch.addrEff = effectI32
+			if properties&externTypeAddr64 != 0 {
+				scratch.addrEff = effectI64
+			}
+		}
+		*scratchp = scratch
+	}
 	fv.beginFunc(abs)
 	if len(fn.BodyBytes) != 0 {
-		err = fv.validateFuncDirect(directCodeBody{locals: fn.Locals, body: fn.BodyBytes}, ft, widths, v.features.MultiMemory, &counts, op)
+		err = fv.validateFuncDirect(directCodeBody{locals: fn.Locals, body: fn.BodyBytes}, ft, widths, v.features.MultiMemory, &counts, op, scratch)
 	} else {
 		err = fv.validateFunc(*fn, ft)
 	}
@@ -259,14 +331,27 @@ func (v *moduleValidator) validateModule() error {
 			return err
 		}
 	}
-	seenExports := map[string]bool{}
-	for _, ex := range v.m.Exports {
-		if seenExports[ex.Name] {
-			return v.err(ErrDuplicateExport, ex.Name)
+	if len(v.m.Exports) <= 8 {
+		for i, ex := range v.m.Exports {
+			for j := 0; j < i; j++ {
+				if v.m.Exports[j].Name == ex.Name {
+					return v.err(ErrDuplicateExport, ex.Name)
+				}
+			}
+			if !v.validExternIdx(ex.Index) {
+				return v.err(ErrUnknownFunc, "export index")
+			}
 		}
-		seenExports[ex.Name] = true
-		if !v.validExternIdx(ex.Index) {
-			return v.err(ErrUnknownFunc, "export index")
+	} else {
+		seenExports := make(map[string]bool, len(v.m.Exports))
+		for _, ex := range v.m.Exports {
+			if seenExports[ex.Name] {
+				return v.err(ErrDuplicateExport, ex.Name)
+			}
+			seenExports[ex.Name] = true
+			if !v.validExternIdx(ex.Index) {
+				return v.err(ErrUnknownFunc, "export index")
+			}
 		}
 	}
 	if v.m.Start != nil {

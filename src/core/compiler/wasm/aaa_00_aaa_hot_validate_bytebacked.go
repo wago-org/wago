@@ -56,7 +56,9 @@ func decodeDirectModuleInnerLimitsMode(data []byte, features ValidationFeatures,
 	// Keep the top-level cursor in this frame. TinyGo's conservative collector
 	// can otherwise lose the heap-allocated reader while its backing slice is
 	// still being consumed across allocation-heavy section decoding.
-	r := reader{budget: newDecodeBudget(limits)}
+	var budget decodeBudget
+	initDecodeBudget(&budget, limits)
+	r := reader{budget: &budget}
 	r.reset(data)
 	magic, err := r.bytes(4)
 	if err != nil {
@@ -280,7 +282,7 @@ func (v *moduleValidator) validateConstExprDirectWithGlobalLimit(e directConstEx
 	}
 }
 
-func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, widths memargWidths, multiMemory bool, segmentCounts *validationSegmentCounts, op *directOp) error {
+func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, widths memargWidths, multiMemory bool, segmentCounts *validationSegmentCounts, op *directOp, scratch *scalarRunScratch) error {
 	widths.multiMemory = multiMemory
 	v.localParams = ft.Params
 	v.localRuns = body.locals.Runs
@@ -293,31 +295,31 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 		return v.verr(ErrInvalidLimitRange, "parameter and local count exceeds configured limit")
 	}
 	v.prepareLocalLookup()
+	facts := v.analysisFacts()
 	for _, run := range body.locals.Runs {
+		if eff := scalarLocalEffect(run.Type); eff != effectNone {
+			if eff == effectV128 && facts != nil {
+				facts.Flags |= ValidatedFuncUsesSIMD
+			}
+			continue
+		}
 		if err := v.validateValType(run.Type); err != nil {
 			return err
+		}
+		if facts != nil && run.Type.Kind() == ValRef {
+			facts.Flags |= ValidatedFuncNeedsDetailedRequirements
 		}
 	}
 	v.resetLocalInitialization()
 	v.pushCtrl(ctrlFunc, nil, ft.Results)
 	v.rd.reset(body.body)
 	r := &v.rd
-	facts := v.analysisFacts()
 	var scalarLocals []effectValue
-	var address ValType
-	if len(body.body) >= 32 {
-		var localStorage [128]effectValue
-		localLimit := uint64(32)
-		if len(body.body) >= 128 {
-			localLimit = uint64(len(localStorage))
-		}
-		scalarLocals = v.scalarRunLocals(localStorage[:min(localLimit, v.localCount)])
-		if properties, ok := v.memoryProperties(0); ok {
-			address = I32
-			if properties&externTypeAddr64 != 0 {
-				address = I64
-			}
-		}
+	var address effectValue
+	if scratch != nil && len(body.body) >= 8 {
+		localLimit := uint64(len(scratch.localBuf))
+		scalarLocals = v.scalarRunLocals(scratch.localBuf[:min(localLimit, v.localCount)])
+		address = scratch.addrEff
 	}
 	if facts != nil {
 		for {
@@ -330,7 +332,10 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 			// Immediate-free scalar operations need neither a decoded instruction
 			// payload nor the general control/memory dispatcher.
 			if scalarLocals != nil {
-				v.stepScalarRun(r, scalarLocals, address, facts)
+				v.stepScalarRunWithBuf(r, scalarLocals, address, facts, &scratch.sbuf)
+				if len(v.ctrls) == 0 {
+					continue
+				}
 			}
 			if r.pos < len(r.data) {
 				opcode := r.data[r.pos]
@@ -408,7 +413,10 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 			return nil
 		}
 		if scalarLocals != nil {
-			v.stepScalarRun(r, scalarLocals, address, facts)
+			v.stepScalarRunWithBuf(r, scalarLocals, address, facts, &scratch.sbuf)
+			if len(v.ctrls) == 0 {
+				continue
+			}
 		}
 		if r.pos < len(r.data) {
 			opcode := r.data[r.pos]
@@ -771,8 +779,10 @@ func (s *CompilerDecodeScratch) decodeForValidationMode(data []byte, features Va
 		return nil, err
 	}
 	dm.populateCodeBodies()
-	if err = validateBranchHints(&dm.m); err != nil {
-		return nil, err
+	if len(dm.m.BranchHints) != 0 {
+		if err = validateBranchHints(&dm.m); err != nil {
+			return nil, err
+		}
 	}
 	return &dm.m, nil
 }
@@ -847,29 +857,119 @@ func decodePendingCodeSection(r *reader, reuse []Func) ([]Func, error) {
 	packBodies := runtime.Compiler == "tinygo" && count >= 64 && r.left() >= 4*bodyChunkSize
 	var bodyChunk []byte
 	sub := reader{budget: r.budget}
-	localRuns := compilerLocalRuns{hint: min(capacity, 32)}
+	localRuns := compilerLocalRuns{hint: min(max(capacity, 1), 16)}
+	data := r.data
+	nData := len(data)
+	localRunWidth := uint64(unsafe.Sizeof(LocalRun{}))
 	for i := uint32(0); i < count; i++ {
-		size, err := r.u32()
-		if err != nil {
+		var size int
+		pos := r.pos
+		if pos < nData {
+			b0 := data[pos]
+			if b0 < 0x80 {
+				size = int(b0)
+				r.pos = pos + 1
+			} else if pos+1 < nData && data[pos+1] < 0x80 {
+				size = int(b0&0x7f) | int(data[pos+1])<<7
+				r.pos = pos + 2
+			} else {
+				u, err := r.u32()
+				if err != nil {
+					return nil, err
+				}
+				size = int(u)
+			}
+		} else {
+			u, err := r.u32()
+			if err != nil {
+				return nil, err
+			}
+			size = int(u)
+		}
+		if size < 0 || size > nData-r.pos {
+			_, err := r.bytes(size)
 			return nil, err
 		}
-		body, err := r.bytes(int(size))
-		if err != nil {
-			return nil, err
-		}
-		start := r.off() - len(body)
-		sub.reset(body)
-		locals, err := localRuns.decode(&sub)
-		if err != nil {
-			return nil, rebaseDecodeError(err, start)
-		}
-		declarations := sub.off()
-		if !sub.has() {
-			return nil, &DecodeError{Code: ErrSectionSizeMismatch, Offset: start + sub.off()}
-		}
-		expression, err := sub.bytes(sub.left())
-		if err != nil {
-			return nil, err
+		start := r.pos
+		body := data[start : start+size]
+		r.pos = start + size
+
+		// Fast path: 0 local runs (body[0] == 0) or small 1-byte scalar runs.
+		var locals Locals
+		var declarations int
+		var expression []byte
+		if size >= 2 && body[0] == 0 {
+			declarations = 1
+			expression = body[1:]
+		} else if size >= 4 && body[0] > 0 && body[0] <= 8 && int(body[0])*2+1 < size &&
+			r.budget != nil && uint64(body[0])*localRunWidth <= r.budget.remaining {
+			nRuns := int(body[0])
+			fastOK := true
+			for k := 0; k < nRuns; k++ {
+				if body[1+2*k] >= 0x80 {
+					fastOK = false
+					break
+				}
+				vt := body[2+2*k]
+				if vt < 0x7c || vt > 0x7f {
+					fastOK = false
+					break
+				}
+			}
+			if fastOK {
+				r.budget.remaining -= uint64(nRuns) * localRunWidth
+				if nRuns > len(localRuns.free) {
+					localRuns.free = make([]LocalRun, max(localRuns.hint, nRuns))
+				}
+				runs := localRuns.free[:0:nRuns]
+				for k := 0; k < nRuns; k++ {
+					cnt := uint32(body[1+2*k])
+					var vt ValType
+					switch body[2+2*k] {
+					case 0x7f:
+						vt = I32
+					case 0x7e:
+						vt = I64
+					case 0x7d:
+						vt = F32
+					case 0x7c:
+						vt = F64
+					}
+					if n := len(runs); n != 0 && runs[n-1].Type == vt {
+						runs[n-1].Count += cnt
+					} else {
+						runs = append(runs, LocalRun{Count: cnt, Type: vt})
+					}
+				}
+				localRuns.free = localRuns.free[len(runs):]
+				locals = Locals{Runs: runs[:len(runs):len(runs)]}
+				declarations = 1 + 2*nRuns
+				expression = body[declarations:]
+			} else {
+				sub.reset(body)
+				var err error
+				locals, err = localRuns.decode(&sub)
+				if err != nil {
+					return nil, rebaseDecodeError(err, start)
+				}
+				declarations = sub.off()
+				if !sub.has() {
+					return nil, &DecodeError{Code: ErrSectionSizeMismatch, Offset: start + sub.off()}
+				}
+				expression = body[declarations:]
+			}
+		} else {
+			sub.reset(body)
+			var err error
+			locals, err = localRuns.decode(&sub)
+			if err != nil {
+				return nil, rebaseDecodeError(err, start)
+			}
+			declarations = sub.off()
+			if !sub.has() {
+				return nil, &DecodeError{Code: ErrSectionSizeMismatch, Offset: start + sub.off()}
+			}
+			expression = body[declarations:]
 		}
 		if packBodies && len(expression) <= bodyChunkSize {
 			if len(bodyChunk) < len(expression) {

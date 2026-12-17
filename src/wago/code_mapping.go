@@ -591,37 +591,6 @@ func (c *Compiled) prepareCodeMapping() error {
 	return c.mapCodeLocked()
 }
 
-// publishCompilerCompiled freezes an execution view and transfers finalizer
-// ownership. Clear the embedded staging value so the grouped private state
-// cannot retain old views of the code and metadata.
-func publishCompilerCompiled(c *Compiled) (*Compiled, error) {
-	// Exact-value interning is complete at publication. Its index is scratch,
-	// not runtime metadata; retaining it would duplicate the immutable pool.
-	indexes := c.loadCompileIndexes()
-	if indexes != nil {
-		indexes.valueTypeIndex = nil
-	}
-	published := c
-	if indexes != nil && indexes.pendingFinalizer != nil {
-		// Retain the canonical owner until a mapping requires a finalizer.
-		// Mapping through another view must register the same owner.
-		indexes.pendingFinalizer = published
-	}
-	snapshot, err := published.freezeExecutionWithNativeData(0, goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64" && goruntime.GOOS == "linux")
-	if err != nil {
-		return nil, joinPrimary(err, published.Close())
-	}
-	if memo := published.loadValidateMemo(); memo != nil {
-		memo.compilerTrusted = true
-		published.computeFastLazyEligibility(memo, snapshot)
-	}
-	if snapshot.compactData != nil && snapshot.compactData.arena != nil && indexes != nil && indexes.pendingFinalizer != nil {
-		indexes.pendingFinalizer = nil
-		goruntime.SetFinalizer(published, finalizeCompiled)
-	}
-	return published, nil
-}
-
 func (c *Compiled) retainCodeRef() error {
 	c.ensureCodeCache()
 	cc := c.codeCache
