@@ -9,7 +9,11 @@
 
 package wasm
 
-import "unsafe"
+import (
+	"unsafe"
+
+	"github.com/wago-org/wago/internal/buildfeatures"
+)
 
 // fastValidateModuleTables stores compact pre-encoded type/function/global
 // lookup tables for validateFuncFastAsm without internal self-pointers so
@@ -279,6 +283,11 @@ func (v *moduleValidator) tryValidateFuncFast(fn *Func, ft *CompType, scratch *s
 	}
 	flags := extraFlags
 	f := args.flagsOut
+	if (buildfeatures.SignExtensionOps == 0 && f&2 != 0) ||
+		(buildfeatures.NonTrappingFloatToIntConversion == 0 && f&128 != 0) ||
+		(buildfeatures.BulkMemoryOperations == 0 && f&256 != 0) {
+		return 0, false
+	}
 	if f&1 != 0 {
 		flags |= ValidatedFuncTouchesMemory | ValidatedFuncUsesNonAtomicMemory
 	}

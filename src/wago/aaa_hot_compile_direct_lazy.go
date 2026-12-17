@@ -639,7 +639,15 @@ func compileDirectLazy(
 	}
 
 	if c.HasStart && !c.StartIsImport && !c.startInfallible {
-		_ = lazyState.ensureCompiledStart(c.StartLocalFunc)
+		if err := lazyState.ensureCompiledStart(c.StartLocalFunc); err != nil {
+			_ = lazyState.close()
+			if state.compact.arena != nil {
+				_ = state.compact.arena.Close()
+				state.compact.arena = nil
+				state.compact.bytes = nil
+			}
+			return nil, true, wrapContextError("compile", err)
+		}
 	}
 	lazyState.trimAfterMetadata(m)
 	if guardPageBuilt && cfg.boundsChecks == BoundsChecksSignalsBased {
@@ -656,6 +664,12 @@ func compileDirectLazy(
 		return published, true, err
 	}
 	published, err := publishCompilerCompiled(c)
+	if state.compact.arena != nil {
+		_ = state.compact.arena.Close()
+		state.compact.arena = nil
+		state.compact.bytes = nil
+		c.compactData = nil
+	}
 	return published, true, err
 }
 
@@ -749,6 +763,16 @@ func publishDirectLazyCompiledBundle(
 		}
 	}
 
+	snapshotBytes, err := snapshotMetadataBytes(snapshot, 0)
+	if err != nil {
+		if state.compact.arena != nil {
+			_ = state.compact.arena.Close()
+			state.compact.arena = nil
+			state.compact.bytes = nil
+		}
+		return nil, joinPrimary(err, c.Close())
+	}
+	memo.snapshotBytes = snapshotBytes
 	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&memo.execution)), unsafe.Pointer(snapshot))
 	memo.compilerTrusted = true
 	if fastLazyOK && !codeProfileEnabled && functionCodeForImage && jobMemoryForImage && memoriesForImage && arenaForImage &&
@@ -759,7 +783,7 @@ func publishDirectLazyCompiledBundle(
 				maxResultSlots := snapshot.maxResultSlots
 				memo.fastLazyMaxResultSlots = maxResultSlots
 				memo.fastLazyEligible = true
-				memo.fastLazySyncMode = false
+				memo.fastLazySyncMode = syncHostControlForImage && snapshot.needsPublicFuncrefHostReentry()
 				pre := &state.pre
 				pre.inst.c = snapshot
 				pre.inst.ownsMem = true

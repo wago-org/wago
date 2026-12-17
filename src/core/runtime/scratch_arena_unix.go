@@ -143,19 +143,26 @@ func (a *ScratchArena) Reclaim() {
 		return
 	}
 	a.off = 0
-	if a.highWater == 0 {
+	reclaimEnd := a.highWater
+	if goruntime.GOOS == "linux" && a.dirtyWater > reclaimEnd {
+		reclaimEnd = a.dirtyWater
+	}
+	if reclaimEnd == 0 {
 		return
 	}
-	end := roundUpPage(a.highWater)
+	end := roundUpPage(reclaimEnd)
 	if end > len(a.mem) {
 		end = len(a.mem)
 	}
 	if end > 0 {
-		_ = madviseFreeReusable(a.mem[:end])
-	}
-	a.highWater = 0
-	if goruntime.GOOS == "linux" {
-		a.dirtyWater = 0
+		if err := madviseFreeReusable(a.mem[:end]); err == nil {
+			a.highWater = 0
+			if goruntime.GOOS == "linux" {
+				a.dirtyWater = 0
+			}
+		}
+	} else {
+		a.highWater = 0
 	}
 }
 

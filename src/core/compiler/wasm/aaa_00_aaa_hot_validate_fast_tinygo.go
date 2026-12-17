@@ -12,6 +12,8 @@ package wasm
 import (
 	"sync/atomic"
 	"unsafe"
+
+	"github.com/wago-org/wago/internal/buildfeatures"
 )
 
 // fastValidateModuleTables stores compact pre-encoded type/function/global
@@ -918,14 +920,14 @@ func validateFuncFastPure(
 				}
 				sub := *(*byte)(unsafe.Add(base, pos+1))
 				if sub < 8 {
-					if sp <= relHeight || sbuf[uint8(sp-1)] != effectValue(3+((sub>>1)&1)) {
+					if buildfeatures.NonTrappingFloatToIntConversion == 0 || sp <= relHeight || sbuf[uint8(sp-1)] != effectValue(3+((sub>>1)&1)) {
 						return 0, false
 					}
 					sbuf[uint8(sp-1)] = effectValue(1 + ((sub >> 2) & 1))
 					flags |= 128
 					pos += 2
 				} else if sub == 10 {
-					if addrEff == effectNone || pos+4 > nData || *(*byte)(unsafe.Add(base, pos+2)) != 0 || *(*byte)(unsafe.Add(base, pos+3)) != 0 ||
+					if buildfeatures.BulkMemoryOperations == 0 || addrEff == effectNone || pos+4 > nData || *(*byte)(unsafe.Add(base, pos+2)) != 0 || *(*byte)(unsafe.Add(base, pos+3)) != 0 ||
 						sp-relHeight < 3 || sbuf[uint8(sp-1)] != addrEff || sbuf[uint8(sp-2)] != addrEff || sbuf[uint8(sp-3)] != addrEff {
 						return 0, false
 					}
@@ -933,7 +935,7 @@ func validateFuncFastPure(
 					flags |= 257
 					pos += 4
 				} else if sub == 11 {
-					if addrEff == effectNone || pos+3 > nData || *(*byte)(unsafe.Add(base, pos+2)) != 0 ||
+					if buildfeatures.BulkMemoryOperations == 0 || addrEff == effectNone || pos+3 > nData || *(*byte)(unsafe.Add(base, pos+2)) != 0 ||
 						sp-relHeight < 3 || sbuf[uint8(sp-1)] != addrEff || sbuf[uint8(sp-2)] != effectI32 || sbuf[uint8(sp-3)] != addrEff {
 						return 0, false
 					}
