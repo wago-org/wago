@@ -20,8 +20,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/JairusSW/apgo/ape"
-	apgobuilder "github.com/JairusSW/apgo/builder"
+	"github.com/JairusSW/gape/ape"
+	gapebuilder "github.com/JairusSW/gape/builder"
 	"github.com/wago-org/wago"
 	managerplugin "github.com/wago-org/wago/cli/manager/internal/plugin"
 	"github.com/wago-org/wago/internal/buildfeatures"
@@ -65,7 +65,7 @@ func ResolveAPETargets(osSpec, archSpec, targetsSpec string, tinygo bool) ([]Tar
 			{OS: "darwin", Arch: "arm64"},
 		}, true, nil
 	}
-	sel, err := apgobuilder.ResolveTargets(osSpec, archSpec, targetsSpec)
+	sel, err := gapebuilder.ResolveTargets(osSpec, archSpec, targetsSpec)
 	if err != nil {
 		return nil, false, err
 	}
@@ -340,7 +340,7 @@ func buildAPE(request Request, source []byte) (Result, error) {
 		metadata["toolchain"] = "tinygo"
 	}
 
-	_, err = apgobuilder.Build(context.Background(), apgobuilder.Options{
+	_, err = gapebuilder.Build(context.Background(), gapebuilder.Options{
 		Dir:         buildDir,
 		Packages:    []string{"."},
 		Output:      output,

@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/JairusSW/apgo/ape"
+	"github.com/JairusSW/gape/ape"
 	"github.com/wago-org/wago"
 	"github.com/wago-org/wago/tests/support/wasmtest"
 )
@@ -153,7 +153,7 @@ func TestBuildAPEFullMatrixAndExecute(t *testing.T) {
 	}
 
 	cacheDir := filepath.Join(t.TempDir(), "cache")
-	env := append(os.Environ(), "APGO_CACHE_DIR="+cacheDir)
+	env := append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
 
 	if runtime.GOOS != "windows" {
 		// Execute fib(20) == 6765 on native Unix host via POSIX shell.
@@ -286,7 +286,7 @@ func TestBuildAPESIMDModuleAndExecute(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" {
 		cmd := exec.Command("/bin/sh", output)
-		cmd.Env = append(os.Environ(), "APGO_CACHE_DIR="+filepath.Join(t.TempDir(), "cache"))
+		cmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+filepath.Join(t.TempDir(), "cache"))
 		out, err := cmd.CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) != "7" {
 			t.Fatalf("SIMD APE run = %q, %v (want 7)", out, err)

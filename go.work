@@ -7,6 +7,6 @@ use (
 )
 
 replace (
-	github.com/JairusSW/apgo => ../../Go/apgo
+	github.com/JairusSW/gape => ../../Go/gape
 	github.com/wago-org/wago v0.1.0-beta.18 => .
 )
