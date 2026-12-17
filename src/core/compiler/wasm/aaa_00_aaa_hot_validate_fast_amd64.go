@@ -15,6 +15,8 @@ import "unsafe"
 // lookup tables for validateFuncFastAsm without internal self-pointers so
 // stack instances never escape to the heap.
 type fastValidateModuleTables struct {
+	localBuf      [256]effectValue
+	cbuf          [64]uint64
 	globalsBuf    [256]uint8
 	globalsLen    int
 	typeSigBuf    [64]uint64
@@ -189,7 +191,7 @@ func (v *moduleValidator) tryValidateFuncFast(fn *Func, ft *CompType, scratch *s
 		}
 	}
 	nParams := len(ft.Params)
-	if nParams > len(scratch.localBuf) {
+	if nParams > len(tables.localBuf) {
 		return 0, false
 	}
 	next := 0
@@ -201,11 +203,11 @@ func (v *moduleValidator) tryValidateFuncFast(fn *Func, ft *CompType, scratch *s
 		if pe == effectV128 {
 			extraFlags |= ValidatedFuncUsesSIMD
 		}
-		scratch.localBuf[next] = pe
+		tables.localBuf[next] = pe
 		next++
 	}
 	for _, run := range fn.Locals.Runs {
-		if run.Count > uint32(len(scratch.localBuf)-next) {
+		if run.Count > uint32(len(tables.localBuf)-next) {
 			return 0, false
 		}
 		re := scalarLocalEffect(run.Type)
@@ -217,7 +219,7 @@ func (v *moduleValidator) tryValidateFuncFast(fn *Func, ft *CompType, scratch *s
 		}
 		end := next + int(run.Count)
 		for ; next < end; next++ {
-			scratch.localBuf[next] = re
+			tables.localBuf[next] = re
 		}
 	}
 	if uint64(next) > uint64(v.limits.MaxFunctionLocals) {
@@ -227,7 +229,7 @@ func (v *moduleValidator) tryValidateFuncFast(fn *Func, ft *CompType, scratch *s
 	base := uintptr(unsafe.Pointer(unsafe.SliceData(fn.BodyBytes)))
 	var locPtr uintptr
 	if next > 0 {
-		locPtr = uintptr(unsafe.Pointer(&scratch.localBuf[0]))
+		locPtr = uintptr(unsafe.Pointer(&tables.localBuf[0]))
 	}
 	var globPtr uintptr
 	if tables.globalsLen > 0 {
@@ -255,7 +257,7 @@ func (v *moduleValidator) tryValidateFuncFast(fn *Func, ft *CompType, scratch *s
 		localsPtr:     locPtr,
 		localsLen:     next,
 		sbufPtr:       uintptr(unsafe.Pointer(&scratch.sbuf[0])),
-		cbufPtr:       uintptr(unsafe.Pointer(&scratch.cbuf[0])),
+		cbufPtr:       uintptr(unsafe.Pointer(&tables.cbuf[0])),
 		globalsPtr:    globPtr,
 		globalsLen:    tables.globalsLen,
 		funcSigsPtr:   funcSigPtr,

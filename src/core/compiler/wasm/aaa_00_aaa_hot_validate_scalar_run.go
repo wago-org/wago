@@ -11,8 +11,7 @@ package wasm
 // so neither sbuf nor localBuf is zeroed on every function or fallback bounce.
 type scalarRunScratch struct {
 	sbuf     [256]effectValue
-	localBuf [256]effectValue
-	cbuf     [64]uint64
+	localBuf [128]effectValue
 	addrEff  effectValue
 	hasAddr  bool
 }
