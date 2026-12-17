@@ -130,7 +130,18 @@ func TestBuildAPECore3ValidationRejectsUnsupportedTargets(t *testing.T) {
 	}
 }
 
+func requireGapeForTest(t *testing.T) {
+	t.Helper()
+	if _, ok := FindGape(); !ok {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("gape is not installed in CI; install with: go install %s", GapeInstallPackage)
+		}
+		t.Skipf("gape is not installed; install with: go install %s", GapeInstallPackage)
+	}
+}
+
 func TestBuildAPEFullMatrixAndExecute(t *testing.T) {
+	requireGapeForTest(t)
 	root, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -219,6 +230,18 @@ func TestBuildAPEFullMatrixAndExecute(t *testing.T) {
 		if err != nil || strings.TrimSpace(string(directOut)) != "55" {
 			t.Fatalf("assimilated direct fib(10) = %q, %v (want 55)", directOut, err)
 		}
+	} else {
+		// On Windows, execute the native PE32+ APE directly.
+		cmd := exec.Command(output, "20")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("run Windows APE fib(20): %v\nstderr=%s", err, stderr.String())
+		}
+		if got := strings.TrimSpace(stdout.String()); got != "6765" {
+			t.Fatalf("Windows APE fib(20) = %q, want 6765", got)
+		}
 	}
 
 	// Test Rosetta 2 (darwin/amd64) on Apple Silicon if available.
@@ -272,6 +295,7 @@ func TestPruneUnusedAPEFeatures(t *testing.T) {
 }
 
 func TestBuildAPESIMDModuleAndExecute(t *testing.T) {
+	requireGapeForTest(t)
 	root, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -311,6 +335,11 @@ func TestBuildAPESIMDModuleAndExecute(t *testing.T) {
 		out, err := cmd.CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) != "7" {
 			t.Fatalf("SIMD APE run = %q, %v (want 7)", out, err)
+		}
+	} else {
+		out, err := exec.Command(output).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != "7" {
+			t.Fatalf("Windows SIMD APE run = %q, %v (want 7)", out, err)
 		}
 	}
 }

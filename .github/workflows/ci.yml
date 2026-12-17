@@ -91,6 +91,11 @@ jobs:
         run: |
           go build ./...
           go build -tags wago_runtime ./cli/...
+      - name: Install gape CLI for APE standalone tests
+        shell: bash
+        run: |
+          go install github.com/JairusSW/gape/cmd/gape@latest
+          printf '%s\n' "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Run unit and contract tests
         shell: bash
         run: |

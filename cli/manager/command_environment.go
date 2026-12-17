@@ -331,9 +331,9 @@ func compileAPE(options compilecmd.Options) {
 }
 
 var (
-	findGapeTool     = managerstandalone.FindGape
-	installGapeTool  = managerstandalone.InstallGape
-	gapeStdinIsTTY   = tui.StdinIsTTY
+	findGapeTool      = managerstandalone.FindGape
+	installGapeTool   = managerstandalone.InstallGape
+	gapeStdinIsTTY    = tui.StdinIsTTY
 	promptInstallGape = func() bool {
 		p := gapeInstallPicker()
 		submitted, cancelled := tui.Run(p)
