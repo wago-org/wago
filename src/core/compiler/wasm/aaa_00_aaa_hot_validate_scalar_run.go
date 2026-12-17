@@ -401,7 +401,7 @@ run:
 			}
 			top := &v.ctrls[len(v.ctrls)-1]
 			if len(top.out) == 0 {
-				if sp != relHeight {
+				if (top.kind == ctrlIf && !top.ifSeenElse && len(top.in) != 0) || sp != relHeight {
 					break run
 				}
 			} else if allowResultBlocks && len(top.out) == 1 && !top.unreachable {
