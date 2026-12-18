@@ -3582,6 +3582,7 @@ func tryCompileRailIR(
 		if ir.unrollSmallInnerLoops(4) {
 			ir.runDCE()
 		}
+		ir.runLocalCSE()
 		ir.scheduleTermCondEarly()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()

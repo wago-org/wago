@@ -1044,3 +1044,219 @@ func (f *irFunc) peepholeBswap32() {
 		}
 	}
 }
+
+// runLocalCSE eliminates duplicate pure expressions within each basic block
+// (resetting across calls so live ranges are never extended across call sites).
+func (f *irFunc) runLocalCSE() bool {
+	nNodes := len(f.nodes)
+	if nNodes < 4 {
+		return false
+	}
+	type cseKey struct {
+		op    irOp
+		typ   machineType
+		sub   uint8
+		imm32 uint32
+		a0    uint16
+		a1    uint16
+		a2    uint16
+	}
+	isCSEOp := func(op irOp) (ok, comm bool) {
+		switch op {
+		case irI32Add, irI32Mul, irI32And, irI32Or, irI32Xor,
+			irI64Add, irI64Mul, irI64And, irI64Or, irI64Xor,
+			irF32Add, irF32Mul, irF64Add, irF64Mul:
+			return true, true
+		case irI32Sub, irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
+			irI64Sub, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
+			irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+			irI64Clz, irI64Ctz, irI64Popcnt,
+			irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+			irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+			irF32Sub, irF32Div, irF64Sub, irF64Div,
+			irF32Abs, irF32Neg, irF32Sqrt, irF64Abs, irF64Neg, irF64Sqrt,
+			irHostBase, irHostConstBase, irSelect:
+			return true, false
+		}
+		return false, false
+	}
+	var remap map[uint16]uint16
+	resolve := func(v uint16) uint16 {
+		if remap == nil || v == railIRNoVal {
+			return v
+		}
+		for {
+			nv, ok := remap[v]
+			if !ok {
+				return v
+			}
+			v = nv
+		}
+	}
+	seen := make(map[cseKey]uint16, 32)
+	var upperBound32 func(v uint16, depth int) uint32
+	upperBound32 = func(v uint16, depth int) uint32 {
+		if depth <= 0 || v == railIRNoVal || int(v) >= nNodes {
+			return 0xFFFFFFFF
+		}
+		vn := &f.nodes[v]
+		if vn.dead {
+			return 0xFFFFFFFF
+		}
+		switch vn.op {
+		case irConstI32:
+			return uint32(vn.imm64)
+		case irLoad:
+			switch vn.sub &^ irMemFlagMask {
+			case irMemI8U:
+				return 0xFF
+			case irMemI16U:
+				return 0xFFFF
+			}
+		case irI32And:
+			if vn.arg1 != railIRNoVal && f.nodes[vn.arg1].op == irConstI32 {
+				return uint32(f.nodes[vn.arg1].imm64)
+			}
+			if vn.arg0 != railIRNoVal && f.nodes[vn.arg0].op == irConstI32 {
+				return uint32(f.nodes[vn.arg0].imm64)
+			}
+		case irI32ShrU:
+			if vn.arg1 != railIRNoVal && f.nodes[vn.arg1].op == irConstI32 {
+				sh := uint32(f.nodes[vn.arg1].imm64) & 31
+				return 0xFFFFFFFF >> sh
+			}
+		case irI32Eqz, irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
+			irI64Eqz, irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU:
+			return 1
+		case irPhi:
+			p := &f.phis[vn.arg0]
+			if p.inCount == 0 {
+				return 0xFFFFFFFF
+			}
+			var maxB uint32
+			for k := uint16(0); k < p.inCount; k++ {
+				inV := f.phiInputs[p.inStart+uint32(k)].val
+				if inV == v {
+					continue
+				}
+				b := upperBound32(inV, depth-1)
+				if b > maxB {
+					maxB = b
+				}
+				if maxB == 0xFFFFFFFF {
+					return 0xFFFFFFFF
+				}
+			}
+			return maxB
+		}
+		return 0xFFFFFFFF
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if len(b.nodes) < 2 {
+			continue
+		}
+		clear(seen)
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			if nd.op == irCall || nd.op == irCallIndirect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irMemGrow {
+				clear(seen)
+				continue
+			}
+			if nd.op == irI32And && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+				var x uint16 = railIRNoVal
+				var m uint32
+				if f.nodes[nd.arg1].op == irConstI32 {
+					x, m = resolve(nd.arg0), uint32(f.nodes[nd.arg1].imm64)
+				} else if f.nodes[nd.arg0].op == irConstI32 {
+					x, m = resolve(nd.arg1), uint32(f.nodes[nd.arg0].imm64)
+				}
+				if x != railIRNoVal && m != 0 && (m&(m+1)) == 0 && upperBound32(x, 2) <= m {
+					if remap == nil {
+						remap = make(map[uint16]uint16, 16)
+					}
+					remap[nid] = x
+					nd.dead = true
+					continue
+				}
+			}
+			ok, comm := isCSEOp(nd.op)
+			if !ok {
+				continue
+			}
+			a0 := resolve(nd.arg0)
+			a1 := resolve(nd.arg1)
+			a2 := resolve(nd.arg2)
+			if comm && a0 > a1 {
+				a0, a1 = a1, a0
+			}
+			k := cseKey{op: nd.op, typ: nd.typ, sub: nd.sub, imm32: nd.imm32, a0: a0, a1: a1, a2: a2}
+			if prev, hit := seen[k]; hit {
+				if remap == nil {
+					remap = make(map[uint16]uint16, 16)
+				}
+				remap[nid] = prev
+				nd.dead = true
+			} else {
+				seen[k] = nid
+			}
+		}
+	}
+	if len(remap) == 0 {
+		return false
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.termCond != railIRNoVal {
+			b.termCond = resolve(b.termCond)
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			switch nd.op {
+			case irCall, irCallIndirect:
+				for k := uint16(0); k < nd.arg1; k++ {
+					f.extraArgs[nd.arg0+k] = resolve(f.extraArgs[nd.arg0+k])
+				}
+			case irSelect, irMemCopy, irMemFill:
+				nd.arg0 = resolve(nd.arg0)
+				nd.arg1 = resolve(nd.arg1)
+				nd.arg2 = resolve(nd.arg2)
+			case irLoad:
+				nd.arg0 = resolve(nd.arg0)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					nd.arg2 = resolve(nd.arg2)
+				}
+			case irStore:
+				nd.arg0 = resolve(nd.arg0)
+				nd.arg1 = resolve(nd.arg1)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					nd.arg2 = resolve(nd.arg2)
+				}
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+			default:
+				nd.arg0 = resolve(nd.arg0)
+				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
+					nd.arg1 = resolve(nd.arg1)
+				}
+			}
+		}
+	}
+	for pi := range f.phis {
+		p := &f.phis[pi]
+		if f.nodes[p.valID].dead {
+			continue
+		}
+		for k := uint16(0); k < p.inCount; k++ {
+			inp := &f.phiInputs[p.inStart+uint32(k)]
+			inp.val = resolve(inp.val)
+		}
+	}
+	return true
+}
+

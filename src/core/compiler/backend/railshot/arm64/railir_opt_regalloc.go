@@ -12860,7 +12860,7 @@ func (f *irFunc) elimRedundantZeroExt() {
 		case irLoad:
 			sub := nd.sub &^ irMemFlagMask
 			return sub == irMemI8U || sub == irMemI16U
-		case irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+		case irI32Clz, irI32Ctz, irI32Popcnt,
 			irI32Eqz, irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
 			irI64Eqz, irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU,
 			irF32Eq, irF32Ne, irF32Lt, irF32Gt, irF32Le, irF32Ge,

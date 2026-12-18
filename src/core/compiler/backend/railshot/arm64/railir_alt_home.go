@@ -88,8 +88,10 @@ func parseAltHomeConfig(v string) altHomeConfig {
 			enableTierB2: true,
 			enableTierC:  true,
 		}
-	default: // "" -> opt-in via WAGO_ARM64_ALT_HOME; Apple Silicon L1D stack spills avoid BFI false ALU dependencies & compile-time heap overhead
-		return altHomeConfig{}
+	default: // "" -> Tier A (hi32 zero-host-overhead LSR/BFI in loops): -1.4% public / -1.1% scorp on Apple Silicon
+		return altHomeConfig{
+			enableTierA: true,
+		}
 	}
 }
 

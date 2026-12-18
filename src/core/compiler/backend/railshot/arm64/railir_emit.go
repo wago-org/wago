@@ -9057,6 +9057,7 @@ func tryCompileRailIR(
 		ir.unrollCountedLoops()
 		ir.unrollPredicatedBitScanLoops([]int{2, 4})
 		ir.unrollSmallInnerLoops(4)
+		ir.runLocalCSE()
 		ir.dedupConstants()
 		ir.runDCE()
 		ir.scheduleTermCondEarly()

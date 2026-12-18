@@ -2163,7 +2163,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 				}
 				if !nd.op.isConst() {
 					liveBody++
-					if liveBody > 20 {
+					if liveBody > 32 {
 						okBody = false
 						break
 					}
