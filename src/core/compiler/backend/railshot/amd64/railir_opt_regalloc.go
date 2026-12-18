@@ -2970,7 +2970,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 				c := nd.arg2
 				if c != railIRNoVal && int(c) < n && !f.fused[c] && useCount[c] == 1 && f.nodes[c].block == bid && defEpoch[c] == epoch {
 					cn := &f.nodes[c]
-					if cn.op.isCompare() && !cn.op.isFloatCompare() && !hasFusedInput(cn) {
+					if cn.op.isCompare() && (!cn.op.isFloatCompare() || cn.op.isOrderedFloatCompare()) && !hasFusedInput(cn) {
 						f.fused[c] = true
 					}
 				}
@@ -2991,14 +2991,14 @@ func (f *irFunc) markPreRegAllocFusions() {
 		if b.term == irTermBranch && b.termCond != railIRNoVal && int(b.termCond) < n && !f.fused[b.termCond] {
 			c := b.termCond
 			cn := &f.nodes[c]
-			if useCount[c] == 1 && cn.block == bid && defEpoch[c] == epoch && cn.op.isCompare() && !cn.op.isFloatCompare() && !hasFusedInput(cn) {
+			if useCount[c] == 1 && cn.block == bid && defEpoch[c] == epoch && cn.op.isCompare() && (!cn.op.isFloatCompare() || cn.op.isOrderedFloatCompare()) && !hasFusedInput(cn) {
 				f.fused[c] = true
 			}
 		}
 	}
 }
 
-func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []irCalleeClobber, calleeSavedABI, hasSSE41 bool) error {
+func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []irCalleeClobber, calleeSavedABI, hasSSE41, hasBMI2 bool) error {
 	raTmpMark := f.tmpArena.Mark()
 	defer f.tmpArena.Rewind(raTmpMark)
 	// 1. Assign linear program positions in RPO order.
@@ -4745,7 +4745,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 	}
-	f.assignAltSpillHomes(calleeSavedFP, hasSSE41)
+	f.assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP, hasSSE41, hasBMI2)
 	// Record exact live GP/FP register masks for each 1-block loop header while
 	// f.intervals is still live in tmpArena (used by tryEmitSIMDArrayPreLoop).
 	if f.hasAnyLoop {

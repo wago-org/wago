@@ -175,8 +175,11 @@ func computeAMD64RailIRClobbers(ir *irFunc, calleeSavedGP, calleeSavedFP regMask
 	fp = ir.simdClobFP
 	gp |= ir.simdClobGP
 	for i := range ir.altHomes {
-		if ir.altHomes[i].kind != irAltNone {
-			fp = fp.add(ir.altHomes[i].reg)
+		ah := ir.altHomes[i]
+		if ah.kind == irAltHi32 {
+			gp = gp.add(ah.reg)
+		} else if ah.kind != irAltNone {
+			fp = fp.add(ah.reg)
 		}
 	}
 	for i := range ir.nodes {

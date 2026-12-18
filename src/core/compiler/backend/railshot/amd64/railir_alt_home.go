@@ -20,6 +20,7 @@ type irAltHomeKind uint8
 
 const (
 	irAltNone     irAltHomeKind = iota
+	irAltHi32                   // packed into bits 32..63 of read-only i32 GP reg (BMI2 RORX/SHL/OR)
 	irAltFPScalar               // scalar XMM home (MOVD/MOVQ; bits 0..63 only)
 	irAltFPLane32               // 32-bit XMM lane 0..3 (PINSRD/PEXTRD; SSE4.1)
 	irAltFPLane64               // 64-bit XMM lane 0..1 (PINSRQ/PEXTRQ; SSE4.1)
@@ -37,30 +38,28 @@ type irPosRange struct {
 }
 
 type amd64AltHomePolicy struct {
+	enableTierA  bool // hi32 of read-only i32 GP host via 1-cycle BMI2 RORX
 	enableTierB1 bool // scalar XMM spill (MOVD/MOVQ)
 	enableTierB2 bool // multi-lane XMM packing (PINSRD/PEXTRD, PINSRQ/PEXTRQ)
 	enableTierD  bool // stack-slot re-compaction
 }
 
 func defaultAMD64AltHomePolicy() amd64AltHomePolicy {
-	// On x86-64 (especially Zen 3 / modern Intel), GP register pressure is high
-	// (10-12 allocatable GP regs) while XMM2..XMM15 (14 regs) are plentiful and
-	// MOVD/MOVQ GP<->XMM is 2-3 cycles with zero EFLAGS clobber.
-	p := amd64AltHomePolicy{
-		enableTierB1: true,
-		enableTierB2: true,
-		enableTierD:  true,
-	}
+	// Default: disabled on amd64. On x86-64, L1D stack spill slots ([RSP+off])
+	// fold directly into ALU/CMP/IMUL instructions with 4-cycle store-to-load
+	// forwarding, whereas GP<->XMM spills incur cross-domain latency and hi32
+	// GP packing risks 32-bit zero-extension clobbers. Opt-in via WAGO_AMD64_ALT_HOME.
 	v := strings.TrimSpace(strings.ToLower(os.Getenv("WAGO_AMD64_ALT_HOME")))
 	switch v {
-	case "", "default", "b1b2", "all":
-		return p
-	case "off", "0", "false", "none":
-		return amd64AltHomePolicy{}
+	case "tiera", "hi32":
+		return amd64AltHomePolicy{enableTierA: true, enableTierD: true}
 	case "b1":
-		return amd64AltHomePolicy{enableTierB1: true, enableTierD: true}
+		return amd64AltHomePolicy{enableTierA: true, enableTierB1: true, enableTierD: true}
+	case "b1b2", "all":
+		return amd64AltHomePolicy{enableTierA: true, enableTierB1: true, enableTierB2: true, enableTierD: true}
+	default:
+		return amd64AltHomePolicy{}
 	}
-	return p
 }
 
 var amd64AltHomeCfg = defaultAMD64AltHomePolicy()
@@ -70,10 +69,12 @@ func SetAMD64AltHomeMode(mode string) {
 	switch strings.TrimSpace(strings.ToLower(mode)) {
 	case "off", "0", "false", "none":
 		amd64AltHomeCfg = amd64AltHomePolicy{}
+	case "tiera", "hi32":
+		amd64AltHomeCfg = amd64AltHomePolicy{enableTierA: true, enableTierD: true}
 	case "b1":
-		amd64AltHomeCfg = amd64AltHomePolicy{enableTierB1: true, enableTierD: true}
+		amd64AltHomeCfg = amd64AltHomePolicy{enableTierA: true, enableTierB1: true, enableTierD: true}
 	default:
-		amd64AltHomeCfg = amd64AltHomePolicy{enableTierB1: true, enableTierB2: true, enableTierD: true}
+		amd64AltHomeCfg = amd64AltHomePolicy{enableTierA: true, enableTierB1: true, enableTierB2: true, enableTierD: true}
 	}
 }
 
@@ -81,6 +82,7 @@ func SetAMD64AltHomeMode(mode string) {
 type AMD64AltHomeAuditStats struct {
 	SpillingFuncs  atomic.Int64
 	TotalGPSpills  atomic.Int64
+	TierAAssigned  atomic.Int64
 	TierB1Assigned atomic.Int64
 	TierB2Assigned atomic.Int64
 	SlotsSaved     atomic.Int64
@@ -101,9 +103,9 @@ func rangesOverlapAMD64(rs []irPosRange, s, e int32) bool {
 // (Tier B1: MOVD/MOVQ; Tier B2: multi-lane PINSRD/PEXTRD / PINSRQ/PEXTRQ) and
 // re-compacts any remaining stack spill slots (Tier D).
 // Fast path: returns immediately with zero work when f.numSpillGP == 0.
-func (f *irFunc) assignAltSpillHomes(calleeSavedFP regMask, hasSSE41 bool) {
+func (f *irFunc) assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP regMask, hasSSE41, hasBMI2 bool) {
 	cfg := amd64AltHomeCfg
-	if f.numSpillGP == 0 || (!cfg.enableTierB1 && !cfg.enableTierB2) {
+	if f.numSpillGP == 0 || (!cfg.enableTierA && !cfg.enableTierB1 && !cfg.enableTierB2) {
 		return
 	}
 
@@ -132,18 +134,106 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedFP regMask, hasSSE41 bool) {
 		}
 	}
 
+	// Count x86-64 [RSP+off] memory-foldable ALU uses vs non-foldable uses per node.
+	// Promoting a spilled GP value into an XMM register breaks [RSP+off] folding into
+	// ADD/SUB/MUL/AND/OR/XOR (turning 1 fused uop into MOVQ+ALU + cross-domain stall).
+	foldUses := irArenaMake[uint16](f.tmpArena, nNodes)
+	otherUses := irArenaMake[uint16](f.tmpArena, nNodes)
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		for _, pnid := range b.phis {
+			if f.nodes[pnid].dead {
+				continue
+			}
+			p := &f.phis[f.nodes[pnid].arg0]
+			for k := uint16(0); k < p.inCount; k++ {
+				if v := f.phiInputs[p.inStart+uint32(k)].val; v != railIRNoVal && int(v) < nNodes {
+					otherUses[v]++
+				}
+			}
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			switch nd.op {
+			case irI32Add, irI64Add, irI32Mul, irI64Mul, irI32And, irI64And, irI32Or, irI64Or, irI32Xor, irI64Xor:
+				if nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes {
+					foldUses[nd.arg0]++
+				}
+				if nd.arg1 != railIRNoVal && int(nd.arg1) < nNodes {
+					foldUses[nd.arg1]++
+				}
+			case irI32Sub, irI64Sub:
+				if nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes {
+					otherUses[nd.arg0]++
+				}
+				if nd.arg1 != railIRNoVal && int(nd.arg1) < nNodes {
+					foldUses[nd.arg1]++
+				}
+			case irCall, irCallIndirect:
+				for k := uint16(0); k < nd.arg1; k++ {
+					if v := f.extraArgs[nd.arg0+k]; v != railIRNoVal && int(v) < nNodes {
+						otherUses[v]++
+					}
+				}
+			default:
+				if nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes {
+					otherUses[nd.arg0]++
+				}
+				if nd.arg1 != railIRNoVal && int(nd.arg1) < nNodes {
+					otherUses[nd.arg1]++
+				}
+				if nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes {
+					otherUses[nd.arg2]++
+				}
+			}
+		}
+	}
+
 	// Collect spilled GP candidates and native FP busy ranges.
 	type spillCand struct {
-		v      uint16
-		start  int32
-		end    int32
-		weight int64
-		is64   bool
-		clobFP regMask
+		v       uint16
+		start   int32
+		end     int32
+		weight  int64
+		is64    bool
+		isParam bool
+		clobGP  regMask
+		clobFP  regMask
 	}
 	var cands []spillCand
 	var nativeFPBusy [16][]irPosRange
 	var fpBusy [16][]irPosRange
+	var gpWrites [16][]int32
+	var gpNonI32Busy [16][]irPosRange
+	var hi32Busy [16][]irPosRange
+
+	var markNeeds64 func(v uint16, depth int)
+	markNeeds64 = func(v uint16, depth int) {
+		if depth > 3 || v == railIRNoVal || int(v) >= nNodes {
+			return
+		}
+		vn := &f.nodes[v]
+		if vn.dead || vn.typ.isFloat() {
+			return
+		}
+		if vn.physReg != regNone && int(vn.physReg) < 16 {
+			s, e := ivStart[v], ivEnd[v]
+			if s < 0 {
+				s, e = 0, 1<<30
+			}
+			gpNonI32Busy[vn.physReg] = append(gpNonI32Busy[vn.physReg], irPosRange{start: s, end: e})
+		}
+		// Walk through addressing expressions that emitMemAddr/remat can decompose into 64-bit SIB regs.
+		if vn.op == irI32Add || vn.op == irI32Sub || vn.op == irI32Shl || vn.op == irSelect {
+			markNeeds64(vn.arg0, depth+1)
+			markNeeds64(vn.arg1, depth+1)
+		} else if vn.op == irCopy {
+			markNeeds64(vn.arg0, depth+1)
+		}
+	}
 
 	for i := 0; i < nNodes; i++ {
 		nd := &f.nodes[i]
@@ -162,14 +252,81 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedFP regMask, hasSSE41 bool) {
 			}
 			continue
 		}
+		if nd.physReg != regNone && int(nd.physReg) < 16 {
+			gpWrites[nd.physReg] = append(gpWrites[nd.physReg], nd.pos)
+			if nd.op == irPhi {
+				p := &f.phis[nd.arg0]
+				for k := uint16(0); k < p.inCount; k++ {
+					in := f.phiInputs[p.inStart+uint32(k)]
+					if int(in.pred) < len(f.blocks) {
+						gpWrites[nd.physReg] = append(gpWrites[nd.physReg], f.blocks[in.pred].endPos)
+					}
+					if nd.typ == mtI64 {
+						markNeeds64(in.val, 0)
+					}
+				}
+			}
+			if nd.typ != mtI32 {
+				s, e := ivStart[i], ivEnd[i]
+				if s < 0 {
+					s, e = 0, 1<<30
+				}
+				gpNonI32Busy[nd.physReg] = append(gpNonI32Busy[nd.physReg], irPosRange{start: s, end: e})
+			}
+		} else if nd.op == irPhi && nd.typ == mtI64 {
+			p := &f.phis[nd.arg0]
+			for k := uint16(0); k < p.inCount; k++ {
+				markNeeds64(f.phiInputs[p.inStart+uint32(k)].val, 0)
+			}
+		}
+		switch nd.op {
+		case irLoad:
+			markNeeds64(nd.arg0, 0)
+		case irStore:
+			markNeeds64(nd.arg0, 0)
+			if nd.sub == irMemI64 {
+				markNeeds64(nd.arg1, 0)
+			}
+		case irCall:
+			for k := uint16(0); k < nd.arg1; k++ {
+				markNeeds64(f.extraArgs[nd.arg0+k], 0)
+			}
+		case irCallIndirect:
+			markNeeds64(nd.arg2, 0)
+			for k := uint16(0); k < nd.arg1; k++ {
+				markNeeds64(f.extraArgs[nd.arg0+k], 0)
+			}
+		case irCopy, irSpillGap:
+			if nd.typ == mtI64 {
+				markNeeds64(nd.arg0, 0)
+			}
+		case irMemCopy, irMemFill:
+			markNeeds64(nd.arg0, 0)
+			markNeeds64(nd.arg1, 0)
+			markNeeds64(nd.arg2, 0)
+		case irI64Add, irI64Sub, irI64Mul, irI64DivS, irI64DivU, irI64RemS, irI64RemU,
+			irI64And, irI64Or, irI64Xor, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
+			irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU,
+			irI64Eqz, irI64Clz, irI64Ctz, irI64Popcnt, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+			irF32ConvertI64S, irF32ConvertI64U, irF64ConvertI64S, irF64ConvertI64U, irF64ReinterpretI64:
+			markNeeds64(nd.arg0, 0)
+			markNeeds64(nd.arg1, 0)
+		case irSelect:
+			if nd.typ == mtI64 {
+				markNeeds64(nd.arg0, 0)
+				markNeeds64(nd.arg1, 0)
+			}
+		}
 		if ivStart[i] < 0 {
 			continue
 		}
 		if nd.physReg != regNone || nd.homeSlot == railIRNoSlot || nd.remat || nd.op.isConst() {
 			continue
 		}
-		// Compute FP registers clobbered by any call site strictly inside [start, end].
-		var clob regMask
+		if foldUses[i] > 0 && foldUses[i] >= otherUses[i] {
+			continue
+		}
+		var clobG, clobF regMask
 		s, e := ivStart[i], ivEnd[i]
 		for ci := range f.callSites {
 			cs := &f.callSites[ci]
@@ -177,7 +334,8 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedFP regMask, hasSSE41 bool) {
 				continue
 			}
 			if s <= cs.pos && cs.pos <= e {
-				clob |= cs.clobFP
+				clobG |= cs.clobGP
+				clobF |= cs.clobFP
 			}
 		}
 		var w int64 = 1
@@ -185,13 +343,23 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedFP regMask, hasSSE41 bool) {
 			w = int64(f.raWeight[i])
 		}
 		cands = append(cands, spillCand{
-			v:      uint16(i),
-			start:  s,
-			end:    e,
-			weight: w,
-			is64:   nd.typ == mtI64,
-			clobFP: clob,
+			v:       uint16(i),
+			start:   s,
+			end:     e,
+			weight:  w,
+			is64:    nd.typ == mtI64,
+			isParam: nd.op == irParam,
+			clobGP:  clobG,
+			clobFP:  clobF,
 		})
+	}
+	for bi := range f.blocks {
+		b := &f.blocks[bi]
+		if b.term == irTermBrTable {
+			markNeeds64(b.termCond, 0)
+		} else if b.term == irTermReturn && f.resultType == mtI64 {
+			markNeeds64(b.termCond, 0)
+		}
 	}
 
 	if len(cands) == 0 {
@@ -245,11 +413,62 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedFP regMask, hasSSE41 bool) {
 	var fpLane0Is64 [16]bool
 	var fpLaneBusy [16][4][]irPosRange
 
+	// Build GP host pool for Tier A (all allocatable GP regs, excluding RAX/RDX/RBX/RSP and excludeGP).
+	rawGPHost := [...]Reg{RDI, RSI, RBP, R8, R9, R10, R11, RCX, R12, R13, R14, R15}
+	var gpHostPool [12]Reg
+	nGPHost := 0
+	for _, r := range rawGPHost {
+		if !excludeGP.has(r) {
+			gpHostPool[nGPHost] = r
+			nGPHost++
+		}
+	}
+	hasWriteInRange := func(ws []int32, s, e int32) bool {
+		for _, p := range ws {
+			if p >= s && p <= e {
+				return true
+			}
+		}
+		return false
+	}
+
 	altHomes := irArenaMake[irAltHome](f.arena, nNodes)
 	assigned := 0
 
 	for _, c := range cands {
 		placed := false
+
+		// Tier A: hi32 of a read-only i32 GP host (1-cycle BMI2 RORX, zero host overhead!).
+		if cfg.enableTierA && hasBMI2 && !c.is64 && !c.isParam {
+			for gi := 0; gi < nGPHost; gi++ {
+				r := gpHostPool[gi]
+				if c.clobGP.has(r) {
+					continue
+				}
+				if calleeSavedGP.has(r) && !f.usedCSGP.has(r) {
+					continue
+				}
+				if rangesOverlapAMD64(hi32Busy[r], c.start, c.end) {
+					continue
+				}
+				if rangesOverlapAMD64(gpNonI32Busy[r], c.start, c.end) {
+					continue
+				}
+				if hasWriteInRange(gpWrites[r], c.start, c.end) {
+					continue
+				}
+				altHomes[c.v] = irAltHome{kind: irAltHi32, reg: r}
+				f.nodes[c.v].homeSlot = railIRNoSlot
+				hi32Busy[r] = append(hi32Busy[r], irPosRange{start: c.start, end: c.end})
+				GlobalAMD64AltHomeAudit.TierAAssigned.Add(1)
+				assigned++
+				placed = true
+				break
+			}
+		}
+		if placed {
+			continue
+		}
 
 		// Tier B1: dedicated scalar XMM register (MOVD/MOVQ).
 		if cfg.enableTierB1 {

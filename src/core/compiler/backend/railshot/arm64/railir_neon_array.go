@@ -461,6 +461,58 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		}
 	}
 
+	// findFreeCallerVRegs returns up to 4 caller-saved V-regs (excluding V1, V15, V31)
+	// that are provably dead across loop block bid.
+	findFreeCallerVRegs := func() (regs [4]Reg, n int) {
+		var usedFP uint32
+		markFP := func(nid uint16) {
+			if int(nid) >= len(e.ir.nodes) {
+				return
+			}
+			nd := &e.ir.nodes[nid]
+			if nd.dead {
+				return
+			}
+			if nd.physReg != regNone && irIsFPBank(nd.typ) {
+				usedFP |= 1 << uint(nd.physReg)
+			}
+			if int(nid) < len(e.ir.altHomes) {
+				ah := e.ir.altHomes[nid]
+				if ah.kind != irAltNone && ah.kind != irAltHi32 {
+					usedFP |= 1 << uint(ah.reg)
+				}
+			}
+		}
+		for idx := range e.ir.intervals {
+			iv := &e.ir.intervals[idx]
+			if iv.start <= b.endPos && iv.end >= b.startPos {
+				markFP(iv.val)
+			}
+		}
+		for i := range e.ir.nodes {
+			nd := &e.ir.nodes[i]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			if nd.block == bid || nd.pos == 0 {
+				markFP(uint16(i))
+			}
+		}
+		for _, r := range fpAllocRegs[:24] {
+			if r == 1 || r == 15 || r == 31 {
+				continue
+			}
+			if (usedFP & (1 << uint(r))) == 0 {
+				regs[n] = r
+				n++
+				if n == len(regs) {
+					break
+				}
+			}
+		}
+		return
+	}
+
 	// =========================================================================
 	// Pattern 1: i32x4 Min-Plus (floyd-warshall): dst[j] = smin(dst[j], src[j] + scalar)
 	// =========================================================================
@@ -583,6 +635,49 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 				skips = append(skips, emitRemAndVecBytes(a))
 				skips = append(skips, emitTwoPtrGuards(a, l0.dstA, l0.srcA, 0, true)...)
 
+				extraV, nExtraV := findFreeCallerVRegs()
+				emitMinPlusLoop := func(a *a64.Asm) {
+					if nExtraV >= 2 {
+						v2, v3 := extraV[0], extraV[1]
+						a.CmpImm32(X1, 32)
+						brTail := a.Bcond(a64.CondCC)
+						loop32 := a.Len()
+						a.LdrQ(1, X16, 0)
+						a.LdrQ(v2, X16, 16)
+						a.LdrQ(15, X17, 0)
+						a.LdrQ(v3, X17, 16)
+						a.AddImm64(X17, X17, 32)
+						a.NeonAddS(15, 15, 31)
+						a.NeonAddS(v3, v3, 31)
+						a.NeonSminS(1, 1, 15)
+						a.NeonSminS(v2, v2, v3)
+						a.StrQ(X16, 0, 1)
+						a.StrQ(X16, 16, v2)
+						a.AddImm64(X16, X16, 32)
+						a.SubsImm32(X1, X1, 32)
+						a.CmpImm32(X1, 32)
+						a.PatchBranch19(a.Bcond(a64.CondCS), loop32)
+
+						a.PatchBranch19(brTail, a.Len())
+						brDone := a.Cbz32(X1)
+						a.LdrQ(1, X16, 0)
+						a.LdrQPost(15, X17, 16)
+						a.NeonAddS(15, 15, 31)
+						a.NeonSminS(1, 1, 15)
+						a.StrQPost(X16, 16, 1)
+						a.PatchBranch19(brDone, a.Len())
+						return
+					}
+					loop16 := a.Len()
+					a.LdrQ(1, X16, 0)
+					a.LdrQPost(15, X17, 16)
+					a.NeonAddS(15, 15, 31)
+					a.NeonSminS(1, 1, 15)
+					a.StrQPost(X16, 16, 1)
+					a.SubsImm32(X1, X1, 16)
+					a.PatchBranch19(a.Bcond(a64.CondNE), loop16)
+				}
+
 				if l0.scalarFromLoad {
 					// Fast path: [sAddr, sAddr+4) disjoint from [X16, X16+X1) -> single NEON loop.
 					// Split path: dstStart <= sAddr < dstEnd (e.g. floyd-warshall where path[i][k]
@@ -606,14 +701,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 					a.FLdrIdxUXTW(31, linMemReg, l0.scalarLoadAddr, false)
 					a.NeonDupLaneS(31, 31, 0)
 					advanceAllStepPhis(a)
-					loopP1 := a.Len()
-					a.LdrQ(1, X16, 0)
-					a.LdrQPost(15, X17, 16)
-					a.NeonAddS(15, 15, 31)
-					a.NeonSminS(1, 1, 15)
-					a.StrQPost(X16, 16, 1)
-					a.SubsImm32(X1, X1, 16)
-					a.PatchBranch19(a.Bcond(a64.CondNE), loopP1)
+					emitMinPlusLoop(a)
 
 					// 4-element bit-exact bridge covering [X16, X16+16) (contains sAddr).
 					a.PatchBranch19(skipPart1, a.Len())
@@ -659,31 +747,14 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 					a.AddExtUXTW(X17, linMemReg, X17)
 					advanceAllStepPhis(a)
 
-					loopTop := a.Len()
-					a.PatchBranch26(jmpMainLoop, loopTop)
-					a.LdrQ(1, X16, 0)
-					a.LdrQPost(15, X17, 16)
-					a.NeonAddS(15, 15, 31)
-					a.NeonSminS(1, 1, 15)
-					a.StrQPost(X16, 16, 1)
-					a.SubsImm32(X1, X1, 16)
-					brLoop := a.Bcond(a64.CondNE)
-					a.PatchBranch19(brLoop, loopTop)
+					a.PatchBranch26(jmpMainLoop, a.Len())
+					emitMinPlusLoop(a)
 				} else {
 					a.NeonDupGprS(31, l0.scalarReg)
 					a.AddExtUXTW(X16, linMemReg, X16)
 					a.AddExtUXTW(X17, linMemReg, X17)
 					advanceAllStepPhis(a)
-
-					loopTop := a.Len()
-					a.LdrQ(1, X16, 0)
-					a.LdrQPost(15, X17, 16)
-					a.NeonAddS(15, 15, 31)
-					a.NeonSminS(1, 1, 15)
-					a.StrQPost(X16, 16, 1)
-					a.SubsImm32(X1, X1, 16)
-					brLoop := a.Bcond(a64.CondNE)
-					a.PatchBranch19(brLoop, loopTop)
+					emitMinPlusLoop(a)
 				}
 
 				scalarOff := a.Len()
@@ -856,19 +927,60 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 				a.AddExtUXTW(X17, linMemReg, X17)
 				advanceAllStepPhis(a)
 
-				loopTop := a.Len()
-				a.LdrQ(1, X16, 0)
-				a.LdrQPost(15, X17, 16)
-				a.NeonFmul(15, 15, 31, true)
-				if l0.isSub {
-					a.NeonFsub(1, 1, 15, true)
+				extraV, nExtraV := findFreeCallerVRegs()
+				if nExtraV >= 2 {
+					v2, v3 := extraV[0], extraV[1]
+					a.CmpImm32(X1, 32)
+					brTail := a.Bcond(a64.CondCC)
+					loop32 := a.Len()
+					a.LdrQ(1, X16, 0)
+					a.LdrQ(v2, X16, 16)
+					a.LdrQ(15, X17, 0)
+					a.LdrQ(v3, X17, 16)
+					a.AddImm64(X17, X17, 32)
+					a.NeonFmul(15, 15, 31, true)
+					a.NeonFmul(v3, v3, 31, true)
+					if l0.isSub {
+						a.NeonFsub(1, 1, 15, true)
+						a.NeonFsub(v2, v2, v3, true)
+					} else {
+						a.NeonFadd(1, 15, 1, true)
+						a.NeonFadd(v2, v3, v2, true)
+					}
+					a.StrQ(X16, 0, 1)
+					a.StrQ(X16, 16, v2)
+					a.AddImm64(X16, X16, 32)
+					a.SubsImm32(X1, X1, 32)
+					a.CmpImm32(X1, 32)
+					a.PatchBranch19(a.Bcond(a64.CondCS), loop32)
+
+					a.PatchBranch19(brTail, a.Len())
+					brDone := a.Cbz32(X1)
+					a.LdrQ(1, X16, 0)
+					a.LdrQPost(15, X17, 16)
+					a.NeonFmul(15, 15, 31, true)
+					if l0.isSub {
+						a.NeonFsub(1, 1, 15, true)
+					} else {
+						a.NeonFadd(1, 15, 1, true)
+					}
+					a.StrQPost(X16, 16, 1)
+					a.PatchBranch19(brDone, a.Len())
 				} else {
-					a.NeonFadd(1, 15, 1, true)
+					loopTop := a.Len()
+					a.LdrQ(1, X16, 0)
+					a.LdrQPost(15, X17, 16)
+					a.NeonFmul(15, 15, 31, true)
+					if l0.isSub {
+						a.NeonFsub(1, 1, 15, true)
+					} else {
+						a.NeonFadd(1, 15, 1, true)
+					}
+					a.StrQPost(X16, 16, 1)
+					a.SubsImm32(X1, X1, 16)
+					brLoop := a.Bcond(a64.CondNE)
+					a.PatchBranch19(brLoop, loopTop)
 				}
-				a.StrQPost(X16, 16, 1)
-				a.SubsImm32(X1, X1, 16)
-				brLoop := a.Bcond(a64.CondNE)
-				a.PatchBranch19(brLoop, loopTop)
 
 				scalarOff := a.Len()
 				patchSkips(a, skips, scalarOff)
@@ -1004,18 +1116,55 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 									}
 								}
 
-								loopTop := a.Len()
-								emitTapLdrQ(1, tapOffs[0]-minOff)
-								for ti := 1; ti < nTaps; ti++ {
-									emitTapLdrQ(15, tapOffs[ti]-minOff)
-									a.NeonFadd(1, 1, 15, true)
+								extraV, nExtraV := findFreeCallerVRegs()
+								if nExtraV >= 2 {
+									v2, v3 := extraV[0], extraV[1]
+									a.CmpImm32(X1, 32)
+									brTail := a.Bcond(a64.CondCC)
+									loop32 := a.Len()
+									emitTapLdrQ(1, tapOffs[0]-minOff)
+									emitTapLdrQ(v2, tapOffs[0]-minOff+16)
+									for ti := 1; ti < nTaps; ti++ {
+										emitTapLdrQ(15, tapOffs[ti]-minOff)
+										emitTapLdrQ(v3, tapOffs[ti]-minOff+16)
+										a.NeonFadd(1, 1, 15, true)
+										a.NeonFadd(v2, v2, v3, true)
+									}
+									a.NeonFmul(1, 1, 31, true)
+									a.NeonFmul(v2, v2, 31, true)
+									a.StrQ(X16, 0, 1)
+									a.StrQ(X16, 16, v2)
+									a.AddImm64(X16, X16, 32)
+									a.AddImm64(X17, X17, 32)
+									a.SubsImm32(X1, X1, 32)
+									a.CmpImm32(X1, 32)
+									a.PatchBranch19(a.Bcond(a64.CondCS), loop32)
+
+									a.PatchBranch19(brTail, a.Len())
+									brDone := a.Cbz32(X1)
+									emitTapLdrQ(1, tapOffs[0]-minOff)
+									for ti := 1; ti < nTaps; ti++ {
+										emitTapLdrQ(15, tapOffs[ti]-minOff)
+										a.NeonFadd(1, 1, 15, true)
+									}
+									a.NeonFmul(1, 1, 31, true)
+									a.StrQPost(X16, 16, 1)
+									a.AddImm64(X17, X17, 16)
+									a.PatchBranch19(brDone, a.Len())
+								} else {
+									loopTop := a.Len()
+									emitTapLdrQ(1, tapOffs[0]-minOff)
+									for ti := 1; ti < nTaps; ti++ {
+										emitTapLdrQ(15, tapOffs[ti]-minOff)
+										a.NeonFadd(1, 1, 15, true)
+									}
+									a.NeonFmul(1, 1, 31, true)
+									a.StrQPost(X16, 16, 1)
+									a.AddImm64(X17, X17, 16)
+									a.SubsImm32(X1, X1, 16)
+									brLoop := a.Bcond(a64.CondNE)
+									a.PatchBranch19(brLoop, loopTop)
 								}
-								a.NeonFmul(1, 1, 31, true)
-								a.StrQPost(X16, 16, 1)
-								a.AddImm64(X17, X17, 16)
-								a.SubsImm32(X1, X1, 16)
-								brLoop := a.Bcond(a64.CondNE)
-								a.PatchBranch19(brLoop, loopTop)
 
 								scalarOff := a.Len()
 								patchSkips(a, skips, scalarOff)

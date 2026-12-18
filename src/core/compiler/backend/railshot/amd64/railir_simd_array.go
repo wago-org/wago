@@ -582,8 +582,44 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 			a.PatchRel32(okD1, guardOK)
 			a.PatchRel32(okD2, guardOK)
 
-			// Helper to emit the 16B/iter i32x4 min-plus vector loop for byte count in cntReg (> 0, multiple of 16).
+			// Helper to emit the i32x4 min-plus vector loop (2x unrolled 32B/iter + 16B tail when 2 extra XMM regs are free).
 			emitVecLoop := func(cntReg Reg) {
+				if nFreeXMM >= 5 {
+					vTmp2 := freeXMM[3]
+					vDst2 := freeXMM[4]
+					e.ir.simdClobFP = e.ir.simdClobFP.add(vTmp2).add(vDst2)
+					a.AluRI(7, cntReg, 32, false)
+					brTail := a.JccPlaceholder(condB)
+					loop32 := a.Len()
+					a.MovdquLoadDisp(vTmp, srcPtr, 0)
+					a.MovdquLoadDisp(vTmp2, srcPtr, 16)
+					a.SseRR(0x66, 0xFE, vTmp, vSc, false)
+					a.SseRR(0x66, 0xFE, vTmp2, vSc, false)
+					a.MovdquLoadDisp(vDst, dstPtr, 0)
+					a.MovdquLoadDisp(vDst2, dstPtr, 16)
+					a.SseMapRR(0x66, 0x38, 0x39, vDst, vTmp)
+					a.SseMapRR(0x66, 0x38, 0x39, vDst2, vTmp2)
+					a.MovdquStoreDisp(dstPtr, 0, vDst)
+					a.MovdquStoreDisp(dstPtr, 16, vDst2)
+					a.AluRI(0, dstPtr, 32, true)
+					a.AluRI(0, srcPtr, 32, true)
+					a.AluRI(5, cntReg, 32, false)
+					a.AluRI(7, cntReg, 32, false)
+					a.PatchRel32(a.JccPlaceholder(condAE), loop32)
+
+					a.PatchRel32(brTail, a.Len())
+					a.AluRI(7, cntReg, 0, false)
+					brDone := a.JccPlaceholder(condE)
+					a.MovdquLoadDisp(vTmp, srcPtr, 0)
+					a.SseRR(0x66, 0xFE, vTmp, vSc, false)
+					a.MovdquLoadDisp(vDst, dstPtr, 0)
+					a.SseMapRR(0x66, 0x38, 0x39, vDst, vTmp)
+					a.MovdquStoreDisp(dstPtr, 0, vDst)
+					a.AluRI(0, dstPtr, 16, true)
+					a.AluRI(0, srcPtr, 16, true)
+					a.PatchRel32(brDone, a.Len())
+					return
+				}
 				loopTop := a.Len()
 				a.MovdquLoadDisp(vTmp, srcPtr, 0)
 				a.SseRR(0x66, 0xFE, vTmp, vSc, false) // PADDD vTmp, vSc

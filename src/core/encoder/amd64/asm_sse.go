@@ -203,6 +203,24 @@ func (a *Asm) Rorx(dst, src Reg, count byte, w bool) {
 	a.emit(count)
 }
 
+// Shlx emits BMI2 SHLX dst, src, cnt (non-destructive variable left shift, no RCX/EFLAGS).
+func (a *Asm) Shlx(dst, src, cnt Reg, w bool) {
+	a.UsesBMI2 = true
+	a.vexRR(vexFormat(vexMap0F38, 0b01, 0, w), 0xF7, dst, cnt, src)
+}
+
+// Sarx emits BMI2 SARX dst, src, cnt (non-destructive variable arithmetic right shift, no RCX/EFLAGS).
+func (a *Asm) Sarx(dst, src, cnt Reg, w bool) {
+	a.UsesBMI2 = true
+	a.vexRR(vexFormat(vexMap0F38, 0b10, 0, w), 0xF7, dst, cnt, src)
+}
+
+// Shrx emits BMI2 SHRX dst, src, cnt (non-destructive variable logical right shift, no RCX/EFLAGS).
+func (a *Asm) Shrx(dst, src, cnt Reg, w bool) {
+	a.UsesBMI2 = true
+	a.vexRR(vexFormat(vexMap0F38, 0b11, 0, w), 0xF7, dst, cnt, src)
+}
+
 func (a *Asm) vex3MemPrefixL(opcodeMap, pp byte, reg Reg, src1 Reg, hasSrc1 bool, base Reg, index Reg, indexed bool, l byte) {
 	rBit, xBit, bBit := byte(1), byte(1), byte(1) // inverted REX.R / REX.X / REX.B
 	if reg >= 8 {

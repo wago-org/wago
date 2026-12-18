@@ -586,3 +586,98 @@ func releaseIRFunc(f *irFunc) {
 	railIRFastSlot.mu.Unlock()
 	railIRScratchPool.Put(f)
 }
+
+func (f *irFunc) nodeArgs(nd *irNode) (args [3]uint16, n int, extra []uint16) {
+	switch nd.op {
+	case irCall, irCallIndirect:
+		return args, 0, f.extraArgs[nd.arg0 : nd.arg0+nd.arg1]
+	case irSelect, irMemCopy, irMemFill:
+		args[0] = nd.arg0
+		args[1] = nd.arg1
+		args[2] = nd.arg2
+		return args, 3, nil
+	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+		return args, 0, nil
+	case irLoad:
+		args[0] = nd.arg0
+		if nd.sub&irMemConstBaseFlag != 0 {
+			args[1] = nd.arg2
+			return args, 2, nil
+		}
+		return args, 1, nil
+	case irStore:
+		args[0] = nd.arg0
+		args[1] = nd.arg1
+		if nd.sub&irMemConstBaseFlag != 0 {
+			args[2] = nd.arg2
+			return args, 3, nil
+		}
+		return args, 2, nil
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+		irI64Clz, irI64Ctz, irI64Popcnt,
+		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
+		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
+		irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+		irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+		irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+		irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
+		irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+		irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
+		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
+		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
+		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64:
+		args[0] = nd.arg0
+		return args, 1, nil
+	default:
+		args[0] = nd.arg0
+		if nd.arg1 != railIRNoVal {
+			args[1] = nd.arg1
+			return args, 2, nil
+		}
+		return args, 1, nil
+	}
+}
+
+func (f *irFunc) remapNodeArgs(nd *irNode, fn func(uint16) uint16) {
+	switch nd.op {
+	case irCall, irCallIndirect:
+		for k := uint16(0); k < nd.arg1; k++ {
+			f.extraArgs[nd.arg0+k] = fn(f.extraArgs[nd.arg0+k])
+		}
+	case irSelect, irMemCopy, irMemFill:
+		nd.arg0 = fn(nd.arg0)
+		nd.arg1 = fn(nd.arg1)
+		nd.arg2 = fn(nd.arg2)
+	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+	case irLoad:
+		nd.arg0 = fn(nd.arg0)
+		if nd.sub&irMemConstBaseFlag != 0 {
+			nd.arg2 = fn(nd.arg2)
+		}
+	case irStore:
+		nd.arg0 = fn(nd.arg0)
+		nd.arg1 = fn(nd.arg1)
+		if nd.sub&irMemConstBaseFlag != 0 {
+			nd.arg2 = fn(nd.arg2)
+		}
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+		irI64Clz, irI64Ctz, irI64Popcnt,
+		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
+		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
+		irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+		irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+		irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+		irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
+		irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
+		irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
+		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
+		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
+		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64:
+		nd.arg0 = fn(nd.arg0)
+	default:
+		nd.arg0 = fn(nd.arg0)
+		if nd.arg1 != railIRNoVal {
+			nd.arg1 = fn(nd.arg1)
+		}
+	}
+}
