@@ -3567,7 +3567,9 @@ func tryCompileRailIR(
 	}
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll {
-		if hints.flags.has(hintModuleEH|hintHasTailCall) || (len(body) < 32 && !hints.flags.has(hintHasLoop|hintHasCall)) || len(body) > 98304 || nLocals > railIRMaxLocals {
+		if hints.flags.has(hintModuleEH|hintHasTailCall) ||
+			(len(body) < 32 && !hints.flags.has(hintHasLoop|hintHasCall)) ||
+			len(body) > 98304 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 	} else if hints.flags.has(hintModuleEH) || len(body) > 98304 || nLocals > railIRMaxLocals {

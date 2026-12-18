@@ -1095,18 +1095,6 @@ func (e *irEmitter) computeUsesAndFusions() {
 	isIntCmpOp := func(op irOp) bool {
 		return op == irI32Eqz || op == irI64Eqz || (op >= irI32Eq && op <= irI32GeU) || (op >= irI64Eq && op <= irI64GeU)
 	}
-	isCCMPChain := func(v uint16) bool {
-		if v == railIRNoVal || int(v) >= n {
-			return false
-		}
-		vn := &e.ir.nodes[v]
-		if isIntCmpOp(vn.op) {
-			return (vn.arg0 == railIRNoVal || !e.fused[vn.arg0]) && (vn.arg1 == railIRNoVal || !e.fused[vn.arg1])
-		}
-		return (vn.op == irI32Or || vn.op == irI32And) &&
-			vn.arg0 != railIRNoVal && vn.arg1 != railIRNoVal &&
-			e.fused[vn.arg0] && e.fused[vn.arg1]
-	}
 	for _, bid := range e.ir.rpo {
 		b := &e.ir.blocks[bid]
 		prevEmit := railIRNoVal
@@ -1187,8 +1175,11 @@ func (e *irEmitter) computeUsesAndFusions() {
 						((nd.arg0 == prevPrevEmit && nd.arg1 == prevEmit) || (nd.arg0 == prevEmit && nd.arg1 == prevPrevEmit)) &&
 						!e.fused[nd.arg0] && !e.fused[nd.arg1] &&
 						e.useCount[nd.arg0] == 1 && e.useCount[nd.arg1] == 1 &&
-						((isCCMPChain(nd.arg0) && isIntCmpOp(e.ir.nodes[nd.arg1].op) && (e.ir.nodes[nd.arg1].arg0 == railIRNoVal || !e.fused[e.ir.nodes[nd.arg1].arg0]) && (e.ir.nodes[nd.arg1].arg1 == railIRNoVal || !e.fused[e.ir.nodes[nd.arg1].arg1])) ||
-							(isCCMPChain(nd.arg1) && isIntCmpOp(e.ir.nodes[nd.arg0].op) && (e.ir.nodes[nd.arg0].arg0 == railIRNoVal || !e.fused[e.ir.nodes[nd.arg0].arg0]) && (e.ir.nodes[nd.arg0].arg1 == railIRNoVal || !e.fused[e.ir.nodes[nd.arg0].arg1]))) {
+						isIntCmpOp(e.ir.nodes[nd.arg0].op) && isIntCmpOp(e.ir.nodes[nd.arg1].op) &&
+						(e.ir.nodes[nd.arg0].arg0 == railIRNoVal || !e.fused[e.ir.nodes[nd.arg0].arg0]) &&
+						(e.ir.nodes[nd.arg0].arg1 == railIRNoVal || !e.fused[e.ir.nodes[nd.arg0].arg1]) &&
+						(e.ir.nodes[nd.arg1].arg0 == railIRNoVal || !e.fused[e.ir.nodes[nd.arg1].arg0]) &&
+						(e.ir.nodes[nd.arg1].arg1 == railIRNoVal || !e.fused[e.ir.nodes[nd.arg1].arg1]) {
 						e.fused[nd.arg0] = true
 						e.fused[nd.arg1] = true
 					} else if nd.op == irI32Add && (prevEmit == nd.arg1 || prevEmit == nd.arg0) && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI32Mul {
@@ -1290,7 +1281,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 			if (cnd.op == irI32Or || cnd.op == irI32And) && cnd.block == bid && e.useCount[b.termCond] == 1 &&
 				prevEmit == b.termCond && cnd.arg0 != railIRNoVal && cnd.arg1 != railIRNoVal &&
 				e.fused[cnd.arg0] && e.fused[cnd.arg1] &&
-				((isCCMPChain(cnd.arg0) && isIntCmpOp(e.ir.nodes[cnd.arg1].op)) || (isCCMPChain(cnd.arg1) && isIntCmpOp(e.ir.nodes[cnd.arg0].op))) {
+				isIntCmpOp(e.ir.nodes[cnd.arg0].op) && isIntCmpOp(e.ir.nodes[cnd.arg1].op) {
 				e.fused[b.termCond] = true
 			} else if (cnd.op.isCompare() || cnd.op == irI32And || irIsV128CondOp(cnd)) && cnd.block == bid && e.useCount[b.termCond] == 1 {
 				hasFusedOp := (cnd.arg0 != railIRNoVal && int(cnd.arg0) < n && e.fused[cnd.arg0]) ||
@@ -2479,39 +2470,29 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 	switch nd.op {
 	case irI32Or:
 		if int(nd.arg0) < len(e.fused) && int(nd.arg1) < len(e.fused) && e.fused[nd.arg0] && e.fused[nd.arg1] {
-			if e.ir.nodes[nd.arg0].op != irI32Or && e.ir.nodes[nd.arg0].op != irI32And &&
-				e.ir.nodes[nd.arg1].op != irI32Or && e.ir.nodes[nd.arg1].op != irI32And {
-				if cc, ok := e.tryEmitUnsignedRangeCheck(nd.arg0, nd.arg1, true); ok {
-					return cc
-				}
-				if cc, ok := e.tryEmitSignedRangeCheck(nd.arg0, nd.arg1, true); ok {
-					return cc
-				}
+			if cc, ok := e.tryEmitUnsignedRangeCheck(nd.arg0, nd.arg1, true); ok {
+				return cc
+			}
+			if cc, ok := e.tryEmitSignedRangeCheck(nd.arg0, nd.arg1, true); ok {
+				return cc
 			}
 		}
 		a0, a1 := nd.arg0, nd.arg1
-		if e.ir.nodes[a1].op == irI32Or || e.ir.nodes[a1].op == irI32And {
-			a0, a1 = a1, a0
-		} else if e.ir.nodes[a0].op != irI32Or && e.ir.nodes[a0].op != irI32And && e.preferSwapCmpForCCMP(a0, a1) {
+		if e.preferSwapCmpForCCMP(a0, a1) {
 			a0, a1 = a1, a0
 		}
 		cc1 := e.emitCompareToFlags(a0)
 		return e.emitCondCompareToFlags(a1, cc1^1, true)
 	case irI32And:
 		if int(nd.arg0) < len(e.fused) && int(nd.arg1) < len(e.fused) && e.fused[nd.arg0] && e.fused[nd.arg1] {
-			if e.ir.nodes[nd.arg0].op != irI32Or && e.ir.nodes[nd.arg0].op != irI32And &&
-				e.ir.nodes[nd.arg1].op != irI32Or && e.ir.nodes[nd.arg1].op != irI32And {
-				if cc, ok := e.tryEmitUnsignedRangeCheck(nd.arg0, nd.arg1, false); ok {
-					return cc
-				}
-				if cc, ok := e.tryEmitSignedRangeCheck(nd.arg0, nd.arg1, false); ok {
-					return cc
-				}
+			if cc, ok := e.tryEmitUnsignedRangeCheck(nd.arg0, nd.arg1, false); ok {
+				return cc
+			}
+			if cc, ok := e.tryEmitSignedRangeCheck(nd.arg0, nd.arg1, false); ok {
+				return cc
 			}
 			a0, a1 := nd.arg0, nd.arg1
-			if e.ir.nodes[a1].op == irI32Or || e.ir.nodes[a1].op == irI32And {
-				a0, a1 = a1, a0
-			} else if e.ir.nodes[a0].op != irI32Or && e.ir.nodes[a0].op != irI32And && e.preferSwapCmpForCCMP(a0, a1) {
+			if e.preferSwapCmpForCCMP(a0, a1) {
 				a0, a1 = a1, a0
 			}
 			cc1 := e.emitCompareToFlags(a0)
