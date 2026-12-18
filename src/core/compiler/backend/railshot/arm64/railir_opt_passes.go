@@ -562,7 +562,7 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 	for _, bid := range f.rpo {
 		for _, nid := range f.blocks[bid].nodes {
 			nd := &f.nodes[nid]
-			if nd.dead || nd.op != irLoad || nd.arg0 == railIRNoVal {
+			if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.arg0 == railIRNoVal {
 				continue
 			}
 			var base uint16

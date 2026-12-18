@@ -1260,3 +1260,340 @@ func (f *irFunc) runLocalCSE() bool {
 	return true
 }
 
+// foldRangeCheckBranches collapses consecutive signed bounds-check branches to
+// the same target T:
+//
+//	A: if (x <s 0) goto T else B
+//	B: if (x >=s K) goto T else C    (constant K > 0)
+//
+// into a single unsigned check `A: if (x >=u K) goto T else C` (and symmetric
+// `x >s K` -> `x >u K`, reversed order, and negated branch orientations).
+// Zero speculation: 1 unsigned compare + 1 branch instead of 2 signed checks,
+// and exposes `x <u K` directly to foldDominatedBranches.
+func (f *irFunc) foldRangeCheckBranches() bool {
+	if len(f.blocks) < 3 || len(f.rpo) < 3 {
+		return false
+	}
+	isConstVal := func(v uint16) (int32, bool) {
+		if v == railIRNoVal || int(v) >= len(f.nodes) {
+			return 0, false
+		}
+		nd := &f.nodes[v]
+		if nd.op == irConstI32 {
+			return int32(nd.imm64), true
+		}
+		return 0, false
+	}
+	matchLtZero := func(condID uint16, jumpOnTrue bool) (uint16, bool) {
+		if condID == railIRNoVal || int(condID) >= len(f.nodes) {
+			return 0, false
+		}
+		cn := &f.nodes[condID]
+		if cn.dead {
+			return 0, false
+		}
+		c0, ok0 := isConstVal(cn.arg0)
+		c1, ok1 := isConstVal(cn.arg1)
+		if jumpOnTrue {
+			switch cn.op {
+			case irI32LtS:
+				if ok1 && c1 == 0 {
+					return cn.arg0, true
+				}
+			case irI32LeS:
+				if ok1 && c1 == -1 {
+					return cn.arg0, true
+				}
+			case irI32GtS:
+				if ok0 && c0 == 0 {
+					return cn.arg1, true
+				}
+			case irI32GeS:
+				if ok0 && c0 == -1 {
+					return cn.arg1, true
+				}
+			}
+		} else {
+			switch cn.op {
+			case irI32GeS:
+				if ok1 && c1 == 0 {
+					return cn.arg0, true
+				}
+			case irI32GtS:
+				if ok1 && c1 == -1 {
+					return cn.arg0, true
+				}
+			case irI32LeS:
+				if ok0 && c0 == 0 {
+					return cn.arg1, true
+				}
+			case irI32LtS:
+				if ok0 && c0 == -1 {
+					return cn.arg1, true
+				}
+			}
+		}
+		return 0, false
+	}
+	matchUpper := func(condID uint16, jumpOnTrue bool) (x uint16, kID uint16, strictGt bool, ok bool) {
+		if condID == railIRNoVal || int(condID) >= len(f.nodes) {
+			return 0, 0, false, false
+		}
+		cn := &f.nodes[condID]
+		if cn.dead {
+			return 0, 0, false, false
+		}
+		c0, ok0 := isConstVal(cn.arg0)
+		c1, ok1 := isConstVal(cn.arg1)
+		if jumpOnTrue {
+			switch cn.op {
+			case irI32GeS:
+				if ok1 && c1 > 0 {
+					return cn.arg0, cn.arg1, false, true
+				}
+			case irI32GtS:
+				if ok1 && c1 >= 0 {
+					return cn.arg0, cn.arg1, true, true
+				}
+			case irI32LeS:
+				if ok0 && c0 > 0 {
+					return cn.arg1, cn.arg0, false, true
+				}
+			case irI32LtS:
+				if ok0 && c0 >= 0 {
+					return cn.arg1, cn.arg0, true, true
+				}
+			}
+		} else {
+			switch cn.op {
+			case irI32LtS:
+				if ok1 && c1 > 0 {
+					return cn.arg0, cn.arg1, false, true
+				}
+			case irI32LeS:
+				if ok1 && c1 >= 0 {
+					return cn.arg0, cn.arg1, true, true
+				}
+			case irI32GtS:
+				if ok0 && c0 > 0 {
+					return cn.arg1, cn.arg0, false, true
+				}
+			case irI32GeS:
+				if ok0 && c0 >= 0 {
+					return cn.arg1, cn.arg0, true, true
+				}
+			}
+		}
+		return 0, 0, false, false
+	}
+	hasLivePhi := func(blk *irBlock) bool {
+		for _, pnid := range blk.phis {
+			if !f.nodes[pnid].dead {
+				return true
+			}
+		}
+		return false
+	}
+	hasPred := func(blk *irBlock, predID uint16) bool {
+		for _, p := range blk.preds {
+			if p == predID {
+				return true
+			}
+		}
+		return false
+	}
+	changed := false
+	for _, aID := range f.rpo {
+		if len(f.nodes) >= railIRMaxNodes-2 {
+			break
+		}
+		a := &f.blocks[aID]
+		if a.term != irTermBranch || a.termCond == railIRNoVal ||
+			a.succ0 == railIRNoBlock || a.succ1 == railIRNoBlock ||
+			a.succ0 == a.succ1 || a.succ0 == aID || a.succ1 == aID {
+			continue
+		}
+		for dir := 0; dir < 2; dir++ {
+			var tID, bID uint16
+			aJumpOnTrue := dir == 0
+			if aJumpOnTrue {
+				tID, bID = a.succ0, a.succ1
+			} else {
+				tID, bID = a.succ1, a.succ0
+			}
+			if bID == 0 {
+				continue
+			}
+			b := &f.blocks[bID]
+			if b.isLoopHdr || b.loopDepth != a.loopDepth || len(b.preds) != 1 || b.preds[0] != aID || hasLivePhi(b) {
+				continue
+			}
+			if b.term != irTermBranch || b.termCond == railIRNoVal ||
+				b.succ0 == railIRNoBlock || b.succ1 == railIRNoBlock ||
+				b.succ0 == b.succ1 || b.succ0 == bID || b.succ1 == bID ||
+				b.succ0 == aID || b.succ1 == aID {
+				continue
+			}
+			var cID uint16
+			var bJumpOnTrue bool
+			if b.succ0 == tID {
+				cID = b.succ1
+				bJumpOnTrue = true
+			} else if b.succ1 == tID {
+				cID = b.succ0
+				bJumpOnTrue = false
+			} else {
+				continue
+			}
+			if cID == tID || cID == aID || cID == bID || hasPred(&f.blocks[cID], aID) {
+				continue
+			}
+			// B must contain only pure nodes (<= 2 non-const) so hoisting is zero-cost.
+			nonConst := 0
+			okB := true
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op.isConst() {
+					continue
+				}
+				if !nd.op.isPure() || nd.op == irParam || nd.op == irPhi || nd.op == irNop || nd.op == irHostBase || nd.op == irHostConstBase {
+					okB = false
+					break
+				}
+				nonConst++
+				if nonConst > 2 {
+					okB = false
+					break
+				}
+			}
+			if !okB {
+				continue
+			}
+			var xID, kID uint16
+			var strictGt bool
+			if x1, ok1 := matchLtZero(a.termCond, aJumpOnTrue); ok1 {
+				if x2, k2, sg, ok2 := matchUpper(b.termCond, bJumpOnTrue); ok2 && x1 == x2 {
+					xID, kID, strictGt = x1, k2, sg
+				} else {
+					continue
+				}
+			} else if x1, k1, sg, ok1 := matchUpper(a.termCond, aJumpOnTrue); ok1 {
+				if x2, ok2 := matchLtZero(b.termCond, bJumpOnTrue); ok2 && x1 == x2 {
+					xID, kID, strictGt = x1, k1, sg
+				} else {
+					continue
+				}
+			} else {
+				continue
+			}
+			// Verify live phis in T agree on incoming values from A and B.
+			tBlk := &f.blocks[tID]
+			phiOK := true
+			for _, pnid := range tBlk.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				p := &f.phis[f.nodes[pnid].arg0]
+				var vA, vB uint16 = railIRNoVal, railIRNoVal
+				for k := uint16(0); k < p.inCount; k++ {
+					inp := f.phiInputs[p.inStart+uint32(k)]
+					if inp.pred == aID {
+						vA = inp.val
+					} else if inp.pred == bID {
+						vB = inp.val
+					}
+				}
+				if vA != vB {
+					phiOK = false
+					break
+				}
+			}
+			if !phiOK {
+				continue
+			}
+
+			// Hoist B's nodes (constants/pure) into A.
+			for _, nid := range b.nodes {
+				f.nodes[nid].block = aID
+				a.nodes = append(a.nodes, nid)
+			}
+			b.nodes = nil
+			b.preds = nil
+			b.term = irTermNone
+			b.termCond = railIRNoVal
+			b.succ0 = railIRNoBlock
+			b.succ1 = railIRNoBlock
+
+			newOp := irI32GeU
+			if strictGt {
+				newOp = irI32GtU
+			}
+			cmpID := uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op:       newOp,
+				typ:      mtI32,
+				arg0:     xID,
+				arg1:     kID,
+				arg2:     railIRNoVal,
+				block:    aID,
+				physReg:  regNone,
+				homeSlot: -1,
+			})
+			a.nodes = append(a.nodes, cmpID)
+			a.termCond = cmpID
+			a.succ0 = tID
+			a.succ1 = cID
+
+			// Remove B from T.preds and T.phis.
+			newPreds := tBlk.preds[:0]
+			for _, p := range tBlk.preds {
+				if p != bID {
+					newPreds = append(newPreds, p)
+				}
+			}
+			tBlk.preds = newPreds
+			for _, pnid := range tBlk.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				p := &f.phis[f.nodes[pnid].arg0]
+				w := uint16(0)
+				for k := uint16(0); k < p.inCount; k++ {
+					inp := f.phiInputs[p.inStart+uint32(k)]
+					if inp.pred != bID {
+						f.phiInputs[p.inStart+uint32(w)] = inp
+						w++
+					}
+				}
+				p.inCount = w
+			}
+
+			// Replace B with A in C.preds and C.phis.
+			cBlk := &f.blocks[cID]
+			for pi := range cBlk.preds {
+				if cBlk.preds[pi] == bID {
+					cBlk.preds[pi] = aID
+				}
+			}
+			for _, pnid := range cBlk.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				p := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < p.inCount; k++ {
+					if f.phiInputs[p.inStart+uint32(k)].pred == bID {
+						f.phiInputs[p.inStart+uint32(k)].pred = aID
+					}
+				}
+			}
+
+			changed = true
+			break
+		}
+	}
+	if changed {
+		f.computeRPO()
+	}
+	return changed
+}
+

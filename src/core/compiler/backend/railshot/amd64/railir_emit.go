@@ -134,7 +134,9 @@ type irEmitter struct {
 	fused         []bool
 	curEmitNode   uint16
 	raxVal        uint16
+	rdxVal        uint16
 	xmm0Val       uint16
+	xmm1Val       uint16
 }
 
 func (e *irEmitter) modGlobalRegOf(g uint32) (Reg, bool) {
@@ -278,6 +280,8 @@ func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
 	if nd.op.isConst() {
 		if scratch == RAX {
 			e.raxVal = railIRNoVal
+		} else if scratch == RDX {
+			e.rdxVal = railIRNoVal
 		}
 		e.loadImmGP(scratch, nd.imm64, nd.typ == mtI64)
 		return scratch
@@ -285,25 +289,53 @@ func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
 	if nd.remat {
 		if scratch == RAX {
 			e.raxVal = railIRNoVal
+		} else if scratch == RDX {
+			e.rdxVal = railIRNoVal
 		}
 		e.emitRematAddGP(scratch, nd)
 		return scratch
 	}
-	if scratch == RAX && v == e.raxVal && v != railIRNoVal {
-		e.raxVal = railIRNoVal
-		return RAX
-	}
-	if scratch == RAX {
-		e.raxVal = railIRNoVal
+	if v != railIRNoVal {
+		if scratch == RAX {
+			if v == e.raxVal {
+				return RAX
+			}
+			if v == e.rdxVal {
+				e.f.a.MovReg64(RAX, RDX)
+				e.raxVal = v
+				return RAX
+			}
+		} else if scratch == RDX {
+			if v == e.rdxVal {
+				return RDX
+			}
+			if v == e.raxVal {
+				e.f.a.MovReg64(RDX, RAX)
+				e.rdxVal = v
+				return RDX
+			}
+		} else {
+			if v == e.raxVal {
+				e.f.a.MovReg64(scratch, RAX)
+				return scratch
+			}
+			if v == e.rdxVal {
+				e.f.a.MovReg64(scratch, RDX)
+				return scratch
+			}
+		}
 	}
 	if int(v) < len(e.ir.altHomes) && e.ir.altHomes[v].kind != irAltNone {
 		e.emitLoadAltFP(scratch, e.ir.altHomes[v], nd.typ == mtI64)
-		return scratch
-	}
-	if nd.typ == mtI64 {
+	} else if nd.typ == mtI64 {
 		e.f.a.LoadRsp64(scratch, e.spillOff(nd.homeSlot))
 	} else {
 		e.f.a.LoadRsp32(scratch, e.spillOff(nd.homeSlot))
+	}
+	if scratch == RAX {
+		e.raxVal = v
+	} else if scratch == RDX {
+		e.rdxVal = v
 	}
 	return scratch
 }
@@ -316,6 +348,8 @@ func (e *irEmitter) loadGPNoFlags(v uint16, scratch Reg) Reg {
 	if nd.op.isConst() {
 		if scratch == RAX {
 			e.raxVal = railIRNoVal
+		} else if scratch == RDX {
+			e.rdxVal = railIRNoVal
 		}
 		if nd.typ == mtI64 && nd.imm64 > 0x7FFF_FFFF {
 			e.f.a.MovImm64(scratch, nd.imm64)
@@ -327,25 +361,44 @@ func (e *irEmitter) loadGPNoFlags(v uint16, scratch Reg) Reg {
 	if nd.remat {
 		if scratch == RAX {
 			e.raxVal = railIRNoVal
+		} else if scratch == RDX {
+			e.rdxVal = railIRNoVal
 		}
 		e.emitRematAddGP(scratch, nd)
 		return scratch
 	}
-	if scratch == RAX && v == e.raxVal && v != railIRNoVal {
-		e.raxVal = railIRNoVal
-		return RAX
-	}
-	if scratch == RAX {
-		e.raxVal = railIRNoVal
+	if v != railIRNoVal {
+		if scratch == RAX {
+			if v == e.raxVal {
+				return RAX
+			}
+			if v == e.rdxVal {
+				e.f.a.MovReg64(RAX, RDX)
+				e.raxVal = v
+				return RAX
+			}
+		} else if scratch == RDX {
+			if v == e.rdxVal {
+				return RDX
+			}
+			if v == e.raxVal {
+				e.f.a.MovReg64(RDX, RAX)
+				e.rdxVal = v
+				return RDX
+			}
+		}
 	}
 	if int(v) < len(e.ir.altHomes) && e.ir.altHomes[v].kind != irAltNone {
 		e.emitLoadAltFP(scratch, e.ir.altHomes[v], nd.typ == mtI64)
-		return scratch
-	}
-	if nd.typ == mtI64 {
+	} else if nd.typ == mtI64 {
 		e.f.a.LoadRsp64(scratch, e.spillOff(nd.homeSlot))
 	} else {
 		e.f.a.LoadRsp32(scratch, e.spillOff(nd.homeSlot))
+	}
+	if scratch == RAX {
+		e.raxVal = v
+	} else if scratch == RDX {
+		e.rdxVal = v
 	}
 	return scratch
 }
@@ -358,18 +411,26 @@ func (e *irEmitter) loadFP(v uint16, scratch Reg) Reg {
 	if nd.op.isConst() {
 		if scratch == 0 {
 			e.xmm0Val = railIRNoVal
+		} else if scratch == 1 {
+			e.xmm1Val = railIRNoVal
 		}
 		e.loadImmFP(scratch, nd.imm64, nd.typ == mtF64)
 		return scratch
 	}
-	if scratch == 0 && v == e.xmm0Val && v != railIRNoVal {
-		e.xmm0Val = railIRNoVal
-		return 0
-	}
-	if scratch == 0 {
-		e.xmm0Val = railIRNoVal
+	if v != railIRNoVal {
+		if scratch == 0 && v == e.xmm0Val {
+			return 0
+		}
+		if scratch == 1 && v == e.xmm1Val {
+			return 1
+		}
 	}
 	e.f.a.FLoadDisp(scratch, RSP, e.spillOff(nd.homeSlot), nd.typ == mtF64)
+	if scratch == 0 {
+		e.xmm0Val = v
+	} else if scratch == 1 {
+		e.xmm1Val = v
+	}
 	return scratch
 }
 
@@ -415,6 +476,13 @@ func (e *irEmitter) commitFP(nd *irNode, r Reg) {
 }
 
 func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
+	if isFloat {
+		e.xmm0Val = railIRNoVal
+		e.xmm1Val = railIRNoVal
+	} else {
+		e.raxVal = railIRNoVal
+		e.rdxVal = railIRNoVal
+	}
 	if dst.equal(src) {
 		return
 	}
@@ -487,6 +555,13 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 // cycleTmp — RAX for edge moves, R11/stack if RAX is in moves; for call arg
 // staging RAX/RCX/RDX are targets so we use XCHG for 2-cycles or a scratch slot!).
 func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Reg) {
+	if isFloat {
+		e.xmm0Val = railIRNoVal
+		e.xmm1Val = railIRNoVal
+	} else {
+		e.raxVal = railIRNoVal
+		e.rdxVal = railIRNoVal
+	}
 	if len(moves) == 0 {
 		return
 	}
@@ -948,6 +1023,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 				rAddr := e.loadGP(fNd.arg0, RDX)
 				if d != rOther {
 					if d == rAddr {
+						e.rdxVal = railIRNoVal
 						a.MovReg64(RDX, rAddr)
 						rAddr = RDX
 					}
@@ -1055,6 +1131,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			rAddr := e.loadGP(fNd.arg0, RDX)
 			if d != rOther {
 				if d == rAddr {
+					e.rdxVal = railIRNoVal
 					a.MovReg64(RDX, rAddr)
 					rAddr = RDX
 				}
@@ -1112,6 +1189,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 		if d == r0 {
 			a.AluRR(0x29, d, r1, w)
 		} else if d == r1 {
+			e.raxVal = railIRNoVal
 			if r0 != RAX {
 				if w {
 					a.MovReg64(RAX, r0)
@@ -1139,6 +1217,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 		w := nd.op == irI64Umulh
 		r0 := e.loadGP(nd.arg0, RAX)
 		if r0 != RAX {
+			e.raxVal = railIRNoVal
 			if w {
 				a.MovReg64(RAX, r0)
 			} else {
@@ -1173,6 +1252,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			rAddr := e.loadGP(fNd.arg0, RDX)
 			if d != rOther {
 				if d == rAddr {
+					e.rdxVal = railIRNoVal
 					a.MovReg64(RDX, rAddr)
 					rAddr = RDX
 				}
@@ -1266,6 +1346,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			rAddr := e.loadGP(fNd.arg0, RDX)
 			if d != rOther {
 				if d == rAddr {
+					e.rdxVal = railIRNoVal
 					a.MovReg64(RDX, rAddr)
 					rAddr = RDX
 				}
@@ -1946,6 +2027,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			}
 			return
 		}
+		e.rdxVal = railIRNoVal
 		a.Load64(RDX, RBX, -int32(offGlobalsPtr))
 		a.Load64(RDX, RDX, int32(nd.imm32)*8)
 		vNd := &e.ir.nodes[nd.arg0]
@@ -2039,10 +2121,12 @@ func (e *irEmitter) emitMemCopy(nd *irNode) {
 			}
 			rDst := e.loadGP(nd.arg0, RAX)
 			a.MovRegReg32(RAX, rDst)
+			e.raxVal = railIRNoVal
 			a.AluRR(0x39, RAX, RCX, true)
 			e.f.trapIf(condA, trapMemOOB)
 			rSrc := e.loadGP(nd.arg1, RDX)
 			a.MovRegReg32(RDX, rSrc)
+			e.rdxVal = railIRNoVal
 			a.AluRR(0x39, RDX, RCX, true)
 			e.f.trapIf(condA, trapMemOOB)
 			if n == 0 {
@@ -2100,14 +2184,17 @@ func (e *irEmitter) emitMemCopy(nd *irNode) {
 	rCnt := e.loadGP(nd.arg2, RCX)
 	a.MovRegReg32(RCX, rCnt) // zero-extends 32-bit count into RCX
 	a.Load64(RAX, RBX, -int32(bdCurBytes))
+	e.raxVal = railIRNoVal
 	a.AluRR(0x29, RAX, RCX, true) // RAX = memBytes - count
 	e.f.trapIf(condB, trapMemOOB)
 	rDst := e.loadGP(nd.arg0, RDX)
 	a.MovRegReg32(RDX, rDst)
+	e.rdxVal = railIRNoVal
 	a.AluRR(0x39, RDX, RAX, true) // dst > memBytes - count
 	e.f.trapIf(condA, trapMemOOB)
 	rSrc := e.loadGP(nd.arg1, RDX)
 	a.MovRegReg32(RDX, rSrc)
+	e.rdxVal = railIRNoVal
 	a.AluRR(0x39, RDX, RAX, true) // src > memBytes - count
 	e.f.trapIf(condA, trapMemOOB)
 
@@ -2117,6 +2204,7 @@ func (e *irEmitter) emitMemCopy(nd *irNode) {
 	// Load dst -> RAX, src -> RDX (both zero-extended u32; RAX/RCX/RDX are unallocated).
 	rDst2 := e.loadGP(nd.arg0, RAX)
 	a.MovRegReg32(RAX, rDst2)
+	e.raxVal = railIRNoVal
 	rSrc2 := e.loadGP(nd.arg1, RDX)
 	a.MovRegReg32(RDX, rSrc2)
 
@@ -2165,6 +2253,8 @@ func (e *irEmitter) emitMemCopy(nd *irNode) {
 }
 
 func (e *irEmitter) emitMemFill(nd *irNode) {
+	e.raxVal = railIRNoVal
+	e.rdxVal = railIRNoVal
 	a := e.f.a
 	// Fast path: small constant length (<= 32B) unrolled straight-line.
 	if cntNd := &e.ir.nodes[nd.arg2]; cntNd.op == irConstI32 {
@@ -2232,10 +2322,12 @@ func (e *irEmitter) emitMemFill(nd *irNode) {
 	rCnt := e.loadGP(nd.arg2, RCX)
 	a.MovRegReg32(RCX, rCnt)
 	a.Load64(RAX, RBX, -int32(bdCurBytes))
+	e.raxVal = railIRNoVal
 	a.AluRR(0x29, RAX, RCX, true)
 	e.f.trapIf(condB, trapMemOOB)
 	rDst := e.loadGP(nd.arg0, RDX)
 	a.MovRegReg32(RDX, rDst)
+	e.rdxVal = railIRNoVal
 	a.AluRR(0x39, RDX, RAX, true)
 	e.f.trapIf(condA, trapMemOOB)
 
@@ -2378,6 +2470,8 @@ func (e *irEmitter) emitTruncSat(nd *irNode) {
 }
 
 func (e *irEmitter) emitDivRem(nd *irNode) {
+	e.raxVal = railIRNoVal
+	e.rdxVal = railIRNoVal
 	a := e.f.a
 	w := nd.typ == mtI64
 	signed := nd.op == irI32DivS || nd.op == irI32RemS || nd.op == irI64DivS || nd.op == irI64RemS
@@ -2396,6 +2490,8 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 			if wantRem {
 				a.ImulRRI(RCX, RDX, int32(c32), false)
 				if r0 == RAX {
+					e.raxVal = railIRNoVal
+					e.rdxVal = railIRNoVal
 					r0 = e.loadGP(nd.arg0, RDX)
 				}
 				if d != r0 {
@@ -2466,6 +2562,8 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 			}
 			a.MovImm64(RCX, magic)
 			a.Mul(RCX, true) // RDX = umulh(dividend, magic)
+			e.raxVal = railIRNoVal
+			e.rdxVal = railIRNoVal
 			if add {
 				if r0 == RAX {
 					r0 = e.loadGP(nd.arg0, RAX)
@@ -2484,6 +2582,8 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 				a.MovImm64(RCX, bNd.imm64)
 				a.IMul(RCX, RDX, true)
 				if r0 == RAX {
+					e.raxVal = railIRNoVal
+					e.rdxVal = railIRNoVal
 					r0 = e.loadGP(nd.arg0, RAX)
 				}
 				if d != r0 {
@@ -2500,6 +2600,7 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 
 	r0 := e.loadGP(nd.arg0, RAX)
 	if r0 != RAX {
+		e.raxVal = railIRNoVal
 		if w {
 			a.MovReg64(RAX, r0)
 		} else {
@@ -2838,6 +2939,8 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	idxVal := e.ir.extraArgs[nd.arg0+nArgs]
 
 	// 1. Load table 0 descriptor into RAX and zero-extended 32-bit index into RCX.
+	e.raxVal = railIRNoVal
+	e.rdxVal = railIRNoVal
 	e.f.loadTableDescriptor(RAX, 0)
 	rIdx := e.loadGP(idxVal, RCX)
 	a.MovRegReg32(RCX, rIdx)
@@ -3233,7 +3336,9 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			b.loopScalarOff = scalarOff
 		}
 		e.raxVal = railIRNoVal
+		e.rdxVal = railIRNoVal
 		e.xmm0Val = railIRNoVal
+		e.xmm1Val = railIRNoVal
 		for _, nid := range b.nodes {
 			nd := &ir.nodes[nid]
 			if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
@@ -3241,11 +3346,28 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			}
 			e.curEmitNode = nid
 			e.emitNode(nid)
-			if e.raxVal != nid {
-				e.raxVal = railIRNoVal
-			}
-			if e.xmm0Val != nid {
-				e.xmm0Val = railIRNoVal
+			switch nd.op {
+			case irI32Add, irI64Add, irI32Sub, irI64Sub,
+				irI32And, irI64And, irI32Or, irI64Or, irI32Xor, irI64Xor,
+				irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+				irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+				irI32Bswap,
+				irF32Add, irF64Add, irF32Mul, irF64Mul, irF32Sqrt, irF64Sqrt:
+				if nd.physReg == regNone && !nd.typ.isFloat() && e.raxVal != nid {
+					e.raxVal = railIRNoVal
+				}
+				if nd.physReg == regNone && nd.typ.isFloat() && e.xmm0Val != nid {
+					e.xmm0Val = railIRNoVal
+				}
+			default:
+				if e.raxVal != nid {
+					e.raxVal = railIRNoVal
+				}
+				e.rdxVal = railIRNoVal
+				if e.xmm0Val != nid {
+					e.xmm0Val = railIRNoVal
+				}
+				e.xmm1Val = railIRNoVal
 			}
 		}
 		e.emitBlockTerminator(ri, bid)
@@ -3511,6 +3633,7 @@ func tryCompileRailIR(
 	ir.elimRedundantZeroExt()
 	ir.runDCE()
 	ir.forwardDominatedLoads()
+	ir.foldRangeCheckBranches()
 	idomValid := ir.foldDominatedBranches()
 	if ir.threadConstBranchEdges() {
 		idomValid = false

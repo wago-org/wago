@@ -8984,6 +8984,7 @@ func tryCompileRailIR(
 	ir.elimRedundantZeroExt()
 	ir.runDCE()
 	ir.forwardDominatedLoads()
+	ir.foldRangeCheckBranches()
 	idomValid := ir.foldDominatedBranches()
 	if ir.threadConstBranchEdges() {
 		idomValid = false
