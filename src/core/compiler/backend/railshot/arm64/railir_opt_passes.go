@@ -2812,6 +2812,7 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			f.phis = append(f.phis, irPhiDesc{valID: phiNodeID, local: 0xFFFF, typ: gTyp, block: bid})
 			f.nodes = append(f.nodes, irNode{
 				op: irPhi, typ: gTyp, arg0: phiIdx, arg1: railIRNoVal, arg2: railIRNoVal, block: bid,
+				physReg: regNone, homeSlot: railIRNoSlot,
 			})
 			inVal[bid] = phiNodeID
 			inputs := make([]irPhiInput, len(rp))
