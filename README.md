@@ -39,7 +39,7 @@ machine code.
 * **Pure Go.** Embed Wago without CGO while keeping straightforward Go builds and cross-compilation.
 * **Wasm 3.0+** We pass the [official WebAssembly test suites](https://github.com/WebAssembly/testsuite), millions of fuzzes, and many real-world corpora.
 * **Extensible by design.** WASI, Component Model, and other host capabilities live outside the core runtime as plugins and don't bloat.
-* **Standalone executables** Compile your `.wasm` to _tiny_ native executables. Great for CLIs.
+* **Standalone executables** Compile your `.wasm` to _tiny_ native executables. Great for CLIs!
 
 > Pronounced wag-oh
 
@@ -173,6 +173,7 @@ the native TinyGo binaries with a compatible toolchain.
 
 ## Performance
 
+Pretty darn fast! And not just fast execution either :)
 [**View the benchmarks (wasm.fyi) →**](https://wasm.fyi/benchmarks)
 
 ## Add host capabilities
