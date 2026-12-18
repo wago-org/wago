@@ -282,11 +282,21 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP reg
 		switch nd.op {
 		case irLoad:
 			markNeeds64(nd.arg0, 0)
+			if nd.sub&irMemConstBaseFlag != 0 {
+				markNeeds64(nd.arg2, 0)
+			}
 		case irStore:
 			markNeeds64(nd.arg0, 0)
-			if nd.sub == irMemI64 {
+			if nd.sub&^irMemFlagMask == irMemI64 {
 				markNeeds64(nd.arg1, 0)
 			}
+			if nd.sub&irMemConstBaseFlag != 0 {
+				markNeeds64(nd.arg2, 0)
+			}
+		case irHostBase:
+			markNeeds64(nd.arg0, 0)
+		case irGlobalSet:
+			markNeeds64(nd.arg0, 0)
 		case irCall:
 			for k := uint16(0); k < nd.arg1; k++ {
 				markNeeds64(f.extraArgs[nd.arg0+k], 0)

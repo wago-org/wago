@@ -444,8 +444,12 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 		for i := range pending {
 			clobbers := false
 			for j := range pending {
-				if i != j && (pending[i].dst.equal(pending[j].src) ||
-					(pending[i].dst.kind == irLocReg && pending[j].src.kind == irLocAltFP && pending[j].src.alt.kind == irAltHi32 && pending[i].dst.reg == pending[j].src.alt.reg)) {
+				if i == j {
+					continue
+				}
+				if pending[i].dst.equal(pending[j].src) ||
+					(pending[i].dst.kind == irLocReg && pending[j].src.kind == irLocAltFP && pending[j].src.alt.kind == irAltHi32 && pending[i].dst.reg == pending[j].src.alt.reg) ||
+					(pending[i].dst.kind == irLocAltFP && pending[i].dst.alt.kind == irAltHi32 && pending[j].dst.kind == irLocReg && pending[i].dst.alt.reg == pending[j].dst.reg) {
 					clobbers = true
 					break
 				}
@@ -1209,8 +1213,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 						a.MovRegReg32(d, r0)
 					}
 				}
-			} else if hasBMI2 && (digit == 0 || digit == 1) {
-				// BMI2 RORX is 3-operand, 1 uop, non-flag-clobbering.
+			} else if hasBMI2 && d != r0 && (digit == 0 || digit == 1) {
+				// BMI2 RORX is 3-operand, 1 uop, non-flag-clobbering; when d == r0,
+				// legacy 3-byte ROL/ROR saves 3 bytes and avoids Op Cache pressure.
 				rotRight := amt
 				if digit == 0 { // ROTL by amt == ROTR by (width - amt)
 					rotRight = byte((mask + 1) - uint64(amt))
@@ -3058,8 +3063,9 @@ func tryCompileRailIR(
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
+		isDenseRotate := sc != nil && denseRotateBody(body, sc.classifier)
 		isHotAcyclic := !hasLoop && len(body) >= 160 && len(body) <= 16384 &&
-			((len(body) >= 512 && nLocals >= 14) ||
+			((len(body) >= 512 && nLocals >= 14 && !isDenseRotate) ||
 				(len(body) >= 240 && (hints.flags.has(hintHasCall) || hints.hasNonDirectCall()) && nLocals >= 5) ||
 				((hints.flags.has(hintHasCall) || hints.hasNonDirectCall()) && !hints.flags.has(hintHasFloatConst) && nLocals >= 12 && len(body) <= 4096))
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintHasTailCall) || hints.hasUnsupportedDynamicCall() {
@@ -3130,10 +3136,10 @@ func tryCompileRailIR(
 	}
 
 	ir.computeRPO()
-	// Defer compact call-free FP loop kernels (<= 2048B, no br_table, all inner loops
-	// simple FP loops) to Level 1's AVX2 float_dot/vector_map/pure_lane auto-vectorizers.
-	// Never defer integer loops or functions with complex multi-block inner loops.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 2048 {
+	// Defer compact FP loop kernels (<= 2048B, no br_table, containing any simple
+	// call-free FP inner loop) to Level 1's 256-bit AVX2 float_dot/vector_map/pure_lane
+	// auto-vectorizers. Never defer pure integer loops.
+	if !forceAll && ir.hasAnyLoop && len(body) <= 2048 {
 		hasBrTab := false
 		for _, bid := range ir.rpo {
 			if ir.blocks[bid].term == irTermBrTable {
@@ -3154,8 +3160,6 @@ func tryCompileRailIR(
 			for i, bid := range ir.rpo {
 				rpoIdx[bid] = i
 			}
-			hasSimpleFPLoop := false
-			hasOtherInnerLoop := false
 			for ri, bid := range ir.rpo {
 				hdr := &ir.blocks[bid]
 				if !hdr.isLoopHdr {
@@ -3171,7 +3175,7 @@ func tryCompileRailIR(
 					endRPO = rpoIdx[hdr.loopEndBlk]
 				}
 				loopBlks, loopFPOps := 0, 0
-				hasNested := false
+				hasNested, loopHasCall := false, false
 				for j := ri; j <= endRPO; j++ {
 					b := &ir.blocks[ir.rpo[j]]
 					if b.loopDepth < hdr.loopDepth {
@@ -3184,21 +3188,17 @@ func tryCompileRailIR(
 					loopBlks++
 					for _, nid := range b.nodes {
 						op := ir.nodes[nid].op
+						if op == irCall || op == irCallIndirect {
+							loopHasCall = true
+						}
 						if op >= irF32Abs && op <= irF64Copysign {
 							loopFPOps++
 						}
 					}
 				}
-				if !hasNested {
-					if loopFPOps >= 2 && loopBlks <= 8 && !ir.isSIMDArrayVectorizable(bid) {
-						hasSimpleFPLoop = true
-					} else {
-						hasOtherInnerLoop = true
-					}
+				if !hasNested && !loopHasCall && loopFPOps >= 2 && loopBlks <= 8 {
+					return nil, nil, 0, errRailIRFallback
 				}
-			}
-			if hasSimpleFPLoop && !hasOtherInnerLoop {
-				return nil, nil, 0, errRailIRFallback
 			}
 		}
 	}
@@ -3263,7 +3263,6 @@ func tryCompileRailIR(
 		if ir.unrollCountedLoops() {
 			ir.runDCE()
 		}
-		ir.scheduleTermCondEarly()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()
