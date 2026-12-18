@@ -2834,7 +2834,18 @@ func (f *fn) preserveIndirectCallTarget(indirect Reg, paramCount int) (Reg, bool
 // are already resident in registers do not round-trip through canonical slots
 // (mirrors arm64's mixed staging). Only const/slot args are loaded from memory.
 func (f *fn) emitMixedRegisterCall(localIdx int, ft *wasm.CompType) {
+	f.emitMixedRegisterCallVia(ft, localIdx, regNone)
+}
+
+func (f *fn) emitMixedRegisterCallVia(ft *wasm.CompType, localIdx int, indirect Reg) uint32 {
 	p, rN := len(ft.Params), len(ft.Results)
+	gpCount := 0
+	for _, t := range ft.Params {
+		if !mtOf(t).isFloat() {
+			gpCount++
+		}
+	}
+	callTarget, callTargetSpilled := f.preserveIndirectCallTarget(indirect, gpCount)
 	allRoots := f.rootsBottomToTop()
 	d := len(allRoots)
 	allTypes := f.logicalTypes(allRoots)
@@ -2980,8 +2991,23 @@ func (f *fn) emitMixedRegisterCall(localIdx int, ft *wasm.CompType) {
 	if regallocCheckEnabled {
 		f.checkCallClobber()
 	}
-	site := f.a.CallRel32()
-	f.relocs = append(f.relocs, f.newCallReloc(site, localIdx, true))
+	var returnOffset uint32
+	if indirect == regNone {
+		site := f.a.CallRel32()
+		f.relocs = append(f.relocs, f.newCallReloc(site, localIdx, true))
+		returnOffset = uint32(site + 4)
+	} else {
+		if callTargetSpilled {
+			f.a.CallMem(RBX, -int32(offSpillRegion))
+		} else {
+			f.a.CallReg(callTarget)
+		}
+		if callTarget != regNone && callTarget != indirect {
+			f.pinned = f.pinned.remove(callTarget)
+			f.release(callTarget)
+		}
+		returnOffset = uint32(len(f.a.B))
+	}
 
 	// Capture integer results out of RAX/RDX before the reload below reuses them as
 	// scratch. A float result stays in XMM0 (never a pin target, so reload-safe).
@@ -3077,6 +3103,7 @@ func (f *fn) emitMixedRegisterCall(localIdx int, ft *wasm.CompType) {
 			f.setStackGCRoot(value, gcFrameRefType(f.m, typ))
 		}
 	}
+	return returnOffset
 }
 
 // callRef invokes the descriptor-pointer funcref on top of the operand stack.
@@ -3176,7 +3203,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 	f.pinned = f.pinned.remove(ref)
 	f.release(ref)
 
-	targetRegABI := f.opt(optRegABI) && ((sigFitsRegABI(ft) && sigIsIntOnly(ft)) || (f.stagedTailDescriptors && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft, f.m))))
+	targetRegABI := f.opt(optRegABI) && ((sigFitsRegABI(ft) && (sigIsIntOnly(ft) || len(ft.Results) <= 1)) || (f.stagedTailDescriptors && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft, f.m))))
 	if targetRegABI {
 		// A tagged descriptor points at a same-instance internal entry. Untagged
 		// descriptors name wrapper entries and retain their real home linMem.
@@ -3199,7 +3226,12 @@ func (f *fn) callRef(r *wasm.Reader) error {
 		f.a.Cmp64(home, RBX)
 		wrapperForeign := f.a.JccPlaceholder(condNE)
 		f.pinned = f.pinned.remove(home).remove(targetContext)
-		returnOffset := f.emitRegisterCallVia(ft, -1, -1, code)
+		var returnOffset uint32
+		if sigIsIntOnly(ft) {
+			returnOffset = f.emitRegisterCallVia(ft, -1, -1, code)
+		} else {
+			returnOffset = f.emitMixedRegisterCallVia(ft, -1, code)
+		}
 		if recordRoots {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
 		}
@@ -3891,13 +3923,18 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 	// fork; the OOB/null/type checks above are still required and remain on the hot
 	// path. A monomorphic table (single target) collapses to a direct call.
 	directRegisterCall := sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft, f.m))
-	descriptorRegisterCall := f.opt(optRegABI) && ((sigFitsRegABI(ft) && sigIsIntOnly(ft)) || (f.stagedTailDescriptors && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft, f.m))))
+	descriptorRegisterCall := f.opt(optRegABI) && ((sigFitsRegABI(ft) && (sigIsIntOnly(ft) || len(ft.Results) <= 1)) || (f.stagedTailDescriptors && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft, f.m))))
 	if immutableTable && f.opt(optRegABI) && tableHint.monomorphicTarget >= 0 && directRegisterCall {
 		f.pinned = f.pinned.remove(idxReg)
 		f.release(idxReg)
 		f.release(code)
 		f.stats.peep("monomorphic-call-indirect")
-		returnOffset := f.emitRegisterCallVia(ft, -1, tableHint.monomorphicTarget, regNone)
+		var returnOffset uint32
+		if sigIsIntOnly(ft) {
+			returnOffset = f.emitRegisterCallVia(ft, -1, tableHint.monomorphicTarget, regNone)
+		} else {
+			returnOffset = f.emitMixedRegisterCallVia(ft, tableHint.monomorphicTarget, regNone)
+		}
 		if recordRoots {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
 		}
@@ -3937,7 +3974,12 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		wrapperForeign := f.a.JccPlaceholder(condNE)
 		f.release(kind)
 		f.pinned = f.pinned.remove(home).remove(idxReg)
-		returnOffset := f.emitRegisterCallVia(ft, -1, -1, code)
+		var returnOffset uint32
+		if sigIsIntOnly(ft) {
+			returnOffset = f.emitRegisterCallVia(ft, -1, -1, code)
+		} else {
+			returnOffset = f.emitMixedRegisterCallVia(ft, -1, code)
+		}
 		if recordRoots {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
 		}

@@ -1380,6 +1380,8 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				localInternalRegABI := regABIEnabled && funcSigIntRegABI(c.Funcs[li])
 				if goruntime.GOARCH == "arm64" {
 					localInternalRegABI = localRegABI || (regABIEnabled && isV6GC && c.tableCount() == 0 && funcSigV6RefRegABI(c.Funcs[li]))
+				} else if goruntime.GOARCH == "amd64" {
+					localInternalRegABI = localInternalRegABI || (regABIEnabled && funcSigAMD64ScalarRegABI(c.Funcs[li]))
 				}
 				if !localFuncrefsMayEscape && internal != c.Entry[li] && (localInternalRegABI || stagedTailRegABI) {
 					code = uint64(base) + uint64(internal)
@@ -2895,6 +2897,34 @@ func funcSigReferenceResultRegABI(sig FuncSig) bool {
 		}
 	}
 	return gp <= 7 && fp <= 8
+}
+
+func funcSigAMD64ScalarRegABI(sig FuncSig) bool {
+	if len(sig.Results) > 1 {
+		return false
+	}
+	gp, fp := 0, 0
+	for _, t := range sig.Params {
+		switch t {
+		case ValI32, ValI64:
+			gp++
+		case ValF32, ValF64:
+			fp++
+		default:
+			return false
+		}
+	}
+	if gp > 5 || fp > 8 {
+		return false
+	}
+	for _, t := range sig.Results {
+		switch t {
+		case ValI32, ValI64, ValF32, ValF64:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func funcSigIntRegABI(sig FuncSig) bool {

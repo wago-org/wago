@@ -1553,7 +1553,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 		return errRailIRFallback // imports fall back to Level 1
 	}
 	ft, ok := b.m.LocalFuncType(localIdx)
-	if !ok || !sigFitsRegABI(ft) || len(ft.Results) > 1 {
+	if !ok || (!sigFitsRegABI(ft) && !sigFitsRailIRWrapperABI(ft)) || len(ft.Results) > 1 {
 		return errRailIRFallback
 	}
 	// Zero-copy ValueID inlining for small acyclic local callees.
@@ -1752,7 +1752,7 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 		return errRailIRFallback
 	}
 	ft, ok := b.m.TypeFunc(typeIdx)
-	if !ok || !sigFitsRegABI(ft) || !sigIsIntOnly(ft) || len(ft.Results) > 1 {
+	if !ok || !sigFitsRegABI(ft) || len(ft.Results) > 1 {
 		return errRailIRFallback
 	}
 	if _, ok := b.m.StructuralTypeKeyChecked(typeIdx); !ok {
@@ -1778,7 +1778,7 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 	resT := mtNone
 	if len(ft.Results) == 1 {
 		resT = mtOf(ft.Results[0])
-		if resT != mtI32 && resT != mtI64 {
+		if resT != mtI32 && resT != mtI64 && resT != mtF32 && resT != mtF64 {
 			return errRailIRFallback
 		}
 	}

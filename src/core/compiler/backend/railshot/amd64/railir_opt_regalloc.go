@@ -3447,8 +3447,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 							argGP = argGP.add(intArgRegs[0])
 						}
 					}
-					cgp = calleeClobbers[nd.imm32].gp | argGP
-					cfp = calleeClobbers[nd.imm32].fp | argFP
+					if nGP <= len(intArgRegs) && nFP <= len(fpArgRegs) {
+						cgp = calleeClobbers[nd.imm32].gp | argGP
+						cfp = calleeClobbers[nd.imm32].fp | argFP
+					}
 				}
 				if calleeSavedABI {
 					cgp &^= calleeSavedGP

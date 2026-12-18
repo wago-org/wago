@@ -120,11 +120,13 @@ type irParMove struct {
 type irEmitter struct {
 	f             *fn
 	ir            *irFunc
-	spillBase        int32
-	callSaveBase     int32
-	frameSize        int32
-	wrapperABI       bool
-	wrapperResPtrOff int32
+	spillBase         int32
+	callSaveBase      int32
+	frameSize         int32
+	wrapperABI        bool
+	wrapperResPtrOff  int32
+	indirectTargetOff int32
+	wrapperCallBufOff int32
 	modGlobals    []moduleGlobalPin
 	branchPatches []irBranchPatch
 	tablePatches  []irTablePatch
@@ -2900,6 +2902,58 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 	}
 	e.emitCallerSave(saveGP, saveFP)
 
+	calleeFT, _ := e.f.m.LocalFuncType(int(nd.imm32))
+	if calleeFT != nil && !sigFitsRegABI(calleeFT) {
+		a := e.f.a
+		for i := uint16(0); i < nd.arg1; i++ {
+			argV := e.ir.extraArgs[nd.arg0+i]
+			aNd := &e.ir.nodes[argV]
+			off := e.wrapperCallBufOff + int32(8*i)
+			if aNd.typ.isFloat() {
+				r := e.loadFP(argV, 0)
+				a.FStoreDisp(RSP, off, r, true)
+			} else {
+				r := e.loadGP(argV, RAX)
+				a.StoreRsp64(off, r)
+			}
+		}
+		e.raxVal = railIRNoVal
+		e.rdxVal = railIRNoVal
+		e.xmm0Val = railIRNoVal
+		e.xmm1Val = railIRNoVal
+		e.f.storeModuleGlobals(RDX)
+		a.LeaDisp(RDI, RSP, e.wrapperCallBufOff)
+		a.MovReg64(RSI, RBX)
+		a.MovReg64(RCX, RDI)
+		callOff := a.CallRel32()
+		e.f.relocs = append(e.f.relocs, callReloc{
+			at:       uint32(callOff),
+			target:   nd.imm32,
+			internal: false,
+		})
+		if e.f.memSizeReg != regNone {
+			e.f.loadMemoryCache()
+		}
+		e.f.deriveModuleGlobals()
+		if nd.typ != mtNone && !nd.dead {
+			if nd.typ.isFloat() {
+				d := e.destFP(nd, 0)
+				a.FLoadDisp(d, RSP, e.wrapperCallBufOff, nd.typ == mtF64)
+				e.commitFP(nd, d)
+			} else {
+				d := e.destGP(nd, RAX)
+				if nd.typ == mtI64 {
+					a.LoadRsp64(d, e.wrapperCallBufOff)
+				} else {
+					a.LoadRsp32(d, e.wrapperCallBufOff)
+				}
+				e.commitGP(nd, d)
+			}
+		}
+		e.emitCallerRestore(saveGP, saveFP)
+		return
+	}
+
 	var gpMovesBuf [8]irParMove
 	var fpMovesBuf [8]irParMove
 	gpMoves := gpMovesBuf[:0]
@@ -3015,40 +3069,56 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 		e.f.trapIf(condNE, trapTailUnsupported)
 	}
 
-	// 7. Stash entry code pointer in XMM0 across integer argument staging
-	// (lowerCallIndirect restricts to sigIsIntOnly, so fpMoves is empty).
+	// 7. Stash entry code pointer in frame slot across int+FP argument staging.
 	if !skipSig || !skipHome {
 		a.Load64(RDX, RAX, 8)
 	}
-	a.MovGprToXmm(0, RDX, true)
+	a.StoreRsp64(e.indirectTargetOff, RDX)
 
-	// 8. Stage integer call arguments into intArgRegs (RSI is not an arg reg).
+	// 8. Stage FP and integer call arguments into fpArgRegs/intArgRegs (RSI is not an arg reg).
 	var gpMovesBuf [8]irParMove
+	var fpMovesBuf [8]irParMove
 	gpMoves := gpMovesBuf[:0]
-	gpIdx := 0
+	fpMoves := fpMovesBuf[:0]
+	gpIdx, fpIdx := 0, 0
 	for i := uint16(0); i < nArgs; i++ {
 		argV := e.ir.extraArgs[nd.arg0+i]
 		aNd := &e.ir.nodes[argV]
 		src := e.valLoc(argV)
-		dst := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: aNd.typ}
-		gpMoves = append(gpMoves, irParMove{dst: dst, src: src})
-		gpIdx++
+		if aNd.typ.isFloat() {
+			dst := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: aNd.typ}
+			fpMoves = append(fpMoves, irParMove{dst: dst, src: src})
+			fpIdx++
+		} else {
+			dst := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: aNd.typ}
+			gpMoves = append(gpMoves, irParMove{dst: dst, src: src})
+			gpIdx++
+		}
 	}
+	e.emitParallelMoves(fpMoves, true, 0)
 	e.emitParallelMoves(gpMoves, false, RAX)
 
-	a.MovXmmToGpr(RSI, 0, true)
+	a.LoadRsp64(RSI, e.indirectTargetOff)
 	a.CallReg(RSI)
 
 	if nd.typ != mtNone && !nd.dead {
-		d := e.destGP(nd, RAX)
-		if d != RAX {
-			if nd.typ == mtI64 {
-				a.MovReg64(d, RAX)
-			} else {
-				a.MovRegReg32(d, RAX)
+		if nd.typ.isFloat() {
+			d := e.destFP(nd, 0)
+			if d != 0 {
+				a.FMov(d, 0, nd.typ == mtF64)
 			}
+			e.commitFP(nd, d)
+		} else {
+			d := e.destGP(nd, RAX)
+			if d != RAX {
+				if nd.typ == mtI64 {
+					a.MovReg64(d, RAX)
+				} else {
+					a.MovRegReg32(d, RAX)
+				}
+			}
+			e.commitGP(nd, d)
 		}
-		e.commitGP(nd, d)
 	}
 	e.emitCallerRestore(saveGP, saveFP)
 }
@@ -3276,6 +3346,34 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	if e.wrapperABI {
 		e.wrapperResPtrOff = int32(rawFrame)
 		rawFrame += 8
+	}
+	hasIndirectCall := false
+	maxWrapperCallArgs := 0
+	if ir.hasAnyCall {
+		for i := range ir.nodes {
+			nd := &ir.nodes[i]
+			if nd.dead {
+				continue
+			}
+			if nd.op == irCallIndirect {
+				hasIndirectCall = true
+			} else if nd.op == irCall {
+				if cft, ok := f.m.LocalFuncType(int(nd.imm32)); ok && !sigFitsRegABI(cft) {
+					need := max(int(nd.arg1), 1)
+					if need > maxWrapperCallArgs {
+						maxWrapperCallArgs = need
+					}
+				}
+			}
+		}
+	}
+	if hasIndirectCall {
+		e.indirectTargetOff = int32(rawFrame)
+		rawFrame += 8
+	}
+	if maxWrapperCallArgs > 0 {
+		e.wrapperCallBufOff = int32(rawFrame)
+		rawFrame += 8 * maxWrapperCallArgs
 	}
 	// At internal entry RSP % 16 == 8 (return address pushed by CALL).
 	// Keep RSP % 16 == 0 at all call sites by making frameSize == 8 mod 16 when non-zero or making calls!
