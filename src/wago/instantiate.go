@@ -2914,7 +2914,7 @@ func funcSigAMD64ScalarRegABI(sig FuncSig) bool {
 			return false
 		}
 	}
-	if gp > 5 || fp > 8 {
+	if gp > 8 || fp > 8 {
 		return false
 	}
 	for _, t := range sig.Results {

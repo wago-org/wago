@@ -193,6 +193,7 @@ func (e *irEmitter) emitStoreAltFP(ah irAltHome, src Reg, is64 bool) {
 	a := e.f.a
 	switch ah.kind {
 	case irAltHi32:
+		e.rdxVal = railIRNoVal
 		if src != RDX {
 			a.MovRegReg32(RDX, src)
 		}
@@ -804,7 +805,8 @@ func (e *irEmitter) computeUsesAndFusions() {
 						}
 					}
 					if cndIdx >= 0 {
-						clobbersArg := func(m *irNode, av uint16) bool {
+						var clobbersArg func(m *irNode, av uint16) bool
+						clobbersArg = func(m *irNode, av uint16) bool {
 							if av == railIRNoVal || e.ir.nodes[av].op.isConst() {
 								return false
 							}
@@ -814,6 +816,9 @@ func (e *irEmitter) computeUsesAndFusions() {
 							}
 							if !m.op.hasResult() {
 								return false
+							}
+							if an.remat {
+								return an.arg0 != railIRNoVal && clobbersArg(m, an.arg0)
 							}
 							if an.physReg != regNone {
 								return m.physReg == an.physReg && m.typ.isFloat() == an.typ.isFloat()
@@ -2716,19 +2721,23 @@ func (e *irEmitter) emitMemAddr(addrVal uint16, offset uint32, size int) (base R
 	if !e.f.guardMode {
 		if aNd.op == irConstI32 {
 			ea := uint64(uint32(aNd.imm64)) + uint64(offset)
+			e.raxVal = railIRNoVal
 			a.MovImm64(RAX, ea)
 		} else {
 			rA := e.loadGP(addrVal, RAX)
+			e.raxVal = railIRNoVal
 			a.MovRegReg32(RAX, rA)
 			if offset != 0 {
 				if offset <= 0x7FFF_FFFF {
 					a.AluRI(0, RAX, int32(offset), true)
 				} else {
+					e.rdxVal = railIRNoVal
 					a.MovImm64(RDX, uint64(offset))
 					a.Add64(RAX, RDX)
 				}
 			}
 		}
+		e.rdxVal = railIRNoVal
 		a.LeaDisp(RDX, RAX, int32(size))
 		if e.f.memSizeReg != regNone {
 			a.Cmp64(RDX, e.f.memSizeReg)
@@ -2746,6 +2755,7 @@ func (e *irEmitter) emitMemAddr(addrVal uint16, offset uint32, size int) (base R
 		if ea <= 0x7FFF_FFFF {
 			return RBX, regNone, int32(ea), false
 		}
+		e.raxVal = railIRNoVal
 		a.MovImm64(RAX, ea)
 		return RBX, RAX, 0, true
 	}
@@ -2755,6 +2765,8 @@ func (e *irEmitter) emitMemAddr(addrVal uint16, offset uint32, size int) (base R
 	if offset <= 0x7FFF_FFFF {
 		return RBX, rA, int32(offset), true
 	}
+	e.raxVal = railIRNoVal
+	e.rdxVal = railIRNoVal
 	a.MovRegReg32(RAX, rA)
 	a.MovImm64(RDX, uint64(offset))
 	a.Add64(RAX, RDX)
@@ -2805,6 +2817,7 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 		} else if !signed && size == 8 {
 			a.Load64(d, base, disp)
 		} else {
+			e.rdxVal = railIRNoVal
 			a.XorSelf32(RDX)
 			a.LoadIdx(d, base, RDX, disp, size, signed, wide)
 		}
@@ -2851,9 +2864,18 @@ func (e *irEmitter) emitStore(nd *irNode) {
 	} else if size == 8 {
 		a.Store64(base, disp, v)
 	} else {
-		// !hasIdx guarantees base == RBX, so RAX is free and never aliases v.
-		a.XorSelf32(RAX)
-		a.StoreIdx(base, RAX, v, disp, size)
+		var zeroReg Reg
+		if base != RAX && v != RAX {
+			zeroReg = RAX
+			e.raxVal = railIRNoVal
+		} else if base != RDX && v != RDX {
+			zeroReg = RDX
+			e.rdxVal = railIRNoVal
+		} else {
+			zeroReg = RCX
+		}
+		a.XorSelf32(zeroReg)
+		a.StoreIdx(base, zeroReg, v, disp, size)
 	}
 }
 
@@ -3971,11 +3993,14 @@ func tryCompileRailIR(
 		}
 	}
 	ir.forwardLocalGlobals()
-	if ir.ifConvertDiamonds() {
-		idomValid = false
-	}
 	if ir.mergeSinglePredBlocks() {
 		idomValid = false
+	}
+	if ir.ifConvertDiamonds() {
+		idomValid = false
+		if ir.mergeSinglePredBlocks() {
+			idomValid = false
+		}
 	}
 	if ir.sinkBitmaskSelectChains() {
 		idomValid = false
@@ -4041,6 +4066,10 @@ func tryCompileRailIR(
 					}
 				case irI32Rotl, irI32Rotr, irI64Rotl, irI64Rotr:
 					if nd.arg1 == railIRNoVal || !ir.nodes[nd.arg1].op.isConst() {
+						needsRCX = true
+					}
+				case irStore:
+					if nd.sub&(irMemConstBaseFlag|irMemHostBaseFlag) != 0 {
 						needsRCX = true
 					}
 				case irI32DivS, irI32DivU, irI32RemS, irI32RemU,

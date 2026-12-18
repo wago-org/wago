@@ -37,7 +37,12 @@ func computePrivateGlobalOwners(m *wasm.Module, nGlobals int, allHints []funcHin
 			owner[g] = -2
 			continue
 		}
-		switch mtOf(wasm.GlobalValueType(gt)) {
+		vt := wasm.GlobalValueType(gt)
+		if vt.Kind() == wasm.ValRef {
+			owner[g] = -2
+			continue
+		}
+		switch mtOf(vt) {
 		case mtI32, mtI64, mtF32, mtF64:
 		default:
 			owner[g] = -2
@@ -226,6 +231,10 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			continue
 		}
 
+		baseNodes := len(f.nodes)
+		basePhis := len(f.phis)
+		basePhiInputs := len(f.phiInputs)
+		var addedPhiBlks []uint16
 		// Record last definition per block and construct minimal SSA Phis lazily.
 		for i := range lastDef {
 			lastDef[i] = railIRNoVal
@@ -284,6 +293,7 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			for i, p := range rp {
 				v := readAtEnd(p)
 				if v == railIRNoVal {
+					f.nodes[phiNodeID].dead = true
 					return railIRNoVal
 				}
 				inputs[i] = irPhiInput{pred: p, val: v}
@@ -307,6 +317,7 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			f.phis[phiIdx].inCount = uint16(len(inputs))
 			f.phis[phiIdx].inCap = uint16(len(inputs))
 			f.blocks[bid].phis = append(f.blocks[bid].phis, phiNodeID)
+			addedPhiBlks = append(addedPhiBlks, bid)
 			return phiNodeID
 		}
 
@@ -338,6 +349,15 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			}
 		}
 		if !okG {
+			for i := len(addedPhiBlks) - 1; i >= 0; i-- {
+				pb := &f.blocks[addedPhiBlks[i]]
+				if len(pb.phis) > 0 {
+					pb.phis = pb.phis[:len(pb.phis)-1]
+				}
+			}
+			f.nodes = f.nodes[:baseNodes]
+			f.phis = f.phis[:basePhis]
+			f.phiInputs = f.phiInputs[:basePhiInputs]
 			continue
 		}
 		for _, bid := range f.rpo {

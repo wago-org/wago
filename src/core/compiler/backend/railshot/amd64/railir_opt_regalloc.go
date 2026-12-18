@@ -527,18 +527,18 @@ func (f *irFunc) foldDominatedBranches() bool {
 			}
 		}
 		tr := bodyWantTrue != neg
-		var guardedIV uint16 = railIRNoVal
+		var guardedIV, guardedBound uint16 = railIRNoVal, railIRNoVal
 		if tr {
 			if cnd.op == irI32LtS {
-				guardedIV = cnd.arg0
+				guardedIV, guardedBound = cnd.arg0, cnd.arg1
 			} else if cnd.op == irI32GtS {
-				guardedIV = cnd.arg1
+				guardedIV, guardedBound = cnd.arg1, cnd.arg0
 			}
 		} else {
 			if cnd.op == irI32GeS {
-				guardedIV = cnd.arg0
+				guardedIV, guardedBound = cnd.arg0, cnd.arg1
 			} else if cnd.op == irI32LeS {
-				guardedIV = cnd.arg1
+				guardedIV, guardedBound = cnd.arg1, cnd.arg0
 			}
 		}
 		if guardedIV == railIRNoVal || int(guardedIV) >= nNodes {
@@ -571,13 +571,103 @@ func (f *irFunc) foldDominatedBranches() bool {
 		if sn.op != irI32Add {
 			continue
 		}
-		isStepOne := false
-		if sn.arg0 == guardedIV && f.nodes[sn.arg1].op == irConstI32 && int32(f.nodes[sn.arg1].imm64) == 1 {
-			isStepOne = true
-		} else if sn.arg1 == guardedIV && f.nodes[sn.arg0].op == irConstI32 && int32(f.nodes[sn.arg0].imm64) == 1 {
-			isStepOne = true
+		var stepBase uint16 = railIRNoVal
+		var stepK int32
+		if sn.arg0 != railIRNoVal && sn.arg1 != railIRNoVal {
+			if f.nodes[sn.arg1].op == irConstI32 {
+				stepBase, stepK = sn.arg0, int32(f.nodes[sn.arg1].imm64)
+			} else if f.nodes[sn.arg0].op == irConstI32 {
+				stepBase, stepK = sn.arg1, int32(f.nodes[sn.arg0].imm64)
+			}
 		}
-		if isStepOne {
+		if stepBase == railIRNoVal || stepK <= 0 {
+			continue
+		}
+		isNonNegStep := false
+		if stepBase == guardedIV {
+			if stepK == 1 {
+				isNonNegStep = true
+			} else if guardedBound != railIRNoVal && int(guardedBound) < nNodes && f.nodes[guardedBound].op == irConstI32 {
+				bVal := int64(int32(f.nodes[guardedBound].imm64))
+				if bVal+int64(stepK)-1 <= 0x7fffffff {
+					isNonNegStep = true
+				}
+			}
+		} else if stepK == 1 {
+			isAddOneOf := func(v, base uint16) bool {
+				if v == railIRNoVal || int(v) >= nNodes {
+					return false
+				}
+				vn := &f.nodes[v]
+				if vn.dead || vn.op != irI32Add || vn.arg0 == railIRNoVal || vn.arg1 == railIRNoVal {
+					return false
+				}
+				return (vn.arg0 == base && f.nodes[vn.arg1].op == irConstI32 && int32(f.nodes[vn.arg1].imm64) == 1) ||
+					(vn.arg1 == base && f.nodes[vn.arg0].op == irConstI32 && int32(f.nodes[vn.arg0].imm64) == 1)
+			}
+			domProvesLtS := func(fromBlk, v uint16) bool {
+				cur := fromBlk
+				for steps := 0; steps < 8 && cur != bid && rpoIdx[cur] > rpoIdx[bid]; steps++ {
+					pr := idom[cur]
+					if pr < 0 {
+						return false
+					}
+					pBlk := f.rpo[pr]
+					pb := &f.blocks[pBlk]
+					if pb.term == irTermBranch && pb.termCond != railIRNoVal && pb.succ0 != pb.succ1 &&
+						len(f.blocks[cur].preds) == 1 && f.blocks[cur].preds[0] == pBlk {
+						wantT := cur == pb.succ0
+						cn := &f.nodes[pb.termCond]
+						ng := false
+						if cn.op == irI32Eqz && cn.arg0 != railIRNoVal {
+							inn := &f.nodes[cn.arg0]
+							if inn.op.isCompare() && !inn.typ.isFloat() {
+								cn = inn
+								ng = true
+							}
+						}
+						t := wantT != ng
+						if (t && ((cn.op == irI32LtS && cn.arg0 == v) || (cn.op == irI32GtS && cn.arg1 == v))) ||
+							(!t && ((cn.op == irI32GeS && cn.arg0 == v) || (cn.op == irI32LeS && cn.arg1 == v))) {
+							return true
+						}
+					}
+					cur = pBlk
+				}
+				return false
+			}
+			var checkMergeVal func(v, predBlk uint16, depth int) bool
+			checkMergeVal = func(v, predBlk uint16, depth int) bool {
+				if v == guardedIV {
+					return true
+				}
+				if isAddOneOf(v, guardedIV) && domProvesLtS(predBlk, v) {
+					return true
+				}
+				if depth >= 3 || v == railIRNoVal || int(v) >= nNodes {
+					return false
+				}
+				vn := &f.nodes[v]
+				if vn.dead || vn.op != irPhi || vn.block == bid || rpoIdx[vn.block] <= rpoIdx[bid] {
+					return false
+				}
+				vpd := &f.phis[vn.arg0]
+				if vpd.inCount == 0 {
+					return false
+				}
+				for k := uint16(0); k < vpd.inCount; k++ {
+					inp := f.phiInputs[vpd.inStart+uint32(k)]
+					if !checkMergeVal(inp.val, inp.pred, depth+1) {
+						return false
+					}
+				}
+				return true
+			}
+			if checkMergeVal(stepBase, latchBlk, 0) {
+				isNonNegStep = true
+			}
+		}
+		if isNonNegStep {
 			nonNegI32[guardedIV] = true
 		}
 	}
@@ -978,6 +1068,14 @@ func (f *irFunc) foldDominatedBranches() bool {
 			if (query.op == irI32GeS || query.op == irI32LtS) &&
 				query.b != railIRNoVal && f.nodes[query.b].op == irConstI32 && int32(f.nodes[query.b].imm64) == 0 {
 				if base, ok := matchAddOne32(query.a); ok && base == known.a {
+					if query.op == irI32GeS {
+						return 1
+					}
+					return -1
+				}
+			}
+			if qBase, okB := matchSubOne32(query.b); okB && qBase == known.a && (query.op == irI32GeS || query.op == irI32LtS) {
+				if base, ok := matchSubOne32(query.a); ok && base == known.b {
 					if query.op == irI32GeS {
 						return 1
 					}
@@ -5445,9 +5543,15 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
 			case irLoad:
 				noteValReg(nd.arg0, 0)
+				if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal {
+					noteValReg(nd.arg2, 0)
+				}
 			case irStore:
 				noteValReg(nd.arg0, 0)
 				noteValReg(nd.arg1, 0)
+				if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal {
+					noteValReg(nd.arg2, 0)
+				}
 			default:
 				noteValReg(nd.arg0, 0)
 				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap {
@@ -5840,9 +5944,15 @@ func (f *irFunc) promoteSpilledLoopValues(
 						case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
 						case irLoad:
 							noteCand(nd.arg0)
+							if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal {
+								noteCand(nd.arg2)
+							}
 						case irStore:
 							noteCand(nd.arg0)
 							noteCand(nd.arg1)
+							if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal {
+								noteCand(nd.arg2)
+							}
 						case irI32DivS, irI32DivU, irI32RemS, irI32RemU, irI64DivS, irI64DivU, irI64RemS, irI64RemU:
 							noteCand(nd.arg0)
 							if nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() {
@@ -6031,9 +6141,15 @@ func (f *irFunc) promoteSpilledLoopValues(
 								case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
 								case irLoad:
 									nd.arg0 = subVal(nd.arg0)
+									if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal {
+										nd.arg2 = subVal(nd.arg2)
+									}
 								case irStore:
 									nd.arg0 = subVal(nd.arg0)
 									nd.arg1 = subVal(nd.arg1)
+									if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal {
+										nd.arg2 = subVal(nd.arg2)
+									}
 								case irI32DivS, irI32DivU, irI32RemS, irI32RemU, irI64DivS, irI64DivU, irI64RemS, irI64RemU:
 									nd.arg0 = subVal(nd.arg0)
 									if nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() {

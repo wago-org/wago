@@ -135,6 +135,12 @@ static void wago_guard_signal(int sig, siginfo_t *info, void *opaque) {
 		}
 	}
 	const struct sigaction *previous = sig == SIGBUS ? &wago_previous_bus : &wago_previous_segv;
+	if (previous->sa_flags & SA_RESETHAND) {
+		struct sigaction dfl;
+		memset(&dfl, 0, sizeof(dfl));
+		dfl.sa_handler = SIG_DFL;
+		sigaction(sig, &dfl, NULL);
+	}
 	if (previous->sa_flags & SA_SIGINFO) {
 		if (previous->sa_sigaction != NULL) {
 			previous->sa_sigaction(sig, info, opaque);
@@ -142,8 +148,12 @@ static void wago_guard_signal(int sig, siginfo_t *info, void *opaque) {
 	} else if ((uintptr_t)previous->sa_handler > 1) {
 		previous->sa_handler(sig);
 	} else {
-		// Previous disposition was SIG_DFL or SIG_IGN: restore and re-raise.
+		// Previous disposition was SIG_DFL or SIG_IGN: restore, unblock, and re-raise.
 		sigaction(sig, previous, NULL);
+		sigset_t unblock;
+		sigemptyset(&unblock);
+		sigaddset(&unblock, sig);
+		sigprocmask(SIG_UNBLOCK, &unblock, NULL);
 		raise(sig);
 	}
 }
@@ -151,7 +161,7 @@ static void wago_guard_signal(int sig, siginfo_t *info, void *opaque) {
 static int wago_install_guard(void *regions, void *regions_overflow, void *gc_regions, void *gc_regions_overflow) {
 	wago_guard_action.sa_sigaction = wago_guard_signal;
 	wago_guard_action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
-	sigfillset(&wago_guard_action.sa_mask);
+	sigemptyset(&wago_guard_action.sa_mask);
 	if (sigaction(SIGSEGV, NULL, &wago_previous_segv) ||
 	    sigaction(SIGBUS, NULL, &wago_previous_bus)) {
 		return errno;

@@ -477,6 +477,7 @@ func (f *irFunc) foldKnownBoundOffsets() {
 			return 0, false
 		}
 		var maxU uint64
+		signedGuard := false
 		switch op {
 		case irI32LtU:
 			if c == 0 {
@@ -490,29 +491,39 @@ func (f *irFunc) foldKnownBoundOffsets() {
 				return 0, false
 			}
 			maxU = uint64(uint32(int32(c) - 1))
+			signedGuard = true
 		case irI32LeS:
 			if int32(c) < 0 {
 				return 0, false
 			}
 			maxU = uint64(c)
+			signedGuard = true
 		case irI32Ne:
 			if uint64(c) <= preVal || (uint64(c)-preVal)%step != 0 {
 				return 0, false
 			}
 			if v == backVal {
-				maxU = uint64(c) - step
-			} else {
-				maxU = uint64(c)
+				return uint64(c) - step, true
 			}
+			return uint64(c), true
 		default:
 			return 0, false
 		}
-		if preVal > maxU || maxU+step > 0xFFFFFFFF {
+		limit := uint64(0xFFFFFFFF)
+		if signedGuard {
+			limit = 0x7FFFFFFF
+		}
+		if maxU+step > limit {
 			return 0, false
 		}
-		// If the guard checked `phi` (not `backVal`), `phi` is bounded by maxU on the guarded edge.
-		// If the guard checked `backVal` on the backedge to hdr, `phi` is <= maxU (since preVal <= maxU and every backedge has backVal <= maxU).
-		_ = v
+		if v == target {
+			// Guard tested `phi` (not `backVal`), so taking the backedge feeds
+			// `backVal = phi + step` (up to maxU + step) into the next iteration.
+			maxU += step
+		}
+		if preVal > maxU {
+			return 0, false
+		}
 		return maxU, true
 	}
 
@@ -1574,6 +1585,12 @@ func (f *irFunc) foldRangeCheckBranches() bool {
 				}
 			}
 
+			for bi := range f.blocks {
+				if f.blocks[bi].loopEndBlk == bID {
+					f.blocks[bi].loopEndBlk = aID
+				}
+			}
+
 			changed = true
 			break
 		}
@@ -1583,4 +1600,3 @@ func (f *irFunc) foldRangeCheckBranches() bool {
 	}
 	return changed
 }
-

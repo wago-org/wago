@@ -1969,7 +1969,12 @@ func computePrivateGlobalOwners(m *wasm.Module, nGlobals int, allHints []funcHin
 			owner[g] = -2
 			continue
 		}
-		switch mtOf(wasm.GlobalValueType(gt)) {
+		vt := wasm.GlobalValueType(gt)
+		if vt.Kind() == wasm.ValRef {
+			owner[g] = -2
+			continue
+		}
+		switch mtOf(vt) {
 		case mtI32, mtI64, mtF32, mtF64:
 		default:
 			owner[g] = -2

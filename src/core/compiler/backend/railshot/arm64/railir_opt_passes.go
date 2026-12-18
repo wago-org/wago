@@ -929,11 +929,19 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 			} else {
 				nd.sub |= irMemConstBaseFlag
 			}
-			// Reuse hbID on domBlk's own direct loads on base (off <= 4080) so domBlk
-			// does not emit a duplicate `add x16, x26, wBase, uxtw`.
+			// Reuse hbID on domBlk's own direct loads on base that appear after hbID
+			// and have an ARM64-encodable offset so domBlk avoids a duplicate address add.
+			seenHB := false
 			for _, dnid := range f.blocks[domBlk].nodes {
+				if dnid == hbID {
+					seenHB = true
+					continue
+				}
+				if !seenHB {
+					continue
+				}
 				dn := &f.nodes[dnid]
-				if !dn.dead && dn.op == irLoad && (dn.sub&irMemFlagMask) == 0 && dn.arg0 == base && dn.imm32 <= 4080 {
+				if !dn.dead && dn.op == irLoad && (dn.sub&irMemFlagMask) == 0 && dn.arg0 == base && irArm64OffEncodable(dn.sub, dn.imm32) {
 					dn.arg0 = hbID
 					dn.sub |= irMemHostBaseFlag
 				}
@@ -2763,6 +2771,10 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			continue
 		}
 
+		baseNodes := len(f.nodes)
+		basePhis := len(f.phis)
+		basePhiInputs := len(f.phiInputs)
+		var addedPhiBlks []uint16
 		// Record last definition per block and construct minimal SSA Phis lazily.
 		for i := range lastDef {
 			lastDef[i] = railIRNoVal
@@ -2821,6 +2833,7 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			for i, p := range rp {
 				v := readAtEnd(p)
 				if v == railIRNoVal {
+					f.nodes[phiNodeID].dead = true
 					return railIRNoVal
 				}
 				inputs[i] = irPhiInput{pred: p, val: v}
@@ -2844,6 +2857,7 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			f.phis[phiIdx].inCount = uint16(len(inputs))
 			f.phis[phiIdx].inCap = uint16(len(inputs))
 			f.blocks[bid].phis = append(f.blocks[bid].phis, phiNodeID)
+			addedPhiBlks = append(addedPhiBlks, bid)
 			return phiNodeID
 		}
 
@@ -2875,6 +2889,15 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			}
 		}
 		if !okG {
+			for i := len(addedPhiBlks) - 1; i >= 0; i-- {
+				pb := &f.blocks[addedPhiBlks[i]]
+				if len(pb.phis) > 0 {
+					pb.phis = pb.phis[:len(pb.phis)-1]
+				}
+			}
+			f.nodes = f.nodes[:baseNodes]
+			f.phis = f.phis[:basePhis]
+			f.phiInputs = f.phiInputs[:basePhiInputs]
 			continue
 		}
 		for _, bid := range f.rpo {
