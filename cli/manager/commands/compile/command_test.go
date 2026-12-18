@@ -111,33 +111,59 @@ func TestCommandAcceptsRunParallelForms(t *testing.T) {
 func TestCommandAcceptsAPEFlags(t *testing.T) {
 	environment := &testEnvironment{}
 	Command(environment).Dispatch("wago compile", []string{
-		"--ape", "--ape-targets", "linux/amd64,darwin/arm64,windows/amd64",
-		"--ape-compress", "none", "-o", "app.com", "app.wasm",
+		"--ape", "--target", "linux/amd64,darwin/arm64,windows/amd64",
+		"--compress", "none", "-o", "app.com", "app.wasm",
 	})
 	if !environment.options.APE {
 		t.Fatal("expected APE=true")
 	}
-	if environment.options.APETargets != "linux/amd64,darwin/arm64,windows/amd64" {
-		t.Fatalf("APETargets = %q", environment.options.APETargets)
+	if environment.options.Target != "linux/amd64,darwin/arm64,windows/amd64" {
+		t.Fatalf("Target = %q", environment.options.Target)
 	}
-	if environment.options.APECompression != "none" {
-		t.Fatalf("APECompression = %q", environment.options.APECompression)
+	if environment.options.Compression != "none" {
+		t.Fatalf("Compression = %q", environment.options.Compression)
 	}
 	if environment.options.Output != "app.com" {
 		t.Fatalf("Output = %q", environment.options.Output)
 	}
 }
 
-func TestCommandAcceptsTargetAPE(t *testing.T) {
+func TestCommandAcceptsTargetAPEAndUnifiedOSArch(t *testing.T) {
 	environment := &testEnvironment{}
-	Command(environment).Dispatch("wago compile", []string{"--target", "ape", "--ape-os", "windows,linux,darwin,bios", "--ape-arch", "amd64,arm64", "app.wasm"})
+	Command(environment).Dispatch("wago compile", []string{"--target", "ape", "--os", "win,linux,mac,bios", "--arch", "x64,aarch64", "app.wasm"})
 	if environment.options.Target != "ape" {
 		t.Fatalf("Target = %q, want ape", environment.options.Target)
 	}
-	if environment.options.APEOS != "windows,linux,darwin,bios" {
-		t.Fatalf("APEOS = %q", environment.options.APEOS)
+	if environment.options.OS != "win,linux,mac,bios" {
+		t.Fatalf("OS = %q", environment.options.OS)
 	}
-	if environment.options.APEArch != "amd64,arm64" {
-		t.Fatalf("APEArch = %q", environment.options.APEArch)
+	if environment.options.Arch != "x64,aarch64" {
+		t.Fatalf("Arch = %q", environment.options.Arch)
+	}
+}
+
+func TestCommandAcceptsMultiPlatformFolderOutput(t *testing.T) {
+	environment := &testEnvironment{}
+	Command(environment).Dispatch("wago compile", []string{
+		"--os", "windows,darwin,linux", "--arch", "amd64,arm64,riscv64", "-o", "./dist", "app.wasm",
+	})
+	if environment.options.APE {
+		t.Fatal("expected APE=false")
+	}
+	if environment.options.OS != "windows,darwin,linux" {
+		t.Fatalf("OS = %q", environment.options.OS)
+	}
+	if environment.options.Arch != "amd64,arm64,riscv64" {
+		t.Fatalf("Arch = %q", environment.options.Arch)
+	}
+	if environment.options.Output != "./dist" {
+		t.Fatalf("Output = %q", environment.options.Output)
+	}
+}
+
+func TestCommandHelpOmitsLongFooter(t *testing.T) {
+	cmd := Command(&testEnvironment{})
+	if cmd.Long != "" {
+		t.Fatalf("expected empty Long footer on compile command, got %q", cmd.Long)
 	}
 }

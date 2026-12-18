@@ -38,14 +38,20 @@ func (t Target) supportsCore3() bool {
 }
 
 func ParseTarget(value string) (Target, error) {
-	if value == "" {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
 		return Target{OS: runtime.GOOS, Arch: runtime.GOARCH}, nil
 	}
-	parts := strings.Split(value, "/")
+	parts := strings.Split(trimmed, "/")
 	if len(parts) != 2 {
 		return Target{}, fmt.Errorf("target must be os/arch (for example linux/amd64)")
 	}
-	target := Target{OS: parts[0], Arch: parts[1]}
+	osName, okOS := NormalizeOS(parts[0])
+	archName, okArch := NormalizeArch(parts[1])
+	if !okOS || !okArch || osName == "bios" {
+		return Target{}, fmt.Errorf("unsupported target %s; use darwin, linux, or windows with amd64 or arm64, or linux/riscv64", value)
+	}
+	target := Target{OS: osName, Arch: archName}
 	if (target.OS != "darwin" && target.OS != "linux" && target.OS != "windows") ||
 		(target.Arch != "amd64" && target.Arch != "arm64" && !(target.OS == "linux" && target.Arch == "riscv64")) {
 		return Target{}, fmt.Errorf("unsupported target %s; use darwin, linux, or windows with amd64 or arm64, or linux/riscv64", value)
@@ -69,6 +75,7 @@ type Request struct {
 	CPUFeatures            map[string]bool
 	TargetCPUFeatures      map[string]map[string]bool
 	Target                 Target
+	Targets                []Target
 	APE                    bool
 	APETargets             []Target
 	APEBIOS                bool
@@ -80,7 +87,9 @@ type Request struct {
 
 type Result struct {
 	Output     string
+	Outputs    []string
 	Target     Target
+	Targets    []Target
 	APETargets []Target
 	Plugins    int
 }
@@ -116,13 +125,24 @@ func Build(request Request) (Result, error) {
 	if request.APE {
 		return buildAPE(request, source)
 	}
-	// The generator validates under the selected profile and target build tags.
-	if request.Target.OS == "" {
-		request.Target, err = ParseTarget("")
-		if err != nil {
-			return Result{}, err
+	// Resolve target list; multi-target or cross-target builds use the shared
+	// cross-compilation engine while single native builds keep the fast direct path.
+	targets := request.Targets
+	if len(targets) == 0 {
+		if request.Target.OS == "" {
+			request.Target, err = ParseTarget("")
+			if err != nil {
+				return Result{}, err
+			}
 		}
+		targets = []Target{request.Target}
 	}
+	host := Target{OS: runtime.GOOS, Arch: runtime.GOARCH}
+	if len(targets) > 1 || targets[0] != host {
+		return buildMultiOrCross(request, source, targets)
+	}
+	request.Target = targets[0]
+	// The generator validates under the selected profile and target build tags.
 	if request.TinyGo {
 		if !request.Target.supportsTinyGo() {
 			return Result{}, fmt.Errorf("TinyGo standalone executables are not supported for target %s", request.Target)
@@ -138,10 +158,6 @@ func Build(request Request) (Result, error) {
 	}
 	if request.Core == 3 && !request.Target.supportsCore3() {
 		return Result{}, fmt.Errorf("WebAssembly Core 3 is not supported for target %s", request.Target)
-	}
-	host := Target{OS: runtime.GOOS, Arch: runtime.GOARCH}
-	if request.Target != host {
-		return Result{}, fmt.Errorf("standalone builds require the native target %s; got %s", host, request.Target)
 	}
 	if request.Output == "" {
 		request.Output = DefaultOutput(request.Input, request.Target)
@@ -236,7 +252,7 @@ func Build(request Request) (Result, error) {
 				return Result{}, err
 			}
 		}
-		return Result{Output: output, Target: request.Target, Plugins: len(inputs.Build.Selections)}, nil
+		return Result{Output: output, Outputs: []string{output}, Target: request.Target, Targets: []Target{request.Target}, Plugins: len(inputs.Build.Selections)}, nil
 	}
 	args := []string{"build", "-buildvcs=false", "-trimpath", runtimeTags}
 	if !request.KeepSymbols {
@@ -246,7 +262,7 @@ func Build(request Request) (Result, error) {
 	if err := runGo(buildDir, environment, request.Verbose, args...); err != nil {
 		return Result{}, err
 	}
-	return Result{Output: output, Target: request.Target, Plugins: len(inputs.Build.Selections)}, nil
+	return Result{Output: output, Outputs: []string{output}, Target: request.Target, Targets: []Target{request.Target}, Plugins: len(inputs.Build.Selections)}, nil
 }
 
 func linkStandaloneLauncher(buildDir, nativeRuntime, mainPath string, providerImports []string, selections []byte, request Request) ([]string, error) {
