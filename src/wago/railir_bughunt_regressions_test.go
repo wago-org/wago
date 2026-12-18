@@ -461,11 +461,10 @@ func TestRailIRScaledStoreAndUnalignedLoadHighPressure(t *testing.T) {
 		want += locals[l]
 	}
 
-	for _, bm := range []wago.BoundsCheckMode{wago.BoundsChecksSignalsBased, wago.BoundsChecksExplicit} {
-		cfg := wago.NewRuntimeConfig().WithBoundsChecks(bm)
+	for _, cfg := range []*wago.RuntimeConfig{nil, wago.NewRuntimeConfig().WithBoundsChecks(wago.BoundsChecksExplicit)} {
 		res := compileAndCallReg(t, mod, cfg, "main", wago.I32(64), wago.I32(16))
 		if got := uint32(res[0]); got != want {
-			t.Fatalf("boundsMode=%v: got %#x, want %#x", bm, got, want)
+			t.Fatalf("cfg=%v: got %#x, want %#x", cfg != nil, got, want)
 		}
 	}
 }
