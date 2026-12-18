@@ -1058,12 +1058,12 @@ func (f *irFunc) runLocalCSE() bool {
 	}
 	isCSEOp := func(op irOp) (ok, comm bool) {
 		switch op {
-		case irI32Add, irI32Mul, irI32And, irI32Or, irI32Xor,
-			irI64Add, irI64Mul, irI64And, irI64Or, irI64Xor,
+		case irI32Add, irI32And, irI32Or, irI32Xor,
+			irI64Add, irI64And, irI64Or, irI64Xor,
 			irF32Add, irF32Mul, irF64Add, irF64Mul:
 			return true, true
-		case irI32Sub, irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
-			irI64Sub, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
+		case irI32Sub, irI32Rotl, irI32Rotr,
+			irI64Sub, irI64Rotl, irI64Rotr,
 			irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 			irI64Clz, irI64Ctz, irI64Popcnt,
 			irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
