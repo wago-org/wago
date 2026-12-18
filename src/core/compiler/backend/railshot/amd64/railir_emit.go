@@ -921,7 +921,7 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		} else {
 			a.AluRI(7, r0, int32(bNd.imm64), true)
 		}
-	} else if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 {
+	} else if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 && arg1 != e.raxVal && arg1 != e.rdxVal {
 		a.AluRM(0x3B, r0, RSP, e.spillOff(bNd.homeSlot), w)
 	} else {
 		r1 := e.loadGP(arg1, RDX)
@@ -1074,8 +1074,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		// Fold spilled [RSP + off] operand directly into ADD reg, [RSP + off].
-		if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 {
+		// Fold spilled [RSP + off] operand directly into ADD reg, [RSP + off]
+		// (unless already cached in RAX/RDX, avoiding a 5-cycle STLF stall).
+		if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 && nd.arg1 != e.raxVal && nd.arg1 != e.rdxVal {
 			loadDst := d
 			if nd.arg0 == e.raxVal {
 				loadDst = RAX
@@ -1092,7 +1093,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		if aNd.physReg == regNone && !aNd.op.isConst() && aNd.homeSlot >= 0 && bNd.physReg != regNone {
+		if aNd.physReg == regNone && !aNd.op.isConst() && aNd.homeSlot >= 0 && bNd.physReg != regNone && nd.arg0 != e.raxVal && nd.arg0 != e.rdxVal {
 			if d != bNd.physReg {
 				if w {
 					a.MovReg64(d, bNd.physReg)
@@ -1104,9 +1105,13 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		r0 := e.loadGP(nd.arg0, RAX)
-		r1 := e.loadGP(nd.arg1, RDX)
-		if d != r0 && d != r1 && aNd.physReg != regNone && bNd.physReg != regNone {
+		a0, a1 := nd.arg0, nd.arg1
+		if a1 == e.raxVal && a0 != e.raxVal {
+			a0, a1 = a1, a0
+		}
+		r0 := e.loadGP(a0, RAX)
+		r1 := e.loadGP(a1, RDX)
+		if d != r0 && d != r1 && e.ir.nodes[a0].physReg != regNone && e.ir.nodes[a1].physReg != regNone {
 			a.LeaScaledW(d, r0, r1, 0, 0, w)
 		} else if d == r0 {
 			a.AluRR(0x01, d, r1, w)
@@ -1167,7 +1172,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 {
+		if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 && nd.arg1 != e.raxVal && nd.arg1 != e.rdxVal {
 			loadDst := d
 			if nd.arg0 == e.raxVal {
 				loadDst = RAX
@@ -1283,7 +1288,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			return
 		}
 		aNd := &e.ir.nodes[nd.arg0]
-		if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 {
+		if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 && nd.arg1 != e.raxVal && nd.arg1 != e.rdxVal {
 			r0 := e.loadGP(nd.arg0, RAX)
 			if d != r0 {
 				if w {
@@ -1296,7 +1301,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		if aNd.physReg == regNone && !aNd.op.isConst() && aNd.homeSlot >= 0 && bNd.physReg != regNone {
+		if aNd.physReg == regNone && !aNd.op.isConst() && aNd.homeSlot >= 0 && bNd.physReg != regNone && nd.arg0 != e.raxVal && nd.arg0 != e.rdxVal {
 			if d != bNd.physReg {
 				if w {
 					a.MovReg64(d, bNd.physReg)
@@ -1308,8 +1313,12 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		r0 := e.loadGP(nd.arg0, RAX)
-		r1 := e.loadGP(nd.arg1, RDX)
+		a0, a1 := nd.arg0, nd.arg1
+		if a1 == e.raxVal && a0 != e.raxVal {
+			a0, a1 = a1, a0
+		}
+		r0 := e.loadGP(a0, RAX)
+		r1 := e.loadGP(a1, RDX)
 		if d == r0 {
 			a.IMul(d, r1, w)
 		} else if d == r1 {
@@ -1399,7 +1408,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 {
+		if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 && nd.arg1 != e.raxVal && nd.arg1 != e.rdxVal {
 			loadDst := d
 			if nd.arg0 == e.raxVal {
 				loadDst = RAX
@@ -1416,7 +1425,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		if aNd.physReg == regNone && !aNd.op.isConst() && aNd.homeSlot >= 0 && bNd.physReg != regNone {
+		if aNd.physReg == regNone && !aNd.op.isConst() && aNd.homeSlot >= 0 && bNd.physReg != regNone && nd.arg0 != e.raxVal && nd.arg0 != e.rdxVal {
 			if d != bNd.physReg {
 				if w {
 					a.MovReg64(d, bNd.physReg)
@@ -1428,8 +1437,12 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
-		r0 := e.loadGP(nd.arg0, RAX)
-		r1 := e.loadGP(nd.arg1, RDX)
+		a0, a1 := nd.arg0, nd.arg1
+		if a1 == e.raxVal && a0 != e.raxVal {
+			a0, a1 = a1, a0
+		}
+		r0 := e.loadGP(a0, RAX)
+		r1 := e.loadGP(a1, RDX)
 		if d == r0 {
 			a.AluRR(rrOp, d, r1, w)
 		} else if d == r1 {
