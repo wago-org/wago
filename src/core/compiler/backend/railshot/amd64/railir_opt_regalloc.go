@@ -2998,7 +2998,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 	}
 }
 
-func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []irCalleeClobber, calleeSavedABI bool) error {
+func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []irCalleeClobber, calleeSavedABI, hasSSE41 bool) error {
 	raTmpMark := f.tmpArena.Mark()
 	defer f.tmpArena.Rewind(raTmpMark)
 	// 1. Assign linear program positions in RPO order.
@@ -4744,6 +4744,56 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 		}
 		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
+	}
+	f.assignAltSpillHomes(calleeSavedFP, hasSSE41)
+	// Record exact live GP/FP register masks for each 1-block loop header while
+	// f.intervals is still live in tmpArena (used by tryEmitSIMDArrayPreLoop).
+	if f.hasAnyLoop {
+		for bi := range f.blocks {
+			b := &f.blocks[bi]
+			b.loopLiveGP = 0
+			b.loopLiveFP = 0
+			if !b.isLoopHdr {
+				continue
+			}
+			var lgp, lfp regMask
+			markNode := func(nid uint16) {
+				if int(nid) >= len(f.nodes) {
+					return
+				}
+				nd := &f.nodes[nid]
+				if nd.dead {
+					return
+				}
+				if nd.physReg != regNone {
+					if nd.typ.isFloat() {
+						lfp = lfp.add(nd.physReg)
+					} else {
+						lgp = lgp.add(nd.physReg)
+					}
+				}
+				if int(nid) < len(f.altHomes) && f.altHomes[nid].kind != irAltNone {
+					lfp = lfp.add(f.altHomes[nid].reg)
+				}
+			}
+			for idx := range f.intervals {
+				iv := &f.intervals[idx]
+				if iv.start <= b.endPos && iv.end >= b.startPos {
+					markNode(iv.val)
+				}
+			}
+			for i := range f.nodes {
+				nd := &f.nodes[i]
+				if nd.dead || nd.op.isConst() {
+					continue
+				}
+				if nd.block == uint16(bi) || nd.pos == 0 {
+					markNode(uint16(i))
+				}
+			}
+			b.loopLiveGP = lgp
+			b.loopLiveFP = lfp
+		}
 	}
 	return nil
 }

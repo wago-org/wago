@@ -7927,9 +7927,9 @@ func (f *irFunc) markPreRegAllocFusions() {
 					f.fused[nd.arg1] = true
 				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isConstShift(nd.arg0, true) {
 					f.fused[nd.arg0] = true
-				} else if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isFusableMul(nd.arg1, true, true) {
+				} else if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isFusableMul(nd.arg1, true, false) {
 					f.fused[nd.arg1] = true
-				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isFusableMul(nd.arg0, true, true) {
+				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isFusableMul(nd.arg0, true, false) {
 					f.fused[nd.arg0] = true
 				}
 			case irI64And, irI64Or, irI64Xor:

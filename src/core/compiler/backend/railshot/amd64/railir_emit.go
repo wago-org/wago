@@ -14,6 +14,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"unsafe"
 
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -49,10 +50,11 @@ func irMemSignedWide(sub uint8) (signed, wide bool) {
 }
 
 type irBranchPatch struct {
-	at      int
-	target  uint16 // target block ID (unused if toEpil or stubIdx >= 0)
-	stubIdx int    // >= 0 if jumping to cold edge stub
-	toEpil  bool
+	at       int
+	target   uint16 // target block ID (unused if toEpil or stubIdx >= 0)
+	stubIdx  int    // >= 0 if jumping to cold edge stub
+	toEpil   bool
+	selfBack bool // true if branch is a self-backedge (jump to loopScalarOff when >= 0)
 }
 
 type irTablePatch struct {
@@ -75,6 +77,7 @@ const (
 	irLocReg irMoveKind = iota
 	irLocSlot
 	irLocConst
+	irLocAltFP
 )
 
 type irMoveLoc struct {
@@ -83,6 +86,7 @@ type irMoveLoc struct {
 	slot  int16
 	imm64 uint64
 	typ   machineType
+	alt   irAltHome
 }
 
 func (l irMoveLoc) equal(o irMoveLoc) bool {
@@ -94,6 +98,8 @@ func (l irMoveLoc) equal(o irMoveLoc) bool {
 		return l.reg == o.reg
 	case irLocSlot:
 		return l.slot == o.slot
+	case irLocAltFP:
+		return l.alt == o.alt
 	default:
 		return l.imm64 == o.imm64 && l.typ == o.typ
 	}
@@ -124,6 +130,46 @@ func (e *irEmitter) spillOff(slot int16) int32 {
 	return e.spillBase + int32(slot)*8
 }
 
+func (e *irEmitter) nodeAltHome(nd *irNode) irAltHome {
+	if len(e.ir.altHomes) == 0 || len(e.ir.nodes) == 0 {
+		return irAltHome{}
+	}
+	base := uintptr(unsafe.Pointer(&e.ir.nodes[0]))
+	ptr := uintptr(unsafe.Pointer(nd))
+	if ptr < base {
+		return irAltHome{}
+	}
+	idx := (ptr - base) / unsafe.Sizeof(irNode{})
+	if idx >= uintptr(len(e.ir.altHomes)) {
+		return irAltHome{}
+	}
+	return e.ir.altHomes[idx]
+}
+
+func (e *irEmitter) emitLoadAltFP(dst Reg, ah irAltHome, is64 bool) {
+	a := e.f.a
+	switch ah.kind {
+	case irAltFPScalar:
+		a.MovXmmToGpr(dst, ah.reg, is64)
+	case irAltFPLane32:
+		a.Pextrd(dst, ah.reg, ah.lane)
+	case irAltFPLane64:
+		a.Pextrq(dst, ah.reg, ah.lane)
+	}
+}
+
+func (e *irEmitter) emitStoreAltFP(ah irAltHome, src Reg, is64 bool) {
+	a := e.f.a
+	switch ah.kind {
+	case irAltFPScalar:
+		a.MovGprToXmm(ah.reg, src, is64)
+	case irAltFPLane32:
+		a.Pinsrd(ah.reg, src, ah.lane)
+	case irAltFPLane64:
+		a.Pinsrq(ah.reg, src, ah.lane)
+	}
+}
+
 func (e *irEmitter) valLoc(v uint16) irMoveLoc {
 	nd := &e.ir.nodes[v]
 	if nd.op.isConst() && nd.physReg == regNone {
@@ -131,6 +177,9 @@ func (e *irEmitter) valLoc(v uint16) irMoveLoc {
 	}
 	if nd.physReg != regNone {
 		return irMoveLoc{kind: irLocReg, reg: nd.physReg, typ: nd.typ}
+	}
+	if int(v) < len(e.ir.altHomes) && e.ir.altHomes[v].kind != irAltNone {
+		return irMoveLoc{kind: irLocAltFP, alt: e.ir.altHomes[v], typ: nd.typ}
 	}
 	return irMoveLoc{kind: irLocSlot, slot: nd.homeSlot, typ: nd.typ}
 }
@@ -204,6 +253,10 @@ func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
 		e.emitRematAddGP(scratch, nd)
 		return scratch
 	}
+	if int(v) < len(e.ir.altHomes) && e.ir.altHomes[v].kind != irAltNone {
+		e.emitLoadAltFP(scratch, e.ir.altHomes[v], nd.typ == mtI64)
+		return scratch
+	}
 	if nd.typ == mtI64 {
 		e.f.a.LoadRsp64(scratch, e.spillOff(nd.homeSlot))
 	} else {
@@ -227,6 +280,10 @@ func (e *irEmitter) loadGPNoFlags(v uint16, scratch Reg) Reg {
 	}
 	if nd.remat {
 		e.emitRematAddGP(scratch, nd)
+		return scratch
+	}
+	if int(v) < len(e.ir.altHomes) && e.ir.altHomes[v].kind != irAltNone {
+		e.emitLoadAltFP(scratch, e.ir.altHomes[v], nd.typ == mtI64)
 		return scratch
 	}
 	if nd.typ == mtI64 {
@@ -258,8 +315,14 @@ func (e *irEmitter) destGP(nd *irNode, scratch Reg) Reg {
 }
 
 func (e *irEmitter) commitGP(nd *irNode, r Reg) {
-	if nd.physReg == regNone && nd.homeSlot >= 0 {
-		e.f.a.StoreRsp64(e.spillOff(nd.homeSlot), r)
+	if nd.physReg == regNone {
+		if ah := e.nodeAltHome(nd); ah.kind != irAltNone {
+			e.emitStoreAltFP(ah, r, nd.typ == mtI64)
+			return
+		}
+		if nd.homeSlot >= 0 {
+			e.f.a.StoreRsp64(e.spillOff(nd.homeSlot), r)
+		}
 	}
 }
 
@@ -306,6 +369,22 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 		case dst.kind == irLocSlot && src.kind == irLocConst:
 			e.loadImmGP(RDX, src.imm64, src.typ == mtI64)
 			a.StoreRsp64(e.spillOff(dst.slot), RDX)
+		case dst.kind == irLocReg && src.kind == irLocAltFP:
+			e.emitLoadAltFP(dst.reg, src.alt, dst.typ == mtI64 || src.typ == mtI64)
+		case dst.kind == irLocAltFP && src.kind == irLocReg:
+			e.emitStoreAltFP(dst.alt, src.reg, dst.typ == mtI64 || src.typ == mtI64)
+		case dst.kind == irLocAltFP && src.kind == irLocConst:
+			e.loadImmGP(RDX, src.imm64, src.typ == mtI64)
+			e.emitStoreAltFP(dst.alt, RDX, src.typ == mtI64)
+		case dst.kind == irLocAltFP && src.kind == irLocSlot:
+			a.LoadRsp64(RDX, e.spillOff(src.slot))
+			e.emitStoreAltFP(dst.alt, RDX, dst.typ == mtI64 || src.typ == mtI64)
+		case dst.kind == irLocSlot && src.kind == irLocAltFP:
+			e.emitLoadAltFP(RDX, src.alt, dst.typ == mtI64 || src.typ == mtI64)
+			a.StoreRsp64(e.spillOff(dst.slot), RDX)
+		case dst.kind == irLocAltFP && src.kind == irLocAltFP:
+			e.emitLoadAltFP(RDX, src.alt, dst.typ == mtI64 || src.typ == mtI64)
+			e.emitStoreAltFP(dst.alt, RDX, dst.typ == mtI64 || src.typ == mtI64)
 		}
 		return
 	}
@@ -550,6 +629,16 @@ func (e *irEmitter) computeUsesAndFusions() {
 							}
 							if an.physReg != regNone {
 								return m.physReg == an.physReg && m.typ.isFloat() == an.typ.isFloat()
+							}
+							if int(av) < len(e.ir.altHomes) && e.ir.altHomes[av].kind != irAltNone {
+								ah := e.ir.altHomes[av]
+								if m.typ.isFloat() && m.physReg == ah.reg {
+									return true
+								}
+								if mh := e.nodeAltHome(m); mh.kind != irAltNone && mh.reg == ah.reg {
+									return true
+								}
+								return false
 							}
 							return an.homeSlot >= 0 && m.homeSlot == an.homeSlot && m.typ.isFloat() == an.typ.isFloat()
 						}
@@ -2480,7 +2569,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 				skip := a.JccPlaceholder(invertCond(trueCC))
 				e.emitEdgeMoves(bid, b.succ0)
 				back := a.JmpPlaceholder()
-				e.branchPatches = append(e.branchPatches, irBranchPatch{at: back, target: b.succ0, stubIdx: -1})
+				e.branchPatches = append(e.branchPatches, irBranchPatch{at: back, target: b.succ0, stubIdx: -1, selfBack: b.succ0 == bid})
 				a.PatchRel32(skip, a.Len())
 			} else {
 				stub := -1
@@ -2488,7 +2577,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 					stub = e.addColdStub(bid, b.succ0)
 				}
 				at := a.JccPlaceholder(trueCC)
-				e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: stub})
+				e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: stub, selfBack: b.succ0 == bid})
 			}
 			if fMoves {
 				e.emitEdgeMoves(bid, b.succ1)
@@ -2498,7 +2587,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 				skip := a.JccPlaceholder(trueCC)
 				e.emitEdgeMoves(bid, b.succ1)
 				back := a.JmpPlaceholder()
-				e.branchPatches = append(e.branchPatches, irBranchPatch{at: back, target: b.succ1, stubIdx: -1})
+				e.branchPatches = append(e.branchPatches, irBranchPatch{at: back, target: b.succ1, stubIdx: -1, selfBack: b.succ1 == bid})
 				a.PatchRel32(skip, a.Len())
 			} else {
 				stub := -1
@@ -2506,7 +2595,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 					stub = e.addColdStub(bid, b.succ1)
 				}
 				at := a.JccPlaceholder(invertCond(trueCC))
-				e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ1, stubIdx: stub})
+				e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ1, stubIdx: stub, selfBack: b.succ1 == bid})
 			}
 			if tMoves {
 				e.emitEdgeMoves(bid, b.succ0)
@@ -2517,10 +2606,10 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 				stub = e.addColdStub(bid, b.succ0)
 			}
 			at := a.JccPlaceholder(trueCC)
-			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: stub})
+			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: stub, selfBack: b.succ0 == bid})
 			e.emitEdgeMoves(bid, b.succ1)
 			at2 := a.JmpPlaceholder()
-			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at2, target: b.succ1, stubIdx: -1})
+			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at2, target: b.succ1, stubIdx: -1, selfBack: b.succ1 == bid})
 		}
 
 	case irTermBrTable:
@@ -2724,6 +2813,10 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	for ri, bid := range ir.rpo {
 		b := &ir.blocks[bid]
 		b.codeOff = a.Len()
+		b.loopScalarOff = -1
+		if scalarOff := e.tryEmitSIMDArrayPreLoop(bid); scalarOff >= 0 {
+			b.loopScalarOff = scalarOff
+		}
 		for _, nid := range b.nodes {
 			e.emitNode(nid)
 		}
@@ -2755,7 +2848,11 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		case bp.stubIdx >= 0:
 			tgtOff = e.coldStubs[bp.stubIdx].off
 		default:
-			tgtOff = ir.blocks[bp.target].codeOff
+			if bp.selfBack && ir.blocks[bp.target].loopScalarOff >= 0 {
+				tgtOff = ir.blocks[bp.target].loopScalarOff
+			} else {
+				tgtOff = ir.blocks[bp.target].codeOff
+			}
 		}
 		a.PatchRel32(bp.at, tgtOff)
 	}
@@ -2941,8 +3038,9 @@ func tryCompileRailIR(
 				}
 			}
 			// Keep call-free FP loops (AVX2 float_dot/vector_map/pure_lane auto-vectorizers)
-			// and compact call-free loops on Level 1 where AVX2/SSE2 templates shine.
-			if !hasNested && !loopHasCall && ((loopFPOps >= 2 && loopBlks <= 8) || (!ir.hasAnyCall && loopBlks <= 2 && loopNodes <= 128)) {
+			// and compact call-free loops on Level 1 where AVX2/SSE2 templates shine,
+			// unless RailIR's own SIMD array pre-loop vectorizer handles this loop.
+			if !hasNested && !loopHasCall && ((loopFPOps >= 2 && loopBlks <= 8) || (!ir.hasAnyCall && loopBlks <= 2 && loopNodes <= 128 && !ir.isSIMDArrayVectorizable(bid))) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
@@ -3055,7 +3153,7 @@ func tryCompileRailIR(
 		clobbers = sc.calleeClobbers
 	}
 	ir.markPreRegAllocFusions()
-	if err := ir.runRegAlloc(csGP, csFP, excludeGP, clobbers, csABI); err != nil {
+	if err := ir.runRegAlloc(csGP, csFP, excludeGP, clobbers, csABI, features.Has(shared.AMD64SSE41)); err != nil {
 		return nil, nil, 0, err
 	}
 

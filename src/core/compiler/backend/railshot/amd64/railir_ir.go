@@ -331,23 +331,26 @@ type irEdgeMove struct {
 }
 
 type irBlock struct {
-	id         uint16
-	loopDepth  uint8
-	isLoopHdr  bool
-	loopEndBlk uint16 // for loop headers: last block in loop body (inclusive)
-	idom       uint16
-	preds      []uint16
-	nodes      []uint16 // ordered ValueIDs emitted in this block
-	phis       []uint16 // ordered ValueIDs of irPhi nodes in this block
-	term       irTermKind
-	termCond   uint16 // ValueID for irTermBranch / irTermBrTable / irTermReturn
-	succ0      uint16 // true target / jump target / br_table default
-	succ1      uint16 // false target (for irTermBranch)
-	tableStart uint32 // start in fn.tableTargets
-	tableCount uint32
-	startPos   int32 // linear regalloc start pos
-	endPos     int32 // linear regalloc end pos
-	codeOff    int   // emitted ARM64 byte offset
+	id            uint16
+	loopDepth     uint8
+	isLoopHdr     bool
+	loopEndBlk    uint16 // for loop headers: last block in loop body (inclusive)
+	idom          uint16
+	preds         []uint16
+	nodes         []uint16 // ordered ValueIDs emitted in this block
+	phis          []uint16 // ordered ValueIDs of irPhi nodes in this block
+	term          irTermKind
+	termCond      uint16 // ValueID for irTermBranch / irTermBrTable / irTermReturn
+	succ0         uint16 // true target / jump target / br_table default
+	succ1         uint16 // false target (for irTermBranch)
+	tableStart    uint32 // start in fn.tableTargets
+	tableCount    uint32
+	startPos      int32 // linear regalloc start pos
+	endPos        int32 // linear regalloc end pos
+	codeOff       int   // emitted byte offset
+	loopScalarOff int
+	loopLiveGP    regMask // GP regs live during loop header block (populated at end of runRegAlloc)
+	loopLiveFP    regMask // FP/XMM regs (including altHomes) live during loop header block
 }
 
 type irInterval struct {
@@ -425,6 +428,9 @@ type irFunc struct {
 	emColdStubs     []irColdEdgeStub
 	emGPMoves0      []irParMove
 	emFPMoves0      []irParMove
+	altHomes        []irAltHome
+	simdClobGP      regMask
+	simdClobFP      regMask
 
 	arena    *coreruntime.ScratchArena
 	tmpArena *coreruntime.ScratchArena
@@ -512,6 +518,7 @@ func clearIRArenaSlices(f *irFunc) {
 	f.emColdStubs = nil
 	f.emGPMoves0 = nil
 	f.emFPMoves0 = nil
+	f.altHomes = nil
 }
 
 func acquireIRFunc() *irFunc {
@@ -548,6 +555,8 @@ func acquireIRFunc() *irFunc {
 	f.callSiteOf = nil
 	f.usedCSGP = 0
 	f.usedCSFP = 0
+	f.simdClobGP = 0
+	f.simdClobFP = 0
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
 	return f

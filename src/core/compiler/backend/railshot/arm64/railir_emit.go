@@ -6946,7 +6946,7 @@ func (e *irEmitter) tryEmitLoadPairLookahead(b *irBlock, ni int, nid uint16) boo
 		}
 	}
 	seenLive := 0
-	for nk := ni + 1; nk < len(b.nodes) && seenLive < 8; nk++ {
+	for nk := ni + 1; nk < len(b.nodes) && seenLive < 5; nk++ {
 		cid := b.nodes[nk]
 		cn := &e.ir.nodes[cid]
 		if cn.dead || cn.op == irParam || cn.op == irPhi || cn.op == irNop {
@@ -6963,18 +6963,12 @@ func (e *irEmitter) tryEmitLoadPairLookahead(b *irBlock, ni int, nid uint16) boo
 				e.markSkipped(cid)
 				return true
 			}
-			// Different displacement on the same base: keep scanning past this load
-			// (mark its register busy so later loads don't clobber it).
-			markNodeReg(cid)
-			seenLive++
-			continue
+			return false
 		}
 		if e.isSkipped(cid) {
 			continue
 		}
-		// Intervening loads commute with reads (no observable side effects between
-		// two loads in guard-page mode); only stop on stores, calls, traps, etc.
-		if !cn.op.isPure() && cn.op != irLoad {
+		if !cn.op.isPure() {
 			return false
 		}
 		if !cn.remat && baseReg != regNone && cn.physReg == baseReg && !cn.typ.isFloat() {
@@ -8187,9 +8181,11 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 					f.ld64(X1, X16, off)
 					e.commitGP(nd, X1)
 					e.curEmitNode = railIRNoVal
+					e.clobberScratchGP()
 				}
 			}
 		}
+		e.clobberScratchGP()
 	} else {
 		// 3. Move incoming register-ABI parameters into their allocated locations.
 		var pGP, pFP []irParMove
@@ -8870,15 +8866,9 @@ func tryCompileRailIR(
 			ir.foldSafeScaledLoads(memBelow4GiB)
 		}
 		ir.sinkColdExitPureNodes()
-		unrolled := ir.unrollCountedLoops()
-		if ir.unrollPredicatedBitScanLoops([]int{2, 4}) {
-			unrolled = true
-		}
-		if ir.unrollSmallInnerLoops(4) {
-			unrolled = true
-		}
-		ir.foldChainedAddAndHostBaseOffsets(guardMode)
-		_ = unrolled
+		ir.unrollCountedLoops()
+		ir.unrollPredicatedBitScanLoops([]int{2, 4})
+		ir.unrollSmallInnerLoops(4)
 		ir.dedupConstants()
 		ir.runDCE()
 		ir.scheduleTermCondEarly()
