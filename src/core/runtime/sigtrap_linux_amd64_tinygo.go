@@ -136,8 +136,7 @@ static void wago_guard_signal(int sig, siginfo_t *info, void *opaque) {
 	}
 	const struct sigaction *previous = sig == SIGBUS ? &wago_previous_bus : &wago_previous_segv;
 	if (previous->sa_flags & SA_RESETHAND) {
-		struct sigaction dfl;
-		memset(&dfl, 0, sizeof(dfl));
+		struct sigaction dfl = {0};
 		dfl.sa_handler = SIG_DFL;
 		sigaction(sig, &dfl, NULL);
 	}
