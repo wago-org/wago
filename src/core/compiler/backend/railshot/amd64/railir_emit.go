@@ -132,11 +132,12 @@ type irEmitter struct {
 	fpMoves0      []irParMove
 	useCount      []uint16
 	fused         []bool
-	curEmitNode   uint16
-	raxVal        uint16
-	rdxVal        uint16
-	xmm0Val       uint16
-	xmm1Val       uint16
+	curEmitNode    uint16
+	raxVal         uint16
+	rdxVal         uint16
+	xmm0Val        uint16
+	xmm1Val        uint16
+	skipSpillStore bool
 }
 
 func (e *irEmitter) modGlobalRegOf(g uint32) (Reg, bool) {
@@ -451,6 +452,10 @@ func (e *irEmitter) commitGP(nd *irNode, r Reg) {
 			return
 		}
 		if nd.homeSlot >= 0 {
+			if e.skipSpillStore && r == RAX {
+				e.raxVal = e.curEmitNode
+				return
+			}
 			e.f.a.StoreRsp64(e.spillOff(nd.homeSlot), r)
 			if r == RAX {
 				e.raxVal = e.curEmitNode
@@ -3352,15 +3357,63 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		e.rdxVal = railIRNoVal
 		e.xmm0Val = railIRNoVal
 		e.xmm1Val = railIRNoVal
-		for _, nid := range b.nodes {
+		for ni, nid := range b.nodes {
 			nd := &ir.nodes[nid]
 			if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 				continue
 			}
 			e.curEmitNode = nid
+			e.skipSpillStore = false
+			// Local virtual-register forwarding: if this spilled GP node has a single use
+			// in the entire function and that use is the immediately following live op in
+			// this block (consuming it from RAX), skip the dead [RSP+off] spill store!
+			if nd.physReg == regNone && nd.homeSlot >= 0 && !nd.typ.isFloat() &&
+				int(nid) < len(e.useCount) && e.useCount[nid] == 1 &&
+				(int(nid) >= len(e.ir.altHomes) || e.ir.altHomes[nid].kind == irAltNone) {
+				nextNid := uint16(railIRNoVal)
+				for nj := ni + 1; nj < len(b.nodes); nj++ {
+					cand := b.nodes[nj]
+					cn := &ir.nodes[cand]
+					if cn.dead || cn.remat || e.fused[cand] || cn.op == irParam || cn.op == irPhi || cn.op == irNop {
+						continue
+					}
+					nextNid = cand
+					break
+				}
+				if nextNid != railIRNoVal {
+					nx := &ir.nodes[nextNid]
+					isNotFused := func(v uint16) bool {
+						return v == railIRNoVal || int(v) >= len(e.fused) || !e.fused[v]
+					}
+					noFused := isNotFused(nx.arg0) && isNotFused(nx.arg1)
+					switch nx.op {
+					case irI32Add, irI64Add, irI32Mul, irI64Mul,
+						irI32And, irI64And, irI32Or, irI64Or, irI32Xor, irI64Xor:
+						if noFused && (nx.arg0 == nid || nx.arg1 == nid) {
+							e.skipSpillStore = true
+						}
+					case irI32Sub, irI64Sub:
+						if noFused && (nx.arg0 == nid || (nx.arg1 == nid && nx.arg0 != railIRNoVal && ir.nodes[nx.arg0].physReg != regNone)) {
+							e.skipSpillStore = true
+						}
+					case irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+						irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+						irI32Bswap:
+						if nx.arg0 == nid {
+							e.skipSpillStore = true
+						}
+					case irI32Shl, irI32ShrU, irI32ShrS, irI32Rotl, irI32Rotr,
+						irI64Shl, irI64ShrU, irI64ShrS, irI64Rotl, irI64Rotr:
+						if nx.arg0 == nid && nx.arg1 != railIRNoVal && ir.nodes[nx.arg1].op.isConst() {
+							e.skipSpillStore = true
+						}
+					}
+				}
+			}
 			e.emitNode(nid)
+			e.skipSpillStore = false
 			switch nd.op {
-			case irI32Add, irI64Add, irI32Sub, irI64Sub,
+			case irI32Add, irI64Add, irI32Sub, irI64Sub, irI32Mul, irI64Mul,
 				irI32And, irI64And, irI32Or, irI64Or, irI32Xor, irI64Xor,
 				irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
 				irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
@@ -3371,6 +3424,18 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 				}
 				if nd.physReg == regNone && nd.typ.isFloat() && e.xmm0Val != nid {
 					e.xmm0Val = railIRNoVal
+				}
+			case irI32Shl, irI32ShrU, irI32ShrS, irI32Rotl, irI32Rotr,
+				irI64Shl, irI64ShrU, irI64ShrS, irI64Rotl, irI64Rotr:
+				if nd.arg1 != railIRNoVal && ir.nodes[nd.arg1].op.isConst() {
+					if nd.physReg == regNone && e.raxVal != nid {
+						e.raxVal = railIRNoVal
+					}
+				} else {
+					if e.raxVal != nid {
+						e.raxVal = railIRNoVal
+					}
+					e.rdxVal = railIRNoVal
 				}
 			default:
 				if e.raxVal != nid {

@@ -16,6 +16,7 @@ import (
 
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
 
 func (f *irFunc) computeRPO() {
@@ -502,15 +503,15 @@ func (f *irFunc) runDCE() {
 				fitsImm12 := v <= 0xFFF || (v <= 0xFFF000 && (v&0xFFF) == 0)
 				neg := uint32(-int32(v))
 				fitsNegImm12 := neg <= 0xFFF || (neg <= 0xFFF000 && (neg&0xFFF) == 0)
-				if !fitsImm12 && !fitsNegImm12 && (v&(v+1)) != 0 && (v&(v-1)) != 0 {
+				if !fitsImm12 && !fitsNegImm12 && !a64.LogicalImmediate32(v) {
 					nd.remat = false
 				}
 			}
 		case irConstI64:
 			// Multi-word 64-bit constant (needs >= 2 MOVZ/MOVK insns): hoist & allocate,
-			// EXCEPT 0xFFFFFFFF / single-bit / contiguous bitmasks which fold into AND/ORR/EOR imm!
+			// EXCEPT 1-instruction logical immediates (which fold into AND/ORR/EOR/MOV imm!).
 			v := nd.imm64
-			if v > 0xFFFF && ^v > 0xFFFF && v != 0xFFFFFFFF && (v&(v+1)) != 0 && (v&(v-1)) != 0 {
+			if v > 0xFFFF && ^v > 0xFFFF && !a64.LogicalImmediate64(v) {
 				nd.remat = false
 			}
 		case irConstF32:
