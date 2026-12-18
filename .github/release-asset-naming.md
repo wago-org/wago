@@ -47,11 +47,19 @@ Start with the Wago CLI that matches your operating system and CPU architecture:
 
 `wago-<os>-<arch>`
 
-The bootstrap scripts download and start the matching installer executable. The
+The bootstrap scripts prefer the universal [Actually Portable Executable (APE)](https://jart.dev/ape.html)
+installer packed with [`gape`](https://github.com/JairusSW/gape) (`go install github.com/JairusSW/gape/cmd/gape@latest`)
+and fall back to the per-platform installer executable for older releases. The
 installer manages the cross-platform installation flow. After installation, the
 bootstrap script only refreshes `PATH` in its own shell when requested:
 
-`wago-installer-<os>-<arch>`
+`wago-installer.com` (universal APE covering Windows, macOS, and Linux)
+`wago-installer-<os>-<arch>` (per-platform installer binaries)
+
+In canary workflow runs, the universal installer is published as the
+`canary-<40-character-commit-sha>-installer-ape` artifact alongside the
+per-platform `canary-<40-character-commit-sha>-<os>-<arch>` archives and is
+promoted into GitHub Releases without rebuilding.
 
 Before the first GitHub Release provides that executable, the `main` bootstrap
 uses `go run github.com/wago-org/wago/cli/wago-installer@main` when Go is

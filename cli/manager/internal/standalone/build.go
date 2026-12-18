@@ -60,21 +60,29 @@ type Request struct {
 	Features               wago.CoreFeatures
 	FeaturesSet            bool
 	BuildTags              []string
+	TargetBuildTags        map[string][]string
 	DeferredBoundsChecking bool
 	FunctionWorkers        int
 	Optimizations          map[string]bool
+	TargetOptimizations    map[string]map[string]bool
 	CPUBaseline            bool
 	CPUFeatures            map[string]bool
+	TargetCPUFeatures      map[string]map[string]bool
 	Target                 Target
+	APE                    bool
+	APETargets             []Target
+	APEBIOS                bool
+	APECompression         string
 	Verbose                bool
 	KeepSymbols            bool
 	TinyGo                 bool
 }
 
 type Result struct {
-	Output  string
-	Target  Target
-	Plugins int
+	Output     string
+	Target     Target
+	APETargets []Target
+	Plugins    int
 }
 
 var (
@@ -104,6 +112,9 @@ func Build(request Request) (Result, error) {
 	}
 	if _, err := wasm.DecodeModule(source); err != nil {
 		return Result{}, fmt.Errorf("decode: %w", err)
+	}
+	if request.APE {
+		return buildAPE(request, source)
 	}
 	// The generator validates under the selected profile and target build tags.
 	if request.Target.OS == "" {

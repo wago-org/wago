@@ -32,6 +32,11 @@ type Options struct {
 	CPUFeatures                   map[string]bool
 	Global, Local, Bare           bool
 	Verbose, TinyGo               bool
+	APE                           bool
+	APEOS                         string
+	APEArch                       string
+	APETargets                    string
+	APECompression                string
 }
 
 type Environment interface {
@@ -42,7 +47,12 @@ func Command(environment Environment) *command.Cmd {
 	knobs := compileKnobFlags()
 	flags := []command.Flag{
 		{Name: "output", Short: "o", Arg: "<file>", Help: "output executable path"},
-		{Name: "target", Arg: "<os/arch>", Help: "native target platform (default: current platform)"},
+		{Name: "target", Arg: "<os/arch|ape>", Help: "native target platform or 'ape'/'gape' for Actually Portable Executable (default: current platform)"},
+		{Name: "ape", Bool: true, Help: "build an Actually Portable Executable (.com) that runs across platforms"},
+		{Name: "ape-os", Arg: "<list>", Help: "comma-separated OSes for --ape (windows, darwin, linux, bios; or: default, unix, all)"},
+		{Name: "ape-arch", Arg: "<list>", Help: "comma-separated arches for --ape (amd64, arm64, riscv64; or: default, all)"},
+		{Name: "ape-targets", Arg: "<list>", Help: "explicit comma-separated os/arch targets for --ape (mutually exclusive with --ape-os/--ape-arch)"},
+		{Name: "ape-compress", Arg: "<mode>", Help: "compression for --ape Unix payloads: zstd (default) | gzip | none"},
 		{Name: "invoke", Short: "e", Arg: "<name>", Help: "exported function to call"},
 		{Name: "core", Arg: "<version>", Help: "WebAssembly core feature set: 2 | 3 (default: best supported)"},
 		{Name: cpuBaselineFlag, Bool: true, Help: "use only baseline CPU features (SSE2 on amd64; ARMv8.0+NEON on arm64)"},
@@ -66,8 +76,10 @@ func Command(environment Environment) *command.Cmd {
 		},
 		Long: "The executable contains ahead-of-time machine code, the runtime, and selected plugins. It omits the compiler and by default\n" +
 			"calls _start, then main, then the sole exported function; use --invoke to select\n" +
-			"another export. --tinygo uses TinyGo for the final runtime link. Core features,\n" +
-			"parallelism, and optimization knobs are fixed at build time. --target must match the current platform.",
+			"another export. --ape (or --target ape) builds a single Actually Portable Executable\n" +
+			"(.com) that runs natively across Windows, Linux, and macOS on amd64 and arm64.\n" +
+			"--tinygo uses TinyGo for the final runtime link. Core features, parallelism, and\n" +
+			"optimization knobs are fixed at build time. Non-APE --target must match the current platform.",
 		Run: func(context *command.Ctx) {
 			if len(context.Args) != 1 {
 				ui.Usage("compile: need exactly one <file>")
@@ -79,6 +91,8 @@ func Command(environment Environment) *command.Cmd {
 				CPUBaseline: context.Bool(cpuBaselineFlag), CPUFeatures: cpuFeatures,
 				Global: context.Bool("global"), Local: context.Bool("local"), Bare: context.Bool("bare"),
 				Verbose: context.Bool("verbose"), TinyGo: context.Bool("tinygo"),
+				APE: context.Bool("ape"), APEOS: context.Str("ape-os"), APEArch: context.Str("ape-arch"),
+				APETargets: context.Str("ape-targets"), APECompression: context.Str("ape-compress"),
 			})
 		},
 	}

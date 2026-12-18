@@ -281,10 +281,66 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  build-installer-ape:
+    name: Build universal APE installer (wago-installer.com)
+    needs: [prepare, build]
+    if: needs.prepare.outputs.native == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: |
+            go.work
+            go.mod
+            go.sum
+            bench/go.mod
+            bench/go.sum
+            cli/wago-installer/go.mod
+      - name: Install gape CLI
+        run: |
+          go install github.com/JairusSW/gape/cmd/gape@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Download prebuilt platform installers
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: canary-${{ needs.prepare.outputs.sha }}-*
+          merge-multiple: true
+          path: staged
+      - name: Pack and smoke-test wago-installer.com
+        shell: bash
+        env:
+          WAGO_VERSION: ${{ needs.prepare.outputs.build_version }}
+          INPUT_DIR: staged
+          OUT_DIR: ape-out
+        run: |
+          scripts/build-installer-ape.sh
+          (cd ape-out && sha256sum --check wago-installer.com.sha256)
+          got_version="$(ape-out/wago-installer.com --version)"
+          if [[ "$got_version" != "$WAGO_VERSION" ]]; then
+            echo "::error::wago-installer.com reported version '$got_version', expected '$WAGO_VERSION'"
+            exit 1
+          fi
+          printf '%s\n' "$WAGO_VERSION" > ape-out/build-version-installer-ape.txt
+      - name: Upload canary APE installer artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: canary-${{ needs.prepare.outputs.sha }}-installer-ape
+          path: |
+            ape-out/build-version-installer-ape.txt
+            ape-out/wago-installer.com
+            ape-out/wago-installer.com.sha256
+          if-no-files-found: error
+          retention-days: 90
+
   synchronize-docs:
     name: Synchronize canary documentation
-    needs: [prepare, build]
-    if: always() && needs.prepare.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    needs: [prepare, build, build-installer-ape]
+    if: always() && needs.prepare.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') && (needs.build-installer-ape.result == 'success' || needs.build-installer-ape.result == 'skipped')
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

@@ -6,6 +6,10 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ## [Unreleased]
 
+### Added
+
+- Add Actually Portable Executable (APE) standalone compilation (`wago compile --ape` / `--target ape|gape`, `--ape-os`, `--ape-arch`, `--ape-targets`, `--ape-compress`) backed by `gape` (with interactive install prompt when missing), and distribute a universal `wago-installer.com` APE installer across canary artifacts, releases, and `install.sh` / `install.ps1`.
+
 ## [v0.1.0-beta.18] - 2026-12-16
 
 ### Added
