@@ -3302,6 +3302,9 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		}
 	}
 
+	if !f.makesCalls && e.frameSize <= 4096 {
+		f.skipFence = true
+	}
 	f.emitStackFenceCheck(RBX, RAX)
 	f.entryTrapEnd = a.Len()
 

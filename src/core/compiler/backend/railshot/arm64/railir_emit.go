@@ -8337,6 +8337,9 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 	if e.wrapperABI && f.memSizeReg != regNone {
 		f.loadMemoryCache()
 	}
+	if !f.makesCalls && e.frameSize <= 4096 {
+		f.skipFence = true
+	}
 	f.emitStackFenceCheck(linMemReg, X16)
 	f.entryTrapEnd = a.Len()
 	if e.wrapperABI {

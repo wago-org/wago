@@ -709,6 +709,16 @@ func (f *irFunc) forwardDominatedLoads() {
 		}
 		return false
 	}
+	blkModMem := make([]bool, len(f.blocks))
+	for _, bid := range f.rpo {
+		for _, nid := range f.blocks[bid].nodes {
+			nd := &f.nodes[nid]
+			if !nd.dead && (nd.op == irStore || isMemBarrier(nd.op)) {
+				blkModMem[bid] = true
+				break
+			}
+		}
+	}
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		for idx := 0; idx < len(b.nodes); idx++ {
@@ -785,10 +795,29 @@ func (f *irFunc) forwardDominatedLoads() {
 				if stopped || matchID != railIRNoVal {
 					break
 				}
-				if len(cb.preds) != 1 || cb.preds[0] == curBlk || cb.isLoopHdr {
+				if cb.isLoopHdr {
 					break
 				}
-				curBlk = cb.preds[0]
+				if len(cb.preds) == 1 {
+					if cb.preds[0] == curBlk {
+						break
+					}
+					curBlk = cb.preds[0]
+				} else if len(cb.preds) == 2 {
+					p0, p1 := cb.preds[0], cb.preds[1]
+					b0, b1 := &f.blocks[p0], &f.blocks[p1]
+					if len(b0.preds) == 1 && len(b1.preds) == 1 && b0.preds[0] == b1.preds[0] && b0.preds[0] != curBlk && !blkModMem[p0] && !blkModMem[p1] {
+						curBlk = b0.preds[0]
+					} else if len(b0.preds) == 1 && b0.preds[0] == p1 && p1 != curBlk && !blkModMem[p0] {
+						curBlk = p1
+					} else if len(b1.preds) == 1 && b1.preds[0] == p0 && p0 != curBlk && !blkModMem[p1] {
+						curBlk = p0
+					} else {
+						break
+					}
+				} else {
+					break
+				}
 				startPos = len(f.blocks[curBlk].nodes) - 1
 			}
 
