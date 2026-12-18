@@ -921,9 +921,11 @@ type scratch struct {
 	taskDirectCalls       bool   // local direct calls cannot yield to a TinyGo task
 	v6GCABI               bool   // cached WAGO_GC_PROFILE != "" per module compile
 	skipRailIR            bool
+	railIR                *irFunc
 	calleeSavedGP         regMask
 	calleeSavedFP         regMask
 	calleeClobbers        []irCalleeClobber
+	privateGlobalOwner    []int32
 	lastRailIRClobber     irCalleeClobber
 	guardVectorCache      bool
 	controlCap            int        // target control frames, reserved with the first fallback
@@ -1051,6 +1053,10 @@ func takeSerialCompileScratch() *compileScratchOwner {
 func releaseSerialCompileScratch(owner *compileScratchOwner) {
 	if owner == nil {
 		return
+	}
+	if owner.scratch.railIR != nil {
+		releaseIRFunc(owner.scratch.railIR)
+		owner.scratch.railIR = nil
 	}
 	closeOperandArena(owner.stack.arena)
 	const idleControlBufferBytes = 16 << 10
@@ -1350,6 +1356,10 @@ func (sc *scratch) finishStackWorker() {
 	sc.stack.head = nil
 	sc.stack.pendingPrefix, sc.stack.pendingPrefixLoads = nil, false
 	sc.stack.cur = 0
+	if sc.railIR != nil {
+		releaseIRFunc(sc.railIR)
+		sc.railIR = nil
+	}
 	closeOperandArena(sc.stack.arena)
 }
 
@@ -2187,6 +2197,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.v6GCABI = opts.GCV6ABI
 		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode, guardVectorCache)
 		sc.calleeClobbers = buildAMD64CalleeClobbers(m, allHints)
+		sc.privateGlobalOwner = hintSidecar.privateGlobalOwner
 		sc.amd64Features = opts.AMD64Features
 		sc.guardVectorCache = guardVectorCache
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
@@ -2487,6 +2498,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.calleeSavedGP = calleeSavedGP
 		states[i].scratch.calleeSavedFP = calleeSavedFP
 		states[i].scratch.calleeClobbers = calleeClobbers
+		states[i].scratch.privateGlobalOwner = hintSidecar.privateGlobalOwner
 		if regallocCheckEnabled {
 			shared.PrepareSourceWorker(&states[i].scratch.scalar, i, workers)
 		}
@@ -3261,7 +3273,8 @@ func computeModuleHintsWithWorkersResidencyPolicy(m *wasm.Module, nGlobals, impo
 	if inlineCaller != nil && inlineCaller.disabled {
 		inlineCaller = nil
 	}
-	return allHints, funcHintSidecar{inlineCaller: inlineCaller, localScore: localScores, localLastGet: localLastGets, localEventMeta: localEventMeta, sparseGlobals: sparseGlobals, residencyShadow: residencyShadow, loopIntConsts: loopIntConsts}, agg, nil
+	privateGlobalOwner := computePrivateGlobalOwners(m, nGlobals, allHints, sparseGlobals)
+	return allHints, funcHintSidecar{inlineCaller: inlineCaller, localScore: localScores, localLastGet: localLastGets, localEventMeta: localEventMeta, sparseGlobals: sparseGlobals, residencyShadow: residencyShadow, loopIntConsts: loopIntConsts, privateGlobalOwner: privateGlobalOwner}, agg, nil
 }
 
 // summarizeHintResidency uses the same bounded event tape and planner for
@@ -3807,12 +3820,19 @@ func pickModuleGlobals(m *wasm.Module, nGlobals int, agg []int64) []moduleGlobal
 		cs = append(cs, cand{g, agg[g]})
 	}
 	sort.SliceStable(cs, func(a, b int) bool { return cs[a].score > cs[b].score })
-	// K = number of module-wide registers to spend. auto (pinGlobalK<0) applies the
-	// extraBar gate for the 2nd/3rd; WAGO_PIN_GLOBAL_K forces a fixed cap (0..3),
-	// bypassing the gate — for A/B measuring the adaptive choice.
-	limit := len(moduleGlobalRegs)
-	if pinGlobalK >= 0 && pinGlobalK < limit {
+	// On AMD64 only 4 callee-saved GP registers exist (R12..R15); pinning at most
+	// 1 module global by default (typically the shadow stack pointer) preserves 3
+	// callee-saved GP registers for hot functions and reduces spilling across the
+	// module. WAGO_PIN_GLOBAL_K still allows overriding (0..len(moduleGlobalRegs)).
+	limit := 1
+	if len(moduleGlobalRegs) < limit {
+		limit = len(moduleGlobalRegs)
+	}
+	if pinGlobalK >= 0 {
 		limit = pinGlobalK
+		if limit > len(moduleGlobalRegs) {
+			limit = len(moduleGlobalRegs)
+		}
 	}
 	var pins []moduleGlobalPin
 	for k, c := range cs {

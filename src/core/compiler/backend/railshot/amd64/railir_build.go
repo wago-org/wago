@@ -527,6 +527,7 @@ func buildRailIR(
 	inHotCaller bool,
 	calleeClobbers []irCalleeClobber,
 	immutableTable immutableTableHint,
+	reuseIR *irFunc,
 ) (*irFunc, error) {
 	if len(localTypes) > railIRMaxLocals || len(ft.Results) > 1 {
 		return nil, errRailIRFallback
@@ -544,10 +545,15 @@ func buildRailIR(
 		}
 	}
 
-	irf := acquireIRFunc()
+	var irf *irFunc
+	if reuseIR != nil {
+		irf = resetIRFunc(reuseIR)
+	} else {
+		irf = acquireIRFunc()
+	}
 	succeeded := false
 	defer func() {
-		if !succeeded {
+		if !succeeded && reuseIR == nil {
 			releaseIRFunc(irf)
 		}
 	}()
@@ -556,7 +562,7 @@ func buildRailIR(
 	irf.resultType = resType
 
 	a := irf.arena
-	estNodes := max(128, len(body))
+	estNodes := max(128, len(body)/3)
 	if estNodes > railIRMaxNodes {
 		estNodes = railIRMaxNodes
 	}
@@ -980,7 +986,17 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				return err
 			}
 
-		case 0x1b: // select
+		case 0x1b, 0x1c: // select / select t*
+			if op == 0x1c {
+				nTypes, err := r.U32()
+				if err != nil || nTypes != 1 {
+					return errRailIRFallback
+				}
+				vt, err := r.Byte()
+				if err != nil || (vt != 0x7f && vt != 0x7e && vt != 0x7d && vt != 0x7c) {
+					return errRailIRFallback
+				}
+			}
 			cond, err := b.popVal()
 			if err != nil {
 				return err
@@ -1501,13 +1517,13 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			peek := *r
 			if nextOp, err := peek.Byte(); err == nil && nextOp == 0x00 {
 				coldTraps++
-				if coldTraps > 2 {
+				if coldTraps > 3 {
 					return false, 0, 0
 				}
 				continue
 			}
 			calls++
-			if calls > 1 {
+			if calls > 2 {
 				return false, 0, 0
 			}
 			continue
@@ -1523,11 +1539,17 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			return false, 0, 0
 		}
 	}
-	if loops > 0 && (calls > 0 || coldTraps > 0) {
+	if loops > 0 && calls > 0 {
 		return false, 0, 0
 	}
+	if loops > 0 && coldTraps > 0 {
+		if len(body) > 256 {
+			return false, 0, 0
+		}
+		return true, 0, loops
+	}
 	if coldTraps > 0 && calls == 0 && loops == 0 {
-		if len(body) > 192 {
+		if len(body) > 384 {
 			return false, 0, 0
 		}
 		return true, -1, 0
@@ -1541,13 +1563,17 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 		return errRailIRFallback // imports fall back to Level 1
 	}
 	ft, ok := b.m.LocalFuncType(localIdx)
-	if !ok || !sigFitsRegABI(ft) || len(ft.Results) > 1 {
+	if !ok || (!sigFitsRegABI(ft) && !sigFitsRailIRWrapperABI(ft)) || len(ft.Results) > 1 {
 		return errRailIRFallback
 	}
 	// Zero-copy ValueID inlining for small acyclic local callees.
 	// Leaf callees inline up to 512..640B in loops; callees with 1..2 calls
 	// use a tighter size cap to avoid multiplying call sites and compile time.
-	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < 2048 && len(b.fn.nodes) < railIRMaxNodes-256 && len(b.fn.blocks) < railIRMaxBlocks-16 {
+	maxInlineNodes := 6144
+	if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 {
+		maxInlineNodes = 2048
+	}
+	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < railIRMaxBlocks-16 {
 		c := &b.m.Code[localIdx]
 		isRec := localIdx == b.funcIdx
 		for d := 0; d < b.inlineDepth; d++ {
@@ -1556,11 +1582,11 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				break
 			}
 		}
-		maxInlineBytes := 128
+		maxInlineBytes := 256
 		if b.loopDepth >= 2 {
-			maxInlineBytes = 320
+			maxInlineBytes = 640
 		} else if b.loopDepth > 0 || b.inHotCaller {
-			maxInlineBytes = 256
+			maxInlineBytes = 512
 		}
 		if !isRec && len(c.BodyBytes) <= maxInlineBytes {
 			var okInline bool
@@ -1592,16 +1618,16 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				}
 			}
 			allowThis := okInline && ((calleeCalls == 0 && calleeLoops == 0) ||
-				(calleeCalls < 0 && calleeLoops == 0 && b.inlineDepth < 2 && b.loopDepth > 0 && len(c.BodyBytes) <= 256) ||
+				(calleeCalls < 0 && calleeLoops == 0 && b.inlineDepth < 2 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 512) || (b.inHotCaller && len(c.BodyBytes) <= 256))) ||
 				(calleeLoops > 0 && calleeCalls == 0 && b.inlineDepth == 0 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 256) || len(c.BodyBytes) <= 160)) ||
-				(calleeCalls > 0 && calleeLoops == 0 && b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))
+				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && b.inlineDepth < 2 && (b.loopDepth > 0 || b.inHotCaller) && len(c.BodyBytes) <= 224))
 			if allowThis {
 				p := len(ft.Params)
 				nLoc := p
 				for _, lr := range c.Locals.Runs {
 					nLoc += int(lr.Count)
 				}
-				if nLoc <= 32 && len(b.valStack) >= p {
+				if nLoc <= 48 && len(b.valStack) >= p {
 					lTypes := make([]machineType, 0, nLoc)
 					typesOK := true
 					for _, pt := range ft.Params {
@@ -1736,7 +1762,10 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 		return errRailIRFallback
 	}
 	ft, ok := b.m.TypeFunc(typeIdx)
-	if !ok || !sigFitsRegABI(ft) || !sigIsIntOnly(ft) || len(ft.Results) > 1 {
+	if !ok || !sigFitsRegABI(ft) || len(ft.Results) > 1 {
+		return errRailIRFallback
+	}
+	if target, tok := b.m.TypeSubType(typeIdx); !tok || !target.Final {
 		return errRailIRFallback
 	}
 	if _, ok := b.m.StructuralTypeKeyChecked(typeIdx); !ok {
@@ -1762,7 +1791,7 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 	resT := mtNone
 	if len(ft.Results) == 1 {
 		resT = mtOf(ft.Results[0])
-		if resT != mtI32 && resT != mtI64 {
+		if resT != mtI32 && resT != mtI64 && resT != mtF32 && resT != mtF64 {
 			return errRailIRFallback
 		}
 	}
@@ -2043,8 +2072,26 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 		uop, utyp = irF64Sqrt, mtF64
 	case 0xa7:
 		uop, utyp = irI32WrapI64, mtI32
-	case 0xa8, 0xa9, 0xaa, 0xab, 0xae, 0xaf, 0xb0, 0xb1, 0xb5, 0xba:
-		return errRailIRFallback
+	case 0xa8:
+		uop, utyp = irI32TruncF32S, mtI32
+	case 0xa9:
+		uop, utyp = irI32TruncF32U, mtI32
+	case 0xaa:
+		uop, utyp = irI32TruncF64S, mtI32
+	case 0xab:
+		uop, utyp = irI32TruncF64U, mtI32
+	case 0xae:
+		uop, utyp = irI64TruncF32S, mtI64
+	case 0xaf:
+		uop, utyp = irI64TruncF32U, mtI64
+	case 0xb0:
+		uop, utyp = irI64TruncF64S, mtI64
+	case 0xb1:
+		uop, utyp = irI64TruncF64U, mtI64
+	case 0xb5:
+		uop, utyp = irF32ConvertI64U, mtF32
+	case 0xba:
+		uop, utyp = irF64ConvertI64U, mtF64
 	case 0xac:
 		uop, utyp = irI64ExtendI32S, mtI64
 	case 0xad:
@@ -2264,8 +2311,10 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 		bop, btyp = irF32Mul, mtF32
 	case 0x95:
 		bop, btyp = irF32Div, mtF32
-	case 0x96, 0x97, 0xa4, 0xa5:
-		return errRailIRFallback
+	case 0x96:
+		bop, btyp = irF32Min, mtF32
+	case 0x97:
+		bop, btyp = irF32Max, mtF32
 	case 0x98:
 		bop, btyp = irF32Copysign, mtF32
 	case 0xa0:
@@ -2276,6 +2325,10 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 		bop, btyp = irF64Mul, mtF64
 	case 0xa3:
 		bop, btyp = irF64Div, mtF64
+	case 0xa4:
+		bop, btyp = irF64Min, mtF64
+	case 0xa5:
+		bop, btyp = irF64Max, mtF64
 	case 0xa6:
 		bop, btyp = irF64Copysign, mtF64
 	default:

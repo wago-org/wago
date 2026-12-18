@@ -28,8 +28,8 @@ type irCalleeClobber struct {
 var errRailIRFallback = errors.New("railir: fallback to level 1")
 
 const (
-	railIRMaxNodes  = 32768
-	railIRMaxBlocks = 4096
+	railIRMaxNodes  = 60000
+	railIRMaxBlocks = 8192
 	railIRMaxLocals = 256
 	railIRNoVal     = uint16(0xFFFF)
 	railIRNoBlock   = uint16(0xFFFF)
@@ -58,6 +58,7 @@ const (
 	irI32Clz
 	irI32Ctz
 	irI32Popcnt
+	irI32Bswap
 	irI64Clz
 	irI64Ctz
 	irI64Popcnt
@@ -521,14 +522,7 @@ func clearIRArenaSlices(f *irFunc) {
 	f.altHomes = nil
 }
 
-func acquireIRFunc() *irFunc {
-	railIRFastSlot.mu.Lock()
-	f := railIRFastSlot.f
-	railIRFastSlot.f = nil
-	railIRFastSlot.mu.Unlock()
-	if f == nil {
-		f = railIRScratchPool.Get().(*irFunc)
-	}
+func resetIRFunc(f *irFunc) *irFunc {
 	clearIRArenaSlices(f)
 	if f.arena == nil || f.tmpArena == nil {
 		if f.arena != nil || f.tmpArena != nil {
@@ -560,6 +554,17 @@ func acquireIRFunc() *irFunc {
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
 	return f
+}
+
+func acquireIRFunc() *irFunc {
+	railIRFastSlot.mu.Lock()
+	f := railIRFastSlot.f
+	railIRFastSlot.f = nil
+	railIRFastSlot.mu.Unlock()
+	if f == nil {
+		f = railIRScratchPool.Get().(*irFunc)
+	}
+	return resetIRFunc(f)
 }
 
 func releaseIRFunc(f *irFunc) {
@@ -616,7 +621,7 @@ func (f *irFunc) nodeArgs(nd *irNode) (args [3]uint16, n int, extra []uint16) {
 			return args, 3, nil
 		}
 		return args, 2, nil
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 		irI64Clz, irI64Ctz, irI64Popcnt,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -668,7 +673,7 @@ func (f *irFunc) remapNodeArgs(nd *irNode, fn func(uint16) uint16) {
 		if nd.sub&irMemConstBaseFlag != 0 {
 			nd.arg2 = fn(nd.arg2)
 		}
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 		irI64Clz, irI64Ctz, irI64Popcnt,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,

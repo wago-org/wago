@@ -185,13 +185,14 @@ type loopIntConstHintEntry struct {
 }
 
 type funcHintSidecar struct {
-	inlineCaller    *inlineCallerHints
-	localScore      []uint32
-	localLastGet    []uint32
-	localEventMeta  []uint32 // ordered localStart, packed event summary pairs
-	sparseGlobals   []shared.GlobalHint
-	residencyShadow []shared.ResidencyShadowEntry
-	loopIntConsts   []loopIntConstHintEntry
+	inlineCaller       *inlineCallerHints
+	localScore         []uint32
+	localLastGet       []uint32
+	localEventMeta     []uint32 // ordered localStart, packed event summary pairs
+	sparseGlobals      []shared.GlobalHint
+	residencyShadow    []shared.ResidencyShadowEntry
+	loopIntConsts      []loopIntConstHintEntry
+	privateGlobalOwner []int32
 }
 
 const maxScoredLocals = 512

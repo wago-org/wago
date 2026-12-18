@@ -114,7 +114,7 @@ func (f *irFunc) isNeonArrayVectorizable(hdrID uint16) bool {
 			}
 		case irI32Add, irI32Sub, irI32Ne, irI32Eq, irI32LtU, irI32Eqz:
 			// addressing, stepping, and loop-exit condition
-		case irF64Add, irF64Sub, irF64Mul, irF64Neg:
+		case irF64Add, irF64Sub, irF64Mul, irF64Div, irF64Neg:
 			hasF64Op = true
 		case irSelect, irI32LtS, irI32LeS, irI32GtS, irI32GeS:
 			hasSelect = true
@@ -253,6 +253,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		return r, true
 	}
 
+	condIsLtU := false
 	switch {
 	case backTrue && findStepPhiByNext(b.termCond) != regNone:
 		jReg = findStepPhiByNext(b.termCond)
@@ -261,6 +262,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		jReg = findStepPhiByNext(condNd.arg0)
 		hasLimitConst, limitConst = true, 0
 	case (condNd.op == irI32Ne && backTrue) || (condNd.op == irI32Eq && backFalse) || (condNd.op == irI32LtU && backTrue):
+		condIsLtU = condNd.op == irI32LtU && backTrue
 		jReg = findStepPhiByNext(condNd.arg0)
 		if jReg == regNone {
 			return -1
@@ -268,6 +270,9 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		ln := &e.ir.nodes[condNd.arg1]
 		if ln.op == irConstI32 {
 			hasLimitConst, limitConst = true, uint32(ln.imm64)
+			if condIsLtU && limitConst == 0 {
+				return -1
+			}
 		} else if r, ok := isSafeInvGP(condNd.arg1); ok {
 			limitReg = r
 		} else {
@@ -277,10 +282,10 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		return -1
 	}
 
-	// Collect all stores (1..4), count non-dead loads, and verify no calls/traps/other side effects.
+	// Collect all stores (1..4), count all live loads, and verify no calls/traps/other side effects.
 	var stores [4]uint16
 	nStores := 0
-	nLoadsInBlock := 0
+	totalLoads := 0
 	for _, nid := range b.nodes {
 		nd := &e.ir.nodes[nid]
 		if nd.dead || nd.op.isConst() || nd.op == irNop {
@@ -295,7 +300,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 			continue
 		}
 		if nd.op == irLoad {
-			nLoadsInBlock++
+			totalLoads++
 			continue
 		}
 		if !nd.op.isPure() {
@@ -306,27 +311,45 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		return -1
 	}
 
-	// linAddr represents a Wasm effective address:
+	type loadSet struct {
+		ids [32]uint16
+		n   int
+	}
+	addLoadID := func(ls *loadSet, id uint16) bool {
+		for i := 0; i < ls.n; i++ {
+			if ls.ids[i] == id {
+				return true
+			}
+		}
+		if ls.n >= len(ls.ids) {
+			return false
+		}
+		ls.ids[ls.n] = id
+		ls.n++
+		return true
+	}
+
+	// linAddr represents a Wasm linear memory address of the form:
 	//   uint64(uint32(invBase + phiReg + addOff)) + uint64(memOff)
-	// where addOff is 32-bit wrapping (from i32.add) and memOff is non-wrapping
-	// 33-bit Wasm memarg.offset (from nd.imm32).
+	// Keeping addOff (32-bit wrapping i32.add) separate from memOff (64-bit
+	// Wasm memarg.offset) preserves exact Wasm wrap/OOB trap semantics.
 	type linAddr struct {
 		phiReg  Reg
 		invBase Reg
 		addOff  uint32
 		memOff  uint32
 	}
-	isEncodableAddOff := func(off uint32) bool {
-		return off <= 0xFFFFFF || (-off) <= 0xFFFFFF
-	}
-	linAddrStepDelta := func(a, b linAddr, delta uint32) bool {
-		if a.phiReg != b.phiReg || a.invBase != b.invBase {
+	linAddrShiftedBy := func(la, lb linAddr, delta uint32) bool {
+		if la.phiReg != lb.phiReg || la.invBase != lb.invBase {
 			return false
 		}
-		if a.addOff == b.addOff && a.memOff+delta == b.memOff && b.memOff >= a.memOff {
+		if la.addOff == lb.addOff && uint64(la.memOff)+uint64(delta) == uint64(lb.memOff) {
 			return true
 		}
-		return a.memOff == 0 && b.memOff == 0 && a.addOff+delta == b.addOff
+		if la.memOff == lb.memOff && la.addOff+delta == lb.addOff {
+			return true
+		}
+		return false
 	}
 	findStepPhiReg := func(v uint16) Reg {
 		for i := 0; i < nStep; i++ {
@@ -336,72 +359,62 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		}
 		return regNone
 	}
-	var matchAddrRec func(v uint16, addOff uint32, depth int) (linAddr, bool)
-	matchAddrRec = func(v uint16, addOff uint32, depth int) (linAddr, bool) {
+	var matchAdd func(v uint16, addOff uint32, depth int) (Reg, Reg, uint32, bool)
+	matchAdd = func(v uint16, addOff uint32, depth int) (Reg, Reg, uint32, bool) {
 		if depth > 4 || v == railIRNoVal || int(v) >= len(e.ir.nodes) {
-			return linAddr{}, false
+			return regNone, regNone, 0, false
 		}
 		if pr := findStepPhiReg(v); pr != regNone {
-			return linAddr{phiReg: pr, invBase: regNone, addOff: addOff}, true
+			return pr, regNone, addOff, true
 		}
 		vn := &e.ir.nodes[v]
 		if vn.dead || vn.op != irI32Add {
-			return linAddr{}, false
+			return regNone, regNone, 0, false
 		}
 		a0, a1 := vn.arg0, vn.arg1
 		if e.ir.nodes[a1].op == irConstI32 {
-			return matchAddrRec(a0, addOff+uint32(e.ir.nodes[a1].imm64), depth+1)
+			return matchAdd(a0, addOff+uint32(e.ir.nodes[a1].imm64), depth+1)
 		}
 		if e.ir.nodes[a0].op == irConstI32 {
-			return matchAddrRec(a1, addOff+uint32(e.ir.nodes[a0].imm64), depth+1)
+			return matchAdd(a1, addOff+uint32(e.ir.nodes[a0].imm64), depth+1)
 		}
 		if pr := findStepPhiReg(a0); pr != regNone {
 			if ib, ok := isSafeInvGP(a1); ok {
-				return linAddr{phiReg: pr, invBase: ib, addOff: addOff}, true
+				return pr, ib, addOff, true
 			}
 		}
 		if pr := findStepPhiReg(a1); pr != regNone {
 			if ib, ok := isSafeInvGP(a0); ok {
-				return linAddr{phiReg: pr, invBase: ib, addOff: addOff}, true
+				return pr, ib, addOff, true
 			}
 		}
-		return linAddr{}, false
+		return regNone, regNone, 0, false
 	}
-	matchAddr := func(v uint16, memOff uint32, depth int) (linAddr, bool) {
-		if memOff > 0xFFFFFF {
+	matchAddr := func(v uint16, memOff uint32) (linAddr, bool) {
+		if memOff >= (1 << 24) {
 			return linAddr{}, false
 		}
-		la, ok := matchAddrRec(v, 0, depth)
-		if !ok || !isEncodableAddOff(la.addOff) {
+		pr, ib, ao, ok := matchAdd(v, 0, 0)
+		if !ok {
 			return linAddr{}, false
 		}
-		la.memOff = memOff
-		return la, true
+		return linAddr{phiReg: pr, invBase: ib, addOff: ao, memOff: memOff}, true
 	}
 
 	emitRemAndVecBytes := func(a *a64.Asm) (skips []int) {
 		if hasLimitConst {
 			if limitConst == 0 {
-				if condNd.op == irI32LtU {
-					// j <u 0 is always false; bottom-tested loop runs 1 scalar iter.
-					skips = append(skips, a.Branch())
-					return skips
-				}
-				a.Sub32(X1, a64.XZR, jReg)
+				a.Subs32(X1, a64.XZR, jReg)
 			} else {
 				a.MovImm32(X1, int32(limitConst))
-				if condNd.op == irI32LtU {
-					a.CmpReg32(jReg, X1)
-					skips = append(skips, a.Bcond(a64.CondCS))
-				}
-				a.Sub32(X1, X1, jReg)
+				a.Subs32(X1, X1, jReg)
 			}
 		} else {
-			if condNd.op == irI32LtU {
-				a.CmpReg32(jReg, limitReg)
-				skips = append(skips, a.Bcond(a64.CondCS))
-			}
-			a.Sub32(X1, limitReg, jReg)
+			a.Subs32(X1, limitReg, jReg)
+		}
+		if condIsLtU {
+			// For bottom-tested jNext <u limit: Subs32 clears C (CondCC) iff jReg >u limit.
+			skips = append(skips, a.Bcond(a64.CondCC))
 		}
 		a.CmpImm32(X1, 16+step)
 		skips = append(skips, a.Bcond(a64.CondCC))
@@ -410,91 +423,161 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		return skips
 	}
 
-	emitComputeAddr32 := func(a *a64.Asm, dst Reg, la linAddr) (skips []int) {
-		if la.invBase != regNone {
-			a.Add32(dst, la.invBase, la.phiReg)
-		} else {
-			a.MovReg32(dst, la.phiReg)
+	emitAddImm64U24 := func(a *a64.Asm, dst, src Reg, imm uint32) {
+		if imm == 0 {
+			if dst != src {
+				a.MovReg64(dst, src)
+			}
+			return
 		}
-		if la.addOff != 0 {
-			if la.addOff <= 4095 {
-				a.AddImm32(dst, dst, la.addOff)
-			} else if la.addOff <= 0xFFFFFF {
-				if hi := la.addOff & 0xFFF000; hi != 0 {
-					a.AddImm32LSL12(dst, dst, hi)
-				}
-				if lo := la.addOff & 0xFFF; lo != 0 {
-					a.AddImm32(dst, dst, lo)
-				}
+		cur := src
+		if hi := imm & 0xFFF000; hi != 0 {
+			a.AddImm64LSL12(dst, cur, hi)
+			cur = dst
+		}
+		if lo := imm & 0xFFF; lo != 0 {
+			a.AddImm64(dst, cur, lo)
+		}
+	}
+	emitSubImm64U24 := func(a *a64.Asm, dst, src Reg, imm uint32) {
+		if imm == 0 {
+			if dst != src {
+				a.MovReg64(dst, src)
+			}
+			return
+		}
+		cur := src
+		if hi := imm & 0xFFF000; hi != 0 {
+			a.SubImm64LSL12(dst, cur, hi)
+			cur = dst
+		}
+		if lo := imm & 0xFFF; lo != 0 {
+			a.SubImm64(dst, cur, lo)
+		}
+	}
+
+	// emitComputeAddr32 computes full 32-bit wrapping uint32(invBase + phiReg + addOff)
+	// into dst (zero-extended to 64 bits) without clobbering any other register.
+	emitComputeAddr32 := func(a *a64.Asm, dst Reg, la linAddr) {
+		off := la.addOff
+		if off == 0 {
+			if la.invBase != regNone {
+				a.Add32(dst, la.invBase, la.phiReg)
 			} else {
-				neg := -la.addOff
-				if hi := neg & 0xFFF000; hi != 0 {
-					a.SubImm32LSL12(dst, dst, hi)
-				}
-				if lo := neg & 0xFFF; lo != 0 {
-					a.SubImm32(dst, dst, lo)
-				}
+				a.MovReg32(dst, la.phiReg)
 			}
+			return
 		}
-		if la.memOff != 0 {
-			if hi := la.memOff & 0xFFF000; hi != 0 {
-				a.AddImm64LSL12(dst, dst, hi)
+		if off < (1 << 24) {
+			if la.invBase != regNone {
+				a.Add32(dst, la.invBase, la.phiReg)
+			} else {
+				a.MovReg32(dst, la.phiReg)
 			}
-			if lo := la.memOff & 0xFFF; lo != 0 {
-				a.AddImm64(dst, dst, lo)
+			if hi := off & 0xFFF000; hi != 0 {
+				a.AddImm32LSL12(dst, dst, hi)
 			}
-			a.TstImm64(dst, 1<<32)
-			skips = append(skips, a.Bcond(a64.CondNE))
+			if lo := off & 0xFFF; lo != 0 {
+				a.AddImm32(dst, dst, lo)
+			}
+			return
 		}
+		if neg := -off; neg < (1 << 24) {
+			if la.invBase != regNone {
+				a.Add32(dst, la.invBase, la.phiReg)
+			} else {
+				a.MovReg32(dst, la.phiReg)
+			}
+			if hi := neg & 0xFFF000; hi != 0 {
+				a.SubImm32LSL12(dst, dst, hi)
+			}
+			if lo := neg & 0xFFF; lo != 0 {
+				a.SubImm32(dst, dst, lo)
+			}
+			return
+		}
+		a.MovImm32(dst, int32(off))
+		a.Add32(dst, dst, la.phiReg)
+		if la.invBase != regNone {
+			a.Add32(dst, dst, la.invBase)
+		}
+	}
+
+	emitLoadMemBytes := func(a *a64.Asm, dst Reg) {
+		a.SubImm64(dst, linMemReg, uint32(bdCurBytes))
+		a.Load64(dst, dst, 0)
+	}
+
+	// emitMemRangeGuard computes validated 64-bit Wasm byte offset
+	//   eaStart64 = uint64(uint32(invBase + phiReg + la.addOff)) + uint64(la.memOff)
+	// into dstReg, guarding:
+	//   1) 32-bit no-wrap for base32 + addSpan + X1 (vecBytes)
+	//   2) 64-bit bounds eaStart64 + eaSpan + X1 <= current Wasm memory length
+	// Uses scratchReg (must be distinct from dstReg and X1) for carry/memBytes checks.
+	emitMemRangeGuard := func(a *a64.Asm, la linAddr, addSpan, eaSpan uint32, dstReg, scratchReg Reg) (skips []int) {
+		emitComputeAddr32(a, dstReg, la)
+		if addSpan == 0 {
+			a.Adds32(a64.XZR, dstReg, X1)
+			skips = append(skips, a.Bcond(a64.CondCS))
+		} else {
+			a.MovImm32(scratchReg, int32(addSpan))
+			a.Adds32(scratchReg, dstReg, scratchReg)
+			skips = append(skips, a.Bcond(a64.CondCS))
+			a.Adds32(a64.XZR, scratchReg, X1)
+			skips = append(skips, a.Bcond(a64.CondCS))
+		}
+		emitAddImm64U24(a, dstReg, dstReg, la.memOff)
+		emitLoadMemBytes(a, scratchReg)
+		a.Add64(dstReg, dstReg, X1)
+		if eaSpan != 0 {
+			emitAddImm64U24(a, dstReg, dstReg, eaSpan)
+		}
+		a.CmpReg64(dstReg, scratchReg)
+		skips = append(skips, a.Bcond(a64.CondHI))
+		if eaSpan != 0 {
+			emitSubImm64U24(a, dstReg, dstReg, eaSpan)
+		}
+		a.Sub64(dstReg, dstReg, X1)
 		return skips
 	}
 
-	emitTwoPtrGuards := func(a *a64.Asm, dstA, srcA linAddr, srcExtra uint32, allowEqual bool) (skips []int) {
-		skips = append(skips, emitComputeAddr32(a, X16, dstA)...)
-		a.Adds32(a64.XZR, X16, X1)
-		skips = append(skips, a.Bcond(a64.CondCS))
-
-		skips = append(skips, emitComputeAddr32(a, X17, srcA)...)
-		if srcExtra == 0 {
-			a.Adds32(a64.XZR, X17, X1)
-			skips = append(skips, a.Bcond(a64.CondCS))
-		} else {
-			a.AddImm32(X17, X17, srcExtra)
-			a.CmpImm32(X17, srcExtra)
-			skips = append(skips, a.Bcond(a64.CondCC))
-			a.Adds32(a64.XZR, X17, X1)
-			skips = append(skips, a.Bcond(a64.CondCS))
-			a.SubImm32(X17, X17, srcExtra)
-		}
+	// emitTwoPtrGuards computes validated 64-bit Wasm offsets X16=dstStart64, X17=srcStart64,
+	// checks 32-bit no-wrap and Wasm memory bounds for both, and checks 64-bit disjointness
+	// (or exact equality if allowEqual && srcEASpan == 0).
+	emitTwoPtrGuards := func(a *a64.Asm, dstA, srcA linAddr, srcAddSpan, srcEASpan uint32, allowEqual bool) (skips []int) {
+		skips = append(skips, emitMemRangeGuard(a, dstA, 0, 0, X16, X17)...)
+		skips = append(skips, emitMemRangeGuard(a, srcA, srcAddSpan, srcEASpan, X17, X16)...)
+		emitComputeAddr32(a, X16, dstA)
+		emitAddImm64U24(a, X16, X16, dstA.memOff)
 
 		var okBr1, okBr2, okBr3 int = -1, -1, -1
-		if allowEqual && srcExtra == 0 {
-			a.CmpReg32(X16, X17)
+		if allowEqual && srcEASpan == 0 {
+			a.CmpReg64(X16, X17)
 			okBr3 = a.Bcond(a64.CondEQ)
 		}
-		a.Add32(X16, X16, X1)
-		a.CmpReg32(X16, X17)
+		a.Add64(X16, X16, X1)
+		a.CmpReg64(X16, X17)
 		okBr1 = a.Bcond(a64.CondLS)
-		a.Sub32(X16, X16, X1)
+		a.Sub64(X16, X16, X1)
 
-		a.Add32(X17, X17, X1)
-		if srcExtra != 0 {
-			a.AddImm32(X17, X17, srcExtra)
+		a.Add64(X17, X17, X1)
+		if srcEASpan != 0 {
+			emitAddImm64U24(a, X17, X17, srcEASpan)
 		}
-		a.CmpReg32(X17, X16)
+		a.CmpReg64(X17, X16)
 		okBr2 = a.Bcond(a64.CondLS)
 		skips = append(skips, a.Branch())
 
 		fix1 := a.Len()
 		a.PatchBranch19(okBr1, fix1)
-		a.Sub32(X16, X16, X1)
+		a.Sub64(X16, X16, X1)
 		jmpDone1 := a.Branch()
 
 		fix2 := a.Len()
 		a.PatchBranch19(okBr2, fix2)
-		a.Sub32(X17, X17, X1)
-		if srcExtra != 0 {
-			a.SubImm32(X17, X17, srcExtra)
+		a.Sub64(X17, X17, X1)
+		if srcEASpan != 0 {
+			emitSubImm64U24(a, X17, X17, srcEASpan)
 		}
 
 		done := a.Len()
@@ -544,12 +627,8 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 				}
 			}
 		}
-		var maxIvVal uint16
 		for idx := range e.ir.intervals {
 			iv := &e.ir.intervals[idx]
-			if iv.val > maxIvVal {
-				maxIvVal = iv.val
-			}
 			if iv.start <= b.endPos && iv.end >= b.startPos {
 				markFP(iv.val)
 			}
@@ -559,7 +638,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 			if nd.dead || nd.op.isConst() {
 				continue
 			}
-			if nd.block == bid || nd.pos == 0 || nd.op == irPhi || uint16(i) > maxIvVal {
+			if nd.block == bid || nd.pos == 0 {
 				markFP(uint16(i))
 			}
 		}
@@ -588,13 +667,14 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 			scalarLoadAddr Reg
 			scalarFromLoad bool
 		}
+		var matchedLoads loadSet
 		matchMinPlusStore := func(stID uint16) (minPlusLane, bool) {
 			var res minPlusLane
 			st := &e.ir.nodes[stID]
 			if (st.sub&^irMemFlagMask) != irMemI32 || (st.sub&irMemFlagMask) != 0 {
 				return res, false
 			}
-			da, ok := matchAddr(st.arg0, st.imm32, 0)
+			da, ok := matchAddr(st.arg0, st.imm32)
 			if !ok {
 				return res, false
 			}
@@ -629,15 +709,18 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 				if ln.dead || ln.op != irLoad || (ln.sub&^irMemFlagMask) != irMemI32 || (ln.sub&irMemFlagMask) != 0 {
 					return false
 				}
-				la, ok2 := matchAddr(ln.arg0, ln.imm32, 0)
+				la, ok2 := matchAddr(ln.arg0, ln.imm32)
 				return ok2 && la == res.dstA
 			}
-			var addID uint16
+			var dstLdID, addID uint16
 			if isDstLoad(vA) {
-				addID = vB
+				dstLdID, addID = vA, vB
 			} else if isDstLoad(vB) {
-				addID = vA
+				dstLdID, addID = vB, vA
 			} else {
+				return res, false
+			}
+			if !addLoadID(&matchedLoads, dstLdID) {
 				return res, false
 			}
 			addNd := &e.ir.nodes[addID]
@@ -649,12 +732,15 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 				if sn.dead || sn.op != irLoad || (sn.sub&^irMemFlagMask) != irMemI32 || (sn.sub&irMemFlagMask) != 0 {
 					return false
 				}
-				sa, okS := matchAddr(sn.arg0, sn.imm32, 0)
+				sa, okS := matchAddr(sn.arg0, sn.imm32)
 				if !okS {
 					return false
 				}
 				res.srcA = sa
 				if r, okR := isSafeInvGP(kCand); okR {
+					if !addLoadID(&matchedLoads, sCand) {
+						return false
+					}
 					res.scalarReg = r
 					res.scalarFromLoad = false
 					return true
@@ -662,6 +748,9 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 				kn := &e.ir.nodes[kCand]
 				if !kn.dead && kn.op == irLoad && (kn.sub&^irMemFlagMask) == irMemI32 && (kn.sub&irMemFlagMask) == 0 && kn.imm32 == 0 {
 					if lr, okL := isSafeInvGP(kn.arg0); okL {
+						if !addLoadID(&matchedLoads, sCand) || !addLoadID(&matchedLoads, kCand) {
+							return false
+						}
 						res.scalarLoadAddr = lr
 						res.scalarFromLoad = true
 						return true
@@ -680,19 +769,15 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 			allOK := true
 			for k := 1; k < nStores; k++ {
 				lk, okk := matchMinPlusStore(stores[k])
-				if !okk || !linAddrStepDelta(l0.dstA, lk.dstA, uint32(k*4)) || !linAddrStepDelta(l0.srcA, lk.srcA, uint32(k*4)) ||
+				if !okk || !linAddrShiftedBy(l0.dstA, lk.dstA, uint32(k*4)) ||
+					!linAddrShiftedBy(l0.srcA, lk.srcA, uint32(k*4)) ||
 					lk.scalarFromLoad != l0.scalarFromLoad ||
 					lk.scalarReg != l0.scalarReg || lk.scalarLoadAddr != l0.scalarLoadAddr {
 					allOK = false
 					break
 				}
 			}
-			// Verify no unmatched irLoad exists in block (which could trap before stores).
-			expectedLoads := nStores * 2
-			if l0.scalarFromLoad {
-				expectedLoads += nStores
-			}
-			if nLoadsInBlock > expectedLoads {
+			if allOK && matchedLoads.n != totalLoads {
 				allOK = false
 			}
 			if allOK {
@@ -704,7 +789,14 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 
 				var skips []int
 				skips = append(skips, emitRemAndVecBytes(a)...)
-				skips = append(skips, emitTwoPtrGuards(a, l0.dstA, l0.srcA, 0, true)...)
+				if l0.scalarFromLoad {
+					// Verify [sAddr, sAddr+4) is in bounds of current Wasm memory.
+					emitLoadMemBytes(a, X17)
+					a.AddImm64(X16, l0.scalarLoadAddr, 4)
+					a.CmpReg64(X16, X17)
+					skips = append(skips, a.Bcond(a64.CondHI))
+				}
+				skips = append(skips, emitTwoPtrGuards(a, l0.dstA, l0.srcA, 0, 0, true)...)
 
 				extraV, nExtraV := findFreeCallerVRegs()
 				emitMinPlusLoop := func(a *a64.Asm) {
@@ -751,33 +843,35 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 
 				if l0.scalarFromLoad {
 					// Fast path: [sAddr, sAddr+4) disjoint from [X16, X16+X1) -> single NEON loop.
-					// Split path: dstStart <= sAddr < dstEnd (e.g. floyd-warshall where path[i][k]
-					// is in row i) -> NEON prefix [dstStart, part1), 4-element bit-exact bridge
-					// covering sAddr (reloading [sAddr] on each element), then NEON suffix!
-					a.Add32(X16, X16, X1)
-					a.CmpReg32(l0.scalarLoadAddr, X16)
+					// Split path: dstStart <= sAddr < dstEnd and (sAddr - dstStart) & 15 <= 12 ->
+					//   NEON prefix [dstStart, part1), 4-element bit-exact bridge covering [sAddr, sAddr+4),
+					//   then NEON suffix. Unaligned straddling cases skip to scalar.
+					a.Add64(X16, X16, X1)
+					a.CmpReg64(l0.scalarLoadAddr, X16)
 					okHi := a.Bcond(a64.CondCS) // sAddr >= dstEnd -> disjoint
-					a.Sub32(X16, X16, X1)
+					a.Sub64(X16, X16, X1)
 
-					a.CmpReg32(l0.scalarLoadAddr, X16)
+					a.CmpReg64(l0.scalarLoadAddr, X16)
 					ltStart := a.Bcond(a64.CondCC)
 
 					// --- Split path: dstStart <= sAddr < dstEnd ---
-					// Require 4-byte alignment of (sAddr - dstStart) so sAddr cannot straddle a 16B bridge boundary.
-					a.Sub32(X1, l0.scalarLoadAddr, X16)
-					a.TstImm32(X1, 3)
-					skips = append(skips, a.Bcond(a64.CondNE))
+					// Reject if [sAddr, sAddr+4) straddles a 16-byte chunk boundary ((rel & 15) > 12).
+					a.Sub64(X1, l0.scalarLoadAddr, X16)
+					a.AndImm32(X1, X1, 15)
+					a.CmpImm32(X1, 12)
+					skips = append(skips, a.Bcond(a64.CondHI))
 					// Compute part1 = (sAddr - dstStart) &^ 15 into X1.
+					a.Sub64(X1, l0.scalarLoadAddr, X16)
 					a.AndImm32(X1, X1, ^uint32(15))
-					a.AddExtUXTW(X16, linMemReg, X16)
-					a.AddExtUXTW(X17, linMemReg, X17)
+					a.Add64(X16, linMemReg, X16)
+					a.Add64(X17, linMemReg, X17)
 					skipPart1 := a.Cbz32(X1)
 					a.FLdrIdxUXTW(31, linMemReg, l0.scalarLoadAddr, false)
 					a.NeonDupLaneS(31, 31, 0)
 					advanceAllStepPhis(a)
 					emitMinPlusLoop(a)
 
-					// 4-element bit-exact bridge covering [X16, X16+16) (contains sAddr).
+					// 4-element bit-exact bridge covering [X16, X16+16) (contains [sAddr, sAddr+4)).
 					a.PatchBranch19(skipPart1, a.Len())
 					for bk := int32(0); bk < 16; bk += 4 {
 						a.FLoadDisp(1, X16, bk, false)
@@ -792,7 +886,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 					for si := 0; si < nStep; si++ {
 						a.AddImm32(stepPhis[si].reg, stepPhis[si].reg, 16)
 					}
-					// Recompute remaining vecBytes for suffix after sAddr (now sAddr < dst).
+					// Recompute remaining vecBytes for suffix after sAddr (now sAddr + 4 <= dst).
 					skips = append(skips, emitRemAndVecBytes(a)...)
 					a.FLdrIdxUXTW(31, linMemReg, l0.scalarLoadAddr, false)
 					a.NeonDupLaneS(31, 31, 0)
@@ -801,34 +895,34 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 
 					// --- sAddr < dstStart: disjoint iff dstStart >= 4 && sAddr <= dstStart - 4 ---
 					a.PatchBranch19(ltStart, a.Len())
-					a.CmpImm32(X16, 4)
+					a.CmpImm64(X16, 4)
 					skips = append(skips, a.Bcond(a64.CondCC))
-					a.SubImm32(X16, X16, 4)
-					a.CmpReg32(l0.scalarLoadAddr, X16)
+					a.SubImm64(X16, X16, 4)
+					a.CmpReg64(l0.scalarLoadAddr, X16)
 					okLo := a.Bcond(a64.CondLS)
-					a.AddImm32(X16, X16, 4)
+					a.AddImm64(X16, X16, 4)
 					skips = append(skips, a.Branch())
 
 					a.PatchBranch19(okHi, a.Len())
-					a.Sub32(X16, X16, X1)
+					a.Sub64(X16, X16, X1)
 					jmpDisjoint := a.Branch()
 
 					a.PatchBranch19(okLo, a.Len())
-					a.AddImm32(X16, X16, 4)
+					a.AddImm64(X16, X16, 4)
 
 					a.PatchBranch26(jmpDisjoint, a.Len())
 					a.FLdrIdxUXTW(31, linMemReg, l0.scalarLoadAddr, false)
 					a.NeonDupLaneS(31, 31, 0)
-					a.AddExtUXTW(X16, linMemReg, X16)
-					a.AddExtUXTW(X17, linMemReg, X17)
+					a.Add64(X16, linMemReg, X16)
+					a.Add64(X17, linMemReg, X17)
 					advanceAllStepPhis(a)
 
 					a.PatchBranch26(jmpMainLoop, a.Len())
 					emitMinPlusLoop(a)
 				} else {
 					a.NeonDupGprS(31, l0.scalarReg)
-					a.AddExtUXTW(X16, linMemReg, X16)
-					a.AddExtUXTW(X17, linMemReg, X17)
+					a.Add64(X16, linMemReg, X16)
+					a.Add64(X17, linMemReg, X17)
 					advanceAllStepPhis(a)
 					emitMinPlusLoop(a)
 				}
@@ -853,13 +947,14 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 			scaleMulBits     uint64
 			scaleFromLoad    bool
 		}
+		var matchedLoads loadSet
 		matchAxpyStore := func(stID uint16) (axpyLane, bool) {
 			var res axpyLane
 			st := &e.ir.nodes[stID]
 			if (st.sub&^irMemFlagMask) != irMemF64 || (st.sub&irMemFlagMask) != 0 {
 				return res, false
 			}
-			da, ok := matchAddr(st.arg0, st.imm32, 0)
+			da, ok := matchAddr(st.arg0, st.imm32)
 			if !ok {
 				return res, false
 			}
@@ -874,15 +969,18 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 				if ln.dead || ln.op != irLoad || (ln.sub&^irMemFlagMask) != irMemF64 || (ln.sub&irMemFlagMask) != 0 {
 					return false
 				}
-				la, ok2 := matchAddr(ln.arg0, ln.imm32, 0)
+				la, ok2 := matchAddr(ln.arg0, ln.imm32)
 				return ok2 && la == res.dstA
 			}
-			var mulID uint16
+			var dstLdID, mulID uint16
 			if isDstLoad(acc.arg0) {
-				mulID = acc.arg1
+				dstLdID, mulID = acc.arg0, acc.arg1
 			} else if !res.isSub && isDstLoad(acc.arg1) {
-				mulID = acc.arg0
+				dstLdID, mulID = acc.arg1, acc.arg0
 			} else {
+				return res, false
+			}
+			if !addLoadID(&matchedLoads, dstLdID) {
 				return res, false
 			}
 			mulNd := &e.ir.nodes[mulID]
@@ -894,7 +992,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 				if sn.dead || sn.op != irLoad || (sn.sub&^irMemFlagMask) != irMemF64 || (sn.sub&irMemFlagMask) != 0 {
 					return false
 				}
-				sa, okS := matchAddr(sn.arg0, sn.imm32, 0)
+				sa, okS := matchAddr(sn.arg0, sn.imm32)
 				if !okS {
 					return false
 				}
@@ -904,12 +1002,18 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 					return false
 				}
 				if kn.block != bid && kn.physReg != regNone && irIsFPBank(kn.typ) && kn.physReg != 1 && kn.physReg != 15 && kn.physReg != 31 {
+					if !addLoadID(&matchedLoads, sCand) {
+						return false
+					}
 					res.scaleFReg = kn.physReg
 					res.scaleFromLoad = false
 					return true
 				}
 				if kn.op == irLoad && (kn.sub&^irMemFlagMask) == irMemF64 && (kn.sub&irMemFlagMask) == 0 && kn.imm32 == 0 {
 					if lr, okL := isSafeInvGP(kn.arg0); okL {
+						if !addLoadID(&matchedLoads, sCand) || !addLoadID(&matchedLoads, kCand) {
+							return false
+						}
 						res.scaleLoadAddr = lr
 						res.scaleFromLoad = true
 						res.hasScaleMulConst = false
@@ -922,6 +1026,9 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 						cn := &e.ir.nodes[cID]
 						if !ln.dead && ln.op == irLoad && (ln.sub&^irMemFlagMask) == irMemF64 && (ln.sub&irMemFlagMask) == 0 && ln.imm32 == 0 && cn.op == irConstF64 {
 							if lr, okL := isSafeInvGP(ln.arg0); okL {
+								if !addLoadID(&matchedLoads, sCand) || !addLoadID(&matchedLoads, lID) {
+									return false
+								}
 								res.scaleLoadAddr = lr
 								res.scaleFromLoad = true
 								res.hasScaleMulConst = true
@@ -948,18 +1055,15 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 			allOK := true
 			if nStores == 2 {
 				l1, ok1 := matchAxpyStore(stores[1])
-				if !ok1 || !linAddrStepDelta(l0.dstA, l1.dstA, 8) || !linAddrStepDelta(l0.srcA, l1.srcA, 8) ||
+				if !ok1 || !linAddrShiftedBy(l0.dstA, l1.dstA, 8) ||
+					!linAddrShiftedBy(l0.srcA, l1.srcA, 8) ||
 					l1.isSub != l0.isSub || l1.scaleFromLoad != l0.scaleFromLoad ||
 					l1.scaleFReg != l0.scaleFReg || l1.scaleLoadAddr != l0.scaleLoadAddr ||
 					l1.hasScaleMulConst != l0.hasScaleMulConst || l1.scaleMulBits != l0.scaleMulBits {
 					allOK = false
 				}
 			}
-			expectedLoads := nStores * 2
-			if l0.scaleFromLoad {
-				expectedLoads += nStores
-			}
-			if nLoadsInBlock > expectedLoads {
+			if allOK && matchedLoads.n != totalLoads {
 				allOK = false
 			}
 			if allOK {
@@ -971,29 +1075,37 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 
 				var skips []int
 				skips = append(skips, emitRemAndVecBytes(a)...)
-				skips = append(skips, emitTwoPtrGuards(a, l0.dstA, l0.srcA, 0, true)...)
+				if l0.scaleFromLoad {
+					// Verify [scaleAddr, scaleAddr+8) is in bounds of current Wasm memory.
+					emitLoadMemBytes(a, X17)
+					a.AddImm64(X16, l0.scaleLoadAddr, 8)
+					a.CmpReg64(X16, X17)
+					skips = append(skips, a.Bcond(a64.CondHI))
+				}
+				skips = append(skips, emitTwoPtrGuards(a, l0.dstA, l0.srcA, 0, 0, true)...)
 
 				if l0.scaleFromLoad {
-					a.Add32(X16, X16, X1)
-					a.CmpReg32(l0.scaleLoadAddr, X16)
+					a.Add64(X16, X16, X1)
+					a.CmpReg64(l0.scaleLoadAddr, X16)
 					okHi := a.Bcond(a64.CondCS)
-					a.Sub32(X16, X16, X1)
-					a.CmpImm32(X16, 8)
+					a.Sub64(X16, X16, X1)
+					// Disjoint below dstStart iff dstStart >= 8 && scaleAddr <= dstStart - 8.
+					a.CmpImm64(X16, 8)
 					skips = append(skips, a.Bcond(a64.CondCC))
-					a.SubImm32(X16, X16, 8)
-					a.CmpReg32(l0.scaleLoadAddr, X16)
+					a.SubImm64(X16, X16, 8)
+					a.CmpReg64(l0.scaleLoadAddr, X16)
 					okLo := a.Bcond(a64.CondLS)
-					a.AddImm32(X16, X16, 8)
+					a.AddImm64(X16, X16, 8)
 					skips = append(skips, a.Branch())
 
 					fixHi := a.Len()
 					a.PatchBranch19(okHi, fixHi)
-					a.Sub32(X16, X16, X1)
+					a.Sub64(X16, X16, X1)
 					jmpLoaded := a.Branch()
 
 					fixLo := a.Len()
 					a.PatchBranch19(okLo, fixLo)
-					a.AddImm32(X16, X16, 8)
+					a.AddImm64(X16, X16, 8)
 
 					a.PatchBranch26(jmpLoaded, a.Len())
 					a.FLdrIdxUXTW(31, linMemReg, l0.scaleLoadAddr, true)
@@ -1006,8 +1118,8 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 					a.NeonDupLaneD(31, l0.scaleFReg, 0)
 				}
 
-				a.AddExtUXTW(X16, linMemReg, X16)
-				a.AddExtUXTW(X17, linMemReg, X17)
+				a.Add64(X16, linMemReg, X16)
+				a.Add64(X17, linMemReg, X17)
 				advanceAllStepPhis(a)
 
 				extraV, nExtraV := findFreeCallerVRegs()
@@ -1078,7 +1190,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	if nStores == 1 && step == 8 {
 		st := &e.ir.nodes[stores[0]]
 		if (st.sub&^irMemFlagMask) == irMemF64 && (st.sub&irMemFlagMask) == 0 {
-			if dstA, okD := matchAddr(st.arg0, st.imm32, 0); okD {
+			if dstA, okD := matchAddr(st.arg0, st.imm32); okD {
 				valNd := &e.ir.nodes[st.arg1]
 				if !valNd.dead && valNd.op == irF64Mul {
 					var sumID uint16 = railIRNoVal
@@ -1089,59 +1201,16 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 						sumID, scaleBits = valNd.arg1, e.ir.nodes[valNd.arg0].imm64
 					}
 					if sumID != railIRNoVal {
-						var tapOffs [6]uint32
+						var tapAddrs [6]linAddr
 						nTaps := 0
 						var srcBase linAddr
-						srcUseMemOff := false
 						hasSrc := false
 						okChain := true
-						collectLeaf := func(v uint16) {
-							if !okChain || nTaps >= len(tapOffs) {
-								okChain = false
-								return
-							}
-							vn := &e.ir.nodes[v]
-							if vn.dead || vn.op != irLoad || (vn.sub&^irMemFlagMask) != irMemF64 || (vn.sub&irMemFlagMask) != 0 {
-								okChain = false
-								return
-							}
-							sa, okS := matchAddr(vn.arg0, vn.imm32, 0)
-							if !okS {
-								okChain = false
-								return
-							}
-							if !hasSrc {
-								srcBase = linAddr{phiReg: sa.phiReg, invBase: sa.invBase, addOff: sa.addOff}
-								srcUseMemOff = sa.memOff != 0
-								hasSrc = true
-							} else if sa.phiReg != srcBase.phiReg || sa.invBase != srcBase.invBase {
-								okChain = false
-								return
-							} else if srcUseMemOff {
-								if sa.addOff != srcBase.addOff {
-									okChain = false
-									return
-								}
-							} else if sa.memOff != 0 {
-								if nTaps == 1 && tapOffs[0] == 0 && sa.addOff == srcBase.addOff {
-									srcUseMemOff = true
-								} else {
-									okChain = false
-									return
-								}
-							}
-							if srcUseMemOff {
-								tapOffs[nTaps] = sa.memOff
-							} else {
-								tapOffs[nTaps] = sa.addOff
-							}
-							nTaps++
-						}
-						// Strictly left-associative f64.add spine (((t0 + t1) + t2) + ...) to preserve
-						// bit-exact IEEE-754 rounding (arbitrary trees fall through to Pattern 4 DAG).
+						var matchedLoads loadSet
 						var collect func(v uint16)
 						collect = func(v uint16) {
-							if !okChain {
+							if !okChain || nTaps >= len(tapAddrs) {
+								okChain = false
 								return
 							}
 							vn := &e.ir.nodes[v]
@@ -1151,53 +1220,65 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							}
 							if vn.op == irF64Add {
 								collect(vn.arg0)
-								collectLeaf(vn.arg1)
+								collect(vn.arg1)
 								return
 							}
-							collectLeaf(v)
+							if vn.op == irLoad && (vn.sub&^irMemFlagMask) == irMemF64 && (vn.sub&irMemFlagMask) == 0 {
+								sa, okS := matchAddr(vn.arg0, vn.imm32)
+								if !okS || !addLoadID(&matchedLoads, v) {
+									okChain = false
+									return
+								}
+								if !hasSrc {
+									srcBase = linAddr{phiReg: sa.phiReg, invBase: sa.invBase}
+									hasSrc = true
+								} else if sa.phiReg != srcBase.phiReg || sa.invBase != srcBase.invBase {
+									okChain = false
+									return
+								}
+								tapAddrs[nTaps] = sa
+								nTaps++
+								return
+							}
+							okChain = false
 						}
 						collect(sumID)
-						if okChain && nTaps >= 2 && hasSrc && nLoadsInBlock <= nTaps {
-							var minOff, maxOff uint32
-							if srcUseMemOff {
-								minOff, maxOff = tapOffs[0], tapOffs[0]
-								for i := 1; i < nTaps; i++ {
-									if tapOffs[i] < minOff {
-										minOff = tapOffs[i]
-									}
-									if tapOffs[i] > maxOff {
-										maxOff = tapOffs[i]
-									}
+						if okChain && nTaps >= 2 && hasSrc && matchedLoads.n == totalLoads {
+							refAdd := tapAddrs[0].addOff
+							minRelAdd, maxRelAdd := int64(0), int64(0)
+							for i := 1; i < nTaps; i++ {
+								rel := int64(int32(tapAddrs[i].addOff - refAdd))
+								if rel < minRelAdd {
+									minRelAdd = rel
 								}
-							} else {
-								// Signed comparison on i32.add offsets handles negative stencils (e.g. j-8, j, j+8).
-								minS, maxS := int32(tapOffs[0]), int32(tapOffs[0])
-								for i := 1; i < nTaps; i++ {
-									s := int32(tapOffs[i])
-									if s < minS {
-										minS = s
-									}
-									if s > maxS {
-										maxS = s
-									}
+								if rel > maxRelAdd {
+									maxRelAdd = rel
 								}
-								minOff, maxOff = uint32(minS), uint32(maxS)
 							}
-							span := maxOff - minOff
-							// Keep span <= 4079 so tapOffs[ti]-minOff+16 fits in 12-bit AddImm64.
-							if span <= 4079 {
-								if srcUseMemOff {
-									srcBase.memOff = minOff
-								} else {
-									srcBase.addOff = minOff
-									if !isEncodableAddOff(srcBase.addOff) {
-										okChain = false
-									}
+							addSpan := uint64(maxRelAdd - minRelAdd)
+							minAddOff := uint32(int64(refAdd) + minRelAdd)
+							var tapEAOff [6]uint64
+							minEAOff := uint64(uint32(tapAddrs[0].addOff-minAddOff)) + uint64(tapAddrs[0].memOff)
+							maxEAOff := minEAOff
+							tapEAOff[0] = minEAOff
+							for i := 1; i < nTaps; i++ {
+								eo := uint64(uint32(tapAddrs[i].addOff-minAddOff)) + uint64(tapAddrs[i].memOff)
+								tapEAOff[i] = eo
+								if eo < minEAOff {
+									minEAOff = eo
 								}
-							} else {
-								okChain = false
+								if eo > maxEAOff {
+									maxEAOff = eo
+								}
 							}
-							if okChain {
+							eaSpan := maxEAOff - minEAOff
+							if addSpan <= 4095 && eaSpan <= 4095 && minEAOff < (1<<24) {
+								var tapRel [6]uint32
+								for i := 0; i < nTaps; i++ {
+									tapRel[i] = uint32(tapEAOff[i] - minEAOff)
+								}
+								srcBase.addOff = minAddOff
+								srcBase.memOff = uint32(minEAOff)
 								a := e.f.a
 								e.clobberX16()
 								e.clobberScratchGP()
@@ -1206,25 +1287,25 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 
 								var skips []int
 								skips = append(skips, emitRemAndVecBytes(a)...)
-								skips = append(skips, emitTwoPtrGuards(a, dstA, srcBase, span, false)...)
+								skips = append(skips, emitTwoPtrGuards(a, dstA, srcBase, uint32(addSpan), uint32(eaSpan), false)...)
 
 								e.loadImmFP(31, scaleBits, true)
 								a.NeonDupLaneD(31, 31, 0)
 
-								a.AddExtUXTW(X16, linMemReg, X16)
-								a.AddExtUXTW(X17, linMemReg, X17)
+								a.Add64(X16, linMemReg, X16)
+								a.Add64(X17, linMemReg, X17)
 								advanceAllStepPhis(a)
 
-								// Pick an anchor offset (first tap that is 16B-aligned relative to minOff,
+								// Pick an anchor offset (first tap that is 16B-aligned relative to minEAOff,
 								// e.g. the center tap in a 5-point stencil) so neighbor taps at +/-8 use
 								// single-instruction LDUR Q [X17, #+/-8] with zero Add/Sub overhead!
 								anchor := uint32(0)
 								bestCost := nTaps * 3
 								for ci := 0; ci < nTaps; ci++ {
-									cand := tapOffs[ci] - minOff
+									cand := tapRel[ci]
 									cost := 0
 									for ti := 0; ti < nTaps; ti++ {
-										d := int32(tapOffs[ti]-minOff) - int32(cand)
+										d := int32(tapRel[ti]) - int32(cand)
 										if (d >= -256 && d <= 255) || (d >= 0 && d%16 == 0) {
 											cost++
 										} else {
@@ -1260,11 +1341,11 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 									a.CmpImm32(X1, 32)
 									brTail := a.Bcond(a64.CondCC)
 									loop32 := a.Len()
-									emitTapLdrQ(1, tapOffs[0]-minOff)
-									emitTapLdrQ(v2, tapOffs[0]-minOff+16)
+									emitTapLdrQ(1, tapRel[0])
+									emitTapLdrQ(v2, tapRel[0]+16)
 									for ti := 1; ti < nTaps; ti++ {
-										emitTapLdrQ(15, tapOffs[ti]-minOff)
-										emitTapLdrQ(v3, tapOffs[ti]-minOff+16)
+										emitTapLdrQ(15, tapRel[ti])
+										emitTapLdrQ(v3, tapRel[ti]+16)
 										a.NeonFadd(1, 1, 15, true)
 										a.NeonFadd(v2, v2, v3, true)
 									}
@@ -1280,9 +1361,9 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 
 									a.PatchBranch19(brTail, a.Len())
 									brDone := a.Cbz32(X1)
-									emitTapLdrQ(1, tapOffs[0]-minOff)
+									emitTapLdrQ(1, tapRel[0])
 									for ti := 1; ti < nTaps; ti++ {
-										emitTapLdrQ(15, tapOffs[ti]-minOff)
+										emitTapLdrQ(15, tapRel[ti])
 										a.NeonFadd(1, 1, 15, true)
 									}
 									a.NeonFmul(1, 1, 31, true)
@@ -1291,9 +1372,9 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 									a.PatchBranch19(brDone, a.Len())
 								} else {
 									loopTop := a.Len()
-									emitTapLdrQ(1, tapOffs[0]-minOff)
+									emitTapLdrQ(1, tapRel[0])
 									for ti := 1; ti < nTaps; ti++ {
-										emitTapLdrQ(15, tapOffs[ti]-minOff)
+										emitTapLdrQ(15, tapRel[ti])
 										a.NeonFadd(1, 1, 15, true)
 									}
 									a.NeonFmul(1, 1, 31, true)
@@ -1325,21 +1406,22 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	if (nStores == 1 && step == 8) || (nStores == 2 && step == 16) {
 		st0 := &e.ir.nodes[stores[0]]
 		if (st0.sub&^irMemFlagMask) == irMemF64 && (st0.sub&irMemFlagMask) == 0 {
-			dstA, okDst := matchAddr(st0.arg0, st0.imm32, 0)
+			dstA, okDst := matchAddr(st0.arg0, st0.imm32)
 			val0 := st0.arg1
+			val1 := uint16(railIRNoVal)
 			okPair := okDst
 			if okPair && nStores == 2 {
 				st1 := &e.ir.nodes[stores[1]]
 				if (st1.sub&^irMemFlagMask) != irMemF64 || (st1.sub&irMemFlagMask) != 0 {
 					okPair = false
 				} else {
-					dstA1, okDst1 := matchAddr(st1.arg0, st1.imm32, 0)
-					val1 := st1.arg1
+					dstA1, okDst1 := matchAddr(st1.arg0, st1.imm32)
+					val1 = st1.arg1
 					if !okDst1 {
 						okPair = false
-					} else if linAddrStepDelta(dstA, dstA1, 8) {
+					} else if linAddrShiftedBy(dstA, dstA1, 8) {
 						// (st0, st1) already ordered
-					} else if linAddrStepDelta(dstA1, dstA, 8) {
+					} else if linAddrShiftedBy(dstA1, dstA, 8) {
 						dstA = dstA1
 						val0, val1 = val1, val0
 					} else {
@@ -1371,9 +1453,9 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 									(bn.sub&^irMemFlagMask) != irMemF64 || (bn.sub&irMemFlagMask) != 0 {
 									return false
 								}
-								la, okA := matchAddr(an.arg0, an.imm32, 0)
-								lb, okB := matchAddr(bn.arg0, bn.imm32, 0)
-								return okA && okB && linAddrStepDelta(la, lb, 8)
+								la, okA := matchAddr(an.arg0, an.imm32)
+								lb, okB := matchAddr(bn.arg0, bn.imm32)
+								return okA && okB && linAddrShiftedBy(la, lb, 8)
 							case irF64Neg:
 								return isShifted(an.arg0, bn.arg0, depth+1)
 							case irF64Sub, irF64Div:
@@ -1405,96 +1487,65 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 					dagNeg
 				)
 				type dagNode struct {
-					kind     dagKind
-					nid      uint16
-					arg0     int8
-					arg1     int8
-					groupIdx int8 // for dagLoad: 0 = exact self-load on dst, 1..3 = src group
-					imm64    uint64
-					invReg   Reg
-					loadOff  uint32
-					uses     int16
+					kind       dagKind
+					nid        uint16
+					arg0       int8
+					arg1       int8
+					groupIdx   int8 // for dagLoad: 0 = exact self-load on dst, 1..3 = src group
+					imm64      uint64
+					invReg     Reg
+					loadAddOff uint32
+					loadMemOff uint32
+					loadOff    uint32 // relative byte offset from groups[groupIdx].minEAOff
+					uses       int16
 				}
 				type baseGroup struct {
 					phiReg    Reg
 					invBase   Reg
-					addOff    uint32 // fixed addOff when useMemOff==true
-					useMemOff bool   // true: vary memOff; false: memOff==0, vary addOff
-					minOff    uint32
-					maxOff    uint32
+					refAddOff uint32
+					minRelAdd int64
+					maxRelAdd int64
+					minAddOff uint32
+					addSpan   uint32
+					minEAOff  uint64
+					eaSpan    uint32
 					ptrReg    Reg
 					anchor    uint32
 				}
 				var nodes [48]dagNode
 				nNodes := 0
-				nMatchedLoads := 0
 				var groups [4]baseGroup
-				groups[0] = baseGroup{phiReg: dstA.phiReg, invBase: dstA.invBase, addOff: dstA.addOff, useMemOff: dstA.memOff != 0 || dstA.addOff == 0, minOff: dstA.memOff, maxOff: dstA.memOff}
-				if !groups[0].useMemOff {
-					groups[0].minOff, groups[0].maxOff = dstA.addOff, dstA.addOff
-				}
+				groups[0] = baseGroup{phiReg: dstA.phiReg, invBase: dstA.invBase, refAddOff: dstA.addOff}
 				nGroups := 1
 				dagOK := true
+				var matchedLoads loadSet
 
-				findOrAddGroup := func(la linAddr) (int8, uint32, bool) {
+				findOrAddGroup := func(la linAddr) (int8, bool) {
 					if la.phiReg == dstA.phiReg && la.invBase == dstA.invBase {
 						if la == dstA {
-							return 0, groups[0].minOff, true // exact self-load
+							return 0, true // exact self-load
 						}
-						return -1, 0, false // same base with different offset: loop-carried dependence
+						return -1, false // same base with different offset: loop-carried dependence
 					}
 					for g := 1; g < nGroups; g++ {
 						if groups[g].phiReg == la.phiReg && groups[g].invBase == la.invBase {
-							var off uint32
-							if groups[g].useMemOff {
-								if la.addOff != groups[g].addOff {
-									return -1, 0, false
-								}
-								off = la.memOff
-								if off < groups[g].minOff {
-									groups[g].minOff = off
-								}
-								if off > groups[g].maxOff {
-									groups[g].maxOff = off
-								}
-							} else {
-								if la.memOff != 0 {
-									if groups[g].minOff == 0 && groups[g].maxOff == 0 && la.addOff == groups[g].addOff {
-										groups[g].useMemOff = true
-										off = la.memOff
-										if off < groups[g].minOff {
-											groups[g].minOff = off
-										}
-										if off > groups[g].maxOff {
-											groups[g].maxOff = off
-										}
-										return int8(g), off, true
-									}
-									return -1, 0, false
-								}
-								off = la.addOff
-								if int32(off) < int32(groups[g].minOff) {
-									groups[g].minOff = off
-								}
-								if int32(off) > int32(groups[g].maxOff) {
-									groups[g].maxOff = off
-								}
+							rel := int64(int32(la.addOff - groups[g].refAddOff))
+							if rel < groups[g].minRelAdd {
+								groups[g].minRelAdd = rel
 							}
-							return int8(g), off, true
+							if rel > groups[g].maxRelAdd {
+								groups[g].maxRelAdd = rel
+							}
+							return int8(g), true
 						}
 					}
 					if nGroups >= len(groups) {
-						return -1, 0, false
+						return -1, false
 					}
 					g := nGroups
-					useMem := la.memOff != 0
-					off := la.memOff
-					if !useMem {
-						off = la.addOff
-					}
-					groups[g] = baseGroup{phiReg: la.phiReg, invBase: la.invBase, addOff: la.addOff, useMemOff: useMem, minOff: off, maxOff: off}
+					groups[g] = baseGroup{phiReg: la.phiReg, invBase: la.invBase, refAddOff: la.addOff}
 					nGroups++
-					return int8(g), off, true
+					return int8(g), true
 				}
 
 				var buildDAG func(nid uint16, depth int) int8
@@ -1553,19 +1604,19 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							dagOK = false
 							return -1
 						}
-						la, okL := matchAddr(nd.arg0, nd.imm32, 0)
-						if !okL {
+						la, okL := matchAddr(nd.arg0, nd.imm32)
+						if !okL || !addLoadID(&matchedLoads, nid) {
 							dagOK = false
 							return -1
 						}
-						gIdx, loadOff, okG := findOrAddGroup(la)
+						gIdx, okG := findOrAddGroup(la)
 						if !okG {
 							dagOK = false
 							return -1
 						}
-						nMatchedLoads++
 						for i := 0; i < nNodes; i++ {
-							if nodes[i].kind == dagLoad && nodes[i].groupIdx == gIdx && nodes[i].loadOff == loadOff {
+							if nodes[i].kind == dagLoad && nodes[i].groupIdx == gIdx &&
+								nodes[i].loadAddOff == la.addOff && nodes[i].loadMemOff == la.memOff {
 								return int8(i)
 							}
 						}
@@ -1574,7 +1625,13 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							return -1
 						}
 						idx := nNodes
-						nodes[idx] = dagNode{kind: dagLoad, nid: nid, groupIdx: gIdx, loadOff: loadOff}
+						nodes[idx] = dagNode{
+							kind:       dagLoad,
+							nid:        nid,
+							groupIdx:   gIdx,
+							loadAddOff: la.addOff,
+							loadMemOff: la.memOff,
+						}
 						nNodes++
 						return int8(idx)
 					}
@@ -1610,12 +1667,67 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 				}
 
 				rootIdx := buildDAG(val0, 0)
-				if dagOK && rootIdx >= 0 && nNodes >= 2 && nLoadsInBlock <= nMatchedLoads*nStores {
-					// Check span and offset encodability limits for every source group.
+				if dagOK && nStores == 2 && val1 != railIRNoVal {
+					var markVal1Loads func(nid uint16, depth int)
+					markVal1Loads = func(nid uint16, depth int) {
+						if !dagOK || depth > 24 || nid == railIRNoVal || int(nid) >= len(e.ir.nodes) {
+							return
+						}
+						nd := &e.ir.nodes[nid]
+						if nd.block != bid || nd.op.isConst() {
+							return
+						}
+						if nd.op == irLoad {
+							if !addLoadID(&matchedLoads, nid) {
+								dagOK = false
+							}
+							return
+						}
+						markVal1Loads(nd.arg0, depth+1)
+						if nd.op != irF64Neg {
+							markVal1Loads(nd.arg1, depth+1)
+						}
+					}
+					markVal1Loads(val1, 0)
+				}
+				if dagOK && rootIdx >= 0 && nNodes >= 2 && matchedLoads.n == totalLoads {
+					// Finalize signed modular addSpan and 64-bit eaSpan for every source group.
 					for g := 1; g < nGroups; g++ {
-						if groups[g].maxOff-groups[g].minOff > 16384 || (!groups[g].useMemOff && !isEncodableAddOff(groups[g].minOff)) {
+						addSpan := uint64(groups[g].maxRelAdd - groups[g].minRelAdd)
+						if addSpan > 16384 {
 							dagOK = false
 							break
+						}
+						minAdd := uint32(int64(groups[g].refAddOff) + groups[g].minRelAdd)
+						groups[g].minAddOff = minAdd
+						groups[g].addSpan = uint32(addSpan)
+						first := true
+						var minEA, maxEA uint64
+						for i := 0; i < nNodes; i++ {
+							if nodes[i].kind != dagLoad || int(nodes[i].groupIdx) != g {
+								continue
+							}
+							eo := uint64(uint32(nodes[i].loadAddOff-minAdd)) + uint64(nodes[i].loadMemOff)
+							if first || eo < minEA {
+								minEA = eo
+							}
+							if first || eo > maxEA {
+								maxEA = eo
+							}
+							first = false
+						}
+						if first || maxEA-minEA > 16384 || minEA >= (1<<24) {
+							dagOK = false
+							break
+						}
+						groups[g].minEAOff = minEA
+						groups[g].eaSpan = uint32(maxEA - minEA)
+						for i := 0; i < nNodes; i++ {
+							if nodes[i].kind != dagLoad || int(nodes[i].groupIdx) != g {
+								continue
+							}
+							eo := uint64(uint32(nodes[i].loadAddOff-minAdd)) + uint64(nodes[i].loadMemOff)
+							nodes[i].loadOff = uint32(eo - minEA)
 						}
 					}
 				} else {
@@ -1660,12 +1772,8 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							}
 						}
 					}
-					var maxIvVal uint16
 					for idx := range e.ir.intervals {
 						iv := &e.ir.intervals[idx]
-						if iv.val > maxIvVal {
-							maxIvVal = iv.val
-						}
 						if iv.start <= b.endPos && iv.end >= b.startPos {
 							markBusy(iv.val)
 						}
@@ -1675,7 +1783,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 						if nd.dead || nd.op.isConst() {
 							continue
 						}
-						if nd.block == bid || nd.pos == 0 || nd.op == irPhi || uint16(i) > maxIvVal {
+						if nd.block == bid || nd.pos == 0 {
 							markBusy(uint16(i))
 						}
 					}
@@ -1712,19 +1820,10 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							nFreeGP++
 						}
 					}
-					// Need 1 GP per extra group beyond groups[0..1], plus 1 tmpGP if any span > 4095.
-					needTmpGP := false
-					for g := 1; g < nGroups; g++ {
-						if groups[g].maxOff-groups[g].minOff > 4095 {
-							needTmpGP = true
-						}
-					}
+					// Need 1 GP per extra group beyond groups[0..1].
 					extraGPNeeded := 0
 					if nGroups > 2 {
-						extraGPNeeded += nGroups - 2
-					}
-					if needTmpGP {
-						extraGPNeeded++
+						extraGPNeeded = nGroups - 2
 					}
 					if nFreeGP < extraGPNeeded {
 						dagOK = false
@@ -1812,16 +1911,8 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 						if nGroups >= 2 {
 							groups[1].ptrReg = X17
 						}
-						var tmpGP Reg = regNone
 						for g := 2; g < nGroups; g++ {
 							groups[g].ptrReg = freeGP[g-2]
-						}
-						if needTmpGP {
-							if nGroups > 2 {
-								tmpGP = freeGP[nGroups-2]
-							} else {
-								tmpGP = freeGP[0]
-							}
 						}
 
 						a := e.f.a
@@ -1830,133 +1921,62 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 						e.clobberScratchFP()
 						e.clobberFlags()
 
-						emitAddImm32Any := func(dst, src Reg, imm uint32) {
-							if imm == 0 {
-								if dst != src {
-									a.MovReg32(dst, src)
-								}
-								return
-							}
-							cur := src
-							if hi := imm & 0xFFF000; hi != 0 {
-								a.AddImm32LSL12(dst, cur, hi)
-								cur = dst
-							}
-							if lo := imm & 0xFFF; lo != 0 {
-								a.AddImm32(dst, cur, lo)
-							}
-						}
-						emitSubImm32Any := func(dst, src Reg, imm uint32) {
-							if imm == 0 {
-								if dst != src {
-									a.MovReg32(dst, src)
-								}
-								return
-							}
-							cur := src
-							if hi := imm & 0xFFF000; hi != 0 {
-								a.SubImm32LSL12(dst, cur, hi)
-								cur = dst
-							}
-							if lo := imm & 0xFFF; lo != 0 {
-								a.SubImm32(dst, cur, lo)
-							}
-						}
-						emitAddImm64Any := func(dst, src Reg, imm uint32) {
-							if imm == 0 {
-								return
-							}
-							cur := src
-							if hi := imm & 0xFFF000; hi != 0 {
-								a.AddImm64LSL12(dst, cur, hi)
-								cur = dst
-							}
-							if lo := imm & 0xFFF; lo != 0 {
-								a.AddImm64(dst, cur, lo)
-							}
-						}
-						emitSubImm64Any := func(dst, src Reg, imm uint32) {
-							if imm == 0 {
-								return
-							}
-							cur := src
-							if hi := imm & 0xFFF000; hi != 0 {
-								a.SubImm64LSL12(dst, cur, hi)
-								cur = dst
-							}
-							if lo := imm & 0xFFF; lo != 0 {
-								a.SubImm64(dst, cur, lo)
-							}
-						}
-
 						var skips []int
 						skips = append(skips, emitRemAndVecBytes(a)...)
 
-						groupBaseAddr := func(g int) linAddr {
-							if groups[g].useMemOff {
-								return linAddr{phiReg: groups[g].phiReg, invBase: groups[g].invBase, addOff: groups[g].addOff, memOff: groups[g].minOff}
-							}
-							return linAddr{phiReg: groups[g].phiReg, invBase: groups[g].invBase, addOff: groups[g].minOff}
-						}
-
-						// Compute & guard all base groups.
+						// Compute & guard all base groups against 32-bit wrap, current Wasm memory
+						// length, and 64-bit disjointness vs dst.
 						if nGroups == 1 {
-							// Self-only (e.g. dst[j] = dst[j] * scale): only need dst 32-bit wrap guard.
-							skips = append(skips, emitComputeAddr32(a, X16, dstA)...)
-							a.Adds32(a64.XZR, X16, X1)
-							skips = append(skips, a.Bcond(a64.CondCS))
-						} else if nGroups == 2 && groups[1].maxOff-groups[1].minOff <= 4095 {
-							srcBase := groupBaseAddr(1)
-							skips = append(skips, emitTwoPtrGuards(a, dstA, srcBase, groups[1].maxOff-groups[1].minOff, false)...)
+							skips = append(skips, emitMemRangeGuard(a, dstA, 0, 0, X16, X17)...)
+						} else if nGroups == 2 {
+							srcBase := linAddr{
+								phiReg:  groups[1].phiReg,
+								invBase: groups[1].invBase,
+								addOff:  groups[1].minAddOff,
+								memOff:  uint32(groups[1].minEAOff),
+							}
+							skips = append(skips, emitTwoPtrGuards(a, dstA, srcBase, groups[1].addSpan, groups[1].eaSpan, false)...)
 						} else {
-							// General multi-group or large-span bounds + aliasing guards.
-							skips = append(skips, emitComputeAddr32(a, X16, dstA)...)
-							a.Adds32(a64.XZR, X16, X1)
-							skips = append(skips, a.Bcond(a64.CondCS))
+							// Guard dst first using X17 as scratch, then guard every source group using X16 as scratch,
+							// then recompute dstStart64 into X16 and check 64-bit disjointness vs every source group.
+							skips = append(skips, emitMemRangeGuard(a, dstA, 0, 0, X16, X17)...)
 							for g := 1; g < nGroups; g++ {
-								gBase := groupBaseAddr(g)
-								span := groups[g].maxOff - groups[g].minOff
+								gBase := linAddr{
+									phiReg:  groups[g].phiReg,
+									invBase: groups[g].invBase,
+									addOff:  groups[g].minAddOff,
+									memOff:  uint32(groups[g].minEAOff),
+								}
+								skips = append(skips, emitMemRangeGuard(a, gBase, groups[g].addSpan, groups[g].eaSpan, groups[g].ptrReg, X16)...)
+							}
+							emitComputeAddr32(a, X16, dstA)
+							emitAddImm64U24(a, X16, X16, dstA.memOff)
+							for g := 1; g < nGroups; g++ {
 								pReg := groups[g].ptrReg
-								skips = append(skips, emitComputeAddr32(a, pReg, gBase)...)
-								if span == 0 {
-									a.Adds32(a64.XZR, pReg, X1)
-									skips = append(skips, a.Bcond(a64.CondCS))
-								} else {
-									emitAddImm32Any(pReg, pReg, span)
-									if span <= 4095 {
-										a.CmpImm32(pReg, span)
-									} else {
-										a.MovImm32(tmpGP, int32(span))
-										a.CmpReg32(pReg, tmpGP)
-									}
-									skips = append(skips, a.Bcond(a64.CondCC))
-									a.Adds32(a64.XZR, pReg, X1)
-									skips = append(skips, a.Bcond(a64.CondCS))
-									emitSubImm32Any(pReg, pReg, span)
-								}
+								eaSpan := groups[g].eaSpan
 								// Disjointness vs dst [X16, X16+X1):
-								//   X16 + X1 <= pReg   OR   pReg + X1 + span <= X16
-								a.Add32(X16, X16, X1)
-								a.CmpReg32(X16, pReg)
+								//   X16 + X1 <= pReg   OR   pReg + X1 + eaSpan <= X16
+								a.Add64(X16, X16, X1)
+								a.CmpReg64(X16, pReg)
 								ok1 := a.Bcond(a64.CondLS)
-								a.Sub32(X16, X16, X1)
+								a.Sub64(X16, X16, X1)
 
-								a.Add32(pReg, pReg, X1)
-								if span != 0 {
-									emitAddImm32Any(pReg, pReg, span)
+								a.Add64(pReg, pReg, X1)
+								if eaSpan != 0 {
+									emitAddImm64U24(a, pReg, pReg, eaSpan)
 								}
-								a.CmpReg32(pReg, X16)
+								a.CmpReg64(pReg, X16)
 								ok2 := a.Bcond(a64.CondLS)
 								skips = append(skips, a.Branch())
 
 								a.PatchBranch19(ok1, a.Len())
-								a.Sub32(X16, X16, X1)
+								a.Sub64(X16, X16, X1)
 								jDone := a.Branch()
 
 								a.PatchBranch19(ok2, a.Len())
-								a.Sub32(pReg, pReg, X1)
-								if span != 0 {
-									emitSubImm32Any(pReg, pReg, span)
+								a.Sub64(pReg, pReg, X1)
+								if eaSpan != 0 {
+									emitSubImm64U24(a, pReg, pReg, eaSpan)
 								}
 								a.PatchBranch26(jDone, a.Len())
 							}
@@ -1972,9 +1992,9 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							}
 						}
 
-						// Convert group offsets to host pointers, pick optimal anchor per src group, and advance Phis.
+						// Convert validated 64-bit group offsets to host pointers, pick optimal anchor per src group, and advance Phis.
 						for g := 0; g < nGroups; g++ {
-							a.AddExtUXTW(groups[g].ptrReg, linMemReg, groups[g].ptrReg)
+							a.Add64(groups[g].ptrReg, linMemReg, groups[g].ptrReg)
 						}
 						advanceAllStepPhis(a)
 
@@ -1985,13 +2005,13 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 								if nodes[i].kind != dagLoad || int(nodes[i].groupIdx) != g {
 									continue
 								}
-								cand := nodes[i].loadOff - groups[g].minOff
+								cand := nodes[i].loadOff
 								cost := 0
 								for j := 0; j < nNodes; j++ {
 									if nodes[j].kind != dagLoad || int(nodes[j].groupIdx) != g {
 										continue
 									}
-									d := int32(nodes[j].loadOff-groups[g].minOff) - int32(cand)
+									d := int32(nodes[j].loadOff) - int32(cand)
 									if (d >= -256 && d <= 255) || (d >= 0 && d <= 65520 && d%16 == 0) {
 										cost++
 									} else {
@@ -2005,7 +2025,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							}
 							groups[g].anchor = bestAnchor
 							if bestAnchor != 0 {
-								emitAddImm64Any(groups[g].ptrReg, groups[g].ptrReg, bestAnchor)
+								emitAddImm64U24(a, groups[g].ptrReg, groups[g].ptrReg, bestAnchor)
 							}
 						}
 
@@ -2021,17 +2041,17 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 								if g == 0 {
 									a.LdrQ(vd, pReg, 0)
 								} else {
-									d := int32(n.loadOff-groups[g].minOff) - int32(groups[g].anchor)
+									d := int32(n.loadOff) - int32(groups[g].anchor)
 									if (d >= -256 && d <= 255) || (d >= 0 && d <= 65520 && d%16 == 0) {
 										a.LdrQ(vd, pReg, d)
 									} else if d > 0 {
-										emitAddImm64Any(pReg, pReg, uint32(d))
+										emitAddImm64U24(a, pReg, pReg, uint32(d))
 										a.LdrQ(vd, pReg, 0)
-										emitSubImm64Any(pReg, pReg, uint32(d))
+										emitSubImm64U24(a, pReg, pReg, uint32(d))
 									} else {
-										emitSubImm64Any(pReg, pReg, uint32(-d))
+										emitSubImm64U24(a, pReg, pReg, uint32(-d))
 										a.LdrQ(vd, pReg, 0)
-										emitAddImm64Any(pReg, pReg, uint32(-d))
+										emitAddImm64U24(a, pReg, pReg, uint32(-d))
 									}
 								}
 							case dagAdd:

@@ -19,8 +19,13 @@ TEXT ·enterNativeIntRaw(SB), NOSPLIT, $0-64
 	MOVQ BX,  8(R10)
 	MOVQ BP, 16(R10)
 	STMXCSR 24(R10)
+	MOVL 24(R10), SI
+	ANDL $0xffc0, SI
+	CMPL SI, $0x1f80
+	JEQ enterNativeInt_mxcsr_ok
 	MOVL $0x1f80, 28(R10)
 	LDMXCSR 28(R10)
+enterNativeInt_mxcsr_ok:
 
 	MOVQ linMem+8(FP), BX
 	LEAQ -8(R10), SI
@@ -47,7 +52,12 @@ TEXT ·enterNativeIntRaw(SB), NOSPLIT, $0-64
 	XORL DI, DI
 #endif
 
+	MOVL 24(SP), SI
+	ANDL $0xffc0, SI
+	CMPL SI, $0x1f80
+	JEQ enterNativeInt_mxcsr_done
 	LDMXCSR 24(SP)
+enterNativeInt_mxcsr_done:
 	MOVQ 16(SP), BP
 	MOVQ  8(SP), BX
 	MOVQ  0(SP), SP
@@ -536,8 +546,13 @@ TEXT ·enterNativeIntPreboundContextRaw(SB), NOSPLIT, $0-48
 	MOVQ BX, 16(R10)
 	MOVQ BP, 24(R10)
 	STMXCSR 32(R10)
+	MOVL 32(R10), SI
+	ANDL $0xffc0, SI
+	CMPL SI, $0x1f80
+	JEQ prebound_mxcsr_ok
 	MOVL $0x1f80, 36(R10)
 	LDMXCSR 36(R10)
+prebound_mxcsr_ok:
 
 	MOVQ 8(R9), BX
 	MOVQ R10, -24(BX)
@@ -563,7 +578,12 @@ TEXT ·enterNativeIntPreboundContextRaw(SB), NOSPLIT, $0-48
 	XORL DI, DI
 #endif
 
+	MOVL 24(SP), SI
+	ANDL $0xffc0, SI
+	CMPL SI, $0x1f80
+	JEQ prebound_mxcsr_done
 	LDMXCSR 24(SP)
+prebound_mxcsr_done:
 	MOVQ 16(SP), BP
 	MOVQ  8(SP), BX
 	MOVQ  0(SP), SP
@@ -581,8 +601,13 @@ TEXT ·enterNativeIntCallRaw(SB), NOSPLIT, $0-16
 	MOVQ BX,  8(R10)
 	MOVQ BP, 16(R10)
 	STMXCSR 24(R10)
+	MOVL 24(R10), SI
+	ANDL $0xffc0, SI
+	CMPL SI, $0x1f80
+	JEQ intcall_mxcsr_ok
 	MOVL $0x1f80, 28(R10)
 	LDMXCSR 28(R10)
+intcall_mxcsr_ok:
 
 	MOVQ  8(R9), BX
 	LEAQ -8(R10), SI
@@ -604,7 +629,12 @@ TEXT ·enterNativeIntCallRaw(SB), NOSPLIT, $0-16
 	XORL BP, BP
 	CALL R11
 
+	MOVL 24(SP), SI
+	ANDL $0xffc0, SI
+	CMPL SI, $0x1f80
+	JEQ intcall_mxcsr_done
 	LDMXCSR 24(SP)
+intcall_mxcsr_done:
 	MOVQ 16(SP), BP
 	MOVQ  8(SP), BX
 	MOVQ  0(SP), SP

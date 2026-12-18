@@ -467,18 +467,22 @@ func (f *irFunc) foldSafeLoadOffsets() {
 	}
 }
 
-// foldSafeScaledLoads folds `load(i32.add(base, i32.shl(idx, log2(size))), 0)`
+// foldSafeScaledLoads folds `load/store(i32.add(base, i32.shl(idx, log2(size))), 0)`
 // into scaled host-base addressing `[hostBase(base), idx, UXTW #log2(size)]`
 // when a dominating load `load(base, M, W)` proves `[base .. base+M+W)` did not
 // wrap 32-bit unsigned and `idx` has a statically proved upper bound
 // `(maxIdx << shift) + size <= M + W` (so `base + (idx << shift)` cannot wrap).
-// Only runs in guardMode on call-free/memgrow-free functions (so X26 never moves).
+// Only runs in guardMode; when f.hasAnyCall or irMemGrow is present, requires
+// every path from domBlk to the use block (including loop backedges) to be free
+// of calls and memory.grow so X26 never moves while hostBase is live.
 func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
-	if f.hasAnyCall || len(f.blocks) < 2 || len(f.nodes) >= railIRMaxNodes-32 {
+	if len(f.blocks) < 2 || len(f.nodes) >= railIRMaxNodes-32 {
 		return false
 	}
-	// Fast pre-check: require no irMemGrow and at least one candidate load(i32.add(..., i32.shl(...)), 0) in a loop.
+	// Fast pre-check: record call/memgrow blocks and require at least one candidate load/store in a loop.
 	hasCand := false
+	hasCallOrGrow := f.hasAnyCall
+	var blkHasCall []bool
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		for _, nid := range b.nodes {
@@ -486,10 +490,14 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 			if nd.dead {
 				continue
 			}
-			if nd.op == irMemGrow {
-				return false
+			if nd.op == irCall || nd.op == irCallIndirect || nd.op == irMemGrow {
+				hasCallOrGrow = true
+				if blkHasCall == nil {
+					blkHasCall = make([]bool, len(f.blocks))
+				}
+				blkHasCall[bid] = true
 			}
-			if !hasCand && b.loopDepth > 0 && nd.op == irLoad && (nd.sub&irMemFlagMask) == 0 && nd.imm32 == 0 &&
+			if !hasCand && b.loopDepth > 0 && (nd.op == irLoad || nd.op == irStore) && (nd.sub&irMemFlagMask) == 0 && nd.imm32 == 0 &&
 				nd.arg0 != railIRNoVal && int(nd.arg0) < len(f.nodes) && f.nodes[nd.arg0].op == irI32Add {
 				hasCand = true
 			}
@@ -554,7 +562,7 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 	for _, bid := range f.rpo {
 		for _, nid := range f.blocks[bid].nodes {
 			nd := &f.nodes[nid]
-			if nd.dead || nd.op != irLoad || nd.arg0 == railIRNoVal {
+			if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.arg0 == railIRNoVal {
 				continue
 			}
 			var base uint16
@@ -778,15 +786,47 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 		return hid
 	}
 
+	var bfsSeen []uint32
+	var bfsEpoch uint32
+	var bfsQueue []uint16
+	noCallBetween := func(domBlk, useBlk uint16) bool {
+		if !hasCallOrGrow {
+			return true
+		}
+		if blkHasCall != nil && (blkHasCall[domBlk] || blkHasCall[useBlk]) {
+			return false
+		}
+		if bfsSeen == nil {
+			bfsSeen = make([]uint32, nBlocks)
+		}
+		bfsEpoch++
+		bfsSeen[useBlk] = bfsEpoch
+		bfsQueue = append(bfsQueue[:0], useBlk)
+		for head := 0; head < len(bfsQueue); head++ {
+			v := bfsQueue[head]
+			for _, p := range f.blocks[v].preds {
+				if p == domBlk || rpoIdx[p] < 0 || bfsSeen[p] == bfsEpoch {
+					continue
+				}
+				if blkHasCall != nil && blkHasCall[p] {
+					return false
+				}
+				bfsSeen[p] = bfsEpoch
+				bfsQueue = append(bfsQueue, p)
+			}
+		}
+		return true
+	}
+
 	changed := false
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
-		if b.loopDepth == 0 {
+		if b.loopDepth == 0 || (blkHasCall != nil && blkHasCall[bid]) {
 			continue
 		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
-			if nd.dead || nd.op != irLoad || (nd.sub&irMemFlagMask) != 0 || nd.imm32 != 0 || nd.arg0 == railIRNoVal || int(nd.arg0) >= nNodes {
+			if nd.dead || (nd.op != irLoad && nd.op != irStore) || (nd.sub&irMemFlagMask) != 0 || nd.imm32 != 0 || nd.arg0 == railIRNoVal || int(nd.arg0) >= nNodes {
 				continue
 			}
 			if len(f.nodes) >= railIRMaxNodes-8 {
@@ -857,7 +897,7 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 					}
 					cur = f.rpo[idom[cur]]
 					if m := blkMaxEnd[cur]; m != nil {
-						if domEnd, ok := m[base]; ok && domEnd >= needEnd && (maxByteOff < domEnd || memBelow4GiB) {
+						if domEnd, ok := m[base]; ok && domEnd >= needEnd && (maxByteOff < domEnd || memBelow4GiB) && noCallBetween(cur, bid) {
 							return cur, true
 						}
 					}
@@ -889,11 +929,19 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 			} else {
 				nd.sub |= irMemConstBaseFlag
 			}
-			// Reuse hbID on domBlk's own direct loads on base (off <= 4080) so domBlk
-			// does not emit a duplicate `add x16, x26, wBase, uxtw`.
+			// Reuse hbID on domBlk's own direct loads on base that appear after hbID
+			// and have an ARM64-encodable offset so domBlk avoids a duplicate address add.
+			seenHB := false
 			for _, dnid := range f.blocks[domBlk].nodes {
+				if dnid == hbID {
+					seenHB = true
+					continue
+				}
+				if !seenHB {
+					continue
+				}
 				dn := &f.nodes[dnid]
-				if !dn.dead && dn.op == irLoad && (dn.sub&irMemFlagMask) == 0 && dn.arg0 == base && dn.imm32 <= 4080 {
+				if !dn.dead && dn.op == irLoad && (dn.sub&irMemFlagMask) == 0 && dn.arg0 == base && irArm64OffEncodable(dn.sub, dn.imm32) {
 					dn.arg0 = hbID
 					dn.sub |= irMemHostBaseFlag
 				}
@@ -2123,7 +2171,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 				}
 				if !nd.op.isConst() {
 					liveBody++
-					if liveBody > 20 {
+					if liveBody > 32 {
 						okBody = false
 						break
 					}
@@ -2488,7 +2536,7 @@ func (f *irFunc) scheduleTermCondEarly() {
 					markCone(nd.arg2)
 				}
 			case irCall, irCallIndirect, irStore, irMemCopy, irMemFill, irMemGrow, irGlobalGet, irGlobalSet, irMemSize, irHostConstBase, irConstV128, irConstI32, irConstI64, irConstF32, irConstF64, irReloadGap, irUnreachable, irNop:
-			case irCopy, irHostBase, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+			case irCopy, irHostBase, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 				irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 				irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 				irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -2723,6 +2771,10 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			continue
 		}
 
+		baseNodes := len(f.nodes)
+		basePhis := len(f.phis)
+		basePhiInputs := len(f.phiInputs)
+		var addedPhiBlks []uint16
 		// Record last definition per block and construct minimal SSA Phis lazily.
 		for i := range lastDef {
 			lastDef[i] = railIRNoVal
@@ -2772,6 +2824,7 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			f.phis = append(f.phis, irPhiDesc{valID: phiNodeID, local: 0xFFFF, typ: gTyp, block: bid})
 			f.nodes = append(f.nodes, irNode{
 				op: irPhi, typ: gTyp, arg0: phiIdx, arg1: railIRNoVal, arg2: railIRNoVal, block: bid,
+				physReg: regNone, homeSlot: railIRNoSlot,
 			})
 			inVal[bid] = phiNodeID
 			inputs := make([]irPhiInput, len(rp))
@@ -2780,6 +2833,7 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			for i, p := range rp {
 				v := readAtEnd(p)
 				if v == railIRNoVal {
+					f.nodes[phiNodeID].dead = true
 					return railIRNoVal
 				}
 				inputs[i] = irPhiInput{pred: p, val: v}
@@ -2803,6 +2857,7 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			f.phis[phiIdx].inCount = uint16(len(inputs))
 			f.phis[phiIdx].inCap = uint16(len(inputs))
 			f.blocks[bid].phis = append(f.blocks[bid].phis, phiNodeID)
+			addedPhiBlks = append(addedPhiBlks, bid)
 			return phiNodeID
 		}
 
@@ -2834,6 +2889,15 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 			}
 		}
 		if !okG {
+			for i := len(addedPhiBlks) - 1; i >= 0; i-- {
+				pb := &f.blocks[addedPhiBlks[i]]
+				if len(pb.phis) > 0 {
+					pb.phis = pb.phis[:len(pb.phis)-1]
+				}
+			}
+			f.nodes = f.nodes[:baseNodes]
+			f.phis = f.phis[:basePhis]
+			f.phiInputs = f.phiInputs[:basePhiInputs]
 			continue
 		}
 		for _, bid := range f.rpo {

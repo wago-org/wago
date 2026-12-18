@@ -1435,9 +1435,6 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 
 		case 0x1b, 0x1c: // select / select t*
 			if op == 0x1c {
-				if !b.v6GCMode {
-					return errRailIRFallback
-				}
 				nTypes, err := r.U32()
 				if err != nil || nTypes != 1 {
 					return errRailIRFallback
@@ -1446,9 +1443,14 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				if err != nil {
 					return errRailIRFallback
 				}
-				if vt == 0x63 || vt == 0x64 {
-					if _, _, err := r.RefHeapType(); err != nil {
+				if vt != 0x7f && vt != 0x7e && vt != 0x7d && vt != 0x7c {
+					if !b.v6GCMode {
 						return errRailIRFallback
+					}
+					if vt == 0x63 || vt == 0x64 {
+						if _, _, err := r.RefHeapType(); err != nil {
+							return errRailIRFallback
+						}
 					}
 				}
 			}
@@ -2215,7 +2217,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 				continue
 			}
 			calls++
-			if calls > 1 {
+			if calls > 2 {
 				return false, 0, 0
 			}
 			continue
@@ -2238,11 +2240,17 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			return false, 0, 0
 		}
 	}
-	if loops > 0 && (calls > 0 || coldTraps > 0) {
+	if loops > 0 && calls > 0 {
 		return false, 0, 0
 	}
+	if loops > 0 && coldTraps > 0 {
+		if len(body) > 256 {
+			return false, 0, 0
+		}
+		return true, 0, loops
+	}
 	if coldTraps > 0 && calls == 0 && loops == 0 {
-		if len(body) > 192 {
+		if len(body) > 384 {
 			return false, 0, 0
 		}
 		return true, -1, 0 // -1 = cold-trap-only leaf (no live calls)
@@ -2281,9 +2289,9 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	// Leaf callees inline up to 512..640B in loops; callees with 1..2 calls
 	// (e.g. fast-path check + cold panic/grow) use a tighter size cap so we
 	// don't multiply call sites, code size, and compile time.
-	maxInlineNodes := 4096
+	maxInlineNodes := 6144
 	if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 {
-		maxInlineNodes = 1536
+		maxInlineNodes = 2048
 	}
 	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < railIRMaxBlocks-16 {
 		c := &b.m.Code[localIdx]
@@ -2294,7 +2302,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				break
 			}
 		}
-		maxInlineBytes := 160
+		maxInlineBytes := 256
 		if b.loopDepth >= 2 {
 			maxInlineBytes = 640
 		} else if b.loopDepth > 0 || b.inHotCaller {
@@ -2339,7 +2347,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				for _, lr := range c.Locals.Runs {
 					nLoc += int(lr.Count)
 				}
-				if nLoc <= 32 && len(b.valStack) >= p {
+				if nLoc <= 48 && len(b.valStack) >= p {
 					lTypes := irArenaCap[machineType](b.fn.tmpArena, nLoc)
 					typesOK := true
 					for _, pt := range ft.Params {

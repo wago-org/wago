@@ -292,6 +292,12 @@ func (a *Asm) Rbit(rd, rn Reg, w bool) {
 		a.regallocGPWrites(regallocGPMask(rd, false))
 	}
 }
+func (a *Asm) Rev(rd, rn Reg, w bool) {
+	a.word(wbase(w, 0x5AC00800, 0xDAC00C00) | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
 
 // Divide + multiply-subtract (remainder = Rn - (Rn/Rm)*Rm via div then Msub).
 func (a *Asm) Sdiv32(rd, rn, rm Reg) {
