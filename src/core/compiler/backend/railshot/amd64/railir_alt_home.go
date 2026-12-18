@@ -282,11 +282,16 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP reg
 		switch nd.op {
 		case irLoad:
 			markNeeds64(nd.arg0, 0)
+			markNeeds64(nd.arg1, 0)
+			markNeeds64(nd.arg2, 0)
+		case irHostBase, irI64ExtendI32U, irMemGrow, irF32ConvertI32U, irF64ConvertI32U, irGlobalSet:
+			markNeeds64(nd.arg0, 0)
 		case irStore:
 			markNeeds64(nd.arg0, 0)
 			if nd.sub == irMemI64 {
 				markNeeds64(nd.arg1, 0)
 			}
+			markNeeds64(nd.arg2, 0)
 		case irCall:
 			for k := uint16(0); k < nd.arg1; k++ {
 				markNeeds64(f.extraArgs[nd.arg0+k], 0)
@@ -362,6 +367,13 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP reg
 		}
 	}
 
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if (b.term == irTermBrTable || b.term == irTermReturn) && b.termCond != railIRNoVal {
+			markNeeds64(b.termCond, 0)
+		}
+	}
+
 	if len(cands) == 0 {
 		return
 	}
@@ -413,9 +425,9 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP reg
 	var fpLane0Is64 [16]bool
 	var fpLaneBusy [16][4][]irPosRange
 
-	// Build GP host pool for Tier A (all allocatable GP regs, excluding RAX/RDX/RBX/RSP and excludeGP).
-	rawGPHost := [...]Reg{RDI, RSI, RBP, R8, R9, R10, R11, RCX, R12, R13, R14, R15}
-	var gpHostPool [12]Reg
+	// Build GP host pool for Tier A (all allocatable GP regs, excluding scratch RAX/RCX/RDX, RBX/RSP and excludeGP).
+	rawGPHost := [...]Reg{RDI, RSI, RBP, R8, R9, R10, R11, R12, R13, R14, R15}
+	var gpHostPool [11]Reg
 	nGPHost := 0
 	for _, r := range rawGPHost {
 		if !excludeGP.has(r) {

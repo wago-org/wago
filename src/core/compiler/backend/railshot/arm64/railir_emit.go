@@ -230,7 +230,7 @@ func irOpPreservesFlags(op irOp, guardMode bool) bool {
 		irConstI32, irConstI64, irConstF32, irConstF64,
 		irI32Add, irI32Sub, irI32Mul, irI32Umulh,
 		irI32And, irI32Or, irI32Xor, irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
-		irI32Clz, irI32Ctz, irI32Popcnt,
+		irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 		irI64Add, irI64Sub, irI64Mul,
 		irI64And, irI64Or, irI64Xor, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
 		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
@@ -2411,7 +2411,7 @@ func (e *irEmitter) irKnownZeroBits32Depth(v uint16, depth int) uint32 {
 		return kz
 	case irI32Or, irI32Xor:
 		return e.irKnownZeroBits32Depth(nd.arg0, depth-1) & e.irKnownZeroBits32Depth(nd.arg1, depth-1)
-	case irI32Clz, irI32Ctz, irI32Popcnt:
+	case irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap:
 		return 0xFFFFFFC0
 	case irI32ShrU:
 		if nd.arg1 != railIRNoVal && int(nd.arg1) < len(e.ir.nodes) && e.ir.nodes[nd.arg1].op == irConstI32 {
@@ -2789,6 +2789,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.flagsBoolNode = nid
 		e.flagsBoolCond = cc
 
+	case irI32Bswap:
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		a.Rev(d, r0, true)
+		e.commitGP(nd, d)
 	case irI32Clz:
 		r0 := e.loadGP(nd.arg0, X1)
 		d := e.destGP(nd, X1)
@@ -5068,7 +5073,7 @@ func (e *irEmitter) collectGCRootsAtPos(blk uint16, pos int32, regToOff *[32]int
 				if nodeUsesVal(nd.arg0, target) || nodeUsesVal(nd.arg1, target) || (nd.sub&irMemConstBaseFlag != 0 && nodeUsesVal(nd.arg2, target)) {
 					return true
 				}
-			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 				irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 				irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 				irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -7822,7 +7827,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		hasFallMoves := len(fGP)+len(fFP) > 0
 
 		// Helper for single-instruction TBZ/TBNZ (14-bit displacement, ±32KB).
-		canB14 := len(e.ir.nodes) < 1200
+		canB14 := len(e.ir.nodes) < 1800
 		tryEmitBitTestBranch := func(cnd *irNode, invert bool) (at int, ok bool) {
 			if !canB14 {
 				return 0, false
@@ -8956,6 +8961,7 @@ func tryCompileRailIR(
 	ir.peepholeUmulh()
 	ir.peepholeDeMorgan()
 	ir.peepholeRangeChecks()
+	ir.peepholeBswap32()
 	allowPMULL := shared.ARM64SupportsPMULL()
 	if sc != nil {
 		allowPMULL = sc.arm64Features.Has(shared.ARM64PMULL)

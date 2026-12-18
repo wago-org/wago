@@ -110,10 +110,13 @@ func (f *irFunc) peepholeRangeChecks() {
 		if !is64 {
 			switch op {
 			case irI32GeU:
-				if !wantInside {
+				if wantInside {
+					return cmpBound{x: x, isLo: true, val: c}, true
+				}
+				if uint32(c) == 0 {
 					return cmpBound{}, false
 				}
-				return cmpBound{x: x, isLo: true, val: c}, true
+				return cmpBound{x: x, isLo: false, val: uint64(uint32(c) - 1)}, true
 			case irI32GtU:
 				if wantInside {
 					if uint32(c) == 0xFFFFFFFF {
@@ -139,10 +142,13 @@ func (f *irFunc) peepholeRangeChecks() {
 				}
 				return cmpBound{x: x, isLo: true, val: c}, true
 			case irI32GeS:
-				if !wantInside {
+				if wantInside {
+					return cmpBound{x: x, signed: true, isLo: true, val: uint64(uint32(c))}, true
+				}
+				if int32(c) == -0x80000000 {
 					return cmpBound{}, false
 				}
-				return cmpBound{x: x, signed: true, isLo: true, val: uint64(uint32(c))}, true
+				return cmpBound{x: x, signed: true, isLo: false, val: uint64(uint32(int32(c) - 1))}, true
 			case irI32GtS:
 				if wantInside {
 					if int32(c) == 0x7FFFFFFF {
@@ -173,10 +179,13 @@ func (f *irFunc) peepholeRangeChecks() {
 		// 64-bit
 		switch op {
 		case irI64GeU:
-			if !wantInside {
+			if wantInside {
+				return cmpBound{x: x, is64: true, isLo: true, val: c}, true
+			}
+			if c == 0 {
 				return cmpBound{}, false
 			}
-			return cmpBound{x: x, is64: true, isLo: true, val: c}, true
+			return cmpBound{x: x, is64: true, isLo: false, val: c - 1}, true
 		case irI64GtU:
 			if wantInside {
 				if c == ^uint64(0) {
@@ -202,10 +211,13 @@ func (f *irFunc) peepholeRangeChecks() {
 			}
 			return cmpBound{x: x, is64: true, isLo: true, val: c}, true
 		case irI64GeS:
-			if !wantInside {
+			if wantInside {
+				return cmpBound{x: x, is64: true, signed: true, isLo: true, val: c}, true
+			}
+			if int64(c) == -0x8000000000000000 {
 				return cmpBound{}, false
 			}
-			return cmpBound{x: x, is64: true, signed: true, isLo: true, val: c}, true
+			return cmpBound{x: x, is64: true, signed: true, isLo: false, val: uint64(int64(c) - 1)}, true
 		case irI64GtS:
 			if wantInside {
 				if int64(c) == 0x7FFFFFFFFFFFFFFF {
@@ -410,10 +422,22 @@ func (f *irFunc) foldKnownBoundOffsets() {
 				op = irI32GtS
 			case irI32LtS:
 				op = irI32GeS
+			case irI32Eq:
+				op = irI32Ne
+			case irI32Ne:
+				op = irI32Eq
 			default:
 				return 0, false
 			}
 		} else {
+			if step == 1 && preVal <= 0x7FFFFFFE {
+				if (lhs == target || lhs == backVal) && op == irI32LtS {
+					return 0x7FFFFFFF, true
+				}
+				if (rhs == target || rhs == backVal) && op == irI32GtS {
+					return 0x7FFFFFFF, true
+				}
+			}
 			return 0, false
 		}
 		// Normalize so variable is on lhs and constant on rhs.
@@ -442,6 +466,14 @@ func (f *irFunc) foldKnownBoundOffsets() {
 				op = irI32LeS
 			}
 		} else {
+			if step == 1 && preVal <= 0x7FFFFFFE {
+				if (lhs == target || lhs == backVal) && op == irI32LtS {
+					return 0x7FFFFFFF, true
+				}
+				if (rhs == target || rhs == backVal) && op == irI32GtS {
+					return 0x7FFFFFFF, true
+				}
+			}
 			return 0, false
 		}
 		var maxU uint64
@@ -463,6 +495,15 @@ func (f *irFunc) foldKnownBoundOffsets() {
 				return 0, false
 			}
 			maxU = uint64(c)
+		case irI32Ne:
+			if uint64(c) <= preVal || (uint64(c)-preVal)%step != 0 {
+				return 0, false
+			}
+			if v == backVal {
+				maxU = uint64(c) - step
+			} else {
+				maxU = uint64(c)
+			}
 		default:
 			return 0, false
 		}
@@ -580,10 +621,42 @@ func (f *irFunc) foldKnownBoundOffsets() {
 		return 0, false
 	}
 
+	foldedConstBranch := false
 	for _, bid := range f.rpo {
 		for _, nid := range f.blocks[bid].nodes {
 			nd := &f.nodes[nid]
-			if nd.dead || (nd.op != irLoad && nd.op != irStore) || (nd.sub&irMemFlagMask) != 0 ||
+			if nd.dead {
+				continue
+			}
+			if (nd.op == irI32LtS || nd.op == irI32GeS || nd.op == irI32GtS || nd.op == irI32LeS) &&
+				nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal &&
+				int(nd.arg0) < nNodes && int(nd.arg1) < nNodes {
+				var x uint16 = railIRNoVal
+				var constRes uint64
+				if (nd.op == irI32LtS || nd.op == irI32GeS) && f.nodes[nd.arg1].op == irConstI32 && uint32(f.nodes[nd.arg1].imm64) == 0 {
+					x = nd.arg0
+					if nd.op == irI32GeS {
+						constRes = 1
+					}
+				} else if (nd.op == irI32GtS || nd.op == irI32LeS) && f.nodes[nd.arg0].op == irConstI32 && uint32(f.nodes[nd.arg0].imm64) == 0 {
+					x = nd.arg1
+					if nd.op == irI32LeS {
+						constRes = 1
+					}
+				}
+				if x != railIRNoVal {
+					if maxX, ok := knownMaxVal(x); ok && maxX <= 0x7FFFFFFF {
+						nd.op = irConstI32
+						nd.imm64 = constRes
+						nd.arg0 = railIRNoVal
+						nd.arg1 = railIRNoVal
+						nd.remat = true
+						foldedConstBranch = true
+						continue
+					}
+				}
+			}
+			if (nd.op != irLoad && nd.op != irStore) || (nd.sub&irMemFlagMask) != 0 ||
 				nd.arg0 == railIRNoVal || int(nd.arg0) >= nNodes {
 				continue
 			}
@@ -614,6 +687,9 @@ func (f *irFunc) foldKnownBoundOffsets() {
 			nd.arg0 = idx
 			nd.imm32 = uint32(comb)
 		}
+	}
+	if foldedConstBranch {
+		f.computeRPO()
 	}
 }
 
@@ -777,6 +853,194 @@ func (f *irFunc) forwardDominatedLoads() {
 			nd.arg0 = src32
 			nd.arg1 = cID
 			nd.arg2 = railIRNoVal
+		}
+	}
+}
+
+// peepholeBswap32 folds canonical 32-bit byte-swap idioms (rotate+mask or
+// 4-way shift+mask) into a single irI32Bswap instruction (BSWAP r32).
+func (f *irFunc) peepholeBswap32() {
+	nNodes := len(f.nodes)
+	if nNodes < 5 {
+		return
+	}
+	const32 := func(id uint16) (uint32, bool) {
+		if id == railIRNoVal || int(id) >= nNodes {
+			return 0, false
+		}
+		nd := &f.nodes[id]
+		if nd.op == irConstI32 {
+			return uint32(nd.imm64), true
+		}
+		return 0, false
+	}
+	matchAndMask := func(id uint16) (uint16, uint32, bool) {
+		if id == railIRNoVal || int(id) >= nNodes {
+			return 0, 0, false
+		}
+		nd := &f.nodes[id]
+		if nd.dead || nd.op != irI32And {
+			return 0, 0, false
+		}
+		if c, ok := const32(nd.arg1); ok {
+			return nd.arg0, c, true
+		}
+		if c, ok := const32(nd.arg0); ok {
+			return nd.arg1, c, true
+		}
+		return 0, 0, false
+	}
+	// matchRotRight normalizes rotl(x, k) -> rotr(x, (32-k)&31) and rotr(x, k) -> rotr(x, k&31).
+	matchRotRight := func(id uint16) (uint16, uint32, bool) {
+		if id == railIRNoVal || int(id) >= nNodes {
+			return 0, 0, false
+		}
+		nd := &f.nodes[id]
+		if nd.dead || (nd.op != irI32Rotr && nd.op != irI32Rotl) {
+			return 0, 0, false
+		}
+		k, ok := const32(nd.arg1)
+		if !ok {
+			return 0, 0, false
+		}
+		k &= 31
+		if nd.op == irI32Rotl {
+			k = (32 - k) & 31
+		}
+		return nd.arg0, k, true
+	}
+	// matchBswapHalf returns (x, halfKind) where:
+	//   halfKind == 1: [B0, 0, B2, 0] = rotr(x & 0x00ff00ff, 8) or rotr(x, 8) & 0xff00ff00
+	//   halfKind == 2: [0, B1, 0, B3] = rotr(x & 0xff00ff00, 24) or rotr(x, 24) & 0x00ff00ff
+	matchBswapHalf := func(id uint16) (uint16, uint8) {
+		if rArg, k, ok := matchRotRight(id); ok {
+			if x, m, ok2 := matchAndMask(rArg); ok2 {
+				if k == 8 && m == 0x00ff00ff {
+					return x, 1
+				}
+				if k == 24 && m == 0xff00ff00 {
+					return x, 2
+				}
+			}
+		}
+		if aArg, m, ok := matchAndMask(id); ok {
+			if x, k, ok2 := matchRotRight(aArg); ok2 {
+				if k == 8 && m == 0xff00ff00 {
+					return x, 1
+				}
+				if k == 24 && m == 0x00ff00ff {
+					return x, 2
+				}
+			}
+		}
+		return railIRNoVal, 0
+	}
+	// matchShiftByte returns (x, byteBit) where byteBit is bitmask 1<<dstByte:
+	//   dstByte 3 (bit 8): shl(x, 24)
+	//   dstByte 2 (bit 4): shl(x & 0xff00, 8) or (shl(x, 8) & 0xff0000)
+	//   dstByte 1 (bit 2): (shr_u(x, 8) & 0xff00) or shr_u(x & 0xff0000, 8)
+	//   dstByte 0 (bit 1): shr_u(x, 24)
+	matchShiftByte := func(id uint16) (uint16, uint8) {
+		if id == railIRNoVal || int(id) >= nNodes {
+			return railIRNoVal, 0
+		}
+		nd := &f.nodes[id]
+		if nd.dead {
+			return railIRNoVal, 0
+		}
+		switch nd.op {
+		case irI32Shl:
+			if k, ok := const32(nd.arg1); ok {
+				k &= 31
+				if k == 24 {
+					return nd.arg0, 8
+				}
+				if k == 8 {
+					if x, m, ok2 := matchAndMask(nd.arg0); ok2 && m == 0x0000ff00 {
+						return x, 4
+					}
+				}
+			}
+		case irI32ShrU:
+			if k, ok := const32(nd.arg1); ok {
+				k &= 31
+				if k == 24 {
+					return nd.arg0, 1
+				}
+				if k == 8 {
+					if x, m, ok2 := matchAndMask(nd.arg0); ok2 && m == 0x00ff0000 {
+						return x, 2
+					}
+				}
+			}
+		case irI32And:
+			if aArg, m, ok := matchAndMask(id); ok && int(aArg) < nNodes {
+				an := &f.nodes[aArg]
+				if !an.dead {
+					if m == 0x00ff0000 && an.op == irI32Shl {
+						if k, ok2 := const32(an.arg1); ok2 && (k&31) == 8 {
+							return an.arg0, 4
+						}
+					} else if m == 0x0000ff00 && an.op == irI32ShrU {
+						if k, ok2 := const32(an.arg1); ok2 && (k&31) == 8 {
+							return an.arg0, 2
+						}
+					}
+				}
+			}
+		}
+		return railIRNoVal, 0
+	}
+
+	var collectOrBytes func(id uint16, depth int) (uint16, uint8, bool)
+	collectOrBytes = func(id uint16, depth int) (uint16, uint8, bool) {
+		if depth > 4 || id == railIRNoVal || int(id) >= nNodes {
+			return railIRNoVal, 0, false
+		}
+		if x, bm := matchShiftByte(id); bm != 0 {
+			return x, bm, true
+		}
+		nd := &f.nodes[id]
+		if nd.dead || nd.op != irI32Or {
+			return railIRNoVal, 0, false
+		}
+		x0, m0, ok0 := collectOrBytes(nd.arg0, depth+1)
+		if !ok0 {
+			return railIRNoVal, 0, false
+		}
+		x1, m1, ok1 := collectOrBytes(nd.arg1, depth+1)
+		if !ok1 || x0 != x1 || (m0&m1) != 0 {
+			return railIRNoVal, 0, false
+		}
+		return x0, m0 | m1, true
+	}
+
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op != irI32Or {
+				continue
+			}
+			// Idiom 1: rotate + mask (2 halves).
+			x0, h0 := matchBswapHalf(nd.arg0)
+			if h0 != 0 {
+				x1, h1 := matchBswapHalf(nd.arg1)
+				if h1 != 0 && x0 == x1 && (h0|h1) == 3 {
+					nd.op = irI32Bswap
+					nd.arg0 = x0
+					nd.arg1 = railIRNoVal
+					nd.arg2 = railIRNoVal
+					continue
+				}
+			}
+			// Idiom 2: 4-way shift + mask tree.
+			if x, mask, ok := collectOrBytes(nid, 0); ok && mask == 0xF {
+				nd.op = irI32Bswap
+				nd.arg0 = x
+				nd.arg1 = railIRNoVal
+				nd.arg2 = railIRNoVal
+			}
 		}
 	}
 }

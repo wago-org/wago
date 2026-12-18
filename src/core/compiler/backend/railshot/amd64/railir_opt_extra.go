@@ -2416,7 +2416,7 @@ func (f *irFunc) elimRedundantZeroExt() {
 			irI32Add, irI32Sub, irI32Mul,
 			irI32And, irI32Or, irI32Xor,
 			irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
-			irI32Clz, irI32Ctz, irI32Popcnt,
+			irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 			irI32WrapI64, irI32Extend8S, irI32Extend16S,
 			irI32Eqz, irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
 			irI64Eqz, irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU,

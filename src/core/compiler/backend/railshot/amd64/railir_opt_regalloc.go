@@ -241,7 +241,7 @@ func (f *irFunc) runDCE() {
 			if nd.sub&irMemConstBaseFlag != 0 {
 				mark(nd.arg2)
 			}
-		case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+		case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 			irI64Clz, irI64Ctz, irI64Popcnt,
 			irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 			irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -3556,7 +3556,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				if nd.sub&irMemConstBaseFlag != 0 {
 					scanCrossUse(bid, nd.arg2)
 				}
-			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 				irI64Clz, irI64Ctz, irI64Popcnt,
 				irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 				irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -3672,7 +3672,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					if nd.sub&irMemConstBaseFlag != 0 {
 						markUse(bid, nd.arg2)
 					}
-				case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+				case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 					irI64Clz, irI64Ctz, irI64Popcnt,
 					irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 					irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -3876,7 +3876,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				if nd.sub&irMemConstBaseFlag != 0 {
 					extend(nd.arg2, usePos)
 				}
-			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 				irI64Clz, irI64Ctz, irI64Popcnt,
 				irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 				irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -4244,7 +4244,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				case irStore:
 					setCur(nd.arg0)
 					setCur(nd.arg1)
-				case irCopy, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt,
+				case irCopy, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 					irI64Clz, irI64Ctz, irI64Popcnt,
 					irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 					irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -4416,7 +4416,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		// Chaitin-Briggs / Wimmer-Franz spill-cost density in uint64 (no wraparound!).
 		// Dampen very short spans (+64) so 1-use temps do not evict hot loop variables.
 		span := uint64(ivEnd[v] - ivStart[v] + 64)
-		if (nd.op == irPhi || nd.op == irParam || (hasHighFanout && gepBaseFanout[v] >= 3)) && span > 256 {
+		if (nd.op == irPhi || (nd.op == irParam && w >= 32) || (hasHighFanout && gepBaseFanout[v] >= 3)) && span > 256 {
 			span = 256
 		}
 		density := (w * 1024) / span
@@ -6791,6 +6791,79 @@ func (f *irFunc) peepholeUmulh() {
 			}
 			var termsBuf [5]uint16
 			terms := flattenAdd(nid, termsBuf[:0], 5)
+			if len(terms) == 3 {
+				pHHIdx := -1
+				var aVal, bVal uint16
+				for i, t := range terms {
+					if ok, h0, x0, h1, x1 := matchHalfProd(t); ok && h0 && h1 {
+						pHHIdx = i
+						aVal, bVal = x0, x1
+						break
+					}
+				}
+				if pHHIdx >= 0 {
+					var hiPair [2]uint16
+					hiCnt := 0
+					for i, t := range terms {
+						if i == pHHIdx {
+							continue
+						}
+						inner, ok := isHi32(t)
+						if !ok || hiCnt >= 2 {
+							hiCnt = -1
+							break
+						}
+						hiPair[hiCnt] = inner
+						hiCnt++
+					}
+					if hiCnt == 2 {
+						match3Term := func(tID, uID uint16) bool {
+							if int(tID) >= nNodes || int(uID) >= nNodes {
+								return false
+							}
+							tn, un := &f.nodes[tID], &f.nodes[uID]
+							if tn.dead || un.dead || tn.op != irI64Add || un.op != irI64Add {
+								return false
+							}
+							var pCross1, pLL uint16 = railIRNoVal, railIRNoVal
+							checkT := func(x, y uint16) bool {
+								ll, ok := isHi32(y)
+								if !ok || !isProdOf(ll, false, aVal, false, bVal) {
+									return false
+								}
+								if isProdOf(x, true, aVal, false, bVal) || isProdOf(x, false, aVal, true, bVal) {
+									pCross1, pLL = x, ll
+									return true
+								}
+								return false
+							}
+							if !checkT(tn.arg0, tn.arg1) && !checkT(tn.arg1, tn.arg0) {
+								return false
+							}
+							wantHiA := !isProdOf(pCross1, true, aVal, false, bVal)
+							wantHiB := !wantHiA
+							checkU := func(x, y uint16) bool {
+								loT, ok := isLo32(y)
+								if !ok || loT != tID {
+									return false
+								}
+								return isProdOf(x, wantHiA, aVal, wantHiB, bVal)
+							}
+							if checkU(un.arg0, un.arg1) || checkU(un.arg1, un.arg0) {
+								loMatches = append(loMatches, loMatch{pLL: pLL, c: uID, a: aVal, b: bVal})
+								return true
+							}
+							return false
+						}
+						if match3Term(hiPair[0], hiPair[1]) || match3Term(hiPair[1], hiPair[0]) {
+							nd.op = irI64Umulh
+							nd.arg0 = aVal
+							nd.arg1 = bVal
+							continue
+						}
+					}
+				}
+			}
 			if len(terms) == 4 {
 				pHHIdx := -1
 				var aVal, bVal uint16
@@ -7372,7 +7445,9 @@ func (f *irFunc) lowerLoopConstDivRem() bool {
 			if (nd.op == irI32DivU || nd.op == irI32RemU) && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
 				d := uint32(f.nodes[nd.arg1].imm64)
 				if d >= 3 && (d&(d-1)) != 0 {
-					if magic, shift, add := railcore.MagicU(uint64(d), 32); !add && shift < 32 {
+					magic, shift, add := railcore.MagicU(uint64(d), 32)
+					use64Magic := add || shift >= 32
+					if !use64Magic || len(f.nodes) < railIRMaxNodes-24 {
 						x := nd.arg0
 						isRem := nd.op == irI32RemU
 						key := divKey{is64: false, x: x, d: uint64(d)}
@@ -7381,30 +7456,67 @@ func (f *irFunc) lowerLoopConstDivRem() bool {
 						}
 						qID, haveQ := qCache[key]
 						if !haveQ {
-							cMag := uint16(len(f.nodes))
-							f.nodes = append(f.nodes, irNode{
-								op: irConstI32, typ: mtI32, imm64: magic, block: bid,
-								physReg: regNone, homeSlot: railIRNoSlot, remat: false,
-							})
-							newNodes = append(newNodes, cMag)
-							if !isRem {
-								nd = &f.nodes[nid]
-								nd.op = irI32Umulh
-								nd.sub = uint8(shift)
-								nd.arg0 = x
-								nd.arg1 = cMag
-								qCache[key] = nid
-								newNodes = append(newNodes, nid)
-								changed = true
-								continue
+							if !use64Magic {
+								cMag := uint16(len(f.nodes))
+								f.nodes = append(f.nodes, irNode{
+									op: irConstI32, typ: mtI32, imm64: magic, block: bid,
+									physReg: regNone, homeSlot: railIRNoSlot, remat: false,
+								})
+								newNodes = append(newNodes, cMag)
+								if !isRem {
+									nd = &f.nodes[nid]
+									nd.op = irI32Umulh
+									nd.sub = uint8(shift)
+									nd.arg0 = x
+									nd.arg1 = cMag
+									qCache[key] = nid
+									newNodes = append(newNodes, nid)
+									changed = true
+									continue
+								}
+								qID = uint16(len(f.nodes))
+								f.nodes = append(f.nodes, irNode{
+									op: irI32Umulh, typ: mtI32, sub: uint8(shift), arg0: x, arg1: cMag, block: bid,
+									physReg: regNone, homeSlot: railIRNoSlot,
+								})
+								newNodes = append(newNodes, qID)
+								qCache[key] = qID
+							} else {
+								mag64 := (^uint64(0))/uint64(d) + 1
+								cMag64 := uint16(len(f.nodes))
+								f.nodes = append(f.nodes, irNode{
+									op: irConstI64, typ: mtI64, imm64: mag64, block: bid,
+									physReg: regNone, homeSlot: railIRNoSlot, remat: false,
+								})
+								x64 := uint16(len(f.nodes))
+								f.nodes = append(f.nodes, irNode{
+									op: irI64ExtendI32U, typ: mtI64, arg0: x, arg1: railIRNoVal, block: bid,
+									physReg: regNone, homeSlot: railIRNoSlot,
+								})
+								q64 := uint16(len(f.nodes))
+								f.nodes = append(f.nodes, irNode{
+									op: irI64Umulh, typ: mtI64, arg0: x64, arg1: cMag64, block: bid,
+									physReg: regNone, homeSlot: railIRNoSlot,
+								})
+								newNodes = append(newNodes, cMag64, x64, q64)
+								if !isRem {
+									nd = &f.nodes[nid]
+									nd.op = irI32WrapI64
+									nd.arg0 = q64
+									nd.arg1 = railIRNoVal
+									qCache[key] = nid
+									newNodes = append(newNodes, nid)
+									changed = true
+									continue
+								}
+								qID = uint16(len(f.nodes))
+								f.nodes = append(f.nodes, irNode{
+									op: irI32WrapI64, typ: mtI32, arg0: q64, arg1: railIRNoVal, block: bid,
+									physReg: regNone, homeSlot: railIRNoSlot,
+								})
+								newNodes = append(newNodes, qID)
+								qCache[key] = qID
 							}
-							qID = uint16(len(f.nodes))
-							f.nodes = append(f.nodes, irNode{
-								op: irI32Umulh, typ: mtI32, sub: uint8(shift), arg0: x, arg1: cMag, block: bid,
-								physReg: regNone, homeSlot: railIRNoSlot,
-							})
-							newNodes = append(newNodes, qID)
-							qCache[key] = qID
 						} else if !isRem {
 							if remap == nil {
 								remap = make(map[uint16]uint16, 4)

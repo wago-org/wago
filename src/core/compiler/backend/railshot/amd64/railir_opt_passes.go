@@ -995,7 +995,7 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 				}
 				blkHasCall[bid] = true
 			}
-			if !hasCand && b.loopDepth > 0 && nd.op == irLoad && (nd.sub&irMemFlagMask) == 0 && nd.imm32 == 0 &&
+			if !hasCand && b.loopDepth > 0 && (nd.op == irLoad || nd.op == irStore) && (nd.sub&irMemFlagMask) == 0 && nd.imm32 == 0 &&
 				nd.arg0 != railIRNoVal && int(nd.arg0) < len(f.nodes) && f.nodes[nd.arg0].op == irI32Add {
 				hasCand = true
 			}
@@ -1314,7 +1314,7 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
-			if nd.dead || nd.op != irLoad || (nd.sub&irMemFlagMask) != 0 || nd.imm32 != 0 || nd.arg0 == railIRNoVal || int(nd.arg0) >= nNodes {
+			if nd.dead || (nd.op != irLoad && nd.op != irStore) || (nd.sub&irMemFlagMask) != 0 || nd.imm32 != 0 || nd.arg0 == railIRNoVal || int(nd.arg0) >= nNodes {
 				continue
 			}
 			if len(f.nodes) >= railIRMaxNodes-8 {
