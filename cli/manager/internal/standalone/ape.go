@@ -191,6 +191,9 @@ func validateTargetToolchainsAndCore(request Request, targets []Target, modeLabe
 		}
 		for _, target := range targets {
 			if !target.supportsTinyGo() {
+				if !request.APE && len(targets) == 1 {
+					return fmt.Errorf("TinyGo standalone executables are not supported for target %s", target)
+				}
 				return fmt.Errorf("TinyGo %s standalone executables do not support target %s (supported: linux/amd64, linux/arm64, darwin/arm64)", modeLabel, target)
 			}
 		}
@@ -203,6 +206,9 @@ func validateTargetToolchainsAndCore(request Request, targets []Target, modeLabe
 			}
 		}
 		if len(unsupported) != 0 {
+			if !request.APE && len(targets) == 1 {
+				return fmt.Errorf("WebAssembly Core 3 is not supported for target %s", unsupported[0])
+			}
 			return fmt.Errorf("WebAssembly Core 3 is not supported for target(s) %s; pass --target linux/amd64,linux/arm64,darwin/arm64 or omit --core 3", strings.Join(unsupported, ", "))
 		}
 	}
