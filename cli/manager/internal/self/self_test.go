@@ -130,6 +130,37 @@ func TestSelfUpdateSynchronizesManagedPluginBuildSource(t *testing.T) {
 	}
 }
 
+func TestSelfUpdateChannelOverrideResolvesRequestedChannel(t *testing.T) {
+	fakeReleaseVerification(t)
+	executable := filepath.Join(t.TempDir(), "wago")
+	if err := os.WriteFile(executable, []byte("manager"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var gotChannel string
+	selfUpdateChannelUsing(
+		"v0.1.0-beta.18",
+		"canary",
+		executable,
+		false,
+		func(channel string, _ *managerprogress.Progress) (string, bool, error) {
+			gotChannel = channel
+			return "canary@2ff00ddd12345678901234567890123456789012", true, nil
+		},
+		func(_ string, dest string, _ bool, _ *managerprogress.Progress) error {
+			return os.WriteFile(dest, []byte("updated manager"), 0o755)
+		},
+		func(_, dest string, _ *managerprogress.Progress) error {
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(dest, "go.mod"), []byte("module github.com/wago-org/wago\n"), 0o644)
+		},
+	)
+	if gotChannel != "canary" {
+		t.Fatalf("resolved channel = %q, want canary", gotChannel)
+	}
+}
+
 func TestSelfUninstallModePickerUsesRadioButtonsAndDefaultsFull(t *testing.T) {
 	p := selfUninstallModePicker()
 	if got := p.Selected(); got != string(Full) {

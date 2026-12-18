@@ -832,7 +832,11 @@ func (e commandEnvironment) UpdateEverything(options updatecmd.Options) {
 	}
 	activeRuntime := managerversion.ActiveVersion(e.dirs())
 	if options.Manager {
-		managerself.UpdateContext(e.context(), versionString(), managerself.ExecutablePath(), options.Force)
+		managerChannel := options.Channel
+		if managerChannel == "" && (activeRuntime == "canary" || activeRuntime == "beta") {
+			managerChannel = activeRuntime
+		}
+		managerself.UpdateChannelContext(e.context(), versionString(), managerChannel, managerself.ExecutablePath(), options.Force)
 	}
 	if options.Runtime {
 		channel := options.Channel
