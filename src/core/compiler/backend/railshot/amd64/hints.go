@@ -185,10 +185,10 @@ type loopIntConstHintEntry struct {
 }
 
 type funcHintSidecar struct {
-	inlineCaller    *inlineCallerHints
-	localScore      []uint32
-	localLastGet    []uint32
-	localEventMeta  []uint32 // ordered localStart, packed event summary pairs
+	inlineCaller       *inlineCallerHints
+	localScore         []uint32
+	localLastGet       []uint32
+	localEventMeta     []uint32 // ordered localStart, packed event summary pairs
 	sparseGlobals      []shared.GlobalHint
 	residencyShadow    []shared.ResidencyShadowEntry
 	loopIntConsts      []loopIntConstHintEntry

@@ -1765,6 +1765,9 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 	if !ok || !sigFitsRegABI(ft) || len(ft.Results) > 1 {
 		return errRailIRFallback
 	}
+	if target, tok := b.m.TypeSubType(typeIdx); !tok || !target.Final {
+		return errRailIRFallback
+	}
 	if _, ok := b.m.StructuralTypeKeyChecked(typeIdx); !ok {
 		return errRailIRFallback
 	}
