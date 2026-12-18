@@ -42,178 +42,14 @@ func DefaultAPETargets() []Target {
 	}
 }
 
-// ResolveAPETargets resolves Cosmopolitan-style --ape-os / --ape-arch selectors
-// or an explicit --ape-targets list into Wago-supported targets and optional BIOS MBR support.
+// ResolveAPETargets resolves --os / --arch selectors or an explicit --target
+// list into Wago-supported APE targets and optional BIOS MBR support.
 func ResolveAPETargets(osSpec, archSpec, targetsSpec string, tinygo bool) ([]Target, bool, error) {
-	osSpec = strings.TrimSpace(osSpec)
-	archSpec = strings.TrimSpace(archSpec)
-	targetsSpec = strings.TrimSpace(targetsSpec)
-	if osSpec == "" && archSpec == "" && targetsSpec == "" {
-		if tinygo {
-			return defaultTinyGoAPETargets(), false, nil
-		}
-		return DefaultAPETargets(), false, nil
-	}
-	if targetsSpec != "" && (osSpec != "" || archSpec != "") {
-		return nil, false, fmt.Errorf("cannot combine --ape-targets with --ape-os or --ape-arch")
-	}
-	if strings.EqualFold(targetsSpec, "all") || (strings.EqualFold(osSpec, "all") && archSpec == "") {
-		return []Target{
-			{OS: "windows", Arch: "amd64"},
-			{OS: "linux", Arch: "amd64"},
-			{OS: "linux", Arch: "arm64"},
-			{OS: "linux", Arch: "riscv64"},
-			{OS: "darwin", Arch: "amd64"},
-			{OS: "darwin", Arch: "arm64"},
-		}, true, nil
-	}
-	if targetsSpec != "" {
-		return parseExplicitAPETargets(targetsSpec)
-	}
-
-	oses, bios, err := parseAPEOSList(osSpec)
+	sel, err := ResolveTargets(osSpec, archSpec, targetsSpec, true, tinygo)
 	if err != nil {
 		return nil, false, err
 	}
-	arches, err := parseAPEArchList(archSpec)
-	if err != nil {
-		return nil, false, err
-	}
-	isPresetOS := strings.EqualFold(osSpec, "all") || strings.EqualFold(osSpec, "unix") || strings.EqualFold(osSpec, "default") || osSpec == ""
-	isPresetArch := strings.EqualFold(archSpec, "all") || strings.EqualFold(archSpec, "default") || archSpec == ""
-
-	seen := map[Target]bool{}
-	var targets []Target
-	for _, osName := range oses {
-		for _, archName := range arches {
-			// In os x arch matrix selection, Windows uses windows/amd64 PE32+ at offset 0
-			// (which runs natively on x64 and via Prism on ARM64 Windows).
-			if osName == "windows" && archName != "amd64" {
-				continue
-			}
-			t, parseErr := ParseTarget(osName + "/" + archName)
-			if parseErr != nil {
-				if isPresetOS || isPresetArch {
-					continue
-				}
-				return nil, false, fmt.Errorf("APE target %s/%s is not supported by Wago: %w", osName, archName, parseErr)
-			}
-			if !seen[t] {
-				seen[t] = true
-				targets = append(targets, t)
-			}
-		}
-	}
-	if len(targets) == 0 && !bios {
-		return nil, false, fmt.Errorf("APE target selection produced no Wago-supported targets")
-	}
-	return targets, bios, nil
-}
-
-func parseExplicitAPETargets(spec string) ([]Target, bool, error) {
-	switch strings.ToLower(strings.TrimSpace(spec)) {
-	case "default":
-		return DefaultAPETargets(), false, nil
-	case "unix":
-		return []Target{
-			{OS: "linux", Arch: "amd64"},
-			{OS: "linux", Arch: "arm64"},
-			{OS: "darwin", Arch: "amd64"},
-			{OS: "darwin", Arch: "arm64"},
-		}, false, nil
-	}
-	seen := map[Target]bool{}
-	var targets []Target
-	bios := false
-	for _, raw := range strings.Split(spec, ",") {
-		tok := strings.TrimSpace(raw)
-		if tok == "" {
-			continue
-		}
-		if strings.EqualFold(tok, "bios") {
-			bios = true
-			continue
-		}
-		t, err := ParseTarget(tok)
-		if err != nil {
-			return nil, false, fmt.Errorf("APE target %s is not supported by Wago: %w", tok, err)
-		}
-		if !seen[t] {
-			seen[t] = true
-			targets = append(targets, t)
-		}
-	}
-	if len(targets) == 0 && !bios {
-		return nil, false, fmt.Errorf("APE target selection produced no Wago-supported targets")
-	}
-	return targets, bios, nil
-}
-
-func parseAPEOSList(spec string) ([]string, bool, error) {
-	switch strings.ToLower(strings.TrimSpace(spec)) {
-	case "", "default":
-		return []string{"windows", "linux", "darwin"}, false, nil
-	case "unix":
-		return []string{"linux", "darwin"}, false, nil
-	case "all":
-		return []string{"windows", "linux", "darwin"}, true, nil
-	}
-	var oses []string
-	seen := map[string]bool{}
-	bios := false
-	for _, raw := range strings.Split(spec, ",") {
-		tok := strings.ToLower(strings.TrimSpace(raw))
-		if tok == "" {
-			continue
-		}
-		switch tok {
-		case "bios":
-			bios = true
-		case "windows", "linux", "darwin":
-			if !seen[tok] {
-				seen[tok] = true
-				oses = append(oses, tok)
-			}
-		case "freebsd", "netbsd", "openbsd":
-			return nil, false, fmt.Errorf("APE OS %q is not supported by Wago (supported: windows, darwin, linux, bios)", tok)
-		default:
-			return nil, false, fmt.Errorf("unknown APE OS %q (supported: windows, darwin, linux, bios)", tok)
-		}
-	}
-	return oses, bios, nil
-}
-
-func parseAPEArchList(spec string) ([]string, error) {
-	switch strings.ToLower(strings.TrimSpace(spec)) {
-	case "", "default":
-		return []string{"amd64", "arm64"}, nil
-	case "all":
-		return []string{"amd64", "arm64", "riscv64"}, nil
-	}
-	var arches []string
-	seen := map[string]bool{}
-	for _, raw := range strings.Split(spec, ",") {
-		tok := strings.ToLower(strings.TrimSpace(raw))
-		if tok == "" {
-			continue
-		}
-		switch tok {
-		case "x86_64", "x64":
-			tok = "amd64"
-		case "aarch64":
-			tok = "arm64"
-		}
-		switch tok {
-		case "amd64", "arm64", "riscv64":
-			if !seen[tok] {
-				seen[tok] = true
-				arches = append(arches, tok)
-			}
-		default:
-			return nil, fmt.Errorf("unknown APE arch %q (supported: amd64, arm64, riscv64)", tok)
-		}
-	}
-	return arches, nil
+	return sel.Targets, sel.BIOS, nil
 }
 
 func parseAPECompression(spec string) (string, error) {
@@ -338,29 +174,24 @@ type apeArchPlan struct {
 	aot  bool
 }
 
-func buildAPE(request Request, source []byte) (Result, error) {
-	targets := request.APETargets
-	if len(targets) == 0 {
-		if request.TinyGo {
-			targets = defaultTinyGoAPETargets()
-		} else {
-			targets = DefaultAPETargets()
-		}
-	}
-	comp, err := parseAPECompression(request.APECompression)
-	if err != nil {
-		return Result{}, err
-	}
+type compiledTargets struct {
+	builtPaths []string
+	plugins    int
+	aotArches  int
+	archCount  int
+}
+
+func validateTargetToolchainsAndCore(request Request, targets []Target, modeLabel string) error {
 	if err := requireToolchain("go"); err != nil {
-		return Result{}, err
+		return err
 	}
 	if request.TinyGo {
 		if err := requireToolchain("tinygo"); err != nil {
-			return Result{}, err
+			return err
 		}
 		for _, target := range targets {
 			if !target.supportsTinyGo() {
-				return Result{}, fmt.Errorf("TinyGo APE standalone executables do not support target %s (supported: linux/amd64, linux/arm64, darwin/arm64)", target)
+				return fmt.Errorf("TinyGo %s standalone executables do not support target %s (supported: linux/amd64, linux/arm64, darwin/arm64)", modeLabel, target)
 			}
 		}
 	}
@@ -372,8 +203,320 @@ func buildAPE(request Request, source []byte) (Result, error) {
 			}
 		}
 		if len(unsupported) != 0 {
-			return Result{}, fmt.Errorf("WebAssembly Core 3 is not supported for APE target(s) %s; pass --ape-targets linux/amd64,linux/arm64,darwin/arm64 or omit --core 3", strings.Join(unsupported, ", "))
+			return fmt.Errorf("WebAssembly Core 3 is not supported for target(s) %s; pass --target linux/amd64,linux/arm64,darwin/arm64 or omit --core 3", strings.Join(unsupported, ", "))
 		}
+	}
+	return nil
+}
+
+func compileStandaloneTargets(
+	request Request,
+	source []byte,
+	targets []Target,
+	buildDir string,
+	outPathFor func(Target) string,
+) (compiledTargets, error) {
+	// Probe plugin inputs once in a shared staging dir to check whether plugins are active.
+	probeDir := filepath.Join(buildDir, "probe")
+	if err := os.MkdirAll(probeDir, 0o755); err != nil {
+		return compiledTargets{}, err
+	}
+	inputs, err := managerplugin.PrepareStandalone(probeDir, request.Verbose)
+	if err != nil {
+		return compiledTargets{}, fmt.Errorf("prepare plugins: %w", err)
+	}
+	var selections []byte
+	var prunedTags []string
+	var prunedFeatures wago.CoreFeatures
+	var hasPrunedFeatures bool
+	hasPlugins := len(inputs.Build.ProviderImports) != 0 || len(inputs.Build.Selections) != 0
+	if hasPlugins {
+		selections, err = json.Marshal(inputs.Build.Selections)
+		if err != nil {
+			return compiledTargets{}, fmt.Errorf("encode plugin configuration: %w", err)
+		}
+	} else {
+		// Validate the module against configured Wasm features up front on the host
+		// before launching multi-target compilation, and prune unused Wasm proposals
+		// from all target binaries to minimize output size.
+		required, err := validateBareAPEModule(source, request)
+		if err != nil {
+			return compiledTargets{}, err
+		}
+		prunedFeatures, prunedTags = pruneUnusedAPEFeatures(required)
+		hasPrunedFeatures = true
+	}
+
+	// Group targets by architecture so we can generate one AOT image per arch
+	// (omitting the entire Wago compiler for minimal binary size) whenever the
+	// build host can execute that architecture's generator, falling back cleanly
+	// to pruned embedded-Wasm execution for unrunnable cross-architectures.
+	targetsByArch := map[string][]Target{}
+	archOrder := make([]string, 0, 3)
+	for _, t := range targets {
+		if _, seen := targetsByArch[t.Arch]; !seen {
+			archOrder = append(archOrder, t.Arch)
+		}
+		targetsByArch[t.Arch] = append(targetsByArch[t.Arch], t)
+	}
+
+	baseEnv := []string{"GOWORK=off"}
+	archPlans := make(map[string]apeArchPlan, len(archOrder))
+	aotArches := 0
+
+	for _, arch := range archOrder {
+		archTargets := targetsByArch[arch]
+		archDir := filepath.Join(buildDir, "arch-"+arch)
+		if err := os.MkdirAll(archDir, 0o755); err != nil {
+			return compiledTargets{}, err
+		}
+		if _, err := managerplugin.PrepareStandalone(archDir, request.Verbose); err != nil {
+			return compiledTargets{}, fmt.Errorf("prepare plugins for %s: %w", arch, err)
+		}
+		if err := os.WriteFile(filepath.Join(archDir, "module.wasm"), source, 0o644); err != nil {
+			return compiledTargets{}, err
+		}
+
+		archReq := request
+		if hasPrunedFeatures {
+			archReq.Core = 0
+			archReq.Features = prunedFeatures
+			archReq.FeaturesSet = true
+		}
+		archReq.Optimizations = targetOptimizationsFor(request, arch)
+		archReq.CPUFeatures = targetCPUFeaturesFor(request, arch)
+		archBaseTags := mergeUniqueTags(targetTagsFor(request, arch), prunedTags)
+
+		// Attempt AOT standalone codegen (omits compiler completely -> ~4-6x smaller).
+		if plan, ok := tryPrepareAPEAOTArch(archDir, arch, archTargets, inputs.Build.ProviderImports, selections, archReq, archBaseTags, baseEnv, hasPlugins, prunedFeatures); ok {
+			archPlans[arch] = plan
+			aotArches++
+			continue
+		}
+
+		// Fallback: embedded module.wasm with pruned Wago runtime/compiler.
+		for _, target := range archTargets {
+			fileName := fmt.Sprintf("main_%s_%s.go", target.OS, target.Arch)
+			body := apeMainSource(inputs.Build.ProviderImports, selections, archReq, target)
+			if err := os.WriteFile(filepath.Join(archDir, fileName), body, 0o644); err != nil {
+				return compiledTargets{}, err
+			}
+		}
+		tidyEnv := envWithOverrides(os.Environ(), append([]string{"CGO_ENABLED=0"}, baseEnv...)...)
+		if err := runGo(archDir, tidyEnv, request.Verbose, "mod", "tidy"); err != nil {
+			return compiledTargets{}, err
+		}
+		archPlans[arch] = apeArchPlan{
+			dir:  archDir,
+			tags: archBaseTags,
+			aot:  false,
+		}
+	}
+
+	builtPaths := make([]string, len(targets))
+	buildErrs := make([]error, len(targets))
+	sem := make(chan struct{}, max(1, min(runtime.GOMAXPROCS(0), max(1, len(targets)))))
+	var wg sync.WaitGroup
+	for idx, target := range targets {
+		wg.Add(1)
+		go func(i int, t Target) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			plan, ok := archPlans[t.Arch]
+			if !ok {
+				buildErrs[i] = fmt.Errorf("missing build plan for arch %s", t.Arch)
+				return
+			}
+			binPath := outPathFor(t)
+			tEnv := envWithOverrides(os.Environ(), append([]string{
+				"CGO_ENABLED=0",
+				"GOOS=" + t.OS,
+				"GOARCH=" + t.Arch,
+			}, baseEnv...)...)
+			if request.TinyGo {
+				args := []string{"build", "-scheduler=tasks", "-opt=z", "-gc=conservative"}
+				if !request.KeepSymbols {
+					args = append(args, "-no-debug")
+				}
+				args = append(args, wagopaths.TinyGoTargetFlags(t.OS, t.Arch)...)
+				if len(plan.tags) != 0 {
+					args = append(args, "-tags="+strings.Join(plan.tags, ","))
+				}
+				args = append(args, "-o", binPath, ".")
+				cmd := exec.Command("tinygo", args...)
+				cmd.Dir = plan.dir
+				cmd.Env = tEnv
+				if request.Verbose {
+					cmd.Stdout = os.Stdout
+					cmd.Stderr = os.Stderr
+					if err := cmd.Run(); err != nil {
+						buildErrs[i] = fmt.Errorf("tinygo build %s: %w", t, err)
+						return
+					}
+				} else if out, err := cmd.CombinedOutput(); err != nil {
+					buildErrs[i] = fmt.Errorf("tinygo build %s: %w\n%s", t, err, bytes.TrimSpace(out))
+					return
+				}
+			} else {
+				args := []string{"build", "-buildvcs=false", "-trimpath"}
+				if !request.KeepSymbols {
+					args = append(args, "-ldflags=-s -w")
+				}
+				if len(plan.tags) != 0 {
+					args = append(args, "-tags="+strings.Join(plan.tags, ","))
+				}
+				args = append(args, "-o", binPath, ".")
+				if err := runGo(plan.dir, tEnv, request.Verbose, args...); err != nil {
+					buildErrs[i] = fmt.Errorf("go build %s: %w", t, err)
+					return
+				}
+			}
+			builtPaths[i] = binPath
+		}(idx, target)
+	}
+	wg.Wait()
+	for _, berr := range buildErrs {
+		if berr != nil {
+			return compiledTargets{}, berr
+		}
+	}
+
+	return compiledTargets{
+		builtPaths: builtPaths,
+		plugins:    len(inputs.Build.Selections),
+		aotArches:  aotArches,
+		archCount:  len(archOrder),
+	}, nil
+}
+
+func buildMultiOrCross(request Request, source []byte, targets []Target) (Result, error) {
+	if err := validateTargetToolchainsAndCore(request, targets, "cross-platform"); err != nil {
+		return Result{}, err
+	}
+	input, err := filepath.Abs(request.Input)
+	if err != nil {
+		return Result{}, err
+	}
+	inInfo, err := os.Stat(input)
+	if err != nil {
+		return Result{}, err
+	}
+
+	if len(targets) == 1 {
+		target := targets[0]
+		out := request.Output
+		if out == "" {
+			out = DefaultOutput(request.Input, target)
+		}
+		output, err := filepath.Abs(out)
+		if err != nil {
+			return Result{}, err
+		}
+		if filepath.Clean(input) == filepath.Clean(output) {
+			return Result{}, fmt.Errorf("output path must differ from input")
+		}
+		if outInfo, outErr := os.Stat(output); outErr == nil {
+			if outInfo.IsDir() {
+				return Result{}, fmt.Errorf("output path %q is a directory", out)
+			}
+			if os.SameFile(inInfo, outInfo) {
+				return Result{}, fmt.Errorf("output path must differ from input")
+			}
+		}
+		if err := os.MkdirAll(filepath.Dir(output), 0o755); err != nil {
+			return Result{}, err
+		}
+
+		buildDir, err := os.MkdirTemp("", "wago-standalone-*")
+		if err != nil {
+			return Result{}, err
+		}
+		defer os.RemoveAll(buildDir)
+
+		compiled, err := compileStandaloneTargets(request, source, targets, buildDir, func(Target) string {
+			return output
+		})
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{
+			Output:  output,
+			Outputs: compiled.builtPaths,
+			Target:  target,
+			Targets: targets,
+			Plugins: compiled.plugins,
+		}, nil
+	}
+
+	// Multi-target non-APE build: output is a directory containing one binary per target.
+	outDir := request.Output
+	if outDir == "" {
+		outDir = "."
+	}
+	outDirAbs, err := filepath.Abs(outDir)
+	if err != nil {
+		return Result{}, err
+	}
+	if info, statErr := os.Stat(outDirAbs); statErr == nil && !info.IsDir() {
+		return Result{}, fmt.Errorf("output path %q is a file; multi-target builds require a directory", request.Output)
+	}
+	if err := os.MkdirAll(outDirAbs, 0o755); err != nil {
+		return Result{}, err
+	}
+
+	outByTarget := make(map[Target]string, len(targets))
+	for _, t := range targets {
+		p := DefaultMultiTargetOutput(outDirAbs, request.Input, t)
+		if filepath.Clean(input) == filepath.Clean(p) {
+			return Result{}, fmt.Errorf("output path %q must differ from input", p)
+		}
+		if outInfo, outErr := os.Stat(p); outErr == nil && os.SameFile(inInfo, outInfo) {
+			return Result{}, fmt.Errorf("output path %q must differ from input", p)
+		}
+		outByTarget[t] = p
+	}
+
+	buildDir, err := os.MkdirTemp("", "wago-standalone-*")
+	if err != nil {
+		return Result{}, err
+	}
+	defer os.RemoveAll(buildDir)
+
+	compiled, err := compileStandaloneTargets(request, source, targets, buildDir, func(t Target) string {
+		return outByTarget[t]
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	return Result{
+		Output:  outDirAbs,
+		Outputs: compiled.builtPaths,
+		Target:  Target{OS: "multi", Arch: "multi"},
+		Targets: targets,
+		Plugins: compiled.plugins,
+	}, nil
+}
+
+func buildAPE(request Request, source []byte) (Result, error) {
+	targets := request.Targets
+	if len(targets) == 0 {
+		targets = request.APETargets
+	}
+	if len(targets) == 0 && !request.APEBIOS {
+		if request.TinyGo {
+			targets = defaultTinyGoAPETargets()
+		} else {
+			targets = DefaultAPETargets()
+		}
+	}
+	comp, err := parseAPECompression(request.APECompression)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := validateTargetToolchainsAndCore(request, targets, "APE"); err != nil {
+		return Result{}, err
 	}
 	gapeBin, err := resolveGapeBinary()
 	if err != nil {
@@ -415,189 +558,30 @@ func buildAPE(request Request, source []byte) (Result, error) {
 	}
 	defer os.RemoveAll(buildDir)
 
-	// Probe plugin inputs once in a shared staging dir to check whether plugins are active.
-	probeDir := filepath.Join(buildDir, "probe")
-	if err := os.MkdirAll(probeDir, 0o755); err != nil {
-		return Result{}, err
-	}
-	inputs, err := managerplugin.PrepareStandalone(probeDir, request.Verbose)
-	if err != nil {
-		return Result{}, fmt.Errorf("prepare plugins: %w", err)
-	}
-	var selections []byte
-	var prunedTags []string
-	var prunedFeatures wago.CoreFeatures
-	var hasPrunedFeatures bool
-	hasPlugins := len(inputs.Build.ProviderImports) != 0 || len(inputs.Build.Selections) != 0
-	if hasPlugins {
-		selections, err = json.Marshal(inputs.Build.Selections)
-		if err != nil {
-			return Result{}, fmt.Errorf("encode plugin configuration: %w", err)
-		}
-	} else {
-		// Validate the module against configured Wasm features up front on the host
-		// before launching multi-target compilation, and prune unused Wasm proposals
-		// from all target binaries to minimize the APE size.
-		required, err := validateBareAPEModule(source, request)
-		if err != nil {
-			return Result{}, err
-		}
-		prunedFeatures, prunedTags = pruneUnusedAPEFeatures(required)
-		hasPrunedFeatures = true
-	}
-
-	// Group targets by architecture so we can generate one AOT image per arch
-	// (omitting the entire Wago compiler for minimal binary size) whenever the
-	// build host can execute that architecture's generator, falling back cleanly
-	// to pruned embedded-Wasm execution for unrunnable cross-architectures.
-	targetsByArch := map[string][]Target{}
-	archOrder := make([]string, 0, 3)
-	for _, t := range targets {
-		if _, seen := targetsByArch[t.Arch]; !seen {
-			archOrder = append(archOrder, t.Arch)
-		}
-		targetsByArch[t.Arch] = append(targetsByArch[t.Arch], t)
-	}
-
-	baseEnv := []string{"GOWORK=off"}
-	archPlans := make(map[string]apeArchPlan, len(archOrder))
-	aotArches := 0
-
-	for _, arch := range archOrder {
-		archTargets := targetsByArch[arch]
-		archDir := filepath.Join(buildDir, "arch-"+arch)
-		if err := os.MkdirAll(archDir, 0o755); err != nil {
-			return Result{}, err
-		}
-		if _, err := managerplugin.PrepareStandalone(archDir, request.Verbose); err != nil {
-			return Result{}, fmt.Errorf("prepare plugins for %s: %w", arch, err)
-		}
-		if err := os.WriteFile(filepath.Join(archDir, "module.wasm"), source, 0o644); err != nil {
-			return Result{}, err
-		}
-
-		archReq := request
-		if hasPrunedFeatures {
-			archReq.Core = 0
-			archReq.Features = prunedFeatures
-			archReq.FeaturesSet = true
-		}
-		archReq.Optimizations = targetOptimizationsFor(request, arch)
-		archReq.CPUFeatures = targetCPUFeaturesFor(request, arch)
-		archBaseTags := mergeUniqueTags(targetTagsFor(request, arch), prunedTags)
-
-		// Attempt AOT standalone codegen (omits compiler completely -> ~4-6x smaller).
-		if plan, ok := tryPrepareAPEAOTArch(archDir, arch, archTargets, inputs.Build.ProviderImports, selections, archReq, archBaseTags, baseEnv, hasPlugins, prunedFeatures); ok {
-			archPlans[arch] = plan
-			aotArches++
-			continue
-		}
-
-		// Fallback: embedded module.wasm with pruned Wago runtime/compiler.
-		for _, target := range archTargets {
-			fileName := fmt.Sprintf("main_%s_%s.go", target.OS, target.Arch)
-			body := apeMainSource(inputs.Build.ProviderImports, selections, archReq, target)
-			if err := os.WriteFile(filepath.Join(archDir, fileName), body, 0o644); err != nil {
-				return Result{}, err
-			}
-		}
-		tidyEnv := envWithOverrides(os.Environ(), append([]string{"CGO_ENABLED=0"}, baseEnv...)...)
-		if err := runGo(archDir, tidyEnv, request.Verbose, "mod", "tidy"); err != nil {
-			return Result{}, err
-		}
-		archPlans[arch] = apeArchPlan{
-			dir:  archDir,
-			tags: archBaseTags,
-			aot:  false,
-		}
-	}
-
 	binDir := filepath.Join(buildDir, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return Result{}, err
 	}
 
-	builtPaths := make([]string, len(targets))
-	buildErrs := make([]error, len(targets))
-	sem := make(chan struct{}, max(1, min(runtime.GOMAXPROCS(0), len(targets))))
-	var wg sync.WaitGroup
-	for idx, target := range targets {
-		wg.Add(1)
-		go func(i int, t Target) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			plan, ok := archPlans[t.Arch]
-			if !ok {
-				buildErrs[i] = fmt.Errorf("missing build plan for arch %s", t.Arch)
-				return
-			}
-			binPath := filepath.Join(binDir, t.OS+"-"+t.Arch)
-			if t.OS == "windows" {
-				binPath += ".exe"
-			}
-			tEnv := envWithOverrides(os.Environ(), append([]string{
-				"CGO_ENABLED=0",
-				"GOOS=" + t.OS,
-				"GOARCH=" + t.Arch,
-			}, baseEnv...)...)
-			if request.TinyGo {
-				args := []string{"build", "-scheduler=tasks", "-opt=z", "-gc=conservative"}
-				if !request.KeepSymbols {
-					args = append(args, "-no-debug")
-				}
-				args = append(args, wagopaths.TinyGoTargetFlags(t.OS, t.Arch)...)
-				if len(plan.tags) != 0 {
-					args = append(args, "-tags="+strings.Join(plan.tags, ","))
-				}
-				args = append(args, "-o", binPath, ".")
-				cmd := exec.Command("tinygo", args...)
-				cmd.Dir = plan.dir
-				cmd.Env = tEnv
-				if request.Verbose {
-					cmd.Stdout = os.Stdout
-					cmd.Stderr = os.Stderr
-					if err := cmd.Run(); err != nil {
-						buildErrs[i] = fmt.Errorf("tinygo build %s: %w", t, err)
-						return
-					}
-				} else if out, err := cmd.CombinedOutput(); err != nil {
-					buildErrs[i] = fmt.Errorf("tinygo build %s: %w\n%s", t, err, bytes.TrimSpace(out))
-					return
-				}
-			} else {
-				args := []string{"build", "-trimpath"}
-				if !request.KeepSymbols {
-					args = append(args, "-ldflags=-s -w")
-				}
-				if len(plan.tags) != 0 {
-					args = append(args, "-tags="+strings.Join(plan.tags, ","))
-				}
-				args = append(args, "-o", binPath, ".")
-				if err := runGo(plan.dir, tEnv, request.Verbose, args...); err != nil {
-					buildErrs[i] = fmt.Errorf("go build %s: %w", t, err)
-					return
-				}
-			}
-			builtPaths[i] = binPath
-		}(idx, target)
-	}
-	wg.Wait()
-	for _, berr := range buildErrs {
-		if berr != nil {
-			return Result{}, berr
+	compiled, err := compileStandaloneTargets(request, source, targets, buildDir, func(t Target) string {
+		p := filepath.Join(binDir, t.OS+"-"+t.Arch)
+		if t.OS == "windows" {
+			p += ".exe"
 		}
+		return p
+	})
+	if err != nil {
+		return Result{}, err
 	}
 
 	metadata := map[string]string{
 		"generator": "wago",
 		"input":     filepath.Base(request.Input),
-		"plugins":   strconv.Itoa(len(inputs.Build.Selections)),
+		"plugins":   strconv.Itoa(compiled.plugins),
 	}
-	if aotArches == len(archOrder) {
+	if compiled.aotArches == compiled.archCount {
 		metadata["mode"] = "aot"
-	} else if aotArches > 0 {
+	} else if compiled.aotArches > 0 {
 		metadata["mode"] = "hybrid"
 	} else {
 		metadata["mode"] = "embedded"
@@ -622,11 +606,11 @@ func buildAPE(request Request, source []byte) (Result, error) {
 		packArgs = append(packArgs, "--metadata", k+"="+metadata[k])
 	}
 	for i, t := range targets {
-		packArgs = append(packArgs, "--target", t.String()+"="+builtPaths[i])
+		packArgs = append(packArgs, "--target", t.String()+"="+compiled.builtPaths[i])
 	}
 
 	packCmd := exec.Command(gapeBin, packArgs...)
-	packCmd.Env = envWithOverrides(os.Environ(), baseEnv...)
+	packCmd.Env = envWithOverrides(os.Environ(), "GOWORK=off")
 	if request.Verbose {
 		packCmd.Stdout = os.Stdout
 		packCmd.Stderr = os.Stderr
@@ -637,11 +621,17 @@ func buildAPE(request Request, source []byte) (Result, error) {
 		return Result{}, fmt.Errorf("gape pack: %w\n%s", err, bytes.TrimSpace(packOut))
 	}
 
+	if warn := APEWindowsExtensionWarning(output, targets); warn != "" {
+		fmt.Fprintf(os.Stderr, "wago: warning: %s\n", warn)
+	}
+
 	return Result{
 		Output:     output,
+		Outputs:    []string{output},
 		Target:     Target{OS: "ape", Arch: "multi"},
+		Targets:    targets,
 		APETargets: targets,
-		Plugins:    len(inputs.Build.Selections),
+		Plugins:    compiled.plugins,
 	}, nil
 }
 
