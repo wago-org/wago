@@ -634,10 +634,21 @@ func (catalog installerReleaseCatalog) Releases() ([]installbootstrap.Release, e
 	return nil, fmt.Errorf("release catalog exceeded %d pages", installerReleasePageLimit)
 }
 
-func (i *installer) getJSON(url string, value any) error {
-	request, err := http.NewRequestWithContext(i.installContext(), http.MethodGet, url, nil)
+func (i *installer) getJSON(rawURL string, value any) error {
+	request, err := http.NewRequestWithContext(i.installContext(), http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
+	}
+	request.Header.Set("User-Agent", "wago")
+	request.Header.Set("Accept", "application/vnd.github+json")
+	if token := actionartifact.TokenFromEnvironment(); token != "" {
+		if reqURL, parseErr := url.Parse(rawURL); parseErr == nil {
+			if apiURL, apiErr := url.Parse(i.releaseAPI); apiErr == nil &&
+				strings.EqualFold(reqURL.Scheme, apiURL.Scheme) &&
+				strings.EqualFold(reqURL.Host, apiURL.Host) {
+				request.Header.Set("Authorization", "Bearer "+token)
+			}
+		}
 	}
 	response, err := i.httpClient.Do(request)
 	if err != nil {
@@ -645,7 +656,11 @@ func (i *installer) getJSON(url string, value any) error {
 	}
 	defer response.Body.Close()
 	if response.StatusCode/100 != 2 {
-		return fmt.Errorf("%s returned %s", url, response.Status)
+		if (response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusTooManyRequests) &&
+			strings.TrimSpace(response.Header.Get("X-RateLimit-Remaining")) == "0" {
+			return fmt.Errorf("GitHub API rate limit exceeded (%s); set GITHUB_TOKEN or GH_TOKEN and try again", response.Status)
+		}
+		return fmt.Errorf("%s returned %s", rawURL, response.Status)
 	}
 	limited := &io.LimitedReader{R: response.Body, N: installerReleaseJSONLimit + 1}
 	decoder := json.NewDecoder(limited)

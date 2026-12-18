@@ -56,7 +56,7 @@ func commandWithSelector(environment Environment, selectComponents componentSele
 			{Name: "plugins", Bool: true, Help: "update enabled plugins"},
 			{Name: "all", Short: "a", Bool: true, Help: "update manager, runtime, and plugins"},
 			{Name: "force", Short: "f", Bool: true, Help: "update even when installed commits match"},
-			{Name: "channel", Short: "c", Arg: "<name>", Help: "runtime channel: canary or beta"},
+			{Name: "channel", Short: "c", Arg: "<name>", Help: "release channel: canary or beta"},
 			{Name: "profile", Short: "p", Arg: "<name>", Help: "runtime profile"},
 			{Name: "build", Short: "b", Arg: "<name>", Help: "runtime build"},
 			plugin.GlobalFlag(),
