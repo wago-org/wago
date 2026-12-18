@@ -118,8 +118,8 @@ type irParMove struct {
 }
 
 type irEmitter struct {
-	f             *fn
-	ir            *irFunc
+	f                 *fn
+	ir                *irFunc
 	spillBase         int32
 	callSaveBase      int32
 	frameSize         int32
@@ -127,21 +127,22 @@ type irEmitter struct {
 	wrapperResPtrOff  int32
 	indirectTargetOff int32
 	wrapperCallBufOff int32
-	modGlobals    []moduleGlobalPin
-	branchPatches []irBranchPatch
-	tablePatches  []irTablePatch
-	outTables     []irOutTable
-	coldStubs     []irColdEdgeStub
-	gpMoves0      []irParMove
-	fpMoves0      []irParMove
-	useCount      []uint16
-	fused         []bool
-	curEmitNode    uint16
-	raxVal         uint16
-	rdxVal         uint16
-	xmm0Val        uint16
-	xmm1Val        uint16
-	skipSpillStore bool
+	simdSaveOff       int32
+	modGlobals        []moduleGlobalPin
+	branchPatches     []irBranchPatch
+	tablePatches      []irTablePatch
+	outTables         []irOutTable
+	coldStubs         []irColdEdgeStub
+	gpMoves0          []irParMove
+	fpMoves0          []irParMove
+	useCount          []uint16
+	fused             []bool
+	curEmitNode       uint16
+	raxVal            uint16
+	rdxVal            uint16
+	xmm0Val           uint16
+	xmm1Val           uint16
+	skipSpillStore    bool
 }
 
 func (e *irEmitter) modGlobalRegOf(g uint32) (Reg, bool) {
@@ -3374,6 +3375,17 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	if maxWrapperCallArgs > 0 {
 		e.wrapperCallBufOff = int32(rawFrame)
 		rawFrame += 8 * maxWrapperCallArgs
+	}
+	e.simdSaveOff = -1
+	if ir.hasAnyLoop && f.guardMode {
+		for _, bid := range ir.rpo {
+			b := &ir.blocks[bid]
+			if b.isLoopHdr && b.term == irTermBranch && (b.succ0 == bid || b.succ1 == bid) {
+				e.simdSaveOff = int32(rawFrame)
+				rawFrame += 48
+				break
+			}
+		}
 	}
 	// At internal entry RSP % 16 == 8 (return address pushed by CALL).
 	// Keep RSP % 16 == 0 at all call sites by making frameSize == 8 mod 16 when non-zero or making calls!

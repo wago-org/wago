@@ -420,6 +420,51 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 			nFreeGP++
 		}
 	}
+	baseLiveGP := uint32(1<<uint(RAX) | 1<<uint(RCX) | 1<<uint(RDX) | 1<<uint(RBX) | 1<<uint(RBP) | 1<<uint(RSP))
+	if limitReg != regNone {
+		baseLiveGP |= 1 << uint(limitReg)
+	}
+	for i := 0; i < nStep; i++ {
+		baseLiveGP |= 1 << uint(stepPhis[i].reg)
+	}
+	borrowGP := func(need int, extraLive uint32) (regs [6]Reg, borrowed [6]Reg, nBorrowed int, ok bool) {
+		if need > len(regs) {
+			return regs, borrowed, 0, false
+		}
+		got := 0
+		var picked uint32
+		for i := 0; i < nFreeGP && got < need; i++ {
+			r := freeGP[i]
+			regs[got] = r
+			picked |= 1 << uint(r)
+			got++
+		}
+		if got < need && e.simdSaveOff >= 0 {
+			forbid := baseLiveGP | extraLive | picked
+			borrowPool := [...]Reg{R8, R9, R10, R11, RDI, RSI, R12, R13, R14, R15}
+			for _, r := range borrowPool {
+				if got >= need {
+					break
+				}
+				if forbid&(1<<uint(r)) != 0 {
+					continue
+				}
+				regs[got] = r
+				borrowed[nBorrowed] = r
+				nBorrowed++
+				got++
+			}
+		}
+		return regs, borrowed, nBorrowed, got == need
+	}
+	isBorrowedReg := func(r Reg, borrowed [6]Reg, nBorrowed int) bool {
+		for i := 0; i < nBorrowed; i++ {
+			if borrowed[i] == r {
+				return true
+			}
+		}
+		return false
+	}
 
 	// Helper: compute rem = (limit - jReg) in RAX, require rem >= 16 + step (leaves >=1 scalar iter),
 	// and round vecBytes = (rem - step) & ^15 into RAX.
@@ -520,7 +565,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 	// =========================================================================
 	// Pattern 1: i32x4 Min-Plus (floyd-warshall): dst[j] = smin(dst[j], src[j] + scalar)
 	// =========================================================================
-	if hasSSE41 && nFreeGP >= 2 && nFreeXMM >= 3 &&
+	if hasSSE41 && nFreeXMM >= 3 &&
 		((nStores == 1 && step == 4) || (nStores == 2 && step == 8) || (nStores == 4 && step == 16)) {
 		type minPlusLane struct {
 			dstA, srcA     linAddr
@@ -644,215 +689,261 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 			allOK = false
 		}
 		if allOK {
-			a := e.f.a
-			dstPtr := freeGP[0]
-			srcPtr := freeGP[1]
-			vTmp := freeXMM[0]
-			vDst := freeXMM[1]
-			vSc := freeXMM[2]
-			e.ir.simdClobGP = e.ir.simdClobGP.add(dstPtr).add(srcPtr)
-			e.ir.simdClobFP = e.ir.simdClobFP.add(vTmp).add(vDst).add(vSc)
-
-			var skips []int
-			skips = append(skips, emitRemAndVecBytes(a)) // RAX = vecBytes (multiple of 16, >= 16)
-
-			// Guard dst and src for 32-bit wrap and current Wasm memory length.
-			skips = append(skips, emitMemRangeGuard(a, lanes[0].dstA, 0, 0, dstPtr)...)
-			skips = append(skips, emitMemRangeGuard(a, lanes[0].srcA, 0, 0, srcPtr)...)
-			if lanes[0].scalarFromLoad {
-				// Guard [sAddr, sAddr+4) <= current Wasm memory length.
-				a.LeaDisp(RDX, lanes[0].scalarLoadAddr, 4)
-				a.AluRM(0x3B, RDX, RBX, -int32(bdCurBytes), true)
-				skips = append(skips, a.JccPlaceholder(condA))
+			var extraLive uint32
+			if lanes[0].dstA.invBase != regNone {
+				extraLive |= 1 << uint(lanes[0].dstA.invBase)
 			}
+			if lanes[0].srcA.invBase != regNone {
+				extraLive |= 1 << uint(lanes[0].srcA.invBase)
+			}
+			if lanes[0].scalarFromLoad {
+				extraLive |= 1 << uint(lanes[0].scalarLoadAddr)
+			} else if lanes[0].scalarReg != regNone {
+				extraLive |= 1 << uint(lanes[0].scalarReg)
+			}
+			wantGP := 2
+			if lanes[0].scalarFromLoad {
+				wantGP = 3
+			}
+			gpRegs, borrowed, nBorrowed, okGP := borrowGP(wantGP, extraLive)
+			hasRemReg := okGP && wantGP == 3
+			if !okGP && wantGP == 3 {
+				gpRegs, borrowed, nBorrowed, okGP = borrowGP(2, extraLive)
+			}
+			if !okGP {
+				allOK = false
+			}
+			if allOK {
+				a := e.f.a
+				dstPtr := gpRegs[0]
+				srcPtr := gpRegs[1]
+				vTmp := freeXMM[0]
+				vDst := freeXMM[1]
+				vSc := freeXMM[2]
+				if !isBorrowedReg(dstPtr, borrowed, nBorrowed) {
+					e.ir.simdClobGP = e.ir.simdClobGP.add(dstPtr)
+				}
+				if !isBorrowedReg(srcPtr, borrowed, nBorrowed) {
+					e.ir.simdClobGP = e.ir.simdClobGP.add(srcPtr)
+				}
+				e.ir.simdClobFP = e.ir.simdClobFP.add(vTmp).add(vDst).add(vSc)
 
-			// 64-bit disjointness or exact equality: dst == src || dst+vecBytes <= src || src+vecBytes <= dst.
-			a.Cmp64(dstPtr, srcPtr)
-			okEq := a.JccPlaceholder(condE)
-			a.MovReg64(RDX, dstPtr)
-			a.Add64(RDX, RAX)
-			a.Cmp64(RDX, srcPtr)
-			okD1 := a.JccPlaceholder(condBE)
-			a.MovReg64(RDX, srcPtr)
-			a.Add64(RDX, RAX)
-			a.Cmp64(RDX, dstPtr)
-			okD2 := a.JccPlaceholder(condBE)
-			skips = append(skips, a.JmpPlaceholder())
-			guardOK := a.Len()
-			a.PatchRel32(okEq, guardOK)
-			a.PatchRel32(okD1, guardOK)
-			a.PatchRel32(okD2, guardOK)
+				skipRem := emitRemAndVecBytes(a) // RAX = vecBytes (multiple of 16, >= 16)
+				for i := 0; i < nBorrowed; i++ {
+					a.StoreRsp64(e.simdSaveOff+int32(8*i), borrowed[i])
+				}
+				var skips []int
 
-			// Helper to emit the i32x4 min-plus vector loop (2x unrolled 32B/iter + 16B tail when 2 extra XMM regs are free).
-			emitVecLoop := func(cntReg Reg) {
-				if nFreeXMM >= 5 {
-					vTmp2 := freeXMM[3]
-					vDst2 := freeXMM[4]
-					e.ir.simdClobFP = e.ir.simdClobFP.add(vTmp2).add(vDst2)
-					a.AluRI(7, cntReg, 32, false)
-					brTail := a.JccPlaceholder(condB)
-					loop32 := a.Len()
+				// Guard dst and src for 32-bit wrap and current Wasm memory length.
+				skips = append(skips, emitMemRangeGuard(a, lanes[0].dstA, 0, 0, dstPtr)...)
+				skips = append(skips, emitMemRangeGuard(a, lanes[0].srcA, 0, 0, srcPtr)...)
+				if lanes[0].scalarFromLoad {
+					// Guard [sAddr, sAddr+4) <= current Wasm memory length.
+					a.LeaDisp(RDX, lanes[0].scalarLoadAddr, 4)
+					a.AluRM(0x3B, RDX, RBX, -int32(bdCurBytes), true)
+					skips = append(skips, a.JccPlaceholder(condA))
+				}
+
+				// 64-bit disjointness or exact equality: dst == src || dst+vecBytes <= src || src+vecBytes <= dst.
+				a.Cmp64(dstPtr, srcPtr)
+				okEq := a.JccPlaceholder(condE)
+				a.MovReg64(RDX, dstPtr)
+				a.Add64(RDX, RAX)
+				a.Cmp64(RDX, srcPtr)
+				okD1 := a.JccPlaceholder(condBE)
+				a.MovReg64(RDX, srcPtr)
+				a.Add64(RDX, RAX)
+				a.Cmp64(RDX, dstPtr)
+				okD2 := a.JccPlaceholder(condBE)
+				skips = append(skips, a.JmpPlaceholder())
+				guardOK := a.Len()
+				a.PatchRel32(okEq, guardOK)
+				a.PatchRel32(okD1, guardOK)
+				a.PatchRel32(okD2, guardOK)
+
+				// Helper to emit the i32x4 min-plus vector loop (2x unrolled 32B/iter + 16B tail when 2 extra XMM regs are free).
+				emitVecLoop := func(cntReg Reg) {
+					if nFreeXMM >= 5 {
+						vTmp2 := freeXMM[3]
+						vDst2 := freeXMM[4]
+						e.ir.simdClobFP = e.ir.simdClobFP.add(vTmp2).add(vDst2)
+						a.AluRI(7, cntReg, 32, false)
+						brTail := a.JccPlaceholder(condB)
+						loop32 := a.Len()
+						a.MovdquLoadDisp(vTmp, srcPtr, 0)
+						a.MovdquLoadDisp(vTmp2, srcPtr, 16)
+						a.SseRR(0x66, 0xFE, vTmp, vSc, false)
+						a.SseRR(0x66, 0xFE, vTmp2, vSc, false)
+						a.MovdquLoadDisp(vDst, dstPtr, 0)
+						a.MovdquLoadDisp(vDst2, dstPtr, 16)
+						a.SseMapRR(0x66, 0x38, 0x39, vDst, vTmp)
+						a.SseMapRR(0x66, 0x38, 0x39, vDst2, vTmp2)
+						a.MovdquStoreDisp(dstPtr, 0, vDst)
+						a.MovdquStoreDisp(dstPtr, 16, vDst2)
+						a.AluRI(0, dstPtr, 32, true)
+						a.AluRI(0, srcPtr, 32, true)
+						a.AluRI(5, cntReg, 32, false)
+						a.AluRI(7, cntReg, 32, false)
+						a.PatchRel32(a.JccPlaceholder(condAE), loop32)
+
+						a.PatchRel32(brTail, a.Len())
+						a.AluRI(7, cntReg, 0, false)
+						brDone := a.JccPlaceholder(condE)
+						a.MovdquLoadDisp(vTmp, srcPtr, 0)
+						a.SseRR(0x66, 0xFE, vTmp, vSc, false)
+						a.MovdquLoadDisp(vDst, dstPtr, 0)
+						a.SseMapRR(0x66, 0x38, 0x39, vDst, vTmp)
+						a.MovdquStoreDisp(dstPtr, 0, vDst)
+						a.AluRI(0, dstPtr, 16, true)
+						a.AluRI(0, srcPtr, 16, true)
+						a.PatchRel32(brDone, a.Len())
+						return
+					}
+					loopTop := a.Len()
 					a.MovdquLoadDisp(vTmp, srcPtr, 0)
-					a.MovdquLoadDisp(vTmp2, srcPtr, 16)
-					a.SseRR(0x66, 0xFE, vTmp, vSc, false)
-					a.SseRR(0x66, 0xFE, vTmp2, vSc, false)
+					a.SseRR(0x66, 0xFE, vTmp, vSc, false) // PADDD vTmp, vSc
 					a.MovdquLoadDisp(vDst, dstPtr, 0)
-					a.MovdquLoadDisp(vDst2, dstPtr, 16)
-					a.SseMapRR(0x66, 0x38, 0x39, vDst, vTmp)
-					a.SseMapRR(0x66, 0x38, 0x39, vDst2, vTmp2)
-					a.MovdquStoreDisp(dstPtr, 0, vDst)
-					a.MovdquStoreDisp(dstPtr, 16, vDst2)
-					a.AluRI(0, dstPtr, 32, true)
-					a.AluRI(0, srcPtr, 32, true)
-					a.AluRI(5, cntReg, 32, false)
-					a.AluRI(7, cntReg, 32, false)
-					a.PatchRel32(a.JccPlaceholder(condAE), loop32)
-
-					a.PatchRel32(brTail, a.Len())
-					a.AluRI(7, cntReg, 0, false)
-					brDone := a.JccPlaceholder(condE)
-					a.MovdquLoadDisp(vTmp, srcPtr, 0)
-					a.SseRR(0x66, 0xFE, vTmp, vSc, false)
-					a.MovdquLoadDisp(vDst, dstPtr, 0)
-					a.SseMapRR(0x66, 0x38, 0x39, vDst, vTmp)
+					a.SseMapRR(0x66, 0x38, 0x39, vDst, vTmp) // PMINSD vDst, vTmp
 					a.MovdquStoreDisp(dstPtr, 0, vDst)
 					a.AluRI(0, dstPtr, 16, true)
 					a.AluRI(0, srcPtr, 16, true)
-					a.PatchRel32(brDone, a.Len())
-					return
+					a.AluRI(5, cntReg, 16, false)
+					brLoop := a.JccPlaceholder(condNE)
+					a.PatchRel32(brLoop, loopTop)
 				}
-				loopTop := a.Len()
-				a.MovdquLoadDisp(vTmp, srcPtr, 0)
-				a.SseRR(0x66, 0xFE, vTmp, vSc, false) // PADDD vTmp, vSc
-				a.MovdquLoadDisp(vDst, dstPtr, 0)
-				a.SseMapRR(0x66, 0x38, 0x39, vDst, vTmp) // PMINSD vDst, vTmp
-				a.MovdquStoreDisp(dstPtr, 0, vDst)
-				a.AluRI(0, dstPtr, 16, true)
-				a.AluRI(0, srcPtr, 16, true)
-				a.AluRI(5, cntReg, 16, false)
-				brLoop := a.JccPlaceholder(condNE)
-				a.PatchRel32(brLoop, loopTop)
-			}
 
-			if !lanes[0].scalarFromLoad {
-				a.MovGprToXmm(vSc, lanes[0].scalarReg, false)
+				if !lanes[0].scalarFromLoad {
+					a.MovGprToXmm(vSc, lanes[0].scalarReg, false)
+					a.Pshufd(vSc, vSc, 0x00)
+					a.AluRR(0x01, dstPtr, RBX, true)
+					a.AluRR(0x01, srcPtr, RBX, true)
+					advanceAllStepPhis(a, RAX)
+					emitVecLoop(RAX)
+					restoreOff := a.Len()
+					patchSkips(a, skips, restoreOff)
+					for i := 0; i < nBorrowed; i++ {
+						a.LoadRsp64(borrowed[i], e.simdSaveOff+int32(8*i))
+					}
+					scalarOff := a.Len()
+					a.PatchRel32(skipRem, scalarOff)
+					return scalarOff
+				}
+
+				// scalarFromLoad == true: check byte-range overlap between [sAddr, sAddr+4) and [dstStart, dstStart+vecBytes).
+				// Disjoint (sAddr >= dstEnd || sAddr + 4 <= dstStart): fast single vector loop.
+				// Fully inside one 16-byte chunk (dstStart <= sAddr < dstEnd && (sAddr - dstStart) & 15 <= 12):
+				//   bit-exact prefix (preBytes) + 4-element scalar bridge + suffix (sufBytes).
+				// Unaligned straddling (dstStart or 16-byte chunk boundary): skip to scalar.
+				sAddrReg := lanes[0].scalarLoadAddr
+				a.MovReg64(RDX, dstPtr)
+				a.Add64(RDX, RAX)
+				a.Cmp64(sAddrReg, RDX)
+				brFast1 := a.JccPlaceholder(condAE) // sAddr >= dstEnd -> disjoint
+
+				a.Cmp64(sAddrReg, dstPtr)
+				brInRange := a.JccPlaceholder(condAE) // sAddr >= dstStart -> split path
+				// sAddr < dstStart: disjoint iff sAddr + 4 <= dstStart, else straddles dstStart -> skip.
+				a.LeaDisp(RDX, sAddrReg, 4)
+				a.Cmp64(RDX, dstPtr)
+				brFast2 := a.JccPlaceholder(condBE)
+				skips = append(skips, a.JmpPlaceholder())
+
+				// --- Split path (dstStart <= sAddr < dstStart+vecBytes) ---
+				a.PatchRel32(brInRange, a.Len())
+				if !hasRemReg {
+					skips = append(skips, a.JmpPlaceholder())
+				} else {
+					remReg := gpRegs[2]
+					if !isBorrowedReg(remReg, borrowed, nBorrowed) {
+						e.ir.simdClobGP = e.ir.simdClobGP.add(remReg)
+					}
+
+					// rel = sAddr - dstStart; reject if [sAddr, sAddr+4) straddles a 16-byte chunk boundary ((rel & 15) > 12).
+					a.MovReg64(RDX, sAddrReg)
+					a.AluRR(0x29, RDX, dstPtr, true) // RDX = rel (< vecBytes < 2^32)
+					a.AluRI(4, RDX, 15, false)       // EDX = rel & 15
+					a.AluRI(7, RDX, 12, false)       // CMP EDX, 12
+					skips = append(skips, a.JccPlaceholder(condA))
+
+					// preBytes = rel &^ 15; sufBytes = vecBytes - preBytes - 16.
+					a.MovReg64(RDX, sAddrReg)
+					a.AluRR(0x29, RDX, dstPtr, true) // RDX = rel
+					a.AluRI(4, RDX, -16, false)      // EDX = preBytes (multiple of 16)
+					a.MovRegReg32(remReg, RAX)
+					a.AluRR(0x29, remReg, RDX, false) // remReg = vecBytes - preBytes
+					a.AluRI(5, remReg, 16, false)     // remReg = sufBytes
+
+					// Advance Phis by total vecBytes (RAX), then convert dstPtr/srcPtr to host pointers.
+					advanceAllStepPhis(a, RAX)
+					a.AluRR(0x01, dstPtr, RBX, true)
+					a.AluRR(0x01, srcPtr, RBX, true)
+
+					// Load initial scalar and broadcast.
+					a.MovRegReg32(RAX, sAddrReg)
+					a.AluRR(0x01, RAX, RBX, true)
+					a.Load32(RAX, RAX, 0)
+					a.MovGprToXmm(vSc, RAX, false)
+					a.Pshufd(vSc, vSc, 0x00)
+
+					// Prefix loop if preBytes (EDX) != 0.
+					a.AluRI(7, RDX, 0, false)
+					skipPre := a.JccPlaceholder(condE)
+					emitVecLoop(RDX)
+					a.PatchRel32(skipPre, a.Len())
+
+					// 4-element bit-exact scalar bridge (reloads [RBX + sAddr] each element).
+					for elem := int32(0); elem < 16; elem += 4 {
+						a.MovRegReg32(RAX, sAddrReg)
+						a.AluRR(0x01, RAX, RBX, true)
+						a.Load32(RAX, RAX, 0)          // EAX = scalar
+						a.Load32(RDX, srcPtr, elem)    // EDX = src[elem]
+						a.AluRR(0x01, RAX, RDX, false) // EAX = src[elem] + scalar
+						a.Load32(RDX, dstPtr, elem)    // EDX = dst[elem]
+						a.Cmp32(RAX, RDX)              // if EAX <s EDX -> store EAX else EDX
+						keepDst := a.JccPlaceholder(condGE)
+						a.Store32(dstPtr, elem, RAX)
+						a.PatchRel32(keepDst, a.Len())
+					}
+					a.AluRI(0, dstPtr, 16, true)
+					a.AluRI(0, srcPtr, 16, true)
+
+					// Suffix loop if sufBytes (remReg) != 0.
+					a.AluRI(7, remReg, 0, false)
+					skipSuf := a.JccPlaceholder(condE)
+					// Reload scalar after bridge in case sAddr was updated!
+					a.MovRegReg32(RAX, sAddrReg)
+					a.AluRR(0x01, RAX, RBX, true)
+					a.Load32(RAX, RAX, 0)
+					a.MovGprToXmm(vSc, RAX, false)
+					a.Pshufd(vSc, vSc, 0x00)
+					emitVecLoop(remReg)
+					a.PatchRel32(skipSuf, a.Len())
+					skips = append(skips, a.JmpPlaceholder())
+				}
+
+				// --- Fast path (sAddr outside [dstStart, dstStart+vecBytes)) ---
+				fastOff := a.Len()
+				a.PatchRel32(brFast1, fastOff)
+				a.PatchRel32(brFast2, fastOff)
+				a.MovRegReg32(RDX, sAddrReg)
+				a.AluRR(0x01, RDX, RBX, true)
+				a.Load32(RDX, RDX, 0)
+				a.MovGprToXmm(vSc, RDX, false)
 				a.Pshufd(vSc, vSc, 0x00)
 				a.AluRR(0x01, dstPtr, RBX, true)
 				a.AluRR(0x01, srcPtr, RBX, true)
 				advanceAllStepPhis(a, RAX)
 				emitVecLoop(RAX)
+
+				restoreOff := a.Len()
+				patchSkips(a, skips, restoreOff)
+				for i := 0; i < nBorrowed; i++ {
+					a.LoadRsp64(borrowed[i], e.simdSaveOff+int32(8*i))
+				}
 				scalarOff := a.Len()
-				patchSkips(a, skips, scalarOff)
+				a.PatchRel32(skipRem, scalarOff)
 				return scalarOff
 			}
-
-			// scalarFromLoad == true: check byte-range overlap between [sAddr, sAddr+4) and [dstStart, dstStart+vecBytes).
-			// Disjoint (sAddr >= dstEnd || sAddr + 4 <= dstStart): fast single vector loop.
-			// Fully inside one 16-byte chunk (dstStart <= sAddr < dstEnd && (sAddr - dstStart) & 15 <= 12):
-			//   bit-exact prefix (preBytes) + 4-element scalar bridge + suffix (sufBytes).
-			// Unaligned straddling (dstStart or 16-byte chunk boundary): skip to scalar.
-			sAddrReg := lanes[0].scalarLoadAddr
-			a.MovReg64(RDX, dstPtr)
-			a.Add64(RDX, RAX)
-			a.Cmp64(sAddrReg, RDX)
-			brFast1 := a.JccPlaceholder(condAE) // sAddr >= dstEnd -> disjoint
-
-			a.Cmp64(sAddrReg, dstPtr)
-			brInRange := a.JccPlaceholder(condAE) // sAddr >= dstStart -> split path
-			// sAddr < dstStart: disjoint iff sAddr + 4 <= dstStart, else straddles dstStart -> skip.
-			a.LeaDisp(RDX, sAddrReg, 4)
-			a.Cmp64(RDX, dstPtr)
-			brFast2 := a.JccPlaceholder(condBE)
-			skips = append(skips, a.JmpPlaceholder())
-
-			// --- Split path (dstStart <= sAddr < dstStart+vecBytes) ---
-			a.PatchRel32(brInRange, a.Len())
-			if nFreeGP < 3 {
-				skips = append(skips, a.JmpPlaceholder())
-			} else {
-				remReg := freeGP[2]
-				e.ir.simdClobGP = e.ir.simdClobGP.add(remReg)
-
-				// rel = sAddr - dstStart; reject if [sAddr, sAddr+4) straddles a 16-byte chunk boundary ((rel & 15) > 12).
-				a.MovReg64(RDX, sAddrReg)
-				a.AluRR(0x29, RDX, dstPtr, true) // RDX = rel (< vecBytes < 2^32)
-				a.AluRI(4, RDX, 15, false)       // EDX = rel & 15
-				a.AluRI(7, RDX, 12, false)       // CMP EDX, 12
-				skips = append(skips, a.JccPlaceholder(condA))
-
-				// preBytes = rel &^ 15; sufBytes = vecBytes - preBytes - 16.
-				a.MovReg64(RDX, sAddrReg)
-				a.AluRR(0x29, RDX, dstPtr, true) // RDX = rel
-				a.AluRI(4, RDX, -16, false)      // EDX = preBytes (multiple of 16)
-				a.MovRegReg32(remReg, RAX)
-				a.AluRR(0x29, remReg, RDX, false) // remReg = vecBytes - preBytes
-				a.AluRI(5, remReg, 16, false)     // remReg = sufBytes
-
-				// Advance Phis by total vecBytes (RAX), then convert dstPtr/srcPtr to host pointers.
-				advanceAllStepPhis(a, RAX)
-				a.AluRR(0x01, dstPtr, RBX, true)
-				a.AluRR(0x01, srcPtr, RBX, true)
-
-				// Load initial scalar and broadcast.
-				a.MovRegReg32(RAX, sAddrReg)
-				a.AluRR(0x01, RAX, RBX, true)
-				a.Load32(RAX, RAX, 0)
-				a.MovGprToXmm(vSc, RAX, false)
-				a.Pshufd(vSc, vSc, 0x00)
-
-				// Prefix loop if preBytes (EDX) != 0.
-				a.AluRI(7, RDX, 0, false)
-				skipPre := a.JccPlaceholder(condE)
-				emitVecLoop(RDX)
-				a.PatchRel32(skipPre, a.Len())
-
-				// 4-element bit-exact scalar bridge (reloads [RBX + sAddr] each element).
-				for elem := int32(0); elem < 16; elem += 4 {
-					a.MovRegReg32(RAX, sAddrReg)
-					a.AluRR(0x01, RAX, RBX, true)
-					a.Load32(RAX, RAX, 0)          // EAX = scalar
-					a.Load32(RDX, srcPtr, elem)    // EDX = src[elem]
-					a.AluRR(0x01, RAX, RDX, false) // EAX = src[elem] + scalar
-					a.Load32(RDX, dstPtr, elem)    // EDX = dst[elem]
-					a.Cmp32(RAX, RDX)              // if EAX <s EDX -> store EAX else EDX
-					keepDst := a.JccPlaceholder(condGE)
-					a.Store32(dstPtr, elem, RAX)
-					a.PatchRel32(keepDst, a.Len())
-				}
-				a.AluRI(0, dstPtr, 16, true)
-				a.AluRI(0, srcPtr, 16, true)
-
-				// Suffix loop if sufBytes (remReg) != 0.
-				a.AluRI(7, remReg, 0, false)
-				skipSuf := a.JccPlaceholder(condE)
-				// Reload scalar after bridge in case sAddr was updated!
-				a.MovRegReg32(RAX, sAddrReg)
-				a.AluRR(0x01, RAX, RBX, true)
-				a.Load32(RAX, RAX, 0)
-				a.MovGprToXmm(vSc, RAX, false)
-				a.Pshufd(vSc, vSc, 0x00)
-				emitVecLoop(remReg)
-				a.PatchRel32(skipSuf, a.Len())
-				skips = append(skips, a.JmpPlaceholder())
-			}
-
-			// --- Fast path (sAddr outside [dstStart, dstStart+vecBytes)) ---
-			fastOff := a.Len()
-			a.PatchRel32(brFast1, fastOff)
-			a.PatchRel32(brFast2, fastOff)
-			a.MovRegReg32(RDX, sAddrReg)
-			a.AluRR(0x01, RDX, RBX, true)
-			a.Load32(RDX, RDX, 0)
-			a.MovGprToXmm(vSc, RDX, false)
-			a.Pshufd(vSc, vSc, 0x00)
-			a.AluRR(0x01, dstPtr, RBX, true)
-			a.AluRR(0x01, srcPtr, RBX, true)
-			advanceAllStepPhis(a, RAX)
-			emitVecLoop(RAX)
-
-			scalarOff := a.Len()
-			patchSkips(a, skips, scalarOff)
-			return scalarOff
 		}
 	}
 
@@ -1145,7 +1236,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 					}
 					markVal1Loads(val1, 0)
 				}
-				if !dagOK || rootIdx < 0 || nNodes < 2 || nFreeGP < nGroups || matchedLoads.n != totalLoads {
+				if !dagOK || rootIdx < 0 || nNodes < 2 || matchedLoads.n != totalLoads {
 					dagOK = false
 				}
 				for g := 1; dagOK && g < nGroups; g++ {
@@ -1284,124 +1375,149 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 					}
 
 					if dagOK {
+						var extraLive uint32
 						for g := 0; g < nGroups; g++ {
-							groups[g].ptrReg = freeGP[g]
-							e.ir.simdClobGP = e.ir.simdClobGP.add(freeGP[g])
-						}
-						for i := 0; i < nNodes; i++ {
-							e.ir.simdClobFP = e.ir.simdClobFP.add(nodeVReg[i])
-						}
-						if negMaskReg != regNone {
-							e.ir.simdClobFP = e.ir.simdClobFP.add(negMaskReg)
-						}
-
-						a := e.f.a
-						var skips []int
-						skips = append(skips, emitRemAndVecBytes(a)) // RAX = vecBytes
-
-						// Guard dst for 32-bit wrap and current Wasm memory length.
-						dstPtr := groups[0].ptrReg
-						skips = append(skips, emitMemRangeGuard(a, dstA, 0, 0, dstPtr)...)
-
-						// Guard every source group for 32-bit wrap, current Wasm memory length, and 64-bit disjointness vs dst.
-						for g := 1; g < nGroups; g++ {
-							gBase := linAddr{
-								phiReg:  groups[g].phiReg,
-								invBase: groups[g].invBase,
-								addOff:  groups[g].minAddOff,
-								memOff:  uint32(groups[g].minEAOff),
+							if groups[g].invBase != regNone {
+								extraLive |= 1 << uint(groups[g].invBase)
 							}
-							eaSpan := groups[g].eaSpan
-							pReg := groups[g].ptrReg
-							skips = append(skips, emitMemRangeGuard(a, gBase, groups[g].addSpan, eaSpan, pReg)...)
-							// 64-bit disjointness: pReg + eaSpan + vecBytes <= dstPtr || dstPtr + vecBytes <= pReg.
-							// Note RDX still holds pReg + eaSpan + vecBytes from emitMemRangeGuard!
-							a.Cmp64(RDX, dstPtr)
-							ok1 := a.JccPlaceholder(condBE)
-							a.MovReg64(RDX, dstPtr)
-							a.Add64(RDX, RAX)
-							a.Cmp64(RDX, pReg)
-							ok2 := a.JccPlaceholder(condBE)
-							skips = append(skips, a.JmpPlaceholder())
-							doneG := a.Len()
-							a.PatchRel32(ok1, doneG)
-							a.PatchRel32(ok2, doneG)
-						}
-
-						// Splat invariant f64 leaves and optional neg sign-bit mask.
-						if hasNeg {
-							e.loadImmFP(negMaskReg, 0x8000_0000_0000_0000, true)
-							a.SseRR(0x66, 0x14, negMaskReg, negMaskReg, false) // UNPCKLPD
-						}
-						for i := 0; i < nNodes; i++ {
-							if nodes[i].kind == dagConst {
-								e.loadImmFP(nodeVReg[i], nodes[i].imm64, true)
-								a.SseRR(0x66, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPD
-							} else if nodes[i].kind == dagInvFP {
-								a.FMov(nodeVReg[i], nodes[i].invReg, true)
-								a.SseRR(0x66, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPD
+							if groups[g].phiReg != regNone {
+								extraLive |= 1 << uint(groups[g].phiReg)
 							}
 						}
-
-						// Convert group offsets to host pointers and advance Phis.
-						for g := 0; g < nGroups; g++ {
-							a.AluRR(0x01, groups[g].ptrReg, RBX, true)
+						gpRegs, borrowed, nBorrowed, okGP := borrowGP(nGroups, extraLive)
+						if !okGP {
+							dagOK = false
 						}
-						advanceAllStepPhis(a, RAX)
-
-						// Emit 128-bit SSE2 f64x2 DAG vector loop!
-						loopTop := a.Len()
-						for i := 0; i < nNodes; i++ {
-							n := &nodes[i]
-							vd := nodeVReg[i]
-							switch n.kind {
-							case dagLoad:
-								g := int(n.groupIdx)
-								disp := int32(n.loadOff)
-								a.MovdquLoadDisp(vd, groups[g].ptrReg, disp)
-							case dagAdd, dagMul:
-								op := byte(0x58) // ADDPD
-								if n.kind == dagMul {
-									op = 0x59 // MULPD
+						if dagOK {
+							for g := 0; g < nGroups; g++ {
+								groups[g].ptrReg = gpRegs[g]
+								if !isBorrowedReg(gpRegs[g], borrowed, nBorrowed) {
+									e.ir.simdClobGP = e.ir.simdClobGP.add(gpRegs[g])
 								}
-								r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
-								if vd == r0 {
+							}
+							for i := 0; i < nNodes; i++ {
+								e.ir.simdClobFP = e.ir.simdClobFP.add(nodeVReg[i])
+							}
+							if negMaskReg != regNone {
+								e.ir.simdClobFP = e.ir.simdClobFP.add(negMaskReg)
+							}
+
+							a := e.f.a
+							skipRem := emitRemAndVecBytes(a) // RAX = vecBytes
+							for i := 0; i < nBorrowed; i++ {
+								a.StoreRsp64(e.simdSaveOff+int32(8*i), borrowed[i])
+							}
+							var skips []int
+
+							// Guard dst for 32-bit wrap and current Wasm memory length.
+							dstPtr := groups[0].ptrReg
+							skips = append(skips, emitMemRangeGuard(a, dstA, 0, 0, dstPtr)...)
+
+							// Guard every source group for 32-bit wrap, current Wasm memory length, and 64-bit disjointness vs dst.
+							for g := 1; g < nGroups; g++ {
+								gBase := linAddr{
+									phiReg:  groups[g].phiReg,
+									invBase: groups[g].invBase,
+									addOff:  groups[g].minAddOff,
+									memOff:  uint32(groups[g].minEAOff),
+								}
+								eaSpan := groups[g].eaSpan
+								pReg := groups[g].ptrReg
+								skips = append(skips, emitMemRangeGuard(a, gBase, groups[g].addSpan, eaSpan, pReg)...)
+								// 64-bit disjointness: pReg + eaSpan + vecBytes <= dstPtr || dstPtr + vecBytes <= pReg.
+								// Note RDX still holds pReg + eaSpan + vecBytes from emitMemRangeGuard!
+								a.Cmp64(RDX, dstPtr)
+								ok1 := a.JccPlaceholder(condBE)
+								a.MovReg64(RDX, dstPtr)
+								a.Add64(RDX, RAX)
+								a.Cmp64(RDX, pReg)
+								ok2 := a.JccPlaceholder(condBE)
+								skips = append(skips, a.JmpPlaceholder())
+								doneG := a.Len()
+								a.PatchRel32(ok1, doneG)
+								a.PatchRel32(ok2, doneG)
+							}
+
+							// Splat invariant f64 leaves and optional neg sign-bit mask.
+							if hasNeg {
+								e.loadImmFP(negMaskReg, 0x8000_0000_0000_0000, true)
+								a.SseRR(0x66, 0x14, negMaskReg, negMaskReg, false) // UNPCKLPD
+							}
+							for i := 0; i < nNodes; i++ {
+								if nodes[i].kind == dagConst {
+									e.loadImmFP(nodeVReg[i], nodes[i].imm64, true)
+									a.SseRR(0x66, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPD
+								} else if nodes[i].kind == dagInvFP {
+									a.FMov(nodeVReg[i], nodes[i].invReg, true)
+									a.SseRR(0x66, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPD
+								}
+							}
+
+							// Convert group offsets to host pointers and advance Phis.
+							for g := 0; g < nGroups; g++ {
+								a.AluRR(0x01, groups[g].ptrReg, RBX, true)
+							}
+							advanceAllStepPhis(a, RAX)
+
+							// Emit 128-bit SSE2 f64x2 DAG vector loop!
+							loopTop := a.Len()
+							for i := 0; i < nNodes; i++ {
+								n := &nodes[i]
+								vd := nodeVReg[i]
+								switch n.kind {
+								case dagLoad:
+									g := int(n.groupIdx)
+									disp := int32(n.loadOff)
+									a.MovdquLoadDisp(vd, groups[g].ptrReg, disp)
+								case dagAdd, dagMul:
+									op := byte(0x58) // ADDPD
+									if n.kind == dagMul {
+										op = 0x59 // MULPD
+									}
+									r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
+									if vd == r0 {
+										a.SseRR(0x66, op, vd, r1, false)
+									} else if vd == r1 {
+										a.SseRR(0x66, op, vd, r0, false)
+									} else {
+										a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
+										a.SseRR(0x66, op, vd, r1, false)
+									}
+								case dagSub, dagDiv:
+									op := byte(0x5C) // SUBPD
+									if n.kind == dagDiv {
+										op = 0x5E // DIVPD
+									}
+									r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
+									if vd != r0 {
+										a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
+									}
 									a.SseRR(0x66, op, vd, r1, false)
-								} else if vd == r1 {
-									a.SseRR(0x66, op, vd, r0, false)
-								} else {
-									a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
-									a.SseRR(0x66, op, vd, r1, false)
+								case dagNeg:
+									r0 := nodeVReg[n.arg0]
+									if vd != r0 {
+										a.SseRR(0x66, 0x6F, vd, r0, false)
+									}
+									a.SseRR(0x66, 0x57, vd, negMaskReg, false) // XORPD vd, signMask
 								}
-							case dagSub, dagDiv:
-								op := byte(0x5C) // SUBPD
-								if n.kind == dagDiv {
-									op = 0x5E // DIVPD
-								}
-								r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
-								if vd != r0 {
-									a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
-								}
-								a.SseRR(0x66, op, vd, r1, false)
-							case dagNeg:
-								r0 := nodeVReg[n.arg0]
-								if vd != r0 {
-									a.SseRR(0x66, 0x6F, vd, r0, false)
-								}
-								a.SseRR(0x66, 0x57, vd, negMaskReg, false) // XORPD vd, signMask
 							}
-						}
-						a.MovdquStoreDisp(dstPtr, 0, nodeVReg[rootIdx])
-						for g := 0; g < nGroups; g++ {
-							a.AluRI(0, groups[g].ptrReg, 16, true)
-						}
-						a.AluRI(5, RAX, 16, false)
-						brLoop := a.JccPlaceholder(condNE)
-						a.PatchRel32(brLoop, loopTop)
+							a.MovdquStoreDisp(dstPtr, 0, nodeVReg[rootIdx])
+							for g := 0; g < nGroups; g++ {
+								a.AluRI(0, groups[g].ptrReg, 16, true)
+							}
+							a.AluRI(5, RAX, 16, false)
+							brLoop := a.JccPlaceholder(condNE)
+							a.PatchRel32(brLoop, loopTop)
 
-						scalarOff := a.Len()
-						patchSkips(a, skips, scalarOff)
-						return scalarOff
+							restoreOff := a.Len()
+							patchSkips(a, skips, restoreOff)
+							for i := 0; i < nBorrowed; i++ {
+								a.LoadRsp64(borrowed[i], e.simdSaveOff+int32(8*i))
+							}
+							scalarOff := a.Len()
+							a.PatchRel32(skipRem, scalarOff)
+							return scalarOff
+						}
 					}
 				}
 			}

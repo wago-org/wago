@@ -841,8 +841,12 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 		}
 		calleeHints = lc.calleeHints
 		var globalScores []int64
+		var batchOwner []int32
 		if !lc.modGlobalsReady && lc.nGlobals > 0 && len(batch) > 1 {
 			globalScores = make([]int64, lc.nGlobals)
+			if len(batch) == lc.numFuncs {
+				batchOwner = initPrivateGlobalOwnerAMD64(lc.m, lc.nGlobals)
+			}
 		}
 		for _, fIdx := range batch {
 			ft, ok := lc.m.LocalFuncType(fIdx)
@@ -869,8 +873,16 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 			if globalScores != nil {
 				batchSparseGlobals = sparseAccum.AppendTo(batchSparseGlobals[:0])
 				for _, gh := range batchSparseGlobals {
-					if int(gh.Index) < len(globalScores) {
-						globalScores[gh.Index] += int64(gh.Score)
+					g := int(gh.Index)
+					if g < len(globalScores) {
+						globalScores[g] += int64(gh.Score)
+						if batchOwner != nil && batchOwner[g] != -2 {
+							if batchOwner[g] == -1 {
+								batchOwner[g] = int32(fIdx)
+							} else if batchOwner[g] != int32(fIdx) {
+								batchOwner[g] = -2
+							}
+						}
 					}
 				}
 			}
@@ -882,12 +894,12 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 			}
 		}
 		if !lc.modGlobalsReady {
-			if lc.nGlobals > 0 && lc.totalBodyBytes <= 512<<10 {
-				var scannedScores []int64
-				scannedScores, lc.privateGlobalOwner = scanModuleGlobalScoresFastAMD64(lc.m, &lc.compact, &lc.classifier, lc.numFuncs, lc.nGlobals)
-				if len(batch)*2 < lc.numFuncs {
-					globalScores = scannedScores
-				}
+			if lc.nGlobals > 0 && lc.totalBodyBytes <= 512<<10 && len(batch)*2 < lc.numFuncs {
+				globalScores, lc.privateGlobalOwner = scanModuleGlobalScoresFastAMD64(lc.m, &lc.compact, &lc.classifier, lc.numFuncs, lc.nGlobals)
+			} else if batchOwner != nil {
+				lc.privateGlobalOwner = finalizePrivateGlobalOwnerAMD64(batchOwner)
+			} else if lc.nGlobals > 0 && lc.numFuncs == 1 {
+				lc.privateGlobalOwner = singleFuncPrivateGlobalOwnerAMD64(lc.m, lc.nGlobals)
 			}
 			if globalScores != nil {
 				lc.modGlobals = pickModuleGlobals(lc.m, lc.nGlobals, globalScores)
@@ -903,16 +915,18 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 			len(lc.opts.CustomInstructions) == 0 && !lc.opts.SourceMaps && !lc.opts.UnwindMaps
 		inlineTargets = buildInlineTargetsForBatch(lc.m, calleeHints, batch, lc.policy, lc.classifier, allowTail)
 	} else if !lc.modGlobalsReady {
-		if lc.nGlobals > 0 && lc.totalBodyBytes <= 512<<10 {
+		if lc.nGlobals > 0 && lc.totalBodyBytes <= 512<<10 && len(batch)*2 < lc.numFuncs {
 			globalScores, owner := scanModuleGlobalScoresFastAMD64(lc.m, &lc.compact, &lc.classifier, lc.numFuncs, lc.nGlobals)
 			lc.privateGlobalOwner = owner
-			if len(batch)*2 < lc.numFuncs && globalScores != nil {
+			if globalScores != nil {
 				lc.modGlobals = pickModuleGlobals(lc.m, lc.nGlobals, globalScores)
 				for _, mg := range lc.modGlobals {
 					lc.calleeSavedGP = lc.calleeSavedGP.remove(mg.reg)
 				}
 				sc.calleeSavedGP = lc.calleeSavedGP
 			}
+		} else if lc.nGlobals > 0 && lc.numFuncs == 1 {
+			lc.privateGlobalOwner = singleFuncPrivateGlobalOwnerAMD64(lc.m, lc.nGlobals)
 		}
 		lc.modGlobalsReady = true
 	}
@@ -1340,11 +1354,7 @@ func (lc *LazyCompiler) resolveBatchBoundedPreparedEntriesLocked(hints []funcHin
 	}
 }
 
-func scanModuleGlobalScoresFastAMD64(m *wasm.Module, compact *compactLazyCode, classifier *wasm.ModuleInstructionClassifier, numFuncs, nGlobals int) ([]int64, []int32) {
-	if nGlobals <= 0 || numFuncs <= 0 {
-		return nil, nil
-	}
-	scores := make([]int64, nGlobals)
+func initPrivateGlobalOwnerAMD64(m *wasm.Module, nGlobals int) []int32 {
 	owner := make([]int32, nGlobals)
 	for i := range owner {
 		owner[i] = -1
@@ -1371,6 +1381,39 @@ func scanModuleGlobalScoresFastAMD64(m *wasm.Module, compact *compactLazyCode, c
 			owner[ex.Index.Index] = -2
 		}
 	}
+	return owner
+}
+
+func finalizePrivateGlobalOwnerAMD64(owner []int32) []int32 {
+	for _, o := range owner {
+		if o >= 0 {
+			return owner
+		}
+	}
+	return nil
+}
+
+func singleFuncPrivateGlobalOwnerAMD64(m *wasm.Module, nGlobals int) []int32 {
+	owner := initPrivateGlobalOwnerAMD64(m, nGlobals)
+	has := false
+	for i, o := range owner {
+		if o == -1 {
+			owner[i] = 0
+			has = true
+		}
+	}
+	if !has {
+		return nil
+	}
+	return owner
+}
+
+func scanModuleGlobalScoresFastAMD64(m *wasm.Module, compact *compactLazyCode, classifier *wasm.ModuleInstructionClassifier, numFuncs, nGlobals int) ([]int64, []int32) {
+	if nGlobals <= 0 || numFuncs <= 0 {
+		return nil, nil
+	}
+	scores := make([]int64, nGlobals)
+	owner := initPrivateGlobalOwnerAMD64(m, nGlobals)
 	ownerValid := true
 	var imm wasm.InstructionImmediate
 	var isLoop [64]bool

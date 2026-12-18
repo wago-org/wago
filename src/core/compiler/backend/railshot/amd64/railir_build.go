@@ -986,7 +986,17 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				return err
 			}
 
-		case 0x1b: // select
+		case 0x1b, 0x1c: // select / select t*
+			if op == 0x1c {
+				nTypes, err := r.U32()
+				if err != nil || nTypes != 1 {
+					return errRailIRFallback
+				}
+				vt, err := r.Byte()
+				if err != nil || (vt != 0x7f && vt != 0x7e && vt != 0x7d && vt != 0x7c) {
+					return errRailIRFallback
+				}
+			}
 			cond, err := b.popVal()
 			if err != nil {
 				return err

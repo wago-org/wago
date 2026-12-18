@@ -1435,9 +1435,6 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 
 		case 0x1b, 0x1c: // select / select t*
 			if op == 0x1c {
-				if !b.v6GCMode {
-					return errRailIRFallback
-				}
 				nTypes, err := r.U32()
 				if err != nil || nTypes != 1 {
 					return errRailIRFallback
@@ -1446,9 +1443,14 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				if err != nil {
 					return errRailIRFallback
 				}
-				if vt == 0x63 || vt == 0x64 {
-					if _, _, err := r.RefHeapType(); err != nil {
+				if vt != 0x7f && vt != 0x7e && vt != 0x7d && vt != 0x7c {
+					if !b.v6GCMode {
 						return errRailIRFallback
+					}
+					if vt == 0x63 || vt == 0x64 {
+						if _, _, err := r.RefHeapType(); err != nil {
+							return errRailIRFallback
+						}
 					}
 				}
 			}
