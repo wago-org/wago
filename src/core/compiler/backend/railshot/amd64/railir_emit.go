@@ -497,6 +497,12 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 					pending[j].src = oldSrc
 				} else if pending[j].src.equal(oldSrc) {
 					pending[j].src = oldDst
+				} else if !isFloat && pending[j].src.kind == irLocAltFP && pending[j].src.alt.kind == irAltHi32 {
+					if pending[j].src.alt.reg == oldDst.reg {
+						pending[j].src.alt.reg = oldSrc.reg
+					} else if pending[j].src.alt.reg == oldSrc.reg {
+						pending[j].src.alt.reg = oldDst.reg
+					}
 				}
 			}
 			continue
@@ -513,7 +519,9 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 		pending = pending[:len(pending)-1]
 		for j := range pending {
 			if pending[j].src.equal(oldDst) {
-				pending[j].src = tmpLoc
+				pending[j].src = irMoveLoc{kind: irLocReg, reg: tmpReg, typ: pending[j].src.typ}
+			} else if !isFloat && oldDst.kind == irLocReg && pending[j].src.kind == irLocAltFP && pending[j].src.alt.kind == irAltHi32 && pending[j].src.alt.reg == oldDst.reg {
+				pending[j].src.alt.reg = tmpReg
 			}
 		}
 	}
@@ -2885,6 +2893,21 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: defStub})
 			return
 		}
+		if n <= 3 {
+			for i := uint32(0); i < n; i++ {
+				tgt := e.ir.tableTargets[b.tableStart+i]
+				stIdx := -1
+				if e.hasEdgeMoves(bid, tgt) {
+					stIdx = e.addColdStub(bid, tgt)
+				}
+				a.AluRI(7, rIdx, int32(i), false)
+				at := a.JccPlaceholder(condE)
+				e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: tgt, stubIdx: stIdx})
+			}
+			at := a.JmpPlaceholder()
+			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: defStub})
+			return
+		}
 		a.AluRI(7, rIdx, int32(n), false)
 		atDef := a.JccPlaceholder(condAE)
 		e.branchPatches = append(e.branchPatches, irBranchPatch{at: atDef, target: b.succ0, stubIdx: defStub})
@@ -3187,17 +3210,7 @@ func tryCompileRailIR(
 	}
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll {
-		hasLoop := hints.flags.has(hintHasLoop)
-		isHotAcyclic := !hasLoop && len(body) >= 256 &&
-			hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096
-		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintHasTailCall) {
-			return nil, nil, 0, errRailIRFallback
-		}
-		minBody := 256
-		if hasLoop {
-			minBody = 80
-		}
-		if len(body) < minBody || len(body) > 98304 || nLocals > railIRMaxLocals {
+		if hints.flags.has(hintModuleEH|hintHasTailCall) || (len(body) < 32 && !hints.flags.has(hintHasLoop|hintHasCall)) || len(body) > 98304 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
 	} else if hints.flags.has(hintModuleEH) || len(body) > 98304 || nLocals > railIRMaxLocals {
@@ -3267,73 +3280,13 @@ func tryCompileRailIR(
 	}
 
 	ir.computeRPO()
-	// Defer compact call-free FP loop kernels (<= 2048B, no br_table) to Level 1's
-	// AVX2 float_dot/vector_map/pure_lane auto-vectorizers.
-	if !forceAll && ir.hasAnyLoop && len(body) <= 2048 {
-		hasBrTab := false
-		for _, bid := range ir.rpo {
-			if ir.blocks[bid].term == irTermBrTable {
-				hasBrTab = true
-				break
-			}
-		}
-		if !hasBrTab {
-			rpoMark := ir.tmpArena.Mark()
-			rpoIdx := irArenaMakeNoZero[int](ir.tmpArena, len(ir.blocks))
-			for i := range rpoIdx {
-				rpoIdx[i] = -1
-			}
-			for i, bid := range ir.rpo {
-				rpoIdx[bid] = i
-			}
-			for ri, bid := range ir.rpo {
-				hdr := &ir.blocks[bid]
-				if !hdr.isLoopHdr {
-					continue
-				}
-				endRPO := ri
-				for _, p := range hdr.preds {
-					if rpoIdx[p] > endRPO {
-						endRPO = rpoIdx[p]
-					}
-				}
-				if hdr.loopEndBlk != railIRNoBlock && rpoIdx[hdr.loopEndBlk] > endRPO {
-					endRPO = rpoIdx[hdr.loopEndBlk]
-				}
-				loopBlks, loopFPOps := 0, 0
-				hasNested, loopHasCall := false, false
-				for j := ri; j <= endRPO; j++ {
-					b := &ir.blocks[ir.rpo[j]]
-					if b.loopDepth < hdr.loopDepth {
-						continue
-					}
-					if j > ri && b.isLoopHdr {
-						hasNested = true
-						break
-					}
-					loopBlks++
-					for _, nid := range b.nodes {
-						op := ir.nodes[nid].op
-						if op == irCall || op == irCallIndirect {
-							loopHasCall = true
-						} else if op >= irF32Abs && op <= irF64Copysign {
-							loopFPOps++
-						}
-					}
-				}
-				if !hasNested && !loopHasCall && loopFPOps >= 2 && loopBlks <= 8 && !ir.isSIMDArrayVectorizable(bid) {
-					ir.tmpArena.Rewind(rpoMark)
-					return nil, nil, 0, errRailIRFallback
-				}
-			}
-			ir.tmpArena.Rewind(rpoMark)
-		}
-	}
 
 	ir.peepholeUmulh()
 	ir.peepholeDeMorgan()
+	ir.peepholeRangeChecks()
 	ir.elimRedundantZeroExt()
 	ir.runDCE()
+	ir.forwardDominatedLoads()
 	idomValid := ir.foldDominatedBranches()
 	if ir.threadConstBranchEdges() {
 		idomValid = false
@@ -3343,17 +3296,27 @@ func tryCompileRailIR(
 		idomValid = false
 		ir.runDCE()
 	}
-	// Keep tiny call-free loop kernels (< 256B, < 10 locals, < 4 blocks, no br_table)
-	// on Level 1 where all locals fit in registers at lower compile cost.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) < 256 && nLocals < 10 && !switched {
+	// Keep small call-free FP loop kernels (< 1024B, < 16 locals, < 8 blocks) on
+	// Level 1 where L1's AVX2/SSE FP auto-vectorizers apply.
+	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) < 1024 && nLocals < 16 && !switched {
 		hasBrTab := false
+		hasFP := false
 		for _, bid := range ir.rpo {
-			if ir.blocks[bid].term == irTermBrTable {
+			b := &ir.blocks[bid]
+			if b.term == irTermBrTable {
 				hasBrTab = true
 				break
 			}
+			if !hasFP {
+				for _, nid := range b.nodes {
+					if t := ir.nodes[nid].typ; t.isFloat() || t == mtV128 {
+						hasFP = true
+						break
+					}
+				}
+			}
 		}
-		if !hasBrTab && len(ir.rpo) < 4 {
+		if !hasBrTab && hasFP && len(ir.rpo) < 8 {
 			return nil, nil, 0, errRailIRFallback
 		}
 	}
@@ -3379,6 +3342,7 @@ func tryCompileRailIR(
 			}
 		}
 		ir.lowerLoopConstDivRem()
+		ir.foldKnownBoundOffsets()
 		ir.runLICM(guardMode, idomValid)
 		if guardMode {
 			ir.foldSafeLoadOffsets()
@@ -3389,6 +3353,9 @@ func tryCompileRailIR(
 		}
 		ir.sinkColdExitPureNodes()
 		if ir.unrollCountedLoops() {
+			ir.runDCE()
+		}
+		if ir.unrollSmallInnerLoops(4) {
 			ir.runDCE()
 		}
 		ir.scheduleTermCondEarly()

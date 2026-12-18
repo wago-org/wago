@@ -373,13 +373,13 @@ func (f *irFunc) ifConvertDiamonds() bool {
 			return false
 		}
 		switch nd.op {
-		case irParam, irPhi, irNop, irHostBase, irHostConstBase, irCopy:
+		case irParam, irPhi, irNop, irHostBase, irHostConstBase:
 			return false
 		}
 		return true
 	}
 	anyChanged := false
-	for pass := 0; pass < 2; pass++ {
+	for pass := 0; pass < 3; pass++ {
 		changed := false
 		deadBlk := make([]bool, len(f.blocks))
 		for _, headID := range f.rpo {
@@ -415,7 +415,7 @@ func (f *irFunc) ifConvertDiamonds() bool {
 					if !isPureSpeculable(nd) {
 						return false, 0
 					}
-					if !nd.op.isConst() {
+					if !nd.op.isConst() && nd.op != irCopy {
 						opCost := 1
 						switch nd.op {
 						case irF32Div, irF64Div, irF32Sqrt, irF64Sqrt, irF32Min, irF32Max, irF64Min, irF64Max:
@@ -426,7 +426,7 @@ func (f *irFunc) ifConvertDiamonds() bool {
 							}
 						}
 						cost += opCost
-						if cost > 4 {
+						if cost > 5 {
 							return false, 0
 						}
 					}
@@ -449,7 +449,7 @@ func (f *irFunc) ifConvertDiamonds() bool {
 						((m.preds[0] == s0 && m.preds[1] == s1) || (m.preds[0] == s1 && m.preds[1] == s0)) {
 						ok0, c0 := isPureArm(s0, mID, false)
 						ok1, c1 := isPureArm(s1, mID, false)
-						if ok0 && ok1 && c0+c1 <= 5 {
+						if ok0 && ok1 && c0+c1 <= 6 {
 							thenID, elseID, mergeID = s0, s1, mID
 							twoArm = true
 						}
@@ -487,7 +487,7 @@ func (f *irFunc) ifConvertDiamonds() bool {
 					continue
 				}
 				livePhis++
-				if livePhis > 3 {
+				if livePhis > 4 {
 					okPhis = false
 					break
 				}

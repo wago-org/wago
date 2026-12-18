@@ -46,8 +46,8 @@ type irPosRange struct {
 // altHomeMode controls which spill-home tiers are active.
 // Set WAGO_ARM64_ALT_HOME to one of:
 //
-//	"all" (default), "off", "tierA" / "hi32", "tierB1" / "fp",
-//	"tierA+tierB1" / "hi32+fp", "tierA+tierB1+tierB2" / "no-tierC"
+//	"" (default: Tier A hi32 only), "all", "off", "tierA" / "hi32",
+//	"tierB1" / "fp", "tierA+tierB1" / "hi32+fp", "tierA+tierB1+tierB2" / "no-tierC"
 type altHomeConfig struct {
 	enableTierA  bool // hi32 of read-only i32 GP host (zero host overhead)
 	enableTierB1 bool // scalar FP reg (FMOV D/S)
@@ -57,6 +57,13 @@ type altHomeConfig struct {
 
 var altHomeCfg = parseAltHomeConfig(os.Getenv("WAGO_ARM64_ALT_HOME"))
 var altHomeAuditEnabled = os.Getenv("WAGO_ARM64_ALT_HOME_AUDIT") == "1"
+
+// SetAltHomeAuditEnabled toggles process-wide alt-home promotion counters (for tests/diagnostics).
+func SetAltHomeAuditEnabled(on bool) (prev bool) {
+	prev = altHomeAuditEnabled
+	altHomeAuditEnabled = on
+	return prev
+}
 
 func parseAltHomeConfig(v string) altHomeConfig {
 	switch v {
@@ -650,12 +657,25 @@ func (f *irFunc) assignAltSpillHomes(
 	for i := range cands {
 		c := &cands[i]
 		assigned := false
+		// If c.v is the result of a call, emitCall/emitCallIndirect runs
+		// emitCallerRestore(saveGP, saveFP) AFTER commitGP/commitFP. Never place
+		// c.v into a register that emitCallerRestore will immediately overwrite.
+		var defCallSaveGP, defCallSaveFP regMask
+		if f.callSiteOf != nil {
+			if ci, ok := f.callSiteOf[c.v]; ok {
+				defCallSaveGP = f.callSites[ci].saveGP
+				defCallSaveFP = f.callSites[ci].saveFP
+			}
+		}
 
 		// --- Tier A: hi32 of a read-only i32 GP host (zero host overhead) ---
 		if cfg.enableTierA && c.isI32 {
 			bestHost := regNone
 			for hi := 0; hi < nGPHost; hi++ {
 				r := gpHostPool[hi]
+				if defCallSaveGP.has(r) {
+					continue
+				}
 				if c.crossCall && c.clobGP.has(r) {
 					continue
 				}
@@ -713,6 +733,9 @@ func (f *irFunc) assignAltSpillHomes(
 			pickFP := regNone
 			tryFPPool := func(pool []Reg, isCS bool) Reg {
 				for _, vr := range pool {
+					if defCallSaveFP.has(vr) {
+						continue
+					}
 					if c.crossCall && c.clobFP.has(vr) {
 						continue
 					}
@@ -732,17 +755,10 @@ func (f *irFunc) assignAltSpillHomes(
 				}
 				return regNone
 			}
-			if !c.crossCall {
-				pickFP = tryFPPool(fpCallerPool[:nFPCaller], false)
-				if pickFP == regNone {
-					pickFP = tryFPPool(fpCSPool[:nFPCS], true)
-				}
-			} else {
-				// Cross-call: prefer caller-saved regs not clobbered by callee, then callee-saved.
-				pickFP = tryFPPool(fpCallerPool[:nFPCaller], false)
-				if pickFP == regNone {
-					pickFP = tryFPPool(fpCSPool[:nFPCS], true)
-				}
+			// Prefer caller-saved FP regs (not clobbered by callee if crossCall), then callee-saved.
+			pickFP = tryFPPool(fpCallerPool[:nFPCaller], false)
+			if pickFP == regNone {
+				pickFP = tryFPPool(fpCSPool[:nFPCS], true)
 			}
 			if pickFP != regNone {
 				ensureAltHomes()
@@ -791,6 +807,9 @@ func (f *irFunc) assignAltSpillHomes(
 			pickVR := regNone
 			pickLane := uint8(0)
 			for _, vr := range fpCallerPool[:nFPCaller] {
+				if defCallSaveFP.has(vr) {
+					continue
+				}
 				if fpLaneMode[vr] != wantScalarMode && fpLaneMode[vr] != wantLaneMode {
 					continue
 				}
@@ -842,6 +861,9 @@ func (f *irFunc) assignAltSpillHomes(
 			var bestPenalty uint64 = ^uint64(0)
 			for hi := 0; hi < nGPHost; hi++ {
 				r := gpHostPool[hi]
+				if defCallSaveGP.has(r) {
+					continue
+				}
 				if c.crossCall && c.clobGP.has(r) {
 					continue
 				}

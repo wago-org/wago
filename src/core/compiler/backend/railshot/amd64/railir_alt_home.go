@@ -437,12 +437,21 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP reg
 
 	for _, c := range cands {
 		placed := false
+		// If c.v is a call result, emitCall/emitCallIndirect restores saveGP/saveFP
+		// AFTER commitGP/commitFP — never place c.v in a register that will be restored.
+		var defCallSaveGP, defCallSaveFP regMask
+		if f.callSiteOf != nil {
+			if ci, ok := f.callSiteOf[c.v]; ok {
+				defCallSaveGP = f.callSites[ci].saveGP
+				defCallSaveFP = f.callSites[ci].saveFP
+			}
+		}
 
 		// Tier A: hi32 of a read-only i32 GP host (1-cycle BMI2 RORX, zero host overhead!).
 		if cfg.enableTierA && hasBMI2 && !c.is64 && !c.isParam {
 			for gi := 0; gi < nGPHost; gi++ {
 				r := gpHostPool[gi]
-				if c.clobGP.has(r) {
+				if defCallSaveGP.has(r) || c.clobGP.has(r) {
 					continue
 				}
 				if calleeSavedGP.has(r) && !f.usedCSGP.has(r) {
@@ -474,7 +483,7 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP reg
 		if cfg.enableTierB1 {
 			for pi := 0; pi < nPool; pi++ {
 				r := xmmPool[pi]
-				if c.clobFP.has(r) || fpMode[r] != 0 {
+				if defCallSaveFP.has(r) || c.clobFP.has(r) || fpMode[r] != 0 {
 					continue
 				}
 				if rangesOverlapAMD64(fpBusy[r], c.start, c.end) {

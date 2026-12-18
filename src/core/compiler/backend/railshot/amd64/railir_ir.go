@@ -28,8 +28,8 @@ type irCalleeClobber struct {
 var errRailIRFallback = errors.New("railir: fallback to level 1")
 
 const (
-	railIRMaxNodes  = 32768
-	railIRMaxBlocks = 4096
+	railIRMaxNodes  = 60000
+	railIRMaxBlocks = 8192
 	railIRMaxLocals = 256
 	railIRNoVal     = uint16(0xFFFF)
 	railIRNoBlock   = uint16(0xFFFF)

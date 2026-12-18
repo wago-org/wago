@@ -975,10 +975,12 @@ func (f *irFunc) peepholeDeMorgan() {
 // and `idx` (mtI32, zero-extended) has a statically proved upper bound
 // `(maxIdx << shift) + size <= M + W`.
 func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
-	if f.hasAnyCall || len(f.blocks) < 2 || len(f.nodes) >= railIRMaxNodes-32 {
+	if len(f.blocks) < 2 || len(f.nodes) >= railIRMaxNodes-32 {
 		return false
 	}
 	hasCand := false
+	hasCallOrGrow := f.hasAnyCall
+	var blkHasCall []bool
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		for _, nid := range b.nodes {
@@ -986,8 +988,12 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 			if nd.dead {
 				continue
 			}
-			if nd.op == irMemGrow {
-				return false
+			if nd.op == irCall || nd.op == irCallIndirect || nd.op == irMemGrow {
+				hasCallOrGrow = true
+				if blkHasCall == nil {
+					blkHasCall = make([]bool, len(f.blocks))
+				}
+				blkHasCall[bid] = true
 			}
 			if !hasCand && b.loopDepth > 0 && nd.op == irLoad && (nd.sub&irMemFlagMask) == 0 && nd.imm32 == 0 &&
 				nd.arg0 != railIRNoVal && int(nd.arg0) < len(f.nodes) && f.nodes[nd.arg0].op == irI32Add {
@@ -1268,10 +1274,42 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 		return hid
 	}
 
+	var bfsSeen []uint32
+	var bfsEpoch uint32
+	var bfsQueue []uint16
+	noCallBetween := func(domBlk, useBlk uint16) bool {
+		if !hasCallOrGrow {
+			return true
+		}
+		if blkHasCall != nil && (blkHasCall[domBlk] || blkHasCall[useBlk]) {
+			return false
+		}
+		if bfsSeen == nil {
+			bfsSeen = make([]uint32, nBlocks)
+		}
+		bfsEpoch++
+		bfsSeen[useBlk] = bfsEpoch
+		bfsQueue = append(bfsQueue[:0], useBlk)
+		for head := 0; head < len(bfsQueue); head++ {
+			v := bfsQueue[head]
+			for _, p := range f.blocks[v].preds {
+				if p == domBlk || rpoIdx[p] < 0 || bfsSeen[p] == bfsEpoch {
+					continue
+				}
+				if blkHasCall != nil && blkHasCall[p] {
+					return false
+				}
+				bfsSeen[p] = bfsEpoch
+				bfsQueue = append(bfsQueue, p)
+			}
+		}
+		return true
+	}
+
 	changed := false
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
-		if b.loopDepth == 0 {
+		if b.loopDepth == 0 || (blkHasCall != nil && blkHasCall[bid]) {
 			continue
 		}
 		for _, nid := range b.nodes {
@@ -1328,7 +1366,7 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 					}
 					cur = f.rpo[idom[cur]]
 					if m := blkMaxEnd[cur]; m != nil {
-						if domEnd, ok := m[base]; ok && domEnd >= needEnd && (maxByteOff < domEnd || memBelow4GiB) {
+						if domEnd, ok := m[base]; ok && domEnd >= needEnd && (maxByteOff < domEnd || memBelow4GiB) && noCallBetween(cur, bid) {
 							return cur, true
 						}
 					}

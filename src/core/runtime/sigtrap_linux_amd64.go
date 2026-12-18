@@ -189,25 +189,6 @@ func init() {
 	guardOwnerHook = setGuardRegionOwner
 }
 
-// nativeTrapExitHandlerJump is a signal-rewrite landing pad. Never called from Go.
-//
-//lint:ignore U1000 Its address is taken by assembly.
-func nativeTrapExitHandlerJump()
-
-// asm symbol-address getters (raw ABI0 entry points for the kernel/sigaction).
-func addrGuardSigHandler() uintptr
-func addrGuardSigRestorer() uintptr
-func addrNativeTrapExitHandlerJump() uintptr
-
-// guardSigHandler / guardSigRestorer are implemented in sigtrap_amd64.s and are
-// only ever invoked by the kernel as a signal handler / restorer.
-//
-//lint:ignore U1000 Its address is taken by assembly.
-func guardSigHandler()
-
-//lint:ignore U1000 Its address is taken by assembly.
-func guardSigRestorer()
-
 // kernelSigaction is the raw struct sigaction the kernel's rt_sigaction expects
 // (not glibc's): handler, flags, restorer, mask.
 type kernelSigaction struct {
@@ -288,13 +269,7 @@ func InstallGuardTrapHandler() error {
 	if guardInstalled {
 		return nil
 	}
-	guardTrapExitHandlerJumpPC = addrNativeTrapExitHandlerJump()
-	act := kernelSigaction{
-		handler:  addrGuardSigHandler(),
-		flags:    _SA_SIGINFO | _SA_ONSTACK | _SA_RESTORER,
-		restorer: addrGuardSigRestorer(),
-	}
-	if err := installLinuxSignalHandlers(&act, rtSigaction); err != nil {
+	if err := installLinuxAMD64GuardHandler(); err != nil {
 		return err
 	}
 	guardInstalled = true

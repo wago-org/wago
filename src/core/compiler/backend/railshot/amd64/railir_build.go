@@ -1507,13 +1507,13 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			peek := *r
 			if nextOp, err := peek.Byte(); err == nil && nextOp == 0x00 {
 				coldTraps++
-				if coldTraps > 2 {
+				if coldTraps > 3 {
 					return false, 0, 0
 				}
 				continue
 			}
 			calls++
-			if calls > 1 {
+			if calls > 2 {
 				return false, 0, 0
 			}
 			continue
@@ -1529,11 +1529,17 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			return false, 0, 0
 		}
 	}
-	if loops > 0 && (calls > 0 || coldTraps > 0) {
+	if loops > 0 && calls > 0 {
 		return false, 0, 0
 	}
+	if loops > 0 && coldTraps > 0 {
+		if len(body) > 256 {
+			return false, 0, 0
+		}
+		return true, 0, loops
+	}
 	if coldTraps > 0 && calls == 0 && loops == 0 {
-		if len(body) > 192 {
+		if len(body) > 384 {
 			return false, 0, 0
 		}
 		return true, -1, 0
@@ -1553,7 +1559,11 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	// Zero-copy ValueID inlining for small acyclic local callees.
 	// Leaf callees inline up to 512..640B in loops; callees with 1..2 calls
 	// use a tighter size cap to avoid multiplying call sites and compile time.
-	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < 2048 && len(b.fn.nodes) < railIRMaxNodes-256 && len(b.fn.blocks) < railIRMaxBlocks-16 {
+	maxInlineNodes := 6144
+	if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 {
+		maxInlineNodes = 2048
+	}
+	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < railIRMaxBlocks-16 {
 		c := &b.m.Code[localIdx]
 		isRec := localIdx == b.funcIdx
 		for d := 0; d < b.inlineDepth; d++ {
@@ -1562,11 +1572,11 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				break
 			}
 		}
-		maxInlineBytes := 128
+		maxInlineBytes := 256
 		if b.loopDepth >= 2 {
-			maxInlineBytes = 320
+			maxInlineBytes = 640
 		} else if b.loopDepth > 0 || b.inHotCaller {
-			maxInlineBytes = 256
+			maxInlineBytes = 512
 		}
 		if !isRec && len(c.BodyBytes) <= maxInlineBytes {
 			var okInline bool
@@ -1598,16 +1608,16 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				}
 			}
 			allowThis := okInline && ((calleeCalls == 0 && calleeLoops == 0) ||
-				(calleeCalls < 0 && calleeLoops == 0 && b.inlineDepth < 2 && b.loopDepth > 0 && len(c.BodyBytes) <= 256) ||
+				(calleeCalls < 0 && calleeLoops == 0 && b.inlineDepth < 2 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 512) || (b.inHotCaller && len(c.BodyBytes) <= 256))) ||
 				(calleeLoops > 0 && calleeCalls == 0 && b.inlineDepth == 0 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 256) || len(c.BodyBytes) <= 160)) ||
-				(calleeCalls > 0 && calleeLoops == 0 && b.inlineDepth == 0 && b.loopDepth > 0 && len(c.BodyBytes) <= 160))
+				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && b.inlineDepth < 2 && (b.loopDepth > 0 || b.inHotCaller) && len(c.BodyBytes) <= 224))
 			if allowThis {
 				p := len(ft.Params)
 				nLoc := p
 				for _, lr := range c.Locals.Runs {
 					nLoc += int(lr.Count)
 				}
-				if nLoc <= 32 && len(b.valStack) >= p {
+				if nLoc <= 48 && len(b.valStack) >= p {
 					lTypes := make([]machineType, 0, nLoc)
 					typesOK := true
 					for _, pt := range ft.Params {
