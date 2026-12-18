@@ -74,12 +74,6 @@ func Command(environment Environment) *command.Cmd {
 		Normalize: func(args []string) ([]string, error) {
 			return internalparallel.NormalizeArgs(args, parserFlags, false)
 		},
-		Long: "The executable contains ahead-of-time machine code, the runtime, and selected plugins. It omits the compiler and by default\n" +
-			"calls _start, then main, then the sole exported function; use --invoke to select\n" +
-			"another export. --ape (or --target ape) builds a single Actually Portable Executable\n" +
-			"(.com) that runs natively across Windows, Linux, and macOS on amd64 and arm64.\n" +
-			"--tinygo uses TinyGo for the final runtime link. Core features, parallelism, and\n" +
-			"optimization knobs are fixed at build time. Non-APE --target must match the current platform.",
 		Run: func(context *command.Ctx) {
 			if len(context.Args) != 1 {
 				ui.Usage("compile: need exactly one <file>")
