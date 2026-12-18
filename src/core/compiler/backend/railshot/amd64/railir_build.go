@@ -2298,8 +2298,10 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 		bop, btyp = irF32Mul, mtF32
 	case 0x95:
 		bop, btyp = irF32Div, mtF32
-	case 0x96, 0x97, 0xa4, 0xa5:
-		return errRailIRFallback
+	case 0x96:
+		bop, btyp = irF32Min, mtF32
+	case 0x97:
+		bop, btyp = irF32Max, mtF32
 	case 0x98:
 		bop, btyp = irF32Copysign, mtF32
 	case 0xa0:
@@ -2310,6 +2312,10 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 		bop, btyp = irF64Mul, mtF64
 	case 0xa3:
 		bop, btyp = irF64Div, mtF64
+	case 0xa4:
+		bop, btyp = irF64Min, mtF64
+	case 0xa5:
+		bop, btyp = irF64Max, mtF64
 	case 0xa6:
 		bop, btyp = irF64Copysign, mtF64
 	default:

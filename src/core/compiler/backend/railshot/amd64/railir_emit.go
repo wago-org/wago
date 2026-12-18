@@ -120,9 +120,11 @@ type irParMove struct {
 type irEmitter struct {
 	f             *fn
 	ir            *irFunc
-	spillBase     int32
-	callSaveBase  int32
-	frameSize     int32
+	spillBase        int32
+	callSaveBase     int32
+	frameSize        int32
+	wrapperABI       bool
+	wrapperResPtrOff int32
 	modGlobals    []moduleGlobalPin
 	branchPatches []irBranchPatch
 	tablePatches  []irTablePatch
@@ -1759,6 +1761,22 @@ func (e *irEmitter) emitNode(nid uint16) {
 		}
 		e.commitFP(nd, d)
 
+	case irF32Min, irF32Max, irF64Min, irF64Max:
+		f64 := nd.op == irF64Min || nd.op == irF64Max
+		isMax := nd.op == irF32Max || nd.op == irF64Max
+		r0 := e.loadFP(nd.arg0, 0)
+		r1 := e.loadFP(nd.arg1, 1)
+		d := e.destFP(nd, 0)
+		if d == r0 {
+			e.f.scalarFMinMaxInto(d, r1, f64, isMax)
+		} else if d == r1 {
+			e.f.scalarFMinMaxInto(d, r0, f64, isMax)
+		} else {
+			a.FMov(d, r0, f64)
+			e.f.scalarFMinMaxInto(d, r1, f64, isMax)
+		}
+		e.commitFP(nd, d)
+
 	case irF32Sqrt, irF64Sqrt:
 		f64 := nd.op == irF64Sqrt
 		r0 := e.loadFP(nd.arg0, 0)
@@ -3195,9 +3213,9 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	np := len(f.ft.Params)
 	rN := len(f.ft.Results)
 
-	// 1. Optional host->internal adapter at offset 0.
+	// 1. Optional host->internal adapter at offset 0 (register-ABI only).
 	var adapterCall int
-	if hostAdapter {
+	if hostAdapter && !e.wrapperABI {
 		a.MovReg64(RBX, RSI) // linMem -> RBX
 		if f.memSizeReg != regNone {
 			f.loadMemoryCache()
@@ -3255,9 +3273,13 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	e.spillBase = int32(f.calleeSaveBytes)
 	e.callSaveBase = int32(align16(f.calleeSaveBytes + 8*(ir.numSpillGP+ir.numSpillFP+ir.numGapSlots)))
 	rawFrame := int(e.callSaveBase) + 8*ir.callSaveSlots
+	if e.wrapperABI {
+		e.wrapperResPtrOff = int32(rawFrame)
+		rawFrame += 8
+	}
 	// At internal entry RSP % 16 == 8 (return address pushed by CALL).
 	// Keep RSP % 16 == 0 at all call sites by making frameSize == 8 mod 16 when non-zero or making calls!
-	if rawFrame > 0 || f.makesCalls {
+	if rawFrame > 0 || f.makesCalls || e.wrapperABI {
 		e.frameSize = int32(align16(rawFrame) + 8)
 	}
 
@@ -3267,46 +3289,103 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	}
 	f.emitCalleeSavePrologue()
 
-	// 3. Move incoming register-ABI parameters into their allocated locations
-	// BEFORE emitStackFenceCheck clobbers RAX (which carries intArgRegs[0]!).
-	var pGPBuf, pFPBuf [8]irParMove
-	pGP, pFP := pGPBuf[:0], pFPBuf[:0]
-	gpIdx, fpIdx := 0, 0
-	for i := 0; i < np; i++ {
-		mt := mtOf(f.ft.Params[i])
-		nid := uint16(i)
-		if int(nid) < len(ir.nodes) && ir.nodes[nid].op == irParam && int(ir.nodes[nid].imm32) == i && !ir.nodes[nid].dead {
-			dst := e.valLoc(nid)
+	if e.wrapperABI {
+		a.MovReg64(RBX, RSI) // linMem -> RBX
+		a.Store64(RSP, e.wrapperResPtrOff, RCX)
+		if f.memSizeReg != regNone {
+			f.loadMemoryCache()
+		}
+		f.deriveModuleGlobals()
+		if !f.makesCalls && e.frameSize <= 4096 {
+			f.skipFence = true
+		}
+		f.emitStackFenceCheck(RBX, RAX)
+		f.entryTrapEnd = a.Len()
+		rdiParamIdx := -1
+		for i := 0; i < np; i++ {
+			nid := uint16(i)
+			if int(nid) >= len(ir.nodes) || ir.nodes[nid].op != irParam || int(ir.nodes[nid].imm32) != i || ir.nodes[nid].dead {
+				continue
+			}
+			nd := &ir.nodes[nid]
+			mt := mtOf(f.ft.Params[i])
+			off := int32(8 * i)
 			if mt.isFloat() {
-				src := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: mt}
-				pFP = append(pFP, irParMove{dst: dst, src: src})
-			} else {
-				src := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: mt}
-				pGP = append(pGP, irParMove{dst: dst, src: src})
+				if nd.physReg != regNone {
+					a.FLoadDisp(nd.physReg, RDI, off, mt == mtF64)
+				} else if nd.homeSlot >= 0 {
+					a.FLoadDisp(0, RDI, off, mt == mtF64)
+					a.FStoreDisp(RSP, e.spillOff(nd.homeSlot), 0, true)
+				}
+			} else if nd.physReg == RDI {
+				rdiParamIdx = i
+			} else if nd.physReg != regNone {
+				if mt == mtI32 {
+					a.Load32(nd.physReg, RDI, off)
+				} else {
+					a.Load64(nd.physReg, RDI, off)
+				}
+			} else if nd.homeSlot >= 0 || e.nodeAltHome(nd).kind != irAltNone {
+				if mt == mtI32 {
+					a.Load32(RAX, RDI, off)
+				} else {
+					a.Load64(RAX, RDI, off)
+				}
+				e.curEmitNode = nid
+				e.commitGP(nd, RAX)
 			}
 		}
-		if mt.isFloat() {
-			fpIdx++
-		} else {
-			gpIdx++
+		if rdiParamIdx >= 0 {
+			mt := mtOf(f.ft.Params[rdiParamIdx])
+			off := int32(8 * rdiParamIdx)
+			if mt == mtI32 {
+				a.Load32(RDI, RDI, off)
+			} else {
+				a.Load64(RDI, RDI, off)
+			}
 		}
-	}
-	e.emitParallelMoves(pFP, true, 0)
-	e.emitParallelMoves(pGP, false, RAX)
-	// Canonicalize live mtI32 parameter registers once at entry so every mtI32
-	// value (including loop Phis) is guaranteed zero-extended for SIB addressing.
-	for i := 0; i < ir.nParams; i++ {
-		nd := &ir.nodes[i]
-		if !nd.dead && nd.op == irParam && nd.typ == mtI32 && nd.physReg != regNone {
-			a.MovRegReg32(nd.physReg, nd.physReg)
+	} else {
+		// 3. Move incoming register-ABI parameters into their allocated locations
+		// BEFORE emitStackFenceCheck clobbers RAX (which carries intArgRegs[0]!).
+		var pGPBuf, pFPBuf [8]irParMove
+		pGP, pFP := pGPBuf[:0], pFPBuf[:0]
+		gpIdx, fpIdx := 0, 0
+		for i := 0; i < np; i++ {
+			mt := mtOf(f.ft.Params[i])
+			nid := uint16(i)
+			if int(nid) < len(ir.nodes) && ir.nodes[nid].op == irParam && int(ir.nodes[nid].imm32) == i && !ir.nodes[nid].dead {
+				dst := e.valLoc(nid)
+				if mt.isFloat() {
+					src := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: mt}
+					pFP = append(pFP, irParMove{dst: dst, src: src})
+				} else {
+					src := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: mt}
+					pGP = append(pGP, irParMove{dst: dst, src: src})
+				}
+			}
+			if mt.isFloat() {
+				fpIdx++
+			} else {
+				gpIdx++
+			}
 		}
-	}
+		e.emitParallelMoves(pFP, true, 0)
+		e.emitParallelMoves(pGP, false, RAX)
+		// Canonicalize live mtI32 parameter registers once at entry so every mtI32
+		// value (including loop Phis) is guaranteed zero-extended for SIB addressing.
+		for i := 0; i < ir.nParams; i++ {
+			nd := &ir.nodes[i]
+			if !nd.dead && nd.op == irParam && nd.typ == mtI32 && nd.physReg != regNone {
+				a.MovRegReg32(nd.physReg, nd.physReg)
+			}
+		}
 
-	if !f.makesCalls && e.frameSize <= 4096 {
-		f.skipFence = true
+		if !f.makesCalls && e.frameSize <= 4096 {
+			f.skipFence = true
+		}
+		f.emitStackFenceCheck(RBX, RAX)
+		f.entryTrapEnd = a.Len()
 	}
-	f.emitStackFenceCheck(RBX, RAX)
-	f.entryTrapEnd = a.Len()
 
 	// 4. Thread empty jump-only blocks.
 	resolveEmpty := func(tgt uint16) uint16 {
@@ -3456,6 +3535,19 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 
 	// 6. Shared epilogue.
 	epilogueOff := a.Len()
+	if e.wrapperABI {
+		if rN == 1 {
+			a.Load64(RCX, RSP, e.wrapperResPtrOff)
+			mt := mtOf(f.ft.Results[0])
+			if mt.isFloat() {
+				a.FStoreDisp(RCX, 0, 0, mt == mtF64)
+			} else {
+				a.Store64(RCX, 0, RAX)
+			}
+		}
+		f.storeModuleGlobals(RDX)
+		a.XorSelf32(RAX)
+	}
 	f.emitCalleeRestoreEpilogue()
 	if e.frameSize > 0 {
 		a.AddRsp(e.frameSize)
@@ -3523,10 +3615,27 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	// 9. Trap stubs & host adapter patch.
 	f.emitTrapStubs()
 	f.emitV128ConstPool()
-	if hostAdapter {
+	if hostAdapter && !e.wrapperABI {
 		a.PatchRel32(adapterCall, internalOff)
 	}
 	return internalOff, nil
+}
+
+func sigFitsRailIRWrapperABI(ft *wasm.CompType) bool {
+	if len(ft.Results) > 1 || len(ft.Params) > 32 {
+		return false
+	}
+	for _, pt := range ft.Params {
+		if !isIntValType(pt) && !isFloatValType(pt) {
+			return false
+		}
+	}
+	for _, rt := range ft.Results {
+		if !isIntValType(rt) && !isFloatValType(rt) {
+			return false
+		}
+	}
+	return true
 }
 
 // tryCompileRailIR attempts to compile a hot loop function through Switchyard
@@ -3556,7 +3665,8 @@ func tryCompileRailIR(
 	if gcFrameRoots != nil || gcStructHelpers || gcArrayHelpers || (sc != nil && sc.v6GCABI) {
 		return nil, nil, 0, errRailIRFallback
 	}
-	if !sigFitsRegABI(ft) || len(ft.Results) > 1 {
+	regABI := sigFitsRegABI(ft) && len(ft.Results) <= 1
+	if len(ft.Results) > 1 || (!regABI && !sigFitsRailIRWrapperABI(ft)) {
 		return nil, nil, 0, errRailIRFallback
 	}
 	if _, hasMem1 := m.MemoryType(1); hasMem1 {
@@ -3895,6 +4005,7 @@ func tryCompileRailIR(
 	em := irEmitter{
 		f:             f,
 		ir:            ir,
+		wrapperABI:    !regABI,
 		modGlobals:    modGlobals,
 		branchPatches: irArenaCap[irBranchPatch](ir.tmpArena, max(32, len(ir.rpo))),
 		tablePatches:  irArenaCap[irTablePatch](ir.tmpArena, max(64, len(ir.tableTargets))),
