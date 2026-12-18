@@ -527,6 +527,7 @@ func buildRailIR(
 	inHotCaller bool,
 	calleeClobbers []irCalleeClobber,
 	immutableTable immutableTableHint,
+	reuseIR *irFunc,
 ) (*irFunc, error) {
 	if len(localTypes) > railIRMaxLocals || len(ft.Results) > 1 {
 		return nil, errRailIRFallback
@@ -544,10 +545,15 @@ func buildRailIR(
 		}
 	}
 
-	irf := acquireIRFunc()
+	var irf *irFunc
+	if reuseIR != nil {
+		irf = resetIRFunc(reuseIR)
+	} else {
+		irf = acquireIRFunc()
+	}
 	succeeded := false
 	defer func() {
-		if !succeeded {
+		if !succeeded && reuseIR == nil {
 			releaseIRFunc(irf)
 		}
 	}()
@@ -556,7 +562,7 @@ func buildRailIR(
 	irf.resultType = resType
 
 	a := irf.arena
-	estNodes := max(128, len(body))
+	estNodes := max(128, len(body)/3)
 	if estNodes > railIRMaxNodes {
 		estNodes = railIRMaxNodes
 	}

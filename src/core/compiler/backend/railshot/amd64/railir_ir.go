@@ -521,14 +521,7 @@ func clearIRArenaSlices(f *irFunc) {
 	f.altHomes = nil
 }
 
-func acquireIRFunc() *irFunc {
-	railIRFastSlot.mu.Lock()
-	f := railIRFastSlot.f
-	railIRFastSlot.f = nil
-	railIRFastSlot.mu.Unlock()
-	if f == nil {
-		f = railIRScratchPool.Get().(*irFunc)
-	}
+func resetIRFunc(f *irFunc) *irFunc {
 	clearIRArenaSlices(f)
 	if f.arena == nil || f.tmpArena == nil {
 		if f.arena != nil || f.tmpArena != nil {
@@ -560,6 +553,17 @@ func acquireIRFunc() *irFunc {
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
 	return f
+}
+
+func acquireIRFunc() *irFunc {
+	railIRFastSlot.mu.Lock()
+	f := railIRFastSlot.f
+	railIRFastSlot.f = nil
+	railIRFastSlot.mu.Unlock()
+	if f == nil {
+		f = railIRScratchPool.Get().(*irFunc)
+	}
+	return resetIRFunc(f)
 }
 
 func releaseIRFunc(f *irFunc) {

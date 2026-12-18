@@ -919,8 +919,9 @@ type scratch struct {
 	stackCap              int    // deferred initial reservation for function-level fallback
 	mappedOperands        bool   // amortize mapping setup across a nontrivial module
 	taskDirectCalls       bool   // local direct calls cannot yield to a TinyGo task
-	v6GCABI               bool   // cached WAGO_GC_PROFILE != "" per module compile
+	v6GCABI               bool // cached WAGO_GC_PROFILE != "" per module compile
 	skipRailIR            bool
+	railIR                *irFunc
 	calleeSavedGP         regMask
 	calleeSavedFP         regMask
 	calleeClobbers        []irCalleeClobber
@@ -1051,6 +1052,10 @@ func takeSerialCompileScratch() *compileScratchOwner {
 func releaseSerialCompileScratch(owner *compileScratchOwner) {
 	if owner == nil {
 		return
+	}
+	if owner.scratch.railIR != nil {
+		releaseIRFunc(owner.scratch.railIR)
+		owner.scratch.railIR = nil
 	}
 	closeOperandArena(owner.stack.arena)
 	const idleControlBufferBytes = 16 << 10
@@ -1350,6 +1355,10 @@ func (sc *scratch) finishStackWorker() {
 	sc.stack.head = nil
 	sc.stack.pendingPrefix, sc.stack.pendingPrefixLoads = nil, false
 	sc.stack.cur = 0
+	if sc.railIR != nil {
+		releaseIRFunc(sc.railIR)
+		sc.railIR = nil
+	}
 	closeOperandArena(sc.stack.arena)
 }
 

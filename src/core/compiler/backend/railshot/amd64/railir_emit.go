@@ -64,6 +64,13 @@ type irTablePatch struct {
 	stubIdx  int
 }
 
+type irOutTable struct {
+	leaPatch   int
+	bid        uint16
+	tableStart uint32
+	tableCount uint32
+}
+
 type irColdEdgeStub struct {
 	pred   uint16
 	succ   uint16
@@ -116,14 +123,24 @@ type irEmitter struct {
 	spillBase     int32
 	callSaveBase  int32
 	frameSize     int32
-	modGlobalReg  map[uint32]Reg
+	modGlobals    []moduleGlobalPin
 	branchPatches []irBranchPatch
 	tablePatches  []irTablePatch
+	outTables     []irOutTable
 	coldStubs     []irColdEdgeStub
 	gpMoves0      []irParMove
 	fpMoves0      []irParMove
 	useCount      []uint16
 	fused         []bool
+}
+
+func (e *irEmitter) modGlobalRegOf(g uint32) (Reg, bool) {
+	for _, mg := range e.modGlobals {
+		if mg.global == g {
+			return mg.reg, true
+		}
+	}
+	return regNone, false
 }
 
 func (e *irEmitter) spillOff(slot int16) int32 {
@@ -596,6 +613,21 @@ func (e *irEmitter) computeUsesAndFusions() {
 						}
 					}
 				}
+			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && e.f.guardMode && e.useCount[prevEmit] == 1 &&
+				(nd.op == irI32Add || nd.op == irI64Add || nd.op == irI32Sub || nd.op == irI64Sub ||
+					nd.op == irI32Mul || nd.op == irI64Mul ||
+					nd.op == irI32And || nd.op == irI64And || nd.op == irI32Or || nd.op == irI64Or || nd.op == irI32Xor || nd.op == irI64Xor) {
+				comm := nd.op != irI32Sub && nd.op != irI64Sub
+				if prevEmit == nd.arg1 || (comm && prevEmit == nd.arg0) {
+					pn := &e.ir.nodes[prevEmit]
+					wantSub := irMemI32
+					if nd.typ == mtI64 {
+						wantSub = irMemI64
+					}
+					if pn.op == irLoad && pn.sub == wantSub && pn.imm32 <= 0x7FFF_FFFF && !e.ir.nodes[pn.arg0].op.isConst() {
+						e.fused[prevEmit] = true
+					}
+				}
 			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && e.f.guardMode && e.f.cpuHas(shared.AMD64AVX) && e.useCount[prevEmit] == 1 &&
 				(nd.op == irF32Add || nd.op == irF64Add || nd.op == irF32Sub || nd.op == irF64Sub ||
 					nd.op == irF32Mul || nd.op == irF64Mul || nd.op == irF32Div || nd.op == irF64Div) {
@@ -843,20 +875,39 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irI32Add, irI64Add:
 		w := nd.op == irI64Add
 		d := e.destGP(nd, RAX)
-		// Fuse ADD(x, SHL(y, 1/2/3)) into 1-instruction LEA d, [x + y*scale].
+		// Fuse ADD(x, SHL(y, 1/2/3)) into 1-instruction LEA d, [x + y*scale],
+		// or ADD(x, Load([RBX + idx + disp])) into 1-instruction ADD d, [RBX + idx + disp].
 		if e.fused[nd.arg1] || e.fused[nd.arg0] {
-			shV, otherV := nd.arg1, nd.arg0
+			fV, otherV := nd.arg1, nd.arg0
 			if e.fused[nd.arg0] {
-				shV, otherV = nd.arg0, nd.arg1
+				fV, otherV = nd.arg0, nd.arg1
 			}
-			shNd := &e.ir.nodes[shV]
+			fNd := &e.ir.nodes[fV]
+			if fNd.op == irLoad {
+				rOther := e.loadGP(otherV, RAX)
+				rAddr := e.loadGP(fNd.arg0, RDX)
+				if d != rOther {
+					if d == rAddr {
+						a.MovReg64(RDX, rAddr)
+						rAddr = RDX
+					}
+					if w {
+						a.MovReg64(d, rOther)
+					} else {
+						a.MovRegReg32(d, rOther)
+					}
+				}
+				a.AluIdx(0x03, d, RBX, rAddr, int32(fNd.imm32), w)
+				e.commitGP(nd, d)
+				return
+			}
 			mask := uint64(31)
 			if w {
 				mask = 63
 			}
-			scale := uint8(e.ir.nodes[shNd.arg1].imm64 & mask)
+			scale := uint8(e.ir.nodes[fNd.arg1].imm64 & mask)
 			rBase := e.loadGP(otherV, RAX)
-			rIdx := e.loadGP(shNd.arg0, RDX)
+			rIdx := e.loadGP(fNd.arg0, RDX)
 			a.LeaScaledW(d, rBase, rIdx, scale, 0, w)
 			e.commitGP(nd, d)
 			return
@@ -934,6 +985,25 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irI32Sub, irI64Sub:
 		w := nd.op == irI64Sub
 		d := e.destGP(nd, RAX)
+		if e.fused[nd.arg1] {
+			fNd := &e.ir.nodes[nd.arg1]
+			rOther := e.loadGP(nd.arg0, RAX)
+			rAddr := e.loadGP(fNd.arg0, RDX)
+			if d != rOther {
+				if d == rAddr {
+					a.MovReg64(RDX, rAddr)
+					rAddr = RDX
+				}
+				if w {
+					a.MovReg64(d, rOther)
+				} else {
+					a.MovRegReg32(d, rOther)
+				}
+			}
+			a.AluIdx(0x2B, d, RBX, rAddr, int32(fNd.imm32), w)
+			e.commitGP(nd, d)
+			return
+		}
 		bNd := &e.ir.nodes[nd.arg1]
 		if (bNd.op == irConstI32 && !w) || (bNd.op == irConstI64 && w && int64(bNd.imm64) >= -0x7FFF_FFFF && int64(bNd.imm64) <= 0x7FFF_FFFF) {
 			r0 := e.loadGP(nd.arg0, RAX)
@@ -1025,6 +1095,29 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irI32Mul, irI64Mul:
 		w := nd.op == irI64Mul
 		d := e.destGP(nd, RAX)
+		if e.fused[nd.arg1] || e.fused[nd.arg0] {
+			fV, otherV := nd.arg1, nd.arg0
+			if e.fused[nd.arg0] {
+				fV, otherV = nd.arg0, nd.arg1
+			}
+			fNd := &e.ir.nodes[fV]
+			rOther := e.loadGP(otherV, RAX)
+			rAddr := e.loadGP(fNd.arg0, RDX)
+			if d != rOther {
+				if d == rAddr {
+					a.MovReg64(RDX, rAddr)
+					rAddr = RDX
+				}
+				if w {
+					a.MovReg64(d, rOther)
+				} else {
+					a.MovRegReg32(d, rOther)
+				}
+			}
+			a.ImulIdx(d, RBX, rAddr, int32(fNd.imm32), w)
+			e.commitGP(nd, d)
+			return
+		}
 		bNd := &e.ir.nodes[nd.arg1]
 		if (bNd.op == irConstI32 && !w) || (bNd.op == irConstI64 && w && int64(bNd.imm64) >= -0x8000_0000 && int64(bNd.imm64) <= 0x7FFF_FFFF) {
 			r0 := e.loadGP(nd.arg0, RAX)
@@ -1095,6 +1188,29 @@ func (e *irEmitter) emitNode(nid uint16) {
 			rrOp, rmOp, riDigit = 0x31, 0x33, 6
 		}
 		d := e.destGP(nd, RAX)
+		if e.fused[nd.arg1] || e.fused[nd.arg0] {
+			fV, otherV := nd.arg1, nd.arg0
+			if e.fused[nd.arg0] {
+				fV, otherV = nd.arg0, nd.arg1
+			}
+			fNd := &e.ir.nodes[fV]
+			rOther := e.loadGP(otherV, RAX)
+			rAddr := e.loadGP(fNd.arg0, RDX)
+			if d != rOther {
+				if d == rAddr {
+					a.MovReg64(RDX, rAddr)
+					rAddr = RDX
+				}
+				if w {
+					a.MovReg64(d, rOther)
+				} else {
+					a.MovRegReg32(d, rOther)
+				}
+			}
+			a.AluIdx(rmOp, d, RBX, rAddr, int32(fNd.imm32), w)
+			e.commitGP(nd, d)
+			return
+		}
 		aNd := &e.ir.nodes[nd.arg0]
 		bNd := &e.ir.nodes[nd.arg1]
 		if (nd.op == irI32And || nd.op == irI64And) && (bNd.op == irConstI32 || bNd.op == irConstI64) {
@@ -1466,7 +1582,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 		f64 := nd.op == irF64Sqrt
 		r0 := e.loadFP(nd.arg0, 0)
 		d := e.destFP(nd, 0)
-		a.FSqrt(d, r0, f64)
+		if e.f.cpuHas(shared.AMD64AVX) {
+			a.VFSqrt(d, r0, r0, f64)
+		} else {
+			a.FSqrt(d, r0, f64)
+		}
 		e.commitFP(nd, d)
 
 	case irF32Abs, irF64Abs:
@@ -1680,7 +1800,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.emitStore(nd)
 
 	case irGlobalGet:
-		if reg, ok := e.modGlobalReg[nd.imm32]; ok {
+		if reg, ok := e.modGlobalRegOf(nd.imm32); ok {
 			d := e.destGP(nd, RAX)
 			if d != reg {
 				if nd.typ == mtI64 {
@@ -1709,7 +1829,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 		}
 
 	case irGlobalSet:
-		if reg, ok := e.modGlobalReg[nd.imm32]; ok {
+		if reg, ok := e.modGlobalRegOf(nd.imm32); ok {
 			r := e.loadGP(nd.arg0, RAX)
 			if r != reg {
 				if e.ir.nodes[nd.arg0].typ == mtI64 {
@@ -2772,25 +2892,14 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 			a.MovRegReg32(RAX, rIdx)
 		}
 		leaPatch := a.LeaRipPlaceholder(RDX)
-		// Load signed 32-bit relative offset: RCX = int64(int32([RDX + RAX*4])), RDX += RCX, JMP RDX.
-		a.LeaScaledW(RCX, RDX, RAX, 2, 0, true)
-		a.Load32(RCX, RCX, 0)
-		a.Movsxd(RCX, RCX)
-		a.Add64(RDX, RCX)
+		// Load signed 32-bit relative offset: RAX = int64(int32([RDX + RAX*4])), RDX += RAX, JMP RDX.
+		a.LoadIdxScaled(RAX, RDX, RAX, 2, 0, 4, true, true)
+		a.Add64(RDX, RAX)
 		a.JmpReg(RDX)
-		tableOff := a.Len()
-		a.PatchRel32(leaPatch, tableOff)
-		for i := uint32(0); i < b.tableCount; i++ {
-			tgt := e.ir.tableTargets[b.tableStart+i]
-			stub := -1
-			if e.hasEdgeMoves(bid, tgt) {
-				stub = e.addColdStub(bid, tgt)
-			}
-			a.B = append(a.B, 0, 0, 0, 0)
-			e.tablePatches = append(e.tablePatches, irTablePatch{
-				tableOff: tableOff, entryIdx: int(i), target: tgt, stubIdx: stub,
-			})
-		}
+		e.outTables = append(e.outTables, irOutTable{
+			leaPatch: leaPatch, bid: bid,
+			tableStart: b.tableStart, tableCount: b.tableCount,
+		})
 	}
 }
 
@@ -2875,7 +2984,8 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 
 	// 3. Move incoming register-ABI parameters into their allocated locations
 	// BEFORE emitStackFenceCheck clobbers RAX (which carries intArgRegs[0]!).
-	var pGP, pFP []irParMove
+	var pGPBuf, pFPBuf [8]irParMove
+	pGP, pFP := pGPBuf[:0], pFPBuf[:0]
 	gpIdx, fpIdx := 0, 0
 	for i := 0; i < np; i++ {
 		mt := mtOf(f.ft.Params[i])
@@ -2972,7 +3082,27 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	}
 	a.Ret()
 
-	// 7. Cold edge stubs.
+	// 7a. Out-of-line br_table jump tables (keeps hot loop code pure in L1i/OpCache).
+	for _, ot := range e.outTables {
+		for a.Len()&3 != 0 {
+			a.B = append(a.B, 0xCC)
+		}
+		tableOff := a.Len()
+		a.PatchRel32(ot.leaPatch, tableOff)
+		for i := uint32(0); i < ot.tableCount; i++ {
+			tgt := e.ir.tableTargets[ot.tableStart+i]
+			stub := -1
+			if e.hasEdgeMoves(ot.bid, tgt) {
+				stub = e.addColdStub(ot.bid, tgt)
+			}
+			a.B = append(a.B, 0, 0, 0, 0)
+			e.tablePatches = append(e.tablePatches, irTablePatch{
+				tableOff: tableOff, entryIdx: int(i), target: tgt, stubIdx: stub,
+			})
+		}
+	}
+
+	// 7b. Cold edge stubs.
 	for i := range e.coldStubs {
 		st := &e.coldStubs[i]
 		st.off = a.Len()
@@ -3058,22 +3188,16 @@ func tryCompileRailIR(
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
-		isHotAcyclic := !hasLoop && len(body) >= 160 && len(body) <= 16384 &&
-			((len(body) >= 512 && nLocals >= 14) ||
-				(len(body) >= 240 && (hints.flags.has(hintHasCall) || hints.hasNonDirectCall()) && nLocals >= 5) ||
-				((hints.flags.has(hintHasCall) || hints.hasNonDirectCall()) && !hints.flags.has(hintHasFloatConst) && nLocals >= 12 && len(body) <= 4096))
-		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintHasTailCall) || hints.hasUnsupportedDynamicCall() {
+		isHotAcyclic := !hasLoop && len(body) >= 256 &&
+			hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096
+		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintHasTailCall) {
 			return nil, nil, 0, errRailIRFallback
 		}
-		minBody := 160
+		minBody := 256
 		if hasLoop {
 			minBody = 80
 		}
 		if len(body) < minBody || len(body) > 98304 || nLocals > railIRMaxLocals {
-			return nil, nil, 0, errRailIRFallback
-		}
-		if !hasLoop && len(m.Code) >= 32 && len(body) < 320 && nLocals < 10 &&
-			!((hints.flags.has(hintHasCall) || hints.hasNonDirectCall()) && len(body) >= 240 && nLocals >= 5) {
 			return nil, nil, 0, errRailIRFallback
 		}
 	} else if hints.flags.has(hintModuleEH) || len(body) > 98304 || nLocals > railIRMaxLocals {
@@ -3081,7 +3205,13 @@ func tryCompileRailIR(
 	}
 
 	c := &m.Code[funcIdx]
-	localTypes := make([]machineType, 0, nLocals)
+	var localTypesBuf [32]machineType
+	var localTypes []machineType
+	if nLocals <= len(localTypesBuf) {
+		localTypes = localTypesBuf[:0]
+	} else {
+		localTypes = make([]machineType, 0, nLocals)
+	}
 	for _, pt := range ft.Params {
 		localTypes = append(localTypes, mtOf(pt))
 	}
@@ -3097,15 +3227,22 @@ func tryCompileRailIR(
 		immTable = immutableTables[0]
 	}
 	var calleeClobbers []irCalleeClobber
+	var reuseIR *irFunc
 	if sc != nil {
 		calleeClobbers = sc.calleeClobbers
+		if sc.railIR == nil {
+			sc.railIR = acquireIRFunc()
+		}
+		reuseIR = sc.railIR
 	}
 	allowInline := sc == nil || sc.policy.EnabledOption(optInline)
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, allowInline, false, calleeClobbers, immTable)
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, allowInline, false, calleeClobbers, immTable, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	defer releaseIRFunc(ir)
+	if reuseIR == nil {
+		defer releaseIRFunc(ir)
+	}
 
 	features := shared.AMD64ModernBaseline | shared.AMD64BMI2
 	if sc != nil {
@@ -3130,10 +3267,9 @@ func tryCompileRailIR(
 	}
 
 	ir.computeRPO()
-	// Defer compact call-free FP loop kernels (<= 2048B, no br_table, all inner loops
-	// simple FP loops) to Level 1's AVX2 float_dot/vector_map/pure_lane auto-vectorizers.
-	// Never defer integer loops or functions with complex multi-block inner loops.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 2048 {
+	// Defer compact call-free FP loop kernels (<= 2048B, no br_table) to Level 1's
+	// AVX2 float_dot/vector_map/pure_lane auto-vectorizers.
+	if !forceAll && ir.hasAnyLoop && len(body) <= 2048 {
 		hasBrTab := false
 		for _, bid := range ir.rpo {
 			if ir.blocks[bid].term == irTermBrTable {
@@ -3142,20 +3278,14 @@ func tryCompileRailIR(
 			}
 		}
 		if !hasBrTab {
-			if cap(ir.raRPOIdx) < len(ir.blocks) {
-				ir.raRPOIdx = make([]int, len(ir.blocks))
-			} else {
-				ir.raRPOIdx = ir.raRPOIdx[:len(ir.blocks)]
-			}
-			rpoIdx := ir.raRPOIdx
+			rpoMark := ir.tmpArena.Mark()
+			rpoIdx := irArenaMakeNoZero[int](ir.tmpArena, len(ir.blocks))
 			for i := range rpoIdx {
 				rpoIdx[i] = -1
 			}
 			for i, bid := range ir.rpo {
 				rpoIdx[bid] = i
 			}
-			hasSimpleFPLoop := false
-			hasOtherInnerLoop := false
 			for ri, bid := range ir.rpo {
 				hdr := &ir.blocks[bid]
 				if !hdr.isLoopHdr {
@@ -3171,7 +3301,7 @@ func tryCompileRailIR(
 					endRPO = rpoIdx[hdr.loopEndBlk]
 				}
 				loopBlks, loopFPOps := 0, 0
-				hasNested := false
+				hasNested, loopHasCall := false, false
 				for j := ri; j <= endRPO; j++ {
 					b := &ir.blocks[ir.rpo[j]]
 					if b.loopDepth < hdr.loopDepth {
@@ -3184,22 +3314,19 @@ func tryCompileRailIR(
 					loopBlks++
 					for _, nid := range b.nodes {
 						op := ir.nodes[nid].op
-						if op >= irF32Abs && op <= irF64Copysign {
+						if op == irCall || op == irCallIndirect {
+							loopHasCall = true
+						} else if op >= irF32Abs && op <= irF64Copysign {
 							loopFPOps++
 						}
 					}
 				}
-				if !hasNested {
-					if loopFPOps >= 2 && loopBlks <= 8 && !ir.isSIMDArrayVectorizable(bid) {
-						hasSimpleFPLoop = true
-					} else {
-						hasOtherInnerLoop = true
-					}
+				if !hasNested && !loopHasCall && loopFPOps >= 2 && loopBlks <= 8 && !ir.isSIMDArrayVectorizable(bid) {
+					ir.tmpArena.Rewind(rpoMark)
+					return nil, nil, 0, errRailIRFallback
 				}
 			}
-			if hasSimpleFPLoop && !hasOtherInnerLoop {
-				return nil, nil, 0, errRailIRFallback
-			}
+			ir.tmpArena.Rewind(rpoMark)
 		}
 	}
 
@@ -3255,6 +3382,7 @@ func tryCompileRailIR(
 		ir.runLICM(guardMode, idomValid)
 		if guardMode {
 			ir.foldSafeLoadOffsets()
+			ir.foldSafeScaledLoads(memBelow4GiB)
 		}
 		if ir.foldSafeAddOffsets(guardMode, memBelow4GiB) {
 			ir.runDCE()
@@ -3283,10 +3411,6 @@ func tryCompileRailIR(
 		needsRCX := false
 		for _, bid := range ir.rpo {
 			b := &ir.blocks[bid]
-			if b.term == irTermBrTable {
-				needsRCX = true
-				break
-			}
 			for _, nid := range b.nodes {
 				nd := &ir.nodes[nid]
 				if nd.dead {
@@ -3322,13 +3446,8 @@ func tryCompileRailIR(
 			excludeGP = excludeGP.add(RCX)
 		}
 	}
-	var modGlobMap map[uint32]Reg
-	if len(modGlobals) > 0 {
-		modGlobMap = make(map[uint32]Reg, len(modGlobals))
-		for _, mg := range modGlobals {
-			excludeGP = excludeGP.add(mg.reg)
-			modGlobMap[mg.global] = mg.reg
-		}
+	for _, mg := range modGlobals {
+		excludeGP = excludeGP.add(mg.reg)
 	}
 
 	var csGP, csFP regMask
@@ -3378,7 +3497,7 @@ func tryCompileRailIR(
 	em := irEmitter{
 		f:             f,
 		ir:            ir,
-		modGlobalReg:  modGlobMap,
+		modGlobals:    modGlobals,
 		branchPatches: irArenaCap[irBranchPatch](ir.tmpArena, max(32, len(ir.rpo))),
 		tablePatches:  irArenaCap[irTablePatch](ir.tmpArena, max(64, len(ir.tableTargets))),
 		coldStubs:     irArenaCap[irColdEdgeStub](ir.tmpArena, 16),

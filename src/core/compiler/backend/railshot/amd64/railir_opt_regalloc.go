@@ -2807,7 +2807,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 func (f *irFunc) markPreRegAllocFusions() {
 	n := len(f.nodes)
 	if cap(f.fused) < n {
-		f.fused = make([]bool, n)
+		f.fused = irArenaMake[bool](f.arena, n)
 	} else {
 		f.fused = f.fused[:n]
 		clear(f.fused)
@@ -4191,11 +4191,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					}
 				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
 				case irLoad:
-					if nodeUsesVal(nd.arg0, target) {
+					if nodeUsesVal(nd.arg0, target) || (nd.sub&irMemConstBaseFlag != 0 && nodeUsesVal(nd.arg2, target)) {
 						return true
 					}
 				case irStore:
-					if nodeUsesVal(nd.arg0, target) || nodeUsesVal(nd.arg1, target) {
+					if nodeUsesVal(nd.arg0, target) || nodeUsesVal(nd.arg1, target) || (nd.sub&irMemConstBaseFlag != 0 && nodeUsesVal(nd.arg2, target)) {
 						return true
 					}
 				default:
@@ -4209,7 +4209,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 			return false
 		}
-		active := make([]activeItem, 0, 32)
+		var activeBuf [32]activeItem
+		active := activeBuf[:0]
 		var usedMask regMask
 
 		for idx := range f.intervals {
