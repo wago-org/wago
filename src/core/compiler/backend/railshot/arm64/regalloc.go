@@ -72,6 +72,31 @@ func (f *fn) spill(e *elem) {
 
 	f.stats.addSpill()
 	r := e.st.reg
+	// Fast O(1) baseline FP-register spill: if an unused caller-saved V register
+	// is available (never touching callee-saved V8..V15, GC roots, or EH roots),
+	// spill GP->V via FMOV instead of touching the stack.
+	if altHomeCfg.enableTierB1 && !e.st.hasGCRoot() && !e.st.hasEHRoot() && (e.st.typ == mtI32 || e.st.typ == mtI64) {
+		block := f.blockedFRegs(0)
+		for _, vr := range fpAllocRegs[:24] {
+			if f.fregUser[vr] == nilNodeID && !block.has(vr) {
+				spillStart := f.a.Len()
+				f.a.FmovFromGpr(vr, r, e.st.typ == mtI64)
+				if profileEnabled {
+					f.recordProfileCodeSite(spillStart, "gp-fp-spill")
+				}
+				f.regUser[r] = nilNodeID
+				f.fregUser[vr] = f.s.id(e)
+				f.replaceStorage(e, storage{kind: stFPSpill, typ: e.st.typ, reg: vr, meta: e.st.meta})
+				if altHomeAuditEnabled {
+					GlobalAltHomeAudit.BaselineFPSpills.Add(1)
+				}
+				return
+			}
+		}
+	}
+	if altHomeAuditEnabled {
+		GlobalAltHomeAudit.BaselineStackSpill.Add(1)
+	}
 	slot := f.allocSpillSlot()
 	spillStart := f.a.Len()
 	f.st64(SP, f.spillOff(slot), r)

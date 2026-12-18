@@ -1196,6 +1196,9 @@ func (f *fn) condenseInto(e *elem, dest Reg) {
 		f.ld64(dest, linMemReg, -int32(offFuncRefDescPtr))
 		f.trapIfZero(dest, true, true, trapIndirectOOB)
 		f.leaDisp(dest, dest, int32((e.st.index()+1)*runtime.FuncRefDescBytes), true)
+	case stFPSpill:
+		f.a.FmovToGpr(dest, e.st.reg, e.st.typ == mtI64)
+		f.releaseF(e.st.reg)
 	case stSlot:
 		f.ld64(dest, SP, f.spillOff(e.st.slotIndex()))
 	case stLocalRef:
@@ -1235,6 +1238,16 @@ func (f *fn) applyALU(enc aluEnc, dest Reg, right *elem, w bool) {
 		f.release(right.st.reg)
 	case stLocalReg, stGlobReg:
 		f.aluRR(enc.op, dest, right.st.reg, w) // pinned local/global; never release
+	case stFPSpill:
+		vr := right.st.reg
+		t := f.allocReg(maskOf(dest))
+		f.a.FmovToGpr(t, vr, right.st.typ == mtI64)
+		f.fregUser[vr] = nilNodeID
+		if regallocCheckEnabled {
+			f.checkOccupy(right, t, false)
+		}
+		f.aluRR(enc.op, dest, t, w)
+		f.release(t)
 	case stSlot:
 		t := f.allocReg(maskOf(dest))
 		f.ld64(t, SP, f.spillOff(right.st.slotIndex()))
@@ -1428,6 +1441,16 @@ func (f *fn) applyMul(dest Reg, right *elem, w bool) {
 		f.release(right.st.reg)
 	case stLocalReg, stGlobReg:
 		f.mulRR(dest, right.st.reg, w) // pinned local/global; never release
+	case stFPSpill:
+		vr := right.st.reg
+		t := f.allocReg(maskOf(dest))
+		f.a.FmovToGpr(t, vr, right.st.typ == mtI64)
+		f.fregUser[vr] = nilNodeID
+		if regallocCheckEnabled {
+			f.checkOccupy(right, t, false)
+		}
+		f.mulRR(dest, t, w)
+		f.release(t)
 	case stSlot:
 		t := f.allocReg(maskOf(dest))
 		f.ld64(t, SP, f.spillOff(right.st.slotIndex()))

@@ -57,6 +57,7 @@ const (
 	stFuncRef               // exact staged local ref.func provenance; aux = function index
 	stReg                   // a physical register the value OWNS; reg holds it
 	stSlot                  // a frame stack slot; aux holds the SP-relative slot index
+	stFPSpill               // a GP value spilled into an unused FP register; reg holds V reg
 	stLocalRef              // a frame-resident local read (lazy); aux = local index
 	stLocalReg              // a register-pinned local read (borrowed); reg = pinned reg, aux = local
 	stGlobalRef             // a reference to a wasm global; aux = global index

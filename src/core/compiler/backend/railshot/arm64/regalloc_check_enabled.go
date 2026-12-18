@@ -80,6 +80,8 @@ func (f *fn) checkLocation(e *elem) (regalloccheck.Location, bool) {
 	switch e.st.kind {
 	case stReg, stLocalReg, stGlobReg:
 		return checkReg(e.st.reg, e.st.typ.isXMM()), true
+	case stFPSpill:
+		return checkReg(e.st.reg, true), true
 	case stSlot:
 		return regalloccheck.Slot(f.spillOff(e.st.slotIndex())), true
 	case stLocalRef:

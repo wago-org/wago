@@ -31,7 +31,7 @@ func (f *fn) allocFReg(avoid regMask) Reg {
 		}
 	}
 	for e := f.s.next(f.s.head); e != f.s.head; e = f.s.next(e) {
-		if e.elemKind() == ekValue && e.st.kind == stReg && e.st.typ.isXMM() && !block.has(e.st.reg) {
+		if e.elemKind() == ekValue && ((e.st.kind == stReg && e.st.typ.isXMM()) || e.st.kind == stFPSpill) && !block.has(e.st.reg) {
 			r := e.st.reg
 			f.spillF(e)
 			return r

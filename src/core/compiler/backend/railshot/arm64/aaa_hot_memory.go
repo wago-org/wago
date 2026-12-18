@@ -544,7 +544,7 @@ func (f *fn) stageBulkOperands(targets [3]Reg) int {
 		capture := root.isDeferred()
 		if root.elemKind() == ekValue {
 			switch root.st.kind {
-			case stReg, stLocalReg, stGlobReg, stMemRef:
+			case stReg, stLocalReg, stGlobReg, stMemRef, stFPSpill:
 				capture = true
 			case stSlot:
 				capture = root.st.slotIndex() < belowSlots
