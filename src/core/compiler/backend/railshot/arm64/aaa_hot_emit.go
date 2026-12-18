@@ -245,7 +245,7 @@ func (f *fn) condenseCompare(node *elem, dest Reg) Reg {
 	inPlaceOK := node.deferredOp() == opEqz
 	if right != nil && right.elemKind() == ekValue {
 		switch right.st.kind {
-		case stConst, stReg, stSlot, stLocalRef, stLocalReg, stGlobReg, stMemRef:
+		case stConst, stReg, stSlot, stFPSpill, stLocalRef, stLocalReg, stGlobReg, stMemRef:
 			inPlaceOK = true
 		}
 	}
@@ -282,6 +282,16 @@ func (f *fn) condenseCompare(node *elem, dest Reg) Reg {
 			f.release(right.st.reg)
 		case stLocalReg, stGlobReg:
 			f.cmpRR(L, right.st.reg, w) // pinned local/global; never release
+		case stFPSpill:
+			vr := right.st.reg
+			t := f.allocReg(maskOf(L))
+			f.a.FmovToGpr(t, vr, right.st.typ == mtI64)
+			f.fregUser[vr] = nilNodeID
+			if regallocCheckEnabled {
+				f.checkOccupy(right, t, false)
+			}
+			f.cmpRR(L, t, w)
+			f.release(t)
 		case stSlot:
 			t := f.allocReg(maskOf(L))
 			f.ld64(t, SP, f.spillOff(right.st.slotIndex()))

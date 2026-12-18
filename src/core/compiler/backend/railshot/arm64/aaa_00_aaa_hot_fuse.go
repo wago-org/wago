@@ -322,6 +322,13 @@ func (f *fn) condenseToFlags(node *elem) Cond {
 		f.release(right.st.reg)
 	case stLocalReg, stGlobReg:
 		f.cmpRR(L, right.st.reg, w)
+	case stFPSpill:
+		vr := right.st.reg
+		t := f.allocReg(maskOf(L))
+		f.a.FmovToGpr(t, vr, right.st.typ == mtI64)
+		f.fregUser[vr] = nilNodeID
+		f.cmpRR(L, t, w)
+		f.release(t)
 	case stSlot:
 		// arm64 has no memory operand: LDR the spilled value, then compare reg-reg.
 		t := f.allocReg(maskOf(L))

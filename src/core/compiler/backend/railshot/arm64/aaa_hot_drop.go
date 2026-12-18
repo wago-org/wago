@@ -52,6 +52,8 @@ func (f *fn) releaseDroppedValue(e *elem) {
 		} else {
 			f.release(e.st.reg)
 		}
+	case stFPSpill:
+		f.releaseF(e.st.reg)
 	case stMemRef:
 		// In guard-page mode the load itself is the OOB trap, so a dropped load
 		// must still be emitted; with explicit checks the bounds check already ran.

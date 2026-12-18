@@ -257,6 +257,10 @@ func (a *Asm) regallocGPVEX(opcodeMap, pp, op byte, reg, rm Reg, memory bool) {
 		a.regallocGPWrite(regallocGPRegMask(reg))
 		return
 	}
+	if opcodeMap == vexMap0F38 && pp >= 1 && op == 0xf7 { // SHLX / SARX / SHRX
+		a.regallocGPWrite(regallocGPRegMask(reg))
+		return
+	}
 	var m byte
 	switch opcodeMap {
 	case vexMap0F:

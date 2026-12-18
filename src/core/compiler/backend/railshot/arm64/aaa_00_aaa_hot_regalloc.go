@@ -306,6 +306,19 @@ func (f *fn) materialize(e *elem) Reg {
 		f.leaDisp(r, r, int32((e.st.index()+1)*runtime.FuncRefDescBytes), true)
 		f.occupy(e, r)
 		return r
+	case stFPSpill:
+		f.stats.addReload()
+		vr := e.st.reg
+		r := f.allocReg(0)
+		before := f.a.Len()
+		f.a.FmovToGpr(r, vr, e.st.typ == mtI64)
+		f.stats.addGCSpillReloadBytes(f.a.Len() - before)
+		if profileEnabled {
+			f.recordProfileCodeSite(before, "gp-fp-reload")
+		}
+		f.fregUser[vr] = nilNodeID
+		f.occupy(e, r)
+		return r
 	case stSlot:
 		f.stats.addReload()
 		r := f.allocReg(0)

@@ -2970,7 +2970,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 				c := nd.arg2
 				if c != railIRNoVal && int(c) < n && !f.fused[c] && useCount[c] == 1 && f.nodes[c].block == bid && defEpoch[c] == epoch {
 					cn := &f.nodes[c]
-					if cn.op.isCompare() && !cn.op.isFloatCompare() && !hasFusedInput(cn) {
+					if cn.op.isCompare() && (!cn.op.isFloatCompare() || cn.op.isOrderedFloatCompare()) && !hasFusedInput(cn) {
 						f.fused[c] = true
 					}
 				}
@@ -2991,14 +2991,14 @@ func (f *irFunc) markPreRegAllocFusions() {
 		if b.term == irTermBranch && b.termCond != railIRNoVal && int(b.termCond) < n && !f.fused[b.termCond] {
 			c := b.termCond
 			cn := &f.nodes[c]
-			if useCount[c] == 1 && cn.block == bid && defEpoch[c] == epoch && cn.op.isCompare() && !cn.op.isFloatCompare() && !hasFusedInput(cn) {
+			if useCount[c] == 1 && cn.block == bid && defEpoch[c] == epoch && cn.op.isCompare() && (!cn.op.isFloatCompare() || cn.op.isOrderedFloatCompare()) && !hasFusedInput(cn) {
 				f.fused[c] = true
 			}
 		}
 	}
 }
 
-func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []irCalleeClobber, calleeSavedABI bool) error {
+func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []irCalleeClobber, calleeSavedABI, hasSSE41, hasBMI2 bool) error {
 	raTmpMark := f.tmpArena.Mark()
 	defer f.tmpArena.Rewind(raTmpMark)
 	// 1. Assign linear program positions in RPO order.
@@ -4744,6 +4744,72 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 		}
 		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
+	}
+	f.assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP, hasSSE41, hasBMI2)
+	// Record exact live GP/FP register masks for candidate 1-block self-loop headers
+	// while f.intervals is still live in tmpArena (used by tryEmitSIMDArrayPreLoop).
+	if f.hasAnyLoop {
+		var maxIvVal uint16
+		maxIvComputed := false
+		for bi := range f.blocks {
+			b := &f.blocks[bi]
+			b.loopLiveGP = 0
+			b.loopLiveFP = 0
+			if !b.isLoopHdr || len(b.preds) != 2 || b.term != irTermBranch ||
+				(b.succ0 == uint16(bi)) == (b.succ1 == uint16(bi)) ||
+				len(b.nodes) < 6 || len(b.nodes) > 128 {
+				continue
+			}
+			if !maxIvComputed {
+				for idx := range f.intervals {
+					if f.intervals[idx].val > maxIvVal {
+						maxIvVal = f.intervals[idx].val
+					}
+				}
+				maxIvComputed = true
+			}
+			var lgp, lfp regMask
+			markNode := func(nid uint16) {
+				if int(nid) >= len(f.nodes) {
+					return
+				}
+				nd := &f.nodes[nid]
+				if nd.dead {
+					return
+				}
+				if nd.physReg != regNone {
+					if nd.typ.isFloat() {
+						lfp = lfp.add(nd.physReg)
+					} else {
+						lgp = lgp.add(nd.physReg)
+					}
+				}
+				if int(nid) < len(f.altHomes) && f.altHomes[nid].kind != irAltNone {
+					if f.altHomes[nid].kind == irAltHi32 {
+						lgp = lgp.add(f.altHomes[nid].reg)
+					} else {
+						lfp = lfp.add(f.altHomes[nid].reg)
+					}
+				}
+			}
+			for idx := range f.intervals {
+				iv := &f.intervals[idx]
+				if iv.start <= b.endPos && iv.end >= b.startPos {
+					markNode(iv.val)
+				}
+			}
+			for i := range f.nodes {
+				nd := &f.nodes[i]
+				if nd.dead || nd.op.isConst() {
+					continue
+				}
+				if nd.block == uint16(bi) || nd.pos == 0 || nd.op == irPhi || uint16(i) > maxIvVal {
+					markNode(uint16(i))
+				}
+			}
+			b.loopLiveGP = lgp
+			b.loopLiveFP = lfp
+		}
 	}
 	return nil
 }

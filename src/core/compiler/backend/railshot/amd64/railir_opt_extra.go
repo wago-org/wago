@@ -1951,6 +1951,9 @@ func (f *irFunc) unrollCountedLoops() bool {
 	}
 	unrolledAny := false
 	for _, hdrID := range f.rpo {
+		if f.isSIMDArrayVectorizable(hdrID) {
+			continue
+		}
 		hdr := &f.blocks[hdrID]
 		if !hdr.isLoopHdr || hdr.term != irTermBranch || len(hdr.preds) != 2 || hdr.termCond == railIRNoVal {
 			continue

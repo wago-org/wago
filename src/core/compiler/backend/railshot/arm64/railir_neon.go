@@ -27,6 +27,9 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 	if off := e.tryEmitNeonMultiWordCopyPreLoop(bid); off >= 0 {
 		return off
 	}
+	if off := e.tryEmitNeonArrayPreLoop(bid); off >= 0 {
+		return off
+	}
 	b := &e.ir.blocks[bid]
 	if !b.isLoopHdr || b.term != irTermBranch || len(b.preds) != 2 {
 		return -1

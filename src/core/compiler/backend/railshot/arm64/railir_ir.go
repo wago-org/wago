@@ -635,31 +635,34 @@ type irInterval struct {
 }
 
 type irFunc struct {
-	nodes         []irNode
-	blocks        []irBlock
-	phis          []irPhiDesc
-	phiInputs     []irPhiInput
-	extraArgs     []uint16
-	tableTargets  []uint16
-	rpo           []uint16 // blocks in RPO order
-	intervals     []irInterval
-	callSites     []irCallSitePos
-	nParams       int
-	nLocals       int
-	resultType    machineType // mtNone for void
-	numSpillGP    int
-	numSpillFP    int
-	numGapSlots   int
-	callSaveSlots int
-	callSiteOf    map[uint16]int
-	usedCSGP      regMask
-	usedCSFP      regMask
-	hasAnyCall    bool
-	hasAnyLoop    bool
-	hasGCAlloc    bool
-	hasV128       bool
-	nonNullParams uint64
-	v128Consts    [][2]uint64
+	nodes          []irNode
+	blocks         []irBlock
+	phis           []irPhiDesc
+	phiInputs      []irPhiInput
+	extraArgs      []uint16
+	tableTargets   []uint16
+	rpo            []uint16 // blocks in RPO order
+	intervals      []irInterval
+	callSites      []irCallSitePos
+	nParams        int
+	nLocals        int
+	resultType     machineType // mtNone for void
+	numSpillGP     int
+	numSpillFP     int
+	numGapSlots    int
+	callSaveSlots  int
+	callSiteOf     map[uint16]int
+	usedCSGP       regMask
+	usedCSFP       regMask
+	altHomes       []irAltHome // arena-backed side-table indexed by ValueID (nil when no alt homes)
+	promotedLo32GP regMask     // GP regs with active Tier-2 lo32 protection ranges
+	lo32Ranges     *[32][]irPosRange
+	hasAnyCall     bool
+	hasAnyLoop     bool
+	hasGCAlloc     bool
+	hasV128        bool
+	nonNullParams  uint64
+	v128Consts     [][2]uint64
 
 	// Pooled scratch buffers reused across compilations (zero per-function heap allocs).
 	raLiveIn       []uint64
@@ -865,6 +868,7 @@ func clearIRArenaSlices(f *irFunc) {
 	f.emFPMoves0 = nil
 	f.emGPMoves1 = nil
 	f.emFPMoves1 = nil
+	f.altHomes = nil
 }
 
 func resetIRFunc(f *irFunc) *irFunc {
@@ -890,6 +894,14 @@ func resetIRFunc(f *irFunc) *irFunc {
 	f.callSiteOf = nil
 	f.usedCSGP = 0
 	f.usedCSFP = 0
+	if f.promotedLo32GP != 0 {
+		f.promotedLo32GP = 0
+		if f.lo32Ranges != nil {
+			for i := range f.lo32Ranges {
+				f.lo32Ranges[i] = f.lo32Ranges[i][:0]
+			}
+		}
+	}
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
 	f.hasGCAlloc = false

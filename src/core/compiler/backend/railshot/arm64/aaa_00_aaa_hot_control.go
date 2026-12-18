@@ -595,6 +595,12 @@ func (f *fn) flush() {
 			slot++
 			continue
 		}
+		if root.elemKind() == ekValue && root.st.kind == stFPSpill {
+			f.fst(SP, f.spillOff(slot), root.st.reg, true)
+			f.releaseF(root.st.reg)
+			slot++
+			continue
+		}
 		if root.elemKind() == ekValue && root.st.typ.isFloat() {
 			x := f.materializeF(root)
 			f.fst(SP, f.spillOff(slot), x, true) // 8B store

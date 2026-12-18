@@ -365,6 +365,8 @@ func (f *irFunc) mergeSinglePredBlocks() bool {
 // implies `base+M >= 2^32` (guaranteeing an OOB trap in the same segment with
 // zero observable side effects), folding is bit-exact and unlocks aligned LDP
 // load-pairing across consecutive vector/scalar loads.
+// foldSafeLoadOffsets folds safe constant address additions into load/store offsets.
+
 func (f *irFunc) foldSafeLoadOffsets() {
 	nNodes := len(f.nodes)
 	if nNodes == 0 {
@@ -2089,6 +2091,9 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 	unrolledAny := false
 
 	for _, hdrID := range rpoSnap {
+		if f.isNeonArrayVectorizable(hdrID) {
+			continue
+		}
 		lp, ok := f.matchSmallInnerLoop(hdrID, 6, rpoIdx)
 		if !ok {
 			continue

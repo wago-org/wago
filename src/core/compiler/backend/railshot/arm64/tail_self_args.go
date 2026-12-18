@@ -76,7 +76,7 @@ func (f *fn) emitTailIntegerRegisterArgs(ft *wasm.CompType, localHomes bool, jum
 		capture := root.isDeferred()
 		if root.elemKind() == ekValue {
 			switch root.st.kind {
-			case stReg, stLocalReg, stGlobReg, stMemRef:
+			case stReg, stLocalReg, stGlobReg, stMemRef, stFPSpill:
 				capture = true
 			case stSlot:
 				capture = root.st.slotIndex() < belowSlots
