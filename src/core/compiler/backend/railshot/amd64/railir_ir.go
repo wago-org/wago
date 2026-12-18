@@ -594,8 +594,11 @@ func releaseIRFunc(f *irFunc) {
 
 func (f *irFunc) nodeArgs(nd *irNode) (args [3]uint16, n int, extra []uint16) {
 	switch nd.op {
-	case irCall, irCallIndirect:
+	case irCall:
 		return args, 0, f.extraArgs[nd.arg0 : nd.arg0+nd.arg1]
+	case irCallIndirect:
+		args[0] = nd.arg2
+		return args, 1, f.extraArgs[nd.arg0 : nd.arg0+nd.arg1]
 	case irSelect, irMemCopy, irMemFill:
 		args[0] = nd.arg0
 		args[1] = nd.arg1
@@ -645,7 +648,12 @@ func (f *irFunc) nodeArgs(nd *irNode) (args [3]uint16, n int, extra []uint16) {
 
 func (f *irFunc) remapNodeArgs(nd *irNode, fn func(uint16) uint16) {
 	switch nd.op {
-	case irCall, irCallIndirect:
+	case irCall:
+		for k := uint16(0); k < nd.arg1; k++ {
+			f.extraArgs[nd.arg0+k] = fn(f.extraArgs[nd.arg0+k])
+		}
+	case irCallIndirect:
+		nd.arg2 = fn(nd.arg2)
 		for k := uint16(0); k < nd.arg1; k++ {
 			f.extraArgs[nd.arg0+k] = fn(f.extraArgs[nd.arg0+k])
 		}

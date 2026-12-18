@@ -24,7 +24,11 @@ func Update(current, executable string, force bool) {
 }
 
 func UpdateContext(ctx context.Context, current, executable string, force bool) {
-	selfUpdateContext(ctx, current, executable, force)
+	selfUpdateChannelContext(ctx, current, "", executable, force)
+}
+
+func UpdateChannelContext(ctx context.Context, current, channel, executable string, force bool) {
+	selfUpdateChannelContext(ctx, current, channel, executable, force)
 }
 
 func RequestedMode(value string, yes bool) (Mode, bool) {

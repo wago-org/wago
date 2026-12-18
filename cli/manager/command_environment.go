@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -68,32 +69,23 @@ func (commandEnvironment) Compile(options compilecmd.Options) {
 	if err := managerplugin.Select(options.Global, options.Local, options.Bare); err != nil {
 		fatal("compile: %v", err)
 	}
-	targetTrimmed := strings.TrimSpace(options.Target)
-	targetIsAPE := strings.EqualFold(targetTrimmed, "ape") || strings.EqualFold(targetTrimmed, "gape")
-	isAPE := options.APE || targetIsAPE
-	if isAPE {
-		if targetTrimmed != "" && !targetIsAPE {
-			fatal("compile: --ape cannot be combined with --target %s; use --ape-targets instead", targetTrimmed)
-		}
-		compileAPE(options)
-		return
-	}
-	if options.APEOS != "" {
-		fatal("compile: --ape-os requires --ape (or --target ape)")
-	}
-	if options.APEArch != "" {
-		fatal("compile: --ape-arch requires --ape (or --target ape)")
-	}
-	if options.APETargets != "" {
-		fatal("compile: --ape-targets requires --ape (or --target ape)")
-	}
-	if options.APECompression != "" {
-		fatal("compile: --ape-compress requires --ape (or --target ape)")
-	}
-	target, err := managerstandalone.ParseTarget(options.Target)
+	targetSel, err := managerstandalone.ResolveTargets(options.OS, options.Arch, options.Target, options.APE, options.TinyGo)
 	if err != nil {
 		fatal("compile: %v", err)
 	}
+	if options.Compression != "" && !targetSel.APE {
+		fatal("compile: --compress requires --ape (or --target ape)")
+	}
+	if targetSel.APE {
+		compileAPE(options, targetSel)
+		return
+	}
+	host := managerstandalone.Target{OS: runtime.GOOS, Arch: runtime.GOARCH}
+	if len(targetSel.Targets) > 1 || targetSel.Targets[0] != host {
+		compileMultiOrCross(options, targetSel)
+		return
+	}
+	target := targetSel.Targets[0]
 	output := options.Output
 	if output == "" {
 		output = managerstandalone.DefaultOutput(options.Input, target)
@@ -169,27 +161,25 @@ func (commandEnvironment) Compile(options compilecmd.Options) {
 	fmt.Printf("\n%s\n", displayPath(result.Output))
 }
 
-func compileAPE(options compilecmd.Options) {
-	apeTargets, apeBIOS, err := managerstandalone.ResolveAPETargets(options.APEOS, options.APEArch, options.APETargets, options.TinyGo)
-	if err != nil {
-		fatal("compile: %v", err)
-	}
-	output := options.Output
-	if output == "" {
-		output = managerstandalone.DefaultAPEOutput(options.Input)
-	}
-
-	// Collect unique target architectures and resolve compilation settings per arch.
+func resolveMultiArchCompilation(options compilecmd.Options, targets []managerstandalone.Target) (
+	firstSelection settings.CompilationSelection,
+	baseTags []string,
+	targetBuildTags map[string][]string,
+	targetOpts map[string]map[string]bool,
+	targetCPUs map[string]map[string]bool,
+) {
 	archOrder := make([]string, 0, 3)
 	archSeen := map[string]bool{}
-	for _, t := range apeTargets {
+	for _, t := range targets {
 		if !archSeen[t.Arch] {
 			archSeen[t.Arch] = true
 			archOrder = append(archOrder, t.Arch)
 		}
 	}
+	if len(archOrder) == 0 {
+		archOrder = []string{runtime.GOARCH}
+	}
 
-	// Validate explicit optimization and CPU feature overrides against the union of target architectures.
 	validOptAny := map[string]bool{}
 	validCPUAny := map[string]bool{}
 	optByArch := map[string]map[string]bool{}
@@ -208,20 +198,18 @@ func compileAPE(options compilecmd.Options) {
 	}
 	for name := range options.Optimizations {
 		if !validOptAny[name] {
-			fatal("compile: optimization %q is unavailable on APE targets (%s)", name, strings.Join(archOrder, ", "))
+			fatal("compile: optimization %q is unavailable on targets (%s)", name, strings.Join(archOrder, ", "))
 		}
 	}
 	for name := range options.CPUFeatures {
 		if !validCPUAny[name] {
-			fatal("compile: CPU feature family %q is unavailable on APE targets (%s)", name, strings.Join(archOrder, ", "))
+			fatal("compile: CPU feature family %q is unavailable on targets (%s)", name, strings.Join(archOrder, ", "))
 		}
 	}
 
-	targetBuildTags := make(map[string][]string, len(archOrder))
-	targetOpts := make(map[string]map[string]bool, len(archOrder))
-	targetCPUs := make(map[string]map[string]bool, len(archOrder))
-	var firstSelection settings.CompilationSelection
-	var baseTags []string
+	targetBuildTags = make(map[string][]string, len(archOrder))
+	targetOpts = make(map[string]map[string]bool, len(archOrder))
+	targetCPUs = make(map[string]map[string]bool, len(archOrder))
 
 	for i, arch := range archOrder {
 		archOptOverrides := map[string]bool{}
@@ -265,6 +253,140 @@ func compileAPE(options compilecmd.Options) {
 	if missing := features &^ builtFeatures; firstSelection.Core != 0 && missing != 0 {
 		fatal("compile: core %d requires features excluded by the build profile: %s", firstSelection.Core, missing)
 	}
+	return firstSelection, baseTags, targetBuildTags, targetOpts, targetCPUs
+}
+
+func compileMultiOrCross(options compilecmd.Options, targetSel managerstandalone.TargetSelection) {
+	targets := targetSel.Targets
+	firstSelection, baseTags, targetBuildTags, targetOpts, targetCPUs := resolveMultiArchCompilation(options, targets)
+	features := firstSelection.CoreFeatures()
+	builtFeatures, err := firstSelection.Build.FeaturesMask()
+	if err != nil {
+		fatal("compile: %v", err)
+	}
+
+	isMulti := len(targets) > 1
+	output := options.Output
+	if isMulti {
+		if output == "" {
+			output = "."
+		}
+	} else if output == "" {
+		output = managerstandalone.DefaultOutput(options.Input, targets[0])
+	}
+
+	if automation.DryRun() {
+		var core any = firstSelection.Core
+		if firstSelection.Core == 0 {
+			core = "auto"
+		}
+		if isMulti {
+			targetStrings := make([]string, len(targets))
+			plannedOutputs := make([]string, len(targets))
+			for i, t := range targets {
+				targetStrings[i] = t.String()
+				plannedOutputs[i] = managerstandalone.DefaultMultiTargetOutput(output, options.Input, t)
+			}
+			plan := map[string]any{
+				"input": options.Input, "outputDir": output, "outputs": plannedOutputs, "targets": targetStrings,
+				"core": core, "functionWorkers": firstSelection.FunctionWorkers,
+				"deferredBoundsChecking": firstSelection.DeferredBoundsChecking,
+			}
+			if len(baseTags) != 0 {
+				plan["buildTags"] = baseTags
+			}
+			if options.TinyGo {
+				plan["toolchain"] = "tinygo"
+			}
+			if options.Invoke != "" {
+				plan["invoke"] = options.Invoke
+			}
+			if firstSelection.CPUBaseline {
+				plan["cpuBaseline"] = true
+			}
+			automation.PrintPlan("build standalone executables", plan)
+			return
+		}
+		t := targets[0]
+		plan := map[string]any{
+			"input": options.Input, "output": output, "target": t.String(), "core": core,
+			"functionWorkers": firstSelection.FunctionWorkers, "deferredBoundsChecking": firstSelection.DeferredBoundsChecking,
+		}
+		if tags := targetBuildTags[t.Arch]; len(tags) != 0 {
+			plan["buildTags"] = tags
+		}
+		if options.TinyGo {
+			plan["toolchain"] = "tinygo"
+		}
+		if options.Invoke != "" {
+			plan["invoke"] = options.Invoke
+		}
+		if opts := targetOpts[t.Arch]; len(opts) != 0 {
+			plan["optimizations"] = opts
+		}
+		if firstSelection.CPUBaseline {
+			plan["cpuBaseline"] = true
+		}
+		if cpus := targetCPUs[t.Arch]; len(cpus) != 0 {
+			plan["cpuFeatures"] = cpus
+		}
+		automation.PrintPlan("build standalone executable", plan)
+		return
+	}
+
+	progress := managerprogress.NewProgress(os.Stderr)
+	if options.Verbose {
+		progress.DisableAnimation()
+	}
+	progress.Title("Compiling " + filepath.Base(options.Input))
+	if isMulti {
+		progress.Begin(fmt.Sprintf("Building %d targets", len(targets)))
+	} else {
+		progress.Begin("Building " + targets[0].String())
+	}
+	req := managerstandalone.Request{
+		Input: options.Input, Output: output, Targets: targets, Invoke: options.Invoke, Core: firstSelection.Core, Verbose: options.Verbose,
+		DeferredBoundsChecking: firstSelection.DeferredBoundsChecking, FunctionWorkers: firstSelection.FunctionWorkers,
+		CPUBaseline: firstSelection.CPUBaseline,
+		Features:    features & builtFeatures, FeaturesSet: true,
+		BuildTags: baseTags, TargetBuildTags: targetBuildTags,
+		TargetOptimizations: targetOpts, TargetCPUFeatures: targetCPUs,
+		TinyGo: options.TinyGo,
+	}
+	if !isMulti {
+		req.Target = targets[0]
+	}
+	result, err := managerstandalone.Build(req)
+	if err != nil {
+		progress.Fail("Standalone build failed")
+		fatal("compile: %v", err)
+	}
+	if isMulti {
+		progress.Finish(fmt.Sprintf("Built %d standalone executables", len(result.Outputs)))
+		fmt.Println()
+		for _, out := range result.Outputs {
+			fmt.Println(displayPath(out))
+		}
+		return
+	}
+	progress.Finish("Built standalone executable")
+	fmt.Printf("\n%s\n", displayPath(result.Output))
+}
+
+func compileAPE(options compilecmd.Options, targetSel managerstandalone.TargetSelection) {
+	apeTargets := targetSel.Targets
+	apeBIOS := targetSel.BIOS
+	output := options.Output
+	if output == "" {
+		output = managerstandalone.DefaultAPEOutput(options.Input)
+	}
+
+	firstSelection, baseTags, targetBuildTags, targetOpts, targetCPUs := resolveMultiArchCompilation(options, apeTargets)
+	features := firstSelection.CoreFeatures()
+	builtFeatures, err := firstSelection.Build.FeaturesMask()
+	if err != nil {
+		fatal("compile: %v", err)
+	}
 
 	if automation.DryRun() {
 		var core any = firstSelection.Core
@@ -275,7 +397,7 @@ func compileAPE(options compilecmd.Options) {
 		for i, t := range apeTargets {
 			targetStrings[i] = t.String()
 		}
-		compression := options.APECompression
+		compression := options.Compression
 		if compression == "" {
 			compression = "zstd"
 		}
@@ -320,7 +442,7 @@ func compileAPE(options compilecmd.Options) {
 		Features:    features & builtFeatures, FeaturesSet: true,
 		BuildTags: baseTags, TargetBuildTags: targetBuildTags,
 		TargetOptimizations: targetOpts, TargetCPUFeatures: targetCPUs,
-		APE: true, APETargets: apeTargets, APEBIOS: apeBIOS, APECompression: options.APECompression, TinyGo: options.TinyGo,
+		APE: true, Targets: apeTargets, APETargets: apeTargets, APEBIOS: apeBIOS, APECompression: options.Compression, TinyGo: options.TinyGo,
 	})
 	if err != nil {
 		progress.Fail("APE standalone build failed")
@@ -832,7 +954,11 @@ func (e commandEnvironment) UpdateEverything(options updatecmd.Options) {
 	}
 	activeRuntime := managerversion.ActiveVersion(e.dirs())
 	if options.Manager {
-		managerself.UpdateContext(e.context(), versionString(), managerself.ExecutablePath(), options.Force)
+		managerChannel := options.Channel
+		if managerChannel == "" && (activeRuntime == "canary" || activeRuntime == "beta") {
+			managerChannel = activeRuntime
+		}
+		managerself.UpdateChannelContext(e.context(), versionString(), managerChannel, managerself.ExecutablePath(), options.Force)
 	}
 	if options.Runtime {
 		channel := options.Channel

@@ -33,7 +33,7 @@ func latestStableReleaseContext(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if response.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitHub returned %s", response.Status)
+		return "", githubStatusError(response)
 	}
 	var release remoteRelease
 	if err := json.Unmarshal(response.Body, &release); err != nil {
@@ -161,7 +161,7 @@ func (p *releaseDiscoveryPager) next(ctx context.Context, operation string) ([]r
 		return nil, err
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub returned %s", response.Status)
+		return nil, githubStatusError(response)
 	}
 	var batch []remoteRelease
 	if err := json.Unmarshal(response.Body, &batch); err != nil {
@@ -221,7 +221,7 @@ func (p *commitDiscoveryPager) next(ctx context.Context) ([]remoteCommit, error)
 		return nil, err
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub returned %s", response.Status)
+		return nil, githubStatusError(response)
 	}
 	var batch []remoteCommit
 	if err := json.Unmarshal(response.Body, &batch); err != nil {
@@ -445,7 +445,7 @@ func resolveRunnerVersionContext(ctx context.Context, ver string, progress *mana
 		sha, canaryErr := latestCanaryCommit(ctx, actionartifact.Config{
 			CatalogURL: actionsArtifactCatalog(),
 			Repository: "wago-org/wago",
-			Token:      actionartifact.TokenFromEnvironment(),
+			Token:      releaseAPIToken(ctx, actionsArtifactCatalog()),
 		}, runtime.GOOS+"-"+runtime.GOARCH)
 		err = canaryErr
 		if err == nil {
@@ -618,7 +618,7 @@ func latestMainCommitContext(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if response.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitHub returned %s", response.Status)
+		return "", githubStatusError(response)
 	}
 	var commit remoteCommit
 	if err := json.Unmarshal(response.Body, &commit); err != nil {
@@ -717,7 +717,7 @@ func releaseTagCommitContext(ctx context.Context, tag string) (string, error) {
 		return "", err
 	}
 	if response.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitHub returned %s for release tag %s", response.Status, tag)
+		return "", fmt.Errorf("%w for release tag %s", githubStatusError(response), tag)
 	}
 	var ref gitObjectContainer
 	if err := json.Unmarshal(response.Body, &ref); err != nil {

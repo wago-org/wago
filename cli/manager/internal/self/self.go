@@ -114,13 +114,13 @@ var (
 )
 
 func selfUpdate(current, executable string, force bool) {
-	selfUpdateUsing(current, executable, force, resolveManagerUpdate, installManagerPayload, syncManagerSource)
+	selfUpdateChannelUsing(current, "", executable, force, resolveManagerUpdate, installManagerPayload, syncManagerSource)
 }
 
-func selfUpdateContext(ctx context.Context, current, executable string, force bool) {
-	selfUpdateUsing(current, executable, force,
-		func(channel string, progress *managerprogress.Progress) (string, bool, error) {
-			return managerversion.ResolveManagerUpdateContext(ctx, channel, progress)
+func selfUpdateChannelContext(ctx context.Context, current, channel, executable string, force bool) {
+	selfUpdateChannelUsing(current, channel, executable, force,
+		func(ch string, progress *managerprogress.Progress) (string, bool, error) {
+			return managerversion.ResolveManagerUpdateContext(ctx, ch, progress)
 		},
 		func(resolved, destination string, sourceOnly bool, progress *managerprogress.Progress) error {
 			return managerversion.InstallManagerPayloadContext(ctx, resolved, destination, sourceOnly, progress)
@@ -138,9 +138,21 @@ func selfUpdateUsing(
 	install func(string, string, bool, *managerprogress.Progress) error,
 	syncSource func(string, string, *managerprogress.Progress) error,
 ) {
+	selfUpdateChannelUsing(current, "", executable, force, resolve, install, syncSource)
+}
+
+func selfUpdateChannelUsing(
+	current, channel, executable string,
+	force bool,
+	resolve func(string, *managerprogress.Progress) (string, bool, error),
+	install func(string, string, bool, *managerprogress.Progress) error,
+	syncSource func(string, string, *managerprogress.Progress) error,
+) {
 	progress := managerprogress.NewProgress(os.Stderr)
 	progress.Title("Updating Wago")
-	channel := Channel(current)
+	if channel == "" {
+		channel = Channel(current)
+	}
 
 	resolved, sourceOnly, err := resolve(channel, progress)
 	if err != nil {

@@ -288,7 +288,7 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP reg
 			markNeeds64(nd.arg0, 0)
 		case irStore:
 			markNeeds64(nd.arg0, 0)
-			if nd.sub == irMemI64 {
+			if nd.sub&^irMemFlagMask == irMemI64 {
 				markNeeds64(nd.arg1, 0)
 			}
 			markNeeds64(nd.arg2, 0)

@@ -957,19 +957,87 @@ func TestLinuxRISCV64StandaloneTarget(t *testing.T) {
 	}
 }
 
-func TestBuildRejectsNonNativeTarget(t *testing.T) {
+func TestBuildCrossTargetAndMultiTargetDirectory(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WAGO_SRC", root)
+	t.Setenv("WAGO_HOME", t.TempDir())
+	t.Setenv("WAGO_BARE", "1")
+
 	project := t.TempDir()
 	input := filepath.Join(project, "hello.wasm")
 	if err := os.WriteFile(input, emptyStartModule(), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	target := Target{OS: "linux", Arch: "amd64"}
-	if target == (Target{OS: runtime.GOOS, Arch: runtime.GOARCH}) {
-		target = Target{OS: "linux", Arch: "arm64"}
+
+	// Single non-native cross-target compiles to a single output file.
+	crossTarget := Target{OS: "linux", Arch: "amd64"}
+	if crossTarget == (Target{OS: runtime.GOOS, Arch: runtime.GOARCH}) {
+		crossTarget = Target{OS: "linux", Arch: "arm64"}
 	}
-	_, err := Build(Request{Input: input, Target: target})
-	if err == nil || !strings.Contains(err.Error(), "standalone builds require the native target") {
-		t.Fatalf("build error = %v", err)
+	crossOut := filepath.Join(project, "hello-cross")
+	res, err := Build(Request{Input: input, Output: crossOut, Target: crossTarget})
+	if err != nil {
+		t.Fatalf("cross-target Build(%s): %v", crossTarget, err)
+	}
+	if res.Output != crossOut || res.Target != crossTarget || len(res.Outputs) != 1 {
+		t.Fatalf("unexpected cross-target result: %+v", res)
+	}
+	raw, err := os.ReadFile(crossOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(raw, []byte{0x7f, 'E', 'L', 'F'}) {
+		t.Fatalf("expected ELF magic for %s, got %x", crossTarget, raw[:min(4, len(raw))])
+	}
+
+	// Single cross-target still rejects an existing directory as -o.
+	existingDir := filepath.Join(project, "already-dir")
+	if err := os.MkdirAll(existingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Build(Request{Input: input, Output: existingDir, Target: crossTarget}); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("expected directory error for single cross-target, got: %v", err)
+	}
+
+	// Multi-target build writes canonical <stem>-<os>-<arch>[.exe] files into a folder.
+	multiTargets := []Target{
+		{OS: "linux", Arch: "amd64"},
+		{OS: "darwin", Arch: "arm64"},
+		{OS: "windows", Arch: "amd64"},
+	}
+	outFolder := filepath.Join(project, "dist")
+	multiRes, err := Build(Request{Input: input, Output: outFolder, Targets: multiTargets})
+	if err != nil {
+		t.Fatalf("multi-target Build: %v", err)
+	}
+	if multiRes.Output != outFolder || len(multiRes.Outputs) != 3 {
+		t.Fatalf("unexpected multi-target result: %+v", multiRes)
+	}
+	wantMagics := map[string][]byte{
+		filepath.Join(outFolder, "hello-linux-amd64"):       {0x7f, 'E', 'L', 'F'},
+		filepath.Join(outFolder, "hello-darwin-arm64"):      {0xcf, 0xfa, 0xed, 0xfe},
+		filepath.Join(outFolder, "hello-windows-amd64.exe"): {'M', 'Z'},
+	}
+	for path, magic := range wantMagics {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("missing multi-target output %s: %v", path, err)
+		}
+		if !bytes.HasPrefix(data, magic) {
+			t.Errorf("%s magic = %x, want prefix %x", path, data[:min(4, len(data))], magic)
+		}
+	}
+
+	// Multi-target build rejects an existing regular file as -o.
+	existingFile := filepath.Join(project, "not-a-dir")
+	if err := os.WriteFile(existingFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Build(Request{Input: input, Output: existingFile, Targets: multiTargets}); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("expected directory requirement error for multi-target, got: %v", err)
 	}
 }
 

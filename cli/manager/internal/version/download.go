@@ -277,7 +277,7 @@ func downloadCanaryArtifactContext(ctx context.Context, ref, asset, dest string,
 	config := actionartifact.Config{
 		CatalogURL: actionsArtifactCatalog(),
 		Repository: "wago-org/wago",
-		Token:      actionartifact.TokenFromEnvironment(),
+		Token:      releaseAPIToken(ctx, actionsArtifactCatalog()),
 	}
 	var err error
 	if tag == "" {

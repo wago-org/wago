@@ -18,7 +18,16 @@ func TestLoopLiveMaskAltHomeBank(t *testing.T) {
 	var f irFunc
 	f.hasAnyLoop = true
 	f.blocks = []irBlock{
-		{isLoopHdr: true, startPos: 10, endPos: 20},
+		{
+			isLoopHdr: true,
+			startPos:  10,
+			endPos:    20,
+			preds:     []uint16{1, 0},
+			term:      irTermBranch,
+			succ0:     0,
+			succ1:     2,
+			nodes:     []uint16{0, 1, 0, 1, 0, 1},
+		},
 	}
 	f.nodes = []irNode{
 		{op: irParam, typ: mtI32, physReg: regNone, block: 0, pos: 10},

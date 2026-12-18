@@ -8201,7 +8201,19 @@ func (f *irFunc) markPreRegAllocFusions() {
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		epoch := uint16(1)
-		for _, nid := range b.nodes {
+		isNearNode := func(v uint16, ni int) bool {
+			lo := ni - 4
+			if lo < 0 {
+				lo = 0
+			}
+			for k := ni - 1; k >= lo; k-- {
+				if b.nodes[k] == v {
+					return true
+				}
+			}
+			return false
+		}
+		for ni, nid := range b.nodes {
 			nd := &f.nodes[nid]
 			if nd.dead || (nd.op.isConst() && nd.remat) || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 				continue
@@ -8302,9 +8314,9 @@ func (f *irFunc) markPreRegAllocFusions() {
 					f.fused[nd.arg1] = true
 				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isConstShift(nd.arg0, false) {
 					f.fused[nd.arg0] = true
-				} else if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isFusableMul(nd.arg1, false, false) {
+				} else if nd.arg1 != railIRNoVal && nd.arg0 != railIRNoVal && !f.nodes[nd.arg0].op.isConst() && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isNearNode(nd.arg1, ni) && isFusableMul(nd.arg1, false, false) {
 					f.fused[nd.arg1] = true
-				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isFusableMul(nd.arg0, false, false) {
+				} else if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isNearNode(nd.arg0, ni) && isFusableMul(nd.arg0, false, false) {
 					f.fused[nd.arg0] = true
 				} else if isIntCmp(nd.arg1, bid, epoch) && nd.arg0 != railIRNoVal && !f.nodes[nd.arg0].op.isConst() {
 					f.fused[nd.arg1] = true
@@ -8332,9 +8344,9 @@ func (f *irFunc) markPreRegAllocFusions() {
 						break
 					}
 				}
-				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && (isConstShift(nd.arg1, false) || isConstRot(nd.arg1, false)) {
+				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && (isConstShift(nd.arg1, false) || (nd.arg0 != railIRNoVal && !f.nodes[nd.arg0].op.isConst() && isConstRot(nd.arg1, false))) {
 					f.fused[nd.arg1] = true
-				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && (isConstShift(nd.arg0, false) || isConstRot(nd.arg0, false)) {
+				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && (isConstShift(nd.arg0, false) || (nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() && isConstRot(nd.arg0, false))) {
 					f.fused[nd.arg0] = true
 				} else if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isBitNot(nd.arg1, false) && nd.arg0 != railIRNoVal && !f.nodes[nd.arg0].op.isConst() {
 					f.fused[nd.arg1] = true
@@ -8346,9 +8358,9 @@ func (f *irFunc) markPreRegAllocFusions() {
 					f.fused[nd.arg1] = true
 				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isConstShift(nd.arg0, true) {
 					f.fused[nd.arg0] = true
-				} else if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isFusableMul(nd.arg1, true, false) {
+				} else if nd.arg1 != railIRNoVal && nd.arg0 != railIRNoVal && !f.nodes[nd.arg0].op.isConst() && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isNearNode(nd.arg1, ni) && isFusableMul(nd.arg1, true, false) {
 					f.fused[nd.arg1] = true
-				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isFusableMul(nd.arg0, true, false) {
+				} else if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && isNearNode(nd.arg0, ni) && isFusableMul(nd.arg0, true, false) {
 					f.fused[nd.arg0] = true
 				}
 			case irI64And, irI64Or, irI64Xor:
@@ -8367,9 +8379,9 @@ func (f *irFunc) markPreRegAllocFusions() {
 						break
 					}
 				}
-				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && (isConstShift(nd.arg1, true) || isConstRot(nd.arg1, true)) {
+				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && (isConstShift(nd.arg1, true) || (nd.arg0 != railIRNoVal && !f.nodes[nd.arg0].op.isConst() && isConstRot(nd.arg1, true))) {
 					f.fused[nd.arg1] = true
-				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && (isConstShift(nd.arg0, true) || isConstRot(nd.arg0, true)) {
+				} else if nd.arg0 != railIRNoVal && f.nodes[nd.arg0].block == bid && defEpoch[nd.arg0] == epoch && (isConstShift(nd.arg0, true) || (nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() && isConstRot(nd.arg0, true))) {
 					f.fused[nd.arg0] = true
 				} else if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isBitNot(nd.arg1, true) && nd.arg0 != railIRNoVal && !f.nodes[nd.arg0].op.isConst() {
 					f.fused[nd.arg1] = true
@@ -8379,7 +8391,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 			case irI32Sub:
 				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isConstShift(nd.arg1, false) {
 					f.fused[nd.arg1] = true
-				} else if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isFusableMul(nd.arg1, false, false) {
+				} else if nd.arg1 != railIRNoVal && nd.arg0 != railIRNoVal && !f.nodes[nd.arg0].op.isConst() && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isNearNode(nd.arg1, ni) && isFusableMul(nd.arg1, false, false) {
 					f.fused[nd.arg1] = true
 				} else if isIntCmp(nd.arg0, bid, epoch) && isIntCmp(nd.arg1, bid, epoch) && nd.arg0 != nd.arg1 {
 					c0, c1 := &f.nodes[nd.arg0], &f.nodes[nd.arg1]
@@ -8395,7 +8407,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 			case irI64Sub:
 				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isConstShift(nd.arg1, true) {
 					f.fused[nd.arg1] = true
-				} else if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isFusableMul(nd.arg1, true, false) {
+				} else if nd.arg1 != railIRNoVal && nd.arg0 != railIRNoVal && !f.nodes[nd.arg0].op.isConst() && f.nodes[nd.arg1].block == bid && defEpoch[nd.arg1] == epoch && isNearNode(nd.arg1, ni) && isFusableMul(nd.arg1, true, false) {
 					f.fused[nd.arg1] = true
 				}
 			case irI32ShrU:

@@ -906,6 +906,10 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool) {
 		if dst.kind == irLocReg && src.kind == irLocHi32 && dst.reg == src.reg {
 			return true
 		}
+		// Writing irLocHi32 (BFI Xr, ..., #32, #32) clobbers upper 32 bits of an i64/remat read on Xr.
+		if dst.kind == irLocHi32 && (src.kind == irLocReg || src.kind == irLocLo32 || src.kind == irLocRemat) && dst.reg == src.reg {
+			return true
+		}
 		return false
 	}
 	for len(pending) > 0 {
@@ -913,7 +917,16 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool) {
 		for i := range pending {
 			clobbers := false
 			for j := range pending {
-				if i != j && moveClobbers(pending[i].dst, pending[j].src) {
+				if i == j {
+					continue
+				}
+				if moveClobbers(pending[i].dst, pending[j].src) {
+					clobbers = true
+					break
+				}
+				// Ensure a plain irLocReg(R) write always runs BEFORE irLocHi32(R) so the
+				// 32-bit write to R does not zero bits 32..63 after BFI populated them.
+				if pending[i].dst.kind == irLocHi32 && pending[j].dst.kind == irLocReg && pending[i].dst.reg == pending[j].dst.reg {
 					clobbers = true
 					break
 				}
@@ -957,6 +970,8 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool) {
 			} else if oldDst.kind == irLocReg && pending[j].src.kind == irLocHi32 && pending[j].src.reg == oldDst.reg {
 				pending[j].src.reg = tmpReg
 			} else if (oldDst.kind == irLocReg || oldDst.kind == irLocLo32) && pending[j].src.kind == irLocRemat && pending[j].src.reg == oldDst.reg {
+				pending[j].src.reg = tmpReg
+			} else if oldDst.kind == irLocReg && pending[j].src.kind == irLocHi32 && pending[j].src.reg == oldDst.reg {
 				pending[j].src.reg = tmpReg
 			}
 		}
@@ -1326,7 +1341,8 @@ func (e *irEmitter) computeUsesAndFusions() {
 						}
 					}
 					// Fuse single-use irI32And(x, 1<<k) into fused irI32Eqz branch -> single TBZ/TBNZ.
-					if e.fused[b.termCond] && cnd.op == irI32Eqz && len(e.ir.nodes) < 1200 &&
+					// Keep conservative node cap (<800) so 14-bit ±32KB TBZ/TBNZ never overflows into errRailIRFallback.
+					if e.fused[b.termCond] && cnd.op == irI32Eqz && len(e.ir.nodes) < 800 &&
 						cnd.arg0 != railIRNoVal && int(cnd.arg0) < n && !e.fused[cnd.arg0] && e.useCount[cnd.arg0] == 1 {
 						andN := &e.ir.nodes[cnd.arg0]
 						if !andN.dead && andN.op == irI32And && andN.block == bid &&
@@ -1340,7 +1356,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 								srcID, mask = andN.arg1, uint32(e.ir.nodes[andN.arg0].imm64)
 							}
 							if mask != 0 && (mask&(mask-1)) == 0 {
-								// Verify srcID is not clobbered between andN and block end.
+								// Verify srcID is in a dedicated GP physReg and not clobbered between andN and block end.
 								andIdx := -1
 								for idx := len(b.nodes) - 1; idx >= 0; idx-- {
 									if b.nodes[idx] == cnd.arg0 {
@@ -1350,8 +1366,8 @@ func (e *irEmitter) computeUsesAndFusions() {
 								}
 								if andIdx >= 0 {
 									srcN := &e.ir.nodes[srcID]
-									okSrc := true
-									for idx := andIdx + 1; idx < len(b.nodes); idx++ {
+									okSrc := srcN.physReg != regNone && !srcN.remat && !irIsFPBank(srcN.typ)
+									for idx := andIdx + 1; okSrc && idx < len(b.nodes); idx++ {
 										mid := b.nodes[idx]
 										mn := &e.ir.nodes[mid]
 										if mn.dead || (mn.op.isConst() && mn.remat) || mn.op == irParam || mn.op == irPhi || mn.op == irNop || e.fused[mid] {
@@ -1361,15 +1377,9 @@ func (e *irEmitter) computeUsesAndFusions() {
 											okSrc = false
 											break
 										}
-										if mn.op.hasResult() {
-											if srcN.physReg != regNone && mn.physReg == srcN.physReg && !irIsFPBank(mn.typ) {
-												okSrc = false
-												break
-											}
-											if srcN.physReg == regNone && srcN.homeSlot >= 0 && mn.homeSlot == srcN.homeSlot && !irIsFPBank(mn.typ) {
-												okSrc = false
-												break
-											}
+										if mn.op.hasResult() && mn.physReg == srcN.physReg && !irIsFPBank(mn.typ) {
+											okSrc = false
+											break
 										}
 									}
 									if okSrc {
@@ -1699,7 +1709,9 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 	}
 	pn := &e.ir.nodes[shID]
 	if pn.op == irI32Mul || pn.op == irI64Mul {
-		scratch := [3]Reg{X1, X16, X17}
+		// Load X1 and X17 before X16 so large-delta remat materialization into X17
+		// (which uses X16 as scratch) can never clobber an already-loaded operand.
+		scratch := [3]Reg{X1, X17, X16}
 		si := 0
 		loadSafe := func(v uint16) Reg {
 			if e.ir.nodes[v].physReg != regNone {
@@ -1763,10 +1775,7 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 		} else {
 			xID = pn.arg1
 		}
-		rOther := e.loadGP(otherID, X16)
-		if rOther == X16 {
-			e.clobberX16()
-		}
+		rOther := e.loadGP(otherID, X1)
 		rNotSrc := e.loadGP(xID, X17)
 		d := e.destGP(nd, X16)
 		if d == X16 {
@@ -1870,10 +1879,8 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 		}
 	}
 	// Shifted-register ALU: d = other op (shiftBase SHIFT #k)
-	rOther := e.loadGP(otherID, X16)
-	if rOther == X16 {
-		e.clobberX16()
-	}
+	// Load rOther into X1 so large-delta remat into X17 (which may scratch X16) cannot clobber rOther.
+	rOther := e.loadGP(otherID, X1)
 	rShiftBase := e.loadGP(pn.arg0, X17)
 	kind, amt := irShiftKindAndAmt(pn, e.ir.nodes[pn.arg1].imm64, is64)
 	d := e.destGP(nd, X16)
@@ -7078,6 +7085,12 @@ func (e *irEmitter) tryEmitLoadPairLookahead(b *irBlock, ni int, nid uint16) boo
 					interGP = interGP.add(br)
 				}
 			}
+		} else if ah := e.ir.altHomeOf(id); ah.kind != irAltNone {
+			if ah.kind == irAltHi32 {
+				interGP = interGP.add(ah.reg)
+			} else {
+				interFP = interFP.add(ah.reg)
+			}
 		}
 	}
 	seenLive := 0
@@ -7827,7 +7840,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		hasFallMoves := len(fGP)+len(fFP) > 0
 
 		// Helper for single-instruction TBZ/TBNZ (14-bit displacement, ±32KB).
-		canB14 := len(e.ir.nodes) < 1800
+		canB14 := len(e.ir.nodes) < 800
 		tryEmitBitTestBranch := func(cnd *irNode, invert bool) (at int, ok bool) {
 			if !canB14 {
 				return 0, false

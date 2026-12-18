@@ -8,7 +8,11 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Added
 
-- Add Actually Portable Executable (APE) standalone compilation (`wago compile --ape` / `--target ape|gape`, `--ape-os`, `--ape-arch`, `--ape-targets`, `--ape-compress`) backed by `gape` (with interactive install prompt when missing), and distribute a universal `wago-installer.com` APE installer across canary artifacts, releases, and `install.sh` / `install.ps1`.
+- Add cross-platform, multi-target, and Actually Portable Executable (APE) standalone compilation (`wago compile` unified `--os`, `--arch`, `--target`, `--ape`, and `--compress` flags with common OS/arch aliases, multi-target folder output, and `gape`-backed APE packing with an interactive install prompt when missing), and distribute a universal `wago-installer.com` APE installer across canary artifacts, releases, and `install.sh` / `install.ps1`.
+
+### Fixed
+
+- Authenticate GitHub API release/update requests (`WAGO_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`), report actionable 403 rate-limit diagnostics, and honor `--channel` / the active channel (`canary` / `beta`) in `wago update manager`.
 
 ## [v0.1.0-beta.18] - 2026-12-16
 

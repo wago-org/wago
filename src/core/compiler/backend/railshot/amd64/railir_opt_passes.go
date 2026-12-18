@@ -17,6 +17,22 @@ func (f *irFunc) threadConstBranchEdges() bool {
 	if len(f.blocks) < 3 {
 		return false
 	}
+	// Cheap fast-exit: skip scanning all nodes if no candidate block exists.
+	hasCand := false
+	for _, mID := range f.rpo {
+		m := &f.blocks[mID]
+		if !m.isLoopHdr && m.term == irTermBranch && m.termCond != railIRNoVal &&
+			m.succ0 != railIRNoBlock && m.succ1 != railIRNoBlock && m.succ0 != m.succ1 && len(m.phis) > 0 {
+			cn := &f.nodes[m.termCond]
+			if !cn.dead && cn.op == irPhi && cn.block == mID && cn.typ == mtI32 {
+				hasCand = true
+				break
+			}
+		}
+	}
+	if !hasCand {
+		return false
+	}
 	mark := f.tmpArena.Mark()
 	defer f.tmpArena.Rewind(mark)
 	nNodes := len(f.nodes)
@@ -43,17 +59,14 @@ func (f *irFunc) threadConstBranchEdges() bool {
 				continue
 			}
 			args, n, extra := f.nodeArgs(nd)
-			if extra != nil {
-				for _, v := range extra {
-					addUse(v)
-				}
-			} else {
-				for i := 0; i < n; i++ {
-					addUse(args[i])
-				}
+			for i := 0; i < n; i++ {
+				addUse(args[i])
+			}
+			for _, v := range extra {
+				addUse(v)
 			}
 		}
-		if b.term != irTermBranch && b.termCond != railIRNoVal {
+		if b.termCond != railIRNoVal {
 			addUse(b.termCond)
 		}
 	}
@@ -77,7 +90,7 @@ func (f *irFunc) threadConstBranchEdges() bool {
 			continue
 		}
 		condNd := &f.nodes[m.termCond]
-		if condNd.dead || condNd.op != irPhi || condNd.block != mID || condNd.typ != mtI32 || otherUses[m.termCond] != 0 {
+		if condNd.dead || condNd.op != irPhi || condNd.block != mID || condNd.typ != mtI32 || otherUses[m.termCond] != 1 {
 			continue
 		}
 		livePhis := 0
@@ -226,7 +239,7 @@ func (f *irFunc) mergeSinglePredBlocks() bool {
 				break
 			}
 			b := &f.blocks[bID]
-			if b.isLoopHdr || len(b.preds) != 1 || b.preds[0] != aID || hasLivePhi(b) {
+			if b.isLoopHdr || b.loopDepth != a.loopDepth || len(b.preds) != 1 || b.preds[0] != aID || hasLivePhi(b) {
 				break
 			}
 			dup := false
@@ -348,7 +361,10 @@ func (f *irFunc) foldSafeLoadOffsets() {
 	var maxOff map[uint16]uint64
 	isBarrier := func(op irOp) bool {
 		switch op {
-		case irStore, irCall, irCallIndirect, irGlobalSet, irMemCopy, irMemFill, irMemGrow, irUnreachable:
+		case irStore, irCall, irCallIndirect, irGlobalSet, irMemCopy, irMemFill, irMemGrow, irUnreachable,
+			irI32DivS, irI32DivU, irI32RemS, irI32RemU, irI64DivS, irI64DivU, irI64RemS, irI64RemU,
+			irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+			irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U:
 			return true
 		}
 		return false
@@ -455,18 +471,15 @@ func (f *irFunc) sinkColdExitPureNodes() bool {
 	nonConstArgs := func(nd *irNode) int {
 		cnt := 0
 		args, n, extra := f.nodeArgs(nd)
-		if extra != nil {
-			for _, v := range extra {
-				if v != railIRNoVal && int(v) < nNodes && !f.nodes[v].op.isConst() {
-					cnt++
-				}
+		for i := 0; i < n; i++ {
+			v := args[i]
+			if v != railIRNoVal && int(v) < nNodes && !f.nodes[v].op.isConst() {
+				cnt++
 			}
-		} else {
-			for i := 0; i < n; i++ {
-				v := args[i]
-				if v != railIRNoVal && int(v) < nNodes && !f.nodes[v].op.isConst() {
-					cnt++
-				}
+		}
+		for _, v := range extra {
+			if v != railIRNoVal && int(v) < nNodes && !f.nodes[v].op.isConst() {
+				cnt++
 			}
 		}
 		return cnt
@@ -534,14 +547,11 @@ func (f *irFunc) sinkColdExitPureNodes() bool {
 					continue
 				}
 				args, n, extra := f.nodeArgs(nd)
-				if extra != nil {
-					for _, v := range extra {
-						markUse(v, bid)
-					}
-				} else {
-					for i := 0; i < n; i++ {
-						markUse(args[i], bid)
-					}
+				for i := 0; i < n; i++ {
+					markUse(args[i], bid)
+				}
+				for _, v := range extra {
+					markUse(v, bid)
 				}
 			}
 		}
@@ -852,14 +862,11 @@ func (f *irFunc) peepholeDeMorgan() {
 				continue
 			}
 			args, n, extra := f.nodeArgs(nd)
-			if extra != nil {
-				for _, v := range extra {
-					inc(v)
-				}
-			} else {
-				for i := 0; i < n; i++ {
-					inc(args[i])
-				}
+			for i := 0; i < n; i++ {
+				inc(args[i])
+			}
+			for _, v := range extra {
+				inc(v)
 			}
 		}
 	}

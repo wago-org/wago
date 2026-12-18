@@ -5137,8 +5137,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 	}
 	f.assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP, hasSSE41, hasBMI2)
-	// Record exact live GP/FP register masks for each 1-block loop header while
-	// f.intervals is still live in tmpArena (used by tryEmitSIMDArrayPreLoop).
+	// Record exact live GP/FP register masks for candidate 1-block self-loop headers
+	// while f.intervals is still live in tmpArena (used by tryEmitSIMDArrayPreLoop).
 	f.computeLoopLiveMasks()
 	return nil
 }
@@ -5147,12 +5147,24 @@ func (f *irFunc) computeLoopLiveMasks() {
 	if !f.hasAnyLoop {
 		return
 	}
+	var maxIvVal uint16
+	maxIvComputed := false
 	for bi := range f.blocks {
 		b := &f.blocks[bi]
 		b.loopLiveGP = 0
 		b.loopLiveFP = 0
-		if !b.isLoopHdr {
+		if !b.isLoopHdr || len(b.preds) != 2 || b.term != irTermBranch ||
+			(b.succ0 == uint16(bi)) == (b.succ1 == uint16(bi)) ||
+			len(b.nodes) < 6 || len(b.nodes) > 128 {
 			continue
+		}
+		if !maxIvComputed {
+			for idx := range f.intervals {
+				if f.intervals[idx].val > maxIvVal {
+					maxIvVal = f.intervals[idx].val
+				}
+			}
+			maxIvComputed = true
 		}
 		var lgp, lfp regMask
 		markNode := func(nid uint16) {
@@ -5170,12 +5182,11 @@ func (f *irFunc) computeLoopLiveMasks() {
 					lgp = lgp.add(nd.physReg)
 				}
 			}
-			if int(nid) < len(f.altHomes) {
-				ah := f.altHomes[nid]
-				if ah.kind == irAltHi32 {
-					lgp = lgp.add(ah.reg)
-				} else if ah.kind != irAltNone {
-					lfp = lfp.add(ah.reg)
+			if int(nid) < len(f.altHomes) && f.altHomes[nid].kind != irAltNone {
+				if f.altHomes[nid].kind == irAltHi32 {
+					lgp = lgp.add(f.altHomes[nid].reg)
+				} else {
+					lfp = lfp.add(f.altHomes[nid].reg)
 				}
 			}
 		}
@@ -5190,7 +5201,7 @@ func (f *irFunc) computeLoopLiveMasks() {
 			if nd.dead || nd.op.isConst() {
 				continue
 			}
-			if nd.block == uint16(bi) || nd.pos == 0 {
+			if nd.block == uint16(bi) || nd.pos == 0 || nd.op == irPhi || uint16(i) > maxIvVal {
 				markNode(uint16(i))
 			}
 		}

@@ -509,8 +509,12 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 		for i := range pending {
 			clobbers := false
 			for j := range pending {
-				if i != j && (pending[i].dst.equal(pending[j].src) ||
-					(pending[i].dst.kind == irLocReg && pending[j].src.kind == irLocAltFP && pending[j].src.alt.kind == irAltHi32 && pending[i].dst.reg == pending[j].src.alt.reg)) {
+				if i == j {
+					continue
+				}
+				if pending[i].dst.equal(pending[j].src) ||
+					(pending[i].dst.kind == irLocReg && pending[j].src.kind == irLocAltFP && pending[j].src.alt.kind == irAltHi32 && pending[i].dst.reg == pending[j].src.alt.reg) ||
+					(pending[i].dst.kind == irLocAltFP && pending[i].dst.alt.kind == irAltHi32 && pending[j].dst.kind == irLocReg && pending[i].dst.alt.reg == pending[j].dst.reg) {
 					clobbers = true
 					break
 				}
@@ -1393,8 +1397,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 						a.MovRegReg32(d, r0)
 					}
 				}
-			} else if hasBMI2 && (digit == 0 || digit == 1) {
-				// BMI2 RORX is 3-operand, 1 uop, non-flag-clobbering.
+			} else if hasBMI2 && d != r0 && (digit == 0 || digit == 1) {
+				// BMI2 RORX is 3-operand, 1 uop, non-flag-clobbering; when d == r0,
+				// legacy 3-byte ROL/ROR saves 3 bytes and avoids Op Cache pressure.
 				rotRight := amt
 				if digit == 0 { // ROTL by amt == ROTR by (width - amt)
 					rotRight = byte((mask + 1) - uint64(amt))
@@ -3431,6 +3436,72 @@ func tryCompileRailIR(
 	ir.computeRPO()
 	if sc != nil && len(sc.privateGlobalOwner) > 0 {
 		ir.promotePrivateGlobals(funcIdx, sc.privateGlobalOwner, modGlobals)
+	}
+	// Defer compact FP loop kernels (<= 2048B, no br_table, containing any simple
+	// call-free FP inner loop) to Level 1's 256-bit AVX2 float_dot/vector_map/pure_lane
+	// auto-vectorizers. Never defer pure integer loops.
+	if !forceAll && ir.hasAnyLoop && len(body) <= 2048 {
+		hasBrTab := false
+		for _, bid := range ir.rpo {
+			if ir.blocks[bid].term == irTermBrTable {
+				hasBrTab = true
+				break
+			}
+		}
+		if !hasBrTab {
+			if cap(ir.raRPOIdx) < len(ir.blocks) {
+				ir.raRPOIdx = make([]int, len(ir.blocks))
+			} else {
+				ir.raRPOIdx = ir.raRPOIdx[:len(ir.blocks)]
+			}
+			rpoIdx := ir.raRPOIdx
+			for i := range rpoIdx {
+				rpoIdx[i] = -1
+			}
+			for i, bid := range ir.rpo {
+				rpoIdx[bid] = i
+			}
+			for ri, bid := range ir.rpo {
+				hdr := &ir.blocks[bid]
+				if !hdr.isLoopHdr {
+					continue
+				}
+				endRPO := ri
+				for _, p := range hdr.preds {
+					if rpoIdx[p] > endRPO {
+						endRPO = rpoIdx[p]
+					}
+				}
+				if hdr.loopEndBlk != railIRNoBlock && rpoIdx[hdr.loopEndBlk] > endRPO {
+					endRPO = rpoIdx[hdr.loopEndBlk]
+				}
+				loopBlks, loopFPOps := 0, 0
+				hasNested, loopHasCall := false, false
+				for j := ri; j <= endRPO; j++ {
+					b := &ir.blocks[ir.rpo[j]]
+					if b.loopDepth < hdr.loopDepth {
+						continue
+					}
+					if j > ri && b.isLoopHdr {
+						hasNested = true
+						break
+					}
+					loopBlks++
+					for _, nid := range b.nodes {
+						op := ir.nodes[nid].op
+						if op == irCall || op == irCallIndirect {
+							loopHasCall = true
+						}
+						if op >= irF32Abs && op <= irF64Copysign {
+							loopFPOps++
+						}
+					}
+				}
+				if !hasNested && !loopHasCall && loopFPOps >= 2 && loopBlks <= 8 {
+					return nil, nil, 0, errRailIRFallback
+				}
+			}
+		}
 	}
 
 	ir.peepholeUmulh()

@@ -88,10 +88,8 @@ func parseAltHomeConfig(v string) altHomeConfig {
 			enableTierB2: true,
 			enableTierC:  true,
 		}
-	default: // "" -> Tier A (hi32 zero-host-overhead LSR/BFI) only: avoids Apple Silicon FP<->GP latency regressions
-		return altHomeConfig{
-			enableTierA: true,
-		}
+	default: // "" -> opt-in via WAGO_ARM64_ALT_HOME; Apple Silicon L1D stack spills avoid BFI false ALU dependencies & compile-time heap overhead
+		return altHomeConfig{}
 	}
 }
 
@@ -442,11 +440,15 @@ func (f *irFunc) assignAltSpillHomes(
 		return
 	}
 
+	// Fast path: skip acyclic functions under default loop-only Tier A policy.
+	if !f.hasAnyLoop && !cfg.enableTierB1 && !cfg.enableTierB2 && !altHomeAuditEnabled {
+		return
+	}
 	// Check which candidate classes exist so we skip unused occupancy maps!
 	hasI32Cand := false
 	hasColdFPCand := false
 	for i := range cands {
-		if cands[i].isI32 && (cfg.enableTierA || cfg.enableTierC) {
+		if cands[i].isI32 && cands[i].inLoop && (cfg.enableTierA || cfg.enableTierC) {
 			hasI32Cand = true
 		}
 		if !cands[i].inLoop && (cfg.enableTierB1 || cfg.enableTierB2) {
@@ -481,17 +483,30 @@ func (f *irFunc) assignAltSpillHomes(
 	if hasI32Cand {
 		// Detect any mtI32 node consumed directly as a 64-bit operand (e.g. after
 		// elimRedundantZeroExt removes irI64ExtendI32U): its host register's upper
-		// 32 bits must remain zero throughout its live range!
-		markNeeds64 := func(u uint16) {
-			if u == railIRNoVal || int(u) >= nNodes {
+		// 32 bits must remain zero throughout its live range! Propagate through
+		// spilled irPhis too since storeGPToMoveDst stores all 64 bits to the slot.
+		needs64Seen := irArenaMake[bool](f.tmpArena, nNodes)
+		var markNeeds64 func(u uint16)
+		markNeeds64 = func(u uint16) {
+			if u == railIRNoVal || int(u) >= nNodes || needs64Seen[u] {
 				return
 			}
+			needs64Seen[u] = true
 			un := &f.nodes[u]
-			if un.dead || un.remat || un.physReg == regNone || un.physReg >= 32 || irIsFPBank(un.typ) {
+			if un.dead || un.remat || irIsFPBank(un.typ) {
 				return
 			}
-			if un.typ == mtI32 {
-				gpNonI32Busy[un.physReg] = append(gpNonI32Busy[un.physReg], irPosRange{nodeStart[u], nodeEnd[u]})
+			if un.physReg != regNone && un.physReg < 32 {
+				if un.typ == mtI32 {
+					gpNonI32Busy[un.physReg] = append(gpNonI32Busy[un.physReg], irPosRange{nodeStart[u], nodeEnd[u]})
+				}
+				return
+			}
+			if un.op == irPhi {
+				p := &f.phis[un.arg0]
+				for k := uint16(0); k < p.inCount; k++ {
+					markNeeds64(f.phiInputs[p.inStart+uint32(k)].val)
+				}
 			}
 		}
 		for _, bid := range f.rpo {
@@ -518,7 +533,7 @@ func (f *irFunc) assignAltSpillHomes(
 					irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU,
 					irI64Extend8S, irI64Extend16S, irI64Extend32S,
 					irF32ConvertI64S, irF32ConvertI64U, irF64ConvertI64S, irF64ConvertI64U, irF64ReinterpretI64,
-					irCall, irCallIndirect, irV128Unary, irV128Binary, irV128Ternary:
+					irCall, irCallIndirect, irV128Unary, irV128Binary, irV128Ternary, irGCV6ArrayAlloc:
 					f.forEachNodeArg(nd, markNeeds64)
 				case irCopy, irSelect, irGlobalSet:
 					if nd.typ == mtI64 || nd.op == irGlobalSet {
@@ -595,12 +610,13 @@ func (f *irFunc) assignAltSpillHomes(
 			gpWrites[r] = append(gpWrites[r], gpWriteSite{pos: nd.pos, weight: w, inLoop: d > 0, blk: nd.block})
 		}
 	}
-	// Mark call-clobbered GP registers as written at call sites unless saved.
+	// Mark all call-clobbered GP registers as written at call sites (including saved
+	// caller-saved regs, because emitCallerRestore writes all 64 bits after commitGP).
 	for ci := range f.callSites {
 		cs := &f.callSites[ci]
 		for m := cs.clobGP; m != 0; m &= m - 1 {
 			r := Reg(bits.TrailingZeros64(uint64(m)))
-			if r < 32 && !cs.saveGP.has(r) {
+			if r < 32 {
 				gpWrites[r] = append(gpWrites[r], gpWriteSite{pos: cs.pos, weight: 1000, inLoop: true})
 			}
 		}
@@ -652,7 +668,7 @@ func (f *irFunc) assignAltSpillHomes(
 	}
 
 	promotedAny := false
-	const csFPSaveThreshold = 2 // require >=2 weighted accesses to pay stp/ldp d in prologue
+	const csFPSaveThreshold = 20 // only activate a fresh callee-saved GP/FP reg for genuinely hot loop spills
 
 	for i := range cands {
 		c := &cands[i]
@@ -669,7 +685,7 @@ func (f *irFunc) assignAltSpillHomes(
 		}
 
 		// --- Tier A: hi32 of a read-only i32 GP host (zero host overhead) ---
-		if cfg.enableTierA && c.isI32 {
+		if cfg.enableTierA && c.isI32 && c.inLoop {
 			bestHost := regNone
 			for hi := 0; hi < nGPHost; hi++ {
 				r := gpHostPool[hi]
