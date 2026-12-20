@@ -230,9 +230,17 @@ func (f *fn) materializeF(e *elem) Reg {
 		f.occupyF(e, x)
 		return x
 	case stLocalReg:
-		// Borrowed pinned float local: copy into an owned XMM so the caller may
-		// clobber it without corrupting the local.
-		x := f.allocFReg(0)
+		// Borrowed pinned float local: if a sibling materialization relinquished
+		// this local to its frame slot after it was popped off f.s, reload from
+		// its home slot instead of reading the reused register.
+		idx := e.st.index()
+		if f.locals[idx].state == lsMem {
+			x := f.allocFReg(0)
+			f.loadFrameFloat(x, f.localAddr(idx), e.st.typ == mtF64)
+			f.occupyF(e, x)
+			return x
+		}
+		x := f.allocFReg(maskOf(e.st.reg))
 		before := f.a.Len()
 		f.a.FMov(x, e.st.reg, e.st.typ == mtF64)
 		if profileEnabled {
@@ -257,7 +265,7 @@ func (f *fn) materializeF(e *elem) Reg {
 // This avoids the movsd-to-scratch that materializeF emits for a pinned local when
 // the value is only being read — the dominant per-op float overhead.
 func (f *fn) operandRegF(e *elem) (reg Reg, owned bool) {
-	if e.isValue() && e.st.kind == stLocalReg {
+	if e.isValue() && e.st.kind == stLocalReg && f.locals[e.st.index()].state != lsMem {
 		return e.st.reg, false
 	}
 	if e.isValue() && e.st.kind == stConst && e.st.typ.isFloat() && !f.makesCalls {

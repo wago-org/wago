@@ -139,8 +139,12 @@ func sigHasMixedWideResults(ft *wasm.CompType) bool {
 	return gp > 0 && fp > 0 && gp <= 2 && fp <= 2
 }
 
+func (f *fn) funcUsesTailRegisterABI(ft *wasm.CompType) bool {
+	return stagedTailRegisterABI(ft, f.stagedTailDescriptors) || (f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft))
+}
+
 func (f *fn) tailCallerUsesRegisterABI() bool {
-	return f.opt(optRegABI) && stagedTailRegisterABI(f.ft, f.stagedTailDescriptors)
+	return f.opt(optRegABI) && f.funcUsesTailRegisterABI(f.ft)
 }
 
 func tailResultABICompatible(a, b []wasm.ValType) bool {
@@ -244,8 +248,8 @@ func (f *fn) returnCallIndex(idx uint32) error {
 	}
 	f.stats.call("tail-direct")
 	target := int(idx) - imported
-	callerRegisterABI := stagedTailRegisterABI(f.ft, f.stagedTailDescriptors)
-	targetRegisterABI := stagedTailRegisterABI(ft, f.stagedTailDescriptors)
+	callerRegisterABI := f.funcUsesTailRegisterABI(f.ft)
+	targetRegisterABI := f.funcUsesTailRegisterABI(ft)
 	if f.opt(optRegABI) && targetRegisterABI {
 		jump := func() {
 			site := f.a.Branch()
@@ -395,13 +399,16 @@ func (f *fn) emitTailWrapperToRegisterJump(ft *wasm.CompType, emitJump func()) {
 	f.ld64(X12, SP, frResultsOff)
 	f.emitTailFrameRelease()
 	f.a.SubSP64(32)
-	f.st64(SP, 0, LR)
 	f.st64(SP, 8, X12)
+	f.st64(SP, 24, LR)
 	trampolineADR := f.a.Adr(LR)
 	f.recordPCRelative(trampolineADR)
 	emitJump()
 
 	trampoline := f.a.Len()
+	if f.gcFrameRoots != nil {
+		f.gcFrameRoots.RecordSyntheticFrameCallsite(uint32(trampoline), 16)
+	}
 	f.a.PatchAdr(trampolineADR, trampoline)
 	f.ld64(X3, SP, 8)
 	if len(ft.Results) > 0 {
@@ -418,7 +425,7 @@ func (f *fn) emitTailWrapperToRegisterJump(ft *wasm.CompType, emitJump func()) {
 	// trampoline returns in place of the wrapper-ABI caller's epilogue, whose
 	// callers expect coherent cells.
 	f.storeModuleGlobals(X16)
-	f.ld64(LR, SP, 0)
+	f.ld64(LR, SP, 24)
 	f.a.AddSP64(32)
 	f.a.Ret()
 }
@@ -483,24 +490,27 @@ func (f *fn) emitTailWrapperJump(ft *wasm.CompType, emitJump func()) {
 
 	f.patchBranch19(nested, f.a.Len())
 	f.a.SubSP64(32)
-	f.st64(SP, 0, LR)
-	f.a.LeaSP(X3, 16)
+	f.st64(SP, 24, LR)
+	f.a.LeaSP(X3, 0)
 	trampolineADR := f.a.Adr(LR)
 	f.recordPCRelative(trampolineADR)
 	emitJump()
 
 	trampoline := f.a.Len()
+	if f.gcFrameRoots != nil {
+		f.gcFrameRoots.RecordSyntheticFrameCallsite(uint32(trampoline), 16)
+	}
 	f.a.PatchAdr(trampolineADR, trampoline)
-	f.ld64(LR, SP, 0)
+	f.ld64(LR, SP, 24)
 	if len(ft.Results) > 0 {
 		if isFloatValType(ft.Results[0]) {
-			f.fld(0, SP, 16, wasm.EqualValType(ft.Results[0], wasm.F64))
+			f.fld(0, SP, 0, wasm.EqualValType(ft.Results[0], wasm.F64))
 		} else {
-			f.ld64(X0, SP, 16)
+			f.ld64(X0, SP, 0)
 		}
 	}
 	if len(ft.Results) > 1 {
-		f.ld64(X1, SP, 24)
+		f.ld64(X1, SP, 8)
 	}
 	f.a.AddSP64(32)
 	f.a.Ret()
@@ -594,42 +604,45 @@ func (f *fn) emitTailDynamicImportJump(ft *wasm.CompType, b ImportBinding) error
 	transfer()
 
 	f.patchBranch19(nested, f.a.Len())
-	// [LR, caller linMem, caller context, pad, result0, result1, pad, pad, callee-saved...].
+	// [caller linMem, caller context, result0, result1, callee-saved..., pad, LR].
 	csBytes := f.calleeSavedFullBytes()
 	f.a.SubSP64(uint32(64 + csBytes))
-	f.st64(SP, 0, LR)
-	f.st64(SP, 8, linMemReg)
-	f.st64(SP, 16, X12)
+	f.st64(SP, 0, linMemReg)
+	f.st64(SP, 8, X12)
 	if csBytes != 0 {
-		f.emitCalleeSaveMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 64)
+		f.emitCalleeSaveMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 32)
 	}
-	f.a.LeaSP(X3, 32)
+	f.st64(SP, int32(56+csBytes), LR)
+	f.a.LeaSP(X3, 16)
 	trampolineADR := f.a.Adr(LR)
 	f.recordPCRelative(trampolineADR)
 	transfer()
 
 	trampoline := f.a.Len()
+	if f.gcFrameRoots != nil {
+		f.gcFrameRoots.RecordSyntheticFrameCallsite(uint32(trampoline), uint32(48+csBytes))
+	}
 	f.a.PatchAdr(trampolineADR, trampoline)
-	f.ld64(LR, SP, 0)
-	f.ld64(X10, SP, 8)
-	f.ld64(X11, SP, 16)
+	f.ld64(LR, SP, int32(56+csBytes))
+	f.ld64(X10, SP, 0)
+	f.ld64(X11, SP, 8)
 	f.copyInstanceContext(X10, X11)
 	f.a.MovReg64(linMemReg, X10)
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()
 	f.derivePinnedGlobals()
 	if csBytes != 0 {
-		f.emitCalleeRestoreMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 64)
+		f.emitCalleeRestoreMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 32)
 	}
 	if len(ft.Results) > 0 {
 		if isFloatValType(ft.Results[0]) {
-			f.fld(0, SP, 32, wasm.EqualValType(ft.Results[0], wasm.F64))
+			f.fld(0, SP, 16, wasm.EqualValType(ft.Results[0], wasm.F64))
 		} else {
-			f.ld64(X0, SP, 32)
+			f.ld64(X0, SP, 16)
 		}
 	}
 	if len(ft.Results) > 1 {
-		f.ld64(X1, SP, 40)
+		f.ld64(X1, SP, 24)
 	}
 	f.a.AddSP64(uint32(64 + csBytes))
 	f.a.Ret()
@@ -672,8 +685,8 @@ func (f *fn) returnCallRefType(typeIdx uint32, checkSig bool) error {
 	if !tailResultABICompatible(f.ft.Results, ft.Results) {
 		return fmt.Errorf("return_call_ref: type %d result shape differs from caller", typeIdx)
 	}
-	callerRegABI := stagedTailRegisterABI(f.ft, f.stagedTailDescriptors)
-	targetRegABI := stagedTailRegisterABI(ft, f.stagedTailDescriptors)
+	callerRegABI := f.funcUsesTailRegisterABI(f.ft)
+	targetRegABI := f.funcUsesTailRegisterABI(ft)
 	canon, ok := f.m.StructuralTypeKeyChecked(typeIdx)
 	if !ok {
 		return fmt.Errorf("return_call_ref: type %d exceeds bounded native identity", typeIdx)
@@ -750,17 +763,35 @@ func (f *fn) returnCallRefType(typeIdx uint32, checkSig bool) error {
 	f.pinned = f.pinned.add(code).add(home).add(targetContext)
 	f.flush()
 	savedLocals := append([]localDef(nil), f.locals...)
-	kind := f.descriptorEntryKind(home, maskOf(code, home, targetContext))
-	f.stripDescriptorHomeTags(home)
+	// Move (code, home, targetContext) into (X17, X10, X11) without clobbering
+	// aliases before extracting kind directly into X13 and stripping home tags.
+	// X17 is outside gpAlloc so moving code first cannot clobber home or
+	// targetContext.
 	f.a.MovReg64(X17, code)
-	f.a.MovReg64(X10, home)
-	f.a.MovReg64(X11, targetContext)
-	f.a.MovReg64(X13, kind)
+	switch {
+	case home == X11 && targetContext == X10:
+		f.a.MovReg64(X16, home)
+		f.a.MovReg64(X11, targetContext)
+		f.a.MovReg64(X10, X16)
+	case targetContext == X10:
+		f.a.MovReg64(X11, targetContext)
+		if home != X10 {
+			f.a.MovReg64(X10, home)
+		}
+	default:
+		if home != X10 {
+			f.a.MovReg64(X10, home)
+		}
+		if targetContext != X11 {
+			f.a.MovReg64(X11, targetContext)
+		}
+	}
+	f.a.LsrImm(X13, X10, abi.FuncRefEntryTagShift, false)
+	f.stripDescriptorHomeTags(X10)
 	f.pinned = f.pinned.remove(code).remove(home).remove(targetContext)
 	f.release(code)
 	f.release(home)
 	f.release(targetContext)
-	f.release(kind)
 
 	if f.opt(optRegABI) && targetRegABI {
 		f.cmpImm(X13, uint32(abi.FuncRefInternalTagValue), true)
@@ -860,28 +891,31 @@ func (f *fn) emitTailDescriptorWrapperJump(ft *wasm.CompType) {
 		f.patchBranch19(foreign, f.a.Len())
 		csBytes := f.calleeSavedFullBytes()
 		f.a.SubSP64(uint32(32 + csBytes))
-		f.st64(SP, 0, LR)
-		f.st64(SP, 8, linMemReg)
-		f.st64(SP, 16, X12)
+		f.st64(SP, 0, linMemReg)
+		f.st64(SP, 8, X12)
 		if csBytes != 0 {
-			f.emitCalleeSaveMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 32)
+			f.emitCalleeSaveMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 16)
 		}
+		f.st64(SP, int32(24+csBytes), LR)
 		trampolineADR := f.a.Adr(LR)
 		f.recordPCRelative(trampolineADR)
 		transfer()
 
 		trampoline := f.a.Len()
+		if f.gcFrameRoots != nil {
+			f.gcFrameRoots.RecordSyntheticFrameCallsite(uint32(trampoline), uint32(16+csBytes))
+		}
 		f.a.PatchAdr(trampolineADR, trampoline)
-		f.ld64(LR, SP, 0)
-		f.ld64(X10, SP, 8)
-		f.ld64(X11, SP, 16)
+		f.ld64(LR, SP, int32(24+csBytes))
+		f.ld64(X10, SP, 0)
+		f.ld64(X11, SP, 8)
 		f.copyInstanceContext(X10, X11)
 		f.a.MovReg64(linMemReg, X10)
 		f.refreshCachedMemoryBoundAfterExternalCall()
 		f.deriveModuleGlobals()
 		f.derivePinnedGlobals()
 		if csBytes != 0 {
-			f.emitCalleeRestoreMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 32)
+			f.emitCalleeRestoreMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 16)
 		}
 		f.a.AddSP64(uint32(32 + csBytes))
 		f.a.Ret()
@@ -903,39 +937,42 @@ func (f *fn) emitTailDescriptorWrapperJump(ft *wasm.CompType) {
 	f.patchBranch19(nested, f.a.Len())
 	csBytes := f.calleeSavedFullBytes()
 	f.a.SubSP64(uint32(64 + csBytes))
-	f.st64(SP, 0, LR)
-	f.st64(SP, 8, linMemReg)
-	f.st64(SP, 16, X12)
+	f.st64(SP, 0, linMemReg)
+	f.st64(SP, 8, X12)
 	if csBytes != 0 {
-		f.emitCalleeSaveMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 64)
+		f.emitCalleeSaveMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 32)
 	}
-	f.a.LeaSP(X3, 32)
+	f.st64(SP, int32(56+csBytes), LR)
+	f.a.LeaSP(X3, 16)
 	trampolineADR := f.a.Adr(LR)
 	f.recordPCRelative(trampolineADR)
 	transfer()
 
 	trampoline := f.a.Len()
+	if f.gcFrameRoots != nil {
+		f.gcFrameRoots.RecordSyntheticFrameCallsite(uint32(trampoline), uint32(48+csBytes))
+	}
 	f.a.PatchAdr(trampolineADR, trampoline)
-	f.ld64(LR, SP, 0)
-	f.ld64(X10, SP, 8)
-	f.ld64(X11, SP, 16)
+	f.ld64(LR, SP, int32(56+csBytes))
+	f.ld64(X10, SP, 0)
+	f.ld64(X11, SP, 8)
 	f.copyInstanceContext(X10, X11)
 	f.a.MovReg64(linMemReg, X10)
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()
 	f.derivePinnedGlobals()
 	if csBytes != 0 {
-		f.emitCalleeRestoreMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 64)
+		f.emitCalleeRestoreMasksAt(f.calleeSavedGPMask, f.calleeSavedFPMask, 32)
 	}
 	if len(ft.Results) > 0 {
 		if isFloatValType(ft.Results[0]) {
-			f.fld(0, SP, 32, wasm.EqualValType(ft.Results[0], wasm.F64))
+			f.fld(0, SP, 16, wasm.EqualValType(ft.Results[0], wasm.F64))
 		} else {
-			f.ld64(X0, SP, 32)
+			f.ld64(X0, SP, 16)
 		}
 	}
 	if len(ft.Results) > 1 {
-		f.ld64(X1, SP, 40)
+		f.ld64(X1, SP, 24)
 	}
 	f.a.AddSP64(uint32(64 + csBytes))
 	f.a.Ret()
@@ -966,8 +1003,8 @@ func (f *fn) returnCallIndirect(r *wasm.Reader) error {
 			return f.returnCallIndex(uint32(target))
 		}
 	}
-	callerRegisterTail := f.opt(optRegABI) && stagedTailRegisterABI(f.ft, f.stagedTailDescriptors)
-	targetRegisterTail := f.opt(optRegABI) && stagedTailRegisterABI(ft, f.stagedTailDescriptors)
+	callerRegisterTail := f.opt(optRegABI) && f.funcUsesTailRegisterABI(f.ft)
+	targetRegisterTail := f.opt(optRegABI) && f.funcUsesTailRegisterABI(ft)
 	if !targetRegisterTail && funcTypeSlots(ft.Params) > abi.TailArgsSlots {
 		return fmt.Errorf("return_call_indirect: type %d requires %d wrapper argument slots, limit %d", typeIdx, funcTypeSlots(ft.Params), abi.TailArgsSlots)
 	}
@@ -1704,8 +1741,8 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 		}
 
 		if preFlushGCDone < 0 && nativeStructAllocation != 0 && !wide {
+			helperID, _ := shared.DecodeGCDispatch(uint32(importIdx) &^ gcStructDispatchBit)
 			if f.gcDisableLegacyHandleCast {
-				helperID, _ := shared.DecodeGCDispatch(uint32(importIdx) &^ gcStructDispatchBit)
 				if helperID == gcStructAllocDefault {
 					gcDone = f.v6StructAllocDefaultShortcut(nativeStructAllocation - 1)
 					v6DirectX0 = gcDone >= 0
@@ -1713,7 +1750,7 @@ func (f *fn) callHostSync(importIdx int, ft *wasm.CompType) error {
 					gcDone = f.v6StructAllocOneShortcut(nativeStructAllocation-1, int(slotOf[d-p]), v6ArgHints)
 					v6DirectX0 = gcDone >= 0
 				}
-			} else {
+			} else if helperID == gcStructAllocOne {
 				gcDone = f.structAllocationShortcut(nativeStructAllocation-1, int(slotOf[d-p]))
 			}
 		}
@@ -3437,13 +3474,13 @@ func (f *fn) emitIndirectCallHomeAware(ft *wasm.CompType, homeReg, targetContext
 	}
 	f.flush() // args → canonical slot-width slots
 	f.spillFloor = oldSpillFloor
+	f.spillLocalsForCall()           // home pinned locals before storeModuleGlobals clobbers X9
 	f.storePinnedGlobals(false)      // value-pinned globals → cells
 	f.storeModuleGlobals(X9)         // same-instance callee's offset-0 prologue reloads from cells
 	argOff := f.spillOff(resultSlot) // p==0: unused, but a valid in-frame address
 	if p > 0 {
 		argOff = f.spillOff(int(slotOf[d-p]))
 	}
-	f.spillLocalsForCall()
 	f.a.LeaSP(X0, argOff)                 // args = &first arg slot
 	f.a.LeaSP(X3, f.spillOff(resultSlot)) // results = &slot top
 

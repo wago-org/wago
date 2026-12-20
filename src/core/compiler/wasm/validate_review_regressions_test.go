@@ -45,19 +45,37 @@ func TestValidateRejectsWrongCalleeTypeAfterMultiTypeRecGroup(t *testing.T) {
 }
 
 func TestDecodeModuleForLinkValidationChecksBranchHints(t *testing.T) {
-	// Function 0: nop; end. Branch hint at offset 1 (pointing at nop, not br_if/if).
+	// Function 0: i32.const 1; drop; end. Branch hint at offset 2 points inside the
+	// immediate of i32.const (not a valid instruction boundary) and must be rejected.
 	typeSec := wasmtest.Section(1, wasmtest.Vec([]byte{0x60, 0, 0}))
 	funcSec := wasmtest.Section(3, []byte{1, 0})
 	// Custom section "metadata.code.branch_hint" before code section:
-	// 1 func entry: func 0, 1 hint: offset=1, len=1, value=1
+	// 1 func entry: func 0, 1 hint: offset=2, len=1, value=1
 	hintPayload := append([]byte{25}, []byte("metadata.code.branch_hint")...)
-	hintPayload = append(hintPayload, 1, 0, 1, 1, 1, 1)
+	hintPayload = append(hintPayload, 1, 0, 1, 2, 1, 1)
 	customSec := wasmtest.Section(0, hintPayload)
-	body0 := []byte{3, 0, 0x01, 0x0b} // nop; end
+	body0 := []byte{5, 0, 0x41, 0x01, 0x1a, 0x0b} // i32.const 1; drop; end
 	codeSec := wasmtest.Section(10, wasmtest.Vec(body0))
 	modBytes := wasmtest.Module(typeSec, funcSec, customSec, codeSec)
 
 	if _, err := wasm.DecodeModuleForLinkValidation(modBytes, wasm.ValidationFeatures{}); err == nil {
-		t.Fatal("expected DecodeModuleForLinkValidation to reject branch hint pointing at nop")
+		t.Fatal("expected DecodeModuleForLinkValidation to reject branch hint at non-instruction boundary")
+	}
+
+	// Valid instruction-boundary advisory hint on non-branch opcode (e.g. nop/br)
+	// must be ignored rather than rejecting the module.
+	nopHintPayload := append([]byte{25}, []byte("metadata.code.branch_hint")...)
+	nopHintPayload = append(nopHintPayload, 1, 0, 1, 1, 1, 1)
+	nopCustomSec := wasmtest.Section(0, nopHintPayload)
+	nopBody := []byte{3, 0, 0x01, 0x0b} // nop; end
+	nopCodeSec := wasmtest.Section(10, wasmtest.Vec(nopBody))
+	nopModBytes := wasmtest.Module(typeSec, funcSec, nopCustomSec, nopCodeSec)
+
+	m, err := wasm.DecodeModuleForLinkValidation(nopModBytes, wasm.ValidationFeatures{})
+	if err != nil {
+		t.Fatalf("expected valid advisory non-branch hint to be ignored, got err=%v", err)
+	}
+	if len(m.BranchHints) != 0 {
+		t.Fatalf("expected ignored advisory hint to be dropped, got %+v", m.BranchHints)
 	}
 }

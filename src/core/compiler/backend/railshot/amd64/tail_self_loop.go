@@ -118,6 +118,8 @@ func (f *fn) emitSelfTailLoop() {
 	if f.sc != nil {
 		f.sc.directPreparedBounded = false
 	}
+	f.invalidateGlobalsCache()
+	f.invalidateBoundsCert()
 	f.unreachable = true
 	f.stats.peep("tail-self-loop")
 }

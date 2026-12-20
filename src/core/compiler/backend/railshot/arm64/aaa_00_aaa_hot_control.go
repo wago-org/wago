@@ -496,13 +496,17 @@ func (f *fn) recordGCBranchResults(fr *ctrlFrame, n int) {
 	}
 }
 
-func frameGCRootFlags(base, suffix []bool) []bool {
+func frameGCRootFlags(base, suffix []bool, baseLen int) []bool {
 	if len(base)+len(suffix) == 0 {
 		return nil
 	}
-	flags := make([]bool, 0, len(base)+len(suffix))
-	flags = append(flags, base...)
-	flags = append(flags, suffix...)
+	prefixLen := len(base)
+	if len(suffix) > 0 && baseLen > prefixLen {
+		prefixLen = baseLen
+	}
+	flags := make([]bool, prefixLen+len(suffix))
+	copy(flags, base)
+	copy(flags[prefixLen:], suffix)
 	return flags
 }
 
@@ -1619,7 +1623,7 @@ func (f *fn) opEndInner(r *wasm.Reader, last int, fr ctrlFrame) error {
 				result.st.setGCRoot(resultGCRoots[0])
 			}
 		} else {
-			f.setDepthTypesWithGCRoots(f.frameDepthTypesForFrame(&fr, false), frameGCRootFlags(baseGCRoots, resultGCRoots))
+			f.setDepthTypesWithGCRoots(f.frameDepthTypesForFrame(&fr, false), frameGCRootFlags(baseGCRoots, resultGCRoots, fr.height))
 		}
 		if buildfeatures.ExceptionHandling != 0 {
 			f.markEHReferenceResults(&fr)

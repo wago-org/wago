@@ -23,7 +23,7 @@ func (f *fn) emitPureReduce(r *wasm.Reader) {
 	if f.nLocals <= 32 {
 		wide := false
 		onlyInt := true
-		for _, typ := range f.localType {
+		for _, typ := range f.localType[:f.nLocals] {
 			if typ != mtI32 && typ != mtI64 {
 				onlyInt = false
 				break

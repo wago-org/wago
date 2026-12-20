@@ -288,25 +288,26 @@ func (f *fn) indexedMemAddr(memoryIndex uint32, off uint64, size int, borrowShar
 		return base, ea, disp
 	}
 	f.pinned = f.pinned.add(ea)
-	dir := regNone
 	mb := regNone
 	if base != regNone {
 		mb = f.allocReg(maskOf(ea, base))
 		f.loadSharedMemoryBytes(mb, base)
 	} else {
-		dir = f.allocReg(maskOf(ea))
-		f.ld64(dir, linMemReg, -int32(offMemoryDirPtr))
-		entry := f.memoryDirectoryEntry(dir, memoryIndex)
-		mb = f.allocReg(maskOf(ea, dir))
-		base = f.allocReg(maskOf(ea, dir, mb))
-		f.ld64(base, dir, entry+abi.MemoryDirBaseOffset)
+		base = f.allocReg(maskOf(ea))
+		f.ld64(base, linMemReg, -int32(offMemoryDirPtr))
+		entry := f.memoryDirectoryEntry(base, memoryIndex)
+		f.ld64(base, base, entry+abi.MemoryDirBaseOffset)
+		mb = f.allocReg(maskOf(ea, base))
 		if buildfeatures.Threads != 0 && f.memoryShared(memoryIndex) {
 			f.loadSharedMemoryBytes(mb, base)
 		} else {
 			f.ld64(mb, base, -int32(bdCurBytes))
 		}
 	}
-	end := f.allocReg(maskOf(ea, dir, mb, base))
+	// Use scratch X17 for the end-offset bounds check so indexedMemAddr holds
+	// at most 3 allocatable GP registers (ea, base, mb) — fitting within
+	// minTransientGP=4 even when memStore has already pinned the stored value.
+	end := X17
 	if checkCarry {
 		f.a.MovImm64(end, uint64(size))
 		f.a.Adds64(end, ea, end)
@@ -316,11 +317,7 @@ func (f *fn) indexedMemAddr(memoryIndex uint32, off uint64, size int, borrowShar
 	}
 	f.cmpRR(end, mb, true)
 	f.trapIf(condA, trapMemOOB)
-	f.release(end)
 	f.release(mb)
-	if dir != regNone {
-		f.release(dir)
-	}
 	f.pinned = f.pinned.remove(ea)
 	return base, ea, disp
 }

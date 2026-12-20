@@ -42,7 +42,7 @@ func (f *fn) inspectPureReduce(r *wasm.Reader) (p pureReducePlan, ok bool) {
 		return
 	}
 	p.locals, p.n = f.nLocals, f.nLocals
-	for i, typ := range f.localType {
+	for i, typ := range f.localType[:f.nLocals] {
 		if typ != mtI32 && typ != mtI64 {
 			return p, false
 		}

@@ -2944,6 +2944,20 @@ func (a *Asm) NeonFmul(dst, n, m Reg, f64 bool) {
 	}
 
 }
+func (a *Asm) NeonFmla(dst, n, m Reg, f64 bool) {
+	a.word(fbase(f64, 0x4E20CC00, 0x4E60CC00) | r(m)<<16 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+
+}
+func (a *Asm) NeonFmls(dst, n, m Reg, f64 bool) {
+	a.word(fbase(f64, 0x4EA0CC00, 0x4EE0CC00) | r(m)<<16 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+
+}
 func (a *Asm) NeonFdiv(dst, n, m Reg, f64 bool) {
 	a.word(fbase(f64, 0x6E20FC00, 0x6E60FC00) | r(m)<<16 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {

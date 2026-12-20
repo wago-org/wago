@@ -1217,7 +1217,7 @@ func (f *fn) callGCStructHelper(helper uint32, params, results []wasm.ValType) e
 		}
 		payload = dispatchHelper
 	}
-	if helper == gcArrayGet || helper == gcArraySet || helper == gcArrayFill || helper == gcArrayAllocUniform || helper == gcArrayAllocDefault ||
+	if helper == gcArrayGet || helper == gcArrayGetS || helper == gcArrayGetU || helper == gcArraySet || helper == gcArrayFill || helper == gcArrayAllocUniform || helper == gcArrayAllocDefault ||
 		helper == gcArrayCopy && params[0] == params[2] {
 		top := f.s.back()
 		if top != nil && top.elemKind() == ekValue && top.st.kind == stConst {

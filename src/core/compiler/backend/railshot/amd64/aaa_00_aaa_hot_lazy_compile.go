@@ -789,6 +789,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 	defer func() {
 		sc.calleeSavedGP = 0
 		sc.calleeSavedFP = 0
+		sc.guardVectorCache = false
 		sc.skipRailIR = false
 		sc.calleeClobbers = nil
 		sc.lastRailIRClobber = irCalleeClobber{}

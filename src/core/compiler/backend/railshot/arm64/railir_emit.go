@@ -1420,9 +1420,16 @@ func (e *irEmitter) computeUsesAndFusions() {
 					ok = false
 					break
 				}
-				fusedCmp := (mn.op == irI32Add || mn.op == irI32Sub) &&
-					((mn.arg0 != railIRNoVal && int(mn.arg0) < len(e.fused) && e.fused[mn.arg0] && e.ir.nodes[mn.arg0].op.isCompare()) ||
-						(mn.arg1 != railIRNoVal && int(mn.arg1) < len(e.fused) && e.fused[mn.arg1] && e.ir.nodes[mn.arg1].op.isCompare()))
+				// A fused compare chain re-emits CMP/CCMP at this node and
+				// clobbers the flags expected by the select.
+				fusedCmpArg := func(v uint16) bool {
+					if v == railIRNoVal || int(v) >= len(e.fused) || !e.fused[v] {
+						return false
+					}
+					op := e.ir.nodes[v].op
+					return op.isCompare() || op == irI32And || op == irI32Or || op == irI32Eqz || op == irI64Eqz
+				}
+				fusedCmp := mn.op != irSelect && (fusedCmpArg(mn.arg0) || fusedCmpArg(mn.arg1) || fusedCmpArg(mn.arg2))
 				if mn.op.isCompare() || fusedCmp || !irOpPreservesFlags(mn.op, e.f.guardMode) ||
 					(mn.op == irGCV6StructSet && mn.sub&irMemRefBarrierFlag != 0) {
 					ok = false
@@ -6802,7 +6809,7 @@ func (e *irEmitter) tryEmitLoadStorePair(nid1, nid2 uint16) bool {
 		if flags == irMemHostBaseFlag {
 			base = e.loadGP(n1.arg0, X16)
 		} else {
-			if e.x16BaseVal != n1.arg0 {
+			if e.x16BaseVal != n1.arg0 || e.x16BasePage != 0 {
 				rA := e.loadGP(n1.arg0, X1)
 				e.clobberX16()
 				a.AddExtUXTW(X16, linMemReg, rA)
@@ -6835,7 +6842,7 @@ func (e *irEmitter) tryEmitLoadStorePair(nid1, nid2 uint16) bool {
 	if flags == irMemHostBaseFlag {
 		base = e.loadGP(n1.arg0, X16)
 	} else {
-		if e.x16BaseVal != n1.arg0 {
+		if e.x16BaseVal != n1.arg0 || e.x16BasePage != 0 {
 			rA := e.loadGP(n1.arg0, X1)
 			e.clobberX16()
 			a.AddExtUXTW(X16, linMemReg, rA)
@@ -8879,6 +8886,12 @@ func tryCompileRailIR(
 	}
 
 	ir.computeRPO()
+	// Very large non-GC control-flow graphs put RailIR's loop transforms and
+	// register allocator beyond their bounded admission range. Use Level 1
+	// until those transforms can preserve the full graph's live ranges.
+	if !forceAll && !v6GCMode && len(ir.blocks) > 256 {
+		return nil, nil, 0, errRailIRFallback
+	}
 	// Defer small pure call-free struct-allocating loops (<= 260B, no arrays)
 	// to Level 1 where v6AllocLoopDepth register-hoists AllocPtr/AllocLimit.
 	if !forceAll && v6AllocMode && ir.hasAnyLoop && !ir.hasAnyCall && len(body) <= 260 {

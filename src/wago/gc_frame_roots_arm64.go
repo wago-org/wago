@@ -338,9 +338,6 @@ func arm64GCFrameBodySafe(m *wasm.Module, body []byte, classifier *wasm.ModuleIn
 				return false
 			}
 		case 0x13:
-			if imm.Index2 != 0 || !arm64GCFunctionTableMonomorphic(m) {
-				return false
-			}
 			ft, ok := m.TypeFunc(imm.Index)
 			if !ok || funcTypeSlotsForRoots(ft.Params) > abi.TailArgsSlots {
 				return false

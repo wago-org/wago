@@ -2568,6 +2568,24 @@ func (f *irFunc) scheduleTermCondEarly() {
 			continue
 		}
 		holdLast := f.nodes[tc].op.isCompare()
+		if holdLast {
+			// The compare may only be held to the end of the block when no
+			// other node in this block consumes it; otherwise a use would be
+			// scheduled before its definition.
+			for _, nid := range b.nodes {
+				if nid == tc {
+					continue
+				}
+				nd := &f.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				if nd.arg0 == tc || nd.arg1 == tc || nd.arg2 == tc {
+					holdLast = false
+					break
+				}
+			}
+		}
 		nCone, nOther := 0, 0
 		for i := tailStart; i < len(b.nodes); i++ {
 			nid := b.nodes[i]

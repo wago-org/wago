@@ -931,6 +931,9 @@ func (f *fn) emitTailDynamicImportJump(ft *wasm.CompType, b ImportBinding) {
 	f.a.JmpReg(R9)
 
 	trampoline := f.a.Len()
+	if f.gcFrameRoots != nil {
+		f.gcFrameRoots.RecordSyntheticFrameCallsite(uint32(trampoline), uint32(frameBytes-8))
+	}
 	f.a.PatchRel32(trampolineSite, trampoline)
 	f.a.Load64(RBX, RSP, 0)
 	f.a.Load64(R10, RSP, 8)
@@ -1013,6 +1016,9 @@ func (f *fn) emitTailCrossDirectJump(ft *wasm.CompType, b ImportBinding) {
 	f.a.JmpReg(RAX)
 
 	trampoline := f.a.Len()
+	if f.gcFrameRoots != nil {
+		f.gcFrameRoots.RecordSyntheticFrameCallsite(uint32(trampoline), uint32(frameBytes-8))
+	}
 	f.a.PatchRel32(trampolineSite, trampoline)
 	f.a.Load64(RBX, RSP, 0)
 	f.refreshCachedMemoryBoundAfterExternalCall()
@@ -1105,6 +1111,9 @@ func (f *fn) emitTailRegisterToWrapperJump(ft *wasm.CompType, emitJump func()) {
 	emitJump()
 
 	trampoline := f.a.Len()
+	if f.gcFrameRoots != nil {
+		f.gcFrameRoots.RecordSyntheticFrameCallsite(uint32(trampoline), 24)
+	}
 	f.a.PatchRel32(trampolineSite, trampoline)
 	// The wrapper's RET popped the trampoline slot: results are at [RSP].
 	f.deriveModuleGlobals()
@@ -1294,6 +1303,8 @@ func (f *fn) emitTailRegisterJump(ft *wasm.CompType, emitJump func()) {
 	}
 
 	f.pinned = argumentPins
+	f.invalidateGlobalsCache()
+	f.invalidateBoundsCert()
 	f.emitTailFrameRelease()
 	emitJump()
 }
@@ -2745,11 +2756,17 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, localIdx int, i
 		}
 	} else if registerQuadResultsSupported && rN > 2 {
 		// Module-pinned globals, cached constants and pinned locals can leave
-		// fewer free GPRs than results; capture the remainder in spill slots.
+		// fewer free GPRs than results; capture the remainder in distinct spill
+		// slots (allocSpillSlots(1) would alias until results are pushed to f.s).
+		nextSpillSlot := -1
 		for i, src := range []Reg{RAX, RDX, RCX, R8, R9, R10, R11}[:rN] {
 			quadRes[i] = f.allocRegOrNone(maskOf(RAX, RDX, RCX, R8, R9, R10, R11))
 			if quadRes[i] == regNone {
-				quadSlot[i] = f.allocSpillSlots(1)
+				if nextSpillSlot < 0 {
+					nextSpillSlot = f.allocSpillSlots(rN)
+				}
+				quadSlot[i] = nextSpillSlot
+				nextSpillSlot++
 				f.a.Store64(RSP, f.spillOff(quadSlot[i]), src)
 				continue
 			}
@@ -3599,6 +3616,9 @@ func (f *fn) emitTailHostWrapperJump(ft *wasm.CompType) {
 	f.a.JmpReg(R11)
 
 	trampoline := f.a.Len()
+	if f.gcFrameRoots != nil {
+		f.gcFrameRoots.RecordSyntheticFrameCallsite(uint32(trampoline), uint32(frameBytes-8))
+	}
 	f.a.PatchRel32(trampolineSite, trampoline)
 	f.a.Load64(RBX, RSP, 0)
 	f.refreshCachedMemoryBoundAfterExternalCall()
@@ -3689,6 +3709,9 @@ func (f *fn) emitTailCrossWrapperJump(ft *wasm.CompType) {
 	// The foreign wrapper stores results into the record and returns here. Restore
 	// the caller's module context before its ordinary post-call continuation runs.
 	trampoline := f.a.Len()
+	if f.gcFrameRoots != nil {
+		f.gcFrameRoots.RecordSyntheticFrameCallsite(uint32(trampoline), uint32(frameBytes-8))
+	}
 	f.a.PatchRel32(trampolineSite, trampoline)
 	f.a.Load64(RBX, RSP, 0)
 	f.a.Load64(R10, RSP, 8)
@@ -3743,7 +3766,7 @@ func (f *fn) returnCallIndirect(r *wasm.Reader) error {
 		return fmt.Errorf("return_call_indirect: caller or type %d requires unsupported indirect tail ABI", typeIdx)
 	}
 	tableHint, immutableTable := f.immutableTable(tableIdx)
-	if f.stagedTailDescriptors && f.importBindings != nil && !immutableTable {
+	if f.stagedTailDescriptors && f.importBindings != nil && (!immutableTable || !tableHint.internalEntries) {
 		idxReg := f.materialize(f.popValue())
 		f.canonicalizeTableOperand(idxReg, tableIdx)
 		f.pinned = f.pinned.add(idxReg)
@@ -3964,6 +3987,9 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		rootGCRoots := f.gcFramePrefixRoots(roots, len(roots))
 		f.pinned = f.pinned.add(code).add(home).add(idxReg)
 		f.flush()
+		// flush() clears f.pinned via setDepthTypesWithGCRoots; restore pins for
+		// the live descriptor registers used below.
+		f.pinned = f.pinned.add(code).add(home).add(idxReg)
 		savedLocals := append([]localDef(nil), f.locals...)
 		kind := f.descriptorEntryKind(home, maskOf(code, home, idxReg))
 		f.a.AluRI(cmpDigit, kind, int32(abi.FuncRefInternalTagValue), true)

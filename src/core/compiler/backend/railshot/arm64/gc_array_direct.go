@@ -15,16 +15,25 @@ import (
 	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 )
 
-// arrayScalarShortcut accesses pointer-free arrays. Failed checks use the
-// existing helper, including its precise traps.
+// arrayScalarShortcut accesses pointer-free arrays and reads collector
+// references. Reference stores still use the helper's write barrier. Failed
+// checks use the existing helper, including its precise traps.
 // Operands are read from canonical slots before control-frame marshalling.
 func (f *fn) arrayScalarShortcut(helper, typeIndex uint32, argSlot int) int {
 	layout, ok := f.gcTypeLayout(typeIndex, wasm.CompArray)
-	if !ok || !layout.Type.Final || !layout.PointerFree || !layout.ElemLayout.DirectAccess {
+	if !ok || !layout.Type.Final ||
+		!(layout.PointerFree && layout.ElemLayout.DirectAccess ||
+			helper == gcArrayGet && layout.ElemLayout.CollectorRef && layout.ElemLayout.Size == 4) {
 		return -1
 	}
 	size := layout.ElemLayout.Size
-	if size != 4 && size != 8 {
+	if size != 1 && size != 2 && size != 4 && size != 8 {
+		return -1
+	}
+	if (size == 1 || size == 2) && helper != gcArrayGetS && helper != gcArrayGetU && helper != gcArraySet {
+		return -1
+	}
+	if (size == 4 || size == 8) && helper != gcArrayGet && helper != gcArraySet && helper != gcArrayFill {
 		return -1
 	}
 	var fallback []int
@@ -42,24 +51,49 @@ func (f *fn) arrayScalarShortcut(helper, typeIndex uint32, argSlot int) int {
 		f.cmpRR(X9, X17, false)
 		cold(f.a.Bcond(condA))
 	}
-	shift := uint8(2)
-	if size == 8 {
+	shift := uint8(0)
+	switch size {
+	case 2:
+		shift = 1
+	case 4:
+		shift = 2
+	case 8:
 		shift = 3
 	}
 	f.a.AddShifted(X10, X10, X16, shift, false)
-	if helper == gcArrayGet {
-		if size == 4 {
+	if helper == gcArrayGet || helper == gcArrayGetS || helper == gcArrayGetU {
+		switch size {
+		case 1:
+			if helper == gcArrayGetS {
+				f.a.LdrsbImm(X16, X10, gc.PayloadOffset, false)
+			} else {
+				f.a.Ldrb(X16, X10, gc.PayloadOffset)
+			}
+		case 2:
+			if helper == gcArrayGetS {
+				f.a.LdrshImm(X16, X10, gc.PayloadOffset, false)
+			} else {
+				f.a.Ldrh(X16, X10, gc.PayloadOffset)
+			}
+		case 4:
 			f.ld32(X16, X10, int32(gc.PayloadOffset))
-		} else {
+		case 8:
 			f.ld64(X16, X10, int32(gc.PayloadOffset))
 		}
 		f.ld64(X11, linMemReg, -int32(offCustomCtx))
 		f.st64(X11, hcResults, X16)
 	} else if helper == gcArraySet {
-		if size == 4 {
+		switch size {
+		case 1:
+			f.ld32(X16, SP, f.spillOff(argSlot+2))
+			f.a.Strb(X16, X10, gc.PayloadOffset)
+		case 2:
+			f.ld32(X16, SP, f.spillOff(argSlot+2))
+			f.a.Strh(X16, X10, gc.PayloadOffset)
+		case 4:
 			f.ld32(X16, SP, f.spillOff(argSlot+2))
 			f.st32(X10, int32(gc.PayloadOffset), X16)
-		} else {
+		case 8:
 			f.ld64(X16, SP, f.spillOff(argSlot+2))
 			f.st64(X10, int32(gc.PayloadOffset), X16)
 		}

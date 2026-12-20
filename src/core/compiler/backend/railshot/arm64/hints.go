@@ -536,7 +536,7 @@ func scanBodyBytesGlobalScores(m *wasm.Module, classifier *wasm.ModuleInstructio
 		cached = wasm.NewModuleInstructionClassifier(m, true)
 	}
 	s := globalScoreByteScanner{r: byteScanReader{Reader: r}, nGlobals: nGlobals, add: add, m: m, classifier: cached}
-	term, err := s.scanExpr(0, 0, false)
+	term, err := s.scanExpr()
 	if err != nil {
 		return err
 	}
@@ -554,10 +554,15 @@ type globalScoreByteScanner struct {
 	classifier wasm.ModuleInstructionClassifier
 }
 
-func (s *globalScoreByteScanner) scanExpr(depth int, loopDepth int, stopAtElse bool) (byte, error) {
-	if depth > 20000 {
-		return 0, s.r.err(wasm.ErrInstructionNestingLimitExceeded, s.r.off())
-	}
+func (s *globalScoreByteScanner) scanExpr() (byte, error) {
+	const (
+		frameBlock  uint8 = 0
+		frameLoop   uint8 = 1
+		frameIfThen uint8 = 2
+	)
+	var inlineFrames [64]uint8
+	var overflow []uint8
+	depth, loopDepth := 0, 0
 	var imm wasm.InstructionImmediate
 	for {
 		op, err := s.r.byte()
@@ -566,48 +571,61 @@ func (s *globalScoreByteScanner) scanExpr(depth int, loopDepth int, stopAtElse b
 		}
 		switch op {
 		case 0x0b: // end
-			return op, nil
-		case 0x05: // else
-			if stopAtElse {
+			if depth == 0 {
 				return op, nil
 			}
-			return op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
-		case 0x02, 0x03, 0x04: // block, loop, if
+			depth--
+			var frame uint8
+			if depth < len(inlineFrames) {
+				frame = inlineFrames[depth]
+			} else {
+				frame = overflow[depth-len(inlineFrames)]
+			}
+			if frame == frameLoop {
+				loopDepth--
+			}
+		case 0x05: // else
+			if depth == 0 {
+				return op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+			}
+			idx := depth - 1
+			if idx < len(inlineFrames) {
+				if inlineFrames[idx] != frameIfThen {
+					return op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+				}
+				inlineFrames[idx] = frameBlock
+			} else {
+				oIdx := idx - len(inlineFrames)
+				if overflow[oIdx] != frameIfThen {
+					return op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+				}
+				overflow[oIdx] = frameBlock
+			}
+		case 0x02, 0x03, 0x04, 0x1f: // block, loop, if, try_table
 			if err := s.classifyInstructionInto(op, &imm); err != nil {
 				return 0, err
 			}
-			switch op {
-			case 0x02: // block
-				term, err := s.scanExpr(depth+1, loopDepth, false)
-				if err != nil {
-					return 0, err
-				}
-				if term != 0x0b {
-					return term, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
-				}
-			case 0x03: // loop
-				term, err := s.scanExpr(depth+1, loopDepth+1, false)
-				if err != nil {
-					return 0, err
-				}
-				if term != 0x0b {
-					return term, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
-				}
-			case 0x04: // if
-				term, err := s.scanExpr(depth+1, loopDepth, true)
-				if err != nil {
-					return 0, err
-				}
-				if term == 0x05 {
-					term, err = s.scanExpr(depth+1, loopDepth, false)
-					if err != nil {
-						return 0, err
-					}
-				}
-				if term != 0x0b {
-					return term, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+			if depth >= 20000 {
+				return 0, s.r.err(wasm.ErrInstructionNestingLimitExceeded, s.r.off())
+			}
+			frame := frameBlock
+			if op == 0x03 {
+				frame = frameLoop
+				loopDepth++
+			} else if op == 0x04 {
+				frame = frameIfThen
+			}
+			if depth < len(inlineFrames) {
+				inlineFrames[depth] = frame
+			} else {
+				oIdx := depth - len(inlineFrames)
+				if oIdx < len(overflow) {
+					overflow[oIdx] = frame
+				} else {
+					overflow = append(overflow, frame)
 				}
 			}
+			depth++
 		case 0x23, 0x24: // global.get/set
 			err := s.classifyInstructionInto(op, &imm)
 			if err != nil {
@@ -620,17 +638,6 @@ func (s *globalScoreByteScanner) scanExpr(depth int, loopDepth int, stopAtElse b
 					score *= 2
 				}
 				s.add(idx, score)
-			}
-		case 0x1f: // try_table: blocktype, catch vector, body
-			if err := s.classifyInstructionInto(op, &imm); err != nil {
-				return 0, err
-			}
-			term, err := s.scanExpr(depth+1, loopDepth, false)
-			if err != nil {
-				return 0, err
-			}
-			if term != 0x0b {
-				return term, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
 			}
 		default:
 			if err := s.classifyInstructionInto(op, &imm); err != nil {

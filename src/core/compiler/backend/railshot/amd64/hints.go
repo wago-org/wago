@@ -771,7 +771,7 @@ func scanBodyBytesGlobalScores(m *wasm.Module, classifier *wasm.ModuleInstructio
 		cached = wasm.NewModuleInstructionClassifier(m, true)
 	}
 	s := globalScoreByteScanner{r: byteScanReader{Reader: r}, nGlobals: nGlobals, add: add, m: m, classifier: cached}
-	term, err := s.scanExpr(0, 0, false)
+	term, err := s.scanExpr()
 	if err != nil {
 		return err
 	}
@@ -789,10 +789,15 @@ type globalScoreByteScanner struct {
 	classifier wasm.ModuleInstructionClassifier
 }
 
-func (s *globalScoreByteScanner) scanExpr(depth int, loopDepth int, stopAtElse bool) (byte, error) {
-	if depth > 20000 {
-		return 0, s.r.err(wasm.ErrInstructionNestingLimitExceeded, s.r.off())
-	}
+func (s *globalScoreByteScanner) scanExpr() (byte, error) {
+	const (
+		frameBlock  uint8 = 0
+		frameLoop   uint8 = 1
+		frameIfThen uint8 = 2
+	)
+	var inlineFrames [64]uint8
+	var overflow []uint8
+	depth, loopDepth := 0, 0
 	var imm wasm.InstructionImmediate
 	for {
 		op, err := s.r.byte()
@@ -801,48 +806,61 @@ func (s *globalScoreByteScanner) scanExpr(depth int, loopDepth int, stopAtElse b
 		}
 		switch op {
 		case 0x0b: // end
-			return op, nil
-		case 0x05: // else
-			if stopAtElse {
+			if depth == 0 {
 				return op, nil
 			}
-			return op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
-		case 0x02, 0x03, 0x04: // block, loop, if
+			depth--
+			var frame uint8
+			if depth < len(inlineFrames) {
+				frame = inlineFrames[depth]
+			} else {
+				frame = overflow[depth-len(inlineFrames)]
+			}
+			if frame == frameLoop {
+				loopDepth--
+			}
+		case 0x05: // else
+			if depth == 0 {
+				return op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+			}
+			idx := depth - 1
+			if idx < len(inlineFrames) {
+				if inlineFrames[idx] != frameIfThen {
+					return op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+				}
+				inlineFrames[idx] = frameBlock
+			} else {
+				oIdx := idx - len(inlineFrames)
+				if overflow[oIdx] != frameIfThen {
+					return op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+				}
+				overflow[oIdx] = frameBlock
+			}
+		case 0x02, 0x03, 0x04, 0x1f: // block, loop, if, try_table
 			if err := s.classifyInstructionInto(op, &imm); err != nil {
 				return 0, err
 			}
-			switch op {
-			case 0x02: // block
-				term, err := s.scanExpr(depth+1, loopDepth, false)
-				if err != nil {
-					return 0, err
-				}
-				if term != 0x0b {
-					return term, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
-				}
-			case 0x03: // loop
-				term, err := s.scanExpr(depth+1, loopDepth+1, false)
-				if err != nil {
-					return 0, err
-				}
-				if term != 0x0b {
-					return term, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
-				}
-			case 0x04: // if
-				term, err := s.scanExpr(depth+1, loopDepth, true)
-				if err != nil {
-					return 0, err
-				}
-				if term == 0x05 {
-					term, err = s.scanExpr(depth+1, loopDepth, false)
-					if err != nil {
-						return 0, err
-					}
-				}
-				if term != 0x0b {
-					return term, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+			if depth >= 20000 {
+				return 0, s.r.err(wasm.ErrInstructionNestingLimitExceeded, s.r.off())
+			}
+			frame := frameBlock
+			if op == 0x03 {
+				frame = frameLoop
+				loopDepth++
+			} else if op == 0x04 {
+				frame = frameIfThen
+			}
+			if depth < len(inlineFrames) {
+				inlineFrames[depth] = frame
+			} else {
+				oIdx := depth - len(inlineFrames)
+				if oIdx < len(overflow) {
+					overflow[oIdx] = frame
+				} else {
+					overflow = append(overflow, frame)
 				}
 			}
+			depth++
 		case 0x23, 0x24: // global.get/set
 			err := s.classifyInstructionInto(op, &imm)
 			if err != nil {
@@ -855,17 +873,6 @@ func (s *globalScoreByteScanner) scanExpr(depth int, loopDepth int, stopAtElse b
 					score *= 2
 				}
 				s.add(idx, score)
-			}
-		case 0x1f: // try_table: blocktype, catch vector, body
-			if err := s.classifyInstructionInto(op, &imm); err != nil {
-				return 0, err
-			}
-			term, err := s.scanExpr(depth+1, loopDepth, false)
-			if err != nil {
-				return 0, err
-			}
-			if term != 0x0b {
-				return term, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
 			}
 		default:
 			if err := s.classifyInstructionInto(op, &imm); err != nil {
@@ -914,7 +921,7 @@ func (s *byteBodyScanner) scanBodyBytesWithLoopIntConsts(body []byte, nLocals in
 		cached = wasm.NewModuleInstructionClassifier(m, true)
 	}
 	*s = byteBodyScanner{r: byteScanReader{Reader: r}, h: h, nLocals: nLocals, nGlobals: nGlobals, selfIdx: selfIdx, elig: elig, globalHints: globalHints, entryPrefix: true, memory64: memory64, m: m, classifier: cached, gcTypeLayouts: gcTypeLayouts, gcStructHelpers: gcStructHelpers, moduleHints: moduleHints, parallelCalls: parallelCalls, importedFuncs: importedFuncs, collectLoopIntConsts: collect}
-	called, term, err := s.scanExpr(0, 0, -1, false)
+	called, term, err := s.scanExpr()
 	if err != nil {
 		return s.h, s.selectedLoopIntConsts, s.selectedLoopIntConstN, err
 	}
@@ -1050,12 +1057,21 @@ func (s *byteBodyScanner) recordPhysicalEvent(op byte, kind shared.LocalEventKin
 	s.h.noteBoundaryEvent(kind, depth)
 }
 
-func (s *byteBodyScanner) scanExpr(depth int, loopDepth int, curLoop int, stopAtElse bool) (bool, byte, error) {
-	if depth > 20000 {
-		return true, 0, s.r.err(wasm.ErrInstructionNestingLimitExceeded, s.r.off())
-	}
+type amd64ScanFrame struct {
+	op               byte
+	elsePending      bool
+	parentSubHasCall bool
+	parentLoop       int
+	thisLoop         int
+	prevI32          int32
+}
+
+func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
+	var inlineFrames [64]amd64ScanFrame
+	var overflow []amd64ScanFrame
+	depth, loopDepth, curLoop := 0, 0, -1
 	subHasCall := false
-	weight := loopWeight(loopDepth)
+	weight := loopWeight(0)
 	var prevOp byte
 	var prevI32 int32
 	var variableShiftDepth uint8
@@ -1067,12 +1083,53 @@ func (s *byteBodyScanner) scanExpr(depth int, loopDepth int, curLoop int, stopAt
 		s.notePhysicalEvent(op, depth)
 		switch op {
 		case 0x0b: // end
-			return subHasCall, op, nil
-		case 0x05: // else
-			if stopAtElse {
+			if depth == 0 {
 				return subHasCall, op, nil
 			}
-			return true, op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+			depth--
+			var frame amd64ScanFrame
+			if depth < len(inlineFrames) {
+				frame = inlineFrames[depth]
+			} else {
+				frame = overflow[depth-len(inlineFrames)]
+			}
+			if frame.op == 0x03 {
+				if !subHasCall {
+					for _, g := range s.elig.globalsIn(frame.thisLoop) {
+						markGlobalEligible(s.globalHints, g)
+					}
+				}
+				s.elig.pop(frame.thisLoop)
+				loopDepth--
+				weight = loopWeight(loopDepth)
+				curLoop = frame.parentLoop
+			}
+			subHasCall = frame.parentSubHasCall || subHasCall
+			variableShiftDepth = 0
+			prevOp = frame.op
+			prevI32 = frame.prevI32
+			continue
+		case 0x05: // else
+			if depth == 0 {
+				return true, op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+			}
+			idx := depth - 1
+			var frame *amd64ScanFrame
+			if idx < len(inlineFrames) {
+				frame = &inlineFrames[idx]
+			} else {
+				frame = &overflow[idx-len(inlineFrames)]
+			}
+			if !frame.elsePending {
+				return true, op, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
+			}
+			frame.elsePending = false
+			frame.parentSubHasCall = frame.parentSubHasCall || subHasCall
+			subHasCall = false
+			prevOp = 0
+			prevI32 = 0
+			variableShiftDepth = 0
+			continue
 		case 0x0e: // br_table: exact jump-table-data admission hint
 			s.h.flags.set(hintHasControlFlow)
 			s.entryPrefix = false
@@ -1091,60 +1148,52 @@ func (s *byteBodyScanner) scanExpr(depth int, loopDepth int, curLoop int, stopAt
 			if _, err := s.r.U32(); err != nil { // default label
 				return true, 0, err
 			}
-		case 0x02, 0x03, 0x04: // block, loop, if
+		case 0x02, 0x03, 0x04, 0x1f: // block, loop, if, try_table
 			s.h.flags.set(hintHasControlFlow)
 			s.entryPrefix = false
 			if op == 0x03 {
 				s.h.flags.set(hintHasLoop)
+			} else if op == 0x1f {
+				s.h.flags.set(hintModuleEH)
 			}
 			s.h.noteControlDepth(depth + 1)
 			if err := wasm.SkipInstructionImmediate(&s.r.Reader, op); err != nil {
 				return true, 0, err
 			}
-			switch op {
-			case 0x02: // block
-				calls, term, err := s.scanExpr(depth+1, loopDepth, curLoop, false)
-				if err != nil {
-					return true, 0, err
-				}
-				if term != 0x0b {
-					return true, term, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
-				}
-				subHasCall = subHasCall || calls
-			case 0x03: // loop
-				loop := s.elig.push()
-				calls, term, err := s.scanExpr(depth+1, loopDepth+1, loop, false)
-				if err != nil {
-					return true, 0, err
-				}
-				if term != 0x0b {
-					return true, term, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
-				}
-				if calls {
-					subHasCall = true
-				} else {
-					for _, g := range s.elig.globalsIn(loop) {
-						markGlobalEligible(s.globalHints, g)
-					}
-				}
-				s.elig.pop(loop)
-			case 0x04: // if
-				callsThen, term, err := s.scanExpr(depth+1, loopDepth, curLoop, true)
-				if err != nil {
-					return true, 0, err
-				}
-				callsElse := false
-				if term == 0x05 {
-					callsElse, term, err = s.scanExpr(depth+1, loopDepth, curLoop, false)
-					if err != nil {
-						return true, 0, err
-					}
-				}
-				if term != 0x0b {
-					return true, term, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
-				}
-				subHasCall = subHasCall || callsThen || callsElse
+			if depth >= 20000 {
+				return true, 0, s.r.err(wasm.ErrInstructionNestingLimitExceeded, s.r.off())
 			}
+			frame := amd64ScanFrame{
+				op:               op,
+				elsePending:      op == 0x04,
+				parentSubHasCall: subHasCall,
+				parentLoop:       curLoop,
+				thisLoop:         curLoop,
+				prevI32:          prevI32,
+			}
+			if op == 0x03 {
+				loop := s.elig.push()
+				frame.thisLoop = loop
+				curLoop = loop
+				loopDepth++
+				weight = loopWeight(loopDepth)
+			}
+			if depth < len(inlineFrames) {
+				inlineFrames[depth] = frame
+			} else {
+				oIdx := depth - len(inlineFrames)
+				if oIdx < len(overflow) {
+					overflow[oIdx] = frame
+				} else {
+					overflow = append(overflow, frame)
+				}
+			}
+			depth++
+			subHasCall = false
+			prevOp = 0
+			prevI32 = 0
+			variableShiftDepth = 0
+			continue
 		case 0x10, 0x12: // call, return_call
 			idx, err := s.r.U32()
 			if err != nil {
@@ -1315,22 +1364,6 @@ func (s *byteBodyScanner) scanExpr(depth int, loopDepth int, curLoop int, stopAt
 			calls, err := s.scanExtendedHint(op, depth, prevOp, prevI32)
 			if err != nil {
 				return true, 0, err
-			}
-			subHasCall = subHasCall || calls
-		case 0x1f: // try_table: blocktype, catch vector, body
-			s.h.flags.set(hintHasControlFlow)
-			s.entryPrefix = false
-			s.h.flags.set(hintModuleEH)
-			s.h.noteControlDepth(depth + 1)
-			if err := wasm.SkipInstructionImmediate(&s.r.Reader, op); err != nil {
-				return true, 0, err
-			}
-			calls, term, err := s.scanExpr(depth+1, loopDepth, curLoop, false)
-			if err != nil {
-				return true, 0, err
-			}
-			if term != 0x0b {
-				return true, term, s.r.err(wasm.ErrInvalidInstruction, s.r.off()-1)
 			}
 			subHasCall = subHasCall || calls
 		case 0x08: // throw

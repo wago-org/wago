@@ -82,13 +82,16 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 
 // buildAMD64CalleeClobbers builds deterministic read-only clobber summaries for
 // pure integer leaf functions (which are guaranteed to clobber zero XMM registers).
-func buildAMD64CalleeClobbers(m *wasm.Module, allHints []funcHints) []irCalleeClobber {
+func buildAMD64CalleeClobbers(m *wasm.Module, allHints []funcHints, calleeSavedGP regMask) []irCalleeClobber {
 	n := len(m.Code)
-	if n == 0 {
+	if n == 0 || !waveClobberSummaryEnabledAMD64 {
 		return nil
 	}
 	var out []irCalleeClobber
-	const allCallerGP = regMask(1<<RAX | 1<<RCX | 1<<RDX | 1<<RSI | 1<<RDI | 1<<RBP | 1<<R8 | 1<<R9 | 1<<R10 | 1<<R11)
+	// A leaf compiled without callee-saved ABI may clobber R12..R15 too; only
+	// exclude registers actually preserved by the module's callee-saved mask.
+	const allGP = regMask(1<<RAX | 1<<RCX | 1<<RDX | 1<<RSI | 1<<RDI | 1<<RBP | 1<<R8 | 1<<R9 | 1<<R10 | 1<<R11 | 1<<R12 | 1<<R13 | 1<<R14 | 1<<R15)
+	allCallerGP := allGP &^ calleeSavedGP
 	for i := 0; i < n; i++ {
 		h := allHints[i]
 		if h.flags.has(hintHasCall|hintModuleEH|hintHasSIMD|hintUsesBulkMem|hintHasFloatConst|hintHasLoop|hintHasTailCall) || h.hasNonDirectCall() || h.hasUnsupportedDynamicCall() {

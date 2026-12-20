@@ -32,7 +32,13 @@ func (c *Compiled) compileGCInitializers(m *wasm.Module, gcStructProduct stagedG
 	if gcStructProduct != 0 && gcStructProduct != stagedGCStructGeneric {
 		gcGlobals, err := stagedGCStructGlobalInitializers(m)
 		if err != nil {
-			return wrapContextError("compile: staged GC struct globals", err)
+			// Helper-backed products (e.g. extern conversion) carry the complete
+			// generic GC constant-expression evaluator; only narrow staged
+			// products depend on the bounded numeric struct-global decoder.
+			if !gcStructProduct.requiresHelpers() {
+				return wrapContextError("compile: staged GC struct globals", err)
+			}
+			gcGlobals = nil
 		}
 		c.memoryDir.structGlobals = gcGlobals
 	}
