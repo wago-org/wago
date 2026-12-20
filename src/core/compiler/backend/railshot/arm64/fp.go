@@ -10,6 +10,7 @@
 package arm64
 
 import (
+	"bytes"
 	"math"
 	"math/bits"
 
@@ -287,8 +288,14 @@ func (f *fn) preloadFloatConsts(code []byte) {
 		}
 		if !found {
 			if nCand == len(cand) {
-				for i := 0; i < 2; i++ {
+				avail := f.countFreeFPRegs()
+				minRes := 4
+				if f.pinnedV128LocalCount() > 0 || bytes.IndexByte(code, 0xfd) >= 0 {
+					minRes = v128ConstTransientRegReserve
+				}
+				for i := 0; i < 2 && avail > minRes; i++ {
 					f.preloadFloatConst(storage{kind: stConst, typ: cand[i].typ, cval: cand[i].bits})
+					avail--
 				}
 				return
 			}
@@ -334,9 +341,15 @@ func (f *fn) preloadFloatConsts(code []byte) {
 	}
 	oldSuppress := f.suppressFloatLiteral
 	f.suppressFloatLiteral = true
+	initAvail := f.countFreeFPRegs()
+	initMinRes := 4
+	if f.pinnedV128LocalCount() > 0 || bytes.IndexByte(code, 0xfd) >= 0 {
+		initMinRes = v128ConstTransientRegReserve
+	}
 	for _, i := range choice {
-		if i >= 0 {
+		if i >= 0 && initAvail > initMinRes {
 			f.preloadFloatConst(storage{kind: stConst, typ: cand[i].typ, cval: cand[i].bits})
+			initAvail--
 		}
 	}
 	// Keep a few additional genuinely repeated constants when the FP register
@@ -405,6 +418,17 @@ func (f *fn) preloadFloatConsts(code []byte) {
 		f.stats.peep("fp-cache-extra-repeated")
 	}
 	f.suppressFloatLiteral = oldSuppress
+}
+
+func (f *fn) countFreeFPRegs() int {
+	n := 0
+	blocked := f.blockedFRegs(0)
+	for _, reg := range fpAllocRegs {
+		if !blocked.has(reg) && f.fregUser[reg] == nilNodeID {
+			n++
+		}
+	}
+	return n
 }
 
 // pushFReg pushes a V-resident float value of the given type.

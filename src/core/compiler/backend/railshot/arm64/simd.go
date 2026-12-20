@@ -852,20 +852,16 @@ func (f *fn) v128RelaxedMadd(f64, neg bool) {
 	f.fpinned = f.fpinned.add(xb)
 	xc := f.materializeV128(cElem)
 
-	f.a.NeonFmul(xa, xa, xb, f64)
+	if neg {
+		f.a.NeonFmls(xc, xa, xb, f64) // relaxed_nmadd: c - (a * b) via fused NEON FMLS
+	} else {
+		f.a.NeonFmla(xc, xa, xb, f64) // relaxed_madd: c + (a * b) via fused NEON FMLA
+	}
 	f.fpinned = f.fpinned.remove(xb)
 	f.releaseF(xb)
-	if neg {
-		f.a.NeonFsub(xc, xc, xa, f64) // relaxed_nmadd: c - (a * b), without FMA.
-		f.fpinned = f.fpinned.remove(xa)
-		f.releaseF(xa)
-		f.pushVReg(xc)
-		return
-	}
-	f.a.NeonFadd(xa, xa, xc, f64)
-	f.releaseF(xc)
 	f.fpinned = f.fpinned.remove(xa)
-	f.pushVReg(xa)
+	f.releaseF(xa)
+	f.pushVReg(xc)
 }
 
 // v128I32x4TruncSat is a unary v128 op (one v128 in, one v128 out): for f32

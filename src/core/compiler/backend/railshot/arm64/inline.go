@@ -813,6 +813,7 @@ func (f *fn) inlineBodyCtrl(t *inlineTarget) error {
 	}
 	defer f.restoreInlineReadonlyPrefix(prefix)
 	f.setFrameBaseTypes(&fr, f.currentLogicalTypes())
+	f.captureGCFrameShape(&fr)
 	f.flush()
 	f.pushCtrl(&fr)
 

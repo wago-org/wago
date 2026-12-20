@@ -1376,7 +1376,8 @@ func (e *irEmitter) emitV128Binary(nd *irNode) {
 	case 65:
 		a.NeonFcmp(d, rA, rB, false, vfcmpEqOQ)
 	case 66:
-		a.NeonFcmp(d, rA, rB, false, vfcmpNeqUQ)
+		a.NeonFcmp(d, rA, rB, false, vfcmpEqOQ)
+		a.NeonNot16b(d, d) // ne = not(eq); the encoder has no native FCMNE
 	case 67:
 		a.NeonFcmp(d, rA, rB, false, vfcmpLtOQ)
 	case 68:
@@ -1388,7 +1389,8 @@ func (e *irEmitter) emitV128Binary(nd *irNode) {
 	case 71:
 		a.NeonFcmp(d, rA, rB, true, vfcmpEqOQ)
 	case 72:
-		a.NeonFcmp(d, rA, rB, true, vfcmpNeqUQ)
+		a.NeonFcmp(d, rA, rB, true, vfcmpEqOQ)
+		a.NeonNot16b(d, d) // ne = not(eq); the encoder has no native FCMNE
 	case 73:
 		a.NeonFcmp(d, rA, rB, true, vfcmpLtOQ)
 	case 74:

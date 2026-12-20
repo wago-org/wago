@@ -1411,6 +1411,30 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool) {
 		if preCount != 1 || preID == railIRNoBlock {
 			continue
 		}
+		// Collect true natural-loop membership via backward BFS from all
+		// backedge predecessors dominated by hdrID, instead of an RPO range
+		// [hdrRPO..endRPO] which can omit loop blocks ordered after a backedge
+		// or include post-loop exit blocks.
+		inLoop := make([]bool, len(f.blocks))
+		inLoop[hdrID] = true
+		var loopWork [32]uint16
+		q := loopWork[:0]
+		for _, p := range hdr.preds {
+			if rpoIdx[p] >= 0 && dominates(hdrID, p) && !inLoop[p] {
+				inLoop[p] = true
+				q = append(q, p)
+			}
+		}
+		for len(q) > 0 {
+			cur := q[len(q)-1]
+			q = q[:len(q)-1]
+			for _, p := range f.blocks[cur].preds {
+				if rpoIdx[p] >= 0 && !inLoop[p] {
+					inLoop[p] = true
+					q = append(q, p)
+				}
+			}
+		}
 		// Check if loop body has any store, call, or global.set.
 		type loopStoreInfo struct {
 			base uint16
@@ -1423,8 +1447,11 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool) {
 		loopHasCall := false
 		var loopWrittenGlobals uint64 // bitmask for globals 0..63
 		loopWritesHighGlobal := false
-		for ri := hdrRPO; ri <= endRPO; ri++ {
-			bid := f.rpo[ri]
+		for bidInt, member := range inLoop {
+			if !member {
+				continue
+			}
+			bid := uint16(bidInt)
 			b := &f.blocks[bid]
 			if alwaysTraps[bid] {
 				continue
@@ -1557,8 +1584,8 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool) {
 		// unconditional loop body block when hdr is a while/for loop-exit guard.
 		if hdr.term == irTermBranch {
 			bodyBlk := railIRNoBlock
-			s0In := hdr.succ0 != railIRNoBlock && rpoIdx[hdr.succ0] > hdrRPO && rpoIdx[hdr.succ0] <= endRPO && f.blocks[hdr.succ0].loopDepth >= hdr.loopDepth
-			s1In := hdr.succ1 != railIRNoBlock && rpoIdx[hdr.succ1] > hdrRPO && rpoIdx[hdr.succ1] <= endRPO && f.blocks[hdr.succ1].loopDepth >= hdr.loopDepth
+			s0In := hdr.succ0 != railIRNoBlock && hdr.succ0 != hdrID && inLoop[hdr.succ0]
+			s1In := hdr.succ1 != railIRNoBlock && hdr.succ1 != hdrID && inLoop[hdr.succ1]
 			if s0In && !s1In && len(f.blocks[hdr.succ0].preds) == 1 {
 				bodyBlk = hdr.succ0
 			} else if s1In && !s0In && len(f.blocks[hdr.succ1].preds) == 1 {
@@ -1589,10 +1616,12 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool) {
 						} else if nd.op == irGlobalGet {
 							if nd.sub == 1 {
 								canHoist = true
-							} else if nd.imm32 < 64 {
-								canHoist = (loopWrittenGlobals & (1 << nd.imm32)) == 0
-							} else {
-								canHoist = !loopWritesHighGlobal
+							} else if !loopHasCall {
+								if nd.imm32 < 64 {
+									canHoist = (loopWrittenGlobals & (1 << nd.imm32)) == 0
+								} else {
+									canHoist = !loopWritesHighGlobal
+								}
 							}
 						}
 					}
@@ -7316,7 +7345,15 @@ func (f *irFunc) promoteLoopGlobals(
 	for _, bid := range bodyRPO {
 		for _, nid := range f.blocks[bid].nodes {
 			nd := &f.nodes[nid]
-			if nd.dead || (nd.op != irGlobalGet && nd.op != irGlobalSet) {
+			if nd.dead {
+				continue
+			}
+			// Calls inside the loop body may observe or mutate module globals,
+			// invalidating SSA loop-Phi promotion across iterations.
+			if nd.op == irCall || nd.op == irCallIndirect {
+				return
+			}
+			if nd.op != irGlobalGet && nd.op != irGlobalSet {
 				continue
 			}
 			g := nd.imm32

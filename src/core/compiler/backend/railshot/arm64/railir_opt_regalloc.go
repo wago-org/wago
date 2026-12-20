@@ -360,6 +360,11 @@ func (f *irFunc) runDCE() {
 		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
+			// Earlier CFG transforms can remove dead nodes from block lists.
+			// Do not revive one as a trap or side-effect root.
+			if nd.dead {
+				continue
+			}
 			if !nd.op.isPure() && nd.op != irLoad && nd.op != irGlobalGet && nd.op != irMemSize {
 				mark(nid)
 			} else if nd.op == irLoad {
@@ -3525,7 +3530,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 						if c.arg1 != railIRNoVal && c.op != irI32Eqz && c.op != irI64Eqz {
 							c.arg1 = mapV(c.arg1)
 						}
-						if c.op == irSelect {
+						if c.op == irSelect || c.op == irV128Ternary || c.op == irMemCopy || c.op == irMemFill {
 							c.arg2 = mapV(c.arg2)
 						}
 					}
@@ -3967,7 +3972,7 @@ func (f *irFunc) unrollCountedLoops() bool {
 			c.physReg = regNone
 			c.homeSlot = railIRNoSlot
 			switch c.op {
-			case irSelect:
+			case irSelect, irV128Ternary, irMemCopy, irMemFill:
 				c.arg0 = mapV(c.arg0)
 				c.arg1 = mapV(c.arg1)
 				c.arg2 = mapV(c.arg2)
@@ -4802,7 +4807,10 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 						hoistInner = true
 					}
 				}
-				if hoistInner {
+				// Large natural loops can carry many independent constants and
+				// live ranges. Keep their constants local to avoid overwhelming
+				// register allocation in nested loops.
+				if hoistInner && len(natBlks) <= 64 {
 					nd.block = preID
 					appendToPreheader(nid)
 					continue
@@ -6987,7 +6995,9 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 	cands := irArenaCap[promoteCand](f.tmpArena, 4)
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
-		if (f.hasAnyLoop && b.loopDepth == 0) || len(b.nodes) < 3 {
+		// Materializing extra host bases in very large blocks creates
+		// overlapping GP live ranges with hundreds of memory operations.
+		if (f.hasAnyLoop && b.loopDepth == 0) || len(b.nodes) < 3 || len(b.nodes) > 256 {
 			continue
 		}
 		tracked = tracked[:0]
@@ -10400,6 +10410,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						}
 					}
 				}
+			}
+			// A phi hint must not reuse a register reserved for a module-global pin.
+			if pick != regNone && !isFloat && excludeGP.has(pick) {
+				pick = regNone
 			}
 			if pick == regNone && iv.hintReg != regNone && !usedMask.has(iv.hintReg) && (!iv.crossCall || !clob.has(iv.hintReg)) && !(noCallee && calleeSavedGP.has(iv.hintReg)) {
 				if isFloat || !excludeGP.has(iv.hintReg) {

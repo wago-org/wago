@@ -525,6 +525,10 @@ func stagedTwoLocalTableShape(m *wasm.Module) error {
 		if exactIndexedTail && k == wasm.InstrReturnCallIndirect {
 			return true
 		}
+		if supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) &&
+			(k == wasm.InstrCallIndirect || k == wasm.InstrReturnCallIndirect) {
+			return true
+		}
 		ok, _ := stagedTwoLocalTableOperation(k)
 		return ok
 	}

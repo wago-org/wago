@@ -973,13 +973,17 @@ func (f *fn) recordGCBranchResultRoots(fr *ctrlFrame, n int, roots []*elem) {
 	}
 }
 
-func frameGCRootFlags(base, suffix []bool) []bool {
+func frameGCRootFlags(base, suffix []bool, baseLen int) []bool {
 	if len(base)+len(suffix) == 0 {
 		return nil
 	}
-	flags := make([]bool, 0, len(base)+len(suffix))
-	flags = append(flags, base...)
-	flags = append(flags, suffix...)
+	prefixLen := len(base)
+	if len(suffix) > 0 && baseLen > prefixLen {
+		prefixLen = baseLen
+	}
+	flags := make([]bool, prefixLen+len(suffix))
+	copy(flags, base)
+	copy(flags[prefixLen:], suffix)
 	return flags
 }
 
@@ -1290,7 +1294,8 @@ func (f *fn) setDepthTypesWithGCRoots(types []machineType, gcRoots []bool) {
 }
 
 // moveSlots copies n canonical slots from [fromBase, fromBase+n) to
-// [toBase, toBase+n). Runs only right after flush, so RAX is free as scratch.
+// [toBase, toBase+n). Avoids clobbering any register currently pinned by a
+// caller (e.g. descriptorRegisterCall pinning code in RAX across flush).
 func (f *fn) moveSlots(fromBase, toBase, n int) {
 	if regallocCheckEnabled {
 		done := f.checkBeginSlots(fromBase, toBase, n)
@@ -1300,9 +1305,18 @@ func (f *fn) moveSlots(fromBase, toBase, n int) {
 	if fromBase == toBase {
 		return
 	}
+	scratch := RAX
+	ownedScratch := false
+	if f.pinned.has(RAX) {
+		scratch = f.allocReg(0)
+		ownedScratch = true
+	}
 	for i := 0; i < n; i++ {
-		f.a.Load64(RAX, RSP, f.spillOff(fromBase+i))
-		f.a.Store64(RSP, f.spillOff(toBase+i), RAX)
+		f.a.Load64(scratch, RSP, f.spillOff(fromBase+i))
+		f.a.Store64(RSP, f.spillOff(toBase+i), scratch)
+	}
+	if ownedScratch {
+		f.release(scratch)
 	}
 }
 
@@ -2488,7 +2502,7 @@ func (f *fn) opElse() error {
 	fr.set(ctrlHasElse, true)
 	f.setDepthTypesWithGCRoots(
 		f.frameDepthTypesForFrame(fr, true),
-		frameGCRootFlags(f.frameBaseGCRoots(fr), f.frameParamGCRoots(fr)),
+		frameGCRootFlags(f.frameBaseGCRoots(fr), f.frameParamGCRoots(fr), fr.height),
 	)
 	// The else body is entered via the if's false edge: locals are exactly in the
 	// header-snapshot state (no code).
@@ -2602,7 +2616,7 @@ func (f *fn) opEnd() error {
 		needLoads := false
 		if f.usesCalls && branchState != nil && entryState != nil {
 			for i := range f.pinnedLocals {
-				if branchState[i] == lsStackReg && entryState[i] == lsMem {
+				if branchState[i] != entryState[i] {
 					needLoads = true
 					break
 				}
@@ -2664,7 +2678,7 @@ func (f *fn) opEnd() error {
 				!(fr.kind == cfIf && !fr.has(ctrlHasElse) && !fr.has(ctrlEntryUnreachable)) &&
 				f.s.canonicalSlots && f.depth() == fr.height+fr.resultN
 			if !reuseFallthrough {
-				f.setDepthTypesWithGCRoots(f.frameDepthTypesForFrame(&fr, false), frameGCRootFlags(baseGCRoots, resultGCRoots))
+				f.setDepthTypesWithGCRoots(f.frameDepthTypesForFrame(&fr, false), frameGCRootFlags(baseGCRoots, resultGCRoots, fr.height))
 			}
 		}
 		if buildfeatures.ExceptionHandling != 0 {
