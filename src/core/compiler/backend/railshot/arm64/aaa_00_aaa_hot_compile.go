@@ -2487,13 +2487,15 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	}
 	f.syncHostSlots = syncHostSlots
 	f.gcTypeSubtypingRefTest = gcTypeSubtypingRefTest
-	if f.threadedMemory0 && buildfeatures.Threads != 0 && f.opt(optSharedMemoryBase) || !guardMode && len(m.Memories) > 0 {
-		if f.gcStructHelpers || f.gcArrayHelpers {
-			// Hard Invariant 1: JIT code in GC modules never writes X18, X27, or X28.
+	sharedBase := f.threadedMemory0 && buildfeatures.Threads != 0 && f.opt(optSharedMemoryBase)
+	if f.gcStructHelpers || f.gcArrayHelpers {
+		// Explicit GC paths read the bound from basedata. Internal GC calls
+		// can preserve X24 independently of the current memory bound.
+		if sharedBase {
 			f.memSizeReg = X24
-		} else {
-			f.memSizeReg = X27 // explicit bounds: X27 = memBytes for the whole module
 		}
+	} else if sharedBase || !guardMode && len(m.Memories) > 0 {
+		f.memSizeReg = X27
 	}
 	if cap(f.localType) < nLocals {
 		f.localType = make([]machineType, nLocals)
