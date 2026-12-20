@@ -97,32 +97,31 @@ func TestGlorpWorkload(t *testing.T) {
 		t.Fatalf("compile: %v", err)
 	}
 	defer compiled.Close()
-	export := os.Getenv("WAGO_GLORP_EXPORT")
-	params, results, err := compiled.Signature(export)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(params) != 0 || len(results) != 1 || (results[0] != wago.ValI32 && results[0] != wago.ValI64) {
-		t.Fatalf("expected a zero-argument integer checksum export, got %v -> %v", params, results)
-	}
 	instance, err := wago.Instantiate(compiled, wago.InstantiateOptions{})
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
 	defer instance.Close()
 
+	export := os.Getenv("WAGO_GLORP_EXPORT")
 	expected := os.Getenv("WAGO_GLORP_EXPECTED")
 	for call := 1; call <= 2; call++ {
-		out, err := instance.Invoke(export)
+		//lint:ignore SA1019 Match the CLI invocation path and get the checksum type.
+		out, err := instance.InvokeValues(context.Background(), export)
 		if err != nil {
 			t.Fatalf("call %d: %v", call, err)
 		}
 		if len(out) != 1 {
 			t.Fatalf("call %d: expected one result, got %v", call, out)
 		}
-		checksum := out[0]
-		if results[0] == wago.ValI32 {
-			checksum = uint64(uint32(checksum))
+		var checksum uint64
+		switch out[0].Type() {
+		case wago.ValI32:
+			checksum = uint64(uint32(out[0].I32()))
+		case wago.ValI64:
+			checksum = uint64(out[0].I64())
+		default:
+			t.Fatalf("call %d: expected an integer checksum, got %s", call, out[0].Type())
 		}
 		if got := strconv.FormatUint(checksum, 10); got != expected {
 			t.Fatalf("call %d: checksum = %s, want %s", call, got, expected)
