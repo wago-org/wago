@@ -14,15 +14,16 @@ import (
 	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 )
 
-// structScalarShortcut reads ordinary numeric fields of final structs. The
-// existing Go helper handles nulls and unsupported layouts.
+// structScalarShortcut reads numeric and collector-reference fields of final
+// structs. Reads need no write barrier. The existing Go helper handles nulls
+// and unsupported layouts.
 func (f *fn) structScalarShortcut(typeIndex, fieldIndex uint32, argSlot int) int {
 	layout, ok := f.gcTypeLayout(typeIndex, wasm.CompStruct)
 	if !ok || !layout.Type.Final || uint64(fieldIndex) >= uint64(len(layout.FieldLayout)) {
 		return -1
 	}
 	field := layout.FieldLayout[fieldIndex]
-	if !field.DirectAccess || (field.Size != 4 && field.Size != 8) {
+	if (!field.DirectAccess && !field.CollectorRef) || (field.Size != 4 && field.Size != 8) {
 		return -1
 	}
 	fieldOff := uint64(gc.PayloadOffset) + uint64(field.Offset)
