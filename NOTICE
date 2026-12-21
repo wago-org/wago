@@ -23,6 +23,15 @@ the following terms:
     Copyright (c) 2026 wasm.fyi contributors
     MIT License (tests/fixtures/wasmfyi/LICENSE)
 
+* GLORP reduced regression fixture
+
+    Copyright (c) 2026 wasm-fyi contributors / JairusSW
+    MIT License (tests/corpus/glorp/LICENSE)
+    tests/corpus/glorp/memory64_merge_result.wat and .wasm are reduced from
+    GLORP's rolling-origin-regression-clang-wasm3 workload.
+    tests/corpus/glorp/memory64_gp_pressure.wat and .wasm are reduced from
+    GLORP's decision-forest-inference-clang-wasm3 workload.
+
 * PDFium application regression fixture (chromium/8111)
 
     Copyright 2014 The PDFium Authors. BSD-style license and dependency notices
