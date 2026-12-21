@@ -387,13 +387,18 @@ func (f *fn) condenseBinary(node *elem, dest Reg) Reg {
 		//  - in-place: reuse an owned-register left as the destination, so the op
 		//    accumulates in place with no preceding mov.
 		if node.deferredOp() == opAdd && left.isValue() && (left.st.kind == stLocalReg || left.st.kind == stGlobReg) && leaRightOK(right) {
-			dest = f.allocReg(0)
-			f.emitLeaAdd(dest, left.st.reg, right, w)
-			f.release(rightReleaseAfter)
-			f.consumeBlockBelow(node)
-			f.occupy(node, dest)
-			node.setDeferredOp(opNone)
-			return dest
+			avoid := maskOf(left.st.reg)
+			if right.st.kind == stReg || right.st.kind == stLocalReg || right.st.kind == stGlobReg {
+				avoid = avoid.add(right.st.reg)
+			}
+			if leaDest := f.allocRegOrNone(avoid); leaDest != regNone {
+				f.emitLeaAdd(leaDest, left.st.reg, right, w)
+				f.release(rightReleaseAfter)
+				f.consumeBlockBelow(node)
+				f.occupy(node, leaDest)
+				node.setDeferredOp(opNone)
+				return leaDest
+			}
 		}
 		if left.isValue() && left.st.kind == stReg {
 			dest = left.st.reg // in-place accumulate (no mov)
@@ -676,6 +681,8 @@ func (f *fn) emitLeaAdd(dst, base Reg, right *elem, w bool) {
 		f.release(right.st.reg)
 	case stLocalReg, stGlobReg:
 		f.a.LeaScaledW(dst, base, right.st.reg, 0, 0, w) // pinned local/global; never released
+	default:
+		panic("amd64: emitLeaAdd unsupported right storage")
 	}
 }
 

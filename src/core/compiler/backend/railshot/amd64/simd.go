@@ -48,7 +48,12 @@ func (f *fn) materializeV128(e *elem) Reg {
 			return x
 		}
 	case stSlot:
+		oldFloor := f.spillFloor
+		if end := e.st.slotIndex() + e.st.typ.stackSlots(); end > f.spillFloor {
+			f.spillFloor = end
+		}
 		x := f.allocFReg(0)
+		f.spillFloor = oldFloor
 		before := f.a.Len()
 		f.mov128LoadDisp(x, RSP, f.spillOff(e.st.slotIndex()))
 		if profileEnabled {
@@ -62,11 +67,16 @@ func (f *fn) materializeV128(e *elem) Reg {
 		f.occupyF(e, x)
 		return x
 	case stLocalReg:
-		// Pinned v128 local: the live value is in its XMM register (the frame slot
-		// may be stale). Copy into an owned scratch so a destructive op on the result
-		// cannot corrupt the local — mirrors arm64 materializeV128 and the scalar
-		// materializeF stLocalReg copy.
-		x := f.allocFReg(0)
+		// Pinned v128 local: if relinquished to its frame slot after being popped
+		// off f.s, reload from its home slot rather than reading the reused XMM.
+		idx := e.st.index()
+		if f.locals[idx].state == lsMem {
+			x := f.allocFReg(0)
+			f.loadFrameVector(x, f.localAddr(idx))
+			f.occupyF(e, x)
+			return x
+		}
+		x := f.allocFReg(maskOf(e.st.reg))
 		before := f.a.Len()
 		f.mov128(x, e.st.reg)
 		if profileEnabled {
@@ -485,6 +495,9 @@ func (f *fn) preloadV128Consts(code []byte) {
 			if cand[i].lo == 0 && cand[i].hi == 0 {
 				continue // the zero const is already a single VPXOR
 			}
+			if f.freeFRegCount() <= 6 {
+				return
+			}
 			x := f.freeFReg(0)
 			if x == regNone {
 				return
@@ -780,7 +793,7 @@ func (f *fn) i8x16Shuffle(r *wasm.Reader, lanes [16]byte) {
 // VEX op. A pinned v128 local is used in place (no copy, not owned); anything else
 // is materialized into an owned scratch.
 func (f *fn) operandRegV128(e *elem) (Reg, bool) {
-	if e.isValue() && e.st.kind == stLocalReg {
+	if e.isValue() && e.st.kind == stLocalReg && f.locals[e.st.index()].state != lsMem {
 		return e.st.reg, false
 	}
 	return f.materializeV128(e), true
@@ -978,6 +991,20 @@ func (f *fn) v128RelaxedMadd(f64, neg bool) {
 	xb := f.materializeV128(bElem)
 	f.fpinned = f.fpinned.add(xb)
 	xc := f.materializeV128(cElem)
+
+	if f.cpuHas(shared.AMD64AVX | shared.AMD64FMA) {
+		if neg {
+			f.a.VFNMAdd231Packed(xc, xa, xb, f64)
+		} else {
+			f.a.VFMAdd231Packed(xc, xa, xb, f64)
+		}
+		f.fpinned = f.fpinned.remove(xb)
+		f.releaseF(xb)
+		f.fpinned = f.fpinned.remove(xa)
+		f.releaseF(xa)
+		f.pushVReg(xc)
+		return
+	}
 
 	f.emitVFPackedMul(xa, xa, xb, f64)
 	f.fpinned = f.fpinned.remove(xb)
@@ -2713,6 +2740,13 @@ func (f *fn) v128StoreLane(r *wasm.Reader, sub uint32) error {
 }
 
 func (f *fn) emitFD(r *wasm.Reader) error {
+	// Protect any spilled operand slots that multi-operand SIMD ops pop off f.s
+	// before materializing, so spillF cannot overwrite an unread sibling slot.
+	oldFloor := f.spillFloor
+	if cur := f.curSpillSlot(); cur > f.spillFloor {
+		f.spillFloor = cur
+	}
+	defer func() { f.spillFloor = oldFloor }()
 	sub, err := r.U32()
 	if err != nil {
 		return err

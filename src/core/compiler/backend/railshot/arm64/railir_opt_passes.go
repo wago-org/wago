@@ -17,12 +17,13 @@ func (f *irFunc) threadConstBranchEdges() bool {
 	if len(f.blocks) < 3 {
 		return false
 	}
-	// Count non-termCond uses of every node so we never bypass a Phi whose value
-	// is still referenced outside M.termCond.
+	// Count all uses, including branch conditions. A Phi may also be the
+	// condition of a different block's branch, so the candidate's own branch
+	// must be its only use.
 	nNodes := len(f.nodes)
 	otherUses := irArenaMake[uint16](f.arena, nNodes)
 	addUse := func(v uint16) {
-		if v != railIRNoVal && int(v) < nNodes {
+		if v != railIRNoVal && int(v) < nNodes && otherUses[v] < 2 {
 			otherUses[v]++
 		}
 	}
@@ -70,7 +71,7 @@ func (f *irFunc) threadConstBranchEdges() bool {
 				}
 			}
 		}
-		if b.term != irTermBranch && b.termCond != railIRNoVal {
+		if b.termCond != railIRNoVal {
 			addUse(b.termCond)
 		}
 	}
@@ -96,7 +97,7 @@ func (f *irFunc) threadConstBranchEdges() bool {
 		}
 		// Require M.termCond to be M's sole live Phi and unused anywhere else.
 		condNd := &f.nodes[m.termCond]
-		if condNd.dead || condNd.op != irPhi || condNd.block != mID || condNd.typ != mtI32 || otherUses[m.termCond] != 0 {
+		if condNd.dead || condNd.op != irPhi || condNd.block != mID || condNd.typ != mtI32 || otherUses[m.termCond] != 1 {
 			continue
 		}
 		livePhis := 0
@@ -2568,6 +2569,24 @@ func (f *irFunc) scheduleTermCondEarly() {
 			continue
 		}
 		holdLast := f.nodes[tc].op.isCompare()
+		if holdLast {
+			// The compare may only be held to the end of the block when no
+			// other node in this block consumes it; otherwise a use would be
+			// scheduled before its definition.
+			for _, nid := range b.nodes {
+				if nid == tc {
+					continue
+				}
+				nd := &f.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				if nd.arg0 == tc || nd.arg1 == tc || nd.arg2 == tc {
+					holdLast = false
+					break
+				}
+			}
+		}
 		nCone, nOther := 0, 0
 		for i := tailStart; i < len(b.nodes); i++ {
 			nid := b.nodes[i]

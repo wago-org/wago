@@ -94,7 +94,8 @@ jobs:
       - name: Install gape CLI for APE standalone tests
         shell: bash
         run: |
-          go install github.com/JairusSW/gape/cmd/gape@latest
+          # Keep the gape command used by the APE smoke tests. Newer releases renamed it.
+          go install github.com/JairusSW/gape/cmd/gape@v0.0.0-20261218204426-456673c55900
           printf '%s\n' "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Run unit and contract tests
         shell: bash

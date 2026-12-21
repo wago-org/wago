@@ -809,7 +809,11 @@ func compileWithValidatedModuleInner(
 	c.GCTypeDescs = gcDescs
 	c.requiredFeatures = requiredByModule
 	c.dynamicImports = importedFuncs > 0
-	c.dynamicFuncrefEscape = referenceSignaturesBuilt && moduleDynamicFuncrefEscapeWithValidation(m, validationAnalysis)
+	if gcOptChanged {
+		c.dynamicFuncrefEscape = referenceSignaturesBuilt && moduleDynamicFuncrefEscape(m)
+	} else {
+		c.dynamicFuncrefEscape = referenceSignaturesBuilt && moduleDynamicFuncrefEscapeWithValidation(m, validationAnalysis)
+	}
 	c.customInstructions = customInstructions
 	c.requiresNotifyPending = cm.AtomicHelperUses&shared.AtomicHelperUsesNotifyPending != 0
 	c.requiresARM64LSE = cm.RequiresARM64LSE

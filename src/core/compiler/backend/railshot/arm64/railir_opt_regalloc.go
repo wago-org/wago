@@ -360,6 +360,11 @@ func (f *irFunc) runDCE() {
 		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
+			// Earlier CFG transforms can remove dead nodes from block lists.
+			// Do not revive one as a trap or side-effect root.
+			if nd.dead {
+				continue
+			}
 			if !nd.op.isPure() && nd.op != irLoad && nd.op != irGlobalGet && nd.op != irMemSize {
 				mark(nid)
 			} else if nd.op == irLoad {
@@ -3157,7 +3162,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 	var curNat uint32
 	natQ := make([]uint16, 0, 16)
 	anyRotated := false
-	for pass := 0; pass < 2; pass++ {
+	for pass := 0; pass < 1; pass++ {
 		if pass > 0 {
 			nBlocks = len(f.blocks)
 			if cap(f.raRPOIdx) < nBlocks {
@@ -3390,9 +3395,10 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 					maxNatBlk = nb
 				}
 			}
-			// Fast check: scan only blocks strictly after hdrID in RPO (since hdrID
-			// dominates every use of hdr.nodes and hdr.phis, no block before hdrRPO
-			// can reference them!).
+			// Scan every reachable block. A loop rotated during the first pass can
+			// leave a later candidate's header nodes referenced by an earlier-RPO
+			// block during the second pass; retiring that header would create a
+			// dangling SSA use.
 			phiNeedsExit := make([]bool, len(phiPairs))
 			badUse := false
 			checkUse := func(useBlk uint16, v uint16) {
@@ -3415,8 +3421,11 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 					}
 				}
 			}
-			for sri := hdrRPO + 1; sri < len(f.rpo) && !badUse; sri++ {
+			for sri := 0; sri < len(f.rpo) && !badUse; sri++ {
 				bid := f.rpo[sri]
+				if bid == hdrID {
+					continue
+				}
 				b := &f.blocks[bid]
 				if b.termCond != railIRNoVal {
 					checkUse(bid, b.termCond)
@@ -3525,7 +3534,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 						if c.arg1 != railIRNoVal && c.op != irI32Eqz && c.op != irI64Eqz {
 							c.arg1 = mapV(c.arg1)
 						}
-						if c.op == irSelect {
+						if c.op == irSelect || c.op == irV128Ternary || c.op == irMemCopy || c.op == irMemFill {
 							c.arg2 = mapV(c.arg2)
 						}
 					}
@@ -3967,7 +3976,7 @@ func (f *irFunc) unrollCountedLoops() bool {
 			c.physReg = regNone
 			c.homeSlot = railIRNoSlot
 			switch c.op {
-			case irSelect:
+			case irSelect, irV128Ternary, irMemCopy, irMemFill:
 				c.arg0 = mapV(c.arg0)
 				c.arg1 = mapV(c.arg1)
 				c.arg2 = mapV(c.arg2)
@@ -4802,7 +4811,10 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 						hoistInner = true
 					}
 				}
-				if hoistInner {
+				// Large natural loops can carry many independent constants and
+				// live ranges. Keep their constants local to avoid overwhelming
+				// register allocation in nested loops.
+				if hoistInner && len(natBlks) <= 64 {
 					nd.block = preID
 					appendToPreheader(nid)
 					continue
@@ -6987,7 +6999,9 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 	cands := irArenaCap[promoteCand](f.tmpArena, 4)
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
-		if (f.hasAnyLoop && b.loopDepth == 0) || len(b.nodes) < 3 {
+		// Materializing extra host bases in very large blocks creates
+		// overlapping GP live ranges with hundreds of memory operations.
+		if (f.hasAnyLoop && b.loopDepth == 0) || len(b.nodes) < 3 || len(b.nodes) > 256 {
 			continue
 		}
 		tracked = tracked[:0]
@@ -8139,7 +8153,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 			return false
 		}
 		sn := &f.nodes[v]
-		if sn.dead || sn.arg1 == railIRNoVal || hasFusedInput(sn) {
+		if sn.dead || sn.arg1 == railIRNoVal || int(sn.arg1) >= n || hasFusedInput(sn) {
 			return false
 		}
 		if !is64 {
@@ -8154,13 +8168,21 @@ func (f *irFunc) markPreRegAllocFusions() {
 			return false
 		}
 		sn := &f.nodes[v]
-		if sn.dead || sn.arg1 == railIRNoVal || hasFusedInput(sn) || f.nodes[sn.arg0].op.isConst() {
+		if sn.dead || hasFusedInput(sn) {
 			return false
 		}
 		if !is64 {
-			return (sn.op == irI32Rotr || sn.op == irI32Rotl) && f.nodes[sn.arg1].op == irConstI32
+			if sn.op != irI32Rotr && sn.op != irI32Rotl {
+				return false
+			}
+			return sn.arg0 != railIRNoVal && int(sn.arg0) < n && !f.nodes[sn.arg0].op.isConst() &&
+				sn.arg1 != railIRNoVal && int(sn.arg1) < n && f.nodes[sn.arg1].op == irConstI32
 		}
-		return (sn.op == irI64Rotr || sn.op == irI64Rotl) && f.nodes[sn.arg1].op == irConstI64
+		if sn.op != irI64Rotr && sn.op != irI64Rotl {
+			return false
+		}
+		return sn.arg0 != railIRNoVal && int(sn.arg0) < n && !f.nodes[sn.arg0].op.isConst() &&
+			sn.arg1 != railIRNoVal && int(sn.arg1) < n && f.nodes[sn.arg1].op == irConstI64
 	}
 	// isFusableMul matches single-use non-constant multiplies for non-adjacent MADD/MSUB.
 	isFusableMul := func(v uint16, is64, allowWidened bool) bool {
@@ -8168,19 +8190,22 @@ func (f *irFunc) markPreRegAllocFusions() {
 			return false
 		}
 		mn := &f.nodes[v]
-		if mn.dead || mn.arg0 == railIRNoVal || mn.arg1 == railIRNoVal {
-			return false
-		}
-		if f.nodes[mn.arg0].op.isConst() || f.nodes[mn.arg1].op.isConst() {
+		if mn.dead {
 			return false
 		}
 		if !is64 {
-			return mn.op == irI32Mul && !hasFusedInput(mn)
+			if mn.op != irI32Mul || hasFusedInput(mn) {
+				return false
+			}
+		} else {
+			if mn.op != irI64Mul || (!allowWidened && hasFusedInput(mn)) {
+				return false
+			}
 		}
-		if mn.op != irI64Mul {
+		if mn.arg0 == railIRNoVal || int(mn.arg0) >= n || mn.arg1 == railIRNoVal || int(mn.arg1) >= n {
 			return false
 		}
-		if !allowWidened && hasFusedInput(mn) {
+		if f.nodes[mn.arg0].op.isConst() || f.nodes[mn.arg1].op.isConst() {
 			return false
 		}
 		return true
@@ -10400,6 +10425,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						}
 					}
 				}
+			}
+			// A phi hint must not reuse a register reserved for a module-global pin.
+			if pick != regNone && !isFloat && excludeGP.has(pick) {
+				pick = regNone
 			}
 			if pick == regNone && iv.hintReg != regNone && !usedMask.has(iv.hintReg) && (!iv.crossCall || !clob.has(iv.hintReg)) && !(noCallee && calleeSavedGP.has(iv.hintReg)) {
 				if isFloat || !excludeGP.has(iv.hintReg) {

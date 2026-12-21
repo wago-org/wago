@@ -14,14 +14,72 @@ import (
 	sha256 "github.com/wago-org/wago/internal/sha256lite"
 )
 
-type structuralCallIdentityCache struct {
-	identities []byte
-	spans      []structuralCallIdentitySpan
+type structuralCallIdentity struct {
+	canonical []byte
+	groups    [][]byte
+	rootID    uint32
+	member    uint32
+	hasMember bool
 }
 
-type structuralCallIdentitySpan struct {
-	start uint32
-	end   uint32
+func (a structuralCallIdentity) equal(b structuralCallIdentity) bool {
+	if a.hasMember != b.hasMember || a.member != b.member || a.rootID != b.rootID {
+		return false
+	}
+	if !a.hasMember {
+		return bytes.Equal(a.canonical, b.canonical)
+	}
+	if len(a.groups) != len(b.groups) {
+		return false
+	}
+	for i := range a.groups {
+		ga, gb := a.groups[i], b.groups[i]
+		if len(ga) != len(gb) {
+			return false
+		}
+		if len(ga) > 0 && &ga[0] == &gb[0] {
+			continue
+		}
+		if !bytes.Equal(ga, gb) {
+			return false
+		}
+	}
+	return true
+}
+
+type structuralGroupBuildCache struct {
+	// rootPayloads caches the built (groups, rootID) per rootGroup for a module.
+	rootPayloads map[uint32]structuralGroupPayload
+	// intern deduplicates identical canonical group encodings by digest so
+	// multiple singleton types referencing a large shared rec-group reuse one
+	// backing byte slice instead of multiplying memory and budget accounting.
+	intern map[[32]byte][][]byte
+}
+
+type structuralGroupPayload struct {
+	groups [][]byte
+	rootID uint32
+}
+
+func (c *structuralGroupBuildCache) internBytes(encoded []byte, digest [32]byte) []byte {
+	if c == nil {
+		return encoded
+	}
+	if c.intern == nil {
+		c.intern = make(map[[32]byte][][]byte)
+	}
+	for _, existing := range c.intern[digest] {
+		if bytes.Equal(existing, encoded) {
+			return existing
+		}
+	}
+	c.intern[digest] = append(c.intern[digest], encoded)
+	return encoded
+}
+
+type structuralCallIdentityCache struct {
+	entries []structuralCallIdentity
+	valid   []bool
 }
 
 type structuralTypeGroupBounds struct {
@@ -48,8 +106,7 @@ var structuralCallIdentitySeenSentinel = &structuralCallIdentityCache{}
 const (
 	maxStructuralCallIdentityCacheBytes    = 64 << 10
 	structuralCallIdentityCacheHeaderBytes = 48
-	structuralCallIdentitySpanBytes        = 8
-	uncachedStructuralCallIdentityEnd      = ^uint32(0)
+	structuralCallIdentitySpanBytes        = 48
 )
 
 func (c *Compiled) prepareStructuralCallIdentities() error {
@@ -77,70 +134,100 @@ func (c *Compiled) prepareStructuralCallIdentities() error {
 		return nil
 	}
 	identityBudget := maxStructuralCallIdentityCacheBytes - structuralCallIdentityCacheHeaderBytes - int(spanBytes)
-	cache := &structuralCallIdentityCache{spans: make([]structuralCallIdentitySpan, len(c.Types))}
+	cache := &structuralCallIdentityCache{
+		entries: make([]structuralCallIdentity, len(c.Types)),
+		valid:   make([]bool, len(c.Types)),
+	}
 	groups := compiledStructuralTypeGroups(c.Types)
+	buildCache := &structuralGroupBuildCache{
+		rootPayloads: make(map[uint32]structuralGroupPayload),
+	}
+	counted := make(map[*byte]bool)
+	usedBytes := 0
 	for i := range c.FuncTypeID {
 		sig, ok := compiledFunctionSignature(c, i)
 		if !ok || !sig.HasTypeIndex || int(sig.TypeIndex) >= len(c.Types) {
 			continue
 		}
-		if cache.spans[sig.TypeIndex].end != 0 {
+		if cache.valid[sig.TypeIndex] {
 			continue
 		}
-		canonical, err := compiledStructuralCallIdentityWithGroups(c, i, groups)
+		id, _, err := compiledStructuralCallIdentityParts(c, i, groups, buildCache)
 		if err != nil {
 			return fmt.Errorf("function %d exact type: %w", i, err)
 		}
-		if len(canonical) > identityBudget-len(cache.identities) {
-			cache.spans[sig.TypeIndex].end = uncachedStructuralCallIdentityEnd
+		charge := id.uniqueByteCharge(counted)
+		if charge > identityBudget-usedBytes {
 			// Later entries cannot all be retained under this budget. Let
 			// registration construct them once with its per-type memo instead of
 			// spending another full graph walk merely to discard each identity.
 			break
 		}
-		start := len(cache.identities)
-		cache.identities = append(cache.identities, canonical...)
-		if cap(cache.identities) > identityBudget {
-			bounded := make([]byte, len(cache.identities))
-			copy(bounded, cache.identities)
-			cache.identities = bounded
-		}
-		end := len(cache.identities)
-		cache.spans[sig.TypeIndex] = structuralCallIdentitySpan{start: uint32(start), end: uint32(end)}
+		id.markCounted(counted)
+		usedBytes += charge
+		cache.entries[sig.TypeIndex] = id
+		cache.valid[sig.TypeIndex] = true
 	}
 	memo.structuralCallIdentities.Store(cache)
 	return nil
 }
 
-func (c *Compiled) cachedStructuralCallIdentity(functionIndex int) ([]byte, bool) {
+func (id structuralCallIdentity) uniqueByteCharge(counted map[*byte]bool) int {
+	if !id.hasMember {
+		if len(id.canonical) > 0 && !counted[&id.canonical[0]] {
+			return len(id.canonical)
+		}
+		return 0
+	}
+	total := 0
+	for _, g := range id.groups {
+		if len(g) > 0 && !counted[&g[0]] {
+			total += len(g)
+		}
+	}
+	return total
+}
+
+func (id structuralCallIdentity) markCounted(counted map[*byte]bool) {
+	if !id.hasMember {
+		if len(id.canonical) > 0 {
+			counted[&id.canonical[0]] = true
+		}
+		return
+	}
+	for _, g := range id.groups {
+		if len(g) > 0 {
+			counted[&g[0]] = true
+		}
+	}
+}
+
+func (c *Compiled) cachedStructuralCallIdentity(functionIndex int) (structuralCallIdentity, bool) {
 	if c.validateMemo == nil {
-		return nil, false
+		return structuralCallIdentity{}, false
 	}
 	// A single acquire load observes one fully constructed immutable cache.
 	cache := c.validateMemo.structuralCallIdentities.Load()
 	if cache == nil || cache == structuralCallIdentitySeenSentinel {
-		return nil, false
+		return structuralCallIdentity{}, false
 	}
 	sig, ok := compiledFunctionSignature(c, functionIndex)
-	if !ok || !sig.HasTypeIndex || int(sig.TypeIndex) >= len(cache.spans) {
-		return nil, false
+	if !ok || !sig.HasTypeIndex || int(sig.TypeIndex) >= len(cache.valid) {
+		return structuralCallIdentity{}, false
 	}
-	span := cache.spans[sig.TypeIndex]
-	if span.end == 0 || span.end == uncachedStructuralCallIdentityEnd {
-		return nil, false
+	if !cache.valid[sig.TypeIndex] {
+		return structuralCallIdentity{}, false
 	}
-	if span.start > span.end || int(span.end) > len(cache.identities) {
-		return nil, false
-	}
-	return cache.identities[span.start:span.end], true
+	return cache.entries[sig.TypeIndex], true
 }
 
 // compiledStructuralCallIdentity reconstructs the exact canonical byte program
 // underlying native structural-key generation from persisted compiled metadata.
 // The store compares these bytes after a fast-key match; no hash width is treated
 // as proof of type equality.
-func compiledStructuralCallIdentity(c *Compiled, functionIndex int) ([]byte, error) {
-	return compiledStructuralCallIdentityWithGroups(c, functionIndex, nil)
+func compiledStructuralCallIdentity(c *Compiled, functionIndex int) (structuralCallIdentity, error) {
+	id, _, err := compiledStructuralCallIdentityParts(c, functionIndex, nil, nil)
+	return id, err
 }
 
 // Keep the bounded encoding operations shared: inlining their growth and error
@@ -166,20 +253,21 @@ func appendCallIdentityU32(dst *[]byte, value uint32) error {
 	return nil
 }
 
-func compiledStructuralCallIdentityWithGroups(c *Compiled, functionIndex int, groups map[uint32]structuralTypeGroupBounds) ([]byte, error) {
+func compiledStructuralCallIdentityParts(c *Compiled, functionIndex int, groups map[uint32]structuralTypeGroupBounds, buildCache *structuralGroupBuildCache) (structuralCallIdentity, uint32, error) {
 	sig, ok := compiledFunctionSignature(c, functionIndex)
 	if !ok {
-		return nil, fmt.Errorf("function %d signature is unavailable", functionIndex)
+		return structuralCallIdentity{}, 0, fmt.Errorf("function %d signature is unavailable", functionIndex)
 	}
 	params, results, err := exactFuncSignature(sig, c.Types)
 	if err != nil {
-		return nil, err
+		return structuralCallIdentity{}, 0, err
 	}
 	if !sig.HasTypeIndex {
-		return encodeFlatCallIdentity(params, results)
+		flat, err := encodeFlatCallIdentity(params, results)
+		return structuralCallIdentity{canonical: flat}, 0, err
 	}
 	if int(sig.TypeIndex) >= len(c.Types) || c.Types[sig.TypeIndex].Kind != CompositeTypeFunction {
-		return nil, fmt.Errorf("function %d type index %d is unavailable", functionIndex, sig.TypeIndex)
+		return structuralCallIdentity{}, 0, fmt.Errorf("function %d type index %d is unavailable", functionIndex, sig.TypeIndex)
 	}
 	rootGroup := c.Types[sig.TypeIndex].RecGroup
 	if groups == nil {
@@ -187,7 +275,7 @@ func compiledStructuralCallIdentityWithGroups(c *Compiled, functionIndex int, gr
 	}
 	rootBounds, foundGroup := groups[rootGroup]
 	if !foundGroup {
-		return nil, fmt.Errorf("function %d recursive type group is unavailable", functionIndex)
+		return structuralCallIdentity{}, 0, fmt.Errorf("function %d recursive type group is unavailable", functionIndex)
 	}
 	rootStart, rootCount := rootBounds.start, rootBounds.count
 	indexed := false
@@ -197,8 +285,38 @@ func compiledStructuralCallIdentityWithGroups(c *Compiled, functionIndex int, gr
 		}
 	}
 	if !indexed && rootCount <= 1 {
-		return encodeFlatCallIdentity(params, results)
+		flat, err := encodeFlatCallIdentity(params, results)
+		return structuralCallIdentity{canonical: flat}, 0, err
 	}
+	if buildCache != nil && buildCache.rootPayloads != nil {
+		if payload, ok := buildCache.rootPayloads[rootGroup]; ok {
+			return structuralCallIdentity{
+				groups:    payload.groups,
+				rootID:    payload.rootID,
+				member:    sig.TypeIndex - uint32(rootStart),
+				hasMember: true,
+			}, rootGroup, nil
+		}
+	}
+	payload, err := compiledStructuralGroupIdentity(c, rootGroup, groups, buildCache)
+	if err != nil {
+		return structuralCallIdentity{}, 0, err
+	}
+	if buildCache != nil {
+		if buildCache.rootPayloads == nil {
+			buildCache.rootPayloads = make(map[uint32]structuralGroupPayload)
+		}
+		buildCache.rootPayloads[rootGroup] = payload
+	}
+	return structuralCallIdentity{
+		groups:    payload.groups,
+		rootID:    payload.rootID,
+		member:    sig.TypeIndex - uint32(rootStart),
+		hasMember: true,
+	}, rootGroup, nil
+}
+
+func compiledStructuralGroupIdentity(c *Compiled, rootGroup uint32, groups map[uint32]structuralTypeGroupBounds, buildCache *structuralGroupBuildCache) (structuralGroupPayload, error) {
 
 	const maxIdentityBytes = 1 << 20
 	type canonicalGroup struct {
@@ -390,6 +508,7 @@ func compiledStructuralCallIdentityWithGroups(c *Compiled, functionIndex int, gr
 		if len(encoded)+4 > maxIdentityBytes-uniqueGraphBytes {
 			return 0, fmt.Errorf("structural call identity exceeds %d bytes", maxIdentityBytes)
 		}
+		encoded = buildCache.internBytes(encoded, digest)
 		uniqueGraphBytes += len(encoded) + 4
 		id := uint32(len(uniqueGroups))
 		uniqueGroups = append(uniqueGroups, canonicalGroup{encoding: encoded, digest: digest})
@@ -399,50 +518,16 @@ func compiledStructuralCallIdentityWithGroups(c *Compiled, functionIndex int, gr
 	}
 	rootID, err := buildGroup(rootGroup)
 	if err != nil {
-		return nil, err
+		return structuralGroupPayload{}, err
 	}
 	if uniqueGraphBytes > maxIdentityBytes-13 {
-		return nil, fmt.Errorf("structural call identity exceeds %d bytes", maxIdentityBytes)
+		return structuralGroupPayload{}, fmt.Errorf("structural call identity exceeds %d bytes", maxIdentityBytes)
 	}
-	out := make([]byte, 0, 64)
-	appendOut := func(b byte) error {
-		if len(out) >= maxIdentityBytes {
-			return fmt.Errorf("structural call identity exceeds %d bytes", maxIdentityBytes)
-		}
-		out = append(out, b)
-		return nil
+	outGroups := make([][]byte, len(uniqueGroups))
+	for i, group := range uniqueGroups {
+		outGroups[i] = group.encoding
 	}
-	appendOutU32 := func(v uint32) error {
-		for shift := uint(0); shift < 32; shift += 8 {
-			if err := appendOut(byte(v >> shift)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := appendOut(0xf5); err != nil {
-		return nil, err
-	}
-	if err := appendOutU32(uint32(len(uniqueGroups))); err != nil {
-		return nil, err
-	}
-	if err := appendOutU32(rootID); err != nil {
-		return nil, err
-	}
-	if err := appendOutU32(sig.TypeIndex - uint32(rootStart)); err != nil {
-		return nil, err
-	}
-	for _, group := range uniqueGroups {
-		if err := appendOutU32(uint32(len(group.encoding))); err != nil {
-			return nil, err
-		}
-		for _, b := range group.encoding {
-			if err := appendOut(b); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return out, nil
+	return structuralGroupPayload{groups: outGroups, rootID: rootID}, nil
 }
 
 func encodeFlatCallIdentity(params, results []ValueTypeDescriptor) ([]byte, error) {

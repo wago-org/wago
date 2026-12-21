@@ -8,15 +8,17 @@
 package wasm
 
 // validateBranchHints checks that every hint names a defined function and an
-// actual if or br_if opcode. The byte-backed decoder has already checked every
-// instruction immediate, but this walk gives the metadata its required exact
-// instruction-boundary check.
+// exact instruction boundary. Per the WebAssembly branch-hinting specification,
+// hints on valid instruction boundaries other than if/br_if (e.g. br, throw,
+// return_call emitted by optimizers or custom WAT annotations) are advisory and
+// ignored rather than rejecting the module.
 func validateBranchHints(m *Module) error {
 	if len(m.BranchHints) == 0 {
 		return nil
 	}
 	imported := m.ImportedFuncCount()
 	classifier := NewModuleInstructionClassifier(m, true)
+	keptFuncs := m.BranchHints[:0]
 	for _, funcs := range m.BranchHints {
 		if funcs.FuncIndex < uint32(imported) {
 			return &DecodeError{Code: ErrInvalidSection}
@@ -28,6 +30,7 @@ func validateBranchHints(m *Module) error {
 		fn := m.Code[localIndex]
 		r := NewReader(fn.BodyBytes)
 		var imm InstructionImmediate
+		keptHints := funcs.Hints[:0]
 		for _, hint := range funcs.Hints {
 			want := int(hint.Offset) - int(fn.LocalDeclBytes)
 			if want < 0 {
@@ -49,13 +52,18 @@ func validateBranchHints(m *Module) error {
 			if err != nil {
 				return &DecodeError{Code: ErrInvalidSection}
 			}
-			if op != 0x04 && op != 0x0d {
-				return &DecodeError{Code: ErrInvalidSection}
-			}
 			if err := classifier.ClassifyInto(r, op, &imm); err != nil {
 				return &DecodeError{Code: ErrInvalidSection}
 			}
+			if op == 0x04 || op == 0x0d {
+				keptHints = append(keptHints, hint)
+			}
+		}
+		if len(keptHints) > 0 {
+			funcs.Hints = keptHints
+			keptFuncs = append(keptFuncs, funcs)
 		}
 	}
+	m.BranchHints = keptFuncs
 	return nil
 }

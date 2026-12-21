@@ -206,6 +206,7 @@ func compileDirectLazy(
 		BitCountFeatures:     bitCountHostFeaturesSupported(),
 		Workers:              workers,
 		DeferCodeMapping:     true,
+		ImportBindings:       make([]railshotImportBinding, m.ImportedFuncCount()),
 		Optimizations:        cfg.optimizations,
 		OptimizationSnapshot: cfg.optimizationSnapshot,
 		OptimizationDeltas:   cfg.optimizationDeltas,

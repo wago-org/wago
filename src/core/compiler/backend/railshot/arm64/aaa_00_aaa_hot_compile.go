@@ -2187,6 +2187,24 @@ func compileFunc(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, funcIdx i
 	sc.asm.ReserveBranch19 = false
 	sc.forceLargeFrame = false
 	code, relocs, internalOff, err = compileFuncAttempt(m, gcTypeLayouts, funcIdx, hostAdapter, guardMode, boundsFacts, interruptible, modGlobals, hints, immutableTable, importBindings, syncHostCalls, syncHostSlots, gcTypeSubtypingRefTest, gcStructHelpers, gcArrayHelpers, gcFrameRoots, customInstructions, stats, true, inlineTargets, calleeHints, policy, sc)
+	var exhausted regExhausted
+	if errors.As(err, &exhausted) {
+		// A legal expression may still need more transient registers than the
+		// pinning estimate reserved. Compile without optional local pins before
+		// reporting an internal compiler error to the guest.
+		if stats != nil {
+			*stats = CodegenStats{FuncIdx: stats.FuncIdx, Name: stats.Name,
+				RecordSources: stats.RecordSources, FunctionAttempts: stats.FunctionAttempts + 1}
+		}
+		if gcFrameRoots != nil && gcFrameRoots.Candidate {
+			gcFrameRoots.Exact = true
+			gcFrameRoots.ResetSafepoints()
+			gcFrameRoots.ResetCallsites()
+			gcFrameRoots.FrameBytes = 0
+			gcFrameRoots.AdapterReturnOffset = 0
+		}
+		code, relocs, internalOff, err = compileFuncAttempt(m, gcTypeLayouts, funcIdx, hostAdapter, guardMode, boundsFacts, interruptible, modGlobals, hints, immutableTable, importBindings, syncHostCalls, syncHostSlots, gcTypeSubtypingRefTest, gcStructHelpers, gcArrayHelpers, gcFrameRoots, customInstructions, stats, false, inlineTargets, calleeHints, policy, sc)
+	}
 	if errors.Is(err, errSmallFrameOverflow) {
 		sc.forceLargeFrame = true
 		defer func() { sc.forceLargeFrame = false }()
@@ -2487,13 +2505,15 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	}
 	f.syncHostSlots = syncHostSlots
 	f.gcTypeSubtypingRefTest = gcTypeSubtypingRefTest
-	if f.threadedMemory0 && buildfeatures.Threads != 0 && f.opt(optSharedMemoryBase) || !guardMode && len(m.Memories) > 0 {
-		if f.gcStructHelpers || f.gcArrayHelpers {
-			// Hard Invariant 1: JIT code in GC modules never writes X18, X27, or X28.
+	sharedBase := f.threadedMemory0 && buildfeatures.Threads != 0 && f.opt(optSharedMemoryBase)
+	if f.gcStructHelpers || f.gcArrayHelpers {
+		// Explicit GC paths read the bound from basedata. Internal GC calls
+		// can preserve X24 independently of the current memory bound.
+		if sharedBase {
 			f.memSizeReg = X24
-		} else {
-			f.memSizeReg = X27 // explicit bounds: X27 = memBytes for the whole module
 		}
+	} else if sharedBase || !guardMode && len(m.Memories) > 0 {
+		f.memSizeReg = X27
 	}
 	if cap(f.localType) < nLocals {
 		f.localType = make([]machineType, nLocals)
@@ -3497,9 +3517,20 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 		fpPinLimit = basePinnedFLocalRegs
 	} else if !hasCall && hotV128Candidates >= 24 {
 		// Wide vector kernels have short expression trees but large named v128
-		// state. Keeping that state resident is worth the smaller transient pool;
-		// scalar-float kernels retain the measured 15-pin cap below.
-		fpPinLimit = len(pinnedFLocalRegs)
+		// state. Keep a transient V-register floor matching NEON lowering
+		// (v128ConstTransientRegReserve = 7), accounting for V8..V14 reserved
+		// under calleeSavedABI in call-free leaves.
+		maxAllowed := len(fpAllocRegs) - v128ConstTransientRegReserve
+		if f.calleeSavedABI {
+			maxAllowed -= f.calleeSavedFPMask.count()
+		}
+		if maxAllowed > len(pinnedFLocalRegs) {
+			maxAllowed = len(pinnedFLocalRegs)
+		}
+		if maxAllowed < callFreePinnedFLocalRegs {
+			maxAllowed = callFreePinnedFLocalRegs
+		}
+		fpPinLimit = maxAllowed
 		deepV128Pins = true
 		f.stats.peep("deep-v128-local-pins")
 	} else if !hasCall && fpPinLimit > callFreePinnedFLocalRegs {
@@ -4018,12 +4049,16 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, ha
 	}
 	gp, fp = 0, 0
 	moves := f.scratchState().tmpMoves[:0]
+	var fpMovesBuf [8]regMove
+	fpMoves := fpMovesBuf[:0]
 	for i := 0; i < np; i++ {
 		mt := f.localType[i]
 		if mt.isFloat() {
 			src := fpArgRegs[fp]
 			if pr, isFloat, ok := f.pinReg(i); ok && isFloat {
-				a.FMov(pr, src, mt == mtF64)
+				if pr != src {
+					fpMoves = append(fpMoves, regMove{dst: pr, src: src})
+				}
 			} else {
 				a.FStoreDisp(SP, f.localOff(i), src, mt == mtF64)
 			}
@@ -4062,6 +4097,31 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, ha
 		if !mt.isFloat() {
 			gp++
 		}
+	}
+	if len(fpMoves) != 0 {
+		fpSwapSlot := -1
+		fpSwapChains := resolveRegMovesWindow(fpMoves,
+			func(dst, src Reg) { a.FmovReg(dst, src, true) },
+			func(x, y Reg) {
+				if fpSwapSlot < 0 {
+					fpSwapSlot = f.allocSpillSlot()
+				}
+				off := f.spillOff(fpSwapSlot)
+				f.fst(SP, off, x, true)
+				a.FmovReg(x, y, true)
+				f.fld(y, SP, off, true)
+			},
+			func(r0, r1, r2 Reg) {
+				if fpSwapSlot < 0 {
+					fpSwapSlot = f.allocSpillSlot()
+				}
+				off := f.spillOff(fpSwapSlot)
+				f.fst(SP, off, r0, true)
+				a.FmovReg(r0, r1, true)
+				a.FmovReg(r1, r2, true)
+				f.fld(r2, SP, off, true)
+			})
+		f.stats.peepN("machine-swap-chain", fpSwapChains)
 	}
 	var checkMoves func()
 	if regallocCheckEnabled {

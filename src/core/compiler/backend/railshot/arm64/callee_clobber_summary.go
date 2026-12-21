@@ -481,7 +481,7 @@ func arm64ScanClobbersWithBL(code []byte, allowDirectBL bool) (gp, fp regMask) {
 				continue
 			}
 			// SIMD UMOV / SMOV (lane -> GP): 0 Q 001110000 imm5 0 01x1 1 Rn Rd
-			if (w & 0xBFE0DC00) == 0x0E002C00 {
+			if (w & 0xBFE0EC00) == 0x0E002C00 {
 				addGP(w & 31)
 				continue
 			}

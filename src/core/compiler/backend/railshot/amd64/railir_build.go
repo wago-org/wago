@@ -1324,7 +1324,11 @@ func (b *irBuilder) handleEnd() error {
 		b.memEpoch++
 		b.globalEpoch++
 		b.loopDepth--
-		b.fn.blocks[fr.hdrBlk].loopEndBlk = b.curBlk
+		if !b.unreachable && b.curBlk != fr.hdrBlk && len(b.fn.blocks[b.curBlk].nodes) == 0 {
+			b.fn.blocks[b.curBlk].loopDepth = b.loopDepth
+		} else {
+			b.fn.blocks[fr.hdrBlk].loopEndBlk = b.curBlk
+		}
 		if b.unreachable {
 			b.valStack = b.valStack[:fr.stackBase]
 			return nil

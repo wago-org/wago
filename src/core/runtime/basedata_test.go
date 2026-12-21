@@ -61,8 +61,8 @@ func TestBasedataOffsetsMatchWARP(t *testing.T) {
 			t.Errorf("%s offset = %d, want %d", c.name, c.got, c.want)
 		}
 	}
-	if basedataSize != 288 {
-		t.Errorf("basedataSize = %d, want hot-path layout size 288", basedataSize)
+	if basedataSize != abi.BasedataSize {
+		t.Errorf("basedataSize = %d, want layout size %d", basedataSize, abi.BasedataSize)
 	}
 	if basedataSize%16 != 0 {
 		t.Errorf("basedataSize %d is not 16-byte aligned (would misalign linMem)", basedataSize)
@@ -73,7 +73,7 @@ func TestBasedataOffsetsMatchWARP(t *testing.T) {
 	if basedataSize < offTailArgs {
 		t.Errorf("basedataSize %d too small for wrapper-tail scratch ending at -%d", basedataSize, offTailArgs)
 	}
-	if got := offTailArgs - (offImportDispatchPtr + 8); got != abi.TailArgsSlots*8 {
+	if got := offTailArgs - offActualLinMemByteSize64; got != abi.TailArgsSlots*8 {
 		t.Errorf("wrapper-tail scratch bytes = %d, want %d", got, abi.TailArgsSlots*8)
 	}
 }

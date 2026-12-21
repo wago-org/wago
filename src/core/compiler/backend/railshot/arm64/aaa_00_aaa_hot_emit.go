@@ -595,7 +595,13 @@ func (f *fn) tryShiftedRegisterALU(node, left, right *elem, dest Reg) Reg {
 			}
 		}
 	}
-	if !ok || shiftArg == nil || ((op == opAdd || op == opSub) && kind == a64.RegShiftROR) {
+	if !ok || shiftArg == nil || ((op == opAdd || opSub == op) && kind == a64.RegShiftROR) {
+		return regNone
+	}
+	// Pinning rm across a deferred LHS chains one pinned register per tree
+	// level; under tight transient GP budgets, fall back to condenseBinary so
+	// intermediate RHS values can spill instead of exhausting minTransientGP.
+	if (left.isDeferred() || left.st.kind == stMemRef) && f.unblockedGPCount() <= 4 {
 		return regNone
 	}
 
@@ -681,6 +687,9 @@ func (f *fn) tryInvertedLogical(node, left, right *elem, dest Reg) Reg {
 		}
 	}
 	if inverted == nil {
+		return regNone
+	}
+	if (left.isDeferred() || left.st.kind == stMemRef) && f.unblockedGPCount() <= 4 {
 		return regNone
 	}
 	savedPinned := f.pinned
@@ -1137,6 +1146,16 @@ func (f *fn) tryMulAddFuse(node *elem, dest Reg, w bool) Reg {
 	if result := f.tryShiftedMulAdd(node, mul, addend, dest, w); result != regNone {
 		return result
 	}
+	// Ensure enough unblocked transient GP registers remain to materialize the
+	// three operands (plus nested mulAddReadOperand headroom) without exhausting
+	// the transient GP floor.
+	needGP := 3
+	if addend.isDeferred() || f.s.arg0(mul).isDeferred() || f.s.arg1(mul).isDeferred() {
+		needGP = 4
+	}
+	if f.unblockedGPCount() < needGP {
+		return regNone
+	}
 	// Three read-only sources; pin each so materializing the next (e.g. a load or
 	// const) cannot reuse it.
 	savedPinned := f.pinned
@@ -1150,7 +1169,16 @@ func (f *fn) tryMulAddFuse(node *elem, dest Reg, w bool) Reg {
 	f.pinned = f.pinned.add(m)
 	d := dest
 	if d == regNone {
-		d = f.allocReg(0)
+		switch {
+		case ownN:
+			d, ownN = n, false
+		case ownM:
+			d, ownM = m, false
+		case ownRa:
+			d, ownRa = ra, false
+		default:
+			d = f.allocReg(0)
+		}
 	}
 	if node.deferredOp() == opAdd {
 		f.madd(d, n, m, ra, w)
@@ -1158,13 +1186,13 @@ func (f *fn) tryMulAddFuse(node *elem, dest Reg, w bool) Reg {
 		f.msub(d, n, m, ra, w)
 	}
 	f.pinned = savedPinned
-	if ownN {
+	if ownN && n != d {
 		f.release(n)
 	}
-	if ownM && m != n {
+	if ownM && m != n && m != d {
 		f.release(m)
 	}
-	if ownRa && ra != n && ra != m {
+	if ownRa && ra != n && ra != m && ra != d {
 		f.release(ra)
 	}
 	f.stats.peep("mul-add-fuse")
@@ -1181,7 +1209,17 @@ func (f *fn) condenseInto(e *elem, dest Reg) {
 		f.checkUse(e)
 	}
 	if e.isDeferred() {
-		f.condense(e, dest)
+		result := f.condense(e, dest)
+		// Some lowerings need a temporary when dest is also an operand (notably
+		// division). The caller requested the value in dest, so finish that move
+		// after the operands have been consumed.
+		if result != dest {
+			f.a.MovReg64(dest, result)
+			f.release(result)
+			f.invalidateFrameForwardReg(dest)
+			f.regUser[dest] = f.s.id(e)
+			e.st.reg = dest
+		}
 		return
 	}
 	switch e.st.kind {

@@ -12,6 +12,7 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Fixed
 
+- Repair Wasm branch-hint decoding, table64 indirect calls, WasmGC initialization and frame roots, and ARM64/AMD64 native code generation found by GLORP corpus sweeps.
 - Authenticate GitHub API release/update requests (`WAGO_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`), report actionable 403 rate-limit diagnostics, and honor `--channel` / the active channel (`canary` / `beta`) in `wago update manager`.
 
 ## [v0.1.0-beta.18] - 2026-12-16

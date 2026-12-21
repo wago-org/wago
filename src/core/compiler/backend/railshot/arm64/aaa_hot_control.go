@@ -864,7 +864,7 @@ func (f *fn) opElse() error {
 	f.patchBranch19(fr.controlSite, f.a.Len()) // the false edge is a B.cond (imm19)
 	fr.controlSite = -1
 	fr.set(ctrlHasElse, true)
-	f.setDepthTypesWithGCRoots(f.frameDepthTypesForFrame(fr, true), frameGCRootFlags(f.frameBaseGCRoots(fr), f.frameParamGCRoots(fr)))
+	f.setDepthTypesWithGCRoots(f.frameDepthTypesForFrame(fr, true), frameGCRootFlags(f.frameBaseGCRoots(fr), f.frameParamGCRoots(fr), fr.height))
 	// The else body is entered via the if's false edge: locals are exactly in the
 	// header-snapshot state (no code).
 	if f.frameLocalsDie(fr) {

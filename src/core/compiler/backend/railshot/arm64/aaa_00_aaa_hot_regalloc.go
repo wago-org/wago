@@ -176,6 +176,19 @@ func (f *fn) release(r Reg) {
 	}
 }
 
+// unblockedGPCount returns the number of allocatable GP registers not currently
+// pinned, reserved, or bound to pinned locals.
+func (f *fn) unblockedGPCount() int {
+	block := f.pinned.union(f.pinnedLocalMask).union(f.reserved)
+	n := 0
+	for _, r := range gpAlloc {
+		if !block.has(r) {
+			n++
+		}
+	}
+	return n
+}
+
 // allocReg returns a free allocatable GPR, spilling the deepest spillable value
 // on the stack when none is free. Registers in `avoid` (live operands) and
 // f.pinned are never chosen. Prefers freely-allocatable regs over the reserved

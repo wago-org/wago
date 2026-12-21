@@ -310,6 +310,22 @@ func (a *Asm) VFMAdd231SD(dst, s1, s2 Reg) {
 	}
 }
 
+// VFMAdd231Packed computes packed f32x4/f64x2 dst = s1*s2 + dst with one rounding.
+func (a *Asm) VFMAdd231Packed(dst, s1, s2 Reg, f64 bool) {
+	a.vexRR(vexFormat(vexMap0F38, 1, 0, f64), 0xb8, dst, s1, s2)
+	if regallocCheckEnabled {
+		a.regallocKillFP(dst)
+	}
+}
+
+// VFNMAdd231Packed computes packed f32x4/f64x2 dst = -(s1*s2) + dst with one rounding.
+func (a *Asm) VFNMAdd231Packed(dst, s1, s2 Reg, f64 bool) {
+	a.vexRR(vexFormat(vexMap0F38, 1, 0, f64), 0xbc, dst, s1, s2)
+	if regallocCheckEnabled {
+		a.regallocKillFP(dst)
+	}
+}
+
 // VFMemIdx emits scalar AVX arithmetic with a folded indexed memory operand:
 // dst = src1 <op> [base+index+disp].
 func (a *Asm) VFMemIdx(op byte, dst, src1, base, index Reg, disp int32, f64 bool) {

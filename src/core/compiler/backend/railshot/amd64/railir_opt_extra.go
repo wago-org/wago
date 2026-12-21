@@ -1361,7 +1361,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 	var curNat uint32
 	natQ := make([]uint16, 0, 16)
 	anyRotated := false
-	for pass := 0; pass < 2; pass++ {
+	for pass := 0; pass < 1; pass++ {
 		if pass > 0 {
 			nBlocks = len(f.blocks)
 			if cap(f.raRPOIdx) < nBlocks {
@@ -1594,9 +1594,10 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 					maxNatBlk = nb
 				}
 			}
-			// Fast check: scan only blocks strictly after hdrID in RPO (since hdrID
-			// dominates every use of hdr.nodes and hdr.phis, no block before hdrRPO
-			// can reference them!).
+			// Scan every reachable block. A loop rotated during the first pass can
+			// leave a later candidate's header nodes referenced by an earlier-RPO
+			// block during the second pass; retiring that header would create a
+			// dangling SSA use.
 			phiNeedsExit := make([]bool, len(phiPairs))
 			badUse := false
 			checkUse := func(useBlk uint16, v uint16) {
@@ -1619,8 +1620,11 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 					}
 				}
 			}
-			for sri := hdrRPO + 1; sri < len(f.rpo) && !badUse; sri++ {
+			for sri := 0; sri < len(f.rpo) && !badUse; sri++ {
 				bid := f.rpo[sri]
+				if bid == hdrID {
+					continue
+				}
 				b := &f.blocks[bid]
 				if b.termCond != railIRNoVal {
 					checkUse(bid, b.termCond)

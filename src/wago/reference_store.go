@@ -8,7 +8,6 @@
 package wago
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -492,8 +491,8 @@ func (v gcInvocationDomainView) release(owner invocationID) {
 }
 
 type structuralTypeRegistration struct {
-	canonical []byte
-	refs      uint32
+	identity structuralCallIdentity
+	refs     uint32
 }
 
 const maxStructuralCallIdentityRegistrationBytes = 16 << 20
@@ -1253,47 +1252,56 @@ func (s *referenceStore) registerStructuralCallKeysLocked(c *Compiled) ([]uint64
 		keyCapacity = types
 	}
 	keys := make([]uint64, 0, keyCapacity)
-	var identitiesByType map[uint32][]byte
+	var identitiesByType map[uint32]structuralCallIdentity
 	var typeGroups map[uint32]structuralTypeGroupBounds
+	var buildCache *structuralGroupBuildCache
+	countedCanonical := make(map[*byte]bool)
 	identityBytes := 0
 	for i, key := range c.FuncTypeID {
-		canonical, cached := c.cachedStructuralCallIdentity(i)
+		id, cached := c.cachedStructuralCallIdentity(i)
 		if !cached {
 			sig, sigOK := compiledFunctionSignature(c, i)
 			if sigOK && sig.HasTypeIndex {
-				canonical = identitiesByType[sig.TypeIndex]
+				id, cached = identitiesByType[sig.TypeIndex]
 			}
-			if canonical == nil {
+			if !cached {
 				if typeGroups == nil && sigOK && sig.HasTypeIndex {
 					typeGroups = compiledStructuralTypeGroups(c.Types)
 				}
+				if buildCache == nil {
+					buildCache = &structuralGroupBuildCache{}
+				}
 				var err error
-				canonical, err = compiledStructuralCallIdentityWithGroups(c, i, typeGroups)
+				id, _, err = compiledStructuralCallIdentityParts(c, i, typeGroups, buildCache)
 				if err != nil {
 					return nil, fmt.Errorf("wago: function %d exact type: %w", i, err)
 				}
 				if sigOK && sig.HasTypeIndex && len(c.FuncTypeID) > 1 {
 					if identitiesByType == nil {
-						identitiesByType = make(map[uint32][]byte, min(keyCapacity, len(c.Types)))
+						identitiesByType = make(map[uint32]structuralCallIdentity, min(keyCapacity, len(c.Types)))
 					}
-					identitiesByType[sig.TypeIndex] = canonical
+					identitiesByType[sig.TypeIndex] = id
 				}
 			}
 		}
-		exact := structuralTypeRegistration{canonical: canonical}
+		exact := structuralTypeRegistration{identity: id}
 		if prior, ok := candidate[key]; ok {
-			if !bytes.Equal(prior.canonical, exact.canonical) {
+			if !prior.identity.equal(exact.identity) {
 				return nil, fmt.Errorf("wago: native structural type key %#x collides within module", key)
 			}
 			continue
 		}
-		if len(canonical) > maxStructuralCallIdentityRegistrationBytes-identityBytes {
+		charge := id.uniqueByteCharge(countedCanonical)
+		if charge > maxStructuralCallIdentityRegistrationBytes-identityBytes {
 			return nil, fmt.Errorf("wago: structural call identities exceed the %d-byte per-registration budget", maxStructuralCallIdentityRegistrationBytes)
 		}
-		identityBytes += len(canonical)
+		if charge > 0 {
+			id.markCounted(countedCanonical)
+			identityBytes += charge
+		}
 		candidate[key] = exact
 		keys = append(keys, key)
-		if registered, ok := s.typeKeys[key]; ok && !bytes.Equal(registered.canonical, exact.canonical) {
+		if registered, ok := s.typeKeys[key]; ok && !registered.identity.equal(exact.identity) {
 			return nil, fmt.Errorf("wago: native structural type key %#x collides with a distinct store type", key)
 		}
 	}

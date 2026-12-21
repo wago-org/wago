@@ -14,6 +14,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	goruntime "runtime"
 	"unsafe"
 
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
@@ -623,9 +624,13 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 			if !isFloat {
 				e.f.a.Xchg64(m.dst.reg, m.src.reg)
 			} else {
+				// Preserve RAX around FP cycle swaps so live incoming GP params
+				// (intArgRegs[0] == RAX) or live GP values are never clobbered.
+				e.f.a.Push(RAX)
 				e.f.a.MovXmmToGpr(RAX, m.dst.reg, true)
 				e.f.a.FMov(m.dst.reg, m.src.reg, true)
 				e.f.a.MovGprToXmm(m.src.reg, RAX, true)
+				e.f.a.Pop(RAX)
 			}
 			oldDst, oldSrc := m.dst, m.src
 			pending[0] = pending[len(pending)-1]
@@ -1235,16 +1240,22 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 	case irI32Umulh, irI64Umulh:
 		w := nd.op == irI64Umulh
+		r1 := e.loadGP(nd.arg1, RDX)
+		if r1 == RAX {
+			e.rdxVal = railIRNoVal
+			a.MovReg64(RDX, RAX)
+			r1 = RDX
+		}
 		r0 := e.loadGP(nd.arg0, RAX)
 		if r0 != RAX {
-			e.raxVal = railIRNoVal
 			if w {
 				a.MovReg64(RAX, r0)
 			} else {
 				a.MovRegReg32(RAX, r0)
 			}
 		}
-		r1 := e.loadGP(nd.arg1, RDX)
+		e.raxVal = railIRNoVal
+		e.rdxVal = railIRNoVal
 		a.Mul(r1, w)
 		if nd.sub > 0 {
 			a.ShiftImm(5, RDX, nd.sub, w)
@@ -3794,6 +3805,12 @@ func tryCompileRailIR(
 	if sc != nil && sc.policy.CompactNative {
 		return nil, nil, 0, errRailIRFallback
 	}
+	// Very large modules (e.g. 20k+ function AOT binaries) push TinyGo's
+	// precise GC into continuous collection cycles when RailIR runs on every
+	// function; fall back to the single-pass compiler to keep compile time bounded.
+	if goruntime.Compiler == "tinygo" && len(m.Code) >= 8192 {
+		return nil, nil, 0, errRailIRFallback
+	}
 	if gcFrameRoots != nil || gcStructHelpers || gcArrayHelpers || (sc != nil && sc.v6GCABI) {
 		return nil, nil, 0, errRailIRFallback
 	}
@@ -4044,11 +4061,15 @@ func tryCompileRailIR(
 		ir.runDCE()
 	}
 
+	memSizeReserved := (!guardMode || (sc != nil && sc.guardVectorCache)) && len(m.Memories) > 0
 	var excludeGP regMask
 	if !guardMode {
 		excludeGP = excludeGP.add(R15)
 		excludeGP = excludeGP.add(RCX)
 	} else {
+		if memSizeReserved {
+			excludeGP = excludeGP.add(R15)
+		}
 		// Unlock RCX as a 12th allocatable GP register whenever no op in this
 		// function requires RCX as an architectural or scratch register.
 		needsRCX := false
@@ -4135,7 +4156,7 @@ func tryCompileRailIR(
 		immutableTables:   immutableTables,
 		traceFuncIdx:      uint32(m.ImportedFuncCount() + funcIdx),
 	}
-	if guardMode || len(m.Memories) == 0 {
+	if !memSizeReserved {
 		f.memSizeReg = regNone
 	}
 	f.installModuleGlobals(modGlobals)
@@ -4157,7 +4178,7 @@ func tryCompileRailIR(
 		return nil, nil, 0, err
 	}
 	if sc != nil {
-		gp, fp := computeAMD64RailIRClobbers(ir, csGP, csFP, csABI, guardMode)
+		gp, fp := computeAMD64RailIRClobbers(ir, csGP, csFP, csABI, !memSizeReserved)
 		sc.lastRailIRClobber = irCalleeClobber{gp: gp, fp: fp, valid: true}
 	}
 	return f.a.B, f.relocs, internalOff, nil

@@ -108,14 +108,14 @@ const (
 	// ordered by Wasm function-import index.
 	ImportDispatchPtrOffset = 136
 
-	// TailArgsOffset is the end of a fixed 16-slot scratch bank used only while a
-	// wrapper-ABI tail call tears down the current frame and enters the next one.
-	// The bank occupies [linMem-272, linMem-144), immediately below the EH tag-
-	// directory cell, and is reused by every tail step without allocation.
+	// TailArgsOffset is the end of a fixed 128-slot scratch bank used only while
+	// a wrapper-ABI tail call tears down the current frame and enters the next
+	// one. The bank occupies [linMem-1312, linMem-288), immediately below the
+	// fixed basedata fields, and is reused by every tail step without allocation.
 	// TODO(runtime-resource-model): replace this temporary implementation limit
 	// with an instance-owned spill area that stays stable across context switches.
-	TailArgsOffset = 272
-	TailArgsSlots  = 16
+	TailArgsSlots  = 128
+	TailArgsOffset = ActualLinMemByteSize64Offset + TailArgsSlots*8
 
 	// GCNativeViewPtrOffset points at the versioned per-instance collector
 	// metadata view used by checked direct struct/array numeric accesses. It is
@@ -129,7 +129,7 @@ const (
 
 	// EHTagDirPtrOffset points at one exact 64-bit identity per declared/imported
 	// exception tag. It occupies the alignment word immediately above the wrapper-
-	// tail bank, so all 16 staged arguments and the tag directory remain live at
+	// tail bank, so all staged arguments and the tag directory remain live at
 	// the same time during a cross-instance wrapper transfer.
 	EHTagDirPtrOffset = 144
 
@@ -157,8 +157,8 @@ const (
 	ActualLinMemByteSize64Offset = 288
 
 	// BasedataSize keeps the linear-memory base 16-byte aligned after the wago
-	// extension fields, bounded wrapper-tail argument bank, and native GC view.
-	BasedataSize = 288
+	// extension fields, native GC view, and bounded wrapper-tail argument bank.
+	BasedataSize = TailArgsOffset
 )
 
 // TagFuncRefHome combines a canonical home pointer with one authoritative entry

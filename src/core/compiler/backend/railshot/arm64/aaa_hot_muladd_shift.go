@@ -31,6 +31,13 @@ func (f *fn) tryShiftedMulAdd(node, mul, addend *elem, dest Reg, wide bool) Reg 
 	if coefficient <= 2 || (coefficient-1)&(coefficient-2) != 0 {
 		return regNone
 	}
+	needGP := 3
+	if addend.isDeferred() || source.isDeferred() {
+		needGP = 4
+	}
+	if f.unblockedGPCount() < needGP {
+		return regNone
+	}
 	saved := f.pinned
 	ra, ownRa := f.mulAddReadOperand(addend)
 	f.pinned = f.pinned.add(ra)
@@ -38,7 +45,11 @@ func (f *fn) tryShiftedMulAdd(node, mul, addend *elem, dest Reg, wide bool) Reg 
 	f.pinned = f.pinned.add(x)
 	d := dest
 	if d == regNone {
-		d = f.allocReg(0)
+		if ownX && x != ra {
+			d, ownX = x, false
+		} else {
+			d = f.allocReg(0)
+		}
 	}
 	product := d
 	if product == ra {

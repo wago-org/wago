@@ -1062,7 +1062,10 @@ func (f *fn) emitWrapperCall(ft *wasm.CompType, emitCall func()) {
 		resultSlots += mtOf(rt).stackSlots()
 	}
 
-	f.flush()                   // all operands to canonical slots; args start at slotOf[d-p]
+	f.flush() // all operands to canonical slots; args start at slotOf[d-p]
+	// Store dirty pinned locals BEFORE storeModuleGlobals(X9) and call-setup
+	// writes: a pinned local may reside in X9 and be clobbered by setup itself.
+	f.spillLocalsForCall()
 	f.storePinnedGlobals(false) // spill value-pinned globals to their cells before the call
 	f.storeModuleGlobals(X9)    // wrapper callee's offset-0 prologue reloads from the cells
 
@@ -1074,10 +1077,6 @@ func (f *fn) emitWrapperCall(ft *wasm.CompType, emitCall func()) {
 	if p > 0 {
 		argOff = f.spillOff(int(slotOf[d-p]))
 	}
-	// Store dirty pinned locals BEFORE the call-setup writes below: a pinned
-	// local may be clobbered by the setup itself. Lazy reload on the next read —
-	// WARP's STACK_REG.
-	f.spillLocalsForCall()
 	f.a.LeaSP(X0, argOff)                 // args = &first arg slot
 	f.a.LeaSP(X3, f.spillOff(resultSlot)) // results = &slot top
 	f.a.MovReg64(X1, linMemReg)           // linMem (kept in linMemReg); trap ptr lives in basedata

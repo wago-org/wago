@@ -91,6 +91,9 @@ func (f *fn) tryMaskedEqzToFlags(node *elem) (Cond, bool) {
 			f.release(x)
 		}
 	} else {
+		if left.isDeferred() && f.unblockedGPCount() < 5 {
+			return 0, false
+		}
 		// Match the ordinary deferred RHS-first realization order.
 		inverted := invertedOperand(f.s, right, inner.st.typ)
 		source := right
@@ -249,7 +252,7 @@ func (f *fn) condenseToFlags(node *elem) Cond {
 		}
 		return cc
 	}
-	if node.deferredOp() == opOr {
+	if node.deferredOp() == opAnd || node.deferredOp() == opOr {
 		r := f.condense(node, regNone)
 		f.a.CmpImm32(r, 0)
 		f.release(r)
