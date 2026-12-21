@@ -8153,7 +8153,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 			return false
 		}
 		sn := &f.nodes[v]
-		if sn.dead || sn.arg1 == railIRNoVal || hasFusedInput(sn) {
+		if sn.dead || sn.arg1 == railIRNoVal || int(sn.arg1) >= n || hasFusedInput(sn) {
 			return false
 		}
 		if !is64 {
@@ -8168,13 +8168,21 @@ func (f *irFunc) markPreRegAllocFusions() {
 			return false
 		}
 		sn := &f.nodes[v]
-		if sn.dead || sn.arg1 == railIRNoVal || hasFusedInput(sn) || f.nodes[sn.arg0].op.isConst() {
+		if sn.dead || hasFusedInput(sn) {
 			return false
 		}
 		if !is64 {
-			return (sn.op == irI32Rotr || sn.op == irI32Rotl) && f.nodes[sn.arg1].op == irConstI32
+			if sn.op != irI32Rotr && sn.op != irI32Rotl {
+				return false
+			}
+			return sn.arg0 != railIRNoVal && int(sn.arg0) < n && !f.nodes[sn.arg0].op.isConst() &&
+				sn.arg1 != railIRNoVal && int(sn.arg1) < n && f.nodes[sn.arg1].op == irConstI32
 		}
-		return (sn.op == irI64Rotr || sn.op == irI64Rotl) && f.nodes[sn.arg1].op == irConstI64
+		if sn.op != irI64Rotr && sn.op != irI64Rotl {
+			return false
+		}
+		return sn.arg0 != railIRNoVal && int(sn.arg0) < n && !f.nodes[sn.arg0].op.isConst() &&
+			sn.arg1 != railIRNoVal && int(sn.arg1) < n && f.nodes[sn.arg1].op == irConstI64
 	}
 	// isFusableMul matches single-use non-constant multiplies for non-adjacent MADD/MSUB.
 	isFusableMul := func(v uint16, is64, allowWidened bool) bool {
@@ -8182,19 +8190,22 @@ func (f *irFunc) markPreRegAllocFusions() {
 			return false
 		}
 		mn := &f.nodes[v]
-		if mn.dead || mn.arg0 == railIRNoVal || mn.arg1 == railIRNoVal {
-			return false
-		}
-		if f.nodes[mn.arg0].op.isConst() || f.nodes[mn.arg1].op.isConst() {
+		if mn.dead {
 			return false
 		}
 		if !is64 {
-			return mn.op == irI32Mul && !hasFusedInput(mn)
+			if mn.op != irI32Mul || hasFusedInput(mn) {
+				return false
+			}
+		} else {
+			if mn.op != irI64Mul || (!allowWidened && hasFusedInput(mn)) {
+				return false
+			}
 		}
-		if mn.op != irI64Mul {
+		if mn.arg0 == railIRNoVal || int(mn.arg0) >= n || mn.arg1 == railIRNoVal || int(mn.arg1) >= n {
 			return false
 		}
-		if !allowWidened && hasFusedInput(mn) {
+		if f.nodes[mn.arg0].op.isConst() || f.nodes[mn.arg1].op.isConst() {
 			return false
 		}
 		return true

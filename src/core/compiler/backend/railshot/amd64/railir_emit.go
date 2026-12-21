@@ -14,6 +14,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	goruntime "runtime"
 	"unsafe"
 
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
@@ -3802,6 +3803,12 @@ func tryCompileRailIR(
 		return nil, nil, 0, errRailIRFallback
 	}
 	if sc != nil && sc.policy.CompactNative {
+		return nil, nil, 0, errRailIRFallback
+	}
+	// Very large modules (e.g. 20k+ function AOT binaries) push TinyGo's
+	// precise GC into continuous collection cycles when RailIR runs on every
+	// function; fall back to the single-pass compiler to keep compile time bounded.
+	if goruntime.Compiler == "tinygo" && len(m.Code) >= 8192 {
 		return nil, nil, 0, errRailIRFallback
 	}
 	if gcFrameRoots != nil || gcStructHelpers || gcArrayHelpers || (sc != nil && sc.v6GCABI) {

@@ -202,6 +202,11 @@ func (f *irFunc) runDCE() {
 		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
+			// Earlier passes (e.g. forwardDominatedLoads) can mark a load dead
+			// before compaction. Do not revive it as a trap or side-effect root.
+			if nd.dead {
+				continue
+			}
 			if !nd.op.isPure() && nd.op != irLoad && nd.op != irGlobalGet && nd.op != irMemSize {
 				mark(nid)
 			} else if nd.op == irLoad {
