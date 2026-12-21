@@ -1209,7 +1209,17 @@ func (f *fn) condenseInto(e *elem, dest Reg) {
 		f.checkUse(e)
 	}
 	if e.isDeferred() {
-		f.condense(e, dest)
+		result := f.condense(e, dest)
+		// Some lowerings need a temporary when dest is also an operand (notably
+		// division). The caller requested the value in dest, so finish that move
+		// after the operands have been consumed.
+		if result != dest {
+			f.a.MovReg64(dest, result)
+			f.release(result)
+			f.invalidateFrameForwardReg(dest)
+			f.regUser[dest] = f.s.id(e)
+			e.st.reg = dest
+		}
 		return
 	}
 	switch e.st.kind {

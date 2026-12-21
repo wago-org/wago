@@ -98,27 +98,14 @@ func (f *fn) verifyFrameForwardSlot(startPC uint32, source Reg, targetOff int32)
 	return true
 }
 
-// liveCacheRegMask returns a soft-avoid mask of registers currently holding
-// basic-block frame-forward or linear-memory load-cache entries, so allocReg
-// avoids immediately clobbering a cached unpinned local when other free GP
-// registers exist.
+// liveCacheRegMask preserves the structural base. Speculative frame and
+// linear-memory load caches verify their source registers at each use, so
+// avoiding those registers during allocation is unnecessary and can disturb
+// live argument placement.
 func (f *fn) liveCacheRegMask() regMask {
 	var m regMask
-	if f.frameForwardEnd != 0 {
-		m = m.add(f.frameForwardReg)
-	}
 	if f.v6StructBaseLocal != 0 {
 		m = m.add(X15)
-	}
-	for i := range f.frameFwdExtra {
-		if f.frameFwdExtra[i].end != 0 {
-			m = m.add(f.frameFwdExtra[i].reg)
-		}
-	}
-	for i := range f.memLoadCache {
-		if f.memLoadCache[i].endPC != 0 {
-			m = m.add(f.memLoadCache[i].reg)
-		}
 	}
 	return m
 }
