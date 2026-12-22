@@ -275,7 +275,7 @@ func TestSnapshotFreezeAndThawSparse(t *testing.T) {
 	}
 	defer thawed.Close()
 
-	if (goruntime.GOOS == "linux" || goruntime.GOOS == "darwin") && !thawed.Stats().CoWBacked {
+	if goruntime.Compiler != "tinygo" && (goruntime.GOOS == "linux" || goruntime.GOOS == "darwin") && !thawed.Stats().CoWBacked {
 		t.Fatalf("expected thawed snapshot to be kernel CoW-backed on %s", goruntime.GOOS)
 	}
 

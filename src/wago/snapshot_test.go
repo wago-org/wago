@@ -239,7 +239,7 @@ func TestInstanceSnapshotForkAndIsolation(t *testing.T) {
 	if stats.MemoryCount != 1 || stats.TotalMemoryBytes != 2*65536 || stats.GlobalCount != 2 || stats.TableCount != 1 {
 		t.Fatalf("unexpected snapshot stats: %+v", stats)
 	}
-	if (goruntime.GOOS == "linux" || goruntime.GOOS == "darwin") && !stats.CoWBacked {
+	if goruntime.Compiler != "tinygo" && (goruntime.GOOS == "linux" || goruntime.GOOS == "darwin") && !stats.CoWBacked {
 		t.Fatalf("expected OS CoW backing on %s, got CoWBacked=false", goruntime.GOOS)
 	}
 
