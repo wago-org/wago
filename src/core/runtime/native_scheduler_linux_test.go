@@ -14,15 +14,26 @@ func TestForeignCallAllowsGoGCWithOneP(t *testing.T) {
 	previous := grt.GOMAXPROCS(1)
 	defer grt.GOMAXPROCS(previous)
 	eng, jm, ar := fixture(t)
-	// A bounded 40ms nanosleep on the foreign stack. This fixture never waits on
-	// the observer, so a regression returns a diagnostic instead of hanging.
-	code, err := mmapExec([]byte{0x31, 0xf6, 0xb8, 35, 0, 0, 0, 0x0f, 0x05, 0xc3})
+	// A bounded 40ms nanosleep on the foreign stack (retrying EINTR with rem=req
+	// so SIGURG preemption does not truncate the sleep before Go GC completes).
+	code, err := mmapExec([]byte{
+		0x48, 0x89, 0xfe, // mov rsi, rdi
+		0xb8, 35, 0, 0, 0, // mov eax, SYS_nanosleep
+		0x0f, 0x05, // syscall
+		0x83, 0xf8, 0xfc, // cmp eax, -EINTR
+		0x74, 0xf4, // je -12
+		0xc3, // ret
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer munmap(code)
+	if err := registerExecutableCode(code); err != nil {
+		t.Fatal(err)
+	}
+	defer unregisterExecutableCode(code)
 	args := ar.Alloc(16)
-	binary.LittleEndian.PutUint64(args[8:], 40000000)
+	binary.LittleEndian.PutUint64(args[8:], 250000000)
 	trap := ar.Alloc(TrapBufferBytes)
 	result := ar.Alloc(16)
 	var collected atomic.Bool
@@ -45,6 +56,10 @@ func TestForeignCallRetainsBufferOwners(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer munmap(code)
+	if err := registerExecutableCode(code); err != nil {
+		t.Fatal(err)
+	}
+	defer unregisterExecutableCode(code)
 	trap := ar.Alloc(TrapBufferBytes)
 	for _, prepared := range []bool{false, true} {
 		var active, early atomic.Bool

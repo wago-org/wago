@@ -94,6 +94,10 @@ var (
 	guardInstalled bool
 )
 
+func init() {
+	resumeTriggerInstallHook = InstallGuardTrapHandler
+}
+
 // registerGuardRegion adds a reservation to the table the handler scans. start is
 // written last so the asm side never sees a half-initialised entry (x86 TSO).
 func registerGuardRegion(start, end, linMem uintptr) error {

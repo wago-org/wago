@@ -69,6 +69,10 @@ var (
 	guardInstalled bool
 )
 
+func init() {
+	resumeTriggerInstallHook = InstallGuardTrapHandler
+}
+
 func registerGuardRegion(start, end, linMem uintptr) error {
 	guardRegionMu.Lock()
 	defer guardRegionMu.Unlock()
