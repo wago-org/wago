@@ -12,6 +12,7 @@ package wago
 import (
 	"context"
 	"errors"
+	goruntime "runtime"
 	"sync"
 	"testing"
 )
@@ -2271,6 +2272,9 @@ func TestGCBugHuntRegressions(t *testing.T) {
 	// concurrent ReleaseGCRef during Dredge execution (zero AB-BA deadlock), and
 	// sibling Instance.Close on a shared Runtime (zero race / use-after-unmap).
 	t.Run("ReentrantRefReturnConcurrentReleaseAndSharedClose", func(t *testing.T) {
+		if goruntime.Compiler == "tinygo" {
+			t.Skip("TinyGo fixed goroutine stacks overflow on deeply reentrant Wasm->host->Wasm->GC frames")
+		}
 		// type 0: (struct (field (mut i32)))
 		// type 1: (func (param i32) (result (ref 0)))
 		// type 2: (func (param (ref 0)) (result i32))
