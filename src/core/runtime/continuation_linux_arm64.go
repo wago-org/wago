@@ -236,12 +236,22 @@ func retireActiveNative(id int, act *nativeActivation) {
 		if idx < maxActiveNativeSlots && atomic.LoadUintptr(&activeNativeSlots[idx]) == ptr {
 			atomic.StoreUintptr(&activeNativeSlots[idx], 0)
 			activeNativeFree = append(activeNativeFree, id)
+			lim := atomic.LoadUint32(&activeNativeLimit)
+			for lim > 0 && atomic.LoadUintptr(&activeNativeSlots[lim-1]) == 0 {
+				lim--
+			}
+			atomic.StoreUint32(&activeNativeLimit, lim)
 		}
 	} else if segIdx-1 < len(activeNativeSegments) {
 		seg := activeNativeSegments[segIdx-1]
 		if idx < maxActiveNativeSlots && atomic.LoadUintptr(&seg.entries[idx]) == ptr {
 			atomic.StoreUintptr(&seg.entries[idx], 0)
 			activeNativeFree = append(activeNativeFree, id)
+			lim := atomic.LoadUint32(&seg.limit)
+			for lim > 0 && atomic.LoadUintptr(&seg.entries[lim-1]) == 0 {
+				lim--
+			}
+			atomic.StoreUint32(&seg.limit, lim)
 		}
 	}
 	activeNativeMu.Unlock()
@@ -277,7 +287,9 @@ func (e *Engine) unregisterNativeActivation() {
 	}
 	act := (*nativeActivation)(offHeapPointer(e.stackTop))
 	atomic.StoreUint32(&act.state, actStateIdle)
-	retireActiveNative(int(act.slotIdx), act)
+	slot := int(act.slotIdx)
+	act.slotIdx = -1
+	retireActiveNative(slot, act)
 }
 
 var (
@@ -346,23 +358,23 @@ func (e *Engine) callResumableP(act *nativeActivation, code, serArgs, linMem, tr
 }
 
 func (e *Engine) enterNative(code, serArgs, linMem, trap, results uintptr) {
-	if linMem == 0 || !pRetainingSchedulerEnabled() {
+	if linMem == 0 || !e.hasNativeActivation() || !pRetainingSchedulerEnabled() {
 		enterNative(code, serArgs, linMem, trap, results, e.stackTop)
 		return
 	}
 	act := (*nativeActivation)(offHeapPointer(e.stackTop))
 	act.linMem = linMem
-	act.state = actStateNative
+	atomic.StoreUint32(&act.state, actStateNative)
 	enterNativeRaw(code, serArgs, linMem, trap, results, e.stackTop)
-	if act.state == actStateYielded {
+	if atomic.LoadUint32(&act.state) == actStateYielded {
 		e.finishYieldLoop(act, e.stackTop, linMem, trap)
 	}
-	act.state = actStateIdle
+	atomic.StoreUint32(&act.state, actStateIdle)
 }
 
 //go:noinline
 func (e *Engine) finishYieldLoop(act *nativeActivation, stackTop, linMem, trap uintptr) {
-	for act.state == actStateYielded {
+	for atomic.LoadUint32(&act.state) == actStateYielded {
 		if trap != 0 && TrapCode(atomic.LoadUint32((*uint32)(offHeapPointer(trap)))) != TrapNone {
 			return
 		}
@@ -375,7 +387,7 @@ func (e *Engine) finishYieldLoop(act *nativeActivation, stackTop, linMem, trap u
 }
 
 func (e *Engine) resumeNative(ctrl, stackTop uintptr) {
-	if ctrl == 0 || !pRetainingSchedulerEnabled() {
+	if ctrl == 0 || !e.hasNativeActivation() || !pRetainingSchedulerEnabled() {
 		resumeNative(ctrl, stackTop)
 		return
 	}
@@ -386,51 +398,51 @@ func (e *Engine) resumeNative(ctrl, stackTop uintptr) {
 	}
 	act := (*nativeActivation)(offHeapPointer(stackTop))
 	act.linMem = linMem
-	act.state = actStateNative
+	atomic.StoreUint32(&act.state, actStateNative)
 	resumeNativeRaw(ctrl, stackTop)
-	if act.state == actStateYielded {
+	if atomic.LoadUint32(&act.state) == actStateYielded {
 		trapPtr := *(*uintptr)(offHeapPointer(linMem - abi.TrapCellPtrOffset))
 		e.finishYieldLoop(act, stackTop, linMem, trapPtr)
 	}
-	act.state = actStateIdle
+	atomic.StoreUint32(&act.state, actStateIdle)
 }
 
 func (e *Engine) enterNativeInt(code, linMem, a0, a1, a2, a3 uintptr) uintptr {
-	if linMem < abi.TrapCellPtrOffset || !pRetainingSchedulerEnabled() {
+	if linMem < abi.TrapCellPtrOffset || !e.hasNativeActivation() || !pRetainingSchedulerEnabled() {
 		return enterNativeInt(code, linMem, a0, a1, a2, a3, e.stackTop)
 	}
 	act := (*nativeActivation)(offHeapPointer(e.stackTop))
 	act.linMem = linMem
-	act.state = actStateNative
+	atomic.StoreUint32(&act.state, actStateNative)
 	res := enterNativeIntRaw(code, linMem, a0, a1, a2, a3, e.stackTop)
-	if act.state == actStateYielded {
+	if atomic.LoadUint32(&act.state) == actStateYielded {
 		trapPtr := *(*uintptr)(offHeapPointer(linMem - abi.TrapCellPtrOffset))
 		res = e.finishIntYieldLoop(act, e.stackTop, linMem, trapPtr, false)
 	}
-	act.state = actStateIdle
+	atomic.StoreUint32(&act.state, actStateIdle)
 	return res
 }
 
 func (e *Engine) enterNativeIntLight(code, linMem, a0, a1, a2, a3 uintptr) uintptr {
-	if linMem < abi.TrapCellPtrOffset || !pRetainingSchedulerEnabled() {
+	if linMem < abi.TrapCellPtrOffset || !e.hasNativeActivation() || !pRetainingSchedulerEnabled() {
 		return enterNativeIntLight(code, linMem, a0, a1, a2, a3, e.stackTop)
 	}
 	act := (*nativeActivation)(offHeapPointer(e.stackTop))
 	act.linMem = linMem
-	act.state = actStateNative
+	atomic.StoreUint32(&act.state, actStateNative)
 	res := enterNativeIntLightRaw(code, linMem, a0, a1, a2, a3, e.stackTop)
-	if act.state == actStateYielded {
+	if atomic.LoadUint32(&act.state) == actStateYielded {
 		trapPtr := *(*uintptr)(offHeapPointer(linMem - abi.TrapCellPtrOffset))
 		res = e.finishIntYieldLoop(act, e.stackTop, linMem, trapPtr, true)
 	}
-	act.state = actStateIdle
+	atomic.StoreUint32(&act.state, actStateIdle)
 	return res
 }
 
 //go:noinline
 func (e *Engine) finishIntYieldLoop(act *nativeActivation, stackTop, linMem, trapPtr uintptr, light bool) uintptr {
 	var res uintptr
-	for act.state == actStateYielded {
+	for atomic.LoadUint32(&act.state) == actStateYielded {
 		if trapPtr != 0 && TrapCode(atomic.LoadUint32((*uint32)(offHeapPointer(trapPtr)))) != TrapNone {
 			return 0
 		}

@@ -335,3 +335,65 @@ func TestLinuxAMD64MultiGuestNoThreadExplosion(t *testing.T) {
 		t.Fatalf("unexpected thread growth under P-retaining scheduler: delta=%d", delta)
 	}
 }
+
+func TestLinuxAMD64ActiveNativeLimitShrinksAfterBurst(t *testing.T) {
+	baseLimit := atomic.LoadUint32(&activeNativeLimit)
+	engines := make([]*Engine, 32)
+	for i := range engines {
+		e, err := NewEngine()
+		if err != nil {
+			t.Fatal(err)
+		}
+		engines[i] = e
+	}
+	peakLimit := atomic.LoadUint32(&activeNativeLimit)
+	if peakLimit < baseLimit+32 {
+		t.Fatalf("expected activeNativeLimit >= %d during burst, got %d", baseLimit+32, peakLimit)
+	}
+	for _, e := range engines {
+		e.Close()
+	}
+	afterLimit := atomic.LoadUint32(&activeNativeLimit)
+	if afterLimit > baseLimit {
+		t.Fatalf("activeNativeLimit did not shrink after burst: base=%d peak=%d after=%d", baseLimit, peakLimit, afterLimit)
+	}
+	t.Logf("PASS: activeNativeLimit shrank %d -> %d -> %d", baseLimit, peakLimit, afterLimit)
+}
+
+func BenchmarkLinuxAMD64NativeEntryBoundary(b *testing.B) {
+	eng, err := NewEngine()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer eng.Close()
+	jm, err := NewJobMemory(64 << 10)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer jm.Close()
+	ar, err := NewArena(4096)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ar.Close()
+	// Minimal leaf function: xor eax, eax; ret
+	code, err := mmapExec([]byte{0x31, 0xc0, 0xc3})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer munmap(code)
+	args := ar.Alloc(16)
+	trap := ar.Alloc(TrapBufferBytes)
+	res := ar.Alloc(16)
+	codePtr := slicePtr(code)
+	linMem := jm.LinMemBase()
+	if err := eng.Call(codePtr, args, jm.LinearMemory(), trap, res); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := eng.CallPrepared(codePtr, args, linMem, trap, res); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
