@@ -168,7 +168,10 @@ func (d *TypeDesc) ObjectSizeChecked(length uint32) (uint32, bool) {
 	}
 	raw := uint64(ArrayPayloadOffset) + uint64(length)*uint64(d.ElemSize)
 	aligned := (raw + 7) &^ 7
-	if aligned > uint64(^uint32(0)-7) || aligned == 0 {
+	// Bound single-object size well below 4 GiB cage capacity so chunk-size
+	// alignment cannot wrap uint32 and oversized arrays trap cleanly.
+	const maxObjectBytes = 1 << 30 // 1 GiB
+	if aligned > maxObjectBytes || aligned == 0 {
 		return 0, false
 	}
 	return uint32(aligned), true

@@ -15,19 +15,13 @@ import (
 type Profile uint8
 
 const (
-	// ProfileThroughput uses wago's legacy generational collector (retained
-	// temporarily only as a local benchmark baseline).
-	ProfileThroughput Profile = iota
-	// ProfileTiny uses wago's legacy fixed-block collector (retained
-	// temporarily only as a local benchmark baseline).
-	ProfileTiny
-	// ProfileSluice selects the v6 SLUICE zero-thread collector: copying nursery,
-	// opt-in ResetEpoch(), incremental Yuasa SATB major GC, inline decay.
-	ProfileSluice
-	// ProfileDredge selects the v6 DREDGE concurrent collector: Engine worker
+	// ProfileSluice selects the SLUICE zero-thread collector (default): copying
+	// nursery, opt-in ResetEpoch(), incremental Yuasa SATB major GC, inline decay.
+	ProfileSluice Profile = iota
+	// ProfileDredge selects the DREDGE concurrent collector: Engine worker
 	// pool, concurrent Green-Tea SIMD SATB marking, budgeted evacuation.
 	ProfileDredge
-	// ProfileBump selects the v6 bump-only allocator (no collection).
+	// ProfileBump selects the bump-only allocator (no collection).
 	ProfileBump
 )
 
@@ -143,54 +137,16 @@ type Collector struct {
 	nativeView            *NativeCollectorView
 	nativeStructAlloc     nativeStructAllocState
 	nativeLargeArrayAlloc nativeLargeArrayAllocState
-	nativeAllocEpoch      uint32
-	nativeLargeArrayEpoch uint32
-	nurseryGrowthSurvived uint32 // occupies existing padding before types
 	types                 []TypeDesc
 	subtypeIntervals      []uint64 // packed DFS [pre, post] interval by canonical TypeID
-	objectAlign           uint32
-	nurseryGrowthLimit    uint32 // occupies existing padding before nursery
-	nursery               []byte // Eden followed by two survivor semispaces.
-	nurseryBump           uint32
-	survivorBytes         uint32
-	survivorBump          uint32
-	survivorFrom          uint8
-	tenuringThreshold     uint8
-	arraySlow             uint8 // occupies existing padding before lastFullCollections
-	nurseryGrowthQuiet    uint8
-	lastFullCollections   uint64
-	tiny                  tinyHeap
-	tinyGC                tinyGC
-	throughput            throughputHeap
-	handles               []handleEntry // index 0 is never used; Ref stores index<<1.
-	freeHandles           []uint32
-	nurseryHandles        []uint32 // dense live nursery set; minor collection never scans all old handles
-	mark                  []bool
-	markStack             []uint32 // Throughput tracing stack; Tiny transient-root staging buffer.
-	promotionScratch      []plannedPromotion
-	remembered            []uint32
-	objectCards           []objectCard
-	cardBytes             uint32
-	freeObjectCardSlot    uint32 // one-based tombstone free-list head; links use objectCard.next
-	slotCards             []slotCard
-	globalCardBits        []uint64
-	tableCardBits         []uint64
-	cardFallback          bool // shared full remembered-object/persistent-root scan
 	globalSlots           []Ref
 	tableSlots            []Ref
 	stats                 Stats
-	rootMarkMode          uint8
 	closed                bool
-	majorYoungDirty       bool   // uses padding before checkedHandles
-	structBatch           uint16 // next live-struct batch; uses existing padding; zero selects maximum
-	structBatchFull       uint8  // consecutive full batches before increasing the reservation
-	checkedHandles        *[]uint64
-	// Keep optional proof state last so existing collector field offsets stay fixed.
-	lastCardBounds objectCardBounds
-	majorBlocks    []uint64 // lazy AMD64 full-collection occupancy; one bit per256handles
-	// A validated list-position hint; compaction may move or remove the entry.
-	nativeLargeArrayNurseryIndex int
-	v6                           *v6State
+	checkedEnabled        bool
+	v6Gen                 uint64
+	checkedGen            map[Ref]uint64
+	v6                    *v6State
 }
 
 const defaultNursery = 64 << 10
@@ -202,107 +158,29 @@ func NewCollector(config Config, types []TypeDesc) (*Collector, error) {
 	if err := ValidateNativeABI(); err != nil {
 		return nil, err
 	}
-	autoNursery := nativeCollectorFastPaths && config.Profile == ProfileThroughput &&
-		config.NurseryBytes == 0 && config.SurvivorBytes == 0 && config.StressNurseryBytes == 0 &&
-		config.ThroughputHeapBytes == 0 && config.LargeObjectBytes == 0 && config.MinorPauseTargetMicros == 0 &&
-		!config.DisableCollection && !config.DisableMovingNursery && !config.CollectEveryAlloc && !config.ForceMajorEveryMinor
+	explicitNursery := config.NurseryBytes != 0 || config.StressNurseryBytes != 0
 	var err error
-	if config.Profile.IsV6Profile() {
-		explicitNursery := config.NurseryBytes != 0 || config.StressNurseryBytes != 0
-		config, err = normalizeConfig(config)
-		if err != nil {
-			return nil, err
-		}
-		if !explicitNursery {
-			config.NurseryBytes = 0
-		}
-		return newV6Collector(config, types)
-	}
 	config, err = normalizeConfig(config)
 	if err != nil {
 		return nil, err
 	}
-	if config.Profile == ProfileTiny {
-		return newTinyCollector(config, types)
+	if !explicitNursery {
+		config.NurseryBytes = 0
 	}
-	if config.LargeObjectBytes == 0 {
-		config.LargeObjectBytes = defaultLarge
-	}
-	if err := ValidateTypeDescs(types); err != nil {
-		return nil, err
-	}
-	objectAlign := requiredObjectAlignment(types)
-	if objectAlign < 16 {
-		// Runtime GC domains may append canonically distinct module types after
-		// construction. Wasm storage alignment is capped at v128's 16 bytes, so
-		// reserving that alignment once avoids relocating a live nursery later.
-		objectAlign = 16
-	}
-	nurseryBackingBytes := align(config.NurseryBytes, 16) + 2*config.SurvivorBytes
-	c := &Collector{
-		cfg: config, types: append([]TypeDesc(nil), types...), objectAlign: objectAlign,
-		nursery: makeAlignedBytes(nurseryBackingBytes, uintptr(objectAlign)), survivorBytes: config.SurvivorBytes,
-		tenuringThreshold: defaultTenuringThreshold, handles: []handleEntry{{}}, cardBytes: defaultThroughputCardBytes,
-	}
-	for i := range c.types {
-		c.types[i].checkScanPlan()
-	}
-	if config.DisableMovingNursery || config.SurvivorBytes == 0 {
-		c.tenuringThreshold = 1
-	}
-	if autoNursery {
-		c.nurseryGrowthLimit = 2 << 20
-	}
-
-	if err := c.initSubtypeIntervals(); err != nil {
-		return nil, err
-	}
-	if err := c.throughput.Init(config); err != nil {
-		return nil, err
-	}
-	c.initNativeView()
-	return c, nil
+	return newV6Collector(config, types)
 }
 
 // Close releases heap backing storage and makes live heap operations return
 // errCollectorClosed. It is idempotent; Stats remains safe for post-close
 // counters, while unchecked root-slot reads return null after slots are released.
 func (c *Collector) Close() {
-	if c.v6 != nil {
-		c.v6Close()
-		c.closed = true
+	if c == nil || c.closed {
 		return
 	}
-	c.notifyCollectorClosed()
-	c.discardNativeStructHandles()
-	c.discardNativeLargeArrayAllocation()
-	c.stats.LiveObjects = 0
+	if c.v6 != nil {
+		c.v6Close()
+	}
 	c.closed = true
-	c.nursery = nil
-	c.tiny.Close()
-	c.throughput.Close()
-	c.handles = nil
-	c.checkedHandles = nil
-	c.freeHandles = nil
-	c.nurseryHandles = nil
-	c.mark = nil
-	c.majorBlocks = nil
-	c.majorYoungDirty = false
-	c.markStack = nil
-	c.subtypeIntervals = nil
-	c.promotionScratch = nil
-	c.remembered = nil
-	c.lastCardBounds = objectCardBounds{}
-	c.objectCards = nil
-	c.freeObjectCardSlot = 0
-	c.slotCards = nil
-	c.globalCardBits = nil
-	c.tableCardBits = nil
-	c.globalSlots = nil
-	c.tableSlots = nil
-	c.refreshNativeView()
-	c.tinyGC.color = nil
-	c.tinyGC.grayStack = nil
 }
 
 // AddTypes appends immutable Runtime-domain type descriptors without relocating
@@ -317,54 +195,7 @@ func (c *Collector) AddTypes(types []TypeDesc) error {
 	if len(types) == 0 {
 		return nil
 	}
-	if c.v6 != nil {
-		return c.v6AddTypes(types)
-	}
-	oldCount := len(c.types)
-	combined := append(c.types, types...)
-	if err := validateTypeDescsFrom(combined, oldCount); err != nil {
-		// append may reuse the collector's backing array. Rejected fields must
-		// not remain reachable through its unused capacity.
-		clear(combined[oldCount:])
-		return err
-	}
-	requiredAlign := requiredObjectAlignment(types)
-	if requiredAlign > c.objectAlign {
-		clear(combined[oldCount:])
-		return errors.New("gc: appended type alignment exceeds collector backing alignment")
-	}
-	if c.cfg.Profile == ProfileTiny && requiredAlign > c.tiny.blockBytes {
-		clear(combined[oldCount:])
-		return errors.New("gc: appended type alignment exceeds tiny block size")
-	}
-	oldTypes, oldIntervals := c.types, c.subtypeIntervals
-	for i := len(c.types); i < len(combined); i++ {
-		combined[i].checkScanPlan()
-	}
-	c.types = combined
-	independentRoots := true
-	for _, typ := range types {
-		if typ.HasSuper {
-			independentRoots = false
-			break
-		}
-	}
-	if independentRoots && uint64(len(combined))*2 <= uint64(^uint32(0)) {
-		// The old DFS clock ended at twice the old type count. New roots
-		// follow every old tree, so no existing interval changes.
-		for i := oldCount; i < len(combined); i++ {
-			clock := uint64(i) * 2
-			c.subtypeIntervals = append(c.subtypeIntervals, (clock+1)<<32|(clock+2))
-		}
-	} else {
-		if err := c.initSubtypeIntervals(); err != nil {
-			c.types, c.subtypeIntervals = oldTypes, oldIntervals
-			clear(combined[oldCount:])
-			return err
-		}
-	}
-	c.refreshNativeView()
-	return nil
+	return c.v6AddTypes(types)
 }
 
 // CollectsOnAllocation reports whether allocation may trigger collection.
@@ -375,7 +206,7 @@ func (c *Collector) CollectsOnAllocation() bool {
 // Profile reports the collector's immutable barrier/allocation profile.
 func (c *Collector) Profile() Profile {
 	if c == nil {
-		return ProfileThroughput
+		return ProfileSluice
 	}
 	return c.cfg.Profile
 }
@@ -387,47 +218,20 @@ func (c *Collector) errIfClosed() error {
 	return nil
 }
 
-// Stats returns collection/allocation counters. It remains safe after Close;
-// LiveObjects is recomputed from retained handles and is zero once Close releases
-// the handle table.
+func (c *Collector) desc(id TypeID) (TypeDesc, error) {
+	if err := c.errIfClosed(); err != nil {
+		return TypeDesc{}, err
+	}
+	if int(id) >= len(c.types) {
+		return TypeDesc{}, errors.New("gc: unknown type")
+	}
+	return c.types[id], nil
+}
+
+// Stats returns collection/allocation counters. It remains safe after Close.
 func (c *Collector) Stats() Stats {
-	if c.v6 != nil {
-		return c.v6Stats()
+	if c == nil || c.v6 == nil {
+		return Stats{}
 	}
-	s := c.stats
-	if c.nativeStructAlloc.ChunkEnd == 0 {
-		used := min(c.nativeStructAlloc.Cursor, c.nativeStructAlloc.Count, uint32(len(c.nativeStructAlloc.Handles)))
-		s.Allocations += uint64(used)
-	}
-	s.LiveObjects = c.liveCount()
-	if c.nativeView != nil && c.nativeView.deadNurseryCycle() == c.collectionCycle() {
-		s.LiveObjects += c.stats.LiveObjects
-	}
-	s.TenuringThreshold = c.tenuringThreshold
-	return s
-}
-
-func (c *Collector) collectionCycle() uint64 {
-	return c.stats.MinorCollections + c.stats.FullCollections
-}
-
-func (c *Collector) hasPendingDeadNurseryObjects() bool {
-	return c.stats.LiveObjects != 0 && c.nativeView != nil && c.nativeView.deadNurseryCycle() == c.collectionCycle()
-}
-
-// restoreDeadNurseryAccounting keeps pending charges visible when a collection
-// fails before reclaiming nursery bytes. It is called only on cold error paths.
-func (c *Collector) restoreDeadNurseryAccounting() {
-	cycle := c.collectionCycle()
-	if c.nativeView != nil && c.nativeView.deadNurseryCycle() == cycle-1 {
-		c.nativeView.setDeadNurseryCycle(cycle)
-	}
-}
-
-func (v *NativeCollectorView) deadNurseryCycle() uint64 {
-	return v.DeadNurseryCycle
-}
-
-func (v *NativeCollectorView) setDeadNurseryCycle(cycle uint64) {
-	v.DeadNurseryCycle = cycle
+	return c.v6Stats()
 }

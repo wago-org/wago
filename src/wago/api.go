@@ -38,8 +38,6 @@ type GCNativeCodeTelemetry = gc.NativeCodeTelemetry
 const (
 	GCAllocatorPagedSizeClass     = gc.AllocatorPagedSizeClass
 	GCAllocatorTinyFixedBlock     = gc.AllocatorTinyFixedBlock
-	GCProfileThroughput           = gc.ProfileThroughput
-	GCProfileTiny                 = gc.ProfileTiny
 	GCProfileSluice               = gc.ProfileSluice
 	GCProfileDredge               = gc.ProfileDredge
 	GCProfileBump                 = gc.ProfileBump

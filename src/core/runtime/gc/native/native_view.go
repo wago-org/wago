@@ -183,14 +183,6 @@ func ValidateNativeABI() error {
 		unsafe.Offsetof(entry.remembered) != NativeHandleRememberedOffset {
 		return fmt.Errorf("gc: native handle ABI layout mismatch")
 	}
-	var card objectCard
-	if unsafe.Sizeof(card) != NativeObjectCardStride ||
-		unsafe.Offsetof(card.handle) != NativeObjectCardHandleOffset ||
-		unsafe.Offsetof(card.index) != NativeObjectCardStartOffset ||
-		unsafe.Offsetof(card.end) != NativeObjectCardEndOffset ||
-		unsafe.Offsetof(card.next) != NativeObjectCardNextOffset {
-		return fmt.Errorf("gc: native object-card ABI layout mismatch")
-	}
 	var alloc nativeStructAllocState
 	if unsafe.Sizeof(alloc) != NativeStructAllocStateSize ||
 		unsafe.Offsetof(alloc.Epoch) != NativeStructAllocEpochOffset ||
@@ -319,64 +311,14 @@ func (c *Collector) refreshNativeView() {
 	v := c.nativeView
 	v.Version = NativeABIVersion
 	v.HandleStride = NativeHandleStride
-	v.Handles = sliceData(c.handles)
-	v.HandleCount = uint32(len(c.handles))
-	v.Spaces[NativeSpaceNursery] = NativeSpaceView{Base: sliceData(c.nursery), Bytes: uint32(len(c.nursery))}
-	v.Spaces[NativeSpaceOld] = NativeSpaceView{Base: sliceData(c.throughput.mem), Bytes: uint32(len(c.throughput.mem))}
-	v.Spaces[NativeSpaceLarge] = v.Spaces[NativeSpaceOld]
-	v.Spaces[NativeSpaceTiny] = NativeSpaceView{Base: sliceData(c.tiny.mem), Bytes: uint32(len(c.tiny.mem))}
-	v.ObjectCards = sliceData(c.objectCards)
-	v.ObjectCardCount = uint32(len(c.objectCards))
 	v.SubtypeIntervals = sliceData(c.subtypeIntervals)
 	v.SubtypeIntervalCount = uint32(len(c.subtypeIntervals))
-	if c.closed {
-		v.NurseryAllocBytes = 0
-		v.StructAllocState = 0
-		v.StructAllocEpoch = 0
-		v.NurseryBump = 0
-		v.AllocationCount = 0
-		v.NurseryObjectMaxBytes = 0
-		v.setDeadNurseryCycle(0)
-		v.LargeArrayAllocState = 0
-		v.LargeArrayAllocEpoch = 0
-	} else {
-		v.NurseryAllocBytes = c.edenBytes()
-		v.StructAllocState = uintptr(unsafe.Pointer(&c.nativeStructAlloc))
-		v.StructAllocEpoch = uintptr(unsafe.Pointer(&c.nativeAllocEpoch))
-		v.NurseryBump = uintptr(unsafe.Pointer(&c.nurseryBump))
-		v.AllocationCount = uintptr(unsafe.Pointer(&c.stats.Allocations))
-		v.NurseryObjectMaxBytes = c.cfg.LargeObjectBytes
-		v.LargeArrayAllocState = uintptr(unsafe.Pointer(&c.nativeLargeArrayAlloc))
-		v.LargeArrayAllocEpoch = uintptr(unsafe.Pointer(&c.nativeLargeArrayEpoch))
-	}
 	v.RefreshGeneration++
 }
 
-// refreshNativeCards republishes the relocatable object-card backing after
-// append/remove/clear operations. In-place range coalescing needs no refresh.
-func (c *Collector) refreshNativeCards() {
-	if c == nil || c.nativeView == nil {
-		return
-	}
-	v := c.nativeView
-	v.ObjectCards = sliceData(c.objectCards)
-	v.ObjectCardCount = uint32(len(c.objectCards))
-	v.RefreshGeneration++
-}
+func (c *Collector) refreshNativeCards() {}
 
-// refreshNativeHandles updates only allocation-mutated handle metadata. A
-// nursery allocation cannot relocate any heap-space backing, so rewriting all
-// five space descriptors on every hot allocation is redundant. Collection,
-// large-space growth, and Tiny allocation continue to publish the full view.
-func (c *Collector) refreshNativeHandles() {
-	if c == nil || c.nativeView == nil {
-		return
-	}
-	v := c.nativeView
-	v.Handles = sliceData(c.handles)
-	v.HandleCount = uint32(len(c.handles))
-	v.RefreshGeneration++
-}
+func (c *Collector) refreshNativeHandles() {}
 
 // NativeView returns the collector-owned stable metadata view. The returned
 // pointer becomes invalid only after Collector.Close; Close first zeros all

@@ -12,7 +12,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"sync"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	coreruntime "github.com/wago-org/wago/src/core/runtime"
@@ -37,75 +36,81 @@ func setAtomicWaitHelperPanicError(value any, err *error) bool {
 }
 
 type atomicWaitInvocationContext struct {
-	ctx    context.Context
-	cancel context.CancelCauseFunc
-	prev   *atomicWaitInvocationContext
+	ctx  context.Context
+	prev *atomicWaitInvocationContext
 }
-
-var (
-	atomicWaitInvocationMu       sync.Mutex
-	atomicWaitInvocationContexts sync.Map // *Instance -> *atomicWaitInvocationContext
-)
 
 func (in *Instance) needsAtomicWaitContext() bool {
 	return in != nil && in.c != nil && (in.c.usesAtomicWaitHelpers() || in.executionFlags.Load()&executionFlagForeignNativeCalls != 0)
+}
+
+func (in *Instance) waitCloseChan() <-chan struct{} {
+	in.atomicWaitMu.Lock()
+	if in.atomicWaitCloseCh == nil {
+		ch := make(chan struct{})
+		if in.atomicWaitClosed || in.isLogicallyClosed() {
+			close(ch)
+			in.atomicWaitClosed = true
+		}
+		in.atomicWaitCloseCh = ch
+	}
+	ch := in.atomicWaitCloseCh
+	in.atomicWaitMu.Unlock()
+	return ch
 }
 
 func (in *Instance) publishAtomicWaitContext(parent context.Context) func() {
 	if !atomicBlockingWaitRuntimeBuilt || in == nil || in.c == nil || !in.needsAtomicWaitContext() {
 		return noOpCancellationWatch
 	}
+	// Fast path: ordinary Invoke() passes parent == nil; instance close is
+	// observed directly via in.waitCloseChan() with zero allocations and zero locks!
 	if parent == nil {
-		parent = context.Background()
+		return noOpCancellationWatch
 	}
-	ctx, cancel := context.WithCancelCause(parent)
-	state := &atomicWaitInvocationContext{ctx: ctx, cancel: cancel}
-	atomicWaitInvocationMu.Lock()
-	if prev, ok := atomicWaitInvocationContexts.Load(in); ok {
-		state.prev = prev.(*atomicWaitInvocationContext)
-	}
-	atomicWaitInvocationContexts.Store(in, state)
-	atomicWaitInvocationMu.Unlock()
-	// Close can publish the invocation gate immediately before this entry is
-	// installed. Checking after Store closes that missed-cancellation window;
-	// the opposite ordering is caught by cancelAtomicWaitContext's map lookup.
-	if in.isLogicallyClosed() {
-		cancel(errAtomicWaitInstanceClosed)
-	}
+	state := &atomicWaitInvocationContext{ctx: parent}
+	in.atomicWaitMu.Lock()
+	state.prev = in.atomicWaitHead
+	in.atomicWaitHead = state
+	in.atomicWaitMu.Unlock()
 	return func() {
-		atomicWaitInvocationMu.Lock()
-		if cur, ok := atomicWaitInvocationContexts.Load(in); ok && cur == state {
-			if state.prev != nil {
-				atomicWaitInvocationContexts.Store(in, state.prev)
-			} else {
-				atomicWaitInvocationContexts.Delete(in)
-			}
-		} else if ok {
-			for node := cur.(*atomicWaitInvocationContext); node != nil; node = node.prev {
+		in.atomicWaitMu.Lock()
+		if in.atomicWaitHead == state {
+			in.atomicWaitHead = state.prev
+		} else {
+			for node := in.atomicWaitHead; node != nil; node = node.prev {
 				if node.prev == state {
 					node.prev = state.prev
 					break
 				}
 			}
 		}
-		atomicWaitInvocationMu.Unlock()
-		cancel(context.Canceled)
+		in.atomicWaitMu.Unlock()
 	}
 }
 
 func cancelAtomicWaitContext(in *Instance) {
-	if !atomicBlockingWaitRuntimeBuilt {
+	if !atomicBlockingWaitRuntimeBuilt || in == nil {
 		return
 	}
-	atomicWaitInvocationMu.Lock()
-	var head *atomicWaitInvocationContext
-	if state, ok := atomicWaitInvocationContexts.Load(in); ok {
-		head = state.(*atomicWaitInvocationContext)
+	in.atomicWaitMu.Lock()
+	if !in.atomicWaitClosed {
+		in.atomicWaitClosed = true
+		if in.atomicWaitCloseCh != nil {
+			close(in.atomicWaitCloseCh)
+		}
 	}
-	atomicWaitInvocationMu.Unlock()
-	for node := head; node != nil; node = node.prev {
-		node.cancel(errAtomicWaitInstanceClosed)
+	in.atomicWaitMu.Unlock()
+}
+
+func (in *Instance) currentAtomicWaitContext() context.Context {
+	in.atomicWaitMu.Lock()
+	var ctx context.Context
+	if in.atomicWaitHead != nil {
+		ctx = in.atomicWaitHead.ctx
 	}
+	in.atomicWaitMu.Unlock()
+	return ctx
 }
 
 func (in *Instance) dispatchAtomicWaitHelper(helper uint32, args, results []uint64) {
@@ -160,10 +165,11 @@ func (in *Instance) dispatchAtomicWaitHelperContext(helper uint32, args, results
 		}
 		return
 	}
-	if atomicBlockingWaitRuntimeBuilt && atomicBlockingWaitHelper(helper) && ctx == nil {
-		ctx = context.Background()
-		if state, ok := atomicWaitInvocationContexts.Load(in); ok {
-			ctx = state.(*atomicWaitInvocationContext).ctx
+	var closeCh <-chan struct{}
+	if atomicBlockingWaitRuntimeBuilt && atomicBlockingWaitHelper(helper) {
+		closeCh = in.waitCloseChan()
+		if ctx == nil {
+			ctx = in.currentAtomicWaitContext()
 		}
 	}
 	var (
@@ -182,13 +188,13 @@ func (in *Instance) dispatchAtomicWaitHelperContext(helper uint32, args, results
 			err = fmt.Errorf("atomic wait32 helper arity = %d, want 4", len(args))
 			break
 		}
-		result, err = memory.wait32(ctx, in.atomicHelperAddressAt(memoryIndex, args[0], args[3], 4), uint32(args[1]), int64(args[2]))
+		result, err = memory.wait32(ctx, closeCh, in.atomicHelperAddressAt(memoryIndex, args[0], args[3], 4), uint32(args[1]), int64(args[2]))
 	case atomicWait64RuntimeBuilt && helper == shared.AtomicHelperWait64:
 		if len(args) != 4 {
 			err = fmt.Errorf("atomic wait64 helper arity = %d, want 4", len(args))
 			break
 		}
-		result, err = memory.wait64(ctx, in.atomicHelperAddressAt(memoryIndex, args[0], args[3], 8), args[1], int64(args[2]))
+		result, err = memory.wait64(ctx, closeCh, in.atomicHelperAddressAt(memoryIndex, args[0], args[3], 8), args[1], int64(args[2]))
 	default:
 		err = fmt.Errorf("unknown atomic wait helper %d", helper)
 	}

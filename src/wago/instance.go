@@ -100,6 +100,12 @@ type Instance struct {
 	v6RootsDetached   atomic.Bool
 	v6PendingResTypes []ValType // non-nil while bridging ref return values across LeaveNative
 	v6PendingCaptured bool      // true when this invocation actually captured refs into Store.pendingResultRoots
+
+	// Per-instance atomic.wait cancellation state (zero global lock contention).
+	atomicWaitMu      sync.Mutex
+	atomicWaitHead    *atomicWaitInvocationContext
+	atomicWaitCloseCh chan struct{}
+	atomicWaitClosed  bool
 }
 
 // commitGuardedGrowthLocked makes successful private memory.grow effects

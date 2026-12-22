@@ -211,6 +211,7 @@ type (
 	TableMetadata                   = impl.TableMetadata
 	Tag                             = impl.Tag
 	TagMetadata                     = impl.TagMetadata
+	Thread                          = impl.Thread
 	TrapCode                        = impl.TrapCode
 	TrapError                       = impl.TrapError
 	TrapFrame                       = impl.TrapFrame
@@ -324,8 +325,6 @@ const (
 	GCProfileBump                              = impl.GCProfileBump
 	GCProfileDredge                            = impl.GCProfileDredge
 	GCProfileSluice                            = impl.GCProfileSluice
-	GCProfileThroughput                        = impl.GCProfileThroughput
-	GCProfileTiny                              = impl.GCProfileTiny
 	GCRuntimeGenerational                      = impl.GCRuntimeGenerational
 	GCRuntimeIncrementalMarkSweep              = impl.GCRuntimeIncrementalMarkSweep
 	GuestGCArrayExternRef                      = impl.GuestGCArrayExternRef

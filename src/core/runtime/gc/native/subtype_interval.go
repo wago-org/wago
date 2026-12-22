@@ -18,6 +18,15 @@ import (
 // forest and actual is a subtype of required exactly when actual's interval is
 // contained by required's interval. The packed table costs eight bytes per type
 // and replaces unbounded parent-chain walks on dynamic cast/test hot paths.
+func (c *Collector) initSubtypeIntervals() error {
+	intervals, err := buildSubtypeIntervals(c.types)
+	if err != nil {
+		return err
+	}
+	c.subtypeIntervals = intervals
+	return nil
+}
+
 func buildSubtypeIntervals(types []TypeDesc) ([]uint64, error) {
 	n := len(types)
 	if n == 0 {

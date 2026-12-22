@@ -21,7 +21,7 @@ func refArrayInitializerCollector(t testing.TB, profile Profile) *Collector {
 }
 
 func TestRefArrayUsesInitializerAfterRootCallback(t *testing.T) {
-	for _, profile := range []Profile{ProfileThroughput, ProfileTiny} {
+	for _, profile := range []Profile{ProfileSluice, ProfileDredge} {
 		c := refArrayInitializerCollector(t, profile)
 		first, err := c.NewStruct(0)
 		if err != nil {
@@ -48,7 +48,7 @@ func TestRefArrayUsesInitializerAfterRootCallback(t *testing.T) {
 }
 
 func BenchmarkRefArrayWithRoots(b *testing.B) {
-	c := refArrayInitializerCollector(b, ProfileTiny)
+	c := refArrayInitializerCollector(b, ProfileSluice)
 	initial, err := c.NewStruct(0)
 	if err != nil {
 		b.Fatal(err)

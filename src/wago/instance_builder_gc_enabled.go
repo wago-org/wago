@@ -50,16 +50,6 @@ func (b *instanceBuilder) prepareCollector() error {
 		return nil
 	}
 	gcConfig := b.opts.GC
-	if wasmGCBuilt && !gcConfig.Profile.IsV6Profile() && b.c.usesGenericGCExecution() && b.c.genericGCFrameRoots() == nil && !(rv64LegacyGCProductsForImage && rv64FixedRootlessGCProduct(b.c)) {
-		// Generic products outside the validated native root-map slice still do
-		// not publish every native reference at allocating helper safepoints. Keep
-		// them stable and bounded rather than scanning an incomplete frame. The
-		// exact RV64 allocating products have no live native reference across an
-		// allocating helper safepoint; ref.eq publishes table roots separately,
-		// while the local struct/array products allocate before producing a ref.
-		gcConfig.Profile = gc.ProfileThroughput
-		gcConfig.DisableCollection = true
-	}
 	// Atomic waits park while holding an instance-local native execution lease.
 	// Until their compiler callsites publish exact GC frame roots, keep GC+Threads
 	// modules in private collector domains so a same-memory notifier never waits
@@ -102,7 +92,7 @@ func (b *instanceBuilder) prepareCollector() error {
 			return err
 		}
 	}
-	if gcConfig.Profile == gc.ProfileThroughput {
+	if gcConfig.Profile == gc.ProfileSluice {
 		if p, ok := envGCProfileOverride(); ok {
 			gcConfig.Profile = p
 		}
@@ -111,7 +101,6 @@ func (b *instanceBuilder) prepareCollector() error {
 	if err != nil {
 		return err
 	}
-	collector.UseOwnedThroughputBacking()
 	state.collector = collector
 	state.typeMap = mapping
 	state.domainID = newGCDomainIdentity()
