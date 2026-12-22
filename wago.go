@@ -131,6 +131,7 @@ type (
 	InstanceInvokeInterceptor       = impl.InstanceInvokeInterceptor
 	InstanceInvokeObserver          = impl.InstanceInvokeObserver
 	InstanceManager                 = impl.InstanceManager
+	InstanceSnapshot                = impl.InstanceSnapshot
 	Instantiable                    = impl.Instantiable
 	InstantiateOption               = impl.InstantiateOption
 	InstantiateOptions              = impl.InstantiateOptions
@@ -197,6 +198,7 @@ type (
 	RuntimeOption                   = impl.RuntimeOption
 	RuntimeResourceStats            = impl.RuntimeResourceStats
 	SameInvocationReentryScope      = impl.SameInvocationReentryScope
+	SnapshotStats                   = impl.SnapshotStats
 	Stability                       = impl.Stability
 	StorageTypeDescriptor           = impl.StorageTypeDescriptor
 	Table                           = impl.Table
