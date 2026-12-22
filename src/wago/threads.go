@@ -70,7 +70,13 @@ func (rt *Runtime) Spawn(ctx context.Context, mod *Module, export string, args [
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	tctx, cancel := context.WithCancel(ctx)
+	var (
+		tctx   = ctx
+		cancel context.CancelFunc
+	)
+	if ctx.Done() != nil {
+		tctx, cancel = context.WithCancel(ctx)
+	}
 	// Use a lightweight copy of args so caller can reuse its slice immediately.
 	var callArgs []uint64
 	if len(args) > 0 {
@@ -79,18 +85,35 @@ func (rt *Runtime) Spawn(ctx context.Context, mod *Module, export string, args [
 	}
 	inst, err := rt.instantiateForThread(tctx, mod, opts...)
 	if err != nil {
-		cancel()
+		if cancel != nil {
+			cancel()
+		}
 		return nil, err
 	}
 	th := &Thread{
-		done:   make(chan struct{}),
-		cancel: cancel,
+		done: make(chan struct{}),
+		cancel: func() {
+			if cancel != nil {
+				cancel()
+			}
+			_ = inst.Close()
+		},
 	}
 	go func() {
 		defer close(th.done)
-		defer cancel()
+		if cancel != nil {
+			defer cancel()
+		}
 		defer func() { _ = inst.Close() }()
-		out, callErr := inst.InvokeContext(tctx, export, callArgs...)
+		var (
+			out     []uint64
+			callErr error
+		)
+		if tctx.Done() != nil {
+			out, callErr = inst.InvokeContext(tctx, export, callArgs...)
+		} else {
+			out, callErr = inst.Invoke(export, callArgs...)
+		}
 		if len(out) > 0 {
 			res := make([]uint64, len(out))
 			copy(res, out)
