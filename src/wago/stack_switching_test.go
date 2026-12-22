@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
+//go:build !wago_standalone
+
 package wago_test
 
 import (
@@ -250,16 +252,8 @@ func TestStackSwitchingContBindAndLinearTraps(t *testing.T) {
 	// sub(a, b) = a - b
 	subBody := []byte{0x20, 0, 0x20, 1, 0x6b}
 	// test_bind(): bind(50, cont.new(sub)) then resume(8) -> 42
-	bindBody := []byte{
-		0x41, 50, // i32.const 50
-		0xd2, 0, // ref.func 0
-		0xe0, 1, // cont.new 1
-		0xe1, 1, 3, // cont.bind 1 -> 3 (binds 50 as arg 0)
-		0x41, 8, // i32.const 8 (arg 1)
-		// swap order? resume expects [params..., contref] -> store bound cont in local 0!
-	}
 	bindLocals := []byte{1, 1, 0x63, 3}
-	bindBody = []byte{
+	bindBody := []byte{
 		0x41, 50, // i32.const 50
 		0xd2, 0, // ref.func 0
 		0xe0, 1, // cont.new 1
