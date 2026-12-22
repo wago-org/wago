@@ -15986,8 +15986,7 @@ func (f *irFunc) dupTinyLoopLatches() {
 			continue
 		}
 		if len(f.blocks[hdrID].preds) != 2 ||
-			f.blocks[hdrID].loopDepth != latch.loopDepth ||
-			f.blocks[exitID].loopDepth >= latch.loopDepth {
+			f.blocks[hdrID].loopDepth != latch.loopDepth {
 			continue
 		}
 		if len(f.blocks[exitID].preds) != 1 || f.blocks[exitID].preds[0] != latchID {
