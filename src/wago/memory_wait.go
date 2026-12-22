@@ -10,11 +10,12 @@ package wago
 import (
 	"context"
 	"errors"
-	coreruntime "github.com/wago-org/wago/src/core/runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	coreruntime "github.com/wago-org/wago/src/core/runtime"
 )
 
 const (
@@ -25,17 +26,17 @@ const (
 
 var errMemoryWaitClosed = errors.New("wago: shared memory closed while waiting")
 
-type memoryWaiterState struct {
+const memoryWaitShards = 64
+
+type memoryWaitShard struct {
+	mu       sync.Mutex
 	byOffset map[uint64]*memoryWaitQueue
-	active   uint32
+	_pad     [40]byte // avoid false sharing between adjacent futex shards
 }
 
-// memoryWaiters contains entries only for memories with active parked calls.
-// The exact memoryState pointer is the identity; its own mutex serializes queue
-// operations, while this mutex protects the short-lived registry map itself.
-var memoryWaiters struct {
-	sync.Mutex
-	byMemory map[*memoryState]*memoryWaiterState
+type memoryWaitTable struct {
+	active atomic.Int32
+	shards [memoryWaitShards]memoryWaitShard
 }
 
 type memoryWaitQueue struct {
@@ -51,15 +52,57 @@ type memoryWaiter struct {
 	offset uint64
 }
 
-func (m *Memory) wait32(ctx context.Context, offset uint64, expected uint32, timeout int64) (uint32, error) {
-	return m.wait(ctx, offset, uint64(expected), timeout, 4)
+var memoryWaiterPool = sync.Pool{
+	New: func() any {
+		return &memoryWaiter{result: make(chan error, 1)}
+	},
 }
 
-func (m *Memory) wait64(ctx context.Context, offset uint64, expected uint64, timeout int64) (uint32, error) {
-	return m.wait(ctx, offset, expected, timeout, 8)
+func acquireMemoryWaiter(offset uint64) *memoryWaiter {
+	w := memoryWaiterPool.Get().(*memoryWaiter)
+	w.offset = offset
+	w.queue = nil
+	w.prev = nil
+	w.next = nil
+	return w
 }
 
-func (m *Memory) wait(ctx context.Context, offset, expected uint64, timeout int64, size uint64) (uint32, error) {
+func releaseMemoryWaiter(w *memoryWaiter) {
+	if w == nil {
+		return
+	}
+	w.queue = nil
+	w.prev = nil
+	w.next = nil
+	memoryWaiterPool.Put(w)
+}
+
+func memoryWaitShardIndex(offset uint64) uint64 {
+	// Spread 4-byte and 8-byte aligned futex addresses across 64 independent shards.
+	x := offset >> 2
+	return (x ^ (x >> 6)) & (memoryWaitShards - 1)
+}
+
+func (s *memoryState) ensureWaitTable() *memoryWaitTable {
+	if wt := s.waiters.Load(); wt != nil {
+		return wt
+	}
+	wt := &memoryWaitTable{}
+	if s.waiters.CompareAndSwap(nil, wt) {
+		return wt
+	}
+	return s.waiters.Load()
+}
+
+func (m *Memory) wait32(ctx context.Context, closeCh <-chan struct{}, offset uint64, expected uint32, timeout int64) (uint32, error) {
+	return m.wait(ctx, closeCh, offset, uint64(expected), timeout, 4)
+}
+
+func (m *Memory) wait64(ctx context.Context, closeCh <-chan struct{}, offset uint64, expected uint64, timeout int64) (uint32, error) {
+	return m.wait(ctx, closeCh, offset, expected, timeout, 8)
+}
+
+func (m *Memory) wait(ctx context.Context, closeCh <-chan struct{}, offset, expected uint64, timeout int64, size uint64) (uint32, error) {
 	if standaloneBareImage {
 		switch {
 		case atomicWait32RuntimeBuilt && !atomicWait64RuntimeBuilt:
@@ -78,36 +121,34 @@ func (m *Memory) wait(ctx context.Context, offset, expected uint64, timeout int6
 	if s == nil {
 		return 0, &TrapError{Code: TrapExpectedSharedMemory}
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	s.mu.Lock()
-	if !s.has(memoryStateWasmShared) {
-		s.mu.Unlock()
+	if !s.wasmShared.Load() {
 		return 0, &TrapError{Code: TrapExpectedSharedMemory}
 	}
-	if s.has(memoryStateClosed) || m.jm == nil {
-		s.mu.Unlock()
+
+	wt := s.ensureWaitTable()
+	shard := &wt.shards[memoryWaitShardIndex(offset)]
+
+	shard.mu.Lock()
+	if s.closed.Load() {
+		shard.mu.Unlock()
 		return 0, errMemoryWaitClosed
 	}
-	b := m.jm.HostBytes()
+	jm := s.jm.Load()
+	if jm == nil {
+		shard.mu.Unlock()
+		return 0, errMemoryWaitClosed
+	}
+	b := jm.HostBytes()
 	if offset > uint64(len(b)) || size > uint64(len(b))-offset {
-		s.mu.Unlock()
+		shard.mu.Unlock()
 		return 0, &TrapError{Code: TrapLinMemOutOfBounds}
 	}
-	// Publish before comparing the value, not just after queue insertion. A
-	// concurrent native store+notify must acquire this mutex once comparison
-	// starts, or it could miss a waiter that already observed the old value.
-	// The native empty-notify check supplies the matching StoreLoad barrier.
+
+	// Publish pending BEFORE comparing the value so any concurrent native
+	// store+notify observes pending==true and serializes on shard.mu.
+	wt.active.Add(1)
 	if atomicNotifyPendingForImage {
-		m.jm.SetSharedNotifyPending(true)
-	}
-	clearPending := func() {
-		if atomicNotifyPendingForImage {
-			ws := s.waiterStateLocked(false)
-			m.jm.SetSharedNotifyPending(ws != nil && ws.active != 0)
-		}
+		jm.SetSharedNotifyPending(true)
 	}
 	p := unsafe.Pointer(&b[offset])
 	var actual uint64
@@ -117,72 +158,91 @@ func (m *Memory) wait(ctx context.Context, offset, expected uint64, timeout int6
 		actual = atomic.LoadUint64((*uint64)(p))
 	}
 	if actual != expected {
-		clearPending()
-		s.mu.Unlock()
+		if wt.active.Add(-1) == 0 && atomicNotifyPendingForImage && !s.closed.Load() {
+			jm.SetSharedNotifyPending(false)
+		}
+		shard.mu.Unlock()
 		return memoryWaitNotEqual, nil
 	}
 	if timeout == 0 {
-		clearPending()
-		s.mu.Unlock()
+		if wt.active.Add(-1) == 0 && atomicNotifyPendingForImage && !s.closed.Load() {
+			jm.SetSharedNotifyPending(false)
+		}
+		shard.mu.Unlock()
 		return memoryWaitTimedOut, nil
 	}
-	w := s.addWaiterLocked(offset)
-	s.mu.Unlock()
 
-	if timeout < 0 {
-		select {
-		case err := <-w.result:
-			return memoryWaitNotified, err
-		case <-ctx.Done():
-			return m.cancelWait(s, w, context.Cause(ctx))
-		}
+	// Enqueue pooled waiter into this offset's FIFO queue.
+	w := acquireMemoryWaiter(offset)
+	if shard.byOffset == nil {
+		shard.byOffset = make(map[uint64]*memoryWaitQueue, 4)
 	}
-	timer := time.NewTimer(time.Duration(timeout))
-	defer timer.Stop()
-	select {
-	case err := <-w.result:
-		return memoryWaitNotified, err
-	case <-timer.C:
-		return m.cancelWait(s, w, nil)
-	case <-ctx.Done():
-		return m.cancelWait(s, w, context.Cause(ctx))
-	}
-}
-
-func (s *memoryState) addWaiterLocked(offset uint64) *memoryWaiter {
-	ws := s.waiterStateLocked(true)
-	q := ws.byOffset[offset]
+	q := shard.byOffset[offset]
 	if q == nil {
 		q = &memoryWaitQueue{}
-		ws.byOffset[offset] = q
+		shard.byOffset[offset] = q
 	}
-	w := &memoryWaiter{result: make(chan error, 1), queue: q, prev: q.tail, offset: offset}
+	w.queue = q
+	w.prev = q.tail
 	if q.tail == nil {
 		q.head = w
 	} else {
 		q.tail.next = w
 	}
 	q.tail = w
-	ws.active++
-	return w
+	shard.mu.Unlock()
+
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
+	if timeout < 0 {
+		select {
+		case err := <-w.result:
+			releaseMemoryWaiter(w)
+			return memoryWaitNotified, err
+		case <-closeCh:
+			return m.cancelWait(s, wt, shard, w, errAtomicWaitInstanceClosed)
+		case <-ctxDone:
+			return m.cancelWait(s, wt, shard, w, context.Cause(ctx))
+		}
+	}
+	timer := time.NewTimer(time.Duration(timeout))
+	select {
+	case err := <-w.result:
+		timer.Stop()
+		releaseMemoryWaiter(w)
+		return memoryWaitNotified, err
+	case <-timer.C:
+		return m.cancelWait(s, wt, shard, w, nil)
+	case <-closeCh:
+		timer.Stop()
+		return m.cancelWait(s, wt, shard, w, errAtomicWaitInstanceClosed)
+	case <-ctxDone:
+		timer.Stop()
+		return m.cancelWait(s, wt, shard, w, context.Cause(ctx))
+	}
 }
 
-func (m *Memory) cancelWait(s *memoryState, w *memoryWaiter, cancelErr error) (uint32, error) {
-	s.mu.Lock()
-	removed := s.removeWaiterLocked(w, m.jm)
-	s.mu.Unlock()
+func (m *Memory) cancelWait(s *memoryState, wt *memoryWaitTable, shard *memoryWaitShard, w *memoryWaiter, cancelErr error) (uint32, error) {
+	shard.mu.Lock()
+	removed := unlinkMemoryWaiterLocked(s, wt, shard, w, s.jm.Load())
+	shard.mu.Unlock()
 	if removed {
+		releaseMemoryWaiter(w)
 		if cancelErr != nil {
 			return 0, cancelErr
 		}
 		return memoryWaitTimedOut, nil
 	}
-	return memoryWaitNotified, <-w.result
+	err := <-w.result
+	releaseMemoryWaiter(w)
+	return memoryWaitNotified, err
 }
 
-func (s *memoryState) removeWaiterLocked(w *memoryWaiter, backing *coreruntime.JobMemory) bool {
-	ws := s.waiterStateLocked(false)
-	if w.queue == nil || ws == nil {
+func unlinkMemoryWaiterLocked(s *memoryState, wt *memoryWaitTable, shard *memoryWaitShard, w *memoryWaiter, backing *coreruntime.JobMemory) bool {
+	if w.queue == nil {
 		return false
 	}
 	q := w.queue
@@ -197,36 +257,11 @@ func (s *memoryState) removeWaiterLocked(w *memoryWaiter, backing *coreruntime.J
 		w.next.prev = w.prev
 	}
 	w.queue, w.prev, w.next = nil, nil, nil
-	if q.head == nil {
-		delete(ws.byOffset, w.offset)
-	}
-	ws.active--
-	if atomicNotifyPendingForImage {
-		backing.SetSharedNotifyPending(ws.active != 0 || s.has(memoryStateClosed))
-	}
-	if ws.active == 0 {
-		memoryWaiters.Lock()
-		delete(memoryWaiters.byMemory, s)
-		if len(memoryWaiters.byMemory) == 0 {
-			memoryWaiters.byMemory = nil
-		}
-		memoryWaiters.Unlock()
+	rem := wt.active.Add(-1)
+	if atomicNotifyPendingForImage && backing != nil {
+		backing.SetSharedNotifyPending(rem != 0 || s.closed.Load())
 	}
 	return true
-}
-
-func (s *memoryState) waiterStateLocked(create bool) *memoryWaiterState {
-	memoryWaiters.Lock()
-	defer memoryWaiters.Unlock()
-	ws := memoryWaiters.byMemory[s]
-	if ws == nil && create {
-		if memoryWaiters.byMemory == nil {
-			memoryWaiters.byMemory = make(map[*memoryState]*memoryWaiterState)
-		}
-		ws = &memoryWaiterState{byOffset: make(map[uint64]*memoryWaitQueue)}
-		memoryWaiters.byMemory[s] = ws
-	}
-	return ws
 }
 
 func (m *Memory) notify(offset uint64, count uint32) (uint32, error) {
@@ -248,58 +283,107 @@ func (m *Memory) notify(offset uint64, count uint32) (uint32, error) {
 		}
 		return 0, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.has(memoryStateClosed) || m.jm == nil {
+
+	// Fast lock-free path when no waiters exist on this shared memory.
+	wt := s.waiters.Load()
+	if !s.closed.Load() && (wt == nil || wt.active.Load() == 0) {
+		jm := s.jm.Load()
+		if jm == nil || s.closed.Load() {
+			return 0, errMemoryWaitClosed
+		}
+		b := jm.HostBytes()
+		if offset > uint64(len(b)) || 4 > uint64(len(b))-offset {
+			return 0, &TrapError{Code: TrapLinMemOutOfBounds}
+		}
+		if !memoryWaitQueuesForImage || !s.wasmShared.Load() || count == 0 {
+			return 0, nil
+		}
+		// Re-check wt.active after bounds check to catch a concurrent wait.
+		if wt = s.waiters.Load(); wt == nil || wt.active.Load() == 0 {
+			return 0, nil
+		}
+	}
+
+	if wt == nil {
+		if s.closed.Load() {
+			return 0, errMemoryWaitClosed
+		}
+		return 0, nil
+	}
+
+	shard := &wt.shards[memoryWaitShardIndex(offset)]
+	shard.mu.Lock()
+	if s.closed.Load() {
+		shard.mu.Unlock()
 		return 0, errMemoryWaitClosed
 	}
-	b := m.jm.HostBytes()
+	jm := s.jm.Load()
+	if jm == nil {
+		shard.mu.Unlock()
+		return 0, errMemoryWaitClosed
+	}
+	b := jm.HostBytes()
 	if offset > uint64(len(b)) || 4 > uint64(len(b))-offset {
+		shard.mu.Unlock()
 		return 0, &TrapError{Code: TrapLinMemOutOfBounds}
 	}
-	if !memoryWaitQueuesForImage || !s.has(memoryStateWasmShared) {
+	if !memoryWaitQueuesForImage || !s.wasmShared.Load() || count == 0 {
+		shard.mu.Unlock()
 		return 0, nil
 	}
-	ws := s.waiterStateLocked(false)
-	if count == 0 || ws == nil {
+	q := shard.byOffset[offset]
+	if q == nil || q.head == nil {
+		shard.mu.Unlock()
 		return 0, nil
 	}
+
+	// Pop up to count waiters under shard.mu, then wake outside the lock.
+	var inline [8]*memoryWaiter
+	var woken []*memoryWaiter
 	var notified uint32
-	for notified < count {
-		ws = s.waiterStateLocked(false)
-		if ws == nil {
-			break
-		}
-		q := ws.byOffset[offset]
-		if q == nil || q.head == nil {
-			break
-		}
+	for notified < count && q.head != nil {
 		w := q.head
-		s.removeWaiterLocked(w, m.jm)
-		w.result <- nil
+		unlinkMemoryWaiterLocked(s, wt, shard, w, jm)
+		if notified < uint32(len(inline)) {
+			inline[notified] = w
+		} else {
+			if woken == nil {
+				woken = make([]*memoryWaiter, 0, 16)
+				woken = append(woken, inline[:]...)
+			}
+			woken = append(woken, w)
+		}
 		notified++
+	}
+	shard.mu.Unlock()
+
+	if woken != nil {
+		for _, w := range woken {
+			w.result <- nil
+		}
+	} else {
+		for i := uint32(0); i < notified; i++ {
+			inline[i].result <- nil
+		}
 	}
 	return notified, nil
 }
 
 func (s *memoryState) closeWaitersLocked(backing *coreruntime.JobMemory) {
-	for {
-		ws := s.waiterStateLocked(false)
-		if ws == nil {
-			return
+	wt := s.waiters.Load()
+	if wt == nil {
+		return
+	}
+	for i := range wt.shards {
+		shard := &wt.shards[i]
+		shard.mu.Lock()
+		for _, q := range shard.byOffset {
+			for q.head != nil {
+				w := q.head
+				unlinkMemoryWaiterLocked(s, wt, shard, w, backing)
+				w.result <- errMemoryWaitClosed
+			}
 		}
-		var w *memoryWaiter
-		for _, q := range ws.byOffset {
-			w = q.head
-			break
-		}
-		if w == nil {
-			memoryWaiters.Lock()
-			delete(memoryWaiters.byMemory, s)
-			memoryWaiters.Unlock()
-			return
-		}
-		s.removeWaiterLocked(w, backing)
-		w.result <- errMemoryWaitClosed
+		shard.mu.Unlock()
 	}
 }

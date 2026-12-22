@@ -179,7 +179,7 @@ var featureRegistry = []FeatureInfo{
 	{Feature: CoreFeatureTable64, Name: "table64", Label: "64-bit tables", Description: "64-bit table limits and indexes"},
 	{Feature: CoreFeatureWideArithmetic, Name: "wide-arithmetic", Label: "Wide arithmetic", Description: "128-bit integer add, subtract, and widening multiply"},
 	{Feature: CoreFeatureCompactImports, Name: "compact-imports", Label: "Compact imports", Description: "grouped import-section entries"},
-	{Feature: CoreFeatureThreads, Name: "threads", Label: "Threads and atomics", Description: "shared memory and atomic memory instructions", Experimental: true},
+	{Feature: CoreFeatureThreads, Name: "threads", Label: "Threads and atomics", Description: "shared memory and atomic memory instructions"},
 }
 
 // FeatureInfos returns every registered feature in stable display order. Its
@@ -409,14 +409,16 @@ func (c *RuntimeConfig) WithFeature(feature CoreFeatures, enabled bool) *Runtime
 	return &n
 }
 
-// selectDefaultBoundsChecks keeps shared-memory configurations usable without
-// overriding an explicit choice made through the API or environment.
+// selectDefaultBoundsChecks keeps guard-page bounds checks enabled by default
+// for non-threaded modules; modules that actually use CoreFeatureThreads
+// automatically select explicit bounds checks at compile time unless the caller
+// explicitly forced a bounds-check mode.
 func (c *RuntimeConfig) selectDefaultBoundsChecks() {
 	if c.boundsChecksSet {
 		return
 	}
 	c.boundsChecks = BoundsChecksExplicit
-	if guardPageBuilt && !c.features.IsEnabled(CoreFeatureThreads) {
+	if guardPageBuilt {
 		c.boundsChecks = BoundsChecksSignalsBased
 	}
 }
@@ -777,12 +779,11 @@ func platformCoreFeatures() CoreFeatures {
 	return supported
 }
 
-// defaultCoreFeatures admits the complete Core 3 release on backends that
-// implement it. Other targets retain the portable Release 2 plus
-// extended-constant surface instead of silently accepting partial support.
-// The separate threads proposal remains opt-in.
+// defaultCoreFeatures admits the complete Core 3 release plus Threads on
+// backends that implement them. Other targets retain the portable Release 2
+// plus extended-constant surface instead of silently accepting partial support.
 func defaultCoreFeatures() CoreFeatures {
-	return (coreFeaturesWithoutSidecar | CoreFeaturesV3) & platformCoreFeatures()
+	return (coreFeaturesWithoutSidecar | CoreFeaturesV3 | CoreFeatureThreads) & platformCoreFeatures()
 }
 
 func SupportedFeatures() CoreFeatures {

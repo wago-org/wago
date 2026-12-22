@@ -1758,7 +1758,7 @@ func TestBuildNativeAtomicWaitProfile(t *testing.T) {
 			if strings.Contains(names, ".growShared") != tc.grows {
 				t.Fatal("unexpected shared growth linkage")
 			}
-			for _, symbol := range []string{".closeWaitersLocked", ".waiterStateLocked", ".publishAtomicWaitContext"} {
+			for _, symbol := range []string{".closeWaitersLocked", ".ensureWaitTable", ".publishAtomicWaitContext"} {
 				if strings.Contains(names, symbol) != waits {
 					t.Errorf("unexpected atomic waiter linkage for %s", symbol)
 				}
@@ -1778,8 +1778,8 @@ func TestBuildNativeAtomicWaitProfile(t *testing.T) {
 			if bytes.Contains(binary, []byte("atomic helper memory index %d is unavailable")) != tc.indexedMemory64 {
 				t.Error("unexpected indexed atomic helper linkage")
 			}
-			if strings.Contains(names, ".atomicWaitInvocationContexts") != waits ||
-				strings.Contains(names, ".memoryWaiters") != waits {
+			if strings.Contains(names, ".waitCloseChan") != waits ||
+				strings.Contains(names, ".acquireMemoryWaiter") != waits {
 				t.Error("unexpected atomic wait registry linkage")
 			}
 			if bytes.Contains(binary, []byte("wago: instance closed while waiting")) != waits {

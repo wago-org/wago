@@ -211,6 +211,7 @@ type (
 	TableMetadata                   = impl.TableMetadata
 	Tag                             = impl.Tag
 	TagMetadata                     = impl.TagMetadata
+	Thread                          = impl.Thread
 	TrapCode                        = impl.TrapCode
 	TrapError                       = impl.TrapError
 	TrapFrame                       = impl.TrapFrame
