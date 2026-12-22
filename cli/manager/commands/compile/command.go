@@ -35,6 +35,8 @@ type Options struct {
 	Verbose, TinyGo               bool
 	APE                           bool
 	Compression                   string
+	Preinit                       bool
+	PreinitFunc                   string
 }
 
 type Environment interface {
@@ -50,6 +52,8 @@ func Command(environment Environment) *command.Cmd {
 		{Name: "arch", Arg: "<list>", Help: "target architecture(s): amd64, arm64, riscv64 (presets: default, all)"},
 		{Name: "ape", Bool: true, Help: "pack selected targets into one Actually Portable Executable (.com)"},
 		{Name: "compress", Arg: "<mode>", Help: "payload compression for --ape: zstd (default) | gzip | none"},
+		{Name: "preinit", Bool: true, Help: "run module startup at compile time and bake post-init memory/globals into the build"},
+		{Name: "preinit-func", Arg: "<name>", Help: "optional exported initializer function to run during --preinit"},
 		{Name: "invoke", Short: "e", Arg: "<name>", Help: "exported function to call"},
 		{Name: "core", Arg: "<version>", Help: "WebAssembly core feature set: 2 | 3 (default: best supported)"},
 		{Name: cpuBaselineFlag, Bool: true, Help: "use only baseline CPU features (SSE2 on amd64; ARMv8.0+NEON on arm64)"},
@@ -84,6 +88,7 @@ func Command(environment Environment) *command.Cmd {
 				Global: context.Bool("global"), Local: context.Bool("local"), Bare: context.Bool("bare"),
 				Verbose: context.Bool("verbose"), TinyGo: context.Bool("tinygo"),
 				APE: context.Bool("ape"), Compression: context.Str("compress"),
+				Preinit: context.Bool("preinit") || context.Str("preinit-func") != "", PreinitFunc: context.Str("preinit-func"),
 			})
 		},
 	}

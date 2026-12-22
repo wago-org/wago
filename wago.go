@@ -480,6 +480,14 @@ func IsGuardPageUnavailable(err error) bool { return impl.IsGuardPageUnavailable
 
 func Load(b []byte) (*Compiled, error) { return impl.Load(b) }
 
+func LoadSnapshotDeltaFile(path string) (*SnapshotDelta, error) {
+	return impl.LoadSnapshotDeltaFile(path)
+}
+
+func LoadSnapshotFile(mod *Module, path string, opts ...InstantiateOption) (*InstanceSnapshot, error) {
+	return impl.LoadSnapshotFile(mod, path, opts...)
+}
+
 func MustCompile(wasmBytes []byte) *Compiled { return impl.MustCompile(wasmBytes) }
 
 func NewBits(width int32, littleEndian []byte) (Bits, error) {
@@ -545,6 +553,10 @@ func OptKnobs() []OptKnobInfo { return impl.OptKnobs() }
 func OptimizationInfos() []OptKnobInfo { return impl.OptimizationInfos() }
 
 func OptimizationInfosForArch(arch string) []OptKnobInfo { return impl.OptimizationInfosForArch(arch) }
+
+func Preinit(wasmBytes []byte, initExport string, opts ...InstantiateOption) ([]byte, error) {
+	return impl.Preinit(wasmBytes, initExport, opts...)
+}
 
 func ProcessNativeMemoryStats() NativeMemoryStats { return impl.ProcessNativeMemoryStats() }
 

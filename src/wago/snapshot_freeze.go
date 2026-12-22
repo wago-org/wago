@@ -14,6 +14,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 
@@ -655,6 +657,75 @@ func UnmarshalSnapshot(mod *Module, data []byte, opts ...InstantiateOption) (*In
 		return nil, fmt.Errorf("wago: thaw retain code: %w", err)
 	}
 	return snap, nil
+}
+
+// SaveFile atomically freezes the snapshot to path on disk (with sparse 4 KiB
+// zero-page elision and CRC32 checksum).
+func (s *InstanceSnapshot) SaveFile(path string) error {
+	data, err := s.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, 0o600)
+}
+
+// LoadSnapshotFile reads a frozen snapshot file from path and thaws it into a
+// live, kernel CoW-backed InstanceSnapshot bound to mod.
+func LoadSnapshotFile(mod *Module, path string, opts ...InstantiateOption) (*InstanceSnapshot, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("wago: read snapshot file %q: %w", path, err)
+	}
+	return UnmarshalSnapshot(mod, data, opts...)
+}
+
+// SaveFile atomically writes a serialized SnapshotDelta to path on disk.
+func (d *SnapshotDelta) SaveFile(path string) error {
+	data, err := d.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, 0o600)
+}
+
+// LoadSnapshotDeltaFile reads and decodes a SnapshotDelta from path.
+func LoadSnapshotDeltaFile(path string) (*SnapshotDelta, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("wago: read snapshot delta %q: %w", path, err)
+	}
+	return UnmarshalSnapshotDelta(data)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".wago-snap-*.tmp")
+	if err != nil {
+		return fmt.Errorf("wago: create temp snapshot file: %w", err)
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 // MarshalBinary serializes a SnapshotDelta into a compact checksummed byte slice.

@@ -66,6 +66,29 @@ func (e commandEnvironment) context() context.Context {
 }
 
 func (commandEnvironment) Compile(options compilecmd.Options) {
+	if options.Preinit && !automation.DryRun() {
+		raw, err := os.ReadFile(options.Input)
+		if err != nil {
+			fatal("compile: --preinit read %q: %v", options.Input, err)
+		}
+		preinited, err := wago.Preinit(raw, options.PreinitFunc)
+		if err != nil {
+			fatal("compile: --preinit: %v", err)
+		}
+		tmp, err := os.CreateTemp("", "wago-preinit-*.wasm")
+		if err != nil {
+			fatal("compile: --preinit temp file: %v", err)
+		}
+		tmpPath := tmp.Name()
+		if _, err := tmp.Write(preinited); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			fatal("compile: --preinit write temp: %v", err)
+		}
+		_ = tmp.Close()
+		defer os.Remove(tmpPath)
+		options.Input = tmpPath
+	}
 	if err := managerplugin.Select(options.Global, options.Local, options.Bare); err != nil {
 		fatal("compile: %v", err)
 	}
