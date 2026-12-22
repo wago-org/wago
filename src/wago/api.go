@@ -1191,13 +1191,36 @@ func isUnsupportedProposalError(err error) bool {
 // across the supported Linux and Darwin signal trampolines. Compile those rare
 // modules with explicit checks and classic growable memory instead.
 func effectiveCompileBoundsMode(requested BoundsCheckMode, m *wasm.Module) BoundsCheckMode {
-	if requested != BoundsChecksSignalsBased || goruntime.GOARCH != "arm64" {
+	if requested != BoundsChecksSignalsBased {
+		return requested
+	}
+	if moduleHasNonDefaultPageSize(m) {
+		return BoundsChecksExplicit
+	}
+	if goruntime.GOARCH != "arm64" {
 		return requested
 	}
 	if min, ok := moduleInitialMemoryPages(m); ok && min == 0 {
 		return BoundsChecksExplicit
 	}
 	return requested
+}
+
+func moduleHasNonDefaultPageSize(m *wasm.Module) bool {
+	if m == nil {
+		return false
+	}
+	for i := range m.Imports {
+		if m.Imports[i].Type.Kind == wasm.ExternMem && m.Imports[i].Type.MemType().EffectivePageSizeLog2() != 16 {
+			return true
+		}
+	}
+	for i := range m.Memories {
+		if m.Memories[i].EffectivePageSizeLog2() != 16 {
+			return true
+		}
+	}
+	return false
 }
 
 func moduleInitialMemoryPages(m *wasm.Module) (uint64, bool) {
@@ -1744,7 +1767,13 @@ func (c *Compiled) TableImports() []string {
 }
 
 func memoryDefFromWasm(mt wasm.MemType) memoryDef {
-	def := memoryDef{Min: mt.Limits.Min, Addr64: mt.Limits.Addr64, Shared: mt.Shared}
+	def := memoryDef{
+		Min:          mt.Limits.Min,
+		Addr64:       mt.Limits.Addr64,
+		Shared:       mt.Shared,
+		HasPageSize:  mt.HasPageSize,
+		PageSizeLog2: uint8(mt.PageSizeLog2),
+	}
 	if mt.Limits.HasMax {
 		def.Max = mt.Limits.Max
 		def.HasMax = true
@@ -2639,7 +2668,14 @@ func (c *Compiled) memoryDef(index int) memoryDef {
 	if index != 0 {
 		return memoryDef{}
 	}
-	def := memoryDef{ImportKey: c.memoryImport, Min: uint64(c.MemMinPages), Max: uint64(c.MemMaxPages), HasMax: c.MemHasMax}
+	def := memoryDef{
+		ImportKey:    c.memoryImport,
+		Min:          uint64(c.MemMinPages),
+		Max:          uint64(c.MemMaxPages),
+		HasMax:       c.MemHasMax,
+		HasPageSize:  c.MemHasPageSize,
+		PageSizeLog2: c.MemPageSizeLog2,
+	}
 	return def
 }
 
@@ -2689,19 +2725,23 @@ func (c *Compiled) validateMemoryMetadata(required CoreFeatures) error {
 }
 
 func (c *Compiled) declaredMemoryMaxBytes() (uint64, error) {
-	const pageBytes = uint64(65536)
 	var total uint64
 	for i := 0; i < c.memoryCount(); i++ {
 		def := c.memoryDef(i)
+		pageBytes := def.pageBytes()
 		pages := def.Max
 		if !def.HasMax {
 			// The exact Wasm type remains unbounded in metadata. Policy and managed-
 			// instance accounting charge the finite implementation reservation used
 			// by instantiation. Imported unbounded memories retain the conservative
 			// full memory32 charge; their physical reservation belongs to the provider.
-			pages = 1 << 16
-			if def.Addr64 && def.ImportKey == "" {
-				pages = 65535
+			if def.effectivePageSizeLog2() == 0 {
+				pages = uint64(^uint32(0))
+			} else {
+				pages = 1 << 16
+				if def.Addr64 && def.ImportKey == "" {
+					pages = 65535
+				}
 			}
 		}
 		if pages > ^uint64(0)/pageBytes {

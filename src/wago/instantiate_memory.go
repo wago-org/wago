@@ -24,7 +24,7 @@ func (b *instanceBuilder) instantiateSecondaryMemories(memories []*Memory, owned
 			if !ok {
 				return fmt.Errorf("missing imported memory %q", def.ImportKey)
 			}
-			if err := memory.validateLimits(def.Min, def.Max, def.HasMax, def.Addr64, def.Shared); err != nil {
+			if err := memory.validateLimits(def.Min, def.Max, def.HasMax, def.Addr64, def.Shared, def.effectivePageSizeLog2()); err != nil {
 				return fmt.Errorf("imported memory %q limits: %w", def.ImportKey, err)
 			}
 			if err := attach(memory); err != nil {
@@ -38,16 +38,18 @@ func (b *instanceBuilder) instantiateSecondaryMemories(memories []*Memory, owned
 			return fmt.Errorf("memory %d: %w", i, reservationErr)
 		}
 		initialPages := def.Min
+		pageLog := def.effectivePageSizeLog2()
+		pageBytes := def.pageBytes()
 		var secondaryJM *runtime.JobMemory
 		var allocErr error
-		if guardedMemoryForImage && (c.boundsMode == BoundsChecksSignalsBased || c.prefersGuardMemory()) {
+		if pageLog == 16 && guardedMemoryForImage && (c.boundsMode == BoundsChecksSignalsBased || c.prefersGuardMemory()) {
 			// Every owned memory requested by a signals-based configuration uses the guarded
 			// representation, even though indexed-memory accesses retain explicit
 			// checks. An exported nonzero memory may become memory 0 of another
 			// signals-based instance, where guard-backed ownership is mandatory.
-			secondaryJM, allocErr = newGuardedJobMemory(int(initialPages)*65536, int(maxPages)*65536)
+			secondaryJM, allocErr = newGuardedJobMemory(int(initialPages*pageBytes), int(maxPages*pageBytes))
 		} else {
-			secondaryJM, allocErr = runtime.AcquireJobMemoryGrowable(int(initialPages)*65536, int(maxPages)*65536)
+			secondaryJM, allocErr = runtime.AcquireJobMemoryGrowableWithPageSize(int(initialPages*pageBytes), int(maxPages*pageBytes), pageLog)
 		}
 		if allocErr != nil {
 			return fmt.Errorf("memory %d: %w", i, allocErr)

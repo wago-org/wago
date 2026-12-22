@@ -41,7 +41,7 @@ func isStartFunctionInfallible(m *wasm.Module, localIdx int) bool {
 		if !ok || mt.Limits.Addr64 {
 			return false
 		}
-		initialMemBytes = mt.Limits.Min * 65536
+		initialMemBytes = mt.Limits.Min * mt.PageSize()
 	}
 	body := m.Code[localIdx].BodyBytes
 	if len(body) == 0 || len(body) > 512 {
@@ -659,7 +659,7 @@ func (c *Compiled) computeFastLazyEligibility(memo *validateMemo, s *Compiled) {
 		if !s.HasMemory {
 			return
 		}
-		initialBytes := uint64(s.MemMinPages) * 65536
+		initialBytes := uint64(s.MemMinPages) * s.memPageBytes()
 		if denseActiveDataEnabled && s.compactData != nil && s.compactData.dense {
 			start := uint64(s.compactData.denseOffset)
 			length := uint64(len(s.compactData.bytes))

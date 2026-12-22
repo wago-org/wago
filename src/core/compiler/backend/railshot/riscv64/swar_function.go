@@ -954,7 +954,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 					if op == 0x40 {
 						emit.Load(5, spill(h-1), address64)
 					}
-					emit.memorySizeGrowTypedAt(memoryIndex, op == 0x40, address64)
+					emit.memorySizeGrowTypedAt(memoryIndex, op == 0x40, address64, 16)
 					emit.Store(spill(h-1), 5, true)
 					emit.Store(spill(h-1)+8, uint8(enc.Zero), true)
 				}

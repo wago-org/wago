@@ -365,12 +365,18 @@ func compileModuleMetadata(c *Compiled, constExprCtx *constExprCompileContext, f
 	if len(c.memoryDir.defs) > 0 {
 		memory0 := c.memoryDir.defs[0]
 		c.HasMemory = true
+		c.MemHasPageSize = memory0.HasPageSize
+		c.MemPageSizeLog2 = memory0.PageSizeLog2
 		if memory0.Min <= uint64(^uint32(0)) {
 			c.MemMinPages = uint32(memory0.Min)
 		}
-		c.MemMaxPages = 65536 // full memory32 reservation ceiling
-		if memory0.Addr64 {
-			c.MemMaxPages = 65535 // staged memory64 keeps its finite product ceiling
+		if memory0.effectivePageSizeLog2() == 0 {
+			c.MemMaxPages = ^uint32(0)
+		} else {
+			c.MemMaxPages = 65536 // full memory32 reservation ceiling
+			if memory0.Addr64 {
+				c.MemMaxPages = 65535 // staged memory64 keeps its finite product ceiling
+			}
 		}
 		c.MemHasMax = memory0.HasMax
 		if memory0.HasMax && memory0.Max < uint64(c.MemMaxPages) {

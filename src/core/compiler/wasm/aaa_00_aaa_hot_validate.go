@@ -554,14 +554,33 @@ func (v *moduleValidator) validateMemType(mt MemType) error {
 	if buildfeatures.Threads == 0 && mt.Shared {
 		return v.err(ErrUnsupportedFeature, "threads is disabled in this build")
 	}
+	if mt.HasPageSize {
+		if buildfeatures.CustomPageSizes == 0 || !v.features.CustomPageSizes {
+			return v.err(ErrUnsupportedFeature, "custom-page-sizes is disabled")
+		}
+		if mt.PageSizeLog2 != 0 && mt.PageSizeLog2 != 16 {
+			return v.err(ErrInvalidLimitRange, "invalid custom page size")
+		}
+	}
 	if mt.Shared && !mt.Limits.HasMax {
 		return v.err(ErrInvalidSharedMemory, "")
 	}
 	// The common Limits representation stores page counts as uint64. Both
-	// address widths still have a bound derived from their address space.
-	maxPages, limitDetail := maxMemory32Pages, "memory32 limit out of range"
+	// address widths still have a bound derived from their address space and
+	// page size: 2^(32 - pageSizeLog2) for memory32 and 2^(64 - pageSizeLog2)
+	// for memory64.
+	shift := mt.EffectivePageSizeLog2()
+	var maxPages uint64
+	limitDetail := "memory32 limit out of range"
 	if buildfeatures.Memory64 != 0 && mt.Limits.Addr64 {
-		maxPages, limitDetail = maxMemory64Pages, "memory64 limit out of range"
+		limitDetail = "memory64 limit out of range"
+		if shift == 0 {
+			maxPages = ^uint64(0)
+		} else {
+			maxPages = uint64(1) << (64 - shift)
+		}
+	} else {
+		maxPages = uint64(1) << (32 - shift)
 	}
 	if mt.Limits.Min > maxPages || mt.Limits.HasMax && mt.Limits.Max > maxPages {
 		return v.err(ErrInvalidLimitRange, limitDetail)

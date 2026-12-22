@@ -128,6 +128,7 @@ func compileWithFrontendFeaturesAndInstructionsFull(cfg *RuntimeConfig, wasmByte
 		MultiMemory:          features.MultiMemory,
 		ExtendedConstGlobals: features.ExtendedConstGlobals,
 		GCConstExpr:          features.GCStructProducts || features.GCArrayProducts || features.GCI31Products,
+		CustomPageSizes:      features.CustomPageSizes,
 	}
 	var validationAnalysis wasm.ValidatedModuleAnalysis
 	validationLimits := wasm.ValidationLimits{MaxFunctionLocals: cfg.maxFunctionLocals, MaxMemoriesPerModule: cfg.maxMemoriesPerModule}

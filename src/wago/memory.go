@@ -33,7 +33,9 @@ type memoryState struct {
 	// A maximum uses value+1; zero means absent.
 	// memory32: max u17 | count u32 | unused u8 | flags u7.
 	// memory64: max u49 | inline count u8 | flags u7.
-	meta uint64
+	meta              uint64
+	customDeclaredMax uint64 // set when declared maximum exceeds memory32DeclaredMaxMask (e.g., 1-byte pages)
+	hasCustomMax      bool
 }
 
 const (
@@ -129,6 +131,9 @@ func (s *memoryState) setImporterCount(count uint32) {
 }
 
 func (s *memoryState) declaredLimits() (maximum uint64, hasMaximum bool) {
+	if s.hasCustomMax {
+		return s.customDeclaredMax, true
+	}
 	mask := memoryStateDeclaredMaxMask
 	if !s.has(memoryStateAddr64) {
 		mask = memory32DeclaredMaxMask
@@ -146,13 +151,21 @@ func (s *memoryState) declaredMaximum() uint64 {
 }
 
 func (s *memoryState) setDeclaredLimits(maximum uint64, hasMaximum bool) {
-	encoded := uint64(0)
-	if hasMaximum {
-		encoded = maximum + 1
-	}
 	mask := memoryStateDeclaredMaxMask
 	if !s.has(memoryStateAddr64) {
 		mask = memory32DeclaredMaxMask
+	}
+	if hasMaximum && maximum+1 > mask {
+		s.customDeclaredMax = maximum
+		s.hasCustomMax = true
+		s.meta &^= mask
+		return
+	}
+	s.hasCustomMax = false
+	s.customDeclaredMax = 0
+	encoded := uint64(0)
+	if hasMaximum {
+		encoded = maximum + 1
 	}
 	s.meta = s.meta&^mask | encoded&mask
 }
@@ -166,41 +179,81 @@ func (s *memoryState) setDeclaredLimits(maximum uint64, hasMaximum bool) {
 // bounds checks; a default build produces an explicitly-bounded mapping usable
 // only by explicit-bounds modules.
 func NewMemory(minPages, maxPages uint32) (*Memory, error) {
-	return newMemory(minPages, maxPages, false)
+	return newMemoryWithPageSize(minPages, maxPages, false, 16)
+}
+
+// NewMemoryWithPageSize creates a host-owned linear memory with a custom page
+// size (currently 1 or 65536 bytes per the WebAssembly custom-page-sizes spec).
+func NewMemoryWithPageSize(minPages, maxPages uint32, pageSize uint64) (*Memory, error) {
+	log2, err := parseMemoryPageSize(pageSize)
+	if err != nil {
+		return nil, err
+	}
+	return newMemoryWithPageSize(minPages, maxPages, false, log2)
 }
 
 // NewSharedMemory creates a file-/runtime-scoped host memory that compatible
 // modules may import concurrently. State and memory.grow effects are visible to
 // every importer. Close rejects while any importer remains live.
 func NewSharedMemory(minPages, maxPages uint32) (*Memory, error) {
-	return newMemory(minPages, maxPages, true)
+	return newMemoryWithPageSize(minPages, maxPages, true, 16)
 }
 
-func newMemory(minPages, maxPages uint32, shared bool) (*Memory, error) {
-	if minPages > 65536 || maxPages > 65536 {
+// NewSharedMemoryWithPageSize creates a shared host memory with a custom page
+// size (1 or 65536 bytes).
+func NewSharedMemoryWithPageSize(minPages, maxPages uint32, pageSize uint64) (*Memory, error) {
+	log2, err := parseMemoryPageSize(pageSize)
+	if err != nil {
+		return nil, err
+	}
+	return newMemoryWithPageSize(minPages, maxPages, true, log2)
+}
+
+func parseMemoryPageSize(pageSize uint64) (uint8, error) {
+	switch pageSize {
+	case 1:
+		return 0, nil
+	case 65536:
+		return 16, nil
+	default:
+		return 0, fmt.Errorf("wago: invalid custom page size %d (must be 1 or 65536)", pageSize)
+	}
+}
+
+// PageSize returns this memory's WebAssembly page size in bytes (65536 by
+// default, or 1 for 1-byte custom-page-size memories).
+func (m *Memory) PageSize() uint64 {
+	if m == nil || m.jm == nil {
+		return 65536
+	}
+	return m.jm.PageSize()
+}
+
+func newMemoryWithPageSize(minPages, maxPages uint32, shared bool, pageSizeLog2 uint8) (*Memory, error) {
+	if pageSizeLog2 == 16 && (minPages > 65536 || maxPages > 65536) {
 		return nil, fmt.Errorf("wago: memory32 limit exceeds 65536 pages: minimum %d maximum %d", minPages, maxPages)
 	}
 	if maxPages != 0 && maxPages < minPages {
 		return nil, fmt.Errorf("wago: memory maximum %d < minimum %d", maxPages, minPages)
 	}
-	const pageBytes = 1 << 16
-	initial := int(minPages) * pageBytes
+	pageBytes := uint64(1) << pageSizeLog2
+	initial := int(uint64(minPages) * pageBytes)
 	max := initial
 	if maxPages != 0 {
-		max = int(maxPages) * pageBytes
+		max = int(uint64(maxPages) * pageBytes)
 	}
-	// Prefer a guard-page reservation when this build supports it: it works for
-	// explicit-bounds importers too (they read the size caches and check inline),
-	// and it is the only layout a signals-based importer can safely elide checks
-	// against, so one host memory serves modules compiled in either mode.
+	// Prefer a guard-page reservation for standard 64 KiB memories when this
+	// build supports it. Non-64KiB custom-page-size memories always use an
+	// explicitly-bounded mapping so byte-exact bounds traps are enforced even
+	// when the OS page size is larger than the Wasm page size.
 	var (
 		jm  *coreruntime.JobMemory
 		err error
 	)
-	if guardPageBuilt {
+	if pageSizeLog2 == 16 && guardPageBuilt {
 		jm, err = newGuardedJobMemory(initial, max)
 	} else {
-		jm, err = coreruntime.NewJobMemoryGrowable(initial, max)
+		jm, err = coreruntime.NewJobMemoryGrowableWithPageSize(initial, max, pageSizeLog2)
 	}
 	if err != nil {
 		return nil, err
@@ -510,7 +563,7 @@ func (m *Memory) instanceOwner() *Instance {
 	return owner
 }
 
-func (m *Memory) validateLimits(min, max uint64, hasMax, addr64, shared bool) error {
+func (m *Memory) validateLimits(min, max uint64, hasMax, addr64, shared bool, pageSizeLog2 uint8) error {
 	if m == nil {
 		return fmt.Errorf("memory is nil")
 	}
@@ -522,6 +575,11 @@ func (m *Memory) validateLimits(min, max uint64, hasMax, addr64, shared bool) er
 	if s.has(memoryStateClosed) || m.jm == nil {
 		s.mu.Unlock()
 		return fmt.Errorf("memory owner is closed")
+	}
+	providerPageLog := m.jm.PageSizeLog2()
+	if providerPageLog != pageSizeLog2 {
+		s.mu.Unlock()
+		return fmt.Errorf("memory page size mismatch: provider has page size %d, import requires %d", uint64(1)<<providerPageLog, uint64(1)<<pageSizeLog2)
 	}
 	providerAddr64, limitsKnown := s.has(memoryStateAddr64), s.has(memoryStateLimitsKnown)
 	providerShared := s.has(memoryStateWasmShared)

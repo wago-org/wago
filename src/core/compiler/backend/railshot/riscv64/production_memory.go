@@ -29,7 +29,9 @@ func admitMemoryType(t wasm.MemType, production, public bool) error {
 	if production {
 		maxPages = 65536
 	}
-	if buildfeatures.Memory64 != 0 && t.Limits.Addr64 && production && public {
+	if t.EffectivePageSizeLog2() == 0 {
+		maxPages, maxDeclared = uint64(^uint32(0)), uint64(^uint32(0))
+	} else if buildfeatures.Memory64 != 0 && t.Limits.Addr64 && production && public {
 		maxPages, maxDeclared = 65535, 1<<48
 	}
 	if t.Shared && (!production || !public || t.Limits.Addr64 || !t.Limits.HasMax) || t.Limits.Addr64 && !(production && public) || t.Limits.Min > maxPages || t.Limits.HasMax && (t.Limits.Max < t.Limits.Min || t.Limits.Max > maxDeclared) {
@@ -99,9 +101,9 @@ func (f *integerEmitter) productionMemorySizeAt(index uint32, out enc.Reg) {
 // a zero delta bypasses quotas, matching the existing targets. Reload addresses
 // after long branches, whose veneers consume Scratch1.
 func (f *integerEmitter) productionMemorySizeGrowAt(index uint32, grow bool) {
-	f.productionMemorySizeGrowTypedAt(index, grow, false)
+	f.productionMemorySizeGrowTypedAt(index, grow, false, 16)
 }
-func (f *integerEmitter) productionMemorySizeGrowTypedAt(index uint32, grow, address64 bool) {
+func (f *integerEmitter) productionMemorySizeGrowTypedAt(index uint32, grow, address64 bool, pageLog uint8) {
 	address64 = buildfeatures.Memory64 != 0 && address64
 	if f.mode.threadedMemory && index == 0 {
 		if grow {
@@ -114,7 +116,9 @@ func (f *integerEmitter) productionMemorySizeGrowTypedAt(index uint32, grow, add
 			f.productionMemoryBaseAt(index, enc.X28)
 			f.a.Addi(enc.X28, enc.X28, -abi.ActualLinMemByteSize64Offset)
 			f.a.LrD(enc.X5, enc.X28, enc.AtomicAcquire)
-			f.a.Srli(enc.X5, enc.X5, 16)
+			if pageLog != 0 {
+				f.a.Srli(enc.X5, enc.X5, pageLog)
+			}
 			done := f.Jump()
 			f.patchBulk(nonzero)
 			f.restoreCallTransport()
@@ -125,7 +129,9 @@ func (f *integerEmitter) productionMemorySizeGrowTypedAt(index uint32, grow, add
 			f.patchBulk(done)
 		} else {
 			f.productionMemorySizeAt(index, enc.X5)
-			f.a.Srli(enc.X5, enc.X5, 16)
+			if pageLog != 0 {
+				f.a.Srli(enc.X5, enc.X5, pageLog)
+			}
 		}
 		return
 	}
@@ -152,7 +158,11 @@ func (f *integerEmitter) productionMemorySizeGrowTypedAt(index uint32, grow, add
 	f.patchBulk(noDir, noPolicy)
 	f.productionMemoryBaseAt(index, enc.X28)
 	f.a.Sw(enc.X7, enc.X28, -abi.LinMemCurrentPagesOffset)
-	f.a.Slli(enc.X29, enc.X7, 16)
+	if pageLog != 0 {
+		f.a.Slli(enc.X29, enc.X7, pageLog)
+	} else {
+		f.a.Addi(enc.X29, enc.X7, 0)
+	}
 	f.a.Sd(enc.X29, enc.X28, -abi.ActualLinMemByteSize64Offset)
 	f.a.Sw(enc.X29, enc.X28, -abi.LinMemLegacyBytesOffset)
 	// Update the selected row too; other aliases read their shared basedata.

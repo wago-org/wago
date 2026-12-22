@@ -22,6 +22,7 @@ type ValidationFeatures struct {
 	MultiMemory          bool
 	ExtendedConstGlobals bool // prior immutable local global.get in constant expressions
 	GCConstExpr          bool // internal staged admission for GC allocation/conversion constant expressions
+	CustomPageSizes      bool // custom linear-memory page sizes (1 byte or 64 KiB)
 }
 
 // ValidationLimits bounds implementation resources consumed by one module.

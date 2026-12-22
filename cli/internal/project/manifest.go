@@ -130,7 +130,7 @@ func EncodeManifest(manifest map[string]any) ([]byte, error) {
 }
 
 var manifestFeatureNames = stringSet(
-	"bulk-memory-operations", "compact-imports", "exception-handling",
+	"bulk-memory-operations", "compact-imports", "custom-page-sizes", "exception-handling",
 	"extended-const-expressions", "extended-constant-expressions", "gc",
 	"memory64", "multi-memory", "multi-value", "mutable-global",
 	"nontrapping-float-to-int-conversion", "reference-types", "sign-extension-ops",

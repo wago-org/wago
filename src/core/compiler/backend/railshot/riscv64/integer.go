@@ -3057,7 +3057,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					if op == 0x40 {
 						emit.Load(5, emit.SpillOffset(h), address64)
 					}
-					emit.memorySizeGrowTypedAt(memoryIndex, op == 0x40, address64)
+					emit.memorySizeGrowTypedAt(memoryIndex, op == 0x40, address64, state.memories[memoryIndex].EffectivePageSizeLog2())
 					emit.Store(emit.SpillOffset(h), 5, address64)
 				}
 				if err = push(address64); err != nil {

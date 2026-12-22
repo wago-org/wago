@@ -407,9 +407,39 @@ type GlobalType struct {
 	Mutable bool
 }
 type MemType struct {
-	Limits Limits
-	Shared bool
+	Limits       Limits
+	Shared       bool
+	HasPageSize  bool
+	PageSizeLog2 uint32
 }
+
+// EffectivePageSizeLog2 returns the log2 of the memory's page size (16 by default,
+// or 0 for 1-byte custom pages).
+func (mt MemType) EffectivePageSizeLog2() uint8 {
+	if mt.HasPageSize {
+		return uint8(mt.PageSizeLog2)
+	}
+	return 16
+}
+
+// PageSize returns the memory's page size in bytes (65536 by default, or 1).
+func (mt MemType) PageSize() uint64 {
+	return uint64(1) << mt.EffectivePageSizeLog2()
+}
+
+// MaxByteLimitBelow4GiB reports whether this memory declares a maximum strictly
+// below 4 GiB in bytes (for both standard 64 KiB and custom page sizes).
+func (mt MemType) MaxByteLimitBelow4GiB() bool {
+	if !mt.Limits.HasMax {
+		return false
+	}
+	shift := mt.EffectivePageSizeLog2()
+	if shift > 32 {
+		return false
+	}
+	return mt.Limits.Max < (uint64(1) << (32 - shift))
+}
+
 type TableType struct {
 	Ref    RefType
 	Limits Limits
@@ -444,6 +474,7 @@ const (
 	externTypeAddr64
 	externTypeShared
 	externTypeMutable
+	externTypeCustomPageSize
 )
 
 func NewFuncExternType(t TypeIdx) ExternType {
@@ -465,6 +496,10 @@ func NewMemExternType(t MemType) ExternType {
 	e.setLimitFlags(t.Limits)
 	if t.Shared {
 		e.flags |= externTypeShared
+	}
+	if t.HasPageSize {
+		e.flags |= externTypeCustomPageSize
+		e.index = t.PageSizeLog2
 	}
 	return e
 }
@@ -511,7 +546,12 @@ func (e ExternType) TableType() TableType {
 }
 
 func (e ExternType) MemType() MemType {
-	return MemType{Limits: e.limits(), Shared: e.flags&externTypeShared != 0}
+	mt := MemType{Limits: e.limits(), Shared: e.flags&externTypeShared != 0}
+	if e.flags&externTypeCustomPageSize != 0 {
+		mt.HasPageSize = true
+		mt.PageSizeLog2 = e.index
+	}
+	return mt
 }
 
 func (e ExternType) GlobalType() GlobalType {

@@ -1168,12 +1168,25 @@ type PassiveDataInit struct {
 // memories precede local definitions. The legacy memory-0 fields on Compiled
 // remain the direct execution cache until indexed codegen is complete.
 type memoryDef struct {
-	ImportKey string
-	Min       uint64
-	Max       uint64
-	HasMax    bool
-	Addr64    bool
-	Shared    bool
+	ImportKey    string
+	Min          uint64
+	Max          uint64
+	HasMax       bool
+	Addr64       bool
+	Shared       bool
+	HasPageSize  bool
+	PageSizeLog2 uint8
+}
+
+func (d memoryDef) effectivePageSizeLog2() uint8 {
+	if d.HasPageSize {
+		return d.PageSizeLog2
+	}
+	return 16
+}
+
+func (d memoryDef) pageBytes() uint64 {
+	return uint64(1) << d.effectivePageSizeLog2()
 }
 
 func (c *Compiled) funcTypeKey(index int) uint64 {
@@ -1306,6 +1319,8 @@ type Compiled struct {
 	core1SegmentPreflight bool   // Core 1 checks all active segment bounds before writes
 	MemMinPages           uint32 // memory-0 initial size (pages); allocated at instantiate
 	MemMaxPages           uint32 // memory-0 reservation ceiling; 0 means use the engine default
+	MemHasPageSize        bool   // true when memory 0 declares a custom page size
+	MemPageSizeLog2       uint8  // log2(pageSize) for memory 0 when MemHasPageSize is true
 	MemHasMax             bool   // memory-0 declaration/import has an explicit maximum
 	// Source-only shared host certificates occupy alignment padding before memoryDir.
 	// Codecs discard both; resource-free private bridges do not consume them.
@@ -1547,26 +1562,42 @@ func (c *Compiled) validateCached() error {
 }
 
 // memorySizeBytes returns the initial and maximum (grow ceiling) linear-memory
+func (c *Compiled) memPageSizeLog2() uint8 {
+	if c != nil && c.MemHasPageSize {
+		return c.MemPageSizeLog2
+	}
+	return 16
+}
+
+func (c *Compiled) memPageBytes() uint64 {
+	return uint64(1) << c.memPageSizeLog2()
+}
+
+// memorySizeBytes computes the initial and maximum linear-memory reservation
 // sizes in bytes for instantiation. A module without a declared memory still
 // gets one page (legacy behavior). An unbounded or oversized max is capped at
-// the memory32 engine ceiling of 65,536 pages (4 GiB).
+// the memory32 engine ceiling (4 GiB for 64 KiB pages, 4 GiB-1 for 1-byte pages).
 func (c *Compiled) memorySizeBytes() (initial, max int) {
-	const pageBytes = 65536
-	const maxPagesCeil = 65536
 	if !c.HasMemory {
-		return pageBytes, pageBytes
+		return 65536, 65536
 	}
-	maxPages := c.MemMaxPages
+	shift := c.memPageSizeLog2()
+	pageBytes := uint64(1) << shift
+	maxPagesCeil := uint64(65536)
+	if shift == 0 {
+		maxPagesCeil = uint64(^uint32(0))
+	}
+	maxPages := uint64(c.MemMaxPages)
 	if maxPages > maxPagesCeil {
 		maxPages = maxPagesCeil
 	}
 	// Honor the declared minimum exactly, including 0: a (memory 0) module has
 	// no in-bounds pages and memory.size reports 0 until it grows.
-	initialPages := c.MemMinPages
+	initialPages := uint64(c.MemMinPages)
 	if initialPages > maxPages {
 		maxPages = initialPages
 	}
-	return int(initialPages) * pageBytes, int(maxPages) * pageBytes
+	return int(initialPages * pageBytes), int(maxPages * pageBytes)
 }
 
 // ImportedGlobalCount returns the number of imported globals at the front of

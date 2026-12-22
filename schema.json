@@ -37,6 +37,7 @@
             "enum": [
               "bulk-memory-operations",
               "compact-imports",
+              "custom-page-sizes",
               "exception-handling",
               "extended-const-expressions",
               "extended-constant-expressions",

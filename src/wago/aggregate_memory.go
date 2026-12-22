@@ -63,13 +63,13 @@ func (rt *Runtime) AggregateMemoryStats() AggregateMemoryStats {
 		}
 		stats.LiveInstances++
 		if in.jm != nil && in.ownsMem {
-			stats.LinearMemoryBytes += uint64(in.jm.CurrentPages()) * 65536
+			stats.LinearMemoryBytes += uint64(in.jm.CurrentPages()) * in.jm.PageSize()
 		}
 		if in.memoryDir != nil {
 			for i := 1; i < len(in.memoryDir.memories); i++ {
 				if in.memoryDir.owns[i] && in.memoryDir.memories[i] != nil {
 					if jm := in.memoryDir.memories[i].jobMemory(); jm != nil {
-						stats.LinearMemoryBytes += uint64(jm.CurrentPages()) * 65536
+						stats.LinearMemoryBytes += uint64(jm.CurrentPages()) * jm.PageSize()
 					}
 				}
 			}
