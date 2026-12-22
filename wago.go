@@ -66,7 +66,9 @@ type (
 	CustomTypeSpec                  = impl.CustomTypeSpec
 	DataInit                        = impl.DataInit
 	DefinedTypeDescriptor           = impl.DefinedTypeDescriptor
+	DeltaStats                      = impl.DeltaStats
 	Dirs                            = impl.Dirs
+	DirtyPage                       = impl.DirtyPage
 	ElemInit                        = impl.ElemInit
 	ElemMode                        = impl.ElemMode
 	ExitError                       = impl.ExitError
@@ -131,6 +133,7 @@ type (
 	InstanceInvokeInterceptor       = impl.InstanceInvokeInterceptor
 	InstanceInvokeObserver          = impl.InstanceInvokeObserver
 	InstanceManager                 = impl.InstanceManager
+	InstanceSnapshot                = impl.InstanceSnapshot
 	Instantiable                    = impl.Instantiable
 	InstantiateOption               = impl.InstantiateOption
 	InstantiateOptions              = impl.InstantiateOptions
@@ -197,6 +200,9 @@ type (
 	RuntimeOption                   = impl.RuntimeOption
 	RuntimeResourceStats            = impl.RuntimeResourceStats
 	SameInvocationReentryScope      = impl.SameInvocationReentryScope
+	SnapshotDelta                   = impl.SnapshotDelta
+	SnapshotPool                    = impl.SnapshotPool
+	SnapshotStats                   = impl.SnapshotStats
 	Stability                       = impl.Stability
 	StorageTypeDescriptor           = impl.StorageTypeDescriptor
 	Table                           = impl.Table
@@ -474,6 +480,14 @@ func IsGuardPageUnavailable(err error) bool { return impl.IsGuardPageUnavailable
 
 func Load(b []byte) (*Compiled, error) { return impl.Load(b) }
 
+func LoadSnapshotDeltaFile(path string) (*SnapshotDelta, error) {
+	return impl.LoadSnapshotDeltaFile(path)
+}
+
+func LoadSnapshotFile(mod *Module, path string, opts ...InstantiateOption) (*InstanceSnapshot, error) {
+	return impl.LoadSnapshotFile(mod, path, opts...)
+}
+
 func MustCompile(wasmBytes []byte) *Compiled { return impl.MustCompile(wasmBytes) }
 
 func NewBits(width int32, littleEndian []byte) (Bits, error) {
@@ -514,6 +528,10 @@ func NewSharedMemory(minPages uint32, maxPages uint32) (*Memory, error) {
 	return impl.NewSharedMemory(minPages, maxPages)
 }
 
+func NewSnapshotPool(snap *InstanceSnapshot, maxWarm int, opts ...InstantiateOption) *SnapshotPool {
+	return impl.NewSnapshotPool(snap, maxWarm, opts...)
+}
+
 func NewTable(minSize uint32, maxSize uint32) (*Table, error) { return impl.NewTable(minSize, maxSize) }
 
 func NewTable64(minSize uint32, maxSize uint32) (*Table, error) {
@@ -536,6 +554,10 @@ func OptimizationInfos() []OptKnobInfo { return impl.OptimizationInfos() }
 
 func OptimizationInfosForArch(arch string) []OptKnobInfo { return impl.OptimizationInfosForArch(arch) }
 
+func Preinit(wasmBytes []byte, initExport string, opts ...InstantiateOption) ([]byte, error) {
+	return impl.Preinit(wasmBytes, initExport, opts...)
+}
+
 func ProcessNativeMemoryStats() NativeMemoryStats { return impl.ProcessNativeMemoryStats() }
 
 func ProvideContract(reg *Registrar, spec ContractSpec, value any) error {
@@ -552,6 +574,14 @@ func SupportedFeatures() CoreFeatures { return impl.SupportedFeatures() }
 
 func SuspendHostReentry(caller HostModule) (*HostReentrySuspension, error) {
 	return impl.SuspendHostReentry(caller)
+}
+
+func UnmarshalSnapshot(mod *Module, data []byte, opts ...InstantiateOption) (*InstanceSnapshot, error) {
+	return impl.UnmarshalSnapshot(mod, data, opts...)
+}
+
+func UnmarshalSnapshotDelta(data []byte) (*SnapshotDelta, error) {
+	return impl.UnmarshalSnapshotDelta(data)
 }
 
 func ValidatePluginSet(set PluginSet) error { return impl.ValidatePluginSet(set) }

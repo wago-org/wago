@@ -58,6 +58,7 @@ type InstantiateOptions struct {
 	nativeStackBytes         uint64
 	memoryLimitPages         uint32
 	maxInstanceMetadataBytes uint64
+	skipStart                bool
 }
 
 func (config *RuntimeConfig) instanceExecutionOptions(independentInstances bool) InstantiateOptions {
@@ -1358,9 +1359,10 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			targetContext := uint64(nativeContextPtr)
 			kind := abi.FuncRefEntryInvalid
 			if li := fidx - c.NumImports; li >= 0 && li < len(c.Entry) {
-				internal := c.Entry[li]
+				entryOff := int(atomic.LoadUintptr((*uintptr)(unsafe.Pointer(&c.Entry[li]))))
+				internal := entryOff
 				if li < len(c.InternalEntry) {
-					internal = internalEntryOffset(c.InternalEntry[li])
+					internal = internalEntryOffset(int(atomic.LoadUintptr((*uintptr)(unsafe.Pointer(&c.InternalEntry[li])))))
 				}
 				regABIEnabled := !c.registerABIDisabled
 				localRegABI := regABIEnabled && funcSigLocalRegABI(c.Funcs[li])
@@ -1369,10 +1371,10 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				// intentionally wrapperless direct-only function. It cannot be a valid
 				// ref.func target; leave its unused descriptor entry invalid instead of
 				// publishing the internal ABI under a wrapper tag.
-				if internal == c.Entry[li] && (localRegABI || stagedTailRegABI) {
+				if internal == entryOff && (localRegABI || stagedTailRegABI) {
 					continue
 				}
-				code, home = uint64(base)+uint64(c.Entry[li]), selfLinMem
+				code, home = uint64(base)+uint64(entryOff), selfLinMem
 				kind = abi.FuncRefEntryLocalWrapper
 				if goruntime.GOARCH == "arm64" && localFuncrefsMayEscape {
 					kind = abi.FuncRefEntryCrossInstanceWrapper
@@ -2603,7 +2605,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			return nil, err
 		}
 	}
-	if startFunctionForImage && c.HasStart {
+	if startFunctionForImage && c.HasStart && !opts.skipStart {
 		if codeProfileEnabled && in.lifecycleProfile() != nil {
 			var span profileSpanToken
 			span, opts.startContext = b.beginProfileInitialization(in, opts.startContext)

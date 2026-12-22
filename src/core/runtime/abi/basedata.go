@@ -150,6 +150,13 @@ const (
 	FuncRefLocalWrapperTagValue         = FuncRefLocalWrapperHomeTag >> FuncRefEntryTagShift
 	FuncRefHostThunkTagValue            = 0
 
+	// Dirty-page tracking slots (u64) read by guardSigHandler on in-bounds
+	// write faults when hardware dirty tracking is enabled. Zero bitmap pointer
+	// disables dirty tracking with a single branch on the fault path.
+	DirtyBitmapPtrOffset    = 240
+	DirtyTrackedBytesOffset = 248
+	DirtyPageShiftOffset    = 256
+
 	// ActualLinMemByteSize64Offset is the authoritative u64 memory-0 byte-size
 	// cache. The legacy u32 cache at offset 8 remains populated for artifact and
 	// tooling compatibility, but explicit bounds checks use this field so a full
