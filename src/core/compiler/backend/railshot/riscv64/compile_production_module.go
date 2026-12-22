@@ -486,7 +486,7 @@ func CompileModuleWith(m *wasm.Module, opts CompileOptions) (result *enc.Compile
 	if err := admitProductionOptions(m, &opts, false); err != nil {
 		return nil, err
 	}
-	validationFeatures := wasm.ValidationFeatures{CompactImports: true, ExtendedConstGlobals: true, MultiMemory: true, GCConstExpr: opts.gcRootedScalar || opts.i31Core || opts.gcRefEq || opts.gcRefTestTable || opts.gcRefTestConcrete || opts.gcRefTestAbstract || opts.gcStructGet || opts.gcStructMutation || opts.gcStructNull || opts.gcStructPacked || opts.gcStructBasic || opts.gcStructGlobals || opts.gcArrayLocal || opts.gcArrayUniform || opts.gcArrayFixedLocal || opts.gcArrayFixedOfficial || opts.gcArrayPackedData || opts.gcArrayReference || opts.gcArrayInitElem || opts.gcArrayInitData || opts.gcArrayFill || opts.gcArrayCopy}
+	validationFeatures := wasm.ValidationFeatures{CompactImports: true, ExtendedConstGlobals: true, MultiMemory: true, CustomPageSizes: true, GCConstExpr: opts.gcRootedScalar || opts.i31Core || opts.gcRefEq || opts.gcRefTestTable || opts.gcRefTestConcrete || opts.gcRefTestAbstract || opts.gcStructGet || opts.gcStructMutation || opts.gcStructNull || opts.gcStructPacked || opts.gcStructBasic || opts.gcStructGlobals || opts.gcArrayLocal || opts.gcArrayUniform || opts.gcArrayFixedLocal || opts.gcArrayFixedOfficial || opts.gcArrayPackedData || opts.gcArrayReference || opts.gcArrayInitElem || opts.gcArrayInitData || opts.gcArrayFill || opts.gcArrayCopy}
 	validationLimits := wasm.ValidationLimits{MaxFunctionLocals: publicFunctionLocalLimit(opts)}
 	if !opts.Validation.ValidatedWithConfig(m, validationFeatures, validationLimits) {
 		if err := wasm.ValidateModuleWithConfig(m, validationFeatures, 1, validationLimits); err != nil {

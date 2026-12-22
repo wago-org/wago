@@ -1227,7 +1227,7 @@ func AdmitGCRootedScalarSource(data []byte) bool {
 	if err != nil {
 		return false
 	}
-	features := wasm.ValidationFeatures{MultiMemory: true, ExtendedConstGlobals: true, GCConstExpr: true}
+	features := wasm.ValidationFeatures{MultiMemory: true, ExtendedConstGlobals: true, GCConstExpr: true, CustomPageSizes: true}
 	return wasm.ValidateModuleWithFeatures(m, features) == nil
 }
 

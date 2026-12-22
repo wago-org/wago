@@ -112,7 +112,7 @@ func compileOptions(data []byte, regs []uint8, opts CompileOptions) (*Compiled, 
 		return nil, err
 	}
 	m := decoded.Module
-	if err = wasm.ValidateModuleWithConfig(m, wasm.ValidationFeatures{}, 1, wasm.ValidationLimits{MaxFunctionLocals: 256}); err != nil {
+	if err = wasm.ValidateModuleWithConfig(m, wasm.ValidationFeatures{CustomPageSizes: true}, 1, wasm.ValidationLimits{MaxFunctionLocals: 256}); err != nil {
 		return nil, err
 	}
 	if err = admitWireMode(owned, opts.production); err != nil {
@@ -176,7 +176,7 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 		if opts.publicStarts {
 			localLimit = publicFunctionLocalLimit(opts)
 		}
-		if err := wasm.ValidateModuleWithConfig(m, wasm.ValidationFeatures{CompactImports: opts.publicStarts, ExtendedConstGlobals: opts.publicStarts, MultiMemory: opts.publicStarts}, 1, wasm.ValidationLimits{MaxFunctionLocals: localLimit}); err != nil {
+		if err := wasm.ValidateModuleWithConfig(m, wasm.ValidationFeatures{CompactImports: opts.publicStarts, ExtendedConstGlobals: opts.publicStarts, MultiMemory: opts.publicStarts, CustomPageSizes: true}, 1, wasm.ValidationLimits{MaxFunctionLocals: localLimit}); err != nil {
 			return nil, err
 		}
 	}
