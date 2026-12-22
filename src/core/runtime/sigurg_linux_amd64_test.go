@@ -52,10 +52,11 @@ func buildEndlessAMD64Loop() []byte {
 // writing 48 bytes (2 x uint64 GPR sums + 2 x 16-byte XMM sums) to results (RCX).
 //
 // Entry System V ABI from enterNativeRaw:
-//   RDI = serArgs (points to 32 bytes of XMM seeds)
-//   RSI = linMem
-//   RDX = trap
-//   RCX = results (48 bytes)
+//
+//	RDI = serArgs (points to 32 bytes of XMM seeds)
+//	RSI = linMem
+//	RDX = trap
+//	RCX = results (48 bytes)
 func buildAdversarialAMD64GPRFlagsAndXMMCode(iters uint64) []byte {
 	var b []byte
 	emit := func(xs ...byte) { b = append(b, xs...) }
@@ -126,11 +127,11 @@ func buildAdversarialAMD64GPRFlagsAndXMMCode(iters uint64) []byte {
 	emit(0x75, byte(int8(rel)))
 
 	// Fold all GPRs into RAX and RDX and store to [r15+0], [r15+8].
-	emit(0x4c, 0x31, 0xd8) // xor rax, r11
-	emit(0x4c, 0x31, 0xe8) // xor rax, r13
-	emit(0x48, 0x31, 0xe8) // xor rax, rbp
-	emit(0x4c, 0x31, 0xf2) // xor rdx, r14
-	emit(0x49, 0x89, 0x07) // mov [r15+0], rax
+	emit(0x4c, 0x31, 0xd8)       // xor rax, r11
+	emit(0x4c, 0x31, 0xe8)       // xor rax, r13
+	emit(0x48, 0x31, 0xe8)       // xor rax, rbp
+	emit(0x4c, 0x31, 0xf2)       // xor rdx, r14
+	emit(0x49, 0x89, 0x07)       // mov [r15+0], rax
 	emit(0x49, 0x89, 0x57, 0x08) // mov [r15+8], rdx
 	// Store XMM0, XMM1 to [r15+16], [r15+32].
 	emit(0xf3, 0x41, 0x0f, 0x7f, 0x47, 0x10) // movdqu [r15+16], xmm0
