@@ -19,6 +19,7 @@ import impl "github.com/wago-org/wago/src/wago"
 
 type (
 	AbstractHeapType                = impl.AbstractHeapType
+	AggregateMemoryStats            = impl.AggregateMemoryStats
 	Authority                       = impl.Authority
 	AuthorityGrant                  = impl.AuthorityGrant
 	AuthorityMode                   = impl.AuthorityMode
@@ -311,6 +312,7 @@ const (
 	ErrInvalidHandle                           = impl.ErrInvalidHandle
 	ErrManagedImportLifetime                   = impl.ErrManagedImportLifetime
 	ErrMissingImport                           = impl.ErrMissingImport
+	ErrOutOfFuel                               = impl.ErrOutOfFuel
 	ErrPermissionDenied                        = impl.ErrPermissionDenied
 	ErrPluginConflict                          = impl.ErrPluginConflict
 	ErrResourceLimit                           = impl.ErrResourceLimit

@@ -559,6 +559,14 @@ func (rt *Runtime) prepareCompile(wasmBytes []byte, allowLoading bool) (*Prepare
 		operation.end()
 		return nil, err
 	}
+	if cfg.fuelMetering {
+		instrumented, ferr := instrumentWasmFuel(wasmBytes)
+		if ferr != nil {
+			operation.end()
+			return nil, fmt.Errorf("wago: fuel instrumentation: %w", ferr)
+		}
+		wasmBytes = instrumented
+	}
 
 	var compilation CompilationIdentity
 	if len(hooks.beforeCompile) != 0 || len(hooks.afterCompile) != 0 || len(hooks.onCompileError) != 0 {

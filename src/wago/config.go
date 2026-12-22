@@ -263,6 +263,7 @@ type RuntimeConfig struct {
 	gcProfile                GCProfile // explicit or env-selected GC profile for compile-time ABI selection
 	independentInstances     bool      // allow unrelated instances to execute native code concurrently
 	lazyCompilation          bool      // compile local functions on demand into incremental MAP_JIT Arena B
+	fuelMetering             bool      // instrument modules with deterministic instruction fuel metering
 	instanceLimits           *runtimeInstanceLimits
 }
 

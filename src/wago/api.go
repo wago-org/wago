@@ -3592,6 +3592,9 @@ func (in *Instance) invokeEntry(export string, args []uint64, contexts invocatio
 	}
 	cleanup.run(state.unlockInvocation)
 	cleanup.finish()
+	if resultErr != nil {
+		resultErr = in.normalizeFuelError(resultErr)
+	}
 	return result, resultErr
 }
 

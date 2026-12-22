@@ -45,6 +45,8 @@ type Instance struct {
 	lazyBacking     atomic.Pointer[lazyInstanceBacking] // non-nil while native backing is deferred until first use
 	globals         []byte                              // pointer table handed to JIT code
 	globalCells     []*Global
+	fuelCell        []byte        // cached 8-byte backing slice of __wago_fuel global
+	fuelResolved    bool          // true once fuelCell lookup has been attempted
 	table           *Table        // lazily created importer-owned local export-handle chain
 	tableDescPtr    uintptr       // local/imported descriptor address; arena/table ownership keeps it live
 	tableDescLen    int           // descriptor byte length for safe slice reconstruction
