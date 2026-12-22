@@ -16,7 +16,7 @@ func (c *Collector) validateStoredRef(r Ref, nullable bool) error {
 		}
 		return nil
 	}
-	if r.IsI31() {
+	if r.IsI31() || c.V6IsExternValRef(r) {
 		return nil
 	}
 	if !r.IsObj() {

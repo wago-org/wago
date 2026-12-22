@@ -277,7 +277,7 @@ func (in *Instance) stageExternConversionAnyArgument(conversion *gcExternConvers
 	}
 	if internal != 0 {
 		ref := gc.Ref(uint32(internal))
-		if uint64(ref) == internal && !ref.IsI31() {
+		if uint64(ref) == internal && !ref.IsI31() && !in.gc.V6IsExternValRef(ref) {
 			if err := public.argumentRoots().stage(in.gc, ref); err != nil {
 				return 0, fmt.Errorf("root converted anyref argument: %w", err)
 			}
