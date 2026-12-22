@@ -8,6 +8,7 @@
 package wago
 
 import (
+	"bytes"
 	"debug/dwarf"
 	"io"
 	"sort"
@@ -31,6 +32,7 @@ type dwarfLineEntry struct {
 	file   string
 	line   int
 	column int
+	endSeq bool
 }
 
 type dwarfIndex struct {
@@ -41,10 +43,15 @@ type dwarfIndex struct {
 
 // dwarfRegistry stores optional lazy DWARF symbol tables keyed by *Compiled so
 // modules without DWARF sections pay zero memory and zero compile-time overhead.
-var dwarfRegistry sync.Map // map[*Compiled]*dwarfIndex
+var (
+	dwarfMu       sync.RWMutex
+	dwarfRegistry = map[*Compiled]*dwarfIndex{}
+)
+
+var dwarfDebugPrefix = []byte(".debug_")
 
 func extractDWARFSections(wasmBytes []byte) *dwarfSections {
-	if len(wasmBytes) < 8 {
+	if len(wasmBytes) < 8 || !bytes.Contains(wasmBytes, dwarfDebugPrefix) {
 		return nil
 	}
 	pos := 8
@@ -114,7 +121,7 @@ func readDwarfULEB32(data []byte, pos int) (uint32, int) {
 }
 
 func registerDWARFForCompiled(c *Compiled, wasmBytes []byte) {
-	if c == nil || len(wasmBytes) < 8 {
+	if !nameSectionForImage || c == nil || len(wasmBytes) < 8 {
 		return
 	}
 	ds := extractDWARFSections(wasmBytes)
@@ -122,17 +129,24 @@ func registerDWARFForCompiled(c *Compiled, wasmBytes []byte) {
 		return
 	}
 	idx := &dwarfIndex{raw: ds}
-	dwarfRegistry.Store(c, idx)
+	dwarfMu.Lock()
+	dwarfRegistry[c] = idx
 	if view := c.executionView(); view != nil && view != c {
-		dwarfRegistry.Store(view, idx)
+		dwarfRegistry[view] = idx
 	}
+	dwarfMu.Unlock()
 }
 
 func unregisterDWARFForCompiled(c *Compiled) {
-	if c == nil {
+	if !nameSectionForImage || c == nil {
 		return
 	}
-	dwarfRegistry.Delete(c)
+	dwarfMu.Lock()
+	delete(dwarfRegistry, c)
+	if view := c.executionView(); view != nil && view != c {
+		delete(dwarfRegistry, view)
+	}
+	dwarfMu.Unlock()
 }
 
 func (idx *dwarfIndex) parse() {
@@ -168,6 +182,13 @@ func (idx *dwarfIndex) parse() {
 					}
 					break
 				}
+				if le.EndSequence {
+					entries = append(entries, dwarfLineEntry{
+						pc:     le.Address,
+						endSeq: true,
+					})
+					continue
+				}
 				if le.File == nil || le.File.Name == "" || le.Line <= 0 {
 					continue
 				}
@@ -180,8 +201,12 @@ func (idx *dwarfIndex) parse() {
 			}
 			r.SkipChildren()
 		}
-		sort.Slice(entries, func(i, j int) bool {
-			return entries[i].pc < entries[j].pc
+		sort.SliceStable(entries, func(i, j int) bool {
+			if entries[i].pc != entries[j].pc {
+				return entries[i].pc < entries[j].pc
+			}
+			// Non-endSeq entries at the exact same PC sort after endSeq from a prior sequence.
+			return entries[i].endSeq && !entries[j].endSeq
 		})
 		idx.entries = entries
 		idx.raw = nil // release raw section bytes after indexing
@@ -192,14 +217,15 @@ func (idx *dwarfIndex) parse() {
 // source file, line, and column when the compiled module carried embedded
 // DWARF debug sections (.debug_info/.debug_abbrev/.debug_line).
 func (c *Compiled) LookupSourceLocation(wasmPC uint32) (file string, line int, column int, ok bool) {
-	if c == nil {
+	if !nameSectionForImage || c == nil {
 		return "", 0, 0, false
 	}
-	rawIdx, found := dwarfRegistry.Load(c)
-	if !found {
+	dwarfMu.RLock()
+	idx, found := dwarfRegistry[c]
+	dwarfMu.RUnlock()
+	if !found || idx == nil {
 		return "", 0, 0, false
 	}
-	idx := rawIdx.(*dwarfIndex)
 	idx.parse()
 	if len(idx.entries) == 0 {
 		return "", 0, 0, false
@@ -212,5 +238,8 @@ func (c *Compiled) LookupSourceLocation(wasmPC uint32) (file string, line int, c
 		return "", 0, 0, false
 	}
 	e := idx.entries[pos-1]
+	if e.endSeq {
+		return "", 0, 0, false
+	}
 	return e.file, e.line, e.column, true
 }

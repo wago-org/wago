@@ -8,6 +8,7 @@
 package runtime
 
 import (
+	"bufio"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -64,6 +65,7 @@ type PerfDebugLine struct {
 type PerfJitDumpWriter struct {
 	mu      sync.Mutex
 	file    *os.File
+	bw      *bufio.Writer
 	path    string
 	codeIdx atomic.Uint64
 	closed  bool
@@ -93,11 +95,12 @@ func OpenPerfJitDump(dir string) (*PerfJitDumpWriter, error) {
 	binary.LittleEndian.PutUint32(hdr[20:24], uint32(pid))
 	binary.LittleEndian.PutUint64(hdr[24:32], uint64(time.Now().UnixNano()))
 	binary.LittleEndian.PutUint64(hdr[32:40], 0) // flags
-	if _, err := f.Write(hdr[:]); err != nil {
+	bw := bufio.NewWriterSize(f, 32<<10)
+	if _, err := bw.Write(hdr[:]); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("runtime: write jitdump header: %w", err)
 	}
-	return &PerfJitDumpWriter{file: f, path: path}, nil
+	return &PerfJitDumpWriter{file: f, bw: bw, path: path}, nil
 }
 
 // Path returns the filesystem path of the jitdump file.
@@ -143,16 +146,21 @@ func (w *PerfJitDumpWriter) WriteSymbol(sym PerfSymbol) error {
 			buf = append(buf, dl.File...)
 			buf = append(buf, 0)
 		}
-		if _, err := w.file.Write(buf); err != nil {
+		if _, err := w.bw.Write(buf); err != nil {
 			return fmt.Errorf("runtime: write jitdump debug info: %w", err)
 		}
 	}
 
 	nameBytes := []byte(sym.Name)
-	codeSize := sym.Size
-	if codeSize == 0 {
-		codeSize = uint64(len(sym.Code))
+	for i, b := range nameBytes {
+		if b == 0 {
+			nameBytes = nameBytes[:i]
+			break
+		}
 	}
+	// Per Linux perf jitdump spec, JIT_CODE_LOAD.code_size MUST match the
+	// trailing machine-code payload byte count so total_size is self-consistent.
+	codeSize := uint64(len(sym.Code))
 	totalSize := uint32(jitDumpCodeLoadHdr) + uint32(len(nameBytes)) + 1 + uint32(len(sym.Code))
 	buf := make([]byte, 0, totalSize)
 	var rec [jitDumpCodeLoadHdr]byte
@@ -170,7 +178,7 @@ func (w *PerfJitDumpWriter) WriteSymbol(sym PerfSymbol) error {
 	buf = append(buf, nameBytes...)
 	buf = append(buf, 0)
 	buf = append(buf, sym.Code...)
-	if _, err := w.file.Write(buf); err != nil {
+	if _, err := w.bw.Write(buf); err != nil {
 		return fmt.Errorf("runtime: write jitdump code load: %w", err)
 	}
 	return nil
@@ -187,12 +195,19 @@ func (w *PerfJitDumpWriter) Close() error {
 		return nil
 	}
 	w.closed = true
+	var flushErr error
+	if w.bw != nil {
+		flushErr = w.bw.Flush()
+		w.bw = nil
+	}
 	if w.file != nil {
 		f := w.file
 		w.file = nil
-		return f.Close()
+		if err := f.Close(); err != nil && flushErr == nil {
+			flushErr = err
+		}
 	}
-	return nil
+	return flushErr
 }
 
 // AppendPerfMap appends standard Linux `perf-<pid>.map` lines (`<addr> <size> <name>`)
@@ -206,13 +221,14 @@ func AppendPerfMap(path string, symbols []PerfSymbol) error {
 		return fmt.Errorf("runtime: open perf map %q: %w", path, err)
 	}
 	defer f.Close()
+	bw := bufio.NewWriterSize(f, 32<<10)
 	for _, sym := range symbols {
 		if sym.Size == 0 || sym.Name == "" {
 			continue
 		}
-		if _, err := fmt.Fprintf(f, "%x %x %s\n", uint64(sym.Addr), sym.Size, sym.Name); err != nil {
+		if _, err := fmt.Fprintf(bw, "%x %x %s\n", uint64(sym.Addr), sym.Size, sym.Name); err != nil {
 			return err
 		}
 	}
-	return nil
+	return bw.Flush()
 }

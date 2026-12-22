@@ -209,3 +209,90 @@ func TestPerfMapAndJitDumpEmission(t *testing.T) {
 	}
 	t.Logf("PASS: perf.map (%d B) + jitdump (%d B) verified", len(mapBytes), len(dumpBytes))
 }
+
+func TestDWARFEdgeCasesAndCleanup(t *testing.T) {
+	rt := NewRuntime()
+	defer rt.Close()
+
+	// 1. Address past DW_LNE_end_sequence (pc=64) must return ok=false.
+	mod, err := rt.Compile(buildDWARFTrappingModule("src/app.rs", 42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := mod.Compiled()
+	if _, _, _, ok := c.LookupSourceLocation(0); !ok {
+		t.Fatalf("expected pc=0 hit")
+	}
+	if file, line, _, ok := c.LookupSourceLocation(64); ok {
+		t.Fatalf("expected pc=64 (at end_sequence) miss, got %s:%d", file, line)
+	}
+	if file, line, _, ok := c.LookupSourceLocation(9999); ok {
+		t.Fatalf("expected pc=9999 miss, got %s:%d", file, line)
+	}
+
+	// 2. Closing Compiled must remove its entry from dwarfRegistry (no leak).
+	if err := mod.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, ok := c.LookupSourceLocation(0); ok {
+		t.Fatalf("expected LookupSourceLocation after Close() to return false")
+	}
+
+	// 3. Malformed/truncated DWARF sections must not panic.
+	typeSec := wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType(nil, nil)))
+	funcSec := wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0)))
+	body := []byte{0x00, 0x0b}
+	codeSec := wasmtest.Section(10, wasmtest.Vec(append([]byte{byte(len(body))}, body...)))
+	corrupt := wasmtest.Module(
+		typeSec, funcSec, codeSec,
+		customSection(".debug_abbrev", []byte{0xff, 0xff}),
+		customSection(".debug_info", []byte{0x01, 0x02, 0x03}),
+		customSection(".debug_line", []byte{0xde, 0xad, 0xbe, 0xef}),
+	)
+	mod2, err := rt.Compile(corrupt)
+	if err != nil {
+		t.Fatalf("compile with corrupt DWARF failed: %v", err)
+	}
+	defer mod2.Close()
+	if _, _, _, ok := mod2.Compiled().LookupSourceLocation(0); ok {
+		t.Fatalf("expected corrupt DWARF lookup to return false")
+	}
+}
+
+func BenchmarkExtractDWARFNoDebug(b *testing.B) {
+	typeSec := wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType(nil, nil)))
+	funcSec := wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0)))
+	body := []byte{0x00, 0x0b}
+	codeSec := wasmtest.Section(10, wasmtest.Vec(append([]byte{byte(len(body))}, body...)))
+	raw := wasmtest.Module(typeSec, funcSec, codeSec)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if ds := extractDWARFSections(raw); ds != nil {
+			b.Fatal("unexpected DWARF")
+		}
+	}
+}
+
+func BenchmarkDWARFLookup(b *testing.B) {
+	rt := NewRuntime()
+	defer rt.Close()
+	mod, err := rt.Compile(buildDWARFTrappingModule("src/app.rs", 42))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer mod.Close()
+	c := mod.Compiled()
+	_, _, _, _ = c.LookupSourceLocation(0) // warm lazy index
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _, _, ok := c.LookupSourceLocation(4)
+		if !ok {
+			b.Fatal("miss")
+		}
+	}
+}

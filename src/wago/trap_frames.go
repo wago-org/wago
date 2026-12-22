@@ -29,7 +29,7 @@ func (in *Instance) decorateTrap(err error) error {
 		if trap.Frames[index].FunctionName == "" {
 			trap.Frames[index].FunctionName = owner.c.functionDisplayName(trap.Frames[index].FunctionIndex)
 		}
-		if trap.Frames[index].File == "" && trap.Frames[index].HasProgramCounter {
+		if nameSectionForImage && trap.Frames[index].File == "" && trap.Frames[index].HasProgramCounter {
 			if file, line, col, ok := owner.c.LookupSourceLocation(trap.Frames[index].ProgramCounter); ok {
 				trap.Frames[index].File = file
 				trap.Frames[index].Line = line

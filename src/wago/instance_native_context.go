@@ -768,6 +768,7 @@ func (in *Instance) callPreparedPrivate(entry uintptr, activeTrap []byte) error 
 	if err := refreshNativeControl(true, in.eng, in.jm, activeTrap); err != nil {
 		return err
 	}
+	railshotSetNativeContextIdentity(in.jm, in.nativeContext)
 	railshotBindNativeInvocation(in)
 	return in.decorateTrap(in.eng.CallPrepared(entry, in.serArgs, in.jm.LinMemBase(), activeTrap, in.results))
 }
@@ -785,6 +786,7 @@ func (in *Instance) callPreparedIsolated(entry uintptr, activeTrap []byte, reser
 		}
 		defer in.unlockPreparedFastState()
 	}
+	railshotSetNativeContextIdentity(in.jm, in.nativeContext)
 	railshotBindNativeInvocation(in)
 	// Isolated ownership keeps the instantiation-time trap binding intact.
 	// A publisher must first revoke this reservation before sharing control.
