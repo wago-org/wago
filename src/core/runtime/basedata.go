@@ -68,13 +68,14 @@ type JobMemory struct {
 	// the classic exactly-sized RW layout.
 	reserveBase   uintptr
 	reserveLen    uintptr
-	retainedEnd   int           // rounded extent of pages kept warm on the last release
-	hostCommitted atomic.Uint64 // guard-page committed linear-memory bytes visible to host
-	hostViewMu    sync.Mutex    // serializes growGuardedHostView on concurrent HostBytesChecked
-	cowBacked     bool          // true when linear memory has a file/memfd MAP_PRIVATE CoW mapping
-	dirtyBitmap   []uint64      // pinned bitmap when hardware dirty-page tracking is active
-	dirtyTracked  int           // byte extent currently write-protected for dirty tracking
-	dirtyShift    uint32        // log2(hostPageSize) used by guardSigHandler
+	retainedEnd   int               // rounded extent of pages kept warm on the last release
+	hostCommitted atomic.Uint64     // guard-page committed linear-memory bytes visible to host
+	hostViewMu    sync.Mutex        // serializes growGuardedHostView on concurrent HostBytesChecked
+	cowBacked     bool              // true when linear memory has a file/memfd MAP_PRIVATE CoW mapping
+	cowSource     *CoWMemoryBacking // last applied CoW backing (enables surgical dirty-only restore)
+	dirtyBitmap   []uint64          // pinned bitmap when hardware dirty-page tracking is active
+	dirtyTracked  int               // byte extent currently write-protected for dirty tracking
+	dirtyShift    uint32            // log2(hostPageSize) used by guardSigHandler
 }
 
 const (

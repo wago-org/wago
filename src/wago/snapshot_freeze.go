@@ -454,6 +454,19 @@ const (
 
 func isAllZero(b []byte) bool {
 	i := 0
+	for ; i+64 <= len(b); i += 64 {
+		v := binary.LittleEndian.Uint64(b[i:]) |
+			binary.LittleEndian.Uint64(b[i+8:]) |
+			binary.LittleEndian.Uint64(b[i+16:]) |
+			binary.LittleEndian.Uint64(b[i+24:]) |
+			binary.LittleEndian.Uint64(b[i+32:]) |
+			binary.LittleEndian.Uint64(b[i+40:]) |
+			binary.LittleEndian.Uint64(b[i+48:]) |
+			binary.LittleEndian.Uint64(b[i+56:])
+		if v != 0 {
+			return false
+		}
+	}
 	for ; i+8 <= len(b); i += 8 {
 		if binary.LittleEndian.Uint64(b[i:]) != 0 {
 			return false

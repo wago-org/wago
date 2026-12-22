@@ -406,3 +406,49 @@ func BenchmarkSnapshotPool4MiB(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkSnapshotRestore4MiBReadOnlyDirtyTracked(b *testing.B) {
+	if !GuardPageSupported() {
+		b.Skip("guard-page bounds mode not supported")
+	}
+	rt := NewRuntime()
+	defer rt.Close()
+	mod, err := rt.Compile(buildSnapshotStateModule(64)) // 4 MiB
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer mod.Close()
+	parent, err := rt.Instantiate(context.Background(), mod)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer parent.Close()
+	mem := parent.Memory().UnsafeBytes()
+	for off := 0; off < len(mem); off += 4096 {
+		binary.LittleEndian.PutUint32(mem[off:], uint32(off+1))
+	}
+	snap, err := parent.Snapshot()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer snap.Close()
+
+	worker, err := snap.Fork(context.Background())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer worker.Close()
+	if err := worker.EnableDirtyTracking(); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := worker.Invoke("read_mem", I32(64)); err != nil {
+			b.Fatal(err)
+		}
+		if err := worker.Restore(snap); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

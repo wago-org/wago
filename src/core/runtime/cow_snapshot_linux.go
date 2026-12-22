@@ -11,8 +11,10 @@ package runtime
 
 import (
 	"fmt"
+	"math/bits"
 	goruntime "runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -182,9 +184,52 @@ func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 
 	j.hostViewMu.Lock()
 	defer j.hostViewMu.Unlock()
-	j.clearDirtyTrackingLocked()
 
 	oldUsed := roundUpPage(j.curBytes())
+	// Surgical dirty-page-only restore fast path: when j is already CoW-backed
+	// by this exact snapshot with hardware dirty tracking active and unchanged
+	// memory size, revert ONLY the pages actually dirtied (0 syscalls if read-only!).
+	if j.reserveBase != 0 && j.cowSource == b && j.dirtyTracked == snapBytes && oldUsed == snapBytes && len(j.dirtyBitmap) > 0 && b.fd >= 0 {
+		dirtyCount := 0
+		for wi := range j.dirtyBitmap {
+			dirtyCount += bits.OnesCount64(atomic.LoadUint64(&j.dirtyBitmap[wi]))
+		}
+		if dirtyCount == 0 {
+			return nil
+		}
+		if dirtyCount <= 16 {
+			linBase := j.reserveBase + uintptr(j.linOff)
+			ps := pageSize
+			trackedPages := snapBytes / ps
+			ok := true
+			for wi := range j.dirtyBitmap {
+				w := atomic.SwapUint64(&j.dirtyBitmap[wi], 0)
+				for w != 0 {
+					bit := bits.TrailingZeros64(w)
+					idx := wi*64 + bit
+					if idx < trackedPages {
+						off := uintptr(idx * ps)
+						_, _, errno := syscall.Syscall6(syscall.SYS_MMAP, linBase+off, uintptr(ps),
+							syscall.PROT_READ,
+							syscall.MAP_PRIVATE|syscall.MAP_FIXED,
+							uintptr(b.fd), off)
+						if errno != 0 {
+							ok = false
+							break
+						}
+					}
+					w &= w - 1
+				}
+				if !ok {
+					break
+				}
+			}
+			if ok {
+				return nil
+			}
+		}
+	}
+	j.clearDirtyTrackingLocked()
 	if j.reserveBase != 0 {
 		linBase := j.reserveBase + uintptr(j.linOff)
 		oldExtent := oldUsed
@@ -209,6 +254,7 @@ func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 					return fmt.Errorf("cow mmap fixed: %w", errno)
 				}
 				j.cowBacked = true
+				j.cowSource = b
 			} else {
 				if snapBytes > j.linLen {
 					if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase, uintptr(snapBytes), syscall.PROT_READ|syscall.PROT_WRITE); errno != 0 {
