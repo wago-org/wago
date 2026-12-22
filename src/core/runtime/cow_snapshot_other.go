@@ -46,6 +46,17 @@ func (b *CoWMemoryBacking) Close() error {
 	return nil
 }
 
+func (b *CoWMemoryBacking) ReadBytes() ([]byte, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return nil, fmt.Errorf("runtime: CoW snapshot backing is closed")
+	}
+	out := make([]byte, b.size)
+	copy(out, b.data)
+	return out, nil
+}
+
 func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 	if j == nil || b == nil {
 		return fmt.Errorf("runtime: nil JobMemory or CoWMemoryBacking")

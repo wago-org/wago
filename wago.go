@@ -66,7 +66,9 @@ type (
 	CustomTypeSpec                  = impl.CustomTypeSpec
 	DataInit                        = impl.DataInit
 	DefinedTypeDescriptor           = impl.DefinedTypeDescriptor
+	DeltaStats                      = impl.DeltaStats
 	Dirs                            = impl.Dirs
+	DirtyPage                       = impl.DirtyPage
 	ElemInit                        = impl.ElemInit
 	ElemMode                        = impl.ElemMode
 	ExitError                       = impl.ExitError
@@ -198,6 +200,8 @@ type (
 	RuntimeOption                   = impl.RuntimeOption
 	RuntimeResourceStats            = impl.RuntimeResourceStats
 	SameInvocationReentryScope      = impl.SameInvocationReentryScope
+	SnapshotDelta                   = impl.SnapshotDelta
+	SnapshotPool                    = impl.SnapshotPool
 	SnapshotStats                   = impl.SnapshotStats
 	Stability                       = impl.Stability
 	StorageTypeDescriptor           = impl.StorageTypeDescriptor
@@ -516,6 +520,10 @@ func NewSharedMemory(minPages uint32, maxPages uint32) (*Memory, error) {
 	return impl.NewSharedMemory(minPages, maxPages)
 }
 
+func NewSnapshotPool(snap *InstanceSnapshot, maxWarm int, opts ...InstantiateOption) *SnapshotPool {
+	return impl.NewSnapshotPool(snap, maxWarm, opts...)
+}
+
 func NewTable(minSize uint32, maxSize uint32) (*Table, error) { return impl.NewTable(minSize, maxSize) }
 
 func NewTable64(minSize uint32, maxSize uint32) (*Table, error) {
@@ -554,6 +562,14 @@ func SupportedFeatures() CoreFeatures { return impl.SupportedFeatures() }
 
 func SuspendHostReentry(caller HostModule) (*HostReentrySuspension, error) {
 	return impl.SuspendHostReentry(caller)
+}
+
+func UnmarshalSnapshot(mod *Module, data []byte, opts ...InstantiateOption) (*InstanceSnapshot, error) {
+	return impl.UnmarshalSnapshot(mod, data, opts...)
+}
+
+func UnmarshalSnapshotDelta(data []byte) (*SnapshotDelta, error) {
+	return impl.UnmarshalSnapshotDelta(data)
 }
 
 func ValidatePluginSet(set PluginSet) error { return impl.ValidatePluginSet(set) }

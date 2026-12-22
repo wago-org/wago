@@ -44,6 +44,40 @@ scan:
 	CMP	R13, R12
 	BHS	dotrap                  // curBytes <= off -> out of range -> trap
 
+	// Check hardware dirty-page tracking: if [region.linMem - 240] != 0 and
+	// off < [region.linMem - 248], record dirty host page bit and upgrade
+	// only that single host page to PROT_READ|PROT_WRITE.
+	MOVD	-240(R9), R10           // dirtyBitmapPtr
+	CBZ	R10, lazyCommit64K
+	MOVD	-248(R9), R13           // dirtyTrackedBytes
+	CMP	R13, R12
+	BHS	lazyCommit64K
+	MOVD	-256(R9), R14           // dirtyPageShift
+	LSR	R14, R12, R13           // pageIdx = off >> pageShift
+	LSR	$6, R13, R6             // wordIdx = pageIdx >> 6
+	LSL	$3, R6, R6
+	ADD	R6, R10, R10            // &bitmap[wordIdx]
+	AND	$63, R13, R6
+	MOVD	$1, R11
+	LSL	R6, R11, R11            // bitMask
+dirtyBitLoop:
+	LDAXR	(R10), R6
+	ORR	R11, R6
+	STLXR	R6, (R10), R0
+	CBNZ	R0, dirtyBitLoop
+	LSL	R14, R13, R0            // pageOff
+	ADD	R9, R0                  // pageAddr
+	MOVD	$1, R1
+	LSL	R14, R1, R1             // pageSize
+	MOVD	$3, R2                  // PROT_READ|PROT_WRITE
+	MOVD	$226, R8                // SYS_mprotect
+	SVC
+	CMP	$0, R0
+	BGE	resume
+	MOVW	$4, R13                 // TrapLinMemCouldNotExtend
+	B	settrap
+
+lazyCommit64K:
 	// Commit the complete wasm page. Align the reservation-relative offset so
 	// a merely host-page-aligned linMem cannot move the mprotect range backward.
 	MOVD	R12, R0

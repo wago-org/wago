@@ -87,6 +87,27 @@ func (b *CoWMemoryBacking) Close() error {
 	return nil
 }
 
+// ReadBytes returns a fresh copy of the full snapshot linear-memory contents.
+func (b *CoWMemoryBacking) ReadBytes() ([]byte, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return nil, fmt.Errorf("runtime: CoW snapshot backing is closed")
+	}
+	out := make([]byte, b.size)
+	if b.size == 0 {
+		return out, nil
+	}
+	if b.file != nil {
+		if _, err := b.file.ReadAt(out, 0); err != nil {
+			return nil, fmt.Errorf("cow readAt: %w", err)
+		}
+		return out, nil
+	}
+	copy(out, b.fallback)
+	return out, nil
+}
+
 // ApplyCoWBacking maps or restores b into j, discarding any previously dirtied
 // pages and restoring j's logical size caches.
 func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
@@ -103,6 +124,7 @@ func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 
 	j.hostViewMu.Lock()
 	defer j.hostViewMu.Unlock()
+	j.clearDirtyTrackingLocked()
 
 	oldUsed := roundUpPage(j.curBytes())
 	if j.reserveBase != 0 {

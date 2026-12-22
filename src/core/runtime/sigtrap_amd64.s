@@ -54,6 +54,34 @@ scan:
 	MOVQ	-288(R9), R13           // R13 = authoritative region curBytes (u64)
 	CMPQ	R13, AX
 	JLS	dotrap                  // curBytes <= off -> out of range -> trap
+	// Check hardware dirty-page tracking: if [region.linMem - 240] != 0 and
+	// off < [region.linMem - 248], set the dirty host page bit atomically and
+	// upgrade only that single host page to PROT_READ|PROT_WRITE.
+	MOVQ	-240(R9), R11           // dirtyBitmapPtr
+	TESTQ	R11, R11
+	JZ	lazyCommit64K
+	CMPQ	AX, -248(R9)            // off < dirtyTrackedBytes
+	JAE	lazyCommit64K
+	MOVQ	CX, R10                 // SYSCALL clobbers CX; retain primary linMem
+	MOVQ	-256(R9), CX            // CX = dirtyPageShift (e.g. 12 for 4 KiB)
+	MOVQ	AX, R13
+	SHRQ	CL, R13                 // R13 = pageIdx = off >> pageShift
+	LOCK
+	BTSQ	R13, (R11)              // atomically set bit pageIdx in dirtyBitmap
+	SHLQ	CL, R13                 // R13 = pageOff = pageIdx << pageShift
+	LEAQ	(R9)(R13*1), DI         // pageAddr
+	MOVQ	$1, SI
+	SHLQ	CL, SI                  // pageSize = 1 << pageShift
+	MOVQ	$3, DX                  // PROT_READ|PROT_WRITE
+	MOVQ	$10, AX                 // SYS_mprotect
+	SYSCALL
+	TESTQ	AX, AX
+	JGE	resume
+	MOVQ	R10, CX
+	MOVL	$4, R13                 // TrapLinMemCouldNotExtend
+	JMP	settrap
+
+lazyCommit64K:
 	// Commit the complete 64 KiB wasm page containing the fault. Align the
 	// reservation-relative offset, not the absolute address: mmap guarantees
 	// linMem is host-page aligned but not necessarily 64-KiB aligned.

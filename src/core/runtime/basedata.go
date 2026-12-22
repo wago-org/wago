@@ -72,6 +72,9 @@ type JobMemory struct {
 	hostCommitted atomic.Uint64 // guard-page committed linear-memory bytes visible to host
 	hostViewMu    sync.Mutex    // serializes growGuardedHostView on concurrent HostBytesChecked
 	cowBacked     bool          // true when linear memory has a file/memfd MAP_PRIVATE CoW mapping
+	dirtyBitmap   []uint64      // pinned bitmap when hardware dirty-page tracking is active
+	dirtyTracked  int           // byte extent currently write-protected for dirty tracking
+	dirtyShift    uint32        // log2(hostPageSize) used by guardSigHandler
 }
 
 const (

@@ -65,6 +65,40 @@ scan:
 	CMP	R13, R12
 	BHS	outofbounds             // curBytes <= off
 
+	// Check hardware dirty-page tracking: if [region.linMem - 240] != 0 and
+	// off < [region.linMem - 248], record the dirty host page bit and upgrade
+	// only that single host page to PROT_READ|PROT_WRITE.
+	MOVD	-240(R9), R10           // dirtyBitmapPtr
+	CBZ	R10, lazyCommit64K
+	MOVD	-248(R9), R13           // dirtyTrackedBytes
+	CMP	R13, R12
+	BHS	lazyCommit64K
+	MOVD	-256(R9), R14           // dirtyPageShift (e.g. 14 for 16 KiB)
+	LSR	R14, R12, R13           // pageIdx = off >> pageShift
+	LSR	$6, R13, R15            // wordIdx = pageIdx >> 6
+	LSL	$3, R15, R15
+	ADD	R15, R10, R10           // &bitmap[wordIdx]
+	AND	$63, R13, R15
+	MOVD	$1, R6
+	LSL	R15, R6, R6             // bitMask = 1 << (pageIdx & 63)
+dirtyBitLoop:
+	LDAXR	(R10), R15
+	ORR	R6, R15
+	STLXR	R15, (R10), R11
+	CBNZ	R11, dirtyBitLoop
+	// Upgrade single host page to PROT_READ|PROT_WRITE.
+	LSL	R14, R13, R0            // pageOff = pageIdx << pageShift
+	ADD	R9, R0                  // pageAddr = region.linMem + pageOff
+	MOVD	$1, R1
+	LSL	R14, R1, R1             // pageSize = 1 << pageShift
+	MOVD	$3, R2                  // PROT_READ|PROT_WRITE
+	MOVD	$74, R16                // SYS_mprotect
+	SVC	$0x80
+	BCC	resume
+	MOVW	$4, R13                 // TrapLinMemCouldNotExtend
+	B	settrap
+
+lazyCommit64K:
 	// Grown-but-uncommitted page. Commit the containing 64 KiB wasm page and
 	// return through libSystem's signal trampoline so the access is retried.
 	// Align the reservation-relative offset because linMem is only host-page aligned.

@@ -64,6 +64,7 @@ type InstanceSnapshot struct {
 	c           *Compiled
 	rt          *Runtime
 	imports     resolvedImports
+	rawImports  *Imports
 	syncMode    bool
 	memories    []snapshotMemory
 	globals     []snapshotGlobal
@@ -345,12 +346,14 @@ func (s *InstanceSnapshot) Fork(ctx context.Context, opts ...InstantiateOption) 
 	compiled := s.c
 	rt := s.rt
 	baseImports := cloneResolvedImports(s.imports)
+	rawImports := s.rawImports
 	syncMode := s.syncMode
 	s.mu.RUnlock()
 
 	iopts := InstantiateOptions{
+		Imports:         rawImports,
 		resolvedImports: baseImports,
-		ownedImports:    true,
+		ownedImports:    baseImports != nil,
 		forceSyncHost:   syncMode,
 		skipStart:       true,
 	}
@@ -414,7 +417,7 @@ func (in *Instance) Restore(s *InstanceSnapshot) error {
 	if s.closed.Load() || s.c == nil {
 		return fmt.Errorf("wago: restore from closed snapshot")
 	}
-	if in.c != s.c {
+	if in.c != s.c && in.c != s.c.executionView() {
 		return fmt.Errorf("wago: restore snapshot compiled module mismatch")
 	}
 	if err := in.ensureMaterialized(); err != nil {
