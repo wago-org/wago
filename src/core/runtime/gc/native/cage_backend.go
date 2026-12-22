@@ -702,6 +702,7 @@ func (c *Collector) v6NewStruct(typeID TypeID, fields []Value, checkDef bool, ro
 			return
 		}
 		c.v6.allocCount++
+		c.recordCheckedAlloc(Ref(outRef))
 		if fields != nil {
 			addr := c.v6.engine.Cage.RefToAddr(outRef)
 			v6Desc := c.v6.engine.Registry.Lookup(v6ID)
@@ -801,6 +802,7 @@ func (c *Collector) v6NewArray(typeID TypeID, length uint32, initVal *Value, fix
 	}
 	if allocErr == nil {
 		c.v6.allocCount++
+		c.recordCheckedAlloc(Ref(outRef))
 		v6Desc := c.v6.engine.Registry.Lookup(v6ID)
 		addr := c.v6.engine.Cage.RefToAddr(outRef)
 		if initVal != nil && length > 0 {
@@ -1188,6 +1190,7 @@ func (c *Collector) v6NewArrayDataWithRoots(typeID TypeID, length uint32, data [
 	}
 	if allocErr == nil {
 		c.v6.allocCount++
+		c.recordCheckedAlloc(Ref(outRef))
 		if byteLen > 0 {
 			addr := c.v6.engine.Cage.RefToAddr(outRef)
 			dst := unsafe.Slice((*byte)(cage.Ptr(addr+v6types.ArrayPayloadOffset)), int(byteLen))
@@ -1242,6 +1245,7 @@ func (c *Collector) v6NewStructWords(typeID TypeID, words []uint64, roots RootSe
 			return Null(), allocErr
 		}
 		c.v6.allocCount++
+		c.recordCheckedAlloc(Ref(outRef))
 		addr := c.v6.engine.Cage.RefToAddr(outRef)
 		v6Desc := c.v6.engine.Registry.Lookup(v6ID)
 		wCursor := 0
@@ -1327,6 +1331,7 @@ func (c *Collector) v6NewStructWords(typeID TypeID, words []uint64, roots RootSe
 	outRef, allocErr := c.v6.store.AllocStruct(v6ID)
 	if allocErr == nil {
 		c.v6.allocCount++
+		c.recordCheckedAlloc(Ref(outRef))
 		addr := c.v6.engine.Cage.RefToAddr(outRef)
 		v6Desc := c.v6.engine.Registry.Lookup(v6ID)
 		wCursor := 0

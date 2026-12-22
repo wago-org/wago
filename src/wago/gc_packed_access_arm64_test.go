@@ -21,7 +21,7 @@ func TestARM64PackedAndReferenceArrayAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	compiled, inst := reviewInstantiate(t, wasmBytes, GCProfileThroughput,
+	compiled, inst := reviewInstantiate(t, wasmBytes, GCProfileSluice,
 		CoreFeatureGC|CoreFeatureReferenceTypes|CoreFeatureTypedFunctionReferences)
 	defer compiled.Close()
 	defer inst.Close()

@@ -561,33 +561,6 @@ func (s sliceRootSlot) SetRef(r Ref) { s.slice[s.idx] = r }
 
 func slotIndexOK(i uint32, n int) bool { return uint64(i) < uint64(n) }
 
-var errTinyUnsafeSweepRoot = errors.New("gc: Tiny sweep cannot publish an unmarked reference graph")
-
-func (c *Collector) validateTinySweepRootPublication(r Ref) error {
-	if !r.IsObj() {
-		return nil
-	}
-	h := handleOf(r)
-	if c.tinyGC.state == tinySweep && c.tinyGC.scan.handle == h {
-		return errTinyUnsafeSweepRoot
-	}
-	if !c.tinyIsWhite(h) {
-		return nil
-	}
-	d, err := c.refDesc(r)
-	if err != nil {
-		return err
-	}
-	if d.HasRefs || c.objectEdgeCount(r) != 0 {
-		// A one-pass sweep cannot reconstruct descendants reclaimed before an
-		// omitted white graph is published. Checked persistent-root APIs reject
-		// that unsafe late resurrection before mutating the slot. Pointer-free
-		// objects remain safe for the existing immediate sweep barrier.
-		return errTinyUnsafeSweepRoot
-	}
-	return nil
-}
-
 func (c *Collector) newRootSlot(kind SlotKind, slots *[]Ref, initial Ref) (uint32, error) {
 	if err := c.errIfClosed(); err != nil {
 		return 0, err
@@ -596,14 +569,8 @@ func (c *Collector) newRootSlot(kind SlotKind, slots *[]Ref, initial Ref) (uint3
 	if err := c.validateStoredRef(initial, true); err != nil {
 		return 0, err
 	}
-	if c.cfg.Profile == ProfileTiny && c.tinySweepActive() {
-		if err := c.validateTinySweepRootPublication(initial); err != nil {
-			return 0, err
-		}
-	}
 	*slots = append(*slots, initial)
 	index := uint32(len(*slots) - 1)
-	c.ensureSlotCardBit(kind, index)
 	c.WriteBarrierSlot(kind, index, initial)
 	return index, nil
 }
@@ -657,11 +624,6 @@ func (c *Collector) SetGlobalSlot(i uint32, r Ref) error {
 	}
 	if err := c.validateStoredRef(r, true); err != nil {
 		return err
-	}
-	if c.cfg.Profile == ProfileTiny && c.tinySweepActive() {
-		if err := c.validateTinySweepRootPublication(r); err != nil {
-			return err
-		}
 	}
 	c.globalSlots[i] = r
 	c.WriteBarrierSlot(SlotGlobal, i, r)
@@ -725,11 +687,6 @@ func (c *Collector) SetTableSlot(i uint32, r Ref) error {
 	}
 	if err := c.validateStoredRef(r, true); err != nil {
 		return err
-	}
-	if c.cfg.Profile == ProfileTiny && c.tinySweepActive() {
-		if err := c.validateTinySweepRootPublication(r); err != nil {
-			return err
-		}
 	}
 	c.tableSlots[i] = r
 	c.WriteBarrierSlot(SlotTable, i, r)
