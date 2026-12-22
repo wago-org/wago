@@ -10,6 +10,7 @@ package wago
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
@@ -170,6 +171,80 @@ func TestAggregateMemoryAccountingAcrossInstancesAndGrow(t *testing.T) {
 		t.Fatalf("post-close AggregateMemoryStats = %+v", st3)
 	}
 	_ = in2.Close()
+}
+
+func TestFuelInstrumentationPreservesSIMDWithLoopByte(t *testing.T) {
+	// v128.const with 0x03 (loop opcode byte!) inside its 16-byte immediate,
+	// followed by i32x4.extract_lane 0 -> must return 0x03030303 without corrupting bytecode.
+	typeSec := wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType(nil, []wasm.ValType{wasm.I32})))
+	funcSec := wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0)))
+	exportSec := wasmtest.Section(7, wasmtest.Vec(wasmtest.ExportEntry("simd_val", 0, 0)))
+	body := []byte{
+		0x00,       // 0 locals
+		0xfd, 0x0c, // v128.const
+		0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+		0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+		0xfd, 0x1b, 0x00, // i32x4.extract_lane 0
+		0x0b,
+	}
+	codeSec := wasmtest.Section(10, wasmtest.Vec(append(wasmtest.ULEB(uint32(len(body))), body...)))
+	raw := wasmtest.Module(typeSec, funcSec, exportSec, codeSec)
+
+	cfg := NewRuntimeConfig().WithFuelMetering(true)
+	rt := NewRuntime(WithRuntimeConfig(cfg))
+	defer rt.Close()
+	mod, err := rt.Compile(raw)
+	if err != nil {
+		t.Fatalf("compile SIMD with fuel: %v", err)
+	}
+	defer mod.Close()
+	inst, err := rt.Instantiate(context.Background(), mod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	out, rem, err := inst.RunWithFuel(10, "simd_val")
+	if err != nil {
+		t.Fatalf("RunWithFuel(simd_val): %v", err)
+	}
+	if AsI32(out[0]) != 0x03030303 || rem != 9 {
+		t.Fatalf("simd_val = (%#x, rem=%d), want (0x03030303, 9)", AsI32(out[0]), rem)
+	}
+}
+
+func TestAggregateMemoryStatsConcurrentCloseRace(t *testing.T) {
+	rt := NewRuntime()
+	defer rt.Close()
+	mod, err := rt.Compile(buildFuelTestModule())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mod.Close()
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = rt.AggregateMemoryStats()
+			}
+		}
+	}()
+	for i := 0; i < 16; i++ {
+		inst, err := rt.Instantiate(context.Background(), mod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = inst.Invoke("loop_n", I32(1))
+		_ = inst.Close()
+	}
+	close(stop)
+	wg.Wait()
 }
 
 func BenchmarkFuelSetAndInvoke(b *testing.B) {

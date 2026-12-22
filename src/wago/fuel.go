@@ -515,7 +515,7 @@ func instrumentFuncBody(body []byte, fuelGlobalIdx uint32) ([]byte, error) {
 				appendFuelCharge(&out, fuelGlobalIdx, 1)
 			}
 			continue
-		case 0x0c, 0x0d, 0x10, 0x12, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xd2, 0x08, 0x14, 0x15: // single ULEB
+		case 0x0c, 0x0d, 0x10, 0x12, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xd2, 0xd5, 0xd6, 0x08, 0x14, 0x15: // single ULEB
 			_, n, err := fuelReadULEB32(body, pos)
 			if err != nil {
 				return nil, err
@@ -635,6 +635,45 @@ func instrumentFuncBody(body []byte, fuelGlobalIdx uint32) ([]byte, error) {
 				}
 				pos += n1
 			}
+		case 0xfd: // SIMD prefix
+			sub, n, err := fuelReadULEB32(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += n
+			switch {
+			case sub <= 11 || sub == 92 || sub == 93: // v128.load* / v128.store (memarg)
+				n, err := skipMemArg(body, pos)
+				if err != nil {
+					return nil, err
+				}
+				pos += n
+			case sub == 12 || sub == 13: // v128.const / i8x16.shuffle (16 bytes)
+				pos += 16
+			case sub >= 21 && sub <= 34: // extract_lane / replace_lane (1 byte laneidx)
+				pos++
+			case sub >= 84 && sub <= 91: // v128.load*_lane / v128.store*_lane (memarg + 1 byte laneidx)
+				n, err := skipMemArg(body, pos)
+				if err != nil {
+					return nil, err
+				}
+				pos += n + 1
+			}
+		case 0xfe: // Atomics prefix
+			sub, n, err := fuelReadULEB32(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += n
+			if sub == 3 { // atomic.fence (1 zero byte)
+				pos++
+			} else { // all other atomic ops take a memarg
+				n, err := skipMemArg(body, pos)
+				if err != nil {
+					return nil, err
+				}
+				pos += n
+			}
 		}
 		if pos > len(body) {
 			return nil, fmt.Errorf("instruction %#x truncated", op)
@@ -642,6 +681,28 @@ func instrumentFuncBody(body []byte, fuelGlobalIdx uint32) ([]byte, error) {
 		out.Write(body[opStart:pos])
 	}
 	return out.Bytes(), nil
+}
+
+func skipMemArg(body []byte, pos int) (int, error) {
+	start := pos
+	align, n1, err := fuelReadULEB32(body, pos)
+	if err != nil {
+		return 0, err
+	}
+	pos += n1
+	if align&0x40 != 0 { // multi-memory memidx
+		_, nm, err := fuelReadULEB32(body, pos)
+		if err != nil {
+			return 0, err
+		}
+		pos += nm
+	}
+	_, n2, err := fuelReadULEB64(body, pos)
+	if err != nil {
+		return 0, err
+	}
+	pos += n2
+	return pos - start, nil
 }
 
 func skipBlockType(body []byte, pos int) (int, error) {

@@ -53,7 +53,12 @@ func (rt *Runtime) AggregateMemoryStats() AggregateMemoryStats {
 	rt.mu.Unlock()
 
 	for _, in := range insts {
-		if in == nil || in.closed {
+		if in == nil {
+			continue
+		}
+		in.lifeMu.Lock()
+		if in.closed || in.resourcesClosed {
+			in.lifeMu.Unlock()
 			continue
 		}
 		stats.LiveInstances++
@@ -79,6 +84,7 @@ func (rt *Runtime) AggregateMemoryStats() AggregateMemoryStats {
 				}
 			}
 		}
+		in.lifeMu.Unlock()
 	}
 	stats.TotalBytes = stats.LinearMemoryBytes + stats.TableMemoryBytes
 	return stats
