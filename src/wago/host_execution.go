@@ -715,8 +715,10 @@ func (a *hostLoopActivation) dispatchSharedAtomicWait(active *Instance, ctrl uin
 	control := (*parkedHostRegisters)(offHeapPtr(ctrl))
 	saved := *control
 	ctx := a.context(active).parent
-	if state, ok := atomicWaitInvocationContexts.Load(a.root); ok {
-		ctx = state.(*atomicWaitInvocationContext).ctx
+	if a.root != nil {
+		if rootCtx := a.root.currentAtomicWaitContext(); rootCtx != nil {
+			ctx = rootCtx
+		}
 	}
 	if nativeCollectorFrameRootsBuilt {
 		physicalStack := active.eng

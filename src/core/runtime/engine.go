@@ -80,9 +80,12 @@ func NewEngineWithStackBytes(stackBytes uint64) (*Engine, error) {
 	return e, nil
 }
 
+const maxExtraCachedEngines = 63
+
 var engineCache struct {
 	sync.Mutex
-	e *Engine
+	e     *Engine
+	extra []*Engine
 }
 
 // AcquireEngine returns a default-capacity Engine.
@@ -91,21 +94,38 @@ func AcquireEngine() (*Engine, error) {
 }
 
 // AcquireEngineWithStackBytes returns an Engine with exactly the requested
-// capacity. The one-slot cache never substitutes a smaller stack or retains a
+// capacity. The bounded cache never substitutes a smaller stack or retains a
 // mismatched large stack after a later default-capacity request.
 func AcquireEngineWithStackBytes(stackBytes uint64) (*Engine, error) {
 	if err := validateNativeStackBytes(stackBytes); err != nil {
 		return nil, err
 	}
+	var mismatched *Engine
 	engineCache.Lock()
-	e := engineCache.e
-	engineCache.e = nil
-	engineCache.Unlock()
-	if e != nil {
-		if e.StackBytes() == stackBytes {
+	if engineCache.e != nil && engineCache.e.StackBytes() == stackBytes {
+		e := engineCache.e
+		engineCache.e = nil
+		engineCache.Unlock()
+		return e, nil
+	}
+	for i := len(engineCache.extra) - 1; i >= 0; i-- {
+		if engineCache.extra[i].StackBytes() == stackBytes {
+			e := engineCache.extra[i]
+			last := len(engineCache.extra) - 1
+			engineCache.extra[i] = engineCache.extra[last]
+			engineCache.extra[last] = nil
+			engineCache.extra = engineCache.extra[:last]
+			engineCache.Unlock()
 			return e, nil
 		}
-		if err := e.Close(); err != nil {
+	}
+	if engineCache.e != nil && len(engineCache.extra) == 0 {
+		mismatched = engineCache.e
+		engineCache.e = nil
+	}
+	engineCache.Unlock()
+	if mismatched != nil {
+		if err := mismatched.Close(); err != nil {
 			return nil, err
 		}
 	}
@@ -128,6 +148,15 @@ func ReleaseEngine(e *Engine) error {
 			return e.Close()
 		}
 		engineCache.e = e
+		engineCache.Unlock()
+		return nil
+	}
+	if len(engineCache.extra) < maxExtraCachedEngines {
+		if !e.prepareIdleStackForCache() {
+			engineCache.Unlock()
+			return e.Close()
+		}
+		engineCache.extra = append(engineCache.extra, e)
 		engineCache.Unlock()
 		return nil
 	}
