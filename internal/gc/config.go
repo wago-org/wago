@@ -166,11 +166,10 @@ func (c Config) Normalize() Config {
 		c.NurseryBlocks = 32
 	}
 	if c.MajorTriggerBytes == 0 {
-		if c.Mode == ModeDredge {
-			c.MajorTriggerBytes = 2 * 1024 * 1024 // 2 MiB: fewer concurrent cycle handshakes on persistent heaps
-		} else {
-			c.MajorTriggerBytes = 512 * 1024 // 512 KiB (adapts via MajorGrowthFactor)
-		}
+		// 2 MiB default major trigger (> 1 MiB nursery): avoids firing a
+		// synchronous major GC immediately after a single nursery promotion on
+		// allocation-heavy workloads while keeping heap overhead bounded.
+		c.MajorTriggerBytes = 2 * 1024 * 1024
 	}
 	if c.MajorGrowthFactor <= 1.0 {
 		c.MajorGrowthFactor = 2.0

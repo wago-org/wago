@@ -236,6 +236,7 @@ const (
 	irGCV6ElemAddr    // arg0 = payloadAddr (mtI64), arg1 = idx (mtI32), sub = shift -> pure!
 	irGCV6RefTest     // arg0 = ref (mtI64), imm32 = typeIdx, sub = bit0:nullable -> mtI32 (pure!)
 	irGCV6RefCast     // arg0 = ref (mtI64), imm32 = typeIdx, sub = bit0:nullable -> mtI64 (traps cast fail)
+	irGCV6TypeHeader  // imm32 = typeIdx -> mtI32 expected v6 object HeaderWord (pure, LICM-hoistable!)
 	irGCV6StructAlloc // imm32 = typeIdx, sub = bit0:zeroFields | bit1:ptrFree -> mtI64 WasmRef (nursery bump + cold slow)
 	irGCV6ArrayAlloc  // arg0 = len (mtI32), imm32 = typeIdx, imm64 = elemSize, sub = bit0:zeroElems | bit1:ptrFree | bit2:uniformInit -> mtI64 WasmRef
 	irGCV6RefFunc     // imm32 = funcIdx -> mtI64 TableEntry* (pure, untraced)
@@ -339,7 +340,7 @@ func (f *irFunc) visitNodeArgs(nd *irNode, fn func(*uint16)) {
 		fn(&nd.arg0)
 		fn(&nd.arg1)
 		fn(&nd.arg2)
-	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc:
+	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc, irGCV6TypeHeader:
 	case irLoad:
 		fn(&nd.arg0)
 		if nd.sub&irMemConstBaseFlag != 0 {
@@ -364,7 +365,7 @@ func (f *irFunc) visitNodeArgs(nd *irNode, fn func(*uint16)) {
 		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
 		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary,
-		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6RefCast, irGCV6ArrayAlloc:
+		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6ArrayAlloc:
 		fn(&nd.arg0)
 	case irGCV6StructAlloc:
 		if nd.arg0 != railIRNoVal {
@@ -393,7 +394,7 @@ func (f *irFunc) nodeArgs(nd *irNode) (args [3]uint16, n int, extra []uint16) {
 		args[1] = nd.arg1
 		args[2] = nd.arg2
 		return args, 3, nil
-	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc:
+	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc, irGCV6TypeHeader:
 		return args, 0, nil
 	case irLoad:
 		args[0] = nd.arg0
@@ -423,7 +424,7 @@ func (f *irFunc) nodeArgs(nd *irNode) (args [3]uint16, n int, extra []uint16) {
 		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
 		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary,
-		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6RefCast, irGCV6ArrayAlloc:
+		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6ArrayAlloc:
 		args[0] = nd.arg0
 		return args, 1, nil
 	case irGCV6StructAlloc:
@@ -457,7 +458,7 @@ func (f *irFunc) forEachNodeArg(nd *irNode, fn func(uint16)) {
 		fn(nd.arg0)
 		fn(nd.arg1)
 		fn(nd.arg2)
-	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc:
+	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc, irGCV6TypeHeader:
 	case irLoad:
 		fn(nd.arg0)
 		if nd.sub&irMemConstBaseFlag != 0 {
@@ -482,7 +483,7 @@ func (f *irFunc) forEachNodeArg(nd *irNode, fn func(uint16)) {
 		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
 		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary,
-		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6RefCast, irGCV6ArrayAlloc:
+		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6ArrayAlloc:
 		fn(nd.arg0)
 	case irGCV6StructAlloc:
 		if nd.arg0 != railIRNoVal {
@@ -510,7 +511,7 @@ func (f *irFunc) remapNodeArgs(nd *irNode, fn func(uint16) uint16) {
 		nd.arg0 = fn(nd.arg0)
 		nd.arg1 = fn(nd.arg1)
 		nd.arg2 = fn(nd.arg2)
-	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc:
+	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc, irGCV6TypeHeader:
 	case irLoad:
 		nd.arg0 = fn(nd.arg0)
 		if nd.sub&irMemConstBaseFlag != 0 {
@@ -535,7 +536,7 @@ func (f *irFunc) remapNodeArgs(nd *irNode, fn func(uint16) uint16) {
 		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
 		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary,
-		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6RefCast, irGCV6ArrayAlloc:
+		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6ArrayAlloc:
 		nd.arg0 = fn(nd.arg0)
 	case irGCV6StructAlloc:
 		if nd.arg0 != railIRNoVal {
@@ -661,6 +662,7 @@ type irFunc struct {
 	hasAnyCall     bool
 	hasAnyLoop     bool
 	hasGCAlloc     bool
+	hasAllocCall   bool
 	hasV128        bool
 	nonNullParams  uint64
 	v128Consts     [][2]uint64
@@ -906,6 +908,7 @@ func resetIRFunc(f *irFunc) *irFunc {
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
 	f.hasGCAlloc = false
+	f.hasAllocCall = false
 	f.hasV128 = false
 	f.nonNullParams = 0
 	return f
