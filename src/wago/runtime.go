@@ -742,7 +742,12 @@ func (rt *Runtime) compile(wasmBytes []byte, allowLoading bool) (*Module, error)
 	if err != nil {
 		return nil, err
 	}
-	return prepared.Compile()
+	mod, err := prepared.Compile()
+	if err == nil && mod != nil {
+		registerDWARFForCompiled(mod.Compiled(), wasmBytes)
+		maybeAutoEmitPerfSymbols(mod.Compiled())
+	}
+	return mod, err
 }
 
 // Module binds an already compiled artifact to this runtime's plugin imports

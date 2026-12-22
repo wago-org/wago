@@ -871,6 +871,9 @@ func (c *Compiled) Close() error {
 	if c == nil {
 		return nil
 	}
+	if nameSectionForImage {
+		unregisterDWARFForCompiled(c)
+	}
 	if box := c.v6VariantBox; box != nil {
 		box.mu.Lock()
 		v6Var := box.variant
