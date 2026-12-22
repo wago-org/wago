@@ -125,6 +125,17 @@ func (in *Instance) RemainingFuel() (uint64, bool) {
 	return uint64(v), true
 }
 
+// RunWithFuel sets the instance's fuel budget to fuel, invokes export with
+// args, and returns the result values along with the remaining fuel balance.
+func (in *Instance) RunWithFuel(fuel uint64, export string, args ...uint64) ([]uint64, uint64, error) {
+	if err := in.SetFuel(fuel); err != nil {
+		return nil, 0, err
+	}
+	out, err := in.Invoke(export, args...)
+	rem, _ := in.RemainingFuel()
+	return out, rem, err
+}
+
 // normalizeFuelError converts a TrapUnreachable caused by fuel exhaustion into
 // ErrOutOfFuel (preserving ordinary guest unreachable traps when fuel > 0).
 func (in *Instance) normalizeFuelError(err error) error {
