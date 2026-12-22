@@ -52,7 +52,7 @@ func (*Engine) EnterPreparedIntCallBounded(call *PreparedIntCall, a0, a1, a2, a3
 // EnterPreparedInt performs only the native transition. Callers must inspect
 // PreparedIntTrapCode immediately afterward and consume any non-zero trap.
 func (e *Engine) EnterPreparedInt(code, linMemBase uintptr, a0, a1, a2, a3 uint64) (uint64, error) {
-	return uint64(enterNativeInt(code, linMemBase, uintptr(a0), uintptr(a1), uintptr(a2), uintptr(a3), e.stackTop)), nil
+	return uint64(e.enterNativeInt(code, linMemBase, uintptr(a0), uintptr(a1), uintptr(a2), uintptr(a3))), nil
 }
 
 // EnterPreparedIntBounded is reserved for compiler-proven bounded leaves: no

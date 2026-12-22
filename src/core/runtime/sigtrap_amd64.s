@@ -23,6 +23,15 @@
 TEXT ·guardSigHandler(SB), NOSPLIT|NOFRAME, $0-0
 	MOVQ	DX, R12                 // preserve *ucontext across mprotect arguments
 	MOVQ	16(SI), R8              // R8 = siginfo->si_addr (fault address)
+
+	// Fast check for full-context continuation resume trigger page.
+	MOVQ	·resumeTriggerPage(SB), R9
+	TESTQ	R9, R9
+	JZ	normalGuard
+	CMPQ	R8, R9
+	JE	handleResumeFull
+
+normalGuard:
 	LEAQ	·guardRegions(SB), R10  // R10 = &guardRegions[0]
 	MOVQ	$256, R11               // R11 = slots left (maxGuardRegions)
 	LEAQ	·guardRegionsOverflow(SB), CX
@@ -167,6 +176,65 @@ gcchain:
 chainbus:
 	MOVQ	·guardOldBUSHandler(SB), AX
 	JMP	AX
+
+handleResumeFull:
+	MOVQ	168(R12), R9            // saved RIP
+	CMPQ	R9, ·resumeTriggerPC(SB)
+	JNE	normalGuard
+	MOVQ	64(R12), R11            // saved R11 = *nativeActivation
+	TESTQ	R11, R11
+	JZ	normalGuard
+
+	// Copy GRegs[0..17] (18 qwords = 144 bytes) from act+64 to ucontext+40.
+	LEAQ	64(R11), R9
+	LEAQ	40(R12), R10
+	MOVQ	$18, CX
+resumeCopyGPR:
+	MOVQ	0(R9), AX
+	MOVQ	AX, 0(R10)
+	ADDQ	$8, R9
+	ADDQ	$8, R10
+	DECQ	CX
+	JNZ	resumeCopyGPR
+
+	// Restore FP/SIMD state if ucontext.uc_mcontext.fpregs (+224) is present.
+	MOVQ	224(R12), R9
+	TESTQ	R9, R9
+	JZ	resumePublish
+	MOVL	208(R11), AX            // act.cont.MXCSR (64 + 144)
+	MOVL	AX, 24(R9)              // fpstate.mxcsr
+	LEAQ	224(R11), R10           // act.cont.XMM (64 + 160)
+	LEAQ	160(R9), R8             // fpstate._xmm
+	MOVQ	$32, CX
+resumeCopyXMM:
+	MOVQ	0(R10), AX
+	MOVQ	AX, 0(R8)
+	ADDQ	$8, R10
+	ADDQ	$8, R8
+	DECQ	CX
+	JNZ	resumeCopyXMM
+
+	// Restore upper YMM halves if captured and XSAVE header is present.
+	CMPL	212(R11), $0            // act.cont.HasYMM (64 + 148)
+	JE	resumePublish
+	CMPL	464(R9), $0x46505853    // FP_XSTATE_MAGIC1
+	JNE	resumePublish
+	ORQ	$4, 512(R9)             // xstate_hdr.xfeatures |= XFEATURE_MASK_YMM
+	LEAQ	480(R11), R10           // act.cont.YMMH (64 + 416)
+	LEAQ	576(R9), R8             // xstate.ymmh
+	MOVQ	$32, CX
+resumeCopyYMMH:
+	MOVQ	0(R10), AX
+	MOVQ	AX, 0(R8)
+	ADDQ	$8, R10
+	ADDQ	$8, R8
+	DECQ	CX
+	JNZ	resumeCopyYMMH
+
+resumePublish:
+	// Publish act.state = actStateNative (1) before returning into guest code.
+	MOVL	$1, 32(R11)
+	RET
 
 // guardSigRestorer invokes rt_sigreturn (syscall 15) to restore the (rewritten)
 // signal context. Referenced as sa_restorer with SA_RESTORER.

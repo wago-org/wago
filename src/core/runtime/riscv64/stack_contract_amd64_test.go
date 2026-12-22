@@ -16,7 +16,12 @@ func TestCurrentCoreStackContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	if e.StackTop()-e.StackLimit() != uintptr(core.MinNativeStackBytes-stackFenceMargin) {
-		t.Fatal("current stack fence margin drifted")
+	// On Linux amd64 with the P-retaining scheduler enabled, Engine reserves
+	// 1024 bytes at the top of the foreign stack for its durable nativeActivation
+	// (matching darwin/arm64).
+	want := uintptr(core.MinNativeStackBytes - stackFenceMargin)
+	got := e.StackTop() - e.StackLimit()
+	if got != want && got != want-1024 {
+		t.Fatalf("current stack fence margin drifted: got %d, want %d (or %d with activation reserve)", got, want, want-1024)
 	}
 }

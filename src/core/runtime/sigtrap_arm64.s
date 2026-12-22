@@ -18,6 +18,14 @@
 TEXT ·guardSigHandler(SB), NOSPLIT|NOFRAME, $0-0
 	MOVD	R2, R15                 // preserve *ucontext across mprotect arguments
 	MOVD	16(R1), R8              // R8 = siginfo->si_addr (fault address)
+
+	// Fast check for full-context continuation resume trigger page.
+	MOVD	·resumeTriggerPage(SB), R9
+	CBZ	R9, normalGuard
+	CMP	R9, R8
+	BEQ	handleResumeFull
+
+normalGuard:
 	MOVD	$·guardRegions(SB), R10 // R10 = &guardRegions[0]
 	MOVD	$256, R11               // R11 = slots left (maxGuardRegions)
 	MOVD	$·guardRegionsOverflow(SB), R6
@@ -152,6 +160,68 @@ gcchain:
 chainbus:
 	MOVD	·guardOldBUSHandler(SB), R9
 	B	(R9)
+
+handleResumeFull:
+	MOVD	440(R15), R9            // sigcontext.pc
+	MOVD	·resumeTriggerPC(SB), R10
+	CMP	R10, R9
+	BNE	normalGuard
+	MOVD	272(R15), R11           // sigcontext.regs[11] = *nativeActivation
+	CBZ	R11, normalGuard
+
+	// Copy X0..X27 (28 qwords = 14 pairs) from act+64 to sigcontext.regs[0..27] (+184).
+	ADD	$64, R11, R9
+	ADD	$184, R15, R10
+	MOVD	$14, R12
+resumeCopyGPR:
+	LDP.P	16(R9), (R13, R14)
+	STP.P	(R13, R14), 16(R10)
+	SUB	$1, R12
+	CBNZ	R12, resumeCopyGPR
+
+	// Skip X28 (sigcontext.regs[28] at +408) to preserve current Go g.
+	// Copy FP (X29), LR (X30), SP, PC.
+	LDP	296(R11), (R13, R14)
+	STP	(R13, R14), 416(R15)
+	LDP	312(R11), (R13, R14)
+	STP	(R13, R14), 432(R15)
+
+	// Copy CPSR (u32 -> u64 pstate at +448).
+	MOVWU	328(R11), R13
+	MOVD	R13, 448(R15)
+
+	// Walk sigcontext.__reserved (+464) to locate fpsimd_context (magic 0x46508001).
+	ADD	$464, R15, R9
+	MOVD	$0x46508001, R14
+resumeFindFPSIMD:
+	MOVWU	0(R9), R12              // ctx.magic
+	CBZ	R12, resumePublish
+	MOVWU	4(R9), R13              // ctx.size
+	CBZ	R13, resumePublish
+	CMPW	R14, R12
+	BEQ	resumeFoundFPSIMD
+	ADD	R13, R9
+	B	resumeFindFPSIMD
+
+resumeFoundFPSIMD:
+	MOVWU	332(R11), R13           // act.cont.FPSR
+	MOVW	R13, 8(R9)
+	MOVWU	336(R11), R13           // act.cont.FPCR
+	MOVW	R13, 12(R9)
+	ADD	$352, R11, R10          // act.cont.V
+	ADD	$16, R9, R9             // fpsimd_context.vregs
+	MOVD	$32, R12
+resumeCopyVec:
+	LDP.P	16(R10), (R13, R14)
+	STP.P	(R13, R14), 16(R9)
+	SUB	$1, R12
+	CBNZ	R12, resumeCopyVec
+
+resumePublish:
+	MOVW	$1, R13
+	ADD	$32, R11, R10
+	STLRW	R13, (R10)
+	RET
 
 // nativeTrapExitHandlerJump is the arm64/WARP landing pad. The signal handler
 // places the faulting linMem in saved X9 before sigreturn; do not depend on the
