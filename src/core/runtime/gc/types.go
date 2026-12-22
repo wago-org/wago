@@ -25,8 +25,9 @@ type RefTestTarget = raw.RefTestTarget
 type TypeCanonicalization = raw.TypeCanonicalization
 type RootClass = raw.RootClass
 
-const ProfileThroughput = raw.ProfileThroughput
-const ProfileTiny = raw.ProfileTiny
+const ProfileSluice = raw.ProfileSluice
+const ProfileDredge = raw.ProfileDredge
+const ProfileBump = raw.ProfileBump
 const AllocatorPagedSizeClass = raw.AllocatorPagedSizeClass
 const AllocatorTinyFixedBlock = raw.AllocatorTinyFixedBlock
 const RuntimeGenerational = raw.RuntimeGenerational

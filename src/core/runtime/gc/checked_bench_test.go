@@ -7,7 +7,7 @@ import (
 )
 
 func BenchmarkCheckedCollectionRoots(b *testing.B) {
-	for _, profile := range []gc.Profile{gc.ProfileThroughput, gc.ProfileTiny} {
+	for _, profile := range []gc.Profile{gc.ProfileSluice, gc.ProfileDredge} {
 		for _, count := range []int{0, 1, 16, 256, 4096} {
 			b.Run(fmt.Sprintf("profile=%d/roots=%d", profile, count), func(b *testing.B) {
 				c := collector(b, profile)
@@ -35,7 +35,7 @@ func BenchmarkCheckedCollectionRoots(b *testing.B) {
 }
 
 func BenchmarkCheckedConstructors(b *testing.B) {
-	for _, profile := range []gc.Profile{gc.ProfileThroughput, gc.ProfileTiny} {
+	for _, profile := range []gc.Profile{gc.ProfileSluice, gc.ProfileDredge} {
 		b.Run(fmt.Sprint(profile), func(b *testing.B) {
 			c := collector(b, profile)
 			values := []gc.Value{gc.I32Value(1), gc.I32Value(2), gc.I32Value(3), gc.I32Value(4)}

@@ -1053,7 +1053,7 @@ func (s *referenceStore) acquireGCCollector(ctx context.Context, config gc.Confi
 			s.mu.Unlock()
 			return nil, nil, err
 		}
-		if config.Profile == gc.ProfileThroughput {
+		if config.Profile == gc.ProfileSluice {
 			if p, ok := envGCProfileOverride(); ok {
 				config.Profile = p
 			}
@@ -1063,7 +1063,6 @@ func (s *referenceStore) acquireGCCollector(ctx context.Context, config gc.Confi
 			s.mu.Unlock()
 			return nil, nil, err
 		}
-		collector.UseOwnedThroughputBacking()
 		selected = &gcStoreDomain{id: newGCDomainIdentity(), collector: collector, config: config, types: types, typeReps: reps, claims: 1}
 		topology.appendDomainLocked(selected)
 		s.mu.Unlock()

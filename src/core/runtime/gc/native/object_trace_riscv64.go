@@ -9,11 +9,20 @@
 
 package gc
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/wago-org/wago/internal/gc/cage"
+	v6types "github.com/wago-org/wago/internal/gc/types"
+)
 
 // ObjectTraceCursor keeps a descriptor position across a runtime's joint-domain
 // mark steps. It contains no object pointer and must be reset for each object.
-type ObjectTraceCursor objectScanCursor
+type ObjectTraceCursor struct {
+	payloadIdx uint32
+	edgeIdx    uint32
+	payloadEnd bool
+}
 
 // ObjectRefVisitor consumes a child reference in this collector's domain.
 // The visitor must not mutate collector objects, roots, or the edge source.
@@ -49,7 +58,7 @@ func (c *Collector) PersistentSlotRef(kind SlotKind, index uint32) (Ref, error) 
 // ObjectMayHaveChildren lets a joint mark avoid a queue row for scalar leaves.
 // A private Env can still carry a cross-domain producer edge in runtime metadata.
 func (c *Collector) ObjectMayHaveChildren(ref Ref) (bool, error) {
-	desc, err := c.refDesc(ref)
+	desc, _, _, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return false, err
 	}
@@ -66,13 +75,68 @@ func (c *Collector) TraceObjectChildren(ref Ref, cursor *ObjectTraceCursor, entr
 	if err := c.errIfClosed(); err != nil {
 		return 0, false, err
 	}
-	if !ref.IsObj() || !c.validObjectRef(ref) {
+	desc, v6Desc, addr, err := c.v6LookupDesc(ref)
+	if err != nil {
 		return 0, false, errors.New("gc: object trace requires a live object")
 	}
-	work, complete := c.scanObjectRefsRange(handleOf(ref), (*objectScanCursor)(cursor), objectScanBudget{
-		ObjectRanges: 1, ScanEntries: entries, RefSlots: entries, PayloadBytes: entries * 16,
-	}, objectScanVisitor{fn: visitor.VisitObjectRef})
-	return work.ScanEntries, complete, nil
+	if !cursor.payloadEnd && desc.HasRefs {
+		switch desc.Kind {
+		case KindStruct:
+			for int(cursor.payloadIdx) < len(desc.Fields) && used < entries {
+				i := int(cursor.payloadIdx)
+				cursor.payloadIdx++
+				if desc.Fields[i].Kind != StorageRef && desc.Fields[i].Kind != StorageRefNull {
+					continue
+				}
+				used++
+				raw := *(*v6types.WasmRef)(cage.Ptr(addr + uintptr(v6Desc.Fields[i].Offset)))
+				child := Ref(raw)
+				if child.IsObj() {
+					visitor.VisitObjectRef(child)
+				}
+			}
+			if int(cursor.payloadIdx) >= len(desc.Fields) {
+				cursor.payloadEnd = true
+			}
+		case KindArray:
+			arrLen := *(*uint32)(cage.Ptr(addr + v6types.ArrayLengthOffset))
+			elemBase := addr + v6types.ArrayPayloadOffset
+			elemSize := uintptr(v6Desc.ElemSize)
+			for cursor.payloadIdx < arrLen && used < entries {
+				raw := *(*v6types.WasmRef)(cage.Ptr(elemBase + uintptr(cursor.payloadIdx)*elemSize))
+				cursor.payloadIdx++
+				used++
+				child := Ref(raw)
+				if child.IsObj() {
+					visitor.VisitObjectRef(child)
+				}
+			}
+			if cursor.payloadIdx >= arrLen {
+				cursor.payloadEnd = true
+			}
+		default:
+			cursor.payloadEnd = true
+		}
+	} else {
+		cursor.payloadEnd = true
+	}
+	if !cursor.payloadEnd {
+		return used, false, nil
+	}
+	source := c.objectEdgeSource()
+	if source == nil {
+		return used, true, nil
+	}
+	edgeCount := source.ObjectEdgeCount(ref)
+	for cursor.edgeIdx < edgeCount && used < entries {
+		child := source.ObjectEdgeAt(ref, cursor.edgeIdx)
+		cursor.edgeIdx++
+		used++
+		if child.IsObj() {
+			visitor.VisitObjectRef(child)
+		}
+	}
+	return used, cursor.edgeIdx >= edgeCount, nil
 }
 
 // TracePersistentRoots reads a bounded range of one persistent slot directory.

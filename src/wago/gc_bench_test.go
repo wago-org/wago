@@ -37,8 +37,6 @@ func BenchmarkCageVsLegacyEphemeral(b *testing.B) {
 		profile    GCProfile
 		resetEpoch bool
 	}{
-		{"LegacyThroughput", GCProfileThroughput, false},
-		{"LegacyTiny", GCProfileTiny, false},
 		{"V6_SLUICE", GCProfileSluice, false},
 		{"V6_SLUICE_ResetEpoch", GCProfileSluice, true},
 		{"V6_DREDGE", GCProfileDredge, false},
@@ -78,8 +76,6 @@ func BenchmarkCageVsLegacyPersistentList(b *testing.B) {
 		name    string
 		profile GCProfile
 	}{
-		{"LegacyThroughput", GCProfileThroughput},
-		{"LegacyTiny", GCProfileTiny},
 		{"V6_SLUICE", GCProfileSluice},
 		{"V6_DREDGE", GCProfileDredge},
 	} {

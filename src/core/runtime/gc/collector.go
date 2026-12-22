@@ -103,7 +103,7 @@ func (c *Collector) output(value raw.Value, err error) (Value, error) {
 }
 func (c *Collector) Profile() Profile {
 	if c == nil {
-		return ProfileThroughput
+		return ProfileSluice
 	}
 	return c.heap.Profile()
 }

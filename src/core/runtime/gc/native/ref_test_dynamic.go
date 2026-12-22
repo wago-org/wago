@@ -8,7 +8,6 @@
 package gc
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 )
@@ -161,43 +160,17 @@ func (c *Collector) refTest(r Ref, target RefTestTarget, canonical *TypeCanonica
 		}
 		return target.Kind == RefTestAny, nil
 	}
-	// Abstract object tests need only a live handle. Do not read the object
-	// header or its descriptor when the target has no indexed heap type.
+	defer c.v6LeaveDredge(c.v6EnterDredge())
+	dynamic, _, _, v6err := c.v6LookupDesc(r)
+	if v6err != nil {
+		return false, v6err
+	}
 	switch target.Kind {
 	case RefTestAny, RefTestEq, RefTestI31, RefTestNone:
-		if !c.validObjectRef(r) {
-			return false, errors.New("gc: invalid object ref")
-		}
 		return target.Kind == RefTestAny || target.Kind == RefTestEq, nil
-	}
-
-	var dynamic *TypeDesc
-	var flags uint32
-	if c.v6 != nil {
-		defer c.v6LeaveDredge(c.v6EnterDredge())
-		d, _, _, v6err := c.v6LookupDesc(r)
-		if v6err != nil {
-			return false, v6err
-		}
-		dynamic = d
-	} else {
-		var object []byte
-		dynamic, object, err = c.refDescPtrBytes(r)
-		if err != nil {
-			return false, err
-		}
-		flags = binary.LittleEndian.Uint32(object[12:16])
-	}
-	switch target.Kind {
 	case RefTestStruct:
-		if flags&FlagTypeFastValid != 0 {
-			return flags&FlagTypeStruct != 0, nil
-		}
 		return dynamic.Kind == KindStruct, nil
 	case RefTestArray:
-		if flags&FlagTypeFastValid != 0 {
-			return flags&FlagTypeArray != 0, nil
-		}
 		return dynamic.Kind == KindArray, nil
 	case RefTestDefined:
 		if dynamic.Kind != defined.Kind {
