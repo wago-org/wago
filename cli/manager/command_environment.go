@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wago-org/wago"
 	"github.com/wago-org/wago/cli/internal/automation"
 	"github.com/wago-org/wago/cli/internal/project"
 	"github.com/wago-org/wago/cli/internal/settings"

@@ -26,16 +26,16 @@ import (
 //   - funcref table 0 (size 2, initialized with [fn_a, fn_b])
 //   - start function: increments global 0 by 100 and writes 0xCAFEBABE at mem[0]
 //   - exports:
-//       read_mem(addr i32) -> i32
-//       write_mem(addr i32, val i32)
-//       grow_mem(pages i32) -> i32
-//       mem_size() -> i32
-//       get_g0() -> i32
-//       set_g0(v i32)
-//       get_g1() -> i64
-//       set_g1(v i64)
-//       call_tbl(idx i32) -> i32
-//       swap_tbl()
+//     read_mem(addr i32) -> i32
+//     write_mem(addr i32, val i32)
+//     grow_mem(pages i32) -> i32
+//     mem_size() -> i32
+//     get_g0() -> i32
+//     set_g0(v i32)
+//     get_g1() -> i64
+//     set_g1(v i64)
+//     call_tbl(idx i32) -> i32
+//     swap_tbl()
 func buildSnapshotStateModule(initialPages uint32) []byte {
 	// Type 0: () -> ()
 	// Type 1: (i32) -> (i32)
@@ -162,13 +162,13 @@ func buildSnapshotStateModule(initialPages uint32) []byte {
 	// fn 11: call_tbl(idx) -> call_indirect type=3 table=0
 	callTblBody := []byte{0x20, 0x00, 0x11, 0x03, 0x00}
 	// fn 12: swap_tbl() -> t[0], t[1] = t[1], t[0]
-	swapTblBody := append([]byte{
+	swapTblBody := []byte{
 		0x01, 0x01, 0x70, // 1 local of funcref (local 0)
 		0x41, 0x00, 0x25, 0x00, 0x21, 0x00, // local0 = table.get 0 (0)
 		0x41, 0x00, 0x41, 0x01, 0x25, 0x00, 0x26, 0x00, // table.set 0 (0, table.get 0 (1))
 		0x41, 0x01, 0x20, 0x00, 0x26, 0x00, // table.set 0 (1, local0)
 		0x0b,
-	})
+	}
 	swapTblWrapped := append(wasmtest.ULEB(uint32(len(swapTblBody))), swapTblBody...)
 
 	codeSec := wasmtest.Section(10, wasmtest.Vec(

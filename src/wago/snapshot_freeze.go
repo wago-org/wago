@@ -669,6 +669,17 @@ func (s *InstanceSnapshot) SaveFile(path string) error {
 	return writeFileAtomic(path, data, 0o600)
 }
 
+// FreezeToFile captures a snapshot of in, atomically writes it to path on disk,
+// and releases the temporary snapshot handle in one call.
+func (in *Instance) FreezeToFile(path string) error {
+	snap, err := in.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snap.Close()
+	return snap.SaveFile(path)
+}
+
 // LoadSnapshotFile reads a frozen snapshot file from path and thaws it into a
 // live, kernel CoW-backed InstanceSnapshot bound to mod.
 func LoadSnapshotFile(mod *Module, path string, opts ...InstantiateOption) (*InstanceSnapshot, error) {
@@ -992,6 +1003,18 @@ func (p *SnapshotPool) Acquire(ctx context.Context) (*Instance, error) {
 	default:
 	}
 	return p.snap.Fork(ctx, p.opts...)
+}
+
+// Run acquires a clean CoW instance from the pool, invokes fn, and always
+// restores and returns the instance to the pool when fn finishes.
+func (p *SnapshotPool) Run(ctx context.Context, fn func(*Instance) error) error {
+	inst, err := p.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	runErr := fn(inst)
+	relErr := p.Release(inst)
+	return errors.Join(runErr, relErr)
 }
 
 // Release resets inst in place to the pool's snapshot via CoW Restore and parks
