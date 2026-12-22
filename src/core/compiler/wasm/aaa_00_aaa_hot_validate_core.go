@@ -22,6 +22,7 @@ type ValidationFeatures struct {
 	MultiMemory          bool
 	ExtendedConstGlobals bool // prior immutable local global.get in constant expressions
 	GCConstExpr          bool // internal staged admission for GC allocation/conversion constant expressions
+	StackSwitching       bool // typed continuations (cont.new, cont.bind, suspend, resume, switch)
 }
 
 // ValidationLimits bounds implementation resources consumed by one module.
@@ -286,7 +287,7 @@ func (v *moduleValidator) validateTagType(tag TagType, detail string) error {
 	if ft == nil {
 		return v.err(ErrUnknownType, detail)
 	}
-	if len(ft.Results) != 0 {
+	if len(ft.Results) != 0 && (buildfeatures.StackSwitching == 0 || !v.features.StackSwitching) {
 		return v.err(ErrTypeMismatch, "non-empty tag result type")
 	}
 	return nil
@@ -535,6 +536,8 @@ func absHeapSubtype(a, b AbsHeapType) bool {
 		return b == HeapExtern
 	case HeapNoExn:
 		return b == HeapExn
+	case HeapNoCont:
+		return b == HeapCont
 	case HeapNone:
 		return b == HeapAny || b == HeapEq || b == HeapStruct || b == HeapArray || b == HeapI31
 	case HeapI31, HeapStruct, HeapArray:

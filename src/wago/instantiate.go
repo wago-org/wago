@@ -105,7 +105,7 @@ func warmFastInstantiatePath() {
 }
 
 func Instantiate(source Instantiable, opts ...any) (*Instance, error) {
-	if s, ok := source.(*Compiled); ok && s != nil && !codeProfileEnabled && !standaloneBareImage && !standaloneStopsBeforeInstance {
+	if s, ok := source.(*Compiled); ok && s != nil && s.stackSwitching == nil && !codeProfileEnabled && !standaloneBareImage && !standaloneStopsBeforeInstance {
 		defaultOpts := len(opts) == 0
 		if !defaultOpts && len(opts) == 1 {
 			switch v := opts[0].(type) {
@@ -272,7 +272,7 @@ func instantiateCoreWithModuleLease(c, mappingOwner *Compiled, opts InstantiateO
 	// Zero-loop fast path for top-level wago.Instantiate(compiled) on
 	// compiler-trusted, import-free, start-free modules whose lazy eligibility
 	// was precomputed at compile publication time.
-	if c != nil && mappingOwner != nil &&
+	if c != nil && c.stackSwitching == nil && mappingOwner != nil &&
 		!codeProfileEnabled && !standaloneBareImage && !standaloneStopsBeforeInstance &&
 		opts.Imports == nil && len(opts.resolvedImports) == 0 &&
 		!opts.forceSyncHost && opts.afterCreate == nil && opts.beforeStoreRegister == nil &&
@@ -373,6 +373,13 @@ func instantiateCoreWithModuleLease(c, mappingOwner *Compiled, opts InstantiateO
 	// has released and cleared the native-code view.
 	if err := c.checkOpen(); err != nil {
 		return nil, err
+	}
+	if c.stackSwitching != nil {
+		ssInst, err := c.stackSwitching.instantiate(imports)
+		if err != nil {
+			return nil, err
+		}
+		return &Instance{c: c, stackSwitching: ssInst}, nil
 	}
 	if !moduleImportsBuilt && c.executionView().declaredImportCount() != 0 {
 		return nil, errStandaloneModuleImports
@@ -636,6 +643,18 @@ func (b *instanceBuilder) instantiateWithCleanup(mappingOwner *Compiled, cleanup
 }
 
 func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, cleanup *instanceConstructionCleanup, target *Instance) (result *Instance, err error) {
+	if b.c != nil && b.c.stackSwitching != nil {
+		ssInst, err := b.c.stackSwitching.instantiate(b.imports)
+		if err != nil {
+			return nil, err
+		}
+		if target != nil {
+			target.c = b.c
+			target.stackSwitching = ssInst
+			return target, nil
+		}
+		return &Instance{c: b.c, stackSwitching: ssInst}, nil
+	}
 	if err := b.validateCompiled(); err != nil {
 		return nil, err
 	}

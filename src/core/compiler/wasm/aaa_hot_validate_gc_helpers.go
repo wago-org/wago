@@ -31,6 +31,8 @@ func (v *moduleValidator) refSubtype(a, b RefType) bool {
 		switch ct.Kind {
 		case CompFunc:
 			return a.Heap().Abs() == HeapNoFunc
+		case CompCont:
+			return a.Heap().Abs() == HeapNoCont
 		case CompStruct, CompArray:
 			return a.Heap().Abs() == HeapNone
 		}
@@ -47,6 +49,8 @@ func (v *moduleValidator) refSubtype(a, b RefType) bool {
 			return absHeapSubtype(HeapArray, b.Heap().Abs())
 		case CompFunc:
 			return absHeapSubtype(HeapFunc, b.Heap().Abs())
+		case CompCont:
+			return absHeapSubtype(HeapCont, b.Heap().Abs())
 		}
 	}
 	if a.Heap().Kind() == HeapAbs && b.Heap().Kind() == HeapAbs {

@@ -134,7 +134,7 @@ var manifestFeatureNames = stringSet(
 	"extended-const-expressions", "extended-constant-expressions", "gc",
 	"memory64", "multi-memory", "multi-value", "mutable-global",
 	"nontrapping-float-to-int-conversion", "reference-types", "sign-extension-ops",
-	"simd", "table64", "tail-call", "threads", "typed-function-references",
+	"simd", "stack-switching", "table64", "tail-call", "threads", "typed-function-references",
 	"wide-arithmetic",
 )
 

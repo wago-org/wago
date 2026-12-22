@@ -30,7 +30,8 @@ const (
 	CompactImportsBit                  = 1 << 17
 	WideArithmeticBit                  = 1 << 18
 	// RelaxedSIMD is separate for builds while the runtime setting covers both.
-	RelaxedSIMDBit = 1 << 19
+	RelaxedSIMDBit    = 1 << 19
+	StackSwitchingBit = 1 << 21
 )
 
 const Enabled = BulkMemoryOperations |
@@ -52,7 +53,8 @@ const Enabled = BulkMemoryOperations |
 	Threads |
 	CompactImports |
 	WideArithmetic |
-	RelaxedSIMD
+	RelaxedSIMD |
+	StackSwitching
 
 // ExtendedConstArithmetic enables add, sub, and mul in constant expressions.
 // Either the original arithmetic feature or the Core 3 feature provides it.

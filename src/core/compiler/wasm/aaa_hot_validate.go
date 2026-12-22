@@ -48,8 +48,8 @@ func (v *moduleValidator) validateHeapTypeInRecGroup(ht HeapType, recGroup int) 
 	switch ht.Kind() {
 	case HeapAbs:
 		switch ht.Abs() {
-		case HeapString, HeapExn, HeapArray, HeapStruct, HeapI31, HeapEq, HeapAny,
-			HeapExtern, HeapFunc, HeapNone, HeapNoExtern, HeapNoFunc, HeapNoExn:
+		case HeapString, HeapCont, HeapExn, HeapArray, HeapStruct, HeapI31, HeapEq, HeapAny,
+			HeapExtern, HeapFunc, HeapNone, HeapNoExtern, HeapNoFunc, HeapNoExn, HeapNoCont:
 			return nil
 		}
 		return v.err(ErrUnknownType, "heap type")

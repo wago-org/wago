@@ -128,6 +128,7 @@ func compileWithFrontendFeaturesAndInstructionsFull(cfg *RuntimeConfig, wasmByte
 		MultiMemory:          features.MultiMemory,
 		ExtendedConstGlobals: features.ExtendedConstGlobals,
 		GCConstExpr:          features.GCStructProducts || features.GCArrayProducts || features.GCI31Products,
+		StackSwitching:       features.StackSwitching,
 	}
 	var validationAnalysis wasm.ValidatedModuleAnalysis
 	validationLimits := wasm.ValidationLimits{MaxFunctionLocals: cfg.maxFunctionLocals, MaxMemoriesPerModule: cfg.maxMemoriesPerModule}
@@ -144,6 +145,9 @@ func compileWithFrontendFeaturesAndInstructionsFull(cfg *RuntimeConfig, wasmByte
 	}
 	if err := wasm.ValidateModuleWithAnalysis(m, validationFeatures, workers, validationLimits, &validationAnalysis); err != nil {
 		return nil, classifyFullCompileValidationError(m, wasmBytes, decodeFeatures, features, deferredSyntax, err)
+	}
+	if moduleUsesStackSwitching(m) {
+		return compileStackSwitchingModule(cfg, wasmBytes, m)
 	}
 	var requirements moduleRequirements
 	analyzeModuleRequirementsWithValidationInto(m, &validationAnalysis, &requirements)

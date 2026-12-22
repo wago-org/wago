@@ -37,6 +37,10 @@ func (in *Instance) Close() (err error) {
 	if in == nil {
 		return nil
 	}
+	if in.stackSwitching != nil {
+		in.stackSwitching.close()
+		return nil
+	}
 	if managedFunctionLifetimeBuilt {
 		defer managedFunctionAfterClose(in)
 	}

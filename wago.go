@@ -291,6 +291,7 @@ const (
 	CoreFeatureReferenceTypes                  = impl.CoreFeatureReferenceTypes
 	CoreFeatureSIMD                            = impl.CoreFeatureSIMD
 	CoreFeatureSignExtensionOps                = impl.CoreFeatureSignExtensionOps
+	CoreFeatureStackSwitching                  = impl.CoreFeatureStackSwitching
 	CoreFeatureTable64                         = impl.CoreFeatureTable64
 	CoreFeatureTailCall                        = impl.CoreFeatureTailCall
 	CoreFeatureThreads                         = impl.CoreFeatureThreads
