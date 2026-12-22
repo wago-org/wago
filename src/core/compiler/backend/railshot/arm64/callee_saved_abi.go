@@ -65,7 +65,10 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 		gp = gp.remove(ehReg)
 	}
 	if opts.GCFrameRoots != nil || opts.GCStructHelpers || opts.GCArrayHelpers || opts.GCV6ABI {
-		gp = gp &^ (1<<X19 | 1<<X20 | 1<<X24 | 1<<X27)
+		gp = gp &^ (1<<X19 | 1<<X20 | 1<<X27)
+		if !guardMode && len(m.Memories) > 0 {
+			gp = gp &^ (1 << X24)
+		}
 	}
 	for _, mg := range modGlobals {
 		gp = gp.remove(mg.reg)

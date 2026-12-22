@@ -2657,6 +2657,9 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	}
 	f.canonicalI32Params = canonicalI32ParamMask(hints, f.localType, f.nParams, f.opt(optValueFacts))
 	hasCall := hints.flags.has(hintHasCall)
+	if f.v6NoGC && hasCall && !hints.hasTailTransfer() && !f.moduleEH && !v6LeafHasNonGCHelperCall(c.BodyBytes, f.classifier) {
+		hasCall = false
+	}
 	localTailLeaf := buildfeatures.TailCall != 0 && hasCall && hints.hasTailTransfer() && f.onlyLocalTailTransfers(c.BodyBytes)
 	if localTailLeaf {
 		hasCall = false
@@ -3112,7 +3115,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// internal-entry arg-to-local moves.  This is deliberately leaf-only: a
 	// callee that itself makes a call must retain the normal callee-saved local
 	// model for its own call boundaries.
-	if f.preserveCallerPins && !f.scalarSummary.Eligible {
+	if (f.preserveCallerPins || (f.v6NoGC && !hasCall && regABI && !f.moduleEH && nLocals == len(ft.Params) && nLocals <= len(intArgRegs))) && !f.scalarSummary.Eligible {
 		f.pinLeafRegABIIntParams()
 	}
 	if f.pinnedLocalMask.has(mergeReg) {
@@ -3300,6 +3303,30 @@ func preservesCallerPins(ft *wasm.CompType, nLocals int, h funcHints) bool {
 		return false
 	}
 	return true
+}
+
+// v6LeafHasNonGCHelperCall reports whether a v6NoGC function body contains any
+// real call, memory.grow, bulk-mem/table, atomic, or EH instruction. Because
+// computeV6FuncNoGC already proved every 0xfb GC op in a v6NoGC body lowers
+// completely inline without helper calls, a false result proves the function
+// is a true physical leaf that never clobbers LR.
+func v6LeafHasNonGCHelperCall(body []byte, classifier wasm.ModuleInstructionClassifier) bool {
+	r := wasm.NewReader(body)
+	var imm wasm.InstructionImmediate
+	for r.Offset() < len(body) {
+		op, err := r.Byte()
+		if err != nil {
+			return true
+		}
+		switch op {
+		case 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x40, 0xfc, 0xfe, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x18, 0x19, 0x1f:
+			return true
+		}
+		if err := classifier.ClassifyInto(r, op, &imm); err != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // finalizeStats fills the per-function size counters from final compiler state
