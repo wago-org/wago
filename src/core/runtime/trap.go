@@ -81,18 +81,28 @@ func (c TrapCode) String() string {
 }
 
 // TrapFrame identifies a logical Wasm function and bytecode offset. Name is
-// filled by the public runtime after it resolves the module's name metadata.
+// filled by the public runtime after it resolves the module's name metadata;
+// File, Line, and Column are populated when embedded DWARF debug info is present.
 type TrapFrame struct {
 	FunctionIndex     uint32 `json:"functionIndex"`
 	FunctionName      string `json:"functionName,omitempty"`
 	ProgramCounter    uint32 `json:"programCounter,omitempty"`
 	HasProgramCounter bool   `json:"hasProgramCounter"`
+	File              string `json:"file,omitempty"`
+	Line              int    `json:"line,omitempty"`
+	Column            int    `json:"column,omitempty"`
 }
 
 func (frame TrapFrame) String() string {
 	name := frame.FunctionName
 	if name == "" {
 		name = fmt.Sprintf("func[%d]", frame.FunctionIndex)
+	}
+	if frame.File != "" && frame.Line > 0 {
+		if frame.HasProgramCounter {
+			return fmt.Sprintf("%s (%s:%d, func[%d], wasm pc 0x%x)", name, frame.File, frame.Line, frame.FunctionIndex, frame.ProgramCounter)
+		}
+		return fmt.Sprintf("%s (%s:%d, func[%d])", name, frame.File, frame.Line, frame.FunctionIndex)
 	}
 	if frame.HasProgramCounter {
 		return fmt.Sprintf("%s (func[%d], wasm pc 0x%x)", name, frame.FunctionIndex, frame.ProgramCounter)
