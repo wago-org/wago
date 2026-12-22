@@ -171,3 +171,42 @@ func TestAggregateMemoryAccountingAcrossInstancesAndGrow(t *testing.T) {
 	}
 	_ = in2.Close()
 }
+
+func BenchmarkFuelSetAndInvoke(b *testing.B) {
+	cfg := NewRuntimeConfig().WithFuelMetering(true)
+	rt := NewRuntime(WithRuntimeConfig(cfg))
+	defer rt.Close()
+	mod, err := rt.Compile(buildFuelTestModule())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer mod.Close()
+	inst, err := rt.Instantiate(context.Background(), mod)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer inst.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := inst.SetFuel(1000); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := inst.Invoke("loop_n", I32(100)); err != nil {
+			b.Fatal(err)
+		}
+		_, _ = inst.RemainingFuel()
+	}
+}
+
+func BenchmarkFuelInstrument(b *testing.B) {
+	raw := buildFuelTestModule()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := instrumentWasmFuel(raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

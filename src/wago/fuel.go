@@ -44,10 +44,17 @@ func (c *RuntimeConfig) FuelMetering() bool {
 	return c.fuelMetering
 }
 
-func (in *Instance) fuelGlobal() (*Global, bool) {
-	if in == nil || in.c == nil {
+func (in *Instance) fuelGlobalCell() ([]byte, bool) {
+	if in == nil {
 		return nil, false
 	}
+	if in.fuelResolved {
+		return in.fuelCell, len(in.fuelCell) >= 8
+	}
+	if in.c == nil {
+		return nil, false
+	}
+	in.fuelResolved = true
 	idx, ok := in.c.GlobalExports[fuelGlobalExportName]
 	if !ok || int(idx) >= len(in.globalCells) {
 		return nil, false
@@ -56,7 +63,8 @@ func (in *Instance) fuelGlobal() (*Global, bool) {
 	if g == nil || g.Type != ValI64 || !g.Mutable || len(g.cell) < 8 {
 		return nil, false
 	}
-	return g, true
+	in.fuelCell = g.cell[:8]
+	return in.fuelCell, true
 }
 
 // SetFuel sets the deterministic fuel budget for a fuel-metered Instance.
@@ -65,17 +73,19 @@ func (in *Instance) SetFuel(fuel uint64) error {
 	if in == nil {
 		return fmt.Errorf("wago: SetFuel on nil instance")
 	}
-	if err := in.ensureMaterialized(); err != nil {
-		return err
+	if in.hasLazyBacking() {
+		if err := in.ensureMaterialized(); err != nil {
+			return err
+		}
 	}
-	g, ok := in.fuelGlobal()
+	cell, ok := in.fuelGlobalCell()
 	if !ok {
 		return fmt.Errorf("wago: instance was not compiled with fuel metering: %w", ErrUnsupported)
 	}
 	if fuel > math.MaxInt64 {
 		fuel = math.MaxInt64
 	}
-	binary.LittleEndian.PutUint64(g.cell[:8], fuel)
+	binary.LittleEndian.PutUint64(cell, fuel)
 	return nil
 }
 
@@ -84,14 +94,16 @@ func (in *Instance) AddFuel(delta uint64) (uint64, error) {
 	if in == nil {
 		return 0, fmt.Errorf("wago: AddFuel on nil instance")
 	}
-	if err := in.ensureMaterialized(); err != nil {
-		return 0, err
+	if in.hasLazyBacking() {
+		if err := in.ensureMaterialized(); err != nil {
+			return 0, err
+		}
 	}
-	g, ok := in.fuelGlobal()
+	cell, ok := in.fuelGlobalCell()
 	if !ok {
 		return 0, fmt.Errorf("wago: instance was not compiled with fuel metering: %w", ErrUnsupported)
 	}
-	cur := int64(binary.LittleEndian.Uint64(g.cell[:8]))
+	cur := int64(binary.LittleEndian.Uint64(cell))
 	if cur < 0 {
 		cur = 0
 	}
@@ -99,7 +111,7 @@ func (in *Instance) AddFuel(delta uint64) (uint64, error) {
 	if next < uint64(cur) || next > math.MaxInt64 {
 		next = math.MaxInt64
 	}
-	binary.LittleEndian.PutUint64(g.cell[:8], next)
+	binary.LittleEndian.PutUint64(cell, next)
 	return next, nil
 }
 
@@ -114,11 +126,11 @@ func (in *Instance) RemainingFuel() (uint64, bool) {
 			return 0, false
 		}
 	}
-	g, ok := in.fuelGlobal()
+	cell, ok := in.fuelGlobalCell()
 	if !ok {
 		return 0, false
 	}
-	v := int64(binary.LittleEndian.Uint64(g.cell[:8]))
+	v := int64(binary.LittleEndian.Uint64(cell))
 	if v < 0 {
 		return 0, true
 	}
@@ -146,13 +158,13 @@ func (in *Instance) normalizeFuelError(err error) error {
 	if !errors.As(err, &trapErr) || trapErr.Code != TrapUnreachable {
 		return err
 	}
-	g, ok := in.fuelGlobal()
+	cell, ok := in.fuelGlobalCell()
 	if !ok {
 		return err
 	}
-	raw := int64(binary.LittleEndian.Uint64(g.cell[:8]))
+	raw := int64(binary.LittleEndian.Uint64(cell))
 	if raw == fuelExhaustedSentinel {
-		binary.LittleEndian.PutUint64(g.cell[:8], 0)
+		binary.LittleEndian.PutUint64(cell, 0)
 		return fmt.Errorf("%w: %v", ErrOutOfFuel, trapErr)
 	}
 	return err
@@ -270,6 +282,7 @@ func instrumentWasmFuel(data []byte) ([]byte, error) {
 
 	// Reassemble sections in canonical order (inserting sections 6 and 7 if absent).
 	var out bytes.Buffer
+	out.Grow(len(data) + len(newGlobalPayload) + len(newExportPayload) + len(newCodePayload) + 64)
 	out.Write([]byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00})
 	wroteGlobal := false
 	wroteExport := false
@@ -393,6 +406,7 @@ func instrumentCodeSection(payload []byte, fuelGlobalIdx uint32) ([]byte, error)
 		return nil, err
 	}
 	var out bytes.Buffer
+	out.Grow(len(payload) + int(cnt)*48)
 	fuelAppendULEB32(&out, cnt)
 	for i := uint32(0); i < cnt; i++ {
 		bodySize, n, err := fuelReadULEB32(payload, pos)
@@ -420,12 +434,19 @@ func appendFuelCharge(dst *bytes.Buffer, fuelGlobalIdx uint32, cost int64) {
 	if cost <= 0 {
 		cost = 1
 	}
-	// global.get $fuel; i64.const cost; i64.lt_u; if (void) { i64.const -1; global.set $fuel; unreachable } end
-	dst.WriteByte(0x23) // global.get
-	fuelAppendULEB32(dst, fuelGlobalIdx)
-	dst.WriteByte(0x42) // i64.const
-	fuelAppendSLEB64(dst, cost)
-	dst.WriteByte(0x54) // i64.lt_u
+	if cost == 1 {
+		// Fast path for unit cost: global.get $fuel; i64.eqz; if (void) { i64.const -1; global.set $fuel; unreachable } end
+		dst.WriteByte(0x23) // global.get
+		fuelAppendULEB32(dst, fuelGlobalIdx)
+		dst.WriteByte(0x50) // i64.eqz
+	} else {
+		// global.get $fuel; i64.const cost; i64.lt_u; if (void) { ... } end
+		dst.WriteByte(0x23) // global.get
+		fuelAppendULEB32(dst, fuelGlobalIdx)
+		dst.WriteByte(0x42) // i64.const
+		fuelAppendSLEB64(dst, cost)
+		dst.WriteByte(0x54) // i64.lt_u
+	}
 	dst.WriteByte(0x04) // if
 	dst.WriteByte(0x40) // void blocktype
 	dst.WriteByte(0x42) // i64.const -1
@@ -471,6 +492,7 @@ func instrumentFuncBody(body []byte, fuelGlobalIdx uint32) ([]byte, error) {
 	}
 
 	var out bytes.Buffer
+	out.Grow(len(body) + 64)
 	out.Write(body[:pos]) // locals header
 	// Charge 1 unit at function entry.
 	appendFuelCharge(&out, fuelGlobalIdx, 1)
