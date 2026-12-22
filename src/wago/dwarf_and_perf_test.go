@@ -51,14 +51,14 @@ func buildMinimalDWARFSections(file string, line int) (abbrev, info, lineSec []b
 	// .debug_line: DWARF v4 line program setting address=0, line=42, emit row,
 	// advance pc+64, end_sequence.
 	var hdr bytes.Buffer
-	hdr.WriteByte(1)           // minimum_instruction_length
-	hdr.WriteByte(1)           // maximum_operations_per_instruction (v4)
-	hdr.WriteByte(1)           // default_is_stmt
-	hdr.WriteByte(byte(0xfb))  // line_base = -5
-	hdr.WriteByte(14)          // line_range = 14
-	hdr.WriteByte(13)          // opcode_base = 13
+	hdr.WriteByte(1)                                      // minimum_instruction_length
+	hdr.WriteByte(1)                                      // maximum_operations_per_instruction (v4)
+	hdr.WriteByte(1)                                      // default_is_stmt
+	hdr.WriteByte(byte(0xfb))                             // line_base = -5
+	hdr.WriteByte(14)                                     // line_range = 14
+	hdr.WriteByte(13)                                     // opcode_base = 13
 	hdr.Write([]byte{0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1}) // standard_opcode_lengths[1..12]
-	hdr.WriteByte(0)           // include_directories empty terminator
+	hdr.WriteByte(0)                                      // include_directories empty terminator
 	// file_names: name\0, dir_idx=0, mtime=0, size=0
 	hdr.WriteString(file)
 	hdr.Write([]byte{0, 0, 0, 0})

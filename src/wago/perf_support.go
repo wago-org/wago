@@ -128,3 +128,29 @@ func maybeAutoEmitPerfSymbols(c *Compiled) {
 		_, _ = c.WritePerfJitDump(dir)
 	}
 }
+
+// EmitPerfMap writes Linux `perf-<pid>.map` symbol entries for m to path
+// (defaulting to `/tmp/perf-<pid>.map` when path is empty).
+func (m *Module) EmitPerfMap(path string) error {
+	if m == nil {
+		return fmt.Errorf("wago: nil module")
+	}
+	return m.Compiled().EmitPerfMap(path)
+}
+
+// WritePerfJitDump writes a Linux perf binary `jit-<pid>.dump` file in dir for m.
+func (m *Module) WritePerfJitDump(dir string) (string, error) {
+	if m == nil {
+		return "", fmt.Errorf("wago: nil module")
+	}
+	return m.Compiled().WritePerfJitDump(dir)
+}
+
+// LookupSourceLocation resolves a Wasm bytecode offset in m to guest DWARF
+// source file, line, and column when embedded DWARF sections are present.
+func (m *Module) LookupSourceLocation(wasmPC uint32) (file string, line int, column int, ok bool) {
+	if m == nil {
+		return "", 0, 0, false
+	}
+	return m.Compiled().LookupSourceLocation(wasmPC)
+}
