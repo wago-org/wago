@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -449,7 +450,7 @@ var (
 
 const (
 	snapshotBinaryVersion uint32 = 1
-	freezeSparsePageSize         = 4096
+	freezeSparsePageSize  int    = 4096
 )
 
 func isAllZero(b []byte) bool {
@@ -611,6 +612,10 @@ func UnmarshalSnapshot(mod *Module, data []byte, opts ...InstantiateOption) (*In
 			cleanup()
 			return nil, fmt.Errorf("wago: frozen snapshot memory %d chunkCount: %w", i, err)
 		}
+		if uint64(curBytes) > 4<<30 {
+			cleanup()
+			return nil, fmt.Errorf("wago: frozen snapshot memory %d size %d exceeds 4 GiB limit", i, curBytes)
+		}
 		memBuf := make([]byte, curBytes)
 		for c := uint32(0); c < chunkCount; c++ {
 			var off, clen uint32
@@ -622,11 +627,11 @@ func UnmarshalSnapshot(mod *Module, data []byte, opts ...InstantiateOption) (*In
 				cleanup()
 				return nil, fmt.Errorf("wago: frozen snapshot chunk len: %w", err)
 			}
-			if uint64(off)+uint64(clen) > uint64(curBytes) {
+			if uint64(off)+uint64(clen) > uint64(curBytes) || int(clen) > r.Len() {
 				cleanup()
 				return nil, fmt.Errorf("wago: frozen snapshot chunk out of bounds")
 			}
-			if _, err := r.Read(memBuf[off : off+clen]); err != nil {
+			if _, err := io.ReadFull(r, memBuf[off:off+clen]); err != nil {
 				cleanup()
 				return nil, fmt.Errorf("wago: frozen snapshot chunk data: %w", err)
 			}
@@ -658,8 +663,12 @@ func UnmarshalSnapshot(mod *Module, data []byte, opts ...InstantiateOption) (*In
 		return nil, fmt.Errorf("wago: frozen snapshot passive data len: %w", err)
 	}
 	if pdLen > 0 {
+		if int(pdLen) > r.Len() {
+			cleanup()
+			return nil, fmt.Errorf("wago: frozen snapshot passive data truncated")
+		}
 		snap.passiveData = make([]byte, pdLen)
-		if _, err := r.Read(snap.passiveData); err != nil {
+		if _, err := io.ReadFull(r, snap.passiveData); err != nil {
 			cleanup()
 			return nil, fmt.Errorf("wago: frozen snapshot passive data: %w", err)
 		}
@@ -962,9 +971,12 @@ func readTables(r *bytes.Reader) ([]snapshotTable, error) {
 			if err := binary.Read(r, binary.LittleEndian, &rlen); err != nil {
 				return nil, err
 			}
+			if int(rlen) > r.Len() {
+				return nil, fmt.Errorf("wago: frozen snapshot table data truncated")
+			}
 			st.raw = make([]byte, rlen)
 			if rlen > 0 {
-				if _, err := r.Read(st.raw); err != nil {
+				if _, err := io.ReadFull(r, st.raw); err != nil {
 					return nil, err
 				}
 			}

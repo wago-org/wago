@@ -8,8 +8,10 @@
 package wago
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"hash/crc32"
 	goruntime "runtime"
 	"sync"
 	"testing"
@@ -299,6 +301,38 @@ func TestSnapshotFreezeAndThawSparse(t *testing.T) {
 		t.Fatalf("thawed call_tbl(0) = %v, %v; want 222", out, err)
 	}
 	t.Logf("PASS: 4 MiB sparse snapshot froze to %d bytes and thawed into fresh Runtime with CoW=%v", len(frozen), thawed.Stats().CoWBacked)
+}
+
+func TestUnmarshalSnapshotRejectsCorruptAndTruncated(t *testing.T) {
+	rt := NewRuntime()
+	defer rt.Close()
+	mod, err := rt.Compile(buildSnapshotStateModule(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mod.Close()
+
+	// Empty and short inputs.
+	for _, bad := range [][]byte{nil, {}, {1, 2, 3}, make([]byte, 16)} {
+		if _, err := UnmarshalSnapshot(mod, bad); err == nil {
+			t.Fatalf("expected error for malformed snapshot len=%d", len(bad))
+		}
+	}
+	// Valid CRC32 over truncated chunk payload must fail cleanly without OOM or silent short read.
+	var payload bytes.Buffer
+	payload.Write(snapshotBinaryMagic[:])
+	_ = binary.Write(&payload, binary.LittleEndian, snapshotBinaryVersion)
+	_ = binary.Write(&payload, binary.LittleEndian, uint32(1))     // memCount = 1
+	_ = binary.Write(&payload, binary.LittleEndian, uint32(65536)) // curBytes = 64 KiB
+	_ = binary.Write(&payload, binary.LittleEndian, uint32(16))    // maxPages = 16
+	_ = binary.Write(&payload, binary.LittleEndian, uint32(1))     // chunkCount = 1
+	_ = binary.Write(&payload, binary.LittleEndian, uint32(0))     // off = 0
+	_ = binary.Write(&payload, binary.LittleEndian, uint32(4096))  // clen = 4096 (missing!)
+	sum := crc32.ChecksumIEEE(payload.Bytes())
+	_ = binary.Write(&payload, binary.LittleEndian, sum)
+	if _, err := UnmarshalSnapshot(mod, payload.Bytes()); err == nil {
+		t.Fatalf("expected error for truncated chunk with valid CRC32")
+	}
 }
 
 func TestSnapshotPoolConcurrent(t *testing.T) {

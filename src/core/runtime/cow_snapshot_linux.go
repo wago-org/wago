@@ -131,6 +131,24 @@ func (b *CoWMemoryBacking) Close() error {
 	return nil
 }
 
+func readAllFD(fd int, dst []byte) error {
+	off := int64(0)
+	for int(off) < len(dst) {
+		n, err := syscall.Pread(fd, dst[off:], off)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("cow pread: %w", err)
+		}
+		if n == 0 {
+			return fmt.Errorf("cow pread: unexpected EOF at %d/%d", off, len(dst))
+		}
+		off += int64(n)
+	}
+	return nil
+}
+
 // ReadBytes returns a fresh copy of the full snapshot linear-memory contents.
 func (b *CoWMemoryBacking) ReadBytes() ([]byte, error) {
 	b.mu.RLock()
@@ -143,19 +161,8 @@ func (b *CoWMemoryBacking) ReadBytes() ([]byte, error) {
 		return out, nil
 	}
 	if b.fd >= 0 {
-		off := int64(0)
-		for int(off) < b.size {
-			n, err := syscall.Pread(b.fd, out[off:], off)
-			if err == syscall.EINTR {
-				continue
-			}
-			if err != nil {
-				return nil, fmt.Errorf("cow pread: %w", err)
-			}
-			if n == 0 {
-				break
-			}
-			off += int64(n)
+		if err := readAllFD(b.fd, out); err != nil {
+			return nil, err
 		}
 		return out, nil
 	}
@@ -262,7 +269,13 @@ func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 					}
 				}
 				dst := unsafe.Slice((*byte)(offHeapPointer(linBase)), snapBytes)
-				copy(dst, b.fallback)
+				if b.fd >= 0 {
+					if err := readAllFD(b.fd, dst); err != nil {
+						return err
+					}
+				} else {
+					copy(dst, b.fallback)
+				}
 			}
 		}
 		j.mem = unsafe.Slice(&j.mem[0], j.linOff+snapBytes)
@@ -291,7 +304,14 @@ func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 			}
 			j.cowBacked = true
 		} else {
-			copy(j.mem[j.linOff:j.linOff+snapBytes], b.fallback)
+			dst := j.mem[j.linOff : j.linOff+snapBytes]
+			if b.fd >= 0 {
+				if err := readAllFD(b.fd, dst); err != nil {
+					return err
+				}
+			} else {
+				copy(dst, b.fallback)
+			}
 		}
 	}
 	if oldUsed > snapBytes && oldUsed <= j.linLen {
