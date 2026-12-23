@@ -855,6 +855,7 @@ func compileWithFrontendFeaturesFastPath(cfg *RuntimeConfig, wasmBytes []byte, f
 		ExtendedConstGlobals: features.ExtendedConstGlobals,
 		GCConstExpr:          features.GCStructProducts || features.GCArrayProducts || features.GCI31Products,
 		CustomPageSizes:      features.CustomPageSizes,
+		StackSwitching:       features.StackSwitching,
 	}
 	var validationAnalysis wasm.ValidatedModuleAnalysis
 	validationLimits := wasm.ValidationLimits{MaxFunctionLocals: cfg.maxFunctionLocals, MaxMemoriesPerModule: cfg.maxMemoriesPerModule}
@@ -876,6 +877,9 @@ func compileWithFrontendFeaturesFastPath(cfg *RuntimeConfig, wasmBytes []byte, f
 			return nil, wrapContextError("compile", unsupported)
 		}
 		return nil, wrapContextError("validate", err)
+	}
+	if moduleUsesStackSwitching(m) {
+		return compileStackSwitchingModule(cfg, wasmBytes, m)
 	}
 	var requirements moduleRequirements
 	analyzeModuleRequirementsWithValidationInto(m, &validationAnalysis, &requirements)

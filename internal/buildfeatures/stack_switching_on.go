@@ -5,8 +5,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build wago_tiny_nonincremental
+//go:build !wago_no_stack_switching
 
-package gc
+package buildfeatures
 
-const tinyIncrementalBuild = false
+const StackSwitching = StackSwitchingBit

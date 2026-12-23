@@ -211,6 +211,7 @@ type (
 	TableMetadata                   = impl.TableMetadata
 	Tag                             = impl.Tag
 	TagMetadata                     = impl.TagMetadata
+	Thread                          = impl.Thread
 	TrapCode                        = impl.TrapCode
 	TrapError                       = impl.TrapError
 	TrapFrame                       = impl.TrapFrame
@@ -292,6 +293,7 @@ const (
 	CoreFeatureReferenceTypes                  = impl.CoreFeatureReferenceTypes
 	CoreFeatureSIMD                            = impl.CoreFeatureSIMD
 	CoreFeatureSignExtensionOps                = impl.CoreFeatureSignExtensionOps
+	CoreFeatureStackSwitching                  = impl.CoreFeatureStackSwitching
 	CoreFeatureTable64                         = impl.CoreFeatureTable64
 	CoreFeatureTailCall                        = impl.CoreFeatureTailCall
 	CoreFeatureThreads                         = impl.CoreFeatureThreads
@@ -324,8 +326,6 @@ const (
 	GCProfileBump                              = impl.GCProfileBump
 	GCProfileDredge                            = impl.GCProfileDredge
 	GCProfileSluice                            = impl.GCProfileSluice
-	GCProfileThroughput                        = impl.GCProfileThroughput
-	GCProfileTiny                              = impl.GCProfileTiny
 	GCRuntimeGenerational                      = impl.GCRuntimeGenerational
 	GCRuntimeIncrementalMarkSweep              = impl.GCRuntimeIncrementalMarkSweep
 	GuestGCArrayExternRef                      = impl.GuestGCArrayExternRef

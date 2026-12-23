@@ -36,6 +36,12 @@ type memoryState struct {
 	meta              uint64
 	customDeclaredMax uint64 // set when declared maximum exceeds memory32DeclaredMaxMask (e.g., 1-byte pages)
 	hasCustomMax      bool
+
+	// Lock-free mirror fields for sharded atomic.wait / atomic.notify fast paths.
+	closed     atomic.Bool
+	wasmShared atomic.Bool
+	jm         atomic.Pointer[coreruntime.JobMemory]
+	waiters    atomic.Pointer[memoryWaitTable]
 }
 
 const (
@@ -66,6 +72,11 @@ func (s *memoryState) set(flag uint16, enabled bool) {
 		s.meta |= bits
 	} else {
 		s.meta &^= bits
+	}
+	if flag == memoryStateClosed {
+		s.closed.Store(enabled)
+	} else if flag == memoryStateWasmShared {
+		s.wasmShared.Store(enabled)
 	}
 }
 
@@ -264,6 +275,7 @@ func newMemoryWithPageSize(minPages, maxPages uint32, shared bool, pageSizeLog2 
 		declaredMax = minPages
 	}
 	state := &memoryState{}
+	state.jm.Store(jm)
 	state.setDeclaredLimits(uint64(declaredMax), true)
 	state.set(memoryStateLimitsKnown, true)
 	state.set(memoryStateShared, shared)
@@ -373,6 +385,7 @@ func (m *Memory) Close() error {
 	if memoryWaitQueuesForImage {
 		s.closeWaitersLocked(m.jm)
 	}
+	s.jm.Store(nil)
 	jm := m.jm
 	m.jm = nil
 	s.mu.Unlock()
@@ -472,6 +485,7 @@ func (m *Memory) observeOwner(owner *Instance) error {
 	s := m.state.Load()
 	if s == nil {
 		fresh := &memoryState{}
+		fresh.jm.Store(m.jm)
 		if m.state.CompareAndSwap(nil, fresh) {
 			s = fresh
 		} else {
@@ -497,6 +511,7 @@ func (m *Memory) share(owner *Instance, def memoryDef) error {
 	s := m.state.Load()
 	if s == nil {
 		fresh := &memoryState{}
+		fresh.jm.Store(m.jm)
 		if m.state.CompareAndSwap(nil, fresh) {
 			s = fresh
 		} else {
@@ -704,6 +719,7 @@ func (m *Memory) ownerClosed() {
 	if memoryWaitQueuesForImage {
 		s.closeWaitersLocked(m.jm)
 	}
+	s.jm.Store(nil)
 	m.jm = nil
 	s.mu.Unlock()
 }

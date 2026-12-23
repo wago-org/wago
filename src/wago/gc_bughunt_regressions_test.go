@@ -1162,7 +1162,7 @@ func TestGCBugHuntRegressions(t *testing.T) {
 			t.Fatalf("compile (default): %v", err)
 		}
 		defer c.Close()
-		for _, prof := range []GCProfile{GCProfileSluice, GCProfileDredge, GCProfileBump, GCProfileThroughput} {
+		for _, prof := range []GCProfile{GCProfileSluice, GCProfileDredge, GCProfileBump} {
 			inst, err := Instantiate(c, InstantiateOptions{
 				GC: GCConfig{Profile: prof, VerifyAfterCollect: true},
 			})

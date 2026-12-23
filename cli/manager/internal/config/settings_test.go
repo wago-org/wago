@@ -22,20 +22,19 @@ func TestLocalRootClearsOverrides(t *testing.T) {
 	}
 }
 
-func TestCore3FeaturesAreStableAndThreadsRemainExperimental(t *testing.T) {
+func TestCore3AndThreadsFeaturesAreStable(t *testing.T) {
 	stable := map[string]bool{}
 	for _, setting := range settings.Features() {
 		stable[setting.Key] = true
 	}
-	if !stable["features.gc"] || !stable["features.exception-handling"] {
-		t.Fatalf("stable features = %v, want WasmGC and exception handling", stable)
+	if !stable["features.gc"] || !stable["features.exception-handling"] || !stable["features.threads"] {
+		t.Fatalf("stable features = %v, want WasmGC, exception handling, and threads", stable)
 	}
 	for _, setting := range settings.Experimental() {
 		if setting.Key == "features.threads" {
-			return
+			t.Fatal("threads should no longer be marked experimental")
 		}
 	}
-	t.Fatal("threads preview is missing")
 }
 
 func TestPrintIncludesExperimentalSectionOnRequest(t *testing.T) {

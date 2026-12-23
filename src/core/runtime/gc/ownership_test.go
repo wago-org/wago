@@ -34,8 +34,8 @@ func collector(t testing.TB, profile gc.Profile) *gc.Collector {
 }
 
 func TestCheckedReferenceDomainsAndGenerations(t *testing.T) {
-	for _, profile := range []gc.Profile{gc.ProfileThroughput, gc.ProfileTiny} {
-		t.Run(map[gc.Profile]string{gc.ProfileThroughput: "throughput", gc.ProfileTiny: "tiny"}[profile], func(t *testing.T) {
+	for _, profile := range []gc.Profile{gc.ProfileSluice, gc.ProfileDredge} {
+		t.Run(map[gc.Profile]string{gc.ProfileSluice: "sluice", gc.ProfileDredge: "dredge"}[profile], func(t *testing.T) {
 			a, b := collector(t, profile), collector(t, profile)
 			first, err := a.NewStruct(0)
 			if err != nil {
@@ -71,7 +71,7 @@ func TestCheckedReferenceDomainsAndGenerations(t *testing.T) {
 	}
 }
 func TestCheckedReferenceIngress(t *testing.T) {
-	a, b := collector(t, gc.ProfileThroughput), collector(t, gc.ProfileThroughput)
+	a, b := collector(t, gc.ProfileSluice), collector(t, gc.ProfileSluice)
 	foreign, err := a.NewStruct(0)
 	if err != nil {
 		t.Fatal(err)
@@ -107,7 +107,7 @@ func TestCheckedReferenceIngress(t *testing.T) {
 	}
 }
 func TestCheckedReferenceEgressAndPortableImmediates(t *testing.T) {
-	c := collector(t, gc.ProfileThroughput)
+	c := collector(t, gc.ProfileSluice)
 	child, err := c.NewStruct(0)
 	if err != nil {
 		t.Fatal(err)
@@ -160,7 +160,7 @@ func BenchmarkCheckedCollectorClose(b *testing.B) {
 }
 
 func BenchmarkCheckedStructGet(b *testing.B) {
-	c := collector(b, gc.ProfileThroughput)
+	c := collector(b, gc.ProfileSluice)
 	value, err := c.NewStruct(0)
 	if err != nil {
 		b.Fatal(err)

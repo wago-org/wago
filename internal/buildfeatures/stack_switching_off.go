@@ -5,9 +5,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build !linux || !amd64 || tinygo || wago_target_tinygo
+//go:build wago_no_stack_switching
 
-package gc
+package buildfeatures
 
-func (*throughputHeap) growOwnedBacking(int) bool { return false }
-func (*throughputHeap) releaseOwnedBacking()      {}
+const StackSwitching = 0

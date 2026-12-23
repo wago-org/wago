@@ -49,6 +49,8 @@ func (v *funcValidator) proposalStep(in *Instruction) (bool, error) {
 			return true, v.verr(ErrUnsupportedFeature, "exception-handling is disabled in this build")
 		}
 		return true, v.stepTryTable(*in)
+	case InstrContNew, InstrContBind, InstrSuspend, InstrResume, InstrResumeThrow, InstrResumeThrowRef, InstrSwitch:
+		return true, v.stepStackSwitching(in)
 	case InstrRefAsNonNull, InstrBrOnNull, InstrBrOnNonNull:
 		if buildfeatures.TypedFunctionReferences == 0 {
 			return true, v.verr(ErrUnsupportedFeature, "typed-function-references is disabled in this build")

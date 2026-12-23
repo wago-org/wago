@@ -33,6 +33,7 @@ type AbsHeapType byte
 
 const (
 	HeapString   AbsHeapType = 0x64
+	HeapCont     AbsHeapType = 0x68
 	HeapExn      AbsHeapType = 0x69
 	HeapArray    AbsHeapType = 0x6A
 	HeapStruct   AbsHeapType = 0x6B
@@ -45,6 +46,7 @@ const (
 	HeapNoExtern AbsHeapType = 0x72
 	HeapNoFunc   AbsHeapType = 0x73
 	HeapNoExn    AbsHeapType = 0x74
+	HeapNoCont   AbsHeapType = 0x75
 )
 
 type HeapTypeKind uint8
@@ -181,6 +183,8 @@ func (a AbsHeapType) String() string {
 	switch a {
 	case HeapString:
 		return "string"
+	case HeapCont:
+		return "cont"
 	case HeapExn:
 		return "exn"
 	case HeapArray:
@@ -205,6 +209,8 @@ func (a AbsHeapType) String() string {
 		return "nofunc"
 	case HeapNoExn:
 		return "noexn"
+	case HeapNoCont:
+		return "nocont"
 	default:
 		return "heap?"
 	}
@@ -344,14 +350,29 @@ const (
 	CompArray CompTypeKind = iota
 	CompStruct
 	CompFunc
+	CompCont
 )
 
 type CompType struct {
-	Kind    CompTypeKind
-	Array   FieldType
-	Fields  []FieldType
-	Params  []ValType
-	Results []ValType
+	Kind     CompTypeKind
+	ContFunc uint32
+	Array    FieldType
+	Fields   []FieldType
+	Params   []ValType
+	Results  []ValType
+}
+
+type OnClauseKind byte
+
+const (
+	OnLabel  OnClauseKind = 0x00
+	OnSwitch OnClauseKind = 0x01
+)
+
+type OnClause struct {
+	Kind  OnClauseKind
+	Tag   uint32
+	Label uint32
 }
 
 // OptionalTypeIdx stores a full TypeIdx and explicit presence without a Go
@@ -849,6 +870,13 @@ const (
 	InstrDrop
 	InstrSelect
 	InstrTryTable
+	InstrContNew
+	InstrContBind
+	InstrSuspend
+	InstrResume
+	InstrResumeThrow
+	InstrResumeThrowRef
+	InstrSwitch
 	InstrLocalGet
 	InstrLocalSet
 	InstrLocalTee
@@ -1453,6 +1481,17 @@ func (in *Instruction) Catches() []Catch {
 		return nil
 	}
 	return in.ext.Catches
+}
+
+func (in *Instruction) OnClauses() []OnClause {
+	if in.ext == nil || len(in.ext.Catches) == 0 {
+		return nil
+	}
+	out := make([]OnClause, len(in.ext.Catches))
+	for i, c := range in.ext.Catches {
+		out[i] = OnClause{Kind: OnClauseKind(c.Kind), Tag: uint32(c.Tag), Label: uint32(c.Label)}
+	}
+	return out
 }
 
 func (in *Instruction) MemArg() MemArg {

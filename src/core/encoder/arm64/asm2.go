@@ -1023,6 +1023,14 @@ func (a *Asm) ldStrQIndexed(indexed uint32, rt, base Reg, disp int32) {
 func (a *Asm) LdpQ(rt, rt2, rn Reg, off int32) { a.pairQ(0xAD400000, rt, rt2, rn, off) }
 func (a *Asm) StpQ(rt, rt2, rn Reg, off int32) { a.pairQ(0xAD000000, rt, rt2, rn, off) }
 
+// Dup2D broadcasts 64-bit GP register rn into both 64-bit lanes of 128-bit SIMD register vd.
+func (a *Asm) Dup2D(vd, rn Reg) {
+	a.word(0x4E080C00 | r(rn)<<5 | r(vd))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(vd))
+	}
+}
+
 func (a *Asm) LdnpQ(rt, rt2, rn Reg, off int32) { a.pairQ(0xAC400000, rt, rt2, rn, off) }
 func (a *Asm) StnpQ(rt, rt2, rn Reg, off int32) { a.pairQ(0xAC000000, rt, rt2, rn, off) }
 

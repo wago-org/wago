@@ -75,6 +75,8 @@ const (
 	CoreFeatureWideArithmetic CoreFeatures = buildfeatures.WideArithmeticBit
 	// CoreFeatureCustomPageSizes: custom linear-memory page sizes (1 byte or 64 KiB).
 	CoreFeatureCustomPageSizes CoreFeatures = buildfeatures.CustomPageSizesBit
+	// CoreFeatureStackSwitching: typed continuations (cont.new, cont.bind, suspend, resume, switch).
+	CoreFeatureStackSwitching CoreFeatures = buildfeatures.StackSwitchingBit
 )
 
 // Feature groups for WebAssembly Core releases.
@@ -106,7 +108,7 @@ const (
 
 	// coreFeaturesWago is the optional set wago's backend lowers and the ceiling
 	// validated by WithCoreFeatures.
-	coreFeaturesWago = CoreFeaturesV3 | CoreFeatureExtendedConst | CoreFeatureThreads | CoreFeatureCompactImports | CoreFeatureWideArithmetic | CoreFeatureCustomPageSizes
+	coreFeaturesWago = CoreFeaturesV3 | CoreFeatureExtendedConst | CoreFeatureThreads | CoreFeatureCompactImports | CoreFeatureWideArithmetic | CoreFeatureCustomPageSizes | CoreFeatureStackSwitching
 
 	// coreFeaturesWithoutSidecar is the set whose compiled representation needs
 	// no feature-specific structural sidecar. Keep this separate from the runtime
@@ -123,7 +125,8 @@ const (
 		CoreFeatureExtendedConstExpressions |
 		CoreFeatureCompactImports |
 		CoreFeatureWideArithmetic |
-		CoreFeatureCustomPageSizes
+		CoreFeatureCustomPageSizes |
+		CoreFeatureStackSwitching
 )
 
 // IsEnabled returns true if all bits in feature are set.
@@ -183,7 +186,8 @@ var featureRegistry = []FeatureInfo{
 	{Feature: CoreFeatureWideArithmetic, Name: "wide-arithmetic", Label: "Wide arithmetic", Description: "128-bit integer add, subtract, and widening multiply"},
 	{Feature: CoreFeatureCompactImports, Name: "compact-imports", Label: "Compact imports", Description: "grouped import-section entries"},
 	{Feature: CoreFeatureCustomPageSizes, Name: "custom-page-sizes", Label: "Custom page sizes", Description: "custom linear-memory page sizes (1 byte or 64 KiB)"},
-	{Feature: CoreFeatureThreads, Name: "threads", Label: "Threads and atomics", Description: "shared memory and atomic memory instructions", Experimental: true},
+	{Feature: CoreFeatureStackSwitching, Name: "stack-switching", Label: "Stack switching", Description: "typed continuations (cont.new, cont.bind, suspend, resume, switch)"},
+	{Feature: CoreFeatureThreads, Name: "threads", Label: "Threads and atomics", Description: "shared memory and atomic memory instructions"},
 }
 
 // FeatureInfos returns every registered feature in stable display order. Its
@@ -413,14 +417,16 @@ func (c *RuntimeConfig) WithFeature(feature CoreFeatures, enabled bool) *Runtime
 	return &n
 }
 
-// selectDefaultBoundsChecks keeps shared-memory configurations usable without
-// overriding an explicit choice made through the API or environment.
+// selectDefaultBoundsChecks keeps guard-page bounds checks enabled by default
+// for non-threaded modules; modules that actually use CoreFeatureThreads
+// automatically select explicit bounds checks at compile time unless the caller
+// explicitly forced a bounds-check mode.
 func (c *RuntimeConfig) selectDefaultBoundsChecks() {
 	if c.boundsChecksSet {
 		return
 	}
 	c.boundsChecks = BoundsChecksExplicit
-	if guardPageBuilt && !c.features.IsEnabled(CoreFeatureThreads) {
+	if guardPageBuilt {
 		c.boundsChecks = BoundsChecksSignalsBased
 	}
 }
@@ -781,12 +787,11 @@ func platformCoreFeatures() CoreFeatures {
 	return supported
 }
 
-// defaultCoreFeatures admits the complete Core 3 release on backends that
-// implement it. Other targets retain the portable Release 2 plus
-// extended-constant surface instead of silently accepting partial support.
-// The separate threads proposal remains opt-in.
+// defaultCoreFeatures admits the complete Core 3 release plus Threads on
+// backends that implement them. Other targets retain the portable Release 2
+// plus extended-constant surface instead of silently accepting partial support.
 func defaultCoreFeatures() CoreFeatures {
-	return (coreFeaturesWithoutSidecar | CoreFeaturesV3) & platformCoreFeatures()
+	return (coreFeaturesWithoutSidecar | CoreFeaturesV3 | CoreFeatureThreads) & platformCoreFeatures()
 }
 
 func SupportedFeatures() CoreFeatures {
@@ -896,6 +901,7 @@ func (c *RuntimeConfig) frontendFeatures() frontend.Features {
 		ExtendedConst:           c.features.IsEnabled(CoreFeatureExtendedConst) || c.features.IsEnabled(CoreFeatureExtendedConstExpressions),
 		ExtendedConstGlobals:    c.features.IsEnabled(CoreFeatureExtendedConstExpressions),
 		CustomPageSizes:         c.features.IsEnabled(CoreFeatureCustomPageSizes),
+		StackSwitching:          c.features.IsEnabled(CoreFeatureStackSwitching),
 	}
 }
 

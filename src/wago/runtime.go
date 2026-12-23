@@ -853,6 +853,7 @@ type instantiateConfig struct {
 	policy           Policy
 	forceSyncHost    bool
 	invokeCacheSlots int
+	nativeStackBytes uint64
 }
 
 type importBindingKey struct {
@@ -991,7 +992,7 @@ func (rt *Runtime) instantiateOrigin(ctx context.Context, mod *Module, origin In
 	// retained code ownership before start-time host callbacks.
 	mod.endUse()
 	usingModule = false
-	in, err := rt.instantiateWithHooksOrigin(ctx, mod, imports, pluginGCImports, cfg.gc, cfg.hasGC, cfg.forceSyncHost, cfg.invokeCacheSlots, origin, hooks, operation.reservation)
+	in, err := rt.instantiateWithHooksOrigin(ctx, mod, imports, pluginGCImports, cfg.gc, cfg.hasGC, cfg.forceSyncHost, cfg.invokeCacheSlots, cfg.nativeStackBytes, origin, hooks, operation.reservation)
 	if !standaloneStopsBeforeInstance && err == nil && rt.isClosed() {
 		err = joinPrimary(fmt.Errorf("wago: runtime closed during instantiation"), in.Close())
 		in = nil
@@ -1168,7 +1169,7 @@ func applyInstantiateOptions(opts []InstantiateOption) instantiateConfig {
 
 // instantiateWithHooksOrigin runs the Runtime-aware instantiation path and emits
 // plugin lifecycle callbacks around the low-level instantiator.
-func (rt *Runtime) instantiateWithHooksOrigin(ctx context.Context, mod *Module, imports resolvedImports, pluginGCImports map[uint32]struct{}, gc GCConfig, hasGC, forceSyncHost bool, invokeCacheSlots int, origin InstantiateOrigin, hooks *hookRegistry, reservation pluginReservation) (*Instance, error) {
+func (rt *Runtime) instantiateWithHooksOrigin(ctx context.Context, mod *Module, imports resolvedImports, pluginGCImports map[uint32]struct{}, gc GCConfig, hasGC, forceSyncHost bool, invokeCacheSlots int, nativeStackBytes uint64, origin InstantiateOrigin, hooks *hookRegistry, reservation pluginReservation) (*Instance, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1195,6 +1196,9 @@ func (rt *Runtime) instantiateWithHooksOrigin(ctx context.Context, mod *Module, 
 		}()
 	}
 	iopts := rt.cfg.instanceExecutionOptions(mod.independentInstances)
+	if nativeStackBytes != 0 {
+		iopts.nativeStackBytes = nativeStackBytes
+	}
 	iopts.InvokeCacheSlots = invokeCacheSlots
 	iopts.startContext = ctx
 	iopts.resolvedImports, iopts.ownedImports = imports, true

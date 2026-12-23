@@ -29,6 +29,7 @@ func offHeapPtr(addr uintptr) unsafe.Pointer {
 // Instance is ready for repeated Invoke calls.
 type Instance struct {
 	c               *Compiled
+	stackSwitching  *stackSwitchingInstance
 	eng             *runtime.Engine
 	jm              *runtime.JobMemory
 	memory          *Memory // the memory object (owned or host-imported)
@@ -99,6 +100,12 @@ type Instance struct {
 	v6RootsDetached   atomic.Bool
 	v6PendingResTypes []ValType // non-nil while bridging ref return values across LeaveNative
 	v6PendingCaptured bool      // true when this invocation actually captured refs into Store.pendingResultRoots
+
+	// Per-instance atomic.wait cancellation state (zero global lock contention).
+	atomicWaitMu      sync.Mutex
+	atomicWaitHead    *atomicWaitInvocationContext
+	atomicWaitCloseCh chan struct{}
+	atomicWaitClosed  bool
 }
 
 // commitGuardedGrowthLocked makes successful private memory.grow effects

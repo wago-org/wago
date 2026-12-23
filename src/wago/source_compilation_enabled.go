@@ -129,6 +129,7 @@ func compileWithFrontendFeaturesAndInstructionsFull(cfg *RuntimeConfig, wasmByte
 		ExtendedConstGlobals: features.ExtendedConstGlobals,
 		GCConstExpr:          features.GCStructProducts || features.GCArrayProducts || features.GCI31Products,
 		CustomPageSizes:      features.CustomPageSizes,
+		StackSwitching:       features.StackSwitching,
 	}
 	var validationAnalysis wasm.ValidatedModuleAnalysis
 	validationLimits := wasm.ValidationLimits{MaxFunctionLocals: cfg.maxFunctionLocals, MaxMemoriesPerModule: cfg.maxMemoriesPerModule}
@@ -145,6 +146,9 @@ func compileWithFrontendFeaturesAndInstructionsFull(cfg *RuntimeConfig, wasmByte
 	}
 	if err := wasm.ValidateModuleWithAnalysis(m, validationFeatures, workers, validationLimits, &validationAnalysis); err != nil {
 		return nil, classifyFullCompileValidationError(m, wasmBytes, decodeFeatures, features, deferredSyntax, err)
+	}
+	if moduleUsesStackSwitching(m) {
+		return compileStackSwitchingModule(cfg, wasmBytes, m)
 	}
 	var requirements moduleRequirements
 	analyzeModuleRequirementsWithValidationInto(m, &validationAnalysis, &requirements)
@@ -180,7 +184,7 @@ func compileWithValidatedModuleInner(
 	if err := railshotAdmitSource(wasmBytes, m, requiredByModule); err != nil {
 		return nil, wrapContextError("compile", err)
 	}
-	v6FastGC := buildfeatures.GC != 0 && cfg.gcProfile.IsV6Profile() && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && requiredByModule.IsEnabled(CoreFeatureGC)
+	v6FastGC := buildfeatures.GC != 0 && cfg.gcProfile.IsV6Profile() && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) && compiledArchitecture != 4 && requiredByModule.IsEnabled(CoreFeatureGC)
 	hasGCOrTypedRef := buildfeatures.GC != 0 && !v6FastGC && (requiredByModule.IsEnabled(CoreFeatureGC) || requiredByModule.IsEnabled(CoreFeatureTypedFunctionReferences))
 	exactI31CoreSource := hasGCOrTypedRef && railshotI31CoreSource(wasmBytes)
 	exactGCRefEqSource := hasGCOrTypedRef && railshotGCRefEqSource(wasmBytes)
@@ -254,6 +258,11 @@ func compileWithValidatedModuleInner(
 	exactGCArrayCopySource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayCopySource(wasmBytes)
 	narrowFrontendFeatures(&features, requiredByModule)
 	if buildfeatures.Threads != 0 && requiredByModule.IsEnabled(CoreFeatureThreads) {
+		if !cfg.boundsChecksSet && cfg.boundsChecks != BoundsChecksExplicit {
+			cfgCopy := *cfg
+			cfgCopy.boundsChecks = BoundsChecksExplicit
+			cfg = &cfgCopy
+		}
 		if err := validateThreadedExecutionBoundary(m, cfg.boundsChecks, validationAnalysis); err != nil {
 			return nil, wrapContextError("compile", err)
 		}

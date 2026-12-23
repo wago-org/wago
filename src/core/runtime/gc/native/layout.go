@@ -69,27 +69,6 @@ var ErrAllocationTooLarge = errors.New("gc: allocation size too large")
 func Align8(v uint32) uint32  { return align(v, 8) }
 func Align16(v uint32) uint32 { return align(v, 16) }
 
-func makeAlignedBytes(size uint32, alignment uintptr) []byte {
-	if size == 0 {
-		return nil
-	}
-	raw := make([]byte, uint64(size)+uint64(alignment-1))
-	base := uintptr(unsafe.Pointer(&raw[0]))
-	delta := (alignment - base%alignment) % alignment
-	start := int(delta)
-	end := start + int(size)
-	return raw[start:end:end]
-}
-
-func requiredObjectAlignment(types []TypeDesc) uint32 {
-	alignment := uint32(8)
-	for _, d := range types {
-		if (d.Kind == KindStruct || d.Kind == KindArray) && d.Align > alignment {
-			alignment = d.Align
-		}
-	}
-	return alignment
-}
 func StructSize(d TypeDesc) (uint32, error) {
 	if d.Kind != KindStruct {
 		return 0, fmt.Errorf("gc: type %d is not a struct", d.ID)
@@ -106,7 +85,8 @@ func ArraySize(d TypeDesc, length uint32) (uint32, error) {
 	}
 	payload := uint64(d.ElemSize) * uint64(length)
 	total := uint64(HeaderSize) + payload
-	if total > uint64(^uint32(0)-7) {
+	const maxArrayObjectBytes = 1 << 30 // 1 GiB max single array object in 4 GiB cage
+	if total > maxArrayObjectBytes {
 		return 0, fmt.Errorf("gc: array size overflow: %w", ErrAllocationTooLarge)
 	}
 	return Align8(uint32(total)), nil

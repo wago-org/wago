@@ -62,7 +62,7 @@ func decodeAbsHeapType(r *reader) (AbsHeapType, error) {
 	if err != nil {
 		return 0, err
 	}
-	if b >= 0x69 && b <= 0x74 || b == 0x64 {
+	if b >= 0x68 && b <= 0x75 || b == 0x64 {
 		return AbsHeapType(b), nil
 	}
 	return 0, &DecodeError{Code: ErrInvalidType, Offset: r.off() - 1}
@@ -79,7 +79,7 @@ func decodeS33TypeIdx(r *reader) (TypeIdx, error) {
 	return TypeIdx{Index: uint32(x)}, nil
 }
 func decodeHeapType(r *reader) (HeapType, error) {
-	if b, ok := r.peek(); ok && (b == 0x64 || b >= 0x69 && b <= 0x74) {
+	if b, ok := r.peek(); ok && (b == 0x64 || b >= 0x68 && b <= 0x75) {
 		a, err := decodeAbsHeapType(r)
 		return AbsHeap(a), err
 	}

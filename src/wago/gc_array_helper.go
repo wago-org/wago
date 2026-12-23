@@ -228,7 +228,7 @@ func (in *Instance) dispatchGCArrayHelperLocked(helper uint32, args, results []u
 		for i := uint32(0); i < length; i++ {
 			_ = in.gcArrayElemValue(typeID, entries, entryBytes, srcStart+i)
 		}
-		deferredBarrier := in.gc.Profile() != gc.ProfileTiny
+		deferredBarrier := true
 		for i := uint32(0); i < length; i++ {
 			value := in.gcArrayElemValuePrevalidated(typeID, entries, entryBytes, srcStart+i)
 			var err error

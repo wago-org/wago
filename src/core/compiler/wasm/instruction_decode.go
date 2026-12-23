@@ -156,6 +156,60 @@ func decodeInstructionWithMemargWidths(r *reader, depth int, widths memargWidths
 			return Instruction{}, disabledInstruction("typed-function-references", r.off()-1)
 		}
 		return Instruction{Kind: InstrRefAsNonNull}, nil
+	case 0xe0:
+		if buildfeatures.StackSwitching == 0 {
+			return Instruction{}, disabledInstruction("stack-switching", r.off()-1)
+		}
+		return indexInst(r, InstrContNew)
+	case 0xe1:
+		if buildfeatures.StackSwitching == 0 {
+			return Instruction{}, disabledInstruction("stack-switching", r.off()-1)
+		}
+		return twoIndexInst(r, InstrContBind)
+	case 0xe2:
+		if buildfeatures.StackSwitching == 0 {
+			return Instruction{}, disabledInstruction("stack-switching", r.off()-1)
+		}
+		return indexInst(r, InstrSuspend)
+	case 0xe3:
+		if buildfeatures.StackSwitching == 0 {
+			return Instruction{}, disabledInstruction("stack-switching", r.off()-1)
+		}
+		ct, err := r.u32()
+		if err != nil {
+			return Instruction{}, err
+		}
+		clauses, err := decodeOnClausesAsCatches(r)
+		return Instruction{Kind: InstrResume, Index: ct, ext: &instrExt{Catches: clauses}}, err
+	case 0xe4:
+		if buildfeatures.StackSwitching == 0 {
+			return Instruction{}, disabledInstruction("stack-switching", r.off()-1)
+		}
+		ct, err := r.u32()
+		if err != nil {
+			return Instruction{}, err
+		}
+		tag, err := r.u32()
+		if err != nil {
+			return Instruction{}, err
+		}
+		clauses, err := decodeOnClausesAsCatches(r)
+		return Instruction{Kind: InstrResumeThrow, Index: ct, Index2: tag, ext: &instrExt{Catches: clauses}}, err
+	case 0xe5:
+		if buildfeatures.StackSwitching == 0 {
+			return Instruction{}, disabledInstruction("stack-switching", r.off()-1)
+		}
+		ct, err := r.u32()
+		if err != nil {
+			return Instruction{}, err
+		}
+		clauses, err := decodeOnClausesAsCatches(r)
+		return Instruction{Kind: InstrResumeThrowRef, Index: ct, ext: &instrExt{Catches: clauses}}, err
+	case 0xe6:
+		if buildfeatures.StackSwitching == 0 {
+			return Instruction{}, disabledInstruction("stack-switching", r.off()-1)
+		}
+		return twoIndexInst(r, InstrSwitch)
 	case 0xfb:
 		if buildfeatures.GC == 0 {
 			return Instruction{}, disabledInstruction("gc", r.off()-1)
@@ -176,6 +230,29 @@ func decodeInstructionWithMemargWidths(r *reader, depth int, widths memargWidths
 	default:
 		return Instruction{}, invalidInstructionError(op, r.off()-1)
 	}
+}
+
+func decodeOnClausesAsCatches(r *reader) ([]Catch, error) {
+	return readVec(r, func(r *reader) (Catch, error) {
+		kind, err := r.byte()
+		if err != nil {
+			return Catch{}, err
+		}
+		switch OnClauseKind(kind) {
+		case OnLabel:
+			tag, err := r.u32()
+			if err != nil {
+				return Catch{}, err
+			}
+			label, err := r.u32()
+			return Catch{Kind: CatchKind(OnLabel), Tag: TagIdx(tag), Label: LabelIdx(label)}, err
+		case OnSwitch:
+			tag, err := r.u32()
+			return Catch{Kind: CatchKind(OnSwitch), Tag: TagIdx(tag)}, err
+		default:
+			return Catch{}, &DecodeError{Code: ErrInvalidInstruction, Offset: r.off() - 1}
+		}
+	})
 }
 
 func decodeIfBodies(r *reader, depth int, widths memargWidths) ([]Instruction, []Instruction, error) {

@@ -142,7 +142,7 @@ func decodeValType(r *reader) (ValType, error) {
 		}
 		_, _ = r.byte()
 		return V128, nil
-	case 0x63, 0x64, 0x6f, 0x70, 0x6e, 0x6d, 0x6c, 0x6b, 0x6a, 0x69, 0x71, 0x72, 0x73, 0x74:
+	case 0x63, 0x64, 0x68, 0x6f, 0x70, 0x6e, 0x6d, 0x6c, 0x6b, 0x6a, 0x69, 0x71, 0x72, 0x73, 0x74, 0x75:
 		if !buildfeatures.ReferenceSignatures {
 			return ValType{}, disabledInstruction("reference-types", r.off())
 		}
@@ -172,6 +172,15 @@ func decodeCompType(r *reader) (CompType, error) {
 		return CompType{}, err
 	}
 	switch b {
+	case 0x5d:
+		if buildfeatures.StackSwitching == 0 {
+			return CompType{}, disabledInstruction("stack-switching", r.off()-1)
+		}
+		idx, err := r.u32()
+		if err != nil {
+			return CompType{}, err
+		}
+		return CompType{Kind: CompCont, ContFunc: idx}, nil
 	case 0x5e:
 		if buildfeatures.GC == 0 {
 			return CompType{}, disabledInstruction("gc", r.off()-1)

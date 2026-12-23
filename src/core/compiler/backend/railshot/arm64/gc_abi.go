@@ -2858,13 +2858,40 @@ func (f *fn) v6TryEmitArrayFillDirect(typeIndex uint32) bool {
 	case 8:
 		f.a.MovReg64(X17, valReg)
 	}
+	// Broadcast 64-bit pattern in X17 into 128-bit V16 (DUP V16.2D, X17) for 128B/iter NEON fill.
+	f.a.Dup2D(16, X17)
+	elemsPer128 := elemsPer16 * 8
+	// Peel up to 15 bytes to 16-byte align X16 before NEON 128B streaming fill.
+	if size == 1 {
+		f.cmpImm(nReg, 144, true)
+		skipFillAlign := f.a.Bcond(condB)
+		f.a.AndImm64(dReg, X16, 15)
+		fillAligned := f.a.Cbz64(dReg)
+		f.a.StpOffset(X17, X17, X16, 0)
+		f.a.MovImm64(arrReg, 16)
+		f.a.Sub64(arrReg, arrReg, dReg) // 1..15 bytes to 16B align X16
+		f.a.Add64(X16, X16, arrReg)
+		f.a.Sub64(nReg, nReg, arrReg)
+		f.patchBranch19(fillAligned, f.a.Len())
+		f.patchBranch19(skipFillAlign, f.a.Len())
+	}
+	f.cmpImm(nReg, elemsPer128, true)
+	skipWide128 := f.a.Bcond(condB)
+	wide128Loop := f.a.Len()
+	f.a.StpQ(16, 16, X16, 0)
+	f.a.StpQ(16, 16, X16, 32)
+	f.a.StpQ(16, 16, X16, 64)
+	f.a.StpQ(16, 16, X16, 96)
+	f.a.AddImm64(X16, X16, 128)
+	f.a.SubImm64(nReg, nReg, elemsPer128)
+	f.cmpImm(nReg, elemsPer128, true)
+	f.patchBranch19(f.a.Bcond(condAE), wide128Loop)
+	f.patchBranch19(skipWide128, f.a.Len())
 	f.cmpImm(nReg, elemsPer64, true)
 	skipWide64 := f.a.Bcond(condB)
 	wide64Loop := f.a.Len()
-	f.a.StpOffset(X17, X17, X16, 0)
-	f.a.StpOffset(X17, X17, X16, 16)
-	f.a.StpOffset(X17, X17, X16, 32)
-	f.a.StpOffset(X17, X17, X16, 48)
+	f.a.StpQ(16, 16, X16, 0)
+	f.a.StpQ(16, 16, X16, 32)
 	f.a.AddImm64(X16, X16, 64)
 	f.a.SubImm64(nReg, nReg, elemsPer64)
 	f.cmpImm(nReg, elemsPer64, true)
@@ -2985,28 +3012,69 @@ func (f *fn) v6TryEmitArrayCopyDirect(dstType, srcType uint32) bool {
 	}
 
 	// If dstPtr == srcPtr, self-copy at same offset is a no-op.
-	// If dstPtr > srcPtr, copy backward to handle overlapping ranges safely.
+	// Only copy backward when dstPtr > srcPtr AND ranges actually overlap
+	// (dstPtr - srcPtr < byteLen); non-overlapping dstPtr > srcPtr streams
+	// forward so the hardware prefetcher operates at full bandwidth.
 	f.cmpRR(dstReg, srcReg, true)
 	doneSame := f.a.Bcond(condE)
-	goBackward := f.a.Bcond(condA)
+	skipBwdCheck := f.a.Bcond(condB) // dstPtr < srcPtr -> forward
+	f.a.Sub64(X16, dstReg, srcReg)   // dist = dstPtr - srcPtr (> 0)
+	if shift > 0 {
+		f.a.LslImm64(X17, nReg, shift)
+	} else {
+		f.a.MovReg64(X17, nReg)
+	}
+	f.cmpRR(X16, X17, true)
+	goBackward := f.a.Bcond(condB) // dist < byteLen -> overlapping, must copy backward
+	f.patchBranch19(skipBwdCheck, f.a.Len())
 
-	// Forward 64-byte + 16-byte LDP/STP loop when non-overlapping (srcPtr - dstPtr >= 16).
+	// Forward 128-byte + 64-byte NEON LDP/STP streaming loop (reads all bytes
+	// of a chunk into V16..V23 before storing, so overlap-safe for any dstPtr < srcPtr).
 	elemsPer16 := uint32(16 / size)
 	elemsPer64 := elemsPer16 * 4
-	f.a.Sub64(X16, srcReg, dstReg)
-	f.cmpImm(X16, 16, true)
-	skipWideFwd := f.a.Bcond(condB)
+	elemsPer128 := elemsPer16 * 8
+	// Peel up to 15 bytes to 16-byte align dstReg before NEON 128B streaming
+	// (eliminates split-cache-line penalties on Apple Silicon for +8 array payloads).
+	if size == 1 {
+		f.cmpImm(nReg, 144, true)
+		skipAlign := f.a.Bcond(condB)
+		f.a.AndImm64(X16, dstReg, 15)
+		alreadyAligned := f.a.Cbz64(X16)
+		// Peel 16 - (dst & 15) bytes using one unaligned 16-byte overlapping head copy.
+		f.a.MovImm64(X17, 16)
+		f.a.Sub64(X17, X17, X16) // X17 = 1..15 bytes to align dstReg
+		f.a.LdpOffset(X16, dReg, srcReg, 0)
+		f.a.StpOffset(X16, dReg, dstReg, 0)
+		f.a.Add64(srcReg, srcReg, X17)
+		f.a.Add64(dstReg, dstReg, X17)
+		f.a.Sub64(nReg, nReg, X17)
+		f.patchBranch19(alreadyAligned, f.a.Len())
+		f.patchBranch19(skipAlign, f.a.Len())
+	}
+	f.cmpImm(nReg, elemsPer128, true)
+	skipWideFwd128 := f.a.Bcond(condB)
+	wideFwd128Loop := f.a.Len()
+	f.a.LdpQ(16, 17, srcReg, 0)
+	f.a.LdpQ(18, 19, srcReg, 32)
+	f.a.LdpQ(20, 21, srcReg, 64)
+	f.a.LdpQ(22, 23, srcReg, 96)
+	f.a.StpQ(16, 17, dstReg, 0)
+	f.a.StpQ(18, 19, dstReg, 32)
+	f.a.StpQ(20, 21, dstReg, 64)
+	f.a.StpQ(22, 23, dstReg, 96)
+	f.a.AddImm64(srcReg, srcReg, 128)
+	f.a.AddImm64(dstReg, dstReg, 128)
+	f.a.SubImm64(nReg, nReg, elemsPer128)
+	f.cmpImm(nReg, elemsPer128, true)
+	f.patchBranch19(f.a.Bcond(condAE), wideFwd128Loop)
+	f.patchBranch19(skipWideFwd128, f.a.Len())
 	f.cmpImm(nReg, elemsPer64, true)
 	skipWideFwd64 := f.a.Bcond(condB)
 	wideFwd64Loop := f.a.Len()
-	f.a.LdpOffset(X16, X17, srcReg, 0)
-	f.a.StpOffset(X16, X17, dstReg, 0)
-	f.a.LdpOffset(X16, X17, srcReg, 16)
-	f.a.StpOffset(X16, X17, dstReg, 16)
-	f.a.LdpOffset(X16, X17, srcReg, 32)
-	f.a.StpOffset(X16, X17, dstReg, 32)
-	f.a.LdpOffset(X16, X17, srcReg, 48)
-	f.a.StpOffset(X16, X17, dstReg, 48)
+	f.a.LdpQ(16, 17, srcReg, 0)
+	f.a.LdpQ(18, 19, srcReg, 32)
+	f.a.StpQ(16, 17, dstReg, 0)
+	f.a.StpQ(18, 19, dstReg, 32)
 	f.a.AddImm64(srcReg, srcReg, 64)
 	f.a.AddImm64(dstReg, dstReg, 64)
 	f.a.SubImm64(nReg, nReg, elemsPer64)
@@ -3025,7 +3093,6 @@ func (f *fn) v6TryEmitArrayCopyDirect(dstType, srcType uint32) bool {
 	f.patchBranch19(f.a.Bcond(condAE), wideFwdLoop)
 	f.patchBranch19(skipWideFwdN, f.a.Len())
 	doneWideFwd := f.a.Cbz64(nReg)
-	f.patchBranch19(skipWideFwd, f.a.Len())
 
 	// Forward tail loop: [0 .. n-1]
 	fwdLoop := f.a.Len()
@@ -3050,8 +3117,8 @@ func (f *fn) v6TryEmitArrayCopyDirect(dstType, srcType uint32) bool {
 	doneFwd := f.a.Branch()
 
 	// Backward loop: advance pointers to end, then decrement before load/store.
+	// Reading all 64B into V16..V19 before storing is overlap-safe for any dstPtr > srcPtr.
 	f.patchBranch19(goBackward, f.a.Len())
-	f.a.Sub64(X16, dstReg, srcReg)
 	if shift > 0 {
 		f.a.AddShifted(dstReg, dstReg, nReg, shift, false)
 		f.a.AddShifted(srcReg, srcReg, nReg, shift, false)
@@ -3059,21 +3126,15 @@ func (f *fn) v6TryEmitArrayCopyDirect(dstType, srcType uint32) bool {
 		f.a.Add64(dstReg, dstReg, nReg)
 		f.a.Add64(srcReg, srcReg, nReg)
 	}
-	f.cmpImm(X16, 16, true)
-	skipWideBwd := f.a.Bcond(condB)
 	f.cmpImm(nReg, elemsPer64, true)
 	skipWideBwd64 := f.a.Bcond(condB)
 	wideBwd64Loop := f.a.Len()
 	f.a.SubImm64(srcReg, srcReg, 64)
 	f.a.SubImm64(dstReg, dstReg, 64)
-	f.a.LdpOffset(X16, X17, srcReg, 48)
-	f.a.StpOffset(X16, X17, dstReg, 48)
-	f.a.LdpOffset(X16, X17, srcReg, 32)
-	f.a.StpOffset(X16, X17, dstReg, 32)
-	f.a.LdpOffset(X16, X17, srcReg, 16)
-	f.a.StpOffset(X16, X17, dstReg, 16)
-	f.a.LdpOffset(X16, X17, srcReg, 0)
-	f.a.StpOffset(X16, X17, dstReg, 0)
+	f.a.LdpQ(16, 17, srcReg, 0)
+	f.a.LdpQ(18, 19, srcReg, 32)
+	f.a.StpQ(16, 17, dstReg, 0)
+	f.a.StpQ(18, 19, dstReg, 32)
 	f.a.SubImm64(nReg, nReg, elemsPer64)
 	f.cmpImm(nReg, elemsPer64, true)
 	f.patchBranch19(f.a.Bcond(condAE), wideBwd64Loop)
@@ -3090,7 +3151,6 @@ func (f *fn) v6TryEmitArrayCopyDirect(dstType, srcType uint32) bool {
 	f.patchBranch19(f.a.Bcond(condAE), wideBwd16Loop)
 	f.patchBranch19(skipWideBwd16, f.a.Len())
 	doneWideBwd := f.a.Cbz64(nReg)
-	f.patchBranch19(skipWideBwd, f.a.Len())
 
 	bwdLoop := f.a.Len()
 	f.a.SubImm64(srcReg, srcReg, size)
@@ -6202,7 +6262,7 @@ func computeV6FuncNoGC(m *wasm.Module, layouts []codegen.GCTypeLayout) ([]bool, 
 					if err1 != nil || !isInlineArrayElem(tidx, true) {
 						canGC[i] = true
 					}
-				case 15, 27, 28, 29, 30: // array.len, extern.convert_any, i31.*
+				case 15, 28, 29, 30: // array.len, i31.* (extern.convert_any falls back to a Go helper for non-null refs)
 				case 20, 21, 22, 23: // ref.test / ref.cast
 					_, h, err1 := r.RefHeapType()
 					if err1 != nil || !isInlineCastTarget(h) {
