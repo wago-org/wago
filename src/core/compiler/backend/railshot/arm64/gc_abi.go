@@ -6262,7 +6262,7 @@ func computeV6FuncNoGC(m *wasm.Module, layouts []codegen.GCTypeLayout) ([]bool, 
 					if err1 != nil || !isInlineArrayElem(tidx, true) {
 						canGC[i] = true
 					}
-				case 15, 27, 28, 29, 30: // array.len, extern.convert_any, i31.*
+				case 15, 28, 29, 30: // array.len, i31.* (extern.convert_any falls back to a Go helper for non-null refs)
 				case 20, 21, 22, 23: // ref.test / ref.cast
 					_, h, err1 := r.RefHeapType()
 					if err1 != nil || !isInlineCastTarget(h) {
