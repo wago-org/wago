@@ -55,7 +55,14 @@ scan:
 	MOVQ	48(R14), R15            // ucontext.uc_mcontext
 	MOVQ	24(R10), AX             // region.ownerLinMem
 	CMPQ	24(R15), AX             // saved RBX is the primary linMem
+	JE	matched
+	CMPQ	AX, $-1                 // GuardSharedOwner (^uintptr(0))?
 	JNE	next
+	CMPQ	24(R15), $0
+	JE	next
+	CMPQ	136(R15), BX            // saved R15 (+136) == region.linMem
+	JNE	next
+matched:
 
 	MOVQ	R8, AX
 	SUBQ	BX, AX                  // fault - linMem

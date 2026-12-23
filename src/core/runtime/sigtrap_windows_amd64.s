@@ -40,7 +40,14 @@ scan:
 	MOVQ	16(R10), BX             // region.linMem (fault-address base)
 	MOVQ	24(R10), AX             // region.ownerLinMem
 	CMPQ	144(R15), AX            // CONTEXT.Rbx is the primary linMem
+	JE	matched
+	CMPQ	AX, $-1                 // GuardSharedOwner (^uintptr(0))?
 	JNE	next
+	CMPQ	144(R15), $0
+	JE	next
+	CMPQ	240(R15), BX            // CONTEXT.R15 (+240) == region.linMem
+	JNE	next
+matched:
 	MOVQ	R14, AX
 	SUBQ	BX, AX
 	MOVQ	-288(BX), CX

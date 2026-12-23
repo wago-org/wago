@@ -269,6 +269,9 @@ func newMemoryWithPageSize(minPages, maxPages uint32, shared bool, pageSizeLog2 
 	if err != nil {
 		return nil, err
 	}
+	if shared {
+		jm.SetGuardOwner(coreruntime.GuardSharedOwner)
+	}
 	m := &Memory{jm: jm}
 	declaredMax := maxPages
 	if maxPages == 0 {
@@ -558,6 +561,9 @@ func (m *Memory) share(owner *Instance, def memoryDef) error {
 		s.set(memoryStateDeclaredShared, def.Shared)
 		if def.Shared {
 			s.set(memoryStateWasmShared, true)
+			if m.jm != nil {
+				m.jm.SetGuardOwner(coreruntime.GuardSharedOwner)
+			}
 		}
 		s.set(memoryStateWasmTypeKnown, true)
 	}

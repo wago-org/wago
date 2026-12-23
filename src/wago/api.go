@@ -1034,9 +1034,7 @@ func validateThreadedExecutionBoundary(m *wasm.Module, bounds BoundsCheckMode, a
 			return errors.New("threads currently require shared memory with an exact maximum")
 		}
 	}
-	if bounds != BoundsChecksExplicit {
-		return errors.New("threads currently require explicit bounds checks")
-	}
+	_ = bounds
 	if len(analyses) != 0 && analyses[0].ValidFor(m) {
 		if analyses[0].Flags()&wasm.ValidatedFuncUsesNonAtomicMemory == 0 {
 			return nil
@@ -1194,6 +1192,11 @@ func effectiveCompileBoundsMode(requested BoundsCheckMode, m *wasm.Module) Bound
 	}
 	if moduleHasNonDefaultPageSize(m) {
 		return BoundsChecksExplicit
+	}
+	if goruntime.GOARCH == "riscv64" {
+		if mt0, ok := m.MemoryType(0); ok && mt0.Shared {
+			return BoundsChecksExplicit
+		}
 	}
 	if goruntime.GOARCH != "arm64" {
 		return requested
