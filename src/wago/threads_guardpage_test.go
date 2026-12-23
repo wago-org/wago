@@ -32,12 +32,12 @@ import (
 //   - size() -> i32
 func buildThreadsGuardTestModule(imported, shared bool, minPages, maxPages uint32) []byte {
 	typeSec := wasmtest.Section(1, wasmtest.Vec(
-		wasmtest.FuncType([]wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32}),                      // 0: (i32) -> i32
-		wasmtest.FuncType([]wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I64}),                      // 1: (i32) -> i64
-		wasmtest.FuncType([]wasm.ValType{wasm.I32, wasm.I32}, nil),                                 // 2: (i32, i32) -> ()
-		wasmtest.FuncType([]wasm.ValType{wasm.I32, wasm.I32}, []wasm.ValType{wasm.I32}),            // 3: (i32, i32) -> i32
-		wasmtest.FuncType([]wasm.ValType{wasm.I32, wasm.I32, wasm.I32}, []wasm.ValType{wasm.I32}),  // 4: (i32, i32, i32) -> i32
-		wasmtest.FuncType(nil, []wasm.ValType{wasm.I32}),                                           // 5: () -> i32
+		wasmtest.FuncType([]wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I32}),                     // 0: (i32) -> i32
+		wasmtest.FuncType([]wasm.ValType{wasm.I32}, []wasm.ValType{wasm.I64}),                     // 1: (i32) -> i64
+		wasmtest.FuncType([]wasm.ValType{wasm.I32, wasm.I32}, nil),                                // 2: (i32, i32) -> ()
+		wasmtest.FuncType([]wasm.ValType{wasm.I32, wasm.I32}, []wasm.ValType{wasm.I32}),           // 3: (i32, i32) -> i32
+		wasmtest.FuncType([]wasm.ValType{wasm.I32, wasm.I32, wasm.I32}, []wasm.ValType{wasm.I32}), // 4: (i32, i32, i32) -> i32
+		wasmtest.FuncType(nil, []wasm.ValType{wasm.I32}),                                          // 5: () -> i32
 	))
 
 	flags := byte(0x01) // hasMax
