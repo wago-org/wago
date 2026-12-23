@@ -6,14 +6,43 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ## [Unreleased]
 
+## [v0.1.0-beta.19] - 2026-12-23
+
 ### Added
 
+- Add native Copy-on-Write (CoW) instance snapshots with hardware dirty-page tracking, sparse `Freeze`/`Thaw` serialization, `SnapshotPool`, and CLI `--preinit` support.
+  ([#1123](https://github.com/wago-org/wago/pull/1123))
+- Implement WebAssembly Stack Switching (`cont.new`, `cont.bind`, `suspend`, `resume`, `resume_throw`, `switch`) and enable it by default.
+  ([#1129](https://github.com/wago-org/wago/pull/1129))
+- Implement the WebAssembly Custom Page Sizes proposal (`memory` custom page sizes) and enable it by default.
+  ([#1127](https://github.com/wago-org/wago/pull/1127))
+- Add sharded zero-allocation futex wait/notify queues and lightweight green-thread `Spawn`, and enable WebAssembly Threads by default.
+  ([#1125](https://github.com/wago-org/wago/pull/1125))
+- Add DWARF guest trap symbolization and Linux `perf` map / `jitdump` emission for native profiling of JIT-compiled Wasm functions.
+  ([#1121](https://github.com/wago-org/wago/pull/1121))
+- Add deterministic fuel metering and live aggregate runtime memory accounting.
+  ([#1122](https://github.com/wago-org/wago/pull/1122))
+- Port the P-retaining `SIGURG` scheduler and full-context continuation to `linux/amd64` and `linux/arm64`.
+  ([#1124](https://github.com/wago-org/wago/pull/1124))
 - Add cross-platform, multi-target, and Actually Portable Executable (APE) standalone compilation (`wago compile` unified `--os`, `--arch`, `--target`, `--ape`, and `--compress` flags with common OS/arch aliases, multi-target folder output, and `gape`-backed APE packing with an interactive install prompt when missing), and distribute a universal `wago-installer.com` APE installer across canary artifacts, releases, and `install.sh` / `install.ps1`.
+  ([#1111](https://github.com/wago-org/wago/pull/1111), [#1113](https://github.com/wago-org/wago/pull/1113), [#1115](https://github.com/wago-org/wago/pull/1115))
+
+### Changed
+
+- Remove the legacy WasmGC collector and make `SLUICE` (`GCProfileSluice`) the default collector across all runtime settings.
+  ([#1126](https://github.com/wago-org/wago/pull/1126))
+- Optimize `SLUICE` and `DREDGE` WasmGC execution on ARM64 and AMD64.
+  ([#1128](https://github.com/wago-org/wago/pull/1128))
+- Optimize cold compile latency, RailIR alt-home spill packing, SIMD array/DAG pre-loop vectorizers, and steady-state codegen across ARM64 and AMD64.
+  ([#1110](https://github.com/wago-org/wago/pull/1110), [#1116](https://github.com/wago-org/wago/pull/1116), [#1117](https://github.com/wago-org/wago/pull/1117))
+- Precompute module-level `immutablePreparedIndex` on ARM64 so `call_indirect` table proofs run in O(1) instead of O(N) per call site (cutting 21k-function `.NET AOT` compile times from >60s to ~1.2s).
 
 ### Fixed
 
-- Repair Wasm branch-hint decoding, table64 indirect calls, WasmGC initialization and frame roots, and ARM64/AMD64 native code generation found by GLORP corpus sweeps.
+- Repair Wasm branch-hint decoding, table64 indirect calls, WasmGC initialization and exact frame root maps, ARM64 RailIR GC root liveness / LICM / caller-pin preservation / tail-call ref-reg ABI, 4 KiB GC cage chunk alignment on `linux/amd64`, non-guardpage AMD64 register exhaustion retry, and `darwin/amd64` + `linux` TinyGo runtime support — achieving 100% pass across all 13,034 GLORP workloads and the full `wasm.fyi` public + `scorp` corpora.
+  ([#1118](https://github.com/wago-org/wago/pull/1118))
 - Authenticate GitHub API release/update requests (`WAGO_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`), report actionable 403 rate-limit diagnostics, and honor `--channel` / the active channel (`canary` / `beta`) in `wago update manager`.
+  ([#1114](https://github.com/wago-org/wago/pull/1114))
 
 ## [v0.1.0-beta.18] - 2026-12-16
 
@@ -1185,7 +1214,8 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
   incomplete typed-select immediate decoding.
 - Fixed Beta discovery and retracted legacy tagged Canary module versions.
 
-[Unreleased]: https://github.com/wago-org/wago/compare/v0.1.0-beta.18...HEAD
+[Unreleased]: https://github.com/wago-org/wago/compare/v0.1.0-beta.19...HEAD
+[v0.1.0-beta.19]: https://github.com/wago-org/wago/compare/v0.1.0-beta.18...v0.1.0-beta.19
 [v0.1.0-beta.18]: https://github.com/wago-org/wago/compare/v0.1.0-beta.17...v0.1.0-beta.18
 [v0.1.0-beta.17]: https://github.com/wago-org/wago/compare/v0.1.0-beta.16...v0.1.0-beta.17
 [v0.1.0-beta.16]: https://github.com/wago-org/wago/compare/ccc1e1cacf9e45f1f8cb75198e7e1a488396ad81...v0.1.0-beta.16
