@@ -927,7 +927,16 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		// control belong to each instance. Exporting the backing must never
 		// expose the producer's trap cell or host-call context to its importers.
 		initialBytes, maxBytes := c.memorySizeBytes()
-		backing, allocErr := runtime.AcquireJobMemoryGrowableWithPageSize(initialBytes, maxBytes, c.memPageSizeLog2())
+		pageLog := c.memPageSizeLog2()
+		var (
+			backing  *runtime.JobMemory
+			allocErr error
+		)
+		if pageLog == 16 && guardedMemoryForImage && (c.boundsMode == BoundsChecksSignalsBased || c.prefersGuardMemory()) {
+			backing, allocErr = newGuardedJobMemory(initialBytes, maxBytes)
+		} else {
+			backing, allocErr = runtime.AcquireJobMemoryGrowableWithPageSize(initialBytes, maxBytes, pageLog)
+		}
 		if allocErr != nil {
 			return nil, allocErr
 		}

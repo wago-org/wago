@@ -63,13 +63,17 @@ static void wago_guard_signal(int sig, siginfo_t *info, void *opaque) {
 	_STRUCT_ARM_THREAD_STATE64 *state = &context->uc_mcontext->__ss;
 	uintptr_t address = (uintptr_t)info->si_addr;
 	uintptr_t owner = state->__x[26];
+	uintptr_t shared_base = state->__x[27];
 	const wago_guard_region *entries = wago_regions;
 	const uintptr_t *next_ptr = wago_regions_overflow;
 	while (entries != NULL) {
 		for (int i = 0; i < 256; i++) {
 			const wago_guard_region *region = &entries[i];
 			uintptr_t start = __atomic_load_n(&region->start, __ATOMIC_ACQUIRE);
-			if (!start || address < start || address >= region->end || owner != region->owner) {
+			if (!start || address < start || address >= region->end) {
+				continue;
+			}
+			if (owner != region->owner && !(region->owner == ~(uintptr_t)0 && owner != 0 && shared_base == region->memory)) {
 				continue;
 			}
 			uintptr_t offset = address - region->memory;

@@ -258,11 +258,6 @@ func compileWithValidatedModuleInner(
 	exactGCArrayCopySource := compiledArchitecture != 4 && hasGCOrTypedRef && railshotGCArrayCopySource(wasmBytes)
 	narrowFrontendFeatures(&features, requiredByModule)
 	if buildfeatures.Threads != 0 && requiredByModule.IsEnabled(CoreFeatureThreads) {
-		if !cfg.boundsChecksSet && cfg.boundsChecks != BoundsChecksExplicit {
-			cfgCopy := *cfg
-			cfgCopy.boundsChecks = BoundsChecksExplicit
-			cfg = &cfgCopy
-		}
 		if err := validateThreadedExecutionBoundary(m, cfg.boundsChecks, validationAnalysis); err != nil {
 			return nil, wrapContextError("compile", err)
 		}

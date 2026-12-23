@@ -277,14 +277,19 @@ func (f *fn) indexedMemAddr(memoryIndex uint32, off uint64, size int, borrowShar
 		base = f.allocReg(maskOf(ea))
 		f.a.MovReg64(base, cached)
 	}
-	if minimumAccess {
+	guardedShared := f.guardMode && memoryIndex == 0 && f.threadedMemory0 &&
+		!address64 && !checkCarry && f.cachedSharedMemoryBase() == X27 &&
+		f.memoryPageSizeLog2(0) == wasmPageLog
+	if minimumAccess || guardedShared {
 		if base == regNone {
 			base = f.allocReg(maskOf(ea))
 			f.ld64(base, linMemReg, -int32(offMemoryDirPtr))
 			entry := f.memoryDirectoryEntry(base, memoryIndex)
 			f.ld64(base, base, entry+abi.MemoryDirBaseOffset)
 		}
-		f.stats.peep("memory-min-bounds")
+		if minimumAccess {
+			f.stats.peep("memory-min-bounds")
+		}
 		return base, ea, disp
 	}
 	f.pinned = f.pinned.add(ea)

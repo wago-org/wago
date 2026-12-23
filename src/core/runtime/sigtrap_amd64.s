@@ -52,7 +52,14 @@ scan:
 	MOVQ	24(R10), R13            // region.ownerLinMem (active primary)
 	MOVQ	128(R12), AX            // AX = saved RBX (x64 primary linMem)
 	CMPQ	AX, R13
+	JE	matched
+	CMPQ	R13, $-1                // GuardSharedOwner (^uintptr(0))?
 	JNE	next
+	TESTQ	AX, AX
+	JZ	next
+	CMPQ	96(R12), R9             // saved R15 (REG_R15=7 -> +96) == region.linMem
+	JNE	next
+matched:
 	MOVQ	AX, CX                  // CX = linMem
 	// Fault is in this reservation's wasm memory. Lazily commit a grown-but-
 	// uncommitted page (off < current logical size), else trap a genuinely

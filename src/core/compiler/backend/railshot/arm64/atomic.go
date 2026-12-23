@@ -157,7 +157,7 @@ func (f *fn) atomicAddr(memoryIndex uint32, off uint64, size int) Reg {
 	var base, ea Reg
 	var disp int32
 	if !f.usesIndexedMemory(memoryIndex) {
-		ea, _, _, disp = f.memAddr(off, size, false, 0, false)
+		ea, _, _, disp = f.memAddr(off, size, false, 0, f.guardMode)
 		base = linMemReg
 	} else {
 		// Keep the atomic address register sequence. Borrowing the shared

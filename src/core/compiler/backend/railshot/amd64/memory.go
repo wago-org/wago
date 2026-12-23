@@ -941,7 +941,10 @@ func (f *fn) indexedMemAddr(memoryIndex uint32, off uint64, size int) (base, ea 
 		}
 		f.release(t)
 	}
-	if minimumAccess {
+	guardedShared := f.guardMode && memoryIndex == 0 && f.threadedMemory0 &&
+		!addr64 && f.cachedSharedMemoryBase() == R15 &&
+		f.memoryPageSizeLog2(0) == wasmPageLog
+	if minimumAccess || guardedShared {
 		base = f.allocReg(maskOf(ea))
 		if memoryIndex == 0 && f.cachedSharedMemoryBase() != regNone {
 			f.a.MovReg64(base, f.cachedSharedMemoryBase())
@@ -949,7 +952,9 @@ func (f *fn) indexedMemAddr(memoryIndex uint32, off uint64, size int) (base, ea 
 			f.a.Load64(base, RBX, -offMemoryDirPtr)
 			f.a.Load64(base, base, int32(memoryIndex)*abi.MemoryDirEntryBytes+abi.MemoryDirBaseOffset)
 		}
-		f.stats.peep("memory-min-bounds")
+		if minimumAccess {
+			f.stats.peep("memory-min-bounds")
+		}
 		return base, ea, disp
 	}
 	f.pinned = f.pinned.add(ea)

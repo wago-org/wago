@@ -41,7 +41,14 @@ scan:
 	MOVD	216(R22), R1            // CONTEXT.X[26] primary linMem
 	MOVD	24(R23), R2             // region.ownerLinMem
 	CMP	R1, R2
+	BEQ	matched
+	CMN	$1, R2                  // GuardSharedOwner (^uintptr(0))?
 	BNE	next
+	CBZ	R1, next
+	MOVD	224(R22), R2            // CONTEXT.X[27] cached shared memory base
+	CMP	R2, R9
+	BNE	next
+matched:
 	MOVD	R21, R1
 	SUB	R9, R1
 	MOVD	-288(R9), R2

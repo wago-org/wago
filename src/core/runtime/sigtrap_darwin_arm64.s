@@ -55,7 +55,14 @@ scan:
 	MOVD	224(R14), R26           // saved X26 (primary linMem)
 	MOVD	24(R10), R12            // region.ownerLinMem
 	CMP	R12, R26
-	BNE	next                    // not this reservation's wasm fault
+	BEQ	matched
+	CMN	$1, R12                 // GuardSharedOwner (^uintptr(0))?
+	BNE	next
+	CBZ	R26, next
+	MOVD	232(R14), R12           // saved X27 (cached shared memory base)
+	CMP	R12, R9
+	BNE	next
+matched:
 
 	// Bounds belong to the faulting reservation; X26 remains the active primary
 	// linMem used for trap/unwind state.

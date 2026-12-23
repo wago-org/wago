@@ -634,6 +634,13 @@ func (j *JobMemory) GCNativeViewPtr() uintptr { return uintptr(j.getU64(offGCNat
 // handler's fault-address check (both zero in classic mode).
 func (j *JobMemory) ReserveRange() (base, length uintptr) { return j.reserveBase, j.reserveLen }
 
+// GuardSharedOwner is the guardRegion.ownerLinMem sentinel for a WebAssembly
+// shared linear memory that may be accessed concurrently by multiple instances.
+// Signal handlers match it against the faulting thread's cached shared memory
+// base register (X27 on arm64, R15 on amd64) and record traps via the faulting
+// thread's own primary linMem (X26 / RBX).
+const GuardSharedOwner = ^uintptr(0)
+
 // SetGuardOwner identifies the primary linMem currently executing accesses to
 // this guarded reservation. Memory 0 owns itself; indexed memories are rebound
 // to the invoking instance's primary linMem before native entry so a lazy-commit
