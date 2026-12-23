@@ -73,6 +73,8 @@ const (
 	CoreFeatureCompactImports CoreFeatures = buildfeatures.CompactImportsBit
 	// CoreFeatureWideArithmetic: 128-bit integer add/subtract and widening multiply.
 	CoreFeatureWideArithmetic CoreFeatures = buildfeatures.WideArithmeticBit
+	// CoreFeatureCustomPageSizes: custom linear-memory page sizes (1 byte or 64 KiB).
+	CoreFeatureCustomPageSizes CoreFeatures = buildfeatures.CustomPageSizesBit
 	// CoreFeatureStackSwitching: typed continuations (cont.new, cont.bind, suspend, resume, switch).
 	CoreFeatureStackSwitching CoreFeatures = buildfeatures.StackSwitchingBit
 )
@@ -106,7 +108,7 @@ const (
 
 	// coreFeaturesWago is the optional set wago's backend lowers and the ceiling
 	// validated by WithCoreFeatures.
-	coreFeaturesWago = CoreFeaturesV3 | CoreFeatureExtendedConst | CoreFeatureThreads | CoreFeatureCompactImports | CoreFeatureWideArithmetic | CoreFeatureStackSwitching
+	coreFeaturesWago = CoreFeaturesV3 | CoreFeatureExtendedConst | CoreFeatureThreads | CoreFeatureCompactImports | CoreFeatureWideArithmetic | CoreFeatureCustomPageSizes | CoreFeatureStackSwitching
 
 	// coreFeaturesWithoutSidecar is the set whose compiled representation needs
 	// no feature-specific structural sidecar. Keep this separate from the runtime
@@ -123,6 +125,7 @@ const (
 		CoreFeatureExtendedConstExpressions |
 		CoreFeatureCompactImports |
 		CoreFeatureWideArithmetic |
+		CoreFeatureCustomPageSizes |
 		CoreFeatureStackSwitching
 )
 
@@ -182,6 +185,7 @@ var featureRegistry = []FeatureInfo{
 	{Feature: CoreFeatureTable64, Name: "table64", Label: "64-bit tables", Description: "64-bit table limits and indexes"},
 	{Feature: CoreFeatureWideArithmetic, Name: "wide-arithmetic", Label: "Wide arithmetic", Description: "128-bit integer add, subtract, and widening multiply"},
 	{Feature: CoreFeatureCompactImports, Name: "compact-imports", Label: "Compact imports", Description: "grouped import-section entries"},
+	{Feature: CoreFeatureCustomPageSizes, Name: "custom-page-sizes", Label: "Custom page sizes", Description: "custom linear-memory page sizes (1 byte or 64 KiB)"},
 	{Feature: CoreFeatureStackSwitching, Name: "stack-switching", Label: "Stack switching", Description: "typed continuations (cont.new, cont.bind, suspend, resume, switch)"},
 	{Feature: CoreFeatureThreads, Name: "threads", Label: "Threads and atomics", Description: "shared memory and atomic memory instructions"},
 }
@@ -896,6 +900,7 @@ func (c *RuntimeConfig) frontendFeatures() frontend.Features {
 		SIMD:                    simd,
 		ExtendedConst:           c.features.IsEnabled(CoreFeatureExtendedConst) || c.features.IsEnabled(CoreFeatureExtendedConstExpressions),
 		ExtendedConstGlobals:    c.features.IsEnabled(CoreFeatureExtendedConstExpressions),
+		CustomPageSizes:         c.features.IsEnabled(CoreFeatureCustomPageSizes),
 		StackSwitching:          c.features.IsEnabled(CoreFeatureStackSwitching),
 	}
 }

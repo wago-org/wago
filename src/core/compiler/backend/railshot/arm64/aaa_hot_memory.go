@@ -974,7 +974,9 @@ func (f *fn) memoryGrow(r *wasm.Reader) error {
 		entry = f.memoryDirectoryEntry(tmp, memoryIndex)
 		f.st32(tmp, entry+abi.MemoryDirCurrentPagesOffset, nw)
 	}
-	f.shiftImm(shLSL, nw, wasmPageLog, true)
+	if pageLog := f.memoryPageSizeLog2(memoryIndex); pageLog != 0 {
+		f.shiftImm(shLSL, nw, pageLog, true)
+	}
 	if memoryIndex != 0 {
 		f.st64(tmp, entry+abi.MemoryDirCurrentBytesOffset, nw)
 	}

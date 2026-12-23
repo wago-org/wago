@@ -14,7 +14,9 @@ import "fmt"
 // Apply this before converting page counts to host-sized byte lengths.
 func ownedMemoryReservationPages(def memoryDef) (uint64, error) {
 	pages := uint64(65536)
-	if def.Addr64 {
+	if def.effectivePageSizeLog2() == 0 {
+		pages = uint64(^uint32(0))
+	} else if def.Addr64 {
 		pages = 65535
 	}
 	if def.HasMax && def.Max < pages {

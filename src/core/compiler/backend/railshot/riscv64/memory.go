@@ -844,7 +844,7 @@ func (f *integerEmitter) memoryAccessTypedAt(index uint32, offset uint64, size i
 		f.err = err
 	}
 }
-func (f *integerEmitter) memorySizeGrowTypedAt(index uint32, grow, address64 bool) {
+func (f *integerEmitter) memorySizeGrowTypedAt(index uint32, grow, address64 bool, pageLog uint8) {
 	if f.err != nil || f.a.Err() != nil {
 		return
 	}
@@ -853,22 +853,28 @@ func (f *integerEmitter) memorySizeGrowTypedAt(index uint32, grow, address64 boo
 		return
 	}
 	if f.mode.production {
-		f.productionMemorySizeGrowTypedAt(index, grow, address64)
+		f.productionMemorySizeGrowTypedAt(index, grow, address64, pageLog)
 		return
 	}
 	f.a.Ld(enc.X28, enc.X24, 0)
 	f.a.Ld(enc.X6, enc.X28, 8)
-	f.a.Srli(enc.X6, enc.X6, 16)
+	if pageLog != 0 {
+		f.a.Srli(enc.X6, enc.X6, pageLog)
+	}
 	if !grow {
 		f.Move(5, 6, false)
 		return
 	}
 	f.a.Ld(enc.X7, enc.X28, 16)
-	f.a.Srli(enc.X7, enc.X7, 16)
+	if pageLog != 0 {
+		f.a.Srli(enc.X7, enc.X7, pageLog)
+	}
 	f.a.Sub(enc.X7, enc.X7, enc.X6)
 	fail := f.a.BranchLong(enc.LTU, enc.X7, enc.X5)
 	f.a.Add(enc.X5, enc.X5, enc.X6)
-	f.a.Slli(enc.X5, enc.X5, 16)
+	if pageLog != 0 {
+		f.a.Slli(enc.X5, enc.X5, pageLog)
+	}
 	f.a.Sd(enc.X5, enc.X28, 8)
 	f.Move(5, 6, false)
 	end := f.Jump()

@@ -69,9 +69,17 @@ func rv64MemoryDeclarationError(c *Compiled) string {
 	}
 	for i := 0; i < memories; i++ {
 		memory := c.memoryDef(i)
-		maxTypePages := uint64(65536)
+		pageShift := uint(16)
+		if memory.HasPageSize {
+			pageShift = uint(memory.PageSizeLog2)
+		}
+		maxTypePages := uint64(1) << (32 - pageShift)
 		if memory.Addr64 {
-			maxTypePages = 1 << 48
+			if pageShift == 0 {
+				maxTypePages = ^uint64(0)
+			} else {
+				maxTypePages = uint64(1) << (64 - pageShift)
+			}
 			if !c.requiredFeatures.IsEnabled(CoreFeatureMemory64) {
 				return "memory64 requires feature metadata"
 			}

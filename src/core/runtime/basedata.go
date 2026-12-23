@@ -66,16 +66,18 @@ type JobMemory struct {
 	// Guard-page mode (NewJobMemoryGuarded): the full PROT_NONE reservation that
 	// must be unmapped on Close and that the SIGSEGV handler range-checks. Zero in
 	// the classic exactly-sized RW layout.
-	reserveBase   uintptr
-	reserveLen    uintptr
-	retainedEnd   int               // rounded extent of pages kept warm on the last release
-	hostCommitted atomic.Uint64     // guard-page committed linear-memory bytes visible to host
-	hostViewMu    sync.Mutex        // serializes growGuardedHostView on concurrent HostBytesChecked
-	cowBacked     bool              // true when linear memory has a file/memfd MAP_PRIVATE CoW mapping
-	cowSource     *CoWMemoryBacking // last applied CoW backing (enables surgical dirty-only restore)
-	dirtyBitmap   []uint64          // pinned bitmap when hardware dirty-page tracking is active
-	dirtyTracked  int               // byte extent currently write-protected for dirty tracking
-	dirtyShift    uint32            // log2(hostPageSize) used by guardSigHandler
+	reserveBase     uintptr
+	reserveLen      uintptr
+	retainedEnd     int               // rounded extent of pages kept warm on the last release
+	hostCommitted   atomic.Uint64     // guard-page committed linear-memory bytes visible to host
+	hostViewMu      sync.Mutex        // serializes growGuardedHostView on concurrent HostBytesChecked
+	cowBacked       bool              // true when linear memory has a file/memfd MAP_PRIVATE CoW mapping
+	cowSource       *CoWMemoryBacking // last applied CoW backing (enables surgical dirty-only restore)
+	dirtyBitmap     []uint64          // pinned bitmap when hardware dirty-page tracking is active
+	dirtyTracked    int               // byte extent currently write-protected for dirty tracking
+	dirtyShift      uint32            // log2(hostPageSize) used by guardSigHandler
+	customPageShift bool              // true when pageShift overrides the default 16 (64 KiB)
+	pageShift       uint8             // log2(pageSize): 0 (1 B) or 16 (64 KiB)
 }
 
 const (
@@ -116,6 +118,12 @@ func NewJobMemory(linBytes int) (*JobMemory, error) {
 // exposes only initialBytes as in-bounds linear memory. memory.grow raises the
 // size cache up to maxBytes without any remap, so the base pointer never moves.
 func NewJobMemoryGrowable(initialBytes, maxBytes int) (*JobMemory, error) {
+	return NewJobMemoryGrowableWithPageSize(initialBytes, maxBytes, 16)
+}
+
+// NewJobMemoryGrowableWithPageSize is like NewJobMemoryGrowable but uses a
+// custom log2(pageSize) (0 for 1-byte pages, 16 for 64 KiB pages).
+func NewJobMemoryGrowableWithPageSize(initialBytes, maxBytes int, pageSizeLog2 uint8) (*JobMemory, error) {
 	if err := validateJobMemorySizes(initialBytes, maxBytes); err != nil {
 		return nil, err
 	}
@@ -126,7 +134,7 @@ func NewJobMemoryGrowable(initialBytes, maxBytes int) (*JobMemory, error) {
 	}
 	preferSmallLinearPages(mem, initialBytes)
 	j := &JobMemory{mem: mem, linOff: basedataSize, linLen: reserveBytes}
-	j.reset(initialBytes, maxBytes, reserveBytes, false)
+	j.resetWithPageSize(initialBytes, maxBytes, reserveBytes, pageSizeLog2, false)
 	if err := j.registerInterruptLinearMemory(); err != nil {
 		_ = j.Close()
 		return nil, err
@@ -164,6 +172,10 @@ func normalizeMemorySizes(initialBytes, maxBytes int) (int, int, int) {
 }
 
 func (j *JobMemory) reset(initialBytes, maxBytes, reserveBytes int, clearMem bool) {
+	j.resetWithPageSize(initialBytes, maxBytes, reserveBytes, 16, clearMem)
+}
+
+func (j *JobMemory) resetWithPageSize(initialBytes, maxBytes, reserveBytes int, pageSizeLog2 uint8, clearMem bool) {
 	if clearMem {
 		clear(j.mem[:basedataSize+reserveBytes])
 	}
@@ -171,13 +183,37 @@ func (j *JobMemory) reset(initialBytes, maxBytes, reserveBytes int, clearMem boo
 	j.linLen = reserveBytes
 	j.reserveBase = 0
 	j.reserveLen = 0
+	j.customPageShift = pageSizeLog2 != 16
+	j.pageShift = pageSizeLog2
 	if goruntime.GOOS == "linux" && goruntime.GOARCH == "arm64" && os.Getpagesize() == 4096 {
 		j.putU64(abi.PrivateZeroPageTokenOffset, abi.PrivateZeroPageToken)
 	}
 	j.putU32(offActualLinMemByteSize, uint32(initialBytes))
 	j.putU64(offActualLinMemByteSize64, uint64(initialBytes))
-	j.putU32(offLinMemWasmSize, uint32(initialBytes/65536))
-	j.putU32(offMaxLinMemPages, uint32(maxBytes/65536))
+	curPages := uint64(initialBytes) >> pageSizeLog2
+	if curPages > ^uint64(0)>>32 {
+		curPages = uint64(^uint32(0))
+	}
+	maxPages := uint64(maxBytes) >> pageSizeLog2
+	if maxPages > uint64(^uint32(0)) {
+		maxPages = uint64(^uint32(0))
+	}
+	j.putU32(offLinMemWasmSize, uint32(curPages))
+	j.putU32(offMaxLinMemPages, uint32(maxPages))
+}
+
+// PageSizeLog2 returns log2 of this memory's WebAssembly page size (16 by
+// default, or 0 for 1-byte custom-page-size memories).
+func (j *JobMemory) PageSizeLog2() uint8 {
+	if j != nil && j.customPageShift {
+		return j.pageShift
+	}
+	return 16
+}
+
+// PageSize returns this memory's WebAssembly page size in bytes.
+func (j *JobMemory) PageSize() uint64 {
+	return uint64(1) << j.PageSizeLog2()
 }
 
 // AcquireJobMemoryGrowable returns a non-guarded JobMemory, reusing one parked by
@@ -190,6 +226,12 @@ func (j *JobMemory) reset(initialBytes, maxBytes, reserveBytes int, clearMem boo
 // max, reuse the mapping instead of paying a fresh mmap+munmap of that range on
 // every instantiate.
 func AcquireJobMemoryGrowable(initialBytes, maxBytes int) (*JobMemory, error) {
+	return AcquireJobMemoryGrowableWithPageSize(initialBytes, maxBytes, 16)
+}
+
+// AcquireJobMemoryGrowableWithPageSize is like AcquireJobMemoryGrowable but
+// configures a custom log2(pageSize) (0 for 1-byte pages, 16 for 64 KiB pages).
+func AcquireJobMemoryGrowableWithPageSize(initialBytes, maxBytes int, pageSizeLog2 uint8) (*JobMemory, error) {
 	if err := validateJobMemorySizes(initialBytes, maxBytes); err != nil {
 		return nil, err
 	}
@@ -206,7 +248,7 @@ func AcquireJobMemoryGrowable(initialBytes, maxBytes int) (*JobMemory, error) {
 		if warmEnd != 0 && warmEnd > roundUpPage(basedataSize+initialBytes) {
 			_ = madviseDontNeed(j.mem[warmStart:warmEnd])
 		}
-		j.reset(initialBytes, maxBytes, reserveBytes, false)
+		j.resetWithPageSize(initialBytes, maxBytes, reserveBytes, pageSizeLog2, false)
 		return j, nil
 	}
 	if j != nil && len(j.mem) < need {
@@ -214,10 +256,10 @@ func AcquireJobMemoryGrowable(initialBytes, maxBytes int) (*JobMemory, error) {
 		changeInterruptLinearMemoryCache(-1)
 		jobMemoryCache.Unlock()
 		_ = j.Close()
-		return NewJobMemoryGrowable(initialBytes, maxBytes)
+		return NewJobMemoryGrowableWithPageSize(initialBytes, maxBytes, pageSizeLog2)
 	}
 	jobMemoryCache.Unlock()
-	return NewJobMemoryGrowable(initialBytes, maxBytes)
+	return NewJobMemoryGrowableWithPageSize(initialBytes, maxBytes, pageSizeLog2)
 }
 
 // jobMemoryReclaimThreshold splits reclaimForReuse's two zeroing strategies. At
@@ -284,7 +326,7 @@ func (j *JobMemory) currentBytesCell() *uint64 {
 
 // CurrentPages and MaxPages expose the native size caches for exact import
 // matching and indexed-memory directory construction.
-func (j *JobMemory) CurrentPages() uint32 { return uint32(j.curBytes() >> 16) }
+func (j *JobMemory) CurrentPages() uint32 { return uint32(j.curBytes() >> j.PageSizeLog2()) }
 
 func (j *JobMemory) MaxPages() uint32 {
 	if j.reserveBase != 0 {
@@ -300,8 +342,9 @@ func (j *JobMemory) MaxPages() uint32 {
 // Commit guarded pages before publishing their extent; a failed commit leaves
 // the logical size unchanged. Other agents acquire-load the aligned byte size.
 func (j *JobMemory) GrowShared(delta, policyMaximum uint32) (uint32, bool) {
+	shift := j.PageSizeLog2()
 	current := uint64(j.curBytes())
-	pages := uint32(current >> 16)
+	pages := uint32(current >> shift)
 	if delta == 0 {
 		return pages, true
 	}
@@ -312,7 +355,7 @@ func (j *JobMemory) GrowShared(delta, policyMaximum uint32) (uint32, bool) {
 	if pages > maximum || delta > maximum-pages {
 		return pages, false
 	}
-	next := current + (uint64(delta) << 16)
+	next := current + (uint64(delta) << shift)
 	if j.reserveBase != 0 {
 		if err := growGuardedHostView(j, int(next)); err != nil {
 			return pages, false

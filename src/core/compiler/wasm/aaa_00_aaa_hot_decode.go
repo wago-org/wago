@@ -277,56 +277,73 @@ func decodeMemType(r *reader) (MemType, error) {
 	}
 	flagOffset := r.off() - 1
 	mt := MemType{}
-	switch flag {
+	hasPageSize := flag&0x08 != 0
+	if hasPageSize {
+		if buildfeatures.CustomPageSizes == 0 {
+			return mt, disabledInstruction("custom-page-sizes", flagOffset)
+		}
+		if flag > 0x0f {
+			return mt, &DecodeError{Code: ErrInvalidLimits, Offset: flagOffset}
+		}
+		mt.HasPageSize = true
+	}
+	baseFlag := flag &^ 0x08
+	switch baseFlag {
 	case 0, 1, 2, 3:
-		if buildfeatures.Threads == 0 && flag >= 2 {
+		if buildfeatures.Threads == 0 && baseFlag >= 2 {
 			return mt, disabledInstruction("threads", flagOffset)
 		}
-		mt.Shared = flag == 2 || flag == 3
+		mt.Shared = baseFlag == 2 || baseFlag == 3
 		min, err := r.u32()
 		if err != nil {
 			return mt, err
 		}
 		mt.Limits.Min = uint64(min)
-		if flag == 2 {
+		if baseFlag == 2 {
 			return mt, &DecodeError{Code: ErrInvalidLimits, Offset: flagOffset}
 		}
-		if flag == 1 || flag == 3 {
+		if baseFlag == 1 || baseFlag == 3 {
 			max, err := r.u32()
 			if err != nil {
 				return mt, err
 			}
 			mt.Limits.Max, mt.Limits.HasMax = uint64(max), true
 		}
-		return mt, nil
 	case 4, 5, 6, 7:
 		if buildfeatures.Memory64 == 0 {
 			return mt, disabledInstruction("memory64", flagOffset)
 		}
-		if buildfeatures.Threads == 0 && flag >= 6 {
+		if buildfeatures.Threads == 0 && baseFlag >= 6 {
 			return mt, disabledInstruction("threads", flagOffset)
 		}
-		mt.Shared = flag == 6 || flag == 7
+		mt.Shared = baseFlag == 6 || baseFlag == 7
 		mt.Limits.Addr64 = true
 		min, err := r.u64()
 		if err != nil {
 			return mt, err
 		}
 		mt.Limits.Min = min
-		if flag == 6 {
+		if baseFlag == 6 {
 			return mt, &DecodeError{Code: ErrInvalidLimits, Offset: flagOffset}
 		}
-		if flag == 5 || flag == 7 {
+		if baseFlag == 5 || baseFlag == 7 {
 			max, err := r.u64()
 			if err != nil {
 				return mt, err
 			}
 			mt.Limits.Max, mt.Limits.HasMax = max, true
 		}
-		return mt, nil
 	default:
-		return mt, &DecodeError{Code: ErrInvalidLimits, Offset: r.off() - 1}
+		return mt, &DecodeError{Code: ErrInvalidLimits, Offset: flagOffset}
 	}
+	if hasPageSize {
+		log2, err := r.u32()
+		if err != nil {
+			return mt, err
+		}
+		mt.PageSizeLog2 = log2
+	}
+	return mt, nil
 }
 
 func decodeGlobalType(r *reader) (GlobalType, error) {

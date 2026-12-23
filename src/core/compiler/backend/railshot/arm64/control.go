@@ -245,7 +245,7 @@ func (f *fn) tryHoistLinearSumBounds(r *wasm.Reader, counter int) {
 	savedPC := f.wasmPC
 	f.wasmPC = loadPC
 	mt, _ := f.m.MemoryType(0)
-	if mt.Limits.HasMax && mt.Limits.Max < 65536 {
+	if mt.MaxByteLimitBelow4GiB() {
 		f.trapIf(condA, trapMemOOB)
 	} else {
 		// A full 4 GiB memory32 admits aligned 8-byte accesses across modular
@@ -302,7 +302,7 @@ func (f *fn) tryUnrolledLinearSumLatch(counter int) bool {
 
 	toWrapping := -1
 	mt, _ := f.m.MemoryType(0)
-	if !mt.Limits.HasMax || mt.Limits.Max >= 65536 {
+	if !mt.MaxByteLimitBelow4GiB() {
 		// Native group offsets do not wrap at 2^32. Select the scalar tail
 		// once for wrapping ranges, keeping ordinary groups unchanged.
 		f.a.MovReg32(X16, counterReg)

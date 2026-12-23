@@ -30,8 +30,9 @@ const (
 	CompactImportsBit                  = 1 << 17
 	WideArithmeticBit                  = 1 << 18
 	// RelaxedSIMD is separate for builds while the runtime setting covers both.
-	RelaxedSIMDBit    = 1 << 19
-	StackSwitchingBit = 1 << 21
+	RelaxedSIMDBit     = 1 << 19
+	CustomPageSizesBit = 1 << 20
+	StackSwitchingBit  = 1 << 21
 )
 
 const Enabled = BulkMemoryOperations |
@@ -54,6 +55,7 @@ const Enabled = BulkMemoryOperations |
 	CompactImports |
 	WideArithmetic |
 	RelaxedSIMD |
+	CustomPageSizes |
 	StackSwitching
 
 // ExtendedConstArithmetic enables add, sub, and mul in constant expressions.

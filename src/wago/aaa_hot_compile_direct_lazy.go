@@ -487,10 +487,16 @@ func compileDirectLazy(
 		state.memDef[0] = def
 		c.memoryDir.defs = state.memDef[:1:1]
 		c.HasMemory = true
+		c.MemHasPageSize = def.HasPageSize
+		c.MemPageSizeLog2 = def.PageSizeLog2
 		if def.Min <= uint64(^uint32(0)) {
 			c.MemMinPages = uint32(def.Min)
 		}
-		c.MemMaxPages = 65536
+		if def.effectivePageSizeLog2() == 0 {
+			c.MemMaxPages = ^uint32(0)
+		} else {
+			c.MemMaxPages = 65536
+		}
 		c.MemHasMax = def.HasMax
 		if def.HasMax && def.Max < uint64(c.MemMaxPages) {
 			c.MemMaxPages = uint32(def.Max)
@@ -541,7 +547,7 @@ func compileDirectLazy(
 					_ = lazyState.close()
 					return nil, false, nil
 				}
-				if !c.HasMemory || off > ^uint64(0)-uint64(len(d.Init)) || off+uint64(len(d.Init)) > uint64(c.MemMinPages)*65536 {
+				if !c.HasMemory || off > ^uint64(0)-uint64(len(d.Init)) || off+uint64(len(d.Init)) > uint64(c.MemMinPages)*c.memPageBytes() {
 					fastLazyOK = false
 				}
 				if firstActive {
@@ -627,7 +633,7 @@ func compileDirectLazy(
 					_ = lazyState.close()
 					return nil, false, nil
 				}
-				if !c.HasMemory || off > ^uint64(0)-uint64(len(d.Init)) || off+uint64(len(d.Init)) > uint64(c.MemMinPages)*65536 {
+				if !c.HasMemory || off > ^uint64(0)-uint64(len(d.Init)) || off+uint64(len(d.Init)) > uint64(c.MemMinPages)*c.memPageBytes() {
 					fastLazyOK = false
 				}
 				c.Data = append(c.Data, DataInit{
@@ -848,6 +854,7 @@ func compileWithFrontendFeaturesFastPath(cfg *RuntimeConfig, wasmBytes []byte, f
 		MultiMemory:          features.MultiMemory,
 		ExtendedConstGlobals: features.ExtendedConstGlobals,
 		GCConstExpr:          features.GCStructProducts || features.GCArrayProducts || features.GCI31Products,
+		CustomPageSizes:      features.CustomPageSizes,
 		StackSwitching:       features.StackSwitching,
 	}
 	var validationAnalysis wasm.ValidatedModuleAnalysis

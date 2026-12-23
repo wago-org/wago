@@ -895,7 +895,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			return nil, fmt.Errorf("missing imported memory %q", c.memoryImport)
 		}
 		if def, ok := c.memoryImportAt(0); ok {
-			if err := m.validateLimits(def.Min, def.Max, def.HasMax, def.Addr64, def.Shared); err != nil {
+			if err := m.validateLimits(def.Min, def.Max, def.HasMax, def.Addr64, def.Shared, def.effectivePageSizeLog2()); err != nil {
 				return nil, fmt.Errorf("imported memory %q limits: %w", c.memoryImport, err)
 			}
 		}
@@ -927,7 +927,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		// control belong to each instance. Exporting the backing must never
 		// expose the producer's trap cell or host-call context to its importers.
 		initialBytes, maxBytes := c.memorySizeBytes()
-		backing, allocErr := runtime.AcquireJobMemoryGrowable(initialBytes, maxBytes)
+		backing, allocErr := runtime.AcquireJobMemoryGrowableWithPageSize(initialBytes, maxBytes, c.memPageSizeLog2())
 		if allocErr != nil {
 			return nil, allocErr
 		}
@@ -948,10 +948,11 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		ownsControl = true
 	} else if jobMemoryForImage {
 		initialBytes, maxBytes := c.memorySizeBytes()
-		if guardedMemoryForImage && (c.boundsMode == BoundsChecksSignalsBased || c.prefersGuardMemory()) {
+		pageLog := c.memPageSizeLog2()
+		if pageLog == 16 && guardedMemoryForImage && (c.boundsMode == BoundsChecksSignalsBased || c.prefersGuardMemory()) {
 			jm, err = newGuardedJobMemory(initialBytes, maxBytes)
 		} else {
-			jm, err = runtime.AcquireJobMemoryGrowable(initialBytes, maxBytes)
+			jm, err = runtime.AcquireJobMemoryGrowableWithPageSize(initialBytes, maxBytes, pageLog)
 		}
 		if err != nil {
 			return nil, err

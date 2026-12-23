@@ -145,7 +145,7 @@ func TestCompactImportsRejectMalformedGroupsAndTypes(t *testing.T) {
 			data: module(section(secImport,
 				0x01,
 				0x01, 'm', 0x00, 0x7f, 0x01,
-				0x01, 'x', byte(ExternMem), 0x08,
+				0x01, 'x', byte(ExternMem), 0x10,
 			)),
 			code: ErrInvalidLimits,
 		},

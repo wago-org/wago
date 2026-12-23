@@ -105,7 +105,7 @@ func stageClosedReferenceProductionModule(c *Compiled, opts CompileOptions, m *w
 	}
 	// General public admission no longer proves one exact fixture body. Recheck
 	// the decoded input before publication, including exports and late bodies.
-	if err := wasm.ValidateModuleWithConfig(m, wasm.ValidationFeatures{CompactImports: true, ExtendedConstGlobals: true, MultiMemory: true}, 1, wasm.ValidationLimits{MaxFunctionLocals: publicFunctionLocalLimit(opts)}); err != nil {
+	if err := wasm.ValidateModuleWithConfig(m, wasm.ValidationFeatures{CompactImports: true, ExtendedConstGlobals: true, MultiMemory: true, CustomPageSizes: true}, 1, wasm.ValidationLimits{MaxFunctionLocals: publicFunctionLocalLimit(opts)}); err != nil {
 		return nil, unsupported("closed reference staged validation: " + err.Error())
 	}
 	if opts.NativeTailCalls && opts.tailModule != m || !opts.NativeTailCalls && opts.tailModule != nil {

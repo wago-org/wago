@@ -2127,7 +2127,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 		a.PatchRel32(noPolicy, policyDone)
 		a.Store32(RBX, -int32(bdCurPages), RCX)
 		a.MovRegReg32(RDX, RCX)
-		a.ShiftImm(4, RDX, wasmPageLog, true)
+		if pageLog := e.f.memoryPageSizeLog2(0); pageLog != 0 {
+			a.ShiftImm(4, RDX, pageLog, true)
+		}
 		a.Store64(RBX, -int32(bdCurBytes), RDX)
 		a.Store32(RBX, -8, RDX)
 		if e.f.memSizeReg != regNone {
@@ -4029,7 +4031,7 @@ func tryCompileRailIR(
 		}
 		memBelow4GiB := false
 		if guardMode {
-			if mt, ok := m.MemoryType(0); ok && mt.Limits.HasMax && mt.Limits.Max < 65536 {
+			if mt, ok := m.MemoryType(0); ok && mt.MaxByteLimitBelow4GiB() {
 				memBelow4GiB = true
 			}
 		}

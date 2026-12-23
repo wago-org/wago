@@ -718,6 +718,13 @@ func (f *fn) loadSharedMemoryBytes(dst, base Reg) {
 	f.a.Ldar(dst, dst, 8)
 }
 
+func (f *fn) memoryPageSizeLog2(memoryIndex uint32) uint8 {
+	if mt, ok := f.memoryType(memoryIndex); ok {
+		return mt.EffectivePageSizeLog2()
+	}
+	return wasmPageLog
+}
+
 func (f *fn) sharedMemorySize(memoryIndex uint32) {
 	out := f.allocReg(0)
 	if base := f.cachedSharedMemoryBase(); memoryIndex == 0 && base != regNone {
@@ -728,7 +735,9 @@ func (f *fn) sharedMemorySize(memoryIndex uint32) {
 		f.ld64(out, out, entry+abi.MemoryDirBaseOffset)
 		f.loadSharedMemoryBytes(out, out)
 	}
-	f.a.LsrImm(out, out, 16, false)
+	if pageLog := f.memoryPageSizeLog2(memoryIndex); pageLog != 0 {
+		f.a.LsrImm(out, out, pageLog, false)
+	}
 	if f.memoryAddr64(memoryIndex) {
 		f.pushReg(out, mtI64)
 	} else {
@@ -798,7 +807,9 @@ func (f *fn) emitSharedMemoryGrowZeroFastPath(slot int, memoryIndex uint32) int 
 		f.ld64(X10, X10, int32(memoryIndex)*abi.MemoryDirEntryBytes+abi.MemoryDirBaseOffset)
 		f.loadSharedMemoryBytes(X9, X10)
 	}
-	f.a.LsrImm(X9, X9, 16, false)
+	if pageLog := f.memoryPageSizeLog2(memoryIndex); pageLog != 0 {
+		f.a.LsrImm(X9, X9, pageLog, false)
+	}
 	f.ld64(X11, linMemReg, -int32(offCustomCtx))
 	f.st64(X11, hcResults, X9)
 	done := f.a.Branch()

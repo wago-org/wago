@@ -23,8 +23,11 @@ func (f *fn) addressOffsetCannotWrap(delta uint32) bool {
 		return false
 	}
 	m, ok := f.memoryType(0)
-	return ok && !m.Shared && !m.Limits.Addr64 && m.Limits.HasMax && m.Limits.Max <= 65536 &&
-		m.Limits.Max*65536+uint64(delta) <= 1<<32
+	if !ok || m.Shared || m.Limits.Addr64 || !m.Limits.HasMax {
+		return false
+	}
+	pageSize := m.PageSize()
+	return m.Limits.Max <= (1<<32)/pageSize && m.Limits.Max*pageSize+uint64(delta) <= 1<<32
 }
 
 // Consume only the optional const/add part of a copied-reader load address.

@@ -186,7 +186,7 @@ func compileSWARDecodedModuleProfile(m *wasm.Module, mode emissionMode, policy s
 			}
 		}
 	}
-	validationFeatures := wasm.ValidationFeatures{CompactImports: state.publicStarts, ExtendedConstGlobals: state.publicInitializers, MultiMemory: state.indexedMemories, GCConstExpr: mode.gcRootedScalar}
+	validationFeatures := wasm.ValidationFeatures{CompactImports: state.publicStarts, ExtendedConstGlobals: state.publicInitializers, MultiMemory: state.indexedMemories, CustomPageSizes: true, GCConstExpr: mode.gcRootedScalar}
 	validationLimits := wasm.ValidationLimits{MaxFunctionLocals: localLimit}
 	if !state.validation.ValidatedWithConfig(m, validationFeatures, validationLimits) {
 		if err := wasm.ValidateModuleWithConfig(m, validationFeatures, 1, validationLimits); err != nil {

@@ -3991,7 +3991,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.f.patchBranch19(noPolicyDir, policyDone)
 		e.f.patchBranch19(noPolicy, policyDone)
 		e.f.st32(linMemReg, -int32(bdCurPages), X16)
-		a.LslImm64(X16, X16, wasmPageLog)
+		if pageLog := e.f.memoryPageSizeLog2(0); pageLog != 0 {
+			a.LslImm64(X16, X16, pageLog)
+		}
 		a.SubImm64(X17, linMemReg, uint32(bdCurBytes))
 		a.Store64(X16, X17, 0)
 		e.f.st32(linMemReg, -8, X16)
@@ -9133,7 +9135,7 @@ func tryCompileRailIR(
 		}
 		memBelow4GiB := false
 		if guardMode {
-			if mt, ok := m.MemoryType(0); ok && mt.Limits.HasMax && mt.Limits.Max < 65536 {
+			if mt, ok := m.MemoryType(0); ok && mt.MaxByteLimitBelow4GiB() {
 				memBelow4GiB = true
 			}
 		}

@@ -315,7 +315,7 @@ func AdmitExceptionHandlingModule(m *wasm.Module) bool {
 	if !hasException {
 		return false
 	}
-	features := wasm.ValidationFeatures{MultiMemory: true, ExtendedConstGlobals: true, GCConstExpr: true, CompactImports: true}
+	features := wasm.ValidationFeatures{MultiMemory: true, ExtendedConstGlobals: true, GCConstExpr: true, CompactImports: true, CustomPageSizes: true}
 	if wasm.ValidateModuleWithConfig(m, features, 1, wasm.ValidationLimits{}) != nil {
 		return false
 	}

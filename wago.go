@@ -280,6 +280,7 @@ const (
 	ContractRequired                           = impl.ContractRequired
 	CoreFeatureBulkMemoryOperations            = impl.CoreFeatureBulkMemoryOperations
 	CoreFeatureCompactImports                  = impl.CoreFeatureCompactImports
+	CoreFeatureCustomPageSizes                 = impl.CoreFeatureCustomPageSizes
 	CoreFeatureExceptionHandling               = impl.CoreFeatureExceptionHandling
 	CoreFeatureExtendedConst                   = impl.CoreFeatureExtendedConst
 	CoreFeatureExtendedConstExpressions        = impl.CoreFeatureExtendedConstExpressions
@@ -518,6 +519,10 @@ func NewMemory(minPages uint32, maxPages uint32) (*Memory, error) {
 	return impl.NewMemory(minPages, maxPages)
 }
 
+func NewMemoryWithPageSize(minPages uint32, maxPages uint32, pageSize uint64) (*Memory, error) {
+	return impl.NewMemoryWithPageSize(minPages, maxPages, pageSize)
+}
+
 func NewRuntime(opts ...RuntimeOption) *Runtime { return impl.NewRuntime(opts...) }
 
 func NewRuntimeConfig() *RuntimeConfig { return impl.NewRuntimeConfig() }
@@ -528,6 +533,10 @@ func NewSameInvocationReentryScope() *SameInvocationReentryScope {
 
 func NewSharedMemory(minPages uint32, maxPages uint32) (*Memory, error) {
 	return impl.NewSharedMemory(minPages, maxPages)
+}
+
+func NewSharedMemoryWithPageSize(minPages uint32, maxPages uint32, pageSize uint64) (*Memory, error) {
+	return impl.NewSharedMemoryWithPageSize(minPages, maxPages, pageSize)
 }
 
 func NewSnapshotPool(snap *InstanceSnapshot, maxWarm int, opts ...InstantiateOption) *SnapshotPool {

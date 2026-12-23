@@ -1935,6 +1935,13 @@ func (f *fn) loadMemoryCache() {
 	}
 }
 
+func (f *fn) memoryPageSizeLog2(memoryIndex uint32) uint8 {
+	if mt, ok := f.m.MemoryType(memoryIndex); ok {
+		return mt.EffectivePageSizeLog2()
+	}
+	return wasmPageLog
+}
+
 // memorySize pushes the current linear-memory size in pages.
 func (f *fn) sharedMemorySize(memoryIndex uint32) {
 	out := f.allocReg(0)
@@ -1945,7 +1952,9 @@ func (f *fn) sharedMemorySize(memoryIndex uint32) {
 		f.a.Load64(out, out, int32(memoryIndex)*abi.MemoryDirEntryBytes+abi.MemoryDirBaseOffset)
 		f.a.Load64(out, out, -bdCurBytes)
 	}
-	f.a.ShiftImm(5, out, 16, true)
+	if pageLog := f.memoryPageSizeLog2(memoryIndex); pageLog != 0 {
+		f.a.ShiftImm(5, out, pageLog, true)
+	}
 	if f.memoryAddr64(memoryIndex) {
 		f.pushReg(out, mtI64)
 	} else {
@@ -2015,7 +2024,9 @@ func (f *fn) emitSharedMemoryGrowZeroFastPath(slot int, memoryIndex uint32) int 
 		f.a.Load64(RAX, RAX, int32(memoryIndex)*abi.MemoryDirEntryBytes+abi.MemoryDirBaseOffset)
 		f.a.Load64(RAX, RAX, -bdCurBytes)
 	}
-	f.a.ShiftImm(5, RAX, 16, true)
+	if pageLog := f.memoryPageSizeLog2(memoryIndex); pageLog != 0 {
+		f.a.ShiftImm(5, RAX, pageLog, true)
+	}
 	f.a.Load64(R8, RBX, -offCustomCtx)
 	f.a.Store64(R8, hcResults, RAX)
 	done := f.a.JmpPlaceholder()
@@ -2121,7 +2132,9 @@ func (f *fn) memoryGrow(r *wasm.Reader) error {
 	f.a.PatchRel32(noPolicy, policyDone)
 	f.a.Store32(base, -bdCurPages, nw)
 	f.a.MovRegReg32(mx, nw)
-	f.a.ShiftImm(4, mx, wasmPageLog, true) // bytes = uint64(pages) << 16
+	if pageLog := f.memoryPageSizeLog2(memoryIndex); pageLog != 0 {
+		f.a.ShiftImm(4, mx, pageLog, true) // bytes = uint64(pages) << pageLog
+	}
 	f.a.Store64(base, -bdCurBytes, mx)
 	f.a.Store32(base, -8, mx) // legacy u32 cache; wraps only at exactly 4 GiB
 	if memoryIndex != 0 {
