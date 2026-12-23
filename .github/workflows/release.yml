@@ -141,6 +141,18 @@ jobs:
             --jq "[.workflow_runs[] |
               select(.head_sha == \"$SOURCE_SHA\" and .conclusion == \"success\")] |
               sort_by(.run_attempt, .id) | last | .id")
+          if [[ ! "$canary_run_id" =~ ^[1-9][0-9]*$ ]]; then
+            for candidate_id in $(gh api --method GET \
+              "repos/${{ github.repository }}/actions/workflows/canary.yml/runs" \
+              -f event=workflow_dispatch -f status=completed -f per_page=30 \
+              --jq "[.workflow_runs[] | select(.conclusion == \"success\")] | sort_by(.id) | reverse | .[].id"); do
+              if gh api "repos/${{ github.repository }}/actions/runs/$candidate_id/artifacts" \
+                --jq ".artifacts[].name" | grep -qx "canary-${SOURCE_SHA}-installer-ape"; then
+                canary_run_id="$candidate_id"
+                break
+              fi
+            done
+          fi
           [[ "$canary_run_id" =~ ^[1-9][0-9]*$ ]] || {
             echo "::error::no successful canary artifact build exists for $SOURCE_SHA; wait for 'Publish canary artifacts' or dispatch canary.yml for $SOURCE_SHA"
             exit 1
