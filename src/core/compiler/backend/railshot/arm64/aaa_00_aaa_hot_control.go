@@ -1661,7 +1661,7 @@ func (f *fn) opEndInner(r *wasm.Reader, last int, fr ctrlFrame) error {
 		}
 	} else if f.gcDisableLegacyHandleCast && fr.kind == cfIf && fr.has(ctrlHasElse) && !fr.has(ctrlEntryUnreachable) &&
 		secondEnd == 0 && len(ends) == 0 && len(coldEdges) == 0 &&
-		(firstEnd == 0 || !f.v6IfThenUnreachable[last]) && last < len(f.v6IfEntryNullChecked) {
+		last < len(f.v6IfEntryNullChecked) && (firstEnd == 0 || !f.v6IfThenUnreachable[last]) {
 		if !f.v6IfThenUnreachable[last] && fallthroughReachable {
 			f.v6NullCheckedLocalMask &= f.v6IfThenEndNullChecked[last]
 		} else if !f.v6IfThenUnreachable[last] && !fallthroughReachable {

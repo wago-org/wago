@@ -964,7 +964,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	// Compile is sequential, so sharing one scratch is safe.
 	// Auto-inlining (WAGO_INLINE): the straight-line leaf callees to splice at their
 	// call sites, keyed by global func index. Empty when inlining is disabled.
-	inlineTargets := buildInlineTargets(m, allHints, policy, buildfeatures.TailCall != 0 && policy.EnabledOption(optTailLoopInline) && !profileEnabled && !opts.Interruptible && opts.GCFrameRoots == nil && len(opts.CustomInstructions) == 0 && !opts.SourceMaps && !opts.UnwindMaps)
+	inlineTargets := buildInlineTargets(m, allHints, policy, buildfeatures.TailCall != 0 && policy.EnabledOption(optTailLoopInline) && !profileEnabled && !opts.Interruptible && opts.GCFrameRoots == nil && len(opts.CustomInstructions) == 0 && !opts.SourceMaps && !opts.UnwindMaps, opts.GCFrameRoots != nil)
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	for i := range allHints {
 		ft, ok := m.LocalFuncType(i)
@@ -1014,6 +1014,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints, immutableTable)
 		sc.arm64Features = opts.ARM64Features
 		sc.v6GCABI = opts.GCV6ABI
+		sc.v6NoRefRegABI = sc.v6GCABI && moduleHasTailTransfer(allHints)
 		if sc.v6GCABI && opts.GCFrameRoots != nil {
 			sc.v6FuncNoGC, sc.v6FuncReadOnly = computeV6FuncNoGC(m, opts.Codegen.Module.GCTypeLayouts)
 		} else {
@@ -2096,6 +2097,7 @@ func computeImmutableTableHint(m *wasm.Module, allHints []funcHints, policy Code
 		}
 		hint.preparedTargets, hint.preparedLocal = immutablePreparedTableTargets(m, hint)
 		if hint.preparedLocal {
+			hint.preparedIndex = buildImmutablePreparedIndex(m, hint.preparedTargets)
 			hint.internalEntries = !shared.LocalFuncRefsMayEscape(m)
 			hint.monomorphicTarget = immutableLocalTableTarget(m)
 		}
@@ -2414,6 +2416,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.loopMemory = hints.hasLoopMemory()
 	f.gcStructHelpers, f.gcArrayHelpers, f.gcFrameRoots = gcStructHelpers, gcArrayHelpers, gcFrameRoots
 	f.gcDisableLegacyHandleCast = sc.v6GCABI
+	f.v6NoRefRegABI = sc.v6NoRefRegABI
 	f.v6NoGC = sc.v6GCABI && funcIdx >= 0 && funcIdx < len(sc.v6FuncNoGC) && sc.v6FuncNoGC[funcIdx]
 	if sc.v6GCABI {
 		f.v6FuncNoGC = sc.v6FuncNoGC
@@ -2423,6 +2426,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.globalCellReg, f.memSizeReg, f.memLimitReg, f.trapCellReg = regNone, regNone, regNone, regNone
 	f.immutableLocalTable, f.immutablePreparedTable, f.immutableInternalEntries, f.immutableTableType, f.immutableTableTyped = immutableTable.local, immutableTable.preparedLocal, immutableTable.internalEntries, immutableTable.typeKey, immutableTable.typed
 	f.immutablePreparedTargets = immutableTable.preparedTargets
+	f.immutablePreparedIndex = immutableTable.preparedIndex
 	f.monomorphicTarget = immutableTable.monomorphicTarget
 	f.importBindings = importBindings
 	f.stagedTailDescriptors = true
@@ -2754,7 +2758,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 			f.reserved = f.reserved.add(r)
 		}
 	}
-	regABI := policy.EnabledOption(optRegABI) && (sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft)) || (f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft)))
+	regABI := policy.EnabledOption(optRegABI) && (sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft)) || (f.gcDisableLegacyHandleCast && !f.v6NoRefRegABI && sigFitsV6RefRegABI(ft)))
 	// A proven scalar straight-line regional leaf does not use backend scratch X17 on
 	// its successful path. Cache memBytes there so X27 can hold one more hot local
 	// without adding a load at every check. Trap stubs may overwrite X17 only on
@@ -4276,7 +4280,7 @@ func (f *fn) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint32, ha
 	if hostAdapter {
 		if !cachedAdapter {
 			f.patchBranch26(adapterCall, internalOff)
-			if f.sc != nil {
+			if f.sc != nil && f.adapterReturnOff != 0 {
 				f.sc.adapterTemplate.observe(f.ft, f.memSizeReg, f.a.B[:internalOff], f.adapterReturnOff, f.adapterEndOff)
 			}
 		}

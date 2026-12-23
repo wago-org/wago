@@ -365,7 +365,7 @@ func (f *irFunc) visitNodeArgs(nd *irNode, fn func(*uint16)) {
 		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
 		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary,
-		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6ArrayAlloc:
+		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest:
 		fn(&nd.arg0)
 	case irGCV6StructAlloc:
 		if nd.arg0 != railIRNoVal {
@@ -424,7 +424,7 @@ func (f *irFunc) nodeArgs(nd *irNode) (args [3]uint16, n int, extra []uint16) {
 		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
 		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary,
-		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6ArrayAlloc:
+		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest:
 		args[0] = nd.arg0
 		return args, 1, nil
 	case irGCV6StructAlloc:
@@ -483,7 +483,7 @@ func (f *irFunc) forEachNodeArg(nd *irNode, fn func(uint16)) {
 		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
 		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary,
-		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6ArrayAlloc:
+		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest:
 		fn(nd.arg0)
 	case irGCV6StructAlloc:
 		if nd.arg0 != railIRNoVal {
@@ -536,7 +536,7 @@ func (f *irFunc) remapNodeArgs(nd *irNode, fn func(uint16) uint16) {
 		irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 		irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
 		irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64, irV128Unary,
-		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest, irGCV6ArrayAlloc:
+		irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6StructGet, irGCV6RefTest:
 		nd.arg0 = fn(nd.arg0)
 	case irGCV6StructAlloc:
 		if nd.arg0 != railIRNoVal {

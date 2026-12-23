@@ -4999,11 +4999,11 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 				if !nd.dead {
 					if (nd.op.isConst() && !nd.remat) || nd.op == irConstV128 || nd.op == irGCV6TypeHeader {
 						hoistInner = true
-					} else if !loopHasGCAlloc && nd.op == irGCV6Decode && isInvariant(nd.arg0) {
+					} else if !loopHasGCAlloc && natEpoch[bid] == curNatEpoch && nd.op == irGCV6Decode && isInvariant(nd.arg0) {
 						hoistInner = true
-					} else if !loopHasGCAlloc && nd.op == irGCV6ArrayLen && f.isNonNullAddr(nd.arg0) && isInvariant(nd.arg0) {
+					} else if !loopHasGCAlloc && natEpoch[bid] == curNatEpoch && nd.op == irGCV6ArrayLen && f.isNonNullAddr(nd.arg0) && isInvariant(nd.arg0) {
 						hoistInner = true
-					} else if !loopHasGCAlloc && nd.op == irI64Add && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal &&
+					} else if !loopHasGCAlloc && natEpoch[bid] == curNatEpoch && nd.op == irI64Add && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal &&
 						f.nodes[nd.arg0].op == irGCV6Decode && f.nodes[nd.arg1].op == irConstI64 && f.nodes[nd.arg1].imm64 == 8 &&
 						isInvariant(nd.arg0) && isInvariant(nd.arg1) {
 						hoistInner = true
@@ -11975,7 +11975,7 @@ func (f *irFunc) promoteSpilledLoopValues(
 							continue
 						}
 
-						if f.hasAllocCall && vNd.isGCRef {
+						if f.hasGCAlloc && vNd.isGCRef {
 							continue
 						}
 						newID := uint16(len(f.nodes))
@@ -13798,7 +13798,7 @@ func (f *irFunc) dedupConstants() bool {
 		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
-			if nd.dead || nd.remat || !nd.op.isConst() {
+			if nd.dead || nd.remat || !nd.op.isConst() || nd.op == irConstV128 {
 				continue
 			}
 			k := constKey{op: nd.op, bits: nd.imm64}
@@ -13857,27 +13857,7 @@ func (f *irFunc) dedupConstants() bool {
 			if nd.dead || nd.op.isConst() || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 				continue
 			}
-			switch nd.op {
-			case irCall, irCallIndirect:
-				for k := uint16(0); k < nd.arg1; k++ {
-					f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
-				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
-				nd.arg0 = sub(nd.arg0)
-				nd.arg1 = sub(nd.arg1)
-				nd.arg2 = sub(nd.arg2)
-			case irLoad:
-				nd.arg0 = sub(nd.arg0)
-			case irStore:
-				nd.arg0 = sub(nd.arg0)
-				nd.arg1 = sub(nd.arg1)
-			case irGlobalGet, irMemSize, irHostConstBase, irConstV128:
-			default:
-				nd.arg0 = sub(nd.arg0)
-				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
-					nd.arg1 = sub(nd.arg1)
-				}
-			}
+			f.remapNodeArgs(nd, sub)
 		}
 	}
 	for pi := range f.phis {
@@ -14514,27 +14494,7 @@ func (f *irFunc) lowerLoopConstDivRem() bool {
 				if nd.dead || nd.op.isConst() || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 					continue
 				}
-				switch nd.op {
-				case irCall, irCallIndirect:
-					for k := uint16(0); k < nd.arg1; k++ {
-						f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
-					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
-					nd.arg0 = sub(nd.arg0)
-					nd.arg1 = sub(nd.arg1)
-					nd.arg2 = sub(nd.arg2)
-				case irLoad:
-					nd.arg0 = sub(nd.arg0)
-				case irStore:
-					nd.arg0 = sub(nd.arg0)
-					nd.arg1 = sub(nd.arg1)
-				case irGlobalGet, irMemSize, irHostConstBase, irConstV128:
-				default:
-					nd.arg0 = sub(nd.arg0)
-					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
-						nd.arg1 = sub(nd.arg1)
-					}
-				}
+				f.remapNodeArgs(nd, sub)
 			}
 		}
 		for pi := range f.phis {
@@ -14671,58 +14631,6 @@ func (f *irFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 		}
 	}
 
-	// Precompute per-block GC safepoint counts so cross-block irGCV6Decode and
-	// payload(+8) CSE remains enabled across GC-free regions (e.g. hot loops
-	// following setup allocations in an allocating function).
-	var blkGCCount []uint32
-	if f.hasGCAlloc {
-		blkGCCount = make([]uint32, len(f.blocks))
-		for _, bid := range f.rpo {
-			var cnt uint32
-			for _, nid := range f.blocks[bid].nodes {
-				nd := &f.nodes[nid]
-				if nd.dead {
-					continue
-				}
-				if nd.op == irGCV6StructAlloc || nd.op == irGCV6ArrayAlloc || (f.hasAllocCall && (nd.op == irCall || nd.op == irCallIndirect)) {
-					cnt++
-				}
-			}
-			blkGCCount[bid] = cnt
-		}
-	}
-	var gcReachVisited []uint32
-	var gcReachStamp uint32
-	var gcReachWork []uint16
-	gcFreeCrossBlock := func(defBlk, useBlk uint16, defEpoch, useEpoch uint32) bool {
-		if defEpoch != blkGCCount[defBlk] || useEpoch != 0 {
-			return false
-		}
-		if gcReachVisited == nil {
-			gcReachVisited = make([]uint32, len(f.blocks))
-		}
-		gcReachStamp++
-		stamp := gcReachStamp
-		gcReachWork = append(gcReachWork[:0], f.blocks[useBlk].preds...)
-		for len(gcReachWork) > 0 {
-			cur := gcReachWork[len(gcReachWork)-1]
-			gcReachWork = gcReachWork[:len(gcReachWork)-1]
-			if cur == defBlk {
-				// Reached defBlk cleanly from its exit without seeing any GC.
-				continue
-			}
-			if gcReachVisited[cur] == stamp {
-				continue
-			}
-			gcReachVisited[cur] = stamp
-			if blkGCCount[cur] != 0 {
-				return false
-			}
-			gcReachWork = append(gcReachWork, f.blocks[cur].preds...)
-		}
-		return true
-	}
-
 	type cseEntry struct {
 		op    irOp
 		arg0  uint16
@@ -14845,12 +14753,7 @@ func (f *irFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 			for _, e := range seen {
 				if e.op == keyOp && e.arg0 == keyArg {
 					if checkGCPath {
-						if e.blk == bid {
-							if e.epoch == gcEpoch {
-								found = e.val
-								break
-							}
-						} else if dominates(e.blk, bid) && gcFreeCrossBlock(e.blk, bid, e.epoch, gcEpoch) {
+						if e.blk == bid && e.epoch == gcEpoch {
 							found = e.val
 							break
 						}

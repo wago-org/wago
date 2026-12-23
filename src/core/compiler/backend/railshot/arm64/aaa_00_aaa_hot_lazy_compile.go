@@ -202,6 +202,7 @@ func NewLazyCompilerWithEntries(m *wasm.Module, opts CompileOptions, analysis *w
 		}
 		hint.preparedTargets, hint.preparedLocal = immutablePreparedTableTargets(m, hint)
 		if hint.preparedLocal {
+			hint.preparedIndex = buildImmutablePreparedIndex(m, hint.preparedTargets)
 			hint.internalEntries = !shared.LocalFuncRefsMayEscape(m)
 			hint.monomorphicTarget = immutableLocalTableTarget(m)
 		}

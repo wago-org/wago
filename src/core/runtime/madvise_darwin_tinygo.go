@@ -5,17 +5,25 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build darwin && arm64 && tinygo
+//go:build darwin && (arm64 || amd64) && tinygo
 
 package runtime
 
-import "unsafe"
+import (
+	goruntime "runtime"
+	"unsafe"
+)
 
 //export madvise
 func libcMadvise(address unsafe.Pointer, length uintptr, advice int32) int32
 
 func madviseDontNeed(b []byte) error {
 	if len(b) == 0 {
+		return nil
+	}
+	if goruntime.GOARCH == "amd64" {
+		// MADV_ZERO reports success under Rosetta but leaves Intel pages intact.
+		clear(b)
 		return nil
 	}
 	const madvZero = 11

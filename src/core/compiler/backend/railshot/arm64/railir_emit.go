@@ -3049,6 +3049,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 				e.commitGP(nd, d)
 				return
 			case 7:
+				e.clobberGP(X17)
 				a.LslImm(X17, r0, 3, true)
 				a.Sub32(d, X17, r0)
 				e.commitGP(nd, d)
@@ -4728,6 +4729,7 @@ func (e *irEmitter) emitGCV6ArrayAlloc(nid uint16, nd *irNode) {
 			if ptrFree {
 				allocPtrOff = int32(v6gc.CtxOffNoPtrAllocPtr)
 			}
+			e.clobberScratchGP()
 			e.f.ld64(X16, gcMutatorCtxReg, allocPtrOff)
 			e.f.ld64(X17, gcMutatorCtxReg, allocPtrOff+8)
 			var brLimit, brHdr int
@@ -4867,6 +4869,7 @@ func (e *irEmitter) emitGCV6ArrayAlloc(nid uint16, nd *irNode) {
 		}
 		a.CmpImm32(lenR, 16)
 		brLen := a.Bcond(condA)
+		e.clobberScratchGP()
 		e.f.ld64(X16, gcMutatorCtxReg, allocPtrOff)
 		e.f.ld64(X17, gcMutatorCtxReg, allocPtrOff+8)
 		a.Sub64(X17, X17, X16) // remaining = AllocLimit - AllocPtr
@@ -5072,10 +5075,10 @@ func (e *irEmitter) collectGCRootsAtPos(blk uint16, pos int32, regToOff *[32]int
 		crossWords = 1
 	}
 	bo := int(blk) * crossWords
-	hasLiveSets := bo+crossWords <= len(f.raLiveIn) && bo+crossWords <= len(f.raLiveOut) && len(f.raValToCross) >= nNodes
+	hasLiveSets := bo+crossWords <= len(f.raLiveIn) && bo+crossWords <= len(f.raLiveOut) && len(f.raValToCross) > 0
 
 	isLiveOut := func(v uint16) bool {
-		if !hasLiveSets || int(v) >= nNodes {
+		if !hasLiveSets || int(v) >= len(f.raValToCross) {
 			return false
 		}
 		c := f.raValToCross[v]
@@ -5120,8 +5123,17 @@ func (e *irEmitter) collectGCRootsAtPos(blk uint16, pos int32, regToOff *[32]int
 		for j := len(b.nodes) - 1; j >= 0; j-- {
 			nid := b.nodes[j]
 			nd := &f.nodes[nid]
-			if nd.pos <= pos {
+			if nd.pos < pos {
 				break
+			}
+			if nd.pos == pos {
+				if nd.op == irGCV6ArrayAlloc && nd.arg1 != railIRNoVal && nodeUsesVal(nd.arg1, target) {
+					return true
+				}
+				if nd.op == irGCV6StructAlloc && ((nd.arg0 != railIRNoVal && nodeUsesVal(nd.arg0, target)) || (nd.arg1 != railIRNoVal && nodeUsesVal(nd.arg1, target))) {
+					return true
+				}
+				continue
 			}
 			if nd.dead || nd.op.isConst() || isFused(nid) {
 				continue
@@ -5137,7 +5149,11 @@ func (e *irEmitter) collectGCRootsAtPos(blk uint16, pos int32, regToOff *[32]int
 				if nodeUsesVal(nd.arg0, target) || nodeUsesVal(nd.arg1, target) || nodeUsesVal(nd.arg2, target) {
 					return true
 				}
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irGCV6StructAlloc, irGCV6RefFunc:
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irGCV6RefFunc:
+			case irGCV6StructAlloc:
+				if (nd.arg0 != railIRNoVal && nodeUsesVal(nd.arg0, target)) || (nd.arg1 != railIRNoVal && nodeUsesVal(nd.arg1, target)) {
+					return true
+				}
 			case irLoad:
 				if nodeUsesVal(nd.arg0, target) || (nd.sub&irMemConstBaseFlag != 0 && nodeUsesVal(nd.arg2, target)) {
 					return true
@@ -8360,7 +8376,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 			flags := f.gcFrameRoots.Locals[i].Offset & (shared.GCFrameExternRefRootFlag | shared.GCFrameFuncRefRootFlag)
 			f.gcFrameRoots.Locals[i].Offset = flags | uint32(i*8)
 		}
-		if adapterCall >= 0 {
+		if adapterCall >= 0 && f.adapterReturnOff != 0 {
 			f.gcFrameRoots.AdapterReturnOffset = uint32(adapterCall + 4)
 		}
 	}
@@ -8812,7 +8828,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 		if !a.PatchBranch26(adapterCall, internalOff) {
 			return 0, errRailIRFallback
 		}
-		if f.sc != nil {
+		if f.sc != nil && f.adapterReturnOff != 0 {
 			f.sc.adapterTemplate.observe(f.ft, f.memSizeReg, a.B[:internalOff], f.adapterReturnOff, f.adapterEndOff)
 		}
 	}
@@ -8843,7 +8859,7 @@ func tryCompileRailIR(
 	policy CodegenPolicy,
 	sc *scratch,
 ) ([]byte, []callReloc, int, error) {
-	if !railIREnabled || os.Getenv("WAGO_RAILIR_DISABLE") == "1" || profileEnabled || interruptible || policy.CompactNative || len(customInstructions) != 0 {
+	if !railIREnabled || os.Getenv("WAGO_RAILIR_DISABLE") == "1" || profileEnabled || interruptible || policy.CompactNative || len(customInstructions) != 0 || hints.flags.has(hintPreservesCallerPins) {
 		return nil, nil, 0, errRailIRFallback
 	}
 	hasGCType := false
@@ -8877,7 +8893,8 @@ func tryCompileRailIR(
 			return nil, nil, 0, errRailIRFallback
 		}
 	}
-	regABI := policy.EnabledOption(optRegABI) && (sigFitsRegABI(ft) || (v6GCMode && sigFitsV6RefRegABI(ft))) && len(ft.Results) <= 1
+	v6NoRefRegABI := sc != nil && sc.v6NoRefRegABI
+	regABI := policy.EnabledOption(optRegABI) && (sigFitsRegABI(ft) || (v6GCMode && !v6NoRefRegABI && sigFitsV6RefRegABI(ft))) && len(ft.Results) <= 1
 	if len(ft.Results) > 1 || (!regABI && !sigFitsRailIRWrapperABI(ft)) {
 		return nil, nil, 0, errRailIRFallback
 	}
@@ -8947,7 +8964,7 @@ func tryCompileRailIR(
 		reuseIR = sc.railIR
 	}
 	lazyCompile := sc != nil && sc.lazyCompile
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), policy.EnabledOption(optRegABI), hints.flags.has(hintHasInlineLoopCall), calleeClobbers, immutableTable, gcTypeLayouts, v6GCMode, v6AllocMode, lazyCompile, reuseIR)
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), policy.EnabledOption(optRegABI), hints.flags.has(hintHasInlineLoopCall), calleeClobbers, immutableTable, gcTypeLayouts, v6GCMode, v6AllocMode, v6NoRefRegABI, lazyCompile, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -9290,6 +9307,7 @@ func tryCompileRailIR(
 		immutablePreparedTable:    immutableTable.preparedLocal,
 		immutableInternalEntries:  immutableTable.internalEntries,
 		immutablePreparedTargets:  immutableTable.preparedTargets,
+		immutablePreparedIndex:    immutableTable.preparedIndex,
 		immutableTableType:        immutableTable.typeKey,
 		immutableTableTyped:       immutableTable.typed,
 		monomorphicTarget:         immutableTable.monomorphicTarget,
@@ -9297,11 +9315,12 @@ func tryCompileRailIR(
 		gcArrayHelpers:            gcArrayHelpers,
 		gcTypeLayouts:             gcTypeLayouts,
 		gcDisableLegacyHandleCast: v6GCMode,
+		v6NoRefRegABI:             v6NoRefRegABI,
 		gcFrameRoots:              gcFrameRoots,
 		calleeHints:               calleeHints,
 	}
 	if !ir.hasGCAlloc {
-		if gcFrameRoots != nil && gcFrameRoots.Candidate && gcFrameRoots.AllocationMaskCount() > 0 {
+		if gcFrameRoots != nil && gcFrameRoots.Candidate && (!v6NoGC || gcFrameRoots.AllocationMaskCount() > 0) {
 			if sc != nil {
 				sc.fnState.gcHelperUses = prevGCHelperUses
 				sc.fnState.usedARM64Features = prevUsedARM64Features
@@ -9371,108 +9390,37 @@ func moduleFuncCallsCanGCAlloc(m *wasm.Module, ir *irFunc) bool {
 	canAlloc := make([]bool, n)
 	directCalls := make([][]int, n)
 	hasIndirect := make([]bool, n)
+	classifier := wasm.NewModuleInstructionClassifier(m, true)
+	var imm wasm.InstructionImmediate
 	for fi := 0; fi < n; fi++ {
 		r := wasm.NewReader(m.Code[fi].BodyBytes)
-		for {
-			if _, ok := r.Peek(); !ok {
-				break
-			}
+		for r.HasNext() {
 			op, err := r.Byte()
 			if err != nil {
 				canAlloc[fi] = true
 				break
 			}
-			switch op {
-			case 0x10, 0x12: // call, return_call
-				idx, err := r.U32()
-				if err != nil || int(idx) >= n {
-					canAlloc[fi] = true
-				} else {
-					directCalls[fi] = append(directCalls[fi], int(idx))
-				}
-			case 0x11, 0x13, 0x14, 0x15: // call_indirect, return_call_indirect, call_ref, return_call_ref
-				hasIndirect[fi] = true
-				if _, err := r.U32(); err != nil {
-					canAlloc[fi] = true
-				}
-				if op == 0x11 || op == 0x13 {
-					if _, err := r.U32(); err != nil {
-						canAlloc[fi] = true
-					}
-				}
-			case 0xfb:
-				sub, err := r.U32()
-				if err != nil {
-					canAlloc[fi] = true
-					break
-				}
-				switch sub {
-				case 0, 1, 6, 7, 8, 9, 10, 17: // struct.new*, array.new*, array.copy
-					canAlloc[fi] = true
-				case 2, 3, 4, 5, 11, 12, 13, 14, 18: // 2 u32 (struct.get/set, array.get/set, array.fill)
-					_, _ = r.U32()
-					_, _ = r.U32()
-				case 15, 16, 19: // 1 u32 (array.len, etc.)
-					_, _ = r.U32()
-				case 20, 21, 22, 23: // ref.test/cast
-					_, _, _ = r.RefHeapType()
-				case 24, 25: // br_on_cast*
-					_, _ = r.Byte()
-					_, _ = r.U32()
-					_, _, _ = r.RefHeapType()
-					_, _, _ = r.RefHeapType()
-				case 26, 27, 28, 29, 30, 31:
-				default:
-					canAlloc[fi] = true
-				}
-			case 0x02, 0x03, 0x04: // block, loop, if
-				if next, ok := r.Peek(); ok && (next == 0x63 || next == 0x64) {
-					_, _ = r.Byte()
-					_, _, _ = r.RefHeapType()
-				} else {
-					_, _ = r.I64()
-				}
-			case 0x0c, 0x0d, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x3f, 0x40, 0xd2, 0xd5, 0xd6:
-				_, _ = r.U32()
-			case 0x0e: // br_table
-				cnt, err := r.U32()
-				if err != nil {
-					canAlloc[fi] = true
-					break
-				}
-				for k := uint32(0); k <= cnt; k++ {
-					_, _ = r.U32()
-				}
-			case 0x1c: // select t*
-				cnt, err := r.U32()
-				if err != nil {
-					canAlloc[fi] = true
-					break
-				}
-				for k := uint32(0); k < cnt; k++ {
-					vt, _ := r.Byte()
-					if vt == 0x63 || vt == 0x64 {
-						_, _, _ = r.RefHeapType()
-					}
-				}
-			case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e:
-				al, _ := r.U32()
-				if al >= 64 {
-					_, _ = r.U32()
-				}
-				_, _ = r.U64()
-			case 0x41:
-				_, _ = r.I32()
-			case 0x42:
-				_, _ = r.I64()
-			case 0x43:
-				_, _ = r.LEU32()
-			case 0x44:
-				_, _ = r.LEU64()
-			case 0xd0:
-				_, _, _ = r.RefHeapType()
-			case 0x1f, 0xfc, 0xfd, 0xfe:
+			if err := classifier.ClassifyInto(r, op, &imm); err != nil {
 				canAlloc[fi] = true
+				break
+			}
+			switch imm.Kind {
+			case wasm.InstrCall, wasm.InstrReturnCall:
+				if int(imm.Index) >= n {
+					canAlloc[fi] = true
+				} else {
+					directCalls[fi] = append(directCalls[fi], int(imm.Index))
+				}
+			case wasm.InstrCallIndirect, wasm.InstrReturnCallIndirect, wasm.InstrCallRef, wasm.InstrReturnCallRef:
+				hasIndirect[fi] = true
+			case wasm.InstrThrow, wasm.InstrThrowRef:
+				canAlloc[fi] = true
+			}
+			if op == 0xfb {
+				switch imm.Subopcode {
+				case 0, 1, 6, 7, 8, 9, 10, 26, 27: // struct.new*, array.new*, any.convert_extern, extern.convert_any
+					canAlloc[fi] = true
+				}
 			}
 			if canAlloc[fi] {
 				break
@@ -9483,14 +9431,17 @@ func moduleFuncCallsCanGCAlloc(m *wasm.Module, ir *irFunc) bool {
 	for changed {
 		changed = false
 		for fi := 0; fi < n; fi++ {
-			if canAlloc[fi] {
+			if canAlloc[fi] && hasIndirect[fi] {
 				continue
 			}
 			for _, dst := range directCalls[fi] {
-				if canAlloc[dst] {
+				if canAlloc[dst] && !canAlloc[fi] {
 					canAlloc[fi] = true
 					changed = true
-					break
+				}
+				if hasIndirect[dst] && !hasIndirect[fi] {
+					hasIndirect[fi] = true
+					changed = true
 				}
 			}
 		}

@@ -315,6 +315,7 @@ type fn struct {
 	immutablePreparedTable   bool
 	immutableInternalEntries bool
 	immutablePreparedTargets []uint64
+	immutablePreparedIndex   *immutablePreparedIndex
 	immutableTableType       uint64
 	immutableTableTyped      bool
 	monomorphicTarget        int
@@ -524,6 +525,7 @@ type fn struct {
 	gcI31Induction            bool
 	gcStructHelpers           bool
 	gcDisableLegacyHandleCast bool
+	v6NoRefRegABI             bool
 	v6NoGC                    bool   // v6-only: function and transitive callees never allocate or enter GC helpers
 	v6FuncNoGC                []bool // v6-only: per-local-function transitive no-GC table from sc.v6FuncNoGC
 	v6ArrLoopDepth            int
@@ -718,6 +720,7 @@ type scratch struct {
 	nativeImportFast  bool // isolated guarded variant compilation only
 	taskDirectCalls   bool // the local call graph stays in native code
 	v6GCABI           bool
+	v6NoRefRegABI     bool
 	lazyCompile       bool
 	skipRailIR        bool
 	arm64Features     shared.ARM64Features
@@ -1344,6 +1347,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	var pressureOnce sync.Once
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints, immutableTable)
 	v6GCABI := opts.GCV6ABI
+	v6NoRefRegABI := v6GCABI && moduleHasTailTransfer(allHints)
 	var v6FuncNoGC []bool
 	var v6FuncReadOnly []bool
 	if v6GCABI && opts.GCFrameRoots != nil {
@@ -1366,6 +1370,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.classifier = classifier
 		states[i].scratch.taskDirectCalls = taskDirectCalls
 		states[i].scratch.v6GCABI = v6GCABI
+		states[i].scratch.v6NoRefRegABI = v6NoRefRegABI
 		states[i].scratch.arm64Features = opts.ARM64Features
 		states[i].scratch.v6FuncNoGC = v6FuncNoGC
 		states[i].scratch.v6FuncReadOnly = v6FuncReadOnly

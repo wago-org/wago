@@ -49,6 +49,7 @@ func (f *fn) consumeScopedLoopCall(op byte, r *wasm.Reader) (bool, error) {
 	return immutablePreparedTableTypePreservesPins(
 		f.m,
 		f.immutablePreparedTargets,
+		f.immutablePreparedIndex,
 		f.calleeHints,
 		typeIdx,
 	), nil

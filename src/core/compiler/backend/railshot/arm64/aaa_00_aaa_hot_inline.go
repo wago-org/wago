@@ -42,8 +42,27 @@ func (ts inlineTargetTable) omitStandaloneBody(localIdx int, hostAdapter bool) b
 // GLOBAL function index, or an empty table when inlining is disabled. Candidacy
 // here is a property of the callee alone (the call-site count only mattered for the report),
 // so a call to one of these can be spliced wherever it appears.
+func inlineBodyContainsUnreachable(body []byte, classifier wasm.ModuleInstructionClassifier) bool {
+	r := wasm.NewReader(body)
+	var imm wasm.InstructionImmediate
+	for r.HasNext() {
+		op, err := r.Byte()
+		if err != nil {
+			return true
+		}
+		if op == 0x00 {
+			return true
+		}
+		if err := classifier.ClassifyInto(r, op, &imm); err != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func buildInlineTargets(m *wasm.Module, allHints []funcHints, policy CodegenPolicy, tailLoops ...bool) inlineTargetTable {
 	allowTail := buildfeatures.TailCall != 0 && len(tailLoops) > 0 && tailLoops[0]
+	forbidUnreachable := len(tailLoops) > 1 && tailLoops[1]
 	if !policy.EnabledOption(optInline) {
 		return inlineTargetTable{}
 	}
@@ -67,6 +86,9 @@ func buildInlineTargets(m *wasm.Module, allHints []funcHints, policy CodegenPoli
 	for i := range m.Code {
 		ft, facts, ok := inlineTargetFacts(m, allHints, i, policy, classifier, allowTail)
 		if !ok {
+			continue
+		}
+		if forbidUnreachable && inlineBodyContainsUnreachable(m.Code[i].BodyBytes, classifier) {
 			continue
 		}
 		if slots == nil {

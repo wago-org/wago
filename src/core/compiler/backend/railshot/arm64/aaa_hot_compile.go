@@ -10,6 +10,8 @@
 package arm64
 
 import (
+	"math/bits"
+
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	coreruntime "github.com/wago-org/wago/src/core/runtime"
@@ -116,11 +118,64 @@ func immutablePreparedTableTargets(m *wasm.Module, table immutableTableHint) ([]
 	return targets, true
 }
 
+type immutablePreparedIndex struct {
+	valid      bool
+	monoTarget map[uint64]int
+	keyTargets map[uint64][]int
+	c8         [256]uint32
+	c16        map[uint16]uint32
+	c32        map[uint32]uint32
+}
+
+func buildImmutablePreparedIndex(m *wasm.Module, targets []uint64) *immutablePreparedIndex {
+	if len(targets) == 0 {
+		return nil
+	}
+	imported := m.ImportedFuncCount()
+	idx := &immutablePreparedIndex{
+		valid:      true,
+		monoTarget: make(map[uint64]int),
+		keyTargets: make(map[uint64][]int),
+		c16:        make(map[uint16]uint32),
+		c32:        make(map[uint32]uint32),
+	}
+	for wi, word := range targets {
+		for word != 0 {
+			bit := bits.TrailingZeros64(word)
+			word &= word - 1
+			local := wi*64 + bit
+			if local >= len(m.Code) {
+				continue
+			}
+			declared, valid := m.FuncTypeIndex(uint32(imported + local))
+			if !valid {
+				idx.valid = false
+				return idx
+			}
+			candidate, valid := m.StructuralTypeKeyChecked(declared.Index)
+			if !valid {
+				idx.valid = false
+				return idx
+			}
+			if prev, exists := idx.monoTarget[candidate]; !exists {
+				idx.monoTarget[candidate] = local
+				idx.c8[candidate&0xff]++
+				idx.c16[uint16(candidate)]++
+				idx.c32[uint32(candidate)]++
+			} else if prev != local {
+				idx.monoTarget[candidate] = -1
+			}
+			idx.keyTargets[candidate] = append(idx.keyTargets[candidate], local)
+		}
+	}
+	return idx
+}
+
 // immutablePreparedTableTypePreservesPins proves that every possible non-null
 // target accepted by one call_indirect signature uses the caller-pin-preserving
 // internal ABI. Targets of other table signatures cannot pass the ordinary
 // dynamic type check and therefore do not constrain this call site.
-func immutablePreparedTableTypePreservesPins(m *wasm.Module, targets []uint64, hints []funcHints, typeIdx uint32) bool {
+func immutablePreparedTableTypePreservesPins(m *wasm.Module, targets []uint64, idx *immutablePreparedIndex, hints []funcHints, typeIdx uint32) bool {
 	if targets == nil {
 		return false
 	}
@@ -136,6 +191,19 @@ func immutablePreparedTableTypePreservesPins(m *wasm.Module, targets []uint64, h
 				accepted = append(accepted, candidate)
 			}
 		}
+	}
+	if idx != nil {
+		if !idx.valid {
+			return false
+		}
+		for _, acceptedKey := range accepted {
+			for _, target := range idx.keyTargets[acceptedKey] {
+				if target < len(hints) && !hints[target].flags.has(hintPreservesCallerPins) {
+					return false
+				}
+			}
+		}
+		return true
 	}
 	for target := range hints {
 		if !directPreparedMarked(targets, target) {

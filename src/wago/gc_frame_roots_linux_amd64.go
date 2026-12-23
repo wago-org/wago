@@ -161,9 +161,10 @@ func newGCFrameRootPlan(m *wasm.Module, exactRoots, v6FastLeaf bool, diagnostic 
 				isLeaf = facts.Flags&(wasm.ValidatedFuncHasDirectCall|wasm.ValidatedFuncHasIndirectCall|wasm.ValidatedFuncHasCallRef|wasm.ValidatedFuncHasTailCall) == 0
 			}
 		}
+		conservativeEligible := !gcFrameNeedsReachableMasks(m.Code[function].BodyBytes, &classifier)
 		plan.Conservative = bodyUsesEH(m.Code[function].BodyBytes, &classifier) ||
-			(v6FastLeaf && len(m.Code[function].BodyBytes) <= 512 && ((isLeaf && len(plan.Locals) <= 8) || len(plan.Locals) <= 2)) ||
-			(len(plan.Locals) == 0 && !gcFrameNeedsReachableMasks(m.Code[function].BodyBytes, &classifier))
+			(conservativeEligible && (len(plan.Locals) == 0 ||
+				(v6FastLeaf && len(m.Code[function].BodyBytes) <= 512 && ((isLeaf && len(plan.Locals) <= 8) || len(plan.Locals) <= 2))))
 		if plan.Conservative {
 			liveMasks, err = gcFrameConservativeMasks(m.Code[function].BodyBytes, len(plan.Locals), &classifier)
 		} else {

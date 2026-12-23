@@ -162,6 +162,7 @@ type immutableTableHint struct {
 	preparedLocal     bool
 	internalEntries   bool
 	preparedTargets   []uint64
+	preparedIndex     *immutablePreparedIndex
 	typeKey           uint64
 	typed             bool
 	monomorphicTarget int

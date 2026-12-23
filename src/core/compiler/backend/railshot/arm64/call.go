@@ -139,8 +139,17 @@ func sigHasMixedWideResults(ft *wasm.CompType) bool {
 	return gp > 0 && fp > 0 && gp <= 2 && fp <= 2
 }
 
+func moduleHasTailTransfer(allHints []funcHints) bool {
+	for i := range allHints {
+		if allHints[i].hasTailTransfer() {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *fn) funcUsesTailRegisterABI(ft *wasm.CompType) bool {
-	return stagedTailRegisterABI(ft, f.stagedTailDescriptors) || (f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft))
+	return stagedTailRegisterABI(ft, f.stagedTailDescriptors) || (f.gcDisableLegacyHandleCast && !f.v6NoRefRegABI && sigFitsV6RefRegABI(ft))
 }
 
 func (f *fn) tailCallerUsesRegisterABI() bool {
@@ -3285,7 +3294,7 @@ func (f *fn) callRef(r *wasm.Reader) error {
 	if !f.gcDisableLegacyHandleCast {
 		f.checkCallType(ref, runtime.TableEntrySigKeyOffset, canon, typeIdx, maskOf(ref, code))
 	}
-	v6RegCall := f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft)
+	v6RegCall := f.gcDisableLegacyHandleCast && !f.v6NoRefRegABI && sigFitsV6RefRegABI(ft)
 	// Eager self-contained v6 module fast path: every non-null funcref with a
 	// regABI signature is statically guaranteed to be FuncRefEntryInternal
 	// (no lazy stubs, no escaping funcrefs), so skip home load and wrapper diamond.

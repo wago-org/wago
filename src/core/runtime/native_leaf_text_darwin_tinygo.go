@@ -5,11 +5,14 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build darwin && arm64 && tinygo
+//go:build darwin && (arm64 || amd64) && tinygo
 
 package runtime
 
-import "unsafe"
+import (
+	goruntime "runtime"
+	"unsafe"
+)
 
 type scalarLeafMachHeader struct {
 	magic, cpu, cpuSubtype, fileType        uint32
@@ -34,7 +37,11 @@ var scalarLeafMainImage scalarLeafMachHeader
 // Its loaded address includes the slide applied by dyld.
 func tinygoScalarLeafText(entry uintptr) []byte {
 	header := &scalarLeafMainImage
-	if header.magic != 0xfeedfacf || header.cpu != 0x0100000c ||
+	expectedCPU := uint32(0x0100000c) // CPU_TYPE_ARM64
+	if goruntime.GOARCH == "amd64" {
+		expectedCPU = 0x01000007 // CPU_TYPE_X86_64
+	}
+	if header.magic != 0xfeedfacf || header.cpu != expectedCPU ||
 		header.fileType != 2 || header.commandsSize > 1<<20 {
 		return nil
 	}

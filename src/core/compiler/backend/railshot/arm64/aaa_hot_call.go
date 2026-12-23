@@ -124,7 +124,7 @@ func (f *fn) callOp(r *wasm.Reader) error {
 	// int result feeds a pinned local moves X0 straight into the local's
 	// register — no intermediate result register, no separate set lowering.
 	hint := -1
-	if f.opt(optRegABI) && ((sigFitsRegABI(ft) && sigIsIntOnly(ft)) || (f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft) && sigIsV6GPOnly(ft))) && len(ft.Results) == 1 {
+	if f.opt(optRegABI) && ((sigFitsRegABI(ft) && sigIsIntOnly(ft)) || (f.gcDisableLegacyHandleCast && !f.v6NoRefRegABI && sigFitsV6RefRegABI(ft) && sigIsV6GPOnly(ft))) && len(ft.Results) == 1 {
 		r2 := *r // peek past the call without committing
 		if b, err := r2.Byte(); err == nil && b == 0x21 {
 			if x, err := r2.U32(); err == nil {
@@ -185,7 +185,7 @@ func (f *fn) callInternal(localIdx int, ft *wasm.CompType, resHint int) error {
 		f.gcFrameRoots.RecordCallsite(uint32(f.relocs[relocBase].at+4), 0, rootOffsets)
 	}
 	f.flushV6HoistedAllocPtr()
-	if f.opt(optRegABI) && (stagedTailRegisterABI(ft, f.stagedTailDescriptors) || (f.gcDisableLegacyHandleCast && sigFitsV6RefRegABI(ft))) {
+	if f.opt(optRegABI) && (stagedTailRegisterABI(ft, f.stagedTailDescriptors) || (f.gcDisableLegacyHandleCast && !f.v6NoRefRegABI && sigFitsV6RefRegABI(ft))) {
 		if sigIsIntOnly(ft) || (f.gcDisableLegacyHandleCast && sigIsV6GPOnly(ft)) {
 			f.stats.call(callKindRegisterABI)
 			preservesPins := f.directCalleePreservesPins(localIdx)
@@ -698,6 +698,15 @@ func (f *fn) immutableTableMonoTarget(typeIdx uint32, canon uint64) int {
 	if f.immutableTableTyped && f.immutableTableType == canon && f.monomorphicTarget >= 0 {
 		return f.monomorphicTarget
 	}
+	if idx := f.immutablePreparedIndex; idx != nil {
+		if !idx.valid {
+			return -1
+		}
+		if found, ok := idx.monoTarget[canon]; ok {
+			return found
+		}
+		return -1
+	}
 	found := -1
 	for local := range f.m.Code {
 		if !directPreparedMarked(f.immutablePreparedTargets, local) {
@@ -730,6 +739,25 @@ func (f *fn) immutableTableTypeKeyBits(typeIdx uint32, key uint64) int {
 	}
 	target, ok := f.m.TypeSubType(typeIdx)
 	if !ok || !target.Final {
+		return 64
+	}
+	if idx := f.immutablePreparedIndex; idx != nil {
+		if !idx.valid {
+			return 64
+		}
+		var self uint32
+		if _, exists := idx.monoTarget[key]; exists {
+			self = 1
+		}
+		if idx.c8[key&0xff] <= self {
+			return 8
+		}
+		if idx.c16[uint16(key)] <= self {
+			return 16
+		}
+		if idx.c32[uint32(key)] <= self {
+			return 32
+		}
 		return 64
 	}
 	bits := 8
@@ -914,7 +942,7 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		f.stats.peep("immutable-local-call-indirect")
 		var returnOffset uint32
 		if sigIsIntOnly(ft) {
-			preservesPins := f.ehTryDepth == 0 && f.fpinnedLocalMask == 0 && immutablePreparedTableTypePreservesPins(f.m, f.immutablePreparedTargets, f.calleeHints, typeIdx)
+			preservesPins := f.ehTryDepth == 0 && f.fpinnedLocalMask == 0 && immutablePreparedTableTypePreservesPins(f.m, f.immutablePreparedTargets, f.immutablePreparedIndex, f.calleeHints, typeIdx)
 			if preservesPins {
 				f.stats.peep("immutable-local-call-preserve-pins")
 			}

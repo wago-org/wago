@@ -116,6 +116,7 @@ type irBuilder struct {
 	gcTypeLayouts      []codegen.GCTypeLayout
 	v6GCMode           bool
 	v6AllocMode        bool
+	v6NoRefRegABI      bool
 	lazyCompile        bool
 	nonNullParams      uint64
 	nonI31Blk          uint16
@@ -426,8 +427,9 @@ func (b *irBuilder) addConst(op irOp, typ machineType, bits uint64) (uint16, err
 
 func (b *irBuilder) addGVNNode(n irNode, useMemEpoch bool) (uint16, error) {
 	ep := uint32(0)
-	if n.op == irGCV6Decode || n.op == irGCV6ElemAddr ||
-		(n.op == irI64Add && ((n.arg0 != railIRNoVal && b.fn.nodes[n.arg0].op == irGCV6Decode) || (n.arg1 != railIRNoVal && b.fn.nodes[n.arg1].op == irGCV6Decode))) {
+	isGCRawAddr := n.op == irGCV6Decode || n.op == irGCV6ElemAddr ||
+		(n.op == irI64Add && ((n.arg0 != railIRNoVal && b.fn.nodes[n.arg0].op == irGCV6Decode) || (n.arg1 != railIRNoVal && b.fn.nodes[n.arg1].op == irGCV6Decode)))
+	if isGCRawAddr {
 		ep = b.gcEpoch
 	} else if useMemEpoch {
 		if n.op == irGlobalGet {
@@ -439,7 +441,7 @@ func (b *irBuilder) addGVNNode(n irNode, useMemEpoch bool) (uint16, error) {
 	h := uint32(n.op)*31 ^ uint32(n.arg0)*131 ^ uint32(n.arg1)*977 ^ n.imm32*17 ^ uint32(n.sub)*7 ^ ep*13
 	idx := uint16(h & 1023)
 	slot := &b.gvn[idx]
-	if slot.block != railIRNoBlock && slot.epoch == ep && slot.op == n.op && slot.typ == n.typ &&
+	if slot.block != railIRNoBlock && (!b.v6AllocMode || !isGCRawAddr || slot.block == b.curBlk) && slot.epoch == ep && slot.op == n.op && slot.typ == n.typ &&
 		slot.sub == n.sub && slot.arg0 == n.arg0 && slot.arg1 == n.arg1 && slot.imm32 == n.imm32 {
 		return slot.val, nil
 	}
@@ -749,6 +751,7 @@ func buildRailIR(
 	gcTypeLayouts []codegen.GCTypeLayout,
 	v6GCMode bool,
 	v6AllocMode bool,
+	v6NoRefRegABI bool,
 	lazyCompile bool,
 	reuse *irFunc,
 ) (*irFunc, error) {
@@ -827,6 +830,7 @@ func buildRailIR(
 		gcTypeLayouts:  gcTypeLayouts,
 		v6GCMode:       v6GCMode,
 		v6AllocMode:    v6AllocMode,
+		v6NoRefRegABI:  v6NoRefRegABI,
 		lazyCompile:    lazyCompile,
 		importedFuncs:  m.ImportedFuncCount(),
 		localTypes:     localTypes,
@@ -2319,7 +2323,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 		return errRailIRFallback // imports fall back to Level 1
 	}
 	ft, ok := b.m.LocalFuncType(localIdx)
-	regABI := b.regABIEnabled && ok && (sigFitsRegABI(ft) || (b.v6GCMode && sigFitsV6RefRegABI(ft))) && len(ft.Results) <= 1
+	regABI := b.regABIEnabled && ok && (sigFitsRegABI(ft) || (b.v6GCMode && !b.v6NoRefRegABI && sigFitsV6RefRegABI(ft))) && len(ft.Results) <= 1
 	if !ok || (!regABI && !sigFitsRailIRWrapperABI(ft)) {
 		return errRailIRFallback
 	}
@@ -2709,7 +2713,7 @@ func (b *irBuilder) lowerCallRef(r *wasm.Reader) error {
 		return errRailIRFallback
 	}
 	ft, ok := b.m.TypeFunc(typeIdx)
-	if !ok || (!sigFitsRegABI(ft) && !sigFitsV6RefRegABI(ft)) || len(ft.Results) > 1 {
+	if !ok || (!sigFitsRegABI(ft) && (b.v6NoRefRegABI || !sigFitsV6RefRegABI(ft))) || len(ft.Results) > 1 {
 		return errRailIRFallback
 	}
 	p := len(ft.Params)

@@ -48,7 +48,8 @@ func (c *Collector) v6CheckedRefLive(ref Ref) bool {
 	case cage.ChunkFree:
 		return false
 	case cage.ChunkTenured, cage.ChunkTenuredNoPtr:
-		blockBase := addr &^ (cage.ChunkSize - 1)
+		chunk := c.v6.engine.Cage.AddrToChunk(addr)
+		blockBase := c.v6.engine.Cage.ChunkAddr(chunk)
 		block := (*cage.BlockHeader)(cage.Ptr(blockBase))
 		return block.HasAllocBit(addr - blockBase)
 	default:
