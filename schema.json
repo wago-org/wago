@@ -49,6 +49,7 @@
               "reference-types",
               "sign-extension-ops",
               "simd",
+              "stack-switching",
               "table64",
               "tail-call",
               "threads",

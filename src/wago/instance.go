@@ -29,6 +29,7 @@ func offHeapPtr(addr uintptr) unsafe.Pointer {
 // Instance is ready for repeated Invoke calls.
 type Instance struct {
 	c               *Compiled
+	stackSwitching  *stackSwitchingInstance
 	eng             *runtime.Engine
 	jm              *runtime.JobMemory
 	memory          *Memory // the memory object (owned or host-imported)

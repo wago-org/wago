@@ -32,7 +32,7 @@ func decodeRefType(r *reader) (RefType, error) {
 		}
 		return Ref(false, ht, exact), nil
 	default:
-		if b == 0x64 || b >= 0x69 && b <= 0x74 {
+		if b == 0x64 || b >= 0x68 && b <= 0x75 {
 			return AbsRef(AbsHeapType(b)), nil
 		}
 		return RefType{}, &DecodeError{Code: ErrInvalidType, Offset: r.off() - 1}
@@ -103,7 +103,7 @@ func decodeTableRefType(r *reader) (RefType, error) {
 	switch {
 	case b == byte(HeapFunc):
 		return AbsRef(HeapFunc), nil
-	case b == 0x63 || b == 0x64 || b >= 0x69 && b <= 0x74:
+	case b == 0x63 || b == 0x64 || b >= 0x68 && b <= 0x75:
 		return RefType{}, disabledInstruction("reference-types", r.off()-1)
 	default:
 		return RefType{}, &DecodeError{Code: ErrInvalidType, Offset: r.off() - 1}

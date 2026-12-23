@@ -515,6 +515,17 @@ func (v *moduleValidator) validateCompTypeInRecGroup(ct CompType, recGroup int) 
 			return v.err(ErrUnsupportedFeature, "gc is disabled in this build")
 		}
 		return v.validateFieldTypeInRecGroup(ct.Array, recGroup)
+	case CompCont:
+		if buildfeatures.StackSwitching == 0 || !v.features.StackSwitching {
+			return v.err(ErrUnsupportedFeature, "stack-switching is disabled")
+		}
+		if !v.validTypeIdxInRecGroup(TypeIdx{Index: ct.ContFunc}, recGroup) {
+			return v.err(ErrUnknownType, "continuation function type")
+		}
+		if ft := v.funcTypeFromTypeIdx(TypeIdx{Index: ct.ContFunc}); ft == nil {
+			return v.err(ErrTypeMismatch, "continuation target must be a function type")
+		}
+		return nil
 	default:
 		return v.err(ErrUnknownType, "component type")
 	}

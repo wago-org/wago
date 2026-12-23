@@ -110,6 +110,55 @@ func classifyExprOpAfterOpcodeWithWidths(r *reader, op byte, imm *InstructionImm
 		}
 		imm.Kind = InstrTryTable
 		return directTryTable, nil
+	case 0xe0:
+		idx, err := r.u32()
+		imm.Kind, imm.Index = InstrContNew, idx
+		return directInstr, err
+	case 0xe1:
+		a, err := r.u32()
+		if err != nil {
+			return directInstr, err
+		}
+		b, err := r.u32()
+		imm.Kind, imm.Index, imm.Index2 = InstrContBind, a, b
+		return directInstr, err
+	case 0xe2:
+		idx, err := r.u32()
+		imm.Kind, imm.Index = InstrSuspend, idx
+		return directInstr, err
+	case 0xe3:
+		ct, err := r.u32()
+		if err != nil {
+			return directInstr, err
+		}
+		imm.Kind, imm.Index = InstrResume, ct
+		return directInstr, skipOnClausesBytes(r)
+	case 0xe4:
+		ct, err := r.u32()
+		if err != nil {
+			return directInstr, err
+		}
+		tag, err := r.u32()
+		if err != nil {
+			return directInstr, err
+		}
+		imm.Kind, imm.Index, imm.Index2 = InstrResumeThrow, ct, tag
+		return directInstr, skipOnClausesBytes(r)
+	case 0xe5:
+		ct, err := r.u32()
+		if err != nil {
+			return directInstr, err
+		}
+		imm.Kind, imm.Index = InstrResumeThrowRef, ct
+		return directInstr, skipOnClausesBytes(r)
+	case 0xe6:
+		ct, err := r.u32()
+		if err != nil {
+			return directInstr, err
+		}
+		tag, err := r.u32()
+		imm.Kind, imm.Index, imm.Index2 = InstrSwitch, ct, tag
+		return directInstr, err
 	case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e:
 		imm.Kind, imm.TouchesMemory = memOpcodeKind[op], true
 		return directInstr, classifyMemArgBytes(r, imm, widths)

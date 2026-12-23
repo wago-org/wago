@@ -591,6 +591,69 @@ func (v *funcValidator) decodeDirectOp(r *reader, widths memargWidths, multiMemo
 		}
 		*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrRefAsNonNull}}
 		return nil
+	case 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6:
+		if buildfeatures.StackSwitching == 0 {
+			*out = directOp{}
+			return disabledInstruction("stack-switching", r.off()-1)
+		}
+		switch op {
+		case 0xe0:
+			idx, err := r.u32()
+			*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrContNew, Index: idx}}
+			return err
+		case 0xe1:
+			a, err := r.u32()
+			if err != nil {
+				return err
+			}
+			b, err := r.u32()
+			*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrContBind, Index: a, Index2: b}}
+			return err
+		case 0xe2:
+			idx, err := r.u32()
+			*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrSuspend, Index: idx}}
+			return err
+		case 0xe3:
+			ct, err := r.u32()
+			if err != nil {
+				return err
+			}
+			clauses, err := decodeOnClausesAsCatches(r)
+			v.opExt = instrExt{Catches: clauses}
+			*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrResume, Index: ct, ext: &v.opExt}}
+			return err
+		case 0xe4:
+			ct, err := r.u32()
+			if err != nil {
+				return err
+			}
+			tag, err := r.u32()
+			if err != nil {
+				return err
+			}
+			clauses, err := decodeOnClausesAsCatches(r)
+			v.opExt = instrExt{Catches: clauses}
+			*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrResumeThrow, Index: ct, Index2: tag, ext: &v.opExt}}
+			return err
+		case 0xe5:
+			ct, err := r.u32()
+			if err != nil {
+				return err
+			}
+			clauses, err := decodeOnClausesAsCatches(r)
+			v.opExt = instrExt{Catches: clauses}
+			*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrResumeThrowRef, Index: ct, ext: &v.opExt}}
+			return err
+		case 0xe6:
+			ct, err := r.u32()
+			if err != nil {
+				return err
+			}
+			tag, err := r.u32()
+			*out = directOp{kind: directInstr, instr: Instruction{Kind: InstrSwitch, Index: ct, Index2: tag}}
+			return err
+		}
+		return nil
 	case 0xfb:
 		if buildfeatures.GC == 0 {
 			return disabledInstruction("gc", r.off()-1)

@@ -509,7 +509,7 @@ func TestDecodeNumericAndAbstractHeapTypes(t *testing.T) {
 			t.Fatalf("decodeNumType(%x) accepted malformed input", data)
 		}
 	}
-	for _, data := range [][]byte{nil, {0x68}} {
+	for _, data := range [][]byte{nil, {0x62}} {
 		if _, err := decodeAbsHeapType(newReader(data)); err == nil {
 			t.Fatalf("decodeAbsHeapType(%x) accepted malformed input", data)
 		}

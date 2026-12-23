@@ -2135,6 +2135,9 @@ func (c *Compiled) validateStructuralMetadata() error {
 			return err
 		}
 	}
+	if c.stackSwitching != nil {
+		return nil
+	}
 	if len(c.Entry) != len(c.Funcs) {
 		return fmt.Errorf("compiled metadata invalid: Entry length %d != Funcs length %d", len(c.Entry), len(c.Funcs))
 	}
@@ -3091,6 +3094,9 @@ func Load(b []byte) (*Compiled, error) { return Compile(nil, b) }
 // use InvokeFromHost with the HostModule value it received. Direct invocation
 // fails with ErrPermissionDenied while callback-scoped guest storage is borrowed.
 func (in *Instance) Invoke(export string, args ...uint64) ([]uint64, error) {
+	if in != nil && in.stackSwitching != nil {
+		return in.stackSwitching.invoke(context.Background(), export, args)
+	}
 	if codeProfileEnabled && in.boundaryProfile() != nil {
 		return in.invokeEntry(export, args, invocationContextSet{})
 	}
@@ -3528,6 +3534,14 @@ func invocationContextSetFor(ctx context.Context) (contexts invocationContextSet
 // This is the raw-uint64 sibling of Call, for callers that invoke by slot
 // values rather than typed Values (e.g. AssemblyScript rule dispatch).
 func (in *Instance) InvokeContext(ctx context.Context, export string, args ...uint64) ([]uint64, error) {
+	if in != nil && in.stackSwitching != nil {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		return in.stackSwitching.invoke(ctx, export, args)
+	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err

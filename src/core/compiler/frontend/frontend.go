@@ -79,12 +79,13 @@ type Features struct {
 	SIMD                    bool // supported 0xfd v128 SIMD and relaxed-SIMD instructions
 	ExtendedConst           bool // i32/i64 add/sub/mul in constant expressions
 	ExtendedConstGlobals    bool // prior immutable global.get in constant expressions
+	StackSwitching          bool // typed continuations (cont.new, cont.bind, suspend, resume, switch)
 }
 
 // AllFeatures is the full optional set wago's backend lowers today; it is the
 // default applied by RejectUnsupported.
 func AllFeatures() Features {
-	return Features{WideArithmetic: true, CompactImports: true, SignExtension: true, BulkMemory: true, SaturatingTrunc: true, ReferenceTypes: true, Threads: true, SIMD: true, ExtendedConst: true, ExtendedConstGlobals: true}
+	return Features{WideArithmetic: true, CompactImports: true, StackSwitching: true, SignExtension: true, BulkMemory: true, SaturatingTrunc: true, ReferenceTypes: true, Threads: true, SIMD: true, ExtendedConst: true, ExtendedConstGlobals: true}
 }
 
 // RejectUnsupported rejects modules that require features not explicitly wired
