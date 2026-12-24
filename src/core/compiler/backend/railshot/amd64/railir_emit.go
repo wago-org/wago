@@ -883,8 +883,15 @@ func (e *irEmitter) computeUsesAndFusions() {
 		if (cn.sub&^irMemFlagMask) != wantSub || (fl != 0 && !isCB) {
 			return false
 		}
-		if isCB && (cn.arg2 == railIRNoVal || int(cn.arg2) >= n || e.ir.nodes[cn.arg2].physReg == regNone) {
-			return false
+		if isCB {
+			if cn.arg2 == railIRNoVal || int(cn.arg2) >= n {
+				return false
+			}
+			br := e.ir.nodes[cn.arg2].physReg
+			useNd := &e.ir.nodes[b.nodes[useIdx]]
+			if br == regNone || br == RAX || br == RDX || (!useNd.typ.isFloat() && br == useNd.physReg) {
+				return false
+			}
 		}
 		minK := useIdx - 24
 		if minK < 0 {

@@ -2695,9 +2695,9 @@ func (f *irFunc) foldDivRemPairs() bool {
 		if nd.dead || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal {
 			return pairKey{}, false, false, false
 		}
-		cNd := &f.nodes[nd.arg1]
 		switch nd.op {
 		case irI32DivS, irI32RemS:
+			cNd := &f.nodes[nd.arg1]
 			if cNd.op != irConstI32 {
 				return pairKey{}, false, false, false
 			}
@@ -2707,6 +2707,7 @@ func (f *irFunc) foldDivRemPairs() bool {
 			}
 			return pairKey{0, nd.arg0, uint64(uint32(sc))}, nd.op == irI32RemS, false, true
 		case irI32DivU, irI32RemU:
+			cNd := &f.nodes[nd.arg1]
 			if cNd.op != irConstI32 {
 				return pairKey{}, false, false, false
 			}
@@ -2716,6 +2717,7 @@ func (f *irFunc) foldDivRemPairs() bool {
 			}
 			return pairKey{1, nd.arg0, uint64(uc)}, nd.op == irI32RemU, false, true
 		case irI64DivS, irI64RemS:
+			cNd := &f.nodes[nd.arg1]
 			if cNd.op != irConstI64 {
 				return pairKey{}, false, false, false
 			}
@@ -2725,6 +2727,7 @@ func (f *irFunc) foldDivRemPairs() bool {
 			}
 			return pairKey{2, nd.arg0, uint64(sc)}, nd.op == irI64RemS, true, true
 		case irI64DivU, irI64RemU:
+			cNd := &f.nodes[nd.arg1]
 			if cNd.op != irConstI64 {
 				return pairKey{}, false, false, false
 			}
