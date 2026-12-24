@@ -40,6 +40,8 @@ const (
 	mapRemSPow2
 	mapDivSConst
 	mapRemSConst
+	mapDivUConst
+	mapRemUConst
 	mapEq
 	mapNe
 	mapLtS
@@ -215,6 +217,12 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		}
 		if nd.op == irI32DivS || nd.op == irI32RemS {
 			if nd.arg1 == railIRNoVal || f.nodes[nd.arg1].op != irConstI32 || int32(f.nodes[nd.arg1].imm64) < 2 {
+				return plan, false
+			}
+			continue
+		}
+		if nd.op == irI32DivU || nd.op == irI32RemU {
+			if nd.arg1 == railIRNoVal || f.nodes[nd.arg1].op != irConstI32 || uint32(f.nodes[nd.arg1].imm64) < 2 {
 				return plan, false
 			}
 			continue
@@ -492,6 +500,47 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 				nDry++
 				cIdx := int8(-1)
 				if nd.op == irI32RemS {
+					cIdx = checkVal(nd.arg1, depth+1)
+					if cIdx < 0 {
+						return -1
+					}
+				}
+				id := int8(nDry)
+				dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: mIdx, arg2: cIdx}
+				nDry++
+				return id
+			case irI32DivU, irI32RemU:
+				if nd.arg1 == railIRNoVal || f.nodes[nd.arg1].op != irConstI32 {
+					return -1
+				}
+				c := uint32(f.nodes[nd.arg1].imm64)
+				if c < 2 {
+					return -1
+				}
+				a0 := checkVal(nd.arg0, depth+1)
+				if a0 < 0 || nDry+2 >= len(dry) {
+					return -1
+				}
+				if c&(c-1) == 0 {
+					cIdx := int8(-1)
+					if nd.op == irI32RemU {
+						cIdx = int8(nDry)
+						dry[nDry] = dryNode{nid: railIRNoVal, hoist: true, arg0: -1, arg1: -1, arg2: -1}
+						nDry++
+					}
+					id := int8(nDry)
+					dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: cIdx, arg2: -1}
+					nDry++
+					return id
+				}
+				if needScratch < 2 {
+					needScratch = 2
+				}
+				mIdx := int8(nDry)
+				dry[nDry] = dryNode{nid: railIRNoVal, hoist: true, arg0: -1, arg1: -1, arg2: -1}
+				nDry++
+				cIdx := int8(-1)
+				if nd.op == irI32RemU {
 					cIdx = checkVal(nd.arg1, depth+1)
 					if cIdx < 0 {
 						return -1
@@ -1050,6 +1099,99 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				k := mapDivSConst
 				if nd.op == irI32RemS {
 					k = mapRemSConst
+					cIdx = buildAsInt(nd.arg1)
+					if !dagOK {
+						return -1
+					}
+				}
+				if nNodes >= len(nodes) {
+					dagOK = false
+					return -1
+				}
+				shFlag := byte(shift)
+				if addN {
+					shFlag |= 0x80
+				}
+				idx := nNodes
+				nodes[idx] = mapNode{kind: k, nid: nid, arg0: a0, arg1: mIdx, arg2: cIdx, shiftImm: shFlag}
+				nNodes++
+				return int8(idx)
+			case irI32DivU, irI32RemU:
+				if nd.arg1 == railIRNoVal || e.ir.nodes[nd.arg1].op != irConstI32 {
+					dagOK = false
+					return -1
+				}
+				c := uint32(e.ir.nodes[nd.arg1].imm64)
+				if c < 2 {
+					dagOK = false
+					return -1
+				}
+				a0 := buildAsInt(nd.arg0)
+				if !dagOK {
+					return -1
+				}
+				if c&(c-1) == 0 {
+					if nd.op == irI32DivU {
+						if nNodes >= len(nodes) {
+							dagOK = false
+							return -1
+						}
+						idx := nNodes
+						nodes[idx] = mapNode{kind: mapShrUImm, nid: nid, arg0: a0, arg1: -1, arg2: -1, shiftImm: byte(bits.TrailingZeros32(c))}
+						nNodes++
+						return int8(idx)
+					}
+					mU64 := uint64(c - 1)
+					mIdx := int8(-1)
+					for i := 0; i < nNodes; i++ {
+						if nodes[i].kind == mapConst && uint32(nodes[i].imm64) == c-1 {
+							mIdx = int8(i)
+							break
+						}
+					}
+					if mIdx < 0 {
+						if nNodes >= len(nodes) {
+							dagOK = false
+							return -1
+						}
+						mIdx = int8(nNodes)
+						nodes[nNodes] = mapNode{kind: mapConst, nid: railIRNoVal, arg0: -1, arg1: -1, arg2: -1, imm64: mU64}
+						nNodes++
+					}
+					if nNodes >= len(nodes) {
+						dagOK = false
+						return -1
+					}
+					idx := nNodes
+					nodes[idx] = mapNode{kind: mapAnd, nid: nid, arg0: a0, arg1: mIdx, arg2: -1}
+					nNodes++
+					return int8(idx)
+				}
+				if needScratch < 2 {
+					needScratch = 2
+				}
+				magic, shift, addN := railcore.MagicU(uint64(c), 32)
+				mIdx := int8(-1)
+				mU64 := uint64(uint32(magic))
+				for i := 0; i < nNodes; i++ {
+					if nodes[i].kind == mapConst && uint32(nodes[i].imm64) == uint32(magic) {
+						mIdx = int8(i)
+						break
+					}
+				}
+				if mIdx < 0 {
+					if nNodes >= len(nodes) {
+						dagOK = false
+						return -1
+					}
+					mIdx = int8(nNodes)
+					nodes[nNodes] = mapNode{kind: mapConst, nid: railIRNoVal, arg0: -1, arg1: -1, arg2: -1, imm64: mU64}
+					nNodes++
+				}
+				cIdx := int8(-1)
+				k := mapDivUConst
+				if nd.op == irI32RemU {
+					k = mapRemUConst
 					cIdx = buildAsInt(nd.arg1)
 					if !dagOK {
 						return -1
@@ -1887,6 +2029,35 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				a.YPaddd(vd, scratch0, scratch1)
 			} else {
 				a.YPaddd(scratch0, scratch0, scratch1)
+				a.YPmulld(scratch1, scratch0, nodeVReg[n.arg2])
+				a.YPsubd(vd, r0, scratch1)
+			}
+		case mapDivUConst, mapRemUConst:
+			r0, rMag := nodeVReg[n.arg0], nodeVReg[n.arg1]
+			sh := n.shiftImm & 0x7F
+			addN := (n.shiftImm & 0x80) != 0
+			a.YPmuludq(scratch0, r0, rMag)
+			a.YPsrlqImm(scratch0, scratch0, 32)
+			a.YPsrlqImm(scratch1, r0, 32)
+			a.YPmuludq(scratch1, scratch1, rMag)
+			a.YPsrlqImm(scratch1, scratch1, 32)
+			a.YPsllqImm(scratch1, scratch1, 32)
+			a.YPor(scratch0, scratch0, scratch1)
+			if addN {
+				a.YPsubd(scratch1, r0, scratch0)
+				a.YPsrldImm(scratch1, scratch1, 1)
+				a.YPaddd(scratch0, scratch0, scratch1)
+			}
+			if n.kind == mapDivUConst {
+				if sh > 0 {
+					a.YPsrldImm(vd, scratch0, sh)
+				} else {
+					a.YMovdqu(vd, scratch0)
+				}
+			} else {
+				if sh > 0 {
+					a.YPsrldImm(scratch0, scratch0, sh)
+				}
 				a.YPmulld(scratch1, scratch0, nodeVReg[n.arg2])
 				a.YPsubd(vd, r0, scratch1)
 			}

@@ -1284,7 +1284,7 @@ func (f *irFunc) foldDominatedBranches() bool {
 	return true
 }
 
-func (f *irFunc) runLICM(guardMode bool, idomValid bool) {
+func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCalleeClobber) {
 	var rpoIdx, idom []int
 	if idomValid {
 		rpoIdx = f.raRPOIdx
@@ -1812,8 +1812,8 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool) {
 			}
 		}
 		if f.blocks[preID].term == irTermJump {
-			if !loopHasCall && (loopWrittenGlobals != 0 || loopWritesHighGlobal) {
-				var natBuf [32]uint16
+			if loopWrittenGlobals != 0 || loopWritesHighGlobal {
+				var natBuf [96]uint16
 				natBlks := natBuf[:0]
 				for ri := hdrRPO; ri <= endRPO; ri++ {
 					bid := f.rpo[ri]
@@ -1821,8 +1821,8 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool) {
 						natBlks = append(natBlks, bid)
 					}
 				}
-				if len(natBlks) > 0 && len(natBlks) <= 32 {
-					f.promoteLoopGlobals(hdrID, preID, hdrRPO, natBlks, rpoIdx, dominates)
+				if len(natBlks) > 0 && len(natBlks) <= 96 {
+					f.promoteLoopGlobals(hdrID, preID, hdrRPO, natBlks, rpoIdx, dominates, calleeClobbers)
 				}
 			}
 			if !loopHasCall && !loopHasUnknownStore && loopStoreCount > 0 {
@@ -7324,13 +7324,14 @@ func (f *irFunc) promoteLoopGlobals(
 	natBlks []uint16,
 	rpoIdx []int,
 	dominates func(a, b uint16) bool,
+	calleeClobbers []irCalleeClobber,
 ) {
 	hdr := &f.blocks[hdrID]
 	pre := &f.blocks[preID]
-	if len(natBlks) == 0 || len(natBlks) > 32 || len(f.nodes) >= railIRMaxNodes-64 || len(f.phis) >= 65500 {
+	if len(natBlks) == 0 || len(natBlks) > 96 || len(f.nodes) >= railIRMaxNodes-64 || len(f.phis) >= 65500 {
 		return
 	}
-	var bodyBuf [32]uint16
+	var bodyBuf [96]uint16
 	bodyRPO := append(bodyBuf[:0], natBlks...)
 	slices.SortFunc(bodyRPO, func(a, b uint16) int {
 		return cmp.Compare(rpoIdx[a], rpoIdx[b])
@@ -7388,16 +7389,16 @@ func (f *irFunc) promoteLoopGlobals(
 		typ  machineType
 	}
 	var stats []gStat
+	totalCalls := 0
 	for _, bid := range bodyRPO {
 		for _, nid := range f.blocks[bid].nodes {
 			nd := &f.nodes[nid]
 			if nd.dead {
 				continue
 			}
-			// Calls inside the loop body may observe or mutate module globals,
-			// invalidating SSA loop-Phi promotion across iterations.
 			if nd.op == irCall || nd.op == irCallIndirect {
-				return
+				totalCalls++
+				continue
 			}
 			if nd.op != irGlobalGet && nd.op != irGlobalSet {
 				continue
@@ -7425,7 +7426,7 @@ func (f *irFunc) promoteLoopGlobals(
 			}
 		}
 	}
-	if len(stats) == 0 {
+	if len(stats) == 0 || totalCalls > 16 {
 		return
 	}
 	slices.SortFunc(stats, func(a, b gStat) int {
@@ -7434,6 +7435,19 @@ func (f *irFunc) promoteLoopGlobals(
 		}
 		return cmp.Compare(a.g, b.g)
 	})
+
+	callMayWriteGlobal := func(nd *irNode, g uint32) bool {
+		if nd.op == irCall {
+			tgt := int(nd.imm32)
+			if tgt >= 0 && tgt < len(calleeClobbers) && calleeClobbers[tgt].globalsValid {
+				if g < 64 {
+					return (calleeClobbers[tgt].writtenGlobals & (1 << g)) != 0
+				}
+				return calleeClobbers[tgt].writesHighGlobal
+			}
+		}
+		return true
+	}
 
 	type gRemapPair struct{ old, new uint16 }
 	var remap []gRemapPair
@@ -7447,9 +7461,22 @@ func (f *irFunc) promoteLoopGlobals(
 	}
 
 	gpPromoted, fpPromoted := 0, 0
-	var blkOut [32]uint16
+	var blkOut [96]uint16
 	for _, st := range stats {
 		if st.gets == 0 || st.sets == 0 {
+			continue
+		}
+		// Skip promoting a global if the loop header itself unconditionally calls a
+		// function that may overwrite it on every iteration.
+		hdrClobbersG := false
+		for _, nid := range hdr.nodes {
+			nd := &f.nodes[nid]
+			if !nd.dead && (nd.op == irCall || nd.op == irCallIndirect) && callMayWriteGlobal(nd, st.g) {
+				hdrClobbersG = true
+				break
+			}
+		}
+		if hdrClobbersG {
 			continue
 		}
 		if st.typ.isFloat() {
@@ -7461,7 +7488,7 @@ func (f *irFunc) promoteLoopGlobals(
 				continue
 			}
 		}
-		if len(f.nodes)+len(bodyRPO)+4 >= railIRMaxNodes || len(f.phis)+len(bodyRPO)+2 >= 65530 {
+		if len(f.nodes)+len(bodyRPO)+totalCalls+4 >= railIRMaxNodes || len(f.phis)+len(bodyRPO)+2 >= 65530 {
 			break
 		}
 		g := st.g
@@ -7533,9 +7560,28 @@ func (f *irFunc) promoteLoopGlobals(
 					curVal = mPhiID
 				}
 			}
-			for _, nid := range b.nodes {
+			for ni := 0; ni < len(b.nodes); ni++ {
+				nid := b.nodes[ni]
 				nd := &f.nodes[nid]
-				if nd.dead || nd.imm32 != g {
+				if nd.dead {
+					continue
+				}
+				if nd.op == irCall || nd.op == irCallIndirect {
+					if callMayWriteGlobal(nd, g) {
+						reID := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irGlobalGet, typ: st.typ, imm32: g, block: bid,
+							physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						b.nodes = append(b.nodes, 0)
+						copy(b.nodes[ni+2:], b.nodes[ni+1:])
+						b.nodes[ni+1] = reID
+						curVal = reID
+						ni++
+					}
+					continue
+				}
+				if nd.imm32 != g {
 					continue
 				}
 				if nd.op == irGlobalGet {

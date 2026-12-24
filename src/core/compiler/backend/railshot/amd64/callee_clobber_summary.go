@@ -248,13 +248,16 @@ func recordAMD64ClobberSummaryInto(i int, rl []callReloc, h funcHints, hasImport
 		return
 	}
 	if !railIRClobber.valid {
-		// Preserve any pre-computed static summary (e.g. pure int leaf) if present.
-		if readFrom[i].valid && len(rl) == 0 {
+		// Preserve any pre-computed static summary (e.g. pure int leaf or writtenGlobals) if present.
+		if (readFrom[i].valid || readFrom[i].globalsValid) && len(rl) == 0 {
 			writeTo[i] = readFrom[i]
 		}
 		return
 	}
 	cgp, cfp := railIRClobber.gp, railIRClobber.fp
+	wg := readFrom[i].writtenGlobals
+	wh := readFrom[i].writesHighGlobal
+	gValid := readFrom[i].globalsValid
 	for _, r := range rl {
 		if r.gcStub != 0 || !r.internal {
 			return
@@ -265,10 +268,25 @@ func recordAMD64ClobberSummaryInto(i int, rl []callReloc, h funcHints, hasImport
 		}
 		cgp |= readFrom[tgt].gp
 		cfp |= readFrom[tgt].fp
+		if gValid && readFrom[tgt].globalsValid {
+			wg |= readFrom[tgt].writtenGlobals
+			if readFrom[tgt].writesHighGlobal {
+				wh = true
+			}
+		} else {
+			gValid = false
+		}
 	}
 	if calleeSavedGP != 0 {
 		cgp &^= calleeSavedGP
 		cfp &^= calleeSavedFP
 	}
-	writeTo[i] = irCalleeClobber{gp: cgp, fp: cfp, valid: true}
+	writeTo[i] = irCalleeClobber{
+		gp:               cgp,
+		fp:               cfp,
+		writtenGlobals:   wg,
+		valid:            true,
+		globalsValid:     gValid,
+		writesHighGlobal: wh,
+	}
 }

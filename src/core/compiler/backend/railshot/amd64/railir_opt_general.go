@@ -1693,6 +1693,31 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		} else if st := getPosStep(in0.val); st > 0 {
 			initVal, nextVal, backPred, step = in1.val, in0.val, in0.pred, st
 		} else {
+			// Also recognize shrinking non-negative loop Phis:
+			// phi(nonNegInit, div_s(phi, +c) | rem_s(phi, +c) | shr_s(phi, any) | shr_u(phi, any) | and(phi, any))
+			// preserves [0, ub[init]] across all iterations!
+			isNonNegShrink := func(v uint16) bool {
+				if v == railIRNoVal || int(v) >= nNodes {
+					return false
+				}
+				sn := &f.nodes[v]
+				if sn.dead || sn.arg0 != phiID {
+					return false
+				}
+				switch sn.op {
+				case irI32DivS, irI32RemS:
+					return sn.arg1 != railIRNoVal && f.nodes[sn.arg1].op == irConstI32 && int32(f.nodes[sn.arg1].imm64) > 0
+				case irI32ShrS, irI32ShrU, irI32And:
+					return true
+				}
+				return false
+			}
+			if isNonNegShrink(in1.val) && in0.val != railIRNoVal && int(in0.val) < nNodes && ub[in0.val] >= 0 {
+				return ub[in0.val], true
+			}
+			if isNonNegShrink(in0.val) && in1.val != railIRNoVal && int(in1.val) < nNodes && ub[in1.val] >= 0 {
+				return ub[in1.val], true
+			}
 			return -1, false
 		}
 		if initVal == railIRNoVal || int(initVal) >= nNodes || ub[initVal] < 0 {
@@ -1977,22 +2002,64 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		}
 	}
 
+	// Fold boolean select(a, 0, b) -> and(a, b) and select(1, a, b) -> or(a, b)
+	// when a and b are 0/1 booleans (ub <= 1). Eliminates TEST+CMOV and exposes
+	// conjunctions to branch-refined non-negativity below!
+	foldedBoolSel := false
+	for _, bid := range f.rpo {
+		for _, nid := range f.blocks[bid].nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op != irSelect || nd.typ != mtI32 {
+				continue
+			}
+			a0, a1, cond := nd.arg0, nd.arg1, nd.arg2
+			if a0 == railIRNoVal || a1 == railIRNoVal || cond == railIRNoVal {
+				continue
+			}
+			if ub[cond] >= 0 && ub[cond] <= 1 {
+				if f.nodes[a1].op == irConstI32 && f.nodes[a1].imm64 == 0 && ub[a0] >= 0 && ub[a0] <= 1 {
+					nd.op = irI32And
+					nd.arg0 = a0
+					nd.arg1 = cond
+					nd.arg2 = railIRNoVal
+					foldedBoolSel = true
+				} else if f.nodes[a0].op == irConstI32 && f.nodes[a0].imm64 == 1 && ub[a1] >= 0 && ub[a1] <= 1 {
+					nd.op = irI32Or
+					nd.arg0 = a1
+					nd.arg1 = cond
+					nd.arg2 = railIRNoVal
+					foldedBoolSel = true
+				}
+			}
+		}
+	}
+
 	// Branch-refined non-negativity: if a single-pred block `s` is only entered
-	// when `x >=s 0` (e.g. `if (x > 0)` / `while (x > 0)`), then `x` is known
-	// non-negative in `s` and every block dominated by `s`!
+	// when `x >=s 0` (e.g. `if (x > 0)` / `while (x > 0 && y > 0)`), then `x` is
+	// known non-negative in `s` and every block dominated by `s`!
 	type blkFact struct {
 		blk uint16
 		val uint16
 	}
 	var facts [32]blkFact
 	nFacts := 0
-	extractNonNeg := func(condID uint16, takeTrue bool) uint16 {
-		if condID == railIRNoVal || int(condID) >= nNodes {
-			return railIRNoVal
+	var collectNonNeg func(blk, condID uint16, takeTrue bool, depth int)
+	collectNonNeg = func(blk, condID uint16, takeTrue bool, depth int) {
+		if depth > 4 || nFacts >= len(facts) || condID == railIRNoVal || int(condID) >= nNodes {
+			return
 		}
 		cn := &f.nodes[condID]
 		if cn.dead {
-			return railIRNoVal
+			return
+		}
+		if cn.op == irI32Eqz {
+			collectNonNeg(blk, cn.arg0, !takeTrue, depth+1)
+			return
+		}
+		if takeTrue && cn.op == irI32And {
+			collectNonNeg(blk, cn.arg0, true, depth+1)
+			collectNonNeg(blk, cn.arg1, true, depth+1)
+			return
 		}
 		op := cn.op
 		if !takeTrue {
@@ -2005,32 +2072,28 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 			x, cID = cn.arg1, cn.arg0
 			op = swapIntCmpOp(op)
 		} else {
-			return railIRNoVal
+			return
 		}
-		if x == railIRNoVal || int(x) >= nNodes || f.nodes[x].typ != mtI32 {
-			return railIRNoVal
+		if x == railIRNoVal || int(x) >= nNodes || f.nodes[x].typ != mtI32 || nonNeg[x] != 0 {
+			return
 		}
 		sc := int32(f.nodes[cID].imm64)
 		uc := uint32(f.nodes[cID].imm64)
+		ok := false
 		switch op {
 		case irI32GtS:
-			if sc >= -1 {
-				return x
-			}
+			ok = sc >= -1
 		case irI32GeS:
-			if sc >= 0 {
-				return x
-			}
+			ok = sc >= 0
 		case irI32LtU:
-			if uc <= 0x80000000 {
-				return x
-			}
+			ok = uc <= 0x80000000
 		case irI32LeU:
-			if uc <= 0x7fffffff {
-				return x
-			}
+			ok = uc <= 0x7fffffff
 		}
-		return railIRNoVal
+		if ok && nFacts < len(facts) {
+			facts[nFacts] = blkFact{blk: blk, val: x}
+			nFacts++
+		}
 	}
 	for _, pid := range f.rpo {
 		pb := &f.blocks[pid]
@@ -2038,16 +2101,10 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 			continue
 		}
 		if pb.succ0 != railIRNoBlock && len(f.blocks[pb.succ0].preds) == 1 && nFacts < len(facts) {
-			if x := extractNonNeg(pb.termCond, true); x != railIRNoVal && nonNeg[x] == 0 {
-				facts[nFacts] = blkFact{blk: pb.succ0, val: x}
-				nFacts++
-			}
+			collectNonNeg(pb.succ0, pb.termCond, true, 0)
 		}
 		if pb.succ1 != railIRNoBlock && len(f.blocks[pb.succ1].preds) == 1 && nFacts < len(facts) {
-			if x := extractNonNeg(pb.termCond, false); x != railIRNoVal && nonNeg[x] == 0 {
-				facts[nFacts] = blkFact{blk: pb.succ1, val: x}
-				nFacts++
-			}
+			collectNonNeg(pb.succ1, pb.termCond, false, 0)
 		}
 	}
 
@@ -2124,7 +2181,7 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		return false
 	}
 
-	changed := false
+	changed := foldedBoolSel
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		if len(b.nodes) == 0 {

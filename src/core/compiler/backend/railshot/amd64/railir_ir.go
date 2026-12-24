@@ -20,9 +20,12 @@ import (
 var railIREnabled = os.Getenv("WAGO_AMD64_NO_RAILIR") != "1"
 
 type irCalleeClobber struct {
-	gp    regMask
-	fp    regMask
-	valid bool
+	gp               regMask
+	fp               regMask
+	writtenGlobals   uint64
+	valid            bool
+	globalsValid     bool
+	writesHighGlobal bool
 }
 
 var errRailIRFallback = errors.New("railir: fallback to level 1")
