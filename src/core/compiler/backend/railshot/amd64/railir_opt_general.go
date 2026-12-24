@@ -2114,7 +2114,17 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		if b.term == irTermBranch && b.termCond != railIRNoVal {
 			cn := &f.nodes[b.termCond]
 			inLoop := func(succ uint16) bool {
-				return succ != railIRNoBlock && f.blocks[succ].loopDepth >= b.loopDepth
+				if succ == railIRNoBlock {
+					return false
+				}
+				sb := &f.blocks[succ]
+				if sb.loopDepth < b.loopDepth {
+					return false
+				}
+				if sb.isLoopHdr && succ != bid {
+					return false
+				}
+				return true
 			}
 			contTrue := inLoop(b.succ0) && !inLoop(b.succ1)
 			contFalse := inLoop(b.succ1) && !inLoop(b.succ0)

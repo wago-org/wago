@@ -1064,6 +1064,11 @@ func (a *Asm) AluMIIdxScaled(digit byte, base, index Reg, scale byte, disp, imm 
 // AluIdx emits `dst = dst <op> [base + index + disp]` (reg,r/m form) — folding a
 // bounds-checked memory operand into an ALU op. rmOpcode is the reg,r/m opcode.
 func (a *Asm) AluIdx(rmOpcode byte, dst, base, index Reg, disp int32, w bool) {
+	a.AluIdxScaled(rmOpcode, dst, base, index, 0, disp, w)
+}
+
+// AluIdxScaled emits `dst <op>= [base + index*(1<<scale) + disp]`.
+func (a *Asm) AluIdxScaled(rmOpcode byte, dst, base, index Reg, scale byte, disp int32, w bool) {
 	if regallocCheckEnabled {
 		a.regallocGPMem(rmOpcode, dst, w || dst >= 8 || base >= 8 || index >= 8)
 	}
@@ -1072,11 +1077,16 @@ func (a *Asm) AluIdx(rmOpcode byte, dst, base, index Reg, disp int32, w bool) {
 		a.emit(a.rex(w, dst >= 8, index >= 8, base >= 8))
 	}
 	a.emit(rmOpcode)
-	a.sibAddr(dst, base, index, disp)
+	a.sibAddrScaled(dst, base, index, scale, disp)
 }
 
 // ImulIdx emits `dst = dst * [base + index + disp]`.
 func (a *Asm) ImulIdx(dst, base, index Reg, disp int32, w bool) {
+	a.ImulIdxScaled(dst, base, index, 0, disp, w)
+}
+
+// ImulIdxScaled emits `dst = dst * [base + index*(1<<scale) + disp]`.
+func (a *Asm) ImulIdxScaled(dst, base, index Reg, scale byte, disp int32, w bool) {
 	if regallocCheckEnabled {
 		a.regallocGPWrite(regallocGPRegMask(dst))
 	}
@@ -1085,7 +1095,7 @@ func (a *Asm) ImulIdx(dst, base, index Reg, disp int32, w bool) {
 		a.emit(a.rex(w, dst >= 8, index >= 8, base >= 8))
 	}
 	a.emit(0x0F, 0xAF)
-	a.sibAddr(dst, base, index, disp)
+	a.sibAddrScaled(dst, base, index, scale, disp)
 }
 
 // digit selects add/or/and/sub/xor/cmp.

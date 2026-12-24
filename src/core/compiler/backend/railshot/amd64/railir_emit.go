@@ -875,7 +875,15 @@ func (e *irEmitter) computeUsesAndFusions() {
 			return false
 		}
 		cn := &e.ir.nodes[cand]
-		if cn.dead || cn.block != bid || cn.op != irLoad || cn.sub != wantSub || cn.imm32 > 0x7FFF_FFFF || e.ir.nodes[cn.arg0].op.isConst() {
+		if cn.dead || cn.block != bid || cn.op != irLoad || cn.imm32 > 0x7FFF_FFFF || e.ir.nodes[cn.arg0].op.isConst() {
+			return false
+		}
+		fl := cn.sub & irMemFlagMask
+		isCB := (fl &^ irMemScaleMask) == irMemConstBaseFlag
+		if (cn.sub&^irMemFlagMask) != wantSub || (fl != 0 && !isCB) {
+			return false
+		}
+		if isCB && (cn.arg2 == railIRNoVal || int(cn.arg2) >= n || e.ir.nodes[cn.arg2].physReg == regNone) {
 			return false
 		}
 		minK := useIdx - 24
@@ -892,7 +900,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 			if mn.dead || mn.remat || mn.op == irParam || mn.op == irPhi || mn.op == irNop || e.fused[knid] {
 				continue
 			}
-			if !canSinkLoadPast(mn) || clobbersArg(mn, cn.arg0) {
+			if !canSinkLoadPast(mn) || clobbersArg(mn, cn.arg0) || (isCB && clobbersArg(mn, cn.arg2)) {
 				return false
 			}
 		}
@@ -1361,7 +1369,13 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		fNd := &e.ir.nodes[arg1]
 		r0 := e.loadGP(arg0, RAX)
 		rAddr := e.loadGP(fNd.arg0, RDX)
-		a.AluIdx(0x3B, r0, RBX, rAddr, int32(fNd.imm32), w)
+		if fNd.sub&irMemConstBaseFlag != 0 {
+			rBase := e.ir.nodes[fNd.arg2].physReg
+			scale := (fNd.sub & irMemScaleMask) >> irMemScaleShift
+			a.AluIdxScaled(0x3B, r0, rBase, rAddr, scale, int32(fNd.imm32), w)
+		} else {
+			a.AluIdx(0x3B, r0, RBX, rAddr, int32(fNd.imm32), w)
+		}
 		e.zfVal, e.zfSignValid = railIRNoVal, false
 	} else {
 		aNd := &e.ir.nodes[arg0]
@@ -1564,7 +1578,13 @@ func (e *irEmitter) emitNode(nid uint16) {
 						a.MovRegReg32(d, rOther)
 					}
 				}
-				a.AluIdx(0x03, d, RBX, rAddr, int32(fNd.imm32), w)
+				if fNd.sub&irMemConstBaseFlag != 0 {
+					rBase := e.ir.nodes[fNd.arg2].physReg
+					scale := (fNd.sub & irMemScaleMask) >> irMemScaleShift
+					a.AluIdxScaled(0x03, d, rBase, rAddr, scale, int32(fNd.imm32), w)
+				} else {
+					a.AluIdx(0x03, d, RBX, rAddr, int32(fNd.imm32), w)
+				}
 				e.commitGP(nd, d)
 				return
 			}
@@ -1687,7 +1707,13 @@ func (e *irEmitter) emitNode(nid uint16) {
 					a.MovRegReg32(d, rOther)
 				}
 			}
-			a.AluIdx(0x2B, d, RBX, rAddr, int32(fNd.imm32), w)
+			if fNd.sub&irMemConstBaseFlag != 0 {
+				rBase := e.ir.nodes[fNd.arg2].physReg
+				scale := (fNd.sub & irMemScaleMask) >> irMemScaleShift
+				a.AluIdxScaled(0x2B, d, rBase, rAddr, scale, int32(fNd.imm32), w)
+			} else {
+				a.AluIdx(0x2B, d, RBX, rAddr, int32(fNd.imm32), w)
+			}
 			e.commitGP(nd, d)
 			return
 		}
@@ -1864,7 +1890,13 @@ func (e *irEmitter) emitNode(nid uint16) {
 					a.MovRegReg32(d, rOther)
 				}
 			}
-			a.ImulIdx(d, RBX, rAddr, int32(fNd.imm32), w)
+			if fNd.sub&irMemConstBaseFlag != 0 {
+				rBase := e.ir.nodes[fNd.arg2].physReg
+				scale := (fNd.sub & irMemScaleMask) >> irMemScaleShift
+				a.ImulIdxScaled(d, rBase, rAddr, scale, int32(fNd.imm32), w)
+			} else {
+				a.ImulIdx(d, RBX, rAddr, int32(fNd.imm32), w)
+			}
 			e.commitGP(nd, d)
 			return
 		}
@@ -1996,7 +2028,13 @@ func (e *irEmitter) emitNode(nid uint16) {
 					a.MovRegReg32(d, rOther)
 				}
 			}
-			a.AluIdx(rmOp, d, RBX, rAddr, int32(fNd.imm32), w)
+			if fNd.sub&irMemConstBaseFlag != 0 {
+				rBase := e.ir.nodes[fNd.arg2].physReg
+				scale := (fNd.sub & irMemScaleMask) >> irMemScaleShift
+				a.AluIdxScaled(rmOp, d, rBase, rAddr, scale, int32(fNd.imm32), w)
+			} else {
+				a.AluIdx(rmOp, d, RBX, rAddr, int32(fNd.imm32), w)
+			}
 			e.commitGP(nd, d)
 			return
 		}
@@ -2347,7 +2385,13 @@ func (e *irEmitter) emitNode(nid uint16) {
 				ln := &e.ir.nodes[loadID]
 				rOther := e.loadFP(otherID, 0)
 				rAddr := e.loadGP(ln.arg0, RAX)
-				a.VFMemIdx(sseOp, d, rOther, RBX, rAddr, int32(ln.imm32), f64)
+				if ln.sub&irMemConstBaseFlag != 0 {
+					rBase := e.ir.nodes[ln.arg2].physReg
+					scale := (ln.sub & irMemScaleMask) >> irMemScaleShift
+					a.VFMemIdxScaled(sseOp, d, rOther, rBase, rAddr, scale, int32(ln.imm32), f64)
+				} else {
+					a.VFMemIdx(sseOp, d, rOther, RBX, rAddr, int32(ln.imm32), f64)
+				}
 			} else if bNd.op.isConst() && bNd.physReg == regNone && bNd.imm64 != 0 {
 				r0 := e.loadFP(nd.arg0, 0)
 				site := a.VFMemRipPlaceholder(sseOp, d, r0, f64)
@@ -4245,6 +4289,37 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		nextBid = e.ir.rpo[ri+1]
 	}
 
+	emitJmpTo := func(target uint16) {
+		tb := &e.ir.blocks[target]
+		if tb.codeOff > 0 {
+			tgtOff := tb.codeOff
+			if tb.loopScalarOff >= 0 {
+				tgtOff = tb.loopScalarOff
+			}
+			rel := tgtOff - (a.Len() + 2)
+			if rel >= -128 && rel <= 127 {
+				a.B = append(a.B, 0xEB, byte(int8(rel)))
+				return
+			}
+		}
+		at := a.JmpPlaceholder()
+		e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: target, stubIdx: -1, selfBack: tb.loopScalarOff >= 0})
+	}
+	emitJccTo := func(cc Cond, target uint16, stub int) {
+		tb := &e.ir.blocks[target]
+		if stub < 0 && tb.codeOff > 0 {
+			tgtOff := tb.codeOff
+			if tb.loopScalarOff >= 0 {
+				tgtOff = tb.loopScalarOff
+			}
+			if a.JccRel8(cc, tgtOff) {
+				return
+			}
+		}
+		at := a.JccPlaceholder(cc)
+		e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: target, stubIdx: stub, selfBack: tb.loopScalarOff >= 0})
+	}
+
 	switch b.term {
 	case irTermReturn:
 		if b.termCond != railIRNoVal {
@@ -4276,8 +4351,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 	case irTermJump:
 		e.emitEdgeMoves(bid, b.succ0)
 		if b.succ0 != nextBid {
-			at := a.JmpPlaceholder()
-			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: -1, selfBack: e.ir.blocks[b.succ0].loopScalarOff >= 0})
+			emitJmpTo(b.succ0)
 		}
 
 	case irTermBranch:
@@ -4299,16 +4373,14 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 			if tMoves && e.ir.blocks[b.succ0].isLoopHdr {
 				skip := a.JccPlaceholder(invertCond(trueCC))
 				e.emitEdgeMoves(bid, b.succ0)
-				back := a.JmpPlaceholder()
-				e.branchPatches = append(e.branchPatches, irBranchPatch{at: back, target: b.succ0, stubIdx: -1, selfBack: e.ir.blocks[b.succ0].loopScalarOff >= 0})
+				emitJmpTo(b.succ0)
 				a.PatchRel32(skip, a.Len())
 			} else {
 				stub := -1
 				if tMoves {
 					stub = e.addColdStub(bid, b.succ0)
 				}
-				at := a.JccPlaceholder(trueCC)
-				e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: stub, selfBack: e.ir.blocks[b.succ0].loopScalarOff >= 0})
+				emitJccTo(trueCC, b.succ0, stub)
 			}
 			if fMoves {
 				e.emitEdgeMoves(bid, b.succ1)
@@ -4317,16 +4389,14 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 			if fMoves && e.ir.blocks[b.succ1].isLoopHdr {
 				skip := a.JccPlaceholder(trueCC)
 				e.emitEdgeMoves(bid, b.succ1)
-				back := a.JmpPlaceholder()
-				e.branchPatches = append(e.branchPatches, irBranchPatch{at: back, target: b.succ1, stubIdx: -1, selfBack: e.ir.blocks[b.succ1].loopScalarOff >= 0})
+				emitJmpTo(b.succ1)
 				a.PatchRel32(skip, a.Len())
 			} else {
 				stub := -1
 				if fMoves {
 					stub = e.addColdStub(bid, b.succ1)
 				}
-				at := a.JccPlaceholder(invertCond(trueCC))
-				e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ1, stubIdx: stub, selfBack: e.ir.blocks[b.succ1].loopScalarOff >= 0})
+				emitJccTo(invertCond(trueCC), b.succ1, stub)
 			}
 			if tMoves {
 				e.emitEdgeMoves(bid, b.succ0)
@@ -4336,11 +4406,9 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 			if tMoves {
 				stub = e.addColdStub(bid, b.succ0)
 			}
-			at := a.JccPlaceholder(trueCC)
-			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: stub, selfBack: e.ir.blocks[b.succ0].loopScalarOff >= 0})
+			emitJccTo(trueCC, b.succ0, stub)
 			e.emitEdgeMoves(bid, b.succ1)
-			at2 := a.JmpPlaceholder()
-			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at2, target: b.succ1, stubIdx: -1, selfBack: e.ir.blocks[b.succ1].loopScalarOff >= 0})
+			emitJmpTo(b.succ1)
 		}
 
 	case irTermBrTable:
@@ -4887,7 +4955,16 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 				tgtOff = ir.blocks[bp.target].codeOff
 			}
 		}
-		a.PatchRel32(bp.at, tgtOff)
+		if tgtOff == bp.at+4 && bp.at >= 1 && a.B[bp.at-1] == 0xE9 {
+			// Replace dead fallthrough `jmp +0` with a 5-byte NOP (saves a BTB slot).
+			a.B[bp.at-1] = 0x0F
+			a.B[bp.at] = 0x1F
+			a.B[bp.at+1] = 0x44
+			a.B[bp.at+2] = 0x00
+			a.B[bp.at+3] = 0x00
+		} else {
+			a.PatchRel32(bp.at, tgtOff)
+		}
 	}
 	for i := range e.coldStubs {
 		st := &e.coldStubs[i]

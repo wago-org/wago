@@ -266,6 +266,10 @@ func (a *Asm) vex3MemIdx(opcodeMap, pp, op byte, reg Reg, src1 Reg, hasSrc1 bool
 }
 
 func (a *Asm) vex3MemIdxL(opcodeMap, pp, op byte, reg Reg, src1 Reg, hasSrc1 bool, base, index Reg, disp int32, l byte) {
+	a.vex3MemIdxScaledL(opcodeMap, pp, op, reg, src1, hasSrc1, base, index, 0, disp, l)
+}
+
+func (a *Asm) vex3MemIdxScaledL(opcodeMap, pp, op byte, reg Reg, src1 Reg, hasSrc1 bool, base, index Reg, scale byte, disp int32, l byte) {
 	if regallocCheckEnabled {
 		a.regallocGPVEX(opcodeMap, pp, op, reg, 0, true)
 		a.regallocFPVEX(opcodeMap, pp, op, reg, src1, 0, true)
@@ -278,7 +282,7 @@ func (a *Asm) vex3MemIdxL(opcodeMap, pp, op byte, reg Reg, src1 Reg, hasSrc1 boo
 
 	a.vex3MemPrefixL(opcodeMap, pp, reg, src1, hasSrc1, base, index, true, l)
 	a.emit(op)
-	a.sibAddr(reg, base, index, disp)
+	a.sibAddrScaled(reg, base, index, scale, disp)
 }
 
 func (a *Asm) vex3MemRipPlaceholder(opcodeMap, pp, op byte, reg, src1 Reg) int {
@@ -346,6 +350,12 @@ func (a *Asm) VFNMAdd231Packed(dst, s1, s2 Reg, f64 bool) {
 // dst = src1 <op> [base+index+disp].
 func (a *Asm) VFMemIdx(op byte, dst, src1, base, index Reg, disp int32, f64 bool) {
 	a.vex3MemIdx(vexMap0F, vexPP(f64), op, dst, src1, true, base, index, disp)
+}
+
+// VFMemIdxScaled emits scalar AVX arithmetic with a scaled indexed memory operand:
+// dst = src1 <op> [base+index*(1<<scale)+disp].
+func (a *Asm) VFMemIdxScaled(op byte, dst, src1, base, index Reg, scale byte, disp int32, f64 bool) {
+	a.vex3MemIdxScaledL(vexMap0F, vexPP(f64), op, dst, src1, true, base, index, scale, disp, 0)
 }
 
 // VFMemDisp emits scalar AVX arithmetic with a folded base+disp memory operand:
