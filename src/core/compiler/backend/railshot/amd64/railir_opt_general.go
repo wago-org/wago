@@ -1006,6 +1006,33 @@ func (f *irFunc) forwardDominatedLoads() {
 		}
 		return v, 0, false
 	}
+	var sameExpr func(a, b uint16, depth int) bool
+	sameExpr = func(a, b uint16, depth int) bool {
+		if a == b {
+			return true
+		}
+		if depth <= 0 || a == railIRNoVal || b == railIRNoVal || int(a) >= len(f.nodes) || int(b) >= len(f.nodes) {
+			return false
+		}
+		na, nb := &f.nodes[a], &f.nodes[b]
+		if na.dead || nb.dead || na.op != nb.op {
+			return false
+		}
+		switch na.op {
+		case irConstI32:
+			return uint32(na.imm64) == uint32(nb.imm64)
+		case irConstI64:
+			return na.imm64 == nb.imm64
+		case irCopy:
+			return sameExpr(na.arg0, nb.arg0, depth-1)
+		case irI32Add, irI32Mul, irI32And, irI32Or, irI32Xor:
+			return (sameExpr(na.arg0, nb.arg0, depth-1) && sameExpr(na.arg1, nb.arg1, depth-1)) ||
+				(sameExpr(na.arg0, nb.arg1, depth-1) && sameExpr(na.arg1, nb.arg0, depth-1))
+		case irI32Sub, irI32Shl, irI32ShrU, irI32ShrS:
+			return sameExpr(na.arg0, nb.arg0, depth-1) && sameExpr(na.arg1, nb.arg1, depth-1)
+		}
+		return false
+	}
 	sameAddr := func(a uint16, offA uint32, b uint16, offB uint32) bool {
 		if a == b && offA == offB {
 			return true
@@ -1015,7 +1042,7 @@ func (f *irFunc) forwardDominatedLoads() {
 		if isCA && isCB {
 			return uint64(ca)+uint64(offA) == uint64(cb)+uint64(offB)
 		}
-		if !isCA && !isCB && ba == bb && ca == cb && offA == offB {
+		if !isCA && !isCB && ca == cb && offA == offB && sameExpr(ba, bb, 4) {
 			return true
 		}
 		return false
@@ -1037,7 +1064,7 @@ func (f *irFunc) forwardDominatedLoads() {
 			sB, eB := uint64(cb)+uint64(offB), uint64(cb)+uint64(offB)+uint64(szB)
 			return eA <= sB || eB <= sA
 		}
-		if !isCA && !isCB && ba == bb && offA == 0 && offB == 0 {
+		if !isCA && !isCB && offA == 0 && offB == 0 && sameExpr(ba, bb, 4) {
 			// Exact 32-bit modular disjointness: [base+ca, +szA) vs [base+cb, +szB) mod 2^32.
 			dAB := cb - ca // uint32 wrap distance from A to B
 			dBA := ca - cb // uint32 wrap distance from B to A
