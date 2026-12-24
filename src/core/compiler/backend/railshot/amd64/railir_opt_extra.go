@@ -1333,25 +1333,25 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 								k1Bits, k2Bits = uint64(k1), uint64(k2)
 							}
 							c0 := uint16(len(f.nodes))
-							f.nodes = append(f.nodes, irNode{op: constOp, typ: pnd.typ, imm64: 0, remat: true, arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal, block: headID})
+							f.nodes = append(f.nodes, irNode{op: constOp, typ: pnd.typ, imm64: 0, remat: true, arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal, block: headID, physReg: regNone, homeSlot: railIRNoSlot})
 							cK1 := uint16(len(f.nodes))
-							f.nodes = append(f.nodes, irNode{op: constOp, typ: pnd.typ, imm64: k1Bits, remat: true, arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal, block: headID})
+							f.nodes = append(f.nodes, irNode{op: constOp, typ: pnd.typ, imm64: k1Bits, remat: true, arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal, block: headID, physReg: regNone, homeSlot: railIRNoSlot})
 							cK2 := uint16(len(f.nodes))
-							f.nodes = append(f.nodes, irNode{op: constOp, typ: pnd.typ, imm64: k2Bits, remat: true, arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal, block: headID})
+							f.nodes = append(f.nodes, irNode{op: constOp, typ: pnd.typ, imm64: k2Bits, remat: true, arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal, block: headID, physReg: regNone, homeSlot: railIRNoSlot})
 							d1 := uint16(len(f.nodes))
-							f.nodes = append(f.nodes, irNode{op: irSelect, typ: pnd.typ, arg0: cK1, arg1: c0, arg2: condID, block: headID})
+							f.nodes = append(f.nodes, irNode{op: irSelect, typ: pnd.typ, arg0: cK1, arg1: c0, arg2: condID, block: headID, physReg: regNone, homeSlot: railIRNoSlot})
 							head.nodes = append(head.nodes, c0, cK1, cK2, d1)
 							f.nodes[vF].arg0 = cK2
 							f.nodes[vF].arg1 = d1
 							var xNext uint16
 							if onlyTwoPredsPreview {
 								f.phis[f.nodes[pnid].arg0].inCount = 0
-								f.nodes[pnid] = irNode{op: addOp, typ: pnd.typ, arg0: xBase, arg1: vF, arg2: railIRNoVal, block: headID}
+								f.nodes[pnid] = irNode{op: addOp, typ: pnd.typ, arg0: xBase, arg1: vF, arg2: railIRNoVal, block: headID, physReg: regNone, homeSlot: railIRNoSlot}
 								xNext = pnid
 								reorderedInPlace[pi] = true
 							} else {
 								xNext = uint16(len(f.nodes))
-								f.nodes = append(f.nodes, irNode{op: addOp, typ: pnd.typ, arg0: xBase, arg1: vF, arg2: railIRNoVal, block: headID})
+								f.nodes = append(f.nodes, irNode{op: addOp, typ: pnd.typ, arg0: xBase, arg1: vF, arg2: railIRNoVal, block: headID, physReg: regNone, homeSlot: railIRNoSlot})
 							}
 							for _, bnid := range bb.nodes {
 								bn := &f.nodes[bnid]
@@ -1380,6 +1380,7 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 							f.nodes = append(f.nodes, irNode{
 								op: irSelect, typ: pnd.typ,
 								arg0: vT, arg1: vfn.arg1, arg2: condID, block: headID,
+								physReg: regNone, homeSlot: railIRNoSlot,
 							})
 							head.nodes = append(head.nodes, midID)
 							f.nodes[vF].arg1 = midID
@@ -1462,6 +1463,7 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 					f.nodes = append(f.nodes, irNode{
 						op: irSelect, typ: pnd.typ,
 						arg0: vTrue, arg1: vFalse, arg2: condID, block: headID,
+						physReg: regNone, homeSlot: railIRNoSlot,
 					})
 					head.nodes = append(head.nodes, selID)
 					combVal = selID
@@ -1506,6 +1508,7 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 			f.nodes = append(f.nodes, irNode{
 				op: irConstI32, typ: mtI32, imm64: safeConst, remat: true,
 				arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal, block: headID,
+				physReg: regNone, homeSlot: railIRNoSlot,
 			})
 			selID := uint16(len(f.nodes))
 			arg0, arg1 := cID, bCondID
@@ -1515,6 +1518,7 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 			f.nodes = append(f.nodes, irNode{
 				op: irSelect, typ: mtI32,
 				arg0: arg0, arg1: arg1, arg2: condID, block: headID,
+				physReg: regNone, homeSlot: railIRNoSlot,
 			})
 			head.nodes = append(head.nodes, cID, selID)
 			newCond = selID
