@@ -29,7 +29,10 @@ const (
 	mapMul
 	mapDiv
 	mapNeg
+	mapAbs
 	mapSqrt
+	mapRound
+	mapFCmp
 	mapAnd
 	mapAndNot
 	mapOr
@@ -708,6 +711,73 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		edgePred[i][1] = -2
 	}
 	var checkVal func(nid uint16, depth int) int8
+	var checkFPMask func(nid uint16, depth int) int8
+	checkFPMask = func(nid uint16, depth int) int8 {
+		if depth > 24 || nid == railIRNoVal || int(nid) >= len(f.nodes) {
+			return -1
+		}
+		for i := 0; i < nDry; i++ {
+			if dry[i].nid == nid {
+				if dry[i].isMask {
+					return int8(i)
+				}
+				return -1
+			}
+		}
+		nd := &f.nodes[nid]
+		if nd.dead || nd.typ != mtI32 {
+			return -1
+		}
+		switch nd.op {
+		case irF32Eq, irF32Ne, irF32Lt, irF32Le, irF32Gt, irF32Ge:
+			if elemTyp != mtF32 {
+				return -1
+			}
+			a0 := checkVal(nd.arg0, depth+1)
+			a1 := checkVal(nd.arg1, depth+1)
+			if a0 < 0 || a1 < 0 || nDry >= len(dry) {
+				return -1
+			}
+			id := int8(nDry)
+			dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: a1, arg2: -1, isMask: true}
+			nDry++
+			return id
+		case irF64Eq, irF64Ne, irF64Lt, irF64Le, irF64Gt, irF64Ge:
+			if elemTyp != mtF64 {
+				return -1
+			}
+			a0 := checkVal(nd.arg0, depth+1)
+			a1 := checkVal(nd.arg1, depth+1)
+			if a0 < 0 || a1 < 0 || nDry >= len(dry) {
+				return -1
+			}
+			id := int8(nDry)
+			dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: a1, arg2: -1, isMask: true}
+			nDry++
+			return id
+		case irI32And, irI32Or, irI32Xor:
+			a0 := checkFPMask(nd.arg0, depth+1)
+			a1 := checkFPMask(nd.arg1, depth+1)
+			if a0 < 0 || a1 < 0 || nDry >= len(dry) {
+				return -1
+			}
+			id := int8(nDry)
+			dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: a1, arg2: -1, isMask: true}
+			nDry++
+			return id
+		case irI32Eqz:
+			a0 := checkFPMask(nd.arg0, depth+1)
+			if a0 < 0 || nDry >= len(dry) {
+				return -1
+			}
+			needAllOnes = true
+			id := int8(nDry)
+			dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: -1, arg2: -1, isMask: true}
+			nDry++
+			return id
+		}
+		return -1
+	}
 	checkAsMask := func(nid uint16, depth int) int8 {
 		r := checkVal(nid, depth)
 		if r < 0 {
@@ -1149,16 +1219,30 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 				dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: a1, arg2: -1}
 				nDry++
 				return id
-			case irF32Neg, irF32Sqrt:
+			case irF32Neg, irF32Abs, irF32Sqrt, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest:
 				a0 := checkVal(nd.arg0, depth+1)
 				if a0 < 0 || nDry >= len(dry) {
 					return -1
 				}
-				if nd.op == irF32Neg {
+				if nd.op == irF32Neg || nd.op == irF32Abs {
 					needNegMask = true
 				}
 				id := int8(nDry)
 				dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: -1, arg2: -1}
+				nDry++
+				return id
+			case irSelect:
+				a0 := checkVal(nd.arg0, depth+1)
+				a1 := checkVal(nd.arg1, depth+1)
+				a2 := checkFPMask(nd.arg2, depth+1)
+				if a0 < 0 || a1 < 0 || a2 < 0 || nDry >= len(dry) {
+					return -1
+				}
+				if needScratch < 1 {
+					needScratch = 1
+				}
+				id := int8(nDry)
+				dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: a1, arg2: a2}
 				nDry++
 				return id
 			default:
@@ -1176,16 +1260,30 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 				dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: a1, arg2: -1}
 				nDry++
 				return id
-			case irF64Neg, irF64Sqrt:
+			case irF64Neg, irF64Abs, irF64Sqrt, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest:
 				a0 := checkVal(nd.arg0, depth+1)
 				if a0 < 0 || nDry >= len(dry) {
 					return -1
 				}
-				if nd.op == irF64Neg {
+				if nd.op == irF64Neg || nd.op == irF64Abs {
 					needNegMask = true
 				}
 				id := int8(nDry)
 				dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: -1, arg2: -1}
+				nDry++
+				return id
+			case irSelect:
+				a0 := checkVal(nd.arg0, depth+1)
+				a1 := checkVal(nd.arg1, depth+1)
+				a2 := checkFPMask(nd.arg2, depth+1)
+				if a0 < 0 || a1 < 0 || a2 < 0 || nDry >= len(dry) {
+					return -1
+				}
+				if needScratch < 1 {
+					needScratch = 1
+				}
+				id := int8(nDry)
+				dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: a1, arg2: a2}
 				nDry++
 				return id
 			default:
@@ -2133,7 +2231,97 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				return -1
 			}
 		case mtF32, mtF64:
+			if nd.op == irSelect {
+				var buildFPMask func(cid uint16) int8
+				buildFPMask = func(cid uint16) int8 {
+					if !dagOK || cid == railIRNoVal || int(cid) >= len(e.ir.nodes) {
+						dagOK = false
+						return -1
+					}
+					for i := 0; i < nNodes; i++ {
+						if nodes[i].nid == cid {
+							return int8(i)
+						}
+					}
+					cn := &e.ir.nodes[cid]
+					var pred byte
+					isCmp := false
+					switch cn.op {
+					case irF32Eq, irF64Eq:
+						pred, isCmp = 0, true
+					case irF32Lt, irF64Lt:
+						pred, isCmp = 1, true
+					case irF32Le, irF64Le:
+						pred, isCmp = 2, true
+					case irF32Ne, irF64Ne:
+						pred, isCmp = 4, true
+					case irF32Ge, irF64Ge:
+						pred, isCmp = 13, true
+					case irF32Gt, irF64Gt:
+						pred, isCmp = 14, true
+					}
+					if isCmp {
+						a0 := buildVal(cn.arg0)
+						a1 := buildVal(cn.arg1)
+						if !dagOK || nNodes >= len(nodes) {
+							dagOK = false
+							return -1
+						}
+						idx := nNodes
+						nodes[idx] = mapNode{kind: mapFCmp, nid: cid, arg0: a0, arg1: a1, arg2: -1, shiftImm: pred, isMask: true}
+						nNodes++
+						return int8(idx)
+					}
+					switch cn.op {
+					case irI32And, irI32Or, irI32Xor:
+						a0 := buildFPMask(cn.arg0)
+						a1 := buildFPMask(cn.arg1)
+						if !dagOK || nNodes >= len(nodes) {
+							dagOK = false
+							return -1
+						}
+						k := mapAnd
+						if cn.op == irI32Or {
+							k = mapOr
+						} else if cn.op == irI32Xor {
+							k = mapXor
+						}
+						idx := nNodes
+						nodes[idx] = mapNode{kind: k, nid: cid, arg0: a0, arg1: a1, arg2: -1, isMask: true}
+						nNodes++
+						return int8(idx)
+					case irI32Eqz:
+						a0 := buildFPMask(cn.arg0)
+						if !dagOK || nNodes >= len(nodes) {
+							dagOK = false
+							return -1
+						}
+						needAllOnes = true
+						idx := nNodes
+						nodes[idx] = mapNode{kind: mapEqz, nid: cid, arg0: a0, arg1: -1, arg2: -1, isMask: true}
+						nNodes++
+						return int8(idx)
+					}
+					dagOK = false
+					return -1
+				}
+				a0 := buildVal(nd.arg0)
+				a1 := buildVal(nd.arg1)
+				a2 := buildFPMask(nd.arg2)
+				if !dagOK || nNodes >= len(nodes) {
+					dagOK = false
+					return -1
+				}
+				if needScratch < 1 {
+					needScratch = 1
+				}
+				idx := nNodes
+				nodes[idx] = mapNode{kind: mapSelect, nid: nid, arg0: a0, arg1: a1, arg2: a2}
+				nNodes++
+				return int8(idx)
+			}
 			var k mapOpKind
+			var shImm byte
 			unary := false
 			switch nd.op {
 			case irF32Add, irF64Add:
@@ -2146,8 +2334,18 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				k = mapDiv
 			case irF32Neg, irF64Neg:
 				k, unary, hasNeg = mapNeg, true, true
+			case irF32Abs, irF64Abs:
+				k, unary, hasNeg = mapAbs, true, true
 			case irF32Sqrt, irF64Sqrt:
 				k, unary = mapSqrt, true
+			case irF32Nearest, irF64Nearest:
+				k, unary, shImm = mapRound, true, 0x08
+			case irF32Floor, irF64Floor:
+				k, unary, shImm = mapRound, true, 0x09
+			case irF32Ceil, irF64Ceil:
+				k, unary, shImm = mapRound, true, 0x0A
+			case irF32Trunc, irF64Trunc:
+				k, unary, shImm = mapRound, true, 0x0B
 			default:
 				dagOK = false
 				return -1
@@ -2162,7 +2360,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				return -1
 			}
 			idx := nNodes
-			nodes[idx] = mapNode{kind: k, nid: nid, arg0: a0, arg1: a1, arg2: -1}
+			nodes[idx] = mapNode{kind: k, nid: nid, arg0: a0, arg1: a1, arg2: -1, shiftImm: shImm}
 			nNodes++
 			return int8(idx)
 		}
@@ -3076,8 +3274,14 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			a.YFPackedDiv(vd, getArg(n.arg0, cTmp0), getArg(n.arg1, cTmp1), isF64)
 		case mapNeg:
 			a.YPxor(vd, getArg(n.arg0, cTmp0), negMaskReg)
+		case mapAbs:
+			a.YPandn(vd, negMaskReg, getArg(n.arg0, cTmp0))
 		case mapSqrt:
 			a.YFPackedSqrt(vd, getArg(n.arg0, cTmp0), isF64)
+		case mapRound:
+			a.YFRoundPacked(vd, getArg(n.arg0, cTmp0), isF64, n.shiftImm)
+		case mapFCmp:
+			a.YFCmpPacked(vd, getArg(n.arg0, cTmp0), getArg(n.arg1, cTmp1), isF64, n.shiftImm)
 		case mapAnd:
 			a.YPand(vd, getArg(n.arg0, cTmp0), getArg(n.arg1, cTmp1))
 		case mapAndNot:
