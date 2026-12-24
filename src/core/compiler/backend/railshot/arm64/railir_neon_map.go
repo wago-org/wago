@@ -111,7 +111,7 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 	// Collect all live stepping mtI32 Phis (all must share the same positive constant step).
 	for _, pnid := range b.phis {
 		pnd := &f.nodes[pnid]
-		if pnd.dead {
+		if pnd.dead || pnd.op != irPhi {
 			continue
 		}
 		pd := &f.phis[pnd.arg0]
@@ -265,7 +265,7 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 			return plan, false
 		}
 		for _, pnid := range ob.phis {
-			if f.nodes[pnid].dead {
+			if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
 				continue
 			}
 			pd := &f.phis[f.nodes[pnid].arg0]
@@ -666,6 +666,127 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 	return plan, true
 }
 
+// liveRegsAtLoopEntry computes the conservative set of GP and FP registers
+// that must be preserved across a pre-loop emitted at the entry of loop header
+// bid, using only persistent f.nodes / f.blocks (never tmpArena scratch).
+func (e *irEmitter) liveRegsAtLoopEntry(bid uint16) (usedGP, usedFP regMask) {
+	b := &e.ir.blocks[bid]
+	bStart := b.startPos
+	usedGP = e.ir.usedCSGP
+	usedFP = e.ir.usedCSFP
+	for _, r := range e.modGlobalReg {
+		usedGP |= 1 << r
+	}
+	// For GP registers (we need at most 1 free caller-saved GP reg), mark EVERY
+	// GP reg assigned to any live node outside bid (or Phi of bid) as used —
+	// 100% immune to any outer-loop or remat liveness subtleties.
+	for i := range e.ir.nodes {
+		nd := &e.ir.nodes[i]
+		if nd.dead || nd.physReg == regNone || irIsFPBank(nd.typ) {
+			continue
+		}
+		if nd.block != bid || nd.op == irPhi {
+			usedGP |= 1 << nd.physReg
+		}
+	}
+	markVal := func(v uint16) {
+		if v == railIRNoVal || int(v) >= len(e.ir.nodes) {
+			return
+		}
+		nd := &e.ir.nodes[v]
+		if nd.dead || nd.physReg == regNone {
+			return
+		}
+		if irIsFPBank(nd.typ) {
+			usedFP |= 1 << nd.physReg
+		} else {
+			usedGP |= 1 << nd.physReg
+		}
+	}
+	// 1. All live Phis of bid itself.
+	for _, pnid := range b.phis {
+		markVal(pnid)
+	}
+	// 2. Find the outermost enclosing loop span [outerMinStart, outerMaxEnd]
+	//    containing bid so values live across an enclosing outer loop backedge
+	//    are always preserved.
+	outerMinStart := bStart
+	outerMaxEnd := b.endPos
+	if b.loopDepth > 1 {
+		for _, hid := range e.ir.rpo {
+			hb := &e.ir.blocks[hid]
+			if !hb.isLoopHdr || hb.loopDepth >= b.loopDepth || hb.startPos >= bStart {
+				continue
+			}
+			encloses := false
+			maxBack := hb.endPos
+			for _, p := range hb.preds {
+				if int(p) < len(e.ir.blocks) && e.ir.blocks[p].endPos >= bStart {
+					encloses = true
+					if e.ir.blocks[p].endPos > maxBack {
+						maxBack = e.ir.blocks[p].endPos
+					}
+				}
+			}
+			if encloses {
+				if hb.startPos < outerMinStart {
+					outerMinStart = hb.startPos
+				}
+				if maxBack > outerMaxEnd {
+					outerMaxEnd = maxBack
+				}
+			}
+		}
+	}
+	checkUse := func(v uint16, usePos int32) {
+		if v == railIRNoVal || int(v) >= len(e.ir.nodes) {
+			return
+		}
+		nd := &e.ir.nodes[v]
+		if nd.dead || nd.physReg == regNone || nd.block == bid {
+			return
+		}
+		if (nd.pos < bStart && usePos >= bStart) ||
+			(nd.pos >= bStart && usePos < bStart) ||
+			(usePos >= outerMinStart && usePos <= outerMaxEnd) {
+			markVal(v)
+		}
+	}
+	for _, obid := range e.ir.rpo {
+		ob := &e.ir.blocks[obid]
+		if ob.termCond != railIRNoVal {
+			checkUse(ob.termCond, ob.endPos)
+		}
+		for _, pnid := range ob.phis {
+			pnd := &e.ir.nodes[pnid]
+			if pnd.dead || pnd.op != irPhi {
+				continue
+			}
+			pd := &e.ir.phis[pnd.arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				in := e.ir.phiInputs[pd.inStart+uint32(k)]
+				if int(in.pred) < len(e.ir.blocks) {
+					checkUse(in.val, e.ir.blocks[in.pred].endPos)
+				}
+			}
+		}
+		for _, nid := range ob.nodes {
+			nd := &e.ir.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			args, nA, extra := e.ir.nodeArgs(nd)
+			for i := 0; i < nA; i++ {
+				checkUse(args[i], nd.pos)
+			}
+			for _, av := range extra {
+				checkUse(av, nd.pos)
+			}
+		}
+	}
+	return usedGP, usedFP
+}
+
 // tryEmitNeonMapPreLoop emits a 128-bit NEON vector pre-loop (2x unrolled when
 // enough free NEON Q registers are available, else 1x) for general elementwise
 // f64/f32/i32 map/stencil loops. Always leaves >= 1 iteration for the scalar loop.
@@ -714,24 +835,7 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 		}
 	}
 
-	b := &e.ir.blocks[bid]
-	var usedGP regMask = e.ir.usedCSGP
-	var usedFP regMask = e.ir.usedCSFP
-	for _, iv := range e.ir.intervals {
-		nd := &e.ir.nodes[iv.val]
-		if nd.dead || nd.physReg == regNone {
-			continue
-		}
-		// Only regs live across the entry of bid (or belonging to bid's Phis) must be preserved.
-		if !(iv.start <= b.startPos && iv.end >= b.startPos) && !(nd.block == bid && nd.op == irPhi) {
-			continue
-		}
-		if irIsFPBank(nd.typ) {
-			usedFP |= 1 << nd.physReg
-		} else {
-			usedGP |= 1 << nd.physReg
-		}
-	}
+	usedGP, usedFP := e.liveRegsAtLoopEntry(bid)
 	var freeGPs [16]Reg
 	nFreeGP := 0
 	for r := Reg(0); r <= 15; r++ {

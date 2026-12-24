@@ -53,7 +53,7 @@ func (f *irFunc) matchNeonIndexedCopyLoop(hdrID uint16) (neonIndexedCopyPlan, bo
 	var step uint32
 	for _, pnid := range b.phis {
 		pnd := &f.nodes[pnid]
-		if pnd.dead {
+		if pnd.dead || pnd.op != irPhi {
 			continue
 		}
 		pd := &f.phis[pnd.arg0]
@@ -168,7 +168,7 @@ func (f *irFunc) matchNeonIndexedCopyLoop(hdrID uint16) (neonIndexedCopyPlan, bo
 			return plan, false
 		}
 		for _, pnid := range ob.phis {
-			if f.nodes[pnid].dead {
+			if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
 				continue
 			}
 			pd := &f.phis[f.nodes[pnid].arg0]
@@ -432,23 +432,7 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 
 	// Find 1 free caller-saved GP reg (for dstPtr; srcPtr uses X1, vCnt uses X17)
 	// and 2 free caller-saved FP regs (for LDP Q / STP Q).
-	b := &e.ir.blocks[bid]
-	var usedGP regMask = e.ir.usedCSGP
-	var usedFP regMask = e.ir.usedCSFP
-	for _, iv := range e.ir.intervals {
-		nd := &e.ir.nodes[iv.val]
-		if nd.dead || nd.physReg == regNone {
-			continue
-		}
-		if !(iv.start <= b.startPos && iv.end >= b.startPos) && !(nd.block == bid && nd.op == irPhi) {
-			continue
-		}
-		if irIsFPBank(nd.typ) {
-			usedFP |= 1 << nd.physReg
-		} else {
-			usedGP |= 1 << nd.physReg
-		}
-	}
+	usedGP, usedFP := e.liveRegsAtLoopEntry(bid)
 	dstPtrReg := regNone
 	for r := Reg(0); r <= 15; r++ {
 		if r == X1 {
