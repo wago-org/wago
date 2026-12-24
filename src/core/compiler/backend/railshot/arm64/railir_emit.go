@@ -2880,6 +2880,28 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.commitGP(nd, d)
 
 	case irI32Add:
+		if nd.sub&irAluNeedOF != 0 {
+			r0 := e.loadGP(nd.arg0, X1)
+			d := e.destGP(nd, X1)
+			bNd := &e.ir.nodes[nd.arg1]
+			if bNd.op == irConstI32 {
+				imm := int32(bNd.imm64)
+				if imm >= 0 && imm <= 4095 {
+					a.AddsImm32(d, r0, uint32(imm))
+				} else if imm < 0 && imm >= -4095 {
+					a.SubsImm32(d, r0, uint32(-imm))
+				} else {
+					r1 := e.loadGP(nd.arg1, X17)
+					a.Adds32(d, r0, r1)
+				}
+			} else {
+				r1 := e.loadGP(nd.arg1, X17)
+				a.Adds32(d, r0, r1)
+			}
+			e.clobberFlags()
+			e.commitGP(nd, d)
+			return
+		}
 		if e.tryEmitFusedALU(nd) {
 			return
 		}
@@ -2910,6 +2932,28 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.commitGP(nd, d)
 
 	case irI64Add:
+		if nd.sub&irAluNeedOF != 0 {
+			r0 := e.loadGP(nd.arg0, X1)
+			d := e.destGP(nd, X1)
+			bNd := &e.ir.nodes[nd.arg1]
+			if bNd.op == irConstI64 {
+				imm := int64(bNd.imm64)
+				if imm >= 0 && imm <= 4095 {
+					a.AddsImm64(d, r0, uint32(imm))
+				} else if imm < 0 && imm >= -4095 {
+					a.SubsImm64(d, r0, uint32(-imm))
+				} else {
+					r1 := e.loadGP(nd.arg1, X17)
+					a.Adds64(d, r0, r1)
+				}
+			} else {
+				r1 := e.loadGP(nd.arg1, X17)
+				a.Adds64(d, r0, r1)
+			}
+			e.clobberFlags()
+			e.commitGP(nd, d)
+			return
+		}
 		if e.tryEmitFusedALU(nd) {
 			return
 		}
@@ -2940,6 +2984,28 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.commitGP(nd, d)
 
 	case irI32Sub:
+		if nd.sub&irAluNeedOF != 0 {
+			r0 := e.loadGP(nd.arg0, X1)
+			d := e.destGP(nd, X1)
+			bNd := &e.ir.nodes[nd.arg1]
+			if bNd.op == irConstI32 {
+				imm := int32(bNd.imm64)
+				if imm >= 0 && imm <= 4095 {
+					a.SubsImm32(d, r0, uint32(imm))
+				} else if imm < 0 && imm >= -4095 {
+					a.AddsImm32(d, r0, uint32(-imm))
+				} else {
+					r1 := e.loadGP(nd.arg1, X17)
+					a.Subs32(d, r0, r1)
+				}
+			} else {
+				r1 := e.loadGP(nd.arg1, X17)
+				a.Subs32(d, r0, r1)
+			}
+			e.clobberFlags()
+			e.commitGP(nd, d)
+			return
+		}
 		if e.fused[nd.arg0] && e.fused[nd.arg1] {
 			cc0 := e.emitCompareToFlags(nd.arg0)
 			d := e.destGP(nd, X1)
@@ -3000,6 +3066,28 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.commitGP(nd, d)
 
 	case irI64Sub:
+		if nd.sub&irAluNeedOF != 0 {
+			r0 := e.loadGP(nd.arg0, X1)
+			d := e.destGP(nd, X1)
+			bNd := &e.ir.nodes[nd.arg1]
+			if bNd.op == irConstI64 {
+				imm := int64(bNd.imm64)
+				if imm >= 0 && imm <= 4095 {
+					a.SubsImm64(d, r0, uint32(imm))
+				} else if imm < 0 && imm >= -4095 {
+					a.AddsImm64(d, r0, uint32(-imm))
+				} else {
+					r1 := e.loadGP(nd.arg1, X17)
+					a.Subs64(d, r0, r1)
+				}
+			} else {
+				r1 := e.loadGP(nd.arg1, X17)
+				a.Subs64(d, r0, r1)
+			}
+			e.clobberFlags()
+			e.commitGP(nd, d)
+			return
+		}
 		if e.tryEmitFusedALU(nd) {
 			return
 		}
@@ -8086,7 +8174,9 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 			(e.ir.blocks[b.succ0].isLoopHdr && hasTakenMoves && !hasFallMoves) {
 			var at int
 			isB14 := false
-			if e.flagsBoolValid && e.flagsBoolNode == b.termCond {
+			if b.termOvf {
+				at = a.Bcond(a64.CondVC)
+			} else if e.flagsBoolValid && e.flagsBoolNode == b.termCond {
 				at = a.Bcond(e.flagsBoolCond ^ 1)
 			} else if e.fused[b.termCond] {
 				cnd := &e.ir.nodes[b.termCond]
@@ -8178,7 +8268,9 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		}
 		var at int
 		isB14 := false
-		if e.flagsBoolValid && e.flagsBoolNode == b.termCond {
+		if b.termOvf {
+			at = a.Bcond(a64.CondVS)
+		} else if e.flagsBoolValid && e.flagsBoolNode == b.termCond {
 			at = a.Bcond(e.flagsBoolCond)
 		} else if e.fused[b.termCond] {
 			cnd := &e.ir.nodes[b.termCond]
@@ -9319,6 +9411,9 @@ func tryCompileRailIR(
 		ir.dedupConstants()
 	}
 	ir.markNonTrappingDivs()
+	if ir.foldSignedOverflowChecks() {
+		ir.runDCE()
+	}
 
 	var excludeGP regMask
 	if !guardMode {

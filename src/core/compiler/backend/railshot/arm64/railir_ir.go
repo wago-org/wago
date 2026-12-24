@@ -279,6 +279,7 @@ const (
 	irMemScaledIdxFlag  uint8 = 0x20 // arg0 is unshifted index (KnownLZ >= log2(size)), use UXTW #s
 	irMemRefBarrierFlag uint8 = 0x20 // irGCV6StructSet stores a traced WasmRef (emit SATB + dual-bit card barrier)
 	irMemFlagMask       uint8 = 0xE0
+	irAluNeedOF         uint8 = 1 // on irI32Add/Sub/irI64Add/Sub: must set NZCV overflow flag (ADDS/SUBS) for termOvf
 )
 
 func irIsFPBank(t machineType) bool {
@@ -613,6 +614,7 @@ type irBlock struct {
 	nodes      []uint16 // ordered ValueIDs emitted in this block
 	phis       []uint16 // ordered ValueIDs of irPhi nodes in this block
 	term       irTermKind
+	termOvf    bool   // if true on irTermBranch: branch on NZCV.V (B.VS/B.VC) set by termCond
 	termCond   uint16 // ValueID for irTermBranch / irTermBrTable / irTermReturn
 	succ0      uint16 // true target / jump target / br_table default
 	succ1      uint16 // false target (for irTermBranch)

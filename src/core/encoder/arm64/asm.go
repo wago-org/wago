@@ -215,6 +215,8 @@ func (a *Asm) addSubImmLSL12(base uint32, rd, rn Reg, imm uint32) {
 
 func (a *Asm) AddImm64(rd, rn Reg, imm uint32)  { a.addSubImm(0x91000000, rd, rn, imm) }
 func (a *Asm) AddImm32(rd, rn Reg, imm uint32)  { a.addSubImm(0x11000000, rd, rn, imm) }
+func (a *Asm) AddsImm64(rd, rn Reg, imm uint32) { a.addSubImm(0xB1000000, rd, rn, imm) }
+func (a *Asm) AddsImm32(rd, rn Reg, imm uint32) { a.addSubImm(0x31000000, rd, rn, imm) }
 func (a *Asm) SubImm64(rd, rn Reg, imm uint32)  { a.addSubImm(0xD1000000, rd, rn, imm) }
 func (a *Asm) SubImm32(rd, rn Reg, imm uint32)  { a.addSubImm(0x51000000, rd, rn, imm) }
 func (a *Asm) SubsImm64(rd, rn Reg, imm uint32) { a.addSubImm(0xF1000000, rd, rn, imm) }
