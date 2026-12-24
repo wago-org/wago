@@ -1063,6 +1063,51 @@ func (e *irEmitter) computeUsesAndFusions() {
 	}
 }
 
+// tryEmitSpillRMW emits a single in-place `[RSP + slot] <op>= imm/reg`
+// instruction when a spilled ALU result shares the exact same stack slot as its
+// spilled operand (e.g. spilled loop counters/accumulators).
+func (e *irEmitter) tryEmitSpillRMW(nd *irNode, digit, mrOp byte, comm, w bool) bool {
+	if nd.physReg != regNone || nd.homeSlot < 0 || e.nodeAltHome(nd).kind != irAltNone {
+		return false
+	}
+	lhsID, rhsID := nd.arg0, nd.arg1
+	matchSlot := func(id uint16) bool {
+		if id == railIRNoVal || int(id) >= len(e.ir.nodes) {
+			return false
+		}
+		ln := &e.ir.nodes[id]
+		return ln.physReg == regNone && !ln.op.isConst() && ln.homeSlot == nd.homeSlot && e.nodeAltHome(ln).kind == irAltNone
+	}
+	if !matchSlot(lhsID) {
+		if !comm || !matchSlot(rhsID) {
+			return false
+		}
+		lhsID, rhsID = rhsID, lhsID
+	}
+	if rhsID == railIRNoVal || int(rhsID) >= len(e.ir.nodes) {
+		return false
+	}
+	rNd := &e.ir.nodes[rhsID]
+	a := e.f.a
+	off := e.spillOff(nd.homeSlot)
+	if (!w && rNd.op == irConstI32) || (w && rNd.op == irConstI64 && int64(rNd.imm64) >= -0x8000_0000 && int64(rNd.imm64) <= 0x7FFF_FFFF) {
+		a.AluMI(digit, RSP, off, int32(rNd.imm64), w)
+	} else if rNd.physReg != regNone {
+		a.AluMR(mrOp, RSP, off, rNd.physReg, w)
+	} else {
+		return false
+	}
+	if e.raxVal == lhsID {
+		e.raxVal = railIRNoVal
+	}
+	if e.rdxVal == lhsID {
+		e.rdxVal = railIRNoVal
+	}
+	e.zfVal, e.zfSignValid = railIRNoVal, false
+	e.cmpFlagVal = railIRNoVal
+	return true
+}
+
 func (op irOp) isFloatCompare() bool {
 	return op >= irF32Eq && op <= irF64Ge
 }
@@ -1278,6 +1323,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 	case irI32Add, irI64Add:
 		w := nd.op == irI64Add
+		if !e.fused[nd.arg1] && !e.fused[nd.arg0] && e.tryEmitSpillRMW(nd, 0, 0x01, true, w) {
+			return
+		}
 		d := e.destGP(nd, RAX)
 		// Fuse ADD(x, SHL(y, 1/2/3)) into 1-instruction LEA d, [x + y*scale],
 		// or ADD(x, Load([RBX + idx + disp])) into 1-instruction ADD d, [RBX + idx + disp].
@@ -1405,6 +1453,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 	case irI32Sub, irI64Sub:
 		w := nd.op == irI64Sub
+		if !e.fused[nd.arg1] && e.tryEmitSpillRMW(nd, 5, 0x29, false, w) {
+			return
+		}
 		d := e.destGP(nd, RAX)
 		if e.fused[nd.arg1] {
 			fNd := &e.ir.nodes[nd.arg1]
@@ -1687,6 +1738,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 			rrOp, rmOp, riDigit = 0x09, 0x0B, 1
 		default:
 			rrOp, rmOp, riDigit = 0x31, 0x33, 6
+		}
+		if !e.fused[nd.arg1] && !e.fused[nd.arg0] && e.tryEmitSpillRMW(nd, riDigit, rrOp, true, w) {
+			return
 		}
 		d := e.destGP(nd, RAX)
 		if e.fused[nd.arg1] || e.fused[nd.arg0] {

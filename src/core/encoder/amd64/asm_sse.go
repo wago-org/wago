@@ -487,6 +487,18 @@ func (a *Asm) YMovdquLoadIdx(dst, base, index Reg, disp int32) {
 func (a *Asm) YMovdquStoreIdx(base, index, src Reg, disp int32) {
 	a.vex3MemIdxL(vexMap0F, 0b10, 0x7F, src, 0, false, base, index, disp, 1)
 }
+func (a *Asm) YPmovzxbdLoadIdx(dst, base, index Reg, disp int32) {
+	a.vex3MemIdxL(vexMap0F38, 0b01, 0x31, dst, 0, false, base, index, disp, 1)
+}
+func (a *Asm) YPmovsxbdLoadIdx(dst, base, index Reg, disp int32) {
+	a.vex3MemIdxL(vexMap0F38, 0b01, 0x21, dst, 0, false, base, index, disp, 1)
+}
+func (a *Asm) YPmovzxwdLoadIdx(dst, base, index Reg, disp int32) {
+	a.vex3MemIdxL(vexMap0F38, 0b01, 0x33, dst, 0, false, base, index, disp, 1)
+}
+func (a *Asm) YPmovsxwdLoadIdx(dst, base, index Reg, disp int32) {
+	a.vex3MemIdxL(vexMap0F38, 0b01, 0x23, dst, 0, false, base, index, disp, 1)
+}
 func (a *Asm) YMovdqu(dst, src Reg) {
 	a.vex3RRReservedL(vexMap0F, 0b10, 0x6F, dst, src, 1)
 }

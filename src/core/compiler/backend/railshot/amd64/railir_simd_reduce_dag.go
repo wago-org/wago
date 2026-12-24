@@ -69,12 +69,25 @@ type simdReduceDAGPlan struct {
 	bodyID    uint16
 	twoBlock  bool
 	idxPhiID  uint16
-	ptrBPhiID uint16 // optional 2nd stepping (+4) pointer Phi
-	step      int64  // +1 or +4
+	ptrBPhiID uint16 // optional 2nd stepping (+1/+2/+4) pointer Phi
+	step      int64  // +1, +2, or +4
+	ptrBStep  int64  // +1, +2, or +4 when ptrBPhiID != railIRNoVal
 	cmpOp     irOp   // irI32LtU, irI32LtS, irI32Ne
 	limNode   uint16
 	nAcc      int
 	accs      [4]rDagAccSpec
+}
+
+func rDagLoadElemBytes(memKind uint8) (int64, bool) {
+	switch memKind {
+	case irMemI8U, irMemI8S:
+		return 1, true
+	case irMemI16U, irMemI16S:
+		return 2, true
+	case irMemI32:
+		return 4, true
+	}
+	return 0, false
 }
 
 func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) {
@@ -147,7 +160,7 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 		return plan, false
 	}
 
-	// Body must be store-free and call-free, with 1..4 i32 loads.
+	// Body must be store-free and call-free, with 1..4 i32/i16/i8 loads.
 	nLoads := 0
 	for _, nid := range body.nodes {
 		nd := &f.nodes[nid]
@@ -155,7 +168,10 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 			continue
 		}
 		if nd.op == irLoad {
-			if (nd.sub&irMemFlagMask) != 0 || (nd.sub&^irMemFlagMask) != irMemI32 {
+			if nd.typ != mtI32 || (nd.sub&irMemFlagMask) != 0 {
+				return plan, false
+			}
+			if _, ok := rDagLoadElemBytes(nd.sub &^ irMemFlagMask); !ok {
 				return plan, false
 			}
 			nLoads++
@@ -207,7 +223,7 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 		if bn.dead || bn.block != bodyID {
 			return plan, false
 		}
-		// Check if stepping Phi: i' = i + const(+1 or +4).
+		// Check if stepping Phi: i' = i + const(+1, +2, or +4).
 		step := int64(0)
 		if bn.op == irI32Add {
 			if bn.arg0 == pnid && f.nodes[bn.arg1].op == irConstI32 {
@@ -216,7 +232,7 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 				step = int64(int32(f.nodes[bn.arg0].imm64))
 			}
 		}
-		if step == 1 || step == 4 {
+		if step == 1 || step == 2 || step == 4 {
 			if nStep >= 2 {
 				return plan, false
 			}
@@ -291,12 +307,11 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 	}
 	idxPhi := stepPhis[idxSlot]
 	ptrBPhiID := uint16(railIRNoVal)
+	ptrBStep := int64(0)
 	if nStep == 2 {
 		other := stepPhis[1-idxSlot]
-		if idxPhi.step != 4 || other.step != 4 {
-			return plan, false
-		}
 		ptrBPhiID = other.id
+		ptrBStep = other.step
 	}
 	if limNode != railIRNoVal {
 		if int(limNode) >= len(f.nodes) {
@@ -468,11 +483,19 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 			return true
 		}
 		if nd.op == irLoad {
-			if _, _, ok := f.matchSIMDConstFillAddr(nd.arg0, idxPhi.id, hdrID, bodyID, 4, idxPhi.step, nd.imm32); !ok {
-				if ptrBPhiID == railIRNoVal {
+			eb, okE := rDagLoadElemBytes(nd.sub &^ irMemFlagMask)
+			if !okE {
+				return false
+			}
+			okA := eb >= idxPhi.step
+			if okA {
+				_, _, okA = f.matchSIMDConstFillAddr(nd.arg0, idxPhi.id, hdrID, bodyID, eb, idxPhi.step, nd.imm32)
+			}
+			if !okA {
+				if ptrBPhiID == railIRNoVal || eb < ptrBStep {
 					return false
 				}
-				if _, _, okB := f.matchSIMDConstFillAddr(nd.arg0, ptrBPhiID, hdrID, bodyID, 4, 4, nd.imm32); !okB {
+				if _, _, okB := f.matchSIMDConstFillAddr(nd.arg0, ptrBPhiID, hdrID, bodyID, eb, ptrBStep, nd.imm32); !okB {
 					return false
 				}
 			}
@@ -526,6 +549,7 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 	plan.idxPhiID = idxPhi.id
 	plan.ptrBPhiID = ptrBPhiID
 	plan.step = idxPhi.step
+	plan.ptrBStep = ptrBStep
 	plan.cmpOp = normCmp
 	plan.limNode = limNode
 	plan.nAcc = nAcc
@@ -597,16 +621,18 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		addConst  uint32 // from Wasm i32.add (wraps mod 2^32 in Wasm)
 		loadOff   uint32 // from irLoad.imm32 (must not carry when added to Wasm addr)
 		baseConst uint32 // addConst + loadOff (mod 2^32)
+		elemBytes int64  // 1, 2, or 4
+		memKind   uint8  // irMemI32, irMemI32_8U, irMemI32_8S, irMemI32_16U, irMemI32_16S
 		ptrReg    Reg
 		relDisp   int32
 		sharedIdx int8 // >=0 if shares ptrReg with an earlier static-base src
 	}
 	var srcs [4]rDagSrc
 	nSrcs := 0
-	findOrAddSrc := func(usePtrB bool, bn uint16, addC, loadOff uint32) (int8, bool) {
+	findOrAddSrc := func(usePtrB bool, bn uint16, addC, loadOff uint32, eb int64, mk uint8) (int8, bool) {
 		bc := addC + loadOff
 		for i := 0; i < nSrcs; i++ {
-			if srcs[i].usePtrB == usePtrB && srcs[i].baseNode == bn && srcs[i].addConst == addC && srcs[i].loadOff == loadOff {
+			if srcs[i].usePtrB == usePtrB && srcs[i].baseNode == bn && srcs[i].addConst == addC && srcs[i].loadOff == loadOff && srcs[i].elemBytes == eb && srcs[i].memKind == mk {
 				return int8(i), true
 			}
 		}
@@ -621,7 +647,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			}
 		}
 		idx := nSrcs
-		srcs[idx] = rDagSrc{usePtrB: usePtrB, baseNode: bn, baseReg: br, addConst: addC, loadOff: loadOff, baseConst: bc, ptrReg: regNone, sharedIdx: -1}
+		srcs[idx] = rDagSrc{usePtrB: usePtrB, baseNode: bn, baseReg: br, addConst: addC, loadOff: loadOff, baseConst: bc, elemBytes: eb, memKind: mk, ptrReg: regNone, sharedIdx: -1}
 		nSrcs++
 		return int8(idx), true
 	}
@@ -700,29 +726,42 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			return -1
 		}
 		if nd.op == irLoad {
-			var sIdx int8
-			if bn, addC, okA := e.ir.matchSIMDConstFillAddr(nd.arg0, plan.idxPhiID, hdrID, bodyID, 4, plan.step, 0); okA {
-				var okS bool
-				sIdx, okS = findOrAddSrc(false, bn, addC, nd.imm32)
-				if !okS {
-					dagOK = false
-					return -1
-				}
-			} else if plan.ptrBPhiID != railIRNoVal {
-				bnB, addCB, okB := e.ir.matchSIMDConstFillAddr(nd.arg0, plan.ptrBPhiID, hdrID, bodyID, 4, 4, 0)
-				if !okB {
-					dagOK = false
-					return -1
-				}
-				var okS bool
-				sIdx, okS = findOrAddSrc(true, bnB, addCB, nd.imm32)
-				if !okS {
-					dagOK = false
-					return -1
-				}
-			} else {
+			mk := nd.sub &^ irMemFlagMask
+			eb, okE := rDagLoadElemBytes(mk)
+			if !okE {
 				dagOK = false
 				return -1
+			}
+			var sIdx int8
+			matchedA := false
+			if eb >= plan.step {
+				if bn, addC, okA := e.ir.matchSIMDConstFillAddr(nd.arg0, plan.idxPhiID, hdrID, bodyID, eb, plan.step, 0); okA {
+					var okS bool
+					sIdx, okS = findOrAddSrc(false, bn, addC, nd.imm32, eb, mk)
+					if !okS {
+						dagOK = false
+						return -1
+					}
+					matchedA = true
+				}
+			}
+			if !matchedA {
+				if plan.ptrBPhiID != railIRNoVal && eb >= plan.ptrBStep {
+					bnB, addCB, okB := e.ir.matchSIMDConstFillAddr(nd.arg0, plan.ptrBPhiID, hdrID, bodyID, eb, plan.ptrBStep, 0)
+					if !okB {
+						dagOK = false
+						return -1
+					}
+					var okS bool
+					sIdx, okS = findOrAddSrc(true, bnB, addCB, nd.imm32, eb, mk)
+					if !okS {
+						dagOK = false
+						return -1
+					}
+				} else {
+					dagOK = false
+					return -1
+				}
 			}
 			if nNodes >= len(nodes) {
 				dagOK = false
@@ -1114,7 +1153,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		shared := int8(-1)
 		if srcs[s].loadOff == 0 {
 			for prev := 0; prev < s; prev++ {
-				if srcs[prev].sharedIdx < 0 && srcs[prev].loadOff == 0 && srcs[prev].usePtrB == srcs[s].usePtrB && srcs[prev].baseNode == srcs[s].baseNode {
+				if srcs[prev].sharedIdx < 0 && srcs[prev].loadOff == 0 && srcs[prev].usePtrB == srcs[s].usePtrB && srcs[prev].baseNode == srcs[s].baseNode && srcs[prev].elemBytes == srcs[s].elemBytes {
 					diff := int64(srcs[s].addConst) - int64(srcs[prev].addConst)
 					if diff >= -0x7FFF_FFFF && diff <= 0x7FFF_FFFF {
 						shared = int8(prev)
@@ -1205,36 +1244,51 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	a.AluRI(5, RAX, 1, false)
 	addBail(a.JccPlaceholder(condB))
 
-	// Step 2: Convert EAX to kBytes (multiple of 32, >= 32).
-	scaleShift := byte(0)
-	if plan.step == 1 {
-		scaleShift = 2
+	// Step 2: Convert EAX (remaining_units - 1) to kIters (multiple of 8, >= 8).
+	stepShift := byte(0)
+	if plan.step == 2 {
+		stepShift = 1
+	} else if plan.step == 4 {
+		stepShift = 2
 	}
-	if scaleShift == 0 {
-		a.AluRI(7, RAX, 32, false)
-		addBail(a.JccPlaceholder(condB))
-		a.AluRI(4, RAX, -32, false)
-	} else {
-		a.AluRI(7, RAX, 8, false)
-		addBail(a.JccPlaceholder(condB))
-		a.AluRI(4, RAX, -8, false)
+	minUnits := int32(8 << stepShift)
+	a.AluRI(7, RAX, minUnits, false)
+	addBail(a.JccPlaceholder(condB))
+	a.AluRI(4, RAX, -minUnits, false)
+	if stepShift > 0 {
+		a.ShiftImm(5, RAX, stepShift, false)
+	}
+	// Check that kIters * maxElemBytes (and kIters * ptrBStep) fits in uint32.
+	maxMul := int64(1)
+	for s := 0; s < nSrcs; s++ {
+		if srcs[s].elemBytes > maxMul {
+			maxMul = srcs[s].elemBytes
+		}
+	}
+	if plan.ptrBPhiID != railIRNoVal && plan.ptrBStep > maxMul {
+		maxMul = plan.ptrBStep
+	}
+	if maxMul == 4 {
 		a.TestImm(RAX, 0xC000_0000, false)
 		addBail(a.JccPlaceholder(condNE))
-		a.ShiftImm(4, RAX, 2, false)
+	} else if maxMul == 2 {
+		a.TestImm(RAX, 0x8000_0000, false)
+		addBail(a.JccPlaceholder(condNE))
 	}
 
 	// Step 3: Compute 32-bit Wasm linear addresses & check 32-bit no-wrap for every source.
 	for s := 0; s < nSrcs; s++ {
+		ebShift := byte(0)
+		if srcs[s].elemBytes == 2 {
+			ebShift = 1
+		} else if srcs[s].elemBytes == 4 {
+			ebShift = 2
+		}
 		if srcs[s].sharedIdx >= 0 {
-			// Verify [shared_addr + relDisp, shared_addr + relDisp + kBytes) doesn't wrap 32-bit.
-			// Use a quick check via RAX? Better: check baseConst + idx*scale + kBytes via scratch?
-			// Since ptrReg already holds base_prev + idx*scale (and didn't wrap), check ptrReg + relDisp
-			// doesn't wrap and + kBytes doesn't wrap. Use RAX? No, RAX holds kBytes!
-			// Wait: we have a spare YMM, or check via LEA? Simplest: if relDisp > 0, check ptrReg + relDisp + kBytes <= 0xFFFFFFFF!
-			// Actually: if we do the check on a scratch? We don't have a free GP reg besides RAX/RDX/RCX.
-			// Wait: for sharedIdx >= 0, we can check BEFORE computing ptrReg for s==0, OR check using
-			// ptrReg directly by adding relDisp, checking carry, adding kBytes, checking carry, subtracting (relDisp+kBytes)!
 			pr := srcs[s].ptrReg
+			if ebShift > 0 {
+				a.ShiftImm(4, RAX, ebShift, false)
+			}
 			if srcs[s].relDisp > 0 {
 				a.AluRI(0, pr, srcs[s].relDisp, false)
 				addBail(a.JccPlaceholder(condB))
@@ -1250,18 +1304,33 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				a.AluRR(0x29, pr, RAX, false)
 				a.AluRI(0, pr, -srcs[s].relDisp, false)
 			}
+			if ebShift > 0 {
+				a.ShiftImm(5, RAX, ebShift, false)
+			}
 			continue
 		}
 		pr := srcs[s].ptrReg
+		ivStep := plan.step
 		if srcs[s].usePtrB {
 			a.MovRegReg32(pr, ptrBReg)
+			ivStep = plan.ptrBStep
 		} else {
 			a.MovRegReg32(pr, idxReg)
-			if scaleShift > 0 {
-				a.TestImm(pr, 0xC000_0000, false)
-				addBail(a.JccPlaceholder(condNE))
-				a.ShiftImm(4, pr, 2, false)
-			}
+		}
+		addrShift := byte(0)
+		if srcs[s].elemBytes/ivStep == 2 {
+			addrShift = 1
+		} else if srcs[s].elemBytes/ivStep == 4 {
+			addrShift = 2
+		}
+		if addrShift == 2 {
+			a.TestImm(pr, 0xC000_0000, false)
+			addBail(a.JccPlaceholder(condNE))
+			a.ShiftImm(4, pr, 2, false)
+		} else if addrShift == 1 {
+			a.TestImm(pr, 0x8000_0000, false)
+			addBail(a.JccPlaceholder(condNE))
+			a.ShiftImm(4, pr, 1, false)
 		}
 		if srcs[s].baseReg != regNone {
 			a.AluRR(0x01, pr, srcs[s].baseReg, false)
@@ -1273,9 +1342,15 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			a.AluRI(0, pr, int32(srcs[s].loadOff), false)
 			addBail(a.JccPlaceholder(condB))
 		}
+		if ebShift > 0 {
+			a.ShiftImm(4, RAX, ebShift, false)
+		}
 		a.AluRR(0x01, pr, RAX, false)
 		addBail(a.JccPlaceholder(condB))
 		a.AluRR(0x29, pr, RAX, false)
+		if ebShift > 0 {
+			a.ShiftImm(5, RAX, ebShift, false)
+		}
 	}
 
 	// Step 4: Load all hoisted constants/invariants and min/max initial accumulators into
@@ -1348,14 +1423,26 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		}
 	}
 
-	// Step 5: Advance idxReg (and ptrBReg) by kBytes/scale, then run 32B/iter AVX2 loop.
-	if scaleShift > 0 {
-		a.ShiftImm(5, RAX, scaleShift, false)
+	// Step 5: Advance idxReg (and ptrBReg) by kIters*step, then run 8-elem/iter AVX2 loop.
+	if stepShift > 0 {
+		a.ShiftImm(4, RAX, stepShift, false)
 		a.AluRR(0x01, idxReg, RAX, false)
-		a.ShiftImm(4, RAX, scaleShift, false)
+		a.ShiftImm(5, RAX, stepShift, false)
 	} else {
 		a.AluRR(0x01, idxReg, RAX, false)
-		if ptrBReg != regNone {
+	}
+	if ptrBReg != regNone {
+		bShift := byte(0)
+		if plan.ptrBStep == 2 {
+			bShift = 1
+		} else if plan.ptrBStep == 4 {
+			bShift = 2
+		}
+		if bShift > 0 {
+			a.ShiftImm(4, RAX, bShift, false)
+			a.AluRR(0x01, ptrBReg, RAX, false)
+			a.ShiftImm(5, RAX, bShift, false)
+		} else {
 			a.AluRR(0x01, ptrBReg, RAX, false)
 		}
 	}
@@ -1371,7 +1458,18 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			continue
 		case rDagLoad:
 			s := &srcs[nd.srcIdx]
-			a.YMovdquLoadIdx(dst, RBX, s.ptrReg, s.relDisp)
+			switch s.memKind {
+			case irMemI8U:
+				a.YPmovzxbdLoadIdx(dst, RBX, s.ptrReg, s.relDisp)
+			case irMemI8S:
+				a.YPmovsxbdLoadIdx(dst, RBX, s.ptrReg, s.relDisp)
+			case irMemI16U:
+				a.YPmovzxwdLoadIdx(dst, RBX, s.ptrReg, s.relDisp)
+			case irMemI16S:
+				a.YPmovsxwdLoadIdx(dst, RBX, s.ptrReg, s.relDisp)
+			default:
+				a.YMovdquLoadIdx(dst, RBX, s.ptrReg, s.relDisp)
+			}
 		case rDagAdd:
 			a.YPaddd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
 		case rDagSub:
@@ -1489,10 +1587,10 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 
 	for s := 0; s < nSrcs; s++ {
 		if srcs[s].sharedIdx < 0 {
-			a.AluRI(0, srcs[s].ptrReg, 32, true)
+			a.AluRI(0, srcs[s].ptrReg, int32(srcs[s].elemBytes*8), true)
 		}
 	}
-	a.AluRI(5, RAX, 32, false)
+	a.AluRI(5, RAX, 8, false)
 	a.PatchRel32(a.JccPlaceholder(condNE), vecLoopTop)
 
 	// Step 6: Horizontal reduce each accYMM[i] into XMM lane 0, VZeroUpper once,
