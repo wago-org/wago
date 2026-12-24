@@ -60,38 +60,63 @@ func (f *irFunc) matchSIMDConstFillAddrPred(addrNode, targetID uint16, inLoop fu
 		nd := &f.nodes[nid]
 		return !nd.dead && (nd.op.isConst() || !inLoop(nd.block))
 	}
-	matchScaledIdx := func(nid uint16) bool {
+	matchScaledIdx := func(nid uint16) (extraConst uint32, ok bool) {
 		if wantScale == 1 {
-			return nid == targetID
+			return 0, nid == targetID
 		}
 		if nid == railIRNoVal || int(nid) >= len(f.nodes) {
-			return false
+			return 0, false
 		}
 		nd := &f.nodes[nid]
 		if nd.dead {
-			return false
+			return 0, false
 		}
-		if nd.op == irI32Shl && nd.arg0 == targetID && nd.arg1 != railIRNoVal {
+		var inner uint16 = railIRNoVal
+		if nd.op == irI32Shl && nd.arg1 != railIRNoVal {
 			rn := &f.nodes[nd.arg1]
-			return rn.op == irConstI32 && (uint32(rn.imm64)&31) == wantShift
-		}
-		if nd.op == irI32Mul {
-			if nd.arg0 == targetID && f.nodes[nd.arg1].op == irConstI32 && uint32(f.nodes[nd.arg1].imm64) == uint32(wantScale) {
-				return true
+			if rn.op == irConstI32 && (uint32(rn.imm64)&31) == wantShift {
+				inner = nd.arg0
 			}
-			if nd.arg1 == targetID && f.nodes[nd.arg0].op == irConstI32 && uint32(f.nodes[nd.arg0].imm64) == uint32(wantScale) {
-				return true
+		} else if nd.op == irI32Mul && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+			if f.nodes[nd.arg1].op == irConstI32 && uint32(f.nodes[nd.arg1].imm64) == uint32(wantScale) {
+				inner = nd.arg0
+			} else if f.nodes[nd.arg0].op == irConstI32 && uint32(f.nodes[nd.arg0].imm64) == uint32(wantScale) {
+				inner = nd.arg1
 			}
 		}
-		return false
+		if inner == railIRNoVal {
+			return 0, false
+		}
+		if inner == targetID {
+			return 0, true
+		}
+		// Match ((targetID +/- const) << wantShift) == (targetID << wantShift) +/- (const << wantShift) (exact mod 2^32).
+		if int(inner) < len(f.nodes) {
+			in := &f.nodes[inner]
+			if !in.dead {
+				if in.op == irI32Add {
+					if in.arg0 == targetID && in.arg1 != railIRNoVal && f.nodes[in.arg1].op == irConstI32 {
+						return uint32(f.nodes[in.arg1].imm64) << wantShift, true
+					}
+					if in.arg1 == targetID && in.arg0 != railIRNoVal && f.nodes[in.arg0].op == irConstI32 {
+						return uint32(f.nodes[in.arg0].imm64) << wantShift, true
+					}
+				} else if in.op == irI32Sub {
+					if in.arg0 == targetID && in.arg1 != railIRNoVal && f.nodes[in.arg1].op == irConstI32 {
+						return -(uint32(f.nodes[in.arg1].imm64) << wantShift), true
+					}
+				}
+			}
+		}
+		return 0, false
 	}
 
 	baseNode = railIRNoVal
 	baseConst = storeOff
 	cur := addrNode
 	for depth := 0; depth < 3; depth++ {
-		if matchScaledIdx(cur) {
-			return baseNode, baseConst, true
+		if ec, okM := matchScaledIdx(cur); okM {
+			return baseNode, baseConst + ec, true
 		}
 		if cur == railIRNoVal || int(cur) >= len(f.nodes) {
 			return railIRNoVal, 0, false
@@ -137,8 +162,8 @@ func (f *irFunc) matchSIMDConstFillAddrPred(addrNode, targetID uint16, inLoop fu
 			return railIRNoVal, 0, false
 		}
 	}
-	if matchScaledIdx(cur) {
-		return baseNode, baseConst, true
+	if ec, okM := matchScaledIdx(cur); okM {
+		return baseNode, baseConst + ec, true
 	}
 	return railIRNoVal, 0, false
 }
