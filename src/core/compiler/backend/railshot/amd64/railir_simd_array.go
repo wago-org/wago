@@ -466,9 +466,9 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 		return false
 	}
 
-	// Helper: compute rem = (limit - jReg) in RAX, require rem >= 16 + step (leaves >=1 scalar iter),
-	// and round vecBytes = (rem - step) & ^15 into RAX.
-	emitRemAndVecBytes := func(a *a64.Asm) int {
+	// Helper: compute rem = (limit - jReg) in RAX, require rem >= vecAlign + step (leaves >=1 scalar iter),
+	// and round vecBytes = (rem - step) & ^(vecAlign-1) into RAX.
+	emitRemAndVecBytes := func(a *a64.Asm, vecAlign int32) int {
 		if hasLimitConst {
 			if limitConst == 0 {
 				a.XorSelf32(RAX)
@@ -486,7 +486,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 		}
 		a.AluRI(5, RAX, int32(step), false)
 		skipUnder := a.JccPlaceholder(condB) // rem < step (also catches jReg == limit)
-		a.AluRI(4, RAX, -16, false)          // AND EAX, ~15
+		a.AluRI(4, RAX, -vecAlign, false)    // AND EAX, ~(vecAlign-1)
 		a.AluRI(7, RAX, 0, false)            // CMP EAX, 0
 		skipZero := a.JccPlaceholder(condE)
 		okJmp := a.JmpPlaceholder()
@@ -728,7 +728,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 				}
 				e.ir.simdClobFP = e.ir.simdClobFP.add(vTmp).add(vDst).add(vSc)
 
-				skipRem := emitRemAndVecBytes(a) // RAX = vecBytes (multiple of 16, >= 16)
+				skipRem := emitRemAndVecBytes(a, 16) // RAX = vecBytes (multiple of 16, >= 16)
 				for i := 0; i < nBorrowed; i++ {
 					a.StoreRsp64(e.simdSaveOff+int32(8*i), borrowed[i])
 				}
@@ -1403,7 +1403,12 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 							}
 
 							a := e.f.a
-							skipRem := emitRemAndVecBytes(a) // RAX = vecBytes
+							useAVX2 := e.f.cpuHas(shared.AMD64AVX2)
+							vecAlign := int32(16)
+							if useAVX2 {
+								vecAlign = 32
+							}
+							skipRem := emitRemAndVecBytes(a, vecAlign) // RAX = vecBytes
 							for i := 0; i < nBorrowed; i++ {
 								a.StoreRsp64(e.simdSaveOff+int32(8*i), borrowed[i])
 							}
@@ -1439,6 +1444,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 							}
 
 							// Splat invariant f64 leaves and optional neg sign-bit mask.
+							// Do all 128-bit SSE2 loads/UNPCKLPD BEFORE any 256-bit VEX ops to avoid AVX-SSE stalls.
 							if hasNeg {
 								e.loadImmFP(negMaskReg, 0x8000_0000_0000_0000, true)
 								a.SseRR(0x66, 0x14, negMaskReg, negMaskReg, false) // UNPCKLPD
@@ -1452,6 +1458,16 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 									a.SseRR(0x66, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPD
 								}
 							}
+							if useAVX2 {
+								if hasNeg {
+									a.YInsertF128(negMaskReg, negMaskReg, negMaskReg, 1)
+								}
+								for i := 0; i < nNodes; i++ {
+									if nodes[i].kind == dagConst || nodes[i].kind == dagInvFP {
+										a.YInsertF128(nodeVReg[i], nodeVReg[i], nodeVReg[i], 1)
+									}
+								}
+							}
 
 							// Convert group offsets to host pointers and advance Phis.
 							for g := 0; g < nGroups; g++ {
@@ -1459,55 +1475,86 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 							}
 							advanceAllStepPhis(a, RAX)
 
-							// Emit 128-bit SSE2 f64x2 DAG vector loop!
+							// Emit 256-bit AVX2 f64x4 or 128-bit SSE2 f64x2 DAG vector loop!
 							loopTop := a.Len()
-							for i := 0; i < nNodes; i++ {
-								n := &nodes[i]
-								vd := nodeVReg[i]
-								switch n.kind {
-								case dagLoad:
-									g := int(n.groupIdx)
-									disp := int32(n.loadOff)
-									a.MovdquLoadDisp(vd, groups[g].ptrReg, disp)
-								case dagAdd, dagMul:
-									op := byte(0x58) // ADDPD
-									if n.kind == dagMul {
-										op = 0x59 // MULPD
+							if useAVX2 {
+								for i := 0; i < nNodes; i++ {
+									n := &nodes[i]
+									vd := nodeVReg[i]
+									switch n.kind {
+									case dagLoad:
+										g := int(n.groupIdx)
+										disp := int32(n.loadOff)
+										a.YMovdquLoadDisp(vd, groups[g].ptrReg, disp)
+									case dagAdd:
+										a.YFPackedAdd(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], true)
+									case dagMul:
+										a.YFPackedMul(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], true)
+									case dagSub:
+										a.YFPackedSub(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], true)
+									case dagDiv:
+										a.YFPackedDiv(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], true)
+									case dagNeg:
+										a.YPxor(vd, nodeVReg[n.arg0], negMaskReg)
 									}
-									r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
-									if vd == r0 {
-										a.SseRR(0x66, op, vd, r1, false)
-									} else if vd == r1 {
-										a.SseRR(0x66, op, vd, r0, false)
-									} else {
-										a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
-										a.SseRR(0x66, op, vd, r1, false)
-									}
-								case dagSub, dagDiv:
-									op := byte(0x5C) // SUBPD
-									if n.kind == dagDiv {
-										op = 0x5E // DIVPD
-									}
-									r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
-									if vd != r0 {
-										a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
-									}
-									a.SseRR(0x66, op, vd, r1, false)
-								case dagNeg:
-									r0 := nodeVReg[n.arg0]
-									if vd != r0 {
-										a.SseRR(0x66, 0x6F, vd, r0, false)
-									}
-									a.SseRR(0x66, 0x57, vd, negMaskReg, false) // XORPD vd, signMask
 								}
+								a.YMovdquStoreDisp(dstPtr, 0, nodeVReg[rootIdx])
+								for g := 0; g < nGroups; g++ {
+									a.AluRI(0, groups[g].ptrReg, 32, true)
+								}
+								a.AluRI(5, RAX, 32, false)
+								brLoop := a.JccPlaceholder(condNE)
+								a.PatchRel32(brLoop, loopTop)
+								a.VZeroUpper()
+							} else {
+								for i := 0; i < nNodes; i++ {
+									n := &nodes[i]
+									vd := nodeVReg[i]
+									switch n.kind {
+									case dagLoad:
+										g := int(n.groupIdx)
+										disp := int32(n.loadOff)
+										a.MovdquLoadDisp(vd, groups[g].ptrReg, disp)
+									case dagAdd, dagMul:
+										op := byte(0x58) // ADDPD
+										if n.kind == dagMul {
+											op = 0x59 // MULPD
+										}
+										r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
+										if vd == r0 {
+											a.SseRR(0x66, op, vd, r1, false)
+										} else if vd == r1 {
+											a.SseRR(0x66, op, vd, r0, false)
+										} else {
+											a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
+											a.SseRR(0x66, op, vd, r1, false)
+										}
+									case dagSub, dagDiv:
+										op := byte(0x5C) // SUBPD
+										if n.kind == dagDiv {
+											op = 0x5E // DIVPD
+										}
+										r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
+										if vd != r0 {
+											a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
+										}
+										a.SseRR(0x66, op, vd, r1, false)
+									case dagNeg:
+										r0 := nodeVReg[n.arg0]
+										if vd != r0 {
+											a.SseRR(0x66, 0x6F, vd, r0, false)
+										}
+										a.SseRR(0x66, 0x57, vd, negMaskReg, false) // XORPD vd, signMask
+									}
+								}
+								a.MovdquStoreDisp(dstPtr, 0, nodeVReg[rootIdx])
+								for g := 0; g < nGroups; g++ {
+									a.AluRI(0, groups[g].ptrReg, 16, true)
+								}
+								a.AluRI(5, RAX, 16, false)
+								brLoop := a.JccPlaceholder(condNE)
+								a.PatchRel32(brLoop, loopTop)
 							}
-							a.MovdquStoreDisp(dstPtr, 0, nodeVReg[rootIdx])
-							for g := 0; g < nGroups; g++ {
-								a.AluRI(0, groups[g].ptrReg, 16, true)
-							}
-							a.AluRI(5, RAX, 16, false)
-							brLoop := a.JccPlaceholder(condNE)
-							a.PatchRel32(brLoop, loopTop)
 
 							restoreOff := a.Len()
 							patchSkips(a, skips, restoreOff)
