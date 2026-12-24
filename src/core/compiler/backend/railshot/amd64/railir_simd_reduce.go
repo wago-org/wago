@@ -535,7 +535,16 @@ func (e *irEmitter) tryEmitSIMDReducePreLoop(hdrID uint16) int {
 		nBail++
 	}
 
-	// Step 1: Remaining step-units - 1 in EAX.
+	exitBlk := uint16(railIRNoBlock)
+	canSkipTail := false
+	if !plan.twoBlock && (plan.step == 1 || plan.cmpOp == irI32Ne) {
+		okPhis := []uint16{plan.idxPhiID, plan.accPhiID, plan.ptrBPhiID}
+		if eb, okE := e.canSkipScalarTail(hdrID, hdrID, []uint16{hdrID}, okPhis); okE {
+			exitBlk, canSkipTail = eb, true
+		}
+	}
+
+	// Step 1: Remaining step-units (- 1 if scalar tail required) in EAX.
 	if limIsConst {
 		if limConst == 0 {
 			a.XorSelf32(RAX)
@@ -559,8 +568,10 @@ func (e *irEmitter) tryEmitSIMDReducePreLoop(hdrID uint16) int {
 		a.TestImm(RAX, uint32(plan.step-1), false)
 		addBail(a.JccPlaceholder(condNE))
 	}
-	a.AluRI(5, RAX, 1, false)
-	addBail(a.JccPlaceholder(condB))
+	if !plan.twoBlock && !canSkipTail {
+		a.AluRI(5, RAX, 1, false)
+		addBail(a.JccPlaceholder(condB))
+	}
 
 	// Step 2: Convert EAX to kBytes (multiple of 32, >= 32).
 	scaleShift := byte(0)
@@ -728,12 +739,38 @@ func (e *irEmitter) tryEmitSIMDReducePreLoop(hdrID uint16) int {
 		a.AluRR(0x31, accReg, RAX, true)
 	}
 
-	bailTarget := a.Len()
-	for i := 0; i < nBail; i++ {
-		a.PatchRel32(bailPatches[i], bailTarget)
-	}
-	if needRCX {
-		a.Pop(RCX)
+	if canSkipTail {
+		if needRCX {
+			a.Pop(RCX)
+		}
+		if limIsConst {
+			if limConst == 0 {
+				a.TestSelf(idxReg, false)
+			} else {
+				a.AluRI(7, idxReg, int32(limConst), false)
+			}
+		} else {
+			a.Cmp32(idxReg, limReg)
+		}
+		jExit := a.JccPlaceholder(condE)
+		e.branchPatches = append(e.branchPatches, irBranchPatch{at: jExit, target: exitBlk, stubIdx: -1})
+		jScalar := a.JmpPlaceholder()
+		bailTarget := a.Len()
+		for i := 0; i < nBail; i++ {
+			a.PatchRel32(bailPatches[i], bailTarget)
+		}
+		if needRCX {
+			a.Pop(RCX)
+		}
+		a.PatchRel32(jScalar, a.Len())
+	} else {
+		bailTarget := a.Len()
+		for i := 0; i < nBail; i++ {
+			a.PatchRel32(bailPatches[i], bailTarget)
+		}
+		if needRCX {
+			a.Pop(RCX)
+		}
 	}
 	scalarOff := a.Len()
 	e.raxVal = railIRNoVal

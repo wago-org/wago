@@ -595,6 +595,108 @@ func (f *irFunc) isSIMDCopyLoop(hdrID uint16) bool {
 	return ok
 }
 
+// canSkipScalarTail reports whether a bottom-tested SIMD pre-loop can jump
+// directly to exitBlk when zero tail iterations remain (kIters == remaining),
+// skipping the scalar loop completely. Requires zero edge moves on condBlk->exitBlk
+// and no outside uses of any loop-defined value except coalesced nextVals of okPhis.
+func (e *irEmitter) canSkipScalarTail(hdrID, condBlk uint16, loopBlks []uint16, okPhis []uint16) (uint16, bool) {
+	cb := &e.ir.blocks[condBlk]
+	if cb.term != irTermBranch || cb.succ0 == cb.succ1 {
+		return railIRNoBlock, false
+	}
+	exitBlk := cb.succ1
+	if exitBlk == hdrID {
+		exitBlk = cb.succ0
+	}
+	if exitBlk == railIRNoBlock || exitBlk == hdrID {
+		return railIRNoBlock, false
+	}
+	if e.hasEdgeMoves(condBlk, exitBlk) {
+		return railIRNoBlock, false
+	}
+	inLoop := func(bid uint16) bool {
+		for _, lb := range loopBlks {
+			if lb == bid {
+				return true
+			}
+		}
+		return false
+	}
+	allowedNext := make([]uint16, 0, len(okPhis))
+	for _, phiID := range okPhis {
+		if phiID == railIRNoVal || int(phiID) >= len(e.ir.nodes) {
+			continue
+		}
+		pnd := &e.ir.nodes[phiID]
+		if pnd.op != irPhi || pnd.physReg == regNone || pnd.homeSlot != railIRNoSlot {
+			continue
+		}
+		pd := &e.ir.phis[pnd.arg0]
+		for k := uint16(0); k < pd.inCount; k++ {
+			inp := e.ir.phiInputs[pd.inStart+uint32(k)]
+			if inp.pred == condBlk && inp.val != railIRNoVal && int(inp.val) < len(e.ir.nodes) {
+				nn := &e.ir.nodes[inp.val]
+				if nn.physReg == pnd.physReg && nn.homeSlot == railIRNoSlot {
+					allowedNext = append(allowedNext, inp.val)
+				}
+			}
+		}
+	}
+	isForbiddenLoopVal := func(v uint16) bool {
+		if v == railIRNoVal || int(v) >= len(e.ir.nodes) {
+			return false
+		}
+		vn := &e.ir.nodes[v]
+		if vn.dead || vn.op.isConst() || !inLoop(vn.block) {
+			return false
+		}
+		for _, okV := range allowedNext {
+			if v == okV {
+				return false
+			}
+		}
+		return true
+	}
+	for _, bid := range e.ir.rpo {
+		if inLoop(bid) {
+			continue
+		}
+		b := &e.ir.blocks[bid]
+		if isForbiddenLoopVal(b.termCond) {
+			return railIRNoBlock, false
+		}
+		for _, pnid := range b.phis {
+			if e.ir.nodes[pnid].dead {
+				continue
+			}
+			pd := &e.ir.phis[e.ir.nodes[pnid].arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				if isForbiddenLoopVal(e.ir.phiInputs[pd.inStart+uint32(k)].val) {
+					return railIRNoBlock, false
+				}
+			}
+		}
+		for _, nid := range b.nodes {
+			nd := &e.ir.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			args, nA, extra := e.ir.nodeArgs(nd)
+			for i := 0; i < nA; i++ {
+				if isForbiddenLoopVal(args[i]) {
+					return railIRNoBlock, false
+				}
+			}
+			for _, av := range extra {
+				if isForbiddenLoopVal(av) {
+					return railIRNoBlock, false
+				}
+			}
+		}
+	}
+	return exitBlk, true
+}
+
 // tryEmitSIMDCopyPreLoop emits a 32B/iter AVX2 (or 16B/iter SSE2) forward copy
 // pre-loop using ONLY scratch registers RAX, RCX, RDX, and XMM0/YMM0.
 // Leaves >= 1 iteration for the scalar loop so all Wasm semantics & traps are exact.
@@ -685,8 +787,16 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	}
 	allowBwd := stepReg != regNone && !plan.isCountDn && plan.cmpOp == irI32Ne && plan.elemSz == 1 && !plan.hasSeparatePtrs && !limIsConst
 	bwdJump := -1
+	exitBlk := uint16(railIRNoBlock)
+	canSkipTail := false
+	if !plan.twoBlock && !allowBwd && (plan.isCountDn || plan.step == 1 || plan.cmpOp == irI32Ne) {
+		okPhis := []uint16{plan.srcPhiID, plan.dstPhiID, plan.cntPhiID, plan.condPhiID}
+		if eb, okE := e.canSkipScalarTail(hdrID, hdrID, []uint16{hdrID}, okPhis); okE {
+			exitBlk, canSkipTail = eb, true
+		}
+	}
 
-	// Step 1: Compute remaining step-units (- 1 for bottom-tested loops) in EAX.
+	// Step 1: Compute remaining step-units (- 1 if scalar tail required) in EAX.
 	if stepReg != regNone {
 		a.AluRI(7, stepReg, 1, false)
 		if allowBwd {
@@ -697,7 +807,7 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	}
 	if plan.isCountDn {
 		a.MovRegReg32(RAX, condReg)
-		if !plan.twoBlock {
+		if !plan.twoBlock && !canSkipTail {
 			a.AluRI(5, RAX, 1, false) // sub eax, 1
 			addBail(a.JccPlaceholder(condB))
 		}
@@ -728,7 +838,7 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			a.TestImm(RAX, uint32(plan.step-1), false)
 			addBail(a.JccPlaceholder(condNE))
 		}
-		if !plan.twoBlock {
+		if !plan.twoBlock && !canSkipTail {
 			a.AluRI(5, RAX, 1, false)
 			addBail(a.JccPlaceholder(condB))
 		}
@@ -849,6 +959,33 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	a.PatchRel32(a.JccPlaceholder(condNE), innerOff)
 	if useAVX2 {
 		a.VZeroUpper()
+	}
+	if canSkipTail {
+		a.Pop(RCX)
+		if plan.isCountDn {
+			a.TestSelf(condReg, false)
+		} else if limIsConst {
+			if limConst == 0 {
+				a.TestSelf(condReg, false)
+			} else {
+				a.AluRI(7, condReg, int32(limConst), false)
+			}
+		} else {
+			a.Cmp32(condReg, limReg)
+		}
+		jExit := a.JccPlaceholder(condE)
+		e.branchPatches = append(e.branchPatches, irBranchPatch{at: jExit, target: exitBlk, stubIdx: -1})
+		jScalar := a.JmpPlaceholder()
+		bailTarget := a.Len()
+		for i := 0; i < nBail; i++ {
+			a.PatchRel32(bailPatches[i], bailTarget)
+		}
+		a.Pop(RCX)
+		a.PatchRel32(jScalar, a.Len())
+		scalarOff := a.Len()
+		e.raxVal = railIRNoVal
+		e.rdxVal = railIRNoVal
+		return scalarOff
 	}
 
 	if allowBwd {

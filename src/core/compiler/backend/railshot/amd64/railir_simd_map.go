@@ -3629,7 +3629,21 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	} else {
 		a.MovRegReg32(RAX, limReg)
 	}
-	leaveOne := !plan.twoBlock && !plan.preIncCond
+	exitBlk := uint16(railIRNoBlock)
+	canSkipTail := false
+	if !plan.twoBlock && !plan.preIncCond && (plan.ivs[plan.condIV].step == 1 || plan.cmpOp == irI32Ne) {
+		okPhis := make([]uint16, 0, plan.nIVs+plan.nAccs)
+		for k := 0; k < plan.nIVs; k++ {
+			okPhis = append(okPhis, plan.ivs[k].phiID)
+		}
+		for ai := 0; ai < plan.nAccs; ai++ {
+			okPhis = append(okPhis, plan.accPhiIDs[ai])
+		}
+		if eb, okE := e.canSkipScalarTail(hdrID, plan.condBlk, plan.loopBlks[:plan.nLoopBlks], okPhis); okE {
+			exitBlk, canSkipTail = eb, true
+		}
+	}
+	leaveOne := !plan.twoBlock && !plan.preIncCond && !canSkipTail
 	if plan.cmpOp == irI32LtS {
 		a.AluRR(0x39, RAX, condReg, false)
 		addEarlyBail(a.JccPlaceholder(condLE))
@@ -4464,6 +4478,39 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	}
 	if poolBytes > 0 {
 		a.AluRI(0, RSP, poolBytes+8, true) // pop pool + saved RAX slot
+	}
+	if canSkipTail {
+		for i := nSaved - 1; i >= 0; i-- {
+			a.Pop(savedRegs[i])
+		}
+		if limIsConst {
+			if limConst == 0 {
+				a.TestSelf(condReg, false)
+			} else {
+				a.AluRI(7, condReg, int32(limConst), false)
+			}
+		} else {
+			a.Cmp32(condReg, limReg)
+		}
+		jExit := a.JccPlaceholder(condE)
+		e.branchPatches = append(e.branchPatches, irBranchPatch{at: jExit, target: exitBlk, stubIdx: -1})
+		jScalar := a.JmpPlaceholder()
+		bailTarget := a.Len()
+		for i := 0; i < nBail; i++ {
+			a.PatchRel32(bailPatches[i], bailTarget)
+		}
+		for i := nSaved - 1; i >= 0; i-- {
+			a.Pop(savedRegs[i])
+		}
+		a.PatchRel32(jScalar, a.Len())
+		a.Align16()
+		scalarOff := a.Len()
+		for i := 0; i < nEarlyBail; i++ {
+			a.PatchRel32(earlyBailPatches[i], scalarOff)
+		}
+		e.raxVal = railIRNoVal
+		e.rdxVal = railIRNoVal
+		return scalarOff
 	}
 
 	bailTarget := a.Len()

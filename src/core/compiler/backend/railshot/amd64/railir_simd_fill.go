@@ -691,6 +691,14 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	}
 
 	// Step 1: Compute remaining step-units - 1 in EAX (leaving >= 1 iter for scalar).
+	exitBlk := uint16(railIRNoBlock)
+	canSkipTail := false
+	if !plan.twoBlock && !plan.isCountDn && (plan.step == 1 || plan.cmpOp == irI32Ne) {
+		okPhis := []uint16{plan.idxPhiID, plan.ptrPhiID}
+		if eb, okE := e.canSkipScalarTail(hdrID, hdrID, []uint16{hdrID}, okPhis); okE {
+			exitBlk, canSkipTail = eb, true
+		}
+	}
 	if plan.isCountDn {
 		a.MovRegReg32(RAX, idxReg)
 		a.AluRI(5, RAX, 1, false) // sub eax, 1
@@ -727,8 +735,10 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			a.TestImm(RAX, uint32(plan.step-1), false)
 			addBail(a.JccPlaceholder(condNE))
 		}
-		a.AluRI(5, RAX, 1, false) // eax -= 1
-		addBail(a.JccPlaceholder(condB))
+		if !canSkipTail {
+			a.AluRI(5, RAX, 1, false) // eax -= 1
+			addBail(a.JccPlaceholder(condB))
+		}
 	}
 
 	// Step 2: Convert EAX to kBytes (multiple of 64, >= 64).
@@ -941,6 +951,19 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	}
 	if useAVX2 {
 		a.VZeroUpper()
+	}
+	if canSkipTail {
+		if limIsConst {
+			if limConst == 0 {
+				a.TestSelf(idxReg, false)
+			} else {
+				a.AluRI(7, idxReg, int32(limConst), false)
+			}
+		} else {
+			a.Cmp32(idxReg, limReg)
+		}
+		jExit := a.JccPlaceholder(condE)
+		e.branchPatches = append(e.branchPatches, irBranchPatch{at: jExit, target: exitBlk, stubIdx: -1})
 	}
 
 	scalarOff := a.Len()
