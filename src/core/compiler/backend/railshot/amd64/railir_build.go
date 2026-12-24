@@ -1527,7 +1527,11 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 				continue
 			}
 			calls++
-			if calls > 2 {
+			maxCalls := 2
+			if len(body) <= 160 {
+				maxCalls = 8
+			}
+			if calls > maxCalls {
 				return false, 0, 0
 			}
 			continue
@@ -1604,6 +1608,8 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 					calleeLoops = 1
 				} else if st == 4 {
 					calleeCalls = -1
+				} else if st == 5 {
+					calleeCalls = 3
 				}
 			} else {
 				okInline, calleeCalls, calleeLoops = b.canInlineCallee(c.BodyBytes)
@@ -1616,15 +1622,18 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 						b.inlineCache[localIdx] = 1
 					} else if calleeCalls < 0 {
 						b.inlineCache[localIdx] = 4
-					} else {
+					} else if calleeCalls <= 2 {
 						b.inlineCache[localIdx] = 2
+					} else {
+						b.inlineCache[localIdx] = 5
 					}
 				}
 			}
 			allowThis := okInline && ((calleeCalls == 0 && calleeLoops == 0) ||
 				(calleeCalls < 0 && calleeLoops == 0 && b.inlineDepth < 2 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 512) || (b.inHotCaller && len(c.BodyBytes) <= 256))) ||
 				(calleeLoops > 0 && calleeCalls == 0 && b.inlineDepth == 0 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 256) || len(c.BodyBytes) <= 160)) ||
-				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && b.inlineDepth < 2 && (b.loopDepth > 0 || b.inHotCaller) && len(c.BodyBytes) <= 224))
+				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && (b.inlineDepth < 2 || (b.inlineDepth < 3 && len(c.BodyBytes) <= 96)) && (b.loopDepth > 0 || b.inHotCaller) && len(c.BodyBytes) <= 224) ||
+				(calleeCalls > 2 && calleeCalls <= 8 && calleeLoops == 0 && b.inlineDepth < 2 && (b.loopDepth > 0 || b.inHotCaller) && len(c.BodyBytes) <= 160))
 			if allowThis {
 				p := len(ft.Params)
 				nLoc := p
@@ -2516,6 +2525,54 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 		case irI32Shl, irI32ShrU, irI32Rotl, irI32Rotr:
 			if (c & 31) == 0 {
 				return lhs, true, nil
+			}
+			// Distribute shr_u(select(c0, c1, cond), k) -> cond!=0 / cond==0 / const
+			// when both select arms are constants yielding 0/1 (or equal) results.
+			if op == irI32ShrU && ln.op == irSelect {
+				a0 := &b.fn.nodes[ln.arg0]
+				a1 := &b.fn.nodes[ln.arg1]
+				sh := c & 31
+				if a0.op == irConstI32 && a1.op == irConstI32 {
+					r0 := uint32(a0.imm64) >> sh
+					r1 := uint32(a1.imm64) >> sh
+					if r0 == r1 {
+						id, err := b.addConst(irConstI32, mtI32, uint64(r0))
+						return id, true, err
+					}
+					if r0 == 1 && r1 == 0 {
+						cnd := &b.fn.nodes[ln.arg2]
+						if cnd.op == irI32Eqz || (cnd.op >= irI32Eq && cnd.op <= irI32GeU) || (cnd.op >= irI64Eq && cnd.op <= irI64GeU) {
+							return ln.arg2, true, nil
+						}
+						z, err := b.addConst(irConstI32, mtI32, 0)
+						if err != nil {
+							return railIRNoVal, false, err
+						}
+						id, err := b.addGVNNode(irNode{op: irI32Ne, typ: mtI32, arg0: ln.arg2, arg1: z}, false)
+						return id, true, err
+					}
+					if r0 == 0 && r1 == 1 {
+						id, err := b.addGVNNode(irNode{op: irI32Eqz, typ: mtI32, arg0: ln.arg2}, false)
+						return id, true, err
+					}
+				} else if sh == 31 && a0.op == irSelect && a1.op == irSelect {
+					a0t, a0f := &b.fn.nodes[a0.arg0], &b.fn.nodes[a0.arg1]
+					a1t, a1f := &b.fn.nodes[a1.arg0], &b.fn.nodes[a1.arg1]
+					if a0t.op == irConstI32 && a0f.op == irConstI32 && a1t.op == irConstI32 && a1f.op == irConstI32 {
+						r0, ok0, err0 := b.tryFoldBinary(irI32ShrU, mtI32, ln.arg0, rhs)
+						if err0 != nil {
+							return railIRNoVal, false, err0
+						}
+						r1, ok1, err1 := b.tryFoldBinary(irI32ShrU, mtI32, ln.arg1, rhs)
+						if err1 != nil {
+							return railIRNoVal, false, err1
+						}
+						if ok0 && ok1 {
+							id, err := b.addNode(irNode{op: irSelect, typ: mtI32, arg0: r0, arg1: r1, arg2: ln.arg2})
+							return id, true, err
+						}
+					}
+				}
 			}
 		case irI32Mul:
 			if c == 1 {

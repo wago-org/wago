@@ -2599,13 +2599,52 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 			}
 			d := e.destGP(nd, RAX)
 			if wantRem {
-				a.ImulRRI(RCX, RAX, sc32, false)
-				if d != r0 {
-					a.MovRegReg32(d, r0)
+				if ad&(ad-1) == 0 {
+					sh := byte(bits.TrailingZeros64(ad))
+					if neg {
+						a.Neg(RAX, false)
+					}
+					a.MovRegReg32(RCX, RAX)
+					a.ShiftImm(4, RCX, sh, false) // RCX = q_pos << sh (exact, no IMUL)
+					if d != r0 {
+						a.MovRegReg32(d, r0)
+					}
+					a.AluRR(0x29, d, RCX, false)
+				} else {
+					a.ImulRRI(RCX, RAX, sc32, false)
+					if d != r0 {
+						a.MovRegReg32(d, r0)
+					}
+					a.AluRR(0x29, d, RCX, false)
 				}
-				a.AluRR(0x29, d, RCX, false)
 			} else if d != RAX {
 				a.MovRegReg32(d, RAX)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+	} else if bNd.op == irConstI64 && w && signed {
+		sc64 := int64(bNd.imm64)
+		if sc64 >= 2 && (sc64&(sc64-1)) == 0 {
+			sh := byte(bits.TrailingZeros64(uint64(sc64)))
+			r0 := e.loadGP(nd.arg0, RDX)
+			a.MovReg64(RAX, r0)
+			a.ShiftImm(7, RAX, 63, true) // sign mask
+			if sh < 64 {
+				a.ShiftImm(5, RAX, 64-sh, true) // bias = (2^sh - 1) if r0 < 0 else 0
+			}
+			a.AluRR(0x01, RAX, r0, true) // RAX = r0 + bias
+			a.ShiftImm(7, RAX, sh, true) // RAX = q
+			d := e.destGP(nd, RAX)
+			if wantRem {
+				a.MovReg64(RCX, RAX)
+				a.ShiftImm(4, RCX, sh, true) // RCX = q << sh
+				if d != r0 {
+					a.MovReg64(d, r0)
+				}
+				a.AluRR(0x29, d, RCX, true) // d = r0 - (q << sh)
+			} else if d != RAX {
+				a.MovReg64(d, RAX)
 			}
 			e.commitGP(nd, d)
 			return

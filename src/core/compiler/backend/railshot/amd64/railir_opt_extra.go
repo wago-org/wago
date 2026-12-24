@@ -370,6 +370,23 @@ func (f *irFunc) ifConvertDiamonds() bool {
 			return true
 		}
 		if !nd.op.isPure() {
+			// Power-of-2 constant div/rem can never trap and lowers to cheap shifts.
+			switch nd.op {
+			case irI32DivS, irI32DivU, irI32RemS, irI32RemU:
+				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+					d := int32(f.nodes[nd.arg1].imm64)
+					if d > 0 && (d&(d-1)) == 0 {
+						return true
+					}
+				}
+			case irI64DivS, irI64DivU, irI64RemS, irI64RemU:
+				if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI64 {
+					d := int64(f.nodes[nd.arg1].imm64)
+					if d > 0 && (d&(d-1)) == 0 {
+						return true
+					}
+				}
+			}
 			return false
 		}
 		switch nd.op {
@@ -379,7 +396,7 @@ func (f *irFunc) ifConvertDiamonds() bool {
 		return true
 	}
 	anyChanged := false
-	for pass := 0; pass < 3; pass++ {
+	for pass := 0; pass < 8; pass++ {
 		changed := false
 		deadBlk := make([]bool, len(f.blocks))
 		for _, headID := range f.rpo {
