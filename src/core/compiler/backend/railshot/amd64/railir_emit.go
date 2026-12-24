@@ -4758,6 +4758,9 @@ func tryCompileRailIR(
 		ir.lowerLoopConstDivRem()
 		ir.foldKnownBoundOffsets()
 		ir.runLICM(guardMode, idomValid, calleeClobbers)
+		if ir.reassociateLoopAdds() {
+			ir.runDCE()
+		}
 		if ir.distributeLoopAddrShifts() {
 			ir.runDCE()
 		}

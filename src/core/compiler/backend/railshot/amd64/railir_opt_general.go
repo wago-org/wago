@@ -2858,6 +2858,87 @@ func (f *irFunc) dupTinyLoopLatches() {
 	}
 }
 
+// reassociateLoopAdds folds chained constant additions inside loops:
+//
+//	add(add(x, c1), c2) -> add(x, c1 + c2)   (exact mod 2^32)
+//
+// This breaks serial dependency chains and exposes combined offsets to load/store
+// addressing without increasing register pressure.
+func (f *irFunc) reassociateLoopAdds() bool {
+	if !f.hasAnyLoop || len(f.nodes) == 0 {
+		return false
+	}
+	changed := false
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		var newNodes []uint16
+		for idx, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op != irI32Add || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal {
+				if newNodes != nil {
+					newNodes = append(newNodes, nid)
+				}
+				continue
+			}
+			var innerID uint16 = railIRNoVal
+			var c2 uint32
+			if f.nodes[nd.arg1].op == irConstI32 && !f.nodes[nd.arg0].op.isConst() {
+				innerID = nd.arg0
+				c2 = uint32(f.nodes[nd.arg1].imm64)
+			} else if f.nodes[nd.arg0].op == irConstI32 && !f.nodes[nd.arg1].op.isConst() {
+				innerID = nd.arg1
+				c2 = uint32(f.nodes[nd.arg0].imm64)
+			}
+			if innerID == railIRNoVal || int(innerID) >= len(f.nodes) {
+				if newNodes != nil {
+					newNodes = append(newNodes, nid)
+				}
+				continue
+			}
+			inNd := &f.nodes[innerID]
+			if inNd.dead || inNd.op != irI32Add || inNd.block != bid || inNd.arg0 == railIRNoVal || inNd.arg1 == railIRNoVal {
+				if newNodes != nil {
+					newNodes = append(newNodes, nid)
+				}
+				continue
+			}
+			var xID uint16 = railIRNoVal
+			var c1 uint32
+			if f.nodes[inNd.arg1].op == irConstI32 && !f.nodes[inNd.arg0].op.isConst() {
+				xID = inNd.arg0
+				c1 = uint32(f.nodes[inNd.arg1].imm64)
+			} else if f.nodes[inNd.arg0].op == irConstI32 && !f.nodes[inNd.arg1].op.isConst() {
+				xID = inNd.arg1
+				c1 = uint32(f.nodes[inNd.arg0].imm64)
+			}
+			if xID != railIRNoVal {
+				if newNodes == nil {
+					newNodes = make([]uint16, 0, len(b.nodes)+4)
+					newNodes = append(newNodes, b.nodes[:idx]...)
+				}
+				cSumID := uint16(len(f.nodes))
+				f.nodes = append(f.nodes, irNode{
+					op: irConstI32, typ: mtI32, imm64: uint64(c1 + c2), block: bid,
+					physReg: regNone, homeSlot: railIRNoSlot, remat: true,
+				})
+				newNodes = append(newNodes, cSumID, nid)
+				nd = &f.nodes[nid]
+				nd.arg0 = xID
+				nd.arg1 = cSumID
+				changed = true
+				continue
+			}
+			if newNodes != nil {
+				newNodes = append(newNodes, nid)
+			}
+		}
+		if newNodes != nil {
+			b.nodes = newNodes
+		}
+	}
+	return changed
+}
+
 // distributeLoopAddrShifts distributes constant shifts/power-of-two multiplies
 // over additions/subtractions inside loops:
 //
