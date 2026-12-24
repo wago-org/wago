@@ -4748,7 +4748,14 @@ func tryCompileRailIR(
 			}
 		}
 	}
-	if ir.ifConvertDiamonds() {
+	if ir.lowerTwoTargetBrTables() {
+		idomValid = false
+		if ir.mergeSinglePredBlocks() {
+			idomValid = false
+		}
+	}
+	allowCondStore := len(m.Memories) == 0 || !m.Memories[0].Shared
+	if ir.ifConvertDiamonds(allowCondStore) {
 		idomValid = false
 		if ir.mergeSinglePredBlocks() {
 			idomValid = false

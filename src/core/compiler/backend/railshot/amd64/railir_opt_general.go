@@ -3167,3 +3167,160 @@ func (f *irFunc) distributeLoopAddrShifts() bool {
 	}
 	return anyChanged
 }
+
+// lowerTwoTargetBrTables lowers any irTermBrTable with <= 2 distinct targets
+// (default + at most 1 alternate target, tableCount <= 32) into a direct
+// irTermJump or branchless compare/bitmask irTermBranch. This eliminates
+// indirect jump tables for small 2-outcome switches and unlocks downstream
+// if-conversion (ifConvertDiamonds) and predicated AVX2 vectorization.
+func (f *irFunc) lowerTwoTargetBrTables() bool {
+	changed := false
+	dedupPredInSucc := func(predBlk, succBlk uint16) {
+		sb := &f.blocks[succBlk]
+		seen := false
+		w := 0
+		for _, p := range sb.preds {
+			if p == predBlk {
+				if seen {
+					continue
+				}
+				seen = true
+			}
+			sb.preds[w] = p
+			w++
+		}
+		sb.preds = sb.preds[:w]
+		for _, pnid := range sb.phis {
+			phi := &f.phis[f.nodes[pnid].arg0]
+			seenPhi := false
+			pw := uint16(0)
+			for k := uint16(0); k < phi.inCount; k++ {
+				in := f.phiInputs[phi.inStart+uint32(k)]
+				if in.pred == predBlk {
+					if seenPhi {
+						continue
+					}
+					seenPhi = true
+				}
+				f.phiInputs[phi.inStart+uint32(pw)] = in
+				pw++
+			}
+			phi.inCount = pw
+		}
+	}
+
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.term != irTermBrTable || b.termCond == railIRNoVal || b.succ0 == railIRNoBlock {
+			continue
+		}
+		idxID := b.termCond
+		if int(idxID) >= len(f.nodes) || f.nodes[idxID].typ != mtI32 {
+			continue
+		}
+		def := b.succ0
+		cnt := b.tableCount
+		alt := railIRNoBlock
+		multi := false
+		for k := uint32(0); k < cnt; k++ {
+			t := f.tableTargets[b.tableStart+k]
+			if t != def {
+				if alt == railIRNoBlock {
+					alt = t
+				} else if t != alt {
+					multi = true
+					break
+				}
+			}
+		}
+		if multi {
+			continue
+		}
+		if alt == railIRNoBlock {
+			b.term = irTermJump
+			b.succ0 = def
+			b.succ1 = railIRNoBlock
+			b.termCond = railIRNoVal
+			b.tableCount = 0
+			dedupPredInSucc(bid, def)
+			changed = true
+			continue
+		}
+		if cnt > 32 || len(f.nodes)+8 >= int(railIRNoVal) {
+			continue
+		}
+		var mask uint32
+		firstBit, lastBit, bitCount := -1, -1, 0
+		b0, b1 := -1, -1
+		for k := uint32(0); k < cnt; k++ {
+			if f.tableTargets[b.tableStart+k] == alt {
+				mask |= uint32(1) << k
+				if firstBit < 0 {
+					firstBit = int(k)
+					b0 = int(k)
+				} else if b1 < 0 {
+					b1 = int(k)
+				}
+				lastBit = int(k)
+				bitCount++
+			}
+		}
+		if bitCount == 0 {
+			continue
+		}
+
+		emitConst := func(v uint32) uint16 {
+			id := uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op: irConstI32, typ: mtI32, imm64: uint64(v), block: bid,
+				physReg: regNone, homeSlot: railIRNoSlot, remat: true,
+			})
+			b.nodes = append(b.nodes, id)
+			return id
+		}
+		emitBin := func(op irOp, a0, a1 uint16) uint16 {
+			id := uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op: op, typ: mtI32, arg0: a0, arg1: a1, block: bid,
+				physReg: regNone, homeSlot: railIRNoSlot,
+			})
+			b.nodes = append(b.nodes, id)
+			return id
+		}
+
+		var condID uint16
+		switch {
+		case bitCount == 1:
+			condID = emitBin(irI32Eq, idxID, emitConst(uint32(b0)))
+		case lastBit-firstBit+1 == bitCount:
+			if firstBit == 0 {
+				condID = emitBin(irI32LeU, idxID, emitConst(uint32(lastBit)))
+			} else {
+				sub := emitBin(irI32Sub, idxID, emitConst(uint32(firstBit)))
+				condID = emitBin(irI32LeU, sub, emitConst(uint32(lastBit-firstBit)))
+			}
+		case bitCount == 2:
+			eq0 := emitBin(irI32Eq, idxID, emitConst(uint32(b0)))
+			eq1 := emitBin(irI32Eq, idxID, emitConst(uint32(b1)))
+			condID = emitBin(irI32Or, eq0, eq1)
+		default:
+			// Avoid variable-shift bitmask (irI32ShrU) because it requires RCX
+			// on AMD64 and would disable the 12th allocatable GP register across
+			// the entire function.
+			continue
+		}
+
+		b.term = irTermBranch
+		b.termCond = condID
+		b.succ0 = alt
+		b.succ1 = def
+		b.tableCount = 0
+		dedupPredInSucc(bid, alt)
+		dedupPredInSucc(bid, def)
+		changed = true
+	}
+	if changed {
+		f.computeRPO()
+	}
+	return changed
+}

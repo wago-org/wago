@@ -361,7 +361,7 @@ func (f *irFunc) foldSwitchChainsToBrTable() bool {
 // (ARM64 CSEL/FCSEL), eliminating branch mispredictions in binary search,
 // clamping, min/max, and ring-buffer wraparound, and collapsing multi-block
 // loop bodies into single blocks for LICM and loop rotation.
-func (f *irFunc) ifConvertDiamonds() bool {
+func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 	if len(f.blocks) < 3 || len(f.rpo) < 3 {
 		return false
 	}
@@ -454,6 +454,7 @@ func (f *irFunc) ifConvertDiamonds() bool {
 			var thenID, elseID, mergeID uint16 = railIRNoBlock, railIRNoBlock, railIRNoBlock
 			twoArm := false
 			condTrueIsThen := true
+			var condStoreID, condStoreOldLoad uint16 = railIRNoVal, railIRNoVal
 
 			hasPred := func(m *irBlock, p uint16) bool {
 				for _, x := range m.preds {
@@ -494,6 +495,132 @@ func (f *irFunc) ifConvertDiamonds() bool {
 					if !m.isLoopHdr && len(m.preds) >= 2 && hasPred(m, headID) && hasPred(m, s1) {
 						if ok1, c1 := isPureArm(s1, s0, true); ok1 && c1 <= 3 {
 							thenID, mergeID, condTrueIsThen = s1, s0, false
+						}
+					}
+				}
+			}
+			// Case 3: Conditional store after unconditional load of the exact same
+			// address & width in head (`old = *p; if (c) *p = v` -> `*p = select(v, old, c)`).
+			// Safe in single-threaded Wasm (non-shared memory): the preceding load
+			// already proved `*p` is in-bounds and writable.
+			if mergeID == railIRNoBlock && allowCondStore && len(f.nodes)+2 < railIRMaxNodes {
+				matchCondStoreArm := func(armID, mID uint16) (uint16, uint16, bool) {
+					if deadBlk[armID] {
+						return railIRNoVal, railIRNoVal, false
+					}
+					arm := &f.blocks[armID]
+					if arm.isLoopHdr || len(arm.preds) != 1 || arm.preds[0] != headID || len(arm.phis) != 0 ||
+						arm.term != irTermJump || arm.succ0 != mID {
+						return railIRNoVal, railIRNoVal, false
+					}
+					stID := uint16(railIRNoVal)
+					pureCost := 0
+					for _, nid := range arm.nodes {
+						nd := &f.nodes[nid]
+						if nd.dead || nd.op.isConst() || nd.op == irNop {
+							continue
+						}
+						if nd.op == irStore {
+							if stID != railIRNoVal || nd.arg1 == railIRNoVal || (nd.sub&irMemFlagMask) != 0 {
+								return railIRNoVal, railIRNoVal, false
+							}
+							switch nd.sub {
+							case irMemI32, irMemI64, irMemF32, irMemF64:
+							default:
+								return railIRNoVal, railIRNoVal, false
+							}
+							stID = nid
+							continue
+						}
+						if !isPureSpeculable(nd) {
+							return railIRNoVal, railIRNoVal, false
+						}
+						pureCost++
+						if pureCost > 2 {
+							return railIRNoVal, railIRNoVal, false
+						}
+					}
+					if stID == railIRNoVal {
+						return railIRNoVal, railIRNoVal, false
+					}
+					st := &f.nodes[stID]
+					wantTyp := f.nodes[st.arg1].typ
+					// Scan head backward for an unconditional irLoad of the exact same address/width
+					// with no intervening stores/calls.
+					for hi := len(head.nodes) - 1; hi >= 0; hi-- {
+						hnid := head.nodes[hi]
+						hnd := &f.nodes[hnid]
+						if hnd.dead || hnd.op.isConst() || hnd.op == irNop {
+							continue
+						}
+						if hnd.op == irLoad {
+							if hnd.arg0 == st.arg0 && hnd.imm32 == st.imm32 && hnd.sub == st.sub && hnd.typ == wantTyp {
+								return stID, hnid, true
+							}
+							continue
+						}
+						if !hnd.op.isPure() {
+							break
+						}
+					}
+					return railIRNoVal, railIRNoVal, false
+				}
+				isEmptyArm := func(armID, mID uint16) bool {
+					if deadBlk[armID] {
+						return false
+					}
+					arm := &f.blocks[armID]
+					if arm.isLoopHdr || len(arm.preds) != 1 || arm.preds[0] != headID || len(arm.phis) != 0 ||
+						arm.term != irTermJump || arm.succ0 != mID {
+						return false
+					}
+					for _, nid := range arm.nodes {
+						nd := &f.nodes[nid]
+						if !nd.dead && !nd.op.isConst() && nd.op != irNop {
+							return false
+						}
+					}
+					return true
+				}
+				hasNoLivePhis := func(m *irBlock) bool {
+					for _, pnid := range m.phis {
+						if !f.nodes[pnid].dead {
+							return false
+						}
+					}
+					return true
+				}
+				if b0.term == irTermJump && b1.term == irTermJump && b0.succ0 == b1.succ0 && b0.succ0 != railIRNoBlock {
+					mID := b0.succ0
+					if mID != headID && mID != s0 && mID != s1 && !deadBlk[mID] {
+						m := &f.blocks[mID]
+						if !m.isLoopHdr && len(m.preds) == 2 && hasPred(m, s0) && hasPred(m, s1) && hasNoLivePhis(m) {
+							if stID, oldID, okS := matchCondStoreArm(s0, mID); okS && isEmptyArm(s1, mID) {
+								thenID, elseID, mergeID, twoArm, condTrueIsThen = s0, s1, mID, true, true
+								condStoreID, condStoreOldLoad = stID, oldID
+							} else if stID, oldID, okS := matchCondStoreArm(s1, mID); okS && isEmptyArm(s0, mID) {
+								thenID, elseID, mergeID, twoArm, condTrueIsThen = s1, s0, mID, true, false
+								condStoreID, condStoreOldLoad = stID, oldID
+							}
+						}
+					}
+				}
+				if mergeID == railIRNoBlock {
+					if b0.term == irTermJump && b0.succ0 == s1 && !deadBlk[s1] {
+						m := &f.blocks[s1]
+						if !m.isLoopHdr && len(m.preds) == 2 && hasPred(m, headID) && hasPred(m, s0) && hasNoLivePhis(m) {
+							if stID, oldID, okS := matchCondStoreArm(s0, s1); okS {
+								thenID, mergeID, condTrueIsThen = s0, s1, true
+								condStoreID, condStoreOldLoad = stID, oldID
+							}
+						}
+					} else if b1.term == irTermJump && b1.succ0 == s0 && !deadBlk[s0] {
+						m := &f.blocks[s0]
+						if !m.isLoopHdr && len(m.preds) == 2 && hasPred(m, headID) && hasPred(m, s1) && hasNoLivePhis(m) {
+							if stID, oldID, okS := matchCondStoreArm(s1, s0); okS {
+								thenID, mergeID, condTrueIsThen = s1, s0, false
+								condStoreID, condStoreOldLoad = stID, oldID
+							}
 						}
 					}
 				}
@@ -557,13 +684,32 @@ func (f *irFunc) ifConvertDiamonds() bool {
 				}
 			}
 
-			// 1. Move pure arm nodes into headBlk.
+			// 1. Move pure arm nodes into headBlk (and rewrite conditional store to select+store).
 			condID := head.termCond
 			for _, nid := range f.blocks[thenID].nodes {
-				if !f.nodes[nid].dead {
+				if f.nodes[nid].dead {
+					continue
+				}
+				if nid == condStoreID {
+					st := &f.nodes[nid]
+					tVal, fVal := st.arg1, condStoreOldLoad
+					if !condTrueIsThen {
+						tVal, fVal = condStoreOldLoad, st.arg1
+					}
+					selID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: irSelect, typ: f.nodes[tVal].typ,
+						arg0: tVal, arg1: fVal, arg2: condID,
+						block: headID, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					head.nodes = append(head.nodes, selID)
+					f.nodes[nid].arg1 = selID
 					f.nodes[nid].block = headID
 					head.nodes = append(head.nodes, nid)
+					continue
 				}
+				f.nodes[nid].block = headID
+				head.nodes = append(head.nodes, nid)
 			}
 			f.blocks[thenID].nodes = f.blocks[thenID].nodes[:0]
 			if twoArm {

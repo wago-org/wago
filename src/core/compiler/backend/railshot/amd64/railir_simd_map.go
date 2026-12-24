@@ -96,6 +96,39 @@ type simdMapPlan struct {
 	dstMemOff [4]uint32
 }
 
+// matchWrap64MagicDivU matches lowerLoopConstDivRem's 64-bit magic unsigned
+// division sequence: i32.wrap_i64(i64.umulh(i64.extend_i32_u(x), mag64)) == uint32(x) / d.
+func matchWrap64MagicDivU(f *irFunc, nd *irNode) (uint16, uint32, bool) {
+	if nd.op != irI32WrapI64 || nd.arg0 == railIRNoVal || int(nd.arg0) >= len(f.nodes) {
+		return railIRNoVal, 0, false
+	}
+	um := &f.nodes[nd.arg0]
+	if um.dead || um.op != irI64Umulh || um.sub != 0 || um.arg0 == railIRNoVal || um.arg1 == railIRNoVal {
+		return railIRNoVal, 0, false
+	}
+	var extID uint16
+	var mag64 uint64
+	if f.nodes[um.arg0].op == irI64ExtendI32U && f.nodes[um.arg1].op == irConstI64 {
+		extID, mag64 = um.arg0, f.nodes[um.arg1].imm64
+	} else if f.nodes[um.arg1].op == irI64ExtendI32U && f.nodes[um.arg0].op == irConstI64 {
+		extID, mag64 = um.arg1, f.nodes[um.arg0].imm64
+	} else {
+		return railIRNoVal, 0, false
+	}
+	if mag64 <= 2 {
+		return railIRNoVal, 0, false
+	}
+	d64 := (^uint64(0)) / (mag64 - 1)
+	if d64 < 2 || d64 > 0xFFFFFFFF || (^uint64(0))/d64+1 != mag64 {
+		return railIRNoVal, 0, false
+	}
+	ext := &f.nodes[extID]
+	if ext.dead || ext.arg0 == railIRNoVal {
+		return railIRNoVal, 0, false
+	}
+	return ext.arg0, uint32(d64), true
+}
+
 func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 	var plan simdMapPlan
 	hdr := &f.blocks[hdrID]
@@ -927,6 +960,31 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 				dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: -1, arg2: -1}
 				nDry++
 				return id
+			case irI32WrapI64:
+				xID, d, okW := matchWrap64MagicDivU(f, nd)
+				if !okW {
+					return -1
+				}
+				a0 := checkVal(xID, depth+1)
+				if a0 < 0 || nDry+2 >= len(dry) {
+					return -1
+				}
+				if d&(d-1) == 0 {
+					id := int8(nDry)
+					dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: -1, arg2: -1}
+					nDry++
+					return id
+				}
+				if needScratch < 2 {
+					needScratch = 2
+				}
+				mIdx := int8(nDry)
+				dry[nDry] = dryNode{nid: railIRNoVal, hoist: true, arg0: -1, arg1: -1, arg2: -1}
+				nDry++
+				id := int8(nDry)
+				dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: mIdx, arg2: -1}
+				nDry++
+				return id
 			case irI32Umulh:
 				if nd.arg1 == railIRNoVal || f.nodes[nd.arg1].op != irConstI32 || nd.sub > 31 {
 					return -1
@@ -1215,7 +1273,11 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 			liveTemp -= freed - 1
 		}
 	}
-	if baseYMM+nHoistConst+peakTemp > 14 && baseYMM+2+peakTemp > 14 {
+	maxYMM := 14
+	if elemTyp == mtI32 {
+		maxYMM = 16
+	}
+	if baseYMM+nHoistConst+peakTemp > maxYMM && baseYMM+2+peakTemp > maxYMM {
 		return plan, false
 	}
 
@@ -1765,6 +1827,59 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				}
 				idx := nNodes
 				nodes[idx] = mapNode{kind: mapUmulh, nid: nid, arg0: a0, arg1: a1, arg2: -1, shiftImm: nd.sub}
+				nNodes++
+				return int8(idx)
+			case irI32WrapI64:
+				xID, c, okW := matchWrap64MagicDivU(e.ir, nd)
+				if !okW {
+					dagOK = false
+					return -1
+				}
+				a0 := buildAsInt(xID)
+				if !dagOK {
+					return -1
+				}
+				if c&(c-1) == 0 {
+					if nNodes >= len(nodes) {
+						dagOK = false
+						return -1
+					}
+					idx := nNodes
+					nodes[idx] = mapNode{kind: mapShrUImm, nid: nid, arg0: a0, arg1: -1, arg2: -1, shiftImm: byte(bits.TrailingZeros32(c))}
+					nNodes++
+					return int8(idx)
+				}
+				if needScratch < 2 {
+					needScratch = 2
+				}
+				magic, shift, addN := railcore.MagicU(uint64(c), 32)
+				mIdx := int8(-1)
+				mU64 := uint64(uint32(magic))
+				for i := 0; i < nNodes; i++ {
+					if nodes[i].kind == mapConst && uint32(nodes[i].imm64) == uint32(magic) {
+						mIdx = int8(i)
+						break
+					}
+				}
+				if mIdx < 0 {
+					if nNodes >= len(nodes) {
+						dagOK = false
+						return -1
+					}
+					mIdx = int8(nNodes)
+					nodes[nNodes] = mapNode{kind: mapConst, nid: railIRNoVal, arg0: -1, arg1: -1, arg2: -1, imm64: mU64}
+					nNodes++
+				}
+				if nNodes >= len(nodes) {
+					dagOK = false
+					return -1
+				}
+				shFlag := byte(shift)
+				if addN {
+					shFlag |= 0x80
+				}
+				idx := nNodes
+				nodes[idx] = mapNode{kind: mapDivUConst, nid: nid, arg0: a0, arg1: mIdx, arg2: -1, shiftImm: shFlag}
 				nNodes++
 				return int8(idx)
 			case irI32DivS, irI32RemS:
