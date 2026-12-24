@@ -30,6 +30,7 @@ type simdCopyPlan struct {
 	cntPhiID        uint16 // countdown Phi (-1) if separate counter, else railIRNoVal
 	condPhiID       uint16 // which Phi drives the loop condition (cntPhiID, dstPhiID, srcPhiID, or idxPhiID)
 	step            int64  // step of condPhiID (+1/+2/+4/+8 or -1)
+	stepNode        uint16 // railIRNoVal for constant step, or loop-invariant node guarded to == 1
 	cmpOp           irOp   // normalized continue condition: irI32LtU, irI32LtS, irI32Ne
 	limNode         uint16 // loop-invariant limit node, or railIRNoVal for countdown != 0
 	isCountDn       bool
@@ -100,9 +101,10 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 
 	// Collect 1..3 stepping mtI32 Phis.
 	type stepPhiInfo struct {
-		phiID  uint16
-		nextID uint16
-		step   int64
+		phiID    uint16
+		nextID   uint16
+		step     int64
+		stepNode uint16
 	}
 	var stepPhis [3]stepPhiInfo
 	nStep := 0
@@ -132,12 +134,25 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			return plan, false
 		}
 		st := int64(0)
+		var stNode uint16 = railIRNoVal
 		switch nextNd.op {
 		case irI32Add:
 			if nextNd.arg0 == pnid && f.nodes[nextNd.arg1].op == irConstI32 {
 				st = int64(int32(f.nodes[nextNd.arg1].imm64))
 			} else if nextNd.arg1 == pnid && f.nodes[nextNd.arg0].op == irConstI32 {
 				st = int64(int32(f.nodes[nextNd.arg0].imm64))
+			} else if nextNd.arg0 == pnid && nextNd.arg1 != railIRNoVal {
+				on := &f.nodes[nextNd.arg1]
+				if !on.dead && on.typ == mtI32 && on.block != hdrID && on.block != bodyID {
+					st = 1
+					stNode = nextNd.arg1
+				}
+			} else if nextNd.arg1 == pnid && nextNd.arg0 != railIRNoVal {
+				on := &f.nodes[nextNd.arg0]
+				if !on.dead && on.typ == mtI32 && on.block != hdrID && on.block != bodyID {
+					st = 1
+					stNode = nextNd.arg0
+				}
 			}
 		case irI32Sub:
 			if nextNd.arg0 == pnid && f.nodes[nextNd.arg1].op == irConstI32 {
@@ -147,7 +162,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 && st != -1 {
 			return plan, false
 		}
-		stepPhis[nStep] = stepPhiInfo{phiID: pnid, nextID: bv, step: st}
+		stepPhis[nStep] = stepPhiInfo{phiID: pnid, nextID: bv, step: st, stepNode: stNode}
 		nStep++
 	}
 	if nStep == 0 {
@@ -404,6 +419,9 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			return plan, false
 		}
 		sp := stepPhis[0]
+		if sp.stepNode != railIRNoVal && elemSz != 1 {
+			return plan, false
+		}
 		sbn, shb, sbc, dbn, dhb, dbc, okP := matchAllPairs(sp.phiID, sp.step, sp.phiID, sp.step)
 		if !okP {
 			return plan, false
@@ -417,6 +435,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			cntPhiID:        railIRNoVal,
 			condPhiID:       sp.phiID,
 			step:            sp.step,
+			stepNode:        sp.stepNode,
 			cmpOp:           cmpOp,
 			limNode:         limNode,
 			isCountDn:       false,
@@ -433,6 +452,11 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 
 	// Pointer-stepping mode (2 or 3 Phis):
 	// Identify srcPhi and dstPhi among forward Phis stepping by +elemSz.
+	for i := 0; i < nStep; i++ {
+		if stepPhis[i].stepNode != railIRNoVal {
+			return plan, false
+		}
+	}
 	var srcPhi, dstPhi uint16 = railIRNoVal, railIRNoVal
 	var cntPhi uint16 = railIRNoVal
 	var sbn, shb, dbn, dhb uint16 = railIRNoVal, railIRNoVal, railIRNoVal, railIRNoVal
@@ -482,6 +506,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		cntPhiID:        cntPhi,
 		condPhiID:       stepPhis[condIdx].phiID,
 		step:            stepPhis[condIdx].step,
+		stepNode:        railIRNoVal,
 		cmpOp:           cmpOp,
 		limNode:         limNode,
 		isCountDn:       isCountDn,
@@ -567,7 +592,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	srcHostReg, ok2 := getInvReg(plan.srcHostBase)
 	dstBaseReg, ok3 := getInvReg(plan.dstBaseNode)
 	dstHostReg, ok4 := getInvReg(plan.dstHostBase)
-	if !ok1 || !ok2 || !ok3 || !ok4 {
+	stepReg, ok5 := getInvReg(plan.stepNode)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
 		return -1
 	}
 	// If either side uses an irHostBase/irHostConstBase, bail on overlap check simplicity unless both use RBX.
@@ -589,11 +615,17 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		nBail++
 	}
 
-	// Step 1: Compute remaining step-units - 1 in EAX (leaving >= 1 iter for scalar).
+	// Step 1: Compute remaining step-units (- 1 for bottom-tested loops) in EAX.
+	if stepReg != regNone {
+		a.AluRI(7, stepReg, 1, false)
+		addBail(a.JccPlaceholder(condNE))
+	}
 	if plan.isCountDn {
 		a.MovRegReg32(RAX, condReg)
-		a.AluRI(5, RAX, 1, false) // sub eax, 1
-		addBail(a.JccPlaceholder(condB))
+		if !plan.twoBlock {
+			a.AluRI(5, RAX, 1, false) // sub eax, 1
+			addBail(a.JccPlaceholder(condB))
+		}
 	} else {
 		if limIsConst {
 			if limConst == 0 {
@@ -621,8 +653,10 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			a.TestImm(RAX, uint32(plan.step-1), false)
 			addBail(a.JccPlaceholder(condNE))
 		}
-		a.AluRI(5, RAX, 1, false)
-		addBail(a.JccPlaceholder(condB))
+		if !plan.twoBlock {
+			a.AluRI(5, RAX, 1, false)
+			addBail(a.JccPlaceholder(condB))
+		}
 	}
 
 	// Step 2: Convert EAX to kBytes (multiple of chunk, >= chunk).
