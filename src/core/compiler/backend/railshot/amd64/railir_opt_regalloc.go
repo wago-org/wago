@@ -1669,27 +1669,32 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 		}
 		hdr.nodes = kept
 		// Also hoist loop-invariant pure ops and unaliased global.get from the
-		// unconditional loop body block when hdr is a while/for loop-exit guard.
-		if hdr.term == irTermBranch {
-			bodyBlk := railIRNoBlock
-			s0In := hdr.succ0 != railIRNoBlock && hdr.succ0 != hdrID && inLoop[hdr.succ0]
-			s1In := hdr.succ1 != railIRNoBlock && hdr.succ1 != hdrID && inLoop[hdr.succ1]
-			if s0In && !s1In && len(f.blocks[hdr.succ0].preds) == 1 {
-				bodyBlk = hdr.succ0
-			} else if s1In && !s0In && len(f.blocks[hdr.succ1].preds) == 1 {
-				bodyBlk = hdr.succ1
+		// unconditional loop body spine (following single-pred jumps and
+		// cold-trap bounds-check branches like `if (i >= len) unreachable`).
+		{
+			var startBlk uint16 = railIRNoBlock
+			if hdr.term == irTermJump && hdr.succ0 != railIRNoBlock && hdr.succ0 != hdrID && inLoop[hdr.succ0] && len(f.blocks[hdr.succ0].preds) == 1 {
+				startBlk = hdr.succ0
+			} else if hdr.term == irTermBranch {
+				s0In := hdr.succ0 != railIRNoBlock && hdr.succ0 != hdrID && inLoop[hdr.succ0]
+				s1In := hdr.succ1 != railIRNoBlock && hdr.succ1 != hdrID && inLoop[hdr.succ1]
+				if s0In && (!s1In || alwaysTraps[hdr.succ1]) && len(f.blocks[hdr.succ0].preds) == 1 {
+					startBlk = hdr.succ0
+				} else if s1In && (!s0In || alwaysTraps[hdr.succ0]) && len(f.blocks[hdr.succ1].preds) == 1 {
+					startBlk = hdr.succ1
+				}
 			}
-			if bodyBlk != railIRNoBlock {
-				bb := &f.blocks[bodyBlk]
+			bodyHoisted := 0
+			for cur, hops := startBlk, 0; cur != railIRNoBlock && hops < 8 && bodyHoisted < 16; hops++ {
+				bb := &f.blocks[cur]
 				bkept := bb.nodes[:0]
-				bodyHoisted := 0
 				for _, nid := range bb.nodes {
 					nd := &f.nodes[nid]
 					if nd.dead {
 						continue
 					}
 					canHoist := false
-					if bodyHoisted < 8 {
+					if bodyHoisted < 16 {
 						if nd.op.isPure() && nd.op != irPhi && nd.op != irParam && !nd.op.isConst() {
 							switch nd.op {
 							case irSelect:
@@ -1735,6 +1740,17 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 					bkept = append(bkept, nid)
 				}
 				bb.nodes = bkept
+				next := railIRNoBlock
+				if bb.term == irTermJump && bb.succ0 != railIRNoBlock && bb.succ0 != hdrID && bb.succ0 != cur && inLoop[bb.succ0] && len(f.blocks[bb.succ0].preds) == 1 {
+					next = bb.succ0
+				} else if bb.term == irTermBranch && bb.succ0 != bb.succ1 {
+					if bb.succ0 != railIRNoBlock && bb.succ0 != hdrID && bb.succ0 != cur && inLoop[bb.succ0] && alwaysTraps[bb.succ1] && len(f.blocks[bb.succ0].preds) == 1 {
+						next = bb.succ0
+					} else if bb.succ1 != railIRNoBlock && bb.succ1 != hdrID && bb.succ1 != cur && inLoop[bb.succ1] && alwaysTraps[bb.succ0] && len(f.blocks[bb.succ1].preds) == 1 {
+						next = bb.succ1
+					}
+				}
+				cur = next
 			}
 		}
 		// Also hoist non-remat constants from all inner blocks dominated by hdrID
