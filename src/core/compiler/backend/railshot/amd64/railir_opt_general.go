@@ -2512,23 +2512,11 @@ func (f *irFunc) dupTinyLoopLatches() {
 					f.remapNodeArgs(nd, getExitPhi)
 				}
 			}
-			if bid != hdrID {
+			if bid != hdrID && bid != exitID {
 				for _, pVal := range b.phis {
 					pNd := &f.nodes[pVal]
 					if pNd.dead || pNd.op != irPhi {
 						continue
-					}
-					if bid == exitID {
-						isNew := false
-						for _, ep := range exitPhiFor {
-							if ep == pVal {
-								isNew = true
-								break
-							}
-						}
-						if isNew {
-							continue
-						}
 					}
 					pd := &f.phis[pNd.arg0]
 					for k := uint16(0); k < pd.inCount; k++ {

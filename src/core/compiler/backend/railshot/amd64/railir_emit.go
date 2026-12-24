@@ -4386,7 +4386,7 @@ func tryCompileRailIR(
 		if ir.unrollSmallInnerLoops(4) {
 			ir.runDCE()
 		}
-		ir.dupTinyLoopLatches()
+		// ir.dupTinyLoopLatches()
 		ir.runLocalCSE()
 		ir.scheduleTermCondEarly()
 		if ir.hasAnyCall {
@@ -4427,7 +4427,7 @@ func tryCompileRailIR(
 						needsRCX = true
 					}
 				case irStore:
-					if nd.sub&irMemConstBaseFlag != 0 {
+					if nd.sub&irMemConstBaseFlag != 0 || (nd.sub&irMemHostBaseFlag != 0 && irMemSizeBytes(nd.sub&^irMemFlagMask) < 4) {
 						needsRCX = true
 					}
 				case irI32DivS:
