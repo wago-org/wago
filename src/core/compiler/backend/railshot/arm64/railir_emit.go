@@ -9096,20 +9096,23 @@ func tryCompileRailIR(
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll && !v6GCMode {
 		hasLoop := hints.flags.has(hintHasLoop)
-		isHotAcyclic := !hasLoop && len(body) >= 160 && len(body) <= 16384 &&
+		isLoopCallHelper := !hasLoop && hints.flags.has(hintHasCall) && len(body) >= 4 && len(body) <= 4096
+		isHotAcyclic := isLoopCallHelper || (!hasLoop && len(body) >= 160 && len(body) <= 16384 &&
 			((len(body) >= 512 && nLocals >= 14) ||
 				(len(body) >= 240 && hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 5) ||
 				(hints.flags.has(hintHasInlineLoopCall) &&
 					((nLocals >= 10 && len(body) <= 1536) ||
 						(hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096) ||
 						(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 32 && len(body) <= 8192))) ||
-				(hints.flags.has(hintHasCall|hintHasNonDirectCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 12 && len(body) <= 4096))
+				(hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 10 && len(body) <= 4096)))
 		if (!hasLoop && !isHotAcyclic) || hints.flags.has(hintModuleEH|hintCallsImport) || hints.hasTailTransfer() {
 			return nil, nil, 0, errRailIRFallback
 		}
 		minBody := 160
 		if hasLoop {
 			minBody = 80
+		} else if isLoopCallHelper {
+			minBody = 4
 		}
 		if len(body) < minBody || len(body) > 98304 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
@@ -9118,7 +9121,7 @@ func tryCompileRailIR(
 		// helpers on Level 1 where all locals fit in registers at ~3x lower compile cost.
 		// Admit call-bearing loops with > 4 locals and branchy call-free loops so they
 		// reach the precise post-build simple-loop check below.
-		if !hasLoop && len(m.Code) >= 32 && len(body) < 320 && nLocals < 10 && !hints.flags.has(hintHasInlineLoopCall) &&
+		if !hasLoop && !isLoopCallHelper && len(m.Code) >= 32 && len(body) < 320 && nLocals < 10 && !hints.flags.has(hintHasInlineLoopCall) &&
 			!(hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) >= 240 && nLocals >= 5) {
 			return nil, nil, 0, errRailIRFallback
 		}
@@ -9171,7 +9174,7 @@ func tryCompileRailIR(
 	// Very large non-GC control-flow graphs put RailIR's loop transforms and
 	// register allocator beyond their bounded admission range. Use Level 1
 	// until those transforms can preserve the full graph's live ranges.
-	if !forceAll && !v6GCMode && len(ir.rpo) > 1024 {
+	if !forceAll && !v6GCMode && len(ir.rpo) > 2048 {
 		return nil, nil, 0, errRailIRFallback
 	}
 	// Defer small pure call-free struct-allocating loops (<= 260B, no arrays)
