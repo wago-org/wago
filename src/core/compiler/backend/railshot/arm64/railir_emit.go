@@ -808,6 +808,7 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 	if !isFloat {
 		// Direct 1-instruction fast paths requiring no scratch register.
 		if dst.kind == irLocReg {
+			e.clobberGP(dst.reg)
 			if src.kind == irLocReg || src.kind == irLocLo32 {
 				if dst.typ == mtI64 || src.typ == mtI64 {
 					e.f.a.MovReg64(dst.reg, src.reg)
@@ -820,6 +821,9 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 			return
 		}
 		if src.kind == irLocReg || src.kind == irLocLo32 {
+			if dst.kind == irLocLo32 || dst.kind == irLocHi32 {
+				e.clobberGP(dst.reg)
+			}
 			e.storeGPToMoveDst(dst, src.reg)
 			return
 		}
@@ -828,10 +832,17 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 			return
 		}
 		if src.kind == irLocConst && src.imm64 == 0 {
+			if dst.kind == irLocLo32 || dst.kind == irLocHi32 {
+				e.clobberGP(dst.reg)
+			}
 			e.storeGPToMoveDst(dst, a64.XZR)
 			return
 		}
 		// General alt-home/slot/const/remat -> alt-home/slot via X16.
+		e.clobberX16()
+		if dst.kind == irLocLo32 || dst.kind == irLocHi32 {
+			e.clobberGP(dst.reg)
+		}
 		e.loadMoveSrcToGP(X16, src)
 		e.storeGPToMoveDst(dst, X16)
 		return
