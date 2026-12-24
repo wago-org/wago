@@ -92,7 +92,7 @@ func (f *irFunc) foldSwitchChainsToBrTable() bool {
 	changed := false
 
 	for _, headID := range f.rpo {
-		if folded[headID] || len(f.nodes) >= railIRMaxNodes-4 {
+		if folded[headID] || len(f.nodes) >= railIRMaxNodes-6 {
 			continue
 		}
 		head := &f.blocks[headID]
@@ -176,8 +176,18 @@ func (f *irFunc) foldSwitchChainsToBrTable() bool {
 				maxC = int64(cs.val)
 			}
 		}
-		span := maxC - minC + 1
-		if span < 5 || span > 64 || int64(len(cases))*2 < span {
+		var orDiff uint32
+		for _, cs := range cases {
+			orDiff |= uint32(int64(cs.val) - minC)
+		}
+		shift := 0
+		if orDiff != 0 {
+			if tz := bits.TrailingZeros32(orDiff); tz >= 1 && tz <= 3 {
+				shift = tz
+			}
+		}
+		scaledSpan := ((maxC - minC) >> uint(shift)) + 1
+		if scaledSpan < 5 || scaledSpan > 128 || int64(len(cases))*2 < scaledSpan {
 			continue
 		}
 		// Never target an intermediate chain block.
@@ -286,20 +296,35 @@ func (f *irFunc) foldSwitchChainsToBrTable() bool {
 			idxVal = subID
 		}
 
+		if shift > 0 {
+			cShID := uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op: irConstI32, typ: mtI32, imm64: uint64(shift), block: headID,
+				physReg: regNone, homeSlot: railIRNoSlot, remat: true,
+			})
+			rotID := uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op: irI32Rotr, typ: mtI32, arg0: idxVal, arg1: cShID, arg2: railIRNoVal, block: headID,
+				physReg: regNone, homeSlot: railIRNoSlot,
+			})
+			head.nodes = append(head.nodes, cShID, rotID)
+			idxVal = rotID
+		}
+
 		// Rewrite head into irTermBrTable.
 		tStart := uint32(len(f.tableTargets))
-		for i := int64(0); i < span; i++ {
+		for i := int64(0); i < scaledSpan; i++ {
 			f.tableTargets = append(f.tableTargets, defaultBlk)
 		}
 		for _, cs := range cases {
-			f.tableTargets[tStart+uint32(int64(cs.val)-minC)] = cs.tgt
+			f.tableTargets[tStart+uint32((int64(cs.val)-minC)>>uint(shift))] = cs.tgt
 		}
 		head.term = irTermBrTable
 		head.termCond = idxVal
 		head.succ0 = defaultBlk
 		head.succ1 = railIRNoBlock
 		head.tableStart = tStart
-		head.tableCount = uint32(span)
+		head.tableCount = uint32(scaledSpan)
 
 		// Rewrite preds and Phi inputs on every outgoing target block.
 		for _, t := range uniqTgts {
