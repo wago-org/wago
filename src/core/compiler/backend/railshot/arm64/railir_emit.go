@@ -244,7 +244,7 @@ func irOpPreservesFlags(op irOp, guardMode bool) bool {
 		irConstI32, irConstI64, irConstF32, irConstF64,
 		irI32Add, irI32Sub, irI32Mul, irI32Umulh,
 		irI32And, irI32Or, irI32Xor, irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
-		irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
+		irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 		irI64Add, irI64Sub, irI64Mul,
 		irI64And, irI64Or, irI64Xor, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
 		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,

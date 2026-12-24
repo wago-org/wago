@@ -53,7 +53,6 @@ const (
 	irI32Ctz
 	irI32Popcnt
 	irI32Bswap
-	irConstLUT32 // PC-relative constant i32 lookup table: arg0=idx, imm32=lutIdx (clamps >=count to count)
 	irI64Clz
 	irI64Ctz
 	irI64Popcnt
@@ -247,6 +246,7 @@ const (
 	irV128Unary   // arg0, imm32 = Wasm 0xfd sub-opcode, sub = lane (for extract_lane) (1 arg)
 	irV128Binary  // arg0, arg1, imm32 = Wasm 0xfd sub-opcode, sub = lane or flags (2 args)
 	irV128Ternary // arg0, arg1, arg2, imm32 = Wasm 0xfd sub-opcode (3 args)
+	irConstLUT32  // PC-relative constant i32 lookup table: arg0=idx, imm32=lutIdx (clamps >=count to count)
 )
 
 // Load/store sub-kinds encoded in irNode.sub.

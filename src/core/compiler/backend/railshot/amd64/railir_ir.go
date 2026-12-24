@@ -62,7 +62,6 @@ const (
 	irI32Ctz
 	irI32Popcnt
 	irI32Bswap
-	irConstLUT32 // PC-relative constant i32 lookup table: arg0=idx, imm32=lutIdx (clamps >=count to count)
 	irI64Clz
 	irI64Ctz
 	irI64Popcnt
@@ -233,6 +232,7 @@ const (
 
 	// Trap
 	irUnreachable
+	irConstLUT32 // PC-relative constant i32 lookup table: arg0=idx, imm32=lutIdx (clamps >=count to count)
 )
 
 // Load/store sub-kinds encoded in irNode.sub.
