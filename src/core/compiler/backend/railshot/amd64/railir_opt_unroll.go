@@ -356,7 +356,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 	unrolledAny := false
 
 	for _, hdrID := range rpoSnap {
-		if f.isSIMDArrayVectorizable(hdrID) || f.isSIMDConstFillLoop(hdrID) {
+		if f.isSIMDArrayVectorizable(hdrID) || f.isSIMDConstFillLoop(hdrID) || f.isSIMDCopyLoop(hdrID) {
 			continue
 		}
 		lp, ok := f.matchSmallInnerLoop(hdrID, 6, rpoIdx)

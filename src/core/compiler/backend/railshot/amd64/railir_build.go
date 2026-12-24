@@ -1072,6 +1072,16 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if mt != mtI32 && mt != mtI64 && mt != mtF32 && mt != mtF64 {
 				return errRailIRFallback
 			}
+			if !gt.Mutable {
+				if cop, cbits, ok := b.immutableGlobalConst(g, mt); ok {
+					id, err := b.addConst(cop, mt, cbits)
+					if err != nil {
+						return err
+					}
+					b.pushVal(id)
+					break
+				}
+			}
 			if hit, ok := b.globalCacheLookup(g, mt); ok {
 				b.pushVal(hit)
 				break
@@ -1203,6 +1213,79 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 
 func (b *irBuilder) globalType(g uint32) (wasm.GlobalType, bool) {
 	return b.m.GlobalTypeByIndex(g)
+}
+
+func (b *irBuilder) immutableGlobalConst(g uint32, mt machineType) (irOp, uint64, bool) {
+	imported := b.m.ImportedGlobalCount()
+	if int(g) < imported {
+		return 0, 0, false
+	}
+	local := int(g) - imported
+	if local >= len(b.m.Globals) {
+		return 0, 0, false
+	}
+	gl := b.m.Globals[local]
+	if gl.Type.Mutable {
+		return 0, 0, false
+	}
+	if len(gl.Init.BodyBytes) != 0 {
+		r := wasm.ReaderFrom(gl.Init.BodyBytes)
+		op, err := r.Byte()
+		if err != nil {
+			return 0, 0, false
+		}
+		var cop irOp
+		var bits uint64
+		switch {
+		case mt == mtI32 && op == 0x41:
+			v, e := r.I32()
+			if e != nil {
+				return 0, 0, false
+			}
+			cop, bits = irConstI32, uint64(uint32(v))
+		case mt == mtI64 && op == 0x42:
+			v, e := r.I64()
+			if e != nil {
+				return 0, 0, false
+			}
+			cop, bits = irConstI64, uint64(v)
+		case mt == mtF32 && op == 0x43:
+			bs, e := r.Bytes(4)
+			if e != nil {
+				return 0, 0, false
+			}
+			cop, bits = irConstF32, uint64(binary.LittleEndian.Uint32(bs))
+		case mt == mtF64 && op == 0x44:
+			bs, e := r.Bytes(8)
+			if e != nil {
+				return 0, 0, false
+			}
+			cop, bits = irConstF64, binary.LittleEndian.Uint64(bs)
+		default:
+			return 0, 0, false
+		}
+		end, e := r.Byte()
+		if e != nil || end != 0x0b || r.HasNext() {
+			return 0, 0, false
+		}
+		return cop, bits, true
+	}
+	if len(gl.Init.Instrs) != 1 {
+		return 0, 0, false
+	}
+	ins := gl.Init.Instrs[0]
+	switch {
+	case mt == mtI32 && ins.Kind == wasm.InstrI32Const:
+		return irConstI32, uint64(uint32(ins.I32)), true
+	case mt == mtI64 && ins.Kind == wasm.InstrI64Const:
+		return irConstI64, uint64(ins.I64), true
+	case mt == mtF32 && ins.Kind == wasm.InstrF32Const:
+		return irConstF32, uint64(ins.F32Bits), true
+	case mt == mtF64 && ins.Kind == wasm.InstrF64Const:
+		return irConstF64, ins.F64Bits, true
+	default:
+		return 0, 0, false
+	}
 }
 
 func (b *irBuilder) handleEnd() error {

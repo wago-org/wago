@@ -3656,6 +3656,8 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		b.loopScalarOff = -1
 		if scalarOff := e.tryEmitSIMDConstFillPreLoop(bid); scalarOff >= 0 {
 			b.loopScalarOff = scalarOff
+		} else if scalarOff := e.tryEmitSIMDCopyPreLoop(bid); scalarOff >= 0 {
+			b.loopScalarOff = scalarOff
 		} else if scalarOff := e.tryEmitSIMDArrayPreLoop(bid); scalarOff >= 0 {
 			b.loopScalarOff = scalarOff
 		}
@@ -4103,6 +4105,8 @@ func tryCompileRailIR(
 	if ir.sinkBitmaskSelectChains() {
 		idomValid = false
 	}
+	ir.peepholeKnownNonNeg()
+	ir.foldDivRemPairs()
 	if ir.hasAnyLoop {
 		if ir.rotateTopTestedLoops(idomValid) {
 			idomValid = false

@@ -21,6 +21,8 @@ type simdConstFillPlan struct {
 	twoBlock   bool
 	idxPhiID   uint16
 	idxNextID  uint16
+	ptrPhiID   uint16 // optional 2nd stepping Phi (dst += elemSz) when idxPhiID is countdown (n -= 1)
+	ptrNextID  uint16
 	step       int64  // +1, +2, +4, +8, +16, +32, or -1 (countdown)
 	cmpOp      irOp   // normalized continue condition: irI32LtU, irI32LtS, irI32Ne
 	limNode    uint16 // loop-invariant limit node, or railIRNoVal for countdown != 0
@@ -190,13 +192,20 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	}
 
 	body := &f.blocks[bodyID]
-	if len(body.nodes) == 0 || len(body.nodes) > 28 {
+	if len(body.nodes) == 0 || len(body.nodes) > 56 {
 		return plan, false
 	}
 
-	// Require exactly 1 stepping mtI32 Phi.
-	idxPhiID := uint16(railIRNoVal)
-	idxNextID := uint16(railIRNoVal)
+	// Collect 1 or 2 stepping mtI32 Phis:
+	//  - 1 Phi: single index/pointer stepping by +1/+2/+4/+8/+16/+32 or -1.
+	//  - 2 Phis: pointer Phi (dst += 1/2/4/8) + countdown Phi (n -= 1; br_if n != 0).
+	type stepPhiInfo struct {
+		phiID  uint16
+		nextID uint16
+		step   int64
+	}
+	var stepPhis [2]stepPhiInfo
+	nStepPhis := 0
 	for _, pnid := range hdr.phis {
 		pnd := &f.nodes[pnid]
 		if pnd.dead {
@@ -215,40 +224,61 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		if bv == pnid {
 			continue
 		}
-		if idxPhiID != railIRNoVal || pnd.typ != mtI32 || bv == railIRNoVal || int(bv) >= len(f.nodes) {
+		if nStepPhis >= 2 || pnd.typ != mtI32 || bv == railIRNoVal || int(bv) >= len(f.nodes) {
 			return plan, false
 		}
-		idxPhiID = pnid
-		idxNextID = bv
+		nextNd := &f.nodes[bv]
+		if nextNd.dead || nextNd.block != bodyID {
+			return plan, false
+		}
+		st := int64(0)
+		switch nextNd.op {
+		case irI32Add:
+			if nextNd.arg0 == pnid && f.nodes[nextNd.arg1].op == irConstI32 {
+				st = int64(int32(f.nodes[nextNd.arg1].imm64))
+			} else if nextNd.arg1 == pnid && f.nodes[nextNd.arg0].op == irConstI32 {
+				st = int64(int32(f.nodes[nextNd.arg0].imm64))
+			}
+		case irI32Sub:
+			if nextNd.arg0 == pnid && f.nodes[nextNd.arg1].op == irConstI32 {
+				st = -int64(int32(f.nodes[nextNd.arg1].imm64))
+			}
+		}
+		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 && st != 32 && st != -1 {
+			return plan, false
+		}
+		stepPhis[nStepPhis] = stepPhiInfo{phiID: pnid, nextID: bv, step: st}
+		nStepPhis++
 	}
-	if idxPhiID == railIRNoVal {
+	if nStepPhis == 0 {
 		return plan, false
 	}
 
-	// Check stepping: idxNext = idxPhi + step.
+	idxPhiID := uint16(railIRNoVal)
+	idxNextID := uint16(railIRNoVal)
+	ptrPhiID := uint16(railIRNoVal)
+	ptrNextID := uint16(railIRNoVal)
 	step := int64(0)
-	nextNd := &f.nodes[idxNextID]
-	if nextNd.dead || nextNd.block != bodyID {
-		return plan, false
-	}
-	switch nextNd.op {
-	case irI32Add:
-		if nextNd.arg0 == idxPhiID && f.nodes[nextNd.arg1].op == irConstI32 {
-			step = int64(int32(f.nodes[nextNd.arg1].imm64))
-		} else if nextNd.arg1 == idxPhiID && f.nodes[nextNd.arg0].op == irConstI32 {
-			step = int64(int32(f.nodes[nextNd.arg0].imm64))
+	ptrStep := int64(0)
+	if nStepPhis == 1 {
+		idxPhiID = stepPhis[0].phiID
+		idxNextID = stepPhis[0].nextID
+		step = stepPhis[0].step
+	} else {
+		// 2 Phis: require one countdown (-1) and one forward pointer (+1/+2/+4/+8).
+		if stepPhis[0].step == -1 && (stepPhis[1].step == 1 || stepPhis[1].step == 2 || stepPhis[1].step == 4 || stepPhis[1].step == 8) {
+			idxPhiID, idxNextID, step = stepPhis[0].phiID, stepPhis[0].nextID, -1
+			ptrPhiID, ptrNextID, ptrStep = stepPhis[1].phiID, stepPhis[1].nextID, stepPhis[1].step
+		} else if stepPhis[1].step == -1 && (stepPhis[0].step == 1 || stepPhis[0].step == 2 || stepPhis[0].step == 4 || stepPhis[0].step == 8) {
+			idxPhiID, idxNextID, step = stepPhis[1].phiID, stepPhis[1].nextID, -1
+			ptrPhiID, ptrNextID, ptrStep = stepPhis[0].phiID, stepPhis[0].nextID, stepPhis[0].step
+		} else {
+			return plan, false
 		}
-	case irI32Sub:
-		if nextNd.arg0 == idxPhiID && f.nodes[nextNd.arg1].op == irConstI32 {
-			step = -int64(int32(f.nodes[nextNd.arg1].imm64))
-		}
-	}
-	if step != 1 && step != 2 && step != 4 && step != 8 && step != 16 && step != 32 && step != -1 {
-		return plan, false
 	}
 
-	// Scan body: collect 1..4 stores, 0 loads, no other side effects.
-	var storeIDs [4]uint16
+	// Scan body: collect 1..16 stores, 0 loads, no other side effects.
+	var storeIDs [16]uint16
 	nStores := 0
 	for _, nid := range body.nodes {
 		nd := &f.nodes[nid]
@@ -352,7 +382,15 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		absStep = -absStep
 	}
 	targetID := idxPhiID
-	if isCountDn {
+	addrStep := absStep
+	if ptrPhiID != railIRNoVal {
+		// 2-Phi memset: forward pointer Phi + countdown counter Phi.
+		if nStores != 1 {
+			return plan, false
+		}
+		targetID = ptrPhiID
+		addrStep = ptrStep
+	} else if isCountDn {
 		targetID = idxNextID
 	}
 
@@ -367,6 +405,9 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		}
 		elemSz := int64(irMemSizeBytes(stSub))
 		if elemSz != 1 && elemSz != 2 && elemSz != 4 && elemSz != 8 {
+			return plan, false
+		}
+		if ptrPhiID != railIRNoVal && ptrStep != elemSz {
 			return plan, false
 		}
 		valNd := &f.nodes[st.arg1]
@@ -385,7 +426,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 				return plan, false
 			}
 			wantScale := int64(1) << stScale
-			if absStep*wantScale != elemSz {
+			if addrStep*wantScale != elemSz {
 				return plan, false
 			}
 			hostBase = st.arg2
@@ -396,7 +437,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 			}
 		} else {
 			var okAddr bool
-			baseNode, baseConst, okAddr = f.matchSIMDConstFillAddr(st.arg0, targetID, hdrID, bodyID, elemSz, absStep, st.imm32)
+			baseNode, baseConst, okAddr = f.matchSIMDConstFillAddr(st.arg0, targetID, hdrID, bodyID, elemSz, addrStep, st.imm32)
 			if !okAddr {
 				return plan, false
 			}
@@ -406,6 +447,8 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 			twoBlock:  twoBlock,
 			idxPhiID:  idxPhiID,
 			idxNextID: idxNextID,
+			ptrPhiID:  ptrPhiID,
+			ptrNextID: ptrNextID,
 			step:      step,
 			cmpOp:     cmpOp,
 			limNode:   limNode,
@@ -420,8 +463,8 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		return plan, true
 	}
 
-	// Multi-store contiguous zero-fill loop (e.g. 2x or 4x i64.store(ptr + off, 0); ptr += 16/32).
-	if isCountDn || twoBlock {
+	// Multi-store contiguous zero-fill loop (e.g. 2x/4x/8x/16x store(ptr + off, 0); ptr += 16/32).
+	if isCountDn || twoBlock || ptrPhiID != railIRNoVal {
 		return plan, false
 	}
 	st0 := &f.nodes[storeIDs[0]]
@@ -429,7 +472,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		return plan, false
 	}
 	elemSz := int64(irMemSizeBytes(st0.sub &^ irMemFlagMask))
-	if elemSz != 4 && elemSz != 8 {
+	if elemSz != 1 && elemSz != 2 && elemSz != 4 && elemSz != 8 {
 		return plan, false
 	}
 	if int64(nStores)*elemSz != absStep {
@@ -441,7 +484,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	}
 	var baseNode uint16 = railIRNoVal
 	var minConst uint32
-	var offs [4]uint32
+	var offs [16]uint32
 	for i := 0; i < nStores; i++ {
 		st := &f.nodes[storeIDs[i]]
 		if (st.sub&irMemFlagMask) != 0 || int64(irMemSizeBytes(st.sub&^irMemFlagMask)) != elemSz {
@@ -489,6 +532,8 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		twoBlock:  false,
 		idxPhiID:  idxPhiID,
 		idxNextID: idxNextID,
+		ptrPhiID:  railIRNoVal,
+		ptrNextID: railIRNoVal,
 		step:      step,
 		cmpOp:     cmpOp,
 		limNode:   limNode,
@@ -521,8 +566,16 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	}
 	idxNd := &e.ir.nodes[plan.idxPhiID]
 	idxReg := idxNd.physReg
-	if idxReg == regNone || idxReg == RAX || idxReg == RDX || idxReg == RSP || idxReg == RBX {
+	if idxReg == regNone || idxReg == RAX || idxReg == RCX || idxReg == RDX || idxReg == RSP || idxReg == RBX {
 		return -1
+	}
+	ptrReg := regNone
+	if plan.ptrPhiID != railIRNoVal {
+		pnd := &e.ir.nodes[plan.ptrPhiID]
+		ptrReg = pnd.physReg
+		if ptrReg == regNone || ptrReg == idxReg || ptrReg == RAX || ptrReg == RCX || ptrReg == RDX || ptrReg == RSP || ptrReg == RBX {
+			return -1
+		}
 	}
 
 	var limReg Reg = regNone
@@ -570,7 +623,7 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			return -1
 		}
 		if !valNd.typ.isFloat() {
-			if (plan.elemSz != 4 && plan.elemSz != 8) || valNd.physReg == idxReg || valNd.physReg == RAX || valNd.physReg == RDX {
+			if valNd.physReg == idxReg || valNd.physReg == ptrReg || valNd.physReg == RAX || valNd.physReg == RCX || valNd.physReg == RDX {
 				return -1
 			}
 		} else if valNd.physReg == 0 || valNd.physReg == 1 {
@@ -662,7 +715,10 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 
 	// Step 3: Compute lowest 32-bit Wasm linear address of the kBytes range in EDX,
 	// checking for 32-bit unsigned wrap (bail to scalar if wrap).
-	if plan.isCountDn {
+	if ptrReg != regNone {
+		// 2-Phi forward memset: start address is simply ptrReg (forward!).
+		a.MovRegReg32(RDX, ptrReg)
+	} else if plan.isCountDn {
 		a.MovRegReg32(RDX, idxReg)
 		if scaleShift == 0 {
 			a.AluRR(0x29, RDX, RAX, false) // edx = idx - kBytes
@@ -743,10 +799,32 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			a.Pshufd(0, valNd.physReg, 0x44)
 		}
 	} else {
-		a.MovGprToXmm(0, valNd.physReg, plan.elemSz == 8)
-		if plan.elemSz == 4 {
+		switch plan.elemSz {
+		case 1:
+			a.Push(RCX)
+			a.Movzx8(RCX, valNd.physReg, false)
+			a.Push(RAX)
+			a.MovImm64(RAX, 0x0101010101010101)
+			a.IMul(RCX, RAX, true)
+			a.Pop(RAX)
+			a.MovGprToXmm(0, RCX, true)
+			a.Pop(RCX)
+			a.Punpcklqdq(0, 0)
+		case 2:
+			a.Push(RCX)
+			a.Movzx16(RCX, valNd.physReg, false)
+			a.Push(RAX)
+			a.MovImm64(RAX, 0x0001000100010001)
+			a.IMul(RCX, RAX, true)
+			a.Pop(RAX)
+			a.MovGprToXmm(0, RCX, true)
+			a.Pop(RCX)
+			a.Punpcklqdq(0, 0)
+		case 4:
+			a.MovGprToXmm(0, valNd.physReg, false)
 			a.Pshufd(0, 0, 0)
-		} else {
+		default:
+			a.MovGprToXmm(0, valNd.physReg, true)
 			a.Punpcklqdq(0, 0)
 		}
 	}
@@ -757,7 +835,10 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 		a.YInsertI128(0, 0, 0, 1)
 	}
 
-	// Step 5: Advance idxReg past kBytes (or decrement for countdown).
+	// Step 5: Advance idxReg past kBytes (or decrement for countdown) and ptrReg if 2-Phi.
+	if ptrReg != regNone {
+		a.AluRR(0x01, ptrReg, RAX, false) // ptrReg += kBytes
+	}
 	if scaleShift == 0 {
 		if plan.isCountDn {
 			a.AluRR(0x29, idxReg, RAX, false)
@@ -776,7 +857,7 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	}
 
 	// Step 6: 64B/iter AVX2 (or SSE2) fill loop.
-	if plan.isCountDn {
+	if plan.isCountDn && ptrReg == regNone {
 		a.Add64(RDX, RAX) // RDX = endHostPtr
 		a.Align16()
 		innerOff := a.Len()
