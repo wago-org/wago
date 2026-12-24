@@ -764,9 +764,12 @@ func (a *Asm) vexShiftImmL(op, ext byte, dst, src Reg, imm, l byte) {
 }
 
 func (a *Asm) YPsrldImm(dst, src Reg, imm byte) { a.vexShiftDwordImmL(2, dst, src, imm, 1) }
+func (a *Asm) YPslldImm(dst, src Reg, imm byte) { a.vexShiftDwordImmL(6, dst, src, imm, 1) }
+func (a *Asm) YPsradImm(dst, src Reg, imm byte) { a.vexShiftDwordImmL(4, dst, src, imm, 1) }
 func (a *Asm) YPsrlqImm(dst, src Reg, imm byte) { a.vexShiftQwordImmL(2, dst, src, imm, 1) }
 func (a *Asm) YPsllqImm(dst, src Reg, imm byte) { a.vexShiftQwordImmL(6, dst, src, imm, 1) }
 func (a *Asm) YPsrlwImm(dst, src Reg, imm byte) { a.vexShiftWordImmL(2, dst, src, imm, 1) }
+func (a *Asm) YPsadbw(d, x, y Reg)              { a.vex3RRRMapL(vexMap0F, 1, 0xF6, d, x, y, 1) }
 
 func (a *Asm) VPadddMemDisp(dst, s1, base Reg, disp int32) {
 	a.vex3MemDisp(vexMap0F, 0b01, 0xFE, dst, s1, true, base, disp)

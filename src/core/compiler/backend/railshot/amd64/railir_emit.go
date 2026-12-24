@@ -139,6 +139,8 @@ type irEmitter struct {
 	useCount          []uint16
 	fused             []bool
 	curEmitNode       uint16
+	zfVal             uint16 // SSA node whose value currently defines ZF in EFLAGS (or railIRNoVal)
+	zfWidth           bool   // false=32-bit, true=64-bit
 	raxVal            uint16
 	rdxVal            uint16
 	xmm0Val           uint16
@@ -923,12 +925,16 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		}
 		return condAE
 	case irI32Eqz:
-		r := e.loadGP(nd.arg0, RAX)
-		a.TestSelf(r, false)
+		if e.zfVal != nd.arg0 || e.zfWidth {
+			r := e.loadGP(nd.arg0, RAX)
+			a.TestSelf(r, false)
+		}
 		return condE
 	case irI64Eqz:
-		r := e.loadGP(nd.arg0, RAX)
-		a.TestSelf(r, true)
+		if e.zfVal != nd.arg0 || !e.zfWidth {
+			r := e.loadGP(nd.arg0, RAX)
+			a.TestSelf(r, true)
+		}
 		return condE
 	}
 	w := nd.op >= irI64Eq && nd.op <= irI64GeU
@@ -956,13 +962,17 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		r0 := e.loadGP(arg0, RAX)
 		if bNd.op == irConstI32 && !w {
 			if bNd.imm64 == 0 {
-				a.TestSelf(r0, false)
+				if !((op == irI32Eq || op == irI32Ne) && e.zfVal == arg0 && !e.zfWidth) {
+					a.TestSelf(r0, false)
+				}
 			} else {
 				a.AluRI(7, r0, int32(bNd.imm64), false)
 			}
 		} else if bNd.op == irConstI64 && w && int64(bNd.imm64) >= -0x8000_0000 && int64(bNd.imm64) <= 0x7FFF_FFFF {
 			if bNd.imm64 == 0 {
-				a.TestSelf(r0, true)
+				if !((op == irI64Eq || op == irI64Ne) && e.zfVal == arg0 && e.zfWidth) {
+					a.TestSelf(r0, true)
+				}
 			} else {
 				a.AluRI(7, r0, int32(bNd.imm64), true)
 			}
@@ -1006,6 +1016,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 	if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 		return
 	}
+	e.zfVal = railIRNoVal
 	a := e.f.a
 	switch nd.op {
 	case irConstI32, irConstI64:
@@ -1210,8 +1221,10 @@ func (e *irEmitter) emitNode(nid uint16) {
 			if r0 == d {
 				if imm == 1 {
 					a.Dec(d, w)
+					e.zfVal, e.zfWidth = nid, w
 				} else if imm != 0 {
 					a.AluRI(5, d, imm, w)
+					e.zfVal, e.zfWidth = nid, w
 				}
 			} else if imm != 0 {
 				a.LeaDispW(d, r0, -imm, w)
@@ -1464,6 +1477,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 				}
 			}
 			a.AluRI(riDigit, d, int32(bNd.imm64), w)
+			e.zfVal, e.zfWidth = nid, w
 			e.commitGP(nd, d)
 			return
 		}
@@ -1699,7 +1713,10 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irI64ExtendI32U:
 		r0 := e.loadGP(nd.arg0, RAX)
 		d := e.destGP(nd, RAX)
-		a.MovRegReg32(d, r0)
+		srcOp := e.ir.nodes[nd.arg0].op
+		if d != r0 || srcOp == irParam || srcOp == irPhi || srcOp == irGlobalGet || srcOp == irCall || srcOp == irCallIndirect {
+			a.MovRegReg32(d, r0)
+		}
 		e.commitGP(nd, d)
 	case irI32Extend8S:
 		r0 := e.loadGP(nd.arg0, RAX)
@@ -3031,6 +3048,7 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 		e.rdxVal = railIRNoVal
 		e.xmm0Val = railIRNoVal
 		e.xmm1Val = railIRNoVal
+		e.zfVal = railIRNoVal
 		e.f.storeModuleGlobals(RDX)
 		a.LeaDisp(RDI, RSP, e.wrapperCallBufOff)
 		a.MovReg64(RSI, RBX)
@@ -3287,8 +3305,10 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		if e.fused[b.termCond] {
 			trueCC = e.emitIntCompareToFlags(b.termCond)
 		} else {
-			rc := e.loadGP(b.termCond, RAX)
-			a.TestSelf(rc, false)
+			if e.zfVal != b.termCond || e.zfWidth {
+				rc := e.loadGP(b.termCond, RAX)
+				a.TestSelf(rc, false)
+			}
 			trueCC = condNE
 		}
 		tMoves := e.hasEdgeMoves(bid, b.succ0)
@@ -3658,6 +3678,10 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			b.loopScalarOff = scalarOff
 		} else if scalarOff := e.tryEmitSIMDCopyPreLoop(bid); scalarOff >= 0 {
 			b.loopScalarOff = scalarOff
+		} else if scalarOff := e.tryEmitSIMDReducePreLoop(bid); scalarOff >= 0 {
+			b.loopScalarOff = scalarOff
+		} else if scalarOff := e.tryEmitSIMDMapPreLoop(bid); scalarOff >= 0 {
+			b.loopScalarOff = scalarOff
 		} else if scalarOff := e.tryEmitSIMDArrayPreLoop(bid); scalarOff >= 0 {
 			b.loopScalarOff = scalarOff
 		}
@@ -3665,6 +3689,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		e.rdxVal = railIRNoVal
 		e.xmm0Val = railIRNoVal
 		e.xmm1Val = railIRNoVal
+		e.zfVal = railIRNoVal
 		for ni, nid := range b.nodes {
 			nd := &ir.nodes[nid]
 			if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
