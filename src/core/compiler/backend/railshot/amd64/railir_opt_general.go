@@ -665,6 +665,21 @@ func (f *irFunc) foldKnownBoundOffsets() {
 				}
 			}
 		}
+		if nd.op == irI32RemU && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+			c := uint64(uint32(f.nodes[nd.arg1].imm64))
+			if c > 0 {
+				return c - 1, true
+			}
+		}
+		if nd.op == irI32DivU && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+			c := uint64(uint32(f.nodes[nd.arg1].imm64))
+			if c > 1 {
+				if m0, ok0 := knownMaxVal(nd.arg0, depth+1); ok0 {
+					return m0 / c, true
+				}
+				return uint64(0xFFFFFFFF) / c, true
+			}
+		}
 		if nd.op == irI32WrapI64 && nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes {
 			src := &f.nodes[nd.arg0]
 			switch src.op {
@@ -722,6 +737,42 @@ func (f *irFunc) foldKnownBoundOffsets() {
 						nd.arg1 = railIRNoVal
 						nd.remat = true
 						foldedConstBranch = true
+						continue
+					}
+				}
+			}
+			// Strength-reduce signed div/rem by positive constant on proven non-negative i32:
+			// power-of-2 becomes shr_u/and (5-7 insns -> 1), non-pow2 becomes unsigned div_u/rem_u.
+			if (nd.op == irI32DivS || nd.op == irI32RemS) &&
+				nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal &&
+				int(nd.arg0) < nNodes && int(nd.arg1) < nNodes &&
+				f.nodes[nd.arg1].op == irConstI32 {
+				d := int32(f.nodes[nd.arg1].imm64)
+				if d >= 2 {
+					if maxX, ok := knownMaxVal(nd.arg0, 0); ok && maxX <= 0x7FFFFFFF {
+						if d&(d-1) == 0 && len(f.nodes) < railIRMaxNodes-1 {
+							cVal := uint64(bits.TrailingZeros32(uint32(d)))
+							newOp := irI32ShrU
+							if nd.op == irI32RemS {
+								cVal = uint64(uint32(d - 1))
+								newOp = irI32And
+							}
+							cID := uint16(len(f.nodes))
+							f.nodes = append(f.nodes, irNode{
+								op: irConstI32, typ: mtI32, imm64: cVal,
+								arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+								block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+							})
+							nd = &f.nodes[nid]
+							nd.op = newOp
+							nd.arg1 = cID
+							continue
+						}
+						if nd.op == irI32DivS {
+							nd.op = irI32DivU
+						} else {
+							nd.op = irI32RemU
+						}
 						continue
 					}
 				}

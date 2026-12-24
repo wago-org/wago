@@ -545,8 +545,11 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 					}
 					st := &f.nodes[stID]
 					wantTyp := f.nodes[st.arg1].typ
-					// Scan head backward for an unconditional irLoad of the exact same address/width
-					// with no intervening stores/calls.
+					// Scan head backward for either:
+					// (a) an unconditional irLoad of the exact same address/width (no intervening stores/calls), or
+					// (b) an unconditional irStore of the exact same address/width (no intervening loads/stores/calls),
+					//     converting `store(p, v0); if (c) store(p, v1)` -> `store(p, select(v1, v0, c))`!
+					seenLoad := false
 					for hi := len(head.nodes) - 1; hi >= 0; hi-- {
 						hnid := head.nodes[hi]
 						hnd := &f.nodes[hnid]
@@ -557,7 +560,15 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 							if hnd.arg0 == st.arg0 && hnd.imm32 == st.imm32 && hnd.sub == st.sub && hnd.typ == wantTyp {
 								return stID, hnid, true
 							}
+							seenLoad = true
 							continue
+						}
+						if hnd.op == irStore {
+							if !seenLoad && hnd.arg0 == st.arg0 && hnd.imm32 == st.imm32 && hnd.sub == st.sub &&
+								hnd.arg1 != railIRNoVal && f.nodes[hnd.arg1].typ == wantTyp {
+								return stID, hnid, true
+							}
+							break
 						}
 						if !hnd.op.isPure() {
 							break
@@ -692,9 +703,14 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 				}
 				if nid == condStoreID {
 					st := &f.nodes[nid]
-					tVal, fVal := st.arg1, condStoreOldLoad
+					oldVal := condStoreOldLoad
+					if f.nodes[oldVal].op == irStore {
+						f.nodes[oldVal].dead = true
+						oldVal = f.nodes[oldVal].arg1
+					}
+					tVal, fVal := st.arg1, oldVal
 					if !condTrueIsThen {
-						tVal, fVal = condStoreOldLoad, st.arg1
+						tVal, fVal = oldVal, st.arg1
 					}
 					selID := uint16(len(f.nodes))
 					f.nodes = append(f.nodes, irNode{
