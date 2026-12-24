@@ -1753,9 +1753,8 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 				cur = next
 			}
 		}
-		// Also hoist non-remat constants from all inner blocks dominated by hdrID
-		// to preID (constants are pure and never trap; avoid hoisting arbitrary
-		// cold-arm pure ops that extend live ranges and inflate loop pressure).
+		// Also hoist non-remat constants and loop-invariant pure / non-trapping
+		// const div/rem ops from all inner blocks in the natural loop to preID.
 		for ri := hdrRPO + 1; ri <= endRPO; ri++ {
 			bid := f.rpo[ri]
 			b := &f.blocks[bid]
@@ -1765,7 +1764,32 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 			bk := b.nodes[:0]
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
-				if !nd.dead && nd.op.isConst() && !nd.remat {
+				hoistInner := false
+				if !nd.dead {
+					if nd.op.isConst() && !nd.remat {
+						hoistInner = true
+					} else if inLoop[bid] && nd.op.isPure() && nd.op != irPhi && nd.op != irParam && !nd.op.isConst() {
+						switch nd.op {
+						case irSelect:
+							hoistInner = isInvariant(nd.arg0) && isInvariant(nd.arg1) && isInvariant(nd.arg2)
+						default:
+							if nd.arg1 == railIRNoVal || nd.op == irI32Eqz || nd.op == irI64Eqz {
+								hoistInner = isInvariant(nd.arg0)
+							} else {
+								hoistInner = isInvariant(nd.arg0) && isInvariant(nd.arg1)
+							}
+						}
+					} else if inLoop[bid] && (nd.op == irI32DivS || nd.op == irI32DivU || nd.op == irI32RemS || nd.op == irI32RemU ||
+						nd.op == irI64DivS || nd.op == irI64DivU || nd.op == irI64RemS || nd.op == irI64RemU) &&
+						nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op.isConst() {
+						c := f.nodes[nd.arg1].imm64
+						safeDiv := c != 0 && !(nd.op == irI32DivS && int32(c) == -1) && !(nd.op == irI64DivS && int64(c) == -1)
+						if safeDiv {
+							hoistInner = isInvariant(nd.arg0) && isInvariant(nd.arg1)
+						}
+					}
+				}
+				if hoistInner {
 					nd.block = preID
 					appendToPreheader(nid)
 					continue

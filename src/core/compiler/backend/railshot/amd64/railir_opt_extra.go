@@ -449,6 +449,7 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 					return false, 0
 				}
 				cost := 0
+				selectChainOnly := true
 				for _, nid := range arm.nodes {
 					nd := &f.nodes[nid]
 					if nd.dead {
@@ -467,8 +468,15 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 								opCost = 2
 							}
 						}
+						if nd.op != irSelect && !nd.op.isCompare() {
+							selectChainOnly = false
+						}
 						cost += opCost
-						if cost > 5 {
+						maxC := 5
+						if !oneArm && selectChainOnly {
+							maxC = 14
+						}
+						if cost > maxC {
 							return false, 0
 						}
 					}
@@ -499,7 +507,11 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 					if !m.isLoopHdr && len(m.preds) >= 2 && hasPred(m, s0) && hasPred(m, s1) && (len(m.preds) == 2 || !hasPred(m, headID)) {
 						ok0, c0 := isPureArm(s0, mID, false)
 						ok1, c1 := isPureArm(s1, mID, false)
-						if ok0 && ok1 && c0+c1 <= 6 {
+						maxSum := 6
+						if c0 > 5 || c1 > 5 {
+							maxSum = 15
+						}
+						if ok0 && ok1 && c0+c1 <= maxSum {
 							thenID, elseID, mergeID = s0, s1, mID
 							twoArm = true
 						}

@@ -2176,6 +2176,7 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 					return false, 0, railIRNoVal, railIRNoVal
 				}
 				cost := 0
+				selectChainOnly := true
 				loadID := uint16(railIRNoVal)
 				safeAddr := uint16(railIRNoVal)
 				for _, nid := range arm.nodes {
@@ -2213,8 +2214,15 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 								opCost = 2
 							}
 						}
+						if nd.op != irSelect && !nd.op.isCompare() {
+							selectChainOnly = false
+						}
 						cost += opCost
-						if cost > 4 {
+						maxC := 4
+						if !oneArm && selectChainOnly && loadID == railIRNoVal {
+							maxC = 14
+						}
+						if cost > maxC {
 							return false, 0, railIRNoVal, railIRNoVal
 						}
 					}
@@ -2245,7 +2253,11 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 						((m.preds[0] == s0 && m.preds[1] == s1) || (m.preds[0] == s1 && m.preds[1] == s0)) {
 						ok0, c0, ld0, sa0 := isPureOrSafeLoadArm(s0, mID, false, len(f.nodes)+4 < int(railIRNoVal))
 						ok1, c1, ld1, sa1 := isPureOrSafeLoadArm(s1, mID, false, ld0 == railIRNoVal && len(f.nodes)+4 < int(railIRNoVal))
-						if ok0 && ok1 && c0+c1 <= 5 && !(ld0 != railIRNoVal && ld1 != railIRNoVal) {
+						maxSum := 5
+						if ld0 == railIRNoVal && ld1 == railIRNoVal && (c0 > 4 || c1 > 4) {
+							maxSum = 15
+						}
+						if ok0 && ok1 && c0+c1 <= maxSum && !(ld0 != railIRNoVal && ld1 != railIRNoVal) {
 							thenID, elseID, mergeID = s0, s1, mID
 							twoArm = true
 							if ld0 != railIRNoVal {
@@ -5460,6 +5472,46 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 				}
 			}
 		}
+		isSafeConstDivRem := func(nd *irNode) bool {
+			switch nd.op {
+			case irI32DivS, irI32DivU, irI32RemS, irI32RemU, irI64DivS, irI64DivU, irI64RemS, irI64RemU:
+				if nd.arg1 == railIRNoVal || !f.nodes[nd.arg1].op.isConst() {
+					return false
+				}
+				c := f.nodes[nd.arg1].imm64
+				if c == 0 {
+					return false
+				}
+				if nd.op == irI32DivS && int32(c) == -1 {
+					return false
+				}
+				if nd.op == irI64DivS && int64(c) == -1 {
+					return false
+				}
+				return isInvariant(nd.arg0) && isInvariant(nd.arg1)
+			}
+			return false
+		}
+		isHoistablePure := func(nd *irNode) bool {
+			if nd.op.isPure() && nd.op != irPhi && nd.op != irParam && !nd.op.isConst() {
+				if loopHasGCAlloc && (nd.op == irGCV6Decode || nd.op == irGCV6ElemAddr ||
+					(nd.op == irI64Add && ((nd.arg0 != railIRNoVal && f.nodes[nd.arg0].op == irGCV6Decode) || (nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irGCV6Decode)))) {
+					return false
+				}
+				switch nd.op {
+				case irConstV128:
+					return true
+				case irSelect, irV128Ternary:
+					return isInvariant(nd.arg0) && isInvariant(nd.arg1) && isInvariant(nd.arg2)
+				default:
+					if nd.arg1 == railIRNoVal || nd.op == irI32Eqz || nd.op == irI64Eqz {
+						return isInvariant(nd.arg0)
+					}
+					return isInvariant(nd.arg0) && isInvariant(nd.arg1)
+				}
+			}
+			return isSafeConstDivRem(nd)
+		}
 		// Hoisting from hdrID alone guarantees unconditional first-iteration execution
 		// (5-part LICM safety without speculating past any branch or trap!).
 		kept := hdr.nodes[:0]
@@ -5472,24 +5524,8 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 			canHoist := false
 			if nd.op.isConst() && !nd.remat {
 				canHoist = true
-			} else if nd.op.isPure() && nd.op != irPhi && nd.op != irParam && !nd.op.isConst() {
-				if loopHasGCAlloc && (nd.op == irGCV6Decode || nd.op == irGCV6ElemAddr ||
-					(nd.op == irI64Add && ((nd.arg0 != railIRNoVal && f.nodes[nd.arg0].op == irGCV6Decode) || (nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irGCV6Decode)))) {
-					// Never hoist raw decoded cage pointers across GC allocations.
-				} else {
-					switch nd.op {
-					case irConstV128:
-						canHoist = true
-					case irSelect, irV128Ternary:
-						canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1) && isInvariant(nd.arg2)
-					default:
-						if nd.arg1 == railIRNoVal || nd.op == irI32Eqz || nd.op == irI64Eqz {
-							canHoist = isInvariant(nd.arg0)
-						} else {
-							canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1)
-						}
-					}
-				}
+			} else if isHoistablePure(nd) {
+				canHoist = true
 			} else if nd.op == irLoad && !sawEffectOrTrap && loadUnaliased(nd) {
 				canHoist = isInvariant(nd.arg0)
 			} else if nd.op == irGCV6ArrayLen && (!sawEffectOrTrap || f.isNonNullAddr(nd.arg0)) {
@@ -5644,26 +5680,10 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 						continue
 					}
 					canHoist := false
-					if bodyHoisted < 8 {
-						if nd.op.isPure() && nd.op != irPhi && nd.op != irParam && !nd.op.isConst() {
-							if loopHasGCAlloc && (nd.op == irGCV6Decode || nd.op == irGCV6ElemAddr ||
-								(nd.op == irI64Add && ((nd.arg0 != railIRNoVal && f.nodes[nd.arg0].op == irGCV6Decode) || (nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irGCV6Decode)))) {
-								// Never hoist raw decoded cage pointers across GC allocations.
-							} else {
-								switch nd.op {
-								case irConstV128:
-									canHoist = true
-								case irSelect, irV128Ternary:
-									canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1) && isInvariant(nd.arg2)
-								default:
-									if nd.arg1 == railIRNoVal || nd.op == irI32Eqz || nd.op == irI64Eqz {
-										canHoist = isInvariant(nd.arg0)
-									} else {
-										canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1)
-									}
-								}
-							}
-						} else if nd.op == irGlobalGet {
+					if isHoistablePure(nd) {
+						canHoist = true
+					} else if bodyHoisted < 8 {
+						if nd.op == irGlobalGet {
 							if nd.sub == 1 {
 								canHoist = true
 							} else if nd.imm32 < 64 {
@@ -5710,6 +5730,8 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 				hoistInner := false
 				if !nd.dead {
 					if (nd.op.isConst() && !nd.remat) || nd.op == irConstV128 || nd.op == irGCV6TypeHeader {
+						hoistInner = true
+					} else if natEpoch[bid] == curNatEpoch && isHoistablePure(nd) {
 						hoistInner = true
 					} else if !loopHasGCAlloc && natEpoch[bid] == curNatEpoch && nd.op == irGCV6Decode && isInvariant(nd.arg0) {
 						hoistInner = true
