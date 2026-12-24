@@ -426,6 +426,62 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 		}
 	}
 
+	// Reject tiny constant-trip loops (< 64/elemSz trips) so scalar full-unrolling
+	// handles them without paying NEON pre-loop setup + immediate bail overhead.
+	if limNode != railIRNoVal && int(limNode) < len(f.nodes) && f.nodes[limNode].op == irConstI32 {
+		p := &f.phis[f.nodes[idxPhiID].arg0]
+		var initVal uint16 = railIRNoVal
+		for k := uint16(0); k < p.inCount; k++ {
+			inp := f.phiInputs[p.inStart+uint32(k)]
+			if inp.pred != bodyID {
+				initVal = inp.val
+				break
+			}
+		}
+		if initVal != railIRNoVal && int(initVal) < len(f.nodes) && f.nodes[initVal].op == irConstI32 {
+			c0s := int64(int32(f.nodes[initVal].imm64))
+			c1s := int64(int32(f.nodes[limNode].imm64))
+			c0u := uint64(uint32(f.nodes[initVal].imm64))
+			c1u := uint64(uint32(f.nodes[limNode].imm64))
+			minTrips := int64(64) / elemSz
+			var trips int64 = -1
+			if !isCountDn && step > 0 {
+				switch cmpOp {
+				case irI32LtS:
+					if c1s > c0s {
+						trips = (c1s - c0s + step - 1) / step
+					} else {
+						trips = 0
+					}
+				case irI32LeS:
+					if c1s >= c0s {
+						trips = (c1s + 1 - c0s + step - 1) / step
+					} else {
+						trips = 0
+					}
+				case irI32LtU:
+					if c1u > c0u {
+						trips = int64((c1u - c0u + uint64(step) - 1) / uint64(step))
+					} else {
+						trips = 0
+					}
+				case irI32Ne:
+					if c1s > c0s && (c1s-c0s)%step == 0 {
+						trips = (c1s - c0s) / step
+					}
+				}
+			} else if isCountDn && step < 0 {
+				st := -step
+				if (cmpOp == irI32GtS || cmpOp == irI32Ne) && c0s > c1s {
+					trips = (c0s - c1s + st - 1) / st
+				}
+			}
+			if trips >= 0 && trips < minTrips {
+				return plan, false
+			}
+		}
+	}
+
 	plan = neonConstFillPlan{
 		bodyID:      bodyID,
 		twoBlock:    twoBlock,

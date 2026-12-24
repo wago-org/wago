@@ -4078,12 +4078,12 @@ func (f *irFunc) unrollCountedLoops() bool {
 			continue
 		}
 
-		// Match exact constant even trip count on hdr.termCond.
+		// Match exact constant trip count on hdr.termCond.
 		condNd := &f.nodes[hdr.termCond]
 		if condNd.dead || condNd.block != hdrID {
 			continue
 		}
-		exactEven := false
+		var exactTrips int64
 		for _, up := range phis {
 			initNd := &f.nodes[up.initVal]
 			nextNd := &f.nodes[up.nextVal]
@@ -4131,21 +4131,21 @@ func (f *irFunc) unrollCountedLoops() bool {
 			case irI32LtS:
 				if step > 0 && c0s < c1s {
 					t := (c1s - c0s + step - 1) / step
-					if t >= 4 && t%2 == 0 && c0s+t*step <= 0x7FFFFFFF {
+					if t >= 2 && c0s+t*step <= 0x7FFFFFFF {
 						trips = t
 					}
 				}
 			case irI32LeS:
 				if step > 0 && c0s <= c1s && c1s < 0x7FFFFFFF {
 					t := (c1s + 1 - c0s + step - 1) / step
-					if t >= 4 && t%2 == 0 && c0s+t*step <= 0x7FFFFFFF {
+					if t >= 2 && c0s+t*step <= 0x7FFFFFFF {
 						trips = t
 					}
 				}
 			case irI32LtU:
 				if step > 0 && c0u < c1u {
 					tu := (c1u - c0u + uint64(step) - 1) / uint64(step)
-					if tu >= 4 && tu%2 == 0 && c0u+tu*uint64(step) <= 0xFFFFFFFF {
+					if tu >= 2 && c0u+tu*uint64(step) <= 0xFFFFFFFF {
 						trips = int64(tu)
 					}
 				}
@@ -4153,36 +4153,139 @@ func (f *irFunc) unrollCountedLoops() bool {
 				if step < 0 && c0s > c1s {
 					st := -step
 					t := (c0s - c1s + st - 1) / st
-					if t >= 4 && t%2 == 0 && c0s-t*st >= -0x80000000 {
+					if t >= 2 && c0s-t*st >= -0x80000000 {
 						trips = t
 					}
 				}
 			case irI32Ne:
 				if step > 0 && c1s > c0s && (c1s-c0s)%step == 0 {
 					t := (c1s - c0s) / step
-					if t >= 4 && t%2 == 0 {
+					if t >= 2 {
 						trips = t
 					}
 				} else if step < 0 && c0s > c1s && (c0s-c1s)%(-step) == 0 {
 					t := (c0s - c1s) / (-step)
-					if t >= 4 && t%2 == 0 {
+					if t >= 2 {
 						trips = t
 					}
 				}
 			}
-			if trips >= 4 && trips%2 == 0 {
-				exactEven = true
+			if trips >= 2 {
+				exactTrips = trips
 				break
 			}
 		}
-		if !exactEven {
+		fullUnroll := exactTrips >= 2 && exactTrips <= 9 && int64(liveBody)*exactTrips <= 128 &&
+			len(f.nodes)+int(exactTrips)*len(hdr.nodes)+32 < railIRMaxNodes
+		if !fullUnroll && !(exactTrips >= 4 && exactTrips%2 == 0) {
 			continue
 		}
 
-		// Clone hdr.nodes once for iteration 1, mapping each header Phi -> its iter-0 nextVal.
 		origNodes := make([]uint16, len(hdr.nodes))
 		copy(origNodes, hdr.nodes)
-		cloneMap := make(map[uint16]uint16, len(phis)+len(origNodes))
+		var cloneMap map[uint16]uint16
+		if fullUnroll {
+			origSnap := make([]irNode, len(origNodes))
+			for i, nid := range origNodes {
+				origSnap[i] = f.nodes[nid]
+			}
+			rewriteNodeArgs := func(nd *irNode, mv func(uint16) uint16) {
+				switch nd.op {
+				case irSelect, irV128Ternary, irMemCopy, irMemFill:
+					nd.arg0 = mv(nd.arg0)
+					nd.arg1 = mv(nd.arg1)
+					nd.arg2 = mv(nd.arg2)
+				case irGlobalGet, irMemSize, irHostConstBase, irConstV128, irGCV6TypeHeader, irGCV6RefFunc, irGCV6StructAlloc:
+				case irLoad:
+					nd.arg0 = mv(nd.arg0)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						nd.arg2 = mv(nd.arg2)
+					}
+				case irStore:
+					nd.arg0 = mv(nd.arg0)
+					nd.arg1 = mv(nd.arg1)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						nd.arg2 = mv(nd.arg2)
+					}
+				default:
+					nd.arg0 = mv(nd.arg0)
+					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irI32Eqz && nd.op != irI64Eqz {
+						nd.arg1 = mv(nd.arg1)
+					}
+				}
+			}
+			curMap := make(map[uint16]uint16, len(phis)+len(origNodes))
+			for _, up := range phis {
+				curMap[up.phiID] = up.initVal
+			}
+			mapCur := func(v uint16) uint16 {
+				if nv, ok := curMap[v]; ok {
+					return nv
+				}
+				return v
+			}
+			for _, nid := range origNodes {
+				nd := &f.nodes[nid]
+				if !nd.dead && !nd.op.isConst() {
+					rewriteNodeArgs(nd, mapCur)
+				}
+				curMap[nid] = nid
+			}
+			for iter := int64(1); iter < exactTrips; iter++ {
+				nextMap := make(map[uint16]uint16, len(phis)+len(origNodes))
+				for _, up := range phis {
+					nextMap[up.phiID] = mapCur(up.nextVal)
+				}
+				mapNext := func(v uint16) uint16 {
+					if nv, ok := nextMap[v]; ok {
+						return nv
+					}
+					return v
+				}
+				for i, nid := range origNodes {
+					orig := origSnap[i]
+					if orig.dead {
+						continue
+					}
+					if orig.op.isConst() {
+						nextMap[nid] = nid
+						continue
+					}
+					c := orig
+					c.physReg = regNone
+					c.homeSlot = railIRNoSlot
+					rewriteNodeArgs(&c, mapNext)
+					newID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, c)
+					hdr.nodes = append(hdr.nodes, newID)
+					nextMap[nid] = newID
+				}
+				curMap = nextMap
+			}
+			cloneMap = curMap
+			exitID := hdr.succ1
+			if !condTrueLoops {
+				exitID = hdr.succ0
+			}
+			for _, up := range phis {
+				f.nodes[up.phiID].dead = true
+			}
+			hdr.phis = hdr.phis[:0]
+			hdr.isLoopHdr = false
+			hdr.term = irTermJump
+			hdr.succ0 = exitID
+			hdr.succ1 = railIRNoBlock
+			hdr.termCond = railIRNoVal
+			newPreds := hdr.preds[:0]
+			for _, p := range hdr.preds {
+				if p != hdrID {
+					newPreds = append(newPreds, p)
+				}
+			}
+			hdr.preds = newPreds
+		} else {
+			// Clone hdr.nodes once for iteration 1, mapping each header Phi -> its iter-0 nextVal.
+			cloneMap = make(map[uint16]uint16, len(phis)+len(origNodes))
 		for _, up := range phis {
 			cloneMap[up.phiID] = up.nextVal
 		}
@@ -4276,12 +4379,13 @@ func (f *irFunc) unrollCountedLoops() bool {
 
 		// Update hdr.termCond to iteration-1's comparison and backedge Phi inputs to iter-1 nextVals.
 		hdr.termCond = mapV(hdr.termCond)
-		for _, up := range phis {
-			p := &f.phis[f.nodes[up.phiID].arg0]
-			for k := uint16(0); k < p.inCount; k++ {
-				inp := &f.phiInputs[p.inStart+uint32(k)]
-				if inp.pred == hdrID {
-					inp.val = mapV(up.nextVal)
+			for _, up := range phis {
+				p := &f.phis[f.nodes[up.phiID].arg0]
+				for k := uint16(0); k < p.inCount; k++ {
+					inp := &f.phiInputs[p.inStart+uint32(k)]
+					if inp.pred == hdrID {
+						inp.val = mapV(up.nextVal)
+					}
 				}
 			}
 		}
