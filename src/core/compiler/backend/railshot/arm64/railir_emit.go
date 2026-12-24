@@ -9185,7 +9185,7 @@ func tryCompileRailIR(
 	ir.forwardDominatedLoads()
 	ir.foldRangeCheckBranches()
 	idomValid := ir.foldDominatedBranches()
-	if ir.threadConstBranchEdges() {
+	if ir.threadConstBranchEdges(false) {
 		idomValid = false
 	}
 	switched := ir.foldSwitchChainsToBrTable()
@@ -9227,7 +9227,7 @@ func tryCompileRailIR(
 		idomValid = false
 	}
 	if ir.peepholeKnownNonNeg() {
-		if ir.threadConstBranchEdges() {
+		if ir.threadConstBranchEdges(false) {
 			idomValid = false
 			if ir.mergeSinglePredBlocks() {
 				idomValid = false
@@ -9240,11 +9240,17 @@ func tryCompileRailIR(
 			idomValid = false
 		}
 	}
-	if ir.ifConvertDiamonds() {
+	allowCondStore := len(m.Memories) == 0 || !m.Memories[0].Shared
+	if ir.ifConvertDiamonds(allowCondStore) {
 		idomValid = false
 	}
 	if ir.mergeSinglePredBlocks() {
 		idomValid = false
+	}
+	if ir.threadConstBranchEdges(true) {
+		idomValid = false
+		ir.threadConstBranchEdges(true)
+		ir.runDCE()
 	}
 	if ir.sinkBitmaskSelectChains() {
 		idomValid = false
@@ -9280,7 +9286,18 @@ func tryCompileRailIR(
 			ir.foldSafeScaledLoads(memBelow4GiB)
 		}
 		ir.sinkColdExitPureNodes()
-		ir.unrollCountedLoops()
+		if ir.unrollCountedLoops() {
+			ir.computeRPO()
+			ir.foldUnrolledConstants()
+			ir.runLocalCSE()
+			ir.runDCE()
+			if ir.unrollCountedLoops() {
+				ir.computeRPO()
+				ir.foldUnrolledConstants()
+				ir.runLocalCSE()
+				ir.runDCE()
+			}
+		}
 		ir.unrollPredicatedBitScanLoops([]int{2, 4})
 		ir.unrollSmallInnerLoops(4)
 		ir.foldKnownBoundOffsets()

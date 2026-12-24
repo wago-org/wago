@@ -32,7 +32,7 @@ func TestThreadConstBranchEdgesPreservesOtherBranchUse(t *testing.T) {
 		phiInputs: []irPhiInput{{pred: 0, val: 0}, {pred: 1, val: 1}},
 		rpo:       []uint16{0, 1, 2, 3, 4, 5},
 	}
-	if f.threadConstBranchEdges() {
+	if f.threadConstBranchEdges(false) {
 		t.Fatal("threaded an edge past a Phi still used by another branch")
 	}
 	if f.blocks[0].succ0 != 2 || f.blocks[1].succ0 != 2 {

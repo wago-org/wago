@@ -13,7 +13,7 @@ package arm64
 // when M has no side-effecting nodes, branches on its sole live Phi (used ONLY as
 // M.termCond), and that Phi's incoming value from P is a constant i32 (and the
 // target has no live Phis).
-func (f *irFunc) threadConstBranchEdges() bool {
+func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 	if len(f.blocks) < 3 {
 		return false
 	}
@@ -121,13 +121,34 @@ func (f *irFunc) threadConstBranchEdges() bool {
 				k++
 				continue
 			}
+			pb := &f.blocks[predID]
 			vn := &f.nodes[inp.val]
-			if vn.op != irConstI32 {
+			knownVal := false
+			isTrue := false
+			if vn.op == irConstI32 {
+				knownVal = true
+				isTrue = vn.imm64 != 0
+			} else if allowShortCircuit && pb.term == irTermBranch && pb.termCond != railIRNoVal && pb.succ0 != pb.succ1 {
+				if pb.termCond == inp.val {
+					if pb.succ0 == mID {
+						knownVal, isTrue = true, true
+					} else if pb.succ1 == mID {
+						knownVal, isTrue = true, false
+					}
+				} else if int(pb.termCond) < len(f.nodes) && f.nodes[pb.termCond].op == irI32Eqz && f.nodes[pb.termCond].arg0 == inp.val {
+					if pb.succ0 == mID {
+						knownVal, isTrue = true, false
+					} else if pb.succ1 == mID {
+						knownVal, isTrue = true, true
+					}
+				}
+			}
+			if !knownVal {
 				k++
 				continue
 			}
 			tgtID := m.succ1
-			if vn.imm64 != 0 {
+			if isTrue {
 				tgtID = m.succ0
 			}
 			if tgtID == mID || tgtID == predID {
@@ -147,7 +168,6 @@ func (f *irFunc) threadConstBranchEdges() bool {
 				k++
 				continue
 			}
-			pb := &f.blocks[predID]
 			if pb.term != irTermJump && pb.term != irTermBranch {
 				k++
 				continue

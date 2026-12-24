@@ -532,6 +532,16 @@ func (f *irFunc) foldKnownBoundOffsets() {
 	}
 
 	if f.hasAnyLoop {
+		type linIV struct {
+			phiID   uint16
+			hdrBlk  uint16
+			backBlk uint16
+			preU    uint64
+			step    uint64
+		}
+		var candIVs []linIV
+		var hdrMaxIters map[uint16]uint64
+		var hdrBackBlk map[uint16]uint16
 		for pi := range f.phis {
 			pd := &f.phis[pi]
 			if pd.typ != mtI32 || f.nodes[pd.valID].dead || pd.inCount != 2 {
@@ -582,11 +592,91 @@ func (f *irFunc) foldKnownBoundOffsets() {
 					ivMax = make(map[uint16]uint64, 8)
 				}
 				ivMax[pd.valID] = maxU
+				iters := (maxU - preU) / step
+				if hdrMaxIters == nil {
+					hdrMaxIters = make(map[uint16]uint64, 4)
+					hdrBackBlk = make(map[uint16]uint16, 4)
+				}
+				if prev, okH := hdrMaxIters[pd.block]; !okH || iters < prev {
+					hdrMaxIters[pd.block] = iters
+					hdrBackBlk[pd.block] = backBlk
+				}
+			} else if hdr.term == irTermBranch && hdr.succ0 != hdr.succ1 &&
+				hdr.succ0 != railIRNoBlock && hdr.succ1 != railIRNoBlock &&
+				backBlk != pd.block {
+				vis := map[uint16]bool{backBlk: true}
+				queue := []uint16{backBlk}
+				tooBig := false
+				for qi := 0; qi < len(queue); qi++ {
+					cur := queue[qi]
+					for _, p := range f.blocks[cur].preds {
+						if p == pd.block || vis[p] {
+							continue
+						}
+						if len(vis) >= 64 {
+							tooBig = true
+							break
+						}
+						vis[p] = true
+						queue = append(queue, p)
+					}
+					if tooBig {
+						break
+					}
+				}
+				var bodySucc uint16 = railIRNoBlock
+				if !tooBig {
+					in0 := vis[hdr.succ0]
+					in1 := vis[hdr.succ1]
+					if in0 && !in1 {
+						bodySucc = hdr.succ0
+					} else if in1 && !in0 {
+						bodySucc = hdr.succ1
+					}
+				}
+				if bodySucc != railIRNoBlock {
+					if maxU, ok := extractUpperBound(pd.block, pd.valID, backVal, preU, step, bodySucc); ok {
+						if ivMax == nil {
+							ivMax = make(map[uint16]uint64, 8)
+						}
+						ivMax[pd.valID] = maxU
+						iters := (maxU - preU) / step
+						if hdrMaxIters == nil {
+							hdrMaxIters = make(map[uint16]uint64, 4)
+							hdrBackBlk = make(map[uint16]uint16, 4)
+						}
+						if prev, okH := hdrMaxIters[pd.block]; !okH || iters < prev {
+							hdrMaxIters[pd.block] = iters
+							hdrBackBlk[pd.block] = backBlk
+						}
+						continue
+					}
+				}
+				candIVs = append(candIVs, linIV{
+					phiID: pd.valID, hdrBlk: pd.block, backBlk: backBlk, preU: preU, step: step,
+				})
+			} else {
+				candIVs = append(candIVs, linIV{
+					phiID: pd.valID, hdrBlk: pd.block, backBlk: backBlk, preU: preU, step: step,
+				})
+			}
+		}
+		for _, iv := range candIVs {
+			iters, okH := hdrMaxIters[iv.hdrBlk]
+			if !okH || hdrBackBlk[iv.hdrBlk] != iv.backBlk {
+				continue
+			}
+			if iters <= (uint64(0xFFFFFFFF)-iv.preU)/iv.step {
+				ivMax[iv.phiID] = iv.preU + iters*iv.step
 			}
 		}
 	}
 
-	knownMaxVal := func(v uint16) (uint64, bool) {
+	var knownMaxVal func(v uint16, depth int) (uint64, bool)
+	knownMaxVal = func(v uint16, depth int) (uint64, bool) {
+		if depth > 5 || v == railIRNoVal || int(v) >= nNodes {
+			return 0, false
+		}
 		if lz := f.irKnownLZ32(v); lz > 0 {
 			return uint64(0xFFFFFFFF) >> uint(lz), true
 		}
@@ -595,18 +685,90 @@ func (f *irFunc) foldKnownBoundOffsets() {
 				return m, true
 			}
 		}
-		if v == railIRNoVal || int(v) >= nNodes {
-			return 0, false
-		}
 		nd := &f.nodes[v]
+		if nd.op == irConstI32 {
+			return uint64(uint32(nd.imm64)), true
+		}
 		if nd.op == irI32Shl && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
 			sh := uint32(f.nodes[nd.arg1].imm64) & 31
-			if sh >= 1 && sh <= 3 {
-				if m, ok := ivMax[nd.arg0]; ok && m <= (uint64(0xFFFFFFFF)>>sh) {
+			if sh >= 1 && sh <= 12 {
+				if m, ok := knownMaxVal(nd.arg0, depth+1); ok && m <= (uint64(0xFFFFFFFF)>>sh) {
 					return m << sh, true
 				}
-				if lz := f.irKnownLZ32(nd.arg0); lz > int(sh) {
-					return (uint64(0xFFFFFFFF) >> uint(lz)) << sh, true
+			}
+		}
+		if nd.op == irI32Mul && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+			if f.nodes[nd.arg1].op == irConstI32 {
+				c := uint64(uint32(f.nodes[nd.arg1].imm64))
+				if c > 0 && c <= 65536 {
+					if m, ok := knownMaxVal(nd.arg0, depth+1); ok && m <= uint64(0xFFFFFFFF)/c {
+						return m * c, true
+					}
+				}
+			} else if f.nodes[nd.arg0].op == irConstI32 {
+				c := uint64(uint32(f.nodes[nd.arg0].imm64))
+				if c > 0 && c <= 65536 {
+					if m, ok := knownMaxVal(nd.arg1, depth+1); ok && m <= uint64(0xFFFFFFFF)/c {
+						return m * c, true
+					}
+				}
+			}
+		}
+		if nd.op == irI32Add && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+			if m0, ok0 := knownMaxVal(nd.arg0, depth+1); ok0 {
+				if m1, ok1 := knownMaxVal(nd.arg1, depth+1); ok1 && m0 <= uint64(0xFFFFFFFF)-m1 {
+					return m0 + m1, true
+				}
+			}
+		}
+		if nd.op == irI32RemU && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+			c := uint64(uint32(f.nodes[nd.arg1].imm64))
+			if c > 0 {
+				return c - 1, true
+			}
+		}
+		if nd.op == irI32DivU && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+			c := uint64(uint32(f.nodes[nd.arg1].imm64))
+			if c > 1 {
+				if m0, ok0 := knownMaxVal(nd.arg0, depth+1); ok0 {
+					return m0 / c, true
+				}
+				return uint64(0xFFFFFFFF) / c, true
+			}
+		}
+		if nd.op == irI32RemS && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+			d := int32(f.nodes[nd.arg1].imm64)
+			if d >= 2 {
+				if m0, ok0 := knownMaxVal(nd.arg0, depth+1); ok0 && m0 <= 0x7FFFFFFF {
+					res := uint64(d - 1)
+					if m0 < res {
+						res = m0
+					}
+					return res, true
+				}
+			}
+		}
+		if nd.op == irI32DivS && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+			d := int32(f.nodes[nd.arg1].imm64)
+			if d >= 2 {
+				if m0, ok0 := knownMaxVal(nd.arg0, depth+1); ok0 && m0 <= 0x7FFFFFFF {
+					return m0 / uint64(d), true
+				}
+			}
+		}
+		if nd.op == irI32ShrS && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+			sh := uint32(f.nodes[nd.arg1].imm64) & 31
+			if m0, ok0 := knownMaxVal(nd.arg0, depth+1); ok0 && m0 <= 0x7FFFFFFF {
+				return m0 >> sh, true
+			}
+		}
+		if nd.op == irSelect && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+			if m0, ok0 := knownMaxVal(nd.arg0, depth+1); ok0 {
+				if m1, ok1 := knownMaxVal(nd.arg1, depth+1); ok1 {
+					if m1 > m0 {
+						m0 = m1
+					}
+					return m0, true
 				}
 			}
 		}
@@ -636,6 +798,70 @@ func (f *irFunc) foldKnownBoundOffsets() {
 		return 0, false
 	}
 
+	if f.hasAnyLoop {
+		for pi := range f.phis {
+			pd := &f.phis[pi]
+			if pd.typ != mtI32 || f.nodes[pd.valID].dead || pd.inCount != 2 {
+				continue
+			}
+			if ivMax != nil {
+				if _, exists := ivMax[pd.valID]; exists {
+					continue
+				}
+			}
+			if !f.blocks[pd.block].isLoopHdr {
+				continue
+			}
+			in0 := f.phiInputs[pd.inStart]
+			in1 := f.phiInputs[pd.inStart+1]
+			var preVal, backVal uint16
+			if rpoIdx[in0.pred] >= 0 && rpoIdx[in1.pred] >= 0 {
+				if rpoIdx[in0.pred] < rpoIdx[pd.block] && rpoIdx[in1.pred] >= rpoIdx[pd.block] {
+					preVal, backVal = in0.val, in1.val
+				} else if rpoIdx[in1.pred] < rpoIdx[pd.block] && rpoIdx[in0.pred] >= rpoIdx[pd.block] {
+					preVal, backVal = in1.val, in0.val
+				} else {
+					continue
+				}
+			} else {
+				continue
+			}
+			if preVal == railIRNoVal || backVal == railIRNoVal || int(preVal) >= nNodes || int(backVal) >= nNodes {
+				continue
+			}
+			bn := &f.nodes[backVal]
+			shrinking := false
+			switch bn.op {
+			case irI32DivS:
+				if bn.arg0 == pd.valID && bn.arg1 != railIRNoVal && f.nodes[bn.arg1].op == irConstI32 && int32(f.nodes[bn.arg1].imm64) >= 2 {
+					shrinking = true
+				}
+			case irI32DivU:
+				if bn.arg0 == pd.valID && bn.arg1 != railIRNoVal && f.nodes[bn.arg1].op == irConstI32 && uint32(f.nodes[bn.arg1].imm64) >= 2 {
+					shrinking = true
+				}
+			case irI32ShrS, irI32ShrU:
+				if bn.arg0 == pd.valID && bn.arg1 != railIRNoVal && f.nodes[bn.arg1].op == irConstI32 && (uint32(f.nodes[bn.arg1].imm64)&31) >= 1 {
+					shrinking = true
+				}
+			case irI32And:
+				if (bn.arg0 == pd.valID && bn.arg1 != railIRNoVal && f.nodes[bn.arg1].op == irConstI32 && int32(f.nodes[bn.arg1].imm64) >= 0) ||
+					(bn.arg1 == pd.valID && bn.arg0 != railIRNoVal && f.nodes[bn.arg0].op == irConstI32 && int32(f.nodes[bn.arg0].imm64) >= 0) {
+					shrinking = true
+				}
+			}
+			if !shrinking {
+				continue
+			}
+			if preMax, ok := knownMaxVal(preVal, 0); ok && preMax <= 0x7FFFFFFF {
+				if ivMax == nil {
+					ivMax = make(map[uint16]uint64, 4)
+				}
+				ivMax[pd.valID] = preMax
+			}
+		}
+	}
+
 	foldedConstBranch := false
 	for _, bid := range f.rpo {
 		for _, nid := range f.blocks[bid].nodes {
@@ -662,13 +888,39 @@ func (f *irFunc) foldKnownBoundOffsets() {
 					}
 				}
 				if x != railIRNoVal {
-					if maxX, ok := knownMaxVal(x); ok && maxX <= 0x7FFFFFFF {
+					if maxX, ok := knownMaxVal(x, 0); ok && maxX <= 0x7FFFFFFF {
 						nd.op = irConstI32
 						nd.imm64 = constRes
 						nd.arg0 = railIRNoVal
 						nd.arg1 = railIRNoVal
 						nd.remat = true
 						foldedConstBranch = true
+						continue
+					}
+				}
+			}
+			if (nd.op == irI32DivS || nd.op == irI32RemS) &&
+				nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal &&
+				int(nd.arg0) < nNodes && int(nd.arg1) < nNodes &&
+				f.nodes[nd.arg1].op == irConstI32 {
+				d := int32(f.nodes[nd.arg1].imm64)
+				if d >= 2 && d&(d-1) == 0 && len(f.nodes) < railIRMaxNodes-1 {
+					if maxX, ok := knownMaxVal(nd.arg0, 0); ok && maxX <= 0x7FFFFFFF {
+						cVal := uint64(bits.TrailingZeros32(uint32(d)))
+						newOp := irI32ShrU
+						if nd.op == irI32RemS {
+							cVal = uint64(uint32(d - 1))
+							newOp = irI32And
+						}
+						cID := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irConstI32, typ: mtI32, imm64: cVal,
+							arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+							block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						nd = &f.nodes[nid]
+						nd.op = newOp
+						nd.arg1 = cID
 						continue
 					}
 				}
@@ -693,7 +945,7 @@ func (f *irFunc) foldKnownBoundOffsets() {
 			if k == 0 {
 				continue
 			}
-			maxIdx, ok := knownMaxVal(idx)
+			maxIdx, ok := knownMaxVal(idx, 0)
 			if !ok || maxIdx+k > 0xFFFFFFFF {
 				continue
 			}
