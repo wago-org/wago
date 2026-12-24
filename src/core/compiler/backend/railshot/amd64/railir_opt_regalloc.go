@@ -5822,6 +5822,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 
 	// Post-regalloc backedge/merge Phi-def coalescing to eliminate edge MOVs.
 	if !denseLiveness {
+		f.computeLoopLiveMasks()
 		return nil
 	}
 	f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx)
