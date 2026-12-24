@@ -1192,6 +1192,35 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if err != nil {
 				return err
 			}
+			// Build-time constant folding for `if (const)`: skip dead arm without
+			// emitting blocks, nodes, or inlining calls inside dead code.
+			if cnd := &b.fn.nodes[cond]; cnd.op == irConstI32 {
+				if uint32(cnd.imm64) == 0 {
+					hitElse, err := b.skipConstIfArm(r, true)
+					if err != nil {
+						return err
+					}
+					if !hitElse {
+						break
+					}
+					mergeBlk, err := b.newBlock(b.loopDepth)
+					if err != nil {
+						return err
+					}
+					b.pushCtrl(irCtrlFrame{
+						kind: 1, resType: rt, stackBase: len(b.valStack), hdrBlk: mergeBlk, gvnMark: len(b.gvnUndo),
+					})
+					break
+				}
+				mergeBlk, err := b.newBlock(b.loopDepth)
+				if err != nil {
+					return err
+				}
+				b.pushCtrl(irCtrlFrame{
+					kind: 6, resType: rt, stackBase: len(b.valStack), hdrBlk: mergeBlk, gvnMark: len(b.gvnUndo),
+				})
+				break
+			}
 			thenBlk, err := b.newBlock(b.loopDepth)
 			if err != nil {
 				return err
@@ -1229,6 +1258,19 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 
 		case 0x05: // else
 			fr := &b.ctrl[len(b.ctrl)-1]
+			if fr.kind == 6 {
+				// Const-true `if`: skip dead `else` arm up to matching `end` and close frame.
+				if _, err := b.skipConstIfArm(r, false); err != nil {
+					return err
+				}
+				if err := b.handleEnd(); err != nil {
+					return err
+				}
+				if inlined && len(b.ctrl) == 0 {
+					return nil
+				}
+				break
+			}
 			if fr.kind != 3 || fr.hasElse {
 				return errRailIRFallback
 			}
@@ -2117,7 +2159,27 @@ func (b *irBuilder) handleEnd() error {
 		return nil
 	}
 
-	// block (1) or if (3)
+	// block (1), const-true if (6), or if (3)
+	if (fr.kind == 1 || fr.kind == 6) && !b.unreachable && len(fr.incoming) == 0 {
+		// Straight-line block/const-if with no early `br`: stay in b.curBlk and
+		// reclaim the unused mergeBlk if it was the last allocated block.
+		if int(fr.hdrBlk) == len(b.fn.blocks)-1 && len(b.fn.blocks[fr.hdrBlk].preds) == 0 && len(b.fn.blocks[fr.hdrBlk].nodes) == 0 {
+			b.fn.blocks = b.fn.blocks[:len(b.fn.blocks)-1]
+		}
+		var v uint16 = railIRNoVal
+		if fr.resType != mtNone {
+			var err error
+			v, err = b.popVal()
+			if err != nil {
+				return err
+			}
+		}
+		b.valStack = b.valStack[:fr.stackBase]
+		if fr.resType != mtNone {
+			b.pushVal(v)
+		}
+		return nil
+	}
 	b.gvnUnwind(fr.gvnMark)
 	if fr.kind == 3 && !fr.hasElse {
 		// Implicit empty else arm from elseBlk -> mergeBlk.
@@ -2224,6 +2286,52 @@ func (b *irBuilder) handleEnd() error {
 	return nil
 }
 
+func (b *irBuilder) skipConstIfArm(r *wasm.Reader, stopAtElse bool) (bool, error) {
+	depth := 0
+	var imm wasm.InstructionImmediate
+	for r.HasNext() {
+		op, err := r.Byte()
+		if err != nil {
+			return false, errRailIRFallback
+		}
+		switch op {
+		case 0x02, 0x03, 0x04:
+			if b.v6GCMode {
+				if next, ok := r.Peek(); ok && (next == 0x63 || next == 0x64) {
+					if _, err := r.Byte(); err != nil {
+						return false, errRailIRFallback
+					}
+					if _, _, err := r.RefHeapType(); err != nil {
+						return false, errRailIRFallback
+					}
+					depth++
+					continue
+				}
+			}
+			if _, err := r.I64(); err != nil {
+				return false, errRailIRFallback
+			}
+			depth++
+			continue
+		case 0x05:
+			if depth == 0 && stopAtElse {
+				return true, nil
+			}
+			continue
+		case 0x0b:
+			if depth == 0 {
+				return false, nil
+			}
+			depth--
+			continue
+		}
+		if b.classifier.ClassifyInto(r, op, &imm) != nil {
+			return false, errRailIRFallback
+		}
+	}
+	return false, errRailIRFallback
+}
+
 func (b *irBuilder) skipUnreachableOp(r *wasm.Reader, op byte, inlined bool) error {
 	switch op {
 	case 0x02, 0x04: // nested block/if
@@ -2244,6 +2352,12 @@ func (b *irBuilder) skipUnreachableOp(r *wasm.Reader, op byte, inlined bool) err
 		fr := &b.ctrl[len(b.ctrl)-1]
 		if fr.unreachable {
 			return nil
+		}
+		if fr.kind == 6 {
+			if _, err := b.skipConstIfArm(r, false); err != nil {
+				return err
+			}
+			return b.handleEnd()
 		}
 		if fr.kind != 3 || fr.hasElse {
 			return errRailIRFallback
