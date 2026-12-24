@@ -1115,7 +1115,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 			hasFusedArg := nd.op != irCall && nd.op != irCallIndirect &&
 				((nd.arg0 != railIRNoVal && int(nd.arg0) < n && e.fused[nd.arg0]) ||
 					(nd.arg1 != railIRNoVal && int(nd.arg1) < n && e.fused[nd.arg1]))
-			if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg {
+			if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && !((nd.op == irI32Add || nd.op == irI64Add || nd.op == irI32Sub || nd.op == irI64Sub) && nd.sub&irAluNeedOF != 0) {
 				switch nd.op {
 				case irSelect:
 					if prevEmit == nd.arg2 && e.useCount[prevEmit] == 1 && (e.ir.nodes[prevEmit].op.isCompare() || irIsV128CondOp(&e.ir.nodes[prevEmit])) {
@@ -1295,7 +1295,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 			prevPrevEmit = prevEmit
 			prevEmit = nid
 		}
-		if b.term == irTermBranch && b.termCond != railIRNoVal && !e.fused[b.termCond] {
+		if b.term == irTermBranch && !b.termOvf && b.termCond != railIRNoVal && !e.fused[b.termCond] {
 			cnd := &e.ir.nodes[b.termCond]
 			if (cnd.op == irI32Or || cnd.op == irI32And) && cnd.block == bid && e.useCount[b.termCond] == 1 &&
 				prevEmit == b.termCond && cnd.arg0 != railIRNoVal && cnd.arg1 != railIRNoVal &&
@@ -7229,7 +7229,7 @@ func (e *irEmitter) tryEmitPostIndexLoadStore(b *irBlock, ni int, nid uint16) bo
 		if cn.dead || cn.op == irNop || cn.op == irParam || cn.op == irPhi {
 			continue
 		}
-		if !cn.remat && !e.fused[cid] && !e.isSkipped(cid) && cn.physReg == pReg && cn.homeSlot < 0 {
+		if !cn.remat && !e.fused[cid] && !e.isSkipped(cid) && cn.physReg == pReg && cn.homeSlot < 0 && cn.sub&irAluNeedOF == 0 {
 			if cn.op == irI64Add {
 				if cn.arg0 == baseID && cn.arg1 != railIRNoVal && e.ir.nodes[cn.arg1].op == irConstI64 {
 					d := int64(e.ir.nodes[cn.arg1].imm64)
