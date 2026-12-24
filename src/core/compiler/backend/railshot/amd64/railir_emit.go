@@ -4993,7 +4993,7 @@ func tryCompileRailIR(
 	ir.forwardDominatedLoads()
 	ir.foldRangeCheckBranches()
 	idomValid := ir.foldDominatedBranches()
-	if ir.threadConstBranchEdges() {
+	if ir.threadConstBranchEdges(false) {
 		idomValid = false
 	}
 	switched := ir.foldSwitchChainsToBrTable()
@@ -5006,7 +5006,7 @@ func tryCompileRailIR(
 		idomValid = false
 	}
 	if ir.peepholeKnownNonNeg() {
-		if ir.threadConstBranchEdges() {
+		if ir.threadConstBranchEdges(false) {
 			idomValid = false
 			if ir.mergeSinglePredBlocks() {
 				idomValid = false
@@ -5026,6 +5026,11 @@ func tryCompileRailIR(
 			idomValid = false
 		}
 	}
+	if ir.threadConstBranchEdges(true) {
+		idomValid = false
+		ir.threadConstBranchEdges(true)
+		ir.runDCE()
+	}
 	if ir.sinkBitmaskSelectChains() {
 		idomValid = false
 	}
@@ -5043,6 +5048,7 @@ func tryCompileRailIR(
 		}
 		ir.lowerLoopConstDivRem()
 		ir.foldKnownBoundOffsets()
+		ir.runDCE()
 		ir.runLICM(guardMode, idomValid, calleeClobbers)
 		if ir.reassociateLoopAdds() {
 			ir.runDCE()
@@ -5076,6 +5082,7 @@ func tryCompileRailIR(
 		ir.foldKnownBoundOffsets()
 		// ir.dupTinyLoopLatches()
 		ir.runLocalCSE()
+		ir.runDCE()
 		ir.scheduleTermCondEarly()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
