@@ -58,7 +58,19 @@ func (f *irFunc) matchSIMDConstFillAddrPred(addrNode, targetID uint16, inLoop fu
 			return false
 		}
 		nd := &f.nodes[nid]
-		return !nd.dead && (nd.op.isConst() || !inLoop(nd.block))
+		if nd.dead {
+			return false
+		}
+		if nd.op.isConst() || !inLoop(nd.block) {
+			return true
+		}
+		if nd.op == irPhi && nd.block == f.nodes[targetID].block {
+			pd := &f.phis[nd.arg0]
+			if pd.inCount == 2 {
+				return f.phiInputs[pd.inStart].val == nid || f.phiInputs[pd.inStart+1].val == nid
+			}
+		}
+		return false
 	}
 	matchScaledIdx := func(nid uint16) (extraConst uint32, ok bool) {
 		if wantScale == 1 {
