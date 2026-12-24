@@ -528,6 +528,16 @@ func (f *irFunc) foldKnownBoundOffsets() {
 	}
 
 	if f.hasAnyLoop {
+		type linIV struct {
+			phiID   uint16
+			hdrBlk  uint16
+			backBlk uint16
+			preU    uint64
+			step    uint64
+		}
+		var candIVs []linIV
+		var hdrMaxIters map[uint16]uint64
+		var hdrBackBlk map[uint16]uint16
 		for pi := range f.phis {
 			pd := &f.phis[pi]
 			if pd.typ != mtI32 || f.nodes[pd.valID].dead || pd.inCount != 2 {
@@ -578,11 +588,39 @@ func (f *irFunc) foldKnownBoundOffsets() {
 					ivMax = make(map[uint16]uint64, 8)
 				}
 				ivMax[pd.valID] = maxU
+				iters := (maxU - preU) / step
+				if hdrMaxIters == nil {
+					hdrMaxIters = make(map[uint16]uint64, 4)
+					hdrBackBlk = make(map[uint16]uint16, 4)
+				}
+				if prev, okH := hdrMaxIters[pd.block]; !okH || iters < prev {
+					hdrMaxIters[pd.block] = iters
+					hdrBackBlk[pd.block] = backBlk
+				}
+			} else {
+				candIVs = append(candIVs, linIV{
+					phiID: pd.valID, hdrBlk: pd.block, backBlk: backBlk, preU: preU, step: step,
+				})
+			}
+		}
+		// Propagate proven loop trip counts to secondary linear IVs of the same
+		// loop header (e.g. byte-strided pointer IV alongside an element counter IV).
+		for _, iv := range candIVs {
+			iters, okH := hdrMaxIters[iv.hdrBlk]
+			if !okH || hdrBackBlk[iv.hdrBlk] != iv.backBlk {
+				continue
+			}
+			if iters <= (uint64(0xFFFFFFFF)-iv.preU)/iv.step {
+				ivMax[iv.phiID] = iv.preU + iters*iv.step
 			}
 		}
 	}
 
-	knownMaxVal := func(v uint16) (uint64, bool) {
+	var knownMaxVal func(v uint16, depth int) (uint64, bool)
+	knownMaxVal = func(v uint16, depth int) (uint64, bool) {
+		if depth > 3 || v == railIRNoVal || int(v) >= nNodes {
+			return 0, false
+		}
 		if lz := f.irKnownLZ32(v); lz > 0 {
 			return uint64(0xFFFFFFFF) >> uint(lz), true
 		}
@@ -591,18 +629,39 @@ func (f *irFunc) foldKnownBoundOffsets() {
 				return m, true
 			}
 		}
-		if v == railIRNoVal || int(v) >= nNodes {
-			return 0, false
-		}
 		nd := &f.nodes[v]
+		if nd.op == irConstI32 {
+			return uint64(uint32(nd.imm64)), true
+		}
 		if nd.op == irI32Shl && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
 			sh := uint32(f.nodes[nd.arg1].imm64) & 31
-			if sh >= 1 && sh <= 3 {
-				if m, ok := ivMax[nd.arg0]; ok && m <= (uint64(0xFFFFFFFF)>>sh) {
+			if sh >= 1 && sh <= 12 {
+				if m, ok := knownMaxVal(nd.arg0, depth+1); ok && m <= (uint64(0xFFFFFFFF)>>sh) {
 					return m << sh, true
 				}
-				if lz := f.irKnownLZ32(nd.arg0); lz > int(sh) {
-					return (uint64(0xFFFFFFFF) >> uint(lz)) << sh, true
+			}
+		}
+		if nd.op == irI32Mul && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+			if f.nodes[nd.arg1].op == irConstI32 {
+				c := uint64(uint32(f.nodes[nd.arg1].imm64))
+				if c > 0 && c <= 65536 {
+					if m, ok := knownMaxVal(nd.arg0, depth+1); ok && m <= uint64(0xFFFFFFFF)/c {
+						return m * c, true
+					}
+				}
+			} else if f.nodes[nd.arg0].op == irConstI32 {
+				c := uint64(uint32(f.nodes[nd.arg0].imm64))
+				if c > 0 && c <= 65536 {
+					if m, ok := knownMaxVal(nd.arg1, depth+1); ok && m <= uint64(0xFFFFFFFF)/c {
+						return m * c, true
+					}
+				}
+			}
+		}
+		if nd.op == irI32Add && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+			if m0, ok0 := knownMaxVal(nd.arg0, depth+1); ok0 {
+				if m1, ok1 := knownMaxVal(nd.arg1, depth+1); ok1 && m0 <= uint64(0xFFFFFFFF)-m1 {
+					return m0 + m1, true
 				}
 			}
 		}
@@ -656,7 +715,7 @@ func (f *irFunc) foldKnownBoundOffsets() {
 					}
 				}
 				if x != railIRNoVal {
-					if maxX, ok := knownMaxVal(x); ok && maxX <= 0x7FFFFFFF {
+					if maxX, ok := knownMaxVal(x, 0); ok && maxX <= 0x7FFFFFFF {
 						nd.op = irConstI32
 						nd.imm64 = constRes
 						nd.arg0 = railIRNoVal
@@ -687,7 +746,7 @@ func (f *irFunc) foldKnownBoundOffsets() {
 			if k == 0 {
 				continue
 			}
-			maxIdx, ok := knownMaxVal(idx)
+			maxIdx, ok := knownMaxVal(idx, 0)
 			if !ok || maxIdx+k > 0xFFFFFFFF {
 				continue
 			}

@@ -4827,6 +4827,7 @@ func tryCompileRailIR(
 		if ir.unrollSmallInnerLoops(4) {
 			ir.runDCE()
 		}
+		ir.foldKnownBoundOffsets()
 		// ir.dupTinyLoopLatches()
 		ir.runLocalCSE()
 		ir.scheduleTermCondEarly()
