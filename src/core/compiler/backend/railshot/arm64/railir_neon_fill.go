@@ -286,13 +286,34 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 		idxNextID = stepPhis[0].nextID
 		step = stepPhis[0].step
 	} else {
-		// 2 Phis: require one countdown (-1) and one forward pointer (+1/+2/+4/+8).
+		// 2 Phis: either one countdown (-1) + one forward pointer (+1/+2/+4/+8),
+		// or two forward Phis (e.g. LSR'd ptr += elemSz alongside counter i += 1).
 		if stepPhis[0].step == -1 && (stepPhis[1].step == 1 || stepPhis[1].step == 2 || stepPhis[1].step == 4 || stepPhis[1].step == 8) {
 			idxPhiID, idxNextID, step = stepPhis[0].phiID, stepPhis[0].nextID, -1
 			ptrPhiID, ptrNextID, ptrStep = stepPhis[1].phiID, stepPhis[1].nextID, stepPhis[1].step
 		} else if stepPhis[1].step == -1 && (stepPhis[0].step == 1 || stepPhis[0].step == 2 || stepPhis[0].step == 4 || stepPhis[0].step == 8) {
 			idxPhiID, idxNextID, step = stepPhis[1].phiID, stepPhis[1].nextID, -1
 			ptrPhiID, ptrNextID, ptrStep = stepPhis[0].phiID, stepPhis[0].nextID, stepPhis[0].step
+		} else if stepPhis[0].step > 0 && stepPhis[1].step > 0 {
+			// Pick whichever Phi is referenced by hdr.termCond as the loop counter (idxPhi)
+			// and the other as the store pointer (ptrPhi).
+			condNd := &f.nodes[hdr.termCond]
+			usesPhi := func(sp stepPhiInfo) bool {
+				tv := sp.nextID
+				if twoBlock {
+					tv = sp.phiID
+				}
+				return hdr.termCond == tv || condNd.arg0 == tv || condNd.arg1 == tv
+			}
+			if usesPhi(stepPhis[0]) && !usesPhi(stepPhis[1]) {
+				idxPhiID, idxNextID, step = stepPhis[0].phiID, stepPhis[0].nextID, stepPhis[0].step
+				ptrPhiID, ptrNextID, ptrStep = stepPhis[1].phiID, stepPhis[1].nextID, stepPhis[1].step
+			} else if usesPhi(stepPhis[1]) && !usesPhi(stepPhis[0]) {
+				idxPhiID, idxNextID, step = stepPhis[1].phiID, stepPhis[1].nextID, stepPhis[1].step
+				ptrPhiID, ptrNextID, ptrStep = stepPhis[0].phiID, stepPhis[0].nextID, stepPhis[0].step
+			} else {
+				return plan, false
+			}
 		} else {
 			return plan, false
 		}
@@ -663,16 +684,21 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 	if absStep < 0 {
 		absStep = -absStep
 	}
+	if plan.elemSz%absStep != 0 {
+		return fail()
+	}
 	scaleShift := uint8(0)
-	if absStep == 1 {
-		switch plan.elemSz {
-		case 2:
-			scaleShift = 1
-		case 4:
-			scaleShift = 2
-		case 8:
-			scaleShift = 3
-		}
+	switch plan.elemSz / absStep {
+	case 1:
+		scaleShift = 0
+	case 2:
+		scaleShift = 1
+	case 4:
+		scaleShift = 2
+	case 8:
+		scaleShift = 3
+	default:
+		return fail()
 	}
 
 	if scaleShift == 0 {
