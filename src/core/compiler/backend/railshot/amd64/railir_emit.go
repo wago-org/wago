@@ -928,6 +928,90 @@ func (e *irEmitter) computeUsesAndFusions() {
 							tryFuseLoad(b, bid, ni, nd.arg0, wantSub)
 						}
 					}
+				case irStore:
+					// Fuse memory read-modify-write: store(addr, alu(load(addr), rhs)) -> single RMW op!
+					stSub := nd.sub &^ irMemFlagMask
+					stFl := nd.sub & irMemFlagMask
+					if (stSub == irMemI32 || stSub == irMemI64) && (stFl&irMemConstBaseFlag) == 0 && nd.imm32 <= 0x7FFF_FFFF &&
+						nd.arg1 != railIRNoVal && int(nd.arg1) < n && !e.fused[nd.arg1] && e.useCount[nd.arg1] == 1 {
+						aluID := nd.arg1
+						an := &e.ir.nodes[aluID]
+						w64 := stSub == irMemI64
+						okOp := false
+						comm := true
+						if !w64 {
+							switch an.op {
+							case irI32Add, irI32And, irI32Or, irI32Xor:
+								okOp = true
+							case irI32Sub:
+								okOp, comm = true, false
+							}
+						} else {
+							switch an.op {
+							case irI64Add, irI64And, irI64Or, irI64Xor:
+								okOp = true
+							case irI64Sub:
+								okOp, comm = true, false
+							}
+						}
+						if okOp && !an.dead && an.block == bid {
+							ldID := uint16(railIRNoVal)
+							rhsID := uint16(railIRNoVal)
+							isMatchingLoad := func(v uint16) bool {
+								if v == railIRNoVal || int(v) >= n || e.useCount[v] != 1 {
+									return false
+								}
+								ln := &e.ir.nodes[v]
+								return !ln.dead && ln.block == bid && ln.op == irLoad &&
+									ln.sub == nd.sub && ln.arg0 == nd.arg0 && ln.imm32 == nd.imm32
+							}
+							if isMatchingLoad(an.arg0) {
+								ldID, rhsID = an.arg0, an.arg1
+							} else if comm && isMatchingLoad(an.arg1) {
+								ldID, rhsID = an.arg1, an.arg0
+							}
+							if ldID != railIRNoVal && rhsID != railIRNoVal && !e.fused[rhsID] {
+								// Verify rhsID is either an encodable const or in a GP reg/slot (and not clobbered between aluID and ni).
+								// Verify no intervening store/call/trap or clobber of nd.arg0 or rhsID between ldID/aluID and ni.
+								minK := ni - 16
+								if minK < 0 {
+									minK = 0
+								}
+								foundAlu := false
+								foundLd := e.fused[ldID]
+								safe := true
+								for k := ni - 1; k >= minK; k-- {
+									knid := b.nodes[k]
+									if knid == aluID {
+										foundAlu = true
+										if foundLd {
+											break
+										}
+										continue
+									}
+									if knid == ldID {
+										foundLd = true
+										if foundAlu {
+											break
+										}
+										continue
+									}
+									mn := &e.ir.nodes[knid]
+									if mn.dead || mn.remat || mn.op == irParam || mn.op == irPhi || mn.op == irNop || e.fused[knid] {
+										continue
+									}
+									if !canSinkLoadPast(mn) || clobbersArg(mn, nd.arg0) || (!foundAlu && clobbersArg(mn, rhsID)) {
+										safe = false
+										break
+									}
+								}
+								if safe && foundAlu && foundLd {
+									e.fused[ldID] = true
+									e.fused[aluID] = true
+								}
+							}
+						}
+					}
 				}
 			}
 			prevEmit = nid
@@ -2855,9 +2939,22 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 					shTot--
 				}
 				if m32 <= 0x7FFF_FFFF {
+					if !wantRem && d != RAX {
+						a.ImulRRI(d, RAX, int32(m32), true)
+						a.ShiftImm(5, d, shTot, true)
+						e.commitGP(nd, d)
+						return
+					}
 					a.ImulRRI(RAX, RAX, int32(m32), true)
 					a.ShiftImm(5, RAX, shTot, true)
 				} else {
+					if !wantRem && d != RAX && d != r0 {
+						a.MovImm32(d, int32(m32))
+						a.IMul(d, RAX, true)
+						a.ShiftImm(5, d, shTot, true)
+						e.commitGP(nd, d)
+						return
+					}
 					if r0 != RDX {
 						e.rdxVal = railIRNoVal
 						a.MovImm32(RDX, int32(m32))
@@ -2945,12 +3042,16 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 				magic, shift, addN := railcore.MagicS(ad, 32)
 				a.Movsxd(RAX, r0)
 				a.ImulRRI(RAX, RAX, int32(magic), true)
-				a.ShiftImm(7, RAX, 32, true)
-				if addN {
-					a.AluRR(0x01, RAX, r0, false)
-				}
-				if shift > 0 {
-					a.ShiftImm(7, RAX, byte(shift), false)
+				if !addN && 32+shift < 64 {
+					a.ShiftImm(7, RAX, byte(32+shift), true)
+				} else {
+					a.ShiftImm(7, RAX, 32, true)
+					if addN {
+						a.AluRR(0x01, RAX, r0, false)
+					}
+					if shift > 0 {
+						a.ShiftImm(7, RAX, byte(shift), false)
+					}
 				}
 				// Add sign bit (q += uint32(q) >> 31) using RDX (never RCX!).
 				e.rdxVal = railIRNoVal
@@ -3262,6 +3363,50 @@ func (e *irEmitter) emitStore(nd *irNode) {
 		return
 	}
 	base, idx, disp, hasIdx := e.emitNodeMemAddr(nd, size)
+	if e.fused[nd.arg1] {
+		an := &e.ir.nodes[nd.arg1]
+		w := sub == irMemI64
+		rhsID := an.arg1
+		if e.fused[an.arg1] {
+			rhsID = an.arg0
+		}
+		var digit, mrOp byte
+		switch an.op {
+		case irI32Add, irI64Add:
+			digit, mrOp = 0, 0x01
+		case irI32Sub, irI64Sub:
+			digit, mrOp = 5, 0x29
+		case irI32And, irI64And:
+			digit, mrOp = 4, 0x21
+		case irI32Or, irI64Or:
+			digit, mrOp = 1, 0x09
+		default: // irI32Xor, irI64Xor
+			digit, mrOp = 6, 0x31
+		}
+		rNd := &e.ir.nodes[rhsID]
+		e.zfVal, e.zfSignValid = railIRNoVal, false
+		e.cmpFlagVal = railIRNoVal
+		if (!w && rNd.op == irConstI32) || (w && rNd.op == irConstI64 && int64(rNd.imm64) >= -0x8000_0000 && int64(rNd.imm64) <= 0x7FFF_FFFF) {
+			imm := int32(rNd.imm64)
+			if hasIdx {
+				a.AluMIIdxScaled(digit, base, idx, scale, disp, imm, w)
+			} else {
+				a.AluMI(digit, base, disp, imm, w)
+			}
+			return
+		}
+		valScratch := RDX
+		if hasIdx && idx == RDX {
+			valScratch = RCX
+		}
+		v := e.loadGP(rhsID, valScratch)
+		if hasIdx {
+			a.AluMRIdxScaled(mrOp, base, idx, scale, disp, v, w)
+		} else {
+			a.AluMR(mrOp, base, disp, v, w)
+		}
+		return
+	}
 	vNd := &e.ir.nodes[nd.arg1]
 	if hasIdx {
 		if (vNd.op == irConstI32 && size <= 4) || (vNd.op == irConstI64 && (size < 8 || (int64(vNd.imm64) >= -0x8000_0000 && int64(vNd.imm64) <= 0x7FFF_FFFF))) {

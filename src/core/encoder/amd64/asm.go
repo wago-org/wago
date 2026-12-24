@@ -1012,11 +1012,53 @@ func (a *Asm) AluRR8(rrOpcode byte, dst, src Reg) {
 	a.emit(rrOpcode, 0xC0|((byte(src)&7)<<3)|byte(dst&7))
 }
 
+// AluRM emits `dst = dst <op> [base + disp]` (reg,r/m form).
 func (a *Asm) AluRM(rmOpcode byte, dst, base Reg, disp int32, w bool) {
 	if regallocCheckEnabled {
 		a.regallocRead(base, disp, regallocWidth(w))
 	}
 	a.memOp(rmOpcode, byte(dst), base, disp, w)
+}
+
+// AluMR emits `[base + disp] = [base + disp] <op> src` (r/m,reg form).
+func (a *Asm) AluMR(mrOpcode byte, base Reg, disp int32, src Reg, w bool) {
+	a.memOp(mrOpcode, byte(src), base, disp, w)
+}
+
+// AluMI emits `[base + disp] = [base + disp] <op> imm32` (r/m,imm form).
+func (a *Asm) AluMI(digit byte, base Reg, disp, imm int32, w bool) {
+	if imm >= -128 && imm <= 127 {
+		a.memOp(0x83, digit, base, disp, w)
+		a.emit(byte(imm))
+	} else {
+		a.memOp(0x81, digit, base, disp, w)
+		a.imm32(imm)
+	}
+}
+
+// AluMRIdxScaled emits `[base + index*(1<<scale) + disp] <op>= src`.
+func (a *Asm) AluMRIdxScaled(mrOpcode byte, base, index Reg, scale byte, disp int32, src Reg, w bool) {
+	if w || src >= 8 || index >= 8 || base >= 8 {
+		a.emit(a.rex(w, src >= 8, index >= 8, base >= 8))
+	}
+	a.emit(mrOpcode)
+	a.sibAddrScaled(src, base, index, scale, disp)
+}
+
+// AluMIIdxScaled emits `[base + index*(1<<scale) + disp] <op>= imm32`.
+func (a *Asm) AluMIIdxScaled(digit byte, base, index Reg, scale byte, disp, imm int32, w bool) {
+	if w || index >= 8 || base >= 8 {
+		a.emit(a.rex(w, false, index >= 8, base >= 8))
+	}
+	if imm >= -128 && imm <= 127 {
+		a.emit(0x83)
+		a.sibAddrScaled(Reg(digit), base, index, scale, disp)
+		a.emit(byte(imm))
+	} else {
+		a.emit(0x81)
+		a.sibAddrScaled(Reg(digit), base, index, scale, disp)
+		a.imm32(imm)
+	}
 }
 
 // AluIdx emits `dst = dst <op> [base + index + disp]` (reg,r/m form) — folding a
