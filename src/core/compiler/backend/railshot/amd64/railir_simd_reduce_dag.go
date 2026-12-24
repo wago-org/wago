@@ -1,0 +1,1482 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build amd64
+
+package amd64
+
+import (
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+)
+
+type rDagAccOp uint8
+
+const (
+	rDagAccSum rDagAccOp = iota + 1
+	rDagAccXor
+	rDagAccOr
+	rDagAccAnd
+)
+
+type rDagOpKind uint8
+
+const (
+	rDagConst rDagOpKind = iota + 1
+	rDagInv
+	rDagLoad
+	rDagAdd
+	rDagSub
+	rDagMul
+	rDagAnd
+	rDagOr
+	rDagXor
+	rDagShlImm
+	rDagShrUImm
+	rDagShrSImm
+	rDagEq
+	rDagNe
+	rDagLtS
+	rDagLeS
+	rDagGtS
+	rDagGeS
+	rDagLtU
+	rDagLeU
+	rDagGtU
+	rDagGeU
+	rDagEqz
+	rDagSelect
+	rDagMaskToBool // converts 0xFFFFFFFF/0 mask -> 1/0 via vpsrld $31
+	rDagBoolToMask // converts nonzero/0 i32 -> 0xFFFFFFFF/0 via vpcmpeqd 0 + vpxor allOnes
+)
+
+type rDagAccSpec struct {
+	phiID    uint16
+	op       rDagAccOp
+	exprRoot uint16
+	condRoot uint16 // railIRNoVal if unconditional
+	condTrue bool   // true: update when cond!=0; false: update when cond==0
+}
+
+type simdReduceDAGPlan struct {
+	bodyID    uint16
+	twoBlock  bool
+	idxPhiID  uint16
+	ptrBPhiID uint16 // optional 2nd stepping (+4) pointer Phi
+	step      int64  // +1 or +4
+	cmpOp     irOp   // irI32LtU, irI32LtS, irI32Ne
+	limNode   uint16
+	nAcc      int
+	accs      [4]rDagAccSpec
+}
+
+func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) {
+	var plan simdReduceDAGPlan
+	hdr := &f.blocks[hdrID]
+	if !hdr.isLoopHdr || hdr.term != irTermBranch || len(hdr.preds) != 2 || hdr.termCond == railIRNoVal {
+		return plan, false
+	}
+
+	var bodyID uint16
+	var twoBlock bool
+	var backPred uint16
+	var backFalse bool
+
+	if (hdr.succ0 == hdrID) != (hdr.succ1 == hdrID) {
+		bodyID = hdrID
+		twoBlock = false
+		backPred = hdrID
+		backFalse = hdr.succ1 == hdrID
+	} else {
+		cand := railIRNoBlock
+		if hdr.succ0 != railIRNoBlock && hdr.succ0 != hdrID {
+			b0 := &f.blocks[hdr.succ0]
+			if b0.term == irTermJump && b0.succ0 == hdrID && len(b0.preds) == 1 && b0.preds[0] == hdrID && len(b0.phis) == 0 {
+				cand = hdr.succ0
+			}
+		}
+		if cand == railIRNoBlock && hdr.succ1 != railIRNoBlock && hdr.succ1 != hdrID {
+			b1 := &f.blocks[hdr.succ1]
+			if b1.term == irTermJump && b1.succ0 == hdrID && len(b1.preds) == 1 && b1.preds[0] == hdrID && len(b1.phis) == 0 {
+				cand = hdr.succ1
+				backFalse = true
+			}
+		}
+		if cand == railIRNoBlock {
+			return plan, false
+		}
+		// Check whether cand is an empty backedge latch block (bottom-tested loop with
+		// body in hdr) vs a top-tested loop (compare in hdr, body in cand).
+		candHasLive := false
+		for _, nid := range f.blocks[cand].nodes {
+			nd := &f.nodes[nid]
+			if !nd.dead && !nd.op.isConst() && nd.op != irNop {
+				candHasLive = true
+				break
+			}
+		}
+		if !candHasLive {
+			bodyID = hdrID
+			twoBlock = false
+			backPred = cand
+		} else {
+			for _, nid := range hdr.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op.isConst() || nd.op == irNop {
+					continue
+				}
+				if !nd.op.isPure() {
+					return plan, false
+				}
+			}
+			bodyID = cand
+			twoBlock = true
+			backPred = bodyID
+		}
+	}
+
+	body := &f.blocks[bodyID]
+	if len(body.nodes) < 3 || len(body.nodes) > 48 {
+		return plan, false
+	}
+
+	// Body must be store-free and call-free, with 1..4 i32 loads.
+	nLoads := 0
+	for _, nid := range body.nodes {
+		nd := &f.nodes[nid]
+		if nd.dead || nd.op.isConst() || nd.op == irNop {
+			continue
+		}
+		if nd.op == irLoad {
+			if (nd.sub&irMemFlagMask) != 0 || (nd.sub&^irMemFlagMask) != irMemI32 {
+				return plan, false
+			}
+			nLoads++
+			if nLoads > 4 {
+				return plan, false
+			}
+			continue
+		}
+		if !nd.op.isPure() {
+			return plan, false
+		}
+	}
+	if nLoads == 0 {
+		return plan, false
+	}
+
+	// Classify live non-self Phis into stepping Phis (+1 or +4) and accumulator Phis (1..4).
+	type phiInfo struct {
+		id     uint16
+		backID uint16
+		step   int64
+	}
+	var stepPhis [2]phiInfo
+	nStep := 0
+	var accPhis [4]phiInfo
+	nAcc := 0
+	for _, pnid := range hdr.phis {
+		pnd := &f.nodes[pnid]
+		if pnd.dead {
+			continue
+		}
+		pd := &f.phis[pnd.arg0]
+		if pd.inCount != 2 {
+			return plan, false
+		}
+		bv := uint16(railIRNoVal)
+		for k := uint16(0); k < pd.inCount; k++ {
+			if f.phiInputs[pd.inStart+uint32(k)].pred == backPred {
+				bv = f.phiInputs[pd.inStart+uint32(k)].val
+			}
+		}
+		if bv == pnid {
+			continue
+		}
+		if pnd.typ != mtI32 || bv == railIRNoVal || int(bv) >= len(f.nodes) {
+			return plan, false
+		}
+		bn := &f.nodes[bv]
+		if bn.dead || bn.block != bodyID {
+			return plan, false
+		}
+		// Check if stepping Phi: i' = i + const(+1 or +4).
+		step := int64(0)
+		if bn.op == irI32Add {
+			if bn.arg0 == pnid && f.nodes[bn.arg1].op == irConstI32 {
+				step = int64(int32(f.nodes[bn.arg1].imm64))
+			} else if bn.arg1 == pnid && f.nodes[bn.arg0].op == irConstI32 {
+				step = int64(int32(f.nodes[bn.arg0].imm64))
+			}
+		}
+		if step == 1 || step == 4 {
+			if nStep >= 2 {
+				return plan, false
+			}
+			stepPhis[nStep] = phiInfo{id: pnid, backID: bv, step: step}
+			nStep++
+		} else {
+			if nAcc >= 4 {
+				return plan, false
+			}
+			accPhis[nAcc] = phiInfo{id: pnid, backID: bv}
+			nAcc++
+		}
+	}
+	if nStep == 0 || nAcc == 0 {
+		return plan, false
+	}
+
+	// Match loop bound on hdr.termCond against one of the stepping Phis.
+	condNd := &f.nodes[hdr.termCond]
+	if condNd.dead || condNd.block != hdrID {
+		return plan, false
+	}
+	matchBound := func(sp phiInfo) (irOp, uint16, bool) {
+		ivCmp := sp.backID
+		if twoBlock {
+			ivCmp = sp.id
+		}
+		// Count-to-zero loop: `br_if ivCmp` (ivCmp != 0) or `br_if eqz(ivCmp)` with backFalse.
+		if hdr.termCond == ivCmp && !backFalse {
+			return irI32Ne, railIRNoVal, true
+		}
+		if condNd.op == irI32Eqz && condNd.arg0 == ivCmp && backFalse {
+			return irI32Ne, railIRNoVal, true
+		}
+		cmpOp := condNd.op
+		if backFalse {
+			cmpOp = invertIntCmpOp(cmpOp)
+			if cmpOp == irNop {
+				return irNop, railIRNoVal, false
+			}
+		}
+		if condNd.arg0 == ivCmp {
+			switch cmpOp {
+			case irI32LtU, irI32LtS, irI32Ne:
+				return cmpOp, condNd.arg1, true
+			}
+		} else if condNd.arg1 == ivCmp {
+			switch cmpOp {
+			case irI32GtU:
+				return irI32LtU, condNd.arg0, true
+			case irI32GtS:
+				return irI32LtS, condNd.arg0, true
+			case irI32Ne:
+				return irI32Ne, condNd.arg0, true
+			}
+		}
+		return irNop, railIRNoVal, false
+	}
+	idxSlot := -1
+	var limNode uint16
+	var normCmp irOp
+	for s := 0; s < nStep; s++ {
+		if nc, ln, ok := matchBound(stepPhis[s]); ok {
+			idxSlot = s
+			normCmp = nc
+			limNode = ln
+			break
+		}
+	}
+	if idxSlot < 0 {
+		return plan, false
+	}
+	idxPhi := stepPhis[idxSlot]
+	ptrBPhiID := uint16(railIRNoVal)
+	if nStep == 2 {
+		other := stepPhis[1-idxSlot]
+		if idxPhi.step != 4 || other.step != 4 {
+			return plan, false
+		}
+		ptrBPhiID = other.id
+	}
+	if limNode != railIRNoVal {
+		if int(limNode) >= len(f.nodes) {
+			return plan, false
+		}
+		limNd := &f.nodes[limNode]
+		if limNd.dead || (!limNd.op.isConst() && (limNd.block == hdrID || limNd.block == bodyID)) {
+			return plan, false
+		}
+	}
+
+	// Match each accumulator Phi's update pattern.
+	matchAssocOp := func(op irOp) (rDagAccOp, bool) {
+		switch op {
+		case irI32Add:
+			return rDagAccSum, true
+		case irI32Xor:
+			return rDagAccXor, true
+		case irI32Or:
+			return rDagAccOr, true
+		case irI32And:
+			return rDagAccAnd, true
+		}
+		return 0, false
+	}
+	var accSet [4]uint16
+	for i := 0; i < nAcc; i++ {
+		accSet[i] = accPhis[i].id
+	}
+	isAnyAcc := func(v uint16) bool {
+		for i := 0; i < nAcc; i++ {
+			if v == accSet[i] {
+				return true
+			}
+		}
+		return false
+	}
+
+	for i := 0; i < nAcc; i++ {
+		ap := accPhis[i]
+		bn := &f.nodes[ap.backID]
+		var spec rDagAccSpec
+		spec.phiID = ap.id
+		spec.condRoot = railIRNoVal
+		if aop, ok := matchAssocOp(bn.op); ok {
+			if bn.arg0 == ap.id {
+				spec.op = aop
+				spec.exprRoot = bn.arg1
+			} else if bn.arg1 == ap.id {
+				spec.op = aop
+				spec.exprRoot = bn.arg0
+			} else {
+				return plan, false
+			}
+		} else if bn.op == irSelect {
+			// Conditional accumulation: select(acc op expr, acc, cond) or select(acc, acc op expr, cond).
+			var updID uint16
+			if bn.arg1 == ap.id && bn.arg0 != ap.id {
+				updID = bn.arg0
+				spec.condTrue = true
+			} else if bn.arg0 == ap.id && bn.arg1 != ap.id {
+				updID = bn.arg1
+				spec.condTrue = false
+			} else {
+				return plan, false
+			}
+			if updID == railIRNoVal || int(updID) >= len(f.nodes) {
+				return plan, false
+			}
+			un := &f.nodes[updID]
+			if un.dead || un.block != bodyID {
+				return plan, false
+			}
+			aop, ok := matchAssocOp(un.op)
+			if !ok || aop == rDagAccAnd {
+				return plan, false
+			}
+			if un.arg0 == ap.id {
+				spec.op = aop
+				spec.exprRoot = un.arg1
+			} else if un.arg1 == ap.id {
+				spec.op = aop
+				spec.exprRoot = un.arg0
+			} else {
+				return plan, false
+			}
+			spec.condRoot = bn.arg2
+		} else {
+			return plan, false
+		}
+		if spec.exprRoot == railIRNoVal || int(spec.exprRoot) >= len(f.nodes) {
+			return plan, false
+		}
+		plan.accs[i] = spec
+	}
+
+	// Quick DAG validation so isSIMDReduceDAGLoop never blocks unrolling on an
+	// un-vectorizable body (e.g. non-linear load, index use, unsupported op, or
+	// cross-accumulator dependency).
+	var seen [48]uint16
+	nSeen := 0
+	var checkDAG func(nid uint16) bool
+	checkDAG = func(nid uint16) bool {
+		if nid == railIRNoVal || int(nid) >= len(f.nodes) {
+			return false
+		}
+		if isAnyAcc(nid) || nid == idxPhi.id || nid == ptrBPhiID {
+			return false
+		}
+		for i := 0; i < nSeen; i++ {
+			if seen[i] == nid {
+				return true
+			}
+		}
+		nd := &f.nodes[nid]
+		if nd.dead || nd.typ != mtI32 {
+			return false
+		}
+		if nd.op.isConst() || (nd.block != hdrID && nd.block != bodyID) {
+			if nSeen >= len(seen) {
+				return false
+			}
+			seen[nSeen] = nid
+			nSeen++
+			return true
+		}
+		if nd.op == irLoad {
+			if _, _, ok := f.matchSIMDConstFillAddr(nd.arg0, idxPhi.id, hdrID, bodyID, 4, idxPhi.step, nd.imm32); !ok {
+				if ptrBPhiID == railIRNoVal {
+					return false
+				}
+				if _, _, okB := f.matchSIMDConstFillAddr(nd.arg0, ptrBPhiID, hdrID, bodyID, 4, 4, nd.imm32); !okB {
+					return false
+				}
+			}
+			if nSeen >= len(seen) {
+				return false
+			}
+			seen[nSeen] = nid
+			nSeen++
+			return true
+		}
+		switch nd.op {
+		case irI32Add, irI32Sub, irI32Mul, irI32And, irI32Or, irI32Xor,
+			irI32Eq, irI32Ne, irI32LtS, irI32LeS, irI32GtS, irI32GeS,
+			irI32LtU, irI32LeU, irI32GtU, irI32GeU:
+			if !checkDAG(nd.arg0) || !checkDAG(nd.arg1) {
+				return false
+			}
+		case irI32Shl, irI32ShrU, irI32ShrS:
+			if nd.arg1 == railIRNoVal || f.nodes[nd.arg1].op != irConstI32 || !checkDAG(nd.arg0) {
+				return false
+			}
+		case irI32Eqz:
+			if !checkDAG(nd.arg0) {
+				return false
+			}
+		case irSelect:
+			if !checkDAG(nd.arg0) || !checkDAG(nd.arg1) || !checkDAG(nd.arg2) {
+				return false
+			}
+		default:
+			return false
+		}
+		if nSeen >= len(seen) {
+			return false
+		}
+		seen[nSeen] = nid
+		nSeen++
+		return true
+	}
+	for i := 0; i < nAcc; i++ {
+		if !checkDAG(plan.accs[i].exprRoot) {
+			return plan, false
+		}
+		if plan.accs[i].condRoot != railIRNoVal && !checkDAG(plan.accs[i].condRoot) {
+			return plan, false
+		}
+	}
+
+	plan.bodyID = bodyID
+	plan.twoBlock = twoBlock
+	plan.idxPhiID = idxPhi.id
+	plan.ptrBPhiID = ptrBPhiID
+	plan.step = idxPhi.step
+	plan.cmpOp = normCmp
+	plan.limNode = limNode
+	plan.nAcc = nAcc
+	return plan, true
+}
+
+func (f *irFunc) isSIMDReduceDAGLoop(hdrID uint16) bool {
+	_, ok := f.matchSIMDReduceDAGLoop(hdrID)
+	return ok
+}
+
+func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
+	if !e.f.guardMode || !e.f.cpuHas(shared.AMD64AVX2) {
+		return -1
+	}
+	plan, ok := e.ir.matchSIMDReduceDAGLoop(hdrID)
+	if !ok {
+		return -1
+	}
+
+	hdr := &e.ir.blocks[hdrID]
+	bodyID := plan.bodyID
+	isBadGP := func(r Reg) bool {
+		return r == regNone || r == RAX || r == RDX || r == RBX || r == RSP
+	}
+	idxReg := e.ir.nodes[plan.idxPhiID].physReg
+	if isBadGP(idxReg) {
+		return -1
+	}
+	ptrBReg := Reg(regNone)
+	if plan.ptrBPhiID != railIRNoVal {
+		ptrBReg = e.ir.nodes[plan.ptrBPhiID].physReg
+		if isBadGP(ptrBReg) || ptrBReg == idxReg {
+			return -1
+		}
+	}
+	var accRegs [4]Reg
+	for i := 0; i < plan.nAcc; i++ {
+		r := e.ir.nodes[plan.accs[i].phiID].physReg
+		if isBadGP(r) || r == idxReg || r == ptrBReg {
+			return -1
+		}
+		for j := 0; j < i; j++ {
+			if accRegs[j] == r {
+				return -1
+			}
+		}
+		accRegs[i] = r
+	}
+
+	limIsConst := true
+	limConst := uint32(0)
+	limReg := Reg(regNone)
+	if plan.limNode != railIRNoVal {
+		limNd := &e.ir.nodes[plan.limNode]
+		limIsConst = limNd.op == irConstI32
+		limConst = uint32(limNd.imm64)
+		limReg = limNd.physReg
+		if !limIsConst && isBadGP(limReg) {
+			return -1
+		}
+	}
+
+	// Build topological DAG + collect distinct array sources.
+	type rDagSrc struct {
+		usePtrB   bool
+		baseNode  uint16
+		baseReg   Reg
+		addConst  uint32 // from Wasm i32.add (wraps mod 2^32 in Wasm)
+		loadOff   uint32 // from irLoad.imm32 (must not carry when added to Wasm addr)
+		baseConst uint32 // addConst + loadOff (mod 2^32)
+		ptrReg    Reg
+		relDisp   int32
+		sharedIdx int8 // >=0 if shares ptrReg with an earlier static-base src
+	}
+	var srcs [4]rDagSrc
+	nSrcs := 0
+	findOrAddSrc := func(usePtrB bool, bn uint16, addC, loadOff uint32) (int8, bool) {
+		bc := addC + loadOff
+		for i := 0; i < nSrcs; i++ {
+			if srcs[i].usePtrB == usePtrB && srcs[i].baseNode == bn && srcs[i].addConst == addC && srcs[i].loadOff == loadOff {
+				return int8(i), true
+			}
+		}
+		if nSrcs >= len(srcs) {
+			return -1, false
+		}
+		var br Reg = regNone
+		if bn != railIRNoVal {
+			br = e.ir.nodes[bn].physReg
+			if isBadGP(br) {
+				return -1, false
+			}
+		}
+		idx := nSrcs
+		srcs[idx] = rDagSrc{usePtrB: usePtrB, baseNode: bn, baseReg: br, addConst: addC, loadOff: loadOff, baseConst: bc, ptrReg: regNone, sharedIdx: -1}
+		nSrcs++
+		return int8(idx), true
+	}
+
+	type rDagNode struct {
+		kind   rDagOpKind
+		nid    uint16
+		arg0   int8
+		arg1   int8
+		arg2   int8
+		shImm  byte
+		srcIdx int8
+		imm32  uint32
+		invReg Reg
+		invOff int32 // spill offset if invReg == regNone
+		isMask bool  // true if holds 0xFFFFFFFF / 0x00000000 lane mask
+		uses   int16
+	}
+	var nodes [48]rDagNode
+	nNodes := 0
+	dagOK := true
+	needAllOnes := false
+	needZero := false
+
+	var buildVal func(nid uint16) int8
+	var buildAsMask func(nid uint16) int8
+	var buildAsInt func(nid uint16) int8
+
+	buildVal = func(nid uint16) int8 {
+		if !dagOK || nid == railIRNoVal || int(nid) >= len(e.ir.nodes) {
+			dagOK = false
+			return -1
+		}
+		for i := 0; i < nNodes; i++ {
+			if nodes[i].nid == nid {
+				return int8(i)
+			}
+		}
+		nd := &e.ir.nodes[nid]
+		if nd.dead || nd.typ != mtI32 {
+			dagOK = false
+			return -1
+		}
+		if nd.op.isConst() {
+			if nNodes >= len(nodes) {
+				dagOK = false
+				return -1
+			}
+			idx := nNodes
+			nodes[idx] = rDagNode{kind: rDagConst, nid: nid, arg0: -1, arg1: -1, arg2: -1, imm32: uint32(nd.imm64)}
+			nNodes++
+			return int8(idx)
+		}
+		if nd.block != hdrID && nd.block != bodyID {
+			if nNodes >= len(nodes) {
+				dagOK = false
+				return -1
+			}
+			if nd.physReg != regNone {
+				if isBadGP(nd.physReg) {
+					dagOK = false
+					return -1
+				}
+				idx := nNodes
+				nodes[idx] = rDagNode{kind: rDagInv, nid: nid, arg0: -1, arg1: -1, arg2: -1, invReg: nd.physReg}
+				nNodes++
+				return int8(idx)
+			}
+			if nd.homeSlot != railIRNoSlot {
+				idx := nNodes
+				nodes[idx] = rDagNode{kind: rDagInv, nid: nid, arg0: -1, arg1: -1, arg2: -1, invReg: regNone, invOff: e.spillOff(nd.homeSlot)}
+				nNodes++
+				return int8(idx)
+			}
+			dagOK = false
+			return -1
+		}
+		if nd.op == irLoad {
+			var sIdx int8
+			if bn, addC, okA := e.ir.matchSIMDConstFillAddr(nd.arg0, plan.idxPhiID, hdrID, bodyID, 4, plan.step, 0); okA {
+				var okS bool
+				sIdx, okS = findOrAddSrc(false, bn, addC, nd.imm32)
+				if !okS {
+					dagOK = false
+					return -1
+				}
+			} else if plan.ptrBPhiID != railIRNoVal {
+				bnB, addCB, okB := e.ir.matchSIMDConstFillAddr(nd.arg0, plan.ptrBPhiID, hdrID, bodyID, 4, 4, 0)
+				if !okB {
+					dagOK = false
+					return -1
+				}
+				var okS bool
+				sIdx, okS = findOrAddSrc(true, bnB, addCB, nd.imm32)
+				if !okS {
+					dagOK = false
+					return -1
+				}
+			} else {
+				dagOK = false
+				return -1
+			}
+			if nNodes >= len(nodes) {
+				dagOK = false
+				return -1
+			}
+			idx := nNodes
+			nodes[idx] = rDagNode{kind: rDagLoad, nid: nid, arg0: -1, arg1: -1, arg2: -1, srcIdx: sIdx}
+			nNodes++
+			return int8(idx)
+		}
+
+		switch nd.op {
+		case irI32Add, irI32Sub, irI32Mul:
+			a0 := buildAsInt(nd.arg0)
+			a1 := buildAsInt(nd.arg1)
+			if !dagOK || nNodes >= len(nodes) {
+				dagOK = false
+				return -1
+			}
+			k := rDagAdd
+			if nd.op == irI32Sub {
+				k = rDagSub
+			} else if nd.op == irI32Mul {
+				k = rDagMul
+			}
+			idx := nNodes
+			nodes[idx] = rDagNode{kind: k, nid: nid, arg0: a0, arg1: a1, arg2: -1}
+			nNodes++
+			return int8(idx)
+		case irI32And, irI32Or, irI32Xor:
+			r0 := buildVal(nd.arg0)
+			r1 := buildVal(nd.arg1)
+			if !dagOK {
+				return -1
+			}
+			isM := false
+			if nodes[r0].isMask && nodes[r1].isMask {
+				isM = true
+			} else {
+				if nodes[r0].isMask {
+					r0 = buildAsInt(nd.arg0)
+				}
+				if nodes[r1].isMask {
+					r1 = buildAsInt(nd.arg1)
+				}
+			}
+			if !dagOK || nNodes >= len(nodes) {
+				dagOK = false
+				return -1
+			}
+			k := rDagAnd
+			if nd.op == irI32Or {
+				k = rDagOr
+			} else if nd.op == irI32Xor {
+				k = rDagXor
+			}
+			idx := nNodes
+			nodes[idx] = rDagNode{kind: k, nid: nid, arg0: r0, arg1: r1, arg2: -1, isMask: isM}
+			nNodes++
+			return int8(idx)
+		case irI32Shl, irI32ShrU, irI32ShrS:
+			if nd.arg1 == railIRNoVal || e.ir.nodes[nd.arg1].op != irConstI32 {
+				dagOK = false
+				return -1
+			}
+			a0 := buildAsInt(nd.arg0)
+			if !dagOK || nNodes >= len(nodes) {
+				dagOK = false
+				return -1
+			}
+			k := rDagShlImm
+			if nd.op == irI32ShrU {
+				k = rDagShrUImm
+			} else if nd.op == irI32ShrS {
+				k = rDagShrSImm
+			}
+			idx := nNodes
+			nodes[idx] = rDagNode{kind: k, nid: nid, arg0: a0, arg1: -1, arg2: -1, shImm: byte(uint32(e.ir.nodes[nd.arg1].imm64) & 31)}
+			nNodes++
+			return int8(idx)
+		case irI32Eq, irI32Ne, irI32LtS, irI32LeS, irI32GtS, irI32GeS,
+			irI32LtU, irI32LeU, irI32GtU, irI32GeU:
+			a0 := buildAsInt(nd.arg0)
+			a1 := buildAsInt(nd.arg1)
+			if !dagOK || nNodes >= len(nodes) {
+				dagOK = false
+				return -1
+			}
+			var k rDagOpKind
+			switch nd.op {
+			case irI32Eq:
+				k = rDagEq
+			case irI32Ne:
+				k = rDagNe
+				needAllOnes = true
+			case irI32LtS:
+				k = rDagLtS
+			case irI32LeS:
+				k = rDagLeS
+				needAllOnes = true
+			case irI32GtS:
+				k = rDagGtS
+			case irI32GeS:
+				k = rDagGeS
+				needAllOnes = true
+			case irI32LtU:
+				k = rDagLtU
+				needAllOnes = true
+			case irI32LeU:
+				k = rDagLeU
+			case irI32GtU:
+				k = rDagGtU
+				needAllOnes = true
+			case irI32GeU:
+				k = rDagGeU
+			}
+			idx := nNodes
+			nodes[idx] = rDagNode{kind: k, nid: nid, arg0: a0, arg1: a1, arg2: -1, isMask: true}
+			nNodes++
+			return int8(idx)
+		case irI32Eqz:
+			r0 := buildVal(nd.arg0)
+			if !dagOK || nNodes >= len(nodes) {
+				dagOK = false
+				return -1
+			}
+			if nodes[r0].isMask {
+				// eqz(mask) == mask ^ allOnes!
+				needAllOnes = true
+				idx := nNodes
+				nodes[idx] = rDagNode{kind: rDagEqz, nid: nid, arg0: r0, arg1: -1, arg2: -1, isMask: true}
+				nNodes++
+				return int8(idx)
+			}
+			needZero = true
+			idx := nNodes
+			nodes[idx] = rDagNode{kind: rDagEqz, nid: nid, arg0: r0, arg1: -1, arg2: -1, isMask: true}
+			nNodes++
+			return int8(idx)
+		case irSelect:
+			a0 := buildAsInt(nd.arg0)
+			a1 := buildAsInt(nd.arg1)
+			a2 := buildAsMask(nd.arg2)
+			if !dagOK || nNodes >= len(nodes) {
+				dagOK = false
+				return -1
+			}
+			idx := nNodes
+			nodes[idx] = rDagNode{kind: rDagSelect, nid: nid, arg0: a0, arg1: a1, arg2: a2}
+			nNodes++
+			return int8(idx)
+		default:
+			dagOK = false
+			return -1
+		}
+	}
+
+	buildAsInt = func(nid uint16) int8 {
+		r := buildVal(nid)
+		if !dagOK || r < 0 {
+			return -1
+		}
+		if !nodes[r].isMask {
+			return r
+		}
+		if nNodes >= len(nodes) {
+			dagOK = false
+			return -1
+		}
+		idx := nNodes
+		nodes[idx] = rDagNode{kind: rDagMaskToBool, nid: railIRNoVal, arg0: r, arg1: -1, arg2: -1}
+		nNodes++
+		return int8(idx)
+	}
+
+	buildAsMask = func(nid uint16) int8 {
+		r := buildVal(nid)
+		if !dagOK || r < 0 {
+			return -1
+		}
+		if nodes[r].isMask {
+			return r
+		}
+		if nNodes >= len(nodes) {
+			dagOK = false
+			return -1
+		}
+		needZero = true
+		needAllOnes = true
+		idx := nNodes
+		nodes[idx] = rDagNode{kind: rDagBoolToMask, nid: railIRNoVal, arg0: r, arg1: -1, arg2: -1, isMask: true}
+		nNodes++
+		return int8(idx)
+	}
+
+	var exprIdx [4]int8
+	var condIdx [4]int8
+	for i := 0; i < plan.nAcc; i++ {
+		exprIdx[i] = buildAsInt(plan.accs[i].exprRoot)
+		if plan.accs[i].condRoot != railIRNoVal {
+			condIdx[i] = buildAsMask(plan.accs[i].condRoot)
+		} else {
+			condIdx[i] = -1
+		}
+	}
+	if !dagOK || nSrcs == 0 {
+		return -1
+	}
+
+	// Count uses of each DAG node.
+	for i := 0; i < nNodes; i++ {
+		if nodes[i].arg0 >= 0 {
+			nodes[nodes[i].arg0].uses++
+		}
+		if nodes[i].arg1 >= 0 {
+			nodes[nodes[i].arg1].uses++
+		}
+		if nodes[i].arg2 >= 0 {
+			nodes[nodes[i].arg2].uses++
+		}
+	}
+	for i := 0; i < plan.nAcc; i++ {
+		if exprIdx[i] >= 0 {
+			nodes[exprIdx[i]].uses++
+		}
+		if condIdx[i] >= 0 {
+			nodes[condIdx[i]].uses++
+		}
+	}
+
+	// Collect free YMM registers.
+	usedFP := uint32(hdr.loopLiveFP)
+	var freeYMM [16]Reg
+	nFreeYMM := 0
+	freeYMM[nFreeYMM] = 0
+	nFreeYMM++
+	freeYMM[nFreeYMM] = 1
+	nFreeYMM++
+	for r := Reg(2); r <= 15; r++ {
+		if !e.f.calleeSavedFPMask.has(r) && (usedFP&(1<<uint(r))) == 0 {
+			freeYMM[nFreeYMM] = r
+			nFreeYMM++
+		}
+	}
+	pool := freeYMM[:nFreeYMM]
+	popV := func() (Reg, bool) {
+		if len(pool) == 0 {
+			return regNone, false
+		}
+		r := pool[len(pool)-1]
+		pool = pool[:len(pool)-1]
+		return r, true
+	}
+	pushV := func(r Reg) { pool = append(pool, r) }
+
+	// Reserve YMM registers for: accumulators, scratch temp (1), allOnes (opt), zero (opt), hoisted consts/invs.
+	var accYMM [4]Reg
+	for i := 0; i < plan.nAcc; i++ {
+		r, okV := popV()
+		if !okV {
+			return -1
+		}
+		accYMM[i] = r
+	}
+	scratchYMM, okV := popV()
+	if !okV {
+		return -1
+	}
+	allOnesYMM := Reg(regNone)
+	if needAllOnes {
+		r, okV := popV()
+		if !okV {
+			return -1
+		}
+		allOnesYMM = r
+	}
+	zeroYMM := Reg(regNone)
+	if needZero {
+		r, okV := popV()
+		if !okV {
+			return -1
+		}
+		zeroYMM = r
+	}
+
+	var nodeVReg [48]Reg
+	for i := 0; i < nNodes; i++ {
+		if nodes[i].kind == rDagConst || nodes[i].kind == rDagInv {
+			r, okV := popV()
+			if !okV {
+				return -1
+			}
+			nodeVReg[i] = r
+		}
+	}
+
+	// Simulate linear YMM allocation over the DAG (freeing non-hoisted temps when remUses hits 0).
+	var remUses [48]int16
+	for i := 0; i < nNodes; i++ {
+		remUses[i] = nodes[i].uses
+	}
+	for i := 0; i < nNodes; i++ {
+		k := nodes[i].kind
+		if k == rDagConst || k == rDagInv {
+			continue
+		}
+		if k == rDagLoad {
+			r, okV := popV()
+			if !okV {
+				return -1
+			}
+			nodeVReg[i] = r
+			continue
+		}
+		a0, a1, a2 := nodes[i].arg0, nodes[i].arg1, nodes[i].arg2
+		reused := Reg(regNone)
+		var freed [2]Reg
+		nFreed := 0
+		release := func(arg int8) {
+			if arg < 0 {
+				return
+			}
+			remUses[arg]--
+			if remUses[arg] == 0 && nodes[arg].kind != rDagConst && nodes[arg].kind != rDagInv {
+				r := nodeVReg[arg]
+				if reused == regNone {
+					reused = r
+				} else if r != reused {
+					dup := false
+					for fi := 0; fi < nFreed; fi++ {
+						if freed[fi] == r {
+							dup = true
+						}
+					}
+					if !dup {
+						freed[nFreed] = r
+						nFreed++
+					}
+				}
+			}
+		}
+		// rDagSelect needs its destination distinct from inputs while evaluating (t & m) | (f & ~m)
+		// unless it uses scratchYMM, so reusing a freed input is always safe with scratchYMM!
+		release(a0)
+		release(a1)
+		release(a2)
+		if reused != regNone {
+			nodeVReg[i] = reused
+		} else {
+			r, okV := popV()
+			if !okV {
+				return -1
+			}
+			nodeVReg[i] = r
+		}
+		for fi := 0; fi < nFreed; fi++ {
+			pushV(freed[fi])
+		}
+	}
+
+	// Assign GP pointer registers to distinct sources.
+	// Static-base sources with the same base (usePtrB==false, baseReg==regNone) can share RDX via disp!
+	srcs[0].ptrReg = RDX
+	needRCX := false
+	usedGP := uint32(hdr.loopLiveGP) | (1 << uint(idxReg))
+	if ptrBReg != regNone {
+		usedGP |= 1 << uint(ptrBReg)
+	}
+	if !limIsConst {
+		usedGP |= 1 << uint(limReg)
+	}
+	for i := 0; i < plan.nAcc; i++ {
+		usedGP |= 1 << uint(accRegs[i])
+	}
+	for s := 0; s < nSrcs; s++ {
+		if srcs[s].baseReg != regNone {
+			usedGP |= 1 << uint(srcs[s].baseReg)
+		}
+	}
+	for i := 0; i < nNodes; i++ {
+		if nodes[i].kind == rDagInv && nodes[i].invReg != regNone {
+			usedGP |= 1 << uint(nodes[i].invReg)
+		}
+	}
+
+	for s := 1; s < nSrcs; s++ {
+		// Try sharing a pointer register with an earlier source that has the same (usePtrB, baseNode)
+		// and both have loadOff == 0 (pure Wasm i32.add addresses).
+		shared := int8(-1)
+		if srcs[s].loadOff == 0 {
+			for prev := 0; prev < s; prev++ {
+				if srcs[prev].sharedIdx < 0 && srcs[prev].loadOff == 0 && srcs[prev].usePtrB == srcs[s].usePtrB && srcs[prev].baseNode == srcs[s].baseNode {
+					diff := int64(srcs[s].addConst) - int64(srcs[prev].addConst)
+					if diff >= -0x7FFF_FFFF && diff <= 0x7FFF_FFFF {
+						shared = int8(prev)
+						srcs[s].ptrReg = srcs[prev].ptrReg
+						srcs[s].relDisp = int32(diff)
+						srcs[s].sharedIdx = shared
+						break
+					}
+				}
+			}
+		}
+		if shared >= 0 {
+			continue
+		}
+		if !needRCX && (usedGP&(1<<uint(RCX))) == 0 {
+			srcs[s].ptrReg = RCX
+			needRCX = true
+			continue
+		}
+		extra := Reg(regNone)
+		for _, r := range [...]Reg{R8, R9, R10, R11, RDI, RSI} {
+			if !e.f.calleeSavedGPMask.has(r) && (usedGP&(1<<uint(r))) == 0 {
+				extra = r
+				usedGP |= 1 << uint(r)
+				break
+			}
+		}
+		if extra == regNone {
+			return -1
+		}
+		srcs[s].ptrReg = extra
+		e.ir.simdClobGP = e.ir.simdClobGP.add(extra)
+	}
+
+	// Mark all used YMM registers as clobbered by SIMD.
+	for i := 0; i < plan.nAcc; i++ {
+		e.ir.simdClobFP = e.ir.simdClobFP.add(accYMM[i])
+	}
+	e.ir.simdClobFP = e.ir.simdClobFP.add(scratchYMM)
+	if allOnesYMM != regNone {
+		e.ir.simdClobFP = e.ir.simdClobFP.add(allOnesYMM)
+	}
+	if zeroYMM != regNone {
+		e.ir.simdClobFP = e.ir.simdClobFP.add(zeroYMM)
+	}
+	for i := 0; i < nNodes; i++ {
+		e.ir.simdClobFP = e.ir.simdClobFP.add(nodeVReg[i])
+	}
+
+	a := e.f.a
+	if needRCX {
+		a.Push(RCX)
+	}
+	var bailPatches [28]int
+	nBail := 0
+	addBail := func(j int) {
+		bailPatches[nBail] = j
+		nBail++
+	}
+
+	// Step 1: Remaining step-units - 1 in EAX.
+	if limIsConst {
+		if limConst == 0 {
+			a.XorSelf32(RAX)
+		} else {
+			a.MovImm32(RAX, int32(limConst))
+		}
+	} else {
+		a.MovRegReg32(RAX, limReg)
+	}
+	if plan.cmpOp == irI32LtS {
+		a.TestSelf(idxReg, false)
+		addBail(a.JccPlaceholder(condL))
+		a.AluRR(0x39, RAX, idxReg, false)
+		addBail(a.JccPlaceholder(condLE))
+		a.AluRR(0x29, RAX, idxReg, false)
+	} else if plan.cmpOp == irI32Ne {
+		a.AluRR(0x29, RAX, idxReg, false)
+		addBail(a.JccPlaceholder(condE))
+	} else {
+		a.AluRR(0x29, RAX, idxReg, false)
+		addBail(a.JccPlaceholder(condBE))
+	}
+	if plan.step > 1 && plan.cmpOp == irI32Ne {
+		a.TestImm(RAX, uint32(plan.step-1), false)
+		addBail(a.JccPlaceholder(condNE))
+	}
+	a.AluRI(5, RAX, 1, false)
+	addBail(a.JccPlaceholder(condB))
+
+	// Step 2: Convert EAX to kBytes (multiple of 32, >= 32).
+	scaleShift := byte(0)
+	if plan.step == 1 {
+		scaleShift = 2
+	}
+	if scaleShift == 0 {
+		a.AluRI(7, RAX, 32, false)
+		addBail(a.JccPlaceholder(condB))
+		a.AluRI(4, RAX, -32, false)
+	} else {
+		a.AluRI(7, RAX, 8, false)
+		addBail(a.JccPlaceholder(condB))
+		a.AluRI(4, RAX, -8, false)
+		a.TestImm(RAX, 0xC000_0000, false)
+		addBail(a.JccPlaceholder(condNE))
+		a.ShiftImm(4, RAX, 2, false)
+	}
+
+	// Step 3: Compute 32-bit Wasm linear addresses & check 32-bit no-wrap for every source.
+	for s := 0; s < nSrcs; s++ {
+		if srcs[s].sharedIdx >= 0 {
+			// Verify [shared_addr + relDisp, shared_addr + relDisp + kBytes) doesn't wrap 32-bit.
+			// Use a quick check via RAX? Better: check baseConst + idx*scale + kBytes via scratch?
+			// Since ptrReg already holds base_prev + idx*scale (and didn't wrap), check ptrReg + relDisp
+			// doesn't wrap and + kBytes doesn't wrap. Use RAX? No, RAX holds kBytes!
+			// Wait: we have a spare YMM, or check via LEA? Simplest: if relDisp > 0, check ptrReg + relDisp + kBytes <= 0xFFFFFFFF!
+			// Actually: if we do the check on a scratch? We don't have a free GP reg besides RAX/RDX/RCX.
+			// Wait: for sharedIdx >= 0, we can check BEFORE computing ptrReg for s==0, OR check using
+			// ptrReg directly by adding relDisp, checking carry, adding kBytes, checking carry, subtracting (relDisp+kBytes)!
+			pr := srcs[s].ptrReg
+			if srcs[s].relDisp > 0 {
+				a.AluRI(0, pr, srcs[s].relDisp, false)
+				addBail(a.JccPlaceholder(condB))
+				a.AluRR(0x01, pr, RAX, false)
+				addBail(a.JccPlaceholder(condB))
+				a.AluRR(0x29, pr, RAX, false)
+				a.AluRI(5, pr, srcs[s].relDisp, false)
+			} else if srcs[s].relDisp < 0 {
+				a.AluRI(5, pr, -srcs[s].relDisp, false)
+				addBail(a.JccPlaceholder(condB))
+				a.AluRR(0x01, pr, RAX, false)
+				addBail(a.JccPlaceholder(condB))
+				a.AluRR(0x29, pr, RAX, false)
+				a.AluRI(0, pr, -srcs[s].relDisp, false)
+			}
+			continue
+		}
+		pr := srcs[s].ptrReg
+		if srcs[s].usePtrB {
+			a.MovRegReg32(pr, ptrBReg)
+		} else {
+			a.MovRegReg32(pr, idxReg)
+			if scaleShift > 0 {
+				a.TestImm(pr, 0xC000_0000, false)
+				addBail(a.JccPlaceholder(condNE))
+				a.ShiftImm(4, pr, 2, false)
+			}
+		}
+		if srcs[s].baseReg != regNone {
+			a.AluRR(0x01, pr, srcs[s].baseReg, false)
+		}
+		if srcs[s].addConst != 0 {
+			a.AluRI(0, pr, int32(srcs[s].addConst), false)
+		}
+		if srcs[s].loadOff != 0 {
+			a.AluRI(0, pr, int32(srcs[s].loadOff), false)
+			addBail(a.JccPlaceholder(condB))
+		}
+		a.AluRR(0x01, pr, RAX, false)
+		addBail(a.JccPlaceholder(condB))
+		a.AluRR(0x29, pr, RAX, false)
+	}
+
+	// Step 4: Load all hoisted constants/invariants into XMM low lanes FIRST (while
+	// upper YMM bits are clean to avoid AVX-SSE transition stalls), then splat to
+	// 256-bit YMM and initialize accumulators/masks with pure VEX instructions.
+	hasHoisted := false
+	for i := 0; i < nNodes; i++ {
+		if nodes[i].kind == rDagConst || nodes[i].kind == rDagInv {
+			hasHoisted = true
+			break
+		}
+	}
+	if hasHoisted {
+		a.Push(RAX)
+		for i := 0; i < nNodes; i++ {
+			nd := &nodes[i]
+			vr := nodeVReg[i]
+			if nd.kind == rDagConst && nd.imm32 != 0 {
+				a.MovImm32(RAX, int32(nd.imm32))
+				a.MovGprToXmm(vr, RAX, false)
+			} else if nd.kind == rDagInv {
+				if nd.invReg != regNone {
+					a.MovGprToXmm(vr, nd.invReg, false)
+				} else {
+					extraOff := int32(8)
+					if needRCX {
+						extraOff += 8
+					}
+					a.Load32(RAX, RSP, nd.invOff+extraOff)
+					a.MovGprToXmm(vr, RAX, false)
+				}
+			}
+		}
+		a.Pop(RAX)
+		for i := 0; i < nNodes; i++ {
+			nd := &nodes[i]
+			vr := nodeVReg[i]
+			if nd.kind == rDagConst {
+				if nd.imm32 == 0 {
+					a.YPxor(vr, vr, vr)
+				} else {
+					a.YPshufd(vr, vr, 0)
+					a.YInsertI128(vr, vr, vr, 1)
+				}
+			} else if nd.kind == rDagInv {
+				a.YPshufd(vr, vr, 0)
+				a.YInsertI128(vr, vr, vr, 1)
+			}
+		}
+	}
+	if allOnesYMM != regNone {
+		a.YPcmpeqd(allOnesYMM, allOnesYMM, allOnesYMM)
+	}
+	if zeroYMM != regNone {
+		a.YPxor(zeroYMM, zeroYMM, zeroYMM)
+	}
+	for i := 0; i < plan.nAcc; i++ {
+		if plan.accs[i].op == rDagAccAnd {
+			a.YPcmpeqd(accYMM[i], accYMM[i], accYMM[i])
+		} else {
+			a.YPxor(accYMM[i], accYMM[i], accYMM[i])
+		}
+	}
+
+	// Step 5: Advance idxReg (and ptrBReg) by kBytes/scale, then run 32B/iter AVX2 loop.
+	if scaleShift > 0 {
+		a.ShiftImm(5, RAX, scaleShift, false)
+		a.AluRR(0x01, idxReg, RAX, false)
+		a.ShiftImm(4, RAX, scaleShift, false)
+	} else {
+		a.AluRR(0x01, idxReg, RAX, false)
+		if ptrBReg != regNone {
+			a.AluRR(0x01, ptrBReg, RAX, false)
+		}
+	}
+
+	a.Align16()
+	vecLoopTop := a.Len()
+
+	for i := 0; i < nNodes; i++ {
+		nd := &nodes[i]
+		dst := nodeVReg[i]
+		switch nd.kind {
+		case rDagConst, rDagInv:
+			continue
+		case rDagLoad:
+			s := &srcs[nd.srcIdx]
+			a.YMovdquLoadIdx(dst, RBX, s.ptrReg, s.relDisp)
+		case rDagAdd:
+			a.YPaddd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+		case rDagSub:
+			a.YPsubd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+		case rDagMul:
+			a.YPmulld(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+		case rDagAnd:
+			a.YPand(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+		case rDagOr:
+			a.YPor(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+		case rDagXor:
+			a.YPxor(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+		case rDagShlImm:
+			a.YPslldImm(dst, nodeVReg[nd.arg0], nd.shImm)
+		case rDagShrUImm:
+			a.YPsrldImm(dst, nodeVReg[nd.arg0], nd.shImm)
+		case rDagShrSImm:
+			a.YPsradImm(dst, nodeVReg[nd.arg0], nd.shImm)
+		case rDagEq:
+			a.YPcmpeqd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+		case rDagNe:
+			a.YPcmpeqd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPxor(dst, dst, allOnesYMM)
+		case rDagGtS:
+			a.YPcmpgtd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+		case rDagLtS:
+			a.YPcmpgtd(dst, nodeVReg[nd.arg1], nodeVReg[nd.arg0])
+		case rDagLeS:
+			a.YPcmpgtd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPxor(dst, dst, allOnesYMM)
+		case rDagGeS:
+			a.YPcmpgtd(dst, nodeVReg[nd.arg1], nodeVReg[nd.arg0])
+			a.YPxor(dst, dst, allOnesYMM)
+		case rDagLtU:
+			a.YPmaxud(scratchYMM, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPcmpeqd(dst, scratchYMM, nodeVReg[nd.arg0])
+			a.YPxor(dst, dst, allOnesYMM)
+		case rDagLeU:
+			a.YPminud(scratchYMM, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPcmpeqd(dst, scratchYMM, nodeVReg[nd.arg0])
+		case rDagGtU:
+			a.YPminud(scratchYMM, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPcmpeqd(dst, scratchYMM, nodeVReg[nd.arg0])
+			a.YPxor(dst, dst, allOnesYMM)
+		case rDagGeU:
+			a.YPmaxud(scratchYMM, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPcmpeqd(dst, scratchYMM, nodeVReg[nd.arg0])
+		case rDagEqz:
+			if nodes[nd.arg0].isMask {
+				a.YPxor(dst, nodeVReg[nd.arg0], allOnesYMM)
+			} else {
+				a.YPcmpeqd(dst, nodeVReg[nd.arg0], zeroYMM)
+			}
+		case rDagMaskToBool:
+			a.YPsrldImm(dst, nodeVReg[nd.arg0], 31)
+		case rDagBoolToMask:
+			a.YPcmpeqd(dst, nodeVReg[nd.arg0], zeroYMM)
+			a.YPxor(dst, dst, allOnesYMM)
+		case rDagSelect:
+			rT := nodeVReg[nd.arg0]
+			rF := nodeVReg[nd.arg1]
+			rM := nodeVReg[nd.arg2]
+			// dst = (rT & rM) | (rF & ~rM) using scratchYMM.
+			a.YPandn(scratchYMM, rM, rF)
+			a.YPand(dst, rT, rM)
+			a.YPor(dst, dst, scratchYMM)
+		}
+	}
+
+	// Update each vector accumulator.
+	for i := 0; i < plan.nAcc; i++ {
+		sp := &plan.accs[i]
+		vrExpr := nodeVReg[exprIdx[i]]
+		if condIdx[i] < 0 {
+			switch sp.op {
+			case rDagAccSum:
+				a.YPaddd(accYMM[i], accYMM[i], vrExpr)
+			case rDagAccXor:
+				a.YPxor(accYMM[i], accYMM[i], vrExpr)
+			case rDagAccOr:
+				a.YPor(accYMM[i], accYMM[i], vrExpr)
+			case rDagAccAnd:
+				a.YPand(accYMM[i], accYMM[i], vrExpr)
+			}
+		} else {
+			vrMask := nodeVReg[condIdx[i]]
+			// Fast path: conditional count (+1 when condTrue) -> acc -= mask (since mask is -1 or 0!).
+			if sp.op == rDagAccSum && sp.condTrue && nodes[exprIdx[i]].kind == rDagConst && nodes[exprIdx[i]].imm32 == 1 {
+				a.YPsubd(accYMM[i], accYMM[i], vrMask)
+				continue
+			}
+			if sp.condTrue {
+				a.YPand(scratchYMM, vrExpr, vrMask)
+			} else {
+				a.YPandn(scratchYMM, vrMask, vrExpr)
+			}
+			switch sp.op {
+			case rDagAccSum:
+				a.YPaddd(accYMM[i], accYMM[i], scratchYMM)
+			case rDagAccXor:
+				a.YPxor(accYMM[i], accYMM[i], scratchYMM)
+			case rDagAccOr:
+				a.YPor(accYMM[i], accYMM[i], scratchYMM)
+			}
+		}
+	}
+
+	for s := 0; s < nSrcs; s++ {
+		if srcs[s].sharedIdx < 0 {
+			a.AluRI(0, srcs[s].ptrReg, 32, true)
+		}
+	}
+	a.AluRI(5, RAX, 32, false)
+	a.PatchRel32(a.JccPlaceholder(condNE), vecLoopTop)
+
+	// Step 6: Horizontal reduce each accYMM[i] into XMM lane 0, VZeroUpper once,
+	// then extract scalar results with MovXmmToGpr (zero AVX-SSE transition stalls!).
+	for i := 0; i < plan.nAcc; i++ {
+		v := accYMM[i]
+		emitComb := func() {
+			switch plan.accs[i].op {
+			case rDagAccSum:
+				a.YPaddd(v, v, scratchYMM)
+			case rDagAccXor:
+				a.YPxor(v, v, scratchYMM)
+			case rDagAccOr:
+				a.YPor(v, v, scratchYMM)
+			case rDagAccAnd:
+				a.YPand(v, v, scratchYMM)
+			}
+		}
+		a.YExtractI128(scratchYMM, v, 1)
+		emitComb()
+		a.YPshufd(scratchYMM, v, 0x4E)
+		emitComb()
+		a.YPshufd(scratchYMM, v, 0x01)
+		emitComb()
+	}
+	a.VZeroUpper()
+	for i := 0; i < plan.nAcc; i++ {
+		a.MovXmmToGpr(RAX, accYMM[i], false)
+		switch plan.accs[i].op {
+		case rDagAccSum:
+			a.AluRR(0x01, accRegs[i], RAX, false)
+		case rDagAccXor:
+			a.AluRR(0x31, accRegs[i], RAX, false)
+		case rDagAccOr:
+			a.AluRR(0x09, accRegs[i], RAX, false)
+		case rDagAccAnd:
+			a.AluRR(0x21, accRegs[i], RAX, false)
+		}
+	}
+	bailOff := a.Len()
+	for i := 0; i < nBail; i++ {
+		a.PatchRel32(bailPatches[i], bailOff)
+	}
+	if needRCX {
+		a.Pop(RCX)
+	}
+	a.Align16()
+	e.raxVal = railIRNoVal
+	e.rdxVal = railIRNoVal
+	return a.Len()
+}

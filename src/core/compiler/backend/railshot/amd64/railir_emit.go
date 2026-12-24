@@ -3902,6 +3902,8 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			b.loopScalarOff = scalarOff
 		} else if scalarOff := e.tryEmitSIMDReducePreLoop(bid); scalarOff >= 0 {
 			b.loopScalarOff = scalarOff
+		} else if scalarOff := e.tryEmitSIMDReduceDAGPreLoop(bid); scalarOff >= 0 {
+			b.loopScalarOff = scalarOff
 		} else if scalarOff := e.tryEmitSIMDMapPreLoop(bid); scalarOff >= 0 {
 			b.loopScalarOff = scalarOff
 		} else if scalarOff := e.tryEmitSIMDArrayPreLoop(bid); scalarOff >= 0 {

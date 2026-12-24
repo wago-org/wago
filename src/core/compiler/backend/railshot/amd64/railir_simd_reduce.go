@@ -710,6 +710,7 @@ func (e *irEmitter) tryEmitSIMDReducePreLoop(hdrID uint16) int {
 		emitCombine(plan.op)
 	}
 	is64 := plan.op == simdRedI64Sum || plan.op == simdRedI64Xor
+	a.VZeroUpper()
 	a.MovXmmToGpr(RAX, 0, is64)
 	switch plan.op {
 	case simdRedI32Sum, simdRedI32Dot, simdRedI8USum:
@@ -723,7 +724,6 @@ func (e *irEmitter) tryEmitSIMDReducePreLoop(hdrID uint16) int {
 	case simdRedI64Xor:
 		a.AluRR(0x31, accReg, RAX, true)
 	}
-	a.VZeroUpper()
 
 	bailTarget := a.Len()
 	for i := 0; i < nBail; i++ {
