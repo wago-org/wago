@@ -1664,7 +1664,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 {
 		maxInlineNodes = 2048
 	}
-	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < railIRMaxBlocks-16 {
+	if b.inlineDepth < 4 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < railIRMaxBlocks-16 {
 		c := &b.m.Code[localIdx]
 		isRec := localIdx == b.funcIdx
 		for d := 0; d < b.inlineDepth; d++ {
@@ -1674,7 +1674,9 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 			}
 		}
 		maxInlineBytes := 256
-		if b.loopDepth >= 2 {
+		if b.inlineDepth >= 3 {
+			maxInlineBytes = 48
+		} else if b.loopDepth >= 2 {
 			maxInlineBytes = 640
 		} else if b.loopDepth > 0 || b.inHotCaller {
 			maxInlineBytes = 512
