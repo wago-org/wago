@@ -4192,6 +4192,7 @@ func tryCompileRailIR(
 		if ir.unrollSmallInnerLoops(4) {
 			ir.runDCE()
 		}
+		ir.dupTinyLoopLatches()
 		ir.runLocalCSE()
 		ir.scheduleTermCondEarly()
 		if ir.hasAnyCall {
@@ -4232,11 +4233,29 @@ func tryCompileRailIR(
 						needsRCX = true
 					}
 				case irStore:
-					if nd.sub&(irMemConstBaseFlag|irMemHostBaseFlag) != 0 {
+					if nd.sub&irMemConstBaseFlag != 0 {
 						needsRCX = true
 					}
-				case irI32DivS, irI32DivU, irI32RemS, irI32RemU,
-					irI64DivS, irI64DivU, irI64RemS, irI64RemU,
+				case irI32DivS:
+					if nd.arg1 == railIRNoVal || ir.nodes[nd.arg1].op != irConstI32 {
+						needsRCX = true
+					} else {
+						sc := int32(ir.nodes[nd.arg1].imm64)
+						if sc < 2 || (uint32(sc)&(uint32(sc)-1)) != 0 {
+							needsRCX = true
+						}
+					}
+				case irI64DivS:
+					if nd.arg1 == railIRNoVal || ir.nodes[nd.arg1].op != irConstI64 {
+						needsRCX = true
+					} else {
+						sc := int64(ir.nodes[nd.arg1].imm64)
+						if sc < 2 || (uint64(sc)&(uint64(sc)-1)) != 0 {
+							needsRCX = true
+						}
+					}
+				case irI32DivU, irI32RemS, irI32RemU,
+					irI64DivU, irI64RemS, irI64RemU,
 					irMemCopy, irMemFill, irMemGrow, irCallIndirect, irF64Copysign,
 					irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
 					irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,

@@ -2110,3 +2110,293 @@ func (f *irFunc) foldDivRemPairs() bool {
 	}
 	return changed
 }
+
+func (f *irFunc) appendPhiInputAlloc(phiIdx uint16, pred, val uint16) {
+	pd := &f.phis[phiIdx]
+	if pd.inCount < pd.inCap {
+		f.phiInputs[pd.inStart+uint32(pd.inCount)] = irPhiInput{pred: pred, val: val}
+		pd.inCount++
+		return
+	}
+	newCap := pd.inCap * 2
+	if newCap < 4 {
+		newCap = 4
+	}
+	newStart := uint32(len(f.phiInputs))
+	for k := uint16(0); k < pd.inCount; k++ {
+		f.phiInputs = append(f.phiInputs, f.phiInputs[pd.inStart+uint32(k)])
+	}
+	f.phiInputs = append(f.phiInputs, irPhiInput{pred: pred, val: val})
+	for k := pd.inCount + 1; k < newCap; k++ {
+		f.phiInputs = append(f.phiInputs, irPhiInput{})
+	}
+	pd.inStart = newStart
+	pd.inCount++
+	pd.inCap = newCap
+}
+
+// dupTinyLoopLatches duplicates a tiny pure loop latch block (e.g., i++; br_if hdr)
+// into a jumping predecessor inside the loop, eliminating an unconditional jump per
+// iteration on hot paths of loops with an internal if/else diamond.
+func (f *irFunc) dupTinyLoopLatches() {
+	if len(f.blocks) < 4 || len(f.rpo) < 4 {
+		return
+	}
+	rpoIdx := make([]int, len(f.blocks))
+	for i := range rpoIdx {
+		rpoIdx[i] = -1
+	}
+	for i, bid := range f.rpo {
+		rpoIdx[bid] = i
+	}
+
+	changed := false
+	for _, latchID := range f.rpo {
+		latch := &f.blocks[latchID]
+		if latch.term != irTermBranch || latch.succ0 == latch.succ1 ||
+			latch.succ0 == railIRNoBlock || latch.succ1 == railIRNoBlock ||
+			len(latch.preds) != 2 {
+			continue
+		}
+		var hdrID, exitID uint16 = railIRNoBlock, railIRNoBlock
+		if f.blocks[latch.succ0].isLoopHdr && rpoIdx[latch.succ0] >= 0 && rpoIdx[latch.succ0] < rpoIdx[latchID] {
+			hdrID, exitID = latch.succ0, latch.succ1
+		} else if f.blocks[latch.succ1].isLoopHdr && rpoIdx[latch.succ1] >= 0 && rpoIdx[latch.succ1] < rpoIdx[latchID] {
+			hdrID, exitID = latch.succ1, latch.succ0
+		} else {
+			continue
+		}
+		if hdrID == latchID || exitID == latchID || exitID == hdrID {
+			continue
+		}
+		if len(f.blocks[hdrID].preds) != 2 || f.blocks[hdrID].loopDepth != latch.loopDepth {
+			continue
+		}
+		if len(f.blocks[exitID].preds) != 1 || f.blocks[exitID].preds[0] != latchID {
+			continue
+		}
+		var predJ uint16 = railIRNoBlock
+		var predF uint16 = railIRNoBlock
+		p0, p1 := latch.preds[0], latch.preds[1]
+		if f.blocks[p0].term == irTermJump && f.blocks[p0].succ0 == latchID && rpoIdx[p0]+1 != rpoIdx[latchID] {
+			predJ, predF = p0, p1
+		} else if f.blocks[p1].term == irTermJump && f.blocks[p1].succ0 == latchID && rpoIdx[p1]+1 != rpoIdx[latchID] {
+			predJ, predF = p1, p0
+		} else {
+			continue
+		}
+		if predJ == hdrID || predJ == latchID || predJ == exitID || rpoIdx[predJ] < rpoIdx[hdrID] ||
+			f.blocks[predJ].loopDepth != latch.loopDepth || f.blocks[predF].loopDepth != latch.loopDepth {
+			continue
+		}
+
+		liveCount := 0
+		pureOK := true
+		for _, nid := range latch.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op == irPhi {
+				continue
+			}
+			if !nd.op.isPure() || nd.op == irParam {
+				pureOK = false
+				break
+			}
+			liveCount++
+		}
+		if !pureOK || liveCount == 0 || liveCount > 6 {
+			continue
+		}
+		if len(f.nodes)+liveCount+len(latch.phis)+8 >= int(railIRNoVal) {
+			continue
+		}
+
+		cloneMap := make(map[uint16]uint16, len(latch.phis)+liveCount)
+		phiOK := true
+		for _, pVal := range latch.phis {
+			pNd := &f.nodes[pVal]
+			if pNd.dead || pNd.op != irPhi {
+				continue
+			}
+			pd := &f.phis[pNd.arg0]
+			found := railIRNoVal
+			for k := uint16(0); k < pd.inCount; k++ {
+				inp := f.phiInputs[pd.inStart+uint32(k)]
+				if inp.pred == predJ {
+					found = inp.val
+					break
+				}
+			}
+			if found == railIRNoVal {
+				phiOK = false
+				break
+			}
+			cloneMap[pVal] = found
+		}
+		if !phiOK {
+			continue
+		}
+
+		resolve := func(v uint16) uint16 {
+			if nv, ok := cloneMap[v]; ok {
+				return nv
+			}
+			return v
+		}
+
+		pj := &f.blocks[predJ]
+		for _, nid := range latch.nodes {
+			nd := f.nodes[nid]
+			if nd.dead || nd.op == irPhi {
+				continue
+			}
+			nd.block = predJ
+			f.remapNodeArgs(&nd, resolve)
+			cloneID := uint16(len(f.nodes))
+			f.nodes = append(f.nodes, nd)
+			pj.nodes = append(pj.nodes, cloneID)
+			cloneMap[nid] = cloneID
+		}
+		pj.term = irTermBranch
+		pj.termCond = resolve(latch.termCond)
+		pj.succ0 = latch.succ0
+		pj.succ1 = latch.succ1
+
+		latch.preds = latch.preds[:1]
+		latch.preds[0] = predF
+		f.blocks[hdrID].preds = append(f.blocks[hdrID].preds, predJ)
+		f.blocks[exitID].preds = append(f.blocks[exitID].preds, predJ)
+
+		for _, pVal := range latch.phis {
+			pNd := &f.nodes[pVal]
+			if pNd.dead || pNd.op != irPhi {
+				continue
+			}
+			pd := &f.phis[pNd.arg0]
+			w := uint16(0)
+			for k := uint16(0); k < pd.inCount; k++ {
+				inp := f.phiInputs[pd.inStart+uint32(k)]
+				if inp.pred != predJ {
+					f.phiInputs[pd.inStart+uint32(w)] = inp
+					w++
+				}
+			}
+			pd.inCount = w
+		}
+
+		for _, pVal := range f.blocks[hdrID].phis {
+			pNd := &f.nodes[pVal]
+			if pNd.dead || pNd.op != irPhi {
+				continue
+			}
+			pd := &f.phis[pNd.arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				inp := f.phiInputs[pd.inStart+uint32(k)]
+				if inp.pred == latchID {
+					f.appendPhiInputAlloc(pNd.arg0, predJ, resolve(inp.val))
+					break
+				}
+			}
+		}
+		for _, pVal := range f.blocks[exitID].phis {
+			pNd := &f.nodes[pVal]
+			if pNd.dead || pNd.op != irPhi {
+				continue
+			}
+			pd := &f.phis[pNd.arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				inp := f.phiInputs[pd.inStart+uint32(k)]
+				if inp.pred == latchID {
+					f.appendPhiInputAlloc(pNd.arg0, predJ, resolve(inp.val))
+					break
+				}
+			}
+		}
+
+		exitPhiFor := make(map[uint16]uint16)
+		getExitPhi := func(v uint16) uint16 {
+			if _, isLatchDef := cloneMap[v]; !isLatchDef {
+				return v
+			}
+			if ep, ok := exitPhiFor[v]; ok {
+				return ep
+			}
+			phiIdx := uint16(len(f.phis))
+			inStart := uint32(len(f.phiInputs))
+			f.phiInputs = append(f.phiInputs,
+				irPhiInput{pred: latchID, val: v},
+				irPhiInput{pred: predJ, val: resolve(v)},
+			)
+			epVal := uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op:       irPhi,
+				typ:      f.nodes[v].typ,
+				arg0:     phiIdx,
+				arg1:     railIRNoVal,
+				arg2:     railIRNoVal,
+				block:    exitID,
+				physReg:  regNone,
+				homeSlot: railIRNoSlot,
+			})
+			f.phis = append(f.phis, irPhiDesc{
+				valID:   epVal,
+				local:   0xFFFF,
+				typ:     f.nodes[v].typ,
+				block:   exitID,
+				inStart: inStart,
+				inCount: 2,
+				inCap:   2,
+			})
+			f.blocks[exitID].phis = append(f.blocks[exitID].phis, epVal)
+			exitPhiFor[v] = epVal
+			return epVal
+		}
+		for bi := range f.blocks {
+			bid := uint16(bi)
+			if bid == latchID || bid == predJ {
+				continue
+			}
+			b := &f.blocks[bid]
+			if b.termCond != railIRNoVal {
+				b.termCond = getExitPhi(b.termCond)
+			}
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if !nd.dead && nd.op != irPhi {
+					f.remapNodeArgs(nd, getExitPhi)
+				}
+			}
+			if bid != hdrID {
+				for _, pVal := range b.phis {
+					pNd := &f.nodes[pVal]
+					if pNd.dead || pNd.op != irPhi {
+						continue
+					}
+					if bid == exitID {
+						isNew := false
+						for _, ep := range exitPhiFor {
+							if ep == pVal {
+								isNew = true
+								break
+							}
+						}
+						if isNew {
+							continue
+						}
+					}
+					pd := &f.phis[pNd.arg0]
+					for k := uint16(0); k < pd.inCount; k++ {
+						inp := &f.phiInputs[pd.inStart+uint32(k)]
+						if inp.val != railIRNoVal {
+							inp.val = getExitPhi(inp.val)
+						}
+					}
+				}
+			}
+		}
+
+		changed = true
+	}
+	if changed {
+		f.computeRPO()
+	}
+}
