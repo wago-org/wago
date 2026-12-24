@@ -2160,7 +2160,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 	unrolledAny := false
 
 	for _, hdrID := range rpoSnap {
-		if f.isNeonArrayVectorizable(hdrID) || f.isNeonConstFillLoop(hdrID) {
+		if f.isNeonArrayVectorizable(hdrID) || f.isNeonConstFillLoop(hdrID) || f.isNeonMapLoop(hdrID) || f.isNeonIndexedCopyLoop(hdrID) {
 			continue
 		}
 		lp, ok := f.matchSmallInnerLoop(hdrID, 6, rpoIdx)

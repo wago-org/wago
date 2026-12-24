@@ -4002,7 +4002,7 @@ func (f *irFunc) unrollCountedLoops() bool {
 	}
 	unrolledAny := false
 	for _, hdrID := range f.rpo {
-		if f.isNeonArrayVectorizable(hdrID) || f.isNeonConstFillLoop(hdrID) {
+		if f.isNeonArrayVectorizable(hdrID) || f.isNeonConstFillLoop(hdrID) || f.isNeonMapLoop(hdrID) || f.isNeonIndexedCopyLoop(hdrID) {
 			continue
 		}
 		hdr := &f.blocks[hdrID]
@@ -7280,7 +7280,7 @@ func (f *irFunc) promoteLoopHostPtrIVs(
 	dominates func(a, b uint16) bool,
 ) {
 	hdr := &f.blocks[hdrID]
-	if len(hdr.phis) == 0 || len(f.nodes) >= railIRMaxNodes-32 {
+	if len(hdr.phis) == 0 || len(f.nodes) >= railIRMaxNodes-32 || f.isNeonMapLoop(hdrID) || f.isNeonIndexedCopyLoop(hdrID) {
 		return
 	}
 	tmpMark := f.tmpArena.Mark()

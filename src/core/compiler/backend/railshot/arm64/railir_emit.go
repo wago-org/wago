@@ -9303,7 +9303,9 @@ func tryCompileRailIR(
 					}
 				}
 				if !hasNested {
-					if loopBlks <= 2 && loopNodes <= 224 && len(hdr.phis) <= 6 && (hasLoad || hasStore) {
+					if ir.isNeonIndexedCopyLoop(bid) {
+						hasComplexInnerLoop = true
+					} else if loopBlks <= 2 && loopNodes <= 224 && len(hdr.phis) <= 6 && (hasLoad || hasStore) {
 						hasSimpleMemLoop = true
 					} else {
 						hasComplexInnerLoop = true
