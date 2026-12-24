@@ -1972,7 +1972,7 @@ func (f *irFunc) unrollCountedLoops() bool {
 	}
 	unrolledAny := false
 	for _, hdrID := range f.rpo {
-		if f.isSIMDArrayVectorizable(hdrID) {
+		if f.isSIMDArrayVectorizable(hdrID) || f.isSIMDConstFillLoop(hdrID) {
 			continue
 		}
 		hdr := &f.blocks[hdrID]

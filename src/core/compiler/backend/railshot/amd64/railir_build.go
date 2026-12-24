@@ -2151,17 +2151,31 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 		if err != nil {
 			return err
 		}
-		if uop == irI32Eqz && b.fn.nodes[a].op == irConstI32 {
-			var res uint64
-			if uint32(b.fn.nodes[a].imm64) == 0 {
-				res = 1
+		if uop == irI32Eqz {
+			an := &b.fn.nodes[a]
+			if an.op == irConstI32 {
+				var res uint64
+				if uint32(an.imm64) == 0 {
+					res = 1
+				}
+				id, err := b.addConst(irConstI32, mtI32, res)
+				if err != nil {
+					return err
+				}
+				b.pushVal(id)
+				return nil
 			}
-			id, err := b.addConst(irConstI32, mtI32, res)
-			if err != nil {
-				return err
+			// Fold i32.eqz(intCmp(x, y)) -> invertIntCmp(intCmp)(x, y) so branches
+			// on `lt_s; eqz; br_if` fuse directly into a single CMP + Jcc without
+			// materializing a boolean via SETcc + MOVZX + TEST.
+			if inv := invertIntCmpOp(an.op); inv != irNop {
+				id, err := b.addGVNNode(irNode{op: inv, typ: mtI32, arg0: an.arg0, arg1: an.arg1}, false)
+				if err != nil {
+					return err
+				}
+				b.pushVal(id)
+				return nil
 			}
-			b.pushVal(id)
-			return nil
 		}
 		if uop == irI64Eqz && b.fn.nodes[a].op == irConstI64 {
 			var res uint64
@@ -2606,6 +2620,19 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 				}
 				id, err := b.addGVNNode(irNode{op: irI32And, typ: mtI32, arg0: lhs, arg1: mask}, false)
 				return id, true, err
+			}
+		case irI32Eq:
+			if c == 0 {
+				if inv := invertIntCmpOp(ln.op); inv != irNop {
+					id, err := b.addGVNNode(irNode{op: inv, typ: mtI32, arg0: ln.arg0, arg1: ln.arg1}, false)
+					return id, true, err
+				}
+				id, err := b.addGVNNode(irNode{op: irI32Eqz, typ: mtI32, arg0: lhs}, false)
+				return id, true, err
+			}
+		case irI32Ne:
+			if c == 0 && (ln.op == irI32Eqz || ln.op == irI64Eqz || (ln.op >= irI32Eq && ln.op <= irI64GeU)) {
+				return lhs, true, nil
 			}
 		case irI32And:
 			if c == 0 {

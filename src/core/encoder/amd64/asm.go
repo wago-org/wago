@@ -1298,6 +1298,20 @@ func (a *Asm) LeaScaledW(dst, base, index Reg, scaleLog uint8, disp int32, w boo
 // LeaDispW is `lea dst, [base + disp]` with an explicit destination width.
 func (a *Asm) LeaDispW(dst, base Reg, disp int32, w bool) { a.memOp(0x8D, byte(dst), base, disp, w) }
 
+// LeaIndexDispW emits `lea dst, [index*(1<<scaleLog) + disp32]` with no base register.
+// Caller must ensure index != RSP.
+func (a *Asm) LeaIndexDispW(dst, index Reg, scaleLog uint8, disp int32, w bool) {
+	if regallocCheckEnabled {
+		a.regallocGPWrite(regallocGPRegMask(dst))
+	}
+	if w || dst >= 8 || index >= 8 {
+		a.emit(a.rex(w, dst >= 8, index >= 8, false))
+	}
+	a.emit(0x8D, ((byte(dst)&7)<<3)|0x04)
+	a.emit((scaleLog << 6) | ((byte(index) & 7) << 3) | 0x05)
+	a.emitDisp(0x80, disp)
+}
+
 func (a *Asm) Add64(dst, src Reg) {
 	if regallocCheckEnabled {
 		a.regallocGPWrite(regallocGPRegMask(dst))

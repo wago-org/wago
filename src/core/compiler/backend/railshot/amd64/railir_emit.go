@@ -796,6 +796,20 @@ func (e *irEmitter) computeUsesAndFusions() {
 			}
 			prevEmit = nid
 		}
+		if b.term == irTermBranch && b.termCond != railIRNoVal && e.fused[b.termCond] && prevEmit != railIRNoVal && !e.fused[prevEmit] && e.f.guardMode && e.useCount[prevEmit] == 1 {
+			cnd := &e.ir.nodes[b.termCond]
+			if ((cnd.op >= irI32Eq && cnd.op <= irI32GeU) || (cnd.op >= irI64Eq && cnd.op <= irI64GeU)) &&
+				(prevEmit == cnd.arg0 || prevEmit == cnd.arg1) && cnd.arg0 != cnd.arg1 {
+				pn := &e.ir.nodes[prevEmit]
+				wantSub := irMemI32
+				if cnd.op >= irI64Eq {
+					wantSub = irMemI64
+				}
+				if pn.op == irLoad && pn.sub == wantSub && pn.imm32 <= 0x7FFF_FFFF && !e.ir.nodes[pn.arg0].op.isConst() {
+					e.fused[prevEmit] = true
+				}
+			}
+		}
 		if b.term == irTermBranch && b.termCond != railIRNoVal && !e.fused[b.termCond] {
 			cnd := &e.ir.nodes[b.termCond]
 			if cnd.op.isCompare() && (!cnd.op.isFloatCompare() || cnd.op.isOrderedFloatCompare()) && cnd.block == bid && e.useCount[b.termCond] == 1 {
@@ -920,35 +934,47 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 	w := nd.op >= irI64Eq && nd.op <= irI64GeU
 	op := nd.op
 	arg0, arg1 := nd.arg0, nd.arg1
-	aNd := &e.ir.nodes[arg0]
-	bNd := &e.ir.nodes[arg1]
-	// Swap constant LHS into RHS so CMP uses imm32 instead of materializing into RAX.
-	if ((aNd.op == irConstI32 && !w) || (aNd.op == irConstI64 && w && int64(aNd.imm64) >= -0x8000_0000 && int64(aNd.imm64) <= 0x7FFF_FFFF)) && !bNd.op.isConst() {
-		arg0, arg1 = arg1, arg0
-		bNd = aNd
-		op = swapIntCmpOp(op)
-	}
-	r0 := e.loadGP(arg0, RAX)
-	if bNd.op == irConstI32 && !w {
-		if bNd.imm64 == 0 {
-			a.TestSelf(r0, false)
-		} else {
-			a.AluRI(7, r0, int32(bNd.imm64), false)
+	// Fuse memory load directly into CMP reg, [RBX + rAddr + disp].
+	if e.fused[arg1] || e.fused[arg0] {
+		if e.fused[arg0] {
+			arg0, arg1 = arg1, arg0
+			op = swapIntCmpOp(op)
 		}
-	} else if bNd.op == irConstI64 && w && int64(bNd.imm64) >= -0x8000_0000 && int64(bNd.imm64) <= 0x7FFF_FFFF {
-		if bNd.imm64 == 0 {
-			a.TestSelf(r0, true)
-		} else {
-			a.AluRI(7, r0, int32(bNd.imm64), true)
-		}
-	} else if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 && arg1 != e.raxVal && arg1 != e.rdxVal {
-		a.AluRM(0x3B, r0, RSP, e.spillOff(bNd.homeSlot), w)
+		fNd := &e.ir.nodes[arg1]
+		r0 := e.loadGP(arg0, RAX)
+		rAddr := e.loadGP(fNd.arg0, RDX)
+		a.AluIdx(0x3B, r0, RBX, rAddr, int32(fNd.imm32), w)
 	} else {
-		r1 := e.loadGP(arg1, RDX)
-		if w {
-			a.Cmp64(r0, r1)
+		aNd := &e.ir.nodes[arg0]
+		bNd := &e.ir.nodes[arg1]
+		// Swap constant LHS into RHS so CMP uses imm32 instead of materializing into RAX.
+		if ((aNd.op == irConstI32 && !w) || (aNd.op == irConstI64 && w && int64(aNd.imm64) >= -0x8000_0000 && int64(aNd.imm64) <= 0x7FFF_FFFF)) && !bNd.op.isConst() {
+			arg0, arg1 = arg1, arg0
+			bNd = aNd
+			op = swapIntCmpOp(op)
+		}
+		r0 := e.loadGP(arg0, RAX)
+		if bNd.op == irConstI32 && !w {
+			if bNd.imm64 == 0 {
+				a.TestSelf(r0, false)
+			} else {
+				a.AluRI(7, r0, int32(bNd.imm64), false)
+			}
+		} else if bNd.op == irConstI64 && w && int64(bNd.imm64) >= -0x8000_0000 && int64(bNd.imm64) <= 0x7FFF_FFFF {
+			if bNd.imm64 == 0 {
+				a.TestSelf(r0, true)
+			} else {
+				a.AluRI(7, r0, int32(bNd.imm64), true)
+			}
+		} else if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 && arg1 != e.raxVal && arg1 != e.rdxVal {
+			a.AluRM(0x3B, r0, RSP, e.spillOff(bNd.homeSlot), w)
 		} else {
-			a.Cmp32(r0, r1)
+			r1 := e.loadGP(arg1, RDX)
+			if w {
+				a.Cmp64(r0, r1)
+			} else {
+				a.Cmp32(r0, r1)
+			}
 		}
 	}
 	switch op {
@@ -1062,6 +1088,13 @@ func (e *irEmitter) emitNode(nid uint16) {
 				mask = 63
 			}
 			scale := uint8(e.ir.nodes[fNd.arg1].imm64 & mask)
+			otherNd := &e.ir.nodes[otherV]
+			if (!w && otherNd.op == irConstI32) || (w && otherNd.op == irConstI64 && int64(otherNd.imm64) >= -0x8000_0000 && int64(otherNd.imm64) <= 0x7FFF_FFFF) {
+				rIdx := e.loadGP(fNd.arg0, RDX)
+				a.LeaIndexDispW(d, rIdx, scale, int32(otherNd.imm64), w)
+				e.commitGP(nd, d)
+				return
+			}
 			rBase := e.loadGP(otherV, RAX)
 			rIdx := e.loadGP(fNd.arg0, RDX)
 			a.LeaScaledW(d, rBase, rIdx, scale, 0, w)
@@ -1648,7 +1681,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 		cc := e.emitIntCompareToFlags(nid)
 		d := e.destGP(nd, RAX)
 		a.SetccAL(cc)
-		a.Movzx8(d, RAX, false)
+		if d != RAX {
+			a.MovRegReg32(d, RAX)
+		}
 		e.commitGP(nd, d)
 
 	case irI32WrapI64:
@@ -3614,9 +3649,14 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	e.computeUsesAndFusions()
 	for ri, bid := range ir.rpo {
 		b := &ir.blocks[bid]
+		if b.isLoopHdr {
+			a.Align16()
+		}
 		b.codeOff = a.Len()
 		b.loopScalarOff = -1
-		if scalarOff := e.tryEmitSIMDArrayPreLoop(bid); scalarOff >= 0 {
+		if scalarOff := e.tryEmitSIMDConstFillPreLoop(bid); scalarOff >= 0 {
+			b.loopScalarOff = scalarOff
+		} else if scalarOff := e.tryEmitSIMDArrayPreLoop(bid); scalarOff >= 0 {
 			b.loopScalarOff = scalarOff
 		}
 		e.raxVal = railIRNoVal
