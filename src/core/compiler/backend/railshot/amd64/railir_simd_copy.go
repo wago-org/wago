@@ -608,17 +608,23 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	}
 	a := e.f.a
 	a.Push(RCX) // RCX is allocatable in AMD64 RailIR; preserve across pre-loop & bails.
-	var bailPatches [20]int
+	var bailPatches [28]int
 	nBail := 0
 	addBail := func(j int) {
 		bailPatches[nBail] = j
 		nBail++
 	}
+	allowBwd := stepReg != regNone && !plan.isCountDn && plan.cmpOp == irI32Ne && plan.elemSz == 1 && !plan.hasSeparatePtrs && !limIsConst
+	bwdJump := -1
 
 	// Step 1: Compute remaining step-units (- 1 for bottom-tested loops) in EAX.
 	if stepReg != regNone {
 		a.AluRI(7, stepReg, 1, false)
-		addBail(a.JccPlaceholder(condNE))
+		if allowBwd {
+			bwdJump = a.JccPlaceholder(condNE)
+		} else {
+			addBail(a.JccPlaceholder(condNE))
+		}
 	}
 	if plan.isCountDn {
 		a.MovRegReg32(RAX, condReg)
@@ -774,6 +780,87 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	a.PatchRel32(a.JccPlaceholder(condNE), innerOff)
 	if useAVX2 {
 		a.VZeroUpper()
+	}
+
+	if allowBwd {
+		doneFwd := a.JmpPlaceholder()
+		a.PatchRel32(bwdJump, a.Len())
+		// Backward 32B/iter AVX2 (or 16B/iter SSE2) copy when stepReg == -1
+		// (e.g. memmove when dst > src): idx counts down from condReg to limReg.
+		a.AluRI(7, stepReg, -1, false)
+		addBail(a.JccPlaceholder(condNE))
+		a.MovRegReg32(RAX, condReg)
+		a.AluRR(0x29, RAX, limReg, false) // eax = condReg - limReg (mod 2^32)
+		addBail(a.JccPlaceholder(condE))
+		if !plan.twoBlock {
+			a.AluRI(5, RAX, 1, false)
+			addBail(a.JccPlaceholder(condB))
+		}
+		a.AluRI(7, RAX, chunk, false)
+		addBail(a.JccPlaceholder(condB))
+		a.AluRI(4, RAX, -chunk, false) // kBytes = floor(rem / chunk) * chunk
+		// lowIdx = condReg - kBytes + 1; require condReg >= kBytes - 1 (no wrap).
+		a.MovRegReg32(RCX, condReg)
+		a.AluRR(0x29, RCX, RAX, false)
+		a.AluRI(0, RCX, 1, false)
+		// Check condReg - (kBytes - 1) >= 0 unsigned: (kBytes - 1) <= condReg.
+		a.MovRegReg32(RDX, RAX)
+		a.AluRI(5, RDX, 1, false)
+		a.AluRR(0x39, condReg, RDX, false)
+		addBail(a.JccPlaceholder(condB))
+		// Compute srcLow = lowIdx + srcBase + srcConst (no 32-bit wrap over [srcLow, srcLow+kBytes)).
+		a.MovRegReg32(RDX, RCX) // save lowIdx in RDX
+		if srcBaseReg != regNone {
+			a.AluRR(0x01, RCX, srcBaseReg, false)
+			addBail(a.JccPlaceholder(condB))
+		}
+		if plan.srcConst != 0 {
+			a.AluRI(0, RCX, int32(plan.srcConst), false)
+			addBail(a.JccPlaceholder(condB))
+		}
+		a.AluRR(0x01, RCX, RAX, false)
+		addBail(a.JccPlaceholder(condB))
+		a.AluRR(0x29, RCX, RAX, false)
+		// Compute dstLow = lowIdx + dstBase + dstConst (no 32-bit wrap over [dstLow, dstLow+kBytes)).
+		if dstBaseReg != regNone {
+			a.AluRR(0x01, RDX, dstBaseReg, false)
+			addBail(a.JccPlaceholder(condB))
+		}
+		if plan.dstConst != 0 {
+			a.AluRI(0, RDX, int32(plan.dstConst), false)
+			addBail(a.JccPlaceholder(condB))
+		}
+		a.AluRR(0x01, RDX, RAX, false)
+		addBail(a.JccPlaceholder(condB))
+		a.AluRR(0x29, RDX, RAX, false)
+		// Backward overlap check: safe if uint32(srcLow - dstLow) >= chunk
+		// (covers both dst >= src + 1 and src >= dst + chunk; bails if 0 <= src - dst < chunk).
+		a.Push(RCX)
+		a.AluRR(0x29, RCX, RDX, false)
+		a.AluRI(7, RCX, chunk, false)
+		a.Pop(RCX)
+		addBail(a.JccPlaceholder(condB))
+		// Convert to host pointers and advance condReg down by kBytes.
+		a.Add64(RCX, RBX)
+		a.Add64(RDX, RBX)
+		a.AluRR(0x29, condReg, RAX, false)
+		// Backward 32B/iter loop: RAX counts down kBytes-chunk .. 0.
+		a.Align16()
+		bwdInner := a.Len()
+		a.AluRI(5, RAX, chunk, false)
+		if useAVX2 {
+			a.YMovdquLoadIdx(0, RCX, RAX, 0)
+			a.YMovdquStoreIdx(RDX, RAX, 0, 0)
+		} else {
+			a.MovdquLoadIdx(0, RCX, RAX, 0)
+			a.MovdquStoreIdx(RDX, RAX, 0, 0)
+		}
+		a.TestSelf(RAX, false)
+		a.PatchRel32(a.JccPlaceholder(condNE), bwdInner)
+		if useAVX2 {
+			a.VZeroUpper()
+		}
+		a.PatchRel32(doneFwd, a.Len())
 	}
 
 	bailTarget := a.Len()
