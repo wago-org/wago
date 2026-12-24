@@ -2828,6 +2828,80 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.commitFP(nd, d)
 
 	case irSelect:
+		// Branchless AVX FP select:
+		// 1) Exact IEEE-754 min/max: select(a, b, a < b) -> VMIN, select(a, b, a > b) -> VMAX,
+		//    select(b, a, a < b) -> VMAX(b, a), select(b, a, a > b) -> VMIN(b, a).
+		// 2) General FP-compare select: VCMPSS/VCMPSD + VBLENDVPS/VBLENDVPD (zero branch mispredicts!).
+		if nd.typ.isFloat() && e.f.cpuHas(shared.AMD64AVX) && e.fused[nd.arg2] && e.useCount[nd.arg2] == 1 {
+			cnd := &e.ir.nodes[nd.arg2]
+			isF64 := nd.typ == mtF64
+			cmpF64 := cnd.op >= irF64Eq && cnd.op <= irF64Ge
+			if cnd.op.isOrderedFloatCompare() && cmpF64 == isF64 &&
+				!e.fused[cnd.arg0] && !e.fused[cnd.arg1] {
+				d := e.destFP(nd, 0)
+				isLt := cnd.op == irF32Lt || cnd.op == irF64Lt
+				isGt := cnd.op == irF32Gt || cnd.op == irF64Gt
+				if isLt && nd.arg0 == cnd.arg0 && nd.arg1 == cnd.arg1 {
+					rA := e.loadFP(cnd.arg0, 0)
+					rB := e.loadFP(cnd.arg1, 1)
+					a.VFMin(d, rA, rB, isF64)
+					e.commitFP(nd, d)
+					return
+				}
+				if isGt && nd.arg0 == cnd.arg0 && nd.arg1 == cnd.arg1 {
+					rA := e.loadFP(cnd.arg0, 0)
+					rB := e.loadFP(cnd.arg1, 1)
+					a.VFMax(d, rA, rB, isF64)
+					e.commitFP(nd, d)
+					return
+				}
+				if isLt && nd.arg0 == cnd.arg1 && nd.arg1 == cnd.arg0 {
+					rB := e.loadFP(cnd.arg1, 0)
+					rA := e.loadFP(cnd.arg0, 1)
+					a.VFMax(d, rB, rA, isF64)
+					e.commitFP(nd, d)
+					return
+				}
+				if isGt && nd.arg0 == cnd.arg1 && nd.arg1 == cnd.arg0 {
+					rB := e.loadFP(cnd.arg1, 0)
+					rA := e.loadFP(cnd.arg0, 1)
+					a.VFMin(d, rB, rA, isF64)
+					e.commitFP(nd, d)
+					return
+				}
+				// General ordered FP compare -> VCMPSS/VCMPSD xmm0, a, b, imm + VBLENDVPS/VBLENDVPD.
+				// Only when at least one of (arg0, arg1) is in a register so XMM0 holds the mask safely.
+				tReg := e.ir.nodes[nd.arg0].physReg
+				fReg := e.ir.nodes[nd.arg1].physReg
+				if tReg != regNone || fReg != regNone {
+					var imm byte
+					switch cnd.op {
+					case irF32Lt, irF64Lt:
+						imm = 1 // LT_OS
+					case irF32Le, irF64Le:
+						imm = 2 // LE_OS
+					case irF32Ge, irF64Ge:
+						imm = 13 // GE_OQ
+					case irF32Gt, irF64Gt:
+						imm = 14 // GT_OQ
+					}
+					rA := e.loadFP(cnd.arg0, 0)
+					rB := e.loadFP(cnd.arg1, 1)
+					a.VFCmpS(0, rA, rB, isF64, imm)
+					rT := tReg
+					if rT == regNone {
+						rT = e.loadFP(nd.arg0, 1)
+					}
+					rF := fReg
+					if rF == regNone {
+						rF = e.loadFP(nd.arg1, 1)
+					}
+					a.VBlendV(d, rF, rT, 0, isF64)
+					e.commitFP(nd, d)
+					return
+				}
+			}
+		}
 		var cc Cond
 		if e.fused[nd.arg2] {
 			cc = e.emitIntCompareToFlags(nd.arg2)

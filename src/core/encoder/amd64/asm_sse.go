@@ -307,6 +307,16 @@ func (a *Asm) VFMul(dst, s1, s2 Reg, f64 bool) { a.vex3RRR(vexPP(f64), 0x59, dst
 func (a *Asm) VFDiv(dst, s1, s2 Reg, f64 bool) { a.vex3RRR(vexPP(f64), 0x5E, dst, s1, s2) }
 func (a *Asm) VFMin(dst, s1, s2 Reg, f64 bool) { a.vex3RRR(vexPP(f64), 0x5D, dst, s1, s2) }
 func (a *Asm) VFMax(dst, s1, s2 Reg, f64 bool) { a.vex3RRR(vexPP(f64), 0x5F, dst, s1, s2) }
+func (a *Asm) VFCmpS(dst, s1, s2 Reg, f64 bool, imm byte) {
+	a.vex3RRIMap(vexMap0F, vexPP(f64), 0xC2, dst, s1, s2, imm)
+}
+func (a *Asm) VBlendV(dst, sFalse, sTrue, mask Reg, f64 bool) {
+	op := byte(0x4A) // VBLENDVPS
+	if f64 {
+		op = 0x4B // VBLENDVPD
+	}
+	a.vex3RRIMap(vexMap0F3A, 0b01, op, dst, sFalse, sTrue, byte(mask)<<4)
+}
 func (a *Asm) VMovaps(dst, src Reg)       { a.vex3RRReserved(vexMap0F, 0b00, 0x28, dst, src) }
 func (a *Asm) VUcomis(x, y Reg, f64 bool) { a.vex3RRReserved(vexMap0F, packedPP(f64), 0x2E, x, y) }
 func (a *Asm) VRound(dst, src Reg, f64 bool, mode byte) {
