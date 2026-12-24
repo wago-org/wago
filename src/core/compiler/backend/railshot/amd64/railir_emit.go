@@ -167,6 +167,7 @@ type irEmitter struct {
 	curEmitNode       uint16
 	zfVal             uint16 // SSA node whose value currently defines ZF in EFLAGS (or railIRNoVal)
 	zfWidth           bool   // false=32-bit, true=64-bit
+	rdxGlobalsValid   bool   // RDX currently holds [RBX - offGlobalsPtr]
 	raxVal            uint16
 	rdxVal            uint16
 	xmm0Val           uint16
@@ -1055,6 +1056,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 		return
 	}
 	e.zfVal = railIRNoVal
+	if nd.op != irGlobalGet && nd.op != irGlobalSet {
+		e.rdxGlobalsValid = false
+	}
 	a := e.f.a
 	switch nd.op {
 	case irConstI32, irConstI64:
@@ -2180,24 +2184,40 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
+		if directOff, ok := irLocalGlobalCellOffset(e.f.m, nd.imm32); ok {
+			if !e.rdxGlobalsValid {
+				e.rdxVal = railIRNoVal
+				a.Load64(RDX, RBX, -int32(offGlobalsPtr))
+				e.rdxGlobalsValid = true
+			}
+			if nd.typ.isFloat() {
+				d := e.destFP(nd, 0)
+				a.FLoadDisp(d, RDX, directOff, nd.typ == mtF64)
+				e.commitFP(nd, d)
+			} else {
+				d := e.destGP(nd, RAX)
+				if nd.typ == mtI64 {
+					a.Load64(d, RDX, directOff)
+				} else {
+					a.Load32(d, RDX, directOff)
+				}
+				e.commitGP(nd, d)
+			}
+			return
+		}
 		e.raxVal = railIRNoVal
 		a.Load64(RAX, RBX, -int32(offGlobalsPtr))
-		disp := int32(0)
-		if directOff, ok := irLocalGlobalCellOffset(e.f.m, nd.imm32); ok {
-			disp = directOff
-		} else {
-			a.Load64(RAX, RAX, int32(nd.imm32)*8)
-		}
+		a.Load64(RAX, RAX, int32(nd.imm32)*8)
 		if nd.typ.isFloat() {
 			d := e.destFP(nd, 0)
-			a.FLoadDisp(d, RAX, disp, nd.typ == mtF64)
+			a.FLoadDisp(d, RAX, 0, nd.typ == mtF64)
 			e.commitFP(nd, d)
 		} else {
 			d := e.destGP(nd, RAX)
 			if nd.typ == mtI64 {
-				a.Load64(d, RAX, disp)
+				a.Load64(d, RAX, 0)
 			} else {
-				a.Load32(d, RAX, disp)
+				a.Load32(d, RAX, 0)
 			}
 			e.commitGP(nd, d)
 		}
@@ -2214,26 +2234,44 @@ func (e *irEmitter) emitNode(nid uint16) {
 			}
 			return
 		}
-		e.rdxVal = railIRNoVal
-		a.Load64(RDX, RBX, -int32(offGlobalsPtr))
-		disp := int32(0)
 		if directOff, ok := irLocalGlobalCellOffset(e.f.m, nd.imm32); ok {
-			disp = directOff
-		} else {
-			a.Load64(RDX, RDX, int32(nd.imm32)*8)
+			if !e.rdxGlobalsValid {
+				e.rdxVal = railIRNoVal
+				a.Load64(RDX, RBX, -int32(offGlobalsPtr))
+				e.rdxGlobalsValid = true
+			}
+			vNd := &e.ir.nodes[nd.arg0]
+			if vNd.typ.isFloat() {
+				r := e.loadFP(nd.arg0, 0)
+				a.FStoreDisp(RDX, directOff, r, vNd.typ == mtF64)
+			} else if vNd.op == irConstI32 {
+				a.StoreImm32Mem(RDX, directOff, int32(vNd.imm64))
+			} else {
+				r := e.loadGP(nd.arg0, RAX)
+				if vNd.typ == mtI64 {
+					a.Store64(RDX, directOff, r)
+				} else {
+					a.Store32(RDX, directOff, r)
+				}
+			}
+			return
 		}
+		e.rdxVal = railIRNoVal
+		e.rdxGlobalsValid = false
+		a.Load64(RDX, RBX, -int32(offGlobalsPtr))
+		a.Load64(RDX, RDX, int32(nd.imm32)*8)
 		vNd := &e.ir.nodes[nd.arg0]
 		if vNd.typ.isFloat() {
 			r := e.loadFP(nd.arg0, 0)
-			a.FStoreDisp(RDX, disp, r, vNd.typ == mtF64)
+			a.FStoreDisp(RDX, 0, r, vNd.typ == mtF64)
 		} else if vNd.op == irConstI32 {
-			a.StoreImm32Mem(RDX, disp, int32(vNd.imm64))
+			a.StoreImm32Mem(RDX, 0, int32(vNd.imm64))
 		} else {
 			r := e.loadGP(nd.arg0, RAX)
 			if vNd.typ == mtI64 {
-				a.Store64(RDX, disp, r)
+				a.Store64(RDX, 0, r)
 			} else {
-				a.Store32(RDX, disp, r)
+				a.Store32(RDX, 0, r)
 			}
 		}
 
@@ -3138,6 +3176,7 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 		e.xmm0Val = railIRNoVal
 		e.xmm1Val = railIRNoVal
 		e.zfVal = railIRNoVal
+		e.rdxGlobalsValid = false
 		e.f.storeModuleGlobals(RDX)
 		a.LeaDisp(RDI, RSP, e.wrapperCallBufOff)
 		a.MovReg64(RSI, RBX)
@@ -3779,6 +3818,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		e.xmm0Val = railIRNoVal
 		e.xmm1Val = railIRNoVal
 		e.zfVal = railIRNoVal
+		e.rdxGlobalsValid = false
 		for ni, nid := range b.nodes {
 			nd := &ir.nodes[nid]
 			if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
