@@ -83,11 +83,11 @@ type simdMapPlan struct {
 	elemTyp   machineType // mtI32, mtF32, mtF64
 	elemSz    int64       // 4 or 8
 	nStores   int
-	storeIDs  [2]uint16
-	dstIV     [2]int8
-	dstBase   [2]uint16
-	dstAddC   [2]uint32
-	dstMemOff [2]uint32
+	storeIDs  [4]uint16
+	dstIV     [4]int8
+	dstBase   [4]uint16
+	dstAddC   [4]uint32
+	dstMemOff [4]uint32
 }
 
 func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
@@ -202,8 +202,8 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		return plan, false
 	}
 
-	// Scan body: require 1 or 2 irStores of the same i32/f32/f64 type, no other side effects.
-	var storeIDs [2]uint16
+	// Scan body: require 1..4 irStores of the same i32/f32/f64 type, no other side effects.
+	var storeIDs [4]uint16
 	nStores := 0
 	nLoads := 0
 	for _, nid := range body.nodes {
@@ -212,7 +212,7 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 			continue
 		}
 		if nd.op == irStore {
-			if nStores >= 2 {
+			if nStores >= 4 {
 				return plan, false
 			}
 			storeIDs[nStores] = nid
@@ -345,10 +345,10 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 	}
 
 	// Match destination store addresses (split Wasm i32.add const vs irStore.imm32).
-	var dstIV [2]int8
-	var dstBase [2]uint16
-	var dstAddC [2]uint32
-	var dstMemOff [2]uint32
+	var dstIV [4]int8
+	var dstBase [4]uint16
+	var dstAddC [4]uint32
+	var dstMemOff [4]uint32
 	for si := 0; si < nStores; si++ {
 		st := &f.nodes[storeIDs[si]]
 		div, db, dac, okD := matchAnyIVAddr(st.arg0)
@@ -708,7 +708,7 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		return -1
 	}
 
-	var dryRoots [2]int8
+	var dryRoots [4]int8
 	for si := 0; si < nStores; si++ {
 		r := checkVal(f.nodes[storeIDs[si]].arg1, 0)
 		if r < 0 {
@@ -866,7 +866,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		relDisp   int32
 		sharedIdx int8 // >=0 if shares ptrReg with an earlier src (same ivIdx, baseNode, memOff==0)
 	}
-	var srcs [6]srcSpec
+	var srcs [8]srcSpec
 	nSrcs := 0
 	findOrAddSrc := func(ivIdx int8, bn uint16, addC, memOff uint32) (int8, bool) {
 		for i := 0; i < nSrcs; i++ {
@@ -890,7 +890,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		return int8(idx), true
 	}
 
-	var dstSrcIdx [2]int8
+	var dstSrcIdx [4]int8
 	for si := 0; si < plan.nStores; si++ {
 		di, okD := findOrAddSrc(plan.dstIV[si], plan.dstBase[si], plan.dstAddC[si], plan.dstMemOff[si])
 		if !okD {
@@ -1442,7 +1442,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		return int8(idx)
 	}
 
-	var rootIdx [2]int8
+	var rootIdx [4]int8
 	for si := 0; si < plan.nStores; si++ {
 		if plan.elemTyp == mtI32 {
 			rootIdx[si] = buildAsInt(e.ir.nodes[plan.storeIDs[si]].arg1)
@@ -1802,7 +1802,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	if needRCX {
 		a.Push(RCX)
 	}
-	var bailPatches [40]int
+	var bailPatches [96]int
 	nBail := 0
 	addBail := func(j int) {
 		bailPatches[nBail] = j

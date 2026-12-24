@@ -761,8 +761,68 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 				a.PatchRel32(okD1, guardOK)
 				a.PatchRel32(okD2, guardOK)
 
-				// Helper to emit the i32x4 min-plus vector loop (2x unrolled 32B/iter + 16B tail when 2 extra XMM regs are free).
+				// Helper to emit the i32 min-plus vector loop:
+				// - AVX2: 256-bit i32x8 (2x unrolled 64B/iter when nFreeXMM >= 5, plus 32B/16B tail)
+				// - SSE4.1: 128-bit i32x4 (2x unrolled 32B/iter + 16B tail)
+				useAVX2MinPlus := e.f.cpuHas(shared.AMD64AVX2)
 				emitVecLoop := func(cntReg Reg) {
+					if useAVX2MinPlus {
+						a.AluRI(7, cntReg, 32, false)
+						brTail16 := a.JccPlaceholder(condB)
+						a.YInsertI128(vSc, vSc, vSc, 1)
+						if nFreeXMM >= 5 {
+							vTmp2 := freeXMM[3]
+							vDst2 := freeXMM[4]
+							e.ir.simdClobFP = e.ir.simdClobFP.add(vTmp2).add(vDst2)
+							a.AluRI(7, cntReg, 64, false)
+							brRem32 := a.JccPlaceholder(condB)
+							loop64 := a.Len()
+							a.YMovdquLoadDisp(vTmp, srcPtr, 0)
+							a.YMovdquLoadDisp(vTmp2, srcPtr, 32)
+							a.YPaddd(vTmp, vTmp, vSc)
+							a.YPaddd(vTmp2, vTmp2, vSc)
+							a.YMovdquLoadDisp(vDst, dstPtr, 0)
+							a.YMovdquLoadDisp(vDst2, dstPtr, 32)
+							a.YPminsd(vDst, vDst, vTmp)
+							a.YPminsd(vDst2, vDst2, vTmp2)
+							a.YMovdquStoreDisp(dstPtr, 0, vDst)
+							a.YMovdquStoreDisp(dstPtr, 32, vDst2)
+							a.AluRI(0, dstPtr, 64, true)
+							a.AluRI(0, srcPtr, 64, true)
+							a.AluRI(5, cntReg, 64, false)
+							a.AluRI(7, cntReg, 64, false)
+							a.PatchRel32(a.JccPlaceholder(condAE), loop64)
+							a.PatchRel32(brRem32, a.Len())
+						}
+						a.AluRI(7, cntReg, 32, false)
+						brDone32 := a.JccPlaceholder(condB)
+						loop32 := a.Len()
+						a.YMovdquLoadDisp(vTmp, srcPtr, 0)
+						a.YPaddd(vTmp, vTmp, vSc)
+						a.YMovdquLoadDisp(vDst, dstPtr, 0)
+						a.YPminsd(vDst, vDst, vTmp)
+						a.YMovdquStoreDisp(dstPtr, 0, vDst)
+						a.AluRI(0, dstPtr, 32, true)
+						a.AluRI(0, srcPtr, 32, true)
+						a.AluRI(5, cntReg, 32, false)
+						a.AluRI(7, cntReg, 32, false)
+						a.PatchRel32(a.JccPlaceholder(condAE), loop32)
+						a.PatchRel32(brDone32, a.Len())
+						a.VZeroUpper()
+
+						a.PatchRel32(brTail16, a.Len())
+						a.AluRI(7, cntReg, 0, false)
+						brDone16 := a.JccPlaceholder(condE)
+						a.MovdquLoadDisp(vTmp, srcPtr, 0)
+						a.SseRR(0x66, 0xFE, vTmp, vSc, false)
+						a.MovdquLoadDisp(vDst, dstPtr, 0)
+						a.SseMapRR(0x66, 0x38, 0x39, vDst, vTmp)
+						a.MovdquStoreDisp(dstPtr, 0, vDst)
+						a.AluRI(0, dstPtr, 16, true)
+						a.AluRI(0, srcPtr, 16, true)
+						a.PatchRel32(brDone16, a.Len())
+						return
+					}
 					if nFreeXMM >= 5 {
 						vTmp2 := freeXMM[3]
 						vDst2 := freeXMM[4]
