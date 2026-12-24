@@ -6668,33 +6668,47 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 	// directly to d is safe even when d == dividend || d == divisor.
 	out := d
 
-	e.f.trapIfZero(divisor, w, true, trapDivZero)
+	if nd.sub == 0 {
+		e.f.trapIfZero(divisor, w, true, trapDivZero)
+	}
 	switch {
 	case signed && !wantRem:
-		e.f.cmpImmS(divisor, -1, w)
-		noOvf := a.Bcond(a64.CondNE)
-		e.f.cmpIntMin(dividend, w)
-		e.f.trapIf(a64.CondEQ, trapDivOverflow)
-		e.f.patchBranch19(noOvf, a.Len())
+		if nd.sub == 0 {
+			e.f.cmpImmS(divisor, -1, w)
+			noOvf := a.Bcond(a64.CondNE)
+			e.f.cmpIntMin(dividend, w)
+			e.f.trapIf(a64.CondEQ, trapDivOverflow)
+			e.f.patchBranch19(noOvf, a.Len())
+		}
 		if w {
 			a.Sdiv64(out, dividend, divisor)
 		} else {
 			a.Sdiv32(out, dividend, divisor)
 		}
 	case signed:
-		e.f.cmpImmS(divisor, -1, w)
-		notM1 := a.Bcond(a64.CondNE)
-		a.MovImm64(out, 0)
-		done := a.Branch()
-		e.f.patchBranch19(notM1, a.Len())
-		if w {
-			a.Sdiv64(X17, dividend, divisor)
-			a.Msub64(out, X17, divisor, dividend)
+		if nd.sub == 0 {
+			e.f.cmpImmS(divisor, -1, w)
+			notM1 := a.Bcond(a64.CondNE)
+			a.MovImm64(out, 0)
+			done := a.Branch()
+			e.f.patchBranch19(notM1, a.Len())
+			if w {
+				a.Sdiv64(X17, dividend, divisor)
+				a.Msub64(out, X17, divisor, dividend)
+			} else {
+				a.Sdiv32(X17, dividend, divisor)
+				a.Msub32(out, X17, divisor, dividend)
+			}
+			e.f.patchBranch26(done, a.Len())
 		} else {
-			a.Sdiv32(X17, dividend, divisor)
-			a.Msub32(out, X17, divisor, dividend)
+			if w {
+				a.Sdiv64(X17, dividend, divisor)
+				a.Msub64(out, X17, divisor, dividend)
+			} else {
+				a.Sdiv32(X17, dividend, divisor)
+				a.Msub32(out, X17, divisor, dividend)
+			}
 		}
-		e.f.patchBranch26(done, a.Len())
 	case !wantRem:
 		if w {
 			a.Udiv64(out, dividend, divisor)
@@ -9167,6 +9181,7 @@ func tryCompileRailIR(
 	ir.peepholeSIMDBitmask()
 	ir.elimRedundantZeroExt()
 	ir.runDCE()
+	ir.runLocalCSE()
 	ir.forwardDominatedLoads()
 	ir.foldRangeCheckBranches()
 	idomValid := ir.foldDominatedBranches()
@@ -9208,6 +9223,23 @@ func tryCompileRailIR(
 		ir.promotePrivateGlobals(funcIdx, sc.privateGlobalOwner, modGlobals)
 	}
 	ir.forwardLocalGlobals()
+	if ir.mergeSinglePredBlocks() {
+		idomValid = false
+	}
+	if ir.peepholeKnownNonNeg() {
+		if ir.threadConstBranchEdges() {
+			idomValid = false
+			if ir.mergeSinglePredBlocks() {
+				idomValid = false
+			}
+		}
+	}
+	if ir.lowerTwoTargetBrTables() {
+		idomValid = false
+		if ir.mergeSinglePredBlocks() {
+			idomValid = false
+		}
+	}
 	if ir.ifConvertDiamonds() {
 		idomValid = false
 	}
@@ -9217,6 +9249,7 @@ func tryCompileRailIR(
 	if ir.sinkBitmaskSelectChains() {
 		idomValid = false
 	}
+	ir.foldDivRemPairs()
 	if ir.hasAnyLoop {
 		if ir.rotateTopTestedLoops(idomValid) {
 			idomValid = false
@@ -9230,7 +9263,14 @@ func tryCompileRailIR(
 		}
 		ir.lowerLoopConstDivRem()
 		ir.foldKnownBoundOffsets()
+		ir.runDCE()
 		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers, idomValid, v6ReadOnly)
+		if ir.reassociateLoopAdds() {
+			ir.runDCE()
+		}
+		if ir.distributeLoopAddrShifts() {
+			ir.runDCE()
+		}
 		if v6GCMode {
 			ir.elimGCV6BoundsChecks()
 			ir.promoteLoopStructFields()
@@ -9243,6 +9283,7 @@ func tryCompileRailIR(
 		ir.unrollCountedLoops()
 		ir.unrollPredicatedBitScanLoops([]int{2, 4})
 		ir.unrollSmallInnerLoops(4)
+		ir.foldKnownBoundOffsets()
 		ir.dupTinyLoopLatches()
 		ir.runLocalCSE()
 		ir.dedupConstants()
@@ -9260,6 +9301,7 @@ func tryCompileRailIR(
 		ir.promoteBlockHostBases(guardMode)
 		ir.dedupConstants()
 	}
+	ir.markNonTrappingDivs()
 
 	var excludeGP regMask
 	if !guardMode {
