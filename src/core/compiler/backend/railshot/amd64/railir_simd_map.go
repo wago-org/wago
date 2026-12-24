@@ -1347,9 +1347,13 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 			return -1
 		}
 		bid := loopBlks[bi]
-		b := &f.blocks[bid]
 		acc := int8(-2)
-		for _, pr := range b.preds {
+		for u := 0; u < nLoopBlks; u++ {
+			pr := loopBlks[u]
+			pb := &f.blocks[pr]
+			if !((pb.term == irTermJump && pb.succ0 == bid) || (pb.term == irTermBranch && (pb.succ0 == bid || pb.succ1 == bid))) {
+				continue
+			}
 			ep := getDryEdgePred(pr, bid)
 			if ep == -3 {
 				return -3
@@ -1433,15 +1437,28 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 			if pd.inCount == 0 {
 				return -1
 			}
-			cur := checkVal(f.phiInputs[pd.inStart].val, depth+1)
-			if cur < 0 {
+			cur := int8(-1)
+			var lastLive uint16 = railIRNoVal
+			for k := uint16(0); k < pd.inCount; k++ {
+				if blkIdxOf(f.phiInputs[pd.inStart+uint32(k)].pred) >= 0 {
+					lastLive = k
+				}
+			}
+			if lastLive == railIRNoVal {
 				return -1
 			}
-			for k := uint16(1); k < pd.inCount; k++ {
+			for k := uint16(0); k < pd.inCount; k++ {
 				inp := f.phiInputs[pd.inStart+uint32(k)]
+				if blkIdxOf(inp.pred) < 0 {
+					continue
+				}
 				vj := checkVal(inp.val, depth+1)
 				if vj < 0 {
 					return -1
+				}
+				if cur < 0 {
+					cur = vj
+					continue
 				}
 				ep := getDryEdgePred(inp.pred, nd.block)
 				if ep == -2 || ep == -3 {
@@ -1459,7 +1476,7 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 				}
 				id := int8(nDry)
 				recNid := uint16(railIRNoVal)
-				if k == pd.inCount-1 {
+				if k == lastLive {
 					recNid = nid
 				}
 				dry[nDry] = dryNode{nid: recNid, arg0: vj, arg1: cur, arg2: ep}
@@ -2219,9 +2236,13 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			return -1
 		}
 		bid := plan.loopBlks[bi]
-		b := &e.ir.blocks[bid]
 		acc := int8(-2)
-		for _, pr := range b.preds {
+		for u := 0; u < plan.nLoopBlks; u++ {
+			pr := plan.loopBlks[u]
+			pb := &e.ir.blocks[pr]
+			if !((pb.term == irTermJump && pb.succ0 == bid) || (pb.term == irTermBranch && (pb.succ0 == bid || pb.succ1 == bid))) {
+				continue
+			}
 			ep := getEdgePred(pr, bid)
 			if !dagOK || ep == -2 {
 				dagOK = false
@@ -2336,15 +2357,29 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				dagOK = false
 				return -1
 			}
-			cur := buildAsInt(e.ir.phiInputs[pd.inStart].val)
-			if !dagOK {
+			cur := int8(-1)
+			var lastLive uint16 = railIRNoVal
+			for k := uint16(0); k < pd.inCount; k++ {
+				if blkIdxOf(e.ir.phiInputs[pd.inStart+uint32(k)].pred) >= 0 {
+					lastLive = k
+				}
+			}
+			if lastLive == railIRNoVal {
+				dagOK = false
 				return -1
 			}
-			for k := uint16(1); k < pd.inCount; k++ {
+			for k := uint16(0); k < pd.inCount; k++ {
 				inp := e.ir.phiInputs[pd.inStart+uint32(k)]
+				if blkIdxOf(inp.pred) < 0 {
+					continue
+				}
 				vj := buildAsInt(inp.val)
 				if !dagOK {
 					return -1
+				}
+				if cur < 0 {
+					cur = vj
+					continue
 				}
 				ep := getEdgePred(inp.pred, nd.block)
 				if !dagOK || ep == -2 {
@@ -2363,7 +2398,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 					needScratch = 1
 				}
 				recNid := uint16(railIRNoVal)
-				if k == pd.inCount-1 {
+				if k == lastLive {
 					recNid = nid
 				}
 				idx := nNodes

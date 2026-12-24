@@ -1991,6 +1991,14 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 					}
 				}
 			}
+			if exitMultiPred {
+				for _, need := range phiNeedsExit {
+					if need {
+						badUse = true
+						break
+					}
+				}
+			}
 			if badUse {
 				continue
 			}
@@ -2873,62 +2881,6 @@ func (f *irFunc) foldUnrolledConstants() bool {
 								nd.arg1 = cID
 								changed = true
 							}
-						}
-					}
-				} else if !has0 && !has1 && len(f.nodes) < railIRMaxNodes-4 {
-					// Reassociate (x + C1) + (y + C2) -> (x + y) + (C1 + C2)
-					// or (x + C1) + y -> (x + y) + C1 so CSE merges (x + y).
-					x0, x1 := &f.nodes[a0], &f.nodes[a1]
-					extractAddConst := func(n *irNode) (uint16, uint32, bool) {
-						if n.dead || n.op != irI32Add || n.arg0 == railIRNoVal || n.arg1 == railIRNoVal {
-							return 0, 0, false
-						}
-						if f.nodes[n.arg1].op == irConstI32 && !f.nodes[n.arg0].op.isConst() {
-							return n.arg0, uint32(f.nodes[n.arg1].imm64), true
-						}
-						if f.nodes[n.arg0].op == irConstI32 && !f.nodes[n.arg1].op.isConst() {
-							return n.arg1, uint32(f.nodes[n.arg0].imm64), true
-						}
-						return 0, 0, false
-					}
-					b0, k0, ok0 := extractAddConst(x0)
-					b1, k1, ok1 := extractAddConst(x1)
-					if ok0 || ok1 {
-						lhs, rhs := a0, a1
-						var tot uint32
-						if ok0 {
-							lhs = b0
-							tot += k0
-						}
-						if ok1 {
-							rhs = b1
-							tot += k1
-						}
-						addID := uint16(len(f.nodes))
-						f.nodes = append(f.nodes, irNode{
-							op: irI32Add, typ: mtI32,
-							arg0: lhs, arg1: rhs, arg2: railIRNoVal,
-							block: bid, physReg: regNone, homeSlot: railIRNoSlot,
-						})
-						// Insert addID right before nid in b.nodes.
-						b.nodes = append(b.nodes, 0)
-						copy(b.nodes[ni+1:], b.nodes[ni:])
-						b.nodes[ni] = addID
-						ni++
-						nd = &f.nodes[nid]
-						if tot == 0 {
-							setCopy(addID)
-						} else {
-							cID := uint16(len(f.nodes))
-							f.nodes = append(f.nodes, irNode{
-								op: irConstI32, typ: mtI32, imm64: uint64(tot),
-								arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
-								block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
-							})
-							nd = &f.nodes[nid]
-							nd.arg0 = addID
-							nd.arg1 = cID
-							changed = true
 						}
 					}
 				}
