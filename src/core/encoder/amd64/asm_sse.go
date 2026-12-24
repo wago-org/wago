@@ -602,6 +602,7 @@ func (a *Asm) YPmulhrsw(d, x, y Reg) {
 }
 func (a *Asm) YPmaddwd(d, x, y Reg) { a.vex3RRRMapL(vexMap0F, 1, 0xF5, d, x, y, 1) }
 func (a *Asm) YPmuludq(d, x, y Reg) { a.vex3RRRMapL(vexMap0F, 1, 0xF4, d, x, y, 1) }
+func (a *Asm) YPmuldq(d, x, y Reg)  { a.vex3RRRMapL(vexMap0F38, 1, 0x28, d, x, y, 1) }
 func (a *Asm) YPminsb(d, x, y Reg) {
 	a.vex3RRRMapL(vexMap0F38, 1, 0x38, d, x, y, 1)
 }
