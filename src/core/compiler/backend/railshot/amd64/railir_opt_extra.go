@@ -2216,7 +2216,16 @@ func (f *irFunc) unrollCountedLoops() bool {
 		} else {
 			continue
 		}
-		if preID == railIRNoBlock || len(hdr.phis) == 0 || len(hdr.phis) > 8 {
+		if preID == railIRNoBlock || len(hdr.phis) == 0 {
+			continue
+		}
+		liveHdrPhis := 0
+		for _, pnid := range hdr.phis {
+			if !f.nodes[pnid].dead {
+				liveHdrPhis++
+			}
+		}
+		if liveHdrPhis == 0 || liveHdrPhis > 8 {
 			continue
 		}
 

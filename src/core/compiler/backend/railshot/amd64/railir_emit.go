@@ -1737,13 +1737,44 @@ func (e *irEmitter) emitNode(nid uint16) {
 		if (bNd.op == irConstI32 && !w) || (bNd.op == irConstI64 && w && int64(bNd.imm64) >= -0x8000_0000 && int64(bNd.imm64) <= 0x7FFF_FFFF) {
 			r0 := e.loadGP(nd.arg0, RAX)
 			c := int32(bNd.imm64)
-			if c == 3 {
+			switch c {
+			case 3:
 				a.LeaScaledW(d, r0, r0, 1, 0, w)
-			} else if c == 5 {
+			case 5:
 				a.LeaScaledW(d, r0, r0, 2, 0, w)
-			} else if c == 9 {
+			case 9:
 				a.LeaScaledW(d, r0, r0, 3, 0, w)
-			} else {
+			case 15:
+				a.LeaScaledW(d, r0, r0, 1, 0, w)
+				a.LeaScaledW(d, d, d, 2, 0, w)
+			case 25:
+				a.LeaScaledW(d, r0, r0, 2, 0, w)
+				a.LeaScaledW(d, d, d, 2, 0, w)
+			case 27:
+				a.LeaScaledW(d, r0, r0, 1, 0, w)
+				a.LeaScaledW(d, d, d, 3, 0, w)
+			case 45:
+				a.LeaScaledW(d, r0, r0, 2, 0, w)
+				a.LeaScaledW(d, d, d, 3, 0, w)
+			case 81:
+				a.LeaScaledW(d, r0, r0, 3, 0, w)
+				a.LeaScaledW(d, d, d, 3, 0, w)
+			default:
+				if c > 0 && (c&1) == 0 {
+					tz := bits.TrailingZeros32(uint32(c))
+					odd := uint32(c) >> tz
+					if odd == 3 || odd == 5 || odd == 9 {
+						sc := byte(1)
+						if odd == 5 {
+							sc = 2
+						} else if odd == 9 {
+							sc = 3
+						}
+						a.LeaScaledW(d, r0, r0, sc, 0, w)
+						a.ShiftImm(4, d, byte(tz), w)
+						break
+					}
+				}
 				a.ImulRRI(d, r0, c, w)
 			}
 			e.commitGP(nd, d)

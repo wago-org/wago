@@ -62,7 +62,16 @@ func (f *irFunc) matchSmallInnerLoop(hdrID uint16, maxPhis int, rpoIdx []int) (s
 	hdr := &f.blocks[hdrID]
 	if !hdr.isLoopHdr || hdr.term != irTermBranch || hdr.termCond == railIRNoVal ||
 		hdr.succ0 == railIRNoBlock || hdr.succ1 == railIRNoBlock || hdr.succ0 == hdr.succ1 ||
-		len(hdr.phis) == 0 || len(hdr.phis) > maxPhis {
+		len(hdr.phis) == 0 {
+		return lp, false
+	}
+	livePhis := 0
+	for _, pnid := range hdr.phis {
+		if !f.nodes[pnid].dead {
+			livePhis++
+		}
+	}
+	if livePhis == 0 || livePhis > maxPhis {
 		return lp, false
 	}
 	lp = smallInnerLoop{
