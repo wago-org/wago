@@ -274,6 +274,17 @@ func (e *irEmitter) loadImmGP(dst Reg, imm uint64, is64 bool) {
 	a.MovImm64(dst, imm)
 }
 
+func (e *irEmitter) emitFMov(dst, src Reg, f64 bool) {
+	if dst == src {
+		return
+	}
+	if e.f.cpuHas(shared.AMD64AVX) {
+		e.f.a.VMovaps(dst, src)
+	} else {
+		e.f.a.FMov(dst, src, f64)
+	}
+}
+
 func (e *irEmitter) recordFPConst(imm uint64, is64 bool, site int) {
 	if is64 {
 		var b [8]byte
@@ -591,7 +602,7 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 	}
 	switch {
 	case dst.kind == irLocReg && src.kind == irLocReg:
-		a.FMov(dst.reg, src.reg, true)
+		e.emitFMov(dst.reg, src.reg, true)
 	case dst.kind == irLocReg && src.kind == irLocSlot:
 		a.FLoadDisp(dst.reg, RSP, e.spillOff(src.slot), true)
 	case dst.kind == irLocReg && src.kind == irLocConst:
@@ -674,7 +685,7 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 				// (intArgRegs[0] == RAX) or live GP values are never clobbered.
 				e.f.a.Push(RAX)
 				e.f.a.MovXmmToGpr(RAX, m.dst.reg, true)
-				e.f.a.FMov(m.dst.reg, m.src.reg, true)
+				e.emitFMov(m.dst.reg, m.src.reg, true)
 				e.f.a.MovGprToXmm(m.src.reg, RAX, true)
 				e.f.a.Pop(RAX)
 			}
@@ -2312,13 +2323,57 @@ func (e *irEmitter) emitNode(nid uint16) {
 		r0 := e.loadFP(nd.arg0, 0)
 		r1 := e.loadFP(nd.arg1, 1)
 		d := e.destFP(nd, 0)
-		if d == r0 {
-			e.f.scalarFMinMaxInto(d, r1, f64, isMax)
-		} else if d == r1 {
-			e.f.scalarFMinMaxInto(d, r0, f64, isMax)
+		if e.f.cpuHas(shared.AMD64AVX) {
+			if d != r0 && d != r1 {
+				if isMax {
+					a.VFMax(d, r0, r1, f64)
+				} else {
+					a.VFMin(d, r0, r1, f64)
+				}
+				a.VUcomis(r0, r1, f64)
+				jdone := a.JccPlaceholder(condNE)
+				jnan := a.JccPlaceholder(condP)
+				if isMax {
+					a.VPand(d, r0, r1)
+				} else {
+					a.VPor(d, r0, r1)
+				}
+				jdone2 := a.JmpPlaceholder()
+				a.PatchRel32(jnan, a.Len())
+				a.VFAdd(d, r0, r1, f64)
+				a.PatchRel32(jdone, a.Len())
+				a.PatchRel32(jdone2, a.Len())
+			} else {
+				a.VUcomis(r0, r1, f64)
+				jslow := a.JccPlaceholder(condE)
+				if isMax {
+					a.VFMax(d, r0, r1, f64)
+				} else {
+					a.VFMin(d, r0, r1, f64)
+				}
+				jdone := a.JmpPlaceholder()
+				a.PatchRel32(jslow, a.Len())
+				jnan := a.JccPlaceholder(condP)
+				if isMax {
+					a.VPand(d, r0, r1)
+				} else {
+					a.VPor(d, r0, r1)
+				}
+				jdone2 := a.JmpPlaceholder()
+				a.PatchRel32(jnan, a.Len())
+				a.VFAdd(d, r0, r1, f64)
+				a.PatchRel32(jdone, a.Len())
+				a.PatchRel32(jdone2, a.Len())
+			}
 		} else {
-			a.FMov(d, r0, f64)
-			e.f.scalarFMinMaxInto(d, r1, f64, isMax)
+			if d == r0 {
+				e.f.scalarFMinMaxInto(d, r1, f64, isMax)
+			} else if d == r1 {
+				e.f.scalarFMinMaxInto(d, r0, f64, isMax)
+			} else {
+				a.FMov(d, r0, f64)
+				e.f.scalarFMinMaxInto(d, r1, f64, isMax)
+			}
 		}
 		e.commitFP(nd, d)
 
@@ -2559,14 +2614,14 @@ func (e *irEmitter) emitNode(nid uint16) {
 			d := e.destFP(nd, 0)
 			if d == rF {
 				skip := a.JccPlaceholder(invertCond(cc))
-				a.FMov(d, rT, nd.typ == mtF64)
+				e.emitFMov(d, rT, nd.typ == mtF64)
 				a.PatchRel32(skip, a.Len())
 			} else {
 				if d != rT {
-					a.FMov(d, rT, nd.typ == mtF64)
+					e.emitFMov(d, rT, nd.typ == mtF64)
 				}
 				skip := a.JccPlaceholder(cc)
-				a.FMov(d, rF, nd.typ == mtF64)
+				e.emitFMov(d, rF, nd.typ == mtF64)
 				a.PatchRel32(skip, a.Len())
 			}
 			e.commitFP(nd, d)
