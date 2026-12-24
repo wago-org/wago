@@ -276,26 +276,34 @@ func (f *fn) v6ArrayLenShortcut(argSlot int) int {
 	return done
 }
 
-// v6StructGetShortcut emits the v6 inline struct.get fast path for 4B/8B fields
-// (scalar or traced WasmRef), bypassing the legacy handle table completely.
+// v6StructGetShortcut emits the v6 inline struct.get fast path for 4B/8B/16B
+// fields (scalar, v128, or traced WasmRef), bypassing the legacy handle table.
 func (f *fn) v6StructGetShortcut(typeIndex, fieldIndex uint32, argSlot int) int {
 	off, sk, ok := f.v6StructFieldOffset(typeIndex, fieldIndex)
-	if !ok || off >= 16380 {
+	if !ok || off >= 16372 {
 		return -1
 	}
 	size := v6types.StorageSize(sk)
-	if size != 4 && size != 8 {
+	if size != 4 && size != 8 && size != 16 {
 		return -1
 	}
 	var fallback []int
 	f.emitV6DecodeHeapRef(argSlot, &fallback)
-	if size == 4 {
-		f.ld32(X16, X10, int32(off))
-	} else {
+	if size == 16 {
 		f.ld64(X16, X10, int32(off))
+		f.ld64(X17, X10, int32(off+8))
+		f.ld64(X11, linMemReg, -int32(offCustomCtx))
+		f.st64(X11, hcResults, X16)
+		f.st64(X11, hcResults+8, X17)
+	} else {
+		if size == 4 {
+			f.ld32(X16, X10, int32(off))
+		} else {
+			f.ld64(X16, X10, int32(off))
+		}
+		f.ld64(X11, linMemReg, -int32(offCustomCtx))
+		f.st64(X11, hcResults, X16)
 	}
-	f.ld64(X11, linMemReg, -int32(offCustomCtx))
-	f.st64(X11, hcResults, X16)
 	done := f.a.Branch()
 	for _, site := range fallback {
 		f.patchBranch19(site, f.a.Len())
@@ -305,17 +313,17 @@ func (f *fn) v6StructGetShortcut(typeIndex, fieldIndex uint32, argSlot int) int 
 }
 
 // v6StructSetShortcut emits the v6 inline struct.set fast path:
-//   - Numeric / untraced fields: zero barriers (direct store).
+//   - Numeric / v128 / untraced fields: zero barriers (direct store).
 //   - Traced WasmRef fields: checks MarkActive ([X20 + CtxOffMarkActive]); if
 //     active, falls back to SATB helper; otherwise stores and executes the
 //     branchless dual-bit card mark (0x03).
 func (f *fn) v6StructSetShortcut(typeIndex, fieldIndex uint32, argSlot int) int {
 	off, sk, ok := f.v6StructFieldOffset(typeIndex, fieldIndex)
-	if !ok || off >= 16380 {
+	if !ok || off >= 16372 {
 		return -1
 	}
 	size := v6types.StorageSize(sk)
-	if size != 4 && size != 8 {
+	if size != 4 && size != 8 && size != 16 {
 		return -1
 	}
 	var fallback []int
@@ -340,9 +348,14 @@ func (f *fn) v6StructSetShortcut(typeIndex, fieldIndex uint32, argSlot int) int 
 		if size == 4 {
 			f.ld32(X17, SP, f.spillOff(argSlot+1))
 			f.st32(X10, int32(off), X17)
-		} else {
+		} else if size == 8 {
 			f.ld64(X17, SP, f.spillOff(argSlot+1))
 			f.st64(X10, int32(off), X17)
+		} else {
+			f.ld64(X16, SP, f.spillOff(argSlot+1))
+			f.ld64(X17, SP, f.spillOff(argSlot+1)+8)
+			f.st64(X10, int32(off), X16)
+			f.st64(X10, int32(off+8), X17)
 		}
 	}
 	done := f.a.Branch()
@@ -1524,9 +1537,9 @@ func (f *fn) v6TryEmitRefCastDirect(heap int64, nullable, exactTarget bool) bool
 	}
 }
 
-// v6ArrayGetShortcut emits the v6 inline array.get fast path for 4B/8B elements
-// (scalar or traced WasmRef): 1-instruction cage decode, bounds check against
-// [addr + 4], and direct element load from [addr + 8 + idx*elemSize].
+// v6ArrayGetShortcut emits the v6 inline array.get fast path for 4B/8B/16B
+// elements (scalar, v128, or traced WasmRef): 1-instruction cage decode, bounds
+// check against [addr + 4], and direct element load from [addr + 8 + idx*elemSize].
 func (f *fn) v6ArrayGetShortcut(typeIndex uint32, argSlot int) int {
 	layout, ok := f.gcTypeLayout(typeIndex, wasm.CompArray)
 	if !ok {
@@ -1537,7 +1550,7 @@ func (f *fn) v6ArrayGetShortcut(typeIndex uint32, argSlot int) int {
 		return -1
 	}
 	size := v6types.StorageSize(sk)
-	if size != 4 && size != 8 {
+	if size != 4 && size != 8 && size != 16 {
 		return -1
 	}
 	var fallback []int
@@ -1551,16 +1564,26 @@ func (f *fn) v6ArrayGetShortcut(typeIndex uint32, argSlot int) int {
 	shift := uint8(2)
 	if size == 8 {
 		shift = 3
+	} else if size == 16 {
+		shift = 4
 	}
 	f.a.AddImm64(X10, X10, v6types.ArrayPayloadOffset)
 	f.a.AddShifted(X10, X10, X16, shift, false)
-	if size == 4 {
-		f.ld32(X16, X10, 0)
-	} else {
+	if size == 16 {
 		f.ld64(X16, X10, 0)
+		f.ld64(X17, X10, 8)
+		f.ld64(X11, linMemReg, -int32(offCustomCtx))
+		f.st64(X11, hcResults, X16)
+		f.st64(X11, hcResults+8, X17)
+	} else {
+		if size == 4 {
+			f.ld32(X16, X10, 0)
+		} else {
+			f.ld64(X16, X10, 0)
+		}
+		f.ld64(X11, linMemReg, -int32(offCustomCtx))
+		f.st64(X11, hcResults, X16)
 	}
-	f.ld64(X11, linMemReg, -int32(offCustomCtx))
-	f.st64(X11, hcResults, X16)
 	done := f.a.Branch()
 	for _, site := range fallback {
 		f.patchBranch19(site, f.a.Len())
@@ -1569,9 +1592,9 @@ func (f *fn) v6ArrayGetShortcut(typeIndex uint32, argSlot int) int {
 	return done
 }
 
-// v6ArraySetShortcut emits the v6 inline array.set fast path for 4B/8B elements:
-// scalar stores emit zero barriers; traced WasmRef stores check MarkActive and
-// execute the branchless dual-bit card mark (0x03).
+// v6ArraySetShortcut emits the v6 inline array.set fast path for 4B/8B/16B
+// elements: scalar/v128 stores emit zero barriers; traced WasmRef stores check
+// MarkActive and execute the branchless dual-bit card mark (0x03).
 func (f *fn) v6ArraySetShortcut(typeIndex uint32, argSlot int) int {
 	layout, ok := f.gcTypeLayout(typeIndex, wasm.CompArray)
 	if !ok {
@@ -1582,7 +1605,7 @@ func (f *fn) v6ArraySetShortcut(typeIndex uint32, argSlot int) int {
 		return -1
 	}
 	size := v6types.StorageSize(sk)
-	if size != 4 && size != 8 {
+	if size != 4 && size != 8 && size != 16 {
 		return -1
 	}
 	var fallback []int
@@ -1598,6 +1621,8 @@ func (f *fn) v6ArraySetShortcut(typeIndex uint32, argSlot int) int {
 	shift := uint8(2)
 	if size == 8 {
 		shift = 3
+	} else if size == 16 {
+		shift = 4
 	}
 	f.a.AddImm64(X10, X10, v6types.ArrayPayloadOffset)
 	f.a.AddShifted(X10, X10, X16, shift, false)
@@ -1608,9 +1633,14 @@ func (f *fn) v6ArraySetShortcut(typeIndex uint32, argSlot int) int {
 	} else if size == 4 {
 		f.ld32(X17, SP, f.spillOff(argSlot+2))
 		f.st32(X10, 0, X17)
-	} else {
+	} else if size == 8 {
 		f.ld64(X17, SP, f.spillOff(argSlot+2))
 		f.st64(X10, 0, X17)
+	} else {
+		f.ld64(X16, SP, f.spillOff(argSlot+2))
+		f.ld64(X17, SP, f.spillOff(argSlot+2)+8)
+		f.st64(X10, 0, X16)
+		f.st64(X10, 8, X17)
 	}
 	done := f.a.Branch()
 	for _, site := range fallback {
@@ -4519,7 +4549,7 @@ func (f *fn) v6ArrayAllocShortcut(helper, typeIndex uint32, argSlot int) int {
 		return -1
 	}
 	sk, ok := gcStorageToV6Storage(layout.ElemLayout.Storage)
-	if !ok || sk == v6types.StorageV128 {
+	if !ok {
 		return -1
 	}
 	elemSize := v6types.StorageSize(sk)
@@ -4533,6 +4563,8 @@ func (f *fn) v6ArrayAllocShortcut(helper, typeIndex uint32, argSlot int) int {
 		shift = 2
 	case 8:
 		shift = 3
+	case 16:
+		shift = 4
 	default:
 		return -1
 	}
@@ -4547,7 +4579,11 @@ func (f *fn) v6ArrayAllocShortcut(helper, typeIndex uint32, argSlot int) int {
 	// Load 32-bit length into X12 (zero-extended to 64-bit).
 	lenSlot := argSlot
 	if helper == gcArrayAllocUniform {
-		lenSlot = argSlot + 1
+		if elemSize == 16 {
+			lenSlot = argSlot + 2
+		} else {
+			lenSlot = argSlot + 1
+		}
 	}
 	f.ld32(X12, SP, f.spillOff(lenSlot))
 	f.a.MovImm64(X17, maxLen)
@@ -4618,9 +4654,12 @@ func (f *fn) v6ArrayAllocShortcut(helper, typeIndex uint32, argSlot int) int {
 		f.patchBranch19(f.a.Bcond(condB), loopHead)
 		f.patchBranch19(skipZero, f.a.Len())
 	} else {
-		// Uniform fill: store initVal (in X14) length (X12) times.
+		// Uniform fill: store initVal (in X14[, X16]) length (X12) times.
 		skipFill := f.a.Cbz64(X12)
-		if elemSize == 8 {
+		if elemSize == 16 {
+			f.ld64(X14, SP, f.spillOff(argSlot))
+			f.ld64(X16, SP, f.spillOff(argSlot)+8)
+		} else if elemSize == 8 {
 			f.ld64(X14, SP, f.spillOff(argSlot))
 		} else {
 			f.ld32(X14, SP, f.spillOff(argSlot))
@@ -4635,6 +4674,9 @@ func (f *fn) v6ArrayAllocShortcut(helper, typeIndex uint32, argSlot int) int {
 			f.st32(X11, 0, X14)
 		case 8:
 			f.st64(X11, 0, X14)
+		case 16:
+			f.st64(X11, 0, X14)
+			f.st64(X11, 8, X16)
 		}
 		f.a.AddImm64(X11, X11, elemSize)
 		f.a.SubImm64(X12, X12, 1)
@@ -4666,7 +4708,7 @@ func (f *fn) v6ArrayAllocDefaultPreFlushShortcut(typeIndex uint32, lenArg v6Stru
 		return -1
 	}
 	sk, ok := gcStorageToV6Storage(layout.ElemLayout.Storage)
-	if !ok || sk == v6types.StorageV128 {
+	if !ok {
 		return -1
 	}
 	elemSize := v6types.StorageSize(sk)
@@ -4680,6 +4722,8 @@ func (f *fn) v6ArrayAllocDefaultPreFlushShortcut(typeIndex uint32, lenArg v6Stru
 		shift = 2
 	case 8:
 		shift = 3
+	case 16:
+		shift = 4
 	default:
 		return -1
 	}
