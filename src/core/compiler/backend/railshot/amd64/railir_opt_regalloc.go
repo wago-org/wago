@@ -3446,6 +3446,27 @@ func (f *irFunc) foldSignedOverflowChecks() bool {
 	if n == 0 {
 		return false
 	}
+	hasCand := false
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.term != irTermBranch || b.termOvf || b.termCond == railIRNoVal || int(b.termCond) >= n || b.succ0 == b.succ1 {
+			continue
+		}
+		cID := b.termCond
+		if f.nodes[cID].op == irI32Eqz && f.nodes[cID].arg0 != railIRNoVal && int(f.nodes[cID].arg0) < n {
+			cID = f.nodes[cID].arg0
+		}
+		switch f.nodes[cID].op {
+		case irI32Xor, irI32Ne, irI32LtS, irI32GtS, irI64LtS, irI64GtS:
+			hasCand = true
+		}
+		if hasCand {
+			break
+		}
+	}
+	if !hasCand {
+		return false
+	}
 	tmpMark := f.tmpArena.Mark()
 	defer f.tmpArena.Rewind(tmpMark)
 	useCount := irArenaMake[uint16](f.tmpArena, n)

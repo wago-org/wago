@@ -1042,7 +1042,7 @@ func (f *irFunc) forwardDominatedLoads() {
 		if isCA && isCB {
 			return uint64(ca)+uint64(offA) == uint64(cb)+uint64(offB)
 		}
-		if !isCA && !isCB && ca == cb && offA == offB && sameExpr(ba, bb, 4) {
+		if !isCA && !isCB && ca == cb && offA == offB && sameExpr(ba, bb, 3) {
 			return true
 		}
 		return false
@@ -1064,7 +1064,7 @@ func (f *irFunc) forwardDominatedLoads() {
 			sB, eB := uint64(cb)+uint64(offB), uint64(cb)+uint64(offB)+uint64(szB)
 			return eA <= sB || eB <= sA
 		}
-		if !isCA && !isCB && offA == 0 && offB == 0 && sameExpr(ba, bb, 4) {
+		if !isCA && !isCB && offA == 0 && offB == 0 && sameExpr(ba, bb, 3) {
 			// Exact 32-bit modular disjointness: [base+ca, +szA) vs [base+cb, +szB) mod 2^32.
 			dAB := cb - ca // uint32 wrap distance from A to B
 			dBA := ca - cb // uint32 wrap distance from B to A
