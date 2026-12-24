@@ -1214,6 +1214,39 @@ func (op irOp) isOrderedFloatCompare() bool {
 	return false
 }
 
+func (e *irEmitter) emitTestAnd(andID uint16, w bool) {
+	a := e.f.a
+	an := &e.ir.nodes[andID]
+	a0, a1 := an.arg0, an.arg1
+	bNd := &e.ir.nodes[a1]
+	aNd := &e.ir.nodes[a0]
+	if (!w && aNd.op == irConstI32 && bNd.op != irConstI32) ||
+		(w && aNd.op == irConstI64 && bNd.op != irConstI64 && int64(int32(aNd.imm64)) == int64(aNd.imm64)) {
+		a0, a1 = a1, a0
+		bNd = aNd
+	}
+	r0 := e.loadGP(a0, RAX)
+	if !w && bNd.op == irConstI32 {
+		imm := uint32(bNd.imm64)
+		if imm <= 0xFF {
+			a.TestImm8(r0, byte(imm))
+		} else {
+			a.TestImm(r0, imm, false)
+		}
+	} else if w && bNd.op == irConstI64 && int64(int32(bNd.imm64)) == int64(bNd.imm64) {
+		imm := uint64(bNd.imm64)
+		if imm <= 0xFF {
+			a.TestImm8(r0, byte(imm))
+		} else {
+			a.TestImm(r0, uint32(imm), true)
+		}
+	} else {
+		r1 := e.loadGP(a1, RDX)
+		a.TestReg(r0, r1, w)
+	}
+	e.zfVal, e.zfSignValid = railIRNoVal, false
+}
+
 func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 	if e.cmpFlagVal == v {
 		return e.cmpFlagCC
@@ -1261,8 +1294,14 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		}
 		e.cmpFlagVal, e.cmpFlagCC = v, cc
 		return cc
+	case irI32And:
+		e.emitTestAnd(v, false)
+		e.cmpFlagVal, e.cmpFlagCC = v, condNE
+		return condNE
 	case irI32Eqz:
-		if e.zfVal != nd.arg0 || e.zfWidth {
+		if nd.arg0 != railIRNoVal && e.fused[nd.arg0] && e.ir.nodes[nd.arg0].op == irI32And {
+			e.emitTestAnd(nd.arg0, false)
+		} else if e.zfVal != nd.arg0 || e.zfWidth {
 			r := e.loadGP(nd.arg0, RAX)
 			a.TestSelf(r, false)
 			e.zfVal, e.zfWidth, e.zfSignValid = nd.arg0, false, true
@@ -1270,7 +1309,9 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		e.cmpFlagVal, e.cmpFlagCC = v, condE
 		return condE
 	case irI64Eqz:
-		if e.zfVal != nd.arg0 || !e.zfWidth {
+		if nd.arg0 != railIRNoVal && e.fused[nd.arg0] && e.ir.nodes[nd.arg0].op == irI64And {
+			e.emitTestAnd(nd.arg0, true)
+		} else if e.zfVal != nd.arg0 || !e.zfWidth {
 			r := e.loadGP(nd.arg0, RAX)
 			a.TestSelf(r, true)
 			e.zfVal, e.zfWidth, e.zfSignValid = nd.arg0, true, true
@@ -1281,6 +1322,36 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 	w := nd.op >= irI64Eq && nd.op <= irI64GeU
 	op := nd.op
 	arg0, arg1 := nd.arg0, nd.arg1
+	// Fuse (x & mask) == 0 / != 0 / == pow2 / != pow2 directly into TEST.
+	if (e.fused[arg0] && (e.ir.nodes[arg0].op == irI32And || e.ir.nodes[arg0].op == irI64And)) ||
+		(e.fused[arg1] && (e.ir.nodes[arg1].op == irI32And || e.ir.nodes[arg1].op == irI64And)) {
+		andID, constID := arg0, arg1
+		if e.fused[arg1] && (e.ir.nodes[arg1].op == irI32And || e.ir.nodes[arg1].op == irI64And) {
+			andID, constID = arg1, arg0
+		}
+		e.emitTestAnd(andID, w)
+		c := e.ir.nodes[constID].imm64
+		if !w {
+			c = uint64(uint32(c))
+		}
+		isEq := op == irI32Eq || op == irI64Eq
+		if c == 0 {
+			if isEq {
+				cc = condE
+			} else {
+				cc = condNE
+			}
+		} else {
+			// Single-bit mask: (x & pow2) == pow2 iff (x & pow2) != 0.
+			if isEq {
+				cc = condNE
+			} else {
+				cc = condE
+			}
+		}
+		e.cmpFlagVal, e.cmpFlagCC = v, cc
+		return cc
+	}
 	// Fuse memory load directly into CMP reg, [RBX + rAddr + disp].
 	if e.fused[arg1] || e.fused[arg0] {
 		if e.fused[arg0] {

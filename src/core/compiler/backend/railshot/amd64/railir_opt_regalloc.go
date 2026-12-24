@@ -3585,6 +3585,67 @@ func (f *irFunc) markPreRegAllocFusions() {
 		clear(f.raDefEpoch)
 	}
 	defEpoch := f.raDefEpoch
+	hasNonAndFusedInput := func(nd *irNode) bool {
+		if nd.arg0 != railIRNoVal && int(nd.arg0) < n && f.fused[nd.arg0] {
+			op0 := f.nodes[nd.arg0].op
+			if op0 != irI32And && op0 != irI64And {
+				return true
+			}
+		}
+		if nd.arg1 != railIRNoVal && int(nd.arg1) < n && f.fused[nd.arg1] {
+			op1 := f.nodes[nd.arg1].op
+			if op1 != irI32And && op1 != irI64And {
+				return true
+			}
+		}
+		return false
+	}
+	isTestAnd := func(v uint16, w bool, bid uint16, epoch uint16) bool {
+		if v == railIRNoVal || int(v) >= n || useCount[v] != 1 || f.fused[v] {
+			return false
+		}
+		an := &f.nodes[v]
+		if an.dead || an.block != bid || defEpoch[v] != epoch || hasFusedInput(an) {
+			return false
+		}
+		if w {
+			if an.op != irI64And {
+				return false
+			}
+		} else {
+			if an.op != irI32And {
+				return false
+			}
+		}
+		return an.arg0 != railIRNoVal && an.arg1 != railIRNoVal
+	}
+	andHasConst := func(v uint16, w bool, want uint64) bool {
+		an := &f.nodes[v]
+		wantOp := irConstI32
+		if w {
+			wantOp = irConstI64
+		}
+		if an.arg1 != railIRNoVal && f.nodes[an.arg1].op == wantOp {
+			c := f.nodes[an.arg1].imm64
+			if !w {
+				c = uint64(uint32(c))
+			}
+			if c == want {
+				return true
+			}
+		}
+		if an.arg0 != railIRNoVal && f.nodes[an.arg0].op == wantOp {
+			c := f.nodes[an.arg0].imm64
+			if !w {
+				c = uint64(uint32(c))
+			}
+			if c == want {
+				return true
+			}
+		}
+		return false
+	}
+
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		epoch := uint16(1)
@@ -3600,11 +3661,45 @@ func (f *irFunc) markPreRegAllocFusions() {
 			}
 			defEpoch[nid] = epoch
 			switch nd.op {
+			case irI32Eqz, irI64Eqz:
+				w := nd.op == irI64Eqz
+				if isTestAnd(nd.arg0, w, bid, epoch) {
+					f.fused[nd.arg0] = true
+				}
+			case irI32Eq, irI32Ne, irI64Eq, irI64Ne:
+				w := nd.op == irI64Eq || nd.op == irI64Ne
+				wantConstOp := irConstI32
+				if w {
+					wantConstOp = irConstI64
+				}
+				tryFuseAndCmp := func(cand, other uint16) bool {
+					if !isTestAnd(cand, w, bid, epoch) || other == railIRNoVal || int(other) >= n {
+						return false
+					}
+					on := &f.nodes[other]
+					if on.op != wantConstOp {
+						return false
+					}
+					c := on.imm64
+					if !w {
+						c = uint64(uint32(c))
+					}
+					if c == 0 || (c&(c-1) == 0 && andHasConst(cand, w, c)) {
+						f.fused[cand] = true
+						return true
+					}
+					return false
+				}
+				if !tryFuseAndCmp(nd.arg0, nd.arg1) {
+					tryFuseAndCmp(nd.arg1, nd.arg0)
+				}
 			case irSelect:
 				c := nd.arg2
 				if c != railIRNoVal && int(c) < n && !f.fused[c] && f.nodes[c].block == bid && defEpoch[c] == epoch {
 					cn := &f.nodes[c]
-					if cn.op.isCompare() && (!cn.op.isFloatCompare() || cn.op.isOrderedFloatCompare()) && !hasFusedInput(cn) {
+					canFuseC := (cn.op.isCompare() && (!cn.op.isFloatCompare() || cn.op.isOrderedFloatCompare()) && !hasNonAndFusedInput(cn)) ||
+						(cn.op == irI32And && !hasFusedInput(cn) && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal)
+					if canFuseC {
 						if useCount[c] == 1 {
 							f.fused[c] = true
 						} else if useCount[c] > 1 && nd.arg0 != c && nd.arg1 != c {
@@ -3652,8 +3747,11 @@ func (f *irFunc) markPreRegAllocFusions() {
 		if b.term == irTermBranch && b.termCond != railIRNoVal && int(b.termCond) < n && !f.fused[b.termCond] {
 			c := b.termCond
 			cn := &f.nodes[c]
-			if useCount[c] == 1 && cn.block == bid && defEpoch[c] == epoch && cn.op.isCompare() && (!cn.op.isFloatCompare() || cn.op.isOrderedFloatCompare()) && !hasFusedInput(cn) {
-				f.fused[c] = true
+			if useCount[c] == 1 && cn.block == bid && defEpoch[c] == epoch {
+				if (cn.op.isCompare() && (!cn.op.isFloatCompare() || cn.op.isOrderedFloatCompare()) && !hasNonAndFusedInput(cn)) ||
+					(cn.op == irI32And && !hasFusedInput(cn) && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal) {
+					f.fused[c] = true
+				}
 			}
 		}
 	}
