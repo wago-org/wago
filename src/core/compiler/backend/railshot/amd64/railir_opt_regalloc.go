@@ -5410,32 +5410,20 @@ func (f *irFunc) computeLoopLiveMasks() {
 		b := &f.blocks[bi]
 		b.loopLiveGP = 0
 		b.loopLiveFP = 0
-		if !b.isLoopHdr || len(b.preds) != 2 || b.term != irTermBranch {
+		if !b.isLoopHdr {
 			continue
 		}
-		// Cover 1-block self-loops AND 2-block top-tested / empty-latch loops.
-		bodyBlk := uint16(bi)
-		if (b.succ0 == uint16(bi)) == (b.succ1 == uint16(bi)) {
-			cand := railIRNoBlock
-			if b.succ0 != railIRNoBlock && b.succ0 != uint16(bi) {
-				b0 := &f.blocks[b.succ0]
-				if b0.term == irTermJump && b0.succ0 == uint16(bi) && len(b0.preds) == 1 && b0.preds[0] == uint16(bi) {
-					cand = b.succ0
-				}
+		// Cover 1-block self-loops, 2-block loops, and multi-block diamond loops
+		// (all of which can be vectorized by railir_simd_map / railir_simd_reduce_dag).
+		// Block positions are assigned in RPO order, so spanning [b.startPos, maxBackEndPos]
+		// covers every block inside the natural loop.
+		startPos := b.startPos
+		endPos := b.endPos
+		for _, p := range b.preds {
+			pb := &f.blocks[p]
+			if pb.startPos >= b.startPos && pb.endPos > endPos {
+				endPos = pb.endPos
 			}
-			if cand == railIRNoBlock && b.succ1 != railIRNoBlock && b.succ1 != uint16(bi) {
-				b1 := &f.blocks[b.succ1]
-				if b1.term == irTermJump && b1.succ0 == uint16(bi) && len(b1.preds) == 1 && b1.preds[0] == uint16(bi) {
-					cand = b.succ1
-				}
-			}
-			if cand == railIRNoBlock {
-				continue
-			}
-			bodyBlk = cand
-		}
-		if len(b.nodes) > 160 || len(f.blocks[bodyBlk].nodes) > 160 {
-			continue
 		}
 		if !maxIvComputed {
 			for idx := range f.intervals {
@@ -5469,17 +5457,6 @@ func (f *irFunc) computeLoopLiveMasks() {
 				}
 			}
 		}
-		startPos := b.startPos
-		endPos := b.endPos
-		if bodyBlk != uint16(bi) {
-			bb := &f.blocks[bodyBlk]
-			if bb.startPos < startPos {
-				startPos = bb.startPos
-			}
-			if bb.endPos > endPos {
-				endPos = bb.endPos
-			}
-		}
 		for idx := range f.intervals {
 			iv := &f.intervals[idx]
 			if iv.start <= endPos && iv.end >= startPos {
@@ -5491,7 +5468,7 @@ func (f *irFunc) computeLoopLiveMasks() {
 			if nd.dead || nd.op.isConst() {
 				continue
 			}
-			if nd.block == uint16(bi) || nd.block == bodyBlk || nd.pos == 0 || nd.op == irPhi || uint16(i) > maxIvVal {
+			if (nd.pos >= startPos && nd.pos <= endPos) || nd.pos == 0 || nd.op == irPhi || uint16(i) > maxIvVal {
 				markNode(uint16(i))
 			}
 		}

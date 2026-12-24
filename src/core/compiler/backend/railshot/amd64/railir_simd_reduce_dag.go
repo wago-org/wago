@@ -1385,30 +1385,32 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	}
 
 	// Assign GP pointer registers to distinct sources.
-	needRCX := false
+	var savedRegs [8]Reg
+	nSaved := 0
 	if nSrcs > 0 {
 		srcs[0].ptrReg = RDX
 	}
-	usedGP := uint32(hdr.loopLiveGP) | (1 << uint(idxReg))
+	loopUsedGP := uint32(1 << uint(idxReg))
 	if ptrBReg != regNone {
-		usedGP |= 1 << uint(ptrBReg)
+		loopUsedGP |= 1 << uint(ptrBReg)
 	}
 	if !limIsConst {
-		usedGP |= 1 << uint(limReg)
+		loopUsedGP |= 1 << uint(limReg)
 	}
 	for i := 0; i < plan.nAcc; i++ {
-		usedGP |= 1 << uint(accRegs[i])
+		loopUsedGP |= 1 << uint(accRegs[i])
 	}
 	for s := 0; s < nSrcs; s++ {
 		if srcs[s].baseReg != regNone {
-			usedGP |= 1 << uint(srcs[s].baseReg)
+			loopUsedGP |= 1 << uint(srcs[s].baseReg)
 		}
 	}
 	for i := 0; i < nNodes; i++ {
 		if nodes[i].kind == rDagInv && nodes[i].invReg != regNone {
-			usedGP |= 1 << uint(nodes[i].invReg)
+			loopUsedGP |= 1 << uint(nodes[i].invReg)
 		}
 	}
+	usedGP := uint32(hdr.loopLiveGP) | loopUsedGP
 
 	for s := 1; s < nSrcs; s++ {
 		// Try sharing a pointer register with an earlier source that has the same (usePtrB, baseNode, elemBytes).
@@ -1436,24 +1438,41 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		if shared >= 0 {
 			continue
 		}
-		if !needRCX && (usedGP&(1<<uint(RCX))) == 0 {
+		extra := Reg(regNone)
+		if (loopUsedGP&(1<<uint(RCX))) == 0 && (usedGP&(1<<uint(RCX))) == 0 && nSaved < len(savedRegs) {
+			extra = RCX
+			usedGP |= 1 << uint(RCX)
+			loopUsedGP |= 1 << uint(RCX)
+			savedRegs[nSaved] = RCX
+			nSaved++
 			srcs[s].ptrReg = RCX
-			needRCX = true
 			continue
 		}
-		extra := Reg(regNone)
 		for _, r := range [...]Reg{R8, R9, R10, R11, RDI, RSI} {
 			if !e.f.calleeSavedGPMask.has(r) && (usedGP&(1<<uint(r))) == 0 {
 				extra = r
 				usedGP |= 1 << uint(r)
+				loopUsedGP |= 1 << uint(r)
+				e.ir.simdClobGP = e.ir.simdClobGP.add(extra)
 				break
+			}
+		}
+		if extra == regNone && nSaved < len(savedRegs) {
+			for _, r := range [...]Reg{RCX, R8, R9, R10, R11, RDI, RSI, RBP, R12, R13, R15} {
+				if (loopUsedGP & (1 << uint(r))) == 0 {
+					extra = r
+					loopUsedGP |= 1 << uint(r)
+					usedGP |= 1 << uint(r)
+					savedRegs[nSaved] = r
+					nSaved++
+					break
+				}
 			}
 		}
 		if extra == regNone {
 			return -1
 		}
 		srcs[s].ptrReg = extra
-		e.ir.simdClobGP = e.ir.simdClobGP.add(extra)
 	}
 
 	// Mark all used YMM registers as clobbered by SIMD.
@@ -1478,8 +1497,8 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	}
 
 	a := e.f.a
-	if needRCX {
-		a.Push(RCX)
+	for i := 0; i < nSaved; i++ {
+		a.Push(savedRegs[i])
 	}
 	var bailPatches [28]int
 	nBail := 0
@@ -1659,10 +1678,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				if nd.invReg != regNone {
 					a.MovGprToXmm(vr, nd.invReg, false)
 				} else {
-					extraOff := int32(8)
-					if needRCX {
-						extraOff += 8
-					}
+					extraOff := int32(8 + 8*nSaved)
 					a.Load32(RAX, RSP, nd.invOff+extraOff)
 					a.MovGprToXmm(vr, RAX, false)
 				}
@@ -2025,8 +2041,8 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	for i := 0; i < nBail; i++ {
 		a.PatchRel32(bailPatches[i], bailOff)
 	}
-	if needRCX {
-		a.Pop(RCX)
+	for i := nSaved - 1; i >= 0; i-- {
+		a.Pop(savedRegs[i])
 	}
 	a.Align16()
 	e.raxVal = railIRNoVal

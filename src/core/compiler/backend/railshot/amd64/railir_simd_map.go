@@ -2897,27 +2897,29 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	// Assign GP pointer registers to srcs[0..nSrcs-1], sharing ptrReg via relDisp
 	// whenever ivIdx and baseNode match and memOff == 0.
 	srcs[0].ptrReg = RDX
-	needRCX := false
-	usedGP := uint32(hdr.loopLiveGP)
+	var savedRegs [8]Reg
+	nSaved := 0
+	var loopUsedGP uint32
 	for k := 0; k < plan.nIVs; k++ {
-		usedGP |= 1 << uint(ivRegs[k])
+		loopUsedGP |= 1 << uint(ivRegs[k])
 	}
 	if !limIsConst {
-		usedGP |= 1 << uint(limReg)
+		loopUsedGP |= 1 << uint(limReg)
 	}
 	if accReg != regNone {
-		usedGP |= 1 << uint(accReg)
+		loopUsedGP |= 1 << uint(accReg)
 	}
 	for s := 0; s < nSrcs; s++ {
 		if srcs[s].baseReg != regNone {
-			usedGP |= 1 << uint(srcs[s].baseReg)
+			loopUsedGP |= 1 << uint(srcs[s].baseReg)
 		}
 	}
 	for i := 0; i < nNodes; i++ {
 		if nodes[i].kind == mapInv && !plan.elemTyp.isFloat() && nodes[i].invReg != regNone {
-			usedGP |= 1 << uint(nodes[i].invReg)
+			loopUsedGP |= 1 << uint(nodes[i].invReg)
 		}
 	}
+	usedGP := uint32(hdr.loopLiveGP) | loopUsedGP
 	for s := 1; s < nSrcs; s++ {
 		shared := int8(-1)
 		for prev := 0; prev < s; prev++ {
@@ -2943,24 +2945,70 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		if shared >= 0 {
 			continue
 		}
-		if !needRCX && (usedGP&(1<<uint(RCX))) == 0 {
+		extra := Reg(regNone)
+		if (loopUsedGP&(1<<uint(RCX))) == 0 && (usedGP&(1<<uint(RCX))) == 0 && nSaved < len(savedRegs) {
+			extra = RCX
+			usedGP |= 1 << uint(RCX)
+			loopUsedGP |= 1 << uint(RCX)
+			savedRegs[nSaved] = RCX
+			nSaved++
 			srcs[s].ptrReg = RCX
-			needRCX = true
 			continue
 		}
-		extra := Reg(regNone)
 		for _, r := range [...]Reg{R8, R9, R10, R11, RDI, RSI} {
 			if !e.f.calleeSavedGPMask.has(r) && (usedGP&(1<<uint(r))) == 0 {
 				extra = r
 				usedGP |= 1 << uint(r)
+				loopUsedGP |= 1 << uint(r)
+				e.ir.simdClobGP = e.ir.simdClobGP.add(extra)
 				break
+			}
+		}
+		if extra == regNone && nSaved < len(savedRegs) {
+			// Borrow any GP register not used inside the SIMD loop itself,
+			// saving and restoring it around the vectorized loop + bail path.
+			for _, r := range [...]Reg{RCX, R8, R9, R10, R11, RDI, RSI, RBP, R12, R13, R15} {
+				if (loopUsedGP & (1 << uint(r))) == 0 {
+					extra = r
+					loopUsedGP |= 1 << uint(r)
+					usedGP |= 1 << uint(r)
+					savedRegs[nSaved] = r
+					nSaved++
+					break
+				}
 			}
 		}
 		if extra == regNone {
 			return -1
 		}
 		srcs[s].ptrReg = extra
-		e.ir.simdClobGP = e.ir.simdClobGP.add(extra)
+	}
+
+	// Reject true intra-vector RAW dependence (-32 < signedDiff < 0) on any
+	// shared pointer register BEFORE emitting any prologue/push instructions.
+	for si := 0; si < plan.nStores; si++ {
+		di := int(dstSrcIdx[si])
+		for s := 0; s < nSrcs; s++ {
+			if s == di {
+				continue
+			}
+			isStore := false
+			for sj := 0; sj < plan.nStores; sj++ {
+				if int(dstSrcIdx[sj]) == s {
+					isStore = true
+					break
+				}
+			}
+			if isStore {
+				continue
+			}
+			if srcs[s].ptrReg == srcs[di].ptrReg {
+				signedDiff := int64(srcs[s].relDisp) - int64(srcs[di].relDisp)
+				if signedDiff < 0 && signedDiff > -32 {
+					return -1
+				}
+			}
+		}
 	}
 
 	// Mark all used YMM registers as clobbered by SIMD.
@@ -2976,8 +3024,8 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	}
 
 	a := e.f.a
-	if needRCX {
-		a.Push(RCX)
+	for i := 0; i < nSaved; i++ {
+		a.Push(savedRegs[i])
 	}
 	var bailPatches [96]int
 	nBail := 0
@@ -3266,10 +3314,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			if nodes[i].invReg != regNone {
 				a.MovGprToXmm(vd, nodes[i].invReg, false)
 			} else {
-				extraOff := int32(8)
-				if needRCX {
-					extraOff += 8
-				}
+				extraOff := int32(8 + 8*nSaved)
 				a.Load32(RAX, RSP, nodes[i].invOff+extraOff)
 				a.MovGprToXmm(vd, RAX, false)
 			}
@@ -3378,10 +3423,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 					if nodes[i].invReg != regNone {
 						a.Store32(RSP, off, nodes[i].invReg)
 					} else {
-						extraOff := poolBytes + 8
-						if needRCX {
-							extraOff += 8
-						}
+						extraOff := poolBytes + int32(8+8*nSaved)
 						a.Load32(RAX, RSP, nodes[i].invOff+extraOff)
 						a.Store32(RSP, off, RAX)
 					}
@@ -3705,8 +3747,8 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	for i := 0; i < nBail; i++ {
 		a.PatchRel32(bailPatches[i], bailTarget)
 	}
-	if needRCX {
-		a.Pop(RCX)
+	for i := nSaved - 1; i >= 0; i-- {
+		a.Pop(savedRegs[i])
 	}
 	a.Align16()
 	scalarOff := a.Len()
