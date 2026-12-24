@@ -5865,6 +5865,9 @@ func (f *irFunc) computeLoopLiveMasks() {
 		startPos := b.startPos
 		endPos := b.endPos
 		for _, p := range b.preds {
+			if int(p) >= len(f.blocks) {
+				continue
+			}
 			pb := &f.blocks[p]
 			if pb.startPos >= b.startPos && pb.endPos > endPos {
 				endPos = pb.endPos
