@@ -62,6 +62,7 @@ const (
 	irI32Ctz
 	irI32Popcnt
 	irI32Bswap
+	irConstLUT32 // PC-relative constant i32 lookup table: arg0=idx, imm32=lutIdx (clamps >=count to count)
 	irI64Clz
 	irI64Ctz
 	irI64Popcnt
@@ -375,6 +376,11 @@ type irInterval struct {
 	hintReg   Reg
 }
 
+type irConstLUT struct {
+	start uint32 // start in fn.constLUTVals (length is count+1; entry count is default)
+	count uint32 // number of table entries (clamped at count)
+}
+
 type irFunc struct {
 	nodes         []irNode
 	blocks        []irBlock
@@ -382,6 +388,8 @@ type irFunc struct {
 	phiInputs     []irPhiInput
 	extraArgs     []uint16
 	tableTargets  []uint16
+	constLUTs     []irConstLUT
+	constLUTVals  []int32
 	rpo           []uint16 // blocks in RPO order
 	intervals     []irInterval
 	callSites     []irCallSitePos
@@ -547,6 +555,8 @@ func resetIRFunc(f *irFunc) *irFunc {
 		f.blocks[i].phis = f.blocks[i].phis[:0]
 	}
 	f.blocks = f.blocks[:0]
+	f.constLUTs = f.constLUTs[:0]
+	f.constLUTVals = f.constLUTVals[:0]
 	f.nParams = 0
 	f.nLocals = 0
 	f.resultType = mtNone
@@ -587,6 +597,8 @@ func releaseIRFunc(f *irFunc) {
 		*f.builder = irBuilder{}
 	}
 	f.blocks = f.blocks[:0]
+	f.constLUTs = f.constLUTs[:0]
+	f.constLUTVals = f.constLUTVals[:0]
 	if cap(f.blocks) > 1024 {
 		f.blocks = nil
 	}
@@ -629,7 +641,7 @@ func (f *irFunc) nodeArgs(nd *irNode) (args [3]uint16, n int, extra []uint16) {
 			return args, 3, nil
 		}
 		return args, 2, nil
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
 		irI64Clz, irI64Ctz, irI64Popcnt,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -681,7 +693,7 @@ func (f *irFunc) remapNodeArgs(nd *irNode, fn func(uint16) uint16) {
 		if nd.sub&irMemConstBaseFlag != 0 {
 			nd.arg2 = fn(nd.arg2)
 		}
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
 		irI64Clz, irI64Ctz, irI64Popcnt,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,

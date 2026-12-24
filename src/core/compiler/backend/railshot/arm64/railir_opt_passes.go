@@ -2557,7 +2557,7 @@ func (f *irFunc) scheduleTermCondEarly() {
 					markCone(nd.arg2)
 				}
 			case irCall, irCallIndirect, irStore, irMemCopy, irMemFill, irMemGrow, irGlobalGet, irGlobalSet, irMemSize, irHostConstBase, irConstV128, irConstI32, irConstI64, irConstF32, irConstF64, irReloadGap, irUnreachable, irNop:
-			case irCopy, irHostBase, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+			case irCopy, irHostBase, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
 				irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 				irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 				irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,

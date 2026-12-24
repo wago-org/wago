@@ -163,6 +163,11 @@ type irJumpTable struct {
 	tableOff   int
 }
 
+type irConstLUTPatch struct {
+	adrAt  int
+	lutIdx uint32
+}
+
 type irEmitter struct {
 	f                  *fn
 	ir                 *irFunc
@@ -188,6 +193,7 @@ type irEmitter struct {
 	x16DecodeVal       uint16 // ValueID whose Decode(val) is currently cached in X16 (railIRNoVal if none)
 	jumpTables         []irJumpTable
 	tablePatches       []irTablePatch
+	constLUTPatches    []irConstLUTPatch
 	gpMoves0           []irParMove
 	fpMoves0           []irParMove
 	gpMoves1           []irParMove
@@ -238,7 +244,7 @@ func irOpPreservesFlags(op irOp, guardMode bool) bool {
 		irConstI32, irConstI64, irConstF32, irConstF64,
 		irI32Add, irI32Sub, irI32Mul, irI32Umulh,
 		irI32And, irI32Or, irI32Xor, irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
-		irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+		irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
 		irI64Add, irI64Sub, irI64Mul,
 		irI64And, irI64Or, irI64Xor, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
 		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
@@ -2870,6 +2876,18 @@ func (e *irEmitter) emitNode(nid uint16) {
 		a.Addv8b(31, 31)
 		a.FmovToGpr(d, 31, false)
 		e.commitGP(nd, d)
+	case irConstLUT32:
+		e.clobberX16()
+		r0 := e.loadGP(nd.arg0, X1)
+		d := e.destGP(nd, X1)
+		lut := e.ir.constLUTs[nd.imm32]
+		a.CmpImm32(r0, lut.count)
+		a.MovImm32(X17, int32(lut.count))
+		a.Csel32(X17, r0, X17, a64.CondCC)
+		adrAt := a.Adr(X16)
+		e.constLUTPatches = append(e.constLUTPatches, irConstLUTPatch{adrAt: adrAt, lutIdx: nd.imm32})
+		a.LdrIdxUXTWScaled(d, X16, X17, 4, false, false)
+		e.commitGP(nd, d)
 	case irI64Popcnt:
 		r0 := e.loadGP(nd.arg0, X1)
 		d := e.destGP(nd, X1)
@@ -5261,7 +5279,7 @@ func (e *irEmitter) collectGCRootsAtPos(blk uint16, pos int32, regToOff *[32]int
 				if nodeUsesVal(nd.arg0, target) || nodeUsesVal(nd.arg1, target) || (nd.sub&irMemConstBaseFlag != 0 && nodeUsesVal(nd.arg2, target)) {
 					return true
 				}
-			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
 				irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 				irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 				irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -8962,6 +8980,27 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 			a.B = binary.LittleEndian.AppendUint32(a.B, 0)
 		}
 	}
+	if len(e.constLUTPatches) > 0 {
+		lutOffs := make([]int, len(e.ir.constLUTs))
+		for i := range lutOffs {
+			lutOffs[i] = -1
+		}
+		for _, p := range e.constLUTPatches {
+			off := lutOffs[p.lutIdx]
+			if off < 0 {
+				off = a.Len()
+				lutOffs[p.lutIdx] = off
+				lut := e.ir.constLUTs[p.lutIdx]
+				vals := e.ir.constLUTVals[lut.start : lut.start+lut.count+1]
+				for _, v := range vals {
+					a.B = binary.LittleEndian.AppendUint32(a.B, uint32(v))
+				}
+			}
+			if !a.PatchAdr(p.adrAt, off) {
+				return 0, errRailIRFallback
+			}
+		}
+	}
 
 	// 7. Patch all branches and br_table entries.
 	for _, bp := range e.branchPatches {
@@ -9300,6 +9339,12 @@ func tryCompileRailIR(
 		idomValid = false
 		ir.runDCE()
 	}
+	if ir.foldConstBrTableToLUT() {
+		switched = true
+		idomValid = false
+		ir.computeRPO()
+		ir.runDCE()
+	}
 	// Keep small call-free FP loop kernels (< 1024B, < 16 locals, < 8 blocks) on
 	// Level 1 where L1's FP NEON auto-vectorizers apply; keep tiny integer-only
 	// loops (< 256B, < 10 locals, < 4 blocks) on Level 1 for compile speed while
@@ -9353,6 +9398,9 @@ func tryCompileRailIR(
 	}
 	if ir.mergeSinglePredBlocks() {
 		idomValid = false
+	}
+	if ir.foldConstSelectChainToLUT() {
+		ir.runDCE()
 	}
 	if ir.threadConstBranchEdges(true) {
 		idomValid = false
