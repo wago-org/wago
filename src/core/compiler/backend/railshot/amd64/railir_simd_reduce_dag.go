@@ -1961,7 +1961,19 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		a.TestImm(RAX, uint32(plan.step-1), false)
 		addBail(a.JccPlaceholder(condNE))
 	}
-	if !plan.twoBlock && !plan.preIncCond {
+	exitBlk := uint16(railIRNoBlock)
+	canSkipTail := false
+	if !plan.twoBlock && !plan.preIncCond && (plan.step == 1 || plan.cmpOp == irI32Ne) {
+		okPhis := make([]uint16, 0, 2+plan.nAcc)
+		okPhis = append(okPhis, plan.idxPhiID, plan.ptrBPhiID)
+		for i := 0; i < plan.nAcc; i++ {
+			okPhis = append(okPhis, plan.accs[i].phiID)
+		}
+		if eb, okE := e.canSkipScalarTail(hdrID, plan.condBlk, plan.loopBlks[:plan.nLoopBlks], okPhis); okE {
+			exitBlk, canSkipTail = eb, true
+		}
+	}
+	if !plan.twoBlock && !plan.preIncCond && !canSkipTail {
 		a.AluRI(5, RAX, 1, false)
 		addBail(a.JccPlaceholder(condB))
 	}
@@ -2547,6 +2559,35 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		case rDagAccAnd:
 			a.AluRR(0x21, accRegs[i], RAX, false)
 		}
+	}
+	if canSkipTail {
+		for i := nSaved - 1; i >= 0; i-- {
+			a.Pop(savedRegs[i])
+		}
+		if limIsConst {
+			if limConst == 0 {
+				a.TestSelf(idxReg, false)
+			} else {
+				a.AluRI(7, idxReg, int32(limConst), false)
+			}
+		} else {
+			a.Cmp32(idxReg, limReg)
+		}
+		jExit := a.JccPlaceholder(condE)
+		e.branchPatches = append(e.branchPatches, irBranchPatch{at: jExit, target: exitBlk, stubIdx: -1})
+		jScalar := a.JmpPlaceholder()
+		bailOff := a.Len()
+		for i := 0; i < nBail; i++ {
+			a.PatchRel32(bailPatches[i], bailOff)
+		}
+		for i := nSaved - 1; i >= 0; i-- {
+			a.Pop(savedRegs[i])
+		}
+		a.PatchRel32(jScalar, a.Len())
+		a.Align16()
+		e.raxVal = railIRNoVal
+		e.rdxVal = railIRNoVal
+		return a.Len()
 	}
 	bailOff := a.Len()
 	for i := 0; i < nBail; i++ {
