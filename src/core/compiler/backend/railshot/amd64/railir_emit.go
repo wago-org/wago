@@ -24,6 +24,32 @@ import (
 	"github.com/wago-org/wago/src/core/runtime/abi"
 )
 
+func irLocalGlobalCellOffset(m *wasm.Module, idx uint32) (int32, bool) {
+	if m == nil {
+		return 0, false
+	}
+	nImp := uint32(m.ImportedGlobalCount())
+	if idx < nImp {
+		return 0, false
+	}
+	localIdx := int(idx - nImp)
+	if localIdx >= len(m.Globals) {
+		return 0, false
+	}
+	off := 8 * (int(nImp) + len(m.Globals))
+	for i := 0; i < localIdx; i++ {
+		if mtOf(wasm.GlobalValueType(m.Globals[i].Type)) == mtV128 {
+			off += 16
+		} else {
+			off += 8
+		}
+	}
+	if off > 0x7FFF_FFE0 {
+		return 0, false
+	}
+	return int32(off), true
+}
+
 func irMemSizeBytes(sub uint8) int {
 	switch sub {
 	case irMemI8S, irMemI8U:
@@ -2154,18 +2180,24 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
+		e.raxVal = railIRNoVal
 		a.Load64(RAX, RBX, -int32(offGlobalsPtr))
-		a.Load64(RAX, RAX, int32(nd.imm32)*8)
+		disp := int32(0)
+		if directOff, ok := irLocalGlobalCellOffset(e.f.m, nd.imm32); ok {
+			disp = directOff
+		} else {
+			a.Load64(RAX, RAX, int32(nd.imm32)*8)
+		}
 		if nd.typ.isFloat() {
 			d := e.destFP(nd, 0)
-			a.FLoadDisp(d, RAX, 0, nd.typ == mtF64)
+			a.FLoadDisp(d, RAX, disp, nd.typ == mtF64)
 			e.commitFP(nd, d)
 		} else {
 			d := e.destGP(nd, RAX)
 			if nd.typ == mtI64 {
-				a.Load64(d, RAX, 0)
+				a.Load64(d, RAX, disp)
 			} else {
-				a.Load32(d, RAX, 0)
+				a.Load32(d, RAX, disp)
 			}
 			e.commitGP(nd, d)
 		}
@@ -2184,17 +2216,24 @@ func (e *irEmitter) emitNode(nid uint16) {
 		}
 		e.rdxVal = railIRNoVal
 		a.Load64(RDX, RBX, -int32(offGlobalsPtr))
-		a.Load64(RDX, RDX, int32(nd.imm32)*8)
+		disp := int32(0)
+		if directOff, ok := irLocalGlobalCellOffset(e.f.m, nd.imm32); ok {
+			disp = directOff
+		} else {
+			a.Load64(RDX, RDX, int32(nd.imm32)*8)
+		}
 		vNd := &e.ir.nodes[nd.arg0]
 		if vNd.typ.isFloat() {
 			r := e.loadFP(nd.arg0, 0)
-			a.FStoreDisp(RDX, 0, r, vNd.typ == mtF64)
+			a.FStoreDisp(RDX, disp, r, vNd.typ == mtF64)
+		} else if vNd.op == irConstI32 {
+			a.StoreImm32Mem(RDX, disp, int32(vNd.imm64))
 		} else {
 			r := e.loadGP(nd.arg0, RAX)
 			if vNd.typ == mtI64 {
-				a.Store64(RDX, 0, r)
+				a.Store64(RDX, disp, r)
 			} else {
-				a.Store32(RDX, 0, r)
+				a.Store32(RDX, disp, r)
 			}
 		}
 
@@ -2994,12 +3033,15 @@ func (e *irEmitter) emitStore(nd *irNode) {
 		return
 	}
 	base, idx, disp, hasIdx := e.emitNodeMemAddr(nd, size)
+	vNd := &e.ir.nodes[nd.arg1]
 	if hasIdx {
-		vNd := &e.ir.nodes[nd.arg1]
 		if (vNd.op == irConstI32 && size <= 4) || (vNd.op == irConstI64 && (size < 8 || (int64(vNd.imm64) >= -0x8000_0000 && int64(vNd.imm64) <= 0x7FFF_FFFF))) {
 			a.StoreImmIdxScaled(base, idx, scale, disp, int32(vNd.imm64), size)
 			return
 		}
+	} else if size == 4 && vNd.op == irConstI32 {
+		a.StoreImm32Mem(base, disp, int32(vNd.imm64))
+		return
 	}
 	// Preserve idx in RAX if emitMemAddr returned RAX; use RDX as spill scratch
 	// so RCX remains untouched when dynamically allocated.
