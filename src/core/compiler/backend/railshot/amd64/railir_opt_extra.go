@@ -561,12 +561,39 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 							return railIRNoVal, railIRNoVal, false
 						}
 						pureCost++
-						if pureCost > 2 {
+						if pureCost > 4 {
 							return railIRNoVal, railIRNoVal, false
 						}
 					}
 					if stID == railIRNoVal {
 						return railIRNoVal, railIRNoVal, false
+					}
+					var sameAddrExpr func(a, b uint16, depth int) bool
+					sameAddrExpr = func(a, b uint16, depth int) bool {
+						if a == b {
+							return true
+						}
+						if depth <= 0 || a == railIRNoVal || b == railIRNoVal || int(a) >= len(f.nodes) || int(b) >= len(f.nodes) {
+							return false
+						}
+						na, nb := &f.nodes[a], &f.nodes[b]
+						if na.dead || nb.dead || na.op != nb.op {
+							return false
+						}
+						switch na.op {
+						case irConstI32:
+							return uint32(na.imm64) == uint32(nb.imm64)
+						case irConstI64:
+							return na.imm64 == nb.imm64
+						case irCopy:
+							return sameAddrExpr(na.arg0, nb.arg0, depth-1)
+						case irI32Add, irI32Mul, irI32And, irI32Or, irI32Xor:
+							return (sameAddrExpr(na.arg0, nb.arg0, depth-1) && sameAddrExpr(na.arg1, nb.arg1, depth-1)) ||
+								(sameAddrExpr(na.arg0, nb.arg1, depth-1) && sameAddrExpr(na.arg1, nb.arg0, depth-1))
+						case irI32Sub, irI32Shl, irI32ShrU, irI32ShrS:
+							return sameAddrExpr(na.arg0, nb.arg0, depth-1) && sameAddrExpr(na.arg1, nb.arg1, depth-1)
+						}
+						return false
 					}
 					st := &f.nodes[stID]
 					wantTyp := f.nodes[st.arg1].typ
@@ -582,15 +609,17 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 							continue
 						}
 						if hnd.op == irLoad {
-							if hnd.arg0 == st.arg0 && hnd.imm32 == st.imm32 && hnd.sub == st.sub && hnd.typ == wantTyp {
+							if hnd.imm32 == st.imm32 && hnd.sub == st.sub && hnd.typ == wantTyp && sameAddrExpr(hnd.arg0, st.arg0, 3) {
+								st.arg0 = hnd.arg0
 								return stID, hnid, true
 							}
 							seenLoad = true
 							continue
 						}
 						if hnd.op == irStore {
-							if !seenLoad && hnd.arg0 == st.arg0 && hnd.imm32 == st.imm32 && hnd.sub == st.sub &&
-								hnd.arg1 != railIRNoVal && f.nodes[hnd.arg1].typ == wantTyp {
+							if !seenLoad && hnd.imm32 == st.imm32 && hnd.sub == st.sub &&
+								hnd.arg1 != railIRNoVal && f.nodes[hnd.arg1].typ == wantTyp && sameAddrExpr(hnd.arg0, st.arg0, 3) {
+								st.arg0 = hnd.arg0
 								return stID, hnid, true
 							}
 							break
