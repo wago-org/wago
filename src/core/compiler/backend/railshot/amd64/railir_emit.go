@@ -2305,10 +2305,12 @@ func (e *irEmitter) emitNode(nid uint16) {
 		a.MovXmmToGpr(RAX, r0, f64)
 		a.MovXmmToGpr(RDX, r1, f64)
 		if f64 {
+			a.Push(RCX)
 			a.MovImm64(RCX, 0x7FFF_FFFF_FFFF_FFFF)
 			a.AluRR(0x21, RAX, RCX, true)
 			a.MovImm64(RCX, 0x8000_0000_0000_0000)
 			a.AluRR(0x21, RDX, RCX, true)
+			a.Pop(RCX)
 			a.AluRR(0x09, RAX, RDX, true)
 		} else {
 			a.AluRI(4, RAX, 0x7FFF_FFFF, false)
@@ -2950,7 +2952,7 @@ func (e *irEmitter) emitTrunc(nd *irNode) {
 		nd.op == irI64TruncF32S || nd.op == irI64TruncF64S
 
 	x := e.loadFP(nd.arg0, 0)
-	d := e.destGP(nd, RCX)
+	d := e.destGP(nd, RAX)
 	minBits, maxBits := truncLimitBits(signed, f64src, dstWide)
 	e.loadImmFP(1, minBits, f64src)
 	a.Ucomis(x, 1, f64src)
@@ -2993,8 +2995,12 @@ func (e *irEmitter) emitTruncSat(nd *irNode) {
 		nd.op == irI64TruncSatF32S || nd.op == irI64TruncSatF64S
 
 	x := e.loadFP(nd.arg0, 0)
-	// Use RCX if spilled so loadImmFP (which uses RAX) never clobbers d.
-	d := e.destGP(nd, RCX)
+	// Use RDX (or RAX for u64 where loadImmFP finishes before writing d) if spilled so RCX stays free.
+	scratchDst := RDX
+	if !signed && dstWide {
+		scratchDst = RAX
+	}
+	d := e.destGP(nd, scratchDst)
 	if signed {
 		n := 32
 		if dstWide {
@@ -3270,12 +3276,16 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 			a.ShiftImm(7, RAX, sh, true) // RAX = q
 			d := e.destGP(nd, RAX)
 			if wantRem {
-				a.MovReg64(RCX, RAX)
-				a.ShiftImm(4, RCX, sh, true) // RCX = q << sh
-				if d != r0 {
-					a.MovReg64(d, r0)
+				a.ShiftImm(4, RAX, sh, true) // RAX = q << sh
+				if d == RAX {
+					a.Neg(RAX, true)
+					a.AluRR(0x01, RAX, r0, true)
+				} else {
+					if d != r0 {
+						a.MovReg64(d, r0)
+					}
+					a.AluRR(0x29, d, RAX, true) // d = r0 - (q << sh)
 				}
-				a.AluRR(0x29, d, RCX, true) // d = r0 - (q << sh)
 			} else if d != RAX {
 				a.MovReg64(d, RAX)
 			}
@@ -3289,8 +3299,8 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 			if r0 != RAX {
 				a.MovReg64(RAX, r0)
 			}
-			a.MovImm64(RCX, magic)
-			a.Mul(RCX, true) // RDX = umulh(dividend, magic)
+			a.MovImm64(RDX, magic)
+			a.Mul(RDX, true) // RDX = umulh(dividend, magic) (no RCX!)
 			e.raxVal = railIRNoVal
 			e.rdxVal = railIRNoVal
 			if add {
@@ -3308,8 +3318,12 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 			}
 			d := e.destGP(nd, RAX)
 			if wantRem {
-				a.MovImm64(RCX, bNd.imm64)
-				a.IMul(RCX, RDX, true)
+				if bNd.imm64 <= 0x7FFF_FFFF {
+					a.ImulRRI(RDX, RDX, int32(bNd.imm64), true)
+				} else {
+					a.MovImm64(RAX, bNd.imm64)
+					a.IMul(RDX, RAX, true)
+				}
 				if r0 == RAX {
 					e.raxVal = railIRNoVal
 					e.rdxVal = railIRNoVal
@@ -3318,7 +3332,7 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 				if d != r0 {
 					a.MovReg64(d, r0)
 				}
-				a.AluRR(0x29, d, RCX, true)
+				a.AluRR(0x29, d, RDX, true)
 			} else if d != RDX {
 				a.MovReg64(d, RDX)
 			}
@@ -4835,7 +4849,7 @@ func tryCompileRailIR(
 					if nd.arg1 == railIRNoVal || ir.nodes[nd.arg1].op != irConstI32 || uint32(ir.nodes[nd.arg1].imm64) < 2 {
 						needsRCX = true
 					}
-				case irI64DivS:
+				case irI64DivS, irI64RemS:
 					if nd.arg1 == railIRNoVal || ir.nodes[nd.arg1].op != irConstI64 {
 						needsRCX = true
 					} else {
@@ -4844,12 +4858,11 @@ func tryCompileRailIR(
 							needsRCX = true
 						}
 					}
-				case irI64DivU, irI64RemS, irI64RemU,
-					irMemCopy, irMemFill, irMemGrow, irCallIndirect, irF64Copysign,
-					irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
-					irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
-					irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
-					irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U:
+				case irI64DivU, irI64RemU:
+					if nd.arg1 == railIRNoVal || ir.nodes[nd.arg1].op != irConstI64 || ir.nodes[nd.arg1].imm64 < 2 {
+						needsRCX = true
+					}
+				case irMemCopy, irMemFill, irMemGrow, irCallIndirect:
 					needsRCX = true
 				}
 				if needsRCX {
