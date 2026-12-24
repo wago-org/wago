@@ -334,10 +334,15 @@ type irEdgeMove struct {
 	srcVal uint16 // source ValueID
 }
 
+const (
+	irAluNeedOF uint8 = 1 // irI32Add/irI64Add/irI32Sub/irI64Sub: must set OF (no LEA) for irBlock.termOvf
+)
+
 type irBlock struct {
 	id            uint16
 	loopDepth     uint8
 	isLoopHdr     bool
+	termOvf       bool   // irTermBranch tests OF (condO) produced by termCond (irI32Add/Sub/irI64Add/Sub)
 	loopEndBlk    uint16 // for loop headers: last block in loop body (inclusive)
 	idom          uint16
 	preds         []uint16

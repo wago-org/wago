@@ -945,6 +945,8 @@ func (a *Asm) BtImm(r Reg, bit uint8, w bool) {
 type Cond byte
 
 const (
+	CondO  Cond = 0x0 // overflow (OF=1)
+	CondNO Cond = 0x1 // not overflow (OF=0)
 	CondE  Cond = 0x4 // ==
 	CondNE Cond = 0x5
 	CondB  Cond = 0x2 // unsigned <

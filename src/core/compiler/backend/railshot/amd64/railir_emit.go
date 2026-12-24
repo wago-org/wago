@@ -931,7 +931,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 				if pn.op.isCompare() && (!pn.op.isFloatCompare() || pn.op.isOrderedFloatCompare()) {
 					e.fused[prevEmit] = true
 				}
-			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.op == irI32Add && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
+			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.op == irI32Add && nd.sub&irAluNeedOF == 0 && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
 				pn := &e.ir.nodes[prevEmit]
 				if pn.op == irSelect && pn.typ == mtI32 && pn.arg0 != railIRNoVal && pn.arg1 != railIRNoVal &&
 					e.ir.nodes[pn.arg0].op == irConstI32 && e.ir.nodes[pn.arg1].op == irConstI32 {
@@ -948,7 +948,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 						}
 					}
 				}
-			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.op == irI64Add && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
+			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.op == irI64Add && nd.sub&irAluNeedOF == 0 && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
 				pn := &e.ir.nodes[prevEmit]
 				if pn.op == irI64Shl && pn.arg1 != railIRNoVal {
 					if cn := &e.ir.nodes[pn.arg1]; cn.op.isConst() {
@@ -1518,7 +1518,8 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 	case irI32Add, irI64Add:
 		w := nd.op == irI64Add
-		if !e.fused[nd.arg1] && !e.fused[nd.arg0] && e.tryEmitSpillRMW(nd, 0, 0x01, true, w) {
+		needOF := nd.sub&irAluNeedOF != 0
+		if !needOF && !e.fused[nd.arg1] && !e.fused[nd.arg0] && e.tryEmitSpillRMW(nd, 0, 0x01, true, w) {
 			return
 		}
 		d := e.destGP(nd, RAX)
@@ -1628,12 +1629,30 @@ func (e *irEmitter) emitNode(nid uint16) {
 					a.AluRI(0, d, imm, w)
 				}
 			} else if imm != 0 {
-				a.LeaDispW(d, r0, imm, w)
+				if needOF {
+					if w {
+						a.MovReg64(d, r0)
+					} else {
+						a.MovRegReg32(d, r0)
+					}
+					if imm == 1 {
+						a.Inc(d, w)
+					} else if imm == -1 {
+						a.Dec(d, w)
+					} else {
+						a.AluRI(0, d, imm, w)
+					}
+				} else {
+					a.LeaDispW(d, r0, imm, w)
+				}
 			} else {
 				if w {
 					a.MovReg64(d, r0)
 				} else {
 					a.MovRegReg32(d, r0)
+				}
+				if needOF {
+					a.AluRI(0, d, 0, w)
 				}
 			}
 			e.commitGP(nd, d)
@@ -1676,7 +1695,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 		}
 		r0 := e.loadGP(a0, RAX)
 		r1 := e.loadGP(a1, RDX)
-		if d != r0 && d != r1 && e.ir.nodes[a0].physReg != regNone && e.ir.nodes[a1].physReg != regNone {
+		if !needOF && d != r0 && d != r1 && e.ir.nodes[a0].physReg != regNone && e.ir.nodes[a1].physReg != regNone {
 			a.LeaScaledW(d, r0, r1, 0, 0, w)
 		} else if d == r0 {
 			a.AluRR(0x01, d, r1, w)
@@ -1694,7 +1713,8 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 	case irI32Sub, irI64Sub:
 		w := nd.op == irI64Sub
-		if !e.fused[nd.arg1] && e.tryEmitSpillRMW(nd, 5, 0x29, false, w) {
+		needOF := nd.sub&irAluNeedOF != 0
+		if !needOF && !e.fused[nd.arg1] && e.tryEmitSpillRMW(nd, 5, 0x29, false, w) {
 			return
 		}
 		d := e.destGP(nd, RAX)
@@ -1752,12 +1772,29 @@ func (e *irEmitter) emitNode(nid uint16) {
 					e.zfVal, e.zfWidth = nid, w
 				}
 			} else if imm != 0 {
-				a.LeaDispW(d, r0, -imm, w)
+				if needOF {
+					if w {
+						a.MovReg64(d, r0)
+					} else {
+						a.MovRegReg32(d, r0)
+					}
+					if imm == 1 {
+						a.Dec(d, w)
+					} else {
+						a.AluRI(5, d, imm, w)
+					}
+					e.zfVal, e.zfWidth = nid, w
+				} else {
+					a.LeaDispW(d, r0, -imm, w)
+				}
 			} else {
 				if w {
 					a.MovReg64(d, r0)
 				} else {
 					a.MovRegReg32(d, r0)
+				}
+				if needOF {
+					a.AluRI(5, d, 0, w)
 				}
 			}
 			e.commitGP(nd, d)
@@ -4363,7 +4400,9 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 
 	case irTermBranch:
 		var trueCC Cond
-		if e.fused[b.termCond] {
+		if b.termOvf {
+			trueCC = condO
+		} else if e.fused[b.termCond] {
 			trueCC = e.emitIntCompareToFlags(b.termCond)
 		} else if e.cmpFlagVal == b.termCond {
 			trueCC = e.cmpFlagCC
@@ -5248,6 +5287,9 @@ func tryCompileRailIR(
 		ir.runDCE()
 	}
 	ir.markNonTrappingDivs()
+	if ir.foldSignedOverflowChecks() {
+		ir.runDCE()
+	}
 
 	memSizeReserved := !guardMode && len(m.Memories) > 0
 	guardVecCalleeSaveR15 := false
