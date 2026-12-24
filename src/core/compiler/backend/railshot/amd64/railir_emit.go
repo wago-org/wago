@@ -865,20 +865,45 @@ func (e *irEmitter) computeUsesAndFusions() {
 				if pn.op.isCompare() && (!pn.op.isFloatCompare() || pn.op.isOrderedFloatCompare()) {
 					e.fused[prevEmit] = true
 				}
-			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && (nd.op == irI32Add || nd.op == irI64Add) && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
+			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.op == irI32Add && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
 				pn := &e.ir.nodes[prevEmit]
-				wantShl := irI32Shl
-				mask := uint64(31)
-				if nd.op == irI64Add {
-					wantShl = irI64Shl
-					mask = 63
-				}
-				if pn.op == wantShl && pn.arg1 != railIRNoVal {
+				if pn.op == irSelect && pn.typ == mtI32 && pn.arg0 != railIRNoVal && pn.arg1 != railIRNoVal &&
+					e.ir.nodes[pn.arg0].op == irConstI32 && e.ir.nodes[pn.arg1].op == irConstI32 {
+					cT := int32(e.ir.nodes[pn.arg0].imm64)
+					cF := int32(e.ir.nodes[pn.arg1].imm64)
+					if (cT == 0) != (cF == 0) {
+						e.fused[prevEmit] = true
+					}
+				} else if pn.op == irI32Shl && pn.arg1 != railIRNoVal {
 					if cn := &e.ir.nodes[pn.arg1]; cn.op.isConst() {
-						amt := cn.imm64 & mask
+						amt := cn.imm64 & 31
 						if amt >= 1 && amt <= 3 {
 							e.fused[prevEmit] = true
 						}
+					}
+				}
+			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.op == irI64Add && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
+				pn := &e.ir.nodes[prevEmit]
+				if pn.op == irI64Shl && pn.arg1 != railIRNoVal {
+					if cn := &e.ir.nodes[pn.arg1]; cn.op.isConst() {
+						amt := cn.imm64 & 63
+						if amt >= 1 && amt <= 3 {
+							e.fused[prevEmit] = true
+						}
+					}
+				}
+			}
+			// If irSelect consumes a fused integer compare, try fusing a single-use load into that compare!
+			if e.f.guardMode && nd.op == irSelect && nd.arg2 != railIRNoVal && int(nd.arg2) < n && e.fused[nd.arg2] {
+				cnd := &e.ir.nodes[nd.arg2]
+				if ((cnd.op >= irI32Eq && cnd.op <= irI32GeU) || (cnd.op >= irI64Eq && cnd.op <= irI64GeU)) &&
+					cnd.arg0 != cnd.arg1 && !e.fused[cnd.arg0] && !e.fused[cnd.arg1] {
+					wantSub := irMemI32
+					if cnd.op >= irI64Eq {
+						wantSub = irMemI64
+					}
+					if !tryFuseLoad(b, bid, ni, cnd.arg1, wantSub) {
+						tryFuseLoad(b, bid, ni, cnd.arg0, wantSub)
 					}
 				}
 			}
@@ -1016,6 +1041,19 @@ func (e *irEmitter) computeUsesAndFusions() {
 				}
 			}
 			prevEmit = nid
+		}
+		if b.term == irTermBranch && b.termCond != railIRNoVal && e.fused[b.termCond] && e.f.guardMode {
+			cnd := &e.ir.nodes[b.termCond]
+			if ((cnd.op >= irI32Eq && cnd.op <= irI32GeU) || (cnd.op >= irI64Eq && cnd.op <= irI64GeU)) &&
+				cnd.arg0 != cnd.arg1 && !e.fused[cnd.arg0] && !e.fused[cnd.arg1] {
+				wantSub := irMemI32
+				if cnd.op >= irI64Eq {
+					wantSub = irMemI64
+				}
+				if !tryFuseLoad(b, bid, len(b.nodes), cnd.arg1, wantSub) {
+					tryFuseLoad(b, bid, len(b.nodes), cnd.arg0, wantSub)
+				}
+			}
 		}
 		if b.term == irTermBranch && b.termCond != railIRNoVal && !e.fused[b.termCond] {
 			cnd := &e.ir.nodes[b.termCond]
@@ -1336,6 +1374,46 @@ func (e *irEmitter) emitNode(nid uint16) {
 				fV, otherV = nd.arg0, nd.arg1
 			}
 			fNd := &e.ir.nodes[fV]
+			if fNd.op == irSelect {
+				var cc Cond
+				if e.fused[fNd.arg2] {
+					cc = e.emitIntCompareToFlags(fNd.arg2)
+				} else if e.cmpFlagVal == fNd.arg2 {
+					cc = e.cmpFlagCC
+				} else {
+					if e.zfVal != fNd.arg2 || e.zfWidth {
+						rc := e.loadGP(fNd.arg2, RAX)
+						a.TestSelf(rc, false)
+						e.zfVal, e.zfWidth, e.zfSignValid = fNd.arg2, false, true
+					}
+					cc = condNE
+					e.cmpFlagVal, e.cmpFlagCC = fNd.arg2, cc
+				}
+				imm := int32(e.ir.nodes[fNd.arg0].imm64)
+				if imm == 0 {
+					imm = int32(e.ir.nodes[fNd.arg1].imm64)
+					cc = invertCond(cc)
+				}
+				rx := e.loadGPNoFlags(otherV, RAX)
+				if d == rx {
+					tmp := RAX
+					if rx == RAX {
+						tmp = RDX
+					}
+					if tmp == RAX {
+						e.raxVal = railIRNoVal
+					} else {
+						e.rdxVal = railIRNoVal
+					}
+					a.LeaDispW(tmp, rx, imm, false)
+					a.Cmovcc(cc, d, tmp, false)
+				} else {
+					a.LeaDispW(d, rx, imm, false)
+					a.Cmovcc(invertCond(cc), d, rx, false)
+				}
+				e.commitGP(nd, d)
+				return
+			}
 			if fNd.op == irLoad {
 				rOther := e.loadGP(otherV, RAX)
 				rAddr := e.loadGP(fNd.arg0, RDX)
@@ -2400,20 +2478,52 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitFP(nd, d)
 		} else {
 			w := nd.typ == mtI64
-			rT := e.loadGPNoFlags(nd.arg0, RAX)
-			rF := e.loadGPNoFlags(nd.arg1, RDX)
 			d := e.destGP(nd, RAX)
-			if d == rT {
-				a.Cmovcc(invertCond(cc), d, rF, w)
-			} else if d == rF {
-				a.Cmovcc(cc, d, rT, w)
-			} else {
-				if w {
-					a.MovReg64(d, rF)
+			tNd := &e.ir.nodes[nd.arg0]
+			fNd := &e.ir.nodes[nd.arg1]
+			fIsImm32 := (!w && fNd.op == irConstI32) || (w && fNd.op == irConstI64 && int64(fNd.imm64) >= -0x8000_0000 && int64(fNd.imm64) <= 0x7FFF_FFFF)
+			tIsImm32 := (!w && tNd.op == irConstI32) || (w && tNd.op == irConstI64 && int64(tNd.imm64) >= -0x8000_0000 && int64(tNd.imm64) <= 0x7FFF_FFFF)
+			if fIsImm32 && (tNd.physReg != d || tNd.physReg == regNone) && d != RAX {
+				rT := e.loadGPNoFlags(nd.arg0, RAX)
+				if d == rT {
+					rF := e.loadGPNoFlags(nd.arg1, RDX)
+					a.Cmovcc(invertCond(cc), d, rF, w)
 				} else {
-					a.MovRegReg32(d, rF)
+					if w {
+						a.MovImm64(d, fNd.imm64)
+					} else {
+						a.MovImm32(d, int32(fNd.imm64))
+					}
+					a.Cmovcc(cc, d, rT, w)
 				}
-				a.Cmovcc(cc, d, rT, w)
+			} else if tIsImm32 && (fNd.physReg != d || fNd.physReg == regNone) && d != RAX {
+				rF := e.loadGPNoFlags(nd.arg1, RAX)
+				if d == rF {
+					rT := e.loadGPNoFlags(nd.arg0, RDX)
+					a.Cmovcc(cc, d, rT, w)
+				} else {
+					if w {
+						a.MovImm64(d, tNd.imm64)
+					} else {
+						a.MovImm32(d, int32(tNd.imm64))
+					}
+					a.Cmovcc(invertCond(cc), d, rF, w)
+				}
+			} else {
+				rT := e.loadGPNoFlags(nd.arg0, RAX)
+				rF := e.loadGPNoFlags(nd.arg1, RDX)
+				if d == rT {
+					a.Cmovcc(invertCond(cc), d, rF, w)
+				} else if d == rF {
+					a.Cmovcc(cc, d, rT, w)
+				} else {
+					if w {
+						a.MovReg64(d, rF)
+					} else {
+						a.MovRegReg32(d, rF)
+					}
+					a.Cmovcc(cc, d, rT, w)
+				}
 			}
 			e.commitGP(nd, d)
 		}
