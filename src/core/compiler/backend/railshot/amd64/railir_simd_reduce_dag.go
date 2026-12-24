@@ -1163,21 +1163,26 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	}
 
 	for s := 1; s < nSrcs; s++ {
-		// Try sharing a pointer register with an earlier source that has the same (usePtrB, baseNode)
-		// and both have loadOff == 0 (pure Wasm i32.add addresses).
+		// Try sharing a pointer register with an earlier source that has the same (usePtrB, baseNode, elemBytes).
 		shared := int8(-1)
-		if srcs[s].loadOff == 0 {
-			for prev := 0; prev < s; prev++ {
-				if srcs[prev].sharedIdx < 0 && srcs[prev].loadOff == 0 && srcs[prev].usePtrB == srcs[s].usePtrB && srcs[prev].baseNode == srcs[s].baseNode && srcs[prev].elemBytes == srcs[s].elemBytes {
-					diff := int64(srcs[s].addConst) - int64(srcs[prev].addConst)
-					if diff >= -0x7FFF_FFFF && diff <= 0x7FFF_FFFF {
-						shared = int8(prev)
-						srcs[s].ptrReg = srcs[prev].ptrReg
-						srcs[s].relDisp = int32(diff)
-						srcs[s].sharedIdx = shared
-						break
-					}
-				}
+		for prev := 0; prev < s; prev++ {
+			if srcs[prev].sharedIdx >= 0 || srcs[prev].usePtrB != srcs[s].usePtrB || srcs[prev].baseNode != srcs[s].baseNode || srcs[prev].elemBytes != srcs[s].elemBytes {
+				continue
+			}
+			var diff int64
+			if srcs[prev].loadOff == 0 && srcs[s].loadOff == 0 {
+				diff = int64(srcs[s].addConst) - int64(srcs[prev].addConst)
+			} else if srcs[prev].addConst == srcs[s].addConst {
+				diff = int64(srcs[s].loadOff) - int64(srcs[prev].loadOff)
+			} else {
+				continue
+			}
+			if diff >= -0x7FFF_FFFF && diff <= 0x7FFF_FFFF {
+				shared = int8(prev)
+				srcs[s].ptrReg = srcs[prev].ptrReg
+				srcs[s].relDisp = int32(diff)
+				srcs[s].sharedIdx = shared
+				break
 			}
 		}
 		if shared >= 0 {

@@ -36,6 +36,10 @@ type simdConstFillPlan struct {
 }
 
 func (f *irFunc) matchSIMDConstFillAddr(addrNode, targetID, hdrID, bodyID uint16, elemSz, absStep int64, storeOff uint32) (baseNode uint16, baseConst uint32, ok bool) {
+	return f.matchSIMDConstFillAddrPred(addrNode, targetID, func(bid uint16) bool { return bid == hdrID || bid == bodyID }, elemSz, absStep, storeOff)
+}
+
+func (f *irFunc) matchSIMDConstFillAddrPred(addrNode, targetID uint16, inLoop func(uint16) bool, elemSz, absStep int64, storeOff uint32) (baseNode uint16, baseConst uint32, ok bool) {
 	wantScale := elemSz / absStep
 	if wantScale*absStep != elemSz || (wantScale != 1 && wantScale != 2 && wantScale != 4 && wantScale != 8) {
 		return railIRNoVal, 0, false
@@ -49,7 +53,6 @@ func (f *irFunc) matchSIMDConstFillAddr(addrNode, targetID, hdrID, bodyID uint16
 	case 8:
 		wantShift = 3
 	}
-	inLoop := func(bid uint16) bool { return bid == hdrID || bid == bodyID }
 	isInv := func(nid uint16) bool {
 		if nid == railIRNoVal || int(nid) >= len(f.nodes) {
 			return false

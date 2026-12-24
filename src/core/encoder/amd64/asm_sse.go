@@ -1084,6 +1084,13 @@ func (a *Asm) YFPackedMemIdx(op byte, dst, src1, base, index Reg, disp int32, f6
 	a.vex3MemIdxL(vexMap0F, packedPP(f64), op, dst, src1, true, base, index, disp, 1)
 }
 
+// YPMaskMovDLoadIdx emits VPMASKMOVD ymmDst, ymmMask, [base+index+disp] (AVX2).
+// Loads 32-bit lanes where bit 31 of ymmMask is 1, zeros 0-mask lanes, and suppresses
+// memory faults on 0-mask lanes.
+func (a *Asm) YPMaskMovDLoadIdx(dst, mask, base, index Reg, disp int32) {
+	a.vex3MemIdxL(vexMap0F38, 1, 0x8C, dst, mask, true, base, index, disp, 1)
+}
+
 // YBroadcastSD memory forms read exactly eight bytes and require only AVX.
 // Register-source VBROADCASTSD requires AVX2 and is deliberately not used.
 func (a *Asm) YBroadcastSDLoadDisp(dst, base Reg, disp int32) {

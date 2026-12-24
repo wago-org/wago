@@ -103,6 +103,7 @@ type irColdEdgeStub struct {
 	succ   uint16
 	off    int
 	branch int
+	isBack bool
 }
 
 type irMoveKind uint8
@@ -3772,7 +3773,7 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 
 func (e *irEmitter) addColdStub(pred, succ uint16) int {
 	idx := len(e.coldStubs)
-	e.coldStubs = append(e.coldStubs, irColdEdgeStub{pred: pred, succ: succ})
+	e.coldStubs = append(e.coldStubs, irColdEdgeStub{pred: pred, succ: succ, isBack: e.ir.blocks[succ].loopScalarOff >= 0})
 	return idx
 }
 
@@ -3816,7 +3817,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		e.emitEdgeMoves(bid, b.succ0)
 		if b.succ0 != nextBid {
 			at := a.JmpPlaceholder()
-			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: -1})
+			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: -1, selfBack: e.ir.blocks[b.succ0].loopScalarOff >= 0})
 		}
 
 	case irTermBranch:
@@ -3839,7 +3840,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 				skip := a.JccPlaceholder(invertCond(trueCC))
 				e.emitEdgeMoves(bid, b.succ0)
 				back := a.JmpPlaceholder()
-				e.branchPatches = append(e.branchPatches, irBranchPatch{at: back, target: b.succ0, stubIdx: -1, selfBack: b.succ0 == bid})
+				e.branchPatches = append(e.branchPatches, irBranchPatch{at: back, target: b.succ0, stubIdx: -1, selfBack: e.ir.blocks[b.succ0].loopScalarOff >= 0})
 				a.PatchRel32(skip, a.Len())
 			} else {
 				stub := -1
@@ -3847,7 +3848,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 					stub = e.addColdStub(bid, b.succ0)
 				}
 				at := a.JccPlaceholder(trueCC)
-				e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: stub, selfBack: b.succ0 == bid})
+				e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: stub, selfBack: e.ir.blocks[b.succ0].loopScalarOff >= 0})
 			}
 			if fMoves {
 				e.emitEdgeMoves(bid, b.succ1)
@@ -3857,7 +3858,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 				skip := a.JccPlaceholder(trueCC)
 				e.emitEdgeMoves(bid, b.succ1)
 				back := a.JmpPlaceholder()
-				e.branchPatches = append(e.branchPatches, irBranchPatch{at: back, target: b.succ1, stubIdx: -1, selfBack: b.succ1 == bid})
+				e.branchPatches = append(e.branchPatches, irBranchPatch{at: back, target: b.succ1, stubIdx: -1, selfBack: e.ir.blocks[b.succ1].loopScalarOff >= 0})
 				a.PatchRel32(skip, a.Len())
 			} else {
 				stub := -1
@@ -3865,7 +3866,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 					stub = e.addColdStub(bid, b.succ1)
 				}
 				at := a.JccPlaceholder(invertCond(trueCC))
-				e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ1, stubIdx: stub, selfBack: b.succ1 == bid})
+				e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ1, stubIdx: stub, selfBack: e.ir.blocks[b.succ1].loopScalarOff >= 0})
 			}
 			if tMoves {
 				e.emitEdgeMoves(bid, b.succ0)
@@ -3876,10 +3877,10 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 				stub = e.addColdStub(bid, b.succ0)
 			}
 			at := a.JccPlaceholder(trueCC)
-			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: stub, selfBack: b.succ0 == bid})
+			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: b.succ0, stubIdx: stub, selfBack: e.ir.blocks[b.succ0].loopScalarOff >= 0})
 			e.emitEdgeMoves(bid, b.succ1)
 			at2 := a.JmpPlaceholder()
-			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at2, target: b.succ1, stubIdx: -1, selfBack: b.succ1 == bid})
+			e.branchPatches = append(e.branchPatches, irBranchPatch{at: at2, target: b.succ1, stubIdx: -1, selfBack: e.ir.blocks[b.succ1].loopScalarOff >= 0})
 		}
 
 	case irTermBrTable:
@@ -4238,6 +4239,9 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 
 	// 5. Emit RPO basic blocks.
 	e.computeUsesAndFusions()
+	for i := range ir.blocks {
+		ir.blocks[i].loopScalarOff = -1
+	}
 	for ri, bid := range ir.rpo {
 		b := &ir.blocks[bid]
 		if b.isLoopHdr {
@@ -4427,7 +4431,11 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	}
 	for i := range e.coldStubs {
 		st := &e.coldStubs[i]
-		a.PatchRel32(st.branch, ir.blocks[st.succ].codeOff)
+		tgtOff := ir.blocks[st.succ].codeOff
+		if st.isBack && ir.blocks[st.succ].loopScalarOff >= 0 {
+			tgtOff = ir.blocks[st.succ].loopScalarOff
+		}
+		a.PatchRel32(st.branch, tgtOff)
 	}
 	for _, tp := range e.tablePatches {
 		tgtOff := ir.blocks[tp.target].codeOff
