@@ -4321,72 +4321,6 @@ func tryCompileRailIR(
 	if sc != nil && len(sc.privateGlobalOwner) > 0 {
 		ir.promotePrivateGlobals(funcIdx, sc.privateGlobalOwner, modGlobals)
 	}
-	// Defer compact FP loop kernels (<= 2048B, no br_table, containing any simple
-	// call-free FP inner loop) to Level 1's 256-bit AVX2 float_dot/vector_map/pure_lane
-	// auto-vectorizers. Never defer pure integer loops.
-	if !forceAll && ir.hasAnyLoop && len(body) <= 2048 {
-		hasBrTab := false
-		for _, bid := range ir.rpo {
-			if ir.blocks[bid].term == irTermBrTable {
-				hasBrTab = true
-				break
-			}
-		}
-		if !hasBrTab {
-			if cap(ir.raRPOIdx) < len(ir.blocks) {
-				ir.raRPOIdx = make([]int, len(ir.blocks))
-			} else {
-				ir.raRPOIdx = ir.raRPOIdx[:len(ir.blocks)]
-			}
-			rpoIdx := ir.raRPOIdx
-			for i := range rpoIdx {
-				rpoIdx[i] = -1
-			}
-			for i, bid := range ir.rpo {
-				rpoIdx[bid] = i
-			}
-			for ri, bid := range ir.rpo {
-				hdr := &ir.blocks[bid]
-				if !hdr.isLoopHdr {
-					continue
-				}
-				endRPO := ri
-				for _, p := range hdr.preds {
-					if rpoIdx[p] > endRPO {
-						endRPO = rpoIdx[p]
-					}
-				}
-				if hdr.loopEndBlk != railIRNoBlock && rpoIdx[hdr.loopEndBlk] > endRPO {
-					endRPO = rpoIdx[hdr.loopEndBlk]
-				}
-				loopBlks, loopFPOps := 0, 0
-				hasNested, loopHasCall := false, false
-				for j := ri; j <= endRPO; j++ {
-					b := &ir.blocks[ir.rpo[j]]
-					if b.loopDepth < hdr.loopDepth {
-						continue
-					}
-					if j > ri && b.isLoopHdr {
-						hasNested = true
-						break
-					}
-					loopBlks++
-					for _, nid := range b.nodes {
-						op := ir.nodes[nid].op
-						if op == irCall || op == irCallIndirect {
-							loopHasCall = true
-						}
-						if op >= irF32Abs && op <= irF64Copysign {
-							loopFPOps++
-						}
-					}
-				}
-				if !hasNested && !loopHasCall && loopFPOps >= 2 && loopBlks <= 8 {
-					return nil, nil, 0, errRailIRFallback
-				}
-			}
-		}
-	}
 
 	ir.peepholeUmulh()
 	ir.peepholeDeMorgan()
@@ -4404,30 +4338,6 @@ func tryCompileRailIR(
 	if switched {
 		idomValid = false
 		ir.runDCE()
-	}
-	// Keep small call-free FP loop kernels (< 1024B, < 16 locals, < 8 blocks) on
-	// Level 1 where L1's AVX2/SSE FP auto-vectorizers apply.
-	if !forceAll && ir.hasAnyLoop && !ir.hasAnyCall && len(body) < 1024 && nLocals < 16 && !switched {
-		hasBrTab := false
-		hasFP := false
-		for _, bid := range ir.rpo {
-			b := &ir.blocks[bid]
-			if b.term == irTermBrTable {
-				hasBrTab = true
-				break
-			}
-			if !hasFP {
-				for _, nid := range b.nodes {
-					if t := ir.nodes[nid].typ; t.isFloat() || t == mtV128 {
-						hasFP = true
-						break
-					}
-				}
-			}
-		}
-		if !hasBrTab && hasFP && len(ir.rpo) < 8 {
-			return nil, nil, 0, errRailIRFallback
-		}
 	}
 	ir.forwardLocalGlobals()
 	if ir.mergeSinglePredBlocks() {
