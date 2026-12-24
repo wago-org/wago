@@ -4640,6 +4640,9 @@ func tryCompileRailIR(
 		ir.lowerLoopConstDivRem()
 		ir.foldKnownBoundOffsets()
 		ir.runLICM(guardMode, idomValid, calleeClobbers)
+		if ir.distributeLoopAddrShifts() {
+			ir.runDCE()
+		}
 		if guardMode {
 			ir.foldSafeLoadOffsets()
 			ir.foldSafeScaledLoads(memBelow4GiB)

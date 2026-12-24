@@ -66,16 +66,17 @@ type rDagAccSpec struct {
 }
 
 type simdReduceDAGPlan struct {
-	bodyID    uint16
-	twoBlock  bool
-	idxPhiID  uint16
-	ptrBPhiID uint16 // optional 2nd stepping (+1/+2/+4) pointer Phi
-	step      int64  // +1, +2, or +4
-	ptrBStep  int64  // +1, +2, or +4 when ptrBPhiID != railIRNoVal
-	cmpOp     irOp   // irI32LtU, irI32LtS, irI32Ne
-	limNode   uint16
-	nAcc      int
-	accs      [4]rDagAccSpec
+	bodyID     uint16
+	twoBlock   bool
+	preIncCond bool // single-block loop testing pre-increment Phi (i_old < lim)
+	idxPhiID   uint16
+	ptrBPhiID  uint16 // optional 2nd stepping (+1/+2/+4) pointer Phi
+	step       int64  // +1, +2, or +4
+	ptrBStep   int64  // +1, +2, or +4 when ptrBPhiID != railIRNoVal
+	cmpOp      irOp   // irI32LtU, irI32LtS, irI32Ne
+	limNode    uint16
+	nAcc       int
+	accs       [4]rDagAccSpec
 }
 
 func rDagLoadElemBytes(memKind uint8) (int64, bool) {
@@ -255,50 +256,63 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 	if condNd.dead || condNd.block != hdrID {
 		return plan, false
 	}
-	matchBound := func(sp phiInfo) (irOp, uint16, bool) {
-		ivCmp := sp.backID
+	matchBound := func(sp phiInfo) (irOp, uint16, bool, bool) {
+		tryVal := func(ivCmp uint16, allowZero bool) (irOp, uint16, bool) {
+			if allowZero {
+				// Count-to-zero loop: `br_if ivCmp` (ivCmp != 0) or `br_if eqz(ivCmp)` with backFalse.
+				if hdr.termCond == ivCmp && !backFalse {
+					return irI32Ne, railIRNoVal, true
+				}
+				if condNd.op == irI32Eqz && condNd.arg0 == ivCmp && backFalse {
+					return irI32Ne, railIRNoVal, true
+				}
+			}
+			cmpOp := condNd.op
+			if backFalse {
+				cmpOp = invertIntCmpOp(cmpOp)
+				if cmpOp == irNop {
+					return irNop, railIRNoVal, false
+				}
+			}
+			if condNd.arg0 == ivCmp {
+				switch cmpOp {
+				case irI32LtU, irI32LtS, irI32Ne:
+					return cmpOp, condNd.arg1, true
+				}
+			} else if condNd.arg1 == ivCmp {
+				switch cmpOp {
+				case irI32GtU:
+					return irI32LtU, condNd.arg0, true
+				case irI32GtS:
+					return irI32LtS, condNd.arg0, true
+				case irI32Ne:
+					return irI32Ne, condNd.arg0, true
+				}
+			}
+			return irNop, railIRNoVal, false
+		}
 		if twoBlock {
-			ivCmp = sp.id
+			op, ln, ok := tryVal(sp.id, true)
+			return op, ln, false, ok
 		}
-		// Count-to-zero loop: `br_if ivCmp` (ivCmp != 0) or `br_if eqz(ivCmp)` with backFalse.
-		if hdr.termCond == ivCmp && !backFalse {
-			return irI32Ne, railIRNoVal, true
+		if op, ln, ok := tryVal(sp.backID, true); ok {
+			return op, ln, false, true
 		}
-		if condNd.op == irI32Eqz && condNd.arg0 == ivCmp && backFalse {
-			return irI32Ne, railIRNoVal, true
+		if op, ln, ok := tryVal(sp.id, false); ok {
+			return op, ln, true, true
 		}
-		cmpOp := condNd.op
-		if backFalse {
-			cmpOp = invertIntCmpOp(cmpOp)
-			if cmpOp == irNop {
-				return irNop, railIRNoVal, false
-			}
-		}
-		if condNd.arg0 == ivCmp {
-			switch cmpOp {
-			case irI32LtU, irI32LtS, irI32Ne:
-				return cmpOp, condNd.arg1, true
-			}
-		} else if condNd.arg1 == ivCmp {
-			switch cmpOp {
-			case irI32GtU:
-				return irI32LtU, condNd.arg0, true
-			case irI32GtS:
-				return irI32LtS, condNd.arg0, true
-			case irI32Ne:
-				return irI32Ne, condNd.arg0, true
-			}
-		}
-		return irNop, railIRNoVal, false
+		return irNop, railIRNoVal, false, false
 	}
 	idxSlot := -1
 	var limNode uint16
 	var normCmp irOp
+	var preIncCond bool
 	for s := 0; s < nStep; s++ {
-		if nc, ln, ok := matchBound(stepPhis[s]); ok {
+		if nc, ln, pi, ok := matchBound(stepPhis[s]); ok {
 			idxSlot = s
 			normCmp = nc
 			limNode = ln
+			preIncCond = pi
 			break
 		}
 	}
@@ -546,6 +560,7 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 
 	plan.bodyID = bodyID
 	plan.twoBlock = twoBlock
+	plan.preIncCond = preIncCond
 	plan.idxPhiID = idxPhi.id
 	plan.ptrBPhiID = ptrBPhiID
 	plan.step = idxPhi.step
@@ -1241,8 +1256,10 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		a.TestImm(RAX, uint32(plan.step-1), false)
 		addBail(a.JccPlaceholder(condNE))
 	}
-	a.AluRI(5, RAX, 1, false)
-	addBail(a.JccPlaceholder(condB))
+	if !plan.twoBlock && !plan.preIncCond {
+		a.AluRI(5, RAX, 1, false)
+		addBail(a.JccPlaceholder(condB))
+	}
 
 	// Step 2: Convert EAX (remaining_units - 1) to kIters (multiple of 8, >= 8).
 	stepShift := byte(0)

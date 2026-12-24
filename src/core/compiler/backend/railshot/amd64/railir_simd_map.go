@@ -72,9 +72,10 @@ type simdMapIV struct {
 }
 
 type simdMapPlan struct {
-	bodyID    uint16
-	twoBlock  bool
-	ivs       [4]simdMapIV
+	bodyID     uint16
+	twoBlock   bool
+	preIncCond bool // single-block loop testing pre-increment Phi (i_old < lim)
+	ivs        [4]simdMapIV
 	nIVs      int
 	condIV    int // index in ivs tested by hdr.termCond
 	rampIV    int // index in ivs used as mapIdx value (-1 if none)
@@ -279,51 +280,59 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 	condIV := -1
 	var op irOp
 	var limNode uint16 = railIRNoVal
+	var preIncCond bool
 	for k := 0; k < nIVs; k++ {
 		if ivs[k].step <= 0 {
 			continue
 		}
-		condTestVal := ivs[k].nextID
+		tryMatchCond := func(condTestVal uint16, allowZero bool) (irOp, uint16, bool) {
+			if allowZero {
+				if hdr.termCond == condTestVal && !backFalse {
+					return irI32Ne, railIRNoVal, true
+				}
+				if condNd.op == irI32Eqz && condNd.arg0 == condTestVal && backFalse {
+					return irI32Ne, railIRNoVal, true
+				}
+			}
+			candOp := condNd.op
+			if backFalse {
+				candOp = invertIntCmpOp(candOp)
+			}
+			candLim := uint16(railIRNoVal)
+			if condNd.arg0 == condTestVal {
+				candLim = condNd.arg1
+			} else if condNd.arg1 == condTestVal {
+				candLim = condNd.arg0
+				candOp = swapIntCmpOp(candOp)
+			} else {
+				return irNop, railIRNoVal, false
+			}
+			if candLim == railIRNoVal || int(candLim) >= len(f.nodes) {
+				return irNop, railIRNoVal, false
+			}
+			ln := &f.nodes[candLim]
+			if ln.dead || (!ln.op.isConst() && (ln.block == hdrID || ln.block == bodyID)) {
+				return irNop, railIRNoVal, false
+			}
+			if candOp == irI32LtU || candOp == irI32LtS || candOp == irI32Ne {
+				return candOp, candLim, true
+			}
+			return irNop, railIRNoVal, false
+		}
 		if twoBlock {
-			condTestVal = ivs[k].phiID
-		}
-		if hdr.termCond == condTestVal && !backFalse {
-			condIV = k
-			op = irI32Ne
-			limNode = railIRNoVal
-			break
-		}
-		if condNd.op == irI32Eqz && condNd.arg0 == condTestVal && backFalse {
-			condIV = k
-			op = irI32Ne
-			limNode = railIRNoVal
-			break
-		}
-		candOp := condNd.op
-		if backFalse {
-			candOp = invertIntCmpOp(candOp)
-		}
-		candLim := uint16(railIRNoVal)
-		if condNd.arg0 == condTestVal {
-			candLim = condNd.arg1
-		} else if condNd.arg1 == condTestVal {
-			candLim = condNd.arg0
-			candOp = swapIntCmpOp(candOp)
+			if co, cl, ok := tryMatchCond(ivs[k].phiID, true); ok {
+				condIV, op, limNode, preIncCond = k, co, cl, false
+				break
+			}
 		} else {
-			continue
-		}
-		if candLim == railIRNoVal || int(candLim) >= len(f.nodes) {
-			continue
-		}
-		ln := &f.nodes[candLim]
-		if ln.dead || (!ln.op.isConst() && (ln.block == hdrID || ln.block == bodyID)) {
-			continue
-		}
-		if candOp == irI32LtU || candOp == irI32LtS || candOp == irI32Ne {
-			condIV = k
-			op = candOp
-			limNode = candLim
-			break
+			if co, cl, ok := tryMatchCond(ivs[k].nextID, true); ok {
+				condIV, op, limNode, preIncCond = k, co, cl, false
+				break
+			}
+			if co, cl, ok := tryMatchCond(ivs[k].phiID, false); ok {
+				condIV, op, limNode, preIncCond = k, co, cl, true
+				break
+			}
 		}
 	}
 	if condIV < 0 {
@@ -791,9 +800,10 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 	}
 
 	plan = simdMapPlan{
-		bodyID:    bodyID,
-		twoBlock:  twoBlock,
-		ivs:       ivs,
+		bodyID:     bodyID,
+		twoBlock:   twoBlock,
+		preIncCond: preIncCond,
+		ivs:        ivs,
 		nIVs:      nIVs,
 		condIV:    condIV,
 		rampIV:    rampIV,
@@ -1833,16 +1843,21 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		a.AluRR(0x29, RAX, condReg, false)
 		addBail(a.JccPlaceholder(condBE))
 	}
+	leaveOne := !plan.twoBlock && !plan.preIncCond
 	if condStep == 1 {
-		a.AluRI(5, RAX, 1, false)
-		addBail(a.JccPlaceholder(condB))
+		if leaveOne {
+			a.AluRI(5, RAX, 1, false)
+			addBail(a.JccPlaceholder(condB))
+		}
 	} else if condStep&(condStep-1) == 0 {
 		if plan.cmpOp == irI32Ne {
 			a.TestImm(RAX, uint32(condStep-1), false)
 			addBail(a.JccPlaceholder(condNE))
 		}
-		a.AluRI(5, RAX, 1, false)
-		addBail(a.JccPlaceholder(condB))
+		if leaveOne {
+			a.AluRI(5, RAX, 1, false)
+			addBail(a.JccPlaceholder(condB))
+		}
 		a.ShiftImm(5, RAX, byte(bits.TrailingZeros64(uint64(condStep))), false)
 	} else {
 		if plan.cmpOp == irI32Ne {
@@ -1853,11 +1868,15 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			a.Pop(RCX)
 			a.TestSelf(RDX, false)
 			addBail(a.JccPlaceholder(condNE))
-			a.AluRI(5, RAX, 1, false)
-			addBail(a.JccPlaceholder(condB))
+			if leaveOne {
+				a.AluRI(5, RAX, 1, false)
+				addBail(a.JccPlaceholder(condB))
+			}
 		} else {
-			a.AluRI(5, RAX, 1, false)
-			addBail(a.JccPlaceholder(condB))
+			if leaveOne {
+				a.AluRI(5, RAX, 1, false)
+				addBail(a.JccPlaceholder(condB))
+			}
 			a.Push(RCX)
 			a.MovImm32(RCX, int32(condStep))
 			a.XorSelf32(RDX)
