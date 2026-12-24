@@ -173,6 +173,24 @@ func isSIMDLoopInv(f *irFunc, nid, hdrID, backPred uint16, inLoop func(uint16) b
 	return false
 }
 
+func simdMapLoadElemSz(ldSub, wantMemSub uint8) (int64, bool) {
+	if ldSub == wantMemSub {
+		if wantMemSub == irMemF64 {
+			return 8, true
+		}
+		return 4, true
+	}
+	if wantMemSub == irMemI32 {
+		switch ldSub {
+		case irMemI8U, irMemI8S:
+			return 1, true
+		case irMemI16U, irMemI16S:
+			return 2, true
+		}
+	}
+	return 0, false
+}
+
 func matchSIMDMapMemAddr(
 	f *irFunc,
 	nd *irNode,
@@ -1494,10 +1512,15 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		}
 		if nd.op == irLoad {
 			ldFl := nd.sub & irMemFlagMask
-			if (ldFl != 0 && (ldFl&^irMemScaleMask) != irMemConstBaseFlag) || (nd.sub&^irMemFlagMask) != wantMemSub {
+			ldSub := nd.sub &^ irMemFlagMask
+			ldElemSz, okSub := simdMapLoadElemSz(ldSub, wantMemSub)
+			if (ldFl != 0 && (ldFl&^irMemScaleMask) != irMemConstBaseFlag) || !okSub {
 				return -1
 			}
-			if _, _, _, _, okL := matchSIMDMapMemAddr(f, nd, &ivs, nIVs, inLoop, elemSz); !okL {
+			if ldElemSz < elemSz && !isUncondBlk(nd.block) {
+				return -1
+			}
+			if _, _, _, _, okL := matchSIMDMapMemAddr(f, nd, &ivs, nIVs, inLoop, ldElemSz); !okL {
 				return -1
 			}
 			foundL := false
@@ -2047,15 +2070,17 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		baseReg   Reg
 		addConst  uint32
 		memOff    uint32
+		memSub    uint8
+		elemSz    int64
 		ptrReg    Reg
 		relDisp   int32
-		sharedIdx int8 // >=0 if shares ptrReg with an earlier src (same ivIdx, baseNode, memOff==0)
+		sharedIdx int8 // >=0 if shares ptrReg with an earlier src (same ivIdx, baseNode, elemSz, memOff==0)
 	}
 	var srcs [16]srcSpec
 	nSrcs := 0
-	findOrAddSrc := func(ivIdx int8, bn uint16, addC, memOff uint32) (int8, bool) {
+	findOrAddSrc := func(ivIdx int8, bn uint16, addC, memOff uint32, memSub uint8, srcElemSz int64) (int8, bool) {
 		for i := 0; i < nSrcs; i++ {
-			if srcs[i].ivIdx == ivIdx && srcs[i].baseNode == bn && srcs[i].addConst == addC && srcs[i].memOff == memOff {
+			if srcs[i].ivIdx == ivIdx && srcs[i].baseNode == bn && srcs[i].addConst == addC && srcs[i].memOff == memOff && srcs[i].memSub == memSub && srcs[i].elemSz == srcElemSz {
 				return int8(i), true
 			}
 		}
@@ -2070,14 +2095,21 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			}
 		}
 		idx := nSrcs
-		srcs[idx] = srcSpec{ivIdx: ivIdx, baseNode: bn, baseReg: br, addConst: addC, memOff: memOff, ptrReg: regNone, sharedIdx: -1}
+		srcs[idx] = srcSpec{ivIdx: ivIdx, baseNode: bn, baseReg: br, addConst: addC, memOff: memOff, memSub: memSub, elemSz: srcElemSz, ptrReg: regNone, sharedIdx: -1}
 		nSrcs++
 		return int8(idx), true
 	}
 
+	wantMemSub := irMemI32
+	if plan.elemTyp == mtF32 {
+		wantMemSub = irMemF32
+	} else if plan.elemTyp == mtF64 {
+		wantMemSub = irMemF64
+	}
+
 	var dstSrcIdx [4]int8
 	for si := 0; si < plan.nStores; si++ {
-		di, okD := findOrAddSrc(plan.dstIV[si], plan.dstBase[si], plan.dstAddC[si], plan.dstMemOff[si])
+		di, okD := findOrAddSrc(plan.dstIV[si], plan.dstBase[si], plan.dstAddC[si], plan.dstMemOff[si], wantMemSub, plan.elemSz)
 		if !okD {
 			return -1
 		}
@@ -2106,13 +2138,6 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	needAllOnes := false
 	needZero := false
 	needScratch := 0
-
-	wantMemSub := irMemI32
-	if plan.elemTyp == mtF32 {
-		wantMemSub = irMemF32
-	} else if plan.elemTyp == mtF64 {
-		wantMemSub = irMemF64
-	}
 
 	isMultiBlock := plan.nLoopBlks > 2 || (plan.nLoopBlks == 2 && !plan.twoBlock)
 	inLoop := func(bid uint16) bool {
@@ -2417,16 +2442,18 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		}
 		if nd.op == irLoad {
 			fl := nd.sub & irMemFlagMask
-			if (fl != 0 && (fl&^irMemScaleMask) != irMemConstBaseFlag) || (nd.sub&^irMemFlagMask) != wantMemSub {
+			ldSub := nd.sub &^ irMemFlagMask
+			ldElemSz, okSub := simdMapLoadElemSz(ldSub, wantMemSub)
+			if (fl != 0 && (fl&^irMemScaleMask) != irMemConstBaseFlag) || !okSub {
 				dagOK = false
 				return -1
 			}
-			liv, bn, addC, lmo, okL := matchSIMDMapMemAddr(e.ir, nd, &plan.ivs, plan.nIVs, inLoop, plan.elemSz)
+			liv, bn, addC, lmo, okL := matchSIMDMapMemAddr(e.ir, nd, &plan.ivs, plan.nIVs, inLoop, ldElemSz)
 			if !okL {
 				dagOK = false
 				return -1
 			}
-			sIdx, okS := findOrAddSrc(liv, bn, addC, lmo)
+			sIdx, okS := findOrAddSrc(liv, bn, addC, lmo, ldSub, ldElemSz)
 			if !okS || nNodes >= len(nodes) {
 				dagOK = false
 				return -1
@@ -2445,6 +2472,10 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 					return -1
 				}
 				if bp >= 0 {
+					if ldElemSz < plan.elemSz {
+						dagOK = false
+						return -1
+					}
 					maskArg = bp
 					kind = mapLoadMasked
 				}
@@ -3471,7 +3502,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	for s := 1; s < nSrcs; s++ {
 		shared := int8(-1)
 		for prev := 0; prev < s; prev++ {
-			if srcs[prev].sharedIdx >= 0 || srcs[prev].ivIdx != srcs[s].ivIdx || srcs[prev].baseNode != srcs[s].baseNode {
+			if srcs[prev].sharedIdx >= 0 || srcs[prev].ivIdx != srcs[s].ivIdx || srcs[prev].baseNode != srcs[s].baseNode || srcs[prev].elemSz != srcs[s].elemSz {
 				continue
 			}
 			var diff int64
@@ -3725,22 +3756,50 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	}
 
 	// Step 3: Compute 32-bit Wasm linear addresses & check 32-bit no-wrap for every src/dst.
+	srcElemShift := func(sz int64) byte {
+		switch sz {
+		case 1:
+			return 0
+		case 2:
+			return 1
+		case 8:
+			return 3
+		default:
+			return 2
+		}
+	}
+	checkWrapSrc := func(pr Reg, srcSh byte) {
+		if srcSh == elemShift {
+			a.AluRR(0x01, pr, RAX, false)
+			addBail(a.JccPlaceholder(condB))
+			a.AluRR(0x29, pr, RAX, false)
+		} else {
+			a.Push(RAX)
+			a.ShiftImm(5, RAX, elemShift-srcSh, false)
+			a.AluRR(0x01, pr, RAX, false)
+			jWrap := a.JccPlaceholder(condB)
+			a.AluRR(0x29, pr, RAX, false)
+			a.Pop(RAX)
+			jDone := a.JmpPlaceholder()
+			a.PatchRel32(jWrap, a.Len())
+			a.Pop(RAX)
+			addBail(a.JmpPlaceholder())
+			a.PatchRel32(jDone, a.Len())
+		}
+	}
 	for s := 0; s < nSrcs; s++ {
+		srcSh := srcElemShift(srcs[s].elemSz)
 		if srcs[s].sharedIdx >= 0 {
 			pr := srcs[s].ptrReg
 			if srcs[s].relDisp > 0 {
 				a.AluRI(0, pr, srcs[s].relDisp, false)
 				addBail(a.JccPlaceholder(condB))
-				a.AluRR(0x01, pr, RAX, false)
-				addBail(a.JccPlaceholder(condB))
-				a.AluRR(0x29, pr, RAX, false)
+				checkWrapSrc(pr, srcSh)
 				a.AluRI(5, pr, srcs[s].relDisp, false)
 			} else if srcs[s].relDisp < 0 {
 				a.AluRI(5, pr, -srcs[s].relDisp, false)
 				addBail(a.JccPlaceholder(condB))
-				a.AluRR(0x01, pr, RAX, false)
-				addBail(a.JccPlaceholder(condB))
-				a.AluRR(0x29, pr, RAX, false)
+				checkWrapSrc(pr, srcSh)
 				a.AluRI(0, pr, -srcs[s].relDisp, false)
 			}
 			continue
@@ -3748,10 +3807,11 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		pr := srcs[s].ptrReg
 		sIV := plan.ivs[srcs[s].ivIdx]
 		a.MovRegReg32(pr, ivRegs[srcs[s].ivIdx])
-		if sIV.step == 1 {
-			a.TestImm(pr, ovfMask, false)
+		if sIV.step == 1 && srcSh > 0 {
+			ovfMaskSrc := ^uint32(0) << (32 - srcSh)
+			a.TestImm(pr, ovfMaskSrc, false)
 			addBail(a.JccPlaceholder(condNE))
-			a.ShiftImm(4, pr, elemShift, false)
+			a.ShiftImm(4, pr, srcSh, false)
 		}
 		if srcs[s].baseReg != regNone {
 			a.AluRR(0x01, pr, srcs[s].baseReg, false)
@@ -3763,9 +3823,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			a.AluRI(0, pr, int32(srcs[s].memOff), false)
 			addBail(a.JccPlaceholder(condB))
 		}
-		a.AluRR(0x01, pr, RAX, false)
-		addBail(a.JccPlaceholder(condB))
-		a.AluRR(0x29, pr, RAX, false)
+		checkWrapSrc(pr, srcSh)
 	}
 
 	// Step 4: Vector dependence check between each dst store and every other src/dst:
@@ -3820,7 +3878,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			if dDisp != 0 {
 				a.AluRI(0, dr, dDisp, true)
 			}
-			if !bothStores {
+			if !bothStores && srcs[s].elemSz == plan.elemSz {
 				// Safe iff sr >= dr (WAR) OR dr - sr >= 32 (RAW distance >= 1 vector).
 				a.Cmp64(sr, dr)
 				okGE := a.JccPlaceholder(condAE)
@@ -4236,7 +4294,18 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			continue
 		case mapLoad:
 			s := &srcs[n.srcIdx]
-			a.YMovdquLoadIdx(vd, RBX, s.ptrReg, s.relDisp)
+			switch s.memSub {
+			case irMemI8U:
+				a.YPmovzxbdLoadIdx(vd, RBX, s.ptrReg, s.relDisp)
+			case irMemI8S:
+				a.YPmovsxbdLoadIdx(vd, RBX, s.ptrReg, s.relDisp)
+			case irMemI16U:
+				a.YPmovzxwdLoadIdx(vd, RBX, s.ptrReg, s.relDisp)
+			case irMemI16S:
+				a.YPmovsxwdLoadIdx(vd, RBX, s.ptrReg, s.relDisp)
+			default:
+				a.YMovdquLoadIdx(vd, RBX, s.ptrReg, s.relDisp)
+			}
 		case mapLoadMasked:
 			s := &srcs[n.srcIdx]
 			a.YPMaskMovDLoadIdx(vd, getArg(n.arg0, cTmp0), RBX, s.ptrReg, s.relDisp)
@@ -4454,7 +4523,8 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	}
 	for s := 0; s < nSrcs; s++ {
 		if srcs[s].sharedIdx < 0 {
-			a.AluRI(0, srcs[s].ptrReg, 32, true)
+			adv := int32(32) >> (elemShift - srcElemShift(srcs[s].elemSz))
+			a.AluRI(0, srcs[s].ptrReg, adv, true)
 		}
 	}
 	a.AluRI(5, RAX, 32, false)
