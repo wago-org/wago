@@ -5018,7 +5018,7 @@ func tryCompileRailIR(
 		reuseIR = sc.railIR
 	}
 	allowInline := sc == nil || sc.policy.EnabledOption(optInline)
-	inHotCaller := hints != nil && hints.inlineCallSiteCount() > 0 && len(body) <= 2048
+	inHotCaller := hints != nil && hints.inlineCallSiteCount() > 0 && len(body) <= 8192
 	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, allowInline, inHotCaller, calleeClobbers, immTable, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err

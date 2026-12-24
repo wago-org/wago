@@ -1604,7 +1604,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			peek := *r
 			if nextOp, err := peek.Byte(); err == nil && nextOp == 0x00 {
 				coldTraps++
-				if coldTraps > 3 {
+				if coldTraps > 8 {
 					return false, 0, 0
 				}
 				continue
@@ -1640,7 +1640,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 		return true, 0, loops
 	}
 	if coldTraps > 0 && calls == 0 && loops == 0 {
-		if len(body) > 384 {
+		if len(body) > 512 {
 			return false, 0, 0
 		}
 		return true, -1, 0
