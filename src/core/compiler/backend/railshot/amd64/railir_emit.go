@@ -4393,6 +4393,7 @@ func tryCompileRailIR(
 	ir.peepholeBswap32()
 	ir.elimRedundantZeroExt()
 	ir.runDCE()
+	ir.runLocalCSE()
 	ir.forwardDominatedLoads()
 	ir.foldRangeCheckBranches()
 	idomValid := ir.foldDominatedBranches()

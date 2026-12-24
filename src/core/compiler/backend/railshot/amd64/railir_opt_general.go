@@ -720,6 +720,67 @@ func (f *irFunc) forwardDominatedLoads() {
 		}
 		return false
 	}
+	// Decompose addr into (base, addConst) for `base + const` / `base - const` / `const`.
+	// Returns (railIRNoVal, constVal, true) for pure constant addresses.
+	decompAddr := func(v uint16) (base uint16, addC uint32, isConst bool) {
+		if v == railIRNoVal || int(v) >= len(f.nodes) {
+			return v, 0, false
+		}
+		vn := &f.nodes[v]
+		if vn.op == irConstI32 {
+			return railIRNoVal, uint32(vn.imm64), true
+		}
+		if vn.op == irI32Add {
+			if vn.arg1 != railIRNoVal && f.nodes[vn.arg1].op == irConstI32 {
+				return vn.arg0, uint32(f.nodes[vn.arg1].imm64), false
+			}
+			if vn.arg0 != railIRNoVal && f.nodes[vn.arg0].op == irConstI32 {
+				return vn.arg1, uint32(f.nodes[vn.arg0].imm64), false
+			}
+		} else if vn.op == irI32Sub && vn.arg1 != railIRNoVal && f.nodes[vn.arg1].op == irConstI32 {
+			return vn.arg0, uint32(-int32(f.nodes[vn.arg1].imm64)), false
+		}
+		return v, 0, false
+	}
+	sameAddr := func(a uint16, offA uint32, b uint16, offB uint32) bool {
+		if a == b && offA == offB {
+			return true
+		}
+		ba, ca, isCA := decompAddr(a)
+		bb, cb, isCB := decompAddr(b)
+		if isCA && isCB {
+			return uint64(ca)+uint64(offA) == uint64(cb)+uint64(offB)
+		}
+		if !isCA && !isCB && ba == bb && ca == cb && offA == offB {
+			return true
+		}
+		return false
+	}
+	// disjointAddr reports whether two accesses (a, offA, szA) and (b, offB, szB)
+	// are mathematically disjoint in 32-bit modular Wasm memory (either both constant
+	// addresses with disjoint 64-bit ranges, or same base with disjoint offsets when
+	// imm32 offsets are 0 and modular distance is at least max(szA, szB)).
+	disjointAddr := func(a uint16, offA, szA uint32, b uint16, offB, szB uint32) bool {
+		if a == b {
+			sA, eA := uint64(offA), uint64(offA)+uint64(szA)
+			sB, eB := uint64(offB), uint64(offB)+uint64(szB)
+			return eA <= sB || eB <= sA
+		}
+		ba, ca, isCA := decompAddr(a)
+		bb, cb, isCB := decompAddr(b)
+		if isCA && isCB {
+			sA, eA := uint64(ca)+uint64(offA), uint64(ca)+uint64(offA)+uint64(szA)
+			sB, eB := uint64(cb)+uint64(offB), uint64(cb)+uint64(offB)+uint64(szB)
+			return eA <= sB || eB <= sA
+		}
+		if !isCA && !isCB && ba == bb && offA == 0 && offB == 0 {
+			// Exact 32-bit modular disjointness: [base+ca, +szA) vs [base+cb, +szB) mod 2^32.
+			dAB := cb - ca // uint32 wrap distance from A to B
+			dBA := ca - cb // uint32 wrap distance from B to A
+			return dAB >= szA && dBA >= szB
+		}
+		return false
+	}
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		for idx := 0; idx < len(b.nodes); idx++ {
@@ -732,6 +793,7 @@ func (f *irFunc) forwardDominatedLoads() {
 				continue
 			}
 			loadSub := nd.sub &^ irMemFlagMask
+			loadSz := uint32(irMemSizeBytes(loadSub))
 			loadAddr := nd.arg0
 			loadOff := nd.imm32
 			loadTyp := nd.typ
@@ -758,19 +820,27 @@ func (f *irFunc) forwardDominatedLoads() {
 					}
 					if pn.op == irStore {
 						// Exact-width store-to-load forwarding (no extension needed).
-						if (pn.sub&irMemFlagMask) == 0 && pn.arg0 == loadAddr && pn.imm32 == loadOff &&
-							pn.arg1 != railIRNoVal && int(pn.arg1) < len(f.nodes) && f.nodes[pn.arg1].typ == loadTyp {
+						if (pn.sub&irMemFlagMask) == 0 {
 							stSub := pn.sub &^ irMemFlagMask
-							if stSub == loadSub && (stSub == irMemI32 || stSub == irMemI64 || stSub == irMemF32 || stSub == irMemF64) {
-								matchID = pn.arg1
-								matchSub = stSub
-								matchIsStore = true
+							stSz := uint32(irMemSizeBytes(stSub))
+							if sameAddr(pn.arg0, pn.imm32, loadAddr, loadOff) {
+								if pn.arg1 != railIRNoVal && int(pn.arg1) < len(f.nodes) && f.nodes[pn.arg1].typ == loadTyp &&
+									stSub == loadSub && (stSub == irMemI32 || stSub == irMemI64 || stSub == irMemF32 || stSub == irMemF64) {
+									matchID = pn.arg1
+									matchSub = stSub
+									matchIsStore = true
+								}
+								stopped = true
+								break
+							}
+							if disjointAddr(pn.arg0, pn.imm32, stSz, loadAddr, loadOff, loadSz) {
+								continue
 							}
 						}
 						stopped = true
 						break
 					}
-					if pn.op == irLoad && (pn.sub&irMemFlagMask) == 0 && pn.arg0 == loadAddr && pn.imm32 == loadOff {
+					if pn.op == irLoad && (pn.sub&irMemFlagMask) == 0 && sameAddr(pn.arg0, pn.imm32, loadAddr, loadOff) {
 						pSub := pn.sub &^ irMemFlagMask
 						if pSub == loadSub && pn.typ == loadTyp {
 							matchID = pid
