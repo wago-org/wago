@@ -778,7 +778,13 @@ func (e *irEmitter) computeUsesAndFusions() {
 						wantSub = irMemI64
 					}
 					if pn.op == irLoad && pn.sub == wantSub && pn.imm32 <= 0x7FFF_FFFF && !e.ir.nodes[pn.arg0].op.isConst() {
-						e.fused[prevEmit] = true
+						otherV := nd.arg0
+						if prevEmit == nd.arg0 {
+							otherV = nd.arg1
+						}
+						if !((nd.op == irI32Mul || nd.op == irI64Mul) && otherV != railIRNoVal && e.ir.nodes[otherV].op.isConst()) {
+							e.fused[prevEmit] = true
+						}
 					}
 				}
 			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && e.f.guardMode && e.f.cpuHas(shared.AMD64AVX) && e.useCount[prevEmit] == 1 &&
@@ -792,7 +798,13 @@ func (e *irEmitter) computeUsesAndFusions() {
 						wantSub = irMemF64
 					}
 					if pn.op == irLoad && pn.sub == wantSub && pn.imm32 <= 0x7FFF_FFFF && !e.ir.nodes[pn.arg0].op.isConst() {
-						e.fused[prevEmit] = true
+						otherV := nd.arg0
+						if prevEmit == nd.arg0 {
+							otherV = nd.arg1
+						}
+						if !((nd.op == irI32Mul || nd.op == irI64Mul) && otherV != railIRNoVal && e.ir.nodes[otherV].op.isConst()) {
+							e.fused[prevEmit] = true
+						}
 					}
 				}
 			}
@@ -1286,6 +1298,30 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 	case irI32Umulh, irI64Umulh:
 		w := nd.op == irI64Umulh
+		if !w && nd.arg1 != railIRNoVal {
+			if cNd := &e.ir.nodes[nd.arg1]; cNd.op == irConstI32 {
+				mag := uint32(cNd.imm64)
+				sh := byte(32) + nd.sub
+				if mag > 0x7FFF_FFFF && (mag&1) == 0 {
+					mag >>= 1
+					sh--
+				}
+				if mag <= 0x7FFF_FFFF && sh < 64 {
+					r0 := e.loadGP(nd.arg0, RAX)
+					d := e.destGP(nd, RAX)
+					srcOp := e.ir.nodes[nd.arg0].op
+					if srcOp == irParam || srcOp == irPhi || srcOp == irGlobalGet || srcOp == irCall || srcOp == irCallIndirect {
+						a.MovRegReg32(d, r0)
+						a.ImulRRI(d, d, int32(mag), true)
+					} else {
+						a.ImulRRI(d, r0, int32(mag), true)
+					}
+					a.ShiftImm(5, d, sh, true)
+					e.commitGP(nd, d)
+					return
+				}
+			}
+		}
 		r1 := e.loadGP(nd.arg1, RDX)
 		if r1 == RAX {
 			e.rdxVal = railIRNoVal
@@ -1694,10 +1730,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 		irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU:
 		cc := e.emitIntCompareToFlags(nid)
 		d := e.destGP(nd, RAX)
-		a.SetccAL(cc)
-		if d != RAX {
-			a.MovRegReg32(d, RAX)
-		}
+		a.SetccReg(cc, d)
 		e.commitGP(nd, d)
 
 	case irI32WrapI64:

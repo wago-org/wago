@@ -7629,9 +7629,10 @@ func (f *irFunc) lowerLoopConstDivRem() bool {
 						if !haveQ {
 							if !use64Magic {
 								cMag := uint16(len(f.nodes))
+								canImulImm := magic <= 0x7FFF_FFFF || (magic&1) == 0
 								f.nodes = append(f.nodes, irNode{
 									op: irConstI32, typ: mtI32, imm64: magic, block: bid,
-									physReg: regNone, homeSlot: railIRNoSlot, remat: false,
+									physReg: regNone, homeSlot: railIRNoSlot, remat: canImulImm,
 								})
 								newNodes = append(newNodes, cMag)
 								if !isRem {
