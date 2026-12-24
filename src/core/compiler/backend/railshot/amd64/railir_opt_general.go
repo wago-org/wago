@@ -2257,6 +2257,71 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 			case irI64ExtendI32S:
 				nd.op = irI64ExtendI32U
 				changed = true
+			case irI32LtS, irI32LeS, irI32GtS, irI32GeS, irI32LtU, irI32LeU, irI32GtU, irI32GeU, irI32Eq, irI32Ne:
+				if nd.arg1 != railIRNoVal && int(nd.arg1) < nNodes && f.nodes[nd.arg1].op == irConstI32 {
+					sc := int32(f.nodes[nd.arg1].imm64)
+					uc := uint32(f.nodes[nd.arg1].imm64)
+					u0 := ub[nd.arg0] // -1 if only branch-refined non-negative (so x in [0, 0x7fffffff])
+					res := int8(-1)
+					switch nd.op {
+					case irI32LtS:
+						if sc <= 0 {
+							res = 0
+						} else if u0 >= 0 && u0 < int64(sc) {
+							res = 1
+						}
+					case irI32LeS:
+						if sc < 0 {
+							res = 0
+						} else if u0 >= 0 && u0 <= int64(sc) {
+							res = 1
+						}
+					case irI32GtS:
+						if sc < 0 {
+							res = 1
+						} else if u0 >= 0 && u0 <= int64(sc) {
+							res = 0
+						}
+					case irI32GeS:
+						if sc <= 0 {
+							res = 1
+						} else if u0 >= 0 && u0 < int64(sc) {
+							res = 0
+						}
+					case irI32LtU:
+						if uc > 0x7fffffff || (u0 >= 0 && u0 < int64(uc)) {
+							res = 1
+						}
+					case irI32LeU:
+						if uc >= 0x7fffffff || (u0 >= 0 && u0 <= int64(uc)) {
+							res = 1
+						}
+					case irI32GtU:
+						if uc >= 0x7fffffff || (u0 >= 0 && u0 <= int64(uc)) {
+							res = 0
+						}
+					case irI32GeU:
+						if uc > 0x7fffffff || (u0 >= 0 && u0 < int64(uc)) {
+							res = 0
+						}
+					case irI32Eq:
+						if sc < 0 || (u0 >= 0 && int64(sc) > u0) {
+							res = 0
+						}
+					case irI32Ne:
+						if sc < 0 || (u0 >= 0 && int64(sc) > u0) {
+							res = 1
+						}
+					}
+					if res >= 0 {
+						nd.op = irConstI32
+						nd.arg0 = railIRNoVal
+						nd.arg1 = railIRNoVal
+						nd.imm64 = uint64(res)
+						nd.remat = true
+						changed = true
+					}
+				}
 			}
 			if newNodes != nil {
 				newNodes = append(newNodes, nid)

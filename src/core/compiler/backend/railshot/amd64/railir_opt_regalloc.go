@@ -1452,6 +1452,9 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 		loopHasCall := false
 		var loopWrittenGlobals uint64 // bitmask for globals 0..63
 		loopWritesHighGlobal := false
+		var loopCallWrittenGlobals uint64
+		loopCallWritesHighGlobal := false
+		loopHasUnknownGlobalCall := false
 		for bidInt, member := range inLoop {
 			if !member {
 				continue
@@ -1468,6 +1471,14 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 				}
 				if nd.op == irCall || nd.op == irCallIndirect {
 					loopHasCall = true
+					if nd.op == irCall && int(nd.imm32) < len(calleeClobbers) && calleeClobbers[nd.imm32].globalsValid {
+						loopCallWrittenGlobals |= calleeClobbers[nd.imm32].writtenGlobals
+						if calleeClobbers[nd.imm32].writesHighGlobal {
+							loopCallWritesHighGlobal = true
+						}
+					} else {
+						loopHasUnknownGlobalCall = true
+					}
 				} else if nd.op == irStore {
 					if loopStoreCount < len(loopStores) {
 						loopStores[loopStoreCount] = loopStoreInfo{
@@ -1482,6 +1493,7 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 				} else if nd.op == irMemGrow {
 					loopHasCall = true
 					loopHasUnknownStore = true
+					loopHasUnknownGlobalCall = true
 				} else if nd.op == irMemCopy || nd.op == irMemFill {
 					loopHasUnknownStore = true
 				} else if nd.op == irGlobalSet {
@@ -1493,6 +1505,49 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 				}
 			}
 		}
+		// Helper: unwrap `base + const` or `base - const` for modular-arithmetic disjointness.
+		unwrapBaseConst := func(v uint16) (uint16, int32) {
+			if v == railIRNoVal || int(v) >= len(f.nodes) {
+				return v, 0
+			}
+			vn := &f.nodes[v]
+			if vn.op == irI32Add {
+				if vn.arg1 != railIRNoVal && f.nodes[vn.arg1].op == irConstI32 {
+					return vn.arg0, int32(f.nodes[vn.arg1].imm64)
+				}
+				if vn.arg0 != railIRNoVal && f.nodes[vn.arg0].op == irConstI32 {
+					return vn.arg1, int32(f.nodes[vn.arg0].imm64)
+				}
+			} else if vn.op == irI32Sub && vn.arg1 != railIRNoVal && f.nodes[vn.arg1].op == irConstI32 {
+				return vn.arg0, -int32(f.nodes[vn.arg1].imm64)
+			}
+			return v, 0
+		}
+		// Helper: match `base + (idx << sh)` (or `base + idx`) where `(idx << sh)` is in [0, 0x7FFF_FFFF].
+		matchBaseNonNegIdx := func(v uint16) (uint16, bool) {
+			if v == railIRNoVal || int(v) >= len(f.nodes) {
+				return railIRNoVal, false
+			}
+			vn := &f.nodes[v]
+			if vn.op != irI32Add || vn.arg0 == railIRNoVal || vn.arg1 == railIRNoVal {
+				return railIRNoVal, false
+			}
+			checkIdx := func(idxV uint16) bool {
+				in := &f.nodes[idxV]
+				if in.op == irI32Shl && in.arg1 != railIRNoVal && f.nodes[in.arg1].op == irConstI32 {
+					sh := int(f.nodes[in.arg1].imm64 & 31)
+					return sh >= 1 && sh <= 3 && f.irKnownLZ32(in.arg0) >= sh+1
+				}
+				return f.irKnownLZ32(idxV) >= 1
+			}
+			if checkIdx(vn.arg1) {
+				return vn.arg0, true
+			}
+			if checkIdx(vn.arg0) {
+				return vn.arg1, true
+			}
+			return railIRNoVal, false
+		}
 		loadUnaliased := func(ld *irNode) bool {
 			if loopHasCall || loopHasUnknownStore {
 				return false
@@ -1500,18 +1555,32 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 			if loopStoreCount == 0 {
 				return true
 			}
+			ldSz := uint64(irMemSizeBytes(ld.sub &^ irMemFlagMask))
 			ldStart := uint64(ld.imm32)
-			ldEnd := ldStart + uint64(irMemSizeBytes(ld.sub&^irMemFlagMask))
+			ldEnd := ldStart + ldSz
+			ldBase, ldAdd := unwrapBaseConst(ld.arg0)
+			// Modular header offset: ldMod = int64(ldAdd) + int64(ld.imm32).
+			// When -0x7FFF_0000 <= ldMod <= -int64(ldSz), the loaded header sits
+			// strictly before `ldBase` (mod 2^32) and is 100% disjoint from any
+			// store at `[ldBase + off]` with `off in [0, 0x7FFF_FFFF]`.
+			ldMod := int64(ldAdd) + int64(ld.imm32)
+			ldIsNegHeader := ldMod <= -int64(ldSz) && ldMod >= -0x7FFF_0000 && ld.imm32 <= 0x1000
 			for i := 0; i < loopStoreCount; i++ {
 				st := loopStores[i]
-				if st.base != ld.arg0 {
+				if st.base == ld.arg0 {
+					stStart := uint64(st.off)
+					stEnd := stStart + uint64(st.sz)
+					if stEnd <= ldStart || ldEnd <= stStart {
+						continue
+					}
 					return false
 				}
-				stStart := uint64(st.off)
-				stEnd := stStart + uint64(st.sz)
-				if !(stEnd <= ldStart || ldEnd <= stStart) {
-					return false
+				if ldIsNegHeader && st.off <= 0x1000 {
+					if stBase, ok := matchBaseNonNegIdx(st.base); ok && stBase == ldBase {
+						continue
+					}
 				}
+				return false
 			}
 			return true
 		}
@@ -1580,11 +1649,11 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 			} else if nd.op == irGlobalGet {
 				if nd.sub == 1 {
 					canHoist = true
-				} else if !loopHasCall {
+				} else if !loopHasUnknownGlobalCall {
 					if nd.imm32 < 64 {
-						canHoist = (loopWrittenGlobals & (1 << nd.imm32)) == 0
+						canHoist = ((loopWrittenGlobals | loopCallWrittenGlobals) & (1 << nd.imm32)) == 0
 					} else {
-						canHoist = !loopWritesHighGlobal
+						canHoist = !loopWritesHighGlobal && !loopCallWritesHighGlobal
 					}
 				}
 			}
@@ -1632,14 +1701,27 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 									canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1)
 								}
 							}
+						} else if (nd.op == irI32DivS || nd.op == irI32DivU || nd.op == irI32RemS || nd.op == irI32RemU ||
+							nd.op == irI64DivS || nd.op == irI64DivU || nd.op == irI64RemS || nd.op == irI64RemU) &&
+							nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op.isConst() {
+							c := f.nodes[nd.arg1].imm64
+							safeDiv := c != 0
+							if nd.op == irI32DivS && int32(c) == -1 {
+								safeDiv = false
+							} else if nd.op == irI64DivS && int64(c) == -1 {
+								safeDiv = false
+							}
+							if safeDiv {
+								canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1)
+							}
 						} else if nd.op == irGlobalGet {
 							if nd.sub == 1 {
 								canHoist = true
-							} else if !loopHasCall {
+							} else if !loopHasUnknownGlobalCall {
 								if nd.imm32 < 64 {
-									canHoist = (loopWrittenGlobals & (1 << nd.imm32)) == 0
+									canHoist = ((loopWrittenGlobals | loopCallWrittenGlobals) & (1 << nd.imm32)) == 0
 								} else {
-									canHoist = !loopWritesHighGlobal
+									canHoist = !loopWritesHighGlobal && !loopCallWritesHighGlobal
 								}
 							}
 						}

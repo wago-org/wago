@@ -4408,7 +4408,14 @@ func tryCompileRailIR(
 	if ir.mergeSinglePredBlocks() {
 		idomValid = false
 	}
-	ir.peepholeKnownNonNeg()
+	if ir.peepholeKnownNonNeg() {
+		if ir.threadConstBranchEdges() {
+			idomValid = false
+			if ir.mergeSinglePredBlocks() {
+				idomValid = false
+			}
+		}
+	}
 	if ir.ifConvertDiamonds() {
 		idomValid = false
 		if ir.mergeSinglePredBlocks() {
