@@ -1561,6 +1561,20 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool) {
 						canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1)
 					}
 				}
+			} else if (nd.op == irI32DivS || nd.op == irI32DivU || nd.op == irI32RemS || nd.op == irI32RemU ||
+				nd.op == irI64DivS || nd.op == irI64DivU || nd.op == irI64RemS || nd.op == irI64RemU) &&
+				nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op.isConst() {
+				// Non-trapping constant div/rem is pure and safe to hoist out of loops!
+				c := f.nodes[nd.arg1].imm64
+				safeDiv := c != 0
+				if nd.op == irI32DivS && int32(c) == -1 {
+					safeDiv = false
+				} else if nd.op == irI64DivS && int64(c) == -1 {
+					safeDiv = false
+				}
+				if safeDiv {
+					canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1)
+				}
 			} else if nd.op == irLoad && !sawEffectOrTrap && loadUnaliased(nd) {
 				canHoist = isInvariant(nd.arg0)
 			} else if nd.op == irGlobalGet {

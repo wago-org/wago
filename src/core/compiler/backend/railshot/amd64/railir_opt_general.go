@@ -1847,6 +1847,153 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		}
 	}
 
+	// Branch-refined non-negativity: if a single-pred block `s` is only entered
+	// when `x >=s 0` (e.g. `if (x > 0)` / `while (x > 0)`), then `x` is known
+	// non-negative in `s` and every block dominated by `s`!
+	type blkFact struct {
+		blk uint16
+		val uint16
+	}
+	var facts [32]blkFact
+	nFacts := 0
+	extractNonNeg := func(condID uint16, takeTrue bool) uint16 {
+		if condID == railIRNoVal || int(condID) >= nNodes {
+			return railIRNoVal
+		}
+		cn := &f.nodes[condID]
+		if cn.dead {
+			return railIRNoVal
+		}
+		op := cn.op
+		if !takeTrue {
+			op = invertIntCmpOp(op)
+		}
+		var x, cID uint16 = railIRNoVal, railIRNoVal
+		if cn.arg1 != railIRNoVal && int(cn.arg1) < nNodes && f.nodes[cn.arg1].op == irConstI32 {
+			x, cID = cn.arg0, cn.arg1
+		} else if cn.arg0 != railIRNoVal && int(cn.arg0) < nNodes && f.nodes[cn.arg0].op == irConstI32 {
+			x, cID = cn.arg1, cn.arg0
+			op = swapIntCmpOp(op)
+		} else {
+			return railIRNoVal
+		}
+		if x == railIRNoVal || int(x) >= nNodes || f.nodes[x].typ != mtI32 {
+			return railIRNoVal
+		}
+		sc := int32(f.nodes[cID].imm64)
+		uc := uint32(f.nodes[cID].imm64)
+		switch op {
+		case irI32GtS:
+			if sc >= -1 {
+				return x
+			}
+		case irI32GeS:
+			if sc >= 0 {
+				return x
+			}
+		case irI32LtU:
+			if uc <= 0x80000000 {
+				return x
+			}
+		case irI32LeU:
+			if uc <= 0x7fffffff {
+				return x
+			}
+		}
+		return railIRNoVal
+	}
+	for _, pid := range f.rpo {
+		pb := &f.blocks[pid]
+		if pb.term != irTermBranch || pb.termCond == railIRNoVal || pb.succ0 == pb.succ1 {
+			continue
+		}
+		if pb.succ0 != railIRNoBlock && len(f.blocks[pb.succ0].preds) == 1 && nFacts < len(facts) {
+			if x := extractNonNeg(pb.termCond, true); x != railIRNoVal && nonNeg[x] == 0 {
+				facts[nFacts] = blkFact{blk: pb.succ0, val: x}
+				nFacts++
+			}
+		}
+		if pb.succ1 != railIRNoBlock && len(f.blocks[pb.succ1].preds) == 1 && nFacts < len(facts) {
+			if x := extractNonNeg(pb.termCond, false); x != railIRNoVal && nonNeg[x] == 0 {
+				facts[nFacts] = blkFact{blk: pb.succ1, val: x}
+				nFacts++
+			}
+		}
+	}
+
+	var idom []int
+	var rpoIdx []int
+	if nFacts > 0 {
+		nBlocks := len(f.blocks)
+		rpoIdx = irArenaMakeNoZero[int](f.tmpArena, nBlocks)
+		idom = irArenaMakeNoZero[int](f.tmpArena, nBlocks)
+		for i := 0; i < nBlocks; i++ {
+			rpoIdx[i] = -1
+			idom[i] = -1
+		}
+		for i, bid := range f.rpo {
+			rpoIdx[bid] = i
+		}
+		idom[f.rpo[0]] = int(f.rpo[0])
+		intersect := func(a, b int) int {
+			for a != b {
+				for rpoIdx[a] > rpoIdx[b] {
+					a = idom[a]
+				}
+				for rpoIdx[b] > rpoIdx[a] {
+					b = idom[b]
+				}
+			}
+			return a
+		}
+		for ch := true; ch; {
+			ch = false
+			for ri := 1; ri < len(f.rpo); ri++ {
+				bid := f.rpo[ri]
+				newIdom := -1
+				for _, p := range f.blocks[bid].preds {
+					if rpoIdx[p] < 0 || idom[p] < 0 {
+						continue
+					}
+					if newIdom < 0 {
+						newIdom = int(p)
+					} else {
+						newIdom = intersect(int(p), newIdom)
+					}
+				}
+				if newIdom >= 0 && idom[bid] != newIdom {
+					idom[bid] = newIdom
+					ch = true
+				}
+			}
+		}
+	}
+	isNonNegInBlk := func(v, bid uint16) bool {
+		if nonNeg[v] != 0 {
+			return true
+		}
+		if nFacts == 0 {
+			return false
+		}
+		for fi := 0; fi < nFacts; fi++ {
+			if facts[fi].val != v {
+				continue
+			}
+			domBlk := int(facts[fi].blk)
+			cur := int(bid)
+			for cur >= 0 {
+				if cur == domBlk {
+					return true
+				}
+				if idom[cur] == cur {
+					break
+				}
+				cur = idom[cur]
+			}
+		}
+		return false
+	}
+
 	changed := false
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
@@ -1856,7 +2003,7 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		var newNodes []uint16
 		for i, nid := range b.nodes {
 			nd := &f.nodes[nid]
-			if nd.dead || nd.arg0 == railIRNoVal || int(nd.arg0) >= nNodes || nonNeg[nd.arg0] == 0 {
+			if nd.dead || nd.arg0 == railIRNoVal || int(nd.arg0) >= nNodes || !isNonNegInBlk(nd.arg0, bid) {
 				if newNodes != nil {
 					newNodes = append(newNodes, nid)
 				}

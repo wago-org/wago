@@ -1226,6 +1226,21 @@ func (e *irEmitter) emitNode(nid uint16) {
 			e.commitGP(nd, d)
 			return
 		}
+		aNd := &e.ir.nodes[nd.arg0]
+		if ((aNd.op == irConstI32 && !w) || (aNd.op == irConstI64 && w)) && aNd.imm64 == 0 {
+			r1 := e.loadGP(nd.arg1, RAX)
+			if d != r1 {
+				if w {
+					a.MovReg64(d, r1)
+				} else {
+					a.MovRegReg32(d, r1)
+				}
+			}
+			a.Neg(d, w)
+			e.zfVal, e.zfWidth = nid, w
+			e.commitGP(nd, d)
+			return
+		}
 		bNd := &e.ir.nodes[nd.arg1]
 		if (bNd.op == irConstI32 && !w) || (bNd.op == irConstI64 && w && int64(bNd.imm64) >= -0x7FFF_FFFF && int64(bNd.imm64) <= 0x7FFF_FFFF) {
 			r0 := e.loadGP(nd.arg0, RAX)
