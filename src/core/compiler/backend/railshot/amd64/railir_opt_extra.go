@@ -3512,6 +3512,10 @@ func (f *irFunc) foldUnrolledConstants() bool {
 									arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
 									block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
 								})
+								b.nodes = append(b.nodes, 0)
+								copy(b.nodes[ni+1:], b.nodes[ni:])
+								b.nodes[ni] = cID
+								ni++
 								nd = &f.nodes[nid]
 								nd.arg0 = base
 								nd.arg1 = cID
@@ -3567,6 +3571,10 @@ func (f *irFunc) foldUnrolledConstants() bool {
 								arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
 								block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
 							})
+							b.nodes = append(b.nodes, 0)
+							copy(b.nodes[ni+1:], b.nodes[ni:])
+							b.nodes[ni] = cID
+							ni++
 							nd = &f.nodes[nid]
 							nd.op = irI32Add
 							nd.arg0 = mulID
@@ -3609,6 +3617,10 @@ func (f *irFunc) foldUnrolledConstants() bool {
 								arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
 								block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
 							})
+							b.nodes = append(b.nodes, 0)
+							copy(b.nodes[ni+1:], b.nodes[ni:])
+							b.nodes[ni] = cID
+							ni++
 							nd = &f.nodes[nid]
 							nd.op = irI32Add
 							nd.arg0 = shlID

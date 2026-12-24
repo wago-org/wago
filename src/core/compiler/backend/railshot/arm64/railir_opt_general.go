@@ -864,7 +864,9 @@ func (f *irFunc) foldKnownBoundOffsets() {
 
 	foldedConstBranch := false
 	for _, bid := range f.rpo {
-		for _, nid := range f.blocks[bid].nodes {
+		b := &f.blocks[bid]
+		for ni := 0; ni < len(b.nodes); ni++ {
+			nid := b.nodes[ni]
 			nd := &f.nodes[nid]
 			if nd.dead {
 				continue
@@ -918,6 +920,10 @@ func (f *irFunc) foldKnownBoundOffsets() {
 							arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
 							block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
 						})
+						b.nodes = append(b.nodes, 0)
+						copy(b.nodes[ni+1:], b.nodes[ni:])
+						b.nodes[ni] = cID
+						ni++
 						nd = &f.nodes[nid]
 						nd.op = newOp
 						nd.arg1 = cID
