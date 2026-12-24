@@ -24,7 +24,7 @@ var errRailIRFallback = errors.New("railir: fallback to level 1")
 const (
 	railIRMaxNodes  = 60000
 	railIRMaxBlocks = 8192
-	railIRMaxLocals = 256
+	railIRMaxLocals = 1024
 	railIRNoVal     = uint16(0xFFFF)
 	railIRNoBlock   = uint16(0xFFFF)
 	railIRNoSlot    = int16(-1)
