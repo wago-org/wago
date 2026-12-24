@@ -20,6 +20,10 @@ const (
 	rDagAccXor
 	rDagAccOr
 	rDagAccAnd
+	rDagAccMinS
+	rDagAccMaxS
+	rDagAccMinU
+	rDagAccMaxU
 )
 
 type rDagOpKind uint8
@@ -348,38 +352,82 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 				return plan, false
 			}
 		} else if bn.op == irSelect {
-			// Conditional accumulation: select(acc op expr, acc, cond) or select(acc, acc op expr, cond).
-			var updID uint16
-			if bn.arg1 == ap.id && bn.arg0 != ap.id {
-				updID = bn.arg0
-				spec.condTrue = true
-			} else if bn.arg0 == ap.id && bn.arg1 != ap.id {
-				updID = bn.arg1
-				spec.condTrue = false
-			} else {
-				return plan, false
+			// Check min/max reduction first: select(expr, acc, cmp(expr, acc)) or select(acc, expr, cmp(acc, expr)).
+			matchedMinMax := false
+			if (bn.arg0 == ap.id || bn.arg1 == ap.id) && bn.arg0 != bn.arg1 && bn.arg2 != railIRNoVal && int(bn.arg2) < len(f.nodes) {
+				cn := &f.nodes[bn.arg2]
+				if !cn.dead && cn.block == bodyID &&
+					((cn.op >= irI32LtS && cn.op <= irI32GeU) &&
+						((cn.arg0 == ap.id && cn.arg1 == bn.arg0) || (cn.arg0 == ap.id && cn.arg1 == bn.arg1) ||
+							(cn.arg1 == ap.id && cn.arg0 == bn.arg0) || (cn.arg1 == ap.id && cn.arg0 == bn.arg1))) {
+					exprV := bn.arg0
+					accOnTrue := false
+					if bn.arg0 == ap.id {
+						exprV = bn.arg1
+						accOnTrue = true
+					}
+					// Normalize cmp so LHS is exprV, RHS is ap.id, and condition means "pick exprV".
+					op := cn.op
+					if cn.arg0 == ap.id {
+						op = swapIntCmpOp(op)
+					}
+					if accOnTrue {
+						op = invertIntCmpOp(op)
+					}
+					switch op {
+					case irI32LtS, irI32LeS:
+						spec.op = rDagAccMinS
+						spec.exprRoot = exprV
+						matchedMinMax = true
+					case irI32GtS, irI32GeS:
+						spec.op = rDagAccMaxS
+						spec.exprRoot = exprV
+						matchedMinMax = true
+					case irI32LtU, irI32LeU:
+						spec.op = rDagAccMinU
+						spec.exprRoot = exprV
+						matchedMinMax = true
+					case irI32GtU, irI32GeU:
+						spec.op = rDagAccMaxU
+						spec.exprRoot = exprV
+						matchedMinMax = true
+					}
+				}
 			}
-			if updID == railIRNoVal || int(updID) >= len(f.nodes) {
-				return plan, false
+			if !matchedMinMax {
+				// Conditional accumulation: select(acc op expr, acc, cond) or select(acc, acc op expr, cond).
+				var updID uint16
+				if bn.arg1 == ap.id && bn.arg0 != ap.id {
+					updID = bn.arg0
+					spec.condTrue = true
+				} else if bn.arg0 == ap.id && bn.arg1 != ap.id {
+					updID = bn.arg1
+					spec.condTrue = false
+				} else {
+					return plan, false
+				}
+				if updID == railIRNoVal || int(updID) >= len(f.nodes) {
+					return plan, false
+				}
+				un := &f.nodes[updID]
+				if un.dead || un.block != bodyID {
+					return plan, false
+				}
+				aop, ok := matchAssocOp(un.op)
+				if !ok || aop == rDagAccAnd {
+					return plan, false
+				}
+				if un.arg0 == ap.id {
+					spec.op = aop
+					spec.exprRoot = un.arg1
+				} else if un.arg1 == ap.id {
+					spec.op = aop
+					spec.exprRoot = un.arg0
+				} else {
+					return plan, false
+				}
+				spec.condRoot = bn.arg2
 			}
-			un := &f.nodes[updID]
-			if un.dead || un.block != bodyID {
-				return plan, false
-			}
-			aop, ok := matchAssocOp(un.op)
-			if !ok || aop == rDagAccAnd {
-				return plan, false
-			}
-			if un.arg0 == ap.id {
-				spec.op = aop
-				spec.exprRoot = un.arg1
-			} else if un.arg1 == ap.id {
-				spec.op = aop
-				spec.exprRoot = un.arg0
-			} else {
-				return plan, false
-			}
-			spec.condRoot = bn.arg2
 		} else {
 			return plan, false
 		}
@@ -1230,14 +1278,19 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		a.AluRR(0x29, pr, RAX, false)
 	}
 
-	// Step 4: Load all hoisted constants/invariants into XMM low lanes FIRST (while
-	// upper YMM bits are clean to avoid AVX-SSE transition stalls), then splat to
-	// 256-bit YMM and initialize accumulators/masks with pure VEX instructions.
+	// Step 4: Load all hoisted constants/invariants and min/max initial accumulators into
+	// XMM low lanes FIRST (while upper YMM bits are clean to avoid AVX-SSE transition stalls),
+	// then splat to 256-bit YMM and initialize accumulators/masks with pure VEX instructions.
 	hasHoisted := false
 	for i := 0; i < nNodes; i++ {
 		if nodes[i].kind == rDagConst || nodes[i].kind == rDagInv {
 			hasHoisted = true
 			break
+		}
+	}
+	for i := 0; i < plan.nAcc; i++ {
+		if plan.accs[i].op >= rDagAccMinS {
+			a.MovGprToXmm(accYMM[i], accRegs[i], false)
 		}
 	}
 	if hasHoisted {
@@ -1285,7 +1338,10 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		a.YPxor(zeroYMM, zeroYMM, zeroYMM)
 	}
 	for i := 0; i < plan.nAcc; i++ {
-		if plan.accs[i].op == rDagAccAnd {
+		if plan.accs[i].op >= rDagAccMinS {
+			a.YPshufd(accYMM[i], accYMM[i], 0)
+			a.YInsertI128(accYMM[i], accYMM[i], accYMM[i], 1)
+		} else if plan.accs[i].op == rDagAccAnd {
 			a.YPcmpeqd(accYMM[i], accYMM[i], accYMM[i])
 		} else {
 			a.YPxor(accYMM[i], accYMM[i], accYMM[i])
@@ -1399,6 +1455,14 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				a.YPor(accYMM[i], accYMM[i], vrExpr)
 			case rDagAccAnd:
 				a.YPand(accYMM[i], accYMM[i], vrExpr)
+			case rDagAccMinS:
+				a.YPminsd(accYMM[i], accYMM[i], vrExpr)
+			case rDagAccMaxS:
+				a.YPmaxsd(accYMM[i], accYMM[i], vrExpr)
+			case rDagAccMinU:
+				a.YPminud(accYMM[i], accYMM[i], vrExpr)
+			case rDagAccMaxU:
+				a.YPmaxud(accYMM[i], accYMM[i], vrExpr)
 			}
 		} else {
 			vrMask := nodeVReg[condIdx[i]]
@@ -1445,6 +1509,14 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				a.YPor(v, v, scratchYMM)
 			case rDagAccAnd:
 				a.YPand(v, v, scratchYMM)
+			case rDagAccMinS:
+				a.YPminsd(v, v, scratchYMM)
+			case rDagAccMaxS:
+				a.YPmaxsd(v, v, scratchYMM)
+			case rDagAccMinU:
+				a.YPminud(v, v, scratchYMM)
+			case rDagAccMaxU:
+				a.YPmaxud(v, v, scratchYMM)
 			}
 		}
 		a.YExtractI128(scratchYMM, v, 1)
@@ -1456,6 +1528,10 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	}
 	a.VZeroUpper()
 	for i := 0; i < plan.nAcc; i++ {
+		if plan.accs[i].op >= rDagAccMinS {
+			a.MovXmmToGpr(accRegs[i], accYMM[i], false)
+			continue
+		}
 		a.MovXmmToGpr(RAX, accYMM[i], false)
 		switch plan.accs[i].op {
 		case rDagAccSum:
