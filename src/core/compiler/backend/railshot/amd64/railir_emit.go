@@ -1584,6 +1584,34 @@ func (e *irEmitter) emitNode(nid uint16) {
 				return
 			}
 			if fNd.op == irLoad {
+				otherNd := &e.ir.nodes[otherV]
+				if (!w && otherNd.op == irConstI32) || (w && otherNd.op == irConstI64 && int64(otherNd.imm64) >= -0x8000_0000 && int64(otherNd.imm64) <= 0x7FFF_FFFF) {
+					rAddr := e.loadGP(fNd.arg0, RDX)
+					sz := 4
+					if w {
+						sz = 8
+					}
+					if fNd.sub&irMemConstBaseFlag != 0 {
+						rBase := e.ir.nodes[fNd.arg2].physReg
+						scale := (fNd.sub & irMemScaleMask) >> irMemScaleShift
+						a.LoadIdxScaled(d, rBase, rAddr, scale, int32(fNd.imm32), sz, false, w)
+					} else {
+						a.LoadIdx(d, RBX, rAddr, int32(fNd.imm32), sz, false, w)
+					}
+					imm := int32(otherNd.imm64)
+					if imm == 1 {
+						a.Inc(d, w)
+						e.zfVal, e.zfWidth = nid, w
+					} else if imm == -1 {
+						a.Dec(d, w)
+						e.zfVal, e.zfWidth = nid, w
+					} else if imm != 0 {
+						a.AluRI(0, d, imm, w)
+						e.zfVal, e.zfWidth = nid, w
+					}
+					e.commitGP(nd, d)
+					return
+				}
 				rOther := e.loadGP(otherV, RAX)
 				rAddr := e.loadGP(fNd.arg0, RDX)
 				if d != rOther {
@@ -2075,6 +2103,32 @@ func (e *irEmitter) emitNode(nid uint16) {
 				fV, otherV = nd.arg0, nd.arg1
 			}
 			fNd := &e.ir.nodes[fV]
+			otherNd := &e.ir.nodes[otherV]
+			if (!w && otherNd.op == irConstI32) || (w && otherNd.op == irConstI64 && int64(otherNd.imm64) >= -0x8000_0000 && int64(otherNd.imm64) <= 0x7FFF_FFFF) {
+				rAddr := e.loadGP(fNd.arg0, RDX)
+				sz := 4
+				if w {
+					sz = 8
+				}
+				if fNd.sub&irMemConstBaseFlag != 0 {
+					rBase := e.ir.nodes[fNd.arg2].physReg
+					scale := (fNd.sub & irMemScaleMask) >> irMemScaleShift
+					a.LoadIdxScaled(d, rBase, rAddr, scale, int32(fNd.imm32), sz, false, w)
+				} else {
+					a.LoadIdx(d, RBX, rAddr, int32(fNd.imm32), sz, false, w)
+				}
+				imm := int32(otherNd.imm64)
+				if (nd.op == irI32And || nd.op == irI64And) && uint32(imm) == 0xFF && (!w || otherNd.imm64 == 0xFF) {
+					a.Movzx8(d, d, false)
+				} else if (nd.op == irI32And || nd.op == irI64And) && uint32(imm) == 0xFFFF && (!w || otherNd.imm64 == 0xFFFF) {
+					a.Movzx16(d, d, false)
+				} else {
+					a.AluRI(riDigit, d, imm, w)
+					e.zfVal, e.zfWidth = nid, w
+				}
+				e.commitGP(nd, d)
+				return
+			}
 			rOther := e.loadGP(otherV, RAX)
 			rAddr := e.loadGP(fNd.arg0, RDX)
 			if d != rOther {
@@ -4552,6 +4606,14 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 			if tMoves {
 				e.emitEdgeMoves(bid, b.succ0)
 			}
+		} else if tMoves && e.ir.blocks[b.succ0].isLoopHdr && !e.ir.blocks[b.succ1].isLoopHdr {
+			stub := -1
+			if fMoves {
+				stub = e.addColdStub(bid, b.succ1)
+			}
+			emitJccTo(invertCond(trueCC), b.succ1, stub)
+			e.emitEdgeMoves(bid, b.succ0)
+			emitJmpTo(b.succ0)
 		} else {
 			stub := -1
 			if tMoves {

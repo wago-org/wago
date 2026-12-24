@@ -2028,18 +2028,43 @@ func (f *irFunc) promoteLoopMemScalars(
 		return !op.isPure()
 	}
 
+	canonMem := func(arg0 uint16, imm32 uint32) (uint16, uint64, bool) {
+		if arg0 == railIRNoVal || int(arg0) >= len(f.nodes) {
+			return railIRNoVal, 0, false
+		}
+		base := arg0
+		off := uint64(imm32)
+		bn := &f.nodes[base]
+		if bn.op == irI32Add && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal {
+			a0, a1 := &f.nodes[bn.arg0], &f.nodes[bn.arg1]
+			if a1.op == irConstI32 && !a0.op.isConst() && uint32(a1.imm64) <= 0x10000 {
+				base = bn.arg0
+				off += uint64(uint32(a1.imm64))
+			} else if a0.op == irConstI32 && !a1.op.isConst() && uint32(a0.imm64) <= 0x10000 {
+				base = bn.arg1
+				off += uint64(uint32(a0.imm64))
+			}
+		}
+		if !isInv(base) || f.nodes[base].op.isConst() {
+			return railIRNoVal, 0, false
+		}
+		return base, off, true
+	}
+
 	type slotKey struct {
 		base uint16
-		off  uint32
+		off  uint64
 		sub  uint8
 		typ  machineType
 	}
 	type slotCand struct {
-		key      slotKey
-		loads    int
-		stores   int
-		firstIdx int
-		firstSt  int
+		key       slotKey
+		rawArg0   uint16
+		rawImm32  uint32
+		loads     int
+		stores    int
+		firstIdx  int
+		firstSt   int
 	}
 	var cands []slotCand
 	for idx, nid := range hdr.nodes {
@@ -2047,14 +2072,18 @@ func (f *irFunc) promoteLoopMemScalars(
 		if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemFlagMask != 0 {
 			continue
 		}
-		if !isFullWordSub(nd.sub) || !isInv(nd.arg0) || f.nodes[nd.arg0].op.isConst() {
+		if !isFullWordSub(nd.sub) {
+			continue
+		}
+		cBase, cOff, ok := canonMem(nd.arg0, nd.imm32)
+		if !ok {
 			continue
 		}
 		typ := nd.typ
 		if nd.op == irStore {
 			typ = f.nodes[nd.arg1].typ
 		}
-		k := slotKey{base: nd.arg0, off: nd.imm32, sub: nd.sub, typ: typ}
+		k := slotKey{base: cBase, off: cOff, sub: nd.sub, typ: typ}
 		found := -1
 		for i := range cands {
 			if cands[i].key == k {
@@ -2063,10 +2092,10 @@ func (f *irFunc) promoteLoopMemScalars(
 			}
 		}
 		if found < 0 {
-			if len(cands) >= 8 {
+			if len(cands) >= 12 {
 				continue
 			}
-			cands = append(cands, slotCand{key: k, firstIdx: idx, firstSt: -1})
+			cands = append(cands, slotCand{key: k, rawArg0: nd.arg0, rawImm32: nd.imm32, firstIdx: idx, firstSt: -1})
 			found = len(cands) - 1
 		}
 		if nd.op == irLoad {
@@ -2082,43 +2111,76 @@ func (f *irFunc) promoteLoopMemScalars(
 	promoted := 0
 	var remap map[uint16]uint16
 	for _, c := range cands {
-		if promoted >= 2 || len(f.nodes) >= railIRMaxNodes-8 {
+		if promoted >= 4 || len(f.nodes) >= railIRMaxNodes-8 {
 			break
 		}
 		if c.stores == 0 || (c.loads == 0 && c.stores < 2) {
 			continue
 		}
 		cSz := uint64(irMemSizeBytes(c.key.sub))
-		cStart := uint64(c.key.off)
+		cStart := c.key.off
 		cEnd := cStart + cSz
+		cRawEnd := uint64(c.rawImm32) + cSz
+
+		maxCheckedEnd := cRawEnd
+		for idx, nid := range hdr.nodes {
+			if idx > c.firstSt {
+				break
+			}
+			nd := &f.nodes[nid]
+			if !nd.dead && (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && nd.arg0 == c.rawArg0 {
+				if e := uint64(nd.imm32) + uint64(irMemSizeBytes(nd.sub)); e > maxCheckedEnd {
+					maxCheckedEnd = e
+				}
+			}
+		}
 
 		ok := true
-		for _, nid := range hdr.nodes {
+		for idx, nid := range hdr.nodes {
 			nd := &f.nodes[nid]
 			if nd.dead {
 				continue
 			}
-			isMatch := (nd.op == irLoad || nd.op == irStore) && nd.sub == c.key.sub &&
-				nd.arg0 == c.key.base && nd.imm32 == c.key.off &&
-				((nd.op == irLoad && nd.typ == c.key.typ) || (nd.op == irStore && f.nodes[nd.arg1].typ == c.key.typ))
-			if isMatch {
+			if nd.op == irLoad || nd.op == irStore {
+				if nd.sub&irMemFlagMask != 0 {
+					ok = false
+					break
+				}
+				oBase, oStart, cok := canonMem(nd.arg0, nd.imm32)
+				if !cok || oBase != c.key.base {
+					ok = false
+					break
+				}
+				if oStart == cStart && nd.sub == c.key.sub &&
+					((nd.op == irLoad && nd.typ == c.key.typ) || (nd.op == irStore && f.nodes[nd.arg1].typ == c.key.typ)) {
+					continue
+				}
+				oEnd := oStart + uint64(irMemSizeBytes(nd.sub))
+				if cEnd > 0x1000_0000 || oEnd > 0x1000_0000 || !(oEnd <= cStart || cEnd <= oStart) {
+					ok = false
+					break
+				}
+				if idx < c.firstIdx && nd.op == irStore {
+					if nd.arg0 != c.rawArg0 || cRawEnd > uint64(nd.imm32)+uint64(irMemSizeBytes(nd.sub)) {
+						ok = false
+						break
+					}
+				}
+				if idx > c.firstSt {
+					if nd.arg0 != c.rawArg0 || uint64(nd.imm32)+uint64(irMemSizeBytes(nd.sub)) > maxCheckedEnd {
+						ok = false
+						break
+					}
+				}
 				continue
 			}
-			if mayTrapOther(nd.op) {
+			if idx < c.firstIdx && mayTrapOther(nd.op) {
 				ok = false
 				break
 			}
-			if nd.op == irLoad || nd.op == irStore {
-				if nd.arg0 != c.key.base || nd.sub&irMemFlagMask != 0 {
-					ok = false
-					break
-				}
-				oStart := uint64(nd.imm32)
-				oEnd := oStart + uint64(irMemSizeBytes(nd.sub))
-				if !(oEnd <= cStart || cEnd <= oStart) {
-					ok = false
-					break
-				}
+			if idx > c.firstSt && mayTrapOther(nd.op) {
+				ok = false
+				break
 			}
 		}
 		if !ok {
@@ -2127,8 +2189,8 @@ func (f *irFunc) promoteLoopMemScalars(
 
 		vInit := uint16(len(f.nodes))
 		f.nodes = append(f.nodes, irNode{
-			op: irLoad, typ: c.key.typ, sub: c.key.sub, arg0: c.key.base, arg1: railIRNoVal,
-			arg2: railIRNoVal, imm32: c.key.off, block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+			op: irLoad, typ: c.key.typ, sub: c.key.sub, arg0: c.rawArg0, arg1: railIRNoVal,
+			arg2: railIRNoVal, imm32: c.rawImm32, block: preID, physReg: regNone, homeSlot: railIRNoSlot,
 		})
 		pre.nodes = append(pre.nodes, vInit)
 
@@ -2151,16 +2213,20 @@ func (f *irFunc) promoteLoopMemScalars(
 		curVal := vPhi
 		for _, nid := range hdr.nodes {
 			nd := &f.nodes[nid]
-			if nd.dead {
+			if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub != c.key.sub {
 				continue
 			}
-			if nd.op == irLoad && nd.sub == c.key.sub && nd.arg0 == c.key.base && nd.imm32 == c.key.off && nd.typ == c.key.typ {
+			oBase, oOff, cok := canonMem(nd.arg0, nd.imm32)
+			if !cok || oBase != c.key.base || oOff != c.key.off {
+				continue
+			}
+			if nd.op == irLoad && nd.typ == c.key.typ {
 				nd.dead = true
 				if remap == nil {
 					remap = make(map[uint16]uint16, 4)
 				}
 				remap[nid] = curVal
-			} else if nd.op == irStore && nd.sub == c.key.sub && nd.arg0 == c.key.base && nd.imm32 == c.key.off && f.nodes[nd.arg1].typ == c.key.typ {
+			} else if nd.op == irStore && f.nodes[nd.arg1].typ == c.key.typ {
 				nd.dead = true
 				val := nd.arg1
 				if nv, ok := remap[val]; ok {
@@ -2173,8 +2239,8 @@ func (f *irFunc) promoteLoopMemScalars(
 
 		stExit := uint16(len(f.nodes))
 		f.nodes = append(f.nodes, irNode{
-			op: irStore, typ: mtNone, sub: c.key.sub, arg0: c.key.base, arg1: curVal,
-			arg2: railIRNoVal, imm32: c.key.off, block: exitBlk, physReg: regNone, homeSlot: railIRNoSlot,
+			op: irStore, typ: mtNone, sub: c.key.sub, arg0: c.rawArg0, arg1: curVal,
+			arg2: railIRNoVal, imm32: c.rawImm32, block: exitBlk, physReg: regNone, homeSlot: railIRNoSlot,
 		})
 		eb := &f.blocks[exitBlk]
 		newEB := make([]uint16, 0, len(eb.nodes)+1)

@@ -126,16 +126,18 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 		return false
 	}
 	nBlks := len(f.blocks)
-	inRPO := irArenaMake[bool](f.arena, nBlks)
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	inRPO := irArenaMake[bool](f.tmpArena, nBlks)
 	for _, bid := range f.rpo {
 		inRPO[bid] = true
 	}
-	hasSet := irArenaMake[bool](f.arena, nBlks)
-	defIn := irArenaMake[bool](f.arena, nBlks)
-	defOut := irArenaMake[bool](f.arena, nBlks)
-	lastDef := irArenaMake[uint16](f.arena, nBlks)
-	inVal := irArenaMake[uint16](f.arena, nBlks)
-	usedRec := irArenaMake[bool](f.arena, nBlks)
+	hasSet := irArenaMake[bool](f.tmpArena, nBlks)
+	defIn := irArenaMake[bool](f.tmpArena, nBlks)
+	defOut := irArenaMake[bool](f.tmpArena, nBlks)
+	lastDef := irArenaMake[uint16](f.tmpArena, nBlks)
+	inVal := irArenaMake[uint16](f.tmpArena, nBlks)
+	usedRec := irArenaMake[bool](f.tmpArena, nBlks)
 	var remap map[uint16]uint16
 	promoted := false
 

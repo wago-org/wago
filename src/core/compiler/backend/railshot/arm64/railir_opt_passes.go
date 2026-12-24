@@ -21,7 +21,9 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 	// condition of a different block's branch, so the candidate's own branch
 	// must be its only use.
 	nNodes := len(f.nodes)
-	otherUses := irArenaMake[uint16](f.arena, nNodes)
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	otherUses := irArenaMake[uint16](f.tmpArena, nNodes)
 	addUse := func(v uint16) {
 		if v != railIRNoVal && int(v) < nNodes && otherUses[v] < 2 {
 			otherUses[v]++
@@ -251,7 +253,9 @@ func (f *irFunc) mergeSinglePredBlocks() bool {
 		}
 		return false
 	}
-	deadBlk := irArenaMake[bool](f.arena, len(f.blocks))
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	deadBlk := irArenaMake[bool](f.tmpArena, len(f.blocks))
 	var mergedInto []uint16
 	changed := false
 	for _, aID := range f.rpo {
@@ -349,7 +353,7 @@ func (f *irFunc) mergeSinglePredBlocks() bool {
 			}
 			if f.hasAnyLoop {
 				if mergedInto == nil {
-					mergedInto = irArenaMake[uint16](f.arena, len(f.blocks))
+					mergedInto = irArenaMake[uint16](f.tmpArena, len(f.blocks))
 					for i := range mergedInto {
 						mergedInto[i] = railIRNoBlock
 					}
@@ -1042,7 +1046,9 @@ func (f *irFunc) sinkColdExitPureNodes() bool {
 	changed := false
 	// Run up to 4 rounds (stopping immediately when converged) so chained exit-only ops sink together.
 	const multiUse uint16 = 0xFFFE
-	useBlk := irArenaMake[uint16](f.arena, nNodes)
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	useBlk := irArenaMakeNoZero[uint16](f.tmpArena, nNodes)
 	for round := 0; round < 4; round++ {
 		for i := range useBlk {
 			useBlk[i] = railIRNoBlock
@@ -2705,16 +2711,18 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 		return false
 	}
 	nBlks := len(f.blocks)
-	inRPO := irArenaMake[bool](f.arena, nBlks)
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	inRPO := irArenaMake[bool](f.tmpArena, nBlks)
 	for _, bid := range f.rpo {
 		inRPO[bid] = true
 	}
-	hasSet := irArenaMake[bool](f.arena, nBlks)
-	defIn := irArenaMake[bool](f.arena, nBlks)
-	defOut := irArenaMake[bool](f.arena, nBlks)
-	lastDef := irArenaMake[uint16](f.arena, nBlks)
-	inVal := irArenaMake[uint16](f.arena, nBlks)
-	usedRec := irArenaMake[bool](f.arena, nBlks)
+	hasSet := irArenaMake[bool](f.tmpArena, nBlks)
+	defIn := irArenaMake[bool](f.tmpArena, nBlks)
+	defOut := irArenaMake[bool](f.tmpArena, nBlks)
+	lastDef := irArenaMake[uint16](f.tmpArena, nBlks)
+	inVal := irArenaMake[uint16](f.tmpArena, nBlks)
+	usedRec := irArenaMake[bool](f.tmpArena, nBlks)
 	var remap map[uint16]uint16
 	promoted := false
 
@@ -3222,7 +3230,9 @@ func (f *irFunc) peepholeDeMorgan() {
 	if !hasNot {
 		return
 	}
-	useCount := irArenaMake[uint16](f.arena, nNodes)
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	useCount := irArenaMake[uint16](f.tmpArena, nNodes)
 	inc := func(v uint16) {
 		if v != railIRNoVal && int(v) < nNodes {
 			useCount[v]++
