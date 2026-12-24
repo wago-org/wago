@@ -167,6 +167,9 @@ type irEmitter struct {
 	curEmitNode       uint16
 	zfVal             uint16 // SSA node whose value currently defines ZF in EFLAGS (or railIRNoVal)
 	zfWidth           bool   // false=32-bit, true=64-bit
+	zfSignValid       bool   // true if OF=0 & SF=sign(zfVal) (from TEST/AND/OR/XOR)
+	cmpFlagVal        uint16 // SSA compare/cond node whose result currently lives in EFLAGS (or railIRNoVal)
+	cmpFlagCC         Cond   // condition code for cmpFlagVal
 	rdxGlobalsValid   bool   // RDX currently holds [RBX - offGlobalsPtr]
 	raxVal            uint16
 	rdxVal            uint16
@@ -942,38 +945,54 @@ func (op irOp) isOrderedFloatCompare() bool {
 }
 
 func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
+	if e.cmpFlagVal == v {
+		return e.cmpFlagCC
+	}
 	a := e.f.a
 	nd := &e.ir.nodes[v]
+	var cc Cond
 	switch nd.op {
 	case irF32Gt, irF32Ge, irF64Gt, irF64Ge:
 		f64 := nd.op == irF64Gt || nd.op == irF64Ge
 		r0 := e.loadFP(nd.arg0, 0)
 		r1 := e.loadFP(nd.arg1, 1)
 		a.Ucomis(r0, r1, f64)
+		e.zfVal, e.zfSignValid = railIRNoVal, false
 		if nd.op == irF32Gt || nd.op == irF64Gt {
-			return condA
+			cc = condA
+		} else {
+			cc = condAE
 		}
-		return condAE
+		e.cmpFlagVal, e.cmpFlagCC = v, cc
+		return cc
 	case irF32Lt, irF32Le, irF64Lt, irF64Le:
 		f64 := nd.op == irF64Lt || nd.op == irF64Le
 		r0 := e.loadFP(nd.arg0, 0)
 		r1 := e.loadFP(nd.arg1, 1)
 		a.Ucomis(r1, r0, f64)
+		e.zfVal, e.zfSignValid = railIRNoVal, false
 		if nd.op == irF32Lt || nd.op == irF64Lt {
-			return condA
+			cc = condA
+		} else {
+			cc = condAE
 		}
-		return condAE
+		e.cmpFlagVal, e.cmpFlagCC = v, cc
+		return cc
 	case irI32Eqz:
 		if e.zfVal != nd.arg0 || e.zfWidth {
 			r := e.loadGP(nd.arg0, RAX)
 			a.TestSelf(r, false)
+			e.zfVal, e.zfWidth, e.zfSignValid = nd.arg0, false, true
 		}
+		e.cmpFlagVal, e.cmpFlagCC = v, condE
 		return condE
 	case irI64Eqz:
 		if e.zfVal != nd.arg0 || !e.zfWidth {
 			r := e.loadGP(nd.arg0, RAX)
 			a.TestSelf(r, true)
+			e.zfVal, e.zfWidth, e.zfSignValid = nd.arg0, true, true
 		}
+		e.cmpFlagVal, e.cmpFlagCC = v, condE
 		return condE
 	}
 	w := nd.op >= irI64Eq && nd.op <= irI64GeU
@@ -989,6 +1008,7 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		r0 := e.loadGP(arg0, RAX)
 		rAddr := e.loadGP(fNd.arg0, RDX)
 		a.AluIdx(0x3B, r0, RBX, rAddr, int32(fNd.imm32), w)
+		e.zfVal, e.zfSignValid = railIRNoVal, false
 	} else {
 		aNd := &e.ir.nodes[arg0]
 		bNd := &e.ir.nodes[arg1]
@@ -1001,22 +1021,31 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		r0 := e.loadGP(arg0, RAX)
 		if bNd.op == irConstI32 && !w {
 			if bNd.imm64 == 0 {
-				if !((op == irI32Eq || op == irI32Ne) && e.zfVal == arg0 && !e.zfWidth) {
+				eqZero := op == irI32Eq || op == irI32Ne
+				signZero := op == irI32LtS || op == irI32LeS || op == irI32GtS || op == irI32GeS
+				if !((eqZero && e.zfVal == arg0 && !e.zfWidth) || (signZero && e.zfVal == arg0 && !e.zfWidth && e.zfSignValid)) {
 					a.TestSelf(r0, false)
+					e.zfVal, e.zfWidth, e.zfSignValid = arg0, false, true
 				}
 			} else {
 				a.AluRI(7, r0, int32(bNd.imm64), false)
+				e.zfVal, e.zfSignValid = railIRNoVal, false
 			}
 		} else if bNd.op == irConstI64 && w && int64(bNd.imm64) >= -0x8000_0000 && int64(bNd.imm64) <= 0x7FFF_FFFF {
 			if bNd.imm64 == 0 {
-				if !((op == irI64Eq || op == irI64Ne) && e.zfVal == arg0 && e.zfWidth) {
+				eqZero := op == irI64Eq || op == irI64Ne
+				signZero := op == irI64LtS || op == irI64LeS || op == irI64GtS || op == irI64GeS
+				if !((eqZero && e.zfVal == arg0 && e.zfWidth) || (signZero && e.zfVal == arg0 && e.zfWidth && e.zfSignValid)) {
 					a.TestSelf(r0, true)
+					e.zfVal, e.zfWidth, e.zfSignValid = arg0, true, true
 				}
 			} else {
 				a.AluRI(7, r0, int32(bNd.imm64), true)
+				e.zfVal, e.zfSignValid = railIRNoVal, false
 			}
 		} else if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 && arg1 != e.raxVal && arg1 != e.rdxVal {
 			a.AluRM(0x3B, r0, RSP, e.spillOff(bNd.homeSlot), w)
+			e.zfVal, e.zfSignValid = railIRNoVal, false
 		} else {
 			r1 := e.loadGP(arg1, RDX)
 			if w {
@@ -1024,30 +1053,33 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 			} else {
 				a.Cmp32(r0, r1)
 			}
+			e.zfVal, e.zfSignValid = railIRNoVal, false
 		}
 	}
 	switch op {
 	case irI32Eq, irI64Eq:
-		return condE
+		cc = condE
 	case irI32Ne, irI64Ne:
-		return condNE
+		cc = condNE
 	case irI32LtS, irI64LtS:
-		return condL
+		cc = condL
 	case irI32LtU, irI64LtU:
-		return condB
+		cc = condB
 	case irI32GtS, irI64GtS:
-		return condG
+		cc = condG
 	case irI32GtU, irI64GtU:
-		return condA
+		cc = condA
 	case irI32LeS, irI64LeS:
-		return condLE
+		cc = condLE
 	case irI32LeU, irI64LeU:
-		return condBE
+		cc = condBE
 	case irI32GeS, irI64GeS:
-		return condGE
+		cc = condGE
 	default:
-		return condAE
+		cc = condAE
 	}
+	e.cmpFlagVal, e.cmpFlagCC = v, cc
+	return cc
 }
 
 func (e *irEmitter) emitNode(nid uint16) {
@@ -1055,7 +1087,10 @@ func (e *irEmitter) emitNode(nid uint16) {
 	if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 		return
 	}
-	e.zfVal = railIRNoVal
+	if nd.op != irSelect {
+		e.zfVal, e.zfSignValid = railIRNoVal, false
+		e.cmpFlagVal = railIRNoVal
+	}
 	if nd.op != irGlobalGet && nd.op != irGlobalSet {
 		e.rdxGlobalsValid = false
 	}
@@ -1558,7 +1593,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 				}
 			}
 			a.AluRI(riDigit, d, int32(bNd.imm64), w)
-			e.zfVal, e.zfWidth = nid, w
+			e.zfVal, e.zfWidth, e.zfSignValid = nid, w, true
 			e.commitGP(nd, d)
 			return
 		}
@@ -2124,10 +2159,16 @@ func (e *irEmitter) emitNode(nid uint16) {
 		var cc Cond
 		if e.fused[nd.arg2] {
 			cc = e.emitIntCompareToFlags(nd.arg2)
+		} else if e.cmpFlagVal == nd.arg2 {
+			cc = e.cmpFlagCC
 		} else {
-			rc := e.loadGP(nd.arg2, RAX)
-			a.TestSelf(rc, false)
+			if e.zfVal != nd.arg2 || e.zfWidth {
+				rc := e.loadGP(nd.arg2, RAX)
+				a.TestSelf(rc, false)
+				e.zfVal, e.zfWidth, e.zfSignValid = nd.arg2, false, true
+			}
 			cc = condNE
+			e.cmpFlagVal, e.cmpFlagCC = nd.arg2, cc
 		}
 		if nd.typ.isFloat() {
 			rT := e.loadFP(nd.arg0, 0)
@@ -3175,7 +3216,8 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 		e.rdxVal = railIRNoVal
 		e.xmm0Val = railIRNoVal
 		e.xmm1Val = railIRNoVal
-		e.zfVal = railIRNoVal
+		e.zfVal, e.zfSignValid = railIRNoVal, false
+		e.cmpFlagVal = railIRNoVal
 		e.rdxGlobalsValid = false
 		e.f.storeModuleGlobals(RDX)
 		a.LeaDisp(RDI, RSP, e.wrapperCallBufOff)
@@ -3432,6 +3474,8 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		var trueCC Cond
 		if e.fused[b.termCond] {
 			trueCC = e.emitIntCompareToFlags(b.termCond)
+		} else if e.cmpFlagVal == b.termCond {
+			trueCC = e.cmpFlagCC
 		} else {
 			if e.zfVal != b.termCond || e.zfWidth {
 				rc := e.loadGP(b.termCond, RAX)
@@ -3790,7 +3834,57 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			if len(ir.blocks[b.succ1].phis) == 0 {
 				b.succ1 = resolveEmpty(b.succ1)
 			}
+		case irTermBrTable:
+			if len(ir.blocks[b.succ0].phis) == 0 {
+				b.succ0 = resolveEmpty(b.succ0)
+			}
+			for k := uint32(0); k < b.tableCount; k++ {
+				t := ir.tableTargets[b.tableStart+k]
+				if len(ir.blocks[t].phis) == 0 {
+					ir.tableTargets[b.tableStart+k] = resolveEmpty(t)
+				}
+			}
 		}
+	}
+	// Compact unreferenced empty blocks out of ir.rpo so fallthrough checks
+	// (succ == nextBid) see the actual next emitted block instead of a dead trampoline.
+	if len(ir.rpo) > 1 {
+		refBlk := make([]bool, len(ir.blocks))
+		refBlk[ir.rpo[0]] = true
+		for _, bid := range ir.rpo {
+			b := &ir.blocks[bid]
+			switch b.term {
+			case irTermJump:
+				if b.succ0 != railIRNoBlock {
+					refBlk[b.succ0] = true
+				}
+			case irTermBranch:
+				if b.succ0 != railIRNoBlock {
+					refBlk[b.succ0] = true
+				}
+				if b.succ1 != railIRNoBlock {
+					refBlk[b.succ1] = true
+				}
+			case irTermBrTable:
+				if b.succ0 != railIRNoBlock {
+					refBlk[b.succ0] = true
+				}
+				for k := uint32(0); k < b.tableCount; k++ {
+					t := ir.tableTargets[b.tableStart+k]
+					if t != railIRNoBlock {
+						refBlk[t] = true
+					}
+				}
+			}
+		}
+		wRPO := 0
+		for _, bid := range ir.rpo {
+			if refBlk[bid] {
+				ir.rpo[wRPO] = bid
+				wRPO++
+			}
+		}
+		ir.rpo = ir.rpo[:wRPO]
 	}
 
 	// 5. Emit RPO basic blocks.
@@ -3817,7 +3911,8 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		e.rdxVal = railIRNoVal
 		e.xmm0Val = railIRNoVal
 		e.xmm1Val = railIRNoVal
-		e.zfVal = railIRNoVal
+		e.zfVal, e.zfSignValid = railIRNoVal, false
+		e.cmpFlagVal = railIRNoVal
 		e.rdxGlobalsValid = false
 		for ni, nid := range b.nodes {
 			nd := &ir.nodes[nid]

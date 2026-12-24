@@ -3490,7 +3490,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		epoch := uint16(1)
-		for _, nid := range b.nodes {
+		for ni, nid := range b.nodes {
 			nd := &f.nodes[nid]
 			if nd.dead || (nd.op.isConst() && nd.remat) || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 				continue
@@ -3504,10 +3504,37 @@ func (f *irFunc) markPreRegAllocFusions() {
 			switch nd.op {
 			case irSelect:
 				c := nd.arg2
-				if c != railIRNoVal && int(c) < n && !f.fused[c] && useCount[c] == 1 && f.nodes[c].block == bid && defEpoch[c] == epoch {
+				if c != railIRNoVal && int(c) < n && !f.fused[c] && f.nodes[c].block == bid && defEpoch[c] == epoch {
 					cn := &f.nodes[c]
 					if cn.op.isCompare() && (!cn.op.isFloatCompare() || cn.op.isOrderedFloatCompare()) && !hasFusedInput(cn) {
-						f.fused[c] = true
+						if useCount[c] == 1 {
+							f.fused[c] = true
+						} else if useCount[c] > 1 && nd.arg0 != c && nd.arg1 != c {
+							// Fuse multi-use compare into a consecutive run of irSelects
+							// (plus optional immediately-following irTermBranch) sharing c,
+							// since CMOVcc preserves EFLAGS and avoids materializing c.
+							runUses := uint16(1)
+							hitEnd := true
+							for nj := ni + 1; nj < len(b.nodes); nj++ {
+								mnid := b.nodes[nj]
+								mnd := &f.nodes[mnid]
+								if mnd.dead || (mnd.op.isConst() && mnd.remat) || mnd.op == irParam || mnd.op == irPhi || mnd.op == irNop {
+									continue
+								}
+								if mnd.op == irSelect && mnd.arg2 == c && mnd.arg0 != c && mnd.arg1 != c {
+									runUses++
+									continue
+								}
+								hitEnd = false
+								break
+							}
+							if hitEnd && b.term == irTermBranch && b.termCond == c {
+								runUses++
+							}
+							if runUses == useCount[c] {
+								f.fused[c] = true
+							}
+						}
 					}
 				}
 			case irI32Add:
