@@ -2928,6 +2928,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	} else {
 		a.MovRegReg32(RAX, limReg)
 	}
+	leaveOne := !plan.twoBlock && !plan.preIncCond
 	if plan.cmpOp == irI32LtS {
 		a.AluRR(0x39, RAX, condReg, false)
 		addBail(a.JccPlaceholder(condLE))
@@ -2935,11 +2936,20 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	} else if plan.cmpOp == irI32Ne {
 		a.AluRR(0x29, RAX, condReg, false)
 		addBail(a.JccPlaceholder(condE))
+	} else if leaveOne {
+		// Bottom-tested unsigned `ivNext <u lim` where ivNext = iv + condStep:
+		// compute firstNext = condReg + condStep (32-bit wrap), so loops starting
+		// at condReg = -1 (e.g. Nim's pre-incremented counter) work without bailing,
+		// and lim - firstNext already leaves >= 1 scalar iteration.
+		a.MovRegReg32(RDX, condReg)
+		a.AluRI(0, RDX, int32(condStep), false)
+		a.AluRR(0x29, RAX, RDX, false)
+		addBail(a.JccPlaceholder(condBE))
+		leaveOne = false
 	} else {
 		a.AluRR(0x29, RAX, condReg, false)
 		addBail(a.JccPlaceholder(condBE))
 	}
-	leaveOne := !plan.twoBlock && !plan.preIncCond
 	if condStep == 1 {
 		if leaveOne {
 			a.AluRI(5, RAX, 1, false)
