@@ -436,6 +436,9 @@ func (f *irFunc) matchSIMDReduceLoop(hdrID uint16) (simdReducePlan, bool) {
 		hostBaseB:  hbB,
 		baseConstB: bcB,
 	}
+	if isSIMDConstTripsTooSmall(f, idxPhi.id, backPred, idxPhi.step, cmpOp, limNode, twoBlock, 32/elemSz) {
+		return plan, false
+	}
 	return plan, true
 }
 

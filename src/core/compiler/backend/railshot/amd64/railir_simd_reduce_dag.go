@@ -1011,6 +1011,9 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 	plan.nAcc = nAcc
 	plan.nTrapGuards = nTrapGuards
 	plan.trapGuards = trapGuards
+	if isSIMDConstTripsTooSmall(f, idxPhi.id, backPred, idxPhi.step, normCmp, limNode, twoBlock, 8) {
+		return plan, false
+	}
 	return plan, true
 }
 

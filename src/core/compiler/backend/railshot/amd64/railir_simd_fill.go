@@ -500,6 +500,9 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 			baseConst: baseConst,
 			valNode:   st.arg1,
 		}
+		if isSIMDConstTripsTooSmall(f, idxPhiID, backPred, step, cmpOp, limNode, twoBlock, 32/elemSz) {
+			return plan, false
+		}
 		return plan, true
 	}
 
@@ -584,6 +587,13 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		baseNode:  baseNode,
 		baseConst: minConst,
 		valNode:   st0.arg1,
+	}
+	minT := int64(32) / (elemSz * int64(nStores))
+	if minT < 1 {
+		minT = 1
+	}
+	if isSIMDConstTripsTooSmall(f, idxPhiID, backPred, step, cmpOp, limNode, twoBlock, minT) {
+		return plan, false
 	}
 	return plan, true
 }

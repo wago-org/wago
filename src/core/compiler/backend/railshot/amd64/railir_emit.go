@@ -1029,7 +1029,8 @@ func (e *irEmitter) computeUsesAndFusions() {
 					// Fuse memory read-modify-write: store(addr, alu(load(addr), rhs)) -> single RMW op!
 					stSub := nd.sub &^ irMemFlagMask
 					stFl := nd.sub & irMemFlagMask
-					if (stSub == irMemI32 || stSub == irMemI64) && (stFl&irMemConstBaseFlag) == 0 && nd.imm32 <= 0x7FFF_FFFF &&
+					isCB := (stFl &^ irMemScaleMask) == irMemConstBaseFlag
+					if (stSub == irMemI32 || stSub == irMemI64) && ((stFl&irMemConstBaseFlag) == 0 || (isCB && nd.arg2 != railIRNoVal && int(nd.arg2) < n)) && nd.imm32 <= 0x7FFF_FFFF &&
 						nd.arg1 != railIRNoVal && int(nd.arg1) < n && !e.fused[nd.arg1] && e.useCount[nd.arg1] == 1 {
 						aluID := nd.arg1
 						an := &e.ir.nodes[aluID]
@@ -1060,7 +1061,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 								}
 								ln := &e.ir.nodes[v]
 								return !ln.dead && ln.block == bid && ln.op == irLoad &&
-									ln.sub == nd.sub && ln.arg0 == nd.arg0 && ln.imm32 == nd.imm32
+									ln.sub == nd.sub && ln.arg0 == nd.arg0 && ln.imm32 == nd.imm32 && (!isCB || ln.arg2 == nd.arg2)
 							}
 							if isMatchingLoad(an.arg0) {
 								ldID, rhsID = an.arg0, an.arg1
@@ -1097,7 +1098,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 									if mn.dead || mn.remat || mn.op == irParam || mn.op == irPhi || mn.op == irNop || e.fused[knid] {
 										continue
 									}
-									if !canSinkLoadPast(mn) || clobbersArg(mn, nd.arg0) || (!foundAlu && clobbersArg(mn, rhsID)) {
+									if !canSinkLoadPast(mn) || clobbersArg(mn, nd.arg0) || (isCB && clobbersArg(mn, nd.arg2)) || (!foundAlu && clobbersArg(mn, rhsID)) {
 										safe = false
 										break
 									}

@@ -43,6 +43,69 @@ type simdCopyPlan struct {
 	dstConst        uint32
 }
 
+// isSIMDConstTripsTooSmall reports whether a loop with known constant start
+// and limit has fewer iterations than minTrips (so a SIMD pre-loop would always
+// bail to the scalar loop at runtime and needlessly block unrollCountedLoops).
+func isSIMDConstTripsTooSmall(f *irFunc, phiID, backPred uint16, step int64, cmpOp irOp, limNode uint16, twoBlock bool, minTrips int64) bool {
+	if phiID == railIRNoVal || int(phiID) >= len(f.nodes) || step == 0 {
+		return false
+	}
+	var limC uint32
+	if limNode == railIRNoVal {
+		limC = 0
+	} else if int(limNode) >= len(f.nodes) || f.nodes[limNode].op != irConstI32 {
+		return false
+	} else {
+		limC = uint32(f.nodes[limNode].imm64)
+	}
+	phiNd := &f.nodes[phiID]
+	if phiNd.op != irPhi {
+		return false
+	}
+	pd := &f.phis[phiNd.arg0]
+	initID := uint16(railIRNoVal)
+	for k := uint16(0); k < pd.inCount; k++ {
+		inp := f.phiInputs[pd.inStart+uint32(k)]
+		if inp.pred != backPred {
+			initID = inp.val
+			break
+		}
+	}
+	if initID == railIRNoVal || int(initID) >= len(f.nodes) || f.nodes[initID].op != irConstI32 {
+		return false
+	}
+	initC := uint32(f.nodes[initID].imm64)
+	if !twoBlock {
+		minTrips++
+	}
+	var diff int64
+	if step > 0 {
+		switch cmpOp {
+		case irI32LtS:
+			diff = int64(int32(limC)) - int64(int32(initC))
+		case irI32LtU:
+			diff = int64(limC) - int64(initC)
+		case irI32Ne:
+			diff = int64(limC - initC)
+		default:
+			return false
+		}
+		return diff <= 0 || (diff+step-1)/step < minTrips
+	}
+	st := -step
+	switch cmpOp {
+	case irI32GtS:
+		diff = int64(int32(initC)) - int64(int32(limC))
+	case irI32GtU:
+		diff = int64(initC) - int64(limC)
+	case irI32Ne:
+		diff = int64(initC - limC)
+	default:
+		return false
+	}
+	return diff <= 0 || (diff+st-1)/st < minTrips
+}
+
 func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 	var plan simdCopyPlan
 	hdr := &f.blocks[hdrID]
@@ -447,6 +510,9 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			dstHostBase:     dhb,
 			dstConst:        dbc,
 		}
+		if stepPhis[0].stepNode == railIRNoVal && isSIMDConstTripsTooSmall(f, stepPhis[0].phiID, backPred, stepPhis[0].step, cmpOp, limNode, twoBlock, 32/elemSz) {
+			return plan, false
+		}
 		return plan, true
 	}
 
@@ -517,6 +583,9 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		dstBaseNode:     dbn,
 		dstHostBase:     dhb,
 		dstConst:        dbc,
+	}
+	if isSIMDConstTripsTooSmall(f, stepPhis[condIdx].phiID, backPred, stepPhis[condIdx].step, cmpOp, limNode, twoBlock, 32/elemSz) {
+		return plan, false
 	}
 	return plan, true
 }
