@@ -2666,8 +2666,7 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 			} else {
 				magic, shift, addN := railcore.MagicS(ad, 32)
 				a.Movsxd(RAX, r0)
-				a.MovImm64(RCX, uint64(magic))
-				a.IMul(RAX, RCX, true)
+				a.ImulRRI(RAX, RAX, int32(magic), true)
 				a.ShiftImm(7, RAX, 32, true)
 				if addN {
 					a.AluRR(0x01, RAX, r0, false)
