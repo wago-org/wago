@@ -2291,8 +2291,19 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			return false, 0, 0
 		}
 		switch op {
-		case 0x0e, 0x11, 0x12, 0x13, 0x14, 0x15, 0x40, 0xfd, 0xfe:
+		case 0x11, 0x12, 0x13, 0x14, 0x15, 0x40, 0xfd, 0xfe:
 			return false, 0, 0
+		case 0x0e: // br_table: allow compact switches (<= 32 targets) in inlined callees
+			cnt, err := r.U32()
+			if err != nil || cnt > 32 {
+				return false, 0, 0
+			}
+			for j := uint32(0); j <= cnt; j++ {
+				if _, err := r.U32(); err != nil {
+					return false, 0, 0
+				}
+			}
+			continue
 		case 0xfb:
 			if !b.v6GCMode {
 				return false, 0, 0
