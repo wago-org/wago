@@ -872,7 +872,14 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 	if hasCondLoad && elemTyp != mtI32 {
 		return plan, false
 	}
-	if isMultiBlock && elemTyp != mtI32 {
+	hasCondBlk := false
+	for bi := 0; bi < nLoopBlks; bi++ {
+		if !uncondBlk[bi] {
+			hasCondBlk = true
+			break
+		}
+	}
+	if hasCondBlk && elemTyp != mtI32 {
 		return plan, false
 	}
 	if nAccs > 0 && elemTyp != mtI32 {
