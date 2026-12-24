@@ -2311,7 +2311,7 @@ func (f *irFunc) unrollCountedLoops() bool {
 		if condNd.dead || condNd.block != hdrID {
 			continue
 		}
-		exactEven := false
+		var exactTrips int64
 		for _, up := range phis {
 			initNd := &f.nodes[up.initVal]
 			nextNd := &f.nodes[up.nextVal]
@@ -2359,21 +2359,21 @@ func (f *irFunc) unrollCountedLoops() bool {
 			case irI32LtS:
 				if step > 0 && c0s < c1s {
 					t := (c1s - c0s + step - 1) / step
-					if t >= 4 && t%2 == 0 && c0s+t*step <= 0x7FFFFFFF {
+					if t >= 2 && c0s+t*step <= 0x7FFFFFFF {
 						trips = t
 					}
 				}
 			case irI32LeS:
 				if step > 0 && c0s <= c1s && c1s < 0x7FFFFFFF {
 					t := (c1s + 1 - c0s + step - 1) / step
-					if t >= 4 && t%2 == 0 && c0s+t*step <= 0x7FFFFFFF {
+					if t >= 2 && c0s+t*step <= 0x7FFFFFFF {
 						trips = t
 					}
 				}
 			case irI32LtU:
 				if step > 0 && c0u < c1u {
 					tu := (c1u - c0u + uint64(step) - 1) / uint64(step)
-					if tu >= 4 && tu%2 == 0 && c0u+tu*uint64(step) <= 0xFFFFFFFF {
+					if tu >= 2 && c0u+tu*uint64(step) <= 0xFFFFFFFF {
 						trips = int64(tu)
 					}
 				}
@@ -2381,135 +2381,244 @@ func (f *irFunc) unrollCountedLoops() bool {
 				if step < 0 && c0s > c1s {
 					st := -step
 					t := (c0s - c1s + st - 1) / st
-					if t >= 4 && t%2 == 0 && c0s-t*st >= -0x80000000 {
+					if t >= 2 && c0s-t*st >= -0x80000000 {
 						trips = t
 					}
 				}
 			case irI32Ne:
 				if step > 0 && c1s > c0s && (c1s-c0s)%step == 0 {
 					t := (c1s - c0s) / step
-					if t >= 4 && t%2 == 0 {
+					if t >= 2 {
 						trips = t
 					}
 				} else if step < 0 && c0s > c1s && (c0s-c1s)%(-step) == 0 {
 					t := (c0s - c1s) / (-step)
-					if t >= 4 && t%2 == 0 {
+					if t >= 2 {
 						trips = t
 					}
 				}
 			}
-			if trips >= 4 && trips%2 == 0 {
-				exactEven = true
+			if trips >= 2 {
+				exactTrips = trips
 				break
 			}
 		}
-		if !exactEven {
+		fullUnroll := exactTrips >= 2 && exactTrips <= 6 && int64(liveBody)*exactTrips <= 72 &&
+			len(f.nodes)+int(exactTrips)*len(hdr.nodes)+16 < railIRMaxNodes
+		if !fullUnroll && !(exactTrips >= 4 && exactTrips%2 == 0) {
 			continue
 		}
 
-		// Clone hdr.nodes once for iteration 1, mapping each header Phi -> its iter-0 nextVal.
 		origNodes := make([]uint16, len(hdr.nodes))
 		copy(origNodes, hdr.nodes)
-		cloneMap := make(map[uint16]uint16, len(phis)+len(origNodes))
-		for _, up := range phis {
-			cloneMap[up.phiID] = up.nextVal
-		}
-		mapV := func(v uint16) uint16 {
-			if v == railIRNoVal {
-				return v
+		var cloneMap map[uint16]uint16
+		if fullUnroll {
+			// Full constant-trip unrolling: eliminate loop backedge & Phis completely
+			// so GVN folds constant IV arithmetic and outer loops become inner loops.
+			origSnap := make([]irNode, len(origNodes))
+			for i, nid := range origNodes {
+				origSnap[i] = f.nodes[nid]
 			}
-			if nv, ok := cloneMap[v]; ok {
-				return nv
-			}
-			return v
-		}
-		for _, nid := range origNodes {
-			orig := f.nodes[nid]
-			if orig.dead {
-				continue
-			}
-			if orig.op.isConst() {
-				cloneMap[nid] = nid
-				continue
-			}
-			c := orig
-			c.physReg = regNone
-			c.homeSlot = railIRNoSlot
-			switch c.op {
-			case irSelect:
-				c.arg0 = mapV(c.arg0)
-				c.arg1 = mapV(c.arg1)
-				c.arg2 = mapV(c.arg2)
-			case irGlobalGet, irMemSize, irHostConstBase:
-			case irLoad:
-				c.arg0 = mapV(c.arg0)
-				if c.sub&irMemConstBaseFlag != 0 {
-					c.arg2 = mapV(c.arg2)
-				}
-			case irStore:
-				c.arg0 = mapV(c.arg0)
-				c.arg1 = mapV(c.arg1)
-				if c.sub&irMemConstBaseFlag != 0 {
-					c.arg2 = mapV(c.arg2)
-				}
-			default:
-				c.arg0 = mapV(c.arg0)
-				if c.arg1 != railIRNoVal && c.op != irCopy && c.op != irHostBase && c.op != irGlobalSet && c.op != irI32Eqz && c.op != irI64Eqz {
-					c.arg1 = mapV(c.arg1)
-				}
-				// Fold chained constant IV updates: (x + C1) + C2 -> x + (C1 + C2)
-				// so iter-0's dead IV increment is eliminated by runDCE!
-				if c.op == irI32Add && f.nodes[c.arg1].op == irConstI32 && f.nodes[c.arg0].op == irI32Add && f.nodes[f.nodes[c.arg0].arg1].op == irConstI32 {
-					sum := uint32(f.nodes[f.nodes[c.arg0].arg1].imm64) + uint32(f.nodes[c.arg1].imm64)
-					cNew := uint16(len(f.nodes))
-					f.nodes = append(f.nodes, irNode{
-						op: irConstI32, typ: mtI32, imm64: uint64(sum), block: hdrID,
-						physReg: regNone, homeSlot: railIRNoSlot, remat: true,
-					})
-					hdr.nodes = append(hdr.nodes, cNew)
-					c.arg0 = f.nodes[c.arg0].arg0
-					c.arg1 = cNew
-				} else if c.op == irI64Add && f.nodes[c.arg1].op == irConstI64 && f.nodes[c.arg0].op == irI64Add && f.nodes[f.nodes[c.arg0].arg1].op == irConstI64 {
-					sum := f.nodes[f.nodes[c.arg0].arg1].imm64 + f.nodes[c.arg1].imm64
-					cNew := uint16(len(f.nodes))
-					f.nodes = append(f.nodes, irNode{
-						op: irConstI64, typ: mtI64, imm64: sum, block: hdrID,
-						physReg: regNone, homeSlot: railIRNoSlot, remat: true,
-					})
-					hdr.nodes = append(hdr.nodes, cNew)
-					c.arg0 = f.nodes[c.arg0].arg0
-					c.arg1 = cNew
-				}
-			}
-			// Fold 64-bit host-pointer offset adds directly into iter-1 loads/stores:
-			// load([p + C1] + off) -> load([p] + (off + C1)) so iter-0 & iter-1 pair into LDP/STP!
-			if (c.op == irLoad || c.op == irStore) && c.sub&irMemHostBaseFlag != 0 && c.arg0 != railIRNoVal {
-				aNd := &f.nodes[c.arg0]
-				if aNd.op == irI64Add && aNd.arg1 != railIRNoVal && f.nodes[aNd.arg1].op == irConstI64 {
-					addC := int64(f.nodes[aNd.arg1].imm64)
-					if addC > 0 && addC <= 4095 {
-						newOff := uint64(c.imm32) + uint64(addC)
-						if newOff <= 0x7FFFFFFF {
-							c.arg0 = aNd.arg0
-							c.imm32 = uint32(newOff)
-						}
+			rewriteNodeArgs := func(nd *irNode, mv func(uint16) uint16) {
+				switch nd.op {
+				case irSelect:
+					nd.arg0 = mv(nd.arg0)
+					nd.arg1 = mv(nd.arg1)
+					nd.arg2 = mv(nd.arg2)
+				case irGlobalGet, irMemSize, irHostConstBase:
+				case irLoad:
+					nd.arg0 = mv(nd.arg0)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						nd.arg2 = mv(nd.arg2)
+					}
+				case irStore:
+					nd.arg0 = mv(nd.arg0)
+					nd.arg1 = mv(nd.arg1)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						nd.arg2 = mv(nd.arg2)
+					}
+				default:
+					nd.arg0 = mv(nd.arg0)
+					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irI32Eqz && nd.op != irI64Eqz {
+						nd.arg1 = mv(nd.arg1)
 					}
 				}
 			}
-			newID := uint16(len(f.nodes))
-			f.nodes = append(f.nodes, c)
-			hdr.nodes = append(hdr.nodes, newID)
-			cloneMap[nid] = newID
-		}
+			curMap := make(map[uint16]uint16, len(phis)+len(origNodes))
+			for _, up := range phis {
+				curMap[up.phiID] = up.initVal
+			}
+			mapCur := func(v uint16) uint16 {
+				if nv, ok := curMap[v]; ok {
+					return nv
+				}
+				return v
+			}
+			// Iteration 0: rewrite existing hdr.nodes in-place substituting phi -> initVal.
+			for _, nid := range origNodes {
+				nd := &f.nodes[nid]
+				if !nd.dead && !nd.op.isConst() {
+					rewriteNodeArgs(nd, mapCur)
+				}
+				curMap[nid] = nid
+			}
+			// Iterations 1..exactTrips-1: clone from origSnap feeding previous nextVals.
+			for iter := int64(1); iter < exactTrips; iter++ {
+				nextMap := make(map[uint16]uint16, len(phis)+len(origNodes))
+				for _, up := range phis {
+					nextMap[up.phiID] = mapCur(up.nextVal)
+				}
+				mapNext := func(v uint16) uint16 {
+					if nv, ok := nextMap[v]; ok {
+						return nv
+					}
+					return v
+				}
+				for i, nid := range origNodes {
+					orig := origSnap[i]
+					if orig.dead {
+						continue
+					}
+					if orig.op.isConst() {
+						nextMap[nid] = nid
+						continue
+					}
+					c := orig
+					c.physReg = regNone
+					c.homeSlot = railIRNoSlot
+					rewriteNodeArgs(&c, mapNext)
+					newID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, c)
+					hdr.nodes = append(hdr.nodes, newID)
+					nextMap[nid] = newID
+				}
+				curMap = nextMap
+			}
+			cloneMap = curMap
+			// Remove loop backedge and convert hdr to a straight-line jump to exitID.
+			exitID := hdr.succ1
+			if !condTrueLoops {
+				exitID = hdr.succ0
+			}
+			for _, up := range phis {
+				f.nodes[up.phiID].dead = true
+			}
+			hdr.phis = hdr.phis[:0]
+			hdr.isLoopHdr = false
+			hdr.term = irTermJump
+			hdr.succ0 = exitID
+			hdr.succ1 = railIRNoBlock
+			hdr.termCond = railIRNoVal
+			newPreds := hdr.preds[:0]
+			for _, p := range hdr.preds {
+				if p != hdrID {
+					newPreds = append(newPreds, p)
+				}
+			}
+			hdr.preds = newPreds
+		} else {
+			// Clone hdr.nodes once for iteration 1, mapping each header Phi -> its iter-0 nextVal.
+			cloneMap = make(map[uint16]uint16, len(phis)+len(origNodes))
+			for _, up := range phis {
+				cloneMap[up.phiID] = up.nextVal
+			}
+			mapV := func(v uint16) uint16 {
+				if v == railIRNoVal {
+					return v
+				}
+				if nv, ok := cloneMap[v]; ok {
+					return nv
+				}
+				return v
+			}
+			for _, nid := range origNodes {
+				orig := f.nodes[nid]
+				if orig.dead {
+					continue
+				}
+				if orig.op.isConst() {
+					cloneMap[nid] = nid
+					continue
+				}
+				c := orig
+				c.physReg = regNone
+				c.homeSlot = railIRNoSlot
+				switch c.op {
+				case irSelect:
+					c.arg0 = mapV(c.arg0)
+					c.arg1 = mapV(c.arg1)
+					c.arg2 = mapV(c.arg2)
+				case irGlobalGet, irMemSize, irHostConstBase:
+				case irLoad:
+					c.arg0 = mapV(c.arg0)
+					if c.sub&irMemConstBaseFlag != 0 {
+						c.arg2 = mapV(c.arg2)
+					}
+				case irStore:
+					c.arg0 = mapV(c.arg0)
+					c.arg1 = mapV(c.arg1)
+					if c.sub&irMemConstBaseFlag != 0 {
+						c.arg2 = mapV(c.arg2)
+					}
+				default:
+					c.arg0 = mapV(c.arg0)
+					if c.arg1 != railIRNoVal && c.op != irCopy && c.op != irHostBase && c.op != irGlobalSet && c.op != irI32Eqz && c.op != irI64Eqz {
+						c.arg1 = mapV(c.arg1)
+					}
+					// Fold chained constant IV updates: (x + C1) + C2 -> x + (C1 + C2)
+					// so iter-0's dead IV increment is eliminated by runDCE!
+					if c.op == irI32Add && f.nodes[c.arg1].op == irConstI32 && f.nodes[c.arg0].op == irI32Add && f.nodes[f.nodes[c.arg0].arg1].op == irConstI32 {
+						sum := uint32(f.nodes[f.nodes[c.arg0].arg1].imm64) + uint32(f.nodes[c.arg1].imm64)
+						cNew := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irConstI32, typ: mtI32, imm64: uint64(sum), block: hdrID,
+							physReg: regNone, homeSlot: railIRNoSlot, remat: true,
+						})
+						hdr.nodes = append(hdr.nodes, cNew)
+						c.arg0 = f.nodes[c.arg0].arg0
+						c.arg1 = cNew
+					} else if c.op == irI64Add && f.nodes[c.arg1].op == irConstI64 && f.nodes[c.arg0].op == irI64Add && f.nodes[f.nodes[c.arg0].arg1].op == irConstI64 {
+						sum := f.nodes[f.nodes[c.arg0].arg1].imm64 + f.nodes[c.arg1].imm64
+						cNew := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irConstI64, typ: mtI64, imm64: sum, block: hdrID,
+							physReg: regNone, homeSlot: railIRNoSlot, remat: true,
+						})
+						hdr.nodes = append(hdr.nodes, cNew)
+						c.arg0 = f.nodes[c.arg0].arg0
+						c.arg1 = cNew
+					}
+				}
+				// Fold 64-bit host-pointer offset adds directly into iter-1 loads/stores:
+				// load([p + C1] + off) -> load([p] + (off + C1)) so iter-0 & iter-1 pair into LDP/STP!
+				if (c.op == irLoad || c.op == irStore) && c.sub&irMemHostBaseFlag != 0 && c.arg0 != railIRNoVal {
+					aNd := &f.nodes[c.arg0]
+					if aNd.op == irI64Add && aNd.arg1 != railIRNoVal && f.nodes[aNd.arg1].op == irConstI64 {
+						addC := int64(f.nodes[aNd.arg1].imm64)
+						if addC > 0 && addC <= 4095 {
+							newOff := uint64(c.imm32) + uint64(addC)
+							if newOff <= 0x7FFFFFFF {
+								c.arg0 = aNd.arg0
+								c.imm32 = uint32(newOff)
+							}
+						}
+					}
+				}
+				newID := uint16(len(f.nodes))
+				f.nodes = append(f.nodes, c)
+				hdr.nodes = append(hdr.nodes, newID)
+				cloneMap[nid] = newID
+			}
 
-		// Update hdr.termCond to iteration-1's comparison and backedge Phi inputs to iter-1 nextVals.
-		hdr.termCond = mapV(hdr.termCond)
-		for _, up := range phis {
-			p := &f.phis[f.nodes[up.phiID].arg0]
-			for k := uint16(0); k < p.inCount; k++ {
-				inp := &f.phiInputs[p.inStart+uint32(k)]
-				if inp.pred == hdrID {
-					inp.val = mapV(up.nextVal)
+			// Update hdr.termCond to iteration-1's comparison and backedge Phi inputs to iter-1 nextVals.
+			hdr.termCond = mapV(hdr.termCond)
+			for _, up := range phis {
+				p := &f.phis[f.nodes[up.phiID].arg0]
+				for k := uint16(0); k < p.inCount; k++ {
+					inp := &f.phiInputs[p.inStart+uint32(k)]
+					if inp.pred == hdrID {
+						inp.val = mapV(up.nextVal)
+					}
 				}
 			}
 		}

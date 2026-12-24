@@ -5027,6 +5027,8 @@ func tryCompileRailIR(
 		}
 		ir.sinkColdExitPureNodes()
 		if ir.unrollCountedLoops() {
+			ir.computeRPO()
+			ir.runLocalCSE()
 			ir.runDCE()
 		}
 		if ir.unrollSmallInnerLoops(4) {

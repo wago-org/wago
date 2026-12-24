@@ -180,7 +180,8 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 			continue
 		}
 		if nd.op == irLoad {
-			if nd.typ != mtI32 || (nd.sub&irMemFlagMask) != 0 {
+			ldFl := nd.sub & irMemFlagMask
+			if nd.typ != mtI32 || (ldFl != 0 && (ldFl&^irMemScaleMask) != irMemConstBaseFlag) {
 				return plan, false
 			}
 			if _, ok := rDagLoadElemBytes(nd.sub &^ irMemFlagMask); !ok {
@@ -529,17 +530,22 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 			if !okE {
 				return false
 			}
-			okA := eb >= idxPhi.step
-			if okA {
-				_, _, okA = f.matchSIMDConstFillAddr(nd.arg0, idxPhi.id, hdrID, bodyID, eb, idxPhi.step, nd.imm32)
+			var rIVs [6]simdMapIV
+			nRIVs := 0
+			if eb >= idxPhi.step {
+				rIVs[nRIVs] = simdMapIV{phiID: idxPhi.id, step: idxPhi.step}
+				nRIVs++
 			}
-			if !okA {
-				if ptrBPhiID == railIRNoVal || eb < ptrBStep {
-					return false
-				}
-				if _, _, okB := f.matchSIMDConstFillAddr(nd.arg0, ptrBPhiID, hdrID, bodyID, eb, ptrBStep, nd.imm32); !okB {
-					return false
-				}
+			if ptrBPhiID != railIRNoVal && eb >= ptrBStep {
+				rIVs[nRIVs] = simdMapIV{phiID: ptrBPhiID, step: ptrBStep}
+				nRIVs++
+			}
+			if nRIVs == 0 {
+				return false
+			}
+			inLoop := func(bid uint16) bool { return bid == hdrID || bid == bodyID }
+			if _, _, _, _, okL := matchSIMDMapMemAddr(f, nd, &rIVs, nRIVs, inLoop, eb); !okL {
+				return false
 			}
 			if nSeen >= len(seen) {
 				return false
@@ -844,36 +850,29 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				dagOK = false
 				return -1
 			}
-			var sIdx int8
-			matchedA := false
+			var rIVs [6]simdMapIV
+			var rUseB [6]bool
+			nRIVs := 0
 			if eb >= plan.step {
-				if bn, addC, okA := e.ir.matchSIMDConstFillAddr(nd.arg0, plan.idxPhiID, hdrID, bodyID, eb, plan.step, 0); okA {
-					var okS bool
-					sIdx, okS = findOrAddSrc(false, bn, addC, nd.imm32, eb, mk)
-					if !okS {
-						dagOK = false
-						return -1
-					}
-					matchedA = true
-				}
+				rIVs[nRIVs] = simdMapIV{phiID: plan.idxPhiID, step: plan.step}
+				rUseB[nRIVs] = false
+				nRIVs++
 			}
-			if !matchedA {
-				if plan.ptrBPhiID != railIRNoVal && eb >= plan.ptrBStep {
-					bnB, addCB, okB := e.ir.matchSIMDConstFillAddr(nd.arg0, plan.ptrBPhiID, hdrID, bodyID, eb, plan.ptrBStep, 0)
-					if !okB {
-						dagOK = false
-						return -1
-					}
-					var okS bool
-					sIdx, okS = findOrAddSrc(true, bnB, addCB, nd.imm32, eb, mk)
-					if !okS {
-						dagOK = false
-						return -1
-					}
-				} else {
-					dagOK = false
-					return -1
-				}
+			if plan.ptrBPhiID != railIRNoVal && eb >= plan.ptrBStep {
+				rIVs[nRIVs] = simdMapIV{phiID: plan.ptrBPhiID, step: plan.ptrBStep}
+				rUseB[nRIVs] = true
+				nRIVs++
+			}
+			inLoop := func(bid uint16) bool { return bid == hdrID || bid == bodyID }
+			ivk, bn, addC, lmo, okL := matchSIMDMapMemAddr(e.ir, nd, &rIVs, nRIVs, inLoop, eb)
+			if !okL {
+				dagOK = false
+				return -1
+			}
+			sIdx, okS := findOrAddSrc(rUseB[ivk], bn, addC, lmo, eb, mk)
+			if !okS {
+				dagOK = false
+				return -1
 			}
 			if nNodes >= len(nodes) {
 				dagOK = false
