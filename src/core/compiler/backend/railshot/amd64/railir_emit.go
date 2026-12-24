@@ -274,6 +274,14 @@ func (e *irEmitter) loadImmGP(dst Reg, imm uint64, is64 bool) {
 	a.MovImm64(dst, imm)
 }
 
+func (e *irEmitter) emitUcomis(x, y Reg, f64 bool) {
+	if e.f.cpuHas(shared.AMD64AVX) {
+		e.f.a.VUcomis(x, y, f64)
+	} else {
+		e.f.a.Ucomis(x, y, f64)
+	}
+}
+
 func (e *irEmitter) emitFMov(dst, src Reg, f64 bool) {
 	if dst == src {
 		return
@@ -1204,7 +1212,7 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 			e.recordFPConst(bNd.imm64, f64, site)
 		} else {
 			r1 := e.loadFP(nd.arg1, 1)
-			a.Ucomis(r0, r1, f64)
+			e.emitUcomis(r0, r1, f64)
 		}
 		e.zfVal, e.zfSignValid = railIRNoVal, false
 		if nd.op == irF32Gt || nd.op == irF64Gt {
@@ -1224,7 +1232,7 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		} else {
 			r0 := e.loadFP(nd.arg0, 0)
 			r1 := e.loadFP(nd.arg1, 1)
-			a.Ucomis(r1, r0, f64)
+			e.emitUcomis(r1, r0, f64)
 		}
 		e.zfVal, e.zfSignValid = railIRNoVal, false
 		if nd.op == irF32Lt || nd.op == irF64Lt {
@@ -2482,18 +2490,32 @@ func (e *irEmitter) emitNode(nid uint16) {
 		}
 		r0 := e.loadFP(nd.arg0, 0)
 		d := e.destFP(nd, 0)
-		a.Round(d, r0, f64, mode)
+		if e.f.cpuHas(shared.AMD64AVX) {
+			a.VRound(d, r0, f64, mode)
+		} else {
+			a.Round(d, r0, f64, mode)
+		}
 		e.commitFP(nd, d)
 
 	case irF32Eq, irF32Ne, irF32Lt, irF32Gt, irF32Le, irF32Ge,
 		irF64Eq, irF64Ne, irF64Lt, irF64Gt, irF64Le, irF64Ge:
 		f64 := nd.op >= irF64Eq
-		r0 := e.loadFP(nd.arg0, 0)
-		r1 := e.loadFP(nd.arg1, 1)
+		emitCmp := func(lhsID, rhsID uint16) {
+			rNd := &e.ir.nodes[rhsID]
+			if e.f.cpuHas(shared.AMD64AVX) && rNd.op.isConst() && rNd.physReg == regNone && rNd.imm64 != 0 {
+				r0 := e.loadFP(lhsID, 0)
+				site := a.VUcomiRipPlaceholder(r0, f64)
+				e.recordFPConst(rNd.imm64, f64, site)
+				return
+			}
+			r0 := e.loadFP(lhsID, 0)
+			r1 := e.loadFP(rhsID, 1)
+			e.emitUcomis(r0, r1, f64)
+		}
 		d := e.destGP(nd, RAX)
 		switch nd.op {
 		case irF32Eq, irF64Eq:
-			a.Ucomis(r0, r1, f64)
+			emitCmp(nd.arg0, nd.arg1)
 			a.SetccAL(condE)
 			a.Movzx8(RAX, RAX, false)
 			a.MovImm32(RDX, 0)
@@ -2502,7 +2524,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 				a.MovRegReg32(d, RAX)
 			}
 		case irF32Ne, irF64Ne:
-			a.Ucomis(r0, r1, f64)
+			emitCmp(nd.arg0, nd.arg1)
 			a.SetccAL(condNE)
 			a.Movzx8(RAX, RAX, false)
 			a.MovImm32(RDX, 1)
@@ -2511,19 +2533,19 @@ func (e *irEmitter) emitNode(nid uint16) {
 				a.MovRegReg32(d, RAX)
 			}
 		case irF32Gt, irF64Gt:
-			a.Ucomis(r0, r1, f64)
+			emitCmp(nd.arg0, nd.arg1)
 			a.SetccAL(condA)
 			a.Movzx8(d, RAX, false)
 		case irF32Ge, irF64Ge:
-			a.Ucomis(r0, r1, f64)
+			emitCmp(nd.arg0, nd.arg1)
 			a.SetccAL(condAE)
 			a.Movzx8(d, RAX, false)
 		case irF32Lt, irF64Lt:
-			a.Ucomis(r1, r0, f64)
+			emitCmp(nd.arg1, nd.arg0)
 			a.SetccAL(condA)
 			a.Movzx8(d, RAX, false)
 		case irF32Le, irF64Le:
-			a.Ucomis(r1, r0, f64)
+			emitCmp(nd.arg1, nd.arg0)
 			a.SetccAL(condAE)
 			a.Movzx8(d, RAX, false)
 		}
