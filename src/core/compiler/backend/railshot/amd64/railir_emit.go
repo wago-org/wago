@@ -5355,6 +5355,9 @@ func tryCompileRailIR(
 				ir.runDCE()
 			}
 		}
+		if ir.unrollPredicatedBitScanLoops([]int{2, 4}) {
+			ir.runDCE()
+		}
 		if ir.unrollSmallInnerLoops(4) {
 			ir.runDCE()
 		}
