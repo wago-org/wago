@@ -1644,206 +1644,336 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 			(op >= irF32Eq && op <= irF64Ge)
 	}
 
-	maxUpperBound := func(id uint16) (uint32, bool) {
-		if id == railIRNoVal || int(id) >= nNodes {
-			return 0, false
-		}
-		n := &f.nodes[id]
-		switch n.op {
-		case irConstI32:
-			return uint32(n.imm64), true
-		case irLoad:
-			if n.typ == mtI32 && n.sub == irMemI8U {
-				return 0xff, true
-			}
-			if n.typ == mtI32 && n.sub == irMemI16U {
-				return 0xffff, true
-			}
-		case irI32And:
-			if n.arg1 != railIRNoVal && f.nodes[n.arg1].op == irConstI32 {
-				return uint32(f.nodes[n.arg1].imm64), true
-			}
-			if n.arg0 != railIRNoVal && f.nodes[n.arg0].op == irConstI32 {
-				return uint32(f.nodes[n.arg0].imm64), true
-			}
-		case irI32ShrU:
-			if n.arg1 != railIRNoVal && f.nodes[n.arg1].op == irConstI32 {
-				sh := uint32(f.nodes[n.arg1].imm64) & 31
-				if sh >= 1 {
-					return 0xffffffff >> sh, true
-				}
-			}
-		}
-		return 0, false
+	// Non-negative Value Range Propagation: ub[v] >= 0 proves v in [0, ub[v]] (<= 0x7fffffff).
+	ub := irArenaMake[int64](f.tmpArena, nNodes)
+	for i := range ub {
+		ub[i] = -1
 	}
 
-	// isCountedNonNegLoopPhi checks whether a 2-input loop header Phi `phiID`
-	// starts non-negative, increments by +1 each iteration, and has a signed
-	// `<` guard preventing overflow past 0x7fffffff.
-	isCountedNonNegLoopPhi := func(bid, phiID uint16) bool {
+	// countedLoopPhiUB checks whether a 2-input loop header Phi `phiID` starts
+	// non-negative, increments by a positive constant step, and has a guard
+	// preventing signed 32-bit overflow. Returns (upperBound, true) if proven.
+	countedLoopPhiUB := func(bid, phiID uint16) (int64, bool) {
 		b := &f.blocks[bid]
 		if !b.isLoopHdr {
-			return false
+			return -1, false
 		}
 		p := &f.phis[f.nodes[phiID].arg0]
 		if p.inCount != 2 {
-			return false
+			return -1, false
 		}
 		in0 := f.phiInputs[p.inStart]
 		in1 := f.phiInputs[p.inStart+1]
 		var initVal, nextVal, backPred uint16
-		isInc1 := func(v uint16) bool {
+		var step int64
+		getPosStep := func(v uint16) int64 {
 			if v == railIRNoVal || int(v) >= nNodes {
-				return false
+				return 0
 			}
 			sn := &f.nodes[v]
 			if sn.op != irI32Add {
-				return false
+				return 0
 			}
-			if sn.arg0 == phiID && sn.arg1 != railIRNoVal && f.nodes[sn.arg1].op == irConstI32 && int32(f.nodes[sn.arg1].imm64) == 1 {
-				return true
+			if sn.arg0 == phiID && sn.arg1 != railIRNoVal && f.nodes[sn.arg1].op == irConstI32 {
+				c := int32(f.nodes[sn.arg1].imm64)
+				if c >= 1 && c <= 1024 {
+					return int64(c)
+				}
 			}
-			if sn.arg1 == phiID && sn.arg0 != railIRNoVal && f.nodes[sn.arg0].op == irConstI32 && int32(f.nodes[sn.arg0].imm64) == 1 {
-				return true
+			if sn.arg1 == phiID && sn.arg0 != railIRNoVal && f.nodes[sn.arg0].op == irConstI32 {
+				c := int32(f.nodes[sn.arg0].imm64)
+				if c >= 1 && c <= 1024 {
+					return int64(c)
+				}
 			}
-			return false
+			return 0
 		}
-		if isInc1(in1.val) {
-			initVal, nextVal, backPred = in0.val, in1.val, in1.pred
-		} else if isInc1(in0.val) {
-			initVal, nextVal, backPred = in1.val, in0.val, in0.pred
+		if st := getPosStep(in1.val); st > 0 {
+			initVal, nextVal, backPred, step = in0.val, in1.val, in1.pred, st
+		} else if st := getPosStep(in0.val); st > 0 {
+			initVal, nextVal, backPred, step = in1.val, in0.val, in0.pred, st
 		} else {
-			return false
+			return -1, false
 		}
-		if initVal == railIRNoVal || int(initVal) >= nNodes {
-			return false
+		if initVal == railIRNoVal || int(initVal) >= nNodes || ub[initVal] < 0 {
+			return -1, false
 		}
-		// Case 1: bottom-tested loop backedge `backPred` branches to `bid` on
-		// `nextVal <s limit` (or `!(nextVal >=s limit)`), and `initVal` is a
-		// constant in [0, 0x7ffffffe] so iter 0's `nextVal` cannot wrap.
-		if f.nodes[initVal].op == irConstI32 {
-			iv := int32(f.nodes[initVal].imm64)
-			if iv >= 0 && iv < 0x7fffffff && backPred != railIRNoBlock {
-				bp := &f.blocks[backPred]
-				if bp.term == irTermBranch && bp.termCond != railIRNoVal {
-					cn := &f.nodes[bp.termCond]
-					if bp.succ0 == bid && cn.op == irI32LtS && cn.arg0 == nextVal {
-						return true
-					}
-					if bp.succ1 == bid && cn.op == irI32GeS && cn.arg0 == nextVal {
-						return true
-					}
-					if bp.succ0 == bid && cn.op == irI32GtS && cn.arg1 == nextVal {
-						return true
-					}
-					if bp.succ1 == bid && cn.op == irI32LeS && cn.arg1 == nextVal {
-						return true
+		initUB := ub[initVal]
+
+		// Helper: extract (limNode, inclusive, unsigned) from a loop-continue condition on targetVal.
+		extractGuard := func(cn *irNode, targetVal uint16, contOnTrue bool) (limNode uint16, inclusive bool, ok bool) {
+			op := cn.op
+			if !contOnTrue {
+				op = invertIntCmpOp(op)
+			}
+			var rhs uint16
+			if cn.arg0 == targetVal {
+				rhs = cn.arg1
+			} else if cn.arg1 == targetVal {
+				rhs = cn.arg0
+				op = swapIntCmpOp(op)
+			} else {
+				return railIRNoVal, false, false
+			}
+			if rhs == railIRNoVal || int(rhs) >= nNodes {
+				return railIRNoVal, false, false
+			}
+			switch op {
+			case irI32LtS, irI32LtU:
+				return rhs, false, true
+			case irI32LeS, irI32LeU:
+				return rhs, true, true
+			}
+			return railIRNoVal, false, false
+		}
+
+		// Case 1: bottom-tested loop backedge `backPred` branches to `bid` on `nextVal < lim`.
+		if backPred != railIRNoBlock && initUB+step <= 0x7fffffff {
+			bp := &f.blocks[backPred]
+			if bp.term == irTermBranch && bp.termCond != railIRNoVal && (bp.succ0 == bid || bp.succ1 == bid) {
+				cn := &f.nodes[bp.termCond]
+				if lim, incl, ok := extractGuard(cn, nextVal, bp.succ0 == bid); ok {
+					if ub[lim] >= 0 {
+						limMax := ub[lim]
+						if !incl && limMax > 0 {
+							limMax--
+						}
+						if limMax+step <= 0x7fffffff {
+							res := initUB
+							if limMax > res {
+								res = limMax
+							}
+							return res, true
+						}
+					} else if step == 1 && !incl && (cn.op == irI32LtS || cn.op == irI32GeS || cn.op == irI32GtS || cn.op == irI32LeS) {
+						return 0x7fffffff, true
 					}
 				}
 			}
 		}
-		// Case 2: top-tested loop header `bid` branches into loop body on
-		// `phiID <s limit` (or exits on `phiID >=s limit`), with `initVal >= 0`.
-		if nonNeg[initVal] != 0 && b.term == irTermBranch && b.termCond != railIRNoVal {
+		// Case 2: top-tested loop header `bid` branches into loop body on `phiID < lim`.
+		if b.term == irTermBranch && b.termCond != railIRNoVal {
 			cn := &f.nodes[b.termCond]
 			inLoop := func(succ uint16) bool {
 				return succ != railIRNoBlock && f.blocks[succ].loopDepth >= b.loopDepth
 			}
-			if inLoop(b.succ0) && !inLoop(b.succ1) &&
-				((cn.op == irI32LtS && cn.arg0 == phiID) || (cn.op == irI32GtS && cn.arg1 == phiID)) {
-				return true
-			}
-			if inLoop(b.succ1) && !inLoop(b.succ0) &&
-				((cn.op == irI32GeS && cn.arg0 == phiID) || (cn.op == irI32LeS && cn.arg1 == phiID)) {
-				return true
+			contTrue := inLoop(b.succ0) && !inLoop(b.succ1)
+			contFalse := inLoop(b.succ1) && !inLoop(b.succ0)
+			if contTrue || contFalse {
+				if lim, incl, ok := extractGuard(cn, phiID, contTrue); ok {
+					if ub[lim] >= 0 {
+						bodyMax := ub[lim]
+						if !incl && bodyMax > 0 {
+							bodyMax--
+						}
+						// At header, phi can be init or bodyMax + step.
+						hdrMax := bodyMax + step
+						if hdrMax <= 0x7fffffff {
+							if initUB > hdrMax {
+								hdrMax = initUB
+							}
+							return hdrMax, true
+						}
+					} else if step == 1 && !incl && (cn.op == irI32LtS || cn.op == irI32GeS || cn.op == irI32GtS || cn.op == irI32LeS) {
+						return 0x7fffffff, true
+					}
+				}
 			}
 		}
-		return false
+		return -1, false
 	}
 
-	// Two RPO passes to propagate non-negativity across constants, Phis, and ops.
-	for pass := 0; pass < 2; pass++ {
+	// Fixed-point RPO propagation of [0, ub[v]] ranges (up to 6 passes, early exit).
+	for pass := 0; pass < 6; pass++ {
+		changed := false
 		for _, bid := range f.rpo {
 			b := &f.blocks[bid]
 			for _, pnid := range b.phis {
-				if nonNeg[pnid] != 0 {
-					continue
-				}
 				nd := &f.nodes[pnid]
 				if nd.dead || nd.typ != mtI32 {
 					continue
 				}
 				p := &f.phis[nd.arg0]
-				allNN := p.inCount > 0
+				allKnown := p.inCount > 0
+				maxIn := int64(0)
 				for k := uint16(0); k < p.inCount; k++ {
 					v := f.phiInputs[p.inStart+uint32(k)].val
-					if v == railIRNoVal || int(v) >= nNodes || nonNeg[v] == 0 {
-						allNN = false
+					if v == pnid {
+						continue
+					}
+					if v == railIRNoVal || int(v) >= nNodes || ub[v] < 0 {
+						allKnown = false
 						break
 					}
+					if ub[v] > maxIn {
+						maxIn = ub[v]
+					}
 				}
-				if allNN || isCountedNonNegLoopPhi(bid, pnid) {
-					nonNeg[pnid] = 1
+				cand := int64(-1)
+				if allKnown {
+					cand = maxIn
+				} else if lub, ok := countedLoopPhiUB(bid, pnid); ok {
+					cand = lub
+				}
+				if cand >= 0 && (ub[pnid] < 0 || cand < ub[pnid]) {
+					ub[pnid] = cand
+					changed = true
 				}
 			}
 			for _, nid := range b.nodes {
-				if nonNeg[nid] != 0 {
-					continue
-				}
 				nd := &f.nodes[nid]
 				if nd.dead || nd.typ != mtI32 {
 					continue
 				}
-				nn := false
+				cand := int64(-1)
 				switch nd.op {
 				case irConstI32:
-					nn = int32(nd.imm64) >= 0
+					if c := int32(nd.imm64); c >= 0 {
+						cand = int64(c)
+					}
 				case irLoad:
-					nn = nd.sub == irMemI8U || nd.sub == irMemI16U
+					switch nd.sub &^ irMemFlagMask {
+					case irMemI8U:
+						cand = 255
+					case irMemI16U:
+						cand = 65535
+					}
 				case irI32And:
-					nn = (nd.arg0 != railIRNoVal && nonNeg[nd.arg0] != 0) ||
-						(nd.arg1 != railIRNoVal && nonNeg[nd.arg1] != 0)
+					u0, u1 := int64(-1), int64(-1)
+					if nd.arg0 != railIRNoVal {
+						u0 = ub[nd.arg0]
+					}
+					if nd.arg1 != railIRNoVal {
+						u1 = ub[nd.arg1]
+					}
+					if u0 >= 0 && u1 >= 0 {
+						cand = min(u0, u1)
+					} else if u0 >= 0 {
+						cand = u0
+					} else if u1 >= 0 {
+						cand = u1
+					}
 				case irI32Or, irI32Xor:
-					nn = nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal &&
-						nonNeg[nd.arg0] != 0 && nonNeg[nd.arg1] != 0
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && ub[nd.arg0] >= 0 && ub[nd.arg1] >= 0 {
+						// Bitwise OR/XOR of two values <= m is <= nextPow2(m+1)-1 (still <= 0x7fffffff).
+						m := uint32(max(ub[nd.arg0], ub[nd.arg1]))
+						if m == 0 {
+							cand = 0
+						} else {
+							cand = int64((uint32(1) << bits.Len32(m)) - 1)
+						}
+					}
+				case irI32Add:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && ub[nd.arg0] >= 0 && ub[nd.arg1] >= 0 {
+						if sum := ub[nd.arg0] + ub[nd.arg1]; sum <= 0x7fffffff {
+							cand = sum
+						}
+					}
+				case irI32Mul:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && ub[nd.arg0] >= 0 && ub[nd.arg1] >= 0 {
+						u0, u1 := ub[nd.arg0], ub[nd.arg1]
+						if u0 == 0 || u1 == 0 {
+							cand = 0
+						} else if u0 <= 0x7fffffff/u1 {
+							cand = u0 * u1
+						}
+					}
 				case irI32ShrU:
-					nn = (nd.arg0 != railIRNoVal && nonNeg[nd.arg0] != 0) ||
-						(nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 && (uint32(f.nodes[nd.arg1].imm64)&31) >= 1)
-				case irI32ShrS:
-					nn = nd.arg0 != railIRNoVal && nonNeg[nd.arg0] != 0
-				case irI32Shl:
+					u0 := int64(-1)
+					if nd.arg0 != railIRNoVal {
+						u0 = ub[nd.arg0]
+					}
 					if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
 						sh := uint32(f.nodes[nd.arg1].imm64) & 31
-						if sh < 31 {
-							if ub, ok := maxUpperBound(nd.arg0); ok && ub <= (0x7fffffff>>sh) {
-								nn = true
+						if sh >= 1 {
+							c := int64(uint32(0xffffffff) >> sh)
+							if u0 >= 0 && (u0>>sh) < c {
+								c = u0 >> sh
 							}
+							cand = c
+						} else if u0 >= 0 {
+							cand = u0
+						}
+					} else if u0 >= 0 {
+						cand = u0
+					}
+				case irI32ShrS:
+					if nd.arg0 != railIRNoVal && ub[nd.arg0] >= 0 {
+						if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+							cand = ub[nd.arg0] >> (uint32(f.nodes[nd.arg1].imm64) & 31)
+						} else {
+							cand = ub[nd.arg0]
+						}
+					}
+				case irI32Shl:
+					if nd.arg0 != railIRNoVal && ub[nd.arg0] >= 0 && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+						sh := uint32(f.nodes[nd.arg1].imm64) & 31
+						if sh < 31 && ub[nd.arg0] <= (0x7fffffff>>sh) {
+							cand = ub[nd.arg0] << sh
 						}
 					}
 				case irI32DivU:
-					nn = nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 && uint32(f.nodes[nd.arg1].imm64) >= 2
+					if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+						c := uint32(f.nodes[nd.arg1].imm64)
+						if c >= 2 {
+							lim := int64(uint32(0xffffffff) / c)
+							if nd.arg0 != railIRNoVal && ub[nd.arg0] >= 0 && ub[nd.arg0]/int64(c) < lim {
+								lim = ub[nd.arg0] / int64(c)
+							}
+							cand = lim
+						}
+					}
 				case irI32RemU:
 					if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
 						c := uint32(f.nodes[nd.arg1].imm64)
-						nn = c >= 1 && c <= 0x80000000
+						if c >= 1 && c <= 0x80000000 {
+							lim := int64(c) - 1
+							if nd.arg0 != railIRNoVal && ub[nd.arg0] >= 0 && ub[nd.arg0] < lim {
+								lim = ub[nd.arg0]
+							}
+							cand = lim
+						}
 					}
-				case irI32DivS, irI32RemS:
-					nn = nd.arg0 != railIRNoVal && nonNeg[nd.arg0] != 0 &&
-						nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 && int32(f.nodes[nd.arg1].imm64) > 0
+				case irI32DivS:
+					if nd.arg0 != railIRNoVal && ub[nd.arg0] >= 0 && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+						if c := int32(f.nodes[nd.arg1].imm64); c > 0 {
+							cand = ub[nd.arg0] / int64(c)
+						}
+					}
+				case irI32RemS:
+					if nd.arg0 != railIRNoVal && ub[nd.arg0] >= 0 && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+						if c := int32(f.nodes[nd.arg1].imm64); c > 0 {
+							cand = min(ub[nd.arg0], int64(c)-1)
+						}
+					}
 				case irI32Clz, irI32Ctz, irI32Popcnt:
-					nn = true
+					cand = 32
 				case irSelect:
-					nn = nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal &&
-						nonNeg[nd.arg0] != 0 && nonNeg[nd.arg1] != 0
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && ub[nd.arg0] >= 0 && ub[nd.arg1] >= 0 {
+						cand = max(ub[nd.arg0], ub[nd.arg1])
+					}
+				case irCopy:
+					if nd.arg0 != railIRNoVal && ub[nd.arg0] >= 0 {
+						cand = ub[nd.arg0]
+					}
 				default:
 					if isCmpOp(nd.op) {
-						nn = true
+						cand = 1
 					}
 				}
-				if nn {
-					nonNeg[nid] = 1
+				if cand >= 0 && (ub[nid] < 0 || cand < ub[nid]) {
+					ub[nid] = cand
+					changed = true
 				}
 			}
+		}
+		if !changed {
+			break
+		}
+	}
+	for i := 0; i < nNodes; i++ {
+		if ub[i] >= 0 {
+			nonNeg[i] = 1
 		}
 	}
 
