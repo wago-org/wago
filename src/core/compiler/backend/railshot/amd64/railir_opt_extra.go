@@ -455,15 +455,22 @@ func (f *irFunc) ifConvertDiamonds() bool {
 			twoArm := false
 			condTrueIsThen := true
 
+			hasPred := func(m *irBlock, p uint16) bool {
+				for _, x := range m.preds {
+					if x == p {
+						return true
+					}
+				}
+				return false
+			}
 			s0, s1 := head.succ0, head.succ1
 			b0, b1 := &f.blocks[s0], &f.blocks[s1]
-			// Case 1: 2-arm diamond (head -> s0 -> M, head -> s1 -> M).
+			// Case 1: 2-arm diamond (head -> s0 -> M, head -> s1 -> M), including when M has >2 preds!
 			if b0.term == irTermJump && b1.term == irTermJump && b0.succ0 == b1.succ0 && b0.succ0 != railIRNoBlock {
 				mID := b0.succ0
 				if mID != headID && mID != s0 && mID != s1 && !deadBlk[mID] {
 					m := &f.blocks[mID]
-					if !m.isLoopHdr && len(m.preds) == 2 &&
-						((m.preds[0] == s0 && m.preds[1] == s1) || (m.preds[0] == s1 && m.preds[1] == s0)) {
+					if !m.isLoopHdr && len(m.preds) >= 2 && hasPred(m, s0) && hasPred(m, s1) && (len(m.preds) == 2 || !hasPred(m, headID)) {
 						ok0, c0 := isPureArm(s0, mID, false)
 						ok1, c1 := isPureArm(s1, mID, false)
 						if ok0 && ok1 && c0+c1 <= 6 {
@@ -473,20 +480,18 @@ func (f *irFunc) ifConvertDiamonds() bool {
 					}
 				}
 			}
-			// Case 2: 1-arm triangle (head -> arm -> M, head -> M).
+			// Case 2: 1-arm triangle (head -> arm -> M, head -> M), including when M has >2 preds!
 			if mergeID == railIRNoBlock {
 				if b0.term == irTermJump && b0.succ0 == s1 && !deadBlk[s1] {
 					m := &f.blocks[s1]
-					if !m.isLoopHdr && len(m.preds) == 2 &&
-						((m.preds[0] == headID && m.preds[1] == s0) || (m.preds[0] == s0 && m.preds[1] == headID)) {
+					if !m.isLoopHdr && len(m.preds) >= 2 && hasPred(m, headID) && hasPred(m, s0) {
 						if ok0, c0 := isPureArm(s0, s1, true); ok0 && c0 <= 3 {
 							thenID, mergeID, condTrueIsThen = s0, s1, true
 						}
 					}
 				} else if b1.term == irTermJump && b1.succ0 == s0 && !deadBlk[s0] {
 					m := &f.blocks[s0]
-					if !m.isLoopHdr && len(m.preds) == 2 &&
-						((m.preds[0] == headID && m.preds[1] == s1) || (m.preds[0] == s1 && m.preds[1] == headID)) {
+					if !m.isLoopHdr && len(m.preds) >= 2 && hasPred(m, headID) && hasPred(m, s1) {
 						if ok1, c1 := isPureArm(s1, s0, true); ok1 && c1 <= 3 {
 							thenID, mergeID, condTrueIsThen = s1, s0, false
 						}
@@ -497,6 +502,7 @@ func (f *irFunc) ifConvertDiamonds() bool {
 				continue
 			}
 			mBlk := &f.blocks[mergeID]
+			multiPred := len(mBlk.preds) > 2
 			livePhis := 0
 			okPhis := true
 			for _, pnid := range mBlk.phis {
@@ -509,44 +515,46 @@ func (f *irFunc) ifConvertDiamonds() bool {
 					break
 				}
 				p := &f.phis[f.nodes[pnid].arg0]
-				if p.inCount != 2 {
+				if int(p.inCount) != len(mBlk.preds) {
 					okPhis = false
 					break
 				}
 			}
-			if !okPhis {
+			if !okPhis || (multiPred && len(f.nodes)+livePhis+4 >= railIRMaxNodes) {
 				continue
 			}
 
-			succHasHead := func(s uint16) bool {
-				if s == railIRNoBlock {
+			if !multiPred {
+				succHasHead := func(s uint16) bool {
+					if s == railIRNoBlock {
+						return false
+					}
+					for _, p := range f.blocks[s].preds {
+						if p == headID {
+							return true
+						}
+					}
 					return false
 				}
-				for _, p := range f.blocks[s].preds {
-					if p == headID {
-						return true
-					}
-				}
-				return false
-			}
-			badSucc := false
-			switch mBlk.term {
-			case irTermJump:
-				badSucc = succHasHead(mBlk.succ0)
-			case irTermBranch:
-				badSucc = succHasHead(mBlk.succ0) || succHasHead(mBlk.succ1)
-			case irTermBrTable:
-				if succHasHead(mBlk.succ0) {
-					badSucc = true
-				}
-				for k := uint32(0); k < mBlk.tableCount && !badSucc; k++ {
-					if succHasHead(f.tableTargets[mBlk.tableStart+k]) {
+				badSucc := false
+				switch mBlk.term {
+				case irTermJump:
+					badSucc = succHasHead(mBlk.succ0)
+				case irTermBranch:
+					badSucc = succHasHead(mBlk.succ0) || succHasHead(mBlk.succ1)
+				case irTermBrTable:
+					if succHasHead(mBlk.succ0) {
 						badSucc = true
 					}
+					for k := uint32(0); k < mBlk.tableCount && !badSucc; k++ {
+						if succHasHead(f.tableTargets[mBlk.tableStart+k]) {
+							badSucc = true
+						}
+					}
 				}
-			}
-			if badSucc {
-				continue
+				if badSucc {
+					continue
+				}
 			}
 
 			// 1. Move pure arm nodes into headBlk.
@@ -568,7 +576,7 @@ func (f *irFunc) ifConvertDiamonds() bool {
 				f.blocks[elseID].nodes = f.blocks[elseID].nodes[:0]
 			}
 
-			// 2. Rewrite each live Phi in mergeBlk in-place into irSelect (or irCopy).
+			// 2. Rewrite each live Phi in mergeBlk into irSelect (or collapse 2 inputs for multiPred).
 			truePred, falsePred := thenID, elseID
 			if !twoArm {
 				if condTrueIsThen {
@@ -576,6 +584,73 @@ func (f *irFunc) ifConvertDiamonds() bool {
 				} else {
 					truePred, falsePred = headID, thenID
 				}
+			}
+			if multiPred {
+				for _, pnid := range mBlk.phis {
+					pnd := &f.nodes[pnid]
+					if pnd.dead {
+						continue
+					}
+					p := &f.phis[pnd.arg0]
+					var vTrue, vFalse uint16 = railIRNoVal, railIRNoVal
+					for k := uint16(0); k < p.inCount; k++ {
+						inp := f.phiInputs[p.inStart+uint32(k)]
+						if inp.pred == truePred {
+							vTrue = inp.val
+						} else if inp.pred == falsePred {
+							vFalse = inp.val
+						}
+					}
+					selID := vTrue
+					if vTrue != vFalse {
+						selID = uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op:       irSelect,
+							typ:      pnd.typ,
+							arg0:     vTrue,
+							arg1:     vFalse,
+							arg2:     condID,
+							block:    headID,
+							physReg:  regNone,
+							homeSlot: railIRNoSlot,
+						})
+						head.nodes = append(head.nodes, selID)
+					}
+					// Replace truePred & falsePred entries with a single (headID, selID) entry.
+					w := uint16(0)
+					for k := uint16(0); k < p.inCount; k++ {
+						inp := f.phiInputs[p.inStart+uint32(k)]
+						if inp.pred == truePred || inp.pred == falsePred {
+							continue
+						}
+						f.phiInputs[p.inStart+uint32(w)] = inp
+						w++
+					}
+					f.phiInputs[p.inStart+uint32(w)] = irPhiInput{pred: headID, val: selID}
+					p.inCount = w + 1
+				}
+				// Update mBlk.preds: remove truePred & falsePred, append headID.
+				newPreds := mBlk.preds[:0]
+				for _, p := range mBlk.preds {
+					if p != truePred && p != falsePred {
+						newPreds = append(newPreds, p)
+					}
+				}
+				mBlk.preds = append(newPreds, headID)
+				head.term = irTermJump
+				head.termCond = railIRNoVal
+				head.succ0 = mergeID
+				head.succ1 = railIRNoBlock
+				deadBlk[thenID] = true
+				f.blocks[thenID].preds = f.blocks[thenID].preds[:0]
+				f.blocks[thenID].term = irTermNone
+				if twoArm {
+					deadBlk[elseID] = true
+					f.blocks[elseID].preds = f.blocks[elseID].preds[:0]
+					f.blocks[elseID].term = irTermNone
+				}
+				changed = true
+				continue
 			}
 			for _, pnid := range mBlk.phis {
 				pnd := &f.nodes[pnid]

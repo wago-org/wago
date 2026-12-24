@@ -4168,6 +4168,7 @@ func tryCompileRailIR(
 	if ir.mergeSinglePredBlocks() {
 		idomValid = false
 	}
+	ir.peepholeKnownNonNeg()
 	if ir.ifConvertDiamonds() {
 		idomValid = false
 		if ir.mergeSinglePredBlocks() {
@@ -4177,7 +4178,6 @@ func tryCompileRailIR(
 	if ir.sinkBitmaskSelectChains() {
 		idomValid = false
 	}
-	ir.peepholeKnownNonNeg()
 	ir.foldDivRemPairs()
 	if ir.hasAnyLoop {
 		if ir.rotateTopTestedLoops(idomValid) {
