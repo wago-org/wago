@@ -1,0 +1,731 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build arm64
+
+package arm64
+
+import (
+	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
+)
+
+// neonConstFillPlan describes a recognized 1-block bottom-tested or 2-block
+// top-tested contiguous memory fill loop (memset / array fill) eligible for
+// a 64B/iter NEON StpQ pre-loop.
+type neonConstFillPlan struct {
+	bodyID      uint16
+	twoBlock    bool
+	idxPhiID    uint16
+	idxNextID   uint16
+	step        int64  // +1, +elemSz, or -1 (countdown)
+	cmpOp       irOp   // normalized continue condition: irI32LtU, irI32LtS, irI32Ne
+	limNode     uint16 // loop-invariant limit node, or railIRNoVal for countdown != 0
+	isCountDn   bool
+	usesNextIdx bool // true when store address uses idxNext (e.g. countdown cnt = cnt-1; store(base + cnt))
+	elemSz      int64
+	storeFlags  uint8
+	hostBase    uint16 // optional loop-invariant irHostBase node (when storeFlags has irMemConstBaseFlag)
+	baseNode    uint16 // optional loop-invariant base GP node (railIRNoVal if none)
+	baseConst   uint32 // constant bias added to address (includes store.imm32 and any +/- const)
+	valNode     uint16 // constant or loop-invariant value node
+}
+
+// matchConstFillAddr parses addrNode as:
+//
+//	[baseNode +] (targetID << log2(scale)) + baseConst
+//
+// where targetID is the stepping index (phi or phiNext) and scale*abs(step) == elemSz.
+// Supports irI32Add and irI32Sub with loop-invariant base/const in either order.
+func (f *irFunc) matchConstFillAddr(addrNode, targetID, hdrID, bodyID uint16, elemSz, absStep int64, storeOff uint32) (baseNode uint16, baseConst uint32, ok bool) {
+	wantScale := elemSz / absStep
+	if wantScale*absStep != elemSz || (wantScale != 1 && wantScale != 2 && wantScale != 4 && wantScale != 8) {
+		return railIRNoVal, 0, false
+	}
+	wantShift := uint64(0)
+	switch wantScale {
+	case 2:
+		wantShift = 1
+	case 4:
+		wantShift = 2
+	case 8:
+		wantShift = 3
+	}
+
+	inLoop := func(bid uint16) bool {
+		return bid == hdrID || bid == bodyID
+	}
+	isInv := func(nid uint16) bool {
+		if nid == railIRNoVal || int(nid) >= len(f.nodes) {
+			return false
+		}
+		nd := &f.nodes[nid]
+		if nd.dead {
+			return false
+		}
+		if nd.op.isConst() {
+			return true
+		}
+		return !inLoop(nd.block)
+	}
+	matchScaledIdx := func(nid uint16) bool {
+		if wantScale == 1 {
+			return nid == targetID
+		}
+		if nid == railIRNoVal || int(nid) >= len(f.nodes) {
+			return false
+		}
+		nd := &f.nodes[nid]
+		if nd.dead {
+			return false
+		}
+		if nd.op == irI32Shl && nd.arg0 == targetID && nd.arg1 != railIRNoVal {
+			rn := &f.nodes[nd.arg1]
+			return rn.op == irConstI32 && (uint32(rn.imm64)&31) == uint32(wantShift)
+		}
+		if nd.op == irI32Mul {
+			if nd.arg0 == targetID && f.nodes[nd.arg1].op == irConstI32 && uint32(f.nodes[nd.arg1].imm64) == uint32(wantScale) {
+				return true
+			}
+			if nd.arg1 == targetID && f.nodes[nd.arg0].op == irConstI32 && uint32(f.nodes[nd.arg0].imm64) == uint32(wantScale) {
+				return true
+			}
+		}
+		return false
+	}
+
+	baseNode = railIRNoVal
+	baseConst = storeOff
+	cur := addrNode
+	for depth := 0; depth < 3; depth++ {
+		if matchScaledIdx(cur) {
+			return baseNode, baseConst, true
+		}
+		if cur == railIRNoVal || int(cur) >= len(f.nodes) {
+			return railIRNoVal, 0, false
+		}
+		nd := &f.nodes[cur]
+		if nd.dead {
+			return railIRNoVal, 0, false
+		}
+		switch nd.op {
+		case irI32Add:
+			a, b := nd.arg0, nd.arg1
+			if isInv(b) {
+				if f.nodes[b].op == irConstI32 {
+					baseConst += uint32(f.nodes[b].imm64)
+				} else if baseNode == railIRNoVal {
+					baseNode = b
+				} else {
+					return railIRNoVal, 0, false
+				}
+				cur = a
+				continue
+			}
+			if isInv(a) {
+				if f.nodes[a].op == irConstI32 {
+					baseConst += uint32(f.nodes[a].imm64)
+				} else if baseNode == railIRNoVal {
+					baseNode = a
+				} else {
+					return railIRNoVal, 0, false
+				}
+				cur = b
+				continue
+			}
+			return railIRNoVal, 0, false
+		case irI32Sub:
+			// Support `expr - const` (equivalent to `expr + (-const)` in 32-bit Wasm).
+			if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+				baseConst -= uint32(f.nodes[nd.arg1].imm64)
+				cur = nd.arg0
+				continue
+			}
+			return railIRNoVal, 0, false
+		default:
+			return railIRNoVal, 0, false
+		}
+	}
+	if matchScaledIdx(cur) {
+		return baseNode, baseConst, true
+	}
+	return railIRNoVal, 0, false
+}
+
+// matchNeonConstFillLoop recognizes a 1-block bottom-tested or 2-block
+// top-tested single-Phi contiguous fill loop at hdrID.
+func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) {
+	var plan neonConstFillPlan
+	hdr := &f.blocks[hdrID]
+	if !hdr.isLoopHdr || hdr.term != irTermBranch || len(hdr.preds) != 2 || hdr.termCond == railIRNoVal {
+		return plan, false
+	}
+
+	var bodyID uint16
+	var twoBlock bool
+	var backPred uint16
+	var backTrue, backFalse bool
+
+	if (hdr.succ0 == hdrID) != (hdr.succ1 == hdrID) {
+		// 1-block bottom-tested self-loop.
+		bodyID = hdrID
+		twoBlock = false
+		backPred = hdrID
+		backTrue = hdr.succ0 == hdrID
+		backFalse = hdr.succ1 == hdrID
+	} else {
+		// 2-block top-tested loop: hdr -> body (or exit), body -> hdr.
+		cand := railIRNoBlock
+		if hdr.succ0 != railIRNoBlock && hdr.succ0 != hdrID {
+			b0 := &f.blocks[hdr.succ0]
+			if b0.term == irTermJump && b0.succ0 == hdrID && len(b0.preds) == 1 && b0.preds[0] == hdrID && len(b0.phis) == 0 {
+				cand = hdr.succ0
+				backTrue = true
+			}
+		}
+		if cand == railIRNoBlock && hdr.succ1 != railIRNoBlock && hdr.succ1 != hdrID {
+			b1 := &f.blocks[hdr.succ1]
+			if b1.term == irTermJump && b1.succ0 == hdrID && len(b1.preds) == 1 && b1.preds[0] == hdrID && len(b1.phis) == 0 {
+				cand = hdr.succ1
+				backFalse = true
+			}
+		}
+		if cand == railIRNoBlock {
+			return plan, false
+		}
+		// Header must have no side-effecting nodes (only pure cond/const).
+		for _, nid := range hdr.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() || nd.op == irNop {
+				continue
+			}
+			if !nd.op.isPure() {
+				return plan, false
+			}
+		}
+		bodyID = cand
+		twoBlock = true
+		backPred = bodyID
+	}
+
+	body := &f.blocks[bodyID]
+	if len(body.nodes) == 0 || len(body.nodes) > 24 {
+		return plan, false
+	}
+
+	// Require exactly 1 stepping mtI32 Phi (any other live Phis must be self-invariant).
+	idxPhiID := uint16(railIRNoVal)
+	idxNextID := uint16(railIRNoVal)
+	for _, pnid := range hdr.phis {
+		pnd := &f.nodes[pnid]
+		if pnd.dead {
+			continue
+		}
+		pd := &f.phis[pnd.arg0]
+		if pd.inCount != 2 {
+			return plan, false
+		}
+		bv := uint16(railIRNoVal)
+		for k := uint16(0); k < pd.inCount; k++ {
+			if f.phiInputs[pd.inStart+uint32(k)].pred == backPred {
+				bv = f.phiInputs[pd.inStart+uint32(k)].val
+			}
+		}
+		if bv == pnid {
+			continue // invariant phi
+		}
+		if idxPhiID != railIRNoVal || pnd.typ != mtI32 || bv == railIRNoVal || int(bv) >= len(f.nodes) {
+			return plan, false
+		}
+		idxPhiID = pnid
+		idxNextID = bv
+	}
+	if idxPhiID == railIRNoVal {
+		return plan, false
+	}
+
+	// Check stepping: idxNext = idxPhi + step (step in {+1, +2, +4, +8, -1}).
+	step := int64(0)
+	nextNd := &f.nodes[idxNextID]
+	if nextNd.dead || nextNd.block != bodyID {
+		return plan, false
+	}
+	switch nextNd.op {
+	case irI32Add:
+		if nextNd.arg0 == idxPhiID && f.nodes[nextNd.arg1].op == irConstI32 {
+			step = int64(int32(f.nodes[nextNd.arg1].imm64))
+		} else if nextNd.arg1 == idxPhiID && f.nodes[nextNd.arg0].op == irConstI32 {
+			step = int64(int32(f.nodes[nextNd.arg0].imm64))
+		}
+	case irI32Sub:
+		if nextNd.arg0 == idxPhiID && f.nodes[nextNd.arg1].op == irConstI32 {
+			step = -int64(int32(f.nodes[nextNd.arg1].imm64))
+		}
+	}
+	if step != 1 && step != 2 && step != 4 && step != 8 && step != -1 {
+		return plan, false
+	}
+
+	// Scan body: must contain exactly 1 irStore, 0 loads, and no other side effects.
+	storeID := uint16(railIRNoVal)
+	for _, nid := range body.nodes {
+		nd := &f.nodes[nid]
+		if nd.dead || nd.op.isConst() || nd.op == irNop {
+			continue
+		}
+		switch nd.op {
+		case irStore:
+			if storeID != railIRNoVal {
+				return plan, false
+			}
+			storeID = nid
+		case irI32Add, irI32Sub, irI32Mul, irI32Shl,
+			irI32Eq, irI32Ne, irI32LtU, irI32LtS, irI32GtU, irI32GtS, irI32LeU, irI32LeS, irI32GeU, irI32GeS, irI32Eqz:
+		default:
+			return plan, false
+		}
+	}
+	if storeID == railIRNoVal {
+		return plan, false
+	}
+	st := &f.nodes[storeID]
+	stFlags := st.sub & irMemFlagMask
+	stSub := st.sub &^ irMemFlagMask
+	isConstBase := stFlags == irMemConstBaseFlag || stFlags == (irMemConstBaseFlag|irMemScaledIdxFlag)
+	if (stFlags != 0 && !isConstBase) || st.arg1 == railIRNoVal {
+		return plan, false
+	}
+	elemSz := int64(irMemSizeBytes(stSub))
+	if elemSz != 1 && elemSz != 2 && elemSz != 4 && elemSz != 8 {
+		return plan, false
+	}
+
+	// Fill value must be constant or loop-invariant.
+	valNd := &f.nodes[st.arg1]
+	if valNd.dead || (!valNd.op.isConst() && (valNd.block == hdrID || valNd.block == bodyID)) {
+		return plan, false
+	}
+
+	// Match loop continue condition.
+	// For 1-block bottom-tested: condition tests idxNext.
+	// For 2-block top-tested: condition tests idxPhi.
+	condTestVal := idxNextID
+	if twoBlock {
+		condTestVal = idxPhiID
+	}
+	condNd := &f.nodes[hdr.termCond]
+	if condNd.dead {
+		return plan, false
+	}
+
+	var cmpOp irOp
+	var limNode uint16 = railIRNoVal
+	var isCountDn bool
+
+	if step == -1 {
+		// Countdown: continue while condTestVal != 0 (or >u 0 / >s 0).
+		if backTrue && hdr.termCond == condTestVal {
+			cmpOp, isCountDn = irI32Ne, true
+		} else if backFalse && condNd.op == irI32Eqz && condNd.arg0 == condTestVal {
+			cmpOp, isCountDn = irI32Ne, true
+		} else {
+			op := condNd.op
+			if backFalse {
+				op = invertIntCmpOp(op)
+			}
+			var other uint16 = railIRNoVal
+			if condNd.arg0 == condTestVal {
+				other = condNd.arg1
+			} else if condNd.arg1 == condTestVal {
+				other = condNd.arg0
+				op = swapIntCmpOp(op)
+			}
+			if other != railIRNoVal && f.nodes[other].op == irConstI32 && uint32(f.nodes[other].imm64) == 0 && (op == irI32Ne || op == irI32GtU) {
+				cmpOp, isCountDn = irI32Ne, true
+			}
+		}
+		if !isCountDn {
+			return plan, false
+		}
+	} else {
+		op := condNd.op
+		if backFalse {
+			op = invertIntCmpOp(op)
+		}
+		var other uint16 = railIRNoVal
+		if condNd.arg0 == condTestVal {
+			other = condNd.arg1
+		} else if condNd.arg1 == condTestVal {
+			other = condNd.arg0
+			op = swapIntCmpOp(op)
+		} else {
+			return plan, false
+		}
+		if other == railIRNoVal || int(other) >= len(f.nodes) {
+			return plan, false
+		}
+		on := &f.nodes[other]
+		if on.dead || (!on.op.isConst() && (on.block == hdrID || on.block == bodyID)) {
+			return plan, false
+		}
+		if op != irI32LtU && op != irI32LtS && op != irI32Ne {
+			return plan, false
+		}
+		cmpOp = op
+		limNode = other
+	}
+
+	// Match store address against idxPhi (for count-up) or idxNext (for countdown).
+	absStep := step
+	if absStep < 0 {
+		absStep = -absStep
+	}
+	targetID := idxPhiID
+	usesNextIdx := false
+	if isCountDn {
+		targetID = idxNextID
+		usesNextIdx = true
+	}
+	var baseNode uint16 = railIRNoVal
+	var hostBase uint16 = railIRNoVal
+	var baseConst uint32
+	if isConstBase {
+		// st.arg0 is index, st.arg2 is loop-invariant irHostBase.
+		if st.arg0 != targetID || st.arg2 == railIRNoVal || int(st.arg2) >= len(f.nodes) {
+			return plan, false
+		}
+		hb := &f.nodes[st.arg2]
+		if hb.dead || hb.block == hdrID || hb.block == bodyID {
+			return plan, false
+		}
+		scaled := (stFlags & irMemScaledIdxFlag) != 0
+		if scaled {
+			if absStep != 1 {
+				return plan, false
+			}
+		} else {
+			if absStep != elemSz {
+				return plan, false
+			}
+		}
+		hostBase = st.arg2
+		if hb.op == irHostConstBase {
+			// irHostConstBase already includes st.imm32 in the host pointer.
+			baseConst = 0
+		} else {
+			baseConst = st.imm32
+		}
+	} else {
+		var okAddr bool
+		baseNode, baseConst, okAddr = f.matchConstFillAddr(st.arg0, targetID, hdrID, bodyID, elemSz, absStep, st.imm32)
+		if !okAddr {
+			return plan, false
+		}
+	}
+
+	plan = neonConstFillPlan{
+		bodyID:      bodyID,
+		twoBlock:    twoBlock,
+		idxPhiID:    idxPhiID,
+		idxNextID:   idxNextID,
+		step:        step,
+		cmpOp:       cmpOp,
+		limNode:     limNode,
+		isCountDn:   isCountDn,
+		usesNextIdx: usesNextIdx,
+		elemSz:      elemSz,
+		storeFlags:  stFlags,
+		hostBase:    hostBase,
+		baseNode:    baseNode,
+		baseConst:   baseConst,
+		valNode:     st.arg1,
+	}
+	return plan, true
+}
+
+func (f *irFunc) isNeonConstFillLoop(hdrID uint16) bool {
+	_, ok := f.matchNeonConstFillLoop(hdrID)
+	return ok
+}
+
+// tryEmitNeonConstFillPreLoop emits a 64B/iter NEON StpQ pre-loop for any
+// matched 1-block or 2-block contiguous constant/invariant fill loop.
+// Uses only reserved scratch registers (X1, X16, X17, V1) and leaves >= 1
+// iteration for the scalar loop so all Wasm semantics & traps are 100% exact.
+func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
+	plan, ok := e.ir.matchNeonConstFillLoop(hdrID)
+	if !ok {
+		return -1
+	}
+
+	idxNd := &e.ir.nodes[plan.idxPhiID]
+	idxReg := idxNd.physReg
+	if idxReg == regNone || idxReg == X1 || idxReg == X16 || idxReg == X17 {
+		return -1
+	}
+
+	var limReg Reg = regNone
+	limIsConst := false
+	var limConst uint64
+	if !plan.isCountDn {
+		ln := &e.ir.nodes[plan.limNode]
+		if ln.op.isConst() {
+			limIsConst = true
+			limConst = ln.imm64
+		} else {
+			if ln.physReg == regNone || ln.physReg == idxReg || ln.physReg == X1 || ln.physReg == X16 || ln.physReg == X17 {
+				return -1
+			}
+			limReg = ln.physReg
+		}
+	}
+
+	var baseReg Reg = regNone
+	if plan.baseNode != railIRNoVal {
+		bn := &e.ir.nodes[plan.baseNode]
+		if bn.physReg == regNone || bn.physReg == idxReg || bn.physReg == X1 || bn.physReg == X16 || bn.physReg == X17 {
+			return -1
+		}
+		baseReg = bn.physReg
+	}
+	var hostBaseReg Reg = regNone
+	if plan.hostBase != railIRNoVal {
+		hbn := &e.ir.nodes[plan.hostBase]
+		if hbn.physReg == regNone || hbn.physReg == idxReg || hbn.physReg == X1 || hbn.physReg == X16 || hbn.physReg == X17 {
+			return -1
+		}
+		hostBaseReg = hbn.physReg
+	}
+
+	valNd := &e.ir.nodes[plan.valNode]
+	valIsConst := valNd.op.isConst()
+	if !valIsConst {
+		if valNd.physReg == regNone {
+			return -1
+		}
+		if !valNd.typ.isFloat() && (valNd.physReg == idxReg || valNd.physReg == X1 || valNd.physReg == X16 || valNd.physReg == X17) {
+			return -1
+		}
+		if valNd.typ.isFloat() && (valNd.physReg == 1 || valNd.physReg == 15 || valNd.physReg == 31) {
+			return -1
+		}
+	}
+
+	a := e.f.a
+	startCodeOff := a.Len()
+	fail := func() int {
+		a.B = a.B[:startCodeOff]
+		return -1
+	}
+	var bailPatches [16]int
+	nBail := 0
+	addBail := func(br int) {
+		bailPatches[nBail] = br
+		nBail++
+	}
+
+	// Step 1: Compute remaining iterations - 1 in W1 (leaving >= 1 iter for scalar tail).
+	// For step > 1 (step == elemSz), W1 holds remaining bytes.
+	if plan.isCountDn {
+		a.SubsImm32(X1, idxReg, 1)
+		addBail(a.Bcond(a64.CondCC)) // idx == 0 -> bail
+	} else {
+		if limIsConst {
+			e.loadImmGP(X17, limConst, false)
+			limReg = X17
+		}
+		if plan.cmpOp == irI32LtS {
+			// Require non-negative idxReg so unsigned 32-bit address arithmetic matches scalar.
+			a.CmpImm32(idxReg, 0)
+			addBail(a.Bcond(a64.CondLT))
+			a.CmpReg32(idxReg, limReg)
+			addBail(a.Bcond(a64.CondGE))
+			a.Sub32(X1, limReg, idxReg)
+		} else {
+			a.Subs32(X1, limReg, idxReg)
+			addBail(a.Bcond(a64.CondLS)) // lim <=u idx -> bail
+		}
+		if plan.step > 1 && plan.cmpOp == irI32Ne {
+			if !a.TstImm32(X1, uint32(plan.step-1)) {
+				return fail()
+			}
+			addBail(a.Bcond(a64.CondNE))
+		}
+		a.SubsImm32(X1, X1, 1)
+		addBail(a.Bcond(a64.CondCC))
+	}
+
+	// Step 2: Convert W1 to kBytes (multiple of 64, >= 64) for 64B/iter STP Q1, Q1 x2!
+	absStep := plan.step
+	if absStep < 0 {
+		absStep = -absStep
+	}
+	scaleShift := uint8(0)
+	if absStep == 1 {
+		switch plan.elemSz {
+		case 2:
+			scaleShift = 1
+		case 4:
+			scaleShift = 2
+		case 8:
+			scaleShift = 3
+		}
+	}
+
+	if scaleShift == 0 {
+		a.CmpImm32(X1, 64)
+		addBail(a.Bcond(a64.CondCC))
+		if !a.AndImm32(X1, X1, ^uint32(63)) {
+			return fail()
+		}
+	} else {
+		elemsPer64 := uint32(64) >> scaleShift
+		ovfMask := ^uint32(0) << (32 - scaleShift)
+		a.CmpImm32(X1, elemsPer64)
+		addBail(a.Bcond(a64.CondCC))
+		if !a.AndImm32(X1, X1, ^(elemsPer64 - 1)) {
+			return fail()
+		}
+		if !a.TstImm32(X1, ovfMask) {
+			return fail()
+		}
+		addBail(a.Bcond(a64.CondNE))
+		a.LslImm(X1, X1, scaleShift, true)
+	}
+
+	// Step 3: Compute lowest 32-bit Wasm linear address of the kBytes range in W16,
+	// checking every 32-bit addition/shift for unsigned overflow (bail to scalar if wrap).
+	if plan.isCountDn {
+		if scaleShift == 0 {
+			a.Subs32(X16, idxReg, X1)
+			addBail(a.Bcond(a64.CondCC))
+		} else {
+			a.LsrImm32(X17, X1, scaleShift)
+			a.Subs32(X16, idxReg, X17)
+			addBail(a.Bcond(a64.CondCC))
+			ovfMask := ^uint32(0) << (32 - scaleShift)
+			if !a.TstImm32(X16, ovfMask) {
+				return fail()
+			}
+			addBail(a.Bcond(a64.CondNE))
+			a.LslImm(X16, X16, scaleShift, true)
+		}
+	} else {
+		if scaleShift == 0 {
+			a.MovReg32(X16, idxReg)
+		} else {
+			ovfMask := ^uint32(0) << (32 - scaleShift)
+			if !a.TstImm32(idxReg, ovfMask) {
+				return fail()
+			}
+			addBail(a.Bcond(a64.CondNE))
+			a.LslImm(X16, idxReg, scaleShift, true)
+		}
+	}
+
+	if baseReg != regNone {
+		a.Adds32(X16, X16, baseReg)
+		addBail(a.Bcond(a64.CondCS))
+	}
+	if plan.baseConst != 0 {
+		e.loadImmGP(X17, uint64(plan.baseConst), false)
+		a.Adds32(X16, X16, X17)
+		addBail(a.Bcond(a64.CondCS))
+	}
+	// Verify [W16, W16 + W1) does not wrap 32-bit Wasm address space.
+	a.Adds32(X17, X16, X1)
+	addBail(a.Bcond(a64.CondCS))
+
+	// Host pointer to start of kBytes range in X16.
+	if hostBaseReg != regNone {
+		a.AddExtUXTW(X16, hostBaseReg, X16)
+	} else {
+		a.AddExtUXTW(X16, linMemReg, X16)
+	}
+
+	// Step 4: Splat fill value into V1.
+	if valIsConst && valNd.imm64 == 0 {
+		a.NeonMoviB(1, 0)
+	} else if valIsConst {
+		e.loadImmGP(X17, valNd.imm64, plan.elemSz == 8)
+		switch plan.elemSz {
+		case 1:
+			a.NeonDupGprB(1, X17)
+		case 2:
+			a.NeonDupGprH(1, X17)
+		case 4:
+			a.NeonDupGprS(1, X17)
+		default:
+			a.NeonDupGprD(1, X17)
+		}
+	} else if valNd.typ.isFloat() {
+		if plan.elemSz == 8 {
+			a.NeonDupLaneD(1, valNd.physReg, 0)
+		} else {
+			a.NeonDupLaneS(1, valNd.physReg, 0)
+		}
+	} else {
+		switch plan.elemSz {
+		case 1:
+			a.NeonDupGprB(1, valNd.physReg)
+		case 2:
+			a.NeonDupGprH(1, valNd.physReg)
+		case 4:
+			a.NeonDupGprS(1, valNd.physReg)
+		default:
+			a.NeonDupGprD(1, valNd.physReg)
+		}
+	}
+
+	// Step 5: Advance idxReg past kBytes (or decrement for countdown).
+	if scaleShift == 0 {
+		if plan.isCountDn {
+			a.Sub32(idxReg, idxReg, X1)
+		} else {
+			a.Add32(idxReg, idxReg, X1)
+		}
+	} else {
+		a.LsrImm32(X17, X1, scaleShift)
+		if plan.isCountDn {
+			a.Sub32(idxReg, idxReg, X17)
+		} else {
+			a.Add32(idxReg, idxReg, X17)
+		}
+	}
+
+	// Step 6: 64B/iter NEON fill loop. For countdown, fill top-down so an OOB
+	// access traps on the highest 64B chunk first, matching scalar order.
+	if plan.isCountDn {
+		a.AddExtUXTW(X16, X16, X1)
+		a.LsrImm32(X1, X1, 6)
+		innerOff := a.Len()
+		a.SubImm64(X16, X16, 64)
+		a.StpQ(1, 1, X16, 32)
+		a.StpQ(1, 1, X16, 0)
+		a.SubsImm32(X1, X1, 1)
+		brIn := a.Bcond(a64.CondNE)
+		a.PatchBranch19(brIn, innerOff)
+	} else {
+		a.LsrImm32(X1, X1, 6)
+		innerOff := a.Len()
+		a.StpQ(1, 1, X16, 0)
+		a.StpQ(1, 1, X16, 32)
+		a.AddImm64(X16, X16, 64)
+		a.SubsImm32(X1, X1, 1)
+		brIn := a.Bcond(a64.CondNE)
+		a.PatchBranch19(brIn, innerOff)
+	}
+
+	scalarOff := a.Len()
+	for i := 0; i < nBail; i++ {
+		a.PatchBranch19(bailPatches[i], scalarOff)
+	}
+	e.clobberX16()
+	e.clobberScratchGP()
+	e.clobberScratchFP()
+	e.clobberFlags()
+	return scalarOff
+}

@@ -6503,6 +6503,42 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 		if signed && (sc32 >= 2 || (sc32 <= -2 && sc32 != -2147483648)) {
 			dividend := e.loadGP(nd.arg0, X1)
 			d := e.destGP(nd, X1)
+			// Fast path for positive power-of-2 signed div/rem (2-5 ALU insns, no multiply).
+			if sc32 >= 2 && (sc32&(sc32-1)) == 0 {
+				k := uint8(bits.TrailingZeros32(uint32(sc32)))
+				if !wantRem {
+					if k == 1 {
+						a.AddShiftedReg(X16, dividend, dividend, a64.RegShiftLSR, 31, true)
+						a.AsrImm(d, X16, 1, true)
+					} else {
+						mask := uint32(sc32 - 1)
+						if mask <= 4095 {
+							a.AddImm32(X16, dividend, mask)
+						} else {
+							a.MovImm32(X17, int32(mask))
+							a.Add32(X16, dividend, X17)
+						}
+						a.CmpImm32(dividend, 0)
+						a.Csel32(X16, X16, dividend, a64.CondLT)
+						a.AsrImm(d, X16, k, true)
+					}
+				} else {
+					mask := uint32(sc32 - 1)
+					if k == 1 {
+						a.AndImm32(X16, dividend, 1)
+						a.CmpImm32(dividend, 0)
+						a.Csneg(d, X16, X16, a64.CondGE, false)
+					} else {
+						a.AndImm32(X17, dividend, mask)
+						a.Sub32(X16, a64.XZR, dividend)
+						a.AndImm32(X16, X16, mask)
+						a.CmpImm32(dividend, 0)
+						a.Csneg(d, X17, X16, a64.CondGE, false)
+					}
+				}
+				e.commitGP(nd, d)
+				return
+			}
 			neg := sc32 < 0
 			ad := uint64(sc32)
 			if neg {
@@ -6536,6 +6572,42 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 		if sc64 >= 2 || (sc64 <= -2 && sc64 != -1<<63) {
 			dividend := e.loadGP(nd.arg0, X1)
 			d := e.destGP(nd, X1)
+			// Fast path for positive power-of-2 signed 64-bit div/rem.
+			if sc64 >= 2 && (sc64&(sc64-1)) == 0 {
+				k := uint8(bits.TrailingZeros64(uint64(sc64)))
+				if !wantRem {
+					if k == 1 {
+						a.AddShiftedReg(X16, dividend, dividend, a64.RegShiftLSR, 63, false)
+						a.AsrImm(d, X16, 1, false)
+					} else {
+						mask := uint64(sc64 - 1)
+						if mask <= 4095 {
+							a.AddImm64(X16, dividend, uint32(mask))
+						} else {
+							a.MovImm64(X17, mask)
+							a.Add64(X16, dividend, X17)
+						}
+						a.CmpImm64(dividend, 0)
+						a.Csel64(X16, X16, dividend, a64.CondLT)
+						a.AsrImm(d, X16, k, false)
+					}
+				} else {
+					mask := uint64(sc64 - 1)
+					if k == 1 {
+						a.AndImm64(X16, dividend, 1)
+						a.CmpImm64(dividend, 0)
+						a.Csneg(d, X16, X16, a64.CondGE, true)
+					} else {
+						a.AndImm64(X17, dividend, mask)
+						a.Sub64(X16, a64.XZR, dividend)
+						a.AndImm64(X16, X16, mask)
+						a.CmpImm64(dividend, 0)
+						a.Csneg(d, X17, X16, a64.CondGE, true)
+					}
+				}
+				e.commitGP(nd, d)
+				return
+			}
 			neg := sc64 < 0
 			ad := uint64(sc64)
 			if neg {
@@ -8982,7 +9054,7 @@ func tryCompileRailIR(
 	// Very large non-GC control-flow graphs put RailIR's loop transforms and
 	// register allocator beyond their bounded admission range. Use Level 1
 	// until those transforms can preserve the full graph's live ranges.
-	if !forceAll && !v6GCMode && len(ir.blocks) > 256 {
+	if !forceAll && !v6GCMode && len(ir.rpo) > 1024 {
 		return nil, nil, 0, errRailIRFallback
 	}
 	// Defer small pure call-free struct-allocating loops (<= 260B, no arrays)
