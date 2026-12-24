@@ -274,14 +274,7 @@ func (e *irEmitter) loadImmGP(dst Reg, imm uint64, is64 bool) {
 	a.MovImm64(dst, imm)
 }
 
-func (e *irEmitter) loadImmFP(dst Reg, imm uint64, is64 bool) {
-	a := e.f.a
-	if imm == 0 {
-		// XORPS/XORPD self zeroes the XMM register cleanly without GP traffic.
-		a.SseRR(0x66, 0xEF, dst, dst, false) // PXOR dst, dst
-		return
-	}
-	site := a.MovsRipPlaceholder(dst, is64)
+func (e *irEmitter) recordFPConst(imm uint64, is64 bool, site int) {
 	if is64 {
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], imm)
@@ -291,6 +284,26 @@ func (e *irEmitter) loadImmFP(dst Reg, imm uint64, is64 bool) {
 		binary.LittleEndian.PutUint32(b[:], uint32(imm))
 		e.f.recordConst(b[:], site)
 	}
+}
+
+func (e *irEmitter) loadImmFP(dst Reg, imm uint64, is64 bool) {
+	a := e.f.a
+	if imm == 0 {
+		// XOR self zeroes the XMM register cleanly without GP traffic.
+		if e.f.cpuHas(shared.AMD64AVX) {
+			a.VPxor(dst, dst, dst)
+		} else {
+			a.SseRR(0x66, 0xEF, dst, dst, false) // PXOR dst, dst
+		}
+		return
+	}
+	var site int
+	if e.f.cpuHas(shared.AMD64AVX) {
+		site = a.VMovsRipPlaceholder(dst, is64)
+	} else {
+		site = a.MovsRipPlaceholder(dst, is64)
+	}
+	e.recordFPConst(imm, is64, site)
 }
 
 func (e *irEmitter) emitRematAddGP(dst Reg, nd *irNode) {
@@ -1174,8 +1187,14 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 	case irF32Gt, irF32Ge, irF64Gt, irF64Ge:
 		f64 := nd.op == irF64Gt || nd.op == irF64Ge
 		r0 := e.loadFP(nd.arg0, 0)
-		r1 := e.loadFP(nd.arg1, 1)
-		a.Ucomis(r0, r1, f64)
+		bNd := &e.ir.nodes[nd.arg1]
+		if e.f.cpuHas(shared.AMD64AVX) && bNd.op.isConst() && bNd.physReg == regNone && bNd.imm64 != 0 {
+			site := a.VUcomiRipPlaceholder(r0, f64)
+			e.recordFPConst(bNd.imm64, f64, site)
+		} else {
+			r1 := e.loadFP(nd.arg1, 1)
+			a.Ucomis(r0, r1, f64)
+		}
 		e.zfVal, e.zfSignValid = railIRNoVal, false
 		if nd.op == irF32Gt || nd.op == irF64Gt {
 			cc = condA
@@ -1186,9 +1205,16 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		return cc
 	case irF32Lt, irF32Le, irF64Lt, irF64Le:
 		f64 := nd.op == irF64Lt || nd.op == irF64Le
-		r0 := e.loadFP(nd.arg0, 0)
-		r1 := e.loadFP(nd.arg1, 1)
-		a.Ucomis(r1, r0, f64)
+		aNd := &e.ir.nodes[nd.arg0]
+		if e.f.cpuHas(shared.AMD64AVX) && aNd.op.isConst() && aNd.physReg == regNone && aNd.imm64 != 0 {
+			r1 := e.loadFP(nd.arg1, 0)
+			site := a.VUcomiRipPlaceholder(r1, f64)
+			e.recordFPConst(aNd.imm64, f64, site)
+		} else {
+			r0 := e.loadFP(nd.arg0, 0)
+			r1 := e.loadFP(nd.arg1, 1)
+			a.Ucomis(r1, r0, f64)
+		}
 		e.zfVal, e.zfSignValid = railIRNoVal, false
 		if nd.op == irF32Lt || nd.op == irF64Lt {
 			cc = condA
@@ -2213,6 +2239,14 @@ func (e *irEmitter) emitNode(nid uint16) {
 				rOther := e.loadFP(otherID, 0)
 				rAddr := e.loadGP(ln.arg0, RAX)
 				a.VFMemIdx(sseOp, d, rOther, RBX, rAddr, int32(ln.imm32), f64)
+			} else if bNd.op.isConst() && bNd.physReg == regNone && bNd.imm64 != 0 {
+				r0 := e.loadFP(nd.arg0, 0)
+				site := a.VFMemRipPlaceholder(sseOp, d, r0, f64)
+				e.recordFPConst(bNd.imm64, f64, site)
+			} else if comm && aNd.op.isConst() && aNd.physReg == regNone && aNd.imm64 != 0 {
+				r1 := e.loadFP(nd.arg1, 0)
+				site := a.VFMemRipPlaceholder(sseOp, d, r1, f64)
+				e.recordFPConst(aNd.imm64, f64, site)
 			} else if bSpilled {
 				r0 := e.loadFP(nd.arg0, 0)
 				a.VFMemDisp(sseOp, d, r0, RSP, e.spillOff(bNd.homeSlot), f64)
@@ -2303,17 +2337,27 @@ func (e *irEmitter) emitNode(nid uint16) {
 		f64 := nd.op == irF64Abs
 		r0 := e.loadFP(nd.arg0, 0)
 		d := e.destFP(nd, 0)
-		if d != r0 {
-			a.FMov(d, r0, f64)
-		}
-		if f64 {
-			a.MovImm64(RAX, 0x7FFF_FFFF_FFFF_FFFF)
-			a.MovGprToXmm(1, RAX, true)
-			a.SseRR(0x66, 0xDB, d, 1, false) // PAND
+		if e.f.cpuHas(shared.AMD64AVX) {
+			mask := uint64(0x7FFF_FFFF)
+			if f64 {
+				mask = 0x7FFF_FFFF_FFFF_FFFF
+			}
+			site := a.VMovsRipPlaceholder(1, f64)
+			e.recordFPConst(mask, f64, site)
+			a.VPand(d, r0, 1)
 		} else {
-			a.MovImm32(RAX, 0x7FFF_FFFF)
-			a.MovGprToXmm(1, RAX, false)
-			a.SseRR(0x66, 0xDB, d, 1, false) // PAND
+			if d != r0 {
+				a.FMov(d, r0, f64)
+			}
+			if f64 {
+				a.MovImm64(RAX, 0x7FFF_FFFF_FFFF_FFFF)
+				a.MovGprToXmm(1, RAX, true)
+				a.SseRR(0x66, 0xDB, d, 1, false) // PAND
+			} else {
+				a.MovImm32(RAX, 0x7FFF_FFFF)
+				a.MovGprToXmm(1, RAX, false)
+				a.SseRR(0x66, 0xDB, d, 1, false) // PAND
+			}
 		}
 		e.commitFP(nd, d)
 
@@ -2321,17 +2365,27 @@ func (e *irEmitter) emitNode(nid uint16) {
 		f64 := nd.op == irF64Neg
 		r0 := e.loadFP(nd.arg0, 0)
 		d := e.destFP(nd, 0)
-		if d != r0 {
-			a.FMov(d, r0, f64)
-		}
-		if f64 {
-			a.MovImm64(RAX, 0x8000_0000_0000_0000)
-			a.MovGprToXmm(1, RAX, true)
-			a.SseRR(0x66, 0xEF, d, 1, false) // PXOR
+		if e.f.cpuHas(shared.AMD64AVX) {
+			mask := uint64(0x8000_0000)
+			if f64 {
+				mask = 0x8000_0000_0000_0000
+			}
+			site := a.VMovsRipPlaceholder(1, f64)
+			e.recordFPConst(mask, f64, site)
+			a.VPxor(d, r0, 1)
 		} else {
-			a.MovImm32(RAX, -0x8000_0000)
-			a.MovGprToXmm(1, RAX, false)
-			a.SseRR(0x66, 0xEF, d, 1, false) // PXOR
+			if d != r0 {
+				a.FMov(d, r0, f64)
+			}
+			if f64 {
+				a.MovImm64(RAX, 0x8000_0000_0000_0000)
+				a.MovGprToXmm(1, RAX, true)
+				a.SseRR(0x66, 0xEF, d, 1, false) // PXOR
+			} else {
+				a.MovImm32(RAX, -0x8000_0000)
+				a.MovGprToXmm(1, RAX, false)
+				a.SseRR(0x66, 0xEF, d, 1, false) // PXOR
+			}
 		}
 		e.commitFP(nd, d)
 

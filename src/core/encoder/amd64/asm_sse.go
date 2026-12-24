@@ -338,6 +338,22 @@ func (a *Asm) VFMemDisp(op byte, dst, src1, base Reg, disp int32, f64 bool) {
 	a.vex3MemDisp(vexMap0F, vexPP(f64), op, dst, src1, true, base, disp)
 }
 
+// VMovsRipPlaceholder emits VEX VMOVSS/VMOVSD dst, [rip+disp32] and returns the disp32 offset.
+func (a *Asm) VMovsRipPlaceholder(dst Reg, f64 bool) int {
+	return a.vex3MemRipPlaceholder(vexMap0F, vexPP(f64), 0x10, dst, 0)
+}
+
+// VFMemRipPlaceholder emits scalar AVX arithmetic with a RIP-relative constant operand:
+// dst = src1 <op> [rip+disp32], returning the disp32 offset.
+func (a *Asm) VFMemRipPlaceholder(op byte, dst, src1 Reg, f64 bool) int {
+	return a.vex3MemRipPlaceholder(vexMap0F, vexPP(f64), op, dst, src1)
+}
+
+// VUcomiRipPlaceholder emits VUCOMISS/VUCOMISD src1, [rip+disp32], returning the disp32 offset.
+func (a *Asm) VUcomiRipPlaceholder(src1 Reg, f64 bool) int {
+	return a.vex3MemRipPlaceholder(vexMap0F, packedPP(f64), 0x2E, src1, 0)
+}
+
 // VFPackedMemIdx emits VEX.128 packed arithmetic with an indexed memory operand.
 func (a *Asm) VFPackedMemIdx(op byte, dst, src1, base, index Reg, disp int32, f64 bool) {
 	a.vex3MemIdx(vexMap0F, packedPP(f64), op, dst, src1, true, base, index, disp)
