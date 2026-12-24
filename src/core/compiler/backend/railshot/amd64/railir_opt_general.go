@@ -3324,3 +3324,226 @@ func (f *irFunc) lowerTwoTargetBrTables() bool {
 	}
 	return changed
 }
+
+// markNonTrappingDivs sets nd.sub = 1 on variable integer div/rem nodes when
+// a dominating branch proves the divisor cannot trap (signed: d > 0 or d >= 1;
+// unsigned: d != 0 or d > 0), allowing emitDivRem to elide the divide-by-zero
+// and INT_MIN/-1 overflow guards.
+func (f *irFunc) markNonTrappingDivs() {
+	provesSafe := func(condID, divArg uint16, condTrue, signed, is64 bool) bool {
+		if condID == railIRNoVal || int(condID) >= len(f.nodes) {
+			return false
+		}
+		cn := &f.nodes[condID]
+		if cn.dead {
+			return false
+		}
+		if !is64 {
+			if !signed {
+				if cn.op == irI32Eqz && cn.arg0 == divArg && !condTrue {
+					return true
+				}
+				if cn.arg0 == railIRNoVal || cn.arg1 == railIRNoVal {
+					return false
+				}
+				op := cn.op
+				lhs, rhs := cn.arg0, cn.arg1
+				if rhs == divArg && f.nodes[lhs].op == irConstI32 {
+					lhs, rhs = rhs, lhs
+					switch op {
+					case irI32LtU:
+						op = irI32GtU
+					case irI32LeU:
+						op = irI32GeU
+					case irI32GtU:
+						op = irI32LtU
+					case irI32GeU:
+						op = irI32LeU
+					case irI32LtS:
+						op = irI32GtS
+					case irI32LeS:
+						op = irI32GeS
+					case irI32GtS:
+						op = irI32LtS
+					case irI32GeS:
+						op = irI32LeS
+					}
+				}
+				if lhs != divArg || f.nodes[rhs].op != irConstI32 {
+					return false
+				}
+				c := uint32(f.nodes[rhs].imm64)
+				sc := int32(c)
+				if condTrue {
+					switch op {
+					case irI32Ne:
+						return c == 0
+					case irI32GtU:
+						return true
+					case irI32GeU:
+						return c >= 1
+					case irI32GtS:
+						return sc >= 0
+					case irI32GeS:
+						return sc >= 1
+					}
+				} else {
+					switch op {
+					case irI32Eq:
+						return c == 0
+					case irI32LeU:
+						return true
+					case irI32LtU:
+						return c >= 1
+					case irI32LeS:
+						return sc >= 0
+					case irI32LtS:
+						return sc >= 1
+					}
+				}
+				return false
+			}
+			// Signed i32: safe iff divisor > 0 (cannot be 0 or -1).
+			if cn.arg0 == railIRNoVal || cn.arg1 == railIRNoVal {
+				return false
+			}
+			op := cn.op
+			lhs, rhs := cn.arg0, cn.arg1
+			if rhs == divArg && f.nodes[lhs].op == irConstI32 {
+				lhs, rhs = rhs, lhs
+				switch op {
+				case irI32LtS:
+					op = irI32GtS
+				case irI32LeS:
+					op = irI32GeS
+				case irI32GtS:
+					op = irI32LtS
+				case irI32GeS:
+					op = irI32LeS
+				}
+			}
+			if lhs != divArg || f.nodes[rhs].op != irConstI32 {
+				return false
+			}
+			sc := int32(f.nodes[rhs].imm64)
+			if condTrue {
+				return (op == irI32GtS && sc >= 0) || (op == irI32GeS && sc >= 1)
+			}
+			return (op == irI32LeS && sc >= 0) || (op == irI32LtS && sc >= 1)
+		}
+		if !signed && cn.op == irI64Eqz && cn.arg0 == divArg && !condTrue {
+			return true
+		}
+		if cn.arg0 == railIRNoVal || cn.arg1 == railIRNoVal {
+			return false
+		}
+		op := cn.op
+		lhs, rhs := cn.arg0, cn.arg1
+		if rhs == divArg && f.nodes[lhs].op == irConstI64 {
+			lhs, rhs = rhs, lhs
+			switch op {
+			case irI64LtU:
+				op = irI64GtU
+			case irI64LeU:
+				op = irI64GeU
+			case irI64GtU:
+				op = irI64LtU
+			case irI64GeU:
+				op = irI64LeU
+			case irI64LtS:
+				op = irI64GtS
+			case irI64LeS:
+				op = irI64GeS
+			case irI64GtS:
+				op = irI64LtS
+			case irI64GeS:
+				op = irI64LeS
+			}
+		}
+		if lhs != divArg || f.nodes[rhs].op != irConstI64 {
+			return false
+		}
+		c := f.nodes[rhs].imm64
+		sc := int64(c)
+		if !signed {
+			if condTrue {
+				return (op == irI64Ne && c == 0) || op == irI64GtU || (op == irI64GeU && c >= 1) ||
+					(op == irI64GtS && sc >= 0) || (op == irI64GeS && sc >= 1)
+			}
+			return (op == irI64Eq && c == 0) || op == irI64LeU || (op == irI64LtU && c >= 1) ||
+				(op == irI64LeS && sc >= 0) || (op == irI64LtS && sc >= 1)
+		}
+		if condTrue {
+			return (op == irI64GtS && sc >= 0) || (op == irI64GeS && sc >= 1)
+		}
+		return (op == irI64LeS && sc >= 0) || (op == irI64LtS && sc >= 1)
+	}
+
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.arg1 == railIRNoVal {
+				continue
+			}
+			var signed, is64 bool
+			switch nd.op {
+			case irI32DivS, irI32RemS:
+				if f.nodes[nd.arg1].op == irConstI32 {
+					continue
+				}
+				signed, is64 = true, false
+			case irI32DivU, irI32RemU:
+				if f.nodes[nd.arg1].op == irConstI32 {
+					continue
+				}
+				signed, is64 = false, false
+			case irI64DivS, irI64RemS:
+				if f.nodes[nd.arg1].op == irConstI64 {
+					continue
+				}
+				signed, is64 = true, true
+			case irI64DivU, irI64RemU:
+				if f.nodes[nd.arg1].op == irConstI64 {
+					continue
+				}
+				signed, is64 = false, true
+			default:
+				continue
+			}
+			cur := bid
+			for hop := 0; hop < 6; hop++ {
+				cb := &f.blocks[cur]
+				if len(cb.preds) == 1 {
+					p := cb.preds[0]
+					if p == cur {
+						break
+					}
+					pb := &f.blocks[p]
+					if pb.term == irTermBranch && pb.succ0 != pb.succ1 {
+						if pb.succ0 == cur && provesSafe(pb.termCond, nd.arg1, true, signed, is64) {
+							nd.sub = 1
+							break
+						}
+						if pb.succ1 == cur && provesSafe(pb.termCond, nd.arg1, false, signed, is64) {
+							nd.sub = 1
+							break
+						}
+					}
+					cur = p
+				} else if len(cb.preds) == 2 {
+					p0, p1 := cb.preds[0], cb.preds[1]
+					if p0 != cur && p1 != cur &&
+						len(f.blocks[p0].preds) == 1 && len(f.blocks[p1].preds) == 1 &&
+						f.blocks[p0].preds[0] == f.blocks[p1].preds[0] {
+						cur = f.blocks[p0].preds[0]
+						continue
+					}
+					break
+				} else {
+					break
+				}
+			}
+		}
+	}
+}

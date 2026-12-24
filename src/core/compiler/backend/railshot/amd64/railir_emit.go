@@ -1617,20 +1617,8 @@ func (e *irEmitter) emitNode(nid uint16) {
 		if d == r0 {
 			a.AluRR(0x29, d, r1, w)
 		} else if d == r1 {
-			e.raxVal = railIRNoVal
-			if r0 != RAX {
-				if w {
-					a.MovReg64(RAX, r0)
-				} else {
-					a.MovRegReg32(RAX, r0)
-				}
-			}
-			a.AluRR(0x29, RAX, r1, w)
-			if w {
-				a.MovReg64(d, RAX)
-			} else {
-				a.MovRegReg32(d, RAX)
-			}
+			a.Neg(d, w)
+			a.AluRR(0x01, d, r0, w)
 		} else {
 			if w {
 				a.MovReg64(d, r0)
@@ -2105,7 +2093,26 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irI32WrapI64:
 		r0 := e.loadGP(nd.arg0, RAX)
 		d := e.destGP(nd, RAX)
-		a.MovRegReg32(d, r0)
+		skipZeroExt := false
+		if d == r0 {
+			src := &e.ir.nodes[nd.arg0]
+			switch src.op {
+			case irI64ExtendI32U:
+				skipZeroExt = true
+			case irI64ShrU:
+				if src.arg1 != railIRNoVal && e.ir.nodes[src.arg1].op == irConstI64 && (e.ir.nodes[src.arg1].imm64&63) >= 32 {
+					skipZeroExt = true
+				}
+			case irI64Umulh:
+				if (src.arg0 != railIRNoVal && e.ir.nodes[src.arg0].op == irI64ExtendI32U) ||
+					(src.arg1 != railIRNoVal && e.ir.nodes[src.arg1].op == irI64ExtendI32U) {
+					skipZeroExt = true
+				}
+			}
+		}
+		if !skipZeroExt {
+			a.MovRegReg32(d, r0)
+		}
 		e.commitGP(nd, d)
 	case irI64ExtendI32S:
 		r0 := e.loadGP(nd.arg0, RAX)
@@ -3350,52 +3357,73 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 			a.MovRegReg32(RAX, r0)
 		}
 	}
-	r1 := e.loadGP(nd.arg1, RCX)
-	if r1 != RCX {
+	divReg := e.ir.nodes[nd.arg1].physReg
+	pushedRCX := false
+	if divReg == regNone {
+		// arg1 is spilled or constant: load into RDX before touching RSP,
+		// then borrow RCX across IDIV/DIV so RCX stays allocatable!
+		tmp := e.loadGP(nd.arg1, RDX)
+		a.Push(RCX)
+		pushedRCX = true
 		if w {
-			a.MovReg64(RCX, r1)
+			a.MovReg64(RCX, tmp)
 		} else {
-			a.MovRegReg32(RCX, r1)
+			a.MovRegReg32(RCX, tmp)
 		}
+		divReg = RCX
 	}
-	// Divide-by-zero trap check.
-	a.TestSelf(RCX, w)
-	e.f.trapIf(condE, trapDivZero)
+	noTrap := nd.sub != 0
+	if !noTrap {
+		// Divide-by-zero trap check.
+		a.TestSelf(divReg, w)
+		e.f.trapIf(condE, trapDivZero)
+	}
 
 	if signed {
-		// Check MIN_INT / -1 overflow (for div_s: trap; for rem_s: result is 0).
-		a.AluRI(7, RCX, -1, w)
-		notNeg1 := a.JccPlaceholder(condNE)
-		if !wantRem {
-			if w {
-				a.MovImm64(RDX, 0x8000_0000_0000_0000)
-				a.Cmp64(RAX, RDX)
-			} else {
-				a.AluRI(7, RAX, -0x8000_0000, false)
-			}
-			e.f.trapIf(condE, trapDivOverflow)
+		if noTrap {
+			a.Cdq(w)
+			a.Idiv(divReg, w)
 		} else {
-			a.XorSelf32(RDX)
-			doneRem := a.JmpPlaceholder()
+			// Check MIN_INT / -1 overflow (for div_s: trap; for rem_s: result is 0).
+			a.AluRI(7, divReg, -1, w)
+			notNeg1 := a.JccPlaceholder(condNE)
+			if !wantRem {
+				if w {
+					a.MovImm64(RDX, 0x8000_0000_0000_0000)
+					a.Cmp64(RAX, RDX)
+				} else {
+					a.AluRI(7, RAX, -0x8000_0000, false)
+				}
+				e.f.trapIf(condE, trapDivOverflow)
+			} else {
+				a.XorSelf32(RDX)
+				doneRem := a.JmpPlaceholder()
+				a.PatchRel32(notNeg1, a.Len())
+				a.Cdq(w)
+				a.Idiv(divReg, w)
+				a.PatchRel32(doneRem, a.Len())
+				if pushedRCX {
+					a.Pop(RCX)
+				}
+				d := e.destGP(nd, RAX)
+				if w {
+					a.MovReg64(d, RDX)
+				} else {
+					a.MovRegReg32(d, RDX)
+				}
+				e.commitGP(nd, d)
+				return
+			}
 			a.PatchRel32(notNeg1, a.Len())
 			a.Cdq(w)
-			a.Idiv(RCX, w)
-			a.PatchRel32(doneRem, a.Len())
-			d := e.destGP(nd, RAX)
-			if w {
-				a.MovReg64(d, RDX)
-			} else {
-				a.MovRegReg32(d, RDX)
-			}
-			e.commitGP(nd, d)
-			return
+			a.Idiv(divReg, w)
 		}
-		a.PatchRel32(notNeg1, a.Len())
-		a.Cdq(w)
-		a.Idiv(RCX, w)
 	} else {
 		a.XorSelf32(RDX)
-		a.Div(RCX, w)
+		a.Div(divReg, w)
+	}
+	if pushedRCX {
+		a.Pop(RCX)
 	}
 	d := e.destGP(nd, RAX)
 	src := RAX
@@ -4810,6 +4838,7 @@ func tryCompileRailIR(
 	if ir.dedupConstants() {
 		ir.runDCE()
 	}
+	ir.markNonTrappingDivs()
 
 	memSizeReserved := (!guardMode || (sc != nil && sc.guardVectorCache)) && len(m.Memories) > 0
 	var excludeGP regMask
@@ -4841,32 +4870,6 @@ func tryCompileRailIR(
 					}
 				case irStore:
 					if nd.sub&irMemConstBaseFlag != 0 || (nd.sub&irMemHostBaseFlag != 0 && irMemSizeBytes(nd.sub&^irMemFlagMask) < 4) {
-						needsRCX = true
-					}
-				case irI32DivS, irI32RemS:
-					if nd.arg1 == railIRNoVal || ir.nodes[nd.arg1].op != irConstI32 {
-						needsRCX = true
-					} else {
-						sc := int32(ir.nodes[nd.arg1].imm64)
-						if sc == 0 || sc == 1 || sc == -1 || sc == -0x80000000 {
-							needsRCX = true
-						}
-					}
-				case irI32DivU, irI32RemU:
-					if nd.arg1 == railIRNoVal || ir.nodes[nd.arg1].op != irConstI32 || uint32(ir.nodes[nd.arg1].imm64) < 2 {
-						needsRCX = true
-					}
-				case irI64DivS, irI64RemS:
-					if nd.arg1 == railIRNoVal || ir.nodes[nd.arg1].op != irConstI64 {
-						needsRCX = true
-					} else {
-						sc := int64(ir.nodes[nd.arg1].imm64)
-						if sc < 2 || (uint64(sc)&(uint64(sc)-1)) != 0 {
-							needsRCX = true
-						}
-					}
-				case irI64DivU, irI64RemU:
-					if nd.arg1 == railIRNoVal || ir.nodes[nd.arg1].op != irConstI64 || ir.nodes[nd.arg1].imm64 < 2 {
 						needsRCX = true
 					}
 				case irMemCopy, irMemFill, irMemGrow, irCallIndirect:
