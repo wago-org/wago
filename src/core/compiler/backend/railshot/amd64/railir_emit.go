@@ -888,9 +888,14 @@ func (e *irEmitter) computeUsesAndFusions() {
 				return false
 			}
 			br := e.ir.nodes[cn.arg2].physReg
-			useNd := &e.ir.nodes[b.nodes[useIdx]]
-			if br == regNone || br == RAX || br == RDX || (!useNd.typ.isFloat() && br == useNd.physReg) {
+			if br == regNone || br == RAX || br == RDX {
 				return false
+			}
+			if useIdx < len(b.nodes) {
+				useNd := &e.ir.nodes[b.nodes[useIdx]]
+				if !useNd.typ.isFloat() && br == useNd.physReg {
+					return false
+				}
 			}
 		}
 		minK := useIdx - 24
