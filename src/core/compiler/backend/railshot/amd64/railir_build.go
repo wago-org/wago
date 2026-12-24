@@ -126,7 +126,8 @@ type irBuilder struct {
 	globalCacheLen uint8
 	ifCacheStack   [8]irCacheSnap
 	ifCacheDepth   int
-	inlineCache    [256]int8 // 0=unknown, -1=no, 1=leaf, 2=1-call
+	inlineCache        [256]int8 // 0=unknown, -1=no, 1=leaf, 2=1-call
+	partialInlineCache map[int]guardedFastPathMatch
 }
 
 func (b *irBuilder) carryCaches(fromBlk, toBlk uint16) {
@@ -1823,6 +1824,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				}
 			}
 			allowThis := okInline && ((calleeCalls == 0 && calleeLoops == 0) ||
+				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && len(c.BodyBytes) <= 48) ||
 				(calleeCalls < 0 && calleeLoops == 0 && b.inlineDepth < 2 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 512) || (b.inHotCaller && len(c.BodyBytes) <= 256))) ||
 				(calleeLoops > 0 && calleeCalls == 0 && b.inlineDepth == 0 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 256) || len(c.BodyBytes) <= 160)) ||
 				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && (b.inlineDepth < 2 || (b.inlineDepth < 3 && len(c.BodyBytes) <= 96)) && (b.loopDepth > 0 || b.inHotCaller) && len(c.BodyBytes) <= 224) ||
@@ -1935,7 +1937,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 			}
 		}
 		if !isRec {
-			if done, err := b.tryPartialInlineGuardedCallee(globalIdx, localIdx, ft, regABI); err != nil {
+			if done, err := b.tryPartialInlineGuardedCallee(globalIdx, localIdx, ft); err != nil {
 				return err
 			} else if done {
 				return nil
@@ -2081,7 +2083,12 @@ func (b *irBuilder) matchGuardedFastPathCallee(body []byte) (prefixEnd, elseStar
 	return prefixEnd, elseStart, elseEnd, epiStart, epiEnd, true
 }
 
-func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *wasm.CompType, regABI bool) (bool, error) {
+type guardedFastPathMatch struct {
+	prefixEnd, elseStart, elseEnd, epiStart, epiEnd int
+	ok                                              bool
+}
+
+func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *wasm.CompType) (bool, error) {
 	c := &b.m.Code[localIdx]
 	p := len(ft.Params)
 	if p == 0 || p > 8 || len(b.valStack) < p || len(b.fn.extraArgs)+p > 65535 {
@@ -2101,10 +2108,20 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 			return false, nil
 		}
 	}
-	prefixEnd, elseStart, elseEnd, epiStart, epiEnd, ok := b.matchGuardedFastPathCallee(c.BodyBytes)
-	if !ok {
+	var m guardedFastPathMatch
+	if cached, found := b.partialInlineCache[localIdx]; found {
+		m = cached
+	} else {
+		m.prefixEnd, m.elseStart, m.elseEnd, m.epiStart, m.epiEnd, m.ok = b.matchGuardedFastPathCallee(c.BodyBytes)
+		if b.partialInlineCache == nil {
+			b.partialInlineCache = make(map[int]guardedFastPathMatch, 8)
+		}
+		b.partialInlineCache[localIdx] = m
+	}
+	if !m.ok {
 		return false, nil
 	}
+	prefixEnd, elseStart, elseEnd, epiStart, epiEnd := m.prefixEnd, m.elseStart, m.elseEnd, m.epiStart, m.epiEnd
 	lTypes := make([]machineType, 0, nLoc)
 	for _, pt := range ft.Params {
 		mt := mtOf(pt)
@@ -2233,17 +2250,12 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 	argStart := len(b.fn.extraArgs)
 	b.fn.extraArgs = append(b.fn.extraArgs, callArgs[:p]...)
 	b.fn.hasAnyCall = true
-	callSub := uint8(0)
-	if !regABI {
-		callSub = 1
-	}
 	slowRes, err := b.addNode(irNode{
 		op:       irCall,
 		typ:      resT,
-		sub:      callSub,
 		arg0:     uint16(argStart),
 		arg1:     uint16(p),
-		imm32:    uint32(globalIdx),
+		imm32:    uint32(localIdx),
 		physReg:  regNone,
 		homeSlot: railIRNoSlot,
 	})

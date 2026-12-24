@@ -154,6 +154,7 @@ type irBuilder struct {
 	ifCacheStack       [8]irCacheSnap
 	ifCacheDepth       int
 	inlineCache        [256]int8 // 0=unknown, -1=no, 1=leaf, 2=1-call
+	partialInlineCache map[int]guardedFastPathMatch
 }
 
 func (b *irBuilder) carryCaches(fromBlk, toBlk uint16) {
@@ -2604,6 +2605,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 			}
 			allowThis := okInline && ((calleeCalls == 0 && calleeLoops == 0) ||
 				(allowSelfOnce && calleeLoops == 0 && calleeCalls <= 4) ||
+				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && len(c.BodyBytes) <= 48) ||
 				(calleeCalls < 0 && calleeLoops == 0 && b.inlineDepth < 2 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 512) || (b.inHotCaller && len(c.BodyBytes) <= 256))) ||
 				(calleeLoops > 0 && calleeCalls == 0 && b.inlineDepth == 0 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 256) || len(c.BodyBytes) <= 160)) ||
 				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && (b.inlineDepth < 2 || (b.inlineDepth < 3 && len(c.BodyBytes) <= 96)) && (b.loopDepth > 0 || b.inHotCaller) && len(c.BodyBytes) <= 224) ||
@@ -2918,6 +2920,11 @@ func (b *irBuilder) matchGuardedFastPathCallee(body []byte) (prefixEnd, elseStar
 	return prefixEnd, elseStart, elseEnd, epiStart, epiEnd, true
 }
 
+type guardedFastPathMatch struct {
+	prefixEnd, elseStart, elseEnd, epiStart, epiEnd int
+	ok                                              bool
+}
+
 func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *wasm.CompType, regABI bool) (bool, error) {
 	c := &b.m.Code[localIdx]
 	p := len(ft.Params)
@@ -2938,10 +2945,20 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 			return false, nil
 		}
 	}
-	prefixEnd, elseStart, elseEnd, epiStart, epiEnd, ok := b.matchGuardedFastPathCallee(c.BodyBytes)
-	if !ok {
+	var m guardedFastPathMatch
+	if cached, found := b.partialInlineCache[localIdx]; found {
+		m = cached
+	} else {
+		m.prefixEnd, m.elseStart, m.elseEnd, m.epiStart, m.epiEnd, m.ok = b.matchGuardedFastPathCallee(c.BodyBytes)
+		if b.partialInlineCache == nil {
+			b.partialInlineCache = make(map[int]guardedFastPathMatch, 8)
+		}
+		b.partialInlineCache[localIdx] = m
+	}
+	if !m.ok {
 		return false, nil
 	}
+	prefixEnd, elseStart, elseEnd, epiStart, epiEnd := m.prefixEnd, m.elseStart, m.elseEnd, m.epiStart, m.epiEnd
 	lTypes := irArenaCap[machineType](b.fn.tmpArena, nLoc)
 	for _, pt := range ft.Params {
 		mt := mtOf(pt)
@@ -3080,7 +3097,7 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 		sub:   callSub,
 		arg0:  uint16(argStart),
 		arg1:  uint16(p),
-		imm32: uint32(globalIdx),
+		imm32: uint32(localIdx),
 	})
 	if err != nil {
 		b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl

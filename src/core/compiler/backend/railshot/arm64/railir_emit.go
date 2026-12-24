@@ -9096,7 +9096,7 @@ func tryCompileRailIR(
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll && !v6GCMode {
 		hasLoop := hints.flags.has(hintHasLoop)
-		isLoopCallHelper := !hasLoop && hints.flags.has(hintHasCall) && len(body) >= 4 && len(body) <= 4096
+		isLoopCallHelper := !hasLoop && hints.flags.has(hintHasCall) && hints.flags.has(hintHasInlineLoopCall) && len(body) >= 4 && len(body) <= 4096
 		isHotAcyclic := isLoopCallHelper || (!hasLoop && len(body) >= 160 && len(body) <= 16384 &&
 			((len(body) >= 512 && nLocals >= 14) ||
 				(len(body) >= 240 && hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 5) ||
@@ -9156,7 +9156,8 @@ func tryCompileRailIR(
 		reuseIR = sc.railIR
 	}
 	lazyCompile := sc != nil && sc.lazyCompile
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), policy.EnabledOption(optRegABI), hints.flags.has(hintHasInlineLoopCall), calleeClobbers, immutableTable, gcTypeLayouts, v6GCMode, v6AllocMode, v6NoRefRegABI, lazyCompile, reuseIR)
+	inHotCaller := hints.flags.has(hintHasInlineLoopCall) || (hints.directCallRefs > 0 && len(body) <= 8192)
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), policy.EnabledOption(optRegABI), inHotCaller, calleeClobbers, immutableTable, gcTypeLayouts, v6GCMode, v6AllocMode, v6NoRefRegABI, lazyCompile, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err
 	}

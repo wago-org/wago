@@ -2379,19 +2379,190 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		}
 	}
 
+	evalI32BinConst := func(op irOp, lhs, rhs uint32) (uint32, bool) {
+		switch op {
+		case irI32Add:
+			return lhs + rhs, true
+		case irI32Sub:
+			return lhs - rhs, true
+		case irI32And:
+			return lhs & rhs, true
+		case irI32Or:
+			return lhs | rhs, true
+		case irI32Xor:
+			return lhs ^ rhs, true
+		case irI32Shl:
+			return lhs << (rhs & 31), true
+		case irI32ShrU:
+			return lhs >> (rhs & 31), true
+		case irI32ShrS:
+			return uint32(int32(lhs) >> (rhs & 31)), true
+		case irI32Eq:
+			if lhs == rhs {
+				return 1, true
+			}
+			return 0, true
+		case irI32Ne:
+			if lhs != rhs {
+				return 1, true
+			}
+			return 0, true
+		case irI32LtS:
+			if int32(lhs) < int32(rhs) {
+				return 1, true
+			}
+			return 0, true
+		case irI32LtU:
+			if lhs < rhs {
+				return 1, true
+			}
+			return 0, true
+		case irI32GtS:
+			if int32(lhs) > int32(rhs) {
+				return 1, true
+			}
+			return 0, true
+		case irI32GtU:
+			if lhs > rhs {
+				return 1, true
+			}
+			return 0, true
+		case irI32LeS:
+			if int32(lhs) <= int32(rhs) {
+				return 1, true
+			}
+			return 0, true
+		case irI32LeU:
+			if lhs <= rhs {
+				return 1, true
+			}
+			return 0, true
+		case irI32GeS:
+			if int32(lhs) >= int32(rhs) {
+				return 1, true
+			}
+			return 0, true
+		case irI32GeU:
+			if lhs >= rhs {
+				return 1, true
+			}
+			return 0, true
+		}
+		return 0, false
+	}
+
 	// Fold boolean select(a, 0, b) -> and(a, b) and select(1, a, b) -> or(a, b)
-	// when a and b are 0/1 booleans (ub <= 1). Eliminates TEST+CMOV and exposes
-	// conjunctions to branch-refined non-negativity below!
+	// when a and b are 0/1 booleans (ub <= 1), and distribute constant-operand
+	// binary ops over select(c0, c1, cond).
 	foldedBoolSel := false
 	for _, bid := range f.rpo {
 		for _, nid := range f.blocks[bid].nodes {
 			nd := &f.nodes[nid]
-			if nd.dead || nd.op != irSelect || nd.typ != mtI32 {
+			if nd.dead || nd.typ != mtI32 {
+				continue
+			}
+			if nd.op != irSelect && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+				a0, a1 := nd.arg0, nd.arg1
+				var selID uint16 = railIRNoVal
+				var k uint32
+				var selOnLeft bool
+				if f.nodes[a0].op == irSelect && f.nodes[a1].op == irConstI32 {
+					selID, k, selOnLeft = a0, uint32(f.nodes[a1].imm64), true
+				} else if f.nodes[a1].op == irSelect && f.nodes[a0].op == irConstI32 {
+					selID, k, selOnLeft = a1, uint32(f.nodes[a0].imm64), false
+				}
+				if selID != railIRNoVal {
+					sn := &f.nodes[selID]
+					if !sn.dead && sn.arg0 != railIRNoVal && sn.arg1 != railIRNoVal && sn.arg2 != railIRNoVal &&
+						f.nodes[sn.arg0].op == irConstI32 && f.nodes[sn.arg1].op == irConstI32 {
+						c0 := uint32(f.nodes[sn.arg0].imm64)
+						c1 := uint32(f.nodes[sn.arg1].imm64)
+						var r0, r1 uint32
+						var ok0, ok1 bool
+						if selOnLeft {
+							r0, ok0 = evalI32BinConst(nd.op, c0, k)
+							r1, ok1 = evalI32BinConst(nd.op, c1, k)
+						} else {
+							r0, ok0 = evalI32BinConst(nd.op, k, c0)
+							r1, ok1 = evalI32BinConst(nd.op, k, c1)
+						}
+						if ok0 && ok1 {
+							cond := sn.arg2
+							if r0 == r1 {
+								nd.op = irConstI32
+								nd.arg0 = railIRNoVal
+								nd.arg1 = railIRNoVal
+								nd.arg2 = railIRNoVal
+								nd.imm64 = uint64(r0)
+								if int32(r0) >= 0 {
+									ub[nid] = int64(int32(r0))
+									nonNeg[nid] = 1
+								}
+								foldedBoolSel = true
+								continue
+							} else if r0 == 1 && r1 == 0 && ub[cond] >= 0 && ub[cond] <= 1 {
+								nd.op = irCopy
+								nd.arg0 = cond
+								nd.arg1 = railIRNoVal
+								nd.arg2 = railIRNoVal
+								ub[nid] = 1
+								nonNeg[nid] = 1
+								foldedBoolSel = true
+								continue
+							} else if r0 == 0 && r1 == 1 {
+								nd.op = irI32Eqz
+								nd.arg0 = cond
+								nd.arg1 = railIRNoVal
+								nd.arg2 = railIRNoVal
+								ub[nid] = 1
+								nonNeg[nid] = 1
+								foldedBoolSel = true
+								continue
+							}
+						}
+					}
+				}
+			}
+			if nd.op != irSelect {
 				continue
 			}
 			a0, a1, cond := nd.arg0, nd.arg1, nd.arg2
 			if a0 == railIRNoVal || a1 == railIRNoVal || cond == railIRNoVal {
 				continue
+			}
+			if f.nodes[a0].op == irConstI32 && f.nodes[a1].op == irConstI32 {
+				c0, c1 := int32(f.nodes[a0].imm64), int32(f.nodes[a1].imm64)
+				if c0 == c1 {
+					nd.op = irConstI32
+					nd.arg0 = railIRNoVal
+					nd.arg1 = railIRNoVal
+					nd.arg2 = railIRNoVal
+					nd.imm64 = uint64(uint32(c0))
+					if c0 >= 0 {
+						ub[nid] = int64(c0)
+						nonNeg[nid] = 1
+					}
+					foldedBoolSel = true
+					continue
+				} else if c0 == 1 && c1 == 0 && ub[cond] >= 0 && ub[cond] <= 1 {
+					nd.op = irCopy
+					nd.arg0 = cond
+					nd.arg1 = railIRNoVal
+					nd.arg2 = railIRNoVal
+					ub[nid] = 1
+					nonNeg[nid] = 1
+					foldedBoolSel = true
+					continue
+				} else if c0 == 0 && c1 == 1 {
+					nd.op = irI32Eqz
+					nd.arg0 = cond
+					nd.arg1 = railIRNoVal
+					nd.arg2 = railIRNoVal
+					ub[nid] = 1
+					nonNeg[nid] = 1
+					foldedBoolSel = true
+					continue
+				}
 			}
 			if ub[cond] >= 0 && ub[cond] <= 1 {
 				if f.nodes[a1].op == irConstI32 && f.nodes[a1].imm64 == 0 && ub[a0] >= 0 && ub[a0] <= 1 {
