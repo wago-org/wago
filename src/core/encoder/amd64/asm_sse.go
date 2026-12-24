@@ -312,6 +312,11 @@ func (a *Asm) VRound(dst, src Reg, f64 bool, mode byte) {
 	}
 	a.vex3RRIMap(vexMap0F3A, 0b01, op, dst, src, src, mode)
 }
+func (a *Asm) VCvtss2sd(dst, s1, s2 Reg) { a.vex3RRR(0b10, 0x5A, dst, s1, s2) }
+func (a *Asm) VCvtsd2ss(dst, s1, s2 Reg) { a.vex3RRR(0b11, 0x5A, dst, s1, s2) }
+func (a *Asm) VCvtsi2f(dst, s1, gpr Reg, f64, w bool) {
+	a.vexRR(vexFormat(vexMap0F, vexPP(f64), 0, w), 0x2A, dst, s1, gpr)
+}
 
 // VFMAdd231SD computes dst = s1*s2 + dst with one rounding.
 func (a *Asm) VFMAdd231SD(dst, s1, s2 Reg) {

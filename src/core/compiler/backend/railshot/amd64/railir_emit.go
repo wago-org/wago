@@ -282,6 +282,25 @@ func (e *irEmitter) emitUcomis(x, y Reg, f64 bool) {
 	}
 }
 
+func (e *irEmitter) emitUcomisImm(x Reg, bits uint64, f64 bool) {
+	if e.f.cpuHas(shared.AMD64AVX) && bits != 0 {
+		site := e.f.a.VUcomiRipPlaceholder(x, f64)
+		e.recordFPConst(bits, f64, site)
+		return
+	}
+	e.loadImmFP(1, bits, f64)
+	e.emitUcomis(x, 1, f64)
+}
+
+func (e *irEmitter) emitCvtsi2f(d, gpr Reg, f64, wide bool) {
+	if e.f.cpuHas(shared.AMD64AVX) {
+		e.f.a.VPxor(d, d, d)
+		e.f.a.VCvtsi2f(d, d, gpr, f64, wide)
+	} else {
+		e.f.a.Cvtsi2f(d, gpr, f64, wide)
+	}
+}
+
 func (e *irEmitter) emitFMov(dst, src Reg, f64 bool) {
 	if dst == src {
 		return
@@ -2457,22 +2476,34 @@ func (e *irEmitter) emitNode(nid uint16) {
 		r0 := e.loadFP(nd.arg0, 0)
 		r1 := e.loadFP(nd.arg1, 1)
 		d := e.destFP(nd, 0)
-		a.MovXmmToGpr(RAX, r0, f64)
-		a.MovXmmToGpr(RDX, r1, f64)
-		if f64 {
-			a.Push(RCX)
-			a.MovImm64(RCX, 0x7FFF_FFFF_FFFF_FFFF)
-			a.AluRR(0x21, RAX, RCX, true)
-			a.MovImm64(RCX, 0x8000_0000_0000_0000)
-			a.AluRR(0x21, RDX, RCX, true)
-			a.Pop(RCX)
-			a.AluRR(0x09, RAX, RDX, true)
+		if e.f.cpuHas(shared.AMD64AVX) && r0 != 0 && r1 != 1 {
+			signMask := uint64(0x8000_0000)
+			if f64 {
+				signMask = 0x8000_0000_0000_0000
+			}
+			site := a.VMovsRipPlaceholder(0, f64)
+			e.recordFPConst(signMask, f64, site)
+			a.VPand(1, 0, r1)
+			a.VPandn(0, 0, r0)
+			a.VPor(d, 0, 1)
 		} else {
-			a.AluRI(4, RAX, 0x7FFF_FFFF, false)
-			a.AluRI(4, RDX, -0x8000_0000, false)
-			a.AluRR(0x09, RAX, RDX, false)
+			a.MovXmmToGpr(RAX, r0, f64)
+			a.MovXmmToGpr(RDX, r1, f64)
+			if f64 {
+				a.Push(RCX)
+				a.MovImm64(RCX, 0x7FFF_FFFF_FFFF_FFFF)
+				a.AluRR(0x21, RAX, RCX, true)
+				a.MovImm64(RCX, 0x8000_0000_0000_0000)
+				a.AluRR(0x21, RDX, RCX, true)
+				a.Pop(RCX)
+				a.AluRR(0x09, RAX, RDX, true)
+			} else {
+				a.AluRI(4, RAX, 0x7FFF_FFFF, false)
+				a.AluRI(4, RDX, -0x8000_0000, false)
+				a.AluRR(0x09, RAX, RDX, false)
+			}
+			a.MovGprToXmm(d, RAX, f64)
 		}
-		a.MovGprToXmm(d, RAX, f64)
 		e.commitFP(nd, d)
 
 	case irF32Ceil, irF64Ceil, irF32Floor, irF64Floor, irF32Trunc, irF64Trunc, irF32Nearest, irF64Nearest:
@@ -2554,28 +2585,36 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irF64PromoteF32:
 		r0 := e.loadFP(nd.arg0, 0)
 		d := e.destFP(nd, 0)
-		a.Cvtss2sd(d, r0)
+		if e.f.cpuHas(shared.AMD64AVX) {
+			a.VCvtss2sd(d, r0, r0)
+		} else {
+			a.Cvtss2sd(d, r0)
+		}
 		e.commitFP(nd, d)
 	case irF32DemoteF64:
 		r0 := e.loadFP(nd.arg0, 0)
 		d := e.destFP(nd, 0)
-		a.Cvtsd2ss(d, r0)
+		if e.f.cpuHas(shared.AMD64AVX) {
+			a.VCvtsd2ss(d, r0, r0)
+		} else {
+			a.Cvtsd2ss(d, r0)
+		}
 		e.commitFP(nd, d)
 	case irF32ConvertI32S, irF64ConvertI32S:
 		r0 := e.loadGP(nd.arg0, RAX)
 		d := e.destFP(nd, 0)
-		a.Cvtsi2f(d, r0, nd.op == irF64ConvertI32S, false)
+		e.emitCvtsi2f(d, r0, nd.op == irF64ConvertI32S, false)
 		e.commitFP(nd, d)
 	case irF32ConvertI32U, irF64ConvertI32U:
 		r0 := e.loadGP(nd.arg0, RAX)
 		a.MovRegReg32(RAX, r0) // zero-extend to 64-bit
 		d := e.destFP(nd, 0)
-		a.Cvtsi2f(d, RAX, nd.op == irF64ConvertI32U, true)
+		e.emitCvtsi2f(d, RAX, nd.op == irF64ConvertI32U, true)
 		e.commitFP(nd, d)
 	case irF32ConvertI64S, irF64ConvertI64S:
 		r0 := e.loadGP(nd.arg0, RAX)
 		d := e.destFP(nd, 0)
-		a.Cvtsi2f(d, r0, nd.op == irF64ConvertI64S, true)
+		e.emitCvtsi2f(d, r0, nd.op == irF64ConvertI64S, true)
 		e.commitFP(nd, d)
 	case irF32ConvertI64U, irF64ConvertI64U:
 		isF64 := nd.op == irF64ConvertI64U
@@ -2584,7 +2623,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.f.scalarZero(d)
 		a.TestSelf(r0, true)
 		big := a.JccPlaceholder(condS)
-		a.Cvtsi2f(d, r0, isF64, true)
+		if e.f.cpuHas(shared.AMD64AVX) {
+			a.VCvtsi2f(d, d, r0, isF64, true)
+		} else {
+			a.Cvtsi2f(d, r0, isF64, true)
+		}
 		done := a.JmpPlaceholder()
 		a.PatchRel32(big, a.Len())
 		if r0 != RAX {
@@ -2594,8 +2637,13 @@ func (e *irEmitter) emitNode(nid uint16) {
 		a.ShiftImm(5, RAX, 1, true)
 		a.AluRI(4, RDX, 1, true)
 		a.AluRR(0x09, RAX, RDX, true)
-		a.Cvtsi2f(d, RAX, isF64, true)
-		a.FAdd(d, d, isF64)
+		if e.f.cpuHas(shared.AMD64AVX) {
+			a.VCvtsi2f(d, d, RAX, isF64, true)
+			a.VFAdd(d, d, d, isF64)
+		} else {
+			a.Cvtsi2f(d, RAX, isF64, true)
+			a.FAdd(d, d, isF64)
+		}
 		a.PatchRel32(done, a.Len())
 		e.commitFP(nd, d)
 	case irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
@@ -3123,11 +3171,9 @@ func (e *irEmitter) emitTrunc(nd *irNode) {
 	x := e.loadFP(nd.arg0, 0)
 	d := e.destGP(nd, RAX)
 	minBits, maxBits := truncLimitBits(signed, f64src, dstWide)
-	e.loadImmFP(1, minBits, f64src)
-	a.Ucomis(x, 1, f64src)
+	e.emitUcomisImm(x, minBits, f64src)
 	e.f.trapIf(condBE, trapTruncOverflow)
-	e.loadImmFP(1, maxBits, f64src)
-	a.Ucomis(x, 1, f64src)
+	e.emitUcomisImm(x, maxBits, f64src)
 	e.f.trapIf(condAE, trapTruncOverflow)
 
 	switch {
@@ -3137,11 +3183,11 @@ func (e *irEmitter) emitTrunc(nd *irNode) {
 		a.Cvttf2si(d, x, f64src, true)
 	default:
 		if x != 0 {
-			a.FMov(0, x, f64src)
+			e.emitFMov(0, x, f64src)
 			x = 0
 		}
 		e.loadImmFP(1, floatBits2p63(f64src), f64src)
-		a.Ucomis(x, 1, f64src)
+		e.emitUcomis(x, 1, f64src)
 		simple := a.JccPlaceholder(condB)
 		a.FSub(x, 1, f64src)
 		a.Cvttf2si(d, x, f64src, true)
@@ -3175,14 +3221,13 @@ func (e *irEmitter) emitTruncSat(nd *irNode) {
 		if dstWide {
 			n = 64
 		}
-		e.loadImmFP(1, floatBits(math.Ldexp(1, n-1), f64src), f64src)
 		a.Cvttf2si(d, x, f64src, dstWide)
-		a.Ucomis(x, x, f64src)
+		e.emitUcomis(x, x, f64src)
 		notNaN := a.JccPlaceholder(condNP)
 		a.XorSelf32(d)
 		toEnd := a.JmpPlaceholder()
 		a.PatchRel32(notNaN, a.Len())
-		a.Ucomis(x, 1, f64src)
+		e.emitUcomisImm(x, floatBits(math.Ldexp(1, n-1), f64src), f64src)
 		below := a.JccPlaceholder(condB)
 		if dstWide {
 			a.MovImm64(d, 0x7FFFFFFFFFFFFFFF)
@@ -3194,13 +3239,12 @@ func (e *irEmitter) emitTruncSat(nd *irNode) {
 	} else if !dstWide {
 		a.Cvttf2si(d, x, f64src, true)
 		e.loadImmFP(1, 0, f64src)
-		a.Ucomis(x, 1, f64src)
+		e.emitUcomis(x, 1, f64src)
 		pos := a.JccPlaceholder(condA)
 		a.XorSelf32(d)
 		toEnd := a.JmpPlaceholder()
 		a.PatchRel32(pos, a.Len())
-		e.loadImmFP(1, floatBits(math.Ldexp(1, 32), f64src), f64src)
-		a.Ucomis(x, 1, f64src)
+		e.emitUcomisImm(x, floatBits(math.Ldexp(1, 32), f64src), f64src)
 		below := a.JccPlaceholder(condB)
 		a.MovImm32(d, -1)
 		a.PatchRel32(below, a.Len())
@@ -3208,23 +3252,22 @@ func (e *irEmitter) emitTruncSat(nd *irNode) {
 	} else {
 		// Copy x to XMM0 so FSub does not clobber a live allocated XMM register.
 		if x != 0 {
-			a.FMov(0, x, f64src)
+			e.emitFMov(0, x, f64src)
 			x = 0
 		}
 		e.loadImmFP(1, 0, f64src)
-		a.Ucomis(x, 1, f64src)
+		e.emitUcomis(x, 1, f64src)
 		pos := a.JccPlaceholder(condA)
 		a.XorSelf32(d)
 		end0 := a.JmpPlaceholder()
 		a.PatchRel32(pos, a.Len())
-		e.loadImmFP(1, floatBits(math.Ldexp(1, 64), f64src), f64src)
-		a.Ucomis(x, 1, f64src)
+		e.emitUcomisImm(x, floatBits(math.Ldexp(1, 64), f64src), f64src)
 		inRange := a.JccPlaceholder(condB)
 		a.MovImm64(d, 0xFFFFFFFFFFFFFFFF)
 		endMax := a.JmpPlaceholder()
 		a.PatchRel32(inRange, a.Len())
 		e.loadImmFP(1, floatBits2p63(f64src), f64src)
-		a.Ucomis(x, 1, f64src)
+		e.emitUcomis(x, 1, f64src)
 		simple := a.JccPlaceholder(condB)
 		a.FSub(x, 1, f64src)
 		a.Cvttf2si(d, x, f64src, true)
@@ -3957,7 +4000,7 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 		if nd.typ.isFloat() {
 			d := e.destFP(nd, 0)
 			if d != 0 {
-				e.f.a.FMov(d, 0, nd.typ == mtF64)
+				e.emitFMov(d, 0, nd.typ == mtF64)
 			}
 			e.commitFP(nd, d)
 		} else {
@@ -4067,7 +4110,7 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 		if nd.typ.isFloat() {
 			d := e.destFP(nd, 0)
 			if d != 0 {
-				a.FMov(d, 0, nd.typ == mtF64)
+				e.emitFMov(d, 0, nd.typ == mtF64)
 			}
 			e.commitFP(nd, d)
 		} else {
@@ -4106,7 +4149,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 			if rv.typ.isFloat() {
 				r := e.loadFP(b.termCond, 0)
 				if r != 0 {
-					a.FMov(0, r, rv.typ == mtF64)
+					e.emitFMov(0, r, rv.typ == mtF64)
 				}
 			} else {
 				r := e.loadGP(b.termCond, RAX)
