@@ -3807,11 +3807,26 @@ func (e *irEmitter) emitStore(nd *irNode) {
 			}
 			return
 		}
-		valScratch := RDX
 		if hasIdx && idx == RDX {
-			valScratch = RCX
+			if base != RAX {
+				e.raxVal = railIRNoVal
+				v := e.loadGP(rhsID, RAX)
+				a.AluMRIdxScaled(mrOp, base, idx, scale, disp, v, w)
+			} else if rNd.physReg != regNone {
+				a.AluMRIdxScaled(mrOp, base, idx, scale, disp, rNd.physReg, w)
+			} else {
+				a.Push(RCX)
+				if rNd.op.isConst() {
+					e.loadImmGP(RCX, rNd.imm64, rNd.typ == mtI64)
+				} else {
+					a.Load64(RCX, RSP, e.spillOff(rNd.homeSlot)+8)
+				}
+				a.AluMRIdxScaled(mrOp, base, idx, scale, disp, RCX, w)
+				a.Pop(RCX)
+			}
+			return
 		}
-		v := e.loadGP(rhsID, valScratch)
+		v := e.loadGP(rhsID, RDX)
 		if hasIdx {
 			a.AluMRIdxScaled(mrOp, base, idx, scale, disp, v, w)
 		} else {
@@ -3829,13 +3844,28 @@ func (e *irEmitter) emitStore(nd *irNode) {
 		a.StoreImm32Mem(base, disp, int32(vNd.imm64))
 		return
 	}
-	// Preserve idx in RAX if emitMemAddr returned RAX; use RDX as spill scratch
-	// so RCX remains untouched when dynamically allocated.
-	valScratch := RDX
+	// Preserve idx in RAX if emitMemAddr returned RAX; use RDX (or RAX if base!=RAX,
+	// else save/restore RCX) as spill scratch so RCX remains allocatable.
 	if hasIdx && idx == RDX {
-		valScratch = RCX
+		if base != RAX {
+			e.raxVal = railIRNoVal
+			v := e.loadGP(nd.arg1, RAX)
+			a.StoreIdxScaled(base, idx, v, scale, disp, size)
+		} else if vNd.physReg != regNone {
+			a.StoreIdxScaled(base, idx, vNd.physReg, scale, disp, size)
+		} else {
+			a.Push(RCX)
+			if vNd.op.isConst() {
+				e.loadImmGP(RCX, vNd.imm64, vNd.typ == mtI64)
+			} else {
+				a.Load64(RCX, RSP, e.spillOff(vNd.homeSlot)+8)
+			}
+			a.StoreIdxScaled(base, idx, RCX, scale, disp, size)
+			a.Pop(RCX)
+		}
+		return
 	}
-	v := e.loadGP(nd.arg1, valScratch)
+	v := e.loadGP(nd.arg1, RDX)
 	if hasIdx {
 		a.StoreIdxScaled(base, idx, v, scale, disp, size)
 	} else if size == 4 {
@@ -3843,18 +3873,20 @@ func (e *irEmitter) emitStore(nd *irNode) {
 	} else if size == 8 {
 		a.Store64(base, disp, v)
 	} else {
-		var zeroReg Reg
 		if base != RAX && v != RAX {
-			zeroReg = RAX
 			e.raxVal = railIRNoVal
+			a.XorSelf32(RAX)
+			a.StoreIdx(base, RAX, v, disp, size)
 		} else if base != RDX && v != RDX {
-			zeroReg = RDX
 			e.rdxVal = railIRNoVal
+			a.XorSelf32(RDX)
+			a.StoreIdx(base, RDX, v, disp, size)
 		} else {
-			zeroReg = RCX
+			a.Push(RCX)
+			a.XorSelf32(RCX)
+			a.StoreIdx(base, RCX, v, disp, size)
+			a.Pop(RCX)
 		}
-		a.XorSelf32(zeroReg)
-		a.StoreIdx(base, zeroReg, v, disp, size)
 	}
 }
 
@@ -5048,18 +5080,19 @@ func tryCompileRailIR(
 	}
 	ir.markNonTrappingDivs()
 
-	memSizeReserved := (!guardMode || (sc != nil && sc.guardVectorCache)) && len(m.Memories) > 0
+	memSizeReserved := !guardMode && len(m.Memories) > 0
+	guardVecCalleeSaveR15 := false
 	var excludeGP regMask
 	if !guardMode {
 		excludeGP = excludeGP.add(R15)
 		excludeGP = excludeGP.add(RCX)
 	} else {
-		if memSizeReserved {
-			excludeGP = excludeGP.add(R15)
-		}
 		// Unlock RCX as a 12th allocatable GP register whenever no op in this
 		// function requires RCX as an architectural or scratch register.
+		// Also unlock R15 in guardMode leaf functions (saving/restoring R15 if
+		// sc.guardVectorCache is active in a multi-function module).
 		needsRCX := false
+		hasMemGrow := false
 		for _, bid := range ir.rpo {
 			b := &ir.blocks[bid]
 			for _, nid := range b.nodes {
@@ -5076,19 +5109,20 @@ func tryCompileRailIR(
 					if nd.arg1 == railIRNoVal || !ir.nodes[nd.arg1].op.isConst() {
 						needsRCX = true
 					}
-				case irStore:
-					if nd.sub&irMemConstBaseFlag != 0 || (nd.sub&irMemHostBaseFlag != 0 && irMemSizeBytes(nd.sub&^irMemFlagMask) < 4) {
-						needsRCX = true
-					}
-				case irMemCopy, irMemFill, irMemGrow, irCallIndirect:
+				case irMemGrow:
+					needsRCX = true
+					hasMemGrow = true
+				case irMemCopy, irMemFill, irCallIndirect:
 					needsRCX = true
 				}
-				if needsRCX {
-					break
-				}
 			}
-			if needsRCX {
-				break
+		}
+		if sc != nil && sc.guardVectorCache && len(m.Memories) > 0 {
+			if ir.hasAnyCall || hasMemGrow {
+				memSizeReserved = true
+				excludeGP = excludeGP.add(R15)
+			} else if len(m.Code) > 1 {
+				guardVecCalleeSaveR15 = true
 			}
 		}
 		if needsRCX {
@@ -5107,6 +5141,10 @@ func tryCompileRailIR(
 		csFP = sc.calleeSavedFP
 		csABI = csGP != 0
 		clobbers = sc.calleeClobbers
+	}
+	if guardVecCalleeSaveR15 {
+		csGP = csGP.add(R15)
+		csABI = true
 	}
 	ir.markPreRegAllocFusions()
 	if err := ir.runRegAlloc(csGP, csFP, excludeGP, clobbers, csABI, features.Has(shared.AMD64SSE41), features.Has(shared.AMD64BMI2)); err != nil {
