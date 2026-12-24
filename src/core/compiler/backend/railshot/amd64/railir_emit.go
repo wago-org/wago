@@ -1386,17 +1386,38 @@ func (e *irEmitter) emitNode(nid uint16) {
 					mag >>= 1
 					sh--
 				}
-				if mag <= 0x7FFF_FFFF && sh < 64 {
+				if sh < 64 {
 					r0 := e.loadGP(nd.arg0, RAX)
 					d := e.destGP(nd, RAX)
 					srcOp := e.ir.nodes[nd.arg0].op
-					if srcOp == irParam || srcOp == irPhi || srcOp == irGlobalGet || srcOp == irCall || srcOp == irCallIndirect {
-						a.MovRegReg32(d, r0)
-						a.ImulRRI(d, d, int32(mag), true)
+					needsZext := srcOp == irParam || srcOp == irPhi || srcOp == irGlobalGet || srcOp == irCall || srcOp == irCallIndirect || srcOp == irI32WrapI64 || srcOp == irCopy
+					if mag <= 0x7FFF_FFFF {
+						if needsZext {
+							a.MovRegReg32(d, r0)
+							a.ImulRRI(d, d, int32(mag), true)
+						} else {
+							a.ImulRRI(d, r0, int32(mag), true)
+						}
+						a.ShiftImm(5, d, sh, true)
 					} else {
-						a.ImulRRI(d, r0, int32(mag), true)
+						// 3-insn 2-operand 64-bit IMUL (1 uop, 3c latency, no RAX/RDX MUL serialization!).
+						if needsZext {
+							a.MovRegReg32(RAX, r0)
+							e.raxVal = railIRNoVal
+							r0 = RAX
+						}
+						if d != r0 {
+							a.MovImm32(d, int32(mag))
+							a.IMul(d, r0, true)
+							a.ShiftImm(5, d, sh, true)
+						} else {
+							e.rdxVal = railIRNoVal
+							a.MovImm32(RDX, int32(mag))
+							a.IMul(RDX, r0, true)
+							a.ShiftImm(5, RDX, sh, true)
+							a.MovRegReg32(d, RDX)
+						}
 					}
-					a.ShiftImm(5, d, sh, true)
 					e.commitGP(nd, d)
 					return
 				}
@@ -2752,29 +2773,88 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 	signed := nd.op == irI32DivS || nd.op == irI32RemS || nd.op == irI64DivS || nd.op == irI64RemS
 	wantRem := nd.op == irI32RemS || nd.op == irI32RemU || nd.op == irI64RemS || nd.op == irI64RemU
 
-	// Strength-reduce constant division/remainder via magic multiply.
+	// Strength-reduce constant division/remainder via 2-operand 64-bit IMUL (zero MUL, zero RCX!).
 	if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 && !w {
 		if !signed && uint32(bNd.imm64) >= 2 {
 			c32 := uint32(bNd.imm64)
-			wideMagic := (^uint64(0) / uint64(c32)) + 1
-			r0 := e.loadGP(nd.arg0, RAX)
-			a.MovRegReg32(RAX, r0)
-			a.MovImm64(RCX, wideMagic)
-			a.Mul(RCX, true) // RDX = floor(n / c32)
+			mag, sh, addN := railcore.MagicU(uint64(c32), 32)
+			r0 := e.loadGP(nd.arg0, RDX)
 			d := e.destGP(nd, RAX)
-			if wantRem {
-				a.ImulRRI(RCX, RDX, int32(c32), false)
-				if r0 == RAX {
-					e.raxVal = railIRNoVal
-					e.rdxVal = railIRNoVal
-					r0 = e.loadGP(nd.arg0, RDX)
+			a.MovRegReg32(RAX, r0) // zero-extend r0 into 64-bit RAX
+			if !addN && 32+sh < 64 {
+				m32 := uint32(mag)
+				shTot := byte(32 + sh)
+				if m32 > 0x7FFF_FFFF && (m32&1) == 0 {
+					m32 >>= 1
+					shTot--
 				}
-				if d != r0 {
-					a.MovRegReg32(d, r0)
+				if m32 <= 0x7FFF_FFFF {
+					a.ImulRRI(RAX, RAX, int32(m32), true)
+					a.ShiftImm(5, RAX, shTot, true)
+				} else {
+					// If r0 is in RDX (spilled), save/compute without clobbering r0?
+					// RAX already holds r0; use RDX if r0 != RDX, else compute via Imul into RDX after moving?
+					if r0 != RDX {
+						a.MovImm32(RDX, int32(m32))
+						a.IMul(RAX, RDX, true)
+						a.ShiftImm(5, RAX, shTot, true)
+					} else {
+						// r0 is spilled (in RDX); RAX holds zext(r0). Clobber RDX and reload r0 if wantRem!
+						e.rdxVal = railIRNoVal
+						a.MovImm32(RDX, int32(m32))
+						a.IMul(RAX, RDX, true)
+						a.ShiftImm(5, RAX, shTot, true)
+						if wantRem {
+							r0 = e.loadGP(nd.arg0, RDX)
+						}
+					}
 				}
-				a.AluRR(0x29, d, RCX, false)
 			} else {
-				a.MovRegReg32(d, RDX)
+				// addN path: t = (uint64(r0) * uint64(mag)) >> 32; q = (((r0 - t) >> 1) + t) >> (sh - 1).
+				m32 := uint32(mag)
+				if r0 != RDX {
+					a.MovImm32(RDX, int32(m32))
+					a.IMul(RAX, RDX, true)
+					a.ShiftImm(5, RAX, 32, true) // RAX = t
+					a.MovRegReg32(RDX, r0)
+					a.AluRR(0x29, RDX, RAX, false) // RDX = r0 - t
+					a.ShiftImm(5, RDX, 1, false)   // RDX = (r0 - t) >> 1
+					a.AluRR(0x01, RAX, RDX, false) // RAX = ((r0 - t) >> 1) + t
+					if sh > 1 {
+						a.ShiftImm(5, RAX, byte(sh-1), false)
+					}
+				} else {
+					e.rdxVal = railIRNoVal
+					a.MovImm32(RDX, int32(m32))
+					a.IMul(RAX, RDX, true)
+					a.ShiftImm(5, RAX, 32, true) // RAX = t
+					r0 = e.loadGP(nd.arg0, RDX)
+					e.rdxVal = railIRNoVal
+					a.AluRR(0x29, RDX, RAX, false) // RDX = r0 - t
+					a.ShiftImm(5, RDX, 1, false)
+					a.AluRR(0x01, RAX, RDX, false)
+					if sh > 1 {
+						a.ShiftImm(5, RAX, byte(sh-1), false)
+					}
+					if wantRem {
+						r0 = e.loadGP(nd.arg0, RDX)
+					}
+				}
+			}
+			if wantRem {
+				a.ImulRRI(RAX, RAX, int32(c32), false)
+				if d == RAX {
+					// Need r0 - RAX -> RAX
+					a.Neg(RAX, false)
+					a.AluRR(0x01, RAX, r0, false)
+				} else {
+					if d != r0 {
+						a.MovRegReg32(d, r0)
+					}
+					a.AluRR(0x29, d, RAX, false)
+				}
+			} else if d != RAX {
+				a.MovRegReg32(d, RAX)
 			}
 			e.commitGP(nd, d)
 			return
@@ -2807,9 +2887,14 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 				if shift > 0 {
 					a.ShiftImm(7, RAX, byte(shift), false)
 				}
-				a.MovRegReg32(RCX, RAX)
-				a.ShiftImm(5, RCX, 31, false)
-				a.AluRR(0x01, RAX, RCX, false)
+				// Add sign bit (q += uint32(q) >> 31) using RDX (never RCX!).
+				e.rdxVal = railIRNoVal
+				a.MovRegReg32(RDX, RAX)
+				a.ShiftImm(5, RDX, 31, false)
+				a.AluRR(0x01, RAX, RDX, false)
+				if r0 == RDX && wantRem {
+					r0 = e.loadGP(nd.arg0, RDX)
+				}
 			}
 			if neg {
 				a.Neg(RAX, false)
@@ -2821,18 +2906,18 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 					if neg {
 						a.Neg(RAX, false)
 					}
-					a.MovRegReg32(RCX, RAX)
-					a.ShiftImm(4, RCX, sh, false) // RCX = q_pos << sh (exact, no IMUL)
-					if d != r0 {
-						a.MovRegReg32(d, r0)
-					}
-					a.AluRR(0x29, d, RCX, false)
+					a.ShiftImm(4, RAX, sh, false) // RAX = q_pos << sh (exact, no IMUL, no RCX!)
 				} else {
-					a.ImulRRI(RCX, RAX, sc32, false)
+					a.ImulRRI(RAX, RAX, sc32, false) // RAX = q * sc32 (no RCX!)
+				}
+				if d == RAX {
+					a.Neg(RAX, false)
+					a.AluRR(0x01, RAX, r0, false)
+				} else {
 					if d != r0 {
 						a.MovRegReg32(d, r0)
 					}
-					a.AluRR(0x29, d, RCX, false)
+					a.AluRR(0x29, d, RAX, false)
 				}
 			} else if d != RAX {
 				a.MovRegReg32(d, RAX)
@@ -4430,14 +4515,18 @@ func tryCompileRailIR(
 					if nd.sub&irMemConstBaseFlag != 0 || (nd.sub&irMemHostBaseFlag != 0 && irMemSizeBytes(nd.sub&^irMemFlagMask) < 4) {
 						needsRCX = true
 					}
-				case irI32DivS:
+				case irI32DivS, irI32RemS:
 					if nd.arg1 == railIRNoVal || ir.nodes[nd.arg1].op != irConstI32 {
 						needsRCX = true
 					} else {
 						sc := int32(ir.nodes[nd.arg1].imm64)
-						if sc < 2 || (uint32(sc)&(uint32(sc)-1)) != 0 {
+						if sc == 0 || sc == 1 || sc == -1 || sc == -0x80000000 {
 							needsRCX = true
 						}
+					}
+				case irI32DivU, irI32RemU:
+					if nd.arg1 == railIRNoVal || ir.nodes[nd.arg1].op != irConstI32 || uint32(ir.nodes[nd.arg1].imm64) < 2 {
+						needsRCX = true
 					}
 				case irI64DivS:
 					if nd.arg1 == railIRNoVal || ir.nodes[nd.arg1].op != irConstI64 {
@@ -4448,8 +4537,7 @@ func tryCompileRailIR(
 							needsRCX = true
 						}
 					}
-				case irI32DivU, irI32RemS, irI32RemU,
-					irI64DivU, irI64RemS, irI64RemU,
+				case irI64DivU, irI64RemS, irI64RemU,
 					irMemCopy, irMemFill, irMemGrow, irCallIndirect, irF64Copysign,
 					irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
 					irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
