@@ -156,6 +156,86 @@ func (f *irFunc) foldConstBrTableToLUT() bool {
 		}
 		armTargets[n] = defTgt
 
+		// Optional 1-level constant irSelect tail in defTgt (e.g. an if/else-if
+		// chain whose final else was lowered to select(outC, defC, key == k)).
+		var defSelID uint16 = railIRNoVal
+		var defSelIdx int = -1
+		var defSelMatchC, defSelDefC int32
+		if defTgt != railIRNoBlock && defTgt != hid && len(f.blocks[defTgt].phis) == 0 && len(f.blocks[defTgt].preds) == 1 && f.blocks[defTgt].preds[0] == hid && f.blocks[defTgt].term == irTermJump {
+			// Extract (key, minC) from h.termCond = key or key - minC.
+			condKey := h.termCond
+			var condMinC int32
+			if cn := &f.nodes[h.termCond]; !cn.dead && cn.op == irI32Sub && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+				if c, okC := constVal32(cn.arg1); okC {
+					condKey, condMinC = cn.arg0, c
+				}
+			}
+			// Check if defTgt's non-const/copy nodes are solely a single eq/ne + select on condKey.
+			var selNode uint16 = railIRNoVal
+			var cmpNode uint16 = railIRNoVal
+			onlySel := true
+			for _, nid := range f.blocks[defTgt].nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op == irNop || nd.op == irConstI32 || nd.op == irCopy {
+					continue
+				}
+				if nd.op == irSelect && selNode == railIRNoVal {
+					selNode = nid
+					continue
+				}
+				if (nd.op == irI32Eq || nd.op == irI32Ne || nd.op == irI32Eqz) && cmpNode == railIRNoVal {
+					cmpNode = nid
+					continue
+				}
+				onlySel = false
+				break
+			}
+			if onlySel && selNode != railIRNoVal {
+				sn := &f.nodes[selNode]
+				if sn.typ == mtI32 && sn.arg0 != railIRNoVal && sn.arg1 != railIRNoVal && sn.arg2 != railIRNoVal {
+					cn := &f.nodes[sn.arg2]
+					var kVal int32
+					inv := false
+					okEq := false
+					if !cn.dead {
+						switch cn.op {
+						case irI32Eqz:
+							if cn.arg0 == condKey {
+								kVal, okEq = 0, true
+							}
+						case irI32Eq, irI32Ne:
+							if cn.arg0 == condKey {
+								if c, okC := constVal32(cn.arg1); okC {
+									kVal, inv, okEq = c, cn.op == irI32Ne, true
+								}
+							} else if cn.arg1 == condKey {
+								if c, okC := constVal32(cn.arg0); okC {
+									kVal, inv, okEq = c, cn.op == irI32Ne, true
+								}
+							}
+						}
+					}
+					if okEq {
+						mArm, dArm := sn.arg0, sn.arg1
+						if inv {
+							mArm, dArm = dArm, mArm
+						}
+						if mc, okM := constVal32(mArm); okM {
+							if dc, okD := constVal32(dArm); okD {
+								extraIdx := int64(kVal) - int64(condMinC)
+								if extraIdx >= int64(n) && extraIdx < 64 {
+									defSelID = selNode
+									defSelIdx = int(extraIdx)
+									defSelMatchC = mc
+									defSelDefC = dc
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
 		// Build jump paths from each arm target until reaching a block that is
 		// NOT a pure jump-only block (or a block with non-pure nodes / non-jump term).
 		// Wait: M itself might be a pure jump block if something follows it, so
@@ -172,7 +252,7 @@ func (f *irFunc) foldConstBrTableToLUT() bool {
 			cur := t
 			for steps := 0; steps < 64; steps++ {
 				cb := &f.blocks[cur]
-				if cb.term != irTermJump || cb.succ0 == railIRNoBlock || !isPureNodesOnly(cur) {
+				if cb.term != irTermJump || cb.succ0 == railIRNoBlock || (!isPureNodesOnly(cur) && !(cur == defTgt && defSelID != railIRNoVal)) {
 					break
 				}
 				nxt := cb.succ0
@@ -242,7 +322,7 @@ func (f *irFunc) foldConstBrTableToLUT() bool {
 		}
 		for ib := range interBlks {
 			b := &f.blocks[ib]
-			if b.term != irTermJump || len(b.preds) == 0 || !isPureNodesOnly(ib) {
+			if b.term != irTermJump || len(b.preds) == 0 || (!isPureNodesOnly(ib) && !(ib == defTgt && defSelID != railIRNoVal)) {
 				pathOK = false
 				break
 			}
@@ -330,14 +410,29 @@ func (f *irFunc) foldConstBrTableToLUT() bool {
 			}
 			allSameV := true
 			allConst := pnd.typ == mtI32
+			usedDefSel := false
 			var defC int32
 			if allConst {
-				defC, allConst = constVal32(defV)
+				if defSelID != railIRNoVal && defV == defSelID {
+					defC = defSelDefC
+					usedDefSel = true
+				} else {
+					defC, allConst = constVal32(defV)
+				}
+			}
+			lutN := n
+			if usedDefSel && defSelIdx+1 > lutN {
+				lutN = defSelIdx + 1
 			}
 			var vals []int32
 			if allConst {
-				vals = make([]int32, n+1)
-				vals[n] = defC
+				vals = make([]int32, lutN+1)
+				for j := range vals {
+					vals[j] = defC
+				}
+				if usedDefSel {
+					vals[defSelIdx] = defSelMatchC
+				}
 			}
 			for i := 0; i < n; i++ {
 				v := traceValAlongPath(armPaths[i], pid)
@@ -362,7 +457,7 @@ func (f *irFunc) foldConstBrTableToLUT() bool {
 			}
 			if allConst {
 				allSameC := true
-				for i := 0; i < n; i++ {
+				for i := 0; i < len(vals)-1; i++ {
 					if vals[i] != defC {
 						allSameC = false
 						break
@@ -403,7 +498,7 @@ func (f *irFunc) foldConstBrTableToLUT() bool {
 				start := uint32(len(f.constLUTVals))
 				f.constLUTVals = append(f.constLUTVals, pl.lutVals...)
 				lutIdx := uint32(len(f.constLUTs))
-				f.constLUTs = append(f.constLUTs, irConstLUT{start: start, count: uint32(n)})
+				f.constLUTs = append(f.constLUTs, irConstLUT{start: start, count: uint32(len(pl.lutVals) - 1)})
 				newVal = uint16(len(f.nodes))
 				f.nodes = append(f.nodes, irNode{
 					op: irConstLUT32, typ: mtI32,
