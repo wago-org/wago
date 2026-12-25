@@ -99,7 +99,7 @@ type simdMapPlan struct {
 	ivs         [6]simdMapIV
 	nIVs        int
 	condIV      int   // index in ivs tested by condBlk.termCond
-	rampMask    uint8 // bitmask of ivs[k] used as mapIdx values (up to 4)
+	rampMask    uint8 // bitmask of ivs[k] used as mapIdx values (up to 6)
 	cmpOp       irOp  // irI32LtU, irI32LtS, irI32Ne
 	limNode     uint16
 	elemTyp     machineType // mtI32, mtF32, mtF64
@@ -1568,7 +1568,7 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 			if elemTyp != mtI32 || preUnroll > 1 {
 				return -1
 			}
-			if (rampMask&(1<<uint(ivk))) == 0 && bits.OnesCount8(rampMask) >= 4 {
+			if (rampMask&(1<<uint(ivk))) == 0 && bits.OnesCount8(rampMask) >= 6 {
 				return -1
 			}
 			rampMask |= 1 << uint(ivk)
@@ -3389,7 +3389,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		nodeVReg[i] = regNone
 		spillSlot[i] = -1
 	}
-	var idxNodeIdxs [4]int
+	var idxNodeIdxs [6]int
 	nIdxNodes := 0
 	for i := 0; i < nNodes; i++ {
 		if nodes[i].kind == mapIdx {
@@ -3456,7 +3456,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			}
 		}
 	}
-	var rampStepOff [4]int32
+	var rampStepOff [6]int32
 	nPoolEntries := nSpilled
 	if nIdxNodes > 1 {
 		for r := 0; r < nIdxNodes; r++ {
