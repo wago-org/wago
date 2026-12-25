@@ -3965,7 +3965,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 	var curNat uint32
 	natQ := make([]uint16, 0, 16)
 	anyRotated := false
-	for pass := 0; pass < 3; pass++ {
+	for pass := 0; pass < 1; pass++ {
 		if pass > 0 {
 			nBlocks = len(f.blocks)
 			if cap(f.raRPOIdx) < nBlocks {
