@@ -6737,6 +6737,7 @@ func tryCompileRailIR(
 			ir.runDCE()
 		}
 	}
+	ir.clusterCondSelects()
 	ir.splitLoopExitBackedgeVals()
 	ir.markPreRegAllocFusions()
 	if err := ir.runRegAlloc(csGP, csFP, excludeGP, clobbers, csABI, features.Has(shared.AMD64SSE41), features.Has(shared.AMD64BMI2)); err != nil {

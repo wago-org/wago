@@ -10879,6 +10879,112 @@ func (f *irFunc) fillBlockHoleRegisters(
 	}
 }
 
+// clusterCondSelects hoists pure irSelect nodes within the same basic block up
+// immediately after their compare condition when both value operands are
+// already available at the condition. This lets multiple selects sharing a
+// compare (e.g. argmin/argmax bestVal + bestIdx) and separated selects reuse
+// the condition's CPU flags directly, eliminating redundant setcc/test pairs
+// and shortening the serial critical path.
+func (f *irFunc) clusterCondSelects() {
+	nNodes := len(f.nodes)
+	if nNodes < 4 {
+		return
+	}
+	var posInBlk []int32
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		m := len(b.nodes)
+		if m < 3 {
+			continue
+		}
+		hasCandidate := false
+		for i := 2; i < m; i++ {
+			nd := &f.nodes[b.nodes[i]]
+			if !nd.dead && nd.op == irSelect && nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes {
+				cnd := &f.nodes[nd.arg2]
+				if !cnd.dead && cnd.block == bid && cnd.op.isCompare() {
+					hasCandidate = true
+					break
+				}
+			}
+		}
+		if !hasCandidate {
+			continue
+		}
+		if posInBlk == nil {
+			posInBlk = make([]int32, nNodes)
+		}
+		for i, nid := range b.nodes {
+			posInBlk[nid] = int32(i)
+		}
+		var moved []bool
+		var attach map[uint16][]uint16
+		for i := 0; i < m; i++ {
+			nid := b.nodes[i]
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op != irSelect || nd.arg2 == railIRNoVal || int(nd.arg2) >= nNodes {
+				continue
+			}
+			cid := nd.arg2
+			cnd := &f.nodes[cid]
+			if cnd.dead || cnd.block != bid || !cnd.op.isCompare() {
+				continue
+			}
+			cpos := posInBlk[cid]
+			if cpos >= int32(i) {
+				continue
+			}
+			readyAt := func(v uint16) bool {
+				if v == railIRNoVal || int(v) >= nNodes {
+					return true
+				}
+				vn := &f.nodes[v]
+				if vn.op.isConst() || vn.op == irPhi || vn.op == irParam || vn.block != bid {
+					return true
+				}
+				return posInBlk[v] < cpos
+			}
+			if !readyAt(nd.arg0) || !readyAt(nd.arg1) {
+				continue
+			}
+			alreadyAdj := true
+			for k := int(cpos) + 1; k < i; k++ {
+				kn := &f.nodes[b.nodes[k]]
+				if kn.dead || kn.op.isConst() {
+					continue
+				}
+				if !(kn.op == irSelect && kn.arg2 == cid) {
+					alreadyAdj = false
+					break
+				}
+			}
+			if alreadyAdj {
+				continue
+			}
+			if moved == nil {
+				moved = make([]bool, m)
+				attach = make(map[uint16][]uint16, 4)
+			}
+			moved[i] = true
+			attach[cid] = append(attach[cid], nid)
+		}
+		if len(attach) == 0 {
+			continue
+		}
+		newNodes := make([]uint16, 0, m)
+		for i, nid := range b.nodes {
+			if moved[i] {
+				continue
+			}
+			newNodes = append(newNodes, nid)
+			if sels := attach[nid]; len(sels) > 0 {
+				newNodes = append(newNodes, sels...)
+			}
+		}
+		b.nodes = newNodes
+	}
+}
+
 // splitLoopExitBackedgeVals inserts LCSSA irCopy nodes in the unique dedicated
 // exit block of single-block call-free loops for any loop-carried backedge
 // value that also escapes beyond the exit block (e.g. across subsequent loops
