@@ -9504,6 +9504,9 @@ func tryCompileRailIR(
 		if ir.reassociateLoopAdds() {
 			ir.runDCE()
 		}
+		if ir.combineAdjacentByteLoads() {
+			ir.runDCE()
+		}
 		if v6GCMode {
 			ir.elimGCV6BoundsChecks()
 			ir.promoteLoopStructFields()

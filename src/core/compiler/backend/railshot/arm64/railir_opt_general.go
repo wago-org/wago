@@ -2465,6 +2465,198 @@ func (f *irFunc) foldRangeCheckBranches() bool {
 	return changed
 }
 
+// combineAdjacentByteLoads fuses same-block pairs of adjacent i32.load8_u loads
+// combined via `(load8_u(p) << 8) | load8_u(p+1)` (big-endian) or
+// `(load8_u(p+1) << 8) | load8_u(p)` (little-endian) into a single i32.load16_u
+// (with byte-swap for big-endian).
+func (f *irFunc) combineAdjacentByteLoads() bool {
+	if len(f.nodes) > railIRMaxNodes-64 {
+		return false
+	}
+	nNodes := len(f.nodes)
+	hasByteLoad := false
+	for i := 0; i < nNodes; i++ {
+		nd := &f.nodes[i]
+		if !nd.dead && nd.op == irLoad && nd.typ == mtI32 && nd.sub == irMemI8U {
+			hasByteLoad = true
+			break
+		}
+	}
+	if !hasByteLoad {
+		return false
+	}
+	useCnt := make([]uint16, nNodes)
+	incUse := func(v uint16) {
+		if v != railIRNoVal && int(v) < nNodes && useCnt[v] < 0xFFFF {
+			useCnt[v]++
+		}
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		incUse(b.termCond)
+		for _, pnid := range b.phis {
+			pnd := &f.nodes[pnid]
+			if pnd.dead || pnd.op != irPhi {
+				continue
+			}
+			pd := &f.phis[pnd.arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				incUse(f.phiInputs[pd.inStart+uint32(k)].val)
+			}
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			args, nA, extra := f.nodeArgs(nd)
+			for i := 0; i < nA; i++ {
+				incUse(args[i])
+			}
+			for _, v := range extra {
+				incUse(v)
+			}
+		}
+	}
+	loadEpoch := make([]int32, nNodes)
+	changed := false
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if len(b.nodes) < 4 {
+			continue
+		}
+		var epoch int32 = 1
+		var newNodes []uint16
+		for i, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				if newNodes != nil {
+					newNodes = append(newNodes, nid)
+				}
+				continue
+			}
+			if nd.op == irLoad {
+				if nd.typ == mtI32 && nd.sub == irMemI8U && nd.arg0 != railIRNoVal {
+					loadEpoch[nid] = epoch
+				}
+				if newNodes != nil {
+					newNodes = append(newNodes, nid)
+				}
+				continue
+			}
+			if !nd.op.isPure() {
+				epoch++
+				if newNodes != nil {
+					newNodes = append(newNodes, nid)
+				}
+				continue
+			}
+			if (nd.op == irI32Or || nd.op == irI32Add) && nd.typ == mtI32 &&
+				nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && len(f.nodes) < railIRMaxNodes-16 {
+				var shlID, otherID uint16
+				if int(nd.arg0) < nNodes && f.nodes[nd.arg0].op == irI32Shl && f.nodes[nd.arg0].block == bid {
+					shlID, otherID = nd.arg0, nd.arg1
+				} else if int(nd.arg1) < nNodes && f.nodes[nd.arg1].op == irI32Shl && f.nodes[nd.arg1].block == bid {
+					shlID, otherID = nd.arg1, nd.arg0
+				}
+				if shlID != 0 && int(otherID) < nNodes {
+					shlNd := &f.nodes[shlID]
+					if shlNd.arg0 != railIRNoVal && int(shlNd.arg0) < nNodes &&
+						shlNd.arg1 != railIRNoVal && f.nodes[shlNd.arg1].op == irConstI32 &&
+						(uint32(f.nodes[shlNd.arg1].imm64)&31) == 8 {
+						ldHiShift := shlNd.arg0
+						ldLoByte := otherID
+						if loadEpoch[ldHiShift] == epoch && loadEpoch[ldLoByte] == epoch {
+							nHi := &f.nodes[ldHiShift]
+							nLo := &f.nodes[ldLoByte]
+							if nHi.arg0 == nLo.arg0 {
+								if nHi.imm32 == nLo.imm32+1 && nLo.imm32 < 0xFFFFFFFF {
+									nd.op = irLoad
+									nd.sub = irMemI16U
+									nd.arg0 = nLo.arg0
+									nd.arg1 = railIRNoVal
+									nd.arg2 = railIRNoVal
+									nd.imm32 = nLo.imm32
+									if useCnt[shlID] == 1 && useCnt[ldHiShift] == 1 {
+										f.nodes[shlID].dead = true
+										f.nodes[ldHiShift].dead = true
+									}
+									if useCnt[ldLoByte] == 1 {
+										f.nodes[ldLoByte].dead = true
+									}
+									if newNodes != nil {
+										newNodes = append(newNodes, nid)
+									}
+									changed = true
+									continue
+								} else if nLo.imm32 == nHi.imm32+1 && nHi.imm32 < 0xFFFFFFFF {
+									wID := uint16(len(f.nodes))
+									f.nodes = append(f.nodes, irNode{
+										op: irLoad, typ: mtI32, sub: irMemI16U,
+										arg0: nHi.arg0, arg1: railIRNoVal, arg2: railIRNoVal,
+										imm32: nHi.imm32, block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+									})
+									cFF := uint16(len(f.nodes))
+									f.nodes = append(f.nodes, irNode{
+										op: irConstI32, typ: mtI32, imm64: 0xFF, block: bid,
+										physReg: regNone, homeSlot: railIRNoSlot, remat: true,
+									})
+									c8 := uint16(len(f.nodes))
+									f.nodes = append(f.nodes, irNode{
+										op: irConstI32, typ: mtI32, imm64: 8, block: bid,
+										physReg: regNone, homeSlot: railIRNoSlot, remat: true,
+									})
+									loID := uint16(len(f.nodes))
+									f.nodes = append(f.nodes, irNode{
+										op: irI32And, typ: mtI32, arg0: wID, arg1: cFF, arg2: railIRNoVal,
+										block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+									})
+									hiID := uint16(len(f.nodes))
+									f.nodes = append(f.nodes, irNode{
+										op: irI32Shl, typ: mtI32, arg0: loID, arg1: c8, arg2: railIRNoVal,
+										block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+									})
+									shrID := uint16(len(f.nodes))
+									f.nodes = append(f.nodes, irNode{
+										op: irI32ShrU, typ: mtI32, arg0: wID, arg1: c8, arg2: railIRNoVal,
+										block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+									})
+									nd = &f.nodes[nid]
+									nd.op = irI32Or
+									nd.arg0 = hiID
+									nd.arg1 = shrID
+									nd.arg2 = railIRNoVal
+									if useCnt[shlID] == 1 && useCnt[ldHiShift] == 1 {
+										f.nodes[shlID].dead = true
+										f.nodes[ldHiShift].dead = true
+									}
+									if useCnt[ldLoByte] == 1 {
+										f.nodes[ldLoByte].dead = true
+									}
+									if newNodes == nil {
+										newNodes = make([]uint16, 0, len(b.nodes)+8)
+										newNodes = append(newNodes, b.nodes[:i]...)
+									}
+									newNodes = append(newNodes, wID, cFF, c8, loID, hiID, shrID, nid)
+									changed = true
+									continue
+								}
+							}
+						}
+					}
+				}
+			}
+			if newNodes != nil {
+				newNodes = append(newNodes, nid)
+			}
+		}
+		if newNodes != nil {
+			b.nodes = newNodes
+		}
+	}
+	return changed
+}
+
 // peepholeKnownNonNeg propagates fixed-point [0, ub] value ranges (including
 // branch-refined non-negativity) to strength-reduce non-negative signed
 // div/rem/shr/ext, fold 0/1 boolean selects, and fold provable compares.

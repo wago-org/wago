@@ -5614,6 +5614,9 @@ func tryCompileRailIR(
 		if ir.foldSafeAddOffsets(guardMode, memBelow4GiB) {
 			ir.runDCE()
 		}
+		if ir.combineAdjacentByteLoads() {
+			ir.runDCE()
+		}
 		ir.sinkColdExitPureNodes()
 		if ir.unrollCountedLoops() {
 			ir.computeRPO()
