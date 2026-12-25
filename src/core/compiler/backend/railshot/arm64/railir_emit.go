@@ -243,7 +243,7 @@ func irOpPreservesFlags(op irOp, guardMode bool) bool {
 	switch op {
 	case irSelect, irCopy, irNop, irHostBase, irHostConstBase,
 		irConstI32, irConstI64, irConstF32, irConstF64,
-		irI32Add, irI32Sub, irI32Mul, irI32Umulh,
+		irI32Add, irI32Sub, irI32Mul, irI32Umulh, irI32Smulh,
 		irI32And, irI32Or, irI32Xor, irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
 		irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 		irI64Add, irI64Sub, irI64Mul,
@@ -3046,6 +3046,8 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.commitGP(nd, d)
 	case irConstLUT32:
 		e.clobberX16()
+		e.clobberGP(X17)
+		e.clobberFlags()
 		r0 := e.loadGP(nd.arg0, X1)
 		d := e.destGP(nd, X1)
 		lut := e.ir.constLUTs[nd.imm32]
@@ -3373,6 +3375,30 @@ func (e *irEmitter) emitNode(nid uint16) {
 		d := e.destGP(nd, X1)
 		a.Umull(d, r0, r1)
 		a.LsrImm(d, d, 32+nd.sub, false)
+		e.commitGP(nd, d)
+
+	case irI32Smulh:
+		r0 := e.loadGP(nd.arg0, X1)
+		r1 := e.loadGP(nd.arg1, X17)
+		d := e.destGP(nd, X1)
+		shift := nd.sub & 0x1F
+		addN := nd.sub&0x20 != 0
+		neg := nd.sub&0x40 != 0
+		e.clobberX16()
+		a.Smull(X16, r0, r1)
+		a.AsrImm(X16, X16, 32, false)
+		if addN {
+			a.Add32(X16, X16, r0)
+		}
+		if shift > 0 {
+			a.AsrImm(X16, X16, shift, true)
+		}
+		if neg {
+			a.AddShiftedReg(X16, X16, X16, a64.RegShiftLSR, 31, true)
+			a.Sub32(d, a64.XZR, X16)
+		} else {
+			a.AddShiftedReg(d, X16, X16, a64.RegShiftLSR, 31, true)
+		}
 		e.commitGP(nd, d)
 
 	case irI64Umulh:
@@ -9867,6 +9893,7 @@ func tryCompileRailIR(
 		ir.unrollSmallInnerLoops(4)
 		ir.foldKnownBoundOffsets()
 		ir.dupTinyLoopLatches()
+		ir.lowerRepeatedLoopConstDivS()
 		ir.dedupConstants()
 		ir.runLocalCSE()
 		ir.runDCE()

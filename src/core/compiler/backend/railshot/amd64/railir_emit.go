@@ -2393,6 +2393,39 @@ func (e *irEmitter) emitNode(nid uint16) {
 		}
 		e.commitGP(nd, d)
 
+	case irI32Smulh:
+		r0 := e.loadGP(nd.arg0, RAX)
+		r1 := e.loadGP(nd.arg1, RDX)
+		d := e.destGP(nd, RAX)
+		shift := nd.sub & 0x1F
+		addN := nd.sub&0x20 != 0
+		neg := nd.sub&0x40 != 0
+		e.raxVal = railIRNoVal
+		e.rdxVal = railIRNoVal
+		a.Movsxd(RAX, r0)
+		a.Movsxd(RDX, r1)
+		a.IMul(RAX, RDX, true)
+		a.ShiftImm(7, RAX, 32, true)
+		if addN {
+			if r0 == RAX {
+				r0 = e.loadGP(nd.arg0, RDX)
+			}
+			a.AluRR(0x01, RAX, r0, false)
+		}
+		if shift > 0 {
+			a.ShiftImm(7, RAX, shift, false)
+		}
+		a.MovRegReg32(RDX, RAX)
+		a.ShiftImm(5, RDX, 31, false)
+		a.AluRR(0x01, RAX, RDX, false)
+		if neg {
+			a.Neg(RAX, false)
+		}
+		if d != RAX {
+			a.MovRegReg32(d, RAX)
+		}
+		e.commitGP(nd, d)
+
 	case irI32Umulh, irI64Umulh:
 		w := nd.op == irI64Umulh
 		if !w && nd.arg1 != railIRNoVal {
@@ -6491,6 +6524,7 @@ func tryCompileRailIR(
 		}
 		ir.foldKnownBoundOffsets()
 		// ir.dupTinyLoopLatches()
+		ir.lowerRepeatedLoopConstDivS()
 		if ir.dedupConstants() {
 			ir.runDCE()
 		}

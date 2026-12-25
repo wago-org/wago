@@ -10329,6 +10329,247 @@ func (f *irFunc) lowerLoopConstDivRem() bool {
 	return changed
 }
 
+// lowerRepeatedLoopConstDivS lowers in-loop signed i32 div/rem by a non-power-of-2
+// constant divisor that appears >= 2 times in the same single-preheader loop into
+// explicit irI32Smulh with preheader-hoisted magic (and divisor) constants. Runs
+// after peepholeKnownNonNeg and unrolling so it never blocks DivS->DivU or SIMD.
+func (f *irFunc) lowerRepeatedLoopConstDivS() bool {
+	if !f.hasAnyLoop || len(f.rpo) == 0 || len(f.nodes) >= railIRMaxNodes-64 {
+		return false
+	}
+	preOf := make([]uint16, len(f.blocks))
+	for i := range preOf {
+		preOf[i] = railIRNoBlock
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if !b.isLoopHdr {
+			continue
+		}
+		pre := railIRNoBlock
+		ok := true
+		for _, pid := range b.preds {
+			if f.blocks[pid].loopDepth < b.loopDepth {
+				if pre != railIRNoBlock && pre != pid {
+					ok = false
+					break
+				}
+				pre = pid
+			}
+		}
+		if ok && pre != railIRNoBlock && pre != bid {
+			preOf[bid] = pre
+		}
+	}
+	blkPre := make([]uint16, len(f.blocks))
+	for i := range blkPre {
+		blkPre[i] = railIRNoBlock
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.loopDepth == 0 {
+			continue
+		}
+		if b.isLoopHdr {
+			blkPre[bid] = preOf[bid]
+			continue
+		}
+		for _, pid := range b.preds {
+			if f.blocks[pid].loopDepth == b.loopDepth && blkPre[pid] != railIRNoBlock {
+				blkPre[bid] = blkPre[pid]
+				break
+			}
+		}
+	}
+	type preDivKey struct {
+		pre uint16
+		sc  int32
+	}
+	var counts map[preDivKey]int
+	for _, bid := range f.rpo {
+		pre := blkPre[bid]
+		if pre == railIRNoBlock {
+			continue
+		}
+		for _, nid := range f.blocks[bid].nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || (nd.op != irI32DivS && nd.op != irI32RemS) || nd.arg1 == railIRNoVal {
+				continue
+			}
+			cn := &f.nodes[nd.arg1]
+			if cn.op != irConstI32 {
+				continue
+			}
+			sc := int32(cn.imm64)
+			if sc == -2147483648 || (sc >= -2 && sc <= 2) {
+				continue
+			}
+			ad := uint32(sc)
+			if sc < 0 {
+				ad = uint32(-sc)
+			}
+			if ad&(ad-1) == 0 {
+				continue
+			}
+			if counts == nil {
+				counts = make(map[preDivKey]int, 4)
+			}
+			counts[preDivKey{pre: pre, sc: sc}]++
+		}
+	}
+	if len(counts) == 0 {
+		return false
+	}
+	hasHot := false
+	for _, c := range counts {
+		if c >= 2 {
+			hasHot = true
+			break
+		}
+	}
+	if !hasHot {
+		return false
+	}
+	preConsts := make(map[uint16][]uint16, 4)
+	magConst := make(map[preDivKey]uint16, len(counts))
+	divConst := make(map[preDivKey]uint16, len(counts))
+	getMag := func(pre uint16, sc int32) (uint16, uint8) {
+		neg := sc < 0
+		ad := uint64(sc)
+		if neg {
+			ad = uint64(-int64(sc))
+		}
+		magic, shift, addN := railcore.MagicS(ad, 32)
+		sub := uint8(shift & 0x1F)
+		if addN {
+			sub |= 0x20
+		}
+		if neg {
+			sub |= 0x40
+		}
+		k := preDivKey{pre: pre, sc: sc}
+		if cid, ok := magConst[k]; ok {
+			return cid, sub
+		}
+		cid := uint16(len(f.nodes))
+		f.nodes = append(f.nodes, irNode{
+			op: irConstI32, typ: mtI32, imm64: uint64(uint32(magic)), block: pre,
+			physReg: regNone, homeSlot: railIRNoSlot, remat: false,
+		})
+		preConsts[pre] = append(preConsts[pre], cid)
+		magConst[k] = cid
+		return cid, sub
+	}
+	getDiv := func(pre uint16, sc int32) uint16 {
+		k := preDivKey{pre: pre, sc: sc}
+		if cid, ok := divConst[k]; ok {
+			return cid
+		}
+		cid := uint16(len(f.nodes))
+		f.nodes = append(f.nodes, irNode{
+			op: irConstI32, typ: mtI32, imm64: uint64(uint32(sc)), block: pre,
+			physReg: regNone, homeSlot: railIRNoSlot, remat: false,
+		})
+		preConsts[pre] = append(preConsts[pre], cid)
+		divConst[k] = cid
+		return cid
+	}
+	type qKey struct {
+		x uint16
+		d int32
+	}
+	changed := false
+	for _, bid := range f.rpo {
+		pre := blkPre[bid]
+		if pre == railIRNoBlock || len(f.blocks[bid].nodes) == 0 {
+			continue
+		}
+		b := &f.blocks[bid]
+		hasBlk := false
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if !nd.dead && (nd.op == irI32DivS || nd.op == irI32RemS) && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+				if counts[preDivKey{pre: pre, sc: int32(f.nodes[nd.arg1].imm64)}] >= 2 {
+					hasBlk = true
+					break
+				}
+			}
+		}
+		if !hasBlk {
+			continue
+		}
+		var qCache map[qKey]uint16
+		newNodes := make([]uint16, 0, len(b.nodes)+8)
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || len(f.nodes) >= railIRMaxNodes-16 || (nd.op != irI32DivS && nd.op != irI32RemS) || nd.arg1 == railIRNoVal || f.nodes[nd.arg1].op != irConstI32 {
+				newNodes = append(newNodes, nid)
+				continue
+			}
+			sc := int32(f.nodes[nd.arg1].imm64)
+			if counts[preDivKey{pre: pre, sc: sc}] < 2 {
+				newNodes = append(newNodes, nid)
+				continue
+			}
+			x := nd.arg0
+			isRem := nd.op == irI32RemS
+			cMag, sub := getMag(pre, sc)
+			if qCache == nil {
+				qCache = make(map[qKey]uint16, 4)
+			}
+			key := qKey{x: x, d: sc}
+			qID, haveQ := qCache[key]
+			if !haveQ {
+				if !isRem {
+					nd = &f.nodes[nid]
+					nd.op = irI32Smulh
+					nd.sub = sub
+					nd.arg0 = x
+					nd.arg1 = cMag
+					qCache[key] = nid
+					newNodes = append(newNodes, nid)
+					changed = true
+					continue
+				}
+				qID = uint16(len(f.nodes))
+				f.nodes = append(f.nodes, irNode{
+					op: irI32Smulh, typ: mtI32, sub: sub, arg0: x, arg1: cMag, block: bid,
+					physReg: regNone, homeSlot: railIRNoSlot,
+				})
+				newNodes = append(newNodes, qID)
+				qCache[key] = qID
+			}
+			if !isRem {
+				nd = &f.nodes[nid]
+				nd.op = irCopy
+				nd.arg0 = qID
+				nd.arg1 = railIRNoVal
+				newNodes = append(newNodes, nid)
+				changed = true
+				continue
+			}
+			cDiv := getDiv(pre, sc)
+			mulID := uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op: irI32Mul, typ: mtI32, arg0: qID, arg1: cDiv, block: bid,
+				physReg: regNone, homeSlot: railIRNoSlot,
+			})
+			newNodes = append(newNodes, mulID)
+			nd = &f.nodes[nid]
+			nd.op = irI32Sub
+			nd.arg0 = x
+			nd.arg1 = mulID
+			newNodes = append(newNodes, nid)
+			changed = true
+		}
+		f.blocks[bid].nodes = newNodes
+	}
+	for pre, cids := range preConsts {
+		f.blocks[pre].nodes = append(f.blocks[pre].nodes, cids...)
+	}
+	return changed
+}
+
 // fillBlockHoleRegisters promotes block-local spilled values into physical
 // registers that are unoccupied across their [startPos, endPos] span.
 func (f *irFunc) fillBlockHoleRegisters(
