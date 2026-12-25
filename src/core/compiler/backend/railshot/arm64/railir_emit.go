@@ -1327,6 +1327,17 @@ func (e *irEmitter) computeUsesAndFusions() {
 				case irI32Sub:
 					if prevEmit == nd.arg1 && isConstShift(prevEmit, false) {
 						e.fused[prevEmit] = true
+					} else if prevEmit == nd.arg0 && prevPrevEmit == nd.arg1 &&
+						!e.fused[prevEmit] && !e.fused[prevPrevEmit] &&
+						e.useCount[prevEmit] == 1 && e.useCount[prevPrevEmit] == 2 &&
+						e.ir.nodes[prevEmit].op == irI32Xor && e.ir.nodes[prevPrevEmit].op == irI32ShrS &&
+						e.ir.nodes[prevPrevEmit].arg1 != railIRNoVal && e.ir.nodes[e.ir.nodes[prevPrevEmit].arg1].op == irConstI32 &&
+						(e.ir.nodes[e.ir.nodes[prevPrevEmit].arg1].imm64&31) == 31 &&
+						((e.ir.nodes[prevEmit].arg0 == e.ir.nodes[prevPrevEmit].arg0 && e.ir.nodes[prevEmit].arg1 == prevPrevEmit) ||
+							(e.ir.nodes[prevEmit].arg1 == e.ir.nodes[prevPrevEmit].arg0 && e.ir.nodes[prevEmit].arg0 == prevPrevEmit)) &&
+						e.ir.nodes[prevPrevEmit].arg0 != railIRNoVal && !e.fused[e.ir.nodes[prevPrevEmit].arg0] {
+						e.fused[prevEmit] = true
+						e.fused[prevPrevEmit] = true
 					} else if prevEmit == nd.arg1 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI32Mul {
 						pn := &e.ir.nodes[prevEmit]
 						nSpill := 0
@@ -1346,6 +1357,17 @@ func (e *irEmitter) computeUsesAndFusions() {
 				case irI64Sub:
 					if prevEmit == nd.arg1 && isConstShift(prevEmit, true) {
 						e.fused[prevEmit] = true
+					} else if prevEmit == nd.arg0 && prevPrevEmit == nd.arg1 &&
+						!e.fused[prevEmit] && !e.fused[prevPrevEmit] &&
+						e.useCount[prevEmit] == 1 && e.useCount[prevPrevEmit] == 2 &&
+						e.ir.nodes[prevEmit].op == irI64Xor && e.ir.nodes[prevPrevEmit].op == irI64ShrS &&
+						e.ir.nodes[prevPrevEmit].arg1 != railIRNoVal && e.ir.nodes[e.ir.nodes[prevPrevEmit].arg1].op == irConstI64 &&
+						(e.ir.nodes[e.ir.nodes[prevPrevEmit].arg1].imm64&63) == 63 &&
+						((e.ir.nodes[prevEmit].arg0 == e.ir.nodes[prevPrevEmit].arg0 && e.ir.nodes[prevEmit].arg1 == prevPrevEmit) ||
+							(e.ir.nodes[prevEmit].arg1 == e.ir.nodes[prevPrevEmit].arg0 && e.ir.nodes[prevEmit].arg0 == prevPrevEmit)) &&
+						e.ir.nodes[prevPrevEmit].arg0 != railIRNoVal && !e.fused[e.ir.nodes[prevPrevEmit].arg0] {
+						e.fused[prevEmit] = true
+						e.fused[prevPrevEmit] = true
 					} else if prevEmit == nd.arg1 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI64Mul &&
 						!e.fused[e.ir.nodes[prevEmit].arg0] && !e.fused[e.ir.nodes[prevEmit].arg1] {
 						pn := &e.ir.nodes[prevEmit]
@@ -3107,6 +3129,15 @@ func (e *irEmitter) emitNode(nid uint16) {
 			return
 		}
 		if e.fused[nd.arg0] && e.fused[nd.arg1] {
+			if e.ir.nodes[nd.arg0].op == irI32Xor && e.ir.nodes[nd.arg1].op == irI32ShrS {
+				srcX := e.ir.nodes[nd.arg1].arg0
+				rX := e.loadGP(srcX, X1)
+				d := e.destGP(nd, X1)
+				e.emitCmpImmCached(rX, 0, false, false)
+				a.Csneg(d, rX, rX, a64.CondPL, false)
+				e.commitGP(nd, d)
+				return
+			}
 			cc0 := e.emitCompareToFlags(nd.arg0)
 			d := e.destGP(nd, X1)
 			switch cc0 {
@@ -3185,6 +3216,15 @@ func (e *irEmitter) emitNode(nid uint16) {
 				a.Subs64(d, r0, r1)
 			}
 			e.clobberFlags()
+			e.commitGP(nd, d)
+			return
+		}
+		if e.fused[nd.arg0] && e.fused[nd.arg1] && e.ir.nodes[nd.arg0].op == irI64Xor && e.ir.nodes[nd.arg1].op == irI64ShrS {
+			srcX := e.ir.nodes[nd.arg1].arg0
+			rX := e.loadGP(srcX, X1)
+			d := e.destGP(nd, X1)
+			e.emitCmpImmCached(rX, 0, true, false)
+			a.Csneg(d, rX, rX, a64.CondPL, true)
 			e.commitGP(nd, d)
 			return
 		}
