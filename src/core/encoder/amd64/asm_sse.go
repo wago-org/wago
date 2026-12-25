@@ -517,6 +517,15 @@ func (a *Asm) VMovdquLoadIdx(dst, base, index Reg, disp int32) {
 func (a *Asm) VMovdquStoreIdx(base, index, src Reg, disp int32) {
 	a.vex3MemIdx(vexMap0F, 0b10, 0x7F, src, 0, false, base, index, disp)
 }
+func (a *Asm) VMovqStoreIdx(base, index, src Reg, disp int32) {
+	a.vex3MemIdx(vexMap0F, 0b01, 0xD6, src, 0, false, base, index, disp)
+}
+func (a *Asm) VPackusdw(dst, s1, s2 Reg) {
+	a.vex3RRRMap(vexMap0F38, 0b01, 0x2B, dst, s1, s2)
+}
+func (a *Asm) VPackuswb(dst, s1, s2 Reg) {
+	a.vex3RRRMap(vexMap0F, 0b01, 0x67, dst, s1, s2)
+}
 func (a *Asm) VMovdqu(dst, src Reg) {
 	if regallocCheckEnabled {
 		a.regallocCopy(dst, src, true, 16)

@@ -107,6 +107,8 @@ type simdMapPlan struct {
 	preUnroll   int64       // 1, 2, or 4 (when source Wasm loop was pre-unrolled)
 	nStores     int
 	storeIDs    [4]uint16
+	storeMemSub [4]uint8
+	storeElemSz [4]int64
 	nTrapGuards int
 	trapGuards  [4]simdMapTrapGuard
 	dstIV     [4]int8
@@ -884,6 +886,9 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 	var elemTyp machineType
 	var elemSz int64
 	var wantMemSub uint8
+	var storeMemSub [4]uint8
+	var storeElemSz [4]int64
+	hasNarrowStore := false
 	if nStores == 0 {
 		elemTyp, elemSz, wantMemSub = mtI32, 4, irMemI32
 	}
@@ -896,18 +901,36 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		}
 		var et machineType
 		var es int64
+		var wSub uint8
 		switch stSub {
 		case irMemI32:
-			et, es = mtI32, 4
+			et, es, wSub = mtI32, 4, irMemI32
+			storeMemSub[si], storeElemSz[si] = irMemI32, 4
+		case irMemI8U:
+			if f.nodes[st.arg1].typ != mtI32 {
+				return plan, false
+			}
+			et, es, wSub = mtI32, 4, irMemI32
+			storeMemSub[si], storeElemSz[si] = irMemI8U, 1
+			hasNarrowStore = true
+		case irMemI16U:
+			if f.nodes[st.arg1].typ != mtI32 {
+				return plan, false
+			}
+			et, es, wSub = mtI32, 4, irMemI32
+			storeMemSub[si], storeElemSz[si] = irMemI16U, 2
+			hasNarrowStore = true
 		case irMemF32:
-			et, es = mtF32, 4
+			et, es, wSub = mtF32, 4, irMemF32
+			storeMemSub[si], storeElemSz[si] = irMemF32, 4
 		case irMemF64:
-			et, es = mtF64, 8
+			et, es, wSub = mtF64, 8, irMemF64
+			storeMemSub[si], storeElemSz[si] = irMemF64, 8
 		default:
 			return plan, false
 		}
 		if si == 0 {
-			elemTyp, elemSz, wantMemSub = et, es, stSub
+			elemTyp, elemSz, wantMemSub = et, es, wSub
 		} else if et != elemTyp {
 			return plan, false
 		}
@@ -1193,7 +1216,7 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 	allMatched := true
 	for si := 0; si < nStores; si++ {
 		st := &f.nodes[storeIDs[si]]
-		div, db, dac, dmo, okD := matchSIMDMapMemAddr(f, st, &ivs, nIVs, inLoop, elemSz, 1)
+		div, db, dac, dmo, okD := matchSIMDMapMemAddr(f, st, &ivs, nIVs, inLoop, storeElemSz[si], 1)
 		if !okD {
 			allMatched = false
 			break
@@ -1207,10 +1230,15 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		if !((nStores == 2 || nStores == 4) && nAccs == 0 && !isMultiBlock && (32/elemSz)%int64(nStores) == 0) {
 			return plan, false
 		}
+		for si := 1; si < nStores; si++ {
+			if storeMemSub[si] != storeMemSub[0] {
+				return plan, false
+			}
+		}
 		preUnroll = int64(nStores)
 		for si := 0; si < nStores; si++ {
 			st := &f.nodes[storeIDs[si]]
-			div, db, dac, dmo, okD := matchSIMDMapMemAddr(f, st, &ivs, nIVs, inLoop, elemSz, preUnroll)
+			div, db, dac, dmo, okD := matchSIMDMapMemAddr(f, st, &ivs, nIVs, inLoop, storeElemSz[si], preUnroll)
 			if !okD {
 				return plan, false
 			}
@@ -1303,7 +1331,7 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		st0Val := f.nodes[storeIDs[0]].arg1
 		for si := 1; si < nStores; si++ {
 			if dstIV[si] != dstIV[0] || dstBase[si] != dstBase[0] ||
-				int64(int32(dstAddC[si]))+int64(dstMemOff[si]) != off0+int64(si)*elemSz ||
+				int64(int32(dstAddC[si]))+int64(dstMemOff[si]) != off0+int64(si)*storeElemSz[0] ||
 				!laneDAGMatch(st0Val, f.nodes[storeIDs[si]].arg1, int64(si), 0) {
 				return plan, false
 			}
@@ -2055,6 +2083,9 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 	for ai := 0; ai < nAccs; ai++ {
 		dry[dryAccs[ai]].uses++
 	}
+	if hasNarrowStore && needScratch < 2 {
+		needScratch = 2
+	}
 	baseYMM := needScratch + nAccs
 	if needNegMask {
 		baseYMM++
@@ -2142,6 +2173,8 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		preUnroll: preUnroll,
 		nStores:     nStores,
 		storeIDs:    storeIDs,
+		storeMemSub: storeMemSub,
+		storeElemSz: storeElemSz,
 		nTrapGuards: nTrapGuards,
 		trapGuards:  trapGuards,
 		dstIV:       dstIV,
@@ -2261,8 +2294,17 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	}
 
 	var dstSrcIdx [4]int8
+	hasNarrowStore := false
 	for si := 0; si < plan.nStores; si++ {
-		di, okD := findOrAddSrc(plan.dstIV[si], plan.dstBase[si], plan.dstAddC[si], plan.dstMemOff[si], wantMemSub, plan.elemSz)
+		stSub := plan.storeMemSub[si]
+		stSz := plan.storeElemSz[si]
+		if stSz == 0 {
+			stSub, stSz = wantMemSub, plan.elemSz
+		}
+		if stSz < 4 {
+			hasNarrowStore = true
+		}
+		di, okD := findOrAddSrc(plan.dstIV[si], plan.dstBase[si], plan.dstAddC[si], plan.dstMemOff[si], stSub, stSz)
 		if !okD {
 			return -1
 		}
@@ -3304,6 +3346,9 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	}
 	pushV := func(r Reg) { pool = append(pool, r) }
 
+	if hasNarrowStore && needScratch < 2 {
+		needScratch = 2
+	}
 	var scratch0, scratch1 Reg = regNone, regNone
 	if needScratch >= 1 {
 		r, okV := popV()
@@ -4084,11 +4129,12 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			if srcs[s].ptrReg == srcs[di].ptrReg {
 				// Shared pointer register: signed distance = relDisp_s - relDisp_di.
 				signedDiff := int64(srcs[s].relDisp) - int64(srcs[di].relDisp)
+				vecBytes := int64(32) >> (elemShift - srcElemShift(srcs[di].elemSz))
 				if !bothStores {
-					if signedDiff >= 0 || signedDiff <= -32 {
+					if signedDiff >= 0 || signedDiff <= -vecBytes {
 						continue
 					}
-					// True intra-vector RAW dependence (-32 < signedDiff < 0): cannot vectorize.
+					// True intra-vector RAW dependence (-vecBytes < signedDiff < 0): cannot vectorize.
 					return -1
 				}
 				diff := signedDiff
@@ -4113,14 +4159,15 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			if dDisp != 0 {
 				a.AluRI(0, dr, dDisp, true)
 			}
-			if !bothStores && srcs[s].elemSz == plan.elemSz {
-				// Safe iff sr >= dr (WAR) OR dr - sr >= 32 (RAW distance >= 1 vector).
+			if !bothStores && srcs[s].elemSz == srcs[di].elemSz {
+				// Safe iff sr >= dr (WAR) OR dr - sr >= vecBytes (RAW distance >= 1 vector).
+				vecBytes := int32(32) >> (elemShift - srcElemShift(srcs[di].elemSz))
 				a.Cmp64(sr, dr)
 				okGE := a.JccPlaceholder(condAE)
 				a.Push(RAX)
 				a.MovReg64(RAX, dr)
 				a.AluRR(0x29, RAX, sr, true)
-				a.AluRI(7, RAX, 32, true)
+				a.AluRI(7, RAX, vecBytes, true)
 				a.Pop(RAX)
 				okDist := a.JccPlaceholder(condAE)
 				if sDisp != 0 {
@@ -4140,8 +4187,11 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				}
 				continue
 			}
-			a.Cmp64(sr, dr)
-			okEq := a.JccPlaceholder(condE)
+			okEq := -1
+			if srcs[s].elemSz == srcs[di].elemSz {
+				a.Cmp64(sr, dr)
+				okEq = a.JccPlaceholder(condE)
+			}
 			a.Push(RAX)
 			a.Add64(RAX, sr)
 			a.Cmp64(RAX, dr)
@@ -4160,7 +4210,9 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			}
 			addBail(a.JmpPlaceholder())
 			doneS := a.Len()
-			a.PatchRel32(okEq, doneS)
+			if okEq >= 0 {
+				a.PatchRel32(okEq, doneS)
+			}
 			a.PatchRel32(ok1, doneS)
 			a.PatchRel32(ok2, doneS)
 			if sDisp != 0 {
@@ -4802,7 +4854,24 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	}
 	for si := 0; si < plan.nStores; si++ {
 		ds := &srcs[dstSrcIdx[si]]
-		a.YMovdquStoreIdx(RBX, ds.ptrReg, getArg(rootIdx[si], cTmp0), ds.relDisp)
+		v := getArg(rootIdx[si], cTmp0)
+		switch ds.memSub {
+		case irMemI8U:
+			a.YPslldImm(scratch0, v, 24)
+			a.YPsrldImm(scratch0, scratch0, 24)
+			a.YExtractI128(scratch1, scratch0, 1)
+			a.VPackusdw(scratch0, scratch0, scratch1)
+			a.VPackuswb(scratch0, scratch0, scratch0)
+			a.VMovqStoreIdx(RBX, ds.ptrReg, scratch0, ds.relDisp)
+		case irMemI16U:
+			a.YPslldImm(scratch0, v, 16)
+			a.YPsrldImm(scratch0, scratch0, 16)
+			a.YExtractI128(scratch1, scratch0, 1)
+			a.VPackusdw(scratch0, scratch0, scratch1)
+			a.VMovdquStoreIdx(RBX, ds.ptrReg, scratch0, ds.relDisp)
+		default:
+			a.YMovdquStoreIdx(RBX, ds.ptrReg, v, ds.relDisp)
+		}
 	}
 	for ai := 0; ai < plan.nAccs; ai++ {
 		a.YPaddd(accYMM[ai], accYMM[ai], getArg(accDeltaIdx[ai], cTmp0))
