@@ -2077,6 +2077,55 @@ func (f *irFunc) runLocalCSE() bool {
 				clear(seen)
 				continue
 			}
+			// Rewrite `a - (a / b) * b` into `rem(a, b)` (with noDivZero|noOvf) when
+			// `a / b` is a non-constant division in the same block, so amd64 reuses
+			// the RDX remainder produced by IDIV/DIV instead of emitting IMUL + SUB.
+			if (nd.op == irI32Sub || nd.op == irI64Sub) && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+				aVal := resolve(nd.arg0)
+				mulID := resolve(nd.arg1)
+				mulNd := &f.nodes[mulID]
+				wantMul := irI32Mul
+				if nd.op == irI64Sub {
+					wantMul = irI64Mul
+				}
+				if !mulNd.dead && mulNd.op == wantMul && mulNd.arg0 != railIRNoVal && mulNd.arg1 != railIRNoVal {
+					m0, m1 := resolve(mulNd.arg0), resolve(mulNd.arg1)
+					tryDiv := func(qID, bID uint16) bool {
+						qNd := &f.nodes[qID]
+						if qNd.dead || qNd.block != bid || f.nodes[bID].op.isConst() {
+							return false
+						}
+						if resolve(qNd.arg0) != aVal || resolve(qNd.arg1) != bID {
+							return false
+						}
+						var remOp irOp
+						if nd.op == irI32Sub {
+							if qNd.op == irI32DivS {
+								remOp = irI32RemS
+							} else if qNd.op == irI32DivU {
+								remOp = irI32RemU
+							}
+						} else {
+							if qNd.op == irI64DivS {
+								remOp = irI64RemS
+							} else if qNd.op == irI64DivU {
+								remOp = irI64RemU
+							}
+						}
+						if remOp == 0 {
+							return false
+						}
+						nd.op = remOp
+						nd.arg0 = qNd.arg0
+						nd.arg1 = qNd.arg1
+						nd.sub = 3 // noDivZero | noOvf (guaranteed by dominating qNd)
+						return true
+					}
+					if !tryDiv(m0, m1) {
+						tryDiv(m1, m0)
+					}
+				}
+			}
 			if nd.op == irI32And && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
 				var x uint16 = railIRNoVal
 				var m uint32

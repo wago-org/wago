@@ -2843,7 +2843,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 	case irI32DivS, irI32DivU, irI32RemS, irI32RemU,
 		irI64DivS, irI64DivU, irI64RemS, irI64RemU:
-		e.emitDivRem(nd)
+		e.emitDivRem(nid, nd)
 
 	case irI32Bswap:
 		r0 := e.loadGP(nd.arg0, RAX)
@@ -4249,13 +4249,40 @@ func (e *irEmitter) emitTruncSat(nd *irNode) {
 	e.commitGP(nd, d)
 }
 
-func (e *irEmitter) emitDivRem(nd *irNode) {
-	e.raxVal = railIRNoVal
-	e.rdxVal = railIRNoVal
+func (e *irEmitter) emitDivRem(nid uint16, nd *irNode) {
 	a := e.f.a
 	w := nd.typ == mtI64
 	signed := nd.op == irI32DivS || nd.op == irI32RemS || nd.op == irI64DivS || nd.op == irI64RemS
 	wantRem := nd.op == irI32RemS || nd.op == irI32RemU || nd.op == irI64RemS || nd.op == irI64RemU
+
+	// Reuse remainder/quotient left in RDX/RAX by a preceding companion DIV/IDIV in the same block.
+	if wantRem && e.rdxVal == nid {
+		d := e.destGP(nd, RDX)
+		if d != RDX {
+			if w {
+				a.MovReg64(d, RDX)
+			} else {
+				a.MovRegReg32(d, RDX)
+			}
+		}
+		e.commitGP(nd, d)
+		return
+	}
+	if !wantRem && e.raxVal == nid {
+		d := e.destGP(nd, RAX)
+		if d != RAX {
+			if w {
+				a.MovReg64(d, RAX)
+			} else {
+				a.MovRegReg32(d, RAX)
+			}
+		}
+		e.commitGP(nd, d)
+		return
+	}
+
+	e.raxVal = railIRNoVal
+	e.rdxVal = railIRNoVal
 
 	// Strength-reduce constant division/remainder via 2-operand 64-bit IMUL (zero MUL, zero RCX!).
 	if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 && !w {
@@ -4660,6 +4687,64 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 		}
 	}
 	e.commitGP(nd, d)
+	// Cache the companion output (RDX remainder after Div, or RAX quotient after RemU)
+	// for a subsequent matching Rem/Div in the same block.
+	if !wantRem {
+		var compOp irOp
+		switch nd.op {
+		case irI32DivS:
+			compOp = irI32RemS
+		case irI32DivU:
+			compOp = irI32RemU
+		case irI64DivS:
+			compOp = irI64RemS
+		case irI64DivU:
+			compOp = irI64RemU
+		}
+		if compOp != 0 {
+			bn := e.ir.blocks[nd.block].nodes
+			seenSelf := false
+			for _, cid := range bn {
+				if cid == nid {
+					seenSelf = true
+					continue
+				}
+				if !seenSelf {
+					continue
+				}
+				cnd := &e.ir.nodes[cid]
+				if !cnd.dead && !e.fused[cid] && cnd.op == compOp && cnd.arg0 == nd.arg0 && cnd.arg1 == nd.arg1 {
+					e.rdxVal = cid
+					break
+				}
+			}
+		}
+	} else if !signed && d != RAX {
+		var compOp irOp
+		if nd.op == irI32RemU {
+			compOp = irI32DivU
+		} else if nd.op == irI64RemU {
+			compOp = irI64DivU
+		}
+		if compOp != 0 {
+			bn := e.ir.blocks[nd.block].nodes
+			seenSelf := false
+			for _, cid := range bn {
+				if cid == nid {
+					seenSelf = true
+					continue
+				}
+				if !seenSelf {
+					continue
+				}
+				cnd := &e.ir.nodes[cid]
+				if !cnd.dead && !e.fused[cid] && cnd.op == compOp && cnd.arg0 == nd.arg0 && cnd.arg1 == nd.arg1 {
+					e.raxVal = cid
+					break
+				}
+			}
+		}
+	}
 }
 
 // emitMemAddr prepares (base, idx, disp, hasIdx) for a linear-memory load/store,

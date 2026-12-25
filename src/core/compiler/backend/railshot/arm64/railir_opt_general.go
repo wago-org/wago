@@ -2034,6 +2034,14 @@ func (f *irFunc) runLocalCSE() bool {
 			continue
 		}
 		clear(seen)
+		type divRec struct {
+			op irOp
+			a0 uint16
+			a1 uint16
+			id uint16
+		}
+		var blockDivs []divRec
+		var insertBefore [][2]uint16 // (beforeNid, newMulNid)
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
 			if nd.dead {
@@ -2042,6 +2050,46 @@ func (f *irFunc) runLocalCSE() bool {
 			if nd.op == irCall || nd.op == irCallIndirect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irMemGrow {
 				clear(seen)
 				continue
+			}
+			// Share non-constant div/rem in the same block: rewrite `rem(a, b)` after
+			// `q = div(a, b)` into `a - q * b` (fuses to a single MSUB on arm64,
+			// eliminating the redundant SDIV/UDIV).
+			switch nd.op {
+			case irI32DivS, irI32DivU, irI64DivS, irI64DivU:
+				if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() {
+					blockDivs = append(blockDivs, divRec{op: nd.op, a0: resolve(nd.arg0), a1: resolve(nd.arg1), id: nid})
+				}
+			case irI32RemS, irI32RemU, irI64RemS, irI64RemU:
+				if len(blockDivs) > 0 && len(f.nodes)+2 < railIRMaxNodes && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && !f.nodes[nd.arg1].op.isConst() {
+					var wantDiv, mulOp, subOp irOp
+					switch nd.op {
+					case irI32RemS:
+						wantDiv, mulOp, subOp = irI32DivS, irI32Mul, irI32Sub
+					case irI32RemU:
+						wantDiv, mulOp, subOp = irI32DivU, irI32Mul, irI32Sub
+					case irI64RemS:
+						wantDiv, mulOp, subOp = irI64DivS, irI64Mul, irI64Sub
+					case irI64RemU:
+						wantDiv, mulOp, subOp = irI64DivU, irI64Mul, irI64Sub
+					}
+					ra0, ra1 := resolve(nd.arg0), resolve(nd.arg1)
+					for _, dr := range blockDivs {
+						if dr.op == wantDiv && dr.a0 == ra0 && dr.a1 == ra1 {
+							mulID := uint16(len(f.nodes))
+							f.nodes = append(f.nodes, irNode{
+								op: mulOp, typ: nd.typ, arg0: dr.id, arg1: ra1, arg2: railIRNoVal,
+								block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+							})
+							nd = &f.nodes[nid]
+							nd.op = subOp
+							nd.arg0 = ra0
+							nd.arg1 = mulID
+							nd.sub = 0
+							insertBefore = append(insertBefore, [2]uint16{nid, mulID})
+							break
+						}
+					}
+				}
 			}
 			// Eliminate redundant bitmask `and(x, (1<<k)-1)` when x (or all inputs of phi x)
 			// already fits within the mask (e.g. ldrb loop phi followed by `and #0xff`).
@@ -2082,6 +2130,18 @@ func (f *irFunc) runLocalCSE() bool {
 			} else {
 				seen[k] = nid
 			}
+		}
+		if len(insertBefore) > 0 {
+			newNodes := make([]uint16, 0, len(b.nodes)+len(insertBefore))
+			insIdx := 0
+			for _, nid := range b.nodes {
+				if insIdx < len(insertBefore) && insertBefore[insIdx][0] == nid {
+					newNodes = append(newNodes, insertBefore[insIdx][1])
+					insIdx++
+				}
+				newNodes = append(newNodes, nid)
+			}
+			b.nodes = newNodes
 		}
 	}
 	if len(remap) == 0 {
