@@ -12232,6 +12232,34 @@ func (f *irFunc) foldSignedOverflowChecks() bool {
 			cID = f.nodes[cID].arg0
 			inverted = true
 		}
+		// Unwrap redundant xor/or/ne with 0 (e.g. Swift overflow check ((a+b)<a)^(b<0)
+		// after b<0 folded to 0) so the underlying compare fuses into b.cond or adds+b.vs.
+		if cn0 := &f.nodes[cID]; !cn0.dead && (cn0.op == irI32Xor || cn0.op == irI32Or || cn0.op == irI32Ne) &&
+			cn0.arg0 != railIRNoVal && cn0.arg1 != railIRNoVal {
+			var inner uint16 = railIRNoVal
+			if isZeroConst(cn0.arg0, false) {
+				inner = cn0.arg1
+			} else if isZeroConst(cn0.arg1, false) {
+				inner = cn0.arg0
+			}
+			if inner != railIRNoVal && int(inner) < n && !f.nodes[inner].dead {
+				if useCount[cID] > 0 {
+					useCount[cID]--
+				}
+				useCount[inner]++
+				if !inverted {
+					b.termCond = inner
+					origCond = inner
+				} else {
+					b.termCond = inner
+					b.succ0, b.succ1 = b.succ1, b.succ0
+					origCond = inner
+					inverted = false
+				}
+				cID = inner
+				changed = true
+			}
+		}
 		cnd := &f.nodes[cID]
 		if cnd.dead {
 			continue
@@ -12297,6 +12325,8 @@ func (f *irFunc) foldSignedOverflowChecks() bool {
 							if (lt && c > 0) || (!lt && c < 0) {
 								return resV, true
 							}
+						} else if !is64 && lt && f.irKnownLZ32(other) >= 1 {
+							return resV, true
 						} else if is64 && on.op == irConstI64 {
 							c := int64(on.imm64)
 							if (lt && c > 0) || (!lt && c < 0) {
@@ -12320,6 +12350,8 @@ func (f *irFunc) foldSignedOverflowChecks() bool {
 							if (!lt && c > 0) || (lt && c < 0) {
 								return resV, true
 							}
+						} else if !is64 && !lt && f.irKnownLZ32(other) >= 1 {
+							return resV, true
 						} else if is64 && on.op == irConstI64 {
 							c := int64(on.imm64)
 							if (!lt && c > 0) || (lt && c < 0) {
