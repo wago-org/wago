@@ -4162,19 +4162,86 @@ func (f *irFunc) foldDivRemPairs() bool {
 		}
 	}
 
+	rewriteRem := func(bid uint16, nid uint16, qID uint16, key pairKey, is64 bool, out []uint16) []uint16 {
+		nd := &f.nodes[nid]
+		x := nd.arg0
+		cArg := nd.arg1
+		var prodID uint16
+		// Positive power-of-2 divisor: use shift instead of IMUL.
+		isPosPow2 := false
+		var sh uint64
+		if key.isConst && !is64 {
+			if key.group == 1 || int32(key.c) > 0 {
+				uc := uint32(key.c)
+				if uc&(uc-1) == 0 {
+					isPosPow2 = true
+					sh = uint64(bits.TrailingZeros32(uc))
+				}
+			}
+		} else if key.isConst {
+			if key.group == 3 || int64(key.c) > 0 {
+				if key.c&(key.c-1) == 0 {
+					isPosPow2 = true
+					sh = uint64(bits.TrailingZeros64(key.c))
+				}
+			}
+		}
+		if isPosPow2 {
+			shConst := uint16(len(f.nodes))
+			cop, typ, shOp := irConstI32, mtI32, irI32Shl
+			if is64 {
+				cop, typ, shOp = irConstI64, mtI64, irI64Shl
+			}
+			f.nodes = append(f.nodes, irNode{
+				op: cop, typ: typ, imm64: sh, block: bid,
+				physReg: regNone, homeSlot: railIRNoSlot, remat: true,
+			})
+			prodID = uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op: shOp, typ: typ, arg0: qID, arg1: shConst, block: bid,
+				physReg: regNone, homeSlot: railIRNoSlot,
+			})
+			out = append(out, shConst, prodID)
+		} else {
+			typ, mulOp := mtI32, irI32Mul
+			if is64 {
+				typ, mulOp = mtI64, irI64Mul
+			}
+			prodID = uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op: mulOp, typ: typ, arg0: qID, arg1: cArg, block: bid,
+				physReg: regNone, homeSlot: railIRNoSlot,
+			})
+			out = append(out, prodID)
+		}
+		nd = &f.nodes[nid]
+		if is64 {
+			nd.op = irI64Sub
+		} else {
+			nd.op = irI32Sub
+		}
+		nd.arg0 = x
+		nd.arg1 = prodID
+		return append(out, nid)
+	}
+
 	changed := false
+	hasAnyDiv := false
+	hasAnyUnfoldedRem := false
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
-		if len(b.nodes) < 2 {
+		if len(b.nodes) == 0 {
 			continue
 		}
 		divRemCount := 0
 		for _, nid := range b.nodes {
-			if _, _, _, ok := classify(&f.nodes[nid]); ok {
-				divRemCount++
-				if divRemCount >= 2 {
-					break
+			if _, isRem, _, ok := classify(&f.nodes[nid]); ok {
+				if isRem {
+					hasAnyUnfoldedRem = true
+				} else {
+					hasAnyDiv = true
 				}
+				divRemCount++
 			}
 		}
 		if divRemCount < 2 {
@@ -4244,70 +4311,119 @@ func (f *irFunc) foldDivRemPairs() bool {
 				newNodes = make([]uint16, 0, len(b.nodes)+8)
 				newNodes = append(newNodes, b.nodes[:i]...)
 			}
-			x := nd.arg0
-			cArg := nd.arg1
-			var prodID uint16
-			// Positive power-of-2 divisor: use shift instead of IMUL.
-			isPosPow2 := false
-			var sh uint64
-			if key.isConst && !is64 {
-				if key.group == 1 || int32(key.c) > 0 {
-					uc := uint32(key.c)
-					if uc&(uc-1) == 0 {
-						isPosPow2 = true
-						sh = uint64(bits.TrailingZeros32(uc))
-					}
-				}
-			} else if key.isConst {
-				if key.group == 3 || int64(key.c) > 0 {
-					if key.c&(key.c-1) == 0 {
-						isPosPow2 = true
-						sh = uint64(bits.TrailingZeros64(key.c))
-					}
-				}
-			}
-			if isPosPow2 {
-				shConst := uint16(len(f.nodes))
-				cop, typ, shOp := irConstI32, mtI32, irI32Shl
-				if is64 {
-					cop, typ, shOp = irConstI64, mtI64, irI64Shl
-				}
-				f.nodes = append(f.nodes, irNode{
-					op: cop, typ: typ, imm64: sh, block: bid,
-					physReg: regNone, homeSlot: railIRNoSlot, remat: true,
-				})
-				prodID = uint16(len(f.nodes))
-				f.nodes = append(f.nodes, irNode{
-					op: shOp, typ: typ, arg0: qID, arg1: shConst, block: bid,
-					physReg: regNone, homeSlot: railIRNoSlot,
-				})
-				newNodes = append(newNodes, shConst, prodID)
-			} else {
-				typ, mulOp := mtI32, irI32Mul
-				if is64 {
-					typ, mulOp = mtI64, irI64Mul
-				}
-				prodID = uint16(len(f.nodes))
-				f.nodes = append(f.nodes, irNode{
-					op: mulOp, typ: typ, arg0: qID, arg1: cArg, block: bid,
-					physReg: regNone, homeSlot: railIRNoSlot,
-				})
-				newNodes = append(newNodes, prodID)
-			}
-			nd = &f.nodes[nid]
-			if is64 {
-				nd.op = irI64Sub
-			} else {
-				nd.op = irI32Sub
-			}
-			nd.arg0 = x
-			nd.arg1 = prodID
-			newNodes = append(newNodes, nid)
+			newNodes = rewriteRem(bid, nid, qID, key, is64, newNodes)
 			changed = true
 		}
 		if newNodes != nil {
 			b.nodes = newNodes
 		}
+	}
+
+	// Cross-block dominated div+rem folding: if q = div(x, y) dominates rem(x, y),
+	// rewrite rem(x, y) -> sub(x, mul(q, y)).
+	if hasAnyDiv && hasAnyUnfoldedRem && len(f.rpo) > 1 && len(f.nodes) < railIRMaxNodes-16 {
+		nBlks := len(f.blocks)
+		rpoIdx := make([]int, nBlks)
+		for i := range rpoIdx {
+			rpoIdx[i] = -1
+		}
+		for ri, bid := range f.rpo {
+			rpoIdx[bid] = ri
+		}
+		idom := make([]int, nBlks)
+		for i := range idom {
+			idom[i] = -1
+		}
+		idom[f.rpo[0]] = 0
+		intersect := func(b1, b2 int) int {
+			for b1 != b2 {
+				for b1 > b2 {
+					b1 = idom[f.rpo[b1]]
+				}
+				for b2 > b1 {
+					b2 = idom[f.rpo[b2]]
+				}
+			}
+			return b1
+		}
+		domChanged := true
+		for domChanged {
+			domChanged = false
+			for ri := 1; ri < len(f.rpo); ri++ {
+				bid := f.rpo[ri]
+				newIdom := -1
+				for _, p := range f.blocks[bid].preds {
+					pri := rpoIdx[p]
+					if pri < 0 || idom[p] < 0 {
+						continue
+					}
+					if newIdom < 0 {
+						newIdom = pri
+					} else {
+						newIdom = intersect(pri, newIdom)
+					}
+				}
+				if newIdom >= 0 && idom[bid] != newIdom {
+					idom[bid] = newIdom
+					domChanged = true
+				}
+			}
+		}
+		domChildren := make([][]uint16, nBlks)
+		for ri := 1; ri < len(f.rpo); ri++ {
+			bid := f.rpo[ri]
+			if idom[bid] >= 0 {
+				parent := f.rpo[idom[bid]]
+				domChildren[parent] = append(domChildren[parent], bid)
+			}
+		}
+		domDiv := make(map[pairKey]uint16, 8)
+		var dfs func(bid uint16)
+		dfs = func(bid uint16) {
+			b := &f.blocks[bid]
+			var added []pairKey
+			var newNodes []uint16
+			for i, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				key, isRem, is64, ok := classify(nd)
+				if !ok {
+					if newNodes != nil {
+						newNodes = append(newNodes, nid)
+					}
+					continue
+				}
+				if !isRem {
+					if _, exists := domDiv[key]; !exists {
+						domDiv[key] = nid
+						added = append(added, key)
+					}
+					if newNodes != nil {
+						newNodes = append(newNodes, nid)
+					}
+					continue
+				}
+				if qID, haveQ := domDiv[key]; haveQ && len(f.nodes) < railIRMaxNodes-16 {
+					if newNodes == nil {
+						newNodes = make([]uint16, 0, len(b.nodes)+8)
+						newNodes = append(newNodes, b.nodes[:i]...)
+					}
+					newNodes = rewriteRem(bid, nid, qID, key, is64, newNodes)
+					changed = true
+				} else if newNodes != nil {
+					newNodes = append(newNodes, nid)
+				}
+			}
+			if newNodes != nil {
+				b.nodes = newNodes
+			}
+			for _, child := range domChildren[bid] {
+				dfs(child)
+			}
+			for _, k := range added {
+				delete(domDiv, k)
+			}
+		}
+		dfs(f.rpo[0])
 	}
 	return changed
 }

@@ -4869,46 +4869,64 @@ func (f *irFunc) foldUnrolledConstants() bool {
 				} else if has0 && uint32(c0) == 1 {
 					setCopy(a1)
 				} else if (has0 || has1) && len(f.nodes) < railIRMaxNodes-4 {
-					// Distribute (x + C1) * C2 -> (x * C2) + (C1 * C2) (exact mod 2^32)
 					x, k2, k2ID := a0, uint32(c1), a1
 					if has0 {
 						x, k2, k2ID = a1, uint32(c0), a0
 					}
-					xn := &f.nodes[x]
-					if !xn.dead && xn.op == irI32Add && xn.arg0 != railIRNoVal && xn.arg1 != railIRNoVal {
-						var base uint16 = railIRNoVal
-						var k1 uint32
-						if f.nodes[xn.arg1].op == irConstI32 && !f.nodes[xn.arg0].op.isConst() {
-							base, k1 = xn.arg0, uint32(f.nodes[xn.arg1].imm64)
-						} else if f.nodes[xn.arg0].op == irConstI32 && !f.nodes[xn.arg1].op.isConst() {
-							base, k1 = xn.arg1, uint32(f.nodes[xn.arg0].imm64)
-						}
-						if base != railIRNoVal {
-							mulID := uint16(len(f.nodes))
-							f.nodes = append(f.nodes, irNode{
-								op: irI32Mul, typ: mtI32,
-								arg0: base, arg1: k2ID, arg2: railIRNoVal,
-								block: bid, physReg: regNone, homeSlot: railIRNoSlot,
-							})
-							b.nodes = append(b.nodes, 0)
-							copy(b.nodes[ni+1:], b.nodes[ni:])
-							b.nodes[ni] = mulID
-							ni++
-							cID := uint16(len(f.nodes))
-							f.nodes = append(f.nodes, irNode{
-								op: irConstI32, typ: mtI32, imm64: uint64(k1 * k2),
-								arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
-								block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
-							})
-							b.nodes = append(b.nodes, 0)
-							copy(b.nodes[ni+1:], b.nodes[ni:])
-							b.nodes[ni] = cID
-							ni++
-							nd = &f.nodes[nid]
-							nd.op = irI32Add
-							nd.arg0 = mulID
-							nd.arg1 = cID
-							changed = true
+					if k2 > 1 && (k2&(k2-1)) == 0 {
+						cID := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irConstI32, typ: mtI32, imm64: uint64(bits.TrailingZeros32(k2)),
+							arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+							block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						b.nodes = append(b.nodes, 0)
+						copy(b.nodes[ni+1:], b.nodes[ni:])
+						b.nodes[ni] = cID
+						ni++
+						nd = &f.nodes[nid]
+						nd.op = irI32Shl
+						nd.arg0 = x
+						nd.arg1 = cID
+						changed = true
+					} else {
+						// Distribute (x + C1) * C2 -> (x * C2) + (C1 * C2) (exact mod 2^32)
+						xn := &f.nodes[x]
+						if !xn.dead && xn.op == irI32Add && xn.arg0 != railIRNoVal && xn.arg1 != railIRNoVal {
+							var base uint16 = railIRNoVal
+							var k1 uint32
+							if f.nodes[xn.arg1].op == irConstI32 && !f.nodes[xn.arg0].op.isConst() {
+								base, k1 = xn.arg0, uint32(f.nodes[xn.arg1].imm64)
+							} else if f.nodes[xn.arg0].op == irConstI32 && !f.nodes[xn.arg1].op.isConst() {
+								base, k1 = xn.arg1, uint32(f.nodes[xn.arg0].imm64)
+							}
+							if base != railIRNoVal {
+								mulID := uint16(len(f.nodes))
+								f.nodes = append(f.nodes, irNode{
+									op: irI32Mul, typ: mtI32,
+									arg0: base, arg1: k2ID, arg2: railIRNoVal,
+									block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+								})
+								b.nodes = append(b.nodes, 0)
+								copy(b.nodes[ni+1:], b.nodes[ni:])
+								b.nodes[ni] = mulID
+								ni++
+								cID := uint16(len(f.nodes))
+								f.nodes = append(f.nodes, irNode{
+									op: irConstI32, typ: mtI32, imm64: uint64(k1 * k2),
+									arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+									block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+								})
+								b.nodes = append(b.nodes, 0)
+								copy(b.nodes[ni+1:], b.nodes[ni:])
+								b.nodes[ni] = cID
+								ni++
+								nd = &f.nodes[nid]
+								nd.op = irI32Add
+								nd.arg0 = mulID
+								nd.arg1 = cID
+								changed = true
+							}
 						}
 					}
 				}
@@ -4918,10 +4936,29 @@ func (f *irFunc) foldUnrolledConstants() bool {
 				} else if has1 && (uint32(c1)&31) == 0 {
 					setCopy(a0)
 				} else if has1 && !has0 && len(f.nodes) < railIRMaxNodes-4 {
-					// Distribute (x + C1) << S -> (x << S) + (C1 << S)
 					sh := uint32(c1) & 31
 					xn := &f.nodes[a0]
-					if !xn.dead && xn.op == irI32Add && xn.arg0 != railIRNoVal && xn.arg1 != railIRNoVal {
+					if !xn.dead && xn.op == irI32Shl && xn.arg0 != railIRNoVal && xn.arg1 != railIRNoVal && f.nodes[xn.arg1].op == irConstI32 {
+						sh1 := uint32(f.nodes[xn.arg1].imm64) & 31
+						if sh1+sh >= 32 {
+							setConst32(0)
+						} else {
+							cID := uint16(len(f.nodes))
+							f.nodes = append(f.nodes, irNode{
+								op: irConstI32, typ: mtI32, imm64: uint64(sh1 + sh),
+								arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+								block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+							})
+							b.nodes = append(b.nodes, 0)
+							copy(b.nodes[ni+1:], b.nodes[ni:])
+							b.nodes[ni] = cID
+							ni++
+							nd = &f.nodes[nid]
+							nd.arg0 = xn.arg0
+							nd.arg1 = cID
+							changed = true
+						}
+					} else if !xn.dead && xn.op == irI32Add && xn.arg0 != railIRNoVal && xn.arg1 != railIRNoVal {
 						var base uint16 = railIRNoVal
 						var k1 uint32
 						if f.nodes[xn.arg1].op == irConstI32 && !f.nodes[xn.arg0].op.isConst() {
