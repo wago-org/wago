@@ -806,13 +806,17 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 		return -1
 	}
 
-	if scaleShift == 0 {
+	if scaleShift == 0 && absStep == 1 {
 		a.AluRI(7, RAX, 16, false) // cmp eax, 16
 		addBail(a.JccPlaceholder(condB))
 		a.AluRI(7, RAX, 64, false) // cmp eax, 64
 		jSkipMask := a.JccPlaceholder(condB)
 		a.AluRI(4, RAX, -64, false) // and eax, ~63 (only when >= 64)
 		a.PatchRel32(jSkipMask, a.Len())
+	} else if scaleShift == 0 {
+		a.AluRI(7, RAX, 64, false) // cmp eax, 64
+		addBail(a.JccPlaceholder(condB))
+		a.AluRI(4, RAX, -64, false) // and eax, ~63
 	} else {
 		elemsPer64 := int32(64) >> scaleShift
 		ovfMask := ^uint32(0) << (32 - scaleShift)
@@ -962,7 +966,7 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 
 	// Step 6: 64B/iter AVX2 (or SSE2) fill loop, plus 16..63B overlapping XMM fast path.
 	jSmallFill := -1
-	if scaleShift == 0 {
+	if scaleShift == 0 && absStep == 1 {
 		a.AluRI(7, RAX, 64, false)
 		jSmallFill = a.JccPlaceholder(condB)
 	}

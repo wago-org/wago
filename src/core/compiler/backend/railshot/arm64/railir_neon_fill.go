@@ -802,7 +802,7 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 		return fail()
 	}
 
-	if scaleShift == 0 {
+	if scaleShift == 0 && absStep == 1 {
 		a.CmpImm32(X1, 16)
 		addBail(a.Bcond(a64.CondCC))
 		a.CmpImm32(X1, 64)
@@ -811,6 +811,12 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 			return fail()
 		}
 		a.PatchBranch19(jSkipMask, a.Len())
+	} else if scaleShift == 0 {
+		a.CmpImm32(X1, 64)
+		addBail(a.Bcond(a64.CondCC))
+		if !a.AndImm32(X1, X1, ^uint32(63)) {
+			return fail()
+		}
 	} else {
 		elemsPer64 := uint32(64) >> scaleShift
 		ovfMask := ^uint32(0) << (32 - scaleShift)
@@ -962,7 +968,7 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 	// For 1-phi countdown, fill top-down so an OOB access traps on the highest 64B chunk first,
 	// matching scalar order. For 2-phi countdown (ptr += ptrStep, cnt -= 1), stores walk forward!
 	jSmallFill := -1
-	if scaleShift == 0 {
+	if scaleShift == 0 && absStep == 1 {
 		a.CmpImm32(X1, 64)
 		jSmallFill = a.Bcond(a64.CondCC)
 	}

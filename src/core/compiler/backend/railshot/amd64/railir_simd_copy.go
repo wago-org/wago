@@ -902,7 +902,7 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	jFwdSmall16 := -1
 	if scaleShift == 0 {
 		a.AluRI(7, RAX, chunk, false)
-		if useAVX2 {
+		if useAVX2 && absStep == 1 {
 			jFwdSmall16 = a.JccPlaceholder(condB)
 		} else {
 			addBail(a.JccPlaceholder(condB))
