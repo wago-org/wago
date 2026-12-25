@@ -3888,11 +3888,30 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 			if ad&(ad-1) == 0 {
 				sh := byte(bits.TrailingZeros64(ad))
 				a.MovRegReg32(RAX, r0)
-				a.ShiftImm(7, RAX, 31, false)
-				if sh < 32 {
-					a.ShiftImm(5, RAX, 32-sh, false)
+				if sh == 1 {
+					a.ShiftImm(5, RAX, 31, false)
+				} else {
+					a.ShiftImm(7, RAX, 31, false)
+					if sh < 32 {
+						a.ShiftImm(5, RAX, 32-sh, false)
+					}
 				}
 				a.AluRR(0x01, RAX, r0, false)
+				if wantRem {
+					a.AluRI(4, RAX, -int32(ad), false) // RAX = (r0 + bias) & -ad == trunc(r0/ad)*ad
+					d := e.destGP(nd, RAX)
+					if d == RAX {
+						a.Neg(RAX, false)
+						a.AluRR(0x01, RAX, r0, false)
+					} else {
+						if d != r0 {
+							a.MovRegReg32(d, r0)
+						}
+						a.AluRR(0x29, d, RAX, false)
+					}
+					e.commitGP(nd, d)
+					return
+				}
 				a.ShiftImm(7, RAX, sh, false)
 			} else {
 				magic, shift, addN := railcore.MagicS(ad, 32)
