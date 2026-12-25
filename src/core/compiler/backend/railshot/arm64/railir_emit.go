@@ -1321,6 +1321,11 @@ func (e *irEmitter) computeUsesAndFusions() {
 							}
 						}
 					}
+				case irI64Eq, irI64Ne, irI64LtS, irI64LeS, irI64GtS, irI64GeS, irI64LtU, irI64LeU, irI64GtU, irI64GeU:
+					if prevEmit == nd.arg1 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI64ExtendI32S &&
+						e.ir.nodes[prevEmit].arg0 != railIRNoVal {
+						e.fused[prevEmit] = true
+					}
 				case irI64Add, irI64And, irI64Or, irI64Xor:
 					if (prevEmit == nd.arg1 || prevEmit == nd.arg0) && isConstShift(prevEmit, true) {
 						e.fused[prevEmit] = true
@@ -1425,8 +1430,11 @@ func (e *irEmitter) computeUsesAndFusions() {
 				isIntCmpOp(e.ir.nodes[cnd.arg0].op) && isIntCmpOp(e.ir.nodes[cnd.arg1].op) {
 				e.fused[b.termCond] = true
 			} else if (cnd.op.isCompare() || cnd.op == irI32And || irIsV128CondOp(cnd)) && cnd.block == bid && e.useCount[b.termCond] == 1 {
+				arg1FusedSXTW := cnd.op >= irI64Eq && cnd.op <= irI64GeU &&
+					cnd.arg1 != railIRNoVal && int(cnd.arg1) < n && e.fused[cnd.arg1] &&
+					e.ir.nodes[cnd.arg1].op == irI64ExtendI32S
 				hasFusedOp := (cnd.arg0 != railIRNoVal && int(cnd.arg0) < n && e.fused[cnd.arg0]) ||
-					(cnd.arg1 != railIRNoVal && int(cnd.arg1) < n && e.fused[cnd.arg1])
+					(cnd.arg1 != railIRNoVal && int(cnd.arg1) < n && e.fused[cnd.arg1] && !arg1FusedSXTW)
 				if !hasFusedOp {
 					if prevEmit == b.termCond {
 						e.fused[b.termCond] = true
@@ -1531,6 +1539,14 @@ func (e *irEmitter) computeUsesAndFusions() {
 						}
 					}
 				}
+			}
+		}
+		if b.term == irTermBranch && !b.termOvf && b.termCond != railIRNoVal && e.fused[b.termCond] {
+			cnd := &e.ir.nodes[b.termCond]
+			if cnd.op >= irI64Eq && cnd.op <= irI64GeU && cnd.arg1 != railIRNoVal && int(cnd.arg1) < n &&
+				!e.fused[cnd.arg1] && e.useCount[cnd.arg1] == 1 && prevEmit == cnd.arg1 &&
+				e.ir.nodes[cnd.arg1].op == irI64ExtendI32S && e.ir.nodes[cnd.arg1].arg0 != railIRNoVal {
+				e.fused[cnd.arg1] = true
 			}
 		}
 		// Flag-only compare elision: if a non-fused compare in this block is used
@@ -2191,6 +2207,13 @@ func (e *irEmitter) emitCondCompareToFlags(v uint16, gateCC a64.Cond, wantTrueIf
 			return cc
 		}
 	}
+	if !w32 && int(nd.arg1) < len(e.fused) && e.fused[nd.arg1] && bNd.op == irI64ExtendI32S {
+		rSrc := e.loadGP2(bNd.arg0, r0)
+		e.clobberGP(X17)
+		e.f.a.Sxtw(X17, rSrc)
+		e.f.a.CcmpReg(r0, X17, nzcv, gateCC, false)
+		return cc
+	}
 	r1 := e.loadGP2(nd.arg1, r0)
 	e.f.a.CcmpReg(r0, r1, nzcv, gateCC, w32)
 	return cc
@@ -2818,6 +2841,18 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 		r0 := e.loadGP(nd.arg0, X1)
 		bNd := &e.ir.nodes[nd.arg1]
 		cc := irIntCond(nd.op)
+		if int(nd.arg1) < len(e.fused) && e.fused[nd.arg1] && bNd.op == irI64ExtendI32S {
+			src := bNd.arg0
+			var r1 Reg
+			if sn := &e.ir.nodes[src]; sn.op == irI32WrapI64 && sn.arg0 == nd.arg0 {
+				r1 = r0
+			} else {
+				r1 = e.loadGP2(src, r0)
+			}
+			e.clobberFlags()
+			e.f.a.CmpExtSXTW(r0, r1)
+			return cc
+		}
 		if bNd.op == irConstI64 {
 			imm := int64(bNd.imm64)
 			if imm >= 0 && imm <= 4095 {

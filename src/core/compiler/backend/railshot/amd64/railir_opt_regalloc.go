@@ -5340,7 +5340,7 @@ func (f *irFunc) foldSignedOverflowChecks() bool {
 			cID = f.nodes[cID].arg0
 		}
 		switch f.nodes[cID].op {
-		case irI32Xor, irI32Ne, irI32LtS, irI32GtS, irI64LtS, irI64GtS:
+		case irI32Xor, irI32Ne, irI32Eq, irI32LtS, irI32GtS, irI64LtS, irI64GtS:
 			hasCand = true
 		}
 		if hasCand {
@@ -5513,6 +5513,75 @@ func (f *irFunc) foldSignedOverflowChecks() bool {
 		cnd := &f.nodes[cID]
 		if cnd.dead {
 			continue
+		}
+		// Fold Swift/Rust/Zig i32 signed-range overflow checks:
+		//   i32.ne(i32.wrap(i64.shr_u/s(x, 32)), i32.shr_s(i32.wrap(x), 31))
+		// into i64.ne(x, i64.extend_i32_s(i32.wrap(x))).
+		if (cnd.op == irI32Ne || cnd.op == irI32Eq) && useCount[cID] == 1 &&
+			cnd.arg0 != railIRNoVal && cnd.arg1 != railIRNoVal {
+			matchHi32 := func(v uint16) (uint16, bool) {
+				v = unwrapCopy(v)
+				if v == railIRNoVal || int(v) >= n || f.nodes[v].dead {
+					return railIRNoVal, false
+				}
+				if f.nodes[v].op == irI32WrapI64 {
+					v = unwrapCopy(f.nodes[v].arg0)
+					if v == railIRNoVal || int(v) >= n || f.nodes[v].dead {
+						return railIRNoVal, false
+					}
+				}
+				sn := &f.nodes[v]
+				if (sn.op == irI64ShrU || sn.op == irI64ShrS) && sn.arg0 != railIRNoVal && sn.arg1 != railIRNoVal &&
+					f.nodes[sn.arg1].op == irConstI64 && (f.nodes[sn.arg1].imm64&63) == 32 {
+					return unwrapCopy(sn.arg0), true
+				}
+				return railIRNoVal, false
+			}
+			matchSign31 := func(v uint16) (uint16, uint16, uint16, bool) {
+				v = unwrapCopy(v)
+				if v == railIRNoVal || int(v) >= n || f.nodes[v].dead || f.nodes[v].op != irI32ShrS || useCount[v] != 1 {
+					return railIRNoVal, railIRNoVal, railIRNoVal, false
+				}
+				sn := &f.nodes[v]
+				if sn.arg0 == railIRNoVal || sn.arg1 == railIRNoVal ||
+					f.nodes[sn.arg1].op != irConstI32 || (f.nodes[sn.arg1].imm64&31) != 31 {
+					return railIRNoVal, railIRNoVal, railIRNoVal, false
+				}
+				lo := unwrapCopy(sn.arg0)
+				if lo == railIRNoVal || int(lo) >= n || f.nodes[lo].dead || f.nodes[lo].op != irI32WrapI64 || f.nodes[lo].arg0 == railIRNoVal {
+					return railIRNoVal, railIRNoVal, railIRNoVal, false
+				}
+				return v, lo, unwrapCopy(f.nodes[lo].arg0), true
+			}
+			var xID, sgnID, loID uint16
+			okPair := false
+			if hx, okH := matchHi32(cnd.arg0); okH {
+				if sid, lid, sx, okS := matchSign31(cnd.arg1); okS && hx == sx {
+					xID, sgnID, loID, okPair = hx, sid, lid, true
+				}
+			}
+			if !okPair {
+				if hx, okH := matchHi32(cnd.arg1); okH {
+					if sid, lid, sx, okS := matchSign31(cnd.arg0); okS && hx == sx {
+						xID, sgnID, loID, okPair = hx, sid, lid, true
+					}
+				}
+			}
+			if okPair {
+				f.nodes[sgnID].op = irI64ExtendI32S
+				f.nodes[sgnID].typ = mtI64
+				f.nodes[sgnID].arg0 = loID
+				f.nodes[sgnID].arg1 = railIRNoVal
+				if cnd.op == irI32Ne {
+					cnd.op = irI64Ne
+				} else {
+					cnd.op = irI64Eq
+				}
+				cnd.arg0 = xID
+				cnd.arg1 = sgnID
+				changed = true
+				continue
+			}
 		}
 		// In a branch truthiness test, (x | (y != 0)) != 0 <=> (x | y) != 0
 		// for all i32 x, y. When cID is single-use, unwrap any (y != 0) operand

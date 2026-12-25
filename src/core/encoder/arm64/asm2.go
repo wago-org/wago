@@ -101,6 +101,12 @@ func (a *Asm) AddExtUXTW(rd, rn, rm Reg) {
 	}
 }
 
+// CmpExtSXTW is CMP Xn, Wm, SXTW (SUBS XZR, Xn, Wm, SXTW) — compares 64-bit Xn
+// against sign-extended 32-bit Wm. option=SXTW(110), imm3=0.
+func (a *Asm) CmpExtSXTW(rn, rm Reg) {
+	a.word(0xEB20C01F | r(rm)<<16 | r(rn)<<5)
+}
+
 // AddExtSigned adds a sign-extended byte, halfword or word.
 func (a *Asm) AddExtSigned(rd, rn, rm Reg, bits uint8, wide bool) {
 	var option uint32
