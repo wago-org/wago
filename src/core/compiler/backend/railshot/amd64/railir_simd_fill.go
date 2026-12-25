@@ -336,8 +336,8 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		}
 	}
 
-	// Scan body: collect 1..16 stores, 0 loads, no other side effects.
-	var storeIDs [16]uint16
+	// Scan body: collect 1..32 stores, 0 loads, no other side effects.
+	var storeIDs [32]uint16
 	nStores := 0
 	for _, nid := range body.nodes {
 		nd := &f.nodes[nid]
@@ -536,7 +536,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		return plan, false
 	}
 	st0 := &f.nodes[storeIDs[0]]
-	if (st0.sub&irMemFlagMask) != 0 || st0.arg1 == railIRNoVal {
+	if st0.arg1 == railIRNoVal {
 		return plan, false
 	}
 	elemSz := int64(irMemSizeBytes(st0.sub &^ irMemFlagMask))
@@ -559,10 +559,11 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	}
 	var baseNode uint16 = railIRNoVal
 	var minConst uint32
-	var offs [16]uint32
+	var offs [32]uint32
 	for i := 0; i < nStores; i++ {
 		st := &f.nodes[storeIDs[i]]
-		if (st.sub&irMemFlagMask) != 0 || int64(irMemSizeBytes(st.sub&^irMemFlagMask)) != elemSz {
+		stFlags := st.sub & irMemFlagMask
+		if int64(irMemSizeBytes(st.sub&^irMemFlagMask)) != elemSz {
 			return plan, false
 		}
 		vn := &f.nodes[st.arg1]
@@ -571,7 +572,15 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 				return plan, false
 			}
 		}
-		bn, bc, okA := f.matchSIMDConstFillAddr(st.arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, st.imm32)
+		var bn uint16 = railIRNoVal
+		var bc uint32
+		var okA bool
+		if stFlags == 0 {
+			bn, bc, okA = f.matchSIMDConstFillAddr(st.arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, st.imm32)
+		} else if stFlags == irMemConstBaseFlag && st.arg2 != railIRNoVal && int(st.arg2) < len(f.nodes) && f.nodes[st.arg2].op == irHostConstBase {
+			hbOff := f.nodes[st.arg2].imm32
+			bn, bc, okA = f.matchSIMDConstFillAddr(st.arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, hbOff)
+		}
 		if !okA {
 			return plan, false
 		}
@@ -589,7 +598,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		offs[i] = bc
 	}
 	// Verify the nStores offsets cover [minConst, minConst + nStores*elemSz) contiguously.
-	seen := uint32(0)
+	seen := uint64(0)
 	for i := 0; i < nStores; i++ {
 		d := offs[i] - minConst
 		if d%uint32(elemSz) != 0 {
@@ -599,9 +608,9 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		if slot >= uint32(nStores) {
 			return plan, false
 		}
-		seen |= 1 << slot
+		seen |= uint64(1) << slot
 	}
-	if seen != (uint32(1)<<uint32(nStores))-1 {
+	if seen != (uint64(1)<<uint(nStores))-1 {
 		return plan, false
 	}
 	plan = simdConstFillPlan{

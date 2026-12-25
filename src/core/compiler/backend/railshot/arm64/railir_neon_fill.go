@@ -266,7 +266,7 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 				st = -int64(int32(f.nodes[nextNd.arg1].imm64))
 			}
 		}
-		if st != 1 && st != 2 && st != 4 && st != 8 && st != -1 {
+		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 && st != 32 && st != -1 {
 			return plan, false
 		}
 		stepPhis[nStepPhis] = stepPhiInfo{phiID: pnid, nextID: bv, step: st}
@@ -320,8 +320,8 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 		}
 	}
 
-	// Scan body: collect 1..16 stores, 0 loads, no other side effects.
-	var storeIDs [16]uint16
+	// Scan body: collect 1..32 stores, 0 loads, no other side effects.
+	var storeIDs [32]uint16
 	nStores := 0
 	for _, nid := range body.nodes {
 		nd := &f.nodes[nid]
@@ -491,7 +491,7 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 		}
 	} else {
 		// Multi-store contiguous fill loop (e.g. 2x/4x/8x/16x store(ptr + off, val); ptr += 8/16/32).
-		if isCountDn || twoBlock || stFlags != 0 {
+		if isCountDn || twoBlock {
 			return plan, false
 		}
 		if ptrPhiID != railIRNoVal {
@@ -509,10 +509,11 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 			return plan, false
 		}
 		var minConst uint32
-		var offs [16]uint32
+		var offs [32]uint32
 		for i := 0; i < nStores; i++ {
 			si := &f.nodes[storeIDs[i]]
-			if (si.sub&irMemFlagMask) != 0 || int64(irMemSizeBytes(si.sub&^irMemFlagMask)) != elemSz {
+			siFlags := si.sub & irMemFlagMask
+			if int64(irMemSizeBytes(si.sub&^irMemFlagMask)) != elemSz {
 				return plan, false
 			}
 			if si.arg1 != st.arg1 {
@@ -521,7 +522,15 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 					return plan, false
 				}
 			}
-			bn, bc, okA := f.matchConstFillAddr(si.arg0, targetID, hdrID, bodyID, elemSz, elemSz, si.imm32)
+			var bn uint16 = railIRNoVal
+			var bc uint32
+			var okA bool
+			if siFlags == 0 {
+				bn, bc, okA = f.matchConstFillAddr(si.arg0, targetID, hdrID, bodyID, elemSz, elemSz, si.imm32)
+			} else if siFlags == irMemConstBaseFlag && si.arg2 != railIRNoVal && int(si.arg2) < len(f.nodes) && f.nodes[si.arg2].op == irHostConstBase {
+				hbOff := f.nodes[si.arg2].imm32
+				bn, bc, okA = f.matchConstFillAddr(si.arg0, targetID, hdrID, bodyID, elemSz, elemSz, hbOff)
+			}
 			if !okA {
 				return plan, false
 			}
@@ -538,7 +547,7 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 			}
 			offs[i] = bc
 		}
-		seen := uint32(0)
+		seen := uint64(0)
 		for i := 0; i < nStores; i++ {
 			d := offs[i] - minConst
 			if d%uint32(elemSz) != 0 {
@@ -548,9 +557,9 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 			if slot >= uint32(nStores) {
 				return plan, false
 			}
-			seen |= 1 << slot
+			seen |= uint64(1) << slot
 		}
-		if seen != (uint32(1)<<uint32(nStores))-1 {
+		if seen != (uint64(1)<<uint(nStores))-1 {
 			return plan, false
 		}
 		baseConst = minConst
