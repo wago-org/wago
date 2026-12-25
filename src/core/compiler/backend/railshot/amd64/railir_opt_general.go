@@ -2891,9 +2891,10 @@ func (f *irFunc) foldDivRemPairs() bool {
 		return false
 	}
 	type pairKey struct {
-		group uint8 // 0=i32S, 1=i32U, 2=i64S, 3=i64U
-		x     uint16
-		c     uint64
+		group   uint8 // 0=i32S, 1=i32U, 2=i64S, 3=i64U
+		isConst bool
+		x       uint16
+		c       uint64
 	}
 	classify := func(nd *irNode) (key pairKey, isRem bool, is64 bool, ok bool) {
 		if nd.dead || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal {
@@ -2903,42 +2904,42 @@ func (f *irFunc) foldDivRemPairs() bool {
 		case irI32DivS, irI32RemS:
 			cNd := &f.nodes[nd.arg1]
 			if cNd.op != irConstI32 {
-				return pairKey{}, false, false, false
+				return pairKey{0, false, nd.arg0, uint64(nd.arg1)}, nd.op == irI32RemS, false, true
 			}
 			sc := int32(cNd.imm64)
 			if sc == 0 || sc == 1 || sc == -1 || sc == -0x80000000 {
 				return pairKey{}, false, false, false
 			}
-			return pairKey{0, nd.arg0, uint64(uint32(sc))}, nd.op == irI32RemS, false, true
+			return pairKey{0, true, nd.arg0, uint64(uint32(sc))}, nd.op == irI32RemS, false, true
 		case irI32DivU, irI32RemU:
 			cNd := &f.nodes[nd.arg1]
 			if cNd.op != irConstI32 {
-				return pairKey{}, false, false, false
+				return pairKey{1, false, nd.arg0, uint64(nd.arg1)}, nd.op == irI32RemU, false, true
 			}
 			uc := uint32(cNd.imm64)
 			if uc < 2 {
 				return pairKey{}, false, false, false
 			}
-			return pairKey{1, nd.arg0, uint64(uc)}, nd.op == irI32RemU, false, true
+			return pairKey{1, true, nd.arg0, uint64(uc)}, nd.op == irI32RemU, false, true
 		case irI64DivS, irI64RemS:
 			cNd := &f.nodes[nd.arg1]
 			if cNd.op != irConstI64 {
-				return pairKey{}, false, false, false
+				return pairKey{2, false, nd.arg0, uint64(nd.arg1)}, nd.op == irI64RemS, true, true
 			}
 			sc := int64(cNd.imm64)
 			if sc == 0 || sc == 1 || sc == -1 || sc == -0x8000000000000000 {
 				return pairKey{}, false, false, false
 			}
-			return pairKey{2, nd.arg0, uint64(sc)}, nd.op == irI64RemS, true, true
+			return pairKey{2, true, nd.arg0, uint64(sc)}, nd.op == irI64RemS, true, true
 		case irI64DivU, irI64RemU:
 			cNd := &f.nodes[nd.arg1]
 			if cNd.op != irConstI64 {
-				return pairKey{}, false, false, false
+				return pairKey{3, false, nd.arg0, uint64(nd.arg1)}, nd.op == irI64RemU, true, true
 			}
 			if cNd.imm64 < 2 {
 				return pairKey{}, false, false, false
 			}
-			return pairKey{3, nd.arg0, cNd.imm64}, nd.op == irI64RemU, true, true
+			return pairKey{3, true, nd.arg0, cNd.imm64}, nd.op == irI64RemU, true, true
 		default:
 			return pairKey{}, false, false, false
 		}
@@ -2999,7 +3000,7 @@ func (f *irFunc) foldDivRemPairs() bool {
 			// Positive power-of-2 divisor: use shift instead of IMUL.
 			isPosPow2 := false
 			var sh uint64
-			if !is64 {
+			if key.isConst && !is64 {
 				if key.group == 1 || int32(key.c) > 0 {
 					uc := uint32(key.c)
 					if uc&(uc-1) == 0 {
@@ -3007,7 +3008,7 @@ func (f *irFunc) foldDivRemPairs() bool {
 						sh = uint64(bits.TrailingZeros32(uc))
 					}
 				}
-			} else {
+			} else if key.isConst {
 				if key.group == 3 || int64(key.c) > 0 {
 					if key.c&(key.c-1) == 0 {
 						isPosPow2 = true

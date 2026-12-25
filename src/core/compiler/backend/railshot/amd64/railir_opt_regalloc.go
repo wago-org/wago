@@ -2640,7 +2640,7 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 		if nProm >= 2 || len(f.nodes) >= railIRMaxNodes-12 {
 			break
 		}
-		if sr.bid != effLatchID {
+		if sr.bid != effLatchID && sr.bid != hdrID {
 			continue
 		}
 		st := &f.nodes[sr.nid]
@@ -2765,11 +2765,12 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 		})
 		hdr.phis = append(hdr.phis, phiID)
 
+		storeInHdr := sr.bid == hdrID
 		for _, bid := range natBlks {
-			afterLatchStore := false
+			afterStore := storeInHdr && bid != hdrID
 			for _, nid := range f.blocks[bid].nodes {
-				if bid == effLatchID && nid == sr.nid {
-					afterLatchStore = true
+				if bid == sr.bid && nid == sr.nid {
+					afterStore = true
 					continue
 				}
 				nd := &f.nodes[nid]
@@ -2779,7 +2780,7 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 				cb, co := unwrapBaseConst(nd.arg0)
 				if cb == sr.base && co+nd.imm32 == sr.canonOff && (nd.sub&^irMemFlagMask) == stSub {
 					src := phiID
-					if afterLatchStore {
+					if afterStore {
 						src = nextVal
 					}
 					nd.op = irCopy
