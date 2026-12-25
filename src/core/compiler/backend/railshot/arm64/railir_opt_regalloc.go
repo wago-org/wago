@@ -5969,10 +5969,10 @@ func swapIntCmpOp(op irOp) irOp {
 func (f *irFunc) buildDomTimes(idom []int) ([]int32, []int32) {
 	n := len(f.blocks)
 	if cap(f.raDomIn) < n {
-		f.raDomIn = irArenaMake[int32](f.arena, n)
-		f.raDomOut = irArenaMake[int32](f.arena, n)
-		f.raDomHead = irArenaMake[int32](f.arena, n)
-		f.raDomNext = irArenaMake[int32](f.arena, n)
+		f.raDomIn = irArenaMakeNoZero[int32](f.arena, n)
+		f.raDomOut = irArenaMakeNoZero[int32](f.arena, n)
+		f.raDomHead = irArenaMakeNoZero[int32](f.arena, n)
+		f.raDomNext = irArenaMakeNoZero[int32](f.arena, n)
 	} else {
 		f.raDomIn = f.raDomIn[:n]
 		f.raDomOut = f.raDomOut[:n]
