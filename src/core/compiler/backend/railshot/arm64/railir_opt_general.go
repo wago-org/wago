@@ -1395,6 +1395,336 @@ func (f *irFunc) forwardDominatedLoads() {
 	}
 }
 
+// promotePartialRedundantLoads performs 100%-sound Load PRE across 2-pred merge
+// blocks and loop headers inside loops. When a scalar load at the top of a 2-pred
+// block has a known value along one predecessor (e.g. a shadow-stack counter stored
+// before a cold conditional array store) and the other predecessor unconditionally
+// jumps to the block, the reload is sunk into the cold predecessor and merged via
+// an SSA Phi — eliminating the 4-10 cycle store-to-load forwarding stall on the fast
+// path with zero aliasing assumptions and exact trap semantics.
+func (f *irFunc) promotePartialRedundantLoads(idomValid bool) bool {
+	if !f.hasAnyLoop || len(f.blocks) < 3 || len(f.nodes) >= railIRMaxNodes-32 || len(f.phis) >= 4000 {
+		return false
+	}
+	isScalarMem := func(sub uint8) bool {
+		switch sub {
+		case irMemI32, irMemI64, irMemF32, irMemF64:
+			return true
+		}
+		return false
+	}
+	isMemBarrier := func(op irOp) bool {
+		switch op {
+		case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow:
+			return true
+		}
+		return false
+	}
+	// Fast O(B) pre-check: require at least one scalar irLoad at the top of a 2-pred loop block.
+	hasCand := false
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.loopDepth == 0 || len(b.preds) != 2 || b.preds[0] == b.preds[1] || b.preds[0] == bid || b.preds[1] == bid {
+			continue
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() || nd.op == irNop || nd.op == irCopy {
+				continue
+			}
+			if nd.op == irLoad && (nd.sub&irMemFlagMask) == 0 && nd.arg0 != railIRNoVal && isScalarMem(nd.sub) {
+				hasCand = true
+				break
+			}
+			if !nd.op.isPure() {
+				break
+			}
+		}
+		if hasCand {
+			break
+		}
+	}
+	if !hasCand {
+		return false
+	}
+
+	nBlocks := len(f.blocks)
+	if cap(f.raRPOIdx) < nBlocks {
+		f.raRPOIdx = irArenaMakeNoZero[int](f.arena, nBlocks)
+	} else {
+		f.raRPOIdx = f.raRPOIdx[:nBlocks]
+	}
+	rpoIdx := f.raRPOIdx
+	for i := range rpoIdx {
+		rpoIdx[i] = -1
+	}
+	for i, bid := range f.rpo {
+		rpoIdx[bid] = i
+	}
+	if !idomValid || len(f.raIdom) != nBlocks {
+		if cap(f.raIdom) < nBlocks {
+			f.raIdom = irArenaMakeNoZero[int](f.arena, nBlocks)
+		} else {
+			f.raIdom = f.raIdom[:nBlocks]
+		}
+		idom := f.raIdom
+		for i := range idom {
+			idom[i] = -1
+		}
+		if len(f.rpo) > 0 {
+			idom[f.rpo[0]] = int(f.rpo[0])
+			intersect := func(b1, b2 int) int {
+				for b1 != b2 {
+					for rpoIdx[b1] > rpoIdx[b2] {
+						b1 = idom[b1]
+					}
+					for rpoIdx[b2] > rpoIdx[b1] {
+						b2 = idom[b2]
+					}
+				}
+				return b1
+			}
+			for {
+				changed := false
+				for ri := 1; ri < len(f.rpo); ri++ {
+					bid := f.rpo[ri]
+					newIDom := -1
+					for _, p := range f.blocks[bid].preds {
+						if rpoIdx[p] >= 0 && idom[p] >= 0 {
+							if newIDom < 0 {
+								newIDom = int(p)
+							} else {
+								newIDom = intersect(int(p), newIDom)
+							}
+						}
+					}
+					if newIDom >= 0 && idom[bid] != newIDom {
+						idom[bid] = newIDom
+						changed = true
+					}
+				}
+				if !changed {
+					break
+				}
+			}
+		}
+	}
+	idom := f.raIdom
+	dominates := func(a, b uint16) bool {
+		ra, rb := rpoIdx[a], rpoIdx[b]
+		if ra < 0 || rb < ra {
+			return false
+		}
+		cur := int(b)
+		for cur >= 0 {
+			if cur == int(a) {
+				return true
+			}
+			nxt := idom[cur]
+			if nxt == cur || rpoIdx[nxt] < ra {
+				break
+			}
+			cur = nxt
+		}
+		return false
+	}
+
+	decompAddr := func(v uint16) (base uint16, addC uint32, isConst bool) {
+		if v == railIRNoVal || int(v) >= len(f.nodes) {
+			return v, 0, false
+		}
+		vn := &f.nodes[v]
+		if vn.op == irConstI32 {
+			return railIRNoVal, uint32(vn.imm64), true
+		}
+		if vn.op == irI32Add {
+			if vn.arg1 != railIRNoVal && f.nodes[vn.arg1].op == irConstI32 {
+				return vn.arg0, uint32(f.nodes[vn.arg1].imm64), false
+			}
+			if vn.arg0 != railIRNoVal && f.nodes[vn.arg0].op == irConstI32 {
+				return vn.arg1, uint32(f.nodes[vn.arg0].imm64), false
+			}
+		} else if vn.op == irI32Sub && vn.arg1 != railIRNoVal && f.nodes[vn.arg1].op == irConstI32 {
+			return vn.arg0, uint32(-int32(f.nodes[vn.arg1].imm64)), false
+		}
+		return v, 0, false
+	}
+	disjointAddr := func(a uint16, offA, szA uint32, b uint16, offB, szB uint32) bool {
+		if a == b {
+			sA, eA := uint64(offA), uint64(offA)+uint64(szA)
+			sB, eB := uint64(offB), uint64(offB)+uint64(szB)
+			return eA <= sB || eB <= sA
+		}
+		ba, ca, isCA := decompAddr(a)
+		bb, cb, isCB := decompAddr(b)
+		if isCA && isCB {
+			sA, eA := uint64(ca)+uint64(offA), uint64(ca)+uint64(offA)+uint64(szA)
+			sB, eB := uint64(cb)+uint64(offB), uint64(cb)+uint64(offB)+uint64(szB)
+			return eA <= sB || eB <= sA
+		}
+		if !isCA && !isCB && ba == bb && offA == 0 && offB == 0 {
+			dAB := cb - ca
+			dBA := ca - cb
+			return dAB >= szA && dBA >= szB
+		}
+		return false
+	}
+
+	type slotKey struct {
+		blk  uint16
+		addr uint16
+		off  uint32
+		sub  uint8
+	}
+	promoted := make(map[slotKey]uint16, 16)
+
+	findKnownAtEnd := func(startBlk, addr uint16, off uint32, sub uint8, typ machineType) (uint16, bool) {
+		sz := uint32(irMemSizeBytes(sub))
+		cur := startBlk
+		for hops := 0; hops < 4; hops++ {
+			cb := &f.blocks[cur]
+			for j := len(cb.nodes) - 1; j >= 0; j-- {
+				pid := cb.nodes[j]
+				pn := &f.nodes[pid]
+				if pn.dead {
+					continue
+				}
+				if isMemBarrier(pn.op) {
+					return railIRNoVal, false
+				}
+				if pn.op == irStore {
+					if (pn.sub & irMemFlagMask) != 0 {
+						return railIRNoVal, false
+					}
+					stSub := pn.sub &^ irMemFlagMask
+					if pn.arg0 == addr && pn.imm32 == off && stSub == sub && pn.arg1 != railIRNoVal && f.nodes[pn.arg1].typ == typ {
+						return pn.arg1, true
+					}
+					stSz := uint32(irMemSizeBytes(stSub))
+					if disjointAddr(pn.arg0, pn.imm32, stSz, addr, off, sz) {
+						continue
+					}
+					return railIRNoVal, false
+				}
+				if pn.op == irLoad && (pn.sub&irMemFlagMask) == 0 && pn.arg0 == addr && pn.imm32 == off && pn.sub == sub && pn.typ == typ {
+					return pid, true
+				}
+			}
+			if v, ok := promoted[slotKey{blk: cur, addr: addr, off: off, sub: sub}]; ok {
+				return v, true
+			}
+			if len(cb.preds) == 1 && cb.preds[0] != cur && rpoIdx[cb.preds[0]] >= 0 {
+				cur = cb.preds[0]
+				continue
+			}
+			break
+		}
+		return railIRNoVal, false
+	}
+
+	anyChanged := false
+	// Pass 0: non-header 2-pred merge blocks inside loops (e.g. latches).
+	// Pass 1: 2-pred loop headers (consuming Phis promoted in Pass 0).
+	for pass := 0; pass < 2; pass++ {
+		wantHdr := pass == 1
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			if b.loopDepth == 0 || b.isLoopHdr != wantHdr || len(b.preds) != 2 {
+				continue
+			}
+			p0, p1 := b.preds[0], b.preds[1]
+			if p0 == p1 || p0 == bid || p1 == bid || rpoIdx[p0] < 0 || rpoIdx[p1] < 0 {
+				continue
+			}
+			for _, nid := range b.nodes {
+				if len(f.nodes) >= railIRMaxNodes-16 || len(f.phis) >= 4000 {
+					return anyChanged
+				}
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op.isConst() || nd.op == irNop || nd.op == irCopy {
+					continue
+				}
+				if nd.op != irLoad {
+					if !nd.op.isPure() {
+						break
+					}
+					continue
+				}
+				if (nd.sub&irMemFlagMask) != 0 || nd.arg0 == railIRNoVal || !isScalarMem(nd.sub) {
+					break
+				}
+				addr, off, sub, typ := nd.arg0, nd.imm32, nd.sub, nd.typ
+				addrBlk := f.nodes[addr].block
+				if addrBlk == bid || !dominates(addrBlk, p0) || !dominates(addrBlk, p1) {
+					break
+				}
+				v0, ok0 := findKnownAtEnd(p0, addr, off, sub, typ)
+				v1, ok1 := findKnownAtEnd(p1, addr, off, sub, typ)
+				if !ok0 && !ok1 {
+					break
+				}
+				if ok0 && !ok1 {
+					pb1 := &f.blocks[p1]
+					if pb1.term != irTermJump || pb1.succ0 != bid || (wantHdr && rpoIdx[p1] > rpoIdx[bid]) {
+						break
+					}
+					relID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: irLoad, typ: typ, sub: sub, imm32: off,
+						arg0: addr, arg1: railIRNoVal, arg2: railIRNoVal,
+						block: p1, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					pb1.nodes = append(pb1.nodes, relID)
+					v1, ok1 = relID, true
+				} else if ok1 && !ok0 {
+					pb0 := &f.blocks[p0]
+					if pb0.term != irTermJump || pb0.succ0 != bid || (wantHdr && rpoIdx[p0] > rpoIdx[bid]) {
+						break
+					}
+					relID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: irLoad, typ: typ, sub: sub, imm32: off,
+						arg0: addr, arg1: railIRNoVal, arg2: railIRNoVal,
+						block: p0, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					pb0.nodes = append(pb0.nodes, relID)
+					v0, ok0 = relID, true
+				}
+				var replID uint16
+				if v0 == v1 {
+					replID = v0
+				} else {
+					phiIdx := uint16(len(f.phis))
+					inStart := uint32(len(f.phiInputs))
+					f.phiInputs = append(f.phiInputs,
+						irPhiInput{pred: p0, val: v0},
+						irPhiInput{pred: p1, val: v1},
+					)
+					replID = uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: irPhi, typ: typ, arg0: phiIdx, arg1: railIRNoVal, arg2: railIRNoVal,
+						block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					f.phis = append(f.phis, irPhiDesc{
+						valID: replID, block: bid, inStart: inStart, inCount: 2,
+					})
+					f.blocks[bid].phis = append(f.blocks[bid].phis, replID)
+				}
+				nd = &f.nodes[nid]
+				nd.op = irCopy
+				nd.sub = 0
+				nd.imm32 = 0
+				nd.arg0 = replID
+				nd.arg1 = railIRNoVal
+				nd.arg2 = railIRNoVal
+				promoted[slotKey{blk: bid, addr: addr, off: off, sub: sub}] = replID
+				anyChanged = true
+			}
+		}
+	}
+	return anyChanged
+}
+
 // peepholeBswap32 folds canonical 32-bit byte-swap idioms (rotate+mask or
 // 4-way shift+mask) into a single irI32Bswap instruction (REV w_d, w_s).
 func (f *irFunc) peepholeBswap32() {

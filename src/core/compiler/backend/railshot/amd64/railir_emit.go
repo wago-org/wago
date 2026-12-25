@@ -5498,6 +5498,9 @@ func tryCompileRailIR(
 		ir.foldKnownBoundOffsets()
 		ir.runDCE()
 		promotedDiamond, hoistedConstLoad := ir.runLICM(guardMode, memMinBytes, idomValid, calleeClobbers)
+		if ir.promotePartialRedundantLoads(false) {
+			ir.runDCE()
+		}
 		if hoistedConstLoad {
 			if ir.hoistPureLoopBoundsChecks(false) {
 				idomValid = false
