@@ -2587,23 +2587,23 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		}
 		initUB := ub[initVal]
 
-		var extractGuard func(cn *irNode, targetVal uint16, contOnTrue bool, depth int) (limNode uint16, inclusive bool, ok bool)
-		extractGuard = func(cn *irNode, targetVal uint16, contOnTrue bool, depth int) (limNode uint16, inclusive bool, ok bool) {
+		var extractGuard func(cn *irNode, targetVal uint16, contOnTrue bool, depth int) (limNode uint16, inclusive bool, isNe bool, ok bool)
+		extractGuard = func(cn *irNode, targetVal uint16, contOnTrue bool, depth int) (limNode uint16, inclusive bool, isNe bool, ok bool) {
 			if depth > 4 {
-				return railIRNoVal, false, false
+				return railIRNoVal, false, false, false
 			}
 			if contOnTrue && cn.op == irI32And {
 				if cn.arg0 != railIRNoVal && int(cn.arg0) < nNodes {
-					if l, i, ok := extractGuard(&f.nodes[cn.arg0], targetVal, true, depth+1); ok {
-						return l, i, true
+					if l, i, ne, ok := extractGuard(&f.nodes[cn.arg0], targetVal, true, depth+1); ok {
+						return l, i, ne, true
 					}
 				}
 				if cn.arg1 != railIRNoVal && int(cn.arg1) < nNodes {
-					if l, i, ok := extractGuard(&f.nodes[cn.arg1], targetVal, true, depth+1); ok {
-						return l, i, true
+					if l, i, ne, ok := extractGuard(&f.nodes[cn.arg1], targetVal, true, depth+1); ok {
+						return l, i, ne, true
 					}
 				}
-				return railIRNoVal, false, false
+				return railIRNoVal, false, false, false
 			}
 			if cn.op == irI32Eqz && cn.arg0 != railIRNoVal && int(cn.arg0) < nNodes {
 				return extractGuard(&f.nodes[cn.arg0], targetVal, !contOnTrue, depth+1)
@@ -2619,63 +2619,145 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 				rhs = cn.arg0
 				op = swapIntCmpOp(op)
 			} else {
-				return railIRNoVal, false, false
+				return railIRNoVal, false, false, false
 			}
 			if rhs == railIRNoVal || int(rhs) >= nNodes {
-				return railIRNoVal, false, false
+				return railIRNoVal, false, false, false
 			}
 			switch op {
 			case irI32LtS, irI32LtU:
-				return rhs, false, true
+				return rhs, false, false, true
 			case irI32LeS, irI32LeU:
-				return rhs, true, true
+				return rhs, true, false, true
+			case irI32Ne:
+				return rhs, false, true, true
 			}
-			return railIRNoVal, false, false
+			return railIRNoVal, false, false, false
 		}
 
 		if backPred != railIRNoBlock && initUB+step <= 0x7fffffff {
-			bp := &f.blocks[backPred]
-			if bp.term == irTermBranch && bp.termCond != railIRNoVal && (bp.succ0 == bid || bp.succ1 == bid) {
-				cn := &f.nodes[bp.termCond]
-				if lim, incl, ok := extractGuard(cn, nextVal, bp.succ0 == bid, 0); ok {
-					if ub[lim] >= 0 {
-						limMax := ub[lim]
-						if !incl && limMax > 0 {
-							limMax--
-						}
-						if limMax+step <= 0x7fffffff {
-							res := initUB
-							if limMax > res {
-								res = limMax
+			cur := backPred
+			targetSucc := bid
+			for hops := 0; hops < 3 && cur != railIRNoBlock; hops++ {
+				bp := &f.blocks[cur]
+				if bp.term == irTermBranch && bp.termCond != railIRNoVal && (bp.succ0 == targetSucc || bp.succ1 == targetSucc) {
+					cn := &f.nodes[bp.termCond]
+					if lim, incl, isNe, ok := extractGuard(cn, nextVal, bp.succ0 == targetSucc, 0); ok {
+						if isNe {
+							if f.nodes[initVal].op == irConstI32 && f.nodes[lim].op == irConstI32 {
+								initC := int64(int32(f.nodes[initVal].imm64))
+								limC := int64(int32(f.nodes[lim].imm64))
+								if initC >= 0 && limC > initC && (limC-initC)%step == 0 {
+									return limC - step, true
+								}
 							}
-							return res, true
+						} else if ub[lim] >= 0 {
+							limMax := ub[lim]
+							if !incl && limMax > 0 {
+								limMax--
+							}
+							if limMax+step <= 0x7fffffff {
+								res := initUB
+								if limMax > res {
+									res = limMax
+								}
+								return res, true
+							}
+						} else if step == 1 && !incl && (cn.op == irI32LtS || cn.op == irI32GeS || cn.op == irI32GtS || cn.op == irI32LeS) {
+							return 0x7fffffff, true
 						}
-					} else if step == 1 && !incl && (cn.op == irI32LtS || cn.op == irI32GeS || cn.op == irI32GtS || cn.op == irI32LeS) {
-						return 0x7fffffff, true
 					}
 				}
+				if cur == bid || len(bp.preds) != 1 {
+					break
+				}
+				targetSucc = cur
+				cur = bp.preds[0]
 			}
 		}
-		if b.term == irTermBranch && b.termCond != railIRNoVal {
+		if b.term == irTermBranch && b.termCond != railIRNoVal && backPred != railIRNoBlock {
 			cn := &f.nodes[b.termCond]
-			inLoop := func(succ uint16) bool {
-				if succ == railIRNoBlock {
-					return false
+			reachesBackPred := func(start uint16) (bool, bool) {
+				if start == railIRNoBlock || start == bid {
+					return false, true
 				}
-				sb := &f.blocks[succ]
-				if sb.loopDepth < b.loopDepth {
-					return false
+				if start == backPred {
+					return true, true
 				}
-				if sb.isLoopHdr && succ != bid {
-					return false
+				var vis [256]uint64
+				if len(f.blocks) > len(vis)*64 {
+					return false, false
 				}
-				return true
+				var stack [64]uint16
+				sp := 0
+				stack[sp] = start
+				sp++
+				vis[start>>6] |= 1 << (start & 63)
+				steps := 0
+				complete := true
+				for sp > 0 {
+					if steps >= 256 {
+						complete = false
+						break
+					}
+					sp--
+					u := stack[sp]
+					steps++
+					ublk := &f.blocks[u]
+					push := func(v uint16) bool {
+						if v == railIRNoBlock || v == bid {
+							return false
+						}
+						if v == backPred {
+							return true
+						}
+						if (vis[v>>6] & (1 << (v & 63))) == 0 {
+							if sp >= len(stack) {
+								complete = false
+								return false
+							}
+							vis[v>>6] |= 1 << (v & 63)
+							stack[sp] = v
+							sp++
+						}
+						return false
+					}
+					if ublk.term == irTermJump {
+						if push(ublk.succ0) {
+							return true, true
+						}
+					} else if ublk.term == irTermBranch {
+						if push(ublk.succ0) || push(ublk.succ1) {
+							return true, true
+						}
+					} else if ublk.term == irTermBrTable {
+						for k := uint32(0); k < uint32(ublk.tableCount); k++ {
+							if push(f.tableTargets[ublk.tableStart+k]) {
+								return true, true
+							}
+						}
+						if push(ublk.succ0) {
+							return true, true
+						}
+					}
+				}
+				return false, complete
 			}
-			contTrue := inLoop(b.succ0) && !inLoop(b.succ1)
-			contFalse := inLoop(b.succ1) && !inLoop(b.succ0)
+			r0, c0 := reachesBackPred(b.succ0)
+			r1, c1 := reachesBackPred(b.succ1)
+			contTrue := r0 && !r1 && c1
+			contFalse := r1 && !r0 && c0
 			if contTrue || contFalse {
-				if lim, incl, ok := extractGuard(cn, phiID, contTrue, 0); ok {
-					if ub[lim] >= 0 {
+				if lim, incl, isNe, ok := extractGuard(cn, phiID, contTrue, 0); ok {
+					if isNe {
+						if f.nodes[initVal].op == irConstI32 && f.nodes[lim].op == irConstI32 {
+							initC := int64(int32(f.nodes[initVal].imm64))
+							limC := int64(int32(f.nodes[lim].imm64))
+							if initC >= 0 && limC >= initC && (limC-initC)%step == 0 {
+								return limC, true
+							}
+						}
+					} else if ub[lim] >= 0 {
 						bodyMax := ub[lim]
 						if !incl && bodyMax > 0 {
 							bodyMax--
