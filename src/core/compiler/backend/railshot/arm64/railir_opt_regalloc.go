@@ -4020,9 +4020,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 			}
 			pre := &f.blocks[preID]
 			latch := &f.blocks[latchID]
-			preIsJump := pre.term == irTermJump && pre.succ0 == hdrID
-			preIsBranch := pre.term == irTermBranch && (pre.succ0 == hdrID || pre.succ1 == hdrID) && pre.succ0 != pre.succ1
-			if (!preIsJump && !preIsBranch) || latch.term != irTermJump || latch.succ0 != hdrID {
+			if pre.term != irTermJump || pre.succ0 != hdrID || latch.term != irTermJump || latch.succ0 != hdrID {
 				continue
 			}
 			var bodyID, exitID uint16
@@ -4313,46 +4311,9 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				continue
 			}
 			alwaysEnters := knownPre && preTaken == condTrueEntersBody
-			oldPreID := preID
 			if alwaysEnters {
 				f.blocks[preID].nodes = f.blocks[preID].nodes[:preNodesBefore]
 				f.nodes = f.nodes[:nodesBefore]
-			} else if preIsBranch {
-				// Roll back from branching preheader and split the pre->hdr edge into
-				// a dedicated guard block so directly-nested top-tested loops rotate!
-				f.blocks[preID].nodes = f.blocks[preID].nodes[:preNodesBefore]
-				f.nodes = f.nodes[:nodesBefore]
-				if len(f.blocks) >= railIRMaxBlocks-2 {
-					continue
-				}
-				splitID := uint16(len(f.blocks))
-				f.blocks = append(f.blocks, irBlock{
-					id:        splitID,
-					preds:     []uint16{preID},
-					term:      irTermJump,
-					succ0:     hdrID,
-					succ1:     railIRNoBlock,
-					termCond:  railIRNoVal,
-					loopDepth: pre.loopDepth,
-				})
-				pre = &f.blocks[preID]
-				if pre.succ0 == hdrID {
-					pre.succ0 = splitID
-				} else {
-					pre.succ1 = splitID
-				}
-				touched[preID] = true
-				touched = append(touched, true)
-				natEpoch = append(natEpoch, 0)
-				hdr = &f.blocks[hdrID]
-				body = &f.blocks[bodyID]
-				exit = &f.blocks[exitID]
-				latch = &f.blocks[latchID]
-				preID = splitID
-				pre = &f.blocks[preID]
-				preIsJump = true
-				preIsBranch = false
-				preCond = cloneHdrInto(preID, false)
 			}
 			latchCond := cloneHdrInto(latchID, true)
 
@@ -4376,7 +4337,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				p.block = bodyID
 				for k := uint16(0); k < p.inCount; k++ {
 					inp := &f.phiInputs[p.inStart+uint32(k)]
-					if inp.pred == oldPreID {
+					if inp.pred == preID {
 						inp.pred = hdrID
 					}
 				}
@@ -4391,12 +4352,10 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 			body.preds = []uint16{hdrID, latchID}
 
 			if alwaysEnters {
-				if preIsJump {
-					pre.term = irTermJump
-					pre.succ0 = hdrID
-					pre.succ1 = railIRNoBlock
-					pre.termCond = railIRNoVal
-				}
+				pre.term = irTermJump
+				pre.succ0 = hdrID
+				pre.succ1 = railIRNoBlock
+				pre.termCond = railIRNoVal
 				exit.preds = []uint16{latchID}
 			} else {
 				pre.term = irTermBranch
