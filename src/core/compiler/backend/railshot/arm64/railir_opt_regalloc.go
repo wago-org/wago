@@ -13581,8 +13581,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 		}
 		w := valWeight[v]
-		if nd.op.isConst() {
-			// Constants are slightly cheaper to rematerialize than spilling a mutable value.
+		if nd.op.isConst() || (nd.op == irGlobalGet && nd.sub != 0 && !irIsFPBank(nd.typ)) {
+			// Constants and read-only globals are cheaper to rematerialize than spilling a mutable value.
 			w = (w + 1) / 2
 		} else if nd.op == irHostBase || nd.op == irHostConstBase {
 			// Hoisted host bases are cheap 1-2 op rematerializations; never evict hotter values.
@@ -13595,7 +13595,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		// Dampen very short spans (+64) so 1-use temps do not evict hot loop variables,
 		// and cap span for loop Phis and params so long spans do not crush their priority.
 		span := uint64(ivEnd[v] - ivStart[v] + 64)
-		if (nd.op == irPhi || (nd.op == irParam && w >= 32) || (hasHighFanout && gepBaseFanout[v] >= 3)) && span > 256 {
+		if (nd.op == irPhi || (nd.op == irParam && w >= 4) || (hasHighFanout && gepBaseFanout[v] >= 3)) && span > 256 {
 			span = 256
 		}
 		density := (w * 1024) / span
@@ -13858,10 +13858,13 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 	}
 	canDemoteHost := func(val uint16, vIV *irInterval) bool {
+		vNd := &f.nodes[val]
+		if vNd.op == irGlobalGet && vNd.sub != 0 && !irIsFPBank(vNd.typ) && valWeight[val] <= 2 {
+			return true
+		}
 		if noDemoteHost != nil && noDemoteHost[val] {
 			return false
 		}
-		vNd := &f.nodes[val]
 		return vNd.op == irHostConstBase || (vNd.op == irHostBase && vNd.sub == 0 && !vIV.crossCall && !phiCoalesced[vNd.arg0] && ivEnd[vNd.arg0] >= vIV.end)
 	}
 

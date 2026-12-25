@@ -352,7 +352,55 @@ func (e *irEmitter) loadImmFP(dst Reg, imm uint64, is64 bool) {
 	e.recordFPConst(imm, is64, site)
 }
 
+func (e *irEmitter) emitRematGlobalGetGP(dst Reg, nd *irNode) {
+	a := e.f.a
+	if reg, ok := e.modGlobalRegOf(nd.imm32); ok {
+		if dst != reg {
+			if nd.typ == mtI64 {
+				a.MovReg64(dst, reg)
+			} else {
+				a.MovRegReg32(dst, reg)
+			}
+		}
+		return
+	}
+	if directOff, ok := irLocalGlobalCellOffset(e.f.m, nd.imm32); ok {
+		if e.rdxGlobalsValid && dst != RDX {
+			if nd.typ == mtI64 {
+				a.Load64(dst, RDX, directOff)
+			} else {
+				a.Load32(dst, RDX, directOff)
+			}
+			return
+		}
+		if dst == RDX {
+			e.rdxGlobalsValid = false
+		}
+		a.Load64(dst, RBX, -int32(offGlobalsPtr))
+		if nd.typ == mtI64 {
+			a.Load64(dst, dst, directOff)
+		} else {
+			a.Load32(dst, dst, directOff)
+		}
+		return
+	}
+	if dst == RDX {
+		e.rdxGlobalsValid = false
+	}
+	a.Load64(dst, RBX, -int32(offGlobalsPtr))
+	a.Load64(dst, dst, int32(nd.imm32)*8)
+	if nd.typ == mtI64 {
+		a.Load64(dst, dst, 0)
+	} else {
+		a.Load32(dst, dst, 0)
+	}
+}
+
 func (e *irEmitter) emitRematAddGP(dst Reg, nd *irNode) {
+	if nd.op == irGlobalGet {
+		e.emitRematGlobalGetGP(dst, nd)
+		return
+	}
 	baseReg := e.ir.nodes[nd.arg0].physReg
 	imm := e.ir.nodes[nd.arg1].imm64
 	is64 := nd.op == irI64Add || nd.op == irI64Sub

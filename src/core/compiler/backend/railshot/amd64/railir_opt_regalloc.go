@@ -6429,8 +6429,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 		nd := &f.nodes[v]
 		w := valWeight[v]
-		if nd.op.isConst() {
-			// Constants are slightly cheaper to rematerialize than spilling a mutable value.
+		if nd.op.isConst() || (nd.op == irGlobalGet && nd.sub != 0 && !nd.typ.isFloat()) {
+			// Constants and read-only globals are cheaper to rematerialize than spilling a mutable value.
 			w = (w + 1) / 2
 		}
 		if w == 0 {
@@ -6439,7 +6439,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		// Chaitin-Briggs / Wimmer-Franz spill-cost density in uint64 (no wraparound!).
 		// Dampen very short spans (+64) so 1-use temps do not evict hot loop variables.
 		span := uint64(ivEnd[v] - ivStart[v] + 64)
-		if (nd.op == irPhi || (nd.op == irParam && w >= 32) || (hasHighFanout && gepBaseFanout[v] >= 3)) && span > 256 {
+		if (nd.op == irPhi || (nd.op == irParam && w >= 4) || (hasHighFanout && gepBaseFanout[v] >= 3)) && span > 256 {
 			span = 256
 		}
 		density := (w * 1024) / span
@@ -6549,6 +6549,30 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	var gpSpillVals, fpSpillVals []uint16
 	phiCoalesced := make([]bool, nNodes)
 	holeShared := make([]bool, nNodes)
+
+	var isPhiInput []bool
+	canDemoteGlobalGet := func(val uint16) bool {
+		vNd := &f.nodes[val]
+		if vNd.op != irGlobalGet || vNd.sub == 0 || vNd.typ.isFloat() || valWeight[val] > 2 {
+			return false
+		}
+		if isPhiInput == nil {
+			isPhiInput = irArenaMake[bool](f.tmpArena, nNodes)
+			for pi := range f.phis {
+				p := &f.phis[pi]
+				if f.nodes[p.valID].dead {
+					continue
+				}
+				for k := uint16(0); k < p.inCount; k++ {
+					src := f.phiInputs[p.inStart+uint32(k)].val
+					if src != railIRNoVal && int(src) < nNodes {
+						isPhiInput[src] = true
+					}
+				}
+			}
+		}
+		return !isPhiInput[val]
+	}
 
 	allocateBank := func(isFloat bool, callerPool, calleePool []Reg) {
 		type activeItem struct {
@@ -6949,8 +6973,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				reg := vItem.reg
 				f.nodes[vItem.val].physReg = regNone
 				vIV := f.intervals[vItem.ivIdx]
-				if vIV.isConst {
-					// Evicted constant falls back to zero-spill-slot rematerialization!
+				if vIV.isConst || canDemoteGlobalGet(vItem.val) {
+					// Evicted constant or read-only global falls back to zero-spill-slot rematerialization!
 					f.nodes[vItem.val].remat = true
 				} else if isFloat {
 					fpSpills = append(fpSpills, shared.HomeHull{HomeID: uint16(len(fpSpillVals)), StartInst: uint32(vIV.start), EndInst: uint32(vIV.end + 1), Width: 8})
@@ -6964,9 +6988,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				continue
 			}
 
-			// Spill current interval (or rematerialize if constant).
+			// Spill current interval (or rematerialize if constant or read-only global).
 			f.nodes[iv.val].physReg = regNone
-			if iv.isConst {
+			if iv.isConst || canDemoteGlobalGet(iv.val) {
 				f.nodes[iv.val].remat = true
 			} else if isFloat {
 				fpSpills = append(fpSpills, shared.HomeHull{HomeID: uint16(len(fpSpillVals)), StartInst: uint32(iv.start), EndInst: uint32(iv.end + 1), Width: 8})
