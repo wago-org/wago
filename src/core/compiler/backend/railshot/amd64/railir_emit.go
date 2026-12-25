@@ -5765,6 +5765,15 @@ func tryCompileRailIR(
 	}
 	ir.foldDivRemPairs()
 	if ir.hasAnyLoop {
+		if features.Has(shared.AMD64POPCNT) && ir.recognizePopcountLoops() {
+			idomValid = false
+			ir.computeRPO()
+			ir.mergeSinglePredBlocks()
+			if ir.ifConvertDiamonds(allowCondStore) {
+				ir.mergeSinglePredBlocks()
+			}
+			ir.runDCE()
+		}
 		if ir.rotateTopTestedLoops(idomValid) {
 			idomValid = false
 			ir.runDCE()
