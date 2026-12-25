@@ -214,6 +214,7 @@ type irEmitter struct {
 	scalarLoopOff      int
 	scratchGPVal       [2]uint16
 	scratchFPVal       [2]uint16
+	skipSpillStoreGP   bool
 	skipSpillStoreFP   bool
 	flagsValid         bool
 	flagsIs64          bool
@@ -757,6 +758,10 @@ func (e *irEmitter) commitGP(nd *irNode, r Reg) {
 			e.f.a.Bfi64(nd.physReg, r, 0, 32)
 			e.clobberGP(nd.physReg)
 		}
+		return
+	}
+	if e.skipSpillStoreGP && r == X1 && e.curEmitNode != railIRNoVal {
+		e.scratchGPVal[0] = e.curEmitNode
 		return
 	}
 	if e.curEmitNode != railIRNoVal {
@@ -9266,7 +9271,39 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 				}
 			}
 			e.curEmitNode = nid
+			e.skipSpillStoreGP = false
 			e.skipSpillStoreFP = false
+			if nd.physReg == regNone && (nd.homeSlot >= 0 || ir.altHomeOf(nid).kind != irAltNone) && (nd.typ == mtI32 || nd.typ == mtI64) && e.useCount[nid] == 1 {
+				switch nd.op {
+				case irI32Add, irI64Add, irI32Sub, irI64Sub, irI32Mul, irI64Mul,
+					irI32And, irI64And, irI32Or, irI64Or, irI32Xor, irI64Xor,
+					irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+					irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+					irI32Bswap:
+					for nj := ni + 1; nj < len(b.nodes); nj++ {
+						nxID := b.nodes[nj]
+						nx := &ir.nodes[nxID]
+						if nx.dead || nx.remat || e.fused[nxID] || nx.op == irParam || nx.op == irPhi || nx.op == irNop {
+							continue
+						}
+						noFused := (nx.arg0 == railIRNoVal || !e.fused[nx.arg0]) && (nx.arg1 == railIRNoVal || !e.fused[nx.arg1])
+						switch nx.op {
+						case irI32Add, irI64Add, irI32Sub, irI64Sub, irI32Mul, irI64Mul,
+							irI32And, irI64And, irI32Or, irI64Or, irI32Xor, irI64Xor:
+							if noFused && nx.sub == 0 && (nx.arg0 == nid || (nx.arg1 == nid && nx.arg0 != railIRNoVal && ir.nodes[nx.arg0].physReg != regNone)) {
+								e.skipSpillStoreGP = true
+							}
+						case irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+							irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+							irI32Bswap:
+							if nx.arg0 == nid {
+								e.skipSpillStoreGP = true
+							}
+						}
+						break
+					}
+				}
+			}
 			if nd.physReg == regNone && nd.homeSlot >= 0 && (nd.typ == mtF32 || nd.typ == mtF64) && e.useCount[nid] == 1 {
 				switch nd.op {
 				case irLoad, irF32Add, irF64Add, irF32Sub, irF64Sub, irF32Mul, irF64Mul, irF32Div, irF64Div,
@@ -9293,6 +9330,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 				}
 			}
 			e.emitNode(nid)
+			e.skipSpillStoreGP = false
 			e.skipSpillStoreFP = false
 			if e.flagsBoolValid && !irOpPreservesFlags(nd.op, e.f.guardMode) {
 				e.flagsBoolValid = false
