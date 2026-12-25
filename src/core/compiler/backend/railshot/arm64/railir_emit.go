@@ -9427,7 +9427,14 @@ func tryCompileRailIR(
 		ir.lowerLoopConstDivRem()
 		ir.foldKnownBoundOffsets()
 		ir.runDCE()
-		ir.runLICM(guardMode, memBelow4GiB, calleeClobbers, idomValid, v6ReadOnly)
+		if ir.runLICM(guardMode, memBelow4GiB, calleeClobbers, idomValid, v6ReadOnly) {
+			if ir.ifConvertDiamonds(allowCondStore) {
+				idomValid = false
+				if ir.mergeSinglePredBlocks() {
+					idomValid = false
+				}
+			}
+		}
 		if ir.reassociateLoopAdds() {
 			ir.runDCE()
 		}
