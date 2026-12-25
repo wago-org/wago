@@ -381,6 +381,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 			loopBlks = append(loopBlks, lp.b1ID)
 		}
 		liveBody, totalNodes := 0, 0
+		hasMemOp := false
 		okBody := true
 		for _, bid := range loopBlks {
 			b := &f.blocks[bid]
@@ -393,6 +394,8 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 				switch nd.op {
 				case irCall, irCallIndirect, irMemGrow, irMemCopy, irMemFill, irUnreachable, irSpillGap, irReloadGap, irParam, irPhi:
 					okBody = false
+				case irLoad, irStore:
+					hasMemOp = true
 				}
 				if !okBody {
 					break
@@ -415,6 +418,17 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 		phis, okPhis := f.collectLoopHeaderPhis(hdrID, lp.latchID)
 		if !okPhis {
 			continue
+		}
+		// Skip unrolling memory-free serial FP-compare loops (e.g. angle-wrapping
+		// `while (a > pi) a -= 2*pi`): serial FP recurrences have zero ILP and
+		// unrolling bloats code size / destroys I-cache locality.
+		if !hasMemOp && len(phis) == 1 && f.nodes[phis[0].phiID].typ.isFloat() {
+			if tc := f.blocks[lp.latchID].termCond; tc != railIRNoVal {
+				op := f.nodes[tc].op
+				if (op >= irF32Eq && op <= irF32Ge) || (op >= irF64Eq && op <= irF64Ge) {
+					continue
+				}
+			}
 		}
 		effFactor := factor
 		if effFactor > 4 && (liveBody > 16 || len(phis) > 2) {

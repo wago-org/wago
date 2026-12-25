@@ -48,7 +48,7 @@ func (e *irEmitter) planFastPathShrinkWrap() *fastShrinkWrapPlan {
 
 	nBlks := len(ir.blocks)
 	entryBlk := ir.rpo[0]
-	if ir.blocks[entryBlk].isLoopHdr {
+	if ir.blocks[entryBlk].isLoopHdr || ir.blocks[entryBlk].term != irTermBranch {
 		return nil
 	}
 
@@ -210,10 +210,18 @@ func (e *irEmitter) planFastPathShrinkWrap() *fastShrinkWrapPlan {
 			continue
 		}
 		blkOK := true
+		liveBlkOps := 0
 		for _, nid := range b.nodes {
 			nd := &ir.nodes[nid]
 			if nd.dead || nd.op == irNop {
 				continue
+			}
+			if !nd.op.isConst() && nd.op != irParam && nd.op != irPhi {
+				liveBlkOps++
+				if bid != entryBlk && liveBlkOps > 24 {
+					blkOK = false
+					break
+				}
 			}
 			if !isScalarNonCallNode(nd) {
 				blkOK = false
@@ -725,6 +733,12 @@ func (e *irEmitter) emitFastPathShrinkWrap(sw *fastShrinkWrapPlan, emitPrologue 
 
 	for _, sr := range saved {
 		ir.nodes[sr.nid].physReg = sr.reg
+	}
+	for _, rCS := range sw.csGPList {
+		e.extraClobberGP = e.extraClobberGP.add(sw.remapGP[rCS])
+	}
+	for _, rCS := range sw.csFPList {
+		e.extraClobberFP = e.extraClobberFP.add(sw.remapFP[rCS])
 	}
 
 	for i := range slowStubs {

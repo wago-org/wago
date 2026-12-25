@@ -52,7 +52,7 @@ func (e *irEmitter) planFastPathShrinkWrap(hasRefBarrier bool) *fastShrinkWrapPl
 
 	nBlks := len(ir.blocks)
 	entryBlk := ir.rpo[0]
-	if ir.blocks[entryBlk].isLoopHdr {
+	if ir.blocks[entryBlk].isLoopHdr || ir.blocks[entryBlk].term != irTermBranch {
 		return nil
 	}
 
@@ -88,11 +88,14 @@ func (e *irEmitter) planFastPathShrinkWrap(hasRefBarrier bool) *fastShrinkWrapPl
 
 	// Identify small SP-free non-call tail return blocks (including pure Phi/const
 	// return blocks and short epilogue tails like allocator header-init + return).
-	isScalarNonCallNode := func(nd *irNode) bool {
+	isScalarNonCallNode := func(nid uint16, nd *irNode) bool {
 		if nd.dead || nd.op == irNop {
 			return true
 		}
-		if nd.typ == mtV128 || nd.homeSlot != railIRNoSlot {
+		if nd.typ == mtV128 || nd.homeSlot != railIRNoSlot || e.ir.hasNodeHome(nid) {
+			return false
+		}
+		if nd.op != irStore && nd.op != irGlobalSet && nd.physReg == regNone && !nd.op.isConst() && !nd.remat && !e.fused[nid] && nd.op != irPhi {
 			return false
 		}
 		switch nd.op {
@@ -116,7 +119,7 @@ func (e *irEmitter) planFastPathShrinkWrap(hasRefBarrier bool) *fastShrinkWrapPl
 		if nd.dead {
 			return true
 		}
-		if nd.typ == mtV128 || nd.homeSlot != railIRNoSlot {
+		if nd.typ == mtV128 || nd.homeSlot != railIRNoSlot || e.ir.hasNodeHome(v) {
 			return false
 		}
 		if nd.physReg != regNone || nd.op.isConst() || nd.remat || e.fused[v] {
@@ -152,7 +155,7 @@ func (e *irEmitter) planFastPathShrinkWrap(hasRefBarrier bool) *fastShrinkWrapPl
 					}
 					continue
 				}
-				if !isScalarNonCallNode(nd) {
+				if !isScalarNonCallNode(nid, nd) {
 					ok = false
 					break
 				}
@@ -225,23 +228,24 @@ func (e *irEmitter) planFastPathShrinkWrap(hasRefBarrier bool) *fastShrinkWrapPl
 			continue
 		}
 		blkOK := true
+		liveBlkOps := 0
 		for _, nid := range b.nodes {
 			nd := &ir.nodes[nid]
 			if nd.dead || nd.op == irNop {
 				continue
 			}
-			if nd.typ == mtV128 || nd.homeSlot != railIRNoSlot {
+			if !nd.op.isConst() && nd.op != irParam && nd.op != irPhi {
+				liveBlkOps++
+				if bid != entryBlk && liveBlkOps > 24 {
+					blkOK = false
+					break
+				}
+			}
+			if !isScalarNonCallNode(nid, nd) {
 				blkOK = false
 				break
 			}
 			switch nd.op {
-			case irCall, irCallIndirect, irMemGrow, irMemCopy, irMemFill, irUnreachable,
-				irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6BoundsCheck,
-				irGCV6StructGet, irGCV6StructSet, irGCV6ArrayLoad, irGCV6ElemAddr,
-				irGCV6RefTest, irGCV6RefCast, irGCV6TypeHeader,
-				irGCV6StructAlloc, irGCV6ArrayAlloc, irGCV6RefFunc,
-				irConstV128, irV128Unary, irV128Binary, irV128Ternary, irConstLUT32:
-				blkOK = false
 			case irPhi:
 				pd := &ir.phis[nd.arg0]
 				for k := uint16(0); k < pd.inCount; k++ {
@@ -628,7 +632,7 @@ func (e *irEmitter) emitFastPathShrinkWrap(sw *fastShrinkWrapPlan, emitPrologue 
 	for fi, bid := range sw.fastOrder {
 		b := &ir.blocks[bid]
 		b.codeOff = a.Len()
-		if fi > 0 && e.lastFallthroughBlk != bid {
+		if fi == 0 || len(b.preds) != 1 || e.lastFallthroughBlk != bid {
 			e.clobberX16()
 			e.clobberScratchGP()
 			e.clobberScratchFP()
@@ -686,6 +690,7 @@ func (e *irEmitter) emitFastPathShrinkWrap(sw *fastShrinkWrapPlan, emitPrologue 
 				}
 				if e.fused[b.termCond] {
 					cnd := &ir.nodes[b.termCond]
+					arg0Fused := cnd.arg0 != railIRNoVal && int(cnd.arg0) < len(e.fused) && e.fused[cnd.arg0]
 					switch cnd.op {
 					case irI32Eqz:
 						if e.flagsBoolValid && e.flagsBoolNode == cnd.arg0 {
@@ -695,19 +700,23 @@ func (e *irEmitter) emitFastPathShrinkWrap(sw *fastShrinkWrapPlan, emitPrologue 
 							}
 							return a.Bcond(cc)
 						}
-						r := e.loadGP(cnd.arg0, X1)
-						if invert {
-							return a.Cbnz32(r)
+						if !arg0Fused {
+							r := e.loadGP(cnd.arg0, X1)
+							if invert {
+								return a.Cbnz32(r)
+							}
+							return a.Cbz32(r)
 						}
-						return a.Cbz32(r)
 					case irI64Eqz:
-						r := e.loadGP(cnd.arg0, X1)
-						if invert {
-							return a.Cbnz64(r)
+						if !arg0Fused {
+							r := e.loadGP(cnd.arg0, X1)
+							if invert {
+								return a.Cbnz64(r)
+							}
+							return a.Cbz64(r)
 						}
-						return a.Cbz64(r)
 					case irI32Eq:
-						if ir.nodes[cnd.arg1].op == irConstI32 && ir.nodes[cnd.arg1].imm64 == 0 {
+						if !arg0Fused && ir.nodes[cnd.arg1].op == irConstI32 && ir.nodes[cnd.arg1].imm64 == 0 {
 							r := e.loadGP(cnd.arg0, X1)
 							if invert {
 								return a.Cbnz32(r)
@@ -715,7 +724,7 @@ func (e *irEmitter) emitFastPathShrinkWrap(sw *fastShrinkWrapPlan, emitPrologue 
 							return a.Cbz32(r)
 						}
 					case irI32Ne:
-						if ir.nodes[cnd.arg1].op == irConstI32 && ir.nodes[cnd.arg1].imm64 == 0 {
+						if !arg0Fused && ir.nodes[cnd.arg1].op == irConstI32 && ir.nodes[cnd.arg1].imm64 == 0 {
 							r := e.loadGP(cnd.arg0, X1)
 							if invert {
 								return a.Cbz32(r)

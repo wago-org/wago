@@ -158,6 +158,8 @@ type irEmitter struct {
 	frameSize         int32
 	wrapperABI        bool
 	shrinkWrapCalls   bool
+	extraClobberGP    regMask
+	extraClobberFP    regMask
 	wrapperResPtrOff  int32
 	indirectTargetOff int32
 	wrapperCallBufOff int32
@@ -6787,6 +6789,8 @@ func tryCompileRailIR(
 	}
 	if sc != nil {
 		gp, fp := computeAMD64RailIRClobbers(ir, csGP, csFP, csABI, !memSizeReserved)
+		gp = gp.union(em.extraClobberGP)
+		fp = fp.union(em.extraClobberFP)
 		sc.lastRailIRClobber = irCalleeClobber{gp: gp, fp: fp, valid: true}
 	}
 	return f.a.B, f.relocs, internalOff, nil
