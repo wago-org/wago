@@ -4034,7 +4034,9 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 			}
 			pre := &f.blocks[preID]
 			latch := &f.blocks[latchID]
-			if pre.term != irTermJump || pre.succ0 != hdrID || latch.term != irTermJump || latch.succ0 != hdrID {
+			preIsJump := pre.term == irTermJump && pre.succ0 == hdrID
+			preIsBranch := pre.term == irTermBranch && (pre.succ0 == hdrID || pre.succ1 == hdrID) && pre.succ0 != pre.succ1
+			if (!preIsJump && !preIsBranch) || latch.term != irTermJump || latch.succ0 != hdrID {
 				continue
 			}
 			var bodyID, exitID uint16
@@ -4057,8 +4059,21 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 			if body.isLoopHdr || len(body.preds) != 1 || body.preds[0] != hdrID || len(body.phis) != 0 {
 				continue
 			}
-			if len(exit.preds) != 1 || exit.preds[0] != hdrID || len(exit.phis) != 0 {
-				continue
+			exitMultiPred := len(exit.preds) != 1 || exit.preds[0] != hdrID || len(exit.phis) != 0
+			if exitMultiPred {
+				hasHdrPred := false
+				hasLatchPred := false
+				for _, p := range exit.preds {
+					if p == hdrID {
+						hasHdrPred = true
+					}
+					if p == latchID {
+						hasLatchPred = true
+					}
+				}
+				if !hasHdrPred || hasLatchPred {
+					continue
+				}
 			}
 
 			liveHdrNodes := 0
@@ -4266,6 +4281,14 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 					}
 				}
 			}
+			if exitMultiPred {
+				for _, need := range phiNeedsExit {
+					if need {
+						badUse = true
+						break
+					}
+				}
+			}
 			if badUse {
 				continue
 			}
@@ -4328,6 +4351,10 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 			if alwaysEnters {
 				f.blocks[preID].nodes = f.blocks[preID].nodes[:preNodesBefore]
 				f.nodes = f.nodes[:nodesBefore]
+			} else if exitMultiPred || !preIsJump {
+				f.blocks[preID].nodes = f.blocks[preID].nodes[:preNodesBefore]
+				f.nodes = f.nodes[:nodesBefore]
+				continue
 			}
 			latchCond := cloneHdrInto(latchID, true)
 
@@ -4366,11 +4393,36 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 			body.preds = []uint16{hdrID, latchID}
 
 			if alwaysEnters {
-				pre.term = irTermJump
-				pre.succ0 = hdrID
-				pre.succ1 = railIRNoBlock
-				pre.termCond = railIRNoVal
-				exit.preds = []uint16{latchID}
+				if preIsJump {
+					pre.term = irTermJump
+					pre.succ0 = hdrID
+					pre.succ1 = railIRNoBlock
+					pre.termCond = railIRNoVal
+				}
+				if exitMultiPred {
+					for i, p := range exit.preds {
+						if p == hdrID {
+							exit.preds[i] = latchID
+						}
+					}
+					for _, pnid := range exit.phis {
+						if f.nodes[pnid].dead {
+							continue
+						}
+						ep := &f.phis[f.nodes[pnid].arg0]
+						for k := uint16(0); k < ep.inCount; k++ {
+							inp := &f.phiInputs[ep.inStart+uint32(k)]
+							if inp.pred == hdrID {
+								inp.pred = latchID
+								if pi, ok := phiIdxOf[inp.val]; ok {
+									inp.val = phiPairs[pi].nextVal
+								}
+							}
+						}
+					}
+				} else {
+					exit.preds = []uint16{latchID}
+				}
 			} else {
 				pre.term = irTermBranch
 				pre.termCond = preCond
