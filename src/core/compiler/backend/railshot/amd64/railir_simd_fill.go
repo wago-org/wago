@@ -497,6 +497,12 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		} else {
 			var okAddr bool
 			baseNode, baseConst, okAddr = f.matchSIMDConstFillAddr(st.arg0, targetID, hdrID, bodyID, elemSz, addrStep, st.imm32)
+			if !okAddr && isCountDn && ptrPhiID == railIRNoVal {
+				baseNode, baseConst, okAddr = f.matchSIMDConstFillAddr(st.arg0, idxPhiID, hdrID, bodyID, elemSz, addrStep, st.imm32)
+				if okAddr {
+					baseConst += uint32(elemSz)
+				}
+			}
 			if !okAddr {
 				return plan, false
 			}
