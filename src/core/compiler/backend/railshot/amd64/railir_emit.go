@@ -5449,7 +5449,22 @@ func tryCompileRailIR(
 	}
 	if ir.foldSelectBranches() {
 		if ifConverted {
-			ir.forwardDominatedLoads()
+			hasSelLoad := false
+			for _, bid := range ir.rpo {
+				for _, nid := range ir.blocks[bid].nodes {
+					nd := &ir.nodes[nid]
+					if !nd.dead && nd.op == irLoad && nd.arg0 != railIRNoVal && ir.nodes[nd.arg0].op == irSelect {
+						hasSelLoad = true
+						break
+					}
+				}
+				if hasSelLoad {
+					break
+				}
+			}
+			if hasSelLoad {
+				ir.forwardDominatedLoads()
+			}
 		}
 		ir.runDCE()
 		ir.runLocalCSE()
