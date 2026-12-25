@@ -33,17 +33,14 @@ func (f *irFunc) computeRPO() {
 			prunedAny = true
 		}
 	}
-	// Identify cold blocks that unconditionally trap or exit an enclosing loop,
-	// and blocks that contain calls, so RPO places loop-interior hot paths
-	// contiguously as zero-taken-branch fallthroughs and sinks exits/cold calls.
+	// Identify cold blocks that unconditionally reach irTermTrap or a trivial
+	// infinite self-loop trap so we place them after all hot code and keep
+	// hot paths contiguous with zero-taken-branch fallthroughs.
 	hasTrap := false
-	hasLoop := false
 	for i := 0; i < n; i++ {
 		if f.blocks[i].term == irTermTrap || (f.blocks[i].term == irTermJump && f.blocks[i].succ0 == uint16(i)) {
 			hasTrap = true
-		}
-		if f.blocks[i].loopDepth > 0 {
-			hasLoop = true
+			break
 		}
 	}
 	mark := f.tmpArena.Mark()
@@ -78,73 +75,6 @@ func (f *irFunc) computeRPO() {
 			}
 		}
 	}
-	var alwaysExits []bool
-	var blkHasCall []bool
-	if hasLoop {
-		alwaysExits = irArenaMake[bool](f.tmpArena, n)
-		blkHasCall = irArenaMake[bool](f.tmpArena, n)
-		for i := 0; i < n; i++ {
-			b := &f.blocks[i]
-			if b.term == irTermReturn || b.term == irTermTrap {
-				alwaysExits[i] = true
-			}
-			for _, nid := range b.nodes {
-				nd := &f.nodes[nid]
-				if nd.dead {
-					continue
-				}
-				switch nd.op {
-				case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow:
-					blkHasCall[i] = true
-				}
-				if blkHasCall[i] {
-					break
-				}
-			}
-		}
-		for changed := true; changed; {
-			changed = false
-			for i := 0; i < n; i++ {
-				if alwaysExits[i] {
-					continue
-				}
-				b := &f.blocks[i]
-				if b.loopDepth == 0 {
-					continue
-				}
-				switch b.term {
-				case irTermJump:
-					if b.succ0 != railIRNoBlock && (alwaysExits[b.succ0] || f.blocks[b.succ0].loopDepth < b.loopDepth) {
-						alwaysExits[i] = true
-						changed = true
-					}
-				case irTermBranch:
-					if b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock {
-						e0 := alwaysExits[b.succ0] || f.blocks[b.succ0].loopDepth < b.loopDepth
-						e1 := alwaysExits[b.succ1] || f.blocks[b.succ1].loopDepth < b.loopDepth
-						if e0 && e1 {
-							alwaysExits[i] = true
-							changed = true
-						}
-					}
-				}
-			}
-		}
-		for changed := true; changed; {
-			changed = false
-			for i := range f.blocks {
-				b := &f.blocks[i]
-				if blkHasCall[i] || b.isLoopHdr || b.loopDepth == 0 {
-					continue
-				}
-				if b.term == irTermJump && b.succ0 != railIRNoBlock &&
-					f.blocks[b.succ0].loopDepth == b.loopDepth && blkHasCall[b.succ0] {
-					blkHasCall[i] = true
-					changed = true
-				}
-			}
-		}
-	}
 
 	visited := irArenaMake[bool](f.tmpArena, n)
 	post := irArenaCap[uint16](f.tmpArena, n)
@@ -162,40 +92,12 @@ func (f *irFunc) computeRPO() {
 			}
 		case irTermBranch:
 			first, second := b.succ1, b.succ0
-			if b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock {
-				coldScore := func(s uint16) int {
-					if hasTrap && alwaysTrap[s] {
-						return 5
-					}
-					sb := &f.blocks[s]
-					if b.loopDepth > 0 {
-						if sb.loopDepth < b.loopDepth || alwaysExits[s] {
-							return 4
-						}
-						if sb.loopDepth > b.loopDepth {
-							return 0
-						}
-						if blkHasCall[s] {
-							return 3
-						}
-						isBack := (sb.isLoopHdr && sb.loopDepth <= b.loopDepth) ||
-							(len(sb.nodes) <= 4 && ((sb.term == irTermJump && sb.succ0 != railIRNoBlock && f.blocks[sb.succ0].isLoopHdr && f.blocks[sb.succ0].loopDepth <= b.loopDepth) ||
-								(sb.term == irTermBranch && ((sb.succ0 != railIRNoBlock && f.blocks[sb.succ0].isLoopHdr && f.blocks[sb.succ0].loopDepth <= b.loopDepth) ||
-									(sb.succ1 != railIRNoBlock && f.blocks[sb.succ1].isLoopHdr && f.blocks[sb.succ1].loopDepth <= b.loopDepth)))))
-						if !isBack {
-							if len(sb.preds) > 1 {
-								return 2
-							}
-							return 1
-						}
-					}
-					return 0
-				}
-				c0 := coldScore(b.succ0)
-				c1 := coldScore(b.succ1)
-				if c0 > c1 {
+			if hasTrap && b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock {
+				s0Cold := alwaysTrap[b.succ0]
+				s1Cold := alwaysTrap[b.succ1]
+				if s0Cold && !s1Cold {
 					first, second = b.succ0, b.succ1
-				} else if c1 > c0 {
+				} else if !s0Cold && s1Cold {
 					first, second = b.succ1, b.succ0
 				}
 			}
