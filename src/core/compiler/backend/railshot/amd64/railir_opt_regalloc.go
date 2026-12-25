@@ -3405,9 +3405,10 @@ func (f *irFunc) reduceLoopMulIVs(
 	}
 
 	type mulCand struct {
-		nid  uint16
-		iv   ivInfo
-		kVal uint16
+		nid     uint16
+		iv      ivInfo
+		kVal    uint16
+		useNext bool
 	}
 	var cands []mulCand
 	for ri := hdrRPO; ri <= endRPO && len(cands) < 3; ri++ {
@@ -3429,10 +3430,17 @@ func (f *irFunc) reduceLoopMulIVs(
 					continue
 				}
 				var kVal uint16 = railIRNoVal
+				useNext := false
 				if nd.arg0 == iv.phiID && isInv(nd.arg1) {
 					kVal = nd.arg1
 				} else if nd.arg1 == iv.phiID && isInv(nd.arg0) {
 					kVal = nd.arg0
+				} else if nd.arg0 == iv.nextID && isInv(nd.arg1) && dominates(iv.updBlk, bid) {
+					kVal = nd.arg1
+					useNext = true
+				} else if nd.arg1 == iv.nextID && isInv(nd.arg0) && dominates(iv.updBlk, bid) {
+					kVal = nd.arg0
+					useNext = true
 				}
 				if kVal == railIRNoVal {
 					continue
@@ -3446,7 +3454,7 @@ func (f *irFunc) reduceLoopMulIVs(
 						continue
 					}
 				}
-				cands = append(cands, mulCand{nid: nid, iv: iv, kVal: kVal})
+				cands = append(cands, mulCand{nid: nid, iv: iv, kVal: kVal, useNext: useNext})
 				break
 			}
 		}
@@ -3572,7 +3580,11 @@ func (f *irFunc) reduceLoopMulIVs(
 		ub.nodes = newUB
 
 		f.nodes[c.nid].dead = true
-		remap[c.nid] = mPhi
+		rep := mPhi
+		if c.useNext {
+			rep = mNext
+		}
+		remap[c.nid] = rep
 	}
 
 	if len(remap) == 0 {
