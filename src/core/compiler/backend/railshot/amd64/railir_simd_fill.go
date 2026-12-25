@@ -232,7 +232,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	}
 
 	body := &f.blocks[bodyID]
-	if len(body.nodes) == 0 || len(body.nodes) > 56 {
+	if len(body.nodes) == 0 || len(body.nodes) > 128 {
 		return plan, false
 	}
 

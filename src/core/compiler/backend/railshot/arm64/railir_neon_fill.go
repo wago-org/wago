@@ -216,7 +216,7 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 	}
 
 	body := &f.blocks[bodyID]
-	if len(body.nodes) == 0 || len(body.nodes) > 48 {
+	if len(body.nodes) == 0 || len(body.nodes) > 128 {
 		return plan, false
 	}
 
@@ -582,9 +582,12 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 			c1s := int64(int32(f.nodes[limNode].imm64))
 			c0u := uint64(uint32(f.nodes[initVal].imm64))
 			c1u := uint64(uint32(f.nodes[limNode].imm64))
-			minTrips := int64(64) / elemSz
+			minTrips := int64(64) / iterBytes
 			if elemSz == 1 && (step == 1 || step == -1) {
 				minTrips = 16
+			}
+			if minTrips < 1 {
+				minTrips = 1
 			}
 			var trips int64 = -1
 			if !isCountDn && step > 0 {
