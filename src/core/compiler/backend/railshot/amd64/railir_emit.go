@@ -5466,6 +5466,9 @@ func tryCompileRailIR(
 		if ir.hoistPureLoopBoundsChecks(idomValid) {
 			idomValid = false
 			ir.mergeSinglePredBlocks()
+			if ir.rotateTopTestedLoops(false) {
+				ir.runDCE()
+			}
 		}
 		memBelow4GiB := false
 		if mt, ok := m.MemoryType(0); ok && guardMode && mt.MaxByteLimitBelow4GiB() {
@@ -5479,6 +5482,9 @@ func tryCompileRailIR(
 			if ir.hoistPureLoopBoundsChecks(false) {
 				idomValid = false
 				ir.mergeSinglePredBlocks()
+				if ir.rotateTopTestedLoops(false) {
+					ir.runDCE()
+				}
 			}
 		}
 		if promotedDiamond {

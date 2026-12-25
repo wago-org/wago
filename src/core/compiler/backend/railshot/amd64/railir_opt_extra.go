@@ -2726,7 +2726,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 	var curNat uint32
 	natQ := make([]uint16, 0, 16)
 	anyRotated := false
-	for pass := 0; pass < 1; pass++ {
+	for pass := 0; pass < 3; pass++ {
 		if pass > 0 {
 			nBlocks = len(f.blocks)
 			if cap(f.raRPOIdx) < nBlocks {
@@ -2787,14 +2787,26 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 					}
 				}
 			}
-			clear(touched)
+			if len(touched) < nBlocks {
+				touched = make([]bool, nBlocks)
+			} else {
+				clear(touched[:nBlocks])
+			}
+			if len(natEpoch) < nBlocks {
+				natEpoch = make([]uint32, nBlocks)
+			}
 		}
 		rotated := false
+		skippedTouched := false
 		// Walk in reverse RPO so innermost loops rotate before enclosing outer loops!
 		for ri := len(f.rpo) - 1; ri >= 0; ri-- {
 			hdrID := f.rpo[ri]
 			hdr := &f.blocks[hdrID]
-			if !hdr.isLoopHdr || hdr.term != irTermBranch || len(hdr.preds) != 2 || touched[hdrID] {
+			if !hdr.isLoopHdr || hdr.term != irTermBranch || len(hdr.preds) != 2 {
+				continue
+			}
+			if touched[hdrID] {
+				skippedTouched = true
 				continue
 			}
 			if hdr.succ0 == railIRNoBlock || hdr.succ1 == railIRNoBlock || hdr.succ0 == hdr.succ1 ||
@@ -2825,7 +2837,11 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 					latchID = p
 				}
 			}
-			if preID == railIRNoBlock || latchID == railIRNoBlock || touched[preID] || touched[latchID] {
+			if preID == railIRNoBlock || latchID == railIRNoBlock {
+				continue
+			}
+			if touched[preID] || touched[latchID] {
+				skippedTouched = true
 				continue
 			}
 			pre := &f.blocks[preID]
@@ -2848,6 +2864,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				continue
 			}
 			if touched[bodyID] || touched[exitID] {
+				skippedTouched = true
 				continue
 			}
 			body := &f.blocks[bodyID]
@@ -3089,7 +3106,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				continue
 			}
 
-			cloneHdrInto := func(dstBlk uint16, useNext bool) uint16 {
+			cloneNodesInto := func(dstBlk uint16, srcNodes []uint16, srcCond uint16, useNext bool) uint16 {
 				subMap := make(map[uint16]uint16, len(phiPairs)+liveHdrNodes)
 				for _, pp := range phiPairs {
 					if useNext {
@@ -3107,7 +3124,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 					}
 					return v
 				}
-				for _, nid := range hdr.nodes {
+				for _, nid := range srcNodes {
 					orig := f.nodes[nid]
 					if orig.dead {
 						continue
@@ -3130,12 +3147,12 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 					f.blocks[dstBlk].nodes = append(f.blocks[dstBlk].nodes, newID)
 					subMap[nid] = newID
 				}
-				return mapV(hdr.termCond)
+				return mapV(srcCond)
 			}
 
 			preNodesBefore := len(f.blocks[preID].nodes)
 			nodesBefore := len(f.nodes)
-			preCond := cloneHdrInto(preID, false)
+			preCond := cloneNodesInto(preID, hdr.nodes, hdr.termCond, false)
 			knownPre, preTaken := evalConstCond(preCond)
 			if knownPre && preTaken != condTrueEntersBody {
 				// Roll back cloned nodes for 0-trip constant loop.
@@ -3144,20 +3161,57 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				continue
 			}
 			alwaysEnters := knownPre && preTaken == condTrueEntersBody
+			guardInHdr := false
 			if alwaysEnters {
 				f.blocks[preID].nodes = f.blocks[preID].nodes[:preNodesBefore]
 				f.nodes = f.nodes[:nodesBefore]
-			} else if exitMultiPred || !preIsJump {
+			} else if exitMultiPred {
 				f.blocks[preID].nodes = f.blocks[preID].nodes[:preNodesBefore]
 				f.nodes = f.nodes[:nodesBefore]
 				continue
+			} else if !preIsJump {
+				f.blocks[preID].nodes = f.blocks[preID].nodes[:preNodesBefore]
+				f.nodes = f.nodes[:nodesBefore]
+				if len(f.blocks) >= railIRMaxBlocks-4 {
+					continue
+				}
+				guardInHdr = true
 			}
-			latchCond := cloneHdrInto(latchID, true)
+			origHdrNodes := hdr.nodes
+			origHdrCond := hdr.termCond
+			latchCond := cloneNodesInto(latchID, origHdrNodes, origHdrCond, true)
 
-			for _, nid := range hdr.nodes {
+			var prehdrID uint16 = hdrID
+			var guardCond uint16 = preCond
+			if guardInHdr {
+				prehdrID = uint16(len(f.blocks))
+				f.blocks = append(f.blocks, irBlock{
+					id:         prehdrID,
+					loopDepth:  pre.loopDepth,
+					loopEndBlk: railIRNoBlock,
+					preds:      []uint16{hdrID},
+					term:       irTermJump,
+					termCond:   railIRNoVal,
+					succ0:      bodyID,
+					succ1:      railIRNoBlock,
+				})
+				touched = append(touched, true)
+				natEpoch = append(natEpoch, 0)
+				pre = &f.blocks[preID]
+				hdr = &f.blocks[hdrID]
+				body = &f.blocks[bodyID]
+				latch = &f.blocks[latchID]
+				exit = &f.blocks[exitID]
+				hdr.nodes = nil
+				guardCond = cloneNodesInto(hdrID, origHdrNodes, origHdrCond, false)
+			}
+
+			for _, nid := range origHdrNodes {
 				f.nodes[nid].dead = true
 			}
-			hdr.nodes = hdr.nodes[:0]
+			if !guardInHdr {
+				hdr.nodes = hdr.nodes[:0]
+			}
 			body.phis = hdr.phis
 			hdr.phis = nil
 			body.isLoopHdr = true
@@ -3175,61 +3229,76 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				for k := uint16(0); k < p.inCount; k++ {
 					inp := &f.phiInputs[p.inStart+uint32(k)]
 					if inp.pred == preID {
-						inp.pred = hdrID
+						inp.pred = prehdrID
 					}
 				}
 			}
 
-			hdr.term = irTermJump
-			hdr.succ0 = bodyID
-			hdr.succ1 = railIRNoBlock
-			hdr.termCond = railIRNoVal
-			hdr.preds = []uint16{preID}
-
-			body.preds = []uint16{hdrID, latchID}
-
-			if alwaysEnters {
-				if preIsJump {
-					pre.term = irTermJump
-					pre.succ0 = hdrID
-					pre.succ1 = railIRNoBlock
-					pre.termCond = railIRNoVal
+			if guardInHdr {
+				hdr.term = irTermBranch
+				hdr.termCond = guardCond
+				if condTrueEntersBody {
+					hdr.succ0 = prehdrID
+					hdr.succ1 = exitID
+				} else {
+					hdr.succ0 = exitID
+					hdr.succ1 = prehdrID
 				}
-				if exitMultiPred {
-					for i, p := range exit.preds {
-						if p == hdrID {
-							exit.preds[i] = latchID
-						}
+				hdr.preds = []uint16{preID}
+				body.preds = []uint16{prehdrID, latchID}
+				exit.preds = []uint16{hdrID, latchID}
+			} else {
+				hdr.term = irTermJump
+				hdr.succ0 = bodyID
+				hdr.succ1 = railIRNoBlock
+				hdr.termCond = railIRNoVal
+				hdr.preds = []uint16{preID}
+
+				body.preds = []uint16{hdrID, latchID}
+
+				if alwaysEnters {
+					if preIsJump {
+						pre.term = irTermJump
+						pre.succ0 = hdrID
+						pre.succ1 = railIRNoBlock
+						pre.termCond = railIRNoVal
 					}
-					for _, pnid := range exit.phis {
-						if f.nodes[pnid].dead {
-							continue
+					if exitMultiPred {
+						for i, p := range exit.preds {
+							if p == hdrID {
+								exit.preds[i] = latchID
+							}
 						}
-						ep := &f.phis[f.nodes[pnid].arg0]
-						for k := uint16(0); k < ep.inCount; k++ {
-							inp := &f.phiInputs[ep.inStart+uint32(k)]
-							if inp.pred == hdrID {
-								inp.pred = latchID
-								if pi, ok := phiIdxOf[inp.val]; ok {
-									inp.val = phiPairs[pi].nextVal
+						for _, pnid := range exit.phis {
+							if f.nodes[pnid].dead {
+								continue
+							}
+							ep := &f.phis[f.nodes[pnid].arg0]
+							for k := uint16(0); k < ep.inCount; k++ {
+								inp := &f.phiInputs[ep.inStart+uint32(k)]
+								if inp.pred == hdrID {
+									inp.pred = latchID
+									if pi, ok := phiIdxOf[inp.val]; ok {
+										inp.val = phiPairs[pi].nextVal
+									}
 								}
 							}
 						}
+					} else {
+						exit.preds = []uint16{latchID}
 					}
 				} else {
-					exit.preds = []uint16{latchID}
+					pre.term = irTermBranch
+					pre.termCond = preCond
+					if condTrueEntersBody {
+						pre.succ0 = hdrID
+						pre.succ1 = exitID
+					} else {
+						pre.succ0 = exitID
+						pre.succ1 = hdrID
+					}
+					exit.preds = []uint16{preID, latchID}
 				}
-			} else {
-				pre.term = irTermBranch
-				pre.termCond = preCond
-				if condTrueEntersBody {
-					pre.succ0 = hdrID
-					pre.succ1 = exitID
-				} else {
-					pre.succ0 = exitID
-					pre.succ1 = hdrID
-				}
-				exit.preds = []uint16{preID, latchID}
 			}
 
 			latch.term = irTermBranch
@@ -3242,6 +3311,10 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				latch.succ1 = bodyID
 			}
 
+			guardPred := preID
+			if guardInHdr {
+				guardPred = hdrID
+			}
 			var exitRemap map[uint16]uint16
 			for pi, pp := range phiPairs {
 				if !phiNeedsExit[pi] {
@@ -3257,7 +3330,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				phiIdx := uint16(len(f.phis))
 				inStart := uint32(len(f.phiInputs))
 				f.phiInputs = append(f.phiInputs,
-					irPhiInput{pred: preID, val: pp.initVal},
+					irPhiInput{pred: guardPred, val: pp.initVal},
 					irPhiInput{pred: latchID, val: pp.nextVal},
 				)
 				exID := uint16(len(f.nodes))
@@ -3357,6 +3430,9 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 		}
 		anyRotated = true
 		f.computeRPO()
+		if !skippedTouched {
+			break
+		}
 	}
 	return anyRotated
 }
