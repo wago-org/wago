@@ -7381,11 +7381,24 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 			pick := regNone
 			pickedHole := false
+			activeWeight := iv.weight
 			// Try bidirectional Phi coalescing hint first.
 			if tgt := phiTargetOf[iv.val]; tgt != railIRNoVal {
 				if hr := f.nodes[tgt].physReg; hr != regNone && (!iv.crossCall || !clob.has(hr)) {
 					if !usedMask.has(hr) {
 						pick = hr
+						if f.nodes[tgt].op == irPhi && f.blocks[f.nodes[tgt].block].isLoopHdr {
+							// Preserve the loop-header Phi's spill-cost density on its coalesced
+							// backedge continuation so short-lived temps do not evict it and
+							// break backedge coalescing.
+							tSpan := uint64(ivEnd[tgt] - ivStart[tgt] + 64)
+							if tSpan > 256 {
+								tSpan = 256
+							}
+							if tw := (valWeight[tgt] * 1024) / tSpan; tw > activeWeight {
+								activeWeight = tw
+							}
+						}
 					} else if regCount[hr] == 1 && f.nodes[tgt].op == irPhi && lastRealUse[tgt] <= iv.start {
 						// Zero-move loop backedge Phi coalescing: tgt's last real use is at or
 						// before iv.start (e.g. i_next = phi_i + 1) and tgt is not live-out of
@@ -7557,7 +7570,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				f.nodes[iv.val].physReg = pick
 				regCount[pick]++
 				usedMask = usedMask.add(pick)
-				active = append(active, activeItem{ivIdx: idx, val: iv.val, end: iv.end, weight: iv.weight, reg: pick})
+				active = append(active, activeItem{ivIdx: idx, val: iv.val, end: iv.end, weight: activeWeight, reg: pick})
 				if isFloat {
 					if calleeSavedFP.has(pick) {
 						f.usedCSFP = f.usedCSFP.add(pick)
@@ -11059,48 +11072,152 @@ func (f *irFunc) clusterCondSelects() {
 }
 
 // splitLoopExitBackedgeVals inserts LCSSA irCopy nodes in the unique dedicated
-// exit block of single-block call-free loops for any loop-carried backedge
-// value that also escapes beyond the exit block (e.g. across subsequent loops
-// or calls). Splitting the live range at loop exit lets the inner loop's
-// backedge value coalesce directly into its header Phi register instead of
-// spilling and reloading on every iteration of the inner loop.
+// exit block of call-free natural loops for any loop-carried backedge value
+// that also escapes beyond the exit block (e.g. across subsequent loops or
+// calls). Splitting the live range at loop exit lets the inner loop's backedge
+// value coalesce directly into its header Phi register instead of spilling and
+// reloading on every iteration of the inner loop.
 func (f *irFunc) splitLoopExitBackedgeVals() {
 	if !f.hasAnyLoop || len(f.phis) == 0 || len(f.nodes) >= railIRMaxNodes-64 {
 		return
 	}
 	nNodes := len(f.nodes)
 	nBlks := len(f.blocks)
-	var candHdr, candExit []uint16
+	rpoIdx := make([]int, nBlks)
+	for i := range rpoIdx {
+		rpoIdx[i] = -1
+	}
+	for i, bid := range f.rpo {
+		rpoIdx[bid] = i
+	}
+
+	type candLoop struct {
+		hdrID  uint16
+		exitID uint16
+		depth  uint8
+		inLoop []bool
+	}
+	var loops []candLoop
+	var candLoopIdx []int16
 	nCands := 0
+	var mark []int
+	epoch := 0
+	var stack []uint16
 
 	for _, hdrID := range f.rpo {
+		if len(loops) >= 32 {
+			break
+		}
 		hdr := &f.blocks[hdrID]
-		if !hdr.isLoopHdr || len(hdr.phis) == 0 || hdr.term != irTermBranch {
+		if !hdr.isLoopHdr || len(hdr.phis) == 0 {
 			continue
 		}
-		var exitID uint16 = railIRNoBlock
-		if hdr.succ0 == hdrID && hdr.succ1 != hdrID && hdr.succ1 != railIRNoBlock {
-			exitID = hdr.succ1
-		} else if hdr.succ1 == hdrID && hdr.succ0 != hdrID && hdr.succ0 != railIRNoBlock {
-			exitID = hdr.succ0
-		} else {
+		hdrRPO := rpoIdx[hdrID]
+		if hdrRPO < 0 {
 			continue
 		}
-		eb := &f.blocks[exitID]
-		if len(eb.preds) != 1 || eb.preds[0] != hdrID || len(eb.phis) != 0 {
-			continue
+		if mark == nil {
+			mark = make([]int, nBlks)
 		}
-		hasCall := false
-		for _, nid := range hdr.nodes {
-			op := f.nodes[nid].op
-			if !f.nodes[nid].dead && (op == irCall || op == irCallIndirect) {
-				hasCall = true
+		epoch++
+		mark[hdrID] = epoch
+		stack = stack[:0]
+		loopBlks := []uint16{hdrID}
+		for _, p := range hdr.preds {
+			if rpoIdx[p] >= hdrRPO && f.blocks[p].loopDepth >= hdr.loopDepth && mark[p] != epoch {
+				mark[p] = epoch
+				stack = append(stack, p)
+				loopBlks = append(loopBlks, p)
+			}
+		}
+		tooBig := false
+		for len(stack) > 0 {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for _, p := range f.blocks[cur].preds {
+				if rpoIdx[p] < 0 {
+					continue
+				}
+				if mark[p] != epoch {
+					mark[p] = epoch
+					stack = append(stack, p)
+					loopBlks = append(loopBlks, p)
+					if len(loopBlks) > 128 {
+						tooBig = true
+						break
+					}
+				}
+			}
+			if tooBig {
 				break
 			}
 		}
-		if hasCall {
+		if tooBig {
 			continue
 		}
+
+		// Verify single-entry natural loop, call-free body, and unique dedicated single-pred exit.
+		valid := true
+		var exitID uint16 = railIRNoBlock
+		for _, bid := range loopBlks {
+			b := &f.blocks[bid]
+			if bid != hdrID {
+				for _, p := range b.preds {
+					if rpoIdx[p] >= 0 && mark[p] != epoch {
+						valid = false
+						break
+					}
+				}
+				if !valid {
+					break
+				}
+			}
+			for _, nid := range b.nodes {
+				op := f.nodes[nid].op
+				if !f.nodes[nid].dead && (op == irCall || op == irCallIndirect) {
+					valid = false
+					break
+				}
+			}
+			if !valid {
+				break
+			}
+			checkSucc := func(s uint16) bool {
+				if s == railIRNoBlock || mark[s] == epoch {
+					return true
+				}
+				if exitID == railIRNoBlock {
+					exitID = s
+					return true
+				}
+				return exitID == s
+			}
+			if !checkSucc(b.succ0) || !checkSucc(b.succ1) {
+				valid = false
+				break
+			}
+			if b.term == irTermBrTable {
+				for k := uint32(0); k < b.tableCount; k++ {
+					if !checkSucc(f.tableTargets[b.tableStart+k]) {
+						valid = false
+						break
+					}
+				}
+				if !valid {
+					break
+				}
+			}
+		}
+		if !valid || exitID == railIRNoBlock {
+			continue
+		}
+		eb := &f.blocks[exitID]
+		if len(eb.preds) != 1 || mark[eb.preds[0]] != epoch || len(eb.phis) != 0 {
+			continue
+		}
+		exitPred := eb.preds[0]
+
+		loopIdx := int16(-1)
 		for _, pnid := range hdr.phis {
 			pnd := &f.nodes[pnid]
 			if pnd.dead || pnd.op != irPhi {
@@ -11109,27 +11226,37 @@ func (f *irFunc) splitLoopExitBackedgeVals() {
 			pd := &f.phis[pnd.arg0]
 			for k := uint16(0); k < pd.inCount; k++ {
 				inp := f.phiInputs[pd.inStart+uint32(k)]
-				if inp.pred != hdrID || inp.val == railIRNoVal || int(inp.val) >= nNodes {
+				// Require backedge from exitPred so inp.val is guaranteed to dominate exitID.
+				if inp.pred != exitPred || inp.val == railIRNoVal || int(inp.val) >= nNodes {
 					continue
 				}
 				vn := &f.nodes[inp.val]
-				if vn.dead || vn.block != hdrID || vn.op.isConst() ||
-					vn.op == irPhi || vn.op == irParam || vn.op == irHostBase || vn.op == irHostConstBase ||
+				if vn.dead || mark[vn.block] != epoch || vn.op.isConst() ||
+					(vn.op == irPhi && vn.block == hdrID) ||
+					vn.op == irParam || vn.op == irHostBase || vn.op == irHostConstBase ||
 					vn.typ == mtNone || vn.typ == mtV128 {
 					continue
 				}
-				if candHdr == nil {
-					candHdr = make([]uint16, nNodes)
-					candExit = make([]uint16, nNodes)
-					for i := range candHdr {
-						candHdr[i] = railIRNoBlock
-						candExit[i] = railIRNoBlock
+				if candLoopIdx == nil {
+					candLoopIdx = make([]int16, nNodes)
+					for i := range candLoopIdx {
+						candLoopIdx[i] = -1
 					}
 				}
-				if candHdr[inp.val] == railIRNoBlock {
-					candHdr[inp.val] = hdrID
-					candExit[inp.val] = exitID
-					nCands++
+				if loopIdx < 0 {
+					inL := make([]bool, nBlks)
+					for _, lb := range loopBlks {
+						inL[lb] = true
+					}
+					loopIdx = int16(len(loops))
+					loops = append(loops, candLoop{hdrID: hdrID, exitID: exitID, depth: hdr.loopDepth, inLoop: inL})
+				}
+				prev := candLoopIdx[inp.val]
+				if prev < 0 || hdr.loopDepth > loops[prev].depth {
+					if prev < 0 {
+						nCands++
+					}
+					candLoopIdx[inp.val] = loopIdx
 				}
 			}
 		}
@@ -11144,8 +11271,8 @@ func (f *irFunc) splitLoopExitBackedgeVals() {
 		if v == railIRNoVal || int(v) >= nNodes {
 			return
 		}
-		ch := candHdr[v]
-		if ch != railIRNoBlock && bid != ch && bid != candExit[v] {
+		li := candLoopIdx[v]
+		if li >= 0 && !loops[li].inLoop[bid] && bid != loops[li].exitID {
 			if !escapes[v] {
 				escapes[v] = true
 				anyEsc = true
@@ -11179,8 +11306,8 @@ func (f *irFunc) splitLoopExitBackedgeVals() {
 			for k := uint16(0); k < pd.inCount; k++ {
 				inp := f.phiInputs[pd.inStart+uint32(k)]
 				if inp.val != railIRNoVal && int(inp.val) < nNodes {
-					ch := candHdr[inp.val]
-					if ch != railIRNoBlock && inp.pred != ch && inp.pred != railIRNoBlock {
+					li := candLoopIdx[inp.val]
+					if li >= 0 && inp.pred != railIRNoBlock && !loops[li].inLoop[inp.pred] {
 						if !escapes[inp.val] {
 							escapes[inp.val] = true
 							anyEsc = true
@@ -11206,7 +11333,7 @@ func (f *irFunc) splitLoopExitBackedgeVals() {
 		if len(f.nodes) >= railIRMaxNodes-32 {
 			break
 		}
-		ex := candExit[v]
+		ex := loops[candLoopIdx[v]].exitID
 		vn := &f.nodes[v]
 		cID := uint16(len(f.nodes))
 		f.nodes = append(f.nodes, irNode{
@@ -11233,7 +11360,7 @@ func (f *irFunc) splitLoopExitBackedgeVals() {
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		sub := func(v uint16) uint16 {
-			if v != railIRNoVal && int(v) < nNodes && remap[v] != railIRNoVal && bid != candHdr[v] {
+			if v != railIRNoVal && int(v) < nNodes && remap[v] != railIRNoVal && !loops[candLoopIdx[v]].inLoop[bid] {
 				return remap[v]
 			}
 			return v
@@ -11257,7 +11384,7 @@ func (f *irFunc) splitLoopExitBackedgeVals() {
 			for k := uint16(0); k < pd.inCount; k++ {
 				inp := &f.phiInputs[pd.inStart+uint32(k)]
 				v := inp.val
-				if v != railIRNoVal && int(v) < nNodes && remap[v] != railIRNoVal && inp.pred != candHdr[v] {
+				if v != railIRNoVal && int(v) < nNodes && remap[v] != railIRNoVal && inp.pred != railIRNoBlock && !loops[candLoopIdx[v]].inLoop[inp.pred] {
 					inp.val = remap[v]
 				}
 			}
