@@ -5437,7 +5437,8 @@ func tryCompileRailIR(
 		}
 	}
 	allowCondStore := len(m.Memories) == 0 || !m.Memories[0].Shared
-	if ir.ifConvertDiamonds(allowCondStore) {
+	ifConverted := ir.ifConvertDiamonds(allowCondStore)
+	if ifConverted {
 		idomValid = false
 		if ir.mergeSinglePredBlocks() {
 			idomValid = false
@@ -5447,6 +5448,9 @@ func tryCompileRailIR(
 		}
 	}
 	if ir.foldSelectBranches() {
+		if ifConverted {
+			ir.forwardDominatedLoads()
+		}
 		ir.runDCE()
 		ir.runLocalCSE()
 	}

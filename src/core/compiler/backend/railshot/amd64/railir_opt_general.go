@@ -1223,6 +1223,143 @@ func (f *irFunc) forwardDominatedLoads() {
 			}
 
 			if matchID == railIRNoVal {
+				// Forward speculative select-guarded loads produced by ifConvertDiamonds:
+				// load2 = load(select(tAddr, fAddr, cond)) used exclusively as arg0 of
+				// select(load2, _, cond), when an earlier load1 in the same block already
+				// loaded tAddr under a condition implied by cond (and fAddr was also loaded).
+				if int(loadAddr) < len(f.nodes) && f.nodes[loadAddr].op == irSelect {
+					selA := &f.nodes[loadAddr]
+					cond := selA.arg2
+					tAddr, fAddr := selA.arg0, selA.arg1
+					if cond != railIRNoVal && tAddr != railIRNoVal && fAddr != railIRNoVal {
+						condImplies := func(c, req uint16) bool {
+							if c == req {
+								return true
+							}
+							if int(c) < len(f.nodes) && f.nodes[c].op == irI32And {
+								return f.nodes[c].arg0 == req || f.nodes[c].arg1 == req
+							}
+							return false
+						}
+						var candLoad1 uint16 = railIRNoVal
+						fAddrSafe := false
+						for j := idx - 1; j >= 0; j-- {
+							pid := b.nodes[j]
+							pn := &f.nodes[pid]
+							if pn.dead {
+								continue
+							}
+							if isMemBarrier(pn.op) || pn.op == irStore {
+								break
+							}
+							if pn.op == irLoad && (pn.sub&irMemFlagMask) == 0 && pn.arg0 != railIRNoVal {
+								pSub := pn.sub &^ irMemFlagMask
+								pSz := uint32(irMemSizeBytes(pSub))
+								if !fAddrSafe && pSz >= loadSz && sameAddr(pn.arg0, pn.imm32, fAddr, loadOff) {
+									fAddrSafe = true
+								}
+								if candLoad1 == railIRNoVal && pSub == loadSub && pn.typ == loadTyp {
+									if sameAddr(pn.arg0, pn.imm32, tAddr, loadOff) {
+										candLoad1 = pid
+									} else if int(pn.arg0) < len(f.nodes) && f.nodes[pn.arg0].op == irSelect {
+										s1 := &f.nodes[pn.arg0]
+										if s1.arg2 != railIRNoVal {
+											if condImplies(cond, s1.arg2) && sameAddr(s1.arg0, pn.imm32, tAddr, loadOff) {
+												candLoad1 = pid
+												if sameAddr(s1.arg1, pn.imm32, fAddr, loadOff) {
+													fAddrSafe = true
+												}
+											} else if int(s1.arg2) < len(f.nodes) && f.nodes[s1.arg2].op == irI32Eqz &&
+												condImplies(cond, f.nodes[s1.arg2].arg0) && sameAddr(s1.arg1, pn.imm32, tAddr, loadOff) {
+												candLoad1 = pid
+												if sameAddr(s1.arg0, pn.imm32, fAddr, loadOff) {
+													fAddrSafe = true
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+						if candLoad1 != railIRNoVal && fAddrSafe {
+							onlyCondSel := true
+							var selUses [4]uint16
+							nSelUses := 0
+							for _, ubid := range f.rpo {
+								ub := &f.blocks[ubid]
+								if ub.termCond == nid {
+									onlyCondSel = false
+									break
+								}
+								for _, upid := range ub.phis {
+									if f.nodes[upid].dead {
+										continue
+									}
+									up := &f.phis[f.nodes[upid].arg0]
+									for k := uint16(0); k < up.inCount; k++ {
+										if f.phiInputs[up.inStart+uint32(k)].val == nid {
+											onlyCondSel = false
+											break
+										}
+									}
+									if !onlyCondSel {
+										break
+									}
+								}
+								if !onlyCondSel {
+									break
+								}
+								for _, unid := range ub.nodes {
+									un := &f.nodes[unid]
+									if un.dead || un.op.isConst() || un.op == irPhi {
+										continue
+									}
+									usesNid := false
+									switch un.op {
+									case irCall, irCallIndirect:
+										for k := uint16(0); k < un.arg1; k++ {
+											if f.extraArgs[un.arg0+k] == nid {
+												usesNid = true
+												break
+											}
+										}
+										if un.op == irCallIndirect && un.arg2 == nid {
+											usesNid = true
+										}
+									case irSelect, irMemCopy, irMemFill:
+										usesNid = un.arg0 == nid || un.arg1 == nid || un.arg2 == nid
+									case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+									case irLoad:
+										usesNid = un.arg0 == nid || (un.sub&irMemConstBaseFlag != 0 && un.arg2 == nid)
+									case irStore:
+										usesNid = un.arg0 == nid || un.arg1 == nid || (un.sub&irMemConstBaseFlag != 0 && un.arg2 == nid)
+									default:
+										usesNid = un.arg0 == nid || (un.arg1 == nid && un.op != irCopy && un.op != irHostBase && un.op != irGlobalSet && un.op != irSpillGap && un.op != irI32Eqz && un.op != irI64Eqz)
+									}
+									if !usesNid {
+										continue
+									}
+									if ubid == bid && un.op == irSelect && un.arg0 == nid && un.arg1 != nid && un.arg2 == cond && nSelUses < len(selUses) {
+										selUses[nSelUses] = unid
+										nSelUses++
+									} else {
+										onlyCondSel = false
+										break
+									}
+								}
+								if !onlyCondSel {
+									break
+								}
+							}
+							if onlyCondSel && nSelUses > 0 {
+								for k := 0; k < nSelUses; k++ {
+									f.nodes[selUses[k]].arg0 = candLoad1
+								}
+								f.nodes[nid].dead = true
+							}
+						}
+					}
+				}
 				continue
 			}
 			// Exact match (load CSE or store-to-load forwarding).
