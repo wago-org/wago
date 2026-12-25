@@ -1766,6 +1766,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 		return errRailIRFallback // imports fall back to Level 1
 	}
 	ft, ok := b.m.LocalFuncType(localIdx)
+	regABI := ok && sigFitsRegABI(ft) && len(ft.Results) <= 1
 	if !ok || (!sigFitsRegABI(ft) && !sigFitsRailIRWrapperABI(ft)) || len(ft.Results) > 1 {
 		return errRailIRFallback
 	}
@@ -1788,6 +1789,8 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 		maxInlineBytes := 256
 		if b.inlineDepth >= 3 {
 			maxInlineBytes = 48
+		} else if !regABI && b.loopDepth > 0 && b.inlineDepth == 0 {
+			maxInlineBytes = 2048
 		} else if b.loopDepth >= 2 {
 			maxInlineBytes = 640
 		} else if b.loopDepth > 0 || b.inHotCaller {
@@ -1827,6 +1830,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				}
 			}
 			allowThis := okInline && ((calleeCalls == 0 && calleeLoops == 0) ||
+				(!regABI && b.loopDepth > 0 && b.inlineDepth == 0 && calleeCalls == 0 && len(c.BodyBytes) <= 2048) ||
 				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && len(c.BodyBytes) <= 48) ||
 				(calleeCalls < 0 && calleeLoops == 0 && b.inlineDepth < 2 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 512) || (b.inHotCaller && len(c.BodyBytes) <= 256))) ||
 				(calleeLoops > 0 && calleeCalls == 0 && b.inlineDepth == 0 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 256) || len(c.BodyBytes) <= 160)) ||
@@ -1838,7 +1842,11 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				for _, lr := range c.Locals.Runs {
 					nLoc += int(lr.Count)
 				}
-				if nLoc <= 48 && len(b.valStack) >= p {
+				maxLoc := 48
+				if !regABI && b.loopDepth > 0 && b.inlineDepth == 0 {
+					maxLoc = 96
+				}
+				if nLoc <= maxLoc && len(b.valStack) >= p {
 					lTypes := make([]machineType, 0, nLoc)
 					typesOK := true
 					for _, pt := range ft.Params {

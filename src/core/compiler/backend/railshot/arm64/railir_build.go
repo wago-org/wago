@@ -2568,7 +2568,9 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 			isRec = false
 		}
 		maxInlineBytes := 256
-		if b.loopDepth >= 2 {
+		if !regABI && b.loopDepth > 0 && b.inlineDepth == 0 {
+			maxInlineBytes = 2048
+		} else if b.loopDepth >= 2 {
 			maxInlineBytes = 640
 		} else if b.loopDepth > 0 || b.inHotCaller {
 			maxInlineBytes = 512
@@ -2607,6 +2609,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				}
 			}
 			allowThis := okInline && ((calleeCalls == 0 && calleeLoops == 0) ||
+				(!regABI && b.loopDepth > 0 && b.inlineDepth == 0 && calleeCalls == 0 && len(c.BodyBytes) <= 2048) ||
 				(allowSelfOnce && calleeLoops == 0 && calleeCalls <= 4) ||
 				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && len(c.BodyBytes) <= 48) ||
 				(calleeCalls < 0 && calleeLoops == 0 && b.inlineDepth < 2 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 512) || (b.inHotCaller && len(c.BodyBytes) <= 256))) ||
@@ -2619,7 +2622,11 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				for _, lr := range c.Locals.Runs {
 					nLoc += int(lr.Count)
 				}
-				if nLoc <= 48 && len(b.valStack) >= p {
+				maxLoc := 48
+				if !regABI && b.loopDepth > 0 && b.inlineDepth == 0 {
+					maxLoc = 96
+				}
+				if nLoc <= maxLoc && len(b.valStack) >= p {
 					lTypes := irArenaCap[machineType](b.fn.tmpArena, nLoc)
 					typesOK := true
 					for _, pt := range ft.Params {
