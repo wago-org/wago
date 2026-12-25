@@ -939,7 +939,7 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 						cost += opCost
 						maxC := 5
 						if head.loopDepth > 0 {
-							maxC = 6
+							maxC = 8
 						}
 						if selectChainOnly && (!oneArm || head.loopDepth > 0) {
 							maxC = 20
