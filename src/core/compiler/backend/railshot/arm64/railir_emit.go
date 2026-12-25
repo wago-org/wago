@@ -674,6 +674,11 @@ func (e *irEmitter) loadFP(v uint16, scratch Reg) Reg {
 			return scratch
 		}
 		if e.scratchFPVal[otherSlot] == v {
+			// scratch == 15 is always the second or sole FP operand, so returning
+			// V1 directly never conflicts with a subsequent loadFP(..., 1).
+			if scratch == 15 {
+				return otherReg
+			}
 			if nd.typ == mtV128 {
 				e.f.a.NeonMov16b(scratch, otherReg)
 			} else {
@@ -1568,6 +1573,36 @@ func (e *irEmitter) computeUsesAndFusions() {
 					if sn := &e.ir.nodes[tc]; sn.op == irSelect && sn.arg2 == nid && sn.arg0 != nid && sn.arg1 != nid &&
 						!(sn.arg0 != railIRNoVal && int(sn.arg0) < len(e.fused) && e.fused[sn.arg0]) {
 						usesFound++
+					} else if (sn.op == irI32And || sn.op == irI32Or) &&
+						sn.arg0 != railIRNoVal && sn.arg1 != railIRNoVal &&
+						int(sn.arg0) < len(e.fused) && int(sn.arg1) < len(e.fused) &&
+						e.fused[sn.arg0] && e.fused[sn.arg1] {
+						isZeroTestOfNid := func(argID uint16) bool {
+							an := &e.ir.nodes[argID]
+							if an.op == irI32Eqz && an.arg0 == nid {
+								return true
+							}
+							if (an.op == irI32Eq || an.op == irI32Ne) && an.arg0 == nid &&
+								an.arg1 != railIRNoVal && e.ir.nodes[an.arg1].op == irConstI32 && e.ir.nodes[an.arg1].imm64 == 0 {
+								return true
+							}
+							return false
+						}
+						// Must not be consumed by tryEmitUnsignedRangeCheck / tryEmitSignedRangeCheck
+						// (those only match compares of a value against non-zero bounds or both bounds,
+						// never irI32Eqz, and for irI32Eq/Ne against 0 they return false).
+						otherNotUsesNid := func(argID uint16) bool {
+							if argID == nid {
+								return false
+							}
+							an := &e.ir.nodes[argID]
+							return an.arg0 != nid && an.arg1 != nid && an.arg2 != nid
+						}
+						if isZeroTestOfNid(sn.arg0) && otherNotUsesNid(sn.arg1) {
+							usesFound++
+						} else if isZeroTestOfNid(sn.arg1) && otherNotUsesNid(sn.arg0) {
+							usesFound++
+						}
 					}
 				}
 			}
@@ -2602,6 +2637,23 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 	prevBoolValid, prevBoolNode, prevBoolCond := e.flagsBoolValid, e.flagsBoolNode, e.flagsBoolCond
 	e.flagsBoolValid = false
 	nd := &e.ir.nodes[v]
+	matchesPrevBool := func(argID uint16) bool {
+		if !prevBoolValid || argID == railIRNoVal {
+			return false
+		}
+		if argID == prevBoolNode {
+			return true
+		}
+		an := &e.ir.nodes[argID]
+		if an.op == irI32Eqz && an.arg0 == prevBoolNode {
+			return true
+		}
+		if (an.op == irI32Eq || an.op == irI32Ne) && an.arg0 == prevBoolNode &&
+			an.arg1 != railIRNoVal && e.ir.nodes[an.arg1].op == irConstI32 && e.ir.nodes[an.arg1].imm64 == 0 {
+			return true
+		}
+		return false
+	}
 	switch nd.op {
 	case irI32Or:
 		if int(nd.arg0) < len(e.fused) && int(nd.arg1) < len(e.fused) && e.fused[nd.arg0] && e.fused[nd.arg1] {
@@ -2613,7 +2665,12 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 			}
 		}
 		a0, a1 := nd.arg0, nd.arg1
-		if e.preferSwapCmpForCCMP(a0, a1) {
+		if matchesPrevBool(a0) {
+			e.flagsBoolValid = prevBoolValid
+		} else if matchesPrevBool(a1) {
+			a0, a1 = a1, a0
+			e.flagsBoolValid = prevBoolValid
+		} else if e.preferSwapCmpForCCMP(a0, a1) {
 			a0, a1 = a1, a0
 		}
 		cc1 := e.emitCompareToFlags(a0)
@@ -2627,7 +2684,12 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 				return cc
 			}
 			a0, a1 := nd.arg0, nd.arg1
-			if e.preferSwapCmpForCCMP(a0, a1) {
+			if matchesPrevBool(a0) {
+				e.flagsBoolValid = prevBoolValid
+			} else if matchesPrevBool(a1) {
+				a0, a1 = a1, a0
+				e.flagsBoolValid = prevBoolValid
+			} else if e.preferSwapCmpForCCMP(a0, a1) {
 				a0, a1 = a1, a0
 			}
 			cc1 := e.emitCompareToFlags(a0)
@@ -2647,6 +2709,9 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 		e.f.a.TstReg(r0, r1, true)
 		return a64.CondNE
 	case irI32Eqz:
+		if prevBoolValid && prevBoolNode == nd.arg0 {
+			return prevBoolCond ^ 1
+		}
 		if int(nd.arg0) < len(e.fused) && e.fused[nd.arg0] && e.ir.nodes[nd.arg0].op == irSelect {
 			e.flagsBoolValid = prevBoolValid
 			return e.emitCompareToFlags(nd.arg0) ^ 1
@@ -2659,6 +2724,13 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 		e.emitCmpImmCached(r, 0, true, false)
 		return a64.CondEQ
 	case irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU:
+		if prevBoolValid && prevBoolNode == nd.arg0 && (nd.op == irI32Eq || nd.op == irI32Ne) &&
+			e.ir.nodes[nd.arg1].op == irConstI32 && e.ir.nodes[nd.arg1].imm64 == 0 {
+			if nd.op == irI32Eq {
+				return prevBoolCond ^ 1
+			}
+			return prevBoolCond
+		}
 		r0 := e.loadGP(nd.arg0, X1)
 		bNd := &e.ir.nodes[nd.arg1]
 		cc := irIntCond(nd.op)
