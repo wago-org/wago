@@ -215,13 +215,18 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 
 		preGuaranteesPos := func(nID uint16, isSigned bool) bool {
 			pb := &f.blocks[preID]
+			enterBlk := hdrID
+			if pb.term == irTermJump && len(pb.preds) == 1 && int(pb.preds[0]) < nBlocks {
+				enterBlk = preID
+				pb = &f.blocks[pb.preds[0]]
+			}
 			if pb.term != irTermBranch || pb.termCond == railIRNoVal {
 				return false
 			}
 			var trueEnters bool
-			if pb.succ0 == hdrID && pb.succ1 != hdrID {
+			if pb.succ0 == enterBlk && pb.succ1 != enterBlk {
 				trueEnters = true
-			} else if pb.succ1 == hdrID && pb.succ0 != hdrID {
+			} else if pb.succ1 == enterBlk && pb.succ0 != enterBlk {
 				trueEnters = false
 			} else {
 				return false
@@ -551,9 +556,9 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			hasAdd := false
 			if idxVal != ivPhi {
 				inNd := &f.nodes[idxVal]
-				if limIsConst && (ivStep&(ivStep-1)) == 0 && !inNd.dead && inNd.op == irI32Sub && inNd.arg1 == ivPhi && isLoopInvI32(inNd.arg0) {
+				if (limIsConst || ivStep == 1) && (ivStep&(ivStep-1)) == 0 && !inNd.dead && inNd.op == irI32Sub && inNd.arg1 == ivPhi && isLoopInvI32(inNd.arg0) {
 					subBase = inNd.arg0
-				} else if limIsConst && (ivStep&(ivStep-1)) == 0 {
+				} else if (limIsConst || ivStep == 1) && (ivStep&(ivStep-1)) == 0 {
 					ab, ao, okA := matchAddIV(idxVal)
 					if !okA {
 						continue
@@ -641,6 +646,10 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			}
 
 			emitSpan := func() uint16 {
+				if !limIsConst {
+					c1 := addConst(1)
+					return addNode(irNode{op: irI32Sub, typ: mtI32, arg0: limNode, arg1: c1, arg2: railIRNoVal})
+				}
 				if ivInitConst {
 					exactMax := ivInitVal + ((limNConst-1-ivInitVal)/ivStep)*ivStep
 					return addConst(uint32(exactMax - ivInitVal))
