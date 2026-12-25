@@ -1532,7 +1532,9 @@ func (e *irEmitter) computeUsesAndFusions() {
 					continue
 				}
 				if mn.op == irSelect {
-					if mn.arg2 == nid && mn.arg0 != nid && mn.arg1 != nid {
+					if (mn.arg2 == nid || (mn.arg2 != railIRNoVal && int(mn.arg2) < n && e.fused[mn.arg2] &&
+						e.ir.nodes[mn.arg2].op == irI32Eqz && e.ir.nodes[mn.arg2].arg0 == nid)) &&
+						mn.arg0 != nid && mn.arg1 != nid {
 						usesFound++
 						if usesFound == int(e.useCount[nid]) {
 							break

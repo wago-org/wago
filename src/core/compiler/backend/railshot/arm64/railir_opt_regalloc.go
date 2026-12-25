@@ -8823,30 +8823,22 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 		if !hasHdrLoad && !constTrapSafe {
 			continue
 		}
-		// Also verify no partial/mismatched-width loads overlap sr in natBlks,
-		// and no unknown-base load in latchID appears after sr.nid.
+		// Also verify no partial/mismatched-width loads of the same base overlap sr
+		// in natBlks. Because sr.nid stays in place (write-through), unknown-base loads
+		// after sr.nid still observe the exact updated memory value.
 		loadOK := true
 		hasAnyLoad := hasHdrLoad
 		for _, bid := range natBlks {
 			if alwaysTraps[bid] {
 				continue
 			}
-			afterSt := false
 			for _, nid := range f.blocks[bid].nodes {
-				if bid == effLatchID && nid == sr.nid {
-					afterSt = true
-					continue
-				}
 				nd := &f.nodes[nid]
 				if nd.dead || nd.op != irLoad {
 					continue
 				}
 				cb, co := unwrapBaseConst(nd.arg0)
 				if cb != sr.base {
-					if afterSt {
-						loadOK = false
-						break
-					}
 					continue
 				}
 				lOff := co + nd.imm32
