@@ -898,7 +898,8 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 								opCost = 2
 							}
 						}
-						if nd.op != irSelect && !nd.op.isCompare() {
+						if nd.op != irSelect && !nd.op.isCompare() &&
+							nd.op != irI32And && nd.op != irI32Or && nd.op != irI32Xor && nd.op != irI32Eqz {
 							selectChainOnly = false
 						}
 						cost += opCost
@@ -906,8 +907,8 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 						if head.loopDepth > 0 {
 							maxC = 6
 						}
-						if !oneArm && selectChainOnly {
-							maxC = 14
+						if selectChainOnly && (!oneArm || head.loopDepth > 0) {
+							maxC = 20
 						}
 						if cost > maxC {
 							return false, 0
@@ -942,7 +943,7 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 						ok1, c1 := isPureArm(s1, mID, false)
 						maxSum := 6
 						if c0 > 5 || c1 > 5 {
-							maxSum = 15
+							maxSum = 22
 						}
 						if ok0 && ok1 && c0+c1 <= maxSum {
 							thenID, elseID, mergeID = s0, s1, mID
@@ -955,7 +956,7 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 			if mergeID == railIRNoBlock {
 				maxOneArm := 3
 				if head.loopDepth > 0 {
-					maxOneArm = 6
+					maxOneArm = 20 // non-select-chain arms are already capped at 6 in isPureArm
 				}
 				if b0.term == irTermJump && b0.succ0 == s1 && !deadBlk[s1] {
 					m := &f.blocks[s1]
