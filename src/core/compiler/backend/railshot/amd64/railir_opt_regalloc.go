@@ -6607,6 +6607,13 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		if nd.op.isConst() || (nd.op == irGlobalGet && nd.sub != 0 && !nd.typ.isFloat()) {
 			// Constants and read-only globals are cheaper to rematerialize than spilling a mutable value.
 			w = (w + 1) / 2
+		} else if hasHighFanout && (nd.op == irI32Add || nd.op == irI32Sub || nd.op == irI64Add || nd.op == irI64Sub) &&
+			nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && int(nd.arg0) < nNodes && int(nd.arg1) < nNodes &&
+			gepBaseFanout[nd.arg0] >= 3 && f.nodes[nd.arg1].op.isConst() && ivEnd[v]-ivStart[v] >= 32 {
+			// High-fanout base+const GEPs (e.g. shadow-stack frame slots) rematerialize
+			// via 1-insn LEA when evicted; discount their spill weight so mutable loop
+			// variables win registers over address offsets.
+			w = (w + 3) / 4
 		}
 		if w == 0 {
 			w = 1
