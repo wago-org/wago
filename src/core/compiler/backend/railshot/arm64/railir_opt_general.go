@@ -4264,3 +4264,200 @@ func (f *irFunc) markNonTrappingDivs() {
 		}
 	}
 }
+
+// foldConstantBoolLoopPhis proves by induction that a loop-carried running/flag
+// Phi initialized to a non-zero constant C (e.g. `running = 1`) whose backedge
+// value can only be 0 or phi (via `select(0, phi, c)` or `and(phi, bool)`) and
+// whose backedge is only taken when backVal != 0 must equal C on every iteration.
+// Replacing phi with C eliminates redundant flag Phis, selects, and compares.
+func (f *irFunc) foldConstantBoolLoopPhis() bool {
+	if !f.hasAnyLoop || len(f.rpo) < 2 {
+		return false
+	}
+	rpoIdx := make([]int, len(f.blocks))
+	for i := range rpoIdx {
+		rpoIdx[i] = -1
+	}
+	for i, bid := range f.rpo {
+		rpoIdx[bid] = i
+	}
+	isConstZero := func(v uint16) bool {
+		return v != railIRNoVal && int(v) < len(f.nodes) && f.nodes[v].op == irConstI32 && uint32(f.nodes[v].imm64) == 0
+	}
+	isBool01 := func(v uint16) bool {
+		if v == railIRNoVal || int(v) >= len(f.nodes) {
+			return false
+		}
+		nd := &f.nodes[v]
+		if nd.op == irConstI32 && (nd.imm64 == 0 || nd.imm64 == 1) {
+			return true
+		}
+		return nd.op.isCompare() || nd.op == irI32Eqz || nd.op == irI64Eqz
+	}
+	var impliesNonZero func(expr, target uint16, wantTrue bool, cVal int32, depth int) bool
+	impliesNonZero = func(expr, target uint16, wantTrue bool, cVal int32, depth int) bool {
+		if depth > 6 || expr == railIRNoVal || int(expr) >= len(f.nodes) {
+			return false
+		}
+		if expr == target {
+			return wantTrue
+		}
+		nd := &f.nodes[expr]
+		if nd.dead {
+			return false
+		}
+		switch nd.op {
+		case irCopy:
+			return impliesNonZero(nd.arg0, target, wantTrue, cVal, depth+1)
+		case irI32Eqz:
+			return impliesNonZero(nd.arg0, target, !wantTrue, cVal, depth+1)
+		case irI32Ne:
+			if wantTrue && ((nd.arg0 == target && isConstZero(nd.arg1)) || (nd.arg1 == target && isConstZero(nd.arg0))) {
+				return true
+			}
+		case irI32Eq:
+			if !wantTrue && ((nd.arg0 == target && isConstZero(nd.arg1)) || (nd.arg1 == target && isConstZero(nd.arg0))) {
+				return true
+			}
+		case irI32GtS:
+			if wantTrue && cVal > 0 && nd.arg0 == target && isConstZero(nd.arg1) {
+				return true
+			}
+		case irI32LeS:
+			if !wantTrue && cVal > 0 && nd.arg0 == target && isConstZero(nd.arg1) {
+				return true
+			}
+		case irI32LtS:
+			if wantTrue && cVal > 0 && nd.arg1 == target && isConstZero(nd.arg0) {
+				return true
+			}
+		case irI32GeS:
+			if !wantTrue && cVal > 0 && nd.arg1 == target && isConstZero(nd.arg0) {
+				return true
+			}
+		case irI32And:
+			if wantTrue {
+				return impliesNonZero(nd.arg0, target, true, cVal, depth+1) ||
+					impliesNonZero(nd.arg1, target, true, cVal, depth+1)
+			}
+		}
+		return false
+	}
+
+	var rewrites map[uint16]uint16
+	for _, hdrID := range f.rpo {
+		hdr := &f.blocks[hdrID]
+		if !hdr.isLoopHdr || len(hdr.preds) != 2 || len(hdr.phis) == 0 {
+			continue
+		}
+		hdrRPO := rpoIdx[hdrID]
+		var preID, latchID uint16 = railIRNoBlock, railIRNoBlock
+		for _, p := range hdr.preds {
+			pr := rpoIdx[p]
+			if pr < 0 {
+				continue
+			}
+			if pr < hdrRPO {
+				preID = p
+			} else {
+				latchID = p
+			}
+		}
+		if preID == railIRNoBlock || latchID == railIRNoBlock {
+			continue
+		}
+		lb := &f.blocks[latchID]
+		if lb.term != irTermBranch || lb.termCond == railIRNoVal || (lb.succ0 == hdrID) == (lb.succ1 == hdrID) {
+			continue
+		}
+		backOnTrue := lb.succ0 == hdrID
+
+		for _, pnid := range hdr.phis {
+			pnd := &f.nodes[pnid]
+			if pnd.dead || pnd.op != irPhi || pnd.typ != mtI32 {
+				continue
+			}
+			pd := &f.phis[pnd.arg0]
+			if pd.inCount != 2 {
+				continue
+			}
+			var initV, backV uint16 = railIRNoVal, railIRNoVal
+			for k := uint16(0); k < pd.inCount; k++ {
+				inp := f.phiInputs[pd.inStart+uint32(k)]
+				if inp.pred == preID {
+					initV = inp.val
+				} else if inp.pred == latchID {
+					backV = inp.val
+				}
+			}
+			if initV == railIRNoVal || backV == railIRNoVal || int(initV) >= len(f.nodes) || int(backV) >= len(f.nodes) {
+				continue
+			}
+			if f.nodes[initV].op != irConstI32 {
+				continue
+			}
+			cVal := int32(f.nodes[initV].imm64)
+			if cVal == 0 {
+				continue
+			}
+			bn := &f.nodes[backV]
+			if bn.dead {
+				continue
+			}
+			isZeroOrPhi := false
+			switch bn.op {
+			case irSelect:
+				if (bn.arg0 == pnid && isConstZero(bn.arg1)) || (bn.arg1 == pnid && isConstZero(bn.arg0)) {
+					isZeroOrPhi = true
+				}
+			case irI32And:
+				if cVal == 1 && ((bn.arg0 == pnid && isBool01(bn.arg1)) || (bn.arg1 == pnid && isBool01(bn.arg0))) {
+					isZeroOrPhi = true
+				}
+			}
+			if !isZeroOrPhi {
+				continue
+			}
+			if !impliesNonZero(lb.termCond, backV, backOnTrue, cVal, 0) {
+				continue
+			}
+			if rewrites == nil {
+				rewrites = make(map[uint16]uint16, 4)
+			}
+			rewrites[pnid] = initV
+			pnd.dead = true
+		}
+	}
+	if len(rewrites) == 0 {
+		return false
+	}
+	remap := func(v uint16) uint16 {
+		if nv, ok := rewrites[v]; ok {
+			return nv
+		}
+		return v
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.termCond != railIRNoVal {
+			b.termCond = remap(b.termCond)
+		}
+		for _, pnid := range b.phis {
+			if f.nodes[pnid].dead {
+				continue
+			}
+			pd := &f.phis[f.nodes[pnid].arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				inp := &f.phiInputs[pd.inStart+uint32(k)]
+				inp.val = remap(inp.val)
+			}
+		}
+		for _, nid := range b.nodes {
+			if f.nodes[nid].dead {
+				continue
+			}
+			f.remapNodeArgs(&f.nodes[nid], remap)
+		}
+	}
+	return true
+}

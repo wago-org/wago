@@ -9575,6 +9575,12 @@ func tryCompileRailIR(
 				}
 			}
 		}
+		if ir.foldConstantBoolLoopPhis() {
+			ir.foldUnrolledConstants()
+			ir.foldSelectBranches()
+			ir.runDCE()
+			ir.runLocalCSE()
+		}
 		if ir.distributeLoopAddrShifts() {
 			ir.runDCE()
 		}
