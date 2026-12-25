@@ -1589,6 +1589,9 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 			if v == railIRNoVal {
 				return true
 			}
+			if f.nodes[v].op.isConst() && f.nodes[v].remat {
+				return true
+			}
 			defBlk := f.nodes[v].block
 			return defBlk != hdrID && dominates(defBlk, preID)
 		}
