@@ -440,7 +440,7 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 					break
 				}
 				// Dynamic non-negative init proven < nS with power-of-2 step (e.g. outer loop IV).
-				if isTopTested && cmpOp != irI32Ne && (step&(step-1)) == 0 && proveNonNegLt(initV, nS) {
+				if cmpOp != irI32Ne && (step&(step-1)) == 0 && proveNonNegLt(initV, nS) {
 					ivPhi = pnid
 					ivInit = initV
 					ivInitConst = false

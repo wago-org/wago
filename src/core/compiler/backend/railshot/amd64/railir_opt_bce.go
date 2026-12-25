@@ -424,7 +424,7 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 					limNConst = nS
 					break
 				}
-				if isTopTested && cmpOp != irI32Ne && (step&(step-1)) == 0 && proveNonNegLt(initV, nS) {
+				if cmpOp != irI32Ne && (step&(step-1)) == 0 && proveNonNegLt(initV, nS) {
 					ivPhi = pnid
 					ivInit = initV
 					ivInitConst = false

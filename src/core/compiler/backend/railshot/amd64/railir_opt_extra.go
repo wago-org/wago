@@ -3071,7 +3071,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 			// (since hdr.nodes will be retired/deleted).
 			hdrNodeSet := make(map[uint16]bool, liveHdrNodes)
 			for _, nid := range hdr.nodes {
-				if !f.nodes[nid].dead {
+				if !f.nodes[nid].dead && !f.nodes[nid].op.isConst() {
 					hdrNodeSet[nid] = true
 				}
 			}
@@ -3329,11 +3329,25 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				guardCond = cloneNodesInto(hdrID, origHdrNodes, origHdrCond, false)
 			}
 
+			constDstID := preID
+			if guardInHdr {
+				constDstID = hdrID
+			}
+			var keepConsts []uint16
 			for _, nid := range origHdrNodes {
-				f.nodes[nid].dead = true
+				if !f.nodes[nid].dead && f.nodes[nid].op.isConst() {
+					f.nodes[nid].block = constDstID
+					keepConsts = append(keepConsts, nid)
+				} else {
+					f.nodes[nid].dead = true
+				}
 			}
 			if !guardInHdr {
 				hdr.nodes = hdr.nodes[:0]
+			}
+			if len(keepConsts) > 0 {
+				dstB := &f.blocks[constDstID]
+				dstB.nodes = append(keepConsts, dstB.nodes...)
 			}
 			body.phis = hdr.phis
 			hdr.phis = nil
