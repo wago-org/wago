@@ -3867,18 +3867,47 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 				b.pushVal(id)
 				return nil
 			}
+			// Fold i32.eqz(x %s 2^k) -> i32.eqz(x & (2^k - 1)) for positive pow2.
+			if an.op == irI32RemS && an.arg1 != railIRNoVal && b.fn.nodes[an.arg1].op == irConstI32 {
+				if d := int32(b.fn.nodes[an.arg1].imm64); d > 0 && (d&(d-1)) == 0 {
+					mask, err := b.addConst(irConstI32, mtI32, uint64(d-1))
+					if err != nil {
+						return err
+					}
+					a, err = b.addGVNNode(irNode{op: irI32And, typ: mtI32, arg0: an.arg0, arg1: mask}, false)
+					if err != nil {
+						return err
+					}
+				}
+			}
 		}
-		if uop == irI64Eqz && b.fn.nodes[a].op == irConstI64 {
-			var res uint64
-			if b.fn.nodes[a].imm64 == 0 {
-				res = 1
+		if uop == irI64Eqz {
+			an := &b.fn.nodes[a]
+			if an.op == irConstI64 {
+				var res uint64
+				if an.imm64 == 0 {
+					res = 1
+				}
+				id, err := b.addConst(irConstI32, mtI32, res)
+				if err != nil {
+					return err
+				}
+				b.pushVal(id)
+				return nil
 			}
-			id, err := b.addConst(irConstI32, mtI32, res)
-			if err != nil {
-				return err
+			// Fold i64.eqz(x %s 2^k) -> i64.eqz(x & (2^k - 1)) for positive pow2.
+			if an.op == irI64RemS && an.arg1 != railIRNoVal && b.fn.nodes[an.arg1].op == irConstI64 {
+				if d := int64(b.fn.nodes[an.arg1].imm64); d > 0 && (d&(d-1)) == 0 {
+					mask, err := b.addConst(irConstI64, mtI64, uint64(d-1))
+					if err != nil {
+						return err
+					}
+					a, err = b.addGVNNode(irNode{op: irI64And, typ: mtI64, arg0: an.arg0, arg1: mask}, false)
+					if err != nil {
+						return err
+					}
+				}
 			}
-			b.pushVal(id)
-			return nil
 		}
 		if an := &b.fn.nodes[a]; an.op.isConst() {
 			var cop irOp
@@ -4410,12 +4439,40 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 					id, err := b.addGVNNode(irNode{op: inv, typ: mtI32, arg0: ln.arg0, arg1: ln.arg1}, false)
 					return id, true, err
 				}
+				if ln.op == irI32RemS && ln.arg1 != railIRNoVal && b.fn.nodes[ln.arg1].op == irConstI32 {
+					if d := int32(b.fn.nodes[ln.arg1].imm64); d > 0 && (d&(d-1)) == 0 {
+						mask, err := b.addConst(irConstI32, mtI32, uint64(d-1))
+						if err != nil {
+							return railIRNoVal, false, err
+						}
+						lhs, err = b.addGVNNode(irNode{op: irI32And, typ: mtI32, arg0: ln.arg0, arg1: mask}, false)
+						if err != nil {
+							return railIRNoVal, false, err
+						}
+					}
+				}
 				id, err := b.addGVNNode(irNode{op: irI32Eqz, typ: mtI32, arg0: lhs}, false)
 				return id, true, err
 			}
 		case irI32Ne:
-			if c == 0 && (ln.op == irI32Eqz || ln.op == irI64Eqz || (ln.op >= irI32Eq && ln.op <= irI64GeU)) {
-				return lhs, true, nil
+			if c == 0 {
+				if ln.op == irI32Eqz || ln.op == irI64Eqz || (ln.op >= irI32Eq && ln.op <= irI64GeU) {
+					return lhs, true, nil
+				}
+				if ln.op == irI32RemS && ln.arg1 != railIRNoVal && b.fn.nodes[ln.arg1].op == irConstI32 {
+					if d := int32(b.fn.nodes[ln.arg1].imm64); d > 0 && (d&(d-1)) == 0 {
+						mask, err := b.addConst(irConstI32, mtI32, uint64(d-1))
+						if err != nil {
+							return railIRNoVal, false, err
+						}
+						andID, err := b.addGVNNode(irNode{op: irI32And, typ: mtI32, arg0: ln.arg0, arg1: mask}, false)
+						if err != nil {
+							return railIRNoVal, false, err
+						}
+						id, err := b.addGVNNode(irNode{op: irI32Ne, typ: mtI32, arg0: andID, arg1: rhs}, false)
+						return id, true, err
+					}
+				}
 			}
 		case irI32And:
 			if c == 0 {

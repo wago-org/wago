@@ -9313,6 +9313,18 @@ func tryCompileRailIR(
 		}
 	}
 	ir.memMinBytes = memMinBytes
+	if sc != nil && len(sc.globalInitOnlyWriter) > 0 && funcIdx >= 0 {
+		giw := sc.globalInitOnlyWriter
+		for i := range ir.nodes {
+			nd := &ir.nodes[i]
+			if !nd.dead && nd.op == irGlobalGet && nd.sub == 0 && int(nd.imm32) < len(giw) {
+				w := giw[nd.imm32]
+				if w == -1 || (w >= 0 && w != int32(funcIdx)) {
+					nd.sub = 1
+				}
+			}
+		}
+	}
 	ir.elimRedundantZeroExt()
 	ir.runDCE()
 	ir.runLocalCSE()
@@ -9361,18 +9373,6 @@ func tryCompileRailIR(
 	}
 	if sc != nil && len(sc.privateGlobalOwner) > 0 {
 		ir.promotePrivateGlobals(funcIdx, sc.privateGlobalOwner, modGlobals)
-	}
-	if sc != nil && len(sc.globalInitOnlyWriter) > 0 && funcIdx >= 0 {
-		giw := sc.globalInitOnlyWriter
-		for i := range ir.nodes {
-			nd := &ir.nodes[i]
-			if !nd.dead && nd.op == irGlobalGet && nd.sub == 0 && int(nd.imm32) < len(giw) {
-				w := giw[nd.imm32]
-				if w == -1 || (w >= 0 && w != int32(funcIdx)) {
-					nd.sub = 1
-				}
-			}
-		}
 	}
 	ir.forwardLocalGlobals()
 	if ir.mergeSinglePredBlocks() {

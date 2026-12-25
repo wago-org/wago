@@ -306,7 +306,30 @@ func (f *irFunc) runDCE() {
 				continue
 			}
 			if !nd.op.isPure() && nd.op != irLoad && nd.op != irGlobalGet && nd.op != irMemSize {
-				mark(nid)
+				// Integer div/rem with a non-trapping constant divisor never traps and can be DCE'd.
+				neverTraps := false
+				if nd.arg1 != railIRNoVal && int(nd.arg1) < n {
+					dNd := &f.nodes[nd.arg1]
+					switch nd.op {
+					case irI32DivU, irI32RemU, irI32RemS:
+						neverTraps = dNd.op == irConstI32 && uint32(dNd.imm64) != 0
+					case irI32DivS:
+						if dNd.op == irConstI32 {
+							d := int32(dNd.imm64)
+							neverTraps = d != 0 && d != -1
+						}
+					case irI64DivU, irI64RemU, irI64RemS:
+						neverTraps = dNd.op == irConstI64 && dNd.imm64 != 0
+					case irI64DivS:
+						if dNd.op == irConstI64 {
+							d := int64(dNd.imm64)
+							neverTraps = d != 0 && d != -1
+						}
+					}
+				}
+				if !neverTraps {
+					mark(nid)
+				}
 			} else if nd.op == irLoad {
 				// Linear-memory loads may trap OOB; keep them live unless provably in-bounds
 				// (constant guest address + load size <= memMinBytes).

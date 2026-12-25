@@ -1004,6 +1004,15 @@ func (f *irFunc) forwardDominatedLoads() {
 		}
 		return v, 0, false
 	}
+	var writtenGlobals uint64
+	if !f.hasAnyCall {
+		for i := range f.nodes {
+			nd := &f.nodes[i]
+			if !nd.dead && nd.op == irGlobalSet && nd.imm32 < 64 {
+				writtenGlobals |= 1 << nd.imm32
+			}
+		}
+	}
 	var sameExpr func(a, b uint16, depth int) bool
 	sameExpr = func(a, b uint16, depth int) bool {
 		if a == b {
@@ -1021,6 +1030,14 @@ func (f *irFunc) forwardDominatedLoads() {
 			return uint32(na.imm64) == uint32(nb.imm64)
 		case irConstI64:
 			return na.imm64 == nb.imm64
+		case irGlobalGet:
+			if na.imm32 != nb.imm32 {
+				return false
+			}
+			if na.sub != 0 && nb.sub != 0 {
+				return true
+			}
+			return !f.hasAnyCall && na.imm32 < 64 && (writtenGlobals&(1<<na.imm32)) == 0
 		case irCopy:
 			return sameExpr(na.arg0, nb.arg0, depth-1)
 		case irI32Add, irI32Mul, irI32And, irI32Or, irI32Xor:
