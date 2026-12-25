@@ -516,7 +516,7 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 				case irI32LtU, irI32LtS, irI32Ne:
 					return cmpOp, condNd.arg1, true
 				case irI32LeS, irI32LeU:
-					if twoBlock && sp.step == 1 {
+					if allowZero && sp.step == 1 {
 						return cmpOp, condNd.arg1, true
 					}
 				}
@@ -527,11 +527,11 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 				case irI32GtS:
 					return irI32LtS, condNd.arg0, true
 				case irI32GeU:
-					if twoBlock && sp.step == 1 {
+					if allowZero && sp.step == 1 {
 						return irI32LeU, condNd.arg0, true
 					}
 				case irI32GeS:
-					if twoBlock && sp.step == 1 {
+					if allowZero && sp.step == 1 {
 						return irI32LeS, condNd.arg0, true
 					}
 				case irI32Ne:
@@ -2490,7 +2490,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	}
 	exitBlk := uint16(railIRNoBlock)
 	canSkipTail := false
-	if !plan.twoBlock && !plan.preIncCond && (plan.step == 1 || plan.cmpOp == irI32Ne) {
+	if !plan.twoBlock && !plan.preIncCond && plan.cmpOp != irI32LeS && plan.cmpOp != irI32LeU && (plan.step == 1 || plan.cmpOp == irI32Ne) {
 		okPhis := make([]uint16, 0, 2+plan.nAcc)
 		okPhis = append(okPhis, plan.idxPhiID, plan.ptrBPhiID)
 		for i := 0; i < plan.nAcc; i++ {

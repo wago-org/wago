@@ -281,7 +281,7 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 			}
 			lim = condNd.arg0
 		}
-		isValidCmp := op == irI32LtS || op == irI32LtU || op == irI32Ne || (twoBlock && st == 1 && (op == irI32LeS || op == irI32LeU))
+		isValidCmp := op == irI32LtS || op == irI32LtU || op == irI32Ne || (st == 1 && (op == irI32LeS || op == irI32LeU))
 		if (!implicitZero && lim == railIRNoVal) || !isValidCmp {
 			continue
 		}
@@ -1154,7 +1154,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 	// when idxReg reaches lim (zero remaining iterations), jumping straight to exitBlk.
 	var exitBlk uint16 = railIRNoBlock
 	canSkipTail := false
-	if !plan.twoBlock {
+	if !plan.twoBlock && plan.cmpOp != irI32LeS && plan.cmpOp != irI32LeU {
 		hb := &f.blocks[bid]
 		eb := hb.succ1
 		if eb == bid {

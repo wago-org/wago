@@ -5885,12 +5885,28 @@ func tryCompileRailIR(
 			if b.term == irTermBranch && !b.termOvf && b.termCond != railIRNoVal {
 				for {
 					cn := &ir.nodes[b.termCond]
-					if cn.dead || cn.op != irI32Eqz || cn.arg0 == railIRNoVal || !ir.nodes[cn.arg0].op.isCompare() {
+					if cn.dead {
 						break
 					}
-					b.termCond = cn.arg0
-					b.succ0, b.succ1 = b.succ1, b.succ0
-					unwrappedEqz = true
+					if cn.op == irI32Eqz && cn.arg0 != railIRNoVal && ir.nodes[cn.arg0].op.isCompare() {
+						b.termCond = cn.arg0
+						b.succ0, b.succ1 = b.succ1, b.succ0
+						unwrappedEqz = true
+						continue
+					}
+					// Unwrap boolean-vs-zero compares on 0/1 compare results:
+					// gt_s(b, 0) / gt_u(b, 0) / ne(b, 0) -> b; le_s(b, 0) / le_u(b, 0) / eq(b, 0) -> !b.
+					if (cn.op == irI32GtS || cn.op == irI32GtU || cn.op == irI32Ne || cn.op == irI32LeS || cn.op == irI32LeU || cn.op == irI32Eq) &&
+						cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal &&
+						ir.nodes[cn.arg0].op.isCompare() && ir.nodes[cn.arg1].op == irConstI32 && ir.nodes[cn.arg1].imm64 == 0 {
+						b.termCond = cn.arg0
+						if cn.op == irI32LeS || cn.op == irI32LeU || cn.op == irI32Eq {
+							b.succ0, b.succ1 = b.succ1, b.succ0
+						}
+						unwrappedEqz = true
+						continue
+					}
+					break
 				}
 			}
 		}
