@@ -2954,12 +2954,14 @@ func (e *irEmitter) emitNode(nid uint16) {
 		// Branchless AVX FP select:
 		// 1) Exact IEEE-754 min/max: select(a, b, a < b) -> VMIN, select(a, b, a > b) -> VMAX,
 		//    select(b, a, a < b) -> VMAX(b, a), select(b, a, a > b) -> VMIN(b, a).
+		//    Valid even when cond has multiple uses (e.g. argmax/argmin: best + idx) because
+		//    a and b are operands of nd itself and VMIN/VMAX preserves EFLAGS for sibling selects!
 		// 2) General FP-compare select: VCMPSS/VCMPSD + VBLENDVPS/VBLENDVPD (zero branch mispredicts!).
-		if nd.typ.isFloat() && e.f.cpuHas(shared.AMD64AVX) && e.fused[nd.arg2] && e.useCount[nd.arg2] == 1 {
+		if nd.typ.isFloat() && e.f.cpuHas(shared.AMD64AVX) && nd.arg2 != railIRNoVal {
 			cnd := &e.ir.nodes[nd.arg2]
 			isF64 := nd.typ == mtF64
 			cmpF64 := cnd.op >= irF64Eq && cnd.op <= irF64Ge
-			if cnd.op.isOrderedFloatCompare() && cmpF64 == isF64 &&
+			if !cnd.dead && cnd.op.isOrderedFloatCompare() && cmpF64 == isF64 &&
 				!e.fused[cnd.arg0] && !e.fused[cnd.arg1] {
 				d := e.destFP(nd, 0)
 				isLt := cnd.op == irF32Lt || cnd.op == irF64Lt
@@ -2996,7 +2998,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 				// Only when at least one of (arg0, arg1) is in a register so XMM0 holds the mask safely.
 				tReg := e.ir.nodes[nd.arg0].physReg
 				fReg := e.ir.nodes[nd.arg1].physReg
-				if tReg != regNone || fReg != regNone {
+				if e.fused[nd.arg2] && e.useCount[nd.arg2] == 1 && (tReg != regNone || fReg != regNone) {
 					var imm byte
 					switch cnd.op {
 					case irF32Lt, irF64Lt:
