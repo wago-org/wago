@@ -3249,7 +3249,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				}
 				for _, nid := range srcNodes {
 					orig := f.nodes[nid]
-					if orig.dead {
+					if orig.dead || orig.op.isConst() {
 						continue
 					}
 					c := orig
@@ -3638,7 +3638,7 @@ func (f *irFunc) unrollCountedLoops() bool {
 			}
 			if !nd.op.isConst() {
 				liveBody++
-				if liveBody > 24 {
+				if liveBody > 40 {
 					okBody = false
 					break
 				}
@@ -3779,9 +3779,9 @@ func (f *irFunc) unrollCountedLoops() bool {
 				break
 			}
 		}
-		fullUnroll := exactTrips >= 2 && exactTrips <= 9 && int64(liveBody)*exactTrips <= 128 &&
+		fullUnroll := exactTrips >= 2 && exactTrips <= 12 && int64(liveBody)*exactTrips <= 320 &&
 			len(f.nodes)+int(exactTrips)*len(hdr.nodes)+32 < railIRMaxNodes
-		if !fullUnroll && !(exactTrips >= 4 && exactTrips%2 == 0) {
+		if !fullUnroll && !(liveBody <= 24 && exactTrips >= 4 && exactTrips%2 == 0) {
 			continue
 		}
 
