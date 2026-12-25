@@ -1107,6 +1107,56 @@ func (e *irEmitter) computeUsesAndFusions() {
 		return true
 	}
 
+	tryFuseLoadForCmp := func(b *irBlock, bid uint16, useIdx int, cnd *irNode) {
+		switch cnd.op {
+		case irI32Eqz:
+			if cnd.arg0 != railIRNoVal && int(cnd.arg0) < n && !e.fused[cnd.arg0] {
+				if !tryFuseLoad(b, bid, useIdx, cnd.arg0, irMemI8U, true) &&
+					!tryFuseLoad(b, bid, useIdx, cnd.arg0, irMemI8S, true) {
+					tryFuseLoad(b, bid, useIdx, cnd.arg0, irMemI32, true)
+				}
+			}
+		case irI64Eqz:
+			if cnd.arg0 != railIRNoVal && int(cnd.arg0) < n && !e.fused[cnd.arg0] {
+				tryFuseLoad(b, bid, useIdx, cnd.arg0, irMemI64, true)
+			}
+		default:
+			if cnd.arg0 == cnd.arg1 || e.fused[cnd.arg0] || e.fused[cnd.arg1] {
+				return
+			}
+			wantSub := irMemI32
+			if cnd.op >= irI64Eq {
+				wantSub = irMemI64
+			}
+			if tryFuseLoad(b, bid, useIdx, cnd.arg1, wantSub, true) || tryFuseLoad(b, bid, useIdx, cnd.arg0, wantSub, true) {
+				return
+			}
+			if cnd.op >= irI32Eq && cnd.op <= irI32GeU {
+				// Fuse 8-bit load compared against an in-range immediate into CMP byte [mem], imm8.
+				var ldCand, constCand uint16 = railIRNoVal, railIRNoVal
+				if e.ir.nodes[cnd.arg1].op == irConstI32 && !e.ir.nodes[cnd.arg0].op.isConst() {
+					ldCand, constCand = cnd.arg0, cnd.arg1
+				} else if e.ir.nodes[cnd.arg0].op == irConstI32 && !e.ir.nodes[cnd.arg1].op.isConst() {
+					ldCand, constCand = cnd.arg1, cnd.arg0
+				}
+				if ldCand != railIRNoVal {
+					imm := uint32(e.ir.nodes[constCand].imm64)
+					isEqNe := cnd.op == irI32Eq || cnd.op == irI32Ne
+					isUns := cnd.op == irI32LtU || cnd.op == irI32LeU || cnd.op == irI32GtU || cnd.op == irI32GeU
+					isSgn := cnd.op == irI32LtS || cnd.op == irI32LeS || cnd.op == irI32GtS || cnd.op == irI32GeS
+					if (isEqNe || isUns) && imm <= 255 {
+						if tryFuseLoad(b, bid, useIdx, ldCand, irMemI8U, true) {
+							return
+						}
+					}
+					if (isEqNe || isSgn) && int32(imm) >= -128 && int32(imm) <= 127 {
+						tryFuseLoad(b, bid, useIdx, ldCand, irMemI8S, true)
+					}
+				}
+			}
+		}
+	}
+
 	// Fuse single-use compare -> branch/select, shl -> add, and load -> ALU/FP-ALU/compare.
 	for _, bid := range e.ir.rpo {
 		b := &e.ir.blocks[bid]
@@ -1155,15 +1205,9 @@ func (e *irEmitter) computeUsesAndFusions() {
 			// If irSelect consumes a fused integer compare, try fusing a single-use load into that compare!
 			if e.f.guardMode && nd.op == irSelect && nd.arg2 != railIRNoVal && int(nd.arg2) < n && e.fused[nd.arg2] {
 				cnd := &e.ir.nodes[nd.arg2]
-				if ((cnd.op >= irI32Eq && cnd.op <= irI32GeU) || (cnd.op >= irI64Eq && cnd.op <= irI64GeU)) &&
-					cnd.arg0 != cnd.arg1 && !e.fused[cnd.arg0] && !e.fused[cnd.arg1] {
-					wantSub := irMemI32
-					if cnd.op >= irI64Eq {
-						wantSub = irMemI64
-					}
-					if !tryFuseLoad(b, bid, ni, cnd.arg1, wantSub, true) {
-						tryFuseLoad(b, bid, ni, cnd.arg0, wantSub, true)
-					}
+				if cnd.op == irI32Eqz || cnd.op == irI64Eqz ||
+					(cnd.op >= irI32Eq && cnd.op <= irI32GeU) || (cnd.op >= irI64Eq && cnd.op <= irI64GeU) {
+					tryFuseLoadForCmp(b, bid, ni, cnd)
 				}
 			}
 			// Fuse compound integer select(T, F, and/or(c0, c1)) into two branchless CMOVs
@@ -1259,17 +1303,10 @@ func (e *irEmitter) computeUsesAndFusions() {
 							tryFuseLoad(b, bid, ni, nd.arg0, wantSub, false)
 						}
 					}
-				case irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
+				case irI32Eqz, irI64Eqz,
+					irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
 					irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU:
-					if nd.arg0 != nd.arg1 {
-						wantSub := irMemI32
-						if nd.op >= irI64Eq {
-							wantSub = irMemI64
-						}
-						if !tryFuseLoad(b, bid, ni, nd.arg1, wantSub, true) {
-							tryFuseLoad(b, bid, ni, nd.arg0, wantSub, true)
-						}
-					}
+					tryFuseLoadForCmp(b, bid, ni, nd)
 				case irStore:
 					// Fuse memory read-modify-write: store(addr, alu(load(addr), rhs)) -> single RMW op!
 					stSub := nd.sub &^ irMemFlagMask
@@ -1361,20 +1398,20 @@ func (e *irEmitter) computeUsesAndFusions() {
 		}
 		if b.term == irTermBranch && b.termCond != railIRNoVal && e.fused[b.termCond] && e.f.guardMode {
 			cnd := &e.ir.nodes[b.termCond]
-			if ((cnd.op >= irI32Eq && cnd.op <= irI32GeU) || (cnd.op >= irI64Eq && cnd.op <= irI64GeU)) &&
-				cnd.arg0 != cnd.arg1 && !e.fused[cnd.arg0] && !e.fused[cnd.arg1] {
-				wantSub := irMemI32
-				if cnd.op >= irI64Eq {
-					wantSub = irMemI64
-				}
-				if !tryFuseLoad(b, bid, len(b.nodes), cnd.arg1, wantSub, true) {
-					tryFuseLoad(b, bid, len(b.nodes), cnd.arg0, wantSub, true)
-				}
+			if cnd.op == irI32Eqz || cnd.op == irI64Eqz ||
+				(cnd.op >= irI32Eq && cnd.op <= irI32GeU) || (cnd.op >= irI64Eq && cnd.op <= irI64GeU) {
+				tryFuseLoadForCmp(b, bid, len(b.nodes), cnd)
 			}
 		}
 		if b.term == irTermBranch && b.termCond != railIRNoVal && !e.fused[b.termCond] {
 			cnd := &e.ir.nodes[b.termCond]
-			if cnd.op.isCompare() && (!cnd.op.isFloatCompare() || isSingleFlagFloatCompare(cnd)) && cnd.block == bid && e.useCount[b.termCond] == 1 {
+			if e.f.guardMode && cnd.op == irLoad && cnd.block == bid && e.useCount[b.termCond] == 1 {
+				sub := cnd.sub &^ irMemFlagMask
+				if sub == irMemI8U || sub == irMemI8S || sub == irMemI32 {
+					tryFuseLoad(b, bid, len(b.nodes), b.termCond, sub, true)
+				}
+			}
+			if !e.fused[b.termCond] && cnd.op.isCompare() && (!cnd.op.isFloatCompare() || isSingleFlagFloatCompare(cnd)) && cnd.block == bid && e.useCount[b.termCond] == 1 {
 				if prevEmit == b.termCond {
 					e.fused[b.termCond] = true
 				} else {
@@ -1596,6 +1633,30 @@ func (e *irEmitter) emitTestAnd(andID uint16, w bool) {
 	e.zfVal, e.zfSignValid = railIRNoVal, false
 }
 
+func (e *irEmitter) emitFusedLoadCmpImm(fNd *irNode, imm int32, w bool, isByte bool) {
+	a := e.f.a
+	if e.ir.nodes[fNd.arg0].op.isConst() {
+		disp := int32(uint32(e.ir.nodes[fNd.arg0].imm64) + fNd.imm32)
+		if isByte {
+			a.CmpMemImm8(RBX, disp, byte(imm))
+		} else {
+			a.AluMI(7, RBX, disp, imm, w)
+		}
+		return
+	}
+	rAddr := e.loadGP(fNd.arg0, RDX)
+	rBase := RBX
+	if fNd.sub&irMemConstBaseFlag != 0 {
+		rBase = e.ir.nodes[fNd.arg2].physReg
+	}
+	scale := (fNd.sub & irMemScaleMask) >> irMemScaleShift
+	if isByte {
+		a.CmpIdxScaledImm8(rBase, rAddr, scale, int32(fNd.imm32), byte(imm))
+	} else {
+		a.AluMIIdxScaled(7, rBase, rAddr, scale, int32(fNd.imm32), imm, w)
+	}
+}
+
 func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 	if e.cmpFlagVal == v {
 		return e.cmpFlagCC
@@ -1660,9 +1721,20 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		e.emitTestAnd(v, false)
 		e.cmpFlagVal, e.cmpFlagCC = v, condNE
 		return condNE
+	case irLoad:
+		sub := nd.sub &^ irMemFlagMask
+		e.emitFusedLoadCmpImm(nd, 0, sub == irMemI64, sub == irMemI8U || sub == irMemI8S)
+		e.zfVal, e.zfSignValid = railIRNoVal, false
+		e.cmpFlagVal, e.cmpFlagCC = v, condNE
+		return condNE
 	case irI32Eqz:
 		if nd.arg0 != railIRNoVal && e.fused[nd.arg0] && e.ir.nodes[nd.arg0].op == irI32And {
 			e.emitTestAnd(nd.arg0, false)
+		} else if nd.arg0 != railIRNoVal && e.fused[nd.arg0] && e.ir.nodes[nd.arg0].op == irLoad {
+			fNd := &e.ir.nodes[nd.arg0]
+			sub := fNd.sub &^ irMemFlagMask
+			e.emitFusedLoadCmpImm(fNd, 0, false, sub == irMemI8U || sub == irMemI8S)
+			e.zfVal, e.zfSignValid = railIRNoVal, false
 		} else if e.zfVal != nd.arg0 || e.zfWidth {
 			aNd := &e.ir.nodes[nd.arg0]
 			if aNd.physReg == regNone && !aNd.op.isConst() && !aNd.remat && aNd.homeSlot >= 0 && e.nodeAltHome(aNd).kind == irAltNone && nd.arg0 != e.raxVal && nd.arg0 != e.rdxVal {
@@ -1678,6 +1750,10 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 	case irI64Eqz:
 		if nd.arg0 != railIRNoVal && e.fused[nd.arg0] && e.ir.nodes[nd.arg0].op == irI64And {
 			e.emitTestAnd(nd.arg0, true)
+		} else if nd.arg0 != railIRNoVal && e.fused[nd.arg0] && e.ir.nodes[nd.arg0].op == irLoad {
+			fNd := &e.ir.nodes[nd.arg0]
+			e.emitFusedLoadCmpImm(fNd, 0, true, false)
+			e.zfVal, e.zfSignValid = railIRNoVal, false
 		} else if e.zfVal != nd.arg0 || !e.zfWidth {
 			aNd := &e.ir.nodes[nd.arg0]
 			if aNd.physReg == regNone && !aNd.op.isConst() && !aNd.remat && aNd.homeSlot >= 0 && e.nodeAltHome(aNd).kind == irAltNone && nd.arg0 != e.raxVal && nd.arg0 != e.rdxVal {
@@ -1724,25 +1800,45 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		e.cmpFlagVal, e.cmpFlagCC = v, cc
 		return cc
 	}
-	// Fuse memory load directly into CMP reg, [RBX + rAddr + disp] or [RBX + disp].
+	// Fuse memory load directly into CMP [mem], imm or CMP reg, [mem].
 	if e.fused[arg1] || e.fused[arg0] {
-		if e.fused[arg0] {
-			arg0, arg1 = arg1, arg0
-			op = swapIntCmpOp(op)
+		memOnLHS := e.fused[arg0]
+		fID, otherID := arg1, arg0
+		if memOnLHS {
+			fID, otherID = arg0, arg1
 		}
-		fNd := &e.ir.nodes[arg1]
-		r0 := e.loadGP(arg0, RAX)
-		if e.ir.nodes[fNd.arg0].op.isConst() {
-			disp := int32(uint32(e.ir.nodes[fNd.arg0].imm64) + fNd.imm32)
-			a.AluRM(0x3B, r0, RBX, disp, w)
-		} else if fNd.sub&irMemConstBaseFlag != 0 {
-			rAddr := e.loadGP(fNd.arg0, RDX)
-			rBase := e.ir.nodes[fNd.arg2].physReg
-			scale := (fNd.sub & irMemScaleMask) >> irMemScaleShift
-			a.AluIdxScaled(0x3B, r0, rBase, rAddr, scale, int32(fNd.imm32), w)
+		fNd := &e.ir.nodes[fID]
+		oNd := &e.ir.nodes[otherID]
+		sub := fNd.sub &^ irMemFlagMask
+		isByte := sub == irMemI8U || sub == irMemI8S
+		otherIsImm32 := (oNd.op == irConstI32 && !w) || (oNd.op == irConstI64 && w && int64(oNd.imm64) >= -0x8000_0000 && int64(oNd.imm64) <= 0x7FFF_FFFF)
+		if isByte || otherIsImm32 {
+			if !memOnLHS {
+				op = swapIntCmpOp(op)
+			}
+			e.emitFusedLoadCmpImm(fNd, int32(oNd.imm64), w, isByte)
 		} else {
-			rAddr := e.loadGP(fNd.arg0, RDX)
-			a.AluIdx(0x3B, r0, RBX, rAddr, int32(fNd.imm32), w)
+			if memOnLHS {
+				op = swapIntCmpOp(op)
+			}
+			r0 := e.loadGP(otherID, RAX)
+			if e.ir.nodes[fNd.arg0].op.isConst() {
+				disp := int32(uint32(e.ir.nodes[fNd.arg0].imm64) + fNd.imm32)
+				a.AluRM(0x3B, r0, RBX, disp, w)
+			} else if fNd.sub&irMemConstBaseFlag != 0 {
+				rAddr := e.loadGP(fNd.arg0, RDX)
+				rBase := e.ir.nodes[fNd.arg2].physReg
+				scale := (fNd.sub & irMemScaleMask) >> irMemScaleShift
+				a.AluIdxScaled(0x3B, r0, rBase, rAddr, scale, int32(fNd.imm32), w)
+			} else {
+				rAddr := e.loadGP(fNd.arg0, RDX)
+				scale := (fNd.sub & irMemScaleMask) >> irMemScaleShift
+				if scale != 0 {
+					a.AluIdxScaled(0x3B, r0, RBX, rAddr, scale, int32(fNd.imm32), w)
+				} else {
+					a.AluIdx(0x3B, r0, RBX, rAddr, int32(fNd.imm32), w)
+				}
+			}
 		}
 		e.zfVal, e.zfSignValid = railIRNoVal, false
 	} else {

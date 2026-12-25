@@ -1063,6 +1063,22 @@ func (a *Asm) AluMIIdxScaled(digit byte, base, index Reg, scale byte, disp, imm 
 	}
 }
 
+// CmpMemImm8 emits `cmp byte ptr [base + disp], imm8` (0x80 /7 ib).
+func (a *Asm) CmpMemImm8(base Reg, disp int32, imm byte) {
+	a.memOp(0x80, 7, base, disp, false)
+	a.emit(imm)
+}
+
+// CmpIdxScaledImm8 emits `cmp byte ptr [base + index*(1<<scale) + disp], imm8` (0x80 /7 ib).
+func (a *Asm) CmpIdxScaledImm8(base, index Reg, scale byte, disp int32, imm byte) {
+	if index >= 8 || base >= 8 {
+		a.emit(a.rex(false, false, index >= 8, base >= 8))
+	}
+	a.emit(0x80)
+	a.sibAddrScaled(Reg(7), base, index, scale, disp)
+	a.emit(imm)
+}
+
 // AluIdx emits `dst = dst <op> [base + index + disp]` (reg,r/m form) — folding a
 // bounds-checked memory operand into an ALU op. rmOpcode is the reg,r/m opcode.
 func (a *Asm) AluIdx(rmOpcode byte, dst, base, index Reg, disp int32, w bool) {
