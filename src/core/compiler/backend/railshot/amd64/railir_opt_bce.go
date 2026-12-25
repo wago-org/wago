@@ -455,6 +455,54 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			lenVal   uint16
 			hoistLd  bool
 			subBase  uint16
+			addBase  uint16
+			addOff   uint32
+			hasAdd   bool
+		}
+		isLoopInvI32 := func(v uint16) bool {
+			if v == railIRNoVal || int(v) >= len(f.nodes) {
+				return false
+			}
+			vn := &f.nodes[v]
+			if vn.dead || vn.typ != mtI32 {
+				return false
+			}
+			return vn.op.isConst() || (inLoop[vn.block] != epoch && dominates(vn.block, preID))
+		}
+		matchAddIV := func(v uint16) (base uint16, off uint32, ok bool) {
+			cur := v
+			base = railIRNoVal
+			for depth := 0; depth < 4 && cur != railIRNoVal && int(cur) < len(f.nodes); depth++ {
+				if cur == ivPhi {
+					return base, off, true
+				}
+				nd := &f.nodes[cur]
+				if nd.dead || nd.op != irI32Add || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal {
+					return railIRNoVal, 0, false
+				}
+				if f.nodes[nd.arg1].op == irConstI32 {
+					off += uint32(f.nodes[nd.arg1].imm64)
+					cur = nd.arg0
+					continue
+				}
+				if f.nodes[nd.arg0].op == irConstI32 {
+					off += uint32(f.nodes[nd.arg0].imm64)
+					cur = nd.arg1
+					continue
+				}
+				if base == railIRNoVal && isLoopInvI32(nd.arg0) {
+					base = nd.arg0
+					cur = nd.arg1
+					continue
+				}
+				if base == railIRNoVal && isLoopInvI32(nd.arg1) {
+					base = nd.arg1
+					cur = nd.arg0
+					continue
+				}
+				return railIRNoVal, 0, false
+			}
+			return railIRNoVal, 0, false
 		}
 		var items []bceItem
 		for _, bid := range natBlks {
@@ -498,16 +546,22 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 				continue
 			}
 			var subBase uint16 = railIRNoVal
+			var addBase uint16 = railIRNoVal
+			var addOff uint32
+			hasAdd := false
 			if idxVal != ivPhi {
 				inNd := &f.nodes[idxVal]
-				if !limIsConst || (ivStep&(ivStep-1)) != 0 || inNd.dead || inNd.op != irI32Sub || inNd.arg1 != ivPhi || inNd.arg0 == railIRNoVal {
+				if limIsConst && (ivStep&(ivStep-1)) == 0 && !inNd.dead && inNd.op == irI32Sub && inNd.arg1 == ivPhi && isLoopInvI32(inNd.arg0) {
+					subBase = inNd.arg0
+				} else if limIsConst && (ivStep&(ivStep-1)) == 0 {
+					ab, ao, okA := matchAddIV(idxVal)
+					if !okA {
+						continue
+					}
+					addBase, addOff, hasAdd = ab, ao, true
+				} else {
 					continue
 				}
-				bn := &f.nodes[inNd.arg0]
-				if bn.dead || bn.typ != mtI32 || (!bn.op.isConst() && (inLoop[bn.block] == epoch || !dominates(bn.block, preID))) {
-					continue
-				}
-				subBase = inNd.arg0
 			}
 			ln := &f.nodes[lenVal]
 			if ln.dead || ln.typ != mtI32 {
@@ -529,7 +583,8 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 				continue
 			}
 			items = append(items, bceItem{
-				blk: bid, trapSucc: trapSucc, contSucc: contSucc, lenVal: lenVal, hoistLd: hoistLd, subBase: subBase,
+				blk: bid, trapSucc: trapSucc, contSucc: contSucc, lenVal: lenVal, hoistLd: hoistLd,
+				subBase: subBase, addBase: addBase, addOff: addOff, hasAdd: hasAdd,
 			})
 		}
 		if len(items) == 0 || len(f.nodes)+len(items)*16 >= railIRMaxNodes {
@@ -542,6 +597,7 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			f.blocks = append(f.blocks, irBlock{
 				id: chkID, term: irTermBranch, succ0: it.trapSucc, succ1: hdrID,
 				preds: []uint16{curPred}, loopEndBlk: railIRNoBlock,
+				loopDepth: f.blocks[preID].loopDepth,
 			})
 			chk := &f.blocks[chkID]
 			addNode := func(nd irNode) uint16 {
@@ -617,6 +673,44 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 					wrapVal = addNode(irNode{op: irI32Sub, typ: mtI32, arg0: modV, arg1: cSt, arg2: railIRNoVal})
 				}
 				maxIdx := addNode(irNode{op: irSelect, typ: mtI32, arg0: firstIdx, arg1: wrapVal, arg2: noUnder})
+				cmpID = addNode(irNode{op: irI32LeU, typ: mtI32, arg0: lenV, arg1: maxIdx, arg2: railIRNoVal})
+			} else if it.hasAdd {
+				var firstIdx uint16
+				if it.addBase != railIRNoVal {
+					firstIdx = it.addBase
+					if !ivInitConst {
+						firstIdx = addNode(irNode{op: irI32Add, typ: mtI32, arg0: firstIdx, arg1: ivInit, arg2: railIRNoVal})
+					}
+					cOff := it.addOff
+					if ivInitConst {
+						cOff += uint32(ivInitVal)
+					}
+					if cOff != 0 {
+						cNode := addConst(cOff)
+						firstIdx = addNode(irNode{op: irI32Add, typ: mtI32, arg0: firstIdx, arg1: cNode, arg2: railIRNoVal})
+					}
+				} else if ivInitConst {
+					firstIdx = addConst(uint32(ivInitVal) + it.addOff)
+				} else {
+					firstIdx = ivInit
+					if it.addOff != 0 {
+						cNode := addConst(it.addOff)
+						firstIdx = addNode(irNode{op: irI32Add, typ: mtI32, arg0: firstIdx, arg1: cNode, arg2: railIRNoVal})
+					}
+				}
+				spanV := emitSpan()
+				lastIdx := addNode(irNode{op: irI32Add, typ: mtI32, arg0: firstIdx, arg1: spanV, arg2: railIRNoVal})
+				noWrap := addNode(irNode{op: irI32GeU, typ: mtI32, arg0: lastIdx, arg1: firstIdx, arg2: railIRNoVal})
+				var wrapVal uint16
+				if ivStep == 1 {
+					wrapVal = addConst(0xFFFF_FFFF)
+				} else {
+					cMod := addConst(uint32(ivStep - 1))
+					modV := addNode(irNode{op: irI32And, typ: mtI32, arg0: firstIdx, arg1: cMod, arg2: railIRNoVal})
+					cHi := addConst(^uint32(ivStep - 1))
+					wrapVal = addNode(irNode{op: irI32Or, typ: mtI32, arg0: cHi, arg1: modV, arg2: railIRNoVal})
+				}
+				maxIdx := addNode(irNode{op: irSelect, typ: mtI32, arg0: lastIdx, arg1: wrapVal, arg2: noWrap})
 				cmpID = addNode(irNode{op: irI32LeU, typ: mtI32, arg0: lenV, arg1: maxIdx, arg2: railIRNoVal})
 			} else if limIsConst && !ivInitConst {
 				spanV := emitSpan()
