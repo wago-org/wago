@@ -1284,8 +1284,9 @@ func (f *irFunc) foldDominatedBranches() bool {
 	return true
 }
 
-func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCalleeClobber) bool {
+func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, calleeClobbers []irCalleeClobber) (bool, bool) {
 	promotedDiamond := false
+	hoistedConstLoad := false
 	var rpoIdx, idom []int
 	if idomValid {
 		rpoIdx = f.raRPOIdx
@@ -1585,6 +1586,13 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 			}
 			return true
 		}
+		loadNeverTraps := func(ld *irNode) bool {
+			if memMinBytes == 0 || ld.sub&irMemFlagMask != 0 || ld.arg0 == railIRNoVal || f.nodes[ld.arg0].op != irConstI32 {
+				return false
+			}
+			sz := uint64(irMemSizeBytes(ld.sub &^ irMemFlagMask))
+			return uint64(uint32(f.nodes[ld.arg0].imm64))+uint64(ld.imm32)+sz <= memMinBytes
+		}
 		isInvariant := func(v uint16) bool {
 			if v == railIRNoVal {
 				return true
@@ -1878,6 +1886,7 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 		}
 		// Also hoist non-remat constants and loop-invariant pure / non-trapping
 		// const div/rem ops from all inner blocks in the natural loop to preID.
+		innerConstLoadsHoisted := 0
 		for ri := hdrRPO + 1; ri <= endRPO; ri++ {
 			bid := f.rpo[ri]
 			b := &f.blocks[bid]
@@ -1891,6 +1900,10 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 				if !nd.dead {
 					if nd.op.isConst() && !nd.remat {
 						hoistInner = true
+					} else if inLoop[bid] && innerConstLoadsHoisted < 4 && nd.op == irLoad && loadNeverTraps(nd) && loadUnaliased(nd) {
+						hoistInner = true
+						innerConstLoadsHoisted++
+						hoistedConstLoad = true
 					} else if inLoop[bid] && nd.op.isPure() && nd.op != irPhi && nd.op != irParam && !nd.op.isConst() {
 						switch nd.op {
 						case irSelect:
@@ -2115,7 +2128,7 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 			f.runDCE()
 		}
 	}
-	return promotedDiamond
+	return promotedDiamond, hoistedConstLoad
 }
 
 func (f *irFunc) promoteLoopMemScalars(

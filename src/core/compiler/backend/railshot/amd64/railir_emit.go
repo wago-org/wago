@@ -5441,15 +5441,31 @@ func tryCompileRailIR(
 			idomValid = false
 		}
 		memBelow4GiB := false
-		if guardMode {
-			if mt, ok := m.MemoryType(0); ok && mt.MaxByteLimitBelow4GiB() {
+		var memMinBytes uint64
+		if mt, ok := m.MemoryType(0); ok {
+			if guardMode && mt.MaxByteLimitBelow4GiB() {
 				memBelow4GiB = true
+			}
+			if !mt.Shared {
+				if shift := mt.EffectivePageSizeLog2(); shift <= 32 {
+					if mt.Limits.Min >= (uint64(1) << (32 - shift)) {
+						memMinBytes = 1 << 32
+					} else {
+						memMinBytes = mt.Limits.Min << shift
+					}
+				}
 			}
 		}
 		ir.lowerLoopConstDivRem()
 		ir.foldKnownBoundOffsets()
 		ir.runDCE()
-		if ir.runLICM(guardMode, idomValid, calleeClobbers) {
+		promotedDiamond, hoistedConstLoad := ir.runLICM(guardMode, memMinBytes, idomValid, calleeClobbers)
+		if hoistedConstLoad {
+			if ir.hoistPureLoopBoundsChecks(false) {
+				idomValid = false
+			}
+		}
+		if promotedDiamond {
 			if ir.ifConvertDiamonds(allowCondStore) {
 				idomValid = false
 				if ir.mergeSinglePredBlocks() {

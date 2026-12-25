@@ -6022,8 +6022,9 @@ func (f *irFunc) buildDomTimes(idom []int) ([]int32, []int32) {
 	return domIn, domOut
 }
 
-func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []calleeClobberSummary, idomValid bool, v6ReadOnly bool) bool {
+func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, calleeClobbers []calleeClobberSummary, idomValid bool, v6ReadOnly bool) (bool, bool) {
 	promotedDiamond := false
+	hoistedConstLoad := false
 	f.foldSafeAddOffsets(guardMode, memBelow4GiB)
 	var rpoIdx, idom []int
 	if idomValid {
@@ -6281,6 +6282,13 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 				}
 			}
 			return true
+		}
+		loadNeverTraps := func(ld *irNode) bool {
+			if memMinBytes == 0 || ld.sub&irMemFlagMask != 0 || ld.arg0 == railIRNoVal || f.nodes[ld.arg0].op != irConstI32 {
+				return false
+			}
+			sz := uint64(irMemSizeBytes(ld.sub &^ irMemFlagMask))
+			return uint64(uint32(f.nodes[ld.arg0].imm64))+uint64(ld.imm32)+sz <= memMinBytes
 		}
 		isInvariant := func(v uint16) bool {
 			if v == railIRNoVal {
@@ -6725,8 +6733,11 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 							} else {
 								canHoist = !loopWritesHighGlobal
 							}
-						} else if nd.op == irLoad && guaranteedFirstTrip && !sawBodyEffectOrTrap && loadUnaliased(nd) {
+						} else if nd.op == irLoad && ((guaranteedFirstTrip && !sawBodyEffectOrTrap) || loadNeverTraps(nd)) && loadUnaliased(nd) {
 							canHoist = isInvariant(nd.arg0)
+							if canHoist && loadNeverTraps(nd) {
+								hoistedConstLoad = true
+							}
 						} else if nd.op == irGCV6ArrayLen && ((guaranteedFirstTrip && !sawBodyEffectOrTrap) || f.isNonNullAddr(nd.arg0)) {
 							canHoist = isInvariant(nd.arg0)
 						} else if nd.op == irGCV6AsNonNull && guaranteedFirstTrip && !sawBodyEffectOrTrap {
@@ -6752,6 +6763,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 		// Also hoist non-remat constants and provably non-null invariant
 		// irGCV6Decode / irGCV6ArrayLen / payload(+8) from all inner blocks
 		// dominated by hdrID to preID (they are immutable and can never trap).
+		innerConstLoadsHoisted := 0
 		for ri := hdrRPO + 1; ri <= endRPO; ri++ {
 			bid := f.rpo[ri]
 			b := &f.blocks[bid]
@@ -6767,6 +6779,10 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 						hoistInner = true
 					} else if natEpoch[bid] == curNatEpoch && isHoistablePure(nd) {
 						hoistInner = true
+					} else if natEpoch[bid] == curNatEpoch && innerConstLoadsHoisted < 4 && nd.op == irLoad && loadNeverTraps(nd) && loadUnaliased(nd) {
+						hoistInner = true
+						innerConstLoadsHoisted++
+						hoistedConstLoad = true
 					} else if !loopHasGCAlloc && natEpoch[bid] == curNatEpoch && nd.op == irGCV6Decode && isInvariant(nd.arg0) {
 						hoistInner = true
 					} else if !loopHasGCAlloc && natEpoch[bid] == curNatEpoch && nd.op == irGCV6ArrayLen && f.isNonNullAddr(nd.arg0) && isInvariant(nd.arg0) {
@@ -7358,7 +7374,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 			f.runDCE()
 		}
 	}
-	return promotedDiamond
+	return promotedDiamond, hoistedConstLoad
 }
 
 // promoteLoopMemScalars promotes loop-modified unaliased memory slots
