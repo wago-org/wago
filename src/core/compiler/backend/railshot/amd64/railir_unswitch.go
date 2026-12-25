@@ -844,7 +844,20 @@ func (f *irFunc) foldConstCmpSelectAndBranches() bool {
 			if nd.dead || nd.op.isConst() {
 				continue
 			}
-			if nd.op >= irI32Eq && nd.op <= irI32GeU {
+			if nd.op == irI32Eqz && nd.arg0 != railIRNoVal {
+				a0 := resolve(nd.arg0)
+				if a0 != railIRNoVal && f.nodes[a0].op == irConstI32 {
+					v := uint64(0)
+					if uint32(f.nodes[a0].imm64) == 0 {
+						v = 1
+					}
+					nd.op = irConstI32
+					nd.typ = mtI32
+					nd.imm64 = v
+					nd.arg0, nd.arg1, nd.arg2 = railIRNoVal, railIRNoVal, railIRNoVal
+					nd.remat = true
+				}
+			} else if nd.op >= irI32Eq && nd.op <= irI32GeU {
 				a0 := resolve(nd.arg0)
 				a1 := resolve(nd.arg1)
 				if a0 != railIRNoVal && a1 != railIRNoVal && f.nodes[a0].op == irConstI32 && f.nodes[a1].op == irConstI32 {
@@ -867,6 +880,9 @@ func (f *irFunc) foldConstCmpSelectAndBranches() bool {
 					}
 					nd.op = irCopy
 					nd.arg0 = pick
+					nd.arg1, nd.arg2 = railIRNoVal, railIRNoVal
+				} else if resolve(nd.arg0) == resolve(nd.arg1) {
+					nd.op = irCopy
 					nd.arg1, nd.arg2 = railIRNoVal, railIRNoVal
 				}
 			}

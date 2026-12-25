@@ -5010,6 +5010,16 @@ func (f *irFunc) foldUnrolledConstants() bool {
 			case irI32And:
 				if has0 && has1 {
 					setConst32(uint32(c0) & uint32(c1))
+				} else if (has1 && uint32(c1) == 0) || (has0 && uint32(c0) == 0) {
+					setConst32(0)
+				} else if has1 && uint32(c1) == 0xFFFFFFFF {
+					setCopy(a0)
+				} else if has0 && uint32(c0) == 0xFFFFFFFF {
+					setCopy(a1)
+				} else if has1 && uint32(c1) == 1 && f.nodes[a0].op.isCompare() {
+					setCopy(a0)
+				} else if has0 && uint32(c0) == 1 && f.nodes[a1].op.isCompare() {
+					setCopy(a1)
 				}
 			case irI32Or:
 				if has0 && has1 {
