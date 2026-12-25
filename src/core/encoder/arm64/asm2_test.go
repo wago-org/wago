@@ -456,6 +456,7 @@ func TestPortNeon16bLogical(t *testing.T) {
 		{"uxtl2 v0.2d,v1.4s", func(a *Asm) { a.NeonUxtl2DfromS(X0, X1) }, 0x6f20a420},
 		{"xtn v0.8b,v1.8h", func(a *Asm) { a.NeonXtnBfromH(X0, X1) }, 0x0e212820},
 		{"xtn v0.4h,v1.4s", func(a *Asm) { a.NeonXtnHfromS(X0, X1) }, 0x0e612820},
+		{"xtn2 v0.8h,v1.4s", func(a *Asm) { a.NeonXtn2HfromS(X0, X1) }, 0x4e612820},
 		{"uzp1 v5.4s,v3.4s,v4.4s", func(a *Asm) { a.NeonUzp1S(X5, X3, X4) }, 0x4e841865},
 		{"uzp2 v5.4s,v3.4s,v4.4s", func(a *Asm) { a.NeonUzp2S(X5, X3, X4) }, 0x4e845865},
 		{"sqxtn v0.8b,v1.8h", func(a *Asm) { a.NeonSqxtnBfromH(X0, X1) }, 0x0e214820},

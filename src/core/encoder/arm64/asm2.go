@@ -2607,6 +2607,12 @@ func (a *Asm) NeonXtnHfromS(dst, n Reg) {
 		a.regallocFPWrites(uint32(1) << r(dst))
 	}
 } // XTN Vd.4H,Vn.4S
+func (a *Asm) NeonXtn2HfromS(dst, n Reg) {
+	a.word(0x4E612800 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+} // XTN2 Vd.8H,Vn.4S
 func (a *Asm) NeonXtnSfromD(dst, n Reg) {
 	a.word(0x0EA12800 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {

@@ -41,6 +41,7 @@ const (
 	rDagLoad
 	rDagAdd
 	rDagSub
+	rDagAbs
 	rDagMul
 	rDagAnd
 	rDagOr
@@ -1690,6 +1691,24 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 
 		switch nd.op {
 		case irI32Add, irI32Sub, irI32Mul:
+			if nd.op == irI32Sub && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+				xorID, shID := nd.arg0, nd.arg1
+				xNd, sNd := &f.nodes[xorID], &f.nodes[shID]
+				if !xNd.dead && !sNd.dead && xNd.op == irI32Xor && sNd.op == irI32ShrS &&
+					sNd.arg0 != railIRNoVal && sNd.arg1 != railIRNoVal &&
+					f.nodes[sNd.arg1].op == irConstI32 && (f.nodes[sNd.arg1].imm64&31) == 31 &&
+					((xNd.arg0 == sNd.arg0 && xNd.arg1 == shID) || (xNd.arg1 == sNd.arg0 && xNd.arg0 == shID)) {
+					aX := buildAsInt(sNd.arg0)
+					if !dagOK || nNodes >= len(nodes) {
+						dagOK = false
+						return -1
+					}
+					idx := nNodes
+					nodes[idx] = rDagNode{kind: rDagAbs, nid: nid, arg0: aX, arg1: -1, arg2: -1}
+					nNodes++
+					return int8(idx)
+				}
+			}
 			a0 := buildAsInt(nd.arg0)
 			a1 := buildAsInt(nd.arg1)
 			if !dagOK || nNodes >= len(nodes) {
@@ -2912,6 +2931,8 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			a.YPaddd(dst, loadOp(nd.arg0), loadOp(nd.arg1))
 		case rDagSub:
 			a.YPsubd(dst, loadOp(nd.arg0), loadOp(nd.arg1))
+		case rDagAbs:
+			a.YPabsd(dst, nodeVReg[nd.arg0])
 		case rDagMul:
 			a.YPmulld(dst, loadOp(nd.arg0), loadOp(nd.arg1))
 		case rDagAnd:

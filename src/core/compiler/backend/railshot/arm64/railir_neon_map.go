@@ -1793,9 +1793,23 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 		st := plan.stores[si]
 		bs := plan.bases[st.baseIdx]
 		disp := int32(st.off - bs.minOff)
-		emitStore(baseRegs[st.baseIdx], disp, regs0[st.valOp])
-		if unroll == 2 {
-			emitStore(baseRegs[st.baseIdx], disp+vecBytes, regs1[st.valOp])
+		if unroll == 2 && (plan.elemSz == 1 || plan.elemSz == 2) {
+			// Pack both 4-lane chunks into a single 8-lane vector store (STR D for 8B, STR Q for 16B).
+			a.NeonXtnHfromS(vTmp, regs0[st.valOp])
+			a.NeonXtn2HfromS(vTmp, regs1[st.valOp])
+			if plan.elemSz == 1 {
+				a.NeonXtnBfromH(vTmp, vTmp)
+				br, d := vecAddr(baseRegs[st.baseIdx], disp, 8)
+				a.StrD(br, d, vTmp)
+			} else {
+				br, d := vecAddr(baseRegs[st.baseIdx], disp, 16)
+				a.StrQ(br, d, vTmp)
+			}
+		} else {
+			emitStore(baseRegs[st.baseIdx], disp, regs0[st.valOp])
+			if unroll == 2 {
+				emitStore(baseRegs[st.baseIdx], disp+vecBytes, regs1[st.valOp])
+			}
 		}
 	}
 
