@@ -486,7 +486,11 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			hasAdd   bool
 		}
 		// Match `ivPhi`, `ivPhi + C`, `invBase + ivPhi`, or `(invBase + ivPhi) + C` (commutatively).
-		isLoopInvI32 := func(v uint16) bool {
+		// Also accept pure in-loop i32 ALU expressions whose operands are loop-invariant
+		// (depth <= 3, e.g. `row*W` or `i + 32` before LICM hoists them), which are
+		// materialized into the preheader check block when emitting the hoisted guard.
+		var isLoopInvI32Depth func(v uint16, depth int) bool
+		isLoopInvI32Depth = func(v uint16, depth int) bool {
 			if v == railIRNoVal || int(v) >= len(f.nodes) {
 				return false
 			}
@@ -494,7 +498,23 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			if vn.dead || vn.typ != mtI32 {
 				return false
 			}
-			return vn.op.isConst() || (inLoop[vn.block] != epoch && dominates(vn.block, preID))
+			if vn.op.isConst() {
+				return true
+			}
+			if inLoop[vn.block] != epoch {
+				return dominates(vn.block, preID)
+			}
+			if depth <= 0 {
+				return false
+			}
+			switch vn.op {
+			case irI32Add, irI32Sub, irI32Mul, irI32Shl, irI32ShrU, irI32ShrS, irI32And, irI32Or, irI32Xor:
+				return isLoopInvI32Depth(vn.arg0, depth-1) && isLoopInvI32Depth(vn.arg1, depth-1)
+			}
+			return false
+		}
+		isLoopInvI32 := func(v uint16) bool {
+			return isLoopInvI32Depth(v, 3)
 		}
 		matchAddIV := func(v uint16) (base uint16, off uint32, ok bool) {
 			cur := v
@@ -615,7 +635,7 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 				subBase: subBase, addBase: addBase, addOff: addOff, hasAdd: hasAdd,
 			})
 		}
-		if len(items) == 0 || len(f.nodes)+len(items)*16 >= railIRMaxNodes {
+		if len(items) == 0 || len(f.nodes)+len(items)*24 >= railIRMaxNodes {
 			continue
 		}
 
@@ -692,6 +712,27 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 				return addNode(irNode{op: irI32And, typ: mtI32, arg0: rem, arg1: cMask, arg2: railIRNoVal})
 			}
 
+			var materializeInv func(v uint16) uint16
+			materializeInv = func(v uint16) uint16 {
+				if v == railIRNoVal || int(v) >= len(f.nodes) {
+					return v
+				}
+				orig := f.nodes[v]
+				if int(orig.block) >= nBlocks || inLoop[orig.block] != epoch {
+					return v
+				}
+				if orig.op.isConst() {
+					return addNode(orig)
+				}
+				a0 := materializeInv(orig.arg0)
+				a1 := materializeInv(orig.arg1)
+				cp := orig
+				cp.arg0 = a0
+				cp.arg1 = a1
+				cp.arg2 = railIRNoVal
+				return addNode(cp)
+			}
+
 			var cmpID uint16
 			if it.subBase != railIRNoVal {
 				// Exact max unsigned value of (subBase - iv) across all iterations:
@@ -700,7 +741,8 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 				if ivInitConst {
 					initNode = addConst(uint32(ivInitVal))
 				}
-				firstIdx := addNode(irNode{op: irI32Sub, typ: mtI32, arg0: it.subBase, arg1: initNode, arg2: railIRNoVal})
+				subBaseV := materializeInv(it.subBase)
+				firstIdx := addNode(irNode{op: irI32Sub, typ: mtI32, arg0: subBaseV, arg1: initNode, arg2: railIRNoVal})
 				spanV := emitSpan()
 				noUnder := addNode(irNode{op: irI32GeU, typ: mtI32, arg0: firstIdx, arg1: spanV, arg2: railIRNoVal})
 				var wrapVal uint16
@@ -720,7 +762,7 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 				// if lastIdx >=_u firstIdx (no wrap) -> lastIdx else (^uint32(step-1) | (firstIdx & (step-1))).
 				var firstIdx uint16
 				if it.addBase != railIRNoVal {
-					firstIdx = it.addBase
+					firstIdx = materializeInv(it.addBase)
 					if !ivInitConst {
 						firstIdx = addNode(irNode{op: irI32Add, typ: mtI32, arg0: firstIdx, arg1: ivInit, arg2: railIRNoVal})
 					}
