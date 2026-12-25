@@ -2906,7 +2906,14 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 			if body.isLoopHdr || len(body.preds) != 1 || body.preds[0] != hdrID || len(body.phis) != 0 {
 				continue
 			}
-			exitMultiPred := len(exit.preds) != 1 || exit.preds[0] != hdrID || len(exit.phis) != 0
+			exitHasLivePhi := false
+			for _, pnid := range exit.phis {
+				if !f.nodes[pnid].dead {
+					exitHasLivePhi = true
+					break
+				}
+			}
+			exitMultiPred := len(exit.preds) != 1 || exit.preds[0] != hdrID || exitHasLivePhi
 			if exitMultiPred {
 				hasHdrPred := false
 				hasLatchPred := false
