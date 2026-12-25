@@ -33,14 +33,17 @@ func (f *irFunc) computeRPO() {
 			prunedAny = true
 		}
 	}
-	// Identify cold blocks that unconditionally reach irTermTrap or a trivial
-	// infinite self-loop trap so we place them after all hot code and keep
-	// hot paths contiguous with zero-taken-branch fallthroughs.
+	// Identify cold blocks that unconditionally trap or exit an enclosing loop,
+	// and blocks that contain calls, so RPO places loop-interior hot paths
+	// contiguously as zero-taken-branch fallthroughs and sinks exits/cold calls.
 	hasTrap := false
+	hasLoop := false
 	for i := 0; i < n; i++ {
 		if f.blocks[i].term == irTermTrap || (f.blocks[i].term == irTermJump && f.blocks[i].succ0 == uint16(i)) {
 			hasTrap = true
-			break
+		}
+		if f.blocks[i].loopDepth > 0 {
+			hasLoop = true
 		}
 	}
 	mark := f.tmpArena.Mark()
@@ -75,6 +78,73 @@ func (f *irFunc) computeRPO() {
 			}
 		}
 	}
+	var alwaysExits []bool
+	var blkHasCall []bool
+	if hasLoop {
+		alwaysExits = irArenaMake[bool](f.tmpArena, n)
+		blkHasCall = irArenaMake[bool](f.tmpArena, n)
+		for i := 0; i < n; i++ {
+			b := &f.blocks[i]
+			if b.term == irTermReturn || b.term == irTermTrap {
+				alwaysExits[i] = true
+			}
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				switch nd.op {
+				case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow:
+					blkHasCall[i] = true
+				}
+				if blkHasCall[i] {
+					break
+				}
+			}
+		}
+		for changed := true; changed; {
+			changed = false
+			for i := 0; i < n; i++ {
+				if alwaysExits[i] {
+					continue
+				}
+				b := &f.blocks[i]
+				if b.loopDepth == 0 {
+					continue
+				}
+				switch b.term {
+				case irTermJump:
+					if b.succ0 != railIRNoBlock && (alwaysExits[b.succ0] || f.blocks[b.succ0].loopDepth < b.loopDepth) {
+						alwaysExits[i] = true
+						changed = true
+					}
+				case irTermBranch:
+					if b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock {
+						e0 := alwaysExits[b.succ0] || f.blocks[b.succ0].loopDepth < b.loopDepth
+						e1 := alwaysExits[b.succ1] || f.blocks[b.succ1].loopDepth < b.loopDepth
+						if e0 && e1 {
+							alwaysExits[i] = true
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		for changed := true; changed; {
+			changed = false
+			for i := range f.blocks {
+				b := &f.blocks[i]
+				if blkHasCall[i] || b.isLoopHdr || b.loopDepth == 0 {
+					continue
+				}
+				if b.term == irTermJump && b.succ0 != railIRNoBlock &&
+					f.blocks[b.succ0].loopDepth == b.loopDepth && blkHasCall[b.succ0] {
+					blkHasCall[i] = true
+					changed = true
+				}
+			}
+		}
+	}
 
 	visited := irArenaMake[bool](f.tmpArena, n)
 	post := irArenaCap[uint16](f.tmpArena, n)
@@ -92,12 +162,40 @@ func (f *irFunc) computeRPO() {
 			}
 		case irTermBranch:
 			first, second := b.succ1, b.succ0
-			if hasTrap && b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock {
-				s0Cold := alwaysTrap[b.succ0]
-				s1Cold := alwaysTrap[b.succ1]
-				if s0Cold && !s1Cold {
+			if b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock {
+				coldScore := func(s uint16) int {
+					if hasTrap && alwaysTrap[s] {
+						return 5
+					}
+					sb := &f.blocks[s]
+					if b.loopDepth > 0 {
+						if sb.loopDepth < b.loopDepth || alwaysExits[s] {
+							return 4
+						}
+						if sb.loopDepth > b.loopDepth {
+							return 0
+						}
+						if blkHasCall[s] {
+							return 3
+						}
+						isBack := (sb.isLoopHdr && sb.loopDepth <= b.loopDepth) ||
+							(len(sb.nodes) <= 4 && ((sb.term == irTermJump && sb.succ0 != railIRNoBlock && f.blocks[sb.succ0].isLoopHdr && f.blocks[sb.succ0].loopDepth <= b.loopDepth) ||
+								(sb.term == irTermBranch && ((sb.succ0 != railIRNoBlock && f.blocks[sb.succ0].isLoopHdr && f.blocks[sb.succ0].loopDepth <= b.loopDepth) ||
+									(sb.succ1 != railIRNoBlock && f.blocks[sb.succ1].isLoopHdr && f.blocks[sb.succ1].loopDepth <= b.loopDepth)))))
+						if !isBack {
+							if len(sb.preds) > 1 {
+								return 2
+							}
+							return 1
+						}
+					}
+					return 0
+				}
+				c0 := coldScore(b.succ0)
+				c1 := coldScore(b.succ1)
+				if c0 > c1 {
 					first, second = b.succ0, b.succ1
-				} else if !s0Cold && s1Cold {
+				} else if c1 > c0 {
 					first, second = b.succ1, b.succ0
 				}
 			}
@@ -4102,6 +4200,65 @@ func (f *irFunc) splitOuterLoopGaps() {
 	for i, bid := range f.rpo {
 		rpoIdx[bid] = i
 	}
+	idom := make([]int, nBlocks)
+	for i := range idom {
+		idom[i] = -1
+	}
+	if len(f.rpo) > 0 {
+		idom[f.rpo[0]] = int(f.rpo[0])
+		intersect := func(b1, b2 int) int {
+			for b1 != b2 {
+				for rpoIdx[b1] > rpoIdx[b2] {
+					b1 = idom[b1]
+				}
+				for rpoIdx[b2] > rpoIdx[b1] {
+					b2 = idom[b2]
+				}
+			}
+			return b1
+		}
+		for {
+			changed := false
+			for ri := 1; ri < len(f.rpo); ri++ {
+				bid := f.rpo[ri]
+				newIDom := -1
+				for _, p := range f.blocks[bid].preds {
+					if rpoIdx[p] >= 0 && idom[p] >= 0 {
+						if newIDom < 0 {
+							newIDom = int(p)
+						} else {
+							newIDom = intersect(int(p), newIDom)
+						}
+					}
+				}
+				if newIDom >= 0 && idom[bid] != newIDom {
+					idom[bid] = newIDom
+					changed = true
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+	}
+	dominates := func(a, b uint16) bool {
+		ra, rb := rpoIdx[a], rpoIdx[b]
+		if ra < 0 || rb < ra {
+			return false
+		}
+		cur := int(b)
+		for cur >= 0 {
+			if cur == int(a) {
+				return true
+			}
+			nxt := idom[cur]
+			if nxt == cur || rpoIdx[nxt] < ra {
+				break
+			}
+			cur = nxt
+		}
+		return false
+	}
 	reach := make([]bool, nBlocks)
 	notDom := make([]bool, nBlocks)
 	bfsQ := make([]uint16, 0, nBlocks)
@@ -4296,8 +4453,12 @@ func (f *irFunc) splitOuterLoopGaps() {
 				}
 			}
 		}
-		for ri := hdrRPO; ri <= endRPO; ri++ {
-			b := &f.blocks[f.rpo[ri]]
+		for ri := hdrRPO; ri < len(f.rpo); ri++ {
+			bid := f.rpo[ri]
+			if ri > endRPO && (!dominates(hdrID, bid) || dominates(exitBlk, bid)) {
+				continue
+			}
+			b := &f.blocks[bid]
 			if b.termCond != railIRNoVal {
 				markInLoop(b.termCond)
 			}
@@ -4331,6 +4492,9 @@ func (f *irFunc) splitOuterLoopGaps() {
 					for i := uint16(0); i < nd.arg1; i++ {
 						markInLoop(f.extraArgs[nd.arg0+i])
 					}
+					if nd.op == irCallIndirect {
+						markInLoop(nd.arg2)
+					}
 				case irSelect, irMemCopy, irMemFill:
 					markInLoop(nd.arg0)
 					markInLoop(nd.arg1)
@@ -4338,9 +4502,15 @@ func (f *irFunc) splitOuterLoopGaps() {
 				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
 				case irLoad:
 					markInLoop(nd.arg0)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						markInLoop(nd.arg2)
+					}
 				case irStore:
 					markInLoop(nd.arg0)
 					markInLoop(nd.arg1)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						markInLoop(nd.arg2)
+					}
 				default:
 					markInLoop(nd.arg0)
 					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap {
@@ -4361,7 +4531,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 				return
 			}
 			vr := rpoIdx[nd.block]
-			if vr < 0 || vr > preRPO {
+			if vr < 0 || vr > preRPO || !dominates(nd.block, preID) {
 				return
 			}
 			if notDom[u] {
@@ -4388,6 +4558,9 @@ func (f *irFunc) splitOuterLoopGaps() {
 					for i := uint16(0); i < nd.arg1; i++ {
 						noteReachUse(bid, f.extraArgs[nd.arg0+i])
 					}
+					if nd.op == irCallIndirect {
+						noteReachUse(bid, nd.arg2)
+					}
 				case irSelect, irMemCopy, irMemFill:
 					noteReachUse(bid, nd.arg0)
 					noteReachUse(bid, nd.arg1)
@@ -4395,9 +4568,15 @@ func (f *irFunc) splitOuterLoopGaps() {
 				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
 				case irLoad:
 					noteReachUse(bid, nd.arg0)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						noteReachUse(bid, nd.arg2)
+					}
 				case irStore:
 					noteReachUse(bid, nd.arg0)
 					noteReachUse(bid, nd.arg1)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						noteReachUse(bid, nd.arg2)
+					}
 				default:
 					noteReachUse(bid, nd.arg0)
 					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap {
@@ -4496,6 +4675,9 @@ func (f *irFunc) splitOuterLoopGaps() {
 					for i := uint16(0); i < nd.arg1; i++ {
 						remap(&f.extraArgs[nd.arg0+i])
 					}
+					if nd.op == irCallIndirect {
+						remap(&nd.arg2)
+					}
 				case irSelect, irMemCopy, irMemFill:
 					remap(&nd.arg0)
 					remap(&nd.arg1)
@@ -4503,9 +4685,15 @@ func (f *irFunc) splitOuterLoopGaps() {
 				case irParam, irGlobalGet, irMemSize, irHostConstBase, irUnreachable, irNop:
 				case irLoad:
 					remap(&nd.arg0)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						remap(&nd.arg2)
+					}
 				case irStore:
 					remap(&nd.arg0)
 					remap(&nd.arg1)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						remap(&nd.arg2)
+					}
 				default:
 					remap(&nd.arg0)
 					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap {
@@ -8276,6 +8464,9 @@ func (f *irFunc) lendLoopRegisters(
 					for k := uint16(0); k < nd.arg1; k++ {
 						noteUse(bid, uPos, f.extraArgs[nd.arg0+k], false)
 					}
+					if nd.op == irCallIndirect {
+						noteUse(bid, uPos, nd.arg2, false)
+					}
 				case irSelect, irMemCopy, irMemFill:
 					noteUse(bid, uPos, nd.arg0, false)
 					noteUse(bid, uPos, nd.arg1, false)
@@ -8346,6 +8537,24 @@ func (f *irFunc) lendLoopRegisters(
 					} else if arr[und.physReg] != u {
 						arr[und.physReg] = regOwnerConflict
 					}
+				} else if und.remat && !und.op.isConst() && und.arg0 != railIRNoVal && int(und.arg0) < len(f.nodes) {
+					if br := f.nodes[und.arg0].physReg; br != regNone && int(br) < 16 {
+						gpOwner[br] = regOwnerConflict
+					}
+				}
+			}
+		}
+		// Mark registers read on loop-entry Phi edges as touched so free hole
+		// registers never collide with entry-edge Phi sources.
+		for _, pnid := range hdr.phis {
+			if f.nodes[pnid].dead {
+				continue
+			}
+			pd := &f.phis[f.nodes[pnid].arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				inp := f.phiInputs[pd.inStart+uint32(k)]
+				if inp.pred != railIRNoBlock && !inLoop[inp.pred] {
+					markValReg(inp.val, &touchedGP, &touchedFP)
 				}
 			}
 		}
