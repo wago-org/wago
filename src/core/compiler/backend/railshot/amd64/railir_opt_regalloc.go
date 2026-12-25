@@ -2878,7 +2878,8 @@ func (f *irFunc) reduceLoopMulIVs(
 ) {
 	hdr := &f.blocks[hdrID]
 	pre := &f.blocks[preID]
-	if pre.term != irTermJump || len(hdr.phis) == 0 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-32 {
+	if pre.term != irTermJump || len(hdr.phis) == 0 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-32 ||
+		f.isSIMDCopyLoop(hdrID) || f.isSIMDConstFillLoop(hdrID) || f.isSIMDMapLoop(hdrID) || f.isSIMDReduceDAGLoop(hdrID) {
 		return
 	}
 	// Only strength-reduce innermost loops so added recurrence Phis never stay

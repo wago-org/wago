@@ -9313,7 +9313,22 @@ func tryCompileRailIR(
 				}
 			}
 			if hasSimpleMemLoop && !hasComplexInnerLoop {
-				return nil, nil, 0, errRailIRFallback
+				// Dead Phis from local.tee inside simple copy/fill/map/reduction loops
+				// (e.g. LDC/LLVM 4x-unrolled memcpy helpers) can hide NEON eligibility
+				// before DCE. Run DCE once before falling back to Level 1.
+				ir.runDCE()
+				for _, bid := range ir.rpo {
+					if !ir.blocks[bid].isLoopHdr {
+						continue
+					}
+					if ir.isNeonIndexedCopyLoop(bid) || ir.isNeonConstFillLoop(bid) || ir.isNeonMapLoop(bid) || ir.isNeonReduceDAGLoop(bid) {
+						hasComplexInnerLoop = true
+						break
+					}
+				}
+				if !hasComplexInnerLoop {
+					return nil, nil, 0, errRailIRFallback
+				}
 			}
 		}
 	}
