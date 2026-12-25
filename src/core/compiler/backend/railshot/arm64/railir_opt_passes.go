@@ -11,6 +11,379 @@ package arm64
 
 import "math/bits"
 
+// threadConstAndOrBranchEdges threads short-circuit `AND`/`OR` branch edges
+// through pure merge blocks (e.g. `while (p > 0 && flag > 0)` where a `break`
+// path sets `flag = 0` and jumps to the merge block). When an incoming edge
+// provides a constant to a Phi that forces `AND` to 0 or `OR` to 1, redirect
+// that edge directly to the known successor, resolving any live merge-block
+// Phis passed into the target's Phis.
+func (f *irFunc) threadConstAndOrBranchEdges() bool {
+	if len(f.blocks) < 3 {
+		return false
+	}
+	nNodes := len(f.nodes)
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	badOutside := irArenaMake[bool](f.tmpArena, nNodes)
+	markNonPhiUse := func(v, useBlk uint16) {
+		if v != railIRNoVal && int(v) < nNodes && !f.nodes[v].op.isConst() && f.nodes[v].block != useBlk {
+			badOutside[v] = true
+		}
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		for _, pnid := range b.phis {
+			if f.nodes[pnid].dead {
+				continue
+			}
+			p := &f.phis[f.nodes[pnid].arg0]
+			for k := uint16(0); k < p.inCount; k++ {
+				inp := f.phiInputs[p.inStart+uint32(k)]
+				if inp.val != railIRNoVal && int(inp.val) < nNodes && !f.nodes[inp.val].op.isConst() {
+					defBlk := f.nodes[inp.val].block
+					if defBlk != bid && inp.pred != defBlk {
+						badOutside[inp.val] = true
+					}
+				}
+			}
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			switch nd.op {
+			case irCall, irCallIndirect:
+				for i := uint16(0); i < nd.arg1; i++ {
+					markNonPhiUse(f.extraArgs[nd.arg0+i], bid)
+				}
+				if nd.op == irCallIndirect {
+					markNonPhiUse(nd.arg2, bid)
+				}
+			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				markNonPhiUse(nd.arg0, bid)
+				markNonPhiUse(nd.arg1, bid)
+				markNonPhiUse(nd.arg2, bid)
+			case irLoad:
+				markNonPhiUse(nd.arg0, bid)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					markNonPhiUse(nd.arg2, bid)
+				}
+			case irStore:
+				markNonPhiUse(nd.arg0, bid)
+				markNonPhiUse(nd.arg1, bid)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					markNonPhiUse(nd.arg2, bid)
+				}
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
+			default:
+				markNonPhiUse(nd.arg0, bid)
+				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap {
+					markNonPhiUse(nd.arg1, bid)
+				}
+			}
+		}
+		if b.termCond != railIRNoVal {
+			markNonPhiUse(b.termCond, bid)
+		}
+	}
+
+	evalArm := func(armID, mID uint16) (phiID uint16, eval func(uint32) bool, ok bool) {
+		if armID == railIRNoVal || int(armID) >= nNodes || f.nodes[armID].dead {
+			return railIRNoVal, nil, false
+		}
+		an := &f.nodes[armID]
+		if an.block != mID {
+			return railIRNoVal, nil, false
+		}
+		if an.op == irPhi && an.typ == mtI32 {
+			return armID, func(c uint32) bool { return c != 0 }, true
+		}
+		if an.op == irI32Eqz && an.arg0 != railIRNoVal && int(an.arg0) < nNodes {
+			p := &f.nodes[an.arg0]
+			if !p.dead && p.op == irPhi && p.block == mID && p.typ == mtI32 {
+				return an.arg0, func(c uint32) bool { return c == 0 }, true
+			}
+		}
+		if an.arg0 == railIRNoVal || an.arg1 == railIRNoVal || int(an.arg0) >= nNodes || int(an.arg1) >= nNodes {
+			return railIRNoVal, nil, false
+		}
+		a0, a1 := &f.nodes[an.arg0], &f.nodes[an.arg1]
+		var pID uint16
+		var imm uint32
+		swapped := false
+		if !a0.dead && a0.op == irPhi && a0.block == mID && a0.typ == mtI32 && a1.op == irConstI32 {
+			pID, imm = an.arg0, uint32(a1.imm64)
+		} else if !a1.dead && a1.op == irPhi && a1.block == mID && a1.typ == mtI32 && a0.op == irConstI32 {
+			pID, imm, swapped = an.arg1, uint32(a0.imm64), true
+		} else {
+			return railIRNoVal, nil, false
+		}
+		op := an.op
+		switch op {
+		case irI32Eq:
+			return pID, func(c uint32) bool { return c == imm }, true
+		case irI32Ne:
+			return pID, func(c uint32) bool { return c != imm }, true
+		case irI32LtS:
+			if swapped {
+				return pID, func(c uint32) bool { return int32(imm) < int32(c) }, true
+			}
+			return pID, func(c uint32) bool { return int32(c) < int32(imm) }, true
+		case irI32LeS:
+			if swapped {
+				return pID, func(c uint32) bool { return int32(imm) <= int32(c) }, true
+			}
+			return pID, func(c uint32) bool { return int32(c) <= int32(imm) }, true
+		case irI32GtS:
+			if swapped {
+				return pID, func(c uint32) bool { return int32(imm) > int32(c) }, true
+			}
+			return pID, func(c uint32) bool { return int32(c) > int32(imm) }, true
+		case irI32GeS:
+			if swapped {
+				return pID, func(c uint32) bool { return int32(imm) >= int32(c) }, true
+			}
+			return pID, func(c uint32) bool { return int32(c) >= int32(imm) }, true
+		case irI32LtU:
+			if swapped {
+				return pID, func(c uint32) bool { return imm < c }, true
+			}
+			return pID, func(c uint32) bool { return c < imm }, true
+		case irI32LeU:
+			if swapped {
+				return pID, func(c uint32) bool { return imm <= c }, true
+			}
+			return pID, func(c uint32) bool { return c <= imm }, true
+		case irI32GtU:
+			if swapped {
+				return pID, func(c uint32) bool { return imm > c }, true
+			}
+			return pID, func(c uint32) bool { return c > imm }, true
+		case irI32GeU:
+			if swapped {
+				return pID, func(c uint32) bool { return imm >= c }, true
+			}
+			return pID, func(c uint32) bool { return c >= imm }, true
+		}
+		return railIRNoVal, nil, false
+	}
+
+	changed := false
+	for _, mID := range f.rpo {
+		m := &f.blocks[mID]
+		if m.isLoopHdr || m.term != irTermBranch || m.termCond == railIRNoVal ||
+			m.succ0 == railIRNoBlock || m.succ1 == railIRNoBlock || m.succ0 == m.succ1 || len(m.phis) == 0 {
+			continue
+		}
+		pureAndLocal := true
+		for _, nid := range m.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() || nd.op == irNop {
+				continue
+			}
+			if !nd.op.isPure() || badOutside[nid] {
+				pureAndLocal = false
+				break
+			}
+		}
+		if !pureAndLocal {
+			continue
+		}
+		for _, pnid := range m.phis {
+			if !f.nodes[pnid].dead && badOutside[pnid] {
+				pureAndLocal = false
+				break
+			}
+		}
+		if !pureAndLocal {
+			continue
+		}
+		condID := m.termCond
+		invertCond := false
+		if int(condID) < nNodes && f.nodes[condID].op == irI32Eqz && f.nodes[condID].arg0 != railIRNoVal {
+			invertCond = true
+			condID = f.nodes[condID].arg0
+		}
+		if int(condID) >= nNodes || f.nodes[condID].dead {
+			continue
+		}
+		cn := &f.nodes[condID]
+		if cn.op != irI32And && cn.op != irI32Or {
+			continue
+		}
+		isAnd := cn.op == irI32And
+		type armSpec struct {
+			phiID uint16
+			eval  func(uint32) bool
+		}
+		var arms [2]armSpec
+		nArms := 0
+		if pid, ev, ok := evalArm(cn.arg0, mID); ok {
+			arms[nArms] = armSpec{pid, ev}
+			nArms++
+		}
+		if pid, ev, ok := evalArm(cn.arg1, mID); ok {
+			arms[nArms] = armSpec{pid, ev}
+			nArms++
+		}
+		if nArms == 0 {
+			continue
+		}
+
+		mPhiVal := func(mpID, predID uint16) (uint16, bool) {
+			mp := &f.phis[f.nodes[mpID].arg0]
+			for k := uint16(0); k < mp.inCount; k++ {
+				inp := f.phiInputs[mp.inStart+uint32(k)]
+				if inp.pred == predID {
+					return inp.val, true
+				}
+			}
+			return railIRNoVal, false
+		}
+
+		predsSnap := make([]uint16, len(m.preds))
+		copy(predsSnap, m.preds)
+		for _, predID := range predsSnap {
+			if predID == railIRNoBlock || predID == mID || len(m.preds) < 2 {
+				continue
+			}
+			pb := &f.blocks[predID]
+			if pb.term != irTermJump && pb.term != irTermBranch {
+				continue
+			}
+			if pb.term == irTermBranch && pb.succ0 == mID && pb.succ1 == mID {
+				continue
+			}
+			known := false
+			resTrue := false
+			for ai := 0; ai < nArms; ai++ {
+				v, ok := mPhiVal(arms[ai].phiID, predID)
+				if !ok || v == railIRNoVal || int(v) >= nNodes || f.nodes[v].op != irConstI32 {
+					continue
+				}
+				armT := arms[ai].eval(uint32(f.nodes[v].imm64))
+				if isAnd && !armT {
+					known, resTrue = true, false
+					break
+				}
+				if !isAnd && armT {
+					known, resTrue = true, true
+					break
+				}
+			}
+			if !known {
+				continue
+			}
+			if invertCond {
+				resTrue = !resTrue
+			}
+			tgtID := m.succ1
+			if resTrue {
+				tgtID = m.succ0
+			}
+			if tgtID == mID || tgtID == predID {
+				continue
+			}
+			tgt := &f.blocks[tgtID]
+			if tgt.isLoopHdr || pb.succ0 == tgtID || pb.succ1 == tgtID {
+				continue
+			}
+			alreadyPred := false
+			for _, pr := range tgt.preds {
+				if pr == predID {
+					alreadyPred = true
+					break
+				}
+			}
+			if alreadyPred {
+				continue
+			}
+			tgtOK := true
+			for _, pnid := range tgt.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				tp := &f.phis[f.nodes[pnid].arg0]
+				found := false
+				for ti := uint16(0); ti < tp.inCount; ti++ {
+					tinp := f.phiInputs[tp.inStart+uint32(ti)]
+					if tinp.pred == mID {
+						found = true
+						if tinp.val == railIRNoVal || int(tinp.val) >= nNodes {
+							tgtOK = false
+						} else if f.nodes[tinp.val].block == mID {
+							if f.nodes[tinp.val].op != irPhi {
+								tgtOK = false
+							} else if _, ok := mPhiVal(tinp.val, predID); !ok {
+								tgtOK = false
+							}
+						}
+						break
+					}
+				}
+				if !found || !tgtOK {
+					tgtOK = false
+					break
+				}
+			}
+			if !tgtOK {
+				continue
+			}
+			if pb.succ0 == mID {
+				pb.succ0 = tgtID
+			} else if pb.succ1 == mID {
+				pb.succ1 = tgtID
+			} else {
+				continue
+			}
+			tgt.preds = append(tgt.preds, predID)
+			for _, pnid := range tgt.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				phiIdx := f.nodes[pnid].arg0
+				tp := &f.phis[phiIdx]
+				for ti := uint16(0); ti < tp.inCount; ti++ {
+					tinp := f.phiInputs[tp.inStart+uint32(ti)]
+					if tinp.pred == mID {
+						rval := tinp.val
+						if f.nodes[rval].block == mID && f.nodes[rval].op == irPhi {
+							rval, _ = mPhiVal(rval, predID)
+						}
+						f.appendPhiInputAlloc(phiIdx, predID, rval)
+						break
+					}
+				}
+			}
+			for pi, pr := range m.preds {
+				if pr == predID {
+					m.preds = append(m.preds[:pi], m.preds[pi+1:]...)
+					break
+				}
+			}
+			for _, pnid := range m.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				mp := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < mp.inCount; k++ {
+					if f.phiInputs[mp.inStart+uint32(k)].pred == predID {
+						last := mp.inCount - 1
+						if k < last {
+							f.phiInputs[mp.inStart+uint32(k)] = f.phiInputs[mp.inStart+uint32(last)]
+						}
+						mp.inCount--
+						break
+					}
+				}
+			}
+			changed = true
+		}
+	}
+	return changed
+}
+
 // foldBranchCondSelectPhis specializes Phi inputs along conditional branch edges
 // when an incoming value is an irSelect controlled by the branch condition itself
 // (or its irI32Eqz negation). Along the taken edge the select is guaranteed to

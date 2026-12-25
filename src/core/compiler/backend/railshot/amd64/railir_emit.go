@@ -6552,10 +6552,14 @@ func tryCompileRailIR(
 		ir.runDCE()
 		ir.runLocalCSE()
 	}
-	if ir.threadConstBranchEdges(true) {
+	if ir.threadConstBranchEdges(true) || ir.threadConstAndOrBranchEdges() {
 		idomValid = false
 		ir.threadConstBranchEdges(true)
+		ir.threadConstAndOrBranchEdges()
+		ir.computeRPO()
+		ir.rebuildPredsAndPrunePhis()
 		ir.mergeSinglePredBlocks()
+		ir.foldUnrolledConstants()
 		ir.forwardDominatedLoads()
 		if ir.ifConvertDiamonds(allowCondStore) {
 			ir.mergeSinglePredBlocks()
@@ -6643,6 +6647,13 @@ func tryCompileRailIR(
 			if ir.peepholeKnownNonNeg() {
 				ir.runDCE()
 			}
+		}
+		if ir.threadConstAndOrBranchEdges() {
+			ir.computeRPO()
+			ir.rebuildPredsAndPrunePhis()
+			ir.mergeSinglePredBlocks()
+			ir.foldUnrolledConstants()
+			ir.runDCE()
 		}
 		if ir.foldConstantBoolLoopPhis() || ir.foldUnrolledConstants() {
 			ir.foldUnrolledConstants()
