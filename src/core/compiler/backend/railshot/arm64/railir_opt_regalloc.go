@@ -2746,6 +2746,7 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 			specLoadInTrue := true
 			var dualLoad0, dualLoad1 uint16 = railIRNoVal, railIRNoVal
 			var condStoreID, condStoreOldLoad uint16 = railIRNoVal, railIRNoVal
+			condStoreKeepOld := false
 
 			hasPredM := func(m *irBlock, p uint16) bool {
 				for _, x := range m.preds {
@@ -2862,14 +2863,14 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 			// Case 2b: Conditional store after unconditional load/store of the exact
 			// same address & width in head (`old = *p; if (c) *p = v` -> `*p = select(v, old, c)`).
 			if mergeID == railIRNoBlock && allowCondStore && len(f.nodes)+2 < railIRMaxNodes {
-				matchCondStoreArm := func(armID, mID uint16) (uint16, uint16, bool) {
+				matchCondStoreArm := func(armID, mID uint16) (uint16, uint16, bool, bool) {
 					if deadBlk[armID] {
-						return railIRNoVal, railIRNoVal, false
+						return railIRNoVal, railIRNoVal, false, false
 					}
 					arm := &f.blocks[armID]
 					if arm.isLoopHdr || len(arm.preds) != 1 || arm.preds[0] != headID || hasLivePhi(arm) ||
 						arm.term != irTermJump || arm.succ0 != mID {
-						return railIRNoVal, railIRNoVal, false
+						return railIRNoVal, railIRNoVal, false, false
 					}
 					stID := uint16(railIRNoVal)
 					pureCost := 0
@@ -2880,26 +2881,26 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 						}
 						if nd.op == irStore {
 							if stID != railIRNoVal || nd.arg1 == railIRNoVal || (nd.sub&irMemFlagMask) != 0 {
-								return railIRNoVal, railIRNoVal, false
+								return railIRNoVal, railIRNoVal, false, false
 							}
 							switch nd.sub {
 							case irMemI32, irMemI64, irMemF32, irMemF64:
 							default:
-								return railIRNoVal, railIRNoVal, false
+								return railIRNoVal, railIRNoVal, false, false
 							}
 							stID = nid
 							continue
 						}
 						if !isPureSpeculable(nd) {
-							return railIRNoVal, railIRNoVal, false
+							return railIRNoVal, railIRNoVal, false, false
 						}
 						pureCost++
 						if pureCost > 4 {
-							return railIRNoVal, railIRNoVal, false
+							return railIRNoVal, railIRNoVal, false, false
 						}
 					}
 					if stID == railIRNoVal {
-						return railIRNoVal, railIRNoVal, false
+						return railIRNoVal, railIRNoVal, false, false
 					}
 					var sameAddrExpr func(a, b uint16, depth int) bool
 					sameAddrExpr = func(a, b uint16, depth int) bool {
@@ -2953,11 +2954,46 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 							return addrUsesLoad(an.arg0, depth-1) || addrUsesLoad(an.arg1, depth-1)
 						}
 						if addrUsesLoad(st.arg0, 5) {
-							return railIRNoVal, railIRNoVal, false
+							return railIRNoVal, railIRNoVal, false, false
 						}
 					}
 					wantTyp := f.nodes[st.arg1].typ
-					seenLoad := false
+					stSz := uint32(irMemSizeBytes(st.sub &^ irMemFlagMask))
+					unwrapAddr := func(v uint16) (uint16, uint32) {
+						if v == railIRNoVal || int(v) >= len(f.nodes) {
+							return v, 0
+						}
+						an := &f.nodes[v]
+						if an.dead {
+							return v, 0
+						}
+						if an.op == irI32Add && an.arg0 != railIRNoVal && an.arg1 != railIRNoVal {
+							if f.nodes[an.arg1].op == irConstI32 {
+								return an.arg0, uint32(f.nodes[an.arg1].imm64)
+							}
+							if f.nodes[an.arg0].op == irConstI32 {
+								return an.arg1, uint32(f.nodes[an.arg0].imm64)
+							}
+						} else if an.op == irI32Sub && an.arg0 != railIRNoVal && an.arg1 != railIRNoVal && f.nodes[an.arg1].op == irConstI32 {
+							return an.arg0, -uint32(f.nodes[an.arg1].imm64)
+						}
+						return v, 0
+					}
+					stBase, stAdd := unwrapAddr(st.arg0)
+					stCanonOff := stAdd + st.imm32
+					isDisjointFromSt := func(hnd *irNode) bool {
+						if (hnd.sub & irMemFlagMask) != 0 {
+							return false
+						}
+						hSz := uint32(irMemSizeBytes(hnd.sub &^ irMemFlagMask))
+						hBase, hAdd := unwrapAddr(hnd.arg0)
+						if hBase == stBase {
+							hCanonOff := hAdd + hnd.imm32
+							return (stCanonOff-hCanonOff) >= hSz && (hCanonOff-stCanonOff) >= stSz
+						}
+						return false
+					}
+					seenAliasingLoad := false
 					for hi := len(head.nodes) - 1; hi >= 0; hi-- {
 						hnid := head.nodes[hi]
 						hnd := &f.nodes[hnid]
@@ -2967,16 +3003,21 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 						if hnd.op == irLoad {
 							if hnd.imm32 == st.imm32 && hnd.sub == st.sub && hnd.typ == wantTyp && sameAddrExpr(hnd.arg0, st.arg0, 3) {
 								st.arg0 = hnd.arg0
-								return stID, hnid, true
+								return stID, hnid, false, true
 							}
-							seenLoad = true
+							if !isDisjointFromSt(hnd) {
+								seenAliasingLoad = true
+							}
 							continue
 						}
 						if hnd.op == irStore {
-							if !seenLoad && hnd.imm32 == st.imm32 && hnd.sub == st.sub &&
+							if hnd.imm32 == st.imm32 && hnd.sub == st.sub &&
 								hnd.arg1 != railIRNoVal && f.nodes[hnd.arg1].typ == wantTyp && sameAddrExpr(hnd.arg0, st.arg0, 3) {
 								st.arg0 = hnd.arg0
-								return stID, hnid, true
+								return stID, hnid, seenAliasingLoad, true
+							}
+							if isDisjointFromSt(hnd) {
+								continue
 							}
 							break
 						}
@@ -2984,7 +3025,7 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 							break
 						}
 					}
-					return railIRNoVal, railIRNoVal, false
+					return railIRNoVal, railIRNoVal, false, false
 				}
 				isEmptyArm := func(armID, mID uint16) bool {
 					if deadBlk[armID] {
@@ -3016,12 +3057,12 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 					if mID != headID && mID != s0 && mID != s1 && !deadBlk[mID] {
 						m := &f.blocks[mID]
 						if !m.isLoopHdr && len(m.preds) == 2 && hasPred(m, s0) && hasPred(m, s1) && !hasLivePhi(m) {
-							if stID, oldID, okS := matchCondStoreArm(s0, mID); okS && isEmptyArm(s1, mID) {
+							if stID, oldID, keepOld, okS := matchCondStoreArm(s0, mID); okS && isEmptyArm(s1, mID) {
 								thenID, elseID, mergeID, twoArm, condTrueIsThen = s0, s1, mID, true, true
-								condStoreID, condStoreOldLoad = stID, oldID
-							} else if stID, oldID, okS := matchCondStoreArm(s1, mID); okS && isEmptyArm(s0, mID) {
+								condStoreID, condStoreOldLoad, condStoreKeepOld = stID, oldID, keepOld
+							} else if stID, oldID, keepOld, okS := matchCondStoreArm(s1, mID); okS && isEmptyArm(s0, mID) {
 								thenID, elseID, mergeID, twoArm, condTrueIsThen = s1, s0, mID, true, false
-								condStoreID, condStoreOldLoad = stID, oldID
+								condStoreID, condStoreOldLoad, condStoreKeepOld = stID, oldID, keepOld
 							} else {
 								matchSingleStoreArm := func(armID uint16) (uint16, bool) {
 									if deadBlk[armID] {
@@ -3107,17 +3148,17 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 					if b0.term == irTermJump && b0.succ0 == s1 && !deadBlk[s1] {
 						m := &f.blocks[s1]
 						if !m.isLoopHdr && len(m.preds) == 2 && hasPred(m, headID) && hasPred(m, s0) && !hasLivePhi(m) {
-							if stID, oldID, okS := matchCondStoreArm(s0, s1); okS {
+							if stID, oldID, keepOld, okS := matchCondStoreArm(s0, s1); okS {
 								thenID, mergeID, condTrueIsThen = s0, s1, true
-								condStoreID, condStoreOldLoad = stID, oldID
+								condStoreID, condStoreOldLoad, condStoreKeepOld = stID, oldID, keepOld
 							}
 						}
 					} else if b1.term == irTermJump && b1.succ0 == s0 && !deadBlk[s0] {
 						m := &f.blocks[s0]
 						if !m.isLoopHdr && len(m.preds) == 2 && hasPred(m, headID) && hasPred(m, s1) && !hasLivePhi(m) {
-							if stID, oldID, okS := matchCondStoreArm(s1, s0); okS {
+							if stID, oldID, keepOld, okS := matchCondStoreArm(s1, s0); okS {
 								thenID, mergeID, condTrueIsThen = s1, s0, false
-								condStoreID, condStoreOldLoad = stID, oldID
+								condStoreID, condStoreOldLoad, condStoreKeepOld = stID, oldID, keepOld
 							}
 						}
 					}
@@ -3252,7 +3293,9 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 				oldVal := condStoreOldLoad
 				if f.nodes[condStoreOldLoad].op == irStore {
 					oldVal = f.nodes[condStoreOldLoad].arg1
-					f.nodes[condStoreOldLoad].dead = true
+					if !condStoreKeepOld {
+						f.nodes[condStoreOldLoad].dead = true
+					}
 				}
 				newVal := st.arg1
 				a0, a1 := newVal, oldVal
@@ -6754,6 +6797,40 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 			sz := uint64(irMemSizeBytes(ld.sub &^ irMemFlagMask))
 			return uint64(uint32(f.nodes[ld.arg0].imm64))+uint64(ld.imm32)+sz <= memMinBytes
 		}
+		loadDominatedAccess := func(ld *irNode) bool {
+			if ld.sub&irMemFlagMask != 0 || ld.arg0 == railIRNoVal {
+				return false
+			}
+			ldSz := uint32(irMemSizeBytes(ld.sub &^ irMemFlagMask))
+			ldBase, ldAdd := unwrapBaseConst(ld.arg0)
+			cur := int(preID)
+			for hops := 0; hops < 8 && cur >= 0; hops++ {
+				cb := &f.blocks[cur]
+				for _, pid := range cb.nodes {
+					pn := &f.nodes[pid]
+					if pn.dead || (pn.op != irLoad && pn.op != irStore) || pn.sub&irMemFlagMask != 0 || pn.arg0 == railIRNoVal {
+						continue
+					}
+					pSz := uint32(irMemSizeBytes(pn.sub &^ irMemFlagMask))
+					if pSz < ldSz {
+						continue
+					}
+					if pn.arg0 == ld.arg0 && pn.imm32 == ld.imm32 {
+						return true
+					}
+					pBase, pAdd := unwrapBaseConst(pn.arg0)
+					if pBase == ldBase && pAdd == ldAdd && pn.imm32 == ld.imm32 {
+						return true
+					}
+				}
+				next := idom[cur]
+				if next == cur || next < 0 {
+					break
+				}
+				cur = next
+			}
+			return false
+		}
 		isInvariant := func(v uint16) bool {
 			if v == railIRNoVal {
 				return true
@@ -7032,7 +7109,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 				canHoist = true
 			} else if isHoistablePure(nd) {
 				canHoist = true
-			} else if nd.op == irLoad && !sawEffectOrTrap && loadUnaliased(nd) {
+			} else if nd.op == irLoad && (!sawEffectOrTrap || loadDominatedAccess(nd) || loadNeverTraps(nd)) && loadUnaliased(nd) {
 				canHoist = isInvariant(nd.arg0)
 			} else if nd.op == irGCV6ArrayLen && (!sawEffectOrTrap || f.isNonNullAddr(nd.arg0)) {
 				canHoist = isInvariant(nd.arg0)
@@ -7243,7 +7320,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 						hoistInner = true
 					} else if natEpoch[bid] == curNatEpoch && isHoistablePure(nd) {
 						hoistInner = true
-					} else if natEpoch[bid] == curNatEpoch && innerConstLoadsHoisted < 4 && nd.op == irLoad && loadNeverTraps(nd) && loadUnaliased(nd) {
+					} else if natEpoch[bid] == curNatEpoch && innerConstLoadsHoisted < 8 && nd.op == irLoad && isInvariant(nd.arg0) && (loadNeverTraps(nd) || loadDominatedAccess(nd)) && loadUnaliased(nd) {
 						hoistInner = true
 						innerConstLoadsHoisted++
 						hoistedConstLoad = true

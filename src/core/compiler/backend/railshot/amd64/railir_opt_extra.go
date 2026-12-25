@@ -956,6 +956,7 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 			twoArm := false
 			condTrueIsThen := true
 			var condStoreID, condStoreOldLoad uint16 = railIRNoVal, railIRNoVal
+			condStoreKeepOld := false
 			var dualLoad0, dualLoad1 uint16 = railIRNoVal, railIRNoVal
 
 			hasPred := func(m *irBlock, p uint16) bool {
@@ -1067,14 +1068,14 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 			// Safe in single-threaded Wasm (non-shared memory): the preceding load
 			// already proved `*p` is in-bounds and writable.
 			if mergeID == railIRNoBlock && allowCondStore && len(f.nodes)+2 < railIRMaxNodes {
-				matchCondStoreArm := func(armID, mID uint16) (uint16, uint16, bool) {
+				matchCondStoreArm := func(armID, mID uint16) (uint16, uint16, bool, bool) {
 					if deadBlk[armID] {
-						return railIRNoVal, railIRNoVal, false
+						return railIRNoVal, railIRNoVal, false, false
 					}
 					arm := &f.blocks[armID]
 					if arm.isLoopHdr || len(arm.preds) != 1 || arm.preds[0] != headID || len(arm.phis) != 0 ||
 						arm.term != irTermJump || arm.succ0 != mID {
-						return railIRNoVal, railIRNoVal, false
+						return railIRNoVal, railIRNoVal, false, false
 					}
 					stID := uint16(railIRNoVal)
 					pureCost := 0
@@ -1085,26 +1086,26 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 						}
 						if nd.op == irStore {
 							if stID != railIRNoVal || nd.arg1 == railIRNoVal || (nd.sub&irMemFlagMask) != 0 {
-								return railIRNoVal, railIRNoVal, false
+								return railIRNoVal, railIRNoVal, false, false
 							}
 							switch nd.sub {
 							case irMemI32, irMemI64, irMemF32, irMemF64:
 							default:
-								return railIRNoVal, railIRNoVal, false
+								return railIRNoVal, railIRNoVal, false, false
 							}
 							stID = nid
 							continue
 						}
 						if !isPureSpeculable(nd) {
-							return railIRNoVal, railIRNoVal, false
+							return railIRNoVal, railIRNoVal, false, false
 						}
 						pureCost++
 						if pureCost > 4 {
-							return railIRNoVal, railIRNoVal, false
+							return railIRNoVal, railIRNoVal, false, false
 						}
 					}
 					if stID == railIRNoVal {
-						return railIRNoVal, railIRNoVal, false
+						return railIRNoVal, railIRNoVal, false, false
 					}
 					var sameAddrExpr func(a, b uint16, depth int) bool
 					sameAddrExpr = func(a, b uint16, depth int) bool {
@@ -1158,7 +1159,7 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 							return addrUsesLoad(an.arg0, depth-1) || addrUsesLoad(an.arg1, depth-1)
 						}
 						if addrUsesLoad(st.arg0, 5) {
-							return railIRNoVal, railIRNoVal, false
+							return railIRNoVal, railIRNoVal, false, false
 						}
 					}
 					wantTyp := f.nodes[st.arg1].typ
@@ -1166,7 +1167,42 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 					// (a) an unconditional irLoad of the exact same address/width (no intervening stores/calls), or
 					// (b) an unconditional irStore of the exact same address/width (no intervening loads/stores/calls),
 					//     converting `store(p, v0); if (c) store(p, v1)` -> `store(p, select(v1, v0, c))`!
-					seenLoad := false
+					stSz := uint32(irMemSizeBytes(st.sub &^ irMemFlagMask))
+					unwrapAddr := func(v uint16) (uint16, uint32) {
+						if v == railIRNoVal || int(v) >= len(f.nodes) {
+							return v, 0
+						}
+						an := &f.nodes[v]
+						if an.dead {
+							return v, 0
+						}
+						if an.op == irI32Add && an.arg0 != railIRNoVal && an.arg1 != railIRNoVal {
+							if f.nodes[an.arg1].op == irConstI32 {
+								return an.arg0, uint32(f.nodes[an.arg1].imm64)
+							}
+							if f.nodes[an.arg0].op == irConstI32 {
+								return an.arg1, uint32(f.nodes[an.arg0].imm64)
+							}
+						} else if an.op == irI32Sub && an.arg0 != railIRNoVal && an.arg1 != railIRNoVal && f.nodes[an.arg1].op == irConstI32 {
+							return an.arg0, -uint32(f.nodes[an.arg1].imm64)
+						}
+						return v, 0
+					}
+					stBase, stAdd := unwrapAddr(st.arg0)
+					stCanonOff := stAdd + st.imm32
+					isDisjointFromSt := func(hnd *irNode) bool {
+						if (hnd.sub & irMemFlagMask) != 0 {
+							return false
+						}
+						hSz := uint32(irMemSizeBytes(hnd.sub &^ irMemFlagMask))
+						hBase, hAdd := unwrapAddr(hnd.arg0)
+						if hBase == stBase {
+							hCanonOff := hAdd + hnd.imm32
+							return (stCanonOff-hCanonOff) >= hSz && (hCanonOff-stCanonOff) >= stSz
+						}
+						return false
+					}
+					seenAliasingLoad := false
 					for hi := len(head.nodes) - 1; hi >= 0; hi-- {
 						hnid := head.nodes[hi]
 						hnd := &f.nodes[hnid]
@@ -1176,16 +1212,21 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 						if hnd.op == irLoad {
 							if hnd.imm32 == st.imm32 && hnd.sub == st.sub && hnd.typ == wantTyp && sameAddrExpr(hnd.arg0, st.arg0, 3) {
 								st.arg0 = hnd.arg0
-								return stID, hnid, true
+								return stID, hnid, false, true
 							}
-							seenLoad = true
+							if !isDisjointFromSt(hnd) {
+								seenAliasingLoad = true
+							}
 							continue
 						}
 						if hnd.op == irStore {
-							if !seenLoad && hnd.imm32 == st.imm32 && hnd.sub == st.sub &&
+							if hnd.imm32 == st.imm32 && hnd.sub == st.sub &&
 								hnd.arg1 != railIRNoVal && f.nodes[hnd.arg1].typ == wantTyp && sameAddrExpr(hnd.arg0, st.arg0, 3) {
 								st.arg0 = hnd.arg0
-								return stID, hnid, true
+								return stID, hnid, seenAliasingLoad, true
+							}
+							if isDisjointFromSt(hnd) {
+								continue
 							}
 							break
 						}
@@ -1193,7 +1234,7 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 							break
 						}
 					}
-					return railIRNoVal, railIRNoVal, false
+					return railIRNoVal, railIRNoVal, false, false
 				}
 				isEmptyArm := func(armID, mID uint16) bool {
 					if deadBlk[armID] {
@@ -1225,12 +1266,12 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 					if mID != headID && mID != s0 && mID != s1 && !deadBlk[mID] {
 						m := &f.blocks[mID]
 						if !m.isLoopHdr && len(m.preds) == 2 && hasPred(m, s0) && hasPred(m, s1) && hasNoLivePhis(m) {
-							if stID, oldID, okS := matchCondStoreArm(s0, mID); okS && isEmptyArm(s1, mID) {
+							if stID, oldID, keepOld, okS := matchCondStoreArm(s0, mID); okS && isEmptyArm(s1, mID) {
 								thenID, elseID, mergeID, twoArm, condTrueIsThen = s0, s1, mID, true, true
-								condStoreID, condStoreOldLoad = stID, oldID
-							} else if stID, oldID, okS := matchCondStoreArm(s1, mID); okS && isEmptyArm(s0, mID) {
+								condStoreID, condStoreOldLoad, condStoreKeepOld = stID, oldID, keepOld
+							} else if stID, oldID, keepOld, okS := matchCondStoreArm(s1, mID); okS && isEmptyArm(s0, mID) {
 								thenID, elseID, mergeID, twoArm, condTrueIsThen = s1, s0, mID, true, false
-								condStoreID, condStoreOldLoad = stID, oldID
+								condStoreID, condStoreOldLoad, condStoreKeepOld = stID, oldID, keepOld
 							} else {
 								// Case 3b: 2-arm same-address store diamond (`if (c) *p = v0 else *p = v1` -> `*p = select(v0, v1, c)`).
 								// 100% sound with zero speculation or aliasing assumptions: both arms write *p unconditionally.
@@ -1318,17 +1359,17 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 					if b0.term == irTermJump && b0.succ0 == s1 && !deadBlk[s1] {
 						m := &f.blocks[s1]
 						if !m.isLoopHdr && len(m.preds) == 2 && hasPred(m, headID) && hasPred(m, s0) && hasNoLivePhis(m) {
-							if stID, oldID, okS := matchCondStoreArm(s0, s1); okS {
+							if stID, oldID, keepOld, okS := matchCondStoreArm(s0, s1); okS {
 								thenID, mergeID, condTrueIsThen = s0, s1, true
-								condStoreID, condStoreOldLoad = stID, oldID
+								condStoreID, condStoreOldLoad, condStoreKeepOld = stID, oldID, keepOld
 							}
 						}
 					} else if b1.term == irTermJump && b1.succ0 == s0 && !deadBlk[s0] {
 						m := &f.blocks[s0]
 						if !m.isLoopHdr && len(m.preds) == 2 && hasPred(m, headID) && hasPred(m, s1) && hasNoLivePhis(m) {
-							if stID, oldID, okS := matchCondStoreArm(s1, s0); okS {
+							if stID, oldID, keepOld, okS := matchCondStoreArm(s1, s0); okS {
 								thenID, mergeID, condTrueIsThen = s1, s0, false
-								condStoreID, condStoreOldLoad = stID, oldID
+								condStoreID, condStoreOldLoad, condStoreKeepOld = stID, oldID, keepOld
 							}
 						}
 					}
@@ -1430,7 +1471,9 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 				st := &f.nodes[condStoreID]
 				oldVal := condStoreOldLoad
 				if f.nodes[oldVal].op == irStore {
-					f.nodes[oldVal].dead = true
+					if !condStoreKeepOld {
+						f.nodes[oldVal].dead = true
+					}
 					oldVal = f.nodes[oldVal].arg1
 				}
 				tVal, fVal := st.arg1, oldVal

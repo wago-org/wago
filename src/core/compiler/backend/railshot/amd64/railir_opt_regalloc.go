@@ -1736,6 +1736,40 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 			sz := uint64(irMemSizeBytes(ld.sub &^ irMemFlagMask))
 			return uint64(uint32(f.nodes[ld.arg0].imm64))+uint64(ld.imm32)+sz <= memMinBytes
 		}
+		loadDominatedAccess := func(ld *irNode) bool {
+			if ld.sub&irMemFlagMask != 0 || ld.arg0 == railIRNoVal {
+				return false
+			}
+			ldSz := uint32(irMemSizeBytes(ld.sub &^ irMemFlagMask))
+			ldBase, ldAdd := unwrapBaseConst(ld.arg0)
+			cur := int(preID)
+			for hops := 0; hops < 8 && cur >= 0; hops++ {
+				cb := &f.blocks[cur]
+				for _, pid := range cb.nodes {
+					pn := &f.nodes[pid]
+					if pn.dead || (pn.op != irLoad && pn.op != irStore) || pn.sub&irMemFlagMask != 0 || pn.arg0 == railIRNoVal {
+						continue
+					}
+					pSz := uint32(irMemSizeBytes(pn.sub &^ irMemFlagMask))
+					if pSz < ldSz {
+						continue
+					}
+					if pn.arg0 == ld.arg0 && pn.imm32 == ld.imm32 {
+						return true
+					}
+					pBase, pAdd := unwrapBaseConst(pn.arg0)
+					if pBase == ldBase && pAdd == ldAdd && pn.imm32 == ld.imm32 {
+						return true
+					}
+				}
+				next := idom[cur]
+				if next == cur || next < 0 {
+					break
+				}
+				cur = next
+			}
+			return false
+		}
 		isInvariant := func(v uint16) bool {
 			if v == railIRNoVal {
 				return true
@@ -1799,7 +1833,7 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 				if safeDiv {
 					canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1)
 				}
-			} else if nd.op == irLoad && !sawEffectOrTrap && loadUnaliased(nd) {
+			} else if nd.op == irLoad && (!sawEffectOrTrap || loadDominatedAccess(nd) || loadNeverTraps(nd)) && loadUnaliased(nd) {
 				canHoist = isInvariant(nd.arg0)
 			} else if nd.op == irGlobalGet {
 				if nd.sub == 1 {
@@ -2043,7 +2077,7 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 				if !nd.dead {
 					if nd.op.isConst() && !nd.remat {
 						hoistInner = true
-					} else if inLoop[bid] && innerConstLoadsHoisted < 4 && nd.op == irLoad && loadNeverTraps(nd) && loadUnaliased(nd) {
+					} else if inLoop[bid] && innerConstLoadsHoisted < 8 && nd.op == irLoad && isInvariant(nd.arg0) && (loadNeverTraps(nd) || loadDominatedAccess(nd)) && loadUnaliased(nd) {
 						hoistInner = true
 						innerConstLoadsHoisted++
 						hoistedConstLoad = true

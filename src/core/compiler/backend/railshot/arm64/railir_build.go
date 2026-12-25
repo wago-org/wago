@@ -4407,6 +4407,14 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 			if c == 0 {
 				return rhs, true, nil
 			}
+			if c == ^uint32(0) {
+				zero, err := b.addConst(irConstI32, mtI32, 0)
+				if err != nil {
+					return railIRNoVal, false, err
+				}
+				id, err := b.addGVNNode(irNode{op: irI32Sub, typ: mtI32, arg0: zero, arg1: lhs}, false)
+				return id, true, err
+			}
 			if bits.OnesCount32(c) == 1 {
 				sh, err := b.addConst(irConstI32, mtI32, uint64(bits.TrailingZeros32(c)))
 				if err != nil {
@@ -4528,6 +4536,14 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 			}
 			if c == 0 {
 				return rhs, true, nil
+			}
+			if c == ^uint64(0) {
+				zero, err := b.addConst(irConstI64, mtI64, 0)
+				if err != nil {
+					return railIRNoVal, false, err
+				}
+				id, err := b.addGVNNode(irNode{op: irI64Sub, typ: mtI64, arg0: zero, arg1: lhs}, false)
+				return id, true, err
 			}
 			if bits.OnesCount64(c) == 1 {
 				sh, err := b.addConst(irConstI64, mtI64, uint64(bits.TrailingZeros64(c)))
