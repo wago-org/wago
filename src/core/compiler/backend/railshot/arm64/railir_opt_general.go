@@ -3523,13 +3523,13 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 				}
 			}
 			if ub[cond] >= 0 && ub[cond] <= 1 {
-				if f.nodes[a1].op == irConstI32 && f.nodes[a1].imm64 == 0 && ub[a0] >= 0 && ub[a0] <= 1 {
+				if ((f.nodes[a1].op == irConstI32 && f.nodes[a1].imm64 == 0) || a1 == cond) && ub[a0] >= 0 && ub[a0] <= 1 {
 					nd.op = irI32And
 					nd.arg0 = a0
 					nd.arg1 = cond
 					nd.arg2 = railIRNoVal
 					foldedBoolSel = true
-				} else if f.nodes[a0].op == irConstI32 && f.nodes[a0].imm64 == 1 && ub[a1] >= 0 && ub[a1] <= 1 {
+				} else if ((f.nodes[a0].op == irConstI32 && f.nodes[a0].imm64 == 1) || a0 == cond) && ub[a1] >= 0 && ub[a1] <= 1 {
 					nd.op = irI32Or
 					nd.arg0 = a1
 					nd.arg1 = cond

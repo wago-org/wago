@@ -161,7 +161,7 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 			continue
 		}
 		liveNodes++
-		if liveNodes > 48 {
+		if liveNodes > 96 {
 			return plan, false
 		}
 		if nd.op == irLoad {
@@ -478,7 +478,8 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 			plan.nAcc++
 			continue
 		}
-		// Try predicated update: select(acc op expr, acc, cond) or select(acc, acc op expr, cond).
+		// Try predicated update: select(acc op expr, acc, cond) or select(acc, acc op expr, cond),
+		// and guarded min/max conjunction: select(expr, acc, and(cmp(expr, acc), guard)).
 		nn := &f.nodes[ph.nextV]
 		if !nn.dead && nn.block == bodyID && nn.op == irSelect {
 			if nn.arg1 == ph.id {
@@ -488,6 +489,77 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 					}
 					plan.nAcc++
 					continue
+				}
+				// Guarded min/max conjunction:
+				//   select(expr, phi, and(cmp(expr, phi), guard))
+				//   select(expr, phi, select(cmp(expr, phi), 0, guard))
+				//   select(expr, phi, select(0, cmp(expr, phi), invGuard))
+				if nn.arg0 != ph.id && nn.arg2 != railIRNoVal {
+					cn := &f.nodes[nn.arg2]
+					matchMinMaxCmp := func(cmpID, expr uint16) (neonRedAccOp, bool) {
+						c := &f.nodes[cmpID]
+						if c.dead || c.block != bodyID {
+							return 0, false
+						}
+						if c.arg0 == expr && c.arg1 == ph.id {
+							switch c.op {
+							case irI32LtS, irI32LeS:
+								return neonRedMinS, true
+							case irI32GtS, irI32GeS:
+								return neonRedMaxS, true
+							case irI32LtU, irI32LeU:
+								return neonRedMinU, true
+							case irI32GtU, irI32GeU:
+								return neonRedMaxU, true
+							}
+						} else if c.arg0 == ph.id && c.arg1 == expr {
+							switch c.op {
+							case irI32GtS, irI32GeS:
+								return neonRedMinS, true
+							case irI32LtS, irI32LeS:
+								return neonRedMaxS, true
+							case irI32GtU, irI32GeU:
+								return neonRedMinU, true
+							case irI32LtU, irI32LeU:
+								return neonRedMaxU, true
+							}
+						}
+						return 0, false
+					}
+					if !cn.dead && cn.block == bodyID && cn.op == irI32And && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+						if op, ok := matchMinMaxCmp(cn.arg0, nn.arg0); ok {
+							plan.accs[plan.nAcc] = neonRedAccSpec{
+								phiID: ph.id, op: op, exprRoot: nn.arg0, exprRoot2: railIRNoVal, condRoot: cn.arg1, condTrue: true,
+							}
+							plan.nAcc++
+							continue
+						}
+						if op, ok := matchMinMaxCmp(cn.arg1, nn.arg0); ok {
+							plan.accs[plan.nAcc] = neonRedAccSpec{
+								phiID: ph.id, op: op, exprRoot: nn.arg0, exprRoot2: railIRNoVal, condRoot: cn.arg0, condTrue: true,
+							}
+							plan.nAcc++
+							continue
+						}
+					} else if !cn.dead && cn.block == bodyID && cn.op == irSelect && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal && cn.arg2 != railIRNoVal {
+						if (f.nodes[cn.arg1].op == irConstI32 && f.nodes[cn.arg1].imm64 == 0) || cn.arg1 == cn.arg2 {
+							if op, ok := matchMinMaxCmp(cn.arg0, nn.arg0); ok {
+								plan.accs[plan.nAcc] = neonRedAccSpec{
+									phiID: ph.id, op: op, exprRoot: nn.arg0, exprRoot2: railIRNoVal, condRoot: cn.arg2, condTrue: true,
+								}
+								plan.nAcc++
+								continue
+							}
+						} else if f.nodes[cn.arg0].op == irConstI32 && f.nodes[cn.arg0].imm64 == 0 {
+							if op, ok := matchMinMaxCmp(cn.arg1, nn.arg0); ok {
+								plan.accs[plan.nAcc] = neonRedAccSpec{
+									phiID: ph.id, op: op, exprRoot: nn.arg0, exprRoot2: railIRNoVal, condRoot: cn.arg2, condTrue: false,
+								}
+								plan.nAcc++
+								continue
+							}
+						}
+					}
 				}
 			} else if nn.arg0 == ph.id {
 				if op, expr, expr2, ok := matchAccUpdate(ph.id, nn.arg1); ok {
@@ -717,7 +789,7 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 		}
 	}
 	// Require at least 1 contiguous load (otherwise scalar/closed-form is already optimal).
-	if len(plan.loads) == 0 || len(plan.dagOrder) > 40 {
+	if len(plan.loads) == 0 || len(plan.dagOrder) > 72 {
 		return plan, false
 	}
 
@@ -867,42 +939,147 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		}
 	}
 
-	// Decide 2x unrolling (8 elems/iter with dual accumulators vAccA/vAccB) when we have
-	// enough free NEON registers and idxPhi is not referenced directly in the DAG.
-	_, idxInDAG := func() (bool, bool) {
-		for _, nid := range plan.dagOrder {
-			if nid == plan.idxPhiID {
-				return true, true
+	// Allocate vector registers cleanly from freeV using last-use liveness recycling
+	// for transient DAG nodes (so large DAGs with 25-60 ops only need ~5-10 temp regs!).
+	isPersistentDAG := func(nid uint16) bool {
+		if nid == plan.idxPhiID {
+			return true
+		}
+		nd := &f.nodes[nid]
+		return nd.op.isConst() || (nd.block != plan.hdrID && nd.block != plan.bodyID)
+	}
+	idxInDAG := false
+	nPersistent := 0
+	for _, nid := range plan.dagOrder {
+		if nid == plan.idxPhiID {
+			idxInDAG = true
+		}
+		if isPersistentDAG(nid) {
+			nPersistent++
+		}
+	}
+	// Compute last-use step index for every transient DAG node.
+	lastUse := make(map[uint16]int, len(plan.dagOrder))
+	for stepIdx, nid := range plan.dagOrder {
+		if isPersistentDAG(nid) {
+			continue
+		}
+		nd := &f.nodes[nid]
+		if nd.op == irLoad {
+			continue
+		}
+		if nd.arg0 != railIRNoVal && !isPersistentDAG(nd.arg0) {
+			lastUse[nd.arg0] = stepIdx
+		}
+		if nd.arg1 != railIRNoVal && !isPersistentDAG(nd.arg1) {
+			lastUse[nd.arg1] = stepIdx
+		}
+		if nd.arg2 != railIRNoVal && !isPersistentDAG(nd.arg2) {
+			lastUse[nd.arg2] = stepIdx
+		}
+	}
+	accUseStep := len(plan.dagOrder)
+	for i := 0; i < plan.nAcc; i++ {
+		if !isPersistentDAG(plan.accs[i].exprRoot) {
+			lastUse[plan.accs[i].exprRoot] = accUseStep
+		}
+		if plan.accs[i].exprRoot2 != railIRNoVal && !isPersistentDAG(plan.accs[i].exprRoot2) {
+			lastUse[plan.accs[i].exprRoot2] = accUseStep
+		}
+		if plan.accs[i].condRoot != railIRNoVal && !isPersistentDAG(plan.accs[i].condRoot) {
+			lastUse[plan.accs[i].condRoot] = accUseStep
+		}
+	}
+
+	tryAllocDAGRegs := func(try2x bool) ([4]a64.Reg, [4]a64.Reg, a64.Reg, a64.Reg, map[uint16]a64.Reg, bool) {
+		var va, vb [4]a64.Reg
+		needFixed := plan.nAcc + 2 + nPersistent
+		if try2x {
+			needFixed += plan.nAcc
+		}
+		if needFixed > len(freeV) {
+			return va, vb, regNone, regNone, nil, false
+		}
+		vCursor := 0
+		allocV := func() a64.Reg {
+			r := freeV[vCursor]
+			vCursor++
+			return r
+		}
+		for i := 0; i < plan.nAcc; i++ {
+			va[i] = allocV()
+			if try2x {
+				vb[i] = allocV()
 			}
 		}
-		return false, false
-	}()
-	needV := plan.nAcc + 2 + len(plan.dagOrder)
-	if needV > len(freeV) {
-		return -1
-	}
-	unroll2x := !idxInDAG && needV+plan.nAcc <= len(freeV)
-
-	// Allocate vector registers cleanly from freeV.
-	vCursor := 0
-	allocV := func() a64.Reg {
-		r := freeV[vCursor]
-		vCursor++
-		return r
-	}
-	var vAcc [4]a64.Reg
-	var vAccB [4]a64.Reg
-	for i := 0; i < plan.nAcc; i++ {
-		vAcc[i] = allocV()
-		if unroll2x {
-			vAccB[i] = allocV()
+		t0 := allocV()
+		t1 := allocV()
+		dReg := make(map[uint16]a64.Reg, len(plan.dagOrder))
+		for _, nid := range plan.dagOrder {
+			if isPersistentDAG(nid) {
+				dReg[nid] = allocV()
+			}
 		}
+		pool := make([]a64.Reg, len(freeV)-vCursor)
+		copy(pool, freeV[vCursor:])
+		for stepIdx, nid := range plan.dagOrder {
+			if isPersistentDAG(nid) {
+				continue
+			}
+			if len(pool) == 0 {
+				return va, vb, regNone, regNone, nil, false
+			}
+			r := pool[len(pool)-1]
+			pool = pool[:len(pool)-1]
+			dReg[nid] = r
+			// Release any transient operands whose last use is this step.
+			nd := &f.nodes[nid]
+			if nd.op != irLoad {
+				releaseOp := func(opID uint16) {
+					if opID == railIRNoVal || isPersistentDAG(opID) || opID == nid {
+						return
+					}
+					opReg, inDAG := dReg[opID]
+					if !inDAG {
+						return
+					}
+					if lu, ok := lastUse[opID]; ok && lu == stepIdx {
+						pool = append(pool, opReg)
+						delete(lastUse, opID) // avoid double-free if opID appears twice in same node
+					}
+				}
+				releaseOp(nd.arg0)
+				releaseOp(nd.arg1)
+				releaseOp(nd.arg2)
+			}
+			// Also release dead transient nodes (unused anywhere).
+			if _, ok := lastUse[nid]; !ok {
+				pool = append(pool, r)
+			}
+		}
+		return va, vb, t0, t1, dReg, true
 	}
-	vTmp0 := allocV()
-	vTmp1 := allocV()
-	dagReg := make(map[uint16]a64.Reg, len(plan.dagOrder))
-	for _, nid := range plan.dagOrder {
-		dagReg[nid] = allocV()
+
+	// Copy lastUse before trying 2x so fallback to 1x has fresh map.
+	lastUseSaved := make(map[uint16]int, len(lastUse))
+	for k, v := range lastUse {
+		lastUseSaved[k] = v
+	}
+	unroll2x := !idxInDAG
+	var vAcc, vAccB [4]a64.Reg
+	var vTmp0, vTmp1 a64.Reg
+	var dagReg map[uint16]a64.Reg
+	var allocOK bool
+	if unroll2x {
+		vAcc, vAccB, vTmp0, vTmp1, dagReg, allocOK = tryAllocDAGRegs(true)
+	}
+	if !allocOK {
+		unroll2x = false
+		lastUse = lastUseSaved
+		vAcc, vAccB, vTmp0, vTmp1, dagReg, allocOK = tryAllocDAGRegs(false)
+		if !allocOK {
+			return -1
+		}
 	}
 
 	// Emit guard: check remaining iterations >= 4 and no 32-bit unsigned address wraparound.
@@ -913,7 +1090,8 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		a.MovReg32(a64.X16, limReg)
 	}
 	// If cmpOp == LtS, require idx <s lim (if idx >=s lim, skip vector loop).
-	// For LtU / Ne, require idx <u lim.
+	// For Ne, require idx != lim (handles negative idx counting up to 0, e.g. -384..0).
+	// For LtU, require idx <u lim.
 	a.CmpReg32(idxReg, a64.X16)
 	var skipBranches []int
 	if plan.cmpOp == irI32LtS {
@@ -921,6 +1099,8 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		// Require idx >= 0 so uint32(idx) matches signed progression without 32-bit wrap.
 		a.CmpImm32(idxReg, 0)
 		skipBranches = append(skipBranches, a.Bcond(a64.CondLT))
+	} else if plan.cmpOp == irI32Ne {
+		skipBranches = append(skipBranches, a.Bcond(a64.CondEQ))
 	} else {
 		skipBranches = append(skipBranches, a.Bcond(a64.CondCS))
 	}
@@ -1291,7 +1471,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 				if ptrR, ok := loadPtrReg[nid]; ok {
 					basePtr = ptrR
 					disp = int32(laneByteOff * ld.elemSz)
-				} else if ld.baseNode == railIRNoVal && effOff >= 0 && effOff <= 4095 && (effOff%16 == 0 || (ld.memKind != irMemI32 && effOff%8 == 0)) {
+				} else if plan.cmpOp != irI32Ne && ld.baseNode == railIRNoVal && effOff >= 0 && effOff <= 4095 && (effOff%16 == 0 || (ld.memKind != irMemI32 && effOff%8 == 0)) {
 					if scale == 1 {
 						a.AddExtUXTW(a64.X16, a64.X26, ldIdxReg)
 					} else if scale == 2 {

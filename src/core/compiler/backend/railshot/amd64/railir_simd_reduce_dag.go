@@ -1054,50 +1054,95 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 				spec.exprRoot = terms[baseIdx]
 			}
 		} else if bn.op == irSelect {
-			// Check min/max reduction first: select(expr, acc, cmp(expr, acc)) or select(acc, expr, cmp(acc, expr)).
+			// Helper: classify cmp(exprV, ap.id) as min/max reduction op when
+			// accOnTrue indicates whether true-arm picks ap.id (false = picks exprV).
+			classifyMinMaxCmp := func(cmpID, exprV uint16, accOnTrue bool) (rDagAccOp, bool) {
+				if cmpID == railIRNoVal || int(cmpID) >= len(f.nodes) {
+					return 0, false
+				}
+				cn := &f.nodes[cmpID]
+				if cn.dead || !inLoop(cn.block) || cn.op < irI32LtS || cn.op > irI32GeU {
+					return 0, false
+				}
+				if !((cn.arg0 == ap.id && cn.arg1 == exprV) || (cn.arg1 == ap.id && cn.arg0 == exprV)) {
+					return 0, false
+				}
+				op := cn.op
+				if cn.arg0 == ap.id {
+					op = swapIntCmpOp(op)
+				}
+				if accOnTrue {
+					op = invertIntCmpOp(op)
+				}
+				switch op {
+				case irI32LtS, irI32LeS:
+					return rDagAccMinS, true
+				case irI32GtS, irI32GeS:
+					return rDagAccMaxS, true
+				case irI32LtU, irI32LeU:
+					return rDagAccMinU, true
+				case irI32GtU, irI32GeU:
+					return rDagAccMaxU, true
+				}
+				return 0, false
+			}
+			// Check min/max reduction first:
+			// 1) Unconditional: select(expr, acc, cmp(expr, acc)) or select(acc, expr, cmp(acc, expr)).
+			// 2) Guarded conjunction: select(expr, acc, and(cmp(expr, acc), guard)).
 			matchedMinMax := false
 			if (bn.arg0 == ap.id || bn.arg1 == ap.id) && bn.arg0 != bn.arg1 && bn.arg2 != railIRNoVal && int(bn.arg2) < len(f.nodes) {
-				cn := &f.nodes[bn.arg2]
-				if !cn.dead && inLoop(cn.block) &&
-					((cn.op >= irI32LtS && cn.op <= irI32GeU) &&
-						((cn.arg0 == ap.id && cn.arg1 == bn.arg0) || (cn.arg0 == ap.id && cn.arg1 == bn.arg1) ||
-							(cn.arg1 == ap.id && cn.arg0 == bn.arg0) || (cn.arg1 == ap.id && cn.arg0 == bn.arg1))) {
-					exprV := bn.arg0
-					accOnTrue := false
-					if bn.arg0 == ap.id {
-						exprV = bn.arg1
-						accOnTrue = true
-					}
-					// Normalize cmp so LHS is exprV, RHS is ap.id, and condition means "pick exprV".
-					op := cn.op
-					if cn.arg0 == ap.id {
-						op = swapIntCmpOp(op)
-					}
-					if accOnTrue {
-						op = invertIntCmpOp(op)
-					}
-					switch op {
-					case irI32LtS, irI32LeS:
-						spec.op = rDagAccMinS
-						spec.exprRoot = exprV
-						matchedMinMax = true
-					case irI32GtS, irI32GeS:
-						spec.op = rDagAccMaxS
-						spec.exprRoot = exprV
-						matchedMinMax = true
-					case irI32LtU, irI32LeU:
-						spec.op = rDagAccMinU
-						spec.exprRoot = exprV
-						matchedMinMax = true
-					case irI32GtU, irI32GeU:
-						spec.op = rDagAccMaxU
-						spec.exprRoot = exprV
-						matchedMinMax = true
+				exprV := bn.arg0
+				accOnTrue := false
+				if bn.arg0 == ap.id {
+					exprV = bn.arg1
+					accOnTrue = true
+				}
+				if mmOp, ok := classifyMinMaxCmp(bn.arg2, exprV, accOnTrue); ok {
+					spec.op = mmOp
+					spec.exprRoot = exprV
+					matchedMinMax = true
+				} else if !accOnTrue {
+					cn := &f.nodes[bn.arg2]
+					if !cn.dead && inLoop(cn.block) && cn.op == irI32And && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+						if mmOp, ok := classifyMinMaxCmp(cn.arg0, exprV, false); ok {
+							spec.op = mmOp
+							spec.exprRoot = exprV
+							spec.condRoot = cn.arg1
+							spec.condTrue = true
+							matchedMinMax = true
+						} else if mmOp, ok := classifyMinMaxCmp(cn.arg1, exprV, false); ok {
+							spec.op = mmOp
+							spec.exprRoot = exprV
+							spec.condRoot = cn.arg0
+							spec.condTrue = true
+							matchedMinMax = true
+						}
+					} else if !cn.dead && inLoop(cn.block) && cn.op == irSelect && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal && cn.arg2 != railIRNoVal {
+						// Guarded min/max via select: select(cmp(expr, acc), 0, guard),
+						// select(cmp(expr, acc), guard, guard), or select(0, cmp(expr, acc), invGuard).
+						if (f.nodes[cn.arg1].op == irConstI32 && f.nodes[cn.arg1].imm64 == 0) || cn.arg1 == cn.arg2 {
+							if mmOp, ok := classifyMinMaxCmp(cn.arg0, exprV, false); ok {
+								spec.op = mmOp
+								spec.exprRoot = exprV
+								spec.condRoot = cn.arg2
+								spec.condTrue = true
+								matchedMinMax = true
+							}
+						} else if f.nodes[cn.arg0].op == irConstI32 && f.nodes[cn.arg0].imm64 == 0 {
+							if mmOp, ok := classifyMinMaxCmp(cn.arg1, exprV, false); ok {
+								spec.op = mmOp
+								spec.exprRoot = exprV
+								spec.condRoot = cn.arg2
+								spec.condTrue = false
+								matchedMinMax = true
+							}
+						}
 					}
 				}
 			}
 			if !matchedMinMax {
-				// Conditional accumulation: select(acc op expr, acc, cond) or select(acc, acc op expr, cond).
+				// Conditional accumulation: select(acc op expr, acc, cond) or select(acc, acc op expr, cond),
+				// including nested conditional min/max: select(select(expr, acc, cmp), acc, guard).
 				var updID uint16
 				if bn.arg1 == ap.id && bn.arg0 != ap.id {
 					updID = bn.arg0
@@ -1115,20 +1160,36 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 				if un.dead || un.block != bodyID {
 					return plan, false
 				}
-				aop, ok := matchAssocOp(un.op)
-				if !ok || aop == rDagAccAnd {
-					return plan, false
-				}
-				if un.arg0 == ap.id {
-					spec.op = aop
-					spec.exprRoot = un.arg1
-				} else if un.arg1 == ap.id {
-					spec.op = aop
-					spec.exprRoot = un.arg0
+				if un.op == irSelect && (un.arg0 == ap.id || un.arg1 == ap.id) && un.arg0 != un.arg1 {
+					exprV := un.arg0
+					accOnTrue := false
+					if un.arg0 == ap.id {
+						exprV = un.arg1
+						accOnTrue = true
+					}
+					if mmOp, ok := classifyMinMaxCmp(un.arg2, exprV, accOnTrue); ok {
+						spec.op = mmOp
+						spec.exprRoot = exprV
+						spec.condRoot = bn.arg2
+					} else {
+						return plan, false
+					}
 				} else {
-					return plan, false
+					aop, ok := matchAssocOp(un.op)
+					if !ok || aop == rDagAccAnd {
+						return plan, false
+					}
+					if un.arg0 == ap.id {
+						spec.op = aop
+						spec.exprRoot = un.arg1
+					} else if un.arg1 == ap.id {
+						spec.op = aop
+						spec.exprRoot = un.arg0
+					} else {
+						return plan, false
+					}
+					spec.condRoot = bn.arg2
 				}
-				spec.condRoot = bn.arg2
 			}
 		} else {
 			return plan, false
@@ -1390,17 +1451,19 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 
 	// Build topological DAG + collect distinct array sources.
 	type rDagSrc struct {
-		usePtrB   bool
-		baseNode  uint16
-		baseReg   Reg
-		addConst  uint32 // from Wasm i32.add (wraps mod 2^32 in Wasm)
-		loadOff   uint32 // from irLoad.imm32 (must not carry when added to Wasm addr)
-		baseConst uint32 // addConst + loadOff (mod 2^32)
-		elemBytes int64  // 1, 2, or 4
-		memKind   uint8  // irMemI32, irMemI32_8U, irMemI32_8S, irMemI32_16U, irMemI32_16S
-		ptrReg    Reg
-		relDisp   int32
-		sharedIdx int8 // >=0 if shares ptrReg with an earlier static-base src
+		usePtrB    bool
+		baseNode   uint16
+		baseReg    Reg
+		baseOff    int32 // spill offset when baseReg == regNone && hasBaseOff
+		hasBaseOff bool
+		addConst   uint32 // from Wasm i32.add (wraps mod 2^32 in Wasm)
+		loadOff    uint32 // from irLoad.imm32 (must not carry when added to Wasm addr)
+		baseConst  uint32 // addConst + loadOff (mod 2^32)
+		elemBytes  int64  // 1, 2, or 4
+		memKind    uint8  // irMemI32, irMemI32_8U, irMemI32_8S, irMemI32_16U, irMemI32_16S
+		ptrReg     Reg
+		relDisp    int32
+		sharedIdx  int8 // >=0 if shares ptrReg with an earlier static-base src
 	}
 	var srcs [4]rDagSrc
 	nSrcs := 0
@@ -1415,14 +1478,22 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			return -1, false
 		}
 		var br Reg = regNone
+		var bo int32
+		var hasBo bool
 		if bn != railIRNoVal {
 			br = e.ir.nodes[bn].physReg
-			if isBadGP(br) {
+			if br == regNone {
+				if e.ir.nodes[bn].homeSlot == railIRNoSlot {
+					return -1, false
+				}
+				bo = e.spillOff(e.ir.nodes[bn].homeSlot)
+				hasBo = true
+			} else if isBadGP(br) {
 				return -1, false
 			}
 		}
 		idx := nSrcs
-		srcs[idx] = rDagSrc{usePtrB: usePtrB, baseNode: bn, baseReg: br, addConst: addC, loadOff: loadOff, baseConst: bc, elemBytes: eb, memKind: mk, ptrReg: regNone, sharedIdx: -1}
+		srcs[idx] = rDagSrc{usePtrB: usePtrB, baseNode: bn, baseReg: br, baseOff: bo, hasBaseOff: hasBo, addConst: addC, loadOff: loadOff, baseConst: bc, elemBytes: eb, memKind: mk, ptrReg: regNone, sharedIdx: -1}
 		nSrcs++
 		return int8(idx), true
 	}
@@ -2003,6 +2074,78 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			nHoisted++
 		}
 	}
+	// When YMM pressure is tight (len(pool) < nHoisted + 5), spill eligible rDagConst/rDagInv
+	// nodes to 4-byte stack slots (broadcast on demand into scratchYMM via vpbroadcastd, or
+	// vpxor for const 0) so complex DAGs always have >= 5 YMMs for transient values.
+	var spilledConst [64]bool
+	var constSlot [64]int32
+	constFrameBytes := int32(0)
+	isSpillSafeConsumer := func(k rDagOpKind) bool {
+		switch k {
+		case rDagAdd, rDagSub, rDagMul, rDagAnd, rDagOr, rDagXor,
+			rDagEq, rDagNe, rDagLtS, rDagLeS, rDagGtS, rDagGeS:
+			return true
+		}
+		return false
+	}
+	canSpillConstNode := func(ci int) bool {
+		if nodes[ci].kind != rDagConst && nodes[ci].kind != rDagInv {
+			return false
+		}
+		for ai := 0; ai < plan.nAcc; ai++ {
+			if int(exprIdx[ai]) == ci || int(expr2Idx[ai]) == ci || int(condIdx[ai]) == ci {
+				return false
+			}
+		}
+		for ui := 0; ui < nNodes; ui++ {
+			u := &nodes[ui]
+			if int(u.arg0) == ci || int(u.arg1) == ci || int(u.arg2) == ci {
+				if !isSpillSafeConsumer(u.kind) {
+					return false
+				}
+				// Ensure no other operand of u is already spilled (only 1 scratchYMM).
+				if u.arg0 >= 0 && int(u.arg0) != ci && spilledConst[u.arg0] {
+					return false
+				}
+				if u.arg1 >= 0 && int(u.arg1) != ci && spilledConst[u.arg1] {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	nSpilledSlots := int32(0)
+	for len(pool) < nHoisted+5 {
+		best := -1
+		bestScore := int32(1 << 30)
+		for ci := 0; ci < nNodes; ci++ {
+			if spilledConst[ci] || !canSpillConstNode(ci) {
+				continue
+			}
+			// Prefer const 0 (zero stack slot, vpxor), then lowest use count.
+			sc := int32(nodes[ci].uses) * 4
+			if nodes[ci].kind == rDagConst && nodes[ci].imm32 == 0 {
+				sc = 0
+			}
+			if sc < bestScore {
+				bestScore = sc
+				best = ci
+			}
+		}
+		if best < 0 {
+			break
+		}
+		spilledConst[best] = true
+		nHoisted--
+		if !(nodes[best].kind == rDagConst && nodes[best].imm32 == 0) {
+			constSlot[best] = nSpilledSlots * 4
+			nSpilledSlots++
+		}
+	}
+	if nSpilledSlots > 0 {
+		constFrameBytes = (nSpilledSlots*4 + 15) &^ 15
+	}
+
 	step8YMM := Reg(regNone)
 	step8OnStack := false
 	if usesIdx {
@@ -2017,7 +2160,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		}
 	}
 	allOnesYMM := Reg(regNone)
-	if needAllOnes && len(pool) >= 6 {
+	if needAllOnes && len(pool) >= nHoisted+5 {
 		r, okV := popV()
 		if !okV {
 			return -1
@@ -2025,7 +2168,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		allOnesYMM = r
 	}
 	zeroYMM := Reg(regNone)
-	if needZero && len(pool) >= 6 {
+	if needZero && len(pool) >= nHoisted+5 {
 		r, okV := popV()
 		if !okV {
 			return -1
@@ -2035,7 +2178,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 
 	var nodeVReg [64]Reg
 	for i := 0; i < nNodes; i++ {
-		if nodes[i].kind == rDagConst || nodes[i].kind == rDagInv || nodes[i].kind == rDagIdx {
+		if (nodes[i].kind == rDagConst || nodes[i].kind == rDagInv || nodes[i].kind == rDagIdx) && !spilledConst[i] {
 			r, okV := popV()
 			if !okV {
 				return -1
@@ -2263,7 +2406,9 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		e.ir.simdClobFP = e.ir.simdClobFP.add(zeroYMM)
 	}
 	for i := 0; i < nNodes; i++ {
-		e.ir.simdClobFP = e.ir.simdClobFP.add(nodeVReg[i])
+		if !spilledConst[i] {
+			e.ir.simdClobFP = e.ir.simdClobFP.add(nodeVReg[i])
+		}
 	}
 
 	a := e.f.a
@@ -2417,6 +2562,8 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		}
 		if srcs[s].baseReg != regNone {
 			a.AluRR(0x01, pr, srcs[s].baseReg, false)
+		} else if srcs[s].hasBaseOff {
+			a.AluRM(0x03, pr, RSP, srcs[s].baseOff+int32(8*nSaved), false)
 		}
 		if srcs[s].addConst != 0 {
 			a.AluRI(0, pr, int32(srcs[s].addConst), false)
@@ -2525,7 +2672,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	// then splat to 256-bit YMM and initialize accumulators/masks with pure VEX instructions.
 	hasHoisted := false
 	for i := 0; i < nNodes; i++ {
-		if nodes[i].kind == rDagConst || nodes[i].kind == rDagInv {
+		if (nodes[i].kind == rDagConst || nodes[i].kind == rDagInv) && !spilledConst[i] {
 			hasHoisted = true
 			break
 		}
@@ -2541,6 +2688,9 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	if hasHoisted {
 		a.Push(RAX)
 		for i := 0; i < nNodes; i++ {
+			if spilledConst[i] {
+				continue
+			}
 			nd := &nodes[i]
 			vr := nodeVReg[i]
 			if nd.kind == rDagConst && nd.imm32 != 0 {
@@ -2558,6 +2708,9 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		}
 		a.Pop(RAX)
 		for i := 0; i < nNodes; i++ {
+			if spilledConst[i] {
+				continue
+			}
 			nd := &nodes[i]
 			vr := nodeVReg[i]
 			if nd.kind == rDagConst {
@@ -2572,6 +2725,30 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				a.YInsertI128(vr, vr, vr, 1)
 			}
 		}
+	}
+	if constFrameBytes > 0 {
+		a.AluRI(5, RSP, constFrameBytes, true)
+		a.Push(RAX)
+		for i := 0; i < nNodes; i++ {
+			if !spilledConst[i] || (nodes[i].kind == rDagConst && nodes[i].imm32 == 0) {
+				continue
+			}
+			nd := &nodes[i]
+			slot := constSlot[i] + 8
+			if nd.kind == rDagConst {
+				a.MovImm32(RAX, int32(nd.imm32))
+				a.StoreRsp32(slot, RAX)
+			} else if nd.kind == rDagInv {
+				if nd.invReg != regNone {
+					a.StoreRsp32(slot, nd.invReg)
+				} else {
+					extraOff := 8 + constFrameBytes + int32(8*nSaved)
+					a.Load32(RAX, RSP, nd.invOff+extraOff)
+					a.StoreRsp32(slot, RAX)
+				}
+			}
+		}
+		a.Pop(RAX)
 	}
 	if allOnesYMM != regNone {
 		a.YPcmpeqd(allOnesYMM, allOnesYMM, allOnesYMM)
@@ -2646,6 +2823,22 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	a.Align16()
 	vecLoopTop := a.Len()
 
+	step8StackBytes := int32(0)
+	if step8OnStack {
+		step8StackBytes = 16
+	}
+	loadOp := func(arg int8) Reg {
+		if !spilledConst[arg] {
+			return nodeVReg[arg]
+		}
+		if nodes[arg].kind == rDagConst && nodes[arg].imm32 == 0 {
+			a.YPxor(scratchYMM, scratchYMM, scratchYMM)
+			return scratchYMM
+		}
+		a.YBroadcastDLoadDisp(scratchYMM, RSP, constSlot[arg]+step8StackBytes)
+		return scratchYMM
+	}
+
 	for i := 0; i < nNodes; i++ {
 		nd := &nodes[i]
 		dst := nodeVReg[i]
@@ -2667,17 +2860,17 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				a.YMovdquLoadIdx(dst, RBX, s.ptrReg, s.relDisp)
 			}
 		case rDagAdd:
-			a.YPaddd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPaddd(dst, loadOp(nd.arg0), loadOp(nd.arg1))
 		case rDagSub:
-			a.YPsubd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPsubd(dst, loadOp(nd.arg0), loadOp(nd.arg1))
 		case rDagMul:
-			a.YPmulld(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPmulld(dst, loadOp(nd.arg0), loadOp(nd.arg1))
 		case rDagAnd:
-			a.YPand(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPand(dst, loadOp(nd.arg0), loadOp(nd.arg1))
 		case rDagOr:
-			a.YPor(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPor(dst, loadOp(nd.arg0), loadOp(nd.arg1))
 		case rDagXor:
-			a.YPxor(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPxor(dst, loadOp(nd.arg0), loadOp(nd.arg1))
 		case rDagShlImm:
 			a.YPslldImm(dst, nodeVReg[nd.arg0], nd.shImm)
 		case rDagShrUImm:
@@ -2761,9 +2954,9 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				a.YPsubd(dst, r0, scratchYMM)
 			}
 		case rDagEq:
-			a.YPcmpeqd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPcmpeqd(dst, loadOp(nd.arg0), loadOp(nd.arg1))
 		case rDagNe:
-			a.YPcmpeqd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPcmpeqd(dst, loadOp(nd.arg0), loadOp(nd.arg1))
 			if allOnesYMM != regNone {
 				a.YPxor(dst, dst, allOnesYMM)
 			} else {
@@ -2771,11 +2964,11 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				a.YPxor(dst, dst, scratchYMM)
 			}
 		case rDagGtS:
-			a.YPcmpgtd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPcmpgtd(dst, loadOp(nd.arg0), loadOp(nd.arg1))
 		case rDagLtS:
-			a.YPcmpgtd(dst, nodeVReg[nd.arg1], nodeVReg[nd.arg0])
+			a.YPcmpgtd(dst, loadOp(nd.arg1), loadOp(nd.arg0))
 		case rDagLeS:
-			a.YPcmpgtd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
+			a.YPcmpgtd(dst, loadOp(nd.arg0), loadOp(nd.arg1))
 			if allOnesYMM != regNone {
 				a.YPxor(dst, dst, allOnesYMM)
 			} else {
@@ -2783,7 +2976,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				a.YPxor(dst, dst, scratchYMM)
 			}
 		case rDagGeS:
-			a.YPcmpgtd(dst, nodeVReg[nd.arg1], nodeVReg[nd.arg0])
+			a.YPcmpgtd(dst, loadOp(nd.arg1), loadOp(nd.arg0))
 			if allOnesYMM != regNone {
 				a.YPxor(dst, dst, allOnesYMM)
 			} else {
@@ -2931,6 +3124,27 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				}
 				continue
 			}
+			if sp.op >= rDagAccMinS {
+				switch sp.op {
+				case rDagAccMinS:
+					a.YPminsd(scratchYMM, accYMM[i], vrExpr)
+				case rDagAccMaxS:
+					a.YPmaxsd(scratchYMM, accYMM[i], vrExpr)
+				case rDagAccMinU:
+					a.YPminud(scratchYMM, accYMM[i], vrExpr)
+				case rDagAccMaxU:
+					a.YPmaxud(scratchYMM, accYMM[i], vrExpr)
+				}
+				if sp.condTrue {
+					a.YPand(scratchYMM, scratchYMM, vrMask)
+					a.YPandn(accYMM[i], vrMask, accYMM[i])
+				} else {
+					a.YPandn(scratchYMM, vrMask, scratchYMM)
+					a.YPand(accYMM[i], accYMM[i], vrMask)
+				}
+				a.YPor(accYMM[i], accYMM[i], scratchYMM)
+				continue
+			}
 			if sp.condTrue {
 				a.YPand(scratchYMM, vrExpr, vrMask)
 			} else {
@@ -2964,6 +3178,9 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	a.PatchRel32(a.JccPlaceholder(condNE), vecLoopTop)
 	if step8OnStack {
 		a.AluRI(0, RSP, 16, true)
+	}
+	if constFrameBytes > 0 {
+		a.AluRI(0, RSP, constFrameBytes, true)
 	}
 
 	// Step 6: Horizontal reduce each accYMM[i] into XMM lane 0, VZeroUpper once,
