@@ -384,6 +384,7 @@ func TestPortNeon16bLogical(t *testing.T) {
 		{"umaxv b0,v1.16b", func(a *Asm) { a.NeonUmaxvB(X0, X1) }, 0x6e30a820},
 		{"addv b0,v1.16b", func(a *Asm) { a.NeonAddvB(X0, X1) }, 0x4e31b820},
 		{"abs v0.2d,v1.2d", func(a *Asm) { a.NeonAbsD(X0, X1) }, 0x4ee0b820},
+		{"umlal2 v0.2d,v1.4s,v2.4s", func(a *Asm) { a.NeonUmlal2DfromS(X0, X1, X2) }, 0x6ea28020},
 		{"neg v0.2d,v1.2d", func(a *Asm) { a.NeonNegD(X0, X1) }, 0x6ee0b820},
 		{"cmhi v0.16b,v1.16b,v2.16b", func(a *Asm) { a.NeonCmhiB(X0, X1, X2) }, 0x6e223420},
 		{"cmhs v0.8h,v1.8h,v2.8h", func(a *Asm) { a.NeonCmhsH(X0, X1, X2) }, 0x6e623c20},

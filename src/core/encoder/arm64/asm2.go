@@ -2669,6 +2669,13 @@ func (a *Asm) NeonUmlalDfromS(dst, n, m Reg) { // UMLAL Vd.2D,Vn.2S,Vm.2S (Vd +=
 	}
 
 }
+func (a *Asm) NeonUmlal2DfromS(dst, n, m Reg) { // UMLAL2 Vd.2D,Vn.4S,Vm.4S (Vd += widen_hi(n)*widen_hi(m))
+	a.word(0x6EA08000 | r(m)<<16 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+
+}
 
 func (a *Asm) neonRightShift(base uint32, bytes int, dst, n Reg, shift uint8) {
 	esize := uint32(bytes * 8)

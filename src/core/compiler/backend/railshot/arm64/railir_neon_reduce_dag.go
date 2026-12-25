@@ -922,32 +922,37 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			liveGP |= 1 << uint(nd.physReg)
 		}
 	}
-	var cntGP a64.Reg = regNone
+	var gpPool []a64.Reg
 	for _, gr := range []a64.Reg{
 		a64.X0, a64.X1, a64.X2, a64.X3, a64.X4, a64.X5, a64.X6, a64.X7,
 		a64.X8, a64.X9, a64.X10, a64.X11, a64.X12, a64.X13, a64.X14, a64.X15,
 	} {
 		if liveGP&(1<<uint(gr)) == 0 {
-			cntGP = gr
-			break
+			gpPool = append(gpPool, gr)
 		}
 	}
-	if cntGP == regNone {
+	for _, gr := range []a64.Reg{
+		a64.X19, a64.X20, a64.X21, a64.X22, a64.X23, a64.X24, a64.X25,
+	} {
+		if e.f.calleeSaveGP.has(gr) && liveGP&(1<<uint(gr)) == 0 {
+			gpPool = append(gpPool, gr)
+		}
+	}
+	if len(gpPool) == 0 {
 		return -1
 	}
+	cntGP := gpPool[0]
+	gpPool = gpPool[1:]
 	liveGP |= 1 << uint(cntGP)
 	loadPtrReg := make(map[uint16]a64.Reg, len(plan.loads))
 	for _, ld := range plan.loads {
-		for _, gr := range []a64.Reg{
-			a64.X0, a64.X1, a64.X2, a64.X3, a64.X4, a64.X5, a64.X6, a64.X7,
-			a64.X8, a64.X9, a64.X10, a64.X11, a64.X12, a64.X13, a64.X14, a64.X15,
-		} {
-			if liveGP&(1<<uint(gr)) == 0 {
-				loadPtrReg[ld.nodeID] = gr
-				liveGP |= 1 << uint(gr)
-				break
-			}
+		if len(gpPool) == 0 {
+			break
 		}
+		gr := gpPool[0]
+		gpPool = gpPool[1:]
+		loadPtrReg[ld.nodeID] = gr
+		liveGP |= 1 << uint(gr)
 	}
 	var freeV []a64.Reg
 	for _, vr := range []a64.Reg{
@@ -979,10 +984,126 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			nPersistent++
 		}
 	}
+	// Detect signed abs(x) idioms: m = x >>s 31; (x ^ m) - m -> single NeonAbsS(x).
+	// Also detect comparison nodes used solely as unconditional neonRedSum inputs
+	// so we can omit ushr #31 and accumulate with NeonSubS (acc - (-1) == acc + 1).
+	absSrc := make(map[uint16]uint16)
+	skipDAG := make(map[uint16]bool)
+	dagUseCnt := make(map[uint16]int, len(plan.dagOrder))
+	inDAGSet := make(map[uint16]bool, len(plan.dagOrder))
+	for _, nid := range plan.dagOrder {
+		inDAGSet[nid] = true
+	}
+	for _, nid := range plan.dagOrder {
+		if isPersistentDAG(nid) {
+			continue
+		}
+		nd := &f.nodes[nid]
+		if nd.op == irLoad {
+			continue
+		}
+		if nd.arg0 != railIRNoVal {
+			dagUseCnt[nd.arg0]++
+		}
+		if nd.arg1 != railIRNoVal {
+			dagUseCnt[nd.arg1]++
+		}
+		if nd.arg2 != railIRNoVal {
+			dagUseCnt[nd.arg2]++
+		}
+	}
+	for i := 0; i < plan.nAcc; i++ {
+		dagUseCnt[plan.accs[i].exprRoot]++
+		if plan.accs[i].exprRoot2 != railIRNoVal {
+			dagUseCnt[plan.accs[i].exprRoot2]++
+		}
+		if plan.accs[i].condRoot != railIRNoVal {
+			dagUseCnt[plan.accs[i].condRoot]++
+		}
+	}
+	for _, nid := range plan.dagOrder {
+		if isPersistentDAG(nid) {
+			continue
+		}
+		nd := &f.nodes[nid]
+		if nd.op != irI32Sub || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal {
+			continue
+		}
+		xorID, shID := nd.arg0, nd.arg1
+		if !inDAGSet[xorID] || !inDAGSet[shID] || isPersistentDAG(xorID) || isPersistentDAG(shID) {
+			continue
+		}
+		xNd, sNd := &f.nodes[xorID], &f.nodes[shID]
+		if xNd.op != irI32Xor || sNd.op != irI32ShrS || sNd.arg1 == railIRNoVal || f.nodes[sNd.arg1].op != irConstI32 || (f.nodes[sNd.arg1].imm64&31) != 31 {
+			continue
+		}
+		srcX := sNd.arg0
+		if (xNd.arg0 == srcX && xNd.arg1 == shID) || (xNd.arg1 == srcX && xNd.arg0 == shID) {
+			absSrc[nid] = srcX
+			if dagUseCnt[xorID] == 1 {
+				skipDAG[xorID] = true
+				if dagUseCnt[shID] == 2 {
+					skipDAG[shID] = true
+				}
+			}
+		}
+	}
+	rawMaskCmp := make(map[uint16]bool)
+	for _, nid := range plan.dagOrder {
+		if isPersistentDAG(nid) || skipDAG[nid] {
+			continue
+		}
+		nd := &f.nodes[nid]
+		switch nd.op {
+		case irI32Eqz, irI32Eq, irI32Ne, irI32GtS, irI32GeS, irI32LtS, irI32LeS, irI32GtU, irI32GeU, irI32LtU, irI32LeU:
+			onlyUncondSum := false
+			ok := true
+			for _, oid := range plan.dagOrder {
+				if isPersistentDAG(oid) || skipDAG[oid] {
+					continue
+				}
+				ond := &f.nodes[oid]
+				if ond.op == irLoad {
+					continue
+				}
+				if ond.arg0 == nid || ond.arg1 == nid || ond.arg2 == nid {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				for i := 0; i < plan.nAcc; i++ {
+					acc := plan.accs[i]
+					if acc.exprRoot2 == nid || acc.condRoot == nid {
+						ok = false
+						break
+					}
+					if acc.exprRoot == nid {
+						if acc.op == neonRedSum && acc.condRoot == railIRNoVal {
+							onlyUncondSum = true
+						} else {
+							ok = false
+							break
+						}
+					}
+				}
+			}
+			if ok && onlyUncondSum {
+				rawMaskCmp[nid] = true
+			}
+		}
+	}
+
 	// Compute last-use step index for every transient DAG node.
 	lastUse := make(map[uint16]int, len(plan.dagOrder))
 	for stepIdx, nid := range plan.dagOrder {
-		if isPersistentDAG(nid) {
+		if isPersistentDAG(nid) || skipDAG[nid] {
+			continue
+		}
+		if srcX, ok := absSrc[nid]; ok {
+			if !isPersistentDAG(srcX) {
+				lastUse[srcX] = stepIdx
+			}
 			continue
 		}
 		nd := &f.nodes[nid]
@@ -1044,7 +1165,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		pool := make([]a64.Reg, len(freeV)-vCursor)
 		copy(pool, freeV[vCursor:])
 		for stepIdx, nid := range plan.dagOrder {
-			if isPersistentDAG(nid) {
+			if isPersistentDAG(nid) || skipDAG[nid] {
 				continue
 			}
 			if len(pool) == 0 {
@@ -1054,6 +1175,12 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			pool = pool[:len(pool)-1]
 			dReg[nid] = r
 			// Release any transient operands whose last use is this step.
+			if srcX, ok := absSrc[nid]; ok {
+				if !isPersistentDAG(srcX) && srcX != nid && lastUse[srcX] == stepIdx {
+					pool = append(pool, dReg[srcX])
+				}
+				continue
+			}
 			nd := &f.nodes[nid]
 			if nd.op != irLoad {
 				releaseOp := func(opID uint16) {
@@ -1488,7 +1615,11 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		for _, nid := range plan.dagOrder {
 			nd := &f.nodes[nid]
 			vr := dagReg[nid]
-			if nid == plan.idxPhiID || nd.op.isConst() || (nd.block != plan.hdrID && nd.block != plan.bodyID) {
+			if nid == plan.idxPhiID || nd.op.isConst() || (nd.block != plan.hdrID && nd.block != plan.bodyID) || skipDAG[nid] {
+				continue
+			}
+			if srcX, ok := absSrc[nid]; ok {
+				a.NeonAbsS(vr, dagReg[srcX])
 				continue
 			}
 			switch nd.op {
@@ -1608,38 +1739,60 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 				}
 			case irI32Eqz:
 				a.NeonCmeqZero(vr, dagReg[nd.arg0], 4)
-				a.NeonUshrS(vr, vr, 31)
+				if !rawMaskCmp[nid] {
+					a.NeonUshrS(vr, vr, 31)
+				}
 			case irI32Eq:
 				a.NeonCmeqS(vr, dagReg[nd.arg0], dagReg[nd.arg1])
-				a.NeonUshrS(vr, vr, 31)
+				if !rawMaskCmp[nid] {
+					a.NeonUshrS(vr, vr, 31)
+				}
 			case irI32Ne:
 				a.NeonCmeqS(vr, dagReg[nd.arg0], dagReg[nd.arg1])
 				a.NeonNot16b(vr, vr)
-				a.NeonUshrS(vr, vr, 31)
+				if !rawMaskCmp[nid] {
+					a.NeonUshrS(vr, vr, 31)
+				}
 			case irI32GtS:
 				a.NeonCmgtS(vr, dagReg[nd.arg0], dagReg[nd.arg1])
-				a.NeonUshrS(vr, vr, 31)
+				if !rawMaskCmp[nid] {
+					a.NeonUshrS(vr, vr, 31)
+				}
 			case irI32GeS:
 				a.NeonCmgeS(vr, dagReg[nd.arg0], dagReg[nd.arg1])
-				a.NeonUshrS(vr, vr, 31)
+				if !rawMaskCmp[nid] {
+					a.NeonUshrS(vr, vr, 31)
+				}
 			case irI32LtS:
 				a.NeonCmgtS(vr, dagReg[nd.arg1], dagReg[nd.arg0])
-				a.NeonUshrS(vr, vr, 31)
+				if !rawMaskCmp[nid] {
+					a.NeonUshrS(vr, vr, 31)
+				}
 			case irI32LeS:
 				a.NeonCmgeS(vr, dagReg[nd.arg1], dagReg[nd.arg0])
-				a.NeonUshrS(vr, vr, 31)
+				if !rawMaskCmp[nid] {
+					a.NeonUshrS(vr, vr, 31)
+				}
 			case irI32GtU:
 				a.NeonCmhiS(vr, dagReg[nd.arg0], dagReg[nd.arg1])
-				a.NeonUshrS(vr, vr, 31)
+				if !rawMaskCmp[nid] {
+					a.NeonUshrS(vr, vr, 31)
+				}
 			case irI32GeU:
 				a.NeonCmhsS(vr, dagReg[nd.arg0], dagReg[nd.arg1])
-				a.NeonUshrS(vr, vr, 31)
+				if !rawMaskCmp[nid] {
+					a.NeonUshrS(vr, vr, 31)
+				}
 			case irI32LtU:
 				a.NeonCmhiS(vr, dagReg[nd.arg1], dagReg[nd.arg0])
-				a.NeonUshrS(vr, vr, 31)
+				if !rawMaskCmp[nid] {
+					a.NeonUshrS(vr, vr, 31)
+				}
 			case irI32LeU:
 				a.NeonCmhsS(vr, dagReg[nd.arg1], dagReg[nd.arg0])
-				a.NeonUshrS(vr, vr, 31)
+				if !rawMaskCmp[nid] {
+					a.NeonUshrS(vr, vr, 31)
+				}
 			case irSelect:
 				a.NeonCmeqZero(vTmp0, dagReg[nd.arg2], 4)
 				a.NeonNot16b(vTmp0, vTmp0)
@@ -1660,7 +1813,11 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			if acc.condRoot == railIRNoVal {
 				switch acc.op {
 				case neonRedSum:
-					a.NeonAddS(va, va, ve)
+					if rawMaskCmp[acc.exprRoot] {
+						a.NeonSubS(va, va, ve)
+					} else {
+						a.NeonAddS(va, va, ve)
+					}
 				case neonRedSumU64:
 					a.NeonUadalpDfromS(va, ve)
 				case neonRedSumS64:
@@ -1668,9 +1825,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 				case neonRedSumMulU64:
 					ve2 := dagReg[acc.exprRoot2]
 					a.NeonUmlalDfromS(va, ve, ve2)
-					a.NeonUmull2DfromS(vTmp0, ve, ve2)
-					a.NeonAddD(va, va, vTmp0)
-					lastMaskCond = railIRNoVal
+					a.NeonUmlal2DfromS(va, ve, ve2)
 				case neonRedXor:
 					a.NeonEor16b(va, va, ve)
 				case neonRedOr:
@@ -1709,8 +1864,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 					ve2 := dagReg[acc.exprRoot2]
 					a.NeonAnd16b(vTmp1, ve, vTmp0)
 					a.NeonUmlalDfromS(va, vTmp1, ve2)
-					a.NeonUmull2DfromS(vTmp1, vTmp1, ve2)
-					a.NeonAddD(va, va, vTmp1)
+					a.NeonUmlal2DfromS(va, vTmp1, ve2)
 				case neonRedXor:
 					a.NeonAnd16b(vTmp1, ve, vTmp0)
 					a.NeonEor16b(va, va, vTmp1)

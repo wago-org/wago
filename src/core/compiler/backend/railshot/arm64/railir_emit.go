@@ -1185,8 +1185,14 @@ func (e *irEmitter) computeUsesAndFusions() {
 			if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && !((nd.op == irI32Add || nd.op == irI64Add || nd.op == irI32Sub || nd.op == irI64Sub) && nd.sub&irAluNeedOF != 0) {
 				switch nd.op {
 				case irSelect:
-					if prevEmit == nd.arg2 && e.useCount[prevEmit] == 1 && (e.ir.nodes[prevEmit].op.isCompare() || irIsV128CondOp(&e.ir.nodes[prevEmit])) {
-						e.fused[prevEmit] = true
+					if prevEmit == nd.arg2 && e.useCount[prevEmit] == 1 {
+						pn := &e.ir.nodes[prevEmit]
+						if pn.op.isCompare() || irIsV128CondOp(pn) ||
+							(pn.op == irI32And &&
+								!(pn.arg0 != railIRNoVal && int(pn.arg0) < n && e.fused[pn.arg0]) &&
+								!(pn.arg1 != railIRNoVal && int(pn.arg1) < n && e.fused[pn.arg1])) {
+							e.fused[prevEmit] = true
+						}
 					}
 				case irGCV6StructSet:
 					if prevEmit == nd.arg0 && nd.imm32 == 0 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irGCV6ElemAddr {
@@ -2602,13 +2608,17 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 			cc1 := e.emitCompareToFlags(a0)
 			return e.emitCondCompareToFlags(a1, cc1, false)
 		}
-		r0 := e.loadGP(nd.arg0, X1)
-		bNd := &e.ir.nodes[nd.arg1]
+		a0, a1 := nd.arg0, nd.arg1
+		if e.ir.nodes[a0].op == irConstI32 && e.ir.nodes[a1].op != irConstI32 {
+			a0, a1 = a1, a0
+		}
+		r0 := e.loadGP(a0, X1)
+		bNd := &e.ir.nodes[a1]
 		e.clobberFlags()
 		if bNd.op == irConstI32 && e.f.a.TstImm32(r0, uint32(bNd.imm64)) {
 			return a64.CondNE
 		}
-		r1 := e.loadGP2(nd.arg1, r0)
+		r1 := e.loadGP2(a1, r0)
 		e.f.a.TstReg(r0, r1, true)
 		return a64.CondNE
 	case irI32Eqz:
