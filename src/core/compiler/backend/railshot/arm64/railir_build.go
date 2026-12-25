@@ -4700,39 +4700,66 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 	return railIRNoVal, false, nil
 }
 
-// hasNewtonSqrtChain detects an unrolled fixed-point Newton-Raphson sqrt step
-// immediately following `local.tee rawY`, so RailIR defers to Level 1's bit-exact
-// tryFoldNewtonSqrt (which folds the chain into a single hardware FSQRT).
+// hasNewtonSqrtChain detects a long (>= 23 step) unrolled fixed-point
+// Newton-Raphson sqrt chain immediately following `local.tee rawY`, where
+// Level 1's bit-exact tryFoldNewtonSqrt replaces the entire chain with a
+// single hardware FSQRT. Shorter chains (< 23 steps) do not qualify for the
+// FSQRT fast path and are much better kept in RailIR so the surrounding
+// function retains SSA register allocation, LICM, GVN, and BCE.
 func hasNewtonSqrtChain(r *wasm.Reader, rawY uint32) bool {
 	scan := *r
-	op, err := scan.Byte()
-	if err != nil || op != 0x20 {
-		return false
+	var rawX uint32
+	for step := 0; step < 23; step++ {
+		if step > 0 {
+			op, err := scan.Byte()
+			if err != nil || op != 0x22 {
+				return false
+			}
+			y, err := scan.U32()
+			if err != nil || y != rawY {
+				return false
+			}
+		}
+		op, err := scan.Byte()
+		if err != nil || op != 0x20 {
+			return false
+		}
+		x, err := scan.U32()
+		if err != nil {
+			return false
+		}
+		if step == 0 {
+			if x == rawY {
+				return false
+			}
+			rawX = x
+		} else if x != rawX {
+			return false
+		}
+		op, err = scan.Byte()
+		if err != nil || op != 0x20 {
+			return false
+		}
+		y, err := scan.U32()
+		if err != nil || y != rawY {
+			return false
+		}
+		op1, err1 := scan.Byte()
+		op2, err2 := scan.Byte()
+		op3, err3 := scan.Byte()
+		if err1 != nil || err2 != nil || err3 != nil || op1 != 0xa3 || op2 != 0xa0 || op3 != 0x44 {
+			return false
+		}
+		bs, err := scan.Bytes(8)
+		if err != nil || binary.LittleEndian.Uint64(bs) != 0x3fe0000000000000 {
+			return false
+		}
+		op4, err := scan.Byte()
+		if err != nil || op4 != 0xa2 {
+			return false
+		}
 	}
-	rawX, err := scan.U32()
-	if err != nil || rawX == rawY {
-		return false
-	}
-	op, err = scan.Byte()
-	if err != nil || op != 0x20 {
-		return false
-	}
-	y, err := scan.U32()
-	if err != nil || y != rawY {
-		return false
-	}
-	op1, err1 := scan.Byte()
-	op2, err2 := scan.Byte()
-	op3, err3 := scan.Byte()
-	if err1 != nil || err2 != nil || err3 != nil || op1 != 0xa3 || op2 != 0xa0 || op3 != 0x44 {
-		return false
-	}
-	bs, err := scan.Bytes(8)
-	if err != nil || binary.LittleEndian.Uint64(bs) != 0x3fe0000000000000 {
-		return false
-	}
-	op4, err := scan.Byte()
-	return err == nil && op4 == 0xa2
+	return true
 }
 
 func v6StorageToIRMem(sk v6types.StorageKind, signed bool) (uint8, machineType, uint8, bool) {
