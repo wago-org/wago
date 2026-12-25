@@ -19,9 +19,10 @@ import (
 type neonMapPlan struct {
 	elemTyp  machineType // mtF64, mtF32, mtI32
 	elemSz   uint32      // 8, 4, 4
-	lanes    uint32      // 2, 4, 4
-	step     uint32      // step of stepping Phis (elemSz, or 1 if scaled)
-	scaled   bool        // true if step==1 and addresses use phi<<log2(elemSz)
+	lanes     uint32 // 2, 4, 4
+	step      uint32 // step of stepping Phis (elemSz, preUnroll*elemSz, or 1 if scaled)
+	preUnroll uint32 // 1, 2, or 4 (when source Wasm loop was pre-unrolled)
+	scaled    bool   // true if step==1 and addresses use phi<<log2(elemSz)
 	condPhi  int         // index into stepPhis
 	cmpOp    irOp        // normalized continue cond: irI32Ne, irI32LtU, irI32LtS
 	limNode  uint16      // limit node or railIRNoVal (for != 0)
@@ -110,7 +111,7 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 	if backTrue == backFalse {
 		return plan, false
 	}
-	if len(b.nodes) < 4 || len(b.nodes) > 128 {
+	if len(b.nodes) < 4 || len(b.nodes) > 160 {
 		return plan, false
 	}
 
@@ -354,10 +355,14 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 	if nStores == 0 {
 		return plan, false
 	}
+	plan.preUnroll = 1
 	if plan.step == plan.elemSz {
 		plan.scaled = false
 	} else if plan.step == 1 {
 		plan.scaled = true
+	} else if (nStores == 2 || nStores == 4) && plan.step == uint32(nStores)*plan.elemSz && plan.lanes%uint32(nStores) == 0 {
+		plan.scaled = false
+		plan.preUnroll = uint32(nStores)
 	} else {
 		return plan, false
 	}
@@ -684,6 +689,109 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		plan.stores[i] = neonMapStore{nodeID: storeNodes[i], baseIdx: bi, off: off, valOp: valOp}
 	}
 	plan.nStores = nStores
+	if plan.preUnroll > 1 {
+		// Sort stores by ascending offset and verify all preUnroll lanes have
+		// consecutive offsets and structurally identical expression DAGs shifted by si*elemSz.
+		for i := 1; i < nStores; i++ {
+			cur := plan.stores[i]
+			j := i - 1
+			for j >= 0 && plan.stores[j].off > cur.off {
+				plan.stores[j+1] = plan.stores[j]
+				j--
+			}
+			plan.stores[j+1] = cur
+		}
+		var opsMatchLane func(o0, oK int, delta int64) bool
+		opsMatchLane = func(o0, oK int, delta int64) bool {
+			if o0 < 0 || oK < 0 {
+				return o0 == oK
+			}
+			a, b := plan.ops[o0], plan.ops[oK]
+			if a.kind != b.kind {
+				return false
+			}
+			switch a.kind {
+			case nmOpConst:
+				return a.imm64 == b.imm64
+			case nmOpInv:
+				return a.nodeID == b.nodeID
+			case nmOpLoad:
+				return a.baseIdx == b.baseIdx && a.memKind == b.memKind && b.off == a.off+delta
+			case nmOpAdd, nmOpMul, nmOpAnd, nmOpOr, nmOpXor, nmOpMinS, nmOpMaxS, nmOpMinU, nmOpMaxU:
+				return (opsMatchLane(a.arg0, b.arg0, delta) && opsMatchLane(a.arg1, b.arg1, delta)) ||
+					(opsMatchLane(a.arg0, b.arg1, delta) && opsMatchLane(a.arg1, b.arg0, delta))
+			default:
+				return a.imm64 == b.imm64 && opsMatchLane(a.arg0, b.arg0, delta) && opsMatchLane(a.arg1, b.arg1, delta)
+			}
+		}
+		st0 := plan.stores[0]
+		for si := 1; si < nStores; si++ {
+			stK := plan.stores[si]
+			delta := int64(si) * int64(plan.elemSz)
+			if stK.baseIdx != st0.baseIdx || stK.off != st0.off+delta || !opsMatchLane(st0.valOp, stK.valOp, delta) {
+				return plan, false
+			}
+		}
+		// Compact plan.ops to lane 0's reachable subgraph and reset minOff/maxOff per base.
+		remap := make([]int, len(plan.ops))
+		for i := range remap {
+			remap[i] = -1
+		}
+		newOps := make([]neonMapOp, 0, len(plan.ops)/nStores+2)
+		var copyOp func(oi int) int
+		copyOp = func(oi int) int {
+			if oi < 0 {
+				return -1
+			}
+			if remap[oi] >= 0 {
+				return remap[oi]
+			}
+			op := plan.ops[oi]
+			op.arg0 = copyOp(op.arg0)
+			op.arg1 = copyOp(op.arg1)
+			ni := len(newOps)
+			newOps = append(newOps, op)
+			remap[oi] = ni
+			return ni
+		}
+		plan.stores[0].valOp = copyOp(st0.valOp)
+		plan.ops = newOps
+		plan.nStores = 1
+		var seenBase [4]bool
+		for _, op := range plan.ops {
+			if op.kind == nmOpLoad {
+				bi := op.baseIdx
+				if !seenBase[bi] {
+					plan.bases[bi].minOff = op.off
+					plan.bases[bi].maxOff = op.off
+					seenBase[bi] = true
+				} else {
+					if op.off < plan.bases[bi].minOff {
+						plan.bases[bi].minOff = op.off
+					}
+					if op.off > plan.bases[bi].maxOff {
+						plan.bases[bi].maxOff = op.off
+					}
+				}
+			}
+		}
+		{
+			bi := plan.stores[0].baseIdx
+			off := plan.stores[0].off
+			if !seenBase[bi] {
+				plan.bases[bi].minOff = off
+				plan.bases[bi].maxOff = off
+				seenBase[bi] = true
+			} else {
+				if off < plan.bases[bi].minOff {
+					plan.bases[bi].minOff = off
+				}
+				if off > plan.bases[bi].maxOff {
+					plan.bases[bi].maxOff = off
+				}
+			}
+		}
+	}
 
 	hasLoad := false
 	for _, op := range plan.ops {
@@ -1107,7 +1215,7 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 
 	chunkLanes := plan.lanes * unroll
 	chunkBytes := uint32(vecBytes) * unroll
-	chunkStep := plan.step * chunkLanes
+	chunkStep := (plan.step / plan.preUnroll) * chunkLanes
 
 	a := e.f.a
 	e.clobberX16()
