@@ -21,9 +21,9 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 		return false
 	}
 	nBlocks := len(f.blocks)
-	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, nBlocks)
 	mark := f.tmpArena.Mark()
 	defer f.tmpArena.Rewind(mark)
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, nBlocks)
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
@@ -37,7 +37,18 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 	if idomValid && len(f.raIdom) >= nBlocks && len(f.raRPOIdx) >= nBlocks {
 		copy(idom, f.raIdom[:nBlocks])
 	} else {
-		idom[f.rpo[0]] = 0
+		idom[f.rpo[0]] = int(f.rpo[0])
+		intersect := func(b1, b2 int) int {
+			for b1 != b2 {
+				for rpoIdx[b1] > rpoIdx[b2] {
+					b1 = idom[b1]
+				}
+				for rpoIdx[b2] > rpoIdx[b1] {
+					b2 = idom[b2]
+				}
+			}
+			return b1
+		}
 		changed := true
 		for changed {
 			changed = false
@@ -45,23 +56,13 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 				bid := f.rpo[ri]
 				newIdom := -1
 				for _, p := range f.blocks[bid].preds {
-					pr := rpoIdx[p]
-					if pr < 0 || idom[p] < 0 {
+					if int(p) >= nBlocks || rpoIdx[p] < 0 || idom[p] < 0 {
 						continue
 					}
 					if newIdom < 0 {
-						newIdom = pr
+						newIdom = int(p)
 					} else {
-						a, b := newIdom, pr
-						for a != b {
-							for a > b {
-								a = idom[f.rpo[a]]
-							}
-							for b > a {
-								b = idom[f.rpo[b]]
-							}
-						}
-						newIdom = a
+						newIdom = intersect(int(p), newIdom)
 					}
 				}
 				if newIdom >= 0 && idom[bid] != newIdom {
@@ -75,6 +76,9 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 		if a == b {
 			return true
 		}
+		if int(a) >= nBlocks || int(b) >= nBlocks {
+			return false
+		}
 		ra, rb := rpoIdx[a], rpoIdx[b]
 		if ra < 0 || rb < 0 || ra > rb {
 			return false
@@ -82,10 +86,10 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 		cur := b
 		for rpoIdx[cur] > ra {
 			d := idom[cur]
-			if d < 0 {
+			if d < 0 || d >= nBlocks || uint16(d) == cur {
 				return false
 			}
-			cur = f.rpo[d]
+			cur = uint16(d)
 		}
 		return cur == a
 	}
@@ -131,6 +135,9 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 		}
 		var preID, latchID uint16 = railIRNoBlock, railIRNoBlock
 		for _, p := range hdr.preds {
+			if int(p) >= nBlocks {
+				continue
+			}
 			pr := rpoIdx[p]
 			if pr >= 0 && pr < hdrRPO {
 				preID = p
@@ -164,7 +171,7 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 		}
 		for qi := 1; qi < len(natBlks); qi++ {
 			for _, p := range f.blocks[natBlks[qi]].preds {
-				if rpoIdx[p] >= hdrRPO && inLoop[p] != epoch {
+				if int(p) < nBlocks && rpoIdx[p] >= hdrRPO && inLoop[p] != epoch {
 					inLoop[p] = epoch
 					natBlks = append(natBlks, p)
 				}

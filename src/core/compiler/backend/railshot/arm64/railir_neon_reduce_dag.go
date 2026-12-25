@@ -719,12 +719,20 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 	var skipBranches []int
 	if plan.cmpOp == irI32LtS {
 		skipBranches = append(skipBranches, a.Bcond(a64.CondGE))
+		// Require idx >= 0 so uint32(idx) matches signed progression without 32-bit wrap.
+		a.CmpImm32(idxReg, 0)
+		skipBranches = append(skipBranches, a.Bcond(a64.CondLT))
 	} else {
 		skipBranches = append(skipBranches, a.Bcond(a64.CondCS))
 	}
 	// Compute count = (lim - idx) / step.
 	a.Sub32(a64.X17, a64.X16, idxReg)
 	if plan.step == 4 {
+		// For irI32Ne with step == 4, require (lim - idx) divisible by 4.
+		if plan.cmpOp == irI32Ne {
+			a.TstImm32(a64.X17, 3)
+			skipBranches = append(skipBranches, a.Bcond(a64.CondNE))
+		}
 		a.LsrImm(a64.X17, a64.X17, 2, true) // 32-bit LSR by 2
 	}
 	// Require count >= 5 so at least 1 NEON vector iter runs and >= 1 scalar tail iter
