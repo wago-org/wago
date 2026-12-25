@@ -1155,8 +1155,8 @@ func (f *irFunc) fullUnrollOneSmallConstantLoop() bool {
 			continue
 		}
 
-		// Simulate exact 32-bit trip count (2 <= trips <= 6).
-		const maxTrips = 6
+		// Simulate exact 32-bit trip count (2 <= trips <= 8).
+		const maxTrips = 8
 		trips := 0
 		if topTested {
 			v := initC
