@@ -2219,6 +2219,9 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 						}
 						cost += opCost
 						maxC := 4
+						if head.loopDepth > 0 && loadID == railIRNoVal {
+							maxC = 6
+						}
 						if !oneArm && selectChainOnly && loadID == railIRNoVal {
 							maxC = 14
 						}
@@ -2271,11 +2274,15 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 			}
 			// Case 2: 1-arm triangle (head -> arm -> M, head -> M).
 			if mergeID == railIRNoBlock {
+				maxOneArm := 3
+				if head.loopDepth > 0 {
+					maxOneArm = 6
+				}
 				if b0.term == irTermJump && b0.succ0 == s1 && !deadBlk[s1] {
 					m := &f.blocks[s1]
 					if !m.isLoopHdr && len(m.preds) == 2 &&
 						((m.preds[0] == headID && m.preds[1] == s0) || (m.preds[0] == s0 && m.preds[1] == headID)) {
-						if ok0, c0, ld0, sa0 := isPureOrSafeLoadArm(s0, s1, true, len(f.nodes)+4 < int(railIRNoVal)); ok0 && (c0 <= 3 || (ld0 != railIRNoVal && c0 <= 4)) {
+						if ok0, c0, ld0, sa0 := isPureOrSafeLoadArm(s0, s1, true, len(f.nodes)+4 < int(railIRNoVal)); ok0 && ((ld0 == railIRNoVal && c0 <= maxOneArm) || (ld0 != railIRNoVal && c0 <= 4)) {
 							thenID, mergeID, condTrueIsThen = s0, s1, true
 							specLoadID, specSafeAddr, specLoadInTrue = ld0, sa0, true
 						}
@@ -2284,7 +2291,7 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 					m := &f.blocks[s0]
 					if !m.isLoopHdr && len(m.preds) == 2 &&
 						((m.preds[0] == headID && m.preds[1] == s1) || (m.preds[0] == s1 && m.preds[1] == headID)) {
-						if ok1, c1, ld1, sa1 := isPureOrSafeLoadArm(s1, s0, true, len(f.nodes)+4 < int(railIRNoVal)); ok1 && (c1 <= 3 || (ld1 != railIRNoVal && c1 <= 4)) {
+						if ok1, c1, ld1, sa1 := isPureOrSafeLoadArm(s1, s0, true, len(f.nodes)+4 < int(railIRNoVal)); ok1 && ((ld1 == railIRNoVal && c1 <= maxOneArm) || (ld1 != railIRNoVal && c1 <= 4)) {
 							thenID, mergeID, condTrueIsThen = s1, s0, false
 							specLoadID, specSafeAddr, specLoadInTrue = ld1, sa1, false
 						}

@@ -473,6 +473,9 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 						}
 						cost += opCost
 						maxC := 5
+						if head.loopDepth > 0 {
+							maxC = 6
+						}
 						if !oneArm && selectChainOnly {
 							maxC = 14
 						}
@@ -520,17 +523,21 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 			}
 			// Case 2: 1-arm triangle (head -> arm -> M, head -> M), including when M has >2 preds!
 			if mergeID == railIRNoBlock {
+				maxOneArm := 3
+				if head.loopDepth > 0 {
+					maxOneArm = 6
+				}
 				if b0.term == irTermJump && b0.succ0 == s1 && !deadBlk[s1] {
 					m := &f.blocks[s1]
 					if !m.isLoopHdr && len(m.preds) >= 2 && hasPred(m, headID) && hasPred(m, s0) {
-						if ok0, c0 := isPureArm(s0, s1, true); ok0 && c0 <= 3 {
+						if ok0, c0 := isPureArm(s0, s1, true); ok0 && c0 <= maxOneArm {
 							thenID, mergeID, condTrueIsThen = s0, s1, true
 						}
 					}
 				} else if b1.term == irTermJump && b1.succ0 == s0 && !deadBlk[s0] {
 					m := &f.blocks[s0]
 					if !m.isLoopHdr && len(m.preds) >= 2 && hasPred(m, headID) && hasPred(m, s1) {
-						if ok1, c1 := isPureArm(s1, s0, true); ok1 && c1 <= 3 {
+						if ok1, c1 := isPureArm(s1, s0, true); ok1 && c1 <= maxOneArm {
 							thenID, mergeID, condTrueIsThen = s1, s0, false
 						}
 					}
