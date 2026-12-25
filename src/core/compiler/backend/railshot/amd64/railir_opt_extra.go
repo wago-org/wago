@@ -393,6 +393,284 @@ func (f *irFunc) foldSwitchChainsToBrTable() bool {
 // and restores linear induction variables for LSR.
 func (f *irFunc) foldSelectBranches() bool {
 	changed := false
+	hasSel := false
+	for _, bid := range f.rpo {
+		for _, nid := range f.blocks[bid].nodes {
+			if !f.nodes[nid].dead && f.nodes[nid].op == irSelect {
+				hasSel = true
+				break
+			}
+		}
+		if hasSel {
+			break
+		}
+	}
+	if hasSel {
+		nNodes := len(f.nodes)
+		isBool := irArenaMake[bool](f.tmpArena, nNodes)
+		// Optimistically mark mtI32 Phis as boolean, then refine to fixed point.
+		for _, bid := range f.rpo {
+			for _, pid := range f.blocks[bid].phis {
+				nd := &f.nodes[pid]
+				if !nd.dead && nd.typ == mtI32 {
+					isBool[pid] = true
+				}
+			}
+			for _, nid := range f.blocks[bid].nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.typ != mtI32 {
+					continue
+				}
+				switch {
+				case nd.op == irConstI32 && nd.imm64 <= 1:
+					isBool[nid] = true
+				case nd.op.isCompare():
+					isBool[nid] = true
+				case nd.op == irI32And && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal:
+					if (f.nodes[nd.arg0].op == irConstI32 && f.nodes[nd.arg0].imm64 <= 1) ||
+						(f.nodes[nd.arg1].op == irConstI32 && f.nodes[nd.arg1].imm64 <= 1) ||
+						(isBool[nd.arg0] && isBool[nd.arg1]) {
+						isBool[nid] = true
+					}
+				case (nd.op == irI32Or || nd.op == irI32Xor) && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal:
+					if isBool[nd.arg0] && isBool[nd.arg1] {
+						isBool[nid] = true
+					}
+				case nd.op == irSelect && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal:
+					if isBool[nd.arg0] && isBool[nd.arg1] {
+						isBool[nid] = true
+					}
+				case nd.op == irCopy && nd.arg0 != railIRNoVal:
+					isBool[nid] = isBool[nd.arg0]
+				}
+			}
+		}
+		for refining := true; refining; {
+			refining = false
+			for _, bid := range f.rpo {
+				for _, pid := range f.blocks[bid].phis {
+					if !isBool[pid] {
+						continue
+					}
+					p := &f.phis[f.nodes[pid].arg0]
+					if p.inCount == 0 {
+						isBool[pid] = false
+						refining = true
+						continue
+					}
+					for k := uint16(0); k < p.inCount; k++ {
+						inV := f.phiInputs[p.inStart+uint32(k)].val
+						if inV == railIRNoVal || int(inV) >= nNodes || !isBool[inV] {
+							isBool[pid] = false
+							refining = true
+							break
+						}
+					}
+				}
+				for _, nid := range f.blocks[bid].nodes {
+					if !isBool[nid] {
+						continue
+					}
+					nd := &f.nodes[nid]
+					switch nd.op {
+					case irI32And:
+						if !((f.nodes[nd.arg0].op == irConstI32 && f.nodes[nd.arg0].imm64 <= 1) ||
+							(f.nodes[nd.arg1].op == irConstI32 && f.nodes[nd.arg1].imm64 <= 1) ||
+							(isBool[nd.arg0] && isBool[nd.arg1])) {
+							isBool[nid] = false
+							refining = true
+						}
+					case irI32Or, irI32Xor, irSelect:
+						if !isBool[nd.arg0] || !isBool[nd.arg1] {
+							isBool[nid] = false
+							refining = true
+						}
+					case irCopy:
+						if !isBool[nd.arg0] {
+							isBool[nid] = false
+							refining = true
+						}
+					}
+				}
+			}
+		}
+		var copyRemap map[uint16]uint16
+		resolveCopy := func(v uint16) uint16 {
+			if copyRemap == nil || v == railIRNoVal {
+				return v
+			}
+			for {
+				nv, ok := copyRemap[v]
+				if !ok {
+					return v
+				}
+				v = nv
+			}
+		}
+		recordCopy := func(nid, src uint16) {
+			src = resolveCopy(src)
+			if copyRemap == nil {
+				copyRemap = make(map[uint16]uint16, 8)
+			}
+			copyRemap[nid] = src
+			f.nodes[nid].dead = true
+			changed = true
+		}
+		for _, bid := range f.rpo {
+			for _, nid := range f.blocks[bid].nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.typ != mtI32 {
+					continue
+				}
+				switch nd.op {
+				case irSelect:
+					a0, a1, cond := resolveCopy(nd.arg0), resolveCopy(nd.arg1), resolveCopy(nd.arg2)
+					if a0 == railIRNoVal || a1 == railIRNoVal || cond == railIRNoVal {
+						continue
+					}
+					if a0 == a1 {
+						recordCopy(nid, a0)
+						continue
+					}
+					if f.nodes[a0].op == irConstI32 && f.nodes[a1].op == irConstI32 {
+						c0, c1 := uint32(f.nodes[a0].imm64), uint32(f.nodes[a1].imm64)
+						if c0 == c1 {
+							nd.op = irConstI32
+							nd.arg0, nd.arg1, nd.arg2 = railIRNoVal, railIRNoVal, railIRNoVal
+							nd.imm64 = uint64(c0)
+							nd.remat = true
+							changed = true
+							continue
+						} else if c0 == 1 && c1 == 0 && isBool[cond] {
+							recordCopy(nid, cond)
+							continue
+						} else if c0 == 0 && c1 == 1 {
+							nd.op = irI32Eqz
+							nd.arg0 = cond
+							nd.arg1, nd.arg2 = railIRNoVal, railIRNoVal
+							isBool[nid] = true
+							changed = true
+							continue
+						}
+					}
+					if isBool[cond] {
+						if ((f.nodes[a1].op == irConstI32 && f.nodes[a1].imm64 == 0) || a1 == cond) && isBool[a0] {
+							nd.op = irI32And
+							nd.arg0, nd.arg1, nd.arg2 = a0, cond, railIRNoVal
+							isBool[nid] = true
+							changed = true
+						} else if ((f.nodes[a0].op == irConstI32 && f.nodes[a0].imm64 == 1) || a0 == cond) && isBool[a1] {
+							nd.op = irI32Or
+							nd.arg0, nd.arg1, nd.arg2 = a1, cond, railIRNoVal
+							isBool[nid] = true
+							changed = true
+						}
+					}
+				case irI32Eq:
+					a0, a1 := resolveCopy(nd.arg0), resolveCopy(nd.arg1)
+					if a0 != railIRNoVal && a1 != railIRNoVal {
+						var x uint16 = railIRNoVal
+						var k uint32
+						if f.nodes[a1].op == irConstI32 {
+							x, k = a0, uint32(f.nodes[a1].imm64)
+						} else if f.nodes[a0].op == irConstI32 {
+							x, k = a1, uint32(f.nodes[a0].imm64)
+						}
+						if x != railIRNoVal {
+							if k == 1 && isBool[x] {
+								recordCopy(nid, x)
+							} else if k == 0 {
+								nd.op = irI32Eqz
+								nd.arg0 = x
+								nd.arg1 = railIRNoVal
+								changed = true
+							}
+						}
+					}
+				case irI32Ne:
+					a0, a1 := resolveCopy(nd.arg0), resolveCopy(nd.arg1)
+					if a0 != railIRNoVal && a1 != railIRNoVal {
+						var x uint16 = railIRNoVal
+						var k uint32
+						if f.nodes[a1].op == irConstI32 {
+							x, k = a0, uint32(f.nodes[a1].imm64)
+						} else if f.nodes[a0].op == irConstI32 {
+							x, k = a1, uint32(f.nodes[a0].imm64)
+						}
+						if x != railIRNoVal && isBool[x] {
+							if k == 0 {
+								recordCopy(nid, x)
+							} else if k == 1 {
+								nd.op = irI32Eqz
+								nd.arg0 = x
+								nd.arg1 = railIRNoVal
+								changed = true
+							}
+						}
+					}
+				case irI32Eqz:
+					a0 := resolveCopy(nd.arg0)
+					if a0 != railIRNoVal && !f.nodes[a0].dead && f.nodes[a0].op == irI32Eqz {
+						inner := resolveCopy(f.nodes[a0].arg0)
+						if inner != railIRNoVal && isBool[inner] {
+							recordCopy(nid, inner)
+						}
+					}
+				}
+			}
+		}
+		if len(copyRemap) > 0 {
+			for _, bid := range f.rpo {
+				b := &f.blocks[bid]
+				if b.termCond != railIRNoVal {
+					b.termCond = resolveCopy(b.termCond)
+				}
+				for _, pid := range b.phis {
+					if f.nodes[pid].dead {
+						continue
+					}
+					p := &f.phis[f.nodes[pid].arg0]
+					for k := uint16(0); k < p.inCount; k++ {
+						idx := p.inStart + uint32(k)
+						f.phiInputs[idx].val = resolveCopy(f.phiInputs[idx].val)
+					}
+				}
+				for _, nid := range b.nodes {
+					nd := &f.nodes[nid]
+					if nd.dead || nd.op.isConst() {
+						continue
+					}
+					switch nd.op {
+					case irCall, irCallIndirect:
+						for k := uint16(0); k < nd.arg1; k++ {
+							f.extraArgs[nd.arg0+k] = resolveCopy(f.extraArgs[nd.arg0+k])
+						}
+					case irSelect, irMemCopy, irMemFill:
+						nd.arg0 = resolveCopy(nd.arg0)
+						nd.arg1 = resolveCopy(nd.arg1)
+						nd.arg2 = resolveCopy(nd.arg2)
+					case irLoad:
+						nd.arg0 = resolveCopy(nd.arg0)
+						if nd.sub&irMemConstBaseFlag != 0 {
+							nd.arg2 = resolveCopy(nd.arg2)
+						}
+					case irStore:
+						nd.arg0 = resolveCopy(nd.arg0)
+						nd.arg1 = resolveCopy(nd.arg1)
+						if nd.sub&irMemConstBaseFlag != 0 {
+							nd.arg2 = resolveCopy(nd.arg2)
+						}
+					case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+					default:
+						nd.arg0 = resolveCopy(nd.arg0)
+						if nd.arg1 != railIRNoVal && nd.op != irGlobalSet && nd.op != irSpillGap {
+							nd.arg1 = resolveCopy(nd.arg1)
+						}
+					}
+				}
+			}
+		}
+	}
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		if b.term != irTermBranch || b.termCond == railIRNoVal || b.succ0 == b.succ1 || b.succ0 == railIRNoBlock || b.succ1 == railIRNoBlock {

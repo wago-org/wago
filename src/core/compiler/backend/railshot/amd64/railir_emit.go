@@ -5457,10 +5457,10 @@ func tryCompileRailIR(
 				}
 			}
 		}
-		if ir.reassociateLoopAdds() {
+		if ir.distributeLoopAddrShifts() {
 			ir.runDCE()
 		}
-		if ir.distributeLoopAddrShifts() {
+		if ir.reassociateLoopAdds() {
 			ir.runDCE()
 		}
 		if guardMode {
@@ -5491,6 +5491,9 @@ func tryCompileRailIR(
 		}
 		ir.foldKnownBoundOffsets()
 		// ir.dupTinyLoopLatches()
+		if ir.dedupConstants() {
+			ir.runDCE()
+		}
 		ir.runLocalCSE()
 		ir.runDCE()
 		ir.scheduleTermCondEarly()
@@ -5498,8 +5501,7 @@ func tryCompileRailIR(
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()
 		}
-	}
-	if ir.dedupConstants() {
+	} else if ir.dedupConstants() {
 		ir.runDCE()
 	}
 	ir.markNonTrappingDivs()

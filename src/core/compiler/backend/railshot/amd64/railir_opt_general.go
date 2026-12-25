@@ -3355,7 +3355,7 @@ func (f *irFunc) reassociateLoopAdds() bool {
 		var newNodes []uint16
 		for idx, nid := range b.nodes {
 			nd := &f.nodes[nid]
-			if nd.dead || nd.op != irI32Add || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal {
+			if nd.dead || (nd.op != irI32Add && nd.op != irI32Sub) || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal {
 				if newNodes != nil {
 					newNodes = append(newNodes, nid)
 				}
@@ -3363,12 +3363,20 @@ func (f *irFunc) reassociateLoopAdds() bool {
 			}
 			var innerID uint16 = railIRNoVal
 			var c2 uint32
-			if f.nodes[nd.arg1].op == irConstI32 && !f.nodes[nd.arg0].op.isConst() {
-				innerID = nd.arg0
-				c2 = uint32(f.nodes[nd.arg1].imm64)
-			} else if f.nodes[nd.arg0].op == irConstI32 && !f.nodes[nd.arg1].op.isConst() {
-				innerID = nd.arg1
-				c2 = uint32(f.nodes[nd.arg0].imm64)
+			if nd.op == irI32Add {
+				if f.nodes[nd.arg1].op == irConstI32 && !f.nodes[nd.arg0].op.isConst() {
+					innerID = nd.arg0
+					c2 = uint32(f.nodes[nd.arg1].imm64)
+				} else if f.nodes[nd.arg0].op == irConstI32 && !f.nodes[nd.arg1].op.isConst() {
+					innerID = nd.arg1
+					c2 = uint32(f.nodes[nd.arg0].imm64)
+				}
+			} else {
+				// irI32Sub: (inner - C2)
+				if f.nodes[nd.arg1].op == irConstI32 && !f.nodes[nd.arg0].op.isConst() {
+					innerID = nd.arg0
+					c2 = -uint32(f.nodes[nd.arg1].imm64)
+				}
 			}
 			if innerID == railIRNoVal || int(innerID) >= len(f.nodes) {
 				if newNodes != nil {
@@ -3377,7 +3385,7 @@ func (f *irFunc) reassociateLoopAdds() bool {
 				continue
 			}
 			inNd := &f.nodes[innerID]
-			if inNd.dead || inNd.op != irI32Add || inNd.block != bid || inNd.arg0 == railIRNoVal || inNd.arg1 == railIRNoVal {
+			if inNd.dead || (inNd.op != irI32Add && inNd.op != irI32Sub) || inNd.arg0 == railIRNoVal || inNd.arg1 == railIRNoVal {
 				if newNodes != nil {
 					newNodes = append(newNodes, nid)
 				}
@@ -3385,25 +3393,46 @@ func (f *irFunc) reassociateLoopAdds() bool {
 			}
 			var xID uint16 = railIRNoVal
 			var c1 uint32
-			if f.nodes[inNd.arg1].op == irConstI32 && !f.nodes[inNd.arg0].op.isConst() {
-				xID = inNd.arg0
-				c1 = uint32(f.nodes[inNd.arg1].imm64)
-			} else if f.nodes[inNd.arg0].op == irConstI32 && !f.nodes[inNd.arg1].op.isConst() {
-				xID = inNd.arg1
-				c1 = uint32(f.nodes[inNd.arg0].imm64)
+			if inNd.op == irI32Add {
+				if f.nodes[inNd.arg1].op == irConstI32 && !f.nodes[inNd.arg0].op.isConst() {
+					xID = inNd.arg0
+					c1 = uint32(f.nodes[inNd.arg1].imm64)
+				} else if f.nodes[inNd.arg0].op == irConstI32 && !f.nodes[inNd.arg1].op.isConst() {
+					xID = inNd.arg1
+					c1 = uint32(f.nodes[inNd.arg0].imm64)
+				}
+			} else {
+				// irI32Sub: (x - C1)
+				if f.nodes[inNd.arg1].op == irConstI32 && !f.nodes[inNd.arg0].op.isConst() {
+					xID = inNd.arg0
+					c1 = -uint32(f.nodes[inNd.arg1].imm64)
+				}
 			}
 			if xID != railIRNoVal {
+				net := c1 + c2
+				if net == 0 {
+					nd.op = irCopy
+					nd.arg0 = xID
+					nd.arg1 = railIRNoVal
+					nd.arg2 = railIRNoVal
+					if newNodes != nil {
+						newNodes = append(newNodes, nid)
+					}
+					changed = true
+					continue
+				}
 				if newNodes == nil {
 					newNodes = make([]uint16, 0, len(b.nodes)+4)
 					newNodes = append(newNodes, b.nodes[:idx]...)
 				}
 				cSumID := uint16(len(f.nodes))
 				f.nodes = append(f.nodes, irNode{
-					op: irConstI32, typ: mtI32, imm64: uint64(c1 + c2), block: bid,
+					op: irConstI32, typ: mtI32, imm64: uint64(net), block: bid,
 					physReg: regNone, homeSlot: railIRNoSlot, remat: true,
 				})
 				newNodes = append(newNodes, cSumID, nid)
 				nd = &f.nodes[nid]
+				nd.op = irI32Add
 				nd.arg0 = xID
 				nd.arg1 = cSumID
 				changed = true
@@ -3501,9 +3530,21 @@ func (f *irFunc) distributeLoopAddrShifts() bool {
 			}
 
 			var newNodes []uint16
+			var localShl map[hoistKey]uint16
 			for idx, nid := range b.nodes {
 				nd := &f.nodes[nid]
 				if nd.dead || nd.typ != mtI32 || !addrUse[nid] {
+					if !nd.dead && nd.op == irI32Shl && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+						sh := uint32(f.nodes[nd.arg1].imm64) & 31
+						if sh >= 1 && sh <= 3 {
+							if localShl == nil {
+								localShl = make(map[hoistKey]uint16, 4)
+							}
+							if _, exists := localShl[hoistKey{nd.arg0, sh}]; !exists {
+								localShl[hoistKey{nd.arg0, sh}] = nid
+							}
+						}
+					}
 					if newNodes != nil {
 						newNodes = append(newNodes, nid)
 					}
@@ -3581,18 +3622,28 @@ func (f *irFunc) distributeLoopAddrShifts() bool {
 					newNodes = append(newNodes, b.nodes[:idx]...)
 				}
 
-				// 1. Emit varShl = varID << shift in bid.
-				shConstID := uint16(len(f.nodes))
-				f.nodes = append(f.nodes, irNode{
-					op: irConstI32, typ: mtI32, imm64: uint64(shift), block: bid,
-					physReg: regNone, homeSlot: railIRNoSlot, remat: true,
-				})
-				varShlID := uint16(len(f.nodes))
-				f.nodes = append(f.nodes, irNode{
-					op: irI32Shl, typ: mtI32, arg0: varID, arg1: shConstID, block: bid,
-					physReg: regNone, homeSlot: railIRNoSlot,
-				})
-				newNodes = append(newNodes, shConstID, varShlID)
+				// 1. Emit or reuse varShl = varID << shift in bid.
+				var varShlID uint16
+				if localShl != nil {
+					varShlID = localShl[hoistKey{varID, shift}]
+				}
+				if varShlID == 0 {
+					shConstID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: irConstI32, typ: mtI32, imm64: uint64(shift), block: bid,
+						physReg: regNone, homeSlot: railIRNoSlot, remat: true,
+					})
+					varShlID = uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: irI32Shl, typ: mtI32, arg0: varID, arg1: shConstID, block: bid,
+						physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					newNodes = append(newNodes, shConstID, varShlID)
+					if localShl == nil {
+						localShl = make(map[hoistKey]uint16, 4)
+					}
+					localShl[hoistKey{varID, shift}] = varShlID
+				}
 
 				// 2. Emit invShl = invID << shift (constant-folded or hoisted to invID's block, deduplicated).
 				var invShlID uint16

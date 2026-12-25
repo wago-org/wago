@@ -9457,10 +9457,10 @@ func tryCompileRailIR(
 				}
 			}
 		}
-		if ir.reassociateLoopAdds() {
+		if ir.distributeLoopAddrShifts() {
 			ir.runDCE()
 		}
-		if ir.distributeLoopAddrShifts() {
+		if ir.reassociateLoopAdds() {
 			ir.runDCE()
 		}
 		if v6GCMode {
@@ -9488,8 +9488,8 @@ func tryCompileRailIR(
 		ir.unrollSmallInnerLoops(4)
 		ir.foldKnownBoundOffsets()
 		ir.dupTinyLoopLatches()
-		ir.runLocalCSE()
 		ir.dedupConstants()
+		ir.runLocalCSE()
 		ir.runDCE()
 		ir.scheduleTermCondEarly()
 		if ir.hasAnyCall {
