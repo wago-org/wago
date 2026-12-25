@@ -2642,6 +2642,9 @@ func (f *irFunc) promoteLoopMemScalars(
 		return false
 	}
 	if f.blocks[exitBlk].term == irTermTrap || len(f.blocks[exitBlk].preds) != 1 || f.blocks[exitBlk].preds[0] != hdrID {
+		if len(natBlks) == 1 && pre.term == irTermJump {
+			f.promoteLatchLoopMemScalars(hdrID, preID, natBlks, dominates, memMinBytes)
+		}
 		return false
 	}
 
@@ -2962,6 +2965,9 @@ func (f *irFunc) promoteLoopMemScalars(
 	}
 
 	if len(remap) == 0 {
+		if len(natBlks) == 1 && pre.term == irTermJump {
+			f.promoteLatchLoopMemScalars(hdrID, preID, natBlks, dominates, memMinBytes)
+		}
 		return false
 	}
 	sub := func(v uint16) uint16 {
@@ -3046,7 +3052,7 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 			latchID = p
 		}
 	}
-	if latchID == railIRNoBlock || latchID == hdrID {
+	if latchID == railIRNoBlock {
 		return false
 	}
 
@@ -3134,8 +3140,9 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 
 	promoted := false
 	nProm := 0
+	var remap map[uint16]uint16
 	for si, sr := range stores {
-		if nProm >= 2 || len(f.nodes) >= railIRMaxNodes-12 {
+		if nProm >= 4 || len(hdr.phis) >= 12 || len(f.nodes) >= railIRMaxNodes-12 {
 			break
 		}
 		if sr.bid != effLatchID && sr.bid != hdrID {
@@ -3197,7 +3204,24 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 			}
 		}
 		constTrapSafe := sr.base == railIRNoVal && uint64(sr.canonOff)+uint64(sr.sz) <= memMinBytes
+		preTrapSafe := false
 		if !hasHdrLoad && !constTrapSafe {
+			stCo := sr.canonOff - st.imm32
+			for _, nid := range f.blocks[preID].nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || (nd.op != irLoad && nd.op != irStore) || (nd.sub&irMemFlagMask) != 0 {
+					continue
+				}
+				if nd.imm32 == st.imm32 && uint32(irMemSizeBytes(nd.sub&^irMemFlagMask)) >= sr.sz {
+					cb, co := unwrapBaseConst(nd.arg0)
+					if cb == sr.base && co == stCo {
+						preTrapSafe = true
+						break
+					}
+				}
+			}
+		}
+		if !hasHdrLoad && !constTrapSafe && !preTrapSafe {
 			continue
 		}
 		// Verify no partial/mismatched-width loads of the same base overlap sr in
@@ -3297,6 +3321,10 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 					nd.arg2 = railIRNoVal
 					nd.sub = 0
 					nd.imm32 = 0
+					if remap == nil {
+						remap = make(map[uint16]uint16, 4)
+					}
+					remap[nid] = src
 				}
 			}
 		}
@@ -3305,6 +3333,68 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 		// for any potentially-aliasing loads or early loop exits!
 		promoted = true
 		nProm++
+	}
+	if len(remap) > 0 {
+		sub := func(v uint16) uint16 {
+			for {
+				nv, ok := remap[v]
+				if !ok {
+					return v
+				}
+				v = nv
+			}
+		}
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			if b.termCond != railIRNoVal {
+				b.termCond = sub(b.termCond)
+			}
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op.isConst() {
+					continue
+				}
+				switch nd.op {
+				case irCall, irCallIndirect:
+					for k := uint16(0); k < nd.arg1; k++ {
+						f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
+					}
+				case irSelect, irMemCopy, irMemFill:
+					nd.arg0 = sub(nd.arg0)
+					nd.arg1 = sub(nd.arg1)
+					nd.arg2 = sub(nd.arg2)
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+				case irLoad:
+					nd.arg0 = sub(nd.arg0)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						nd.arg2 = sub(nd.arg2)
+					}
+				case irStore:
+					nd.arg0 = sub(nd.arg0)
+					nd.arg1 = sub(nd.arg1)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						nd.arg2 = sub(nd.arg2)
+					}
+				default:
+					nd.arg0 = sub(nd.arg0)
+					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
+						nd.arg1 = sub(nd.arg1)
+					}
+				}
+			}
+		}
+		for pi := range f.phis {
+			p := &f.phis[pi]
+			if f.nodes[p.valID].dead {
+				continue
+			}
+			for k := uint16(0); k < p.inCount; k++ {
+				inp := &f.phiInputs[p.inStart+uint32(k)]
+				inp.val = sub(inp.val)
+			}
+		}
+		f.peepholeKnownNonNeg()
+		f.runDCE()
 	}
 	return promoted
 }
