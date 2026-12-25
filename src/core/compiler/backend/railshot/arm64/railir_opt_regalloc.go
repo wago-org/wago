@@ -8184,14 +8184,77 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 	f.promoteBlockHostBases(guardMode)
 
 	if guardMode {
-		// Rule E1: Fold i32.shl(idx, log2(size)) into scaled ARM64 [X26, W_idx, UXTW #s]
-		// when offset == 0 and KnownLZ32(idx) >= log2(size) proves zero 32-bit wraparound.
+		// Rule E1: Fold i32.shl(idx, log2(size)) into scaled ARM64 [base, W_idx, UXTW #s]
+		// (both linMemReg and irMemConstBaseFlag) when offset == 0 and either
+		// KnownLZ32(idx) >= log2(size) or a dominating unsigned bounds check proves
+		// idx < (1 << (32 - shift)) (zero 32-bit wraparound).
+		domBoundedBelow := func(bid, idxV uint16, limit uint64) bool {
+			cur := bid
+			for hops := 0; hops < 3; hops++ {
+				cb := &f.blocks[cur]
+				if len(cb.preds) != 1 {
+					return false
+				}
+				p := cb.preds[0]
+				pb := &f.blocks[p]
+				if pb.term == irTermBranch && pb.termCond != railIRNoVal && (pb.succ0 == cur) != (pb.succ1 == cur) {
+					taken := pb.succ0 == cur
+					cn := &f.nodes[pb.termCond]
+					if !cn.dead && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+						var op irOp = cn.op
+						var c uint32
+						okCmp := false
+						if cn.arg0 == idxV && f.nodes[cn.arg1].op == irConstI32 {
+							c, okCmp = uint32(f.nodes[cn.arg1].imm64), true
+						} else if cn.arg1 == idxV && f.nodes[cn.arg0].op == irConstI32 {
+							c, okCmp = uint32(f.nodes[cn.arg0].imm64), true
+							switch op {
+							case irI32LtU:
+								op = irI32GtU
+							case irI32LeU:
+								op = irI32GeU
+							case irI32GtU:
+								op = irI32LtU
+							case irI32GeU:
+								op = irI32LeU
+							default:
+								okCmp = false
+							}
+						}
+						if okCmp {
+							if !taken {
+								switch op {
+								case irI32LtU:
+									op = irI32GeU
+								case irI32LeU:
+									op = irI32GtU
+								case irI32GtU:
+									op = irI32LeU
+								case irI32GeU:
+									op = irI32LtU
+								default:
+									okCmp = false
+								}
+							}
+							if okCmp {
+								if (op == irI32LtU && uint64(c) <= limit) || (op == irI32LeU && uint64(c)+1 <= limit) {
+									return true
+								}
+							}
+						}
+					}
+				}
+				cur = p
+			}
+			return false
+		}
 		foldedScale := false
 		for _, bid := range f.rpo {
 			b := &f.blocks[bid]
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
-				if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemFlagMask != 0 || nd.imm32 != 0 {
+				fl := nd.sub & irMemFlagMask
+				if nd.dead || (nd.op != irLoad && nd.op != irStore) || (fl != 0 && fl != irMemConstBaseFlag) || (fl == 0 && nd.imm32 != 0) {
 					continue
 				}
 				sub := nd.sub &^ irMemFlagMask
@@ -8210,7 +8273,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 				shNd := &f.nodes[nd.arg0]
 				if shNd.op == irI32Shl && shNd.arg1 != railIRNoVal && f.nodes[shNd.arg1].op == irConstI32 && (f.nodes[shNd.arg1].imm64&31) == shift {
 					idxV := shNd.arg0
-					if !f.nodes[idxV].op.isConst() && f.irKnownLZ32(idxV) >= int(shift) {
+					if !f.nodes[idxV].op.isConst() && (f.irKnownLZ32(idxV) >= int(shift) || domBoundedBelow(bid, idxV, uint64(1)<<(32-shift))) {
 						nd.arg0 = idxV
 						nd.sub |= irMemScaledIdxFlag
 						foldedScale = true
@@ -14415,15 +14478,15 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 				switch nd.op {
 				case irLoad:
-					// Direct arg0 irHostBase and arg2 irHostConstBase uses are rewritten by
-					// hasDemotedHostBase, but arg2 irHostBase (scaled/indexed loads) cannot
-					// drop its dynamic base into nd.imm32.
-					if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes && f.nodes[nd.arg2].op == irHostBase {
+					// Direct arg0 irHostBase and unscaled arg2 irHostConstBase uses are rewritten by
+					// hasDemotedHostBase, but arg2 irHostBase or scaled irMemScaledIdxFlag loads
+					// cannot drop their base into emitMemBase with nd.imm32 != 0.
+					if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes && (f.nodes[nd.arg2].op == irHostBase || nd.sub&irMemScaledIdxFlag != 0) {
 						markNoDemote(nd.arg2)
 					}
 				case irStore:
 					markNoDemote(nd.arg1)
-					if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes && f.nodes[nd.arg2].op == irHostBase {
+					if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes && (f.nodes[nd.arg2].op == irHostBase || nd.sub&irMemScaledIdxFlag != 0) {
 						markNoDemote(nd.arg2)
 					}
 				case irCall, irCallIndirect:

@@ -2547,16 +2547,77 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 			f.reduceLoopMulIVs(hdrID, preID, hdrRPO, endRPO, dominates)
 		}
 	}
-	// Fold guard-mode scaled SIB indexing: Load/Store(RBX + (idx << s) + disp32)
-	// -> [RBX + idx*scale + disp32] whenever KnownLZ32(idx) >= s (so idx<<s never
-	// overflows uint32 and equals uint64(uint32(idx)) << s).
+	// Fold guard-mode scaled SIB indexing: Load/Store(base + (idx << s) + disp32)
+	// -> [base + idx*scale + disp32] (for both RBX and irMemConstBaseFlag) whenever
+	// KnownLZ32(idx) >= s or a dominating unsigned bounds check proves idx < (1 << (32 - s)).
 	if guardMode {
+		domBoundedBelow := func(bid, idxV uint16, limit uint64) bool {
+			cur := bid
+			for hops := 0; hops < 3; hops++ {
+				cb := &f.blocks[cur]
+				if len(cb.preds) != 1 {
+					return false
+				}
+				p := cb.preds[0]
+				pb := &f.blocks[p]
+				if pb.term == irTermBranch && pb.termCond != railIRNoVal && (pb.succ0 == cur) != (pb.succ1 == cur) {
+					taken := pb.succ0 == cur
+					cn := &f.nodes[pb.termCond]
+					if !cn.dead && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+						var op irOp = cn.op
+						var c uint32
+						okCmp := false
+						if cn.arg0 == idxV && f.nodes[cn.arg1].op == irConstI32 {
+							c, okCmp = uint32(f.nodes[cn.arg1].imm64), true
+						} else if cn.arg1 == idxV && f.nodes[cn.arg0].op == irConstI32 {
+							c, okCmp = uint32(f.nodes[cn.arg0].imm64), true
+							switch op {
+							case irI32LtU:
+								op = irI32GtU
+							case irI32LeU:
+								op = irI32GeU
+							case irI32GtU:
+								op = irI32LtU
+							case irI32GeU:
+								op = irI32LeU
+							default:
+								okCmp = false
+							}
+						}
+						if okCmp {
+							if !taken {
+								switch op {
+								case irI32LtU:
+									op = irI32GeU
+								case irI32LeU:
+									op = irI32GtU
+								case irI32GtU:
+									op = irI32LeU
+								case irI32GeU:
+									op = irI32LtU
+								default:
+									okCmp = false
+								}
+							}
+							if okCmp {
+								if (op == irI32LtU && uint64(c) <= limit) || (op == irI32LeU && uint64(c)+1 <= limit) {
+									return true
+								}
+							}
+						}
+					}
+				}
+				cur = p
+			}
+			return false
+		}
 		foldedScale := false
 		for _, bid := range f.rpo {
 			b := &f.blocks[bid]
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
-				if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemFlagMask != 0 || nd.imm32 > 0x7FFF_FFFF {
+				fl := nd.sub & irMemFlagMask
+				if nd.dead || (nd.op != irLoad && nd.op != irStore) || (fl != 0 && fl != irMemConstBaseFlag) || (fl == 0 && nd.imm32 > 0x7FFF_FFFF) {
 					continue
 				}
 				shNd := &f.nodes[nd.arg0]
@@ -2564,7 +2625,7 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 					shift := f.nodes[shNd.arg1].imm64 & 31
 					if shift >= 1 && shift <= 3 {
 						idxV := shNd.arg0
-						if !f.nodes[idxV].op.isConst() && f.irKnownLZ32(idxV) >= int(shift) {
+						if !f.nodes[idxV].op.isConst() && (f.irKnownLZ32(idxV) >= int(shift) || domBoundedBelow(bid, idxV, uint64(1)<<(32-shift))) {
 							nd.arg0 = idxV
 							nd.sub |= uint8(shift) << irMemScaleShift
 							foldedScale = true
