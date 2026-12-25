@@ -5386,9 +5386,11 @@ func tryCompileRailIR(
 		immTable = immutableTables[0]
 	}
 	var calleeClobbers []irCalleeClobber
+	var globalInitOnlyWriter []int32
 	var reuseIR *irFunc
 	if sc != nil {
 		calleeClobbers = sc.calleeClobbers
+		globalInitOnlyWriter = sc.globalInitOnlyWriter
 		if sc.railIR == nil {
 			sc.railIR = acquireIRFunc()
 		}
@@ -5396,7 +5398,7 @@ func tryCompileRailIR(
 	}
 	allowInline := sc == nil || sc.policy.EnabledOption(optInline)
 	inHotCaller := hints != nil && hints.inlineCallSiteCount() > 0 && len(body) <= 8192
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, allowInline, inHotCaller, calleeClobbers, immTable, reuseIR)
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, allowInline, inHotCaller, calleeClobbers, globalInitOnlyWriter, immTable, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err
 	}

@@ -9237,9 +9237,11 @@ func tryCompileRailIR(
 	}
 
 	var calleeClobbers []calleeClobberSummary
+	var globalInitOnlyWriter []int32
 	var reuseIR *irFunc
 	if sc != nil {
 		calleeClobbers = sc.calleeClobbers
+		globalInitOnlyWriter = sc.globalInitOnlyWriter
 		if sc.railIR == nil {
 			sc.railIR = acquireIRFunc()
 		}
@@ -9247,7 +9249,7 @@ func tryCompileRailIR(
 	}
 	lazyCompile := sc != nil && sc.lazyCompile
 	inHotCaller := hints.flags.has(hintHasInlineLoopCall) || (hints.directCallRefs > 0 && len(body) <= 8192)
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), policy.EnabledOption(optRegABI), inHotCaller, calleeClobbers, immutableTable, gcTypeLayouts, v6GCMode, v6AllocMode, v6NoRefRegABI, lazyCompile, reuseIR)
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), policy.EnabledOption(optRegABI), inHotCaller, calleeClobbers, globalInitOnlyWriter, immutableTable, gcTypeLayouts, v6GCMode, v6AllocMode, v6NoRefRegABI, lazyCompile, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err
 	}

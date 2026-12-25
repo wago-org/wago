@@ -111,8 +111,9 @@ type irBuilder struct {
 	allowInline        bool
 	regABIEnabled      bool
 	inHotCaller        bool
-	calleeClobbers     []calleeClobberSummary
-	immutableTable     immutableTableHint
+	calleeClobbers       []calleeClobberSummary
+	globalInitOnlyWriter []int32
+	immutableTable       immutableTableHint
 	gcTypeLayouts      []codegen.GCTypeLayout
 	v6GCMode           bool
 	v6AllocMode        bool
@@ -748,6 +749,7 @@ func buildRailIR(
 	regABIEnabled bool,
 	inHotCaller bool,
 	calleeClobbers []calleeClobberSummary,
+	globalInitOnlyWriter []int32,
 	immutableTable immutableTableHint,
 	gcTypeLayouts []codegen.GCTypeLayout,
 	v6GCMode bool,
@@ -826,8 +828,9 @@ func buildRailIR(
 		allowInline:    allowInline,
 		regABIEnabled:  regABIEnabled,
 		inHotCaller:    inHotCaller,
-		calleeClobbers: calleeClobbers,
-		immutableTable: immutableTable,
+		calleeClobbers:       calleeClobbers,
+		globalInitOnlyWriter: globalInitOnlyWriter,
+		immutableTable:       immutableTable,
 		gcTypeLayouts:  gcTypeLayouts,
 		v6GCMode:       v6GCMode,
 		v6AllocMode:    v6AllocMode,
@@ -1595,7 +1598,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if mt != mtI32 && mt != mtI64 && mt != mtF32 && mt != mtF64 {
 				return errRailIRFallback
 			}
-			if !gt.Mutable {
+			if !gt.Mutable || (int(g) < len(b.globalInitOnlyWriter) && b.globalInitOnlyWriter[g] == -1) {
 				if cop, cbits, ok := b.immutableGlobalConst(g, mt); ok {
 					id, err := b.addConst(cop, mt, cbits)
 					if err != nil {
@@ -1966,7 +1969,7 @@ func (b *irBuilder) immutableGlobalConst(g uint32, mt machineType) (irOp, uint64
 		return 0, 0, false
 	}
 	gl := b.m.Globals[local]
-	if gl.Type.Mutable {
+	if gl.Type.Mutable && (int(g) >= len(b.globalInitOnlyWriter) || b.globalInitOnlyWriter[g] != -1) {
 		return 0, 0, false
 	}
 	if len(gl.Init.BodyBytes) != 0 {

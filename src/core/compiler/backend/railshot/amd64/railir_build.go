@@ -100,8 +100,9 @@ type irBuilder struct {
 	inlineTargets  inlineTargetTable
 	allowInline    bool
 	inHotCaller    bool
-	calleeClobbers []irCalleeClobber
-	immutableTable immutableTableHint
+	calleeClobbers       []irCalleeClobber
+	globalInitOnlyWriter []int32
+	immutableTable       immutableTableHint
 	importedFuncs  int
 	localTypes     []machineType
 	curBlk         uint16
@@ -527,6 +528,7 @@ func buildRailIR(
 	allowInline bool,
 	inHotCaller bool,
 	calleeClobbers []irCalleeClobber,
+	globalInitOnlyWriter []int32,
 	immutableTable immutableTableHint,
 	reuseIR *irFunc,
 ) (*irFunc, error) {
@@ -590,8 +592,9 @@ func buildRailIR(
 		inlineTargets:  inlineTargets,
 		allowInline:    allowInline,
 		inHotCaller:    inHotCaller,
-		calleeClobbers: calleeClobbers,
-		immutableTable: immutableTable,
+		calleeClobbers:       calleeClobbers,
+		globalInitOnlyWriter: globalInitOnlyWriter,
+		immutableTable:       immutableTable,
 		importedFuncs:  m.ImportedFuncCount(),
 		localTypes:     localTypes,
 		curDefs:        irArenaMake[uint16](irf.tmpArena, len(localTypes)),
@@ -1112,7 +1115,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if mt != mtI32 && mt != mtI64 && mt != mtF32 && mt != mtF64 {
 				return errRailIRFallback
 			}
-			if !gt.Mutable {
+			if !gt.Mutable || (int(g) < len(b.globalInitOnlyWriter) && b.globalInitOnlyWriter[g] == -1) {
 				if cop, cbits, ok := b.immutableGlobalConst(g, mt); ok {
 					id, err := b.addConst(cop, mt, cbits)
 					if err != nil {
@@ -1265,7 +1268,7 @@ func (b *irBuilder) immutableGlobalConst(g uint32, mt machineType) (irOp, uint64
 		return 0, 0, false
 	}
 	gl := b.m.Globals[local]
-	if gl.Type.Mutable {
+	if gl.Type.Mutable && (int(g) >= len(b.globalInitOnlyWriter) || b.globalInitOnlyWriter[g] != -1) {
 		return 0, 0, false
 	}
 	if len(gl.Init.BodyBytes) != 0 {
