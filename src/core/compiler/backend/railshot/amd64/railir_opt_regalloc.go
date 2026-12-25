@@ -9651,6 +9651,16 @@ func (f *irFunc) lowerLoopConstDivRem() bool {
 				if d >= 3 && (d&(d-1)) != 0 {
 					magic, shift, add := railcore.MagicU(uint64(d), 32)
 					use64Magic := add || shift >= 32
+					if use64Magic {
+						if lz := f.irKnownLZ32(nd.arg0); lz >= 1 {
+							maxX := uint64((uint32(1) << (32 - lz)) - 1)
+							m := ((uint64(1) << 32) + uint64(d) - 1) / uint64(d)
+							err := m*uint64(d) - (uint64(1) << 32)
+							if m <= 0xFFFFFFFF && (err == 0 || maxX < (uint64(1)<<32)/err) {
+								magic, shift, use64Magic = m, 0, false
+							}
+						}
+					}
 					if !use64Magic || len(f.nodes) < railIRMaxNodes-24 {
 						x := nd.arg0
 						isRem := nd.op == irI32RemU
