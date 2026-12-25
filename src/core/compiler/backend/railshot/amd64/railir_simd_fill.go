@@ -443,10 +443,6 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	targetID := idxPhiID
 	addrStep := absStep
 	if ptrPhiID != railIRNoVal {
-		// 2-Phi memset: forward pointer Phi + countdown counter Phi.
-		if nStores != 1 {
-			return plan, false
-		}
 		targetID = ptrPhiID
 		addrStep = ptrStep
 	} else if isCountDn {
@@ -546,7 +542,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	iterBytes := int64(nStores) * elemSz
 	addrTarget := idxPhiID
 	if ptrPhiID != railIRNoVal {
-		if ptrStep != iterBytes || (absStep != 1 && absStep != iterBytes) {
+		if ptrStep != iterBytes || (absStep != 1 && absStep != int64(nStores) && absStep != iterBytes) {
 			return plan, false
 		}
 		addrTarget = ptrPhiID
