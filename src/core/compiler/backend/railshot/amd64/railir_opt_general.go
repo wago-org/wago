@@ -2226,17 +2226,19 @@ func (f *irFunc) runLocalCSE() bool {
 func (f *irFunc) runDomGVN() bool {
 	nBlocks := len(f.blocks)
 	nNodes := len(f.nodes)
-	if len(f.rpo) < 2 || nBlocks > 4096 || nNodes < 4 {
+	if len(f.rpo) < 3 || nBlocks > 4096 || nNodes < 16 {
 		return false
 	}
-	rpoIdx := make([]int, nBlocks)
+	tmpMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(tmpMark)
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, nBlocks)
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
 	for i, bid := range f.rpo {
 		rpoIdx[bid] = i
 	}
-	idom := make([]int, nBlocks)
+	idom := irArenaMakeNoZero[int](f.tmpArena, nBlocks)
 	for i := range idom {
 		idom[i] = -1
 	}
@@ -2275,8 +2277,8 @@ func (f *irFunc) runDomGVN() bool {
 			break
 		}
 	}
-	domHead := make([]int32, nBlocks)
-	domNext := make([]int32, nBlocks)
+	domHead := irArenaMakeNoZero[int32](f.tmpArena, nBlocks)
+	domNext := irArenaMakeNoZero[int32](f.tmpArena, nBlocks)
 	for i := range domHead {
 		domHead[i] = -1
 		domNext[i] = -1
