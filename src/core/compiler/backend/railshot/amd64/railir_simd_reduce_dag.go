@@ -515,6 +515,10 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 				switch cmpOp {
 				case irI32LtU, irI32LtS, irI32Ne:
 					return cmpOp, condNd.arg1, true
+				case irI32LeS, irI32LeU:
+					if twoBlock && sp.step == 1 {
+						return cmpOp, condNd.arg1, true
+					}
 				}
 			} else if condNd.arg1 == ivCmp {
 				switch cmpOp {
@@ -522,6 +526,14 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 					return irI32LtU, condNd.arg0, true
 				case irI32GtS:
 					return irI32LtS, condNd.arg0, true
+				case irI32GeU:
+					if twoBlock && sp.step == 1 {
+						return irI32LeU, condNd.arg0, true
+					}
+				case irI32GeS:
+					if twoBlock && sp.step == 1 {
+						return irI32LeS, condNd.arg0, true
+					}
 				case irI32Ne:
 					return irI32Ne, condNd.arg0, true
 				}
@@ -597,6 +609,8 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 					if !twoBlock && !preIncCond {
 						minTrips++
 					}
+				case irI32LeS:
+					diff = int64(int32(limC)) - int64(int32(initC)) + 1
 				case irI32LtU:
 					if !twoBlock && !preIncCond {
 						firstNext := initC + uint32(step)
@@ -604,6 +618,8 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 					} else {
 						diff = int64(limC) - int64(initC)
 					}
+				case irI32LeU:
+					diff = int64(limC) - int64(initC) + 1
 				case irI32Ne:
 					diff = int64(limC - initC)
 					if !twoBlock && !preIncCond {
@@ -1157,10 +1173,17 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 					return plan, false
 				}
 				un := &f.nodes[updID]
-				if un.dead || un.block != bodyID {
+				if un.dead {
 					return plan, false
 				}
-				if un.op == irSelect && (un.arg0 == ap.id || un.arg1 == ap.id) && un.arg0 != un.arg1 {
+				// Sticky-zero reduction: select(0, acc, cond) or select(acc, 0, cond) -> rDagAccAnd with expr=0.
+				if un.op == irConstI32 && un.imm64 == 0 {
+					spec.op = rDagAccAnd
+					spec.exprRoot = updID
+					spec.condRoot = bn.arg2
+				} else if un.block != bodyID {
+					return plan, false
+				} else if un.op == irSelect && (un.arg0 == ap.id || un.arg1 == ap.id) && un.arg0 != un.arg1 {
 					exprV := un.arg0
 					accOnTrue := false
 					if un.arg0 == ap.id {
@@ -1176,7 +1199,7 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 					}
 				} else {
 					aop, ok := matchAssocOp(un.op)
-					if !ok || aop == rDagAccAnd {
+					if !ok {
 						return plan, false
 					}
 					if un.arg0 == ap.id {
@@ -1378,7 +1401,8 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 	plan.nAcc = nAcc
 	plan.nTrapGuards = nTrapGuards
 	plan.trapGuards = trapGuards
-	if isSIMDConstTripsTooSmall(f, idxPhi.id, backPred, unitStep, normCmp, limNode, twoBlock, 8) {
+	if (normCmp == irI32LtS || normCmp == irI32LtU || normCmp == irI32Ne) &&
+		isSIMDConstTripsTooSmall(f, idxPhi.id, backPred, unitStep, normCmp, limNode, twoBlock, 8) {
 		return plan, false
 	}
 	return plan, true
@@ -2438,6 +2462,21 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		a.AluRR(0x39, RAX, idxReg, false)
 		addBail(a.JccPlaceholder(condLE))
 		a.AluRR(0x29, RAX, idxReg, false)
+	} else if plan.cmpOp == irI32LeS {
+		a.TestSelf(idxReg, false)
+		addBail(a.JccPlaceholder(condL))
+		a.AluRR(0x39, RAX, idxReg, false)
+		addBail(a.JccPlaceholder(condL))
+		a.AluRI(0, RAX, 1, false)
+		a.TestSelf(RAX, false)
+		addBail(a.JccPlaceholder(condL))
+		a.AluRR(0x29, RAX, idxReg, false)
+	} else if plan.cmpOp == irI32LeU {
+		a.AluRR(0x39, RAX, idxReg, false)
+		addBail(a.JccPlaceholder(condB))
+		a.AluRI(0, RAX, 1, false)
+		addBail(a.JccPlaceholder(condE))
+		a.AluRR(0x29, RAX, idxReg, false)
 	} else if plan.cmpOp == irI32Ne {
 		a.AluRR(0x29, RAX, idxReg, false)
 		addBail(a.JccPlaceholder(condE))
@@ -3121,6 +3160,22 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 					a.YExtractI128(scratchYMM, scratch1YMM, 1)
 					a.YPmovsxdq(scratchYMM, scratchYMM)
 					a.YPaddq(accYMM[i], accYMM[i], scratchYMM)
+				}
+				continue
+			}
+			if sp.op == rDagAccAnd {
+				if nodes[exprIdx[i]].kind == rDagConst && nodes[exprIdx[i]].imm32 == 0 {
+					if sp.condTrue {
+						a.YPandn(accYMM[i], vrMask, accYMM[i])
+					} else {
+						a.YPand(accYMM[i], accYMM[i], vrMask)
+					}
+				} else if sp.condTrue {
+					a.YPandn(scratchYMM, vrExpr, vrMask)
+					a.YPandn(accYMM[i], scratchYMM, accYMM[i])
+				} else {
+					a.YPor(scratchYMM, vrExpr, vrMask)
+					a.YPand(accYMM[i], accYMM[i], scratchYMM)
 				}
 				continue
 			}

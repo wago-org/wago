@@ -264,12 +264,16 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 			if !condTrueLoops {
 				op = invertIntCmpOp(op)
 			}
-			// Swap operands: lim > nextV <=> nextV < lim.
+			// Swap operands: lim > nextV <=> nextV < lim; lim >= nextV <=> nextV <= lim.
 			switch op {
 			case irI32GtS:
 				op = irI32LtS
+			case irI32GeS:
+				op = irI32LeS
 			case irI32GtU:
 				op = irI32LtU
+			case irI32GeU:
+				op = irI32LeU
 			case irI32Ne:
 				op = irI32Ne
 			default:
@@ -277,7 +281,8 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 			}
 			lim = condNd.arg0
 		}
-		if (!implicitZero && lim == railIRNoVal) || (op != irI32LtS && op != irI32LtU && op != irI32Ne) {
+		isValidCmp := op == irI32LtS || op == irI32LtU || op == irI32Ne || (twoBlock && st == 1 && (op == irI32LeS || op == irI32LeU))
+		if (!implicitZero && lim == railIRNoVal) || !isValidCmp {
 			continue
 		}
 		// lim must be loop-invariant.
@@ -490,6 +495,14 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 					plan.nAcc++
 					continue
 				}
+				// Sticky-zero reduction: select(0, acc, cond) -> acc &= 0 when cond != 0.
+				if nn.arg0 != railIRNoVal && f.nodes[nn.arg0].op == irConstI32 && f.nodes[nn.arg0].imm64 == 0 && nn.arg2 != railIRNoVal {
+					plan.accs[plan.nAcc] = neonRedAccSpec{
+						phiID: ph.id, op: neonRedAnd, exprRoot: nn.arg0, exprRoot2: railIRNoVal, condRoot: nn.arg2, condTrue: true,
+					}
+					plan.nAcc++
+					continue
+				}
 				// Guarded min/max conjunction:
 				//   select(expr, phi, and(cmp(expr, phi), guard))
 				//   select(expr, phi, select(cmp(expr, phi), 0, guard))
@@ -565,6 +578,14 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 				if op, expr, expr2, ok := matchAccUpdate(ph.id, nn.arg1); ok {
 					plan.accs[plan.nAcc] = neonRedAccSpec{
 						phiID: ph.id, op: op, exprRoot: expr, exprRoot2: expr2, condRoot: nn.arg2, condTrue: false,
+					}
+					plan.nAcc++
+					continue
+				}
+				// Sticky-zero reduction: select(acc, 0, cond) -> acc &= 0 when cond == 0.
+				if nn.arg1 != railIRNoVal && f.nodes[nn.arg1].op == irConstI32 && f.nodes[nn.arg1].imm64 == 0 && nn.arg2 != railIRNoVal {
+					plan.accs[plan.nAcc] = neonRedAccSpec{
+						phiID: ph.id, op: neonRedAnd, exprRoot: nn.arg1, exprRoot2: railIRNoVal, condRoot: nn.arg2, condTrue: false,
 					}
 					plan.nAcc++
 					continue
@@ -1090,18 +1111,33 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		a.MovReg32(a64.X16, limReg)
 	}
 	// If cmpOp == LtS, require idx <s lim (if idx >=s lim, skip vector loop).
+	// If cmpOp == LeS, require 0 <= idx <=s lim < 0x7FFFFFFF, then add 1 to X16.
+	// If cmpOp == LeU, require idx <=u lim < 0xFFFFFFFF, then add 1 to X16.
 	// For Ne, require idx != lim (handles negative idx counting up to 0, e.g. -384..0).
 	// For LtU, require idx <u lim.
 	a.CmpReg32(idxReg, a64.X16)
 	var skipBranches []int
-	if plan.cmpOp == irI32LtS {
+	switch plan.cmpOp {
+	case irI32LtS:
 		skipBranches = append(skipBranches, a.Bcond(a64.CondGE))
 		// Require idx >= 0 so uint32(idx) matches signed progression without 32-bit wrap.
 		a.CmpImm32(idxReg, 0)
 		skipBranches = append(skipBranches, a.Bcond(a64.CondLT))
-	} else if plan.cmpOp == irI32Ne {
+	case irI32LeS:
+		skipBranches = append(skipBranches, a.Bcond(a64.CondGT))
+		a.CmpImm32(idxReg, 0)
+		skipBranches = append(skipBranches, a.Bcond(a64.CondLT))
+		a.AddImm32(a64.X16, a64.X16, 1)
+		a.CmpImm32(a64.X16, 0)
+		skipBranches = append(skipBranches, a.Bcond(a64.CondLT))
+	case irI32LeU:
+		skipBranches = append(skipBranches, a.Bcond(a64.CondHI))
+		a.AddImm32(a64.X16, a64.X16, 1)
+		a.CmpImm32(a64.X16, 0)
 		skipBranches = append(skipBranches, a.Bcond(a64.CondEQ))
-	} else {
+	case irI32Ne:
+		skipBranches = append(skipBranches, a.Bcond(a64.CondEQ))
+	default:
 		skipBranches = append(skipBranches, a.Bcond(a64.CondCS))
 	}
 	// Compute count = (lim - idx) / step.
@@ -1386,6 +1422,9 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		a.MovImm32(a64.X16, limConstVal)
 	} else {
 		a.MovReg32(a64.X16, limReg)
+	}
+	if plan.cmpOp == irI32LeS || plan.cmpOp == irI32LeU {
+		a.AddImm32(a64.X16, a64.X16, 1)
 	}
 	a.Sub32(cntGP, a64.X16, idxReg)
 	if plan.step == 4 {

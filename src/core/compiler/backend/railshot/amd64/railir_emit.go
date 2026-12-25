@@ -172,6 +172,7 @@ type irEmitter struct {
 	fpMoves0          []irParMove
 	useCount          []uint16
 	fused             []bool
+	flagsOnly         []bool
 	curEmitNode       uint16
 	zfVal             uint16 // SSA node whose value currently defines ZF in EFLAGS (or railIRNoVal)
 	zfWidth           bool   // false=32-bit, true=64-bit
@@ -1178,7 +1179,77 @@ func (e *irEmitter) computeUsesAndFusions() {
 				}
 			}
 		}
+		// Flag-only compare elision: if a non-fused integer compare in this block is used
+		// exclusively as the condition (arg2) of one or more integer irSelects (and/or
+		// b.termCond) in the same block, and all intervening emitted nodes preserve EFLAGS,
+		// skip materializing SetccReg (emitting only CMP and reusing EFLAGS across selects).
+		for idx, nid := range b.nodes {
+			nd := &e.ir.nodes[nid]
+			if nd.dead || e.fused[nid] || !nd.op.isCompare() || nd.op.isFloatCompare() || e.useCount[nid] == 0 {
+				continue
+			}
+			usesFound := 0
+			ok := true
+			for j := idx + 1; j < len(b.nodes); j++ {
+				mid := b.nodes[j]
+				mn := &e.ir.nodes[mid]
+				if mn.dead || mn.remat || mn.op == irParam || mn.op == irPhi || mn.op == irNop || e.fused[mid] {
+					continue
+				}
+				if mn.op == irSelect {
+					if mn.arg2 == nid && mn.arg0 != nid && mn.arg1 != nid && !mn.typ.isFloat() {
+						usesFound++
+						if usesFound == int(e.useCount[nid]) {
+							break
+						}
+						continue
+					}
+					ok = false
+					break
+				}
+				if mn.op.isCompare() || !e.nodePreservesFlags(mid) {
+					ok = false
+					break
+				}
+			}
+			if ok && usesFound < int(e.useCount[nid]) && b.term == irTermBranch && b.termCond == nid {
+				usesFound++
+			}
+			if ok && usesFound == int(e.useCount[nid]) {
+				if e.flagsOnly == nil {
+					e.flagsOnly = irArenaMake[bool](e.ir.tmpArena, n)
+				}
+				e.flagsOnly[nid] = true
+			}
+		}
 	}
+}
+
+func (e *irEmitter) nodePreservesFlags(nid uint16) bool {
+	mn := &e.ir.nodes[nid]
+	switch mn.op {
+	case irCopy, irSpillGap, irReloadGap:
+		return mn.arg0 != railIRNoVal && !e.ir.nodes[mn.arg0].op.isConst()
+	case irLoad:
+		return e.f.guardMode &&
+			mn.sub&irMemHostBaseFlag == 0 &&
+			mn.arg0 != railIRNoVal && !e.ir.nodes[mn.arg0].op.isConst() &&
+			(mn.sub&irMemConstBaseFlag == 0 || (mn.arg2 != railIRNoVal && !e.ir.nodes[mn.arg2].op.isConst())) &&
+			mn.imm32 <= 0x7FFF_FFFF
+	case irI32Add, irI64Add:
+		if mn.sub&irAluNeedOF != 0 {
+			return false
+		}
+		if (mn.arg0 != railIRNoVal && e.fused[mn.arg0]) || (mn.arg1 != railIRNoVal && e.fused[mn.arg1]) {
+			return false
+		}
+		w := mn.op == irI64Add
+		aNd := &e.ir.nodes[mn.arg0]
+		bNd := &e.ir.nodes[mn.arg1]
+		isImm := (!w && bNd.op == irConstI32) || (w && bNd.op == irConstI64 && int64(bNd.imm64) >= -0x8000_0000 && int64(bNd.imm64) <= 0x7FFF_FFFF)
+		return isImm && bNd.imm64 != 0 && !aNd.op.isConst() && mn.physReg != regNone && aNd.physReg != regNone && mn.physReg != aNd.physReg
+	}
+	return false
 }
 
 // tryEmitSpillRMW emits a single in-place `[RSP + slot] <op>= imm/reg`
@@ -1475,7 +1546,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 	if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 		return
 	}
-	if nd.op != irSelect {
+	if nd.op != irSelect && !e.nodePreservesFlags(nid) {
 		e.zfVal, e.zfSignValid = railIRNoVal, false
 		e.cmpFlagVal = railIRNoVal
 	}
@@ -2420,6 +2491,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 		irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
 		irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU:
 		cc := e.emitIntCompareToFlags(nid)
+		if e.flagsOnly != nil && e.flagsOnly[nid] {
+			return
+		}
 		d := e.destGP(nd, RAX)
 		a.SetccReg(cc, d)
 		e.commitGP(nd, d)
