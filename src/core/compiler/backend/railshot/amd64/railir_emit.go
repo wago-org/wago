@@ -5433,6 +5433,9 @@ func tryCompileRailIR(
 			idomValid = false
 			ir.runDCE()
 		}
+		if ir.hoistPureLoopBoundsChecks(idomValid) {
+			idomValid = false
+		}
 		memBelow4GiB := false
 		if guardMode {
 			if mt, ok := m.MemoryType(0); ok && mt.MaxByteLimitBelow4GiB() {
