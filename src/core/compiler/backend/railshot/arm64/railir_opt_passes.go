@@ -2354,6 +2354,177 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 		}
 		existPatches := f.collectLoopExistPhiPatches(lp)
 
+		// Detect associative integer reduction Phis (acc_next = op(acc_phi, term))
+		// eligible for 2-accumulator ILP splitting across 2x/4x unrolled lanes.
+		type splitAccInfo struct {
+			phiIdx       int
+			phiID        uint16
+			backVal      uint16
+			op           irOp
+			typ          machineType
+			phiB         uint16
+			curA         uint16
+			curB         uint16
+			exitPhiIdx   int // index into newExitPhis, or -1
+			existPhiNID  uint16
+			exitInputsA  []irPhiInput
+			exitInputsB  []irPhiInput
+		}
+		var splitAccs []splitAccInfo
+		splitByPhi := make(map[uint16]int)
+		var preHdrID uint16 = railIRNoBlock
+		preHdrCnt := 0
+		for _, p := range f.blocks[hdrID].preds {
+			if p != lp.latchID {
+				preHdrID = p
+				preHdrCnt++
+			}
+		}
+		useMergeBlk := len(f.blocks[lp.e1ID].preds) > 1 || len(existPatches) > 0
+		canSplitAcc := effFactor >= 2 && lp.b1ID == railIRNoBlock && preHdrCnt == 1 && preHdrID != railIRNoBlock && len(phis) <= 3 &&
+			(!useMergeBlk || len(newExitPhis) == 0)
+		if canSplitAcc {
+			// Count in-loop uses of each node in hdrID.
+			useCnt := make(map[uint16]int, len(origHNodes)+len(phis))
+			bumpUse := func(v uint16) {
+				if v != railIRNoVal {
+					useCnt[v]++
+				}
+			}
+			if f.blocks[hdrID].termCond != railIRNoVal {
+				bumpUse(f.blocks[hdrID].termCond)
+			}
+			for _, nid := range origHNodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op.isConst() {
+					continue
+				}
+				switch nd.op {
+				case irSelect:
+					bumpUse(nd.arg0)
+					bumpUse(nd.arg1)
+					bumpUse(nd.arg2)
+				case irLoad:
+					bumpUse(nd.arg0)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						bumpUse(nd.arg2)
+					}
+				case irStore:
+					bumpUse(nd.arg0)
+					bumpUse(nd.arg1)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						bumpUse(nd.arg2)
+					}
+				default:
+					bumpUse(nd.arg0)
+					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet {
+						bumpUse(nd.arg1)
+					}
+				}
+			}
+			for pi, up := range phis {
+				if len(splitAccs) >= 2 {
+					break
+				}
+				if up.backVal == railIRNoVal || int(up.backVal) >= len(f.nodes) {
+					continue
+				}
+				bn := &f.nodes[up.backVal]
+				if bn.dead || bn.block != hdrID {
+					continue
+				}
+				switch bn.op {
+				case irI32Add, irI64Add, irI32Xor, irI64Xor, irI32Or, irI64Or, irI32And, irI64And:
+				default:
+					continue
+				}
+				if !((bn.arg0 == up.phiID && bn.arg1 != up.phiID) || (bn.arg1 == up.phiID && bn.arg0 != up.phiID)) {
+					continue
+				}
+				if useCnt[up.phiID] != 1 || useCnt[up.backVal] != 0 {
+					continue
+				}
+				if _, escPhi := directUseBlks[up.phiID]; escPhi {
+					continue
+				}
+				exitIdx := -1
+				for ni := range newExitPhis {
+					if newExitPhis[ni].origVal == up.backVal {
+						exitIdx = ni
+						break
+					}
+				}
+				var existPhiNID uint16 = railIRNoVal
+				if useMergeBlk {
+					// Require up.backVal to appear in at most one existPatch (targeting lp.e1ID)
+					// and not be shadowed by any other existPatch on a different value if we redirect edges.
+					for ei := range existPatches {
+						if existPatches[ei].origVal == up.backVal {
+							if existPhiNID != railIRNoVal || !existPatches[ei].isE1 {
+								existPhiNID = railIRNoVal
+								break
+							}
+							existPhiNID = existPatches[ei].phiNID
+						}
+					}
+					if existPhiNID == railIRNoVal || len(existPatches) != 1 {
+						continue
+					}
+				}
+				// Create identity constant in preheader and second accumulator Phi in hdrID.
+				var idOp irOp = irConstI32
+				var idVal uint64 = 0
+				if bn.typ == mtI64 {
+					idOp = irConstI64
+				}
+				if bn.op == irI32And {
+					idVal = 0xFFFFFFFF
+				} else if bn.op == irI64And {
+					idVal = ^uint64(0)
+				}
+				idNID := uint16(len(f.nodes))
+				f.nodes = append(f.nodes, irNode{
+					op: idOp, typ: bn.typ, imm64: idVal,
+					arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+					block: preHdrID, physReg: regNone, homeSlot: railIRNoSlot,
+				})
+				f.blocks[preHdrID].nodes = append(f.blocks[preHdrID].nodes, idNID)
+
+				phiBIdx := uint16(len(f.phis))
+				phiBNID := uint16(len(f.nodes))
+				inStart := uint32(len(f.phiInputs))
+				f.phiInputs = append(f.phiInputs,
+					irPhiInput{pred: preHdrID, val: idNID},
+					irPhiInput{pred: lp.latchID, val: phiBNID},
+				)
+				f.phis = append(f.phis, irPhiDesc{
+					valID: phiBNID, block: hdrID, inStart: inStart, inCount: 2,
+				})
+				f.nodes = append(f.nodes, irNode{
+					op: irPhi, typ: bn.typ, arg0: phiBIdx, arg1: railIRNoVal, arg2: railIRNoVal,
+					block: hdrID, physReg: regNone, homeSlot: railIRNoSlot,
+				})
+				f.blocks[hdrID].phis = append(f.blocks[hdrID].phis, phiBNID)
+
+				saIdx := len(splitAccs)
+				splitByPhi[up.phiID] = saIdx
+				splitAccs = append(splitAccs, splitAccInfo{
+					phiIdx:      pi,
+					phiID:       up.phiID,
+					backVal:     up.backVal,
+					op:          bn.op,
+					typ:         bn.typ,
+					phiB:        phiBNID,
+					curA:        up.backVal,
+					curB:        phiBNID,
+					exitPhiIdx:  exitIdx,
+					existPhiNID: existPhiNID,
+					exitInputsA: []irPhiInput{{pred: hdrID, val: up.backVal}},
+					exitInputsB: []irPhiInput{{pred: hdrID, val: phiBNID}},
+				})
+			}
+		}
+
 		origN := len(f.nodes)
 		uMapMark := f.tmpArena.Mark()
 		curValArr := irArenaMakeNoZero[uint16](f.tmpArena, origN)
@@ -2407,7 +2578,15 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 			for _, up := range phis {
 				if int(up.phiID) < origN {
 					cloneEpoch[up.phiID] = curCloneEp
-					cloneValArr[up.phiID] = curOf(up.backVal)
+					if saIdx, okSA := splitByPhi[up.phiID]; okSA {
+						if k%2 == 1 {
+							cloneValArr[up.phiID] = splitAccs[saIdx].curB
+						} else {
+							cloneValArr[up.phiID] = splitAccs[saIdx].curA
+						}
+					} else {
+						cloneValArr[up.phiID] = curOf(up.backVal)
+					}
 				}
 			}
 			mapV := func(v uint16) uint16 {
@@ -2481,6 +2660,18 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 				pl.succ1 = hkID
 			}
 
+			for si := range splitAccs {
+				sa := &splitAccs[si]
+				nv := mapV(sa.backVal)
+				if k%2 == 1 {
+					sa.curB = nv
+				} else {
+					sa.curA = nv
+				}
+				sa.exitInputsA = append(sa.exitInputsA, irPhiInput{pred: latchK, val: sa.curA})
+				sa.exitInputsB = append(sa.exitInputsB, irPhiInput{pred: latchK, val: sa.curB})
+			}
+
 			for pi := range existPatches {
 				ep := &existPatches[pi]
 				clonedPred := hkID
@@ -2495,7 +2686,14 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 				if np.origPred == lp.latchID {
 					clonedPred = latchK
 				}
-				np.inputs = append(np.inputs, irPhiInput{pred: clonedPred, val: mapV(np.origVal)})
+				ev := mapV(np.origVal)
+				for si := range splitAccs {
+					if splitAccs[si].exitPhiIdx == pi {
+						ev = splitAccs[si].curA
+						break
+					}
+				}
+				np.inputs = append(np.inputs, irPhiInput{pred: clonedPred, val: ev})
 			}
 
 			for _, v := range inLoopDefList {
@@ -2507,7 +2705,162 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 			prevLatch = latchK
 		}
 
+		prevExitPhiCount := len(f.blocks[lp.e1ID].phis)
+		if useMergeBlk && len(splitAccs) > 0 {
+			// Clear existPatches for splitAccs; we will route all loop exits through a dedicated mergeBlk.
+			existPatches = nil
+		}
 		f.finalizeUnrolledLoop(lp, prevLatch, phis, curOf, existPatches, false, newExitPhis, clonedBlks)
+		if len(splitAccs) > 0 {
+			for si := range splitAccs {
+				sa := &splitAccs[si]
+				// Wire backedge of phiA -> curA and phiB -> curB.
+				pA := &f.phis[f.nodes[sa.phiID].arg0]
+				for k := uint16(0); k < pA.inCount; k++ {
+					if f.phiInputs[pA.inStart+uint32(k)].pred == prevLatch {
+						f.phiInputs[pA.inStart+uint32(k)].val = sa.curA
+					}
+				}
+				pB := &f.phis[f.nodes[sa.phiB].arg0]
+				for k := uint16(0); k < pB.inCount; k++ {
+					if f.phiInputs[pB.inStart+uint32(k)].pred == lp.latchID {
+						f.phiInputs[pB.inStart+uint32(k)].pred = prevLatch
+						f.phiInputs[pB.inStart+uint32(k)].val = sa.curB
+					}
+				}
+				if useMergeBlk && sa.existPhiNID != railIRNoVal {
+					// Create mergeBlk: all loop exits (hdrID + cloned latches) -> mergeBlk -> lp.e1ID.
+					mergeBlkID := uint16(len(f.blocks))
+					mPreds := irArenaCap[uint16](f.arena, len(sa.exitInputsA))
+					for _, inp := range sa.exitInputsA {
+						mPreds = append(mPreds, inp.pred)
+						pb := &f.blocks[inp.pred]
+						if pb.succ0 == lp.e1ID {
+							pb.succ0 = mergeBlkID
+						}
+						if pb.succ1 == lp.e1ID {
+							pb.succ1 = mergeBlkID
+						}
+					}
+					// Update lp.e1ID.preds: remove hdrID + cloned latches, add mergeBlkID.
+					eb := &f.blocks[lp.e1ID]
+					newEPreds := irArenaCap[uint16](f.arena, len(eb.preds))
+					for _, p := range eb.preds {
+						if p == hdrID || clonedBlks[p] {
+							continue
+						}
+						newEPreds = append(newEPreds, p)
+					}
+					newEPreds = append(newEPreds, mergeBlkID)
+					eb.preds = newEPreds
+
+					f.blocks = append(f.blocks, irBlock{
+						id: mergeBlkID, loopDepth: f.blocks[lp.e1ID].loopDepth,
+						loopEndBlk: railIRNoBlock, term: irTermJump,
+						succ0: lp.e1ID, succ1: railIRNoBlock, termCond: railIRNoVal,
+						preds: mPreds,
+					})
+					// Emit exitPhiA, exitPhiB, and mergeID = op(exitPhiA, exitPhiB) in mergeBlk.
+					inStartA := uint32(len(f.phiInputs))
+					f.phiInputs = append(f.phiInputs, sa.exitInputsA...)
+					paIdx := uint16(len(f.phis))
+					exitPhiA := uint16(len(f.nodes))
+					f.phis = append(f.phis, irPhiDesc{
+						valID: exitPhiA, block: mergeBlkID, inStart: inStartA, inCount: uint16(len(sa.exitInputsA)),
+					})
+					f.nodes = append(f.nodes, irNode{
+						op: irPhi, typ: sa.typ, arg0: paIdx, arg1: railIRNoVal, arg2: railIRNoVal,
+						block: mergeBlkID, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					inStartB := uint32(len(f.phiInputs))
+					f.phiInputs = append(f.phiInputs, sa.exitInputsB...)
+					pbIdx := uint16(len(f.phis))
+					exitPhiB := uint16(len(f.nodes))
+					f.phis = append(f.phis, irPhiDesc{
+						valID: exitPhiB, block: mergeBlkID, inStart: inStartB, inCount: uint16(len(sa.exitInputsB)),
+					})
+					f.nodes = append(f.nodes, irNode{
+						op: irPhi, typ: sa.typ, arg0: pbIdx, arg1: railIRNoVal, arg2: railIRNoVal,
+						block: mergeBlkID, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					f.blocks[mergeBlkID].phis = append(f.blocks[mergeBlkID].phis, exitPhiA, exitPhiB)
+
+					mergeID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: sa.op, typ: sa.typ, arg0: exitPhiA, arg1: exitPhiB, arg2: railIRNoVal,
+						block: mergeBlkID, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					f.blocks[mergeBlkID].nodes = append(f.blocks[mergeBlkID].nodes, mergeID)
+
+					// Patch existPhiNID in lp.e1ID: replace (pred: hdrID, val: up.backVal) with (pred: mergeBlkID, val: mergeID).
+					ep := &f.phis[f.nodes[sa.existPhiNID].arg0]
+					for k := uint16(0); k < ep.inCount; k++ {
+						if f.phiInputs[ep.inStart+uint32(k)].pred == hdrID {
+							f.phiInputs[ep.inStart+uint32(k)].pred = mergeBlkID
+							f.phiInputs[ep.inStart+uint32(k)].val = mergeID
+						}
+					}
+					continue
+				}
+				if sa.exitPhiIdx >= 0 {
+					// Find exitPhiA created by finalizeUnrolledLoop in lp.e1ID.
+					exitPhiA := f.blocks[lp.e1ID].phis[prevExitPhiCount+sa.exitPhiIdx]
+					inStart := uint32(len(f.phiInputs))
+					f.phiInputs = append(f.phiInputs, sa.exitInputsB...)
+					pbIdx := uint16(len(f.phis))
+					exitPhiB := uint16(len(f.nodes))
+					f.phis = append(f.phis, irPhiDesc{
+						valID: exitPhiB, block: lp.e1ID, inStart: inStart, inCount: uint16(len(sa.exitInputsB)),
+					})
+					f.nodes = append(f.nodes, irNode{
+						op: irPhi, typ: sa.typ, arg0: pbIdx, arg1: railIRNoVal, arg2: railIRNoVal,
+						block: lp.e1ID, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					f.blocks[lp.e1ID].phis = append(f.blocks[lp.e1ID].phis, exitPhiB)
+
+					mergeID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: sa.op, typ: sa.typ, arg0: exitPhiA, arg1: exitPhiB, arg2: railIRNoVal,
+						block: lp.e1ID, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					eb := &f.blocks[lp.e1ID]
+					eb.nodes = append(eb.nodes, 0)
+					copy(eb.nodes[1:], eb.nodes[:len(eb.nodes)-1])
+					eb.nodes[0] = mergeID
+
+					// Rewrite all uses of exitPhiA (except mergeID itself) to mergeID.
+					remapMerge := func(v uint16) uint16 {
+						if v == exitPhiA {
+							return mergeID
+						}
+						return v
+					}
+					for bi := range f.blocks {
+						b := &f.blocks[bi]
+						if b.termCond == exitPhiA {
+							b.termCond = mergeID
+						}
+						for _, pnid := range b.phis {
+							if f.nodes[pnid].dead {
+								continue
+							}
+							pd := &f.phis[f.nodes[pnid].arg0]
+							for k := uint16(0); k < pd.inCount; k++ {
+								if f.phiInputs[pd.inStart+uint32(k)].val == exitPhiA {
+									f.phiInputs[pd.inStart+uint32(k)].val = mergeID
+								}
+							}
+						}
+						for _, nid := range b.nodes {
+							if nid == mergeID || f.nodes[nid].dead {
+								continue
+							}
+							f.remapNodeArgs(&f.nodes[nid], remapMerge)
+						}
+					}
+				}
+			}
+		}
 		f.tmpArena.Rewind(uMapMark)
 		f.computeRPO()
 		rpoIdx, _ = f.buildRPOIndex()
