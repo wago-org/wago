@@ -1754,6 +1754,125 @@ func (f *irFunc) runLICM(guardMode bool, idomValid bool, calleeClobbers []irCall
 				cur = next
 			}
 		}
+		// Hoist and deduplicate loop-invariant irGlobalGet appearing across inner
+		// blocks of the natural loop (before inner pure-op hoisting so dependent
+		// wrap/add base-address computations hoist in the same pass).
+		{
+			livePhis := 0
+			for _, pnid := range hdr.phis {
+				if !f.nodes[pnid].dead {
+					livePhis++
+				}
+			}
+			maxHoist := 5
+			if loopHasCall {
+				maxHoist = 2
+			}
+			if livePhis <= 8 {
+				type gKey struct {
+					idx uint32
+					typ machineType
+				}
+				var gCounts map[gKey]int
+				for bidInt, member := range inLoop {
+					if !member {
+						continue
+					}
+					bid := uint16(bidInt)
+					if bid == hdrID || alwaysTraps[bid] {
+						continue
+					}
+					for _, nid := range f.blocks[bid].nodes {
+						nd := &f.nodes[nid]
+						if nd.dead || nd.op != irGlobalGet {
+							continue
+						}
+						inv := nd.sub == 1
+						if !inv && !loopHasUnknownGlobalCall {
+							if nd.imm32 < 64 {
+								inv = ((loopWrittenGlobals | loopCallWrittenGlobals) & (1 << nd.imm32)) == 0
+							} else {
+								inv = !loopWritesHighGlobal && !loopCallWritesHighGlobal
+							}
+						}
+						if inv {
+							if gCounts == nil {
+								gCounts = make(map[gKey]int, 8)
+							}
+							gCounts[gKey{idx: nd.imm32, typ: nd.typ}]++
+						}
+					}
+				}
+				if len(gCounts) > 0 {
+					var hoistedG map[gKey]uint16
+					var remapG map[uint16]uint16
+					for _, bid := range f.rpo {
+						if !inLoop[bid] || bid == hdrID || alwaysTraps[bid] {
+							continue
+						}
+						b := &f.blocks[bid]
+						bk := b.nodes[:0]
+						for _, nid := range b.nodes {
+							nd := &f.nodes[nid]
+							if !nd.dead && nd.op == irGlobalGet {
+								k := gKey{idx: nd.imm32, typ: nd.typ}
+								if gCounts[k] >= 1 {
+									if cid, ok := hoistedG[k]; ok {
+										nd.dead = true
+										if remapG == nil {
+											remapG = make(map[uint16]uint16, 8)
+										}
+										remapG[nid] = cid
+										continue
+									}
+									if len(hoistedG) < maxHoist {
+										if hoistedG == nil {
+											hoistedG = make(map[gKey]uint16, 8)
+										}
+										hoistedG[k] = nid
+										nd.block = preID
+										appendToPreheader(nid)
+										continue
+									}
+								}
+							}
+							bk = append(bk, nid)
+						}
+						b.nodes = bk
+					}
+					if len(remapG) > 0 {
+						subG := func(v uint16) uint16 {
+							if nv, ok := remapG[v]; ok {
+								return nv
+							}
+							return v
+						}
+						for _, bid := range f.rpo {
+							b := &f.blocks[bid]
+							if b.termCond != railIRNoVal {
+								b.termCond = subG(b.termCond)
+							}
+							for _, nid := range b.nodes {
+								nd := &f.nodes[nid]
+								if !nd.dead && !nd.op.isConst() && nd.op != irPhi {
+									f.remapNodeArgs(nd, subG)
+								}
+							}
+						}
+						for pi := range f.phis {
+							p := &f.phis[pi]
+							if f.nodes[p.valID].dead {
+								continue
+							}
+							for k := uint16(0); k < p.inCount; k++ {
+								inp := &f.phiInputs[p.inStart+uint32(k)]
+								inp.val = subG(inp.val)
+							}
+						}
+					}
+				}
+			}
+		}
 		// Also hoist non-remat constants and loop-invariant pure / non-trapping
 		// const div/rem ops from all inner blocks in the natural loop to preID.
 		for ri := hdrRPO + 1; ri <= endRPO; ri++ {
