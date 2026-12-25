@@ -1297,17 +1297,90 @@ func (f *irFunc) foldDominatedBranches() bool {
 				}
 			}
 		}
+		if nFacts > 0 {
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				if nd.op.isCompare() && !nd.op.isFloatCompare() {
+					q := extractCmp(nid, true)
+					if q.op != irNop {
+						res := 0
+						for i := nFacts - 1; i >= 0; i-- {
+							if r := evalAgainst(facts[i], q); r != 0 {
+								res = r
+								break
+							}
+						}
+						if res != 0 {
+							v := uint64(0)
+							if res > 0 {
+								v = 1
+							}
+							nd.op = irConstI32
+							nd.typ = mtI32
+							nd.imm64 = v
+							nd.arg0, nd.arg1, nd.arg2 = railIRNoVal, railIRNoVal, railIRNoVal
+							nd.remat = true
+							folded = true
+						}
+					}
+				} else if nd.op == irI32And && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+					a0, a1 := resolveVal(nd.arg0), resolveVal(nd.arg1)
+					if (f.nodes[a0].op == irConstI32 && uint32(f.nodes[a0].imm64) == 0) ||
+						(f.nodes[a1].op == irConstI32 && uint32(f.nodes[a1].imm64) == 0) {
+						nd.op = irConstI32
+						nd.typ = mtI32
+						nd.imm64 = 0
+						nd.arg0, nd.arg1, nd.arg2 = railIRNoVal, railIRNoVal, railIRNoVal
+						nd.remat = true
+						folded = true
+					}
+				} else if nd.op == irSelect && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+					a0, a1 := resolveVal(nd.arg0), resolveVal(nd.arg1)
+					if a0 == a1 || (f.nodes[a0].op == irConstI32 && f.nodes[a1].op == irConstI32 && uint32(f.nodes[a0].imm64) == uint32(f.nodes[a1].imm64)) {
+						nd.op = irCopy
+						nd.arg0 = a0
+						nd.arg1, nd.arg2 = railIRNoVal, railIRNoVal
+						folded = true
+					} else if nd.arg2 != railIRNoVal {
+						c := resolveVal(nd.arg2)
+						if c != railIRNoVal && f.nodes[c].op == irConstI32 {
+							pick := nd.arg1
+							if uint32(f.nodes[c].imm64) != 0 {
+								pick = nd.arg0
+							}
+							nd.op = irCopy
+							nd.arg0 = pick
+							nd.arg1, nd.arg2 = railIRNoVal, railIRNoVal
+							folded = true
+						}
+					}
+				}
+			}
+		}
 		if b.term == irTermBranch && b.termCond != railIRNoVal && b.succ0 != b.succ1 {
-			q := extractCmp(b.termCond, true)
 			res := 0
-			qa := resolveVal(q.a)
-			if int(qa) < len(nonNegI32) && nonNegI32[qa] &&
-				(q.op == irI32LtS || q.op == irI32GeS) &&
-				q.b != railIRNoVal && f.nodes[q.b].op == irConstI32 && int32(f.nodes[q.b].imm64) == 0 {
-				if q.op == irI32GeS {
+			if tc := resolveVal(b.termCond); tc != railIRNoVal && f.nodes[tc].op == irConstI32 {
+				if uint32(f.nodes[tc].imm64) != 0 {
 					res = 1
 				} else {
 					res = -1
+				}
+			}
+			var q cmpFact
+			if res == 0 {
+				q = extractCmp(b.termCond, true)
+				qa := resolveVal(q.a)
+				if int(qa) < len(nonNegI32) && nonNegI32[qa] &&
+					(q.op == irI32LtS || q.op == irI32GeS) &&
+					q.b != railIRNoVal && f.nodes[q.b].op == irConstI32 && int32(f.nodes[q.b].imm64) == 0 {
+					if q.op == irI32GeS {
+						res = 1
+					} else {
+						res = -1
+					}
 				}
 			}
 			if res == 0 && nFacts > 0 {
