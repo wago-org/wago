@@ -5442,6 +5442,7 @@ func tryCompileRailIR(
 		}
 		if ir.hoistPureLoopBoundsChecks(idomValid) {
 			idomValid = false
+			ir.mergeSinglePredBlocks()
 		}
 		memBelow4GiB := false
 		var memMinBytes uint64
@@ -5466,6 +5467,7 @@ func tryCompileRailIR(
 		if hoistedConstLoad {
 			if ir.hoistPureLoopBoundsChecks(false) {
 				idomValid = false
+				ir.mergeSinglePredBlocks()
 			}
 		}
 		if promotedDiamond {
