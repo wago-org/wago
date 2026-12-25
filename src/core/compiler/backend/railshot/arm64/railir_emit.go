@@ -186,6 +186,7 @@ type irEmitter struct {
 	skipped            []bool
 	branchPatches      []irBranchPatch
 	coldStubs          []irColdEdgeStub
+	slpSlowStubs       []irSLPSlowStub
 	truncStubs         []irTruncStub
 	refBarrierStubs    []irRefBarrierStub
 	structAllocStubs   []irStructAllocStub
@@ -9551,6 +9552,44 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 		}
 		retBr := a.Branch()
 		if !a.PatchBranch26(retBr, ts.resumeOff) {
+			return 0, errRailIRFallback
+		}
+	}
+
+	// 6b1. Out-of-line scalar fallback stubs for straight-line f32 SLP fast paths.
+	for i := range e.slpSlowStubs {
+		st := &e.slpSlowStubs[i]
+		slowOff := a.Len()
+		for j := 0; j < st.nSlow; j++ {
+			if !a.PatchBranch19(st.slowPatches[j], slowOff) {
+				return 0, errRailIRFallback
+			}
+		}
+		e.skipSpillStoreGP = false
+		e.skipSpillStoreFP = false
+		e.clobberGP(X1)
+		e.clobberGP(X17)
+		e.clobberX16()
+		e.clobberScratchFP()
+		e.clobberFlags()
+		sb := &ir.blocks[st.blockID]
+		for ni := st.startNi; ni <= st.endNi; ni++ {
+			nid := sb.nodes[ni]
+			nd := &ir.nodes[nid]
+			if nd.dead || nd.remat || e.fused[nid] || e.isSkipped(nid) || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
+				continue
+			}
+			e.curEmitNode = nid
+			e.emitNode(nid)
+		}
+		e.curEmitNode = railIRNoVal
+		e.clobberGP(X1)
+		e.clobberGP(X17)
+		e.clobberX16()
+		e.clobberScratchFP()
+		e.clobberFlags()
+		retBr := a.Branch()
+		if !a.PatchBranch26(retBr, st.resumeOff) {
 			return 0, errRailIRFallback
 		}
 	}

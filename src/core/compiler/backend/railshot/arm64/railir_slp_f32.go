@@ -13,6 +13,15 @@ import (
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
 
+type irSLPSlowStub struct {
+	blockID     uint16
+	startNi     int
+	endNi       int
+	resumeOff   int
+	slowPatches [3]int
+	nSlow       int
+}
+
 // tryEmitStraightLineF32AXPY4 recognizes 4 consecutive straight-line f32 AXPY
 // lanes in guardMode:
 //
@@ -492,30 +501,14 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 		a.StrQ(X17, 0, 1)
 	}
 
-	donePatch := a.Branch()
-	slowOff := a.Len()
-	for i := 0; i < nSlow; i++ {
-		a.PatchBranch19(slowPatches[i], slowOff)
-	}
-	e.clobberGP(X1)
-	e.clobberGP(X17)
-	e.clobberX16()
-	e.clobberScratchFP()
-	e.clobberFlags()
-	for ni := startNi; ni <= lastStNi; ni++ {
-		nid := b.nodes[ni]
-		nd := &ir.nodes[nid]
-		if nd.dead || nd.remat || e.fused[nid] || e.isSkipped(nid) || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
-			continue
-		}
-		e.emitNode(nid)
-	}
-	e.clobberGP(X1)
-	e.clobberGP(X17)
-	e.clobberX16()
-	e.clobberScratchFP()
-	e.clobberFlags()
-	a.PatchBranch26(donePatch, a.Len())
+	e.slpSlowStubs = append(e.slpSlowStubs, irSLPSlowStub{
+		blockID:     b.id,
+		startNi:     startNi,
+		endNi:       lastStNi,
+		resumeOff:   a.Len(),
+		slowPatches: slowPatches,
+		nSlow:       nSlow,
+	})
 	return lastStNi, true
 }
 
@@ -853,30 +846,16 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 	}
 
 	if nSlow > 0 {
-		donePatch := a.Branch()
-		slowOff := a.Len()
-		for i := 0; i < nSlow; i++ {
-			a.PatchBranch19(slowPatches[i], slowOff)
-		}
-		e.clobberGP(X1)
-		e.clobberGP(X17)
-		e.clobberX16()
-		e.clobberScratchFP()
-		e.clobberFlags()
-		for ni := startNi; ni <= lastNi; ni++ {
-			nid := b.nodes[ni]
-			nd := &ir.nodes[nid]
-			if nd.dead || nd.remat || e.fused[nid] || e.isSkipped(nid) || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
-				continue
-			}
-			e.emitNode(nid)
-		}
-		e.clobberGP(X1)
-		e.clobberGP(X17)
-		e.clobberX16()
-		e.clobberScratchFP()
-		e.clobberFlags()
-		a.PatchBranch26(donePatch, a.Len())
+		var sp [3]int
+		copy(sp[:], slowPatches[:nSlow])
+		e.slpSlowStubs = append(e.slpSlowStubs, irSLPSlowStub{
+			blockID:     b.id,
+			startNi:     startNi,
+			endNi:       lastNi,
+			resumeOff:   a.Len(),
+			slowPatches: sp,
+			nSlow:       nSlow,
+		})
 	}
 	return lastNi, true
 }

@@ -170,6 +170,7 @@ type irEmitter struct {
 	outTables         []irOutTable
 	constLUTPatches   []irConstLUTPatch
 	coldStubs         []irColdEdgeStub
+	slpSlowStubs      []irSLPSlowStub
 	gpMoves0          []irParMove
 	fpMoves0          []irParMove
 	useCount          []uint16
@@ -6254,6 +6255,41 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		st.off = a.Len()
 		e.emitEdgeMoves(st.pred, st.succ)
 		st.branch = a.JmpPlaceholder()
+	}
+
+	// 7c. Out-of-line scalar fallback stubs for straight-line f32 SLP fast paths.
+	for i := range e.slpSlowStubs {
+		st := &e.slpSlowStubs[i]
+		slowOff := a.Len()
+		for j := 0; j < st.nSlow; j++ {
+			a.PatchRel32(st.slowPatches[j], slowOff)
+		}
+		e.skipSpillStore = false
+		e.raxVal = railIRNoVal
+		e.rdxVal = railIRNoVal
+		e.xmm0Val = railIRNoVal
+		e.xmm1Val = railIRNoVal
+		e.zfVal, e.zfSignValid = railIRNoVal, false
+		e.cmpFlagVal = railIRNoVal
+		sb := &ir.blocks[st.blockID]
+		for ni := st.startNi; ni <= st.endNi; ni++ {
+			nid := sb.nodes[ni]
+			nd := &ir.nodes[nid]
+			if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
+				continue
+			}
+			e.curEmitNode = nid
+			e.emitNode(nid)
+		}
+		e.curEmitNode = railIRNoVal
+		e.raxVal = railIRNoVal
+		e.rdxVal = railIRNoVal
+		e.xmm0Val = railIRNoVal
+		e.xmm1Val = railIRNoVal
+		e.zfVal, e.zfSignValid = railIRNoVal, false
+		e.cmpFlagVal = railIRNoVal
+		retJmp := a.JmpPlaceholder()
+		a.PatchRel32(retJmp, st.resumeOff)
 	}
 
 	// 8. Patch all branches and br_table entries.

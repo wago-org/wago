@@ -13,6 +13,15 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 )
 
+type irSLPSlowStub struct {
+	blockID     uint16
+	startNi     int
+	endNi       int
+	resumeOff   int
+	slowPatches [3]int
+	nSlow       int
+}
+
 // tryEmitStraightLineF32AXPY4 recognizes 4 consecutive straight-line f32 AXPY
 // lanes in guardMode (AVX 128-bit VEX, zero VZEROUPPER overhead):
 //
@@ -457,32 +466,14 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 	}
 	a.VMovdquStoreIdx(RBX, RDX, 0, 0)
 
-	donePatch := a.JmpPlaceholder()
-	slowOff := a.Len()
-	for i := 0; i < nSlow; i++ {
-		a.PatchRel32(slowPatches[i], slowOff)
-	}
-	e.raxVal = railIRNoVal
-	e.rdxVal = railIRNoVal
-	e.xmm0Val = railIRNoVal
-	e.xmm1Val = railIRNoVal
-	e.zfVal, e.zfSignValid = railIRNoVal, false
-	e.cmpFlagVal = railIRNoVal
-	for ni := startNi; ni <= lastStNi; ni++ {
-		nid := b.nodes[ni]
-		nd := &ir.nodes[nid]
-		if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
-			continue
-		}
-		e.emitNode(nid)
-	}
-	e.raxVal = railIRNoVal
-	e.rdxVal = railIRNoVal
-	e.xmm0Val = railIRNoVal
-	e.xmm1Val = railIRNoVal
-	e.zfVal, e.zfSignValid = railIRNoVal, false
-	e.cmpFlagVal = railIRNoVal
-	a.PatchRel32(donePatch, a.Len())
+	e.slpSlowStubs = append(e.slpSlowStubs, irSLPSlowStub{
+		blockID:     b.id,
+		startNi:     startNi,
+		endNi:       lastStNi,
+		resumeOff:   a.Len(),
+		slowPatches: slowPatches,
+		nSlow:       nSlow,
+	})
 	return lastStNi, true
 }
 
@@ -809,32 +800,16 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 	}
 
 	if nSlow > 0 {
-		donePatch := a.JmpPlaceholder()
-		slowOff := a.Len()
-		for i := 0; i < nSlow; i++ {
-			a.PatchRel32(slowPatches[i], slowOff)
-		}
-		e.raxVal = railIRNoVal
-		e.rdxVal = railIRNoVal
-		e.xmm0Val = railIRNoVal
-		e.xmm1Val = railIRNoVal
-		e.zfVal, e.zfSignValid = railIRNoVal, false
-		e.cmpFlagVal = railIRNoVal
-		for ni := startNi; ni <= lastNi; ni++ {
-			nid := b.nodes[ni]
-			nd := &ir.nodes[nid]
-			if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
-				continue
-			}
-			e.emitNode(nid)
-		}
-		e.raxVal = railIRNoVal
-		e.rdxVal = railIRNoVal
-		e.xmm0Val = railIRNoVal
-		e.xmm1Val = railIRNoVal
-		e.zfVal, e.zfSignValid = railIRNoVal, false
-		e.cmpFlagVal = railIRNoVal
-		a.PatchRel32(donePatch, a.Len())
+		var sp [3]int
+		copy(sp[:], slowPatches[:nSlow])
+		e.slpSlowStubs = append(e.slpSlowStubs, irSLPSlowStub{
+			blockID:     b.id,
+			startNi:     startNi,
+			endNi:       lastNi,
+			resumeOff:   a.Len(),
+			slowPatches: sp,
+			nSlow:       nSlow,
+		})
 	}
 	return lastNi, true
 }
