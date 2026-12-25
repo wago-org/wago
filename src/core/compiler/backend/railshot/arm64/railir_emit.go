@@ -9131,6 +9131,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 	}
 
 	// 5. Emit RPO basic blocks (aligning hot loop headers to 16 bytes for M-series fetch).
+	ir.sinkColdPostLoopBlocksForLayout()
 	e.computeUsesAndFusions()
 	e.scalarLoopHdr = railIRNoBlock
 	e.scalarLoopBody = railIRNoBlock

@@ -5868,6 +5868,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	}
 
 	// 5. Emit RPO basic blocks.
+	ir.sinkColdPostLoopBlocksForLayout()
 	e.computeUsesAndFusions()
 	for i := range ir.blocks {
 		ir.blocks[i].loopScalarOff = -1

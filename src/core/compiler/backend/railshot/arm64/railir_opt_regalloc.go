@@ -19,6 +19,64 @@ import (
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
 
+// sinkColdPostLoopBlocksForLayout stably moves cold loopDepth==0 blocks that
+// cannot reach any loop (e.g. TeaVM/Rust/Go/Zig exception/panic/throw blocks
+// embedded inside loop diamonds by DFS RPO) to the end of f.rpo right before
+// machine-code emission, keeping hot loops compact and fallthrough-friendly.
+func (f *irFunc) sinkColdPostLoopBlocksForLayout() {
+	if !f.hasAnyLoop || len(f.rpo) < 4 {
+		return
+	}
+	n := len(f.blocks)
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	reachesLoop := irArenaMake[bool](f.tmpArena, n)
+	queue := irArenaCap[uint16](f.tmpArena, n)
+	for _, bid := range f.rpo {
+		if f.blocks[bid].loopDepth > 0 {
+			reachesLoop[bid] = true
+			queue = append(queue, bid)
+		}
+	}
+	if len(queue) == 0 {
+		return
+	}
+	for head := 0; head < len(queue); head++ {
+		bid := queue[head]
+		for _, pid := range f.blocks[bid].preds {
+			if !reachesLoop[pid] {
+				reachesLoop[pid] = true
+				queue = append(queue, pid)
+			}
+		}
+	}
+	reachesLoop[f.rpo[0]] = true
+	sawCold := false
+	needReorder := false
+	for _, bid := range f.rpo {
+		if !reachesLoop[bid] {
+			sawCold = true
+		} else if sawCold {
+			needReorder = true
+			break
+		}
+	}
+	if !needReorder {
+		return
+	}
+	hot := irArenaCap[uint16](f.tmpArena, len(f.rpo))
+	cold := irArenaCap[uint16](f.tmpArena, len(f.rpo))
+	for _, bid := range f.rpo {
+		if reachesLoop[bid] {
+			hot = append(hot, bid)
+		} else {
+			cold = append(cold, bid)
+		}
+	}
+	copy(f.rpo, hot)
+	copy(f.rpo[len(hot):], cold)
+}
+
 func (f *irFunc) computeRPO() {
 	n := len(f.blocks)
 	// Fold constant-condition branches before RPO so untaken arms (common after
