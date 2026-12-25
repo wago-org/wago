@@ -788,6 +788,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 	sc.calleeSavedFP = lc.calleeSavedFP
 	sc.calleeClobbers = nil
 	sc.globalInitOnlyWriter = nil
+	sc.startGlobalConsts = nil
+	sc.startReachable = nil
+	sc.startFuncIdx = -1
 	defer func() {
 		sc.calleeSavedGP = 0
 		sc.calleeSavedFP = 0
@@ -795,6 +798,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 		sc.skipRailIR = false
 		sc.calleeClobbers = nil
 		sc.globalInitOnlyWriter = nil
+	sc.startGlobalConsts = nil
+	sc.startReachable = nil
+	sc.startFuncIdx = -1
 		sc.lastRailIRClobber = irCalleeClobber{}
 	}()
 

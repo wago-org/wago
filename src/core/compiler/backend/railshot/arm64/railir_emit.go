@@ -2680,6 +2680,16 @@ func (e *irEmitter) preferSwapCmpForCCMP(a0, a1 uint16) bool {
 		return false
 	}
 	n0, n1 := &e.ir.nodes[a0], &e.ir.nodes[a1]
+	// Never swap a compare with a fused child (e.g. irI32Eqz(fused irI32And) -> TST)
+	// into the second (CCMP) position, which cannot emit TST.
+	if (n0.arg0 != railIRNoVal && int(n0.arg0) < len(e.fused) && e.fused[n0.arg0]) ||
+		(n0.arg1 != railIRNoVal && int(n0.arg1) < len(e.fused) && e.fused[n0.arg1]) {
+		return false
+	}
+	if (n1.arg0 != railIRNoVal && int(n1.arg0) < len(e.fused) && e.fused[n1.arg0]) ||
+		(n1.arg1 != railIRNoVal && int(n1.arg1) < len(e.fused) && e.fused[n1.arg1]) {
+		return true
+	}
 	// For float compares, prefer a comparison against +/-0.0 first so it uses
 	// FCMP #0.0 instead of materializing 0.0 for FCCMP.
 	isFloatZeroCmp := func(n *irNode) bool {
@@ -2750,9 +2760,11 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 			}
 		}
 		a0, a1 := nd.arg0, nd.arg1
+		a0HasFused := (e.ir.nodes[a0].arg0 != railIRNoVal && int(e.ir.nodes[a0].arg0) < len(e.fused) && e.fused[e.ir.nodes[a0].arg0]) ||
+			(e.ir.nodes[a0].arg1 != railIRNoVal && int(e.ir.nodes[a0].arg1) < len(e.fused) && e.fused[e.ir.nodes[a0].arg1])
 		if matchesPrevBool(a0) {
 			e.flagsBoolValid = prevBoolValid
-		} else if matchesPrevBool(a1) {
+		} else if !a0HasFused && matchesPrevBool(a1) {
 			a0, a1 = a1, a0
 			e.flagsBoolValid = prevBoolValid
 		} else if e.preferSwapCmpForCCMP(a0, a1) {
@@ -2769,9 +2781,11 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 				return cc
 			}
 			a0, a1 := nd.arg0, nd.arg1
+			a0HasFused := (e.ir.nodes[a0].arg0 != railIRNoVal && int(e.ir.nodes[a0].arg0) < len(e.fused) && e.fused[e.ir.nodes[a0].arg0]) ||
+				(e.ir.nodes[a0].arg1 != railIRNoVal && int(e.ir.nodes[a0].arg1) < len(e.fused) && e.fused[e.ir.nodes[a0].arg1])
 			if matchesPrevBool(a0) {
 				e.flagsBoolValid = prevBoolValid
-			} else if matchesPrevBool(a1) {
+			} else if !a0HasFused && matchesPrevBool(a1) {
 				a0, a1 = a1, a0
 				e.flagsBoolValid = prevBoolValid
 			} else if e.preferSwapCmpForCCMP(a0, a1) {
@@ -9841,10 +9855,16 @@ func tryCompileRailIR(
 
 	var calleeClobbers []calleeClobberSummary
 	var globalInitOnlyWriter []int32
+	var startGlobalConsts []shared.StartGlobalConst
+	var startReachable []bool
+	startFuncIdx := -1
 	var reuseIR *irFunc
 	if sc != nil {
 		calleeClobbers = sc.calleeClobbers
 		globalInitOnlyWriter = sc.globalInitOnlyWriter
+		startGlobalConsts = sc.startGlobalConsts
+		startReachable = sc.startReachable
+		startFuncIdx = sc.startFuncIdx
 		if sc.railIR == nil {
 			sc.railIR = acquireIRFunc()
 		}
@@ -9852,7 +9872,7 @@ func tryCompileRailIR(
 	}
 	lazyCompile := sc != nil && sc.lazyCompile
 	inHotCaller := hints.flags.has(hintHasInlineLoopCall) || (hints.directCallRefs > 0 && len(body) <= 8192)
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), policy.EnabledOption(optRegABI), inHotCaller, calleeClobbers, globalInitOnlyWriter, immutableTable, gcTypeLayouts, v6GCMode, v6AllocMode, v6NoRefRegABI, lazyCompile, reuseIR)
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, policy.EnabledOption(optInline), policy.EnabledOption(optRegABI), inHotCaller, calleeClobbers, globalInitOnlyWriter, startGlobalConsts, startReachable, startFuncIdx, immutableTable, gcTypeLayouts, v6GCMode, v6AllocMode, v6NoRefRegABI, lazyCompile, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err
 	}

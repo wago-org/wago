@@ -6439,10 +6439,16 @@ func tryCompileRailIR(
 	}
 	var calleeClobbers []irCalleeClobber
 	var globalInitOnlyWriter []int32
+	var startGlobalConsts []shared.StartGlobalConst
+	var startReachable []bool
+	startFuncIdx := -1
 	var reuseIR *irFunc
 	if sc != nil {
 		calleeClobbers = sc.calleeClobbers
 		globalInitOnlyWriter = sc.globalInitOnlyWriter
+		startGlobalConsts = sc.startGlobalConsts
+		startReachable = sc.startReachable
+		startFuncIdx = sc.startFuncIdx
 		if sc.railIR == nil {
 			sc.railIR = acquireIRFunc()
 		}
@@ -6450,7 +6456,7 @@ func tryCompileRailIR(
 	}
 	allowInline := sc == nil || sc.policy.EnabledOption(optInline)
 	inHotCaller := hints != nil && hints.inlineCallSiteCount() > 0 && len(body) <= 8192
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, allowInline, inHotCaller, calleeClobbers, globalInitOnlyWriter, immTable, reuseIR)
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, allowInline, inHotCaller, calleeClobbers, globalInitOnlyWriter, startGlobalConsts, startReachable, startFuncIdx, immTable, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err
 	}

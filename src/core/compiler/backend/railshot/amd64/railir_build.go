@@ -14,6 +14,7 @@ import (
 	"math"
 	"math/bits"
 
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -102,6 +103,9 @@ type irBuilder struct {
 	inHotCaller    bool
 	calleeClobbers       []irCalleeClobber
 	globalInitOnlyWriter []int32
+	startGlobalConsts    []shared.StartGlobalConst
+	startReachable       []bool
+	startFuncIdx         int
 	immutableTable       immutableTableHint
 	importedFuncs  int
 	localTypes     []machineType
@@ -529,6 +533,9 @@ func buildRailIR(
 	inHotCaller bool,
 	calleeClobbers []irCalleeClobber,
 	globalInitOnlyWriter []int32,
+	startGlobalConsts []shared.StartGlobalConst,
+	startReachable []bool,
+	startFuncIdx int,
 	immutableTable immutableTableHint,
 	reuseIR *irFunc,
 ) (*irFunc, error) {
@@ -594,6 +601,9 @@ func buildRailIR(
 		inHotCaller:    inHotCaller,
 		calleeClobbers:       calleeClobbers,
 		globalInitOnlyWriter: globalInitOnlyWriter,
+		startGlobalConsts:    startGlobalConsts,
+		startReachable:       startReachable,
+		startFuncIdx:         startFuncIdx,
 		immutableTable:       immutableTable,
 		importedFuncs:  m.ImportedFuncCount(),
 		localTypes:     localTypes,
@@ -1125,15 +1135,41 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 					break
 				}
 			}
+			if int(g) < len(b.startGlobalConsts) && b.startGlobalConsts[g].Valid && b.funcIdx != b.startFuncIdx {
+				sc := b.startGlobalConsts[g]
+				if sc.BeforeFirstCall || (b.startReachable != nil && b.funcIdx >= 0 && b.funcIdx < len(b.startReachable) && !b.startReachable[b.funcIdx]) {
+					var cop irOp
+					switch mt {
+					case mtI32:
+						cop = irConstI32
+					case mtI64:
+						cop = irConstI64
+					case mtF32:
+						cop = irConstF32
+					case mtF64:
+						cop = irConstF64
+					}
+					if cop != 0 {
+						id, err := b.addConst(cop, mt, sc.Bits)
+						if err != nil {
+							return err
+						}
+						b.pushVal(id)
+						break
+					}
+				}
+			}
 			if hit, ok := b.globalCacheLookup(g, mt); ok {
 				b.pushVal(hit)
 				break
 			}
+			isReadOnly := !gt.Mutable || (int(g) < len(b.globalInitOnlyWriter) &&
+				(b.globalInitOnlyWriter[g] == -1 || (b.globalInitOnlyWriter[g] >= 0 && b.globalInitOnlyWriter[g] != int32(b.funcIdx))))
 			var sub uint8
-			if !gt.Mutable {
-				sub = 1 // immutable global: never invalidated by calls or global.set
+			if isReadOnly {
+				sub = 1 // immutable / init-only global: never invalidated by calls or global.set
 			}
-			id, err := b.addGVNNode(irNode{op: irGlobalGet, typ: mt, sub: sub, imm32: g}, gt.Mutable)
+			id, err := b.addGVNNode(irNode{op: irGlobalGet, typ: mt, sub: sub, imm32: g}, !isReadOnly)
 			if err != nil {
 				return err
 			}

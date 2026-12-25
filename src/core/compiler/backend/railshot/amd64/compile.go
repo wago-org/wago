@@ -928,6 +928,9 @@ type scratch struct {
 	calleeClobbers        []irCalleeClobber
 	privateGlobalOwner    []int32
 	globalInitOnlyWriter  []int32
+	startGlobalConsts     []shared.StartGlobalConst
+	startReachable        []bool
+	startFuncIdx          int
 	lastRailIRClobber     irCalleeClobber
 	guardVectorCache      bool
 	controlCap            int        // target control frames, reserved with the first fallback
@@ -2201,6 +2204,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.calleeClobbers = buildAMD64CalleeClobbers(m, allHints, sc.calleeSavedGP)
 		sc.privateGlobalOwner = hintSidecar.privateGlobalOwner
 		sc.globalInitOnlyWriter = hintSidecar.globalInitOnlyWriter
+		sc.startGlobalConsts = hintSidecar.startGlobalConsts
+		sc.startReachable = hintSidecar.startReachable
+		sc.startFuncIdx = hintSidecar.startFuncIdx
 		sc.amd64Features = opts.AMD64Features
 		sc.guardVectorCache = guardVectorCache
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
@@ -2503,6 +2509,9 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.calleeClobbers = calleeClobbers
 		states[i].scratch.privateGlobalOwner = hintSidecar.privateGlobalOwner
 		states[i].scratch.globalInitOnlyWriter = hintSidecar.globalInitOnlyWriter
+		states[i].scratch.startGlobalConsts = hintSidecar.startGlobalConsts
+		states[i].scratch.startReachable = hintSidecar.startReachable
+		states[i].scratch.startFuncIdx = hintSidecar.startFuncIdx
 		if regallocCheckEnabled {
 			shared.PrepareSourceWorker(&states[i].scratch.scalar, i, workers)
 		}
@@ -3279,7 +3288,8 @@ func computeModuleHintsWithWorkersResidencyPolicy(m *wasm.Module, nGlobals, impo
 	}
 	privateGlobalOwner := computePrivateGlobalOwners(m, nGlobals, allHints, sparseGlobals)
 	globalInitOnlyWriter := computeGlobalInitOnlyWriters(m, nGlobals, allHints, sparseGlobals)
-	return allHints, funcHintSidecar{inlineCaller: inlineCaller, localScore: localScores, localLastGet: localLastGets, localEventMeta: localEventMeta, sparseGlobals: sparseGlobals, residencyShadow: residencyShadow, loopIntConsts: loopIntConsts, privateGlobalOwner: privateGlobalOwner, globalInitOnlyWriter: globalInitOnlyWriter}, agg, nil
+	startGlobalConsts, startReachable, startFuncIdx := shared.ComputeStartGlobalConsts(m, globalInitOnlyWriter)
+	return allHints, funcHintSidecar{inlineCaller: inlineCaller, localScore: localScores, localLastGet: localLastGets, localEventMeta: localEventMeta, sparseGlobals: sparseGlobals, residencyShadow: residencyShadow, loopIntConsts: loopIntConsts, privateGlobalOwner: privateGlobalOwner, globalInitOnlyWriter: globalInitOnlyWriter, startGlobalConsts: startGlobalConsts, startReachable: startReachable, startFuncIdx: startFuncIdx}, agg, nil
 }
 
 // summarizeHintResidency uses the same bounded event tape and planner for

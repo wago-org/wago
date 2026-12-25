@@ -194,6 +194,9 @@ type funcHintSidecar struct {
 	loopIntConsts      []loopIntConstHintEntry
 	privateGlobalOwner   []int32
 	globalInitOnlyWriter []int32
+	startGlobalConsts    []shared.StartGlobalConst
+	startReachable       []bool
+	startFuncIdx         int
 }
 
 const maxScoredLocals = 512

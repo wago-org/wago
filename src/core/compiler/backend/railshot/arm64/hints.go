@@ -148,7 +148,10 @@ type funcHintSidecar struct {
 	residencyShadow        []shared.ResidencyShadowEntry
 	loopIntConsts          []loopIntConstHintEntry
 	privateGlobalOwner     []int32 // per-global sole local funcIdx owner (-1 unused, -2 shared/imported/exported)
-	globalInitOnlyWriter   []int32 // per-global sole uncalled init writer (-1 never written, >=0 sole uncalled writer, -2 mutable)
+	globalInitOnlyWriter   []int32                   // per-global sole uncalled init writer (-1 never written, >=0 sole uncalled writer, -2 mutable)
+	startGlobalConsts      []shared.StartGlobalConst // per-global constant written unconditionally by m.Start
+	startReachable         []bool                    // local functions transitively reachable from m.Start
+	startFuncIdx           int                       // local index of m.Start (-1 if none)
 	localLastGetRangeCount uint32
 }
 

@@ -12909,9 +12909,20 @@ func (f *irFunc) markPreRegAllocFusions() {
 		cn := &f.nodes[v]
 		return !cn.dead && cn.block == bid && defEpoch[v] == epoch && cn.op >= irF32Eq && cn.op <= irF64Ge && !hasFusedInput(cn)
 	}
+	isTestAndEqzLeaf := func(v, bid, epoch uint16) bool {
+		if v == railIRNoVal || int(v) >= n || f.fused[v] || useCount[v] != 1 {
+			return false
+		}
+		cn := &f.nodes[v]
+		if cn.dead || cn.block != bid || defEpoch[v] != epoch || cn.arg0 == railIRNoVal || int(cn.arg0) >= n || !f.fused[cn.arg0] {
+			return false
+		}
+		an := &f.nodes[cn.arg0]
+		return (cn.op == irI32Eqz && an.op == irI32And) || (cn.op == irI64Eqz && an.op == irI64And)
+	}
 	var canCmpChain func(v, bid, epoch uint16, depth int) bool
 	canCmpChain = func(v, bid, epoch uint16, depth int) bool {
-		if isCmpLeaf(v, bid, epoch) {
+		if isCmpLeaf(v, bid, epoch) || (depth > 0 && isTestAndEqzLeaf(v, bid, epoch)) {
 			return true
 		}
 		if depth >= 8 || v == railIRNoVal || int(v) >= n || f.fused[v] || useCount[v] != 1 {
@@ -12926,7 +12937,14 @@ func (f *irFunc) markPreRegAllocFusions() {
 		if depth >= 2 && cn.arg1 != railIRNoVal && int(cn.arg1) < n && f.nodes[cn.arg1].op >= irF32Eq && f.nodes[cn.arg1].op <= irF64Ge {
 			return false
 		}
-		return canCmpChain(cn.arg0, bid, epoch, depth+1) && isCmpLeaf(cn.arg1, bid, epoch)
+		if canCmpChain(cn.arg0, bid, epoch, depth+1) && isCmpLeaf(cn.arg1, bid, epoch) {
+			return true
+		}
+		if isTestAndEqzLeaf(cn.arg1, bid, epoch) && isCmpLeaf(cn.arg0, bid, epoch) {
+			cn.arg0, cn.arg1 = cn.arg1, cn.arg0
+			return true
+		}
+		return false
 	}
 	var markCmpChain func(v uint16)
 	markCmpChain = func(v uint16) {

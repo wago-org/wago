@@ -6136,7 +6136,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 					}
 					vn := &f.nodes[v]
 					return !vn.dead && vn.block == bid && defEpoch[v] == epoch &&
-						vn.op.isCompare() && !vn.op.isFloatCompare() && !hasFusedInput(vn)
+						vn.op.isCompare() && !vn.op.isFloatCompare() && !hasNonAndFusedInput(vn)
 				}
 				if (cn.op == irI32And || cn.op == irI32Or) && isShortCmp(cn.arg0) && isShortCmp(cn.arg1) {
 					f.fused[c] = true

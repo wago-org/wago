@@ -1025,6 +1025,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc.calleeClobbers = nil
 		sc.privateGlobalOwner = hintSidecar.privateGlobalOwner
 		sc.globalInitOnlyWriter = hintSidecar.globalInitOnlyWriter
+		sc.startGlobalConsts = hintSidecar.startGlobalConsts
+		sc.startReachable = hintSidecar.startReachable
+		sc.startFuncIdx = hintSidecar.startFuncIdx
 		sc.mappedOperands = mapOperands
 		releaseStack := sc.mappedOperands
 		if releaseStack {
@@ -1937,6 +1940,7 @@ func computeModuleHintsWithGrowCallsScratch(m *wasm.Module, nGlobals, importedFu
 	}
 	privateGlobalOwner := computePrivateGlobalOwners(m, nGlobals, allHints, sparseGlobals)
 	globalInitOnlyWriter := computeGlobalInitOnlyWriters(m, nGlobals, allHints, sparseGlobals)
+	startGlobalConsts, startReachable, startFuncIdx := shared.ComputeStartGlobalConsts(m, globalInitOnlyWriter)
 	return allHints, funcHintSidecar{
 		localScore:             localScores,
 		localLastGet:           localLastGets,
@@ -1946,6 +1950,9 @@ func computeModuleHintsWithGrowCallsScratch(m *wasm.Module, nGlobals, importedFu
 		sparseGlobals:          sparseGlobals,
 		privateGlobalOwner:     privateGlobalOwner,
 		globalInitOnlyWriter:   globalInitOnlyWriter,
+		startGlobalConsts:      startGlobalConsts,
+		startReachable:         startReachable,
+		startFuncIdx:           startFuncIdx,
 		localLastGetRangeCount: uint32(intervalRangeAt / 2),
 	}, agg, nil
 }
