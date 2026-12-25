@@ -1693,10 +1693,10 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		case irI32Add, irI32Sub, irI32Mul:
 			if nd.op == irI32Sub && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
 				xorID, shID := nd.arg0, nd.arg1
-				xNd, sNd := &f.nodes[xorID], &f.nodes[shID]
+				xNd, sNd := &e.ir.nodes[xorID], &e.ir.nodes[shID]
 				if !xNd.dead && !sNd.dead && xNd.op == irI32Xor && sNd.op == irI32ShrS &&
 					sNd.arg0 != railIRNoVal && sNd.arg1 != railIRNoVal &&
-					f.nodes[sNd.arg1].op == irConstI32 && (f.nodes[sNd.arg1].imm64&31) == 31 &&
+					e.ir.nodes[sNd.arg1].op == irConstI32 && (e.ir.nodes[sNd.arg1].imm64&31) == 31 &&
 					((xNd.arg0 == sNd.arg0 && xNd.arg1 == shID) || (xNd.arg1 == sNd.arg0 && xNd.arg0 == shID)) {
 					aX := buildAsInt(sNd.arg0)
 					if !dagOK || nNodes >= len(nodes) {
