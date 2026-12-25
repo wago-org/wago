@@ -1055,6 +1055,15 @@ func (f *irFunc) fullUnrollOneSmallConstantLoop() bool {
 		if cnd.dead {
 			continue
 		}
+		// Unwrap irI32Eqz around an i32 comparison (e.g. `i < 2; eqz; br_if exit`).
+		if cnd.op == irI32Eqz && cnd.arg0 != railIRNoVal {
+			if inner := resolve(cnd.arg0); inner != railIRNoVal && !f.nodes[inner].dead &&
+				f.nodes[inner].op >= irI32Eq && f.nodes[inner].op <= irI32GeU {
+				condVal = inner
+				cnd = &f.nodes[inner]
+				stayTrue = !stayTrue
+			}
+		}
 		var cmpOp irOp
 		var cmpVar uint16 = railIRNoVal
 		var limitC uint32
