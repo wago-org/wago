@@ -3552,8 +3552,99 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 					nd.arg1 = cond
 					nd.arg2 = railIRNoVal
 					foldedBoolSel = true
+				} else if ub[a0] >= 0 && ub[a0] <= 1 && ub[a1] >= 0 && ub[a1] <= 1 {
+					// select(g, c, !g) == c & g; select(c, g, !g) == c | g
+					isNegOf := func(c, x uint16) bool {
+						cn, xn := &f.nodes[c], &f.nodes[x]
+						if (cn.op == irI32Eqz && cn.arg0 == x) || (xn.op == irI32Eqz && xn.arg0 == c) {
+							return true
+						}
+						if inv := invertIntCmpOp(xn.op); inv != irNop && cn.op == inv && cn.arg0 == xn.arg0 && cn.arg1 == xn.arg1 {
+							return true
+						}
+						return false
+					}
+					if isNegOf(cond, a0) {
+						nd.op = irI32And
+						nd.arg0 = a1
+						nd.arg1 = a0
+						nd.arg2 = railIRNoVal
+						foldedBoolSel = true
+					} else if isNegOf(cond, a1) {
+						nd.op = irI32Or
+						nd.arg0 = a0
+						nd.arg1 = a1
+						nd.arg2 = railIRNoVal
+						foldedBoolSel = true
+					}
 				}
 			}
+		}
+	}
+
+	// Simplify nested guarded selects:
+	//   select(select(a, b, g), b, c1) -> select(a, b, and(c0, g))
+	// where g is 0/1 and c0 is c1 simplified under g == 1.
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		for ni := 0; ni < len(b.nodes); ni++ {
+			if len(f.nodes) >= railIRMaxNodes-8 {
+				break
+			}
+			nid := b.nodes[ni]
+			if int(nid) >= nNodes {
+				continue
+			}
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op != irSelect || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal || nd.arg2 == railIRNoVal {
+				continue
+			}
+			if int(nd.arg0) >= nNodes || int(nd.arg2) >= nNodes {
+				continue
+			}
+			v1 := &f.nodes[nd.arg0]
+			if v1.dead || v1.op != irSelect || v1.arg1 != nd.arg1 || v1.arg0 == railIRNoVal || v1.arg2 == railIRNoVal {
+				continue
+			}
+			g := v1.arg2
+			if int(g) >= nNodes || ub[g] < 0 || ub[g] > 1 {
+				continue
+			}
+			c1 := nd.arg2
+			c0 := c1
+			if cn := &f.nodes[c1]; !cn.dead && cn.op == irSelect && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal && cn.arg2 != railIRNoVal {
+				if cn.arg2 == g {
+					c0 = cn.arg0
+				} else if int(cn.arg2) < nNodes {
+					cgn, gn := &f.nodes[cn.arg2], &f.nodes[g]
+					if (cgn.op == irI32Eqz && cgn.arg0 == g) || (gn.op == irI32Eqz && gn.arg0 == cn.arg2) ||
+						(invertIntCmpOp(gn.op) != irNop && cgn.op == invertIntCmpOp(gn.op) && cgn.arg0 == gn.arg0 && cgn.arg1 == gn.arg1) {
+						c0 = cn.arg1
+					}
+				}
+			}
+			if int(c0) >= nNodes || ub[c0] < 0 || ub[c0] > 1 {
+				continue
+			}
+			andID := uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op:       irI32And,
+				typ:      mtI32,
+				block:    bid,
+				arg0:     c0,
+				arg1:     g,
+				arg2:     railIRNoVal,
+				physReg:  regNone,
+				homeSlot: railIRNoSlot,
+			})
+			b.nodes = append(b.nodes, 0)
+			copy(b.nodes[ni+1:], b.nodes[ni:])
+			b.nodes[ni] = andID
+			ni++
+			nd = &f.nodes[nid]
+			nd.arg0 = f.nodes[nd.arg0].arg0
+			nd.arg2 = andID
+			foldedBoolSel = true
 		}
 	}
 
