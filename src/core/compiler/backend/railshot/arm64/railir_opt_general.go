@@ -7052,3 +7052,466 @@ func (f *irFunc) recognizeLowbitLoops() bool {
 	}
 	return changed
 }
+
+// hoistLoopMemRoundTrips eliminates redundant memory traffic in single-block
+// bottom-tested loops where:
+//   - Kind A (loop-invariant store): a leading prefix store writes a
+//     loop-invariant value to [base + off] and every other store in the loop
+//     is proven disjoint from [base + off, base + off + width).
+//   - Kind B (loop-carried memory round-trip): a leading prefix store writes a
+//     single-use header Phi p = phi(pre: initV, hdr: loadV) to [base + off],
+//     and loadV = load [base + off] (same width) occurs after the last store in
+//     hdr with no other uses inside hdr.
+//
+// In both cases, hoisting the initial store(s) to pre (in exact program order)
+// and sinking any externally-used loadV to the unique loop exit preserves exact
+// Wasm memory and trap semantics while eliminating all redundant per-iteration
+// stores, loads, and round-trip Phis.
+func (f *irFunc) hoistLoopMemRoundTrips() bool {
+	if !f.hasAnyLoop || len(f.rpo) < 2 {
+		return false
+	}
+	nNodes := len(f.nodes)
+	if nNodes < 8 {
+		return false
+	}
+
+	// Quick pre-scan: only build use counts if at least one single-block
+	// bottom-tested loop has a leading store prefix.
+	hasCandidate := false
+	for _, hdrID := range f.rpo {
+		hdr := &f.blocks[hdrID]
+		if !hdr.isLoopHdr || hdr.term != irTermBranch || len(hdr.preds) != 2 {
+			continue
+		}
+		if hdr.succ0 != hdrID && hdr.succ1 != hdrID {
+			continue
+		}
+		for _, nid := range hdr.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			if nd.op == irStore && nd.sub&irMemFlagMask == 0 {
+				hasCandidate = true
+			}
+			break
+		}
+		if hasCandidate {
+			break
+		}
+	}
+	if !hasCandidate {
+		return false
+	}
+
+	// Compute total uses for each value across all live blocks.
+	useCount := irArenaMake[uint32](f.tmpArena, nNodes)
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		for _, pnid := range b.phis {
+			pnd := &f.nodes[pnid]
+			if pnd.dead {
+				continue
+			}
+			pd := &f.phis[pnd.arg0]
+			for _, inp := range f.phiInputs[pd.inStart : pd.inStart+uint32(pd.inCount)] {
+				if inp.val != railIRNoVal && int(inp.val) < nNodes {
+					useCount[inp.val]++
+				}
+			}
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			f.remapNodeArgs(nd, func(a uint16) uint16 {
+				if a != railIRNoVal && int(a) < nNodes {
+					useCount[a]++
+				}
+				return a
+			})
+		}
+		if b.termCond != railIRNoVal && int(b.termCond) < nNodes {
+			useCount[b.termCond]++
+		}
+	}
+
+	// Check whether a store address sAddr+sOff (width sW) is proven disjoint
+	// from [base + off, base + off + w) modulo 2^32.
+	storeDisjoint := func(base uint16, off uint32, w uint32, sAddr uint16, sOff uint32, sW uint32) bool {
+		if sAddr == base {
+			// Disjoint modulo 2^32 iff (off - sOff) >= sW && (sOff - off) >= w.
+			return uint32(off-sOff) >= sW && uint32(sOff-off) >= w
+		}
+		// Match sAddr = irI32Or(irI32Add(base, c), irI32And(_, m)) (commuted)
+		// where m <= 255. For all uint32 x and y <= m: x <= (x | y) <= x + m
+		// with no carry past bit 7, so effective address is strictly in
+		// [base + c + sOff, base + c + sOff + m + sW - 1] mod 2^32.
+		if sAddr == railIRNoVal || int(sAddr) >= nNodes {
+			return false
+		}
+		an := &f.nodes[sAddr]
+		if an.op != irI32Or || an.arg0 == railIRNoVal || an.arg1 == railIRNoVal {
+			return false
+		}
+		matchAddAnd := func(addID, andID uint16) (uint32, uint32, bool) {
+			addNd := &f.nodes[addID]
+			andNd := &f.nodes[andID]
+			if addNd.op != irI32Add || andNd.op != irI32And {
+				return 0, 0, false
+			}
+			var c uint32
+			if addNd.arg0 == base && addNd.arg1 != railIRNoVal && f.nodes[addNd.arg1].op == irConstI32 {
+				c = uint32(f.nodes[addNd.arg1].imm64)
+			} else if addNd.arg1 == base && addNd.arg0 != railIRNoVal && f.nodes[addNd.arg0].op == irConstI32 {
+				c = uint32(f.nodes[addNd.arg0].imm64)
+			} else {
+				return 0, 0, false
+			}
+			var m uint32
+			if andNd.arg1 != railIRNoVal && f.nodes[andNd.arg1].op == irConstI32 {
+				m = uint32(f.nodes[andNd.arg1].imm64)
+			} else if andNd.arg0 != railIRNoVal && f.nodes[andNd.arg0].op == irConstI32 {
+				m = uint32(f.nodes[andNd.arg0].imm64)
+			} else {
+				return 0, 0, false
+			}
+			if m > 255 {
+				return 0, 0, false
+			}
+			return c, m, true
+		}
+		c, m, ok := matchAddAnd(an.arg0, an.arg1)
+		if !ok {
+			c, m, ok = matchAddAnd(an.arg1, an.arg0)
+		}
+		if !ok {
+			return false
+		}
+		lo := c + sOff
+		span := m + sW
+		return uint32(off-lo) >= span && uint32(lo-off) >= w
+	}
+
+	isRoundTripSub := func(sub uint8) bool {
+		switch sub {
+		case irMemI8U, irMemI16U, irMemI32, irMemI64, irMemF32, irMemF64:
+			return true
+		}
+		return false
+	}
+
+	changed := false
+	inHdr := irArenaMake[bool](f.tmpArena, nNodes)
+	hdrPhiSet := irArenaMake[bool](f.tmpArena, nNodes)
+	usedInHdr := irArenaMake[bool](f.tmpArena, nNodes)
+
+	for _, hdrID := range f.rpo {
+		hdr := &f.blocks[hdrID]
+		if !hdr.isLoopHdr || hdr.term != irTermBranch || len(hdr.preds) != 2 {
+			continue
+		}
+		var exitID uint16 = railIRNoBlock
+		if hdr.succ0 == hdrID && hdr.succ1 != hdrID && hdr.succ1 != railIRNoBlock {
+			exitID = hdr.succ1
+		} else if hdr.succ1 == hdrID && hdr.succ0 != hdrID && hdr.succ0 != railIRNoBlock {
+			exitID = hdr.succ0
+		} else {
+			continue
+		}
+		var preID uint16 = railIRNoBlock
+		if hdr.preds[0] == hdrID && hdr.preds[1] != hdrID {
+			preID = hdr.preds[1]
+		} else if hdr.preds[1] == hdrID && hdr.preds[0] != hdrID {
+			preID = hdr.preds[0]
+		} else {
+			continue
+		}
+		pre := &f.blocks[preID]
+		if pre.term != irTermJump || pre.succ0 != hdrID {
+			continue
+		}
+
+		// Verify no calls/bulk-mem/unreachable in hdr and find last store index.
+		hasBadOp := false
+		lastStoreIdx := -1
+		for idx, nid := range hdr.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			switch nd.op {
+			case irCall, irCallIndirect, irMemGrow, irMemCopy, irMemFill, irUnreachable:
+				hasBadOp = true
+			case irStore:
+				lastStoreIdx = idx
+			}
+			if hasBadOp {
+				break
+			}
+		}
+		if hasBadOp || lastStoreIdx < 0 {
+			continue
+		}
+
+		// Mark nodes defined in hdr (including hdr Phis).
+		for _, pnid := range hdr.phis {
+			if !f.nodes[pnid].dead {
+				inHdr[pnid] = true
+				hdrPhiSet[pnid] = true
+			}
+		}
+		for _, nid := range hdr.nodes {
+			if !f.nodes[nid].dead {
+				inHdr[nid] = true
+			}
+		}
+
+		// Scan leading prefix of stores to loop-invariant bases (before any
+		// load, trapping op, or non-invariant-base store).
+		type prefStore struct {
+			idx   int
+			nid   uint16
+			base  uint16
+			off   uint32
+			sub   uint8
+			w     uint32
+			val   uint16
+			kind  uint8  // 1=inv, 2=roundtrip
+			initV uint16 // for kind 2
+			loadV uint16 // for kind 2
+		}
+		var prefix []prefStore
+		for idx, nid := range hdr.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			if nd.op == irStore {
+				if nd.sub&irMemFlagMask != 0 || nd.arg0 == railIRNoVal || inHdr[nd.arg0] || !isRoundTripSub(nd.sub) {
+					break
+				}
+				w := uint32(irMemSubWidth(nd.sub))
+				// Require pairwise disjointness with earlier prefix stores on same base,
+				// and same base (or conservatively stop on different base).
+				overlap := false
+				for _, ps := range prefix {
+					if ps.base != nd.arg0 || !storeDisjoint(ps.base, ps.off, ps.w, nd.arg0, nd.imm32, w) {
+						overlap = true
+						break
+					}
+				}
+				if overlap {
+					break
+				}
+				prefix = append(prefix, prefStore{
+					idx: idx, nid: nid, base: nd.arg0, off: nd.imm32, sub: nd.sub, w: w, val: nd.arg1,
+				})
+				continue
+			}
+			if nd.op.isConst() || nd.op == irCopy {
+				continue
+			}
+			// Stop at the first non-store, non-const op.
+			break
+		}
+
+		if len(prefix) > 0 {
+			// Record all non-Phi uses inside hdr (nodes + termCond) and other-Phi uses.
+			for _, nid := range hdr.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				f.remapNodeArgs(nd, func(a uint16) uint16 {
+					if a != railIRNoVal && int(a) < nNodes {
+						usedInHdr[a] = true
+					}
+					return a
+				})
+			}
+			if hdr.termCond != railIRNoVal && int(hdr.termCond) < nNodes {
+				usedInHdr[hdr.termCond] = true
+			}
+
+			// Collect non-prefix stores in hdr.
+			prefixEndIdx := prefix[len(prefix)-1].idx
+			var otherStores []uint16
+			for idx := prefixEndIdx + 1; idx < len(hdr.nodes); idx++ {
+				nid := hdr.nodes[idx]
+				nd := &f.nodes[nid]
+				if !nd.dead && nd.op == irStore {
+					otherStores = append(otherStores, nid)
+				}
+			}
+
+			// Collect trailing loads after lastStoreIdx.
+			type loadKey struct {
+				base uint16
+				off  uint32
+				sub  uint8
+			}
+			var trailingLoads map[loadKey]uint16
+			for idx := lastStoreIdx + 1; idx < len(hdr.nodes); idx++ {
+				nid := hdr.nodes[idx]
+				nd := &f.nodes[nid]
+				if !nd.dead && nd.op == irLoad && nd.sub&irMemFlagMask == 0 {
+					if trailingLoads == nil {
+						trailingLoads = make(map[loadKey]uint16, 16)
+					}
+					trailingLoads[loadKey{base: nd.arg0, off: nd.imm32, sub: nd.sub}] = nid
+				}
+			}
+
+			exitUnique := len(f.blocks[exitID].preds) == 1 && f.blocks[exitID].preds[0] == hdrID
+
+			// Count how many hdr Phis use each node as their backedge input.
+			phiBackUses := make(map[uint16]int, len(hdr.phis))
+			for _, pnid := range hdr.phis {
+				pnd := &f.nodes[pnid]
+				if pnd.dead {
+					continue
+				}
+				pd := &f.phis[pnd.arg0]
+				for _, inp := range f.phiInputs[pd.inStart : pd.inStart+uint32(pd.inCount)] {
+					if inp.pred == hdrID && inp.val != railIRNoVal {
+						phiBackUses[inp.val]++
+					}
+				}
+			}
+
+			// Classify a contiguous hoistable prefix.
+			hoistCount := 0
+			for i := range prefix {
+				ps := &prefix[i]
+				if ps.val != railIRNoVal && !inHdr[ps.val] {
+					// Kind A: loop-invariant store. Verify disjoint from all non-prefix stores.
+					disjoint := true
+					for _, osID := range otherStores {
+						osNd := &f.nodes[osID]
+						if !storeDisjoint(ps.base, ps.off, ps.w, osNd.arg0, osNd.imm32, uint32(irMemSubWidth(osNd.sub))) {
+							disjoint = false
+							break
+						}
+					}
+					if !disjoint {
+						break
+					}
+					ps.kind = 1
+					hoistCount++
+				} else if ps.val != railIRNoVal && hdrPhiSet[ps.val] && useCount[ps.val] == 1 && trailingLoads != nil {
+					// Kind B: round-trip Phi store.
+					pnd := &f.nodes[ps.val]
+					pd := &f.phis[pnd.arg0]
+					var initV, backV uint16 = railIRNoVal, railIRNoVal
+					for _, inp := range f.phiInputs[pd.inStart : pd.inStart+uint32(pd.inCount)] {
+						if inp.pred == preID {
+							initV = inp.val
+						} else if inp.pred == hdrID {
+							backV = inp.val
+						}
+					}
+					if initV == railIRNoVal || backV == railIRNoVal {
+						break
+					}
+					wantLoad, ok := trailingLoads[loadKey{base: ps.base, off: ps.off, sub: ps.sub}]
+					if !ok || wantLoad != backV {
+						break
+					}
+					// backV must have no uses inside hdr other than this single Phi backedge.
+					if usedInHdr[backV] || phiBackUses[backV] != 1 {
+						break
+					}
+					// If backV is used outside hdr, we need exitUnique to sink it.
+					if useCount[backV] > 1 && !exitUnique {
+						break
+					}
+					ps.kind = 2
+					ps.initV = initV
+					ps.loadV = backV
+					hoistCount++
+				} else {
+					break
+				}
+			}
+
+			if hoistCount > 0 {
+				removed := make(map[uint16]bool, hoistCount*2)
+				var sinkLoads []uint16
+				for i := 0; i < hoistCount; i++ {
+					ps := &prefix[i]
+					removed[ps.nid] = true
+					if ps.kind == 2 {
+						f.nodes[ps.nid].arg1 = ps.initV
+						f.nodes[ps.val].dead = true
+						removed[ps.loadV] = true
+						if useCount[ps.loadV] > 1 {
+							sinkLoads = append(sinkLoads, ps.loadV)
+						} else {
+							f.nodes[ps.loadV].dead = true
+						}
+					}
+					pre.nodes = append(pre.nodes, ps.nid)
+				}
+				// Filter removed stores/loads out of hdr.nodes.
+				out := hdr.nodes[:0]
+				for _, nid := range hdr.nodes {
+					if !removed[nid] {
+						out = append(out, nid)
+					}
+				}
+				hdr.nodes = out
+				// Prepend sunk loads to exit block.
+				if len(sinkLoads) > 0 {
+					ex := &f.blocks[exitID]
+					newEx := make([]uint16, 0, len(sinkLoads)+len(ex.nodes))
+					newEx = append(newEx, sinkLoads...)
+					newEx = append(newEx, ex.nodes...)
+					ex.nodes = newEx
+				}
+				changed = true
+			}
+
+			// Clear usedInHdr.
+			for _, nid := range hdr.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				f.remapNodeArgs(nd, func(a uint16) uint16 {
+					if a != railIRNoVal && int(a) < nNodes {
+						usedInHdr[a] = false
+					}
+					return a
+				})
+			}
+			if hdr.termCond != railIRNoVal && int(hdr.termCond) < nNodes {
+				usedInHdr[hdr.termCond] = false
+			}
+			for _, ps := range prefix {
+				if ps.loadV != railIRNoVal && int(ps.loadV) < nNodes {
+					usedInHdr[ps.loadV] = false
+				}
+			}
+		}
+
+		// Clear inHdr / hdrPhiSet.
+		for _, pnid := range hdr.phis {
+			inHdr[pnid] = false
+			hdrPhiSet[pnid] = false
+		}
+		for _, nid := range hdr.nodes {
+			inHdr[nid] = false
+		}
+		for _, ps := range prefix {
+			inHdr[ps.nid] = false
+			if ps.loadV != railIRNoVal {
+				inHdr[ps.loadV] = false
+			}
+		}
+	}
+
+	return changed
+}

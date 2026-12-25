@@ -6687,6 +6687,9 @@ func tryCompileRailIR(
 			}
 			ir.runDCE()
 		}
+		if ir.hoistLoopMemRoundTrips() {
+			ir.runDCE()
+		}
 		if ir.hoistPureLoopBoundsChecks(idomValid) {
 			idomValid = false
 			ir.mergeSinglePredBlocks()
