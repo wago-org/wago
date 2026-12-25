@@ -3349,6 +3349,22 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 									cand = min(ub[a], (int64(1)<<k)-1)
 								}
 							}
+						} else if ub[nd.arg1] >= 0 {
+							an := &f.nodes[a]
+							if an.op == irConstI32 && ub[nd.arg1] <= int64(int32(an.imm64)) {
+								cand = int64(int32(an.imm64))
+							} else if an.op == irI32Add && an.arg0 != railIRNoVal && an.arg1 != railIRNoVal {
+								xID, cID := an.arg0, an.arg1
+								if f.nodes[xID].op == irConstI32 {
+									xID, cID = cID, xID
+								}
+								if f.nodes[cID].op == irConstI32 && ub[xID] >= 0 {
+									c := int64(int32(f.nodes[cID].imm64))
+									if c >= ub[nd.arg1] && ub[xID]+c <= 0x7fffffff {
+										cand = ub[xID] + c
+									}
+								}
+							}
 						}
 					}
 				case irI32Mul:
