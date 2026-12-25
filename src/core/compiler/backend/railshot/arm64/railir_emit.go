@@ -214,6 +214,7 @@ type irEmitter struct {
 	scalarLoopOff      int
 	scratchGPVal       [2]uint16
 	scratchFPVal       [2]uint16
+	skipSpillStoreFP   bool
 	flagsValid         bool
 	flagsIs64          bool
 	flagsIsImm         bool
@@ -710,6 +711,18 @@ func (e *irEmitter) loadFP(v uint16, scratch Reg) Reg {
 	return scratch
 }
 
+func (e *irEmitter) loadFPPair(arg0, arg1 uint16) (Reg, Reg) {
+	if arg1 != railIRNoVal && e.ir.nodes[arg1].physReg == regNone &&
+		e.scratchFPVal[0] == arg1 && arg0 != arg1 {
+		r1 := e.loadFP(arg1, 1)
+		r0 := e.loadFP(arg0, 15)
+		return r0, r1
+	}
+	r0 := e.loadFP(arg0, 1)
+	r1 := e.loadFP(arg1, 15)
+	return r0, r1
+}
+
 func (e *irEmitter) destGP(nd *irNode, scratch Reg) Reg {
 	if nd.physReg != regNone {
 		if e.ir.isLo32Protected(nd.physReg, nd.pos) {
@@ -793,6 +806,10 @@ func (e *irEmitter) destFP(nd *irNode, scratch Reg) Reg {
 
 func (e *irEmitter) commitFP(nd *irNode, r Reg) {
 	if nd.physReg == regNone && nd.homeSlot >= 0 {
+		if e.skipSpillStoreFP && r == 1 && e.curEmitNode != railIRNoVal && nd.typ != mtV128 {
+			e.scratchFPVal[0] = e.curEmitNode
+			return
+		}
 		if nd.typ == mtV128 {
 			e.f.a.StrQ(SP, e.spillOff(nd.homeSlot), r)
 		} else {
@@ -3801,29 +3818,25 @@ func (e *irEmitter) emitNode(nid uint16) {
 	// Float binary
 	case irF32Add, irF64Add:
 		f64 := nd.op == irF64Add
-		r0 := e.loadFP(nd.arg0, 1)
-		r1 := e.loadFP(nd.arg1, 15)
+		r0, r1 := e.loadFPPair(nd.arg0, nd.arg1)
 		d := e.destFP(nd, 1)
 		a.Fadd(d, r0, r1, f64)
 		e.commitFP(nd, d)
 	case irF32Sub, irF64Sub:
 		f64 := nd.op == irF64Sub
-		r0 := e.loadFP(nd.arg0, 1)
-		r1 := e.loadFP(nd.arg1, 15)
+		r0, r1 := e.loadFPPair(nd.arg0, nd.arg1)
 		d := e.destFP(nd, 1)
 		a.Fsub(d, r0, r1, f64)
 		e.commitFP(nd, d)
 	case irF32Mul, irF64Mul:
 		f64 := nd.op == irF64Mul
-		r0 := e.loadFP(nd.arg0, 1)
-		r1 := e.loadFP(nd.arg1, 15)
+		r0, r1 := e.loadFPPair(nd.arg0, nd.arg1)
 		d := e.destFP(nd, 1)
 		a.Fmul(d, r0, r1, f64)
 		e.commitFP(nd, d)
 	case irF32Div, irF64Div:
 		f64 := nd.op == irF64Div
-		r0 := e.loadFP(nd.arg0, 1)
-		r1 := e.loadFP(nd.arg1, 15)
+		r0, r1 := e.loadFPPair(nd.arg0, nd.arg1)
 		d := e.destFP(nd, 1)
 		a.Fdiv(d, r0, r1, f64)
 		e.commitFP(nd, d)
@@ -9253,7 +9266,34 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 				}
 			}
 			e.curEmitNode = nid
+			e.skipSpillStoreFP = false
+			if nd.physReg == regNone && nd.homeSlot >= 0 && (nd.typ == mtF32 || nd.typ == mtF64) && e.useCount[nid] == 1 {
+				switch nd.op {
+				case irLoad, irF32Add, irF64Add, irF32Sub, irF64Sub, irF32Mul, irF64Mul, irF32Div, irF64Div,
+					irF32Abs, irF64Abs, irF32Neg, irF64Neg, irF32Sqrt, irF64Sqrt,
+					irF32DemoteF64, irF64PromoteF32:
+					for nj := ni + 1; nj < len(b.nodes); nj++ {
+						nxID := b.nodes[nj]
+						nx := &ir.nodes[nxID]
+						if nx.dead || nx.remat || e.fused[nxID] || nx.op == irParam || nx.op == irPhi || nx.op == irNop {
+							continue
+						}
+						switch nx.op {
+						case irF32Add, irF64Add, irF32Sub, irF64Sub, irF32Mul, irF64Mul, irF32Div, irF64Div:
+							if nx.arg0 == nid || nx.arg1 == nid {
+								e.skipSpillStoreFP = true
+							}
+						case irF32Abs, irF64Abs, irF32Neg, irF64Neg, irF32Sqrt, irF64Sqrt, irF32DemoteF64, irF64PromoteF32:
+							if nx.arg0 == nid {
+								e.skipSpillStoreFP = true
+							}
+						}
+						break
+					}
+				}
+			}
 			e.emitNode(nid)
+			e.skipSpillStoreFP = false
 			if e.flagsBoolValid && !irOpPreservesFlags(nd.op, e.f.guardMode) {
 				e.flagsBoolValid = false
 			}

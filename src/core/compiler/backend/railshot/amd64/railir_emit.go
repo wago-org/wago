@@ -622,6 +622,10 @@ func (e *irEmitter) destFP(nd *irNode, scratch Reg) Reg {
 
 func (e *irEmitter) commitFP(nd *irNode, r Reg) {
 	if nd.physReg == regNone && nd.homeSlot >= 0 {
+		if e.skipSpillStore && r == 0 {
+			e.xmm0Val = e.curEmitNode
+			return
+		}
 		e.f.a.FStoreDisp(RSP, e.spillOff(nd.homeSlot), r, true)
 		if r == 0 {
 			e.xmm0Val = e.curEmitNode
@@ -3022,8 +3026,8 @@ func (e *irEmitter) emitNode(nid uint16) {
 		}
 		aNd := &e.ir.nodes[nd.arg0]
 		bNd := &e.ir.nodes[nd.arg1]
-		aSpilled := aNd.physReg == regNone && !aNd.op.isConst() && aNd.homeSlot >= 0
-		bSpilled := bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0
+		aSpilled := aNd.physReg == regNone && !aNd.op.isConst() && aNd.homeSlot >= 0 && nd.arg0 != e.xmm0Val && nd.arg0 != e.xmm1Val
+		bSpilled := bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 && nd.arg1 != e.xmm0Val && nd.arg1 != e.xmm1Val
 		d := e.destFP(nd, 0)
 		if e.f.cpuHas(shared.AMD64AVX) {
 			if e.fused[nd.arg1] || (comm && e.fused[nd.arg0]) {
@@ -3056,8 +3060,14 @@ func (e *irEmitter) emitNode(nid uint16) {
 				r1 := e.loadFP(nd.arg1, 0)
 				a.VFMemDisp(sseOp, d, r1, RSP, e.spillOff(aNd.homeSlot), f64)
 			} else {
-				r0 := e.loadFP(nd.arg0, 0)
-				r1 := e.loadFP(nd.arg1, 1)
+				var r0, r1 Reg
+				if bNd.physReg == regNone && e.xmm0Val == nd.arg1 && nd.arg0 != nd.arg1 {
+					r1 = e.loadFP(nd.arg1, 0)
+					r0 = e.loadFP(nd.arg0, 1)
+				} else {
+					r0 = e.loadFP(nd.arg0, 0)
+					r1 = e.loadFP(nd.arg1, 1)
+				}
 				switch sseOp {
 				case 0x58:
 					a.VFAdd(d, r0, r1, f64)
@@ -6061,6 +6071,32 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 						if nx.arg0 == nid && nx.arg1 != railIRNoVal && ir.nodes[nx.arg1].op.isConst() {
 							e.skipSpillStore = true
 						}
+					}
+				}
+			}
+			if nd.physReg == regNone && nd.homeSlot >= 0 && (nd.typ == mtF32 || nd.typ == mtF64) && e.useCount[nid] == 1 {
+				switch nd.op {
+				case irLoad, irF32Add, irF64Add, irF32Sub, irF64Sub, irF32Mul, irF64Mul, irF32Div, irF64Div,
+					irF32Abs, irF64Abs, irF32Neg, irF64Neg, irF32Sqrt, irF64Sqrt,
+					irF32DemoteF64, irF64PromoteF32:
+					for nj := ni + 1; nj < len(b.nodes); nj++ {
+						nxID := b.nodes[nj]
+						nx := &ir.nodes[nxID]
+						if nx.dead || nx.remat || e.fused[nxID] || nx.op == irParam || nx.op == irPhi || nx.op == irNop {
+							continue
+						}
+						noFused := (nx.arg0 == railIRNoVal || !e.fused[nx.arg0]) && (nx.arg1 == railIRNoVal || !e.fused[nx.arg1])
+						switch nx.op {
+						case irF32Add, irF64Add, irF32Sub, irF64Sub, irF64Mul, irF32Div, irF64Div:
+							if noFused && (nx.arg0 == nid || nx.arg1 == nid) {
+								e.skipSpillStore = true
+							}
+						case irF32Abs, irF64Abs, irF32Neg, irF64Neg, irF32Sqrt, irF64Sqrt, irF32DemoteF64, irF64PromoteF32:
+							if nx.arg0 == nid {
+								e.skipSpillStore = true
+							}
+						}
+						break
 					}
 				}
 			}
