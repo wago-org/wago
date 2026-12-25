@@ -3695,6 +3695,67 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		}
 	}
 
+	// Fold select(0, b, cmp) -> and(b, !cmp) and select(b, 1, cmp) -> or(b, !cmp)
+	// when b is 0/1 and cmp is an invertible integer comparison (runs after nested
+	// guarded select simplification so it never interferes with ub[]/nNodes checks).
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		for ni := 0; ni < len(b.nodes); ni++ {
+			if len(f.nodes) >= railIRMaxNodes-8 {
+				break
+			}
+			nid := b.nodes[ni]
+			if int(nid) >= nNodes {
+				continue
+			}
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op != irSelect || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal || nd.arg2 == railIRNoVal {
+				continue
+			}
+			if int(nd.arg0) >= nNodes || int(nd.arg1) >= nNodes || int(nd.arg2) >= nNodes {
+				continue
+			}
+			a0, a1, cond := nd.arg0, nd.arg1, nd.arg2
+			if inv := invertIntCmpOp(f.nodes[cond].op); inv != irNop && ub[cond] >= 0 && ub[cond] <= 1 {
+				if f.nodes[a0].op == irConstI32 && f.nodes[a0].imm64 == 0 && ub[a1] >= 0 && ub[a1] <= 1 {
+					cn := f.nodes[cond]
+					invID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: inv, typ: mtI32, arg0: cn.arg0, arg1: cn.arg1, arg2: railIRNoVal,
+						block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					b.nodes = append(b.nodes, 0)
+					copy(b.nodes[ni+1:], b.nodes[ni:])
+					b.nodes[ni] = invID
+					ni++
+					nd = &f.nodes[nid]
+					nd.op = irI32And
+					nd.arg0 = a1
+					nd.arg1 = invID
+					nd.arg2 = railIRNoVal
+					foldedBoolSel = true
+				} else if f.nodes[a1].op == irConstI32 && f.nodes[a1].imm64 == 1 && ub[a0] >= 0 && ub[a0] <= 1 {
+					cn := f.nodes[cond]
+					invID := uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: inv, typ: mtI32, arg0: cn.arg0, arg1: cn.arg1, arg2: railIRNoVal,
+						block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					b.nodes = append(b.nodes, 0)
+					copy(b.nodes[ni+1:], b.nodes[ni:])
+					b.nodes[ni] = invID
+					ni++
+					nd = &f.nodes[nid]
+					nd.op = irI32Or
+					nd.arg0 = a0
+					nd.arg1 = invID
+					nd.arg2 = railIRNoVal
+					foldedBoolSel = true
+				}
+			}
+		}
+	}
+
 	// Branch-refined non-negativity: if a single-pred block `s` is only entered
 	// when `x >=s 0` (e.g. `if (x > 0)` / `while (x > 0 && y > 0)`), then `x` is
 	// known non-negative in `s` and every block dominated by `s`!
