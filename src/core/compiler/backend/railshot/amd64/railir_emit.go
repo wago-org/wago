@@ -4311,6 +4311,12 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 		return
 	}
 
+	if e.shrinkWrapCalls {
+		e.f.skipFence = false
+		e.f.emitStackFenceCheck(RBX, RAX)
+		e.f.skipFence = true
+	}
+
 	var gpMovesBuf [8]irParMove
 	var fpMovesBuf [8]irParMove
 	gpMoves := gpMovesBuf[:0]
@@ -4343,9 +4349,6 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 
 	if e.shrinkWrapCalls {
 		e.f.a.SubRsp(8)
-		e.f.skipFence = false
-		e.f.emitStackFenceCheck(RBX, RAX)
-		e.f.skipFence = true
 	}
 	callOff := e.f.a.CallRel32()
 	e.f.relocs = append(e.f.relocs, callReloc{
