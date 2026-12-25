@@ -9477,6 +9477,10 @@ func tryCompileRailIR(
 				if ir.mergeSinglePredBlocks() {
 					idomValid = false
 				}
+				if ir.foldSelectBranches() {
+					ir.runDCE()
+					ir.runLocalCSE()
+				}
 			}
 		}
 		if ir.distributeLoopAddrShifts() {
