@@ -49,6 +49,7 @@ type neonRedLoadSpec struct {
 	nodeID   uint16
 	memKind  uint8  // irMemI8U, irMemI8S, irMemI16U, irMemI16S, irMemI32
 	elemSz   int64  // 1, 2, or 4
+	usePtrB  bool   // true if indexed by ptrBPhiID instead of idxPhiID
 	baseNode uint16 // railIRNoVal if pure const base
 	hostBase uint16 // railIRNoVal unless irMemConstBaseFlag
 	off      int64  // constant byte offset (can be signed from i32.add/sub)
@@ -60,8 +61,10 @@ type neonRedDAGPlan struct {
 	twoBlock  bool
 	idxPhiID  uint16
 	idxNextID uint16
-	step      int64 // +1 (element index) or +4 (byte pointer for i32)
-	cmpOp     irOp  // irI32LtS, irI32LtU, irI32Ne
+	ptrBPhiID uint16 // optional 2nd stepping (+1 or +4) pointer Phi (railIRNoVal if none)
+	step      int64  // +1 (element index) or +4 (byte pointer for i32)
+	ptrBStep  int64  // +1 or +4 when ptrBPhiID != railIRNoVal
+	cmpOp     irOp   // irI32LtS, irI32LtU, irI32Ne
 	limNode   uint16
 	nAcc      int
 	accs      [4]neonRedAccSpec
@@ -184,9 +187,6 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 		if pnd.dead || pnd.op != irPhi {
 			continue
 		}
-		if pnd.typ != mtI32 && pnd.typ != mtI64 {
-			return plan, false
-		}
 		p := &f.phis[pnd.arg0]
 		var initV, nextV uint16 = railIRNoVal, railIRNoVal
 		for k := uint16(0); k < p.inCount; k++ {
@@ -197,12 +197,18 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 				nextV = inp.val
 			}
 		}
+		if nextV == pnid {
+			continue
+		}
+		if pnd.typ != mtI32 && pnd.typ != mtI64 {
+			return plan, false
+		}
 		if initV == railIRNoVal || nextV == railIRNoVal {
 			return plan, false
 		}
 		phis = append(phis, phiInfo{id: pnid, initV: initV, nextV: nextV})
 	}
-	if len(phis) < 2 || len(phis) > 5 {
+	if len(phis) < 2 || len(phis) > 6 {
 		return plan, false
 	}
 
@@ -325,6 +331,9 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 			if rn.dead {
 				return 0, railIRNoVal, railIRNoVal, false
 			}
+			if rn.typ == mtI32 {
+				return neonRedSumU64, rhs, railIRNoVal, true
+			}
 			switch rn.op {
 			case irI64ExtendI32U:
 				if rn.arg0 != railIRNoVal {
@@ -336,10 +345,23 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 				}
 			case irI64Mul:
 				if rn.arg0 != railIRNoVal && rn.arg1 != railIRNoVal {
-					a0, a1 := &f.nodes[rn.arg0], &f.nodes[rn.arg1]
-					if !a0.dead && !a1.dead && a0.op == irI64ExtendI32U && a1.op == irI64ExtendI32U &&
-						a0.arg0 != railIRNoVal && a1.arg0 != railIRNoVal {
-						return neonRedSumMulU64, a0.arg0, a1.arg0, true
+					unwrapU32 := func(id uint16) (uint16, bool) {
+						n := &f.nodes[id]
+						if n.dead {
+							return railIRNoVal, false
+						}
+						if n.op == irI64ExtendI32U && n.arg0 != railIRNoVal {
+							return n.arg0, true
+						}
+						if n.typ == mtI32 {
+							return id, true
+						}
+						return railIRNoVal, false
+					}
+					if u0, ok0 := unwrapU32(rn.arg0); ok0 {
+						if u1, ok1 := unwrapU32(rn.arg1); ok1 {
+							return neonRedSumMulU64, u0, u1, true
+						}
 					}
 				}
 			}
@@ -420,10 +442,30 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 		return 0, railIRNoVal, railIRNoVal, false
 	}
 
-	// Match each non-IV Phi as an accumulator (unconditional or predicated via irSelect).
+	// Identify optional 2nd stepping Phi (ptrB += 1 or 4) and match remaining Phis as accumulators.
+	ptrBSlot := -1
+	ptrBPhiID := uint16(railIRNoVal)
+	ptrBStep := int64(0)
 	for pi, ph := range phis {
 		if pi == idxSlot {
 			continue
+		}
+		if ptrBSlot < 0 && f.nodes[ph.id].typ == mtI32 {
+			nn := &f.nodes[ph.nextV]
+			if !nn.dead && nn.block == bodyID && nn.op == irI32Add {
+				var st int64
+				if nn.arg0 == ph.id && f.nodes[nn.arg1].op == irConstI32 {
+					st = int64(int32(f.nodes[nn.arg1].imm64))
+				} else if nn.arg1 == ph.id && f.nodes[nn.arg0].op == irConstI32 {
+					st = int64(int32(f.nodes[nn.arg0].imm64))
+				}
+				if st == 1 || st == 4 {
+					ptrBSlot = pi
+					ptrBPhiID = ph.id
+					ptrBStep = st
+					continue
+				}
+			}
 		}
 		if plan.nAcc >= len(plan.accs) {
 			return plan, false
@@ -459,6 +501,11 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 		}
 		return plan, false
 	}
+	if plan.nAcc == 0 {
+		return plan, false
+	}
+	plan.ptrBPhiID = ptrBPhiID
+	plan.ptrBStep = ptrBStep
 
 	// Match a contiguous load address: linear function of idxPhi with stride == elemSz * step.
 	matchLoadAddr := func(ldID uint16) (neonRedLoadSpec, bool) {
@@ -485,93 +532,104 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 			sp.off = int64(ld.imm32)
 		}
 
-		// Want effective byte offset = base + idxPhi * wantScale + off.
-		// When step == 1: wantScale == elemSz.
-		// When step == 4: only elemSz == 4, wantScale == 1 (idxPhi is byte ptr!).
-		wantScale := elemSz
-		if step == 4 {
-			if elemSz != 4 {
-				return sp, false
+		// Match against either idxPhi (usePtrB=false) or ptrBPhi (usePtrB=true).
+		tryMatchIV := func(ivPhi uint16, ivStep int64, usePtrB bool) (neonRedLoadSpec, bool) {
+			cand := sp
+			cand.usePtrB = usePtrB
+			wantScale := elemSz
+			if ivStep == 4 {
+				if elemSz != 4 {
+					return cand, false
+				}
+				wantScale = 1
 			}
-			wantScale = 1
-		}
 
-		// Peel additions of loop-invariant bases/constants around the scaled index.
-		var cur uint16 = ld.arg0
-		var foundIdx bool
-		var base uint16 = railIRNoVal
-		if flags&irMemScaledIdxFlag != 0 {
-			// arg0 is already shifted by log2(elemSz) implicitly!
-			if cur == idxPhi && step == 1 {
-				foundIdx = true
-			} else {
-				return sp, false
-			}
-		}
-		for steps := 0; !foundIdx && steps < 4; steps++ {
-			cn := &f.nodes[cur]
-			if cn.dead {
-				return sp, false
-			}
-			if cur == idxPhi {
-				if wantScale != 1 {
-					return sp, false
+			// Peel additions of loop-invariant bases/constants around the scaled index.
+			var cur uint16 = ld.arg0
+			var foundIdx bool
+			var base uint16 = railIRNoVal
+			if flags&irMemScaledIdxFlag != 0 {
+				// arg0 is already shifted by log2(elemSz) implicitly!
+				if cur == ivPhi && ivStep == 1 {
+					foundIdx = true
+				} else {
+					return cand, false
 				}
-				foundIdx = true
-				break
 			}
-			if cn.op == irI32Shl && cn.arg0 == idxPhi && f.nodes[cn.arg1].op == irConstI32 {
-				sh := uint32(f.nodes[cn.arg1].imm64) & 31
-				if int64(1)<<sh == wantScale {
+			for steps := 0; !foundIdx && steps < 4; steps++ {
+				cn := &f.nodes[cur]
+				if cn.dead {
+					return cand, false
+				}
+				if cur == ivPhi {
+					if wantScale != 1 {
+						return cand, false
+					}
 					foundIdx = true
 					break
 				}
-				return sp, false
+				if cn.op == irI32Shl && cn.arg0 == ivPhi && f.nodes[cn.arg1].op == irConstI32 {
+					sh := uint32(f.nodes[cn.arg1].imm64) & 31
+					if int64(1)<<sh == wantScale {
+						foundIdx = true
+						break
+					}
+					return cand, false
+				}
+				if cn.op == irI32Mul {
+					if cn.arg0 == ivPhi && f.nodes[cn.arg1].op == irConstI32 && int64(int32(f.nodes[cn.arg1].imm64)) == wantScale {
+						foundIdx = true
+						break
+					}
+					if cn.arg1 == ivPhi && f.nodes[cn.arg0].op == irConstI32 && int64(int32(f.nodes[cn.arg0].imm64)) == wantScale {
+						foundIdx = true
+						break
+					}
+				}
+				if cn.op == irI32Add && cn.block == bodyID {
+					a0, a1 := &f.nodes[cn.arg0], &f.nodes[cn.arg1]
+					if a1.op == irConstI32 {
+						cand.off += int64(int32(a1.imm64))
+						cur = cn.arg0
+						continue
+					}
+					if a0.op == irConstI32 {
+						cand.off += int64(int32(a0.imm64))
+						cur = cn.arg1
+						continue
+					}
+					// One side loop-invariant base, other side index expression.
+					if !inLoop(a0.block) && base == railIRNoVal {
+						base = cn.arg0
+						cur = cn.arg1
+						continue
+					}
+					if !inLoop(a1.block) && base == railIRNoVal {
+						base = cn.arg1
+						cur = cn.arg0
+						continue
+					}
+				}
+				return cand, false
 			}
-			if cn.op == irI32Mul {
-				if cn.arg0 == idxPhi && f.nodes[cn.arg1].op == irConstI32 && int64(int32(f.nodes[cn.arg1].imm64)) == wantScale {
-					foundIdx = true
-					break
-				}
-				if cn.arg1 == idxPhi && f.nodes[cn.arg0].op == irConstI32 && int64(int32(f.nodes[cn.arg0].imm64)) == wantScale {
-					foundIdx = true
-					break
-				}
+			if !foundIdx {
+				return cand, false
 			}
-			if cn.op == irI32Add && cn.block == bodyID {
-				a0, a1 := &f.nodes[cn.arg0], &f.nodes[cn.arg1]
-				if a1.op == irConstI32 {
-					sp.off += int64(int32(a1.imm64))
-					cur = cn.arg0
-					continue
-				}
-				if a0.op == irConstI32 {
-					sp.off += int64(int32(a0.imm64))
-					cur = cn.arg1
-					continue
-				}
-				// One side loop-invariant base, other side index expression.
-				if !inLoop(a0.block) && base == railIRNoVal {
-					base = cn.arg0
-					cur = cn.arg1
-					continue
-				}
-				if !inLoop(a1.block) && base == railIRNoVal {
-					base = cn.arg1
-					cur = cn.arg0
-					continue
-				}
+			if cand.off < 0 || cand.off > 0x7FFF_0000 {
+				return cand, false
 			}
-			return sp, false
+			cand.baseNode = base
+			return cand, true
 		}
-		if !foundIdx {
-			return sp, false
+		if res, ok := tryMatchIV(idxPhi, step, false); ok {
+			return res, true
 		}
-		if sp.off < 0 || sp.off > 0x7FFF_0000 {
-			return sp, false
+		if ptrBPhiID != railIRNoVal {
+			if res, ok := tryMatchIV(ptrBPhiID, ptrBStep, true); ok {
+				return res, true
+			}
 		}
-		sp.baseNode = base
-		return sp, true
+		return sp, false
 	}
 
 	// Recursively validate and topologically order the DAG for all accumulator exprs and conds.
@@ -581,8 +639,8 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 		if v == railIRNoVal || int(v) >= len(f.nodes) {
 			return false
 		}
-		if isAccPhi[v] {
-			// Accumulator cannot feed into expression DAG (except at the top-level reduction op).
+		if isAccPhi[v] || (ptrBPhiID != railIRNoVal && v == ptrBPhiID) {
+			// Accumulator / secondary pointer IV cannot feed directly into expression DAG.
 			return false
 		}
 		if visited[v] {
@@ -688,10 +746,17 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 	a := e.f.a
 	f := e.ir
 
-	// Require idxPhi, all accPhis, limNode (if non-const), and all load bases in GP registers.
+	// Require idxPhi, ptrBPhi (if any), all accPhis, limNode (if non-const), and all load bases in GP registers.
 	idxReg := f.nodes[plan.idxPhiID].physReg
 	if idxReg == regNone {
 		return -1
+	}
+	var ptrBReg a64.Reg = regNone
+	if plan.ptrBPhiID != railIRNoVal {
+		ptrBReg = f.nodes[plan.ptrBPhiID].physReg
+		if ptrBReg == regNone {
+			return -1
+		}
 	}
 	var accRegs [4]a64.Reg
 	for i := 0; i < plan.nAcc; i++ {
@@ -739,8 +804,11 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 	// Reserve free GP scratch regs (cntGP for loop counter, tmpGP for address/imm)
 	// and free FP/NEON registers not live at loop entry (via persistent liveRegsAtLoopEntry!).
 	liveGP, liveFP := e.liveRegsAtLoopEntry(bid)
-	// Also mark idxReg, limReg, accRegs, load bases, and DAG invariants as live GP.
+	// Also mark idxReg, ptrBReg, limReg, accRegs, load bases, and DAG invariants as live GP.
 	liveGP |= 1 << uint(idxReg)
+	if ptrBReg != regNone {
+		liveGP |= 1 << uint(ptrBReg)
+	}
 	if !limIsConst {
 		liveGP |= 1 << uint(limReg)
 	}
@@ -928,7 +996,14 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			}
 			if okAll {
 				_ = checkPhiCoalesced(plan.idxPhiID)
-				for i := 0; i < plan.nAcc; i++ {
+				if plan.ptrBPhiID != railIRNoVal {
+					if f.nodes[plan.ptrBPhiID].homeSlot != railIRNoSlot {
+						okAll = false
+					} else {
+						_ = checkPhiCoalesced(plan.ptrBPhiID)
+					}
+				}
+				for i := 0; i < plan.nAcc && okAll; i++ {
 					if f.nodes[plan.accs[i].phiID].homeSlot != railIRNoSlot {
 						okAll = false
 						break
@@ -1032,25 +1107,31 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 	// uint64(startAddr) + uint64(count)*uint64(elemSz) <= 0x1_0000_0000
 	// (equivalently (uint64(startAddr) + uint64(count-1)*elemSz + (elemSz-1)) >> 32 == 0).
 	for _, ld := range plan.loads {
+		ldIdxReg := idxReg
+		ldStep := plan.step
+		if ld.usePtrB {
+			ldIdxReg = ptrBReg
+			ldStep = plan.ptrBStep
+		}
 		scale := ld.elemSz
-		if plan.step == 4 {
+		if ldStep == 4 {
 			scale = 1
 		}
 		if ld.baseNode != railIRNoVal {
 			a.MovReg32(cntGP, f.nodes[ld.baseNode].physReg)
 			if scale == 1 {
-				a.Add32(cntGP, cntGP, idxReg)
+				a.Add32(cntGP, cntGP, ldIdxReg)
 			} else if scale == 2 {
-				a.AddShiftedReg(cntGP, cntGP, idxReg, a64.RegShiftLSL, 1, true)
+				a.AddShiftedReg(cntGP, cntGP, ldIdxReg, a64.RegShiftLSL, 1, true)
 			} else {
-				a.AddShiftedReg(cntGP, cntGP, idxReg, a64.RegShiftLSL, 2, true)
+				a.AddShiftedReg(cntGP, cntGP, ldIdxReg, a64.RegShiftLSL, 2, true)
 			}
 		} else if scale == 1 {
-			a.MovReg32(cntGP, idxReg)
+			a.MovReg32(cntGP, ldIdxReg)
 		} else if scale == 2 {
-			a.LslImm(cntGP, idxReg, 1, true)
+			a.LslImm(cntGP, ldIdxReg, 1, true)
 		} else {
-			a.LslImm(cntGP, idxReg, 2, true)
+			a.LslImm(cntGP, ldIdxReg, 2, true)
 		}
 		if ld.off != 0 {
 			if ld.off > 0 && ld.off <= 4095 {
@@ -1145,26 +1226,32 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		if !ok {
 			continue
 		}
+		ldIdxReg := idxReg
+		ldStep := plan.step
+		if ld.usePtrB {
+			ldIdxReg = ptrBReg
+			ldStep = plan.ptrBStep
+		}
 		scale := ld.elemSz
-		if plan.step == 4 {
+		if ldStep == 4 {
 			scale = 1
 		}
 		if ld.baseNode != railIRNoVal {
 			a.MovReg32(a64.X17, f.nodes[ld.baseNode].physReg)
 			if scale == 1 {
-				a.Add32(a64.X17, a64.X17, idxReg)
+				a.Add32(a64.X17, a64.X17, ldIdxReg)
 			} else if scale == 2 {
-				a.AddShiftedReg(a64.X17, a64.X17, idxReg, a64.RegShiftLSL, 1, true)
+				a.AddShiftedReg(a64.X17, a64.X17, ldIdxReg, a64.RegShiftLSL, 1, true)
 			} else {
-				a.AddShiftedReg(a64.X17, a64.X17, idxReg, a64.RegShiftLSL, 2, true)
+				a.AddShiftedReg(a64.X17, a64.X17, ldIdxReg, a64.RegShiftLSL, 2, true)
 			}
 		} else {
 			if scale == 1 {
-				a.MovReg32(a64.X17, idxReg)
+				a.MovReg32(a64.X17, ldIdxReg)
 			} else if scale == 2 {
-				a.LslImm(a64.X17, idxReg, 1, true)
+				a.LslImm(a64.X17, ldIdxReg, 1, true)
 			} else {
-				a.LslImm(a64.X17, idxReg, 2, true)
+				a.LslImm(a64.X17, ldIdxReg, 2, true)
 			}
 		}
 		if ld.off != 0 {
@@ -1188,8 +1275,14 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			switch nd.op {
 			case irLoad:
 				ld := loadMap[nid]
+				ldIdxReg := idxReg
+				ldStep := plan.step
+				if ld.usePtrB {
+					ldIdxReg = ptrBReg
+					ldStep = plan.ptrBStep
+				}
 				scale := ld.elemSz
-				if plan.step == 4 {
+				if ldStep == 4 {
 					scale = 1
 				}
 				effOff := ld.off + laneByteOff*ld.elemSz
@@ -1200,12 +1293,12 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 					disp = int32(laneByteOff * ld.elemSz)
 				} else if ld.baseNode == railIRNoVal && effOff >= 0 && effOff <= 4095 && (effOff%16 == 0 || (ld.memKind != irMemI32 && effOff%8 == 0)) {
 					if scale == 1 {
-						a.AddExtUXTW(a64.X16, a64.X26, idxReg)
+						a.AddExtUXTW(a64.X16, a64.X26, ldIdxReg)
 					} else if scale == 2 {
-						a.LslImm(a64.X17, idxReg, 1, true)
+						a.LslImm(a64.X17, ldIdxReg, 1, true)
 						a.AddExtUXTW(a64.X16, a64.X26, a64.X17)
 					} else {
-						a.LslImm(a64.X17, idxReg, 2, true)
+						a.LslImm(a64.X17, ldIdxReg, 2, true)
 						a.AddExtUXTW(a64.X16, a64.X26, a64.X17)
 					}
 					disp = int32(effOff)
@@ -1213,19 +1306,19 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 					if ld.baseNode != railIRNoVal {
 						a.MovReg32(a64.X17, f.nodes[ld.baseNode].physReg)
 						if scale == 1 {
-							a.Add32(a64.X17, a64.X17, idxReg)
+							a.Add32(a64.X17, a64.X17, ldIdxReg)
 						} else if scale == 2 {
-							a.AddShiftedReg(a64.X17, a64.X17, idxReg, a64.RegShiftLSL, 1, true)
+							a.AddShiftedReg(a64.X17, a64.X17, ldIdxReg, a64.RegShiftLSL, 1, true)
 						} else {
-							a.AddShiftedReg(a64.X17, a64.X17, idxReg, a64.RegShiftLSL, 2, true)
+							a.AddShiftedReg(a64.X17, a64.X17, ldIdxReg, a64.RegShiftLSL, 2, true)
 						}
 					} else {
 						if scale == 1 {
-							a.MovReg32(a64.X17, idxReg)
+							a.MovReg32(a64.X17, ldIdxReg)
 						} else if scale == 2 {
-							a.LslImm(a64.X17, idxReg, 1, true)
+							a.LslImm(a64.X17, ldIdxReg, 1, true)
 						} else {
-							a.LslImm(a64.X17, idxReg, 2, true)
+							a.LslImm(a64.X17, ldIdxReg, 2, true)
 						}
 					}
 					if effOff != 0 {
@@ -1441,7 +1534,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		emitDAGChunk(4, &vAccB)
 	}
 
-	// Advance idxReg by 4*step (1x) or 8*step (2x) (and vIdx if idxPhi is in dagReg).
+	// Advance idxReg (and ptrBReg) by 4*step (1x) or 8*step (2x) (and vIdx if idxPhi is in dagReg).
 	adv := uint32(4 * plan.step)
 	if unroll2x {
 		adv = uint32(8 * plan.step)
@@ -1450,6 +1543,9 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 	vl := int64(4)
 	if unroll2x {
 		vl = 8
+	}
+	if ptrBReg != regNone {
+		a.AddImm32(ptrBReg, ptrBReg, uint32(vl*plan.ptrBStep))
 	}
 	for _, ld := range plan.loads {
 		if ptrR, ok := loadPtrReg[ld.nodeID]; ok {
