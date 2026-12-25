@@ -9214,7 +9214,7 @@ func tryCompileRailIR(
 	// Very large non-GC control-flow graphs put RailIR's loop transforms and
 	// register allocator beyond their bounded admission range. Use Level 1
 	// until those transforms can preserve the full graph's live ranges.
-	if !forceAll && !v6GCMode && len(ir.rpo) > 2048 {
+	if !forceAll && !v6GCMode && ((len(ir.rpo) > 256 && !ir.hasAnyLoop) || len(ir.rpo) > 2048) {
 		return nil, nil, 0, errRailIRFallback
 	}
 	// Defer small pure call-free struct-allocating loops (<= 260B, no arrays)

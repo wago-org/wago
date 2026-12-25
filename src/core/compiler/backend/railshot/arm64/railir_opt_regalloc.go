@@ -737,7 +737,7 @@ func (f *irFunc) foldDominatedBranches() bool {
 		return false
 	}
 	if cap(f.raRPOIdx) < nBlks {
-		f.raRPOIdx = irArenaMake[int](f.arena, nBlks)
+		f.raRPOIdx = irArenaMakeNoZero[int](f.arena, nBlks)
 	} else {
 		f.raRPOIdx = f.raRPOIdx[:nBlks]
 	}
@@ -749,7 +749,7 @@ func (f *irFunc) foldDominatedBranches() bool {
 		rpoIdx[bid] = i
 	}
 	if cap(f.raIdom) < nBlks {
-		f.raIdom = irArenaMake[int](f.arena, nBlks)
+		f.raIdom = irArenaMakeNoZero[int](f.arena, nBlks)
 	} else {
 		f.raIdom = f.raIdom[:nBlks]
 	}
@@ -3249,7 +3249,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 		return false
 	}
 	if cap(f.raRPOIdx) < nBlocks {
-		f.raRPOIdx = irArenaMake[int](f.arena, nBlocks)
+		f.raRPOIdx = irArenaMakeNoZero[int](f.arena, nBlocks)
 	} else {
 		f.raRPOIdx = f.raRPOIdx[:nBlocks]
 	}
@@ -3262,7 +3262,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 	}
 	if !idomValid || len(f.raIdom) != nBlocks {
 		if cap(f.raIdom) < nBlocks {
-			f.raIdom = irArenaMake[int](f.arena, nBlocks)
+			f.raIdom = irArenaMakeNoZero[int](f.arena, nBlocks)
 		} else {
 			f.raIdom = f.raIdom[:nBlocks]
 		}
@@ -3410,7 +3410,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 		if pass > 0 {
 			nBlocks = len(f.blocks)
 			if cap(f.raRPOIdx) < nBlocks {
-				f.raRPOIdx = irArenaMake[int](f.arena, nBlocks)
+				f.raRPOIdx = irArenaMakeNoZero[int](f.arena, nBlocks)
 			} else {
 				f.raRPOIdx = f.raRPOIdx[:nBlocks]
 			}
@@ -3422,7 +3422,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				rpoIdx[bid] = i
 			}
 			if cap(f.raIdom) < nBlocks {
-				f.raIdom = irArenaMake[int](f.arena, nBlocks)
+				f.raIdom = irArenaMakeNoZero[int](f.arena, nBlocks)
 			} else {
 				f.raIdom = f.raIdom[:nBlocks]
 			}
@@ -5522,7 +5522,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 	} else {
 		// Map block ID -> RPO index for dominance/preheader checks.
 		if cap(f.raRPOIdx) < len(f.blocks) {
-			f.raRPOIdx = irArenaMake[int](f.arena, len(f.blocks))
+			f.raRPOIdx = irArenaMakeNoZero[int](f.arena, len(f.blocks))
 		} else {
 			f.raRPOIdx = f.raRPOIdx[:len(f.blocks)]
 		}
@@ -5536,7 +5536,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, calleeClobbers []cal
 
 		// Compute exact immediate dominators (Cooper-Harvey-Kennedy over RPO).
 		if cap(f.raIdom) < len(f.blocks) {
-			f.raIdom = irArenaMake[int](f.arena, len(f.blocks))
+			f.raIdom = irArenaMakeNoZero[int](f.arena, len(f.blocks))
 		} else {
 			f.raIdom = f.raIdom[:len(f.blocks)]
 		}
@@ -9201,7 +9201,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 	}
 	nBlocks := len(f.blocks)
 	if cap(f.raRPOIdx) < nBlocks {
-		f.raRPOIdx = irArenaMake[int](f.arena, nBlocks)
+		f.raRPOIdx = irArenaMakeNoZero[int](f.arena, nBlocks)
 	} else {
 		f.raRPOIdx = f.raRPOIdx[:nBlocks]
 	}
@@ -9613,7 +9613,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 		return
 	}
 	if cap(f.raRPOIdx) < nBlocks {
-		f.raRPOIdx = irArenaMake[int](f.arena, nBlocks)
+		f.raRPOIdx = irArenaMakeNoZero[int](f.arena, nBlocks)
 	} else {
 		f.raRPOIdx = f.raRPOIdx[:nBlocks]
 	}
@@ -9626,7 +9626,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 	}
 	if len(f.raIdom) != nBlocks {
 		if cap(f.raIdom) < nBlocks {
-			f.raIdom = irArenaMake[int](f.arena, nBlocks)
+			f.raIdom = irArenaMakeNoZero[int](f.arena, nBlocks)
 		} else {
 			f.raIdom = f.raIdom[:nBlocks]
 		}
@@ -11050,7 +11050,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	}
 	// 1. Assign linear program positions in RPO order.
 	if cap(f.raRPOIdx) < len(f.blocks) {
-		f.raRPOIdx = irArenaMake[int](f.arena, len(f.blocks))
+		f.raRPOIdx = irArenaMakeNoZero[int](f.arena, len(f.blocks))
 	} else {
 		f.raRPOIdx = f.raRPOIdx[:len(f.blocks)]
 	}
@@ -11143,7 +11143,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	nBlocks := len(f.blocks)
 	words := (nNodes + 63) / 64
 	if cap(f.raValToCross) < nNodes {
-		f.raValToCross = irArenaMake[uint16](f.arena, nNodes)
+		f.raValToCross = irArenaMakeNoZero[uint16](f.arena, nNodes)
 	} else {
 		f.raValToCross = f.raValToCross[:nNodes]
 	}
@@ -17060,7 +17060,7 @@ func (f *irFunc) runV6LoopFreeCSE() {
 		return
 	}
 	if cap(f.raRPOIdx) < len(f.blocks) {
-		f.raRPOIdx = irArenaMake[int](f.arena, len(f.blocks))
+		f.raRPOIdx = irArenaMakeNoZero[int](f.arena, len(f.blocks))
 	} else {
 		f.raRPOIdx = f.raRPOIdx[:len(f.blocks)]
 	}
@@ -17072,7 +17072,7 @@ func (f *irFunc) runV6LoopFreeCSE() {
 		rpoIdx[bid] = i
 	}
 	if cap(f.raIdom) < len(f.blocks) {
-		f.raIdom = irArenaMake[int](f.arena, len(f.blocks))
+		f.raIdom = irArenaMakeNoZero[int](f.arena, len(f.blocks))
 	} else {
 		f.raIdom = f.raIdom[:len(f.blocks)]
 	}
