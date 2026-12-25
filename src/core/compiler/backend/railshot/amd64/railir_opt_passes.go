@@ -764,10 +764,21 @@ func (f *irFunc) scheduleTermCondEarly() {
 func (f *irFunc) forwardLocalGlobals() {
 	var remap map[uint16]uint16
 	var known map[uint32]uint16
+	var entryImm map[uint32]uint16
+	entryBid := uint16(railIRNoBlock)
+	if len(f.rpo) > 0 {
+		entryBid = f.rpo[0]
+	}
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		if len(known) > 0 {
 			clear(known)
+		}
+		for g, v := range entryImm {
+			if known == nil {
+				known = make(map[uint32]uint16, len(entryImm)+4)
+			}
+			known[g] = v
 		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
@@ -776,8 +787,10 @@ func (f *irFunc) forwardLocalGlobals() {
 			}
 			switch nd.op {
 			case irCall, irCallIndirect:
-				if len(known) > 0 {
-					clear(known)
+				for g, v := range known {
+					if int(v) >= len(f.nodes) || f.nodes[v].op != irGlobalGet || f.nodes[v].sub != 1 {
+						delete(known, g)
+					}
 				}
 			case irGlobalSet:
 				if known == nil {
@@ -796,6 +809,12 @@ func (f *irFunc) forwardLocalGlobals() {
 						known = make(map[uint32]uint16, 8)
 					}
 					known[nd.imm32] = nid
+					if bid == entryBid && nd.sub == 1 {
+						if entryImm == nil {
+							entryImm = make(map[uint32]uint16, 8)
+						}
+						entryImm[nd.imm32] = nid
+					}
 				}
 			}
 		}

@@ -192,7 +192,8 @@ type funcHintSidecar struct {
 	sparseGlobals      []shared.GlobalHint
 	residencyShadow    []shared.ResidencyShadowEntry
 	loopIntConsts      []loopIntConstHintEntry
-	privateGlobalOwner []int32
+	privateGlobalOwner   []int32
+	globalInitOnlyWriter []int32
 }
 
 const maxScoredLocals = 512
@@ -667,6 +668,7 @@ func scanBodyInto(body wasm.Expr, nLocals, nGlobals int, selfIdx uint32, h funcH
 				if int(in.Index) < nGlobals {
 					if in.Kind == wasm.InstrGlobalSet {
 						addGlobalHotness(globalHints, in.Index, 2*w)
+						globalHints.MarkWritten(in.Index)
 					} else {
 						addGlobalHotness(globalHints, in.Index, w)
 					}
@@ -1285,6 +1287,7 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 			if int(idx) < s.nGlobals {
 				if op == 0x24 {
 					addGlobalHotness(s.globalHints, idx, 2*weight)
+					s.globalHints.MarkWritten(idx)
 				} else {
 					addGlobalHotness(s.globalHints, idx, weight)
 				}
