@@ -10738,19 +10738,12 @@ func (f *irFunc) splitOuterLoopGaps() {
 	// a single canonical arrLen SSA value across all blocks.
 	f.cseDominatedGCV6Metadata(domIn, domOut)
 
-	if cap(f.raReachEpoch) < nBlocks {
-		f.raReachEpoch = irArenaMake[uint32](f.arena, nBlocks)
-	} else {
-		f.raReachEpoch = f.raReachEpoch[:nBlocks]
-		clear(f.raReachEpoch)
-	}
-	reachEpoch := f.raReachEpoch
+	tmpMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(tmpMark)
+	reachEpoch := irArenaMake[uint32](f.tmpArena, nBlocks)
 	var curReach uint32
-	bfsQ := irArenaCap[uint16](f.arena, max(64, nBlocks))
-	inLoopEpoch := f.raInLoopEpoch[:0]
-	usedOuterEpoch := f.raUsedOuterEpoch[:0]
-	candEpoch := f.raCandEpoch[:0]
-	blockedEpoch := f.raBlockedEpoch[:0]
+	bfsQ := irArenaCap[uint16](f.tmpArena, max(64, nBlocks))
+	var inLoopEpoch, usedOuterEpoch, candEpoch, blockedEpoch []uint32
 	var curNodeEpoch uint32
 	candList := make([]uint16, 0, 32)
 
@@ -10875,14 +10868,10 @@ func (f *irFunc) splitOuterLoopGaps() {
 		// simultaneously live registers inside L (loop Phis + loop-invariant outer uses).
 		nNodes := len(f.nodes)
 		if cap(inLoopEpoch) < nNodes || cap(usedOuterEpoch) < nNodes || cap(candEpoch) < nNodes || cap(blockedEpoch) < nNodes {
-			inLoopEpoch = irArenaMake[uint32](f.arena, nNodes+256)
-			usedOuterEpoch = irArenaMake[uint32](f.arena, nNodes+256)
-			candEpoch = irArenaMake[uint32](f.arena, nNodes+256)
-			blockedEpoch = irArenaMake[uint32](f.arena, nNodes+256)
-			f.raInLoopEpoch = inLoopEpoch
-			f.raUsedOuterEpoch = usedOuterEpoch
-			f.raCandEpoch = candEpoch
-			f.raBlockedEpoch = blockedEpoch
+			inLoopEpoch = irArenaMake[uint32](f.tmpArena, nNodes+256)
+			usedOuterEpoch = irArenaMake[uint32](f.tmpArena, nNodes+256)
+			candEpoch = irArenaMake[uint32](f.tmpArena, nNodes+256)
+			blockedEpoch = irArenaMake[uint32](f.tmpArena, nNodes+256)
 			curNodeEpoch = 0
 		} else {
 			prevLen := len(inLoopEpoch)
