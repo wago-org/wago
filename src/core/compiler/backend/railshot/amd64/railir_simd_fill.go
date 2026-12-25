@@ -635,14 +635,14 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	}
 	idxNd := &e.ir.nodes[plan.idxPhiID]
 	idxReg := idxNd.physReg
-	if idxReg == regNone || idxReg == RAX || idxReg == RCX || idxReg == RDX || idxReg == RSP || idxReg == RBX {
+	if idxReg == regNone || idxReg == RAX || idxReg == RDX || idxReg == RSP || idxReg == RBX {
 		return -1
 	}
 	ptrReg := regNone
 	if plan.ptrPhiID != railIRNoVal {
 		pnd := &e.ir.nodes[plan.ptrPhiID]
 		ptrReg = pnd.physReg
-		if ptrReg == regNone || ptrReg == idxReg || ptrReg == RAX || ptrReg == RCX || ptrReg == RDX || ptrReg == RSP || ptrReg == RBX {
+		if ptrReg == regNone || ptrReg == idxReg || ptrReg == RAX || ptrReg == RDX || ptrReg == RSP || ptrReg == RBX {
 			return -1
 		}
 	}
@@ -692,7 +692,7 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			return -1
 		}
 		if !valNd.typ.isFloat() {
-			if valNd.physReg == idxReg || valNd.physReg == ptrReg || valNd.physReg == RAX || valNd.physReg == RCX || valNd.physReg == RDX {
+			if valNd.physReg == idxReg || valNd.physReg == ptrReg || valNd.physReg == RAX || valNd.physReg == RDX {
 				return -1
 			}
 		} else if valNd.physReg == 0 || valNd.physReg == 1 {
