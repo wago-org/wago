@@ -6464,6 +6464,38 @@ func (f *irFunc) foldUnrolledConstants() bool {
 				if has0 && has1 {
 					setConst64(c0 & c1)
 				}
+			case irI32Eq, irI32Ne, irI32LtS, irI32LeS, irI32GtS, irI32GeS, irI32LtU, irI32LeU, irI32GtU, irI32GeU:
+				if has0 && has1 {
+					u0, u1 := uint32(c0), uint32(c1)
+					var res bool
+					switch nd.op {
+					case irI32Eq:
+						res = u0 == u1
+					case irI32Ne:
+						res = u0 != u1
+					case irI32LtS:
+						res = int32(u0) < int32(u1)
+					case irI32LeS:
+						res = int32(u0) <= int32(u1)
+					case irI32GtS:
+						res = int32(u0) > int32(u1)
+					case irI32GeS:
+						res = int32(u0) >= int32(u1)
+					case irI32LtU:
+						res = u0 < u1
+					case irI32LeU:
+						res = u0 <= u1
+					case irI32GtU:
+						res = u0 > u1
+					case irI32GeU:
+						res = u0 >= u1
+					}
+					if res {
+						setConst32(1)
+					} else {
+						setConst32(0)
+					}
+				}
 			}
 		}
 	}

@@ -6571,9 +6571,12 @@ func tryCompileRailIR(
 				ir.runDCE()
 			}
 		}
-		if ir.foldConstantBoolLoopPhis() {
+		if ir.foldConstantBoolLoopPhis() || ir.foldUnrolledConstants() {
 			ir.foldUnrolledConstants()
 			ir.foldSelectBranches()
+			if ir.threadConstBranchEdges(true) {
+				ir.mergeSinglePredBlocks()
+			}
 			ir.runDCE()
 			ir.runLocalCSE()
 		}
