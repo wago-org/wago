@@ -199,7 +199,47 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			continue
 		}
 
+		preGuaranteesPos := func(nID uint16, isSigned bool) bool {
+			pb := &f.blocks[preID]
+			if pb.term != irTermBranch || pb.termCond == railIRNoVal {
+				return false
+			}
+			var trueEnters bool
+			if pb.succ0 == hdrID && pb.succ1 != hdrID {
+				trueEnters = true
+			} else if pb.succ1 == hdrID && pb.succ0 != hdrID {
+				trueEnters = false
+			} else {
+				return false
+			}
+			pc := &f.nodes[pb.termCond]
+			if pc.dead {
+				return false
+			}
+			op := pc.op
+			if !trueEnters {
+				op = invertIntCmpOp(op)
+			}
+			isZero := func(v uint16) bool {
+				return v != railIRNoVal && int(v) < len(f.nodes) && f.nodes[v].op == irConstI32 && uint32(f.nodes[v].imm64) == 0
+			}
+			if pc.arg0 == nID && isZero(pc.arg1) {
+				if isSigned {
+					return op == irI32GtS
+				}
+				return op == irI32GtU || op == irI32Ne || op == irI32GtS
+			}
+			if pc.arg1 == nID && isZero(pc.arg0) {
+				if isSigned {
+					return op == irI32LtS
+				}
+				return op == irI32LtU || op == irI32Ne || op == irI32LtS
+			}
+			return false
+		}
 		var ivPhi uint16 = railIRNoVal
+		var limNode uint16 = railIRNoVal
+		var limIsConst bool
 		var limVal uint32
 		condNd := &f.nodes[latch.termCond]
 		if condNd.dead || inLoop[condNd.block] != epoch {
@@ -231,9 +271,13 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			if nextNd.dead || nextNd.op != irI32Add || inLoop[nextNd.block] != epoch {
 				continue
 			}
-			isStep1 := (nextNd.arg0 == pnid && f.nodes[nextNd.arg1].op == irConstI32 && uint32(f.nodes[nextNd.arg1].imm64) == 1) ||
-				(nextNd.arg1 == pnid && f.nodes[nextNd.arg0].op == irConstI32 && uint32(f.nodes[nextNd.arg0].imm64) == 1)
-			if !isStep1 {
+			var step int32
+			if nextNd.arg0 == pnid && f.nodes[nextNd.arg1].op == irConstI32 {
+				step = int32(f.nodes[nextNd.arg1].imm64)
+			} else if nextNd.arg1 == pnid && f.nodes[nextNd.arg0].op == irConstI32 {
+				step = int32(f.nodes[nextNd.arg0].imm64)
+			}
+			if step <= 0 || step > 64 {
 				continue
 			}
 			c0 := int32(initNd.imm64)
@@ -245,16 +289,33 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 					cmpOp = invertIntCmpOp(cmpOp)
 				}
 			}
-			if rhs == railIRNoVal || f.nodes[rhs].op != irConstI32 {
+			if rhs == railIRNoVal || (cmpOp != irI32LtS && cmpOp != irI32LtU && cmpOp != irI32Ne) {
 				continue
 			}
-			nS := int32(f.nodes[rhs].imm64)
-			if nS <= c0 || nS <= 0 {
-				continue
-			}
-			if cmpOp == irI32LtS || cmpOp == irI32LtU || cmpOp == irI32Ne {
+			if f.nodes[rhs].op == irConstI32 {
+				nS := int32(f.nodes[rhs].imm64)
+				if nS <= c0 || nS <= 0 {
+					continue
+				}
+				if cmpOp == irI32Ne && (nS-c0)%step != 0 {
+					continue
+				}
+				exactMaxIV := c0 + ((nS-1-c0)/step)*step
+				if exactMaxIV < 0 || exactMaxIV >= 0x7FFF_FFFF {
+					continue
+				}
 				ivPhi = pnid
-				limVal = uint32(nS)
+				limNode = rhs
+				limIsConst = true
+				limVal = uint32(exactMaxIV + 1)
+				break
+			}
+			if step == 1 && c0 == 0 && !f.nodes[rhs].dead && f.nodes[rhs].typ == mtI32 &&
+				inLoop[f.nodes[rhs].block] != epoch && dominates(f.nodes[rhs].block, preID) &&
+				preGuaranteesPos(rhs, cmpOp == irI32LtS) {
+				ivPhi = pnid
+				limNode = rhs
+				limIsConst = false
 				break
 			}
 		}
@@ -382,17 +443,21 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 				lenV = newLd
 			}
 
-			cLim := uint16(len(f.nodes))
-			f.nodes = append(f.nodes, irNode{
-				op: irConstI32, typ: mtI32, imm64: uint64(limVal),
-				arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
-				block: chkID, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
-			})
-			chk.nodes = append(chk.nodes, cLim)
+			boundV := limNode
+			if limIsConst {
+				cLim := uint16(len(f.nodes))
+				f.nodes = append(f.nodes, irNode{
+					op: irConstI32, typ: mtI32, imm64: uint64(limVal),
+					arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+					block: chkID, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+				})
+				chk.nodes = append(chk.nodes, cLim)
+				boundV = cLim
+			}
 
 			cmpID := uint16(len(f.nodes))
 			f.nodes = append(f.nodes, irNode{
-				op: irI32LtU, typ: mtI32, arg0: lenV, arg1: cLim, arg2: railIRNoVal,
+				op: irI32LtU, typ: mtI32, arg0: lenV, arg1: boundV, arg2: railIRNoVal,
 				block: chkID, physReg: regNone, homeSlot: railIRNoSlot,
 			})
 			chk.nodes = append(chk.nodes, cmpID)
