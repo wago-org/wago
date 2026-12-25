@@ -20,6 +20,7 @@ type neonIndexedCopyPlan struct {
 	idxPhiID    uint16
 	idxNextID   uint16
 	step        uint32 // bytes copied per iteration (1, 2, 4, 8, or 16)
+	stepNode    uint16 // railIRNoVal for constant step, or loop-invariant node guarded to +1/-1
 	cmpOp       irOp   // normalized continue condition: irI32Ne, irI32LtU, irI32LtS
 	limNode     uint16 // limit node or railIRNoVal (for != 0)
 	srcInvNode  uint16 // loop-invariant src base node (railIRNoVal if static)
@@ -48,9 +49,11 @@ func (f *irFunc) matchNeonIndexedCopyLoop(hdrID uint16) (neonIndexedCopyPlan, bo
 		return plan, false
 	}
 
-	// Require exactly 1 live stepping mtI32 Phi with positive power-of-2 step in {1, 2, 4, 8, 16}.
+	// Require exactly 1 live stepping mtI32 Phi with positive power-of-2 step in {1, 2, 4, 8, 16},
+	// or a loop-invariant mtI32 stepNode (guarded to +1 / -1 at runtime for bidirectional memmove).
 	var idxPhiID, idxNextID uint16 = railIRNoVal, railIRNoVal
 	var step uint32
+	var stepNode uint16 = railIRNoVal
 	for _, pnid := range b.phis {
 		pnd := &f.nodes[pnid]
 		if pnd.dead || pnd.op != irPhi {
@@ -77,10 +80,23 @@ func (f *irFunc) matchNeonIndexedCopyLoop(hdrID uint16) (neonIndexedCopyPlan, bo
 			return plan, false
 		}
 		var st uint32
+		var stNode uint16 = railIRNoVal
 		if bn.arg0 == pnid && f.nodes[bn.arg1].op == irConstI32 {
 			st = uint32(f.nodes[bn.arg1].imm64)
 		} else if bn.arg1 == pnid && f.nodes[bn.arg0].op == irConstI32 {
 			st = uint32(f.nodes[bn.arg0].imm64)
+		} else if bn.arg0 == pnid && bn.arg1 != railIRNoVal && int(bn.arg1) < len(f.nodes) {
+			on := &f.nodes[bn.arg1]
+			if !on.dead && on.typ == mtI32 && on.block != hdrID {
+				st = 1
+				stNode = bn.arg1
+			}
+		} else if bn.arg1 == pnid && bn.arg0 != railIRNoVal && int(bn.arg0) < len(f.nodes) {
+			on := &f.nodes[bn.arg0]
+			if !on.dead && on.typ == mtI32 && on.block != hdrID {
+				st = 1
+				stNode = bn.arg0
+			}
 		} else {
 			return plan, false
 		}
@@ -90,6 +106,7 @@ func (f *irFunc) matchNeonIndexedCopyLoop(hdrID uint16) (neonIndexedCopyPlan, bo
 		idxPhiID = pnid
 		idxNextID = bv
 		step = st
+		stepNode = stNode
 	}
 	if idxPhiID == railIRNoVal {
 		return plan, false
@@ -145,6 +162,9 @@ func (f *irFunc) matchNeonIndexedCopyLoop(hdrID uint16) (neonIndexedCopyPlan, bo
 		}
 	}
 	if !matchedCond {
+		return plan, false
+	}
+	if stepNode != railIRNoVal && plan.cmpOp != irI32Ne {
 		return plan, false
 	}
 
@@ -371,10 +391,14 @@ func (f *irFunc) matchNeonIndexedCopyLoop(hdrID uint16) (neonIndexedCopyPlan, bo
 	if firstPair || nStores == 0 || nLoads != nStores || mask != uint16((uint32(1)<<step)-1) {
 		return plan, false
 	}
+	if stepNode != railIRNoVal && (nStores != 1 || elemSz != 1 || srcBaseOff != 0 || dstBaseOff != 0) {
+		return plan, false
+	}
 
 	plan.idxPhiID = idxPhiID
 	plan.idxNextID = idxNextID
 	plan.step = step
+	plan.stepNode = stepNode
 	plan.srcInvNode = srcInv
 	plan.srcConstOff = srcBaseOff
 	plan.dstInvNode = dstInv
@@ -429,6 +453,13 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 			return -1
 		}
 	}
+	var stepReg Reg = regNone
+	if plan.stepNode != railIRNoVal {
+		stepReg = e.ir.nodes[plan.stepNode].physReg
+		if isBadGP(stepReg) {
+			return -1
+		}
+	}
 
 	// Find 1 free caller-saved GP reg (for dstPtr; srcPtr uses X1, vCnt uses X17)
 	// and 2 free caller-saved FP regs (for LDP Q / STP Q).
@@ -476,11 +507,17 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 	const chunkBytes uint32 = 32
 	a := e.f.a
 	e.clobberX16()
-	var bailPatches [10]int
+	var bailPatches [24]int
 	nBail := 0
 	addBail := func(at int) {
 		bailPatches[nBail] = at
 		nBail++
+	}
+
+	bwdJump := -1
+	if stepReg != regNone {
+		a.CmpImm32(stepReg, 1)
+		bwdJump = a.Bcond(a64.CondNE)
 	}
 
 	// 1. Compute diff = lim - idx in X17; ensure >= chunkBytes + step bytes remain
@@ -570,6 +607,80 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 	a.SubImm64(X17, X17, 1)
 	cbnzAt := a.Cbnz64(X17)
 	a.PatchBranch19(cbnzAt, vecLoopOff)
+
+	if bwdJump >= 0 {
+		doneFwd := a.Branch()
+		a.PatchBranch19(bwdJump, a.Len())
+
+		// Backward 32B/iter NEON LDP Q + STP Q pre-loop when stepReg == -1
+		// (e.g. Binaryen --lower-bulk-memory memmove when dst > src).
+		a.MovImm32(X16, -1)
+		a.CmpReg32(stepReg, X16)
+		addBail(a.Bcond(a64.CondNE))
+		if limIsConst {
+			if limConst == 0 {
+				a.MovReg32(X17, idxReg)
+			} else {
+				a.MovImm32(X16, int32(limConst))
+				a.Sub32(X17, idxReg, X16)
+			}
+		} else {
+			a.Sub32(X17, idxReg, limReg)
+		}
+		a.CmpImm32(X17, chunkBytes)
+		addBail(a.Bcond(a64.CondLS))
+		a.SubImm32(X17, X17, 1)
+		a.LsrImm32(X17, X17, 5) // X17 = vCnt = (diff - 1) / 32 (>= 1)
+
+		// Guard idxReg >= totalBytes - 1 so [idx-totalBytes+1 .. idx] does not underflow.
+		a.LslImm64(X16, X17, 5)
+		a.SubImm64(X16, X16, 1)
+		a.CmpReg32(idxReg, X16)
+		addBail(a.Bcond(a64.CondCC))
+		a.Sub32(X1, idxReg, X16)
+		a.MovReg32(dstPtrReg, X1)
+		if srcInvReg != regNone {
+			a.Add32(X1, X1, srcInvReg)
+		}
+		if dstInvReg != regNone {
+			a.Add32(dstPtrReg, dstPtrReg, dstInvReg)
+		}
+
+		// Guard against 32-bit wraparound for [srcLow, srcLow+totalBytes) and [dstLow, dstLow+totalBytes).
+		a.LslImm64(X16, X17, 5)
+		a.Add64(X16, X1, X16)
+		a.LsrImm(X16, X16, 32, false)
+		addBail(a.Cbnz64(X16))
+		a.LslImm64(X16, X17, 5)
+		a.Add64(X16, dstPtrReg, X16)
+		a.LsrImm(X16, X16, 32, false)
+		addBail(a.Cbnz64(X16))
+
+		// Backward overlap guard: unsafe ONLY if 0 < (srcLow32 - dstLow32) < 32.
+		a.Sub32(X16, X1, dstPtrReg)
+		a.SubImm32(X16, X16, 1)
+		a.CmpImm32(X16, chunkBytes-1)
+		addBail(a.Bcond(a64.CondCC))
+
+		// Materialize 64-bit host pointers at high end and advance idxReg -= totalBytes.
+		a.LslImm64(X16, X17, 5)
+		a.Add64(X1, linMemReg, X1)
+		a.Add64(X1, X1, X16)
+		a.Add64(dstPtrReg, linMemReg, dstPtrReg)
+		a.Add64(dstPtrReg, dstPtrReg, X16)
+		a.Sub32(idxReg, idxReg, X16)
+
+		bwdLoopOff := a.Len()
+		a.SubImm64(X1, X1, chunkBytes)
+		a.SubImm64(dstPtrReg, dstPtrReg, chunkBytes)
+		a.LdpQ(q0, q1, X1, 0)
+		a.StpQ(q0, q1, dstPtrReg, 0)
+		a.SubImm64(X17, X17, 1)
+		bwdCbnz := a.Cbnz64(X17)
+		a.PatchBranch19(bwdCbnz, bwdLoopOff)
+
+		a.PatchBranch26(doneFwd, a.Len())
+	}
 
 	scalarOff := a.Len()
 	for i := 0; i < nBail; i++ {
