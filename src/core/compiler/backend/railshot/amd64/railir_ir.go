@@ -405,6 +405,7 @@ type irFunc struct {
 	usedCSFP      regMask
 	hasAnyCall    bool
 	hasAnyLoop    bool
+	memMinBytes   uint64
 
 	// Pooled scratch buffers reused across compilations (zero per-function heap allocs).
 	raLiveIn     []uint64
@@ -571,6 +572,7 @@ func resetIRFunc(f *irFunc) *irFunc {
 	f.simdClobFP = 0
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
+	f.memMinBytes = 0
 	return f
 }
 

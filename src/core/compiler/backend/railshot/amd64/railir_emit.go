@@ -5371,6 +5371,17 @@ func tryCompileRailIR(
 	ir.peepholeDeMorgan()
 	ir.peepholeRangeChecks()
 	ir.peepholeBswap32()
+	var memMinBytes uint64
+	if mt, ok := m.MemoryType(0); ok && !mt.Shared {
+		if shift := mt.EffectivePageSizeLog2(); shift <= 32 {
+			if mt.Limits.Min >= (uint64(1) << (32 - shift)) {
+				memMinBytes = 1 << 32
+			} else {
+				memMinBytes = mt.Limits.Min << shift
+			}
+		}
+	}
+	ir.memMinBytes = memMinBytes
 	ir.elimRedundantZeroExt()
 	ir.runDCE()
 	ir.runLocalCSE()
@@ -5445,20 +5456,8 @@ func tryCompileRailIR(
 			ir.mergeSinglePredBlocks()
 		}
 		memBelow4GiB := false
-		var memMinBytes uint64
-		if mt, ok := m.MemoryType(0); ok {
-			if guardMode && mt.MaxByteLimitBelow4GiB() {
-				memBelow4GiB = true
-			}
-			if !mt.Shared {
-				if shift := mt.EffectivePageSizeLog2(); shift <= 32 {
-					if mt.Limits.Min >= (uint64(1) << (32 - shift)) {
-						memMinBytes = 1 << 32
-					} else {
-						memMinBytes = mt.Limits.Min << shift
-					}
-				}
-			}
+		if mt, ok := m.MemoryType(0); ok && guardMode && mt.MaxByteLimitBelow4GiB() {
+			memBelow4GiB = true
 		}
 		ir.lowerLoopConstDivRem()
 		ir.foldKnownBoundOffsets()

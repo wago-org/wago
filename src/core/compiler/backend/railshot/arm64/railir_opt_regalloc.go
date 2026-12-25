@@ -368,8 +368,22 @@ func (f *irFunc) runDCE() {
 			if !nd.op.isPure() && nd.op != irLoad && nd.op != irGlobalGet && nd.op != irMemSize {
 				mark(nid)
 			} else if nd.op == irLoad {
-				// Linear-memory loads may trap OOB; keep them live for exact trap semantics.
-				mark(nid)
+				// Linear-memory loads may trap OOB; keep them live unless provably in-bounds
+				// (constant guest address + load size <= memMinBytes).
+				neverTraps := false
+				if f.memMinBytes > 0 && (nd.sub&irMemConstBaseFlag) == 0 && nd.arg0 != railIRNoVal && int(nd.arg0) < n {
+					aNd := &f.nodes[nd.arg0]
+					if aNd.op == irConstI32 {
+						effAddr := uint64(uint32(aNd.imm64)) + uint64(nd.imm32)
+						sz := uint64(irMemSizeBytes(nd.sub &^ irMemFlagMask))
+						if sz > 0 && effAddr+sz <= f.memMinBytes {
+							neverTraps = true
+						}
+					}
+				}
+				if !neverTraps {
+					mark(nid)
+				}
 			}
 		}
 	}
@@ -4535,7 +4549,16 @@ func (f *irFunc) unrollCountedLoops() bool {
 		} else {
 			continue
 		}
-		if preID == railIRNoBlock || len(hdr.phis) == 0 || len(hdr.phis) > 8 {
+		if preID == railIRNoBlock || len(hdr.phis) == 0 {
+			continue
+		}
+		liveHdrPhis := 0
+		for _, pnid := range hdr.phis {
+			if !f.nodes[pnid].dead {
+				liveHdrPhis++
+			}
+		}
+		if liveHdrPhis == 0 || liveHdrPhis > 8 {
 			continue
 		}
 
