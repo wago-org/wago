@@ -2623,9 +2623,9 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	}
 	maxInlineBlocks := railIRMaxBlocks - 16
 	if !b.v6GCMode {
-		maxInlineBlocks = 960
+		maxInlineBlocks = 2560
 	}
-	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks {
+	if b.inlineDepth < 4 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks {
 		c := &b.m.Code[localIdx]
 		isSelfRec := localIdx == b.funcIdx
 		isRec := isSelfRec
@@ -2827,7 +2827,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// Partial inlining (guarded fast-path outlining): for a larger callee whose
 	// top-level body is `if (pure_guard(args)) { slow_body } [else { fast }] epilogue`,
 	// inline only the cheap guard and branch to `call callee(args)` on the cold path.
-	if !coldSite && !b.v6GCMode && b.allowInline && b.inlineDepth < 3 && b.inlineNodes < maxInlineNodes &&
+	if !coldSite && !b.v6GCMode && b.allowInline && b.inlineDepth < 4 && b.inlineNodes < maxInlineNodes &&
 		len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks &&
 		localIdx != b.funcIdx && len(b.m.Code[localIdx].BodyBytes) > 80 && len(b.m.Code[localIdx].BodyBytes) <= 2048 {
 		isRec := false
