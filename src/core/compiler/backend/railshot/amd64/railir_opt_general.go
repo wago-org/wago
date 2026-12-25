@@ -6219,11 +6219,15 @@ func (f *irFunc) recognizeLowbitLoops() bool {
 		if cn.dead {
 			return railIRNoVal, false
 		}
-		// Unwrap eqz / == 0 / != 0 (including double-negation eqz(eqz(e))) to find the bit-test expression.
-		for unwrap := 0; unwrap < 3 && condID != railIRNoVal && int(condID) < len(f.nodes); unwrap++ {
+		// Unwrap copy / eqz / == 0 / != 0 (including double-negation eqz(eqz(e))) to find the bit-test expression.
+		for unwrap := 0; unwrap < 6 && condID != railIRNoVal && int(condID) < len(f.nodes); unwrap++ {
 			cn = &f.nodes[condID]
 			if cn.dead {
 				return railIRNoVal, false
+			}
+			if cn.op == irCopy && cn.arg0 != railIRNoVal {
+				condID = cn.arg0
+				continue
 			}
 			if cn.op == irI32Eqz && cn.arg0 != railIRNoVal {
 				condID = cn.arg0
@@ -6284,6 +6288,9 @@ func (f *irFunc) recognizeLowbitLoops() bool {
 			if f.nodes[bn.arg1].op == irConstI32 && uint32(f.nodes[bn.arg1].imm64) == 2 {
 				qID = bn.arg0
 			}
+		}
+		for hops := 0; hops < 4 && qID != railIRNoVal && int(qID) < len(f.nodes) && f.nodes[qID].op == irCopy; hops++ {
+			qID = f.nodes[qID].arg0
 		}
 		if qID == railIRNoVal || int(qID) >= len(f.nodes) {
 			return railIRNoVal, false
