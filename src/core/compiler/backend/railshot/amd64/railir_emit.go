@@ -5514,7 +5514,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 }
 
 func sigFitsRailIRWrapperABI(ft *wasm.CompType) bool {
-	if len(ft.Results) > 1 || len(ft.Params) > 32 {
+	if len(ft.Results) > 1 || len(ft.Params) > 64 {
 		return false
 	}
 	for _, pt := range ft.Params {

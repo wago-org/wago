@@ -374,11 +374,16 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 		return false
 	}
 
-	totalNodes := 0
+	liveNodes := 0
 	for i := 0; i < nLoopBlks; i++ {
-		totalNodes += len(f.blocks[loopBlks[i]].nodes)
+		for _, nid := range f.blocks[loopBlks[i]].nodes {
+			nd := &f.nodes[nid]
+			if !nd.dead && !nd.op.isConst() && nd.op != irNop {
+				liveNodes++
+			}
+		}
 	}
-	if totalNodes < 3 || totalNodes > 96 {
+	if liveNodes < 3 || liveNodes > 96 {
 		return plan, false
 	}
 
@@ -1374,7 +1379,12 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 		return plan, false
 	}
 	// Conservative YMM budget check so isSIMDReduceDAGLoop never blocks unrolling when YMMs would overflow.
-	estYMM := nAcc + 1 + nConstInv + 2
+	// Excess const/inv broadcasts spill to stack slots in emitSIMDReduceDAGLoop, so cap their YMM contribution.
+	cappedConstInv := nConstInv
+	if cappedConstInv > 6 {
+		cappedConstInv = 6
+	}
+	estYMM := nAcc + 1 + cappedConstInv + 2
 	if needScratch2 {
 		estYMM++
 	}
