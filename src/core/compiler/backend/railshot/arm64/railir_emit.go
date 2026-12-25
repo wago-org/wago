@@ -2086,6 +2086,10 @@ func nzcvForCond(cc a64.Cond, wantTrue bool) uint8 {
 		return 4 // Z=1
 	case a64.CondNE:
 		return 0 // Z=0
+	case a64.CondMI:
+		return 8 // N=1
+	case a64.CondPL:
+		return 0 // N=0
 	case a64.CondLT:
 		return 8 // N=1,V=0
 	case a64.CondGE:
@@ -2122,6 +2126,18 @@ func (e *irEmitter) emitCondCompareToFlags(v uint16, gateCC a64.Cond, wantTrueIf
 		cc = a64.CondEQ
 		r0 := e.loadGP(nd.arg0, X1)
 		e.f.a.CcmpImm(r0, 0, nzcvForCond(cc, wantTrueIfSkipped), gateCC, false)
+		return cc
+	case irF32Eq, irF32Ne, irF32Lt, irF32Gt, irF32Le, irF32Ge:
+		cc = irFloatCond(nd.op)
+		r0 := e.loadFP(nd.arg0, 1)
+		r1 := e.loadFP(nd.arg1, 15)
+		e.f.a.Fccmp(r0, r1, nzcvForCond(cc, wantTrueIfSkipped), gateCC, false)
+		return cc
+	case irF64Eq, irF64Ne, irF64Lt, irF64Gt, irF64Le, irF64Ge:
+		cc = irFloatCond(nd.op)
+		r0 := e.loadFP(nd.arg0, 1)
+		r1 := e.loadFP(nd.arg1, 15)
+		e.f.a.Fccmp(r0, r1, nzcvForCond(cc, wantTrueIfSkipped), gateCC, true)
 		return cc
 	case irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU:
 		w32 = false
@@ -2615,6 +2631,24 @@ func (e *irEmitter) preferSwapCmpForCCMP(a0, a1 uint16) bool {
 		return false
 	}
 	n0, n1 := &e.ir.nodes[a0], &e.ir.nodes[a1]
+	// For float compares, prefer a comparison against +/-0.0 first so it uses
+	// FCMP #0.0 instead of materializing 0.0 for FCCMP.
+	isFloatZeroCmp := func(n *irNode) bool {
+		if n.arg1 == railIRNoVal || int(n.arg1) >= len(e.ir.nodes) {
+			return false
+		}
+		bn := &e.ir.nodes[n.arg1]
+		if n.op >= irF32Eq && n.op <= irF32Ge && bn.op == irConstF32 && (bn.imm64&0x7FFFFFFF) == 0 {
+			return true
+		}
+		if n.op >= irF64Eq && n.op <= irF64Ge && bn.op == irConstF64 && (bn.imm64&0x7FFFFFFFFFFFFFFF) == 0 {
+			return true
+		}
+		return false
+	}
+	if n0.op >= irF32Eq && n0.op <= irF64Ge && n1.op >= irF32Eq && n1.op <= irF64Ge {
+		return isFloatZeroCmp(n1) && !isFloatZeroCmp(n0)
+	}
 	isSimpleI32Cmp := func(n *irNode) bool {
 		return n.op >= irI32Eq && n.op <= irI32GeU && n.arg1 != railIRNoVal && int(n.arg1) < len(e.ir.nodes) && e.ir.nodes[n.arg1].op == irConstI32
 	}

@@ -82,6 +82,8 @@ func TestEncodings(t *testing.T) {
 		{"ccmp w1,w2,#0,eq", func(a *Asm) { a.CcmpReg(X1, X2, 0, CondEQ, true) }, 0x7a420020},
 		{"ccmp x1,x2,#4,ne", func(a *Asm) { a.CcmpReg(X1, X2, 4, CondNE, false) }, 0xfa421024},
 		{"ccmp w1,#7,#0,eq", func(a *Asm) { a.CcmpImm(X1, 7, 0, CondEQ, true) }, 0x7a470820},
+		{"fccmp s24,s0,#8,ge", func(a *Asm) { a.Fccmp(Reg(24), Reg(0), 8, CondGE, false) }, 0x1e20a708},
+		{"fccmp d26,d28,#0,mi", func(a *Asm) { a.Fccmp(Reg(26), Reg(28), 0, CondMI, true) }, 0x1e7c4740},
 		// multiply
 		{"madd x0,x1,x2,x3", func(a *Asm) { a.Madd64(X0, X1, X2, X3) }, 0x9b020c20},
 		{"madd w0,w1,w2,w3", func(a *Asm) { a.Madd32(X0, X1, X2, X3) }, 0x1b020c20},

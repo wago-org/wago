@@ -12594,9 +12594,19 @@ func (f *irFunc) markPreRegAllocFusions() {
 		cn := &f.nodes[v]
 		return !cn.dead && cn.block == bid && defEpoch[v] == epoch && ((cn.op >= irI32Eq && cn.op <= irI64GeU) || cn.op == irI32Eqz || cn.op == irI64Eqz) && !hasFusedInput(cn)
 	}
+	isCmpLeaf := func(v, bid, epoch uint16) bool {
+		if isIntCmp(v, bid, epoch) {
+			return true
+		}
+		if v == railIRNoVal || int(v) >= n || f.fused[v] || useCount[v] != 1 {
+			return false
+		}
+		cn := &f.nodes[v]
+		return !cn.dead && cn.block == bid && defEpoch[v] == epoch && cn.op >= irF32Eq && cn.op <= irF64Ge && !hasFusedInput(cn)
+	}
 	var canCmpChain func(v, bid, epoch uint16, depth int) bool
 	canCmpChain = func(v, bid, epoch uint16, depth int) bool {
-		if isIntCmp(v, bid, epoch) {
+		if isCmpLeaf(v, bid, epoch) {
 			return true
 		}
 		if depth >= 8 || v == railIRNoVal || int(v) >= n || f.fused[v] || useCount[v] != 1 {
@@ -12606,7 +12616,12 @@ func (f *irFunc) markPreRegAllocFusions() {
 		if cn.dead || cn.block != bid || defEpoch[v] != epoch || (cn.op != irI32Or && cn.op != irI32And) || hasFusedInput(cn) {
 			return false
 		}
-		return canCmpChain(cn.arg0, bid, epoch, depth+1) && isIntCmp(cn.arg1, bid, epoch)
+		// Keep float FCCMP chains short (<=2 chained FCCMPs) so deep 5-way float
+		// predicates don't serialize on NZCV flags.
+		if depth >= 2 && cn.arg1 != railIRNoVal && int(cn.arg1) < n && f.nodes[cn.arg1].op >= irF32Eq && f.nodes[cn.arg1].op <= irF64Ge {
+			return false
+		}
+		return canCmpChain(cn.arg0, bid, epoch, depth+1) && isCmpLeaf(cn.arg1, bid, epoch)
 	}
 	var markCmpChain func(v uint16)
 	markCmpChain = func(v uint16) {

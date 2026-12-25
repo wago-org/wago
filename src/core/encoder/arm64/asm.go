@@ -708,6 +708,16 @@ func (a *Asm) CcmpImm(rn Reg, imm uint8, nzcv uint8, c Cond, w32 bool) {
 	a.word(base | uint32(imm&31)<<16 | uint32(c)<<12 | r(rn)<<5 | uint32(nzcv&15))
 }
 
+// Fccmp conditionally compares floating-point registers Vn and Vm. If c is false,
+// the instruction installs the supplied NZCV value instead.
+func (a *Asm) Fccmp(vn, vm Reg, nzcv uint8, c Cond, f64 bool) {
+	base := uint32(0x1E200400)
+	if f64 {
+		base = 0x1E600400
+	}
+	a.word(base | r(vm)<<16 | uint32(c)<<12 | r(vn)<<5 | uint32(nzcv&15))
+}
+
 // --- Logical (bitmask immediate) ---
 
 // AndImm64 / OrrImm64 / EorImm64 encode a logical operation with a bitmask
