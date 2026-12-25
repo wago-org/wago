@@ -4629,6 +4629,9 @@ func (e *irEmitter) emitDivRem(nid uint16, nd *irNode) {
 		a.TestSelf(divReg, w)
 		e.f.trapIf(condE, trapDivZero)
 	}
+	// DIV/IDIV clobbers both RAX and RDX (including any arg0/arg1 cached by loadGP above).
+	e.raxVal = railIRNoVal
+	e.rdxVal = railIRNoVal
 
 	if signed {
 		if noOvf {
@@ -6103,6 +6106,22 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 						e.raxVal = railIRNoVal
 					}
 					e.rdxVal = railIRNoVal
+				}
+			case irI32DivS, irI32DivU, irI64DivS, irI64DivU,
+				irI32RemS, irI32RemU, irI64RemS, irI64RemU:
+				// Preserve companion quotient/remainder cache set by variable-divisor emitDivRem;
+				// clear scratch caches on constant-divisor early returns.
+				if nd.arg1 != railIRNoVal && ir.nodes[nd.arg1].op.isConst() {
+					if e.raxVal != nid {
+						e.raxVal = railIRNoVal
+					}
+					e.rdxVal = railIRNoVal
+				}
+			case irI32Eqz, irI64Eqz,
+				irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
+				irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU:
+				if nd.physReg == regNone && e.raxVal != nid {
+					e.raxVal = railIRNoVal
 				}
 			default:
 				if e.raxVal != nid {
