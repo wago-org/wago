@@ -9,6 +9,8 @@
 
 package amd64
 
+import "math/bits"
+
 type smallInnerLoop struct {
 	hdrID, b1ID, latchID, e0ID, e1ID uint16
 	hSuccIsB1, latchSucc0Back        bool
@@ -702,7 +704,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 	return unrolledAny
 }
 
-func evalConstIntOp(op irOp, c0, c1 uint64, ok0, ok1 bool) (uint64, bool) {
+func evalConstIntOp(op irOp, sub uint8, c0, c1 uint64, ok0, ok1 bool) (uint64, bool) {
 	b2u := func(b bool) uint64 {
 		if b {
 			return 1
@@ -760,6 +762,17 @@ func evalConstIntOp(op irOp, c0, c1 uint64, ok0, ok1 bool) (uint64, bool) {
 		return uint64(a32 * b32), true
 	case irI64Mul:
 		return c0 * c1, true
+	case irI32Umulh:
+		if sub < 32 {
+			return uint64(uint32((uint64(a32) * uint64(b32)) >> (32 + uint(sub)))), true
+		}
+		return 0, false
+	case irI64Umulh:
+		if sub < 64 {
+			hi, _ := bits.Mul64(c0, c1)
+			return hi >> uint(sub), true
+		}
+		return 0, false
 	case irI32Shl:
 		return uint64(a32 << (b32 & 31)), true
 	case irI32ShrU:
@@ -1052,7 +1065,7 @@ func (f *irFunc) unrollPredicatedBitScanLoops(groupSizes []int) bool {
 				}
 				continue
 			}
-			if val, ok := evalConstIntOp(nd.op, c0, c1, ok0, ok1); ok {
+			if val, ok := evalConstIntOp(nd.op, nd.sub, c0, c1, ok0, ok1); ok {
 				kVal[nid], kOK[nid] = val, true
 				continue
 			}
