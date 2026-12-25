@@ -4343,11 +4343,17 @@ func (f *irFunc) reduceLoopMulIVs(
 }
 
 func (f *irFunc) irKnownLZ32(v uint16) int {
-	if v == railIRNoVal || int(v) >= len(f.nodes) {
+	return f.irKnownLZ32Depth(v, 0)
+}
+
+func (f *irFunc) irKnownLZ32Depth(v uint16, depth int) int {
+	if depth > 3 || v == railIRNoVal || int(v) >= len(f.nodes) {
 		return 0
 	}
 	nd := &f.nodes[v]
 	switch nd.op {
+	case irCopy:
+		return f.irKnownLZ32Depth(nd.arg0, depth+1)
 	case irConstI32:
 		return bits.LeadingZeros32(uint32(nd.imm64))
 	case irI32And:
@@ -4361,6 +4367,37 @@ func (f *irFunc) irKnownLZ32(v uint16) int {
 		if int(nd.arg1) < len(f.nodes) && f.nodes[nd.arg1].op == irConstI32 {
 			return int(f.nodes[nd.arg1].imm64 & 31)
 		}
+	case irI32Shl:
+		if nd.arg1 != railIRNoVal && int(nd.arg1) < len(f.nodes) && f.nodes[nd.arg1].op == irConstI32 {
+			sh := int(f.nodes[nd.arg1].imm64 & 31)
+			if sh == 0 {
+				return f.irKnownLZ32Depth(nd.arg0, depth+1)
+			}
+			if lz := f.irKnownLZ32Depth(nd.arg0, depth+1); lz > sh {
+				return lz - sh
+			}
+		}
+	case irI32Add:
+		if depth < 2 && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && int(nd.arg0) < len(f.nodes) && int(nd.arg1) < len(f.nodes) {
+			var x uint16
+			var c uint32
+			ok := false
+			if f.nodes[nd.arg1].op == irConstI32 {
+				x, c, ok = nd.arg0, uint32(f.nodes[nd.arg1].imm64), true
+			} else if f.nodes[nd.arg0].op == irConstI32 {
+				x, c, ok = nd.arg1, uint32(f.nodes[nd.arg0].imm64), true
+			}
+			if ok {
+				if lz := f.irKnownLZ32Depth(x, depth+1); lz >= 2 {
+					maxX := uint64(0xFFFF_FFFF) >> uint(lz)
+					if sum := maxX + uint64(c); sum <= 0xFFFF_FFFF {
+						return bits.LeadingZeros32(uint32(sum))
+					}
+				}
+			}
+		}
+	case irPhi:
+		return f.irKnownLZ32CountedPhi(v)
 	case irI32Umulh:
 		if nd.sub > 0 && nd.sub < 32 {
 			return int(nd.sub)
@@ -4398,6 +4435,167 @@ func (f *irFunc) irKnownLZ32(v uint16) int {
 	default:
 		if nd.op.isCompare() {
 			return 31
+		}
+	}
+	return 0
+}
+
+// irKnownLZ32CountedPhi derives a conservative leading-zero lower bound for a
+// counted loop induction variable Phi in a 2-predecessor loop header.
+func (f *irFunc) irKnownLZ32CountedPhi(phiID uint16) int {
+	nd := &f.nodes[phiID]
+	if nd.op != irPhi || nd.typ != mtI32 || int(nd.arg0) >= len(f.phis) {
+		return 0
+	}
+	pd := &f.phis[nd.arg0]
+	if pd.inCount != 2 || int(pd.block) >= len(f.blocks) {
+		return 0
+	}
+	hdrID := pd.block
+	hdr := &f.blocks[hdrID]
+	if !hdr.isLoopHdr {
+		return 0
+	}
+	in0 := f.phiInputs[pd.inStart]
+	in1 := f.phiInputs[pd.inStart+1]
+	var extV, backV, backPred uint16
+	var step uint32
+	matchStep := func(v uint16) (uint32, bool) {
+		if v == railIRNoVal || int(v) >= len(f.nodes) {
+			return 0, false
+		}
+		sn := &f.nodes[v]
+		if sn.op != irI32Add || sn.arg0 == railIRNoVal || sn.arg1 == railIRNoVal {
+			return 0, false
+		}
+		if sn.arg0 == phiID && f.nodes[sn.arg1].op == irConstI32 {
+			st := int32(f.nodes[sn.arg1].imm64)
+			if st > 0 && st <= 0x10000 {
+				return uint32(st), true
+			}
+		} else if sn.arg1 == phiID && f.nodes[sn.arg0].op == irConstI32 {
+			st := int32(f.nodes[sn.arg0].imm64)
+			if st > 0 && st <= 0x10000 {
+				return uint32(st), true
+			}
+		}
+		return 0, false
+	}
+	if st, ok := matchStep(in1.val); ok {
+		extV, backPred, backV, step = in0.val, in1.pred, in1.val, st
+	} else if st, ok := matchStep(in0.val); ok {
+		extV, backPred, backV, step = in1.val, in0.pred, in0.val, st
+	} else {
+		return 0
+	}
+	if extV == railIRNoVal || int(extV) >= len(f.nodes) || f.nodes[extV].op != irConstI32 {
+		return 0
+	}
+	initC := uint32(f.nodes[extV].imm64)
+	if initC >= 0x8000_0000 {
+		return 0
+	}
+	if int(backPred) >= len(f.blocks) {
+		return 0
+	}
+	backBlk := &f.blocks[backPred]
+	if backBlk.term == irTermBranch && backBlk.termCond != railIRNoVal && int(backBlk.termCond) < len(f.nodes) &&
+		(backBlk.succ0 == hdrID || backBlk.succ1 == hdrID) {
+		stayTrue := backBlk.succ0 == hdrID
+		cnd := &f.nodes[backBlk.termCond]
+		op := cnd.op
+		var lhs, rhs uint16
+		if cnd.arg0 == backV || cnd.arg0 == phiID {
+			lhs, rhs = cnd.arg0, cnd.arg1
+		} else if cnd.arg1 == backV || cnd.arg1 == phiID {
+			lhs, rhs = cnd.arg1, cnd.arg0
+			switch op {
+			case irI32LtS:
+				op = irI32GtS
+			case irI32LeS:
+				op = irI32GeS
+			case irI32GtS:
+				op = irI32LtS
+			case irI32GeS:
+				op = irI32LeS
+			case irI32LtU:
+				op = irI32GtU
+			case irI32LeU:
+				op = irI32GeU
+			case irI32GtU:
+				op = irI32LtU
+			case irI32GeU:
+				op = irI32LeU
+			}
+		}
+		if lhs == backV && rhs != railIRNoVal && int(rhs) < len(f.nodes) {
+			if !stayTrue {
+				switch op {
+				case irI32LtS:
+					op = irI32GeS
+				case irI32LeS:
+					op = irI32GtS
+				case irI32GtS:
+					op = irI32LeS
+				case irI32GeS:
+					op = irI32LtS
+				case irI32LtU:
+					op = irI32GeU
+				case irI32LeU:
+					op = irI32GtU
+				case irI32GtU:
+					op = irI32LeU
+				case irI32GeU:
+					op = irI32LtU
+				case irI32Eq:
+					op = irI32Ne
+				case irI32Ne:
+					op = irI32Eq
+				default:
+					op = irNop
+				}
+			}
+			if f.nodes[rhs].op == irConstI32 {
+				limC := uint32(f.nodes[rhs].imm64)
+				switch op {
+				case irI32LtS:
+					if int32(limC) > 0 && uint64(initC)+uint64(step) <= 0x7FFF_FFFF && uint64(limC)+uint64(step) <= 0x7FFF_FFFF {
+						maxV := initC
+						if limC-1 > maxV {
+							maxV = limC - 1
+						}
+						return bits.LeadingZeros32(maxV)
+					}
+				case irI32LeS:
+					if int32(limC) >= 0 && uint64(initC)+uint64(step) <= 0x7FFF_FFFF && uint64(limC)+uint64(step) <= 0x7FFF_FFFF {
+						maxV := initC
+						if limC > maxV {
+							maxV = limC
+						}
+						return bits.LeadingZeros32(maxV)
+					}
+				case irI32LtU:
+					if limC > 0 {
+						maxV := initC
+						if limC-1 > maxV {
+							maxV = limC - 1
+						}
+						return bits.LeadingZeros32(maxV)
+					}
+				case irI32LeU:
+					maxV := initC
+					if limC > maxV {
+						maxV = limC
+					}
+					return bits.LeadingZeros32(maxV)
+				case irI32Ne:
+					if limC > initC && (limC-initC)%step == 0 {
+						return bits.LeadingZeros32(limC - step)
+					}
+				}
+			} else if op == irI32LtU && f.irKnownLZ32Depth(rhs, 2) >= 1 {
+				return 1
+			}
 		}
 	}
 	return 0
