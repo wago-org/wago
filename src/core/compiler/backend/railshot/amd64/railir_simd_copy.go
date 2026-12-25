@@ -419,7 +419,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			}
 			bc := nd.imm32
 			if hb.op == irHostConstBase {
-				bc = 0
+				return railIRNoVal, railIRNoVal, hb.imm32, true
 			}
 			return railIRNoVal, nd.arg2, bc, true
 		}
@@ -759,14 +759,41 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		}
 		return r, true
 	}
-	srcBaseReg, ok1 := getInvReg(plan.srcBaseNode)
+	resolveBaseReg := func(nid uint16, bc uint32) (Reg, uint32, bool) {
+		if nid == railIRNoVal {
+			return regNone, bc, true
+		}
+		nd := &e.ir.nodes[nid]
+		if nd.remat && nd.physReg == regNone {
+			if nd.op == irI32Add && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+				if e.ir.nodes[nd.arg1].op == irConstI32 && !e.ir.nodes[nd.arg0].op.isConst() {
+					nid = nd.arg0
+					bc += uint32(e.ir.nodes[nd.arg1].imm64)
+				} else if e.ir.nodes[nd.arg0].op == irConstI32 && !e.ir.nodes[nd.arg1].op.isConst() {
+					nid = nd.arg1
+					bc += uint32(e.ir.nodes[nd.arg0].imm64)
+				}
+			} else if nd.op == irI32Sub && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && e.ir.nodes[nd.arg1].op == irConstI32 && !e.ir.nodes[nd.arg0].op.isConst() {
+				nid = nd.arg0
+				bc -= uint32(e.ir.nodes[nd.arg1].imm64)
+			}
+		}
+		r := e.ir.nodes[nid].physReg
+		if isBadReg(r) {
+			return regNone, 0, false
+		}
+		return r, bc, true
+	}
+	srcBaseReg, srcConst, ok1 := resolveBaseReg(plan.srcBaseNode, plan.srcConst)
 	srcHostReg, ok2 := getInvReg(plan.srcHostBase)
-	dstBaseReg, ok3 := getInvReg(plan.dstBaseNode)
+	dstBaseReg, dstConst, ok3 := resolveBaseReg(plan.dstBaseNode, plan.dstConst)
 	dstHostReg, ok4 := getInvReg(plan.dstHostBase)
 	stepReg, ok5 := getInvReg(plan.stepNode)
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
 		return -1
 	}
+	plan.srcConst = srcConst
+	plan.dstConst = dstConst
 	// If either side uses an irHostBase/irHostConstBase, bail on overlap check simplicity unless both use RBX.
 	if srcHostReg != regNone || dstHostReg != regNone {
 		return -1

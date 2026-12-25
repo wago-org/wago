@@ -440,19 +440,41 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 			return -1
 		}
 	}
-	var srcInvReg, dstInvReg Reg = regNone, regNone
-	if plan.srcInvNode != railIRNoVal {
-		srcInvReg = e.ir.nodes[plan.srcInvNode].physReg
-		if isBadGP(srcInvReg) {
-			return -1
+	resolveBase := func(nid uint16, off int64) (Reg, int64, bool) {
+		if nid == railIRNoVal {
+			return regNone, off, true
 		}
-	}
-	if plan.dstInvNode != railIRNoVal {
-		dstInvReg = e.ir.nodes[plan.dstInvNode].physReg
-		if isBadGP(dstInvReg) {
-			return -1
+		nd := &e.ir.nodes[nid]
+		if nd.remat && nd.physReg == regNone {
+			if nd.op == irI32Add && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+				if e.ir.nodes[nd.arg1].op == irConstI32 && !e.ir.nodes[nd.arg0].op.isConst() {
+					nid = nd.arg0
+					off += int64(int32(e.ir.nodes[nd.arg1].imm64))
+				} else if e.ir.nodes[nd.arg0].op == irConstI32 && !e.ir.nodes[nd.arg1].op.isConst() {
+					nid = nd.arg1
+					off += int64(int32(e.ir.nodes[nd.arg0].imm64))
+				}
+			} else if nd.op == irI32Sub && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && e.ir.nodes[nd.arg1].op == irConstI32 && !e.ir.nodes[nd.arg0].op.isConst() {
+				nid = nd.arg0
+				off -= int64(int32(e.ir.nodes[nd.arg1].imm64))
+			}
 		}
+		r := e.ir.nodes[nid].physReg
+		if isBadGP(r) {
+			return regNone, 0, false
+		}
+		return r, off, true
 	}
+	srcInvReg, srcConstOff, okSrc := resolveBase(plan.srcInvNode, plan.srcConstOff)
+	if !okSrc {
+		return -1
+	}
+	dstInvReg, dstConstOff, okDst := resolveBase(plan.dstInvNode, plan.dstConstOff)
+	if !okDst {
+		return -1
+	}
+	plan.srcConstOff = srcConstOff
+	plan.dstConstOff = dstConstOff
 	var stepReg Reg = regNone
 	if plan.stepNode != railIRNoVal {
 		stepReg = e.ir.nodes[plan.stepNode].physReg
@@ -463,8 +485,11 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 
 	// Find 1 free caller-saved GP reg (for dstPtr; srcPtr uses X1, vCnt uses X17)
 	// and 2 free caller-saved FP regs (for LDP Q / STP Q).
+	// If all caller-saved GP regs are live across the loop, pick any non-conflicting
+	// GP reg (e.g. X2..X15) and save/restore it on the stack around the pre-loop.
 	usedGP, usedFP := e.liveRegsAtLoopEntry(bid)
 	dstPtrReg := regNone
+	saveDstPtr := false
 	for r := Reg(0); r <= 15; r++ {
 		if r == X1 {
 			continue
@@ -472,6 +497,15 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		if usedGP&(1<<r) == 0 {
 			dstPtrReg = r
 			break
+		}
+	}
+	if dstPtrReg == regNone {
+		for r := Reg(2); r <= 15; r++ {
+			if r != idxReg && r != limReg && r != srcInvReg && r != dstInvReg && r != stepReg {
+				dstPtrReg = r
+				saveDstPtr = true
+				break
+			}
 		}
 	}
 	if dstPtrReg == regNone {
@@ -507,6 +541,10 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 	const chunkBytes uint32 = 32
 	a := e.f.a
 	e.clobberX16()
+	if saveDstPtr {
+		a.SubImm64(SP, SP, 16)
+		a.Store64(dstPtrReg, SP, 0)
+	}
 	var bailPatches [24]int
 	nBail := 0
 	addBail := func(at int) {
@@ -682,9 +720,14 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		a.PatchBranch26(doneFwd, a.Len())
 	}
 
-	scalarOff := a.Len()
+	bailTarget := a.Len()
 	for i := 0; i < nBail; i++ {
-		a.PatchBranch19(bailPatches[i], scalarOff)
+		a.PatchBranch19(bailPatches[i], bailTarget)
 	}
+	if saveDstPtr {
+		a.Load64(dstPtrReg, SP, 0)
+		a.AddImm64(SP, SP, 16)
+	}
+	scalarOff := a.Len()
 	return scalarOff
 }
