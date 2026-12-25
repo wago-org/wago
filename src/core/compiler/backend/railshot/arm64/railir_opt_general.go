@@ -3782,6 +3782,34 @@ func (f *irFunc) markNonTrappingDivs() {
 					break
 				}
 			}
+			if nd.sub == 0 && signed {
+				dn := &f.nodes[nd.arg1]
+				if !is64 {
+					switch dn.op {
+					case irI32Shl, irI32ShrU:
+						if dn.arg1 != railIRNoVal && f.nodes[dn.arg1].op == irConstI32 && (uint32(f.nodes[dn.arg1].imm64)&31) != 0 {
+							nd.sub = 2
+						}
+					case irI32And:
+						if (dn.arg1 != railIRNoVal && f.nodes[dn.arg1].op == irConstI32 && uint32(f.nodes[dn.arg1].imm64) != 0xFFFFFFFF) ||
+							(dn.arg0 != railIRNoVal && f.nodes[dn.arg0].op == irConstI32 && uint32(f.nodes[dn.arg0].imm64) != 0xFFFFFFFF) {
+							nd.sub = 2
+						}
+					}
+				} else {
+					switch dn.op {
+					case irI64Shl, irI64ShrU:
+						if dn.arg1 != railIRNoVal && f.nodes[dn.arg1].op == irConstI64 && (f.nodes[dn.arg1].imm64&63) != 0 {
+							nd.sub = 2
+						}
+					case irI64And:
+						if (dn.arg1 != railIRNoVal && f.nodes[dn.arg1].op == irConstI64 && f.nodes[dn.arg1].imm64 != ^uint64(0)) ||
+							(dn.arg0 != railIRNoVal && f.nodes[dn.arg0].op == irConstI64 && f.nodes[dn.arg0].imm64 != ^uint64(0)) {
+							nd.sub = 2
+						}
+					}
+				}
+			}
 		}
 	}
 }

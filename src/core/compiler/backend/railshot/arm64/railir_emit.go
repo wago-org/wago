@@ -6789,7 +6789,7 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 	// directly to d is safe even when d == dividend || d == divisor.
 	out := d
 
-	if nd.sub == 0 {
+	if nd.sub&1 == 0 {
 		e.f.trapIfZero(divisor, w, true, trapDivZero)
 	}
 	switch {

@@ -3895,15 +3895,16 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 		}
 		divReg = RCX
 	}
-	noTrap := nd.sub != 0
-	if !noTrap {
+	noDivZero := nd.sub&1 != 0
+	noOvf := nd.sub != 0
+	if !noDivZero {
 		// Divide-by-zero trap check.
 		a.TestSelf(divReg, w)
 		e.f.trapIf(condE, trapDivZero)
 	}
 
 	if signed {
-		if noTrap {
+		if noOvf {
 			a.Cdq(w)
 			a.Idiv(divReg, w)
 		} else {

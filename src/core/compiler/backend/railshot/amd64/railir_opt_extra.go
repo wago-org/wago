@@ -564,6 +564,40 @@ func (f *irFunc) foldSelectBranches() bool {
 							nd.arg0, nd.arg1, nd.arg2 = a1, cond, railIRNoVal
 							isBool[nid] = true
 							changed = true
+						} else if f.nodes[cond].op == irI32Eqz && f.nodes[cond].arg0 != railIRNoVal {
+							x := resolveCopy(f.nodes[cond].arg0)
+							if x != railIRNoVal {
+								isNeZero := func(v uint16) bool {
+									vn := &f.nodes[v]
+									if vn.op != irI32Ne || vn.arg0 == railIRNoVal || vn.arg1 == railIRNoVal {
+										return false
+									}
+									va, vb := resolveCopy(vn.arg0), resolveCopy(vn.arg1)
+									return (va == x && f.nodes[vb].op == irConstI32 && f.nodes[vb].imm64 == 0) ||
+										(vb == x && f.nodes[va].op == irConstI32 && f.nodes[va].imm64 == 0)
+								}
+								if isBool[x] && isBool[a1] && ((f.nodes[a0].op == irConstI32 && f.nodes[a0].imm64 == 0) || a0 == x) {
+									nd.op = irI32And
+									nd.arg0, nd.arg1, nd.arg2 = x, a1, railIRNoVal
+									isBool[nid] = true
+									changed = true
+								} else if isBool[x] && isBool[a0] && ((f.nodes[a1].op == irConstI32 && f.nodes[a1].imm64 == 1) || a1 == x) {
+									nd.op = irI32Or
+									nd.arg0, nd.arg1, nd.arg2 = a0, x, railIRNoVal
+									isBool[nid] = true
+									changed = true
+								} else if isNeZero(a0) && isBool[a1] {
+									nd.op = irI32And
+									nd.arg0, nd.arg1, nd.arg2 = a0, a1, railIRNoVal
+									isBool[nid] = true
+									changed = true
+								} else if isNeZero(a1) && isBool[a0] {
+									nd.op = irI32Or
+									nd.arg0, nd.arg1, nd.arg2 = a0, a1, railIRNoVal
+									isBool[nid] = true
+									changed = true
+								}
+							}
 						}
 					}
 				case irI32Eq:
