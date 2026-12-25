@@ -1322,7 +1322,8 @@ func (e *irEmitter) computeUsesAndFusions() {
 						}
 					}
 				case irI64Eq, irI64Ne, irI64LtS, irI64LeS, irI64GtS, irI64GeS, irI64LtU, irI64LeU, irI64GtU, irI64GeU:
-					if prevEmit == nd.arg1 && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI64ExtendI32S &&
+					if prevEmit == nd.arg1 && int(prevEmit) < len(e.fused) && int(prevEmit) < len(e.useCount) &&
+						e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI64ExtendI32S &&
 						e.ir.nodes[prevEmit].arg0 != railIRNoVal {
 						e.fused[prevEmit] = true
 					}
@@ -1431,10 +1432,10 @@ func (e *irEmitter) computeUsesAndFusions() {
 				e.fused[b.termCond] = true
 			} else if (cnd.op.isCompare() || cnd.op == irI32And || irIsV128CondOp(cnd)) && cnd.block == bid && e.useCount[b.termCond] == 1 {
 				arg1FusedSXTW := cnd.op >= irI64Eq && cnd.op <= irI64GeU &&
-					cnd.arg1 != railIRNoVal && int(cnd.arg1) < n && e.fused[cnd.arg1] &&
+					cnd.arg1 != railIRNoVal && int(cnd.arg1) < len(e.fused) && e.fused[cnd.arg1] &&
 					e.ir.nodes[cnd.arg1].op == irI64ExtendI32S
-				hasFusedOp := (cnd.arg0 != railIRNoVal && int(cnd.arg0) < n && e.fused[cnd.arg0]) ||
-					(cnd.arg1 != railIRNoVal && int(cnd.arg1) < n && e.fused[cnd.arg1] && !arg1FusedSXTW)
+				hasFusedOp := (cnd.arg0 != railIRNoVal && int(cnd.arg0) < len(e.fused) && e.fused[cnd.arg0]) ||
+					(cnd.arg1 != railIRNoVal && int(cnd.arg1) < len(e.fused) && e.fused[cnd.arg1] && !arg1FusedSXTW)
 				if !hasFusedOp {
 					if prevEmit == b.termCond {
 						e.fused[b.termCond] = true
@@ -1541,9 +1542,11 @@ func (e *irEmitter) computeUsesAndFusions() {
 				}
 			}
 		}
-		if b.term == irTermBranch && !b.termOvf && b.termCond != railIRNoVal && e.fused[b.termCond] {
+		if b.term == irTermBranch && !b.termOvf && b.termCond != railIRNoVal &&
+			int(b.termCond) < len(e.fused) && e.fused[b.termCond] {
 			cnd := &e.ir.nodes[b.termCond]
-			if cnd.op >= irI64Eq && cnd.op <= irI64GeU && cnd.arg1 != railIRNoVal && int(cnd.arg1) < n &&
+			if cnd.op >= irI64Eq && cnd.op <= irI64GeU && cnd.arg1 != railIRNoVal &&
+				int(cnd.arg1) < len(e.fused) && int(cnd.arg1) < len(e.useCount) &&
 				!e.fused[cnd.arg1] && e.useCount[cnd.arg1] == 1 && prevEmit == cnd.arg1 &&
 				e.ir.nodes[cnd.arg1].op == irI64ExtendI32S && e.ir.nodes[cnd.arg1].arg0 != railIRNoVal {
 				e.fused[cnd.arg1] = true
