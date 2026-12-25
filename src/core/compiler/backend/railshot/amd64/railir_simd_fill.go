@@ -313,7 +313,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		} else if stepPhis[1].step == -1 && (stepPhis[0].step == 1 || stepPhis[0].step == 2 || stepPhis[0].step == 4 || stepPhis[0].step == 8) {
 			idxPhiID, idxNextID, step = stepPhis[1].phiID, stepPhis[1].nextID, -1
 			ptrPhiID, ptrNextID, ptrStep = stepPhis[0].phiID, stepPhis[0].nextID, stepPhis[0].step
-		} else if stepPhis[0].step > 0 && stepPhis[1].step > 0 && stepPhis[0].step <= 8 && stepPhis[1].step <= 8 {
+		} else if stepPhis[0].step > 0 && stepPhis[1].step > 0 {
 			condNd := &f.nodes[hdr.termCond]
 			usesPhi := func(sp stepPhiInfo) bool {
 				tv := sp.nextID
@@ -789,20 +789,25 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	if absStep < 0 {
 		absStep = -absStep
 	}
+	if plan.iterBytes < absStep || plan.iterBytes%absStep != 0 {
+		return -1
+	}
 	scaleShift := byte(0)
-	if absStep == 1 {
-		switch plan.iterBytes {
-		case 2:
-			scaleShift = 1
-		case 4:
-			scaleShift = 2
-		case 8:
-			scaleShift = 3
-		case 16:
-			scaleShift = 4
-		case 32:
-			scaleShift = 5
-		}
+	switch plan.iterBytes / absStep {
+	case 1:
+		scaleShift = 0
+	case 2:
+		scaleShift = 1
+	case 4:
+		scaleShift = 2
+	case 8:
+		scaleShift = 3
+	case 16:
+		scaleShift = 4
+	case 32:
+		scaleShift = 5
+	default:
+		return -1
 	}
 
 	if scaleShift == 0 {
