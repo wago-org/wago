@@ -5697,6 +5697,122 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			}
 		}
 	}
+	// Thread single-predecessor empty jump blocks even when the target has Phis
+	// (e.g. Wasm `(br_if $exit) (br $hdr)` empty latch trampolines), renaming the
+	// target's Phi predecessor from the empty block to its unique predecessor so
+	// hot loop backedges emit a single conditional jump instead of `jcc +5; jmp hdr`.
+	{
+		inDeg := make([]int, len(ir.blocks))
+		for _, bid := range ir.rpo {
+			b := &ir.blocks[bid]
+			switch b.term {
+			case irTermJump:
+				if b.succ0 != railIRNoBlock {
+					inDeg[b.succ0]++
+				}
+			case irTermBranch:
+				if b.succ0 != railIRNoBlock {
+					inDeg[b.succ0]++
+				}
+				if b.succ1 != railIRNoBlock {
+					inDeg[b.succ1]++
+				}
+			case irTermBrTable:
+				if b.succ0 != railIRNoBlock {
+					inDeg[b.succ0]++
+				}
+				for k := uint32(0); k < b.tableCount; k++ {
+					inDeg[ir.tableTargets[b.tableStart+k]]++
+				}
+			}
+		}
+		isEmptyJumpBlk := func(bid uint16) bool {
+			if bid == railIRNoBlock || bid == ir.rpo[0] || inDeg[bid] != 1 {
+				return false
+			}
+			tb := &ir.blocks[bid]
+			if tb.isLoopHdr || tb.term != irTermJump || tb.succ0 == railIRNoBlock || tb.succ0 == bid || len(tb.phis) != 0 {
+				return false
+			}
+			for _, nid := range tb.nodes {
+				nd := &ir.nodes[nid]
+				if !nd.dead && !nd.remat && nd.op != irParam && nd.op != irPhi && nd.op != irNop {
+					return false
+				}
+			}
+			return true
+		}
+		hasPredBlk := func(dst, pred uint16) bool {
+			for _, p := range ir.blocks[dst].preds {
+				if p == pred {
+					return true
+				}
+			}
+			for _, pnid := range ir.blocks[dst].phis {
+				if ir.nodes[pnid].dead {
+					continue
+				}
+				pd := &ir.phis[ir.nodes[pnid].arg0]
+				for k := uint16(0); k < pd.inCount; k++ {
+					if ir.phiInputs[pd.inStart+uint32(k)].pred == pred {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		tryThreadSinglePred := func(aID, bID uint16) (uint16, bool) {
+			if !isEmptyJumpBlk(bID) || bID == aID {
+				return bID, false
+			}
+			bb := &ir.blocks[bID]
+			hID := bb.succ0
+			if hID == aID || hasPredBlk(hID, aID) {
+				return bID, false
+			}
+			hb := &ir.blocks[hID]
+			for i, p := range hb.preds {
+				if p == bID {
+					hb.preds[i] = aID
+				}
+			}
+			for _, pnid := range hb.phis {
+				if ir.nodes[pnid].dead {
+					continue
+				}
+				pd := &ir.phis[ir.nodes[pnid].arg0]
+				for k := uint16(0); k < pd.inCount; k++ {
+					if ir.phiInputs[pd.inStart+uint32(k)].pred == bID {
+						ir.phiInputs[pd.inStart+uint32(k)].pred = aID
+					}
+				}
+			}
+			inDeg[bID] = 0
+			bb.preds = nil
+			return hID, true
+		}
+		for _, bid := range ir.rpo {
+			b := &ir.blocks[bid]
+			if inDeg[bid] == 0 && bid != ir.rpo[0] {
+				continue
+			}
+			switch b.term {
+			case irTermJump:
+				if hID, ok := tryThreadSinglePred(bid, b.succ0); ok {
+					b.succ0 = hID
+				}
+			case irTermBranch:
+				if b.succ0 != b.succ1 {
+					if hID, ok := tryThreadSinglePred(bid, b.succ0); ok {
+						b.succ0 = hID
+					}
+					if hID, ok := tryThreadSinglePred(bid, b.succ1); ok {
+						b.succ1 = hID
+					}
+				}
+			}
+		}
+	}
 	// Compact unreferenced empty blocks out of ir.rpo so fallthrough checks
 	// (succ == nextBid) see the actual next emitted block instead of a dead trampoline.
 	if len(ir.rpo) > 1 {
