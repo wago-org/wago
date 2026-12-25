@@ -5551,8 +5551,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 
 	// Build exact conservative live intervals [ivStart, ivEnd].
 	if cap(f.raStart) < nNodes {
-		f.raStart = irArenaMake[int32](f.tmpArena, nNodes)
-		f.raEnd = irArenaMake[int32](f.tmpArena, nNodes)
+		f.raStart = irArenaMakeNoZero[int32](f.tmpArena, nNodes)
+		f.raEnd = irArenaMakeNoZero[int32](f.tmpArena, nNodes)
 	} else {
 		f.raStart = f.raStart[:nNodes]
 		f.raEnd = f.raEnd[:nNodes]
@@ -5756,7 +5756,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		valWeight[v] += w
 	}
 	if cap(f.raLastUse) < nNodes {
-		f.raLastUse = irArenaMake[int32](f.tmpArena, nNodes)
+		f.raLastUse = irArenaMakeNoZero[int32](f.tmpArena, nNodes)
 	} else {
 		f.raLastUse = f.raLastUse[:nNodes]
 	}
@@ -5888,7 +5888,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// Build ABI register hints for incoming params (X2..X7 / V2..V7) and call arguments
 	// to eliminate unnecessary entry/call-staging MOV instructions.
 	if cap(f.raHintReg) < nNodes {
-		f.raHintReg = irArenaMake[Reg](f.tmpArena, nNodes)
+		f.raHintReg = irArenaMakeNoZero[Reg](f.tmpArena, nNodes)
 	} else {
 		f.raHintReg = f.raHintReg[:nNodes]
 	}
@@ -5956,7 +5956,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	if denseLiveness && len(f.callSites) > 0 {
 		csLive = allocU64(&f.raCSLive, len(f.callSites)*words)
 		if cap(f.raCSByNode) < nNodes {
-			f.raCSByNode = irArenaMake[int32](f.tmpArena, nNodes)
+			f.raCSByNode = irArenaMakeNoZero[int32](f.tmpArena, nNodes)
 		} else {
 			f.raCSByNode = f.raCSByNode[:nNodes]
 		}
@@ -6280,8 +6280,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// - phiTargetOf[src] = phiVal (backedge/merge input -> Phi reg)
 	// - phiSourceOf[phiVal] = first non-const incoming value (Phi -> entry input reg)
 	if cap(f.raPhiTgt) < nNodes {
-		f.raPhiTgt = irArenaMake[uint16](f.tmpArena, nNodes)
-		f.raPhiSrc = irArenaMake[uint16](f.tmpArena, nNodes)
+		f.raPhiTgt = irArenaMakeNoZero[uint16](f.tmpArena, nNodes)
+		f.raPhiSrc = irArenaMakeNoZero[uint16](f.tmpArena, nNodes)
 	} else {
 		f.raPhiTgt = f.raPhiTgt[:nNodes]
 		f.raPhiSrc = f.raPhiSrc[:nNodes]
