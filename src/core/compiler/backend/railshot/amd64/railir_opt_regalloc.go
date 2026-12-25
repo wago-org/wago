@@ -2482,7 +2482,7 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 						pNatBlks = append(pNatBlks, bid)
 					}
 				}
-				if f.promoteLoopMemScalars(hdrID, preID, hdrRPO, endRPO, pNatBlks, dominates) {
+				if f.promoteLoopMemScalars(hdrID, preID, hdrRPO, endRPO, pNatBlks, dominates, memMinBytes) {
 					promotedDiamond = true
 				}
 			}
@@ -2527,6 +2527,7 @@ func (f *irFunc) promoteLoopMemScalars(
 	hdrRPO, endRPO int,
 	natBlks []uint16,
 	dominates func(a, b uint16) bool,
+	memMinBytes uint64,
 ) bool {
 	hdr := &f.blocks[hdrID]
 	pre := &f.blocks[preID]
@@ -2539,7 +2540,7 @@ func (f *irFunc) promoteLoopMemScalars(
 		}
 	}
 	if len(natBlks) >= 2 && len(natBlks) <= 24 && pre.term == irTermJump {
-		if f.promoteLatchLoopMemScalars(hdrID, preID, natBlks, dominates) {
+		if f.promoteLatchLoopMemScalars(hdrID, preID, natBlks, dominates, memMinBytes) {
 			return false
 		}
 	}
@@ -2975,6 +2976,7 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 	hdrID, preID uint16,
 	natBlks []uint16,
 	dominates func(a, b uint16) bool,
+	memMinBytes uint64,
 ) bool {
 	hdr := &f.blocks[hdrID]
 	if len(hdr.preds) != 2 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-24 {
@@ -3019,6 +3021,9 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 		nd := &f.nodes[v]
 		if nd.dead {
 			return v, 0
+		}
+		if nd.op == irConstI32 {
+			return railIRNoVal, uint32(nd.imm64)
 		}
 		if nd.op == irI32Add && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
 			if f.nodes[nd.arg1].op == irConstI32 {
@@ -3133,10 +3138,12 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 				sawHdrTrap = true
 			}
 		}
-		if !hasHdrLoad {
+		constTrapSafe := sr.base == railIRNoVal && uint64(sr.canonOff)+uint64(sr.sz) <= memMinBytes
+		if !hasHdrLoad && !constTrapSafe {
 			continue
 		}
 		loadOK := true
+		hasAnyLoad := hasHdrLoad
 		for _, bid := range natBlks {
 			afterSt := false
 			for _, nid := range f.blocks[bid].nodes {
@@ -3165,21 +3172,35 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 					loadOK = false
 					break
 				}
+				hasAnyLoad = true
 			}
 			if !loadOK {
 				break
 			}
 		}
-		if !loadOK {
+		if !loadOK || !hasAnyLoad {
 			continue
 		}
 
 		nextVal := st.arg1
+		initAddr := st.arg0
+		initOff := st.imm32
+		if sr.base == railIRNoVal && !dominates(f.nodes[initAddr].block, preID) {
+			cID := uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op: irConstI32, typ: mtI32, imm64: uint64(sr.canonOff),
+				arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+				block: preID, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+			})
+			f.blocks[preID].nodes = append(f.blocks[preID].nodes, cID)
+			initAddr = cID
+			initOff = 0
+		}
 		initID := uint16(len(f.nodes))
 		f.nodes = append(f.nodes, irNode{
 			op: irLoad, typ: ldTyp, sub: stSub,
-			arg0: st.arg0, arg1: railIRNoVal, arg2: railIRNoVal,
-			imm32: st.imm32, block: preID,
+			arg0: initAddr, arg1: railIRNoVal, arg2: railIRNoVal,
+			imm32: initOff, block: preID,
 			physReg: regNone, homeSlot: railIRNoSlot,
 		})
 		f.blocks[preID].nodes = append(f.blocks[preID].nodes, initID)

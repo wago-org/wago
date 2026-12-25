@@ -8083,7 +8083,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 			// fields / stack slots `[base + off]` into register Phis across single-block
 			// call-free loops when provably unaliased and trap-exact.
 			if !loopHasCall && !loopHasUnknownStore && loopStoreCount > 0 {
-				if f.promoteLoopMemScalars(hdrID, preID, hdrRPO, endRPO, natBlks, dominates, alwaysTraps) {
+				if f.promoteLoopMemScalars(hdrID, preID, hdrRPO, endRPO, natBlks, dominates, alwaysTraps, memMinBytes) {
 					promotedDiamond = true
 				}
 			}
@@ -8178,6 +8178,7 @@ func (f *irFunc) promoteLoopMemScalars(
 	natBlks []uint16,
 	dominates func(a, b uint16) bool,
 	alwaysTraps []bool,
+	memMinBytes uint64,
 ) bool {
 	hdr := &f.blocks[hdrID]
 	pre := &f.blocks[preID]
@@ -8190,7 +8191,7 @@ func (f *irFunc) promoteLoopMemScalars(
 		}
 	}
 	if len(natBlks) >= 2 && len(natBlks) <= 24 && pre.term == irTermJump {
-		if f.promoteLatchLoopMemScalars(hdrID, preID, natBlks, dominates, alwaysTraps) {
+		if f.promoteLatchLoopMemScalars(hdrID, preID, natBlks, dominates, alwaysTraps, memMinBytes) {
 			return false
 		}
 	}
@@ -8648,6 +8649,7 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 	natBlks []uint16,
 	dominates func(a, b uint16) bool,
 	alwaysTraps []bool,
+	memMinBytes uint64,
 ) bool {
 	hdr := &f.blocks[hdrID]
 	if len(hdr.preds) != 2 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-24 {
@@ -8694,6 +8696,9 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 		nd := &f.nodes[v]
 		if nd.dead {
 			return v, 0
+		}
+		if nd.op == irConstI32 {
+			return railIRNoVal, uint32(nd.imm64)
 		}
 		if nd.op == irI32Add && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
 			if f.nodes[nd.arg1].op == irConstI32 {
@@ -8792,8 +8797,8 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 		if !disjoint {
 			continue
 		}
-		// Require an unconditional trap-safe load of the exact same slot in hdrID
-		// (proving initial load in preID cannot introduce a new trap).
+		// Require an unconditional trap-safe load of the exact same slot in hdrID,
+		// OR a provably in-bounds constant address (<= memMinBytes) loaded in the loop.
 		hasHdrLoad := false
 		sawHdrTrap := false
 		for _, nid := range hdr.nodes {
@@ -8814,12 +8819,14 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 				sawHdrTrap = true
 			}
 		}
-		if !hasHdrLoad {
+		constTrapSafe := sr.base == railIRNoVal && uint64(sr.canonOff)+uint64(sr.sz) <= memMinBytes
+		if !hasHdrLoad && !constTrapSafe {
 			continue
 		}
 		// Also verify no partial/mismatched-width loads overlap sr in natBlks,
 		// and no unknown-base load in latchID appears after sr.nid.
 		loadOK := true
+		hasAnyLoad := hasHdrLoad
 		for _, bid := range natBlks {
 			if alwaysTraps[bid] {
 				continue
@@ -8851,22 +8858,36 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 					loadOK = false
 					break
 				}
+				hasAnyLoad = true
 			}
 			if !loadOK {
 				break
 			}
 		}
-		if !loadOK {
+		if !loadOK || !hasAnyLoad {
 			continue
 		}
 
 		// Promote slot sr to a register Phi!
 		nextVal := st.arg1
+		initAddr := st.arg0
+		initOff := st.imm32
+		if sr.base == railIRNoVal && !dominates(f.nodes[initAddr].block, preID) {
+			cID := uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op: irConstI32, typ: mtI32, imm64: uint64(sr.canonOff),
+				arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+				block: preID, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+			})
+			f.blocks[preID].nodes = append(f.blocks[preID].nodes, cID)
+			initAddr = cID
+			initOff = 0
+		}
 		initID := uint16(len(f.nodes))
 		f.nodes = append(f.nodes, irNode{
 			op: irLoad, typ: ldTyp, sub: stSub,
-			arg0: st.arg0, arg1: railIRNoVal, arg2: railIRNoVal,
-			imm32: st.imm32, block: preID,
+			arg0: initAddr, arg1: railIRNoVal, arg2: railIRNoVal,
+			imm32: initOff, block: preID,
 			physReg: regNone, homeSlot: railIRNoSlot,
 		})
 		f.blocks[preID].nodes = append(f.blocks[preID].nodes, initID)

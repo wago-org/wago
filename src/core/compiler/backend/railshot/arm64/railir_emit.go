@@ -1512,7 +1512,10 @@ func (e *irEmitter) computeUsesAndFusions() {
 		// starting a new compare/select condition, skip materializing CSET.
 		for idx, nid := range b.nodes {
 			nd := &e.ir.nodes[nid]
-			if nd.dead || e.fused[nid] || !nd.op.isCompare() || e.useCount[nid] == 0 {
+			isAnd := nd.op == irI32And &&
+				!(nd.arg0 != railIRNoVal && int(nd.arg0) < n && e.fused[nd.arg0]) &&
+				!(nd.arg1 != railIRNoVal && int(nd.arg1) < n && e.fused[nd.arg1])
+			if nd.dead || e.fused[nid] || (!nd.op.isCompare() && !isAnd) || e.useCount[nid] == 0 {
 				continue
 			}
 			usesFound := 0
@@ -3357,6 +3360,13 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.emitDivRem(nd)
 
 	case irI32And:
+		if e.flagsOnly != nil && e.flagsOnly[nid] {
+			cc := e.emitCompareToFlags(nid)
+			e.flagsBoolValid = true
+			e.flagsBoolNode = nid
+			e.flagsBoolCond = cc
+			return
+		}
 		if e.tryEmitFusedALU(nd) {
 			return
 		}
