@@ -1577,6 +1577,14 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 					}
 					return false
 				}
+				stBase, stAdd := unwrapBaseConst(st.base)
+				if stBase == ldBase {
+					ldCanonOff := uint32(ldAdd) + ld.imm32
+					stCanonOff := uint32(stAdd) + st.off
+					if (ldCanonOff-stCanonOff) >= uint32(st.sz) && (stCanonOff-ldCanonOff) >= uint32(ldSz) {
+						continue
+					}
+				}
 				if ldIsNegHeader && st.off <= 0x1000 {
 					if stBase, ok := matchBaseNonNegIdx(st.base); ok && stBase == ldBase {
 						continue
@@ -2143,7 +2151,14 @@ func (f *irFunc) promoteLoopMemScalars(
 		return false
 	}
 	if len(natBlks) >= 3 && len(natBlks) <= 5 {
-		return f.promoteDiamondLoopMemScalars(hdrID, preID, hdrRPO, natBlks, dominates)
+		if f.promoteDiamondLoopMemScalars(hdrID, preID, hdrRPO, natBlks, dominates) {
+			return true
+		}
+	}
+	if len(natBlks) >= 2 && len(natBlks) <= 24 && pre.term == irTermJump {
+		if f.promoteLatchLoopMemScalars(hdrID, preID, natBlks, dominates) {
+			return false
+		}
 	}
 	if pre.term != irTermJump {
 		return false
@@ -2514,6 +2529,275 @@ func (f *irFunc) promoteLoopMemScalars(
 		}
 	}
 	return false
+}
+
+// promoteLatchLoopMemScalars promotes unaliased latch-updated memory scalars
+// (e.g. shadow-stack loop counters `[fp + off]` loaded at header and incremented/
+// stored in the unique loop latch) into register Phis across multi-block call-free
+// loops of up to 24 blocks, hoisting the initial load to preID and sinking the
+// final store to the dedicated latch exit block.
+func (f *irFunc) promoteLatchLoopMemScalars(
+	hdrID, preID uint16,
+	natBlks []uint16,
+	dominates func(a, b uint16) bool,
+) bool {
+	hdr := &f.blocks[hdrID]
+	if len(hdr.preds) != 2 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-24 {
+		return false
+	}
+	var latchID uint16 = railIRNoBlock
+	for _, p := range hdr.preds {
+		if p != preID {
+			latchID = p
+		}
+	}
+	if latchID == railIRNoBlock || latchID == hdrID {
+		return false
+	}
+
+	inNat := make(map[uint16]bool, len(natBlks))
+	for _, bid := range natBlks {
+		inNat[bid] = true
+	}
+	if !inNat[latchID] {
+		return false
+	}
+	effLatchID := latchID
+	{
+		lb := &f.blocks[latchID]
+		isEmpty := true
+		for _, nid := range lb.nodes {
+			if !f.nodes[nid].dead && f.nodes[nid].op != irNop {
+				isEmpty = false
+				break
+			}
+		}
+		if isEmpty && len(lb.preds) == 1 && lb.preds[0] != hdrID && inNat[lb.preds[0]] {
+			effLatchID = lb.preds[0]
+		}
+	}
+
+	unwrapBaseConst := func(v uint16) (uint16, uint32) {
+		if v == railIRNoVal || int(v) >= len(f.nodes) {
+			return v, 0
+		}
+		nd := &f.nodes[v]
+		if nd.dead {
+			return v, 0
+		}
+		if nd.op == irI32Add && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+			if f.nodes[nd.arg1].op == irConstI32 {
+				return nd.arg0, uint32(f.nodes[nd.arg1].imm64)
+			}
+			if f.nodes[nd.arg0].op == irConstI32 {
+				return nd.arg1, uint32(f.nodes[nd.arg0].imm64)
+			}
+		} else if nd.op == irI32Sub && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+			return nd.arg0, -uint32(f.nodes[nd.arg1].imm64)
+		}
+		return v, 0
+	}
+
+	type storeRec struct {
+		bid      uint16
+		nid      uint16
+		base     uint16
+		canonOff uint32
+		sz       uint32
+	}
+	var stores []storeRec
+	for _, bid := range natBlks {
+		for _, nid := range f.blocks[bid].nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			switch nd.op {
+			case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow:
+				return false
+			case irStore:
+				if (nd.sub & irMemFlagMask) != 0 {
+					return false
+				}
+				cb, co := unwrapBaseConst(nd.arg0)
+				stores = append(stores, storeRec{
+					bid:      bid,
+					nid:      nid,
+					base:     cb,
+					canonOff: co + nd.imm32,
+					sz:       uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask)),
+				})
+			}
+		}
+	}
+	if len(stores) == 0 {
+		return false
+	}
+
+	promoted := false
+	nProm := 0
+	for si, sr := range stores {
+		if nProm >= 2 || len(f.nodes) >= railIRMaxNodes-12 {
+			break
+		}
+		if sr.bid != effLatchID {
+			continue
+		}
+		st := &f.nodes[sr.nid]
+		stSub := st.sub &^ irMemFlagMask
+		var ldTyp machineType
+		switch stSub {
+		case irMemI32:
+			ldTyp = mtI32
+		case irMemI64:
+			ldTyp = mtI64
+		case irMemF32:
+			ldTyp = mtF32
+		case irMemF64:
+			ldTyp = mtF64
+		default:
+			continue
+		}
+		if st.arg0 == railIRNoVal || st.arg1 == railIRNoVal {
+			continue
+		}
+		if !f.nodes[st.arg0].op.isConst() && !dominates(f.nodes[st.arg0].block, preID) {
+			continue
+		}
+		disjoint := true
+		for oi, or := range stores {
+			if oi == si {
+				continue
+			}
+			if or.base == sr.base && (sr.canonOff-or.canonOff) >= or.sz && (or.canonOff-sr.canonOff) >= sr.sz {
+				continue
+			}
+			disjoint = false
+			break
+		}
+		if !disjoint {
+			continue
+		}
+		hasHdrLoad := false
+		sawHdrTrap := false
+		for _, nid := range hdr.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			if nd.op == irLoad && (nd.sub&irMemFlagMask) == 0 {
+				cb, co := unwrapBaseConst(nd.arg0)
+				if cb == sr.base && co+nd.imm32 == sr.canonOff && (nd.sub&^irMemFlagMask) == stSub {
+					if !sawHdrTrap {
+						hasHdrLoad = true
+					}
+					break
+				}
+			}
+			if !nd.op.isPure() {
+				sawHdrTrap = true
+			}
+		}
+		if !hasHdrLoad {
+			continue
+		}
+		loadOK := true
+		for _, bid := range natBlks {
+			afterSt := false
+			for _, nid := range f.blocks[bid].nodes {
+				if bid == effLatchID && nid == sr.nid {
+					afterSt = true
+					continue
+				}
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op != irLoad {
+					continue
+				}
+				cb, co := unwrapBaseConst(nd.arg0)
+				if cb != sr.base {
+					if afterSt {
+						loadOK = false
+						break
+					}
+					continue
+				}
+				lOff := co + nd.imm32
+				lSz := uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask))
+				if (sr.canonOff-lOff) >= lSz && (lOff-sr.canonOff) >= sr.sz {
+					continue
+				}
+				if (nd.sub&irMemFlagMask) != 0 || lOff != sr.canonOff || (nd.sub&^irMemFlagMask) != stSub {
+					loadOK = false
+					break
+				}
+			}
+			if !loadOK {
+				break
+			}
+		}
+		if !loadOK {
+			continue
+		}
+
+		nextVal := st.arg1
+		initID := uint16(len(f.nodes))
+		f.nodes = append(f.nodes, irNode{
+			op: irLoad, typ: ldTyp, sub: stSub,
+			arg0: st.arg0, arg1: railIRNoVal, arg2: railIRNoVal,
+			imm32: st.imm32, block: preID,
+			physReg: regNone, homeSlot: railIRNoSlot,
+		})
+		f.blocks[preID].nodes = append(f.blocks[preID].nodes, initID)
+
+		phiIdx := uint16(len(f.phis))
+		inStart := uint32(len(f.phiInputs))
+		f.phiInputs = append(f.phiInputs,
+			irPhiInput{pred: preID, val: initID},
+			irPhiInput{pred: latchID, val: nextVal},
+		)
+		phiID := uint16(len(f.nodes))
+		f.nodes = append(f.nodes, irNode{
+			op: irPhi, typ: ldTyp, arg0: phiIdx, arg1: railIRNoVal, arg2: railIRNoVal,
+			block: hdrID, physReg: regNone, homeSlot: railIRNoSlot,
+		})
+		f.phis = append(f.phis, irPhiDesc{
+			valID: phiID, block: hdrID, inStart: inStart, inCount: 2,
+		})
+		hdr.phis = append(hdr.phis, phiID)
+
+		for _, bid := range natBlks {
+			afterLatchStore := false
+			for _, nid := range f.blocks[bid].nodes {
+				if bid == effLatchID && nid == sr.nid {
+					afterLatchStore = true
+					continue
+				}
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op != irLoad || (nd.sub&irMemFlagMask) != 0 {
+					continue
+				}
+				cb, co := unwrapBaseConst(nd.arg0)
+				if cb == sr.base && co+nd.imm32 == sr.canonOff && (nd.sub&^irMemFlagMask) == stSub {
+					src := phiID
+					if afterLatchStore {
+						src = nextVal
+					}
+					nd.op = irCopy
+					nd.arg0 = src
+					nd.arg1 = railIRNoVal
+					nd.arg2 = railIRNoVal
+					nd.sub = 0
+					nd.imm32 = 0
+				}
+			}
+		}
+
+		// Keep sr.nid in latchID (write-through) so memory stays 100% coherent
+		// for any potentially-aliasing loads or early loop exits!
+		promoted = true
+		nProm++
+	}
+	return promoted
 }
 
 func (f *irFunc) promoteDiamondLoopMemScalars(
