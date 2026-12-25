@@ -73,14 +73,20 @@ const (
 	nmOpShlImm
 	nmOpShrUImm
 	nmOpShrSImm
+	nmOpUmulh
+	nmOpMinS
+	nmOpMaxS
+	nmOpMinU
+	nmOpMaxU
 )
 
 type neonMapOp struct {
 	kind    neonMapOpKind
+	memKind uint8
 	nodeID  uint16
 	baseIdx int
 	off     int64
-	imm64   uint64 // for const / shift amount
+	imm64   uint64 // for const / shift amount / umulh extra shift
 	arg0    int
 	arg1    int
 }
@@ -316,14 +322,22 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 				et, es = mtF32, 4
 			case irMemI32:
 				et, es = mtI32, 4
+			case irMemI16U:
+				et, es = mtI32, 2
+			case irMemI8U:
+				et, es = mtI32, 1
 			default:
 				return plan, false
 			}
 			if nStores == 0 {
 				plan.elemTyp = et
 				plan.elemSz = es
-				plan.lanes = 16 / es
-			} else if plan.elemTyp != et {
+				if es >= 4 {
+					plan.lanes = 16 / es
+				} else {
+					plan.lanes = 4
+				}
+			} else if plan.elemTyp != et || plan.elemSz != es {
 				return plan, false
 			}
 			storeNodes[nStores] = nid
@@ -340,15 +354,19 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 	if nStores == 0 {
 		return plan, false
 	}
-	if plan.step == 1 {
+	if plan.step == plan.elemSz {
+		plan.scaled = false
+	} else if plan.step == 1 {
 		plan.scaled = true
-	} else if plan.step != plan.elemSz {
+	} else {
 		return plan, false
 	}
 
 	wantShift := uint32(2)
 	if plan.elemSz == 8 {
 		wantShift = 3
+	} else if plan.elemSz == 2 {
+		wantShift = 1
 	}
 	findStepPhi := func(v uint16) int {
 		for i := 0; i < plan.nStep; i++ {
@@ -491,9 +509,18 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		}
 		if nd.op == irLoad {
 			sk := nd.sub &^ irMemFlagMask
-			if (plan.elemTyp == mtF64 && sk != irMemF64) ||
-				(plan.elemTyp == mtF32 && sk != irMemF32) ||
-				(plan.elemTyp == mtI32 && sk != irMemI32) {
+			okLoad := false
+			switch plan.elemSz {
+			case 8:
+				okLoad = plan.elemTyp == mtF64 && sk == irMemF64
+			case 4:
+				okLoad = (plan.elemTyp == mtF32 && sk == irMemF32) || (plan.elemTyp == mtI32 && sk == irMemI32)
+			case 2:
+				okLoad = plan.elemTyp == mtI32 && (sk == irMemI16U || sk == irMemI16S)
+			case 1:
+				okLoad = plan.elemTyp == mtI32 && (sk == irMemI8U || sk == irMemI8S)
+			}
+			if !okLoad {
 				return -1, false
 			}
 			bi, off, ok := decomposeMemNode(nd)
@@ -501,7 +528,7 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 				return -1, false
 			}
 			idx := len(plan.ops)
-			plan.ops = append(plan.ops, neonMapOp{kind: nmOpLoad, nodeID: v, baseIdx: bi, off: off, arg0: -1, arg1: -1})
+			plan.ops = append(plan.ops, neonMapOp{kind: nmOpLoad, memKind: sk, nodeID: v, baseIdx: bi, off: off, arg0: -1, arg1: -1})
 			nodeToOp[v] = idx
 			return idx, true
 		}
@@ -577,6 +604,47 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 					return -1, false
 				}
 				kind, isUnary, imm = nmOpShrSImm, true, f.nodes[nd.arg1].imm64&31
+			case irI32Umulh:
+				if nd.sub >= 32 {
+					return -1, false
+				}
+				kind, imm = nmOpUmulh, uint64(nd.sub)
+			case irSelect:
+				if nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal || nd.arg2 == railIRNoVal {
+					return -1, false
+				}
+				cn := &f.nodes[nd.arg2]
+				if cn.dead || cn.block != hdrID || cn.arg0 == railIRNoVal || cn.arg1 == railIRNoVal {
+					return -1, false
+				}
+				var mmKind neonMapOpKind
+				if cn.arg0 == nd.arg0 && cn.arg1 == nd.arg1 {
+					switch cn.op {
+					case irI32LtS, irI32LeS:
+						mmKind = nmOpMinS
+					case irI32GtS, irI32GeS:
+						mmKind = nmOpMaxS
+					case irI32LtU, irI32LeU:
+						mmKind = nmOpMinU
+					case irI32GtU, irI32GeU:
+						mmKind = nmOpMaxU
+					}
+				} else if cn.arg0 == nd.arg1 && cn.arg1 == nd.arg0 {
+					switch cn.op {
+					case irI32GtS, irI32GeS:
+						mmKind = nmOpMinS
+					case irI32LtS, irI32LeS:
+						mmKind = nmOpMaxS
+					case irI32GtU, irI32GeU:
+						mmKind = nmOpMinU
+					case irI32LtU, irI32LeU:
+						mmKind = nmOpMaxU
+					}
+				}
+				if mmKind == 0 {
+					return -1, false
+				}
+				kind = mmKind
 			default:
 				return -1, false
 			}
@@ -624,11 +692,11 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 			break
 		}
 	}
-	if !hasLoad || plan.nBases > 2 {
+	if !hasLoad || plan.nBases > 3 {
 		return plan, false
 	}
 
-	const minChunkBytes int64 = 16
+	minChunkBytes := int64(plan.lanes * plan.elemSz)
 	for si := 0; si < plan.nStores; si++ {
 		st := plan.stores[si]
 		for sj := si + 1; sj < plan.nStores; sj++ {
@@ -849,11 +917,13 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 	}
 	var baseRegs [4]Reg
 	baseRegs[0] = X1
-	if plan.nBases == 2 {
-		if nFreeGP < 1 {
+	if plan.nBases > 1 {
+		if nFreeGP < plan.nBases-1 {
 			return -1
 		}
-		baseRegs[1] = freeGPs[0]
+		for bi := 1; bi < plan.nBases; bi++ {
+			baseRegs[bi] = freeGPs[bi-1]
+		}
 	}
 
 	var freeFPs [24]Reg
@@ -925,6 +995,24 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 		lastUse[plan.stores[si].valOp] = nOps + si
 	}
 
+	vTmp := regNone
+	needsTmp := plan.elemSz < 4
+	if !needsTmp {
+		for _, op := range plan.ops {
+			if op.kind == nmOpUmulh {
+				needsTmp = true
+				break
+			}
+		}
+	}
+	if needsTmp {
+		var okT bool
+		vTmp, okT = allocFP()
+		if !okT {
+			return -1
+		}
+	}
+
 	poolBase := nextFP
 	assignChunkRegs := func(startPool int) ([]Reg, int, bool) {
 		regs := make([]Reg, nOps)
@@ -971,6 +1059,8 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 		return -1
 	}
 
+	vecBytes := int32(plan.lanes * plan.elemSz)
+	min2xDist := int64(vecBytes) * 2
 	unroll := uint32(1)
 	var regs1 []Reg
 	if usedEnd0 < nFreeFP {
@@ -984,7 +1074,7 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 					if st2.off > st.off {
 						diff = st2.off - st.off
 					}
-					if diff < 32 {
+					if diff < min2xDist {
 						can2x = false
 						break
 					}
@@ -1001,7 +1091,7 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 				if op.off > st.off {
 					diff = op.off - st.off
 				}
-				if diff < 32 {
+				if diff < min2xDist {
 					can2x = false
 					break
 				}
@@ -1016,12 +1106,12 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 	}
 
 	chunkLanes := plan.lanes * unroll
-	chunkBytes := uint32(16) * unroll
+	chunkBytes := uint32(vecBytes) * unroll
 	chunkStep := plan.step * chunkLanes
 
 	a := e.f.a
 	e.clobberX16()
-	var bailPatches [16]int
+	var bailPatches [24]int
 	nBail := 0
 	addBail := func(at int) {
 		bailPatches[nBail] = at
@@ -1074,9 +1164,9 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 	a.LsrImm32(X17, X17, totalShift)
 
 	// 2. Guard against 32-bit address wraparound for every base.
-	shB := uint8(4)
-	if chunkBytes == 32 {
-		shB = 5
+	shB := uint8(0)
+	for s := chunkBytes; s > 1; s >>= 1 {
+		shB++
 	}
 	emitBaseStart32 := func(dst Reg, bi int) {
 		bs := plan.bases[bi]
@@ -1085,6 +1175,8 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 			sh := uint8(2)
 			if plan.elemSz == 8 {
 				sh = 3
+			} else if plan.elemSz == 2 {
+				sh = 1
 			}
 			a.LslImm(dst, sr, sh, true)
 		} else {
@@ -1112,20 +1204,15 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 		addBail(a.Cbnz64(X16))
 	}
 
-	// 3. Runtime non-overlap guards when nBases == 2.
-	if plan.nBases == 2 {
-		emitBaseStart32(X1, 0)
-		emitBaseStart32(X16, 1)
-		a.Sub32(baseRegs[1], X1, X16)
+	// 3. Runtime non-overlap guards when nBases >= 2.
+	if plan.nBases >= 2 {
 		checkPair := func(bA int, offA int64, bB int, offB int64) {
 			if bA == bB {
 				return
 			}
-			if bA == 0 {
-				a.MovReg32(X16, baseRegs[1])
-			} else {
-				a.Sub32(X16, a64.ZR, baseRegs[1])
-			}
+			emitBaseStart32(X1, bA)
+			emitBaseStart32(X16, bB)
+			a.Sub32(X16, X1, X16)
 			cOff := int32(int64(offA)-int64(offB)) + int32(chunkBytes) - 1
 			if cOff != 0 {
 				a.MovImm32(X1, cOff)
@@ -1184,12 +1271,45 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 	}
 
 	// 6. Emit the 128-bit NEON vector loop (1x or 2x unrolled).
+	vecAddr := func(baseR Reg, disp int32, align int32) (Reg, int32) {
+		if disp >= 0 && disp%align == 0 && disp/align < 4096 {
+			return baseR, disp
+		}
+		if disp >= 0 && disp < 4096 {
+			a.AddImm64(X16, baseR, uint32(disp))
+		} else {
+			a.MovImm64(X16, uint64(int64(disp)))
+			a.Add64(X16, baseR, X16)
+		}
+		return X16, 0
+	}
 	emitOp := func(op neonMapOp, dst, r0, r1 Reg, dispAdd int32) {
 		switch op.kind {
 		case nmOpLoad:
 			bs := plan.bases[op.baseIdx]
 			disp := int32(op.off-bs.minOff) + dispAdd
-			a.LdrQ(dst, baseRegs[op.baseIdx], disp)
+			switch plan.elemSz {
+			case 1:
+				br, d := vecAddr(baseRegs[op.baseIdx], disp, 4)
+				a.LdrS(dst, br, d)
+				if op.memKind == irMemI8S {
+					a.NeonSxtlHfromB(dst, dst)
+					a.NeonSxtlSfromH(dst, dst)
+				} else {
+					a.NeonUxtlHfromB(dst, dst)
+					a.NeonUxtlSfromH(dst, dst)
+				}
+			case 2:
+				br, d := vecAddr(baseRegs[op.baseIdx], disp, 8)
+				a.LdrD(dst, br, d)
+				if op.memKind == irMemI16S {
+					a.NeonSxtlSfromH(dst, dst)
+				} else {
+					a.NeonUxtlSfromH(dst, dst)
+				}
+			default:
+				a.LdrQ(dst, baseRegs[op.baseIdx], disp)
+			}
 		case nmOpAdd:
 			if plan.elemTyp == mtI32 {
 				a.NeonAddS(dst, r0, r1)
@@ -1240,6 +1360,39 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 			} else {
 				a.NeonSshrS(dst, r0, uint8(op.imm64))
 			}
+		case nmOpUmulh:
+			sh := uint8(32 + op.imm64)
+			a.NeonUmullDfromS(vTmp, r0, r1)
+			a.NeonUmull2DfromS(dst, r0, r1)
+			a.NeonUshrD(vTmp, vTmp, sh)
+			a.NeonUshrD(dst, dst, sh)
+			a.NeonXtnSfromD(vTmp, vTmp)
+			a.NeonXtn2SfromD(vTmp, dst)
+			a.NeonOrr16b(dst, vTmp, vTmp)
+		case nmOpMinS:
+			a.NeonSminS(dst, r0, r1)
+		case nmOpMaxS:
+			a.NeonSmaxS(dst, r0, r1)
+		case nmOpMinU:
+			a.NeonUminS(dst, r0, r1)
+		case nmOpMaxU:
+			a.NeonUmaxS(dst, r0, r1)
+		}
+	}
+
+	emitStore := func(baseR Reg, disp int32, src Reg) {
+		switch plan.elemSz {
+		case 1:
+			a.NeonXtnHfromS(vTmp, src)
+			a.NeonXtnBfromH(vTmp, vTmp)
+			br, d := vecAddr(baseR, disp, 4)
+			a.StrS(br, d, vTmp)
+		case 2:
+			a.NeonXtnHfromS(vTmp, src)
+			br, d := vecAddr(baseR, disp, 8)
+			a.StrD(br, d, vTmp)
+		default:
+			a.StrQ(baseR, disp, src)
 		}
 	}
 
@@ -1264,16 +1417,16 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 			if op.arg1 >= 0 {
 				r1b = regs1[op.arg1]
 			}
-			emitOp(op, regs1[i], r0b, r1b, 16)
+			emitOp(op, regs1[i], r0b, r1b, vecBytes)
 		}
 	}
 	for si := 0; si < plan.nStores; si++ {
 		st := plan.stores[si]
 		bs := plan.bases[st.baseIdx]
 		disp := int32(st.off - bs.minOff)
-		a.StrQ(baseRegs[st.baseIdx], disp, regs0[st.valOp])
+		emitStore(baseRegs[st.baseIdx], disp, regs0[st.valOp])
 		if unroll == 2 {
-			a.StrQ(baseRegs[st.baseIdx], disp+16, regs1[st.valOp])
+			emitStore(baseRegs[st.baseIdx], disp+vecBytes, regs1[st.valOp])
 		}
 	}
 
