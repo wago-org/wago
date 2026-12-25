@@ -6638,7 +6638,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			for ai := range active {
 				if active[ai].reg == r {
 					found = true
-					if !hasHole(active[ai].val, iv.start, iv.end, ivBlk) {
+					if active[ai].pinnedUntil > iv.start || !hasHole(active[ai].val, iv.start, iv.end, ivBlk) {
 						return false
 					}
 				}
@@ -6697,9 +6697,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 									// Pin coalesced Phi register against eviction: tgt still holds hr,
 									// so evicting iv.val and reassigning hr to another interval would clobber tgt!
 									active[ai].weight = ^uint64(0)
+									active[ai].pinnedUntil = active[ai].end
 									active[ai].val = iv.val
 									active[ai].ivIdx = idx
 									phiCoalesced[tgt] = true
+									phiCoalesced[iv.val] = true
 									pick = hr
 									break
 								}
