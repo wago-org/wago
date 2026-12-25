@@ -9394,6 +9394,9 @@ func tryCompileRailIR(
 	ir.forwardLocalGlobals()
 	if ir.mergeSinglePredBlocks() {
 		idomValid = false
+		if switched {
+			ir.forwardDominatedLoads()
+		}
 	}
 	if ir.peepholeKnownNonNeg() {
 		if ir.threadConstBranchEdges(false) {
@@ -9415,6 +9418,9 @@ func tryCompileRailIR(
 	}
 	if ir.mergeSinglePredBlocks() {
 		idomValid = false
+		if switched {
+			ir.forwardDominatedLoads()
+		}
 	}
 	if ir.foldConstSelectChainToLUT() {
 		ir.runDCE()

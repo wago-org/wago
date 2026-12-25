@@ -78,6 +78,15 @@ func (f *irFunc) foldConstBrTableToLUT() bool {
 		f.blocks[bid].preds = out
 	}
 
+	hasLivePhi := func(bid uint16) bool {
+		for _, pid := range f.blocks[bid].phis {
+			if !f.nodes[pid].dead {
+				return true
+			}
+		}
+		return false
+	}
+
 	changed := false
 	for _, hid := range f.rpo {
 		if len(f.nodes) >= railIRMaxNodes-4 {
@@ -143,6 +152,239 @@ func (f *irFunc) foldConstBrTableToLUT() bool {
 			h.tableCount = 0
 			changed = true
 			continue
+		}
+
+		// Case 1b: every arm jumps (directly or via empty jump trampolines) to a
+		// common merge block and either stores a constant i32 to the exact same
+		// (addr, sub, imm32) or falls through empty after an unconditional
+		// dominating default store in h.
+		{
+			followEmptyJumps := func(tid uint16) (uint16, uint16) {
+				prev := hid
+				for hops := 0; hops < 8 && tid != railIRNoBlock && int(tid) < len(f.blocks); hops++ {
+					tb := &f.blocks[tid]
+					if tb.term != irTermJump || tb.succ0 == railIRNoBlock || tb.succ0 == tid || hasLivePhi(tid) {
+						break
+					}
+					empty := true
+					for _, nid := range tb.nodes {
+						if !f.nodes[nid].dead && f.nodes[nid].op != irNop {
+							empty = false
+							break
+						}
+					}
+					if !empty {
+						break
+					}
+					prev = tid
+					tid = tb.succ0
+				}
+				return tid, prev
+			}
+			var mergeID uint16 = railIRNoBlock
+			var stAddr uint16 = railIRNoVal
+			var stSub uint8
+			var stImm32 uint32
+			haveStore := false
+			storeOK := true
+			armHasStore := make([]bool, n+1)
+			armStoreVal := make([]int32, n+1)
+			armStoreNID := make([]uint16, n+1)
+			armBlks := make([]uint16, n+1)
+			armMergePred := make([]uint16, n+1)
+			for i := 0; i <= n; i++ {
+				t := defTgt
+				if i < n {
+					t = f.tableTargets[h.tableStart+uint32(i)]
+				}
+				armBlks[i] = t
+			}
+			for i := 0; i <= n; i++ {
+				t := armBlks[i]
+				if t == railIRNoBlock || t == hid || int(t) >= len(f.blocks) {
+					storeOK = false
+					break
+				}
+				tb := &f.blocks[t]
+				if len(tb.preds) == 1 && tb.preds[0] == hid && !hasLivePhi(t) && tb.term == irTermJump && tb.succ0 != railIRNoBlock && tb.succ0 != t {
+					hasSt := false
+					for _, nid := range tb.nodes {
+						nd := &f.nodes[nid]
+						if !nd.dead && nd.op == irStore {
+							hasSt = true
+							break
+						}
+					}
+					if hasSt {
+						dst, _ := followEmptyJumps(tb.succ0)
+						if mergeID == railIRNoBlock {
+							mergeID = dst
+						} else if mergeID != dst {
+							storeOK = false
+							break
+						}
+					}
+				}
+			}
+			if storeOK && mergeID != railIRNoBlock && mergeID != hid && int(mergeID) < len(f.blocks) && !hasLivePhi(mergeID) {
+				anyEmpty := false
+				for i := 0; i <= n; i++ {
+					t := armBlks[i]
+					if dst, lastP := followEmptyJumps(t); dst == mergeID {
+						anyEmpty = true
+						armMergePred[i] = lastP
+						continue
+					}
+					tb := &f.blocks[t]
+					if len(tb.preds) == 0 || hasLivePhi(t) || tb.term != irTermJump || tb.succ0 == railIRNoBlock {
+						storeOK = false
+						break
+					}
+					dst, lastP := followEmptyJumps(tb.succ0)
+					if dst != mergeID {
+						storeOK = false
+						break
+					}
+					if lastP == hid {
+						lastP = t
+					}
+					armMergePred[i] = lastP
+					for _, p := range tb.preds {
+						if p != hid {
+							storeOK = false
+							break
+						}
+					}
+					if !storeOK {
+						break
+					}
+					var stNID uint16 = railIRNoVal
+					for _, nid := range tb.nodes {
+						nd := &f.nodes[nid]
+						if nd.dead || nd.op == irNop || nd.op == irConstI32 || nd.op == irCopy {
+							continue
+						}
+						if nd.op == irStore && stNID == railIRNoVal {
+							stNID = nid
+							continue
+						}
+						storeOK = false
+						break
+					}
+					if !storeOK {
+						break
+					}
+					if stNID == railIRNoVal {
+						anyEmpty = true
+						continue
+					}
+					st := &f.nodes[stNID]
+					if (st.sub&irMemFlagMask) != 0 || (st.sub != irMemI32 && st.sub != irMemI16U && st.sub != irMemI8U) ||
+						st.arg0 == railIRNoVal || st.arg1 == railIRNoVal || f.nodes[st.arg0].block == t {
+						storeOK = false
+						break
+					}
+					cv, okC := constVal32(st.arg1)
+					if !okC {
+						storeOK = false
+						break
+					}
+					if !haveStore {
+						stAddr, stSub, stImm32 = st.arg0, st.sub, st.imm32
+						haveStore = true
+					} else if st.arg0 != stAddr || st.sub != stSub || st.imm32 != stImm32 {
+						storeOK = false
+						break
+					}
+					armHasStore[i] = true
+					armStoreVal[i] = cv
+					armStoreNID[i] = stNID
+				}
+				if storeOK && haveStore {
+					var defStoreC int32
+					headStoreOK := !anyEmpty
+					if anyEmpty {
+						scanBlk := hid
+						for hop := 0; hop < 3 && !headStoreOK; hop++ {
+							sb := &f.blocks[scanBlk]
+							stopped := false
+							for ni := len(sb.nodes) - 1; ni >= 0; ni-- {
+								nd := &f.nodes[sb.nodes[ni]]
+								if nd.dead {
+									continue
+								}
+								if nd.op == irStore {
+									if nd.arg0 == stAddr && nd.sub == stSub && nd.imm32 == stImm32 {
+										if cv, okC := constVal32(nd.arg1); okC {
+											defStoreC = cv
+											headStoreOK = true
+										}
+									}
+									stopped = true
+									break
+								}
+								if nd.op == irCall || nd.op == irCallIndirect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irMemGrow {
+									stopped = true
+									break
+								}
+							}
+							if stopped || len(sb.preds) != 1 || sb.preds[0] == scanBlk || sb.preds[0] == railIRNoBlock {
+								break
+							}
+							scanBlk = sb.preds[0]
+						}
+					}
+					if headStoreOK && len(f.nodes)+2 < railIRMaxNodes {
+						start := uint32(len(f.constLUTVals))
+						for i := 0; i <= n; i++ {
+							v := defStoreC
+							if armHasStore[i] {
+								v = armStoreVal[i]
+							}
+							f.constLUTVals = append(f.constLUTVals, v)
+						}
+						lutIdx := uint32(len(f.constLUTs))
+						f.constLUTs = append(f.constLUTs, irConstLUT{start: start, count: uint32(n)})
+
+						lutID := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irConstLUT32, typ: mtI32,
+							arg0: h.termCond, arg1: railIRNoVal, arg2: railIRNoVal,
+							block: hid, imm32: lutIdx,
+							physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						stID := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irStore, typ: mtNone, sub: stSub,
+							arg0: stAddr, arg1: lutID, arg2: railIRNoVal,
+							block: hid, imm32: stImm32,
+							physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						h.nodes = append(h.nodes, lutID, stID)
+
+						mb := &f.blocks[mergeID]
+						for i := 0; i <= n; i++ {
+							t := armBlks[i]
+							if armHasStore[i] {
+								f.nodes[armStoreNID[i]].dead = true
+							}
+							removePred(t, hid)
+							if armMergePred[i] != railIRNoBlock && armMergePred[i] != mergeID {
+								removePred(mergeID, armMergePred[i])
+							}
+						}
+						mb.preds = append(mb.preds, hid)
+						h.term = irTermJump
+						h.termCond = railIRNoVal
+						h.succ0 = mergeID
+						h.succ1 = railIRNoBlock
+						h.tableStart = 0
+						h.tableCount = 0
+						changed = true
+						continue
+					}
+				}
+			}
 		}
 
 		// Case 2: every arm converges to a single merge block M, either directly,

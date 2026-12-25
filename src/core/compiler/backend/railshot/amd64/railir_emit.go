@@ -5394,6 +5394,9 @@ func tryCompileRailIR(
 	ir.forwardLocalGlobals()
 	if ir.mergeSinglePredBlocks() {
 		idomValid = false
+		if switched {
+			ir.forwardDominatedLoads()
+		}
 	}
 	if ir.peepholeKnownNonNeg() {
 		if ir.threadConstBranchEdges(false) {
