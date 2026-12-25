@@ -8866,98 +8866,101 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 		}
 	}
 
-	// 2. Prologue.
-	if f.makesCalls && !e.shrinkWrapCalls {
-		a.StpPre(FP, LR, SP, -16)
-		a.AddImm64(FP, SP, 0)
-	}
-	if e.frameSize > 0 {
-		if e.frameSize <= 4095 {
-			a.SubImm64(SP, SP, uint32(e.frameSize))
-		} else {
-			a.MovImm64(X16, uint64(e.frameSize))
-			a.SubSPReg(X16)
+	emitStandardPrologue := func() {
+		if f.makesCalls && !e.shrinkWrapCalls {
+			a.StpPre(FP, LR, SP, -16)
+			a.AddImm64(FP, SP, 0)
 		}
-	}
-	if e.wrapperABI {
-		a.MovReg64(linMemReg, X1)
-		f.st64(SP, e.wrapperResPtrOff, X3)
-	}
-	f.emitCalleeSavePrologue()
-	if e.wrapperABI && f.memSizeReg != regNone {
-		f.loadMemoryCache()
-	}
-	if (!f.makesCalls || e.shrinkWrapCalls) && e.frameSize <= 4096 {
-		f.skipFence = true
-	}
-	f.emitStackFenceCheck(linMemReg, X16)
-	f.entryTrapEnd = a.Len()
-	if e.wrapperABI {
-		if len(e.modGlobalReg) > 0 {
-			f.deriveModuleGlobals()
-		}
-		if f.gcDisableLegacyHandleCast && (f.gcStructHelpers || f.gcArrayHelpers) {
-			f.emitLoadV6GCRegs()
-		}
-		// Load incoming wrapper-ABI parameters from [X0 + 8*i] via X16 so loading
-		// a param into X0 never clobbers the serArgs pointer.
-		a.MovReg64(X16, X0)
-		for i := 0; i < np; i++ {
-			nid := uint16(i)
-			if int(nid) >= len(ir.nodes) || ir.nodes[nid].op != irParam || int(ir.nodes[nid].imm32) != i || ir.nodes[nid].dead {
-				continue
-			}
-			nd := &ir.nodes[nid]
-			mt := mtOf(f.ft.Params[i])
-			off := int32(8 * i)
-			if mt.isFloat() {
-				if nd.physReg != regNone {
-					a.FLoadDisp(nd.physReg, X16, off, mt == mtF64)
-				} else if nd.homeSlot != railIRNoSlot {
-					a.FLoadDisp(1, X16, off, mt == mtF64)
-					a.FStoreDisp(SP, e.spillOff(nd.homeSlot), 1, mt == mtF64)
-				}
+		if e.frameSize > 0 {
+			if e.frameSize <= 4095 {
+				a.SubImm64(SP, SP, uint32(e.frameSize))
 			} else {
-				if nd.physReg != regNone {
-					d := e.destGP(nd, X1)
-					f.ld64(d, X16, off)
-					e.commitGP(nd, d)
-				} else if e.ir.hasNodeHome(nid) {
-					e.curEmitNode = nid
-					f.ld64(X1, X16, off)
-					e.commitGP(nd, X1)
-					e.curEmitNode = railIRNoVal
-					e.clobberScratchGP()
-				}
+				a.MovImm64(X16, uint64(e.frameSize))
+				a.SubSPReg(X16)
 			}
 		}
-		e.clobberScratchGP()
-	} else {
-		// 3. Move incoming register-ABI parameters into their allocated locations.
-		var pGP, pFP []irParMove
-		gpIdx, fpIdx := 0, 0
-		for i := 0; i < np; i++ {
-			mt := mtOf(f.ft.Params[i])
-			// Find the irParam node for param i (placed at the start of ir.nodes).
-			nid := uint16(i)
-			if int(nid) < len(ir.nodes) && ir.nodes[nid].op == irParam && int(ir.nodes[nid].imm32) == i && !ir.nodes[nid].dead {
-				dst := e.valLoc(nid)
+		if e.wrapperABI {
+			a.MovReg64(linMemReg, X1)
+			f.st64(SP, e.wrapperResPtrOff, X3)
+		}
+		f.emitCalleeSavePrologue()
+		if e.wrapperABI && f.memSizeReg != regNone {
+			f.loadMemoryCache()
+		}
+		if (!f.makesCalls || e.shrinkWrapCalls) && e.frameSize <= 4096 {
+			f.skipFence = true
+		}
+		f.emitStackFenceCheck(linMemReg, X16)
+	}
+	emitStandardEntry := func() {
+		emitStandardPrologue()
+		f.entryTrapEnd = a.Len()
+		if e.wrapperABI {
+			if len(e.modGlobalReg) > 0 {
+				f.deriveModuleGlobals()
+			}
+			if f.gcDisableLegacyHandleCast && (f.gcStructHelpers || f.gcArrayHelpers) {
+				f.emitLoadV6GCRegs()
+			}
+			// Load incoming wrapper-ABI parameters from [X0 + 8*i] via X16 so loading
+			// a param into X0 never clobbers the serArgs pointer.
+			a.MovReg64(X16, X0)
+			for i := 0; i < np; i++ {
+				nid := uint16(i)
+				if int(nid) >= len(ir.nodes) || ir.nodes[nid].op != irParam || int(ir.nodes[nid].imm32) != i || ir.nodes[nid].dead {
+					continue
+				}
+				nd := &ir.nodes[nid]
+				mt := mtOf(f.ft.Params[i])
+				off := int32(8 * i)
 				if mt.isFloat() {
-					src := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: mt}
-					pFP = append(pFP, irParMove{dst: dst, src: src})
+					if nd.physReg != regNone {
+						a.FLoadDisp(nd.physReg, X16, off, mt == mtF64)
+					} else if nd.homeSlot != railIRNoSlot {
+						a.FLoadDisp(1, X16, off, mt == mtF64)
+						a.FStoreDisp(SP, e.spillOff(nd.homeSlot), 1, mt == mtF64)
+					}
 				} else {
-					src := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: mt}
-					pGP = append(pGP, irParMove{dst: dst, src: src})
+					if nd.physReg != regNone {
+						d := e.destGP(nd, X1)
+						f.ld64(d, X16, off)
+						e.commitGP(nd, d)
+					} else if e.ir.hasNodeHome(nid) {
+						e.curEmitNode = nid
+						f.ld64(X1, X16, off)
+						e.commitGP(nd, X1)
+						e.curEmitNode = railIRNoVal
+						e.clobberScratchGP()
+					}
 				}
 			}
-			if mt.isFloat() {
-				fpIdx++
-			} else {
-				gpIdx++
+			e.clobberScratchGP()
+		} else {
+			// 3. Move incoming register-ABI parameters into their allocated locations.
+			var pGP, pFP []irParMove
+			gpIdx, fpIdx := 0, 0
+			for i := 0; i < np; i++ {
+				mt := mtOf(f.ft.Params[i])
+				nid := uint16(i)
+				if int(nid) < len(ir.nodes) && ir.nodes[nid].op == irParam && int(ir.nodes[nid].imm32) == i && !ir.nodes[nid].dead {
+					dst := e.valLoc(nid)
+					if mt.isFloat() {
+						src := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: mt}
+						pFP = append(pFP, irParMove{dst: dst, src: src})
+					} else {
+						src := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: mt}
+						pGP = append(pGP, irParMove{dst: dst, src: src})
+					}
+				}
+				if mt.isFloat() {
+					fpIdx++
+				} else {
+					gpIdx++
+				}
 			}
+			e.emitParallelMoves(pGP, false)
+			e.emitParallelMoves(pFP, true)
 		}
-		e.emitParallelMoves(pGP, false)
-		e.emitParallelMoves(pFP, true)
 	}
 
 	// 4. Thread empty jump-only blocks (e.g., implicit empty elseBlk of `if` without `else`)
@@ -9164,20 +9167,29 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 		ir.rpo = keptRPO
 	}
 
-	// 5. Emit RPO basic blocks (aligning hot loop headers to 16 bytes for M-series fetch).
+	// 5. Emit prologue (or fast-path shrink-wrapped prefix) and RPO basic blocks.
 	ir.sinkColdPostLoopBlocksForLayout()
 	e.computeUsesAndFusions()
+	sw := e.planFastPathShrinkWrap(hasRefBarrier)
+	if sw != nil {
+		e.emitFastPathShrinkWrap(sw, emitStandardPrologue)
+	} else {
+		emitStandardEntry()
+	}
 	e.scalarLoopHdr = railIRNoBlock
 	e.scalarLoopBody = railIRNoBlock
 	e.scalarLoopOff = -1
 	for ri, bid := range ir.rpo {
+		if sw != nil && sw.fastBlk[bid] {
+			continue
+		}
 		b := &ir.blocks[bid]
 		if b.isLoopHdr {
 			f.alignCode(4)
 		}
 		b.codeOff = a.Len()
 		fallthroughOnly := false
-		if ri > 0 && len(b.preds) == 1 && b.preds[0] == ir.rpo[ri-1] {
+		if ri > 0 && (sw == nil || !sw.fastBlk[ir.rpo[ri-1]]) && len(b.preds) == 1 && b.preds[0] == ir.rpo[ri-1] {
 			pb := &ir.blocks[ir.rpo[ri-1]]
 			if (pb.term == irTermJump && pb.succ0 == bid) ||
 				(pb.term == irTermBranch && pb.succ0 != pb.succ1 && (pb.succ0 == bid || pb.succ1 == bid)) {

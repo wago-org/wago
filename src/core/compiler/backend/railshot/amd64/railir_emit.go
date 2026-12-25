@@ -5643,108 +5643,119 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		e.frameSize = int32(align16(rawFrame) + 8)
 	}
 
-	// 2. Prologue.
-	if e.frameSize > 0 {
-		a.SubRsp(e.frameSize)
+	emitStandardPrologue := func() {
+		if e.frameSize > 0 {
+			a.SubRsp(e.frameSize)
+		}
+		f.emitCalleeSavePrologue()
+		if !e.wrapperABI {
+			if (!f.makesCalls || e.shrinkWrapCalls) && e.frameSize <= 4096 {
+				f.skipFence = true
+			}
+			f.emitStackFenceCheck(RBX, RAX)
+		}
 	}
-	f.emitCalleeSavePrologue()
+	emitStandardEntry := func() {
+		if e.frameSize > 0 {
+			a.SubRsp(e.frameSize)
+		}
+		f.emitCalleeSavePrologue()
 
-	if e.wrapperABI {
-		a.MovReg64(RBX, RSI) // linMem -> RBX
-		a.Store64(RSP, e.wrapperResPtrOff, RCX)
-		if f.memSizeReg != regNone {
-			f.loadMemoryCache()
-		}
-		f.deriveModuleGlobals()
-		if (!f.makesCalls || e.shrinkWrapCalls) && e.frameSize <= 4096 {
-			f.skipFence = true
-		}
-		f.emitStackFenceCheck(RBX, RAX)
-		f.entryTrapEnd = a.Len()
-		rdiParamIdx := -1
-		for i := 0; i < np; i++ {
-			nid := uint16(i)
-			if int(nid) >= len(ir.nodes) || ir.nodes[nid].op != irParam || int(ir.nodes[nid].imm32) != i || ir.nodes[nid].dead {
-				continue
+		if e.wrapperABI {
+			a.MovReg64(RBX, RSI) // linMem -> RBX
+			a.Store64(RSP, e.wrapperResPtrOff, RCX)
+			if f.memSizeReg != regNone {
+				f.loadMemoryCache()
 			}
-			nd := &ir.nodes[nid]
-			mt := mtOf(f.ft.Params[i])
-			off := int32(8 * i)
-			if mt.isFloat() {
-				if nd.physReg != regNone {
-					a.FLoadDisp(nd.physReg, RDI, off, mt == mtF64)
-				} else if nd.homeSlot >= 0 {
-					a.FLoadDisp(0, RDI, off, mt == mtF64)
-					a.FStoreDisp(RSP, e.spillOff(nd.homeSlot), 0, true)
-				}
-			} else if nd.physReg == RDI {
-				rdiParamIdx = i
-			} else if nd.physReg != regNone {
-				if mt == mtI32 {
-					a.Load32(nd.physReg, RDI, off)
-				} else {
-					a.Load64(nd.physReg, RDI, off)
-				}
-			} else if nd.homeSlot >= 0 || e.nodeAltHome(nd).kind != irAltNone {
-				if mt == mtI32 {
-					a.Load32(RAX, RDI, off)
-				} else {
-					a.Load64(RAX, RDI, off)
-				}
-				e.curEmitNode = nid
-				e.commitGP(nd, RAX)
+			f.deriveModuleGlobals()
+			if (!f.makesCalls || e.shrinkWrapCalls) && e.frameSize <= 4096 {
+				f.skipFence = true
 			}
-		}
-		if rdiParamIdx >= 0 {
-			mt := mtOf(f.ft.Params[rdiParamIdx])
-			off := int32(8 * rdiParamIdx)
-			if mt == mtI32 {
-				a.Load32(RDI, RDI, off)
-			} else {
-				a.Load64(RDI, RDI, off)
-			}
-		}
-	} else {
-		// 3. Move incoming register-ABI parameters into their allocated locations
-		// BEFORE emitStackFenceCheck clobbers RAX (which carries intArgRegs[0]!).
-		var pGPBuf, pFPBuf [8]irParMove
-		pGP, pFP := pGPBuf[:0], pFPBuf[:0]
-		gpIdx, fpIdx := 0, 0
-		for i := 0; i < np; i++ {
-			mt := mtOf(f.ft.Params[i])
-			nid := uint16(i)
-			if int(nid) < len(ir.nodes) && ir.nodes[nid].op == irParam && int(ir.nodes[nid].imm32) == i && !ir.nodes[nid].dead {
-				dst := e.valLoc(nid)
+			f.emitStackFenceCheck(RBX, RAX)
+			f.entryTrapEnd = a.Len()
+			rdiParamIdx := -1
+			for i := 0; i < np; i++ {
+				nid := uint16(i)
+				if int(nid) >= len(ir.nodes) || ir.nodes[nid].op != irParam || int(ir.nodes[nid].imm32) != i || ir.nodes[nid].dead {
+					continue
+				}
+				nd := &ir.nodes[nid]
+				mt := mtOf(f.ft.Params[i])
+				off := int32(8 * i)
 				if mt.isFloat() {
-					src := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: mt}
-					pFP = append(pFP, irParMove{dst: dst, src: src})
-				} else {
-					src := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: mt}
-					pGP = append(pGP, irParMove{dst: dst, src: src})
+					if nd.physReg != regNone {
+						a.FLoadDisp(nd.physReg, RDI, off, mt == mtF64)
+					} else if nd.homeSlot >= 0 {
+						a.FLoadDisp(0, RDI, off, mt == mtF64)
+						a.FStoreDisp(RSP, e.spillOff(nd.homeSlot), 0, true)
+					}
+				} else if nd.physReg == RDI {
+					rdiParamIdx = i
+				} else if nd.physReg != regNone {
+					if mt == mtI32 {
+						a.Load32(nd.physReg, RDI, off)
+					} else {
+						a.Load64(nd.physReg, RDI, off)
+					}
+				} else if nd.homeSlot >= 0 || e.nodeAltHome(nd).kind != irAltNone {
+					if mt == mtI32 {
+						a.Load32(RAX, RDI, off)
+					} else {
+						a.Load64(RAX, RDI, off)
+					}
+					e.curEmitNode = nid
+					e.commitGP(nd, RAX)
 				}
 			}
-			if mt.isFloat() {
-				fpIdx++
-			} else {
-				gpIdx++
+			if rdiParamIdx >= 0 {
+				mt := mtOf(f.ft.Params[rdiParamIdx])
+				off := int32(8 * rdiParamIdx)
+				if mt == mtI32 {
+					a.Load32(RDI, RDI, off)
+				} else {
+					a.Load64(RDI, RDI, off)
+				}
 			}
-		}
-		e.emitParallelMoves(pFP, true, 0)
-		e.emitParallelMoves(pGP, false, RAX)
-		// Canonicalize live mtI32 parameter registers once at entry so every mtI32
-		// value (including loop Phis) is guaranteed zero-extended for SIB addressing.
-		for i := 0; i < ir.nParams; i++ {
-			nd := &ir.nodes[i]
-			if !nd.dead && nd.op == irParam && nd.typ == mtI32 && nd.physReg != regNone {
-				a.MovRegReg32(nd.physReg, nd.physReg)
+		} else {
+			// 3. Move incoming register-ABI parameters into their allocated locations
+			// BEFORE emitStackFenceCheck clobbers RAX (which carries intArgRegs[0]!).
+			var pGPBuf, pFPBuf [8]irParMove
+			pGP, pFP := pGPBuf[:0], pFPBuf[:0]
+			gpIdx, fpIdx := 0, 0
+			for i := 0; i < np; i++ {
+				mt := mtOf(f.ft.Params[i])
+				nid := uint16(i)
+				if int(nid) < len(ir.nodes) && ir.nodes[nid].op == irParam && int(ir.nodes[nid].imm32) == i && !ir.nodes[nid].dead {
+					dst := e.valLoc(nid)
+					if mt.isFloat() {
+						src := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: mt}
+						pFP = append(pFP, irParMove{dst: dst, src: src})
+					} else {
+						src := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: mt}
+						pGP = append(pGP, irParMove{dst: dst, src: src})
+					}
+				}
+				if mt.isFloat() {
+					fpIdx++
+				} else {
+					gpIdx++
+				}
 			}
-		}
+			e.emitParallelMoves(pFP, true, 0)
+			e.emitParallelMoves(pGP, false, RAX)
+			for i := 0; i < ir.nParams; i++ {
+				nd := &ir.nodes[i]
+				if !nd.dead && nd.op == irParam && nd.typ == mtI32 && nd.physReg != regNone {
+					a.MovRegReg32(nd.physReg, nd.physReg)
+				}
+			}
 
-		if (!f.makesCalls || e.shrinkWrapCalls) && e.frameSize <= 4096 {
-			f.skipFence = true
+			if (!f.makesCalls || e.shrinkWrapCalls) && e.frameSize <= 4096 {
+				f.skipFence = true
+			}
+			f.emitStackFenceCheck(RBX, RAX)
+			f.entryTrapEnd = a.Len()
 		}
-		f.emitStackFenceCheck(RBX, RAX)
-		f.entryTrapEnd = a.Len()
 	}
 
 	// 4. Thread empty jump-only blocks.
@@ -5952,13 +5963,22 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		ir.rpo = ir.rpo[:wRPO]
 	}
 
-	// 5. Emit RPO basic blocks.
+	// 5. Emit prologue (or fast-path shrink-wrapped prefix) and RPO basic blocks.
 	ir.sinkColdPostLoopBlocksForLayout()
 	e.computeUsesAndFusions()
 	for i := range ir.blocks {
 		ir.blocks[i].loopScalarOff = -1
 	}
+	sw := e.planFastPathShrinkWrap()
+	if sw != nil {
+		e.emitFastPathShrinkWrap(sw, emitStandardPrologue)
+	} else {
+		emitStandardEntry()
+	}
 	for ri, bid := range ir.rpo {
+		if sw != nil && sw.fastBlk[bid] {
+			continue
+		}
 		b := &ir.blocks[bid]
 		if b.isLoopHdr {
 			a.Align16()
