@@ -1448,18 +1448,6 @@ func (f *irFunc) runLocalCSE() bool {
 		}
 	}
 	seen := make(map[cseKey]uint16, 32)
-	constCanon32 := make(map[uint32]uint16, 16)
-	canonArg := func(v uint16) uint16 {
-		v = resolve(v)
-		if v != railIRNoVal && int(v) < nNodes && f.nodes[v].op == irConstI32 {
-			imm := uint32(f.nodes[v].imm64)
-			if c, ok := constCanon32[imm]; ok {
-				return c
-			}
-			constCanon32[imm] = v
-		}
-		return v
-	}
 	var upperBound32 func(v uint16, depth int) uint32
 	upperBound32 = func(v uint16, depth int) uint32 {
 		if depth <= 0 || v == railIRNoVal || int(v) >= nNodes {
@@ -1522,45 +1510,10 @@ func (f *irFunc) runLocalCSE() bool {
 	}
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
-		if len(b.nodes) == 0 {
+		if len(b.nodes) < 2 {
 			continue
 		}
 		clear(seen)
-		// For small single-predecessor branch arms (e.g. `if (a[expr] < best) best = a[expr]`),
-		// seed `seen` from the dominating predecessor's trailing pure expressions so
-		// duplicate address expressions CSE across the branch, unlocking dominated load
-		// forwarding and diamond if-conversion!
-		if len(b.preds) == 1 && len(b.nodes) <= 24 {
-			p := b.preds[0]
-			if p != bid && p != railIRNoBlock && f.blocks[p].term == irTermBranch {
-				pNodes := f.blocks[p].nodes
-				startIdx := 0
-				if len(pNodes) > 48 {
-					startIdx = len(pNodes) - 48
-				}
-				for _, pnid := range pNodes[startIdx:] {
-					pnd := &f.nodes[pnid]
-					if pnd.dead {
-						continue
-					}
-					if pnd.op == irCall || pnd.op == irCallIndirect || pnd.op == irMemCopy || pnd.op == irMemFill || pnd.op == irMemGrow {
-						clear(seen)
-						continue
-					}
-					if ok, comm := isCSEOp(pnd.op); ok {
-						a0 := canonArg(pnd.arg0)
-						a1 := canonArg(pnd.arg1)
-						a2 := canonArg(pnd.arg2)
-						if comm && a0 > a1 {
-							a0, a1 = a1, a0
-						}
-						seen[cseKey{op: pnd.op, typ: pnd.typ, sub: pnd.sub, imm32: pnd.imm32, a0: a0, a1: a1, a2: a2}] = pnid
-					}
-				}
-			}
-		} else if len(b.nodes) < 2 {
-			continue
-		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
 			if nd.dead {
@@ -1593,9 +1546,9 @@ func (f *irFunc) runLocalCSE() bool {
 			if !ok {
 				continue
 			}
-			a0 := canonArg(nd.arg0)
-			a1 := canonArg(nd.arg1)
-			a2 := canonArg(nd.arg2)
+			a0 := resolve(nd.arg0)
+			a1 := resolve(nd.arg1)
+			a2 := resolve(nd.arg2)
 			if comm && a0 > a1 {
 				a0, a1 = a1, a0
 			}
