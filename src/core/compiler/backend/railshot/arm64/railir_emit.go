@@ -9581,6 +9581,9 @@ func tryCompileRailIR(
 			ir.runDCE()
 			ir.runLocalCSE()
 		}
+		if ifConverted && ir.peepholeKnownNonNeg() {
+			ir.runDCE()
+		}
 		if ir.distributeLoopAddrShifts() {
 			ir.runDCE()
 		}
