@@ -5984,6 +5984,12 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 					}
 				}
 			}
+			if nd.op == irLoad && nd.sub == irMemI8U {
+				if endNi, ok := e.tryEmitStraightLineSAD16(b, ni); ok {
+					ni = endNi
+					continue
+				}
+			}
 			e.emitNode(nid)
 			e.skipSpillStore = false
 			switch nd.op {
@@ -6524,7 +6530,6 @@ func tryCompileRailIR(
 		}
 		ir.foldKnownBoundOffsets()
 		// ir.dupTinyLoopLatches()
-		ir.lowerRepeatedLoopConstDivS()
 		if ir.dedupConstants() {
 			ir.runDCE()
 		}

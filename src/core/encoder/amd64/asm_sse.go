@@ -571,6 +571,10 @@ func (a *Asm) YBroadcastDLoadDisp(dst, base Reg, disp int32) {
 func (a *Asm) YBroadcastDLoadIdx(dst, base, index Reg, disp int32) {
 	a.vex3MemIdxL(vexMap0F38, 1, 0x58, dst, 0, false, base, index, disp, 1)
 }
+func (a *Asm) VPshufd(dst, src Reg, imm byte) {
+	a.vex3RRReservedL(vexMap0F, 1, 0x70, dst, src, 0)
+	a.emit(imm)
+}
 func (a *Asm) YPshufd(dst, src Reg, imm byte) {
 	a.vex3RRReservedL(vexMap0F, 1, 0x70, dst, src, 1)
 	a.emit(imm)
@@ -846,7 +850,9 @@ func (a *Asm) YPsradImm(dst, src Reg, imm byte) { a.vexShiftDwordImmL(4, dst, sr
 func (a *Asm) YPsrlqImm(dst, src Reg, imm byte) { a.vexShiftQwordImmL(2, dst, src, imm, 1) }
 func (a *Asm) YPsllqImm(dst, src Reg, imm byte) { a.vexShiftQwordImmL(6, dst, src, imm, 1) }
 func (a *Asm) YPsrlwImm(dst, src Reg, imm byte) { a.vexShiftWordImmL(2, dst, src, imm, 1) }
+func (a *Asm) VPsadbw(d, x, y Reg)              { a.vex3RRRMapL(vexMap0F, 1, 0xF6, d, x, y, 0) }
 func (a *Asm) YPsadbw(d, x, y Reg)              { a.vex3RRRMapL(vexMap0F, 1, 0xF6, d, x, y, 1) }
+func (a *Asm) VMovdToGpr(gpr, xmm Reg)          { a.vex3RRReservedL(vexMap0F, 1, 0x7E, xmm, gpr, 0) }
 
 func (a *Asm) VPadddMemDisp(dst, s1, base Reg, disp int32) {
 	a.vex3MemDisp(vexMap0F, 0b01, 0xFE, dst, s1, true, base, disp)

@@ -2550,6 +2550,18 @@ func (a *Asm) NeonAbsD(dst, n Reg) {
 		a.regallocFPWrites(uint32(1) << r(dst))
 	}
 }
+func (a *Asm) NeonUabd16b(dst, n, m Reg) { // UABD Vd.16B, Vn.16B, Vm.16B
+	a.word(0x6E207400 | r(m)<<16 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
+func (a *Asm) NeonUaddlv16b(dst, n Reg) { // UADDLV Hd, Vn.16B
+	a.word(0x6E303800 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
 func (a *Asm) NeonNegB(dst, n Reg) {
 	a.word(0x6E20B800 | neonSize(1)<<22 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {

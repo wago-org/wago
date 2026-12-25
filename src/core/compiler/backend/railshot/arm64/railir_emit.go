@@ -9185,6 +9185,12 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 			if nd.dead || nd.remat || e.fused[nid] || e.isSkipped(nid) || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 				continue
 			}
+			if nd.op == irLoad && nd.sub == irMemI8U {
+				if endNi, ok := e.tryEmitStraightLineSAD16(b, ni); ok {
+					ni = endNi
+					continue
+				}
+			}
 			if nd.op == irLoad || nd.op == irStore {
 				nj := ni + 1
 				for nj < len(b.nodes) {
