@@ -926,18 +926,26 @@ func (e *irEmitter) computeUsesAndFusions() {
 		return m.op.isPure() || m.op == irLoad || m.op == irGlobalGet || m.op == irMemSize
 	}
 
-	tryFuseLoad := func(b *irBlock, bid uint16, useIdx int, cand uint16, wantSub uint8) bool {
+	tryFuseLoad := func(b *irBlock, bid uint16, useIdx int, cand uint16, wantSub uint8, allowConstAddr bool) bool {
 		if cand == railIRNoVal || int(cand) >= n || e.fused[cand] || e.useCount[cand] != 1 {
 			return false
 		}
 		cn := &e.ir.nodes[cand]
-		if cn.dead || cn.block != bid || cn.op != irLoad || cn.imm32 > 0x7FFF_FFFF || e.ir.nodes[cn.arg0].op.isConst() {
+		if cn.dead || cn.block != bid || cn.op != irLoad || cn.imm32 > 0x7FFF_FFFF {
 			return false
 		}
 		fl := cn.sub & irMemFlagMask
 		isCB := (fl &^ irMemScaleMask) == irMemConstBaseFlag
 		if (cn.sub&^irMemFlagMask) != wantSub || (fl != 0 && !isCB) {
 			return false
+		}
+		if e.ir.nodes[cn.arg0].op.isConst() {
+			if !allowConstAddr || fl != 0 {
+				return false
+			}
+			if uint64(uint32(e.ir.nodes[cn.arg0].imm64))+uint64(cn.imm32) > 0x7FFF_FFFF {
+				return false
+			}
 		}
 		if isCB {
 			if cn.arg2 == railIRNoVal || int(cn.arg2) >= n {
@@ -973,6 +981,130 @@ func (e *irEmitter) computeUsesAndFusions() {
 			}
 		}
 		return false
+	}
+
+	isIntCmpForSelect := func(c uint16, bid uint16) bool {
+		if c == railIRNoVal || int(c) >= n || e.fused[c] || e.useCount[c] != 1 {
+			return false
+		}
+		cn := &e.ir.nodes[c]
+		if cn.dead || cn.block != bid {
+			return false
+		}
+		if !(cn.op == irI32Eqz || cn.op == irI64Eqz ||
+			(cn.op >= irI32Eq && cn.op <= irI32GeU) ||
+			(cn.op >= irI64Eq && cn.op <= irI64GeU)) {
+			return false
+		}
+		// Allow fused irLoad operands on binary compares (already fused when visiting c),
+		// reject other fused operands (e.g. fused irI32And).
+		if cn.arg0 != railIRNoVal && int(cn.arg0) < n && e.fused[cn.arg0] && e.ir.nodes[cn.arg0].op != irLoad {
+			return false
+		}
+		if cn.arg1 != railIRNoVal && int(cn.arg1) < n && e.fused[cn.arg1] && e.ir.nodes[cn.arg1].op != irLoad {
+			return false
+		}
+		return true
+	}
+
+	canSinkCmpTo := func(b *irBlock, useIdx int, cand uint16) bool {
+		cn := &e.ir.nodes[cand]
+		var ldArg0, ldArg2 uint16 = railIRNoVal, railIRNoVal
+		hasFusedLoad := false
+		if cn.arg0 != railIRNoVal && int(cn.arg0) < n && e.fused[cn.arg0] && e.ir.nodes[cn.arg0].op == irLoad {
+			ln := &e.ir.nodes[cn.arg0]
+			hasFusedLoad = true
+			ldArg0 = ln.arg0
+			if (ln.sub & irMemConstBaseFlag) != 0 {
+				ldArg2 = ln.arg2
+			}
+		} else if cn.arg1 != railIRNoVal && int(cn.arg1) < n && e.fused[cn.arg1] && e.ir.nodes[cn.arg1].op == irLoad {
+			ln := &e.ir.nodes[cn.arg1]
+			hasFusedLoad = true
+			ldArg0 = ln.arg0
+			if (ln.sub & irMemConstBaseFlag) != 0 {
+				ldArg2 = ln.arg2
+			}
+		}
+		minK := useIdx - 24
+		if minK < 0 {
+			minK = 0
+		}
+		for k := useIdx - 1; k >= minK; k-- {
+			knid := b.nodes[k]
+			if knid == cand {
+				return true
+			}
+			mn := &e.ir.nodes[knid]
+			if mn.dead || mn.remat || mn.op == irParam || mn.op == irPhi || mn.op == irNop || e.fused[knid] {
+				continue
+			}
+			if hasFusedLoad && !canSinkLoadPast(mn) {
+				return false
+			}
+			if (!e.fused[cn.arg0] && clobbersArg(mn, cn.arg0)) ||
+				(cn.arg1 != railIRNoVal && !e.fused[cn.arg1] && clobbersArg(mn, cn.arg1)) ||
+				(ldArg0 != railIRNoVal && clobbersArg(mn, ldArg0)) ||
+				(ldArg2 != railIRNoVal && clobbersArg(mn, ldArg2)) {
+				return false
+			}
+		}
+		return false
+	}
+
+	cmpUsesReg := func(c uint16, r Reg) bool {
+		cn := &e.ir.nodes[c]
+		checkArg := func(v uint16) bool {
+			if v == railIRNoVal || int(v) >= n {
+				return false
+			}
+			if e.fused[v] && e.ir.nodes[v].op == irLoad {
+				ln := &e.ir.nodes[v]
+				if ln.arg0 != railIRNoVal && int(ln.arg0) < n && e.ir.nodes[ln.arg0].physReg == r {
+					return true
+				}
+				if (ln.sub&irMemConstBaseFlag) != 0 && ln.arg2 != railIRNoVal && int(ln.arg2) < n && e.ir.nodes[ln.arg2].physReg == r {
+					return true
+				}
+				return false
+			}
+			return e.ir.nodes[v].physReg == r
+		}
+		return checkArg(cn.arg0) || checkArg(cn.arg1)
+	}
+
+	cmpMayClobberRDX := func(c uint16) bool {
+		cn := &e.ir.nodes[c]
+		if cn.op == irI32Eqz || cn.op == irI64Eqz {
+			return false
+		}
+		if cn.arg0 != railIRNoVal && int(cn.arg0) < n && e.fused[cn.arg0] {
+			ln := &e.ir.nodes[cn.arg0]
+			return ln.op != irLoad || !e.ir.nodes[ln.arg0].op.isConst()
+		}
+		if cn.arg1 != railIRNoVal && int(cn.arg1) < n && e.fused[cn.arg1] {
+			ln := &e.ir.nodes[cn.arg1]
+			return ln.op != irLoad || !e.ir.nodes[ln.arg0].op.isConst()
+		}
+		w := cn.op >= irI64Eq && cn.op <= irI64GeU
+		aNd := &e.ir.nodes[cn.arg0]
+		bNd := &e.ir.nodes[cn.arg1]
+		isImm32 := func(x *irNode) bool {
+			return (!w && x.op == irConstI32) || (w && x.op == irConstI64 && int64(x.imm64) >= -0x8000_0000 && int64(x.imm64) <= 0x7FFF_FFFF)
+		}
+		if isImm32(aNd) && !bNd.op.isConst() {
+			return false
+		}
+		if isImm32(bNd) {
+			return false
+		}
+		if bNd.physReg != regNone {
+			return false
+		}
+		if !bNd.op.isConst() && !bNd.remat && bNd.homeSlot >= 0 && e.nodeAltHome(bNd).kind == irAltNone {
+			return false
+		}
+		return true
 	}
 
 	// Fuse single-use compare -> branch/select, shl -> add, and load -> ALU/FP-ALU/compare.
@@ -1029,8 +1161,65 @@ func (e *irEmitter) computeUsesAndFusions() {
 					if cnd.op >= irI64Eq {
 						wantSub = irMemI64
 					}
-					if !tryFuseLoad(b, bid, ni, cnd.arg1, wantSub) {
-						tryFuseLoad(b, bid, ni, cnd.arg0, wantSub)
+					if !tryFuseLoad(b, bid, ni, cnd.arg1, wantSub, true) {
+						tryFuseLoad(b, bid, ni, cnd.arg0, wantSub, true)
+					}
+				}
+			}
+			// Fuse compound integer select(T, F, and/or(c0, c1)) into two branchless CMOVs
+			// (handles both pre-fused irI32And from markPreRegAllocFusions and non-fused irI32And/irI32Or).
+			if !nd.typ.isFloat() && nd.op == irSelect && nd.arg2 != railIRNoVal && int(nd.arg2) < n &&
+				nd.physReg != regNone && nd.physReg != RAX && nd.physReg != RDX && e.useCount[nd.arg2] == 1 {
+				pn := &e.ir.nodes[nd.arg2]
+				if (pn.op == irI32And || pn.op == irI32Or) && pn.block == bid && pn.arg0 != pn.arg1 &&
+					isIntCmpForSelect(pn.arg0, bid) && isIntCmpForSelect(pn.arg1, bid) &&
+					canSinkCmpTo(b, ni, pn.arg0) && canSinkCmpTo(b, ni, pn.arg1) {
+					d := nd.physReg
+					needRDXSafe := (pn.op == irI32And && d == e.ir.nodes[nd.arg1].physReg) ||
+						(pn.op == irI32Or && d == e.ir.nodes[nd.arg0].physReg)
+					okCompound := false
+					if needRDXSafe {
+						if !cmpMayClobberRDX(pn.arg1) {
+							okCompound = true
+						} else if !cmpMayClobberRDX(pn.arg0) {
+							pn.arg0, pn.arg1 = pn.arg1, pn.arg0
+							okCompound = true
+						}
+					} else {
+						if !cmpUsesReg(pn.arg1, d) {
+							okCompound = true
+						} else if !cmpUsesReg(pn.arg0, d) {
+							pn.arg0, pn.arg1 = pn.arg1, pn.arg0
+							okCompound = true
+						}
+					}
+					if okCompound {
+						e.fused[nd.arg2] = true
+						e.fused[pn.arg0] = true
+						e.fused[pn.arg1] = true
+						if e.f.guardMode {
+							for ci, cid := range [2]uint16{pn.arg0, pn.arg1} {
+								cn := &e.ir.nodes[cid]
+								if ((cn.op >= irI32Eq && cn.op <= irI32GeU) || (cn.op >= irI64Eq && cn.op <= irI64GeU)) &&
+									cn.arg0 != cn.arg1 && !e.fused[cn.arg0] && !e.fused[cn.arg1] {
+									wantSub := irMemI32
+									if cn.op >= irI64Eq {
+										wantSub = irMemI64
+									}
+									if ci == 0 {
+										if !tryFuseLoad(b, bid, ni, cn.arg1, wantSub, true) {
+											tryFuseLoad(b, bid, ni, cn.arg0, wantSub, true)
+										}
+									} else {
+										if cn.arg1 != railIRNoVal && e.ir.nodes[cn.arg1].op == irLoad && e.ir.nodes[e.ir.nodes[cn.arg1].arg0].op.isConst() {
+											tryFuseLoad(b, bid, ni, cn.arg1, wantSub, true)
+										} else if cn.arg0 != railIRNoVal && e.ir.nodes[cn.arg0].op == irLoad && e.ir.nodes[e.ir.nodes[cn.arg0].arg0].op.isConst() {
+											tryFuseLoad(b, bid, ni, cn.arg0, wantSub, true)
+										}
+									}
+								}
+							}
+						}
 					}
 				}
 			}
@@ -1051,12 +1240,12 @@ func (e *irEmitter) computeUsesAndFusions() {
 					comm := nd.op != irI32Sub && nd.op != irI64Sub
 					isMul := nd.op == irI32Mul || nd.op == irI64Mul
 					if !(isMul && nd.arg0 != railIRNoVal && e.ir.nodes[nd.arg0].op.isConst()) {
-						if tryFuseLoad(b, bid, ni, nd.arg1, wantSub) {
+						if tryFuseLoad(b, bid, ni, nd.arg1, wantSub, false) {
 							hasFusedArg = true
 						}
 					}
 					if !hasFusedArg && comm && !(isMul && nd.arg1 != railIRNoVal && e.ir.nodes[nd.arg1].op.isConst()) {
-						tryFuseLoad(b, bid, ni, nd.arg0, wantSub)
+						tryFuseLoad(b, bid, ni, nd.arg0, wantSub, false)
 					}
 				case irF32Add, irF64Add, irF32Sub, irF64Sub,
 					irF32Mul, irF64Mul, irF32Div, irF64Div:
@@ -1066,8 +1255,8 @@ func (e *irEmitter) computeUsesAndFusions() {
 							wantSub = irMemF64
 						}
 						comm := nd.op == irF32Add || nd.op == irF64Add || nd.op == irF32Mul || nd.op == irF64Mul
-						if !tryFuseLoad(b, bid, ni, nd.arg1, wantSub) && comm {
-							tryFuseLoad(b, bid, ni, nd.arg0, wantSub)
+						if !tryFuseLoad(b, bid, ni, nd.arg1, wantSub, false) && comm {
+							tryFuseLoad(b, bid, ni, nd.arg0, wantSub, false)
 						}
 					}
 				case irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
@@ -1077,8 +1266,8 @@ func (e *irEmitter) computeUsesAndFusions() {
 						if nd.op >= irI64Eq {
 							wantSub = irMemI64
 						}
-						if !tryFuseLoad(b, bid, ni, nd.arg1, wantSub) {
-							tryFuseLoad(b, bid, ni, nd.arg0, wantSub)
+						if !tryFuseLoad(b, bid, ni, nd.arg1, wantSub, true) {
+							tryFuseLoad(b, bid, ni, nd.arg0, wantSub, true)
 						}
 					}
 				case irStore:
@@ -1178,8 +1367,8 @@ func (e *irEmitter) computeUsesAndFusions() {
 				if cnd.op >= irI64Eq {
 					wantSub = irMemI64
 				}
-				if !tryFuseLoad(b, bid, len(b.nodes), cnd.arg1, wantSub) {
-					tryFuseLoad(b, bid, len(b.nodes), cnd.arg0, wantSub)
+				if !tryFuseLoad(b, bid, len(b.nodes), cnd.arg1, wantSub, true) {
+					tryFuseLoad(b, bid, len(b.nodes), cnd.arg0, wantSub, true)
 				}
 			}
 		}
@@ -1475,8 +1664,13 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		if nd.arg0 != railIRNoVal && e.fused[nd.arg0] && e.ir.nodes[nd.arg0].op == irI32And {
 			e.emitTestAnd(nd.arg0, false)
 		} else if e.zfVal != nd.arg0 || e.zfWidth {
-			r := e.loadGP(nd.arg0, RAX)
-			a.TestSelf(r, false)
+			aNd := &e.ir.nodes[nd.arg0]
+			if aNd.physReg == regNone && !aNd.op.isConst() && !aNd.remat && aNd.homeSlot >= 0 && e.nodeAltHome(aNd).kind == irAltNone && nd.arg0 != e.raxVal && nd.arg0 != e.rdxVal {
+				a.AluMI(7, RSP, e.spillOff(aNd.homeSlot), 0, false)
+			} else {
+				r := e.loadGP(nd.arg0, RAX)
+				a.TestSelf(r, false)
+			}
 			e.zfVal, e.zfWidth, e.zfSignValid = nd.arg0, false, true
 		}
 		e.cmpFlagVal, e.cmpFlagCC = v, condE
@@ -1485,8 +1679,13 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		if nd.arg0 != railIRNoVal && e.fused[nd.arg0] && e.ir.nodes[nd.arg0].op == irI64And {
 			e.emitTestAnd(nd.arg0, true)
 		} else if e.zfVal != nd.arg0 || !e.zfWidth {
-			r := e.loadGP(nd.arg0, RAX)
-			a.TestSelf(r, true)
+			aNd := &e.ir.nodes[nd.arg0]
+			if aNd.physReg == regNone && !aNd.op.isConst() && !aNd.remat && aNd.homeSlot >= 0 && e.nodeAltHome(aNd).kind == irAltNone && nd.arg0 != e.raxVal && nd.arg0 != e.rdxVal {
+				a.AluMI(7, RSP, e.spillOff(aNd.homeSlot), 0, true)
+			} else {
+				r := e.loadGP(nd.arg0, RAX)
+				a.TestSelf(r, true)
+			}
 			e.zfVal, e.zfWidth, e.zfSignValid = nd.arg0, true, true
 		}
 		e.cmpFlagVal, e.cmpFlagCC = v, condE
@@ -1525,7 +1724,7 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		e.cmpFlagVal, e.cmpFlagCC = v, cc
 		return cc
 	}
-	// Fuse memory load directly into CMP reg, [RBX + rAddr + disp].
+	// Fuse memory load directly into CMP reg, [RBX + rAddr + disp] or [RBX + disp].
 	if e.fused[arg1] || e.fused[arg0] {
 		if e.fused[arg0] {
 			arg0, arg1 = arg1, arg0
@@ -1533,12 +1732,16 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		}
 		fNd := &e.ir.nodes[arg1]
 		r0 := e.loadGP(arg0, RAX)
-		rAddr := e.loadGP(fNd.arg0, RDX)
-		if fNd.sub&irMemConstBaseFlag != 0 {
+		if e.ir.nodes[fNd.arg0].op.isConst() {
+			disp := int32(uint32(e.ir.nodes[fNd.arg0].imm64) + fNd.imm32)
+			a.AluRM(0x3B, r0, RBX, disp, w)
+		} else if fNd.sub&irMemConstBaseFlag != 0 {
+			rAddr := e.loadGP(fNd.arg0, RDX)
 			rBase := e.ir.nodes[fNd.arg2].physReg
 			scale := (fNd.sub & irMemScaleMask) >> irMemScaleShift
 			a.AluIdxScaled(0x3B, r0, rBase, rAddr, scale, int32(fNd.imm32), w)
 		} else {
+			rAddr := e.loadGP(fNd.arg0, RDX)
 			a.AluIdx(0x3B, r0, RBX, rAddr, int32(fNd.imm32), w)
 		}
 		e.zfVal, e.zfSignValid = railIRNoVal, false
@@ -1548,45 +1751,60 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 		// Swap constant LHS into RHS so CMP uses imm32 instead of materializing into RAX.
 		if ((aNd.op == irConstI32 && !w) || (aNd.op == irConstI64 && w && int64(aNd.imm64) >= -0x8000_0000 && int64(aNd.imm64) <= 0x7FFF_FFFF)) && !bNd.op.isConst() {
 			arg0, arg1 = arg1, arg0
-			bNd = aNd
+			aNd, bNd = bNd, aNd
 			op = swapIntCmpOp(op)
 		}
-		r0 := e.loadGP(arg0, RAX)
-		if bNd.op == irConstI32 && !w {
+		bIsImm32 := (bNd.op == irConstI32 && !w) || (bNd.op == irConstI64 && w && int64(bNd.imm64) >= -0x8000_0000 && int64(bNd.imm64) <= 0x7FFF_FFFF)
+		if bIsImm32 && aNd.physReg == regNone && !aNd.op.isConst() && !aNd.remat && aNd.homeSlot >= 0 && e.nodeAltHome(aNd).kind == irAltNone && arg0 != e.raxVal && arg0 != e.rdxVal {
 			if bNd.imm64 == 0 {
-				eqZero := op == irI32Eq || op == irI32Ne
-				signZero := op == irI32LtS || op == irI32LeS || op == irI32GtS || op == irI32GeS
-				if !((eqZero && e.zfVal == arg0 && !e.zfWidth) || (signZero && e.zfVal == arg0 && !e.zfWidth && e.zfSignValid)) {
-					a.TestSelf(r0, false)
-					e.zfVal, e.zfWidth, e.zfSignValid = arg0, false, true
+				eqZero := op == irI32Eq || op == irI32Ne || op == irI64Eq || op == irI64Ne
+				signZero := op == irI32LtS || op == irI32LeS || op == irI32GtS || op == irI32GeS || op == irI64LtS || op == irI64LeS || op == irI64GtS || op == irI64GeS
+				if !((eqZero && e.zfVal == arg0 && e.zfWidth == w) || (signZero && e.zfVal == arg0 && e.zfWidth == w && e.zfSignValid)) {
+					a.AluMI(7, RSP, e.spillOff(aNd.homeSlot), 0, w)
+					e.zfVal, e.zfWidth, e.zfSignValid = arg0, w, true
 				}
 			} else {
-				a.AluRI(7, r0, int32(bNd.imm64), false)
+				a.AluMI(7, RSP, e.spillOff(aNd.homeSlot), int32(bNd.imm64), w)
 				e.zfVal, e.zfSignValid = railIRNoVal, false
 			}
-		} else if bNd.op == irConstI64 && w && int64(bNd.imm64) >= -0x8000_0000 && int64(bNd.imm64) <= 0x7FFF_FFFF {
-			if bNd.imm64 == 0 {
-				eqZero := op == irI64Eq || op == irI64Ne
-				signZero := op == irI64LtS || op == irI64LeS || op == irI64GtS || op == irI64GeS
-				if !((eqZero && e.zfVal == arg0 && e.zfWidth) || (signZero && e.zfVal == arg0 && e.zfWidth && e.zfSignValid)) {
-					a.TestSelf(r0, true)
-					e.zfVal, e.zfWidth, e.zfSignValid = arg0, true, true
-				}
-			} else {
-				a.AluRI(7, r0, int32(bNd.imm64), true)
-				e.zfVal, e.zfSignValid = railIRNoVal, false
-			}
-		} else if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 && arg1 != e.raxVal && arg1 != e.rdxVal {
-			a.AluRM(0x3B, r0, RSP, e.spillOff(bNd.homeSlot), w)
-			e.zfVal, e.zfSignValid = railIRNoVal, false
 		} else {
-			r1 := e.loadGP(arg1, RDX)
-			if w {
-				a.Cmp64(r0, r1)
+			r0 := e.loadGP(arg0, RAX)
+			if bNd.op == irConstI32 && !w {
+				if bNd.imm64 == 0 {
+					eqZero := op == irI32Eq || op == irI32Ne
+					signZero := op == irI32LtS || op == irI32LeS || op == irI32GtS || op == irI32GeS
+					if !((eqZero && e.zfVal == arg0 && !e.zfWidth) || (signZero && e.zfVal == arg0 && !e.zfWidth && e.zfSignValid)) {
+						a.TestSelf(r0, false)
+						e.zfVal, e.zfWidth, e.zfSignValid = arg0, false, true
+					}
+				} else {
+					a.AluRI(7, r0, int32(bNd.imm64), false)
+					e.zfVal, e.zfSignValid = railIRNoVal, false
+				}
+			} else if bNd.op == irConstI64 && w && int64(bNd.imm64) >= -0x8000_0000 && int64(bNd.imm64) <= 0x7FFF_FFFF {
+				if bNd.imm64 == 0 {
+					eqZero := op == irI64Eq || op == irI64Ne
+					signZero := op == irI64LtS || op == irI64LeS || op == irI64GtS || op == irI64GeS
+					if !((eqZero && e.zfVal == arg0 && e.zfWidth) || (signZero && e.zfVal == arg0 && e.zfWidth && e.zfSignValid)) {
+						a.TestSelf(r0, true)
+						e.zfVal, e.zfWidth, e.zfSignValid = arg0, true, true
+					}
+				} else {
+					a.AluRI(7, r0, int32(bNd.imm64), true)
+					e.zfVal, e.zfSignValid = railIRNoVal, false
+				}
+			} else if bNd.physReg == regNone && !bNd.op.isConst() && bNd.homeSlot >= 0 && arg1 != e.raxVal && arg1 != e.rdxVal {
+				a.AluRM(0x3B, r0, RSP, e.spillOff(bNd.homeSlot), w)
+				e.zfVal, e.zfSignValid = railIRNoVal, false
 			} else {
-				a.Cmp32(r0, r1)
+				r1 := e.loadGP(arg1, RDX)
+				if w {
+					a.Cmp64(r0, r1)
+				} else {
+					a.Cmp32(r0, r1)
+				}
+				e.zfVal, e.zfSignValid = railIRNoVal, false
 			}
-			e.zfVal, e.zfSignValid = railIRNoVal, false
 		}
 	}
 	switch op {
@@ -3183,6 +3401,82 @@ func (e *irEmitter) emitNode(nid uint16) {
 					e.commitFP(nd, d)
 					return
 				}
+			}
+		}
+		// Fused compound integer select:
+		//   select(T, F, and(c0, c1)) -> cmp0; mov tmp, T; cmov!cc0 tmp, F; cmp1; cmov!cc1 / cmovcc1
+		//   select(T, F, or(c0, c1))  -> cmp0; mov tmp, F; cmovcc0  tmp, T; cmp1; cmovcc1  / cmov!cc1
+		// Eliminates setcc + movzx + setcc + movzx + test in favor of two direct CMOVs.
+		if !nd.typ.isFloat() && nd.arg2 != railIRNoVal && e.fused[nd.arg2] {
+			cnd := &e.ir.nodes[nd.arg2]
+			if (cnd.op == irI32And || cnd.op == irI32Or) && e.fused[cnd.arg0] && e.fused[cnd.arg1] {
+				w := nd.typ == mtI64
+				d := nd.physReg
+				c0, c1 := cnd.arg0, cnd.arg1
+				loadIntoNoFlags := func(valID uint16, dst Reg) {
+					vn := &e.ir.nodes[valID]
+					if vn.physReg == dst {
+						return
+					}
+					if !w && vn.op == irConstI32 {
+						a.MovImm32(dst, int32(vn.imm64))
+					} else if w && vn.op == irConstI64 {
+						a.MovImm64(dst, vn.imm64)
+					} else {
+						r := e.loadGPNoFlags(valID, dst)
+						if r != dst {
+							if w {
+								a.MovReg64(dst, r)
+							} else {
+								a.MovRegReg32(dst, r)
+							}
+						}
+					}
+					if dst == RDX {
+						e.rdxVal = railIRNoVal
+					} else if dst == RAX {
+						e.raxVal = railIRNoVal
+					}
+				}
+				if cnd.op == irI32And {
+					if d == e.ir.nodes[nd.arg1].physReg {
+						// d already holds F; use RDX for intermediate and update d last.
+						cc0 := e.emitIntCompareToFlags(c0)
+						loadIntoNoFlags(nd.arg0, RDX)
+						a.Cmovcc(invertCond(cc0), RDX, d, w)
+						e.rdxVal = railIRNoVal
+						cc1 := e.emitIntCompareToFlags(c1)
+						a.Cmovcc(cc1, d, RDX, w)
+					} else {
+						cc0 := e.emitIntCompareToFlags(c0)
+						loadIntoNoFlags(nd.arg0, d)
+						rF := e.loadGPNoFlags(nd.arg1, RAX)
+						a.Cmovcc(invertCond(cc0), d, rF, w)
+						cc1 := e.emitIntCompareToFlags(c1)
+						rF = e.loadGPNoFlags(nd.arg1, RAX)
+						a.Cmovcc(invertCond(cc1), d, rF, w)
+					}
+				} else {
+					if d == e.ir.nodes[nd.arg0].physReg {
+						// d already holds T; use RDX for intermediate and update d last.
+						cc0 := e.emitIntCompareToFlags(c0)
+						loadIntoNoFlags(nd.arg1, RDX)
+						a.Cmovcc(cc0, RDX, d, w)
+						e.rdxVal = railIRNoVal
+						cc1 := e.emitIntCompareToFlags(c1)
+						a.Cmovcc(invertCond(cc1), d, RDX, w)
+					} else {
+						cc0 := e.emitIntCompareToFlags(c0)
+						loadIntoNoFlags(nd.arg1, d)
+						rT := e.loadGPNoFlags(nd.arg0, RAX)
+						a.Cmovcc(cc0, d, rT, w)
+						cc1 := e.emitIntCompareToFlags(c1)
+						rT = e.loadGPNoFlags(nd.arg0, RAX)
+						a.Cmovcc(cc1, d, rT, w)
+					}
+				}
+				e.commitGP(nd, d)
+				return
 			}
 		}
 		var cc Cond
