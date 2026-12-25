@@ -172,6 +172,7 @@ type irEmitter struct {
 	f                  *fn
 	ir                 *irFunc
 	wrapperABI         bool
+	shrinkWrapCalls    bool
 	wrapperResPtrOff   int32
 	wrapperArgBase     int32
 	wrapperResOff      int32
@@ -7865,6 +7866,13 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 	e.clobberScratchGP()
 	e.clobberScratchFP()
 
+	if e.shrinkWrapCalls {
+		e.f.a.StpPre(FP, LR, SP, -16)
+		e.f.a.AddImm64(FP, SP, 0)
+		e.f.skipFence = false
+		e.f.emitStackFenceCheck(linMemReg, X16)
+		e.f.skipFence = true
+	}
 	blOff := e.f.a.Bl()
 	e.f.relocs = append(e.f.relocs, callReloc{
 		at:       uint32(blOff),
@@ -7872,6 +7880,9 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 		internal: true,
 	})
 	e.recordGCCallsite(nd.block, nd.pos, saveGP)
+	if e.shrinkWrapCalls {
+		e.f.a.LdpPost(FP, LR, SP, 16)
+	}
 
 	if nd.typ != mtNone && !nd.dead {
 		if nd.typ.isFloat() {
@@ -8596,8 +8607,40 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 		}
 	}
 
+	// Shrink-wrap zero-frame acyclic functions whose entry block has no calls
+	// (e.g. Grain decRef/incRef/tag-check fast paths): omit FP/LR save and stack
+	// fence from the fast-path prologue/epilogue and emit them only around cold calls.
+	if f.makesCalls && !e.wrapperABI && e.frameSize == 0 && !ir.hasAnyLoop && !ir.hasGCAlloc && !hasRefBarrier && f.gcFrameRoots == nil && len(ir.rpo) > 1 {
+		entryBlk := ir.rpo[0]
+		okSW := true
+		hasCall := false
+		for _, bid := range ir.rpo {
+			for _, nid := range ir.blocks[bid].nodes {
+				nd := &ir.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				switch nd.op {
+				case irCall:
+					if bid == entryBlk || nd.sub == 1 {
+						okSW = false
+					}
+					hasCall = true
+				case irCallIndirect, irMemGrow, irMemCopy, irMemFill, irGCV6StructAlloc, irGCV6ArrayAlloc:
+					okSW = false
+				}
+			}
+			if !okSW {
+				break
+			}
+		}
+		if okSW && hasCall {
+			e.shrinkWrapCalls = true
+		}
+	}
+
 	// 2. Prologue.
-	if f.makesCalls {
+	if f.makesCalls && !e.shrinkWrapCalls {
 		a.StpPre(FP, LR, SP, -16)
 		a.AddImm64(FP, SP, 0)
 	}
@@ -8617,7 +8660,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 	if e.wrapperABI && f.memSizeReg != regNone {
 		f.loadMemoryCache()
 	}
-	if !f.makesCalls && e.frameSize <= 4096 {
+	if (!f.makesCalls || e.shrinkWrapCalls) && e.frameSize <= 4096 {
 		f.skipFence = true
 	}
 	f.emitStackFenceCheck(linMemReg, X16)
@@ -8901,7 +8944,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 			a.AddSPReg(X16)
 		}
 	}
-	if f.makesCalls {
+	if f.makesCalls && !e.shrinkWrapCalls {
 		a.LdpPost(FP, LR, SP, 16)
 	}
 	a.Ret()

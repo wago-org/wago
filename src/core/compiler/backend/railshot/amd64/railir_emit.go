@@ -157,6 +157,7 @@ type irEmitter struct {
 	callSaveBase      int32
 	frameSize         int32
 	wrapperABI        bool
+	shrinkWrapCalls   bool
 	wrapperResPtrOff  int32
 	indirectTargetOff int32
 	wrapperCallBufOff int32
@@ -4340,12 +4341,21 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 	// any cycle within R8..R11/RDI cleanly with zero scratch!
 	e.emitParallelMoves(gpMoves, false, RAX)
 
+	if e.shrinkWrapCalls {
+		e.f.a.SubRsp(8)
+		e.f.skipFence = false
+		e.f.emitStackFenceCheck(RBX, RAX)
+		e.f.skipFence = true
+	}
 	callOff := e.f.a.CallRel32()
 	e.f.relocs = append(e.f.relocs, callReloc{
 		at:       uint32(callOff),
 		target:   nd.imm32,
 		internal: true,
 	})
+	if e.shrinkWrapCalls {
+		e.f.a.AddRsp(8)
+	}
 
 	if nd.typ != mtNone && !nd.dead {
 		if nd.typ.isFloat() {
@@ -4780,9 +4790,40 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			}
 		}
 	}
+	// Shrink-wrap zero-frame acyclic functions whose entry block has no calls:
+	// omit RSP alignment and stack fence from the fast-path prologue/epilogue and
+	// emit them only around cold direct calls.
+	if rawFrame == 0 && f.makesCalls && !e.wrapperABI && !ir.hasAnyLoop && !hasIndirectCall && maxWrapperCallArgs == 0 && len(ir.rpo) > 1 {
+		entryBlk := ir.rpo[0]
+		okSW := true
+		hasCall := false
+		for _, bid := range ir.rpo {
+			for _, nid := range ir.blocks[bid].nodes {
+				nd := &ir.nodes[nid]
+				if nd.dead {
+					continue
+				}
+				switch nd.op {
+				case irCall:
+					if bid == entryBlk || nd.sub == 1 {
+						okSW = false
+					}
+					hasCall = true
+				case irCallIndirect, irMemGrow, irMemCopy, irMemFill:
+					okSW = false
+				}
+			}
+			if !okSW {
+				break
+			}
+		}
+		if okSW && hasCall {
+			e.shrinkWrapCalls = true
+		}
+	}
 	// At internal entry RSP % 16 == 8 (return address pushed by CALL).
 	// Keep RSP % 16 == 0 at all call sites by making frameSize == 8 mod 16 when non-zero or making calls!
-	if rawFrame > 0 || f.makesCalls || e.wrapperABI {
+	if rawFrame > 0 || (f.makesCalls && !e.shrinkWrapCalls) || e.wrapperABI {
 		e.frameSize = int32(align16(rawFrame) + 8)
 	}
 
@@ -4799,7 +4840,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			f.loadMemoryCache()
 		}
 		f.deriveModuleGlobals()
-		if !f.makesCalls && e.frameSize <= 4096 {
+		if (!f.makesCalls || e.shrinkWrapCalls) && e.frameSize <= 4096 {
 			f.skipFence = true
 		}
 		f.emitStackFenceCheck(RBX, RAX)
@@ -4883,7 +4924,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			}
 		}
 
-		if !f.makesCalls && e.frameSize <= 4096 {
+		if (!f.makesCalls || e.shrinkWrapCalls) && e.frameSize <= 4096 {
 			f.skipFence = true
 		}
 		f.emitStackFenceCheck(RBX, RAX)
