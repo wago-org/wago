@@ -5134,11 +5134,14 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 		e.f.trapIf(condNE, trapTailUnsupported)
 	}
 
-	// 7. Stash entry code pointer in frame slot across int+FP argument staging.
-	if !skipSig || !skipHome {
-		a.Load64(RDX, RAX, 8)
+	monoLocal := int(int64(nd.imm64))
+	// 7. Stash entry code pointer in frame slot across int+FP argument staging (not needed when devirtualized).
+	if monoLocal < 0 {
+		if !skipSig || !skipHome {
+			a.Load64(RDX, RAX, 8)
+		}
+		a.StoreRsp64(e.indirectTargetOff, RDX)
 	}
-	a.StoreRsp64(e.indirectTargetOff, RDX)
 
 	// 8. Stage FP and integer call arguments into fpArgRegs/intArgRegs (RSI is not an arg reg).
 	var gpMovesBuf [8]irParMove
@@ -5163,8 +5166,17 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	e.emitParallelMoves(fpMoves, true, 0)
 	e.emitParallelMoves(gpMoves, false, RAX)
 
-	a.LoadRsp64(RSI, e.indirectTargetOff)
-	a.CallReg(RSI)
+	if monoLocal >= 0 {
+		callOff := a.CallRel32()
+		e.f.relocs = append(e.f.relocs, callReloc{
+			at:       uint32(callOff),
+			target:   uint32(monoLocal),
+			internal: true,
+		})
+	} else {
+		a.LoadRsp64(RSI, e.indirectTargetOff)
+		a.CallReg(RSI)
+	}
 
 	if nd.typ != mtNone && !nd.dead {
 		if nd.typ.isFloat() {

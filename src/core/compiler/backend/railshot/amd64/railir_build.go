@@ -2351,8 +2351,54 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 	if target, tok := b.m.TypeSubType(typeIdx); !tok || !target.Final {
 		return errRailIRFallback
 	}
-	if _, ok := b.m.StructuralTypeKeyChecked(typeIdx); !ok {
+	canon, ok := b.m.StructuralTypeKeyChecked(typeIdx)
+	if !ok {
 		return errRailIRFallback
+	}
+	monoLocal := int64(-1)
+	if b.immutableTable.local && b.m.ImportedFuncCount() == 0 {
+		if b.immutableTable.typed && b.immutableTable.typeKey == canon && b.immutableTable.monomorphicTarget >= 0 {
+			monoLocal = int64(b.immutableTable.monomorphicTarget)
+		} else if b.m.Tables[0].Init == nil {
+			found := -1
+			validScan := true
+			for _, elem := range b.m.Elements {
+				if elem.Mode.Kind != wasm.ElemActive || elem.Mode.Table != 0 {
+					continue
+				}
+				if elem.Kind.Kind != wasm.ElemFuncs {
+					validScan = false
+					break
+				}
+				for _, fIdx := range elem.Kind.Funcs {
+					local := int(fIdx)
+					if local < 0 || local >= len(b.m.Code) {
+						validScan = false
+						break
+					}
+					declared, ok := b.m.FuncTypeIndex(uint32(local))
+					if !ok {
+						validScan = false
+						break
+					}
+					cand, ok := b.m.StructuralTypeKeyChecked(declared.Index)
+					if !ok || cand != canon {
+						continue
+					}
+					if found >= 0 && found != local {
+						validScan = false
+						break
+					}
+					found = local
+				}
+				if !validScan {
+					break
+				}
+			}
+			if validScan && found >= 0 {
+				monoLocal = int64(found)
+			}
+		}
 	}
 	p := len(ft.Params)
 	if len(b.valStack) < p+1 {
@@ -2379,7 +2425,7 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 		}
 	}
 	id, err := b.addNode(irNode{
-		op: irCallIndirect, typ: resT, arg0: uint16(argStart), arg1: uint16(p + 1), imm32: typeIdx,
+		op: irCallIndirect, typ: resT, arg0: uint16(argStart), arg1: uint16(p + 1), imm32: typeIdx, imm64: uint64(monoLocal),
 	})
 	if err != nil {
 		return err
