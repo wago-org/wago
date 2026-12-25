@@ -5764,6 +5764,51 @@ func (f *irFunc) foldConstantBoolLoopPhis() bool {
 	}
 
 	var rewrites map[uint16]uint16
+	// First, collapse any trivial constant Phi across all blocks (regardless of pred count
+	// or latch terminator): if every non-self input is an i32/i64 constant with the same value,
+	// replace the Phi with that constant.
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		for _, pnid := range b.phis {
+			pnd := &f.nodes[pnid]
+			if pnd.dead || pnd.op != irPhi || (pnd.typ != mtI32 && pnd.typ != mtI64) {
+				continue
+			}
+			pd := &f.phis[pnd.arg0]
+			if pd.inCount == 0 {
+				continue
+			}
+			var firstC uint16 = railIRNoVal
+			var wantOp irOp = irConstI32
+			if pnd.typ == mtI64 {
+				wantOp = irConstI64
+			}
+			allSame := true
+			for k := uint16(0); k < pd.inCount; k++ {
+				v := f.phiInputs[pd.inStart+uint32(k)].val
+				if v == pnid {
+					continue
+				}
+				if v == railIRNoVal || int(v) >= len(f.nodes) || f.nodes[v].op != wantOp {
+					allSame = false
+					break
+				}
+				if firstC == railIRNoVal {
+					firstC = v
+				} else if f.nodes[v].imm64 != f.nodes[firstC].imm64 {
+					allSame = false
+					break
+				}
+			}
+			if allSame && firstC != railIRNoVal {
+				if rewrites == nil {
+					rewrites = make(map[uint16]uint16, 4)
+				}
+				rewrites[pnid] = firstC
+				pnd.dead = true
+			}
+		}
+	}
 	for _, hdrID := range f.rpo {
 		hdr := &f.blocks[hdrID]
 		if !hdr.isLoopHdr || len(hdr.preds) != 2 || len(hdr.phis) == 0 {
@@ -5815,12 +5860,20 @@ func (f *irFunc) foldConstantBoolLoopPhis() bool {
 			if f.nodes[initV].op != irConstI32 {
 				continue
 			}
-			cVal := int32(f.nodes[initV].imm64)
-			if cVal == 0 {
-				continue
-			}
 			bn := &f.nodes[backV]
 			if bn.dead {
+				continue
+			}
+			if backV == pnid || backV == initV || (bn.op == irConstI32 && uint32(bn.imm64) == uint32(f.nodes[initV].imm64)) {
+				if rewrites == nil {
+					rewrites = make(map[uint16]uint16, 4)
+				}
+				rewrites[pnid] = initV
+				pnd.dead = true
+				continue
+			}
+			cVal := int32(f.nodes[initV].imm64)
+			if cVal == 0 {
 				continue
 			}
 			isZeroOrPhi := false
