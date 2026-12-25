@@ -1477,8 +1477,12 @@ func (e *irEmitter) computeUsesAndFusions() {
 				if tc == nid {
 					usesFound++
 				} else if int(tc) < len(e.fused) && e.fused[tc] {
-					if e.ir.nodes[tc].op == irI32Eqz && e.ir.nodes[tc].arg0 != railIRNoVal && int(e.ir.nodes[tc].arg0) < len(e.fused) && e.fused[e.ir.nodes[tc].arg0] {
-						tc = e.ir.nodes[tc].arg0
+					if e.ir.nodes[tc].op == irI32Eqz {
+						if e.ir.nodes[tc].arg0 == nid {
+							usesFound++
+						} else if e.ir.nodes[tc].arg0 != railIRNoVal && int(e.ir.nodes[tc].arg0) < len(e.fused) && e.fused[e.ir.nodes[tc].arg0] {
+							tc = e.ir.nodes[tc].arg0
+						}
 					}
 					if sn := &e.ir.nodes[tc]; sn.op == irSelect && sn.arg2 == nid && sn.arg0 != nid && sn.arg1 != nid &&
 						!(sn.arg0 != railIRNoVal && int(sn.arg0) < len(e.fused) && e.fused[sn.arg0]) {
@@ -8215,7 +8219,9 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 				} else {
 					switch cnd.op {
 					case irI32Eqz:
-						if int(cnd.arg0) < len(e.fused) && e.fused[cnd.arg0] && e.ir.nodes[cnd.arg0].op == irSelect {
+						if e.flagsBoolValid && e.flagsBoolNode == cnd.arg0 {
+							at = a.Bcond(e.flagsBoolCond)
+						} else if int(cnd.arg0) < len(e.fused) && e.fused[cnd.arg0] && e.ir.nodes[cnd.arg0].op == irSelect {
 							cc := e.emitCompareToFlags(b.termCond) ^ 1
 							at = a.Bcond(cc)
 						} else {
@@ -8309,7 +8315,9 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 			} else {
 				switch cnd.op {
 				case irI32Eqz:
-					if int(cnd.arg0) < len(e.fused) && e.fused[cnd.arg0] && e.ir.nodes[cnd.arg0].op == irSelect {
+					if e.flagsBoolValid && e.flagsBoolNode == cnd.arg0 {
+						at = a.Bcond(e.flagsBoolCond ^ 1)
+					} else if int(cnd.arg0) < len(e.fused) && e.fused[cnd.arg0] && e.ir.nodes[cnd.arg0].op == irSelect {
 						cc := e.emitCompareToFlags(b.termCond)
 						at = a.Bcond(cc)
 					} else {

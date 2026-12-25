@@ -2985,9 +2985,24 @@ func (f *irFunc) foldDivRemPairs() bool {
 		if divRemCount < 2 {
 			continue
 		}
+		divOf := make(map[pairKey]uint16, 4)
+		for _, nid := range b.nodes {
+			if key, isRem, _, ok := classify(&f.nodes[nid]); ok && !isRem {
+				if _, exists := divOf[key]; !exists {
+					divOf[key] = nid
+				}
+			}
+		}
+		if len(divOf) == 0 {
+			continue
+		}
 		qMap := make(map[pairKey]uint16, 4)
+		var hoistedDiv map[uint16]bool
 		var newNodes []uint16
 		for i, nid := range b.nodes {
+			if hoistedDiv != nil && hoistedDiv[nid] {
+				continue
+			}
 			nd := &f.nodes[nid]
 			key, isRem, is64, ok := classify(nd)
 			if !ok {
@@ -3006,6 +3021,24 @@ func (f *irFunc) foldDivRemPairs() bool {
 				continue
 			}
 			qID, haveQ := qMap[key]
+			if !haveQ {
+				if divID, ok := divOf[key]; ok && (key.isConst || key.group == 1 || key.group == 3) && len(f.nodes) < railIRMaxNodes-16 {
+					if newNodes == nil {
+						newNodes = make([]uint16, 0, len(b.nodes)+8)
+						newNodes = append(newNodes, b.nodes[:i]...)
+					}
+					if key.isConst {
+						f.nodes[divID].arg1 = nd.arg1
+					}
+					newNodes = append(newNodes, divID)
+					qMap[key] = divID
+					if hoistedDiv == nil {
+						hoistedDiv = make(map[uint16]bool, 4)
+					}
+					hoistedDiv[divID] = true
+					qID, haveQ = divID, true
+				}
+			}
 			if !haveQ || len(f.nodes) >= railIRMaxNodes-16 {
 				if newNodes != nil {
 					newNodes = append(newNodes, nid)
