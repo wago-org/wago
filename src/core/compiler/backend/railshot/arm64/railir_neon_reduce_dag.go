@@ -52,6 +52,8 @@ type neonRedLoadSpec struct {
 
 type neonRedDAGPlan struct {
 	hdrID     uint16
+	bodyID    uint16
+	twoBlock  bool
 	idxPhiID  uint16
 	idxNextID uint16
 	step      int64 // +1 (element index) or +4 (byte pointer for i32)
@@ -89,18 +91,52 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 	if !hdr.isLoopHdr || hdr.term != irTermBranch || len(hdr.preds) != 2 || hdr.termCond == railIRNoVal {
 		return plan, false
 	}
+	var bodyID uint16
+	var backPred uint16
+	var twoBlock bool
 	var condTrueLoops bool
 	if hdr.succ0 == hdrID && hdr.succ1 != hdrID && hdr.succ1 != railIRNoBlock {
-		condTrueLoops = true
+		bodyID, backPred, twoBlock, condTrueLoops = hdrID, hdrID, false, true
 	} else if hdr.succ1 == hdrID && hdr.succ0 != hdrID && hdr.succ0 != railIRNoBlock {
-		condTrueLoops = false
+		bodyID, backPred, twoBlock, condTrueLoops = hdrID, hdrID, false, false
 	} else {
-		return plan, false
+		cand := railIRNoBlock
+		if hdr.succ0 != railIRNoBlock && hdr.succ0 != hdrID && hdr.succ1 != railIRNoBlock && hdr.succ1 != hdrID {
+			b0 := &f.blocks[hdr.succ0]
+			if b0.term == irTermJump && b0.succ0 == hdrID && len(b0.preds) == 1 && b0.preds[0] == hdrID && len(b0.phis) == 0 {
+				cand = hdr.succ0
+				condTrueLoops = true
+			} else {
+				b1 := &f.blocks[hdr.succ1]
+				if b1.term == irTermJump && b1.succ0 == hdrID && len(b1.preds) == 1 && b1.preds[0] == hdrID && len(b1.phis) == 0 {
+					cand = hdr.succ1
+					condTrueLoops = false
+				}
+			}
+		}
+		if cand == railIRNoBlock {
+			return plan, false
+		}
+		// Header must be pure in 2-block top-tested mode.
+		if len(hdr.nodes) > 16 {
+			return plan, false
+		}
+		for _, nid := range hdr.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() || nd.op == irNop {
+				continue
+			}
+			if !nd.op.isPure() {
+				return plan, false
+			}
+		}
+		bodyID, backPred, twoBlock = cand, cand, true
 	}
+	inLoop := func(blk uint16) bool { return blk == hdrID || blk == bodyID }
 	var preID uint16 = railIRNoBlock
-	if hdr.preds[0] == hdrID && hdr.preds[1] != hdrID {
+	if hdr.preds[0] == backPred && hdr.preds[1] != backPred {
 		preID = hdr.preds[1]
-	} else if hdr.preds[1] == hdrID && hdr.preds[0] != hdrID {
+	} else if hdr.preds[1] == backPred && hdr.preds[0] != backPred {
 		preID = hdr.preds[0]
 	} else {
 		return plan, false
@@ -110,8 +146,9 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 	}
 
 	// Ensure pure loop body (no stores, calls, traps, global writes, div/rem).
+	body := &f.blocks[bodyID]
 	liveNodes := 0
-	for _, nid := range hdr.nodes {
+	for _, nid := range body.nodes {
 		nd := &f.nodes[nid]
 		if nd.dead || nd.op.isConst() || nd.op == irNop {
 			continue
@@ -152,7 +189,7 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 			inp := f.phiInputs[p.inStart+uint32(k)]
 			if inp.pred == preID {
 				initV = inp.val
-			} else if inp.pred == hdrID {
+			} else if inp.pred == backPred {
 				nextV = inp.val
 			}
 		}
@@ -176,7 +213,7 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 	var limNode uint16 = railIRNoVal
 	for pi, ph := range phis {
 		nn := &f.nodes[ph.nextV]
-		if nn.dead || nn.block != hdrID || nn.op != irI32Add {
+		if nn.dead || nn.block != bodyID || nn.op != irI32Add {
 			continue
 		}
 		var st int64
@@ -190,15 +227,19 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 		if st != 1 && st != 4 {
 			continue
 		}
+		condTestVal := ph.nextV
+		if twoBlock {
+			condTestVal = ph.id
+		}
 		var op irOp
 		var lim uint16 = railIRNoVal
-		if condNd.arg0 == ph.nextV && condNd.arg1 != railIRNoVal {
+		if condNd.arg0 == condTestVal && condNd.arg1 != railIRNoVal {
 			op = condNd.op
 			if !condTrueLoops {
 				op = invertIntCmpOp(op)
 			}
 			lim = condNd.arg1
-		} else if condNd.arg1 == ph.nextV && condNd.arg0 != railIRNoVal {
+		} else if condNd.arg1 == condTestVal && condNd.arg0 != railIRNoVal {
 			op = condNd.op
 			if !condTrueLoops {
 				op = invertIntCmpOp(op)
@@ -221,7 +262,7 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 		}
 		// lim must be loop-invariant.
 		ln := &f.nodes[lim]
-		if !ln.op.isConst() && ln.block == hdrID {
+		if !ln.op.isConst() && inLoop(ln.block) {
 			continue
 		}
 		idxSlot = pi
@@ -249,7 +290,7 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 			return 0, railIRNoVal, false
 		}
 		nd := &f.nodes[v]
-		if nd.dead || nd.block != hdrID {
+		if nd.dead || nd.block != bodyID {
 			return 0, railIRNoVal, false
 		}
 		switch nd.op {
@@ -284,7 +325,7 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 		case irSelect:
 			// Match min/max select: select(expr, phi, expr < phi) etc.
 			cn := &f.nodes[nd.arg2]
-			if cn.dead || cn.block != hdrID {
+			if cn.dead || cn.block != bodyID {
 				return 0, railIRNoVal, false
 			}
 			var expr uint16 = railIRNoVal
@@ -345,7 +386,7 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 		}
 		// Try predicated update: select(acc op expr, acc, cond) or select(acc, acc op expr, cond).
 		nn := &f.nodes[ph.nextV]
-		if !nn.dead && nn.block == hdrID && nn.op == irSelect {
+		if !nn.dead && nn.block == bodyID && nn.op == irSelect {
 			if nn.arg1 == ph.id {
 				if op, expr, ok := matchAccUpdate(ph.id, nn.arg0); ok {
 					plan.accs[plan.nAcc] = neonRedAccSpec{
@@ -446,7 +487,7 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 					break
 				}
 			}
-			if cn.op == irI32Add && cn.block == hdrID {
+			if cn.op == irI32Add && cn.block == bodyID {
 				a0, a1 := &f.nodes[cn.arg0], &f.nodes[cn.arg1]
 				if a1.op == irConstI32 {
 					sp.off += int64(int32(a1.imm64))
@@ -459,12 +500,12 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 					continue
 				}
 				// One side loop-invariant base, other side index expression.
-				if a0.block != hdrID && base == railIRNoVal {
+				if !inLoop(a0.block) && base == railIRNoVal {
 					base = cn.arg0
 					cur = cn.arg1
 					continue
 				}
-				if a1.block != hdrID && base == railIRNoVal {
+				if !inLoop(a1.block) && base == railIRNoVal {
 					base = cn.arg1
 					cur = cn.arg0
 					continue
@@ -503,7 +544,7 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 		if nd.typ != mtI32 {
 			return false
 		}
-		if v == idxPhi || nd.op.isConst() || nd.block != hdrID {
+		if v == idxPhi || nd.op.isConst() || !inLoop(nd.block) {
 			visited[v] = true
 			plan.dagOrder = append(plan.dagOrder, v)
 			return true
@@ -567,6 +608,8 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 	}
 
 	plan.hdrID = hdrID
+	plan.bodyID = bodyID
+	plan.twoBlock = twoBlock
 	plan.idxPhiID = idxPhi
 	plan.idxNextID = idxNext
 	plan.step = step
@@ -621,7 +664,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 	}
 	for _, nid := range plan.dagOrder {
 		nd := &f.nodes[nid]
-		if nid != plan.idxPhiID && !nd.op.isConst() && nd.block != bid {
+		if nid != plan.idxPhiID && !nd.op.isConst() && nd.block != plan.hdrID && nd.block != plan.bodyID {
 			if nd.physReg == regNone {
 				return -1
 			}
@@ -649,7 +692,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 	}
 	for _, nid := range plan.dagOrder {
 		nd := &f.nodes[nid]
-		if nid != plan.idxPhiID && !nd.op.isConst() && nd.block != bid {
+		if nid != plan.idxPhiID && !nd.op.isConst() && nd.block != plan.hdrID && nd.block != plan.bodyID {
 			liveGP |= 1 << uint(nd.physReg)
 		}
 	}
@@ -809,7 +852,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 				a.MovImm32(a64.X16, c)
 				a.NeonDupGprS(vr, a64.X16)
 			}
-		} else if nd.block != bid {
+		} else if nd.block != plan.hdrID && nd.block != plan.bodyID {
 			a.NeonDupGprS(vr, nd.physReg)
 		}
 	}
@@ -854,7 +897,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		for _, nid := range plan.dagOrder {
 			nd := &f.nodes[nid]
 			vr := dagReg[nid]
-			if nid == plan.idxPhiID || nd.op.isConst() || nd.block != bid {
+			if nid == plan.idxPhiID || nd.op.isConst() || (nd.block != plan.hdrID && nd.block != plan.bodyID) {
 				continue
 			}
 			switch nd.op {
