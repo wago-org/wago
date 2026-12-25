@@ -788,7 +788,17 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	srcHostReg, ok2 := getInvReg(plan.srcHostBase)
 	dstBaseReg, dstConst, ok3 := resolveBaseReg(plan.dstBaseNode, plan.dstConst)
 	dstHostReg, ok4 := getInvReg(plan.dstHostBase)
-	stepReg, ok5 := getInvReg(plan.stepNode)
+	// stepReg is only read before RCX is modified, so RCX is safe for stepNode!
+	stepReg := regNone
+	ok5 := true
+	if plan.stepNode != railIRNoVal {
+		r := e.ir.nodes[plan.stepNode].physReg
+		if r == regNone || r == RAX || r == RDX || r == RSP || r == RBX {
+			ok5 = false
+		} else {
+			stepReg = r
+		}
+	}
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
 		return -1
 	}
@@ -806,7 +816,7 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	}
 	a := e.f.a
 	a.Push(RCX) // RCX is allocatable in AMD64 RailIR; preserve across pre-loop & bails.
-	var bailPatches [28]int
+	var bailPatches [48]int
 	nBail := 0
 	addBail := func(j int) {
 		bailPatches[nBail] = j
@@ -889,9 +899,14 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			scaleShift = 4
 		}
 	}
+	jFwdSmall16 := -1
 	if scaleShift == 0 {
 		a.AluRI(7, RAX, chunk, false)
-		addBail(a.JccPlaceholder(condB))
+		if useAVX2 {
+			jFwdSmall16 = a.JccPlaceholder(condB)
+		} else {
+			addBail(a.JccPlaceholder(condB))
+		}
 		a.AluRI(4, RAX, -chunk, false)
 	} else {
 		elemsPerChunk := chunk >> scaleShift
@@ -987,6 +1002,35 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	if useAVX2 {
 		a.VZeroUpper()
 	}
+	if jFwdSmall16 >= 0 {
+		jDoneBigFwd := a.JmpPlaceholder()
+		a.PatchRel32(jFwdSmall16, a.Len())
+		// 16..31B overlapping SSE2 copy: load both 16B halves before storing either
+		// (100% overlap-safe even for arbitrary memmove overlap!).
+		a.AluRI(7, RAX, 16, false)
+		addBail(a.JccPlaceholder(condB))
+		computeAddr(RCX, srcReg, srcBaseReg, plan.srcConst)
+		computeAddr(RDX, dstReg, dstBaseReg, plan.dstConst)
+		a.Add64(RCX, RBX)
+		a.Add64(RDX, RBX)
+		if plan.hasSeparatePtrs {
+			a.AluRR(0x01, srcReg, RAX, false)
+			a.AluRR(0x01, dstReg, RAX, false)
+			if cntReg != regNone {
+				a.AluRR(0x29, cntReg, RAX, false)
+			}
+		} else {
+			a.AluRR(0x01, condReg, RAX, false)
+		}
+		a.AluRI(5, RAX, 16, false)
+		a.MovdquLoadDisp(0, RCX, 0)
+		a.Add64(RCX, RAX)
+		a.MovdquLoadDisp(1, RCX, 0)
+		a.MovdquStoreDisp(RDX, 0, 0)
+		a.Add64(RDX, RAX)
+		a.MovdquStoreDisp(RDX, 0, 1)
+		a.PatchRel32(jDoneBigFwd, a.Len())
+	}
 	if canSkipTail {
 		a.Pop(RCX)
 		if plan.isCountDn {
@@ -1030,7 +1074,12 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			addBail(a.JccPlaceholder(condB))
 		}
 		a.AluRI(7, RAX, chunk, false)
-		addBail(a.JccPlaceholder(condB))
+		jBwdSmall16 := -1
+		if useAVX2 {
+			jBwdSmall16 = a.JccPlaceholder(condB)
+		} else {
+			addBail(a.JccPlaceholder(condB))
+		}
 		a.AluRI(4, RAX, -chunk, false) // kBytes = floor(rem / chunk) * chunk
 		// lowIdx = condReg - kBytes + 1; require condReg >= kBytes - 1 (no wrap).
 		a.MovRegReg32(RCX, condReg)
@@ -1092,6 +1141,54 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		a.PatchRel32(a.JccPlaceholder(condNE), bwdInner)
 		if useAVX2 {
 			a.VZeroUpper()
+		}
+		if jBwdSmall16 >= 0 {
+			jDoneBigBwd := a.JmpPlaceholder()
+			a.PatchRel32(jBwdSmall16, a.Len())
+			// 16..31B backward overlapping SSE2 copy: load both 16B halves before storing either!
+			a.AluRI(7, RAX, 16, false)
+			addBail(a.JccPlaceholder(condB))
+			a.MovRegReg32(RCX, condReg)
+			a.AluRR(0x29, RCX, RAX, false)
+			a.AluRI(0, RCX, 1, false)
+			a.MovRegReg32(RDX, RAX)
+			a.AluRI(5, RDX, 1, false)
+			a.AluRR(0x39, condReg, RDX, false)
+			addBail(a.JccPlaceholder(condB))
+			a.MovRegReg32(RDX, RCX)
+			if srcBaseReg != regNone {
+				a.AluRR(0x01, RCX, srcBaseReg, false)
+				addBail(a.JccPlaceholder(condB))
+			}
+			if plan.srcConst != 0 {
+				a.AluRI(0, RCX, int32(plan.srcConst), false)
+				addBail(a.JccPlaceholder(condB))
+			}
+			a.AluRR(0x01, RCX, RAX, false)
+			addBail(a.JccPlaceholder(condB))
+			a.AluRR(0x29, RCX, RAX, false)
+			if dstBaseReg != regNone {
+				a.AluRR(0x01, RDX, dstBaseReg, false)
+				addBail(a.JccPlaceholder(condB))
+			}
+			if plan.dstConst != 0 {
+				a.AluRI(0, RDX, int32(plan.dstConst), false)
+				addBail(a.JccPlaceholder(condB))
+			}
+			a.AluRR(0x01, RDX, RAX, false)
+			addBail(a.JccPlaceholder(condB))
+			a.AluRR(0x29, RDX, RAX, false)
+			a.Add64(RCX, RBX)
+			a.Add64(RDX, RBX)
+			a.AluRR(0x29, condReg, RAX, false)
+			a.AluRI(5, RAX, 16, false)
+			a.MovdquLoadDisp(0, RCX, 0)
+			a.Add64(RCX, RAX)
+			a.MovdquLoadDisp(1, RCX, 0)
+			a.MovdquStoreDisp(RDX, 0, 0)
+			a.Add64(RDX, RAX)
+			a.MovdquStoreDisp(RDX, 0, 1)
+			a.PatchRel32(jDoneBigBwd, a.Len())
 		}
 		a.PatchRel32(doneFwd, a.Len())
 	}

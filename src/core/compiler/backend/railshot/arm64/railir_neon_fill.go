@@ -583,6 +583,9 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 			c0u := uint64(uint32(f.nodes[initVal].imm64))
 			c1u := uint64(uint32(f.nodes[limNode].imm64))
 			minTrips := int64(64) / elemSz
+			if elemSz == 1 && (step == 1 || step == -1) {
+				minTrips = 16
+			}
 			var trips int64 = -1
 			if !isCountDn && step > 0 {
 				switch cmpOp {
@@ -728,7 +731,7 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 		a.B = a.B[:startCodeOff]
 		return -1
 	}
-	var bailPatches [16]int
+	var bailPatches [24]int
 	nBail := 0
 	addBail := func(br int) {
 		bailPatches[nBail] = br
@@ -797,11 +800,14 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 	}
 
 	if scaleShift == 0 {
-		a.CmpImm32(X1, 64)
+		a.CmpImm32(X1, 16)
 		addBail(a.Bcond(a64.CondCC))
+		a.CmpImm32(X1, 64)
+		jSkipMask := a.Bcond(a64.CondCC)
 		if !a.AndImm32(X1, X1, ^uint32(63)) {
 			return fail()
 		}
+		a.PatchBranch19(jSkipMask, a.Len())
 	} else {
 		elemsPer64 := uint32(64) >> scaleShift
 		ovfMask := ^uint32(0) << (32 - scaleShift)
@@ -949,9 +955,14 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 		}
 	}
 
-	// Step 6: 64B/iter NEON fill loop. For 1-phi countdown, fill top-down so an OOB
-	// access traps on the highest 64B chunk first, matching scalar order.
-	// For 2-phi countdown (ptr += ptrStep, cnt -= 1), stores walk forward!
+	// Step 6: 64B/iter NEON fill loop, plus 16..63B overlapping NEON fast path.
+	// For 1-phi countdown, fill top-down so an OOB access traps on the highest 64B chunk first,
+	// matching scalar order. For 2-phi countdown (ptr += ptrStep, cnt -= 1), stores walk forward!
+	jSmallFill := -1
+	if scaleShift == 0 {
+		a.CmpImm32(X1, 64)
+		jSmallFill = a.Bcond(a64.CondCC)
+	}
 	if plan.isCountDn && ptrReg == regNone {
 		a.AddExtUXTW(X16, X16, X1)
 		a.LsrImm32(X1, X1, 6)
@@ -971,6 +982,26 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 		a.SubsImm32(X1, X1, 1)
 		brIn := a.Bcond(a64.CondNE)
 		a.PatchBranch19(brIn, innerOff)
+	}
+	if jSmallFill >= 0 {
+		jDoneBig := a.Branch()
+		a.PatchBranch19(jSmallFill, a.Len())
+		a.CmpImm32(X1, 32)
+		j32to63 := a.Bcond(a64.CondCS)
+		// 16..31 bytes: 2 overlapping 16B stores.
+		a.StrQ(X16, 0, 1)
+		a.SubImm32(X1, X1, 16)
+		a.AddExtUXTW(X16, X16, X1)
+		a.StrQ(X16, 0, 1)
+		jDone16 := a.Branch()
+		// 32..63 bytes: 2 overlapping 32B StpQ stores.
+		a.PatchBranch19(j32to63, a.Len())
+		a.StpQ(1, 1, X16, 0)
+		a.SubImm32(X1, X1, 32)
+		a.AddExtUXTW(X16, X16, X1)
+		a.StpQ(1, 1, X16, 0)
+		a.PatchBranch26(jDoneBig, a.Len())
+		a.PatchBranch26(jDone16, a.Len())
 	}
 
 	scalarOff := a.Len()

@@ -548,7 +548,7 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		a.SubImm64(SP, SP, 16)
 		a.Store64(dstPtrReg, SP, 0)
 	}
-	var bailPatches [24]int
+	var bailPatches [48]int
 	nBail := 0
 	addBail := func(at int) {
 		bailPatches[nBail] = at
@@ -597,7 +597,12 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		}
 	}
 	a.CmpImm32(X17, chunkBytes)
-	addBail(a.Bcond(a64.CondLS))
+	jFwdSmall16 := -1
+	if plan.step == 1 {
+		jFwdSmall16 = a.Bcond(a64.CondLS)
+	} else {
+		addBail(a.Bcond(a64.CondLS))
+	}
 	a.SubImm32(X17, X17, plan.step)
 	a.LsrImm32(X17, X17, 5) // X17 = vCnt = (diff - step) / 32 (>= 1)
 
@@ -649,6 +654,35 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 	cbnzAt := a.Cbnz64(X17)
 	a.PatchBranch19(cbnzAt, vecLoopOff)
 
+	if jFwdSmall16 >= 0 {
+		jDoneBigFwd := a.Branch()
+		a.PatchBranch19(jFwdSmall16, a.Len())
+		// 16..31B overlapping NEON copy (17 <= diff <= 32 -> k = diff - 1 in 16..31):
+		// load both 16B halves before storing either (100% overlap-safe for memmove!).
+		a.CmpImm32(X17, 16)
+		addBail(a.Bcond(a64.CondLS))
+		a.SubImm32(X17, X17, 1)
+		computeAddr32(X1, srcInvReg, plan.srcConstOff)
+		computeAddr32(dstPtrReg, dstInvReg, plan.dstConstOff)
+		a.Add64(X16, X1, X17)
+		a.LsrImm(X16, X16, 32, false)
+		addBail(a.Cbnz64(X16))
+		a.Add64(X16, dstPtrReg, X17)
+		a.LsrImm(X16, X16, 32, false)
+		addBail(a.Cbnz64(X16))
+		a.Add64(X1, linMemReg, X1)
+		a.Add64(dstPtrReg, linMemReg, dstPtrReg)
+		a.Add32(idxReg, idxReg, X17)
+		a.SubImm32(X17, X17, 16)
+		a.LdrQ(q0, X1, 0)
+		a.AddExtUXTW(X1, X1, X17)
+		a.LdrQ(q1, X1, 0)
+		a.StrQ(dstPtrReg, 0, q0)
+		a.AddExtUXTW(dstPtrReg, dstPtrReg, X17)
+		a.StrQ(dstPtrReg, 0, q1)
+		a.PatchBranch26(jDoneBigFwd, a.Len())
+	}
+
 	if bwdJump >= 0 {
 		doneFwd := a.Branch()
 		a.PatchBranch19(bwdJump, a.Len())
@@ -669,7 +703,7 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 			a.Sub32(X17, idxReg, limReg)
 		}
 		a.CmpImm32(X17, chunkBytes)
-		addBail(a.Bcond(a64.CondLS))
+		jBwdSmall16 := a.Bcond(a64.CondLS)
 		a.SubImm32(X17, X17, 1)
 		a.LsrImm32(X17, X17, 5) // X17 = vCnt = (diff - 1) / 32 (>= 1)
 
@@ -727,6 +761,49 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		a.SubImm64(X17, X17, 1)
 		bwdCbnz := a.Cbnz64(X17)
 		a.PatchBranch19(bwdCbnz, bwdLoopOff)
+
+		jDoneBigBwd := a.Branch()
+		a.PatchBranch19(jBwdSmall16, a.Len())
+		// 16..31B backward overlapping NEON copy: load both 16B halves before storing either!
+		a.CmpImm32(X17, 16)
+		addBail(a.Bcond(a64.CondLS))
+		a.SubImm32(X17, X17, 1)
+		a.SubImm64(X16, X17, 1)
+		a.CmpReg32(idxReg, X16)
+		addBail(a.Bcond(a64.CondCC))
+		a.Sub32(X1, idxReg, X16)
+		a.MovReg32(dstPtrReg, X1)
+		if srcInvReg != regNone {
+			a.Add32(X1, X1, srcInvReg)
+		}
+		if plan.srcConstOff != 0 {
+			a.MovImm32(X16, int32(plan.srcConstOff))
+			a.Add32(X1, X1, X16)
+		}
+		if dstInvReg != regNone {
+			a.Add32(dstPtrReg, dstPtrReg, dstInvReg)
+		}
+		if plan.dstConstOff != 0 {
+			a.MovImm32(X16, int32(plan.dstConstOff))
+			a.Add32(dstPtrReg, dstPtrReg, X16)
+		}
+		a.Add64(X16, X1, X17)
+		a.LsrImm(X16, X16, 32, false)
+		addBail(a.Cbnz64(X16))
+		a.Add64(X16, dstPtrReg, X17)
+		a.LsrImm(X16, X16, 32, false)
+		addBail(a.Cbnz64(X16))
+		a.Add64(X1, linMemReg, X1)
+		a.Add64(dstPtrReg, linMemReg, dstPtrReg)
+		a.Sub32(idxReg, idxReg, X17)
+		a.SubImm32(X17, X17, 16)
+		a.LdrQ(q0, X1, 0)
+		a.AddExtUXTW(X1, X1, X17)
+		a.LdrQ(q1, X1, 0)
+		a.StrQ(dstPtrReg, 0, q0)
+		a.AddExtUXTW(dstPtrReg, dstPtrReg, X17)
+		a.StrQ(dstPtrReg, 0, q1)
+		a.PatchBranch26(jDoneBigBwd, a.Len())
 
 		a.PatchBranch26(doneFwd, a.Len())
 	}

@@ -521,7 +521,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 			baseConst: baseConst,
 			valNode:   st.arg1,
 		}
-		if isSIMDConstTripsTooSmall(f, idxPhiID, backPred, step, cmpOp, limNode, twoBlock, 32/elemSz) {
+		if isSIMDConstTripsTooSmall(f, idxPhiID, backPred, step, cmpOp, limNode, twoBlock, 16/elemSz) {
 			return plan, false
 		}
 		return plan, true
@@ -807,9 +807,12 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	}
 
 	if scaleShift == 0 {
-		a.AluRI(7, RAX, 64, false) // cmp eax, 64
+		a.AluRI(7, RAX, 16, false) // cmp eax, 16
 		addBail(a.JccPlaceholder(condB))
-		a.AluRI(4, RAX, -64, false) // and eax, ~63
+		a.AluRI(7, RAX, 64, false) // cmp eax, 64
+		jSkipMask := a.JccPlaceholder(condB)
+		a.AluRI(4, RAX, -64, false) // and eax, ~63 (only when >= 64)
+		a.PatchRel32(jSkipMask, a.Len())
 	} else {
 		elemsPer64 := int32(64) >> scaleShift
 		ovfMask := ^uint32(0) << (32 - scaleShift)
@@ -936,13 +939,6 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			a.Punpcklqdq(0, 0)
 		}
 	}
-	if useAVX2 && !(valIsConst && valNd.imm64 == 0) {
-		a.YInsertI128(0, 0, 0, 1)
-	} else if useAVX2 {
-		// Xorps(0, 0) only zeroes low 128 bits on legacy SSE; use YInsertI128 or Vpxor!
-		a.YInsertI128(0, 0, 0, 1)
-	}
-
 	// Step 5: Advance idxReg past kBytes (or decrement for countdown) and ptrReg if 2-Phi.
 	if ptrReg != regNone {
 		a.AluRR(0x01, ptrReg, RAX, false) // ptrReg += kBytes
@@ -964,7 +960,17 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 		a.Pop(RAX)
 	}
 
-	// Step 6: 64B/iter AVX2 (or SSE2) fill loop.
+	// Step 6: 64B/iter AVX2 (or SSE2) fill loop, plus 16..63B overlapping XMM fast path.
+	jSmallFill := -1
+	if scaleShift == 0 {
+		a.AluRI(7, RAX, 64, false)
+		jSmallFill = a.JccPlaceholder(condB)
+	}
+	if useAVX2 {
+		// Broadcast low 128 bits of XMM0 to upper 128 bits of YMM0 only on the >=64B AVX2 path
+		// so the 16..63B SSE2 path avoids YInsertI128 + VZeroUpper overhead.
+		a.YInsertI128(0, 0, 0, 1)
+	}
 	if plan.isCountDn && ptrReg == regNone {
 		a.Add64(RDX, RAX) // RDX = endHostPtr
 		a.Align16()
@@ -999,6 +1005,28 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	}
 	if useAVX2 {
 		a.VZeroUpper()
+	}
+	if jSmallFill >= 0 {
+		jDoneBig := a.JmpPlaceholder()
+		a.PatchRel32(jSmallFill, a.Len())
+		a.AluRI(7, RAX, 32, false)
+		j32to63 := a.JccPlaceholder(condAE)
+		// 16..31 bytes: 2 overlapping 16B stores.
+		a.MovdquStoreDisp(RDX, 0, 0)
+		a.AluRI(5, RAX, 16, false)
+		a.Add64(RDX, RAX)
+		a.MovdquStoreDisp(RDX, 0, 0)
+		jDone16 := a.JmpPlaceholder()
+		// 32..63 bytes: 4 overlapping 16B stores.
+		a.PatchRel32(j32to63, a.Len())
+		a.MovdquStoreDisp(RDX, 0, 0)
+		a.MovdquStoreDisp(RDX, 16, 0)
+		a.AluRI(5, RAX, 32, false)
+		a.Add64(RDX, RAX)
+		a.MovdquStoreDisp(RDX, 0, 0)
+		a.MovdquStoreDisp(RDX, 16, 0)
+		a.PatchRel32(jDoneBig, a.Len())
+		a.PatchRel32(jDone16, a.Len())
 	}
 	if canSkipTail {
 		if limIsConst {
