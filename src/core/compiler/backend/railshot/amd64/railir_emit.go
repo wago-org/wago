@@ -4339,6 +4339,37 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 			return
 		}
 	} else if bNd.op == irConstI64 && w && !signed && bNd.imm64 >= 2 {
+		if bNd.imm64&(bNd.imm64-1) == 0 {
+			r0 := e.loadGP(nd.arg0, RDX)
+			d := e.destGP(nd, RAX)
+			if wantRem {
+				mask := bNd.imm64 - 1
+				if mask <= 0x7FFF_FFFF {
+					if d != r0 {
+						a.MovReg64(d, r0)
+					}
+					a.AluRI(4, d, int32(mask), true)
+				} else {
+					a.MovImm64(RAX, mask)
+					e.raxVal = railIRNoVal
+					if d == RAX {
+						a.AluRR(0x21, RAX, r0, true)
+					} else {
+						if d != r0 {
+							a.MovReg64(d, r0)
+						}
+						a.AluRR(0x21, d, RAX, true)
+					}
+				}
+			} else {
+				if d != r0 {
+					a.MovReg64(d, r0)
+				}
+				a.ShiftImm(5, d, byte(bits.TrailingZeros64(bNd.imm64)), true)
+			}
+			e.commitGP(nd, d)
+			return
+		}
 		magic, shift, add := railcore.MagicU(bNd.imm64, 64)
 		if shift < 64 {
 			r0 := e.loadGP(nd.arg0, RAX)

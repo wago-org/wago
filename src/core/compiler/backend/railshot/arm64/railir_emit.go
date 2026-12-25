@@ -6639,7 +6639,7 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 	if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 && !w {
 		c32 := uint32(bNd.imm64)
 		sc32 := int32(c32)
-		if !signed && c32 >= 2 {
+		if !signed && c32 >= 2 && (c32&(c32-1)) != 0 {
 			dividend := e.loadGP(nd.arg0, X1)
 			d := e.destGP(nd, X1)
 			if magic, shift, add := railcore.MagicU(uint64(c32), 32); !add && shift < 32 {
@@ -6806,7 +6806,7 @@ func (e *irEmitter) emitDivRem(nd *irNode) {
 			e.commitGP(nd, d)
 			return
 		}
-	} else if bNd.op == irConstI64 && w && !signed && bNd.imm64 >= 2 {
+	} else if bNd.op == irConstI64 && w && !signed && bNd.imm64 >= 2 && (bNd.imm64&(bNd.imm64-1)) != 0 {
 		magic, shift, add := railcore.MagicU(bNd.imm64, 64)
 		if shift < 64 {
 			dividend := e.loadGP(nd.arg0, X1)
