@@ -19,9 +19,14 @@ func (f *irFunc) unswitchInvariantLoops() bool {
 		return false
 	}
 	anyChanged := false
-	for round := 0; round < 6; round++ {
-		if !f.unswitchOneLoop() {
+	cloneRounds := 0
+	for round := 0; round < 16; round++ {
+		changed, clonedLoop := f.unswitchOneLoop(cloneRounds < 6)
+		if !changed {
 			break
+		}
+		if clonedLoop {
+			cloneRounds++
 		}
 		anyChanged = true
 		f.rebuildPredsAndPrunePhis()
@@ -119,7 +124,7 @@ func (f *irFunc) rebuildPredsAndPrunePhis() {
 	}
 }
 
-func (f *irFunc) unswitchOneLoop() bool {
+func (f *irFunc) unswitchOneLoop(allowClone bool) (bool, bool) {
 	nBlks := len(f.blocks)
 	nNodes := len(f.nodes)
 	rpoIdx := make([]int, nBlks)
@@ -198,7 +203,7 @@ func (f *irFunc) unswitchOneLoop() bool {
 				}
 			}
 		}
-		if !innermost || len(loopBlks) < 3 || len(loopBlks) > 36 {
+		if !innermost || len(loopBlks) < 2 || len(loopBlks) > 36 {
 			continue
 		}
 		// Verify single-entry (no block != hdrID has a pred outside L) and no
@@ -453,6 +458,16 @@ func (f *irFunc) unswitchOneLoop() bool {
 					}
 				}
 			}
+		}
+		nLoopArms := 0
+		for c := 0; c < nUniq; c++ {
+			if armLoops[c] {
+				nLoopArms++
+			}
+		}
+		clonedLoop := nLoopArms > 1
+		if clonedLoop && !allowClone {
+			continue
 		}
 		if totalNewNodes > 480 || len(f.nodes)+totalNewNodes > railIRMaxNodes-256 || len(f.blocks)+totalNewBlks > 2048 {
 			continue
@@ -733,9 +748,9 @@ func (f *irFunc) unswitchOneLoop() bool {
 				f.tableTargets = append(f.tableTargets, findClone(f.tableTargets[origSwTableStart+k]))
 			}
 		}
-		return true
+		return true, clonedLoop
 	}
-	return false
+	return false, false
 }
 
 // fullUnrollSmallConstantLoops fully unrolls small constant-trip multi-block loops
