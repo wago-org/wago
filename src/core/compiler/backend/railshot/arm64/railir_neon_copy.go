@@ -683,8 +683,16 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		if srcInvReg != regNone {
 			a.Add32(X1, X1, srcInvReg)
 		}
+		if plan.srcConstOff != 0 {
+			a.MovImm32(X16, int32(plan.srcConstOff))
+			a.Add32(X1, X1, X16)
+		}
 		if dstInvReg != regNone {
 			a.Add32(dstPtrReg, dstPtrReg, dstInvReg)
+		}
+		if plan.dstConstOff != 0 {
+			a.MovImm32(X16, int32(plan.dstConstOff))
+			a.Add32(dstPtrReg, dstPtrReg, X16)
 		}
 
 		// Guard against 32-bit wraparound for [srcLow, srcLow+totalBytes) and [dstLow, dstLow+totalBytes).
