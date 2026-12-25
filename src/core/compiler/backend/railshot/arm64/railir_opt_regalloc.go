@@ -2999,6 +2999,83 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 							} else if stID, oldID, okS := matchCondStoreArm(s1, mID); okS && isEmptyArm(s0, mID) {
 								thenID, elseID, mergeID, twoArm, condTrueIsThen = s1, s0, mID, true, false
 								condStoreID, condStoreOldLoad = stID, oldID
+							} else {
+								matchSingleStoreArm := func(armID uint16) (uint16, bool) {
+									if deadBlk[armID] {
+										return railIRNoVal, false
+									}
+									arm := &f.blocks[armID]
+									if arm.isLoopHdr || len(arm.preds) != 1 || arm.preds[0] != headID || hasLivePhi(arm) ||
+										arm.term != irTermJump || arm.succ0 != mID {
+										return railIRNoVal, false
+									}
+									stID := uint16(railIRNoVal)
+									pureCost := 0
+									for _, nid := range arm.nodes {
+										nd := &f.nodes[nid]
+										if nd.dead || nd.op.isConst() || nd.op == irNop {
+											continue
+										}
+										if nd.op == irStore {
+											if stID != railIRNoVal || nd.arg1 == railIRNoVal || (nd.sub&irMemFlagMask) != 0 {
+												return railIRNoVal, false
+											}
+											switch nd.sub {
+											case irMemI32, irMemI64, irMemF32, irMemF64:
+											default:
+												return railIRNoVal, false
+											}
+											stID = nid
+											continue
+										}
+										if !isPureSpeculable(nd) {
+											return railIRNoVal, false
+										}
+										pureCost++
+										if pureCost > 4 {
+											return railIRNoVal, false
+										}
+									}
+									return stID, stID != railIRNoVal
+								}
+								if st0, ok0 := matchSingleStoreArm(s0); ok0 {
+									if st1, ok1 := matchSingleStoreArm(s1); ok1 {
+										n0, n1 := &f.nodes[st0], &f.nodes[st1]
+										var sameAddr func(a, b uint16, depth int) bool
+										sameAddr = func(a, b uint16, depth int) bool {
+											if a == b {
+												return true
+											}
+											if depth <= 0 || a == railIRNoVal || b == railIRNoVal || int(a) >= len(f.nodes) || int(b) >= len(f.nodes) {
+												return false
+											}
+											na, nb := &f.nodes[a], &f.nodes[b]
+											if na.dead || nb.dead || na.op != nb.op {
+												return false
+											}
+											switch na.op {
+											case irConstI32:
+												return uint32(na.imm64) == uint32(nb.imm64)
+											case irConstI64:
+												return na.imm64 == nb.imm64
+											case irCopy:
+												return sameAddr(na.arg0, nb.arg0, depth-1)
+											case irI32Add, irI32Mul, irI32And, irI32Or, irI32Xor:
+												return (sameAddr(na.arg0, nb.arg0, depth-1) && sameAddr(na.arg1, nb.arg1, depth-1)) ||
+													(sameAddr(na.arg0, nb.arg1, depth-1) && sameAddr(na.arg1, nb.arg0, depth-1))
+											case irI32Sub, irI32Shl, irI32ShrU, irI32ShrS:
+												return sameAddr(na.arg0, nb.arg0, depth-1) && sameAddr(na.arg1, nb.arg1, depth-1)
+											}
+											return false
+										}
+										if n0.sub == n1.sub && n0.imm32 == n1.imm32 &&
+											f.nodes[n0.arg1].typ == f.nodes[n1.arg1].typ &&
+											sameAddr(n0.arg0, n1.arg0, 4) {
+											thenID, elseID, mergeID, twoArm, condTrueIsThen = s0, s1, mID, true, true
+											condStoreID, condStoreOldLoad = st0, st1
+										}
+									}
+								}
 							}
 						}
 					}
@@ -3166,14 +3243,16 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 					physReg: regNone, homeSlot: railIRNoSlot,
 				})
 				f.nodes[condStoreID].arg1 = selID
+				// Remove condStoreID from its earlier position and append selID + condStoreID
+				// at the end of head.nodes so both arms' pure value computations dominate selID.
 				for hi := len(head.nodes) - 1; hi >= 0; hi-- {
 					if head.nodes[hi] == condStoreID {
-						head.nodes = append(head.nodes, 0)
-						copy(head.nodes[hi+1:], head.nodes[hi:])
-						head.nodes[hi] = selID
+						copy(head.nodes[hi:], head.nodes[hi+1:])
+						head.nodes = head.nodes[:len(head.nodes)-1]
 						break
 					}
 				}
+				head.nodes = append(head.nodes, selID, condStoreID)
 			}
 
 			// 2. Rewrite each live Phi in mergeBlk in-place into irSelect (or collapse 2 inputs for multiPred).
