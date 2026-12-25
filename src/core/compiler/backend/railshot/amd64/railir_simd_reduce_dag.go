@@ -1498,12 +1498,18 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			return int8(idx)
 		}
 		if nd.op.isConst() {
+			c := uint32(nd.imm64)
+			for i := 0; i < nNodes; i++ {
+				if nodes[i].kind == rDagConst && nodes[i].imm32 == c {
+					return int8(i)
+				}
+			}
 			if nNodes >= len(nodes) {
 				dagOK = false
 				return -1
 			}
 			idx := nNodes
-			nodes[idx] = rDagNode{kind: rDagConst, nid: nid, arg0: -1, arg1: -1, arg2: -1, imm32: uint32(nd.imm64)}
+			nodes[idx] = rDagNode{kind: rDagConst, nid: nid, arg0: -1, arg1: -1, arg2: -1, imm32: c}
 			nNodes++
 			return int8(idx)
 		}
@@ -1991,13 +1997,24 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		}
 		scratch1YMM = r
 	}
-	step8YMM := Reg(regNone)
-	if usesIdx {
-		r, okV := popV()
-		if !okV {
-			return -1
+	nHoisted := 0
+	for i := 0; i < nNodes; i++ {
+		if nodes[i].kind == rDagConst || nodes[i].kind == rDagInv || nodes[i].kind == rDagIdx {
+			nHoisted++
 		}
-		step8YMM = r
+	}
+	step8YMM := Reg(regNone)
+	step8OnStack := false
+	if usesIdx {
+		if len(pool) >= nHoisted+5 {
+			r, okV := popV()
+			if !okV {
+				return -1
+			}
+			step8YMM = r
+		} else {
+			step8OnStack = true
+		}
 	}
 	allOnesYMM := Reg(regNone)
 	if needAllOnes && len(pool) >= 6 {
@@ -2575,13 +2592,21 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			a.MovImm64(RAX, (lo&0xFFFF_FFFF)|(hi<<32))
 			a.StoreRsp64(int32(q*8), RAX)
 		}
-		a.YMovdquLoadDisp(step8YMM, RSP, 0)
-		a.YPaddd(iv, iv, step8YMM)
-		a.MovImm32(RAX, int32(8*unitStep))
-		a.StoreRsp64(0, RAX)
-		a.YBroadcastDLoadDisp(step8YMM, RSP, 0)
+		a.YMovdquLoadDisp(scratchYMM, RSP, 0)
+		a.YPaddd(iv, iv, scratchYMM)
+		if !step8OnStack {
+			a.MovImm32(RAX, int32(8*unitStep))
+			a.StoreRsp64(0, RAX)
+			a.YBroadcastDLoadDisp(step8YMM, RSP, 0)
+		}
 		a.AluRI(0, RSP, 32, true)
 		a.Pop(RAX)
+		if step8OnStack {
+			a.Push(RAX)
+			a.MovImm32(RAX, int32(8*unitStep))
+			a.Push(RAX)
+			a.Load64(RAX, RSP, 8)
+		}
 	}
 	for i := 0; i < plan.nAcc; i++ {
 		if plan.accs[i].op >= rDagAccMinS {
@@ -2923,7 +2948,12 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	}
 
 	if usesIdx {
-		a.YPaddd(nodeVReg[idxNodeIdx], nodeVReg[idxNodeIdx], step8YMM)
+		if step8OnStack {
+			a.YBroadcastDLoadDisp(scratchYMM, RSP, 0)
+			a.YPaddd(nodeVReg[idxNodeIdx], nodeVReg[idxNodeIdx], scratchYMM)
+		} else {
+			a.YPaddd(nodeVReg[idxNodeIdx], nodeVReg[idxNodeIdx], step8YMM)
+		}
 	}
 	for s := 0; s < nSrcs; s++ {
 		if srcs[s].sharedIdx < 0 {
@@ -2932,6 +2962,9 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	}
 	a.AluRI(5, RAX, 8, false)
 	a.PatchRel32(a.JccPlaceholder(condNE), vecLoopTop)
+	if step8OnStack {
+		a.AluRI(0, RSP, 16, true)
+	}
 
 	// Step 6: Horizontal reduce each accYMM[i] into XMM lane 0, VZeroUpper once,
 	// then extract scalar results with MovXmmToGpr (zero AVX-SSE transition stalls!).

@@ -510,6 +510,12 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 			return buildDAG(nd.arg0, depth+1)
 		}
 		if nd.op.isConst() {
+			for i, op := range plan.ops {
+				if op.kind == nmOpConst && op.imm64 == nd.imm64 {
+					nodeToOp[v] = i
+					return i, true
+				}
+			}
 			idx := len(plan.ops)
 			plan.ops = append(plan.ops, neonMapOp{kind: nmOpConst, nodeID: v, imm64: nd.imm64, arg0: -1, arg1: -1, arg2: -1})
 			nodeToOp[v] = idx
