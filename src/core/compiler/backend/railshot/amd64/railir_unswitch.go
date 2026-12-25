@@ -1066,6 +1066,21 @@ func (f *irFunc) fullUnrollOneSmallConstantLoop() bool {
 		if exitID == railIRNoBlock || rpoIdx[exitID] < 0 {
 			continue
 		}
+		if topTested {
+			// In a top-tested loop, the (trips+1)-th header execution before exiting
+			// is omitted by unrolling; require all live header nodes to be pure.
+			hdrImpure := false
+			for _, nid := range hdr.nodes {
+				nd := &f.nodes[nid]
+				if !nd.dead && nd.op != irNop && !nd.op.isPure() {
+					hdrImpure = true
+					break
+				}
+			}
+			if hdrImpure {
+				continue
+			}
+		}
 
 		// Match constant-trip i32 induction variable against condVal.
 		condVal = resolve(condVal)
