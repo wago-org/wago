@@ -12338,6 +12338,42 @@ func (f *irFunc) foldSignedOverflowChecks() bool {
 		if cnd.dead {
 			continue
 		}
+		// In a branch truthiness test, (x | (y != 0)) != 0 <=> (x | y) != 0
+		// for all i32 x, y. When cID is single-use, unwrap any (y != 0) operand
+		// of irI32Or directly to y, eliminating cmp #0 + cset ne.
+		if cnd.op == irI32Or && useCount[cID] == 1 && cnd.arg0 != railIRNoVal && cnd.arg1 != railIRNoVal {
+			unwrapNeZero := func(v uint16) uint16 {
+				if v == railIRNoVal || int(v) >= n {
+					return v
+				}
+				vn := &f.nodes[v]
+				if !vn.dead && vn.op == irI32Ne && vn.arg0 != railIRNoVal && vn.arg1 != railIRNoVal {
+					if isZeroConst(vn.arg1, false) && !f.nodes[vn.arg0].dead {
+						return vn.arg0
+					}
+					if isZeroConst(vn.arg0, false) && !f.nodes[vn.arg1].dead {
+						return vn.arg1
+					}
+				}
+				return v
+			}
+			if a0 := unwrapNeZero(cnd.arg0); a0 != cnd.arg0 {
+				if useCount[cnd.arg0] > 0 {
+					useCount[cnd.arg0]--
+				}
+				cnd.arg0 = a0
+				useCount[a0]++
+				changed = true
+			}
+			if a1 := unwrapNeZero(cnd.arg1); a1 != cnd.arg1 {
+				if useCount[cnd.arg1] > 0 {
+					useCount[cnd.arg1]--
+				}
+				cnd.arg1 = a1
+				useCount[a1]++
+				changed = true
+			}
+		}
 
 		aluID := uint16(railIRNoVal)
 		dead1, dead2 := uint16(railIRNoVal), uint16(railIRNoVal)
