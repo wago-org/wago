@@ -3409,6 +3409,521 @@ func (f *irFunc) unrollCountedLoops() bool {
 		}
 		unrolledAny = true
 	}
+	if f.unrollTopTestedCountedLoops() {
+		unrolledAny = true
+	}
+	return unrolledAny
+}
+
+func (f *irFunc) unrollTopTestedCountedLoops() bool {
+	if len(f.blocks) < 3 || len(f.rpo) < 3 || len(f.nodes) >= railIRMaxNodes-128 {
+		return false
+	}
+	swapCmp := func(op irOp) irOp {
+		switch op {
+		case irI32Eq, irI32Ne:
+			return op
+		case irI32LtS:
+			return irI32GtS
+		case irI32LeS:
+			return irI32GeS
+		case irI32GtS:
+			return irI32LtS
+		case irI32GeS:
+			return irI32LeS
+		case irI32LtU:
+			return irI32GtU
+		case irI32LeU:
+			return irI32GeU
+		case irI32GtU:
+			return irI32LtU
+		case irI32GeU:
+			return irI32LeU
+		default:
+			return irNop
+		}
+	}
+	rpoSnap := make([]uint16, len(f.rpo))
+	copy(rpoSnap, f.rpo)
+	unrolledAny := false
+	for _, hdrID := range rpoSnap {
+		if f.isSIMDArrayVectorizable(hdrID) || f.isSIMDConstFillLoop(hdrID) || f.isSIMDCopyLoop(hdrID) || f.isSIMDReduceLoop(hdrID) || f.isSIMDReduceDAGLoop(hdrID) || f.isSIMDMapLoop(hdrID) {
+			continue
+		}
+		hdr := &f.blocks[hdrID]
+		if !hdr.isLoopHdr || hdr.term != irTermBranch || len(hdr.preds) != 2 || hdr.termCond == railIRNoVal {
+			continue
+		}
+		if hdr.succ0 == hdrID || hdr.succ1 == hdrID || hdr.succ0 == railIRNoBlock || hdr.succ1 == railIRNoBlock || hdr.succ0 == hdr.succ1 {
+			continue
+		}
+		var bodyID, exitID uint16 = railIRNoBlock, railIRNoBlock
+		var trueEntersBody bool
+		isSinglePredLatch := func(cid uint16) bool {
+			cb := &f.blocks[cid]
+			return cb.term == irTermJump && cb.succ0 == hdrID && len(cb.preds) == 1 && cb.preds[0] == hdrID && len(cb.phis) == 0
+		}
+		if isSinglePredLatch(hdr.succ0) {
+			bodyID, exitID, trueEntersBody = hdr.succ0, hdr.succ1, true
+		} else if isSinglePredLatch(hdr.succ1) {
+			bodyID, exitID, trueEntersBody = hdr.succ1, hdr.succ0, false
+		} else {
+			continue
+		}
+		var preID uint16 = railIRNoBlock
+		if hdr.preds[0] == bodyID && hdr.preds[1] != bodyID && hdr.preds[1] != hdrID {
+			preID = hdr.preds[1]
+		} else if hdr.preds[1] == bodyID && hdr.preds[0] != bodyID && hdr.preds[0] != hdrID {
+			preID = hdr.preds[0]
+		} else {
+			continue
+		}
+
+		type uPhi struct {
+			phiID   uint16
+			initVal uint16
+			nextVal uint16
+		}
+		var phis []uPhi
+		okPhis := true
+		for _, pnid := range hdr.phis {
+			if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
+				continue
+			}
+			p := &f.phis[f.nodes[pnid].arg0]
+			var initV, nextV uint16 = railIRNoVal, railIRNoVal
+			for k := uint16(0); k < p.inCount; k++ {
+				inp := f.phiInputs[p.inStart+uint32(k)]
+				if inp.pred == preID {
+					initV = inp.val
+				} else if inp.pred == bodyID {
+					nextV = inp.val
+				}
+			}
+			if initV == railIRNoVal || nextV == railIRNoVal {
+				okPhis = false
+				break
+			}
+			phis = append(phis, uPhi{phiID: pnid, initVal: initV, nextVal: nextV})
+		}
+		if !okPhis || len(phis) == 0 || len(phis) > 8 {
+			continue
+		}
+
+		okHdr := true
+		for _, nid := range hdr.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			if !nd.op.isPure() {
+				okHdr = false
+				break
+			}
+		}
+		if !okHdr {
+			continue
+		}
+
+		body := &f.blocks[bodyID]
+		liveBody := 0
+		okBody := true
+		for _, nid := range body.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			switch nd.op {
+			case irCall, irCallIndirect, irMemGrow, irMemCopy, irMemFill, irUnreachable, irSpillGap, irReloadGap, irParam, irPhi:
+				okBody = false
+			}
+			if !okBody {
+				break
+			}
+			if !nd.op.isConst() {
+				liveBody++
+				if liveBody > 40 {
+					okBody = false
+					break
+				}
+			}
+		}
+		if !okBody || liveBody == 0 {
+			continue
+		}
+
+		cndID := hdr.termCond
+		for peel := 0; peel < 2; peel++ {
+			cn := &f.nodes[cndID]
+			if cn.dead || cn.block != hdrID {
+				break
+			}
+			if cn.op == irI32Eqz && cn.arg0 != railIRNoVal {
+				cndID = cn.arg0
+				trueEntersBody = !trueEntersBody
+			} else if cn.op == irI32Eq && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+				if f.nodes[cn.arg1].op == irConstI32 && uint32(f.nodes[cn.arg1].imm64) == 0 {
+					cndID = cn.arg0
+					trueEntersBody = !trueEntersBody
+				} else if f.nodes[cn.arg0].op == irConstI32 && uint32(f.nodes[cn.arg0].imm64) == 0 {
+					cndID = cn.arg1
+					trueEntersBody = !trueEntersBody
+				} else {
+					break
+				}
+			} else {
+				break
+			}
+		}
+		condNd := &f.nodes[cndID]
+		if condNd.dead || condNd.block != hdrID {
+			continue
+		}
+
+		var exactTrips int64
+		for _, up := range phis {
+			initNd := &f.nodes[up.initVal]
+			nextNd := &f.nodes[up.nextVal]
+			if initNd.op != irConstI32 || nextNd.dead || nextNd.block != bodyID || f.nodes[up.phiID].typ != mtI32 {
+				continue
+			}
+			var step int64
+			okStep := false
+			if nextNd.op == irI32Add {
+				if nextNd.arg0 == up.phiID && f.nodes[nextNd.arg1].op == irConstI32 {
+					step, okStep = int64(int32(f.nodes[nextNd.arg1].imm64)), true
+				} else if nextNd.arg1 == up.phiID && f.nodes[nextNd.arg0].op == irConstI32 {
+					step, okStep = int64(int32(f.nodes[nextNd.arg0].imm64)), true
+				}
+			} else if nextNd.op == irI32Sub && nextNd.arg0 == up.phiID && f.nodes[nextNd.arg1].op == irConstI32 {
+				step, okStep = -int64(int32(f.nodes[nextNd.arg1].imm64)), true
+			}
+			if !okStep || step == 0 {
+				continue
+			}
+			var c1s int64
+			var c1u uint64
+			var op irOp
+			matched := false
+			if condNd.arg0 == up.phiID && condNd.arg1 != railIRNoVal && f.nodes[condNd.arg1].op == irConstI32 {
+				c1s = int64(int32(f.nodes[condNd.arg1].imm64))
+				c1u = uint64(uint32(f.nodes[condNd.arg1].imm64))
+				op = condNd.op
+				if !trueEntersBody {
+					op = invertIntCmpOp(op)
+				}
+				matched = op != irNop
+			} else if condNd.arg1 == up.phiID && condNd.arg0 != railIRNoVal && f.nodes[condNd.arg0].op == irConstI32 {
+				c1s = int64(int32(f.nodes[condNd.arg0].imm64))
+				c1u = uint64(uint32(f.nodes[condNd.arg0].imm64))
+				op = swapCmp(condNd.op)
+				if op != irNop && !trueEntersBody {
+					op = invertIntCmpOp(op)
+				}
+				matched = op != irNop
+			}
+			if !matched {
+				continue
+			}
+			c0s := int64(int32(initNd.imm64))
+			c0u := uint64(uint32(initNd.imm64))
+			var trips int64
+			switch op {
+			case irI32LtS:
+				if step > 0 && c0s < c1s {
+					t := (c1s - c0s + step - 1) / step
+					if t >= 2 && c0s+t*step <= 0x7FFFFFFF {
+						trips = t
+					}
+				}
+			case irI32LeS:
+				if step > 0 && c0s <= c1s && c1s < 0x7FFFFFFF {
+					t := (c1s + 1 - c0s + step - 1) / step
+					if t >= 2 && c0s+t*step <= 0x7FFFFFFF {
+						trips = t
+					}
+				}
+			case irI32LtU:
+				if step > 0 && c0u < c1u {
+					tu := (c1u - c0u + uint64(step) - 1) / uint64(step)
+					if tu >= 2 && c0u+tu*uint64(step) <= 0xFFFFFFFF {
+						trips = int64(tu)
+					}
+				}
+			case irI32GtS:
+				if step < 0 && c0s > c1s {
+					st := -step
+					t := (c0s - c1s + st - 1) / st
+					if t >= 2 && c0s-t*st >= -0x80000000 {
+						trips = t
+					}
+				}
+			case irI32Ne:
+				if step > 0 && c1s > c0s && (c1s-c0s)%step == 0 {
+					t := (c1s - c0s) / step
+					if t >= 2 {
+						trips = t
+					}
+				} else if step < 0 && c0s > c1s && (c0s-c1s)%(-step) == 0 {
+					t := (c0s - c1s) / (-step)
+					if t >= 2 {
+						trips = t
+					}
+				}
+			}
+			if trips >= 2 {
+				exactTrips = trips
+				break
+			}
+		}
+		if exactTrips < 2 || exactTrips > 12 || int64(liveBody)*exactTrips > 320 ||
+			len(f.nodes)+int(exactTrips)*len(body.nodes)+32 >= railIRMaxNodes {
+			continue
+		}
+
+		hdrNonConst := make(map[uint16]bool, len(hdr.nodes))
+		for _, nid := range hdr.nodes {
+			if !f.nodes[nid].dead && !f.nodes[nid].op.isConst() {
+				hdrNonConst[nid] = true
+			}
+		}
+		hdrEscapes := false
+		if len(hdrNonConst) > 0 {
+			checkUse := func(v uint16) {
+				if hdrNonConst[v] {
+					hdrEscapes = true
+				}
+			}
+			for _, bid := range f.rpo {
+				if bid == hdrID {
+					continue
+				}
+				b := &f.blocks[bid]
+				checkUse(b.termCond)
+				for _, pnid := range b.phis {
+					if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
+						continue
+					}
+					p := &f.phis[f.nodes[pnid].arg0]
+					for k := uint16(0); k < p.inCount; k++ {
+						checkUse(f.phiInputs[p.inStart+uint32(k)].val)
+					}
+				}
+				for _, nid := range b.nodes {
+					nd := &f.nodes[nid]
+					if nd.dead || nd.op.isConst() {
+						continue
+					}
+					if nd.op == irCall || nd.op == irCallIndirect {
+						for k := uint16(0); k < nd.arg1; k++ {
+							checkUse(f.extraArgs[nd.arg0+k])
+						}
+						if nd.op == irCallIndirect {
+							checkUse(nd.arg2)
+						}
+						continue
+					}
+					checkUse(nd.arg0)
+					if nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
+						checkUse(nd.arg1)
+					}
+					if nd.op == irSelect || nd.op == irMemCopy || nd.op == irMemFill || ((nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0) {
+						checkUse(nd.arg2)
+					}
+				}
+				if hdrEscapes {
+					break
+				}
+			}
+		}
+		if hdrEscapes {
+			continue
+		}
+
+		for _, nid := range hdr.nodes {
+			if !f.nodes[nid].dead && !f.nodes[nid].op.isConst() {
+				f.nodes[nid].dead = true
+			}
+		}
+
+		origBodyNodes := make([]uint16, len(body.nodes))
+		copy(origBodyNodes, body.nodes)
+		origSnap := make([]irNode, len(origBodyNodes))
+		for i, nid := range origBodyNodes {
+			origSnap[i] = f.nodes[nid]
+			if !f.nodes[nid].dead && f.nodes[nid].op.isConst() {
+				f.nodes[nid].block = hdrID
+				hdr.nodes = append(hdr.nodes, nid)
+			} else if !f.nodes[nid].dead {
+				f.nodes[nid].dead = true
+			}
+		}
+
+		rewriteNodeArgs := func(nd *irNode, mv func(uint16) uint16) {
+			switch nd.op {
+			case irSelect, irMemCopy, irMemFill:
+				nd.arg0 = mv(nd.arg0)
+				nd.arg1 = mv(nd.arg1)
+				nd.arg2 = mv(nd.arg2)
+			case irGlobalGet, irMemSize, irHostConstBase:
+			case irLoad:
+				nd.arg0 = mv(nd.arg0)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					nd.arg2 = mv(nd.arg2)
+				}
+			case irStore:
+				nd.arg0 = mv(nd.arg0)
+				nd.arg1 = mv(nd.arg1)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					nd.arg2 = mv(nd.arg2)
+				}
+			default:
+				nd.arg0 = mv(nd.arg0)
+				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irI32Eqz && nd.op != irI64Eqz {
+					nd.arg1 = mv(nd.arg1)
+				}
+			}
+		}
+
+		var curMap map[uint16]uint16
+		for iter := int64(0); iter < exactTrips; iter++ {
+			nextMap := make(map[uint16]uint16, len(phis)+len(origBodyNodes))
+			for _, up := range phis {
+				if iter == 0 {
+					nextMap[up.phiID] = up.initVal
+				} else {
+					v := up.nextVal
+					if nv, ok := curMap[v]; ok {
+						v = nv
+					}
+					nextMap[up.phiID] = v
+				}
+			}
+			mapNext := func(v uint16) uint16 {
+				if nv, ok := nextMap[v]; ok {
+					return nv
+				}
+				return v
+			}
+			for i, nid := range origBodyNodes {
+				orig := origSnap[i]
+				if orig.dead {
+					continue
+				}
+				if orig.op.isConst() {
+					nextMap[nid] = nid
+					continue
+				}
+				c := orig
+				c.block = hdrID
+				c.physReg = regNone
+				c.homeSlot = railIRNoSlot
+				rewriteNodeArgs(&c, mapNext)
+				newID := uint16(len(f.nodes))
+				f.nodes = append(f.nodes, c)
+				hdr.nodes = append(hdr.nodes, newID)
+				nextMap[nid] = newID
+			}
+			curMap = nextMap
+		}
+
+		finalPhiMap := make(map[uint16]uint16, len(phis))
+		for _, up := range phis {
+			v := up.nextVal
+			if nv, ok := curMap[v]; ok {
+				v = nv
+			}
+			finalPhiMap[up.phiID] = v
+			f.nodes[up.phiID].dead = true
+		}
+
+		hdr.phis = hdr.phis[:0]
+		hdr.isLoopHdr = false
+		hdr.term = irTermJump
+		hdr.succ0 = exitID
+		hdr.succ1 = railIRNoBlock
+		hdr.termCond = railIRNoVal
+		newPreds := hdr.preds[:0]
+		for _, p := range hdr.preds {
+			if p != bodyID {
+				newPreds = append(newPreds, p)
+			}
+		}
+		hdr.preds = newPreds
+
+		body.nodes = body.nodes[:0]
+		body.term = irTermTrap
+		body.succ0 = railIRNoBlock
+		body.succ1 = railIRNoBlock
+		body.termCond = railIRNoVal
+		body.preds = body.preds[:0]
+
+		subOut := func(v uint16) uint16 {
+			if nv, ok := finalPhiMap[v]; ok {
+				return nv
+			}
+			return v
+		}
+		for _, bid := range f.rpo {
+			if bid == hdrID || bid == bodyID {
+				continue
+			}
+			b := &f.blocks[bid]
+			if b.termCond != railIRNoVal {
+				b.termCond = subOut(b.termCond)
+			}
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op.isConst() {
+					continue
+				}
+				switch nd.op {
+				case irCall, irCallIndirect:
+					for k := uint16(0); k < nd.arg1; k++ {
+						f.extraArgs[nd.arg0+k] = subOut(f.extraArgs[nd.arg0+k])
+					}
+					if nd.op == irCallIndirect {
+						nd.arg2 = subOut(nd.arg2)
+					}
+				case irSelect, irMemCopy, irMemFill:
+					nd.arg0 = subOut(nd.arg0)
+					nd.arg1 = subOut(nd.arg1)
+					nd.arg2 = subOut(nd.arg2)
+				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop, irPhi:
+				case irLoad:
+					nd.arg0 = subOut(nd.arg0)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						nd.arg2 = subOut(nd.arg2)
+					}
+				case irStore:
+					nd.arg0 = subOut(nd.arg0)
+					nd.arg1 = subOut(nd.arg1)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						nd.arg2 = subOut(nd.arg2)
+					}
+				default:
+					nd.arg0 = subOut(nd.arg0)
+					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
+						nd.arg1 = subOut(nd.arg1)
+					}
+				}
+			}
+			for _, pnid := range b.phis {
+				if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
+					continue
+				}
+				p := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < p.inCount; k++ {
+					inp := &f.phiInputs[p.inStart+uint32(k)]
+					inp.val = subOut(inp.val)
+				}
+			}
+		}
+		unrolledAny = true
+	}
+	if unrolledAny {
+		f.computeRPO()
+	}
 	return unrolledAny
 }
 
