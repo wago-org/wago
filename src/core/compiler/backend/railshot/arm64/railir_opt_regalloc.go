@@ -2906,6 +2906,33 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 						return false
 					}
 					st := &f.nodes[stID]
+					// Skip if-converting conditional stores to indirect/scattered addresses
+					// (e.g. DP/graph updates `if (cand < dp[next[i]]) dp[next[i]] = cand`)
+					// where the address depends on an in-loop load: those loops cannot be
+					// vectorized and unconditional stores trigger store-to-load forwarding
+					// stalls whenever indices repeat.
+					if head.loopDepth > 0 {
+						var addrUsesLoad func(v uint16, depth int) bool
+						addrUsesLoad = func(v uint16, depth int) bool {
+							if depth <= 0 || v == railIRNoVal || int(v) >= len(f.nodes) {
+								return false
+							}
+							an := &f.nodes[v]
+							if an.dead || an.op.isConst() || f.blocks[an.block].loopDepth < head.loopDepth {
+								return false
+							}
+							if an.op == irLoad {
+								return true
+							}
+							if an.op == irPhi {
+								return false
+							}
+							return addrUsesLoad(an.arg0, depth-1) || addrUsesLoad(an.arg1, depth-1)
+						}
+						if addrUsesLoad(st.arg0, 5) {
+							return railIRNoVal, railIRNoVal, false
+						}
+					}
 					wantTyp := f.nodes[st.arg1].typ
 					seenLoad := false
 					for hi := len(head.nodes) - 1; hi >= 0; hi-- {
