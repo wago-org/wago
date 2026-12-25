@@ -2521,41 +2521,59 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		in1 := f.phiInputs[p.inStart+1]
 		var initVal, nextVal, backPred uint16
 		var step int64
-		var getPosStep func(v uint16) int64
-		getPosStep = func(v uint16) int64 {
-			if v == railIRNoVal || int(v) >= nNodes {
+		var getPosStep func(v uint16, depth int) int64
+		getPosStep = func(v uint16, depth int) int64 {
+			if depth > 4 || v == railIRNoVal || int(v) >= nNodes {
 				return 0
 			}
 			sn := &f.nodes[v]
 			if sn.op == irSelect {
 				if sn.arg0 == phiID {
-					return getPosStep(sn.arg1)
+					return getPosStep(sn.arg1, depth+1)
 				}
 				if sn.arg1 == phiID {
-					return getPosStep(sn.arg0)
+					return getPosStep(sn.arg0, depth+1)
+				}
+				if s0 := getPosStep(sn.arg0, depth+1); s0 > 0 {
+					if s1 := getPosStep(sn.arg1, depth+1); s1 > 0 {
+						if s0 > s1 {
+							return s0
+						}
+						return s1
+					}
 				}
 				return 0
 			}
 			if sn.op != irI32Add {
 				return 0
 			}
-			if sn.arg0 == phiID && sn.arg1 != railIRNoVal && f.nodes[sn.arg1].op == irConstI32 {
+			if sn.arg1 != railIRNoVal && f.nodes[sn.arg1].op == irConstI32 {
 				c := int32(f.nodes[sn.arg1].imm64)
 				if c >= 1 && c <= 1024 {
-					return int64(c)
+					if sn.arg0 == phiID {
+						return int64(c)
+					}
+					if prev := getPosStep(sn.arg0, depth+1); prev > 0 && prev+int64(c) <= 1024 {
+						return prev + int64(c)
+					}
 				}
 			}
-			if sn.arg1 == phiID && sn.arg0 != railIRNoVal && f.nodes[sn.arg0].op == irConstI32 {
+			if sn.arg0 != railIRNoVal && f.nodes[sn.arg0].op == irConstI32 {
 				c := int32(f.nodes[sn.arg0].imm64)
 				if c >= 1 && c <= 1024 {
-					return int64(c)
+					if sn.arg1 == phiID {
+						return int64(c)
+					}
+					if prev := getPosStep(sn.arg1, depth+1); prev > 0 && prev+int64(c) <= 1024 {
+						return prev + int64(c)
+					}
 				}
 			}
 			return 0
 		}
-		if st := getPosStep(in1.val); st > 0 {
+		if st := getPosStep(in1.val, 0); st > 0 {
 			initVal, nextVal, backPred, step = in0.val, in1.val, in1.pred, st
-		} else if st := getPosStep(in0.val); st > 0 {
+		} else if st := getPosStep(in0.val, 0); st > 0 {
 			initVal, nextVal, backPred, step = in1.val, in0.val, in0.pred, st
 		} else {
 			isNonNegShrink := func(v uint16) bool {
@@ -2587,23 +2605,36 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		}
 		initUB := ub[initVal]
 
-		var extractGuard func(cn *irNode, targetVal uint16, contOnTrue bool, depth int) (limNode uint16, inclusive bool, isNe bool, ok bool)
-		extractGuard = func(cn *irNode, targetVal uint16, contOnTrue bool, depth int) (limNode uint16, inclusive bool, isNe bool, ok bool) {
+		var extractGuard func(cn *irNode, targetVal uint16, contOnTrue bool, depth int) (limNode uint16, inclusive bool, isNe bool, isSigned bool, ok bool)
+		extractGuard = func(cn *irNode, targetVal uint16, contOnTrue bool, depth int) (limNode uint16, inclusive bool, isNe bool, isSigned bool, ok bool) {
 			if depth > 4 {
-				return railIRNoVal, false, false, false
+				return railIRNoVal, false, false, false, false
 			}
 			if contOnTrue && cn.op == irI32And {
 				if cn.arg0 != railIRNoVal && int(cn.arg0) < nNodes {
-					if l, i, ne, ok := extractGuard(&f.nodes[cn.arg0], targetVal, true, depth+1); ok {
-						return l, i, ne, true
+					if l, i, ne, sg, ok := extractGuard(&f.nodes[cn.arg0], targetVal, true, depth+1); ok {
+						return l, i, ne, sg, true
 					}
 				}
 				if cn.arg1 != railIRNoVal && int(cn.arg1) < nNodes {
-					if l, i, ne, ok := extractGuard(&f.nodes[cn.arg1], targetVal, true, depth+1); ok {
-						return l, i, ne, true
+					if l, i, ne, sg, ok := extractGuard(&f.nodes[cn.arg1], targetVal, true, depth+1); ok {
+						return l, i, ne, sg, true
 					}
 				}
-				return railIRNoVal, false, false, false
+				return railIRNoVal, false, false, false, false
+			}
+			if !contOnTrue && cn.op == irI32Or {
+				if cn.arg0 != railIRNoVal && int(cn.arg0) < nNodes {
+					if l, i, ne, sg, ok := extractGuard(&f.nodes[cn.arg0], targetVal, false, depth+1); ok {
+						return l, i, ne, sg, true
+					}
+				}
+				if cn.arg1 != railIRNoVal && int(cn.arg1) < nNodes {
+					if l, i, ne, sg, ok := extractGuard(&f.nodes[cn.arg1], targetVal, false, depth+1); ok {
+						return l, i, ne, sg, true
+					}
+				}
+				return railIRNoVal, false, false, false, false
 			}
 			if cn.op == irI32Eqz && cn.arg0 != railIRNoVal && int(cn.arg0) < nNodes {
 				return extractGuard(&f.nodes[cn.arg0], targetVal, !contOnTrue, depth+1)
@@ -2619,20 +2650,24 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 				rhs = cn.arg0
 				op = swapIntCmpOp(op)
 			} else {
-				return railIRNoVal, false, false, false
+				return railIRNoVal, false, false, false, false
 			}
 			if rhs == railIRNoVal || int(rhs) >= nNodes {
-				return railIRNoVal, false, false, false
+				return railIRNoVal, false, false, false, false
 			}
 			switch op {
-			case irI32LtS, irI32LtU:
-				return rhs, false, false, true
-			case irI32LeS, irI32LeU:
-				return rhs, true, false, true
+			case irI32LtS:
+				return rhs, false, false, true, true
+			case irI32LtU:
+				return rhs, false, false, false, true
+			case irI32LeS:
+				return rhs, true, false, true, true
+			case irI32LeU:
+				return rhs, true, false, false, true
 			case irI32Ne:
-				return rhs, false, true, true
+				return rhs, false, true, false, true
 			}
-			return railIRNoVal, false, false, false
+			return railIRNoVal, false, false, false, false
 		}
 
 		if backPred != railIRNoBlock && initUB+step <= 0x7fffffff {
@@ -2642,7 +2677,7 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 				bp := &f.blocks[cur]
 				if bp.term == irTermBranch && bp.termCond != railIRNoVal && (bp.succ0 == targetSucc || bp.succ1 == targetSucc) {
 					cn := &f.nodes[bp.termCond]
-					if lim, incl, isNe, ok := extractGuard(cn, nextVal, bp.succ0 == targetSucc, 0); ok {
+					if lim, incl, isNe, isSigned, ok := extractGuard(cn, nextVal, bp.succ0 == targetSucc, 0); ok {
 						if isNe {
 							if f.nodes[initVal].op == irConstI32 && f.nodes[lim].op == irConstI32 {
 								initC := int64(int32(f.nodes[initVal].imm64))
@@ -2663,7 +2698,7 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 								}
 								return res, true
 							}
-						} else if step == 1 && !incl && (cn.op == irI32LtS || cn.op == irI32GeS || cn.op == irI32GtS || cn.op == irI32LeS) {
+						} else if step == 1 && !incl && isSigned {
 							return 0x7fffffff, true
 						}
 					}
@@ -2748,7 +2783,7 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 			contTrue := r0 && !r1 && c1
 			contFalse := r1 && !r0 && c0
 			if contTrue || contFalse {
-				if lim, incl, isNe, ok := extractGuard(cn, phiID, contTrue, 0); ok {
+				if lim, incl, isNe, isSigned, ok := extractGuard(cn, phiID, contTrue, 0); ok {
 					if isNe {
 						if f.nodes[initVal].op == irConstI32 && f.nodes[lim].op == irConstI32 {
 							initC := int64(int32(f.nodes[initVal].imm64))
@@ -2769,13 +2804,22 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 							}
 							return hdrMax, true
 						}
-					} else if step == 1 && !incl && (cn.op == irI32LtS || cn.op == irI32GeS || cn.op == irI32GtS || cn.op == irI32LeS) {
+					} else if step == 1 && !incl && isSigned {
 						return 0x7fffffff, true
 					}
 				}
 			}
 		}
 		return -1, false
+	}
+
+	for i := 0; i < nNodes; i++ {
+		nd := &f.nodes[i]
+		if !nd.dead && nd.op == irConstI32 {
+			if c := int32(nd.imm64); c >= 0 {
+				ub[i] = int64(c)
+			}
+		}
 	}
 
 	for pass := 0; pass < 6; pass++ {
@@ -2860,6 +2904,36 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && ub[nd.arg0] >= 0 && ub[nd.arg1] >= 0 {
 						if sum := ub[nd.arg0] + ub[nd.arg1]; sum <= 0x7fffffff {
 							cand = sum
+						}
+					}
+				case irI32Sub:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && ub[nd.arg0] >= 0 {
+						a := nd.arg0
+						sub := &f.nodes[nd.arg1]
+						if sub.op == irI32Mul && sub.arg0 != railIRNoVal && sub.arg1 != railIRNoVal {
+							qID, cID := sub.arg0, sub.arg1
+							if f.nodes[qID].op == irConstI32 {
+								qID, cID = cID, qID
+							}
+							if f.nodes[cID].op == irConstI32 {
+								c := int32(f.nodes[cID].imm64)
+								qn := &f.nodes[qID]
+								if c > 0 && (qn.op == irI32DivS || qn.op == irI32DivU) &&
+									qn.arg0 == a && qn.arg1 != railIRNoVal &&
+									f.nodes[qn.arg1].op == irConstI32 && int32(f.nodes[qn.arg1].imm64) == c {
+									cand = min(ub[a], int64(c)-1)
+								}
+							}
+						} else if sub.op == irI32Shl && sub.arg0 != railIRNoVal && sub.arg1 != railIRNoVal && f.nodes[sub.arg1].op == irConstI32 {
+							k := uint32(f.nodes[sub.arg1].imm64) & 31
+							qn := &f.nodes[sub.arg0]
+							if k >= 1 && k <= 30 && qn.arg0 == a && qn.arg1 != railIRNoVal && f.nodes[qn.arg1].op == irConstI32 {
+								if (qn.op == irI32ShrU || qn.op == irI32ShrS) && (uint32(f.nodes[qn.arg1].imm64)&31) == k {
+									cand = min(ub[a], (int64(1)<<k)-1)
+								} else if (qn.op == irI32DivS || qn.op == irI32DivU) && int32(f.nodes[qn.arg1].imm64) == (int32(1)<<k) {
+									cand = min(ub[a], (int64(1)<<k)-1)
+								}
+							}
 						}
 					}
 				case irI32Mul:
@@ -3384,6 +3458,49 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 						}
 						nd.op = irI32RemU
 						changed = true
+					}
+				}
+			case irI32Sub:
+				if nd.arg1 != railIRNoVal && len(f.nodes) < railIRMaxNodes-8 {
+					sub := &f.nodes[nd.arg1]
+					if sub.op == irI32Shl && sub.arg0 != railIRNoVal && sub.arg1 != railIRNoVal && f.nodes[sub.arg1].op == irConstI32 {
+						k := uint32(f.nodes[sub.arg1].imm64) & 31
+						qn := &f.nodes[sub.arg0]
+						if k >= 1 && k <= 30 && qn.op == irI32ShrU && qn.arg0 == nd.arg0 && qn.arg1 != railIRNoVal &&
+							f.nodes[qn.arg1].op == irConstI32 && (uint32(f.nodes[qn.arg1].imm64)&31) == k {
+							mask := uint64((uint32(1) << k) - 1)
+							cID := uint16(len(f.nodes))
+							f.nodes = append(f.nodes, irNode{
+								op: irConstI32, typ: mtI32, imm64: mask, block: bid,
+								physReg: regNone, homeSlot: railIRNoSlot, remat: true,
+							})
+							nd = &f.nodes[nid]
+							nd.op = irI32And
+							nd.arg1 = cID
+							if newNodes == nil {
+								newNodes = make([]uint16, 0, len(b.nodes)+4)
+								newNodes = append(newNodes, b.nodes[:i]...)
+							}
+							newNodes = append(newNodes, cID, nid)
+							changed = true
+							continue
+						}
+					} else if sub.op == irI32Mul && sub.arg0 != railIRNoVal && sub.arg1 != railIRNoVal {
+						qID, cID := sub.arg0, sub.arg1
+						if f.nodes[qID].op == irConstI32 {
+							qID, cID = cID, qID
+						}
+						if f.nodes[cID].op == irConstI32 {
+							c := int32(f.nodes[cID].imm64)
+							qn := &f.nodes[qID]
+							if c >= 2 && (qn.op == irI32DivU || qn.op == irI32DivS) &&
+								qn.arg0 == nd.arg0 && qn.arg1 != railIRNoVal &&
+								f.nodes[qn.arg1].op == irConstI32 && int32(f.nodes[qn.arg1].imm64) == c {
+								nd.op = irI32RemU
+								nd.arg1 = cID
+								changed = true
+							}
+						}
 					}
 				}
 			case irI32ShrS:

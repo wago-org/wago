@@ -9454,6 +9454,9 @@ func tryCompileRailIR(
 		if mt, ok := m.MemoryType(0); ok && guardMode && mt.MaxByteLimitBelow4GiB() {
 			memBelow4GiB = true
 		}
+		if ifConverted && ir.peepholeKnownNonNeg() {
+			ir.runDCE()
+		}
 		ir.lowerLoopConstDivRem()
 		ir.foldKnownBoundOffsets()
 		ir.runDCE()
@@ -9488,7 +9491,7 @@ func tryCompileRailIR(
 			ir.runDCE()
 			ir.runLocalCSE()
 		}
-		if ifConverted && ir.peepholeKnownNonNeg() {
+		if promotedDiamond && ir.peepholeKnownNonNeg() {
 			ir.runDCE()
 		}
 		if ir.distributeLoopAddrShifts() {
