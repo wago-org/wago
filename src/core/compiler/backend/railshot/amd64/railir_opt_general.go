@@ -1146,11 +1146,16 @@ func (f *irFunc) forwardDominatedLoads() {
 							stSub := pn.sub &^ irMemFlagMask
 							stSz := uint32(irMemSizeBytes(stSub))
 							if sameAddr(pn.arg0, pn.imm32, loadAddr, loadOff) {
-								if pn.arg1 != railIRNoVal && int(pn.arg1) < len(f.nodes) && f.nodes[pn.arg1].typ == loadTyp &&
-									stSub == loadSub && (stSub == irMemI32 || stSub == irMemI64 || stSub == irMemF32 || stSub == irMemF64) {
-									matchID = pn.arg1
-									matchSub = stSub
-									matchIsStore = true
+								if pn.arg1 != railIRNoVal && int(pn.arg1) < len(f.nodes) && f.nodes[pn.arg1].typ == loadTyp {
+									if stSub == loadSub && (stSub == irMemI32 || stSub == irMemI64 || stSub == irMemF32 || stSub == irMemF64) {
+										matchID = pn.arg1
+										matchSub = stSub
+										matchIsStore = true
+									} else if loadTyp == mtI32 && ((stSub == irMemI8U && loadSub == irMemI8U) || (stSub == irMemI16U && loadSub == irMemI16U)) {
+										matchID = pn.arg1
+										matchSub = irMemI32
+										matchIsStore = false
+									}
 								}
 								stopped = true
 								break
