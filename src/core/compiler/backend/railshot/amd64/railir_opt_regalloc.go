@@ -5365,7 +5365,19 @@ func (f *irFunc) markPreRegAllocFusions() {
 			c := b.termCond
 			cn := &f.nodes[c]
 			if useCount[c] == 1 && cn.block == bid && defEpoch[c] == epoch {
-				if (cn.op.isCompare() && (!cn.op.isFloatCompare() || cn.op.isOrderedFloatCompare()) && !hasNonAndFusedInput(cn)) ||
+				isShortCmp := func(v uint16) bool {
+					if v == railIRNoVal || int(v) >= n || useCount[v] != 1 || f.fused[v] {
+						return false
+					}
+					vn := &f.nodes[v]
+					return !vn.dead && vn.block == bid && defEpoch[v] == epoch &&
+						vn.op.isCompare() && !vn.op.isFloatCompare() && !hasFusedInput(vn)
+				}
+				if (cn.op == irI32And || cn.op == irI32Or) && isShortCmp(cn.arg0) && isShortCmp(cn.arg1) {
+					f.fused[c] = true
+					f.fused[cn.arg0] = true
+					f.fused[cn.arg1] = true
+				} else if (cn.op.isCompare() && (!cn.op.isFloatCompare() || cn.op.isOrderedFloatCompare()) && !hasNonAndFusedInput(cn)) ||
 					(cn.op == irI32And && !hasFusedInput(cn) && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal) {
 					f.fused[c] = true
 				}

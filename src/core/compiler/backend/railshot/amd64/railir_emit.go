@@ -4572,11 +4572,32 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		}
 
 	case irTermBranch:
+		tMoves := e.hasEdgeMoves(bid, b.succ0)
+		fMoves := e.hasEdgeMoves(bid, b.succ1)
 		var trueCC Cond
 		if b.termOvf {
 			trueCC = condO
 		} else if e.fused[b.termCond] {
-			trueCC = e.emitIntCompareToFlags(b.termCond)
+			cn := &e.ir.nodes[b.termCond]
+			if (cn.op == irI32And || cn.op == irI32Or) && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal && e.fused[cn.arg0] && e.fused[cn.arg1] {
+				cc0 := e.emitIntCompareToFlags(cn.arg0)
+				if cn.op == irI32And {
+					fStub := -1
+					if fMoves {
+						fStub = e.addColdStub(bid, b.succ1)
+					}
+					emitJccTo(invertCond(cc0), b.succ1, fStub)
+				} else {
+					tStub := -1
+					if tMoves {
+						tStub = e.addColdStub(bid, b.succ0)
+					}
+					emitJccTo(cc0, b.succ0, tStub)
+				}
+				trueCC = e.emitIntCompareToFlags(cn.arg1)
+			} else {
+				trueCC = e.emitIntCompareToFlags(b.termCond)
+			}
 		} else if e.cmpFlagVal == b.termCond {
 			trueCC = e.cmpFlagCC
 		} else {
@@ -4586,8 +4607,6 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 			}
 			trueCC = condNE
 		}
-		tMoves := e.hasEdgeMoves(bid, b.succ0)
-		fMoves := e.hasEdgeMoves(bid, b.succ1)
 		if b.succ1 == nextBid {
 			if tMoves && e.ir.blocks[b.succ0].isLoopHdr {
 				skip := a.JccPlaceholder(invertCond(trueCC))
