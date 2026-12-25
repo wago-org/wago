@@ -71,7 +71,6 @@ const (
 	irI32Sub
 	irI32Mul
 	irI32Umulh
-	irI32Smulh
 	irI32DivS
 	irI32DivU
 	irI32RemS

@@ -63,7 +63,6 @@ const (
 	irI32Sub
 	irI32Mul
 	irI32Umulh // (uint64(uint32(arg0)) * uint64(uint32(arg1))) >> (32 + sub)
-	irI32Smulh // signed magic quotient: sub = (neg?0x40:0) | (addN?0x20:0) | shift
 	irI32DivS
 	irI32DivU
 	irI32RemS
