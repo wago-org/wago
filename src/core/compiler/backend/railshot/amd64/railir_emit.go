@@ -6099,6 +6099,10 @@ func tryCompileRailIR(
 			idomValid = false
 			promotedDiamond = true
 		}
+		if ir.fullUnrollSmallConstantLoops() {
+			idomValid = false
+			promotedDiamond = true
+		}
 		if ir.promotePartialRedundantLoads(false) {
 			ir.runDCE()
 		}
