@@ -647,12 +647,43 @@ func (f *irFunc) irKnownLZ32(v uint16) int {
 		if int(nd.arg1) < len(f.nodes) && f.nodes[nd.arg1].op == irConstI32 {
 			return int(f.nodes[nd.arg1].imm64 & 31)
 		}
+	case irI32Umulh:
+		if nd.sub > 0 && nd.sub < 32 {
+			return int(nd.sub)
+		}
+	case irI32DivU:
+		if nd.arg1 != railIRNoVal && int(nd.arg1) < len(f.nodes) && f.nodes[nd.arg1].op == irConstI32 {
+			if d := uint32(f.nodes[nd.arg1].imm64); d >= 2 {
+				return bits.LeadingZeros32(0xFFFF_FFFF / d)
+			}
+		}
+	case irI32RemU:
+		if nd.arg1 != railIRNoVal && int(nd.arg1) < len(f.nodes) && f.nodes[nd.arg1].op == irConstI32 {
+			if d := uint32(f.nodes[nd.arg1].imm64); d >= 1 {
+				return bits.LeadingZeros32(d - 1)
+			}
+		}
+	case irI32Clz, irI32Ctz, irI32Popcnt:
+		return 26 // range [0, 32]
+	case irI32WrapI64:
+		if nd.arg0 != railIRNoVal && int(nd.arg0) < len(f.nodes) {
+			sn := &f.nodes[nd.arg0]
+			if sn.op == irI64ShrU && sn.arg1 != railIRNoVal && int(sn.arg1) < len(f.nodes) && f.nodes[sn.arg1].op == irConstI64 {
+				if sh := int(f.nodes[sn.arg1].imm64 & 63); sh >= 33 {
+					return sh - 32
+				}
+			}
+		}
 	case irLoad:
 		switch nd.sub &^ irMemFlagMask {
 		case irMemI8U:
 			return 24
 		case irMemI16U:
 			return 16
+		}
+	default:
+		if nd.op.isCompare() {
+			return 31
 		}
 	}
 	return 0
