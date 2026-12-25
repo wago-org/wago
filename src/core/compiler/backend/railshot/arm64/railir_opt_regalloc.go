@@ -42,7 +42,7 @@ func (f *irFunc) computeRPO() {
 	hasTrap := false
 	hasLoop := false
 	for i := 0; i < n; i++ {
-		if f.blocks[i].term == irTermTrap {
+		if f.blocks[i].term == irTermTrap || (f.blocks[i].term == irTermJump && f.blocks[i].succ0 == uint16(i)) {
 			hasTrap = true
 		}
 		if f.blocks[i].loopDepth > 0 {
@@ -55,7 +55,7 @@ func (f *irFunc) computeRPO() {
 	if hasTrap {
 		alwaysTrap = irArenaMake[bool](f.tmpArena, n)
 		for i := 0; i < n; i++ {
-			if f.blocks[i].term == irTermTrap {
+			if f.blocks[i].term == irTermTrap || (f.blocks[i].term == irTermJump && f.blocks[i].succ0 == uint16(i)) {
 				alwaysTrap[i] = true
 			}
 		}
@@ -2721,6 +2721,7 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 			specLoadID := uint16(railIRNoVal)
 			specSafeAddr := uint16(railIRNoVal)
 			specLoadInTrue := true
+			var dualLoad0, dualLoad1 uint16 = railIRNoVal, railIRNoVal
 			var condStoreID, condStoreOldLoad uint16 = railIRNoVal, railIRNoVal
 
 			hasPredM := func(m *irBlock, p uint16) bool {
@@ -2752,6 +2753,60 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 								specLoadID, specSafeAddr, specLoadInTrue = ld0, sa0, true
 							} else if ld1 != railIRNoVal {
 								specLoadID, specSafeAddr, specLoadInTrue = ld1, sa1, false
+							}
+						}
+					}
+					// Case 1b: 2-arm dual-load diamond (`if c { *p0 } else { *p1 }` -> `*select(p0, p1, c)`).
+					// 100% sound with zero speculation: the exact selected address is loaded on both paths.
+					if mergeID == railIRNoBlock && len(f.nodes)+4 < railIRMaxNodes &&
+						(!m.isLoopHdr || (len(m.preds) > 2 && head.loopDepth >= m.loopDepth)) &&
+						len(m.preds) >= 2 && hasPredM(m, s0) && hasPredM(m, s1) && (len(m.preds) == 2 || !hasPredM(m, headID)) {
+						matchDualLoadArm := func(armID uint16) (uint16, int, bool) {
+							if deadBlk[armID] {
+								return railIRNoVal, 0, false
+							}
+							arm := &f.blocks[armID]
+							if arm.isLoopHdr || len(arm.preds) != 1 || arm.preds[0] != headID || hasLivePhi(arm) ||
+								arm.term != irTermJump || arm.succ0 != mID {
+								return railIRNoVal, 0, false
+							}
+							ldID := uint16(railIRNoVal)
+							cost := 0
+							for _, nid := range arm.nodes {
+								nd := &f.nodes[nid]
+								if nd.dead {
+									continue
+								}
+								if nd.op == irLoad {
+									if ldID != railIRNoVal || (nd.sub&irMemFlagMask) != 0 ||
+										nd.arg0 == railIRNoVal || int(nd.arg0) >= len(f.nodes) || f.nodes[nd.arg0].typ != mtI32 {
+										return railIRNoVal, 0, false
+									}
+									ldID = nid
+									continue
+								}
+								if !isPureSpeculable(nd) {
+									return railIRNoVal, 0, false
+								}
+								if ldID != railIRNoVal && (nd.arg0 == ldID || nd.arg1 == ldID || nd.arg2 == ldID) {
+									return railIRNoVal, 0, false
+								}
+								if !nd.op.isConst() {
+									cost++
+									if cost > 4 {
+										return railIRNoVal, 0, false
+									}
+								}
+							}
+							return ldID, cost, ldID != railIRNoVal
+						}
+						if ld0, c0, ok0 := matchDualLoadArm(s0); ok0 {
+							if ld1, c1, ok1 := matchDualLoadArm(s1); ok1 && c0+c1 <= 6 {
+								n0, n1 := &f.nodes[ld0], &f.nodes[ld1]
+								if n0.sub == n1.sub && n0.imm32 == n1.imm32 && n0.typ == n1.typ {
+									thenID, elseID, mergeID, twoArm = s0, s1, mID, true
+									dualLoad0, dualLoad1 = ld0, ld1
+								}
 							}
 						}
 					}
@@ -3014,6 +3069,9 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 					if f.nodes[nid].dead {
 						continue
 					}
+					if nid == dualLoad0 || nid == dualLoad1 {
+						continue
+					}
 					if nid == specLoadID {
 						origAddr := f.nodes[nid].arg0
 						arg0, arg1 := origAddr, specSafeAddr
@@ -3036,6 +3094,31 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 			moveArmNodes(thenID)
 			if twoArm {
 				moveArmNodes(elseID)
+			}
+			if dualLoad0 != railIRNoVal && dualLoad1 != railIRNoVal {
+				selAddr := uint16(len(f.nodes))
+				f.nodes = append(f.nodes, irNode{
+					op: irSelect, typ: mtI32,
+					arg0: f.nodes[dualLoad0].arg0, arg1: f.nodes[dualLoad1].arg0, arg2: condID,
+					block: headID, physReg: regNone, homeSlot: railIRNoSlot,
+				})
+				head.nodes = append(head.nodes, selAddr)
+				f.nodes[dualLoad0].arg0 = selAddr
+				f.nodes[dualLoad0].block = headID
+				head.nodes = append(head.nodes, dualLoad0)
+				f.nodes[dualLoad1].dead = true
+				for _, pnid := range mBlk.phis {
+					if f.nodes[pnid].dead {
+						continue
+					}
+					p := &f.phis[f.nodes[pnid].arg0]
+					for k := uint16(0); k < p.inCount; k++ {
+						inp := &f.phiInputs[p.inStart+uint32(k)]
+						if inp.val == dualLoad1 {
+							inp.val = dualLoad0
+						}
+					}
+				}
 			}
 			if condStoreID != railIRNoVal {
 				st := &f.nodes[condStoreID]
@@ -3125,6 +3208,9 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 					}
 				}
 				mBlk.preds = append(newPreds, headID)
+				if mBlk.isLoopHdr && (mBlk.loopEndBlk == thenID || mBlk.loopEndBlk == elseID) {
+					mBlk.loopEndBlk = headID
+				}
 				head.term = irTermJump
 				head.termCond = railIRNoVal
 				head.succ0 = mergeID
