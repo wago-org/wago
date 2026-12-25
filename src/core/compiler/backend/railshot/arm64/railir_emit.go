@@ -9707,6 +9707,8 @@ func tryCompileRailIR(
 	idomValid := ir.foldDominatedBranches()
 	if ir.threadConstBranchEdges(false) {
 		idomValid = false
+		ir.mergeSinglePredBlocks()
+		ir.forwardDominatedLoads()
 	}
 	switched := ir.foldSwitchChainsToBrTable()
 	if switched {
@@ -9808,6 +9810,11 @@ func tryCompileRailIR(
 	if ir.threadConstBranchEdges(true) {
 		idomValid = false
 		ir.threadConstBranchEdges(true)
+		ir.mergeSinglePredBlocks()
+		ir.forwardDominatedLoads()
+		if ir.ifConvertDiamonds(allowCondStore) {
+			ir.mergeSinglePredBlocks()
+		}
 		ir.runDCE()
 	}
 	if ir.sinkBitmaskSelectChains() {

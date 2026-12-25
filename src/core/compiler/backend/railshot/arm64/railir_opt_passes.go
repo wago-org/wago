@@ -87,9 +87,20 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 			m.succ0 == railIRNoBlock || m.succ1 == railIRNoBlock || m.succ0 == m.succ1 {
 			continue
 		}
-		// Require M to have no live non-const nodes.
+		// Unwrap a single in-block irI32Eqz(phi) branch condition (common in Wasm short-circuit &&/||).
+		phiID := m.termCond
+		invertCond := false
+		if int(phiID) < len(f.nodes) && f.nodes[phiID].op == irI32Eqz &&
+			f.nodes[phiID].block == mID && otherUses[phiID] == 1 && f.nodes[phiID].arg0 != railIRNoVal {
+			invertCond = true
+			phiID = f.nodes[phiID].arg0
+		}
+		// Require M to have no live non-const nodes (other than an unwrapped irI32Eqz termCond).
 		hasLiveNode := false
 		for _, nid := range m.nodes {
+			if invertCond && nid == m.termCond {
+				continue
+			}
 			nd := &f.nodes[nid]
 			if !nd.dead && !nd.op.isConst() && nd.op != irNop {
 				hasLiveNode = true
@@ -99,9 +110,9 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 		if hasLiveNode {
 			continue
 		}
-		// Require M.termCond to be M's sole live Phi and unused anywhere else.
-		condNd := &f.nodes[m.termCond]
-		if condNd.dead || condNd.op != irPhi || condNd.block != mID || condNd.typ != mtI32 || otherUses[m.termCond] != 1 {
+		// Require phiID to be M's sole live Phi and unused anywhere else.
+		condNd := &f.nodes[phiID]
+		if condNd.dead || condNd.op != irPhi || condNd.block != mID || condNd.typ != mtI32 || otherUses[phiID] != 1 {
 			continue
 		}
 		livePhis := 0
@@ -151,6 +162,9 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 				k++
 				continue
 			}
+			if invertCond {
+				isTrue = !isTrue
+			}
 			tgtID := m.succ1
 			if isTrue {
 				tgtID = m.succ0
@@ -159,16 +173,40 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 				k++
 				continue
 			}
-			// Target must have no live Phis and not already have predID as a predecessor.
+			// Check whether target can accept the threaded edge from predID.
+			// If target has live Phis, require !tgt.isLoopHdr and that every live Phi
+			// has an incoming value from mID not defined in mID (so it dominates predID).
 			tgt := &f.blocks[tgtID]
 			tgtHasPhi := false
+			tgtPhiOK := true
 			for _, pnid := range tgt.phis {
-				if !f.nodes[pnid].dead {
-					tgtHasPhi = true
+				if f.nodes[pnid].dead {
+					continue
+				}
+				tgtHasPhi = true
+				if tgt.isLoopHdr {
+					tgtPhiOK = false
+					break
+				}
+				tp := &f.phis[f.nodes[pnid].arg0]
+				found := false
+				for ti := uint16(0); ti < tp.inCount; ti++ {
+					tinp := f.phiInputs[tp.inStart+uint32(ti)]
+					if tinp.pred == mID {
+						if tinp.val == railIRNoVal || int(tinp.val) >= len(f.nodes) ||
+							f.nodes[tinp.val].block == mID || tinp.val == m.termCond || tinp.val == phiID {
+							tgtPhiOK = false
+						}
+						found = true
+						break
+					}
+				}
+				if !found || !tgtPhiOK {
+					tgtPhiOK = false
 					break
 				}
 			}
-			if tgtHasPhi {
+			if tgtHasPhi && !tgtPhiOK {
 				k++
 				continue
 			}
@@ -184,6 +222,17 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 				k++
 				continue
 			}
+			alreadyPred := false
+			for _, pr := range tgt.preds {
+				if pr == predID {
+					alreadyPred = true
+					break
+				}
+			}
+			if alreadyPred {
+				k++
+				continue
+			}
 			if pb.succ0 == mID {
 				pb.succ0 = tgtID
 			} else if pb.succ1 == mID {
@@ -193,6 +242,22 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 				continue
 			}
 			tgt.preds = append(tgt.preds, predID)
+			if tgtHasPhi {
+				for _, pnid := range tgt.phis {
+					if f.nodes[pnid].dead {
+						continue
+					}
+					phiIdx := f.nodes[pnid].arg0
+					tp := &f.phis[phiIdx]
+					for ti := uint16(0); ti < tp.inCount; ti++ {
+						tinp := f.phiInputs[tp.inStart+uint32(ti)]
+						if tinp.pred == mID {
+							f.appendPhiInputAlloc(phiIdx, predID, tinp.val)
+							break
+						}
+					}
+				}
+			}
 			for pi, pr := range m.preds {
 				if pr == predID {
 					m.preds = append(m.preds[:pi], m.preds[pi+1:]...)
@@ -214,9 +279,12 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 			condNd.arg2 = railIRNoVal
 			p.inCount = 0
 			m.phis = m.phis[:0]
-			m.nodes = append([]uint16{m.termCond}, m.nodes...)
+			m.nodes = append([]uint16{phiID}, m.nodes...)
 		} else if p.inCount == 0 {
 			condNd.dead = true
+			if invertCond {
+				f.nodes[m.termCond].dead = true
+			}
 			m.phis = m.phis[:0]
 			m.term = irTermNone
 			m.succ0, m.succ1 = railIRNoBlock, railIRNoBlock
