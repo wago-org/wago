@@ -493,6 +493,15 @@ func (e *irEmitter) emitRematAddGP(dst Reg, nd *irNode) {
 		e.emitRematGlobalGetGP(dst, nd)
 		return
 	}
+	if nd.op == irLoad {
+		ea := int32(uint64(uint32(e.ir.nodes[nd.arg0].imm64)) + uint64(nd.imm32))
+		if nd.sub == irMemI64 {
+			e.f.ld64(dst, linMemReg, ea)
+		} else {
+			e.f.ld32(dst, linMemReg, ea)
+		}
+		return
+	}
 	e.emitRematAddGPWithBase(dst, e.ir.nodes[nd.arg0].physReg, nd)
 }
 
@@ -1121,6 +1130,13 @@ func (e *irEmitter) emitRematMove(dst, baseReg Reg, v uint16) {
 		e.f.a.AddExtUXTW(dst, linMemReg, baseReg)
 	case irGlobalGet:
 		e.emitRematGlobalGetGP(dst, nd)
+	case irLoad:
+		ea := int32(uint64(uint32(e.ir.nodes[nd.arg0].imm64)) + uint64(nd.imm32))
+		if nd.sub == irMemI64 {
+			e.f.ld64(dst, linMemReg, ea)
+		} else {
+			e.f.ld32(dst, linMemReg, ea)
+		}
 	default:
 		e.emitRematAddGPWithBase(dst, baseReg, nd)
 	}
@@ -10351,7 +10367,7 @@ func tryCompileRailIR(
 	ir.clusterCondSelects()
 	ir.splitLoopExitBackedgeVals()
 	ir.markPreRegAllocFusions()
-	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI, roModGlobals); err != nil {
+	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI, roModGlobals, guardMode); err != nil {
 		return nil, nil, 0, err
 	}
 

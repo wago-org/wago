@@ -404,6 +404,15 @@ func (e *irEmitter) emitRematAddGP(dst Reg, nd *irNode) {
 		e.emitRematGlobalGetGP(dst, nd)
 		return
 	}
+	if nd.op == irLoad {
+		ea := int32(uint64(uint32(e.ir.nodes[nd.arg0].imm64)) + uint64(nd.imm32))
+		if nd.sub == irMemI64 {
+			e.f.a.Load64(dst, RBX, ea)
+		} else {
+			e.f.a.Load32(dst, RBX, ea)
+		}
+		return
+	}
 	baseReg := e.ir.nodes[nd.arg0].physReg
 	imm := e.ir.nodes[nd.arg1].imm64
 	is64 := nd.op == irI64Add || nd.op == irI64Sub
@@ -892,6 +901,9 @@ func (e *irEmitter) computeUsesAndFusions() {
 			return false
 		}
 		if an.remat {
+			if an.op == irLoad {
+				return m.op == irStore || m.op == irMemCopy || m.op == irMemFill || m.op == irMemGrow
+			}
 			return an.arg0 != railIRNoVal && clobbersArg(m, an.arg0)
 		}
 		if an.physReg != regNone {
@@ -1766,7 +1778,10 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 			e.zfVal, e.zfSignValid = railIRNoVal, false
 		} else if e.zfVal != nd.arg0 || e.zfWidth {
 			aNd := &e.ir.nodes[nd.arg0]
-			if aNd.physReg == regNone && !aNd.op.isConst() && !aNd.remat && aNd.homeSlot >= 0 && e.nodeAltHome(aNd).kind == irAltNone && nd.arg0 != e.raxVal && nd.arg0 != e.rdxVal {
+			if aNd.op == irLoad && aNd.remat && nd.arg0 != e.raxVal && nd.arg0 != e.rdxVal {
+				ea := int32(uint64(uint32(e.ir.nodes[aNd.arg0].imm64)) + uint64(aNd.imm32))
+				a.AluMI(7, RBX, ea, 0, false)
+			} else if aNd.physReg == regNone && !aNd.op.isConst() && !aNd.remat && aNd.homeSlot >= 0 && e.nodeAltHome(aNd).kind == irAltNone && nd.arg0 != e.raxVal && nd.arg0 != e.rdxVal {
 				a.AluMI(7, RSP, e.spillOff(aNd.homeSlot), 0, false)
 			} else {
 				r := e.loadGP(nd.arg0, RAX)
@@ -1785,7 +1800,10 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 			e.zfVal, e.zfSignValid = railIRNoVal, false
 		} else if e.zfVal != nd.arg0 || !e.zfWidth {
 			aNd := &e.ir.nodes[nd.arg0]
-			if aNd.physReg == regNone && !aNd.op.isConst() && !aNd.remat && aNd.homeSlot >= 0 && e.nodeAltHome(aNd).kind == irAltNone && nd.arg0 != e.raxVal && nd.arg0 != e.rdxVal {
+			if aNd.op == irLoad && aNd.remat && nd.arg0 != e.raxVal && nd.arg0 != e.rdxVal {
+				ea := int32(uint64(uint32(e.ir.nodes[aNd.arg0].imm64)) + uint64(aNd.imm32))
+				a.AluMI(7, RBX, ea, 0, true)
+			} else if aNd.physReg == regNone && !aNd.op.isConst() && !aNd.remat && aNd.homeSlot >= 0 && e.nodeAltHome(aNd).kind == irAltNone && nd.arg0 != e.raxVal && nd.arg0 != e.rdxVal {
 				a.AluMI(7, RSP, e.spillOff(aNd.homeSlot), 0, true)
 			} else {
 				r := e.loadGP(nd.arg0, RAX)
@@ -1880,16 +1898,22 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 			op = swapIntCmpOp(op)
 		}
 		bIsImm32 := (bNd.op == irConstI32 && !w) || (bNd.op == irConstI64 && w && int64(bNd.imm64) >= -0x8000_0000 && int64(bNd.imm64) <= 0x7FFF_FFFF)
-		if bIsImm32 && aNd.physReg == regNone && !aNd.op.isConst() && !aNd.remat && aNd.homeSlot >= 0 && e.nodeAltHome(aNd).kind == irAltNone && arg0 != e.raxVal && arg0 != e.rdxVal {
+		if bIsImm32 && arg0 != e.raxVal && arg0 != e.rdxVal &&
+			((aNd.op == irLoad && aNd.remat) || (aNd.physReg == regNone && !aNd.op.isConst() && !aNd.remat && aNd.homeSlot >= 0 && e.nodeAltHome(aNd).kind == irAltNone)) {
+			memBase, memOff := RSP, e.spillOff(aNd.homeSlot)
+			if aNd.op == irLoad && aNd.remat {
+				memBase = RBX
+				memOff = int32(uint64(uint32(e.ir.nodes[aNd.arg0].imm64)) + uint64(aNd.imm32))
+			}
 			if bNd.imm64 == 0 {
 				eqZero := op == irI32Eq || op == irI32Ne || op == irI64Eq || op == irI64Ne
 				signZero := op == irI32LtS || op == irI32LeS || op == irI32GtS || op == irI32GeS || op == irI64LtS || op == irI64LeS || op == irI64GtS || op == irI64GeS
 				if !((eqZero && e.zfVal == arg0 && e.zfWidth == w) || (signZero && e.zfVal == arg0 && e.zfWidth == w && e.zfSignValid)) {
-					a.AluMI(7, RSP, e.spillOff(aNd.homeSlot), 0, w)
+					a.AluMI(7, memBase, memOff, 0, w)
 					e.zfVal, e.zfWidth, e.zfSignValid = arg0, w, true
 				}
 			} else {
-				a.AluMI(7, RSP, e.spillOff(aNd.homeSlot), int32(bNd.imm64), w)
+				a.AluMI(7, memBase, memOff, int32(bNd.imm64), w)
 				e.zfVal, e.zfSignValid = railIRNoVal, false
 			}
 		} else {
@@ -6906,7 +6930,7 @@ func tryCompileRailIR(
 	ir.clusterCondSelects()
 	ir.splitLoopExitBackedgeVals()
 	ir.markPreRegAllocFusions()
-	if err := ir.runRegAlloc(csGP, csFP, excludeGP, clobbers, csABI, features.Has(shared.AMD64SSE41), features.Has(shared.AMD64BMI2)); err != nil {
+	if err := ir.runRegAlloc(csGP, csFP, excludeGP, clobbers, csABI, features.Has(shared.AMD64SSE41), features.Has(shared.AMD64BMI2), guardMode); err != nil {
 		return nil, nil, 0, err
 	}
 

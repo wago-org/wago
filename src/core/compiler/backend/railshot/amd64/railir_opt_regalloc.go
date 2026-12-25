@@ -6151,7 +6151,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 	}
 }
 
-func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []irCalleeClobber, calleeSavedABI, hasSSE41, hasBMI2 bool) error {
+func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []irCalleeClobber, calleeSavedABI, hasSSE41, hasBMI2, guardMode bool) error {
 	raTmpMark := f.tmpArena.Mark()
 	defer f.tmpArena.Rewind(raTmpMark)
 	// 1. Assign linear program positions in RPO order.
@@ -7828,13 +7828,18 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	}
 
 	// RematDependent: demote spilled add/sub(reg, const) GEPs whose base register
-	// stays live and preserved across the entire interval, rematerializing via 1-insn LEA.
+	// stays live and preserved across the entire interval, and spilled store-free
+	// constant-address loads ([RBX + disp32]) in guardMode.
 	hasRematCand := false
+	hasConstLoadCand := false
 	for _, v := range gpSpillVals {
 		op := f.nodes[v].op
 		if op == irI32Add || op == irI32Sub || op == irI64Add || op == irI64Sub {
 			hasRematCand = true
-			break
+		} else if guardMode && op == irLoad && (f.nodes[v].sub == irMemI32 || f.nodes[v].sub == irMemI64) &&
+			f.nodes[v].arg0 != railIRNoVal && int(f.nodes[v].arg0) < nNodes && f.nodes[f.nodes[v].arg0].op == irConstI32 {
+			hasRematCand = true
+			hasConstLoadCand = true
 		}
 	}
 	if hasRematCand {
@@ -7850,12 +7855,55 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 			}
 		}
+		type memWriteEntry struct {
+			pos        int32
+			hasConstEA bool
+			ea         uint64
+			sz         uint64
+		}
+		var memWrites []memWriteEntry
+		var maxUsePos []int32
+		if hasConstLoadCand {
+			maxUsePos = make([]int32, nNodes)
+		}
+		bumpUsePos := func(u uint16, p int32) {
+			if hasConstLoadCand && u != railIRNoVal && int(u) < nNodes && p > maxUsePos[u] {
+				maxUsePos[u] = p
+			}
+		}
 		for _, bid := range f.rpo {
 			b := &f.blocks[bid]
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
 				if nd.dead {
 					continue
+				}
+				if hasConstLoadCand {
+					switch nd.op {
+					case irStore:
+						mw := memWriteEntry{pos: nd.pos}
+						if nd.sub&irMemFlagMask == 0 && nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes && f.nodes[nd.arg0].op == irConstI32 {
+							mw.hasConstEA = true
+							mw.ea = uint64(uint32(f.nodes[nd.arg0].imm64)) + uint64(nd.imm32)
+							mw.sz = uint64(irMemSizeBytes(nd.sub))
+						}
+						memWrites = append(memWrites, mw)
+					case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow:
+						memWrites = append(memWrites, memWriteEntry{pos: nd.pos})
+					}
+					if nd.op == irCall || nd.op == irCallIndirect {
+						for k := uint16(0); k < nd.arg1; k++ {
+							bumpUsePos(f.extraArgs[nd.arg0+k], nd.pos)
+						}
+					} else if !nd.op.isConst() {
+						bumpUsePos(nd.arg0, nd.pos)
+						if nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
+							bumpUsePos(nd.arg1, nd.pos)
+						}
+						if nd.op == irSelect || nd.op == irMemCopy || nd.op == irMemFill || ((nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0) {
+							bumpUsePos(nd.arg2, nd.pos)
+						}
+					}
 				}
 				if nd.op == irCall || nd.op == irCallIndirect {
 					for k := uint16(0); k < nd.arg1; k++ {
@@ -7869,6 +7917,28 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					}
 				}
 			}
+			if hasConstLoadCand && b.termCond != railIRNoVal {
+				bumpUsePos(b.termCond, b.endPos)
+			}
+		}
+		hasAliasingMemWrite := func(ea, sz uint64, lo, hi int32) bool {
+			// memWrites is sorted ascending by pos (RPO order).
+			l, r := 0, len(memWrites)
+			for l < r {
+				m := int(uint(l+r) >> 1)
+				if memWrites[m].pos < lo {
+					l = m + 1
+				} else {
+					r = m
+				}
+			}
+			for ; l < len(memWrites) && memWrites[l].pos <= hi; l++ {
+				mw := memWrites[l]
+				if !mw.hasConstEA || !(mw.ea+mw.sz <= ea || ea+sz <= mw.ea) {
+					return true
+				}
+			}
+			return false
 		}
 		finalEnd := make([]int32, nNodes)
 		for idx := range f.intervals {
@@ -7909,6 +7979,18 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						}
 						canRemat = callSafe
 					}
+				}
+			} else if hasConstLoadCand && !noRemat[v] && nd.op == irLoad &&
+				(nd.sub == irMemI32 || nd.sub == irMemI64) &&
+				nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes && f.nodes[nd.arg0].op == irConstI32 &&
+				finalEnd[v] > nd.pos && finalEnd[v] <= maxUsePos[v] {
+				ea := uint64(uint32(f.nodes[nd.arg0].imm64)) + uint64(nd.imm32)
+				sz := uint64(4)
+				if nd.sub == irMemI64 {
+					sz = 8
+				}
+				if ea <= 0x7FFF_FFFF && ea+sz <= f.memMinBytes && !hasAliasingMemWrite(ea, sz, nd.pos, finalEnd[v]) {
+					canRemat = true
 				}
 			}
 			if canRemat {

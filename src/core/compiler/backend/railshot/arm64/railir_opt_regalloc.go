@@ -13258,7 +13258,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 	}
 }
 
-func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []calleeClobberSummary, calleeSavedABI bool, roModGlobals map[uint32]Reg) error {
+func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []calleeClobberSummary, calleeSavedABI bool, roModGlobals map[uint32]Reg, guardMode bool) error {
 	raTmpMark := f.tmpArena.Mark()
 	defer f.tmpArena.Rewind(raTmpMark)
 	// Ensure every node (including ones synthesized by IR opt passes) starts
@@ -15419,14 +15419,18 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	}
 
 	// RematDependent: demote spilled add/sub(reg, const) GEPs whose base register
-	// stays live and preserved across the entire interval, eliminating stack spill
-	// slots and [SP] traffic (e.g. LLVM-hoisted struct-field pointer offsets).
+	// stays live and preserved across the entire interval, and spilled store-free
+	// constant-address loads ([X26, #ea]) in guardMode.
 	hasRematCand := false
+	hasConstLoadCand := false
 	for _, v := range gpSpillVals {
 		op := f.nodes[v].op
 		if op == irI32Add || op == irI32Sub || op == irI64Add || op == irI64Sub {
 			hasRematCand = true
-			break
+		} else if guardMode && op == irLoad && (f.nodes[v].sub == irMemI32 || f.nodes[v].sub == irMemI64) &&
+			f.nodes[v].arg0 != railIRNoVal && int(f.nodes[v].arg0) < nNodes && f.nodes[f.nodes[v].arg0].op == irConstI32 {
+			hasRematCand = true
+			hasConstLoadCand = true
 		}
 	}
 	if hasRematCand {
@@ -15437,12 +15441,72 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			clear(f.raNoRemat)
 		}
 		noRemat := f.raNoRemat
+		type memWriteEntry struct {
+			pos        int32
+			hasConstEA bool
+			ea         uint64
+			sz         uint64
+		}
+		var memWrites []memWriteEntry
+		var maxUsePos []int32
+		var noLoadRemat []bool
+		if hasConstLoadCand {
+			maxUsePos = irArenaMake[int32](f.tmpArena, nNodes)
+			noLoadRemat = irArenaMake[bool](f.tmpArena, nNodes)
+			for pi := range f.phis {
+				p := &f.phis[pi]
+				if f.nodes[p.valID].dead {
+					continue
+				}
+				for k := uint16(0); k < p.inCount; k++ {
+					if v := f.phiInputs[p.inStart+uint32(k)].val; v != railIRNoVal && int(v) < nNodes {
+						noLoadRemat[v] = true
+					}
+				}
+			}
+		}
+		bumpUsePos := func(u uint16, p int32) {
+			if hasConstLoadCand && u != railIRNoVal && int(u) < nNodes && p > maxUsePos[u] {
+				maxUsePos[u] = p
+			}
+		}
 		for _, bid := range f.rpo {
 			b := &f.blocks[bid]
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
 				if nd.dead {
 					continue
+				}
+				if hasConstLoadCand {
+					switch nd.op {
+					case irStore:
+						mw := memWriteEntry{pos: nd.pos}
+						if nd.sub&irMemFlagMask == 0 && nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes && f.nodes[nd.arg0].op == irConstI32 {
+							mw.hasConstEA = true
+							mw.ea = uint64(uint32(f.nodes[nd.arg0].imm64)) + uint64(nd.imm32)
+							mw.sz = uint64(irMemSizeBytes(nd.sub))
+						}
+						memWrites = append(memWrites, mw)
+					case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow:
+						memWrites = append(memWrites, memWriteEntry{pos: nd.pos})
+					}
+					if nd.op == irCall || nd.op == irCallIndirect {
+						for k := uint16(0); k < nd.arg1; k++ {
+							u := f.extraArgs[nd.arg0+k]
+							bumpUsePos(u, nd.pos)
+							if u != railIRNoVal && int(u) < nNodes {
+								noLoadRemat[u] = true
+							}
+						}
+					} else if !nd.op.isConst() {
+						bumpUsePos(nd.arg0, nd.pos)
+						if nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
+							bumpUsePos(nd.arg1, nd.pos)
+						}
+						if nd.op == irSelect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irV128Ternary || ((nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0) {
+							bumpUsePos(nd.arg2, nd.pos)
+						}
+					}
 				}
 				if nd.op == irCopy || nd.op == irSpillGap {
 					if nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes {
@@ -15454,6 +15518,27 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					}
 				}
 			}
+			if hasConstLoadCand && b.termCond != railIRNoVal {
+				bumpUsePos(b.termCond, b.endPos)
+			}
+		}
+		hasAliasingMemWrite := func(ea, sz uint64, lo, hi int32) bool {
+			l, r := 0, len(memWrites)
+			for l < r {
+				m := int(uint(l+r) >> 1)
+				if memWrites[m].pos < lo {
+					l = m + 1
+				} else {
+					r = m
+				}
+			}
+			for ; l < len(memWrites) && memWrites[l].pos <= hi; l++ {
+				mw := memWrites[l]
+				if !mw.hasConstEA || !(mw.ea+mw.sz <= ea || ea+sz <= mw.ea) {
+					return true
+				}
+			}
+			return false
 		}
 		if cap(f.raFinalEnd) < nNodes {
 			f.raFinalEnd = irArenaMake[int32](f.tmpArena, nNodes)
@@ -15504,6 +15589,20 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						}
 						canRemat = callSafe
 					}
+				}
+			} else if hasConstLoadCand && !noRemat[v] && !noLoadRemat[v] && nd.op == irLoad &&
+				(nd.sub == irMemI32 || nd.sub == irMemI64) &&
+				nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes && f.nodes[nd.arg0].op == irConstI32 &&
+				finalEnd[v] > nd.pos && finalEnd[v] <= maxUsePos[v] {
+				ea := uint64(uint32(f.nodes[nd.arg0].imm64)) + uint64(nd.imm32)
+				sz := uint64(4)
+				fitsImm := ea <= 16380 && (ea&3) == 0
+				if nd.sub == irMemI64 {
+					sz = 8
+					fitsImm = ea <= 32760 && (ea&7) == 0
+				}
+				if fitsImm && ea+sz <= f.memMinBytes && !hasAliasingMemWrite(ea, sz, nd.pos, finalEnd[v]) {
+					canRemat = true
 				}
 			}
 			if canRemat {
