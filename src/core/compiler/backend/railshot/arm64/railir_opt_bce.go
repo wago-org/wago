@@ -149,14 +149,19 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			continue
 		}
 		latch := &f.blocks[latchID]
-		if latch.term != irTermBranch || latch.termCond == railIRNoVal {
-			continue
-		}
 		var condTrueLoops bool
-		if latch.succ0 == hdrID && latch.succ1 != hdrID && latch.succ1 != railIRNoBlock {
-			condTrueLoops = true
-		} else if latch.succ1 == hdrID && latch.succ0 != hdrID && latch.succ0 != railIRNoBlock {
-			condTrueLoops = false
+		var isTopTested bool
+		if latch.term == irTermBranch && latch.termCond != railIRNoVal {
+			if latch.succ0 == hdrID && latch.succ1 != hdrID && latch.succ1 != railIRNoBlock {
+				condTrueLoops = true
+			} else if latch.succ1 == hdrID && latch.succ0 != hdrID && latch.succ0 != railIRNoBlock {
+				condTrueLoops = false
+			} else {
+				continue
+			}
+		} else if latch.term == irTermJump && latch.succ0 == hdrID && hdr.term == irTermBranch && hdr.termCond != railIRNoVal &&
+			hdr.succ0 != railIRNoBlock && hdr.succ1 != railIRNoBlock && hdr.succ0 != hdr.succ1 {
+			isTopTested = true
 		} else {
 			continue
 		}
@@ -179,6 +184,15 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 		}
 		if len(natBlks) < 2 || len(natBlks) > 16 {
 			continue
+		}
+		if isTopTested {
+			if inLoop[hdr.succ0] == epoch && inLoop[hdr.succ1] != epoch {
+				condTrueLoops = true
+			} else if inLoop[hdr.succ1] == epoch && inLoop[hdr.succ0] != epoch {
+				condTrueLoops = false
+			} else {
+				continue
+			}
 		}
 
 		// Verify loop is side-effect-free (no stores, calls, global writes, mem grow/copy/fill, GC alloc).
@@ -249,11 +263,99 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			}
 			return false
 		}
+		// Prove 0 <= v < maxLim statically (constant or enclosing counted loop IV).
+		proveNonNegLt := func(v uint16, maxLim int32) bool {
+			if v == railIRNoVal || int(v) >= len(f.nodes) || maxLim <= 0 {
+				return false
+			}
+			vn := &f.nodes[v]
+			if vn.dead || vn.typ != mtI32 {
+				return false
+			}
+			if vn.op == irConstI32 {
+				c := int32(vn.imm64)
+				return c >= 0 && c < maxLim
+			}
+			if vn.op != irPhi || inLoop[vn.block] == epoch || !dominates(vn.block, preID) {
+				return false
+			}
+			ob := &f.blocks[vn.block]
+			if !ob.isLoopHdr || len(ob.preds) != 2 || ob.term != irTermBranch || ob.termCond == railIRNoVal {
+				return false
+			}
+			// Verify outer IV starts at const >= 0 and steps by positive const.
+			op := &f.phis[vn.arg0]
+			if op.inCount != 2 {
+				return false
+			}
+			obRPO := rpoIdx[vn.block]
+			var oInit, oNext uint16 = railIRNoVal, railIRNoVal
+			for k := uint16(0); k < op.inCount; k++ {
+				inp := f.phiInputs[op.inStart+uint32(k)]
+				if int(inp.pred) < nBlocks && rpoIdx[inp.pred] >= 0 && rpoIdx[inp.pred] < obRPO {
+					oInit = inp.val
+				} else {
+					oNext = inp.val
+				}
+			}
+			if oInit == railIRNoVal || oNext == railIRNoVal || f.nodes[oInit].op != irConstI32 || int32(f.nodes[oInit].imm64) < 0 {
+				return false
+			}
+			on := &f.nodes[oNext]
+			if on.dead || on.op != irI32Add {
+				return false
+			}
+			oStep := int32(0)
+			if on.arg0 == v && f.nodes[on.arg1].op == irConstI32 {
+				oStep = int32(f.nodes[on.arg1].imm64)
+			} else if on.arg1 == v && f.nodes[on.arg0].op == irConstI32 {
+				oStep = int32(f.nodes[on.arg0].imm64)
+			}
+			if oStep <= 0 || oStep > 64 {
+				return false
+			}
+			// Check ob's branch proves v <_s oLim (with oLim <= maxLim) on the edge dominating preID.
+			var trueDom bool
+			if ob.succ0 != railIRNoBlock && dominates(ob.succ0, preID) && (ob.succ1 == railIRNoBlock || !dominates(ob.succ1, preID)) {
+				trueDom = true
+			} else if ob.succ1 != railIRNoBlock && dominates(ob.succ1, preID) && (ob.succ0 == railIRNoBlock || !dominates(ob.succ0, preID)) {
+				trueDom = false
+			} else {
+				return false
+			}
+			oc := &f.nodes[ob.termCond]
+			if oc.dead {
+				return false
+			}
+			cop := oc.op
+			if !trueDom {
+				cop = invertIntCmpOp(cop)
+			}
+			if oc.arg0 == v && oc.arg1 != railIRNoVal && f.nodes[oc.arg1].op == irConstI32 {
+				oLim := int32(f.nodes[oc.arg1].imm64)
+				if (cop == irI32LtS || cop == irI32LtU) && oLim > 0 && oLim <= maxLim {
+					return true
+				}
+				if (cop == irI32LeS || cop == irI32LeU) && oLim >= 0 && oLim < maxLim {
+					return true
+				}
+			}
+			return false
+		}
 		var ivPhi uint16 = railIRNoVal
+		var ivInit uint16 = railIRNoVal
+		var ivInitConst bool
+		var ivInitVal int32
+		var ivStep int32
 		var limNode uint16 = railIRNoVal
 		var limIsConst bool
 		var limVal uint32
-		condNd := &f.nodes[latch.termCond]
+		var limNConst int32
+		condTerm := latch.termCond
+		if isTopTested {
+			condTerm = hdr.termCond
+		}
+		condNd := &f.nodes[condTerm]
 		if condNd.dead || inLoop[condNd.block] != epoch {
 			continue
 		}
@@ -277,9 +379,6 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			}
 			initNd := &f.nodes[initV]
 			nextNd := &f.nodes[nextV]
-			if initNd.op != irConstI32 || int32(initNd.imm64) < 0 {
-				continue
-			}
 			if nextNd.dead || nextNd.op != irI32Add || inLoop[nextNd.block] != epoch {
 				continue
 			}
@@ -292,10 +391,13 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			if step <= 0 || step > 64 {
 				continue
 			}
-			c0 := int32(initNd.imm64)
+			testVar := nextV
+			if isTopTested {
+				testVar = pnid
+			}
 			var cmpOp irOp
 			var rhs uint16 = railIRNoVal
-			if condNd.arg0 == nextV && condNd.arg1 != railIRNoVal {
+			if condNd.arg0 == testVar && condNd.arg1 != railIRNoVal {
 				cmpOp, rhs = condNd.op, condNd.arg1
 				if !condTrueLoops {
 					cmpOp = invertIntCmpOp(cmpOp)
@@ -306,27 +408,54 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			}
 			if f.nodes[rhs].op == irConstI32 {
 				nS := int32(f.nodes[rhs].imm64)
-				if nS <= c0 || nS <= 0 {
+				if nS <= 0 || nS >= 0x7FFF_FFFF {
 					continue
 				}
-				if cmpOp == irI32Ne && (nS-c0)%step != 0 {
-					continue
+				if initNd.op == irConstI32 && int32(initNd.imm64) >= 0 {
+					c0 := int32(initNd.imm64)
+					if nS <= c0 {
+						continue
+					}
+					if cmpOp == irI32Ne && (nS-c0)%step != 0 {
+						continue
+					}
+					exactMaxIV := c0 + ((nS-1-c0)/step)*step
+					if exactMaxIV < 0 || exactMaxIV >= 0x7FFF_FFFF {
+						continue
+					}
+					ivPhi = pnid
+					ivInit = initV
+					ivInitConst = true
+					ivInitVal = c0
+					ivStep = step
+					limNode = rhs
+					limIsConst = true
+					limVal = uint32(exactMaxIV + 1)
+					limNConst = nS
+					break
 				}
-				exactMaxIV := c0 + ((nS-1-c0)/step)*step
-				if exactMaxIV < 0 || exactMaxIV >= 0x7FFF_FFFF {
-					continue
+				// Dynamic non-negative init proven < nS with power-of-2 step (e.g. outer loop IV).
+				if isTopTested && cmpOp != irI32Ne && (step&(step-1)) == 0 && proveNonNegLt(initV, nS) {
+					ivPhi = pnid
+					ivInit = initV
+					ivInitConst = false
+					ivStep = step
+					limNode = rhs
+					limIsConst = true
+					limNConst = nS
+					break
 				}
-				ivPhi = pnid
-				limNode = rhs
-				limIsConst = true
-				limVal = uint32(exactMaxIV + 1)
-				break
 			}
 			// Dynamic invariant N with step == 1 and c0 == 0, proved >= 1 by preID.
-			if step == 1 && c0 == 0 && !f.nodes[rhs].dead && f.nodes[rhs].typ == mtI32 &&
+			if !isTopTested && initNd.op == irConstI32 && int32(initNd.imm64) == 0 && step == 1 &&
+				!f.nodes[rhs].dead && f.nodes[rhs].typ == mtI32 &&
 				inLoop[f.nodes[rhs].block] != epoch && dominates(f.nodes[rhs].block, preID) &&
 				preGuaranteesPos(rhs, cmpOp == irI32LtS) {
 				ivPhi = pnid
+				ivInit = initV
+				ivInitConst = true
+				ivInitVal = 0
+				ivStep = 1
 				limNode = rhs
 				limIsConst = false
 				break
@@ -345,7 +474,8 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			trapSucc uint16
 			contSucc uint16
 			lenVal   uint16
-			hoistLd  bool // true if lenVal is a pure loop-invariant irLoad inside L
+			hoistLd  bool   // true if lenVal is a pure loop-invariant irLoad inside L
+			subBase  uint16 // railIRNoVal for ivPhi; invBase for (invBase - ivPhi)
 		}
 		var items []bceItem
 		for _, bid := range natBlks {
@@ -374,18 +504,32 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 				op = invertIntCmpOp(op)
 			}
 			var lenVal uint16 = railIRNoVal
+			var idxVal uint16 = railIRNoVal
 			switch op {
-			case irI32LeU: // len <=_u iv -> trap
-				if cn.arg1 == ivPhi && cn.arg0 != railIRNoVal {
-					lenVal = cn.arg0
+			case irI32LeU: // len <=_u idx -> trap
+				if cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+					lenVal, idxVal = cn.arg0, cn.arg1
 				}
-			case irI32GeU: // iv >=_u len -> trap
-				if cn.arg0 == ivPhi && cn.arg1 != railIRNoVal {
-					lenVal = cn.arg1
+			case irI32GeU: // idx >=_u len -> trap
+				if cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+					idxVal, lenVal = cn.arg0, cn.arg1
 				}
 			}
-			if lenVal == railIRNoVal {
+			if lenVal == railIRNoVal || idxVal == railIRNoVal {
 				continue
+			}
+			var subBase uint16 = railIRNoVal
+			if idxVal != ivPhi {
+				// Also match `invBase - ivPhi` when step is a power of 2 and limIsConst.
+				inNd := &f.nodes[idxVal]
+				if !limIsConst || (ivStep&(ivStep-1)) != 0 || inNd.dead || inNd.op != irI32Sub || inNd.arg1 != ivPhi || inNd.arg0 == railIRNoVal {
+					continue
+				}
+				bn := &f.nodes[inNd.arg0]
+				if bn.dead || bn.typ != mtI32 || (!bn.op.isConst() && (inLoop[bn.block] == epoch || !dominates(bn.block, preID))) {
+					continue
+				}
+				subBase = inNd.arg0
 			}
 			ln := &f.nodes[lenVal]
 			if ln.dead || ln.typ != mtI32 {
@@ -408,10 +552,10 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 				continue
 			}
 			items = append(items, bceItem{
-				blk: bid, trapSucc: trapSucc, contSucc: contSucc, lenVal: lenVal, hoistLd: hoistLd,
+				blk: bid, trapSucc: trapSucc, contSucc: contSucc, lenVal: lenVal, hoistLd: hoistLd, subBase: subBase,
 			})
 		}
-		if len(items) == 0 {
+		if len(items) == 0 || len(f.nodes)+len(items)*16 >= railIRMaxNodes {
 			continue
 		}
 
@@ -425,6 +569,21 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 				preds: []uint16{curPred}, loopEndBlk: railIRNoBlock,
 			})
 			chk := &f.blocks[chkID]
+			addNode := func(nd irNode) uint16 {
+				nd.block = chkID
+				nd.physReg = regNone
+				nd.homeSlot = railIRNoSlot
+				id := uint16(len(f.nodes))
+				f.nodes = append(f.nodes, nd)
+				chk.nodes = append(chk.nodes, id)
+				return id
+			}
+			addConst := func(v uint32) uint16 {
+				return addNode(irNode{
+					op: irConstI32, typ: mtI32, imm64: uint64(v),
+					arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal, remat: true,
+				})
+			}
 
 			// If this is the first check block, redirect preID's edge to hdrID -> chkID.
 			if i == 0 {
@@ -445,46 +604,63 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 				orig := f.nodes[lenV]
 				arg0 := orig.arg0
 				if f.nodes[arg0].op.isConst() && inLoop[f.nodes[arg0].block] == epoch {
-					cCopy := f.nodes[arg0]
-					cCopy.block = chkID
-					cCopy.physReg = regNone
-					cCopy.homeSlot = railIRNoSlot
-					cID := uint16(len(f.nodes))
-					f.nodes = append(f.nodes, cCopy)
-					chk.nodes = append(chk.nodes, cID)
-					arg0 = cID
+					arg0 = addNode(f.nodes[arg0])
 				}
 				ldCopy := orig
 				ldCopy.arg0 = arg0
-				ldCopy.block = chkID
-				ldCopy.physReg = regNone
-				ldCopy.homeSlot = railIRNoSlot
-				newLd := uint16(len(f.nodes))
-				f.nodes = append(f.nodes, ldCopy)
-				chk.nodes = append(chk.nodes, newLd)
-				lenV = newLd
+				lenV = addNode(ldCopy)
 			}
 
-			// Use limConst in chkID for constant bounds, or limNode directly for dynamic invariant bounds.
-			boundV := limNode
-			if limIsConst {
-				cLim := uint16(len(f.nodes))
-				f.nodes = append(f.nodes, irNode{
-					op: irConstI32, typ: mtI32, imm64: uint64(limVal),
-					arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
-					block: chkID, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
-				})
-				chk.nodes = append(chk.nodes, cLim)
-				boundV = cLim
+			// Compute span = ((nS - 1 - init) &^ (step - 1)) when needed.
+			emitSpan := func() uint16 {
+				if ivInitConst {
+					exactMax := ivInitVal + ((limNConst-1-ivInitVal)/ivStep)*ivStep
+					return addConst(uint32(exactMax - ivInitVal))
+				}
+				cN1 := addConst(uint32(limNConst - 1))
+				rem := addNode(irNode{op: irI32Sub, typ: mtI32, arg0: cN1, arg1: ivInit, arg2: railIRNoVal})
+				if ivStep == 1 {
+					return rem
+				}
+				cMask := addConst(^uint32(ivStep - 1))
+				return addNode(irNode{op: irI32And, typ: mtI32, arg0: rem, arg1: cMask, arg2: railIRNoVal})
 			}
 
-			// If lenV <_u boundV -> jump to trapSucc, else continue to next check / hdrID.
-			cmpID := uint16(len(f.nodes))
-			f.nodes = append(f.nodes, irNode{
-				op: irI32LtU, typ: mtI32, arg0: lenV, arg1: boundV, arg2: railIRNoVal,
-				block: chkID, physReg: regNone, homeSlot: railIRNoSlot,
-			})
-			chk.nodes = append(chk.nodes, cmpID)
+			var cmpID uint16
+			if it.subBase != railIRNoVal {
+				// Exact max unsigned value of (subBase - iv) across all iterations:
+				// firstIdx = subBase - init; if firstIdx >=_u span -> firstIdx else (firstIdx & (step-1)) - step.
+				initNode := ivInit
+				if ivInitConst {
+					initNode = addConst(uint32(ivInitVal))
+				}
+				firstIdx := addNode(irNode{op: irI32Sub, typ: mtI32, arg0: it.subBase, arg1: initNode, arg2: railIRNoVal})
+				spanV := emitSpan()
+				noUnder := addNode(irNode{op: irI32GeU, typ: mtI32, arg0: firstIdx, arg1: spanV, arg2: railIRNoVal})
+				var wrapVal uint16
+				if ivStep == 1 {
+					wrapVal = addConst(0xFFFF_FFFF)
+				} else {
+					cMod := addConst(uint32(ivStep - 1))
+					modV := addNode(irNode{op: irI32And, typ: mtI32, arg0: firstIdx, arg1: cMod, arg2: railIRNoVal})
+					cSt := addConst(uint32(ivStep))
+					wrapVal = addNode(irNode{op: irI32Sub, typ: mtI32, arg0: modV, arg1: cSt, arg2: railIRNoVal})
+				}
+				maxIdx := addNode(irNode{op: irSelect, typ: mtI32, arg0: firstIdx, arg1: wrapVal, arg2: noUnder})
+				cmpID = addNode(irNode{op: irI32LeU, typ: mtI32, arg0: lenV, arg1: maxIdx, arg2: railIRNoVal})
+			} else if limIsConst && !ivInitConst {
+				// Dynamic init proven 0 <= init < limNConst: lastIV = init + span; trap iff lenV <=_u lastIV.
+				spanV := emitSpan()
+				lastIV := addNode(irNode{op: irI32Add, typ: mtI32, arg0: ivInit, arg1: spanV, arg2: railIRNoVal})
+				cmpID = addNode(irNode{op: irI32LeU, typ: mtI32, arg0: lenV, arg1: lastIV, arg2: railIRNoVal})
+			} else {
+				// Use limConst in chkID for constant bounds, or limNode directly for dynamic invariant bounds.
+				boundV := limNode
+				if limIsConst {
+					boundV = addConst(limVal)
+				}
+				cmpID = addNode(irNode{op: irI32LtU, typ: mtI32, arg0: lenV, arg1: boundV, arg2: railIRNoVal})
+			}
 			chk.termCond = cmpID
 
 			// Add chkID to trapSucc.preds, remove it.blk from trapSucc.preds.
