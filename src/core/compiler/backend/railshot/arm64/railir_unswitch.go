@@ -19,7 +19,7 @@ func (f *irFunc) unswitchInvariantLoops() bool {
 		return false
 	}
 	anyChanged := false
-	for round := 0; round < 3; round++ {
+	for round := 0; round < 6; round++ {
 		if !f.unswitchOneLoop() {
 			break
 		}
@@ -191,14 +191,14 @@ func (f *irFunc) unswitchOneLoop() bool {
 					inL[p] = true
 					loopBlks = append(loopBlks, p)
 					stack = append(stack, p)
-					if len(loopBlks) > 20 {
+					if len(loopBlks) > 36 {
 						innermost = false
 						break
 					}
 				}
 			}
 		}
-		if !innermost || len(loopBlks) < 3 || len(loopBlks) > 20 {
+		if !innermost || len(loopBlks) < 3 || len(loopBlks) > 36 {
 			continue
 		}
 		// Verify single-entry (no block != hdrID has a pred outside L) and no
@@ -747,7 +747,7 @@ func (f *irFunc) fullUnrollSmallConstantLoops() bool {
 		return false
 	}
 	anyChanged := false
-	for round := 0; round < 3; round++ {
+	for round := 0; round < 4; round++ {
 		if !f.fullUnrollOneSmallConstantLoop() {
 			break
 		}
