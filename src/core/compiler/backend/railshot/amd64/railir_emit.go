@@ -5419,6 +5419,10 @@ func tryCompileRailIR(
 			ir.runDCE()
 		}
 	}
+	if ir.foldSelectBranches() {
+		ir.runDCE()
+		ir.runLocalCSE()
+	}
 	if ir.threadConstBranchEdges(true) {
 		idomValid = false
 		ir.threadConstBranchEdges(true)

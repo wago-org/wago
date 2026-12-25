@@ -2047,6 +2047,158 @@ func (f *irFunc) foldSwitchChainsToBrTable() bool {
 // (ARM64 CSEL/FCSEL), eliminating branch mispredictions in binary search,
 // clamping, min/max, and ring-buffer wraparound, and collapsing multi-block
 // loop bodies into single blocks for LICM and loop rotation.
+// foldSelectBranches simplifies branches on irSelect(constT, constF, cond) (and
+// eq/ne/eqz comparisons against such selects) directly to branches on cond, and
+// specializes irSelect(vT, vF, cond) uses along outgoing edges and single-pred
+// successors. This cleans up state-flag breaks produced by ifConvertDiamonds
+// and restores linear induction variables for LSR.
+func (f *irFunc) foldSelectBranches() bool {
+	changed := false
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.term != irTermBranch || b.termCond == railIRNoVal || b.succ0 == b.succ1 || b.succ0 == railIRNoBlock || b.succ1 == railIRNoBlock {
+			continue
+		}
+		tc := &f.nodes[b.termCond]
+		if !tc.dead {
+			var sel *irNode
+			var cmpOp irOp
+			var cmpK uint32
+			if tc.op == irSelect {
+				sel = tc
+			} else if tc.op == irI32Eqz && tc.arg0 != railIRNoVal && !f.nodes[tc.arg0].dead && f.nodes[tc.arg0].op == irSelect {
+				sel = &f.nodes[tc.arg0]
+				cmpOp = irI32Eqz
+			} else if (tc.op == irI32Eq || tc.op == irI32Ne) && tc.arg0 != railIRNoVal && tc.arg1 != railIRNoVal {
+				if !f.nodes[tc.arg0].dead && f.nodes[tc.arg0].op == irSelect && f.nodes[tc.arg1].op == irConstI32 {
+					sel = &f.nodes[tc.arg0]
+					cmpOp = tc.op
+					cmpK = uint32(f.nodes[tc.arg1].imm64)
+				} else if !f.nodes[tc.arg1].dead && f.nodes[tc.arg1].op == irSelect && f.nodes[tc.arg0].op == irConstI32 {
+					sel = &f.nodes[tc.arg1]
+					cmpOp = tc.op
+					cmpK = uint32(f.nodes[tc.arg0].imm64)
+				}
+			}
+			if sel != nil && sel.arg0 != railIRNoVal && sel.arg1 != railIRNoVal && sel.arg2 != railIRNoVal &&
+				f.nodes[sel.arg0].op == irConstI32 && f.nodes[sel.arg1].op == irConstI32 &&
+				!f.nodes[sel.arg2].dead && f.nodes[sel.arg2].typ == mtI32 {
+				cT := uint32(f.nodes[sel.arg0].imm64)
+				cF := uint32(f.nodes[sel.arg1].imm64)
+				eval := func(v uint32) bool {
+					switch cmpOp {
+					case 0:
+						return v != 0
+					case irI32Eqz:
+						return v == 0
+					case irI32Eq:
+						return v == cmpK
+					case irI32Ne:
+						return v != cmpK
+					}
+					return false
+				}
+				tRes := eval(cT)
+				fRes := eval(cF)
+				if tRes && !fRes {
+					b.termCond = sel.arg2
+					changed = true
+				} else if !tRes && fRes {
+					b.termCond = sel.arg2
+					b.succ0, b.succ1 = b.succ1, b.succ0
+					changed = true
+				}
+			}
+		}
+
+		cond := b.termCond
+		if cond == railIRNoVal || f.nodes[cond].dead {
+			continue
+		}
+		for side := 0; side < 2; side++ {
+			succID := b.succ0
+			isTrue := true
+			if side == 1 {
+				succID = b.succ1
+				isTrue = false
+			}
+			if succID == railIRNoBlock || succID == bid {
+				continue
+			}
+			sb := &f.blocks[succID]
+			for _, pnid := range sb.phis {
+				pnd := &f.nodes[pnid]
+				if pnd.dead || pnd.op != irPhi {
+					continue
+				}
+				pd := &f.phis[pnd.arg0]
+				for k := uint16(0); k < pd.inCount; k++ {
+					inp := &f.phiInputs[pd.inStart+uint32(k)]
+					if inp.pred == bid && inp.val != railIRNoVal && int(inp.val) < len(f.nodes) {
+						vn := &f.nodes[inp.val]
+						if !vn.dead && vn.op == irSelect && vn.arg2 == cond {
+							if isTrue {
+								inp.val = vn.arg0
+							} else {
+								inp.val = vn.arg1
+							}
+							changed = true
+						}
+					}
+				}
+			}
+			if len(sb.preds) == 1 && sb.preds[0] == bid {
+				spec := func(v uint16) uint16 {
+					if v != railIRNoVal && int(v) < len(f.nodes) {
+						vn := &f.nodes[v]
+						if !vn.dead && vn.op == irSelect && vn.arg2 == cond {
+							changed = true
+							if isTrue {
+								return vn.arg0
+							}
+							return vn.arg1
+						}
+					}
+					return v
+				}
+				if sb.termCond != railIRNoVal {
+					sb.termCond = spec(sb.termCond)
+				}
+				for _, nid := range sb.nodes {
+					nd := &f.nodes[nid]
+					if !nd.dead && nd.op != irPhi && !nd.op.isConst() {
+						f.remapNodeArgs(nd, spec)
+					}
+				}
+				for s2i := 0; s2i < 2; s2i++ {
+					s2 := sb.succ0
+					if s2i == 1 {
+						s2 = sb.succ1
+					}
+					if s2 == railIRNoBlock || (s2i == 1 && s2 == sb.succ0) {
+						continue
+					}
+					s2b := &f.blocks[s2]
+					for _, pnid := range s2b.phis {
+						pnd := &f.nodes[pnid]
+						if pnd.dead || pnd.op != irPhi {
+							continue
+						}
+						pd := &f.phis[pnd.arg0]
+						for k := uint16(0); k < pd.inCount; k++ {
+							inp := &f.phiInputs[pd.inStart+uint32(k)]
+							if inp.pred == succID {
+								inp.val = spec(inp.val)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return changed
+}
+
 func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 	if len(f.blocks) < 3 || len(f.rpo) < 3 {
 		return false
