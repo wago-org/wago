@@ -6106,10 +6106,6 @@ func tryCompileRailIR(
 		}
 		if ir.rotateTopTestedLoops(idomValid) {
 			idomValid = false
-			if ir.foldConstCmpSelectAndBranches() {
-				ir.rebuildPredsAndPrunePhis()
-				ir.mergeSinglePredBlocks()
-			}
 			ir.runDCE()
 		}
 		if ir.hoistPureLoopBoundsChecks(idomValid) {
