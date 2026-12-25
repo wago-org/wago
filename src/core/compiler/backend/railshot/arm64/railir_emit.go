@@ -10067,6 +10067,7 @@ func tryCompileRailIR(
 			ir.runDCE()
 		}
 	}
+	ir.splitLoopExitBackedgeVals()
 	ir.markPreRegAllocFusions()
 	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI, roModGlobals); err != nil {
 		return nil, nil, 0, err

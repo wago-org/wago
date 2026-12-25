@@ -14689,7 +14689,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 							// before iv.start (e.g. i_next = phi_i + 1) and tgt is not live-out of
 							// iv's block. Reuse tgt's register directly!
 							tgtC := valToCross[tgt]
-							if denseLiveness && (tgtC == railIRNoVal || (liveOut[int(ivBlk)*crossWords+int(tgtC>>6)]&(uint64(1)<<(tgtC&63))) == 0) {
+							if tgtC == railIRNoVal || (denseLiveness && (liveOut[int(ivBlk)*crossWords+int(tgtC>>6)]&(uint64(1)<<(tgtC&63))) == 0) {
 								for ai := range active {
 									if active[ai].val == tgt && active[ai].reg == hr {
 										f.nodes[iv.val].physReg = hr
@@ -20321,5 +20321,212 @@ func (f *irFunc) dupTinyLoopLatches() {
 	}
 	if changed {
 		f.computeRPO()
+	}
+}
+
+// splitLoopExitBackedgeVals inserts LCSSA irCopy nodes in the unique dedicated
+// exit block of single-block call-free loops for any loop-carried backedge
+// value that also escapes beyond the exit block (e.g. across subsequent loops
+// or calls). Splitting the live range at loop exit lets the inner loop's
+// backedge value coalesce directly into its header Phi register instead of
+// spilling and reloading on every iteration of the inner loop.
+func (f *irFunc) splitLoopExitBackedgeVals() {
+	if !f.hasAnyLoop || len(f.phis) == 0 || len(f.nodes) >= railIRMaxNodes-64 {
+		return
+	}
+	nNodes := len(f.nodes)
+	nBlks := len(f.blocks)
+	var candHdr, candExit []uint16
+	nCands := 0
+
+	for _, hdrID := range f.rpo {
+		hdr := &f.blocks[hdrID]
+		if !hdr.isLoopHdr || len(hdr.phis) == 0 || hdr.term != irTermBranch {
+			continue
+		}
+		var exitID uint16 = railIRNoBlock
+		if hdr.succ0 == hdrID && hdr.succ1 != hdrID && hdr.succ1 != railIRNoBlock {
+			exitID = hdr.succ1
+		} else if hdr.succ1 == hdrID && hdr.succ0 != hdrID && hdr.succ0 != railIRNoBlock {
+			exitID = hdr.succ0
+		} else {
+			continue
+		}
+		eb := &f.blocks[exitID]
+		if len(eb.preds) != 1 || eb.preds[0] != hdrID || len(eb.phis) != 0 {
+			continue
+		}
+		hasCall := false
+		for _, nid := range hdr.nodes {
+			op := f.nodes[nid].op
+			if !f.nodes[nid].dead && (op == irCall || op == irCallIndirect) {
+				hasCall = true
+				break
+			}
+		}
+		if hasCall {
+			continue
+		}
+		for _, pnid := range hdr.phis {
+			pnd := &f.nodes[pnid]
+			if pnd.dead || pnd.op != irPhi {
+				continue
+			}
+			pd := &f.phis[pnd.arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				inp := f.phiInputs[pd.inStart+uint32(k)]
+				if inp.pred != hdrID || inp.val == railIRNoVal || int(inp.val) >= nNodes {
+					continue
+				}
+				vn := &f.nodes[inp.val]
+				if vn.dead || vn.block != hdrID || vn.op.isConst() ||
+					vn.op == irPhi || vn.op == irParam || vn.op == irHostBase || vn.op == irHostConstBase ||
+					vn.typ == mtNone || vn.typ == mtV128 {
+					continue
+				}
+				if candHdr == nil {
+					candHdr = make([]uint16, nNodes)
+					candExit = make([]uint16, nNodes)
+					for i := range candHdr {
+						candHdr[i] = railIRNoBlock
+						candExit[i] = railIRNoBlock
+					}
+				}
+				if candHdr[inp.val] == railIRNoBlock {
+					candHdr[inp.val] = hdrID
+					candExit[inp.val] = exitID
+					nCands++
+				}
+			}
+		}
+	}
+	if nCands == 0 {
+		return
+	}
+
+	escapes := make([]bool, nNodes)
+	anyEsc := false
+	markUse := func(v, bid uint16) {
+		if v == railIRNoVal || int(v) >= nNodes {
+			return
+		}
+		ch := candHdr[v]
+		if ch != railIRNoBlock && bid != ch && bid != candExit[v] {
+			if !escapes[v] {
+				escapes[v] = true
+				anyEsc = true
+			}
+		}
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.termCond != railIRNoVal {
+			markUse(b.termCond, bid)
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() || nd.op == irPhi {
+				continue
+			}
+			args, nA, extra := f.nodeArgs(nd)
+			for i := 0; i < nA; i++ {
+				markUse(args[i], bid)
+			}
+			for _, ev := range extra {
+				markUse(ev, bid)
+			}
+		}
+		for _, pnid := range b.phis {
+			pnd := &f.nodes[pnid]
+			if pnd.dead || pnd.op != irPhi {
+				continue
+			}
+			pd := &f.phis[pnd.arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				inp := f.phiInputs[pd.inStart+uint32(k)]
+				if inp.val != railIRNoVal && int(inp.val) < nNodes {
+					ch := candHdr[inp.val]
+					if ch != railIRNoBlock && inp.pred != ch && inp.pred != railIRNoBlock {
+						if !escapes[inp.val] {
+							escapes[inp.val] = true
+							anyEsc = true
+						}
+					}
+				}
+			}
+		}
+	}
+	if !anyEsc {
+		return
+	}
+
+	remap := make([]uint16, nNodes)
+	for i := range remap {
+		remap[i] = railIRNoVal
+	}
+	exitCopies := make([][]uint16, nBlks)
+	for v := 0; v < nNodes; v++ {
+		if !escapes[v] {
+			continue
+		}
+		if len(f.nodes) >= railIRMaxNodes-32 {
+			break
+		}
+		ex := candExit[v]
+		vn := &f.nodes[v]
+		cID := uint16(len(f.nodes))
+		f.nodes = append(f.nodes, irNode{
+			op: irCopy, typ: vn.typ, isGCRef: vn.isGCRef,
+			arg0: uint16(v), arg1: railIRNoVal, arg2: railIRNoVal,
+			block: ex, physReg: regNone, homeSlot: railIRNoSlot,
+		})
+		remap[v] = cID
+		exitCopies[ex] = append(exitCopies[ex], cID)
+	}
+
+	for ex, copies := range exitCopies {
+		if len(copies) == 0 {
+			continue
+		}
+		eb := &f.blocks[ex]
+		oldLen := len(eb.nodes)
+		nAdd := len(copies)
+		eb.nodes = append(eb.nodes, copies...)
+		copy(eb.nodes[nAdd:], eb.nodes[:oldLen])
+		copy(eb.nodes[:nAdd], copies)
+	}
+
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		sub := func(v uint16) uint16 {
+			if v != railIRNoVal && int(v) < nNodes && remap[v] != railIRNoVal && bid != candHdr[v] {
+				return remap[v]
+			}
+			return v
+		}
+		if b.termCond != railIRNoVal {
+			b.termCond = sub(b.termCond)
+		}
+		startIdx := len(exitCopies[bid])
+		for ni := startIdx; ni < len(b.nodes); ni++ {
+			nd := &f.nodes[b.nodes[ni]]
+			if !nd.dead && nd.op != irPhi {
+				f.remapNodeArgs(nd, sub)
+			}
+		}
+		for _, pnid := range b.phis {
+			pnd := &f.nodes[pnid]
+			if pnd.dead || pnd.op != irPhi {
+				continue
+			}
+			pd := &f.phis[pnd.arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				inp := &f.phiInputs[pd.inStart+uint32(k)]
+				v := inp.val
+				if v != railIRNoVal && int(v) < nNodes && remap[v] != railIRNoVal && inp.pred != candHdr[v] {
+					inp.val = remap[v]
+				}
+			}
+		}
 	}
 }
