@@ -1482,7 +1482,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if err != nil {
 				return errRailIRFallback
 			}
-			if err := b.lowerCall(int(idx)); err != nil {
+			if err := b.lowerCall(int(idx), b.isColdCallSite(r)); err != nil {
 				return err
 			}
 
@@ -2531,7 +2531,45 @@ func sigFitsRailIRWrapperABI(ft *wasm.CompType) bool {
 	return true
 }
 
-func (b *irBuilder) lowerCall(globalIdx int) error {
+// isColdCallSite peeks at the opcode immediately following a `call` to detect
+// cold exception/panic/loop-exiting call sites (unreachable, return inside a
+// loop, or br exiting an enclosing loop). Avoids bloating callers with 30x
+// inlined copies of multi-call throw/panic handlers.
+func (b *irBuilder) isColdCallSite(r *wasm.Reader) bool {
+	if r == nil {
+		return false
+	}
+	next, ok := r.Peek()
+	if !ok {
+		return false
+	}
+	switch next {
+	case 0x00: // unreachable
+		return true
+	case 0x0f: // return inside a loop
+		return b.loopDepth > 0
+	case 0x0c: // br <depth> exiting an enclosing loop
+		if b.loopDepth == 0 {
+			return false
+		}
+		saved := r.Offset()
+		_, _ = r.Byte()
+		depth, err := r.U32()
+		_ = r.JumpTo(saved)
+		if err != nil || int(depth) >= len(b.ctrl) {
+			return false
+		}
+		targetIdx := len(b.ctrl) - 1 - int(depth)
+		for i := len(b.ctrl) - 1; i > targetIdx; i-- {
+			if b.ctrl[i].kind == 2 { // loop
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	localIdx := globalIdx - b.importedFuncs
 	if localIdx < 0 || localIdx >= len(b.m.Code) {
 		return errRailIRFallback // imports fall back to Level 1
@@ -2616,6 +2654,9 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 				(calleeLoops > 0 && calleeCalls == 0 && b.inlineDepth == 0 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 256) || len(c.BodyBytes) <= 160)) ||
 				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && (b.inlineDepth < 2 || (b.inlineDepth < 3 && len(c.BodyBytes) <= 96)) && (b.loopDepth > 0 || b.inHotCaller) && len(c.BodyBytes) <= 224) ||
 				(calleeCalls > 2 && calleeCalls <= 8 && calleeLoops == 0 && b.inlineDepth < 2 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 224) || (b.inHotCaller && len(c.BodyBytes) <= 160))))
+			if coldSite && (calleeCalls != 0 || calleeLoops != 0 || len(c.BodyBytes) > 32) {
+				allowThis = false
+			}
 			if allowThis {
 				p := len(ft.Params)
 				nLoc := p
@@ -2752,7 +2793,7 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	// Partial inlining (guarded fast-path outlining): for a larger callee whose
 	// top-level body is `if (pure_guard(args)) { slow_body } [else { fast }] epilogue`,
 	// inline only the cheap guard and branch to `call callee(args)` on the cold path.
-	if !b.v6GCMode && b.allowInline && b.inlineDepth < 3 && b.inlineNodes < maxInlineNodes &&
+	if !coldSite && !b.v6GCMode && b.allowInline && b.inlineDepth < 3 && b.inlineNodes < maxInlineNodes &&
 		len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks &&
 		localIdx != b.funcIdx && len(b.m.Code[localIdx].BodyBytes) > 80 && len(b.m.Code[localIdx].BodyBytes) <= 2048 {
 		isRec := false
@@ -3335,7 +3376,7 @@ func (b *irBuilder) lowerCallRef(r *wasm.Reader) error {
 						return err
 					}
 				}
-				return b.lowerCall(b.importedFuncs + targets[0])
+				return b.lowerCall(b.importedFuncs+targets[0], false)
 			}
 			// Bimorphic: both targets must be small call-free, loop-free leaves.
 			t0, t1 := targets[0], targets[1]
@@ -3400,7 +3441,7 @@ func (b *irBuilder) lowerCallRef(r *wasm.Reader) error {
 					for _, a := range args {
 						b.pushVal(a)
 					}
-					if err := b.lowerCall(b.importedFuncs + t0); err != nil {
+					if err := b.lowerCall(b.importedFuncs+t0, false); err != nil {
 						return err
 					}
 					var res0 uint16 = railIRNoVal
@@ -3426,7 +3467,7 @@ func (b *irBuilder) lowerCallRef(r *wasm.Reader) error {
 					for _, a := range args {
 						b.pushVal(a)
 					}
-					if err := b.lowerCall(b.importedFuncs + t1); err != nil {
+					if err := b.lowerCall(b.importedFuncs+t1, false); err != nil {
 						return err
 					}
 					var res1 uint16 = railIRNoVal
