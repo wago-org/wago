@@ -910,7 +910,7 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 			if nRIVs == 0 {
 				return false
 			}
-			if _, _, _, _, okL := matchSIMDMapMemAddr(f, nd, &rIVs, nRIVs, inLoop, eb); !okL {
+			if _, _, _, _, okL := matchSIMDMapMemAddr(f, nd, &rIVs, nRIVs, inLoop, eb, 1); !okL {
 				return false
 			}
 			if nSeen >= len(seen) {
@@ -1245,7 +1245,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				rUseB[nRIVs] = true
 				nRIVs++
 			}
-			ivk, bn, addC, lmo, okL := matchSIMDMapMemAddr(e.ir, nd, &rIVs, nRIVs, inLoop, eb)
+			ivk, bn, addC, lmo, okL := matchSIMDMapMemAddr(e.ir, nd, &rIVs, nRIVs, inLoop, eb, 1)
 			if !okL {
 				dagOK = false
 				return -1
