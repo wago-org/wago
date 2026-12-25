@@ -6161,6 +6161,9 @@ func tryCompileRailIR(
 					ir.runLocalCSE()
 				}
 			}
+			if ir.peepholeKnownNonNeg() {
+				ir.runDCE()
+			}
 		}
 		if ir.foldConstantBoolLoopPhis() {
 			ir.foldUnrolledConstants()

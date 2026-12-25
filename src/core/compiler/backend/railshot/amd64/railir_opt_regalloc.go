@@ -2633,16 +2633,26 @@ func (f *irFunc) promoteLoopMemScalars(
 			return railIRNoVal, 0, false
 		}
 		base := arg0
-		off := uint64(imm32)
+		off := uint64(imm32) + 0x10000
 		bn := &f.nodes[base]
 		if bn.op == irI32Add && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal {
 			a0, a1 := &f.nodes[bn.arg0], &f.nodes[bn.arg1]
+			if a1.op == irConstI32 && !a0.op.isConst() {
+				if sc := int32(a1.imm64); sc >= -0x10000 && sc <= 0x10000 {
+					base = bn.arg0
+					off = uint64(int64(off) + int64(sc))
+				}
+			} else if a0.op == irConstI32 && !a1.op.isConst() {
+				if sc := int32(a0.imm64); sc >= -0x10000 && sc <= 0x10000 {
+					base = bn.arg1
+					off = uint64(int64(off) + int64(sc))
+				}
+			}
+		} else if bn.op == irI32Sub && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal {
+			a0, a1 := &f.nodes[bn.arg0], &f.nodes[bn.arg1]
 			if a1.op == irConstI32 && !a0.op.isConst() && uint32(a1.imm64) <= 0x10000 {
 				base = bn.arg0
-				off += uint64(uint32(a1.imm64))
-			} else if a0.op == irConstI32 && !a1.op.isConst() && uint32(a0.imm64) <= 0x10000 {
-				base = bn.arg1
-				off += uint64(uint32(a0.imm64))
+				off -= uint64(uint32(a1.imm64))
 			}
 		}
 		if !isInv(base) || f.nodes[base].op.isConst() {
@@ -2790,12 +2800,51 @@ func (f *irFunc) promoteLoopMemScalars(
 			continue
 		}
 
-		vInit := uint16(len(f.nodes))
-		f.nodes = append(f.nodes, irNode{
-			op: irLoad, typ: c.key.typ, sub: c.key.sub, arg0: c.rawArg0, arg1: railIRNoVal,
-			arg2: railIRNoVal, imm32: c.rawImm32, block: preID, physReg: regNone, homeSlot: railIRNoSlot,
-		})
-		pre.nodes = append(pre.nodes, vInit)
+		vInit := uint16(railIRNoVal)
+		scanBlk := preID
+		for hop := 0; hop < 2 && vInit == railIRNoVal; hop++ {
+			sb := &f.blocks[scanBlk]
+			blocked := false
+			for pi := len(sb.nodes) - 1; pi >= 0; pi-- {
+				pnd := &f.nodes[sb.nodes[pi]]
+				if pnd.dead {
+					continue
+				}
+				if pnd.op == irCall || pnd.op == irCallIndirect || pnd.op == irMemCopy || pnd.op == irMemFill || pnd.op == irMemGrow {
+					blocked = true
+					break
+				}
+				if pnd.op != irStore {
+					continue
+				}
+				oBase, oOff, cok := canonMem(pnd.arg0, pnd.imm32)
+				if !cok || oBase != c.key.base {
+					blocked = true
+					break
+				}
+				if oOff == c.key.off && pnd.sub == c.key.sub && pnd.arg1 != railIRNoVal && f.nodes[pnd.arg1].typ == c.key.typ {
+					vInit = pnd.arg1
+					break
+				}
+				oEnd := oOff + uint64(irMemSizeBytes(pnd.sub))
+				if cEnd > 0x1000_0000 || oEnd > 0x1000_0000 || !(oEnd <= cStart || cEnd <= oOff) {
+					blocked = true
+					break
+				}
+			}
+			if blocked || vInit != railIRNoVal || len(sb.preds) != 1 || sb.preds[0] == scanBlk {
+				break
+			}
+			scanBlk = sb.preds[0]
+		}
+		if vInit == railIRNoVal {
+			vInit = uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op: irLoad, typ: c.key.typ, sub: c.key.sub, arg0: c.rawArg0, arg1: railIRNoVal,
+				arg2: railIRNoVal, imm32: c.rawImm32, block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+			})
+			pre.nodes = append(pre.nodes, vInit)
+		}
 
 		vPhi := uint16(len(f.nodes))
 		phiIdx := uint16(len(f.phis))
@@ -2910,6 +2959,9 @@ func (f *irFunc) promoteLoopMemScalars(
 			inp := &f.phiInputs[p.inStart+uint32(k)]
 			inp.val = sub(inp.val)
 		}
+	}
+	if f.peepholeKnownNonNeg() {
+		f.runDCE()
 	}
 	return false
 }
@@ -3304,18 +3356,29 @@ func (f *irFunc) promoteDiamondLoopMemScalars(
 		}
 		base := arg0
 		var addK uint32
-		off := uint64(imm32)
+		off := uint64(imm32) + 0x10000
 		bn := &f.nodes[base]
 		if bn.op == irI32Add && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal {
 			a0, a1 := &f.nodes[bn.arg0], &f.nodes[bn.arg1]
+			if a1.op == irConstI32 && !a0.op.isConst() {
+				if sc := int32(a1.imm64); sc >= -0x10000 && sc <= 0x10000 {
+					base = bn.arg0
+					addK = uint32(sc)
+					off = uint64(int64(off) + int64(sc))
+				}
+			} else if a0.op == irConstI32 && !a1.op.isConst() {
+				if sc := int32(a0.imm64); sc >= -0x10000 && sc <= 0x10000 {
+					base = bn.arg1
+					addK = uint32(sc)
+					off = uint64(int64(off) + int64(sc))
+				}
+			}
+		} else if bn.op == irI32Sub && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal {
+			a0, a1 := &f.nodes[bn.arg0], &f.nodes[bn.arg1]
 			if a1.op == irConstI32 && !a0.op.isConst() && uint32(a1.imm64) <= 0x10000 {
 				base = bn.arg0
-				addK = uint32(a1.imm64)
-				off += uint64(addK)
-			} else if a0.op == irConstI32 && !a1.op.isConst() && uint32(a0.imm64) <= 0x10000 {
-				base = bn.arg1
-				addK = uint32(a0.imm64)
-				off += uint64(addK)
+				addK = uint32(-int32(uint32(a1.imm64)))
+				off -= uint64(uint32(a1.imm64))
 			}
 		}
 		if !isInv(base) || f.nodes[base].op.isConst() {
@@ -3510,12 +3573,51 @@ func (f *irFunc) promoteDiamondLoopMemScalars(
 			addrArg = addID
 		}
 
-		vInit := uint16(len(f.nodes))
-		f.nodes = append(f.nodes, irNode{
-			op: irLoad, typ: c.key.typ, sub: c.key.sub, arg0: addrArg, arg1: railIRNoVal,
-			arg2: railIRNoVal, imm32: c.rawImm32, block: preID, physReg: regNone, homeSlot: railIRNoSlot,
-		})
-		pre.nodes = append(pre.nodes, vInit)
+		vInit := uint16(railIRNoVal)
+		scanBlk := preID
+		for hop := 0; hop < 2 && vInit == railIRNoVal; hop++ {
+			sb := &f.blocks[scanBlk]
+			blocked := false
+			for pi := len(sb.nodes) - 1; pi >= 0; pi-- {
+				pnd := &f.nodes[sb.nodes[pi]]
+				if pnd.dead {
+					continue
+				}
+				if pnd.op == irCall || pnd.op == irCallIndirect || pnd.op == irMemCopy || pnd.op == irMemFill || pnd.op == irMemGrow {
+					blocked = true
+					break
+				}
+				if pnd.op != irStore {
+					continue
+				}
+				oBase, _, oOff, cok := canonMem(pnd.arg0, pnd.imm32)
+				if !cok || oBase != c.key.base {
+					blocked = true
+					break
+				}
+				if oOff == c.key.off && pnd.sub == c.key.sub && pnd.arg1 != railIRNoVal && f.nodes[pnd.arg1].typ == c.key.typ {
+					vInit = pnd.arg1
+					break
+				}
+				oEnd := oOff + uint64(irMemSizeBytes(pnd.sub))
+				if cEnd > 0x1000_0000 || oEnd > 0x1000_0000 || !(oEnd <= cStart || cEnd <= oOff) {
+					blocked = true
+					break
+				}
+			}
+			if blocked || vInit != railIRNoVal || len(sb.preds) != 1 || sb.preds[0] == scanBlk {
+				break
+			}
+			scanBlk = sb.preds[0]
+		}
+		if vInit == railIRNoVal {
+			vInit = uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op: irLoad, typ: c.key.typ, sub: c.key.sub, arg0: addrArg, arg1: railIRNoVal,
+				arg2: railIRNoVal, imm32: c.rawImm32, block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+			})
+			pre.nodes = append(pre.nodes, vInit)
+		}
 
 		vPhi := uint16(len(f.nodes))
 		phiIdx := uint16(len(f.phis))

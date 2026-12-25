@@ -2785,12 +2785,47 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		} else if st := getPosStep(in0.val, 0); st > 0 {
 			initVal, nextVal, backPred, step = in1.val, in0.val, in0.pred, st
 		} else {
+			resolveCopy := func(v uint16) uint16 {
+				for steps := 0; steps < 6 && v != railIRNoVal && int(v) < nNodes; steps++ {
+					vn := &f.nodes[v]
+					if vn.op == irCopy && vn.arg0 != railIRNoVal {
+						v = vn.arg0
+					} else if vn.op == irSelect && vn.arg0 != railIRNoVal && vn.arg0 == vn.arg1 {
+						v = vn.arg0
+					} else if vn.op == irPhi {
+						pd := &f.phis[vn.arg0]
+						same := uint16(railIRNoVal)
+						ok := pd.inCount > 0
+						for k := uint16(0); k < pd.inCount; k++ {
+							iv := f.phiInputs[pd.inStart+uint32(k)].val
+							if iv == v {
+								continue
+							}
+							if same == railIRNoVal {
+								same = iv
+							} else if same != iv {
+								ok = false
+								break
+							}
+						}
+						if ok && same != railIRNoVal {
+							v = same
+						} else {
+							break
+						}
+					} else {
+						break
+					}
+				}
+				return v
+			}
 			isNonNegShrink := func(v uint16) bool {
+				v = resolveCopy(v)
 				if v == railIRNoVal || int(v) >= nNodes {
 					return false
 				}
 				sn := &f.nodes[v]
-				if sn.dead || sn.arg0 != phiID {
+				if sn.dead || resolveCopy(sn.arg0) != phiID {
 					return false
 				}
 				switch sn.op {
@@ -2801,11 +2836,87 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 				}
 				return false
 			}
-			if isNonNegShrink(in1.val) && in0.val != railIRNoVal && int(in0.val) < nNodes && ub[in0.val] >= 0 {
-				return ub[in0.val], true
+			edgeProvesNonNeg := func(predID, targetVal uint16) bool {
+				targetVal = resolveCopy(targetVal)
+				if predID == railIRNoBlock || int(predID) >= len(f.blocks) || targetVal == railIRNoVal {
+					return false
+				}
+				childID := bid
+				pb := &f.blocks[predID]
+				if pb.term == irTermJump && len(pb.preds) == 1 && pb.preds[0] != predID {
+					childID = predID
+					predID = pb.preds[0]
+					pb = &f.blocks[predID]
+				}
+				if pb.term != irTermBranch || pb.termCond == railIRNoVal || pb.succ0 == pb.succ1 || (pb.succ0 != childID && pb.succ1 != childID) {
+					return false
+				}
+				var check func(cid uint16, wantTrue bool, depth int) bool
+				check = func(cid uint16, wantTrue bool, depth int) bool {
+					cid = resolveCopy(cid)
+					if depth > 4 || cid == railIRNoVal || int(cid) >= nNodes {
+						return false
+					}
+					cn := &f.nodes[cid]
+					if cn.dead {
+						return false
+					}
+					if wantTrue && cn.op == irI32And {
+						return check(cn.arg0, true, depth+1) || check(cn.arg1, true, depth+1)
+					}
+					if !wantTrue && cn.op == irI32Or {
+						return check(cn.arg0, false, depth+1) || check(cn.arg1, false, depth+1)
+					}
+					if cn.op == irI32Eqz {
+						return check(cn.arg0, !wantTrue, depth+1)
+					}
+					if cn.op == irI32Ne && cn.arg1 != railIRNoVal && int(cn.arg1) < nNodes && f.nodes[cn.arg1].op == irConstI32 && f.nodes[cn.arg1].imm64 == 0 {
+						return check(cn.arg0, wantTrue, depth+1)
+					}
+					if cn.op == irI32Eq && cn.arg1 != railIRNoVal && int(cn.arg1) < nNodes && f.nodes[cn.arg1].op == irConstI32 && f.nodes[cn.arg1].imm64 == 0 {
+						return check(cn.arg0, !wantTrue, depth+1)
+					}
+					op := cn.op
+					if !wantTrue {
+						op = invertIntCmpOp(op)
+					}
+					if cn.arg0 == railIRNoVal || cn.arg1 == railIRNoVal {
+						return false
+					}
+					a0, a1 := resolveCopy(cn.arg0), resolveCopy(cn.arg1)
+					var rhs uint16
+					if a0 == targetVal {
+						rhs = a1
+					} else if a1 == targetVal {
+						rhs = a0
+						op = swapIntCmpOp(op)
+					} else {
+						return false
+					}
+					if int(rhs) >= nNodes || f.nodes[rhs].op != irConstI32 {
+						return false
+					}
+					c := int32(f.nodes[rhs].imm64)
+					return (op == irI32GtS && c >= -1) || (op == irI32GeS && c >= 0)
+				}
+				return check(pb.termCond, pb.succ0 == childID, 0)
 			}
-			if isNonNegShrink(in0.val) && in1.val != railIRNoVal && int(in1.val) < nNodes && ub[in1.val] >= 0 {
-				return ub[in1.val], true
+			in0v, in1v := resolveCopy(in0.val), resolveCopy(in1.val)
+			if isNonNegShrink(in1v) && in0v != railIRNoVal && int(in0v) < nNodes {
+				if ub[in0v] >= 0 {
+					return ub[in0v], true
+				}
+				if edgeProvesNonNeg(in0.pred, in0v) {
+					return 0x7fffffff, true
+				}
+			}
+			if isNonNegShrink(in0v) && in1v != railIRNoVal && int(in1v) < nNodes {
+				if ub[in1v] >= 0 {
+					return ub[in1v], true
+				}
+				if edgeProvesNonNeg(in1.pred, in1v) {
+					return 0x7fffffff, true
+				}
 			}
 			return -1, false
 		}

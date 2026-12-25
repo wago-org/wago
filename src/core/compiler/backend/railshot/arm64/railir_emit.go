@@ -1757,9 +1757,16 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 		} else {
 			cc = e.emitCondCompareToFlags(a1, cc1, false)
 		}
-		d := e.destGP(nd, X1)
-		a.Cset32(d, cc)
-		e.commitGP(nd, d)
+		if e.flagsOnly == nil || !e.flagsOnly[e.curEmitNode] {
+			d := e.destGP(nd, X1)
+			a.Cset32(d, cc)
+			e.commitGP(nd, d)
+		}
+		if e.curEmitNode != railIRNoVal {
+			e.flagsBoolValid = true
+			e.flagsBoolNode = e.curEmitNode
+			e.flagsBoolCond = cc
+		}
 		return true
 	}
 
@@ -9562,6 +9569,9 @@ func tryCompileRailIR(
 					ir.runDCE()
 					ir.runLocalCSE()
 				}
+			}
+			if ir.peepholeKnownNonNeg() {
+				ir.runDCE()
 			}
 		}
 		if ir.foldConstantBoolLoopPhis() {
