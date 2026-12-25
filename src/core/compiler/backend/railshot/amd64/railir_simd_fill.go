@@ -531,8 +531,8 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		return plan, true
 	}
 
-	// Multi-store contiguous zero-fill loop (e.g. 2x/4x/8x/16x store(ptr + off, 0); ptr += 16/32).
-	if isCountDn || twoBlock || ptrPhiID != railIRNoVal {
+	// Multi-store contiguous fill loop (e.g. 2x/4x/8x/16x store(ptr + off, val); ptr += 8/16/32).
+	if isCountDn || twoBlock {
 		return plan, false
 	}
 	st0 := &f.nodes[storeIDs[0]]
@@ -543,11 +543,18 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	if elemSz != 1 && elemSz != 2 && elemSz != 4 && elemSz != 8 {
 		return plan, false
 	}
-	if int64(nStores)*elemSz != absStep {
+	iterBytes := int64(nStores) * elemSz
+	addrTarget := idxPhiID
+	if ptrPhiID != railIRNoVal {
+		if ptrStep != iterBytes || (absStep != 1 && absStep != iterBytes) {
+			return plan, false
+		}
+		addrTarget = ptrPhiID
+	} else if iterBytes != absStep {
 		return plan, false
 	}
 	val0 := &f.nodes[st0.arg1]
-	if !val0.op.isConst() || val0.imm64 != 0 {
+	if val0.dead || (!val0.op.isConst() && (val0.block == hdrID || val0.block == bodyID)) {
 		return plan, false
 	}
 	var baseNode uint16 = railIRNoVal
@@ -559,10 +566,12 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 			return plan, false
 		}
 		vn := &f.nodes[st.arg1]
-		if !vn.op.isConst() || vn.imm64 != 0 {
-			return plan, false
+		if st.arg1 != st0.arg1 {
+			if !val0.op.isConst() || !vn.op.isConst() || vn.imm64 != val0.imm64 {
+				return plan, false
+			}
 		}
-		bn, bc, okA := f.matchSIMDConstFillAddr(st.arg0, idxPhiID, hdrID, bodyID, elemSz, elemSz, st.imm32)
+		bn, bc, okA := f.matchSIMDConstFillAddr(st.arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, st.imm32)
 		if !okA {
 			return plan, false
 		}
@@ -600,20 +609,20 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		twoBlock:  false,
 		idxPhiID:  idxPhiID,
 		idxNextID: idxNextID,
-		ptrPhiID:  railIRNoVal,
-		ptrNextID: railIRNoVal,
+		ptrPhiID:  ptrPhiID,
+		ptrNextID: ptrNextID,
 		step:      step,
 		cmpOp:     cmpOp,
 		limNode:   limNode,
 		isCountDn: false,
 		elemSz:    elemSz,
-		iterBytes: absStep,
+		iterBytes: iterBytes,
 		hostBase:  railIRNoVal,
 		baseNode:  baseNode,
 		baseConst: minConst,
 		valNode:   st0.arg1,
 	}
-	minT := int64(32) / (elemSz * int64(nStores))
+	minT := int64(32) / iterBytes
 	if minT < 1 {
 		minT = 1
 	}
@@ -773,13 +782,17 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	}
 	scaleShift := byte(0)
 	if absStep == 1 {
-		switch plan.elemSz {
+		switch plan.iterBytes {
 		case 2:
 			scaleShift = 1
 		case 4:
 			scaleShift = 2
 		case 8:
 			scaleShift = 3
+		case 16:
+			scaleShift = 4
+		case 32:
+			scaleShift = 5
 		}
 	}
 

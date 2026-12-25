@@ -30,6 +30,7 @@ type neonConstFillPlan struct {
 	isCountDn   bool
 	usesNextIdx bool // true when store address uses idxNext (e.g. countdown cnt = cnt-1; store(base + cnt))
 	elemSz      int64
+	iterBytes   int64  // bytes filled per scalar iteration (elemSz for 1-store, nStores*elemSz for multi-store)
 	storeFlags  uint8
 	hostBase    uint16 // optional loop-invariant irHostBase node (when storeFlags has irMemConstBaseFlag)
 	baseNode    uint16 // optional loop-invariant base GP node (railIRNoVal if none)
@@ -215,7 +216,7 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 	}
 
 	body := &f.blocks[bodyID]
-	if len(body.nodes) == 0 || len(body.nodes) > 24 {
+	if len(body.nodes) == 0 || len(body.nodes) > 48 {
 		return plan, false
 	}
 
@@ -319,8 +320,9 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 		}
 	}
 
-	// Scan body: must contain exactly 1 irStore, 0 loads, and no other side effects.
-	storeID := uint16(railIRNoVal)
+	// Scan body: collect 1..16 stores, 0 loads, no other side effects.
+	var storeIDs [16]uint16
+	nStores := 0
 	for _, nid := range body.nodes {
 		nd := &f.nodes[nid]
 		if nd.dead || nd.op.isConst() || nd.op == irNop {
@@ -328,20 +330,21 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 		}
 		switch nd.op {
 		case irStore:
-			if storeID != railIRNoVal {
+			if nStores >= len(storeIDs) {
 				return plan, false
 			}
-			storeID = nid
+			storeIDs[nStores] = nid
+			nStores++
 		case irI32Add, irI32Sub, irI32Mul, irI32Shl,
 			irI32Eq, irI32Ne, irI32LtU, irI32LtS, irI32GtU, irI32GtS, irI32LeU, irI32LeS, irI32GeU, irI32GeS, irI32Eqz:
 		default:
 			return plan, false
 		}
 	}
-	if storeID == railIRNoVal {
+	if nStores == 0 {
 		return plan, false
 	}
-	st := &f.nodes[storeID]
+	st := &f.nodes[storeIDs[0]]
 	stFlags := st.sub & irMemFlagMask
 	stSub := st.sub &^ irMemFlagMask
 	isConstBase := stFlags == irMemConstBaseFlag || stFlags == (irMemConstBaseFlag|irMemScaledIdxFlag)
@@ -442,47 +445,115 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 		targetID = idxNextID
 		usesNextIdx = true
 	}
+	iterBytes := int64(nStores) * elemSz
 	var baseNode uint16 = railIRNoVal
 	var hostBase uint16 = railIRNoVal
 	var baseConst uint32
-	if isConstBase {
-		// st.arg0 is index, st.arg2 is loop-invariant irHostBase.
-		if st.arg0 != targetID || st.arg2 == railIRNoVal || int(st.arg2) >= len(f.nodes) {
-			return plan, false
-		}
-		hb := &f.nodes[st.arg2]
-		if hb.dead || hb.block == hdrID || hb.block == bodyID {
-			return plan, false
-		}
-		scaled := (stFlags & irMemScaledIdxFlag) != 0
-		if scaled {
-			if absStep != 1 {
+	if nStores == 1 {
+		if isConstBase {
+			// st.arg0 is index, st.arg2 is loop-invariant irHostBase.
+			if st.arg0 != targetID || st.arg2 == railIRNoVal || int(st.arg2) >= len(f.nodes) {
 				return plan, false
 			}
-		} else {
-			if absStep != elemSz {
+			hb := &f.nodes[st.arg2]
+			if hb.dead || hb.block == hdrID || hb.block == bodyID {
 				return plan, false
 			}
-		}
-		hostBase = st.arg2
-		if hb.op == irHostConstBase {
-			// irHostConstBase already includes st.imm32 in the host pointer.
-			baseConst = 0
+			scaled := (stFlags & irMemScaledIdxFlag) != 0
+			if scaled {
+				if absStep != 1 {
+					return plan, false
+				}
+			} else {
+				if absStep != elemSz {
+					return plan, false
+				}
+			}
+			hostBase = st.arg2
+			if hb.op == irHostConstBase {
+				// irHostConstBase already includes st.imm32 in the host pointer.
+				baseConst = 0
+			} else {
+				baseConst = st.imm32
+			}
 		} else {
-			baseConst = st.imm32
+			var okAddr bool
+			baseNode, baseConst, okAddr = f.matchConstFillAddr(st.arg0, targetID, hdrID, bodyID, elemSz, absStep, st.imm32)
+			if !okAddr && isCountDn && ptrPhiID == railIRNoVal {
+				baseNode, baseConst, okAddr = f.matchConstFillAddr(st.arg0, idxPhiID, hdrID, bodyID, elemSz, absStep, st.imm32)
+				if okAddr {
+					baseConst += uint32(elemSz)
+				}
+			}
+			if !okAddr {
+				return plan, false
+			}
 		}
 	} else {
-		var okAddr bool
-		baseNode, baseConst, okAddr = f.matchConstFillAddr(st.arg0, targetID, hdrID, bodyID, elemSz, absStep, st.imm32)
-		if !okAddr && isCountDn && ptrPhiID == railIRNoVal {
-			baseNode, baseConst, okAddr = f.matchConstFillAddr(st.arg0, idxPhiID, hdrID, bodyID, elemSz, absStep, st.imm32)
-			if okAddr {
-				baseConst += uint32(elemSz)
-			}
-		}
-		if !okAddr {
+		// Multi-store contiguous fill loop (e.g. 2x/4x/8x/16x store(ptr + off, val); ptr += 8/16/32).
+		if isCountDn || twoBlock || stFlags != 0 {
 			return plan, false
 		}
+		if ptrPhiID != railIRNoVal {
+			if ptrStep != iterBytes {
+				return plan, false
+			}
+			idxAbsStep := step
+			if idxAbsStep < 0 {
+				idxAbsStep = -idxAbsStep
+			}
+			if idxAbsStep != 1 && idxAbsStep != iterBytes {
+				return plan, false
+			}
+		} else if absStep != iterBytes {
+			return plan, false
+		}
+		var minConst uint32
+		var offs [16]uint32
+		for i := 0; i < nStores; i++ {
+			si := &f.nodes[storeIDs[i]]
+			if (si.sub&irMemFlagMask) != 0 || int64(irMemSizeBytes(si.sub&^irMemFlagMask)) != elemSz {
+				return plan, false
+			}
+			if si.arg1 != st.arg1 {
+				vn := &f.nodes[si.arg1]
+				if !valNd.op.isConst() || !vn.op.isConst() || vn.imm64 != valNd.imm64 {
+					return plan, false
+				}
+			}
+			bn, bc, okA := f.matchConstFillAddr(si.arg0, targetID, hdrID, bodyID, elemSz, elemSz, si.imm32)
+			if !okA {
+				return plan, false
+			}
+			if i == 0 {
+				baseNode = bn
+				minConst = bc
+			} else {
+				if bn != baseNode {
+					return plan, false
+				}
+				if bc < minConst {
+					minConst = bc
+				}
+			}
+			offs[i] = bc
+		}
+		seen := uint32(0)
+		for i := 0; i < nStores; i++ {
+			d := offs[i] - minConst
+			if d%uint32(elemSz) != 0 {
+				return plan, false
+			}
+			slot := d / uint32(elemSz)
+			if slot >= uint32(nStores) {
+				return plan, false
+			}
+			seen |= 1 << slot
+		}
+		if seen != (uint32(1)<<uint32(nStores))-1 {
+			return plan, false
+		}
+		baseConst = minConst
 	}
 
 	// Reject tiny constant-trip loops (< 64/elemSz trips) so scalar full-unrolling
@@ -555,6 +626,7 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 		isCountDn:   isCountDn,
 		usesNextIdx: usesNextIdx,
 		elemSz:      elemSz,
+		iterBytes:   iterBytes,
 		storeFlags:  stFlags,
 		hostBase:    hostBase,
 		baseNode:    baseNode,
@@ -690,11 +762,15 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 	if absStep < 0 {
 		absStep = -absStep
 	}
-	if plan.elemSz%absStep != 0 {
+	iterBytes := plan.iterBytes
+	if iterBytes == 0 {
+		iterBytes = plan.elemSz
+	}
+	if iterBytes%absStep != 0 {
 		return fail()
 	}
 	scaleShift := uint8(0)
-	switch plan.elemSz / absStep {
+	switch iterBytes / absStep {
 	case 1:
 		scaleShift = 0
 	case 2:
@@ -703,6 +779,10 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 		scaleShift = 2
 	case 8:
 		scaleShift = 3
+	case 16:
+		scaleShift = 4
+	case 32:
+		scaleShift = 5
 	default:
 		return fail()
 	}
@@ -734,8 +814,8 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 	if ptrReg != regNone {
 		if plan.ptrStep == 1 {
 			ptrScaleShift = scaleShift
-		} else if plan.ptrStep < plan.elemSz {
-			switch plan.elemSz / plan.ptrStep {
+		} else if plan.ptrStep < iterBytes {
+			switch iterBytes / plan.ptrStep {
 			case 2:
 				ptrScaleShift = 1
 			case 4:
