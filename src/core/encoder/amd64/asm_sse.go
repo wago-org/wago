@@ -661,6 +661,9 @@ func (a *Asm) YPcmpgtq(d, x, y Reg) {
 func (a *Asm) YPabsb(d, x Reg) { a.vex3RRReservedL(vexMap0F38, 1, 0x1C, d, x, 1) }
 func (a *Asm) YPabsw(d, x Reg) { a.vex3RRReservedL(vexMap0F38, 1, 0x1D, d, x, 1) }
 func (a *Asm) YPabsd(d, x Reg) { a.vex3RRReservedL(vexMap0F38, 1, 0x1E, d, x, 1) }
+func (a *Asm) YPmovsxdq(d, x Reg) {
+	a.vex3RRReservedL(vexMap0F38, 1, 0x25, d, x, 1)
+}
 func (a *Asm) YPshufb(d, x, y Reg) {
 	a.vex3RRRMapL(vexMap0F38, 1, 0x00, d, x, y, 1)
 }

@@ -20,6 +20,9 @@ type rDagAccOp uint8
 
 const (
 	rDagAccSum rDagAccOp = iota + 1
+	rDagAccSumU64
+	rDagAccSumS64
+	rDagAccSumMulU64
 	rDagAccXor
 	rDagAccOr
 	rDagAccAnd
@@ -69,11 +72,12 @@ const (
 )
 
 type rDagAccSpec struct {
-	phiID    uint16
-	op       rDagAccOp
-	exprRoot uint16
-	condRoot uint16 // railIRNoVal if unconditional
-	condTrue bool   // true: update when cond!=0; false: update when cond==0
+	phiID     uint16
+	op        rDagAccOp
+	exprRoot  uint16
+	exprRoot2 uint16 // second i32 operand for rDagAccSumMulU64 (railIRNoVal otherwise)
+	condRoot  uint16 // railIRNoVal if unconditional
+	condTrue  bool   // true: update when cond!=0; false: update when cond==0
 }
 
 type simdReduceDAGPlan struct {
@@ -449,16 +453,16 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 		if bv == pnid {
 			continue
 		}
-		if pnd.typ != mtI32 || bv == railIRNoVal || int(bv) >= len(f.nodes) {
+		if (pnd.typ != mtI32 && pnd.typ != mtI64) || bv == railIRNoVal || int(bv) >= len(f.nodes) {
 			return plan, false
 		}
 		bn := &f.nodes[bv]
 		if bn.dead || !inLoop(bn.block) {
 			return plan, false
 		}
-		// Check if stepping Phi: i' = i + const(+1, +2, or +4).
+		// Check if stepping Phi: i' = i + const(+1, +2, +4, +8, +16).
 		step := int64(0)
-		if bn.op == irI32Add {
+		if pnd.typ == mtI32 && bn.op == irI32Add {
 			if bn.arg0 == pnid && f.nodes[bn.arg1].op == irConstI32 {
 				step = int64(int32(f.nodes[bn.arg1].imm64))
 			} else if bn.arg1 == pnid && f.nodes[bn.arg0].op == irConstI32 {
@@ -863,7 +867,96 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 		bn := &f.nodes[ap.backID]
 		var spec rDagAccSpec
 		spec.phiID = ap.id
+		spec.exprRoot2 = railIRNoVal
 		spec.condRoot = railIRNoVal
+		if f.nodes[ap.id].typ == mtI64 {
+			// Widening i64 accumulator: acc = i64.add(acc, ext(i32)) or acc = i64.add(acc, u64(a)*u64(b)).
+			if preUnroll > 1 {
+				return plan, false
+			}
+			updNode := bn
+			if bn.op == irSelect {
+				var updID uint16
+				if bn.arg1 == ap.id && bn.arg0 != ap.id {
+					updID = bn.arg0
+					spec.condTrue = true
+				} else if bn.arg0 == ap.id && bn.arg1 != ap.id {
+					updID = bn.arg1
+					spec.condTrue = false
+				} else {
+					return plan, false
+				}
+				if updID == railIRNoVal || int(updID) >= len(f.nodes) {
+					return plan, false
+				}
+				updNode = &f.nodes[updID]
+				if updNode.dead || !inLoop(updNode.block) {
+					return plan, false
+				}
+				spec.condRoot = bn.arg2
+			}
+			if updNode.op != irI64Add {
+				return plan, false
+			}
+			var rhs uint16
+			if updNode.arg0 == ap.id {
+				rhs = updNode.arg1
+			} else if updNode.arg1 == ap.id {
+				rhs = updNode.arg0
+			} else {
+				return plan, false
+			}
+			if rhs == railIRNoVal || int(rhs) >= len(f.nodes) || f.nodes[rhs].dead {
+				return plan, false
+			}
+			rn := &f.nodes[rhs]
+			if rn.typ == mtI32 {
+				// elimRedundantZeroExt may strip irI64ExtendI32U, leaving mtI32 directly.
+				spec.op = rDagAccSumU64
+				spec.exprRoot = rhs
+			} else {
+				switch rn.op {
+				case irI64ExtendI32U:
+					spec.op = rDagAccSumU64
+					spec.exprRoot = rn.arg0
+				case irI64ExtendI32S:
+					spec.op = rDagAccSumS64
+					spec.exprRoot = rn.arg0
+				case irI64Mul:
+					if spec.condRoot != railIRNoVal || rn.arg0 == railIRNoVal || rn.arg1 == railIRNoVal {
+						return plan, false
+					}
+					unwrapU32 := func(id uint16) (uint16, bool) {
+						if id == railIRNoVal || int(id) >= len(f.nodes) || f.nodes[id].dead {
+							return railIRNoVal, false
+						}
+						n := &f.nodes[id]
+						if n.op == irI64ExtendI32U && n.arg0 != railIRNoVal {
+							return n.arg0, true
+						}
+						if n.typ == mtI32 {
+							return id, true
+						}
+						return railIRNoVal, false
+					}
+					a0, ok0 := unwrapU32(rn.arg0)
+					a1, ok1 := unwrapU32(rn.arg1)
+					if !ok0 || !ok1 {
+						return plan, false
+					}
+					spec.op = rDagAccSumMulU64
+					spec.exprRoot = a0
+					spec.exprRoot2 = a1
+				default:
+					return plan, false
+				}
+			}
+			if spec.exprRoot == railIRNoVal || int(spec.exprRoot) >= len(f.nodes) {
+				return plan, false
+			}
+			plan.accs[i] = spec
+			continue
+		}
 		if aop, ok := matchAssocOp(bn.op); ok {
 			if bn.arg0 == ap.id {
 				if preUnroll > 1 {
@@ -1181,8 +1274,16 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 		if !checkDAG(plan.accs[i].exprRoot) {
 			return plan, false
 		}
+		if plan.accs[i].exprRoot2 != railIRNoVal && !checkDAG(plan.accs[i].exprRoot2) {
+			return plan, false
+		}
 		if plan.accs[i].condRoot != railIRNoVal && !checkDAG(plan.accs[i].condRoot) {
 			return plan, false
+		}
+		if (plan.accs[i].op == rDagAccSumU64 || plan.accs[i].op == rDagAccSumS64) && plan.accs[i].condRoot != railIRNoVal {
+			needScratch2 = true
+		} else if plan.accs[i].op == rDagAccSumMulU64 && plan.accs[i].exprRoot != plan.accs[i].exprRoot2 {
+			needScratch2 = true
 		}
 	}
 	if nLoads == 0 && !usesIdx {
@@ -1796,13 +1897,24 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	}
 
 	var exprIdx [4]int8
+	var expr2Idx [4]int8
 	var condIdx [4]int8
 	for i := 0; i < plan.nAcc; i++ {
 		exprIdx[i] = buildAsInt(plan.accs[i].exprRoot)
+		if plan.accs[i].exprRoot2 != railIRNoVal {
+			expr2Idx[i] = buildAsInt(plan.accs[i].exprRoot2)
+		} else {
+			expr2Idx[i] = -1
+		}
 		if plan.accs[i].condRoot != railIRNoVal {
 			condIdx[i] = buildAsMask(plan.accs[i].condRoot)
 		} else {
 			condIdx[i] = -1
+		}
+		if (plan.accs[i].op == rDagAccSumU64 || plan.accs[i].op == rDagAccSumS64) && plan.accs[i].condRoot != railIRNoVal {
+			needScratch2 = true
+		} else if plan.accs[i].op == rDagAccSumMulU64 && plan.accs[i].exprRoot != plan.accs[i].exprRoot2 {
+			needScratch2 = true
 		}
 	}
 	if !dagOK || (nSrcs == 0 && !usesIdx) {
@@ -1824,6 +1936,9 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	for i := 0; i < plan.nAcc; i++ {
 		if exprIdx[i] >= 0 {
 			nodes[exprIdx[i]].uses++
+		}
+		if expr2Idx[i] >= 0 {
+			nodes[expr2Idx[i]].uses++
 		}
 		if condIdx[i] >= 0 {
 			nodes[condIdx[i]].uses++
@@ -1885,7 +2000,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		step8YMM = r
 	}
 	allOnesYMM := Reg(regNone)
-	if needAllOnes {
+	if needAllOnes && len(pool) >= 6 {
 		r, okV := popV()
 		if !okV {
 			return -1
@@ -1893,7 +2008,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		allOnesYMM = r
 	}
 	zeroYMM := Reg(regNone)
-	if needZero {
+	if needZero && len(pool) >= 6 {
 		r, okV := popV()
 		if !okV {
 			return -1
@@ -2624,42 +2739,87 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			a.YPcmpeqd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
 		case rDagNe:
 			a.YPcmpeqd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
-			a.YPxor(dst, dst, allOnesYMM)
+			if allOnesYMM != regNone {
+				a.YPxor(dst, dst, allOnesYMM)
+			} else {
+				a.YPcmpeqd(scratchYMM, scratchYMM, scratchYMM)
+				a.YPxor(dst, dst, scratchYMM)
+			}
 		case rDagGtS:
 			a.YPcmpgtd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
 		case rDagLtS:
 			a.YPcmpgtd(dst, nodeVReg[nd.arg1], nodeVReg[nd.arg0])
 		case rDagLeS:
 			a.YPcmpgtd(dst, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
-			a.YPxor(dst, dst, allOnesYMM)
+			if allOnesYMM != regNone {
+				a.YPxor(dst, dst, allOnesYMM)
+			} else {
+				a.YPcmpeqd(scratchYMM, scratchYMM, scratchYMM)
+				a.YPxor(dst, dst, scratchYMM)
+			}
 		case rDagGeS:
 			a.YPcmpgtd(dst, nodeVReg[nd.arg1], nodeVReg[nd.arg0])
-			a.YPxor(dst, dst, allOnesYMM)
+			if allOnesYMM != regNone {
+				a.YPxor(dst, dst, allOnesYMM)
+			} else {
+				a.YPcmpeqd(scratchYMM, scratchYMM, scratchYMM)
+				a.YPxor(dst, dst, scratchYMM)
+			}
 		case rDagLtU:
 			a.YPmaxud(scratchYMM, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
 			a.YPcmpeqd(dst, scratchYMM, nodeVReg[nd.arg0])
-			a.YPxor(dst, dst, allOnesYMM)
+			if allOnesYMM != regNone {
+				a.YPxor(dst, dst, allOnesYMM)
+			} else {
+				a.YPcmpeqd(scratchYMM, scratchYMM, scratchYMM)
+				a.YPxor(dst, dst, scratchYMM)
+			}
 		case rDagLeU:
 			a.YPminud(scratchYMM, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
 			a.YPcmpeqd(dst, scratchYMM, nodeVReg[nd.arg0])
 		case rDagGtU:
 			a.YPminud(scratchYMM, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
 			a.YPcmpeqd(dst, scratchYMM, nodeVReg[nd.arg0])
-			a.YPxor(dst, dst, allOnesYMM)
+			if allOnesYMM != regNone {
+				a.YPxor(dst, dst, allOnesYMM)
+			} else {
+				a.YPcmpeqd(scratchYMM, scratchYMM, scratchYMM)
+				a.YPxor(dst, dst, scratchYMM)
+			}
 		case rDagGeU:
 			a.YPmaxud(scratchYMM, nodeVReg[nd.arg0], nodeVReg[nd.arg1])
 			a.YPcmpeqd(dst, scratchYMM, nodeVReg[nd.arg0])
 		case rDagEqz:
 			if nodes[nd.arg0].isMask {
-				a.YPxor(dst, nodeVReg[nd.arg0], allOnesYMM)
+				if allOnesYMM != regNone {
+					a.YPxor(dst, nodeVReg[nd.arg0], allOnesYMM)
+				} else {
+					a.YPcmpeqd(scratchYMM, scratchYMM, scratchYMM)
+					a.YPxor(dst, nodeVReg[nd.arg0], scratchYMM)
+				}
 			} else {
-				a.YPcmpeqd(dst, nodeVReg[nd.arg0], zeroYMM)
+				if zeroYMM != regNone {
+					a.YPcmpeqd(dst, nodeVReg[nd.arg0], zeroYMM)
+				} else {
+					a.YPxor(scratchYMM, scratchYMM, scratchYMM)
+					a.YPcmpeqd(dst, nodeVReg[nd.arg0], scratchYMM)
+				}
 			}
 		case rDagMaskToBool:
 			a.YPsrldImm(dst, nodeVReg[nd.arg0], 31)
 		case rDagBoolToMask:
-			a.YPcmpeqd(dst, nodeVReg[nd.arg0], zeroYMM)
-			a.YPxor(dst, dst, allOnesYMM)
+			if zeroYMM != regNone {
+				a.YPcmpeqd(dst, nodeVReg[nd.arg0], zeroYMM)
+			} else {
+				a.YPxor(scratchYMM, scratchYMM, scratchYMM)
+				a.YPcmpeqd(dst, nodeVReg[nd.arg0], scratchYMM)
+			}
+			if allOnesYMM != regNone {
+				a.YPxor(dst, dst, allOnesYMM)
+			} else {
+				a.YPcmpeqd(scratchYMM, scratchYMM, scratchYMM)
+				a.YPxor(dst, dst, scratchYMM)
+			}
 		case rDagSelect:
 			rT := nodeVReg[nd.arg0]
 			rF := nodeVReg[nd.arg1]
@@ -2679,6 +2839,30 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			switch sp.op {
 			case rDagAccSum:
 				a.YPaddd(accYMM[i], accYMM[i], vrExpr)
+			case rDagAccSumU64:
+				a.YPsrlqImm(scratchYMM, vrExpr, 32)
+				a.YPaddq(accYMM[i], accYMM[i], scratchYMM)
+				a.YPsllqImm(scratchYMM, vrExpr, 32)
+				a.YPsrlqImm(scratchYMM, scratchYMM, 32)
+				a.YPaddq(accYMM[i], accYMM[i], scratchYMM)
+			case rDagAccSumS64:
+				a.YPmovsxdq(scratchYMM, vrExpr)
+				a.YPaddq(accYMM[i], accYMM[i], scratchYMM)
+				a.YExtractI128(scratchYMM, vrExpr, 1)
+				a.YPmovsxdq(scratchYMM, scratchYMM)
+				a.YPaddq(accYMM[i], accYMM[i], scratchYMM)
+			case rDagAccSumMulU64:
+				vrB := nodeVReg[expr2Idx[i]]
+				a.YPmuludq(scratchYMM, vrExpr, vrB)
+				a.YPaddq(accYMM[i], accYMM[i], scratchYMM)
+				a.YPsrlqImm(scratchYMM, vrExpr, 32)
+				if vrB == vrExpr {
+					a.YPmuludq(scratchYMM, scratchYMM, scratchYMM)
+				} else {
+					a.YPsrlqImm(scratch1YMM, vrB, 32)
+					a.YPmuludq(scratchYMM, scratchYMM, scratch1YMM)
+				}
+				a.YPaddq(accYMM[i], accYMM[i], scratchYMM)
 			case rDagAccXor:
 				a.YPxor(accYMM[i], accYMM[i], vrExpr)
 			case rDagAccOr:
@@ -2699,6 +2883,27 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			// Fast path: conditional count (+1 when condTrue) -> acc -= mask (since mask is -1 or 0!).
 			if sp.op == rDagAccSum && sp.condTrue && nodes[exprIdx[i]].kind == rDagConst && nodes[exprIdx[i]].imm32 == 1 {
 				a.YPsubd(accYMM[i], accYMM[i], vrMask)
+				continue
+			}
+			if sp.op == rDagAccSumU64 || sp.op == rDagAccSumS64 {
+				if sp.condTrue {
+					a.YPand(scratch1YMM, vrExpr, vrMask)
+				} else {
+					a.YPandn(scratch1YMM, vrMask, vrExpr)
+				}
+				if sp.op == rDagAccSumU64 {
+					a.YPsrlqImm(scratchYMM, scratch1YMM, 32)
+					a.YPaddq(accYMM[i], accYMM[i], scratchYMM)
+					a.YPsllqImm(scratch1YMM, scratch1YMM, 32)
+					a.YPsrlqImm(scratch1YMM, scratch1YMM, 32)
+					a.YPaddq(accYMM[i], accYMM[i], scratch1YMM)
+				} else {
+					a.YPmovsxdq(scratchYMM, scratch1YMM)
+					a.YPaddq(accYMM[i], accYMM[i], scratchYMM)
+					a.YExtractI128(scratchYMM, scratch1YMM, 1)
+					a.YPmovsxdq(scratchYMM, scratchYMM)
+					a.YPaddq(accYMM[i], accYMM[i], scratchYMM)
+				}
 				continue
 			}
 			if sp.condTrue {
@@ -2732,6 +2937,13 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	// then extract scalar results with MovXmmToGpr (zero AVX-SSE transition stalls!).
 	for i := 0; i < plan.nAcc; i++ {
 		v := accYMM[i]
+		if plan.accs[i].op == rDagAccSumU64 || plan.accs[i].op == rDagAccSumS64 || plan.accs[i].op == rDagAccSumMulU64 {
+			a.YExtractI128(scratchYMM, v, 1)
+			a.YPaddq(v, v, scratchYMM)
+			a.YPshufd(scratchYMM, v, 0x4E)
+			a.YPaddq(v, v, scratchYMM)
+			continue
+		}
 		emitComb := func() {
 			switch plan.accs[i].op {
 			case rDagAccSum:
@@ -2761,6 +2973,11 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	}
 	a.VZeroUpper()
 	for i := 0; i < plan.nAcc; i++ {
+		if plan.accs[i].op == rDagAccSumU64 || plan.accs[i].op == rDagAccSumS64 || plan.accs[i].op == rDagAccSumMulU64 {
+			a.MovXmmToGpr(RAX, accYMM[i], true)
+			a.AluRR(0x01, accRegs[i], RAX, true)
+			continue
+		}
 		if plan.accs[i].op >= rDagAccMinS {
 			a.MovXmmToGpr(accRegs[i], accYMM[i], false)
 			continue
