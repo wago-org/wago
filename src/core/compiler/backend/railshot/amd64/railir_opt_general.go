@@ -2549,11 +2549,21 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		in1 := f.phiInputs[p.inStart+1]
 		var initVal, nextVal, backPred uint16
 		var step int64
-		getPosStep := func(v uint16) int64 {
+		var getPosStep func(v uint16) int64
+		getPosStep = func(v uint16) int64 {
 			if v == railIRNoVal || int(v) >= nNodes {
 				return 0
 			}
 			sn := &f.nodes[v]
+			if sn.op == irSelect {
+				if sn.arg0 == phiID {
+					return getPosStep(sn.arg1)
+				}
+				if sn.arg1 == phiID {
+					return getPosStep(sn.arg0)
+				}
+				return 0
+			}
 			if sn.op != irI32Add {
 				return 0
 			}
@@ -2609,7 +2619,27 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		initUB := ub[initVal]
 
 		// Helper: extract (limNode, inclusive, unsigned) from a loop-continue condition on targetVal.
-		extractGuard := func(cn *irNode, targetVal uint16, contOnTrue bool) (limNode uint16, inclusive bool, ok bool) {
+		var extractGuard func(cn *irNode, targetVal uint16, contOnTrue bool, depth int) (limNode uint16, inclusive bool, ok bool)
+		extractGuard = func(cn *irNode, targetVal uint16, contOnTrue bool, depth int) (limNode uint16, inclusive bool, ok bool) {
+			if depth > 4 {
+				return railIRNoVal, false, false
+			}
+			if contOnTrue && cn.op == irI32And {
+				if cn.arg0 != railIRNoVal && int(cn.arg0) < nNodes {
+					if l, i, ok := extractGuard(&f.nodes[cn.arg0], targetVal, true, depth+1); ok {
+						return l, i, true
+					}
+				}
+				if cn.arg1 != railIRNoVal && int(cn.arg1) < nNodes {
+					if l, i, ok := extractGuard(&f.nodes[cn.arg1], targetVal, true, depth+1); ok {
+						return l, i, true
+					}
+				}
+				return railIRNoVal, false, false
+			}
+			if cn.op == irI32Eqz && cn.arg0 != railIRNoVal && int(cn.arg0) < nNodes {
+				return extractGuard(&f.nodes[cn.arg0], targetVal, !contOnTrue, depth+1)
+			}
 			op := cn.op
 			if !contOnTrue {
 				op = invertIntCmpOp(op)
@@ -2640,7 +2670,7 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 			bp := &f.blocks[backPred]
 			if bp.term == irTermBranch && bp.termCond != railIRNoVal && (bp.succ0 == bid || bp.succ1 == bid) {
 				cn := &f.nodes[bp.termCond]
-				if lim, incl, ok := extractGuard(cn, nextVal, bp.succ0 == bid); ok {
+				if lim, incl, ok := extractGuard(cn, nextVal, bp.succ0 == bid, 0); ok {
 					if ub[lim] >= 0 {
 						limMax := ub[lim]
 						if !incl && limMax > 0 {
@@ -2678,7 +2708,7 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 			contTrue := inLoop(b.succ0) && !inLoop(b.succ1)
 			contFalse := inLoop(b.succ1) && !inLoop(b.succ0)
 			if contTrue || contFalse {
-				if lim, incl, ok := extractGuard(cn, phiID, contTrue); ok {
+				if lim, incl, ok := extractGuard(cn, phiID, contTrue, 0); ok {
 					if ub[lim] >= 0 {
 						bodyMax := ub[lim]
 						if !incl && bodyMax > 0 {
